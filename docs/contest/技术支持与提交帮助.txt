@@ -1,0 +1,17 @@
+操作系统设计赛资源
+https://os.xtnl.org.cn/#/ ：操作系统设计赛官网，发布各种比赛通知与信息，正式比赛题目，分享多种软件开发工具及设计资料。
+https://github.com/oscomp ：可获取操作系统设计赛当前和往年技术报告、比赛内容等信息。
+https://github.com/oscomp/testsuits-for-oskernel ：可获取有关操作系统设计赛“内核实现”赛道的部分测试用例。
+https://github.com/orgs/oscomp/repositories ：往届的操作系统设计赛“功能挑战”赛道各种题目。
+
+内核赛技术参考
+https://github.com/oscomp/os-competition-info/blob/main/ref-info.md
+
+与比赛相关的工具链和环境配置信息
+由往届参赛同学发起并维护的关于相关比赛工具链和环境的开源项目：https://tooldiy.ry.rs/one_click_deployment/oshttps://tooldiy.ry.rs/one_click_deployment/os
+
+参赛队员官方技术支持QQ群：
+541142139 462858382（2群）【请注明：学校+姓名】，在群内即时获取技术支持、了解大赛信息。
+
+指导教师QQ群：
+658157307 【仅限 高校教师，请注明：学校+姓名】，了解大赛信息，平台开课。

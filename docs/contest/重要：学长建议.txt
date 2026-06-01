@@ -1,0 +1,8 @@
+Q：赛题是什么意思？
+A：这道题就是一个面向前缀缓存的多级存储系统或动态 KV Cache 卸载系统，市面上已经有较多的成熟方案，可以通过 AI 进行具体搜索和学习，我这边给几个典型的工程实现，包括 SGLang 的 HiRadixTree、vLLM Automatic Prefix Caching、LMCache。
+
+Q：有没有什么推荐的LLM学习路径？
+A：https://ambiguous-cirrus-b32.notion.site/LLM-1a0e84fced4f800e881ad1f37556a09f?pvs=73 这个是我之前给其他人准备的入门路线，但时间已经比较久远了，现在来看可以减少理论知识的学习时间，通过 transfromers 跑通一个小模型如 Qwen3-0.6B，然后在此基础上学习模型推理的全流程。接着再选择 SGlang 或 vLLM 其中一个推理引擎进行上手，熟悉前沿的推理引擎实现，并学习其 KV Cache 管理方式。
+
+Q：有没有什么合适的切入点？
+A：具体到这道赛题的话，因为我也是刚刚才看的，给一个简单的方向，关注现有多级前缀缓存系统的缺陷，包括：1. 驱逐算法，管理 KV Cache 的存放层级。2. 加载算法，确定传输大小，缓解带宽问题。3. 结合稀疏化算法，减少 KV Cache 占用量和传输量，具体可以看 HiSparse。
