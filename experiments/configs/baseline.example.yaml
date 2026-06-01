@@ -1,0 +1,20 @@
+# Example configuration for the initial lightweight simulator baseline.
+simulator:
+  policy: lru
+  steps: 32
+  working_set_blocks: 12
+
+tiers:
+  gpu:
+    capacity_blocks: 4
+    latency_us: 1.0
+  cpu:
+    capacity_blocks: 8
+    latency_us: 20.0
+  storage:
+    capacity_blocks: 16
+    latency_us: 200.0
+
+environment:
+  development: "WSL Ubuntu, NVIDIA GeForce RTX 4060 Laptop GPU 8GB"
+  formal_test: "Ubuntu, NVIDIA GeForce RTX 4060 Ti 16GB"

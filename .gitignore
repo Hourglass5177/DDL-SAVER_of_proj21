@@ -1,0 +1,49 @@
+# Python caches and build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Logs and temporary files
+*.log
+logs/
+tmp/
+*.tmp
+
+# IDE and operating system files
+.idea/
+.vscode/
+.DS_Store
+
+# Model weights and checkpoints
+models/
+checkpoints/
+*.bin
+*.ckpt
+*.pt
+*.pth
+*.safetensors
+*.onnx
+
+# Datasets
+data/
+datasets/
+
+# Experiment traces and large result files
+experiments/traces/*
+!experiments/traces/.gitkeep
+experiments/results/*
+!experiments/results/.gitkeep
+*.trace
+*.jsonl
+*.csv
+*.parquet
