@@ -30,9 +30,10 @@
 
 ## 开发环境与协作
 
-- 本地环境：WSL Ubuntu，NVIDIA GeForce RTX 4060 Laptop GPU，8GB显存。用于轻量级代码、脚本和模拟器开发。
+- 本地环境：用于便捷轻量级的脚本开发。
+    - 高： WSL Ubuntu，NVIDIA GeForce RTX 4060 Laptop GPU，8GB显存。
 - 实验室环境：Ubuntu，NVIDIA GeForce RTX 4060 Ti，16GB显存。用于模型运行和正式测试。
-- 团队协作：共3名参赛队员。后续通过SSH连接实验室Ubuntu，并使用独立Linux用户协作开发。
+- 团队协作：队员通过SSH连接实验室Ubuntu，并使用独立Linux用户协作开发。
 - 代码托管：比赛GitLab仅使用HTTPS协议推拉代码。
 
 ## 仓库结构
