@@ -19,6 +19,10 @@ logs/
 tmp/
 *.tmp
 
+# Agent files
+.agent/
+Agent.md
+
 # IDE and operating system files
 .idea/
 .vscode/
