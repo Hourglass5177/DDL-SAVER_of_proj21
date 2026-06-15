@@ -1,0 +1,57 @@
+"""KVBlock — atomic unit of KV Cache management.
+
+A block is the minimum unit of allocation, migration, and eviction in
+vLLM/SGLang-style paged attention.  One logical block spans all layers
+of the model; physically the K/V tensors for each layer are stored
+contiguously within the block.
+
+Reference dimensions (Llama-7B, FP16, block_size=16):
+    bytes_per_block = 16 × 32 layers × 32 heads × 128 dim × 2 (K+V) × 2 bytes
+                    ≈ 8.4 MB
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.simulator.model.config import ModelConfig
+
+
+@dataclass
+class KVBlock:
+    """A single KV Cache block managed across the three-tier hierarchy."""
+
+    block_id: int
+    request_id: str
+    token_start: int          # starting token position within the sequence
+    token_count: int          # number of tokens in this block (≤ block_size)
+    layer_idx: int = 0        # 0 = cross-layer block (default); >0 for per-layer
+    access_count: int = 0     # cumulative access counter for LFU-style policies
+    last_access_step: int = 0 # simulation step when last accessed
+    is_pinned: bool = False   # pinned blocks are never evicted (e.g. system prompt)
+
+    def record_access(self, step: int) -> None:
+        """Update access metadata when this block is read."""
+        self.access_count += 1
+        self.last_access_step = step
+
+    def size_bytes(self, model_cfg: "ModelConfig") -> int:
+        """Compute the byte size of this block for the given model configuration."""
+        tokens = self.token_count or model_cfg.block_size
+        if self.layer_idx > 0:
+            # Per-layer block: one layer's KV
+            dtype_bytes = {"fp16": 2, "fp32": 4, "int8": 1}[model_cfg.dtype]
+            return tokens * model_cfg.num_kv_heads * model_cfg.head_dim * 2 * dtype_bytes
+        else:
+            # Cross-layer block: all layers
+            return tokens * model_cfg.bytes_per_token
+
+    def __hash__(self) -> int:
+        return hash(self.block_id)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, KVBlock):
+            return NotImplemented
+        return self.block_id == other.block_id

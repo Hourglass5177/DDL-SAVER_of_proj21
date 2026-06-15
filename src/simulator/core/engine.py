@@ -1,0 +1,406 @@
+"""Step-based KV Cache simulation engine.
+
+The engine models the lifecycle of LLM inference requests across a
+three-tier memory hierarchy (GPU → CPU → NVMe).  Each simulation step
+corresponds to one decode iteration for all active requests.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
+
+from src.simulator.core.block import KVBlock
+from src.simulator.core.request import Request, Phase
+from src.simulator.memory.hierarchy import MemoryHierarchy, GPU, CPU, NVME
+from src.simulator.metrics.collector import MetricsCollector
+
+if TYPE_CHECKING:
+    from src.simulator.model.config import ModelConfig
+    from src.simulator.policy.base import (
+        PlacementPolicy,
+        EvictionPolicy,
+        MigrationPolicy,
+        PrefetchPolicy,
+    )
+
+
+class SimulationEngine:
+    """Step-based KV Cache simulation engine.
+
+    Models the full lifecycle:
+      1. Request arrival → prefill (allocate KV blocks for prompt tokens)
+      2. Each decode step → read all historical blocks + write new block
+      3. Request completion → mark blocks freeable (evicted naturally)
+
+    Usage::
+
+        engine = SimulationEngine(model_cfg, hierarchy, policies, block_size=16)
+        engine.submit_requests(workload)
+        while engine.step():
+            pass  # runs until all requests complete
+        engine.reporter.print_console()
+    """
+
+    def __init__(
+        self,
+        model_cfg: "ModelConfig",
+        hierarchy: MemoryHierarchy,
+        placement: "PlacementPolicy",
+        eviction: "EvictionPolicy",
+        migration: "MigrationPolicy",
+        prefetch: "PrefetchPolicy",
+        block_size: int = 16,
+        seed: int = 42,
+    ):
+        self.model_cfg = model_cfg
+        self.hierarchy = hierarchy
+        self.placement = placement
+        self.eviction = eviction
+        self.migration = migration
+        self.prefetch_policy = prefetch
+        self.block_size = block_size
+
+        # State
+        self._step: int = 0
+        self._next_block_id: int = 0
+        self._all_requests: List[Request] = []
+        self._active_requests: List[Request] = []
+        self._finished_requests: List[Request] = []
+        self._pending_arrivals: Dict[int, List[Request]] = {}  # step → requests
+
+        # Metrics
+        self.metrics = MetricsCollector()
+
+        # Bind model to hierarchy for byte calculations
+        hierarchy.set_model(model_cfg)
+
+    # ---- public API ----
+
+    def submit_requests(self, requests: List[Request]) -> None:
+        """Register requests for simulation.
+
+        Requests are queued by their arrival_step and processed
+        when the simulation reaches that step.
+        """
+        for req in requests:
+            step = req.arrival_step
+            self._pending_arrivals.setdefault(step, []).append(req)
+
+    def step(self) -> bool:
+        """Advance the simulation by one decode step.
+
+        Returns:
+            True if there are still active requests or pending arrivals.
+            False when all requests are finished and no arrivals remain.
+        """
+        self._step += 1
+
+        # 1. Handle new arrivals at this step
+        self._process_arrivals()
+
+        # 2. Run one decode iteration for each active request
+        self._process_decode_step()
+
+        # 3. Run prefetch (before accesses of the *next* step)
+        self._run_prefetch()
+
+        # 4. Check for GPU pressure and evict if needed
+        self._evict_if_needed()
+
+        # 5. Finish step metrics
+        self.metrics.end_step()
+        self._start_step_metrics()
+
+        # Continue while there are active requests or pending arrivals
+        return (
+            len(self._active_requests) > 0
+            or any(
+                step >= self._step
+                for step in self._pending_arrivals
+                if self._pending_arrivals[step]
+            )
+        )
+
+    def run(self) -> None:
+        """Run the simulation to completion."""
+        self._start_step_metrics()
+        while self.step():
+            pass
+
+    # ---- internal: step phases ----
+
+    def _process_arrivals(self) -> None:
+        """Handle new request arrivals at the current step."""
+        arrivals = self._pending_arrivals.pop(self._step, [])
+        for req in arrivals:
+            self._do_prefill(req)
+
+    def _process_decode_step(self) -> None:
+        """One decode iteration for every active request."""
+        for req in list(self._active_requests):
+            if req.phase == Phase.FINISHED:
+                continue
+
+            # --- READ: access all allocated blocks (attention over history) ---
+            for bid in req.allocated_blocks:
+                self._access_block(bid, req.request_id)
+
+            # --- WRITE: generate one token, maybe allocate a new block ---
+            req.advance_decode()
+
+            if req.total_tokens % self.block_size == 0:
+                # Need a new block for the next set of tokens
+                new_block = self._allocate_block(req)
+                self._place_block(new_block)
+                req.allocated_blocks.append(new_block.block_id)
+
+            # --- Check completion ---
+            if req.current_step >= req.max_output_len:
+                self._finish_request(req)
+
+    def _run_prefetch(self) -> None:
+        """Schedule prefetch operations for blocks likely needed soon."""
+        gpu_tier = self.hierarchy.tiers[GPU]
+        gpu_free = gpu_tier.free
+
+        if gpu_free <= 0:
+            return
+
+        prefetch_ids = self.prefetch_policy.schedule(
+            self.hierarchy, self._active_requests, self._step, gpu_free
+        )
+
+        self.metrics.record_prefetch_issued(prefetch_ids, self._step)
+
+        for bid in prefetch_ids:
+            self._promote_block(bid)
+
+    def _evict_if_needed(self) -> None:
+        """Evict blocks from GPU if it's full.
+
+        The eviction policy selects victims; evicted blocks cascade
+        downward through CPU → NVMe → lost.
+        """
+        gpu_tier = self.hierarchy.tiers[GPU]
+        while gpu_tier.is_full:
+            victim_id = self.eviction.select_victim(gpu_tier, self.hierarchy)
+            if victim_id is None:
+                break
+            self._evict_from_gpu(victim_id)
+
+    # ---- internal: block operations ----
+
+    def _allocate_block(self, req: Request) -> KVBlock:
+        """Create a new KV block for a request."""
+        bid = self._next_block_id
+        self._next_block_id += 1
+
+        token_start = req.total_tokens - self.block_size
+        token_count = min(self.block_size, req.total_output_tokens - token_start)
+
+        return KVBlock(
+            block_id=bid,
+            request_id=req.request_id,
+            token_start=token_start,
+            token_count=token_count,
+            last_access_step=self._step,
+            access_count=0,
+        )
+
+    def _place_block(self, block: KVBlock) -> None:
+        """Place a new block into the hierarchy via the placement policy."""
+        target_tier = self.placement.select_tier(
+            block, self.hierarchy, self._active_requests
+        )
+        lost = self.hierarchy.place(block, target_tier)
+
+        if lost is not None:
+            self.metrics.record_final_eviction()
+            # If the lost block belonged to an active request, it will
+            # cause misses when that request tries to access it.
+
+    def _access_block(self, block_id: int, request_id: str) -> None:
+        """Handle a read access to a KV block.
+
+        Records the hit/miss, updates LRU ordering, and considers
+        promoting the block to a faster tier.
+        """
+        current_tier = self.hierarchy.locate(block_id)
+
+        if current_tier is None:
+            # Block is not in the hierarchy (was evicted from NVMe)
+            self.metrics.record_miss()
+            self.metrics.record_request_access(request_id, "uncached", 1000.0)
+            return
+
+        tier = self.hierarchy.tiers[current_tier]
+        latency = tier.latency_us
+
+        # Record the hit
+        self.metrics.record_hit(tier.name, latency)
+        self.metrics.record_request_access(request_id, tier.name, latency)
+
+        # Check prefetch tracking
+        self.metrics.record_access_to_prefetched(block_id)
+
+        # Update block metadata
+        block = self.hierarchy.get_block(block_id)
+        if block is not None:
+            block.record_access(self._step)
+
+        # Update LRU order in the tier
+        tier.touch(block_id)
+
+        # Consider promotion to GPU (or CPU if in NVMe)
+        if self.migration.should_promote(
+            block_id, current_tier, self.hierarchy, self._active_requests
+        ):
+            self._promote_block(block_id)
+
+    def _promote_block(self, block_id: int) -> None:
+        """Promote a block up one or more tiers toward GPU.
+
+        The block is removed from its current tier and placed into GPU.
+        If GPU is full, a cascade eviction occurs.
+        """
+        current_tier = self.hierarchy.locate(block_id)
+        if current_tier is None or current_tier == GPU:
+            return  # already at top or not in hierarchy
+
+        block = self.hierarchy.remove(block_id)
+        if block is None:
+            return
+
+        size_bytes = block.size_bytes(self.model_cfg)
+
+        # Place into GPU
+        lost = self.hierarchy.place(block, GPU)
+        self.metrics.record_migration(up=True, size_bytes=size_bytes)
+
+        if lost is not None:
+            self.metrics.record_final_eviction()
+
+    def _evict_from_gpu(self, block_id: int) -> None:
+        """Evict a block from GPU, cascading it downward."""
+        block = self.hierarchy.tiers[GPU].remove(block_id)
+        if block is None:
+            return
+
+        size_bytes = block.size_bytes(self.model_cfg)
+        self.hierarchy._block_location.pop(block_id, None)
+
+        # Place into CPU (may cascade further to NVMe)
+        lost = self.hierarchy.place(block, CPU)
+        self.metrics.record_migration(up=False, size_bytes=size_bytes)
+
+        if lost is not None:
+            self.metrics.record_final_eviction()
+
+    # ---- internal: request lifecycle ----
+
+    def _do_prefill(self, req: Request) -> None:
+        """Execute the prefill phase for a newly arrived request.
+
+        Allocates blocks for all prompt tokens and places them in the
+        hierarchy.
+        """
+        req.phase = Phase.PREFILL
+
+        num_blocks = (req.prompt_len + self.block_size - 1) // self.block_size
+
+        prefill_latency = 0.0
+
+        for i in range(num_blocks):
+            bid = self._next_block_id
+            self._next_block_id += 1
+
+            token_start = i * self.block_size
+            token_count = min(self.block_size, req.prompt_len - token_start)
+
+            block = KVBlock(
+                block_id=bid,
+                request_id=req.request_id,
+                token_start=token_start,
+                token_count=token_count,
+                last_access_step=self._step,
+                access_count=1,
+            )
+
+            self._place_block(block)
+            req.allocated_blocks.append(bid)
+
+            # Estimate prefill latency (writing to the placed tier)
+            loc = self.hierarchy.locate(bid)
+            if loc is not None:
+                prefill_latency += self.hierarchy.tiers[loc].latency_us
+
+        req.phase = Phase.DECODE
+        req.current_step = 0
+        self._active_requests.append(req)
+        self._all_requests.append(req)
+
+        self.metrics.record_prefill(
+            req.request_id, num_blocks, req.prompt_len,
+            req.max_output_len, req.arrival_step, prefill_latency,
+        )
+
+    def _finish_request(self, req: Request) -> None:
+        """Mark a request as finished."""
+        req.finish(self._step)
+        self._active_requests.remove(req)
+        self._finished_requests.append(req)
+        self.metrics.record_request_finish(req.request_id, self._step)
+
+    # ---- internal: metrics ----
+
+    def _start_step_metrics(self) -> None:
+        """Begin metrics collection for the current step."""
+        gpu = self.hierarchy.tiers[GPU]
+        cpu = self.hierarchy.tiers[CPU]
+        nvme = self.hierarchy.tiers[NVME]
+        self.metrics.start_step(
+            step=self._step,
+            gpu_used=gpu.size,
+            cpu_used=cpu.size,
+            nvme_used=nvme.size,
+            active_requests=len(self._active_requests),
+        )
+
+    # ---- accessors ----
+
+    @property
+    def current_step(self) -> int:
+        """The current simulation step number."""
+        return self._step
+
+    @property
+    def active_count(self) -> int:
+        return len(self._active_requests)
+
+    @property
+    def finished_count(self) -> int:
+        return len(self._finished_requests)
+
+    @property
+    def total_requests(self) -> int:
+        return len(self._all_requests)
+
+    def summary(self) -> dict:
+        """Return a combined summary of simulation state and metrics."""
+        ms = self.metrics.summary()
+        ms["simulation"] = {
+            "total_steps": self._step,
+            "active_requests": self.active_count,
+            "finished_requests": self.finished_count,
+            "total_requests": self.total_requests,
+        }
+        ms["hierarchy"] = self.hierarchy.snapshot()
+        ms["model"] = {
+            "name": self.model_cfg.name,
+            "num_layers": self.model_cfg.num_layers,
+            "num_kv_heads": self.model_cfg.num_kv_heads,
+            "head_dim": self.model_cfg.head_dim,
+            "bytes_per_block": self.model_cfg.bytes_per_block,
+            "block_size": self.block_size,
+        }
+        return ms
