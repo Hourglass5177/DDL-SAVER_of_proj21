@@ -6,6 +6,16 @@ from src.simulator.workload.generator import (
     generate_simple_workload,
 )
 from src.simulator.workload.trace import TraceWriter, TraceReader
+from src.simulator.workload.traces import (
+    TraceMeta,
+    list_traces,
+    get_trace_meta,
+    generate_trace,
+    events_to_requests,
+    write_trace_file,
+    read_trace_file,
+    compute_trace_stats,
+)
 
 __all__ = [
     "WorkloadConfig",
@@ -13,4 +23,12 @@ __all__ = [
     "generate_simple_workload",
     "TraceWriter",
     "TraceReader",
+    "TraceMeta",
+    "list_traces",
+    "get_trace_meta",
+    "generate_trace",
+    "events_to_requests",
+    "write_trace_file",
+    "read_trace_file",
+    "compute_trace_stats",
 ]

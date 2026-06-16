@@ -2,11 +2,15 @@
 """Unified CLI for the KV Cache simulator.
 
 Supports running simulations with configurable models, hierarchies,
-policies, and workloads.  Results are printed to stdout and optionally
-exported as JSON/CSV.
+policies, workloads, and trace scenarios.  Results are printed to
+stdout and optionally exported as JSON/CSV.
 
 Usage:
     python -m src.simulator.cli --model llama-7b --steps 200
+    python -m src.simulator.cli --trace-type multi_turn_dialogue --turns 12
+    python -m src.simulator.cli --trace-type zipf_stress --alpha 1.5 --eviction lfu
+    python -m src.simulator.cli --list-traces
+    python -m src.simulator.cli --trace-type rag_long_doc --trace-output examples/traces/rag.jsonl --trace-generate-only
     python -m src.simulator.cli --config experiments/configs/baseline.yaml
     python -m src.simulator.cli --model qwen2.5-1.5b --policy lru --verbose
 """
@@ -17,7 +21,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Optional, List, Any
 
 # Add repo root to path so imports work from any directory
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -34,6 +38,15 @@ from src.simulator.workload.generator import (
     WorkloadConfig,
     WorkloadGenerator,
     generate_simple_workload,
+)
+from src.simulator.workload.trace import TraceWriter, TraceReader
+from src.simulator.workload.traces import (
+    list_traces,
+    get_trace_meta,
+    generate_trace,
+    events_to_requests,
+    write_trace_file,
+    compute_trace_stats,
 )
 from src.simulator.policy.eviction import (
     LRUEviction,
@@ -82,6 +95,11 @@ PREFETCH_POLICIES: Dict[str, type] = {
     "next-token": NextTokenPrefetch,
 }
 
+# ---- trace registry ----
+
+_TRACE_TYPE_CHOICES = list(list_traces().keys())
+_TRACE_META_CACHE = list_traces()
+
 
 def parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -94,6 +112,15 @@ Examples:
 
   # Custom model and workload
   python -m src.simulator.cli --model llama-7b --num-requests 64 --steps 500
+
+  # Trace scenarios (benchmark workloads)
+  python -m src.simulator.cli --trace-type multi_turn_dialogue --turns 12
+  python -m src.simulator.cli --trace-type rag_long_doc --eviction lfu
+  python -m src.simulator.cli --trace-type zipf_stress --alpha 1.5 --num-requests 500
+  python -m src.simulator.cli --list-traces
+
+  # Export trace only (no simulation)
+  python -m src.simulator.cli --trace-type rag_long_doc --trace-output rag.jsonl --trace-generate-only
 
   # Compare policies
   python -m src.simulator.cli --eviction lru --prefetch sequential
@@ -140,7 +167,7 @@ Examples:
                         choices=list(PREFETCH_POLICIES),
                         help="Prefetch policy (default: none)")
 
-    # Workload
+    # Workload — standard
     parser.add_argument("--num-requests", type=int, default=32,
                         help="Number of inference requests (default: 32)")
     parser.add_argument("--arrival-pattern", type=str, default="poisson",
@@ -164,10 +191,58 @@ Examples:
                         help="Output length distribution (default: zipf)")
     parser.add_argument("--prefix-share-ratio", type=float, default=0.0,
                         help="Fraction of requests sharing a prefix (default: 0.0)")
-
     # Simple workload mode (overrides distribution settings)
     parser.add_argument("--simple", action="store_true",
                         help="Use simple fixed-length workload")
+
+    # Workload — trace scenarios
+    parser.add_argument("--trace-type", type=str, default=None,
+                        choices=_TRACE_TYPE_CHOICES,
+                        help="Use a predefined trace scenario as workload")
+    parser.add_argument("--list-traces", action="store_true",
+                        help="List available trace scenarios with descriptions")
+    parser.add_argument("--trace-output", type=str, default=None,
+                        help="Write generated trace events to JSONL file")
+    parser.add_argument("--trace-generate-only", action="store_true",
+                        help="Generate trace file and exit without simulation")
+
+    # Trace scenario parameters (override scenario defaults)
+    # -- Multi-turn / Agent
+    parser.add_argument("--turns", type=int, default=None,
+                        help="Turns per session (multi-turn-dialogue, agent-tool-call)")
+    parser.add_argument("--num-sessions", type=int, default=None,
+                        help="Concurrent sessions (multi-turn-dialogue, agent-tool-call)")
+    parser.add_argument("--system-prompt-tokens", type=int, default=None,
+                        help="System prompt length in tokens")
+    parser.add_argument("--query-tokens", type=int, default=None,
+                        help="Tokens per user query")
+    parser.add_argument("--response-tokens", type=int, default=None,
+                        help="Tokens per assistant response")
+    # -- RAG
+    parser.add_argument("--doc-tokens", type=int, default=None,
+                        help="Document length in tokens (rag-long-doc)")
+    parser.add_argument("--num-queries", type=int, default=None,
+                        help="Number of queries (rag-long-doc, default overridden by num-requests)")
+    # -- Zipf
+    parser.add_argument("--alpha", type=float, default=None,
+                        help="Zipf alpha parameter (zipf-stress)")
+    parser.add_argument("--num-hot-blocks", type=int, default=None,
+                        help="Hot block pool size (zipf-stress)")
+    parser.add_argument("--num-cold-blocks", type=int, default=None,
+                        help="Cold block pool size (zipf-stress)")
+    parser.add_argument("--blocks-per-request", type=int, default=None,
+                        help="Blocks allocated per request (zipf-stress)")
+    # -- Sliding window
+    parser.add_argument("--window-blocks", type=int, default=None,
+                        help="Window size in blocks (sliding-window)")
+    parser.add_argument("--window-stride", type=int, default=None,
+                        help="Window stride (sliding-window)")
+    parser.add_argument("--recall-probability", type=float, default=None,
+                        help="Recall probability per step (sliding-window)")
+    parser.add_argument("--total-blocks-pool", type=int, default=None,
+                        help="Total block pool (sliding-window)")
+    parser.add_argument("--baseline-output", type=int, default=None,
+                        help="Decode steps per request (sliding-window)")
 
     # Output
     parser.add_argument("--output", "-o", type=str, default=None,
@@ -181,6 +256,8 @@ Examples:
 
     return parser.parse_args(argv)
 
+
+# ── helpers ──────────────────────────────────────
 
 def build_hierarchy(args: argparse.Namespace) -> MemoryHierarchy:
     """Build the memory hierarchy from CLI arguments."""
@@ -209,10 +286,88 @@ def build_hierarchy(args: argparse.Namespace) -> MemoryHierarchy:
     ])
 
 
+def _collect_trace_params(args: argparse.Namespace) -> Dict[str, Any]:
+    """Collect overridden trace parameters from CLI arguments."""
+    params: Dict[str, Any] = {}
+    param_map = {
+        "turns": "turns",
+        "num_sessions": "num_sessions",
+        "system_prompt_tokens": "system_prompt_tokens",
+        "query_tokens": "query_tokens",
+        "response_tokens": "response_tokens",
+        "doc_tokens": "doc_tokens",
+        "num_queries": "num_queries",
+        "alpha": "alpha",
+        "num_hot_blocks": "num_hot_blocks",
+        "num_cold_blocks": "num_cold_blocks",
+        "blocks_per_request": "blocks_per_request",
+        "window_blocks": "window_blocks",
+        "window_stride": "window_stride",
+        "recall_probability": "recall_probability",
+        "total_blocks_pool": "total_blocks_pool",
+        "baseline_output": "baseline_output",
+    }
+    for cli_arg, param_key in param_map.items():
+        val = getattr(args, cli_arg, None)
+        if val is not None:
+            params[param_key] = val
+    if args.seed is not None:
+        params["seed"] = args.seed
+    return params
+
+
+def _print_trace_list() -> None:
+    """Pretty-print all available trace scenarios."""
+    pad = max(len(m.name) for m in _TRACE_META_CACHE.values()) + 3
+
+    print("\n" + "=" * 72)
+    print("  Available Trace Scenarios — KV Cache Simulator")
+    print("=" * 72)
+
+    for meta in _TRACE_META_CACHE.values():
+        print(f"\n  {meta.name:<{pad}s}  {meta.label}")
+        print(f"  {'':<{pad}s}  {meta.description}")
+        print(f"  {'':<{pad}s}  Real: {meta.real_scenario}")
+        print(f"  {'':<{pad}s}  Goal: {meta.evaluation_purpose}")
+        print(f"  {'':<{pad}s}  LRU weakness: {meta.lru_failure_mode}")
+        print(f"  {'':<{pad}s}  Parameters:")
+        for pname, pdesc in meta.param_descriptions.items():
+            default = meta.default_params.get(pname, "")
+            print(f"  {'':<{pad}s}    --{pname.replace('_', '-')}  ({default}) {pdesc}")
+
+    print("\n" + "=" * 72)
+    print("  Use: python -m src.simulator.cli --trace-type <name> [params...]")
+    print("=" * 72 + "\n")
+
+
+def _print_trace_stats(stats: dict) -> None:
+    """Print trace statistics."""
+    t = stats["trace"]
+    print("  -- Trace Statistics --", file=sys.stderr)
+    print(f"  Events:              {t['num_events']:>10d}", file=sys.stderr)
+    print(f"  Requests:            {t['num_requests']:>10d}", file=sys.stderr)
+    print(f"  Total steps:         {t['total_steps']:>10d}", file=sys.stderr)
+    print(f"  Prefills:            {t['total_prefills']:>10d}", file=sys.stderr)
+    print(f"  Decodes:             {t['total_decodes']:>10d}", file=sys.stderr)
+    print(f"  Blocks allocated:    {t['total_blocks_allocated']:>10d}", file=sys.stderr)
+    print(f"  Max concurrent reqs: {t['max_concurrent_requests']:>10d}", file=sys.stderr)
+
+    rl = stats["request_lengths"]
+    print(f"  Prompt tokens:       min={rl['prompt']['min']}  "
+          f"max={rl['prompt']['max']}  "
+          f"mean={rl['prompt']['mean']}", file=sys.stderr)
+    print(f"  Output tokens:       min={rl['output']['min']}  "
+          f"max={rl['output']['max']}  "
+          f"mean={rl['output']['mean']}", file=sys.stderr)
+    print(file=sys.stderr)
+
+
+# ── main ─────────────────────────────────────────
+
 def main(argv: Optional[list] = None) -> int:
     args = parse_args(argv)
 
-    # Special: list models and exit
+    # Special: list models
     if args.list_models:
         print("Available model presets:")
         for key, name in list_models().items():
@@ -222,7 +377,12 @@ def main(argv: Optional[list] = None) -> int:
                   f"{cfg.head_dim}D  ~{bpk:.1f} MB/block")
         return 0
 
-    # Build components
+    # Special: list trace scenarios
+    if args.list_traces:
+        _print_trace_list()
+        return 0
+
+    # ── Build components ──
     model_cfg = get_model_config(args.model)
     model_cfg.block_size = args.block_size
     hierarchy = build_hierarchy(args)
@@ -232,8 +392,30 @@ def main(argv: Optional[list] = None) -> int:
     migration = MIGRATION_POLICIES[args.migration]()
     prefetch = PREFETCH_POLICIES[args.prefetch]()
 
-    # Generate workload
-    if args.simple:
+    # ── Generate workload ──
+    requests = None
+    trace_events: Optional[List[dict]] = None
+
+    if args.trace_type:
+        # Trace scenario mode
+        trace_params = _collect_trace_params(args)
+        trace_events = generate_trace(args.trace_type, **trace_params)
+
+        if args.verbose or args.trace_generate_only:
+            stats = compute_trace_stats(trace_events)
+            _print_trace_stats(stats)
+
+        # Export trace to file
+        if args.trace_output:
+            write_trace_file(trace_events, args.trace_output)
+
+        if args.trace_generate_only:
+            return 0
+
+        # Convert events to Request objects for simulation
+        requests = events_to_requests(trace_events)
+
+    elif args.simple:
         requests = generate_simple_workload(
             num_requests=args.num_requests,
             prompt_len=args.prompt_len_max,
@@ -258,7 +440,7 @@ def main(argv: Optional[list] = None) -> int:
         gen = WorkloadGenerator(seed=args.seed)
         requests = gen.generate(workload_cfg)
 
-    # Create and run engine
+    # ── Create and run engine ──
     engine = SimulationEngine(
         model_cfg=model_cfg,
         hierarchy=hierarchy,
@@ -282,7 +464,9 @@ def main(argv: Optional[list] = None) -> int:
         print(f"CPU: {args.cpu_blocks} blocks, NVMe: {args.nvme_blocks} blocks", file=sys.stderr)
         print(f"Policies: placement={args.placement}, eviction={args.eviction}, "
               f"migration={args.migration}, prefetch={args.prefetch}", file=sys.stderr)
-        print(f"Requests: {args.num_requests}, seed={args.seed}", file=sys.stderr)
+        if args.trace_type:
+            print(f"Trace: {args.trace_type}", file=sys.stderr)
+        print(f"Requests: {len(requests)}, seed={args.seed}", file=sys.stderr)
         print(f"Running simulation...", file=sys.stderr)
 
     engine.run()

@@ -1,3 +1,4 @@
+
 # proj21：面向AI推理负载的异构存储管理系统优化
 
 ## 赛事名称
@@ -50,13 +51,26 @@
 ```text
 .
 ├── docs/                 # 设计、复现、进度、AI使用和参考资料记录
+│   ├── trace-scenarios.md  # Trace 场景设计文档
+│   └── trace-figures.md   # 场景图（用于报告/PPT）
+├── examples/
+│   └── traces/           # 示例 trace JSONL 文件
+│       ├── multi_turn_dialogue.jsonl
+│       ├── rag_long_doc.jsonl
+│       ├── agent_tool_call.jsonl
+│       ├── sliding_window.jsonl
+│       └── zipf_stress.jsonl
 ├── experiments/          # 实验配置、轨迹和结果
 │   └── configs/          # 实验配置文件
 ├── scripts/              # 统一运行入口
 ├── src/
 │   ├── policy/           # KV Cache策略实现（待填）
-│   ├── runtime/          # 推理框架集成与运行时（待填）
-│   └── simulator/        # 轻量级分层存储模拟器 ✅
+│   ├── runtime/          # 推理框架集成与运行时（待填）s
+│   └── simulator/
+│       └── workload/
+│           ├── traces.py   # 5 种标准 Trace 场景生成器
+│           ├── trace.py    # Trace I/O (TraceWriter / TraceReader)
+│           └── generator.py# 合成工作负载生成器 ✅
 │       ├── core/         #   KVBlock, Request, SimulationEngine
 │       ├── memory/       #   MemoryTier, MemoryHierarchy
 │       ├── model/        #   模型配置预设（7个LLM）
