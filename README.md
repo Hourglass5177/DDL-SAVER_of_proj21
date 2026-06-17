@@ -84,26 +84,83 @@
 ## 快速开始
 
 ```bash
-# 运行模拟器（默认参数）
+# ── 信息查询 ──
+
+python -m src.simulator.cli --list-models    # 列出所有可用模型预设
+python -m src.simulator.cli --list-traces    # 列出所有可用 Trace 场景（5 种）
+# 策略列表（通过 --help 查看）:
+#   驱逐(eviction):   lru, lfu, fifo, greedy
+#   放置(placement):  always-gpu, adaptive
+#   迁移(migration):  none, promote-on-access, lazy-demotion
+#   预取(prefetch):   none, sequential, next-token
+
+# ── 快速运行（默认参数）──
+
+# 注：默认使用合成工作负载生成器（32 请求，zipf 分布，poisson 到达）。
+#     如需标准 Trace 场景请加 --trace-type <场景名>。
 python -m src.simulator.cli
 
-# 指定模型和策略
-python -m src.simulator.cli --model llama-7b --eviction lru --prefetch sequential
+# ── 常用参数说明 ──
 
-# 策略对比
-python -m src.simulator.cli --eviction lru  --prefetch sequential --output lru.json
-python -m src.simulator.cli --eviction lfu  --prefetch sequential --output lfu.json
+# 模型与层次结构
+  --model <name>             # 模型预设（默认 qwen2.5-1.5b）
+  --gpu-blocks N             # GPU 容量（block 数）
+  --cpu-blocks N
+  --nvme-blocks N
 
-# 自定义负载
+# 策略（4 类可独立组合）
+  --eviction <policy>        # 驱逐策略
+  --placement <policy>       # 放置策略
+  --migration <policy>       # 迁移策略
+  --prefetch <policy>        # 预取策略
+
+# 合成负载参数（无 --trace-type 时生效）
+  --num-requests N           # 请求数
+  --prompt-len-min/--prompt-len-max N
+  --output-len-min/--output-len-max N
+  --prefix-share-ratio F     # 共享前缀比例
+
+# Trace 场景参数（有 --trace-type 时生效）
+  --trace-type <scene>       # 场景名：multi_turn_dialogue | rag_long_doc |
+                             #          agent_tool_call | sliding_window | zipf_stress
+  --turns N                  # 会话轮次（多轮对话 / Agent）
+  --doc-tokens N             # 文档长度（RAG）
+  --alpha F                  # Zipf 参数（压力测试）
+  --window-blocks N          # 窗口大小（滑动窗口）
+  --recall-probability F     # 回溯概率（滑动窗口）
+
+# 输出控制
+  -o/--output <file.json>    # JSON 结果导出
+  --csv <file.csv>           # 每步时间线 CSV
+  -v/--verbose               # 详细信息
+  --trace-output <file>      # 导出 Trace 文件（JSONL）
+  --trace-generate-only      # 仅生成 Trace，不做模拟
+
+# ── 示例组合 ──
+
+# 策略对比实验
+python -m src.simulator.cli --eviction lru  --prefetch sequential -o lru.json
+python -m src.simulator.cli --eviction lfu  --prefetch sequential -o lfu.json
+
+# Trace 场景模拟
+python -m src.simulator.cli --trace-type multi_turn_dialogue --turns 12
+python -m src.simulator.cli --trace-type rag_long_doc --doc-tokens 4096 --eviction lfu
+python -m src.simulator.cli --trace-type zipf_stress --alpha 1.5 --migration lazy-demotion
+
+# 仅导出 Trace 文件（不做模拟）
 python -m src.simulator.cli \
-  --model qwen2.5-1.5b \
-  --gpu-blocks 128 --cpu-blocks 512 --nvme-blocks 2048 \
+  --trace-type agent_tool_call --turns 8 \
+  --trace-output my_agent_trace.jsonl --trace-generate-only -v
+
+# 完整自定义
+python -m src.simulator.cli \
+  --model qwen2.5-1.5b --gpu-blocks 128 --cpu-blocks 512 --nvme-blocks 2048 \
   --num-requests 32 --prompt-len-max 2048 --output-len-max 1024 \
   --eviction lru --migration promote-on-access --prefetch sequential \
-  --output results.json --csv timeline.csv --verbose
+  -o results.json --csv timeline.csv -v
 
-# 导出所有可用模型
-python -m src.simulator.cli --list-models
+# 通过脚本运行基线
+bash scripts/run_baseline.sh
 
 # 通过脚本运行基线
 bash scripts/run_baseline.sh
