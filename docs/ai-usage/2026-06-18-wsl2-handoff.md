@@ -8,3 +8,4 @@
 - 使用AI辅助检查`proj21-vllm`环境中的PyTorch、vLLM、LMCache、CMake、Ninja和uv版本，并新增`requirements.txt`记录队友复现所需的直接依赖与安装顺序。
 - 使用AI辅助通过Codex沙箱外执行验证`nvidia-smi`、PyTorchCUDA和LMCache`c_ops`后端，并将结果更新到交接和进度文档。
 - 使用AI辅助复验WSL2GPU和基础工具状态，确认非沙箱`nvidia-smi`可用、Codex默认沙箱内GPU访问为假阴性，并同步更新交接与进展文档。
+- 使用AI辅助执行vLLMCLI、PyTorchCUDA和LMCache版本复验，并新增`docs/progress/004-version-freeze.md`记录真实基线版本矩阵。
