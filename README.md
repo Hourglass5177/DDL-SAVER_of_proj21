@@ -33,6 +33,7 @@
 
 - ✅ 仓库初始化，文档和目录骨架搭建
 - ✅ 模块化三层KV Cache模拟器实现（17模块，4类可插拔策略）
+- ✅ 6 种 LMCache 兼容 Trace 场景（含 Beam Search）+ 前缀缓存命中检测
 - ⬜ 真实推理框架集成（vLLM/SGLang）
 - ⬜ 实验室设备正式性能测试
 
@@ -52,14 +53,17 @@
 .
 ├── docs/                 # 设计、复现、进度、AI使用和参考资料记录
 │   ├── trace-scenarios.md  # Trace 场景设计文档
-│   └── trace-figures.md   # 场景图（用于报告/PPT）
+│   ├── trace-figures.md   # 场景图（用于报告/PPT）
+│   ├── progress/          # 阶段进度记录
+│   └── ai-usage/          # AI 工具使用记录
 ├── examples/
-│   └── traces/           # 示例 trace JSONL 文件
+│   └── traces/           # 示例 trace JSONL 文件（LMCache 兼容格式）
 │       ├── multi_turn_dialogue.jsonl
 │       ├── rag_long_doc.jsonl
 │       ├── agent_tool_call.jsonl
 │       ├── sliding_window.jsonl
-│       └── zipf_stress.jsonl
+│       ├── zipf_stress.jsonl
+│       └── beam_search.jsonl
 ├── experiments/          # 实验配置、轨迹和结果
 │   └── configs/          # 实验配置文件
 ├── scripts/              # 统一运行入口
@@ -68,7 +72,7 @@
 │   ├── runtime/          # 推理框架集成与运行时（待填）s
 │   └── simulator/
 │       └── workload/
-│           ├── traces.py   # 5 种标准 Trace 场景生成器
+│           ├── traces.py   # 6 种标准 Trace 场景生成器（LMCache 兼容格式）
 │           ├── trace.py    # Trace I/O (TraceWriter / TraceReader)
 │           └── generator.py# 合成工作负载生成器 ✅
 │       ├── core/         #   KVBlock, Request, SimulationEngine
@@ -87,7 +91,7 @@
 # ── 信息查询 ──
 
 python -m src.simulator.cli --list-models    # 列出所有可用模型预设
-python -m src.simulator.cli --list-traces    # 列出所有可用 Trace 场景（5 种）
+python -m src.simulator.cli --list-traces    # 列出所有可用 Trace 场景（6 种）
 # 策略列表（通过 --help 查看）:
 #   驱逐(eviction):   lru, lfu, fifo, greedy
 #   放置(placement):  always-gpu, adaptive
@@ -122,12 +126,17 @@ python -m src.simulator.cli
 
 # Trace 场景参数（有 --trace-type 时生效）
   --trace-type <scene>       # 场景名：multi_turn_dialogue | rag_long_doc |
-                             #          agent_tool_call | sliding_window | zipf_stress
+                             #          agent_tool_call | sliding_window |
+                             #          zipf_stress | beam_search
   --turns N                  # 会话轮次（多轮对话 / Agent）
   --doc-tokens N             # 文档长度（RAG）
   --alpha F                  # Zipf 参数（压力测试）
   --window-blocks N          # 窗口大小（滑动窗口）
   --recall-probability F     # 回溯概率（滑动窗口）
+  --num-beams N              # Beam 数量（beam search）
+  --beam-steps N             # 幸存 beam 解码步数（beam search）
+  --prune-ratio F            # 剪枝比例（beam search）
+  --branch-beams N           # 分支 beam 数（beam search）
 
 # 输出控制
   -o/--output <file.json>    # JSON 结果导出
@@ -146,6 +155,7 @@ python -m src.simulator.cli --eviction lfu  --prefetch sequential -o lfu.json
 python -m src.simulator.cli --trace-type multi_turn_dialogue --turns 12
 python -m src.simulator.cli --trace-type rag_long_doc --doc-tokens 4096 --eviction lfu
 python -m src.simulator.cli --trace-type zipf_stress --alpha 1.5 --migration lazy-demotion
+python -m src.simulator.cli --trace-type beam_search --num-beams 4 --gpu-blocks 32
 
 # 仅导出 Trace 文件（不做模拟）
 python -m src.simulator.cli \

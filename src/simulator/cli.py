@@ -44,7 +44,7 @@ from src.simulator.workload.traces import (
     list_traces,
     get_trace_meta,
     generate_trace,
-    events_to_requests,
+    records_to_requests,
     write_trace_file,
     compute_trace_stats,
 )
@@ -243,6 +243,19 @@ Examples:
                         help="Total block pool (sliding-window)")
     parser.add_argument("--baseline-output", type=int, default=None,
                         help="Decode steps per request (sliding-window)")
+    # -- Beam search
+    parser.add_argument("--num-beams", type=int, default=None,
+                        help="Number of beams (beam-search)")
+    parser.add_argument("--prompt-tokens", type=int, default=None,
+                        help="Shared prompt length in tokens (beam-search)")
+    parser.add_argument("--beam-steps", type=int, default=None,
+                        help="Survivor beam decode steps (beam-search)")
+    parser.add_argument("--prune-ratio", type=float, default=None,
+                        help="Fraction of beams pruned (beam-search)")
+    parser.add_argument("--prune-at-step", type=int, default=None,
+                        help="Step at which pruning happens (beam-search)")
+    parser.add_argument("--branch-beams", type=int, default=None,
+                        help="New beams branching from survivors (beam-search)")
 
     # Output
     parser.add_argument("--output", "-o", type=str, default=None,
@@ -306,6 +319,13 @@ def _collect_trace_params(args: argparse.Namespace) -> Dict[str, Any]:
         "recall_probability": "recall_probability",
         "total_blocks_pool": "total_blocks_pool",
         "baseline_output": "baseline_output",
+        # -- Beam search
+        "num_beams": "num_beams",
+        "prompt_tokens": "prompt_tokens",
+        "beam_steps": "beam_steps",
+        "prune_ratio": "prune_ratio",
+        "prune_at_step": "prune_at_step",
+        "branch_beams": "branch_beams",
     }
     for cli_arg, param_key in param_map.items():
         val = getattr(args, cli_arg, None)
@@ -341,16 +361,17 @@ def _print_trace_list() -> None:
 
 
 def _print_trace_stats(stats: dict) -> None:
-    """Print trace statistics."""
+    """Print trace statistics for LMCache-like records."""
     t = stats["trace"]
     print("  -- Trace Statistics --", file=sys.stderr)
-    print(f"  Events:              {t['num_events']:>10d}", file=sys.stderr)
     print(f"  Requests:            {t['num_requests']:>10d}", file=sys.stderr)
-    print(f"  Total steps:         {t['total_steps']:>10d}", file=sys.stderr)
-    print(f"  Prefills:            {t['total_prefills']:>10d}", file=sys.stderr)
-    print(f"  Decodes:             {t['total_decodes']:>10d}", file=sys.stderr)
-    print(f"  Blocks allocated:    {t['total_blocks_allocated']:>10d}", file=sys.stderr)
-    print(f"  Max concurrent reqs: {t['max_concurrent_requests']:>10d}", file=sys.stderr)
+    print(f"  Prompt tokens:       {t['total_prompt_tokens']:>10d}", file=sys.stderr)
+    print(f"  Output tokens:       {t['total_output_tokens']:>10d}", file=sys.stderr)
+    print(f"  Total chunks:        {t['total_chunks']:>10d}", file=sys.stderr)
+    print(f"  Unique chunks:       {t['num_unique_chunks']:>10d}", file=sys.stderr)
+    print(f"  Chunk reuse ratio:   {t['chunk_reuse_ratio']:>10.4f}", file=sys.stderr)
+    print(f"  Prefix reuse ratio:  {t['prefix_reuse_ratio']:>10.4f}", file=sys.stderr)
+    print(f"  Chunk size:          {t['chunk_size']:>10d}", file=sys.stderr)
 
     rl = stats["request_lengths"]
     print(f"  Prompt tokens:       min={rl['prompt']['min']}  "
@@ -399,21 +420,21 @@ def main(argv: Optional[list] = None) -> int:
     if args.trace_type:
         # Trace scenario mode
         trace_params = _collect_trace_params(args)
-        trace_events = generate_trace(args.trace_type, **trace_params)
+        trace_records = generate_trace(args.trace_type, **trace_params)
 
         if args.verbose or args.trace_generate_only:
-            stats = compute_trace_stats(trace_events)
+            stats = compute_trace_stats(trace_records)
             _print_trace_stats(stats)
 
         # Export trace to file
         if args.trace_output:
-            write_trace_file(trace_events, args.trace_output)
+            write_trace_file(trace_records, args.trace_output)
 
         if args.trace_generate_only:
             return 0
 
-        # Convert events to Request objects for simulation
-        requests = events_to_requests(trace_events)
+        # Convert records to Request objects for simulation
+        requests = records_to_requests(trace_records)
 
     elif args.simple:
         requests = generate_simple_workload(

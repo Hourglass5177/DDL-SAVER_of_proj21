@@ -76,6 +76,10 @@ class MetricsCollector:
         self.prefetch_issued: int = 0
         self.prefetch_used: int = 0
 
+        # Prefix cache (chunk-hash based) metrics
+        self.prefix_hits: int = 0
+        self.prefix_misses: int = 0
+
         # Per-step timeline
         self.timeline: List[StepRecord] = []
         self._current_step: Optional[StepRecord] = None
@@ -139,6 +143,16 @@ class MetricsCollector:
             self._current_step.misses += 1
             self._current_step.total_accesses += 1
             self._current_step.latency_us += latency_us
+
+    # ---- prefix cache recording ----
+
+    def record_prefix_hits(self, count: int) -> None:
+        """Record prefix cache hits (chunk hashes that matched existing blocks)."""
+        self.prefix_hits += count
+
+    def record_prefix_misses(self, count: int) -> None:
+        """Record prefix cache misses (chunk hashes that required new blocks)."""
+        self.prefix_misses += count
 
     # ---- migration recording ----
 
@@ -255,6 +269,14 @@ class MetricsCollector:
                 "avg_latency_us": (
                     round(self._prefill_total_latency_us / self._prefill_count, 2)
                     if self._prefill_count else 0.0
+                ),
+            },
+            "prefix_cache": {
+                "hits": self.prefix_hits,
+                "misses": self.prefix_misses,
+                "total": self.prefix_hits + self.prefix_misses,
+                "hit_rate": (
+                    round(self.prefix_hits / max(1, self.prefix_hits + self.prefix_misses), 4)
                 ),
             },
             "requests": {

@@ -11,7 +11,8 @@ from src.simulator.workload.traces import (
     list_traces,
     get_trace_meta,
     generate_trace,
-    events_to_requests,
+    records_to_requests,
+    events_to_requests,  # backward-compatible alias
     write_trace_file,
     read_trace_file,
     compute_trace_stats,
@@ -27,6 +28,7 @@ __all__ = [
     "list_traces",
     "get_trace_meta",
     "generate_trace",
+    "records_to_requests",
     "events_to_requests",
     "write_trace_file",
     "read_trace_file",
