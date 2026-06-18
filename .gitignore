@@ -51,3 +51,8 @@ experiments/results/*
 *.jsonl
 *.csv
 *.parquet
+
+# Reference and connector files
+vllm_kv_connector_v1_reference.md
+lmcache_connector_v1.py
+lmcache_lookup_hash_data_format.md

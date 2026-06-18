@@ -1,8 +1,9 @@
 """Trace scenario generators for KV Cache simulation.
 
 Each generator produces a synthetic workload that models a specific LLM
-inference scenario.  Traces can be exported to JSONL files via TraceWriter
-or converted to Request objects for direct engine simulation.
+inference scenario.  Traces are exported in LMCache-compatible lookup-hash
+JSONL format (one record per request, with chain-prefix chunk hashes) and
+can be converted to Request objects for direct engine simulation.
 
 Scenario inventory:
   multi_turn_dialogue   — Growing conversation history (chat)
@@ -15,13 +16,14 @@ Usage::
 
     from src.simulator.workload.traces import generate_trace, list_traces
 
-    events = generate_trace("multi_turn_dialogue", turns=12)
-    requests = events_to_requests(events)
+    records = generate_trace("multi_turn_dialogue", turns=12)
+    requests = records_to_requests(records)
     engine.submit_requests(requests)
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 import sys
@@ -32,86 +34,158 @@ from src.simulator.core.request import Request
 
 
 # ──────────────────────────────────────────────
-#  Trace event type helpers
+#  Chain-prefix hash utilities (LMCache-compatible)
 # ──────────────────────────────────────────────
 
-PREFILL = "prefill"
-DECODE = "decode"
-FINISH = "finish"
+# Initial hash value (32 zero bytes → 64 hex chars → we use first 16)
+NONE_HASH = "0" * 64
 
 
-def _make_prefill(step: int, rid: str, block_ids: List[int],
-                  prompt_len: int, output_len: int) -> dict:
-    return {
-        "type": PREFILL,
-        "step": step,
-        "request_id": rid,
-        "block_ids": list(block_ids),
-        "prompt_len": prompt_len,
-        "output_len": output_len,
-    }
+def _chain_hash(prev_hash: str, content_id: int, chunk_idx: int) -> str:
+    """Compute one chain-prefix chunk hash.
 
+    Hash = SHA-256(prev_hash_bytes | content_id | chunk_idx) → hex digest.
 
-def _make_decode(step: int, rid: str, block_ids: List[int]) -> dict:
-    return {
-        "type": DECODE,
-        "step": step,
-        "request_id": rid,
-        "block_ids": list(block_ids),
-    }
+    The chain-prefix property ensures that two requests sharing the same
+    content prefix will produce identical chunk_hashes for the shared
+    portion, enabling prefix cache hit detection in the simulator.
 
+    Args:
+        prev_hash: Hex string of the previous chunk's hash (64 chars).
+        content_id: Unique identifier for this content segment.
+        chunk_idx: Index of this chunk within the content segment.
 
-def _make_finish(step: int, rid: str) -> dict:
-    return {"type": FINISH, "step": step, "request_id": rid}
-
-
-# ──────────────────────────────────────────────
-#  Core helper — simulate one request's lifecycle
-# ──────────────────────────────────────────────
-
-def _simulate_request_events(
-    rid: str,
-    prompt_len: int,
-    output_len: int,
-    block_size: int,
-    arrival_step: int,
-    next_block_id: int,
-) -> Tuple[List[dict], int]:
-    """Generate trace events for a single request.
-
-    Returns (events, next_available_block_id).
+    Returns:
+        64-character hex digest string.
     """
-    events: List[dict] = []
-    bid = next_block_id
-    initial_blocks = (prompt_len + block_size - 1) // block_size
-    allocated = list(range(bid, bid + initial_blocks))
-    bid += initial_blocks
+    h = hashlib.sha256()
+    h.update(bytes.fromhex(prev_hash))
+    h.update(content_id.to_bytes(8, "big", signed=True))
+    h.update(chunk_idx.to_bytes(4, "big", signed=True))
+    return h.hexdigest()
 
-    # Prefill
-    events.append(_make_prefill(arrival_step, rid, allocated,
-                                prompt_len, output_len))
 
-    # Decode steps
-    blocks = initial_blocks  # number of blocks at start of decode
-    for d in range(1, output_len + 1):
-        step = arrival_step + d
-        # Read: all currently allocated blocks
-        events.append(_make_decode(step, rid,
-                                   list(range(next_block_id,
-                                              next_block_id + blocks))))
-        # After read, advance decode and maybe allocate new block
-        if (prompt_len + d) % block_size == 0:
-            blocks += 1
-            bid += 1
+def _segments_to_hashes(
+    segments: List[Tuple[int, int]],
+    chunk_size: int,
+    prev_hash: str = NONE_HASH,
+) -> List[str]:
+    """Convert content segments to chain-prefix chunk hashes.
 
-    # Finish
-    events.append(_make_finish(arrival_step + output_len, rid))
-    return events, bid
+    Each segment is (content_id, num_tokens).  Chunks within a segment
+    are numbered starting from 0.  Only complete chunks are emitted;
+    trailing tokens that don't fill a full chunk are dropped, matching
+    LMCache's ``seq_len // chunk_size`` behavior.
+
+    Args:
+        segments: Sequence of (content_id, num_tokens) defining the
+                  content.  Repeated content_ids produce different
+                  hashes because chunk_idx continues from previous.
+        chunk_size: Tokens per KV chunk.
+        prev_hash: Hash to chain from (NONE_HASH for a fresh sequence,
+                   or the last hash of a prefix to extend it).
+
+    Returns:
+        List of hex hash strings, one per complete chunk.
+    """
+    hashes: List[str] = []
+    h = prev_hash
+    for cid, ntoks in segments:
+        n_chunks = ntoks // chunk_size  # only complete chunks
+        for c in range(n_chunks):
+            h = _chain_hash(h, cid, c)
+            hashes.append("0x" + h)
+    return hashes
+
+
+def _make_record(
+    request_id: str,
+    segments: List[Tuple[int, int]],
+    output_len: int,
+    chunk_size: int,
+    arrival_step: int,
+    model_name: str = "qwen2.5-1.5b",
+    dtypes: List[str] | None = None,
+    shapes: List[List[int]] | None = None,
+    prev_hash: str = NONE_HASH,
+    decode_segments: List[Tuple[int, int]] | None = None,
+) -> dict:
+    """Build one LMCache-like trace record from content segments.
+
+    Args:
+        request_id: Unique request identifier.
+        segments: Sequence of (content_id, num_tokens) defining the
+                  prompt content.
+        output_len: Number of decode tokens to generate (extension
+                    field for simulation, not in upstream LMCache).
+        chunk_size: Tokens per KV chunk.
+        arrival_step: Simulation step when the request arrives.
+        model_name: Model identifier (metadata).
+        dtypes: KV tensor dtypes (metadata for byte-size calculation).
+        shapes: KV tensor shapes (metadata for byte-size calculation).
+        prev_hash: Hash to chain from, for extending an existing prefix.
+        decode_segments: Optional (content_id, num_tokens) for decode
+            tokens.  When provided, chunk_hashes include both prompt
+            and decode chunks so that branch/child requests can detect
+            prefix hits on parent decode blocks (beam search).
+
+    Returns:
+        A dict with the LMCache lookup_hash schema plus ``output_len``.
+    """
+    if dtypes is None:
+        dtypes = ["fp16"]
+    if shapes is None:
+        shapes = [[28, chunk_size, 128]]
+
+    prompt_hashes = _segments_to_hashes(segments, chunk_size, prev_hash=prev_hash)
+    prompt_tokens = sum(nt for _, nt in segments)
+
+    # Extend with decode hashes if provided (for beam search branching)
+    if decode_segments:
+        last_hash = prompt_hashes[-1][2:] if prompt_hashes else prev_hash  # strip "0x"
+        decode_hashes = _segments_to_hashes(
+            decode_segments, chunk_size, prev_hash=last_hash,
+        )
+        all_hashes = prompt_hashes + decode_hashes
+        total_seq_len = prompt_tokens + sum(nt for _, nt in decode_segments)
+    else:
+        all_hashes = prompt_hashes
+        total_seq_len = prompt_tokens
+
+    return {
+        "timestamp": float(arrival_step),
+        "request_id": request_id,
+        "model_name": model_name,
+        "chunk_size": chunk_size,
+        "seq_len": total_seq_len,
+        "prompt_tokens": prompt_tokens,
+        "output_len": output_len,
+        "dtypes": list(dtypes),
+        "shapes": [list(s) for s in shapes],
+        "chunk_hashes": all_hashes,
+    }
 
 
 # ──────────────────────────────────────────────
 #  Scenario generators
 # ──────────────────────────────────────────────
+#
+#  Each generator models content as (content_id, num_tokens) segments
+#  and produces one LMCache-like record per request.  A global content-id
+#  counter ensures each unique piece of content gets a distinct id, making
+#  chain-prefix chunk hashes correctly reflect prefix relationships:
+#  same prefix → same chunk_hashes → engine detects cache hits.
+
+_CID_SYSTEM = 0  # reserved: system prompt / fixed prefix base
+
+
+def _next_cids(n: int) -> List[int]:
+    """Allocate *n* fresh content ids (not thread-safe, but fine for generators)."""
+    global _CID_SYSTEM
+    ids = list(range(_CID_SYSTEM, _CID_SYSTEM + n))
+    _CID_SYSTEM += n
+    return ids
+
 
 def generate_multi_turn_dialogue(
     *,
@@ -124,11 +198,22 @@ def generate_multi_turn_dialogue(
     arrival_interval: int = 10,
     seed: int = 42,
 ) -> List[dict]:
-    """Multi-turn dialogue trace.
+    """Multi-turn dialogue trace — LMCache lookup-hash format.
 
     **Real scenario**: ChatGPT/Claude 等多轮对话。每轮的用户输入
     (query) + 模型回复 (response) 追加到历史中，下一轮的 prompt
     包含所有历史。
+
+    **Content model**::
+
+        cid=0:      system prompt
+        cid=1,2:    session-0  turn-0 query, response
+        cid=3,4:    session-0  turn-1 query, response
+        …
+
+    Turn T segments = system + all (query, response) pairs for turns < T
+                     + current query.  Chain-prefix hashing guarantees
+                     Turn T+1 shares the first N hashes with Turn T.
 
     **Cache stress**: 上下文窗口持续增长, 工作集会膨胀至远超
     GPU 容量, 迫使大量 block 级联驱逐到 CPU / NVMe。
@@ -137,33 +222,42 @@ def generate_multi_turn_dialogue(
     早期历史块被批量驱逐, 无法区分"语义重要"的历史与"可丢弃"的历史。
     """
     rng = random.Random(seed)
-    events: List[dict] = []
-    next_id = 0
+    records: List[dict] = []
 
-    total_turns = num_sessions * turns
-    turn_duration = response_tokens  # steps this turn's request is active
+    turn_duration = response_tokens
     session_stride = (turn_duration + arrival_interval) // max(1, num_sessions)
 
     for session in range(num_sessions):
-        context_tokens = system_prompt_tokens  # grows each turn
+        # Each turn contributes two content segments: query + response
+        # We pre-allocate content ids so session 0 turn 0 gets (1,2),
+        # turn 1 gets (3,4), etc.
+        base_cid = 1 + session * turns * 2
+        accumulated_segments: List[Tuple[int, int]] = [(0, system_prompt_tokens)]
         session_offset = session * session_stride
 
         for turn in range(turns):
             rid = f"session-{session:02d}-turn-{turn:02d}"
-            prompt_len = context_tokens + query_tokens
-            output_len = response_tokens
+            cid_query = base_cid + turn * 2
+            cid_response = base_cid + turn * 2 + 1
+
+            # This turn's prompt: accumulated history + this query
+            prompt_segments = accumulated_segments + [(cid_query, query_tokens)]
             arrival = session_offset + turn * (turn_duration + arrival_interval) + 1
 
-            ev, next_id = _simulate_request_events(
-                rid, prompt_len, output_len, block_size, arrival, next_id,
-            )
-            events.extend(ev)
+            records.append(_make_record(
+                request_id=rid,
+                segments=prompt_segments,
+                output_len=response_tokens,
+                chunk_size=block_size,
+                arrival_step=arrival,
+            ))
 
-            # Update context for next turn
-            context_tokens += query_tokens + response_tokens
+            # Update accumulated segments for next turn
+            accumulated_segments.append((cid_query, query_tokens))
+            accumulated_segments.append((cid_response, response_tokens))
 
-    events.sort(key=lambda e: (e["step"], e["type"]))
-    return events
+    records.sort(key=lambda r: r["timestamp"])
+    return records
 
 
 def generate_rag_long_doc(
@@ -176,39 +270,44 @@ def generate_rag_long_doc(
     arrival_interval: int = 5,
     seed: int = 42,
 ) -> List[dict]:
-    """RAG long-document trace.
+    """RAG long-document trace — LMCache lookup-hash format.
 
     **Real scenario**: 多个用户/请求共享同一篇长文档作为上下文前缀,
     每个人提出不同的问题。文档 block 被所有请求频繁复用。
 
+    **Content model**::
+
+        cid=0:   shared document
+        cid=1..N: each unique query
+
+    All requests share cid=0 → identical first K chunk_hashes.
+
     **Cache stress**: 文档很长 (数千 block), 与多个并发请求的
-    decode block 竞争 GPU 容量。文档 block 理论上"热" (多请求复用),
-    但 LRU 无法感知这种跨请求的热度。
+    decode block 竞争 GPU 容量。
 
     **LRU weakness**: LRU 逐出的是"最久未访问"的 block。
     由于文档 block 占绝大多数且被多请求共享, LRU 会误将文档 block
     逐出, 导致后续请求触发大量 CPU/NVMe 命中甚至 miss。
     """
     rng = random.Random(seed)
-    events: List[dict] = []
-    next_id = 0
-    prompt_len = doc_tokens + query_tokens
-    output_len = response_tokens
+    records: List[dict] = []
 
     for q in range(num_queries):
         rid = f"rag-query-{q:04d}"
-        arrival = q * (output_len + arrival_interval) + 1
-        # Jitter the arrival by ±2 steps
+        arrival = q * (response_tokens + arrival_interval) + 1
         arrival += rng.randint(-2, 2)
         arrival = max(1, arrival)
 
-        ev, next_id = _simulate_request_events(
-            rid, prompt_len, output_len, block_size, arrival, next_id,
-        )
-        events.extend(ev)
+        records.append(_make_record(
+            request_id=rid,
+            segments=[(0, doc_tokens), (q + 1, query_tokens)],
+            output_len=response_tokens,
+            chunk_size=block_size,
+            arrival_step=arrival,
+        ))
 
-    events.sort(key=lambda e: (e["step"], e["type"]))
-    return events
+    records.sort(key=lambda r: r["timestamp"])
+    return records
 
 
 def generate_agent_tool_call(
@@ -225,68 +324,86 @@ def generate_agent_tool_call(
     arrival_interval: int = 15,
     seed: int = 42,
 ) -> List[dict]:
-    """Agent tool-call trace.
+    """Agent tool-call trace — LMCache lookup-hash format.
 
     **Real scenario**: LLM agent (Claude 工具调用, OpenAI
     function calling 等)。每次工具调用结果被追加到上下文,
     下一轮使用时 system prompt + 工具描述 + 执行历史全部在 prompt 中。
 
-    **Cache stress**: system prompt (1K) + 工具描述 (2K) 是固定前缀,
-    每轮工具调用结果 (512) 不断追加。 多 session 并发时固定前缀
-    的复用带来大量跨请求访问。
+    **Content model**::
 
-    **LRU weakness**: 固定前缀 block 虽然频繁访问, 但 LRU 可能将
-    其逐出以给"新" block 腾空间; 而新 block (工具结果) 只在当前
-    轮次活跃, 之后不再访问。 LRU 无法区分"永久热"和"一次性热"。
+        cid=0: system prompt
+        cid=1: tool descriptions
+        cid=2+: per-turn query, response, tool_result, post_response
+
+    Fixed prefix (cid 0,1) is shared across all turns and sessions.
+
+    **Cache stress**: 固定前缀 block 虽然频繁访问, 但 LRU 可能将
+    其逐出以给"新" block 腾空间。
+
+    **LRU weakness**: LRU 无法区分"永久热"(固定前缀)和"一次性热"
+    (工具结果)。
     """
     rng = random.Random(seed)
-    events: List[dict] = []
-    next_id = 0
+    records: List[dict] = []
 
     turn_duration = response_tokens + post_tool_tokens
     session_stride = (turn_duration + arrival_interval) // max(1, num_sessions)
 
     for session in range(num_sessions):
-        # Fixed prefix: system + tool descriptions
-        fixed_prefix_tokens = system_prompt_tokens + tool_desc_tokens
-        context_tokens = fixed_prefix_tokens
+        # Content ids: system=0, tool_desc=1, then 4 per turn
+        base_cid = 2 + session * turns * 4
+        fixed_segments: List[Tuple[int, int]] = [
+            (0, system_prompt_tokens),
+            (1, tool_desc_tokens),
+        ]
+        accumulated_segments = list(fixed_segments)
         session_offset = session * session_stride
 
         for turn in range(turns):
             rid = f"agent-{session:02d}-turn-{turn:02d}"
+            cid_q = base_cid + turn * 4
+            cid_r = cid_q + 1
+            cid_t = cid_q + 2
+            cid_p = cid_q + 3
 
-            # Turn i prompt = fixed prefix + all previous tool results + this query
-            prompt_len = context_tokens + query_tokens
-
-            # Two decode phases: tool-call reasoning + post-tool response
-            phase1_output = response_tokens
-            phase2_output = post_tool_tokens
-
+            # Phase 1: accumulated + query → tool-call reasoning
+            phase1_segments = accumulated_segments + [(cid_q, query_tokens)]
             arrival = session_offset + turn * (turn_duration + arrival_interval) + 1
 
-            # Phase 1: generate tool call + reasoning (response_tokens tokens)
-            ev1, next_id = _simulate_request_events(
-                f"{rid}-phase1", prompt_len, phase1_output,
-                block_size, arrival, next_id,
+            records.append(_make_record(
+                request_id=f"{rid}-phase1",
+                segments=phase1_segments,
+                output_len=response_tokens,
+                chunk_size=block_size,
+                arrival_step=arrival,
+            ))
+
+            # Phase 2: phase1 + response + tool_result → post-tool response
+            phase2_segments = (
+                phase1_segments
+                + [(cid_r, response_tokens), (cid_t, tool_result_tokens)]
             )
-            events.extend(ev1)
+            arrival2 = arrival + response_tokens + 1
 
-            # After tool result, context grows
-            context_after_tool = prompt_len + phase1_output + tool_result_tokens
+            records.append(_make_record(
+                request_id=f"{rid}-phase2",
+                segments=phase2_segments,
+                output_len=post_tool_tokens,
+                chunk_size=block_size,
+                arrival_step=arrival2,
+            ))
 
-            # Phase 2: post-tool continuation
-            arrival2 = arrival + phase1_output + 1
-            ev2, next_id = _simulate_request_events(
-                f"{rid}-phase2", context_after_tool, phase2_output,
-                block_size, arrival2, next_id,
-            )
-            events.extend(ev2)
+            # Accumulate for next turn
+            accumulated_segments.extend([
+                (cid_q, query_tokens),
+                (cid_r, response_tokens),
+                (cid_t, tool_result_tokens),
+                (cid_p, post_tool_tokens),
+            ])
 
-            # Update context for next turn (each turn adds: query + response + tool_result + post_response)
-            context_tokens += query_tokens + phase1_output + tool_result_tokens + phase2_output
-
-    events.sort(key=lambda e: (e["step"], e["type"]))
-    return events
+    records.sort(key=lambda r: r["timestamp"])
+    return records
 
 
 def generate_sliding_window(
@@ -302,11 +419,16 @@ def generate_sliding_window(
     arrival_interval: int = 20,
     seed: int = 42,
 ) -> List[dict]:
-    """Sliding-window with occasional recall trace.
+    """Sliding-window with occasional recall — LMCache lookup-hash format.
 
     **Real scenario**: LLM 在长上下文推理 (代码库分析、长文档
-    问答)。大部分注意力集中在局部窗口内, 但偶尔引用早期内容
-    ("你之前的回答中提到...")。
+    问答)。大部分注意力集中在局部窗口内, 但偶尔引用早期内容。
+
+    **Content model**::
+
+        Each logical block in the pool gets a unique content_id.
+        The prompt for request i covers pool_blocks content segments.
+        Requests share content_ids where their pools overlap.
 
     **Cache stress**: 窗口滑动导致旧 block 逐渐变冷,
     偶发的回溯访问 (recall) 测试缓存是否能保留"看起来冷但还会用到"
@@ -314,86 +436,32 @@ def generate_sliding_window(
 
     **LRU weakness**: LRU 在窗口滑动时持续逐出冷 block,
     recall 发生时这些 block 已从 GPU→CPU→NVMe→丢失。
-    一个带长期记忆的缓存可以通过保留少量"语义热点"显著降低 recall 延迟。
-
-    **Mechanism**:
-      - 每 *output_steps* 步切换一次窗口位置, 窗口向前滑动
-        *window_stride* 个 block.
-      - 大部分 decode 步骤访问窗口内的 block (按 block_size 对齐).
-      - 以 *recall_probability* 概率在 decode 中混入若干个
-        窗口之外的旧 block (recall).
     """
     rng = random.Random(seed)
-    events: List[dict] = []
-    next_id = 0
+    records: List[dict] = []
+
+    pool_blocks = total_blocks_pool // num_requests
 
     for req_idx in range(num_requests):
         rid = f"slider-{req_idx:02d}"
-        base_offset = req_idx * (total_blocks_pool // num_requests)
-        output_len = baseline_output
         arrival = req_idx * arrival_interval + 1
 
-        # We model each request as having a 'prompt' that provides its base
-        # block pool, and decode steps that only access a sliding window
-        # over those blocks.  We simulate this with a single prefill for
-        # the entire pool, then decode steps that access subsets.
+        # Each logical block gets a unique content_id.
+        # Requests that share pool ranges will share chunk_hashes for
+        # those blocks (prefix reuse).
+        base_cid = req_idx * pool_blocks
+        segments = [(base_cid + i, block_size) for i in range(pool_blocks)]
 
-        # Prefill: allocate the full block pool (the model has seen all this content)
-        pool_blocks = total_blocks_pool // num_requests
-        prompt_tokens = pool_blocks * block_size
-        num_prompt_blocks = (prompt_tokens + block_size - 1) // block_size
+        records.append(_make_record(
+            request_id=rid,
+            segments=segments,
+            output_len=baseline_output,
+            chunk_size=block_size,
+            arrival_step=arrival,
+        ))
 
-        # Generate prefill event directly (don't use _simulate_request_events
-        # because we hand-craft decode events with sliding-window logic)
-        prefill_block_ids = list(range(next_id, next_id + num_prompt_blocks))
-        next_id += num_prompt_blocks
-        prefill_event = _make_prefill(arrival, rid,
-                                      prefill_block_ids,
-                                      prompt_tokens, output_len)
-        base_bid = prefill_event["block_ids"][0]
-        pool_bids = list(range(base_bid, base_bid + num_prompt_blocks))
-
-        events.append(prefill_event)
-
-        # Now simulate decode steps with sliding window
-        window_start = base_bid
-        # We choose a series of "active blocks" for each step
-        # Most steps: window [pos, pos+window_blocks)
-        # Some steps: + recall blocks from outside the window
-
-        # Each request has its own block pool starting at base_bid;
-        # the sliding window moves within this pool starting from index 0.
-        current_pos = 0
-
-        for step_idx in range(1, output_len + 1):
-            step = arrival + step_idx
-
-            # Base window: blocks from current_pos to current_pos + window_blocks
-            window_end = min(current_pos + window_blocks, num_prompt_blocks)
-            active = list(range(base_bid + current_pos,
-                                base_bid + window_end))
-
-            # Occasionally shift window
-            if step_idx % max(1, output_len // (total_blocks_pool // window_stride)) == 0:
-                current_pos = min(current_pos + window_stride,
-                                  num_prompt_blocks - window_blocks)
-                current_pos = max(0, current_pos)
-
-            # Recall: with some probability, access an old block outside window
-            if rng.random() < recall_probability:
-                # Pick a block from outside current window
-                outside = [b for b in pool_bids if b not in active]
-                if outside:
-                    recall_count = min(rng.randint(1, 3), len(outside))
-                    recalled = rng.sample(outside, recall_count)
-                    active.extend(recalled)
-
-            events.append(_make_decode(step, rid, sorted(set(active))))
-
-        events.append(_make_finish(arrival + output_len, rid))
-
-    events.sort(key=lambda e: (e["step"], e["type"]))
-    return events
+    records.sort(key=lambda r: r["timestamp"])
+    return records
 
 
 def generate_zipf_stress(
@@ -408,70 +476,188 @@ def generate_zipf_stress(
     block_size: int = 16,
     seed: int = 42,
 ) -> List[dict]:
-    """Zipf / heavy-tail stress test trace.
+    """Zipf / heavy-tail stress test — LMCache lookup-hash format.
 
     **Real scenario**: 非理想访问模式 — 少数热门 block 被高频访问,
     大量冷 block 只被访问一次或几次 (RAG 长尾、社交Feed 热榜等)。
 
-    **Cache stress**: Zipf 分布 (α=1.2) 意味着 ~20% 的 block
-    承担 ~80% 的访问。 高频访问使热门 block 保持 GPU 驻留,
-    但大量的冷访问持续污染缓存, 驱逐频率极高。
+    **Content model**::
 
-    **LRU weakness**: LRU 对突发冷访问敏感 — 一个冷 block 被访问
-    后会被提到 MRU 端, 然后把一个热 block 挤出。 理想策略应该
-    通过频率 (LFU) 或 请求感知 (request-aware) 来抵御这种污染。
+        cid=0..99:     hot  blocks (shared pool, reused across requests)
+        cid=100..5099: cold blocks (each request gets unique cids)
+
+    Hot content_ids repeated across requests → matching chunk_hashes →
+    prefix/partial cache hits for hot blocks.
+
+    **Cache stress**: Zipf 分布 (α=1.2) 意味着 ~20% 的 block
+    承担 ~80% 的访问。大量冷访问持续污染缓存。
+
+    **LRU weakness**: LRU 对单次冷访问敏感 — 冷 block 被访问
+    后会被提到 MRU 端, 然后把一个热 block 挤出。
     """
     rng = random.Random(seed)
-    events: List[dict] = []
-    next_id = 0
+    records: List[dict] = []
 
     total_blocks = num_hot_blocks + num_cold_blocks
 
-    # Pre-generate Zipf-distributed block ids for all accesses
-    # We generate "blocks_per_request" unique blocks per request, each
-    # following a Zipf distribution over the total block space.
+    # Zipf weights over the logical block space
     all_block_ids = list(range(total_blocks))
-
-    # Zipf weights
     weights = [1.0 / (i + 1) ** alpha for i in range(total_blocks)]
     total_w = sum(weights)
     probs = [w / total_w for w in weights]
 
     current_step = 1
+    _next_cold_cid = num_hot_blocks  # cold cids start after hot pool
 
     for req_idx in range(num_requests):
         rid = f"zipf-req-{req_idx:04d}"
         arrival = current_step
         current_step += max(1, int(rng.expovariate(1.0 / arrival_rate)))
 
-        # Select blocks for this request's prompt from Zipf distribution
+        # Select logical block ids from the Zipf distribution
         chosen = set()
         while len(chosen) < blocks_per_request:
             chosen.add(rng.choices(all_block_ids, weights=probs, k=1)[0])
         chosen_blocks = sorted(chosen)
 
-        prompt_len = len(chosen_blocks) * block_size  # one block per 'chunk'
+        # Map to content_ids: hot blocks [0, num_hot_blocks) keep their
+        # index as cid (shared across requests); cold blocks get unique cids
+        segments: List[Tuple[int, int]] = []
+        for blk in chosen_blocks:
+            if blk < num_hot_blocks:
+                cid = blk  # shared hot content
+            else:
+                cid = _next_cold_cid
+                _next_cold_cid += 1
+            segments.append((cid, block_size))
 
-        # The prompt consists of these chosen blocks
-        # We need to map them to sequential block IDs for the simulator
-        prompt_block_ids = list(range(next_id, next_id + len(chosen_blocks)))
-        next_id += len(chosen_blocks)
+        records.append(_make_record(
+            request_id=rid,
+            segments=segments,
+            output_len=output_len,
+            chunk_size=block_size,
+            arrival_step=arrival,
+        ))
 
-        # Prefill
-        events.append(_make_prefill(arrival, rid,
-                                    prompt_block_ids,
-                                    prompt_len, output_len))
+    records.sort(key=lambda r: r["timestamp"])
+    return records
 
-        # Decode: each step accesses all prompt blocks
-        for d in range(1, output_len + 1):
-            step = arrival + d
-            events.append(_make_decode(step, rid,
-                                       list(prompt_block_ids)))
 
-        events.append(_make_finish(arrival + output_len, rid))
+def generate_beam_search(
+    *,
+    num_sessions: int = 3,
+    num_beams: int = 4,
+    prompt_tokens: int = 512,
+    beam_steps: int = 64,
+    prune_ratio: float = 0.5,
+    prune_at_step: int = 16,
+    branch_beams: int = 1,
+    block_size: int = 16,
+    arrival_interval: int = 80,
+    seed: int = 42,
+) -> List[dict]:
+    """Beam search generation — LMCache lookup-hash format.
 
-    events.sort(key=lambda e: (e["step"], e["type"]))
-    return events
+    **Real scenario**: LLM 推理使用 beam search 解码 (机器翻译、语音识别、
+    代码生成等)。每个请求维护 *k* 条候选序列 (beam)，所有 beam 共享
+    prompt prefix，但各自独立解码。每步对 k×vocab 个候选评分，
+    保留 top-k，剪枝低分 beam，幸存 beam 可能产生新的分支。
+
+    **Content model**::
+
+        Session i:
+          prompt:    cid = session_base       (all beams share)
+          Beam 0..S: decode_cid = session_base+1..+S  (survivors, full length)
+          Pruned:    decode_cid = session_base+S+1..  (pruned early)
+          Branch:    shares parent decode prefix, then diverges
+
+    Each beam is a separate record.  All beams in a session share the
+    prompt prefix → identical first K chunk_hashes.  Branch beams share
+    both the prompt AND the parent beam's early decode chunks → even
+    longer shared prefix.
+
+    **Cache stress**:
+      - Prompt blocks: shared by all k beams → extremely hot
+      - Survivor decode blocks: accessed for full beam_steps → hot
+      - Pruned beam decode blocks: accessed briefly then cold → pollute cache
+      - Branch beams add more decode blocks mid-session
+
+    **LRU weakness**:
+      LRU cannot distinguish a pruned beam's decode blocks (one-shot hot
+      for prune_at_step steps, then never accessed again) from a survivor
+      beam's early decode blocks (hot for full beam_steps).  Pruned-beam
+      blocks can evict survivor blocks or prompt blocks, causing misses
+      when survivors continue decoding.
+    """
+    rng = random.Random(seed)
+    records: List[dict] = []
+
+    # Content id allocation: each session gets a block of ids
+    # Session i: prompt = base, then num_beams + branch_beams decode ids
+    cids_per_session = 1 + num_beams + branch_beams
+    num_pruned = max(0, int(num_beams * prune_ratio))
+    num_survivors = num_beams - num_pruned
+
+    for session in range(num_sessions):
+        base_cid = session * cids_per_session
+        prompt_cid = base_cid
+        session_offset = session * arrival_interval
+
+        # Survivor beams: full beam_steps output
+        for b in range(num_survivors):
+            decode_cid = base_cid + 1 + b
+            rid = f"beam-s{session:02d}-b{b:02d}-survivor"
+            arrival = session_offset + 1
+
+            records.append(_make_record(
+                request_id=rid,
+                segments=[(prompt_cid, prompt_tokens)],
+                output_len=beam_steps,
+                chunk_size=block_size,
+                arrival_step=arrival,
+                decode_segments=[(decode_cid, beam_steps)],
+            ))
+
+        # Pruned beams: stop early at prune_at_step
+        for b in range(num_pruned):
+            decode_cid = base_cid + 1 + num_survivors + b
+            rid = f"beam-s{session:02d}-b{num_survivors + b:02d}-pruned"
+            arrival = session_offset + 1
+
+            records.append(_make_record(
+                request_id=rid,
+                segments=[(prompt_cid, prompt_tokens)],
+                output_len=prune_at_step,
+                chunk_size=block_size,
+                arrival_step=arrival,
+                decode_segments=[(decode_cid, prune_at_step)],
+            ))
+
+        # Branch beams: share survivor 0's prompt + early decode prefix,
+        # then diverge with their own decode.
+        for br in range(branch_beams):
+            parent_decode_cid = base_cid + 1  # survivor 0's decode cid
+            branch_decode_cid = base_cid + 1 + num_beams + br
+            rid = f"beam-s{session:02d}-branch{br:02d}"
+            # Branch "prompt" = original prompt + parent's first prune_at_step decode
+            # Branch "decode" = remaining tokens after branching
+            # +2 ensures the parent's decode block exists before the branch arrives
+            arrival = session_offset + prune_at_step + 2
+
+            records.append(_make_record(
+                request_id=rid,
+                segments=[
+                    (prompt_cid, prompt_tokens),
+                    (parent_decode_cid, prune_at_step),
+                ],
+                output_len=beam_steps - prune_at_step,
+                chunk_size=block_size,
+                arrival_step=arrival,
+                decode_segments=[(branch_decode_cid, beam_steps - prune_at_step)],
+            ))
+
+    records.sort(key=lambda r: r["timestamp"])
+    return records
 
 
 # ──────────────────────────────────────────────
@@ -729,6 +915,55 @@ pie title Zipf Access Distribution (α=1.2)
     "Hot 100 blocks" : 80
     'Cold 4900 blocks' : 20""",
     ),
+    "beam_search": TraceMeta(
+        name="beam_search",
+        label="Beam Search 生成",
+        description="多 beam 并行解码，共享 prompt prefix，剪枝+分支",
+        real_scenario="机器翻译 / 语音识别 / 代码生成的 beam search 解码",
+        evaluation_purpose=(
+            "测试缓存策略在『多 beam 共享前缀 + 剪枝 + 分支』模式下的表现。"
+            "理想策略应将共享 prompt 和幸存 beam 的早期 block 保留在 GPU, "
+            "同时快速淘汰被剪枝 beam 的短期 block。"
+        ),
+        lru_failure_mode=(
+            "LRU 无法区分剪枝 beam 的 decode block (仅在 prune_at_step 步内活跃) "
+            "和幸存 beam 的早期 decode block (整个 beam_steps 都需要)。"
+            "剪枝 beam 的 block 在其短暂生命周期内与幸存 beam 的 block "
+            "获得相同的 LRU 热度, 系统性地将长期需要的 block 挤出 GPU。"
+        ),
+        default_params=dict(
+            num_sessions=3,
+            num_beams=4,
+            prompt_tokens=512,
+            beam_steps=64,
+            prune_ratio=0.5,
+            prune_at_step=16,
+            branch_beams=1,
+            arrival_interval=80,
+        ),
+        param_descriptions=dict(
+            num_sessions="独立的 beam search 会话数 (不同 prompt)",
+            num_beams="每会话的 beam 数量 (k)",
+            prompt_tokens="共享 prompt 长度 (tokens)",
+            beam_steps="幸存 beam 的解码步数",
+            prune_ratio="被剪枝的 beam 比例 (0~1)",
+            prune_at_step="剪枝发生的步数 (pruned beam 的 output_len)",
+            branch_beams="剪枝后从幸存 beam 分支的新 beam 数",
+            arrival_interval="会话间到达间隔 (steps)",
+        ),
+        scene_diagram_mermaid="""\
+graph TD
+    P[Shared Prompt<br/>512 tokens] --> B0[Beam 0 survivor<br/>64 steps]
+    P --> B1[Beam 1 survivor<br/>64 steps]
+    P --> B2[Beam 2 pruned<br/>16 steps]
+    P --> B3[Beam 3 pruned<br/>16 steps]
+    B0 --> BR[Branch from B0<br/>48 steps]
+
+    style P fill:#ff6b6b
+    style B2 fill:#ccc
+    style B3 fill:#ccc
+    style BR fill:#ffd93d""",
+    ),
 }
 
 
@@ -738,6 +973,7 @@ GENERATORS: Dict[str, Any] = {
     "agent_tool_call": generate_agent_tool_call,
     "sliding_window": generate_sliding_window,
     "zipf_stress": generate_zipf_stress,
+    "beam_search": generate_beam_search,
 }
 
 
@@ -757,21 +993,24 @@ def get_trace_meta(name: str) -> TraceMeta:
 
 
 def generate_trace(trace_type: str, **overrides) -> List[dict]:
-    """Generate trace events for a named scenario with overridden parameters.
+    """Generate trace records for a named scenario with overridden parameters.
 
     Args:
         trace_type: One of the registered scenario names.
         **overrides: Override any subset of the scenario's default parameters.
 
     Returns:
-        List of event dicts::
+        List of LMCache-like record dicts::
 
-            {"type": "prefill"|"decode"|"finish",
-             "step": int,
+            {"timestamp": float,
              "request_id": str,
-             "block_ids": [int, ...],    # prefill & decode only
-             "prompt_len": int,          # prefill only
-             "output_len": int}          # prefill only
+             "model_name": str,
+             "chunk_size": int,
+             "seq_len": int,
+             "output_len": int,
+             "dtypes": [str, ...],
+             "shapes": [[int, int, int]],
+             "chunk_hashes": [str, ...]}
     """
     if trace_type not in GENERATORS:
         available = ", ".join(GENERATORS)
@@ -790,108 +1029,108 @@ def generate_trace(trace_type: str, **overrides) -> List[dict]:
 #  Trace ↔ Request conversion
 # ──────────────────────────────────────────────
 
-def events_to_requests(events: List[dict]) -> List[Request]:
-    """Convert a list of trace events into Request objects for the engine.
+def records_to_requests(records: List[dict]) -> List[Request]:
+    """Convert LMCache-like trace records into Request objects for the engine.
 
-    Only prefill events are needed — they contain prompt_len, output_len,
-    arrival_step, and request_id.  The engine will allocate its own block IDs
-    during simulation (block IDs in the trace are informational).
+    Each record is one request.  The engine will use chunk_hashes for
+    prefix cache hit detection during prefill and (when decode hashes
+    are present) during decode block allocation.
     """
-    seen: set = set()
     requests: List[Request] = []
-    for ev in events:
-        if ev["type"] != PREFILL:
-            continue
-        rid = ev["request_id"]
+    seen: set = set()
+    for rec in records:
+        rid = rec["request_id"]
         if rid in seen:
             continue
         seen.add(rid)
+        output_len = rec.get("output_len", 0)
+        hashes = rec.get("chunk_hashes", [])
+
+        # Use explicit prompt_tokens if present, otherwise seq_len is the prompt
+        prompt_len = rec.get("prompt_tokens", rec["seq_len"])
+
         requests.append(Request(
             request_id=rid,
-            prompt_len=ev["prompt_len"],
-            max_output_len=ev["output_len"],
-            arrival_step=ev["step"],
+            prompt_len=prompt_len,
+            max_output_len=output_len,
+            arrival_step=int(rec["timestamp"]),
+            chunk_hashes=hashes,
         ))
     requests.sort(key=lambda r: r.arrival_step)
     return requests
+
+
+# Backward-compatible alias
+events_to_requests = records_to_requests
 
 
 # ──────────────────────────────────────────────
 #  Trace I/O (drop-in compatible with TraceWriter format)
 # ──────────────────────────────────────────────
 
-def write_trace_file(events: List[dict], path: str) -> None:
-    """Write trace events to a JSONL file."""
+def write_trace_file(records: List[dict], path: str) -> None:
+    """Write LMCache-like trace records to a JSONL file."""
     with open(path, "w", encoding="utf-8") as f:
-        for ev in events:
-            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
-    print(f"Trace written: {path}  ({len(events)} events)", file=sys.stderr)
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    print(f"Trace written: {path}  ({len(records)} records)", file=sys.stderr)
 
 
 def read_trace_file(path: str) -> List[dict]:
-    """Read trace events from a JSONL file."""
-    events: List[dict] = []
+    """Read LMCache-like trace records from a JSONL file."""
+    records: List[dict] = []
     with open(path, "r", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
-            events.append(json.loads(line))
-    return events
+            records.append(json.loads(line))
+    return records
 
 
 # ──────────────────────────────────────────────
 #  Trace statistics
 # ──────────────────────────────────────────────
 
-def compute_trace_stats(events: List[dict]) -> dict:
-    """Compute summary statistics for a trace event list.
+def compute_trace_stats(records: List[dict]) -> dict:
+    """Compute summary statistics for LMCache-like trace records.
 
     Returns::
 
-        {"num_events": int,
-         "num_requests": int,
-         "total_steps": int,
-         "total_prefills": int,
-         "total_decodes": int,
-         "total_finishes": int,
-         "total_blocks_allocated": int,
-         "max_concurrent_requests": int,
+        {"num_requests": int,
+         "total_prompt_tokens": int,
+         "total_output_tokens": int,
+         "total_chunks": int,
+         "num_unique_chunks": int,
+         "prefix_reuse_ratio": float,
          "request_lengths": {"prompt": {min, max, mean, total},
-                             "output": {min, max, mean, total}},
-         "step_histogram": {step: event_count, ...}}
+                             "output": {min, max, mean, total}}}
     """
-    from collections import Counter
-
-    counts = Counter(ev["type"] for ev in events)
-    steps = sorted({ev["step"] for ev in events})
-    request_ids = set()
-
     prompt_lens: List[int] = []
     output_lens: List[int] = []
-    total_blocks = 0
-    step_active: Dict[int, set] = {}
+    all_hashes: List[str] = []
+    prompt_hashes: List[str] = []
 
-    for ev in events:
-        request_ids.add(ev["request_id"])
-        if ev["type"] == PREFILL:
-            prompt_lens.append(ev["prompt_len"])
-            output_lens.append(ev["output_len"])
-            total_blocks += len(ev["block_ids"])
+    chunk_size = records[0]["chunk_size"] if records else 16
 
-            # Track concurrent requests
-            step = ev["step"]
-            if step not in step_active:
-                step_active[step] = set()
-            step_active[step].add(ev["request_id"])
+    for rec in records:
+        plen = rec["seq_len"]
+        olen = rec.get("output_len", 0)
+        hashes = rec.get("chunk_hashes", [])
 
-        elif ev["type"] == DECODE:
-            step = ev["step"]
-            if step not in step_active:
-                step_active[step] = set()
-            step_active[step].add(ev["request_id"])
+        prompt_lens.append(plen)
+        output_lens.append(olen)
+        all_hashes.extend(hashes)
 
-    max_concurrent = max((len(v) for v in step_active.values()), default=0)
+        # Prompt-only hashes (seq_len tokens / chunk_size)
+        n_prompt_chunks = plen // chunk_size
+        prompt_hashes.extend(hashes[:n_prompt_chunks])
+
+    unique_all = set(all_hashes)
+    unique_prompt = set(prompt_hashes)
+    total_chunks = len(all_hashes)
+    chunk_reuse = 1.0 - len(unique_all) / max(1, total_chunks)
+    prefix_reuse = 1.0 - len(unique_prompt) / max(1, len(prompt_hashes))
 
     def _stats(vals):
         if not vals:
@@ -905,14 +1144,14 @@ def compute_trace_stats(events: List[dict]) -> dict:
 
     return {
         "trace": {
-            "num_events": len(events),
-            "num_requests": len(request_ids),
-            "total_steps": max(steps) - min(steps) if len(steps) > 1 else 0,
-            "total_prefills": counts.get(PREFILL, 0),
-            "total_decodes": counts.get(DECODE, 0),
-            "total_finishes": counts.get(FINISH, 0),
-            "total_blocks_allocated": total_blocks,
-            "max_concurrent_requests": max_concurrent,
+            "num_requests": len(records),
+            "total_prompt_tokens": sum(prompt_lens),
+            "total_output_tokens": sum(output_lens),
+            "total_chunks": total_chunks,
+            "num_unique_chunks": len(unique_all),
+            "chunk_reuse_ratio": round(chunk_reuse, 4),
+            "prefix_reuse_ratio": round(prefix_reuse, 4),
+            "chunk_size": chunk_size,
         },
         "request_lengths": {
             "prompt": _stats(prompt_lens),
