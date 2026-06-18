@@ -10,7 +10,7 @@
 2. 加载算法：决定什么时候加载、加载多少、如何减少带宽瓶颈。
 3. 稀疏化/压缩：减少KV Cache占用量和传输量。
 
-三条线都值得尝试，但不能平均用力。当前优先级是：**驱逐算法做深，加载算法做成组合模块，稀疏化/压缩先调研和模拟，后期视时间接入真实框架。**
+三条线都值得尝试，但不能平均用力。当前工程优先级是：**先跑通vLLM+LMCache和动态Connector；加载/传输作为第一条可落地优化主线，驱逐/放置作为并行策略主线，稀疏化/压缩先调研和模拟。**
 
 ## 1. 赛题分析
 
@@ -96,18 +96,21 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 当前默认主路线是：
 
 ```text
-现有LRU模拟器
-  -> 可配置多级存储模拟器
-  -> 多工作负载trace
-  -> LRU/LFU/FIFO/Random基线
-  -> 自研驱逐策略
-  -> 自适应加载和预取
-  -> 压缩率/稀疏化模拟
-  -> vLLM+LMCache真实验证
+vLLM PagedAttention/APC真实基线
+  -> vLLM+LMCache CPU/file offload真实基线
+  -> 固定vLLM、LMCache和模型版本
+  -> 采集KV Cache事件与真实请求指标
+  -> 将模拟器对齐vLLM KV事件和Connector生命周期
+  -> LRU/LFU/FIFO/Random与LMCache默认策略基线
+  -> 自研驱逐、加载和预取策略
+  -> 通过动态KV Connector或LMCache扩展接入真实系统
+  -> 压缩/稀疏化对照
   -> 组合实验和答辩主线
 ```
 
-这条路线的好处是对初学团队比较稳：先做能掌控的模拟器，再逐步接触真实推理系统。不会一开始就陷入CUDA、vLLM内部实现和大模型环境问题。
+路线调整后的原则是：**不重写PagedAttention，不从零实现完整LMCache，也不让模拟器成为最终系统。** vLLM负责模型推理、调度和GPU内PagedAttention；LMCache作为成熟的多级KV Cache基线和数据移动参考；本队主要在Connector边界、策略层和评测层增加可验证的改进。
+
+模拟器继续保留，但定位改为“策略试验台”。它必须复用真实系统的事件语义和关键参数，先快速筛选策略，再把收益明确的策略接入真实系统。当前自定义的`prefill/decode/finish + block_ids`格式可以保留为兼容输入，但不再作为最终接口标准。
 
 ## 3. 系统模块拆分
 
@@ -115,22 +118,22 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 
 负责人建议：沈茜琳主负责，高致远复核。
 
-这个模块决定模拟器“像不像真实场景”。如果trace只是一串随机访问，策略结果再好也很难说服评委。
+这个模块同时服务真实benchmark和模拟器。工作负载首先是可发送给vLLM的请求序列；trace是vLLM/LMCache运行后产生或由同一规则合成的KV Cache事件流。不能先随意定义一套与vLLM无关的block id，再把它称为真实trace。
 
 任务：
 
-- 设计多轮对话trace：模拟聊天历史不断增长，旧prefix被反复复用。
-- 设计RAG长文档trace：多个请求共享同一篇长文档prefix，但问题部分不同。
-- 设计agent工具调用trace：系统prompt、工具说明、执行历史反复出现。
-- 设计长上下文滑动窗口trace：旧内容逐渐变冷，局部片段可能重新变热。
-- 设计随机/Zipf压力测试trace：检查策略在非理想访问模式下是否退化严重。
-- 记录每种trace的参数、含义、对应真实场景和评测目的。
-- 后期从vLLM或LMCache benchmark日志中提取真实访问特征，反哺模拟器。
+- 设计可直接发送给vLLM的多轮对话、RAG文档问答、agent工具调用、长上下文和Zipf压力工作负载。
+- 使用与目标模型一致的tokenizer，显式控制prefix长度、共享比例、请求到达时间和输出长度。
+- 优先对齐vLLM的`BlockStored`、`BlockRemoved`、`AllBlocksCleared`事件，包括block hash、parent hash、token ids、block size、medium和group信息。
+- 额外记录Connector决策所需的lookup、matched tokens、load、store、finish和传输结果；这些扩展事件必须与真实API调用点一一对应。
+- 合成trace与真实trace使用同一个schema；合成数据只负责扩大场景和控制变量，真实事件负责校准。
+- 记录每种工作负载的参数、含义、对应真实场景和评测目的。
 
 产出：
 
-- trace生成说明；
-- 小型示例trace；
+- 工作负载生成和发送说明；
+- KV事件schema及小型示例trace；
+- vLLM/LMCache事件采集脚本或操作说明；
 - 工作负载对比表；
 - 每种trace对应的评测目的；
 - 后续用于报告和PPT的场景图。
@@ -139,17 +142,22 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 
 - 每种trace都能说明“对应什么LLM推理场景”；
 - 至少有一个trace能稳定暴露LRU不足；
-- trace参数可配置，不需要改代码才能换规模。
+- trace参数可配置，不需要改代码才能换规模；
+- 同一份事件流能被记录器、模拟器和分析脚本读取；
+- 至少采集一份来自真实vLLM+LMCache运行的事件trace。
 
 ### 模块B：多级存储模拟器模块
 
 负责人建议：李金轩主负责，高致远辅助架构。
 
-这个模块是第一阶段工程核心。它不追求完全复刻真实框架，但要把策略比较需要的关键因素放进去。
+这个模块是策略试验台，不是vLLM或LMCache替代品。它不运行模型、不模拟attention kernel，只重放与Connector对齐的事件，比较多级缓存策略。
 
 任务：
 
-- 扩展当前三级LRU模拟器，支持GPU显存、CPU内存、外存三级容量。
+- 将当前请求私有`block_id`模型扩展为内容可识别的block/chunk模型，支持hash、parent hash、token范围、共享引用和所在medium。
+- 区分vLLM page/block粒度与LMCache传输chunk粒度；默认参考vLLM每block 16 tokens、LMCache每chunk 256 tokens，但均可配置。
+- 支持读取vLLM KV事件和本队扩展Connector事件，同时保留旧trace兼容层。
+- 支持GPU显存、CPU内存、外存三级容量。
 - 加入访问延迟、带宽、迁移字节数、block大小、加载批量大小等参数。
 - 支持不同策略以插件形式切换。
 - 统一输出JSON或CSV结果，便于后续绘图和写报告。
@@ -168,6 +176,7 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 验收：
 
 - 能复现实有LRU结果；
+- 能重放真实vLLM/LMCache KV事件；
 - 能一条命令切换策略和trace；
 - 能输出统一格式指标；
 - 能支撑至少三种策略对比。
@@ -176,7 +185,7 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 
 负责人建议：高致远主负责，李金轩实现对比实验。
 
-这是第一主线。驱逐策略回答的问题是：GPU空间不够时，应该赶走谁？
+这是并行策略主线之一。驱逐策略回答的问题是：GPU或低层缓存空间不够时，应该赶走谁或把谁降级？
 
 基础对照策略：
 
@@ -214,7 +223,7 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 
 负责人建议：李金轩主负责，沈茜琳负责资料整理。
 
-这是第二主线。加载策略回答的问题是：发现KV Cache在CPU或外存时，应该加载多少、什么时候加载？
+这是第一条可落地优化主线。LMCache论文已经证明小page传输会严重浪费带宽，因此加载策略直接回答：发现KV Cache在CPU或外存时，是否值得加载、什么时候加载、聚合成多大的chunk？
 
 任务：
 
@@ -246,7 +255,7 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 
 负责人建议：沈茜琳主负责调研，高致远决定是否进入真实系统。
 
-这是第三主线。稀疏化/压缩回答的问题是：能不能让KV Cache本身更小？
+这是高风险加分主线。稀疏化/压缩回答的问题是：能不能让KV Cache本身更小？
 
 任务：
 
@@ -278,15 +287,17 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 
 负责人建议：高致远负责路线，李金轩负责环境和脚本。
 
-这个模块负责证明项目不是只做模拟。真实验证不需要训练模型，只做推理。
+这个模块前置为当前第一工程重点。它不仅负责最终验证，也负责给模拟器提供真实接口、事件、带宽和延迟依据。真实验证不需要训练模型，只做推理。
 
 任务：
 
 - 在WSL2或实验室Ubuntu跑通Transformers小模型推理。
-- 跑通vLLM服务。
-- 跑通vLLM Automatic Prefix Caching。
-- 跑通vLLM KV offloading或相关KV connector能力。
-- 跑通LMCache CPU/file offload。
+- 固定并记录一组兼容的vLLM、LMCache、CUDA、PyTorch和模型版本。
+- 跑通vLLM服务、PagedAttention和Automatic Prefix Caching基线。
+- 跑通vLLM原生KV offloading或相关KV Connector基线。
+- 跑通`vLLM + LMCacheConnectorV1`的CPU/file offload。
+- 启用KV Cache Events，采集`BlockStored`、`BlockRemoved`和`AllBlocksCleared`事件。
+- 跑通一次out-of-tree动态Connector加载的最小示例，确认不修改vLLM源码也能接入自定义Connector。
 - 设计共享prefix、RAG、agent风格benchmark。
 - 采集TTFT、TPOT/ITL、端到端延迟、tokens/s、requests/s、GPU显存、CPU内存等指标。
 
@@ -302,16 +313,50 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 - baseline运行脚本；
 - 小模型真实推理结果；
 - vLLM/LMCache对照数据；
+- KV事件样例和Connector接口版本说明；
 - 模拟结果和真实实验之间的对应解释。
 
 验收：
 
 - 至少有一个真实小模型推理baseline；
 - 至少有一个prefix共享或offload对照实验；
+- 至少能用Qwen3-0.6B产生并订阅一批KV Cache事件；
+- 至少完成一次动态Connector加载smoke test；
 - 能说明模拟结论和真实结果哪里一致、哪里不一致；
 - 所有大模型权重、日志、原始trace不提交到Git仓库。
 
-### 模块G：文档、实验记录与答辩材料模块
+### 模块G：Connector适配与策略运行时模块
+
+负责人建议：高致远负责接口和策略边界，李金轩负责Linux环境与真实运行，沈茜琳负责事件schema和工作负载对应关系。
+
+该模块是自研策略进入真实系统的落点。优先使用vLLM的动态KV Connector机制实现out-of-tree原型，避免直接修改vLLM PagedAttention和CUDA kernel。第一版可以复用LMCache的数据移动与存储后端，只替换或扩展策略决策；只有确认现有接口无法承载某项改进后，才考虑维护LMCache fork。
+
+任务：
+
+- 对齐`KVConnectorBase_V1`的scheduler侧和worker侧生命周期。
+- scheduler侧处理prefix lookup、matched tokens、block分配后的状态和Connector metadata。
+- worker侧处理异步load/store、逐层同步、完成通知和错误回退。
+- 将驱逐、加载/预取、压缩决策放入独立策略接口，不和vLLM page table或CUDA拷贝代码混写。
+- 第一版数据面优先复用LMCache或vLLM提供的搬运能力，先验证策略收益。
+- 为Connector加入失败回退：加载失败时回到正常prefill，缓存故障不能破坏生成正确性。
+- 记录目标vLLM版本；上游Connector API仍是实验接口，升级前必须跑兼容测试。
+
+产出：
+
+- Connector接口契约和版本矩阵；
+- 最小动态Connector骨架；
+- 策略接口与模拟器适配层；
+- 真实load/store smoke test；
+- 与LMCache默认策略的对照结果。
+
+验收：
+
+- 不修改vLLM PagedAttention/CUDA kernel即可加载自定义Connector；
+- 模拟器中的候选策略能映射到明确的Connector调用点；
+- Connector异常时可以回退到重新prefill；
+- 本队代码与第三方代码边界、许可证和增量贡献说明清楚。
+
+### 模块H：文档、实验记录与答辩材料模块
 
 负责人建议：高致远总负责，三人都要提交阶段记录。
 
@@ -359,94 +404,98 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 - 每人能说明LRU为什么可能不适合agent/RAG场景。
 - 当前baseline模拟器能复现。
 
-### 阶段1：模拟平台成型
+### 阶段1：真实基线与版本冻结
 
-目标：先有可控、可解释、可重复的实验平台。
+目标：先建立可以运行、可以测量、后续可以接入策略的`vLLM + LMCache`基线。
 
 任务：
 
-- 完成工作负载生成。
-- 完成多策略切换。
-- 完成多级存储参数配置。
-- 完成统一指标输出。
-- 完成LRU/LFU/FIFO/Random对照实验。
+- 在Linux环境跑通Qwen3-0.6B的vLLM服务。
+- 分别跑通vLLM APC、vLLM原生offloading和LMCache CPU/file offload。
+- 固定兼容的vLLM、LMCache、PyTorch、CUDA和模型版本。
+- 用共享prefix请求记录TTFT、ITL、吞吐、显存和CPU内存。
+- 启用并订阅KV Cache Events。
 
 验收：
 
-- 能跑出多种trace下的策略对比表。
-- 能解释不同trace为什么结果不同。
-- 能支撑设计文档中的第一批图表。
+- 有可复现的启动脚本和版本矩阵。
+- 能观察第一次请求store、第二次请求命中和load。
+- 能收到至少一批真实`BlockStored`/`BlockRemoved`事件。
+- 能说明vLLM page、LMCache chunk和存储medium的区别。
 
-### 阶段2：驱逐策略改进
+### 阶段2：Connector接口与trace对齐
 
-目标：形成第一条真正自研路线。
+目标：让工作负载、真实事件、模拟器和未来自研Connector使用同一套语义。
 
 任务：
 
-- 实现prefix共享感知驱逐。
-- 实现复用距离估计驱逐。
-- 实现迁移代价感知驱逐。
-- 和LRU/LFU/FIFO比较。
-- 挑出最稳定的一种作为主策略候选。
+- 梳理`KVConnectorBase_V1`的scheduler侧和worker侧接口。
+- 定义本队KV事件schema，并兼容vLLM KV Events。
+- 把当前`prefill/decode/finish` trace转换为兼容层，不再作为最终标准。
+- 为chat、RAG、agent工作负载生成真实请求，并采集事件trace。
+- 在模拟器中加入block hash、parent hash、medium、共享引用和chunk粒度。
 
 验收：
 
-- 至少在RAG或agent trace中显著优于LRU。
-- 有消融实验说明改进来自哪里。
-- 文档能讲清楚策略动机，不只报数字。
+- 同一份真实事件trace能被记录、重放和分析。
+- 合成trace与真实trace使用同一schema。
+- 模拟器不再为共享prefix请求创建完全无关的私有block。
+- 能把每个模拟决策对应到具体Connector调用点。
 
-### 阶段3：加载与预取改进
+### 阶段3：策略试验台与双主线筛选
 
-目标：解决“什么时候加载、加载多少”的问题。
+目标：在与真实接口对齐的模拟器中，同时筛选加载/传输和驱逐/放置候选策略。
 
 任务：
 
-- 实现固定粒度加载对照。
-- 实现prefix段批量加载。
-- 实现预测窗口预取。
-- 统计预取命中和浪费。
-- 和阶段2驱逐策略组合。
+- 完成LRU/LFU/FIFO/Random和LMCache默认策略对照。
+- 完成固定chunk、按需加载、加载或重算的基础对照。
+- 实现prefix共享感知、复用距离估计和迁移代价感知驱逐。
+- 实现自适应chunk和排队期预取的轻量模型。
+- 使用真实trace和合成压力trace比较策略。
+- 从加载和驱逐方向各挑出一个候选，再决定是否组合。
+
+验收：
+
+- 至少在RAG或agent trace中有一个候选稳定优于LMCache/vLLM对应基线。
+- 有消融实验说明收益来源。
+- 策略只依赖真实系统可获得的元数据，不使用“上帝视角”。
+
+### 阶段4：加载、预取与真实Connector原型
+
+目标：解决“何时加载、加载多少”，并把候选策略接入真实运行路径。
+
+任务：
+
+- 比较vLLM page粒度与LMCache chunk粒度加载。
+- 实现固定chunk、自适应chunk、排队期预取和带宽受限加载。
+- 使用动态Connector机制加载本队out-of-tree原型。
+- 第一版复用LMCache的数据移动和存储后端，优先验证策略而不是重写CUDA传输。
+- 对比模拟预测和真实TTFT、带宽与命中结果。
 
 验收：
 
 - 至少证明一种场景下自适应加载优于固定加载。
-- 说明带宽不足时为什么不能盲目多加载。
-- 形成“驱逐+加载”的组合策略候选。
+- 自定义Connector可被vLLM动态加载。
+- 加载失败可以安全回退到正常prefill。
+- 形成“驱逐+加载”的真实原型候选。
 
-### 阶段4：稀疏化/压缩探索
+### 阶段5：稀疏化/压缩探索
 
-目标：尝试减少KV Cache体积和迁移量。
-
-任务：
-
-- 调研HiSparse相关方向以及KV Cache compression/quantization。
-- 在模拟器中加入压缩率参数。
-- 比较不同压缩率对显存、迁移字节、延迟的影响。
-- 如果环境允许，跑vLLM Quantized KV Cache作为真实对照。
-
-验收：
-
-- 至少有模拟层面的压缩收益分析。
-- 如果真实框架接入成本过高，文档中明确说明原因。
-- 作为最终方案的加分模块或未来工作。
-
-### 阶段5：真实系统验证
-
-目标：证明我们不是只做模拟。
+目标：尝试减少KV Cache体积和迁移量，但不破坏主线进度。
 
 任务：
 
-- 跑通Qwen3-0.6B或Qwen3-1.7B推理。
-- 跑通vLLM APC。
-- 跑通LMCache offload。
-- 设计共享prefix/RAG/agent风格benchmark。
-- 收集TTFT、吞吐、显存、CPU内存等指标。
+- 调研KV Cache compression、quantization和block-aware稀疏化。
+- 先比较vLLM Quantized KV Cache和LMCache已有compression能力。
+- 在模拟器中加入压缩率、解压开销和质量风险参数。
+- 只有当Connector接口足以承载时，才尝试真实压缩策略接入。
 
 验收：
 
-- 有真实推理baseline。
-- 有vLLM/LMCache对照数据。
-- 有模拟结论和真实实验之间的对应解释。
+- 至少有模拟层面的容量、带宽和延迟收益分析。
+- 真实实验必须附带基本输出质量检查。
+- 如果token dropping需要修改attention内部状态，则明确列为高风险或未来工作。
 
 ### 阶段6：组合实验与最终主线收敛
 
@@ -576,9 +625,11 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 
 结论：可以都做，但不能平均用力。
 
-驱逐算法是主方案。它最贴合赛题要求，也最适合当前仓库从模拟器开始推进。我们要把它做成能讲清楚、能对比、能消融的核心贡献。
+当前第一工程任务不是立刻选出最终算法，而是跑通真实Connector并取得可测量基线。在此基础上，加载/传输和驱逐/放置组成两条并行主线。
 
-加载算法是组合模块。只有驱逐还不够，因为KV Cache被放到CPU或外存后，真正影响延迟的是怎么搬回来。加载策略要和驱逐策略一起验证。
+加载算法优先落地。LMCache论文给出了清楚的现有缺陷：vLLM page很小，逐page传输难以吃满带宽；而且低带宽或短上下文下，加载可能比重新prefill更慢。我们优先尝试自适应chunk、排队期预取和“加载还是重算”的决策。
+
+驱逐算法继续保留为核心策略。它决定哪些prefix/chunk留在CPU、磁盘或远端层，适合研究prefix共享、复用距离、层级和迁移代价，但必须使用真实系统可获得的元数据。
 
 稀疏化/压缩是加分模块。它有潜力，但理论和实现风险更高。第一阶段先用压缩率模拟做方向判断，后续再决定是否接vLLM Quantized KV Cache或LMCache compression。
 
@@ -597,14 +648,14 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 
 - 总体技术路线；
 - 设计文档和答辩叙事；
-- 驱逐策略方向；
+- Connector接口、加载与驱逐策略边界；
 - 代码架构把关；
 - 最终实验结论整合。
 
 近期任务：
 
-- 把现有模拟器拆成可扩展架构的实现计划。
-- 设计驱逐策略的对照组和消融实验。
+- 整理`KVConnectorBase_V1`接口契约和动态Connector最小骨架。
+- 设计加载/重算、chunk大小和驱逐策略的对照组。
 - 维护README、design、progress和最终报告主线。
 
 ### 沈茜琳
@@ -618,8 +669,8 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 
 近期任务：
 
-- 整理多轮对话、RAG、agent三类trace设计。
-- 阅读vLLM APC、LMCache offload、SGLang RadixAttention官方材料。
+- 把多轮对话、RAG、agent三类场景整理成可发送给vLLM的真实请求工作负载。
+- 整理vLLM KV Cache Events和本队扩展事件schema。
 - 建立“术语表+参考资料表”，方便团队统一表达。
 
 ### 李金轩
@@ -633,9 +684,9 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 
 近期任务：
 
-- 跑通当前baseline模拟器。
-- 扩展实验脚本和结果输出。
-- 准备Qwen3-0.6B、vLLM、LMCache的Linux实验环境。
+- 在Linux环境固定版本并跑通Qwen3-0.6B、vLLM APC和LMCache CPU offload。
+- 启用KV Cache Events，保存最小真实事件样例和基线指标。
+- 跑通out-of-tree动态Connector加载smoke test。
 
 ### 三人共同任务
 
@@ -743,11 +794,12 @@ LLM推理时，模型会把历史token对应的Key和Value保存下来，后续�
 
 如果从今天开始推进，建议顺序如下：
 
-1. 三个人各自跑通当前baseline模拟器。
-2. 沈茜琳整理三类trace：chat、RAG、agent。
-3. 李金轩把模拟器输出整理为统一JSON/CSV格式的计划。
-4. 高致远设计基础策略对照表和驱逐策略实验目标。
-5. 更新`docs/progress/002-development-plan.md`或类似进度记录。
-6. 开始实现阶段1：模拟平台成型。
+1. 李金轩在WSL2或实验室Ubuntu固定一组兼容版本，跑通Qwen3-0.6B的vLLM服务和APC基线。
+2. 在同一环境接入`LMCacheConnectorV1`，跑通CPU offload，并验证共享prefix第二次请求产生cache hit。
+3. 启用vLLM和LMCache KV Cache Events，订阅并保存一小份`BlockStored`、`BlockRemoved`事件样例。
+4. 沈茜琳把chat、RAG、agent场景改写成可直接发送给vLLM的请求工作负载，不先手写虚构block id。
+5. 高致远整理`KVConnectorBase_V1`接口契约，明确scheduler侧、worker侧、策略层和数据移动层的边界。
+6. 三人共同修改当前trace schema和模拟器block模型，使其兼容真实KV事件、prefix hash、medium和LMCache chunk。
+7. 完成动态Connector最小smoke test后，再开始实现自研驱逐和加载策略。
 
-第一周不要急着改vLLM源码。先把模拟器和文档主线打牢。等我们能稳定讲清楚LRU为什么不够，再进入真实框架验证。
+近期不要修改PagedAttention或CUDA attention kernel，也不要直接复制LMCache Connector代码作为本队实现。先通过官方`LMCacheConnectorV1`建立基线，再使用vLLM支持的out-of-tree动态Connector机制做最小自研原型。模拟器与真实系统并行推进，但真实接口和真实事件优先定义边界。

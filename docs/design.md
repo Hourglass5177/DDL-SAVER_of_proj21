@@ -7,24 +7,31 @@
 ## 2. 初步架构
 
 ```text
-推理框架适配层
+vLLM：Scheduler + Model Runner + PagedAttention
       |
-运行时管理层
+KVConnectorBase_V1 / KV Cache Events
       |
-策略层：放置、驱逐、迁移、预取
+本队Connector适配与策略层
+      |-- 驱逐：谁保留、谁降级
+      |-- 加载：何时加载、加载多少、是否预取
+      |-- 压缩：是否压缩以及压缩级别
       |
-异构存储层：GPU显存、CPU内存、外存
+LMCache或本队后端：数据移动、索引、异构存储
+      |
+GPU显存、CPU内存、NVMe/文件系统
 ```
 
-- `src/runtime/`：后续放置推理框架适配和数据迁移运行时。
+- `src/runtime/`：后续放置vLLM动态Connector适配、KV事件采集和失败回退逻辑。
 - `src/policy/`：后续放置可替换的策略实现。
-- `src/simulator/`：先通过轻量模拟器验证策略接口和评估指标。
+- `src/simulator/`：作为策略试验台，重放与vLLM/LMCache对齐的事件，不替代真实推理框架。
+
+当前不修改vLLM PagedAttention和CUDA attention kernel。第一版真实原型优先复用LMCache的数据移动与存储后端，只在Connector和策略层增加本队实现；确认现有接口无法承载某项改进后，再评估是否维护LMCache fork。
 
 ## 3. 基线策略
 
 初始化版本提供三级LRU模拟器。访问块优先放置到GPU层；GPU层驱逐出的块依次降级到CPU层和外存层；访问低层块时将其提升到GPU层。
 
-该基线暂未模拟真实DMA带宽、并行传输、KV Cache压缩、稀疏化和推理框架执行流水线。后续实验应逐步补充这些因素，避免将模拟结果直接等同于真实模型性能。
+该模拟器当前为每个请求创建独立block，尚未实现基于prefix hash的跨请求共享，也未对齐vLLM KV Cache Events和LMCache chunk。近期先修正这一接口层级，再补充真实DMA带宽、并行传输、压缩和稀疏化因素。模拟结果不得直接等同于真实模型性能。
 
 ## 4. 评估指标
 
