@@ -116,7 +116,7 @@ vLLM PagedAttention/APC真实基线
 
 ### 模块A：访问轨迹与工作负载模块
 
-负责人建议：沈茜琳主负责，高致远复核。
+负责人建议：沈茜琳主负责，李金轩复核。
 
 这个模块同时服务真实benchmark和模拟器。工作负载首先是可发送给vLLM的请求序列；trace是vLLM/LMCache运行后产生或由同一规则合成的KV Cache事件流。不能先随意定义一套与vLLM无关的block id，再把它称为真实trace。
 
@@ -148,7 +148,7 @@ vLLM PagedAttention/APC真实基线
 
 ### 模块B：多级存储模拟器模块
 
-负责人建议：李金轩主负责，高致远辅助架构。
+负责人建议：高致远主负责，李金轩辅助架构。
 
 这个模块是策略试验台，不是vLLM或LMCache替代品。它不运行模型、不模拟attention kernel，只重放与Connector对齐的事件，比较多级缓存策略。
 
@@ -183,7 +183,7 @@ vLLM PagedAttention/APC真实基线
 
 ### 模块C：驱逐策略模块
 
-负责人建议：高致远主负责，李金轩实现对比实验。
+负责人建议：李金轩主负责，高致远实现对比实验。
 
 这是并行策略主线之一。驱逐策略回答的问题是：GPU或低层缓存空间不够时，应该赶走谁或把谁降级？
 
@@ -221,7 +221,7 @@ vLLM PagedAttention/APC真实基线
 
 ### 模块D：加载与预取模块
 
-负责人建议：李金轩主负责，沈茜琳负责资料整理。
+负责人建议：高致远主负责，沈茜琳负责资料整理。
 
 这是第一条可落地优化主线。LMCache论文已经证明小page传输会严重浪费带宽，因此加载策略直接回答：发现KV Cache在CPU或外存时，是否值得加载、什么时候加载、聚合成多大的chunk？
 
@@ -253,7 +253,7 @@ vLLM PagedAttention/APC真实基线
 
 ### 模块E：稀疏化/压缩探索模块
 
-负责人建议：沈茜琳主负责调研，高致远决定是否进入真实系统。
+负责人建议：沈茜琳主负责调研，李金轩决定是否进入真实系统。
 
 这是高风险加分主线。稀疏化/压缩回答的问题是：能不能让KV Cache本身更小？
 
@@ -285,7 +285,7 @@ vLLM PagedAttention/APC真实基线
 
 ### 模块F：真实框架验证模块
 
-负责人建议：高致远负责路线，李金轩负责环境和脚本。
+负责人建议：李金轩负责路线，高致远负责环境和脚本。
 
 这个模块前置为当前第一工程重点。它不仅负责最终验证，也负责给模拟器提供真实接口、事件、带宽和延迟依据。真实验证不需要训练模型，只做推理。
 
@@ -327,7 +327,7 @@ vLLM PagedAttention/APC真实基线
 
 ### 模块G：Connector适配与策略运行时模块
 
-负责人建议：高致远负责接口和策略边界，李金轩负责Linux环境与真实运行，沈茜琳负责事件schema和工作负载对应关系。
+负责人建议：李金轩负责接口和策略边界，高致远负责Linux环境与真实运行，沈茜琳负责事件schema和工作负载对应关系。
 
 该模块是自研策略进入真实系统的落点。优先使用vLLM的动态KV Connector机制实现out-of-tree原型，避免直接修改vLLM PagedAttention和CUDA kernel。第一版可以复用LMCache的数据移动与存储后端，只替换或扩展策略决策；只有确认现有接口无法承载某项改进后，才考虑维护LMCache fork。
 
@@ -358,7 +358,7 @@ vLLM PagedAttention/APC真实基线
 
 ### 模块H：文档、实验记录与答辩材料模块
 
-负责人建议：高致远总负责，三人都要提交阶段记录。
+负责人建议：李金轩总负责，高致远负责实验复现记录，三人都要提交阶段记录。
 
 任务：
 
@@ -646,17 +646,18 @@ vLLM PagedAttention/APC真实基线
 
 主要职责：
 
-- 总体技术路线；
-- 设计文档和答辩叙事；
-- Connector接口、加载与驱逐策略边界；
-- 代码架构把关；
-- 最终实验结论整合。
+- 模拟器实现；
+- Linux环境、脚本和实验运行；
+- vLLM/LMCache基线部署；
+- KV Cache Events采集；
+- 性能数据采集和复现记录。
 
 近期任务：
 
-- 整理`KVConnectorBase_V1`接口契约和动态Connector最小骨架。
-- 设计加载/重算、chunk大小和驱逐策略的对照组。
-- 维护README、design、progress和最终报告主线。
+- 在WSL2或实验室Ubuntu固定版本并跑通Qwen3-0.6B与vLLM APC。
+- 接入`LMCacheConnectorV1`，跑通CPU/file offload。
+- 启用KV Cache Events，保存最小真实事件样例和基线指标。
+- 跑通out-of-tree动态Connector加载smoke test。
 
 ### 沈茜琳
 
@@ -677,16 +678,17 @@ vLLM PagedAttention/APC真实基线
 
 主要职责：
 
-- 模拟器实现；
-- 脚本和实验运行；
-- WSL2/实验室Ubuntu环境；
-- 性能数据采集。
+- 总体技术路线；
+- 设计文档和答辩叙事；
+- Connector接口、加载与驱逐策略边界；
+- 代码架构把关；
+- 最终实验结论整合。
 
 近期任务：
 
-- 在Linux环境固定版本并跑通Qwen3-0.6B、vLLM APC和LMCache CPU offload。
-- 启用KV Cache Events，保存最小真实事件样例和基线指标。
-- 跑通out-of-tree动态Connector加载smoke test。
+- 整理`KVConnectorBase_V1`接口契约和动态Connector最小骨架。
+- 设计加载/重算、chunk大小和驱逐策略的对照组。
+- 维护README、design、progress和最终报告主线。
 
 ### 三人共同任务
 
