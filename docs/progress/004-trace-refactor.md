@@ -1,13 +1,13 @@
-# 004：Trace 格式重构为 LMCache 兼容格式 + Beam Search 场景
+# 004：Trace 格式重构为 类 LMCache 格式 + Beam Search 场景
 
 - 日期：2026-06-18
 - 阶段：模拟平台成型（阶段1）— 工作负载升级
 
 ## 完成内容
 
-### A. Trace 格式重构（LMCache lookup-hash 兼容）
+### A. Trace 格式重构（参考 LMCache lookup-hash ）
 
-将 trace 数据模型从**事件驱动型**（prefill/decode/finish 三步事件）重构为 **LMCache 兼容的单记录格式**（每次请求一条记录，链式前缀 chunk hash）：
+将 trace 数据模型从**事件驱动型**（prefill/decode/finish 三步事件）重构为 **类LMCache 的单记录格式**（每次请求一条记录，链式前缀 chunk hash）：
 
 **旧格式**（事件型，多行/请求）：
 ```json
@@ -17,7 +17,7 @@
 {"type": "finish", "step": 65, "request_id": "s0-t0"}
 ```
 
-**新格式**（LMCache 兼容，一行/请求）：
+**新格式**（参考LMCache ，一行/请求）：
 ```json
 {
   "timestamp": 1.0,
