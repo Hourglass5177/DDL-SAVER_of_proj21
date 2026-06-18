@@ -19,9 +19,13 @@ logs/
 tmp/
 *.tmp
 
-# Agent files
+# Local agent configuration and handoff files (managed manually)
 .agent/
+.agents/
+.codex/
 Agent.md
+AGENTS.md
+docs/handoff/
 
 # IDE and operating system files
 .idea/
