@@ -16,6 +16,8 @@
 
 初始化版本未复制或引入第三方代码。
 
+当前只在仓库内保存论文和调研结论，尚未复制vLLM或LMCache实现。后续接入优先使用官方包、公开配置和out-of-tree动态Connector接口。
+
 ## 待调研项目
 
 以下项目来自比赛材料或导师答疑，仅作为调研候选项，当前未引入仓库：
@@ -24,6 +26,17 @@
 - vLLM Automatic Prefix Caching
 - LMCache
 - HiSparse
+
+## 已调研：LMCache
+
+- 论文：Cheng et al., *LMCache: An Efficient KV Cache Layer for Enterprise-Scale LLM Inference*，本地文件为`LMCACHE_AN_EFFICIENT_KV_CACHE_LAYER.pdf`，公开版本见[arXiv:2510.09665](https://arxiv.org/abs/2510.09665)。
+- 开源项目：[LMCache/LMCache](https://github.com/LMCache/LMCache)，本次核对版本commit为`84685ef319ac6a683ecc0d788d8b62d347655ddb`，代码采用Apache-2.0许可证。
+- 项目定位：LMCache位于vLLM/SGLang等推理引擎与CPU、磁盘、远端存储和网络之间，通过标准KV Connector完成跨请求复用、offload和prefill-decode传输。
+- 关键接口：scheduler侧负责查询外部命中token、更新分配状态和生成Connector metadata；worker侧负责异步load/store、逐层同步和完成通知。
+- 关键优化：将小page聚合为可配置chunk，批量传输；逐层compute-I/O流水；排队期预取；独立数据移动进程；零拷贝和引用计数；动态offloading。
+- 对本队启发：不重写PagedAttention；先部署`vLLM + LMCache`基线，再通过vLLM动态Connector和独立策略层实现驱逐、加载/预取与压缩改进。
+- 重要边界：LMCache默认假设输入和输出token数量一致，依赖attention内部状态的token dropping并不适合直接在Connector层实现，应视为高风险方向。
+- 当前引入范围：论文调研、配置方式和接口设计参考；未复制第三方源代码。
 
 ## 赛题参考文献
 
