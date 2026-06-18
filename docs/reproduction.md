@@ -2,7 +2,7 @@
 
 ## 1. 当前阶段
 
-当前版本为仓库初始化版本，仅提供轻量级三级KV Cache模拟器和统一脚本入口，不包含模型权重、数据集和正式实验结果。
+当前版本提供轻量级三级KV Cache模拟器、WSL2环境冻结记录，以及Qwen3-0.6B普通vLLM推理smoke入口。模型权重、数据集、原始日志和大型实验结果不提交到Git仓库。
 
 ## 2. 环境要求
 
@@ -10,7 +10,7 @@
 - Bash
 - Python 3.8及以上版本
 
-当前模拟器仅依赖Python标准库。
+模拟器仅依赖Python标准库。真实推理基线使用`proj21-vllm`conda环境，关键版本见仓库根目录`requirements.txt`和[progress/004-version-freeze.md](progress/004-version-freeze.md)。
 
 ## 3. 运行基线
 
@@ -36,3 +36,26 @@
 ## 5. 数据管理
 
 模型权重、数据集、运行日志、访问轨迹和大型实验结果不得提交到Git仓库。`experiments/traces/`和`experiments/results/`仅保留目录占位文件。
+
+## 6. Qwen3-0.6B普通vLLM推理
+
+在WSL2中进入项目目录并激活环境：
+
+```bash
+conda activate proj21-vllm
+```
+
+首次运行会从HuggingFace缓存或下载`Qwen/Qwen3-0.6B`权重。当前WSL2本机验证使用保守参数：
+
+```bash
+./scripts/run_qwen_vllm_smoke.sh \
+  --max-model-len 512 \
+  --max-tokens 8 \
+  --gpu-memory-utilization 0.55 \
+  --enforce-eager \
+  --disable-async-scheduling
+```
+
+脚本会默认设置`VLLM_HOST_IP=127.0.0.1`、`GLOO_SOCKET_IFNAME=lo`和`NCCL_SOCKET_IFNAME=lo`，避免vLLM在WSL2中选到代理/TUN网卡地址。WSL2下vLLM0.23.0会误判UVA不可用，脚本在当前Python进程内启用workaround；正式实验需要在原生Ubuntu或实验室Linux机器上复验。
+
+验证记录见[progress/005-qwen-vllm-smoke.md](progress/005-qwen-vllm-smoke.md)。
