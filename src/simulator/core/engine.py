@@ -68,6 +68,9 @@ class SimulationEngine:
         self._finished_requests: List[Request] = []
         self._pending_arrivals: Dict[int, List[Request]] = {}  # step → requests
 
+        # chunk_hash → block_id mapping for prefix cache hit detection
+        self._hash_to_block: Dict[str, int] = {}
+
         # Metrics
         self.metrics = MetricsCollector()
 
@@ -151,6 +154,14 @@ class SimulationEngine:
             if req.total_tokens % self.block_size == 0:
                 # Need a new block for the next set of tokens
                 new_block = self._allocate_block(req)
+
+                # Use chunk_hash from request if available (beam search decode)
+                # token_start of the new block determines which chunk it covers
+                hash_idx = new_block.token_start // self.block_size
+                if hash_idx < len(req.chunk_hashes):
+                    new_block.chunk_hash = req.chunk_hashes[hash_idx]
+                    self._hash_to_block[req.chunk_hashes[hash_idx]] = new_block.block_id
+
                 self._place_block(new_block)
                 req.allocated_blocks.append(new_block.block_id)
 
@@ -216,8 +227,9 @@ class SimulationEngine:
 
         if lost is not None:
             self.metrics.record_final_eviction()
-            # If the lost block belonged to an active request, it will
-            # cause misses when that request tries to access it.
+            # Clean up hash→block mapping for fully evicted blocks
+            if lost.chunk_hash:
+                self._hash_to_block.pop(lost.chunk_hash, None)
 
     def _access_block(self, block_id: int, request_id: str) -> None:
         """Handle a read access to a KV block.
@@ -295,22 +307,50 @@ class SimulationEngine:
 
         if lost is not None:
             self.metrics.record_final_eviction()
+            if lost.chunk_hash:
+                self._hash_to_block.pop(lost.chunk_hash, None)
 
     # ---- internal: request lifecycle ----
 
     def _do_prefill(self, req: Request) -> None:
         """Execute the prefill phase for a newly arrived request.
 
-        Allocates blocks for all prompt tokens and places them in the
-        hierarchy.
+        Uses chunk_hashes (if available) for prefix cache hit detection.
+        A chunk_hash that matches an existing block still in the hierarchy
+        is a *prefix hit* — the block is reused without allocation.
+        Otherwise a new block is allocated and the hash→block mapping is stored.
         """
         req.phase = Phase.PREFILL
 
         num_blocks = (req.prompt_len + self.block_size - 1) // self.block_size
+        has_hashes = bool(req.chunk_hashes)
 
         prefill_latency = 0.0
+        prefix_hits = 0
+        prefix_misses = 0
 
         for i in range(num_blocks):
+            chunk_hash = req.chunk_hashes[i] if i < len(req.chunk_hashes) else None
+
+            # ── prefix cache lookup ──
+            if chunk_hash is not None and chunk_hash in self._hash_to_block:
+                existing_bid = self._hash_to_block[chunk_hash]
+                if self.hierarchy.locate(existing_bid) is not None:
+                    # PREFIX HIT — reuse existing block
+                    req.allocated_blocks.append(existing_bid)
+                    prefix_hits += 1
+                    # Touch the block to update LRU order
+                    self.hierarchy.tiers[self.hierarchy.locate(existing_bid)].touch(existing_bid)
+                    block = self.hierarchy.get_block(existing_bid)
+                    if block is not None:
+                        block.record_access(self._step)
+                    continue
+                else:
+                    # Stale mapping — block was fully evicted
+                    del self._hash_to_block[chunk_hash]
+
+            # ── MISS — allocate a new block ──
+            prefix_misses += 1
             bid = self._next_block_id
             self._next_block_id += 1
 
@@ -324,15 +364,25 @@ class SimulationEngine:
                 token_count=token_count,
                 last_access_step=self._step,
                 access_count=1,
+                chunk_hash=chunk_hash,
             )
 
             self._place_block(block)
             req.allocated_blocks.append(bid)
 
+            # Store hash→block mapping for future prefix detection
+            if chunk_hash is not None:
+                self._hash_to_block[chunk_hash] = bid
+
             # Estimate prefill latency (writing to the placed tier)
             loc = self.hierarchy.locate(bid)
             if loc is not None:
                 prefill_latency += self.hierarchy.tiers[loc].latency_us
+
+        # Record prefix cache metrics
+        if has_hashes:
+            self.metrics.record_prefix_hits(prefix_hits)
+            self.metrics.record_prefix_misses(prefix_misses)
 
         req.phase = Phase.DECODE
         req.current_step = 0
