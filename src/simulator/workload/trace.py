@@ -1,17 +1,21 @@
 """Trace I/O — export and import KV Cache access traces.
 
-The trace format is line-delimited JSON (JSONL).  Each line is a
-JSON object with the following fields:
+The trace format is line-delimited JSON (JSONL) in LMCache-compatible
+lookup-hash format.  Each line is a JSON object with the following fields::
 
-    {"type": "prefill"|"decode"|"finish",
-     "step": int,
+    {"timestamp": float,
      "request_id": str,
-     "block_ids": [int, ...],   # blocks allocated (prefill) or accessed (decode)
-     "prompt_len": int,         # prefill only
-     "output_len": int}         # prefill only
+     "model_name": str,
+     "chunk_size": int,
+     "seq_len": int,
+     "output_len": int,          # simulation extension
+     "dtypes": [str, ...],
+     "shapes": [[int, int, int]],
+     "chunk_hashes": [str, ...]}
 
-This format is designed to be easy to produce from a patched vLLM or
-to generate synthetically, and easy to replay in the simulator.
+Chunk hashes use chain-prefix hashing so that two requests sharing a
+content prefix produce identical hashes for the shared portion, enabling
+prefix cache hit detection in the simulator.
 """
 
 from __future__ import annotations
@@ -21,7 +25,7 @@ from typing import Iterator, List, Optional, TextIO
 
 
 class TraceWriter:
-    """Write simulation events to a JSONL trace file."""
+    """Write LMCache-like trace records to a JSONL trace file."""
 
     def __init__(self, path: str) -> None:
         self._file: Optional[TextIO] = None
@@ -42,48 +46,25 @@ class TraceWriter:
     def __exit__(self, *args) -> None:
         self.close()
 
-    def write_event(self, event: dict) -> None:
-        """Write a single event as a JSON line."""
+    def write_record(self, record: dict) -> None:
+        """Write a single trace record as a JSON line."""
         if self._file is None:
             raise RuntimeError("TraceWriter not opened")
-        self._file.write(json.dumps(event, ensure_ascii=False) + "\n")
+        self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
         self._file.flush()
 
-    def write_prefill(self, step: int, request_id: str, block_ids: List[int],
-                      prompt_len: int, output_len: int) -> None:
-        self.write_event({
-            "type": "prefill",
-            "step": step,
-            "request_id": request_id,
-            "block_ids": list(block_ids),
-            "prompt_len": prompt_len,
-            "output_len": output_len,
-        })
-
-    def write_decode(self, step: int, request_id: str, block_ids: List[int]) -> None:
-        self.write_event({
-            "type": "decode",
-            "step": step,
-            "request_id": request_id,
-            "block_ids": list(block_ids),
-        })
-
-    def write_finish(self, step: int, request_id: str) -> None:
-        self.write_event({
-            "type": "finish",
-            "step": step,
-            "request_id": request_id,
-        })
+    # Convenience aliases
+    write_event = write_record
 
 
 class TraceReader:
-    """Read a JSONL trace file and yield events."""
+    """Read LMCache-like trace records from a JSONL trace file."""
 
     def __init__(self, path: str) -> None:
         self._path = path
 
-    def events(self) -> Iterator[dict]:
-        """Yield events one at a time."""
+    def records(self) -> Iterator[dict]:
+        """Yield trace records one at a time."""
         with open(self._path, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -92,5 +73,8 @@ class TraceReader:
                 yield json.loads(line)
 
     def load_all(self) -> List[dict]:
-        """Load all events into memory."""
-        return list(self.events())
+        """Load all records into memory."""
+        return list(self.records())
+
+    # Convenience aliases for backward compatibility
+    events = records

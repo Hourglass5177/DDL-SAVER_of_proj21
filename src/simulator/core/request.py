@@ -36,6 +36,7 @@ class Request:
     phase: Phase = Phase.PREFILL
     allocated_blocks: List[int] = field(default_factory=list)
     finished_step: int = -1              # step when request completed
+    chunk_hashes: List[str] = field(default_factory=list)  # LMCache chain-prefix hashes
 
     @property
     def total_tokens(self) -> int:

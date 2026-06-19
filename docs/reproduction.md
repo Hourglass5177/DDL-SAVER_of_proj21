@@ -10,7 +10,20 @@
 - Bash
 - Python 3.8及以上版本
 
-模拟器仅依赖Python标准库。真实推理基线使用`proj21-vllm`conda环境，关键版本见仓库根目录`requirements.txt`和[progress/004-version-freeze.md](progress/004-version-freeze.md)。
+模拟器仅依赖Python标准库。仓库根目录`requirements.txt`保存通用测试和数据分析依赖，`requirements-inference.txt`记录真实推理基线使用的vLLM与LMCache版本。完整版本矩阵见[progress/004-version-freeze.md](progress/004-version-freeze.md)。
+
+真实推理环境按以下顺序安装，避免普通开发环境被迫安装CUDA依赖，也避免pip提前选择错误的PyTorch版本：
+
+```bash
+conda create -n proj21-vllm python=3.12 -y
+conda activate proj21-vllm
+conda install -c conda-forge cmake ninja -y
+
+python -m pip install -U pip uv
+uv pip install vllm==0.23.0 --torch-backend=auto
+uv pip install lmcache==0.4.7
+uv pip install -r requirements.txt
+```
 
 ## 3. 运行基线
 
