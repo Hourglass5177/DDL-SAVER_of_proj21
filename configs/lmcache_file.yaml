@@ -1,0 +1,10 @@
+chunk_size: 256
+local_cpu: true
+max_local_cpu_size: 2.0
+local_disk: tmp/lmcache-file-offload/default
+local_disk_path_sharding: by_gpu
+max_local_disk_size: 5.0
+store_location: LocalDiskBackend
+retrieve_locations:
+  - LocalDiskBackend
+save_decode_cache: false

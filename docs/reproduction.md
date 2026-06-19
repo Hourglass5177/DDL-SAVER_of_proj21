@@ -2,7 +2,7 @@
 
 ## 1. 当前阶段
 
-当前版本提供轻量级三级KV Cache模拟器、WSL2环境冻结记录，以及Qwen3-0.6B普通vLLM推理smoke入口。模型权重、数据集、原始日志和大型实验结果不提交到Git仓库。
+当前版本提供轻量级三级KV Cache模拟器、WSL2环境冻结记录、Qwen3-0.6B普通vLLM推理smoke、vLLMAPC最小实验，以及vLLM+LMCache CPU/file offload最小实验。模型权重、数据集、原始日志和大型实验结果不提交到Git仓库。
 
 ## 2. 环境要求
 
@@ -105,3 +105,40 @@ APC用于复用多个请求完全相同前缀对应的KVcache，主要优化pref
 ```
 
 当前WSL2验证结果：开启APC时vLLM日志显示`Prefix cache hit rate: 49.5%`；关闭APC时显示`Prefix cache hit rate: 0.0%`。记录见[progress/006-vllm-apc-smoke.md](progress/006-vllm-apc-smoke.md)。
+
+## 8. LMCache CPU/file offload最小实验
+
+LMCacheoffload用于把可复用的KVcache从vLLM的GPUKV缓存保存到外部后端，再在后续共享前缀请求中取回。当前最小实验默认关闭vLLM本地APC，避免本地prefixcache掩盖LMCache外部命中。
+
+CPU后端：
+
+```bash
+./scripts/run_qwen_lmcache_offload_smoke.sh \
+  --lmcache-config configs/lmcache_cpu.yaml \
+  --shared-prefix-tokens 256 \
+  --max-model-len 640 \
+  --max-tokens 1 \
+  --gpu-memory-utilization 0.55 \
+  --enforce-eager \
+  --enable-log-stats \
+  --force-process-exit
+```
+
+file后端：
+
+```bash
+./scripts/run_qwen_lmcache_offload_smoke.sh \
+  --lmcache-config configs/lmcache_file.yaml \
+  --shared-prefix-tokens 256 \
+  --max-model-len 640 \
+  --max-tokens 1 \
+  --between-requests-sleep 5 \
+  --gpu-memory-utilization 0.55 \
+  --enforce-eager \
+  --enable-log-stats \
+  --force-process-exit
+```
+
+脚本会默认设置WSL2网络变量和`PYTHONHASHSEED=0`。file后端使用`tmp/lmcache-file-offload/run-*`作为本次运行的唯一磁盘缓存目录，该目录不会提交到Git。`--force-process-exit`只用于离线smoke，作用是在JSON摘要flush后立即退出，避免LMCache后台线程继续占用进程。
+
+当前WSL2验证结果：CPU后端第二个请求从LMCache取回256个tokens；file后端生成1个`.pt`缓存文件，并在5秒请求间隔后从`LocalDiskBackend`取回256个tokens。记录见[progress/007-lmcache-offload-smoke.md](progress/007-lmcache-offload-smoke.md)。
