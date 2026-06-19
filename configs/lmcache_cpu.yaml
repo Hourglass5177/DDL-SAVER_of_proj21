@@ -7,3 +7,4 @@ store_location: LocalCPUBackend
 retrieve_locations:
   - LocalCPUBackend
 save_decode_cache: false
+enable_kv_events: true

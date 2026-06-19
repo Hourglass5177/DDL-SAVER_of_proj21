@@ -8,3 +8,4 @@ store_location: LocalDiskBackend
 retrieve_locations:
   - LocalDiskBackend
 save_decode_cache: false
+enable_kv_events: true
