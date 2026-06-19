@@ -72,3 +72,36 @@ conda activate proj21-vllm
 脚本会默认设置`VLLM_HOST_IP=127.0.0.1`、`GLOO_SOCKET_IFNAME=lo`和`NCCL_SOCKET_IFNAME=lo`，避免vLLM在WSL2中选到代理/TUN网卡地址。WSL2下vLLM0.23.0会误判UVA不可用，脚本在当前Python进程内启用workaround；正式实验需要在原生Ubuntu或实验室Linux机器上复验。
 
 验证记录见[progress/005-qwen-vllm-smoke.md](progress/005-qwen-vllm-smoke.md)。
+
+## 7. vLLM Automatic Prefix Caching最小实验
+
+APC用于复用多个请求完全相同前缀对应的KVcache，主要优化prefill阶段。当前使用两个共享长前缀的tokenized prompts验证vLLM本地prefixcache命中。
+
+开启APC：
+
+```bash
+./scripts/run_qwen_vllm_apc_smoke.sh \
+  --shared-prefix-tokens 1536 \
+  --max-model-len 2048 \
+  --max-tokens 1 \
+  --gpu-memory-utilization 0.55 \
+  --enforce-eager \
+  --disable-async-scheduling \
+  --enable-log-stats
+```
+
+关闭APC对照：
+
+```bash
+./scripts/run_qwen_vllm_apc_smoke.sh \
+  --shared-prefix-tokens 1536 \
+  --max-model-len 2048 \
+  --max-tokens 1 \
+  --gpu-memory-utilization 0.55 \
+  --enforce-eager \
+  --disable-async-scheduling \
+  --enable-log-stats \
+  --disable-prefix-caching
+```
+
+当前WSL2验证结果：开启APC时vLLM日志显示`Prefix cache hit rate: 49.5%`；关闭APC时显示`Prefix cache hit rate: 0.0%`。记录见[progress/006-vllm-apc-smoke.md](progress/006-vllm-apc-smoke.md)。
