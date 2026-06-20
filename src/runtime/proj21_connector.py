@@ -1,42 +1,45 @@
-"""proj21 minimal out-of-tree KV Connector — smoke-test skeleton.
+"""proj21 KV Connector — wraps LMCacheConnectorV1 with strategy hooks.
 
-This is a minimal ``KVConnectorBase_V1`` implementation that operates as a
-**transparent pass-through**: it returns zero external tokens on every
-lookup, performs no KV load/store, and emits no events.
+This is the Stage 3 Phase 1 upgrade: Proj21Connector now subclasses
+``LMCacheConnectorV1Dynamic`` (LMCache's v1 connector) and inserts proj21
+strategy decisions at key scheduler-side decision points:
 
-It exists to validate that vLLM can dynamically load a custom Connector
-from outside the vLLM source tree, using only ``kv_transfer_config``::
+* ``get_num_new_matched_tokens`` — applies ``proj21.min_retrieve_tokens``
+  threshold on top of the LMCache lookup result.
+* ``build_connector_meta`` — reserved hook point for future skip_save /
+  preemption policy overrides.
 
-    kv_transfer_config = {
-        "kv_connector": "Proj21Connector",
-        "kv_connector_module_path": "src.runtime.proj21_connector",
+Worker-side methods (load/save/register/shutdown) are fully inherited
+from ``LMCacheConnectorV1Dynamic``, reusing LMCache's data-movement path.
+
+Strategy parameters are passed via ``kv_connector_extra_config`` with a
+``proj21.*`` prefix, keeping them separate from ``lmcache.*`` overrides::
+
+    kv_connector_extra_config = {
+        "proj21.min_retrieve_tokens": 512,
+        "proj21.force_skip_save": False,
+        "lmcache.save_decode_cache": False,
     }
-
-This smoke test does NOT implement any eviction, loading, or compression
-strategy — those will be added in later milestones.  It only proves the
-out-of-tree loading path.
 
 Verified with: vLLM 0.23.0, LMCache 0.4.7, Python 3.12, WSL2.
 """
 
 from __future__ import annotations
 
-from typing import Any, TYPE_CHECKING
+import os
+from typing import TYPE_CHECKING, Any, Optional
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
-    KVConnectorBase_V1,
     KVConnectorMetadata,
     KVConnectorRole,
 )
 from vllm.logger import init_logger
 
+from lmcache.integration.vllm.lmcache_connector_v1 import LMCacheConnectorV1Dynamic
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.forward_context import ForwardContext
-    from vllm.v1.attention.backend import AttentionMetadata
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
@@ -45,92 +48,138 @@ logger = init_logger(__name__)
 class Proj21Metadata(KVConnectorMetadata):
     """Opaque metadata blob sent from scheduler connector to worker connector.
 
-    For the minimal smoke test this carries no data — every request is a
-    cold miss and the worker performs no operations.
+    For Phase 1 this carries no additional data beyond what the LMCache
+    metadata already provides.  Future phases may extend it with proj21-
+    specific annotations (e.g.  eviction hints, prefetch window).
     """
 
     pass
 
 
-class Proj21Connector(KVConnectorBase_V1):
-    """Minimal out-of-tree KV Connector for proj21.
+class Proj21Connector(LMCacheConnectorV1Dynamic):
+    """proj21 KV Connector wrapping LMCacheConnectorV1 with strategy hooks.
 
-    **Scheduler side** — always returns zero external tokens (cold miss),
-    so vLLM computes every token from scratch.  Builds an empty metadata
-    blob for the worker.
+    **Scheduler side** — extends LMCache's prefix lookup with a proj21
+    *min_retrieve_tokens* threshold and a reserved hook for skip_save
+    overrides.
 
-    **Worker side** — no-op for all load/save operations.  The forward
-    pass proceeds as if no connector were present.
+    **Worker side** — fully delegated to LMCache (no overrides).
 
-    This class is intentionally minimal.  In later milestones it will be
-    extended with eviction, loading, and compression strategy hooks.
+    Strategy parameters are read from ``kv_connector_extra_config``
+    (``proj21.*`` prefix):
+
+    * ``proj21.min_retrieve_tokens`` (int, default 0):
+      If the LMCache hit yields fewer external tokens than this threshold,
+      the connector returns 0 so vLLM recomputes from scratch.  LMCache's
+      internal LoadSpec is still recorded so already-cached chunks are not
+      re-stored.
+
+    * ``proj21.force_skip_save`` (bool, default False):
+      Globally skip all KV store operations (sets ``LMCACHE_FORCE_SKIP_SAVE``
+      before LMCache initialisation).
+
+    * ``proj21.skip_save_decode`` (bool, default False):
+      Reserved for future per-request decode-phase store suppression.
+      Currently mapped through ``lmcache.save_decode_cache`` (which
+      defaults to ``False`` — decode KV is not saved by LMCache).
     """
 
     def __init__(
         self,
         vllm_config: "VllmConfig",
         role: KVConnectorRole,
-        kv_cache_config: "KVCacheConfig",
+        kv_cache_config: Optional[Any] = None,
     ):
-        super().__init__(vllm_config, role, kv_cache_config)
-        role_str = "SCHEDULER" if role == KVConnectorRole.SCHEDULER else "WORKER"
-        logger.info(
-            "Proj21Connector initialized (role=%s). "
-            "This is the out-of-tree smoke-test connector.",
-            role_str,
+        # ── Read proj21 strategy config BEFORE super().__init__() ──────
+        # LMCache reads env vars (e.g. LMCACHE_FORCE_SKIP_SAVE) inside its
+        # own __init__, so we must extract proj21 params first.
+        extra: dict[str, Any] = {}
+        if (
+            hasattr(vllm_config, "kv_transfer_config")
+            and vllm_config.kv_transfer_config is not None
+            and vllm_config.kv_transfer_config.kv_connector_extra_config
+        ):
+            extra = vllm_config.kv_transfer_config.kv_connector_extra_config
+
+        self._proj21_min_retrieve = int(extra.get("proj21.min_retrieve_tokens", 0))
+        self._proj21_skip_save_decode = bool(
+            extra.get("proj21.skip_save_decode", False)
+        )
+        self._proj21_force_skip_save = bool(
+            extra.get("proj21.force_skip_save", False)
         )
 
-    # ═══════════════════════════════════════════════════════
-    #  Scheduler-side (abstract methods)
-    # ═══════════════════════════════════════════════════════
+        if self._proj21_force_skip_save:
+            os.environ["LMCACHE_FORCE_SKIP_SAVE"] = "1"
+
+        super().__init__(vllm_config, role, kv_cache_config)
+
+        role_str = "SCHEDULER" if role == KVConnectorRole.SCHEDULER else "WORKER"
+        logger.info(
+            "Proj21Connector initialized (role=%s, min_retrieve=%d, "
+            "skip_save_decode=%s, force_skip_save=%s).",
+            role_str,
+            self._proj21_min_retrieve,
+            self._proj21_skip_save_decode,
+            self._proj21_force_skip_save,
+        )
+
+    # ═══════════════════════════════════════════════════════════════════
+    #  Scheduler-side — strategy decision points
+    # ═══════════════════════════════════════════════════════════════════
 
     def get_num_new_matched_tokens(
         self,
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
-        """Always return zero — no external KV cache hits."""
-        return 0, False
+        """Prefix lookup with proj21 *min_retrieve_tokens* guard.
 
-    def update_state_after_alloc(
-        self,
-        request: "Request",
-        blocks: "KVCacheBlocks",
-        num_external_tokens: int,
-    ) -> None:
-        """No-op — no external tokens to track."""
-        pass
+        1. Call LMCache's lookup (via super).
+        2. If hit tokens are below ``proj21.min_retrieve_tokens``, return 0
+           so vLLM recomputes from scratch.  LMCache's internal LoadSpec is
+           preserved — already-cached chunks will not be re-stored.
+        """
+        external, is_async = super().get_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
+
+        if external is None or external <= 0:
+            return external, is_async
+
+        if self._proj21_min_retrieve > 0 and external < self._proj21_min_retrieve:
+            logger.info(
+                "proj21: req=%s LMCache hit=%d below proj21 min_retrieve=%d "
+                "→ forcing re-compute (load-spec preserved for skip-save).",
+                request.request_id,
+                external,
+                self._proj21_min_retrieve,
+            )
+            return 0, is_async
+
+        return external, is_async
 
     def build_connector_meta(
         self, scheduler_output: "SchedulerOutput"
     ) -> KVConnectorMetadata:
-        """Return an empty metadata blob."""
-        return Proj21Metadata()
+        """Build connector metadata — reserved hook for skip_save policy.
 
-    # ═══════════════════════════════════════════════════════
-    #  Worker-side (abstract methods)
-    # ═══════════════════════════════════════════════════════
+        Currently delegates entirely to LMCache.  Future phases will modify
+        the returned metadata to inject per-request skip_save or eviction
+        overrides based on proj21 strategy decisions.
+        """
+        return super().build_connector_meta(scheduler_output)
 
-    def start_load_kv(
-        self, forward_context: "ForwardContext", **kwargs: Any
-    ) -> None:
-        """No-op — nothing to load."""
-        pass
-
-    def wait_for_layer_load(self, layer_name: str) -> None:
-        """No-op — nothing was loaded."""
-        pass
-
-    def save_kv_layer(
-        self,
-        layer_name: str,
-        kv_layer: "torch.Tensor",
-        attn_metadata: "AttentionMetadata",
-        **kwargs: Any,
-    ) -> None:
-        """No-op — nothing to save."""
-        pass
-
-    def wait_for_save(self) -> None:
-        """No-op — nothing was saved."""
-        pass
+    # ═══════════════════════════════════════════════════════════════════
+    #  Worker-side — fully inherited from LMCacheConnectorV1Dynamic
+    # ═══════════════════════════════════════════════════════════════════
+    #
+    #  start_load_kv           → inherited
+    #  wait_for_layer_load     → inherited
+    #  save_kv_layer           → inherited
+    #  wait_for_save           → inherited
+    #  register_kv_caches      → inherited
+    #  get_finished            → inherited
+    #  get_block_ids_with_load_errors → inherited
+    #  shutdown                → inherited
+    #  request_finished        → inherited
