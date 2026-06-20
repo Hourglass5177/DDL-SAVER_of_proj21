@@ -23,6 +23,7 @@ tmp/
 .agent/
 .agents/
 .codex/
+.claude/
 Agent.md
 AGENT.md
 AGENTS.md
