@@ -932,6 +932,7 @@ def records_to_requests(records: Union[List[RequestEnqueued], List[dict]]) -> Li
             output_len = rec.output_len
             hashes = rec.chunk_hashes
             prompt_len = rec.prompt_tokens if rec.prompt_tokens > 0 else rec.seq_len
+            group_idx = rec.group_idx
         else:
             rid = rec["request_id"]
             if rid in seen:
@@ -939,6 +940,7 @@ def records_to_requests(records: Union[List[RequestEnqueued], List[dict]]) -> Li
             output_len = rec.get("output_len", 0)
             hashes = rec.get("chunk_hashes", [])
             prompt_len = rec.get("prompt_tokens", rec["seq_len"])
+            group_idx = rec.get("group_idx")
 
         if rid in seen:
             continue
@@ -952,6 +954,7 @@ def records_to_requests(records: Union[List[RequestEnqueued], List[dict]]) -> Li
                 rec.timestamp if isinstance(rec, RequestEnqueued) else rec.get("timestamp", 0)
             ),
             chunk_hashes=hashes,
+            group_idx=group_idx,
         ))
     requests.sort(key=lambda r: r.arrival_step)
     return requests

@@ -136,7 +136,9 @@ Examples:
     parser.add_argument("--model", type=str, default="qwen2.5-1.5b",
                         help="Model preset (default: qwen2.5-1.5b)")
     parser.add_argument("--block-size", type=int, default=16,
-                        help="Tokens per KV block (default: 16)")
+                        help="Tokens per KV block / vLLM page (default: 16)")
+    parser.add_argument("--chunk-size", type=int, default=None,
+                        help="Tokens per LMCache chunk (default: same as block-size)")
     parser.add_argument("--list-models", action="store_true",
                         help="List available model presets and exit")
 
@@ -478,6 +480,7 @@ def main(argv: Optional[list] = None) -> int:
         migration=migration,
         prefetch=prefetch,
         block_size=args.block_size,
+        chunk_size=args.chunk_size,
         seed=args.seed,
     )
 

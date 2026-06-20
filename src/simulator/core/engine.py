@@ -3,12 +3,17 @@
 The engine models the lifecycle of LLM inference requests across a
 three-tier memory hierarchy (GPU → CPU → NVMe).  Each simulation step
 corresponds to one decode iteration for all active requests.
+
+Emits proj21 unified KV events (BlockStored, BlockRemoved) during
+simulation, which can be compared against real vLLM/LMCache traces.
 """
 
 from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
 
+from src.events import BlockStored as BlockStoredEvent, BlockRemoved as BlockRemovedEvent
+from src.events import KVEvent
 from src.simulator.core.block import KVBlock
 from src.simulator.core.request import Request, Phase
 from src.simulator.memory.hierarchy import MemoryHierarchy, GPU, CPU, NVME
@@ -22,6 +27,9 @@ if TYPE_CHECKING:
         MigrationPolicy,
         PrefetchPolicy,
     )
+
+# Tier name constants for events
+_TIER_EVENT_MEDIUM = {GPU: "gpu", CPU: "cpu", NVME: "nvme"}
 
 
 class SimulationEngine:
@@ -50,6 +58,7 @@ class SimulationEngine:
         migration: "MigrationPolicy",
         prefetch: "PrefetchPolicy",
         block_size: int = 16,
+        chunk_size: int | None = None,
         seed: int = 42,
     ):
         self.model_cfg = model_cfg
@@ -59,6 +68,7 @@ class SimulationEngine:
         self.migration = migration
         self.prefetch_policy = prefetch
         self.block_size = block_size
+        self.chunk_size = chunk_size if chunk_size is not None else block_size
 
         # State
         self._step: int = 0
@@ -70,6 +80,9 @@ class SimulationEngine:
 
         # chunk_hash → block_id mapping for prefix cache hit detection
         self._hash_to_block: Dict[str, int] = {}
+
+        # Collected KV events (emitted during simulation)
+        self._events: List[KVEvent] = []
 
         # Metrics
         self.metrics = MetricsCollector()
@@ -199,15 +212,66 @@ class SimulationEngine:
                 break
             self._evict_from_gpu(victim_id)
 
+    # ---- internal: event emission ----
+
+    def _emit_block_stored(self, block: KVBlock) -> None:
+        """Emit a BlockStored event for a placed block."""
+        ev = BlockStoredEvent(
+            timestamp=float(self._step),
+            request_id=block.request_id,
+            origin="synthetic",
+            block_hashes=[block.chunk_hash] if block.chunk_hash else [],
+            parent_block_hash=block.parent_chunk_hash,
+            token_ids=[],  # simulator doesn't track token IDs
+            block_size=block.token_count,
+            medium=block.medium,
+            group_idx=block.group_idx,
+            kv_cache_spec_kind=block.kv_cache_spec_kind,
+            kv_cache_spec_sliding_window=block.kv_cache_spec_sliding_window,
+            chunk_granularity=self.block_size,
+        )
+        self._events.append(ev)
+        self.metrics.record_event("BlockStored")
+
+    def _emit_block_removed(
+        self, block: KVBlock, reason: str, destination_medium: str | None = None
+    ) -> None:
+        """Emit a BlockRemoved event for an evicted/demoted block."""
+        ev = BlockRemovedEvent(
+            timestamp=float(self._step),
+            request_id=block.request_id,
+            origin="synthetic",
+            block_hashes=[block.chunk_hash] if block.chunk_hash else [],
+            medium=block.medium,
+            group_idx=block.group_idx,
+            reason=reason,
+            destination_medium=destination_medium,
+        )
+        self._events.append(ev)
+        self.metrics.record_event("BlockRemoved")
+
     # ---- internal: block operations ----
 
     def _allocate_block(self, req: Request) -> KVBlock:
-        """Create a new KV block for a request."""
+        """Create a new KV block for a request.
+
+        Computes parent_chunk_hash from the chain-prefix relationship:
+        the previous block's hash becomes this block's parent.
+        """
         bid = self._next_block_id
         self._next_block_id += 1
 
         token_start = req.total_tokens - self.block_size
         token_count = min(self.block_size, req.total_output_tokens - token_start)
+
+        # Compute parent hash from the chain-prefix relationship
+        hash_idx = token_start // self.block_size
+        parent_hash = None
+        chunk_hash = None
+        if hash_idx < len(req.chunk_hashes):
+            chunk_hash = req.chunk_hashes[hash_idx]
+            if hash_idx > 0:
+                parent_hash = req.chunk_hashes[hash_idx - 1]
 
         return KVBlock(
             block_id=bid,
@@ -215,18 +279,31 @@ class SimulationEngine:
             token_start=token_start,
             token_count=token_count,
             last_access_step=self._step,
-            access_count=0,
+            access_count=1,
+            chunk_hash=chunk_hash,
+            parent_chunk_hash=parent_hash,
+            group_idx=req.group_idx,
         )
 
     def _place_block(self, block: KVBlock) -> None:
-        """Place a new block into the hierarchy via the placement policy."""
+        """Place a new block into the hierarchy via the placement policy.
+
+        Records the target tier as the block's medium and emits a
+        BlockStored event.  If the placement causes a cascade eviction
+        (lost block), emits a BlockRemoved for the lost block.
+        """
         target_tier = self.placement.select_tier(
             block, self.hierarchy, self._active_requests
         )
         lost = self.hierarchy.place(block, target_tier)
 
+        # Record medium and emit BlockStored
+        block.medium = _TIER_EVENT_MEDIUM.get(target_tier, "unknown")
+        self._emit_block_stored(block)
+
         if lost is not None:
             self.metrics.record_final_eviction()
+            self._emit_block_removed(lost, reason="eviction", destination_medium=None)
             # Clean up hash→block mapping for fully evicted blocks
             if lost.chunk_hash:
                 self._hash_to_block.pop(lost.chunk_hash, None)
@@ -273,11 +350,14 @@ class SimulationEngine:
         """Promote a block up one or more tiers toward GPU.
 
         The block is removed from its current tier and placed into GPU.
+        Emits BlockRemoved from the source tier and BlockStored at GPU.
         If GPU is full, a cascade eviction occurs.
         """
         current_tier = self.hierarchy.locate(block_id)
         if current_tier is None or current_tier == GPU:
             return  # already at top or not in hierarchy
+
+        source_medium = _TIER_EVENT_MEDIUM.get(current_tier, "unknown")
 
         block = self.hierarchy.remove(block_id)
         if block is None:
@@ -289,15 +369,28 @@ class SimulationEngine:
         lost = self.hierarchy.place(block, GPU)
         self.metrics.record_migration(up=True, size_bytes=size_bytes)
 
+        # Emit events
+        self._emit_block_removed(block, reason="promotion", destination_medium="gpu")
+        block.medium = "gpu"
+        self._emit_block_stored(block)
+
         if lost is not None:
             self.metrics.record_final_eviction()
+            self._emit_block_removed(lost, reason="eviction", destination_medium=None)
 
     def _evict_from_gpu(self, block_id: int) -> None:
-        """Evict a block from GPU, cascading it downward."""
+        """Evict a block from GPU, cascading it downward.
+
+        Emits a BlockRemoved event for the source tier.  If the block
+        lands in CPU, its medium is updated and a BlockStored is emitted
+        for the new tier.  If a block is lost from NVMe entirely, emits
+        a final BlockRemoved.
+        """
         block = self.hierarchy.tiers[GPU].remove(block_id)
         if block is None:
             return
 
+        source_medium = block.medium
         size_bytes = block.size_bytes(self.model_cfg)
         self.hierarchy._block_location.pop(block_id, None)
 
@@ -305,8 +398,17 @@ class SimulationEngine:
         lost = self.hierarchy.place(block, CPU)
         self.metrics.record_migration(up=False, size_bytes=size_bytes)
 
+        # Emit BlockRemoved from the source tier
+        dest_medium = _TIER_EVENT_MEDIUM.get(CPU, "cpu")
+        self._emit_block_removed(block, reason="eviction", destination_medium=dest_medium)
+
+        # Update medium and emit BlockStored at destination
+        block.medium = dest_medium
+        self._emit_block_stored(block)
+
         if lost is not None:
             self.metrics.record_final_eviction()
+            self._emit_block_removed(lost, reason="eviction", destination_medium=None)
             if lost.chunk_hash:
                 self._hash_to_block.pop(lost.chunk_hash, None)
 
@@ -339,11 +441,14 @@ class SimulationEngine:
                     # PREFIX HIT — reuse existing block
                     req.allocated_blocks.append(existing_bid)
                     prefix_hits += 1
-                    # Touch the block to update LRU order
-                    self.hierarchy.tiers[self.hierarchy.locate(existing_bid)].touch(existing_bid)
+                    # Touch the block and increment shared reference count
+                    loc = self.hierarchy.locate(existing_bid)
+                    if loc is not None:
+                        self.hierarchy.tiers[loc].touch(existing_bid)
                     block = self.hierarchy.get_block(existing_bid)
                     if block is not None:
                         block.record_access(self._step)
+                        block.ref_count += 1
                     continue
                 else:
                     # Stale mapping — block was fully evicted
@@ -357,6 +462,11 @@ class SimulationEngine:
             token_start = i * self.block_size
             token_count = min(self.block_size, req.prompt_len - token_start)
 
+            # Compute parent hash from chain-prefix relationship
+            parent_hash = None
+            if i > 0 and i - 1 < len(req.chunk_hashes):
+                parent_hash = req.chunk_hashes[i - 1]
+
             block = KVBlock(
                 block_id=bid,
                 request_id=req.request_id,
@@ -365,6 +475,8 @@ class SimulationEngine:
                 last_access_step=self._step,
                 access_count=1,
                 chunk_hash=chunk_hash,
+                parent_chunk_hash=parent_hash,
+                group_idx=req.group_idx,
             )
 
             self._place_block(block)
@@ -418,6 +530,10 @@ class SimulationEngine:
 
     # ---- accessors ----
 
+    def get_events(self) -> List[KVEvent]:
+        """Return collected KV events from this simulation run."""
+        return list(self._events)
+
     @property
     def current_step(self) -> int:
         """The current simulation step number."""
@@ -452,5 +568,6 @@ class SimulationEngine:
             "head_dim": self.model_cfg.head_dim,
             "bytes_per_block": self.model_cfg.bytes_per_block,
             "block_size": self.block_size,
+            "chunk_size": self.chunk_size,
         }
         return ms
