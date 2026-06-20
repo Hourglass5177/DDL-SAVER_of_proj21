@@ -168,7 +168,7 @@ Examples:
                         help="Prefetch policy (default: none)")
 
     # Workload — standard
-    parser.add_argument("--num-requests", type=int, default=32,
+    parser.add_argument("--num-requests", type=int, default=argparse.SUPPRESS,
                         help="Number of inference requests (default: 32)")
     parser.add_argument("--arrival-pattern", type=str, default="poisson",
                         choices=["poisson", "burst", "uniform"],
@@ -220,6 +220,15 @@ Examples:
                         help="Tokens per assistant response")
     parser.add_argument("--response-tokens-std", type=float, default=None,
                         help="Relative standard deviation of response length (multi-turn-dialogue)")
+    parser.add_argument("--arrival-interval", type=int, default=None,
+                        help="Arrival interval in simulation steps (trace scenarios)")
+    # -- Agent
+    parser.add_argument("--tool-desc-tokens", type=int, default=None,
+                        help="Tool description length in tokens (agent-tool-call)")
+    parser.add_argument("--tool-result-tokens", type=int, default=None,
+                        help="Tool result length in tokens (agent-tool-call)")
+    parser.add_argument("--post-tool-tokens", type=int, default=None,
+                        help="Post-tool response length in tokens (agent-tool-call)")
     # -- RAG
     parser.add_argument("--doc-tokens", type=int, default=None,
                         help="Document length in tokens (rag-long-doc)")
@@ -234,6 +243,8 @@ Examples:
                         help="Cold block pool size (zipf-stress)")
     parser.add_argument("--blocks-per-request", type=int, default=None,
                         help="Blocks allocated per request (zipf-stress)")
+    parser.add_argument("--output-len", type=int, default=None,
+                        help="Decode length per request (zipf-stress)")
     # -- Beam search
     parser.add_argument("--num-beams", type=int, default=None,
                         help="Number of beams (beam-search)")
@@ -293,19 +304,27 @@ def build_hierarchy(args: argparse.Namespace) -> MemoryHierarchy:
 def _collect_trace_params(args: argparse.Namespace) -> Dict[str, Any]:
     """Collect overridden trace parameters from CLI arguments."""
     params: Dict[str, Any] = {}
+    allowed = set(get_trace_meta(args.trace_type).default_params)
     param_map = {
+        "num_requests": "num_requests",
         "turns": "turns",
         "num_sessions": "num_sessions",
         "system_prompt_tokens": "system_prompt_tokens",
         "query_tokens": "query_tokens",
         "response_tokens": "response_tokens",
         "response_tokens_std": "response_tokens_std",
+        "arrival_interval": "arrival_interval",
+        "tool_desc_tokens": "tool_desc_tokens",
+        "tool_result_tokens": "tool_result_tokens",
+        "post_tool_tokens": "post_tool_tokens",
         "doc_tokens": "doc_tokens",
         "num_queries": "num_queries",
         "alpha": "alpha",
+        "arrival_rate": "arrival_rate",
         "num_hot_blocks": "num_hot_blocks",
         "num_cold_blocks": "num_cold_blocks",
         "blocks_per_request": "blocks_per_request",
+        "output_len": "output_len",
         # -- Beam search
         "num_beams": "num_beams",
         "prompt_tokens": "prompt_tokens",
@@ -316,8 +335,9 @@ def _collect_trace_params(args: argparse.Namespace) -> Dict[str, Any]:
     }
     for cli_arg, param_key in param_map.items():
         val = getattr(args, cli_arg, None)
-        if val is not None:
+        if param_key in allowed and val is not None:
             params[param_key] = val
+    params["block_size"] = args.block_size
     if args.seed is not None:
         params["seed"] = args.seed
     return params
@@ -425,7 +445,7 @@ def main(argv: Optional[list] = None) -> int:
 
     elif args.simple:
         requests = generate_simple_workload(
-            num_requests=args.num_requests,
+            num_requests=getattr(args, "num_requests", 32),
             prompt_len=args.prompt_len_max,
             output_len=args.output_len_max,
             arrival_interval=max(1, int(args.arrival_rate)),
@@ -433,7 +453,7 @@ def main(argv: Optional[list] = None) -> int:
         )
     else:
         workload_cfg = WorkloadConfig(
-            num_requests=args.num_requests,
+            num_requests=getattr(args, "num_requests", 32),
             arrival_pattern=args.arrival_pattern,
             arrival_rate=args.arrival_rate,
             prompt_len_dist=args.prompt_len_dist,
