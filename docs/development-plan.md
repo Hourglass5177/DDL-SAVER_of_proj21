@@ -692,6 +692,7 @@ LMCache有三层可介入的决策点：
 
 - 工作负载和资料调研；
 - SGLang/RadixAttention、LMCache、KV Cache压缩方向整理；
+- KV Cache压缩/稀疏化算法调研与实现；
 - 实验结果表格和图表初稿；
 - 阶段3对照实验的trace参数设计。
 
@@ -699,6 +700,7 @@ LMCache有三层可介入的决策点：
 
 - 为驱逐和加载策略对照设计trace参数矩阵（GPU压力、共享比例、到达率）。
 - 整理阶段3实验的指标对比表格和图表模板。
+- 调研KV Cache compression、quantization、token dropping方案，在模拟器中先用压缩率参数做方向判断。
 
 ### 李金轩
 
