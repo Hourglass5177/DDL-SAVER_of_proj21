@@ -31,7 +31,14 @@ class KVBlock:
     access_count: int = 0     # cumulative access counter for LFU-style policies
     last_access_step: int = 0 # simulation step when last accessed
     is_pinned: bool = False   # pinned blocks are never evicted (e.g. system prompt)
-    chunk_hash: str | None = None  # LMCache chain-prefix hash for content identity
+    chunk_hash: str | None = None  # chain-prefix hash for content identity
+    parent_chunk_hash: str | None = None  # parent hash in chain-prefix sequence
+    medium: str | None = None  # last known storage tier ("gpu"/"cpu"/"nvme")
+    group_idx: int | None = None  # KV cache group index
+    ref_count: int = 0        # number of requests sharing this block (prefix cache)
+    extra_keys: list | None = None  # extended hash keys (multimodal etc.)
+    kv_cache_spec_kind: str | None = None  # cache type (e.g. "FullAttention")
+    kv_cache_spec_sliding_window: int | None = None  # sliding window size
 
     def record_access(self, step: int) -> None:
         """Update access metadata when this block is read."""

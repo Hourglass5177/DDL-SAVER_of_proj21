@@ -87,6 +87,9 @@ class MetricsCollector:
         # Per-request metrics
         self.requests: Dict[str, RequestMetrics] = {}
 
+        # KV event counts
+        self.event_counts: Dict[str, int] = {}
+
         # Prefetch tracking: block_ids that were prefetched but not yet accessed
         self._prefetched_blocks: Dict[int, int] = {}  # block_id → prefetch_step
 
@@ -176,6 +179,10 @@ class MetricsCollector:
         self.final_evictions += 1
         if self._current_step:
             self._current_step.final_evictions += 1
+
+    def record_event(self, event_type: str) -> None:
+        """Record a KV event emission (BlockStored / BlockRemoved / etc.)."""
+        self.event_counts[event_type] = self.event_counts.get(event_type, 0) + 1
 
     # ---- prefetch recording ----
 
@@ -283,6 +290,7 @@ class MetricsCollector:
                 "total": len(self.requests),
                 "completed": sum(1 for r in self.requests.values() if r.finished_step >= 0),
             },
+            "kv_events": dict(self.event_counts),
         }
 
     def context_extension_factor(self, gpu_only_blocks: int) -> float:
