@@ -105,8 +105,22 @@ class KVEvent:
 
     @classmethod
     def from_dict(cls, d: dict) -> "KVEvent":
-        """Deserialize from a dict.  Dispatches to the correct subclass."""
+        """Deserialize from a dict.  Dispatches to the correct subclass.
+
+        Legacy LMCache-like records (no ``type`` field, but with
+        ``model_name`` / ``chunk_hashes``) are treated as
+        ``RequestEnqueued`` for backward compatibility.
+        """
         etype = d.get("type")
+        if etype is None:
+            # Legacy backward compat: no type field → treat as RequestEnqueued
+            # if the record has the characteristic fields
+            if "model_name" in d or "chunk_hashes" in d:
+                return RequestEnqueued._from_dict(d)
+            raise ValueError(
+                "Record has no 'type' field and doesn't look like a legacy "
+                f"trace record: {sorted(d.keys())}"
+            )
         if etype == BLOCK_STORED:
             return BlockStored._from_dict(d)
         elif etype == BLOCK_REMOVED:

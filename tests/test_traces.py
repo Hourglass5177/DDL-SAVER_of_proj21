@@ -93,16 +93,16 @@ def test_registered_trace_generators_emit_valid_records(trace_type, params):
     records = generate_trace(trace_type, **params)
 
     assert records
-    assert [r["timestamp"] for r in records] == sorted(
-        r["timestamp"] for r in records
+    assert [r.timestamp for r in records] == sorted(
+        r.timestamp for r in records
     )
-    assert len({r["request_id"] for r in records}) == len(records)
+    assert len({r.request_id for r in records}) == len(records)
 
     for record in records:
-        assert record["chunk_size"] == 16
-        assert record["seq_len"] >= record["prompt_tokens"] > 0
-        assert record["output_len"] >= 0
-        assert all(re.fullmatch(r"0x[0-9a-f]{64}", h) for h in record["chunk_hashes"])
+        assert record.chunk_size == 16
+        assert record.seq_len >= record.prompt_tokens > 0
+        assert record.output_len >= 0
+        assert all(re.fullmatch(r"0x[0-9a-f]{64}", h) for h in record.chunk_hashes)
 
     requests = records_to_requests(records)
     assert len(requests) == len(records)
@@ -139,8 +139,8 @@ def test_multi_turn_response_variance_is_seeded_and_optional():
     )
 
     assert variable == repeated
-    assert len({r["output_len"] for r in variable}) > 1
-    assert {r["output_len"] for r in fixed} == {64}
+    assert len({r.output_len for r in variable}) > 1
+    assert {r.output_len for r in fixed} == {64}
 
 
 def test_rag_requests_share_the_document_prefix():
@@ -152,9 +152,9 @@ def test_rag_requests_share_the_document_prefix():
         block_size=16,
     )
 
-    shared_document_hashes = records[0]["chunk_hashes"][:4]
-    assert all(r["chunk_hashes"][:4] == shared_document_hashes for r in records)
-    assert len({r["chunk_hashes"][4] for r in records}) == 3
+    shared_document_hashes = records[0].chunk_hashes[:4]
+    assert all(r.chunk_hashes[:4] == shared_document_hashes for r in records)
+    assert len({r.chunk_hashes[4] for r in records}) == 3
 
 
 def test_beam_search_models_survivors_pruning_and_branching():
@@ -170,9 +170,9 @@ def test_beam_search_models_survivors_pruning_and_branching():
     )
 
     assert len(records) == 5
-    assert sum("survivor" in r["request_id"] for r in records) == 2
-    assert sum("pruned" in r["request_id"] for r in records) == 2
-    assert sum("branch" in r["request_id"] for r in records) == 1
+    assert sum("survivor" in r.request_id for r in records) == 2
+    assert sum("pruned" in r.request_id for r in records) == 2
+    assert sum("branch" in r.request_id for r in records) == 1
 
-    shared_prompt = records[0]["chunk_hashes"][:4]
-    assert all(r["chunk_hashes"][:4] == shared_prompt for r in records)
+    shared_prompt = records[0].chunk_hashes[:4]
+    assert all(r.chunk_hashes[:4] == shared_prompt for r in records)

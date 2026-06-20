@@ -1,9 +1,9 @@
 """Trace scenario generators for KV Cache simulation.
 
 Each generator produces a synthetic workload that models a specific LLM
-inference scenario.  Traces are exported in LMCache-compatible lookup-hash
-JSONL format (one record per request, with chain-prefix chunk hashes) and
-can be converted to Request objects for direct engine simulation.
+inference scenario.  Traces are exported as proj21 unified KV event JSONL
+(``RequestEnqueued`` records with chain-prefix chunk hashes) and can be
+converted to Request objects for direct engine simulation.
 
 Scenario inventory:
   multi_turn_dialogue   — Growing conversation history (chat)
@@ -16,8 +16,8 @@ Usage::
 
     from src.simulator.workload.traces import generate_trace, list_traces
 
-    records = generate_trace("multi_turn_dialogue", turns=12)
-    requests = records_to_requests(records)
+    events = generate_trace("multi_turn_dialogue", turns=12)
+    requests = records_to_requests(events)
     engine.submit_requests(requests)
 """
 
@@ -28,8 +28,10 @@ import json
 import random
 import sys
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, Union
 
+from src.events import RequestEnqueued, KVEvent, read_events as _events_read
+from src.events import write_events as _events_write
 from src.simulator.core.request import Request
 
 
@@ -109,15 +111,14 @@ def _make_record(
     shapes: List[List[int]] | None = None,
     prev_hash: str = NONE_HASH,
     decode_segments: List[Tuple[int, int]] | None = None,
-) -> dict:
-    """Build one LMCache-like trace record from content segments.
+) -> RequestEnqueued:
+    """Build one RequestEnqueued event from content segments.
 
     Args:
         request_id: Unique request identifier.
         segments: Sequence of (content_id, num_tokens) defining the
                   prompt content.
-        output_len: Number of decode tokens to generate (extension
-                    field for simulation, not in upstream LMCache).
+        output_len: Number of decode tokens to generate.
         chunk_size: Tokens per KV chunk.
         arrival_step: Simulation step when the request arrives.
         model_name: Model identifier (metadata).
@@ -130,7 +131,7 @@ def _make_record(
             prefix hits on parent decode blocks (beam search).
 
     Returns:
-        A dict with the LMCache lookup_hash schema plus ``output_len``.
+        A ``RequestEnqueued`` event with the proj21 unified schema.
     """
     if dtypes is None:
         dtypes = ["fp16"]
@@ -152,18 +153,18 @@ def _make_record(
         all_hashes = prompt_hashes
         total_seq_len = prompt_tokens
 
-    return {
-        "timestamp": float(arrival_step),
-        "request_id": request_id,
-        "model_name": model_name,
-        "chunk_size": chunk_size,
-        "seq_len": total_seq_len,
-        "prompt_tokens": prompt_tokens,
-        "output_len": output_len,
-        "dtypes": list(dtypes),
-        "shapes": [list(s) for s in shapes],
-        "chunk_hashes": all_hashes,
-    }
+    return RequestEnqueued(
+        timestamp=float(arrival_step),
+        request_id=request_id,
+        model_name=model_name,
+        chunk_size=chunk_size,
+        seq_len=total_seq_len,
+        prompt_tokens=prompt_tokens,
+        output_len=output_len,
+        dtypes=list(dtypes),
+        shapes=[list(s) for s in shapes],
+        chunk_hashes=all_hashes,
+    )
 
 
 # ──────────────────────────────────────────────
@@ -187,7 +188,7 @@ def generate_multi_turn_dialogue(
     block_size: int = 16,
     arrival_interval: int = 10,
     seed: int = 42,
-) -> List[dict]:
+) -> List[RequestEnqueued]:
     """Multi-turn dialogue trace — LMCache lookup-hash format.
 
     **Real scenario**: ChatGPT/Claude 等多轮对话。每轮的用户输入
@@ -253,7 +254,7 @@ def generate_multi_turn_dialogue(
             accumulated_segments.append((cid_query, query_tokens))
             accumulated_segments.append((cid_response, actual_output))
 
-    records.sort(key=lambda r: r["timestamp"])
+    records.sort(key=lambda r: r.timestamp)
     return records
 
 
@@ -266,7 +267,7 @@ def generate_rag_long_doc(
     block_size: int = 16,
     arrival_interval: int = 5,
     seed: int = 42,
-) -> List[dict]:
+) -> List[RequestEnqueued]:
     """RAG long-document trace — LMCache lookup-hash format.
 
     **Real scenario**: 多个用户/请求共享同一篇长文档作为上下文前缀,
@@ -303,7 +304,7 @@ def generate_rag_long_doc(
             arrival_step=arrival,
         ))
 
-    records.sort(key=lambda r: r["timestamp"])
+    records.sort(key=lambda r: r.timestamp)
     return records
 
 
@@ -320,7 +321,7 @@ def generate_agent_tool_call(
     block_size: int = 16,
     arrival_interval: int = 15,
     seed: int = 42,
-) -> List[dict]:
+) -> List[RequestEnqueued]:
     """Agent tool-call trace — LMCache lookup-hash format.
 
     **Real scenario**: LLM agent (Claude 工具调用, OpenAI
@@ -401,7 +402,7 @@ def generate_agent_tool_call(
                 (cid_p, post_tool_tokens),
             ])
 
-    records.sort(key=lambda r: r["timestamp"])
+    records.sort(key=lambda r: r.timestamp)
     return records
 
 
@@ -416,7 +417,7 @@ def generate_zipf_stress(
     arrival_rate: float = 3.0,
     block_size: int = 16,
     seed: int = 42,
-) -> List[dict]:
+) -> List[RequestEnqueued]:
     """Zipf / heavy-tail stress test — LMCache lookup-hash format.
 
     **Real scenario**: 非理想访问模式 — 少数热门 block 被高频访问,
@@ -480,7 +481,7 @@ def generate_zipf_stress(
             arrival_step=arrival,
         ))
 
-    records.sort(key=lambda r: r["timestamp"])
+    records.sort(key=lambda r: r.timestamp)
     return records
 
 
@@ -496,7 +497,7 @@ def generate_beam_search(
     block_size: int = 16,
     arrival_interval: int = 80,
     seed: int = 42,
-) -> List[dict]:
+) -> List[RequestEnqueued]:
     """Beam search generation — LMCache lookup-hash format.
 
     **Real scenario**: LLM 推理使用 beam search 解码 (机器翻译、语音识别、
@@ -603,7 +604,7 @@ def generate_beam_search(
                 decode_segments=[(branch_decode_cid, beam_steps - prune_at_step)],
             ))
 
-    records.sort(key=lambda r: r["timestamp"])
+    records.sort(key=lambda r: r.timestamp)
     return records
 
 
@@ -888,25 +889,15 @@ def get_trace_meta(name: str) -> TraceMeta:
     return TRACE_METADATA[name]
 
 
-def generate_trace(trace_type: str, **overrides) -> List[dict]:
-    """Generate trace records for a named scenario with overridden parameters.
+def generate_trace(trace_type: str, **overrides) -> List[RequestEnqueued]:
+    """Generate trace events for a named scenario with overridden parameters.
 
     Args:
         trace_type: One of the registered scenario names.
         **overrides: Override any subset of the scenario's default parameters.
 
     Returns:
-        List of LMCache-like record dicts::
-
-            {"timestamp": float,
-             "request_id": str,
-             "model_name": str,
-             "chunk_size": int,
-             "seq_len": int,
-             "output_len": int,
-             "dtypes": [str, ...],
-             "shapes": [[int, int, int]],
-             "chunk_hashes": [str, ...]}
+        List of ``RequestEnqueued`` events (proj21 unified schema).
     """
     if trace_type not in GENERATORS:
         available = ", ".join(GENERATORS)
@@ -925,8 +916,8 @@ def generate_trace(trace_type: str, **overrides) -> List[dict]:
 #  Trace ↔ Request conversion
 # ──────────────────────────────────────────────
 
-def records_to_requests(records: List[dict]) -> List[Request]:
-    """Convert LMCache-like trace records into Request objects for the engine.
+def records_to_requests(records: Union[List[RequestEnqueued], List[dict]]) -> List[Request]:
+    """Convert trace records (proj21 events or legacy dicts) to Request objects.
 
     Each record is one request.  The engine will use chunk_hashes for
     prefix cache hit detection during prefill and (when decode hashes
@@ -935,21 +926,31 @@ def records_to_requests(records: List[dict]) -> List[Request]:
     requests: List[Request] = []
     seen: set = set()
     for rec in records:
-        rid = rec["request_id"]
+        # Accept both RequestEnqueued instances and legacy dicts
+        if isinstance(rec, RequestEnqueued):
+            rid = rec.request_id
+            output_len = rec.output_len
+            hashes = rec.chunk_hashes
+            prompt_len = rec.prompt_tokens if rec.prompt_tokens > 0 else rec.seq_len
+        else:
+            rid = rec["request_id"]
+            if rid in seen:
+                continue
+            output_len = rec.get("output_len", 0)
+            hashes = rec.get("chunk_hashes", [])
+            prompt_len = rec.get("prompt_tokens", rec["seq_len"])
+
         if rid in seen:
             continue
         seen.add(rid)
-        output_len = rec.get("output_len", 0)
-        hashes = rec.get("chunk_hashes", [])
-
-        # Use explicit prompt_tokens if present, otherwise seq_len is the prompt
-        prompt_len = rec.get("prompt_tokens", rec["seq_len"])
 
         requests.append(Request(
             request_id=rid,
             prompt_len=prompt_len,
             max_output_len=output_len,
-            arrival_step=int(rec["timestamp"]),
+            arrival_step=int(
+                rec.timestamp if isinstance(rec, RequestEnqueued) else rec.get("timestamp", 0)
+            ),
             chunk_hashes=hashes,
         ))
     requests.sort(key=lambda r: r.arrival_step)
@@ -964,32 +965,30 @@ events_to_requests = records_to_requests
 #  Trace I/O (drop-in compatible with TraceWriter format)
 # ──────────────────────────────────────────────
 
-def write_trace_file(records: List[dict], path: str) -> None:
-    """Write LMCache-like trace records to a JSONL file."""
-    with open(path, "w", encoding="utf-8") as f:
-        for rec in records:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    print(f"Trace written: {path}  ({len(records)} records)", file=sys.stderr)
+def write_trace_file(events: List[KVEvent], path: str) -> None:
+    """Write proj21 KV events to a JSONL file (delegates to src.events)."""
+    _events_write(events, path)
+    print(f"Trace written: {path}  ({len(events)} events)", file=sys.stderr)
 
 
-def read_trace_file(path: str) -> List[dict]:
-    """Read LMCache-like trace records from a JSONL file."""
-    records: List[dict] = []
-    with open(path, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            records.append(json.loads(line))
-    return records
+def read_trace_file(path: str) -> List[KVEvent]:
+    """Read proj21 KV events from a JSONL file (delegates to src.events).
+
+    Accepts both new-format JSONL (with ``type`` field) and legacy
+    LMCache-like records (without ``type`` → treated as RequestEnqueued).
+    """
+    raw_events = _events_read(path)
+    return raw_events
 
 
 # ──────────────────────────────────────────────
 #  Trace statistics
 # ──────────────────────────────────────────────
 
-def compute_trace_stats(records: List[dict]) -> dict:
-    """Compute summary statistics for LMCache-like trace records.
+def compute_trace_stats(
+    records: Union[List[KVEvent], List[dict]],
+) -> dict:
+    """Compute summary statistics for trace events (Event or legacy dict).
 
     Returns::
 
@@ -1007,12 +1006,23 @@ def compute_trace_stats(records: List[dict]) -> dict:
     all_hashes: List[str] = []
     prompt_hashes: List[str] = []
 
-    chunk_size = records[0]["chunk_size"] if records else 16
+    chunk_size = 16
+    if records:
+        first = records[0]
+        if isinstance(first, RequestEnqueued):
+            chunk_size = first.chunk_size
+        else:
+            chunk_size = first.get("chunk_size", 16)
 
     for rec in records:
-        plen = rec["seq_len"]
-        olen = rec.get("output_len", 0)
-        hashes = rec.get("chunk_hashes", [])
+        if isinstance(rec, RequestEnqueued):
+            plen = rec.seq_len
+            olen = rec.output_len
+            hashes = rec.chunk_hashes
+        else:
+            plen = rec["seq_len"]
+            olen = rec.get("output_len", 0)
+            hashes = rec.get("chunk_hashes", [])
 
         prompt_lens.append(plen)
         output_lens.append(olen)

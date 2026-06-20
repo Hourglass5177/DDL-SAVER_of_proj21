@@ -1,5 +1,6 @@
 """Synthetic workload generation and trace replay for KV Cache simulation."""
 
+from src.events import KVEvent, RequestEnqueued
 from src.simulator.workload.generator import (
     WorkloadConfig,
     WorkloadGenerator,
@@ -19,6 +20,8 @@ from src.simulator.workload.traces import (
 )
 
 __all__ = [
+    "KVEvent",
+    "RequestEnqueued",
     "WorkloadConfig",
     "WorkloadGenerator",
     "generate_simple_workload",
