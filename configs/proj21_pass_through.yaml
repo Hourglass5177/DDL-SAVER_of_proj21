@@ -1,0 +1,13 @@
+# proj21 pass-through config — all LMCache hits are forced to re-compute
+#
+# Setting min_retrieve_tokens to a very high value causes every LMCache hit to
+# be treated as "below threshold", so the connector returns 0 external tokens.
+# vLLM recomputes from scratch, but LMCache's internal LoadSpec still records
+# which chunks are already cached — avoiding unnecessary re-store.
+#
+# This mimics the no-op behaviour of the Stage 2 Proj21Connector skeleton,
+# useful for isolated testing of LMCache store-without-retrieve paths.
+proj21:
+  min_retrieve_tokens: 999999
+  skip_save_decode: false
+  force_skip_save: false

@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Smoke test: out-of-tree dynamic KV Connector loading.
+# Smoke test: Proj21Connector Phase 1 — multi-config strategy verification.
 #
-# Verifies that vLLM can load a custom Connector (Proj21Connector) from
-# outside the vLLM source tree using kv_connector_module_path.
+# Runs each proj21 strategy config in a separate Python process so that
+# GPU memory is fully released between tests.  Qwen3-0.6B + LMCache CPU
+# backend.  Results are collected and printed at the end.
 #
 # Usage:
 #   ./scripts/run_proj21_connector_smoke.sh
-#   ./scripts/run_proj21_connector_smoke.sh --model Qwen/Qwen3-0.6B --max-model-len 512
+#   ./scripts/run_proj21_connector_smoke.sh --tests default pass_through
+#   ./scripts/run_proj21_connector_smoke.sh --model Qwen/Qwen3-0.6B
+#
+# Available test scenarios: default, pass_through, threshold, force_skip_save
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -19,4 +23,49 @@ export GLOO_SOCKET_IFNAME="${GLOO_SOCKET_IFNAME:-lo}"
 export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-lo}"
 export PYTHONHASHSEED="${PYTHONHASHSEED:-0}"
 
-exec python src/runtime/proj21_connector_smoke.py "$@"
+# ── Parse --tests out of the argument list ─────────────────────────────
+TESTS=()
+PASSTHROUGH_ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --tests)
+            shift
+            while [[ $# -gt 0 && ! "$1" =~ ^-- ]]; do
+                TESTS+=("$1")
+                shift
+            done
+            ;;
+        *)
+            PASSTHROUGH_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+# Default: run all four scenarios
+if [[ ${#TESTS[@]} -eq 0 ]]; then
+    TESTS=("default" "pass_through" "threshold" "force_skip_save")
+fi
+
+# ── Run each test in its own process ───────────────────────────────────
+ALL_RESULTS="["
+FIRST=true
+EXIT_CODE=0
+
+for test in "${TESTS[@]}"; do
+    echo ""
+    echo "============================================================"
+    echo "  proj21 smoke: running scenario '$test'"
+    echo "============================================================"
+    echo ""
+
+    if python src/runtime/proj21_connector_smoke.py \
+        --tests "$test" \
+        "${PASSTHROUGH_ARGS[@]}"; then
+        :  # pass
+    else
+        EXIT_CODE=1
+    fi
+done
+
+exit $EXIT_CODE
