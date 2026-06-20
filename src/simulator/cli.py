@@ -39,6 +39,7 @@ from src.simulator.workload.generator import (
     WorkloadGenerator,
     generate_simple_workload,
 )
+from src.events import KVEvent
 from src.simulator.workload.trace import TraceWriter, TraceReader
 from src.simulator.workload.traces import (
     list_traces,
@@ -422,7 +423,7 @@ def main(argv: Optional[list] = None) -> int:
 
     # ── Generate workload ──
     requests = None
-    trace_events: Optional[List[dict]] = None
+    trace_events: Optional[List[KVEvent]] = None
 
     if args.trace_type:
         # Trace scenario mode
