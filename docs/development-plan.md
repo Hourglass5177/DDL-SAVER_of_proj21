@@ -444,22 +444,48 @@ vLLM PagedAttention/APC真实基线
 
 ### 阶段3：策略试验台与双主线筛选
 
-目标：在与真实接口对齐的模拟器中，同时筛选加载/传输和驱逐/放置候选策略。
+目标：先完成LMCache内部接口接入（让自定义Connector真正控制LMCache行为），再在模拟器和真实系统中筛选驱逐和加载候选策略。
 
-任务：
+**当前进度：Phase 1（LMCache接口接入）进行中。**
 
-- 完成LRU/LFU/FIFO/Random和LMCache默认策略对照。
-- 完成固定chunk、按需加载、加载或重算的基础对照。
-- 实现prefix共享感知、复用距离估计和迁移代价感知驱逐。
-- 实现自适应chunk和排队期预取的轻量模型。
-- 使用真实trace和合成压力trace比较策略。
-- 从加载和驱逐方向各挑出一个候选，再决定是否组合。
+#### Phase 1（高致远）：LMCache决策点接入
+
+交付物：能控制LMCache行为的Proj21Connector（不再是no-op pass-through）。
+
+LMCache有三层可介入的决策点：
+
+| 层级 | 决策内容 | 介入方式 |
+|------|---------|---------|
+| 连接器层 | 是否lookup、是否store、加载多少token | 在Proj21Connector中覆写scheduler方法 |
+| 引擎层 | store/retrieve的chunk筛选 | 通过mask控制、或子类化 |
+| 存储层 | CPU内存驱逐策略 | `config.cache_policy`（LRU/LFU/FIFO/MRU） |
+
+具体步骤：
+1. 让Proj21Connector包装LMCacheConnectorV1，在关键决策点插入本队逻辑
+2. 通过`kv_connector_extra_config`传递策略参数
+3. 验证不同配置下LMCache行为差异可观测
+4. 输出策略接口文档给队友
+
+#### Phase 2（并行）：策略实现
+
+**驱逐策略线（高致远）：** 在模拟器中实现SharedAwareEviction（基于ref_count）、CompletionAwareEviction（基于请求phase）、PrefixChainEviction（基于parent_chunk_hash）、HybridEviction（综合打分）。各策略在5种trace场景下对比LRU基线，选出最优候选后接入Proj21Connector。
+
+**加载策略线（李金轩）：** 新增LoadingPolicy接口，实现FixedChunkLoading、AdaptiveChunkLoading、LoadOrRecompute策略。在模拟器中与驱逐策略组合验证。
+
+**工作负载与对比（沈茜琳）：** 为阶段3对照实验设计trace参数（GPU压力、共享比例、到达率等维度），整理指标对比表格和图表。
+
+#### Phase 3（共同）：对照实验与消融
+
+- 模拟器：5种trace × 5种驱逐 × 3种加载 = 75组实验
+- 真实系统：proj21_connector + vllm serve benchmark
+- 消融：baseline vs 仅驱逐 vs 仅加载 vs 组合
 
 验收：
 
 - 至少在RAG或agent trace中有一个候选稳定优于LMCache/vLLM对应基线。
 - 有消融实验说明收益来源。
-- 策略只依赖真实系统可获得的元数据，不使用“上帝视角”。
+- 策略只依赖真实系统可获得的元数据，不使用”上帝视角”。
+- 真实系统中自定义Connector的TTFT/ITL不劣于LMCache默认。
 
 ### 阶段4：加载、预取与真实Connector原型
 
@@ -646,33 +672,33 @@ vLLM PagedAttention/APC真实基线
 
 主要职责：
 
-- 模拟器实现；
+- 模拟器实现与升级；
 - Linux环境、脚本和实验运行；
-- vLLM/LMCache基线部署；
+- vLLM/LMCache基线部署与接口接入；
+- **驱逐策略设计与实现**；
 - KV Cache Events采集；
 - 性能数据采集和复现记录。
 
 近期任务：
 
-- 在WSL2或实验室Ubuntu固定版本并跑通Qwen3-0.6B与vLLM APC。
-- 接入`LMCacheConnectorV1`，跑通CPU/file offload。
-- 启用KV Cache Events，保存最小真实事件样例和基线指标。
-- 跑通out-of-tree动态Connector加载smoke test。
+- 完成Proj21Connector从no-op到包装LMCacheConnectorV1的升级。
+- 验证自定义Connector能通过配置控制LMCache的store/retrieve/evict行为。
+- 在模拟器中实现SharedAwareEviction、CompletionAwareEviction、PrefixChainEviction、HybridEviction。
+- 在5种trace场景下完成驱逐策略对照实验。
 
 ### 沈茜琳
 
 主要职责：
 
 - 工作负载和资料调研；
-- LLM基础概念笔记；
 - SGLang/RadixAttention、LMCache、KV Cache压缩方向整理；
-- 实验结果表格和图表初稿。
+- 实验结果表格和图表初稿；
+- 阶段3对照实验的trace参数设计。
 
 近期任务：
 
-- 把多轮对话、RAG、agent三类场景整理成可发送给vLLM的真实请求工作负载。
-- 整理vLLM KV Cache Events和本队扩展事件schema。
-- 建立“术语表+参考资料表”，方便团队统一表达。
+- 为驱逐和加载策略对照设计trace参数矩阵（GPU压力、共享比例、到达率）。
+- 整理阶段3实验的指标对比表格和图表模板。
 
 ### 李金轩
 
@@ -680,14 +706,15 @@ vLLM PagedAttention/APC真实基线
 
 - 总体技术路线；
 - 设计文档和答辩叙事；
-- Connector接口、加载与驱逐策略边界；
+- **加载策略设计与LoadingPolicy接口**；
+- Connector接口与策略边界；
 - 代码架构把关；
 - 最终实验结论整合。
 
 近期任务：
 
-- 整理`KVConnectorBase_V1`接口契约和动态Connector最小骨架。
-- 设计加载/重算、chunk大小和驱逐策略的对照组。
+- 设计LoadingPolicy抽象接口（FixedChunk/AdaptiveChunk/LoadOrRecompute）。
+- 设计消融实验矩阵（baseline vs 仅驱逐 vs 仅加载 vs 组合）。
 - 维护README、design、progress和最终报告主线。
 
 ### 三人共同任务
