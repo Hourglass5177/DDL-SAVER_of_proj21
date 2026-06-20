@@ -1,272 +1,115 @@
-# Trace 场景图 — 用于报告和 PPT
+# Trace 场景图
 
-本文档包含每个 trace 场景的 **Mermaid 场景图**，展示访问模式、缓存压力和 LRU 失败机制。
+本文档包含每个 trace 场景的 **Mermaid 场景图**，展示访问模式与缓存压力机制。
 
 ---
 
 ## 1. 多轮对话 — 场景图
 
-```
-时间 →
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant S as Session<i>
+    participant C as Cache
 
-Session 0 Turn 0  [█████████████████································]
-                  (prefill sys+Q1) (decode A1, 工作集=32 blocks)
+    U->>S: Turn 1: query
+    S->>C: prefill (sys+Q1) → new blocks
+    Note over S,C: decode → accesses ALL blocks
 
-Session 1 Turn 0    [█████████████████·······························]
-                    (prefill sys+Q1) (decode A1)
+    U->>S: Turn 2: query
+    S->>C: prefill (sys+Q1+A1+Q2) → more blocks
+    Note over S,C: working set grows!
 
-Session 0 Turn 1               [█████████████████████████████████···]
-                               (prefill sys+Q1+A1+Q2, 工作集=48b)
-
-Session 1 Turn 1                 [████████████████████████████████···]
-
-Session 0 Turn 2                           [██████████████████████···]
-                                           (工作集=64b > GPU=48b)
-
-Time:  0    50   100  150  200  250  300  350  400  450  500
-       |----|----|----|----|----|----|----|----|----|----|
-GPU:   ████████████████████████████████████████████████████ 48 blocks
-       Overfull! → cascade: early blocks → CPU / NVMe
+    U->>S: Turn 3: query
+    Note over C: GPU overflows → cascade evicts early blocks
+    S->>C: decode misses on early history
 ```
 
-### LRU 失败
-
-```
-Turn 3 解码: 访问 blocks [0..79]     ← 80 blocks > 48 GPU blocks
-                                      ↓
-LRU 驱逐: blocks [0..31] → CPU      ← 最早的 32 个 block 被驱逐
-                                      ↓
-Turn 4 解码: blocks [0..31] 在 CPU  ← 20μs vs GPU 1μs (20× 延迟)
-                (如果引用早期内容，从 NVMe 读 200μs)
-```
+**LRU 缺陷**：在均匀全量访问模式下 LRU ≈ FIFO，早期历史 block 被批量驱逐。模型引用早期内容时将产生 CPU/NVMe 命中甚至 miss。
 
 ---
 
 ## 2. RAG 长文档 — 场景图
 
-```
-时间 →
+```mermaid
+sequenceDiagram
+    participant Q1 as Query 1
+    participant Q2 as Query 2
+    participant Q3 as Query 3
+    participant C as Cache
 
-Query 0  [███████████████████████████████████████···················]
-         (doc blocks 0..255 + Q0 blocks 256..259) (decode A0)
+    Note over C: Document blocks loaded (shared prefix)
 
-Query 1    [███████████████████████████████████████··················]
-           (doc blocks 0..255 + Q1 blocks 260..263) (decode A1)
+    Q1->>C: prefill (doc + Q1), decode
+    Q2->>C: prefill (doc + Q2), decode
+    Note over C: Doc blocks accessed repeatedly → hot
 
-Query 2      [███████████████████████████████████████·················]
-
-GPU 容量:    ████████████████████████████████████████ 256 blocks
-
-LRU 驱逐:    文档 blocks [0..15] → CPU
-             因为 Q0 decode 将 Q0 的 blocks [256..259] 提到 MRU
-             文档 blocks [0..15] 自然滑到 LRU 端 → 被逐出
-
-Query 3          [███████████████████████████████████████············]
-                 Query 3 读取 doc blocks [0..15] → CPU hit (20μs)
+    Q3->>C: prefill (doc + Q3), decode
+    Note over C: LRU may evict doc blocks for Q3's decode
+    Q4->>C: doc blocks in CPU → slower!
 ```
 
-### 共享热度示意图
-
-```
-文档 blocks [0..255]: 被 Q0, Q1, Q2, Q3... 全部访问
-                      → 理论上非常"热"，应留在 GPU
-                      → 但 LRU 不感知跨请求共享
-
-每个 query 的 blocks: 只被自己的 decode 访问
-                      → 短暂"热"，但只有本请求期间有意义
-                      → LRU 却因为时间上最近而提升到 MRU
-
-问题：LRU 用"最后一次访问时间"衡量热度
-      → 跨请求共享的文档 blocks 被单请求独占的 query blocks 挤出
-```
+**LRU 缺陷**：LRU 无法感知跨请求共享热度。文档 block 被所有请求高频访问，但 LRU 按最新访问时间排序，可能被单次访问的 query block 挤出。
 
 ---
 
 ## 3. Agent 工具调用 — 场景图
 
+```mermaid
+sequenceDiagram
+    participant A as Agent
+    participant C as Cache
+
+    Note over C: Fixed prefix: sys+tool_desc (permanent hot)
+
+    A->>C: Turn 1: query → reasoning (decode)
+    A->>C: Tool call result appended (blocks grow)
+    A->>C: Turn 2: query → decode
+    Note over C: Fixed prefix hit rate drops if LRU evicted it
+
+    A->>C: Turn 3: old prefix cold → CPU hit
+    Note over A,C: LRU confusion: one-hot vs always-hot
 ```
-时间 →
 
-Turn 0, Phase 1  [████████████████████████████████·······]
-                 系统 prompt (64 blocks) + 工具描述 (128 blocks) + 用户查询
-                 ────────── 固定 prefix ──────────
-
-Turn 0, Phase 2      [████████████████████████████████████████···]
-                     工具结果追加 (32 blocks) → context 增长 ≈ 10%
-
-Turn 1, Phase 1           [████████████████████████████████········]
-                         固定 prefix 重新读取 → 是否还在 GPU?
-
-Turn 1, Phase 2               [████████████████████████████████████]
-
-GPU:         ████████████████████████████████ 192 blocks
-
-永久热: ████████████████ 系统 + 工具描述 (192 blocks ≈ 满GPU!)
-
-LRU 困境: 工具结果 blocks 被频繁访问 (在 Phase 2 decode 中)
-          → LRU 提升工具结果到 MRU
-          → 固定 prefix 被挤出 GPU
-          → Turn 1 重新读取 prefix → CPU hit (20×慢)
-```
+**LRU 缺陷**：LRU 无法区分"永久热"（固定前缀）和"一次性热"（工具结果）。工具结果的临时活跃性将固定前缀挤出 GPU。
 
 ---
 
-## 4. 滑动窗口 + 回溯 — 场景图
+## 4. Zipf 压力测试 — 场景图
 
-```
-时间 →
-Step   0: 窗口 [0..63]     ████████████████████························
-Step  64: 窗口 [64..127]   ········████████████████████················
-Step 128: 窗口 [128..191]  ················████████████████████········
-Step 150: 窗口 [150..213]  ····················████████████████████···
-          recall block 42  → 在 GPU? 在 CPU? 丢了?
-Step 192: 窗口 [192..255]  ····························████████████████
-          recall block 105 → 回溯命中?
-```
-
-### GPU 容量小于窗口大小 → LRU 失败
-
-```
-GPU 容量: 48 blocks     ← 容量有限
-窗口大小: 64 blocks     ← 热点需求超过容量
-
-Step 50:  窗口 [0..63]        → GPU 只能保持 48/64
-         LRU 驱逐 oldest 16   → blocks [0..15] → CPU
-
-Step 75:  窗口 [32..95]       → blocks [16..31] 也冷了
-         LRU 继续驱逐        → blocks [16..31] → CPU
-
-Step 100: recall block 5      → 在 CPU → 20μs (20×GPU)
-          recall block 10     → 在 CPU → 20μs
-
-Step 200: recall block 5      → 已在 NVMe 或丢失 → 200μs 或 miss
-```
-
-### 理论 vs 实际对比
-
-```
-             | 理想情况                    | LRU 实际情况
-─────────────|────────────────────────────┼──────────────────────────
-窗口内访问   | 全部 GPU hit (1μs)         | 全部 GPU hit (1μs)
-回溯 (recall)| GPU hit (1μs)             | CPU hit (20μs) 或 miss
-最终结果     | avg_latency ~2-3μs         | avg_latency ~10-20μs
-```
-
----
-
-## 5. Zipf 压力测试 — 场景图
-
-### 访问分布
-
-```
-访问频率
-  ^
-  |  ██ hot blocks (100 blocks, ~80% 访问)
-  |  ██
-  |  ██  ██
-  |  ██  ██  ██  cold blocks (4900 blocks, ~20% 访问)
-  |  ██  ██  ██  ██  ██  ██
-  |  ██  ██  ██  ██  ██  ██  ██  ██
-  +----------------------------------------→ block rank (log scale)
-     1   10   100  1000  5000
+```mermaid
+pie title Zipf 访问分布
+    "热 block (少数)" : 80
+    "冷 block (大量)" : 20
 ```
 
 ### 时间线上的缓存污染
 
 ```
-Step 0:   GPU 有 hot blocks [H0..H19]
-          20 blocks 占满 GPU 20 容量
-
-Step 1:   请求访问 hot block H5      → hit ✓
-          hot blocks 保持 GPU
-
-Step 2:   请求访问 cold block C1000  → miss
-          LRU 插入 C1000 → H0 被逐出
-
-Step 3:   请求访问 H0 (热门!)        → CPU hit (20μs)!
-          被迫重新加载 H0 → C1000 被逐出
-
-Step 4:   不断有冷 block 冲刷        → 缓存持续抖动
-
-统计结果:
-  LRU:    hot block 命中率 ~60%, avg_latency ~10μs
-  LFU:    hot block 命中率 ~90%, avg_latency ~3μs
+Step:   访问热 block → hit ✓          热 block 驻留 GPU
+        访问冷 block → miss            冷 block 插入，热 block 被驱逐
+        再访问热 block → CPU hit !     被迫从 CPU 重新加载
+        ...冷 block 持续冲刷 → 缓存抖动
 ```
 
-### α 参数的影响
-
-```
-α=0.8 (极度倾斜):  Top 5% block → ~90% 访问
-                   冷 block 几乎不访问 → 缓存稳定
-
-α=1.2 (标准):      Top 20% → ~80% 访问
-                   中等污染压力
-
-α=2.0 (接近均匀):  分布平坦 → 接近 FIFO 行为
-                   所有 block 被访问概率相近
-```
+**LRU 缺陷**：LRU 对单次冷访问敏感。冷 block 被访问后提升到 MRU 端，将真正的热 block 挤出 GPU。连续冷访问可以系统性地"冲刷"掉热 block。
 
 ---
 
-## 用于 PPT 的关键结论图
+## 5. Beam Search 生成 — 场景图
 
-### 图 1: 各场景下 LRU vs LFU 命中率
+```mermaid
+graph TD
+    P[Shared Prompt] --> B0[Beam 0 survivor<br/>full decode]
+    P --> B1[Beam 1 survivor<br/>full decode]
+    P --> B2[Beam 2 pruned<br/>short decode]
+    P --> B3[Beam 3 pruned<br/>short decode]
+    B0 --> BR[Branch from B0<br/>continued decode]
 
-```
-命中率
-  ^
-  |  1.0 ┤  ● ●                 ● ●
-  |      │  ● ●  ● ●      ● ●  ● ●
-  |  0.8 ┤  ● ●  ● ●      ● ●  ● ●
-  |      │      ● ●  ● ●  ● ●  ● ●  ● ●
-  |  0.6 ┤  ○ ○  ● ●  ○ ○  ● ●  ● ●  ● ●
-  |      │  ○ ○      ○ ○      ○ ○      ○ ○
-  |  0.4 ┤  ○ ○      ○ ○      ○ ○      ○ ○
-  |      │
-  |      └───┬──────┬──────┬──────┬──────┬──→
-  |         对话   RAG   Agent  滑动   Zipf
-  |                              窗口
-  ￼
-  ● = LFU    ○ = LRU
+    style P fill:#ff6b6b
+    style B2 fill:#ccc
+    style B3 fill:#ccc
+    style BR fill:#ffd93d
 ```
 
-### 图 2: 各场景平均访问延迟 (μs)
-
-```
-平均延迟
-  ^
-  25 ┤                        ○
-     │                        │
-  20 ┤      ○                 │
-     │      │      ○          │      ○
-  15 ┤      │      │          │      │
-     │      │      │    ○     │      │
-  10 ┤      │      │    │     │      │
-     │      │      │    │     │      │
-   5 ┤  ○   │  ○   │    │  ○  │  ○   │
-     │  │   │  │   │    │  │  │  │   │
-   0 ┤──┴───┴──┴───┴──┴──┴───┴──┴───┴──→
-        对话   RAG  Agent  滑动  Zipf
-                             窗口
-
-  ─ = LFU    ○ = LRU
-```
-
-### 图 3: 缓存容量对 miss rate 的影响 (Zipf 场景)
-
-```
-miss rate
-  ^
-  40% ┤                    ○
-      │                    │
-  30% ┤              ○     │
-      │              │     │
-  20% ┤        ○     │     │
-      │        │     │     │
-  10% ┤  ○     │     │     │
-      │  │     │     │     │
-   0% ┤──┴─────┴─────┴─────┴─────→
-      32    64    128   256  GPU blocks
-
-  ─ = LFU    ○ = LRU
-```
+**LRU 缺陷**：LRU 无法区分剪枝 beam 的 decode block（仅在剪枝前活跃）和幸存 beam 的早期 decode block（全程需要）。剪枝 beam 在其短暂生命周期内与幸存 beam 获得相同 LRU 热度。
