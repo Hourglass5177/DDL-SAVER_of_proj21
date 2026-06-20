@@ -232,17 +232,6 @@ Examples:
                         help="Cold block pool size (zipf-stress)")
     parser.add_argument("--blocks-per-request", type=int, default=None,
                         help="Blocks allocated per request (zipf-stress)")
-    # -- Sliding window
-    parser.add_argument("--window-blocks", type=int, default=None,
-                        help="Window size in blocks (sliding-window)")
-    parser.add_argument("--window-stride", type=int, default=None,
-                        help="Window stride (sliding-window)")
-    parser.add_argument("--recall-probability", type=float, default=None,
-                        help="Recall probability per step (sliding-window)")
-    parser.add_argument("--total-blocks-pool", type=int, default=None,
-                        help="Total block pool (sliding-window)")
-    parser.add_argument("--baseline-output", type=int, default=None,
-                        help="Decode steps per request (sliding-window)")
     # -- Beam search
     parser.add_argument("--num-beams", type=int, default=None,
                         help="Number of beams (beam-search)")
@@ -314,11 +303,6 @@ def _collect_trace_params(args: argparse.Namespace) -> Dict[str, Any]:
         "num_hot_blocks": "num_hot_blocks",
         "num_cold_blocks": "num_cold_blocks",
         "blocks_per_request": "blocks_per_request",
-        "window_blocks": "window_blocks",
-        "window_stride": "window_stride",
-        "recall_probability": "recall_probability",
-        "total_blocks_pool": "total_blocks_pool",
-        "baseline_output": "baseline_output",
         # -- Beam search
         "num_beams": "num_beams",
         "prompt_tokens": "prompt_tokens",
