@@ -9,8 +9,8 @@ Scenario inventory:
   multi_turn_dialogue   — Growing conversation history (chat)
   rag_long_doc          — Shared document prefix (RAG)
   agent_tool_call       — Structured tool-use workflow (agent)
-  sliding_window        — Long-context hot-spot motion + recall spike
   zipf_stress           — Heavy-tail non-ideal access distribution
+  beam_search           — Multi-beam parallel decoding with pruning
 
 Usage::
 
@@ -176,17 +176,6 @@ def _make_record(
 #  chain-prefix chunk hashes correctly reflect prefix relationships:
 #  same prefix → same chunk_hashes → engine detects cache hits.
 
-_CID_SYSTEM = 0  # reserved: system prompt / fixed prefix base
-
-
-def _next_cids(n: int) -> List[int]:
-    """Allocate *n* fresh content ids (not thread-safe, but fine for generators)."""
-    global _CID_SYSTEM
-    ids = list(range(_CID_SYSTEM, _CID_SYSTEM + n))
-    _CID_SYSTEM += n
-    return ids
-
-
 def generate_multi_turn_dialogue(
     *,
     num_sessions: int = 2,
@@ -194,6 +183,7 @@ def generate_multi_turn_dialogue(
     system_prompt_tokens: int = 512,
     query_tokens: int = 64,
     response_tokens: int = 256,
+    response_tokens_std: float = 0.3,
     block_size: int = 16,
     arrival_interval: int = 10,
     seed: int = 42,
@@ -240,6 +230,13 @@ def generate_multi_turn_dialogue(
             cid_query = base_cid + turn * 2
             cid_response = base_cid + turn * 2 + 1
 
+            # Vary response length per turn to simulate real conversation
+            # variance (gauss with std = response_tokens_std * base)
+            actual_output = max(
+                block_size,
+                int(rng.gauss(response_tokens, response_tokens * response_tokens_std)),
+            )
+
             # This turn's prompt: accumulated history + this query
             prompt_segments = accumulated_segments + [(cid_query, query_tokens)]
             arrival = session_offset + turn * (turn_duration + arrival_interval) + 1
@@ -247,14 +244,14 @@ def generate_multi_turn_dialogue(
             records.append(_make_record(
                 request_id=rid,
                 segments=prompt_segments,
-                output_len=response_tokens,
+                output_len=actual_output,
                 chunk_size=block_size,
                 arrival_step=arrival,
             ))
 
             # Update accumulated segments for next turn
             accumulated_segments.append((cid_query, query_tokens))
-            accumulated_segments.append((cid_response, response_tokens))
+            accumulated_segments.append((cid_response, actual_output))
 
     records.sort(key=lambda r: r["timestamp"])
     return records
@@ -312,7 +309,7 @@ def generate_rag_long_doc(
 
 def generate_agent_tool_call(
     *,
-    num_sessions: int = 1,
+    num_sessions: int = 3,
     turns: int = 6,
     system_prompt_tokens: int = 1024,
     tool_desc_tokens: int = 2048,
@@ -340,6 +337,8 @@ def generate_agent_tool_call(
 
     **Cache stress**: 固定前缀 block 虽然频繁访问, 但 LRU 可能将
     其逐出以给"新" block 腾空间。
+    默认 num_sessions=3 使多个 agent 会话并发运行, 创建足够
+    的缓存竞争以暴露固定前缀被逐出的问题。
 
     **LRU weakness**: LRU 无法区分"永久热"(固定前缀)和"一次性热"
     (工具结果)。
@@ -401,64 +400,6 @@ def generate_agent_tool_call(
                 (cid_t, tool_result_tokens),
                 (cid_p, post_tool_tokens),
             ])
-
-    records.sort(key=lambda r: r["timestamp"])
-    return records
-
-
-def generate_sliding_window(
-    *,
-    num_requests: int = 3,
-    window_blocks: int = 64,
-    window_stride: int = 1,
-    total_blocks_pool: int = 512,
-    baseline_output: int = 128,
-    recall_probability: float = 0.05,
-    recall_span: int = 100,
-    block_size: int = 16,
-    arrival_interval: int = 20,
-    seed: int = 42,
-) -> List[dict]:
-    """Sliding-window with occasional recall — LMCache lookup-hash format.
-
-    **Real scenario**: LLM 在长上下文推理 (代码库分析、长文档
-    问答)。大部分注意力集中在局部窗口内, 但偶尔引用早期内容。
-
-    **Content model**::
-
-        Each logical block in the pool gets a unique content_id.
-        The prompt for request i covers pool_blocks content segments.
-        Requests share content_ids where their pools overlap.
-
-    **Cache stress**: 窗口滑动导致旧 block 逐渐变冷,
-    偶发的回溯访问 (recall) 测试缓存是否能保留"看起来冷但还会用到"
-    的 block。
-
-    **LRU weakness**: LRU 在窗口滑动时持续逐出冷 block,
-    recall 发生时这些 block 已从 GPU→CPU→NVMe→丢失。
-    """
-    rng = random.Random(seed)
-    records: List[dict] = []
-
-    pool_blocks = total_blocks_pool // num_requests
-
-    for req_idx in range(num_requests):
-        rid = f"slider-{req_idx:02d}"
-        arrival = req_idx * arrival_interval + 1
-
-        # Each logical block gets a unique content_id.
-        # Requests that share pool ranges will share chunk_hashes for
-        # those blocks (prefix reuse).
-        base_cid = req_idx * pool_blocks
-        segments = [(base_cid + i, block_size) for i in range(pool_blocks)]
-
-        records.append(_make_record(
-            request_id=rid,
-            segments=segments,
-            output_len=baseline_output,
-            chunk_size=block_size,
-            arrival_step=arrival,
-        ))
 
     records.sort(key=lambda r: r["timestamp"])
     return records
@@ -588,6 +529,12 @@ def generate_beam_search(
       beam's early decode blocks (hot for full beam_steps).  Pruned-beam
       blocks can evict survivor blocks or prompt blocks, causing misses
       when survivors continue decoding.
+
+    **Known limitation** (时序压缩):
+      真实 beam search 中所有 beam 每步并行解码, 逐步产生 token;
+      trace 中所有 beam 同时到达 (step 1), 引擎通过渐进式 allocate
+      模拟解码过程。最终 cache 状态与真实情况相近,
+      但中间过程的时间线略有压缩。对 LRU 评估影响有限。
     """
     rng = random.Random(seed)
     records: List[dict] = []
@@ -699,6 +646,7 @@ TRACE_METADATA: Dict[str, TraceMeta] = {
             system_prompt_tokens=512,
             query_tokens=64,
             response_tokens=256,
+            response_tokens_std=0.3,
             arrival_interval=10,
         ),
         param_descriptions=dict(
@@ -706,7 +654,8 @@ TRACE_METADATA: Dict[str, TraceMeta] = {
             turns="每会话的对话轮次",
             system_prompt_tokens="system prompt 长度 (tokens)",
             query_tokens="每轮用户输入长度 (tokens)",
-            response_tokens="每轮模型回复长度 (tokens)",
+            response_tokens="每轮模型回复平均长度 (tokens)",
+            response_tokens_std="回复长度相对标准差 (0=固定, 0.3=±30%)",
             arrival_interval="轮次间固定间隔 (simulation steps)",
         ),
         scene_diagram_mermaid="""\
@@ -789,7 +738,7 @@ sequenceDiagram
             "下一轮开始后固定前缀需要重新从 CPU 读取。"
         ),
         default_params=dict(
-            num_sessions=1,
+            num_sessions=3,
             turns=6,
             system_prompt_tokens=1024,
             tool_desc_tokens=2048,
@@ -824,58 +773,6 @@ sequenceDiagram
 
     A->>C: Turn 3: old prefix cold → CPU hit
     Note over A,C: LRU confusion: one-hot vs always-hot""",
-    ),
-    "sliding_window": TraceMeta(
-        name="sliding_window",
-        label="滑动窗口 + 回溯",
-        description="长上下文中局部热点移动 + 偶发早期内容回溯",
-        real_scenario="代码库分析 / 长文档问答: 注意力集中在附近, 偶尔引用早期讨论",
-        evaluation_purpose=(
-            "测试缓存策略在『窗口滑动 + 偶发回溯』模式下的表现。"
-            "理想策略应在保留局部热点的同时, 为『冷但重要』的 block "
-            "保留少量常驻配额。"
-        ),
-        lru_failure_mode=(
-            "这是 LRU 最经典的失败场景: LRU 会持续逐出窗口外 block, "
-            "回溯发生时这些 block 已在 NVMe 或已丢失。"
-            "一个保留少量冷 block 的混合策略 (如 LFU + 2Q) "
-            "可以大幅降低回溯延迟。"
-        ),
-        default_params=dict(
-            num_requests=3,
-            window_blocks=64,
-            window_stride=1,
-            total_blocks_pool=512,
-            baseline_output=128,
-            recall_probability=0.05,
-            recall_span=100,
-            arrival_interval=20,
-        ),
-        param_descriptions=dict(
-            num_requests="并发滑动窗口请求数",
-            window_blocks="窗口大小 (blocks, 热点容量)",
-            window_stride="每『窗口切换』步进 block 数",
-            total_blocks_pool="总 block 池大小 (上下文总长度)",
-            baseline_output="每请求 decode 步数",
-            recall_probability="每步触发回溯的概率",
-            recall_span="回溯可访问的最大历史距离 (blocks)",
-            arrival_interval="请求间隔 (steps)",
-        ),
-        scene_diagram_mermaid="""\
-gantt
-    title Sliding Window Access Pattern
-    dateFormat X
-    axisFormat %s
-
-    section GPU Hot
-    Window at position 0 : 0, 200
-    Window at position 64 : 200, 400
-    Window at position 128 : 400, 600
-
-    section Recall Events
-    Recall block 10 : milestone, 250, 0
-    Recall block 92 : milestone, 420, 0
-    Recall block 5 : milestone, 550, 0""",
     ),
     "zipf_stress": TraceMeta(
         name="zipf_stress",
@@ -971,7 +868,6 @@ GENERATORS: Dict[str, Any] = {
     "multi_turn_dialogue": generate_multi_turn_dialogue,
     "rag_long_doc": generate_rag_long_doc,
     "agent_tool_call": generate_agent_tool_call,
-    "sliding_window": generate_sliding_window,
     "zipf_stress": generate_zipf_stress,
     "beam_search": generate_beam_search,
 }
