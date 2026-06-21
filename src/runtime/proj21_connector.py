@@ -41,8 +41,11 @@ from lmcache.integration.vllm.lmcache_connector_v1 import LMCacheConnectorV1Dyna
 from src.runtime.proj21_policy import (
     register_proj21_policies,
     LOAD_POLICIES,
+    PREFETCH_POLICIES,
     Proj21LoadingPolicy,
+    Proj21PrefetchPolicy,
     AlwaysLoadPolicy,
+    NoPrefetchPolicy,
 )
 register_proj21_policies()
 
@@ -123,9 +126,13 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         self._proj21_save_policy = str(
             extra.get("proj21.save_policy", "always-save")
         )
-        # Instantiate loading policy
+        self._proj21_prefetch_name = str(
+            extra.get("proj21.prefetch_policy", "no-prefetch")
+        )
         load_cls = LOAD_POLICIES.get(self._proj21_load_policy_name, AlwaysLoadPolicy)
         self._proj21_loading: Proj21LoadingPolicy = load_cls()
+        prefetch_cls = PREFETCH_POLICIES.get(self._proj21_prefetch_name, NoPrefetchPolicy)
+        self._proj21_prefetch: Proj21PrefetchPolicy = prefetch_cls()
 
         # Set LMCache cache policy from proj21 config
         eviction_policy = str(extra.get("proj21.eviction_policy", "lru"))
@@ -142,11 +149,11 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
 
         role_str = "SCHEDULER" if role == KVConnectorRole.SCHEDULER else "WORKER"
         logger.info(
-            "Proj21Connector: role=%s eviction=%s load=%s save=%s "
-            "min_retrieve=%d skip_save_decode=%s force_skip_save=%s",
+            "Proj21Connector: role=%s eviction=%s load=%s prefetch=%s save=%s",
             role_str,
             os.environ.get("LMCACHE_CACHE_POLICY", "lru"),
             self._proj21_load_policy_name,
+            self._proj21_prefetch_name,
             self._proj21_save_policy,
             self._proj21_min_retrieve,
             self._proj21_skip_save_decode,
@@ -162,7 +169,7 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
-        """Prefix lookup with proj21 loading policy decision."""
+        """Prefix lookup with proj21 loading policy + prefetch warming."""
         external, is_async = super().get_num_new_matched_tokens(
             request, num_computed_tokens
         )
@@ -170,7 +177,22 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         if external is None or external <= 0:
             return external, is_async
 
-        # Consult loading policy
+        # Proactive prefetch: warm related chunks while request is being scheduled
+        if self._proj21_prefetch_name != "no-prefetch":
+            try:
+                hashes = getattr(request, 'chunk_hashes', None)
+                if hashes is None:
+                    hashes = getattr(request, 'all_token_ids', None)
+                if hashes:
+                    # Use LMCache's internal lookup for prefetch warming
+                    lookup_fn = getattr(self._manager, 'lookup', None)
+                    if lookup_fn:
+                        self._proj21_prefetch.prefetch_candidates(
+                            list(hashes) if hashes else [], lookup_fn,
+                        )
+            except Exception:
+                pass
+
         total_tokens = getattr(request, 'prompt_len', 0) if hasattr(request, 'prompt_len') else 0
         should_load = self._proj21_loading.should_load(
             hit_tokens=external,
@@ -180,10 +202,6 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         )
 
         if not should_load:
-            logger.info(
-                "proj21: req=%s LMCache hit=%d rejected by %s → recompute",
-                request.request_id, external, self._proj21_load_policy_name,
-            )
             return 0, is_async
 
         return external, is_async
