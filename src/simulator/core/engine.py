@@ -241,6 +241,16 @@ class SimulationEngine:
             if hasattr(self.loading_policy, 'set_eviction_pressure'):
                 self.loading_policy.set_eviction_pressure(eviction_pressure)
 
+        # ── Wire eviction↔prefetch coordination ──
+        if prefetch_active and self.metrics.prefetch_issued > 0:
+            hit_rate = self.metrics.prefetch_used / self.metrics.prefetch_issued
+            waste_rate = 1.0 - hit_rate
+            if hasattr(self.eviction, 'set_prefetch_feedback'):
+                self.eviction.set_prefetch_feedback(hit_rate, waste_rate)
+        # Also notify eviction of loading pressure
+        if self.loading_policy is not None and hasattr(self.eviction, 'set_loading_pressure'):
+            self.eviction.set_loading_pressure(loading_pressure)
+
         for bid in prefetch_ids:
             self._promote_block(bid)
 

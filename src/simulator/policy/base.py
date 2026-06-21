@@ -114,18 +114,38 @@ class EvictionPolicy(ABC):
         """
         ...
 
-    # ── cross-policy coordination API ───────────────────────────────
+    # ── internal pressure tracking (automatic for all strategies) ──
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        """Default: track eviction count for automatic pressure reporting.
+
+        Uses lazy init to avoid breaking existing __init__ chains.
+        Stateful policies that override this SHOULD call super().on_evict().
+        """
+        if not hasattr(self, '_evict_window'):
+            self._evict_count = 0
+            self._evict_window = __import__("collections").deque(maxlen=50)
+        self._evict_count += 1
+        self._evict_window.append(1)
 
     def get_eviction_pressure(self) -> float:
         """Return current eviction pressure in [0, 1].
 
-        Higher values indicate the GPU tier is under heavy eviction
-        pressure.  Used by loading and prefetch policies to coordinate
-        their aggressiveness with eviction activity.
-
-        Default: 0.0 (no pressure signal — basic policies don't track).
+        Automatically computed from recent eviction frequency.  All
+        strategies get this for free.  Used by loading/prefetch policies.
         """
-        return 0.0
+        if not hasattr(self, '_evict_window') or len(self._evict_window) < 5:
+            return 0.0
+        return sum(self._evict_window) / len(self._evict_window)
+
+    # ── cross-policy coordination: receive feedback ─────────────────
+
+    def set_loading_pressure(self, pressure: float) -> None:
+        """Called by engine. Override to adapt eviction to loading behaviour.
+
+        Default: no-op.
+        """
+        pass
 
     def get_stats(self) -> dict:
         """Return policy-specific statistics for ablation analysis.
