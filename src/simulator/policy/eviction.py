@@ -85,6 +85,7 @@ class FIFOEviction(EvictionPolicy):
         self._fifo.append(block_id)
 
     def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        super().on_evict(block_id, tier)
         """Remove from FIFO queue (may have already been popped by select_victim)."""
         try:
             self._fifo.remove(block_id)
@@ -373,6 +374,11 @@ class HybridEviction(EvictionPolicy):
                     stats[dim]["weight"] = getattr(self, w_attr)
         return stats
 
+    def set_loading_pressure(self, pressure: float) -> None:
+        """Adapt cost-weight based on loading activity."""
+        boost = 1.0 + pressure * 0.5
+        self.w_cost = min(0.5, self.w_cost * boost)
+
     def get_stats(self) -> dict:
         """Return eviction statistics for cross-policy coordination."""
         dim_stats = self.get_dimension_stats()
@@ -541,6 +547,7 @@ class CLOCKEviction(EvictionPolicy):
         self.ref_bits[block_id] = True  # new blocks get a free pass
 
     def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        super().on_evict(block_id, tier)
         """Clean up state for evicted block."""
         self.ref_bits.pop(block_id, None)
         if self.hand == block_id:
@@ -616,6 +623,7 @@ class SIEVEviction(EvictionPolicy):
         self.visited[block_id] = False
 
     def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        super().on_evict(block_id, tier)
         """Clean up state for evicted block."""
         self.visited.pop(block_id, None)
         if self.hand == block_id:
@@ -782,6 +790,7 @@ class GDSFEviction(EvictionPolicy):
             self._rebuild_heap()
 
     def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        super().on_evict(block_id, tier)
         """Remove block from tracking and update inflation value."""
         if block_id in self._current_priority:
             # Set inflation to the evicted block's priority
@@ -861,6 +870,7 @@ class LRU2Eviction(EvictionPolicy):
         self._access_log[block_id] = (current_step, 0)
 
     def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        super().on_evict(block_id, tier)
         """Clean up access log."""
         self._access_log.pop(block_id, None)
 
@@ -953,6 +963,7 @@ class SLRUEviction(EvictionPolicy):
             self.hot[block_id] = None
 
     def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        super().on_evict(block_id, tier)
         """Remove block from whichever segment it was in."""
         self._remove_from_segment(block_id)
 
@@ -1107,6 +1118,7 @@ class CacheLib2QEviction(EvictionPolicy):
             self.protected[block_id] = None
 
     def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        super().on_evict(block_id, tier)
         self._remove_from_segment(block_id)
         self._probation_hits.pop(block_id, None)
 
@@ -1203,6 +1215,7 @@ class ARCEviction(EvictionPolicy):
         self._handle_access(block_id, tier)
 
     def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        super().on_evict(block_id, tier)
         # Move evicted block to the appropriate ghost list
         lst = self._list.pop(block_id, None)
         self.t1.pop(block_id, None)
@@ -1397,6 +1410,7 @@ class MQEviction(EvictionPolicy):
         self._lifetime[block_id] = new_lt
 
     def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        super().on_evict(block_id, tier)
         self._remove_from_queues(block_id)
         self._lifetime.pop(block_id, None)
 
@@ -1713,6 +1727,7 @@ class PinnedAwareWrapper(EvictionPolicy):
         self._inner.on_insert(block_id, tier, current_step)
 
     def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        super().on_evict(block_id, tier)
         self._inner.on_evict(block_id, tier)
 
 
@@ -1805,6 +1820,7 @@ class AdaptiveHybridEviction(EvictionPolicy):
         self._evicted_contribs.pop(block_id, None)
 
     def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        super().on_evict(block_id, tier)
         """Record eviction + reward correctly-evicted blocks that expire."""
         while len(self._evicted_contribs) > self._history_size:
             oldest_bid = next(iter(self._evicted_contribs))
@@ -1947,6 +1963,16 @@ class AdaptiveHybridEviction(EvictionPolicy):
             self._loss_acc[dim] = 0.0
 
     # ── analysis interface ────────────────────────────────────────
+
+    def set_loading_pressure(self, pressure: float) -> None:
+        """Adapt cost-weight based on loading activity.
+
+        When loading is heavily recomputing (high pressure), increase
+        the cost dimension's effective weight to protect expensive blocks.
+        """
+        # Scale w_cost by loading pressure: up to +50% when pressure=1.0
+        boost = 1.0 + pressure * 0.5
+        self.w_cost = min(0.5, self.w_cost * boost)
 
     def get_adaptive_stats(self) -> dict:
         """Return adaptive learning statistics."""
