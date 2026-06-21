@@ -75,12 +75,19 @@ from src.simulator.policy.eviction import (
 )
 from src.simulator.policy.placement import (
     AlwaysGPUPlacement,
+    GreedyCPUPlacement,
     AdaptivePlacement,
+    SharedPrefixPlacement,
+    PressureAwarePlacement,
+    ColdBlockPlacement,
 )
 from src.simulator.policy.migration import (
     NoMigration,
     PromoteOnAccess,
     LazyDemotion,
+    ProactiveDemotion,
+    CostBenefitMigration,
+    SharedPreserveMigration,
 )
 from src.simulator.policy.prefetch import (
     NoPrefetch,
@@ -125,13 +132,20 @@ EVICTION_POLICIES: Dict[str, type] = {
 
 PLACEMENT_POLICIES: Dict[str, type] = {
     "always-gpu": AlwaysGPUPlacement,
+    "greedy-cpu": GreedyCPUPlacement,
     "adaptive": AdaptivePlacement,
+    "shared-prefix": SharedPrefixPlacement,
+    "pressure-aware": PressureAwarePlacement,
+    "cold-block": ColdBlockPlacement,
 }
 
 MIGRATION_POLICIES: Dict[str, type] = {
     "none": NoMigration,
     "promote-on-access": PromoteOnAccess,
     "lazy-demotion": LazyDemotion,
+    "proactive-demotion": ProactiveDemotion,
+    "cost-benefit": CostBenefitMigration,
+    "shared-preserve": SharedPreserveMigration,
 }
 
 PREFETCH_POLICIES: Dict[str, type] = {

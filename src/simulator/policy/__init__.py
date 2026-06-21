@@ -32,11 +32,21 @@ from src.simulator.policy.eviction import (
     PinnedAwareWrapper,
     AdaptiveHybridEviction,
 )
-from src.simulator.policy.placement import AlwaysGPUPlacement
+from src.simulator.policy.placement import (
+    AlwaysGPUPlacement,
+    GreedyCPUPlacement,
+    AdaptivePlacement,
+    SharedPrefixPlacement,
+    PressureAwarePlacement,
+    ColdBlockPlacement,
+)
 from src.simulator.policy.migration import (
     NoMigration,
     PromoteOnAccess,
     LazyDemotion,
+    ProactiveDemotion,
+    CostBenefitMigration,
+    SharedPreserveMigration,
 )
 from src.simulator.policy.prefetch import (
     NoPrefetch,
@@ -81,10 +91,18 @@ __all__ = [
     "AdaptiveHybridEviction",
     # placement
     "AlwaysGPUPlacement",
+    "GreedyCPUPlacement",
+    "AdaptivePlacement",
+    "SharedPrefixPlacement",
+    "PressureAwarePlacement",
+    "ColdBlockPlacement",
     # migration
     "NoMigration",
     "PromoteOnAccess",
     "LazyDemotion",
+    "ProactiveDemotion",
+    "CostBenefitMigration",
+    "SharedPreserveMigration",
     # prefetch
     "NoPrefetch",
     "SequentialPrefetch",
