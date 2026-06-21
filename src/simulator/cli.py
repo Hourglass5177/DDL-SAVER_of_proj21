@@ -93,11 +93,29 @@ from src.simulator.policy.prefetch import (
     NoPrefetch,
     SequentialPrefetch,
     NextTokenPrefetch,
+    PriorityAwarePrefetch,
+    PredictivePrefetch,
+    HistoryPatternPrefetch,
+    BudgetAwarePrefetch,
+    EvictionCoordinatedPrefetch,
+    CompletionAwarePrefetch,
+    LookaheadPrefetch,
+    HybridPrefetch,
+    AdaptivePrefetch,
 )
 from src.simulator.policy.loading import (
     FixedChunkLoading,
     AdaptiveChunkLoading,
     LoadOrRecompute,
+    EvictionAwareLoading,
+    PriorityChunkLoading,
+    PrefetchCoordinatedLoading,
+    BandwidthAdaptiveLoading,
+    TierAwareLoading,
+    CompletionAwareLoading,
+    CostBenefitLoading,
+    HybridLoading,
+    AdaptiveLoadOrRecompute,
 )
 
 # ---- policy registry ----
@@ -152,12 +170,30 @@ PREFETCH_POLICIES: Dict[str, type] = {
     "none": NoPrefetch,
     "sequential": SequentialPrefetch,
     "next-token": NextTokenPrefetch,
+    "priority-aware": PriorityAwarePrefetch,
+    "predictive": PredictivePrefetch,
+    "history-pattern": HistoryPatternPrefetch,
+    "budget-aware": BudgetAwarePrefetch,
+    "eviction-coordinated": EvictionCoordinatedPrefetch,
+    "completion-aware": CompletionAwarePrefetch,
+    "lookahead": LookaheadPrefetch,
+    "hybrid": HybridPrefetch,
+    "adaptive": AdaptivePrefetch,
 }
 
 LOADING_POLICIES: Dict[str, type] = {
     "fixed-chunk": FixedChunkLoading,
     "adaptive-chunk": AdaptiveChunkLoading,
     "load-or-recompute": LoadOrRecompute,
+    "eviction-aware": EvictionAwareLoading,
+    "priority-chunk": PriorityChunkLoading,
+    "prefetch-coordinated": PrefetchCoordinatedLoading,
+    "bandwidth-adaptive": BandwidthAdaptiveLoading,
+    "tier-aware": TierAwareLoading,
+    "completion-aware": CompletionAwareLoading,
+    "cost-benefit": CostBenefitLoading,
+    "hybrid": HybridLoading,
+    "adaptive-load-or-recompute": AdaptiveLoadOrRecompute,
 }
 
 # ---- trace registry ----

@@ -73,6 +73,12 @@ class SimulationEngine:
         self.block_size = block_size
         self.chunk_size = chunk_size if chunk_size is not None else block_size
 
+        # Cross-policy coordination: shared eviction pressure signal
+        self._eviction_count_this_step: int = 0
+        self._eviction_pressure_ema: float = 0.0
+        self._load_count_this_step: int = 0
+        self._load_pressure_ema: float = 0.0
+
         # State
         self._step: int = 0
         self._next_block_id: int = 0
@@ -197,11 +203,43 @@ class SimulationEngine:
         if gpu_free <= 0:
             return
 
+        finished_ids = frozenset(r.request_id for r in self._finished_requests)
+
+        # Use formal coordination APIs (not private attributes)
+        eviction_pressure = self.eviction.get_eviction_pressure()
+        if eviction_pressure == 0.0:
+            eviction_pressure = self._eviction_pressure_ema  # fallback: engine-computed
+        loading_pressure = self._load_pressure_ema
+        if self.loading_policy is not None:
+            loading_pressure = max(loading_pressure, self.loading_policy.get_load_rate())
+
         prefetch_ids = self.prefetch_policy.schedule(
-            self.hierarchy, self._active_requests, self._step, gpu_free
+            self.hierarchy, self._active_requests, self._step, gpu_free,
+            finished_request_ids=finished_ids,
+            eviction_pressure=float(eviction_pressure),
+            loading_pressure=float(loading_pressure),
         )
 
         self.metrics.record_prefetch_issued(prefetch_ids, self._step)
+
+        # Notify prefetch policy of issued prefetches
+        self.prefetch_policy.on_prefetch_issued(prefetch_ids, self._step)
+
+        # ── Wire loading↔prefetch coordination ──
+        prefetch_active = len(prefetch_ids) > 0
+        if self.loading_policy is not None:
+            # Notify loading policy of prefetch activity (bidirectional)
+            if hasattr(self.loading_policy, 'set_prefetch_state'):
+                prefetch_hits = self.metrics.prefetch_used
+                prefetch_total = self.metrics.prefetch_issued
+                self.loading_policy.set_prefetch_state(
+                    active=prefetch_active,
+                    prefetched_count=prefetch_total,
+                    prefetch_hits=prefetch_hits,
+                )
+            # Notify loading policy of eviction pressure
+            if hasattr(self.loading_policy, 'set_eviction_pressure'):
+                self.loading_policy.set_eviction_pressure(eviction_pressure)
 
         for bid in prefetch_ids:
             self._promote_block(bid)
@@ -233,6 +271,7 @@ class SimulationEngine:
                     self._evict_from_gpu(bid)
 
         # Phase 2: Reactive eviction (eviction policy)
+        evicted_this_call = 0
         while gpu_tier.is_full:
             victim_id = self.eviction.select_victim(
                 gpu_tier, self.hierarchy,
@@ -243,6 +282,13 @@ class SimulationEngine:
             if victim_id is None:
                 break
             self._evict_from_gpu(victim_id)
+            evicted_this_call += 1
+
+        # Update eviction pressure EMA (shared signal for cross-policy coordination)
+        gpu_cap = max(1, gpu_tier.capacity_blocks)
+        rate = evicted_this_call / gpu_cap
+        alpha = 0.3
+        self._eviction_pressure_ema = alpha * rate + (1 - alpha) * self._eviction_pressure_ema
 
     # ---- internal: event emission ----
 
@@ -367,7 +413,8 @@ class SimulationEngine:
         self.metrics.record_hit(tier.name, latency)
         self.metrics.record_request_access(request_id, tier.name, latency)
 
-        # Check prefetch tracking
+        # Check prefetch tracking — was this block prefetched?
+        was_prefetched = block_id in self.metrics._prefetched_blocks
         self.metrics.record_access_to_prefetched(block_id)
 
         # Update block metadata
@@ -381,14 +428,30 @@ class SimulationEngine:
         # Notify eviction policy of access (stateful policies track this)
         self.eviction.on_access(block_id, tier, self._step)
 
+        # Notify loading policy of access (stateful policies track this)
+        if self.loading_policy is not None:
+            self.loading_policy.on_access(block_id, tier, self._step)
+
+        # Notify prefetch policy of access (pattern learning)
+        self.prefetch_policy.on_access(block_id, tier, self._step)
+
+        # Notify prefetch policy of prefetch hit
+        if was_prefetched:
+            self.prefetch_policy.on_prefetch_hit(block_id, self._step)
+
         # Block already in GPU — nothing to do
         if current_tier == GPU:
             return
 
         # Block is outside GPU — consult loading policy
         if self.loading_policy is not None:
+            active_ids = frozenset(r.request_id for r in self._active_requests)
+            finished_ids = frozenset(r.request_id for r in self._finished_requests)
             should_load = self.loading_policy.should_load(
-                block_id, current_tier, self.hierarchy, self.model_cfg
+                block_id, current_tier, self.hierarchy, self.model_cfg,
+                active_request_ids=active_ids,
+                finished_request_ids=finished_ids,
+                current_step=self._step,
             )
         else:
             should_load = True  # default: always load
@@ -428,6 +491,10 @@ class SimulationEngine:
 
         # Notify eviction policy of insertion into GPU
         self.eviction.on_insert(block_id, self.hierarchy.tiers[GPU], self._step)
+
+        # Notify loading policy of successful load
+        if self.loading_policy is not None:
+            self.loading_policy.on_load(block_id, current_tier, size_bytes, self._step)
 
         if lost is not None:
             self.metrics.record_final_eviction()
@@ -473,6 +540,12 @@ class SimulationEngine:
         # Notify eviction policy of (re)insertion into GPU
         self.eviction.on_insert(block_id, self.hierarchy.tiers[GPU], self._step)
 
+        # Notify loading policy of recompute decision
+        if self.loading_policy is not None:
+            self.loading_policy.on_recompute(
+                block_id, current_tier, size_bytes, recompute_us, self._step,
+            )
+
         if lost is not None:
             self.metrics.record_final_eviction()
             self._emit_block_removed(lost, reason="eviction", destination_medium=None)
@@ -493,6 +566,17 @@ class SimulationEngine:
 
         # Notify eviction policy before the block cascades downward
         self.eviction.on_evict(block_id, self.hierarchy.tiers[GPU])
+
+        # Notify loading policy of eviction (stateful policies track this)
+        if self.loading_policy is not None:
+            self.loading_policy.on_evict(block_id, self.hierarchy.tiers[GPU])
+
+        # Notify prefetch policy of eviction
+        self.prefetch_policy.on_evict(block_id, self.hierarchy.tiers[GPU])
+
+        # Notify prefetch policy if a prefetched block was wasted
+        if block_id in self.metrics._prefetched_blocks:
+            self.prefetch_policy.on_prefetch_waste(block_id, self._step)
 
         source_medium = block.medium
         size_bytes = block.size_bytes(self.model_cfg)
