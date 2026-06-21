@@ -73,8 +73,23 @@ class FIFOEviction(EvictionPolicy):
     """First-In-First-Out — evict the block that was placed into this tier
     earliest, regardless of access pattern.
 
-    This is the baseline for comparison against LRU/LFU.
+    Maintains its own FIFO queue since ``tier.lru_order`` is reordered
+    by ``touch()`` on access (violating pure FIFO semantics).
     """
+
+    def __init__(self) -> None:
+        self._fifo: deque[int] = deque()
+
+    def on_insert(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """Record insertion order."""
+        self._fifo.append(block_id)
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        """Remove from FIFO queue (may have already been popped by select_victim)."""
+        try:
+            self._fifo.remove(block_id)
+        except ValueError:
+            pass
 
     def select_victim(
         self,
@@ -84,10 +99,16 @@ class FIFOEviction(EvictionPolicy):
         finished_request_ids: "frozenset[str] | None" = None,
         current_step: int | None = None,
     ) -> Optional[int]:
-        # OrderedDict maintains insertion order; the first inserted is leftmost
-        if not tier.lru_order:
+        if not tier.blocks:
             return None
-        return next(iter(tier.lru_order))
+        # Find the oldest-inserted block still in the tier
+        while self._fifo:
+            bid = self._fifo[0]
+            if bid in tier.blocks:
+                return bid
+            self._fifo.popleft()  # stale entry
+        # Fallback: use LRU order
+        return tier.peek_lru()
 
 
 class GreedyEviction(EvictionPolicy):
@@ -110,18 +131,17 @@ class GreedyEviction(EvictionPolicy):
         if not tier.blocks:
             return None
 
-        # Prefer blocks from finished requests if we have that info
+        # Prefer blocks from finished requests (LRU among them)
         if finished_request_ids:
-            for bid in tier.blocks:
-                block = tier.blocks[bid]
-                if block.request_id in finished_request_ids:
-                    return bid
+            finished = [b for b in tier.blocks
+                       if tier.blocks[b].request_id in finished_request_ids]
+            if finished:
+                return min(finished, key=lambda b: tier.blocks[b].last_access_step)
 
         # Fallback: blocks with very low access count are likely stale
-        for bid in tier.blocks:
-            block = tier.blocks[bid]
-            if block.access_count <= 1:
-                return bid
+        stale = [b for b in tier.blocks if tier.blocks[b].access_count <= 1]
+        if stale:
+            return min(stale, key=lambda b: tier.blocks[b].last_access_step)
 
         # Fallback to LRU
         return tier.peek_lru()
@@ -198,16 +218,17 @@ class CompletionAwareEviction(EvictionPolicy):
         if not tier.blocks:
             return None
 
-        # Tier 1: blocks from finished requests
+        # Tier 1: blocks from finished requests (prefer LRU among them)
         if finished_request_ids:
-            for bid in tier.blocks:
-                if tier.blocks[bid].request_id in finished_request_ids:
-                    return bid
+            finished = [b for b in tier.blocks
+                       if tier.blocks[b].request_id in finished_request_ids]
+            if finished:
+                return min(finished, key=lambda b: tier.blocks[b].last_access_step)
 
-        # Tier 2: blocks with access_count <= 1 (likely stale)
-        for bid in tier.blocks:
-            if tier.blocks[bid].access_count <= 1:
-                return bid
+        # Tier 2: blocks with access_count <= 1 (likely stale, LRU among them)
+        stale = [b for b in tier.blocks if tier.blocks[b].access_count <= 1]
+        if stale:
+            return min(stale, key=lambda b: tier.blocks[b].last_access_step)
 
         # Tier 3: LRU fallback
         return tier.peek_lru()
@@ -700,9 +721,10 @@ class GDSFEviction(EvictionPolicy):
     "aged out" as inflation rises.
 
     **Cost model**: ``cost = token_count`` (recomputation cost is
-    proportional to the number of tokens in a block).  Small blocks are
-    preferred for eviction; large blocks are preserved because they are
-    more expensive to recompute.
+    proportional to the number of tokens in a block).  Large blocks receive
+    higher priority and are evicted first (inverse of size-weighted
+    value-per-byte logic — the per-access priority increment 1/token_count
+    is larger for small blocks, so they accumulate value faster).
 
     **Implementation**: Min-heap with lazy deletion.  Priority updates on
     access push new (priority, block_id) entries; stale entries for the
@@ -1236,14 +1258,13 @@ class ARCEviction(EvictionPolicy):
         if into_t2:
             # Place in T2. If T1+T2 == capacity, evict something.
             if t1_len + t2_len >= capacity:
-                if t1_len > 0 and (t1_len > self.p or (t1_len == self.p and t2_len > 0)):
-                    # Evict T1 LRU to B1
+                # ARC rule: if |T1| >= max(1, p), evict from T1, else from T2
+                if t1_len >= max(1, int(self.p)):
                     victim = next(iter(self.t1))
                     self.t1.pop(victim, None)
                     self._list.pop(victim, None)
                     self.b1[victim] = None
-                else:
-                    # Evict T2 LRU to B2
+                elif t2_len > 0:
                     victim = next(iter(self.t2))
                     self.t2.pop(victim, None)
                     self._list.pop(victim, None)
@@ -1251,9 +1272,9 @@ class ARCEviction(EvictionPolicy):
             self.t2[block_id] = None
             self._list[block_id] = "t2"
         else:
-            # Place in T1. (New block, ghost hit not applicable.)
+            # Place in T1.
             if t1_len + t2_len >= capacity:
-                if t1_len > 0 and (t1_len > self.p or (t1_len == self.p and t2_len >= 0)):
+                if t1_len >= max(1, int(self.p)):
                     victim = next(iter(self.t1))
                     self.t1.pop(victim, None)
                     self._list.pop(victim, None)
@@ -1395,18 +1416,21 @@ class MQEviction(EvictionPolicy):
 
     def _maybe_decay(self, current_step: int) -> None:
         if current_step - self._last_decay_step >= self.decay_interval:
-            # Halve all lifetimes (minimum 1), reassign queues
+            # Halve all lifetimes (minimum 1)
+            old_queues = self._queues
             new_lifetimes: dict[int, int] = {}
             for bid, lt in self._lifetime.items():
                 new_lt = max(1, lt // 2)
                 new_lifetimes[bid] = new_lt
             self._lifetime = new_lifetimes
 
-            # Rebuild queues
+            # Rebuild queues preserving insertion order within each queue
             self._queues = [{} for _ in range(self.max_queues)]
-            for bid, lt in self._lifetime.items():
-                qi = self._queue_idx(lt)
-                self._queues[qi][bid] = None
+            for old_qi in range(self.max_queues):
+                for bid in old_queues[old_qi]:
+                    if bid in self._lifetime:
+                        new_qi = self._queue_idx(self._lifetime[bid])
+                        self._queues[new_qi][bid] = None
 
             self._last_decay_step = current_step
 
@@ -1477,8 +1501,8 @@ class PhaseAwareEviction(EvictionPolicy):
 
         for bid, block in tier.blocks.items():
             # BOUNDARY PROTECTION: NEVER evict attention-sink token
-            if block.token_start <= self.BOUNDARY_THRESHOLD and block.chunk_hash is not None:
-                continue  # protected — skip entirely
+            if block.token_start <= self.BOUNDARY_THRESHOLD:
+                continue  # protected: attention-sink token, never evict
 
             if finished_request_ids and block.request_id in finished_request_ids:
                 finished_candidates.append(bid)
@@ -1733,28 +1757,21 @@ class AdaptiveHybridEviction(EvictionPolicy):
     def __init__(
         self,
         learning_rate: float = 0.1,
-        ghost_capacity_ratio: float = 0.5,
         exploration_rate: float = 0.05,
         update_interval: int = 10,
+        history_size: int = 256,
     ) -> None:
         self.weights: dict[str, float] = {dim: 1.0 / 8.0 for dim in _ADAPTIVE_DIMS}
-        self.ghost_queues: dict[str, deque[int]] = {dim: deque() for dim in _ADAPTIVE_DIMS}
-        self.ghost_capacity_ratio = max(0.1, min(ghost_capacity_ratio, 2.0))
         self.eta: float = learning_rate
-        self.eta_min: float = 0.001
-        self.eta_max: float = 0.5
         self.exploration_rate: float = exploration_rate
         self.update_interval: int = max(1, update_interval)
         self._eviction_counter: int = 0
         self._loss_acc: dict[str, float] = {dim: 0.0 for dim in _ADAPTIVE_DIMS}
-        self._hit_window: deque[bool] = deque(maxlen=200)
-        self._prev_miss_rate: float = 0.5
         self._weight_history: list[dict[str, float]] = []
         self._ghost_hits: dict[str, int] = {dim: 0 for dim in _ADAPTIVE_DIMS}
         self._total_evictions: int = 0
-        self._ghost_cap: int = 0
-        # Track per-block dimensional contributions (proportion of total score)
-        self._evicted_contribs: dict[int, dict[str, float]] = {}  # block_id → {dim: contrib_frac}
+        self._evicted_contribs: dict[int, dict[str, float]] = {}
+        self._history_size: int = max(64, history_size)
 
     # ── lifecycle hooks ───────────────────────────────────────────
 
@@ -1770,29 +1787,17 @@ class AdaptiveHybridEviction(EvictionPolicy):
                 if penalty > 0.05:
                     self._ghost_hits[dim] += 1
 
-        # Also clean up ghost queue entries (backward compat with old format)
-        for dim in _ADAPTIVE_DIMS:
-            try:
-                self.ghost_queues[dim].remove(block_id)
-            except ValueError:
-                pass
-
-        self._hit_window.append(True)
+    def on_insert(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """Clean up any stale eviction record for re-inserted block."""
+        self._evicted_contribs.pop(block_id, None)
 
     def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
-        """Record eviction + reward for correctly evicting old entries."""
-        if self._ghost_cap <= 0:
-            self._ghost_cap = max(4, int(tier.capacity_blocks * self.ghost_capacity_ratio))
-
-        # Clean up old entries: when a block falls out of the registry
-        # without being re-accessed, the dimensions that evicted it
-        # were CORRECT → give them a small reward (negative loss).
-        while len(self._evicted_contribs) > self._ghost_cap * 2:
+        """Record eviction + reward correctly-evicted blocks that expire."""
+        while len(self._evicted_contribs) > self._history_size:
             oldest_bid = next(iter(self._evicted_contribs))
             oldest_contribs = self._evicted_contribs.pop(oldest_bid)
-            # Reward: reduce loss proportionally (correct eviction!)
             for dim in _ADAPTIVE_DIMS:
-                reward = oldest_contribs.get(dim, 0.0) * 0.3  # reward factor
+                reward = oldest_contribs.get(dim, 0.0) * 0.3
                 self._loss_acc[dim] = max(0.0, self._loss_acc[dim] - reward)
 
         self._eviction_counter += 1
@@ -1869,7 +1874,7 @@ class AdaptiveHybridEviction(EvictionPolicy):
                 raw["complete"][bid] = 0.0
             n_deps = dependents_of.get(block.chunk_hash, 0) if block.chunk_hash else 0
             raw["chain"][bid] = 1.0 / (1.0 + n_deps)
-            raw["recency"][bid] = float(block.last_access_step)
+            raw["recency"][bid] = -float(block.last_access_step)  # negate: older→higher
             raw["frequency"][bid] = 1.0 / (1.0 + block.access_count)
             c = hierarchy.migration_cost_us(bid, 1, 0)
             raw["cost"][bid] = 1.0 - (c / max_cost)
@@ -1927,17 +1932,6 @@ class AdaptiveHybridEviction(EvictionPolicy):
 
         for dim in _ADAPTIVE_DIMS:
             self._loss_acc[dim] = 0.0
-
-        recent_misses = sum(1 for h in self._hit_window if not h)
-        total = max(1, len(self._hit_window))
-        miss_rate = recent_misses / total
-
-        if miss_rate > self._prev_miss_rate * 1.05:
-            self.eta = min(self.eta_max, self.eta * 1.1)
-        elif miss_rate <= self._prev_miss_rate * 0.95:
-            self.eta = max(self.eta_min, self.eta * 0.95)
-
-        self._prev_miss_rate = miss_rate
 
     # ── analysis interface ────────────────────────────────────────
 

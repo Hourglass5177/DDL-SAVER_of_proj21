@@ -413,6 +413,8 @@ class SimulationEngine:
         if lost is not None:
             self.metrics.record_final_eviction()
             self._emit_block_removed(lost, reason="eviction", destination_medium=None)
+            if lost.chunk_hash:
+                self._hash_to_block.pop(lost.chunk_hash, None)
 
     def _recompute_block(self, block_id: int) -> None:
         """Recompute a block's KV cache on GPU instead of loading it.
@@ -528,6 +530,7 @@ class SimulationEngine:
                     loc = self.hierarchy.locate(existing_bid)
                     if loc is not None:
                         self.hierarchy.tiers[loc].touch(existing_bid)
+                        self.eviction.on_access(existing_bid, self.hierarchy.tiers[loc], self._step)
                     block = self.hierarchy.get_block(existing_bid)
                     if block is not None:
                         block.record_access(self._step)
