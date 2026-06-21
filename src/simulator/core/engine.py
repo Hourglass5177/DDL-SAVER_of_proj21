@@ -103,6 +103,13 @@ class SimulationEngine:
         # that compete with decode.  This makes load-vs-recompute a real tradeoff.
         self._step_recompute_penalty_us: float = 0.0
 
+        # Per-step I/O bandwidth budget (bytes).  Loading and prefetch share
+        # the same PCIe bus.  When budget is exhausted, transfers queue up
+        # and incur additional latency.  This makes chunk_size and prefetch
+        # aggressiveness real decisions.
+        self._step_io_budget_bytes: float = 0.0
+        self._step_io_used_bytes: float = 0.0
+
         # Bind model to hierarchy for byte calculations
         hierarchy.set_model(model_cfg)
 
@@ -311,6 +318,15 @@ class SimulationEngine:
         # adds to total access latency without increasing access count
         if self._step_recompute_penalty_us > 0:
             self.metrics.record_recompute_penalty(self._step_recompute_penalty_us)
+
+        # Bandwidth congestion penalty: I/O exceeding the per-step budget
+        # delays all accesses as transfers queue up on the PCIe bus
+        if self._step_io_used_bytes > self._step_io_budget_bytes:
+            excess_bytes = self._step_io_used_bytes - self._step_io_budget_bytes
+            cpu_bw_bytes_per_us = self.hierarchy.tiers[CPU].read_bw_gbps * 1000.0
+            penalty_us = excess_bytes / max(1.0, cpu_bw_bytes_per_us)
+            if penalty_us > 0:
+                self.metrics.record_recompute_penalty(penalty_us)
 
     # ---- internal: event emission ----
 
@@ -566,6 +582,9 @@ class SimulationEngine:
 
         size_bytes = block.size_bytes(self.model_cfg)
 
+        # Track I/O bandwidth consumption (loading and prefetch share PCIe bus)
+        self._step_io_used_bytes += size_bytes
+
         # Place into GPU
         lost = self.hierarchy.place(block, GPU)
         self.metrics.record_migration(up=True, size_bytes=size_bytes)
@@ -659,6 +678,14 @@ class SimulationEngine:
         block = self.hierarchy.tiers[GPU].remove(block_id)
         if block is None:
             return
+
+        # Prefetch waste: block was prefetched but evicted before access
+        if block_id in self.metrics._prefetched_blocks:
+            del self.metrics._prefetched_blocks[block_id]
+            self.prefetch_policy.on_prefetch_waste(block_id, self._step)
+            waste_bytes = block.size_bytes(self.model_cfg)
+            cpu_bw = self.hierarchy.tiers[CPU].read_bw_gbps * 1000.0
+            self.metrics.record_recompute_penalty(waste_bytes / max(1.0, cpu_bw))
 
         # Notify eviction policy before the block cascades downward
         self.eviction.on_evict(block_id, self.hierarchy.tiers[GPU])
@@ -840,7 +867,11 @@ class SimulationEngine:
 
     def _start_step_metrics(self) -> None:
         """Begin metrics collection for the current step."""
-        self._step_recompute_penalty_us = 0.0  # reset per-step penalty
+        self._step_recompute_penalty_us = 0.0
+        # Per-step I/O budget: CPU read bandwidth × 1ms window (typical decode step)
+        cpu_bw = self.hierarchy.tiers[CPU].read_bw_gbps
+        self._step_io_budget_bytes = cpu_bw * 1e9 * 0.001  # GB/s → bytes/ms
+        self._step_io_used_bytes = 0.0
         gpu = self.hierarchy.tiers[GPU]
         cpu = self.hierarchy.tiers[CPU]
         nvme = self.hierarchy.tiers[NVME]
