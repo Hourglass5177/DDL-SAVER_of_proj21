@@ -5,9 +5,9 @@ This is the Stage 3 Phase 1 upgrade: Proj21Connector now subclasses
 strategy decisions at key scheduler-side decision points:
 
 * ``get_num_new_matched_tokens`` — applies ``proj21.min_retrieve_tokens``
-  threshold on top of the LMCache lookup result.
-* ``build_connector_meta`` — reserved hook point for future skip_save /
-  preemption policy overrides.
+  threshold + loading/prefetch policy decisions on top of LMCache lookup.
+* ``build_connector_meta`` — populates MetadataRegistry for eviction
+  policy tag access; future hook for skip_save / preemption overrides.
 
 Worker-side methods (load/save/register/shutdown) are fully inherited
 from ``LMCacheConnectorV1Dynamic``, reusing LMCache's data-movement path.
@@ -16,10 +16,48 @@ Strategy parameters are passed via ``kv_connector_extra_config`` with a
 ``proj21.*`` prefix, keeping them separate from ``lmcache.*`` overrides::
 
     kv_connector_extra_config = {
+        "proj21.eviction_policy": "PROJ21-HYBRID",
+        "proj21.load_policy": "cost-aware-load",
+        "proj21.prefetch_policy": "adaptive",
+        "proj21.save_policy": "always-save",
         "proj21.min_retrieve_tokens": 512,
         "proj21.force_skip_save": False,
         "lmcache.save_decode_cache": False,
     }
+
+Full parameter reference
+------------------------
+* ``proj21.eviction_policy`` (str, default ``"lru"``):
+  One of ``lru``, ``lfu``, ``fifo``, ``greedy``, ``clock``,
+  ``shared-aware``, ``phase-aware``, ``prefix-chain``, ``sieve``,
+  ``cost-aware``, ``hyperbolic``, ``hybrid``, ``adaptive-hybrid``,
+  ``completion-aware``, ``freq-guard``, ``lru-2``, ``gdsf``.
+  Maps to ``LMCACHE_CACHE_POLICY`` env var on scheduler init.
+
+* ``proj21.load_policy`` (str, default ``"always-load"``):
+  One of ``always-load``, ``threshold-load``, ``completion-aware-load``,
+  ``cost-aware-load``, ``adaptive-load``.  Controls whether cache hits
+  are accepted or recomputed.
+
+* ``proj21.prefetch_policy`` (str, default ``"no-prefetch"``):
+  One of ``no-prefetch``, ``sequential``, ``priority-aware``,
+  ``adaptive``.  Controls proactive cache warming.
+
+* ``proj21.save_policy`` (str, default ``"always-save"``):
+  One of ``always-save``, ``skip-decode``, ``skip-all``.
+  ``always-save`` delegates to LMCache; ``skip-decode`` sets
+  ``lmcache.save_decode_cache=False``; ``skip-all`` sets
+  ``LMCACHE_FORCE_SKIP_SAVE=1``.
+
+* ``proj21.min_retrieve_tokens`` (int, default 0):
+  If the LMCache hit yields fewer external tokens than this threshold,
+  the connector returns 0 so vLLM recomputes from scratch.
+
+* ``proj21.force_skip_save`` (bool, default False):
+  Globally skip all KV store operations.
+
+* ``proj21.skip_save_decode`` (bool, default False):
+  Reserved per-request decode-phase store suppression.
 
 Verified with: vLLM 0.23.0, LMCache 0.4.7, Python 3.12, WSL2.
 """
@@ -27,6 +65,7 @@ Verified with: vLLM 0.23.0, LMCache 0.4.7, Python 3.12, WSL2.
 from __future__ import annotations
 
 import os
+import time
 from typing import TYPE_CHECKING, Any, Optional
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
@@ -44,6 +83,8 @@ from src.runtime.proj21_policy import (
     Proj21PrefetchPolicy,
     AlwaysLoadPolicy,
     NoPrefetchPolicy,
+    MetadataRegistry,
+    register_proj21_policies,
 )
 
 if TYPE_CHECKING:
@@ -57,9 +98,13 @@ logger = init_logger(__name__)
 class Proj21Metadata(KVConnectorMetadata):
     """Opaque metadata blob sent from scheduler connector to worker connector.
 
-    For Phase 1 this carries no additional data beyond what the LMCache
-    metadata already provides.  Future phases may extend it with proj21-
-    specific annotations (e.g.  eviction hints, prefetch window).
+    Currently a pass-through — the parent ``LMCacheConnectorMetadata``
+    carries all necessary data.  Future phases will extend this with
+    proj21-specific annotations (e.g. per-block eviction hints, prefetch
+    window, compression decisions).  The hook point is
+    ``build_connector_meta()`` which currently delegates to LMCache;
+    when we begin overriding it, the return type will switch to this
+    class.
     """
 
     pass
@@ -126,6 +171,15 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         self._proj21_prefetch_name = str(
             extra.get("proj21.prefetch_policy", "no-prefetch")
         )
+
+        # ── Apply save_policy via existing LMCache mechanisms ──────────
+        if self._proj21_save_policy == "skip-all":
+            os.environ["LMCACHE_FORCE_SKIP_SAVE"] = "1"
+        elif self._proj21_save_policy == "skip-decode":
+            # Ensure lmcache.save_decode_cache is False
+            extra.setdefault("lmcache.save_decode_cache", False)
+        # else "always-save": no override (delegate to LMCache defaults)
+
         load_cls = LOAD_POLICIES.get(self._proj21_load_policy_name, AlwaysLoadPolicy)
         self._proj21_loading: Proj21LoadingPolicy = load_cls()
         prefetch_cls = PREFETCH_POLICIES.get(self._proj21_prefetch_name, NoPrefetchPolicy)
@@ -133,17 +187,23 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
 
         # Register proj21 policies into LMCache (lazy, only on scheduler)
         if role == KVConnectorRole.SCHEDULER:
-            from src.runtime.proj21_policy import register_proj21_policies
             register_proj21_policies()
 
         # Set LMCache cache policy from proj21 config
         eviction_policy = str(extra.get("proj21.eviction_policy", "lru"))
-        os.environ["LMCACHE_CACHE_POLICY"] = eviction_policy.upper()
+        policy_key = eviction_policy.upper()
+        if not policy_key.startswith("PROJ21-"):
+            policy_key = f"PROJ21-{policy_key}"
+        os.environ["LMCACHE_CACHE_POLICY"] = policy_key
 
         if self._proj21_force_skip_save:
             os.environ["LMCACHE_FORCE_SKIP_SAVE"] = "1"
 
         super().__init__(vllm_config, role, kv_cache_config)
+
+        # ── Per-connector state (post-init) ────────────────────────────
+        self._active_request_ids: set[str] = set()
+        self._finished_request_ids: set[str] = set()
 
         role_str = "SCHEDULER" if role == KVConnectorRole.SCHEDULER else "WORKER"
         logger.info(
@@ -161,6 +221,24 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
     #  Scheduler-side — strategy decision points
     # ═══════════════════════════════════════════════════════════════════
 
+    def on_new_request(self, request: "Request") -> None:
+        """Track new requests for phase-aware metadata."""
+        super().on_new_request(request)
+        req_id = getattr(request, 'request_id', None)
+        if req_id is not None:
+            self._active_request_ids.add(req_id)
+            MetadataRegistry.get().set_request_phase(req_id, "prefill")
+
+    def request_finished(self, request: "Request", block_ids: list[int]) -> tuple[bool, Any]:
+        """Mark request as finished for eviction policy metadata."""
+        result = super().request_finished(request, block_ids)
+        req_id = getattr(request, 'request_id', None)
+        if req_id is not None:
+            self._active_request_ids.discard(req_id)
+            self._finished_request_ids.add(req_id)
+            MetadataRegistry.get().set_request_phase(req_id, "finished")
+        return result
+
     def get_num_new_matched_tokens(
         self,
         request: "Request",
@@ -171,32 +249,86 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
             request, num_computed_tokens
         )
 
+        # ── Determine total tokens (robust fallback chain) ─────────
+        # vLLM v1 Request has prompt_token_ids; fall back to prompt_len;
+        # fall back to num_computed_tokens + external as last resort.
+        prompt_ids = getattr(request, 'prompt_token_ids', None)
+        if prompt_ids is not None and hasattr(prompt_ids, '__len__'):
+            total_tokens = len(prompt_ids)
+        else:
+            total_tokens = getattr(request, 'prompt_len', 0)
+        if total_tokens <= 0:
+            total_tokens = num_computed_tokens + (external or 0)
+
+        is_decode_phase = num_computed_tokens >= total_tokens if total_tokens > 0 else False
+
+        # ── Emit ConnectorLookup event ────────────────────────────
+        try:
+            from src.events import ConnectorLookup, write_events
+            req_id = getattr(request, 'request_id', None)
+            event = ConnectorLookup(
+                timestamp=time.time(),
+                request_id=str(req_id) if req_id else None,
+                origin="vllm",
+                num_computed_tokens=num_computed_tokens,
+                num_external_tokens=external,
+                matched_hashes=[],  # populated below if available
+            )
+            MetadataRegistry.get().record_event(event)
+        except Exception:
+            pass  # event system is best-effort; never break lookup
+
         if external is None or external <= 0:
             return external, is_async
 
-        # Proactive prefetch: warm related chunks while request is being scheduled
+        # ── Proactive prefetch: warm related chunks ────────────────
         if self._proj21_prefetch_name != "no-prefetch":
             try:
+                # Use chunk_hashes (strings) only; token_ids are wrong type
                 hashes = getattr(request, 'chunk_hashes', None)
-                if hashes is None:
-                    hashes = getattr(request, 'all_token_ids', None)
-                if hashes:
-                    # Use LMCache's internal lookup for prefetch warming
-                    lookup_fn = getattr(self._manager, 'lookup', None)
-                    if lookup_fn:
-                        self._proj21_prefetch.prefetch_candidates(
-                            list(hashes) if hashes else [], lookup_fn,
-                        )
+                if hashes is not None and len(hashes) > 0:
+                    if isinstance(hashes[0], str):
+                        lookup_fn = getattr(getattr(self, '_manager', None), 'lookup', None)
+                        if lookup_fn is not None:
+                            self._proj21_prefetch.prefetch_candidates(
+                                list(hashes), lookup_fn,
+                            )
             except Exception:
-                pass
+                logger.warning(
+                    "Proj21Connector: prefetch attempt failed for request %s",
+                    getattr(request, 'request_id', '?'),
+                    exc_info=True,
+                )
 
-        total_tokens = getattr(request, 'prompt_len', 0) if hasattr(request, 'prompt_len') else 0
+        # ── Estimate load vs recompute costs ──────────────────────
+        # Rough estimates: PCIe x8 ~ 8 GB/s effective, prefill compute ~ 1 μs/token for 0.6B model
+        load_cost_us, recompute_cost_us = _estimate_costs(
+            hit_tokens=external,
+            is_decode_phase=is_decode_phase,
+        )
+
+        # ── Loading policy: should we accept this cache hit? ──────
         should_load = self._proj21_loading.should_load(
             hit_tokens=external,
             total_tokens=total_tokens,
-            is_finished=False,
-            is_decode_phase=(num_computed_tokens >= total_tokens),
+            load_cost_us=load_cost_us,
+            recompute_cost_us=recompute_cost_us,
+            is_finished=False,  # scheduler-side: request is never finished here
+            is_decode_phase=is_decode_phase,
         )
+
+        # ── AdaptiveLoadPolicy feedback: record decision for EG ────
+        if hasattr(self._proj21_loading, 'on_load_result'):
+            req_id = getattr(request, 'request_id', None)
+            if req_id:
+                # Estimate: loading is ~worthwhile if hit covers ≥50% of prompt
+                worth_it = (external >= total_tokens * 0.5) if total_tokens > 0 else True
+                try:
+                    self._proj21_loading.on_load_result(
+                        str(req_id), latency_us=0.0, was_worth_it=worth_it,
+                    )
+                except Exception:
+                    pass
 
         if not should_load:
             return 0, is_async
@@ -206,13 +338,29 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
     def build_connector_meta(
         self, scheduler_output: "SchedulerOutput"
     ) -> KVConnectorMetadata:
-        """Build connector metadata — reserved hook for skip_save policy.
+        """Build connector metadata and populate MetadataRegistry.
 
-        Currently delegates entirely to LMCache.  Future phases will modify
-        the returned metadata to inject per-request skip_save or eviction
-        overrides based on proj21 strategy decisions.
+        Extracts per-request metadata from the scheduler output so that
+        eviction policies can access it via ``CacheEngineKey.tags``
+        fallback.  Also emits ``ConnectorLoad`` / ``ConnectorStore``
+        events when corresponding scheduler decisions are observable.
         """
-        return super().build_connector_meta(scheduler_output)
+        meta = super().build_connector_meta(scheduler_output)
+
+        # ── Populate MetadataRegistry from scheduler output ────────
+        try:
+            _populate_registry_from_output(
+                scheduler_output,
+                self._active_request_ids,
+                self._finished_request_ids,
+            )
+        except Exception:
+            logger.warning(
+                "Proj21Connector: metadata registry population failed",
+                exc_info=True,
+            )
+
+        return meta
 
     # ═══════════════════════════════════════════════════════════════════
     #  Worker-side — fully inherited from LMCacheConnectorV1Dynamic
@@ -226,4 +374,104 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
     #  get_finished            → inherited
     #  get_block_ids_with_load_errors → inherited
     #  shutdown                → inherited
-    #  request_finished        → inherited
+    #  request_finished        → inherited (with override above)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Module-level helpers
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def _estimate_costs(
+    hit_tokens: int,
+    is_decode_phase: bool = False,
+) -> tuple[float, float]:
+    """Estimate I/O load cost and recompute cost in microseconds.
+
+    Model assumptions (Qwen3-0.6B, 28 layers × 128 KV heads × 2 (K+V)):
+    - Each token's KV cache ≈ 28 × 128 × 2 × 2 bytes (fp16) = 14,336 bytes ≈ 14 KB
+    - PCIe Gen3 x8 effective bandwidth ≈ 6 GB/s → ~0.42 μs/KB → ~6 μs per token for load
+    - Recompute: ~1 μs per token for a 0.6B model prefill (rough estimate)
+
+    Returns (load_cost_us, recompute_cost_us).  Both are non-negative.
+    """
+    BYTES_PER_TOKEN = 28 * 128 * 2 * 2  # ~14 KB per token KV (Qwen3-0.6B)
+    PCIE_EFFECTIVE_GBPS = 6.0  # PCIe Gen3 x8 effective
+    RECOMPUTE_US_PER_TOKEN = 1.0  # rough: ~1 μs per token for small model prefill
+
+    load_bytes = hit_tokens * BYTES_PER_TOKEN
+    load_cost_us = (load_bytes / (PCIE_EFFECTIVE_GBPS * 1e9)) * 1e6
+
+    if is_decode_phase:
+        # Decode: recompute is cheaper (only 1 token to compute)
+        recompute_cost_us = RECOMPUTE_US_PER_TOKEN
+    else:
+        recompute_cost_us = hit_tokens * RECOMPUTE_US_PER_TOKEN
+
+    return load_cost_us, recompute_cost_us
+
+
+def _populate_registry_from_output(
+    scheduler_output: "SchedulerOutput",
+    active_request_ids: set[str],
+    finished_request_ids: set[str],
+) -> None:
+    """Extract per-request metadata and populate MetadataRegistry.
+
+    Best-effort: never raises.  Tries multiple access patterns because
+    ``SchedulerOutput`` internals vary across vLLM minor versions.
+    """
+    registry = MetadataRegistry.get()
+
+    # Update request phases from our tracking sets
+    for req_id in active_request_ids:
+        registry.set_request_phase(req_id, "prefill")
+    for req_id in finished_request_ids:
+        registry.set_request_phase(req_id, "finished")
+
+    # ── Extract from scheduled requests if accessible ──────────────
+    scheduled_reqs: list[Any] = []
+    for attr in ("scheduled_new_reqs", "scheduled_cached_reqs",
+                 "scheduled_requests"):
+        val = getattr(scheduler_output, attr, None)
+        if val is None:
+            continue
+        if isinstance(val, (list, tuple)):
+            scheduled_reqs.extend(list(val))
+
+    if not scheduled_reqs:
+        return
+
+    for req in scheduled_reqs:
+        try:
+            req_id = getattr(req, 'request_id', None)
+            if req_id is None:
+                continue
+            req_id = str(req_id)
+
+            # Determine phase: if request is in finished set, mark it
+            if req_id in finished_request_ids:
+                registry.set_request_phase(req_id, "finished")
+            elif req_id in active_request_ids:
+                registry.set_request_phase(req_id, "prefill")
+
+            # Extract block_ids and num_computed_tokens
+            block_ids = getattr(req, 'block_ids', None)
+            if block_ids is None:
+                block_ids = getattr(req, 'blocks', None)
+            num_computed = getattr(req, 'num_computed_tokens', 0)
+
+            # Register each block's token_start estimate
+            if block_ids and num_computed is not None:
+                for i, blk_id in enumerate(block_ids):
+                    # Estimate token_start: first block starts at
+                    # num_computed_tokens, each subsequent at +16
+                    token_start = num_computed + i * 16
+                    registry.set_block_meta(
+                        req_id, blk_id,
+                        token_start=token_start,
+                        token_count=16,  # vLLM default page size
+                    )
+        except Exception:
+            # Best-effort: skip any request that raises
+            continue

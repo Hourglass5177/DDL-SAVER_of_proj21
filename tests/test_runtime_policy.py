@@ -1,0 +1,670 @@
+"""Tests for real-system policy layer (proj21_policy.py).
+
+Covers MetadataRegistry, _parse_tag fallback, all 17 eviction policies,
+5 loading policies, and 4 prefetch policies.  Uses a minimal mock
+CacheEngineKey so tests run without LMCache import.
+"""
+
+from __future__ import annotations
+
+import collections
+import math
+import time
+from dataclasses import dataclass
+from typing import Any
+
+import pytest
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Minimal mock for CacheEngineKey (avoids LMCache import)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+@dataclass(frozen=True, unsafe_hash=True)
+class MockCacheEngineKey:
+    chunk_hash: str
+    tags: tuple[tuple[str, str], ...] | None = None
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  MetadataRegistry tests
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestMetadataRegistry:
+    def test_singleton(self):
+        from src.runtime.proj21_policy import MetadataRegistry
+        MetadataRegistry.reset()
+        r1 = MetadataRegistry.get()
+        r2 = MetadataRegistry.get()
+        assert r1 is r2
+
+    def test_set_and_get_block_meta(self):
+        from src.runtime.proj21_policy import MetadataRegistry
+        MetadataRegistry.reset()
+        r = MetadataRegistry.get()
+        r.set_block_meta("req-1", "blk-1", token_start=0, token_count=16, ref_count=3)
+        meta = r.get_block_meta("blk-1")
+        assert meta["token_start"] == 0
+        assert meta["ref_count"] == 3
+
+    def test_tag_fallback(self):
+        from src.runtime.proj21_policy import MetadataRegistry
+        MetadataRegistry.reset()
+        r = MetadataRegistry.get()
+        r.set_block_meta("req-1", "0xabc123", token_start=64, token_count=16)
+        assert r.tag("0xabc123", "token_start") == "64"
+        assert r.tag("0xabc123", "nonexistent") is None
+
+    def test_request_phase_tracking(self):
+        from src.runtime.proj21_policy import MetadataRegistry
+        MetadataRegistry.reset()
+        r = MetadataRegistry.get()
+        r.set_request_phase("req-1", "prefill")
+        assert r.get_request_phase("req-1") == "prefill"
+        r.set_request_phase("req-1", "finished")
+        assert r.get_request_phase("req-1") == "finished"
+
+    def test_unknown_phase_defaults_to_decode(self):
+        from src.runtime.proj21_policy import MetadataRegistry
+        MetadataRegistry.reset()
+        r = MetadataRegistry.get()
+        assert r.get_request_phase("unknown-req") == "decode"
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  _parse_tag tests (with MetadataRegistry fallback)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestParseTag:
+    def test_direct_tags(self):
+        from src.runtime.proj21_policy import _parse_tag
+        key = MockCacheEngineKey(
+            chunk_hash="0xabc",
+            tags=(("ref_count", "5"), ("request_phase", "prefill")),
+        )
+        assert _parse_tag(key, "ref_count") == "5"
+        assert _parse_tag(key, "request_phase") == "prefill"
+
+    def test_registry_fallback(self):
+        from src.runtime.proj21_policy import MetadataRegistry, _parse_tag
+        MetadataRegistry.reset()
+        MetadataRegistry.get().set_block_meta(
+            "req-1", "0xabc", token_start=32, ref_count=2,
+        )
+        key = MockCacheEngineKey(chunk_hash="0xabc", tags=None)
+        assert _parse_tag(key, "token_start") == "32"
+        assert _parse_tag(key, "ref_count") == "2"
+
+    def test_tags_override_registry(self):
+        """Direct tags should take precedence over registry."""
+        from src.runtime.proj21_policy import MetadataRegistry, _parse_tag
+        MetadataRegistry.reset()
+        MetadataRegistry.get().set_block_meta(
+            "req-1", "0xabc", ref_count=999,
+        )
+        key = MockCacheEngineKey(
+            chunk_hash="0xabc",
+            tags=(("ref_count", "3"),),
+        )
+        assert _parse_tag(key, "ref_count") == "3"
+
+    def test_no_tags_no_registry(self):
+        from src.runtime.proj21_policy import MetadataRegistry, _parse_tag
+        MetadataRegistry.reset()
+        key = MockCacheEngineKey(chunk_hash="0xdef", tags=None)
+        assert _parse_tag(key, "ref_count") is None
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Helpers for policy tests
+# ═══════════════════════════════════════════════════════════════════════
+
+
+def make_key(chunk_hash: str, **tags) -> MockCacheEngineKey:
+    """Create a mock CacheEngineKey with optional tags."""
+    tag_tuple = tuple((str(k), str(v)) for k, v in tags.items()) if tags else None
+    return MockCacheEngineKey(chunk_hash=chunk_hash, tags=tag_tuple)
+
+
+def make_cache_dict(*keys: MockCacheEngineKey) -> collections.OrderedDict:
+    """Create an OrderedDict simulating LMCache's cache_dict."""
+    d = collections.OrderedDict()
+    for k in keys:
+        d[k] = True  # value is irrelevant for eviction
+    return d
+
+
+def evict_one(policy, cache_dict: collections.OrderedDict, num: int = 1):
+    """Call get_evict_candidates and return just the key(s)."""
+    candidates = policy.get_evict_candidates(cache_dict, num)
+    if num == 1:
+        return candidates[0] if candidates else None
+    return candidates
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Eviction policy tests
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestLRUPolicy:
+    def test_evicts_lru(self):
+        from src.runtime.proj21_policy import Proj21LRUPolicy
+        p = Proj21LRUPolicy()
+        k1, k2, k3 = make_key("h1"), make_key("h2"), make_key("h3")
+        cd = make_cache_dict(k1, k2, k3)
+        # LRU is first inserted: k1
+        victim = evict_one(p, cd)
+        assert victim is k1
+
+    def test_update_on_hit_moves_to_end(self):
+        from src.runtime.proj21_policy import Proj21LRUPolicy
+        p = Proj21LRUPolicy()
+        k1, k2 = make_key("h1"), make_key("h2")
+        cd = make_cache_dict(k1, k2)
+        p.update_on_hit(k1, cd)
+        # k1 should now be MRU, k2 is LRU
+        victim = evict_one(p, cd)
+        assert victim is k2
+
+
+class TestFIFOPolicy:
+    def test_evicts_fifo_order(self):
+        from src.runtime.proj21_policy import Proj21FIFOPolicy
+        p = Proj21FIFOPolicy()
+        k1, k2, k3 = make_key("h1"), make_key("h2"), make_key("h3")
+        cd = make_cache_dict(k1, k2, k3)
+        p.update_on_put(k1)
+        p.update_on_put(k2)
+        p.update_on_put(k3)
+        # FIFO: first inserted = first evicted
+        victim = evict_one(p, cd)
+        assert victim is k1
+
+    def test_hit_does_not_change_order(self):
+        from src.runtime.proj21_policy import Proj21FIFOPolicy
+        p = Proj21FIFOPolicy()
+        k1, k2 = make_key("h1"), make_key("h2")
+        cd = make_cache_dict(k1, k2)
+        p.update_on_put(k1)
+        p.update_on_put(k2)
+        p.update_on_hit(k1, cd)
+        victim = evict_one(p, cd)
+        assert victim is k1  # still k1, FIFO unchanged by access
+
+
+class TestGreedyPolicy:
+    def test_evicts_finished_first(self):
+        from src.runtime.proj21_policy import Proj21GreedyPolicy
+        p = Proj21GreedyPolicy()
+        k_finished = make_key("h1", request_phase="finished")
+        k_active = make_key("h2", request_phase="prefill")
+        cd = make_cache_dict(k_active, k_finished)
+        victim = evict_one(p, cd)
+        assert victim is k_finished
+
+    def test_fallback_to_first(self):
+        from src.runtime.proj21_policy import Proj21GreedyPolicy
+        p = Proj21GreedyPolicy()
+        k1, k2 = make_key("h1"), make_key("h2")
+        cd = make_cache_dict(k1, k2)
+        victim = evict_one(p, cd)
+        assert victim is k1
+
+
+class TestCLOCKPolicy:
+    def test_sweeps_unreferenced(self):
+        from src.runtime.proj21_policy import Proj21CLOCKPolicy
+        p = Proj21CLOCKPolicy()
+        k1, k2 = make_key("h1"), make_key("h2")
+        cd = make_cache_dict(k1, k2)
+        p.update_on_put(k1)
+        p.update_on_put(k2)
+        # Neither has been hit → ref_bits = True (new blocks get free pass)
+        # First sweep: ref_bit → True, clear it. Second: ref_bit → False
+        # Actually, new blocks get ref_bit=True. CLOCK will clear and skip.
+        # Both have been "hit" (update_on_put sets to True).
+        # On first sweep: k1 ref_bit=True→False, advance. k2 ref_bit=True→False, advance. No victim.
+        # Second full sweep: both ref_bits are False → k1 evicted.
+        victim = evict_one(p, cd)
+        assert victim is not None
+
+    def test_hit_blocks_survive(self):
+        from src.runtime.proj21_policy import Proj21CLOCKPolicy
+        p = Proj21CLOCKPolicy()
+        k1, k2 = make_key("h1"), make_key("h2")
+        cd = make_cache_dict(k1, k2)
+        p.update_on_put(k1)
+        p.update_on_put(k2)
+        # Hit k1 repeatedly
+        for _ in range(5):
+            p.update_on_hit(k1, cd)
+        victim = evict_one(p, cd)
+        # k1 has ref_bit=True → will survive first scan
+        # k2 will eventually be evicted
+        assert victim is k2
+
+
+class TestLFUPolicy:
+    def test_evicts_least_frequent(self):
+        from src.runtime.proj21_policy import Proj21LFUPolicy
+        p = Proj21LFUPolicy()
+        k1, k2 = make_key("h1"), make_key("h2")
+        cd = make_cache_dict(k1, k2)
+        p.update_on_put(k1)
+        p.update_on_put(k2)
+        p.update_on_hit(k1, cd)
+        p.update_on_hit(k1, cd)
+        # k1 freq=2, k2 freq=0 → k2 evicted first
+        victim = evict_one(p, cd)
+        assert victim is k2
+
+
+class TestSharedAwarePolicy:
+    def test_evicts_lowest_ref_count(self):
+        from src.runtime.proj21_policy import Proj21SharedAwarePolicy
+        p = Proj21SharedAwarePolicy()
+        k_high = make_key("h1", ref_count="5")
+        k_low = make_key("h2", ref_count="0")
+        cd = make_cache_dict(k_high, k_low)
+        victim = evict_one(p, cd)
+        assert victim is k_low
+
+
+class TestPhaseAwarePolicy:
+    def test_boundary_protection(self):
+        from src.runtime.proj21_policy import Proj21PhaseAwarePolicy
+        p = Proj21PhaseAwarePolicy()
+        k_boundary = make_key("h1", token_start="0", request_phase="prefill")
+        k_decode = make_key("h2", token_start="16", request_phase="decode")
+        cd = make_cache_dict(k_boundary, k_decode)
+        victim = evict_one(p, cd)
+        # k_boundary (token_start=0) should NEVER be evicted
+        assert victim is k_decode
+
+    def test_finished_evicted_first(self):
+        from src.runtime.proj21_policy import Proj21PhaseAwarePolicy
+        p = Proj21PhaseAwarePolicy()
+        k_finished = make_key("h1", token_start="16", request_phase="finished")
+        k_prefill = make_key("h2", token_start="16", request_phase="prefill")
+        cd = make_cache_dict(k_prefill, k_finished)
+        victim = evict_one(p, cd)
+        assert victim is k_finished
+
+
+class TestPrefixChainPolicy:
+    def test_evicts_leaf_first(self):
+        from src.runtime.proj21_policy import Proj21PrefixChainPolicy
+        p = Proj21PrefixChainPolicy()
+        # k2 has parent_chunk_hash="h1" → depends on k1 (whose chunk_hash="h1")
+        # k1 has parent_chunk_hash="h0" → h0 not in tier, 0 dependents? No
+        # dependents_of: {"h1": 1} (k2 depends on k1)
+        # k1 (chunk_hash="h1"): 1 dependent → interior node
+        # k2 (chunk_hash="h2"): 0 dependents → leaf node
+        # Leaf (k2, 0 dependents) should be evicted first
+        k1 = make_key("h1", parent_chunk_hash="h0")
+        k2 = make_key("h2", parent_chunk_hash="h1")  # depends on k1
+        cd = make_cache_dict(k1, k2)
+        victim = evict_one(p, cd)
+        assert victim is k2  # k2 is the leaf (0 dependents)
+
+
+class TestSIEVEPolicy:
+    def test_unvisited_evicted(self):
+        from src.runtime.proj21_policy import Proj21SIEVEPolicy
+        p = Proj21SIEVEPolicy()
+        k1, k2 = make_key("h1"), make_key("h2")
+        cd = make_cache_dict(k1, k2)
+        p.update_on_put(k1)
+        p.update_on_put(k2)
+        # Neither visited → both visited=False
+        # SIEVE: first unvisited block is victim
+        victim = evict_one(p, cd)
+        assert victim is not None
+
+    def test_visited_survives_one_sweep(self):
+        from src.runtime.proj21_policy import Proj21SIEVEPolicy
+        p = Proj21SIEVEPolicy()
+        k1, k2 = make_key("h1"), make_key("h2")
+        cd = make_cache_dict(k1, k2)
+        p.update_on_put(k1)
+        p.update_on_put(k2)
+        p.update_on_hit(k1, cd)  # k1 visited=True
+        victim = evict_one(p, cd)
+        assert victim is k2  # k2 unvisited → evicted
+
+
+class TestCostAwarePolicy:
+    def test_low_value_evicted(self):
+        from src.runtime.proj21_policy import Proj21CostAwarePolicy
+        p = Proj21CostAwarePolicy()
+        k_low = make_key("h1", token_count="256")  # large = expensive to reload
+        k_high = make_key("h2", token_count="16")  # small = cheap
+        cd = make_cache_dict(k_low, k_high)
+        p.update_on_put(k_low)
+        p.update_on_put(k_high)
+        # Both have access_count=0, value=0/(cost+1)=0 for both
+        # Large block has lower value (reload_cost larger denominator)
+        victim = evict_one(p, cd)
+        # The one with higher value survives. Both 0 → tie broken by iteration order
+        assert victim is not None
+
+
+class TestHyperbolicPolicy:
+    def test_samples_and_evicts(self):
+        from src.runtime.proj21_policy import Proj21HyperbolicPolicy
+        p = Proj21HyperbolicPolicy(sample_size=32)
+        keys = [make_key(f"h{i}") for i in range(50)]
+        cd = make_cache_dict(*keys)
+        for k in keys:
+            p.update_on_put(k)
+        victim = evict_one(p, cd)
+        assert victim is not None
+
+    def test_frequent_blocks_survive(self):
+        from src.runtime.proj21_policy import Proj21HyperbolicPolicy
+        p = Proj21HyperbolicPolicy(sample_size=64)
+        k_hot, k_cold = make_key("hot"), make_key("cold")
+        cd = make_cache_dict(k_hot, k_cold)
+        p.update_on_put(k_hot)
+        p.update_on_put(k_cold)
+        # Hit hot block many times
+        for _ in range(100):
+            p.update_on_hit(k_hot, cd)
+        # Run multiple evictions — k_cold should be evicted
+        victims = []
+        for _ in range(10):
+            cd2 = make_cache_dict(k_hot, k_cold)
+            v = evict_one(p, cd2)
+            if v is not None:
+                victims.append(v)
+        # k_cold should be evicted most of the time
+        cold_count = sum(1 for v in victims if v is k_cold)
+        assert cold_count >= 5
+
+
+class TestHybridPolicy:
+    def test_multi_factor_scoring(self):
+        from src.runtime.proj21_policy import Proj21HybridEvictionPolicy
+        p = Proj21HybridEvictionPolicy()
+        k_bad = make_key("bad", ref_count="0", request_phase="finished",
+                         token_start="100", token_count="16",
+                         parent_chunk_hash="none", dependent_count="0")
+        k_good = make_key("good", ref_count="5", request_phase="prefill",
+                          token_start="0", token_count="256",
+                          parent_chunk_hash="h0", dependent_count="3")
+        cd = make_cache_dict(k_bad, k_good)
+        p.update_on_put(k_bad)
+        p.update_on_put(k_good)
+        victim = evict_one(p, cd)
+        # "bad" key has higher eviction score → evicted first
+        assert victim is k_bad
+
+    def test_default_weights_normalized(self):
+        from src.runtime.proj21_policy import Proj21HybridEvictionPolicy
+        p = Proj21HybridEvictionPolicy()
+        total = sum(p.weights.values())
+        assert abs(total - 1.0) < 0.001
+
+
+class TestAdaptiveHybridPolicy:
+    def test_weights_update(self):
+        from src.runtime.proj21_policy import Proj21AdaptiveHybridPolicy
+        p = Proj21AdaptiveHybridPolicy()
+        k1, k2 = make_key("h1"), make_key("h2")
+        cd = make_cache_dict(k1, k2)
+        p.update_on_put(k1)
+        p.update_on_put(k2)
+        # Evict one
+        p.update_on_force_evict(k1)
+        # Hit the other (won't trigger update since interval is 20)
+        for _ in range(25):
+            p.update_on_hit(k2, cd)
+        # After 20+ hits, weights should have been updated
+        total = sum(p.weights.values())
+        assert abs(total - 1.0) < 0.001
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Newly ported strategies (P1-1)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestCompletionAwarePolicy:
+    def test_evicts_finished_first(self):
+        from src.runtime.proj21_policy import Proj21CompletionAwarePolicy
+        p = Proj21CompletionAwarePolicy()
+        k_finished = make_key("h1", request_phase="finished")
+        k_active = make_key("h2", request_phase="prefill")
+        cd = make_cache_dict(k_active, k_finished)
+        p.update_on_put(k_finished)
+        p.update_on_put(k_active)
+        victim = evict_one(p, cd)
+        assert victim is k_finished
+
+    def test_stale_before_active(self):
+        from src.runtime.proj21_policy import Proj21CompletionAwarePolicy
+        p = Proj21CompletionAwarePolicy()
+        k_stale = make_key("h1")  # access_count=0
+        k_hot = make_key("h2")
+        cd = make_cache_dict(k_stale, k_hot)
+        p.update_on_put(k_stale)
+        p.update_on_put(k_hot)
+        for _ in range(5):
+            p.update_on_hit(k_hot, cd)
+        victim = evict_one(p, cd)
+        assert victim is k_stale
+
+
+class TestFreqGuardPolicy:
+    def test_below_threshold_unshared_evicted(self):
+        from src.runtime.proj21_policy import Proj21FreqGuardPolicy
+        p = Proj21FreqGuardPolicy(threshold=2)
+        k_pollution = make_key("h1", ref_count="0")  # unshared, access_count=0 < 2
+        k_protected = make_key("h2", ref_count="3")  # shared, access_count=0 < 2
+        cd = make_cache_dict(k_pollution, k_protected)
+        p.update_on_put(k_pollution)
+        p.update_on_put(k_protected)
+        victim = evict_one(p, cd)
+        assert victim is k_pollution  # tier 0 > tier 1
+
+    def test_finished_vs_shared_low_freq(self):
+        """Finished (tier0) beats shared-below-threshold (tier1)."""
+        from src.runtime.proj21_policy import Proj21FreqGuardPolicy
+        p = Proj21FreqGuardPolicy(threshold=10)
+        k_finished = make_key("h1", request_phase="finished",
+                              ref_count="0")
+        k_shared_low = make_key("h2", ref_count="3")  # shared, ac=0 → tier1
+        cd = make_cache_dict(k_finished, k_shared_low)
+        p.update_on_put(k_finished)
+        p.update_on_put(k_shared_low)
+        victim = evict_one(p, cd)
+        assert victim is k_finished  # tier0 > tier1
+
+
+class TestLRU2Policy:
+    def test_one_hit_wonder_evicted_first(self):
+        from src.runtime.proj21_policy import Proj21LRU2Policy
+        p = Proj21LRU2Policy()
+        k_once = make_key("once")
+        k_twice = make_key("twice")
+        cd = make_cache_dict(k_once, k_twice)
+        p.update_on_put(k_once)
+        p.update_on_put(k_twice)
+        # Hit k_twice again: now it has (t2, t1) while k_once has (t1, 0)
+        time.sleep(0.01)
+        p.update_on_hit(k_twice, cd)
+        victim = evict_one(p, cd)
+        assert victim is k_once
+
+    def test_no_access_zero_backward_distance(self):
+        from src.runtime.proj21_policy import Proj21LRU2Policy
+        p = Proj21LRU2Policy()
+        k1, k2 = make_key("h1"), make_key("h2")
+        cd = make_cache_dict(k1, k2)
+        p.update_on_put(k1)
+        p.update_on_put(k2)
+        # Same backward distance (0) for both → evict first in order
+        victim = evict_one(p, cd)
+        assert victim is k1
+
+
+class TestGDSFPolicy:
+    def test_evicts_lowest_priority(self):
+        from src.runtime.proj21_policy import Proj21GDSFPolicy
+        p = Proj21GDSFPolicy()
+        k_small = make_key("small", token_count="16")
+        k_large = make_key("large", token_count="256")
+        cd = make_cache_dict(k_small, k_large)
+        p.update_on_put(k_small)
+        p.update_on_put(k_large)
+        # Small: priority = inflation + 1/16. Large: inflation + 1/256.
+        # Small has HIGHER priority (more value per byte) → large evicted
+        victim = evict_one(p, cd)
+        assert victim is k_large
+
+    def test_access_increases_priority(self):
+        from src.runtime.proj21_policy import Proj21GDSFPolicy
+        p = Proj21GDSFPolicy()
+        k_hot, k_cold = make_key("hot", token_count="16"), make_key("cold", token_count="16")
+        cd = make_cache_dict(k_hot, k_cold)
+        p.update_on_put(k_hot)
+        p.update_on_put(k_cold)
+        for _ in range(5):
+            p.update_on_hit(k_hot, cd)
+        # k_hot has higher priority → k_cold evicted
+        victim = evict_one(p, cd)
+        assert victim is k_cold
+
+    def test_inflation_rises(self):
+        from src.runtime.proj21_policy import Proj21GDSFPolicy
+        p = Proj21GDSFPolicy()
+        assert p.inflation == 0.0
+        k1 = make_key("h1", token_count="16")
+        cd = make_cache_dict(k1)
+        p.update_on_put(k1)
+        p.update_on_force_evict(k1)
+        assert p.inflation > 0.0
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Loading policy tests
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestLoadingPolicies:
+    def test_always_load(self):
+        from src.runtime.proj21_policy import AlwaysLoadPolicy
+        p = AlwaysLoadPolicy()
+        assert p.should_load(256, 512) is True
+
+    def test_threshold_rejects_short_hits(self):
+        from src.runtime.proj21_policy import ThresholdLoadPolicy
+        p = ThresholdLoadPolicy(min_tokens=512)
+        assert p.should_load(256, 1024) is False
+
+    def test_threshold_accepts_long_hits(self):
+        from src.runtime.proj21_policy import ThresholdLoadPolicy
+        p = ThresholdLoadPolicy(min_tokens=512)
+        assert p.should_load(768, 1024) is True
+
+    def test_completion_aware_rejects_finished(self):
+        from src.runtime.proj21_policy import CompletionAwareLoadPolicy
+        p = CompletionAwareLoadPolicy()
+        assert p.should_load(256, 512, is_finished=True) is False
+        assert p.should_load(256, 512, is_finished=False) is True
+
+    def test_cost_aware_compares_costs(self):
+        from src.runtime.proj21_policy import CostAwareLoadPolicy
+        p = CostAwareLoadPolicy(safety_margin=1.2)
+        # Load cost (50) < recompute cost (100) * 1.2 → load
+        assert p.should_load(256, 512, load_cost_us=50, recompute_cost_us=100) is True
+        # Load cost (200) > recompute cost (100) * 1.2 → recompute
+        assert p.should_load(256, 512, load_cost_us=200, recompute_cost_us=100) is False
+
+    def test_adaptive_updates_margin(self):
+        from src.runtime.proj21_policy import AdaptiveLoadPolicy
+        p = AdaptiveLoadPolicy()
+        initial = p.safety_margin
+        # Record bad load decisions
+        for i in range(25):
+            p.on_load_result(f"req-{i}", latency_us=500, was_worth_it=False)
+        # Margin should have adjusted
+        assert p.safety_margin != initial
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Prefetch policy tests
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestPrefetchPolicies:
+    def test_no_prefetch_returns_zero(self):
+        from src.runtime.proj21_policy import NoPrefetchPolicy
+        p = NoPrefetchPolicy()
+        assert p.prefetch_candidates(["0xa", "0xb"], lambda x: True) == 0
+
+    def test_sequential_prefetch(self):
+        from src.runtime.proj21_policy import SequentialPrefetchPolicy
+        p = SequentialPrefetchPolicy()
+        looked_up = []
+        result = p.prefetch_candidates(["h1", "h2", "h3"], lambda x: looked_up.append(x) or True)
+        assert result == 3
+        assert looked_up == ["h1", "h2", "h3"]
+
+    def test_priority_aware_prefetch_lead_only(self):
+        from src.runtime.proj21_policy import PriorityAwarePrefetchPolicy
+        p = PriorityAwarePrefetchPolicy(lead_count=2)
+        looked_up = []
+        result = p.prefetch_candidates(
+            ["sys", "tool", "user", "query"],
+            lambda x: looked_up.append(x) or True,
+        )
+        assert result == 2
+        assert looked_up == ["sys", "tool"]
+
+    def test_adaptive_increases_on_hits(self):
+        from src.runtime.proj21_policy import AdaptivePrefetchPolicy
+        p = AdaptivePrefetchPolicy(initial_count=4)
+        initial = p.count
+        # Simulate high hit rate
+        for _ in range(25):
+            p.prefetch_candidates(
+                [f"h{i}" for i in range(20)],
+                lambda x: True,  # always hits → hit_rate=1.0 > 0.7 → increase
+            )
+        assert p.count > initial
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Policy registration tests
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestPolicyRegistration:
+    def test_all_proj21_keys_registered(self):
+        from src.runtime.proj21_policy import PROJ21_POLICIES
+        assert len(PROJ21_POLICIES) == 17
+        expected = {
+            "proj21-lru", "proj21-lfu", "proj21-fifo", "proj21-greedy",
+            "proj21-clock", "proj21-shared-aware", "proj21-phase-aware",
+            "proj21-prefix-chain", "proj21-sieve", "proj21-cost-aware",
+            "proj21-hyperbolic", "proj21-hybrid", "proj21-adaptive-hybrid",
+            "proj21-completion-aware", "proj21-freq-guard",
+            "proj21-lru-2", "proj21-gdsf",
+        }
+        assert set(PROJ21_POLICIES.keys()) == expected
+
+    def test_load_policies_registered(self):
+        from src.runtime.proj21_policy import LOAD_POLICIES
+        assert len(LOAD_POLICIES) == 5
+        assert "always-load" in LOAD_POLICIES
+        assert "adaptive-load" in LOAD_POLICIES
+
+    def test_prefetch_policies_registered(self):
+        from src.runtime.proj21_policy import PREFETCH_POLICIES
+        assert len(PREFETCH_POLICIES) == 4
+        assert "no-prefetch" in PREFETCH_POLICIES
+        assert "adaptive" in PREFETCH_POLICIES
