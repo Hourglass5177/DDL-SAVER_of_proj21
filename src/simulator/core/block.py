@@ -41,21 +41,36 @@ class KVBlock:
     kv_cache_spec_sliding_window: int | None = None  # sliding window size
     insert_step: int = 0  # simulation step when block was first created
 
+    # ── Compression state (simulation-level) ──
+    compressed: bool = False          # whether this block is currently compressed
+    compression_method: str | None = None  # "per_tensor", "per_channel", etc.
+    compression_bits: int | None = None    # 8, 4, or 2
+    original_size_bytes_cache: int = 0     # cached uncompressed size
+    compression_ratio: float = 1.0         # effective compression ratio (1.0 = no compression)
+
     def record_access(self, step: int) -> None:
         """Update access metadata when this block is read."""
         self.access_count += 1
         self.last_access_step = step
 
     def size_bytes(self, model_cfg: "ModelConfig") -> int:
-        """Compute the byte size of this block for the given model configuration."""
+        """Compute the byte size of this block for the given model configuration.
+
+        When the block is compressed, returns the effective compressed size.
+        """
         tokens = self.token_count or model_cfg.block_size
         if self.layer_idx > 0:
             # Per-layer block: one layer's KV
             dtype_bytes = {"fp16": 2, "fp32": 4, "int8": 1}[model_cfg.dtype]
-            return tokens * model_cfg.num_kv_heads * model_cfg.head_dim * 2 * dtype_bytes
+            raw = tokens * model_cfg.num_kv_heads * model_cfg.head_dim * 2 * dtype_bytes
         else:
             # Cross-layer block: all layers
-            return tokens * model_cfg.bytes_per_token
+            raw = tokens * model_cfg.bytes_per_token
+
+        if self.compressed and self.compression_ratio > 1.0:
+            self.original_size_bytes_cache = raw
+            return max(1, int(raw / self.compression_ratio))
+        return raw
 
     def __hash__(self) -> int:
         return hash(self.block_id)

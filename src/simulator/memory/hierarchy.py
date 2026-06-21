@@ -58,6 +58,9 @@ class MemoryHierarchy:
     def set_model(self, model_cfg: "ModelConfig") -> None:
         """Bind a model configuration for byte-size calculations."""
         self._model_cfg = model_cfg
+        # Propagate to tiers so they can compute per-block byte sizes
+        for tier in self.tiers:
+            tier.set_model(model_cfg)
 
     @property
     def bytes_per_block(self) -> float:
@@ -151,17 +154,22 @@ class MemoryHierarchy:
 
     def snapshot(self) -> Dict[str, object]:
         """Return a summary of the hierarchy state."""
+        tiers_info = []
+        for t in self.tiers:
+            info: Dict[str, object] = {
+                "name": t.name,
+                "capacity": t.capacity_blocks,
+                "used_blocks": t.size,
+                "free_blocks": t.free if not t.use_byte_capacity else t.free_blocks_equivalent,
+                "utilization_pct": round(t.utilization_pct, 1),
+            }
+            if t.use_byte_capacity:
+                info["capacity_bytes"] = t.capacity_bytes
+                info["used_bytes"] = t.size_bytes
+                info["free_bytes"] = t.free
+            tiers_info.append(info)
         return {
-            "tiers": [
-                {
-                    "name": t.name,
-                    "capacity": t.capacity_blocks,
-                    "used": t.size,
-                    "free": t.free,
-                    "utilization_pct": round(100.0 * t.size / max(1, t.capacity_blocks), 1),
-                }
-                for t in self.tiers
-            ],
+            "tiers": tiers_info,
             "total_blocks": len(self._block_data),
             "total_bytes": sum(
                 b.size_bytes(self._model_cfg) if self._model_cfg else self.bytes_per_block

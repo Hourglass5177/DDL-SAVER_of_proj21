@@ -98,6 +98,16 @@ class MetricsCollector:
         # KV event counts
         self.event_counts: Dict[str, int] = {}
 
+        # Compression metrics (simulation-level)
+        self.compressions: int = 0          # total compress operations
+        self.decompressions: int = 0        # total decompress operations
+        self.compression_latency_us: float = 0.0  # total compression time
+        self.decompression_latency_us: float = 0.0  # total decompression time
+        self.compression_bytes_saved: int = 0  # total bytes saved by compression
+        self.compression_original_bytes: int = 0  # total original bytes before compression
+        self.compression_by_method: Dict[str, int] = {}  # method → count
+        self.compression_by_bits: Dict[int, int] = {}    # bits → count
+
         # Prefetch tracking: block_ids that were prefetched but not yet accessed
         self._prefetched_blocks: Dict[int, int] = {}  # block_id → prefetch_step
 
@@ -211,6 +221,50 @@ class MetricsCollector:
     def record_event(self, event_type: str) -> None:
         """Record a KV event emission (BlockStored / BlockRemoved / etc.)."""
         self.event_counts[event_type] = self.event_counts.get(event_type, 0) + 1
+
+    # ---- compression recording ----
+
+    def record_compression(
+        self,
+        method: str,
+        bits: int,
+        original_bytes: int,
+        compressed_bytes: int,
+        latency_us: float = 0.0,
+    ) -> None:
+        """Record a compression operation.
+
+        Args:
+            method: Compression method name (e.g. "per_tensor").
+            bits: Bit width used.
+            original_bytes: Size before compression.
+            compressed_bytes: Size after compression.
+            latency_us: Compression time in microseconds.
+        """
+        self.compressions += 1
+        self.compression_latency_us += latency_us
+        self.compression_original_bytes += original_bytes
+        self.compression_bytes_saved += max(0, original_bytes - compressed_bytes)
+        self.compression_by_method[method] = \
+            self.compression_by_method.get(method, 0) + 1
+        self.compression_by_bits[bits] = \
+            self.compression_by_bits.get(bits, 0) + 1
+
+    def record_decompression(
+        self,
+        method: str,
+        bits: int,
+        latency_us: float = 0.0,
+    ) -> None:
+        """Record a decompression operation.
+
+        Args:
+            method: Compression method name.
+            bits: Bit width used.
+            latency_us: Decompression time in microseconds.
+        """
+        self.decompressions += 1
+        self.decompression_latency_us += latency_us
 
     # ---- prefetch recording ----
 
@@ -329,6 +383,20 @@ class MetricsCollector:
                 "completed": sum(1 for r in self.requests.values() if r.finished_step >= 0),
             },
             "kv_events": dict(self.event_counts),
+            "compression": {
+                "compressions": self.compressions,
+                "decompressions": self.decompressions,
+                "compression_latency_us": round(self.compression_latency_us, 2),
+                "decompression_latency_us": round(self.decompression_latency_us, 2),
+                "bytes_saved": self.compression_bytes_saved,
+                "bytes_saved_gb": round(self.compression_bytes_saved / 1e9, 4),
+                "original_bytes_gb": round(self.compression_original_bytes / 1e9, 4),
+                "overall_ratio": (
+                    round(self.compression_original_bytes / max(1, self.compression_original_bytes - self.compression_bytes_saved), 2)
+                ),
+                "by_method": dict(self.compression_by_method),
+                "by_bits": {str(k): v for k, v in self.compression_by_bits.items()},
+            },
         }
 
     def context_extension_factor(self, gpu_only_blocks: int) -> float:
