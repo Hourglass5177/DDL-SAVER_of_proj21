@@ -54,6 +54,10 @@ from src.simulator.policy.eviction import (
     LFUEviction,
     FIFOEviction,
     GreedyEviction,
+    SharedAwareEviction,
+    CompletionAwareEviction,
+    PrefixChainEviction,
+    HybridEviction,
 )
 from src.simulator.policy.placement import (
     AlwaysGPUPlacement,
@@ -82,6 +86,10 @@ EVICTION_POLICIES: Dict[str, type] = {
     "lfu": LFUEviction,
     "fifo": FIFOEviction,
     "greedy": GreedyEviction,
+    "shared-aware": SharedAwareEviction,
+    "completion-aware": CompletionAwareEviction,
+    "prefix-chain": PrefixChainEviction,
+    "hybrid": HybridEviction,
 }
 
 PLACEMENT_POLICIES: Dict[str, type] = {

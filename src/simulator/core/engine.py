@@ -209,8 +209,17 @@ class SimulationEngine:
         downward through CPU → NVMe → lost.
         """
         gpu_tier = self.hierarchy.tiers[GPU]
+
+        # Collect request ID sets for request-aware policies
+        active_ids = frozenset(r.request_id for r in self._active_requests)
+        finished_ids = frozenset(r.request_id for r in self._finished_requests)
+
         while gpu_tier.is_full:
-            victim_id = self.eviction.select_victim(gpu_tier, self.hierarchy)
+            victim_id = self.eviction.select_victim(
+                gpu_tier, self.hierarchy,
+                active_request_ids=active_ids,
+                finished_request_ids=finished_ids,
+            )
             if victim_id is None:
                 break
             self._evict_from_gpu(victim_id)

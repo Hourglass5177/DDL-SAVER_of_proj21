@@ -13,6 +13,10 @@ from src.simulator.policy.eviction import (
     LFUEviction,
     FIFOEviction,
     GreedyEviction,
+    SharedAwareEviction,
+    CompletionAwareEviction,
+    PrefixChainEviction,
+    HybridEviction,
 )
 from src.simulator.policy.placement import AlwaysGPUPlacement
 from src.simulator.policy.migration import (
@@ -43,6 +47,10 @@ __all__ = [
     "LFUEviction",
     "FIFOEviction",
     "GreedyEviction",
+    "SharedAwareEviction",
+    "CompletionAwareEviction",
+    "PrefixChainEviction",
+    "HybridEviction",
     # placement
     "AlwaysGPUPlacement",
     # migration
