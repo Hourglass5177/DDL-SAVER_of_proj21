@@ -67,6 +67,10 @@ from src.simulator.policy.eviction import (
     LFUEviction,
     FIFOEviction,
     GreedyEviction,
+    SharedAwareEviction,
+    CompletionAwareEviction,
+    PrefixChainEviction,
+    HybridEviction,
 )
 from src.simulator.policy.placement import AlwaysGPUPlacement
 from src.simulator.policy.migration import PromoteOnAccess
@@ -84,10 +88,10 @@ EVICTION_POLICIES: Dict[str, type] = {
     "lfu": LFUEviction,
     "fifo": FIFOEviction,
     "greedy": GreedyEviction,
-    # Stage 3 (Gao Zhiyuan) — uncomment when implemented:
-    # "shared-aware": SharedAwareEviction,
-    # "completion-aware": CompletionAwareEviction,
-    # "hybrid": HybridEviction,
+    "shared-aware": SharedAwareEviction,
+    "completion-aware": CompletionAwareEviction,
+    "prefix-chain": PrefixChainEviction,
+    "hybrid": HybridEviction,
 }
 
 LOADING_POLICIES: Dict[str, type] = {
@@ -118,9 +122,10 @@ ABLATION_GROUPS: Dict[str, List[tuple]] = {
         ("lfu", "fixed-chunk"),
         ("fifo", "fixed-chunk"),
         ("greedy", "fixed-chunk"),
-        # ("shared-aware", "fixed-chunk"),
-        # ("completion-aware", "fixed-chunk"),
-        # ("hybrid", "fixed-chunk"),
+        ("shared-aware", "fixed-chunk"),
+        ("completion-aware", "fixed-chunk"),
+        ("prefix-chain", "fixed-chunk"),
+        ("hybrid", "fixed-chunk"),
     ],
     "loading-only": [
         ("lru", "fixed-chunk"),
@@ -137,6 +142,16 @@ ABLATION_GROUPS: Dict[str, List[tuple]] = {
         ("greedy", "fixed-chunk"),
         ("greedy", "adaptive-chunk"),
         ("greedy", "load-or-recompute"),
+        ("shared-aware", "fixed-chunk"),
+        ("shared-aware", "adaptive-chunk"),
+        ("shared-aware", "load-or-recompute"),
+        ("completion-aware", "fixed-chunk"),
+        ("completion-aware", "adaptive-chunk"),
+        ("completion-aware", "load-or-recompute"),
+        ("prefix-chain", "fixed-chunk"),
+        ("hybrid", "fixed-chunk"),
+        ("hybrid", "adaptive-chunk"),
+        ("hybrid", "load-or-recompute"),
     ],
 }
 

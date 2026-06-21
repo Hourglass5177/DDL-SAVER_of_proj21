@@ -38,6 +38,10 @@ class EvictionPolicy(ABC):
     """Decide which block to evict from a tier when it's full.
 
     Returns the block_id to evict, or None if no block should be evicted.
+
+    *active_request_ids* and *finished_request_ids* are optional sets of
+    request IDs used by request-aware policies (e.g., CompletionAwareEviction).
+    Policies that don't need this metadata can safely ignore them.
     """
 
     @abstractmethod
@@ -45,6 +49,8 @@ class EvictionPolicy(ABC):
         self,
         tier: "MemoryTier",
         hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
     ) -> Optional[int]:
         ...
 
