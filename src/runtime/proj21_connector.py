@@ -37,9 +37,7 @@ from vllm.logger import init_logger
 
 from lmcache.integration.vllm.lmcache_connector_v1 import LMCacheConnectorV1Dynamic
 
-# Register proj21 custom policies into LMCache's POLICY_MAPPING
 from src.runtime.proj21_policy import (
-    register_proj21_policies,
     LOAD_POLICIES,
     PREFETCH_POLICIES,
     Proj21LoadingPolicy,
@@ -47,7 +45,6 @@ from src.runtime.proj21_policy import (
     AlwaysLoadPolicy,
     NoPrefetchPolicy,
 )
-register_proj21_policies()
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -134,13 +131,14 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         prefetch_cls = PREFETCH_POLICIES.get(self._proj21_prefetch_name, NoPrefetchPolicy)
         self._proj21_prefetch: Proj21PrefetchPolicy = prefetch_cls()
 
+        # Register proj21 policies into LMCache (lazy, only on scheduler)
+        if role == KVConnectorRole.SCHEDULER:
+            from src.runtime.proj21_policy import register_proj21_policies
+            register_proj21_policies()
+
         # Set LMCache cache policy from proj21 config
         eviction_policy = str(extra.get("proj21.eviction_policy", "lru"))
-        if eviction_policy.startswith("proj21-"):
-            # Our custom policy — set env var for LMCache to pick up
-            os.environ["LMCACHE_CACHE_POLICY"] = eviction_policy.upper()
-        else:
-            os.environ["LMCACHE_CACHE_POLICY"] = eviction_policy.upper()
+        os.environ["LMCACHE_CACHE_POLICY"] = eviction_policy.upper()
 
         if self._proj21_force_skip_save:
             os.environ["LMCACHE_FORCE_SKIP_SAVE"] = "1"
@@ -149,15 +147,14 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
 
         role_str = "SCHEDULER" if role == KVConnectorRole.SCHEDULER else "WORKER"
         logger.info(
-            "Proj21Connector: role=%s eviction=%s load=%s prefetch=%s save=%s",
+            "Proj21Connector: role=%s eviction=%s load=%s prefetch=%s save=%s "
+            "min_retrieve=%d",
             role_str,
             os.environ.get("LMCACHE_CACHE_POLICY", "lru"),
             self._proj21_load_policy_name,
             self._proj21_prefetch_name,
             self._proj21_save_policy,
             self._proj21_min_retrieve,
-            self._proj21_skip_save_decode,
-            self._proj21_force_skip_save,
         )
 
     # ═══════════════════════════════════════════════════════════════════
