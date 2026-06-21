@@ -26,6 +26,10 @@ from src.simulator.policy.eviction import (
     CacheLib2QEviction,
     ARCEviction,
     MQEviction,
+    PhaseAwareEviction,
+    CostAwareEviction,
+    FreqGuardEviction,
+    PinnedAwareWrapper,
 )
 from src.simulator.policy.placement import AlwaysGPUPlacement
 from src.simulator.policy.migration import (
@@ -69,6 +73,10 @@ __all__ = [
     "CacheLib2QEviction",
     "ARCEviction",
     "MQEviction",
+    "PhaseAwareEviction",
+    "CostAwareEviction",
+    "FreqGuardEviction",
+    "PinnedAwareWrapper",
     # placement
     "AlwaysGPUPlacement",
     # migration

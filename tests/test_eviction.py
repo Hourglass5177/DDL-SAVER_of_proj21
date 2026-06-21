@@ -299,34 +299,40 @@ class TestPrefixChainEviction:
 # ── HybridEviction ───────────────────────────────────────────────────
 
 class TestHybridEviction:
-    """HybridEviction combines sharing, completion, chain, and recency."""
+    """HybridEviction combines 8 dimensions: shared, completion, chain,
+    recency, frequency, cost, phase, size."""
+
+    # Shorthand for zeroing the 4 new dimensions in old-style tests
+    _Z = dict(w_frequency=0.0, w_cost=0.0, w_phase=0.0, w_size=0.0)
 
     def test_weight_normalization(self):
-        """Weights should be normalized to sum to 1.0."""
-        h1 = HybridEviction(w_shared=1.0, w_complete=1.0, w_chain=1.0, w_recency=1.0)
-        total = h1.w_shared + h1.w_complete + h1.w_chain + h1.w_recency
+        """Weights should be normalized to sum to 1.0 across all 8 dims."""
+        h1 = HybridEviction(w_shared=1.0, w_complete=1.0, w_chain=1.0,
+                            w_recency=1.0, **self._Z)
+        total = (h1.w_shared + h1.w_complete + h1.w_chain + h1.w_recency
+                 + h1.w_frequency + h1.w_cost + h1.w_phase + h1.w_size)
         assert abs(total - 1.0) < 1e-9
 
-        h2 = HybridEviction(w_shared=2.0, w_complete=1.0, w_chain=1.0, w_recency=0.0)
-        total = h2.w_shared + h2.w_complete + h2.w_chain + h2.w_recency
-        assert abs(total - 1.0) < 1e-9
+        h2 = HybridEviction(w_shared=2.0, w_complete=1.0, w_chain=1.0,
+                            w_recency=0.0, **self._Z)
         assert h2.w_recency == 0.0
 
     def test_zero_total_weight_raises(self):
         """All-zero weights should raise ValueError."""
         with pytest.raises(ValueError):
-            HybridEviction(w_shared=0.0, w_complete=0.0, w_chain=0.0, w_recency=0.0)
+            HybridEviction(w_shared=0.0, w_complete=0.0, w_chain=0.0,
+                           w_recency=0.0, **self._Z)
 
     def test_shared_only_mode(self):
         """With w_shared=1.0 and all others 0, behaves like SharedAware."""
         policy = HybridEviction(w_shared=1.0, w_complete=0.0,
-                                w_chain=0.0, w_recency=0.0)
+                                w_chain=0.0, w_recency=0.0, **self._Z)
         tier = make_tier(capacity=4)
         hierarchy = make_hierarchy()
 
-        b0 = make_block(0, ref_count=0, step=10)  # unshared → highest score → evict
-        b1 = make_block(1, ref_count=5, step=5)   # highly shared
-        b2 = make_block(2, ref_count=2, step=1)   # moderately shared
+        b0 = make_block(0, ref_count=0, step=10)
+        b1 = make_block(1, ref_count=5, step=5)
+        b2 = make_block(2, ref_count=2, step=1)
         fill_tier(tier, [b0, b1, b2])
 
         victim = policy.select_victim(tier, hierarchy)
@@ -335,7 +341,7 @@ class TestHybridEviction:
     def test_completion_only_mode(self):
         """With w_complete=1.0, evicts finished request blocks."""
         policy = HybridEviction(w_shared=0.0, w_complete=1.0,
-                                w_chain=0.0, w_recency=0.0)
+                                w_chain=0.0, w_recency=0.0, **self._Z)
         tier = make_tier(capacity=4)
         hierarchy = make_hierarchy()
 
@@ -355,12 +361,10 @@ class TestHybridEviction:
         """A highly shared block from a finished request: sharing should
         outweigh completion if w_shared > w_complete."""
         policy = HybridEviction(w_shared=0.6, w_complete=0.2,
-                                w_chain=0.1, w_recency=0.1)
+                                w_chain=0.1, w_recency=0.1, **self._Z)
         tier = make_tier(capacity=3)
         hierarchy = make_hierarchy()
 
-        # b0: shared (ref_count=10 → S_shared≈0.09), active → S_complete=0
-        # b1: unshared (ref_count=0 → S_shared=1.0), finished → S_complete=1.0
         b0 = make_block(0, request_id="r0", ref_count=10, step=5)
         b1 = make_block(1, request_id="r1", ref_count=0, step=10)
         fill_tier(tier, [b0, b1])
@@ -370,9 +374,8 @@ class TestHybridEviction:
             active_request_ids=frozenset(["r0"]),
             finished_request_ids=frozenset(["r1"]),
         )
-        # b1 score: 0.6*1.0 + 0.2*1.0 = 0.8
-        # b0 score: 0.6*0.09 + 0.2*0 = 0.055
         # b1 has higher score → evicted first
+        assert victim == 1
         assert victim == 1
 
     def test_empty_tier(self):

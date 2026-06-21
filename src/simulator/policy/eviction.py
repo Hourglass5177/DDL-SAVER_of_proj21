@@ -260,48 +260,52 @@ class PrefixChainEviction(EvictionPolicy):
 
 
 class HybridEviction(EvictionPolicy):
-    """Multi-factor weighted scoring eviction.
+    """Multi-factor weighted scoring eviction (enhanced, 8 dimensions).
 
     **Motivation**: Real-world optimal eviction considers several signals
-    simultaneously — no single factor (recency, frequency, sharing,
-    completion, chain topology) dominates across all workloads.  Hybrid
-    combines them into a linear score and lets experiments determine the
-    best weights.
+    simultaneously — no single factor dominates across all workloads.
+    Hybrid combines them into a linear score and lets experiments
+    determine the best weights.
 
-    **Score formula** (lower score → evict first)::
+    **Score formula** (higher score → evict first)::
 
         score = w_shared   × S_shared(b)
               + w_complete × S_complete(b)
               + w_chain    × S_chain(b)
               + w_recency  × S_recency(b)
+              + w_frequency× S_frequency(b)
+              + w_cost     × S_cost(b)
+              + w_phase    × S_phase(b)
+              + w_size     × S_size(b)
 
     where each sub-score is in [0, 1]:
 
-    - **S_shared** = 1 / (1 + ref_count): 0 for heavily shared blocks
-      (keep), 1 for unshared blocks (evict).
-    - **S_complete** = 1 if block's request is finished else 0.
-    - **S_chain** = 1 / (1 + dependent_count): 0 for interior chain
-      nodes (keep), 1 for leaf nodes (evict).
-    - **S_recency** = normalized rank in [0, 1] within the tier: 0 for
-      most-recently-used, 1 for least-recently-used.
+    - **S_shared** = 1/(1+ref_count): preserve shared prefix blocks.
+    - **S_complete** = 1 if finished else 0: evict completed blocks.
+    - **S_chain** = 1/(1+dependent_count): preserve interior chain nodes.
+    - **S_recency** = normalised LRU rank [0,1]: 1=LRU evictable.
+    - **S_frequency** = 1/(1+access_count): preserve frequently accessed.
+    - **S_cost** = normalised migration_cost [0,1]: preserve expensive.
+    - **S_phase** = token_start/max_token_start: evict decode blocks.
+    - **S_size** = token_count/max_token_count: evict large blocks.
 
-    **Default weights**: w_shared=0.4, w_complete=0.3, w_chain=0.2,
-    w_recency=0.1.  These can be tuned per workload via constructor
-    parameters.
-
-    The policy uses only metadata available through vLLM's Connector
-    interface: ``ref_count``, request phase, ``chunk_hash`` /
-    ``parent_chunk_hash``, and access order.
+    **Default weights** (balanced 8-d, auto-normalised):
+    w_shared=0.25, w_complete=0.15, w_chain=0.15, w_recency=0.10,
+    w_frequency=0.10, w_cost=0.10, w_phase=0.05, w_size=0.10.
     """
 
     def __init__(
         self,
-        w_shared: float = 0.4,
-        w_complete: float = 0.3,
-        w_chain: float = 0.2,
-        w_recency: float = 0.1,
+        w_shared: float = 0.25,
+        w_complete: float = 0.15,
+        w_chain: float = 0.15,
+        w_recency: float = 0.10,
+        w_frequency: float = 0.10,
+        w_cost: float = 0.10,
+        w_phase: float = 0.05,
+        w_size: float = 0.10,
     ) -> None:
-        total = w_shared + w_complete + w_chain + w_recency
+        total = w_shared + w_complete + w_chain + w_recency + w_frequency + w_cost + w_phase + w_size
         if total <= 0:
             raise ValueError("HybridEviction weights must sum to > 0")
         # Normalize weights so they sum to 1.0 regardless of what the caller passes
@@ -309,6 +313,10 @@ class HybridEviction(EvictionPolicy):
         self.w_complete = w_complete / total
         self.w_chain = w_chain / total
         self.w_recency = w_recency / total
+        self.w_frequency = w_frequency / total
+        self.w_cost = w_cost / total
+        self.w_phase = w_phase / total
+        self.w_size = w_size / total
 
     def select_victim(
         self,
@@ -342,6 +350,18 @@ class HybridEviction(EvictionPolicy):
         else:
             recency_rank = {bid: 0.0 for bid in tier.blocks}
 
+        # Pre-compute normalisation factors for Phase dimensions
+        max_ts = max((b.token_start for b in tier.blocks.values()), default=1)
+        max_tc = max((b.token_count for b in tier.blocks.values()), default=1)
+        max_cost = 0.0
+        if self.w_cost > 0:
+            for bid in tier.blocks:
+                c = hierarchy.migration_cost_us(bid, 1, 0)  # CPU(1) → GPU(0)
+                if c > max_cost:
+                    max_cost = c
+            if max_cost <= 0:
+                max_cost = 1.0
+
         def _score(bid: int) -> float:
             block = tier.blocks[bid]
 
@@ -358,11 +378,30 @@ class HybridEviction(EvictionPolicy):
 
             s_recency = recency_rank.get(bid, 0.0) if self.w_recency > 0 else 0.0
 
+            s_frequency = 1.0 / (1.0 + block.access_count) if self.w_frequency > 0 else 0.0
+
+            s_cost = 0.0
+            if self.w_cost > 0:
+                c = hierarchy.migration_cost_us(bid, 1, 0)  # CPU(1) → GPU(0)
+                s_cost = 1.0 - (c / max_cost)  # high cost → low score (preserve)
+
+            s_phase = 0.0
+            if self.w_phase > 0:
+                s_phase = block.token_start / max(1, max_ts)  # high ts = decode → evict
+
+            s_size = 0.0
+            if self.w_size > 0:
+                s_size = 1.0 - (block.token_count / max(1, max_tc))  # large → low score (preserve)
+
             return (
                 self.w_shared * s_shared
                 + self.w_complete * s_complete
                 + self.w_chain * s_chain
                 + self.w_recency * s_recency
+                + self.w_frequency * s_frequency
+                + self.w_cost * s_cost
+                + self.w_phase * s_phase
+                + self.w_size * s_size
             )
 
         # Higher score → more evictable
@@ -1312,3 +1351,195 @@ class MQEviction(EvictionPolicy):
         # We don't track which queue a block is in, so scan all
         for q in self._queues:
             q.pop(block_id, None)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Phase 3 — Domain-Specific Enhancements
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class PhaseAwareEviction(EvictionPolicy):
+    """Lifecycle-aware eviction — distinguish prefill vs decode blocks.
+
+    Uses ``token_start`` as a proxy: prefill blocks occupy low token_start
+    positions and are shared across requests; decode blocks occupy high
+    token_start positions and are private.
+
+    **Priority order**:
+    1. Blocks from finished requests → evict first.
+    2. Blocks with high token_start (likely decode) → evict next.
+    3. Remaining blocks: LRU fallback.
+
+    This is a lightweight heuristic that requires no new metadata beyond
+    what is already available.
+    """
+
+    def select_victim(
+        self,
+        tier: "MemoryTier",
+        hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
+    ) -> Optional[int]:
+        if not tier.blocks:
+            return None
+
+        # Find the max token_start in the tier for normalisation
+        max_ts = max(b.token_start for b in tier.blocks.values())
+
+        def _score(bid: int) -> tuple:
+            block = tier.blocks[bid]
+            # Tier 1: finished request (0=evict, 1=keep)
+            done = 0 if (finished_request_ids and block.request_id in finished_request_ids) else 1
+            # Tier 2: high token_start (decode block → less valuable)
+            # Lower score = evict first
+            pos_ratio = block.token_start / max(1, max_ts)
+            # Combine: (done status, position ratio, LRU)
+            return (done, -pos_ratio, -block.last_access_step)
+
+        return min(tier.blocks.keys(), key=_score)
+
+
+class CostAwareEviction(EvictionPolicy):
+    """Eviction aware of migration and recomputation cost.
+
+    Uses ``hierarchy.migration_cost_us()`` to estimate the cost of
+    reloading a block into GPU.  Large blocks (higher token_count) and
+    blocks in distant tiers (higher migration cost) are preserved.
+
+    **Score**: cost_per_access = migration_cost / (access_count + 1).
+    Lower cost_per_access → evict first (cheapest to reload).
+    """
+
+    def select_victim(
+        self,
+        tier: "MemoryTier",
+        hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
+    ) -> Optional[int]:
+        if not tier.blocks:
+            return None
+
+        def _score(bid: int) -> float:
+            block = tier.blocks[bid]
+            # Cost to reload this block from CPU/NVMe back to GPU
+            reload_cost = hierarchy.migration_cost_us(bid, 1, 0)  # CPU(1) → GPU(0)
+            # Value = reload_cost / (access_count + 1)
+            # High cost, low access → should keep (expensive to reload, rarely used)
+            # Low cost, low access → evict first
+            return reload_cost / max(1, block.access_count)
+
+        return min(tier.blocks.keys(), key=_score)
+
+
+class FreqGuardEviction(EvictionPolicy):
+    """Cache pollution guard — filter out one-hit wonders.
+
+    Blocks with ``access_count < threshold`` are marked as
+    low-value and evicted first.  Blocks that survive the threshold
+    are evicted by LRU.
+
+    This is essentially a 2Q-style admission filter embedded in a
+    single scan.  It prevents "cache pollution" where a burst of
+    single-use blocks fills the tier and evicts genuinely hot data.
+
+    Parameters:
+        threshold: Minimum access_count to escape the guard (default 2).
+    """
+
+    def __init__(self, threshold: int = 2) -> None:
+        self.threshold = max(1, threshold)
+
+    def select_victim(
+        self,
+        tier: "MemoryTier",
+        hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
+    ) -> Optional[int]:
+        if not tier.blocks:
+            return None
+
+        # Priority 1: blocks below threshold
+        for bid in tier.blocks:
+            if tier.blocks[bid].access_count < self.threshold:
+                return bid
+
+        # Priority 2: LRU among surviving blocks
+        return tier.peek_lru()
+
+
+class PinnedAwareWrapper(EvictionPolicy):
+    """Decorator that adds pin-awareness to any base eviction policy.
+
+    Wraps a base policy and skips any victim whose ``is_pinned`` flag
+    is True.  This allows system prompt blocks and other critical data
+    to be permanently retained in GPU, regardless of the underlying
+    eviction strategy.
+
+    Usage::
+
+        pinned_lru = PinnedAwareWrapper(LRUEviction())
+        pinned_arc = PinnedAwareWrapper(ARCEviction())
+
+    CLI keys: ``pinned-lru``, ``pinned-arc``, etc.
+
+    If ALL blocks in the tier are pinned, returns None (no eviction
+    possible — this is a configuration error in the workload, not a
+    bug in the policy).
+    """
+
+    def __init__(self, inner: EvictionPolicy) -> None:
+        self._inner = inner
+
+    def select_victim(
+        self,
+        tier: "MemoryTier",
+        hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
+    ) -> Optional[int]:
+        if not tier.blocks:
+            return None
+
+        # Try the inner policy, but skip pinned blocks
+        tried: set[int] = set()
+        while len(tried) < len(tier.blocks):
+            victim = self._inner.select_victim(
+                tier, hierarchy, active_request_ids, finished_request_ids, current_step,
+            )
+            if victim is None:
+                return None
+            if victim in tried:
+                # Avoid infinite loop if inner returns same victim repeatedly
+                # Fall through to LRU-based search
+                break
+            block = tier.blocks.get(victim)
+            if block is not None and not block.is_pinned:
+                return victim
+            tried.add(victim)
+
+        # Fallback: scan LRU order for first unpinned block
+        for bid in tier.lru_order:
+            if bid not in tried:
+                block = tier.blocks.get(bid)
+                if block is not None and not block.is_pinned:
+                    return bid
+
+        return None  # all blocks are pinned
+
+    # ── delegate lifecycle hooks to inner policy ──
+
+    def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        self._inner.on_access(block_id, tier, current_step)
+
+    def on_insert(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        self._inner.on_insert(block_id, tier, current_step)
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        self._inner.on_evict(block_id, tier)
