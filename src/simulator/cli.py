@@ -325,8 +325,6 @@ Examples:
                         help="Tokens per user query")
     parser.add_argument("--response-tokens", type=int, default=None,
                         help="Tokens per assistant response")
-    parser.add_argument("--response-tokens-std", type=float, default=None,
-                        help="Relative standard deviation of response length (multi-turn-dialogue)")
     parser.add_argument("--arrival-interval", type=int, default=None,
                         help="Arrival interval in simulation steps (trace scenarios)")
     parser.add_argument("--inter-turn-gap", type=int, default=None,
