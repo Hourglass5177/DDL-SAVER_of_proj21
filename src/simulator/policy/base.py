@@ -400,3 +400,141 @@ class LoadingPolicy(ABC):
         dimension contributions, decision accuracy).
         """
         return {}
+
+
+class CompressionPolicy(ABC):
+    """Decide compression strategy when a block moves between tiers.
+
+    CompressionPolicy is consulted on two occasions:
+
+    1. **Store (compress)**: When a block is evicted from GPU to a lower
+       tier, or placed directly into CPU/NVMe.  It decides whether to
+       compress the block, and if so, what method and bit-width to use.
+
+    2. **Load (decompress)**: When a block is loaded from a lower tier
+       into GPU, the policy determines the decompression cost (which is
+       always incurred if the block was compressed on store).
+
+    The policy also tracks per-block metadata (access frequency,
+    recency) to support heat-graded compression decisions (Direction B).
+    """
+
+    @abstractmethod
+    def should_compress(
+        self,
+        block: "KVBlock",
+        target_tier: int,
+        current_step: int,
+    ) -> bool:
+        """Decide whether to compress *block* when storing to *target_tier*.
+
+        Args:
+            block: The block being stored.
+            target_tier: Destination tier (1=CPU, 2=NVMe; never 0=GPU).
+            current_step: Current simulation step.
+
+        Returns:
+            True to compress the block before storing.
+        """
+        ...
+
+    @abstractmethod
+    def compression_config(
+        self,
+        block: "KVBlock",
+        target_tier: int,
+        current_step: int,
+    ) -> "tuple[str, int]":
+        """Return (method, bits) for compressing *block*.
+
+        Args:
+            block: The block being stored.
+            target_tier: Destination tier (1=CPU, 2=NVMe; never 0=GPU).
+            current_step: Current simulation step.
+
+        Returns:
+            (method_name, bit_width) — e.g. ("per_tensor", 8).
+        """
+        ...
+
+    def compress_latency_us(
+        self,
+        block: "KVBlock",
+        method: str,
+        bits: int,
+    ) -> float:
+        """Estimated compression latency for *block*.
+
+        Override to customize the latency model.
+        """
+        from src.simulator.policy.compression import compression_latency_model, CompressionConfig, QuantMethod
+        try:
+            cfg = CompressionConfig(method=QuantMethod(method), bits=bits)
+        except ValueError:
+            return 0.0
+        from src.simulator.model.config import ModelConfig
+        # Estimate number of elements from block size and typical model dims
+        # We need a model config — use a default estimate
+        num_elements = block.token_count * 2  # rough: tokens × 2 (K+V)
+        # Better: use the block's actual byte size / dtype_bytes
+        dtype_bytes = {"fp16": 2, "fp32": 4, "int8": 1}.get("fp16", 2)
+        num_elements = block.original_size_bytes_cache // dtype_bytes if block.original_size_bytes_cache else block.token_count * 28 * 128 * 2
+        return compression_latency_model(num_elements, cfg, is_compress=True)
+
+    def decompress_latency_us(
+        self,
+        block: "KVBlock",
+        method: str,
+        bits: int,
+    ) -> float:
+        """Estimated decompression latency for *block*.
+
+        Override to customize the latency model.
+        """
+        from src.simulator.policy.compression import compression_latency_model, CompressionConfig, QuantMethod
+        try:
+            cfg = CompressionConfig(method=QuantMethod(method), bits=bits)
+        except ValueError:
+            return 0.0
+        dtype_bytes = {"fp16": 2, "fp32": 4, "int8": 1}.get("fp16", 2)
+        num_elements = block.original_size_bytes_cache // dtype_bytes if block.original_size_bytes_cache else block.token_count * 28 * 128 * 2
+        return compression_latency_model(num_elements, cfg, is_compress=False)
+
+    # ── lifecycle hooks ──────────────────────────────────────────────
+
+    def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """Called when *block_id* is accessed in *tier*.
+
+        Override to track per-block heat (access frequency/recency)
+        for heat-graded compression decisions.
+        """
+        pass
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        """Called when *block_id* is evicted from *tier*.
+
+        Override to update heat tracking.
+        """
+        pass
+
+    def on_compress(self, block_id: int, method: str, bits: int,
+                    target_tier: int) -> None:
+        """Called after *block_id* is compressed for *target_tier*.
+
+        Override to track compression statistics.
+        """
+        pass
+
+    def on_decompress(self, block_id: int, method: str, bits: int) -> None:
+        """Called after *block_id* is decompressed on load.
+
+        Override to track decompression statistics.
+        """
+        pass
+
+    # ── analysis interface ───────────────────────────────────────────
+
+    def get_stats(self) -> dict:
+        """Return policy-specific statistics for ablation analysis."""
+        return {}
+
