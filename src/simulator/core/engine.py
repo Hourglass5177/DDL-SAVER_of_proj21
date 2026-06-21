@@ -96,6 +96,10 @@ class SimulationEngine:
         # Metrics
         self.metrics = MetricsCollector()
 
+        # Per-step recompute penalty: recompute consumes GPU compute cycles
+        # that compete with decode.  This makes load-vs-recompute a real tradeoff.
+        self._step_recompute_penalty_us: float = 0.0
+
         # Bind model to hierarchy for byte calculations
         hierarchy.set_model(model_cfg)
 
@@ -299,6 +303,11 @@ class SimulationEngine:
         rate = evicted_this_call / gpu_cap
         alpha = 0.3
         self._eviction_pressure_ema = alpha * rate + (1 - alpha) * self._eviction_pressure_ema
+
+        # Distribute recompute penalty: GPU time spent on recompute
+        # adds to total access latency without increasing access count
+        if self._step_recompute_penalty_us > 0:
+            self.metrics.record_recompute_penalty(self._step_recompute_penalty_us)
 
     # ---- internal: event emission ----
 
@@ -533,6 +542,9 @@ class SimulationEngine:
         recompute_us = self.model_cfg.recompute_cost_us(block.token_count)
         size_bytes = block.size_bytes(self.model_cfg)
 
+        # Recompute consumes GPU compute cycles — accumulate per-step penalty
+        self._step_recompute_penalty_us += recompute_us
+
         # Place into GPU (may cascade-evict another block)
         lost = self.hierarchy.place(block, GPU)
         self.metrics.record_recompute(
@@ -717,6 +729,7 @@ class SimulationEngine:
 
     def _start_step_metrics(self) -> None:
         """Begin metrics collection for the current step."""
+        self._step_recompute_penalty_us = 0.0  # reset per-step penalty
         gpu = self.hierarchy.tiers[GPU]
         cpu = self.hierarchy.tiers[CPU]
         nvme = self.hierarchy.tiers[NVME]

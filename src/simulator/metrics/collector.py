@@ -127,6 +127,12 @@ class MetricsCollector:
 
     # ---- access recording ----
 
+    def record_recompute_penalty(self, penalty_us: float) -> None:
+        """Add recompute GPU time penalty to total latency."""
+        self.total_latency_us += penalty_us
+        if self._current_step:
+            self._current_step.latency_us += penalty_us
+
     def record_hit(self, tier_name: str, latency_us: float = 0.0) -> None:
         """Record a cache hit in the given tier."""
         self.hits.setdefault(tier_name, 0)
