@@ -195,6 +195,148 @@ class Proj21PrefixChainPolicy(BaseCachePolicy):
         return [k for _, k in scored[:num_candidates]]
 
 
+class Proj21SIEVEPolicy(BaseCachePolicy):
+    """SIEVE — simpler than LRU, stronger in practice (Yang et al., NSDI 2023).
+
+    Maintains a hand pointer and visited flags.  Unvisited blocks are
+    immediate eviction candidates.  Frequently-accessed blocks survive
+    because they keep getting re-visited.
+    """
+
+    def __init__(self):
+        self._hand_idx: int = 0
+        self._visited: dict[Any, bool] = {}
+
+    def init_mutable_mapping(self):
+        return OrderedDict()
+
+    def update_on_hit(self, key, cache_dict):
+        cache_dict.move_to_end(key)
+        h = self._kh(key)
+        self._visited[h] = True
+
+    def update_on_put(self, key):
+        h = self._kh(key)
+        self._visited.setdefault(h, False)
+
+    def update_on_force_evict(self, key):
+        h = self._kh(key)
+        self._visited.pop(h, None)
+
+    @staticmethod
+    def _kh(key) -> Any:
+        return key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+
+    def get_evict_candidates(self, cache_dict, num_candidates=1):
+        keys = list(cache_dict.keys())
+        if not keys:
+            return []
+        n = len(keys)
+        candidates = []
+        start = self._hand_idx % n
+        for i in range(n):
+            idx = (start + i) % n
+            k = keys[idx]
+            h = self._kh(k)
+            if not self._visited.get(h, False):
+                candidates.append(k)
+                self._hand_idx = (idx + 1) % n
+                if len(candidates) >= num_candidates:
+                    break
+            else:
+                self._visited[h] = False  # second chance used up
+        # If all visited, evict the first
+        if not candidates:
+            candidates = keys[:num_candidates]
+            self._hand_idx = (start + num_candidates) % n
+        return candidates
+
+
+class Proj21CostAwarePolicy(BaseCachePolicy):
+    """Cost-aware eviction — prefer evicting cheap-to-reload blocks.
+
+    Large blocks (high token_count) are expensive to recompute → preserved.
+    Small blocks → evicted first.
+    """
+
+    def init_mutable_mapping(self):
+        return OrderedDict()
+
+    def update_on_hit(self, key, cache_dict):
+        cache_dict.move_to_end(key)
+
+    def update_on_put(self, key):
+        pass
+
+    def update_on_force_evict(self, key):
+        pass
+
+    @staticmethod
+    def _token_count(key) -> int:
+        if isinstance(key, CacheEngineKey):
+            tc = _parse_tag(key, "token_count")
+            return int(tc) if tc else 16
+        return 16
+
+    def get_evict_candidates(self, cache_dict, num_candidates=1):
+        scored = [(self._token_count(k), k) for k in cache_dict]
+        scored.sort(key=lambda x: x[0])
+        return [k for _, k in scored[:num_candidates]]
+
+
+class Proj21HyperbolicPolicy(BaseCachePolicy):
+    """Hyperbolic Caching — evict by access_count / time_in_cache.
+
+    Uses random sampling (64 candidates) for O(sample_size) eviction.
+    Lower priority → evict first.
+    """
+
+    def __init__(self, sample_size: int = 64):
+        self.sample_size = max(1, sample_size)
+        self._access_count: dict[Any, int] = {}
+        self._insert_time: dict[Any, float] = {}
+
+    def init_mutable_mapping(self):
+        return OrderedDict()
+
+    def update_on_hit(self, key, cache_dict):
+        cache_dict.move_to_end(key)
+        h = self._kh(key)
+        self._access_count[h] = self._access_count.get(h, 0) + 1
+
+    def update_on_put(self, key):
+        h = self._kh(key)
+        self._access_count.setdefault(h, 0)
+        self._insert_time.setdefault(h, time.time())
+
+    def update_on_force_evict(self, key):
+        h = self._kh(key)
+        self._access_count.pop(h, None)
+        self._insert_time.pop(h, None)
+
+    @staticmethod
+    def _kh(key) -> Any:
+        return key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+
+    def get_evict_candidates(self, cache_dict, num_candidates=1):
+        import random
+        keys = list(cache_dict.keys())
+        n = len(keys)
+        if n <= self.sample_size:
+            sample = keys
+        else:
+            sample = random.sample(keys, self.sample_size)
+        now = time.time()
+        scored = []
+        for k in sample:
+            h = self._kh(k)
+            age = max(1.0, now - self._insert_time.get(h, now) + 1.0)
+            priority = self._access_count.get(h, 0) / age
+            scored.append((priority, k))
+        scored.sort(key=lambda x: x[0])
+        return [k for _, k in scored[:num_candidates]]
+
+
 class Proj21HybridEvictionPolicy(BaseCachePolicy):
     """Multi-factor weighted scoring — 8 dimensions.
 
@@ -348,6 +490,134 @@ class Proj21AdaptiveHybridPolicy(Proj21HybridEvictionPolicy):
             self._loss_acc[d] = 0.0
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# Loading policy layer — load-vs-recompute decisions
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class Proj21LoadingPolicy:
+    """Stateless loading decision maker.
+
+    Called by the connector in ``get_num_new_matched_tokens()``.
+    Returns ``True`` to accept LMCache hit, ``False`` to reject
+    (force recompute).
+    """
+
+    def should_load(self, hit_tokens: int, total_tokens: int,
+                    load_cost_us: float = 0.0,
+                    recompute_cost_us: float = 0.0,
+                    is_finished: bool = False,
+                    is_decode_phase: bool = False) -> bool:
+        raise NotImplementedError
+
+
+class AlwaysLoadPolicy(Proj21LoadingPolicy):
+    """Always accept LMCache cache hits."""
+
+    def should_load(self, hit_tokens, total_tokens, **kwargs):
+        return True
+
+
+class ThresholdLoadPolicy(Proj21LoadingPolicy):
+    """Reject cache hits below a minimum token threshold."""
+
+    def __init__(self, min_tokens: int = 256):
+        self.min_tokens = min_tokens
+
+    def should_load(self, hit_tokens, total_tokens, **kwargs):
+        return hit_tokens >= self.min_tokens
+
+
+class CompletionAwareLoadPolicy(Proj21LoadingPolicy):
+    """Reject cache hits for blocks from finished requests."""
+
+    def should_load(self, hit_tokens, total_tokens, **kwargs):
+        if kwargs.get("is_finished"):
+            return False
+        return True
+
+
+class CostAwareLoadPolicy(Proj21LoadingPolicy):
+    """Reject cache hit when recompute is cheaper than loading."""
+
+    def __init__(self, safety_margin: float = 1.2):
+        self.safety_margin = safety_margin
+
+    def should_load(self, hit_tokens, total_tokens, **kwargs):
+        load_cost = kwargs.get("load_cost_us", 0.0)
+        recompute_cost = kwargs.get("recompute_cost_us", 0.0)
+        if load_cost <= 0 or recompute_cost <= 0:
+            return True  # no cost info → default to load
+        return load_cost <= recompute_cost * self.safety_margin
+
+
+class AdaptiveLoadPolicy(Proj21LoadingPolicy):
+    """Online adaptive threshold — EG weight update for load-vs-recompute.
+
+    Tracks decisions and adjusts the safety margin based on feedback.
+    """
+
+    def __init__(self, learning_rate: float = 0.1):
+        self.eta = learning_rate
+        self.safety_margin: float = 1.2
+        self._load_regret: float = 0.0
+        self._recompute_regret: float = 0.0
+        self._decision_log: dict[str, dict] = {}
+        self._update_count: int = 0
+
+    def should_load(self, hit_tokens, total_tokens, **kwargs):
+        load_cost = kwargs.get("load_cost_us", 0.0)
+        recompute_cost = kwargs.get("recompute_cost_us", 0.0)
+        if load_cost <= 0 or recompute_cost <= 0:
+            return True
+        return load_cost <= recompute_cost * self.safety_margin
+
+    def on_load_result(self, request_id: str, latency_us: float,
+                       was_worth_it: bool):
+        """Feedback: was loading the right decision?"""
+        self._decision_log[request_id] = {
+            "decision": "load", "latency": latency_us,
+            "worth_it": was_worth_it,
+        }
+        if not was_worth_it:
+            self._load_regret += 1.0
+        self._maybe_update()
+
+    def on_recompute_result(self, request_id: str, latency_us: float,
+                            would_have_loaded: bool):
+        """Feedback: was recomputing the right decision?"""
+        self._decision_log[request_id] = {
+            "decision": "recompute", "latency": latency_us,
+            "would_load": would_have_loaded,
+        }
+        if would_have_loaded:
+            self._recompute_regret += 0.5
+        self._maybe_update()
+
+    def _maybe_update(self):
+        self._update_count += 1
+        if self._update_count >= 20:
+            # EG update: adjust safety_margin based on regret ratio
+            load_w = math.exp(-self.eta * self._load_regret)
+            recompute_w = math.exp(-self.eta * self._recompute_regret)
+            total = load_w + recompute_w
+            if total > 0:
+                self.safety_margin = load_w / max(recompute_w, 1e-6)
+                self.safety_margin = max(0.5, min(self.safety_margin, 5.0))
+            self._load_regret = 0.0
+            self._recompute_regret = 0.0
+            self._update_count = 0
+
+
+LOAD_POLICIES: dict[str, type[Proj21LoadingPolicy]] = {
+    "always-load": AlwaysLoadPolicy,
+    "threshold-load": ThresholdLoadPolicy,
+    "completion-aware-load": CompletionAwareLoadPolicy,
+    "cost-aware-load": CostAwareLoadPolicy,
+    "adaptive-load": AdaptiveLoadPolicy,
+}
+
+
 # ── policy registry ──────────────────────────────────────────────────
 
 PROJ21_POLICIES: dict[str, type[BaseCachePolicy]] = {
@@ -356,6 +626,9 @@ PROJ21_POLICIES: dict[str, type[BaseCachePolicy]] = {
     "proj21-shared-aware": Proj21SharedAwarePolicy,
     "proj21-phase-aware": Proj21PhaseAwarePolicy,
     "proj21-prefix-chain": Proj21PrefixChainPolicy,
+    "proj21-sieve": Proj21SIEVEPolicy,
+    "proj21-cost-aware": Proj21CostAwarePolicy,
+    "proj21-hyperbolic": Proj21HyperbolicPolicy,
     "proj21-hybrid": Proj21HybridEvictionPolicy,
     "proj21-adaptive-hybrid": Proj21AdaptiveHybridPolicy,
 }

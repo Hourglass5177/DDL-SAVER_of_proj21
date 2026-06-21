@@ -38,7 +38,12 @@ from vllm.logger import init_logger
 from lmcache.integration.vllm.lmcache_connector_v1 import LMCacheConnectorV1Dynamic
 
 # Register proj21 custom policies into LMCache's POLICY_MAPPING
-from src.runtime.proj21_policy import register_proj21_policies
+from src.runtime.proj21_policy import (
+    register_proj21_policies,
+    LOAD_POLICIES,
+    Proj21LoadingPolicy,
+    AlwaysLoadPolicy,
+)
 register_proj21_policies()
 
 if TYPE_CHECKING:
@@ -112,12 +117,15 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         self._proj21_force_skip_save = bool(
             extra.get("proj21.force_skip_save", False)
         )
-        self._proj21_load_policy = str(
+        self._proj21_load_policy_name = str(
             extra.get("proj21.load_policy", "always-load")
         )
         self._proj21_save_policy = str(
             extra.get("proj21.save_policy", "always-save")
         )
+        # Instantiate loading policy
+        load_cls = LOAD_POLICIES.get(self._proj21_load_policy_name, AlwaysLoadPolicy)
+        self._proj21_loading: Proj21LoadingPolicy = load_cls()
 
         # Set LMCache cache policy from proj21 config
         eviction_policy = str(extra.get("proj21.eviction_policy", "lru"))
@@ -138,7 +146,7 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
             "min_retrieve=%d skip_save_decode=%s force_skip_save=%s",
             role_str,
             os.environ.get("LMCACHE_CACHE_POLICY", "lru"),
-            self._proj21_load_policy,
+            self._proj21_load_policy_name,
             self._proj21_save_policy,
             self._proj21_min_retrieve,
             self._proj21_skip_save_decode,
@@ -154,13 +162,7 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         request: "Request",
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
-        """Prefix lookup with proj21 *min_retrieve_tokens* guard.
-
-        1. Call LMCache's lookup (via super).
-        2. If hit tokens are below ``proj21.min_retrieve_tokens``, return 0
-           so vLLM recomputes from scratch.  LMCache's internal LoadSpec is
-           preserved — already-cached chunks will not be re-stored.
-        """
+        """Prefix lookup with proj21 loading policy decision."""
         external, is_async = super().get_num_new_matched_tokens(
             request, num_computed_tokens
         )
@@ -168,13 +170,19 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         if external is None or external <= 0:
             return external, is_async
 
-        if self._proj21_min_retrieve > 0 and external < self._proj21_min_retrieve:
+        # Consult loading policy
+        total_tokens = getattr(request, 'prompt_len', 0) if hasattr(request, 'prompt_len') else 0
+        should_load = self._proj21_loading.should_load(
+            hit_tokens=external,
+            total_tokens=total_tokens,
+            is_finished=False,
+            is_decode_phase=(num_computed_tokens >= total_tokens),
+        )
+
+        if not should_load:
             logger.info(
-                "proj21: req=%s LMCache hit=%d below proj21 min_retrieve=%d "
-                "→ forcing re-compute (load-spec preserved for skip-save).",
-                request.request_id,
-                external,
-                self._proj21_min_retrieve,
+                "proj21: req=%s LMCache hit=%d rejected by %s → recompute",
+                request.request_id, external, self._proj21_load_policy_name,
             )
             return 0, is_async
 
