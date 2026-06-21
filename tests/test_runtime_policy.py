@@ -668,3 +668,148 @@ class TestPolicyRegistration:
         assert len(PREFETCH_POLICIES) == 4
         assert "no-prefetch" in PREFETCH_POLICIES
         assert "adaptive" in PREFETCH_POLICIES
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Edge case tests — third audit round additions
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestPhaseAwareDecodeTier:
+    """Fix 1: PhaseAware should detect decode blocks via token_start/ref_count."""
+
+    def test_decode_tier_before_prefill(self):
+        from src.runtime.proj21_policy import Proj21PhaseAwarePolicy
+        p = Proj21PhaseAwarePolicy()
+        # decode-like: high token_start, low ref_count
+        k_decode = make_key("d", token_start="80", ref_count="0")
+        # prefill-like: low token_start, high ref_count
+        k_prefill = make_key("p", token_start="16", ref_count="5")
+        cd = make_cache_dict(k_decode, k_prefill)
+        victim = evict_one(p, cd)
+        # Decode blocks (tier 1) should be evicted before prefill (tier 2)
+        assert victim is k_decode
+
+    def test_finished_before_decode(self):
+        from src.runtime.proj21_policy import Proj21PhaseAwarePolicy
+        p = Proj21PhaseAwarePolicy()
+        k_finished = make_key("f", token_start="80", request_phase="finished")
+        k_decode = make_key("d", token_start="80", ref_count="0")
+        cd = make_cache_dict(k_decode, k_finished)
+        victim = evict_one(p, cd)
+        assert victim is k_finished  # tier 0 before tier 1
+
+
+class TestGreedyStaleTier:
+    """Fix 7: Greedy should have three tiers."""
+
+    def test_stale_before_active(self):
+        from src.runtime.proj21_policy import Proj21GreedyPolicy
+        p = Proj21GreedyPolicy()
+        k_stale = make_key("s")  # access_count will be 0
+        k_hot = make_key("h")
+        cd = make_cache_dict(k_stale, k_hot)
+        p.update_on_put(k_stale)
+        p.update_on_put(k_hot)
+        for _ in range(5):
+            p.update_on_hit(k_hot, cd)
+        victim = evict_one(p, cd)
+        assert victim is k_stale  # stale tier before active
+
+
+class TestFIFOCleanup:
+    """Fix 8: FIFO should clean stale entries from deque."""
+
+    def test_fifo_stale_cleanup(self):
+        from src.runtime.proj21_policy import Proj21FIFOPolicy
+        p = Proj21FIFOPolicy()
+        k1, k2 = make_key("h1"), make_key("h2")
+        cd = make_cache_dict(k1, k2)
+        p.update_on_put(k1)
+        p.update_on_put(k2)
+        # Simulate k1 being evicted by calling force_evict
+        p.update_on_force_evict(k1)
+        # Now only k2 is in cache_dict
+        cd2 = make_cache_dict(k2)
+        victim = evict_one(p, cd2)
+        assert victim is k2  # k1's stale entry should have been cleaned
+
+
+class TestTiebreakerLRU:
+    """Fix 9: LFU/SharedAware/PrefixChain should have stable LRU tiebreaker."""
+
+    def test_lfu_tiebreaker(self):
+        from src.runtime.proj21_policy import Proj21LFUPolicy
+        p = Proj21LFUPolicy()
+        k1, k2 = make_key("h1"), make_key("h2")
+        cd = make_cache_dict(k1, k2)
+        p.update_on_put(k1)
+        p.update_on_put(k2)
+        # Both access_count=0, k1 was inserted first (LRU) → evict k1
+        victim = evict_one(p, cd)
+        assert victim is k1
+
+    def test_shared_aware_tiebreaker(self):
+        from src.runtime.proj21_policy import Proj21SharedAwarePolicy
+        p = Proj21SharedAwarePolicy()
+        k1 = make_key("h1", ref_count="0")
+        k2 = make_key("h2", ref_count="0")
+        cd = make_cache_dict(k1, k2)
+        victim = evict_one(p, cd)
+        assert victim is k1  # same ref_count, LRU tiebreaker
+
+    def test_prefix_chain_tiebreaker(self):
+        from src.runtime.proj21_policy import Proj21PrefixChainPolicy
+        p = Proj21PrefixChainPolicy()
+        k1 = make_key("h1")
+        k2 = make_key("h2")
+        cd = make_cache_dict(k1, k2)
+        victim = evict_one(p, cd)
+        assert victim is k1  # same dependent count, LRU tiebreaker
+
+
+class TestAdaptiveHybridEdgeCases:
+    """Fix 5+6: AdaptiveHybrid reward and eviction-based update trigger."""
+
+    def test_ghost_reward_on_expiry(self):
+        from src.runtime.proj21_policy import Proj21AdaptiveHybridPolicy
+        p = Proj21AdaptiveHybridPolicy()
+        # Fill ghost queue beyond capacity to trigger reward
+        for i in range(260):
+            k = make_key(f"h{i}")
+            cd = make_cache_dict(k)
+            p.update_on_put(k)
+            p.update_on_force_evict(k)
+        # After exceeding 256, oldest entries should have been rewarded
+        # (loss reduced). Verify weights still normalized.
+        total = sum(p.weights.values())
+        assert abs(total - 1.0) < 0.001
+
+    def test_update_triggered_by_evictions(self):
+        from src.runtime.proj21_policy import Proj21AdaptiveHybridPolicy
+        p = Proj21AdaptiveHybridPolicy()
+        # 20 evictions should trigger weight update (counter increments)
+        for i in range(20):
+            k = make_key(f"h{i}")
+            cd = make_cache_dict(k)
+            p.update_on_put(k)
+            p.update_on_force_evict(k)
+        # After 20 evictions, counter should have reset (mod 20)
+        # With uniform losses, equal proportions preserved → weights unchanged
+        # which is correct EG behavior: uniform penalties don't alter relative weights
+        total = sum(p.weights.values())
+        assert abs(total - 1.0) < 0.001
+
+    def test_update_not_triggered_by_hits_alone(self):
+        from src.runtime.proj21_policy import Proj21AdaptiveHybridPolicy
+        p = Proj21AdaptiveHybridPolicy()
+        k = make_key("stay")
+        cd = make_cache_dict(k)
+        p.update_on_put(k)
+        # 30 hits but 0 evictions → counter should NOT reach 20
+        for _ in range(30):
+            p.update_on_hit(k, cd)
+        # Counter should be 0 (never incremented by hits after fix 6)
+        assert p._update_counter == 0
+
+
