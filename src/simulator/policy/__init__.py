@@ -1,11 +1,12 @@
 """KV Cache management policies — pluggable strategies for placement, eviction,
-migration, and prefetch."""
+migration, prefetch, and loading."""
 
 from src.simulator.policy.base import (
     PlacementPolicy,
     EvictionPolicy,
     MigrationPolicy,
     PrefetchPolicy,
+    LoadingPolicy,
 )
 from src.simulator.policy.eviction import (
     LRUEviction,
@@ -24,6 +25,11 @@ from src.simulator.policy.prefetch import (
     SequentialPrefetch,
     NextTokenPrefetch,
 )
+from src.simulator.policy.loading import (
+    FixedChunkLoading,
+    AdaptiveChunkLoading,
+    LoadOrRecompute,
+)
 
 __all__ = [
     # interfaces
@@ -31,6 +37,7 @@ __all__ = [
     "EvictionPolicy",
     "MigrationPolicy",
     "PrefetchPolicy",
+    "LoadingPolicy",
     # eviction
     "LRUEviction",
     "LFUEviction",
@@ -46,4 +53,8 @@ __all__ = [
     "NoPrefetch",
     "SequentialPrefetch",
     "NextTokenPrefetch",
+    # loading
+    "FixedChunkLoading",
+    "AdaptiveChunkLoading",
+    "LoadOrRecompute",
 ]
