@@ -22,6 +22,10 @@ from src.simulator.policy.eviction import (
     HyperbolicEviction,
     GDSFEviction,
     LRU2Eviction,
+    SLRUEviction,
+    CacheLib2QEviction,
+    ARCEviction,
+    MQEviction,
 )
 from src.simulator.policy.placement import AlwaysGPUPlacement
 from src.simulator.policy.migration import (
@@ -61,6 +65,10 @@ __all__ = [
     "HyperbolicEviction",
     "GDSFEviction",
     "LRU2Eviction",
+    "SLRUEviction",
+    "CacheLib2QEviction",
+    "ARCEviction",
+    "MQEviction",
     # placement
     "AlwaysGPUPlacement",
     # migration
