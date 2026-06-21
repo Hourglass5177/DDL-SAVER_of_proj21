@@ -84,11 +84,33 @@ from src.simulator.policy.eviction import (
 )
 from src.simulator.policy.placement import AlwaysGPUPlacement
 from src.simulator.policy.migration import PromoteOnAccess
-from src.simulator.policy.prefetch import NoPrefetch
+from src.simulator.policy.prefetch import (
+    NoPrefetch,
+    SequentialPrefetch,
+    NextTokenPrefetch,
+    PriorityAwarePrefetch,
+    PredictivePrefetch,
+    HistoryPatternPrefetch,
+    BudgetAwarePrefetch,
+    EvictionCoordinatedPrefetch,
+    CompletionAwarePrefetch,
+    LookaheadPrefetch,
+    HybridPrefetch,
+    AdaptivePrefetch,
+)
 from src.simulator.policy.loading import (
     FixedChunkLoading,
     AdaptiveChunkLoading,
     LoadOrRecompute,
+    EvictionAwareLoading,
+    PriorityChunkLoading,
+    PrefetchCoordinatedLoading,
+    BandwidthAdaptiveLoading,
+    TierAwareLoading,
+    CompletionAwareLoading,
+    CostBenefitLoading,
+    HybridLoading,
+    AdaptiveLoadOrRecompute,
 )
 
 # ── Policy registries (extend when new strategies are added) ──────────
@@ -118,6 +140,30 @@ LOADING_POLICIES: Dict[str, type] = {
     "fixed-chunk": FixedChunkLoading,
     "adaptive-chunk": AdaptiveChunkLoading,
     "load-or-recompute": LoadOrRecompute,
+    "eviction-aware": EvictionAwareLoading,
+    "priority-chunk": PriorityChunkLoading,
+    "prefetch-coordinated": PrefetchCoordinatedLoading,
+    "bandwidth-adaptive": BandwidthAdaptiveLoading,
+    "tier-aware": TierAwareLoading,
+    "completion-aware": CompletionAwareLoading,
+    "cost-benefit": CostBenefitLoading,
+    "hybrid": HybridLoading,
+    "adaptive-load-or-recompute": AdaptiveLoadOrRecompute,
+}
+
+PREFETCH_POLICIES: Dict[str, type] = {
+    "none": NoPrefetch,
+    "sequential": SequentialPrefetch,
+    "next-token": NextTokenPrefetch,
+    "priority-aware": PriorityAwarePrefetch,
+    "predictive": PredictivePrefetch,
+    "history-pattern": HistoryPatternPrefetch,
+    "budget-aware": BudgetAwarePrefetch,
+    "eviction-coordinated": EvictionCoordinatedPrefetch,
+    "completion-aware": CompletionAwarePrefetch,
+    "lookahead": LookaheadPrefetch,
+    "hybrid": HybridPrefetch,
+    "adaptive": AdaptivePrefetch,
 }
 
 # Trace scenarios (subset for ablation; add more as needed)
@@ -156,6 +202,9 @@ ABLATION_GROUPS: Dict[str, List[tuple]] = {
         ("lru", "fixed-chunk"),
         ("lru", "adaptive-chunk"),
         ("lru", "load-or-recompute"),
+    ],
+    "prefetch-only": [
+        ("lru", "fixed-chunk"),
     ],
     "combined": [
         ("lru", "fixed-chunk"),
@@ -252,6 +301,7 @@ def run_experiment(
     trace_type: str,
     eviction_key: str,
     loading_key: str,
+    prefetch_key: str = "none",
     model_name: str = "qwen2.5-1.5b",
     gpu_blocks: int = 128,
     cpu_blocks: int = 512,
@@ -295,7 +345,7 @@ def run_experiment(
         placement = AlwaysGPUPlacement()
         eviction = EVICTION_POLICIES[eviction_key]()
         migration = PromoteOnAccess()
-        prefetch = NoPrefetch()
+        prefetch = PREFETCH_POLICIES[prefetch_key]()
         loading = LOADING_POLICIES[loading_key]()
 
         # Generate trace workload

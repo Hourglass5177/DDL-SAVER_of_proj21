@@ -114,6 +114,27 @@ class EvictionPolicy(ABC):
         """
         ...
 
+    # ── cross-policy coordination API ───────────────────────────────
+
+    def get_eviction_pressure(self) -> float:
+        """Return current eviction pressure in [0, 1].
+
+        Higher values indicate the GPU tier is under heavy eviction
+        pressure.  Used by loading and prefetch policies to coordinate
+        their aggressiveness with eviction activity.
+
+        Default: 0.0 (no pressure signal — basic policies don't track).
+        """
+        return 0.0
+
+    def get_stats(self) -> dict:
+        """Return policy-specific statistics for ablation analysis.
+
+        Override to expose internal metrics (e.g. hit/miss rates,
+        dimension contributions, weight history).
+        """
+        return {}
+
 
 class MigrationPolicy(ABC):
     """Decide when and where to migrate blocks between tiers.
@@ -150,6 +171,14 @@ class PrefetchPolicy(ABC):
 
     Called at the start of each simulation step, before processing
     accesses.  Returns a list of block_ids to load into GPU.
+
+    **Lifecycle hooks** (mirror EvictionPolicy/LoadingPolicy pattern):
+
+    - ``on_prefetch_issued``: called after prefetch candidates are scheduled.
+    - ``on_prefetch_hit``: called when a previously-prefetched block is accessed.
+    - ``on_prefetch_waste``: called when a prefetched block is evicted before use.
+    - ``on_access``: called on every block access (for pattern learning).
+    - ``on_evict``: called when a block is evicted from GPU.
     """
 
     @abstractmethod
@@ -159,9 +188,78 @@ class PrefetchPolicy(ABC):
         active_requests: List["Request"],
         current_step: int,
         gpu_free: int,
+        finished_request_ids: "frozenset[str] | None" = None,
+        eviction_pressure: float = 0.0,
+        loading_pressure: float = 0.0,
     ) -> List[int]:
-        """Return block_ids to prefetch, up to *gpu_free* slots."""
+        """Return block_ids to prefetch, up to *gpu_free* slots.
+
+        Args:
+            hierarchy: The full memory hierarchy.
+            active_requests: Currently active (Decode-phase) requests.
+            current_step: Current simulation step.
+            gpu_free: Available GPU slots for prefetch.
+            finished_request_ids: IDs of completed requests (skip their blocks).
+            eviction_pressure: Current eviction rate EMA (0.0 = no pressure).
+            loading_pressure: Current loading activity EMA (0.0 = no contention).
+        """
         ...
+
+    # ── lifecycle hooks ──────────────────────────────────────────────
+
+    def on_prefetch_issued(self, block_ids: List[int], current_step: int) -> None:
+        """Called after *block_ids* are scheduled for prefetch this step.
+
+        Override to track prefetch volume or update internal state.
+        """
+        pass
+
+    def on_prefetch_hit(self, block_id: int, current_step: int) -> None:
+        """Called when a previously-prefetched *block_id* is accessed.
+
+        Override to track accuracy or update prediction model.
+        """
+        pass
+
+    def on_prefetch_waste(self, block_id: int, current_step: int) -> None:
+        """Called when a prefetched block is evicted from GPU before use.
+
+        Override to track waste rate or adjust aggressiveness.
+        """
+        pass
+
+    def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """Called when *block_id* is accessed in *tier*.
+
+        Override to learn access patterns for prediction.
+        """
+        pass
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        """Called when *block_id* is evicted from *tier*.
+
+        Override to track eviction of prefetched blocks.
+        """
+        pass
+
+    # ── cross-policy coordination API ──────────────────────────────
+
+    def get_prefetch_pressure(self) -> float:
+        """Return current prefetch activity level in [0, 1].
+
+        Higher values indicate the prefetch policy is actively pulling
+        blocks into GPU.  Used by loading policies to avoid bandwidth
+        contention — when prefetch is heavy, loading should back off.
+
+        Default: 0.0 (no prefetch tracking).
+        """
+        return 0.0
+
+    # ── analysis interface ───────────────────────────────────────────
+
+    def get_stats(self) -> dict:
+        """Return policy-specific statistics for ablation analysis."""
+        return {}
 
 
 class LoadingPolicy(ABC):
@@ -179,6 +277,13 @@ class LoadingPolicy(ABC):
        Larger chunks amortize I/O overhead; smaller chunks give finer
        cache granularity.
 
+    **Lifecycle hooks** (mirror EvictionPolicy pattern):
+
+    - ``on_access``: called when a block is accessed (any tier).
+    - ``on_load``: called after a successful block promotion to GPU.
+    - ``on_recompute``: called after a block is recomputed on GPU.
+    - ``on_evict``: called when a block is evicted from GPU.
+
     Implementations must NOT use "god's-eye" metadata that would be
     unavailable in a real inference framework.
     """
@@ -190,6 +295,9 @@ class LoadingPolicy(ABC):
         current_tier: int,
         hierarchy: "MemoryHierarchy",
         model_cfg: "ModelConfig",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
     ) -> bool:
         """Decide whether to load *block_id* into GPU (True) or recompute (False).
 
@@ -199,6 +307,9 @@ class LoadingPolicy(ABC):
                           (1 = CPU, 2 = NVMe; never 0 = GPU).
             hierarchy: The full memory hierarchy for cost queries.
             model_cfg: Model configuration for compute-vs-IO estimation.
+            active_request_ids: IDs of requests still in Decode phase.
+            finished_request_ids: IDs of requests that have completed.
+            current_step: Current simulation step.
 
         Returns:
             True to load the block into GPU (pay I/O cost).
@@ -211,6 +322,7 @@ class LoadingPolicy(ABC):
         self,
         hierarchy: "MemoryHierarchy",
         model_cfg: "ModelConfig",
+        current_step: int | None = None,
     ) -> int:
         """Return the loading chunk size in tokens.
 
@@ -219,3 +331,72 @@ class LoadingPolicy(ABC):
         I/O transfer.
         """
         ...
+
+    # ── lifecycle hooks ──────────────────────────────────────────────
+
+    def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """Called when *block_id* is accessed in *tier* (any tier, including GPU).
+
+        Subclasses may override to track access history for online learning
+        or adaptive decision-making.
+        """
+        pass
+
+    def on_load(self, block_id: int, from_tier: int, size_bytes: int,
+                current_step: int) -> None:
+        """Called after *block_id* was loaded (promoted) from *from_tier* to GPU.
+
+        Subclasses may override to track load decisions for online learning
+        or to update internal state.
+        """
+        pass
+
+    def on_recompute(self, block_id: int, from_tier: int, size_bytes: int,
+                     recompute_us: float, current_step: int) -> None:
+        """Called after *block_id* was recomputed on GPU instead of loaded.
+
+        Subclasses may override to track recompute accuracy/regret for
+        online learning of the load-vs-recompute threshold.
+        """
+        pass
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        """Called when *block_id* is evicted from GPU.
+
+        Subclasses may override to update internal state or record
+        counterfactual feedback.
+        """
+        pass
+
+    # ── cross-policy coordination API ──────────────────────────────
+
+    def get_load_rate(self) -> float:
+        """Return current loading activity rate in [0, 1].
+
+        Higher values indicate the loading policy is actively moving many
+        blocks into GPU.  Used by prefetch policies to avoid bandwidth
+        contention — when loading is heavy, prefetch should back off.
+
+        Default: 0.0 (no rate tracking).
+        """
+        return 0.0
+
+    def get_effective_chunk_size(self, hierarchy: "MemoryHierarchy",
+                                  model_cfg: "ModelConfig",
+                                  current_step: int | None = None) -> int:
+        """Return the effective chunk size considering current conditions.
+
+        Unlike the abstract ``chunk_size``, this may incorporate runtime
+        state (eviction pressure, bandwidth observations).
+        """
+        return self.chunk_size(hierarchy, model_cfg, current_step)
+
+    # ── analysis interface ───────────────────────────────────────────
+
+    def get_stats(self) -> dict:
+        """Return policy-specific statistics for ablation analysis.
+
+        Override to expose internal metrics (e.g. learned safety_margin,
+        dimension contributions, decision accuracy).
+        """
+        return {}

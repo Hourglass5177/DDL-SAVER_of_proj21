@@ -373,6 +373,19 @@ class HybridEviction(EvictionPolicy):
                     stats[dim]["weight"] = getattr(self, w_attr)
         return stats
 
+    def get_stats(self) -> dict:
+        """Return eviction statistics for cross-policy coordination."""
+        dim_stats = self.get_dimension_stats()
+        return {
+            "type": "HybridEviction",
+            "eviction_count": self._eviction_count,
+            "weights": {dim: getattr(self, f"w_{dim}") for dim in [
+                "shared", "complete", "chain", "recency",
+                "frequency", "cost", "phase", "size",
+            ]},
+            "dimension_stats": dim_stats,
+        }
+
     def select_victim(
         self,
         tier: "MemoryTier",
@@ -1945,3 +1958,16 @@ class AdaptiveHybridEviction(EvictionPolicy):
             "weight_history": self._weight_history,
             "exploration_rate": self.exploration_rate,
         }
+
+    def get_stats(self) -> dict:
+        """Return eviction statistics for cross-policy coordination."""
+        return {
+            "type": "AdaptiveHybridEviction",
+            **self.get_adaptive_stats(),
+        }
+
+    def get_eviction_pressure(self) -> float:
+        """Estimated eviction pressure from eviction frequency."""
+        if self._total_evictions > 0:
+            return min(1.0, self._total_evictions / max(1, self._total_evictions + 100))
+        return 0.0
