@@ -39,6 +39,7 @@ class KVBlock:
     extra_keys: list | None = None  # extended hash keys (multimodal etc.)
     kv_cache_spec_kind: str | None = None  # cache type (e.g. "FullAttention")
     kv_cache_spec_sliding_window: int | None = None  # sliding window size
+    insert_step: int = 0  # simulation step when block was first created
 
     def record_access(self, step: int) -> None:
         """Update access metadata when this block is read."""

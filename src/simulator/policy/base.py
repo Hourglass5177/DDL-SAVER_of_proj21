@@ -42,6 +42,22 @@ class EvictionPolicy(ABC):
     *active_request_ids* and *finished_request_ids* are optional sets of
     request IDs used by request-aware policies (e.g., CompletionAwareEviction).
     Policies that don't need this metadata can safely ignore them.
+
+    *current_step* is the simulation step number, provided for time-aware
+    policies (e.g., Hyperbolic caching needs time-in-cache).
+
+    **Lifecycle hooks** (default no-ops) allow stateful policies (ARC,
+    CLOCK, SIEVE, LIRS, SLRU, GDSF) to observe block lifecycle events
+    without coupling to the engine internals:
+
+    - ``on_access(block_id, tier, current_step)`` — called when a block
+      is read (cache hit / touch).
+    - ``on_insert(block_id, tier, current_step)`` — called when a block
+      is newly placed into a tier.
+    - ``on_evict(block_id, tier)`` — called when a block is evicted from
+      a tier.
+
+    Stateless policies can ignore these hooks entirely.
     """
 
     @abstractmethod
@@ -51,7 +67,51 @@ class EvictionPolicy(ABC):
         hierarchy: "MemoryHierarchy",
         active_request_ids: "frozenset[str] | None" = None,
         finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
     ) -> Optional[int]:
+        """Return the block_id to evict, or None to skip eviction."""
+        ...
+
+    # ── lifecycle hooks (default no-ops) ─────────────────────────
+
+    def on_access(
+        self,
+        block_id: int,
+        tier: "MemoryTier",
+        current_step: int,
+    ) -> None:
+        """Called when *block_id* is read (cache hit / touch) in *tier*.
+
+        Stateful policies (ARC, CLOCK, SIEVE, SLRU, LIRS) override this
+        to track reference bits, move items between segments, or update
+        stack positions.
+        """
+        ...
+
+    def on_insert(
+        self,
+        block_id: int,
+        tier: "MemoryTier",
+        current_step: int,
+    ) -> None:
+        """Called when *block_id* is newly placed into *tier*.
+
+        Override to track insertion time, segment placement, or to
+        initialise per-block state (e.g., GDSF priority, SLRU cold
+        segment).
+        """
+        ...
+
+    def on_evict(
+        self,
+        block_id: int,
+        tier: "MemoryTier",
+    ) -> None:
+        """Called when *block_id* is evicted from *tier*.
+
+        Override to update ghost lists (ARC), remove from internal
+        queues (LIRS, SLRU, GDSF), or clear per-block state.
+        """
         ...
 
 

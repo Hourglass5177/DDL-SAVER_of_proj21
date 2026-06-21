@@ -219,6 +219,7 @@ class SimulationEngine:
                 gpu_tier, self.hierarchy,
                 active_request_ids=active_ids,
                 finished_request_ids=finished_ids,
+                current_step=self._step,
             )
             if victim_id is None:
                 break
@@ -295,6 +296,7 @@ class SimulationEngine:
             chunk_hash=chunk_hash,
             parent_chunk_hash=parent_hash,
             group_idx=req.group_idx,
+            insert_step=self._step,
         )
 
     def _place_block(self, block: KVBlock) -> None:
@@ -312,6 +314,11 @@ class SimulationEngine:
         # Record medium and emit BlockStored
         block.medium = _TIER_EVENT_MEDIUM.get(target_tier, "unknown")
         self._emit_block_stored(block)
+
+        # Notify eviction policy of insertion (stateful policies track this)
+        # Only notify for GPU tier since eviction policies manage GPU eviction
+        if target_tier == GPU:
+            self.eviction.on_insert(block.block_id, self.hierarchy.tiers[GPU], self._step)
 
         if lost is not None:
             self.metrics.record_final_eviction()
@@ -351,6 +358,9 @@ class SimulationEngine:
 
         # Update LRU order in the tier
         tier.touch(block_id)
+
+        # Notify eviction policy of access (stateful policies track this)
+        self.eviction.on_access(block_id, tier, self._step)
 
         # Block already in GPU — nothing to do
         if current_tier == GPU:
@@ -397,6 +407,9 @@ class SimulationEngine:
         block.medium = "gpu"
         self._emit_block_stored(block)
 
+        # Notify eviction policy of insertion into GPU
+        self.eviction.on_insert(block_id, self.hierarchy.tiers[GPU], self._step)
+
         if lost is not None:
             self.metrics.record_final_eviction()
             self._emit_block_removed(lost, reason="eviction", destination_medium=None)
@@ -436,6 +449,9 @@ class SimulationEngine:
         block.medium = "gpu"
         self._emit_block_stored(block)
 
+        # Notify eviction policy of (re)insertion into GPU
+        self.eviction.on_insert(block_id, self.hierarchy.tiers[GPU], self._step)
+
         if lost is not None:
             self.metrics.record_final_eviction()
             self._emit_block_removed(lost, reason="eviction", destination_medium=None)
@@ -453,6 +469,9 @@ class SimulationEngine:
         block = self.hierarchy.tiers[GPU].remove(block_id)
         if block is None:
             return
+
+        # Notify eviction policy before the block cascades downward
+        self.eviction.on_evict(block_id, self.hierarchy.tiers[GPU])
 
         source_medium = block.medium
         size_bytes = block.size_bytes(self.model_cfg)
@@ -541,6 +560,7 @@ class SimulationEngine:
                 chunk_hash=chunk_hash,
                 parent_chunk_hash=parent_hash,
                 group_idx=req.group_idx,
+                insert_step=self._step,
             )
 
             self._place_block(block)
