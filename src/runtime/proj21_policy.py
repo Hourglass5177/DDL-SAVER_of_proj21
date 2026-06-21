@@ -212,11 +212,21 @@ class Proj21FIFOPolicy(BaseCachePolicy):
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         hash_to_key = {self._kh(k): k for k in cache_dict}
         candidates = []
-        for h in self._fifo:
+        # While-loop with eager pop: cleans stale entries and consumes valid ones
+        while self._fifo and len(candidates) < num_candidates:
+            h = self._fifo[0]
             if h in hash_to_key:
                 candidates.append(hash_to_key[h])
-                if len(candidates) >= num_candidates:
-                    break
+                self._fifo.popleft()  # consumed — won't return this entry again
+            else:
+                self._fifo.popleft()  # stale cleanup (matches simulator eager pop)
+        # Fallback: if FIFO exhausted, use cache iteration order
+        if len(candidates) < num_candidates:
+            for k in cache_dict:
+                if k not in candidates:
+                    candidates.append(k)
+                    if len(candidates) >= num_candidates:
+                        break
         return candidates
 
     @staticmethod
@@ -225,33 +235,53 @@ class Proj21FIFOPolicy(BaseCachePolicy):
 
 
 class Proj21GreedyPolicy(BaseCachePolicy):
-    """Greedy request-aware — evict finished-request blocks first.
+    """Greedy request-aware — three-tier eviction matching simulator.
 
-    Reads ``request_phase`` from tags.  Finished blocks = immediate eviction.
+    Matches simulator's GreedyEviction:
+    1. Finished request blocks → immediate eviction
+    2. Stale blocks (access_count <= 1) → secondary eviction
+    3. LRU fallback among remaining blocks
     """
+
+    def __init__(self):
+        self._access_count: dict[Any, int] = {}
 
     def init_mutable_mapping(self):
         return OrderedDict()
 
     def update_on_hit(self, key, cache_dict):
         cache_dict.move_to_end(key)
+        h = self._kh(key)
+        self._access_count[h] = self._access_count.get(h, 0) + 1
 
     def update_on_put(self, key):
-        pass
+        h = self._kh(key)
+        self._access_count.setdefault(h, 0)
 
     def update_on_force_evict(self, key):
-        pass
+        h = self._kh(key)
+        self._access_count.pop(h, None)
+
+    @staticmethod
+    def _kh(key) -> Any:
+        return _kh(key)
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         finished = []
-        others = []
+        stale = []
+        rest = []
         for k in cache_dict:
+            h = self._kh(k)
             phase = _parse_tag(k, "request_phase")
+            ac = self._access_count.get(h, 0)
+
             if phase == "finished":
                 finished.append(k)
+            elif ac <= 1:
+                stale.append(k)
             else:
-                others.append(k)
-        candidates = finished + others
+                rest.append(k)
+        candidates = finished + stale + rest
         return candidates[:num_candidates]
 
 
@@ -329,11 +359,12 @@ class Proj21LFUPolicy(BaseCachePolicy):
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         scored = []
-        for k in cache_dict:
+        for i, k in enumerate(cache_dict):
             h = _kh(k)
-            scored.append((self._freq.get(h, 0), k))
-        scored.sort(key=lambda x: x[0])
-        return [k for _, k in scored[:num_candidates]]
+            # Primary: frequency asc. Secondary: iteration order (LRU tiebreaker)
+            scored.append((self._freq.get(h, 0), i, k))
+        scored.sort(key=lambda x: (x[0], x[1]))
+        return [k for _, _, k in scored[:num_candidates]]
 
 
 class Proj21SharedAwarePolicy(BaseCachePolicy):
@@ -356,22 +387,23 @@ class Proj21SharedAwarePolicy(BaseCachePolicy):
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         scored = []
-        for k in cache_dict:
+        for i, k in enumerate(cache_dict):
             rc_str = _parse_tag(k, "ref_count")
             rc = int(rc_str) if rc_str else 0
-            scored.append((rc, k))
-        scored.sort(key=lambda x: x[0])
-        return [k for _, k in scored[:num_candidates]]
+            # Primary: ref_count asc. Secondary: iteration order (LRU tiebreaker)
+            scored.append((rc, i, k))
+        scored.sort(key=lambda x: (x[0], x[1]))
+        return [k for _, _, k in scored[:num_candidates]]
 
 
 class Proj21PhaseAwarePolicy(BaseCachePolicy):
     """Lifecycle-aware eviction with boundary protection.
 
-    Matches simulator's PhaseAwareEviction:
+    Matches simulator's PhaseAwareEviction (three-tier):
     - Boundary: token_start==0 blocks (attention sink) NEVER evicted
-    - Finished requests → evict first
-    - High token_start (decode) → evict next
-    - Low token_start (prefill) → preserved
+    - Tier 0: finished request blocks → immediate eviction
+    - Tier 1: decode blocks (token_start > max_ts*0.5, ref_count <= 1) → secondary
+    - Tier 2: prefill blocks → preserved (highest retention priority)
     """
 
     _PHASE_PRIORITY = {"finished": 0, "decode": 1, "prefill": 2}
@@ -389,20 +421,50 @@ class Proj21PhaseAwarePolicy(BaseCachePolicy):
         pass
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
-        scored = []
+        # ── Pre-scan: compute max_ts and collect token_start values ──
+        ts_values: dict[Any, int] = {}
+        max_ts = 0
         for k in cache_dict:
+            ts_str = _parse_tag(k, "token_start")
+            ts = int(ts_str) if ts_str else 0
+            ts_values[k] = ts
+            if ts > max_ts:
+                max_ts = ts
+
+        finished: list[Any] = []
+        decode: list[Any] = []
+        prefill: list[Any] = []
+
+        for k in cache_dict:
+            ts = ts_values.get(k, 0)
+
             # BOUNDARY PROTECTION: never evict attention-sink token
-            ts = _parse_tag(k, "token_start")
-            if ts is not None and int(ts) == 0:
-                continue  # protected
+            if ts == 0:
+                ts_tag = _parse_tag(k, "token_start")
+                if ts_tag is not None:
+                    continue  # protected: explicit token_start==0
 
             phase = _parse_tag(k, "request_phase")
-            priority = self._PHASE_PRIORITY.get(phase or "decode", 1)
-            scored.append((priority, k))
-        scored.sort(key=lambda x: x[0])
-        if not scored:
-            scored = [(1, k) for k in cache_dict]  # all protected → fallback
-        return [k for _, k in scored[:num_candidates]]
+
+            # Tier 0: finished request blocks → immediate eviction
+            if phase == "finished":
+                finished.append(k)
+                continue
+
+            # Tier 1: decode blocks (high token_start, low sharing)
+            rc_str = _parse_tag(k, "ref_count")
+            rc = int(rc_str) if rc_str else 0
+            if max_ts > 0 and ts > max_ts * 0.5 and rc <= 1:
+                decode.append(k)
+            else:
+                prefill.append(k)
+
+        for group in (finished, decode, prefill):
+            if group:
+                return group[:num_candidates]
+
+        # Fallback: all blocks protected → evict any
+        return list(cache_dict.keys())[:num_candidates]
 
 
 class Proj21PrefixChainPolicy(BaseCachePolicy):
@@ -432,12 +494,13 @@ class Proj21PrefixChainPolicy(BaseCachePolicy):
                     dependents[parent] = dependents.get(parent, 0) + 1
 
         scored = []
-        for k in cache_dict:
+        for i, k in enumerate(cache_dict):
             ch = str(getattr(k, 'chunk_hash', ''))
             n_deps = dependents.get(ch, 0)
-            scored.append((n_deps, k))
-        scored.sort(key=lambda x: x[0])
-        return [k for _, k in scored[:num_candidates]]
+            # Primary: dependent count asc. Secondary: iteration order (LRU tiebreaker)
+            scored.append((n_deps, i, k))
+        scored.sort(key=lambda x: (x[0], x[1]))
+        return [k for _, _, k in scored[:num_candidates]]
 
 
 class Proj21SIEVEPolicy(BaseCachePolicy):
@@ -501,9 +564,16 @@ class Proj21CostAwarePolicy(BaseCachePolicy):
     """Cost-aware eviction — matches simulator's CostAwareEviction.
 
     value = access_count / (reload_cost + 1).
-    Lower value → evict first.  Large blocks have higher reload_cost
-    → lower value → evicted first (lower cost-efficiency).
+    Lower value → evict first.  Uses bandwidth-aware cost model:
+    reload_cost = token_count * BYTES_PER_TOKEN / PCIE_EFFECTIVE_GBPS.
+
+    24 layers × 128 KV heads × 2 (K+V) × 2 bytes (fp16) ≈ 12 KB/token.
+    PCIe Gen3 x8 effective bandwidth ≈ 6 GB/s.
     """
+
+    # Model-specific constants (Qwen3-0.6B: 28 layers, 128 heads)
+    BYTES_PER_TOKEN = 28 * 128 * 2 * 2  # ~14 KB per token KV
+    PCIE_EFFECTIVE_GBPS = 6.0  # PCIe Gen3 x8 effective bandwidth
 
     def __init__(self):
         self._access_count: dict[Any, int] = {}
@@ -534,13 +604,19 @@ class Proj21CostAwarePolicy(BaseCachePolicy):
     def _kh(key) -> Any:
         return _kh(key)
 
+    @classmethod
+    def _compute_reload_cost_us(cls, token_count: int) -> float:
+        """Bandwidth-aware reload cost in microseconds."""
+        load_bytes = token_count * cls.BYTES_PER_TOKEN
+        return (load_bytes / (cls.PCIE_EFFECTIVE_GBPS * 1e9)) * 1e6
+
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         scored = []
         for k in cache_dict:
             h = self._kh(k)
             ac = self._access_count.get(h, 0)
             tc = self._token_counts.get(h, 16)
-            reload_cost = float(tc)  # proxy: more tokens = more expensive to reload
+            reload_cost = self._compute_reload_cost_us(tc)
             value = ac / max(1.0, reload_cost + 1.0)
             scored.append((value, k))
         scored.sort(key=lambda x: x[0])
@@ -603,12 +679,16 @@ class Proj21HyperbolicPolicy(BaseCachePolicy):
 class Proj21HybridEvictionPolicy(BaseCachePolicy):
     """Multi-factor weighted scoring — 8 dimensions.
 
-    Reads metadata tags and scores each block.  Lower score = evict first.
+    Reads metadata tags and scores each block.  Higher score = evict first.
     Default weights match the simulator's HybridEviction.
     """
 
     DIMS = ["shared", "complete", "chain", "recency",
             "frequency", "cost", "phase", "size"]
+
+    # Bandwidth-aware cost model (shared with CostAware)
+    BYTES_PER_TOKEN = 28 * 128 * 2 * 2
+    PCIE_EFFECTIVE_GBPS = 6.0
 
     def __init__(self, weights: dict[str, float] | None = None):
         if weights is None:
@@ -644,6 +724,11 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
     def _key_hash(key) -> Any:
         return _kh(key)
 
+    @classmethod
+    def _compute_reload_cost_us(cls, token_count: int) -> float:
+        load_bytes = token_count * cls.BYTES_PER_TOKEN
+        return (load_bytes / (cls.PCIE_EFFECTIVE_GBPS * 1e9)) * 1e6
+
     def _read_metadata(self, key: CacheEngineKey) -> dict[str, float]:
         """Extract scoring features from CacheEngineKey.tags."""
         m: dict[str, float] = {}
@@ -653,13 +738,25 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         m["chain"] = float(_parse_tag(key, "dependent_count") or 0)
         m["phase"] = float(_parse_tag(key, "token_start") or 0)
         m["size"] = float(_parse_tag(key, "token_count") or 16)
+        m["cost_us"] = self._compute_reload_cost_us(m["size"])
         return m
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         now = time.time()
-        # Collect raw scores for normalization
         raw: dict[str, dict[Any, float]] = {d: {} for d in self.DIMS}
         hashes = []
+
+        # Pre-scan for normalization factors
+        max_tc = 1
+        max_ts = 1
+        for k in cache_dict:
+            meta = self._read_metadata(k)
+            sz = meta.get("size", 16)
+            ph = meta.get("phase", 0)
+            if sz > max_tc:
+                max_tc = sz
+            if ph > max_ts:
+                max_ts = ph
 
         for k in cache_dict:
             h = self._key_hash(k)
@@ -671,9 +768,12 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
             raw["chain"][h] = 1.0 / (1.0 + meta.get("chain", 0))
             raw["recency"][h] = float(self._last_access.get(h, now))
             raw["frequency"][h] = 1.0 / (1.0 + self._access_count.get(h, 0))
-            raw["cost"][h] = 1.0 / (1.0 + float(meta.get("size", 16)))  # expensive → preserve
-            raw["phase"][h] = meta.get("phase", 0)
-            raw["size"][h] = 1.0 / (1.0 + meta.get("size", 16))  # small → evict
+            # Cost: bandwidth-aware reload cost. High cost → preserve (low raw score)
+            raw["cost"][h] = 1.0 / (1.0 + meta.get("cost_us", 16.0))
+            # Phase: normalized token_start [0,1]
+            raw["phase"][h] = meta.get("phase", 0) / max(1, max_ts)
+            # Size: 1 - normalized token_count. Small → high score → evict
+            raw["size"][h] = 1.0 - (meta.get("size", 16) / max(1, max_tc))
 
         # Normalize: recency uses rank-based, others use min-max
         norm: dict[str, dict[Any, float]] = {}
@@ -708,7 +808,15 @@ class Proj21AdaptiveHybridPolicy(Proj21HybridEvictionPolicy):
 
     Extends Proj21HybridEvictionPolicy with ghost-queue counterfactual
     learning.  Weights are updated online using exponentiated gradient
-    from observed cache hits/misses.
+    from observed evictions and ghost hits.
+
+    Key differences from HybridEviction:
+    - Ghost queue tracks recently evicted blocks with per-dimension contribution
+    - Ghost hits (re-access of evicted block) penalize responsible dimensions
+    - Expired ghost entries (never re-accessed) REWARD dimensions — correct
+      evictions strengthen the dimensions that made the right call
+    - Weight updates triggered by evictions (not hits) to stay responsive
+      during high-eviction periods
     """
 
     def __init__(self, learning_rate: float = 0.1,
@@ -716,7 +824,9 @@ class Proj21AdaptiveHybridPolicy(Proj21HybridEvictionPolicy):
         super().__init__()
         self.eta = learning_rate
         self.exploration_rate = exploration_rate
-        self._ghost: deque[Any] = deque(maxlen=256)
+        # Manual ghost management (no maxlen) for reward-on-expiry
+        self._ghost: deque[Any] = deque()
+        self._ghost_maxlen: int = 256
         self._ghost_contribs: dict[Any, dict[str, float]] = {}
         self._ghost_hits: dict[str, int] = {d: 0 for d in self.DIMS}
         self._loss_acc: dict[str, float] = {d: 0.0 for d in self.DIMS}
@@ -726,15 +836,28 @@ class Proj21AdaptiveHybridPolicy(Proj21HybridEvictionPolicy):
         super().update_on_force_evict(key)
         h = self._key_hash(key)
         self._ghost.append(h)
-        # Record per-dimension contributions for this eviction
-        # (simplified: store current weight vector as proxy for contributions)
         self._ghost_contribs[h] = dict(self.weights)
+
+        # ── Reward dimensions whose evictions were CORRECT (expired gracefully) ──
+        while len(self._ghost) > self._ghost_maxlen:
+            oldest_h = self._ghost.popleft()
+            oldest_contribs = self._ghost_contribs.pop(oldest_h, None)
+            if oldest_contribs:
+                for d in self.DIMS:
+                    reward = oldest_contribs.get(d, 0.0) * 0.3
+                    self._loss_acc[d] = max(0.0, self._loss_acc[d] - reward)
+
+        # ── Trigger weight update based on EVICTIONS (not hits) ──
+        self._update_counter += 1
+        if self._update_counter >= 20:
+            self._update_weights()
+            self._update_counter = 0
 
     def update_on_hit(self, key, cache_dict):
         super().update_on_hit(key, cache_dict)
         h = self._key_hash(key)
         if h in self._ghost:
-            # Ghost hit: penalty proportional to each dimension's contribution
+            # Ghost hit: this eviction was a MISTAKE — penalize dimensions
             contribs = self._ghost_contribs.pop(h, None)
             if contribs:
                 for d in self.DIMS:
@@ -743,16 +866,10 @@ class Proj21AdaptiveHybridPolicy(Proj21HybridEvictionPolicy):
                     if penalty > 0.05:
                         self._ghost_hits[d] += 1
             else:
-                # Fallback: penalize proportionally to current weight
                 for d in self.DIMS:
                     self._loss_acc[d] += self.weights[d] * 0.5
                     self._ghost_hits[d] += 1
             self._ghost.remove(h)
-
-        self._update_counter += 1
-        if self._update_counter >= 20:
-            self._update_weights()
-            self._update_counter = 0
 
     def _update_weights(self):
         """Exponentiated gradient update."""
