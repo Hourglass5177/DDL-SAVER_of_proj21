@@ -185,9 +185,9 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         prefetch_cls = PREFETCH_POLICIES.get(self._proj21_prefetch_name, NoPrefetchPolicy)
         self._proj21_prefetch: Proj21PrefetchPolicy = prefetch_cls()
 
-        # Register proj21 policies into LMCache (lazy, only on scheduler)
-        if role == KVConnectorRole.SCHEDULER:
-            register_proj21_policies()
+        # Register proj21 policies into LMCache (BOTH scheduler AND worker need them)
+        # The worker's LMCacheEngine uses POLICY_MAPPING for actual eviction decisions
+        register_proj21_policies()
 
         # Set LMCache cache policy from proj21 config
         eviction_policy = str(extra.get("proj21.eviction_policy", "lru"))

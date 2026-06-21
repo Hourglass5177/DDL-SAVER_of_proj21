@@ -72,6 +72,12 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Write KV events JSON to this file (default: print to stdout).",
     )
+    parser.add_argument(
+        "--eviction-policy",
+        default=None,
+        help="Use Proj21Connector with this eviction policy (lru, hybrid, etc.). "
+             "When omitted, uses vanilla LMCacheConnectorV1.",
+    )
     return parser.parse_args()
 
 
@@ -99,6 +105,7 @@ def default_disk_path() -> Path:
 def build_kv_transfer_config(
     lmcache_yaml: dict[str, Any],
     local_disk_path: str | None,
+    eviction_policy: str | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     extra_config: dict[str, Any] = {
         "discard_partial_chunks": False,
@@ -116,6 +123,28 @@ def build_kv_transfer_config(
 
     if effective_disk_path is not None:
         Path(effective_disk_path).mkdir(parents=True, exist_ok=True)
+
+    # Use Proj21Connector when eviction policy is specified
+    if eviction_policy:
+        extra_config["proj21.eviction_policy"] = eviction_policy
+        extra_config["proj21.min_retrieve_tokens"] = 0
+        extra_config["proj21.force_skip_save"] = False
+        extra_config["proj21.load_policy"] = "always-load"
+        extra_config["proj21.prefetch_policy"] = "no-prefetch"
+        extra_config["proj21.save_policy"] = "always-save"
+        extra_config["lmcache.local_cpu"] = True
+        extra_config["lmcache.max_local_cpu_size"] = 2.0
+        extra_config["lmcache.chunk_size"] = 256
+        extra_config["lmcache.save_decode_cache"] = False
+        return (
+            {
+                "kv_connector": "Proj21Connector",
+                "kv_connector_module_path": "src.runtime.proj21_connector",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": extra_config,
+            },
+            effective_disk_path,
+        )
 
     return (
         {
@@ -273,6 +302,7 @@ def main() -> None:
     kv_transfer_config, effective_disk_path = build_kv_transfer_config(
         lmcache_yaml,
         args.local_disk_path,
+        args.eviction_policy,
     )
 
     # ---- Install KV event interceptor BEFORE LLM creation ----
