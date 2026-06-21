@@ -16,6 +16,7 @@ Architecture:
 
 from __future__ import annotations
 
+import heapq
 import math
 import time
 from collections import OrderedDict, deque
@@ -27,18 +28,112 @@ from lmcache.v1.storage_backend.cache_policy.base_policy import (
     KeyType,
 )
 
+# ── metadata registry ───────────────────────────────────────────────
+
+
+class MetadataRegistry:
+    """Side-channel metadata store for eviction policies.
+
+    LMCache's ``CacheEngineKey.tags`` may not carry all the metadata our
+    policies need (e.g. ref_count, token_start, request_phase).  This
+    singleton registry provides a fallback: policies look up tags first,
+    and if absent they query the registry by chunk_hash or request_id.
+
+    Populated by ``Proj21Connector.build_connector_meta()`` from the vLLM
+    scheduler output (best-effort, never blocks cache operations).
+
+    Thread-compatible but NOT thread-safe — the vLLM scheduler is
+    single-threaded per-step, so this is sufficient.
+    """
+
+    _instance: "MetadataRegistry | None" = None
+
+    def __init__(self) -> None:
+        # chunk_hash (str) → {token_start, token_count, ref_count, ...}
+        self._block_meta: dict[str, dict[str, Any]] = {}
+        # request_id (str) → "prefill" | "decode" | "finished"
+        self._request_phases: dict[str, str] = {}
+        # request_id → list[chunk_hash]
+        self._request_chunks: dict[str, list[str]] = {}
+        # Event log (circular buffer, max 1024)
+        self._events: list[Any] = []
+
+    @classmethod
+    def get(cls) -> "MetadataRegistry":
+        if cls._instance is None:
+            cls._instance = cls()
+        return cls._instance
+
+    @classmethod
+    def reset(cls) -> None:
+        """Clear singleton (for testing)."""
+        cls._instance = None
+
+    # ── block metadata ────────────────────────────────────────────
+
+    def set_block_meta(self, request_id: str, block_id: Any,
+                       **kwargs: Any) -> None:
+        """Register metadata for a block."""
+        key = str(block_id)
+        entry: dict[str, Any] = {"request_id": request_id}
+        entry.update(kwargs)
+        self._block_meta[key] = entry
+        # Also index by request
+        self._request_chunks.setdefault(request_id, []).append(key)
+
+    def get_block_meta(self, chunk_hash_or_id: str) -> dict[str, Any]:
+        """Look up metadata by chunk_hash or block_id."""
+        return self._block_meta.get(chunk_hash_or_id, {})
+
+    def tag(self, chunk_hash_or_id: str, prefix: str) -> str | None:
+        """Return a metadata value as-if it were a CacheEngineKey tag."""
+        meta = self._block_meta.get(chunk_hash_or_id, {})
+        val = meta.get(prefix)
+        return str(val) if val is not None else None
+
+    # ── request phase tracking ────────────────────────────────────
+
+    def set_request_phase(self, request_id: str, phase: str) -> None:
+        self._request_phases[request_id] = phase
+
+    def get_request_phase(self, request_id: str) -> str:
+        return self._request_phases.get(request_id, "decode")
+
+    # ── events ────────────────────────────────────────────────────
+
+    def record_event(self, event: Any) -> None:
+        self._events.append(event)
+        if len(self._events) > 1024:
+            self._events = self._events[-512:]
+
+    def get_events(self) -> list[Any]:
+        return list(self._events)
+
+
 # ── helpers ──────────────────────────────────────────────────────────
 
-def _parse_tag(key: CacheEngineKey, prefix: str) -> str | None:
-    """Extract a tagged value from CacheEngineKey.tags.
 
-    CacheEngineKey.tags is a tuple of (key, value) pairs, e.g.,
-    ``(("ref_count", "3"), ("phase", "prefill"))``.
+def _parse_tag(key: Any, prefix: str) -> str | None:
+    """Extract a tagged value from a CacheEngineKey (or duck-typed object).
+
+    First checks ``key.tags`` (a tuple of (key, value) pairs, set by
+    LMCache if available).  Falls back to ``MetadataRegistry`` for
+    metadata that LMCache doesn't natively tag.
+
+    Duck-typing safe: works with any object that has ``chunk_hash`` and
+    ``tags`` attributes (including ``MockCacheEngineKey`` in tests).
     """
-    if key.tags:
-        for k, v in key.tags:
+    tags = getattr(key, 'tags', None)
+    if tags:
+        for k, v in tags:
             if k == prefix:
                 return v
+    # Fallback: MetadataRegistry side-channel
+    ch = getattr(key, 'chunk_hash', None)
+    if ch is not None:
+        val = MetadataRegistry.get().tag(str(ch), prefix)
+        if val is not None:
+            return val
     return None
 
 
@@ -46,8 +141,22 @@ def _make_tags(**kwargs) -> tuple[tuple[str, str], ...]:
     """Build a CacheEngineKey-compatible tags tuple.
 
     Returns ``(("k1","v1"), ("k2","v2"), ...)``.
+
+    This helper is used when constructing CacheEngineKey objects with
+    proj21 metadata directly (bypassing the MetadataRegistry fallback).
+    Useful when integrating deeper into LMCache's store path.
     """
     return tuple((str(k), str(v)) for k, v in kwargs.items() if v is not None)
+
+
+def _kh(key: Any) -> Any:
+    """Extract a stable hashable key from a CacheEngineKey or duck-typed object.
+
+    Prefers ``chunk_hash`` if available (duck-typing — works with any object
+    that has the attribute).  Falls back to ``hash(key)``.
+    """
+    ch = getattr(key, 'chunk_hash', None)
+    return ch if ch is not None else hash(key)
 
 
 # ── policies ────────────────────────────────────────────────────────
@@ -90,11 +199,11 @@ class Proj21FIFOPolicy(BaseCachePolicy):
         pass  # FIFO: access does not change eviction order
 
     def update_on_put(self, key):
-        h = key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        h = _kh(key)
         self._fifo.append(h)
 
     def update_on_force_evict(self, key):
-        h = key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        h = _kh(key)
         try:
             self._fifo.remove(h)
         except ValueError:
@@ -112,7 +221,7 @@ class Proj21FIFOPolicy(BaseCachePolicy):
 
     @staticmethod
     def _kh(key) -> Any:
-        return key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        return _kh(key)
 
 
 class Proj21GreedyPolicy(BaseCachePolicy):
@@ -137,7 +246,7 @@ class Proj21GreedyPolicy(BaseCachePolicy):
         finished = []
         others = []
         for k in cache_dict:
-            phase = _parse_tag(k, "request_phase") if isinstance(k, CacheEngineKey) else None
+            phase = _parse_tag(k, "request_phase")
             if phase == "finished":
                 finished.append(k)
             else:
@@ -171,7 +280,7 @@ class Proj21CLOCKPolicy(BaseCachePolicy):
 
     @staticmethod
     def _kh(key) -> Any:
-        return key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        return _kh(key)
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         keys = list(cache_dict.keys())
@@ -193,6 +302,7 @@ class Proj21CLOCKPolicy(BaseCachePolicy):
                 self._ref_bits[h] = False  # second chance used
         if not candidates:
             candidates = keys[:num_candidates]
+            self._hand_idx = (start + num_candidates) % n
         return candidates
 
 
@@ -206,21 +316,21 @@ class Proj21LFUPolicy(BaseCachePolicy):
         return OrderedDict()
 
     def update_on_hit(self, key, cache_dict):
-        h = key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        h = _kh(key)
         self._freq[h] = self._freq.get(h, 0) + 1
 
     def update_on_put(self, key):
-        h = key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        h = _kh(key)
         self._freq.setdefault(h, 0)
 
     def update_on_force_evict(self, key):
-        h = key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        h = _kh(key)
         self._freq.pop(h, None)
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         scored = []
         for k in cache_dict:
-            h = k.chunk_hash if isinstance(k, CacheEngineKey) else hash(k)
+            h = _kh(k)
             scored.append((self._freq.get(h, 0), k))
         scored.sort(key=lambda x: x[0])
         return [k for _, k in scored[:num_candidates]]
@@ -247,7 +357,7 @@ class Proj21SharedAwarePolicy(BaseCachePolicy):
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         scored = []
         for k in cache_dict:
-            rc_str = _parse_tag(k, "ref_count") if isinstance(k, CacheEngineKey) else None
+            rc_str = _parse_tag(k, "ref_count")
             rc = int(rc_str) if rc_str else 0
             scored.append((rc, k))
         scored.sort(key=lambda x: x[0])
@@ -282,12 +392,11 @@ class Proj21PhaseAwarePolicy(BaseCachePolicy):
         scored = []
         for k in cache_dict:
             # BOUNDARY PROTECTION: never evict attention-sink token
-            if isinstance(k, CacheEngineKey):
-                ts = _parse_tag(k, "token_start")
-                if ts is not None and int(ts) == 0:
-                    continue  # protected
+            ts = _parse_tag(k, "token_start")
+            if ts is not None and int(ts) == 0:
+                continue  # protected
 
-            phase = _parse_tag(k, "request_phase") if isinstance(k, CacheEngineKey) else None
+            phase = _parse_tag(k, "request_phase")
             priority = self._PHASE_PRIORITY.get(phase or "decode", 1)
             scored.append((priority, k))
         scored.sort(key=lambda x: x[0])
@@ -318,14 +427,13 @@ class Proj21PrefixChainPolicy(BaseCachePolicy):
         # Count dependents: how many blocks list each hash as parent
         dependents: dict[str, int] = {}
         for k in cache_dict:
-            if isinstance(k, CacheEngineKey):
-                parent = _parse_tag(k, "parent_chunk_hash")
-                if parent:
+            parent = _parse_tag(k, "parent_chunk_hash")
+            if parent:
                     dependents[parent] = dependents.get(parent, 0) + 1
 
         scored = []
         for k in cache_dict:
-            ch = str(k.chunk_hash) if isinstance(k, CacheEngineKey) else ""
+            ch = str(getattr(k, 'chunk_hash', ''))
             n_deps = dependents.get(ch, 0)
             scored.append((n_deps, k))
         scored.sort(key=lambda x: x[0])
@@ -362,7 +470,7 @@ class Proj21SIEVEPolicy(BaseCachePolicy):
 
     @staticmethod
     def _kh(key) -> Any:
-        return key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        return _kh(key)
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         keys = list(cache_dict.keys())
@@ -413,9 +521,8 @@ class Proj21CostAwarePolicy(BaseCachePolicy):
         h = self._kh(key)
         self._access_count.setdefault(h, 0)
         tc = 16
-        if isinstance(key, CacheEngineKey):
-            t = _parse_tag(key, "token_count")
-            tc = int(t) if t else 16
+        t = _parse_tag(key, "token_count")
+        tc = int(t) if t else 16
         self._token_counts[h] = tc
 
     def update_on_force_evict(self, key):
@@ -425,7 +532,7 @@ class Proj21CostAwarePolicy(BaseCachePolicy):
 
     @staticmethod
     def _kh(key) -> Any:
-        return key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        return _kh(key)
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         scored = []
@@ -472,7 +579,7 @@ class Proj21HyperbolicPolicy(BaseCachePolicy):
 
     @staticmethod
     def _kh(key) -> Any:
-        return key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        return _kh(key)
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         import random
@@ -535,7 +642,7 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
 
     @staticmethod
     def _key_hash(key) -> Any:
-        return key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        return _kh(key)
 
     def _read_metadata(self, key: CacheEngineKey) -> dict[str, float]:
         """Extract scoring features from CacheEngineKey.tags."""
@@ -557,14 +664,14 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         for k in cache_dict:
             h = self._key_hash(k)
             hashes.append(h)
-            meta = self._read_metadata(k) if isinstance(k, CacheEngineKey) else {}
+            meta = self._read_metadata(k)
 
             raw["shared"][h] = 1.0 / (1.0 + meta.get("shared", 0))
             raw["complete"][h] = meta.get("complete", 0)
             raw["chain"][h] = 1.0 / (1.0 + meta.get("chain", 0))
             raw["recency"][h] = float(self._last_access.get(h, now))
             raw["frequency"][h] = 1.0 / (1.0 + self._access_count.get(h, 0))
-            raw["cost"][h] = float(meta.get("size", 16))  # high cost = larger block
+            raw["cost"][h] = 1.0 / (1.0 + float(meta.get("size", 16)))  # expensive → preserve
             raw["phase"][h] = meta.get("phase", 0)
             raw["size"][h] = 1.0 / (1.0 + meta.get("size", 16))  # small → evict
 
@@ -589,7 +696,8 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
             score = sum(self.weights[d] * norm[d][h] for d in self.DIMS)
             scored.append((score, h))
 
-        scored.sort(key=lambda x: x[0])
+        # Higher score → more evictable (descending sort)
+        scored.sort(key=lambda x: x[0], reverse=True)
         # Map back to keys
         hash_to_key = {self._key_hash(k): k for k in cache_dict}
         return [hash_to_key[h] for _, h in scored[:num_candidates] if h in hash_to_key]
@@ -658,6 +766,304 @@ class Proj21AdaptiveHybridPolicy(Proj21HybridEvictionPolicy):
             self.weights = {d: 1.0 / len(self.DIMS) for d in self.DIMS}
         for d in self.DIMS:
             self._loss_acc[d] = 0.0
+
+    def set_loading_pressure(self, pressure: float) -> None:
+        """Adapt cost-weight based on loading activity, with re-normalisation."""
+        if "cost" not in self.weights:
+            return
+        old_cost = self.weights["cost"]
+        new_cost = min(0.5, old_cost * (1.0 + pressure * 0.5))
+        delta = new_cost - old_cost
+        # Re-normalise: distribute delta proportionally across other dims
+        other_dims = [d for d in self.DIMS if d != "cost"]
+        other_total = sum(self.weights[d] for d in other_dims)
+        if other_total > 0:
+            for d in other_dims:
+                self.weights[d] -= delta * (self.weights[d] / other_total)
+        else:
+            for d in other_dims:
+                self.weights[d] = (1.0 - new_cost) / len(other_dims)
+        self.weights["cost"] = new_cost
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Additional eviction policies — ported from simulator (P1-1)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class Proj21CompletionAwarePolicy(BaseCachePolicy):
+    """Prefer evicting blocks from completed requests.
+
+    Matches simulator's ``CompletionAwareEviction``.  Three priority tiers:
+    1. Blocks from FINISHED requests → immediate eviction candidates.
+    2. Blocks with low access count → likely stale.
+    3. LRU fallback among remaining blocks.
+
+    Uses ``request_phase`` from CacheEngineKey.tags (or MetadataRegistry
+    fallback) to identify finished-request blocks.
+    """
+
+    def __init__(self):
+        self._access_count: dict[Any, int] = {}
+
+    def init_mutable_mapping(self):
+        return OrderedDict()
+
+    def update_on_hit(self, key, cache_dict):
+        cache_dict.move_to_end(key)
+        h = self._kh(key)
+        self._access_count[h] = self._access_count.get(h, 0) + 1
+
+    def update_on_put(self, key):
+        h = self._kh(key)
+        self._access_count.setdefault(h, 0)
+
+    def update_on_force_evict(self, key):
+        h = self._kh(key)
+        self._access_count.pop(h, None)
+
+    @staticmethod
+    def _kh(key) -> Any:
+        return _kh(key)
+
+    def get_evict_candidates(self, cache_dict, num_candidates=1):
+        finished: list[Any] = []
+        stale: list[Any] = []
+        rest: list[Any] = []
+
+        for k in cache_dict:
+            h = self._kh(k)
+            phase = _parse_tag(k, "request_phase")
+            ac = self._access_count.get(h, 0)
+
+            if phase == "finished":
+                finished.append((ac, k))
+            elif ac <= 1:
+                stale.append((ac, k))
+            else:
+                rest.append((ac, k))
+
+        for group in (finished, stale, rest):
+            if group:
+                group.sort(key=lambda x: x[0])
+                return [k for _, k in group[:num_candidates]]
+
+        # Fallback: all blocks (shouldn't reach here if cache_dict is non-empty)
+        return list(cache_dict.keys())[:num_candidates]
+
+
+class Proj21FreqGuardPolicy(BaseCachePolicy):
+    """Cache pollution guard — evict one-hit-wonder blocks first.
+
+    Matches simulator's ``FreqGuardEviction``.  Four-tier priority:
+    - Tier 0 (immediate eviction): finished-request blocks + unshared
+      blocks below access threshold (cache pollution).
+    - Tier 1 (low priority): shared but infrequently accessed blocks.
+    - Tier 2 (normal): all other blocks, LRU among them.
+
+    Parameters:
+        threshold: Minimum access_count to escape the guard (default 2).
+    """
+
+    def __init__(self, threshold: int = 2):
+        self.threshold = max(1, threshold)
+        self._access_count: dict[Any, int] = {}
+
+    def init_mutable_mapping(self):
+        return OrderedDict()
+
+    def update_on_hit(self, key, cache_dict):
+        cache_dict.move_to_end(key)
+        h = self._kh(key)
+        self._access_count[h] = self._access_count.get(h, 0) + 1
+
+    def update_on_put(self, key):
+        h = self._kh(key)
+        self._access_count.setdefault(h, 0)
+
+    def update_on_force_evict(self, key):
+        h = self._kh(key)
+        self._access_count.pop(h, None)
+
+    @staticmethod
+    def _kh(key) -> Any:
+        return _kh(key)
+
+    def get_evict_candidates(self, cache_dict, num_candidates=1):
+        tier0: list[Any] = []
+        tier1: list[Any] = []
+        tier2: list[Any] = []
+
+        for k in cache_dict:
+            h = self._kh(k)
+            ac = self._access_count.get(h, 0)
+            rc_str = _parse_tag(k, "ref_count")
+            rc = int(rc_str) if rc_str else 0
+            phase = _parse_tag(k, "request_phase")
+
+            if phase == "finished":
+                tier0.append(k)  # iteration order = LRU→MRU; LRU evicted first
+            elif ac < self.threshold and rc == 0:
+                tier0.append(k)  # unshared pollution: LRU ordering via dict iteration
+            elif ac < self.threshold and rc > 0:
+                tier1.append(k)
+            else:
+                tier2.append(k)
+
+        for group in (tier0, tier1, tier2):
+            if group:
+                return group[:num_candidates]
+
+        return list(cache_dict.keys())[:num_candidates]
+
+
+class Proj21LRU2Policy(BaseCachePolicy):
+    """LRU-2 — evict by backward K-distance with K=2.
+
+    Matches simulator's ``LRU2Eviction``.  Tracks the last TWO access
+    timestamps per block.  Blocks accessed only once have their second-
+    to-last timestamp set to 0, making them first to evict.
+
+    This filters out "one-hit wonders" — blocks accessed once during
+    prefill but never again during decode — without the complexity of
+    multi-segment designs like SLRU or CacheLib2Q.
+    """
+
+    def __init__(self):
+        # block_hash → (last_access_time, second_to_last_access_time)
+        self._access_log: dict[Any, tuple[float, float]] = {}
+
+    def init_mutable_mapping(self):
+        return OrderedDict()
+
+    def update_on_hit(self, key, cache_dict):
+        cache_dict.move_to_end(key)
+        h = self._kh(key)
+        prev = self._access_log.get(h, (0.0, 0.0))
+        self._access_log[h] = (time.time(), prev[0])
+
+    def update_on_put(self, key):
+        h = self._kh(key)
+        now = time.time()
+        if h not in self._access_log:
+            self._access_log[h] = (now, 0.0)
+
+    def update_on_force_evict(self, key):
+        h = self._kh(key)
+        self._access_log.pop(h, None)
+
+    @staticmethod
+    def _kh(key) -> Any:
+        return _kh(key)
+
+    def get_evict_candidates(self, cache_dict, num_candidates=1):
+        # Score: (second_to_last_access, last_access) — smaller = older
+        scored = []
+        for k in cache_dict:
+            h = self._kh(k)
+            last, second = self._access_log.get(h, (0.0, 0.0))
+            scored.append(((second, last), k))
+        scored.sort(key=lambda x: x[0])
+        return [k for _, k in scored[:num_candidates]]
+
+
+class Proj21GDSFPolicy(BaseCachePolicy):
+    """GreedyDual-Size-Frequency — cost-aware eviction with min-heap.
+
+    Matches simulator's ``GDSFEviction``.  Each block has:
+        priority = access_frequency / token_count + inflation
+
+    The inflation value increases monotonically — every eviction sets
+    inflation to the victim's priority, preventing cache pollution.
+    Small blocks accumulate priority faster (1/token_count is larger),
+    so they are evicted later.
+
+    Uses lazy-deletion min-heap: stale entries (from previously evicted
+    blocks) are silently skipped during pop.  Heap rebuilds when stale
+    entries exceed 50% of total size.
+    """
+
+    def __init__(self):
+        self._heap: list[tuple[float, Any]] = []  # (priority, key_hash)
+        self._priorities: dict[Any, float] = {}
+        self._access_count: dict[Any, int] = {}
+        self._token_counts: dict[Any, int] = {}
+        self.inflation: float = 0.0
+        self._stale_count: int = 0
+
+    def init_mutable_mapping(self):
+        return OrderedDict()
+
+    def update_on_hit(self, key, cache_dict):
+        cache_dict.move_to_end(key)
+        h = self._kh(key)
+        self._access_count[h] = self._access_count.get(h, 0) + 1
+        tc = self._token_counts.get(h, 16)
+        cost = max(1, tc)
+        old_p = self._priorities.get(h, self.inflation)
+        new_p = old_p + 1.0 / cost
+        heapq.heappush(self._heap, (new_p, h))
+        self._priorities[h] = new_p
+        self._stale_count += 1
+        if self._stale_count > len(self._heap) // 2:
+            self._rebuild_heap()
+
+    def update_on_put(self, key):
+        h = self._kh(key)
+        self._access_count.setdefault(h, 0)
+        tc = 16
+        t = _parse_tag(key, "token_count")
+        tc = int(t) if t else 16
+        self._token_counts[h] = tc
+        cost = max(1, tc)
+        p = self.inflation + 1.0 / cost
+        heapq.heappush(self._heap, (p, h))
+        self._priorities[h] = p
+
+    def update_on_force_evict(self, key):
+        h = self._kh(key)
+        if h in self._priorities:
+            self.inflation = max(self.inflation, self._priorities[h])
+            del self._priorities[h]
+        self._access_count.pop(h, None)
+        self._token_counts.pop(h, None)
+
+    @staticmethod
+    def _kh(key) -> Any:
+        return _kh(key)
+
+    def get_evict_candidates(self, cache_dict, num_candidates=1):
+        hash_to_key = {self._kh(k): k for k in cache_dict}
+        candidates = []
+        while self._heap and len(candidates) < num_candidates:
+            p, h = heapq.heappop(self._heap)
+            if h not in hash_to_key:
+                self._priorities.pop(h, None)
+                continue
+            latest = self._priorities.get(h)
+            if latest is not None and abs(latest - p) > 1e-9:
+                continue  # stale entry
+            key = hash_to_key[h]
+            candidates.append(key)
+            self._priorities.pop(h, None)
+            self.inflation = max(self.inflation, p)
+        # Fallback: use LRU if heap exhausted
+        if len(candidates) < num_candidates:
+            for k in cache_dict:
+                if k not in candidates:
+                    candidates.append(k)
+                    if len(candidates) >= num_candidates:
+                        break
+        return candidates
+
+    def _rebuild_heap(self) -> None:
+        clean: list[tuple[float, Any]] = []
+        for p, h in self._heap:
+            if h in self._priorities and abs(self._priorities[h] - p) < 1e-9:
+                clean.append((p, h))
+        self._heap = clean
+        heapq.heapify(self._heap)
+        self._stale_count = 0
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -918,6 +1324,10 @@ PROJ21_POLICIES: dict[str, type[BaseCachePolicy]] = {
     "proj21-hyperbolic": Proj21HyperbolicPolicy,
     "proj21-hybrid": Proj21HybridEvictionPolicy,
     "proj21-adaptive-hybrid": Proj21AdaptiveHybridPolicy,
+    "proj21-completion-aware": Proj21CompletionAwarePolicy,
+    "proj21-freq-guard": Proj21FreqGuardPolicy,
+    "proj21-lru-2": Proj21LRU2Policy,
+    "proj21-gdsf": Proj21GDSFPolicy,
 }
 
 

@@ -109,18 +109,14 @@ class EvictionPolicy(ABC):
     ) -> None:
         """Called when *block_id* is evicted from *tier*.
 
+        Default implementation tracks eviction count for automatic
+        pressure reporting (used by loading/prefetch policies).
+        Stateful policies that override this SHOULD call
+        ``super().on_evict(block_id, tier)`` to keep pressure
+        tracking accurate.
+
         Override to update ghost lists (ARC), remove from internal
         queues (LIRS, SLRU, GDSF), or clear per-block state.
-        """
-        ...
-
-    # ── internal pressure tracking (automatic for all strategies) ──
-
-    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
-        """Default: track eviction count for automatic pressure reporting.
-
-        Uses lazy init to avoid breaking existing __init__ chains.
-        Stateful policies that override this SHOULD call super().on_evict().
         """
         if not hasattr(self, '_evict_window'):
             self._evict_count = 0
