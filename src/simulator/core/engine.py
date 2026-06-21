@@ -203,17 +203,32 @@ class SimulationEngine:
             self._promote_block(bid)
 
     def _evict_if_needed(self) -> None:
-        """Evict blocks from GPU if it's full.
+        """Manage GPU tier: proactive demotion then reactive eviction.
 
-        The eviction policy selects victims; evicted blocks cascade
-        downward through CPU → NVMe → lost.
+        First, the migration policy proactively demotes cold/idle blocks
+        to free GPU headroom before pressure forces eviction.  Then the
+        eviction policy reactively evicts blocks if GPU is still full.
         """
         gpu_tier = self.hierarchy.tiers[GPU]
 
-        # Collect request ID sets for request-aware policies
         active_ids = frozenset(r.request_id for r in self._active_requests)
         finished_ids = frozenset(r.request_id for r in self._finished_requests)
 
+        # Phase 1: Proactive demotion (migration policy)
+        # Only run periodically to avoid ping-pong: demoted blocks
+        # get immediately re-promoted on next access if demotion is
+        # too aggressive.  Every 5 steps with a small batch is
+        # sufficient for cold-block detection.
+        if self._step % 5 == 0:
+            max_demote = max(1, gpu_tier.size // 16)
+            demote_candidates = self.migration.select_for_demotion(
+                gpu_tier, self.hierarchy, max_demote,
+            )
+            for bid in demote_candidates:
+                if bid in gpu_tier.blocks:
+                    self._evict_from_gpu(bid)
+
+        # Phase 2: Reactive eviction (eviction policy)
         while gpu_tier.is_full:
             victim_id = self.eviction.select_victim(
                 gpu_tier, self.hierarchy,
