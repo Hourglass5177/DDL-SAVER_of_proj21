@@ -222,8 +222,9 @@ class AdaptiveChunkLoading(LoadingPolicy):
         return min(1.0, self._load_count / max(1, self._load_count + 10))
 
     def set_eviction_pressure(self, pressure: float) -> None:
-        # Blend external signal with self-tracked rate
-        self._eviction_rate = max(self._eviction_rate, pressure)
+        # Blend external signal with self-tracked rate (EMA, not max)
+        alpha = 0.5
+        self._eviction_rate = alpha * pressure + (1 - alpha) * self._eviction_rate
 
     def get_stats(self) -> dict:
         return {
@@ -691,10 +692,9 @@ class BandwidthAdaptiveLoading(LoadingPolicy):
         self.target_latency_us = target_latency_us
         self.min_chunk = min_chunk
         self.max_chunk = max_chunk
-        # State
-        self._latency_ema_us: float = 100.0  # start with optimistic estimate
+        # State — track per-token latency, not per-block
+        self._latency_per_token_ema_us: float = 5.0  # start optimistic
         self._load_count: int = 0
-        self._total_latency: float = 0.0
 
     # ── core API ──
 
@@ -716,20 +716,15 @@ class BandwidthAdaptiveLoading(LoadingPolicy):
         model_cfg: "ModelConfig",
         current_step: int | None = None,
     ) -> int:
-        # Model effective bandwidth from observed latency
+        # Estimate effective bandwidth from per-token latency EMA.
+        # _latency_per_token_ema_us is updated in on_load() from
+        # observed (size_bytes / token_count) / bandwidth.
         bytes_per_token = model_cfg.bytes_per_token
-        if bytes_per_token <= 0:
+        if bytes_per_token <= 0 or self._latency_per_token_ema_us <= 0:
             return self.min_chunk
 
-        # bw_bytes_per_us = bytes_per_token / observed_latency_per_token_us
-        # Observed latency for 1 token: _latency_ema_us / avg_tokens_per_load
-        avg_tokens = max(1, self._load_count)
-        latency_per_token = self._latency_ema_us / max(1, avg_tokens)
-
-        if latency_per_token <= 0:
-            return self.min_chunk
-
-        bw_bytes_per_us = bytes_per_token / latency_per_token
+        # bw = bytes_per_token / latency_per_token
+        bw_bytes_per_us = bytes_per_token / self._latency_per_token_ema_us
         chunk_bytes = self.target_latency_us * bw_bytes_per_us
         chunk_tokens = int(chunk_bytes / bytes_per_token)
 
@@ -740,23 +735,21 @@ class BandwidthAdaptiveLoading(LoadingPolicy):
     def on_load(self, block_id: int, from_tier: int, size_bytes: int,
                 current_step: int) -> None:
         self._load_count += 1
-        # Estimate latency from tier-appropriate bandwidth
-        # CPU: ~16 GB/s, NVMe: ~4 GB/s
+        # Compute per-token latency from observed transfer
         bw_gbps = 16.0 if from_tier == CPU else 4.0
-        est_latency = size_bytes / (bw_gbps * 1000.0)  # μs
+        est_total_latency = size_bytes / (bw_gbps * 1000.0)  # μs
+        # Assume ~16 tokens per block for per-token latency estimate
+        per_token_us = est_total_latency / 16.0
         alpha = 0.3
-        self._latency_ema_us = alpha * est_latency + (1 - alpha) * self._latency_ema_us
-        self._total_latency += est_latency
+        self._latency_per_token_ema_us = (
+            alpha * per_token_us + (1 - alpha) * self._latency_per_token_ema_us
+        )
 
     def get_stats(self) -> dict:
         return {
             "load_count": self._load_count,
-            "latency_ema_us": round(self._latency_ema_us, 2),
+            "latency_per_token_ema_us": round(self._latency_per_token_ema_us, 2),
             "target_latency_us": self.target_latency_us,
-            "avg_latency_us": (
-                round(self._total_latency / self._load_count, 2)
-                if self._load_count else 0.0
-            ),
         }
 
 
@@ -888,6 +881,8 @@ class CompletionAwareLoading(LoadingPolicy):
         self._inner = inner or LoadOrRecompute()
         self._load_count: int = 0
         self._skip_count: int = 0
+        # Track per-request access counts as proxy for decode progress
+        self._req_accesses: dict[str, int] = {}
 
     def should_load(
         self,
@@ -911,10 +906,12 @@ class CompletionAwareLoading(LoadingPolicy):
             self._skip_count += 1
             return False
 
-        # Near-completion: estimate remaining tokens
-        # Shared blocks (ref_count > 0) still worth loading even near completion
-        if block.ref_count <= 1 and active_request_ids is not None:
-            if block.request_id not in active_request_ids:
+        # Near-completion: skip private blocks if request has been active
+        # for > near_threshold accesses (proxy for decode progress).
+        # Shared blocks (ref_count > 0) still worth loading.
+        if block.ref_count <= 1:
+            accesses = self._req_accesses.get(block.request_id, 0)
+            if accesses > self.near_threshold:
                 self._skip_count += 1
                 return False
 
@@ -923,6 +920,18 @@ class CompletionAwareLoading(LoadingPolicy):
             block_id, current_tier, hierarchy, model_cfg,
             active_request_ids, finished_request_ids, current_step,
         )
+
+    def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        block = tier.blocks.get(block_id)
+        if block is not None:
+            rid = block.request_id
+            self._req_accesses[rid] = self._req_accesses.get(rid, 0) + 1
+            # Prune finished entries periodically
+            if len(self._req_accesses) > 1000:
+                self._req_accesses = dict(
+                    sorted(self._req_accesses.items(), key=lambda x: x[1])[-500:]
+                )
+        self._inner.on_access(block_id, tier, current_step)
 
     def chunk_size(
         self,
@@ -1307,6 +1316,7 @@ class AdaptiveLoadOrRecompute(LoadingPolicy):
         self._recompute_regret: float = 0.0
         self._margin_history: list[float] = []
         self._by_source: dict[str, dict[str, int]] = {}
+        self._last_seen_step: int = 0
 
     # ── core API ──
 
@@ -1396,13 +1406,15 @@ class AdaptiveLoadOrRecompute(LoadingPolicy):
         # Block was evicted from GPU.  If we loaded it, was it worth it?
         log = self._decision_log.get(block_id)
         if log is not None and log["decision"] == "load":
-            # We loaded this block, but it was evicted — regret for loading
-            steps = 1  # would compute actual residency in real system
-            if steps < 10:
+            # Compute actual residency: steps between load decision and eviction
+            residency = max(1, self._last_seen_step - log.get("step", 0))
+            if residency < 10:
                 # Short residency → loading was wasteful
-                self._load_regret += 0.5
+                regret = 0.5 * (1.0 - residency / 10.0)  # scale by how short
+                self._load_regret += max(0.05, regret)
 
     def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        self._last_seen_step = current_step
         # Every N accesses, update safety_margin via EG
         total = self._load_count + self._recompute_count
         if total > 0 and total % 20 == 0:
