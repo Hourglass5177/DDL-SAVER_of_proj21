@@ -160,6 +160,10 @@ class SimulationEngine:
             if req.phase == Phase.FINISHED:
                 continue
 
+            # Skip stalled requests (e.g., waiting for tool call result)
+            if req.stall_until_step > 0 and self._step < req.stall_until_step:
+                continue
+
             # --- READ: access all allocated blocks (attention over history) ---
             for bid in req.allocated_blocks:
                 self._access_block(bid, req.request_id)

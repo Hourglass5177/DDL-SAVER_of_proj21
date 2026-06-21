@@ -281,6 +281,7 @@ class RequestEnqueued(KVEvent):
     shapes: List[List[int]] = field(default_factory=lambda: [[28, 16, 128]])
     chunk_hashes: List[str] = field(default_factory=list)
     group_idx: Optional[int] = None
+    stall_until_step: int = 0
 
     @classmethod
     def _from_dict(cls, d: dict) -> "RequestEnqueued":
@@ -298,6 +299,7 @@ class RequestEnqueued(KVEvent):
             shapes=d.get("shapes", [[28, 16, 128]]),
             chunk_hashes=d.get("chunk_hashes", []),
             group_idx=d.get("group_idx"),
+            stall_until_step=d.get("stall_until_step", 0),
             _extensions=ext,
         )
 

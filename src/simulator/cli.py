@@ -293,6 +293,8 @@ Examples:
                         help="Relative standard deviation of response length (multi-turn-dialogue)")
     parser.add_argument("--arrival-interval", type=int, default=None,
                         help="Arrival interval in simulation steps (trace scenarios)")
+    parser.add_argument("--inter-turn-gap", type=int, default=None,
+                        help="Gap between chat turns for block cooldown (multi-turn-dialogue)")
     # -- Agent
     parser.add_argument("--tool-desc-tokens", type=int, default=None,
                         help="Tool description length in tokens (agent-tool-call)")
@@ -300,11 +302,15 @@ Examples:
                         help="Tool result length in tokens (agent-tool-call)")
     parser.add_argument("--post-tool-tokens", type=int, default=None,
                         help="Post-tool response length in tokens (agent-tool-call)")
+    parser.add_argument("--tool-call-delay", type=int, default=None,
+                        help="Tool call stall duration in steps (agent-tool-call)")
     # -- RAG
     parser.add_argument("--doc-tokens", type=int, default=None,
                         help="Document length in tokens (rag-long-doc)")
     parser.add_argument("--num-queries", type=int, default=None,
                         help="Number of queries (rag-long-doc, default overridden by num-requests)")
+    parser.add_argument("--response-tokens-std", type=float, default=None,
+                        help="Relative stddev of response length (rag-long-doc, multi-turn-dialogue)")
     # -- Zipf
     parser.add_argument("--alpha", type=float, default=None,
                         help="Zipf alpha parameter (zipf-stress)")
@@ -316,6 +322,15 @@ Examples:
                         help="Blocks allocated per request (zipf-stress)")
     parser.add_argument("--output-len", type=int, default=None,
                         help="Decode length per request (zipf-stress)")
+    parser.add_argument("--burst-ratio", type=float, default=None,
+                        help="Fraction of requests arriving at step=1 (zipf-stress)")
+    # -- Burst-and-idle
+    parser.add_argument("--burst-size", type=int, default=None,
+                        help="Requests per burst (burst-and-idle)")
+    parser.add_argument("--num-bursts", type=int, default=None,
+                        help="Number of burst waves (burst-and-idle)")
+    parser.add_argument("--idle-steps", type=int, default=None,
+                        help="Steps between bursts (burst-and-idle)")
     # -- Beam search
     parser.add_argument("--num-beams", type=int, default=None,
                         help="Number of beams (beam-search)")
@@ -385,9 +400,11 @@ def _collect_trace_params(args: argparse.Namespace) -> Dict[str, Any]:
         "response_tokens": "response_tokens",
         "response_tokens_std": "response_tokens_std",
         "arrival_interval": "arrival_interval",
+        "inter_turn_gap": "inter_turn_gap",
         "tool_desc_tokens": "tool_desc_tokens",
         "tool_result_tokens": "tool_result_tokens",
         "post_tool_tokens": "post_tool_tokens",
+        "tool_call_delay": "tool_call_delay",
         "doc_tokens": "doc_tokens",
         "num_queries": "num_queries",
         "alpha": "alpha",
@@ -396,6 +413,10 @@ def _collect_trace_params(args: argparse.Namespace) -> Dict[str, Any]:
         "num_cold_blocks": "num_cold_blocks",
         "blocks_per_request": "blocks_per_request",
         "output_len": "output_len",
+        "burst_ratio": "burst_ratio",
+        "burst_size": "burst_size",
+        "num_bursts": "num_bursts",
+        "idle_steps": "idle_steps",
         # -- Beam search
         "num_beams": "num_beams",
         "prompt_tokens": "prompt_tokens",

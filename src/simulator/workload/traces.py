@@ -111,6 +111,7 @@ def _make_record(
     shapes: List[List[int]] | None = None,
     prev_hash: str = NONE_HASH,
     decode_segments: List[Tuple[int, int]] | None = None,
+    stall_until_step: int = 0,
 ) -> RequestEnqueued:
     """Build one RequestEnqueued event from content segments.
 
@@ -164,6 +165,7 @@ def _make_record(
         dtypes=list(dtypes),
         shapes=[list(s) for s in shapes],
         chunk_hashes=all_hashes,
+        stall_until_step=stall_until_step,
     )
 
 
@@ -187,6 +189,7 @@ def generate_multi_turn_dialogue(
     response_tokens_std: float = 0.3,
     block_size: int = 16,
     arrival_interval: int = 10,
+    inter_turn_gap: int = 20,
     seed: int = 42,
 ) -> List[RequestEnqueued]:
     """Multi-turn dialogue trace — LMCache lookup-hash format.
@@ -215,13 +218,10 @@ def generate_multi_turn_dialogue(
     rng = random.Random(seed)
     records: List[dict] = []
 
-    turn_duration = response_tokens
+    turn_duration = response_tokens + inter_turn_gap
     session_stride = (turn_duration + arrival_interval) // max(1, num_sessions)
 
     for session in range(num_sessions):
-        # Each turn contributes two content segments: query + response
-        # We pre-allocate content ids so session 0 turn 0 gets (1,2),
-        # turn 1 gets (3,4), etc.
         base_cid = 1 + session * turns * 2
         accumulated_segments: List[Tuple[int, int]] = [(0, system_prompt_tokens)]
         session_offset = session * session_stride
@@ -231,14 +231,11 @@ def generate_multi_turn_dialogue(
             cid_query = base_cid + turn * 2
             cid_response = base_cid + turn * 2 + 1
 
-            # Vary response length per turn to simulate real conversation
-            # variance (gauss with std = response_tokens_std * base)
             actual_output = max(
                 block_size,
                 int(rng.gauss(response_tokens, response_tokens * response_tokens_std)),
             )
 
-            # This turn's prompt: accumulated history + this query
             prompt_segments = accumulated_segments + [(cid_query, query_tokens)]
             arrival = session_offset + turn * (turn_duration + arrival_interval) + 1
 
@@ -250,7 +247,6 @@ def generate_multi_turn_dialogue(
                 arrival_step=arrival,
             ))
 
-            # Update accumulated segments for next turn
             accumulated_segments.append((cid_query, query_tokens))
             accumulated_segments.append((cid_response, actual_output))
 
@@ -264,6 +260,7 @@ def generate_rag_long_doc(
     num_queries: int = 16,
     query_tokens: int = 64,
     response_tokens: int = 128,
+    response_tokens_std: float = 0.5,
     block_size: int = 16,
     arrival_interval: int = 5,
     seed: int = 42,
@@ -296,10 +293,15 @@ def generate_rag_long_doc(
         arrival += rng.randint(-2, 2)
         arrival = max(1, arrival)
 
+        actual_output = max(
+            block_size,
+            int(rng.gauss(response_tokens, response_tokens * response_tokens_std)),
+        )
+
         records.append(_make_record(
             request_id=rid,
             segments=[(0, doc_tokens), (q + 1, query_tokens)],
-            output_len=response_tokens,
+            output_len=actual_output,
             chunk_size=block_size,
             arrival_step=arrival,
         ))
@@ -320,6 +322,7 @@ def generate_agent_tool_call(
     post_tool_tokens: int = 128,
     block_size: int = 16,
     arrival_interval: int = 15,
+    tool_call_delay: int = 40,
     seed: int = 42,
 ) -> List[RequestEnqueued]:
     """Agent tool-call trace — LMCache lookup-hash format.
@@ -351,7 +354,6 @@ def generate_agent_tool_call(
     session_stride = (turn_duration + arrival_interval) // max(1, num_sessions)
 
     for session in range(num_sessions):
-        # Content ids: system=0, tool_desc=1, then 4 per turn
         base_cid = 2 + session * turns * 4
         fixed_segments: List[Tuple[int, int]] = [
             (0, system_prompt_tokens),
@@ -371,20 +373,25 @@ def generate_agent_tool_call(
             phase1_segments = accumulated_segments + [(cid_q, query_tokens)]
             arrival = session_offset + turn * (turn_duration + arrival_interval) + 1
 
+            # Phase 1 stalls after generating response_tokens,
+            # simulating tool call round-trip latency
+            stall_until = arrival + response_tokens + tool_call_delay
+
             records.append(_make_record(
                 request_id=f"{rid}-phase1",
                 segments=phase1_segments,
                 output_len=response_tokens,
                 chunk_size=block_size,
                 arrival_step=arrival,
+                stall_until_step=stall_until,
             ))
 
-            # Phase 2: phase1 + response + tool_result → post-tool response
+            # Phase 2 arrives after the tool call completes
             phase2_segments = (
                 phase1_segments
                 + [(cid_r, response_tokens), (cid_t, tool_result_tokens)]
             )
-            arrival2 = arrival + response_tokens + 1
+            arrival2 = stall_until + 1
 
             records.append(_make_record(
                 request_id=f"{rid}-phase2",
@@ -415,6 +422,7 @@ def generate_zipf_stress(
     output_len: int = 64,
     alpha: float = 1.2,
     arrival_rate: float = 3.0,
+    burst_ratio: float = 0.3,
     block_size: int = 16,
     seed: int = 42,
 ) -> List[RequestEnqueued]:
@@ -448,13 +456,17 @@ def generate_zipf_stress(
     total_w = sum(weights)
     probs = [w / total_w for w in weights]
 
+    num_burst = max(0, int(num_requests * burst_ratio))
     current_step = 1
-    _next_cold_cid = num_hot_blocks  # cold cids start after hot pool
+    _next_cold_cid = num_hot_blocks
 
     for req_idx in range(num_requests):
         rid = f"zipf-req-{req_idx:04d}"
-        arrival = current_step
-        current_step += max(1, int(rng.expovariate(1.0 / arrival_rate)))
+        if req_idx < num_burst:
+            arrival = 1  # burst at step 1
+        else:
+            arrival = current_step
+            current_step += max(1, int(rng.expovariate(1.0 / arrival_rate)))
 
         # Select logical block ids from the Zipf distribution
         chosen = set()
@@ -608,6 +620,51 @@ def generate_beam_search(
     return records
 
 
+def generate_burst_and_idle(
+    *,
+    burst_size: int = 12,
+    num_bursts: int = 3,
+    prompt_tokens: int = 256,
+    response_tokens: int = 128,
+    idle_steps: int = 100,
+    block_size: int = 16,
+    seed: int = 42,
+) -> List[RequestEnqueued]:
+    """Burst-and-idle trace — alternating GPU pressure and quiet periods.
+
+    **Real scenario**: Batch API processing where requests arrive in
+    waves (e.g., scheduled batch jobs, traffic spikes followed by lulls).
+
+    **Pattern**: burst → idle → burst → idle → burst.
+    During idle periods, proactive demotion can safely move cold blocks
+    down.  When the next burst hits, the cache should still have hot
+    blocks from the previous burst.
+
+    **Cache stress**: Burst arrivals create acute GPU pressure.  Idle
+    periods provide migration opportunities.  Poor policies evict
+    everything during the burst and have nothing during idle.
+    """
+    rng = random.Random(seed)
+    records: List[dict] = []
+    cid = 0
+
+    for burst_idx in range(num_bursts):
+        burst_start = burst_idx * (response_tokens + idle_steps) + 1
+        for b in range(burst_size):
+            cid += 1
+            # Each request has a unique prompt but share pattern
+            records.append(_make_record(
+                request_id=f"burst-{burst_idx:02d}-req-{b:03d}",
+                segments=[(cid, prompt_tokens)],
+                output_len=response_tokens,
+                chunk_size=block_size,
+                arrival_step=burst_start + rng.randint(0, 3),
+            ))
+
+    records.sort(key=lambda r: r.timestamp)
+    return records
+
+
 # ──────────────────────────────────────────────
 #  Registry
 # ──────────────────────────────────────────────
@@ -649,6 +706,7 @@ TRACE_METADATA: Dict[str, TraceMeta] = {
             response_tokens=256,
             response_tokens_std=0.3,
             arrival_interval=10,
+            inter_turn_gap=20,
         ),
         param_descriptions=dict(
             num_sessions="并发对话会话数, 模拟多个用户同时对话",
@@ -658,6 +716,7 @@ TRACE_METADATA: Dict[str, TraceMeta] = {
             response_tokens="每轮模型回复平均长度 (tokens)",
             response_tokens_std="回复长度相对标准差 (0=固定, 0.3=±30%)",
             arrival_interval="轮次间固定间隔 (simulation steps)",
+            inter_turn_gap="轮间用户思考间隙 (steps), 历史块在此期间冷却",
         ),
         scene_diagram_mermaid="""\
 sequenceDiagram
@@ -697,13 +756,15 @@ sequenceDiagram
             num_queries=16,
             query_tokens=64,
             response_tokens=128,
+            response_tokens_std=0.5,
             arrival_interval=5,
         ),
         param_descriptions=dict(
             doc_tokens="共享文档长度 (tokens)",
             num_queries="基于该文档的查询数量",
             query_tokens="每查询长度 (tokens)",
-            response_tokens="每回复长度 (tokens)",
+            response_tokens="每回复平均长度 (tokens)",
+            response_tokens_std="回复长度标准差 (0.5=±50%变化, 产生早完成/晚完成差异)",
             arrival_interval="请求间到达间隔 (steps)",
         ),
         scene_diagram_mermaid="""\
@@ -748,6 +809,7 @@ sequenceDiagram
             response_tokens=256,
             post_tool_tokens=128,
             arrival_interval=15,
+            tool_call_delay=40,
         ),
         param_descriptions=dict(
             num_sessions="并发 Agent 会话数",
@@ -759,6 +821,7 @@ sequenceDiagram
             response_tokens="工具调用阶段模型输出长度 (tokens)",
             post_tool_tokens="工具结果处理后输出长度 (tokens)",
             arrival_interval="轮次间隔 (steps)",
+            tool_call_delay="工具调用等待延迟 (steps), phase1完成后stall至此",
         ),
         scene_diagram_mermaid="""\
 sequenceDiagram
@@ -798,6 +861,7 @@ sequenceDiagram
             output_len=64,
             alpha=1.2,
             arrival_rate=3.0,
+            burst_ratio=0.3,
         ),
         param_descriptions=dict(
             num_requests="请求总数",
@@ -807,11 +871,51 @@ sequenceDiagram
             output_len="每请求 decode 步数",
             alpha="Zipf 参数 (越小越集中, 典型值 0.8~1.5)",
             arrival_rate="Poisson 到达率",
+            burst_ratio="突发比例 (前N个请求同时到达 step=1)",
         ),
         scene_diagram_mermaid="""\
 pie title Zipf Access Distribution (α=1.2)
     "Hot 100 blocks" : 80
     'Cold 4900 blocks' : 20""",
+    ),
+    "burst_and_idle": TraceMeta(
+        name="burst_and_idle",
+        label="突发-空闲交替",
+        description="请求分批集中到达, 批次间有长空闲期, 模拟批量API处理",
+        real_scenario="定时批量推理 / 流量波峰波谷 / 离线评测任务",
+        evaluation_purpose=(
+            "测试迁移策略在空闲期主动降级冷块、在突发期保留热块的能力。"
+            "ProactiveDemotion 应在空闲时安全降级, 突发时 GPU 仍保留热数据。"
+        ),
+        lru_failure_mode=(
+            "LRU 在突发时将所有块视为同等热度, 空闲时不主动降级, "
+            "导致下一波突发时 GPU 空间被冷块占满, 新块立即被驱逐。"
+        ),
+        default_params=dict(
+            burst_size=12,
+            num_bursts=3,
+            prompt_tokens=256,
+            response_tokens=128,
+            idle_steps=100,
+        ),
+        param_descriptions=dict(
+            burst_size="每波突发的请求数",
+            num_bursts="突发波次数",
+            prompt_tokens="每个请求的 prompt 长度 (tokens)",
+            response_tokens="每个请求的输出长度 (tokens)",
+            idle_steps="突发间的空闲步数",
+        ),
+        scene_diagram_mermaid="""\
+gantt
+    title Burst-Idle Pattern
+    dateFormat X
+    axisFormat %s
+    section GPU Load
+    Burst 1 (12 reqs) :0, 128
+    Idle 1            :128, 228
+    Burst 2 (12 reqs) :228, 356
+    Idle 2            :356, 456
+    Burst 3 (12 reqs) :456, 584""",
     ),
     "beam_search": TraceMeta(
         name="beam_search",
@@ -871,6 +975,7 @@ GENERATORS: Dict[str, Any] = {
     "agent_tool_call": generate_agent_tool_call,
     "zipf_stress": generate_zipf_stress,
     "beam_search": generate_beam_search,
+    "burst_and_idle": generate_burst_and_idle,
 }
 
 
@@ -955,6 +1060,7 @@ def records_to_requests(records: Union[List[RequestEnqueued], List[dict]]) -> Li
             ),
             chunk_hashes=hashes,
             group_idx=group_idx,
+            stall_until_step=rec.stall_until_step if isinstance(rec, RequestEnqueued) else rec.get("stall_until_step", 0),
         ))
     requests.sort(key=lambda r: r.arrival_step)
     return requests

@@ -6,6 +6,7 @@ from src.simulator.workload.traces import (
     GENERATORS,
     compute_trace_stats,
     generate_beam_search,
+    generate_burst_and_idle,
     generate_multi_turn_dialogue,
     generate_rag_long_doc,
     generate_trace,
@@ -20,6 +21,7 @@ EXPECTED_TRACES = {
     "agent_tool_call",
     "zipf_stress",
     "beam_search",
+    "burst_and_idle",
 }
 
 
@@ -84,6 +86,17 @@ EXPECTED_TRACES = {
                 prune_ratio=0.5,
                 prune_at_step=16,
                 branch_beams=1,
+                block_size=16,
+            ),
+        ),
+        (
+            "burst_and_idle",
+            dict(
+                burst_size=3,
+                num_bursts=2,
+                prompt_tokens=32,
+                response_tokens=16,
+                idle_steps=20,
                 block_size=16,
             ),
         ),
