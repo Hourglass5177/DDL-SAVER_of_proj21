@@ -80,6 +80,7 @@ from src.simulator.policy.eviction import (
     CacheLib2QEviction,
     ARCEviction,
     MQEviction,
+    AdaptiveHybridEviction,
 )
 from src.simulator.policy.placement import AlwaysGPUPlacement
 from src.simulator.policy.migration import PromoteOnAccess
@@ -110,6 +111,7 @@ EVICTION_POLICIES: Dict[str, type] = {
     "cachelib-2q": CacheLib2QEviction,
     "arc": ARCEviction,
     "mq": MQEviction,
+    "adaptive-hybrid": AdaptiveHybridEviction,
 }
 
 LOADING_POLICIES: Dict[str, type] = {

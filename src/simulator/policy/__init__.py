@@ -30,6 +30,7 @@ from src.simulator.policy.eviction import (
     CostAwareEviction,
     FreqGuardEviction,
     PinnedAwareWrapper,
+    AdaptiveHybridEviction,
 )
 from src.simulator.policy.placement import AlwaysGPUPlacement
 from src.simulator.policy.migration import (
@@ -77,6 +78,7 @@ __all__ = [
     "CostAwareEviction",
     "FreqGuardEviction",
     "PinnedAwareWrapper",
+    "AdaptiveHybridEviction",
     # placement
     "AlwaysGPUPlacement",
     # migration

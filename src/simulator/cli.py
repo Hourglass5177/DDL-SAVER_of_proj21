@@ -71,6 +71,7 @@ from src.simulator.policy.eviction import (
     CostAwareEviction,
     FreqGuardEviction,
     PinnedAwareWrapper,
+    AdaptiveHybridEviction,
 )
 from src.simulator.policy.placement import (
     AlwaysGPUPlacement,
@@ -119,6 +120,7 @@ EVICTION_POLICIES: Dict[str, type] = {
     "pinned-lru": lambda: PinnedAwareWrapper(LRUEviction()),
     "pinned-arc": lambda: PinnedAwareWrapper(ARCEviction()),
     "pinned-hybrid": lambda: PinnedAwareWrapper(HybridEviction()),
+    "adaptive-hybrid": AdaptiveHybridEviction,
 }
 
 PLACEMENT_POLICIES: Dict[str, type] = {
