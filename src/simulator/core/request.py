@@ -38,6 +38,7 @@ class Request:
     finished_step: int = -1              # step when request completed
     chunk_hashes: List[str] = field(default_factory=list)  # LMCache chain-prefix hashes
     group_idx: int | None = None  # KV cache group index
+    stall_until_step: int = 0     # if >0, request pauses decode until this step
 
     @property
     def total_tokens(self) -> int:
