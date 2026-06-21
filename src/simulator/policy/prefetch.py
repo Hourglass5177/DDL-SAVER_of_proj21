@@ -234,6 +234,9 @@ class NextTokenPrefetch(PrefetchPolicy):
     def on_prefetch_waste(self, block_id: int, current_step: int) -> None:
         self._waste += 1
 
+    def get_prefetch_pressure(self) -> float:
+        return min(1.0, self._issued / max(1, self._issued + 20))
+
     def get_stats(self) -> dict:
         total = self._issued
         return {
@@ -319,6 +322,9 @@ class PriorityAwarePrefetch(PrefetchPolicy):
 
     def on_prefetch_waste(self, block_id: int, current_step: int) -> None:
         self._waste += 1
+
+    def get_prefetch_pressure(self) -> float:
+        return min(1.0, self._issued / max(1, self._issued + 20))
 
     def get_stats(self) -> dict:
         total = self._issued
@@ -434,6 +440,9 @@ class PredictivePrefetch(PrefetchPolicy):
 
     def on_prefetch_waste(self, block_id: int, current_step: int) -> None:
         self._waste += 1
+
+    def get_prefetch_pressure(self) -> float:
+        return min(1.0, self._issued / max(1, self._issued + 20))
 
     def get_stats(self) -> dict:
         total = self._issued
@@ -652,12 +661,15 @@ class BudgetAwarePrefetch(PrefetchPolicy):
 
     def on_prefetch_issued(self, block_ids: List[int], current_step: int) -> None:
         self._issued += len(block_ids)
+        self._inner.on_prefetch_issued(block_ids, current_step)
 
     def on_prefetch_hit(self, block_id: int, current_step: int) -> None:
         self._hits += 1
+        self._inner.on_prefetch_hit(block_id, current_step)
 
     def on_prefetch_waste(self, block_id: int, current_step: int) -> None:
         self._waste += 1
+        self._inner.on_prefetch_waste(block_id, current_step)
 
     def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
         self._inner.on_access(block_id, tier, current_step)
@@ -870,12 +882,15 @@ class CompletionAwarePrefetch(PrefetchPolicy):
 
     def on_prefetch_issued(self, block_ids: List[int], current_step: int) -> None:
         self._issued += len(block_ids)
+        self._inner.on_prefetch_issued(block_ids, current_step)
 
     def on_prefetch_hit(self, block_id: int, current_step: int) -> None:
         self._hits += 1
+        self._inner.on_prefetch_hit(block_id, current_step)
 
     def on_prefetch_waste(self, block_id: int, current_step: int) -> None:
         self._waste += 1
+        self._inner.on_prefetch_waste(block_id, current_step)
 
     def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
         self._inner.on_access(block_id, tier, current_step)
@@ -1118,6 +1133,11 @@ class HybridPrefetch(PrefetchPolicy):
     def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
         self._access_window.append(block_id)
         self._access_freq[block_id] = self._access_freq.get(block_id, 0) + 1
+        # Prune old entries to prevent unbounded memory growth
+        if len(self._access_freq) > 2000:
+            # Keep only the top 1000 most-accessed blocks
+            top = sorted(self._access_freq.items(), key=lambda x: x[1], reverse=True)[:1000]
+            self._access_freq = dict(top)
 
     def on_prefetch_issued(self, block_ids: List[int], current_step: int) -> None:
         self._issued += len(block_ids)
@@ -1196,12 +1216,14 @@ class AdaptivePrefetch(PrefetchPolicy):
         self.exploration_rate = exploration_rate
         self._inner: PrefetchPolicy = inner or PriorityAwarePrefetch()
 
-        # EMA tracking
+        # Windowed tracking (last N events, not cumulative)
         self._hit_rate_ema: float = 0.0
         self._waste_rate_ema: float = 0.0
         self._issued: int = 0
         self._hits: int = 0
         self._waste: int = 0
+        self._recent_hits: int = 0
+        self._recent_waste: int = 0
         self._steps: int = 0
         self._alpha_history: list[float] = []
 
@@ -1249,20 +1271,18 @@ class AdaptivePrefetch(PrefetchPolicy):
 
     def on_prefetch_issued(self, block_ids: List[int], current_step: int) -> None:
         self._issued += len(block_ids)
+        self._inner.on_prefetch_issued(block_ids, current_step)
 
     def on_prefetch_hit(self, block_id: int, current_step: int) -> None:
         self._hits += 1
-        # Update EMA
-        total = max(1, self._issued)
-        alpha_ema = 0.3
-        self._hit_rate_ema = alpha_ema * (self._hits / total) + (1 - alpha_ema) * self._hit_rate_ema
+        self._inner.on_prefetch_hit(block_id, current_step)
+        # Update EMA using windowed rate (last N steps, not cumulative)
+        self._recent_hits += 1
 
     def on_prefetch_waste(self, block_id: int, current_step: int) -> None:
         self._waste += 1
-        # Update EMA
-        total = max(1, self._issued)
-        alpha_ema = 0.3
-        self._waste_rate_ema = alpha_ema * (self._waste / total) + (1 - alpha_ema) * self._waste_rate_ema
+        self._inner.on_prefetch_waste(block_id, current_step)
+        self._recent_waste += 1
 
     def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
         self._inner.on_access(block_id, tier, current_step)
@@ -1273,14 +1293,29 @@ class AdaptivePrefetch(PrefetchPolicy):
     # ── control logic ──
 
     def _update_alpha(self) -> None:
-        """PI-style control update for α."""
+        """PI-style control update for α using windowed hit/waste rates."""
         self._alpha_history.append(self.alpha)
+
+        # Compute windowed rates (last update_interval worth of events)
+        window_total = max(1, self._recent_hits + self._recent_waste)
+        window_hit_rate = self._recent_hits / window_total
+        window_waste_rate = self._recent_waste / window_total
+
+        # EMA smooth the windowed rates
+        alpha_ema = 0.5
+        if self._recent_hits + self._recent_waste > 0:
+            self._hit_rate_ema = alpha_ema * window_hit_rate + (1 - alpha_ema) * self._hit_rate_ema
+            self._waste_rate_ema = alpha_ema * window_waste_rate + (1 - alpha_ema) * self._waste_rate_ema
+
+        # Reset window counters
+        self._recent_hits = 0
+        self._recent_waste = 0
 
         error = 0.0
         if self._waste_rate_ema > self.waste_threshold:
-            error -= (self._waste_rate_ema - self.waste_threshold)  # too aggressive
+            error -= (self._waste_rate_ema - self.waste_threshold)
         if self._hit_rate_ema < self.hit_target:
-            error += (self.hit_target - self._hit_rate_ema)  # too conservative
+            error += (self.hit_target - self._hit_rate_ema)
 
         # Adaptive step size: larger error → larger step
         step = 0.05 * (1.0 + abs(error) * 2.0)
