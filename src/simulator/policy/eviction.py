@@ -1965,14 +1965,10 @@ class AdaptiveHybridEviction(EvictionPolicy):
     # ── analysis interface ────────────────────────────────────────
 
     def set_loading_pressure(self, pressure: float) -> None:
-        """Adapt cost-weight based on loading activity.
-
-        When loading is heavily recomputing (high pressure), increase
-        the cost dimension's effective weight to protect expensive blocks.
-        """
-        # Scale w_cost by loading pressure: up to +50% when pressure=1.0
+        """Adapt cost-weight based on loading activity."""
         boost = 1.0 + pressure * 0.5
-        self.w_cost = min(0.5, self.w_cost * boost)
+        if "cost" in self.weights:
+            self.weights["cost"] = min(0.5, self.weights["cost"] * boost)
 
     def get_adaptive_stats(self) -> dict:
         """Return adaptive learning statistics."""
