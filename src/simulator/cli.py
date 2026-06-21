@@ -67,6 +67,10 @@ from src.simulator.policy.eviction import (
     CacheLib2QEviction,
     ARCEviction,
     MQEviction,
+    PhaseAwareEviction,
+    CostAwareEviction,
+    FreqGuardEviction,
+    PinnedAwareWrapper,
 )
 from src.simulator.policy.placement import (
     AlwaysGPUPlacement,
@@ -108,6 +112,13 @@ EVICTION_POLICIES: Dict[str, type] = {
     "cachelib-2q": CacheLib2QEviction,
     "arc": ARCEviction,
     "mq": MQEviction,
+    "phase-aware": PhaseAwareEviction,
+    "cost-aware": CostAwareEviction,
+    "freq-guard": FreqGuardEviction,
+    "pinned": lambda: PinnedAwareWrapper(LRUEviction()),
+    "pinned-lru": lambda: PinnedAwareWrapper(LRUEviction()),
+    "pinned-arc": lambda: PinnedAwareWrapper(ARCEviction()),
+    "pinned-hybrid": lambda: PinnedAwareWrapper(HybridEviction()),
 }
 
 PLACEMENT_POLICIES: Dict[str, type] = {
