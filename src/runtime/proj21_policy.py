@@ -618,6 +618,120 @@ LOAD_POLICIES: dict[str, type[Proj21LoadingPolicy]] = {
 }
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# Prefetch policy layer — proactive cache warming at request arrival
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class Proj21PrefetchPolicy:
+    """Prefetch policy — decides which chunks to proactively warm.
+
+    Called when a request arrives (via ``get_num_new_matched_tokens``).
+    Returns a list of chunk hashes to prefetch-lookup from LMCache.
+    The actual retrieval is handled by LMCache's async load path.
+    """
+
+    def prefetch_candidates(self, request_chunk_hashes: list[str],
+                            lookup_fn) -> int:
+        """Return number of chunks to prefetch-lookup for this request.
+
+        Args:
+            request_chunk_hashes: The chunk hashes this request will need.
+            lookup_fn: LMCache's lookup function to trigger retrieval.
+
+        Returns:
+            Number of chunks successfully issued for prefetch.
+        """
+        raise NotImplementedError
+
+
+class NoPrefetchPolicy(Proj21PrefetchPolicy):
+    """Baseline — never prefetch."""
+
+    def prefetch_candidates(self, request_chunk_hashes, lookup_fn):
+        return 0
+
+
+class SequentialPrefetchPolicy(Proj21PrefetchPolicy):
+    """Prefetch all chunks sequentially — warm entire prefix chain."""
+
+    def prefetch_candidates(self, request_chunk_hashes, lookup_fn):
+        count = 0
+        for ch in request_chunk_hashes:
+            try:
+                result = lookup_fn(ch)
+                if result is not None:
+                    count += 1
+            except Exception:
+                pass
+        return count
+
+
+class PriorityAwarePrefetchPolicy(Proj21PrefetchPolicy):
+    """Prefetch chunks with highest sharing potential first.
+
+    Chunks at the start of the chain (system prompt, tool descriptions)
+    are most likely shared across requests → prefetch them first.
+    """
+
+    def __init__(self, lead_count: int = 16):
+        self.lead_count = lead_count
+
+    def prefetch_candidates(self, request_chunk_hashes, lookup_fn):
+        # First N chunks are most likely shared (system prompt, etc.)
+        lead = request_chunk_hashes[:self.lead_count]
+        count = 0
+        for ch in lead:
+            try:
+                result = lookup_fn(ch)
+                if result is not None:
+                    count += 1
+            except Exception:
+                pass
+        return count
+
+
+class AdaptivePrefetchPolicy(Proj21PrefetchPolicy):
+    """Online adaptive — adjust prefetch count based on hit rate."""
+
+    def __init__(self, initial_count: int = 8):
+        self.count = initial_count
+        self._hits: int = 0
+        self._issued: int = 0
+        self._last_update: int = 0
+
+    def prefetch_candidates(self, request_chunk_hashes, lookup_fn):
+        issued = 0
+        for ch in request_chunk_hashes[:self.count]:
+            try:
+                result = lookup_fn(ch)
+                if result is not None:
+                    self._hits += 1
+                    issued += 1
+            except Exception:
+                pass
+        self._issued += 1
+        self._last_update += 1
+        if self._last_update >= 20:
+            hit_rate = self._hits / max(1, self._issued * self.count)
+            if hit_rate > 0.7:
+                self.count = min(64, self.count + 2)
+            elif hit_rate < 0.3:
+                self.count = max(2, self.count - 2)
+            self._hits = 0
+            self._issued = 0
+            self._last_update = 0
+        return issued
+
+
+PREFETCH_POLICIES: dict[str, type[Proj21PrefetchPolicy]] = {
+    "no-prefetch": NoPrefetchPolicy,
+    "sequential": SequentialPrefetchPolicy,
+    "priority-aware": PriorityAwarePrefetchPolicy,
+    "adaptive": AdaptivePrefetchPolicy,
+}
+
+
 # ── policy registry ──────────────────────────────────────────────────
 
 PROJ21_POLICIES: dict[str, type[BaseCachePolicy]] = {
