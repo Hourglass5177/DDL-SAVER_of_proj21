@@ -58,6 +58,18 @@ class MetricsReporter:
             print(f"  Prefetch used:         {s['prefetch']['used']:>10d}", file=out)
             print(f"  Prefetch accuracy:     {s['prefetch']['accuracy']:>10.2%}", file=out)
 
+        # Recompute
+        rc = s.get("recompute", {})
+        if rc.get("count", 0) > 0:
+            print(f"\n  -- Recompute --", file=out)
+            print(f"  Blocks recomputed:     {rc['count']:>10d}", file=out)
+            print(f"  Recompute latency:     {rc['total_latency_us']:>10.2f} us", file=out)
+            print(f"  Data recomputed:       {rc['total_bytes_gb']:>10.4f} GB", file=out)
+            if rc.get("by_source"):
+                for src, cnt in rc["by_source"].items():
+                    print(f"    from {src}:           {cnt:>10d}", file=out)
+            print(f"  Avg recompute time:    {rc['avg_latency_us']:>10.2f} us/block", file=out)
+
         # Requests
         print(f"\n  -- Requests --", file=out)
         print(f"  Total requests:        {s['requests']['total']:>10d}", file=out)
@@ -83,12 +95,12 @@ class MetricsReporter:
         """Export the per-step timeline as CSV text."""
         timeline = self.collector.timeline
         if not timeline:
-            return "step,gpu_hits,cpu_hits,nvme_hits,misses,total,latency_us,active_req,gpu_used,cpu_used,nvme_used,mig_up,mig_down,prefetch_issued,prefetch_used,final_evictions\n"
+            return "step,gpu_hits,cpu_hits,nvme_hits,misses,total,latency_us,active_req,gpu_used,cpu_used,nvme_used,mig_up,mig_down,prefetch_issued,prefetch_used,final_evictions,recomputes,recompute_latency_us\n"
 
         header = ("step,gpu_hits,cpu_hits,nvme_hits,misses,total_accesses,"
                   "latency_us,active_requests,gpu_used,cpu_used,nvme_used,"
                   "migrations_up,migrations_down,prefetch_issued,prefetch_used,"
-                  "final_evictions\n")
+                  "final_evictions,recomputes,recompute_latency_us\n")
         rows = []
         for r in timeline:
             rows.append(
@@ -96,7 +108,8 @@ class MetricsReporter:
                 f"{r.total_accesses},{r.latency_us:.1f},{r.active_requests},"
                 f"{r.gpu_used},{r.cpu_used},{r.nvme_used},"
                 f"{r.migrations_up},{r.migrations_down},"
-                f"{r.prefetch_issued},{r.prefetch_used},{r.final_evictions}"
+                f"{r.prefetch_issued},{r.prefetch_used},{r.final_evictions},"
+                f"{r.recomputes},{r.recompute_latency_us:.1f}"
             )
         return header + "\n".join(rows) + "\n"
 

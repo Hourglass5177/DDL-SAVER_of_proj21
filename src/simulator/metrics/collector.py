@@ -31,6 +31,8 @@ class StepRecord:
     gpu_used: int = 0
     cpu_used: int = 0
     nvme_used: int = 0
+    recomputes: int = 0        # blocks recomputed instead of loaded
+    recompute_latency_us: float = 0.0  # total recompute time
 
 
 @dataclass
@@ -75,6 +77,12 @@ class MetricsCollector:
         self.final_evictions: int = 0
         self.prefetch_issued: int = 0
         self.prefetch_used: int = 0
+
+        # Recompute (load-vs-recompute policy) metrics
+        self.recomputes: int = 0
+        self.recompute_total_latency_us: float = 0.0
+        self.recompute_total_bytes: int = 0
+        self.recompute_by_source: Dict[str, int] = {}  # source tier → count
 
         # Prefix cache (chunk-hash based) metrics
         self.prefix_hits: int = 0
@@ -180,6 +188,26 @@ class MetricsCollector:
         if self._current_step:
             self._current_step.final_evictions += 1
 
+    def record_recompute(self, *, count: int, recompute_us: float,
+                         size_bytes: int, source_tier: str = "unknown") -> None:
+        """Record a block being recomputed on GPU instead of loaded.
+
+        Args:
+            count: Number of blocks recomputed.
+            recompute_us: Total recompute time in microseconds.
+            size_bytes: Total bytes recomputed.
+            source_tier: Name of the tier the block was in before recompute.
+        """
+        self.recomputes += count
+        self.recompute_total_latency_us += recompute_us
+        self.recompute_total_bytes += size_bytes
+        self.recompute_by_source[source_tier] = \
+            self.recompute_by_source.get(source_tier, 0) + count
+
+        if self._current_step:
+            self._current_step.recomputes += count
+            self._current_step.recompute_latency_us += recompute_us
+
     def record_event(self, event_type: str) -> None:
         """Record a KV event emission (BlockStored / BlockRemoved / etc.)."""
         self.event_counts[event_type] = self.event_counts.get(event_type, 0) + 1
@@ -284,6 +312,16 @@ class MetricsCollector:
                 "total": self.prefix_hits + self.prefix_misses,
                 "hit_rate": (
                     round(self.prefix_hits / max(1, self.prefix_hits + self.prefix_misses), 4)
+                ),
+            },
+            "recompute": {
+                "count": self.recomputes,
+                "total_latency_us": round(self.recompute_total_latency_us, 2),
+                "total_bytes_gb": round(self.recompute_total_bytes / 1e9, 4),
+                "by_source": dict(self.recompute_by_source),
+                "avg_latency_us": (
+                    round(self.recompute_total_latency_us / self.recomputes, 2)
+                    if self.recomputes else 0.0
                 ),
             },
             "requests": {

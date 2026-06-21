@@ -69,6 +69,11 @@ from src.simulator.policy.prefetch import (
     SequentialPrefetch,
     NextTokenPrefetch,
 )
+from src.simulator.policy.loading import (
+    FixedChunkLoading,
+    AdaptiveChunkLoading,
+    LoadOrRecompute,
+)
 
 # ---- policy registry ----
 
@@ -94,6 +99,12 @@ PREFETCH_POLICIES: Dict[str, type] = {
     "none": NoPrefetch,
     "sequential": SequentialPrefetch,
     "next-token": NextTokenPrefetch,
+}
+
+LOADING_POLICIES: Dict[str, type] = {
+    "fixed-chunk": FixedChunkLoading,
+    "adaptive-chunk": AdaptiveChunkLoading,
+    "load-or-recompute": LoadOrRecompute,
 }
 
 # ---- trace registry ----
@@ -169,6 +180,10 @@ Examples:
     parser.add_argument("--prefetch", type=str, default="none",
                         choices=list(PREFETCH_POLICIES),
                         help="Prefetch policy (default: none)")
+    parser.add_argument("--loading", type=str, default=None,
+                        choices=list(LOADING_POLICIES),
+                        help="Loading policy: fixed-chunk, adaptive-chunk, load-or-recompute "
+                             "(default: none → always load, i.e. FixedChunkLoading behavior)")
 
     # Workload — standard
     parser.add_argument("--num-requests", type=int, default=argparse.SUPPRESS,
@@ -422,6 +437,9 @@ def main(argv: Optional[list] = None) -> int:
     eviction = EVICTION_POLICIES[args.eviction]()
     migration = MIGRATION_POLICIES[args.migration]()
     prefetch = PREFETCH_POLICIES[args.prefetch]()
+    loading = None
+    if args.loading is not None:
+        loading = LOADING_POLICIES[args.loading]()
 
     # ── Generate workload ──
     requests = None
@@ -479,6 +497,7 @@ def main(argv: Optional[list] = None) -> int:
         eviction=eviction,
         migration=migration,
         prefetch=prefetch,
+        loading=loading,
         block_size=args.block_size,
         chunk_size=args.chunk_size,
         seed=args.seed,
@@ -495,7 +514,8 @@ def main(argv: Optional[list] = None) -> int:
               f"{args.gpu_blocks * model_cfg.bytes_per_block / (1024**3):.1f} GB", file=sys.stderr)
         print(f"CPU: {args.cpu_blocks} blocks, NVMe: {args.nvme_blocks} blocks", file=sys.stderr)
         print(f"Policies: placement={args.placement}, eviction={args.eviction}, "
-              f"migration={args.migration}, prefetch={args.prefetch}", file=sys.stderr)
+              f"migration={args.migration}, prefetch={args.prefetch}, "
+              f"loading={args.loading or 'default'}", file=sys.stderr)
         if args.trace_type:
             print(f"Trace: {args.trace_type}", file=sys.stderr)
         print(f"Requests: {len(requests)}, seed={args.seed}", file=sys.stderr)

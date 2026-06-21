@@ -26,6 +26,7 @@ if TYPE_CHECKING:
         EvictionPolicy,
         MigrationPolicy,
         PrefetchPolicy,
+        LoadingPolicy,
     )
 
 # Tier name constants for events
@@ -57,6 +58,7 @@ class SimulationEngine:
         eviction: "EvictionPolicy",
         migration: "MigrationPolicy",
         prefetch: "PrefetchPolicy",
+        loading: "LoadingPolicy | None" = None,
         block_size: int = 16,
         chunk_size: int | None = None,
         seed: int = 42,
@@ -67,6 +69,7 @@ class SimulationEngine:
         self.eviction = eviction
         self.migration = migration
         self.prefetch_policy = prefetch
+        self.loading_policy = loading  # None → always load (default behavior)
         self.block_size = block_size
         self.chunk_size = chunk_size if chunk_size is not None else block_size
 
@@ -311,8 +314,8 @@ class SimulationEngine:
     def _access_block(self, block_id: int, request_id: str) -> None:
         """Handle a read access to a KV block.
 
-        Records the hit/miss, updates LRU ordering, and considers
-        promoting the block to a faster tier.
+        Records the hit/miss, updates LRU ordering, and decides
+        whether to load (promote) the block to GPU or recompute it.
         """
         current_tier = self.hierarchy.locate(block_id)
 
@@ -340,11 +343,22 @@ class SimulationEngine:
         # Update LRU order in the tier
         tier.touch(block_id)
 
-        # Consider promotion to GPU (or CPU if in NVMe)
-        if self.migration.should_promote(
-            block_id, current_tier, self.hierarchy, self._active_requests
-        ):
+        # Block already in GPU — nothing to do
+        if current_tier == GPU:
+            return
+
+        # Block is outside GPU — consult loading policy
+        if self.loading_policy is not None:
+            should_load = self.loading_policy.should_load(
+                block_id, current_tier, self.hierarchy, self.model_cfg
+            )
+        else:
+            should_load = True  # default: always load
+
+        if should_load:
             self._promote_block(block_id)
+        else:
+            self._recompute_block(block_id)
 
     def _promote_block(self, block_id: int) -> None:
         """Promote a block up one or more tiers toward GPU.
@@ -377,6 +391,47 @@ class SimulationEngine:
         if lost is not None:
             self.metrics.record_final_eviction()
             self._emit_block_removed(lost, reason="eviction", destination_medium=None)
+
+    def _recompute_block(self, block_id: int) -> None:
+        """Recompute a block's KV cache on GPU instead of loading it.
+
+        The block is removed from its current tier and placed into GPU,
+        paying compute FLOP cost instead of I/O migration cost.  Emits
+        events for the tier transition and records recompute metrics.
+        """
+        current_tier = self.hierarchy.locate(block_id)
+        if current_tier is None or current_tier == GPU:
+            return
+
+        source_medium = _TIER_EVENT_MEDIUM.get(current_tier, "unknown")
+
+        block = self.hierarchy.remove(block_id)
+        if block is None:
+            return
+
+        # Compute recompute cost
+        recompute_us = self.model_cfg.recompute_cost_us(block.token_count)
+        size_bytes = block.size_bytes(self.model_cfg)
+
+        # Place into GPU (may cascade-evict another block)
+        lost = self.hierarchy.place(block, GPU)
+        self.metrics.record_recompute(
+            count=1,
+            recompute_us=recompute_us,
+            size_bytes=size_bytes,
+            source_tier=source_medium,
+        )
+
+        # Emit events
+        self._emit_block_removed(block, reason="recompute", destination_medium="gpu")
+        block.medium = "gpu"
+        self._emit_block_stored(block)
+
+        if lost is not None:
+            self.metrics.record_final_eviction()
+            self._emit_block_removed(lost, reason="eviction", destination_medium=None)
+            if lost.chunk_hash:
+                self._hash_to_block.pop(lost.chunk_hash, None)
 
     def _evict_from_gpu(self, block_id: int) -> None:
         """Evict a block from GPU, cascading it downward.
