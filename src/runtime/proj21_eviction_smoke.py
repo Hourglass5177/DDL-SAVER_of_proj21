@@ -53,6 +53,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--allow-remote-tokenizer", action="store_true")
     p.add_argument("--disable-wsl-uva-workaround", action="store_true")
     p.add_argument("--output", default=None, help="Write JSON result to file")
+    p.add_argument("--force-process-exit", action="store_true",
+                   help="Use os._exit(0) to avoid WSL2 GC hang after vLLM cleanup")
     return p.parse_args()
 
 
