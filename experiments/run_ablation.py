@@ -71,6 +71,11 @@ from src.simulator.policy.eviction import (
     CompletionAwareEviction,
     PrefixChainEviction,
     HybridEviction,
+    CLOCKEviction,
+    SIEVEviction,
+    HyperbolicEviction,
+    GDSFEviction,
+    LRU2Eviction,
 )
 from src.simulator.policy.placement import AlwaysGPUPlacement
 from src.simulator.policy.migration import PromoteOnAccess
@@ -92,6 +97,11 @@ EVICTION_POLICIES: Dict[str, type] = {
     "completion-aware": CompletionAwareEviction,
     "prefix-chain": PrefixChainEviction,
     "hybrid": HybridEviction,
+    "clock": CLOCKEviction,
+    "sieve": SIEVEviction,
+    "hyperbolic": HyperbolicEviction,
+    "gdsf": GDSFEviction,
+    "lru-2": LRU2Eviction,
 }
 
 LOADING_POLICIES: Dict[str, type] = {
@@ -126,6 +136,11 @@ ABLATION_GROUPS: Dict[str, List[tuple]] = {
         ("completion-aware", "fixed-chunk"),
         ("prefix-chain", "fixed-chunk"),
         ("hybrid", "fixed-chunk"),
+        ("clock", "fixed-chunk"),
+        ("sieve", "fixed-chunk"),
+        ("hyperbolic", "fixed-chunk"),
+        ("gdsf", "fixed-chunk"),
+        ("lru-2", "fixed-chunk"),
     ],
     "loading-only": [
         ("lru", "fixed-chunk"),

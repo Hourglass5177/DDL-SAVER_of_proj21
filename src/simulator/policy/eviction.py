@@ -12,6 +12,8 @@ multi-factor scoring respectively.
 
 from __future__ import annotations
 
+import heapq
+import random
 from typing import Optional, TYPE_CHECKING
 
 from src.simulator.policy.base import EvictionPolicy
@@ -34,6 +36,7 @@ class LRUEviction(EvictionPolicy):
         hierarchy: "MemoryHierarchy",
         active_request_ids: "frozenset[str] | None" = None,
         finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
     ) -> Optional[int]:
         return tier.peek_lru()
 
@@ -51,6 +54,7 @@ class LFUEviction(EvictionPolicy):
         hierarchy: "MemoryHierarchy",
         active_request_ids: "frozenset[str] | None" = None,
         finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
     ) -> Optional[int]:
         if not tier.blocks:
             return None
@@ -76,6 +80,7 @@ class FIFOEviction(EvictionPolicy):
         hierarchy: "MemoryHierarchy",
         active_request_ids: "frozenset[str] | None" = None,
         finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
     ) -> Optional[int]:
         # OrderedDict maintains insertion order; the first inserted is leftmost
         if not tier.lru_order:
@@ -98,6 +103,7 @@ class GreedyEviction(EvictionPolicy):
         hierarchy: "MemoryHierarchy",
         active_request_ids: "frozenset[str] | None" = None,
         finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
     ) -> Optional[int]:
         if not tier.blocks:
             return None
@@ -146,6 +152,7 @@ class SharedAwareEviction(EvictionPolicy):
         hierarchy: "MemoryHierarchy",
         active_request_ids: "frozenset[str] | None" = None,
         finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
     ) -> Optional[int]:
         if not tier.blocks:
             return None
@@ -184,6 +191,7 @@ class CompletionAwareEviction(EvictionPolicy):
         hierarchy: "MemoryHierarchy",
         active_request_ids: "frozenset[str] | None" = None,
         finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
     ) -> Optional[int]:
         if not tier.blocks:
             return None
@@ -228,6 +236,7 @@ class PrefixChainEviction(EvictionPolicy):
         hierarchy: "MemoryHierarchy",
         active_request_ids: "frozenset[str] | None" = None,
         finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
     ) -> Optional[int]:
         if not tier.blocks:
             return None
@@ -307,6 +316,7 @@ class HybridEviction(EvictionPolicy):
         hierarchy: "MemoryHierarchy",
         active_request_ids: "frozenset[str] | None" = None,
         finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
     ) -> Optional[int]:
         if not tier.blocks:
             return None
@@ -357,3 +367,381 @@ class HybridEviction(EvictionPolicy):
 
         # Higher score → more evictable
         return max(tier.blocks.keys(), key=_score)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Phase 1 — Classic Cache Algorithms
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class CLOCKEviction(EvictionPolicy):
+    """Second-Chance CLOCK — LRU approximation with reference bits.
+
+    Maintains a circular hand pointer over the tier's blocks.  Each
+    block has a reference bit that is set to ``True`` on access.
+    When selecting a victim, the hand sweeps:
+
+    1. If current block has ``ref_bit == True``, clear it and advance.
+    2. If ``ref_bit == False``, select it as victim and advance hand.
+
+    This gives recently-accessed blocks a "second chance" before being
+    evicted — a lightweight approximation of LRU without maintaining a
+    strict access order.
+
+    **Cost**: O(1) amortised per eviction (hand typically advances
+    only a few positions before finding a victim).
+    """
+
+    def __init__(self) -> None:
+        self.hand: int | None = None
+        self.ref_bits: dict[int, bool] = {}
+
+    def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """Set reference bit on access."""
+        self.ref_bits[block_id] = True
+
+    def on_insert(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """Initialise reference bit for new block."""
+        self.ref_bits[block_id] = True  # new blocks get a free pass
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        """Clean up state for evicted block."""
+        self.ref_bits.pop(block_id, None)
+        if self.hand == block_id:
+            self.hand = None  # will be re-initialised on next select
+
+    def select_victim(
+        self,
+        tier: "MemoryTier",
+        hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
+    ) -> Optional[int]:
+        if not tier.blocks:
+            return None
+
+        block_ids = list(tier.blocks.keys())
+        if not block_ids:
+            return None
+
+        # Initialise hand if needed
+        if self.hand is None or self.hand not in tier.blocks:
+            self.hand = block_ids[0]
+
+        # Sweep: find a block with ref_bit == False
+        start = block_ids.index(self.hand) if self.hand in block_ids else 0
+        n = len(block_ids)
+        for i in range(n):
+            idx = (start + i) % n
+            bid = block_ids[idx]
+            if self.ref_bits.get(bid, False):
+                self.ref_bits[bid] = False  # second chance used up
+            else:
+                self.hand = block_ids[(idx + 1) % n]
+                return bid
+
+        # All blocks had ref_bit True (should be rare)
+        # Pick the first block and reset its bit
+        victim = block_ids[start]
+        self.ref_bits[victim] = False
+        self.hand = block_ids[(start + 1) % n]
+        return victim
+
+
+class SIEVEviction(EvictionPolicy):
+    """SIEVE — simpler than CLOCK, stronger than LRU (Yang et al., NSDI 2023).
+
+    Maintains a single FIFO queue and a hand pointer.  Each block has a
+    ``visited`` flag set on access.  The hand advances monotonically,
+    never resetting:
+
+    1. If current block has ``visited == False`` → evict immediately.
+    2. If ``visited == True`` → set to False, advance hand, repeat.
+
+    The key insight: one-hit-wonder blocks never get visited again and
+    are quickly swept out.  Frequently-accessed blocks keep getting
+    re-visited, so they survive.
+
+    **Cost**: O(1) amortised — hand advances at most one full rotation
+    per eviction (and typically far less).
+    """
+
+    def __init__(self) -> None:
+        self.hand: int | None = None
+        self.visited: dict[int, bool] = {}
+
+    def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """Mark block as visited."""
+        self.visited[block_id] = True
+
+    def on_insert(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """New blocks enter unvisited — they must earn their keep."""
+        self.visited[block_id] = False
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        """Clean up state for evicted block."""
+        self.visited.pop(block_id, None)
+        if self.hand == block_id:
+            self.hand = None
+
+    def select_victim(
+        self,
+        tier: "MemoryTier",
+        hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
+    ) -> Optional[int]:
+        if not tier.blocks:
+            return None
+
+        block_ids = list(tier.blocks.keys())
+        if not block_ids:
+            return None
+
+        # Initialise hand from tier's LRU (oldest first)
+        if self.hand is None or self.hand not in tier.blocks:
+            lru = tier.peek_lru()
+            self.hand = lru if lru is not None else block_ids[0]
+
+        # Find hand position, fall back to start if missing
+        try:
+            start = block_ids.index(self.hand)
+        except ValueError:
+            start = 0
+
+        n = len(block_ids)
+        for i in range(n):
+            idx = (start + i) % n
+            bid = block_ids[idx]
+            if not self.visited.get(bid, False):
+                # Unvisited → evict
+                self.hand = block_ids[(idx + 1) % n]
+                return bid
+            # Visited → clear and continue
+            self.visited[bid] = False
+
+        # All visited — pick the first one (shouldn't happen in a full tier,
+        # but handle gracefully)
+        victim = block_ids[start]
+        self.visited[victim] = False
+        self.hand = block_ids[(start + 1) % n]
+        return victim
+
+
+class HyperbolicEviction(EvictionPolicy):
+    """Hyperbolic Caching — priority via random sampling.
+
+    Uses the formula::
+
+        priority = access_count / (time_in_cache + 1)
+
+    where ``time_in_cache = current_step - insert_step``.  Lower priority
+    blocks are evicted first.
+
+    Instead of scanning all blocks, a random sample of *sample_size*
+    candidates is evaluated.  The block with the lowest priority among
+    the sample is evicted.  This is O(sample_size) regardless of tier
+    capacity.
+
+    **Intuition**: A block that has been in cache for 1000 steps but was
+    accessed only twice has priority 2/1001 ≈ 0.002 — an obvious eviction
+    candidate.  A block that has been in cache for 10 steps and was
+    accessed 5 times has priority 5/11 ≈ 0.45 — worth keeping.
+
+    Parameters:
+        sample_size: Number of random candidates to evaluate (default 64).
+    """
+
+    def __init__(self, sample_size: int = 64) -> None:
+        self.sample_size = max(1, sample_size)
+
+    def select_victim(
+        self,
+        tier: "MemoryTier",
+        hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
+    ) -> Optional[int]:
+        if not tier.blocks:
+            return None
+
+        step = current_step if current_step is not None else 0
+        bids = list(tier.blocks.keys())
+        n = len(bids)
+
+        # Sample or use all if tier is small
+        if n <= self.sample_size:
+            candidates = bids
+        else:
+            candidates = random.sample(bids, self.sample_size)
+
+        # Score: priority = access_count / (time_in_cache + 1)
+        # Lower priority → evict first
+        def _priority(bid: int) -> float:
+            block = tier.blocks[bid]
+            age = max(1, step - block.insert_step + 1)
+            return block.access_count / age
+
+        return min(candidates, key=_priority)
+
+
+class GDSFEviction(EvictionPolicy):
+    """GreedyDual-Size-Frequency — cost-aware priority queue eviction.
+
+    Each block has priority = frequency / cost + inflation_value.
+    The inflation value increases monotonically — every time a block is
+    evicted, inflation is set to that block's priority.  This prevents
+    cache pollution: blocks that entered recently with low priority get
+    "aged out" as inflation rises.
+
+    **Cost model**: ``cost = token_count`` (recomputation cost is
+    proportional to the number of tokens in a block).  Small blocks are
+    preferred for eviction; large blocks are preserved because they are
+    more expensive to recompute.
+
+    **Implementation**: Min-heap with lazy deletion.  Priority updates on
+    access push new (priority, block_id) entries; stale entries for the
+    same block are silently skipped during pop.
+
+    **Cost**: O(log n) per eviction (heap pop), O(log n) per access
+    (heap push for priority update).
+    """
+
+    def __init__(self) -> None:
+        self._heap: list[tuple[float, int]] = []  # (priority, block_id) min-heap
+        self._current_priority: dict[int, float] = {}  # block_id → latest priority
+        self.inflation: float = 0.0
+        self._stale_count: int = 0
+
+    def on_insert(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """Assign initial priority to the new block."""
+        block = tier.blocks.get(block_id)
+        if block is None:
+            return
+        # Initial priority: inflation + 1.0 / token_count
+        # Small blocks have HIGHER priority → more likely to be evicted first
+        cost = max(1, block.token_count)
+        p = self.inflation + 1.0 / cost
+        heapq.heappush(self._heap, (p, block_id))
+        self._current_priority[block_id] = p
+
+    def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """Increase priority on access — more accesses = more valuable."""
+        block = tier.blocks.get(block_id)
+        if block is None:
+            return
+        cost = max(1, block.token_count)
+        old = self._current_priority.get(block_id, self.inflation)
+        new_p = old + 1.0 / cost  # increment by 1/cost per access
+        heapq.heappush(self._heap, (new_p, block_id))
+        self._current_priority[block_id] = new_p
+        self._stale_count += 1  # the old (old_p, block_id) is now stale
+
+        # Rebuild heap if too many stale entries accumulate
+        if self._stale_count > len(self._heap) // 2:
+            self._rebuild_heap()
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        """Remove block from tracking and update inflation value."""
+        if block_id in self._current_priority:
+            # Set inflation to the evicted block's priority
+            self.inflation = max(self.inflation, self._current_priority[block_id])
+            del self._current_priority[block_id]
+
+    def select_victim(
+        self,
+        tier: "MemoryTier",
+        hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
+    ) -> Optional[int]:
+        if not tier.blocks:
+            return None
+
+        # Pop from heap until we find a block that is still in the tier
+        # and whose priority matches the latest known priority.
+        while self._heap:
+            p, bid = heapq.heappop(self._heap)
+            if bid not in tier.blocks:
+                # Block was evicted by cascade — ignore
+                self._current_priority.pop(bid, None)
+                continue
+            latest = self._current_priority.get(bid)
+            if latest is not None and latest != p:
+                # Stale entry — skip
+                continue
+            # Valid victim
+            self._current_priority.pop(bid, None)
+            return bid
+
+        # Heap exhausted — fall back to LRU
+        return tier.peek_lru()
+
+    def _rebuild_heap(self) -> None:
+        """Drop stale entries and rebuild the heap."""
+        clean: list[tuple[float, int]] = []
+        for p, bid in self._heap:
+            if bid in self._current_priority and self._current_priority[bid] == p:
+                clean.append((p, bid))
+        self._heap = clean
+        heapq.heapify(self._heap)
+        self._stale_count = 0
+
+
+class LRU2Eviction(EvictionPolicy):
+    """LRU-2 — evict by backward K-distance with K=2 (O'Neil, SIGMOD 1993).
+
+    Tracks the last TWO access timestamps per block.  The victim is the
+    block with the smallest second-to-last access step (largest backward
+    K-distance).  Blocks accessed only once have their second-to-last
+    timestamp set to 0, making them first to evict.
+
+    **Why K=2**: K=1 is standard LRU.  K=2 filters out "one-hit wonders"
+    — blocks accessed once during prefill but never again during decode.
+    Only blocks with a demonstrated reuse pattern get protected.
+
+    **Cost**: O(n) per eviction (scan all blocks in tier).  For large
+    tiers, this is acceptable in simulation; a production implementation
+    would use a priority queue.
+    """
+
+    def __init__(self) -> None:
+        # block_id → (last_access, second_to_last_access)
+        self._access_log: dict[int, tuple[int, int]] = {}
+
+    def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """Update the two most recent access timestamps."""
+        prev = self._access_log.get(block_id, (0, 0))
+        # Shift: current_step becomes the new "last", old "last" becomes "second-to-last"
+        self._access_log[block_id] = (current_step, prev[0])
+
+    def on_insert(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """Record initial access at insertion time."""
+        self._access_log[block_id] = (current_step, 0)
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        """Clean up access log."""
+        self._access_log.pop(block_id, None)
+
+    def select_victim(
+        self,
+        tier: "MemoryTier",
+        hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
+    ) -> Optional[int]:
+        if not tier.blocks:
+            return None
+
+        def _backward_k_dist(bid: int) -> tuple:
+            """Backward K-distance for K=2: smaller second-to-last access → evict first.
+            Tiebreaker: smaller last access → older among equals."""
+            last, second = self._access_log.get(bid, (0, 0))
+            return (second, last)
+
+        return min(tier.blocks.keys(), key=_backward_k_dist)

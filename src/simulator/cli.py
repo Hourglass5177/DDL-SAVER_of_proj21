@@ -58,6 +58,11 @@ from src.simulator.policy.eviction import (
     CompletionAwareEviction,
     PrefixChainEviction,
     HybridEviction,
+    CLOCKEviction,
+    SIEVEviction,
+    HyperbolicEviction,
+    GDSFEviction,
+    LRU2Eviction,
 )
 from src.simulator.policy.placement import (
     AlwaysGPUPlacement,
@@ -90,6 +95,11 @@ EVICTION_POLICIES: Dict[str, type] = {
     "completion-aware": CompletionAwareEviction,
     "prefix-chain": PrefixChainEviction,
     "hybrid": HybridEviction,
+    "clock": CLOCKEviction,
+    "sieve": SIEVEviction,
+    "hyperbolic": HyperbolicEviction,
+    "gdsf": GDSFEviction,
+    "lru-2": LRU2Eviction,
 }
 
 PLACEMENT_POLICIES: Dict[str, type] = {
