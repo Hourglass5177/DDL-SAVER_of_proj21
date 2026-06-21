@@ -32,10 +32,12 @@
 ## 当前进度
 
 - ✅ 仓库初始化，文档和目录骨架搭建
-- ✅ 模块化三层KV Cache模拟器实现（17模块，4类可插拔策略）
-- ✅ 5 种 LMCache 兼容 Trace 场景（含 Beam Search）+ 前缀缓存命中检测
-- ⬜ 真实推理框架集成（vLLM/SGLang）
-- ⬜ 实验室设备正式性能测试
+- ✅ 模块化三层KV Cache模拟器实现（17模块，5类可插拔策略）
+- ✅ 5 种 LMCache 兼容 Trace 场景 + 前缀缓存命中检测 + 统一 KV 事件 schema
+- ✅ 真实推理框架集成验证 — vLLM/LMCache 冒烟测试 + out-of-tree 动态 Connector 加载通过
+- ✅ LoadingPolicy 接口设计 + 3 种加载策略实现 + 重算成本模型
+- ✅ 消融实验框架（baseline / eviction-only / loading-only / combined）
+- ⬜ 驱逐策略扩展（SharedAware / CompletionAware / Hybrid）+ 真实系统 Connector 接入
 
 详细进度见 [docs/progress/](docs/progress/)。
 
@@ -51,37 +53,50 @@
 
 ```text
 .
-├── docs/                 # 设计、复现、进度、AI使用和参考资料记录
-│   ├── trace-scenarios.md  # Trace 场景设计文档
-│   ├── trace-figures.md   # 场景图（用于报告/PPT）
-│   ├── progress/          # 阶段进度记录
-│   └── ai-usage/          # AI 工具使用记录
-├── examples/
-│   └── traces/           # 示例 trace JSONL 文件（LMCache 兼容格式）
-│       ├── multi_turn_dialogue.jsonl
-│       ├── rag_long_doc.jsonl
-│       ├── agent_tool_call.jsonl
-│       ├── zipf_stress.jsonl
-│       └── beam_search.jsonl
-├── experiments/          # 实验配置、轨迹和结果
-│   └── configs/          # 实验配置文件
-├── scripts/              # 统一运行入口
+├── docs/                    # 设计、复现、进度、AI使用和参考资料记录
+│   ├── design.md              # 架构设计文档
+│   ├── development-plan.md    # 完整开发计划（8模块6阶段）
+│   ├── reproduction.md        # 复现说明
+│   ├── trace-scenarios.md     # Trace 场景设计文档
+│   ├── trace-figures.md       # 场景图（用于报告/PPT）
+│   ├── progress/              # 阶段进度记录（001-012）
+│   └── ai-usage/              # AI 工具使用记录
+├── configs/                 # LMCache YAML 配置文件
+│   ├── lmcache_cpu.yaml
+│   └── lmcache_file.yaml
+├── experiments/             # 实验配置与结果
+│   ├── configs/               # 实验配置文件
+│   ├── traces/                # 实验 trace 文件
+│   ├── results/               # 实验输出
+│   └── run_ablation.py        # 消融实验批量运行框架
+├── scripts/                 # 统一运行入口（Shell）
 ├── src/
-│   ├── policy/           # KV Cache策略实现（待填）
-│   ├── runtime/          # 推理框架集成与运行时（待填）s
-│   └── simulator/
-│       └── workload/
-│           ├── traces.py   # 5 种标准 Trace 场景生成器（LMCache 兼容格式）
-│           ├── trace.py    # Trace I/O (TraceWriter / TraceReader)
-│           └── generator.py# 合成工作负载生成器 ✅
-│       ├── core/         #   KVBlock, Request, SimulationEngine
-│       ├── memory/       #   MemoryTier, MemoryHierarchy
-│       ├── model/        #   模型配置预设（7个LLM）
-│       ├── policy/       #   可插拔策略（4×驱逐 + 3×放置 + 3×迁移 + 3×预取）
-│       ├── workload/     #   合成负载生成 + Trace读写
-│       └── metrics/      #   指标采集 + 控制台/JSON/CSV报告
-├── third_party/          # 经审查后引入的第三方内容
-└── tools/                # 开发辅助工具
+│   ├── events/              # 统一 KV 事件 schema（8 种事件类型，vLLM 兼容）
+│   ├── policy/              # 未来自定义策略（待开发）
+│   ├── runtime/             # 推理框架集成
+│   │   ├── proj21_connector.py          # Out-of-tree KVConnectorBase_V1
+│   │   └── *_smoke.py                   # vLLM/LMCache 冒烟测试
+│   └── simulator/           # 三层 KV Cache 模拟器
+│       ├── cli.py             # 统一 CLI 入口
+│       ├── core/              # KVBlock, Request, SimulationEngine
+│       ├── memory/            # MemoryTier, MemoryHierarchy (GPU/CPU/NVMe)
+│       ├── model/             # 模型配置预设（7 个 LLM + 重算成本模型）
+│       ├── policy/            # 可插拔策略（5 类 ABC + 16 种实现）
+│       │   ├── base.py          # Placement / Eviction / Migration / Prefetch / Loading
+│       │   ├── eviction.py      # LRU, LFU, FIFO, Greedy
+│       │   ├── placement.py     # AlwaysGPU, GreedyCPU, Adaptive
+│       │   ├── migration.py     # NoMigration, PromoteOnAccess, LazyDemotion
+│       │   ├── prefetch.py      # NoPrefetch, Sequential, NextToken
+│       │   └── loading.py       # FixedChunk, AdaptiveChunk, LoadOrRecompute
+│       ├── workload/          # 合成负载生成 + 5 种 Trace 场景 + Trace I/O
+│       └── metrics/           # 指标采集 + 控制台/JSON/CSV 报告
+├── tests/                   # 测试（35 个，pytest）
+│   ├── test_cli.py
+│   ├── test_loading.py
+│   ├── test_memory.py
+│   └── test_traces.py
+├── third_party/             # 经审查后引入的第三方内容
+└── tools/                   # 开发辅助工具
 ```
 
 ## 快速开始
@@ -96,6 +111,7 @@ python -m src.simulator.cli --list-traces    # 列出所有可用 Trace 场景�
 #   放置(placement):  always-gpu, adaptive
 #   迁移(migration):  none, promote-on-access, lazy-demotion
 #   预取(prefetch):   none, sequential, next-token
+#   加载(loading):    fixed-chunk, adaptive-chunk, load-or-recompute
 
 # ── 快速运行（默认参数）──
 
@@ -111,11 +127,12 @@ python -m src.simulator.cli
   --cpu-blocks N
   --nvme-blocks N
 
-# 策略（4 类可独立组合）
+# 策略（5 类可独立组合）
   --eviction <policy>        # 驱逐策略
   --placement <policy>       # 放置策略
   --migration <policy>       # 迁移策略
   --prefetch <policy>        # 预取策略
+  --loading <policy>         # 加载策略（默认：始终加载）
 
 # 合成负载参数（无 --trace-type 时生效）
   --num-requests N           # 请求数
@@ -148,6 +165,11 @@ python -m src.simulator.cli
 python -m src.simulator.cli --eviction lru  --prefetch sequential -o lru.json
 python -m src.simulator.cli --eviction lfu  --prefetch sequential -o lfu.json
 
+# 加载策略对比（load-vs-recompute）
+python -m src.simulator.cli --trace-type rag_long_doc --loading fixed-chunk -v
+python -m src.simulator.cli --trace-type rag_long_doc --loading adaptive-chunk -v
+python -m src.simulator.cli --trace-type rag_long_doc --loading load-or-recompute -v
+
 # Trace 场景模拟
 python -m src.simulator.cli --trace-type multi_turn_dialogue --turns 12
 python -m src.simulator.cli --trace-type rag_long_doc --doc-tokens 4096 --eviction lfu
@@ -159,15 +181,29 @@ python -m src.simulator.cli \
   --trace-type agent_tool_call --turns 8 \
   --trace-output my_agent_trace.jsonl --trace-generate-only -v
 
-# 完整自定义
+# ── 消融实验（批量策略对比）──
+
+# 4 组消融实验，对应阶段3计划
+python experiments/run_ablation.py --group baseline       # LRU + FixedChunk
+python experiments/run_ablation.py --group loading-only    # 变 loading, 固定 LRU
+python experiments/run_ablation.py --group eviction-only   # 变 eviction, 固定 FixedChunk
+python experiments/run_ablation.py --group combined        # 全交叉组合
+
+# 全量矩阵（5 trace × 4 eviction × 3 loading）
+python experiments/run_ablation.py --all --output results.json --csv-dir timelines/
+
+# 单场景单策略验证
+python experiments/run_ablation.py --trace multi_turn_dialogue --loading load-or-recompute
+
+# ── 完整自定义 ──
 python -m src.simulator.cli \
   --model qwen2.5-1.5b --gpu-blocks 128 --cpu-blocks 512 --nvme-blocks 2048 \
   --num-requests 32 --prompt-len-max 2048 --output-len-max 1024 \
   --eviction lru --migration promote-on-access --prefetch sequential \
-  -o results.json --csv timeline.csv -v
+  --loading adaptive-chunk -o results.json --csv timeline.csv -v
 
-# 通过脚本运行基线
-bash scripts/run_baseline.sh
+# ── 运行测试 ──
+python -m pytest tests/ -v                               # 全部 35 个测试
 
 # 通过脚本运行基线
 bash scripts/run_baseline.sh

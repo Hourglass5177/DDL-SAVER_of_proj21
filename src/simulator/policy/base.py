@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from src.simulator.memory.hierarchy import MemoryHierarchy
     from src.simulator.memory.tier import MemoryTier
     from src.simulator.core.block import KVBlock
+    from src.simulator.model.config import ModelConfig
 
 
 class PlacementPolicy(ABC):
@@ -94,4 +95,61 @@ class PrefetchPolicy(ABC):
         gpu_free: int,
     ) -> List[int]:
         """Return block_ids to prefetch, up to *gpu_free* slots."""
+        ...
+
+
+class LoadingPolicy(ABC):
+    """Decide loading strategy when a block outside GPU is accessed.
+
+    LoadingPolicy is consulted on every access to a block residing in
+    CPU or NVMe.  It makes two decisions:
+
+    1. **Load vs Recompute**: Is it cheaper to load the block from its
+       current tier (paying I/O bandwidth cost) or to recompute it on
+       GPU (paying compute FLOP cost)?  Return ``True`` to load,
+       ``False`` to recompute.
+
+    2. **Chunk size**: How many tokens to group into one load operation.
+       Larger chunks amortize I/O overhead; smaller chunks give finer
+       cache granularity.
+
+    Implementations must NOT use "god's-eye" metadata that would be
+    unavailable in a real inference framework.
+    """
+
+    @abstractmethod
+    def should_load(
+        self,
+        block_id: int,
+        current_tier: int,
+        hierarchy: "MemoryHierarchy",
+        model_cfg: "ModelConfig",
+    ) -> bool:
+        """Decide whether to load *block_id* into GPU (True) or recompute (False).
+
+        Args:
+            block_id: The block being accessed.
+            current_tier: Tier index where the block currently resides
+                          (1 = CPU, 2 = NVMe; never 0 = GPU).
+            hierarchy: The full memory hierarchy for cost queries.
+            model_cfg: Model configuration for compute-vs-IO estimation.
+
+        Returns:
+            True to load the block into GPU (pay I/O cost).
+            False to recompute the block on GPU (pay compute cost).
+        """
+        ...
+
+    @abstractmethod
+    def chunk_size(
+        self,
+        hierarchy: "MemoryHierarchy",
+        model_cfg: "ModelConfig",
+    ) -> int:
+        """Return the loading chunk size in tokens.
+
+        This controls how many tokens are grouped into one load operation.
+        The engine may batch adjacent blocks up to this size for a single
+        I/O transfer.
+        """
         ...
