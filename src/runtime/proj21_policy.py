@@ -1,0 +1,372 @@
+"""Proj21 policy layer — LMCache BaseCachePolicy subclasses.
+
+Translates simulator eviction strategies to LMCache's cache policy
+interface.  Registered into LMCache's ``POLICY_MAPPING`` at import time
+so that connecting via ``kv_connector_extra_config`` with
+
+    proj21.eviction_policy = "proj21-hybrid"   (or any other key)
+
+automatically selects our custom policy.
+
+Architecture:
+    This file is independent of vLLM — it depends only on LMCache.
+    ``proj21_connector.py`` reads configuration and triggers policy
+    selection, but the policy logic lives here.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from collections import OrderedDict, deque
+from typing import Any
+
+from lmcache.utils import CacheEngineKey
+from lmcache.v1.storage_backend.cache_policy.base_policy import (
+    BaseCachePolicy,
+    KeyType,
+)
+
+# ── helpers ──────────────────────────────────────────────────────────
+
+def _parse_tag(key: CacheEngineKey, prefix: str) -> str | None:
+    """Extract a tagged value from CacheEngineKey.tags."""
+    if key.tags:
+        for tag in key.tags:
+            if tag.startswith(prefix + "="):
+                return tag[len(prefix) + 1:]
+    return None
+
+
+def _make_tags(**kwargs) -> tuple[str, ...]:
+    """Build a tags tuple from keyword arguments."""
+    return tuple(f"{k}={v}" for k, v in kwargs.items() if v is not None)
+
+
+# ── policies ────────────────────────────────────────────────────────
+
+
+class Proj21LRUPolicy(BaseCachePolicy):
+    """LRU baseline — identical to LMCache's built-in LRU."""
+
+    def init_mutable_mapping(self):
+        return OrderedDict()
+
+    def update_on_hit(self, key, cache_dict):
+        cache_dict.move_to_end(key)
+
+    def update_on_put(self, key):
+        pass
+
+    def update_on_force_evict(self, key):
+        pass
+
+    def get_evict_candidates(self, cache_dict, num_candidates=1):
+        candidates = []
+        for k in cache_dict:
+            if len(candidates) >= num_candidates:
+                break
+            candidates.append(k)
+        return candidates
+
+
+class Proj21LFUPolicy(BaseCachePolicy):
+    """LFU — evict least frequently accessed blocks."""
+
+    def __init__(self):
+        self._freq: dict[Any, int] = {}
+
+    def init_mutable_mapping(self):
+        return OrderedDict()
+
+    def update_on_hit(self, key, cache_dict):
+        h = key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        self._freq[h] = self._freq.get(h, 0) + 1
+
+    def update_on_put(self, key):
+        h = key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        self._freq.setdefault(h, 0)
+
+    def update_on_force_evict(self, key):
+        h = key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+        self._freq.pop(h, None)
+
+    def get_evict_candidates(self, cache_dict, num_candidates=1):
+        scored = []
+        for k in cache_dict:
+            h = k.chunk_hash if isinstance(k, CacheEngineKey) else hash(k)
+            scored.append((self._freq.get(h, 0), k))
+        scored.sort(key=lambda x: x[0])
+        return [k for _, k in scored[:num_candidates]]
+
+
+class Proj21SharedAwarePolicy(BaseCachePolicy):
+    """Evict blocks with lowest ref_count first.
+
+    Reads ``ref_count`` from CacheEngineKey.tags.
+    """
+
+    def init_mutable_mapping(self):
+        return OrderedDict()
+
+    def update_on_hit(self, key, cache_dict):
+        cache_dict.move_to_end(key)
+
+    def update_on_put(self, key):
+        pass
+
+    def update_on_force_evict(self, key):
+        pass
+
+    def get_evict_candidates(self, cache_dict, num_candidates=1):
+        scored = []
+        for k in cache_dict:
+            rc_str = _parse_tag(k, "ref_count") if isinstance(k, CacheEngineKey) else None
+            rc = int(rc_str) if rc_str else 0
+            scored.append((rc, k))
+        scored.sort(key=lambda x: x[0])
+        return [k for _, k in scored[:num_candidates]]
+
+
+class Proj21PhaseAwarePolicy(BaseCachePolicy):
+    """Evict blocks from finished requests and decode-phase blocks first.
+
+    Reads ``request_phase`` from CacheEngineKey.tags.
+    """
+
+    # Priority: finished=0, active-decode=1, active-prefill=2
+    _PHASE_PRIORITY = {"finished": 0, "decode": 1, "prefill": 2}
+
+    def init_mutable_mapping(self):
+        return OrderedDict()
+
+    def update_on_hit(self, key, cache_dict):
+        cache_dict.move_to_end(key)
+
+    def update_on_put(self, key):
+        pass
+
+    def update_on_force_evict(self, key):
+        pass
+
+    def get_evict_candidates(self, cache_dict, num_candidates=1):
+        scored = []
+        for k in cache_dict:
+            phase = _parse_tag(k, "request_phase") if isinstance(k, CacheEngineKey) else None
+            priority = self._PHASE_PRIORITY.get(phase or "decode", 1)
+            scored.append((priority, k))
+        scored.sort(key=lambda x: x[0])
+        return [k for _, k in scored[:num_candidates]]
+
+
+class Proj21PrefixChainPolicy(BaseCachePolicy):
+    """Evict leaf nodes first — preserve blocks with chain dependents.
+
+    Reads ``parent_chunk_hash`` from CacheEngineKey.tags.
+    """
+
+    def init_mutable_mapping(self):
+        return OrderedDict()
+
+    def update_on_hit(self, key, cache_dict):
+        cache_dict.move_to_end(key)
+
+    def update_on_put(self, key):
+        pass
+
+    def update_on_force_evict(self, key):
+        pass
+
+    def get_evict_candidates(self, cache_dict, num_candidates=1):
+        # Count dependents: how many blocks list each hash as parent
+        dependents: dict[str, int] = {}
+        for k in cache_dict:
+            if isinstance(k, CacheEngineKey):
+                parent = _parse_tag(k, "parent_chunk_hash")
+                if parent:
+                    dependents[parent] = dependents.get(parent, 0) + 1
+
+        scored = []
+        for k in cache_dict:
+            ch = str(k.chunk_hash) if isinstance(k, CacheEngineKey) else ""
+            n_deps = dependents.get(ch, 0)
+            scored.append((n_deps, k))
+        scored.sort(key=lambda x: x[0])
+        return [k for _, k in scored[:num_candidates]]
+
+
+class Proj21HybridEvictionPolicy(BaseCachePolicy):
+    """Multi-factor weighted scoring — 8 dimensions.
+
+    Reads metadata tags and scores each block.  Lower score = evict first.
+    Default weights match the simulator's HybridEviction.
+    """
+
+    DIMS = ["shared", "complete", "chain", "recency",
+            "frequency", "cost", "phase", "size"]
+
+    def __init__(self, weights: dict[str, float] | None = None):
+        if weights is None:
+            weights = dict(shared=0.25, complete=0.15, chain=0.15, recency=0.10,
+                           frequency=0.10, cost=0.10, phase=0.05, size=0.10)
+        total = sum(weights.values())
+        self.weights = {d: weights.get(d, 0.1) / total for d in self.DIMS}
+        self._access_count: dict[Any, int] = {}
+        self._last_access: dict[Any, float] = {}
+        self._insert_time: dict[Any, float] = {}
+
+    def init_mutable_mapping(self):
+        return OrderedDict()
+
+    def update_on_hit(self, key, cache_dict):
+        cache_dict.move_to_end(key)
+        h = self._key_hash(key)
+        self._access_count[h] = self._access_count.get(h, 0) + 1
+        self._last_access[h] = time.time()
+
+    def update_on_put(self, key):
+        h = self._key_hash(key)
+        self._access_count.setdefault(h, 0)
+        self._insert_time.setdefault(h, time.time())
+
+    def update_on_force_evict(self, key):
+        h = self._key_hash(key)
+        self._access_count.pop(h, None)
+        self._last_access.pop(h, None)
+        self._insert_time.pop(h, None)
+
+    @staticmethod
+    def _key_hash(key) -> Any:
+        return key.chunk_hash if isinstance(key, CacheEngineKey) else hash(key)
+
+    def _read_metadata(self, key: CacheEngineKey) -> dict[str, float]:
+        """Extract scoring features from CacheEngineKey.tags."""
+        m: dict[str, float] = {}
+        m["shared"] = float(_parse_tag(key, "ref_count") or 0)
+        phase = _parse_tag(key, "request_phase") or ""
+        m["complete"] = 1.0 if phase == "finished" else 0.0
+        m["chain"] = float(_parse_tag(key, "dependent_count") or 0)
+        m["phase"] = float(_parse_tag(key, "token_start") or 0)
+        m["size"] = float(_parse_tag(key, "token_count") or 16)
+        return m
+
+    def get_evict_candidates(self, cache_dict, num_candidates=1):
+        now = time.time()
+        # Collect raw scores for normalization
+        raw: dict[str, dict[Any, float]] = {d: {} for d in self.DIMS}
+        hashes = []
+
+        for k in cache_dict:
+            h = self._key_hash(k)
+            hashes.append(h)
+            meta = self._read_metadata(k) if isinstance(k, CacheEngineKey) else {}
+
+            raw["shared"][h] = 1.0 / (1.0 + meta.get("shared", 0))
+            raw["complete"][h] = meta.get("complete", 0)
+            raw["chain"][h] = 1.0 / (1.0 + meta.get("chain", 0))
+            raw["recency"][h] = float(self._last_access.get(h, now))
+            raw["frequency"][h] = 1.0 / (1.0 + self._access_count.get(h, 0))
+            raw["cost"][h] = 1.0 / (1.0 + meta.get("size", 16))
+            raw["phase"][h] = meta.get("phase", 0)
+            raw["size"][h] = 1.0 / (1.0 + meta.get("size", 16))
+
+        # Min-max normalize each dimension
+        norm: dict[str, dict[Any, float]] = {}
+        for d in self.DIMS:
+            vals = list(raw[d].values())
+            vmin, vmax = min(vals), max(vals)
+            rng = vmax - vmin if vmax > vmin else 1.0
+            norm[d] = {h: (raw[d][h] - vmin) / rng for h in hashes}
+
+        # Weighted score (lower = evict first)
+        scored = []
+        for h in hashes:
+            score = sum(self.weights[d] * norm[d][h] for d in self.DIMS)
+            scored.append((score, h))
+
+        scored.sort(key=lambda x: x[0])
+        # Map back to keys
+        hash_to_key = {self._key_hash(k): k for k in cache_dict}
+        return [hash_to_key[h] for _, h in scored[:num_candidates] if h in hash_to_key]
+
+
+class Proj21AdaptiveHybridPolicy(Proj21HybridEvictionPolicy):
+    """Online adaptive multi-factor scoring with EG weight updates.
+
+    Extends Proj21HybridEvictionPolicy with ghost-queue counterfactual
+    learning.  Weights are updated online using exponentiated gradient
+    from observed cache hits/misses.
+    """
+
+    def __init__(self, learning_rate: float = 0.1,
+                 exploration_rate: float = 0.05):
+        super().__init__()
+        self.eta = learning_rate
+        self.exploration_rate = exploration_rate
+        self._ghost: deque[Any] = deque(maxlen=256)
+        self._ghost_hits: dict[str, int] = {d: 0 for d in self.DIMS}
+        self._loss_acc: dict[str, float] = {d: 0.0 for d in self.DIMS}
+        self._update_counter: int = 0
+
+    def update_on_force_evict(self, key):
+        super().update_on_force_evict(key)
+        h = self._key_hash(key)
+        self._ghost.append(h)
+
+    def update_on_hit(self, key, cache_dict):
+        super().update_on_hit(key, cache_dict)
+        h = self._key_hash(key)
+        # Ghost hit: this block was previously evicted
+        if h in self._ghost:
+            # Penalize the dimension most responsible
+            # (simplified: penalize all proportionally to current weight)
+            for d in self.DIMS:
+                self._loss_acc[d] += self.weights[d]
+                self._ghost_hits[d] += 1
+            self._ghost.remove(h)
+        else:
+            # Reward: small decay on ghost misses
+            for d in self.DIMS:
+                self._loss_acc[d] = max(0.0, self._loss_acc[d] - 0.001)
+
+        self._update_counter += 1
+        if self._update_counter >= 20:
+            self._update_weights()
+            self._update_counter = 0
+
+    def _update_weights(self):
+        """Exponentiated gradient update."""
+        for d in self.DIMS:
+            self._loss_acc[d] += 0.01  # prevent collapse
+            self.weights[d] *= math.exp(-self.eta * self._loss_acc[d])
+        total = sum(self.weights.values())
+        if total > 0:
+            self.weights = {d: w / total for d, w in self.weights.items()}
+        else:
+            self.weights = {d: 1.0 / len(self.DIMS) for d in self.DIMS}
+        for d in self.DIMS:
+            self._loss_acc[d] = 0.0
+
+
+# ── policy registry ──────────────────────────────────────────────────
+
+PROJ21_POLICIES: dict[str, type[BaseCachePolicy]] = {
+    "proj21-lru": Proj21LRUPolicy,
+    "proj21-lfu": Proj21LFUPolicy,
+    "proj21-shared-aware": Proj21SharedAwarePolicy,
+    "proj21-phase-aware": Proj21PhaseAwarePolicy,
+    "proj21-prefix-chain": Proj21PrefixChainPolicy,
+    "proj21-hybrid": Proj21HybridEvictionPolicy,
+    "proj21-adaptive-hybrid": Proj21AdaptiveHybridPolicy,
+}
+
+
+def register_proj21_policies() -> None:
+    """Inject our policies into LMCache's POLICY_MAPPING.
+
+    Call once at connector init.  After this, LMCache's cache_policy
+    config can use ``"proj21-hybrid"`` etc.
+    """
+    from lmcache.v1.storage_backend.cache_policy import POLICY_MAPPING
+    for name, cls in PROJ21_POLICIES.items():
+        POLICY_MAPPING[name.upper()] = cls
