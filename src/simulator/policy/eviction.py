@@ -745,3 +745,570 @@ class LRU2Eviction(EvictionPolicy):
             return (second, last)
 
         return min(tier.blocks.keys(), key=_backward_k_dist)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Phase 2 — Production-Level Hybrid Designs
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class SLRUEviction(EvictionPolicy):
+    """Segmented LRU — Hot/Warm/Cold three-segment promotion eviction.
+
+    New blocks enter the **Cold** segment.  On access, a block promotes:
+    Cold → Warm, Warm → Hot.  When any segment overflows, its LRU block
+    is demoted to the next colder segment (or evicted, if demoted from
+    Cold).
+
+    **Segment capacities** (as fractions of total tier capacity):
+    - Hot:  ``hot_ratio`` (default 0.10 — most protected)
+    - Warm: ``warm_ratio`` (default 0.60)
+    - Cold: remainder (≈ 0.30 — eviction candidates)
+
+    This design, popularised by Meta's CacheLib, naturally separates
+    "one-hit wonders" (stay in Cold) from "frequently reused prefixes"
+    (climb to Hot).
+
+    Parameters:
+        hot_ratio: Fraction of capacity for Hot segment.
+        warm_ratio: Fraction of capacity for Warm segment.
+    """
+
+    def __init__(self, hot_ratio: float = 0.10, warm_ratio: float = 0.60) -> None:
+        if hot_ratio + warm_ratio >= 1.0:
+            raise ValueError("hot_ratio + warm_ratio must be < 1.0")
+        self.hot_ratio = hot_ratio
+        self.warm_ratio = warm_ratio
+        # OrderedDict: MRU is rightmost via move_to_end(last=True)
+        # We maintain segments with OrderedDict for O(1) LRU peek
+        self.hot: "dict[int, None]" = {}
+        self.warm: "dict[int, None]" = {}
+        self.cold: "dict[int, None]" = {}
+        self._segment: dict[int, str] = {}  # block_id → "hot" | "warm" | "cold"
+
+    def _compute_capacities(self, total: int) -> tuple[int, int, int]:
+        hot_cap = max(1, int(total * self.hot_ratio))
+        warm_cap = max(1, int(total * self.warm_ratio))
+        cold_cap = max(1, total - hot_cap - warm_cap)
+        return hot_cap, warm_cap, cold_cap
+
+    def on_insert(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """New block lands in Cold segment."""
+        self._remove_from_segment(block_id)
+        self.cold[block_id] = None
+        self._segment[block_id] = "cold"
+
+    def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        """Promote block: Cold→Warm, Warm→Hot.  Hot stays Hot (MRU)."""
+        if block_id not in self._segment:
+            # Block may have been cascaded from another tier — re-insert
+            self.on_insert(block_id, tier, current_step)
+            return
+
+        seg = self._segment[block_id]
+        if seg == "cold":
+            self._promote(block_id, "cold", "warm", self.cold, self.warm, tier)
+        elif seg == "warm":
+            self._promote(block_id, "warm", "hot", self.warm, self.hot, tier)
+        elif seg == "hot":
+            # Move to MRU of hot (reorder)
+            self.hot.pop(block_id, None)
+            self.hot[block_id] = None
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        """Remove block from whichever segment it was in."""
+        self._remove_from_segment(block_id)
+
+    def select_victim(
+        self,
+        tier: "MemoryTier",
+        hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
+    ) -> Optional[int]:
+        if not tier.blocks:
+            return None
+
+        # Ensure capacities are up-to-date with current tier state
+        total = tier.capacity_blocks
+
+        # Prefer Cold LRU → Warm LRU → Hot LRU
+        for seg_dict, seg_name in [(self.cold, "cold"), (self.warm, "warm"), (self.hot, "hot")]:
+            if seg_dict:
+                bid = next(iter(seg_dict))  # LRU (first inserted / not promoted)
+                # Verify block is still in tier (may have been cascade-evicted)
+                if bid in tier.blocks:
+                    return bid
+                # Stale entry — clean up
+                seg_dict.pop(bid, None)
+                self._segment.pop(bid, None)
+
+        # All segments empty or stale — fall back to tier LRU
+        return tier.peek_lru()
+
+    def _promote(self, block_id: int, from_seg: str, to_seg: str,
+                 from_dict: dict, to_dict: dict, tier: "MemoryTier") -> None:
+        """Move block from one segment to the next hotter segment."""
+        total = tier.capacity_blocks
+        _, warm_cap, _ = self._compute_capacities(total)
+        hot_cap, _, _ = self._compute_capacities(total)
+
+        # Remove from source
+        from_dict.pop(block_id, None)
+
+        # Add to destination (as MRU)
+        to_dict[block_id] = None
+        self._segment[block_id] = to_seg
+
+        # If destination overflowed, demote its LRU
+        max_cap = hot_cap if to_seg == "hot" else warm_cap
+        if len(to_dict) > max_cap:
+            overflow_bid = next(iter(to_dict))
+            to_dict.pop(overflow_bid, None)
+            # Demote overflow to the next colder segment
+            if to_seg == "hot":
+                self.warm[overflow_bid] = None
+                self._segment[overflow_bid] = "warm"
+            elif to_seg == "warm":
+                self.cold[overflow_bid] = None
+                self._segment[overflow_bid] = "cold"
+
+    def _remove_from_segment(self, block_id: int) -> None:
+        seg = self._segment.pop(block_id, None)
+        if seg == "hot":
+            self.hot.pop(block_id, None)
+        elif seg == "warm":
+            self.warm.pop(block_id, None)
+        elif seg == "cold":
+            self.cold.pop(block_id, None)
+
+
+class CacheLib2QEviction(EvictionPolicy):
+    """CacheLib-style three-segment LRU with fine-grained promotion.
+
+    Three segments:
+    - **Protected** (hot, ~10%): blocks accessed ≥2 times in Probation.
+    - **Probation** (warm, ~60%): blocks promoted from Cold or overflow
+      from Protected.
+    - **Cold** (~30%): landing zone for new blocks.  FIFO eviction.
+
+    Promotion rules:
+    - Cold → Probation: on first access.
+    - Probation → Protected: on second access within Probation.
+    - Protected: moves to MRU on each access; overflow demotes to
+      Probation MRU.
+
+    This is more aggressive than SLRU at filtering one-hit-wonders:
+    blocks need TWO accesses to reach the protected segment, ensuring
+    only genuine reuse patterns are protected.
+
+    Parameters:
+        protected_ratio: Fraction for Protected (default 0.10).
+        probation_ratio: Fraction for Probation (default 0.60).
+    """
+
+    def __init__(self, protected_ratio: float = 0.10,
+                 probation_ratio: float = 0.60) -> None:
+        if protected_ratio + probation_ratio >= 1.0:
+            raise ValueError("protected_ratio + probation_ratio must be < 1.0")
+        self.prot_ratio = protected_ratio
+        self.prob_ratio = probation_ratio
+        self.protected: "dict[int, None]" = {}
+        self.probation: "dict[int, None]" = {}
+        self.cold: "dict[int, None]" = {}
+        self._segment: dict[int, str] = {}
+        # Track how many times a block has been accessed while in Probation
+        self._probation_hits: dict[int, int] = {}
+
+    def _caps(self, total: int) -> tuple[int, int, int]:
+        prot = max(1, int(total * self.prot_ratio))
+        prob = max(1, int(total * self.prob_ratio))
+        cold = max(1, total - prot - prob)
+        return prot, prob, cold
+
+    def on_insert(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        self._remove_from_segment(block_id)
+        self.cold[block_id] = None
+        self._segment[block_id] = "cold"
+        self._probation_hits.pop(block_id, None)
+
+    def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        if block_id not in self._segment:
+            self.on_insert(block_id, tier, current_step)
+            return
+
+        seg = self._segment[block_id]
+        total = tier.capacity_blocks
+
+        if seg == "cold":
+            # Promote to Probation
+            self.cold.pop(block_id, None)
+            self.probation[block_id] = None
+            self._segment[block_id] = "probation"
+            self._probation_hits[block_id] = 1
+            self._trim_segments(total)
+
+        elif seg == "probation":
+            hits = self._probation_hits.get(block_id, 0) + 1
+            self._probation_hits[block_id] = hits
+            if hits >= 2:
+                # Promote to Protected
+                self.probation.pop(block_id, None)
+                self._probation_hits.pop(block_id, None)
+                self.protected[block_id] = None
+                self._segment[block_id] = "protected"
+                self._trim_segments(total)
+            else:
+                # Move to MRU within Probation
+                self.probation.pop(block_id, None)
+                self.probation[block_id] = None
+
+        elif seg == "protected":
+            # Move to MRU within Protected
+            self.protected.pop(block_id, None)
+            self.protected[block_id] = None
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        self._remove_from_segment(block_id)
+        self._probation_hits.pop(block_id, None)
+
+    def select_victim(
+        self,
+        tier: "MemoryTier",
+        hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
+    ) -> Optional[int]:
+        if not tier.blocks:
+            return None
+
+        # Evict: Cold → Probation → Protected (prefer coldest first)
+        for seg_dict in (self.cold, self.probation, self.protected):
+            while seg_dict:
+                bid = next(iter(seg_dict))
+                if bid in tier.blocks:
+                    return bid
+                seg_dict.pop(bid, None)
+                self._segment.pop(bid, None)
+                self._probation_hits.pop(bid, None)
+
+        return tier.peek_lru()
+
+    def _trim_segments(self, total: int) -> None:
+        """Ensure no segment exceeds its capacity."""
+        prot_cap, prob_cap, _ = self._caps(total)
+        while len(self.protected) > prot_cap:
+            bid = next(iter(self.protected))
+            self.protected.pop(bid, None)
+            self.probation[bid] = None
+            self._segment[bid] = "probation"
+            self._probation_hits.pop(bid, None)
+        while len(self.probation) > prob_cap:
+            bid = next(iter(self.probation))
+            self.probation.pop(bid, None)
+            self.cold[bid] = None
+            self._segment[bid] = "cold"
+            self._probation_hits.pop(bid, None)
+
+    def _remove_from_segment(self, block_id: int) -> None:
+        seg = self._segment.pop(block_id, None)
+        if seg == "protected":
+            self.protected.pop(block_id, None)
+        elif seg == "probation":
+            self.probation.pop(block_id, None)
+        elif seg == "cold":
+            self.cold.pop(block_id, None)
+
+
+class ARCEviction(EvictionPolicy):
+    """Adaptive Replacement Cache — self-tuning recency vs frequency.
+
+    Maintains four lists:
+    - **T1**: recently accessed blocks (recency).
+    - **T2**: frequently accessed blocks (frequency).
+    - **B1**: ghost of T1 — recently evicted T1 entries.
+    - **B2**: ghost of T2 — recently evicted T2 entries.
+
+    An adaptive parameter **p** controls the target size of T1.  When a
+    ghost hit occurs in B1, p increases (increase T1 capacity — we
+    evicted a valuable recently-seen block).  When a ghost hit occurs in
+    B2, p decreases (increase T2 capacity — we evicted a valuable
+    frequently-seen block).
+
+    **Eviction**: If |T1| > p, evict T1 LRU → B1.  Else evict T2 LRU → B2.
+
+    **P adaption**:
+    - B1 hit: p = min(capacity, p + max(1, |B2|/|B1|))
+    - B2 hit: p = max(0, p - max(1, |B1|/|B2|))
+
+    **Ghost lists**: B1 + B2 ≤ capacity.  Ghost entries are block_ids
+    only (no data), tracking what was recently evicted for learning.
+
+    Reference: Megiddo & Modha, FAST 2003.  Used in vLLM ARC offloading.
+    """
+
+    def __init__(self) -> None:
+        self.t1: "dict[int, None]" = {}  # recency list (LRU→MRU)
+        self.t2: "dict[int, None]" = {}  # frequency list
+        self.b1: "dict[int, None]" = {}  # ghost of T1
+        self.b2: "dict[int, None]" = {}  # ghost of T2
+        self.p: float = 0.0  # target T1 size
+        self._list: dict[int, str] = {}  # block_id → "t1" | "t2"
+
+    # ── lifecycle hooks ──
+
+    def on_insert(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        self._handle_access(block_id, tier)
+
+    def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        self._handle_access(block_id, tier)
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        # Move evicted block to the appropriate ghost list
+        lst = self._list.pop(block_id, None)
+        self.t1.pop(block_id, None)
+        self.t2.pop(block_id, None)
+
+        if lst == "t1":
+            self.b1[block_id] = None
+        elif lst == "t2":
+            self.b2[block_id] = None
+
+        # Trim ghost lists to capacity
+        self._trim_ghosts(tier.capacity_blocks)
+
+    # ── core ARC logic ──
+
+    def _handle_access(self, block_id: int, tier: "MemoryTier") -> None:
+        capacity = max(1, tier.capacity_blocks)
+
+        # Case A: block is in T1 or T2 → move to T2 MRU
+        if block_id in self.t1:
+            self.t1.pop(block_id, None)
+            self.t2[block_id] = None
+            self._list[block_id] = "t2"
+            return
+        if block_id in self.t2:
+            self.t2.pop(block_id, None)
+            self.t2[block_id] = None  # move to MRU
+            return
+
+        # Case B: block is in B1 (ghost of T1)
+        if block_id in self.b1:
+            # Adapt p: increase T1 target
+            b1_len = len(self.b1)
+            b2_len = max(1, len(self.b2))
+            delta = max(1, b2_len // b1_len) if b1_len > 0 else 1
+            self.p = min(float(capacity), self.p + delta)
+            self.b1.pop(block_id, None)
+            # Insert into T2
+            self._replace(block_id, tier, into_t2=True)
+            return
+
+        # Case C: block is in B2 (ghost of T2)
+        if block_id in self.b2:
+            # Adapt p: decrease T1 target
+            b1_len = max(1, len(self.b1))
+            b2_len = len(self.b2)
+            delta = max(1, b1_len // b2_len) if b2_len > 0 else 1
+            self.p = max(0.0, self.p - delta)
+            self.b2.pop(block_id, None)
+            # Insert into T2
+            self._replace(block_id, tier, into_t2=True)
+            return
+
+        # Case D: block is new (not in any list)
+        # Remove from ghost lists if present (shouldn't be, but be safe)
+        self.b1.pop(block_id, None)
+        self.b2.pop(block_id, None)
+        self._replace(block_id, tier, into_t2=False)
+
+    def _replace(self, block_id: int, tier: "MemoryTier", into_t2: bool) -> None:
+        """ARC's REPLACE subroutine."""
+        capacity = max(1, tier.capacity_blocks)
+        t1_len = len(self.t1)
+        t2_len = len(self.t2)
+
+        if into_t2:
+            # Place in T2. If T1+T2 == capacity, evict something.
+            if t1_len + t2_len >= capacity:
+                if t1_len > 0 and (t1_len > self.p or (t1_len == self.p and t2_len > 0)):
+                    # Evict T1 LRU to B1
+                    victim = next(iter(self.t1))
+                    self.t1.pop(victim, None)
+                    self._list.pop(victim, None)
+                    self.b1[victim] = None
+                else:
+                    # Evict T2 LRU to B2
+                    victim = next(iter(self.t2))
+                    self.t2.pop(victim, None)
+                    self._list.pop(victim, None)
+                    self.b2[victim] = None
+            self.t2[block_id] = None
+            self._list[block_id] = "t2"
+        else:
+            # Place in T1. (New block, ghost hit not applicable.)
+            if t1_len + t2_len >= capacity:
+                if t1_len > 0 and (t1_len > self.p or (t1_len == self.p and t2_len >= 0)):
+                    victim = next(iter(self.t1))
+                    self.t1.pop(victim, None)
+                    self._list.pop(victim, None)
+                    self.b1[victim] = None
+                elif t2_len > 0:
+                    victim = next(iter(self.t2))
+                    self.t2.pop(victim, None)
+                    self._list.pop(victim, None)
+                    self.b2[victim] = None
+            self.t1[block_id] = None
+            self._list[block_id] = "t1"
+
+        self._trim_ghosts(capacity)
+
+    def _trim_ghosts(self, capacity: int) -> None:
+        """Ensure B1 + B2 ≤ capacity."""
+        while len(self.b1) + len(self.b2) > capacity:
+            if len(self.b1) > 0:
+                next(iter(self.b1))
+                self.b1.pop(next(iter(self.b1)), None)
+            elif len(self.b2) > 0:
+                self.b2.pop(next(iter(self.b2)), None)
+            else:
+                break
+
+    # ── select_victim ──
+
+    def select_victim(
+        self,
+        tier: "MemoryTier",
+        hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
+    ) -> Optional[int]:
+        if not tier.blocks:
+            return None
+
+        # Pick victim: prefer T1 LRU if |T1| > p, else T2 LRU
+        # But only among blocks still in the tier
+        t1_candidates = [b for b in self.t1 if b in tier.blocks]
+        t2_candidates = [b for b in self.t2 if b in tier.blocks]
+
+        if t1_candidates and (len(t1_candidates) > self.p or not t2_candidates):
+            return t1_candidates[0]  # LRU
+        if t2_candidates:
+            return t2_candidates[0]  # LRU
+        if t1_candidates:
+            return t1_candidates[0]
+
+        # Fallback: use tier LRU
+        return tier.peek_lru()
+
+
+class MQEviction(EvictionPolicy):
+    """Multi-Queue — priority-queue based eviction with expiry.
+
+    Maintains multiple LRU queues (Q0, Q1, ..., Qm) at different
+    priority levels.  Each block has a ``lifetime`` — the number of
+    times it has been accessed.  The queue index = log2(lifetime), so:
+
+    - Q0: lifetime 1 (one-hit wonders)
+    - Q1: lifetime 2-3
+    - Q2: lifetime 4-7
+    - ...
+    - Qm: lifetime ≥ 2^m (hot blocks)
+
+    Blocks expire (decay) over time: at the end of every ``decay_interval``
+    steps, each block's lifetime is halved, causing it to drift toward
+    lower queues.
+
+    **Cost**: O(1) amortised — Q0 LRU is the typical victim.
+    """
+
+    def __init__(self, max_queues: int = 8, decay_interval: int = 500) -> None:
+        self.max_queues = max_queues
+        self.decay_interval = max(1, decay_interval)
+        self._queues: list[dict[int, None]] = [{} for _ in range(max_queues)]
+        self._lifetime: dict[int, int] = {}  # block_id → lifetime
+        self._last_decay_step: int = 0
+
+    def _queue_idx(self, lifetime: int) -> int:
+        """Map lifetime to queue index via log2."""
+        import math
+        if lifetime <= 1:
+            return 0
+        idx = int(math.log2(lifetime))
+        return min(idx, self.max_queues - 1)
+
+    def on_insert(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        self._remove_from_queues(block_id)
+        lifetime = 1
+        qi = self._queue_idx(lifetime)
+        self._queues[qi][block_id] = None
+        self._lifetime[block_id] = lifetime
+
+    def on_access(self, block_id: int, tier: "MemoryTier", current_step: int) -> None:
+        self._maybe_decay(current_step)
+        old_lt = self._lifetime.get(block_id, 1)
+        new_lt = old_lt + 1
+        old_qi = self._queue_idx(old_lt)
+        new_qi = self._queue_idx(new_lt)
+
+        self._queues[old_qi].pop(block_id, None)
+        self._queues[new_qi][block_id] = None
+        self._lifetime[block_id] = new_lt
+
+    def on_evict(self, block_id: int, tier: "MemoryTier") -> None:
+        self._remove_from_queues(block_id)
+        self._lifetime.pop(block_id, None)
+
+    def select_victim(
+        self,
+        tier: "MemoryTier",
+        hierarchy: "MemoryHierarchy",
+        active_request_ids: "frozenset[str] | None" = None,
+        finished_request_ids: "frozenset[str] | None" = None,
+        current_step: int | None = None,
+    ) -> Optional[int]:
+        if not tier.blocks:
+            return None
+
+        if current_step is not None:
+            self._maybe_decay(current_step)
+
+        # Scan queues from lowest (Q0) to highest — first valid block wins
+        for qi in range(self.max_queues):
+            q = self._queues[qi]
+            while q:
+                bid = next(iter(q))
+                if bid in tier.blocks:
+                    return bid
+                # Stale entry
+                q.pop(bid, None)
+                self._lifetime.pop(bid, None)
+
+        return tier.peek_lru()
+
+    def _maybe_decay(self, current_step: int) -> None:
+        if current_step - self._last_decay_step >= self.decay_interval:
+            # Halve all lifetimes (minimum 1), reassign queues
+            new_lifetimes: dict[int, int] = {}
+            for bid, lt in self._lifetime.items():
+                new_lt = max(1, lt // 2)
+                new_lifetimes[bid] = new_lt
+            self._lifetime = new_lifetimes
+
+            # Rebuild queues
+            self._queues = [{} for _ in range(self.max_queues)]
+            for bid, lt in self._lifetime.items():
+                qi = self._queue_idx(lt)
+                self._queues[qi][bid] = None
+
+            self._last_decay_step = current_step
+
+    def _remove_from_queues(self, block_id: int) -> None:
+        """Remove a block from all queues (it will be in exactly one)."""
+        # We don't track which queue a block is in, so scan all
+        for q in self._queues:
+            q.pop(block_id, None)

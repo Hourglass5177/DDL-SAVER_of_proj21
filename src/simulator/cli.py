@@ -63,6 +63,10 @@ from src.simulator.policy.eviction import (
     HyperbolicEviction,
     GDSFEviction,
     LRU2Eviction,
+    SLRUEviction,
+    CacheLib2QEviction,
+    ARCEviction,
+    MQEviction,
 )
 from src.simulator.policy.placement import (
     AlwaysGPUPlacement,
@@ -100,6 +104,10 @@ EVICTION_POLICIES: Dict[str, type] = {
     "hyperbolic": HyperbolicEviction,
     "gdsf": GDSFEviction,
     "lru-2": LRU2Eviction,
+    "slru": SLRUEviction,
+    "cachelib-2q": CacheLib2QEviction,
+    "arc": ARCEviction,
+    "mq": MQEviction,
 }
 
 PLACEMENT_POLICIES: Dict[str, type] = {
