@@ -27,6 +27,7 @@ if TYPE_CHECKING:
         MigrationPolicy,
         PrefetchPolicy,
         LoadingPolicy,
+        CompressionPolicy,
     )
 
 # Tier name constants for events
@@ -59,6 +60,7 @@ class SimulationEngine:
         migration: "MigrationPolicy",
         prefetch: "PrefetchPolicy",
         loading: "LoadingPolicy | None" = None,
+        compression: "CompressionPolicy | None" = None,
         block_size: int = 16,
         chunk_size: int | None = None,
         seed: int = 42,
@@ -70,6 +72,7 @@ class SimulationEngine:
         self.migration = migration
         self.prefetch_policy = prefetch
         self.loading_policy = loading  # None → always load (default behavior)
+        self.compression_policy = compression  # None → never compress (baseline)
         self.block_size = block_size
         self.chunk_size = chunk_size if chunk_size is not None else block_size
 
@@ -405,10 +408,44 @@ class SimulationEngine:
         Records the target tier as the block's medium and emits a
         BlockStored event.  If the placement causes a cascade eviction
         (lost block), emits a BlockRemoved for the lost block.
+
+        If the block is placed into a non-GPU tier and a compression
+        policy is active, the block may be compressed.
         """
         target_tier = self.placement.select_tier(
             block, self.hierarchy, self._active_requests
         )
+
+        # ── Compress if placing directly to CPU/NVMe ──
+        if target_tier != GPU and self.compression_policy is not None:
+            original_size = block.size_bytes(self.model_cfg)
+            if self.compression_policy.should_compress(block, target_tier, self._step):
+                method, bits = self.compression_policy.compression_config(
+                    block, target_tier, self._step,
+                )
+                compress_latency = self.compression_policy.compress_latency_us(
+                    block, method, bits,
+                )
+                from src.simulator.policy.compression import CompressionConfig, QuantMethod, compute_theoretical_compression_ratio
+                cfg = CompressionConfig(method=QuantMethod(method), bits=bits)
+                block.original_size_bytes_cache = original_size
+                block.compressed = True
+                block.compression_method = method
+                block.compression_bits = bits
+                block.compression_ratio = compute_theoretical_compression_ratio(cfg)
+                compressed_size = block.size_bytes(self.model_cfg)
+                self.metrics.record_compression(
+                    method=method, bits=bits,
+                    original_bytes=original_size,
+                    compressed_bytes=compressed_size,
+                    latency_us=compress_latency,
+                )
+                self.compression_policy.on_compress(
+                    block.block_id, method, bits, target_tier,
+                )
+                if compress_latency > 0:
+                    self.metrics.total_latency_us += compress_latency
+
         lost = self.hierarchy.place(block, target_tier)
 
         # Record medium and emit BlockStored
@@ -467,6 +504,10 @@ class SimulationEngine:
         if self.loading_policy is not None:
             self.loading_policy.on_access(block_id, tier, self._step)
 
+        # Notify compression policy of access (heat tracking)
+        if self.compression_policy is not None:
+            self.compression_policy.on_access(block_id, tier, self._step)
+
         # Notify prefetch policy of access (pattern learning)
         self.prefetch_policy.on_access(block_id, tier, self._step)
 
@@ -502,6 +543,9 @@ class SimulationEngine:
         The block is removed from its current tier and placed into GPU.
         Emits BlockRemoved from the source tier and BlockStored at GPU.
         If GPU is full, a cascade eviction occurs.
+
+        If the block is compressed, it is decompressed during promotion
+        and the decompression latency is added to the migration cost.
         """
         current_tier = self.hierarchy.locate(block_id)
         if current_tier is None or current_tier == GPU:
@@ -513,6 +557,29 @@ class SimulationEngine:
         if block is None:
             return
 
+        # ── Decompress if the block was compressed ──
+        decompress_latency = 0.0
+        if block.compressed and self.compression_policy is not None:
+            decompress_latency = self.compression_policy.decompress_latency_us(
+                block, block.compression_method or "per_tensor",
+                block.compression_bits or 8,
+            )
+            self.metrics.record_decompression(
+                method=block.compression_method or "unknown",
+                bits=block.compression_bits or 8,
+                latency_us=decompress_latency,
+            )
+            # Notify policy
+            self.compression_policy.on_decompress(
+                block_id, block.compression_method or "unknown",
+                block.compression_bits or 8,
+            )
+            # Restore block to uncompressed state
+            block.compressed = False
+            block.compression_method = None
+            block.compression_bits = None
+            block.compression_ratio = 1.0
+
         size_bytes = block.size_bytes(self.model_cfg)
 
         # Track I/O bandwidth consumption (loading and prefetch share PCIe bus)
@@ -521,6 +588,10 @@ class SimulationEngine:
         # Place into GPU
         lost = self.hierarchy.place(block, GPU)
         self.metrics.record_migration(up=True, size_bytes=size_bytes)
+
+        # Add decompression latency to recorded migration cost
+        if decompress_latency > 0:
+            self.metrics.total_latency_us += decompress_latency
 
         # Emit events
         self._emit_block_removed(block, reason="promotion", destination_medium="gpu")
@@ -600,6 +671,9 @@ class SimulationEngine:
         lands in CPU, its medium is updated and a BlockStored is emitted
         for the new tier.  If a block is lost from NVMe entirely, emits
         a final BlockRemoved.
+
+        If a compression policy is active, the block may be compressed
+        before storing to CPU/NVMe.
         """
         block = self.hierarchy.tiers[GPU].remove(block_id)
         if block is None:
@@ -616,6 +690,10 @@ class SimulationEngine:
         # Notify eviction policy before the block cascades downward
         self.eviction.on_evict(block_id, self.hierarchy.tiers[GPU])
 
+        # Notify compression policy of eviction
+        if self.compression_policy is not None:
+            self.compression_policy.on_evict(block_id, self.hierarchy.tiers[GPU])
+
         # Notify loading policy of eviction (stateful policies track this)
         if self.loading_policy is not None:
             self.loading_policy.on_evict(block_id, self.hierarchy.tiers[GPU])
@@ -628,12 +706,45 @@ class SimulationEngine:
             self.prefetch_policy.on_prefetch_waste(block_id, self._step)
 
         source_medium = block.medium
-        size_bytes = block.size_bytes(self.model_cfg)
+        original_size = block.size_bytes(self.model_cfg)
         self.hierarchy._block_location.pop(block_id, None)
 
+        # ── Compress block if policy says so ──
+        dest_tier = CPU
+        compress_latency = 0.0
+        if self.compression_policy is not None and self.compression_policy.should_compress(
+            block, dest_tier, self._step,
+        ):
+            method, bits = self.compression_policy.compression_config(
+                block, dest_tier, self._step,
+            )
+            compress_latency = self.compression_policy.compress_latency_us(block, method, bits)
+            # Apply compression to block
+            block.original_size_bytes_cache = original_size
+            from src.simulator.policy.compression import CompressionConfig, QuantMethod, compute_theoretical_compression_ratio
+            cfg = CompressionConfig(method=QuantMethod(method), bits=bits)
+            block.compressed = True
+            block.compression_method = method
+            block.compression_bits = bits
+            block.compression_ratio = compute_theoretical_compression_ratio(cfg)
+            # Record metric
+            compressed_size = block.size_bytes(self.model_cfg)
+            self.metrics.record_compression(
+                method=method, bits=bits,
+                original_bytes=original_size,
+                compressed_bytes=compressed_size,
+                latency_us=compress_latency,
+            )
+            self.compression_policy.on_compress(block_id, method, bits, dest_tier)
+
         # Place into CPU (may cascade further to NVMe)
+        size_bytes = block.size_bytes(self.model_cfg)
         lost = self.hierarchy.place(block, CPU)
         self.metrics.record_migration(up=False, size_bytes=size_bytes)
+
+        # Add compression latency to total
+        if compress_latency > 0:
+            self.metrics.total_latency_us += compress_latency
 
         # Emit BlockRemoved from the source tier
         dest_medium = _TIER_EVENT_MEDIUM.get(CPU, "cpu")

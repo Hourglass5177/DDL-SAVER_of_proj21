@@ -1,0 +1,33 @@
+# proj21 restricted-resource test configuration
+#
+# Simulates a resource-constrained environment (limited GPU memory)
+# for evaluating eviction/loading/prefetch strategies under pressure.
+# Uses lower GPU memory utilization to force earlier cache eviction.
+#
+# Competition alignment:
+#   - 评分维度"性能提升"(30%): 受限资源下策略差异化更明显
+#   - 评分维度"系统开销"(20%): 低显存下额外开销影响更显著
+#   - 赛题要求"资源受限设备": 直接模拟
+
+proj21:
+  eviction_policy: "lru"
+  load_policy: "always-load"
+  prefetch_policy: "no-prefetch"
+  save_policy: "always-save"
+  min_retrieve_tokens: 0
+  force_skip_save: false
+
+# vLLM settings for restricted GPU
+vllm:
+  gpu_memory_utilization: 0.20   # Simulate ~1.6GB KV cache (vs ~3GB normal)
+  max_model_len: 4096             # Long context pressure
+  enforce_eager: true
+  max_num_seqs: 4
+
+# LMCache settings
+lmcache:
+  chunk_size: 256
+  local_cpu: true
+  max_local_cpu_size: 2.0
+  save_decode_cache: false
+  enable_kv_events: true
