@@ -34,20 +34,26 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 ALL_STRATEGIES = [
-    "lru", "lfu", "fifo", "greedy", "shared-aware",
-    "phase-aware", "prefix-chain", "sieve", "cost-aware",
-    "hyperbolic", "hybrid", "adaptive-hybrid",
+    "lru", "lfu", "fifo", "greedy", "clock",
+    "shared-aware", "phase-aware", "prefix-chain", "sieve",
+    "cost-aware", "hyperbolic", "hybrid", "adaptive-hybrid",
+    "completion-aware", "freq-guard", "lru-2", "gdsf",
 ]
-SCENARIOS = ["chat", "rag", "agent", "zipf", "burst"]
+SCENARIOS = ["chat", "rag", "agent", "zipf", "burst", "beam_search"]
 
-# —— Using same text templates as eviction_stress ——
-from src.runtime.proj21_eviction_stress import BUILDERS
+from src.runtime.proj21_policy import LOAD_POLICIES, PREFETCH_POLICIES
+
+from src.traces.unified import generate_trace, list_scenarios
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="proj21 serve-mode eviction benchmark")
     p.add_argument("--scenario", required=True, choices=SCENARIOS + ["all"])
     p.add_argument("--policy", required=True, choices=ALL_STRATEGIES)
+    p.add_argument("--load-policy", default="always-load",
+                   choices=list(LOAD_POLICIES.keys()))
+    p.add_argument("--prefetch-policy", default="no-prefetch",
+                   choices=list(PREFETCH_POLICIES.keys()))
     p.add_argument("--model", default="Qwen/Qwen3-0.6B")
     p.add_argument("--max-model-len", type=int, default=2048)
     p.add_argument("--max-tokens", type=int, default=32)
@@ -89,8 +95,8 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
             "proj21.eviction_policy": args.policy,
             "proj21.min_retrieve_tokens": 0,
             "proj21.force_skip_save": False,
-            "proj21.load_policy": "always-load",
-            "proj21.prefetch_policy": "no-prefetch",
+            "proj21.load_policy": args.load_policy,
+            "proj21.prefetch_policy": args.prefetch_policy,
             "proj21.save_policy": "always-save",
             "lmcache.local_cpu": True,
             "lmcache.max_local_cpu_size": 2.0,
@@ -179,9 +185,9 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     """Run all requests for a scenario and collect metrics."""
     base_url = f"http://{args.host}:{args.port}"
 
-    # Build prompts from scenario
-    prompts, meta = BUILDERS[args.scenario]()
-    tokenizer_prompts = len(prompts)
+    # Build prompts from unified trace generator
+    prompts, meta = generate_trace(args.scenario, format="prompts")
+    n_prompts = len(prompts)
 
     results = []
     async with aiohttp.ClientSession() as session:
@@ -204,8 +210,10 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "scenario": args.scenario,
         "policy": args.policy,
+        "load_policy": args.load_policy,
+        "prefetch_policy": args.prefetch_policy,
         "meta": meta,
-        "num_prompts": tokenizer_prompts,
+        "num_prompts": n_prompts,
         "num_success": len(successes),
         "num_errors": len(errors),
         "ttft_mean_ms": round(sum(ttfts) / len(ttfts), 1) if ttfts else 0,
@@ -234,7 +242,7 @@ def main() -> int:
 
     # Build server command
     server_cmd = build_server_cmd(args)
-    print(f"[benchmark] {args.policy} / {args.scenario}", flush=True)
+    print(f"[benchmark] eviction={args.policy} load={args.load_policy} prefetch={args.prefetch_policy} scenario={args.scenario}", flush=True)
     print(f"[benchmark] server: {shlex.join(server_cmd)[:200]}...", flush=True)
 
     # Start server
