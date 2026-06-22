@@ -873,14 +873,52 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         return hasattr(key, 'tags') and key.tags is not None
 
     def _read_metadata(self, key) -> dict[str, float]:
-        """Extract scoring features from key tags (duck-typed)."""
+        """Extract scoring features from key tags (duck-typed).
+
+        Two dimensions are derived from token position rather than
+        reading (often-empty) tags directly:
+
+        **shared (ref_count)**: blocks near the prompt start are more
+        likely to be shared across requests (system prompts, doc prefixes).
+        Decode blocks are private to a single request.
+
+        **chain (dependent_count)**: early blocks in a sequence have more
+        later blocks depending on them → internal nodes in the chain tree.
+        Late blocks are leaves with few/no dependents.
+        """
         m: dict[str, float] = {}
         if self._has_tags(key):
-            m["shared"] = float(_parse_tag(key, "ref_count") or 0)
+            # ── shared: position-based ref_count heuristic ──────
+            raw_ref = float(_parse_tag(key, "ref_count") or 0)
+            token_start = float(_parse_tag(key, "token_start") or 0)
+            if raw_ref > 0:
+                m["shared"] = raw_ref  # explicit ref_count (e.g. from LMCache)
+            else:
+                # Heuristic: token_start→0 prefix blocks are shared;
+                # token_start ≥ prompt boundary are private decode blocks
+                # Use max_ts as proxy for prompt/decode boundary
+                if self._max_ts > 0 and token_start < self._max_ts * 0.5:
+                    m["shared"] = 2.0  # low position → prefix → shared
+                elif self._max_ts > 0 and token_start < self._max_ts:
+                    m["shared"] = 0.5  # mid position → possibly shared
+                else:
+                    m["shared"] = 0.0  # decode → private
+
+            # ── complete: request_phase tag ─────────────────────
             phase = _parse_tag(key, "request_phase") or ""
             m["complete"] = 1.0 if phase == "finished" else 0.0
-            m["chain"] = float(_parse_tag(key, "dependent_count") or 0)
-            m["phase"] = float(_parse_tag(key, "token_start") or 0)
+
+            # ── chain: position-based dependent_count heuristic ─
+            # Early blocks (low token_start) have more dependents
+            # (subsequent blocks in the prompt chain depend on them).
+            # Late blocks are leaves.  Scale: 0-20 dependents.
+            if self._max_ts > 0 and token_start >= 0:
+                relative_pos = token_start / max(1.0, self._max_ts)
+                m["chain"] = max(0.0, (1.0 - relative_pos) * 20.0)
+            else:
+                m["chain"] = 0.0
+
+            m["phase"] = token_start
             m["size"] = float(_parse_tag(key, "token_count") or 16)
         else:
             m.update(shared=0, complete=0, chain=0, phase=0, size=16)
@@ -913,12 +951,10 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         for k in random.sample(all_keys, K):
             h = self._key_hash(k)
             meta = self._read_metadata(k)
-            ch = str(getattr(k, 'chunk_hash', '')) if hasattr(k, 'chunk_hash') else ''
-            n_deps = self._dependents.get(ch, 0) if ch else 0
             score = (
                 self.weights["shared"]    * 1.0 / (1.0 + meta.get("shared", 0))
                 + self.weights["complete"] * meta.get("complete", 0)
-                + self.weights["chain"]    * 1.0 / (1.0 + n_deps)
+                + self.weights["chain"]    * 1.0 / (1.0 + meta.get("chain", 0))
                 + self.weights["recency"]  * min(1.0, (now - self._last_access.get(h, now)) / self.recency_window)
                 + self.weights["frequency"] * 1.0 / (1.0 + self._access_count.get(h, 0))
                 + self.weights["cost"]     * 1.0 / (1.0 + meta.get("cost_us", 16.0))
