@@ -150,7 +150,7 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
     return cmd
 
 
-async def send_completion_request(
+async def send_chat_request(
     session: aiohttp.ClientSession,
     base_url: str,
     prompt: str,
@@ -228,12 +228,12 @@ async def send_completion_request(
 
 async def send_completion_request(
     session: aiohttp.ClientSession, base_url: str,
-    prompt_ids: list[int], max_tokens: int, temperature: float,
+    prompt: str, max_tokens: int, temperature: float,
 ) -> dict[str, Any]:
-    """Send a completions request with raw token IDs, parse cached_tokens."""
+    """Send a completions request with text prompt, parse cached_tokens."""
     payload = {
         "model": "Qwen/Qwen3-0.6B",
-        "prompt": prompt_ids,
+        "prompt": prompt,
         "max_tokens": max_tokens,
         "temperature": temperature,
         "stream": True,
