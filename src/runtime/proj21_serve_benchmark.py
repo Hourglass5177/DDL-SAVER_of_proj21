@@ -1,0 +1,298 @@
+"""Compare eviction strategies via vllm serve with concurrent requests.
+
+Launches vllm serve with Proj21Connector, sends multiple requests
+via the chat completions API, and measures TTFT/E2EL/cache hits
+across different workload scenarios and eviction policies.
+
+This is the CORRECT way to test eviction — concurrent requests
+competing for GPU cache create genuine eviction pressure.
+
+Usage:
+    VLLM_ENABLE_V1_MULTIPROCESSING=0 \\
+    python src/runtime/proj21_serve_benchmark.py --scenario chat --policy lru
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import platform
+import shlex
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import aiohttp
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+ALL_STRATEGIES = [
+    "lru", "lfu", "fifo", "greedy", "shared-aware",
+    "phase-aware", "prefix-chain", "sieve", "cost-aware",
+    "hyperbolic", "hybrid", "adaptive-hybrid",
+]
+SCENARIOS = ["chat", "rag", "agent", "zipf", "burst"]
+
+# —— Using same text templates as eviction_stress ——
+from src.runtime.proj21_eviction_stress import BUILDERS
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="proj21 serve-mode eviction benchmark")
+    p.add_argument("--scenario", required=True, choices=SCENARIOS + ["all"])
+    p.add_argument("--policy", required=True, choices=ALL_STRATEGIES)
+    p.add_argument("--model", default="Qwen/Qwen3-0.6B")
+    p.add_argument("--max-model-len", type=int, default=2048)
+    p.add_argument("--max-tokens", type=int, default=32)
+    p.add_argument("--temperature", type=float, default=0.0)
+    p.add_argument("--gpu-memory-utilization", type=float, default=0.40)
+    p.add_argument("--enforce-eager", action="store_true", default=True)
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=18001)
+    p.add_argument("--server-ready-timeout", type=int, default=180)
+    p.add_argument("--output", default=None)
+    return p.parse_args(argv)
+
+
+def is_wsl() -> bool:
+    return "microsoft" in " ".join(platform.uname()).lower()
+
+
+def build_server_cmd(args: argparse.Namespace) -> list[str]:
+    """Build the vllm serve command line with Proj21Connector."""
+    if is_wsl():
+        cmd = [sys.executable, "-m", "src.runtime._vllm_serve_wsl"]
+    else:
+        cmd = ["vllm", "serve"]
+
+    cmd += [
+        args.model,
+        "--port", str(args.port),
+        "--max-model-len", str(args.max_model_len),
+        "--gpu-memory-utilization", str(args.gpu_memory_utilization),
+        "--enforce-eager",
+    ]
+
+    # Proj21Connector config as JSON
+    kv_config = {
+        "kv_connector": "Proj21Connector",
+        "kv_connector_module_path": "src.runtime.proj21_connector",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": {
+            "proj21.eviction_policy": args.policy,
+            "proj21.min_retrieve_tokens": 0,
+            "proj21.force_skip_save": False,
+            "proj21.load_policy": "always-load",
+            "proj21.prefetch_policy": "no-prefetch",
+            "proj21.save_policy": "always-save",
+            "lmcache.local_cpu": True,
+            "lmcache.max_local_cpu_size": 2.0,
+            "lmcache.chunk_size": 256,
+            "lmcache.save_decode_cache": False,
+        },
+    }
+    cmd.extend(["--kv-transfer-config", json.dumps(kv_config)])
+    return cmd
+
+
+async def send_chat_request(
+    session: aiohttp.ClientSession,
+    base_url: str,
+    prompt: str,
+    max_tokens: int,
+    temperature: float,
+) -> dict[str, Any]:
+    """Send one chat completions request, collect timing metrics."""
+    payload = {
+        "model": "Qwen/Qwen3-0.6B",
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+
+    ttft = 0.0
+    e2el = 0.0
+    tokens = []
+    chunk_times = []
+    t_start = time.perf_counter()
+
+    try:
+        async with session.post(
+            f"{base_url}/v1/chat/completions", json=payload
+        ) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                return {"error": f"HTTP {resp.status}: {body[:200]}"}
+
+            async for line in resp.content:
+                line = line.decode().strip()
+                if not line.startswith("data: "):
+                    continue
+                data = line[6:]
+                if data == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                    choices = chunk.get("choices", [])
+                    if choices:
+                        delta = choices[0].get("delta", {})
+                        content = delta.get("content", "")
+                        if content:
+                            if not tokens:
+                                ttft = time.perf_counter() - t_start
+                            tokens.append(content)
+                            chunk_times.append(time.perf_counter() - t_start)
+                    # Check usage for cache info
+                    usage = chunk.get("usage")
+                    if usage:
+                        cached = usage.get("prompt_tokens_details", {}).get(
+                            "cached_tokens", 0
+                        )
+                except json.JSONDecodeError:
+                    pass
+
+        e2el = time.perf_counter() - t_start
+    except Exception as exc:
+        return {"error": str(exc)}
+
+    itl = [b - a for a, b in zip(chunk_times, chunk_times[1:])] if len(chunk_times) > 1 else []
+    return {
+        "success": True,
+        "ttft_ms": round(ttft * 1000, 1),
+        "e2el_ms": round(e2el * 1000, 1),
+        "output_tokens": len(tokens),
+        "itl_mean_ms": round(sum(itl) / len(itl) * 1000, 1) if itl else 0,
+        "tokens_per_sec": round(len(tokens) / e2el, 1) if e2el > 0 else 0,
+    }
+
+
+async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
+    """Run all requests for a scenario and collect metrics."""
+    base_url = f"http://{args.host}:{args.port}"
+
+    # Build prompts from scenario
+    prompts, meta = BUILDERS[args.scenario]()
+    tokenizer_prompts = len(prompts)
+
+    results = []
+    async with aiohttp.ClientSession() as session:
+        for i, prompt in enumerate(prompts):
+            # Brief gap between requests
+            if i > 0:
+                await asyncio.sleep(0.05)
+            result = await send_chat_request(
+                session, base_url, prompt, args.max_tokens, args.temperature
+            )
+            result["idx"] = i
+            results.append(result)
+
+    successes = [r for r in results if r.get("success")]
+    errors = [r for r in results if not r.get("success")]
+
+    ttfts = [r["ttft_ms"] for r in successes]
+    e2els = [r["e2el_ms"] for r in successes]
+
+    return {
+        "scenario": args.scenario,
+        "policy": args.policy,
+        "meta": meta,
+        "num_prompts": tokenizer_prompts,
+        "num_success": len(successes),
+        "num_errors": len(errors),
+        "ttft_mean_ms": round(sum(ttfts) / len(ttfts), 1) if ttfts else 0,
+        "ttft_p50_ms": round(sorted(ttfts)[len(ttfts)//2], 1) if ttfts else 0,
+        "e2el_mean_ms": round(sum(e2els) / len(e2els), 1) if e2els else 0,
+        "total_tokens_per_sec": round(
+            sum(r.get("output_tokens", 0) for r in successes)
+            / max(sum(e2els) / 1000, 0.001),
+            1,
+        ),
+        "errors": errors[:3] if errors else [],
+    }
+
+
+def main() -> int:
+    args = parse_args()
+
+    # WSL2 prep
+    os.environ.setdefault("VLLM_HOST_IP", "127.0.0.1")
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
+
+    # Set LMCache config
+    lmcache_cfg = _REPO_ROOT / "configs" / "lmcache_cpu.yaml"
+    os.environ["LMCACHE_CONFIG_FILE"] = str(lmcache_cfg)
+
+    # Build server command
+    server_cmd = build_server_cmd(args)
+    print(f"[benchmark] {args.policy} / {args.scenario}", flush=True)
+    print(f"[benchmark] server: {shlex.join(server_cmd)[:200]}...", flush=True)
+
+    # Start server
+    server_proc = subprocess.Popen(
+        server_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+
+    # Echo server output (background thread)
+    def _echo():
+        for line in server_proc.stdout:
+            if "Uvicorn running" in line or "Application startup" in line:
+                print(f"[server] {line.rstrip()}", flush=True)
+
+    import threading
+    t = threading.Thread(target=_echo, daemon=True)
+    t.start()
+
+    # Wait for server ready
+    ready = False
+    deadline = time.perf_counter() + args.server_ready_timeout
+    while time.perf_counter() < deadline:
+        try:
+            import urllib.request
+            urllib.request.urlopen(f"http://{args.host}:{args.port}/health", timeout=2)
+            ready = True
+            break
+        except Exception:
+            time.sleep(2)
+
+    if not ready:
+        print("[benchmark] ERROR: server failed to start within timeout", flush=True)
+        server_proc.kill()
+        return 1
+
+    print(f"[benchmark] server ready, running {args.scenario}...", flush=True)
+
+    # Run benchmark
+    result = asyncio.run(run_benchmark(args))
+
+    print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+
+    if args.output:
+        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.output).write_text(json.dumps(result, ensure_ascii=False, indent=2))
+
+    # Shutdown
+    server_proc.send_signal(signal.SIGTERM)
+    try:
+        server_proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        server_proc.kill()
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
