@@ -31,9 +31,10 @@ import aiohttp
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 ALL_STRATEGIES = [
-    "lru", "lfu", "greedy", "shared-aware", "phase-aware",
-    "prefix-chain", "sieve", "cost-aware", "hyperbolic",
-    "hybrid", "adaptive-hybrid",
+    "proj21-lru", "proj21-lfu", "proj21-fifo", "proj21-greedy",
+    "proj21-clock", "proj21-shared-aware", "proj21-phase-aware",
+    "proj21-prefix-chain", "proj21-sieve", "proj21-cost-aware",
+    "proj21-hyperbolic", "proj21-hybrid", "proj21-adaptive-hybrid",
 ]
 
 # ── Prompt generators (adapted from LMCache workloads) ─────────────────
@@ -116,7 +117,7 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
 
 async def send_request(session: aiohttp.ClientSession, base_url: str,
                         prompt: str, max_tokens: int) -> dict[str, Any]:
-    payload = {"model": "Qwen/Qwen3-0.6B", "prompt": prompt,
+    payload = {"model": "qwen3-0.6b", "prompt": prompt,
                "max_tokens": max_tokens, "temperature": 0,
                "stream": True, "stream_options": {"include_usage": True}}
     ttft = 0.0; e2el = 0.0; tokens = []; chunk_times = []
