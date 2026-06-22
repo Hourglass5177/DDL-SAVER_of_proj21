@@ -1,16 +1,17 @@
 """LMCache-standard workload benchmarks for Proj21 strategy evaluation.
 
-Adapts LMCache v0.4.7's built-in benchmark workloads (long_doc_qa,
-multi_round_chat) to run through Proj21Connector vLLM serve.
-
-Creates genuine eviction pressure through:
-- Shared document prefixes (all queries share the same long doc)
+Creates genuine eviction pressure in resource-constrained scenarios:
+- Shared document prefixes (CORPUS real text → deterministic cache hits)
 - Growing conversation history (multi-turn with expanding context)
-- Controlled KV cache volume (limited GPU memory utilization)
+- Controlled KV cache (limited GPU + LMCache CPU capacity)
+- Arrival scheduling (burst/poisson/fixed modes from simulator traces)
+- Configurable concurrency (PCIe bandwidth contention)
 
 Usage:
     python src/runtime/proj21_lmcache_bench.py --workload long-doc-qa --policy hybrid
-    python src/runtime/proj21_lmcache_bench.py --workload multi-round-chat --policy lru --gpu 0.30
+    python src/runtime/proj21_lmcache_bench.py --workload agent-tool-call --policy lru \\
+        --load-policy cost-aware-load --concurrency 3 --arrival-mode burst \\
+        --gpu 0.55 --lmcache-cpu-gb 0.5
 """
 
 from __future__ import annotations
@@ -415,28 +416,50 @@ async def run_benchmark(args: argparse.Namespace):
                 active_count -= 1
             monitor.sample()
 
+    monitor.sample()  # baseline sample before any requests
+
     async with aiohttp.ClientSession() as session:
         if concurrency <= 1:
             # Sequential mode with arrival schedule
-            monitor.sample()
             for i, (prompt, arr) in enumerate(zip(prompts, arrival_times)):
                 await _send_timed(prompt, i, arr)
         else:
-            # Concurrent mode with Semaphore + arrival schedule
+            # Concurrent mode: arrival schedule + Semaphore throttling
             sem = asyncio.Semaphore(concurrency)
             tasks = []
+
+            async def _send_concurrent(prompt, idx, arrival_time):
+                # Wait until scheduled arrival time
+                now = time.perf_counter() - t_bench_start
+                if arrival_time > now:
+                    await asyncio.sleep(arrival_time - now)
+                # Acquire semaphore (may wait if at concurrency limit)
+                async with sem:
+                    nonlocal active_count, peak_concurrent
+                    async with active_lock:
+                        active_count += 1
+                        if active_count > peak_concurrent:
+                            peak_concurrent = active_count
+                    try:
+                        r = await send_request(session, base_url, prompt,
+                                               args.max_tokens, model_name)
+                        r["idx"] = idx
+                        results.append(r)
+                    finally:
+                        async with active_lock:
+                            active_count -= 1
+                        monitor.sample()
+
             for i, (prompt, arr) in enumerate(zip(prompts, arrival_times)):
-                await sem.acquire()
-                task = asyncio.create_task(
-                    _send_with_semaphore(sem, session, base_url, prompt,
-                                        i, args.max_tokens, model_name, results)
-                )
+                task = asyncio.create_task(_send_concurrent(prompt, i, arr))
                 tasks.append(task)
             if tasks:
                 await asyncio.wait(tasks)
 
     successes = [r for r in results if r.get("success")]
     errors = [r for r in results if not r.get("success")]
+    # Collect first few error messages for debugging
+    error_samples = [e.get("error", "unknown")[:120] for e in errors[:3]]
     ttfts = [r["ttft_ms"] for r in successes]
     e2els = [r["e2el_ms"] for r in successes]
     total_cached = sum(r.get("cached_tokens",0) for r in successes)
@@ -448,11 +471,19 @@ async def run_benchmark(args: argparse.Namespace):
     resource = monitor.summary()
 
     # Context extension factor: total tokens processed with tiering /
-    # max tokens that GPU-only would support (bytes_per_token=114688)
-    gpu_cache_bytes = args.gpu_memory_utilization * 8188 * 1024 * 1024  # 8GB GPU
-    model_bytes = 3482 * 1024 * 1024  # Qwen3-1.7B weights ~3.4GB
+    # max tokens that GPU-only would support.
+    # Auto-detect model size from model name for accurate estimate.
+    GPU_MiB = 8188
+    if "0.6B" in args.model:
+        model_mib = 1229  # Qwen3-0.6B weights ~1.2GB
+        bytes_per_tok = 114688  # same KV arch as 1.7B
+    else:
+        model_mib = 3482  # Qwen3-1.7B weights ~3.4GB
+        bytes_per_tok = 114688
+    gpu_cache_bytes = args.gpu_memory_utilization * GPU_MiB * 1024 * 1024
+    model_bytes = model_mib * 1024 * 1024
     kv_cache_bytes = max(0, gpu_cache_bytes - model_bytes)
-    max_gpu_tokens = int(kv_cache_bytes / 114688) if kv_cache_bytes > 0 else 8192
+    max_gpu_tokens = int(kv_cache_bytes / bytes_per_tok) if kv_cache_bytes > 0 else 8192
     context_extension = round(total_tokens_all / max(max_gpu_tokens, 1), 2)
 
     return {
@@ -460,6 +491,7 @@ async def run_benchmark(args: argparse.Namespace):
         "gpu_util": args.gpu_memory_utilization,
         "num_prompts": len(prompts), "num_success": len(successes),
         "num_errors": len(errors),
+        "error_samples": error_samples,
         "ttft_mean_ms": round(sum(ttfts)/len(ttfts),1) if ttfts else 0,
         "e2el_mean_ms": round(sum(e2els)/len(e2els),1) if e2els else 0,
         "total_tokens_per_sec": round(total_output/max(total_e2el/1000,0.001),1),
