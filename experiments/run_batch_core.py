@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import socket
 import subprocess
 import sys
@@ -56,11 +58,119 @@ BASE_ARGS = [
 
 TOTAL = len(EVICTIONS) * len(LOADS) * len(SCENARIOS) * len(ARRIVALS)
 
-# ── Runner ─────────────────────────────────────────────────────────────
+# ── GPU safety ─────────────────────────────────────────────────────────
+
+def _run_cleanup_script(script: str) -> None:
+    """Run a shell cleanup command in a SUBPROCESS to avoid killing self."""
+    try:
+        subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True, timeout=10,
+        )
+    except Exception:
+        pass
+
+
+def release_gpu() -> None:
+    """Release all GPU memory from previous runs.
+
+    Runs in a SUBPROCESS so that fuser -k doesn't kill the batch runner.
+    """
+    script = """
+        # Kill vLLM-related processes
+        pkill -9 -f "vllm.entrypoints.openai" 2>/dev/null || true
+        pkill -9 -f "_vllm_serve_wsl" 2>/dev/null || true
+        pkill -9 -f "proj21_lmcache_bench" 2>/dev/null || true
+        sleep 2
+        # Release GPU memory from zombie processes
+        fuser -k /dev/nvidia* 2>/dev/null || true
+        sleep 3
+    """
+    _run_cleanup_script(script)
+
+
+def check_gpu_memory(min_free_mb: int = 5000) -> bool:
+    """Check if enough GPU memory is free. Returns True if OK."""
+    try:
+        result = subprocess.run(
+            ["/usr/lib/wsl/lib/nvidia-smi",
+             "--query-gpu=memory.free",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10,
+        )
+        free_mb = int(result.stdout.strip())
+        return free_mb >= min_free_mb
+    except Exception:
+        # Fallback: try PyTorch
+        try:
+            import torch
+            if torch.cuda.is_available():
+                free = (torch.cuda.get_device_properties(0).total_mem
+                        - torch.cuda.memory_allocated()
+                        - torch.cuda.memory_reserved()) / 1024**2
+                return free >= min_free_mb
+        except Exception:
+            pass
+        return True  # can't check, assume OK
+
+
+def wait_port_free(port: int, timeout: int = 20) -> None:
+    """Wait until a port is no longer in use."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(0.5)
+            s.connect(("127.0.0.1", port))
+            s.close()
+            time.sleep(1.0)
+        except (ConnectionRefusedError, OSError):
+            return
+    # Timeout: try killing whatever's on the port
+    _run_cleanup_script(f"fuser -k {port}/tcp 2>/dev/null || true")
+    time.sleep(2)
+
+
+# ── JSON parser ────────────────────────────────────────────────────────
+
+def parse_bench_output(out: str) -> dict | None:
+    """Parse benchmark JSON output (handles both compact and indent=2)."""
+    if not out:
+        return None
+    # Try single-line JSON
+    for line in out.split("\n"):
+        line = line.strip()
+        if line.startswith("{") and "ttft_mean_ms" in line:
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError:
+                pass
+    # Try multi-line (brace-counting)
+    start = out.find('"workload"')
+    if start < 0:
+        return None
+    block_start = out.rfind("{", 0, start)
+    if block_start < 0:
+        return None
+    depth = 0
+    for i in range(block_start, len(out)):
+        if out[i] == "{":
+            depth += 1
+        elif out[i] == "}":
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(out[block_start:i + 1])
+                except json.JSONDecodeError:
+                    return None
+    return None
+
+
+# ── Single benchmark runner ────────────────────────────────────────────
 
 def run_one(ev_key: str, load_key: str, scenario: str,
-            arrival: str, port: int) -> tuple[dict | None, str]:
-    """Run a single benchmark. Returns (result, stderr_tail)."""
+            arrival: str, port: int, retry: bool = True) -> dict | None:
+    """Run a single benchmark. Returns parsed result or None."""
     cmd = [sys.executable, str(REPO / "src/runtime/proj21_lmcache_bench.py"),
            "--workload", scenario,
            "--policy", ev_key,
@@ -71,94 +181,60 @@ def run_one(ev_key: str, load_key: str, scenario: str,
         cmd.extend(["--burst-ratio", "0.5"])
     cmd.extend(BASE_ARGS)
 
-    try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=360, cwd=str(REPO),
-        )
-        stderr_tail = proc.stderr[-300:] if proc.stderr else ""
-        out = proc.stdout
-
-        # Try single-line JSON first (compact output)
-        for line in out.split("\n"):
-            line = line.strip()
-            if line.startswith("{") and "ttft_mean_ms" in line:
-                return json.loads(line), stderr_tail
-
-        # Try multi-line JSON (indent=2 output)
-        # Find the outermost { } block containing "workload"
-        start = out.find('"workload"')
-        if start >= 0:
-            # Search backward for the opening {
-            block_start = out.rfind("{", 0, start)
-            # Find matching closing } by counting braces
-            if block_start >= 0:
-                depth = 0
-                for i in range(block_start, len(out)):
-                    if out[i] == "{":
-                        depth += 1
-                    elif out[i] == "}":
-                        depth -= 1
-                        if depth == 0:
-                            try:
-                                return json.loads(out[block_start:i+1]), stderr_tail
-                            except json.JSONDecodeError:
-                                break
-
-        return None, stderr_tail
-    except subprocess.TimeoutExpired:
-        return None, "TIMEOUT (360s)"
-    except Exception as e:
-        return None, str(e)
-
-
-def wait_port_free(port: int, timeout: int = 15) -> None:
-    """Wait until a port is no longer in use (server cleanup)."""
-    import socket
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    for attempt in range(2 if retry else 1):
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(0.5)
-            s.connect(("127.0.0.1", port))
-            s.close()
-            time.sleep(0.5)  # port still in use
-        except (ConnectionRefusedError, OSError):
-            return  # port free
-    # Force cleanup if port still occupied
-    subprocess.run(["pkill", "-9", "-f", f"port.{port}"], capture_output=True)
-    time.sleep(2)
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=360, cwd=str(REPO),
+            )
+            result = parse_bench_output(proc.stdout)
+            if result and result.get("num_success", 0) > 0:
+                return result
 
+            # Check if failure was connection-related (server didn't start)
+            err_samples = result.get("error_samples", []) if result else []
+            if err_samples and "Connect call failed" in str(err_samples[0]):
+                if attempt == 0:
+                    # Server didn't start — kill everything, wait, retry
+                    release_gpu()
+                    time.sleep(8)
+                    continue
+            return result  # non-retryable failure or retry exhausted
+        except subprocess.TimeoutExpired:
+            if attempt == 0:
+                release_gpu()
+                time.sleep(8)
+                continue
+            return None
+        except Exception:
+            return None
+    return None
+
+
+# ── Main ───────────────────────────────────────────────────────────────
 
 def main():
+    # ── Pre-flight GPU cleanup ────────────────────────────────────
+    print("=== GPU cleanup ...", end=" ", flush=True)
+    release_gpu()
+    time.sleep(2)
+    print("done")
+
+    if not check_gpu_memory(min_free_mb=4000):
+        print("WARNING: GPU free memory < 4GB, may OOM")
+        print("Continue? Waiting 10s... (Ctrl+C to abort)")
+        time.sleep(10)
+
+    # ── Setup ─────────────────────────────────────────────────────
     timestamp = time.strftime("%Y%m%d-%H%M%S")
     summary_file = RESULTS / f"batch1_core_{timestamp}.jsonl"
 
-    count = 0
-    passed = 0
-    failed = 0
+    count = 0; passed = 0; failed = 0
     port = 19500
 
     print(f"=== proj21 Batch 1 Core Matrix ===")
     print(f"Total: {TOTAL} groups | Results: {summary_file}")
     print(f"Start: {time.strftime('%H:%M:%S')}")
     print()
-
-    # Initial cleanup: kill ALL GPU processes and release memory
-    subprocess.run(["pkill", "-9", "-f", "vllm"], capture_output=True)
-    subprocess.run(["pkill", "-9", "-f", "_vllm_serve"], capture_output=True)
-    subprocess.run(["pkill", "-9", "-f", "proj21_lmcache_bench"], capture_output=True)
-    time.sleep(3)
-    # Aggressive GPU reset: kill any process holding nvidia devices
-    subprocess.run("fuser -k /dev/nvidia* 2>/dev/null || true", shell=True)
-    time.sleep(5)
-    try:
-        import torch
-        torch.cuda.empty_cache()
-        if torch.cuda.is_available():
-            torch.cuda.reset_peak_memory_stats()
-            torch.cuda.synchronize()
-    except Exception:
-        pass
 
     for ev_key, ev_name in EVICTIONS:
         for load_key, load_name in LOADS:
@@ -169,42 +245,36 @@ def main():
                     label = f"{ev_name} | {load_name} | {scen_name} | {arr_name}"
                     print(f"[{count}/{TOTAL}] {label} ...", end=" ", flush=True)
 
-                    # Clean GPU between runs
-                    subprocess.run(
-                        "fuser -k /dev/nvidia* 2>/dev/null || true", shell=True,
-                    )
-                    time.sleep(4)
-                    try:
-                        import torch
-                        torch.cuda.empty_cache()
-                    except Exception:
-                        pass
-                    # Wait for previous port to free up
+                    # Wait for previous port to be free
+                    # (benchmark main() sends SIGTERM, server should exit)
                     wait_port_free(port - 1)
+                    # Brief pause to let GPU cool down
+                    time.sleep(2)
 
-                    result, stderr_tail = run_one(ev_key, load_key, scenario, arrival, port)
+                    result = run_one(ev_key, load_key, scenario, arrival, port)
 
                     if result and result.get("num_success", 0) > 0:
                         passed += 1
-                        ttft = result.get("ttft_mean_ms", "?")
-                        e2el = result.get("e2el_mean_ms", "?")
-                        cache = result.get("cache_hit_rate", 0)
-                        print(f"OK TTFT={ttft}ms E2EL={e2el}ms cache={cache:.1%}")
+                        print(f"OK TTFT={result['ttft_mean_ms']}ms")
                     else:
                         failed += 1
+                        err = "no output"
                         if result and isinstance(result, dict):
-                            err = result.get("error", "unknown")[:80]
-                        else:
-                            err = stderr_tail[:80].replace("\n", " ")
+                            err_samples = result.get("error_samples", [])
+                            err = err_samples[0][:70] if err_samples else "all failed"
                         print(f"FAIL ({err})")
+                        # On failure, aggressively clean GPU for next run
+                        release_gpu()
+                        time.sleep(4)
 
                     # Append to summary
                     entry = {
                         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                         "eviction": ev_key, "load": load_key,
                         "scenario": scenario, "arrival": arrival,
+                        "status": "OK" if (result and result.get("num_success", 0) > 0) else "FAIL",
                     }
-                    if result:
+                    if result and result.get("num_success", 0) > 0:
                         entry.update({
                             "ttft_ms": result.get("ttft_mean_ms"),
                             "e2el_ms": result.get("e2el_mean_ms"),
@@ -218,7 +288,8 @@ def main():
                     with open(summary_file, "a") as f:
                         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-    subprocess.run(["pkill", "-9", "-f", "_vllm_serve_wsl"], capture_output=True)
+    # ── Final cleanup ─────────────────────────────────────────────
+    release_gpu()
     print()
     print(f"=== Done: {passed} OK / {failed} FAIL / {count} total ===")
     print(f"Results: {summary_file}")
