@@ -67,6 +67,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--baseline-mode", default=None,
                    choices=["apc", "lmcache-cpu", "lmcache-file"],
                    help="Run without Proj21Connector as baseline")
+    p.add_argument("--wsl", action="store_true",
+                   help="Enable WSL2-specific workarounds")
     return p.parse_args(argv)
 
 
@@ -286,10 +288,11 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 def main() -> int:
     args = parse_args()
 
-    # WSL2 prep
-    os.environ.setdefault("VLLM_HOST_IP", "127.0.0.1")
-    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
-    os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
+    # WSL2 workarounds (only when explicitly requested)
+    if args.wsl or is_wsl():
+        os.environ.setdefault("VLLM_HOST_IP", "127.0.0.1")
+        os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+        os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
 
     # Set LMCache config
     lmcache_cfg = _REPO_ROOT / "configs" / "lmcache_cpu.yaml"
