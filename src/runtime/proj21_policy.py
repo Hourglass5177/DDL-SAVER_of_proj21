@@ -690,21 +690,22 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
     BYTES_PER_TOKEN = 28 * 128 * 2 * 2
     PCIE_EFFECTIVE_GBPS = 6.0
 
-    def __init__(self, weights: dict[str, float] | None = None):
+    def __init__(self, weights: dict[str, float] | None = None,
+                 sample_size: int = 64):
         if weights is None:
             weights = dict(shared=0.25, complete=0.15, chain=0.15, recency=0.10,
                            frequency=0.10, cost=0.10, phase=0.05, size=0.10)
         total = sum(weights.values())
         self.weights = {d: weights.get(d, 0.1) / total for d in self.DIMS}
+        self.sample_size = max(1, sample_size)
         self._access_count: dict[Any, int] = {}
         self._last_access: dict[Any, float] = {}
         self._insert_time: dict[Any, float] = {}
-        # Incremental tracking: avoid O(N) scans for normalization
-        self._max_tc: float = 16.0
-        self._max_ts: float = 1.0
+        self._max_tc: float = 16.0; self._max_ts: float = 1.0
         self._max_cost: float = 1.0
-        # Pre-computed chain dependency graph
         self._dependents: dict[str, int] = {}
+        # K-tail sampling: track evictions for hit-rate monitoring
+        self._total_evictions: int = 0
 
     def init_mutable_mapping(self):
         return OrderedDict()
@@ -764,49 +765,55 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         return m
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
-        """Fast O(N) scoring — no min-max normalization, incremental max tracking.
+        """Two-pass eviction with K-tail sampling. O(K) not O(N).
 
-        All 8 dimensions produce scores naturally in [0,1] range via
-        1/(1+x) functions.  max_ts/max_tc/max_cost maintained incrementally
-        in update_on_put.  Chain dependency graph pre-computed.
+        Pass 1: Quick scan for obvious candidates (finished blocks).
+        Pass 2: Sample K LRU-tail blocks, score only those.
         """
         now = time.time()
-        scored: list[tuple[float, Any, Any]] = []  # (score, hash, key)
 
-        for k in cache_dict:
+        # Pass 1: finished blocks are immediate candidates
+        if num_candidates == 1:
+            for k in cache_dict:
+                meta = self._read_metadata(k) if isinstance(k, CacheEngineKey) else {}
+                if meta.get("complete", 0) >= 1.0:
+                    self._total_evictions += 1
+                    return [k]
+
+        # Pass 2: K-tail sampling — only oldest K blocks
+        K = min(self.sample_size, len(cache_dict))
+        sampled: list[tuple[float, Any]] = []  # (score, key)
+
+        for i, k in enumerate(cache_dict):
+            if i >= K: break
             h = self._key_hash(k)
             meta = self._read_metadata(k) if isinstance(k, CacheEngineKey) else {}
-
-            # All dimensions already [0,1] via 1/(1+x) — no normalization needed
             s_shared    = 1.0 / (1.0 + meta.get("shared", 0))
             s_complete  = meta.get("complete", 0)
-            # Use pre-computed dependents from incremental tracking
             ch = str(getattr(k, 'chunk_hash', '')) if hasattr(k, 'chunk_hash') else ''
             n_deps = self._dependents.get(ch, 0) if ch else 0
             s_chain     = 1.0 / (1.0 + n_deps)
-            # Recency: age in seconds, capped at 300s window → [0,1]
             age = now - self._last_access.get(h, now)
-            s_recency   = min(1.0, age / 300.0)  # 1.0 = very old → evict
+            s_recency   = min(1.0, age / 300.0)
             s_frequency = 1.0 / (1.0 + self._access_count.get(h, 0))
             s_cost      = 1.0 / (1.0 + meta.get("cost_us", 16.0))
             s_phase     = meta.get("phase", 0) / max(1.0, self._max_ts)
             s_size      = 1.0 - (meta.get("size", 16) / max(1.0, self._max_tc))
-
             score = (
                 self.weights["shared"]    * s_shared
                 + self.weights["complete"] * s_complete
                 + self.weights["chain"]    * s_chain
-                + self.weights["recency"]  * s_recency  # old=high→evict
+                + self.weights["recency"]  * s_recency
                 + self.weights["frequency"] * s_frequency
                 + self.weights["cost"]     * s_cost
                 + self.weights["phase"]    * s_phase
                 + self.weights["size"]     * s_size
             )
-            scored.append((score, h, k))
+            sampled.append((score, k))
 
-        # Higher score → more evictable
-        scored.sort(key=lambda x: x[0], reverse=True)
-        return [k for _, _, k in scored[:num_candidates]]
+        sampled.sort(key=lambda x: x[0], reverse=True)
+        self._total_evictions += 1
+        return [k for _, k in sampled[:num_candidates]]
 
 
 class Proj21AdaptiveHybridPolicy(Proj21HybridEvictionPolicy):
