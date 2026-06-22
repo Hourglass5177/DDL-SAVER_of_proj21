@@ -76,14 +76,34 @@ def run_one(ev_key: str, load_key: str, scenario: str,
             cmd, capture_output=True, text=True, timeout=360, cwd=str(REPO),
         )
         stderr_tail = proc.stderr[-300:] if proc.stderr else ""
-        for line in proc.stdout.split("\n"):
+        out = proc.stdout
+
+        # Try single-line JSON first (compact output)
+        for line in out.split("\n"):
             line = line.strip()
             if line.startswith("{") and "ttft_mean_ms" in line:
                 return json.loads(line), stderr_tail
-        start = proc.stdout.find('{"workload"')
+
+        # Try multi-line JSON (indent=2 output)
+        # Find the outermost { } block containing "workload"
+        start = out.find('"workload"')
         if start >= 0:
-            end = proc.stdout.rfind("}") + 1
-            return json.loads(proc.stdout[start:end]), stderr_tail
+            # Search backward for the opening {
+            block_start = out.rfind("{", 0, start)
+            # Find matching closing } by counting braces
+            if block_start >= 0:
+                depth = 0
+                for i in range(block_start, len(out)):
+                    if out[i] == "{":
+                        depth += 1
+                    elif out[i] == "}":
+                        depth -= 1
+                        if depth == 0:
+                            try:
+                                return json.loads(out[block_start:i+1]), stderr_tail
+                            except json.JSONDecodeError:
+                                break
+
         return None, stderr_tail
     except subprocess.TimeoutExpired:
         return None, "TIMEOUT (360s)"
