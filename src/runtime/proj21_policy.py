@@ -772,14 +772,11 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         return m
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
-        """Tiered eviction: fast dims first, expensive only on close races.
+        """Random K-sample eviction with full 8-dim scoring. O(K).
 
-        Tier 1 (fast, always computed): complete, shared, recency, frequency.
-        Tier 2 (expensive, only on close margin): chain, cost, phase, size.
-
-        If the top fast-score candidate has >15% margin over #2,
-        expensive dimensions are skipped — saving ~40% computation
-        per eviction with minimal quality loss.
+        Pass 0: Quick scan for finished blocks → immediate return.
+        Pass 1: Random K-sample, full 8-dim score, return highest.
+        K = sample_size (default 64).
         """
         now = time.time()
 
@@ -791,71 +788,32 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
                     self._total_evictions += 1
                     return [k]
 
-        # Sample K random candidates
+        # Pass 1: Random K-sample with full 8-dim scoring
         import random
         all_keys = list(cache_dict.keys())
         K = min(self.sample_size, len(all_keys))
-        candidates = random.sample(all_keys, K)
+        sampled: list[tuple[float, Any]] = []  # (score, key)
 
-        # ── Tier 1: Fast 4-dim score (70% of default weight) ──
-        fast_scores: list[tuple[float, Any]] = []  # (score, key)
-        for k in candidates:
-            h = self._key_hash(k)
-            meta = self._read_metadata(k)
-            fs = (
-                self.weights["complete"]  * meta.get("complete", 0)
-                + self.weights["shared"] * 1.0 / (1.0 + meta.get("shared", 0))
-                + self.weights["recency"] * min(1.0, (now - self._last_access.get(h, now)) / 300.0)
-                + self.weights["frequency"] * 1.0 / (1.0 + self._access_count.get(h, 0))
-            )
-            fast_scores.append((fs, k))
-
-        fast_scores.sort(key=lambda x: x[0], reverse=True)
-
-        # Check margin: if clear winner, skip expensive dims
-        margin = 0.0
-        if len(fast_scores) >= 2:
-            gap = fast_scores[0][0] - fast_scores[1][0]
-            margin = gap / max(0.001, fast_scores[0][0])
-
-        if margin > 0.15 and num_candidates == 1:
-            # Clear winner — return top fast-score block
-            self._total_evictions += 1
-            return [fast_scores[0][1]]
-
-        # ── Tier 2: Full 8-dim for top contenders (close race) ──
-        top_n = min(8, len(fast_scores))
-        full_scores: list[tuple[float, Any]] = []
-        for _, k in fast_scores[:top_n]:
+        for k in random.sample(all_keys, K):
             h = self._key_hash(k)
             meta = self._read_metadata(k)
             ch = str(getattr(k, 'chunk_hash', '')) if hasattr(k, 'chunk_hash') else ''
             n_deps = self._dependents.get(ch, 0) if ch else 0
-            s_chain     = 1.0 / (1.0 + n_deps)
-            s_cost      = 1.0 / (1.0 + meta.get("cost_us", 16.0))
-            s_phase     = meta.get("phase", 0) / max(1.0, self._max_ts)
-            s_size      = 1.0 - (meta.get("size", 16) / max(1.0, self._max_tc))
-            # Recompute fast dims inline for clarity
-            s_shared    = 1.0 / (1.0 + meta.get("shared", 0))
-            s_complete  = meta.get("complete", 0)
-            age = now - self._last_access.get(h, now)
-            s_recency   = min(1.0, age / 300.0)
-            s_frequency = 1.0 / (1.0 + self._access_count.get(h, 0))
-            full_score = (
-                self.weights["shared"]    * s_shared
-                + self.weights["complete"] * s_complete
-                + self.weights["chain"]    * s_chain
-                + self.weights["recency"]  * s_recency
-                + self.weights["frequency"] * s_frequency
-                + self.weights["cost"]     * s_cost
-                + self.weights["phase"]    * s_phase
-                + self.weights["size"]     * s_size
+            score = (
+                self.weights["shared"]    * 1.0 / (1.0 + meta.get("shared", 0))
+                + self.weights["complete"] * meta.get("complete", 0)
+                + self.weights["chain"]    * 1.0 / (1.0 + n_deps)
+                + self.weights["recency"]  * min(1.0, (now - self._last_access.get(h, now)) / 300.0)
+                + self.weights["frequency"] * 1.0 / (1.0 + self._access_count.get(h, 0))
+                + self.weights["cost"]     * 1.0 / (1.0 + meta.get("cost_us", 16.0))
+                + self.weights["phase"]    * meta.get("phase", 0) / max(1.0, self._max_ts)
+                + self.weights["size"]     * (1.0 - meta.get("size", 16) / max(1.0, self._max_tc))
             )
-            full_scores.append((full_score, k))
+            sampled.append((score, k))
 
-        full_scores.sort(key=lambda x: x[0], reverse=True)
+        sampled.sort(key=lambda x: x[0], reverse=True)
         self._total_evictions += 1
-        return [k for _, k in full_scores[:num_candidates]]
+        return [k for _, k in sampled[:num_candidates]]
 
 
 class Proj21AdaptiveHybridPolicy(Proj21HybridEvictionPolicy):

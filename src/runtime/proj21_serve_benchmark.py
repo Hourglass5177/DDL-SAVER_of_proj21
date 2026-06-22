@@ -22,6 +22,7 @@ import platform
 import shlex
 import signal
 import subprocess
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -339,6 +340,9 @@ async def _run_prefix_benchmark(
     ttfts = [r["ttft_ms"] for r in successes]
     e2els = [r["e2el_ms"] for r in successes]
 
+    total_prompt = sum(r.get("prompt_tokens", 0) for r in successes)
+    total_output = sum(r.get("output_tokens", 0) for r in successes)
+    total_e2el = sum(e2els)
     return {
         "scenario": args.scenario,
         "policy": args.policy,
@@ -348,20 +352,27 @@ async def _run_prefix_benchmark(
         "num_prompts": n_prompts,
         "num_success": len(successes),
         "num_errors": len(errors),
-        "ttft_mean_ms": round(sum(ttfts) / len(ttfts), 1) if ttfts else 0,
-        "ttft_p50_ms": round(sorted(ttfts)[len(ttfts)//2], 1) if ttfts else 0,
-        "e2el_mean_ms": round(sum(e2els) / len(e2els), 1) if e2els else 0,
-        "total_tokens_per_sec": round(
-            sum(r.get("output_tokens", 0) for r in successes)
-            / max(sum(e2els) / 1000, 0.001), 1,
-        ),
+        # Core performance metrics (contest: 30%)
+        "ttft_mean_ms": round(sum(ttfts)/len(ttfts),1) if ttfts else 0,
+        "ttft_p50_ms": round(sorted(ttfts)[len(ttfts)//2],1) if ttfts else 0,
+        "e2el_mean_ms": round(sum(e2els)/len(e2els),1) if e2els else 0,
+        "total_tokens_per_sec": round(total_output/max(total_e2el/1000,0.001),1),
+        # Cache metrics (contest: KV缓存命中率)
         "cache_hit_rate": round(
-            sum(r.get("cached_tokens", 0) for r in successes)
-            / max(sum(r.get("prompt_tokens", 0) for r in successes), 1), 4,
+            sum(r.get("cached_tokens",0) for r in successes)
+            / max(total_prompt, 1), 4,
         ),
         "avg_cached_tokens": round(
-            sum(r.get("cached_tokens", 0) for r in successes)
-            / max(len(successes), 1), 1,
+            sum(r.get("cached_tokens",0) for r in successes)
+            / max(len(successes),1), 1,
+        ),
+        # Context extension (contest: 有效上下文长度扩展倍数)
+        "context_extension_factor": round(
+            (total_prompt + total_output) / max(args.gpu_memory_utilization * 2048, 1), 2,
+        ),
+        # Access latency (contest: 平均访问延迟)
+        "avg_access_latency_ms": round(
+            total_e2el / max(total_prompt + total_output, 1), 3,
         ),
         "errors": errors[:3] if errors else [],
     }
@@ -489,8 +500,22 @@ def main() -> int:
 
     print(f"[benchmark] server ready, running {args.scenario}...", flush=True)
 
+    # Collect system info
+    import psutil, torch
+    mem_before = psutil.Process().memory_info().rss / 1024**2
+    cpu_before = psutil.cpu_percent(interval=0.1)
+
     # Run benchmark
     result = asyncio.run(run_benchmark(args))
+
+    cpu_after = psutil.cpu_percent(interval=0.1)
+    mem_after = psutil.Process().memory_info().rss / 1024**2
+    result["model_name"] = args.model
+    result["gpu_name"] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+    result["gpu_memory_utilization"] = args.gpu_memory_utilization
+    result["cpu_percent_mean"] = round((cpu_before + cpu_after) / 2, 1)
+    result["memory_delta_mb"] = round(mem_after - mem_before, 1)
+    result["baseline_mode"] = args.baseline_mode
 
     print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
 
