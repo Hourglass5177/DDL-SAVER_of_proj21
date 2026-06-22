@@ -721,7 +721,7 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         self._access_count.setdefault(h, 0)
         self._insert_time.setdefault(h, time.time())
         # Incrementally update max tracking
-        meta = self._read_metadata(key) if isinstance(key, CacheEngineKey) else {}
+        meta = self._read_metadata(key)
         sz = meta.get("size", 16)
         if sz > self._max_tc: self._max_tc = sz
         ph = meta.get("phase", 0)
@@ -752,15 +752,22 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         load_bytes = token_count * cls.BYTES_PER_TOKEN
         return (load_bytes / (cls.PCIE_EFFECTIVE_GBPS * 1e9)) * 1e6
 
-    def _read_metadata(self, key: CacheEngineKey) -> dict[str, float]:
-        """Extract scoring features from CacheEngineKey.tags."""
+    @staticmethod
+    def _has_tags(key) -> bool:
+        return hasattr(key, 'tags') and key.tags is not None
+
+    def _read_metadata(self, key) -> dict[str, float]:
+        """Extract scoring features from key tags (duck-typed)."""
         m: dict[str, float] = {}
-        m["shared"] = float(_parse_tag(key, "ref_count") or 0)
-        phase = _parse_tag(key, "request_phase") or ""
-        m["complete"] = 1.0 if phase == "finished" else 0.0
-        m["chain"] = float(_parse_tag(key, "dependent_count") or 0)
-        m["phase"] = float(_parse_tag(key, "token_start") or 0)
-        m["size"] = float(_parse_tag(key, "token_count") or 16)
+        if self._has_tags(key):
+            m["shared"] = float(_parse_tag(key, "ref_count") or 0)
+            phase = _parse_tag(key, "request_phase") or ""
+            m["complete"] = 1.0 if phase == "finished" else 0.0
+            m["chain"] = float(_parse_tag(key, "dependent_count") or 0)
+            m["phase"] = float(_parse_tag(key, "token_start") or 0)
+            m["size"] = float(_parse_tag(key, "token_count") or 16)
+        else:
+            m.update(shared=0, complete=0, chain=0, phase=0, size=16)
         m["cost_us"] = self._compute_reload_cost_us(m["size"])
         return m
 
@@ -775,19 +782,21 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         # Pass 1: finished blocks are immediate candidates
         if num_candidates == 1:
             for k in cache_dict:
-                meta = self._read_metadata(k) if isinstance(k, CacheEngineKey) else {}
+                meta = self._read_metadata(k)
                 if meta.get("complete", 0) >= 1.0:
                     self._total_evictions += 1
                     return [k]
 
-        # Pass 2: K-tail sampling — only oldest K blocks
-        K = min(self.sample_size, len(cache_dict))
+        # Pass 2: Random K-sample — unbiased selection
+        import random
+        all_keys = list(cache_dict.keys())
+        K = min(self.sample_size, len(all_keys))
         sampled: list[tuple[float, Any]] = []  # (score, key)
 
-        for i, k in enumerate(cache_dict):
-            if i >= K: break
+        candidates = random.sample(all_keys, K)
+        for k in candidates:
             h = self._key_hash(k)
-            meta = self._read_metadata(k) if isinstance(k, CacheEngineKey) else {}
+            meta = self._read_metadata(k)
             s_shared    = 1.0 / (1.0 + meta.get("shared", 0))
             s_complete  = meta.get("complete", 0)
             ch = str(getattr(k, 'chunk_hash', '')) if hasattr(k, 'chunk_hash') else ''
