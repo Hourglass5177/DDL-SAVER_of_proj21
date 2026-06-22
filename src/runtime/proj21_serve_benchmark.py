@@ -93,6 +93,7 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
         "--max-model-len", str(args.max_model_len),
         "--gpu-memory-utilization", str(args.gpu_memory_utilization),
         "--enforce-eager",
+        "--enable-prompt-tokens-details",
     ]
 
     # Baseline mode: no Proj21Connector, pure vLLM or LMCache
@@ -107,7 +108,7 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
                 "kv_connector_extra_config": {
                     "lmcache.local_cpu": True,
                     "lmcache.max_local_cpu_size": 2.0,
-                    "lmcache.save_decode_cache": False,
+                    "lmcache.save_decode_cache": True,
                     "lmcache.chunk_size": 256,
                 },
             }
@@ -120,7 +121,7 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
                 "kv_connector_extra_config": {
                     "lmcache.local_disk": f"/tmp/lmcache-bench-{os.getpid()}",
                     "lmcache.max_local_disk_size": 4.0,
-                    "lmcache.save_decode_cache": False,
+                    "lmcache.save_decode_cache": True,
                     "lmcache.chunk_size": 256,
                 },
             }
@@ -142,14 +143,14 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
             "lmcache.local_cpu": True,
             "lmcache.max_local_cpu_size": 2.0,
             "lmcache.chunk_size": 64,
-            "lmcache.save_decode_cache": False,
+            "lmcache.save_decode_cache": True,
         },
     }
     cmd.extend(["--kv-transfer-config", json.dumps(kv_config)])
     return cmd
 
 
-async def send_chat_request(
+async def send_completion_request(
     session: aiohttp.ClientSession,
     base_url: str,
     prompt: str,
@@ -318,9 +319,16 @@ async def _run_prefix_benchmark(
 
     results = []
     async with aiohttp.ClientSession() as session:
-        for i, prompt in enumerate(prompts):
-            if i > 0: await asyncio.sleep(2.0)  # wait for LMCache async store
-            result = await send_chat_request(
+        # Send first request alone to populate LMCache, then send rest
+        first = prompts[0]
+        result0 = await send_completion_request(session, base_url, first, args.max_tokens, args.temperature)
+        result0["idx"] = 0; results.append(result0)
+        await asyncio.sleep(3.0)  # wait for LMCache to finish async store
+        for i, prompt in enumerate(prompts[1:], 1):
+            await asyncio.sleep(0.5)
+            result = await send_completion_request(session, base_url, prompt, args.max_tokens, args.temperature)
+            result["idx"] = i; results.append(result)
+            result = await send_completion_request(
                 session, base_url, prompt,
                 args.max_tokens, args.temperature,
             )
@@ -386,7 +394,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         for i, prompt in enumerate(prompts):
             if i > 0:
                 await asyncio.sleep(0.05)
-            result = await send_chat_request(
+            result = await send_completion_request(
                 session, base_url, prompt, args.max_tokens, args.temperature
             )
             result["idx"] = i
