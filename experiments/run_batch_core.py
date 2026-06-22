@@ -47,7 +47,7 @@ BASE_ARGS = [
     "--model", "Qwen/Qwen3-1.7B",
     "--max-model-len", "4096",
     "--max-tokens", "16",
-    "--gpu-memory-utilization", "0.60",
+    "--gpu-memory-utilization", "0.55",
     "--doc-tokens", "1500",
     "--num-queries", "3",
     "--lmcache-cpu-gb", "0.5",
@@ -143,9 +143,22 @@ def main():
     print(f"Start: {time.strftime('%H:%M:%S')}")
     print()
 
-    # Initial cleanup
-    subprocess.run(["pkill", "-9", "-f", "_vllm_serve_wsl"], capture_output=True)
-    time.sleep(4)
+    # Initial cleanup: kill ALL GPU processes and release memory
+    subprocess.run(["pkill", "-9", "-f", "vllm"], capture_output=True)
+    subprocess.run(["pkill", "-9", "-f", "_vllm_serve"], capture_output=True)
+    subprocess.run(["pkill", "-9", "-f", "proj21_lmcache_bench"], capture_output=True)
+    time.sleep(3)
+    # Aggressive GPU reset: kill any process holding nvidia devices
+    subprocess.run("fuser -k /dev/nvidia* 2>/dev/null || true", shell=True)
+    time.sleep(5)
+    try:
+        import torch
+        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+            torch.cuda.synchronize()
+    except Exception:
+        pass
 
     for ev_key, ev_name in EVICTIONS:
         for load_key, load_name in LOADS:
@@ -156,6 +169,16 @@ def main():
                     label = f"{ev_name} | {load_name} | {scen_name} | {arr_name}"
                     print(f"[{count}/{TOTAL}] {label} ...", end=" ", flush=True)
 
+                    # Clean GPU between runs
+                    subprocess.run(
+                        "fuser -k /dev/nvidia* 2>/dev/null || true", shell=True,
+                    )
+                    time.sleep(4)
+                    try:
+                        import torch
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
                     # Wait for previous port to free up
                     wait_port_free(port - 1)
 
