@@ -92,12 +92,14 @@ def generate_multi_round_chat(shared_prompt_tokens: int = 2000,
 # ── Server management ────────────────────────────────────────────────
 
 def build_server_cmd(args: argparse.Namespace) -> list[str]:
+    # Derive a short served model name from the full model path
+    served_name = args.model.split("/")[-1].lower()
     cmd = [sys.executable, "-m", "src.runtime._vllm_serve_wsl",
            args.model, "--port", str(args.port),
            "--max-model-len", str(args.max_model_len),
            "--gpu-memory-utilization", str(args.gpu_memory_utilization),
            "--enforce-eager", "--enable-prompt-tokens-details",
-           "--served-model-name", "qwen3-0.6b"]
+           "--served-model-name", served_name]
     kv_config = {
         "kv_connector": "Proj21Connector",
         "kv_connector_module_path": "src.runtime.proj21_connector",
@@ -116,8 +118,8 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
 # ── Request sending ───────────────────────────────────────────────────
 
 async def send_request(session: aiohttp.ClientSession, base_url: str,
-                        prompt: str, max_tokens: int) -> dict[str, Any]:
-    payload = {"model": "qwen3-0.6b", "prompt": prompt,
+                        prompt: str, max_tokens: int, model: str = "qwen3-0.6b") -> dict[str, Any]:
+    payload = {"model": model, "prompt": prompt,
                "max_tokens": max_tokens, "temperature": 0,
                "stream": True, "stream_options": {"include_usage": True}}
     ttft = 0.0; e2el = 0.0; tokens = []; chunk_times = []
@@ -167,7 +169,8 @@ async def run_benchmark(args: argparse.Namespace):
     async with aiohttp.ClientSession() as session:
         for i, prompt in enumerate(prompts):
             if i > 0: await asyncio.sleep(0.1)
-            r = await send_request(session, base_url, prompt, args.max_tokens)
+            r = await send_request(session, base_url, prompt, args.max_tokens,
+                                    model=args.model.split("/")[-1].lower())
             r["idx"] = i; results.append(r)
 
     successes = [r for r in results if r.get("success")]

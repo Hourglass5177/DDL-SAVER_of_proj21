@@ -222,32 +222,78 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
     # ═══════════════════════════════════════════════════════════════════
 
     def on_new_request(self, request: "Request") -> None:
-        """Track new requests and inject metadata tags for eviction policies."""
+        """Track new requests and inject metadata tags for eviction policies.
+
+        Tags are injected through TWO paths for maximum reliability:
+
+        1. **sampling_params.extra_args["kv_transfer_params"]** —
+           LMCache's ``extract_request_configs()`` reads ``lmcache.*`` keys
+           from here when ``RequestTracker.from_new_request()`` is called.
+           This is the PRIMARY path for prefill blocks.
+
+        2. **Direct RequestTracker update** — if the RequestTracker
+           already exists (e.g. after preemption restore), we update
+           ``request_configs`` directly.  This is the BACKUP path.
+
+        3. **MetadataRegistry** — stores per-request phase for eviction
+           policy fallback when CacheEngineKey.tags is empty.
+        """
         super().on_new_request(request)
         req_id = getattr(request, 'request_id', None)
         if req_id is not None:
             self._active_request_ids.add(req_id)
             MetadataRegistry.get().set_request_phase(req_id, "prefill")
 
-        # ── Inject metadata tags into LMCache pipeline ──
+        # ── Path 1: Inject metadata tags via sampling_params ─────────
         # These tags flow through: sampling_params.extra_args
-        # → extract_request_configs → RequestTracker.request_configs
-        # → ReqMeta → CacheEngineKey.tags → policy._parse_tag()
+        # → kv_transfer_params → extract_request_configs
+        # → RequestTracker.request_configs → ReqMeta
+        # → CacheEngineKey.tags → policy._parse_tag()
         try:
             sp = getattr(request, 'sampling_params', None)
             if sp is not None and hasattr(sp, 'extra_args') and sp.extra_args is not None:
                 kvt = sp.extra_args.setdefault("kv_transfer_params", {})
                 # ref_count: shared prefix blocks have higher counts
-                # (LMCache increments this internally, but we seed it here)
-                kvt.setdefault("lmcache.tag.ref_count", "0")
-                kvt.setdefault("lmcache.tag.request_phase", "prefill")
-                # token_start: will be updated during decode
+                # (LMCache increments this internally for cached lookups)
+                kvt["lmcache.tag.ref_count"] = "0"
+                kvt["lmcache.tag.request_phase"] = "prefill"
+                # token_start: position in the prompt (0 for prefill prefix)
                 prompt_len = getattr(request, 'prompt_len', 0)
-                kvt.setdefault("lmcache.tag.token_start", "0")
-                # token_count: LMCache chunk_size (from config, default 64)
-                kvt.setdefault("lmcache.tag.token_count", "64")
+                if prompt_len <= 0:
+                    prompt_ids = getattr(request, 'prompt_token_ids', None)
+                    if prompt_ids is not None and hasattr(prompt_ids, '__len__'):
+                        prompt_len = len(prompt_ids)
+                kvt["lmcache.tag.token_start"] = "0"
+                # token_count: vLLM page size (16) for per-block granularity
+                kvt["lmcache.tag.token_count"] = "16"
+                # parent_chunk_hash: tracked internally by LMCache; seed as empty
+                kvt.setdefault("lmcache.tag.parent_chunk_hash", "")
         except Exception:
             pass  # best-effort: don't crash if sampling_params isn't accessible
+
+        # ── Path 2: Also update RequestTracker directly if available ─
+        # This covers edge cases where extract_request_configs runs
+        # before on_new_request (e.g. preemption restore).
+        try:
+            if req_id is not None:
+                req_id_str = str(req_id)
+                lmcache_impl = getattr(self, '_lmcache_engine', None)
+                if lmcache_impl is not None:
+                    trackers = getattr(lmcache_impl, '_request_trackers', None)
+                    if trackers is not None and req_id_str in trackers:
+                        tracker = trackers[req_id_str]
+                        if tracker.request_configs is None:
+                            tracker.request_configs = {}
+                        tracker.request_configs.setdefault(
+                            "lmcache.tag.ref_count", "0")
+                        tracker.request_configs.setdefault(
+                            "lmcache.tag.request_phase", "prefill")
+                        tracker.request_configs.setdefault(
+                            "lmcache.tag.token_start", "0")
+                        tracker.request_configs.setdefault(
+                            "lmcache.tag.token_count", "16")
+        except Exception:
+            pass  # best-effort
 
     def request_finished(self, request: "Request", block_ids: list[int]) -> tuple[bool, Any]:
         """Mark request as finished for eviction policy metadata."""
@@ -281,6 +327,51 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
             total_tokens = num_computed_tokens + (external or 0)
 
         is_decode_phase = num_computed_tokens >= total_tokens if total_tokens > 0 else False
+
+        # ── Update metadata tags for decode phase ─────────────────
+        # During decode, new KV blocks are generated and stored by LMCache.
+        # Without tag updates, decode blocks inherit prefill-phase tags
+        # (request_phase="prefill", token_start=0), causing Hybrid's
+        # phase/size/shared dimensions to be uniform → 8D scoring degrades
+        # to recency-only → equivalent to LRU with 7× overhead.
+        #
+        # We update BOTH the LMCache RequestTracker (so new CacheEngineKey
+        # objects get correct tags) AND the MetadataRegistry (as fallback
+        # for blocks already stored).
+        if is_decode_phase:
+            try:
+                req_id = getattr(request, 'request_id', None)
+                if req_id is not None:
+                    req_id_str = str(req_id)
+                    registry = MetadataRegistry.get()
+                    registry.set_request_phase(req_id_str, "decode")
+
+                    # ── Update LMCache RequestTracker request_configs ──
+                    lmcache_impl = getattr(self, '_lmcache_engine', None)
+                    if lmcache_impl is not None:
+                        trackers = getattr(lmcache_impl, '_request_trackers', None)
+                        if trackers is not None and req_id_str in trackers:
+                            tracker = trackers[req_id_str]
+                            if tracker.request_configs is None:
+                                tracker.request_configs = {}
+                            tracker.request_configs["lmcache.tag.request_phase"] = "decode"
+                            tracker.request_configs["lmcache.tag.ref_count"] = "0"
+                            # token_start for decode: position past the prompt
+                            token_start = num_computed_tokens
+                            tracker.request_configs["lmcache.tag.token_start"] = str(token_start)
+                            # chunk_size from LMCache config (default 64)
+                            chunk_size = getattr(
+                                getattr(lmcache_impl, '_manager', None),
+                                'lmcache_engine_config', None,
+                            )
+                            cs = 64
+                            if chunk_size is not None:
+                                cs = getattr(chunk_size, 'chunk_size', 64)
+                            tracker.request_configs["lmcache.tag.token_count"] = str(cs)
+                            # Mark as decode; propagate to registry too
+                            tracker.is_decode_phase = True
+            except Exception:
+                pass  # best-effort: never break lookup due to metadata updates
 
         # ── Emit ConnectorLookup event ────────────────────────────
         try:
