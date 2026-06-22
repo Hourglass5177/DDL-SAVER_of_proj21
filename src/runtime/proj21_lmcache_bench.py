@@ -49,21 +49,37 @@ ALL_PREFETCH_POLICIES = [
     "no-prefetch", "sequential", "priority-aware", "adaptive",
 ]
 
-# ── Prompt generators (adapted from LMCache workloads) ─────────────────
+# ── Prompt generators (CORPUS-based, with synthetic fallback) ──────────
 
-def _random_text(target_tokens: int) -> str:
-    """Generate ~target_tokens of synthetic text using repeats."""
-    word = "document "
-    return (word * max(target_tokens // 2, 1))[:target_tokens * 4]
+def _corpus_text(corpus_id: int, target_tokens: int) -> str:
+    """Get real text from CORPUS by integer id, repeated/truncated to length.
+
+    CORPUS mapping (from src/traces/corpus.py):
+      0=system_prompt, 1=tool_desc, 2=KV_Cache_doc, 3=Attention_doc,
+      4=LLM_serving_doc, 5=network_stack, 6=virtual_memory,
+      7=gradient_descent, 8=blockchain
+    """
+    try:
+        from src.traces.corpus import CORPUS
+        text = CORPUS.get(corpus_id, "")
+    except Exception:
+        text = ""
+    if not text:
+        text = f"[corpus_{corpus_id}] " + "analysis evaluation optimization methodology " * 20
+    # Repeat/truncate to approximate target_tokens (~4 chars/token for English)
+    needed_chars = target_tokens * 4
+    repeats = max(1, needed_chars // max(len(text), 1) + 1)
+    return (text * repeats)[:needed_chars]
 
 
 def generate_long_doc_qa(doc_tokens: int = 5000, num_queries: int = 8,
                           num_docs: int = 2) -> list[str]:
-    """Long document QA with shared doc prefix.
+    """Long document QA with shared doc prefix using CORPUS text.
 
-    Each prompt = [shared document] + [unique question].
-    All queries for a doc share the identical document prefix.
+    Uses real KV Cache / Attention documentation topics as shared prefixes.
+    Same text → same token IDs → deterministic vLLM block-hash cache hits.
     """
+    corpus_doc_ids = [2, 3, 4]  # KV Cache, Attention, LLM Serving docs
     questions = [
         "What is the main argument?", "Summarize the key points.",
         "How does this relate to ML?", "What are the implications?",
@@ -72,11 +88,11 @@ def generate_long_doc_qa(doc_tokens: int = 5000, num_queries: int = 8,
     ]
     prompts = []
     for doc_idx in range(num_docs):
-        doc = f"[Document {doc_idx}] " + _random_text(doc_tokens)
+        cid = corpus_doc_ids[doc_idx % len(corpus_doc_ids)]
+        doc_text = _corpus_text(cid, doc_tokens)
         for q_idx in range(num_queries):
             question = questions[q_idx % len(questions)]
-            prompts.append(f"{doc}\n\nQuestion: {question}")
-    # Shuffle: first request per doc populates cache, rest should hit
+            prompts.append(f"{doc_text}\n\nQuestion: {question}")
     random.Random(42).shuffle(prompts)
     return prompts
 
@@ -84,27 +100,66 @@ def generate_long_doc_qa(doc_tokens: int = 5000, num_queries: int = 8,
 def generate_multi_round_chat(shared_prompt_tokens: int = 2000,
                                history_tokens: int = 4000,
                                num_users: int = 5, turns: int = 3) -> list[str]:
-    """Multi-round chat with growing history.
-
-    Each turn adds to the conversation history. Later turns have
-    much longer prompts (history accumulation) → cache pressure.
-    """
-    system_prompt = "[System] " + _random_text(shared_prompt_tokens)
+    """Multi-round chat with growing history using CORPUS text."""
+    system_prompt = _corpus_text(0, shared_prompt_tokens)  # cid=0: system prompt
     users = []
     for u in range(num_users):
-        history = _random_text(history_tokens)
+        topic_id = [6, 7, 8, 5, 2][u % 5]  # vary topics
+        topic_text = _corpus_text(topic_id, history_tokens)
         for t in range(turns):
-            user_msg = f"[User{u} Turn{t}] What happens next?"
-            # Turn N includes all previous history + new query
-            prompt = f"{system_prompt}\n\n{history[:history_tokens//turns * (t+1)]}\n\n{user_msg}"
+            user_msg = f"[User{u} Turn{t}] What can you explain about this topic in more detail?"
+            history_portion = topic_text[:max(len(topic_text) // turns * (t + 1), 100)]
+            prompt = f"{system_prompt}\n\n## Context\n{history_portion}\n\n{user_msg}"
             users.append(prompt)
     return users
+
+
+def generate_agent_tool_call(system_tokens: int = 1024,
+                              tool_desc_tokens: int = 2048,
+                              num_sessions: int = 3,
+                              turns: int = 4) -> list[str]:
+    """Agent tool-call workload — variable-size tool results.
+
+    Fixed system prompt (cid=0) + tool descriptions (cid=1) are shared.
+    Each turn appends a variable-size tool result → creates load-vs-recompute
+    trade-off (small hits not worth loading, large hits are).
+    """
+    system = _corpus_text(0, system_tokens)   # system prompt
+    tools = _corpus_text(1, tool_desc_tokens)  # tool descriptions
+    prompts = []
+    for s in range(num_sessions):
+        for t in range(turns):
+            result_size = 128 * (t + 1)  # 128 → 512 tokens
+            tool_result = _corpus_text(2, result_size)  # KV cache doc as tool result
+            query = f"[Session{s} Turn{t}] Based on the tools available, analyze: {tool_result[:100]}..."
+            prompts.append(f"{system}\n\n{tools}\n\n## Previous Results\n{tool_result}\n\n{query}")
+    return prompts
+
+
+# ── Concurrency helpers ────────────────────────────────────────────────
+
+async def _send_with_semaphore(
+    sem: asyncio.Semaphore,
+    session: aiohttp.ClientSession,
+    base_url: str,
+    prompt: str,
+    idx: int,
+    max_tokens: int,
+    model: str,
+    results: list,
+) -> None:
+    """Send one request, release semaphore when done."""
+    try:
+        r = await send_request(session, base_url, prompt, max_tokens, model)
+        r["idx"] = idx
+        results.append(r)
+    finally:
+        sem.release()
 
 
 # ── Server management ────────────────────────────────────────────────
 
 def build_server_cmd(args: argparse.Namespace) -> list[str]:
-    # Derive a short served model name from the full model path
     served_name = args.model.split("/")[-1].lower()
     cmd = [sys.executable, "-m", "src.runtime._vllm_serve_wsl",
            args.model, "--port", str(args.port),
@@ -112,6 +167,11 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
            "--gpu-memory-utilization", str(args.gpu_memory_utilization),
            "--enforce-eager", "--enable-prompt-tokens-details",
            "--served-model-name", served_name]
+    # Control vLLM concurrency limit
+    max_seqs = getattr(args, 'max_num_seqs', 8)
+    if max_seqs:
+        cmd.extend(["--max-num-seqs", str(max_seqs)])
+    lmcache_cpu_gb = getattr(args, 'lmcache_cpu_gb', 2.0)
     kv_config = {
         "kv_connector": "Proj21Connector",
         "kv_connector_module_path": "src.runtime.proj21_connector",
@@ -121,7 +181,8 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
             "proj21.load_policy": getattr(args, 'load_policy', 'always-load'),
             "proj21.prefetch_policy": getattr(args, 'prefetch_policy', 'no-prefetch'),
             "proj21.min_retrieve_tokens": 0,
-            "lmcache.local_cpu": True, "lmcache.max_local_cpu_size": 2.0,
+            "lmcache.local_cpu": True,
+            "lmcache.max_local_cpu_size": lmcache_cpu_gb,
             "lmcache.save_decode_cache": True, "lmcache.chunk_size": 64,
         },
     }
@@ -175,17 +236,39 @@ async def run_benchmark(args: argparse.Namespace):
     base_url = f"http://127.0.0.1:{args.port}"
     if args.workload == "long-doc-qa":
         prompts = generate_long_doc_qa(args.doc_tokens, args.num_queries)
+    elif args.workload == "agent-tool-call":
+        prompts = generate_agent_tool_call()
     else:
         prompts = generate_multi_round_chat(args.shared_prompt_tokens,
                                              args.history_tokens, args.num_users, args.turns)
 
-    results = []
+    concurrency = getattr(args, 'concurrency', 1)
+    model_name = args.model.split("/")[-1].lower()
+    results: list[dict] = []
+
     async with aiohttp.ClientSession() as session:
-        for i, prompt in enumerate(prompts):
-            if i > 0: await asyncio.sleep(0.1)
-            r = await send_request(session, base_url, prompt, args.max_tokens,
-                                    model=args.model.split("/")[-1].lower())
-            r["idx"] = i; results.append(r)
+        if concurrency <= 1:
+            # Sequential mode (backward compatible)
+            for i, prompt in enumerate(prompts):
+                if i > 0:
+                    await asyncio.sleep(0.1)
+                r = await send_request(session, base_url, prompt,
+                                       args.max_tokens, model_name)
+                r["idx"] = i
+                results.append(r)
+        else:
+            # Concurrent mode with asyncio.Semaphore throttling
+            sem = asyncio.Semaphore(concurrency)
+            tasks: list[asyncio.Task] = []
+            for i, prompt in enumerate(prompts):
+                await sem.acquire()
+                task = asyncio.create_task(
+                    _send_with_semaphore(sem, session, base_url, prompt,
+                                        i, args.max_tokens, model_name, results)
+                )
+                tasks.append(task)
+            if tasks:
+                await asyncio.wait(tasks)
 
     successes = [r for r in results if r.get("success")]
     errors = [r for r in results if not r.get("success")]
@@ -212,7 +295,8 @@ async def run_benchmark(args: argparse.Namespace):
 
 def parse_args():
     p = argparse.ArgumentParser(description="Proj21 LMCache-standard benchmark")
-    p.add_argument("--workload", required=True, choices=["long-doc-qa","multi-round-chat"])
+    p.add_argument("--workload", required=True,
+                   choices=["long-doc-qa","multi-round-chat","agent-tool-call"])
     p.add_argument("--policy", required=True, choices=ALL_STRATEGIES)
     p.add_argument("--model", default="Qwen/Qwen3-0.6B")
     p.add_argument("--max-model-len", type=int, default=4096)
@@ -226,6 +310,12 @@ def parse_args():
     p.add_argument("--turns", type=int, default=3)
     p.add_argument("--load-policy", default="always-load", choices=ALL_LOAD_POLICIES)
     p.add_argument("--prefetch-policy", default="no-prefetch", choices=ALL_PREFETCH_POLICIES)
+    p.add_argument("--concurrency", type=int, default=1,
+                   help="Number of concurrent requests (1=sequential)")
+    p.add_argument("--max-num-seqs", type=int, default=8,
+                   help="vLLM --max-num-seqs (controls scheduler concurrency)")
+    p.add_argument("--lmcache-cpu-gb", type=float, default=2.0,
+                   help="LMCache CPU cache size in GB (lower = more eviction pressure)")
     p.add_argument("--port", type=int, default=18001)
     p.add_argument("--output", default=None)
     return p.parse_args()

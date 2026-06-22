@@ -201,36 +201,40 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
                         self._num_layers * self._num_kv_heads
                         * self._head_dim * 2 * self._dtype_bytes
                     )
-                    # FLOP-based recompute (matches simulator ModelConfig)
-                    d = self._num_kv_heads * self._head_dim  # KV dimension
-                    params_per_layer = 10.0 * d * d + 2.0 * d * d
-                    self._recompute_flops_per_token = float(
-                        2.0 * self._num_layers * params_per_layer
-                    )
-                    self._gpu_tflops = 15.0  # RTX 4060 FP16 conservative
+                    # Empirically calibrated recompute cost (benchmark data).
+                    # Qwen3-1.7B: ~200ms prefill for 1500 tokens on RTX 4060
+                    # => ~133 us/token.  Includes full model FLOPs, CUDA kernel
+                    # overhead, and memory bandwidth limits (effective ~5 TFLOPS).
+                    # For 0.6B: ~87ms for 512 tokens => ~170 us/token.
+                    # Use model-size-scaled estimate:
+                    hidden = getattr(hf, 'hidden_size', 2048)
+                    n_layers = self._num_layers
+                    # Prefill cost scales ~linearly with layers*hidden²
+                    # Calibrated on Qwen3-1.7B (28L, hidden=2048, ~133µs/tok)
+                    ref_layers = 28; ref_hidden = 2048; ref_us_per_token = 130
+                    scale = (n_layers * hidden * hidden) / (ref_layers * ref_hidden * ref_hidden)
+                    self._recompute_us_per_token = ref_us_per_token * scale
+                    self._gpu_tflops = 5.0  # effective prefill TFLOPS (realistic)
                     # Inject into extra so policies can read via _proj21_config
                     if extra is None:
                         extra = {}
                     extra.setdefault("proj21.bytes_per_token",
                                     str(self._bytes_per_token))
-                    extra.setdefault("proj21.recompute_flops_per_token",
-                                    str(self._recompute_flops_per_token))
+                    extra.setdefault("proj21.recompute_us_per_token",
+                                    str(self._recompute_us_per_token))
                     extra.setdefault("proj21.gpu_tflops", str(self._gpu_tflops))
         except Exception:
             # Fallback to Qwen3-1.7B defaults
             self._num_layers = 28; self._num_kv_heads = 8; self._head_dim = 128
             self._dtype_bytes = 2
             self._bytes_per_token = 28 * 8 * 128 * 2 * 2  # 114,688
-            d = self._num_kv_heads * self._head_dim
-            self._recompute_flops_per_token = float(
-                2.0 * self._num_layers * (10.0 * d * d + 2.0 * d * d)
-            )
-            self._gpu_tflops = 15.0
+            self._recompute_us_per_token = 130.0  # calibrated on Qwen3-1.7B benchmark
+            self._gpu_tflops = 5.0
 
         logger.info(
             "Proj21Connector: model %dL/%dKVH/%dHD → %d bytes/token, %.2e FLOPs/token",
             self._num_layers, self._num_kv_heads, self._head_dim,
-            self._bytes_per_token, self._recompute_flops_per_token,
+            self._bytes_per_token, self._recompute_us_per_token,
         )
 
         # ── Apply save_policy via existing LMCache mechanisms ──────────
@@ -251,7 +255,7 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         # Our policies read parameters from the global _proj21_config singleton
         # (populated by set_proj21_config) during their __init__.
         # Note: extra has already been populated with auto-detected model params
-        # (bytes_per_token, recompute_flops_per_token, gpu_tflops) above.
+        # (bytes_per_token, recompute_us_per_token, gpu_tflops) above.
         set_proj21_config(extra)
 
         # Register proj21 policies into LMCache (BOTH scheduler AND worker need them)
@@ -581,14 +585,12 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         return load_cost_us, recompute_cost_us
 
     def _recompute_cost_us(self, num_tokens: int) -> float:
-        """Microseconds to recompute *num_tokens* of KV cache.
+        """Microseconds to recompute *num_tokens* via full prefill.
 
-        FLOP-based estimate consistent with simulator's ``ModelConfig``.
+        Uses empirically calibrated per-token cost scaled by model size.
+        Calibrated on Qwen3-1.7B benchmark data (~130µs/token prefill).
         """
-        total_flops = float(num_tokens) * self._recompute_flops_per_token
-        if self._gpu_tflops <= 0:
-            return 1.0  # fallback
-        return total_flops / (self._gpu_tflops * 1e6)
+        return num_tokens * self._recompute_us_per_token
 
     # ═══════════════════════════════════════════════════════════════════
     #  Worker-side — fully inherited from LMCacheConnectorV1Dynamic
