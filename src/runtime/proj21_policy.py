@@ -699,6 +699,12 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         self._access_count: dict[Any, int] = {}
         self._last_access: dict[Any, float] = {}
         self._insert_time: dict[Any, float] = {}
+        # Incremental tracking: avoid O(N) scans for normalization
+        self._max_tc: float = 16.0
+        self._max_ts: float = 1.0
+        self._max_cost: float = 1.0
+        # Pre-computed chain dependency graph
+        self._dependents: dict[str, int] = {}
 
     def init_mutable_mapping(self):
         return OrderedDict()
@@ -713,12 +719,28 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         h = self._key_hash(key)
         self._access_count.setdefault(h, 0)
         self._insert_time.setdefault(h, time.time())
+        # Incrementally update max tracking
+        meta = self._read_metadata(key) if isinstance(key, CacheEngineKey) else {}
+        sz = meta.get("size", 16)
+        if sz > self._max_tc: self._max_tc = sz
+        ph = meta.get("phase", 0)
+        if ph > self._max_ts: self._max_ts = ph
+        co = meta.get("cost_us", 16)
+        if co > self._max_cost: self._max_cost = co
+        # Pre-compute chain dependency: this block depends on its parent
+        parent = _parse_tag(key, "parent_chunk_hash") if isinstance(key, CacheEngineKey) else None
+        if parent:
+            self._dependents[parent] = self._dependents.get(parent, 0) + 1
 
     def update_on_force_evict(self, key):
         h = self._key_hash(key)
         self._access_count.pop(h, None)
         self._last_access.pop(h, None)
         self._insert_time.pop(h, None)
+        # Remove chain dependency
+        parent = _parse_tag(key, "parent_chunk_hash") if isinstance(key, CacheEngineKey) else None
+        if parent:
+            self._dependents[parent] = max(0, self._dependents.get(parent, 0) - 1)
 
     @staticmethod
     def _key_hash(key) -> Any:
@@ -742,65 +764,49 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         return m
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
-        now = time.time()
-        raw: dict[str, dict[Any, float]] = {d: {} for d in self.DIMS}
-        hashes = []
+        """Fast O(N) scoring — no min-max normalization, incremental max tracking.
 
-        # Pre-scan for normalization factors
-        max_tc = 1
-        max_ts = 1
-        for k in cache_dict:
-            meta = self._read_metadata(k)
-            sz = meta.get("size", 16)
-            ph = meta.get("phase", 0)
-            if sz > max_tc:
-                max_tc = sz
-            if ph > max_ts:
-                max_ts = ph
+        All 8 dimensions produce scores naturally in [0,1] range via
+        1/(1+x) functions.  max_ts/max_tc/max_cost maintained incrementally
+        in update_on_put.  Chain dependency graph pre-computed.
+        """
+        now = time.time()
+        scored: list[tuple[float, Any, Any]] = []  # (score, hash, key)
 
         for k in cache_dict:
             h = self._key_hash(k)
-            hashes.append(h)
-            meta = self._read_metadata(k)
+            meta = self._read_metadata(k) if isinstance(k, CacheEngineKey) else {}
 
-            raw["shared"][h] = 1.0 / (1.0 + meta.get("shared", 0))
-            raw["complete"][h] = meta.get("complete", 0)
-            raw["chain"][h] = 1.0 / (1.0 + meta.get("chain", 0))
-            raw["recency"][h] = float(self._last_access.get(h, now))
-            raw["frequency"][h] = 1.0 / (1.0 + self._access_count.get(h, 0))
-            # Cost: bandwidth-aware reload cost. High cost → preserve (low raw score)
-            raw["cost"][h] = 1.0 / (1.0 + meta.get("cost_us", 16.0))
-            # Phase: normalized token_start [0,1]
-            raw["phase"][h] = meta.get("phase", 0) / max(1, max_ts)
-            # Size: 1 - normalized token_count. Small → high score → evict
-            raw["size"][h] = 1.0 - (meta.get("size", 16) / max(1, max_tc))
+            # All dimensions already [0,1] via 1/(1+x) — no normalization needed
+            s_shared    = 1.0 / (1.0 + meta.get("shared", 0))
+            s_complete  = meta.get("complete", 0)
+            # Use pre-computed dependents from incremental tracking
+            ch = str(getattr(k, 'chunk_hash', '')) if hasattr(k, 'chunk_hash') else ''
+            n_deps = self._dependents.get(ch, 0) if ch else 0
+            s_chain     = 1.0 / (1.0 + n_deps)
+            # Recency: age in seconds, capped at 300s window → [0,1]
+            age = now - self._last_access.get(h, now)
+            s_recency   = min(1.0, age / 300.0)  # 1.0 = very old → evict
+            s_frequency = 1.0 / (1.0 + self._access_count.get(h, 0))
+            s_cost      = 1.0 / (1.0 + meta.get("cost_us", 16.0))
+            s_phase     = meta.get("phase", 0) / max(1.0, self._max_ts)
+            s_size      = 1.0 - (meta.get("size", 16) / max(1.0, self._max_tc))
 
-        # Normalize: recency uses rank-based, others use min-max
-        norm: dict[str, dict[Any, float]] = {}
-        for d in self.DIMS:
-            if d == "recency" and len(hashes) > 1:
-                # Rank-based: 0=most recent, 1=oldest (most evictable)
-                sorted_hashes = sorted(hashes, key=lambda h: raw[d][h])
-                norm[d] = {}
-                for i, h in enumerate(sorted_hashes):
-                    norm[d][h] = i / (len(hashes) - 1)
-            else:
-                vals = list(raw[d].values())
-                vmin, vmax = min(vals), max(vals)
-                rng = vmax - vmin if vmax > vmin else 1.0
-                norm[d] = {h: (raw[d][h] - vmin) / rng for h in hashes}
+            score = (
+                self.weights["shared"]    * s_shared
+                + self.weights["complete"] * s_complete
+                + self.weights["chain"]    * s_chain
+                + self.weights["recency"]  * s_recency  # old=high→evict
+                + self.weights["frequency"] * s_frequency
+                + self.weights["cost"]     * s_cost
+                + self.weights["phase"]    * s_phase
+                + self.weights["size"]     * s_size
+            )
+            scored.append((score, h, k))
 
-        # Weighted score (lower = evict first)
-        scored = []
-        for h in hashes:
-            score = sum(self.weights[d] * norm[d][h] for d in self.DIMS)
-            scored.append((score, h))
-
-        # Higher score → more evictable (descending sort)
+        # Higher score → more evictable
         scored.sort(key=lambda x: x[0], reverse=True)
-        # Map back to keys
-        hash_to_key = {self._key_hash(k): k for k in cache_dict}
-        return [hash_to_key[h] for _, h in scored[:num_candidates] if h in hash_to_key]
+        return [k for _, _, k in scored[:num_candidates]]
 
 
 class Proj21AdaptiveHybridPolicy(Proj21HybridEvictionPolicy):
