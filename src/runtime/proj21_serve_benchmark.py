@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 import aiohttp
+from transformers import AutoTokenizer
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -69,6 +70,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="Run without Proj21Connector as baseline")
     p.add_argument("--wsl", action="store_true",
                    help="Enable WSL2-specific workarounds")
+    p.add_argument("--trace-mode", default="text", choices=["text", "prefix"],
+                   help="text=current prompts, prefix=trace-driven token IDs with cache sharing")
     return p.parse_args(argv)
 
 
@@ -221,18 +224,140 @@ async def send_chat_request(
     }
 
 
+async def send_completion_request(
+    session: aiohttp.ClientSession, base_url: str,
+    prompt_ids: list[int], max_tokens: int, temperature: float,
+) -> dict[str, Any]:
+    """Send a completions request with raw token IDs, parse cached_tokens."""
+    payload = {
+        "model": "Qwen/Qwen3-0.6B",
+        "prompt": prompt_ids,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    ttft = 0.0; e2el = 0.0; tokens = []; chunk_times = []
+    cached_tokens = 0; prompt_tokens = 0
+    t_start = time.perf_counter()
+    try:
+        async with session.post(
+            f"{base_url}/v1/completions", json=payload
+        ) as resp:
+            if resp.status != 200:
+                body = await resp.text()
+                return {"error": f"HTTP {resp.status}: {body[:200]}"}
+            async for line in resp.content:
+                line = line.decode().strip()
+                if not line.startswith("data: "): continue
+                data = line[6:]
+                if data == "[DONE]": break
+                try:
+                    chunk = json.loads(data)
+                    choices = chunk.get("choices", [])
+                    if choices:
+                        text = choices[0].get("text", "")
+                        if text:
+                            if not tokens: ttft = time.perf_counter() - t_start
+                            tokens.append(text)
+                            chunk_times.append(time.perf_counter() - t_start)
+                    usage = chunk.get("usage")
+                    if usage:
+                        details = usage.get("prompt_tokens_details", {})
+                        cached_tokens = max(cached_tokens, details.get("cached_tokens", 0))
+                        prompt_tokens = max(prompt_tokens, usage.get("prompt_tokens", 0))
+                except json.JSONDecodeError: pass
+        e2el = time.perf_counter() - t_start
+    except Exception as exc:
+        return {"error": str(exc)}
+    itl = [b-a for a,b in zip(chunk_times, chunk_times[1:])] if len(chunk_times)>1 else []
+    return {
+        "success": True,
+        "ttft_ms": round(ttft*1000,1), "e2el_ms": round(e2el*1000,1),
+        "output_tokens": len(tokens), "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "itl_mean_ms": round(sum(itl)/len(itl)*1000,1) if itl else 0,
+        "tokens_per_sec": round(len(tokens)/e2el,1) if e2el>0 else 0,
+    }
+
+
+async def _run_prefix_benchmark(
+    args: argparse.Namespace, base_url: str,
+) -> dict[str, Any]:
+    """Prefix mode: use PromptBuilder to create cache-sharing token ID prompts."""
+    from transformers import AutoTokenizer
+    from src.traces.prompt_builder import PromptBuilder
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.model, trust_remote_code=True
+    )
+    builder = PromptBuilder(tokenizer, chunk_size=16)
+
+    # Generate trace events and convert to token ID prompts
+    events = generate_trace(args.scenario, format="events")
+    prompts = builder.from_trace_events(events)
+    n_prompts = len(prompts)
+
+    results = []
+    async with aiohttp.ClientSession() as session:
+        for i, prompt_ids in enumerate(prompts):
+            if i > 0:
+                await asyncio.sleep(0.05)
+            result = await send_completion_request(
+                session, base_url, prompt_ids,
+                args.max_tokens, args.temperature,
+            )
+            result["idx"] = i
+            results.append(result)
+
+    # Aggregate metrics (same structure as text mode)
+    successes = [r for r in results if r.get("success")]
+    errors = [r for r in results if not r.get("success")]
+    ttfts = [r["ttft_ms"] for r in successes]
+    e2els = [r["e2el_ms"] for r in successes]
+
+    return {
+        "scenario": args.scenario,
+        "policy": args.policy,
+        "load_policy": args.load_policy,
+        "prefetch_policy": args.prefetch_policy,
+        "trace_mode": "prefix",
+        "num_prompts": n_prompts,
+        "num_success": len(successes),
+        "num_errors": len(errors),
+        "ttft_mean_ms": round(sum(ttfts) / len(ttfts), 1) if ttfts else 0,
+        "ttft_p50_ms": round(sorted(ttfts)[len(ttfts)//2], 1) if ttfts else 0,
+        "e2el_mean_ms": round(sum(e2els) / len(e2els), 1) if e2els else 0,
+        "total_tokens_per_sec": round(
+            sum(r.get("output_tokens", 0) for r in successes)
+            / max(sum(e2els) / 1000, 0.001), 1,
+        ),
+        "cache_hit_rate": round(
+            sum(r.get("cached_tokens", 0) for r in successes)
+            / max(sum(r.get("prompt_tokens", 0) for r in successes), 1), 4,
+        ),
+        "avg_cached_tokens": round(
+            sum(r.get("cached_tokens", 0) for r in successes)
+            / max(len(successes), 1), 1,
+        ),
+        "errors": errors[:3] if errors else [],
+    }
+
+
 async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     """Run all requests for a scenario and collect metrics."""
     base_url = f"http://{args.host}:{args.port}"
 
-    # Build prompts from unified trace generator
+    if args.trace_mode == "prefix":
+        return await _run_prefix_benchmark(args, base_url)
+
+    # Text mode: build prompts from unified trace generator
     prompts, meta = generate_trace(args.scenario, format="prompts")
     n_prompts = len(prompts)
 
     results = []
     async with aiohttp.ClientSession() as session:
         for i, prompt in enumerate(prompts):
-            # Brief gap between requests
             if i > 0:
                 await asyncio.sleep(0.05)
             result = await send_chat_request(
