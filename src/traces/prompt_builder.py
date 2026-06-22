@@ -95,29 +95,45 @@ class PromptBuilder:
     ) -> list[list[int]]:
         """Convert trace events to per-request token ID lists.
 
-        Uses the chunk_hashes in each event to reconstruct which
-        content_ids were shared, falling back to the prompt_tokens
-        field for unique portions.
+        When events have chunk_hashes (from simulator traces), maps each
+        hash to a deterministic content_id so that shared chunks produce
+        identical token prefixes.
+
+        Falls back to prompt_tokens with a request-unique cid when
+        chunk_hashes are empty.
         """
         results: list[list[int]] = []
+        # Find the dominant chunk_size from the first event that has one
+        chunk_sz = 256
         for ev in events:
-            # Each event has: prompt_tokens, chunk_hashes, seq_len
-            # We use a simple heuristic: first chunk = shared prefix,
-            # rest = unique to this request
-            n_chunks = len(ev.chunk_hashes) if ev.chunk_hashes else 0
-            n_prompt = ev.prompt_tokens if ev.prompt_tokens > 0 else ev.seq_len
+            if hasattr(ev, 'chunk_size') and ev.chunk_size:
+                chunk_sz = ev.chunk_size
+                break
+
+        for ev in events:
+            n_chunks = (
+                len(ev.chunk_hashes)
+                if hasattr(ev, 'chunk_hashes') and ev.chunk_hashes
+                else 0
+            )
+            n_prompt = (
+                ev.prompt_tokens if ev.prompt_tokens > 0
+                else ev.seq_len if hasattr(ev, 'seq_len')
+                else 0
+            )
 
             if n_chunks > 0:
-                # Map each chunk_hash to an approximate content_id
-                # (hash → int → deterministic content)
                 segments: list[tuple[int, int]] = []
                 for i, ch in enumerate(ev.chunk_hashes):
                     cid = _hash_to_cid(ch)
-                    segments.append((cid, ev.chunk_size))
+                    segments.append((cid, chunk_sz))
                 results.append(self.build_prompt_ids(segments))
             elif n_prompt > 0:
-                # No chunk hashes — use prompt_tokens with a request-unique cid
-                cid = hash(ev.request_id) % 100000 + 100
+                cid = (
+                    hash(ev.request_id) % 100000 + 100
+                    if hasattr(ev, 'request_id')
+                    else 999
+                )
                 results.append(
                     self.build_prompt_ids([(cid, n_prompt)])
                 )
