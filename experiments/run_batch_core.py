@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import subprocess
 import sys
 import time
@@ -58,8 +59,8 @@ TOTAL = len(EVICTIONS) * len(LOADS) * len(SCENARIOS) * len(ARRIVALS)
 # ── Runner ─────────────────────────────────────────────────────────────
 
 def run_one(ev_key: str, load_key: str, scenario: str,
-            arrival: str, port: int) -> dict | None:
-    """Run a single benchmark configuration. Returns parsed result or None."""
+            arrival: str, port: int) -> tuple[dict | None, str]:
+    """Run a single benchmark. Returns (result, stderr_tail)."""
     cmd = [sys.executable, str(REPO / "src/runtime/proj21_lmcache_bench.py"),
            "--workload", scenario,
            "--policy", ev_key,
@@ -74,25 +75,38 @@ def run_one(ev_key: str, load_key: str, scenario: str,
         proc = subprocess.run(
             cmd, capture_output=True, text=True, timeout=360, cwd=str(REPO),
         )
+        stderr_tail = proc.stderr[-300:] if proc.stderr else ""
         for line in proc.stdout.split("\n"):
             line = line.strip()
             if line.startswith("{") and "ttft_mean_ms" in line:
-                return json.loads(line)
-        # Try multi-line JSON
+                return json.loads(line), stderr_tail
         start = proc.stdout.find('{"workload"')
         if start >= 0:
             end = proc.stdout.rfind("}") + 1
-            return json.loads(proc.stdout[start:end])
-        return None
+            return json.loads(proc.stdout[start:end]), stderr_tail
+        return None, stderr_tail
+    except subprocess.TimeoutExpired:
+        return None, "TIMEOUT (360s)"
     except Exception as e:
-        return {"error": str(e)}
+        return None, str(e)
 
 
-def kill_server():
-    subprocess.run(
-        ["pkill", "-9", "-f", "_vllm_serve_wsl"],
-        capture_output=True,
-    )
+def wait_port_free(port: int, timeout: int = 15) -> None:
+    """Wait until a port is no longer in use (server cleanup)."""
+    import socket
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(0.5)
+            s.connect(("127.0.0.1", port))
+            s.close()
+            time.sleep(0.5)  # port still in use
+        except (ConnectionRefusedError, OSError):
+            return  # port free
+    # Force cleanup if port still occupied
+    subprocess.run(["pkill", "-9", "-f", f"port.{port}"], capture_output=True)
+    time.sleep(2)
 
 
 def main():
@@ -109,6 +123,10 @@ def main():
     print(f"Start: {time.strftime('%H:%M:%S')}")
     print()
 
+    # Initial cleanup
+    subprocess.run(["pkill", "-9", "-f", "_vllm_serve_wsl"], capture_output=True)
+    time.sleep(4)
+
     for ev_key, ev_name in EVICTIONS:
         for load_key, load_name in LOADS:
             for scenario, scen_name in SCENARIOS:
@@ -118,10 +136,10 @@ def main():
                     label = f"{ev_name} | {load_name} | {scen_name} | {arr_name}"
                     print(f"[{count}/{TOTAL}] {label} ...", end=" ", flush=True)
 
-                    kill_server()
-                    time.sleep(4)
+                    # Wait for previous port to free up
+                    wait_port_free(port - 1)
 
-                    result = run_one(ev_key, load_key, scenario, arrival, port)
+                    result, stderr_tail = run_one(ev_key, load_key, scenario, arrival, port)
 
                     if result and result.get("num_success", 0) > 0:
                         passed += 1
@@ -131,8 +149,11 @@ def main():
                         print(f"OK TTFT={ttft}ms E2EL={e2el}ms cache={cache:.1%}")
                     else:
                         failed += 1
-                        err = result.get("error", "no result") if result else "no output"
-                        print(f"FAIL ({err[:80]})")
+                        if result and isinstance(result, dict):
+                            err = result.get("error", "unknown")[:80]
+                        else:
+                            err = stderr_tail[:80].replace("\n", " ")
+                        print(f"FAIL ({err})")
 
                     # Append to summary
                     entry = {
@@ -154,7 +175,7 @@ def main():
                     with open(summary_file, "a") as f:
                         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-    kill_server()
+    subprocess.run(["pkill", "-9", "-f", "_vllm_serve_wsl"], capture_output=True)
     print()
     print(f"=== Done: {passed} OK / {failed} FAIL / {count} total ===")
     print(f"Results: {summary_file}")
