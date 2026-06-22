@@ -253,7 +253,8 @@ async def send_completion_request(
                 line = line.decode().strip()
                 if not line.startswith("data: "): continue
                 data = line[6:]
-                if data == "[DONE]": break
+                if data == "[DONE]":
+                    continue  # may have usage in final chunk before [DONE]
                 try:
                     chunk = json.loads(data)
                     choices = chunk.get("choices", [])
