@@ -800,16 +800,16 @@ class TestAdaptiveHybridEdgeCases:
         total = sum(p.weights.values())
         assert abs(total - 1.0) < 0.001
 
-    def test_update_not_triggered_by_hits_alone(self):
+    def test_exp3_updates_triggered_by_evictions(self):
+        """EXP3 weight updates triggered by evictions, not hits."""
         from src.runtime.proj21_policy import Proj21AdaptiveHybridPolicy
         p = Proj21AdaptiveHybridPolicy()
         k = make_key("stay")
         cd = make_cache_dict(k)
         p.update_on_put(k)
-        # 30 hits but 0 evictions → counter should NOT reach 20
+        # 30 hits but 0 evictions → counter should stay below trigger
         for _ in range(30):
             p.update_on_hit(k, cd)
-        # Counter should be 0 (never incremented by hits after fix 6)
-        assert p._update_counter == 0
+        assert p._eviction_count == 0  # EXP3: triggered by evictions, not hits
 
 
