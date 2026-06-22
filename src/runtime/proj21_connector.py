@@ -515,16 +515,26 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
             is_decode_phase=is_decode_phase,
         )
 
-        # ── AdaptiveLoadPolicy feedback: record decision for EG ────
+        # ── AdaptiveLoad feedback: symmetric regret accumulation ──
+        # was_worth_it = loading would have been cheaper than recompute
+        was_worth_it = load_cost_us <= recompute_cost_us
         if hasattr(self._proj21_loading, 'on_load_result'):
             req_id = getattr(request, 'request_id', None)
             if req_id:
-                # Estimate: loading is ~worthwhile if hit covers ≥50% of prompt
-                worth_it = (external >= total_tokens * 0.5) if total_tokens > 0 else True
+                rid = str(req_id)
                 try:
-                    self._proj21_loading.on_load_result(
-                        str(req_id), latency_us=0.0, was_worth_it=worth_it,
-                    )
+                    if should_load:
+                        # Decision: LOAD.  Was it correct?
+                        self._proj21_loading.on_load_result(
+                            rid, latency_us=load_cost_us,
+                            was_worth_it=was_worth_it,
+                        )
+                    elif hasattr(self._proj21_loading, 'on_recompute_result'):
+                        # Decision: RECOMPUTE.  Would loading have been better?
+                        self._proj21_loading.on_recompute_result(
+                            rid, latency_us=recompute_cost_us,
+                            was_worth_it=was_worth_it,
+                        )
                 except Exception:
                     pass
 

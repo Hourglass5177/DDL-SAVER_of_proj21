@@ -1435,17 +1435,45 @@ class CostAwareLoadPolicy(Proj21LoadingPolicy):
 
 
 class AdaptiveLoadPolicy(Proj21LoadingPolicy):
-    """Online adaptive threshold — EG weight update for load-vs-recompute.
+    """Online adaptive loading threshold via Exponentiated Gradient (EG).
 
-    Tracks decisions and adjusts the safety margin based on feedback.
+    **How it works** (fixed 2026-06-23):
+
+    1. ``should_load`` compares load_cost vs recompute_cost with a dynamic
+       ``safety_margin``.  margin=1.0 means load iff load_cost ≤ recompute_cost.
+       margin>1.0 relaxes the check (more loads accepted); margin<1.0 tightens.
+
+    2. After each decision, the connector provides feedback via:
+       - ``on_load_result`` — called when we CHOSE to load
+       - ``on_recompute_result`` — called when we CHOSE to recompute
+       Both receive ``was_worth_it`` = ``load_cost_us <= recompute_cost_us``
+       (the ground-truth cost comparison).
+
+    3. EG regret accumulation: if a decision was WRONG (loading when
+       recompute was cheaper, or recomputing when loading was cheaper),
+       the corresponding regret counter is incremented.  Every 20 feedback
+       events, EG adjusts the margin:
+
+           margin = exp(-η * load_regret) / max(exp(-η * recompute_regret), 1e-6)
+
+       - load_regret ↑ → margin ↓ → fewer loads (more conservative)
+       - recompute_regret ↑ → margin ↑ → more loads (more aggressive)
+
+    4. Without evidence either way (both regrets=0), margin=1.0 — the
+       neutral equilibrium.
+
+    **Key difference from the buggy version**: ``on_recompute_result`` is
+    NOW CALLED by the connector (was dead code), and ``was_worth_it`` uses
+    actual cost comparison (was a 50%-token heuristic).
     """
 
     def __init__(self, learning_rate: float = 0.1):
         self.eta = learning_rate
-        self.safety_margin: float = 1.2
+        self.safety_margin: float = 1.0  # neutral: load iff cheaper
         self._load_regret: float = 0.0
         self._recompute_regret: float = 0.0
         self._decision_log: dict[str, dict] = {}
+        self._log_keys: list[str] = []  # FIFO key order for bounded memory
         self._update_count: int = 0
 
     def should_load(self, hit_tokens, total_tokens, **kwargs):
@@ -1457,39 +1485,63 @@ class AdaptiveLoadPolicy(Proj21LoadingPolicy):
 
     def on_load_result(self, request_id: str, latency_us: float,
                        was_worth_it: bool):
-        """Feedback: was loading the right decision?"""
-        self._decision_log[request_id] = {
-            "decision": "load", "latency": latency_us,
-            "worth_it": was_worth_it,
-        }
+        """Feedback after a LOAD decision: was it correct?
+
+        Called by connector when ``should_load`` returned True.
+        ``was_worth_it`` should be ``load_cost_us <= recompute_cost_us``.
+        """
+        self._log_decision(request_id, "load", latency_us, was_worth_it)
         if not was_worth_it:
             self._load_regret += 1.0
         self._maybe_update()
 
     def on_recompute_result(self, request_id: str, latency_us: float,
-                            would_have_loaded: bool):
-        """Feedback: was recomputing the right decision?"""
-        self._decision_log[request_id] = {
-            "decision": "recompute", "latency": latency_us,
-            "would_load": would_have_loaded,
-        }
-        if would_have_loaded:
-            self._recompute_regret += 0.5
+                            was_worth_it: bool):
+        """Feedback after a RECOMPUTE decision: was it correct?
+
+        Called by connector when ``should_load`` returned False.
+        ``was_worth_it`` should be ``load_cost_us <= recompute_cost_us`` —
+        if True, loading would have been better → we regret the recompute.
+        """
+        self._log_decision(request_id, "recompute", latency_us, was_worth_it)
+        if was_worth_it:
+            # Loading would have been cheaper → regret the recompute
+            self._recompute_regret += 1.0
         self._maybe_update()
+
+    def _log_decision(self, req_id: str, decision: str,
+                      latency_us: float, was_worth_it: bool) -> None:
+        """Bounded-FIFO decision log (max 256 entries)."""
+        self._decision_log[req_id] = {
+            "decision": decision, "latency_us": latency_us,
+            "was_worth_it": was_worth_it,
+        }
+        self._log_keys.append(req_id)
+        if len(self._log_keys) > 256:
+            old = self._log_keys.pop(0)
+            self._decision_log.pop(old, None)
 
     def _maybe_update(self):
         self._update_count += 1
         if self._update_count >= 20:
-            # EG update: adjust safety_margin based on regret ratio
             load_w = math.exp(-self.eta * self._load_regret)
             recompute_w = math.exp(-self.eta * self._recompute_regret)
-            total = load_w + recompute_w
-            if total > 0:
-                self.safety_margin = load_w / max(recompute_w, 1e-6)
-                self.safety_margin = max(0.5, min(self.safety_margin, 5.0))
+            self.safety_margin = load_w / max(recompute_w, 1e-6)
+            self.safety_margin = max(0.5, min(self.safety_margin, 5.0))
             self._load_regret = 0.0
             self._recompute_regret = 0.0
             self._update_count = 0
+
+    def get_config(self) -> dict:
+        return {
+            "type": "AdaptiveLoad",
+            "eta": self.eta,
+            "safety_margin": round(self.safety_margin, 3),
+            "load_regret": round(self._load_regret, 1),
+            "recompute_regret": round(self._recompute_regret, 1),
+            "update_count": self._update_count,
+            "log_size": len(self._decision_log),
+        }
 
 
 # ═══════════════════════════════════════════════════════════════════════
