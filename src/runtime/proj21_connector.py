@@ -328,7 +328,10 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
                 kvt = sp.extra_args.setdefault("kv_transfer_params", {})
                 # ref_count: shared prefix blocks have higher counts
                 # (LMCache increments this internally for cached lookups)
-                kvt["lmcache.tag.ref_count"] = "0"
+                # ref_count=2 for prefill blocks (most likely shared prefixes);
+                # decode blocks get ref_count=0 (private). _read_metadata
+                # refines per-block based on token_start position.
+                kvt["lmcache.tag.ref_count"] = "2"
                 kvt["lmcache.tag.request_phase"] = "prefill"
                 # token_start: position in the prompt (0 for prefill prefix)
                 prompt_len = getattr(request, 'prompt_len', 0)
@@ -358,7 +361,7 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
                         if tracker.request_configs is None:
                             tracker.request_configs = {}
                         tracker.request_configs.setdefault(
-                            "lmcache.tag.ref_count", "0")
+                            "lmcache.tag.ref_count", "2")
                         tracker.request_configs.setdefault(
                             "lmcache.tag.request_phase", "prefill")
                         tracker.request_configs.setdefault(
