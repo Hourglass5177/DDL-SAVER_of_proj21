@@ -157,6 +157,112 @@ async def _send_with_semaphore(
         sem.release()
 
 
+# ── Arrival scheduling (ported from simulator traces) ──────────────────
+
+def _build_arrival_schedule(prompts: list[str], mode: str = "fixed",
+                            interval: float = 0.1, burst_ratio: float = 0.3,
+                            arrival_rate: float = 3.0,
+                            burst_size: int = 12, idle_sec: float = 10.0,
+                            num_bursts: int = 3, seed: int = 42) -> list[float]:
+    """Build per-prompt arrival delays (seconds from start).
+
+    Modes (matching simulator trace generators):
+      - "fixed": uniform interval between each request
+      - "poisson": exponential inter-arrival at given rate
+      - "burst": first burst_ratio arrive simultaneously, rest Poisson
+      - "burst-idle": alternating burst waves with idle periods
+      - "all-at-once": all requests arrive simultaneously
+
+    Returns list of absolute arrival times in seconds.
+    """
+    n = len(prompts)
+    if mode == "all-at-once":
+        return [0.0] * n
+
+    rng = random.Random(seed)
+    arrivals = [0.0]
+
+    if mode == "fixed":
+        for i in range(1, n):
+            arrivals.append(arrivals[-1] + interval)
+
+    elif mode == "poisson":
+        for i in range(1, n):
+            gap = rng.expovariate(1.0 / max(0.01, arrival_rate))
+            arrivals.append(arrivals[-1] + max(0.01, gap))
+
+    elif mode == "burst":
+        n_burst = max(1, int(n * burst_ratio))
+        # First n_burst all at time 0
+        arrivals = [0.0] * n_burst
+        # Rest trickle in via Poisson
+        for i in range(n_burst, n):
+            gap = rng.expovariate(1.0 / max(0.01, arrival_rate))
+            arrivals.append(arrivals[-1] + max(0.01, gap))
+
+    elif mode == "burst-idle":
+        arrivals = []
+        t = 0.0
+        for b in range(num_bursts):
+            burst_start = t
+            for j in range(burst_size):
+                if len(arrivals) >= n:
+                    break
+                # Requests within a burst arrive within a 0.5s window
+                arrivals.append(burst_start + rng.uniform(0, 0.5))
+            if len(arrivals) >= n:
+                break
+            t = burst_start + idle_sec  # idle period before next burst
+        # Trim to n
+        arrivals = arrivals[:n]
+
+    else:
+        # Unknown mode → all at once
+        return [0.0] * n
+
+    return arrivals[:n]
+
+
+# ── Resource monitoring ────────────────────────────────────────────────
+
+class _ResourceMonitor:
+    """Lightweight CPU/memory sampling during benchmark."""
+
+    def __init__(self):
+        self._samples: list[tuple[float, float, float]] = []  # (time, cpu%, rss_mb)
+        self._start_rss: float = 0.0
+        try:
+            import psutil
+            self._proc = psutil.Process()
+            self._start_rss = self._proc.memory_info().rss / (1024 * 1024)
+        except Exception:
+            self._proc = None
+
+    def sample(self) -> None:
+        if self._proc is None:
+            return
+        try:
+            import psutil
+            cpu = psutil.cpu_percent(interval=None)
+            rss = self._proc.memory_info().rss / (1024 * 1024)
+            self._samples.append((time.perf_counter(), cpu, rss))
+        except Exception:
+            pass
+
+    def summary(self) -> dict:
+        if not self._samples:
+            return {"cpu_pct_mean": 0, "rss_peak_mb": 0, "rss_delta_mb": 0}
+        cpus = [s[1] for s in self._samples]
+        rsss = [s[2] for s in self._samples]
+        return {
+            "cpu_pct_mean": round(sum(cpus) / len(cpus), 1),
+            "cpu_pct_max": round(max(cpus), 1),
+            "rss_peak_mb": round(max(rsss), 1),
+            "rss_delta_mb": round(max(rsss) - self._start_rss, 1),
+            "rss_start_mb": round(self._start_rss, 1),
+        }
+
+
 # ── Server management ────────────────────────────────────────────────
 
 def build_server_cmd(args: argparse.Namespace) -> list[str]:
@@ -167,26 +273,53 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
            "--gpu-memory-utilization", str(args.gpu_memory_utilization),
            "--enforce-eager", "--enable-prompt-tokens-details",
            "--served-model-name", served_name]
-    # Control vLLM concurrency limit
     max_seqs = getattr(args, 'max_num_seqs', 8)
     if max_seqs:
         cmd.extend(["--max-num-seqs", str(max_seqs)])
+
+    baseline = getattr(args, 'baseline_mode', None)
     lmcache_cpu_gb = getattr(args, 'lmcache_cpu_gb', 2.0)
-    kv_config = {
-        "kv_connector": "Proj21Connector",
-        "kv_connector_module_path": "src.runtime.proj21_connector",
-        "kv_role": "kv_both",
-        "kv_connector_extra_config": {
-            "proj21.eviction_policy": args.policy,
-            "proj21.load_policy": getattr(args, 'load_policy', 'always-load'),
-            "proj21.prefetch_policy": getattr(args, 'prefetch_policy', 'no-prefetch'),
-            "proj21.min_retrieve_tokens": 0,
-            "lmcache.local_cpu": True,
-            "lmcache.max_local_cpu_size": lmcache_cpu_gb,
-            "lmcache.save_decode_cache": True, "lmcache.chunk_size": 64,
-        },
-    }
-    cmd.extend(["--kv-transfer-config", json.dumps(kv_config)])
+
+    if baseline:
+        # Baseline mode: no Proj21Connector, use LMCache default LRU
+        # lmcache-cpu: LMCache with CPU backend
+        # lmcache-file: LMCache with local disk backend
+        # apc: vLLM APC only (no LMCache at all)
+        if baseline == "apc":
+            cmd.extend(["--enable-prefix-caching"])
+            # No kv-transfer-config → no LMCache
+        else:
+            kv_config = {
+                "kv_connector": "LMCacheConnectorV1Dynamic",
+                "kv_connector_module_path": "lmcache.integration.vllm.lmcache_connector_v1",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {
+                    "lmcache.local_cpu": baseline != "lmcache-file",
+                    "lmcache.max_local_cpu_size": lmcache_cpu_gb,
+                    "lmcache.save_decode_cache": True,
+                    "lmcache.chunk_size": 64,
+                },
+            }
+            if baseline == "lmcache-file":
+                kv_config["kv_connector_extra_config"]["lmcache.local_disk"] = "tmp/lmcache-baseline"
+                kv_config["kv_connector_extra_config"]["lmcache.max_local_disk_size"] = 2.0
+            cmd.extend(["--kv-transfer-config", json.dumps(kv_config)])
+    else:
+        kv_config = {
+            "kv_connector": "Proj21Connector",
+            "kv_connector_module_path": "src.runtime.proj21_connector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "proj21.eviction_policy": args.policy,
+                "proj21.load_policy": getattr(args, 'load_policy', 'always-load'),
+                "proj21.prefetch_policy": getattr(args, 'prefetch_policy', 'no-prefetch'),
+                "proj21.min_retrieve_tokens": 0,
+                "lmcache.local_cpu": True,
+                "lmcache.max_local_cpu_size": lmcache_cpu_gb,
+                "lmcache.save_decode_cache": True, "lmcache.chunk_size": 64,
+            },
+        }
+        cmd.extend(["--kv-transfer-config", json.dumps(kv_config)])
     return cmd
 
 
@@ -243,24 +376,56 @@ async def run_benchmark(args: argparse.Namespace):
                                              args.history_tokens, args.num_users, args.turns)
 
     concurrency = getattr(args, 'concurrency', 1)
+    arrival_mode = getattr(args, 'arrival_mode', 'fixed')
     model_name = args.model.split("/")[-1].lower()
     results: list[dict] = []
+    peak_concurrent = 0
+    active_count = 0
+    active_lock = asyncio.Lock()
+
+    # Resource monitoring
+    monitor = _ResourceMonitor()
+
+    # Build arrival schedule
+    arrival_times = _build_arrival_schedule(
+        prompts, mode=arrival_mode,
+        interval=getattr(args, 'request_interval', 0.1),
+        burst_ratio=getattr(args, 'burst_ratio', 0.3),
+        arrival_rate=getattr(args, 'arrival_rate', 3.0),
+    )
+    t_bench_start = time.perf_counter()
+
+    async def _send_timed(prompt, idx, arrival_time):
+        nonlocal active_count, peak_concurrent
+        # Wait until scheduled arrival time
+        now = time.perf_counter() - t_bench_start
+        if arrival_time > now:
+            await asyncio.sleep(arrival_time - now)
+        # Track concurrency
+        async with active_lock:
+            active_count += 1
+            if active_count > peak_concurrent:
+                peak_concurrent = active_count
+        try:
+            r = await send_request(session, base_url, prompt, args.max_tokens, model_name)
+            r["idx"] = idx
+            results.append(r)
+        finally:
+            async with active_lock:
+                active_count -= 1
+            monitor.sample()
 
     async with aiohttp.ClientSession() as session:
         if concurrency <= 1:
-            # Sequential mode (backward compatible)
-            for i, prompt in enumerate(prompts):
-                if i > 0:
-                    await asyncio.sleep(0.1)
-                r = await send_request(session, base_url, prompt,
-                                       args.max_tokens, model_name)
-                r["idx"] = i
-                results.append(r)
+            # Sequential mode with arrival schedule
+            monitor.sample()
+            for i, (prompt, arr) in enumerate(zip(prompts, arrival_times)):
+                await _send_timed(prompt, i, arr)
         else:
-            # Concurrent mode with asyncio.Semaphore throttling
+            # Concurrent mode with Semaphore + arrival schedule
             sem = asyncio.Semaphore(concurrency)
-            tasks: list[asyncio.Task] = []
-            for i, prompt in enumerate(prompts):
+            tasks = []
+            for i, (prompt, arr) in enumerate(zip(prompts, arrival_times)):
                 await sem.acquire()
                 task = asyncio.create_task(
                     _send_with_semaphore(sem, session, base_url, prompt,
@@ -278,6 +443,17 @@ async def run_benchmark(args: argparse.Namespace):
     total_prompt = sum(r.get("prompt_tokens",0) for r in successes)
     total_output = sum(r.get("output_tokens",0) for r in successes)
     total_e2el = sum(e2els)
+    total_tokens_all = total_prompt + total_output
+
+    resource = monitor.summary()
+
+    # Context extension factor: total tokens processed with tiering /
+    # max tokens that GPU-only would support (bytes_per_token=114688)
+    gpu_cache_bytes = args.gpu_memory_utilization * 8188 * 1024 * 1024  # 8GB GPU
+    model_bytes = 3482 * 1024 * 1024  # Qwen3-1.7B weights ~3.4GB
+    kv_cache_bytes = max(0, gpu_cache_bytes - model_bytes)
+    max_gpu_tokens = int(kv_cache_bytes / 114688) if kv_cache_bytes > 0 else 8192
+    context_extension = round(total_tokens_all / max(max_gpu_tokens, 1), 2)
 
     return {
         "workload": args.workload, "policy": args.policy,
@@ -289,6 +465,19 @@ async def run_benchmark(args: argparse.Namespace):
         "total_tokens_per_sec": round(total_output/max(total_e2el/1000,0.001),1),
         "cache_hit_rate": round(total_cached/max(total_prompt,1),4),
         "avg_cached_tokens": round(total_cached/max(len(successes),1),1),
+        # Competition metrics
+        "avg_access_latency_ms": round(total_e2el/max(total_tokens_all,1),1),
+        "context_extension_factor": context_extension,
+        "max_gpu_tokens_est": max_gpu_tokens,
+        # Resource overhead
+        "cpu_pct_mean": resource["cpu_pct_mean"],
+        "cpu_pct_max": resource["cpu_pct_max"],
+        "rss_peak_mb": resource["rss_peak_mb"],
+        "rss_delta_mb": resource["rss_delta_mb"],
+        # Concurrency
+        "arrival_mode": arrival_mode,
+        "concurrency": concurrency,
+        "peak_concurrent": peak_concurrent,
         "model": args.model,
     }
 
@@ -316,6 +505,22 @@ def parse_args():
                    help="vLLM --max-num-seqs (controls scheduler concurrency)")
     p.add_argument("--lmcache-cpu-gb", type=float, default=2.0,
                    help="LMCache CPU cache size in GB (lower = more eviction pressure)")
+    # Arrival scheduling (ported from simulator traces)
+    p.add_argument("--arrival-mode", default="fixed",
+                   choices=["fixed", "poisson", "burst", "burst-idle", "all-at-once"],
+                   help="Request arrival pattern (default: fixed interval)")
+    p.add_argument("--burst-ratio", type=float, default=0.3,
+                   help="Fraction of requests in initial burst (burst mode)")
+    p.add_argument("--arrival-rate", type=float, default=3.0,
+                   help="Poisson arrival rate (requests/sec, poisson/burst modes)")
+    p.add_argument("--request-interval", type=float, default=0.1,
+                   help="Fixed interval between requests in seconds")
+    # Baseline comparison
+    p.add_argument("--baseline-mode", default=None,
+                   choices=["apc", "lmcache-cpu", "lmcache-file"],
+                   help="Run baseline (no Proj21Connector) for comparison")
+    p.add_argument("--compare-to", default=None,
+                   help="Path to baseline JSON result for relative metrics")
     p.add_argument("--port", type=int, default=18001)
     p.add_argument("--output", default=None)
     return p.parse_args()
