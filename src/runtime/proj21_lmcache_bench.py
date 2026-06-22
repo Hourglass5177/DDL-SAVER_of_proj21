@@ -35,6 +35,18 @@ ALL_STRATEGIES = [
     "proj21-clock", "proj21-shared-aware", "proj21-phase-aware",
     "proj21-prefix-chain", "proj21-sieve", "proj21-cost-aware",
     "proj21-hyperbolic", "proj21-hybrid", "proj21-adaptive-hybrid",
+    "proj21-completion-aware", "proj21-freq-guard", "proj21-lru-2",
+    "proj21-gdsf",
+]
+
+ALL_LOAD_POLICIES = [
+    "always-load", "threshold-load", "completion-aware-load",
+    "cost-aware-load", "adaptive-load", "eviction-aware-load",
+    "hybrid-load",
+]
+
+ALL_PREFETCH_POLICIES = [
+    "no-prefetch", "sequential", "priority-aware", "adaptive",
 ]
 
 # ── Prompt generators (adapted from LMCache workloads) ─────────────────
@@ -106,6 +118,8 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
         "kv_role": "kv_both",
         "kv_connector_extra_config": {
             "proj21.eviction_policy": args.policy,
+            "proj21.load_policy": getattr(args, 'load_policy', 'always-load'),
+            "proj21.prefetch_policy": getattr(args, 'prefetch_policy', 'no-prefetch'),
             "proj21.min_retrieve_tokens": 0,
             "lmcache.local_cpu": True, "lmcache.max_local_cpu_size": 2.0,
             "lmcache.save_decode_cache": True, "lmcache.chunk_size": 64,
@@ -210,6 +224,8 @@ def parse_args():
     p.add_argument("--history-tokens", type=int, default=4000)
     p.add_argument("--num-users", type=int, default=5)
     p.add_argument("--turns", type=int, default=3)
+    p.add_argument("--load-policy", default="always-load", choices=ALL_LOAD_POLICIES)
+    p.add_argument("--prefetch-policy", default="no-prefetch", choices=ALL_PREFETCH_POLICIES)
     p.add_argument("--port", type=int, default=18001)
     p.add_argument("--output", default=None)
     return p.parse_args()

@@ -227,6 +227,8 @@ class Proj21LRUPolicy(BaseCachePolicy):
             if len(candidates) >= num_candidates:
                 break
             candidates.append(k)
+        if candidates:
+            MetadataRegistry.get().record_eviction()
         return candidates
 
 
@@ -326,6 +328,8 @@ class Proj21GreedyPolicy(BaseCachePolicy):
             else:
                 rest.append(k)
         candidates = finished + stale + rest
+        if candidates:
+            MetadataRegistry.get().record_eviction()
         return candidates[:num_candidates]
 
 
@@ -609,19 +613,25 @@ class Proj21CostAwarePolicy(BaseCachePolicy):
 
     value = access_count / (reload_cost + 1).
     Lower value → evict first.  Uses bandwidth-aware cost model:
-    reload_cost = token_count * BYTES_PER_TOKEN / PCIE_EFFECTIVE_GBPS.
+    reload_cost = token_count * bytes_per_token / PCIE_EFFECTIVE_GBPS.
 
-    24 layers × 128 KV heads × 2 (K+V) × 2 bytes (fp16) ≈ 12 KB/token.
-    PCIe Gen3 x8 effective bandwidth ≈ 6 GB/s.
+    bytes_per_token is read from the global proj21 config (auto-detected by
+    the connector from the HF model config).  Falls back to Qwen3-1.7B
+    dimensions: 28 layers × 8 KV heads × 128 head_dim × 2(K+V) × 2 bytes.
     """
 
-    # Model-specific constants (Qwen3-0.6B: 28 layers, 128 heads)
-    BYTES_PER_TOKEN = 28 * 128 * 2 * 2  # ~14 KB per token KV
     PCIE_EFFECTIVE_GBPS = 6.0  # PCIe Gen3 x8 effective bandwidth
 
     def __init__(self):
         self._access_count: dict[Any, int] = {}
         self._token_counts: dict[Any, int] = {}
+        # Read bytes_per_token from global proj21 config (auto-detected by connector)
+        bpt = _get_proj21_config("bytes_per_token", 0)
+        if bpt <= 0:
+            bpt = _get_proj21_config("hybrid_bytes_per_token", 0)
+        if bpt <= 0:
+            bpt = 28 * 8 * 128 * 2 * 2  # Qwen3-1.7B fallback: 114,688
+        self._bytes_per_token = int(bpt)
 
     def init_mutable_mapping(self):
         return OrderedDict()
@@ -648,11 +658,10 @@ class Proj21CostAwarePolicy(BaseCachePolicy):
     def _kh(key) -> Any:
         return _kh(key)
 
-    @classmethod
-    def _compute_reload_cost_us(cls, token_count: int) -> float:
+    def _compute_reload_cost_us(self, token_count: int) -> float:
         """Bandwidth-aware reload cost in microseconds."""
-        load_bytes = token_count * cls.BYTES_PER_TOKEN
-        return (load_bytes / (cls.PCIE_EFFECTIVE_GBPS * 1e9)) * 1e6
+        load_bytes = token_count * self._bytes_per_token
+        return (load_bytes / (self.PCIE_EFFECTIVE_GBPS * 1e9)) * 1e6
 
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         scored = []
@@ -749,7 +758,10 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
             "frequency", "cost", "phase", "size"]
 
     # Bandwidth-aware cost model (Qwen3-0.6B: 28 layers, 128 heads)
-    DEFAULT_BYTES_PER_TOKEN = 28 * 128 * 2 * 2
+    DEFAULT_BYTES_PER_TOKEN = 0  # sentinel: real value from connector auto-detect
+
+    # Hardcoded fallback for Qwen3-1.7B (used when connector doesn't inject config)
+    _FALLBACK_QWEN3_1_7B = 28 * 8 * 128 * 2 * 2  # 114,688 bytes/token
     PCIE_EFFECTIVE_GBPS = 6.0
 
     # Default weights validated on real benchmarks (2026-06-22/23):
@@ -779,11 +791,18 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         self.sample_size = max(1, _get_proj21_config("hybrid_sample_size", self.sample_size))
         self.recency_window = max(1.0, recency_window)
         self.recency_window = max(1.0, _get_proj21_config("hybrid_recency_window", self.recency_window))
-        self.bytes_per_token = (
-            bytes_per_token if bytes_per_token is not None
-            else self.DEFAULT_BYTES_PER_TOKEN
-        )
-        self.bytes_per_token = _get_proj21_config("hybrid_bytes_per_token", self.bytes_per_token)
+        # bytes_per_token priority:
+        # 1. explicit constructor arg  2. proj21.hybrid_bytes_per_token
+        # 3. proj21.bytes_per_token (auto-detected by connector)
+        # 4. Qwen3-1.7B fallback (114,688 bytes/token)
+        bpt = bytes_per_token or 0
+        if bpt <= 0:
+            bpt = _get_proj21_config("hybrid_bytes_per_token", 0)
+        if bpt <= 0:
+            bpt = _get_proj21_config("bytes_per_token", 0)
+        if bpt <= 0:
+            bpt = self._FALLBACK_QWEN3_1_7B
+        self.bytes_per_token = int(bpt)
         self._access_count: dict[Any, int] = {}
         self._last_access: dict[Any, float] = {}
         self._insert_time: dict[Any, float] = {}
