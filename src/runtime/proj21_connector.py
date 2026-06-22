@@ -85,6 +85,7 @@ from src.runtime.proj21_policy import (
     NoPrefetchPolicy,
     MetadataRegistry,
     register_proj21_policies,
+    set_proj21_config,
 )
 
 if TYPE_CHECKING:
@@ -184,6 +185,12 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         self._proj21_loading: Proj21LoadingPolicy = load_cls()
         prefetch_cls = PREFETCH_POLICIES.get(self._proj21_prefetch_name, NoPrefetchPolicy)
         self._proj21_prefetch: Proj21PrefetchPolicy = prefetch_cls()
+
+        # ── Push proj21.* config to policy layer BEFORE policy creation ─
+        # LMCache creates policies via POLICY_MAPPING[name]() with NO args.
+        # Our policies read parameters from the global _proj21_config singleton
+        # (populated by set_proj21_config) during their __init__.
+        set_proj21_config(extra)
 
         # Register proj21 policies into LMCache (BOTH scheduler AND worker need them)
         # The worker's LMCacheEngine uses POLICY_MAPPING for actual eviction decisions
@@ -417,6 +424,20 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
             hit_tokens=external,
             is_decode_phase=is_decode_phase,
         )
+
+        # ── Eviction pressure: expose to loading policy ─────────────
+        # High eviction pressure → newly loaded blocks risk immediate
+        # eviction → loading policy should be more conservative.
+        registry = MetadataRegistry.get()
+        eviction_pressure = registry.get_eviction_pressure()
+        if eviction_pressure < 0.01:
+            registry.decay_eviction_pressure()  # no recent evictions → decay
+
+        if hasattr(self._proj21_loading, 'set_eviction_pressure'):
+            try:
+                self._proj21_loading.set_eviction_pressure(eviction_pressure)
+            except Exception:
+                pass
 
         # ── Loading policy: should we accept this cache hit? ──────
         should_load = self._proj21_loading.should_load(

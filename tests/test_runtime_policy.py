@@ -659,9 +659,11 @@ class TestPolicyRegistration:
 
     def test_load_policies_registered(self):
         from src.runtime.proj21_policy import LOAD_POLICIES
-        assert len(LOAD_POLICIES) == 5
+        assert len(LOAD_POLICIES) >= 5
         assert "always-load" in LOAD_POLICIES
         assert "adaptive-load" in LOAD_POLICIES
+        assert "eviction-aware-load" in LOAD_POLICIES
+        assert "hybrid-load" in LOAD_POLICIES
 
     def test_prefetch_policies_registered(self):
         from src.runtime.proj21_policy import PREFETCH_POLICIES

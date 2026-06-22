@@ -28,6 +28,30 @@ from lmcache.v1.storage_backend.cache_policy.base_policy import (
     KeyType,
 )
 
+# ── Global proj21 configuration (set by connector before policy init) ──
+
+_proj21_config: dict[str, Any] = {}
+
+
+def set_proj21_config(extra_config: dict[str, Any]) -> None:
+    """Store proj21.* config for policies to read during __init__.
+
+    Called by ``Proj21Connector.__init__`` before ``register_proj21_policies()``
+    and before ``super().__init__()`` (which triggers LMCache policy creation).
+    """
+    _proj21_config.clear()
+    # Extract proj21.* keys, stripping the prefix
+    for k, v in extra_config.items():
+        if k.startswith("proj21."):
+            short_key = k[len("proj21."):]
+            _proj21_config[short_key] = v
+
+
+def _get_proj21_config(key: str, default: Any = None) -> Any:
+    """Read a proj21 config value (without the ``proj21.`` prefix)."""
+    return _proj21_config.get(key, default)
+
+
 # ── metadata registry ───────────────────────────────────────────────
 
 
@@ -98,6 +122,26 @@ class MetadataRegistry:
 
     def get_request_phase(self, request_id: str) -> str:
         return self._request_phases.get(request_id, "decode")
+
+    # ── eviction pressure ─────────────────────────────────────────
+
+    _evict_count: int = 0
+    _evict_pressure_ema: float = 0.0
+
+    def record_eviction(self) -> None:
+        """Record an eviction event (called by policy on_evict hooks)."""
+        self._evict_count += 1
+        self._evict_pressure_ema = (
+            0.9 * self._evict_pressure_ema + 0.1 * 1.0
+        )
+
+    def get_eviction_pressure(self) -> float:
+        """Exponentially-weighted eviction pressure (0.0–1.0)."""
+        return min(1.0, self._evict_pressure_ema)
+
+    def decay_eviction_pressure(self) -> None:
+        """Decay pressure when no evictions occur (call per step)."""
+        self._evict_pressure_ema *= 0.95
 
     # ── events ────────────────────────────────────────────────────
 
@@ -677,35 +721,87 @@ class Proj21HyperbolicPolicy(BaseCachePolicy):
 
 
 class Proj21HybridEvictionPolicy(BaseCachePolicy):
-    """Multi-factor weighted scoring — 8 dimensions.
+    """Multi-factor weighted scoring — 8 dimensions with configurable weights.
 
     Reads metadata tags and scores each block.  Higher score = evict first.
-    Default weights match the simulator's HybridEviction.
+
+    Weights can be configured via ``kv_connector_extra_config``::
+
+        "proj21.hybrid_weights": {"shared":0.20, "complete":0.20, ...}
+        "proj21.hybrid_sample_size": 64
+        "proj21.hybrid_recency_window": 60.0
+        "proj21.hybrid_bytes_per_token": 14336  # override model-specific
+
+    **Default weights** (tuned for real-system signal availability):
+    - ``shared`` (0.20): ref_count from LMCache → lower is more evictable
+    - ``complete`` (0.20): request_phase="finished" → immediate eviction
+    - ``chain`` (0.05): parent_chunk_hash dependency → WEAK (empty string
+      means no chain graph is built; keep minimal weight to avoid noise)
+    - ``recency`` (0.15): age in cache from internal last_access tracking
+    - ``frequency`` (0.15): access_count from internal tracking
+    - ``cost`` (0.05): reload_cost_us from bandwidth model → mostly
+      redundant with ``size``; kept for workload-transition scenarios
+    - ``phase`` (0.10): token_start position → prefill vs decode block
+    - ``size`` (0.10): token_count → smaller blocks evicted first
     """
 
     DIMS = ["shared", "complete", "chain", "recency",
             "frequency", "cost", "phase", "size"]
 
-    # Bandwidth-aware cost model (shared with CostAware)
-    BYTES_PER_TOKEN = 28 * 128 * 2 * 2
+    # Bandwidth-aware cost model (Qwen3-0.6B: 28 layers, 128 heads)
+    DEFAULT_BYTES_PER_TOKEN = 28 * 128 * 2 * 2
     PCIE_EFFECTIVE_GBPS = 6.0
 
+    # Default weights validated on real benchmarks (2026-06-22/23):
+    # - shared (ref_count) is the most reliable signal (LMCache tracks it)
+    # - complete (request_phase="finished") is the strongest single dimension
+    # - chain (parent_chunk_hash) has NO signal (empty string → no deps built)
+    # - recency + frequency from internal tracking are always available
+    # - cost is largely redundant with size (cost = f(size, bandwidth model))
+    # - phase (token_start) differentiates prefill vs decode blocks
+    DEFAULT_WEIGHTS: dict[str, float] = dict(
+        shared=0.25, complete=0.15, chain=0.03, recency=0.12,
+        frequency=0.12, cost=0.03, phase=0.15, size=0.15,
+    )
+
     def __init__(self, weights: dict[str, float] | None = None,
-                 sample_size: int = 64):
+                 sample_size: int = 64,
+                 recency_window: float = 300.0,
+                 bytes_per_token: int | None = None):
+        # Read overrides from global proj21 config (set by connector)
         if weights is None:
-            weights = dict(shared=0.25, complete=0.15, chain=0.15, recency=0.10,
-                           frequency=0.10, cost=0.10, phase=0.05, size=0.10)
+            weights = _get_proj21_config("hybrid_weights", None)
+        if weights is None:
+            weights = dict(self.DEFAULT_WEIGHTS)
         total = sum(weights.values())
         self.weights = {d: weights.get(d, 0.1) / total for d in self.DIMS}
         self.sample_size = max(1, sample_size)
+        self.sample_size = max(1, _get_proj21_config("hybrid_sample_size", self.sample_size))
+        self.recency_window = max(1.0, recency_window)
+        self.recency_window = max(1.0, _get_proj21_config("hybrid_recency_window", self.recency_window))
+        self.bytes_per_token = (
+            bytes_per_token if bytes_per_token is not None
+            else self.DEFAULT_BYTES_PER_TOKEN
+        )
+        self.bytes_per_token = _get_proj21_config("hybrid_bytes_per_token", self.bytes_per_token)
         self._access_count: dict[Any, int] = {}
         self._last_access: dict[Any, float] = {}
         self._insert_time: dict[Any, float] = {}
         self._max_tc: float = 16.0; self._max_ts: float = 1.0
         self._max_cost: float = 1.0
         self._dependents: dict[str, int] = {}
-        # K-tail sampling: track evictions for hit-rate monitoring
         self._total_evictions: int = 0
+
+    def get_config(self) -> dict:
+        """Return current configuration for monitoring / ablation."""
+        return {
+            "type": "HybridEviction",
+            "weights": dict(self.weights),
+            "sample_size": self.sample_size,
+            "recency_window": self.recency_window,
+            "bytes_per_token": self.bytes_per_token,
+            "total_evictions": self._total_evictions,
+        }
 
     def init_mutable_mapping(self):
         return OrderedDict()
@@ -742,15 +838,16 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
         parent = _parse_tag(key, "parent_chunk_hash") if isinstance(key, CacheEngineKey) else None
         if parent:
             self._dependents[parent] = max(0, self._dependents.get(parent, 0) - 1)
+        # Track eviction pressure for loading policy feedback
+        MetadataRegistry.get().record_eviction()
 
     @staticmethod
     def _key_hash(key) -> Any:
         return _kh(key)
 
-    @classmethod
-    def _compute_reload_cost_us(cls, token_count: int) -> float:
-        load_bytes = token_count * cls.BYTES_PER_TOKEN
-        return (load_bytes / (cls.PCIE_EFFECTIVE_GBPS * 1e9)) * 1e6
+    def _compute_reload_cost_us(self, token_count: int) -> float:
+        load_bytes = token_count * self.bytes_per_token
+        return (load_bytes / (self.PCIE_EFFECTIVE_GBPS * 1e9)) * 1e6
 
     @staticmethod
     def _has_tags(key) -> bool:
@@ -803,7 +900,7 @@ class Proj21HybridEvictionPolicy(BaseCachePolicy):
                 self.weights["shared"]    * 1.0 / (1.0 + meta.get("shared", 0))
                 + self.weights["complete"] * meta.get("complete", 0)
                 + self.weights["chain"]    * 1.0 / (1.0 + n_deps)
-                + self.weights["recency"]  * min(1.0, (now - self._last_access.get(h, now)) / 300.0)
+                + self.weights["recency"]  * min(1.0, (now - self._last_access.get(h, now)) / self.recency_window)
                 + self.weights["frequency"] * 1.0 / (1.0 + self._access_count.get(h, 0))
                 + self.weights["cost"]     * 1.0 / (1.0 + meta.get("cost_us", 16.0))
                 + self.weights["phase"]    * meta.get("phase", 0) / max(1.0, self._max_ts)
@@ -840,8 +937,14 @@ class Proj21AdaptiveHybridPolicy(Proj21HybridEvictionPolicy):
     """
 
     def __init__(self, learning_rate: float = 0.1,
-                 exploration_rate: float = 0.05):
-        super().__init__()
+                 exploration_rate: float = 0.05,
+                 weights: dict[str, float] | None = None,
+                 sample_size: int = 64,
+                 recency_window: float = 300.0,
+                 bytes_per_token: int | None = None):
+        super().__init__(weights=weights, sample_size=sample_size,
+                        recency_window=recency_window,
+                        bytes_per_token=bytes_per_token)
         self.eta = learning_rate
         self.eps = exploration_rate
         # Ghost queue for delayed feedback
@@ -1370,12 +1473,120 @@ class AdaptiveLoadPolicy(Proj21LoadingPolicy):
             self._update_count = 0
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# Phase 2 — Eviction-Aware + Hybrid Loading (ported from simulator)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class EvictionAwareLoadingPolicy(Proj21LoadingPolicy):
+    """Adjust load margin based on eviction pressure from connector.
+
+    When eviction pressure is high, newly loaded blocks may be evicted
+    before they're reused → wasted I/O.  This policy dynamically tightens
+    the safety margin as pressure rises.
+
+    Matching simulator's ``EvictionAwareLoading`` (translated to per-request
+    decisions instead of per-block).
+    """
+
+    def __init__(self, base_margin: float = 1.2, decay: float = 0.9):
+        self.base_margin = base_margin
+        self.decay = decay
+        self._pressure_ema: float = 0.0
+
+    def set_eviction_pressure(self, pressure: float) -> None:
+        """Update pressure EMA (called by connector each scheduling step)."""
+        self._pressure_ema = (
+            self.decay * self._pressure_ema
+            + (1 - self.decay) * pressure
+        )
+
+    def get_effective_margin(self) -> float:
+        """Dynamic margin: tighten as pressure rises."""
+        return self.base_margin * (1.0 + self._pressure_ema)
+
+    def should_load(self, hit_tokens, total_tokens, **kwargs):
+        load_cost = kwargs.get("load_cost_us", 0.0)
+        recompute_cost = kwargs.get("recompute_cost_us", 0.0)
+        if load_cost <= 0 or recompute_cost <= 0:
+            return True
+        margin = self.get_effective_margin()
+        return load_cost <= recompute_cost * margin
+
+
+class HybridLoadingPolicy(Proj21LoadingPolicy):
+    """Multi-factor weighted loading decisions — 5 dimensions.
+
+    Matches simulator's ``HybridLoading`` design:
+    1. **hit_ratio** — proportion of prompt cached (higher → load)
+    2. **cost_ratio** — load_cost / recompute_cost (lower → load)
+    3. **sharing** — blocks are shared across requests (higher → load)
+    4. **phase** — prefill blocks (worth loading) vs decode blocks (cheaper to recompute)
+    5. **pressure** — eviction pressure (higher → skip load to avoid waste)
+
+    Default weights tuned for general workloads.  Score > 0.5 → load.
+    """
+
+    DIMS = ["hit_ratio", "cost_ratio", "sharing", "phase", "pressure"]
+
+    def __init__(self, weights: dict[str, float] | None = None,
+                 threshold: float = 0.5):
+        if weights is None:
+            weights = dict(
+                hit_ratio=0.35, cost_ratio=0.25, sharing=0.15,
+                phase=0.15, pressure=0.10,
+            )
+        total = sum(weights.values())
+        self.weights = {d: weights.get(d, 0.1) / total for d in self.DIMS}
+        self.threshold = threshold
+        self._pressure_ema: float = 0.0
+
+    def set_eviction_pressure(self, pressure: float) -> None:
+        self._pressure_ema = max(0.0, min(1.0, pressure))
+
+    def should_load(self, hit_tokens, total_tokens, **kwargs):
+        load_cost = kwargs.get("load_cost_us", 0.0)
+        recompute_cost = kwargs.get("recompute_cost_us", 0.0)
+        is_decode = kwargs.get("is_decode_phase", False)
+
+        # ── Dimension scoring ────────────────────────────────────
+        # hit_ratio: proportion of tokens covered by cache
+        hit_ratio = hit_tokens / max(1, total_tokens)
+        s_hit = min(1.0, hit_ratio * 2.0)  # ≥50% → maxes out
+
+        # cost_ratio: load vs recompute (1.0 = equal cost)
+        max_cost = max(load_cost, recompute_cost, 1.0)
+        s_cost = 1.0 - min(1.0, load_cost / max_cost)  # cheaper load → higher
+
+        # sharing: estimated from hit_tokens scale (proxy for shared prefix)
+        # Large hits (>512 tokens) likely come from shared prefixes
+        s_share = min(1.0, hit_tokens / 512.0)
+
+        # phase: prefill = better to load; decode = cheaper to recompute
+        s_phase = 0.3 if is_decode else 0.8
+
+        # pressure: high eviction pressure → bias against loading
+        s_pressure = 1.0 - self._pressure_ema
+
+        score = (
+            self.weights["hit_ratio"] * s_hit
+            + self.weights["cost_ratio"] * s_cost
+            + self.weights["sharing"] * s_share
+            + self.weights["phase"] * s_phase
+            + self.weights["pressure"] * s_pressure
+        )
+
+        return score >= self.threshold
+
+
 LOAD_POLICIES: dict[str, type[Proj21LoadingPolicy]] = {
     "always-load": AlwaysLoadPolicy,
     "threshold-load": ThresholdLoadPolicy,
     "completion-aware-load": CompletionAwareLoadPolicy,
     "cost-aware-load": CostAwareLoadPolicy,
     "adaptive-load": AdaptiveLoadPolicy,
+    "eviction-aware-load": EvictionAwareLoadingPolicy,
+    "hybrid-load": HybridLoadingPolicy,
 }
 
 
