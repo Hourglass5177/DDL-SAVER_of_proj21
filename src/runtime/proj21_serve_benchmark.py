@@ -64,6 +64,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--port", type=int, default=18001)
     p.add_argument("--server-ready-timeout", type=int, default=180)
     p.add_argument("--output", default=None)
+    p.add_argument("--baseline-mode", default=None,
+                   choices=["apc", "lmcache-cpu", "lmcache-file"],
+                   help="Run without Proj21Connector as baseline")
     return p.parse_args(argv)
 
 
@@ -72,7 +75,7 @@ def is_wsl() -> bool:
 
 
 def build_server_cmd(args: argparse.Namespace) -> list[str]:
-    """Build the vllm serve command line with Proj21Connector."""
+    """Build the vllm serve command line."""
     if is_wsl():
         cmd = [sys.executable, "-m", "src.runtime._vllm_serve_wsl"]
     else:
@@ -86,7 +89,39 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
         "--enforce-eager",
     ]
 
-    # Proj21Connector config as JSON
+    # Baseline mode: no Proj21Connector, pure vLLM or LMCache
+    if args.baseline_mode:
+        if args.baseline_mode == "apc":
+            pass  # vLLM APC only, no extra config
+        elif args.baseline_mode == "lmcache-cpu":
+            kv_config = {
+                "kv_connector": "LMCacheConnectorV1Dynamic",
+                "kv_connector_module_path": "lmcache.integration.vllm.lmcache_connector_v1",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {
+                    "lmcache.local_cpu": True,
+                    "lmcache.max_local_cpu_size": 2.0,
+                    "lmcache.save_decode_cache": False,
+                    "lmcache.chunk_size": 256,
+                },
+            }
+            cmd.extend(["--kv-transfer-config", json.dumps(kv_config)])
+        elif args.baseline_mode == "lmcache-file":
+            kv_config = {
+                "kv_connector": "LMCacheConnectorV1Dynamic",
+                "kv_connector_module_path": "lmcache.integration.vllm.lmcache_connector_v1",
+                "kv_role": "kv_both",
+                "kv_connector_extra_config": {
+                    "lmcache.local_disk": f"/tmp/lmcache-bench-{os.getpid()}",
+                    "lmcache.max_local_disk_size": 4.0,
+                    "lmcache.save_decode_cache": False,
+                    "lmcache.chunk_size": 256,
+                },
+            }
+            cmd.extend(["--kv-transfer-config", json.dumps(kv_config)])
+        return cmd
+
+    # Proj21Connector mode
     kv_config = {
         "kv_connector": "Proj21Connector",
         "kv_connector_module_path": "src.runtime.proj21_connector",
@@ -129,6 +164,8 @@ async def send_chat_request(
     e2el = 0.0
     tokens = []
     chunk_times = []
+    cached_tokens = 0
+    prompt_tokens = 0
     t_start = time.perf_counter()
 
     try:
@@ -157,12 +194,11 @@ async def send_chat_request(
                                 ttft = time.perf_counter() - t_start
                             tokens.append(content)
                             chunk_times.append(time.perf_counter() - t_start)
-                    # Check usage for cache info
                     usage = chunk.get("usage")
                     if usage:
-                        cached = usage.get("prompt_tokens_details", {}).get(
-                            "cached_tokens", 0
-                        )
+                        details = usage.get("prompt_tokens_details", {})
+                        cached_tokens = max(cached_tokens, details.get("cached_tokens", 0))
+                        prompt_tokens = max(prompt_tokens, usage.get("prompt_tokens", 0))
                 except json.JSONDecodeError:
                     pass
 
@@ -176,6 +212,8 @@ async def send_chat_request(
         "ttft_ms": round(ttft * 1000, 1),
         "e2el_ms": round(e2el * 1000, 1),
         "output_tokens": len(tokens),
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
         "itl_mean_ms": round(sum(itl) / len(itl) * 1000, 1) if itl else 0,
         "tokens_per_sec": round(len(tokens) / e2el, 1) if e2el > 0 else 0,
     }
@@ -223,6 +261,23 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             sum(r.get("output_tokens", 0) for r in successes)
             / max(sum(e2els) / 1000, 0.001),
             1,
+        ),
+        # Contest-required metrics
+        "cache_hit_rate": round(
+            sum(r.get("cached_tokens", 0) for r in successes)
+            / max(sum(r.get("prompt_tokens", 0) for r in successes), 1),
+            4,
+        ),
+        "avg_cached_tokens": round(
+            sum(r.get("cached_tokens", 0) for r in successes)
+            / max(len(successes), 1),
+            1,
+        ),
+        "context_extension_factor": round(
+            sum(r.get("prompt_tokens", 0) + r.get("output_tokens", 0)
+                for r in successes)
+            / max(args.gpu_memory_utilization * 1000, 1),
+            2,
         ),
         "errors": errors[:3] if errors else [],
     }
