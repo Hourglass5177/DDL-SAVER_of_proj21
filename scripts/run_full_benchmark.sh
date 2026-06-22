@@ -68,7 +68,9 @@ for strategy in "${STRATEGIES[@]}"; do
         COUNT=$((COUNT + 1))
         echo -n "[$COUNT/$TOTAL] $strategy | $load | $prefetch | $scenario "
 
-        # Clean GPU before each test
+        # Clean GPU before each test (gentle: SIGTERM first, SIGKILL only if needed)
+        pkill -f "_vllm_serve_wsl\|vllm.entrypoints" 2>/dev/null || true
+        sleep 2
         pkill -9 -f "_vllm_serve_wsl\|vllm.entrypoints" 2>/dev/null || true
         sleep 1
 

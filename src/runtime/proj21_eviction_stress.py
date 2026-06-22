@@ -431,7 +431,11 @@ def main() -> int:
 
         # Clean up LLM to release GPU memory for next scenario
         del llm
-        time.sleep(1)
+        import gc
+        import torch
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     # Final summary
     print(f"\n{'='*60}")
@@ -442,9 +446,6 @@ def main() -> int:
     if args.output:
         Path(args.output).parent.mkdir(parents=True, exist_ok=True)
         Path(args.output).write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
-
-    import os as _os
-    _os._exit(0)
 
 
 if __name__ == "__main__":
