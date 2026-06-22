@@ -60,7 +60,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-model-len", type=int, default=2048)
     p.add_argument("--max-tokens", type=int, default=32)
     p.add_argument("--temperature", type=float, default=0.0)
-    p.add_argument("--gpu-memory-utilization", type=float, default=0.40)
+    p.add_argument("--gpu-memory-utilization", type=float, default=0.60)
     p.add_argument("--enforce-eager", action="store_true", default=True)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=18001)
@@ -308,8 +308,7 @@ async def _run_prefix_benchmark(
 
     # Build verbatim shared text prefixes from CORPUS
     cid = 0 if sim_trace in ("multi_turn_dialogue", "agent_tool_call") else 2
-    shared_words = CORPUS.get(cid, CORPUS[0]).split() * 3  # repeat for longer prefix
-    shared_text = " ".join(shared_words[:400])  # ~400 words ≈ 500+ tokens
+    shared_text = CORPUS.get(cid, CORPUS[0])  # verbatim CORPUS text
 
     prompts: list[str] = []
     for ev in events:
@@ -327,11 +326,6 @@ async def _run_prefix_benchmark(
         for i, prompt in enumerate(prompts[1:], 1):
             await asyncio.sleep(0.5)
             result = await send_completion_request(session, base_url, prompt, args.max_tokens, args.temperature)
-            result["idx"] = i; results.append(result)
-            result = await send_completion_request(
-                session, base_url, prompt,
-                args.max_tokens, args.temperature,
-            )
             result["idx"] = i; results.append(result)
 
     # Aggregate metrics (same structure as text mode)
