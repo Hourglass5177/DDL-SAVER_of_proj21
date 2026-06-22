@@ -93,7 +93,6 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
         "--max-model-len", str(args.max_model_len),
         "--gpu-memory-utilization", str(args.gpu_memory_utilization),
         "--enforce-eager",
-        "--enable-prefix-caching",
     ]
 
     # Baseline mode: no Proj21Connector, pure vLLM or LMCache
@@ -142,7 +141,7 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
             "proj21.save_policy": "always-save",
             "lmcache.local_cpu": True,
             "lmcache.max_local_cpu_size": 2.0,
-            "lmcache.chunk_size": 256,
+            "lmcache.chunk_size": 64,
             "lmcache.save_decode_cache": False,
         },
     }
@@ -286,53 +285,46 @@ async def send_completion_request(
 async def _run_prefix_benchmark(
     args: argparse.Namespace, base_url: str,
 ) -> dict[str, Any]:
-    """Prefix mode: use PromptBuilder to create cache-sharing token ID prompts."""
-    from transformers import AutoTokenizer
-    from src.traces.prompt_builder import PromptBuilder
+    """Prefix mode: verbatim shared text → vLLM tokenizer produces identical token IDs → cache hit."""
+    from src.traces.corpus import CORPUS
+    from src.simulator.workload.traces import generate_trace as sim_generate_trace
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        args.model, trust_remote_code=True
-    )
-    builder = PromptBuilder(tokenizer, chunk_size=16)
-
-    # Map benchmark scenario names to simulator trace names
     TRACE_MAP = {
         "chat": "multi_turn_dialogue", "rag": "rag_long_doc",
         "agent": "agent_tool_call", "zipf": "zipf_stress",
         "burst": "burst_and_idle", "beam_search": "beam_search",
     }
     sim_trace = TRACE_MAP.get(args.scenario, args.scenario)
-
-    from src.simulator.workload.traces import generate_trace as sim_generate_trace
-
-    # Use smaller trace params for 0.6B model's 2048-token context window
     trace_params = {"block_size": 16}
     if sim_trace == "rag_long_doc":
-        trace_params["doc_tokens"] = 512; trace_params["num_queries"] = 4
+        trace_params["doc_tokens"] = 256; trace_params["num_queries"] = 4
     elif sim_trace == "multi_turn_dialogue":
         trace_params["num_sessions"] = 1; trace_params["turns"] = 3
         trace_params["system_prompt_tokens"] = 128
         trace_params["query_tokens"] = 32; trace_params["response_tokens"] = 48
-    elif sim_trace == "agent_tool_call":
-        trace_params["num_sessions"] = 1; trace_params["turns"] = 2
-        trace_params["system_prompt_tokens"] = 128
-        trace_params["tool_desc_tokens"] = 256
 
     events = sim_generate_trace(sim_trace, **trace_params)
-    prompts = builder.from_trace_events(events)
+
+    # Build verbatim shared text prefixes from CORPUS
+    cid = 0 if sim_trace in ("multi_turn_dialogue", "agent_tool_call") else 2
+    shared_words = CORPUS.get(cid, CORPUS[0]).split() * 3  # repeat for longer prefix
+    shared_text = " ".join(shared_words[:400])  # ~400 words ≈ 500+ tokens
+
+    prompts: list[str] = []
+    for ev in events:
+        suffix = f"\n\n[Req {ev.request_id[-6:]}] Continue. Output ~{args.max_tokens} tokens."
+        prompts.append(shared_text + suffix)
     n_prompts = len(prompts)
 
     results = []
     async with aiohttp.ClientSession() as session:
-        for i, prompt_ids in enumerate(prompts):
-            if i > 0:
-                await asyncio.sleep(0.05)
-            result = await send_completion_request(
-                session, base_url, prompt_ids,
+        for i, prompt in enumerate(prompts):
+            if i > 0: await asyncio.sleep(2.0)  # wait for LMCache async store
+            result = await send_chat_request(
+                session, base_url, prompt,
                 args.max_tokens, args.temperature,
             )
-            result["idx"] = i
-            results.append(result)
+            result["idx"] = i; results.append(result)
 
     # Aggregate metrics (same structure as text mode)
     successes = [r for r in results if r.get("success")]
