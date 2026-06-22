@@ -1552,7 +1552,7 @@ class HybridLoadingPolicy(Proj21LoadingPolicy):
                  threshold: float = 0.5):
         if weights is None:
             weights = dict(
-                hit_ratio=0.35, cost_ratio=0.25, sharing=0.15,
+                hit_ratio=0.30, cost_ratio=0.30, sharing=0.15,
                 phase=0.15, pressure=0.10,
             )
         total = sum(weights.values())
