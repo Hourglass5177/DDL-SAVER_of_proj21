@@ -222,12 +222,32 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
     # ═══════════════════════════════════════════════════════════════════
 
     def on_new_request(self, request: "Request") -> None:
-        """Track new requests for phase-aware metadata."""
+        """Track new requests and inject metadata tags for eviction policies."""
         super().on_new_request(request)
         req_id = getattr(request, 'request_id', None)
         if req_id is not None:
             self._active_request_ids.add(req_id)
             MetadataRegistry.get().set_request_phase(req_id, "prefill")
+
+        # ── Inject metadata tags into LMCache pipeline ──
+        # These tags flow through: sampling_params.extra_args
+        # → extract_request_configs → RequestTracker.request_configs
+        # → ReqMeta → CacheEngineKey.tags → policy._parse_tag()
+        try:
+            sp = getattr(request, 'sampling_params', None)
+            if sp is not None and hasattr(sp, 'extra_args') and sp.extra_args is not None:
+                kvt = sp.extra_args.setdefault("kv_transfer_params", {})
+                # ref_count: shared prefix blocks have higher counts
+                # (LMCache increments this internally, but we seed it here)
+                kvt.setdefault("lmcache.tag.ref_count", "0")
+                kvt.setdefault("lmcache.tag.request_phase", "prefill")
+                # token_start: will be updated during decode
+                prompt_len = getattr(request, 'prompt_len', 0)
+                kvt.setdefault("lmcache.tag.token_start", "0")
+                # token_count: LMCache chunk_size (from config, default 64)
+                kvt.setdefault("lmcache.tag.token_count", "64")
+        except Exception:
+            pass  # best-effort: don't crash if sampling_params isn't accessible
 
     def request_finished(self, request: "Request", block_ids: list[int]) -> tuple[bool, Any]:
         """Mark request as finished for eviction policy metadata."""
