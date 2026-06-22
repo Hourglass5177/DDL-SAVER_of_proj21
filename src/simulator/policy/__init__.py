@@ -7,6 +7,7 @@ from src.simulator.policy.base import (
     MigrationPolicy,
     PrefetchPolicy,
     LoadingPolicy,
+    CompressionPolicy,
 )
 from src.simulator.policy.eviction import (
     LRUEviction,
@@ -76,6 +77,16 @@ from src.simulator.policy.loading import (
     HybridLoading,
     AdaptiveLoadOrRecompute,
 )
+from src.simulator.policy.compression import (
+    NoCompression,
+    UniformCompression,
+    LRUGradedCompression,
+    HeatThresholdFixed,
+    HeatThresholdDynamic,
+    TierBoundCompression,
+    get_compression_policy,
+    COMPRESSION_POLICIES,
+)
 
 __all__ = [
     # interfaces
@@ -84,6 +95,7 @@ __all__ = [
     "MigrationPolicy",
     "PrefetchPolicy",
     "LoadingPolicy",
+    "CompressionPolicy",
     # eviction
     "LRUEviction",
     "LFUEviction",
@@ -147,4 +159,13 @@ __all__ = [
     "CostBenefitLoading",
     "HybridLoading",
     "AdaptiveLoadOrRecompute",
+    # compression
+    "NoCompression",
+    "UniformCompression",
+    "LRUGradedCompression",
+    "HeatThresholdFixed",
+    "HeatThresholdDynamic",
+    "TierBoundCompression",
+    "get_compression_policy",
+    "COMPRESSION_POLICIES",
 ]

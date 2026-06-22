@@ -117,6 +117,15 @@ from src.simulator.policy.loading import (
     HybridLoading,
     AdaptiveLoadOrRecompute,
 )
+from src.simulator.policy.compression import (
+    NoCompression,
+    UniformCompression,
+    LRUGradedCompression,
+    HeatThresholdFixed,
+    HeatThresholdDynamic,
+    TierBoundCompression,
+    COMPRESSION_POLICIES,
+)
 
 # ---- policy registry ----
 
@@ -255,6 +264,17 @@ Examples:
                         help="CPU access latency in us (default: 20.0)")
     parser.add_argument("--nvme-latency", type=float, default=200.0,
                         help="NVMe access latency in us (default: 200.0)")
+    # Byte-capacity mode: when set, capacity is measured in bytes not blocks
+    parser.add_argument("--byte-capacity", action="store_true",
+                        help="Use byte-based capacity instead of block-count. "
+                             "When enabled, compressed blocks occupy fewer bytes, "
+                             "allowing more blocks to fit.")
+    parser.add_argument("--gpu-bytes", type=int, default=None,
+                        help="GPU tier capacity in bytes (requires --byte-capacity)")
+    parser.add_argument("--cpu-bytes", type=int, default=None,
+                        help="CPU tier capacity in bytes (requires --byte-capacity)")
+    parser.add_argument("--nvme-bytes", type=int, default=None,
+                        help="NVMe tier capacity in bytes (requires --byte-capacity)")
 
     # Policies
     parser.add_argument("--eviction", type=str, default="lru",
@@ -273,6 +293,9 @@ Examples:
                         choices=list(LOADING_POLICIES),
                         help="Loading policy: fixed-chunk, adaptive-chunk, load-or-recompute "
                              "(default: none → always load, i.e. FixedChunkLoading behavior)")
+    parser.add_argument("--compression", type=str, default="none",
+                        choices=list(COMPRESSION_POLICIES),
+                        help="Compression policy (default: none → no compression)")
 
     # Workload — standard
     parser.add_argument("--num-requests", type=int, default=argparse.SUPPRESS,
@@ -394,31 +417,68 @@ Examples:
 
 # ── helpers ──────────────────────────────────────
 
-def build_hierarchy(args: argparse.Namespace) -> MemoryHierarchy:
-    """Build the memory hierarchy from CLI arguments."""
-    return MemoryHierarchy(tiers=[
-        MemoryTier(
-            name="gpu",
-            capacity_blocks=args.gpu_blocks,
-            latency_us=args.gpu_latency,
-            read_bw_gbps=1500.0,
-            write_bw_gbps=1500.0,
-        ),
-        MemoryTier(
-            name="cpu",
-            capacity_blocks=args.cpu_blocks,
-            latency_us=args.cpu_latency,
-            read_bw_gbps=16.0,
-            write_bw_gbps=16.0,
-        ),
-        MemoryTier(
-            name="nvme",
-            capacity_blocks=args.nvme_blocks,
-            latency_us=args.nvme_latency,
-            read_bw_gbps=4.0,
-            write_bw_gbps=3.0,
-        ),
-    ])
+def build_hierarchy(args: argparse.Namespace, model_cfg=None) -> MemoryHierarchy:
+    """Build the memory hierarchy from CLI arguments.
+
+    When --byte-capacity is set, each tier's capacity is measured in bytes
+    rather than blocks.  Byte capacities are auto-computed from block counts
+    × model bytes_per_block unless explicitly overridden.
+    """
+    if args.byte_capacity and model_cfg is not None:
+        bytes_per_block = model_cfg.bytes_per_block
+        gpu_bytes = args.gpu_bytes or (args.gpu_blocks * bytes_per_block)
+        cpu_bytes = args.cpu_bytes or (args.cpu_blocks * bytes_per_block)
+        nvme_bytes = args.nvme_bytes or (args.nvme_blocks * bytes_per_block)
+        return MemoryHierarchy(tiers=[
+            MemoryTier(
+                name="gpu",
+                capacity_blocks=args.gpu_blocks,
+                capacity_bytes=gpu_bytes,
+                latency_us=args.gpu_latency,
+                read_bw_gbps=1500.0,
+                write_bw_gbps=1500.0,
+            ),
+            MemoryTier(
+                name="cpu",
+                capacity_blocks=args.cpu_blocks,
+                capacity_bytes=cpu_bytes,
+                latency_us=args.cpu_latency,
+                read_bw_gbps=16.0,
+                write_bw_gbps=16.0,
+            ),
+            MemoryTier(
+                name="nvme",
+                capacity_blocks=args.nvme_blocks,
+                capacity_bytes=nvme_bytes,
+                latency_us=args.nvme_latency,
+                read_bw_gbps=4.0,
+                write_bw_gbps=3.0,
+            ),
+        ])
+    else:
+        return MemoryHierarchy(tiers=[
+            MemoryTier(
+                name="gpu",
+                capacity_blocks=args.gpu_blocks,
+                latency_us=args.gpu_latency,
+                read_bw_gbps=1500.0,
+                write_bw_gbps=1500.0,
+            ),
+            MemoryTier(
+                name="cpu",
+                capacity_blocks=args.cpu_blocks,
+                latency_us=args.cpu_latency,
+                read_bw_gbps=16.0,
+                write_bw_gbps=16.0,
+            ),
+            MemoryTier(
+                name="nvme",
+                capacity_blocks=args.nvme_blocks,
+                latency_us=args.nvme_latency,
+                read_bw_gbps=4.0,
+                write_bw_gbps=3.0,
+            ),
+        ])
 
 
 def _collect_trace_params(args: argparse.Namespace) -> Dict[str, Any]:
@@ -539,7 +599,7 @@ def main(argv: Optional[list] = None) -> int:
     # ── Build components ──
     model_cfg = get_model_config(args.model)
     model_cfg.block_size = args.block_size
-    hierarchy = build_hierarchy(args)
+    hierarchy = build_hierarchy(args, model_cfg)
 
     placement = PLACEMENT_POLICIES[args.placement]()
     eviction = EVICTION_POLICIES[args.eviction]()
@@ -548,6 +608,16 @@ def main(argv: Optional[list] = None) -> int:
     loading = None
     if args.loading is not None:
         loading = LOADING_POLICIES[args.loading]()
+
+    # Build compression policy
+    compression = None
+    if args.compression != "none":
+        factory = COMPRESSION_POLICIES.get(args.compression)
+        if factory is not None:
+            if callable(factory) and not isinstance(factory, type):
+                compression = factory()
+            else:
+                compression = factory()
 
     # ── Generate workload ──
     requests = None
@@ -606,6 +676,7 @@ def main(argv: Optional[list] = None) -> int:
         migration=migration,
         prefetch=prefetch,
         loading=loading,
+        compression=compression,
         block_size=args.block_size,
         chunk_size=args.chunk_size,
         seed=args.seed,
