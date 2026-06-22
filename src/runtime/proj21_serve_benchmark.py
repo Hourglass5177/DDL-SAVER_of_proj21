@@ -92,6 +92,7 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
         "--max-model-len", str(args.max_model_len),
         "--gpu-memory-utilization", str(args.gpu_memory_utilization),
         "--enforce-eager",
+        "--enable-prefix-caching",
     ]
 
     # Baseline mode: no Proj21Connector, pure vLLM or LMCache
@@ -293,8 +294,30 @@ async def _run_prefix_benchmark(
     )
     builder = PromptBuilder(tokenizer, chunk_size=16)
 
-    # Generate trace events and convert to token ID prompts
-    events = generate_trace(args.scenario, format="events")
+    # Map benchmark scenario names to simulator trace names
+    TRACE_MAP = {
+        "chat": "multi_turn_dialogue", "rag": "rag_long_doc",
+        "agent": "agent_tool_call", "zipf": "zipf_stress",
+        "burst": "burst_and_idle", "beam_search": "beam_search",
+    }
+    sim_trace = TRACE_MAP.get(args.scenario, args.scenario)
+
+    from src.simulator.workload.traces import generate_trace as sim_generate_trace
+
+    # Use smaller trace params for 0.6B model's 2048-token context window
+    trace_params = {"block_size": 16}
+    if sim_trace == "rag_long_doc":
+        trace_params["doc_tokens"] = 512; trace_params["num_queries"] = 4
+    elif sim_trace == "multi_turn_dialogue":
+        trace_params["num_sessions"] = 1; trace_params["turns"] = 3
+        trace_params["system_prompt_tokens"] = 128
+        trace_params["query_tokens"] = 32; trace_params["response_tokens"] = 48
+    elif sim_trace == "agent_tool_call":
+        trace_params["num_sessions"] = 1; trace_params["turns"] = 2
+        trace_params["system_prompt_tokens"] = 128
+        trace_params["tool_desc_tokens"] = 256
+
+    events = sim_generate_trace(sim_trace, **trace_params)
     prompts = builder.from_trace_events(events)
     n_prompts = len(prompts)
 
