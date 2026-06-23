@@ -86,6 +86,7 @@ from src.runtime.proj21_policy import (
     MetadataRegistry,
     register_proj21_policies,
     set_proj21_config,
+    _ensure_saver_imports,
 )
 
 if TYPE_CHECKING:
@@ -245,9 +246,15 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
             extra.setdefault("lmcache.save_decode_cache", False)
         # else "always-save": no override (delegate to LMCache defaults)
 
-        load_cls = LOAD_POLICIES.get(self._proj21_load_policy_name, AlwaysLoadPolicy)
+        # Ensure SAVER lazy imports are resolved before instantiation
+        _ensure_saver_imports()
+        load_cls = LOAD_POLICIES.get(self._proj21_load_policy_name)
+        if load_cls is None:
+            load_cls = AlwaysLoadPolicy
         self._proj21_loading: Proj21LoadingPolicy = load_cls()
-        prefetch_cls = PREFETCH_POLICIES.get(self._proj21_prefetch_name, NoPrefetchPolicy)
+        prefetch_cls = PREFETCH_POLICIES.get(self._proj21_prefetch_name)
+        if prefetch_cls is None:
+            prefetch_cls = NoPrefetchPolicy
         self._proj21_prefetch: Proj21PrefetchPolicy = prefetch_cls()
 
         # ── SAVER coordinator instantiation ────────────────────────────

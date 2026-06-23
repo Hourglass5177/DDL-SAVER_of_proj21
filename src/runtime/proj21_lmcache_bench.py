@@ -37,17 +37,17 @@ ALL_STRATEGIES = [
     "proj21-prefix-chain", "proj21-sieve", "proj21-cost-aware",
     "proj21-hyperbolic", "proj21-hybrid", "proj21-adaptive-hybrid",
     "proj21-completion-aware", "proj21-freq-guard", "proj21-lru-2",
-    "proj21-gdsf",
+    "proj21-gdsf", "proj21-saver",
 ]
 
 ALL_LOAD_POLICIES = [
     "always-load", "threshold-load", "completion-aware-load",
     "cost-aware-load", "adaptive-load", "eviction-aware-load",
-    "hybrid-load",
+    "hybrid-load", "saver-load",
 ]
 
 ALL_PREFETCH_POLICIES = [
-    "no-prefetch", "sequential", "priority-aware", "adaptive",
+    "no-prefetch", "sequential", "priority-aware", "adaptive", "saver",
 ]
 
 # ── Prompt generators (CORPUS-based, with synthetic fallback) ──────────
@@ -606,21 +606,24 @@ def parse_args():
 
 def main():
     args = parse_args()
-    # ── GPU auto-cleanup ─────────────────────────────────────────
-    try:
-        from src.runtime.gpu_cleanup import cleanup_gpu
-        cleanup_gpu(wait=2.0)
-    except Exception:
-        pass
-    cmd = build_server_cmd(args)
+    # Auto-detect WSL2 and always set env vars for it
+    if not getattr(args, 'wsl', False):
+        try:
+            import platform
+            if 'microsoft' in platform.uname().release.lower():
+                args.wsl = True
+        except Exception:
+            pass
     env = os.environ.copy()
     env["PYTHONPATH"] = str(_REPO_ROOT)
-    if args.wsl:
-        env.setdefault("VLLM_HOST_IP", "127.0.0.1")
-        env.setdefault("GLOO_SOCKET_IFNAME", "lo")
-        env.setdefault("NCCL_SOCKET_IFNAME", "lo")
-        env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    # Always set WSL2 env vars — they don't hurt on native Linux
+    env.setdefault("VLLM_HOST_IP", "127.0.0.1")
+    env.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    env.setdefault("NCCL_SOCKET_IFNAME", "lo")
+    env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    cmd = build_server_cmd(args)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+                           cwd=str(_REPO_ROOT))
     t0 = time.perf_counter()
     while time.perf_counter()-t0 < 180:
         line = proc.stdout.readline()
