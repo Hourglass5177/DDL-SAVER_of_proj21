@@ -54,7 +54,17 @@ class SAVEREvictionPolicy(BaseCachePolicy):
     def __init__(self, coordinator: SAVERCoordinator | None = None,
                  sample_size: int = 64, cold_start_steps: int = 50,
                  update_interval: int = 5, exploration_rate: float = 0.05):
+        # Read coordinator from global config (LMCache constructs with no args)
+        if coordinator is None:
+            try:
+                from src.runtime.proj21_policy import _get_proj21_config
+                coordinator = _get_proj21_config("_coordinator", None)
+            except ImportError:
+                pass
         self.coordinator = coordinator
+        # Self-register so coordinator.sync_signals() reaches us
+        if self.coordinator is not None:
+            self.coordinator.register_eviction(self)
         self.sample_size = sample_size
         self.cold_start_steps = cold_start_steps
         self.update_interval = update_interval
@@ -72,6 +82,7 @@ class SAVEREvictionPolicy(BaseCachePolicy):
         self._last_access: dict[Any, float] = {}
         self._max_ts: float = 1.0
         self._max_tc: float = 16.0
+        self._step_counter: int = 0  # monotonic step counter for recency
 
         # Learning state
         self._total_evictions = 0
@@ -99,20 +110,27 @@ class SAVEREvictionPolicy(BaseCachePolicy):
     def update_on_hit(self, key, cache_dict):
         cache_dict.move_to_end(key)
         h = _kh(key)
+        self._step_counter += 1
         self._access_count[h] = self._access_count.get(h, 0) + 1
+        self._last_access[h] = self._step_counter
         # Ghost hit detection: was this key previously evicted?
         record = self._evicted_registry.pop(h, None)
-        if record and self.coordinator:
+        if record:
             layer = record.get("layer", 0)
+            # Per-dimension ghost tracking (always run, internal bookkeeping)
             lp = self.layer_policies.get(layer)
             if lp:
                 for dim_idx in range(len(_ADAPTIVE_DIMS)):
                     lp.ghosts[_ADAPTIVE_DIMS[dim_idx]].add(h)
-            self.coordinator.record_eviction_regret(1.0, layer)
+            # Coordinator regret recording (requires coordinator)
+            if self.coordinator:
+                self.coordinator.record_eviction_regret(1.0, layer)
 
     def update_on_put(self, key):
         h = _kh(key)
+        self._step_counter += 1
         self._access_count.setdefault(h, 0)
+        self._last_access.setdefault(h, self._step_counter)
 
     def update_on_force_evict(self, key):
         h = _kh(key)
@@ -155,9 +173,17 @@ class SAVEREvictionPolicy(BaseCachePolicy):
 
         candidates.sort(key=lambda x: x[0], reverse=True)
 
-        # Record eviction
+        # RLT-inspired exploration: randomly pick a block occasionally
+        if self.exploration_rate > 0 and len(cache_dict) > 1:
+            import random as _random
+            if _random.random() < self.exploration_rate:
+                result = [_random.choice(list(cache_dict.keys()))]
+                self._record_eviction(result[0])
+                return result
+
+        # Record eviction (internal bookkeeping always runs)
         result = [k for _, k in candidates[:num_candidates]]
-        if result and self.coordinator:
+        if result:
             self._record_eviction(result[0])
         return result
 
@@ -181,8 +207,10 @@ class SAVEREvictionPolicy(BaseCachePolicy):
         complete = 3.0 if is_finished > 0.5 else 0.0  # SAVER finished-boost
         # chain: use token_start as proxy — early blocks have more dependents
         chain = max(0.0, 1.0 - min(1.0, ts / 2048.0))
-        # recency: derived from access_count and position (accesses degrade over time)
-        recency = min(1.0, ac / max(1.0, self._total_evictions * 0.1 + 1))
+        # recency: age-based (matches simulator's age/step-based recency)
+        last_step = self._last_access.get(h, 0)
+        age = max(0, self._step_counter - last_step)
+        recency = min(1.0, age / max(1.0, self._step_counter * 0.3 + 1))
         frequency = 1.0 / (1.0 + ac)
         cost = 1.0 / (1.0 + tc * 0.1)
         phase = 0.0 if ts < 256 else min(1.0, (ts - 256) / 768.0)
@@ -207,6 +235,7 @@ class SAVEREvictionPolicy(BaseCachePolicy):
         return total
 
     def _record_eviction(self, key) -> None:
+        self._step_counter += 1
         ts_str = _parse_tag(key, "token_start")
         ts = int(ts_str) if ts_str else 0
         group = 0 if ts < 256 else (1 if ts < 1024 else 2)

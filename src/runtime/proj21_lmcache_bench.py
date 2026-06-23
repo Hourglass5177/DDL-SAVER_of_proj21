@@ -512,23 +512,41 @@ async def run_benchmark(args: argparse.Namespace):
     total_e2el = sum(e2els)
     total_tokens_all = total_prompt + total_output
 
+    # ── Cold vs warm request analysis ──────────────────────────────
+    # Cold: cached_tokens=0 (first request in a prefix group)
+    # Warm: cached_tokens>0 (subsequent requests reusing prefix)
+    cold_requests = [r for r in successes if r.get("cached_tokens", 0) == 0]
+    warm_requests = [r for r in successes if r.get("cached_tokens", 0) > 0]
+    cold_ttft = (sum(r["ttft_ms"] for r in cold_requests) /
+                 max(len(cold_requests), 1))
+    warm_ttft_mean = (sum(r["ttft_ms"] for r in warm_requests) /
+                      max(len(warm_requests), 1))
+    warm_ttft_ratio = round(warm_ttft_mean / max(cold_ttft, 0.001), 3)
+    # Cache reload penalty: extra TTFT from CPU reloads vs best-case warm hit
+    min_warm_ttft = min((r["ttft_ms"] for r in warm_requests), default=0)
+    reload_penalty_ms = round(warm_ttft_mean - min_warm_ttft, 1)
+    # Per-request hit ratio: fraction of requests with any cache hit
+    per_request_hit_ratio = round(len(warm_requests) / max(len(successes), 1), 3)
+
     resource = monitor.summary()
 
-    # Context extension factor: total tokens processed with tiering /
-    # max tokens that GPU-only would support.
-    # Auto-detect model size from model name for accurate estimate.
+    # ── Context extension factor (fixed formula) ────────────────────
+    # GPU-only: max tokens that fit in GPU KV cache without offloading.
+    # With LMCache: total tokens processed across all tiers.
+    # Extension = how many × beyond GPU-only capacity the system handles.
     GPU_MiB = 8188
     if "0.6B" in args.model:
-        model_mib = 1229  # Qwen3-0.6B weights ~1.2GB
-        bytes_per_tok = 114688  # same KV arch as 1.7B
+        model_mib = 1229; bytes_per_tok = 114688
     else:
-        model_mib = 3482  # Qwen3-1.7B weights ~3.4GB
-        bytes_per_tok = 114688
+        model_mib = 3482; bytes_per_tok = 114688
     gpu_cache_bytes = args.gpu_memory_utilization * GPU_MiB * 1024 * 1024
     model_bytes = model_mib * 1024 * 1024
     kv_cache_bytes = max(0, gpu_cache_bytes - model_bytes)
     max_gpu_tokens = int(kv_cache_bytes / bytes_per_tok) if kv_cache_bytes > 0 else 8192
     context_extension = round(total_tokens_all / max(max_gpu_tokens, 1), 2)
+    # Per-request peak: can a single long request exceed GPU capacity?
+    max_single_prompt = max((r.get("prompt_tokens", 0) for r in successes), default=0)
+    peak_extension = round(max_single_prompt / max(max_gpu_tokens, 1), 2)
 
     return {
         "workload": args.workload, "policy": args.policy,
@@ -536,14 +554,23 @@ async def run_benchmark(args: argparse.Namespace):
         "num_prompts": len(prompts), "num_success": len(successes),
         "num_errors": len(errors),
         "error_samples": error_samples,
+        # ── Core latency ──
         "ttft_mean_ms": round(sum(ttfts)/len(ttfts),1) if ttfts else 0,
         "e2el_mean_ms": round(sum(e2els)/len(e2els),1) if e2els else 0,
         "total_tokens_per_sec": round(total_output/max(total_e2el/1000,0.001),1),
+        # ── Cache effectiveness (new fine-grained metrics) ──
+        "cold_ttft_ms": round(cold_ttft, 1),
+        "warm_ttft_ms": round(warm_ttft_mean, 1),
+        "warm_ttft_ratio": warm_ttft_ratio,
+        "reload_penalty_ms": reload_penalty_ms,
+        "per_request_hit_ratio": per_request_hit_ratio,
+        # ── Legacy metrics (kept for backward comparison) ──
         "cache_hit_rate": round(total_cached/max(total_prompt,1),4),
         "avg_cached_tokens": round(total_cached/max(len(successes),1),1),
-        # Competition metrics
+        # ── Competition metrics ──
         "avg_access_latency_ms": round(total_e2el/max(total_tokens_all,1),1),
         "context_extension_factor": context_extension,
+        "peak_extension_factor": peak_extension,
         "max_gpu_tokens_est": max_gpu_tokens,
         # Resource overhead
         "cpu_pct_mean": resource["cpu_pct_mean"],
