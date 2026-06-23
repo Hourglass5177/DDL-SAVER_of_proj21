@@ -442,11 +442,11 @@ vLLM PagedAttention/APC真实基线
 - 模拟器不再为共享prefix请求创建完全无关的私有block。
 - 能把每个模拟决策对应到具体Connector调用点。
 
-### 阶段3：策略试验台与双主线筛选
+### 阶段3：策略试验台与双主线筛选 ✅ 已完成
 
 目标：先完成LMCache内部接口接入（让自定义Connector真正控制LMCache行为），再在模拟器和真实系统中筛选驱逐和加载候选策略。
 
-**当前进度：Phase 1（LMCache接口接入）进行中。**
+**状态：已完成（2026-06-23）。** 详细报告见 docs/progress/019-stage3-complete.md, docs/progress/020-tag-pipeline-fix.md, docs/progress/021-hybrid-tuning-loading.md。
 
 #### Phase 1（高致远）：LMCache决策点接入
 
@@ -487,9 +487,11 @@ LMCache有三层可介入的决策点：
 - 策略只依赖真实系统可获得的元数据，不使用”上帝视角”。
 - 真实系统中自定义Connector的TTFT/ITL不劣于LMCache默认。
 
-### 阶段4：加载、预取与真实Connector原型
+### 阶段4：加载、预取与真实Connector原型 ✅ 已完成
 
-目标：解决“何时加载、加载多少”，并把候选策略接入真实运行路径。
+**状态：已完成（2026-06-23）。** 真实系统加载策略7种（AlwaysLoad/ThresholdLoad/CompletionAwareLoad/CostAwareLoad/AdaptiveLoad/EvictionAwareLoading/HybridLoading），预取策略4种。Proj21Connector完整接入vLLM+LMCache管道。
+
+目标：解决”何时加载、加载多少”，并把候选策略接入真实运行路径。
 
 任务：
 
@@ -834,3 +836,33 @@ LMCache有三层可介入的决策点：
 7. 完成动态Connector最小smoke test后，再开始实现自研驱逐和加载策略。
 
 近期不要修改PagedAttention或CUDA attention kernel，也不要直接复制LMCache Connector代码作为本队实现。先通过官方`LMCacheConnectorV1`建立基线，再使用vLLM支持的out-of-tree动态Connector机制做最小自研原型。模拟器与真实系统并行推进，但真实接口和真实事件优先定义边界。
+
+---
+
+## 13. 当前开发状态（2026-06-23更新）
+
+### 阶段完成情况
+
+| 阶段 | 状态 | 完成日期 |
+|------|------|---------|
+| 阶段0：补基础 | ✅ | 2026-06-15 |
+| 阶段1：真实基线与版本冻结 | ✅ | 2026-06-19 |
+| 阶段2：Connector接口与trace对齐 | ✅ | 2026-06-20 |
+| 阶段3：策略试验台与双主线筛选 | ✅ | 2026-06-22 |
+| 阶段4：加载、预取与真实Connector原型 | ✅ | 2026-06-23 |
+| 阶段5：稀疏化/压缩探索 | ⏳ 部分完成 | 2026-06-21（模拟器层面） |
+| 阶段6：组合实验与最终主线收敛 | 🔴 进行中 | 待外部基线+最终batch |
+
+### 当前关键指标
+
+- 模拟器：驱逐21种/加载12种/预取12种，324测试通过
+- 真实系统：驱逐17种/加载7种/预取4种，全部接入LMCache
+- Benchmark：180组数据（Batch1 72组+Batch2 108组），8项比赛指标
+- 比赛准备度：约57/100（审计评估），需提升至75+
+
+### 最紧急待办
+
+1. 跑外部基线（LMCache原生LRU vs proj21）— 代码已就绪
+2. 实验室16GB正式测试
+3. 系统开销分析文档
+4. 最终比赛材料（PPT+视频）
