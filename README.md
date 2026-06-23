@@ -1,4 +1,4 @@
-# DDL-SAVER：面向AI推理负载的异构存储管理系统优化
+# DDL-SAVER：面向AI推理负载的异构存储管理系统优化（proj21）
 
 > **D**ata-**D**riven **L**ayered **S**cenario-**A**daptive **V**ersatile **E**viction, **R**eloading and **R**eduction  
 > 数据驱动的异构层级化情境自适应KVCache驱逐、加载与压缩策略
@@ -24,7 +24,6 @@
 
 | 文档 | 说明 |
 |------|------|
-| [CLAUDE.md](CLAUDE.md) | 项目说明与工作原则 |
 | [docs/design.md](docs/design.md) | 架构设计 |
 | [docs/development-plan.md](docs/development-plan.md) | 开发总规划 |
 | [docs/handoff/current.md](docs/handoff/current.md) | 当前交接文档 |
