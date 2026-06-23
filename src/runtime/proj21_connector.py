@@ -651,7 +651,9 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
                             if chunk_size is not None:
                                 cs = getattr(chunk_size, 'chunk_size', 64)
                             tracker.request_configs["lmcache.tag.token_count"] = str(cs)
-                            # Mark as decode; propagate to registry too
+                            # Skip saving decode blocks — they are per-request,
+                            # rarely reused, and would waste CPU cache space
+                            tracker.request_configs["lmcache.skip_save"] = True
                             tracker.is_decode_phase = True
             except Exception:
                 logger.debug("Proj21Connector: decode tag update skipped",
