@@ -439,11 +439,14 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         super().bind_gpu_block_pool(gpu_block_pool)
 
     def request_finished(self, request: "Request", block_ids: list[int]) -> tuple[bool, Any]:
-        """Mark request finished — SAVER GPU eviction scoring + selective block holding.
+        """Mark request finished — SAVER GPU block protection via touch().
 
-        Key innovation: score GPU blocks and protect high-value prefix blocks
-        by returning True (delaying their free). Low-value decode blocks return
-        False (free immediately). Uses vLLM's official connector protocol.
+        Uses BlockPool.touch() to bump ref_cnt on high-value prefix blocks,
+        preventing them from being freed when the scheduler calls free_blocks().
+        Low-value decode blocks are released normally.
+
+        Held blocks are eventually released in build_connector_meta()
+        after a configurable hold timeout.
         """
         result = super().request_finished(request, block_ids)
         req_id = getattr(request, 'request_id', None)
@@ -452,35 +455,46 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
             self._finished_request_ids.add(req_id)
             MetadataRegistry.get().set_request_phase(req_id, "finished")
 
-        # GPU block scoring and selective holding
-        if (self._gpu_block_pool is not None and block_ids
-                and self._proj21_load_policy_name != "always-load"):
+        # GPU block scoring: protect high-value prefix blocks via touch()
+        if self._gpu_block_pool is not None and block_ids:
             try:
-                protected, evictable = self._classify_gpu_blocks(block_ids)
-                self._gpu_eviction_count += len(evictable)
+                protected_bids, evictable_bids = self._classify_gpu_blocks(block_ids)
+                if protected_bids:
+                    # touch() bumps ref_cnt → blocks survive free_blocks()
+                    for bid, _score in protected_bids:
+                        try:
+                            block = self._gpu_block_pool.blocks[bid]
+                            if block is not None:
+                                self._gpu_block_pool.touch([block])
+                        except Exception:
+                            pass
+                    self._held_gpu_blocks[str(req_id)] = protected_bids
+
+                # Track eviction pressure
+                self._gpu_eviction_count += len(evictable_bids)
                 self._gpu_eviction_pressure = (
                     0.9 * self._gpu_eviction_pressure
-                    + 0.1 * min(1.0, len(evictable) / max(1, len(block_ids)))
+                    + 0.1 * min(1.0, len(evictable_bids) / max(1, len(block_ids)))
                 )
-                if protected:
-                    self._held_gpu_blocks[str(req_id)] = protected
-                    # Return True: delay freeing protected blocks
-                    return (True, result[1])
             except Exception:
                 pass
 
         return result
 
-    def _classify_gpu_blocks(self, block_ids: list[int]) -> tuple[
-        list[tuple[int, float]], list[tuple[int, float]]
-    ]:
+    def _classify_gpu_blocks(self, block_ids: list[int]) -> tuple:
         """Score GPU blocks with SAVER heuristics. Returns (protected, evictable)."""
         scored = self._score_gpu_blocks(block_ids)
         if not scored:
             return [], []
-        median = sorted(s[1] for s in scored)[len(scored) // 2]
-        protected = [(bid, s) for bid, s in scored if s < median * 0.8]
-        evictable = [(bid, s) for bid, s in scored if s >= median * 0.8]
+        # Fixed threshold: score < 0.4 → protect; >= 0.4 → evict
+        protected = [(bid, s) for bid, s in scored if s < 0.4]
+        evictable = [(bid, s) for bid, s in scored if s >= 0.4]
+        # Limit held blocks to avoid GPU exhaustion
+        max_held = min(64, max(8, len(self._held_gpu_blocks) * 8))
+        if len(self._held_gpu_blocks) > max_held:
+            # Release oldest held blocks
+            oldest = next(iter(self._held_gpu_blocks))
+            self._release_one_request(oldest)
         return protected, evictable
 
     def _score_gpu_blocks(self, block_ids: list[int]) -> list[tuple[int, float]]:
@@ -507,23 +521,28 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
             has_hash = (getattr(block, '_block_hash', None) is not None
                        ) if block else False
 
-            # Position-based scoring (simplified SAVER 8-dim adaptation):
-            # shared = 1/(1+ref_cnt) — high ref_cnt blocks are shared prefix
-            # complete = 0.0 (request just finished, not useful for SAVER boost)
-            # chain = 1 - position_ratio — early blocks more likely prefix chains
-            # recency = position_ratio — later blocks more recently accessed
-            # phase = 0.0 if early else position_ratio — early=prefix(low), late=decode(high)
+            # Position-based scoring (SAVER 8-dim adaptation for GPU blocks).
+            # Higher score = more evictable. Low score = protect.
+            # pos_ratio: 0=first block(prefix), 1=last block(decode)
             pos_ratio = i / max(1, n - 1)
 
+            # shared: high ref_cnt → low score → protect shared prefix ✓
             shared = 1.0 / (1.0 + ref_cnt)
-            chain = 1.0 - pos_ratio
-            recency = pos_ratio
-            frequency = 1.0 / (1.0 + max(0, ref_cnt - 1)) if has_hash else 1.0
-            cost = 1.0 / (1.0 + 16 * 0.1)  # default token_count=16
+            # chain: early prefix blocks → low chain → protected ✓
+            chain = pos_ratio  # early=0(low,protect), late=1(high,evict)
+            # recency: position-heuristic — early blocks "touched recently"
+            # via prefix reuse → low recency score → protected ✓
+            recency = pos_ratio  # early=0(protect), late=1(evict)
+            # phase: prefix (= early, pos < 0.3) → low score → protected ✓
             phase = 0.0 if pos_ratio < 0.3 else min(1.0, pos_ratio)
-            size = 16.0 / 64.0
+            # frequency: cached blocks have hash → lower score → protected ✓
+            frequency = 0.5 if has_hash else 0.8
+            # cost/size: uniform for GPU blocks (16 tokens per block)
+            cost = 0.2
+            size = 0.25
 
-            # Weights: emphasize shared (0.3), phase (0.25), chain (0.2)
+            # Weighted sum: shared(0.30) + phase(0.25) + chain(0.20)
+            # Lower score = better retention candidate (prefix blocks)
             score = (
                 0.30 * shared + 0.25 * phase + 0.20 * chain
                 + 0.10 * recency + 0.05 * frequency
@@ -533,40 +552,41 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
 
         return scored
 
-    def _release_held_blocks(self) -> None:
-        """Release held GPU blocks to free_block_queue with SAVER priority order.
+    def _release_one_request(self, req_id: str) -> None:
+        """Decrement manually bumped ref_cnts and return blocks to free queue.
 
-        Protected (low-score) blocks → append to tail (last reused).
-        Evictable (high-score) blocks → prepend to head (first reused).
+        Reverse of touch() in request_finished: decrement ref_cnt by 1 for
+        each held block. Protected blocks go to tail (last reused).
         """
-        if self._gpu_block_pool is None:
+        held = self._held_gpu_blocks.pop(req_id, [])
+        if not held or self._gpu_block_pool is None:
             return
         pool = self._gpu_block_pool
-        for req_id in list(self._held_gpu_blocks.keys()):
-            held = self._held_gpu_blocks.pop(req_id, [])
-            protected = [(bid, s) for bid, s in held if s < 0.5]
-            evictable = [(bid, s) for bid, s in held if s >= 0.5]
+
+        protected: list = []
+        evictable: list = []
+        for bid, score in held:
             try:
-                if evictable:
-                    evict_ids = [bid for bid, _ in evictable]
-                    for bid in evict_ids:
-                        block = pool.blocks[bid] if bid < len(pool.blocks) else None
-                        if block is not None:
-                            block.ref_cnt = max(0, block.ref_cnt - 1)
-                    pool.free_block_queue.prepend_n(
-                        [b for b in [pool.blocks[bid] if bid < len(pool.blocks) else None
-                                     for bid in evict_ids] if b is not None])
-                if protected:
-                    prot_ids = [bid for bid, _ in protected]
-                    for bid in prot_ids:
-                        block = pool.blocks[bid] if bid < len(pool.blocks) else None
-                        if block is not None:
-                            block.ref_cnt = max(0, block.ref_cnt - 1)
-                    pool.free_block_queue.append_n(
-                        [b for b in [pool.blocks[bid] if bid < len(pool.blocks) else None
-                                     for bid in prot_ids] if b is not None])
-            except Exception:
-                pass
+                block = pool.blocks[bid] if bid < len(pool.blocks) else None
+            except (IndexError, AttributeError):
+                continue
+            if block is None or block.ref_cnt <= 0:
+                continue
+            # Undo the touch() — release our hold
+            block.ref_cnt = max(0, block.ref_cnt - 1)
+            if block.ref_cnt == 0 and not getattr(block, 'is_null', False):
+                if score < 0.4:
+                    protected.append(block)
+                else:
+                    evictable.append(block)
+
+        try:
+            if evictable:
+                pool.free_block_queue.prepend_n(evictable)
+            if protected:
+                pool.free_block_queue.append_n(protected)
+        except Exception:
+            pass
 
     def get_num_new_matched_tokens(
         self,
@@ -758,6 +778,17 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
                 "Proj21Connector: metadata registry population failed",
                 exc_info=True,
             )
+
+        # ── Periodic GPU block release ─────────────────────────────
+        # Release held blocks older than 16 scheduler steps to prevent
+        # GPU memory exhaustion. Each touch() increment is undone here.
+        self._gpu_held_steps = getattr(self, '_gpu_held_steps', 0) + 1
+        if (self._gpu_held_steps % 16 == 0
+                and self._gpu_block_pool is not None
+                and self._held_gpu_blocks):
+            # Release oldest batch (FIFO)
+            oldest = next(iter(self._held_gpu_blocks))
+            self._release_one_request(oldest)
 
         # ── SAVER coordinator lifecycle ────────────────────────────
         if self._saver_coordinator is not None:
