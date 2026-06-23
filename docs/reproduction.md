@@ -69,7 +69,7 @@ conda activate proj21-vllm
   --disable-async-scheduling
 ```
 
-脚本会默认设置`VLLM_HOST_IP=127.0.0.1`、`GLOO_SOCKET_IFNAME=lo`和`NCCL_SOCKET_IFNAME=lo`，避免vLLM在WSL2中选到代理/TUN网卡地址。WSL2下vLLM0.23.0会误判UVA不可用，脚本在当前Python进程内启用workaround；正式实验需要在原生Ubuntu或实验室Linux机器上复验。
+脚本会默认设置`VLLM_HOST_IP=127.0.0.1`、`GLOO_SOCKET_IFNAME=lo`和`NCCL_SOCKET_IFNAME=lo`，避免vLLM在WSL2中选到代理/TUN网卡地址。WSL2下vLLM0.23.0会误判UVA不可用，脚本通过`--wsl` flag或`is_wsl()` auto-detect启用workaround。正式实验在实验室原生Ubuntu 4060Ti 16GB上运行（已部署，不需要WSL2 workaround）。
 
 验证记录见[progress/005-qwen-vllm-smoke.md](progress/005-qwen-vllm-smoke.md)。
 
