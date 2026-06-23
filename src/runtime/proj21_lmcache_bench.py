@@ -230,7 +230,8 @@ class _ResourceMonitor:
     """CPU/memory sampling during benchmark.
 
     Monitors the vLLM SERVER process (not the benchmark client)
-    by finding the vllm server subprocess via process tree.
+    by finding the vllm server subprocess via process tree
+    (matches vllm.entrypoints.openai, vllm serve, or _vllm_serve_wsl).
     Falls back to system-wide CPU if server PID cannot be found.
     """
 
@@ -255,7 +256,7 @@ class _ResourceMonitor:
             for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
                 cmdline = proc.info.get('cmdline') or []
                 cmd_str = ' '.join(cmdline)
-                if 'vllm.entrypoints.openai' in cmd_str or 'vllm serve' in cmd_str:
+                if 'vllm.entrypoints.openai' in cmd_str or 'vllm serve' in cmd_str or '_vllm_serve_wsl' in cmd_str:
                     return proc.info['pid']
         except Exception:
             pass
@@ -302,12 +303,21 @@ class _ResourceMonitor:
 
 def build_server_cmd(args: argparse.Namespace) -> list[str]:
     served_name = args.model.split("/")[-1].lower()
-    cmd = ["vllm", "serve",
-           args.model, "--port", str(args.port),
-           "--max-model-len", str(args.max_model_len),
-           "--gpu-memory-utilization", str(args.gpu_memory_utilization),
-           "--enforce-eager", "--enable-prompt-tokens-details",
-           "--served-model-name", served_name]
+    wsl = getattr(args, 'wsl', False)
+    if wsl:
+        cmd = [sys.executable, "-m", "src.runtime._vllm_serve_wsl",
+               args.model, "--port", str(args.port),
+               "--max-model-len", str(args.max_model_len),
+               "--gpu-memory-utilization", str(args.gpu_memory_utilization),
+               "--enforce-eager", "--enable-prompt-tokens-details",
+               "--served-model-name", served_name]
+    else:
+        cmd = ["vllm", "serve",
+               args.model, "--port", str(args.port),
+               "--max-model-len", str(args.max_model_len),
+               "--gpu-memory-utilization", str(args.gpu_memory_utilization),
+               "--enforce-eager", "--enable-prompt-tokens-details",
+               "--served-model-name", served_name]
     max_seqs = getattr(args, 'max_num_seqs', 8)
     if max_seqs:
         cmd.extend(["--max-num-seqs", str(max_seqs)])
@@ -587,6 +597,8 @@ def parse_args():
                    help="Run baseline (no Proj21Connector) for comparison")
     p.add_argument("--compare-to", default=None,
                    help="Path to baseline JSON result for relative metrics")
+    p.add_argument("--wsl", action="store_true",
+                   help="Enable WSL2 workarounds (env vars, UVA patch, nvidia-smi path)")
     p.add_argument("--port", type=int, default=18001)
     p.add_argument("--output", default=None)
     return p.parse_args()
@@ -597,6 +609,11 @@ def main():
     cmd = build_server_cmd(args)
     env = os.environ.copy()
     env["PYTHONPATH"] = str(_REPO_ROOT)
+    if args.wsl:
+        env.setdefault("VLLM_HOST_IP", "127.0.0.1")
+        env.setdefault("GLOO_SOCKET_IFNAME", "lo")
+        env.setdefault("NCCL_SOCKET_IFNAME", "lo")
+        env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     t0 = time.perf_counter()
     while time.perf_counter()-t0 < 180:
