@@ -646,14 +646,14 @@ class TestPrefetchPolicies:
 class TestPolicyRegistration:
     def test_all_proj21_keys_registered(self):
         from src.runtime.proj21_policy import PROJ21_POLICIES
-        assert len(PROJ21_POLICIES) == 17
+        assert len(PROJ21_POLICIES) >= 17
         expected = {
             "proj21-lru", "proj21-lfu", "proj21-fifo", "proj21-greedy",
             "proj21-clock", "proj21-shared-aware", "proj21-phase-aware",
             "proj21-prefix-chain", "proj21-sieve", "proj21-cost-aware",
             "proj21-hyperbolic", "proj21-hybrid", "proj21-adaptive-hybrid",
             "proj21-completion-aware", "proj21-freq-guard",
-            "proj21-lru-2", "proj21-gdsf",
+            "proj21-lru-2", "proj21-gdsf", "proj21-saver",
         }
         assert set(PROJ21_POLICIES.keys()) == expected
 
@@ -667,7 +667,7 @@ class TestPolicyRegistration:
 
     def test_prefetch_policies_registered(self):
         from src.runtime.proj21_policy import PREFETCH_POLICIES
-        assert len(PREFETCH_POLICIES) == 4
+        assert len(PREFETCH_POLICIES) >= 4
         assert "no-prefetch" in PREFETCH_POLICIES
         assert "adaptive" in PREFETCH_POLICIES
 

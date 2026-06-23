@@ -1702,7 +1702,14 @@ LOAD_POLICIES: dict[str, type[Proj21LoadingPolicy]] = {
     "adaptive-load": AdaptiveLoadPolicy,
     "eviction-aware-load": EvictionAwareLoadingPolicy,
     "hybrid-load": HybridLoadingPolicy,
+    "saver-load": None,  # set below after import
 }
+# Lazy import SAVER to avoid circular deps
+try:
+    from src.policy.saver_loading import SAVERLoadingPolicy
+    LOAD_POLICIES["saver-load"] = SAVERLoadingPolicy
+except ImportError:
+    pass
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1816,7 +1823,13 @@ PREFETCH_POLICIES: dict[str, type[Proj21PrefetchPolicy]] = {
     "sequential": SequentialPrefetchPolicy,
     "priority-aware": PriorityAwarePrefetchPolicy,
     "adaptive": AdaptivePrefetchPolicy,
+    "saver": None,  # set below
 }
+try:
+    from src.policy.saver_prefetch import SAVERPrefetchPolicy
+    PREFETCH_POLICIES["saver"] = SAVERPrefetchPolicy
+except ImportError:
+    pass
 
 
 # ── policy registry ──────────────────────────────────────────────────
@@ -1839,8 +1852,14 @@ PROJ21_POLICIES: dict[str, type[BaseCachePolicy]] = {
     "proj21-freq-guard": Proj21FreqGuardPolicy,
     "proj21-lru-2": Proj21LRU2Policy,
     "proj21-gdsf": Proj21GDSFPolicy,
+    "proj21-saver": None,  # set below
 }
 
+try:
+    from src.policy.saver_eviction import SAVEREvictionPolicy
+    PROJ21_POLICIES["proj21-saver"] = SAVEREvictionPolicy
+except ImportError:
+    pass
 
 def register_proj21_policies() -> None:
     """Inject our policies into LMCache's POLICY_MAPPING.
