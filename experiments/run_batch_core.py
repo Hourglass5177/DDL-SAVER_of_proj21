@@ -118,6 +118,44 @@ def check_gpu_memory(min_free_mb: int = 5000) -> bool:
         return True  # can't check, assume OK
 
 
+def _health_check(test_port: int = 19999, timeout: int = 120) -> bool:
+    """Pre-flight: verify vLLM starts and shuts down cleanly."""
+    cmd = [sys.executable, "-m", "src.runtime._vllm_serve_wsl",
+           "Qwen/Qwen3-1.7B", "--port", str(test_port),
+           "--max-model-len", "2048",
+           "--gpu-memory-utilization", "0.55",
+           "--enforce-eager", "--served-model-name", "healthcheck",
+           "--max-num-seqs", "4"]
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            text=True, cwd=str(REPO),
+        )
+        t0 = time.time()
+        ready = False
+        while time.time() - t0 < timeout:
+            l = proc.stderr.readline()
+            if not l:
+                continue
+            if "Application startup complete" in l:
+                ready = True
+                break
+            if any(w in l.lower() for w in ['traceback', 'fatal', 'oom']):
+                break
+        if ready:
+            # Clean shutdown with SIGTERM (so CUDA memory is properly released)
+            proc.send_signal(signal.SIGTERM)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            return True
+        proc.kill()
+        return False
+    except Exception:
+        return False
+
+
 def wait_port_free(port: int, timeout: int = 20) -> None:
     """Wait until a port is no longer in use."""
     deadline = time.time() + timeout
@@ -234,6 +272,15 @@ def main():
         print("Continue? Waiting 10s... (Ctrl+C to abort)")
         time.sleep(10)
 
+    # ── Health check: verify vLLM can start and clean shutdown ──────
+    print("=== Health check ...", end=" ", flush=True)
+    health_ok = _health_check()
+    if not health_ok:
+        print("FAILED — vLLM server did not start. Check GPU state.")
+        print("Aborting. (Try: WSL restart, then re-run)")
+        sys.exit(1)
+    print("OK")
+
     # ── Setup ─────────────────────────────────────────────────────
     timestamp = time.strftime("%Y%m%d-%H%M%S")
     summary_file = RESULTS / f"batch1_core_{timestamp}.jsonl"
@@ -317,3 +364,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+# (Patch will be applied on next edit)
