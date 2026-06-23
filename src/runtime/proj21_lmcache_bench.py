@@ -230,7 +230,7 @@ class _ResourceMonitor:
     """CPU/memory sampling during benchmark.
 
     Monitors the vLLM SERVER process (not the benchmark client)
-    by finding the _vllm_serve_wsl subprocess via process tree.
+    by finding the vllm server subprocess via process tree.
     Falls back to system-wide CPU if server PID cannot be found.
     """
 
@@ -249,13 +249,13 @@ class _ResourceMonitor:
             self._proc = None
 
     def _find_server_pid(self) -> int | None:
-        """Locate the vLLM server (_vllm_serve_wsl) PID via process tree."""
+        """Locate the vLLM server PID via process tree."""
         try:
             import psutil
             for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
                 cmdline = proc.info.get('cmdline') or []
                 cmd_str = ' '.join(cmdline)
-                if '_vllm_serve_wsl' in cmd_str and 'vllm.entrypoints' not in cmd_str:
+                if 'vllm.entrypoints.openai' in cmd_str or 'vllm serve' in cmd_str:
                     return proc.info['pid']
         except Exception:
             pass
@@ -302,7 +302,7 @@ class _ResourceMonitor:
 
 def build_server_cmd(args: argparse.Namespace) -> list[str]:
     served_name = args.model.split("/")[-1].lower()
-    cmd = [sys.executable, "-m", "src.runtime._vllm_serve_wsl",
+    cmd = ["vllm", "serve",
            args.model, "--port", str(args.port),
            "--max-model-len", str(args.max_model_len),
            "--gpu-memory-utilization", str(args.gpu_memory_utilization),
@@ -594,16 +594,19 @@ def parse_args():
 
 def main():
     args = parse_args()
-    os.environ.setdefault("VLLM_HOST_IP", "127.0.0.1")
-    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
-    os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
-    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-
     cmd = build_server_cmd(args)
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(_REPO_ROOT)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     t0 = time.perf_counter()
-    while time.perf_counter()-t0 < 120:
-        if "Application startup complete" in (proc.stderr.readline() or ""):
+    while time.perf_counter()-t0 < 180:
+        line = proc.stdout.readline()
+        if not line:
+            rc = proc.poll()
+            if rc is not None:
+                raise RuntimeError(f"vLLM server exited rc={rc} after {time.perf_counter()-t0:.0f}s")
+            continue
+        if "Application startup complete" in line:
             print(f"[bench] Ready ({time.perf_counter()-t0:.0f}s)", flush=True); break
 
     result = asyncio.run(run_benchmark(args))
