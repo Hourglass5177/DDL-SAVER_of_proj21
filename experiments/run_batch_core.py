@@ -217,6 +217,12 @@ def run_one(ev_key: str, load_key: str, scenario: str,
 # ── Main ───────────────────────────────────────────────────────────────
 
 def main():
+    # ── WSL2 environment (must be set BEFORE vLLM subprocess starts) ─
+    os.environ.setdefault("VLLM_HOST_IP", "127.0.0.1")
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+
     # ── Pre-flight GPU cleanup ────────────────────────────────────
     print("=== GPU cleanup ...", end=" ", flush=True)
     release_gpu()
