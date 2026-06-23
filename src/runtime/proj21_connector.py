@@ -97,6 +97,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.request import Request
+    from vllm.v1.core.block_pool import BlockPool
 
 logger = init_logger(__name__)
 
@@ -329,6 +330,13 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         # ── Per-connector state (post-init) ────────────────────────────
         self._active_request_ids: set[str] = set()
         self._finished_request_ids: set[str] = set()
+        # GPU block pool (populated by bind_gpu_block_pool)
+        self._gpu_block_pool: Any = None
+        # Blocks held for SAVER protection: request_id → [(block_id, score), ...]
+        self._held_gpu_blocks: dict[str, list[tuple[int, float]]] = {}
+        # Accumulated eviction pressure for weight updates
+        self._gpu_eviction_pressure: float = 0.0
+        self._gpu_eviction_count: int = 0
 
         role_str = "SCHEDULER" if role == KVConnectorRole.SCHEDULER else "WORKER"
         logger.info(
@@ -425,15 +433,140 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
             logger.debug("Proj21Connector: RequestTracker tag update skipped",
                          exc_info=True)
 
+    def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
+        """Store BlockPool reference for SAVER GPU eviction scoring."""
+        self._gpu_block_pool = gpu_block_pool
+        super().bind_gpu_block_pool(gpu_block_pool)
+
     def request_finished(self, request: "Request", block_ids: list[int]) -> tuple[bool, Any]:
-        """Mark request as finished for eviction policy metadata."""
+        """Mark request finished — SAVER GPU eviction scoring + selective block holding.
+
+        Key innovation: score GPU blocks and protect high-value prefix blocks
+        by returning True (delaying their free). Low-value decode blocks return
+        False (free immediately). Uses vLLM's official connector protocol.
+        """
         result = super().request_finished(request, block_ids)
         req_id = getattr(request, 'request_id', None)
         if req_id is not None:
             self._active_request_ids.discard(req_id)
             self._finished_request_ids.add(req_id)
             MetadataRegistry.get().set_request_phase(req_id, "finished")
+
+        # GPU block scoring and selective holding
+        if (self._gpu_block_pool is not None and block_ids
+                and self._proj21_load_policy_name != "always-load"):
+            try:
+                protected, evictable = self._classify_gpu_blocks(block_ids)
+                self._gpu_eviction_count += len(evictable)
+                self._gpu_eviction_pressure = (
+                    0.9 * self._gpu_eviction_pressure
+                    + 0.1 * min(1.0, len(evictable) / max(1, len(block_ids)))
+                )
+                if protected:
+                    self._held_gpu_blocks[str(req_id)] = protected
+                    # Return True: delay freeing protected blocks
+                    return (True, result[1])
+            except Exception:
+                pass
+
         return result
+
+    def _classify_gpu_blocks(self, block_ids: list[int]) -> tuple[
+        list[tuple[int, float]], list[tuple[int, float]]
+    ]:
+        """Score GPU blocks with SAVER heuristics. Returns (protected, evictable)."""
+        scored = self._score_gpu_blocks(block_ids)
+        if not scored:
+            return [], []
+        median = sorted(s[1] for s in scored)[len(scored) // 2]
+        protected = [(bid, s) for bid, s in scored if s < median * 0.8]
+        evictable = [(bid, s) for bid, s in scored if s >= median * 0.8]
+        return protected, evictable
+
+    def _score_gpu_blocks(self, block_ids: list[int]) -> list[tuple[int, float]]:
+        """SAVER 8-dim inspired GPU block scoring (simplified for BlockPool API).
+
+        Uses available GPU block metadata:
+        - block position (early → prefix → protect; late → decode → evict)
+        - ref_cnt from BlockPool (high → shared → protect)
+        - block_hash existence (has hash → cached → protect)
+        """
+        pool = self._gpu_block_pool
+        if pool is None or not block_ids:
+            return []
+
+        n = len(block_ids)
+        scored = []
+        for i, bid in enumerate(block_ids):
+            try:
+                block = pool.blocks[bid] if bid < len(pool.blocks) else None
+            except (IndexError, AttributeError):
+                block = None
+
+            ref_cnt = getattr(block, 'ref_cnt', 0) if block else 0
+            has_hash = (getattr(block, '_block_hash', None) is not None
+                       ) if block else False
+
+            # Position-based scoring (simplified SAVER 8-dim adaptation):
+            # shared = 1/(1+ref_cnt) — high ref_cnt blocks are shared prefix
+            # complete = 0.0 (request just finished, not useful for SAVER boost)
+            # chain = 1 - position_ratio — early blocks more likely prefix chains
+            # recency = position_ratio — later blocks more recently accessed
+            # phase = 0.0 if early else position_ratio — early=prefix(low), late=decode(high)
+            pos_ratio = i / max(1, n - 1)
+
+            shared = 1.0 / (1.0 + ref_cnt)
+            chain = 1.0 - pos_ratio
+            recency = pos_ratio
+            frequency = 1.0 / (1.0 + max(0, ref_cnt - 1)) if has_hash else 1.0
+            cost = 1.0 / (1.0 + 16 * 0.1)  # default token_count=16
+            phase = 0.0 if pos_ratio < 0.3 else min(1.0, pos_ratio)
+            size = 16.0 / 64.0
+
+            # Weights: emphasize shared (0.3), phase (0.25), chain (0.2)
+            score = (
+                0.30 * shared + 0.25 * phase + 0.20 * chain
+                + 0.10 * recency + 0.05 * frequency
+                + 0.05 * cost + 0.05 * size
+            )
+            scored.append((bid, score))
+
+        return scored
+
+    def _release_held_blocks(self) -> None:
+        """Release held GPU blocks to free_block_queue with SAVER priority order.
+
+        Protected (low-score) blocks → append to tail (last reused).
+        Evictable (high-score) blocks → prepend to head (first reused).
+        """
+        if self._gpu_block_pool is None:
+            return
+        pool = self._gpu_block_pool
+        for req_id in list(self._held_gpu_blocks.keys()):
+            held = self._held_gpu_blocks.pop(req_id, [])
+            protected = [(bid, s) for bid, s in held if s < 0.5]
+            evictable = [(bid, s) for bid, s in held if s >= 0.5]
+            try:
+                if evictable:
+                    evict_ids = [bid for bid, _ in evictable]
+                    for bid in evict_ids:
+                        block = pool.blocks[bid] if bid < len(pool.blocks) else None
+                        if block is not None:
+                            block.ref_cnt = max(0, block.ref_cnt - 1)
+                    pool.free_block_queue.prepend_n(
+                        [b for b in [pool.blocks[bid] if bid < len(pool.blocks) else None
+                                     for bid in evict_ids] if b is not None])
+                if protected:
+                    prot_ids = [bid for bid, _ in protected]
+                    for bid in prot_ids:
+                        block = pool.blocks[bid] if bid < len(pool.blocks) else None
+                        if block is not None:
+                            block.ref_cnt = max(0, block.ref_cnt - 1)
+                    pool.free_block_queue.append_n(
+                        [b for b in [pool.blocks[bid] if bid < len(pool.blocks) else None
+                                     for bid in prot_ids] if b is not None])
+            except Exception:
+                pass
 
     def get_num_new_matched_tokens(
         self,

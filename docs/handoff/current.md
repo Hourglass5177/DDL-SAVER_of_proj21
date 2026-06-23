@@ -50,6 +50,7 @@ gzy分支，领先origin/gzy 13 commits，416测试通过。
 | 06-24 | 审计：EG regret+coordinator+循环导入修复 | 5c29e34 |
 | 06-24 | WSL2 benchmark恢复（wsl auto-detect） | 78bb74e |
 | 06-24 | SAVER 15bug修复+评测系统+GPU OffloadingConnector集成 | add0b1d |
+| 06-24 | SAVER GPU驱逐控制（request_finished+BlockPool） | (即将提交) |
 
 ### 审计报告
 
