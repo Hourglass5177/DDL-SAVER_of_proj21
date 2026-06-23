@@ -77,17 +77,21 @@ from vllm.logger import init_logger
 from lmcache.integration.vllm.lmcache_connector_v1 import LMCacheConnectorV1Dynamic
 
 from src.runtime.proj21_policy import (
+    COMPRESSION_POLICIES,
     LOAD_POLICIES,
     PREFETCH_POLICIES,
+    Proj21CompressionPolicy,
     Proj21LoadingPolicy,
     Proj21PrefetchPolicy,
     AlwaysLoadPolicy,
     NoPrefetchPolicy,
     MetadataRegistry,
+    get_compression_policy,
     register_proj21_policies,
     set_proj21_config,
     _ensure_saver_imports,
 )
+from src.runtime.proj21_serde import register_proj21_serde
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -256,6 +260,25 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         if prefetch_cls is None:
             prefetch_cls = NoPrefetchPolicy
         self._proj21_prefetch: Proj21PrefetchPolicy = prefetch_cls()
+
+        # ── Compression policy (sql) ─────────────────────────────────
+        self._proj21_compression_name = str(
+            extra.get("proj21.compression_policy", "none")
+        )
+        self._proj21_compression: Proj21CompressionPolicy = get_compression_policy(
+            self._proj21_compression_name,
+        )
+        # Register proj21 serde so LMCache's RemoteBackend can use it.
+        register_proj21_serde()
+        # Push compression defaults to global config for serde
+        try:
+            cfg = self._proj21_compression.compression_config(None, target_tier=1)
+            extra.setdefault("proj21.compress_method", cfg.get("method", "per_tensor"))
+            extra.setdefault("proj21.compress_bits", str(cfg.get("bits", 8)))
+            extra.setdefault("proj21.skip_compress",
+                           "true" if self._proj21_compression_name == "none" else "false")
+        except Exception:
+            extra.setdefault("proj21.skip_compress", "true")
 
         # ── SAVER coordinator instantiation ────────────────────────────
         self._saver_coordinator = None
