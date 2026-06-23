@@ -672,3 +672,175 @@ class TestSAVERPrefetchPolicy:
         p.prefetch_candidates(["0xh1", "0xh2", "0xh3", "0xh4"], counter)
         # BURST phase halves effective count
         assert len(calls) <= 2
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Proj21SAVERCachePolicy tests (vLLM-native GPU→CPU offload)
+# ═══════════════════════════════════════════════════════════════════════
+
+def _okey(group: int = 0, suffix: int = 0) -> bytes:
+    """Create a synthetic OffloadKey."""
+    return b"test_block_hash_" + str(suffix).encode() + group.to_bytes(4, "big")
+
+
+class TestProj21SAVERCachePolicyBasic:
+    def test_init(self):
+        from src.runtime.proj21_cache_policy import Proj21SAVERCachePolicy
+        p = Proj21SAVERCachePolicy(256)
+        assert len(p.blocks) == 0
+        assert len(p._layer_policies) == 3
+
+    def test_insert_and_get(self):
+        from src.runtime.proj21_cache_policy import Proj21SAVERCachePolicy
+        from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+        p = Proj21SAVERCachePolicy(256)
+        k = _okey(0, 1)
+        b = BlockStatus(0); b.ref_cnt = 0
+        p.insert(k, b)
+        assert p.get(k) is b
+        assert len(p.blocks) == 1
+
+    def test_remove(self):
+        from src.runtime.proj21_cache_policy import Proj21SAVERCachePolicy
+        from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+        p = Proj21SAVERCachePolicy(256)
+        k = _okey(0, 1)
+        b = BlockStatus(0); b.ref_cnt = 0
+        p.insert(k, b)
+        p.remove(k)
+        assert p.get(k) is None
+
+    def test_touch_moves_to_end(self):
+        from src.runtime.proj21_cache_policy import Proj21SAVERCachePolicy
+        from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+        p = Proj21SAVERCachePolicy(256)
+        k1, k2 = _okey(0, 1), _okey(0, 2)
+        b1, b2 = BlockStatus(0), BlockStatus(1)
+        b1.ref_cnt = b2.ref_cnt = 0
+        p.insert(k1, b1); p.insert(k2, b2)
+        p.touch([k1])
+        # k1 should now be at the end (most recently used)
+        assert next(reversed(p.blocks)) == k1
+
+    def test_clear(self):
+        from src.runtime.proj21_cache_policy import Proj21SAVERCachePolicy
+        from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+        p = Proj21SAVERCachePolicy(256)
+        k = _okey(0, 1)
+        b = BlockStatus(0); b.ref_cnt = 0
+        p.insert(k, b)
+        p.clear()
+        assert len(p.blocks) == 0
+
+
+class TestProj21SAVERCachePolicyEvict:
+    def test_evict_single(self):
+        from src.runtime.proj21_cache_policy import Proj21SAVERCachePolicy
+        from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+        p = Proj21SAVERCachePolicy(256)
+        k = _okey(0, 1)
+        b = BlockStatus(0); b.ref_cnt = 0
+        p.insert(k, b)
+        result = p.evict(1, set())
+        assert result is not None
+        assert len(result) == 1
+        assert result[0][0] == k
+
+    def test_evict_skips_protected(self):
+        from src.runtime.proj21_cache_policy import Proj21SAVERCachePolicy
+        from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+        p = Proj21SAVERCachePolicy(256)
+        k1, k2 = _okey(0, 1), _okey(0, 2)
+        b1, b2 = BlockStatus(0), BlockStatus(1)
+        b1.ref_cnt = b2.ref_cnt = 0
+        p.insert(k1, b1); p.insert(k2, b2)
+        result = p.evict(2, {k1})
+        assert result is None  # can't evict 2 when k1 protected
+
+    def test_evict_skips_in_flight(self):
+        from src.runtime.proj21_cache_policy import Proj21SAVERCachePolicy
+        from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+        p = Proj21SAVERCachePolicy(256)
+        k = _okey(0, 1)
+        b = BlockStatus(0); b.ref_cnt = 1  # in-flight
+        p.insert(k, b)
+        result = p.evict(1, set())
+        assert result is None
+
+    def test_evict_none_when_insufficient(self):
+        from src.runtime.proj21_cache_policy import Proj21SAVERCachePolicy
+        from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+        p = Proj21SAVERCachePolicy(256)
+        k = _okey(0, 1)
+        b = BlockStatus(0); b.ref_cnt = 0
+        p.insert(k, b)
+        result = p.evict(5, set())
+        assert result is None  # can't evict 5 from 1
+
+    def test_evict_respects_group_scoring(self):
+        """Finished (group 2) blocks evicted before active prefix (group 0)."""
+        from src.runtime.proj21_cache_policy import Proj21SAVERCachePolicy
+        from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+        p = Proj21SAVERCachePolicy(256)
+        # Group 0: active prefix
+        k0 = _okey(0, 10)
+        p.insert(k0, BlockStatus(0)); p.blocks[k0].ref_cnt = 0
+        p.set_block_meta(k0, token_start=0, request_phase="prefill", ref_count=0, token_count=16)
+        # Group 2: finished decode
+        k2 = _okey(2, 20)
+        p.insert(k2, BlockStatus(1)); p.blocks[k2].ref_cnt = 0
+        p.set_block_meta(k2, token_start=2048, request_phase="finished", ref_count=0, token_count=16)
+        result = p.evict(1, set())
+        assert result is not None
+        assert result[0][0] == k2  # finished block evicted first
+
+
+class TestProj21SAVERCachePolicyGhost:
+    def test_ghost_populates_after_reinsert(self):
+        from src.runtime.proj21_cache_policy import Proj21SAVERCachePolicy
+        from src.runtime.proj21_cache_policy import _ADAPTIVE_DIMS
+        from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+        p = Proj21SAVERCachePolicy(256)
+        k = _okey(0, 1)
+        p.insert(k, BlockStatus(0)); p.blocks[k].ref_cnt = 0
+        # Evict
+        result = p.evict(1, set())
+        assert result is not None
+        # Re-insert and touch → ghost hit
+        p.insert(k, BlockStatus(2)); p.blocks[k].ref_cnt = 0
+        p.touch([k])
+        total = sum(len(lp.ghosts[d]) for lp in p._layer_policies.values()
+                    for d in _ADAPTIVE_DIMS)
+        assert total >= len(_ADAPTIVE_DIMS)
+
+    def test_no_ghost_for_first_touch(self):
+        from src.runtime.proj21_cache_policy import Proj21SAVERCachePolicy
+        from src.runtime.proj21_cache_policy import _ADAPTIVE_DIMS
+        from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+        p = Proj21SAVERCachePolicy(256)
+        k = _okey(0, 1)
+        p.insert(k, BlockStatus(0)); p.blocks[k].ref_cnt = 0
+        p.touch([k])
+        total = sum(len(lp.ghosts[d]) for lp in p._layer_policies.values()
+                    for d in _ADAPTIVE_DIMS)
+        assert total == 0
+
+
+class TestProj21SAVERCachePolicyWeights:
+    def test_weights_update_after_interval(self):
+        from src.runtime.proj21_cache_policy import Proj21SAVERCachePolicy
+        from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+        p = Proj21SAVERCachePolicy(256)
+        p.update_interval = 2
+        # Add ghost entries
+        p._layer_policies[0].ghosts["shared"].add("k1")
+        p._layer_policies[0].ghosts["shared"].add("k2")
+        p._layer_policies[0].ghosts["shared"].add("k3")
+        orig_w = float(p._layer_policies[0].weights[0])
+        # Trigger 2 evictions → weight update
+        for i in range(2):
+            k = _okey(0, 100 + i)
+            p.insert(k, BlockStatus(i)); p.blocks[k].ref_cnt = 0
+        p.evict(2, set())
+        new_w = float(p._layer_policies[0].weights[0])
+        assert new_w < orig_w  # dimension with ghosts shrinks
