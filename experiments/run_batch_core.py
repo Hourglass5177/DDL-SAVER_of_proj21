@@ -1,6 +1,6 @@
-"""Batch runner for core benchmark matrix (Batch 1: 72 groups).
+"""Batch runner for benchmark matrix.
 
-4 eviction × 3 loading × 3 scenarios × 2 arrival = 72 groups (~2.5h)
+E × L × S × A groups. All competition metrics displayed per result.
 """
 
 from __future__ import annotations
@@ -21,16 +21,13 @@ RESULTS.mkdir(parents=True, exist_ok=True)
 # ── Matrix definition ──────────────────────────────────────────────────
 
 EVICTIONS = [
-    ("proj21-lru",              "LRU"),
     ("proj21-hybrid",           "Hybrid"),
     ("proj21-adaptive-hybrid",  "AdaptiveHybrid"),
-    ("proj21-greedy",           "Greedy"),
 ]
 
 LOADS = [
     ("always-load",     "AlwaysLoad"),
     ("hybrid-load",     "HybridLoad"),
-    ("adaptive-load",   "AdaptiveLoad"),
 ]
 
 SCENARIOS = [
@@ -40,18 +37,21 @@ SCENARIOS = [
 ]
 
 ARRIVALS = [
-    ("burst", "Burst"),
-    ("fixed", "Fixed"),
+    ("burst",      "Burst"),
+    ("fixed",      "Fixed"),
+    ("burst-idle", "BurstIdle"),
 ]
 
-# Fixed resource-constrained config
+# Aggressive resource-constrained config: 12 prompts, larger docs, tighter limits
 BASE_ARGS = [
     "--model", "Qwen/Qwen3-1.7B",
     "--max-model-len", "4096",
     "--max-tokens", "16",
     "--gpu-memory-utilization", "0.55",
-    "--doc-tokens", "1500",
-    "--num-queries", "3",
+    "--doc-tokens", "2500",
+    "--num-queries", "6",
+    "--num-users", "5",
+    "--turns", "4",
     "--lmcache-cpu-gb", "0.5",
     "--concurrency", "1",
 ]
@@ -231,10 +231,10 @@ def main():
     count = 0; passed = 0; failed = 0
     port = 19500
 
-    print(f"=== proj21 Batch 1 Core Matrix ===")
-    print(f"Total: {TOTAL} groups | Results: {summary_file}")
-    print(f"Start: {time.strftime('%H:%M:%S')}")
-    print()
+    print(f"=== proj21 Benchmark Matrix ===")
+    print(f"E:{len(EVICTIONS)} L:{len(LOADS)} S:{len(SCENARIOS)} A:{len(ARRIVALS)} = {TOTAL} groups")
+    print(f"Config: model=1.7B gpu=0.55 doc=2500 q=6 cpu=0.5GB")
+    print(f"Results: {summary_file}")
 
     for ev_key, ev_name in EVICTIONS:
         for load_key, load_name in LOADS:
@@ -255,7 +255,17 @@ def main():
 
                     if result and result.get("num_success", 0) > 0:
                         passed += 1
-                        print(f"OK TTFT={result['ttft_mean_ms']}ms")
+                        ttft = result.get('ttft_mean_ms', 0)
+                        e2el = result.get('e2el_mean_ms', 0)
+                        cache = result.get('cache_hit_rate', 0)
+                        tps = result.get('total_tokens_per_sec', 0)
+                        ctx = result.get('context_extension_factor', 0)
+                        cpu = result.get('cpu_pct_mean', 0)
+                        rss = result.get('rss_delta_mb', 0)
+                        ok = result.get('num_success', 0)
+                        print(f"OK TTFT={ttft:.0f}ms E2EL={e2el:.0f}ms "
+                              f"cache={cache:.1%} tok/s={tps:.0f} "
+                              f"CTX={ctx:.1f} CPU={cpu:.0f}% RSS={rss:.0f}MB [{ok}ok]")
                     else:
                         failed += 1
                         err = "no output"
