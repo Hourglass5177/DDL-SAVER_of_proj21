@@ -22,15 +22,23 @@
 ## 当前矩阵（Batch2）
 
 ```
-2 驱逐   × 2 加载  × 3 场景  × 3 到达  = 36 组 (~1.5h)
+4 驱逐 × 3 加载 × 3 场景 × 3 到达 = 108 组 (~3.5h)
 ```
 
 | 维度 | 策略 |
 |------|------|
-| 驱逐 | Hybrid, AdaptiveHybrid |
-| 加载 | AlwaysLoad, HybridLoad |
+| 驱逐 | LRU, Hybrid, AdaptiveHybrid, Greedy |
+| 加载 | AlwaysLoad, HybridLoad, AdaptiveLoad |
 | 场景 | LongDocQA, MultiChat, AgentTool |
 | 到达 | Burst, Fixed, BurstIdle |
+
+| 参数 | 值 | 说明 |
+|------|-----|------|
+| doc_tokens | 2500 | +67% vs Batch1 |
+| num_queries | 6 | 12 prompts, 更多驱逐事件 |
+| lmcache_cpu_gb | 0.3 | -40% vs Batch1 (0.5), 驱逐更频繁 |
+| turns | 4 | +33% vs Batch1 (3) |
+| gpu_util | 0.55 | 保持 |
 
 ### 每行输出格式
 ```

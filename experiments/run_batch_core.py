@@ -21,13 +21,16 @@ RESULTS.mkdir(parents=True, exist_ok=True)
 # ── Matrix definition ──────────────────────────────────────────────────
 
 EVICTIONS = [
+    ("proj21-lru",              "LRU"),
     ("proj21-hybrid",           "Hybrid"),
     ("proj21-adaptive-hybrid",  "AdaptiveHybrid"),
+    ("proj21-greedy",           "Greedy"),
 ]
 
 LOADS = [
     ("always-load",     "AlwaysLoad"),
     ("hybrid-load",     "HybridLoad"),
+    ("adaptive-load",   "AdaptiveLoad"),
 ]
 
 SCENARIOS = [
@@ -42,7 +45,8 @@ ARRIVALS = [
     ("burst-idle", "BurstIdle"),
 ]
 
-# Aggressive resource-constrained config: 12 prompts, larger docs, tighter limits
+# Aggressive resource-constrained config
+# Batch2: doc=2500(+67%), q=6(12prompts), cpu=0.3GB(-40%), turns=4(+33%)
 BASE_ARGS = [
     "--model", "Qwen/Qwen3-1.7B",
     "--max-model-len", "4096",
@@ -52,7 +56,7 @@ BASE_ARGS = [
     "--num-queries", "6",
     "--num-users", "5",
     "--turns", "4",
-    "--lmcache-cpu-gb", "0.5",
+    "--lmcache-cpu-gb", "0.3",
     "--concurrency", "1",
 ]
 
