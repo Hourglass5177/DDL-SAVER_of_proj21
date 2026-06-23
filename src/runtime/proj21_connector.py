@@ -345,7 +345,8 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
                 # parent_chunk_hash: tracked internally by LMCache; seed as empty
                 kvt.setdefault("lmcache.tag.parent_chunk_hash", "")
         except Exception:
-            pass  # best-effort: don't crash if sampling_params isn't accessible
+            logger.debug("Proj21Connector: tag injection via sampling_params skipped",
+                         exc_info=True)
 
         # ── Path 2: Also update RequestTracker directly if available ─
         # This covers edge cases where extract_request_configs runs
@@ -369,7 +370,8 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
                         tracker.request_configs.setdefault(
                             "lmcache.tag.token_count", "16")
         except Exception:
-            pass  # best-effort
+            logger.debug("Proj21Connector: RequestTracker tag update skipped",
+                         exc_info=True)
 
     def request_finished(self, request: "Request", block_ids: list[int]) -> tuple[bool, Any]:
         """Mark request as finished for eviction policy metadata."""
@@ -447,7 +449,8 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
                             # Mark as decode; propagate to registry too
                             tracker.is_decode_phase = True
             except Exception:
-                pass  # best-effort: never break lookup due to metadata updates
+                logger.debug("Proj21Connector: decode tag update skipped",
+                             exc_info=True)
 
         # ── Emit ConnectorLookup event ────────────────────────────
         try:
@@ -579,6 +582,10 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
 
     _PCIE_EFFECTIVE_GBPS: float = 6.0  # PCIe Gen3 x8 effective bandwidth
 
+    def _get_pcie_gbps(self) -> float:
+        """Effective PCIe bandwidth, configurable via proj21.pcie_gbps."""
+        return float(_get_proj21_config("pcie_gbps", self._PCIE_EFFECTIVE_GBPS))
+
     def _estimate_costs(self, hit_tokens: int,
                        is_decode_phase: bool = False) -> tuple[float, float]:
         """Estimate I/O load cost and recompute cost in microseconds.
@@ -589,7 +596,8 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         Returns (load_cost_us, recompute_cost_us).  Both are non-negative.
         """
         load_bytes = hit_tokens * self._bytes_per_token
-        load_cost_us = (load_bytes / (self._PCIE_EFFECTIVE_GBPS * 1e9)) * 1e6
+        pcie_gbps = self._get_pcie_gbps()
+        load_cost_us = (load_bytes / (pcie_gbps * 1e9)) * 1e6
 
         if is_decode_phase:
             recompute_cost_us = self._recompute_cost_us(1)
