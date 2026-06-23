@@ -532,8 +532,6 @@ async def run_benchmark(args: argparse.Namespace):
     total_tokens_all = total_prompt + total_output
 
     # ── Cold vs warm request analysis ──────────────────────────────
-    # Cold: cached_tokens=0 (first request in a prefix group)
-    # Warm: cached_tokens>0 (subsequent requests reusing prefix)
     cold_requests = [r for r in successes if r.get("cached_tokens", 0) == 0]
     warm_requests = [r for r in successes if r.get("cached_tokens", 0) > 0]
     cold_ttft = (sum(r["ttft_ms"] for r in cold_requests) /
@@ -541,10 +539,21 @@ async def run_benchmark(args: argparse.Namespace):
     warm_ttft_mean = (sum(r["ttft_ms"] for r in warm_requests) /
                       max(len(warm_requests), 1))
     warm_ttft_ratio = round(warm_ttft_mean / max(cold_ttft, 0.001), 3)
-    # Cache reload penalty: extra TTFT from CPU reloads vs best-case warm hit
+
+    # ── Eviction quality metrics (measure OUR policy, not vLLM APC) ─
+    # reload_penalty: extra TTFT from CPU reloads beyond best-case GPU hit
     min_warm_ttft = min((r["ttft_ms"] for r in warm_requests), default=0)
     reload_penalty_ms = round(warm_ttft_mean - min_warm_ttft, 1)
-    # Per-request hit ratio: fraction of requests with any cache hit
+    # eviction_quality: 1.0 = perfect (all warm hits at GPU speed)
+    eviction_quality = round(1.0 - reload_penalty_ms / max(cold_ttft, 0.001), 3)
+
+    # ── Prefix sharing ratio (vLLM APC, NOT our policy!) ────────────
+    # This measures vLLM's internal GPU prefix cache behavior.
+    # All strategies get the same value for the same workload.
+    # Real policy comparison: use warm_ttft_ratio + reload_penalty_ms.
+    warm_cached = sum(r.get("cached_tokens",0) for r in warm_requests)
+    warm_prompt = sum(r.get("prompt_tokens",0) for r in warm_requests)
+    warm_hit_rate = round(warm_cached / max(warm_prompt, 1), 4)
     per_request_hit_ratio = round(len(warm_requests) / max(len(successes), 1), 3)
 
     resource = monitor.summary()
@@ -577,14 +586,16 @@ async def run_benchmark(args: argparse.Namespace):
         "ttft_mean_ms": round(sum(ttfts)/len(ttfts),1) if ttfts else 0,
         "e2el_mean_ms": round(sum(e2els)/len(e2els),1) if e2els else 0,
         "total_tokens_per_sec": round(total_output/max(total_e2el/1000,0.001),1),
-        # ── Cache effectiveness (new fine-grained metrics) ──
+        # ── Eviction quality (measures OUR policy, not vLLM APC) ──
         "cold_ttft_ms": round(cold_ttft, 1),
         "warm_ttft_ms": round(warm_ttft_mean, 1),
         "warm_ttft_ratio": warm_ttft_ratio,
         "reload_penalty_ms": reload_penalty_ms,
+        "eviction_quality": eviction_quality,
+        # ── Prefix sharing stats (vLLM APC, policy-independent) ──
+        "prefix_sharing_ratio": round(total_cached/max(total_prompt,1),4),
+        "warm_hit_rate": warm_hit_rate,
         "per_request_hit_ratio": per_request_hit_ratio,
-        # ── Legacy metrics (kept for backward comparison) ──
-        "cache_hit_rate": round(total_cached/max(total_prompt,1),4),
         "avg_cached_tokens": round(total_cached/max(len(successes),1),1),
         # ── Competition metrics ──
         "avg_access_latency_ms": round(total_e2el/max(total_tokens_all,1),1),
