@@ -180,4 +180,5 @@ __all__ = [
     "SAVEREvictionLayer",
     "SAVERLoading",
     "SAVERPrefetch",
+    "SAVERCompressionPolicy",
 ]

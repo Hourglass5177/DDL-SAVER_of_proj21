@@ -211,16 +211,29 @@ class SAVEREviction(EvictionPolicy):
         }
 
     def _record_eviction(self, block_id, tier):
-        self._evicted_registry[block_id] = {
-            "layer": getattr(tier.blocks.get(block_id, None), 'layer_idx', 0),
-            "step": self._total_evictions,
-        }
+        layer = getattr(tier.blocks.get(block_id, None), 'layer_idx', 0)
+        # Populate ghost queues: mark evicted dimensions for this layer
+        lp = self.layer_policies.get(layer)
+        if lp:
+            # Mark the top-2 weighted dimensions as "responsible" for this eviction
+            sorted_dims = sorted(range(len(_ADAPTIVE_DIMS)),
+                                 key=lambda i: lp.weights[i], reverse=True)
+            for di in sorted_dims[:2]:
+                lp.ghosts[_ADAPTIVE_DIMS[di]].add(block_id)
+                if len(lp.ghosts[_ADAPTIVE_DIMS[di]]) > 50:
+                    lp.ghosts[_ADAPTIVE_DIMS[di]].pop()
+
+        self._evicted_registry[block_id] = {"layer": layer, "step": self._total_evictions}
         if len(self._evicted_registry) > self._registry_max_size:
             self._evicted_registry.pop(next(iter(self._evicted_registry)))
         self._total_evictions += 1
         self._eviction_counter += 1
         if self._eviction_counter >= self.update_interval:
             self._update_layer_weights()
+            # Clear ghosts after weight update (they've been consumed)
+            for lp in self.layer_policies.values():
+                for dim_set in lp.ghosts.values():
+                    dim_set.clear()
             self._eviction_counter = 0
 
     def _update_layer_weights(self):

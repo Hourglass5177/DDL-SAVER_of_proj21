@@ -121,10 +121,12 @@ class SimulationEngine:
         self._saver_coordinator = coordinator
         if hasattr(self.eviction, 'coordinator'):
             coordinator.register_eviction(self.eviction)
-        if hasattr(self.loading_policy, 'coordinator'):
+        if self.loading_policy and hasattr(self.loading_policy, 'coordinator'):
             coordinator.register_loading(self.loading_policy)
-        if hasattr(self.prefetch_policy, 'coordinator'):
+        if self.prefetch_policy and hasattr(self.prefetch_policy, 'coordinator'):
             coordinator.register_prefetch(self.prefetch_policy)
+        if self.compression_policy and hasattr(self.compression_policy, 'coordinator'):
+            coordinator.register_compression(self.compression_policy)
 
     def submit_requests(self, requests: List[Request]) -> None:
         """Register requests for simulation.
@@ -268,6 +270,9 @@ class SimulationEngine:
         # ── Wire loading↔prefetch coordination ──
         prefetch_active = len(prefetch_ids) > 0
         if self.loading_policy is not None:
+            # Notify loading policy of predicted blocks (SAVER bridge)
+            if hasattr(self.loading_policy, 'set_predicted_blocks'):
+                self.loading_policy.set_predicted_blocks(prefetch_ids)
             # Notify loading policy of prefetch activity (bidirectional)
             if hasattr(self.loading_policy, 'set_prefetch_state'):
                 prefetch_hits = self.metrics.prefetch_used
@@ -339,6 +344,11 @@ class SimulationEngine:
         rate = evicted_this_call / gpu_cap
         alpha = 0.3
         self._eviction_pressure_ema = alpha * rate + (1 - alpha) * self._eviction_pressure_ema
+
+        # Update loading pressure EMA (promotions from lower tiers to GPU)
+        load_rate = self._load_count_this_step / gpu_cap
+        self._load_pressure_ema = alpha * load_rate + (1 - alpha) * self._load_pressure_ema
+        self._load_count_this_step = 0
 
         # Distribute recompute penalty: GPU time spent on recompute
         # adds to total access latency without increasing access count
@@ -573,6 +583,7 @@ class SimulationEngine:
         If the block is compressed, it is decompressed during promotion
         and the decompression latency is added to the migration cost.
         """
+        self._load_count_this_step += 1
         current_tier = self.hierarchy.locate(block_id)
         if current_tier is None or current_tier == GPU:
             return  # already at top or not in hierarchy
