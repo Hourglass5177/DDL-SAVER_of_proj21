@@ -56,6 +56,23 @@ class SAVERLoadingPolicy(Proj21LoadingPolicy):
         self._prefetch_pressure = signals.get("prefetch_pressure", 0.0)
         self._workload_phase = signals.get("workload_phase", None)
 
+    # ── Connector feedback API (called by Proj21Connector) ──
+    def set_eviction_pressure(self, pressure: float) -> None:
+        """Bridge: connector calls this → we route to coordination signals."""
+        self._eviction_pressure = pressure
+
+    def on_load_result(self, request_id: str, latency_us: float,
+                       was_worth_it: bool) -> None:
+        """Feedback from connector after a LOAD decision."""
+        if not was_worth_it:
+            self._load_regret += 1.0
+
+    def on_recompute_result(self, request_id: str, latency_us: float,
+                            was_worth_it: bool) -> None:
+        """Feedback from connector after a RECOMPUTE decision."""
+        if was_worth_it:
+            self._recompute_regret += 1.0
+
     def should_load(self, hit_tokens: int, total_tokens: int,
                     load_cost_us: float = 0.0, recompute_cost_us: float = 0.0,
                     is_finished: bool = False, is_decode_phase: bool = False,

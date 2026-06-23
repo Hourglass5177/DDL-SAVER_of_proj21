@@ -176,11 +176,13 @@ class SAVEREvictionPolicy(BaseCachePolicy):
         tc = int(tc_str) if tc_str else 16
         ac = self._access_count.get(h, 0)
 
-        # Raw scores
+        # Raw scores using real tag data
         shared = 1.0 / (1.0 + ref_count)
         complete = 3.0 if is_finished > 0.5 else 0.0  # SAVER finished-boost
-        chain = 1.0 / (1.0 + max(0, 0))  # no chain info in real system tags
-        recency = 0.5  # default (no step counter in BaseCachePolicy)
+        # chain: use token_start as proxy — early blocks have more dependents
+        chain = max(0.0, 1.0 - min(1.0, ts / 2048.0))
+        # recency: derived from access_count and position (accesses degrade over time)
+        recency = min(1.0, ac / max(1.0, self._total_evictions * 0.1 + 1))
         frequency = 1.0 / (1.0 + ac)
         cost = 1.0 / (1.0 + tc * 0.1)
         phase = 0.0 if ts < 256 else min(1.0, (ts - 256) / 768.0)

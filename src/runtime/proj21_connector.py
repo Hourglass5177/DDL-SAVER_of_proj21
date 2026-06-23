@@ -250,6 +250,24 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         prefetch_cls = PREFETCH_POLICIES.get(self._proj21_prefetch_name, NoPrefetchPolicy)
         self._proj21_prefetch: Proj21PrefetchPolicy = prefetch_cls()
 
+        # ── SAVER coordinator instantiation ────────────────────────────
+        self._saver_coordinator = None
+        if (self._proj21_load_policy_name.startswith("saver")
+                or self._proj21_prefetch_name.startswith("saver")
+                or eviction_policy.startswith("saver")):
+            try:
+                from src.policy.saver_coordinator import SAVERCoordinator
+                self._saver_coordinator = SAVERCoordinator(num_layers=28)
+                if hasattr(self._proj21_loading, 'coordinator'):
+                    setattr(self._proj21_loading, 'coordinator', self._saver_coordinator)
+                    self._saver_coordinator.register_loading(self._proj21_loading)
+                if hasattr(self._proj21_prefetch, 'coordinator'):
+                    setattr(self._proj21_prefetch, 'coordinator', self._saver_coordinator)
+                    self._saver_coordinator.register_prefetch(self._proj21_prefetch)
+                logger.info("Proj21Connector: SAVERCoordinator initialized")
+            except Exception as e:
+                logger.debug("Proj21Connector: SAVERCoordinator init failed: %s", e)
+
         # ── Push proj21.* config to policy layer BEFORE policy creation ─
         # LMCache creates policies via POLICY_MAPPING[name]() with NO args.
         # Our policies read parameters from the global _proj21_config singleton
@@ -573,6 +591,16 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
                 "Proj21Connector: metadata registry population failed",
                 exc_info=True,
             )
+
+        # ── SAVER coordinator lifecycle ────────────────────────────
+        if self._saver_coordinator is not None:
+            try:
+                self._saver_coordinator.detect_phase(
+                    len(self._active_request_ids))
+                self._saver_coordinator.sync_signals()
+                self._saver_coordinator.step()
+            except Exception:
+                pass
 
         return meta
 
