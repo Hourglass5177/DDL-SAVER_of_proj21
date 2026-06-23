@@ -353,8 +353,10 @@ def main():
                             "cache_hit_rate": result.get("cache_hit_rate"),
                             "tokens_per_sec": result.get("total_tokens_per_sec"),
                             "context_extension": result.get("context_extension_factor"),
+                            "avg_access_latency_ms": result.get("avg_access_latency_ms"),
                             "cpu_pct": result.get("cpu_pct_mean"),
                             "rss_delta_mb": result.get("rss_delta_mb"),
+                            "rss_peak_mb": result.get("rss_peak_mb"),
                             "num_success": result.get("num_success"),
                         })
                     with open(summary_file, "a") as f:
