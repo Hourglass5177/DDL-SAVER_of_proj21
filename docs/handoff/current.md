@@ -1,91 +1,100 @@
 # 当前开发交接
 
-最后更新：2026-06-23（审计修复完成，准备实验室部署）
+最后更新：2026-06-24（SAVER移植完成+WSL2修复+审计）
 
 ## 项目状态总览
 
-gzy分支，领先origin/gzy 13 commits，324测试通过。WSL2验证完毕，**准备迁往实验室Ubuntu 4060Ti 16GB**。
+gzy分支，领先origin/gzy 13 commits，324测试通过。
 
-关键里程碑：Tag管道修复完成 → 成本模型校准完成 → Hybrid维度复活 → 108组全指标矩阵完成 → 5轨审计+修复完成。
+**SAVER算法完整实现**：模拟器5文件+真实系统5文件，已注册到LMCache POLICY_MAPPING。
+
+**WSL2 benchmark恢复**：Lab原生Linux改动（`--wsl` flag default False）破坏WSL2兼容性，已修复（auto-detect `is_wsl()`）。
 
 ## 已完成
 
-### 模拟器策略体系（src/simulator/）
+### SAVER算法（模拟器 + 真实系统双轨实现）
 
-驱逐21种/加载12种/预取12种/放置6种/迁移6种。324测试全通过。
+**模拟器**（`src/simulator/policy/`）：
+- `saver_coordinator.py`：统一协调器，PolyKV逐层预算，3路regret聚合，相位检测
+- `saver_eviction.py`：逐层FTRL权重+ghost regret+RLT随机化+cold-start
+- `saver_loading.py`：频率域分析+动态EG边界+prefetch协调
+- `saver_prefetch.py`：KVFlow链式前瞻+loading-bandwidth共享+PI控制
+- `saver_compression.py`：热分级+逐层压缩预留接口
+- CLI `--saver` flag一键启用三策略联动
 
-### 真实系统策略层（src/runtime/）
+**真实系统**（`src/policy/`）：
+- 同上5个文件，接口适配`BaseCachePolicy`/`Proj21LoadingPolicy`/`Proj21PrefetchPolicy`
+- 通过`PROJ21_POLICIES["proj21-saver"]`、`LOAD_POLICIES["saver-load"]`、`PREFETCH_POLICIES["saver"]`注册
+- `_ensure_saver_imports()`懒加载解决循环导入
 
-`proj21_policy.py`（~1600行）：驱逐17种 + 加载7种 + 预取4种
-`proj21_connector.py`（~720行）：Proj21Connector，子类化LMCacheConnectorV1Dynamic
-
-### 关键修复历程（2026-06-22 ~ 2026-06-23）
-
-| 阶段 | 修复 | commit | 效果 |
-|------|------|--------|------|
-| Tag管道 | 双路径注入+decode更新 | 7941600 | Hybrid从+6%→-22% |
-| 成本模型 | BYTES_PER_TOKEN 8x修正+HF auto-detect | f0048b5 | 加载决策准确 |
-| Hybrid维度 | shared+chain位置启发式 | 9a9f5ee | 7/8维有效信号 |
-| AdaptiveLoad | EG对称反馈+成本代理 | 7106ed1 | EG不再退化 |
-| 资源监控 | 监控vLLM进程非客户端 | e930e55 | RSS/CPU准确 |
-| FIFO Bug | popleft→rotate修复 | 6ae22de | FIFO策略可用 |
-| 审计修复 | 日志+EXP3加速+PCIe可配+基线模式 | 6ae22de | 7项FATAL修5项 |
+**6大创新点**：训练无关在线学习、逐层异构策略、三策略联合优化、频率域加载决策、Phase-adaptive动态边界、KVFlow链式前瞻+Loading带宽共享
 
 ### Benchmark数据
 
-**Batch1**（`docs/test/batch1-analysis.md`）：72组，4E×3L×3S×2A，gpu=0.60/doc=1500/cpu=0.5GB，全部OK
+- **Batch1**：72组（4E×3L×3S×2A），gpu=0.60/doc=1500/cpu=0.5GB，全部OK
+- **Batch2**：108组（4E×3L×3S×3A），gpu=0.55→0.60/doc=2500/cpu=0.3GB/turns=4，重跑7组→108/108OK
+- **真实系统单组验证**：SAVER TTFT=120ms vs LRU 121ms（long-doc-qa, fixed）
 
-**Batch2**（`docs/test/batch2-scenario-comparison.md` + `docs/test/batch2-full-results.md`）：
-- 108组，4E×3L×3S×3A，gpu=0.55/doc=2500/cpu=0.3GB/turns=4
-- 重跑7组失败数据 → 108/108全部OK（merged）
-- 每组展示8项比赛指标：TTFT+E2EL+Cache%+tok/s+CTX+AccLat+CPU%+RSS
+### 关键修复历程
 
-**核心数据（Burst LongDocQA，AlwaysLoad加载）**：
-| 驱逐 | TTFT | vs LRU | CPU% |
-|------|------|--------|------|
-| Greedy | 62ms | -33% | 3% |
-| AdaptiveHybrid | 65ms | -30% | 6% |
-| Hybrid | 76ms | -19% | 7% |
-| LRU（基线） | 93ms | — | 4% |
-
-**最优组合（全部108组）**：Hybrid+HybridLoad=57ms TTFT/340ms E2EL（Burst LongDocQA）
+| 日期 | 修复 | commit |
+|------|------|--------|
+| 06-23 | Tag管道双路径注入+decode更新 | 7941600 |
+| 06-23 | 成本模型8x修正+HF auto-detect | f0048b5 |
+| 06-23 | Hybrid shared+chain维度位置启发式 | 9a9f5ee |
+| 06-23 | AdaptiveLoad EG对称反馈 | 7106ed1 |
+| 06-23 | Batch2完成（108组全指标） | df68ae9 |
+| 06-23 | 5轨审计+12个bug修复 | 6ae22de |
+| 06-23 | SAVER Phase 1-3实现 | 2b5bf44~93b87a3 |
+| 06-24 | SAVER真实系统移植 | ce00233 |
+| 06-24 | 审计：EG regret+coordinator+循环导入修复 | 5c29e34 |
+| 06-24 | WSL2 benchmark恢复（wsl auto-detect） | 78bb74e |
 
 ### 审计报告
 
-`docs/audit/comprehensive-review-2026-06-23.md`：5轨并行审计，7 FATAL + 10 HIGH findings，比赛评分卡。
+`docs/audit/comprehensive-review-2026-06-23.md`：5轨并行审计，7 FATAL（5已修复）+ 10 HIGH（6已修复）。比赛加权总分57/100，目标75+。
+
+### 模拟器真实化
+
+- `KVBlock.__post_init__`：token_start→pseudo-layer推理
+- 新增属性：`content_type`, `attention_importance`, `predicted_reuse`
 
 ## 待办（优先级排序）
 
-### 🔴 最优先：实验室部署+跑基线（抵达立即执行）
-1. 部署环境到实验室Ubuntu 4060Ti 16GB（详见 CLAUDE-UBUNTU.md）
-2. 跑基线数据（LMCache原生LRU 9组 ~30min）— 代码已就绪在`run_batch_core.py`的BASELINES
-3. 跑完整Batch3（108+9=117组 ~4h）— 含baseline+修复后指标
+### 🔴 最优先
+1. **跑外部基线**（LMCache原生LRU 9组）→ 批跑`BASELINES`已就绪，`python experiments/run_batch_core.py`
+2. **实验室4060Ti 16GB正式测试** → 详见`CLAUDE-UBUNTU.md`（手动维护）
+3. **SAVER真实系统全场景对比** → `proj21-saver + saver-load` vs LRU在3场景3到达下
 
 ### 🟡 重要
-4. 写系统开销分析文档（CPU%/迁移延迟/内存消耗的完整分析）
-5. 实验室16GB显存下跑更高压力配置（gpu=0.35极限测试）
-6. P95延迟统计
+4. 系统开销分析文档（CPU%/迁移延迟/内存）
+5. P95延迟统计
+6. 消融实验（逐组件disable验证贡献）
 
 ### 🟢 增强
 7. SGLang烟测（通用性评分）
-8. 消融实验文档
-9. 最终比赛材料（PPT+视频）
+8. 最终比赛材料（PPT+视频）
+9. 压缩算法真实系统集成
 
 ## 环境信息
 
-**WSL2**：RTX 4060 Laptop 8GB, CUDA 13.2, vLLM 0.23.0, LMCache 0.4.7, Python 3.12, Qwen3-1.7B已下载
-**实验室**：RTX 4060 Ti 16GB, Ubuntu原生Linux（待部署，详见CLAUDE-UBUNTU.md）
+| 环境 | GPU | 状态 |
+|------|-----|------|
+| WSL2笔记本 | RTX 4060 Laptop 8GB | 324测试通过，benchmark可用但需GPU重启 |
+| 实验室Ubuntu | RTX 4060 Ti 16GB | 环境已部署，待跑全量矩阵 |
 
 ## 关键文件索引
 
-| 文件 | 内容 | 说明 |
+| 文件 | 内容 | 行数 |
 |------|------|------|
-| `src/runtime/proj21_policy.py` | 17驱逐+7加载+4预取 | ~1600行 |
-| `src/runtime/proj21_connector.py` | Proj21Connector | ~720行 |
-| `src/runtime/proj21_lmcache_bench.py` | 主力Benchmark | 588行，CORPUS+到达调度+并发+指标 |
-| `experiments/run_batch_core.py` | 批跑编排器 | 含BASELINES基线模式 |
-| `docs/audit/comprehensive-review-2026-06-23.md` | 全面审计报告 | 7FATAL+10HIGH+评分卡 |
-| `docs/test/batch2-full-results.md` | 108组完整数据表 | 全部8项指标 |
-| `docs/test/batch2-scenario-comparison.md` | 分场景对比 | 9截面逐组对比 |
-| `docs/test/benchmark-matrix.md` | 测试矩阵 | 压力配置+分批计划 |
-| `CLAUDE-UBUNTU.md` | 实验室任务清单 | （待创建，见根目录） |
+| `src/policy/saver_coordinator.py` | SAVER真实系统协调器 | 130 |
+| `src/policy/saver_eviction.py` | SAVER真实系统驱逐策略 | 195 |
+| `src/policy/saver_loading.py` | SAVER真实系统加载策略 | 105 |
+| `src/policy/saver_prefetch.py` | SAVER真实系统预取策略 | 100 |
+| `src/runtime/proj21_policy.py` | 17驱逐+7加载+4预取+SAVER注册 | ~1900 |
+| `src/runtime/proj21_connector.py` | Proj21Connector+SAVER协调器 | ~740 |
+| `src/runtime/gpu_cleanup.py` | GPU自动清理工具 | 85 |
+| `experiments/run_batch_core.py` | 批跑编排器（含BASELINES基线模式） | ~400 |
+| `docs/audit/comprehensive-review-2026-06-23.md` | 全面审计报告 | 158 |
+| `docs/test/batch2-full-results.md` | 108组完整数据表 | 118 |
+| `docs/test/batch2-scenario-comparison.md` | 分场景对比 | 165 |
