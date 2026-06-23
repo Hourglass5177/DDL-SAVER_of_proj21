@@ -1,8 +1,8 @@
 """Tests for real-system policy layer (proj21_policy.py).
 
 Covers MetadataRegistry, _parse_tag fallback, all 17 eviction policies,
-5 loading policies, and 4 prefetch policies.  Uses a minimal mock
-CacheEngineKey so tests run without LMCache import.
+7 loading policies, 4 prefetch policies, and 6 compression policies.
+Uses a minimal mock CacheEngineKey so tests run without LMCache import.
 """
 
 from __future__ import annotations
@@ -813,5 +813,283 @@ class TestAdaptiveHybridEdgeCases:
         for _ in range(30):
             p.update_on_hit(k, cd)
         assert p._eviction_count == 0  # EXP3: triggered by evictions, not hits
+
+
+# ═══════════════════════════════════════════════════════════════════════
+#  Compression policy tests
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestCompressionHeatTracker:
+    """Tests for _CompressionHeatTracker used by heat-graded strategies."""
+
+    def test_initial_state(self):
+        from src.runtime.proj21_policy import _CompressionHeatTracker
+        ht = _CompressionHeatTracker(max_tracked=100)
+        assert ht.get_access_count("unknown") == 0
+        assert ht.get_last_access("unknown") == 0.0
+        assert ht.stats()["tracked_blocks"] == 0
+
+    def test_record_and_retrieve(self):
+        from src.runtime.proj21_policy import _CompressionHeatTracker
+        ht = _CompressionHeatTracker(max_tracked=100)
+        ht.record_access("blk1")
+        assert ht.get_access_count("blk1") == 1
+        ht.record_access("blk1")
+        assert ht.get_access_count("blk1") == 2
+
+    def test_idle_seconds(self):
+        from src.runtime.proj21_policy import _CompressionHeatTracker
+        ht = _CompressionHeatTracker(max_tracked=100)
+        ht.record_access("blk1")
+        # Immediately after access, idle time should be near 0
+        idle = ht.get_idle_seconds("blk1")
+        assert idle < 1.0
+
+    def test_heat_score_range(self):
+        from src.runtime.proj21_policy import _CompressionHeatTracker
+        ht = _CompressionHeatTracker(max_tracked=100)
+        ht.record_access("blk1")
+        score = ht.get_heat_score("blk1")
+        assert 0.0 <= score <= 1.0
+
+    def test_classify_hot_warm_cold(self):
+        from src.runtime.proj21_policy import _CompressionHeatTracker
+        ht = _CompressionHeatTracker(max_tracked=100)
+        # Newly accessed → recency high → should be hot
+        ht.record_access("hot_blk")
+        for _ in range(9):  # 10 total accesses
+            ht.record_access("hot_blk")
+        assert ht.classify("hot_blk", hot_threshold=0.6, warm_threshold=0.3) == "hot"
+
+        # Unknown block → no accesses → should be cold
+        assert ht.classify("cold_blk", hot_threshold=0.6, warm_threshold=0.3) == "cold"
+
+    def test_max_tracked_eviction(self):
+        from src.runtime.proj21_policy import _CompressionHeatTracker
+        ht = _CompressionHeatTracker(max_tracked=3)
+        for i in range(10):
+            ht.record_access(f"blk{i}")
+        assert ht.stats()["tracked_blocks"] == 3
+
+
+class TestProj21NoCompression:
+    def test_never_compress(self):
+        from src.runtime.proj21_policy import Proj21NoCompression
+        p = Proj21NoCompression()
+        k = make_key("h1")
+        assert p.should_compress(k, target_tier=0) is False
+        assert p.should_compress(k, target_tier=1) is False
+        assert p.should_compress(k, target_tier=2) is False
+
+    def test_config_is_placeholder(self):
+        from src.runtime.proj21_policy import Proj21NoCompression
+        p = Proj21NoCompression()
+        cfg = p.compression_config(make_key("h1"), target_tier=1)
+        assert cfg["method"] == "per_tensor"
+        assert cfg["bits"] == 8
+
+
+class TestProj21UniformCompression:
+    def test_compress_on_cpu_only(self):
+        from src.runtime.proj21_policy import Proj21UniformCompression
+        p = Proj21UniformCompression(method="per_tensor", bits=8)
+        k = make_key("h1")
+        assert p.should_compress(k, target_tier=0) is False  # GPU
+        assert p.should_compress(k, target_tier=1) is True   # CPU
+        assert p.should_compress(k, target_tier=2) is True   # NVMe
+
+    def test_config_matches_constructor(self):
+        from src.runtime.proj21_policy import Proj21UniformCompression
+        p = Proj21UniformCompression(method="kivi_asymmetric", bits=4)
+        cfg = p.compression_config(make_key("h1"), target_tier=1)
+        assert cfg["method"] == "kivi_asymmetric"
+        assert cfg["bits"] == 4
+
+    def test_compress_count_increments(self):
+        from src.runtime.proj21_policy import Proj21UniformCompression
+        p = Proj21UniformCompression()
+        assert p.get_stats()["compress_count"] == 0
+        p.compression_config(make_key("h1"), target_tier=1)
+        p.compression_config(make_key("h2"), target_tier=1)
+        assert p.get_stats()["compress_count"] == 2
+
+
+class TestProj21LRUGradedCompression:
+    def test_never_compress_but_tracks(self):
+        from src.runtime.proj21_policy import Proj21LRUGradedCompression
+        p = Proj21LRUGradedCompression()
+        k1 = make_key("h1")
+        assert p.should_compress(k1, target_tier=1) is False
+        p.on_access(k1)
+        assert p.tracker.get_access_count("h1") == 1
+
+
+class TestProj21HeatThresholdFixed:
+    def test_hot_blocks_not_compressed(self):
+        from src.runtime.proj21_policy import Proj21HeatThresholdFixed
+        p = Proj21HeatThresholdFixed(hot_threshold=0.5, warm_threshold=0.2)
+        k = make_key("hot_blk")
+        for _ in range(10):
+            p.on_access(k)
+        assert p.should_compress(k, target_tier=1) is False
+
+    def test_cold_blocks_compressed(self):
+        from src.runtime.proj21_policy import Proj21HeatThresholdFixed
+        p = Proj21HeatThresholdFixed(hot_threshold=0.5, warm_threshold=0.2)
+        k = make_key("cold_blk")  # never accessed
+        assert p.should_compress(k, target_tier=1) is True
+
+    def test_gpu_never_compressed(self):
+        from src.runtime.proj21_policy import Proj21HeatThresholdFixed
+        p = Proj21HeatThresholdFixed()
+        k = make_key("cold_blk")
+        assert p.should_compress(k, target_tier=0) is False
+
+
+class TestProj21HeatThresholdDynamic:
+    def test_hot_no_compress(self):
+        from src.runtime.proj21_policy import Proj21HeatThresholdDynamic
+        p = Proj21HeatThresholdDynamic(hot_threshold=0.4, warm_threshold=0.1)
+        k = make_key("hot_blk")
+        for _ in range(10):
+            p.on_access(k)
+        assert p.should_compress(k, target_tier=1) is False
+
+    def test_warm_uses_warm_bits(self):
+        from src.runtime.proj21_policy import Proj21HeatThresholdDynamic
+        p = Proj21HeatThresholdDynamic(warm_bits=8, cold_bits=4,
+                                       hot_threshold=0.9, warm_threshold=0.0)
+        k = make_key("warm_blk")
+        p.on_access(k)  # one access → warm (above 0.0, below 0.9)
+        cfg = p.compression_config(k, target_tier=1)
+        assert cfg["bits"] == 8
+
+    def test_cold_uses_cold_bits(self):
+        from src.runtime.proj21_policy import Proj21HeatThresholdDynamic
+        p = Proj21HeatThresholdDynamic(warm_bits=8, cold_bits=4)
+        k = make_key("cold_blk")  # never accessed
+        cfg = p.compression_config(k, target_tier=1)
+        assert cfg["bits"] == 4
+
+
+class TestProj21TierBoundCompression:
+    def test_gpu_no_compress(self):
+        from src.runtime.proj21_policy import Proj21TierBoundCompression
+        p = Proj21TierBoundCompression()
+        k = make_key("h1")
+        assert p.should_compress(k, target_tier=0) is False
+
+    def test_cpu_int8(self):
+        from src.runtime.proj21_policy import Proj21TierBoundCompression
+        p = Proj21TierBoundCompression(cpu_bits=8, nvme_bits=4)
+        k = make_key("h1")
+        assert p.should_compress(k, target_tier=1) is True
+        cfg = p.compression_config(k, target_tier=1)
+        assert cfg["bits"] == 8
+
+    def test_nvme_int4(self):
+        from src.runtime.proj21_policy import Proj21TierBoundCompression
+        p = Proj21TierBoundCompression(cpu_bits=8, nvme_bits=4)
+        k = make_key("h1")
+        assert p.should_compress(k, target_tier=2) is True
+        cfg = p.compression_config(k, target_tier=2)
+        assert cfg["bits"] == 4
+
+    def test_tracks_access(self):
+        from src.runtime.proj21_policy import Proj21TierBoundCompression
+        p = Proj21TierBoundCompression()
+        k = make_key("h1")
+        p.on_access(k)
+        assert p.tracker.get_access_count("h1") == 1
+
+
+class TestGetCompressionPolicy:
+    def test_valid_names(self):
+        from src.runtime.proj21_policy import (
+            get_compression_policy,
+            Proj21NoCompression,
+            Proj21UniformCompression,
+            Proj21LRUGradedCompression,
+            Proj21HeatThresholdFixed,
+            Proj21HeatThresholdDynamic,
+            Proj21TierBoundCompression,
+        )
+        assert isinstance(get_compression_policy("none"), Proj21NoCompression)
+        assert isinstance(get_compression_policy("uniform-int8"), Proj21UniformCompression)
+        assert isinstance(get_compression_policy("lru-graded"), Proj21LRUGradedCompression)
+        assert isinstance(get_compression_policy("heat-fixed"), Proj21HeatThresholdFixed)
+        assert isinstance(get_compression_policy("heat-dynamic"), Proj21HeatThresholdDynamic)
+        assert isinstance(get_compression_policy("tier-bound"), Proj21TierBoundCompression)
+
+    def test_lambda_entries_produce_correct_types(self):
+        from src.runtime.proj21_policy import (
+            get_compression_policy,
+            Proj21UniformCompression,
+            Proj21HeatThresholdFixed,
+            Proj21HeatThresholdDynamic,
+            Proj21TierBoundCompression,
+        )
+        # Lambda entries: uniform-kivi-int8
+        p = get_compression_policy("uniform-kivi-int8")
+        assert isinstance(p, Proj21UniformCompression)
+        assert p.method == "kivi_asymmetric"
+        assert p.bits == 8
+
+        # heat-fixed-kivi
+        p = get_compression_policy("heat-fixed-kivi")
+        assert isinstance(p, Proj21HeatThresholdFixed)
+        assert p.method == "kivi_asymmetric"
+
+        # heat-dynamic-kivi
+        p = get_compression_policy("heat-dynamic-kivi")
+        assert isinstance(p, Proj21HeatThresholdDynamic)
+        assert p.method == "kivi_asymmetric"
+
+        # tier-bound-kivi
+        p = get_compression_policy("tier-bound-kivi")
+        assert isinstance(p, Proj21TierBoundCompression)
+        assert p.method == "kivi_asymmetric"
+
+    def test_invalid_name_raises(self):
+        from src.runtime.proj21_policy import get_compression_policy
+        import pytest
+        with pytest.raises(ValueError, match="Unknown compression policy"):
+            get_compression_policy("nonexistent")
+
+
+class TestCompressionPolicyEndToEnd:
+    """Integration-style: access tracking → heat classification → decision."""
+
+    def test_frequent_access_makes_block_hot(self):
+        from src.runtime.proj21_policy import Proj21HeatThresholdFixed
+        p = Proj21HeatThresholdFixed(hot_threshold=0.5, warm_threshold=0.2)
+        k = make_key("frequent")
+        for _ in range(15):
+            p.on_access(k)
+        assert p.should_compress(k, target_tier=1) is False  # hot → no compress
+
+    def test_no_access_makes_block_cold(self):
+        from src.runtime.proj21_policy import Proj21HeatThresholdFixed
+        p = Proj21HeatThresholdFixed(hot_threshold=0.5, warm_threshold=0.2)
+        k = make_key("never_touched")
+        assert p.should_compress(k, target_tier=1) is True  # cold → compress
+
+    def test_policy_stats_reporting(self):
+        from src.runtime.proj21_policy import (
+            Proj21NoCompression,
+            Proj21UniformCompression,
+            Proj21HeatThresholdDynamic,
+            Proj21TierBoundCompression,
+        )
+        for p in [
+            Proj21NoCompression(),
+            Proj21UniformCompression(),
+            Proj21HeatThresholdDynamic(),
+            Proj21TierBoundCompression(),
+        ]:
+            stats = p.get_stats()
+            assert "type" in stats
+            assert isinstance(stats["type"], str)
 
 
