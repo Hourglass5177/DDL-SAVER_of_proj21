@@ -349,6 +349,25 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
                 kv_config["kv_connector_extra_config"]["lmcache.local_disk"] = "tmp/lmcache-baseline"
                 kv_config["kv_connector_extra_config"]["lmcache.max_local_disk_size"] = 2.0
             cmd.extend(["--kv-transfer-config", json.dumps(kv_config)])
+    elif getattr(args, 'connector_mode', 'lmcache') == 'offload':
+        # Offload mode: vLLM-native OffloadingConnector
+        # Custom spec registered at import time (in _vllm_serve_wsl or vllm serve)
+        # via PROJ21_PRELOAD_OFFLOAD_SPEC env var — no spec_module_path needed
+        cpu_bytes = int(lmcache_cpu_gb * 1024**3)
+        is_saver = "saver" in args.policy
+        kv_config = {
+            "kv_connector": "OffloadingConnector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "cpu_bytes_to_use": cpu_bytes,
+                "eviction_policy": "proj21-saver" if is_saver else "lru",
+                "block_size": 16,
+                "offload_prompt_only": False,
+            },
+        }
+        if is_saver:
+            kv_config["kv_connector_extra_config"]["spec_name"] = "Proj21TieringOffloadingSpec"
+        cmd.extend(["--kv-transfer-config", json.dumps(kv_config)])
     else:
         kv_config = {
             "kv_connector": "Proj21Connector",
@@ -622,6 +641,9 @@ def parse_args():
     p.add_argument("--baseline-mode", default=None,
                    choices=["apc", "lmcache-cpu", "lmcache-file"],
                    help="Run baseline (no Proj21Connector) for comparison")
+    p.add_argument("--connector-mode", default="lmcache",
+                   choices=["lmcache", "offload"],
+                   help="Connector type: lmcache (default) or offload (vLLM-native GPU→CPU)")
     p.add_argument("--compare-to", default=None,
                    help="Path to baseline JSON result for relative metrics")
     p.add_argument("--wsl", action="store_true",
@@ -648,6 +670,9 @@ def main():
     env.setdefault("GLOO_SOCKET_IFNAME", "lo")
     env.setdefault("NCCL_SOCKET_IFNAME", "lo")
     env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    # Preload offload spec for SAVER in offload mode
+    if getattr(args, 'connector_mode', 'lmcache') == 'offload' and "saver" in args.policy:
+        env["PROJ21_PRELOAD_OFFLOAD_SPEC"] = "1"
     cmd = build_server_cmd(args)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
                            cwd=str(_REPO_ROOT))
