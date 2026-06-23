@@ -1,17 +1,23 @@
-"""Proj21 policy layer — LMCache BaseCachePolicy subclasses.
+"""Proj21 policy layer — LMCache BaseCachePolicy subclasses + compression.
 
-Translates simulator eviction strategies to LMCache's cache policy
-interface.  Registered into LMCache's ``POLICY_MAPPING`` at import time
-so that connecting via ``kv_connector_extra_config`` with
+Translates simulator eviction / loading / prefetch / compression strategies
+to LMCache's cache policy interface.  Registered into LMCache's
+``POLICY_MAPPING`` at import time so that connecting via
+``kv_connector_extra_config`` with
 
     proj21.eviction_policy = "proj21-hybrid"   (or any other key)
+    proj21.compression_policy = "heat-dynamic"
 
-automatically selects our custom policy.
+automatically selects our custom policies.
 
 Architecture:
     This file is independent of vLLM — it depends only on LMCache.
     ``proj21_connector.py`` reads configuration and triggers policy
     selection, but the policy logic lives here.
+
+    Compression policies operate at the DECISION level — they return
+    configuration dicts consumed by ``proj21_serde.py`` (LMCache serde
+    layer).  Actual tensor quantization is handled by the serde layer.
 """
 
 from __future__ import annotations
@@ -1817,6 +1823,413 @@ PREFETCH_POLICIES: dict[str, type[Proj21PrefetchPolicy]] = {
     "priority-aware": PriorityAwarePrefetchPolicy,
     "adaptive": AdaptivePrefetchPolicy,
 }
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Compression policy layer — ported from simulator (P1-1)
+# ═══════════════════════════════════════════════════════════════════════
+#
+# Compression policies decide WHETHER and HOW to compress KV blocks
+# during store to CPU/NVMe.  They operate at the DECISION level —
+# returning configuration dicts consumed by ``proj21_serde.py``.
+#
+# Integration flow:
+#   1. Connector calls should_compress() before blocks enter store path
+#   2. If True, compression_config() returns {method, bits}
+#   3. Config is attached to blocks as metadata tags
+#   4. Proj21Serializer.serialize() reads tags → applies quantization
+#   5. Proj21Deserializer.deserialize() reads tags → dequantizes
+#   6. Cost model reads tags → adjusts bandwidth estimates
+#
+# Direction A: Uniform strategies (NoCompression, UniformCompression)
+# Direction B: Heat-graded strategies (LRUGraded, HeatThreshold*,
+#              TierBound) using _CompressionHeatTracker
+
+
+class _CompressionHeatTracker:
+    """Per-block access tracker for heat-graded compression decisions.
+
+    Tracks access count and last-access time per block hash.
+    Uses OrderedDict with bounded capacity to limit memory.
+    """
+
+    def __init__(self, max_tracked: int = 10000) -> None:
+        self._max_tracked = max_tracked
+        # OrderedDict: block_hash → [access_count, last_access_time]
+        self._entries: OrderedDict[Any, list[Any]] = OrderedDict()
+
+    def record_access(self, block_hash: Any) -> None:
+        now = time.time()
+        if block_hash in self._entries:
+            entry = self._entries.pop(block_hash)
+            entry[0] += 1
+            entry[1] = now
+        else:
+            entry = [1, now]
+        self._entries[block_hash] = entry
+        while len(self._entries) > self._max_tracked:
+            self._entries.popitem(last=False)
+
+    def get_access_count(self, block_hash: Any) -> int:
+        entry = self._entries.get(block_hash)
+        return entry[0] if entry else 0
+
+    def get_last_access(self, block_hash: Any) -> float:
+        entry = self._entries.get(block_hash)
+        return entry[1] if entry else 0.0
+
+    def get_idle_seconds(self, block_hash: Any, now: float | None = None) -> float:
+        if now is None:
+            now = time.time()
+        last = self.get_last_access(block_hash)
+        if last == 0.0:
+            return float('inf')
+        return max(0.0, now - last)
+
+    def get_heat_score(self, block_hash: Any, now: float | None = None,
+                       freq_weight: float = 0.5,
+                       recency_weight: float = 0.5) -> float:
+        """Composite heat score in [0, 1].  Higher = hotter.
+
+        Combines frequency (how often accessed) and recency (how
+        recently accessed) with exponential decay (half-life ~50 s).
+        """
+        if now is None:
+            now = time.time()
+        count = self.get_access_count(block_hash)
+        idle = self.get_idle_seconds(block_hash, now)
+
+        # Frequency: cap at 10 accesses → score 1.0
+        freq_score = min(1.0, count / 10.0)
+        # Recency: exponential decay with 50 s half-life
+        recency_score = 2.0 ** (-idle / 50.0) if idle < float('inf') else 0.0
+
+        return freq_weight * freq_score + recency_weight * recency_score
+
+    def classify(self, block_hash: Any,
+                 hot_threshold: float = 0.6,
+                 warm_threshold: float = 0.3,
+                 now: float | None = None) -> str:
+        """Classify block as 'hot', 'warm', or 'cold'."""
+        score = self.get_heat_score(block_hash, now)
+        if score >= hot_threshold:
+            return "hot"
+        elif score >= warm_threshold:
+            return "warm"
+        return "cold"
+
+    def stats(self) -> dict[str, Any]:
+        if not self._entries:
+            return {"tracked_blocks": 0, "avg_access_count": 0.0}
+        total = sum(e[0] for e in self._entries.values())
+        return {
+            "tracked_blocks": len(self._entries),
+            "avg_access_count": round(total / max(1, len(self._entries)), 2),
+        }
+
+
+class Proj21CompressionPolicy:
+    """Abstract compression decision policy.
+
+    Decides WHETHER and HOW to compress KV blocks during store/load.
+    Does NOT manipulate tensors directly — returns configuration that
+    the LMCache serde layer (Proj21Serde) consumes.
+
+    Lifecycle hooks (called by connector):
+        on_access(key)       — cache hit → heat tracking
+        should_compress(key, target_tier) — before store
+        compression_config(key, target_tier) — compression parameters
+        on_evict(key)        — block evicted
+    """
+
+    def should_compress(self, key: Any, target_tier: int) -> bool:
+        """Return True if this block should be compressed when stored.
+
+        Args:
+            key: CacheEngineKey or duck-typed equivalent.
+            target_tier: 0=GPU, 1=CPU, 2=NVMe/disk.
+        """
+        raise NotImplementedError
+
+    def compression_config(self, key: Any, target_tier: int) -> dict[str, Any]:
+        """Return compression configuration for the serde layer.
+
+        Returns:
+            {"method": str, "bits": int}
+            method ∈ {"per_tensor", "per_channel", "per_token", "kivi_asymmetric"}
+            bits ∈ {8, 4, 2}
+        """
+        raise NotImplementedError
+
+    def on_access(self, key: Any) -> None:
+        """Record a cache access (for heat tracking)."""
+        pass
+
+    def on_evict(self, key: Any) -> None:
+        """Record an eviction."""
+        pass
+
+    def get_stats(self) -> dict[str, Any]:
+        """Return policy statistics for monitoring."""
+        return {"type": self.__class__.__name__}
+
+
+# ── Direction A: Uniform Strategies ──────────────────────────────────
+
+
+class Proj21NoCompression(Proj21CompressionPolicy):
+    """Baseline: never compress.  All blocks stored at full precision."""
+
+    def should_compress(self, key: Any, target_tier: int) -> bool:
+        return False
+
+    def compression_config(self, key: Any, target_tier: int) -> dict[str, Any]:
+        return {"method": "per_tensor", "bits": 8}  # unused
+
+
+class Proj21UniformCompression(Proj21CompressionPolicy):
+    """Always compress every block moved to CPU/NVMe with fixed method/bits.
+
+    GPU blocks (target_tier=0) are never compressed.
+    """
+
+    def __init__(self, method: str = "per_tensor", bits: int = 8) -> None:
+        self.method = method
+        self.bits = bits
+        self._compress_count: int = 0
+
+    def should_compress(self, key: Any, target_tier: int) -> bool:
+        if target_tier == 0:  # GPU: never compress
+            return False
+        return True
+
+    def compression_config(self, key: Any, target_tier: int) -> dict[str, Any]:
+        self._compress_count += 1
+        return {"method": self.method, "bits": self.bits}
+
+    def get_stats(self) -> dict[str, Any]:
+        return {
+            "type": "UniformCompression",
+            "method": self.method,
+            "bits": self.bits,
+            "compress_count": self._compress_count,
+        }
+
+
+# ── Direction B: Heat-Graded Strategies ──────────────────────────────
+
+
+class Proj21LRUGradedCompression(Proj21CompressionPolicy):
+    """Heat-tracked LRU grading — track heat but never compress.
+
+    Serves as the baseline for heat-graded strategies: all tracking
+    infrastructure is active, but compression is off.  Compare against
+    this to isolate the effect of compression from tracking overhead.
+    """
+
+    def __init__(self) -> None:
+        self.tracker = _CompressionHeatTracker()
+
+    def should_compress(self, key: Any, target_tier: int) -> bool:
+        return False  # Never compress — baseline
+
+    def compression_config(self, key: Any, target_tier: int) -> dict[str, Any]:
+        return {"method": "per_tensor", "bits": 8}  # unused
+
+    def on_access(self, key: Any) -> None:
+        self.tracker.record_access(_kh(key))
+
+    def get_stats(self) -> dict[str, Any]:
+        return {"type": "LRUGradedCompression", **self.tracker.stats()}
+
+
+class Proj21HeatThresholdFixed(Proj21CompressionPolicy):
+    """Hot/cold threshold + fixed compression.
+
+    Hot blocks (heat_score ≥ hot_threshold): no compression.
+    Cold blocks (heat_score < warm_threshold): always compressed.
+    Warm blocks: treated as hot by default (configurable).
+
+    GPU blocks are never compressed regardless of heat.
+    """
+
+    def __init__(self, method: str = "per_tensor", bits: int = 8,
+                 hot_threshold: float = 0.6, warm_threshold: float = 0.3,
+                 compress_warm: bool = False) -> None:
+        self.tracker = _CompressionHeatTracker()
+        self.method = method
+        self.bits = bits
+        self.hot_threshold = hot_threshold
+        self.warm_threshold = warm_threshold
+        self.compress_warm = compress_warm
+
+    def should_compress(self, key: Any, target_tier: int) -> bool:
+        if target_tier == 0:
+            return False
+        grade = self.tracker.classify(
+            _kh(key), self.hot_threshold, self.warm_threshold,
+        )
+        if grade == "hot":
+            return False
+        if grade == "warm":
+            return self.compress_warm
+        return True  # cold
+
+    def compression_config(self, key: Any, target_tier: int) -> dict[str, Any]:
+        return {"method": self.method, "bits": self.bits}
+
+    def on_access(self, key: Any) -> None:
+        self.tracker.record_access(_kh(key))
+
+    def get_stats(self) -> dict[str, Any]:
+        return {
+            "type": "HeatThresholdFixed",
+            "method": self.method, "bits": self.bits,
+            "hot_threshold": self.hot_threshold,
+            "warm_threshold": self.warm_threshold,
+            "compress_warm": self.compress_warm,
+            **self.tracker.stats(),
+        }
+
+
+class Proj21HeatThresholdDynamic(Proj21CompressionPolicy):
+    """Hot/cold threshold + dynamic precision.
+
+    The colder a block, the more aggressively it's compressed:
+      - hot  → no compression
+      - warm → int8
+      - cold → int4 (or 2bit)
+
+    Uses KIVI-asymmetric by default for better precision per bit.
+    """
+
+    def __init__(self, method: str = "kivi_asymmetric",
+                 hot_threshold: float = 0.6, warm_threshold: float = 0.3,
+                 warm_bits: int = 8, cold_bits: int = 4) -> None:
+        self.tracker = _CompressionHeatTracker()
+        self.method = method
+        self.hot_threshold = hot_threshold
+        self.warm_threshold = warm_threshold
+        self.warm_bits = warm_bits
+        self.cold_bits = cold_bits
+
+    def should_compress(self, key: Any, target_tier: int) -> bool:
+        if target_tier == 0:
+            return False
+        grade = self.tracker.classify(
+            _kh(key), self.hot_threshold, self.warm_threshold,
+        )
+        return grade != "hot"
+
+    def compression_config(self, key: Any, target_tier: int) -> dict[str, Any]:
+        grade = self.tracker.classify(
+            _kh(key), self.hot_threshold, self.warm_threshold,
+        )
+        if grade == "warm":
+            return {"method": self.method, "bits": self.warm_bits}
+        return {"method": self.method, "bits": self.cold_bits}
+
+    def on_access(self, key: Any) -> None:
+        self.tracker.record_access(_kh(key))
+
+    def get_stats(self) -> dict[str, Any]:
+        return {
+            "type": "HeatThresholdDynamic",
+            "method": self.method,
+            "warm_bits": self.warm_bits, "cold_bits": self.cold_bits,
+            "hot_threshold": self.hot_threshold,
+            "warm_threshold": self.warm_threshold,
+            **self.tracker.stats(),
+        }
+
+
+class Proj21TierBoundCompression(Proj21CompressionPolicy):
+    """Tier-based precision assignment.
+
+    Compression is determined solely by which tier the block is stored in:
+      - GPU (tier 0) → no compression (always full precision)
+      - CPU (tier 1) → int8 compression
+      - NVMe/disk (tier 2) → int4 or 2bit compression
+
+    Contrasts with heat-based: ignores access patterns entirely and
+    uses fixed precision per storage layer.  This matches the intuition
+    that further tiers have higher latency → compression overhead is
+    amortized more easily.
+    """
+
+    def __init__(self, method: str = "kivi_asymmetric",
+                 cpu_bits: int = 8, nvme_bits: int = 4) -> None:
+        self.tracker = _CompressionHeatTracker()
+        self.method = method
+        self.cpu_bits = cpu_bits
+        self.nvme_bits = nvme_bits
+
+    def should_compress(self, key: Any, target_tier: int) -> bool:
+        if target_tier == 0:
+            return False
+        return True  # Always compress in CPU/NVMe
+
+    def compression_config(self, key: Any, target_tier: int) -> dict[str, Any]:
+        if target_tier >= 2:
+            return {"method": self.method, "bits": self.nvme_bits}
+        return {"method": self.method, "bits": self.cpu_bits}
+
+    def on_access(self, key: Any) -> None:
+        self.tracker.record_access(_kh(key))
+
+    def get_stats(self) -> dict[str, Any]:
+        return {
+            "type": "TierBoundCompression",
+            "method": self.method,
+            "cpu_bits": self.cpu_bits, "nvme_bits": self.nvme_bits,
+            **self.tracker.stats(),
+        }
+
+
+COMPRESSION_POLICIES: dict[str, Any] = {
+    "none": Proj21NoCompression,
+    "uniform-int8": lambda: Proj21UniformCompression(method="per_tensor", bits=8),
+    "uniform-int4": lambda: Proj21UniformCompression(method="per_tensor", bits=4),
+    "uniform-kivi-int8": lambda: Proj21UniformCompression(method="kivi_asymmetric", bits=8),
+    "uniform-kivi-int4": lambda: Proj21UniformCompression(method="kivi_asymmetric", bits=4),
+    "lru-graded": Proj21LRUGradedCompression,
+    "heat-fixed": Proj21HeatThresholdFixed,
+    "heat-fixed-kivi": lambda: Proj21HeatThresholdFixed(method="kivi_asymmetric", bits=8),
+    "heat-dynamic": Proj21HeatThresholdDynamic,
+    "heat-dynamic-kivi": lambda: Proj21HeatThresholdDynamic(method="kivi_asymmetric"),
+    "heat-dynamic-aggressive": lambda: Proj21HeatThresholdDynamic(
+        method="kivi_asymmetric", warm_bits=4, cold_bits=2,
+    ),
+    "tier-bound": Proj21TierBoundCompression,
+    "tier-bound-kivi": lambda: Proj21TierBoundCompression(method="kivi_asymmetric"),
+    "tier-bound-aggressive": lambda: Proj21TierBoundCompression(
+        method="kivi_asymmetric", cpu_bits=4, nvme_bits=2,
+    ),
+}
+
+
+def get_compression_policy(name: str = "none", **kwargs: Any) -> Proj21CompressionPolicy:
+    """Factory for compression policies.
+
+    Args:
+        name: Policy name from COMPRESSION_POLICIES registry.
+        **kwargs: Override arguments passed to the policy constructor.
+
+    Returns:
+        A Proj21CompressionPolicy instance.
+
+    Raises:
+        ValueError: If *name* is not in the registry.
+    """
+    factory = COMPRESSION_POLICIES.get(name)
+    if factory is None:
+        raise ValueError(
+            f"Unknown compression policy '{name}'. "
+            f"Available: {list(COMPRESSION_POLICIES.keys())}"
+        )
+    if callable(factory) and not isinstance(factory, type):
+        return factory()
+    return factory(**kwargs) if kwargs else factory()
 
 
 # ── policy registry ──────────────────────────────────────────────────

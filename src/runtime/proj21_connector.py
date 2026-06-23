@@ -77,16 +77,20 @@ from vllm.logger import init_logger
 from lmcache.integration.vllm.lmcache_connector_v1 import LMCacheConnectorV1Dynamic
 
 from src.runtime.proj21_policy import (
+    COMPRESSION_POLICIES,
     LOAD_POLICIES,
     PREFETCH_POLICIES,
+    Proj21CompressionPolicy,
     Proj21LoadingPolicy,
     Proj21PrefetchPolicy,
     AlwaysLoadPolicy,
     NoPrefetchPolicy,
     MetadataRegistry,
+    get_compression_policy,
     register_proj21_policies,
     set_proj21_config,
 )
+from src.runtime.proj21_serde import register_proj21_serde
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -250,6 +254,30 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         prefetch_cls = PREFETCH_POLICIES.get(self._proj21_prefetch_name, NoPrefetchPolicy)
         self._proj21_prefetch: Proj21PrefetchPolicy = prefetch_cls()
 
+        # ── Compression policy ──────────────────────────────────────
+        self._proj21_compression_name = str(
+            extra.get("proj21.compression_policy", "none")
+        )
+        self._proj21_compression: Proj21CompressionPolicy = get_compression_policy(
+            self._proj21_compression_name,
+        )
+
+        # Register proj21 serde so LMCache's RemoteBackend can use it.
+        # Safe to call regardless of backend — no-op if LMCache unavailable.
+        register_proj21_serde()
+
+        # ── Push compression defaults to global config for serde ───
+        # The serde reads compress_method/bits from _proj21_config.
+        # Per-block decisions (heat-graded) are future work.
+        try:
+            cfg = self._proj21_compression.compression_config(None, target_tier=1)
+            extra.setdefault("proj21.compress_method", cfg.get("method", "per_tensor"))
+            extra.setdefault("proj21.compress_bits", str(cfg.get("bits", 8)))
+            extra.setdefault("proj21.skip_compress",
+                           "true" if self._proj21_compression_name == "none" else "false")
+        except Exception:
+            extra.setdefault("proj21.skip_compress", "true")
+
         # ── Push proj21.* config to policy layer BEFORE policy creation ─
         # LMCache creates policies via POLICY_MAPPING[name]() with NO args.
         # Our policies read parameters from the global _proj21_config singleton
@@ -280,12 +308,13 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
 
         role_str = "SCHEDULER" if role == KVConnectorRole.SCHEDULER else "WORKER"
         logger.info(
-            "Proj21Connector: role=%s eviction=%s load=%s prefetch=%s save=%s "
-            "min_retrieve=%d",
+            "Proj21Connector: role=%s eviction=%s load=%s prefetch=%s "
+            "compression=%s save=%s min_retrieve=%d",
             role_str,
             os.environ.get("LMCACHE_CACHE_POLICY", "lru"),
             self._proj21_load_policy_name,
             self._proj21_prefetch_name,
+            self._proj21_compression_name,
             self._proj21_save_policy,
             self._proj21_min_retrieve,
         )
@@ -471,6 +500,18 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         if external is None or external <= 0:
             return external, is_async
 
+        # ── Compression access tracking: heat-graded strategies ────
+        # Record cache hits so compression policies can classify blocks
+        # as hot/warm/cold based on access frequency and recency.
+        if self._proj21_compression_name != "none":
+            try:
+                hashes = getattr(request, 'chunk_hashes', None)
+                if hashes is not None and len(hashes) > 0:
+                    for ch in hashes[:min(len(hashes), 8)]:
+                        self._proj21_compression.on_access(ch)
+            except Exception:
+                pass
+
         # ── Proactive prefetch: warm related chunks ────────────────
         if self._proj21_prefetch_name != "no-prefetch":
             try:
@@ -593,9 +634,31 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         Uses auto-detected model parameters (bytes_per_token, FLOPs/token)
         from HF config, computed during ``__init__``.
 
+        When compression is active, effective bytes_per_token is reduced by
+        the compression ratio (e.g. fp16→int8 halves the load bytes).
+
         Returns (load_cost_us, recompute_cost_us).  Both are non-negative.
         """
-        load_bytes = hit_tokens * self._bytes_per_token
+        # ── Compression-aware effective bytes per token ────────────
+        effective_bpt = self._bytes_per_token
+        if self._proj21_compression_name != "none":
+            try:
+                # Get default compression config (target_tier=1 for CPU)
+                cfg = self._proj21_compression.compression_config(
+                    None, target_tier=1,
+                )
+                bits = cfg.get("bits", 8)
+                # Theoretical ratio: fp16 (2 bytes/elem) → intN (N/8 bytes/elem)
+                # Plus ~5% overhead for scale/zp metadata
+                if bits < 16:
+                    compressed_bytes_per_elem = bits / 8.0
+                    ratio = 2.0 / compressed_bytes_per_elem  # fp16→intN
+                    ratio *= 0.95  # metadata overhead
+                    effective_bpt = int(self._bytes_per_token / ratio)
+            except Exception:
+                pass  # Fall back to uncompressed estimate
+
+        load_bytes = hit_tokens * effective_bpt
         pcie_gbps = self._get_pcie_gbps()
         load_cost_us = (load_bytes / (pcie_gbps * 1e9)) * 1e6
 
