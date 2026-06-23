@@ -91,7 +91,6 @@ def release_gpu() -> None:
     script = """
         # Kill vLLM-related processes
         pkill -9 -f "vllm.entrypoints.openai" 2>/dev/null || true
-        pkill -9 -f "_vllm_serve_wsl" 2>/dev/null || true
         pkill -9 -f "proj21_lmcache_bench" 2>/dev/null || true
         sleep 2
         # Release GPU memory from zombie processes
@@ -105,7 +104,7 @@ def check_gpu_memory(min_free_mb: int = 5000) -> bool:
     """Check if enough GPU memory is free. Returns True if OK."""
     try:
         result = subprocess.run(
-            ["/usr/lib/wsl/lib/nvidia-smi",
+            ["/usr/bin/nvidia-smi",
              "--query-gpu=memory.free",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=10,
@@ -128,7 +127,7 @@ def check_gpu_memory(min_free_mb: int = 5000) -> bool:
 
 def _health_check(test_port: int = 19999, timeout: int = 120) -> bool:
     """Pre-flight: verify vLLM starts and shuts down cleanly."""
-    cmd = [sys.executable, "-m", "src.runtime._vllm_serve_wsl",
+    cmd = ["vllm", "serve",
            "Qwen/Qwen3-1.7B", "--port", str(test_port),
            "--max-model-len", "2048",
            "--gpu-memory-utilization", "0.55",
@@ -136,13 +135,14 @@ def _health_check(test_port: int = 19999, timeout: int = 120) -> bool:
            "--max-num-seqs", "4"]
     try:
         proc = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, cwd=str(REPO),
+            env={**os.environ, "PYTHONPATH": str(REPO)},
         )
         t0 = time.time()
         ready = False
         while time.time() - t0 < timeout:
-            l = proc.stderr.readline()
+            l = proc.stdout.readline()
             if not l:
                 continue
             if "Application startup complete" in l:
@@ -266,12 +266,6 @@ def run_one(ev_key: str, load_key: str, scenario: str,
 # ── Main ───────────────────────────────────────────────────────────────
 
 def main():
-    # ── WSL2 environment (must be set BEFORE vLLM subprocess starts) ─
-    os.environ.setdefault("VLLM_HOST_IP", "127.0.0.1")
-    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
-    os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
-    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-
     # ── Pre-flight GPU cleanup ────────────────────────────────────
     print("=== GPU cleanup ...", end=" ", flush=True)
     release_gpu()
