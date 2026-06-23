@@ -83,24 +83,13 @@ def _run_cleanup_script(script: str) -> None:
         pass
 
 
-def release_gpu(wsl: bool = False) -> None:
-    """Release all GPU memory from previous runs.
-
-    Runs in a SUBPROCESS so that fuser -k doesn't kill the batch runner.
-    """
-    lines = [
-        'pkill -9 -f "vllm.entrypoints.openai" 2>/dev/null || true',
-    ]
-    if wsl:
-        lines.append('pkill -9 -f "_vllm_serve_wsl" 2>/dev/null || true')
-    lines += [
-        'pkill -9 -f "proj21_lmcache_bench" 2>/dev/null || true',
-        'sleep 2',
-        '# Release GPU memory from zombie processes',
-        'fuser -k /dev/nvidia* 2>/dev/null || true',
-        'sleep 3',
-    ]
-    _run_cleanup_script("\n".join(lines))
+def release_gpu() -> None:
+    """Release all GPU memory using the unified cleanup utility."""
+    try:
+        from src.runtime.gpu_cleanup import cleanup_gpu
+        cleanup_gpu(wait=4.0)
+    except Exception:
+        pass
 
 
 def check_gpu_memory(min_free_mb: int = 5000, wsl: bool = False) -> bool:
