@@ -98,6 +98,17 @@ class SimulationEngine:
 
         # Metrics
         self.metrics = MetricsCollector()
+        self._saver_coordinator = None
+
+    def set_saver_coordinator(self, coordinator) -> None:
+        """Register SAVER coordinator for joint policy optimization."""
+        self._saver_coordinator = coordinator
+        if hasattr(self.eviction, 'coordinator'):
+            coordinator.register_eviction(self.eviction)
+        if hasattr(self.loading_policy, 'coordinator'):
+            coordinator.register_loading(self.loading_policy)
+        if hasattr(self.prefetch_policy, 'coordinator'):
+            coordinator.register_prefetch(self.prefetch_policy)
 
         # Per-step recompute penalty: recompute consumes GPU compute cycles
         # that compete with decode.  This makes load-vs-recompute a real tradeoff.
@@ -134,6 +145,12 @@ class SimulationEngine:
         """
         self._step += 1
 
+        # 0. SAVER coordinator pre-step (phase detection, signal sync)
+        if hasattr(self, '_saver_coordinator') and self._saver_coordinator:
+            finished_ids = frozenset(r.request_id for r in self._finished_requests)
+            self._saver_coordinator.pre_step(
+                self._step, list(self._active_requests), finished_ids)
+
         # 1. Handle new arrivals at this step
         self._process_arrivals()
 
@@ -146,7 +163,16 @@ class SimulationEngine:
         # 4. Check for GPU pressure and evict if needed
         self._evict_if_needed()
 
-        # 5. Finish step metrics
+        # 5. SAVER coordinator post-step (regret aggregation, weight update)
+        if hasattr(self, '_saver_coordinator') and self._saver_coordinator:
+            coord = self._saver_coordinator
+            coord.eviction_pressure = getattr(self, '_eviction_pressure_ema', 0.0)
+            coord.loading_pressure = getattr(self, '_load_pressure_ema', 0.0)
+            if self.prefetch_policy and hasattr(self.prefetch_policy, 'get_prefetch_pressure'):
+                coord.prefetch_pressure = self.prefetch_policy.get_prefetch_pressure()
+            coord.post_step(self._step)
+
+        # 6. Finish step metrics
         self.metrics.end_step()
         self._start_step_metrics()
 
