@@ -117,13 +117,15 @@ def timed_generate(llm: Any, prompt_token_ids: list[int], sampling_params: Any) 
 def main() -> int:
     args = parse_args()
 
-    # WSL2 workarounds
-    os.environ.setdefault("VLLM_HOST_IP", "127.0.0.1")
-    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
-    os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
-    os.environ.setdefault("PYTHONHASHSEED", "0")
+    # WSL2 workarounds (auto-detect, can disable with --disable-wsl-uva-workaround)
+    from src.runtime.qwen_vllm_smoke import is_wsl as _is_wsl
+    if _is_wsl():
+        os.environ.setdefault("VLLM_HOST_IP", "127.0.0.1")
+        os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+        os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
+        os.environ.setdefault("PYTHONHASHSEED", "0")
 
-    if not args.disable_wsl_uva_workaround:
+    if _is_wsl() and not args.disable_wsl_uva_workaround:
         from src.runtime.qwen_vllm_smoke import apply_wsl_uva_workaround
         apply_wsl_uva_workaround()
 
