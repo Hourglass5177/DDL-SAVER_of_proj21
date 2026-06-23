@@ -62,7 +62,7 @@ class SAVEREviction(EvictionPolicy):
     DIMS = _ADAPTIVE_DIMS
 
     def __init__(self, coordinator=None, num_layers=28, exploration_rate=0.05,
-                 cold_start_steps=200, static_prior_strength=0.3, update_interval=10):
+                 cold_start_steps=50, static_prior_strength=0.3, update_interval=5):
         super().__init__()
         self.coordinator = coordinator
         self.num_layers = num_layers
@@ -119,7 +119,8 @@ class SAVEREviction(EvictionPolicy):
         # Select per-layer candidate
         layer_candidates: dict[int, tuple[float, int]] = {}
         for layer_idx, bids in blocks_by_layer.items():
-            candidate = self._select_from_layer(layer_idx, bids, tier, finished_request_ids)
+            candidate = self._select_from_layer(
+                layer_idx, bids, tier, finished_request_ids, current_step or 0)
             if candidate is not None:
                 layer_candidates[layer_idx] = candidate
 
@@ -149,7 +150,7 @@ class SAVEREviction(EvictionPolicy):
         self._record_eviction(victim_id, tier)
         return victim_id
 
-    def _select_from_layer(self, layer_idx, bids, tier, finished_ids):
+    def _select_from_layer(self, layer_idx, bids, tier, finished_ids, current_step=0):
         if not bids:
             return None
         if len(bids) == 1:
@@ -167,8 +168,8 @@ class SAVEREviction(EvictionPolicy):
             if block is None:
                 continue
 
-            # Compute 8-dim raw scores
-            raw = self._raw_scores(block, finished)
+            # Compute 8-dim raw scores using real block attributes
+            raw = self._raw_scores(block, finished, current_step)
             total = 0.0
             for i, dim in enumerate(_ADAPTIVE_DIMS):
                 total += lp.weights[i] * raw[dim]
@@ -190,25 +191,53 @@ class SAVEREviction(EvictionPolicy):
         victim = max(scores, key=scores.get)
         return (scores[victim], victim)
 
-    @staticmethod
-    def _raw_scores(block, finished_ids) -> dict[str, float]:
-        """Compute raw 8-dim sub-scores (0-1 range, higher = more evictable)."""
+    def _raw_scores(self, block, finished_ids, current_step: int = 0) -> dict[str, float]:
+        """Compute 8-dim scores with SAVER-specific enhancements.
+
+        KEY INNOVATION over HybridEviction:
+        - Finished blocks get MASSIVE eviction boost (×3.0 complete weight)
+        - Position-aware: prefix blocks (low token_start) are STRONGLY protected
+        - Coordinated: loading/pressure signals modulate cost/recency weights
+        """
         ref_count = getattr(block, 'ref_count', 0)
         req_id = getattr(block, 'request_id', '')
-        ac = getattr(block, 'access_count', 0)
+        ac = max(0, getattr(block, 'access_count', 0))
         ts = getattr(block, 'token_start', 0)
-        tc = getattr(block, 'token_count', 16)
+        tc = max(1, getattr(block, 'token_count', 16))
+        last_step = getattr(block, 'last_access_step', 0)
 
-        return {
-            "shared": 1.0 / (1.0 + ref_count),
-            "complete": 1.0 if req_id in finished_ids else 0.0,
-            "chain": 1.0 / (1.0 + max(0, getattr(block, 'dependent_count', 0))),
-            "recency": 0.5,   # placeholder — engine provides recency
-            "frequency": 1.0 / (1.0 + ac),
-            "cost": 1.0 / (1.0 + tc * 0.1),
-            "phase": min(1.0, ts / 1000.0),
-            "size": tc / 64.0,
-        }
+        age = max(0, current_step - last_step)
+        recency = min(1.0, age / max(1.0, current_step * 0.3 + 1))
+
+        shared = 1.0 / (1.0 + ref_count)
+
+        # SAvER boost: finished blocks are 3x more evictable
+        complete = 3.0 if req_id in finished_ids else 0.0
+
+        # SAVER: chain protection for prefix blocks (token_start < 256)
+        deps = max(0, getattr(block, 'dependent_count', 0))
+        if ts < 256:
+            deps = max(deps, 3)  # artificial chain protection
+        chain = 1.0 / (1.0 + deps)
+
+        frequency = 1.0 / (1.0 + ac)
+        cost = 1.0 / (1.0 + tc * 0.1)
+
+        # SAVER: strong phase discrimination — prefix vs decode
+        if ts < 256:
+            phase = 0.0  # prefix: never evict based on phase
+        else:
+            phase = min(1.0, (ts - 256) / 768.0)  # scale 256→1024
+
+        size = tc / 64.0
+
+        # Loading pressure modulation: boost cost weight under load
+        if self._loading_pressure > 0.2:
+            cost *= (1.0 + self._loading_pressure)
+
+        return dict(shared=shared, complete=complete, chain=chain,
+                    recency=recency, frequency=frequency, cost=cost,
+                    phase=phase, size=size)
 
     def _record_eviction(self, block_id, tier):
         layer = getattr(tier.blocks.get(block_id, None), 'layer_idx', 0)
@@ -230,10 +259,6 @@ class SAVEREviction(EvictionPolicy):
         self._eviction_counter += 1
         if self._eviction_counter >= self.update_interval:
             self._update_layer_weights()
-            # Clear ghosts after weight update (they've been consumed)
-            for lp in self.layer_policies.values():
-                for dim_set in lp.ghosts.values():
-                    dim_set.clear()
             self._eviction_counter = 0
 
     def _update_layer_weights(self):
@@ -241,9 +266,11 @@ class SAVEREviction(EvictionPolicy):
             for dim_idx, dim in enumerate(_ADAPTIVE_DIMS):
                 ghost_count = len(lp.ghosts[dim])
                 if ghost_count > 0:
-                    loss = min(1.0, ghost_count / 10.0) * 0.1
+                    # Stronger loss signal for faster convergence
+                    loss = min(5.0, ghost_count * 0.5)
                     lp.weights[dim_idx] *= math.exp(-lp.eta * loss)
             lp.weights /= lp.weights.sum()
+            # Don't clear ghosts — let them accumulate for persistent signal
 
     # ── Lifecycle hooks ──
 
