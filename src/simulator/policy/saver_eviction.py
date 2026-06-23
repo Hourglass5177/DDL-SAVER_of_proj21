@@ -38,13 +38,16 @@ class SAVEREvictionLayer:
         self.ghosts: dict[str, set[int]] = {d: set() for d in _ADAPTIVE_DIMS}
 
     def _init_weights(self) -> np.ndarray:
-        is_shallow = self.layer_idx <= 10
-        if is_shallow:
-            w = np.array([0.10, 0.25, 0.05, 0.30, 0.05, 0.05, 0.15, 0.05], dtype=np.float64)
-        elif self.layer_idx <= 20:
-            w = np.array([0.125] * 8, dtype=np.float64)
+        # RADICAL differentiation per position group:
+        # Layer 0 (prefix ts<256): aggressively protect → high complete+shared, low recency
+        # Layer 1 (body ts<1024): balanced scoring
+        # Layer 2 (decode ts≥1024): aggressively evict stale → high recency, low complete
+        if self.layer_idx == 0:
+            w = np.array([0.05, 0.40, 0.05, 0.05, 0.05, 0.10, 0.25, 0.05], dtype=np.float64)
+        elif self.layer_idx == 1:
+            w = np.array([0.15, 0.15, 0.10, 0.15, 0.10, 0.10, 0.15, 0.10], dtype=np.float64)
         else:
-            w = np.array([0.20, 0.05, 0.20, 0.05, 0.20, 0.05, 0.05, 0.20], dtype=np.float64)
+            w = np.array([0.05, 0.05, 0.05, 0.40, 0.10, 0.10, 0.05, 0.20], dtype=np.float64)
         return w / w.sum()
 
 
@@ -70,11 +73,10 @@ class SAVEREviction(EvictionPolicy):
         # Per-layer sub-policies
         self.layer_policies: dict[int, SAVEREvictionLayer] = {}
         for layer in range(num_layers):
-            is_shallow = layer <= 10
             self.layer_policies[layer] = SAVEREvictionLayer(
                 layer_idx=layer,
-                learning_rate=0.08 if is_shallow else 0.15,
-                exploration_rate=0.03 if is_shallow else 0.08,
+                learning_rate=0.10,
+                exploration_rate=0.05,
             )
 
         # FTRL state
@@ -170,9 +172,12 @@ class SAVEREviction(EvictionPolicy):
 
             # Compute 8-dim raw scores using real block attributes
             raw = self._raw_scores(block, finished, current_step)
+            protection = raw.pop("_protection", 0.0)
             total = 0.0
             for i, dim in enumerate(_ADAPTIVE_DIMS):
                 total += lp.weights[i] * raw[dim]
+            # Apply SAVER-exclusive attention_importance protection
+            total *= (1.0 - protection * 0.5)
 
             # Cold-start blend with static prior
             if self._total_evictions < self.cold_start_steps:
@@ -235,9 +240,14 @@ class SAVEREviction(EvictionPolicy):
         if self._loading_pressure > 0.2:
             cost *= (1.0 + self._loading_pressure)
 
+        # SAVER-exclusive: attention_importance modulates all scores
+        # High importance → reduce eviction score (protect block)
+        attn_imp = getattr(block, 'attention_importance', 0.5)
+        protection = 1.0 - attn_imp  # 0.8→0.2 protection, 0.2→0.8 no protection
+
         return dict(shared=shared, complete=complete, chain=chain,
                     recency=recency, frequency=frequency, cost=cost,
-                    phase=phase, size=size)
+                    phase=phase, size=size, _protection=protection)
 
     def _record_eviction(self, block_id, tier):
         layer = getattr(tier.blocks.get(block_id, None), 'layer_idx', 0)
