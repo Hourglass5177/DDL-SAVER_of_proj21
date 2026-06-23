@@ -137,9 +137,10 @@ class SAVERLoading(LoadingPolicy):
         base = 256
         pf = 1.0 / (1.0 + self._eviction_pressure * 3.0)
         if self._workload_phase is not None:
-            if str(self._workload_phase) == "WorkloadPhase.BURST":
+            phase_str = str(self._workload_phase)
+            if "BURST" in phase_str:
                 base = 128
-            elif str(self._workload_phase) == "WorkloadPhase.IDLE":
+            elif "IDLE" in phase_str:
                 base = 512
         return max(32, min(1024, int(base * pf)))
 

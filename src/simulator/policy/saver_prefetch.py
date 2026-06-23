@@ -183,10 +183,14 @@ class SAVERPrefetch(PrefetchPolicy):
     def on_prefetch_hit(self, block_id, current_step):
         self._hits += 1
         self._recent_hits += 1
+        if self.coordinator:
+            self.coordinator.record_prefetch_regret(0.0)  # hit = no regret
 
     def on_prefetch_waste(self, block_id, current_step):
         self._waste += 1
         self._recent_waste += 1
+        if self.coordinator:
+            self.coordinator.record_prefetch_regret(1.0)  # waste = full regret
 
     def get_stats(self):
         return {

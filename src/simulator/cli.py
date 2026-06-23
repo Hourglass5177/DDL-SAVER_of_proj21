@@ -611,6 +611,15 @@ def main(argv: Optional[list] = None) -> int:
     model_cfg.block_size = args.block_size
     hierarchy = build_hierarchy(args, model_cfg)
 
+    # When --saver is enabled, auto-select SAVER policies if not explicitly set
+    if args.saver:
+        if args.eviction == "lru":  # default not overridden
+            args.eviction = "saver"
+        if args.loading is None:
+            args.loading = "saver"
+        if args.prefetch == "none":  # default not overridden
+            args.prefetch = "saver"
+
     placement = PLACEMENT_POLICIES[args.placement]()
     eviction = EVICTION_POLICIES[args.eviction]()
     migration = MIGRATION_POLICIES[args.migration]()
