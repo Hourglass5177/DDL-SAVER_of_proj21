@@ -252,9 +252,10 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
 
         # ── SAVER coordinator instantiation ────────────────────────────
         self._saver_coordinator = None
+        ev_policy = extra.get("proj21.eviction_policy", "")
         if (self._proj21_load_policy_name.startswith("saver")
                 or self._proj21_prefetch_name.startswith("saver")
-                or eviction_policy.startswith("saver")):
+                or ev_policy.startswith("saver")):
             try:
                 from src.policy.saver_coordinator import SAVERCoordinator
                 self._saver_coordinator = SAVERCoordinator(num_layers=28)

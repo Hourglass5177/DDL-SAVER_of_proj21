@@ -27,15 +27,22 @@ def _run(cmd: str) -> None:
 
 
 def _find_and_kill_vllm() -> None:
-    """Kill all vLLM-related processes."""
+    """Kill all vLLM-related processes (EXCLUDING self and parents)."""
     import psutil
+    my_pid = os.getpid()
+    my_ppid = os.getppid()
     for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
+        pid = proc.info['pid']
+        # NEVER kill self or parent
+        if pid in (my_pid, my_ppid):
+            continue
         try:
             cmdline = proc.info.get('cmdline') or []
             cmd_str = ' '.join(cmdline)
+            # Only match vLLM server processes, NOT bench clients
             if any(kw in cmd_str for kw in ['vllm.entrypoints', '_vllm_serve_wsl',
-                                              'vllm serve', 'proj21_lmcache_bench']):
-                os.kill(proc.info['pid'], signal.SIGKILL)
+                                              'vllm serve']):
+                os.kill(pid, signal.SIGKILL)
         except (psutil.NoSuchProcess, psutil.AccessDenied, ProcessLookupError):
             pass
 
