@@ -606,6 +606,12 @@ def parse_args():
 
 def main():
     args = parse_args()
+    # ── GPU auto-cleanup ─────────────────────────────────────────
+    try:
+        from src.runtime.gpu_cleanup import cleanup_gpu
+        cleanup_gpu(wait=2.0)
+    except Exception:
+        pass
     cmd = build_server_cmd(args)
     env = os.environ.copy()
     env["PYTHONPATH"] = str(_REPO_ROOT)
