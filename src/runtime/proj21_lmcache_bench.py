@@ -227,39 +227,73 @@ def _build_arrival_schedule(prompts: list[str], mode: str = "fixed",
 # ── Resource monitoring ────────────────────────────────────────────────
 
 class _ResourceMonitor:
-    """Lightweight CPU/memory sampling during benchmark."""
+    """CPU/memory sampling during benchmark.
+
+    Monitors the vLLM SERVER process (not the benchmark client)
+    by finding the _vllm_serve_wsl subprocess via process tree.
+    Falls back to system-wide CPU if server PID cannot be found.
+    """
 
     def __init__(self):
         self._samples: list[tuple[float, float, float]] = []  # (time, cpu%, rss_mb)
         self._start_rss: float = 0.0
+        self._server_pid: int | None = None
+        self._cpu_init_done = False
         try:
             import psutil
-            self._proc = psutil.Process()
-            self._start_rss = self._proc.memory_info().rss / (1024 * 1024)
+            self._proc = psutil.Process()  # benchmark client, for reference
+            # First call to cpu_percent(interval=None) seeds the counter
+            psutil.cpu_percent(interval=None)
+            self._cpu_init_done = True
         except Exception:
             self._proc = None
 
-    def sample(self) -> None:
-        if self._proc is None:
-            return
+    def _find_server_pid(self) -> int | None:
+        """Locate the vLLM server (_vllm_serve_wsl) PID via process tree."""
         try:
             import psutil
-            cpu = psutil.cpu_percent(interval=None)
-            rss = self._proc.memory_info().rss / (1024 * 1024)
+            for proc in psutil.process_iter(['pid', 'name', 'cmdline']):
+                cmdline = proc.info.get('cmdline') or []
+                cmd_str = ' '.join(cmdline)
+                if '_vllm_serve_wsl' in cmd_str and 'vllm.entrypoints' not in cmd_str:
+                    return proc.info['pid']
+        except Exception:
+            pass
+        return None
+
+    def sample(self) -> None:
+        try:
+            import psutil
+            # System-wide CPU: call with interval=None after first seed call
+            cpu = psutil.cpu_percent(interval=None) if self._cpu_init_done else 0.0
+
+            # Find and measure vLLM server RSS if not yet found
+            if self._server_pid is None:
+                self._server_pid = self._find_server_pid()
+            rss = 0.0
+            if self._server_pid is not None:
+                try:
+                    sp = psutil.Process(self._server_pid)
+                    rss = sp.memory_info().rss / (1024 * 1024)
+                    if self._start_rss == 0.0:
+                        self._start_rss = rss
+                except psutil.NoSuchProcess:
+                    self._server_pid = None  # will re-find next time
             self._samples.append((time.perf_counter(), cpu, rss))
         except Exception:
             pass
 
     def summary(self) -> dict:
         if not self._samples:
-            return {"cpu_pct_mean": 0, "rss_peak_mb": 0, "rss_delta_mb": 0}
-        cpus = [s[1] for s in self._samples]
-        rsss = [s[2] for s in self._samples]
+            return {"cpu_pct_mean": 0, "cpu_pct_max": 0,
+                    "rss_peak_mb": 0, "rss_delta_mb": 0, "rss_start_mb": 0}
+        cpus = [s[1] for s in self._samples if s[1] > 0]
+        rsss = [s[2] for s in self._samples if s[2] > 0]
         return {
-            "cpu_pct_mean": round(sum(cpus) / len(cpus), 1),
-            "cpu_pct_max": round(max(cpus), 1),
-            "rss_peak_mb": round(max(rsss), 1),
-            "rss_delta_mb": round(max(rsss) - self._start_rss, 1),
+            "cpu_pct_mean": round(sum(cpus) / len(cpus), 1) if cpus else 0,
+            "cpu_pct_max": round(max(cpus), 1) if cpus else 0,
+            "rss_peak_mb": round(max(rsss), 1) if rsss else 0,
+            "rss_delta_mb": round(max(rsss) - min(rsss), 1) if len(rsss) >= 2 else 0,
             "rss_start_mb": round(self._start_rss, 1),
         }
 
