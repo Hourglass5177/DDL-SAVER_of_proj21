@@ -258,15 +258,21 @@ class Proj21FIFOPolicy(BaseCachePolicy):
     def get_evict_candidates(self, cache_dict, num_candidates=1):
         hash_to_key = {self._kh(k): k for k in cache_dict}
         candidates = []
-        # While-loop with eager pop: cleans stale entries and consumes valid ones
-        while self._fifo and len(candidates) < num_candidates:
+        scanned = 0
+        max_scan = len(self._fifo) * 2  # upper bound: avoid infinite loop
+        # Scan FIFO for candidates; remove valid entries ONLY when actually
+        # evicted (via update_on_force_evict), not when merely considered.
+        # Stale entries (no longer in cache) are cleaned eagerly.
+        while self._fifo and len(candidates) < num_candidates and scanned < max_scan:
             h = self._fifo[0]
             if h in hash_to_key:
                 candidates.append(hash_to_key[h])
-                self._fifo.popleft()  # consumed — won't return this entry again
+                # Rotate to back: candidate stays in FIFO until actually evicted
+                self._fifo.rotate(-1)
             else:
-                self._fifo.popleft()  # stale cleanup (matches simulator eager pop)
-        # Fallback: if FIFO exhausted, use cache iteration order
+                self._fifo.popleft()  # stale cleanup
+            scanned += 1
+        # Fallback: if FIFO exhausted, use cache insertion order
         if len(candidates) < num_candidates:
             for k in cache_dict:
                 if k not in candidates:
@@ -991,17 +997,19 @@ class Proj21AdaptiveHybridPolicy(Proj21HybridEvictionPolicy):
     - Naturally handles exploration vs exploitation via epsilon-greedy
     """
 
-    def __init__(self, learning_rate: float = 0.1,
+    def __init__(self, learning_rate: float = 0.15,
                  exploration_rate: float = 0.05,
                  weights: dict[str, float] | None = None,
                  sample_size: int = 64,
                  recency_window: float = 300.0,
-                 bytes_per_token: int | None = None):
+                 bytes_per_token: int | None = None,
+                 update_interval: int = 10):
         super().__init__(weights=weights, sample_size=sample_size,
                         recency_window=recency_window,
                         bytes_per_token=bytes_per_token)
         self.eta = learning_rate
         self.eps = exploration_rate
+        self._update_interval = max(1, update_interval)
         # Ghost queue for delayed feedback
         self._ghost: deque[Any] = deque(maxlen=256)
         # Track which dimension was responsible for each eviction
@@ -1098,8 +1106,8 @@ class Proj21AdaptiveHybridPolicy(Proj21HybridEvictionPolicy):
         return [k for _, k, _ in scored[:num_candidates]]
 
     def _maybe_update(self):
-        """EXP3 weight update every 20 evictions."""
-        if self._eviction_count < 20:
+        """EXP3 weight update every N evictions (configurable)."""
+        if self._eviction_count < self._update_interval:
             return
         for d in self.DIMS:
             loss = self._cum_loss.get(d, 0.0)

@@ -45,6 +45,13 @@ ARRIVALS = [
     ("burst-idle", "BurstIdle"),
 ]
 
+# External baselines: LMCache default LRU (no Proj21Connector), vLLM APC.
+# baseline_mode maps directly to benchmark's --baseline-mode flag.
+# These provide a TRUE external reference for all proj21 strategy comparisons.
+BASELINES = [
+    ("lmcache-cpu", "LMCache-Default"),
+]
+
 # Aggressive resource-constrained config
 # Batch2: doc=2500(+67%), q=6(12prompts), cpu=0.3GB(-40%), turns=4(+33%)
 BASE_ARGS = [
@@ -61,6 +68,7 @@ BASE_ARGS = [
 ]
 
 TOTAL = len(EVICTIONS) * len(LOADS) * len(SCENARIOS) * len(ARRIVALS)
+BASELINE_TOTAL = len(BASELINES) * len(SCENARIOS) * len(ARRIVALS)
 
 # ── GPU safety ─────────────────────────────────────────────────────────
 
@@ -211,14 +219,17 @@ def parse_bench_output(out: str) -> dict | None:
 # ── Single benchmark runner ────────────────────────────────────────────
 
 def run_one(ev_key: str, load_key: str, scenario: str,
-            arrival: str, port: int, retry: bool = True) -> dict | None:
+            arrival: str, port: int, retry: bool = True,
+            baseline: bool = False) -> dict | None:
     """Run a single benchmark. Returns parsed result or None."""
     cmd = [sys.executable, str(REPO / "src/runtime/proj21_lmcache_bench.py"),
            "--workload", scenario,
-           "--policy", ev_key,
-           "--load-policy", load_key,
            "--arrival-mode", arrival,
            "--port", str(port)]
+    if baseline:
+        cmd.extend(["--baseline-mode", ev_key])
+    else:
+        cmd.extend(["--policy", ev_key, "--load-policy", load_key])
     if arrival == "burst":
         cmd.extend(["--burst-ratio", "0.5"])
     cmd.extend(BASE_ARGS)
@@ -289,7 +300,7 @@ def main():
     port = 19500
 
     print(f"=== proj21 Benchmark Matrix ===")
-    print(f"E:{len(EVICTIONS)} L:{len(LOADS)} S:{len(SCENARIOS)} A:{len(ARRIVALS)} = {TOTAL} groups")
+    print(f"E:{len(EVICTIONS)} L:{len(LOADS)} S:{len(SCENARIOS)} A:{len(ARRIVALS)} = {TOTAL} groups (+{BASELINE_TOTAL} baselines)")
     # Extract config values for display
     doc_val = next((BASE_ARGS[i+1] for i,v in enumerate(BASE_ARGS) if v=='--doc-tokens'), '?')
     q_val = next((BASE_ARGS[i+1] for i,v in enumerate(BASE_ARGS) if v=='--num-queries'), '?')
@@ -297,7 +308,58 @@ def main():
     gpu_val = next((BASE_ARGS[i+1] for i,v in enumerate(BASE_ARGS) if v=='--gpu-memory-utilization'), '?')
     print(f"Config: model=1.7B gpu={gpu_val} doc={doc_val} q={q_val} cpu={cpu_val}GB")
     print(f"Results: {summary_file}")
+    print()
 
+    # ── Step 0: External baselines (no Proj21Connector) ────────────
+    baseline_total = len(BASELINES) * len(SCENARIOS) * len(ARRIVALS)
+    if BASELINES:
+        print(f"--- Baselines ({baseline_total} groups) ---")
+        for bl_key, bl_name in BASELINES:
+            for scenario, scen_name in SCENARIOS:
+                for arrival, arr_name in ARRIVALS:
+                    count += 1
+                    port += 1
+                    label = f"BASELINE {bl_name} | {scen_name} | {arr_name}"
+                    print(f"[{count}/{TOTAL + baseline_total}] {label} ...", end=" ", flush=True)
+
+                    wait_port_free(port - 1)
+                    time.sleep(2)
+
+                    result = run_one(bl_key, "", scenario, arrival, port, baseline=True)
+
+                    if result and result.get("num_success", 0) > 0:
+                        passed += 1
+                        print(f"OK TTFT={result['ttft_mean_ms']:.0f}ms E2EL={result['e2el_mean_ms']:.0f}ms")
+                    else:
+                        failed += 1
+                        print("FAIL")
+                        release_gpu()
+                        time.sleep(4)
+
+                    entry = {
+                        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "eviction": f"__baseline_{bl_key}",
+                        "load": "n/a", "scenario": scenario, "arrival": arrival,
+                        "status": "OK" if (result and result.get("num_success", 0) > 0) else "FAIL",
+                    }
+                    if result and result.get("num_success", 0) > 0:
+                        entry.update({
+                            "ttft_ms": result.get("ttft_mean_ms"),
+                            "e2el_ms": result.get("e2el_mean_ms"),
+                            "cache_hit_rate": result.get("cache_hit_rate"),
+                            "tokens_per_sec": result.get("total_tokens_per_sec"),
+                            "context_extension": result.get("context_extension_factor"),
+                            "avg_access_latency_ms": result.get("avg_access_latency_ms"),
+                            "cpu_pct": result.get("cpu_pct_mean"),
+                            "rss_delta_mb": result.get("rss_delta_mb"),
+                            "rss_peak_mb": result.get("rss_peak_mb"),
+                            "num_success": result.get("num_success"),
+                        })
+                    with open(summary_file, "a") as f:
+                        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        print()
+
+    # ── Main matrix ────────────────────────────────────────────────
     for ev_key, ev_name in EVICTIONS:
         for load_key, load_name in LOADS:
             for scenario, scen_name in SCENARIOS:
@@ -365,7 +427,7 @@ def main():
     # ── Final cleanup ─────────────────────────────────────────────
     release_gpu()
     print()
-    print(f"=== Done: {passed} OK / {failed} FAIL / {count} total ===")
+    print(f"=== Done: {passed} OK / {failed} FAIL / {count} total ({TOTAL + BASELINE_TOTAL} expected) ===")
     print(f"Results: {summary_file}")
 
 
