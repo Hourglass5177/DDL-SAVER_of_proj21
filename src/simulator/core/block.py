@@ -47,6 +47,33 @@ class KVBlock:
     compression_bits: int | None = None    # 8, 4, or 2
     original_size_bytes_cache: int = 0     # cached uncompressed size
     compression_ratio: float = 1.0         # effective compression ratio (1.0 = no compression)
+    # ── SAVER-augmented attributes ──
+    content_type: str = "unknown"           # "system_prompt"|"prefix"|"query"|"decode"
+    predicted_reuse: float = 0.0            # prefetch-estimated reuse probability [0,1]
+    attention_importance: float = 0.5       # simulated attention importance [0,1]
+
+    def __post_init__(self):
+        """Infer pseudo-layer from token_start for per-layer policy differentiation.
+
+        Position-based layering matches how real KV cache behaves:
+        - Early tokens (prefix/system prompt) → "shallow" layers
+        - Late tokens (decode/tail) → "deep" layers
+        This gives SAVEREviction 3 distinct groups even with cross-layer blocks.
+        """
+        if self.layer_idx > 0:
+            return  # already set explicitly
+        if self.token_start < 256:
+            self.layer_idx = 0     # prefix/shallow — protect these
+            self.content_type = "prefix"
+            self.attention_importance = 0.8
+        elif self.token_start < 1024:
+            self.layer_idx = 1     # body/mid
+            self.content_type = "body"
+            self.attention_importance = 0.5
+        else:
+            self.layer_idx = 2     # decode/deep — evict first
+            self.content_type = "decode"
+            self.attention_importance = 0.2
 
     def record_access(self, step: int) -> None:
         """Update access metadata when this block is read."""
