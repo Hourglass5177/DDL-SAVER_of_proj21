@@ -9,7 +9,7 @@
 
 ## 项目背景
 
-proj21：面向AI推理负载的异构存储管理系统优化。2026年全国大学生计算机系统能力大赛OS功能挑战赛道。
+proj21（DDL-SAVER）：面向AI推理负载的异构存储管理系统优化。Data-Driven Layered Scenario-Adaptive Versatile Eviction, Reloading and Reduction。2026年全国大学生计算机系统能力大赛OS功能挑战赛道。
 
 核心：在GPU显存、CPU内存和外存之间管理KV Cache，优化驱逐、加载和稀疏化/压缩策略。
 

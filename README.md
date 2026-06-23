@@ -1,4 +1,7 @@
-# proj21：面向AI推理负载的异构存储管理系统优化
+# DDL-SAVER：面向AI推理负载的异构存储管理系统优化
+
+> **D**ata-**D**riven **L**ayered **S**cenario-**A**daptive **V**ersatile **E**viction, **R**eloading and **R**eduction  
+> 数据驱动的异构层级化情境自适应KVCache驱逐、加载与压缩策略
 
 2026年全国大学生计算机系统能力大赛-操作系统设计赛(全国)-OS功能挑战赛道，赛题`proj21`。
 
