@@ -290,7 +290,12 @@ def main():
 
     print(f"=== proj21 Benchmark Matrix ===")
     print(f"E:{len(EVICTIONS)} L:{len(LOADS)} S:{len(SCENARIOS)} A:{len(ARRIVALS)} = {TOTAL} groups")
-    print(f"Config: model=1.7B gpu=0.55 doc=2500 q=6 cpu=0.5GB")
+    # Extract config values for display
+    doc_val = next((BASE_ARGS[i+1] for i,v in enumerate(BASE_ARGS) if v=='--doc-tokens'), '?')
+    q_val = next((BASE_ARGS[i+1] for i,v in enumerate(BASE_ARGS) if v=='--num-queries'), '?')
+    cpu_val = next((BASE_ARGS[i+1] for i,v in enumerate(BASE_ARGS) if v=='--lmcache-cpu-gb'), '?')
+    gpu_val = next((BASE_ARGS[i+1] for i,v in enumerate(BASE_ARGS) if v=='--gpu-memory-utilization'), '?')
+    print(f"Config: model=1.7B gpu={gpu_val} doc={doc_val} q={q_val} cpu={cpu_val}GB")
     print(f"Results: {summary_file}")
 
     for ev_key, ev_name in EVICTIONS:
