@@ -58,7 +58,7 @@ BASE_ARGS = [
     "--model", "Qwen/Qwen3-1.7B",
     "--max-model-len", "4096",
     "--max-tokens", "16",
-    "--gpu-memory-utilization", "0.55",
+    "--gpu-memory-utilization", "0.60",
     "--doc-tokens", "2500",
     "--num-queries", "6",
     "--num-users", "5",
@@ -124,14 +124,14 @@ def _health_check(test_port: int = 19999, timeout: int = 120, wsl: bool = False)
         cmd = [sys.executable, "-m", "src.runtime._vllm_serve_wsl",
                "Qwen/Qwen3-1.7B", "--port", str(test_port),
                "--max-model-len", "2048",
-               "--gpu-memory-utilization", "0.55",
+               "--gpu-memory-utilization", "0.60",
                "--enforce-eager", "--served-model-name", "healthcheck",
                "--max-num-seqs", "4"]
     else:
         cmd = ["vllm", "serve",
                "Qwen/Qwen3-1.7B", "--port", str(test_port),
                "--max-model-len", "2048",
-               "--gpu-memory-utilization", "0.55",
+               "--gpu-memory-utilization", "0.60",
                "--enforce-eager", "--served-model-name", "healthcheck",
                "--max-num-seqs", "4"]
     health_env = {**os.environ, "PYTHONPATH": str(REPO)}

@@ -566,7 +566,7 @@ def parse_args():
     p.add_argument("--model", default="Qwen/Qwen3-0.6B")
     p.add_argument("--max-model-len", type=int, default=4096)
     p.add_argument("--max-tokens", type=int, default=64)
-    p.add_argument("--gpu-memory-utilization", type=float, default=0.40)
+    p.add_argument("--gpu-memory-utilization", type=float, default=0.60)
     p.add_argument("--doc-tokens", type=int, default=5000)
     p.add_argument("--num-queries", type=int, default=8)
     p.add_argument("--shared-prompt-tokens", type=int, default=2000)
@@ -627,7 +627,9 @@ def main():
         if not line:
             rc = proc.poll()
             if rc is not None:
-                raise RuntimeError(f"vLLM server exited rc={rc} after {time.perf_counter()-t0:.0f}s")
+                # Read remaining output for error diagnostics
+                remaining = proc.stdout.read() if proc.stdout else ""
+                raise RuntimeError(f"vLLM server exited rc={rc} after {time.perf_counter()-t0:.0f}s. Last output: {remaining[-500:]}")
             continue
         if "Application startup complete" in line:
             print(f"[bench] Ready ({time.perf_counter()-t0:.0f}s)", flush=True); break
