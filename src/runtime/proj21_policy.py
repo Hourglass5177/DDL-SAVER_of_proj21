@@ -1702,14 +1702,11 @@ LOAD_POLICIES: dict[str, type[Proj21LoadingPolicy]] = {
     "adaptive-load": AdaptiveLoadPolicy,
     "eviction-aware-load": EvictionAwareLoadingPolicy,
     "hybrid-load": HybridLoadingPolicy,
-    "saver-load": None,  # set below after import
+    "saver-load": None,  # lazy-loaded via _ensure_saver_imports()
 }
-# Lazy import SAVER to avoid circular deps
-try:
-    from src.policy.saver_loading import SAVERLoadingPolicy
-    LOAD_POLICIES["saver-load"] = SAVERLoadingPolicy
-except ImportError:
-    pass
+# NOTE: SAVER policies are loaded lazily because they import from
+# proj21_policy (circular dep). Call _ensure_saver_imports() at
+# module init time to populate the None entries.
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1823,7 +1820,7 @@ PREFETCH_POLICIES: dict[str, type[Proj21PrefetchPolicy]] = {
     "sequential": SequentialPrefetchPolicy,
     "priority-aware": PriorityAwarePrefetchPolicy,
     "adaptive": AdaptivePrefetchPolicy,
-    "saver": None,  # set below
+    "saver": None,  # lazy-loaded
 }
 try:
     from src.policy.saver_prefetch import SAVERPrefetchPolicy
@@ -1852,7 +1849,7 @@ PROJ21_POLICIES: dict[str, type[BaseCachePolicy]] = {
     "proj21-freq-guard": Proj21FreqGuardPolicy,
     "proj21-lru-2": Proj21LRU2Policy,
     "proj21-gdsf": Proj21GDSFPolicy,
-    "proj21-saver": None,  # set below
+    "proj21-saver": None,  # lazy-loaded
 }
 
 try:
@@ -1861,12 +1858,36 @@ try:
 except ImportError:
     pass
 
+def _ensure_saver_imports() -> None:
+    """Lazy-load SAVER policies after module is fully loaded (avoids circular import)."""
+    if PROJ21_POLICIES.get("proj21-saver") is None:
+        try:
+            from src.policy.saver_eviction import SAVEREvictionPolicy
+            PROJ21_POLICIES["proj21-saver"] = SAVEREvictionPolicy
+        except ImportError:
+            pass
+    if LOAD_POLICIES.get("saver-load") is None:
+        try:
+            from src.policy.saver_loading import SAVERLoadingPolicy
+            LOAD_POLICIES["saver-load"] = SAVERLoadingPolicy
+        except ImportError:
+            pass
+    if PREFETCH_POLICIES.get("saver") is None:
+        try:
+            from src.policy.saver_prefetch import SAVERPrefetchPolicy
+            PREFETCH_POLICIES["saver"] = SAVERPrefetchPolicy
+        except ImportError:
+            pass
+
+
 def register_proj21_policies() -> None:
     """Inject our policies into LMCache's POLICY_MAPPING.
 
     Call once at connector init.  After this, LMCache's cache_policy
     config can use ``"proj21-hybrid"`` etc.
     """
+    _ensure_saver_imports()
     from lmcache.v1.storage_backend.cache_policy import POLICY_MAPPING
     for name, cls in PROJ21_POLICIES.items():
-        POLICY_MAPPING[name.upper()] = cls
+        if cls is not None:  # skip lazy-loaded entries not yet resolved
+            POLICY_MAPPING[name.upper()] = cls
