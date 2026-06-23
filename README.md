@@ -8,15 +8,26 @@
 
 ## 当前进度
 
-- ✅ 三层KV Cache模块化模拟器（block粒度、prefix hash、统一KV事件schema）
-- ✅ **驱逐策略体系（21种，236测试）**：含HybridEviction(8维)和AdaptiveHybridEviction(EG在线学习)
-- ✅ **加载策略（12种）** + **预取策略（12种）**（李金轩）
-- ✅ **真实系统策略层（22种）**：驱逐13/加载5/预取4，通过BaseCachePolicy注入LMCache
-- ✅ **跨策略协调**：驱逐↔加载↔预取双向压力信号
-- ✅ **Trace生成器（6种）**：含stall机制、burst_and_idle场景
-- ✅ **放置策略（6种）** + **迁移策略（6种）**
-- ✅ 消融实验框架（480组驱逐×加载×trace）
-- 🔧 真实系统验证（Proj21Connector + vLLM + LMCache，WSL2冒烟待跑）
+- ✅ **模拟器**：驱逐21种/加载12种/预取12种/放置6种/迁移6种，6种trace生成器
+- ✅ **真实系统策略层**：驱逐17种/加载7种/预取4种（`proj21_policy.py`, ~1600行），全部通过LMCache BaseCachePolicy注入
+- ✅ **Proj21Connector**：继承LMCacheConnectorV1Dynamic（~720行），Tag双路径注入+成本模型校准
+- ✅ **Benchmark**：180组数据（Batch1 72+Batch2 108），8项比赛指标，资源受限配置
+- ✅ **审计**：5轨并行审计完成（7 FATAL+10 HIGH，评分卡57/100）
+- ✅ **测试**：**324个**，全部通过
+- 🔧 实验室4060Ti 16GB正式测试（环境已部署，待跑baseline+矩阵）
+- 🔧 阶段6：组合实验与最终主线收敛
+
+## 关键文档导航
+
+| 文档 | 说明 |
+|------|------|
+| [CLAUDE.md](CLAUDE.md) | 项目说明与工作原则 |
+| [docs/design.md](docs/design.md) | 架构设计 |
+| [docs/development-plan.md](docs/development-plan.md) | 开发总规划 |
+| [docs/handoff/current.md](docs/handoff/current.md) | 当前交接文档 |
+| [docs/audit/comprehensive-review-2026-06-23.md](docs/audit/comprehensive-review-2026-06-23.md) | 全面审计报告 |
+| [docs/test/benchmark-matrix.md](docs/test/benchmark-matrix.md) | 测试矩阵 |
+| [docs/test/batch2-scenario-comparison.md](docs/test/batch2-scenario-comparison.md) | 108组分场景对比 |
 
 ## 快速开始
 
