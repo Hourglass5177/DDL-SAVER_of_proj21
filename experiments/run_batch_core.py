@@ -83,28 +83,32 @@ def _run_cleanup_script(script: str) -> None:
         pass
 
 
-def release_gpu() -> None:
+def release_gpu(wsl: bool = False) -> None:
     """Release all GPU memory from previous runs.
 
     Runs in a SUBPROCESS so that fuser -k doesn't kill the batch runner.
     """
-    script = """
-        # Kill vLLM-related processes
-        pkill -9 -f "vllm.entrypoints.openai" 2>/dev/null || true
-        pkill -9 -f "proj21_lmcache_bench" 2>/dev/null || true
-        sleep 2
-        # Release GPU memory from zombie processes
-        fuser -k /dev/nvidia* 2>/dev/null || true
-        sleep 3
-    """
-    _run_cleanup_script(script)
+    lines = [
+        'pkill -9 -f "vllm.entrypoints.openai" 2>/dev/null || true',
+    ]
+    if wsl:
+        lines.append('pkill -9 -f "_vllm_serve_wsl" 2>/dev/null || true')
+    lines += [
+        'pkill -9 -f "proj21_lmcache_bench" 2>/dev/null || true',
+        'sleep 2',
+        '# Release GPU memory from zombie processes',
+        'fuser -k /dev/nvidia* 2>/dev/null || true',
+        'sleep 3',
+    ]
+    _run_cleanup_script("\n".join(lines))
 
 
-def check_gpu_memory(min_free_mb: int = 5000) -> bool:
+def check_gpu_memory(min_free_mb: int = 5000, wsl: bool = False) -> bool:
     """Check if enough GPU memory is free. Returns True if OK."""
+    nvidia_smi = "/usr/lib/wsl/lib/nvidia-smi" if wsl else "/usr/bin/nvidia-smi"
     try:
         result = subprocess.run(
-            ["/usr/bin/nvidia-smi",
+            [nvidia_smi,
              "--query-gpu=memory.free",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=10,
@@ -125,19 +129,33 @@ def check_gpu_memory(min_free_mb: int = 5000) -> bool:
         return True  # can't check, assume OK
 
 
-def _health_check(test_port: int = 19999, timeout: int = 120) -> bool:
+def _health_check(test_port: int = 19999, timeout: int = 120, wsl: bool = False) -> bool:
     """Pre-flight: verify vLLM starts and shuts down cleanly."""
-    cmd = ["vllm", "serve",
-           "Qwen/Qwen3-1.7B", "--port", str(test_port),
-           "--max-model-len", "2048",
-           "--gpu-memory-utilization", "0.55",
-           "--enforce-eager", "--served-model-name", "healthcheck",
-           "--max-num-seqs", "4"]
+    if wsl:
+        cmd = [sys.executable, "-m", "src.runtime._vllm_serve_wsl",
+               "Qwen/Qwen3-1.7B", "--port", str(test_port),
+               "--max-model-len", "2048",
+               "--gpu-memory-utilization", "0.55",
+               "--enforce-eager", "--served-model-name", "healthcheck",
+               "--max-num-seqs", "4"]
+    else:
+        cmd = ["vllm", "serve",
+               "Qwen/Qwen3-1.7B", "--port", str(test_port),
+               "--max-model-len", "2048",
+               "--gpu-memory-utilization", "0.55",
+               "--enforce-eager", "--served-model-name", "healthcheck",
+               "--max-num-seqs", "4"]
+    health_env = {**os.environ, "PYTHONPATH": str(REPO)}
+    if wsl:
+        health_env.setdefault("VLLM_HOST_IP", "127.0.0.1")
+        health_env.setdefault("GLOO_SOCKET_IFNAME", "lo")
+        health_env.setdefault("NCCL_SOCKET_IFNAME", "lo")
+        health_env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     try:
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, cwd=str(REPO),
-            env={**os.environ, "PYTHONPATH": str(REPO)},
+            env=health_env,
         )
         t0 = time.time()
         ready = False
@@ -220,12 +238,14 @@ def parse_bench_output(out: str) -> dict | None:
 
 def run_one(ev_key: str, load_key: str, scenario: str,
             arrival: str, port: int, retry: bool = True,
-            baseline: bool = False) -> dict | None:
+            baseline: bool = False, wsl: bool = False) -> dict | None:
     """Run a single benchmark. Returns parsed result or None."""
     cmd = [sys.executable, str(REPO / "src/runtime/proj21_lmcache_bench.py"),
            "--workload", scenario,
            "--arrival-mode", arrival,
            "--port", str(port)]
+    if wsl:
+        cmd.append("--wsl")
     if baseline:
         cmd.extend(["--baseline-mode", ev_key])
     else:
@@ -248,13 +268,13 @@ def run_one(ev_key: str, load_key: str, scenario: str,
             if err_samples and "Connect call failed" in str(err_samples[0]):
                 if attempt == 0:
                     # Server didn't start — kill everything, wait, retry
-                    release_gpu()
+                    release_gpu(wsl=wsl)
                     time.sleep(8)
                     continue
             return result  # non-retryable failure or retry exhausted
         except subprocess.TimeoutExpired:
             if attempt == 0:
-                release_gpu()
+                release_gpu(wsl=wsl)
                 time.sleep(8)
                 continue
             return None
@@ -266,20 +286,27 @@ def run_one(ev_key: str, load_key: str, scenario: str,
 # ── Main ───────────────────────────────────────────────────────────────
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--wsl", action="store_true",
+                    help="Enable WSL2 workarounds (env vars, UVA patch, nvidia-smi path)")
+    wsl_args, _ = ap.parse_known_args()
+    wsl = wsl_args.wsl
+
     # ── Pre-flight GPU cleanup ────────────────────────────────────
     print("=== GPU cleanup ...", end=" ", flush=True)
-    release_gpu()
+    release_gpu(wsl=wsl)
     time.sleep(2)
     print("done")
 
-    if not check_gpu_memory(min_free_mb=4000):
+    if not check_gpu_memory(min_free_mb=4000, wsl=wsl):
         print("WARNING: GPU free memory < 4GB, may OOM")
         print("Continue? Waiting 10s... (Ctrl+C to abort)")
         time.sleep(10)
 
     # ── Health check: verify vLLM can start and clean shutdown ──────
     print("=== Health check ...", end=" ", flush=True)
-    health_ok = _health_check()
+    health_ok = _health_check(wsl=wsl)
     if not health_ok:
         print("FAILED — vLLM server did not start. Check GPU state.")
         print("Aborting. (Try: WSL restart, then re-run)")
@@ -319,7 +346,7 @@ def main():
                     wait_port_free(port - 1)
                     time.sleep(2)
 
-                    result = run_one(bl_key, "", scenario, arrival, port, baseline=True)
+                    result = run_one(bl_key, "", scenario, arrival, port, baseline=True, wsl=wsl)
 
                     if result and result.get("num_success", 0) > 0:
                         passed += 1
@@ -327,7 +354,7 @@ def main():
                     else:
                         failed += 1
                         print("FAIL")
-                        release_gpu()
+                        release_gpu(wsl=wsl)
                         time.sleep(4)
 
                     entry = {
@@ -369,7 +396,7 @@ def main():
                     # Brief pause to let GPU cool down
                     time.sleep(2)
 
-                    result = run_one(ev_key, load_key, scenario, arrival, port)
+                    result = run_one(ev_key, load_key, scenario, arrival, port, wsl=wsl)
 
                     if result and result.get("num_success", 0) > 0:
                         passed += 1
@@ -392,7 +419,7 @@ def main():
                             err = err_samples[0][:70] if err_samples else "all failed"
                         print(f"FAIL ({err})")
                         # On failure, aggressively clean GPU for next run
-                        release_gpu()
+                        release_gpu(wsl=wsl)
                         time.sleep(4)
 
                     # Append to summary
@@ -419,7 +446,7 @@ def main():
                         f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     # ── Final cleanup ─────────────────────────────────────────────
-    release_gpu()
+    release_gpu(wsl=wsl)
     print()
     print(f"=== Done: {passed} OK / {failed} FAIL / {count} total ({TOTAL + BASELINE_TOTAL} expected) ===")
     print(f"Results: {summary_file}")
