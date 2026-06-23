@@ -100,16 +100,6 @@ class SimulationEngine:
         self.metrics = MetricsCollector()
         self._saver_coordinator = None
 
-    def set_saver_coordinator(self, coordinator) -> None:
-        """Register SAVER coordinator for joint policy optimization."""
-        self._saver_coordinator = coordinator
-        if hasattr(self.eviction, 'coordinator'):
-            coordinator.register_eviction(self.eviction)
-        if hasattr(self.loading_policy, 'coordinator'):
-            coordinator.register_loading(self.loading_policy)
-        if hasattr(self.prefetch_policy, 'coordinator'):
-            coordinator.register_prefetch(self.prefetch_policy)
-
         # Per-step recompute penalty: recompute consumes GPU compute cycles
         # that compete with decode.  This makes load-vs-recompute a real tradeoff.
         self._step_recompute_penalty_us: float = 0.0
@@ -122,9 +112,19 @@ class SimulationEngine:
         self._step_io_used_bytes: float = 0.0
 
         # Bind model to hierarchy for byte calculations
-        hierarchy.set_model(model_cfg)
+        self.hierarchy.set_model(model_cfg)
 
     # ---- public API ----
+
+    def set_saver_coordinator(self, coordinator) -> None:
+        """Register SAVER coordinator for joint policy optimization."""
+        self._saver_coordinator = coordinator
+        if hasattr(self.eviction, 'coordinator'):
+            coordinator.register_eviction(self.eviction)
+        if hasattr(self.loading_policy, 'coordinator'):
+            coordinator.register_loading(self.loading_policy)
+        if hasattr(self.prefetch_policy, 'coordinator'):
+            coordinator.register_prefetch(self.prefetch_policy)
 
     def submit_requests(self, requests: List[Request]) -> None:
         """Register requests for simulation.

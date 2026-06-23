@@ -126,6 +126,11 @@ from src.simulator.policy.compression import (
     TierBoundCompression,
     COMPRESSION_POLICIES,
 )
+from src.simulator.policy.saver_coordinator import SAVERCoordinator
+from src.simulator.policy.saver_eviction import SAVEREviction
+from src.simulator.policy.saver_loading import SAVERLoading
+from src.simulator.policy.saver_prefetch import SAVERPrefetch
+from src.simulator.policy.saver_compression import SAVERCompressionPolicy
 
 # ---- policy registry ----
 
@@ -155,6 +160,7 @@ EVICTION_POLICIES: Dict[str, type] = {
     "pinned-arc": lambda: PinnedAwareWrapper(ARCEviction()),
     "pinned-hybrid": lambda: PinnedAwareWrapper(HybridEviction()),
     "adaptive-hybrid": AdaptiveHybridEviction,
+    "saver": SAVEREviction,
 }
 
 PLACEMENT_POLICIES: Dict[str, type] = {
@@ -188,6 +194,7 @@ PREFETCH_POLICIES: Dict[str, type] = {
     "lookahead": LookaheadPrefetch,
     "hybrid": HybridPrefetch,
     "adaptive": AdaptivePrefetch,
+    "saver": SAVERPrefetch,
 }
 
 LOADING_POLICIES: Dict[str, type] = {
@@ -203,6 +210,7 @@ LOADING_POLICIES: Dict[str, type] = {
     "cost-benefit": CostBenefitLoading,
     "hybrid": HybridLoading,
     "adaptive-load-or-recompute": AdaptiveLoadOrRecompute,
+    "saver": SAVERLoading,
 }
 
 # ---- trace registry ----
@@ -293,6 +301,8 @@ Examples:
                         choices=list(LOADING_POLICIES),
                         help="Loading policy: fixed-chunk, adaptive-chunk, load-or-recompute "
                              "(default: none → always load, i.e. FixedChunkLoading behavior)")
+    parser.add_argument("--saver", action="store_true", default=False,
+                        help="Enable SAVER coordinated mode (joint eviction+loading+prefetch)")
     parser.add_argument("--compression", type=str, default="none",
                         choices=list(COMPRESSION_POLICIES),
                         help="Compression policy (default: none → no compression)")
@@ -609,6 +619,18 @@ def main(argv: Optional[list] = None) -> int:
     if args.loading is not None:
         loading = LOADING_POLICIES[args.loading]()
 
+    # ── SAVER coordinator setup ──
+    saver_coord = None
+    if args.saver:
+        saver_coord = SAVERCoordinator(
+            num_layers=model_cfg.num_layers,
+            gpu_block_capacity=args.gpu_blocks,
+        )
+        eviction.coordinator = saver_coord
+        if loading:
+            loading.coordinator = saver_coord
+        prefetch.coordinator = saver_coord
+
     # Build compression policy
     compression = None
     if args.compression != "none":
@@ -681,6 +703,9 @@ def main(argv: Optional[list] = None) -> int:
         chunk_size=args.chunk_size,
         seed=args.seed,
     )
+
+    if saver_coord is not None:
+        engine.set_saver_coordinator(saver_coord)
 
     engine.submit_requests(requests)
 
