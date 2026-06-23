@@ -302,13 +302,6 @@ class SAVEREviction(EvictionPolicy):
             lp.weights /= lp.weights.sum()
             # Don't clear ghosts — persistent signal for counterfactual learning
 
-    # ── Lifecycle hooks ──
-
-    def on_access(self, block_id, tier, current_step):
-        record = self._evicted_registry.pop(block_id, None)
-        if record and self.coordinator:
-            self.coordinator.record_eviction_regret(1.0, record.get("layer", 0))
-
     def on_insert(self, block_id, tier, current_step):
         self._evicted_registry.pop(block_id, None)
 

@@ -285,7 +285,7 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         ev_policy = extra.get("proj21.eviction_policy", "")
         if (self._proj21_load_policy_name.startswith("saver")
                 or self._proj21_prefetch_name.startswith("saver")
-                or ev_policy.startswith("saver")):
+                or "saver" in ev_policy):
             try:
                 from src.policy.saver_coordinator import SAVERCoordinator
                 self._saver_coordinator = SAVERCoordinator(num_layers=28)
@@ -305,6 +305,9 @@ class Proj21Connector(LMCacheConnectorV1Dynamic):
         # (populated by set_proj21_config) during their __init__.
         # Note: extra has already been populated with auto-detected model params
         # (bytes_per_token, recompute_us_per_token, gpu_tflops) above.
+        # Store coordinator reference so LMCache-created eviction policy can read it
+        if self._saver_coordinator is not None:
+            extra["_coordinator"] = self._saver_coordinator
         set_proj21_config(extra)
 
         # Register proj21 policies into LMCache (BOTH scheduler AND worker need them)

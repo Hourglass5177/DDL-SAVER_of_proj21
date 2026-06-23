@@ -51,6 +51,7 @@ class SAVERCoordinator:
         # Phase detection
         self.workload_phase = WorkloadPhase.STABLE
         self._arrival_window: deque[int] = deque(maxlen=20)
+        self._eviction_rate_window: deque[float] = deque(maxlen=20)
 
         # Pressure signals
         self.eviction_pressure = 0.0
@@ -90,13 +91,16 @@ class SAVERCoordinator:
     # ── Phase detection ──
     def detect_phase(self, active_count: int) -> None:
         self._arrival_window.append(active_count)
+        self._eviction_rate_window.append(self.eviction_pressure)
         if len(self._arrival_window) < 3:
             return
-        avg = np.mean(list(self._arrival_window))
-        med = np.median(list(self._arrival_window))
-        if self.eviction_pressure > 0.3 and avg > med:
+        avg_active = np.mean(list(self._arrival_window))
+        med_active = np.median(list(self._arrival_window))
+        avg_evict = (np.mean(list(self._eviction_rate_window))
+                     if self._eviction_rate_window else 0.0)
+        if avg_evict > 0.3 and avg_active > med_active:
             self.workload_phase = WorkloadPhase.BURST
-        elif self.eviction_pressure < 0.05 and avg < 5:
+        elif avg_evict < 0.05 and avg_active < 5:
             self.workload_phase = WorkloadPhase.IDLE
         else:
             self.workload_phase = WorkloadPhase.STABLE
@@ -110,6 +114,8 @@ class SAVERCoordinator:
         if ev: self._joint_loss_acc["miss"] += sum(ev) / len(ev)
         if ld: self._joint_loss_acc["migration"] += sum(ld) / len(ld)
         if pf: self._joint_loss_acc["ttft"] += sum(pf) / len(pf)
+        # Clear buffer to prevent double-counting across steps
+        self.regret_buffer.clear()
 
         self._update_counter += 1
         if self._update_counter >= self.update_interval:
@@ -120,7 +126,37 @@ class SAVERCoordinator:
             tw = sum(self.joint_weights.values())
             for dim in self.joint_weights: self.joint_weights[dim] /= tw
             for dim in self._joint_loss_acc: self._joint_loss_acc[dim] = 0.0
+            self._adapt_layer_budgets()
             self._update_counter = 0
+
+    def _adapt_layer_budgets(self) -> None:
+        """Shift budget from low-regret layers to high-regret layers.
+
+        PolyKV-inspired: layers with above-median eviction regret get
+        a slightly larger budget, while low-regret layers are shrunk.
+        """
+        layer_regret: dict[int, float] = defaultdict(float)
+        layer_count: dict[int, int] = defaultdict(int)
+        for t, v, l in self.regret_buffer:
+            if t == "eviction":
+                layer_regret[l] += v
+                layer_count[l] += 1
+        if not layer_regret:
+            return
+        avg_regret = {l: layer_regret[l] / max(1, layer_count[l]) for l in layer_regret}
+        regrets = list(avg_regret.values())
+        if not regrets:
+            return
+        median = float(np.median(regrets))
+        adjustment = np.zeros(self.num_layers)
+        for l, r in avg_regret.items():
+            if r > median * 1.2:
+                adjustment[l] = 0.05
+            elif r < median * 0.8:
+                adjustment[l] = -0.05
+        budgets = self.layer_token_budget + adjustment
+        budgets = np.clip(budgets, 0.01, None)
+        self.layer_token_budget = budgets / budgets.sum()
 
     # ── Signal sync ──
     def sync_signals(self) -> None:

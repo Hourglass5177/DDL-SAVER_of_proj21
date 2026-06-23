@@ -175,6 +175,8 @@ class SAVERCoordinator:
             self._joint_loss_acc["migration"] += sum(ld) / len(ld)
         if pf:
             self._joint_loss_acc["ttft"] += sum(pf) / len(pf)
+        # Clear buffer to prevent double-counting across steps
+        self.unified_regret_buffer.clear()
 
     def _update_joint_weights(self) -> None:
         total = sum(self._joint_loss_acc.values()) or 1e-6
