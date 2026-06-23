@@ -241,18 +241,20 @@ class SAVEREviction(EvictionPolicy):
 
     def _record_eviction(self, block_id, tier):
         layer = getattr(tier.blocks.get(block_id, None), 'layer_idx', 0)
-        # Populate ghost queues: mark evicted dimensions for this layer
-        lp = self.layer_policies.get(layer)
-        if lp:
-            # Mark the top-2 weighted dimensions as "responsible" for this eviction
-            sorted_dims = sorted(range(len(_ADAPTIVE_DIMS)),
-                                 key=lambda i: lp.weights[i], reverse=True)
-            for di in sorted_dims[:2]:
-                lp.ghosts[_ADAPTIVE_DIMS[di]].add(block_id)
-                if len(lp.ghosts[_ADAPTIVE_DIMS[di]]) > 50:
-                    lp.ghosts[_ADAPTIVE_DIMS[di]].pop()
+        # Use token_start as proxy for position-based pseudo-layer
+        ts = getattr(tier.blocks.get(block_id, None), 'token_start', 0)
+        if ts < 256:
+            position_group = 0  # prefix
+        elif ts < 1024:
+            position_group = 1  # body
+        else:
+            position_group = 2  # decode
+        layer = position_group  # override layer with position group
 
-        self._evicted_registry[block_id] = {"layer": layer, "step": self._total_evictions}
+        self._evicted_registry[block_id] = {
+            "layer": layer, "step": self._total_evictions,
+            "token_start": ts,
+        }
         if len(self._evicted_registry) > self._registry_max_size:
             self._evicted_registry.pop(next(iter(self._evicted_registry)))
         self._total_evictions += 1
@@ -261,16 +263,34 @@ class SAVEREviction(EvictionPolicy):
             self._update_layer_weights()
             self._eviction_counter = 0
 
+    # ── Counterfactual regret: on ghost hit, penalize the eviction ──
+
+    def on_access(self, block_id, tier, current_step):
+        """Ghost hit detection: an evicted block was re-accessed → regret."""
+        record = self._evicted_registry.pop(block_id, None)
+        if record and self.coordinator:
+            # Penalize: this eviction was a mistake
+            layer = record.get("layer", 0)
+            lp = self.layer_policies.get(layer)
+            if lp:
+                # Increase regret on ALL dimensions proportionally
+                # (stronger dimensions contributed more to the bad decision)
+                for dim_idx in range(len(_ADAPTIVE_DIMS)):
+                    lp.ghosts[_ADAPTIVE_DIMS[dim_idx]].add(block_id)
+            self.coordinator.record_eviction_regret(1.0, layer)
+        super().on_access(block_id, tier, current_step)
+
     def _update_layer_weights(self):
         for layer, lp in self.layer_policies.items():
+            # Add small uniform prior to prevent collapse
+            uniform_prior = 0.01
             for dim_idx, dim in enumerate(_ADAPTIVE_DIMS):
                 ghost_count = len(lp.ghosts[dim])
-                if ghost_count > 0:
-                    # Stronger loss signal for faster convergence
-                    loss = min(5.0, ghost_count * 0.5)
-                    lp.weights[dim_idx] *= math.exp(-lp.eta * loss)
+                # Loss proportional to ghost count — more ghosts = more regret
+                loss = ghost_count * 0.5
+                lp.weights[dim_idx] *= math.exp(-lp.eta * max(0, loss - uniform_prior))
             lp.weights /= lp.weights.sum()
-            # Don't clear ghosts — let them accumulate for persistent signal
+            # Don't clear ghosts — persistent signal for counterfactual learning
 
     # ── Lifecycle hooks ──
 
