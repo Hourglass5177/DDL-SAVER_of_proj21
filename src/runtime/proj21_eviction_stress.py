@@ -11,10 +11,12 @@ Scenarios (matching src/simulator/workload/traces.py):
   zipf       — Heavy-tail repetition pattern (a few prompts repeat often)
   burst      — Bursts of requests with idle gaps (forces cold-start)
 
-Usage:
-    VLLM_ENABLE_V1_MULTIPROCESSING=0 \\
+Usage (native Linux):
     python src/runtime/proj21_eviction_stress.py --scenario chat --eviction-policy lru
     python src/runtime/proj21_eviction_stress.py --scenario all --eviction-policy hybrid
+Usage (WSL2, auto-detected):
+    VLLM_ENABLE_V1_MULTIPROCESSING=0 \\
+    python src/runtime/proj21_eviction_stress.py --scenario chat --eviction-policy lru
 """
 
 from __future__ import annotations
@@ -325,13 +327,13 @@ BUILDERS = {
 def main() -> int:
     args = parse_args()
 
-    os.environ.setdefault("VLLM_HOST_IP", "127.0.0.1")
-    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
-    os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
-    os.environ.setdefault("PYTHONHASHSEED", "0")
-
-    from src.runtime.qwen_vllm_smoke import apply_wsl_uva_workaround
-    apply_wsl_uva_workaround()
+    from src.runtime.qwen_vllm_smoke import is_wsl, apply_wsl_uva_workaround
+    if is_wsl():
+        os.environ.setdefault("VLLM_HOST_IP", "127.0.0.1")
+        os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+        os.environ.setdefault("NCCL_SOCKET_IFNAME", "lo")
+        os.environ.setdefault("PYTHONHASHSEED", "0")
+        apply_wsl_uva_workaround()
 
     lmcache_config_path = _REPO_ROOT / "configs" / "lmcache_cpu.yaml"
     os.environ["LMCACHE_CONFIG_FILE"] = str(lmcache_config_path)

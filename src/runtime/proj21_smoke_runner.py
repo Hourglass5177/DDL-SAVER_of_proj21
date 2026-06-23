@@ -56,14 +56,16 @@ def run_strategy(strategy: str, timeout_sec: int) -> dict[str, Any]:
         "--enforce-eager",
         "--disable-async-scheduling",
     ]
-    env = {
-        **os.environ,
-        "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
-        "VLLM_HOST_IP": "127.0.0.1",
-        "GLOO_SOCKET_IFNAME": "lo",
-        "NCCL_SOCKET_IFNAME": "lo",
-        "PYTHONHASHSEED": "0",
-    }
+    env = os.environ.copy()
+    # WSL2 auto-detect
+    if "microsoft" in " ".join(os.uname()).lower():
+        env.update({
+            "VLLM_ENABLE_V1_MULTIPROCESSING": "0",
+            "VLLM_HOST_IP": "127.0.0.1",
+            "GLOO_SOCKET_IFNAME": "lo",
+            "NCCL_SOCKET_IFNAME": "lo",
+            "PYTHONHASHSEED": "0",
+        })
 
     started = time.perf_counter()
     try:

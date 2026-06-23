@@ -1,5 +1,8 @@
 """Internal batch benchmark runner — uses file output to avoid pipe deadlock."""
-import json, os, subprocess, sys, time, tempfile
+import json, os, platform, subprocess, sys, time, tempfile
+
+def _is_wsl() -> bool:
+    return "microsoft" in " ".join(platform.uname()).lower()
 
 STRATEGIES = ["lru","lfu","greedy","shared-aware","hybrid","adaptive-hybrid"]
 GPUS = [0.25, 0.40]
@@ -29,7 +32,9 @@ for gpu in GPUS:
                 "--max-model-len", "2048",
                 "--output", tmpf.name,
             ]
-            env = {**os.environ, "VLLM_ENABLE_V1_MULTIPROCESSING": "0"}
+            env = os.environ.copy()
+            if _is_wsl():
+                env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
             try:
                 subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL,

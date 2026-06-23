@@ -309,7 +309,10 @@ def main():
     health_ok = _health_check(wsl=wsl)
     if not health_ok:
         print("FAILED — vLLM server did not start. Check GPU state.")
-        print("Aborting. (Try: WSL restart, then re-run)")
+        if wsl:
+            print("Aborting. (Try: WSL restart, then re-run)")
+        else:
+            print("Aborting. (Check: nvidia-smi, fuser -k /dev/nvidia*, then re-run)")
         sys.exit(1)
     print("OK")
 
