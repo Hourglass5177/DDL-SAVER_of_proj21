@@ -16,6 +16,7 @@ from vllm.logger import init_logger
 
 from src.integration.vllm.connector import SAVERConnector, SAVERRequestMeta
 from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
+from src.saver.dataplane.gpu_copy import GpuCopyAdapter, PerLayerCopyAdapter
 
 logger = init_logger(__name__)
 
@@ -35,17 +36,22 @@ class SAVERConnectorV2(SAVERConnector):
             extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
         super().__init__(vllm_config, role, kv_cache_config)
         self._connector_version = "saver-v2"
+
+        cpu_capacity_bytes = int(extra.get("cpu_capacity_bytes", 0) or 0)
+        allocator = _create_pin_memory_allocator(cpu_capacity_bytes)
         self._payload_store = CpuTensorPayloadStore(
-            capacity_bytes=int(extra.get("cpu_capacity_bytes", 0) or 0)
+            capacity_bytes=cpu_capacity_bytes,
+            allocator=allocator,
         )
+        self._gpu_copy: GpuCopyAdapter = PerLayerCopyAdapter()
 
     def _load_request_blocks(self, request: SAVERRequestMeta) -> int:
-        """Block-major v2 load path.
+        """Block-major v2 load path via pluggable GPU copy adapter.
 
         The v1 connector loads layer-major and asks the payload store once per
         (block, layer).  The v2 memory store can return all layers for a block
-        in one lookup, which is the interface later LMCache-derived GPU
-        connector batching will replace.
+        in one lookup; the copy adapter handles (optionally batched) GPU
+        transfers.
         """
         loaded = 0
         layer_names = list(self._kv_caches)
@@ -63,21 +69,23 @@ class SAVERConnectorV2(SAVERConnector):
                 kv_cache = self._kv_caches.get(layer_name)
                 if kv_cache is None or block_id >= kv_cache.shape[0]:
                     continue
-                try:
-                    _copy_to_kv_cache(kv_cache, block_id, tensor)
+                if self._gpu_copy.copy_one(kv_cache, block_id, tensor):
                     loaded += 1
-                except RuntimeError:
-                    logger.debug(
-                        "v2 layer %s block %d copy failed",
-                        layer_name, block_id, exc_info=True,
-                    )
         return loaded
 
 
-def _copy_to_kv_cache(kv_cache: torch.Tensor, block_id: int, tensor: torch.Tensor) -> None:
-    target = tensor
-    if target.dtype != kv_cache.dtype:
-        target = target.to(dtype=kv_cache.dtype)
-    if target.device != kv_cache.device:
-        target = target.to(device=kv_cache.device)
-    kv_cache[block_id].copy_(target)
+def _create_pin_memory_allocator(cpu_capacity_bytes: int) -> object | None:
+    """Create a LMCache PinMemoryAllocator for DMA-fast GPU transfers.
+
+    Pinned (non-pageable) host memory allows PCIe DMA directly to GPU
+    without an extra staging copy, unlike regular ``clone()``d tensors.
+    Returns None if LMCache is unavailable or the pool size is zero.
+    """
+    if cpu_capacity_bytes <= 0:
+        return None
+    try:
+        from lmcache.v1.memory_management import PinMemoryAllocator
+        return PinMemoryAllocator(size=cpu_capacity_bytes)
+    except Exception:
+        logger.debug("PinMemoryAllocator unavailable — using clone() fallback")
+        return None
