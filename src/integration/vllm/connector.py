@@ -35,6 +35,11 @@ from src.integration.vllm.block_planner import (
 )
 from src.integration.vllm.payload_store import FilePayloadStore
 
+# Auto-install scheduler gating (connector-first APC suppression).
+# Safe to import at module level — it only patches Scheduler.__init__
+# and activates when a SAVERConnector is detected.
+import src.integration.vllm.scheduler_patch  # noqa: F401
+
 logger = init_logger(__name__)
 
 
