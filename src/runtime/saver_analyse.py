@@ -100,7 +100,7 @@ def analyse(results: list[dict]) -> dict[str, Any]:
                 "ttft_ratio_best": round(min(ratios), 4),
                 "num_configs": len(modes["saver"]),
             }
-    report["best_pressure"] = dict(
+    report["best_pressure"] = (
         sorted(saver_by_pressure.items(), key=lambda x: x[1]["ttft_ratio_mean"])
     )
 
