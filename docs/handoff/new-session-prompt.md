@@ -1,54 +1,47 @@
 # 新对话启动Prompt
 
-将以下内容发送给新Claude Code会话：
-
----
-
 ```
 请先按顺序阅读以下文件，建立项目全貌认知：
 
 ## 必读（按顺序）
 1. CLAUDE.md — 项目说明、工作原则
 2. docs/handoff/current.md — 完整交接文档
-3. docs/handoff/common-mistakes.md — 40+条易错点速查（必读！第9、10章尤其重要）
+3. docs/handoff/common-mistakes.md — 40+条易错点速查（必读！第11章尤其重要）
 4. docs/development-plan.md — 模块划分、分阶段工作流
 5. docs/design.md — 架构设计
-6. docs/audit/comprehensive-review-2026-06-23.md — 全面审计报告
+6. docs/plan/current-status-and-action-plan.md — 现状与行动指南
+7. docs/plan/full-chain-gpu-control-research.md — GPU全链路调研
 
 ## 补充参考
-7. docs/test/batch2-scenario-comparison.md — 108组分场景对比
-8. docs/test/benchmark-matrix.md — 当前测试矩阵
-9. docs/plan/saver-algorithm-design.md — SAVER算法设计文档
+8. docs/plan/vllm-offloading-gpu-integration.md — vLLM OffloadingConnector方案
+9. docs/test/benchmark-matrix.md — 当前测试矩阵
+10. docs/plan/saver-algorithm-design.md — SAVER算法设计文档
 
 ## 环境
 - 分支：gzy（gzy/develop/main三支对齐）
 - WSL2, RTX 4060 Laptop 8GB, CUDA 13.2
 - conda activate proj21-vllm
 - vLLM 0.23.0, LMCache 0.4.7, Python 3.12
-- Qwen3-1.7B已下载到~/.cache/huggingface/hub/
 
-## WSL2关键注意事项
-- benchmark脚本自动检测WSL2（is_wsl()），使用_vllm_serve_wsl而非vllm serve
-- GPU内存泄漏：多次vLLM启动后GPU内存累积，需重启WSL
-- gpu_memory_utilization >= 0.60 for Qwen3-1.7B+LMCache
-- GPU自动清理工具在benchmark main()中自动调用（restart时不必手动fuser -k）
+## 核心变更（2026-06-24）
 
-## 当前状态
-- 324测试通过
-- SAVER算法完整实现（模拟器+真实系统双轨）
-- 180组benchmark数据（Batch1 72+Batch2 108）
-- 5轨审计完成，比赛评分卡57/100
-- WSL2 benchmark验证通过
+**三级存储系统重构**：我们正在将SAVER从LMCache策略插件升级为自有的GPU/CPU/SSD三级异构存储系统。
+- 新代码在 `src/saver/`（存储层+评分引擎+协调器）和 `src/integration/`（vLLM连接器）
+- 已有LMCache路径保留在 `src/policy/` 和 `src/runtime/`，可正常工作
+- benchmark通过 `--connector-mode` 切换：`lmcache`（默认）、`saver`（新）、`offload`（实验）
 
-## 最优先任务
-1. 跑外部基线（LMCache原生LRU）：`python experiments/run_batch_core.py`
-2. 实验室4060Ti 16GB正式测试（详见根目录CLAUDE-UBUNTU.md，手动维护）
-3. SAVER全场景真实系统对比
+## 其他队伍参考（在 ../Others/KV项目/）
+- HotMigrate（最成熟）：自有存储层+vLLM集成，已跑通数据流
+- Dogeheads/KVHC：6硬件后端+MLP预测，自评83/100
+- 3384：3角色分工，清晰的热力评分+SSD测量
+
+## 当前瓶颈
+GPU↔CPU数据流（save_kv_layer→start_load_kv）：vLLM跨进程metadata序列化。
+HotMigrate通过9个vLLM源码patch解决，我们尚未找到零修改方案。
 
 ## 工作原则
 - 不修改vLLM源码
 - commit用feat:/fix:/test:/docs:前缀，禁止Co-Authored-By/Claude/AI字样
-- 中文思考和回复，中西文间不加空格
-- 每次重大修改后更新AI使用记录、进度文档、交接文档
+- 中文思考和回复
 - Git密码：toomanyDDLs555（gitlab.eduxiji.net, HTTPS）
 ```
