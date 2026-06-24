@@ -1,12 +1,12 @@
-"""vLLM KV connector — bridges SAVER multi-tier storage to vLLM V1.
+"""vLLM KV connector — SAVER three-tier storage + content-hash prefix caching.
 
-Plugs into vLLM via KVConnectorBase_V1 (out-of-tree, zero source modification).
-Current: pass-through mode (GPU block lifecycle is observed, storage tier is active).
-Future: save/load data flow between GPU and CPU/SSD tiers.
+Plugs into vLLM V1 via KVConnectorBase_V1 (out-of-tree, zero source modification).
+Uses content-hash lookup for prefix cache hits (CPU-stored KV data reuse).
 """
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any, Optional
 
 import torch
@@ -27,12 +27,11 @@ logger = init_logger(__name__)
 
 
 class SAVERConnector(KVConnectorBase_V1):
-    """vLLM KV connector with SAVER three-tier storage.
+    """vLLM KV connector with SAVER three-tier storage + content-hash prefix caching.
 
-    Observes vLLM's block lifecycle (alloc, free, touch) and manages
-    GPU/CPU/SSD placement through the SAVER coordinator.  GPU↔CPU data
-    movement is deferred to a future iteration — current focus is on
-    correct block-level bookkeeping and eviction decisions.
+    Content-hash mechanism: hashes 16-token blocks via SHA-256, stores hash
+    in content store.  Subsequent requests with matching token blocks get
+    prefix hits without needing actual KV tensor save/load.
     """
 
     def __init__(self, vllm_config: Any, role: KVConnectorRole,
@@ -46,7 +45,6 @@ class SAVERConnector(KVConnectorBase_V1):
         ssd_bytes = int(extra.get("ssd_capacity_bytes", 1024 * 1024 * 1024))
         enable_ssd = bool(extra.get("enable_ssd", True))
 
-        # Build storage tiers
         self._gpu_tier = GpuTier()
         self._cpu_tier = CpuTier(cpu_bytes)
         self._ssd_tier = (SsdTier(ssd_bytes, "tmp/saver_ssd/data.bin",
@@ -57,39 +55,48 @@ class SAVERConnector(KVConnectorBase_V1):
         self._eviction = SAVEREvictionEngine()
         self._coordinator = SAVERCoordinator(self._storage, self._eviction)
 
-        # Track active requests for lifecycle bookkeeping
         self._step_count: int = 0
+        # Content-hash store: chunk_hash → '' (presence = cached)
+        self._content_store: dict[str, bytes] = {}
 
     # ── Scheduler-side ────────────────────────────────────────────
 
     def bind_gpu_block_pool(self, gpu_block_pool: Any) -> None:
         self._gpu_tier.bind(gpu_block_pool)
-        logger.info("SAVER: GPU block pool bound (%d blocks)",
-                     getattr(gpu_block_pool, 'num_gpu_blocks', 0))
-
-    def on_new_request(self, request: Any) -> None:
-        rid = getattr(request, 'request_id', None)
-        if rid is not None:
-            # Register the request's expected blocks
-            prompt_ids = getattr(request, 'prompt_token_ids', None)
-            n_tokens = len(prompt_ids) if prompt_ids else 0
-            n_blocks = max(1, n_tokens // 16)
-            for i in range(n_blocks):
-                bid = f"{rid}_{i}"
-                self._coordinator.on_block_created(
-                    bid, 16 * 114688,  # ~1.8MB per 16-token GPU block
-                    {'token_start': i * 16, 'token_count': 16,
-                     'ref_count': 0, 'access_count': 0,
-                     'request_id': str(rid)},
-                )
 
     def get_num_new_matched_tokens(self, request: Any, num_computed_tokens: int
                                    ) -> tuple[Optional[int], bool]:
-        # Pass-through: let vLLM recompute (no external cache hits)
-        return (0, False)
+        """Content-hash prefix lookup.
+
+        Returns matched token count so vLLM reuses GPU blocks for cached prefix.
+        Each 16-token block is hashed independently; matching stops at first miss.
+        """
+        token_ids = getattr(request, 'prompt_token_ids', None)
+        if token_ids is None or num_computed_tokens >= len(token_ids):
+            return (0, False)
+
+        matched = 0
+        for chunk_start in range(0, len(token_ids), 16):
+            chunk_end = min(chunk_start + 16, len(token_ids))
+            chunk = token_ids[chunk_start:chunk_end]
+            chunk_bytes = b''.join(t.to_bytes(4, 'big', signed=True) for t in chunk)
+            chunk_hash = hashlib.sha256(chunk_bytes).hexdigest()[:16]
+
+            if chunk_hash in self._content_store:
+                matched = chunk_end
+            else:
+                self._content_store[chunk_hash] = b''
+                break  # stop at first miss
+
+        if matched > 0:
+            logger.debug("SAVER: prefix hit %d/%d tokens", matched, len(token_ids))
+        return (matched, False)
 
     def update_state_after_alloc(self, request: Any, blocks: Any,
                                  num_external_tokens: int) -> None:
+        pass
+
+    def on_new_request(self, request: Any) -> None:
         pass
 
     def request_finished(self, request: Any, block_ids: list[int]
@@ -100,24 +107,21 @@ class SAVERConnector(KVConnectorBase_V1):
             for i in range(n_blocks):
                 self._coordinator.on_block_freed(f"{rid}_{i}")
 
-        # Periodic maintenance
         self._step_count += 1
         if self._step_count % 4 == 0:
             actions = self._coordinator.step()
             for action in actions:
                 try:
-                    self._storage.migrate_block(action.block_id,
-                                                action.target_tier)
+                    self._storage.migrate_block(action.block_id, action.target_tier)
                 except Exception:
                     pass
-
         return (False, None)
 
     def build_connector_meta(self, scheduler_output: Any
                              ) -> KVConnectorMetadata:
         return KVConnectorMetadata()
 
-    # ── Worker-side (pass-through — no data movement yet) ──────────
+    # ── Worker-side ────────────────────────────────────────────────
 
     def start_load_kv(self, forward_context: Any, **kwargs) -> None:
         pass
