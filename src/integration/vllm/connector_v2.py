@@ -25,6 +25,12 @@ class SAVERConnectorV2(SAVERConnector):
         role: KVConnectorRole,
         kv_cache_config: Optional[Any] = None,
     ):
+        extra: dict = {}
+        if (hasattr(vllm_config, "kv_transfer_config")
+                and vllm_config.kv_transfer_config is not None):
+            extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
         super().__init__(vllm_config, role, kv_cache_config)
         self._connector_version = "saver-v2"
-        self._payload_store = CpuTensorPayloadStore()
+        self._payload_store = CpuTensorPayloadStore(
+            capacity_bytes=int(extra.get("cpu_capacity_bytes", 0) or 0)
+        )

@@ -32,3 +32,33 @@ def test_memory_payload_store_shares_state_across_instances():
     assert reader.has_complete_block("k0")
     assert torch.equal(reader.load_block_layer("k0", "layer.0"), torch.ones(1))
     assert reader.get_stored_token_ids() == [1, 2, 3]
+
+
+def test_memory_payload_store_invalidates_negative_cache_across_instances():
+    CpuTensorPayloadStore.clear_global_state()
+    scheduler = CpuTensorPayloadStore()
+    worker = CpuTensorPayloadStore()
+    worker.set_known_layers(["layer.0"])
+
+    assert not scheduler.has_complete_block("k0")
+    assert worker.save_block_layer("k0", "layer.0", torch.ones(1))
+
+    assert scheduler.has_complete_block("k0")
+
+
+def test_memory_payload_store_evicts_lru_blocks_to_capacity():
+    CpuTensorPayloadStore.clear_global_state()
+    store = CpuTensorPayloadStore(capacity_bytes=8)
+    store.set_known_layers(["layer.0"])
+
+    assert store.save_block_layer("k0", "layer.0", torch.ones(1, dtype=torch.float32))
+    assert store.save_block_layer("k1", "layer.0", torch.ones(1, dtype=torch.float32))
+    assert store.has_complete_block("k0")
+    assert store.has_complete_block("k1")
+
+    assert store.save_block_layer("k2", "layer.0", torch.ones(1, dtype=torch.float32))
+
+    assert not store.has_complete_block("k0")
+    assert store.has_complete_block("k1")
+    assert store.has_complete_block("k2")
+    assert CpuTensorPayloadStore.stats()["used_bytes"] <= 8

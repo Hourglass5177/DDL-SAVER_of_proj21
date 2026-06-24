@@ -36,6 +36,7 @@ python -m pytest -q
 - **SAVER-native v2控制面骨架**：新增`src/saver/runtime/`，包含catalog、movement scheduler、admission policy、online policy engine；新增`SAVERConnectorV2`入口和`--connector-mode saver-v2`。
 - **SAVER-v2入口smoke**：`python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port 18920`已通过，12/12请求成功，输出exact match。
 - **SAVER-v2内存payload store**：v2单进程smoke不再写`.pt`文件，`pt_files_added: 224 -> 0`，同配置12/12请求成功。
+- **内存store审查修复**：修复跨实例complete cache陈旧问题，增加容量/LRU控制，并把内部payload包装为LMCache `TensorMemoryObj`风格对象。
 - **异步保存计数修复**：保存成功回调用于更新runtime和FTRL计数，避免临时list计数器无法回写。
 - LMCache兼容路径保留作策略试验台和外部基线。
 
@@ -43,7 +44,7 @@ python -m pytest -q
 
 - Async保存优化后的benchmark重跑验证。
 - v2数据面替换：用LMCache-derived MemoryObj/GPU connector/CPU backend批量路径替代逐block/layer `.pt` 热路径。
-- v2继续替换LMCache-derived MemoryObj/allocator/GPU connector；当前已完成内存payload store第一步，但还不是最终批量数据面。
+- v2继续替换LMCache allocator/GPU connector；当前已完成MemoryObj风格包装和容量控制，但还没有接入LMCache大块allocator和批量GPU copy。
 - SSD层端到端loading（connector当前仅用CPU层）。
 - 消融实验（gate off, FTRL off, SSD off）。
 - 比赛PPT、演示视频、系统开销报告。
