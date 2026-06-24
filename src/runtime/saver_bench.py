@@ -479,28 +479,87 @@ _MATRIX_MODES = ["saver", "lmcache-cpu", "apc"]
 
 
 async def _run_matrix(args: argparse.Namespace) -> None:
-    """Run the full benchmark matrix."""
-    all_results: list[dict] = []
+    """Run the full benchmark matrix with incremental save and OOM handling."""
+    import shutil
 
+    matrix_dir = Path("tmp/saver_bench")
+    matrix_dir.mkdir(parents=True, exist_ok=True)
+    results_path = matrix_dir / "matrix_results.json"
+    progress_path = matrix_dir / "matrix_progress.txt"
+
+    # Resume from previous run if exists
+    all_results: list[dict] = []
+    completed: set[str] = set()
+    if results_path.exists():
+        try:
+            all_results = json.loads(results_path.read_text())
+            for r in all_results:
+                key = f"{r['config']['context_len']}|{r['config']['gpu_util']}|{r['config']['output_len']}|{r['config']['connector_mode']}"
+                completed.add(key)
+            print(f"[matrix] Resuming: {len(all_results)} rows already completed")
+        except Exception:
+            all_results = []
+
+    def _save():
+        results_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
+
+    def _key(model, clen, gpu_util, olen, mode):
+        return f"{clen}|{gpu_util}|{olen}|{mode}"
+
+    total = 0; skipped = 0; errors = 0
     for model in _MATRIX_MODELS:
         for clen in _MATRIX_CONTEXT_LENS:
             for gpu_util in _MATRIX_GPU_UTILS:
                 for olen in _MATRIX_OUTPUT_LENS:
                     for mode in _MATRIX_MODES:
-                        # Skip APC mode for high context — it's just the baseline
-                        if mode == "apc" and clen > 2048 and gpu_util < 0.25:
-                            continue  # would OOM
+                        total += 1
+                        k = _key(model, clen, gpu_util, olen, mode)
+                        if k in completed:
+                            skipped += 1
+                            continue
+
+                        # OOM guard: skip configs likely to exceed GPU memory
+                        mp = _model_params(model)
+                        gpu_cache_mib = gpu_util * 8188
+                        kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
+                        if kv_cache_mib < 200:  # less than 200 MiB KV cache
+                            print(f"[matrix] SKIP ctx={clen} gpu={gpu_util} — "
+                                  f"KV cache={kv_cache_mib:.0f}MiB (too small)")
+                            skipped += 1
+                            continue
+
+                        # APC mode with very low GPU util on 1.7B will OOM
+                        if mode == "apc" and gpu_util < 0.65 and clen > 1024:
+                            print(f"[matrix] SKIP apc ctx={clen} gpu={gpu_util} — "
+                                  f"APC would OOM on 1.7B")
+                            skipped += 1
+                            complete_key = _key(model, clen, gpu_util, olen, mode)
+                            # Mark as "skipped" in results
+                            all_results.append({
+                                "config": {"model": model, "context_len": clen,
+                                           "gpu_util": gpu_util, "output_len": olen,
+                                           "connector_mode": mode, "num_fillers": 0},
+                                "phase": {"num_requests": 0, "num_success": 0, "num_errors": 0},
+                                "validation": {"match": None, "exact_match": None,
+                                               "prefix_match_pct": 0},
+                                "metrics": {"cache_hit_rate": 0, "cache_hit_rate_warm": 0,
+                                            "avg_ttft_cold_ms": 0, "avg_ttft_warm_ms": 0,
+                                            "ttft_ratio": 1.0, "context_extension_factor": 0,
+                                            "throughput_tok_s": 0, "throughput_ratio": 1.0},
+                                "saver": {"pt_files_added": 0, "payload_mb_added": 0},
+                                "skipped": "apc_oom_guard",
+                            })
+                            _save()
+                            continue
 
                         row_args = argparse.Namespace(
-                            model=model,
-                            context_len=clen,
-                            gpu_memory_utilization=gpu_util,
-                            output_len=olen,
+                            model=model, context_len=clen,
+                            gpu_memory_utilization=gpu_util, output_len=olen,
                             connector_mode=mode,
-                            port=18910 + len(all_results) % 20,
+                            port=18910 + (total % 20),
                             max_model_len=clen + 512,
                             max_num_seqs=4,
-                            lmcache_cpu_gb=0.5,
+                            lmcache_cpu_gb=2.0,
                             wsl=args.wsl,
                             enable_prefix_caching=(mode == "apc"),
                             seed=42,
@@ -508,39 +567,70 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                         row_args.max_model_len = min(row_args.max_model_len, clen + 512)
 
                         print(f"\n{'='*60}")
-                        print(f"[matrix] {model.split('/')[-1]} "
+                        et = total - skipped
+                        print(f"[matrix {et}] {model.split('/')[-1]} "
                               f"ctx={clen} gpu={gpu_util} "
                               f"out={olen} mode={mode}")
                         print(f"{'='*60}")
 
-                        proc = _start_server(row_args)
+                        try:
+                            proc = _start_server(row_args)
+                        except RuntimeError as e:
+                            print(f"[matrix] SERVER FAILED: {e}")
+                            errors += 1
+                            all_results.append({
+                                "config": {"model": model, "context_len": clen,
+                                           "gpu_util": gpu_util, "output_len": olen,
+                                           "connector_mode": mode, "num_fillers": 0},
+                                "phase": {"num_requests": 0, "num_success": 0, "num_errors": 1},
+                                "error": str(e)[:200], "skipped": "server_start_failed",
+                            })
+                            _save()
+                            # Aggressive GPU cleanup after failure
+                            for pid in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
+                                try: os.kill(int(pid), signal.SIGKILL)
+                                except Exception: pass
+                            time.sleep(5)
+                            continue
+
                         try:
                             result = await _run_single_config(row_args)
                             all_results.append(result)
+                            _save()
                             print(json.dumps({
                                 "config": result["config"],
-                                "validation": result["validation"],
-                                "metrics": {k: result["metrics"][k] for k in [
-                                    "cache_hit_rate_warm", "avg_ttft_warm_ms",
-                                    "avg_ttft_cold_ms", "ttft_ratio",
-                                    "throughput_tok_s",
-                                ]},
-                            }, ensure_ascii=False, indent=2))
+                                "ok": result["phase"]["num_errors"] == 0,
+                                "exact_match": result["validation"].get("exact_match"),
+                                "ttft_ratio": result["metrics"]["ttft_ratio"],
+                                "cache_hit_warm": result["metrics"]["cache_hit_rate_warm"],
+                            }, ensure_ascii=False))
+                        except Exception as e:
+                            print(f"[matrix] RUNTIME ERROR: {e}")
+                            errors += 1
+                            all_results.append({
+                                "config": {"model": model, "context_len": clen,
+                                           "gpu_util": gpu_util, "output_len": olen,
+                                           "connector_mode": mode, "num_fillers": 0},
+                                "error": str(e)[:200], "skipped": "runtime_error",
+                            })
+                            _save()
                         finally:
                             proc.send_signal(signal.SIGTERM)
                             try: proc.wait(timeout=15)
                             except subprocess.TimeoutExpired: proc.kill()
-                            # Clean up payload store between SAVER runs
                             if mode == "saver":
-                                import shutil
                                 shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
-                            time.sleep(3)  # let GPU memory settle
+                                shutil.rmtree("tmp/saver_ssd", ignore_errors=True)
+                            # Aggressive GPU cleanup
+                            for pid in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
+                                try: os.kill(int(pid), signal.SIGKILL)
+                                except Exception: pass
+                            time.sleep(5)
 
-    # Write full matrix output
-    matrix_path = Path("tmp/saver_bench/matrix_results.json")
-    matrix_path.parent.mkdir(parents=True, exist_ok=True)
-    matrix_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
-    print(f"\n[matrix] Full results: {matrix_path} ({len(all_results)} rows)")
+    _save()
+    print(f"\n[matrix] DONE: {len(all_results)} rows "
+          f"({total} attempted, {skipped} skipped, {errors} errors)")
+    print(f"[matrix] Results: {results_path}")
 
 
 # ═══════════════════════════════════════════════════════════════════
