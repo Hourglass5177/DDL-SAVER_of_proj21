@@ -120,11 +120,20 @@ class SAVERConnector(KVConnectorBase_V1):
 
         available_blocks = 0
         for key in keys:
-            if not self._payload_store.has_complete_block(key.storage_key()):
+            sk = key.storage_key()
+            if not self._payload_store.has_complete_block(sk):
                 break
+            # Ghost-hit check: was this block previously evicted (saved)?
+            is_ghost, _ = self._eviction.ghosts.check_ghost(sk)
+            if is_ghost:
+                self._eviction._eviction_counter += 1
             available_blocks += 1
         available_tokens = available_blocks * self._geometry.block_size
         new_tokens = max(0, available_tokens - num_computed_tokens)
+
+        # If we found blocks, drive FTRL update (ghost signals may have accrued)
+        if available_blocks > 0:
+            self._step_ftrl()
         return (new_tokens, False)
 
     def update_state_after_alloc(self, request: Any, blocks: Any,
@@ -161,11 +170,32 @@ class SAVERConnector(KVConnectorBase_V1):
             for i in range(max(1, len(block_ids) if block_ids else 0)):
                 self._coordinator.on_block_freed(f"{rid}_{i}")
         self._step_count += 1
+
+        # Run coordinator step for migration at a reduced cadence
         if self._step_count % 4 == 0:
             for action in self._coordinator.step():
                 try: self._storage.migrate_block(action.block_id, action.target_tier)
                 except Exception: pass
+
+        # Drive FTRL learning every step so it gets regular updates even
+        # when tier pressure is low (fixes P1-2).
+        self._step_ftrl()
         return (False, None)
+
+    def _step_ftrl(self) -> None:
+        """Trigger FTRL weight updates based on accumulated ghost signals.
+
+        Unlike the coordinator step, this path does not require tier
+        pressure to reach 90 % — it fires every ``request_finished`` and
+        also after a positive KV hit is observed.
+        """
+        engine = self._eviction
+        if engine._eviction_counter < engine.update_interval:
+            return
+        gc = engine.ghosts.get_ghost_counts()
+        for g in range(engine.ftrl.num_groups):
+            engine.ftrl.update(g, gc)
+        engine._eviction_counter = 0
 
     def build_connector_meta(self, scheduler_output: Any
                              ) -> KVConnectorMetadata:
@@ -286,6 +316,13 @@ class SAVERConnector(KVConnectorBase_V1):
             if self._storage.write_payload(storage_key, payload):
                 self._stored_block_keys.add(storage_key_base)
                 self._stored_payload_count += 1
+                # Record as soft eviction for ghost-tracking (GPU→CPU)
+                self._eviction.ghosts.record_eviction(
+                    storage_key_base,
+                    layer=self._eviction.ftrl.get_group(block_id * self._geometry.block_size),
+                    token_start=block_id * self._geometry.block_size,
+                )
+                self._eviction._eviction_counter += 1
             self._payload_store.save_block_layer(storage_key_base, layer_name, block_tensor)
 
     def _metadata_store_entries(self, layer_name: str) -> list[tuple[int, str]]:
