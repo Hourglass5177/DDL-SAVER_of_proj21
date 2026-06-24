@@ -15,31 +15,32 @@ DDL-SAVER = Data-Driven Layered Scenario-Adaptive Versatile Eviction, Reloading 
 
 当前比赛主线已经从“在LMCache上写策略插件”转向“自有三级存储系统+vLLM Connector集成”。模拟器和LMCache路径仍保留，用作策略试验台和外部基线。
 
-## 当前状态（2026-06-24）
+## 当前状态（2026-06-24 深夜）
 
-当前分支：`gzy`，本地领先远程若干提交。最新全量回归：
+当前分支：`gzy`。最新全量回归：
 
 ```bash
 python -m pytest -q
-# 428 passed, 75 warnings
+# 428 passed, 93 warnings
 ```
 
-已完成：
+### ✅ 已完成
 
-- `src/saver/`：自有GPU/CPU/SSD三级存储系统、账本状态机、容量reservation、SAVER评分/协调/驱逐引擎。
-- `src/integration/vllm/block_planner.py`：将请求token/block id映射为稳定content block key，只保存sealed full block，跳过open tail。
-- `src/integration/vllm/payload_store.py`：进程共享文件载荷仓库，按block key和layer name保存KV tensor。
-- `src/integration/vllm/connector.py`：`SAVERConnector`已支持文件载荷正命中安全门、可序列化metadata、worker侧KV cache回填。
-- `src/runtime/saver_ssd_gate.py`：SSD I/O闸门，判断SSD是否适合进入性能路径。
-- LMCache兼容路径：驱逐18种、加载8种、预取5种，已有180组benchmark数据。
-- 模拟器：驱逐/加载/预取策略试验台，仍用于快速验证策略思想。
+- **SAVERConnector真实系统闭环**：Qwen3-1.7B + vLLM 0.23.0完整验证，save→命中→metadata→回填→HTTP 200全链路打通。
+- **请求门控**：scheduler_patch抑制APC，SAVER优先提供外部KV（External hit rate 46%）。
+- **Async保存**：后台线程池消除~12,500次同步文件I/O（async_saver.py）。
+- **48配置benchmark矩阵**：Qwen3-1.7B × 3 context × 3 GPU压力 × 2输出 × 3模式对比。
+- **外部基线**：LMCache CPU + vLLM APC正式对比数据（见`tmp/saver_bench/analysis_report.json`）。
+- **8队竞品审计**：HotMigrate、3384、Dogeheads/KVHC等全面分析（`docs/audit/`）。
+- **P0/P1/P2代码修复**：异步保存、metadata缓存、块生命周期、GPU自动检测、裸except精确化等。
+- LMCache兼容路径保留作策略试验台和外部基线。
 
-尚未完成：
+### ⚠️ 待完成
 
-- 未跑通真实Qwen/vLLM完整引擎路径下的SAVERConnector重复prefix smoke。
-- 未证明SAVERConnector文件载荷正命中在真实Qwen benchmark中带来TTFT/吞吐收益。
-- 未完成LMCache原生LRU、vLLM APC、SAVERConnector三方正式对比。
-- 未完成最终消融实验、系统开销分析、PPT和视频材料。
+- Async保存优化后的benchmark重跑验证。
+- SSD层端到端loading（connector当前仅用CPU层）。
+- 消融实验（gate off, FTRL off, SSD off）。
+- 比赛PPT、演示视频、系统开销报告。
 
 ## 代码结构
 
