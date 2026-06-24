@@ -142,3 +142,70 @@ file后端：
 脚本会默认设置WSL2网络变量和`PYTHONHASHSEED=0`。file后端使用`tmp/lmcache-file-offload/run-*`作为本次运行的唯一磁盘缓存目录，该目录不会提交到Git。`--force-process-exit`只用于离线smoke，作用是在JSON摘要flush后立即退出，避免LMCache后台线程继续占用进程。
 
 当前WSL2验证结果：CPU后端第二个请求从LMCache取回256个tokens；file后端生成1个`.pt`缓存文件，并在5秒请求间隔后从`LocalDiskBackend`取回256个tokens。记录见[progress/007-lmcache-offload-smoke.md](progress/007-lmcache-offload-smoke.md)。
+
+## 9. SAVER自有三级存储当前复现
+
+SAVER当前主线是自有GPU/CPU/SSD三级存储系统，核心代码在`src/saver/`和`src/integration/vllm/`。这一主线不同于第8节的LMCache offload：LMCache路径是外部基线和兼容策略层，SAVERConnector路径是当前比赛系统主线。
+
+当前可复现的机制验证：
+
+```bash
+python -m pytest tests/test_saver/test_connector_payload.py -q
+```
+
+期望结果：
+
+```text
+3 passed
+```
+
+该测试验证：
+
+- sealed full block会保存到SAVER CPU层；
+- 文件payload store中manifest完整时，scheduler会返回正命中token数；
+- worker会按`SAVERConnectorMetadata`读取文件tensor并回填注册的KV cache。
+
+SAVER三级存储模块测试：
+
+```bash
+python -m pytest tests/test_saver -q
+```
+
+期望结果：
+
+```text
+12 passed
+```
+
+全量回归：
+
+```bash
+python -m pytest -q
+```
+
+当前结果：
+
+```text
+428 passed, 75 warnings
+```
+
+SAVERConnector benchmark入口：
+
+```bash
+python src/runtime/proj21_lmcache_bench.py \
+  --workload long-doc-qa \
+  --policy proj21-lru \
+  --connector-mode saver \
+  --model Qwen/Qwen3-1.7B \
+  --gpu 0.55
+```
+
+注意：上面命令只是入口。当前尚未完成真实Qwen/vLLM完整引擎路径下的SAVERConnector重复prefix smoke，也尚未证明benchmark收益。下一步应先构造两个相同prefix请求，验证第一轮保存KV block、第二轮正命中、metadata传递和worker回填均发生，再扩大到benchmark矩阵。
+
+如果真实smoke失败，优先记录以下信息，不要先改算法：
+
+1. `register_kv_caches()`收到的layer names和KV cache shape；
+2. `save_kv_layer()`收到的layer name、kv_layer shape、block id；
+3. `build_connector_meta()`生成的`SAVERConnectorMetadata`；
+4. `start_load_kv()`读取的metadata和实际loaded数量；
+5. `tmp/saver_payload_store/layers.json`和block manifest是否完整。

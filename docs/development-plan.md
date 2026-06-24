@@ -4,6 +4,8 @@
 
 本文是proj21后续开发的总规划文档，面向当前团队内部协作使用。主要内容为赛题分析、技术路线、模块边界、分工、工作流、模拟与测试方式和学习材料等。
 
+**2026-06-24状态覆盖说明**：本文保留总体规划和模块背景，但当前工程主线已从“vLLM+LMCache扩展优先”升级为“自有GPU/CPU/SSD三级存储系统+vLLM `KVConnectorBase_V1`集成”。最新状态以`docs/handoff/current.md`、`docs/handoff/model-handoff.md`、`docs/progress/025-saver-payload-pipeline.md`和`docs/progress/026-saver-file-payload-hit.md`为准。当前已完成单元测试机制闭环，尚未完成真实Qwen/vLLM端到端收益验证。
+
 我们的主要任务不仅是部署和复现现有工程方案，而是在现有方案基础上进行以下改进：
 
 1. 驱逐算法：管理KV Cache应该留在GPU、降到CPU，还是落到外存。
@@ -839,7 +841,7 @@ LMCache有三层可介入的决策点：
 
 ---
 
-## 13. 当前开发状态（2026-06-23更新）
+## 13. 当前开发状态（2026-06-24更新）
 
 ### 阶段完成情况
 
@@ -868,13 +870,14 @@ LMCache有三层可介入的决策点：
 - 三级存储层：GPU/CPU/SSD tiers + 迁移账本
 - SAVER评分引擎：8维特征+幽灵追踪+FTRL
 - vLLM集成：SAVERConnector（KVConnectorBase_V1）
-- 21个新文件，~1320行，416测试通过
+- 三级存储状态机、bytes payload、文件tensor payload、正命中安全门和worker KV回填已通过单元测试
+- 当前全量回归：428 passed，75 warnings
 
-**当前瓶颈**：GPU↔CPU数据流（`save_kv_layer`→`start_load_kv`），vLLM跨进程metadata序列化问题。
+**当前瓶颈**：机制闭环已打通，但尚未用真实Qwen/vLLM完整引擎路径验证`SAVERConnector`的layer name、block id布局、metadata生命周期和端到端性能收益。
 
 ### 最紧急待办
 
-1. **突破GPU↔CPU数据流**：解决metadata跨进程序列化，实现真正的KV保存/加载
+1. **真实Qwen/vLLM重复prefix smoke**：验证第一轮保存KV block、第二轮SAVER正命中、metadata传给worker、worker实际回填KV cache
 2. 跑外部基线 + SAVER全链路对比
 3. 系统开销分析文档
 4. 最终比赛材料（PPT+视频）

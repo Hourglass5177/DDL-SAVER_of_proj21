@@ -1,0 +1,150 @@
+"""File-backed tensor payload store for SAVERConnector.
+
+The store is intentionally simple and process-shared: worker processes write
+per-block/per-layer tensors to files, while scheduler processes only inspect
+manifests before claiming an external KV hit.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import torch
+
+
+def _safe_id(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+class FilePayloadStore:
+    """Persist KV block tensors in a shared directory."""
+
+    def __init__(self, root: str | os.PathLike[str]):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._layers_path = self.root / "layers.json"
+
+    def set_known_layers(self, layer_names: list[str]) -> None:
+        """Publish the complete layer set expected for a full KV block."""
+        unique = sorted(set(layer_names))
+        self._atomic_write_json(self._layers_path, {"layers": unique})
+
+    def known_layers(self) -> list[str]:
+        try:
+            data = json.loads(self._layers_path.read_text(encoding="utf-8"))
+            layers = data.get("layers", [])
+            if isinstance(layers, list):
+                return [str(layer) for layer in layers]
+        except (OSError, json.JSONDecodeError):
+            pass
+        return []
+
+    def save_block_layer(self, storage_key: str, layer_name: str, tensor: torch.Tensor) -> bool:
+        """Save one block slice for one layer."""
+        block_dir = self._block_dir(storage_key)
+        block_dir.mkdir(parents=True, exist_ok=True)
+        layer_id = _safe_id(layer_name)
+        target = block_dir / f"{layer_id}.pt"
+        tmp = block_dir / f"{layer_id}.pt.tmp"
+        payload = {
+            "storage_key": storage_key,
+            "layer_name": layer_name,
+            "tensor": tensor.detach().cpu().contiguous(),
+        }
+        try:
+            torch.save(payload, tmp)
+            os.replace(tmp, target)
+            self._update_block_manifest(block_dir, storage_key, layer_name, target.name)
+            return True
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
+    def load_block_layer(
+        self,
+        storage_key: str,
+        layer_name: str,
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor | None:
+        manifest = self._read_block_manifest(storage_key)
+        filename = manifest.get("layers", {}).get(layer_name)
+        if not filename:
+            return None
+        path = self._block_dir(storage_key) / filename
+        try:
+            try:
+                payload: dict[str, Any] = torch.load(
+                    path,
+                    map_location=device or "cpu",
+                    weights_only=False,
+                )
+            except TypeError:
+                payload = torch.load(path, map_location=device or "cpu")
+            tensor = payload.get("tensor")
+            if not isinstance(tensor, torch.Tensor):
+                return None
+            if dtype is not None and tensor.dtype != dtype:
+                tensor = tensor.to(dtype=dtype)
+            if device is not None and tensor.device != torch.device(device):
+                tensor = tensor.to(device=device)
+            return tensor
+        except Exception:
+            return None
+
+    def has_complete_block(self, storage_key: str) -> bool:
+        """Return True only if all known layers exist for a block."""
+        known_layers = self.known_layers()
+        if not known_layers:
+            return False
+        manifest = self._read_block_manifest(storage_key)
+        layers = manifest.get("layers", {})
+        if not isinstance(layers, dict):
+            return False
+        block_dir = self._block_dir(storage_key)
+        return all(layer in layers and (block_dir / layers[layer]).exists()
+                   for layer in known_layers)
+
+    def _block_dir(self, storage_key: str) -> Path:
+        return self.root / _safe_id(storage_key)
+
+    def _read_block_manifest(self, storage_key: str) -> dict:
+        path = self._block_dir(storage_key) / "manifest.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _update_block_manifest(
+        self,
+        block_dir: Path,
+        storage_key: str,
+        layer_name: str,
+        filename: str,
+    ) -> None:
+        manifest_path = block_dir / "manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                manifest = {}
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+        manifest["storage_key"] = storage_key
+        layers = manifest.setdefault("layers", {})
+        layers[layer_name] = filename
+        self._atomic_write_json(manifest_path, manifest)
+
+    def _atomic_write_json(self, path: Path, data: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)

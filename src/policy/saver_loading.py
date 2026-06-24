@@ -101,13 +101,14 @@ class SAVERLoadingPolicy(Proj21LoadingPolicy):
 
         effective_margin = self._apply_dynamic_bounds(base_margin * pressure_penalty)
 
-        if load_cost_us <= 0 or recompute_cost_us <= 0:
+        costs_unavailable = load_cost_us <= 0 or recompute_cost_us <= 0
+        if costs_unavailable:
             decision = True
         else:
             decision = load_cost_us <= recompute_cost_us * effective_margin
 
         # EG exploration
-        if random.random() < self.exploration_rate:
+        if not costs_unavailable and random.random() < self.exploration_rate:
             decision = not decision
 
         self._total_decisions += 1

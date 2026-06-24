@@ -27,6 +27,7 @@ class CpuTier(StorageTier):
         except Exception:
             # Fallback: regular allocation
             self._buffer = (ctypes.c_char * capacity_bytes)()
+        self._payloads: dict[int, bytes] = {}
 
         # Initial free block covers entire capacity
         self._free_list = [
@@ -68,6 +69,7 @@ class CpuTier(StorageTier):
         alloc = self._allocations.pop(alloc_id, None)
         if alloc is None:
             return False
+        self._payloads.pop(alloc_id, None)
 
         self._free_list.append(AllocInfo(
             alloc_id=-1, block_id=None,
@@ -82,3 +84,25 @@ class CpuTier(StorageTier):
 
     def get_buffer(self) -> Optional[ctypes.Array]:
         return self._buffer
+
+    def write_data(self, alloc_id: int, data: bytes) -> bool:
+        alloc = self._allocations.get(alloc_id)
+        if alloc is None:
+            return False
+        payload = bytes(data)
+        if len(payload) > alloc.size:
+            payload = payload[:alloc.size]
+        self._payloads[alloc_id] = payload
+        if self._buffer is not None:
+            start = alloc.offset
+            self._buffer[start:start + len(payload)] = payload
+        return True
+
+    def read_data(self, alloc_id: int) -> Optional[bytes]:
+        if alloc_id in self._payloads:
+            return self._payloads[alloc_id]
+        alloc = self._allocations.get(alloc_id)
+        if alloc is None or self._buffer is None:
+            return None
+        start = alloc.offset
+        return bytes(self._buffer[start:start + alloc.size])

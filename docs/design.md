@@ -1,10 +1,37 @@
 # 设计方案
 
+> 2026-06-24状态说明：本文早期章节仍记录LMCache策略插件路线，保留作历史设计和兼容路径参考。当前比赛主线已经升级为`src/saver/`自有GPU/CPU/SSD三级存储系统和`src/integration/vllm/SAVERConnector`。最新实现边界以`docs/handoff/current.md`和`docs/handoff/model-handoff.md`为准。
+
 ## 1. 项目目标
 
 本项目面向大模型推理中的KV Cache显存压力，设计GPU显存、CPU内存和外存之间的分层管理机制。目标是在控制迁移成本和额外系统开销的前提下，提高缓存命中率，扩展有效上下文长度，并改善推理吞吐与延迟。
 
 ## 2. 系统架构（当前实现）
+
+当前主线架构：
+
+```text
+vLLM 0.23.0：Scheduler + Worker + PagedAttention
+      |
+KVConnectorBase_V1
+      |
+SAVERConnector（src/integration/vllm/connector.py）
+      |-- block_planner.py：token/block id -> content BlockKey
+      |-- payload_store.py：进程共享文件tensor载荷仓库
+      |-- get_num_new_matched_tokens：manifest完整性守门的正命中
+      |-- save_kv_layer/start_load_kv：sealed block保存与worker KV回填
+      |
+src/saver/
+      |-- storage：GPU/CPU/SSD tiers + BlockLedger状态机 + reserved容量账本
+      |-- engine：协调器 + 驱逐引擎
+      |-- scoring：特征提取 + 幽灵追踪 + FTRL在线学习
+      |
+GPU显存、CPU内存、SSD外存
+```
+
+当前已通过单元测试验证机制闭环，但尚未完成真实Qwen/vLLM端到端收益验证。
+
+历史兼容架构：
 
 ```text
 vLLM 0.23.0：Scheduler + Model Runner + PagedAttention
