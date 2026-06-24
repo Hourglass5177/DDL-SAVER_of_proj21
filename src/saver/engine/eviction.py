@@ -1,0 +1,115 @@
+"""SAVER eviction engine — framework-agnostic multi-tier eviction with FTRL learning.
+
+Delegates scoring to src.saver.scoring, manages per-tier eviction decisions.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from src.saver.scoring.features import extract_features
+from src.saver.scoring.ghost_tracker import GhostTracker
+from src.saver.scoring.ftrl_learner import FTRLLearner
+from src.saver.storage.base import Tier
+
+
+class SAVEREvictionEngine:
+    """Multi-tier eviction engine with SAVER 8-dim scoring + online learning.
+
+    Coordinates eviction across GPU/CPU/SSD tiers using a unified scoring
+    framework. Ghost-tracked regret drives FTRL weight adaptation.
+    """
+
+    def __init__(self, sample_size: int = 64, update_interval: int = 5,
+                 cold_start_steps: int = 50, exploration_rate: float = 0.05):
+        self.sample_size = sample_size
+        self.update_interval = update_interval
+        self.cold_start_steps = cold_start_steps
+        self.exploration_rate = exploration_rate
+
+        self.ghosts = GhostTracker()
+        self.ftrl = FTRLLearner(num_groups=3)
+        self._eviction_counter: int = 0
+        self._current_step: int = 0
+
+    def select_victims(self, candidates: list[tuple[Any, dict]],
+                       n: int, tier: Tier,
+                       finished_ids: set = None) -> list[Any]:
+        """Select n victims from candidates using SAVER scoring.
+
+        Args:
+            candidates: List of (block_id, metadata_dict) pairs.
+            n: Number of victims to select.
+            tier: Current tier (affects scoring weights).
+            finished_ids: Set of finished request IDs.
+
+        Returns:
+            List of selected victim block_ids (length <= n).
+        """
+        if not candidates or n <= 0:
+            return []
+
+        # Score each candidate
+        scored = []
+        for block_id, meta in candidates:
+            score = self._score(block_id, meta, finished_ids)
+            scored.append((block_id, score))
+
+        # Sort: higher score = more evictable
+        scored.sort(key=lambda x: x[1], reverse=True)
+
+        # RLT exploration
+        import random
+        if (self.exploration_rate > 0 and len(scored) > 1
+                and random.random() < self.exploration_rate):
+            selected = random.sample([s[0] for s in scored], min(n, len(scored)))
+        else:
+            selected = [s[0] for s in scored[:n]]
+
+        # Record evictions for ghost tracking
+        for bid in selected:
+            meta = next((m for b, m in candidates if b == bid), {})
+            group = self.ftrl.get_group(meta.get('token_start', 0))
+            self.ghosts.record_eviction(bid, layer=group,
+                                        token_start=meta.get('token_start', 0))
+
+        # Periodic weight update
+        self._eviction_counter += len(selected)
+        if self._eviction_counter >= self.update_interval:
+            gc = self.ghosts.get_ghost_counts()
+            for g in range(3):
+                self.ftrl.update(g, gc)
+            self._eviction_counter = 0
+
+        return selected
+
+    def on_access(self, block_id: Any, metadata: dict = None) -> None:
+        """Record block access — triggers ghost hit detection."""
+        self._current_step += 1
+        is_ghost, _layer = self.ghosts.check_ghost(block_id)
+
+    def _score(self, block_id: Any, meta: dict,
+               finished_ids: set = None) -> float:
+        """Compute SAVER score for a single block."""
+        # Build a duck-typed block from metadata
+        class _Block:
+            pass
+        b = _Block()
+        for k, v in (meta or {}).items():
+            setattr(b, k, v)
+        if not hasattr(b, 'last_access_step'):
+            b.last_access_step = 0
+        if not hasattr(b, 'dependent_count'):
+            b.dependent_count = 0
+
+        group = self.ftrl.get_group(meta.get('token_start', 0) if meta else 0)
+        weights = self.ftrl.get_weights(group)
+        return extract_features(b, self._current_step, finished_ids,
+                                weights=list(weights))
+
+    def get_stats(self) -> dict:
+        return dict(
+            total_evictions=self.ghosts.total_evictions,
+            ghost_counts=self.ghosts.get_ghost_counts(),
+            eviction_counter=self._eviction_counter,
+        )
