@@ -71,6 +71,7 @@ class SAVERConnectorV2(SAVERConnector):
                     continue
                 if self._gpu_copy.copy_one(kv_cache, block_id, tensor):
                     loaded += 1
+        self._gpu_copy.wait()
         return loaded
 
 

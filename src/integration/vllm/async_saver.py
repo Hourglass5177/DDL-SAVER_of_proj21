@@ -66,7 +66,13 @@ class AsyncSaver:
         if not self._futures:
             return 0
         done, not_done = wait(self._futures)
-        count = sum(1 for f in done if f.result())
+        count = 0
+        for f in done:
+            try:
+                if f.result():
+                    count += 1
+            except Exception:
+                logger.debug("Async persist future failed", exc_info=True)
         self._futures.clear()
         return count
 
@@ -90,6 +96,7 @@ def _persist_one_block(
     on_success: Callable[[str, str, int], None] | None,
 ) -> bool:
     """Persist one (block, layer) KV tensor.  Runs in background thread."""
+    ok = False
     try:
         storage_key = f"{storage_key_base}|{layer_name}"
         payload = _serialize_kv_block(layer_name, block_tensor)
@@ -110,12 +117,18 @@ def _persist_one_block(
                 layer=ftrl_group,
                 token_start=token_start,
             )
-            if on_success is not None:
-                on_success(storage_key_base, layer_name, int(token_start))
         return ok
     except Exception:
         logger.debug("Async persist failed: %s|%s", storage_key_base, layer_name, exc_info=True)
         return False
+    finally:
+        # Callback runs regardless (after ok check) to avoid conflating
+        # callback errors with persistence failures
+        if ok and on_success is not None:
+            try:
+                on_success(storage_key_base, layer_name, int(token_start))
+            except Exception:
+                logger.debug("on_success callback failed", exc_info=True)
 
 
 def _serialize_kv_block(layer_name: str, block_tensor: "torch.Tensor") -> bytes:
