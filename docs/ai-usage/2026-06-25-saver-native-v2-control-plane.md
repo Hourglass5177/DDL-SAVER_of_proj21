@@ -34,3 +34,9 @@
 python -m pytest tests/test_saver -q -> 18 passed
 python -m pytest -q -> 434 passed
 ```
+
+后续同日继续使用Codex推进`saver-v2`入口验证：
+
+- 修复`src/runtime/saver_bench.py`直接执行时的`sys.path`问题；
+- 增加`saver-v2` connector mode；
+- 运行真实Qwen3-1.7B smoke，12/12请求成功，输出exact match。

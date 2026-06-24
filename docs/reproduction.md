@@ -213,6 +213,14 @@ python src/runtime/proj21_lmcache_bench.py \
 
 注意：`saver`是已验证v1真实系统基线；`saver-v2`目前完成控制面和入口，仍复用v1文件payload路径。v2下一步应先构造两个相同prefix请求，验证入口、第一轮保存KV block、第二轮正命中、metadata传递和worker回填均发生，再替换高性能数据面并扩大到benchmark矩阵。
 
+当前已验证的v2 smoke：
+
+```bash
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port 18920
+```
+
+2026-06-25结果：12/12请求成功，warmup/recovery输出exact match，新增224个`.pt`payload文件。该结果证明v2入口可用，但也说明下一步必须替换文件payload热路径。
+
 如果真实smoke失败，优先记录以下信息，不要先改算法：
 
 1. `register_kv_caches()`收到的layer names和KV cache shape；
