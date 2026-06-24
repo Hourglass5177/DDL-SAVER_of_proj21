@@ -28,6 +28,7 @@ class CpuTensorPayloadStore:
     _used_bytes: int = 0
     _version: int = 0
     _stored_token_ids: list[int] | None = None
+    _allocator: object | None = None
 
     def __init__(
         self,
@@ -39,7 +40,8 @@ class CpuTensorPayloadStore:
         self.root = root
         self._complete_cache: dict[str, bool] = {}
         self._cache_version = -1
-        self._allocator = allocator
+        if allocator is not None:
+            self.__class__._allocator = allocator
         if capacity_bytes > 0:
             with self._lock:
                 self.__class__._capacity_bytes = int(capacity_bytes)
@@ -62,7 +64,7 @@ class CpuTensorPayloadStore:
 
         # Use LMCache PinMemoryAllocator when available (DMA-fast GPU xfer).
         # Otherwise fall back to clone() + TensorMemoryObj wrapping.
-        alloc = getattr(self, "_allocator", None)
+        alloc = self.__class__._allocator
         if alloc is not None and hasattr(alloc, "allocate"):
             try:
                 shape = tuple(cpu_tensor.shape)
@@ -220,9 +222,10 @@ class CpuTensorPayloadStore:
     def _drop_block(cls, storage_key: str) -> None:
         cls._lru.pop(storage_key, None)
         layers = cls._payloads.pop(storage_key, None) or {}
-        # Free allocator-backed payloads if possible
+        # Free allocator-backed payloads through the class-level allocator
+        alloc = cls._allocator
         for obj in layers.values():
-            _free_any(obj)
+            _free_any(obj, alloc)
         cls._used_bytes = max(0, cls._used_bytes - cls._sizes.pop(storage_key, 0))
         cls._bump_version()
 
@@ -285,12 +288,20 @@ def _free_if_allocator_backed(payload: object, allocator: object | None) -> None
             pass
 
 
-def _free_any(payload: object) -> None:
-    """Try to free a payload through its parent allocator if any."""
+def _free_any(payload: object, class_allocator: object | None = None) -> None:
+    """Try to free a payload through its parent allocator or class-level allocator."""
+    # First try the payload's own parent_allocator
     alloc = getattr(payload, "parent_allocator", None)
     if alloc is not None and callable(getattr(alloc, "free", None)):
         try:
             alloc.free(payload)
+            return
+        except Exception:
+            pass
+    # Fall back to class-level allocator (PinMemoryAllocator path)
+    if class_allocator is not None and callable(getattr(class_allocator, "free", None)):
+        try:
+            class_allocator.free(payload)
         except Exception:
             pass
 

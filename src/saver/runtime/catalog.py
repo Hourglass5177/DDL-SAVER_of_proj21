@@ -66,7 +66,7 @@ class CatalogRecord:
 
     @property
     def is_loadable(self) -> bool:
-        return self.is_complete and self.state.is_ready and self.pin_count >= 0
+        return self.is_complete and self.state.is_ready
 
 
 class SAVERCatalog:

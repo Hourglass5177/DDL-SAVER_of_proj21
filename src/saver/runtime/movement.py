@@ -59,7 +59,9 @@ class MovementJob:
         return MovementDirection.from_tiers(self.source_tier, self.target_tier)
 
     def is_expired(self, now_ns: int | None = None) -> bool:
-        return self.deadline_ns is not None and (now_ns or time.monotonic_ns()) > self.deadline_ns
+        if self.deadline_ns is None:
+            return False
+        return (now_ns if now_ns is not None else time.monotonic_ns()) > self.deadline_ns
 
 
 class MovementScheduler:
