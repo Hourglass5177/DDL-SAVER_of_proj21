@@ -66,12 +66,17 @@ class SAVEREvictionEngine:
         else:
             selected = [s[0] for s in scored[:n]]
 
-        # Record evictions for ghost tracking
+        # Record evictions for ghost tracking with selective dimension blame
         for bid in selected:
             meta = next((m for b, m in candidates if b == bid), {})
             group = self.ftrl.get_group(meta.get('token_start', 0))
-            self.ghosts.record_eviction(bid, layer=group,
-                                        token_start=meta.get('token_start', 0))
+            dim_scores = meta.get("_saver_dim_scores")
+            self.ghosts.record_eviction(
+                bid,
+                layer=group,
+                token_start=meta.get('token_start', 0),
+                dimension_scores=dim_scores,
+            )
 
         # Periodic weight update
         self._eviction_counter += len(selected)
@@ -104,8 +109,12 @@ class SAVEREvictionEngine:
 
         group = self.ftrl.get_group(meta.get('token_start', 0) if meta else 0)
         weights = self.ftrl.get_weights(group)
-        return extract_features(b, self._current_step, finished_ids,
-                                weights=list(weights))
+        dims, total = extract_features(
+            b, self._current_step, finished_ids,
+            weights=list(weights), return_dimensions=True,
+        )
+        meta.setdefault("_saver_dim_scores", dims)
+        return total
 
     def get_stats(self) -> dict:
         return dict(
