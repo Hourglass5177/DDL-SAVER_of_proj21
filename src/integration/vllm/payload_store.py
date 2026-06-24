@@ -27,18 +27,26 @@ class FilePayloadStore:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self._layers_path = self.root / "layers.json"
+        # In-memory caches to avoid hot-path file I/O
+        self._complete_cache: dict[str, bool] = {}
+        self._layers_cache: list[str] | None = None
 
     def set_known_layers(self, layer_names: list[str]) -> None:
         """Publish the complete layer set expected for a full KV block."""
         unique = sorted(set(layer_names))
         self._atomic_write_json(self._layers_path, {"layers": unique})
+        self._layers_cache = None  # invalidate cache
+        self._complete_cache.clear()
 
     def known_layers(self) -> list[str]:
+        if self._layers_cache is not None:
+            return self._layers_cache
         try:
             data = json.loads(self._layers_path.read_text(encoding="utf-8"))
             layers = data.get("layers", [])
             if isinstance(layers, list):
-                return [str(layer) for layer in layers]
+                self._layers_cache = [str(layer) for layer in layers]
+                return self._layers_cache
         except (OSError, json.JSONDecodeError):
             pass
         return []
@@ -59,6 +67,8 @@ class FilePayloadStore:
             torch.save(payload, tmp)
             os.replace(tmp, target)
             self._update_block_manifest(block_dir, storage_key, layer_name, target.name)
+            # Invalidate cache for this block
+            self._complete_cache.pop(storage_key, None)
             return True
         except Exception:
             try:
@@ -102,16 +112,23 @@ class FilePayloadStore:
 
     def has_complete_block(self, storage_key: str) -> bool:
         """Return True only if all known layers exist for a block."""
+        cached = self._complete_cache.get(storage_key)
+        if cached is not None:
+            return cached
         known_layers = self.known_layers()
         if not known_layers:
+            self._complete_cache[storage_key] = False
             return False
         manifest = self._read_block_manifest(storage_key)
         layers = manifest.get("layers", {})
         if not isinstance(layers, dict):
+            self._complete_cache[storage_key] = False
             return False
         block_dir = self._block_dir(storage_key)
-        return all(layer in layers and (block_dir / layers[layer]).exists()
-                   for layer in known_layers)
+        ok = all(layer in layers and (block_dir / layers[layer]).exists()
+                 for layer in known_layers)
+        self._complete_cache[storage_key] = ok
+        return ok
 
     def _block_dir(self, storage_key: str) -> Path:
         return self.root / _safe_id(storage_key)

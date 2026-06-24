@@ -34,6 +34,7 @@ from src.integration.vllm.block_planner import (
     pending_store_plan,
 )
 from src.integration.vllm.payload_store import FilePayloadStore
+from src.integration.vllm.async_saver import AsyncSaver
 
 # Auto-install scheduler gating (connector-first APC suppression).
 # Safe to import at module level — it only patches Scheduler.__init__
@@ -111,6 +112,8 @@ class SAVERConnector(KVConnectorBase_V1):
         self._load_plan_count = 0
         self._loaded_payload_count = 0
         self._last_hit_cache: dict[str, tuple[int, bool]] = {}
+        self._async_saver = AsyncSaver(max_workers=2)
+        self._last_stored_token_ids: list[int] | None = None
 
     # ── Scheduler-side ────────────────────────────────────────────
 
@@ -192,8 +195,11 @@ class SAVERConnector(KVConnectorBase_V1):
 
     def _alt_block_keys_from_stored(self) -> tuple:
         """Generate BlockKeys from the last stored token_ids (from
-        ``build_connector_meta``). These match the worker's saved keys."""
-        stored = self._payload_store.get_stored_token_ids()
+        ``build_connector_meta``). These match the worker's saved keys.
+        Uses in-memory cache first, falls back to file for cross-process."""
+        stored = self._last_stored_token_ids
+        if not stored:
+            stored = self._payload_store.get_stored_token_ids()
         if not stored:
             return ()
         req = type("_R", (), {"prompt_token_ids": stored})()
@@ -238,8 +244,12 @@ class SAVERConnector(KVConnectorBase_V1):
                          ) -> tuple[bool, Any]:
         rid = getattr(request, 'request_id', None)
         if rid is not None:
-            for i in range(max(1, len(block_ids) if block_ids else 0)):
-                self._coordinator.on_block_freed(f"{rid}_{i}")
+            # Free blocks using their actual storage keys (not synthetic IDs)
+            mapping = self._request_block_id_to_key.get(str(rid), {})
+            for bid in (block_ids or []):
+                key = mapping.get(bid)
+                if key is not None:
+                    self._coordinator.on_block_freed(key.storage_key())
         self._step_count += 1
 
         # Run coordinator step for migration at a reduced cadence
@@ -290,8 +300,11 @@ class SAVERConnector(KVConnectorBase_V1):
             storage_keys = [mapping[bid].storage_key() for bid in block_ids if bid in mapping]
             if block_ids and storage_keys:
                 # Persist token_ids so later lookups can regenerate
-                # matching block keys from the same token source.
-                self._payload_store.set_stored_token_ids(list(token_ids))
+                # matching block keys — in-memory (fast path) and
+                # file (cross-process fallback).
+                token_list = list(token_ids)
+                self._last_stored_token_ids = token_list
+                self._payload_store.set_stored_token_ids(token_list)
                 meta.requests.append(SAVERRequestMeta(
                     req_id=req_id,
                     block_ids=list(block_ids[:len(storage_keys)]),
@@ -383,23 +396,22 @@ class SAVERConnector(KVConnectorBase_V1):
             block_tensor = self._extract_block_tensor(kv_layer, block_id)
             if block_tensor is None:
                 continue
-            storage_key = f"{storage_key_base}|{layer_name}"
-            payload = self._serialize_kv_block(layer_name, block_tensor)
-            if not payload:
-                continue
-            if not self._storage.register_block(storage_key, len(payload), preferred_tier=Tier.CPU):
-                continue
-            if self._storage.write_payload(storage_key, payload):
-                self._stored_block_keys.add(storage_key_base)
-                self._stored_payload_count += 1
-                # Record as soft eviction for ghost-tracking (GPU→CPU)
-                self._eviction.ghosts.record_eviction(
-                    storage_key_base,
-                    layer=self._eviction.ftrl.get_group(block_id * self._geometry.block_size),
-                    token_start=block_id * self._geometry.block_size,
-                )
-                self._eviction._eviction_counter += 1
-            self._payload_store.save_block_layer(storage_key_base, layer_name, block_tensor)
+            # GPU→CPU transfer is synchronous (must complete).
+            # File I/O and tier writes are handed off to background threads
+            # so the forward pass is not blocked.
+            self._stored_block_keys.add(storage_key_base)
+            self._stored_payload_count += 1
+            self._async_saver.submit(
+                block_tensor,
+                storage_key_base,
+                layer_name,
+                self._payload_store,
+                self._storage,
+                self._eviction.ghosts,
+                self._eviction.ftrl.get_group(block_id * self._geometry.block_size),
+                block_id * self._geometry.block_size,
+                [self._eviction._eviction_counter],  # mutable counter ref
+            )
 
     def _metadata_store_entries(self, layer_name: str) -> list[tuple[int, str]]:
         if not self.has_connector_metadata():
@@ -472,7 +484,7 @@ class SAVERConnector(KVConnectorBase_V1):
             return b""
 
     def wait_for_save(self) -> None:
-        pass
+        self._async_saver.wait_all()
 
     # ── Helpers ───────────────────────────────────────────────────
 

@@ -75,20 +75,30 @@ def _model_params(model_id: str) -> dict:
     return _MODEL_BYTES_PER_TOKEN["Qwen/Qwen3-0.6B"]
 
 
+def _gpu_mib() -> int:
+    """Auto-detect GPU memory size (MiB)."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_properties(0).total_memory // 1024**2
+    except Exception:
+        pass
+    return 8188  # fallback for WSL2 / headless environments
+
+
 def _fillers_for_config(gpu_util: float, context_len: int, model_id: str) -> int:
     """Compute filler count to fill GPU KV cache leaving 2-block margin.
 
     Depends on gpu_util, context_len, and model bytes_per_token.
     """
     mp = _model_params(model_id)
-    gpu_mib = 8188
+    gpu_mib = _gpu_mib()
     gpu_cache_bytes = gpu_util * gpu_mib * 1024 * 1024
     model_bytes = mp["model_mib"] * 1024 * 1024
     kv_cache_bytes = max(0, gpu_cache_bytes - model_bytes)
     available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
     filler_blocks = max(1, context_len // 16)
     n = max(1, (available_blocks - 2) // filler_blocks)
-    # Double-check: total filler blocks must not overflow
     n = min(n, (available_blocks - 2) // filler_blocks)
     return max(1, min(n, 20))
 
@@ -407,7 +417,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
 
     # Compute max GPU tokens for context extension metric
     mp = _model_params(args.model)
-    gpu_mib = 8188
+    gpu_mib = _gpu_mib()
     gpu_cache_bytes = args.gpu_memory_utilization * gpu_mib * 1024 * 1024
     model_bytes = mp["model_mib"] * 1024 * 1024
     kv_cache_bytes = max(0, gpu_cache_bytes - model_bytes)
@@ -520,7 +530,7 @@ async def _run_matrix(args: argparse.Namespace) -> None:
 
                         # OOM guard: skip configs likely to exceed GPU memory
                         mp = _model_params(model)
-                        gpu_cache_mib = gpu_util * 8188
+                        gpu_cache_mib = gpu_util * _gpu_mib()
                         kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
                         if kv_cache_mib < 200:  # less than 200 MiB KV cache
                             print(f"[matrix] SKIP ctx={clen} gpu={gpu_util} — "

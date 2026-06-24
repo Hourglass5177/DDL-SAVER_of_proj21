@@ -36,6 +36,7 @@ def test_saver_connector_stores_sealed_blocks_on_cpu(tmp_path):
         SimpleNamespace(request_id="r0"),
         block_ids=[0, 1, 2, 3],
     )
+    connector.wait_for_save()
 
     assert connector._stored_payload_count == 3
     ledgers = connector._storage._ledger
@@ -65,6 +66,7 @@ def test_saver_connector_positive_hit_requires_complete_file_payload(tmp_path):
         SimpleNamespace(request_id="r0"),
         block_ids=[0, 1, 2, 3],
     )
+    writer.wait_for_save()
 
     scheduler = SAVERConnector(_cfg(tmp_path), KVConnectorRole.SCHEDULER)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (48, False)
@@ -92,6 +94,7 @@ def test_saver_connector_loads_file_payload_into_registered_kv_cache(tmp_path):
         SimpleNamespace(request_id="r0"),
         block_ids=[0, 1, 2, 3],
     )
+    connector.wait_for_save()
     storage_keys = [
         connector._request_block_id_to_key["r0"][block_id].storage_key()
         for block_id in [0, 1, 2]

@@ -1,0 +1,133 @@
+"""Background-thread KV payload saver for SAVERConnector.
+
+Offloads ``torch.save``, manifest updates and tier-storage writes to a
+dedicated thread-pool so they do not block the attention forward pass.
+The GPU→CPU ``detach().cpu().contiguous()`` transfer stays synchronous
+(the tensor must be materialised before handing off), but everything
+after that is fire-and-forget.
+
+Usage in ``SAVERConnector.save_kv_layer``::
+
+    from src.integration.vllm.async_saver import AsyncSaver
+    saver = AsyncSaver(max_workers=2)
+    saver.submit(block_tensor, storage_key_base, layer_name, payload_store, storage, ...)
+    # ... at end of forward ...
+    saver.wait_all()
+"""
+
+from __future__ import annotations
+
+import logging
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+
+logger = logging.getLogger(__name__)
+
+
+class AsyncSaver:
+    """Fire-and-forget KV block persistence with a background thread pool."""
+
+    def __init__(self, max_workers: int = 2):
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix="saver-async",
+        )
+        self._futures: list[Future] = []
+
+    def submit(
+        self,
+        block_tensor: "torch.Tensor",          # already .cpu().contiguous()
+        storage_key_base: str,
+        layer_name: str,
+        payload_store: "FilePayloadStore",
+        storage: "TieredStorageManager",
+        ghost: "GhostTracker",
+        ftrl_group: int,
+        token_start: int,
+        eviction_counter_ref: list[int],       # mutable counter (list[0])
+    ) -> None:
+        """Enqueue one (block, layer) pair for background persistence."""
+        fut = self._executor.submit(
+            _persist_one_block,
+            block_tensor,
+            storage_key_base,
+            layer_name,
+            payload_store,
+            storage,
+            ghost,
+            ftrl_group,
+            token_start,
+            eviction_counter_ref,
+        )
+        self._futures.append(fut)
+
+    def wait_all(self) -> int:
+        """Block until all submitted saves complete.  Returns count."""
+        if not self._futures:
+            return 0
+        done, not_done = wait(self._futures)
+        count = sum(1 for f in done if f.result())
+        self._futures.clear()
+        return count
+
+    def pending_count(self) -> int:
+        return sum(1 for f in self._futures if not f.done())
+
+    def shutdown(self, *, wait: bool = True) -> None:
+        self._executor.shutdown(wait=wait)
+        self._futures.clear()
+
+
+def _persist_one_block(
+    block_tensor: "torch.Tensor",
+    storage_key_base: str,
+    layer_name: str,
+    payload_store: "FilePayloadStore",
+    storage: "TieredStorageManager",
+    ghost: "GhostTracker",
+    ftrl_group: int,
+    token_start: int,
+    eviction_counter_ref: list[int],
+) -> bool:
+    """Persist one (block, layer) KV tensor.  Runs in background thread."""
+    try:
+        storage_key = f"{storage_key_base}|{layer_name}"
+        payload = _serialize_kv_block(layer_name, block_tensor)
+        if not payload:
+            return False
+
+        from src.saver.storage.base import Tier
+
+        # Tier storage write (for ghost-tracking; non-critical)
+        if storage.register_block(storage_key, len(payload), preferred_tier=Tier.CPU):
+            storage.write_payload(storage_key, payload)
+
+        # File payload store (critical — this is the load-path data)
+        ok = payload_store.save_block_layer(storage_key_base, layer_name, block_tensor)
+        if ok:
+            ghost.record_eviction(
+                storage_key_base,
+                layer=ftrl_group,
+                token_start=token_start,
+            )
+            eviction_counter_ref[0] += 1
+        return ok
+    except Exception:
+        logger.debug("Async persist failed: %s|%s", storage_key_base, layer_name, exc_info=True)
+        return False
+
+
+def _serialize_kv_block(layer_name: str, block_tensor: "torch.Tensor") -> bytes:
+    """Same logic as SAVERConnector._serialize_kv_block (lives here to
+    avoid coupling the background thread to the connector object)."""
+    import torch
+
+    try:
+        header = f"{layer_name}|{block_tensor.dtype}|{tuple(block_tensor.shape)}\n".encode()
+        try:
+            body = block_tensor.numpy().tobytes()
+        except TypeError:
+            body = block_tensor.view(torch.uint8).numpy().tobytes()
+        return header + body
+    except (ValueError, RuntimeError, TypeError) as exc:
+        logger.debug("Serialize failed for %s: %s", layer_name, exc)
+        return b""
