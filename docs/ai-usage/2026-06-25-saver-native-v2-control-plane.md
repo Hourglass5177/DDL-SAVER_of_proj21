@@ -46,3 +46,10 @@ python -m pytest -q -> 434 passed
 - 新增`CpuTensorPayloadStore`，让v2在单进程路径中绕过逐block/layer `.pt`文件；
 - 真实Qwen3-1.7B smoke保持12/12成功，输出exact match；
 - `.pt`文件新增从224降到0。
+
+随后审查并修复030阶段缺陷：
+
+- 修复跨实例complete cache陈旧问题；
+- 为内存payload store增加容量账本和LRU驱逐；
+- 将内部payload包装为LMCache `TensorMemoryObj`，作为后续allocator/GPU connector接入边界；
+- 真实Qwen3-1.7B smoke继续保持12/12成功，输出exact match，`.pt`新增为0。

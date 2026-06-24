@@ -223,6 +223,14 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port
 
 随后接入v2内存payload store后，同命令再次验证：12/12请求成功，warmup/recovery输出exact match，`pt_files_added=0`，`payload_mb_added=0.0`。该结果证明v2单进程路径已绕过文件payload热路径；后续仍需接入LMCache-derived MemoryObj/allocator/GPU connector作为最终批量数据面。
 
+审查修复后再次验证：
+
+```bash
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port 18923
+```
+
+结果：12/12请求成功，warmup/recovery输出exact match，`pt_files_added=0`。此版本已修复内存store跨实例缓存失效问题，并增加容量/LRU控制和LMCache `TensorMemoryObj`包装。
+
 如果真实smoke失败，优先记录以下信息，不要先改算法：
 
 1. `register_kv_caches()`收到的layer names和KV cache shape；
