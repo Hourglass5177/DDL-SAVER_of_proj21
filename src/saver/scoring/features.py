@@ -40,7 +40,8 @@ _DEFAULT_WEIGHTS = [0.05, 0.25, 0.10, 0.15, 0.10, 0.05, 0.15, 0.15]
 
 def extract_features(block: Any, current_step: int = 0,
                      finished_ids: set = None,
-                     weights: list[float] = None) -> float:
+                     weights: list[float] = None,
+                     return_dimensions: bool = False):
     """Extract 8-dim features and compute weighted SAVER score.
 
     Args:
@@ -48,14 +49,19 @@ def extract_features(block: Any, current_step: int = 0,
         current_step: Current simulation/clock step for recency.
         finished_ids: Set of finished request IDs (for complete score).
         weights: 8-dim weight vector. Defaults to balanced weights.
+        return_dimensions: If True, returns (dim_scores_dict, total).
 
     Returns:
-        Weighted SAVER score (higher = more evictable).
+        If return_dimensions=False: weighted SAVER score (float).
+        If return_dimensions=True: (dict[str, float], float) where the
+            dict maps each dimension name to its weighted contribution.
     """
     if weights is None:
         weights = _DEFAULT_WEIGHTS
 
     finished_ids = finished_ids or frozenset()
+    dim_names = ["shared", "complete", "chain", "recency",
+                 "frequency", "cost", "phase", "size"]
 
     # Extract raw features via duck-typing
     ref_count = max(0, getattr(block, 'ref_count', 0))
@@ -77,5 +83,12 @@ def extract_features(block: Any, current_step: int = 0,
         phase=0.0 if ts < 256 else min(1.0, (ts - 256) / 768.0),
         size=tc / 64.0,
     )
-    return feats.total if len(weights) != 8 else sum(
-        w * f for w, f in zip(weights, feats.vector))
+    raw = feats.vector
+    if len(weights) != 8:
+        weights = _DEFAULT_WEIGHTS
+    weighted = [w * r for w, r in zip(weights, raw)]
+    total = sum(weighted)
+
+    if return_dimensions:
+        return (dict(zip(dim_names, weighted)), total)
+    return total
