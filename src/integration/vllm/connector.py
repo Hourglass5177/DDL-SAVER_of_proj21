@@ -159,6 +159,19 @@ class SAVERConnector(KVConnectorBase_V1):
 
         available_tokens = available_blocks * self._geometry.block_size
         new_tokens = max(0, available_tokens - num_computed_tokens)
+
+        # Safety caps:
+        # 1) Never exceed the request's total tokens.
+        # 2) Keep external tokens block-aligned.
+        # 3) Reserve at least one full block for local computation so
+        #    the scheduler always has a non-empty batch.
+        req_total = getattr(request, "num_tokens",
+                            getattr(request, "num_prompt_tokens", None))
+        if req_total is not None and req_total > 0:
+            bs = self._geometry.block_size
+            max_external = max(0, (req_total - bs) // bs * bs)
+            new_tokens = min(new_tokens, max_external)
+
         result = (new_tokens, False)
         self._last_hit_cache[cache_key] = result
         self._step_ftrl()
