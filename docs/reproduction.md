@@ -2,7 +2,7 @@
 
 ## 1. 当前阶段
 
-当前版本提供轻量级三级KV Cache模拟器、WSL2环境冻结记录、Qwen3-0.6B普通vLLM推理smoke、vLLMAPC最小实验，以及vLLM+LMCache CPU/file offload最小实验。模型权重、数据集、原始日志和大型实验结果不提交到Git仓库。
+当前版本提供轻量级三级KV Cache模拟器、WSL2环境冻结记录、Qwen3-0.6B普通vLLM推理smoke、vLLMAPC最小实验、vLLM+LMCache CPU/file offload最小实验，以及SAVERConnector v1/v2入口。模型权重、数据集、原始日志和大型实验结果不提交到Git仓库。
 
 ## 2. 环境要求
 
@@ -186,7 +186,7 @@ python -m pytest -q
 当前结果：
 
 ```text
-428 passed, 75 warnings
+434 passed, 93 warnings
 ```
 
 SAVERConnector benchmark入口：
@@ -200,7 +200,18 @@ python src/runtime/proj21_lmcache_bench.py \
   --gpu 0.55
 ```
 
-注意：上面命令只是入口。当前尚未完成真实Qwen/vLLM完整引擎路径下的SAVERConnector重复prefix smoke，也尚未证明benchmark收益。下一步应先构造两个相同prefix请求，验证第一轮保存KV block、第二轮正命中、metadata传递和worker回填均发生，再扩大到benchmark矩阵。
+SAVER-native v2入口：
+
+```bash
+python src/runtime/proj21_lmcache_bench.py \
+  --workload long-doc-qa \
+  --policy proj21-lru \
+  --connector-mode saver-v2 \
+  --model Qwen/Qwen3-1.7B \
+  --gpu 0.55
+```
+
+注意：`saver`是已验证v1真实系统基线；`saver-v2`目前完成控制面和入口，仍复用v1文件payload路径。v2下一步应先构造两个相同prefix请求，验证入口、第一轮保存KV block、第二轮正命中、metadata传递和worker回填均发生，再替换高性能数据面并扩大到benchmark矩阵。
 
 如果真实smoke失败，优先记录以下信息，不要先改算法：
 

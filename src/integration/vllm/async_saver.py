@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import Future, ThreadPoolExecutor, wait
+from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ class AsyncSaver:
         ghost: "GhostTracker",
         ftrl_group: int,
         token_start: int,
-        eviction_counter_ref: list[int],       # mutable counter (list[0])
+        on_success: Callable[[str, str, int], None] | None = None,
     ) -> None:
         """Enqueue one (block, layer) pair for background persistence."""
         fut = self._executor.submit(
@@ -56,7 +57,7 @@ class AsyncSaver:
             ghost,
             ftrl_group,
             token_start,
-            eviction_counter_ref,
+            on_success,
         )
         self._futures.append(fut)
 
@@ -86,7 +87,7 @@ def _persist_one_block(
     ghost: "GhostTracker",
     ftrl_group: int,
     token_start: int,
-    eviction_counter_ref: list[int],
+    on_success: Callable[[str, str, int], None] | None,
 ) -> bool:
     """Persist one (block, layer) KV tensor.  Runs in background thread."""
     try:
@@ -109,7 +110,8 @@ def _persist_one_block(
                 layer=ftrl_group,
                 token_start=token_start,
             )
-            eviction_counter_ref[0] += 1
+            if on_success is not None:
+                on_success(storage_key_base, layer_name, int(token_start))
         return ok
     except Exception:
         logger.debug("Async persist failed: %s|%s", storage_key_base, layer_name, exc_info=True)

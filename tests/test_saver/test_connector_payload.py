@@ -39,6 +39,8 @@ def test_saver_connector_stores_sealed_blocks_on_cpu(tmp_path):
     connector.wait_for_save()
 
     assert connector._stored_payload_count == 3
+    assert connector._eviction._eviction_counter == 3
+    assert connector._runtime.lookup_prefix(connector._stored_block_keys).complete_blocks == 3
     ledgers = connector._storage._ledger
     assert len(ledgers) == 3
     assert {ledger.current_tier for ledger in ledgers.values()} == {Tier.CPU}
