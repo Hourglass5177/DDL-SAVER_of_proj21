@@ -1,47 +1,64 @@
 # 新对话启动Prompt
 
-```
-请先按顺序阅读以下文件，建立项目全貌认知：
+把下面内容复制给新模型：
 
-## 必读（按顺序）
-1. CLAUDE.md — 项目说明、工作原则
-2. docs/handoff/current.md — 完整交接文档
-3. docs/handoff/common-mistakes.md — 40+条易错点速查（必读！第11章尤其重要）
-4. docs/development-plan.md — 模块划分、分阶段工作流
-5. docs/design.md — 架构设计
-6. docs/plan/current-status-and-action-plan.md — 现状与行动指南
-7. docs/plan/full-chain-gpu-control-research.md — GPU全链路调研
+```text
+你正在接手/home/hourglass5177/proj21项目。请不要凭常识猜状态，必须先读文档和跑检查。
 
-## 补充参考
-8. docs/plan/vllm-offloading-gpu-integration.md — vLLM OffloadingConnector方案
-9. docs/test/benchmark-matrix.md — 当前测试矩阵
-10. docs/plan/saver-algorithm-design.md — SAVER算法设计文档
+启动检查：
+1. 运行：git status --short --branch
+2. 激活环境：conda activate proj21-vllm
+3. 运行：python -m pytest tests/test_saver -q
 
-## 环境
-- 分支：gzy（gzy/develop/main三支对齐）
-- WSL2, RTX 4060 Laptop 8GB, CUDA 13.2
-- conda activate proj21-vllm
-- vLLM 0.23.0, LMCache 0.4.7, Python 3.12
+必读文件，按顺序：
+1. README.md
+2. CLAUDE.md
+3. docs/handoff/current.md
+4. docs/handoff/model-handoff.md
+5. docs/handoff/common-mistakes.md
+6. docs/progress/025-saver-payload-pipeline.md
+7. docs/progress/026-saver-file-payload-hit.md
+8. docs/development-plan.md
+9. docs/design.md
+10. docs/reproduction.md
 
-## 核心变更（2026-06-24）
+项目当前事实：
+- 这是2026系统能力大赛OS功能挑战proj21，目标是面向AI推理负载优化异构KV Cache存储管理。
+- 当前主线是自有GPU/CPU/SSD三级存储系统，不是只在LMCache上写策略插件。
+- src/saver/已有三级存储状态机、容量reservation、bytes payload迁移。
+- src/integration/vllm/已有SAVERConnector、block planner、文件tensor payload store。
+- 单元测试已打通：sealed block保存、文件manifest正命中、worker侧KV cache回填。
+- 最新全量回归：python -m pytest -q -> 428 passed, 75 warnings。
 
-**三级存储系统重构**：我们正在将SAVER从LMCache策略插件升级为自有的GPU/CPU/SSD三级异构存储系统。
-- 新代码在 `src/saver/`（存储层+评分引擎+协调器）和 `src/integration/`（vLLM连接器）
-- 已有LMCache路径保留在 `src/policy/` 和 `src/runtime/`，可正常工作
-- benchmark通过 `--connector-mode` 切换：`lmcache`（默认）、`saver`（新）、`offload`（实验）
+当前未完成：
+- 未完成真实Qwen/vLLM完整引擎路径下的SAVERConnector重复prefix smoke。
+- 未证明真实benchmark收益。
+- 未完成LMCache原生LRU/vLLM APC/SAVERConnector正式对比。
+- 未完成消融实验和系统开销报告。
 
-## 其他队伍参考（在 ../Others/KV项目/）
-- HotMigrate（最成熟）：自有存储层+vLLM集成，已跑通数据流
-- Dogeheads/KVHC：6硬件后端+MLP预测，自评83/100
-- 3384：3角色分工，清晰的热力评分+SSD测量
+下一步唯一最高优先级：
+真实Qwen/vLLM重复prefix smoke。验证第一轮保存KV block，第二轮SAVER正命中，metadata传给worker，worker实际回填KV cache，请求无HTTP 500。
 
-## 当前瓶颈
-GPU↔CPU数据流（save_kv_layer→start_load_kv）：vLLM跨进程metadata序列化。
-HotMigrate通过9个vLLM源码patch解决，我们尚未找到零修改方案。
+如果失败，按顺序查：
+1. register_kv_caches()的layer names和kv cache shape
+2. save_kv_layer()的layer name、kv_layer shape、block id
+3. build_connector_meta()生成的metadata
+4. start_load_kv()读取的metadata和loaded数量
+5. tmp/saver_payload_store/layers.json和block manifest完整性
 
-## 工作原则
-- 不修改vLLM源码
-- commit用feat:/fix:/test:/docs:前缀，禁止Co-Authored-By/Claude/AI字样
-- 中文思考和回复
-- Git密码：toomanyDDLs555（gitlab.eduxiji.net, HTTPS）
+禁止事项：
+- 不要修改vLLM源码。
+- 不要把Tensor放进SAVERConnectorMetadata。
+- 不要在没有真实回填前返回正命中。
+- 不要把单元测试通过写成真实Qwen端到端收益。
+- 不要把LMCache策略路径收益写成自有三级存储收益。
+- 不要把vLLM APC cached_tokens当成SAVER命中率。
+- commit信息禁止Co-Authored-By/AI/Claude/agent字样。
+
+常用命令：
+python -m pytest tests/test_saver/test_connector_payload.py -q
+python -m pytest tests/test_saver -q
+python -m pytest -q
+/usr/lib/wsl/lib/nvidia-smi
+./scripts/run_qwen_vllm_smoke.sh --max-model-len 512 --max-tokens 8 --gpu-memory-utilization 0.55 --enforce-eager --disable-async-scheduling
 ```

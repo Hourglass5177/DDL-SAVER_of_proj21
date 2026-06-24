@@ -2,6 +2,8 @@
 
 日期：2026-06-24
 
+**状态覆盖说明**：本文记录2026-06-24早些时候的审计行动指南，部分内容已被后续三级存储重构推进覆盖。最新事实：测试数为428 passed；`src/saver/`自有三级存储系统和`SAVERConnector`文件载荷正命中/worker回填已经通过单元测试；当前最大缺口变为真实Qwen/vLLM端到端smoke和benchmark收益验证。接手时以`docs/handoff/current.md`和`docs/handoff/model-handoff.md`为准。
+
 ## 一、诚实现状
 
 ### 已具备
@@ -11,17 +13,19 @@
 | 模拟器 | 驱逐21+加载12+预取12+SAVER 5文件 | ✅ 完整 |
 | LMCache真实系统 | 驱逐18+加载8+预取5，180组benchmark | ✅ 完整 |
 | SAVER算法 | 模拟器+真实双轨，6大创新点，15个bug已修复 | ✅ 完整 |
-| 测试 | 416 passed | ✅ 完整 |
+| 测试 | 428 passed | ✅ 完整 |
 | 评测指标 | 新增5个细粒度指标（warm_ttft_ratio等） | ✅ 完整 |
 | GPU块保护 | request_finished + touch() + SAVER评分 | ✅ 新增 |
 | CPU驱逐 | Proj21SAVERCachePolicy.evict() | ✅ LMCache路径 |
 | OffloadingConnector | 概念验证通过 | ⚠️ 实验性 |
+| SAVERConnector文件载荷 | sealed block保存、manifest正命中、worker KV回填 | ✅ 单元测试通过，待真实Qwen smoke |
 
 ### 关键缺口
 
 | 缺口 | 评分影响 | 审计ID |
 |------|---------|--------|
 | **缺外部基线**（LMCache原生LRU） | 性能提升30% | FATAL-1 |
+| **缺真实Qwen SAVERConnector smoke** | 证明自有三级存储可端到端工作 | 当前最高优先级 |
 | 缺系统开销分析文档 | 系统开销20% | HIGH-9 |
 | 缺P95延迟统计 | 性能提升30% | 审计指出 |
 | 缺消融实验（SAVER组件逐项disable） | 性能提升30% | HIGH-10 |

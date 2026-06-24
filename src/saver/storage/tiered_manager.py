@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from .base import BlockLedger, StorageTier, Tier
+from .base import BlockLedger, BlockResidencyState, StorageTier, Tier
 from .gpu_tier import GpuTier
 from .cpu_tier import CpuTier
 from .ssd_tier import SsdTier
@@ -60,13 +60,36 @@ class TieredStorageManager:
 
     # ── Block lifecycle ───────────────────────────────────────────
 
-    def register_block(self, block_id: Any, size_bytes: int) -> bool:
-        """Admit a new block into the storage system. GPU first, then CPU, then SSD."""
+    def register_block(
+        self,
+        block_id: Any,
+        size_bytes: int,
+        preferred_tier: Tier | None = None,
+    ) -> bool:
+        """Admit a new block into the storage system.
+
+        By default admission cascades GPU → CPU → SSD. ``preferred_tier`` is
+        used by connector-owned external payloads that should not allocate a
+        vLLM GPU block.
+        """
         if block_id in self._ledger:
             return True  # already registered
 
         ledger = BlockLedger(block_id=block_id, size_bytes=size_bytes,
                              registered_at_ns=time.monotonic_ns())
+
+        if preferred_tier is not None:
+            tier_obj = self._get_tier(preferred_tier)
+            if tier_obj is None:
+                return False
+            alloc = tier_obj.allocate(size_bytes, block_id)
+            if alloc is None:
+                return False
+            ledger.alloc_id = alloc.alloc_id
+            ledger.current_tier = preferred_tier
+            ledger.ssd_has_payload = preferred_tier == Tier.SSD
+            self._ledger[block_id] = ledger
+            return True
 
         # Try GPU first
         alloc = self.gpu.allocate(size_bytes, block_id)
@@ -101,6 +124,8 @@ class TieredStorageManager:
         ledger = self._ledger.pop(block_id, None)
         if ledger is None:
             return False
+        if ledger.pending_transfer_id is not None:
+            ledger.pending_transfer_id = None
 
         if ledger.current_tier == Tier.GPU:
             self.gpu.free(ledger.alloc_id)
@@ -116,6 +141,40 @@ class TieredStorageManager:
         ledger = self._ledger.get(block_id)
         return ledger.current_tier if ledger else None
 
+    def get_ledger(self, block_id: Any) -> Optional[BlockLedger]:
+        """Return the audit ledger for a block."""
+        return self._ledger.get(block_id)
+
+    def seal_block(self, block_id: Any) -> bool:
+        """Mark a block immutable and eligible for migration."""
+        ledger = self._ledger.get(block_id)
+        if ledger is None:
+            return False
+        ledger.sealed = True
+        ledger.writable_tail = False
+        return True
+
+    def mark_tail_block(self, block_id: Any) -> bool:
+        """Mark a block as the open writable tail, making it non-migratable."""
+        ledger = self._ledger.get(block_id)
+        if ledger is None:
+            return False
+        ledger.sealed = False
+        ledger.writable_tail = True
+        return True
+
+    def is_migratable(self, block_id: Any) -> bool:
+        """Return whether a block is currently safe to move."""
+        ledger = self._ledger.get(block_id)
+        if ledger is None:
+            return False
+        return (
+            ledger.residency_state == BlockResidencyState.RESIDENT
+            and ledger.sealed
+            and not ledger.writable_tail
+            and ledger.pending_transfer_id is None
+        )
+
     # ── Migration ─────────────────────────────────────────────────
 
     def migrate_block(self, block_id: Any, target_tier: Tier) -> bool:
@@ -123,42 +182,100 @@ class TieredStorageManager:
         ledger = self._ledger.get(block_id)
         if ledger is None or ledger.current_tier == target_tier:
             return False
+        if not self.is_migratable(block_id):
+            return False
 
         source_tier = self._get_tier(ledger.current_tier)
         dest_tier = self._get_tier(target_tier)
         if source_tier is None or dest_tier is None:
             return False
 
-        # Read data from source
-        data: Optional[bytes] = None
-        if ledger.current_tier == Tier.SSD and self.ssd is not None:
-            data = self.ssd.read_data(ledger.alloc_id)
-        # GPU/CPU data movement is handled by vLLM/LMCache at the connector level.
-        # Here we only manage the storage bookkeeping.
+        source_alloc_id = ledger.alloc_id
+        source_tier_id = ledger.current_tier
+        previous_generation = ledger.generation
+        payload = self.read_payload(block_id)
+        transfer_id = previous_generation + 1
 
-        # Allocate at destination
-        new_alloc = dest_tier.allocate(ledger.size_bytes, block_id)
-        if new_alloc is None:
+        if not dest_tier.reserve(ledger.size_bytes):
             self._failed_migrations += 1
             return False
 
-        # Write data if available
-        if data is not None and target_tier == Tier.SSD and self.ssd is not None:
-            self.ssd.write_data(new_alloc.alloc_id, data)
+        reservation_active = True
+        new_alloc = None
+        ledger.residency_state = (
+            BlockResidencyState.IN_TRANSIT_UP
+            if target_tier < source_tier_id
+            else BlockResidencyState.IN_TRANSIT_DOWN
+        )
+        ledger.pending_transfer_id = transfer_id
+        ledger.source_tier = source_tier_id
+        ledger.target_tier = target_tier
 
-        # Free source
-        source_tier.free(ledger.alloc_id)
+        try:
+            dest_tier.release_reservation(ledger.size_bytes)
+            reservation_active = False
+            new_alloc = dest_tier.allocate(ledger.size_bytes, block_id)
+            if new_alloc is None:
+                raise MemoryError(f"Unable to allocate {ledger.size_bytes} bytes in {target_tier}")
 
-        # Update ledger
-        ledger.alloc_id = new_alloc.alloc_id
-        ledger.current_tier = target_tier
-        ledger.last_migration_ns = time.monotonic_ns()
-        ledger.migration_count += 1
-        ledger.ssd_has_payload = (target_tier == Tier.SSD)
+            if payload is not None and not self._write_payload_to_tier(
+                target_tier, new_alloc.alloc_id, payload
+            ):
+                raise RuntimeError(f"Unable to write payload for block {block_id} to {target_tier}")
 
-        self._total_migrations += 1
-        self._total_bytes_moved += ledger.size_bytes
-        return True
+            source_tier.free(source_alloc_id)
+
+            ledger.alloc_id = new_alloc.alloc_id
+            ledger.current_tier = target_tier
+            ledger.last_migration_ns = time.monotonic_ns()
+            ledger.migration_count += 1
+            ledger.generation = transfer_id
+            ledger.ssd_has_payload = (target_tier == Tier.SSD and payload is not None)
+            ledger.residency_state = BlockResidencyState.RESIDENT
+            ledger.pending_transfer_id = None
+            ledger.source_tier = None
+            ledger.target_tier = None
+
+            self._total_migrations += 1
+            self._total_bytes_moved += ledger.size_bytes
+            return True
+        except Exception:
+            if reservation_active:
+                dest_tier.release_reservation(ledger.size_bytes)
+            if new_alloc is not None:
+                dest_tier.free(new_alloc.alloc_id)
+            ledger.alloc_id = source_alloc_id
+            ledger.current_tier = source_tier_id
+            ledger.generation = previous_generation
+            ledger.residency_state = BlockResidencyState.RESIDENT
+            ledger.pending_transfer_id = None
+            ledger.source_tier = None
+            ledger.target_tier = None
+            self._failed_migrations += 1
+            return False
+
+    def write_payload(self, block_id: Any, payload: bytes) -> bool:
+        """Write bytes payload to the block's current tier."""
+        ledger = self._ledger.get(block_id)
+        if ledger is None:
+            return False
+        return self._write_payload_to_tier(ledger.current_tier, ledger.alloc_id, payload)
+
+    def read_payload(self, block_id: Any) -> Optional[bytes]:
+        """Read bytes payload from the block's current tier."""
+        ledger = self._ledger.get(block_id)
+        if ledger is None:
+            return None
+        tier = self._get_tier(ledger.current_tier)
+        if tier is None or not hasattr(tier, "read_data"):
+            return None
+        return tier.read_data(ledger.alloc_id)  # type: ignore[attr-defined]
+
+    def _write_payload_to_tier(self, tier_id: Tier, alloc_id: int, payload: bytes) -> bool:
+        tier = self._get_tier(tier_id)
+        if tier is None or not hasattr(tier, "write_data"):
+            return False
+        return bool(tier.write_data(alloc_id, bytes(payload)))  # type: ignore[attr-defined]
 
     def _get_tier(self, tier: Tier) -> Optional[StorageTier]:
         if tier == Tier.GPU:

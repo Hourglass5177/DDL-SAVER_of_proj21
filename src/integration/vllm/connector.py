@@ -6,7 +6,7 @@ Observes GPU block lifecycle, manages CPU/SSD storage, content-hash prefix track
 
 from __future__ import annotations
 
-import hashlib
+from dataclasses import dataclass, field
 from typing import Any, Optional
 
 import torch
@@ -19,11 +19,37 @@ from vllm.logger import init_logger
 from src.saver.storage.cpu_tier import CpuTier
 from src.saver.storage.ssd_tier import SsdTier
 from src.saver.storage.gpu_tier import GpuTier
+from src.saver.storage.base import Tier
 from src.saver.storage.tiered_manager import TieredStorageManager
 from src.saver.engine.eviction import SAVEREvictionEngine
 from src.saver.engine.coordinator import SAVERCoordinator
+from src.integration.vllm.block_planner import (
+    BlockGeometry,
+    BlockKey,
+    StoreCursor,
+    block_ids_to_block_keys,
+    block_keys_for_request,
+    flatten_block_ids,
+    pending_load_plan,
+    pending_store_plan,
+)
+from src.integration.vllm.payload_store import FilePayloadStore
 
 logger = init_logger(__name__)
+
+
+@dataclass
+class SAVERRequestMeta:
+    req_id: str
+    block_ids: list[int]
+    storage_keys: list[str]
+    is_store: bool
+    num_external_tokens: int = 0
+
+
+@dataclass
+class SAVERConnectorMetadata(KVConnectorMetadata):
+    requests: list[SAVERRequestMeta] = field(default_factory=list)
 
 
 class SAVERConnector(KVConnectorBase_V1):
@@ -35,6 +61,14 @@ class SAVERConnector(KVConnectorBase_V1):
         if (hasattr(vllm_config, 'kv_transfer_config')
                 and vllm_config.kv_transfer_config is not None):
             extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
+        try:
+            super().__init__(vllm_config, role, kv_cache_config)
+        except Exception:
+            # Some unit tests instantiate the connector with tiny config stubs.
+            self._connector_metadata = None
+            self._vllm_config = vllm_config
+            self._kv_cache_config = kv_cache_config
+            self._role = role
 
         cpu_bytes = int(extra.get("cpu_capacity_bytes", 256 * 1024 * 1024))
         ssd_bytes = int(extra.get("ssd_capacity_bytes", 1024 * 1024 * 1024))
@@ -49,7 +83,26 @@ class SAVERConnector(KVConnectorBase_V1):
         self._eviction = SAVEREvictionEngine()
         self._coordinator = SAVERCoordinator(self._storage, self._eviction)
         self._step_count = 0
-        self._content_store: dict[str, bytes] = {}
+        self._geometry = BlockGeometry(
+            model_id=str(extra.get("model_id", self._infer_model_id(vllm_config))),
+            tokenizer_hash=str(extra.get("tokenizer_hash", "unknown")),
+            block_size=int(extra.get("block_size", 16)),
+            dtype=str(extra.get("dtype", "unknown")),
+        )
+        self._request_keys: dict[str, tuple[BlockKey, ...]] = {}
+        self._request_block_ids: dict[str, tuple[int, ...]] = {}
+        self._request_block_id_to_key: dict[str, dict[int, BlockKey]] = {}
+        self._store_cursors: dict[str, StoreCursor] = {}
+        self._stored_block_keys: set[str] = set()
+        self._pending_loads: dict[str, SAVERRequestMeta] = {}
+        self._kv_caches: dict[str, torch.Tensor] = {}
+        self._payload_store = FilePayloadStore(
+            str(extra.get("payload_store_path", "tmp/saver_payload_store"))
+        )
+        self._enable_positive_hits = bool(extra.get("enable_positive_hits", True))
+        self._stored_payload_count = 0
+        self._load_plan_count = 0
+        self._loaded_payload_count = 0
 
     # ── Scheduler-side ────────────────────────────────────────────
 
@@ -60,21 +113,46 @@ class SAVERConnector(KVConnectorBase_V1):
 
     def get_num_new_matched_tokens(self, request: Any, num_computed_tokens: int
                                    ) -> tuple[Optional[int], bool]:
-        """Track content hashes (return 0 — real hits need KV save/load)."""
-        token_ids = getattr(request, 'prompt_token_ids', None)
-        if token_ids is not None:
-            for chunk_start in range(0, len(token_ids), 16):
-                chunk = token_ids[chunk_start:chunk_start + 16]
-                chunk_bytes = b''.join(t.to_bytes(4, 'big', signed=True) for t in chunk)
-                self._content_store[hashlib.sha256(chunk_bytes).hexdigest()[:16]] = b''
-        return (0, False)
+        """Return a positive hit only for a complete file-backed prefix."""
+        keys = self._remember_request_keys(request)
+        if not self._enable_positive_hits or not keys:
+            return (0, False)
+
+        available_blocks = 0
+        for key in keys:
+            if not self._payload_store.has_complete_block(key.storage_key()):
+                break
+            available_blocks += 1
+        available_tokens = available_blocks * self._geometry.block_size
+        new_tokens = max(0, available_tokens - num_computed_tokens)
+        return (new_tokens, False)
 
     def update_state_after_alloc(self, request: Any, blocks: Any,
                                  num_external_tokens: int) -> None:
-        pass
+        rid = self._request_id(request)
+        if rid is None:
+            return
+        keys = self._remember_request_keys(request)
+        block_ids = self._extract_block_ids(blocks)
+        if not keys or not block_ids:
+            return
+        self._request_block_ids[rid] = block_ids
+        mapping = block_ids_to_block_keys(block_ids, keys)
+        self._request_block_id_to_key[rid] = mapping
+        if num_external_tokens > 0:
+            num_blocks = (num_external_tokens + self._geometry.block_size - 1) // self._geometry.block_size
+            load_block_ids = list(block_ids[:num_blocks])
+            load_keys = [mapping[bid].storage_key() for bid in load_block_ids if bid in mapping]
+            self._pending_loads[rid] = SAVERRequestMeta(
+                req_id=rid,
+                block_ids=load_block_ids[:len(load_keys)],
+                storage_keys=load_keys,
+                is_store=False,
+                num_external_tokens=num_external_tokens,
+            )
 
     def on_new_request(self, request: Any) -> None:
-        pass
+        self._remember_request_keys(request)
 
     def request_finished(self, request: Any, block_ids: list[int]
                          ) -> tuple[bool, Any]:
@@ -91,19 +169,243 @@ class SAVERConnector(KVConnectorBase_V1):
 
     def build_connector_meta(self, scheduler_output: Any
                              ) -> KVConnectorMetadata:
-        return KVConnectorMetadata()
+        meta = SAVERConnectorMetadata(requests=list(self._pending_loads.values()))
+        pending_load_ids = set(self._pending_loads)
+        self._pending_loads.clear()
+
+        for new_req in getattr(scheduler_output, "scheduled_new_reqs", []) or []:
+            req_id = str(getattr(new_req, "req_id", getattr(new_req, "request_id", "")))
+            if not req_id or req_id in pending_load_ids:
+                continue
+            block_ids = self._extract_block_ids(getattr(new_req, "block_ids", None))
+            token_ids = getattr(new_req, "prompt_token_ids", None) or []
+            keys = block_keys_for_request(
+                type("_Req", (), {"prompt_token_ids": token_ids})(),
+                self._geometry,
+            )
+            mapping = block_ids_to_block_keys(block_ids, keys)
+            storage_keys = [mapping[bid].storage_key() for bid in block_ids if bid in mapping]
+            if block_ids and storage_keys:
+                meta.requests.append(SAVERRequestMeta(
+                    req_id=req_id,
+                    block_ids=list(block_ids[:len(storage_keys)]),
+                    storage_keys=storage_keys,
+                    is_store=True,
+                ))
+        return meta
 
     # ── Worker-side ────────────────────────────────────────────────
 
+    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+        self._kv_caches = dict(kv_caches)
+        self._payload_store.set_known_layers(list(self._kv_caches))
+
     def start_load_kv(self, forward_context: Any, **kwargs) -> None:
-        pass
+        loaded = 0
+        if self.has_connector_metadata():
+            metadata = self._get_connector_metadata()
+            if isinstance(metadata, SAVERConnectorMetadata):
+                for request in metadata.requests:
+                    if request.is_store:
+                        continue
+                    loaded += self._load_request_blocks(request)
+
+        rid = kwargs.get("request_id") or self._request_id(forward_context)
+        if rid is None:
+            self._loaded_payload_count += loaded
+            return
+        rid = str(rid)
+        block_ids = (
+            self._extract_block_ids(kwargs.get("block_ids"))
+            or self._extract_block_ids(getattr(forward_context, "block_ids", None))
+            or self._request_block_ids.get(rid, ())
+        )
+        mapping = self._request_block_id_to_key.get(rid, {})
+        num_external_tokens = int(kwargs.get("num_external_tokens", 0) or 0)
+        num_computed_tokens = int(kwargs.get("num_computed_tokens", 0) or 0)
+        plan = pending_load_plan(
+            block_id_to_key=mapping,
+            block_ids=block_ids,
+            num_external_tokens=num_external_tokens,
+            block_size=self._geometry.block_size,
+            num_computed_tokens=num_computed_tokens,
+        )
+        self._load_plan_count += sum(
+            1 for entry in plan
+            if entry.block_key.storage_key() in self._stored_block_keys
+        )
+        self._loaded_payload_count += loaded
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         pass
 
     def save_kv_layer(self, layer_name: str, kv_layer: torch.Tensor,
                       attn_metadata: Any, **kwargs) -> None:
-        pass
+        metadata_entries = self._metadata_store_entries(layer_name)
+        if metadata_entries:
+            payload_entries = metadata_entries
+        else:
+            payload_entries = []
+            rid = kwargs.get("request_id") or self._request_id(attn_metadata)
+            if rid is None:
+                return
+            rid = str(rid)
+            block_ids = (
+                self._extract_block_ids(kwargs.get("block_ids"))
+                or self._extract_block_ids(getattr(attn_metadata, "block_ids", None))
+                or self._request_block_ids.get(rid, ())
+            )
+            mapping = self._request_block_id_to_key.get(rid, {})
+            if not block_ids or not mapping:
+                return
+
+            cursor = self._store_cursors.setdefault(f"{rid}|{layer_name}", StoreCursor())
+            plan = pending_store_plan(
+                block_id_to_key=mapping,
+                block_ids=block_ids,
+                cursor=cursor,
+            )
+            payload_entries = [
+                (entry.block_id, entry.block_key.storage_key())
+                for entry in plan
+            ]
+
+        if not payload_entries:
+            return
+
+        for block_id, storage_key_base in payload_entries:
+            block_tensor = self._extract_block_tensor(kv_layer, block_id)
+            if block_tensor is None:
+                continue
+            storage_key = f"{storage_key_base}|{layer_name}"
+            payload = self._serialize_kv_block(layer_name, block_tensor)
+            if not payload:
+                continue
+            if not self._storage.register_block(storage_key, len(payload), preferred_tier=Tier.CPU):
+                continue
+            if self._storage.write_payload(storage_key, payload):
+                self._stored_block_keys.add(storage_key_base)
+                self._stored_payload_count += 1
+            self._payload_store.save_block_layer(storage_key_base, layer_name, block_tensor)
+
+    def _metadata_store_entries(self, layer_name: str) -> list[tuple[int, str]]:
+        if not self.has_connector_metadata():
+            return []
+        metadata = self._get_connector_metadata()
+        if not isinstance(metadata, SAVERConnectorMetadata):
+            return []
+        entries: list[tuple[int, str]] = []
+        for request in metadata.requests:
+            if not request.is_store:
+                continue
+            cursor = self._store_cursors.setdefault(
+                f"{request.req_id}|{layer_name}", StoreCursor()
+            )
+            end_index = max(0, len(request.block_ids) - 1)
+            if end_index <= cursor.last_stored_block_index:
+                continue
+            for index in range(cursor.last_stored_block_index, end_index):
+                if index < len(request.storage_keys):
+                    entries.append((request.block_ids[index], request.storage_keys[index]))
+            cursor.last_stored_block_index = end_index
+        return entries
+
+    def _load_request_blocks(self, request: SAVERRequestMeta) -> int:
+        loaded = 0
+        for block_id, storage_key in zip(request.block_ids, request.storage_keys):
+            for layer_name, kv_cache in self._kv_caches.items():
+                tensor = self._payload_store.load_block_layer(
+                    storage_key,
+                    layer_name,
+                    device=kv_cache.device,
+                    dtype=kv_cache.dtype,
+                )
+                if tensor is None:
+                    continue
+                if block_id >= kv_cache.shape[0]:
+                    continue
+                try:
+                    kv_cache[block_id].copy_(tensor)
+                    loaded += 1
+                except RuntimeError:
+                    logger.debug(
+                        "SAVER: failed to load block %s layer %s",
+                        block_id,
+                        layer_name,
+                        exc_info=True,
+                    )
+        return loaded
+
+    def _extract_block_tensor(self, kv_layer: torch.Tensor, block_id: int) -> torch.Tensor | None:
+        try:
+            if block_id < 0 or block_id >= kv_layer.shape[0]:
+                return None
+            return kv_layer[block_id].detach().cpu().contiguous()
+        except Exception:
+            return None
+
+    def _serialize_kv_block(self, layer_name: str, block_tensor: torch.Tensor) -> bytes:
+        try:
+            header = f"{layer_name}|{block_tensor.dtype}|{tuple(block_tensor.shape)}\n".encode()
+            try:
+                body = block_tensor.numpy().tobytes()
+            except TypeError:
+                body = block_tensor.view(torch.uint8).numpy().tobytes()
+            return header + body
+        except Exception:
+            logger.debug("SAVER: failed to serialize KV block %s", layer_name, exc_info=True)
+            return b""
 
     def wait_for_save(self) -> None:
         pass
+
+    # ── Helpers ───────────────────────────────────────────────────
+
+    def _remember_request_keys(self, request: Any) -> tuple[BlockKey, ...]:
+        rid = self._request_id(request)
+        keys = block_keys_for_request(request, self._geometry)
+        if rid is not None and keys:
+            self._request_keys[str(rid)] = keys
+        return keys
+
+    def _request_id(self, obj: Any) -> Optional[str]:
+        if obj is None:
+            return None
+        for attr in ("request_id", "req_id", "id"):
+            value = getattr(obj, attr, None)
+            if value is not None:
+                return str(value)
+        return None
+
+    def _extract_block_ids(self, blocks: Any) -> tuple[int, ...]:
+        if blocks is None:
+            return ()
+        for attr in ("block_ids", "computed_block_ids"):
+            value = getattr(blocks, attr, None)
+            ids = flatten_block_ids(value)
+            if ids:
+                return ids
+        if hasattr(blocks, "get_block_ids"):
+            try:
+                ids = flatten_block_ids(blocks.get_block_ids())
+                if ids:
+                    return ids
+            except Exception:
+                return ()
+        if isinstance(blocks, dict):
+            for key in ("block_ids", "computed_block_ids"):
+                ids = flatten_block_ids(blocks.get(key))
+                if ids:
+                    return ids
+        try:
+            return flatten_block_ids(blocks)
+        except Exception:
+            return ()
+
+    def _infer_model_id(self, vllm_config: Any) -> str:
+        model_config = getattr(vllm_config, "model_config", None)
+        for attr in ("model", "model_name", "served_model_name"):
+            value = getattr(model_config, attr, None)
+            if value is not None:
+                return str(value)
+        return "unknown"
