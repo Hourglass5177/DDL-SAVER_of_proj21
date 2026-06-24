@@ -368,6 +368,21 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
         if is_saver:
             kv_config["kv_connector_extra_config"]["spec_name"] = "Proj21TieringOffloadingSpec"
         cmd.extend(["--kv-transfer-config", json.dumps(kv_config)])
+    elif getattr(args, 'connector_mode', 'lmcache') == 'saver':
+        # SAVER native mode: our own three-tier storage system
+        # Uses SAVERConnector (KVConnectorBase_V1) with custom GPU/CPU/SSD tiers
+        cpu_bytes = int(lmcache_cpu_gb * 1024**3)
+        kv_config = {
+            "kv_connector": "SAVERConnector",
+            "kv_connector_module_path": "src.integration.vllm.connector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "cpu_capacity_bytes": cpu_bytes,
+                "ssd_capacity_bytes": int(cpu_bytes * 2),
+                "enable_ssd": (lmcache_cpu_gb >= 0.3),
+            },
+        }
+        cmd.extend(["--kv-transfer-config", json.dumps(kv_config)])
     else:
         kv_config = {
             "kv_connector": "Proj21Connector",
@@ -653,8 +668,8 @@ def parse_args():
                    choices=["apc", "lmcache-cpu", "lmcache-file"],
                    help="Run baseline (no Proj21Connector) for comparison")
     p.add_argument("--connector-mode", default="lmcache",
-                   choices=["lmcache", "offload"],
-                   help="Connector type: lmcache (default) or offload (vLLM-native GPU→CPU)")
+                   choices=["lmcache", "offload", "saver"],
+                   help="Connector: lmcache (default), offload (vLLM-native), saver (our own 3-tier storage)")
     p.add_argument("--compare-to", default=None,
                    help="Path to baseline JSON result for relative metrics")
     p.add_argument("--wsl", action="store_true",
