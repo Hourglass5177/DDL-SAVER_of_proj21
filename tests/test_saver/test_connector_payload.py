@@ -117,3 +117,50 @@ def test_saver_connector_loads_file_payload_into_registered_kv_cache(tmp_path):
     assert torch.equal(target[:3], source[:3])
     assert torch.equal(target[3], torch.zeros_like(target[3]))
     assert connector._loaded_payload_count == 3
+
+
+def test_saver_connector_v2_loads_memory_payload_without_pt_files(tmp_path):
+    from src.integration.vllm.connector import (
+        SAVERConnectorMetadata,
+        SAVERRequestMeta,
+    )
+    from src.integration.vllm.connector_v2 import SAVERConnectorV2
+    from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    CpuTensorPayloadStore.clear_global_state()
+    connector = SAVERConnectorV2(_cfg(tmp_path), KVConnectorRole.WORKER)
+    source = torch.arange(4 * 2 * 3, dtype=torch.float32).reshape(4, 2, 3)
+    target = torch.zeros_like(source)
+    connector.register_kv_caches({"layer.0": target})
+
+    request = SimpleNamespace(request_id="r0", prompt_token_ids=list(range(64)))
+    connector.update_state_after_alloc(request, [0, 1, 2, 3], 0)
+    connector.save_kv_layer(
+        "layer.0",
+        source,
+        SimpleNamespace(request_id="r0"),
+        block_ids=[0, 1, 2, 3],
+    )
+    connector.wait_for_save()
+    storage_keys = [
+        connector._request_block_id_to_key["r0"][block_id].storage_key()
+        for block_id in [0, 1, 2]
+    ]
+
+    target.zero_()
+    connector.bind_connector_metadata(SAVERConnectorMetadata(requests=[
+        SAVERRequestMeta(
+            req_id="r0",
+            block_ids=[0, 1, 2],
+            storage_keys=storage_keys,
+            is_store=False,
+            num_external_tokens=48,
+        )
+    ]))
+    connector.start_load_kv(SimpleNamespace())
+
+    assert torch.equal(target[:3], source[:3])
+    assert torch.equal(target[3], torch.zeros_like(target[3]))
+    assert connector._loaded_payload_count == 3
+    assert list((tmp_path / "payload-store").glob("**/*.pt")) == []

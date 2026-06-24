@@ -21,7 +21,7 @@ DDL-SAVER = Data-Driven Layered Scenario-Adaptive Versatile Eviction, Reloading 
 
 ```bash
 python -m pytest -q
-# 434 passed, 93 warnings
+# 440 passed, 93 warnings
 ```
 
 ### ✅ 已完成
@@ -37,6 +37,7 @@ python -m pytest -q
 - **SAVER-v2入口smoke**：`python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port 18920`已通过，12/12请求成功，输出exact match。
 - **SAVER-v2内存payload store**：v2单进程smoke不再写`.pt`文件，`pt_files_added: 224 -> 0`，同配置12/12请求成功。
 - **内存store审查修复**：修复跨实例complete cache陈旧问题，增加容量/LRU控制，并把内部payload包装为LMCache `TensorMemoryObj`风格对象。
+- **SAVER-v2块级批量load接口**：v2新增`load_block_layers()`并改为block-major load，真实smoke 12/12成功、exact match、`pt_files_added=0`。
 - **异步保存计数修复**：保存成功回调用于更新runtime和FTRL计数，避免临时list计数器无法回写。
 - LMCache兼容路径保留作策略试验台和外部基线。
 
@@ -44,7 +45,7 @@ python -m pytest -q
 
 - Async保存优化后的benchmark重跑验证。
 - v2数据面替换：用LMCache-derived MemoryObj/GPU connector/CPU backend批量路径替代逐block/layer `.pt` 热路径。
-- v2继续替换LMCache allocator/GPU connector；当前已完成MemoryObj风格包装和容量控制，但还没有接入LMCache大块allocator和批量GPU copy。
+- v2继续替换LMCache allocator/GPU connector；当前已完成MemoryObj风格包装、容量控制和块级批量load接口，但还没有接入LMCache大块allocator和真正GPU批量copy。
 - SSD层端到端loading（connector当前仅用CPU层）。
 - 消融实验（gate off, FTRL off, SSD off）。
 - 比赛PPT、演示视频、系统开销报告。
@@ -175,20 +176,20 @@ python src/runtime/proj21_lmcache_bench.py \
   --gpu 0.55
 ```
 
-注意：`saver`是v1真实系统基线，`saver-v2`目前完成控制面、入口和单进程内存payload store；还没有接入最终LMCache-derived批量数据面。
+注意：`saver`是v1真实系统基线，`saver-v2`目前完成控制面、入口、单进程内存payload store和块级批量load接口；还没有接入最终LMCache allocator/GPU connector数据面。
 
 ## 下一步
 
-1. 用`--connector-mode saver-v2`跑真实Qwen/vLLM重复prefix smoke，确认v2入口行为与v1一致。
-2. 替换v2热路径数据面：优先复用/魔改LMCache MemoryObj、GPU connector和CPU backend，减少小文件I/O。
-3. smoke通过后跑小矩阵benchmark，对比`lmcache`、`saver`、`saver-v2`。
+1. 将`CpuTensorPayloadStore`内部clone改为LMCache `TensorMemoryAllocator`或`PinMemoryAllocator`分配。
+2. 在`SAVERConnectorV2._copy_to_kv_cache()`下接入可替换GPU copy adapter，逐步替换为LMCache/vLLM GPU connector批量copy。
+3. 跑小矩阵benchmark，对比`lmcache-cpu`、`apc`、`saver`、`saver-v2`。
 4. 接入SSD真实stage/demote/load路径。
 5. 做系统开销记录：迁移字节数、CPU RSS、GPU显存、SSD读写延迟、策略计算开销。
 
 ## 硬边界
 
 - 不修改vLLM源码，优先通过`KVConnectorBase_V1`接口集成。
-- 只能宣称v1已完成真实Qwen端到端闭环和48配置benchmark；v2尚未完成性能重测。
+- 只能宣称v1已完成真实Qwen端到端闭环和48配置benchmark；v2已完成多轮smoke，但尚未完成完整矩阵性能重测。
 - 不能把LMCache策略benchmark收益当成自有三级存储收益。
 - 不能把vLLM APC的`cached_tokens`当成SAVER命中率。
 - `docs/handoff/`、`CLAUDE.md`、`AGENTS.md`等本地交接/agent文件默认被`.gitignore`忽略，不应直接用于比赛远程提交。

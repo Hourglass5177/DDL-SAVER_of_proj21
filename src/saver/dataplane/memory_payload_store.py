@@ -88,6 +88,36 @@ class CpuTensorPayloadStore:
             result = result.to(device=device)
         return result
 
+    def load_block_layers(
+        self,
+        storage_key: str,
+        layer_names: list[str],
+        *,
+        device: torch.device | str | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Load all requested layers for one block with a single store lookup."""
+        with self._lock:
+            payload_layers = self.__class__._payloads.get(storage_key, {})
+            if not payload_layers:
+                return {}
+            self.__class__._touch(storage_key)
+            results = {
+                layer_name: _payload_tensor(payload)
+                for layer_name in layer_names
+                if (payload := payload_layers.get(layer_name)) is not None
+            }
+        converted: dict[str, torch.Tensor] = {}
+        target_device = torch.device(device) if device is not None else None
+        for layer_name, tensor in results.items():
+            result = tensor
+            if dtype is not None and result.dtype != dtype:
+                result = result.to(dtype=dtype)
+            if target_device is not None and result.device != target_device:
+                result = result.to(device=target_device)
+            converted[layer_name] = result
+        return converted
+
     def has_complete_block(self, storage_key: str) -> bool:
         self._refresh_cache_if_stale()
         cached = self._complete_cache.get(storage_key)
