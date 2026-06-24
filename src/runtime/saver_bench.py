@@ -38,6 +38,8 @@ from typing import Any
 import aiohttp
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 
 from src.integration.vllm.saver_workload import (
     SAVERWorkload,
@@ -142,12 +144,18 @@ def _build_server_cmd(
         ]
     cmd.extend(["--max-num-seqs", str(max_num_seqs)])
 
-    if connector_mode == "saver":
+    if connector_mode in ("saver", "saver-v2"):
         # SSD enabled by default — this is the full 3-tier system
         cpu_bytes = int(lmcache_cpu_gb * 1024 ** 3)
+        connector_name = "SAVERConnectorV2" if connector_mode == "saver-v2" else "SAVERConnector"
+        connector_module = (
+            "src.integration.vllm.connector_v2"
+            if connector_mode == "saver-v2"
+            else "src.integration.vllm.connector"
+        )
         kv_config = {
-            "kv_connector": "SAVERConnector",
-            "kv_connector_module_path": "src.integration.vllm.connector",
+            "kv_connector": connector_name,
+            "kv_connector_module_path": connector_module,
             "kv_role": "kv_both",
             "kv_connector_extra_config": {
                 "cpu_capacity_bytes": cpu_bytes,
@@ -486,7 +494,7 @@ _MATRIX_CONTEXT_LENS = [1024, 2048, 4096]
 # 1.7B on 8GB: 0.55=min viable, 0.75=near max
 _MATRIX_GPU_UTILS = [0.55, 0.65, 0.75]
 _MATRIX_OUTPUT_LENS = [16, 128]   # short-answer + long-answer
-_MATRIX_MODES = ["saver", "lmcache-cpu", "apc"]
+_MATRIX_MODES = ["saver", "saver-v2", "lmcache-cpu", "apc"]
 
 
 async def _run_matrix(args: argparse.Namespace) -> None:
@@ -630,7 +638,7 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             except ProcessLookupError: pass
                             try: proc.wait(timeout=15)
                             except (subprocess.TimeoutExpired, ProcessLookupError): pass
-                            if mode == "saver":
+                            if mode in ("saver", "saver-v2"):
                                 shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
                                 shutil.rmtree("tmp/saver_ssd", ignore_errors=True)
                             # Aggressive GPU cleanup
@@ -659,7 +667,7 @@ def _parse_args():
     p.add_argument("--output-len", type=int, default=16,
                    help="Output tokens (16=short-answer amplification)")
     p.add_argument("--connector-mode", default="saver",
-                   choices=["saver", "lmcache-cpu", "apc"])
+                   choices=["saver", "saver-v2", "lmcache-cpu", "apc"])
     p.add_argument("--max-num-seqs", type=int, default=4)
     p.add_argument("--max-model-len", type=int, default=4608)
     p.add_argument("--lmcache-cpu-gb", type=float, default=2.0,
@@ -693,7 +701,6 @@ def main():
         args.context_len = 1024
         args.gpu_memory_utilization = 0.65
         args.output_len = 16
-        args.connector_mode = "saver"
         args.max_model_len = 1536
 
     if args.matrix:

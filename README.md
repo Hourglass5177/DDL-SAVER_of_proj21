@@ -34,6 +34,7 @@ python -m pytest -q
 - **8队竞品审计**：HotMigrate、3384、Dogeheads/KVHC等全面分析（`docs/audit/`）。
 - **P0/P1/P2代码修复**：异步保存、metadata缓存、块生命周期、GPU自动检测、裸except精确化等。
 - **SAVER-native v2控制面骨架**：新增`src/saver/runtime/`，包含catalog、movement scheduler、admission policy、online policy engine；新增`SAVERConnectorV2`入口和`--connector-mode saver-v2`。
+- **SAVER-v2入口smoke**：`python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port 18920`已通过，12/12请求成功，输出exact match。
 - **异步保存计数修复**：保存成功回调用于更新runtime和FTRL计数，避免临时list计数器无法回写。
 - LMCache兼容路径保留作策略试验台和外部基线。
 
@@ -41,7 +42,7 @@ python -m pytest -q
 
 - Async保存优化后的benchmark重跑验证。
 - v2数据面替换：用LMCache-derived MemoryObj/GPU connector/CPU backend批量路径替代逐block/layer `.pt` 热路径。
-- `--connector-mode saver-v2`真实Qwen重复prefix smoke和性能重测。
+- v2性能重测和数据面替换；当前v2 smoke已通过，但仍使用v1文件payload路径。
 - SSD层端到端loading（connector当前仅用CPU层）。
 - 消融实验（gate off, FTRL off, SSD off）。
 - 比赛PPT、演示视频、系统开销报告。
