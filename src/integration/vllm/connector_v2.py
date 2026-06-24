@@ -13,6 +13,7 @@ from typing import Any, Optional
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
 from src.integration.vllm.connector import SAVERConnector
+from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
 
 
 class SAVERConnectorV2(SAVERConnector):
@@ -26,3 +27,4 @@ class SAVERConnectorV2(SAVERConnector):
     ):
         super().__init__(vllm_config, role, kv_cache_config)
         self._connector_version = "saver-v2"
+        self._payload_store = CpuTensorPayloadStore()

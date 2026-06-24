@@ -40,3 +40,9 @@ python -m pytest -q -> 434 passed
 - 修复`src/runtime/saver_bench.py`直接执行时的`sys.path`问题；
 - 增加`saver-v2` connector mode；
 - 运行真实Qwen3-1.7B smoke，12/12请求成功，输出exact match。
+
+继续推进v2数据面第一步：
+
+- 新增`CpuTensorPayloadStore`，让v2在单进程路径中绕过逐block/layer `.pt`文件；
+- 真实Qwen3-1.7B smoke保持12/12成功，输出exact match；
+- `.pt`文件新增从224降到0。

@@ -35,6 +35,7 @@ python -m pytest -q
 - **P0/P1/P2代码修复**：异步保存、metadata缓存、块生命周期、GPU自动检测、裸except精确化等。
 - **SAVER-native v2控制面骨架**：新增`src/saver/runtime/`，包含catalog、movement scheduler、admission policy、online policy engine；新增`SAVERConnectorV2`入口和`--connector-mode saver-v2`。
 - **SAVER-v2入口smoke**：`python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port 18920`已通过，12/12请求成功，输出exact match。
+- **SAVER-v2内存payload store**：v2单进程smoke不再写`.pt`文件，`pt_files_added: 224 -> 0`，同配置12/12请求成功。
 - **异步保存计数修复**：保存成功回调用于更新runtime和FTRL计数，避免临时list计数器无法回写。
 - LMCache兼容路径保留作策略试验台和外部基线。
 
@@ -42,7 +43,7 @@ python -m pytest -q
 
 - Async保存优化后的benchmark重跑验证。
 - v2数据面替换：用LMCache-derived MemoryObj/GPU connector/CPU backend批量路径替代逐block/layer `.pt` 热路径。
-- v2性能重测和数据面替换；当前v2 smoke已通过，但仍使用v1文件payload路径。
+- v2继续替换LMCache-derived MemoryObj/allocator/GPU connector；当前已完成内存payload store第一步，但还不是最终批量数据面。
 - SSD层端到端loading（connector当前仅用CPU层）。
 - 消融实验（gate off, FTRL off, SSD off）。
 - 比赛PPT、演示视频、系统开销报告。
@@ -173,7 +174,7 @@ python src/runtime/proj21_lmcache_bench.py \
   --gpu 0.55
 ```
 
-注意：`saver`是v1真实系统基线，`saver-v2`目前是控制面和入口落地，仍复用v1文件payload路径，尚未完成高性能数据面替换。
+注意：`saver`是v1真实系统基线，`saver-v2`目前完成控制面、入口和单进程内存payload store；还没有接入最终LMCache-derived批量数据面。
 
 ## 下一步
 
