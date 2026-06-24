@@ -70,6 +70,8 @@ class SAVERConnector(KVConnectorBase_V1):
             super().__init__(vllm_config, role, kv_cache_config)
         except Exception:
             # Some unit tests instantiate the connector with tiny config stubs.
+            logger.debug("SAVER: super().__init__ failed — using manual init",
+                         exc_info=True)
             self._connector_metadata = None
             self._vllm_config = vllm_config
             self._kv_cache_config = kv_cache_config
@@ -108,6 +110,7 @@ class SAVERConnector(KVConnectorBase_V1):
         self._stored_payload_count = 0
         self._load_plan_count = 0
         self._loaded_payload_count = 0
+        self._last_hit_cache: dict[str, tuple[int, bool]] = {}
 
     # ── Scheduler-side ────────────────────────────────────────────
 
@@ -119,10 +122,49 @@ class SAVERConnector(KVConnectorBase_V1):
     def get_num_new_matched_tokens(self, request: Any, num_computed_tokens: int
                                    ) -> tuple[Optional[int], bool]:
         """Return a positive hit only for a complete file-backed prefix."""
-        keys = self._remember_request_keys(request)
-        if not self._enable_positive_hits or not keys:
+        if not self._enable_positive_hits:
             return (0, False)
 
+        # Dedup: the scheduler gating patch may call us from
+        # get_computed_blocks wrapper AND from the normal schedule
+        # path within the same step.  Cache the last result per
+        # request to avoid double ghost-hit tracking.
+        rid = self._request_id(request) or ""
+        cache_key = f"{rid}|{num_computed_tokens}"
+        cached = self._last_hit_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if len(self._last_hit_cache) > 64:
+            self._last_hit_cache.clear()
+
+        keys = self._remember_request_keys(request)
+
+        # Try request-based keys first.  If they find nothing, fall back
+        # to the stored token_ids from ``build_connector_meta`` — these
+        # use ``scheduled_new_reqs`` token_ids which match the worker's
+        # saved storage keys even when vLLM transforms the raw request.
+        available_blocks = 0
+        tried_stored = False
+        if keys:
+            available_blocks = self._count_complete_prefix_blocks(keys)
+        if available_blocks == 0:
+            alt_keys = self._alt_block_keys_from_stored()
+            if alt_keys:
+                available_blocks = self._count_complete_prefix_blocks(alt_keys)
+                tried_stored = True
+
+        if available_blocks == 0:
+            self._last_hit_cache[cache_key] = (0, False)
+            return (0, False)
+
+        available_tokens = available_blocks * self._geometry.block_size
+        new_tokens = max(0, available_tokens - num_computed_tokens)
+        result = (new_tokens, False)
+        self._last_hit_cache[cache_key] = result
+        self._step_ftrl()
+        return result
+
+    def _count_complete_prefix_blocks(self, keys: tuple) -> int:
         available_blocks = 0
         for key in keys:
             sk = key.storage_key()
@@ -133,13 +175,16 @@ class SAVERConnector(KVConnectorBase_V1):
             if is_ghost:
                 self._eviction._eviction_counter += 1
             available_blocks += 1
-        available_tokens = available_blocks * self._geometry.block_size
-        new_tokens = max(0, available_tokens - num_computed_tokens)
+        return available_blocks
 
-        # If we found blocks, drive FTRL update (ghost signals may have accrued)
-        if available_blocks > 0:
-            self._step_ftrl()
-        return (new_tokens, False)
+    def _alt_block_keys_from_stored(self) -> tuple:
+        """Generate BlockKeys from the last stored token_ids (from
+        ``build_connector_meta``). These match the worker's saved keys."""
+        stored = self._payload_store.get_stored_token_ids()
+        if not stored:
+            return ()
+        req = type("_R", (), {"prompt_token_ids": stored})()
+        return block_keys_for_request(req, self._geometry)
 
     def update_state_after_alloc(self, request: Any, blocks: Any,
                                  num_external_tokens: int) -> None:
@@ -156,7 +201,15 @@ class SAVERConnector(KVConnectorBase_V1):
         if num_external_tokens > 0:
             num_blocks = (num_external_tokens + self._geometry.block_size - 1) // self._geometry.block_size
             load_block_ids = list(block_ids[:num_blocks])
-            load_keys = [mapping[bid].storage_key() for bid in load_block_ids if bid in mapping]
+            # Try to use stored token_ids for key generation — they match
+            # the worker's saved storage keys even when the scheduler's
+            # Request token_ids have been transformed by vLLM.
+            alt_keys = self._alt_block_keys_from_stored()
+            if alt_keys and len(alt_keys) >= len(load_block_ids):
+                alt_mapping = block_ids_to_block_keys(load_block_ids, alt_keys)
+                load_keys = [alt_mapping[bid].storage_key() for bid in load_block_ids if bid in alt_mapping]
+            else:
+                load_keys = [mapping[bid].storage_key() for bid in load_block_ids if bid in mapping]
             self._pending_loads[rid] = SAVERRequestMeta(
                 req_id=rid,
                 block_ids=load_block_ids[:len(load_keys)],
@@ -179,8 +232,10 @@ class SAVERConnector(KVConnectorBase_V1):
         # Run coordinator step for migration at a reduced cadence
         if self._step_count % 4 == 0:
             for action in self._coordinator.step():
-                try: self._storage.migrate_block(action.block_id, action.target_tier)
-                except Exception: pass
+                try:
+                    self._storage.migrate_block(action.block_id, action.target_tier)
+                except Exception:
+                    logger.debug("SAVER: migrate_block failed", exc_info=True)
 
         # Drive FTRL learning every step so it gets regular updates even
         # when tier pressure is low (fixes P1-2).
@@ -221,6 +276,9 @@ class SAVERConnector(KVConnectorBase_V1):
             mapping = block_ids_to_block_keys(block_ids, keys)
             storage_keys = [mapping[bid].storage_key() for bid in block_ids if bid in mapping]
             if block_ids and storage_keys:
+                # Persist token_ids so later lookups can regenerate
+                # matching block keys from the same token source.
+                self._payload_store.set_stored_token_ids(list(token_ids))
                 meta.requests.append(SAVERRequestMeta(
                     req_id=req_id,
                     block_ids=list(block_ids[:len(storage_keys)]),
@@ -383,7 +441,9 @@ class SAVERConnector(KVConnectorBase_V1):
             if block_id < 0 or block_id >= kv_layer.shape[0]:
                 return None
             return kv_layer[block_id].detach().cpu().contiguous()
-        except Exception:
+        except (IndexError, RuntimeError) as exc:
+            logger.debug("SAVER: extract_block_tensor failed for block %d: %s",
+                         block_id, exc)
             return None
 
     def _serialize_kv_block(self, layer_name: str, block_tensor: torch.Tensor) -> bytes:
@@ -394,8 +454,8 @@ class SAVERConnector(KVConnectorBase_V1):
             except TypeError:
                 body = block_tensor.view(torch.uint8).numpy().tobytes()
             return header + body
-        except Exception:
-            logger.debug("SAVER: failed to serialize KV block %s", layer_name, exc_info=True)
+        except (ValueError, RuntimeError, TypeError) as exc:
+            logger.debug("SAVER: serialize failed for %s: %s", layer_name, exc)
             return b""
 
     def wait_for_save(self) -> None:
