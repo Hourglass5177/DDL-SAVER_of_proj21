@@ -219,7 +219,9 @@ python src/runtime/proj21_lmcache_bench.py \
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port 18920
 ```
 
-2026-06-25结果：12/12请求成功，warmup/recovery输出exact match，新增224个`.pt`payload文件。该结果证明v2入口可用，但也说明下一步必须替换文件payload热路径。
+2026-06-25入口验证结果：12/12请求成功，warmup/recovery输出exact match，新增224个`.pt`payload文件。
+
+随后接入v2内存payload store后，同命令再次验证：12/12请求成功，warmup/recovery输出exact match，`pt_files_added=0`，`payload_mb_added=0.0`。该结果证明v2单进程路径已绕过文件payload热路径；后续仍需接入LMCache-derived MemoryObj/allocator/GPU connector作为最终批量数据面。
 
 如果真实smoke失败，优先记录以下信息，不要先改算法：
 
