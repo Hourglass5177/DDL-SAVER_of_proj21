@@ -368,13 +368,20 @@ def build_server_cmd(args: argparse.Namespace) -> list[str]:
         if is_saver:
             kv_config["kv_connector_extra_config"]["spec_name"] = "Proj21TieringOffloadingSpec"
         cmd.extend(["--kv-transfer-config", json.dumps(kv_config)])
-    elif getattr(args, 'connector_mode', 'lmcache') == 'saver':
+    elif getattr(args, 'connector_mode', 'lmcache') in ('saver', 'saver-v2'):
         # SAVER native mode: our own three-tier storage system
-        # Uses SAVERConnector (KVConnectorBase_V1) with custom GPU/CPU/SSD tiers
+        # Uses SAVERConnector/SAVERConnectorV2 with custom GPU/CPU/SSD tiers
         cpu_bytes = int(lmcache_cpu_gb * 1024**3)
+        connector_mode = getattr(args, 'connector_mode', 'lmcache')
+        connector_name = "SAVERConnectorV2" if connector_mode == "saver-v2" else "SAVERConnector"
+        connector_module = (
+            "src.integration.vllm.connector_v2"
+            if connector_mode == "saver-v2"
+            else "src.integration.vllm.connector"
+        )
         kv_config = {
-            "kv_connector": "SAVERConnector",
-            "kv_connector_module_path": "src.integration.vllm.connector",
+            "kv_connector": connector_name,
+            "kv_connector_module_path": connector_module,
             "kv_role": "kv_both",
             "kv_connector_extra_config": {
                 "cpu_capacity_bytes": cpu_bytes,
@@ -668,8 +675,8 @@ def parse_args():
                    choices=["apc", "lmcache-cpu", "lmcache-file"],
                    help="Run baseline (no Proj21Connector) for comparison")
     p.add_argument("--connector-mode", default="lmcache",
-                   choices=["lmcache", "offload", "saver"],
-                   help="Connector: lmcache (default), offload (vLLM-native), saver (our own 3-tier storage)")
+                   choices=["lmcache", "offload", "saver", "saver-v2"],
+                   help="Connector: lmcache, offload, saver(v1), saver-v2(native control plane)")
     p.add_argument("--compare-to", default=None,
                    help="Path to baseline JSON result for relative metrics")
     p.add_argument("--wsl", action="store_true",

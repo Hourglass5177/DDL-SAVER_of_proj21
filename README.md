@@ -15,13 +15,13 @@ DDL-SAVER = Data-Driven Layered Scenario-Adaptive Versatile Eviction, Reloading 
 
 当前比赛主线已经从“在LMCache上写策略插件”转向“自有三级存储系统+vLLM Connector集成”。模拟器和LMCache路径仍保留，用作策略试验台和外部基线。
 
-## 当前状态（2026-06-24 深夜）
+## 当前状态（2026-06-25）
 
 当前分支：`gzy`。最新全量回归：
 
 ```bash
 python -m pytest -q
-# 428 passed, 93 warnings
+# 434 passed, 93 warnings
 ```
 
 ### ✅ 已完成
@@ -33,11 +33,15 @@ python -m pytest -q
 - **外部基线**：LMCache CPU + vLLM APC正式对比数据（见`tmp/saver_bench/analysis_report.json`）。
 - **8队竞品审计**：HotMigrate、3384、Dogeheads/KVHC等全面分析（`docs/audit/`）。
 - **P0/P1/P2代码修复**：异步保存、metadata缓存、块生命周期、GPU自动检测、裸except精确化等。
+- **SAVER-native v2控制面骨架**：新增`src/saver/runtime/`，包含catalog、movement scheduler、admission policy、online policy engine；新增`SAVERConnectorV2`入口和`--connector-mode saver-v2`。
+- **异步保存计数修复**：保存成功回调用于更新runtime和FTRL计数，避免临时list计数器无法回写。
 - LMCache兼容路径保留作策略试验台和外部基线。
 
 ### ⚠️ 待完成
 
 - Async保存优化后的benchmark重跑验证。
+- v2数据面替换：用LMCache-derived MemoryObj/GPU connector/CPU backend批量路径替代逐block/layer `.pt` 热路径。
+- `--connector-mode saver-v2`真实Qwen重复prefix smoke和性能重测。
 - SSD层端到端loading（connector当前仅用CPU层）。
 - 消融实验（gate off, FTRL off, SSD off）。
 - 比赛PPT、演示视频、系统开销报告。
@@ -47,6 +51,8 @@ python -m pytest -q
 | 路径 | 作用 |
 |------|------|
 | `src/saver/` | 自有三级存储系统，核心重构主线 |
+| `src/saver/runtime/` | SAVER-native v2控制面 |
+| `src/saver/dataplane/` | LMCache-derived数据面适配边界 |
 | `src/integration/vllm/` | vLLM `KVConnectorBase_V1`适配层 |
 | `src/policy/` | LMCache策略兼容层，保留作为基线和策略复用 |
 | `src/runtime/` | smoke、benchmark、serve包装、SSD闸门 |
@@ -155,20 +161,31 @@ python src/runtime/proj21_lmcache_bench.py \
   --gpu 0.55
 ```
 
-注意：上面命令是入口，不代表当前已经完成真实性能验证。真实下一步是先做短prompt重复prefix smoke，再跑正式benchmark。
+SAVER-native v2入口是：
+
+```bash
+python src/runtime/proj21_lmcache_bench.py \
+  --workload long-doc-qa \
+  --policy proj21-lru \
+  --connector-mode saver-v2 \
+  --model Qwen/Qwen3-1.7B \
+  --gpu 0.55
+```
+
+注意：`saver`是v1真实系统基线，`saver-v2`目前是控制面和入口落地，仍复用v1文件payload路径，尚未完成高性能数据面替换。
 
 ## 下一步
 
-1. 真实Qwen/vLLM重复prefix smoke：用SAVERConnector跑两轮相同prefix请求，确认`get_num_new_matched_tokens()`、`build_connector_meta()`、`save_kv_layer()`、`start_load_kv()`在完整引擎路径中一致。
-2. 若smoke失败，优先打印/记录真实`scheduled_new_reqs`、layer name、KV cache tensor shape、block id，修正metadata适配，不要猜。
-3. smoke通过后跑小矩阵benchmark，对比`connector-mode=lmcache`和`connector-mode=saver`。
-4. 加入LMCache原生LRU和vLLM APC外部基线。
+1. 用`--connector-mode saver-v2`跑真实Qwen/vLLM重复prefix smoke，确认v2入口行为与v1一致。
+2. 替换v2热路径数据面：优先复用/魔改LMCache MemoryObj、GPU connector和CPU backend，减少小文件I/O。
+3. smoke通过后跑小矩阵benchmark，对比`lmcache`、`saver`、`saver-v2`。
+4. 接入SSD真实stage/demote/load路径。
 5. 做系统开销记录：迁移字节数、CPU RSS、GPU显存、SSD读写延迟、策略计算开销。
 
 ## 硬边界
 
 - 不修改vLLM源码，优先通过`KVConnectorBase_V1`接口集成。
-- 不能宣称“真实Qwen端到端收益已验证”；目前只完成单元测试机制闭环。
+- 只能宣称v1已完成真实Qwen端到端闭环和48配置benchmark；v2尚未完成性能重测。
 - 不能把LMCache策略benchmark收益当成自有三级存储收益。
 - 不能把vLLM APC的`cached_tokens`当成SAVER命中率。
 - `docs/handoff/`、`CLAUDE.md`、`AGENTS.md`等本地交接/agent文件默认被`.gitignore`忽略，不应直接用于比赛远程提交。

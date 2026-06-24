@@ -7,6 +7,7 @@ Observes GPU block lifecycle, manages CPU/SSD storage, content-hash prefix track
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import threading
 from typing import Any, Optional
 
 import torch
@@ -23,6 +24,7 @@ from src.saver.storage.base import Tier
 from src.saver.storage.tiered_manager import TieredStorageManager
 from src.saver.engine.eviction import SAVEREvictionEngine
 from src.saver.engine.coordinator import SAVERCoordinator
+from src.saver.runtime import SAVERRuntime
 from src.integration.vllm.block_planner import (
     BlockGeometry,
     BlockKey,
@@ -112,6 +114,8 @@ class SAVERConnector(KVConnectorBase_V1):
         self._last_hit_cache: dict[str, tuple[int, bool]] = {}
         self._async_saver = AsyncSaver(max_workers=2)
         self._last_stored_token_ids: list[int] | None = None
+        self._runtime = SAVERRuntime(block_size=self._geometry.block_size)
+        self._async_success_lock = threading.Lock()
 
     # ── Scheduler-side ────────────────────────────────────────────
 
@@ -316,6 +320,7 @@ class SAVERConnector(KVConnectorBase_V1):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         self._kv_caches = dict(kv_caches)
         self._payload_store.set_known_layers(list(self._kv_caches))
+        self._runtime.set_known_layers(list(self._kv_caches))
 
     def start_load_kv(self, forward_context: Any, **kwargs) -> None:
         loaded = 0
@@ -408,7 +413,23 @@ class SAVERConnector(KVConnectorBase_V1):
                 self._eviction.ghosts,
                 self._eviction.ftrl.get_group(block_id * self._geometry.block_size),
                 block_id * self._geometry.block_size,
-                [self._eviction._eviction_counter],  # mutable counter ref
+                self._record_async_persist_success,
+            )
+
+    def _record_async_persist_success(
+        self,
+        storage_key_base: str,
+        layer_name: str,
+        token_start: int,
+    ) -> None:
+        with self._async_success_lock:
+            self._eviction._eviction_counter += 1
+            block_id = token_start // max(1, self._geometry.block_size)
+            self._runtime.record_layer_saved(
+                storage_key_base,
+                layer_name,
+                block_id=block_id,
+                tier=Tier.CPU,
             )
 
     def _metadata_store_entries(self, layer_name: str) -> list[tuple[int, str]]:

@@ -1,0 +1,107 @@
+from src.saver.runtime import (
+    AdmissionSignals,
+    MovementJob,
+    MovementScheduler,
+    PolicySignals,
+    SAVERAdmissionPolicy,
+    SAVERCatalog,
+    SAVERObjectState,
+    SAVERPolicyEngine,
+    SAVERRuntime,
+)
+from src.saver.storage import Tier
+
+
+def test_catalog_counts_only_complete_ready_prefix():
+    catalog = SAVERCatalog()
+    catalog.set_known_layers(["layer.0", "layer.1"])
+
+    catalog.mark_layer_ready("k0", "layer.0", tier=Tier.CPU)
+    catalog.mark_layer_ready("k0", "layer.1", tier=Tier.CPU)
+    catalog.mark_layer_ready("k1", "layer.0", tier=Tier.CPU)
+    catalog.mark_layer_ready("k2", "layer.0", tier=Tier.CPU)
+    catalog.mark_layer_ready("k2", "layer.1", tier=Tier.CPU)
+
+    assert catalog.count_complete_prefix(["k0", "k1", "k2"]) == 1
+    assert catalog.get("k0").state == SAVERObjectState.CPU_READY
+    assert catalog.get("k1").state == SAVERObjectState.STORING_TO_CPU
+
+
+def test_catalog_generation_rejects_stale_transition():
+    catalog = SAVERCatalog()
+    catalog.set_known_layers(["layer.0"])
+    catalog.mark_layer_ready("k0", "layer.0", tier=Tier.CPU)
+
+    old_generation = catalog.begin_transition("k0", SAVERObjectState.DEMOTING_TO_SSD)
+    new_generation = catalog.begin_transition("k0", SAVERObjectState.STAGING_TO_CPU)
+
+    assert not catalog.finish_transition("k0", old_generation, Tier.SSD)
+    assert catalog.finish_transition("k0", new_generation, Tier.CPU)
+    assert catalog.get("k0").state == SAVERObjectState.CPU_READY
+
+
+def test_movement_scheduler_priority_and_expiry():
+    scheduler = MovementScheduler(max_pending=3)
+    low = MovementJob("low", Tier.CPU, Tier.SSD, generation=1, priority=1.0)
+    high = MovementJob("high", Tier.SSD, Tier.CPU, generation=1, priority=5.0)
+    expired = MovementJob(
+        "expired",
+        Tier.CPU,
+        Tier.SSD,
+        generation=1,
+        priority=10.0,
+        deadline_ns=1,
+    )
+
+    assert scheduler.submit(low) == 1
+    assert scheduler.submit(high) == 2
+    assert scheduler.submit(expired) == 3
+
+    first = scheduler.pop_ready(now_ns=10)
+    assert first is not None
+    assert first.key == "high"
+    assert scheduler.complete(first.job_id) is first
+    assert scheduler.stats()["completed"] == 1
+    assert scheduler.stats()["expired"] == 1
+
+
+def test_admission_prefers_apc_when_it_already_covers_saved_tokens():
+    policy = SAVERAdmissionPolicy()
+    decision = policy.decide_load(AdmissionSignals(saved_tokens=128, apc_tokens=128))
+
+    assert not decision.admit
+    assert decision.reason == "apc_already_better"
+
+
+def test_policy_feedback_changes_online_weights():
+    engine = SAVERPolicyEngine()
+    before = engine.weights()["drop"]
+
+    engine.record_feedback("k0", ghost_hit=True)
+
+    assert engine.weights()["drop"] < before
+    assert engine.predict_reuse(PolicySignals(key="k0", ghost_hit=True)) > 0.0
+
+
+def test_runtime_lookup_and_transition_lifecycle():
+    runtime = SAVERRuntime(block_size=16)
+    runtime.set_known_layers(["layer.0"])
+    runtime.record_layer_saved("k0", "layer.0", block_id=0, tier=Tier.CPU)
+
+    lookup = runtime.plan_load(["k0"], apc_tokens=0, recompute_cost_us=2000, load_cost_us=100)
+    assert lookup.complete_blocks == 1
+    assert lookup.complete_tokens == 16
+    assert runtime.catalog.get("k0").pin_count == 1
+
+    job_id = runtime.enqueue_transition(
+        "k0",
+        source_tier=Tier.CPU,
+        target_tier=Tier.SSD,
+        state=SAVERObjectState.DEMOTING_TO_SSD,
+        priority=1.0,
+    )
+    assert job_id is not None
+    job = runtime.movement.pop_ready()
+    assert job is not None
+    assert runtime.complete_transition(job.job_id)
+    assert runtime.catalog.get("k0").state == SAVERObjectState.SSD_READY

@@ -1,0 +1,36 @@
+# AI使用记录：SAVER-native v2控制面
+
+日期：2026-06-25
+
+## 使用场景
+
+使用Codex辅助完成SAVER-native v2第一阶段工程重构：
+
+- 根据现有项目文档、比赛要求、LMCache/HotMigrate调研结论制定改造计划；
+- 新增SAVER v2控制面模块；
+- 修复异步保存计数器回写缺陷；
+- 增加v2 connector入口和benchmark选项；
+- 编写并运行回归测试；
+- 更新交接、README、进度文档。
+
+## 人工决策
+
+- 坚持自有三级存储系统主线，不把项目退化成LMCache插件。
+- v2第一阶段先实现稳定控制面和入口，暂不一次性替换全部数据面。
+- LMCache相关复用必须放入显式`lmcache_derived`边界，后续按Apache-2.0要求披露来源。
+- 保留v1作为已验证真实系统基线，v2作为可并行benchmark的新入口。
+
+## 产出
+
+- `src/saver/runtime/`
+- `src/saver/dataplane/lmcache_derived/`
+- `src/integration/vllm/connector_v2.py`
+- `tests/test_saver/test_runtime_control_plane.py`
+- `docs/progress/028-saver-native-v2-control-plane.md`
+
+## 验证
+
+```text
+python -m pytest tests/test_saver -q -> 18 passed
+python -m pytest -q -> 434 passed
+```

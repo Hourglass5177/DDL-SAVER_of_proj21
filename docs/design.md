@@ -1,6 +1,6 @@
 # 设计方案
 
-> 2026-06-24状态说明：本文早期章节仍记录LMCache策略插件路线，保留作历史设计和兼容路径参考。当前比赛主线已经升级为`src/saver/`自有GPU/CPU/SSD三级存储系统和`src/integration/vllm/SAVERConnector`。最新实现边界以`docs/handoff/current.md`和`docs/handoff/model-handoff.md`为准。
+> 2026-06-25状态说明：本文早期章节仍记录LMCache策略插件路线，保留作历史设计和兼容路径参考。当前比赛主线已经升级为`src/saver/`自有GPU/CPU/SSD三级存储系统和`src/integration/vllm/SAVERConnector`。SAVER-native v2控制面已新增`src/saver/runtime/`，最新实现边界以`docs/handoff/current.md`和`docs/progress/028-saver-native-v2-control-plane.md`为准。
 
 ## 1. 项目目标
 
@@ -25,11 +25,32 @@ src/saver/
       |-- storage：GPU/CPU/SSD tiers + BlockLedger状态机 + reserved容量账本
       |-- engine：协调器 + 驱逐引擎
       |-- scoring：特征提取 + 幽灵追踪 + FTRL在线学习
+      |-- runtime：v2 catalog + movement scheduler + admission + online policy engine
+      |-- dataplane：后续LMCache-derived数据面适配边界
       |
 GPU显存、CPU内存、SSD外存
 ```
 
-当前已通过单元测试验证机制闭环，但尚未完成真实Qwen/vLLM端到端收益验证。
+SAVERConnector v1已通过真实Qwen/vLLM端到端闭环和48配置benchmark。SAVER-native v2当前完成控制面骨架和`SAVERConnectorV2`入口，仍复用v1文件payload路径，尚未完成高性能数据面替换和v2性能重测。
+
+### 2.1 SAVER-native v2控制面
+
+v2把系统级状态从connector中抽出：
+
+| 模块 | 说明 |
+|------|------|
+| `runtime/catalog.py` | 内容寻址KV对象目录，记录layer完整性、tier、state、generation、pin_count |
+| `runtime/movement.py` | GPU/CPU/SSD迁移任务队列，记录优先级、deadline、完成/失败 |
+| `runtime/admission.py` | store/load/demote准入门控，处理APC覆盖、SSD预算、CPU压力 |
+| `runtime/policy_engine.py` | 在线策略接口，统一store/load/evict决策 |
+| `runtime/runtime.py` | 给connector使用的组合facade |
+
+设计原则：
+
+- v1保留为真实系统基线；
+- v2入口为`SAVERConnectorV2`和`--connector-mode saver-v2`；
+- LMCache成熟数据面后续只在`src/saver/dataplane/lmcache_derived/`边界内复用/魔改；
+- 不把SAVER实现成LMCache黑盒插件。
 
 历史兼容架构：
 
