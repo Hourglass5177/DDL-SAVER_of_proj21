@@ -1,0 +1,102 @@
+"""Scheduler monkey-patch for SAVER request gating.
+
+vLLM V1 calls the KV connector *after* APC (Automatic Prefix Caching).
+When both APC and the connector have the same prefix blocks, APC wins
+and the connector returns 0 new tokens, eliminating any TTFT benefit.
+
+This module swaps the evaluation order by patching
+``KVCacheManager.get_computed_blocks`` so that when the connector
+reports externally-available tokens for a request, APC is suppressed
+for those tokens.
+
+The patch is auto-installed when the module is imported — it patches
+``Scheduler.__init__`` to register every new scheduler instance.
+"""
+
+from __future__ import annotations
+
+import functools
+import threading
+from typing import Any
+
+# Per-scheduler connector reference.  Each scheduler-id maps to the
+# SAVERConnector scheduler-side instance that serves it.
+_registry: dict[int, Any] = {}
+_lock = threading.Lock()
+_initialised = False
+
+
+def _install_class_patch() -> None:
+    """Patch ``Scheduler.__init__`` so every scheduler registers itself."""
+    global _initialised
+    if _initialised:
+        return
+
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    _orig_init = Scheduler.__init__
+
+    @functools.wraps(_orig_init)
+    def _patched_init(self, *args: Any, **kwargs: Any) -> None:
+        _orig_init(self, *args, **kwargs)
+        # After initialisation the scheduler has ``self.kv_cache_manager``
+        # and (optionally) ``self.connector``.  Install gating if this
+        # scheduler was created with a SAVERConnector.
+        _try_install_on_scheduler(self)
+
+    Scheduler.__init__ = _patched_init  # type: ignore[assignment]
+    _initialised = True
+
+
+def _try_install_on_scheduler(scheduler: Any) -> bool:
+    """Install connector-first gating on *scheduler* if eligible."""
+    conn = getattr(scheduler, "connector", None)
+    if conn is None:
+        return False
+    # Only gating for SAVERConnector instances.
+    try:
+        from src.integration.vllm.connector import SAVERConnector
+    except Exception:
+        return False
+    if not isinstance(conn, SAVERConnector):
+        return False
+    return _enable_gating(scheduler, conn)
+
+
+def _enable_gating(scheduler: Any, connector: Any) -> bool:
+    """Patch ``get_computed_blocks`` on the scheduler's KV cache manager."""
+    scheduler_id = id(scheduler)
+    with _lock:
+        if scheduler_id in _registry:
+            return False
+        _registry[scheduler_id] = connector
+
+    mgr = scheduler.kv_cache_manager
+    original = mgr.get_computed_blocks  # type: ignore[attr-defined]
+
+    @functools.wraps(original)
+    def _patched_get_computed_blocks(
+        request: Any,
+    ) -> tuple[Any, int]:
+        conn = _registry.get(id(scheduler))
+        if conn is not None and request.num_computed_tokens == 0:
+            ext_tokens, _ = conn.get_num_new_matched_tokens(request, 0)
+            if ext_tokens and ext_tokens > 0:
+                # SAVER has external blocks — suppress APC so these
+                # tokens are treated as externally-loaded (reducing
+                # local prefill computation).
+                return (mgr.empty_kv_cache_blocks, 0)
+        return original(request)
+
+    mgr.get_computed_blocks = _patched_get_computed_blocks  # type: ignore[attr-defined]
+    mgr._saver_original_get_computed_blocks = original  # type: ignore[attr-defined]
+    return True
+
+
+# Auto-install the class-level patch on import.
+try:
+    _install_class_patch()
+except Exception:
+    # vLLM not available (e.g. in test/stub environments).  The patch
+    # is a no-op when the scheduler class cannot be imported.
+    pass
