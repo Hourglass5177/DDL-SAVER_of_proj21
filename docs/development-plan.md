@@ -860,9 +860,21 @@ LMCache有三层可介入的决策点：
 - Benchmark：180组数据（Batch1 72组+Batch2 108组），8项比赛指标
 - 比赛准备度：约57/100（审计评估），需提升至75+
 
+### 2026-06-24进展：三级存储系统重构
+
+**重大方向性调整**：经8支同题队伍调研发现，所有成功队伍都在构建自有三级存储系统（GPU/CPU/SSD），而非在LMCache上写策略插件。这是系统能力大赛，不是算法大赛。
+
+**新增模块**（`src/saver/` + `src/integration/`）：
+- 三级存储层：GPU/CPU/SSD tiers + 迁移账本
+- SAVER评分引擎：8维特征+幽灵追踪+FTRL
+- vLLM集成：SAVERConnector（KVConnectorBase_V1）
+- 21个新文件，~1320行，416测试通过
+
+**当前瓶颈**：GPU↔CPU数据流（`save_kv_layer`→`start_load_kv`），vLLM跨进程metadata序列化问题。
+
 ### 最紧急待办
 
-1. 跑外部基线（LMCache原生LRU vs proj21）— 代码已就绪
-2. 实验室16GB正式测试
+1. **突破GPU↔CPU数据流**：解决metadata跨进程序列化，实现真正的KV保存/加载
+2. 跑外部基线 + SAVER全链路对比
 3. 系统开销分析文档
 4. 最终比赛材料（PPT+视频）

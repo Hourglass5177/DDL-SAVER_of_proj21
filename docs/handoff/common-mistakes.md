@@ -254,3 +254,17 @@ lmcache.max_local_cpu_size=2.0 → 2GB CPU cache。
 
 ### 10.3 `nvidia-smi`路径不同
 WSL2中使用`/usr/lib/wsl/lib/nvidia-smi`，原生Ubuntu中使用`/usr/bin/nvidia-smi`。
+
+## 11. 2026-06-24发现的新易错点
+
+### 11.1 三级存储系统≠策略插件
+症状：SAVER算法在LMCache上验证了180组benchmark，但优势微小（TTFT提升~3%）。根因：LMCache CPU后端缓存未满，驱逐策略不触发。更深层根因：我们的SAVER是LMCache的策略插件，不是独立的存储系统。比赛是系统能力大赛，要求"构建系统"，不是"写算法"。
+
+### 11.2 `save_kv_layer`跨进程metadata序列化
+症状：自定义KVConnectorMetadata dataclass导致vLLM worker崩溃。根因：vLLM V1的调度器和worker是独立进程，metadata通过pickle/序列化传递。自定义dataclass带有PyTorch tensor字段（slot_mapping）无法正确序列化。修复：HotMigrate通过vendored vLLM fork + 9个源码patch解决。零修改vLLM源码的替代方案尚未找到。
+
+### 11.3 `cache_hit_rate`是vLLM APC指标，不是我们的
+症状：所有策略cache_hit_rate完全相同（82.39%）。根因：vLLM API返回的`cached_tokens`衡量GPU内部前缀缓存（APC），与我们的CPU驱逐策略无关。修复：重命名为`prefix_sharing_ratio`，新增`eviction_quality`和`reload_penalty_ms`衡量真实驱逐质量。
+
+### 11.4 内容哈希+get_num_new_matched_tokens返回匹配数导致崩溃
+症状：`get_num_new_matched_tokens`返回正数（声称有外部缓存命中），但`start_load_kv`未加载实际KV数据→vLLM尝试使用不存在的块→HTTP 500。修复：只有真正保存了KV数据后才能返回非零匹配数。
