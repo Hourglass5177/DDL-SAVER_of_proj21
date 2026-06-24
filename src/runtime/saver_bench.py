@@ -67,11 +67,6 @@ _MODEL_BYTES_PER_TOKEN: dict[str, dict[str, Any]] = {
     },
 }
 
-# Number of "warmup" filler requests needed to fill GPU KV cache.
-# Lower gpu_util → fewer available blocks → fewer fillers needed.
-_FILLER_COUNT_BY_UTIL = {0.15: 2, 0.20: 3, 0.25: 4, 0.35: 5, 0.45: 6}
-
-
 def _model_params(model_id: str) -> dict:
     for key, params in _MODEL_BYTES_PER_TOKEN.items():
         if key in model_id or model_id in key:
@@ -80,11 +75,22 @@ def _model_params(model_id: str) -> dict:
     return _MODEL_BYTES_PER_TOKEN["Qwen/Qwen3-0.6B"]
 
 
-def _fillers_for_util(gpu_util: float) -> int:
-    for util, count in sorted(_FILLER_COUNT_BY_UTIL.items()):
-        if gpu_util <= util:
-            return count
-    return 10
+def _fillers_for_config(gpu_util: float, context_len: int, model_id: str) -> int:
+    """Compute filler count to fill GPU KV cache leaving 2-block margin.
+
+    Depends on gpu_util, context_len, and model bytes_per_token.
+    """
+    mp = _model_params(model_id)
+    gpu_mib = 8188
+    gpu_cache_bytes = gpu_util * gpu_mib * 1024 * 1024
+    model_bytes = mp["model_mib"] * 1024 * 1024
+    kv_cache_bytes = max(0, gpu_cache_bytes - model_bytes)
+    available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
+    filler_blocks = max(1, context_len // 16)
+    n = max(1, (available_blocks - 2) // filler_blocks)
+    # Double-check: total filler blocks must not overflow
+    n = min(n, (available_blocks - 2) // filler_blocks)
+    return max(1, min(n, 20))
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -126,6 +132,7 @@ def _build_server_cmd(
     cmd.extend(["--max-num-seqs", str(max_num_seqs)])
 
     if connector_mode == "saver":
+        # SSD enabled by default — this is the full 3-tier system
         cpu_bytes = int(lmcache_cpu_gb * 1024 ** 3)
         kv_config = {
             "kv_connector": "SAVERConnector",
@@ -134,7 +141,7 @@ def _build_server_cmd(
             "kv_connector_extra_config": {
                 "cpu_capacity_bytes": cpu_bytes,
                 "ssd_capacity_bytes": int(cpu_bytes * 2),
-                "enable_ssd": lmcache_cpu_gb >= 0.3,
+                "enable_ssd": True,
             },
         }
     elif connector_mode == "lmcache-cpu":
@@ -389,24 +396,18 @@ async def _run_workload_phases(
 async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     """Run a single benchmark configuration."""
     # Build workload
-    fillers = _fillers_for_util(args.gpu_memory_utilization)
-    is_short = args.output_len <= 16
-    if is_short:
-        workload = build_prefix_reuse_workload(
-            filler_tokens=args.context_len,
-            num_fillers=fillers,
-            seed=args.seed,
-        )
-    else:
-        workload = build_prefix_reuse_workload(
-            filler_tokens=args.context_len,
-            num_fillers=fillers,
-            seed=args.seed,
-        )
+    fillers = _fillers_for_config(
+        args.gpu_memory_utilization, args.context_len, args.model
+    )
+    workload = build_prefix_reuse_workload(
+        filler_tokens=args.context_len,
+        num_fillers=fillers,
+        seed=args.seed,
+    )
 
     # Compute max GPU tokens for context extension metric
     mp = _model_params(args.model)
-    gpu_mib = 8188 if "WSL" in os.uname().release else 16384
+    gpu_mib = 8188
     gpu_cache_bytes = args.gpu_memory_utilization * gpu_mib * 1024 * 1024
     model_bytes = mp["model_mib"] * 1024 * 1024
     kv_cache_bytes = max(0, gpu_cache_bytes - model_bytes)
@@ -469,9 +470,10 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
 # Matrix runner
 # ═══════════════════════════════════════════════════════════════════
 
-_MATRIX_MODELS = ["Qwen/Qwen3-0.6B"]
+_MATRIX_MODELS = ["Qwen/Qwen3-1.7B"]
 _MATRIX_CONTEXT_LENS = [1024, 2048, 4096]
-_MATRIX_GPU_UTILS = [0.15, 0.25, 0.40]
+# 1.7B on 8GB: 0.55=min viable, 0.75=near max
+_MATRIX_GPU_UTILS = [0.55, 0.65, 0.75]
 _MATRIX_OUTPUT_LENS = [16, 128]   # short-answer + long-answer
 _MATRIX_MODES = ["saver", "lmcache-cpu", "apc"]
 
@@ -547,19 +549,19 @@ async def _run_matrix(args: argparse.Namespace) -> None:
 
 def _parse_args():
     p = argparse.ArgumentParser(description="SAVERConnector dedicated benchmark")
-    p.add_argument("--model", default="Qwen/Qwen3-0.6B")
+    p.add_argument("--model", default="Qwen/Qwen3-1.7B")
     p.add_argument("--context-len", type=int, default=2048,
                    help="Filler context length per request (tokens)")
-    p.add_argument("--gpu-memory-utilization", "--gpu", type=float, default=0.25,
+    p.add_argument("--gpu-memory-utilization", "--gpu", type=float, default=0.65,
                    help="GPU memory fraction (lower = more eviction pressure)")
     p.add_argument("--output-len", type=int, default=16,
                    help="Output tokens (16=short-answer amplification)")
     p.add_argument("--connector-mode", default="saver",
                    choices=["saver", "lmcache-cpu", "apc"])
     p.add_argument("--max-num-seqs", type=int, default=4)
-    p.add_argument("--max-model-len", type=int, default=3072)
-    p.add_argument("--lmcache-cpu-gb", type=float, default=0.5,
-                   help="LMCache/SAVER CPU pool size in GB")
+    p.add_argument("--max-model-len", type=int, default=4608)
+    p.add_argument("--lmcache-cpu-gb", type=float, default=2.0,
+                   help="LMCache/SAVER CPU pool size in GB (1.7B needs more)")
     p.add_argument("--port", type=int, default=18910)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--enable-prefix-caching", action="store_true",
@@ -585,9 +587,9 @@ def main():
             pass
 
     if args.smoke:
-        # Override with minimal config for quick testing
+        # Override with minimal config for quick testing (1.7B on 8GB)
         args.context_len = 1024
-        args.gpu_memory_utilization = 0.35
+        args.gpu_memory_utilization = 0.65
         args.output_len = 16
         args.connector_mode = "saver"
         args.max_model_len = 1536
