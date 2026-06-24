@@ -148,3 +148,30 @@ class FilePayloadStore:
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(tmp, path)
+
+    # ── Token-ID side channel ─────────────────────────────────────
+    # vLLM V1 may alter ``prompt_token_ids`` between the
+    # ``Request`` object (seen by ``get_num_new_matched_tokens``) and
+    # ``scheduled_new_reqs`` (seen by ``build_connector_meta``).
+    # The registry below lets scheduler-side lookups regenerate
+    # storage keys from the token_ids that the worker actually saved.
+
+    def set_stored_token_ids(self, token_ids: list[int]) -> None:
+        """Persist the token_ids that were used to generate storage keys
+        for the most recent store plan."""
+        self._atomic_write_json(
+            self.root / "stored_token_ids.json",
+            {"token_ids": [int(t) for t in token_ids]},
+        )
+
+    def get_stored_token_ids(self) -> list[int] | None:
+        """Return the last persisted token_ids, or None."""
+        path = self.root / "stored_token_ids.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            ids = data.get("token_ids")
+            if isinstance(ids, list):
+                return [int(t) for t in ids]
+        except (OSError, json.JSONDecodeError):
+            pass
+        return None

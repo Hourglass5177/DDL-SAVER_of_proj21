@@ -53,9 +53,11 @@ def _try_install_on_scheduler(scheduler: Any) -> bool:
     conn = getattr(scheduler, "connector", None)
     if conn is None:
         return False
-    # Only gating for SAVERConnector instances.
+    # Lazy import (connector.py also imports this module; the
+    # SAVERConnector class is guaranteed to be available because
+    # the scheduler is only created after connectors are loaded).
     try:
-        from src.integration.vllm.connector import SAVERConnector
+        from src.integration.vllm.connector import SAVERConnector  # noqa: F811
     except Exception:
         return False
     if not isinstance(conn, SAVERConnector):
