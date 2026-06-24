@@ -144,19 +144,19 @@ class SAVERConnector(KVConnectorBase_V1):
 
         keys = self._remember_request_keys(request)
 
-        # Try request-based keys first.  If they find nothing, fall back
-        # to the stored token_ids from ``build_connector_meta`` — these
-        # use ``scheduled_new_reqs`` token_ids which match the worker's
-        # saved storage keys even when vLLM transforms the raw request.
+        # Try request-based keys via the v2 catalog first,
+        # falling back to store-based check (catalog is authoritative
+        # per-instance but not yet shared across scheduler/worker).
         available_blocks = 0
-        tried_stored = False
+        lookup_keys: list[str] = []
         if keys:
-            available_blocks = self._count_complete_prefix_blocks(keys)
+            lookup_keys = [k.storage_key() for k in keys]
+            available_blocks = self._lookup_prefix_via_catalog(lookup_keys)
         if available_blocks == 0:
             alt_keys = self._alt_block_keys_from_stored()
             if alt_keys:
-                available_blocks = self._count_complete_prefix_blocks(alt_keys)
-                tried_stored = True
+                lookup_keys = [k.storage_key() for k in alt_keys]
+                available_blocks = self._lookup_prefix_via_catalog(lookup_keys)
 
         if available_blocks == 0:
             self._last_hit_cache[cache_key] = (0, False)
@@ -179,8 +179,33 @@ class SAVERConnector(KVConnectorBase_V1):
 
         result = (new_tokens, False)
         self._last_hit_cache[cache_key] = result
+        # V2 policy feedback: found blocks → signal reuse to online learner
+        if available_blocks > 0 and lookup_keys:
+            for sk in lookup_keys[:available_blocks]:
+                try:
+                    self._runtime.policy.record_feedback(sk, reused=True)
+                except Exception:
+                    pass
         self._step_ftrl()
         return result
+
+    def _lookup_prefix_via_catalog(self, storage_keys: list[str]) -> int:
+        """Catalog-first prefix lookup with store fallback.
+
+        The catalog is per-instance (scheduler and worker have separate
+        copies in vLLM V1).  When the catalog has no records for these
+        keys, fall back to the payload store's ``has_complete_block``.
+        """
+        result = self._runtime.lookup_prefix(storage_keys)
+        if result.complete_blocks > 0:
+            return result.complete_blocks
+        # Catalog had nothing — fall back to the store
+        available = 0
+        for sk in storage_keys:
+            if not self._payload_store.has_complete_block(sk):
+                break
+            available += 1
+        return available
 
     def _count_complete_prefix_blocks(self, keys: tuple) -> int:
         available_blocks = 0
@@ -222,15 +247,25 @@ class SAVERConnector(KVConnectorBase_V1):
         if num_external_tokens > 0:
             num_blocks = (num_external_tokens + self._geometry.block_size - 1) // self._geometry.block_size
             load_block_ids = list(block_ids[:num_blocks])
-            # Try to use stored token_ids for key generation — they match
-            # the worker's saved storage keys even when the scheduler's
-            # Request token_ids have been transformed by vLLM.
-            alt_keys = self._alt_block_keys_from_stored()
-            if alt_keys and len(alt_keys) >= len(load_block_ids):
-                alt_mapping = block_ids_to_block_keys(load_block_ids, alt_keys)
-                load_keys = [alt_mapping[bid].storage_key() for bid in load_block_ids if bid in alt_mapping]
+            # V2: run load admission through the runtime policy engine.
+            # Returns pinned keys if admitted, empty lookup if rejected.
+            key_strs = [k.storage_key() for k in keys]
+            plan = self._runtime.plan_load(
+                key_strs,
+                apc_tokens=0,
+                recompute_cost_us=float(num_external_tokens * 130),
+                load_cost_us=float(num_external_tokens * 40),
+            )
+            if plan.complete_blocks > 0 and plan.keys:
+                load_keys = list(plan.keys[:num_blocks])
             else:
-                load_keys = [mapping[bid].storage_key() for bid in load_block_ids if bid in mapping]
+                # Fallback: use stored token_ids for key generation.
+                alt_keys = self._alt_block_keys_from_stored()
+                if alt_keys and len(alt_keys) >= len(load_block_ids):
+                    alt_mapping = block_ids_to_block_keys(load_block_ids, alt_keys)
+                    load_keys = [alt_mapping[bid].storage_key() for bid in load_block_ids if bid in alt_mapping]
+                else:
+                    load_keys = [mapping[bid].storage_key() for bid in load_block_ids if bid in mapping]
             self._pending_loads[rid] = SAVERRequestMeta(
                 req_id=rid,
                 block_ids=load_block_ids[:len(load_keys)],
@@ -246,12 +281,15 @@ class SAVERConnector(KVConnectorBase_V1):
                          ) -> tuple[bool, Any]:
         rid = getattr(request, 'request_id', None)
         if rid is not None:
-            # Free blocks using their actual storage keys (not synthetic IDs)
+            # V2: unpin and evict from catalog; v1 coordinator tracks tier storage
             mapping = self._request_block_id_to_key.get(str(rid), {})
             for bid in (block_ids or []):
                 key = mapping.get(bid)
                 if key is not None:
-                    self._coordinator.on_block_freed(key.storage_key())
+                    sk = key.storage_key()
+                    self._runtime.catalog.unpin(sk)
+                    self._runtime.catalog.mark_evicted(sk)
+                    self._coordinator.on_block_freed(sk)
         self._step_count += 1
 
         # Run coordinator step for migration at a reduced cadence
