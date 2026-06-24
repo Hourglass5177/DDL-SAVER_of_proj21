@@ -17,13 +17,27 @@ from __future__ import annotations
 
 import functools
 import threading
+import weakref
 from typing import Any
 
-# Per-scheduler connector reference.  Each scheduler-id maps to the
-# SAVERConnector scheduler-side instance that serves it.
-_registry: dict[int, Any] = {}
+# Per-scheduler connector reference.  Uses weak references so that dead
+# schedulers are automatically cleaned up and id() reuse cannot silently
+# disable gating for later scheduler instances.
+_registry: dict[int, weakref.ref] = {}
 _lock = threading.Lock()
 _initialised = False
+
+
+def _get_connector(scheduler_id: int) -> Any | None:
+    """Thread-safe weak reference dereference with dead-entry cleanup."""
+    with _lock:
+        ref = _registry.get(scheduler_id)
+        if ref is None:
+            return None
+        conn = ref()
+        if conn is None:
+            del _registry[scheduler_id]
+        return conn
 
 
 def _install_class_patch() -> None:
@@ -71,7 +85,7 @@ def _enable_gating(scheduler: Any, connector: Any) -> bool:
     with _lock:
         if scheduler_id in _registry:
             return False
-        _registry[scheduler_id] = connector
+        _registry[scheduler_id] = weakref.ref(connector)
 
     mgr = scheduler.kv_cache_manager
     original = mgr.get_computed_blocks  # type: ignore[attr-defined]
@@ -80,18 +94,20 @@ def _enable_gating(scheduler: Any, connector: Any) -> bool:
     def _patched_get_computed_blocks(
         request: Any,
     ) -> tuple[Any, int]:
-        conn = _registry.get(id(scheduler))
+        conn = _get_connector(id(scheduler))
         if conn is not None and request.num_computed_tokens == 0:
-            ext_tokens, _ = conn.get_num_new_matched_tokens(request, 0)
-            if ext_tokens and ext_tokens > 0:
-                # SAVER has external blocks — suppress APC so these
-                # tokens are treated as externally-loaded (reducing
-                # local prefill computation).
-                return (mgr.empty_kv_cache_blocks, 0)
+            try:
+                ext_tokens, _ = conn.get_num_new_matched_tokens(request, 0)
+                if ext_tokens and ext_tokens > 0:
+                    # SAVER has external blocks — suppress APC so these
+                    # tokens are treated as externally-loaded (reducing
+                    # local prefill computation).
+                    return (mgr.empty_kv_cache_blocks, 0)
+            except Exception:
+                pass  # fall through to original
         return original(request)
 
     mgr.get_computed_blocks = _patched_get_computed_blocks  # type: ignore[attr-defined]
-    mgr._saver_original_get_computed_blocks = original  # type: ignore[attr-defined]
     return True
 
 

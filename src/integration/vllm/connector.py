@@ -437,8 +437,10 @@ class SAVERConnector(KVConnectorBase_V1):
 
     def _load_request_blocks(self, request: SAVERRequestMeta) -> int:
         loaded = 0
-        for block_id, storage_key in zip(request.block_ids, request.storage_keys):
-            for layer_name, kv_cache in self._kv_caches.items():
+        # Layer-major iteration: better GPU locality (same kv_cache tensor
+        # stays hot for all block copies within one layer).
+        for layer_name, kv_cache in self._kv_caches.items():
+            for block_id, storage_key in zip(request.block_ids, request.storage_keys):
                 tensor = self._payload_store.load_block_layer(
                     storage_key,
                     layer_name,
@@ -454,10 +456,8 @@ class SAVERConnector(KVConnectorBase_V1):
                     loaded += 1
                 except RuntimeError:
                     logger.debug(
-                        "SAVER: failed to load block %s layer %s",
-                        block_id,
-                        layer_name,
-                        exc_info=True,
+                        "layer %s block %d copy failed",
+                        layer_name, block_id, exc_info=True,
                     )
         return loaded
 
