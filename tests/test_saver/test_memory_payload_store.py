@@ -62,3 +62,18 @@ def test_memory_payload_store_evicts_lru_blocks_to_capacity():
     assert store.has_complete_block("k1")
     assert store.has_complete_block("k2")
     assert CpuTensorPayloadStore.stats()["used_bytes"] <= 8
+
+
+def test_memory_payload_store_loads_many_layers_in_one_lookup():
+    CpuTensorPayloadStore.clear_global_state()
+    store = CpuTensorPayloadStore()
+    store.set_known_layers(["layer.0", "layer.1"])
+
+    assert store.save_block_layer("k0", "layer.0", torch.ones(1))
+    assert store.save_block_layer("k0", "layer.1", torch.ones(1) * 2)
+
+    loaded = store.load_block_layers("k0", ["layer.0", "layer.1", "missing"])
+
+    assert set(loaded) == {"layer.0", "layer.1"}
+    assert torch.equal(loaded["layer.0"], torch.ones(1))
+    assert torch.equal(loaded["layer.1"], torch.ones(1) * 2)

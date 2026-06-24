@@ -231,6 +231,14 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port
 
 结果：12/12请求成功，warmup/recovery输出exact match，`pt_files_added=0`。此版本已修复内存store跨实例缓存失效问题，并增加容量/LRU控制和LMCache `TensorMemoryObj`包装。
 
+块级批量load接口验证：
+
+```bash
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port 18924
+```
+
+结果：12/12请求成功，warmup/recovery输出exact match，`pt_files_added=0`，`avg_ttft_warm_ms=72.30`。此版本中`SAVERConnectorV2`通过`load_block_layers()`按block批量取回多个layer，仍未接入最终GPU connector批量copy。
+
 如果真实smoke失败，优先记录以下信息，不要先改算法：
 
 1. `register_kv_caches()`收到的layer names和KV cache shape；
