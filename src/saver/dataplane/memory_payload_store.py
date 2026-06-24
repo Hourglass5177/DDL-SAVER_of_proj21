@@ -29,10 +29,17 @@ class CpuTensorPayloadStore:
     _version: int = 0
     _stored_token_ids: list[int] | None = None
 
-    def __init__(self, root: str | None = None, *, capacity_bytes: int = 0):
+    def __init__(
+        self,
+        root: str | None = None,
+        *,
+        capacity_bytes: int = 0,
+        allocator: object | None = None,
+    ):
         self.root = root
         self._complete_cache: dict[str, bool] = {}
         self._cache_version = -1
+        self._allocator = allocator
         if capacity_bytes > 0:
             with self._lock:
                 self.__class__._capacity_bytes = int(capacity_bytes)
@@ -49,16 +56,36 @@ class CpuTensorPayloadStore:
 
     def save_block_layer(self, storage_key: str, layer_name: str, tensor: torch.Tensor) -> bool:
         try:
-            payload = tensor.detach().cpu().contiguous().clone()
+            cpu_tensor = tensor.detach().cpu().contiguous()
         except (RuntimeError, ValueError, TypeError):
             return False
+
+        # Use LMCache PinMemoryAllocator when available (DMA-fast GPU xfer).
+        # Otherwise fall back to clone() + TensorMemoryObj wrapping.
+        alloc = getattr(self, "_allocator", None)
+        if alloc is not None and hasattr(alloc, "allocate"):
+            try:
+                shape = tuple(cpu_tensor.shape)
+                dtype = cpu_tensor.dtype
+                mem = alloc.allocate(shape, dtype)
+                if mem is not None:
+                    mem.tensor.copy_(cpu_tensor)
+                    memory_obj = mem
+                else:
+                    memory_obj = _make_memory_obj(cpu_tensor.clone())
+            except Exception:
+                memory_obj = _make_memory_obj(cpu_tensor.clone())
+        else:
+            memory_obj = _make_memory_obj(cpu_tensor.clone())
+
         with self._lock:
             old = self.__class__._payloads[storage_key].get(layer_name)
             if old is not None:
                 old_bytes = _payload_nbytes(old)
                 self.__class__._used_bytes -= old_bytes
                 self.__class__._sizes[storage_key] -= old_bytes
-            memory_obj = _make_memory_obj(payload)
+                # Free allocator-backed old payload
+                _free_if_allocator_backed(old, alloc)
             nbytes = _payload_nbytes(memory_obj)
             self.__class__._payloads[storage_key][layer_name] = memory_obj
             self.__class__._sizes[storage_key] += nbytes
@@ -192,7 +219,10 @@ class CpuTensorPayloadStore:
     @classmethod
     def _drop_block(cls, storage_key: str) -> None:
         cls._lru.pop(storage_key, None)
-        cls._payloads.pop(storage_key, None)
+        layers = cls._payloads.pop(storage_key, None) or {}
+        # Free allocator-backed payloads if possible
+        for obj in layers.values():
+            _free_any(obj)
         cls._used_bytes = max(0, cls._used_bytes - cls._sizes.pop(storage_key, 0))
         cls._bump_version()
 
@@ -230,10 +260,39 @@ def _make_memory_obj(tensor: torch.Tensor) -> object:
 
 
 def _payload_tensor(payload: object) -> torch.Tensor:
+    # LMCache MemoryObj (PinMemoryAllocator) has .tensor
+    raw = getattr(payload, "tensor", None)
+    if raw is not None:
+        return raw
+    # LMCache TensorMemoryObj has .raw_data
     raw = getattr(payload, "raw_data", payload)
-    if not isinstance(raw, torch.Tensor):
-        raise TypeError("payload does not contain a tensor")
-    return raw
+    if isinstance(raw, torch.Tensor):
+        return raw
+    raise TypeError("payload does not contain a tensor")
+
+
+def _free_if_allocator_backed(payload: object, allocator: object | None) -> None:
+    """Free allocator-backed payloads; no-op for clone()-based ones."""
+    if allocator is None:
+        return
+    if hasattr(payload, "parent_allocator") and payload.parent_allocator is not None:
+        payload.parent_allocator.free(payload)
+        return
+    if hasattr(payload, "tensor") and callable(getattr(allocator, "free", None)):
+        try:
+            allocator.free(payload)
+        except Exception:
+            pass
+
+
+def _free_any(payload: object) -> None:
+    """Try to free a payload through its parent allocator if any."""
+    alloc = getattr(payload, "parent_allocator", None)
+    if alloc is not None and callable(getattr(alloc, "free", None)):
+        try:
+            alloc.free(payload)
+        except Exception:
+            pass
 
 
 def _payload_nbytes(payload: object) -> int:

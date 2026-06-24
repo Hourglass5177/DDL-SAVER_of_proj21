@@ -153,6 +153,11 @@ gzy是开发主分支。重大阶段性成果后合并到develop→main。
 密码：toomanyDDLs555
 HTTPS协议（不支持SSH）。
 
+### 5.6 handoff和agent文件不要误提交
+`docs/handoff/`、`CLAUDE.md`、`AGENTS.md`是本地接手机制，默认不应推远程。
+即使`docs/handoff/current.md`历史上已经被跟踪，也要优先遵守当前协作规则：本地更新，提交时用`git restore --staged docs/handoff/current.md`排除。
+公开进度放到`docs/progress/`、`README.md`、`docs/reproduction.md`、`docs/ai-usage/`。
+
 ## 6. GPU/WSL2陷阱
 
 ### 6.1 WSL2 UVA不可用
@@ -211,6 +216,32 @@ lmcache.max_local_cpu_size=2.0 → 2GB CPU cache。
 | git push被拒 | 远程有更新未pull | git pull --rebase |
 | serve模式下cache命中0% | save_decode_cache=False | 改为True |
 | 1.7B模型OOM | gpu_util不够 | 0.50-0.70 |
+
+## 10. SAVER-v2新增易错点
+
+### 10.1 v2 smoke不是完整benchmark
+`python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl`只能说明入口和机制正确。
+不能把它写成“v2全面超过LMCache”。完整结论必须来自矩阵benchmark。
+
+### 10.2 `CpuTensorPayloadStore`只覆盖单进程路径
+当前v2内存store是进程级共享dict + LMCache `TensorMemoryObj`包装。
+它不具备跨进程持久化；跨进程/重启恢复仍是v1 `FilePayloadStore`能力。
+
+### 10.3 complete cache必须跨实例失效
+scheduler实例可能先查`has_complete_block()`得到False，worker实例随后保存成功。
+如果没有全局version失效，scheduler会一直返回旧False。不要删掉`_version/_refresh_cache_if_stale()`。
+
+### 10.4 容量控制不能只统计layer数
+KV tensor大小取决于shape和dtype，必须按bytes统计。
+当前`_used_bytes/_sizes/_lru`按block控制容量；后续换allocator时仍要保留等价账本。
+
+### 10.5 `load_block_layers()`不是GPU批量copy
+它只是减少store查表粒度，当前回填仍通过`_copy_to_kv_cache()`逐layer `copy_()`。
+真正GPU批量copy还没完成，不要在文档中夸大。
+
+### 10.6 不要破坏v1基线
+`SAVERConnectorV2`可以覆盖`_load_request_blocks()`，但不要改坏`SAVERConnector` v1。
+v1文件payload路径用于已验证基线、跨进程fallback和重启恢复证据。
 
 ## 9. 2026-06-23发现的新易错点
 
