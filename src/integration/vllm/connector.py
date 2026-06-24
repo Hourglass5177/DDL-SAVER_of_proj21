@@ -69,10 +69,8 @@ class SAVERConnector(KVConnectorBase_V1):
             extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
         try:
             super().__init__(vllm_config, role, kv_cache_config)
-        except Exception:
-            # Some unit tests instantiate the connector with tiny config stubs.
-            logger.debug("SAVER: super().__init__ failed — using manual init",
-                         exc_info=True)
+        except (TypeError, ValueError, AttributeError):
+            logger.debug("super().__init__ failed — using manual init", exc_info=True)
             self._connector_metadata = None
             self._vllm_config = vllm_config
             self._kv_cache_config = kv_cache_config
@@ -257,8 +255,8 @@ class SAVERConnector(KVConnectorBase_V1):
             for action in self._coordinator.step():
                 try:
                     self._storage.migrate_block(action.block_id, action.target_tier)
-                except Exception:
-                    logger.debug("SAVER: migrate_block failed", exc_info=True)
+                except (MemoryError, RuntimeError, ValueError):
+                    logger.debug("migrate_block failed", exc_info=True)
 
         # Drive FTRL learning every step so it gets regular updates even
         # when tier pressure is low (fixes P1-2).
@@ -517,7 +515,7 @@ class SAVERConnector(KVConnectorBase_V1):
                 ids = flatten_block_ids(blocks.get_block_ids())
                 if ids:
                     return ids
-            except Exception:
+            except (TypeError, AttributeError):
                 return ()
         if isinstance(blocks, dict):
             for key in ("block_ids", "computed_block_ids"):
@@ -526,7 +524,7 @@ class SAVERConnector(KVConnectorBase_V1):
                     return ids
         try:
             return flatten_block_ids(blocks)
-        except Exception:
+        except (TypeError, ValueError):
             return ()
 
     def _infer_model_id(self, vllm_config: Any) -> str:

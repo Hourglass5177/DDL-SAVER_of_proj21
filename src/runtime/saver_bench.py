@@ -71,7 +71,8 @@ def _model_params(model_id: str) -> dict:
     for key, params in _MODEL_BYTES_PER_TOKEN.items():
         if key in model_id or model_id in key:
             return params
-    # fallback
+    import sys
+    print(f"[WARNING] unknown model {model_id} — using 0.6B params as fallback", file=sys.stderr)
     return _MODEL_BYTES_PER_TOKEN["Qwen/Qwen3-0.6B"]
 
 
@@ -566,7 +567,7 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             model=model, context_len=clen,
                             gpu_memory_utilization=gpu_util, output_len=olen,
                             connector_mode=mode,
-                            port=18910 + (total % 20),
+                            port=18910 + ((total * 3) % 40),  # spread across 40 ports to avoid TIME_WAIT
                             max_model_len=clen + 512,
                             max_num_seqs=4,
                             lmcache_cpu_gb=2.0,
@@ -625,9 +626,10 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             })
                             _save()
                         finally:
-                            proc.send_signal(signal.SIGTERM)
+                            try: proc.send_signal(signal.SIGTERM)
+                            except ProcessLookupError: pass
                             try: proc.wait(timeout=15)
-                            except subprocess.TimeoutExpired: proc.kill()
+                            except (subprocess.TimeoutExpired, ProcessLookupError): pass
                             if mode == "saver":
                                 shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
                                 shutil.rmtree("tmp/saver_ssd", ignore_errors=True)
@@ -704,9 +706,10 @@ def main():
         result = asyncio.run(_run_single_config(args))
         print(json.dumps(result, ensure_ascii=False, indent=2))
     finally:
-        proc.send_signal(signal.SIGTERM)
+        try: proc.send_signal(signal.SIGTERM)
+        except ProcessLookupError: pass
         try: proc.wait(timeout=15)
-        except subprocess.TimeoutExpired: proc.kill()
+        except (subprocess.TimeoutExpired, ProcessLookupError): pass
 
 
 if __name__ == "__main__":

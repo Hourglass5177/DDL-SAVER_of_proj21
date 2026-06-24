@@ -67,10 +67,11 @@ class FilePayloadStore:
             torch.save(payload, tmp)
             os.replace(tmp, target)
             self._update_block_manifest(block_dir, storage_key, layer_name, target.name)
-            # Invalidate cache for this block
             self._complete_cache.pop(storage_key, None)
             return True
-        except Exception:
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger = __import__("logging").getLogger(__name__)
+            logger.debug("save_block_layer failed for %s: %s", storage_key, exc)
             try:
                 tmp.unlink(missing_ok=True)
             except OSError:
@@ -107,7 +108,7 @@ class FilePayloadStore:
             if device is not None and tensor.device != torch.device(device):
                 tensor = tensor.to(device=device)
             return tensor
-        except Exception:
+        except (OSError, RuntimeError, ValueError, TypeError):
             return None
 
     def has_complete_block(self, storage_key: str) -> bool:
