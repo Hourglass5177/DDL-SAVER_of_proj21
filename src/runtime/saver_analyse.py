@@ -1,0 +1,198 @@
+"""Analyse SAVER benchmark matrix results.
+
+Produces a structured report comparing SAVERConnector (CPU+SSD three-tier)
+against LMCache CPU offload and vLLM APC baselines across the four competition
+evaluation dimensions.
+"""
+
+import json
+import sys
+from collections import defaultdict
+from pathlib import Path
+from statistics import mean, median
+from typing import Any
+
+
+def load_results(path: str = "tmp/saver_bench/matrix_results.json") -> list[dict]:
+    data = json.loads(Path(path).read_text())
+    return [r for r in data if "skipped" not in r and r.get("phase", {}).get("num_success", 0) > 0]
+
+
+def _mode_label(mode: str) -> str:
+    return {"saver": "SAVER (CPU+SSD)", "lmcache-cpu": "LMCache CPU", "apc": "vLLM APC"}.get(mode, mode)
+
+
+def analyse(results: list[dict]) -> dict[str, Any]:
+    """Compute per-mode aggregated metrics across all configs."""
+    by_mode = defaultdict(list)
+    by_pressure: dict[str, dict[str, list]] = defaultdict(lambda: defaultdict(list))
+
+    for r in results:
+        cfg = r["config"]
+        mode = cfg["connector_mode"]
+        m = r["metrics"]
+        v = r.get("validation", {})
+
+        if m.get("ttft_ratio", 1.0) <= 0:
+            continue  # invalid data
+
+        entry = {
+            "context_len": cfg["context_len"],
+            "gpu_util": cfg["gpu_util"],
+            "output_len": cfg["output_len"],
+            "ttft_ratio": m["ttft_ratio"],
+            "ttft_cold_ms": m["avg_ttft_cold_ms"],
+            "ttft_warm_ms": m["avg_ttft_warm_ms"],
+            "cache_hit_warm": m["cache_hit_rate_warm"],
+            "cache_hit": m["cache_hit_rate"],
+            "context_extension": m["context_extension_factor"],
+            "throughput_tok_s": m["throughput_tok_s"],
+            "exact_match": v.get("exact_match"),
+            "pt_files": r.get("saver", {}).get("pt_files_added", 0),
+            "payload_mb": r.get("saver", {}).get("payload_mb_added", 0),
+        }
+        by_mode[mode].append(entry)
+
+        # Group by pressure (context × gpu_util)
+        pressure = f"ctx={cfg['context_len']} gpu={cfg['gpu_util']}"
+        for olen_key in [16, 128]:
+            if cfg["output_len"] == olen_key:
+                by_pressure[pressure][mode].append(entry)
+
+    report: dict[str, Any] = {
+        "total_configs": len(results),
+        "per_mode": {},
+        "best_pressure": {},
+        "competition_metrics": {},
+    }
+
+    # Per-mode aggregates
+    for mode, entries in by_mode.items():
+        if not entries:
+            continue
+        ttft_ratios = [e["ttft_ratio"] for e in entries]
+        cache_hits = [e["cache_hit_warm"] for e in entries]
+        extensions = [e["context_extension"] for e in entries]
+        throughputs = [e["throughput_tok_s"] for e in entries]
+        matches = [e["exact_match"] for e in entries if e["exact_match"] is not None]
+
+        report["per_mode"][mode] = {
+            "label": _mode_label(mode),
+            "num_configs": len(entries),
+            "ttft_ratio_mean": round(mean(ttft_ratios), 4),
+            "ttft_ratio_median": round(median(ttft_ratios), 4),
+            "ttft_ratio_best": round(min(ttft_ratios), 4),
+            "cache_hit_warm_mean": round(mean(cache_hits), 4),
+            "context_extension_mean": round(mean(extensions), 2),
+            "throughput_mean": round(mean(throughputs), 1),
+            "exact_match_rate": round(sum(1 for m in matches if m) / max(len(matches), 1), 2) if matches else 0,
+            "saver_pt_files_mean": round(mean(e["pt_files"] for e in entries), 0),
+            "saver_payload_mb_mean": round(mean(e["payload_mb"] for e in entries), 2),
+        }
+
+    # Best pressure level for SAVER (where ttft_ratio is lowest)
+    saver_by_pressure = {}
+    for pressure, modes in by_pressure.items():
+        if "saver" in modes and modes["saver"]:
+            ratios = [e["ttft_ratio"] for e in modes["saver"]]
+            saver_by_pressure[pressure] = {
+                "ttft_ratio_mean": round(mean(ratios), 4),
+                "ttft_ratio_best": round(min(ratios), 4),
+                "num_configs": len(modes["saver"]),
+            }
+    report["best_pressure"] = dict(
+        sorted(saver_by_pressure.items(), key=lambda x: x[1]["ttft_ratio_mean"])
+    )
+
+    # Competition four-metric summary
+    report["competition_metrics"] = {
+        "kv_cache_hit_rate": {
+            mode: report["per_mode"].get(mode, {}).get("cache_hit_warm_mean", 0)
+            for mode in ["saver", "lmcache-cpu", "apc"]
+        },
+        "average_access_latency": {
+            mode: {
+                "cold_ttft_ms": round(mean([e["ttft_cold_ms"] for e in by_mode[mode]]), 1) if by_mode[mode] else 0,
+                "warm_ttft_ms": round(mean([e["ttft_warm_ms"] for e in by_mode[mode]]), 1) if by_mode[mode] else 0,
+                "ttft_ratio": report["per_mode"].get(mode, {}).get("ttft_ratio_mean", 1),
+            }
+            for mode in ["saver", "lmcache-cpu", "apc"]
+        },
+        "context_extension": {
+            mode: report["per_mode"].get(mode, {}).get("context_extension_mean", 0)
+            for mode in ["saver", "lmcache-cpu", "apc"]
+        },
+        "throughput": {
+            mode: report["per_mode"].get(mode, {}).get("throughput_mean", 0)
+            for mode in ["saver", "lmcache-cpu", "apc"]
+        },
+        "output_correctness": {
+            mode: report["per_mode"].get(mode, {}).get("exact_match_rate", 0)
+            for mode in ["saver", "lmcache-cpu", "apc"]
+        },
+    }
+
+    return report
+
+
+def print_report(report: dict) -> None:
+    """Print a human-readable report to stdout."""
+    print("\n" + "=" * 70)
+    print("  SAVERConnector Benchmark — Matrix Analysis Report")
+    print("=" * 70)
+
+    print(f"\n  Total valid configs: {report['total_configs']}")
+
+    # Per-mode table
+    print(f"\n  {'Mode':<20} {'Configs':>8} {'TTFT ratio':>10} {'Cache hit':>10} {'Ext':>6} {'Tput':>8} {'Match':>6}")
+    print("  " + "-" * 68)
+    for mode in ["saver", "lmcache-cpu", "apc"]:
+        m = report["per_mode"].get(mode, {})
+        if not m:
+            continue
+        print(f"  {m['label']:<20} {m['num_configs']:>8} {m['ttft_ratio_mean']:>10.3f} {m['cache_hit_warm_mean']:>10.1%} {m['context_extension_mean']:>6.1f} {m['throughput_mean']:>8.0f} {m['exact_match_rate']:>6.0%}")
+
+    # Best pressure
+    print(f"\n  Best pressure levels for SAVER (lowest TTFT ratio):")
+    for pressure, data in report["best_pressure"][:5]:
+        print(f"    {pressure:<25} ttft_ratio={data['ttft_ratio_mean']:.3f} "
+              f"(best={data['ttft_ratio_best']:.3f}) n={data['num_configs']}")
+
+    # Competition metrics
+    cm = report["competition_metrics"]
+    print(f"\n  Competition Four Metrics:")
+    print(f"    KV Cache Hit Rate (warm):")
+    for mode, val in cm["kv_cache_hit_rate"].items():
+        print(f"      {_mode_label(mode):<22} {val:.1%}")
+    print(f"    Average Access Latency (TTFT ratio, lower=better):")
+    for mode, d in cm["average_access_latency"].items():
+        print(f"      {_mode_label(mode):<22} cold={d['cold_ttft_ms']:.0f}ms warm={d['warm_ttft_ms']:.0f}ms ratio={d['ttft_ratio']:.3f}")
+    print(f"    Context Extension Factor:")
+    for mode, val in cm["context_extension"].items():
+        print(f"      {_mode_label(mode):<22} {val:.1f}x")
+    print(f"    Throughput (tok/s):")
+    for mode, val in cm["throughput"].items():
+        print(f"      {_mode_label(mode):<22} {val:.0f}")
+    print(f"    Output Correctness:")
+    for mode, val in cm["output_correctness"].items():
+        print(f"      {_mode_label(mode):<22} {val:.0%}")
+
+
+def main():
+    path = sys.argv[1] if len(sys.argv) > 1 else "tmp/saver_bench/matrix_results.json"
+    results = load_results(path)
+    if not results:
+        print("No valid results found.")
+        return
+    report = analyse(results)
+    print_report(report)
+
+    # Save report
+    out = Path("tmp/saver_bench/analysis_report.json")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(report, ensure_ascii=False, indent=2))
+    print(f"\n  Full report: {out}")
+
+
+if __name__ == "__main__":
+    main()
