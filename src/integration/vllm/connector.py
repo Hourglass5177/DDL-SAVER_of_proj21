@@ -25,6 +25,7 @@ from src.saver.storage.tiered_manager import TieredStorageManager
 from src.saver.engine.eviction import SAVEREvictionEngine
 from src.saver.engine.coordinator import SAVERCoordinator
 from src.saver.runtime import SAVERRuntime
+from src.saver.runtime.catalog import SAVERObjectState
 from src.integration.vllm.block_planner import (
     BlockGeometry,
     BlockKey,
@@ -300,10 +301,46 @@ class SAVERConnector(KVConnectorBase_V1):
                 except (MemoryError, RuntimeError, ValueError):
                     logger.debug("migrate_block failed", exc_info=True)
 
+        # V2 MovementScheduler: drain ready jobs from the async queue
+        # and execute them through the tiered storage manager.
+        self._drain_movement_queue()
+
         # Drive FTRL learning every step so it gets regular updates even
         # when tier pressure is low (fixes P1-2).
         self._step_ftrl()
         return (False, None)
+
+    def _maybe_demote_to_ssd(self, storage_key: str) -> None:
+        """If CPU pressure warrants, enqueue a CPU→SSD demotion job."""
+        cpu_stats = self._storage.cpu.get_stats()
+        if cpu_stats.capacity_bytes <= 0:
+            return
+        cpu_usage = cpu_stats.used_bytes / cpu_stats.capacity_bytes
+        if cpu_usage < 0.85 or self._ssd_tier is None:
+            return
+        self._runtime.enqueue_transition(
+            storage_key,
+            source_tier=Tier.CPU,
+            target_tier=Tier.SSD,
+            state=SAVERObjectState.DEMOTING_TO_SSD,
+            priority=0.5,
+            reason=f"cpu_pressure={cpu_usage:.1%}",
+        )
+
+    def _drain_movement_queue(self) -> None:
+        """Pop ready movement jobs and execute them synchronously."""
+        while True:
+            job = self._runtime.movement.pop_ready()
+            if job is None:
+                break
+            try:
+                ok = self._storage.migrate_block(job.key, job.target_tier)
+                if ok:
+                    self._runtime.complete_transition(job.job_id)
+                else:
+                    self._runtime.fail_transition(job.job_id, "migrate_block returned False")
+            except Exception as exc:
+                self._runtime.fail_transition(job.job_id, str(exc))
 
     def _step_ftrl(self) -> None:
         """Trigger FTRL weight updates based on accumulated ghost signals.
@@ -488,6 +525,9 @@ class SAVERConnector(KVConnectorBase_V1):
                 block_id=block_id,
                 tier=Tier.CPU,
             )
+            # V2 SSD activation: when CPU pressure warrants, enqueue
+            # a CPU→SSD demotion through the movement scheduler.
+            self._maybe_demote_to_ssd(storage_key_base)
 
     def _metadata_store_entries(self, layer_name: str) -> list[tuple[int, str]]:
         if not self.has_connector_metadata():
