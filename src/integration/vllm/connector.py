@@ -117,6 +117,7 @@ class SAVERConnector(KVConnectorBase_V1):
         self._last_stored_token_ids: list[int] | None = None
         self._runtime = SAVERRuntime(block_size=self._geometry.block_size)
         self._async_success_lock = threading.Lock()
+        self._enable_packed_payload = bool(extra.get("enable_packed_payload", False))
 
     # ── Scheduler-side ────────────────────────────────────────────
 
@@ -271,8 +272,11 @@ class SAVERConnector(KVConnectorBase_V1):
     def request_finished(self, request: Any, block_ids: list[int]
                          ) -> tuple[bool, Any]:
         rid = str(getattr(request, 'request_id', '') or '')
+        mapping = {}
         if rid:
-            # V2: unpin and evict from catalog; v1 coordinator tracks tier storage
+            # V2: request finish only releases request-local pins/bookkeeping.
+            # Logical KV objects remain loadable while their CPU/SSD payloads
+            # still exist; actual payload eviction updates the catalog separately.
             mapping = self._request_block_id_to_key.pop(rid, {})
             self._request_keys.pop(rid, None)
             self._request_block_ids.pop(rid, None)
@@ -285,12 +289,13 @@ class SAVERConnector(KVConnectorBase_V1):
                 if key is not None:
                     sk = key.storage_key()
                     self._runtime.catalog.unpin(sk)
-                    self._runtime.catalog.mark_evicted(sk)
                     self._coordinator.on_block_freed(sk)
         self._step_count += 1
 
-        # V2: pack complete blocks into contiguous buffers for fast load
-        if hasattr(self._payload_store, "try_pack_contiguous"):
+        # Packed buffers are an opt-in performance experiment. The stable
+        # default keeps layered payloads so catalog hits remain directly
+        # loadable after request finish.
+        if self._enable_packed_payload and hasattr(self._payload_store, "try_pack_contiguous"):
             for bid in (block_ids or []):
                 key = mapping.get(bid)
                 if key is not None:
@@ -324,12 +329,35 @@ class SAVERConnector(KVConnectorBase_V1):
         cpu_usage = cpu_stats.used_bytes / cpu_stats.capacity_bytes
         if cpu_usage < 0.85 or self._ssd_tier is None:
             return
+        record = self._runtime.catalog.get(storage_key)
+        if record is not None and record.state in {
+            SAVERObjectState.DEMOTING_TO_SSD,
+            SAVERObjectState.SSD_READY,
+        }:
+            return
+        layer_names = []
+        known_layers = getattr(self._payload_store, "known_layers", None)
+        if callable(known_layers):
+            layer_names = list(known_layers())
+        if not layer_names:
+            layer_names = list(self._kv_caches)
+        layer_keys = [f"{storage_key}|{layer}" for layer in layer_names]
+        if not layer_keys or any(self._storage.get_ledger(key) is None for key in layer_keys):
+            return
+        byte_size = sum(
+            ledger.size_bytes
+            for key in layer_keys
+            if (ledger := self._storage.get_ledger(key)) is not None
+        )
+        if byte_size:
+            self._runtime.catalog.ensure(storage_key, byte_size=byte_size)
         self._runtime.enqueue_transition(
             storage_key,
             source_tier=Tier.CPU,
             target_tier=Tier.SSD,
             state=SAVERObjectState.DEMOTING_TO_SSD,
             priority=0.5,
+            metadata={"layer_keys": layer_keys, "catalog_key": storage_key},
             reason=f"cpu_pressure={cpu_usage:.1%}",
         )
 
@@ -340,7 +368,18 @@ class SAVERConnector(KVConnectorBase_V1):
             if job is None:
                 break
             try:
-                ok = self._storage.migrate_block(job.key, job.target_tier)
+                layer_keys = tuple(job.metadata.get("layer_keys", ()) or ())
+                if layer_keys:
+                    ok = True
+                    for layer_key in layer_keys:
+                        current_tier = self._storage.get_tier(layer_key)
+                        if current_tier == job.target_tier:
+                            continue
+                        if not self._storage.migrate_block(layer_key, job.target_tier):
+                            ok = False
+                            break
+                else:
+                    ok = self._storage.migrate_block(job.key, job.target_tier)
                 if ok:
                     self._runtime.complete_transition(job.job_id)
                 else:

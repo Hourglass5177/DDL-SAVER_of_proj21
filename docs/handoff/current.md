@@ -1,12 +1,16 @@
 # 当前开发交接
 
-最后更新：2026-06-25（SAVER-native v2块级批量load接口真实smoke通过）
+最后更新：2026-06-25（SAVER-v2正确性与数据面修复，全量pytest和真实smoke通过）
 
 ## 项目状态总览
 
-gzy分支，434测试通过。SAVERConnector v1已通过真实Qwen3-1.7B + vLLM 0.23.0端到端验证，48配置benchmark矩阵已完成，对比LMCache CPU和vLLM APC两种外部基线。P0/P1/P2代码缺陷已全部修复（async保存、metadata缓存、块生命周期泄漏、GPU自动检测等）。
+gzy分支，当前本地领先origin/gzy。SAVERConnector v1已通过真实Qwen3-1.7B + vLLM 0.23.0端到端验证，48配置benchmark矩阵已完成，对比LMCache CPU和vLLM APC两种外部基线。SAVER-v2已完成正确性修复：`python -m pytest -q`为`448 passed, 93 warnings`；真实smoke `python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port 18925`通过，12/12成功，exact match，`pt_files_added=0`，warm TTFT约73.40ms。
 
-2026-06-25新增SAVER-native v2控制面骨架：`src/saver/runtime/`现在拥有独立catalog、movement scheduler、admission policy和online policy engine；`SAVERConnector`已挂接runtime保存成功回调，修复了异步保存中临时list计数器无法回写`_eviction_counter`的问题；新增`SAVERConnectorV2`入口和`--connector-mode saver-v2` benchmark选项。注意：v2目前是控制面和入口落地，仍复用v1文件payload路径，尚未完成LMCache-derived高性能数据面替换和v2性能重测。
+2026-06-25深夜修复DeepSeek后续20个提交引入/暴露的关键风险：`request_finished()`不再把仍可复用的KV对象标成`EVICTED`；`SAVERCatalog` class-level共享状态已真正加锁并支持测试清理；`CpuTensorPayloadStore`的packed布局现在带layer order和原始shape，完整性检查和load接口均能识别，但默认不自动pack；SSD movement改为逻辑block入队、实际迁移`base|layer`列表；GPU copy adapter补齐dtype/device、CPU fallback和wait语义；`SAVERLoadingPolicy`随机探索不再翻转强拒绝场景。详情见`docs/progress/034-saver-v2-correctness-dataplane-repair.md`和`plan/034-saver-v2-correctness-dataplane-repair.md`。
+
+重要边界：C++ batch copy和LMCache-derived `multi_layer_kv_transfer`仍是显式opt-in实验路径，不能写成默认稳定数据面。默认`saver-v2`仍走稳定layered CPU memory payload store + adapter copy路径。
+
+2026-06-25早些时候新增SAVER-native v2控制面骨架：`src/saver/runtime/`现在拥有独立catalog、movement scheduler、admission policy和online policy engine；`SAVERConnector`已挂接runtime保存成功回调，修复了异步保存中临时list计数器无法回写`_eviction_counter`的问题；新增`SAVERConnectorV2`入口和`--connector-mode saver-v2` benchmark选项。该阶段仅是控制面和入口落地，后续已推进到内存payload store、块级load和034正确性修复；高性能LMCache-derived GPU批量路径仍未作为默认路径启用。
 
 同日追加验证：`python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port 18920`通过，12/12请求成功，warmup/recovery输出exact match，新增224个`.pt`payload文件。结论：v2入口能穿过真实Qwen/vLLM路径；瓶颈仍是v1文件payload热路径。
 

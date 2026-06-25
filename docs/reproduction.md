@@ -239,6 +239,17 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port
 
 结果：12/12请求成功，warmup/recovery输出exact match，`pt_files_added=0`，`avg_ttft_warm_ms=72.30`。此版本中`SAVERConnectorV2`通过`load_block_layers()`按block批量取回多个layer，仍未接入最终GPU connector批量copy。
 
+034正确性与数据面修复后验证：
+
+```bash
+python -m pytest -q
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port 18925
+```
+
+结果：全量测试`448 passed, 93 warnings`；真实smoke 12/12请求成功，warmup/recovery输出exact match，`pt_files_added=0`，`payload_mb_added=0.0`，`avg_ttft_cold_ms=110.45`，`avg_ttft_warm_ms=73.40`，`ttft_ratio=0.665`。
+
+注意：034之后默认`saver-v2`路径是稳定的layered CPU memory payload store + adapter copy。packed payload、C++ batch copy和LMCache-derived `multi_layer_kv_transfer`均为显式opt-in实验路径，不能作为默认性能结论引用。
+
 如果真实smoke失败，优先记录以下信息，不要先改算法：
 
 1. `register_kv_caches()`收到的layer names和KV cache shape；

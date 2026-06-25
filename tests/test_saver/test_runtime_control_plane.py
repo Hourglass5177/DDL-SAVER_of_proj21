@@ -13,6 +13,7 @@ from src.saver.storage import Tier
 
 
 def test_catalog_counts_only_complete_ready_prefix():
+    SAVERCatalog.clear_global_state()
     catalog = SAVERCatalog()
     catalog.set_known_layers(["layer.0", "layer.1"])
 
@@ -28,6 +29,7 @@ def test_catalog_counts_only_complete_ready_prefix():
 
 
 def test_catalog_generation_rejects_stale_transition():
+    SAVERCatalog.clear_global_state()
     catalog = SAVERCatalog()
     catalog.set_known_layers(["layer.0"])
     catalog.mark_layer_ready("k0", "layer.0", tier=Tier.CPU)
@@ -84,6 +86,7 @@ def test_policy_feedback_changes_online_weights():
 
 
 def test_runtime_lookup_and_transition_lifecycle():
+    SAVERCatalog.clear_global_state()
     runtime = SAVERRuntime(block_size=16)
     runtime.set_known_layers(["layer.0"])
     runtime.record_layer_saved("k0", "layer.0", block_id=0, tier=Tier.CPU)
@@ -105,3 +108,16 @@ def test_runtime_lookup_and_transition_lifecycle():
     assert job is not None
     assert runtime.complete_transition(job.job_id)
     assert runtime.catalog.get("k0").state == SAVERObjectState.SSD_READY
+
+
+def test_catalog_state_is_shared_and_clearable():
+    SAVERCatalog.clear_global_state()
+    writer = SAVERCatalog()
+    reader = SAVERCatalog()
+    writer.set_known_layers(["layer.0"])
+    writer.mark_layer_ready("k0", "layer.0", tier=Tier.CPU)
+
+    assert reader.count_complete_prefix(["k0"]) == 1
+
+    SAVERCatalog.clear_global_state()
+    assert reader.count_complete_prefix(["k0"]) == 0
