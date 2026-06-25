@@ -182,6 +182,62 @@ class CpuTensorPayloadStore:
                 return None
             return list(self.__class__._stored_token_ids)
 
+    _MAX_PACKED_BLOCK_BYTES: int = 256 * 1024 * 1024  # 256 MiB safety cap
+
+    def try_pack_contiguous(self, storage_key: str) -> bool:
+        """Pack all layers of a complete block into one contiguous buffer.
+
+        When all layers have been saved individually, this replaces them
+        with a single [2, NL, BT, NH*HS] entry backed by PinMemoryAllocator.
+        The load path can then use ``multi_layer_kv_transfer`` directly.
+        """
+        with self._lock:
+            layers = self.__class__._payloads.get(storage_key, {})
+            known = list(self.__class__._layers)
+            if not known or not all(layer in layers for layer in known):
+                return False
+            sample_tensor = _payload_tensor(layers[known[0]])
+            nl = len(known)
+            # block_size from [2, BS, NH, HS] — shape[1] is BS
+            bt = sample_tensor.shape[1] if sample_tensor.ndim >= 2 else 16
+            nh = sample_tensor.shape[-2] if sample_tensor.ndim >= 2 else 1
+            hs = sample_tensor.shape[-1] if sample_tensor.ndim >= 1 else 1
+            dtype = sample_tensor.dtype
+            shape = (2, nl, bt, nh * hs)
+            total_bytes = 2 * nl * bt * nh * hs * sample_tensor.element_size()
+            if total_bytes > self._MAX_PACKED_BLOCK_BYTES:
+                return False  # safety: refuse huge allocations
+            alloc = self.__class__._allocator
+            if alloc is None or not hasattr(alloc, "allocate"):
+                return False
+            try:
+                from lmcache.v1.memory_management import MemoryFormat
+                mem = alloc.allocate(torch.Size(shape), dtype, MemoryFormat.KV_2LTD)
+                if mem is None:
+                    return False
+                buf = mem.tensor
+                for li, name in enumerate(sorted(known)):
+                    buf[:, li, :, :] = layers[name].reshape(2, bt, nh * hs)
+            except Exception:
+                return False
+            old_bytes = sum(_payload_nbytes(v) for v in layers.values())
+            nbytes = _payload_nbytes(mem)
+            self.__class__._payloads[storage_key] = {"_packed": mem}
+            self.__class__._sizes[storage_key] = nbytes
+            self.__class__._used_bytes = max(0, self.__class__._used_bytes - old_bytes + nbytes)
+            self.__class__._bump_version()
+            return True
+
+    def load_packed_block(self, storage_key: str) -> torch.Tensor | None:
+        """Return the packed contiguous buffer for a block, or None."""
+        with self._lock:
+            layers = self.__class__._payloads.get(storage_key, {})
+            packed = layers.get("_packed")
+            if packed is None:
+                return None
+            self.__class__._touch(storage_key)
+            return _payload_tensor(packed)
+
     @classmethod
     def stats(cls) -> dict[str, int]:
         with cls._lock:
