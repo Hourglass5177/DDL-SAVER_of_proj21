@@ -191,22 +191,12 @@ class SAVERConnector(KVConnectorBase_V1):
         return result
 
     def _lookup_prefix_via_catalog(self, storage_keys: list[str]) -> int:
-        """Catalog-first prefix lookup with store fallback.
+        """Prefix lookup through the shared catalog.
 
-        The catalog is per-instance (scheduler and worker have separate
-        copies in vLLM V1).  When the catalog has no records for these
-        keys, fall back to the payload store's ``has_complete_block``.
+        SAVERCatalog uses class-level state, so scheduler and worker
+        instances (created in the same vLLM process) see the same records.
         """
-        result = self._runtime.lookup_prefix(storage_keys)
-        if result.complete_blocks > 0:
-            return result.complete_blocks
-        # Catalog had nothing — fall back to the store
-        available = 0
-        for sk in storage_keys:
-            if not self._payload_store.has_complete_block(sk):
-                break
-            available += 1
-        return available
+        return self._runtime.lookup_prefix(storage_keys).complete_blocks
 
     def _count_complete_prefix_blocks(self, keys: tuple) -> int:
         available_blocks = 0

@@ -70,18 +70,24 @@ class CatalogRecord:
 
 
 class SAVERCatalog:
-    """Authoritative in-memory catalog for SAVER KV objects."""
+    """Authoritative in-memory catalog for SAVER KV objects.
+
+    Uses class-level state so scheduler and worker instances (created
+    by vLLM V1 in the same process) share the same records.
+    """
+
+    _records: dict[str, CatalogRecord] = {}
+    _known_layers: frozenset[str] = frozenset()
 
     def __init__(self) -> None:
-        self._records: dict[str, CatalogRecord] = {}
-        self._known_layers: frozenset[str] = frozenset()
+        pass
 
     def set_known_layers(self, layers: Iterable[str]) -> None:
         """Set the full layer set required for a complete KV object."""
-        self._known_layers = frozenset(str(layer) for layer in layers)
-        for record in self._records.values():
+        SAVERCatalog._known_layers = frozenset(str(layer) for layer in layers)
+        for record in SAVERCatalog._records.values():
             if not record.expected_layers:
-                record.expected_layers = self._known_layers
+                record.expected_layers = SAVERCatalog._known_layers
 
     def ensure(
         self,
@@ -94,8 +100,8 @@ class SAVERCatalog:
         byte_size: int = 0,
         metadata: dict | None = None,
     ) -> CatalogRecord:
-        record = self._records.get(key)
-        layers = frozenset(expected_layers or self._known_layers)
+        record = SAVERCatalog._records.get(key)
+        layers = frozenset(expected_layers or SAVERCatalog._known_layers)
         if record is None:
             record = CatalogRecord(
                 key=key,
@@ -106,7 +112,7 @@ class SAVERCatalog:
                 byte_size=byte_size,
                 metadata=dict(metadata or {}),
             )
-            self._records[key] = record
+            SAVERCatalog._records[key] = record
             return record
         if layers and not record.expected_layers:
             record.expected_layers = layers
@@ -119,7 +125,7 @@ class SAVERCatalog:
         return record
 
     def get(self, key: str) -> CatalogRecord | None:
-        return self._records.get(key)
+        return SAVERCatalog._records.get(key)
 
     def mark_layer_ready(
         self,
@@ -213,5 +219,5 @@ class SAVERCatalog:
                 "chunk_index": record.chunk_index,
                 "last_error": record.last_error,
             }
-            for key, record in sorted(self._records.items())
+            for key, record in sorted(SAVERCatalog._records.items())
         }

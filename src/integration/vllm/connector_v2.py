@@ -45,6 +45,38 @@ class SAVERConnectorV2(SAVERConnector):
         )
         self._gpu_copy: GpuCopyAdapter = PerLayerCopyAdapter()
 
+    def _load_from_ssd(
+        self,
+        storage_key: str,
+        layer_names: list[str],
+    ) -> dict[str, torch.Tensor]:
+        """Try to load a block from SSD tier storage.
+
+        Each layer is stored as raw bytes in the SSD segment log.  We
+        read the payload, reconstruct the shape/dtype from the header,
+        and convert back to a GPU tensor.
+        """
+        if self._ssd_tier is None:
+            return {}
+        result: dict[str, torch.Tensor] = {}
+        for layer_name in layer_names:
+            ssk = f"{storage_key}|{layer_name}"
+            payload = self._storage.read_payload(ssk)
+            if payload is None:
+                continue
+            tensor = _deserialize_kv_block(payload)
+            if tensor is None:
+                continue
+            # Convert to GPU
+            kv_cache = self._kv_caches.get(layer_name)
+            if kv_cache is not None:
+                if tensor.dtype != kv_cache.dtype:
+                    tensor = tensor.to(dtype=kv_cache.dtype)
+                if tensor.device != kv_cache.device:
+                    tensor = tensor.to(device=kv_cache.device)
+            result[layer_name] = tensor
+        return result
+
     def _load_request_blocks(self, request: SAVERRequestMeta) -> int:
         """Block-major v2 load path via pluggable GPU copy adapter.
 
@@ -64,6 +96,9 @@ class SAVERConnectorV2(SAVERConnector):
                 continue
             tensors = load_many(storage_key, layer_names)
             if not tensors:
+                # V2 SSD fallback: try loading from SSD tier storage
+                tensors = self._load_from_ssd(storage_key, layer_names)
+            if not tensors:
                 continue
             for layer_name, tensor in tensors.items():
                 kv_cache = self._kv_caches.get(layer_name)
@@ -73,6 +108,25 @@ class SAVERConnectorV2(SAVERConnector):
                     loaded += 1
         self._gpu_copy.wait()
         return loaded
+
+
+def _deserialize_kv_block(payload: bytes) -> torch.Tensor | None:
+    """Reconstruct a tensor from the SAVER serialisation format."""
+    import re
+    try:
+        header_end = payload.index(b"\n")
+        header = payload[:header_end].decode("utf-8")
+        parts = header.split("|")
+        if len(parts) < 3:
+            return None
+        shape = tuple(int(s) for s in re.findall(r"\d+", parts[2]))
+        # dtype is in parts[1]; default to float32
+        dtype_str = parts[1].split(".")[-1] if "." in parts[1] else parts[1]
+        dtype = getattr(torch, dtype_str, torch.float32)
+        body = payload[header_end + 1:]
+        return torch.frombuffer(bytearray(body), dtype=dtype).reshape(shape)
+    except Exception:
+        return None
 
 
 def _create_pin_memory_allocator(cpu_capacity_bytes: int) -> object | None:
