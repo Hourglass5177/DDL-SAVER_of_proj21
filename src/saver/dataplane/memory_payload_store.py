@@ -9,11 +9,19 @@ MemoryObj backend is wired in.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import threading
 from collections import defaultdict
 from collections import OrderedDict
 
 import torch
+
+
+@dataclass
+class _PackedPayload:
+    memory_obj: object
+    layer_order: tuple[str, ...]
+    layer_shapes: dict[str, tuple[int, ...]]
 
 
 class CpuTensorPayloadStore:
@@ -81,7 +89,14 @@ class CpuTensorPayloadStore:
             memory_obj = _make_memory_obj(cpu_tensor.clone())
 
         with self._lock:
-            old = self.__class__._payloads[storage_key].get(layer_name)
+            payload_layers = self.__class__._payloads[storage_key]
+            packed = payload_layers.pop("_packed", None)
+            if packed is not None:
+                packed_bytes = _payload_nbytes(packed)
+                self.__class__._used_bytes -= packed_bytes
+                self.__class__._sizes[storage_key] -= packed_bytes
+                _free_any(packed, alloc)
+            old = payload_layers.get(layer_name)
             if old is not None:
                 old_bytes = _payload_nbytes(old)
                 self.__class__._used_bytes -= old_bytes
@@ -89,7 +104,7 @@ class CpuTensorPayloadStore:
                 # Free allocator-backed old payload
                 _free_if_allocator_backed(old, alloc)
             nbytes = _payload_nbytes(memory_obj)
-            self.__class__._payloads[storage_key][layer_name] = memory_obj
+            payload_layers[layer_name] = memory_obj
             self.__class__._sizes[storage_key] += nbytes
             self.__class__._used_bytes += nbytes
             self.__class__._touch(storage_key)
@@ -137,11 +152,15 @@ class CpuTensorPayloadStore:
             if not payload_layers:
                 return {}
             self.__class__._touch(storage_key)
-            results = {
-                layer_name: _payload_tensor(payload)
-                for layer_name in layer_names
-                if (payload := payload_layers.get(layer_name)) is not None
-            }
+            packed = payload_layers.get("_packed")
+            if isinstance(packed, _PackedPayload):
+                results = _unpack_layers(packed, layer_names)
+            else:
+                results = {
+                    layer_name: _payload_tensor(payload)
+                    for layer_name in layer_names
+                    if (payload := payload_layers.get(layer_name)) is not None
+                }
         # Only clone if we need to convert outside the lock
         if keep_cpu:
             return results
@@ -167,7 +186,11 @@ class CpuTensorPayloadStore:
         with self._lock:
             layers = list(self.__class__._layers)
             payload_layers = self.__class__._payloads.get(storage_key, {})
-            ok = bool(layers) and all(layer in payload_layers for layer in layers)
+            packed = payload_layers.get("_packed")
+            if isinstance(packed, _PackedPayload):
+                ok = bool(layers) and all(layer in packed.layer_order for layer in layers)
+            else:
+                ok = bool(layers) and all(layer in payload_layers for layer in layers)
         self._complete_cache[storage_key] = ok
         return ok
 
@@ -197,11 +220,13 @@ class CpuTensorPayloadStore:
             if not known or not all(layer in layers for layer in known):
                 return False
             sample_tensor = _payload_tensor(layers[known[0]])
+            if sample_tensor.ndim != 4:
+                return False
             nl = len(known)
             # block_size from [2, BS, NH, HS] — shape[1] is BS
-            bt = sample_tensor.shape[1] if sample_tensor.ndim >= 2 else 16
-            nh = sample_tensor.shape[-2] if sample_tensor.ndim >= 2 else 1
-            hs = sample_tensor.shape[-1] if sample_tensor.ndim >= 1 else 1
+            bt = sample_tensor.shape[1]
+            nh = sample_tensor.shape[-2]
+            hs = sample_tensor.shape[-1]
             dtype = sample_tensor.dtype
             shape = (2, nl, bt, nh * hs)
             total_bytes = 2 * nl * bt * nh * hs * sample_tensor.element_size()
@@ -216,13 +241,20 @@ class CpuTensorPayloadStore:
                 if mem is None:
                     return False
                 buf = mem.tensor
-                for li, name in enumerate(sorted(known)):
-                    buf[:, li, :, :] = layers[name].reshape(2, bt, nh * hs)
+                layer_order = tuple(sorted(known))
+                layer_shapes = {}
+                for li, name in enumerate(layer_order):
+                    tensor = _payload_tensor(layers[name])
+                    if tensor.shape[0] != 2 or tensor.shape[1] != bt:
+                        return False
+                    layer_shapes[name] = tuple(tensor.shape)
+                    buf[:, li, :, :] = tensor.reshape(2, bt, nh * hs)
             except Exception:
                 return False
             old_bytes = sum(_payload_nbytes(v) for v in layers.values())
-            nbytes = _payload_nbytes(mem)
-            self.__class__._payloads[storage_key] = {"_packed": mem}
+            packed = _PackedPayload(mem, layer_order, layer_shapes)
+            nbytes = _payload_nbytes(packed)
+            self.__class__._payloads[storage_key] = {"_packed": packed}
             self.__class__._sizes[storage_key] = nbytes
             self.__class__._used_bytes = max(0, self.__class__._used_bytes - old_bytes + nbytes)
             self.__class__._bump_version()
@@ -236,6 +268,8 @@ class CpuTensorPayloadStore:
             if packed is None:
                 return None
             self.__class__._touch(storage_key)
+            if isinstance(packed, _PackedPayload):
+                return _payload_tensor(packed.memory_obj)
             return _payload_tensor(packed)
 
     @classmethod
@@ -331,6 +365,8 @@ def _make_memory_obj(tensor: torch.Tensor) -> object:
 
 
 def _payload_tensor(payload: object) -> torch.Tensor:
+    if isinstance(payload, _PackedPayload):
+        return _payload_tensor(payload.memory_obj)
     # LMCache MemoryObj (PinMemoryAllocator) has .tensor
     raw = getattr(payload, "tensor", None)
     if raw is not None:
@@ -361,6 +397,8 @@ def _free_if_allocator_backed(payload: object, allocator: object | None) -> None
 
 def _free_any(payload: object, class_allocator: object | None = None) -> None:
     """Try to free a payload through its parent allocator or class-level allocator."""
+    if isinstance(payload, _PackedPayload):
+        payload = payload.memory_obj
     # First try the payload's own parent_allocator
     alloc = getattr(payload, "parent_allocator", None)
     if alloc is not None and callable(getattr(alloc, "free", None)):
@@ -378,7 +416,22 @@ def _free_any(payload: object, class_allocator: object | None = None) -> None:
 
 
 def _payload_nbytes(payload: object) -> int:
+    if isinstance(payload, _PackedPayload):
+        return _payload_nbytes(payload.memory_obj)
     get_size = getattr(payload, "get_size", None)
     if callable(get_size):
         return int(get_size())
     return _tensor_nbytes(_payload_tensor(payload))
+
+
+def _unpack_layers(packed: _PackedPayload, layer_names: list[str]) -> dict[str, torch.Tensor]:
+    buffer = _payload_tensor(packed.memory_obj)
+    order_index = {name: idx for idx, name in enumerate(packed.layer_order)}
+    results: dict[str, torch.Tensor] = {}
+    for layer_name in layer_names:
+        idx = order_index.get(layer_name)
+        shape = packed.layer_shapes.get(layer_name)
+        if idx is None or shape is None:
+            continue
+        results[layer_name] = buffer[:, idx, :, :].reshape(shape)
+    return results

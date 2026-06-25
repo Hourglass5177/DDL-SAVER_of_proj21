@@ -85,14 +85,161 @@ class SAVERCatalog:
     def __init__(self) -> None:
         pass
 
+    @classmethod
+    def clear_global_state(cls) -> None:
+        """Clear process-wide catalog state for tests and fresh benchmark runs."""
+        with cls._lock:
+            cls._records.clear()
+            cls._known_layers = frozenset()
+
     def set_known_layers(self, layers: Iterable[str]) -> None:
         """Set the full layer set required for a complete KV object."""
-        SAVERCatalog._known_layers = frozenset(str(layer) for layer in layers)
-        for record in SAVERCatalog._records.values():
-            if not record.expected_layers:
-                record.expected_layers = SAVERCatalog._known_layers
+        with SAVERCatalog._lock:
+            SAVERCatalog._known_layers = frozenset(str(layer) for layer in layers)
+            for record in SAVERCatalog._records.values():
+                if not record.expected_layers:
+                    record.expected_layers = SAVERCatalog._known_layers
 
     def ensure(
+        self,
+        key: str,
+        *,
+        expected_layers: Iterable[str] | None = None,
+        token_start: int = 0,
+        token_count: int = 0,
+        chunk_index: int = 0,
+        byte_size: int = 0,
+        metadata: dict | None = None,
+    ) -> CatalogRecord:
+        with SAVERCatalog._lock:
+            return self._ensure_unlocked(
+                key,
+                expected_layers=expected_layers,
+                token_start=token_start,
+                token_count=token_count,
+                chunk_index=chunk_index,
+                byte_size=byte_size,
+                metadata=metadata,
+            )
+
+    def get(self, key: str) -> CatalogRecord | None:
+        with SAVERCatalog._lock:
+            return SAVERCatalog._records.get(key)
+
+    def mark_layer_ready(
+        self,
+        key: str,
+        layer_name: str,
+        *,
+        tier: Tier = Tier.CPU,
+        byte_size: int = 0,
+    ) -> CatalogRecord:
+        with SAVERCatalog._lock:
+            record = self._ensure_unlocked(key, byte_size=byte_size)
+            if not record.expected_layers:
+                record.expected_layers = frozenset({layer_name})
+            record.complete_layers.add(layer_name)
+            record.tier = tier
+            if byte_size:
+                record.byte_size = max(record.byte_size, byte_size)
+            record.state = (
+                _READY_BY_TIER[tier]
+                if record.is_complete
+                else SAVERObjectState.STORING_TO_CPU
+            )
+            record.last_error = None
+            return record
+
+    def mark_ready(self, key: str, tier: Tier) -> CatalogRecord:
+        with SAVERCatalog._lock:
+            record = self._ensure_unlocked(key)
+            record.tier = tier
+            record.state = _READY_BY_TIER[tier]
+            record.last_error = None
+            return record
+
+    def begin_transition(self, key: str, state: SAVERObjectState) -> int:
+        with SAVERCatalog._lock:
+            record = self._ensure_unlocked(key)
+            record.generation += 1
+            record.state = state
+            record.last_error = None
+            return record.generation
+
+    def finish_transition(self, key: str, generation: int, tier: Tier) -> bool:
+        with SAVERCatalog._lock:
+            record = SAVERCatalog._records.get(key)
+            if record is None or record.generation != generation:
+                return False
+            record.tier = tier
+            record.state = _READY_BY_TIER[tier]
+            record.last_error = None
+            return True
+
+    def fail_transition(self, key: str, generation: int, error: str) -> bool:
+        with SAVERCatalog._lock:
+            record = SAVERCatalog._records.get(key)
+            if record is None or record.generation != generation:
+                return False
+            record.state = (
+                _READY_BY_TIER[record.tier]
+                if record.tier is not None
+                else SAVERObjectState.EVICTED
+            )
+            record.last_error = error
+            return True
+
+    def pin(self, key: str) -> bool:
+        with SAVERCatalog._lock:
+            record = SAVERCatalog._records.get(key)
+            if record is None or not record.is_loadable:
+                return False
+            record.pin_count += 1
+            return True
+
+    def unpin(self, key: str) -> None:
+        with SAVERCatalog._lock:
+            record = SAVERCatalog._records.get(key)
+            if record is not None:
+                record.pin_count = max(0, record.pin_count - 1)
+
+    def mark_evicted(self, key: str) -> None:
+        with SAVERCatalog._lock:
+            record = self._ensure_unlocked(key)
+            record.tier = None
+            record.state = SAVERObjectState.EVICTED
+            record.pin_count = 0
+
+    def count_complete_prefix(self, keys: Iterable[str]) -> int:
+        with SAVERCatalog._lock:
+            count = 0
+            for key in keys:
+                record = SAVERCatalog._records.get(key)
+                if record is None or not record.is_loadable:
+                    break
+                count += 1
+            return count
+
+    def snapshot(self) -> dict[str, dict]:
+        with SAVERCatalog._lock:
+            return {
+                key: {
+                    "state": record.state.value,
+                    "tier": record.tier.name if record.tier is not None else None,
+                    "complete_layers": sorted(record.complete_layers),
+                    "expected_layers": sorted(record.expected_layers),
+                    "generation": record.generation,
+                    "pin_count": record.pin_count,
+                    "byte_size": record.byte_size,
+                    "token_start": record.token_start,
+                    "token_count": record.token_count,
+                    "chunk_index": record.chunk_index,
+                    "last_error": record.last_error,
+                }
+                for key, record in sorted(SAVERCatalog._records.items())
+            }
+
+    def _ensure_unlocked(
         self,
         key: str,
         *,
@@ -126,101 +273,3 @@ class SAVERCatalog:
         if metadata:
             record.metadata.update(metadata)
         return record
-
-    def get(self, key: str) -> CatalogRecord | None:
-        return SAVERCatalog._records.get(key)
-
-    def mark_layer_ready(
-        self,
-        key: str,
-        layer_name: str,
-        *,
-        tier: Tier = Tier.CPU,
-        byte_size: int = 0,
-    ) -> CatalogRecord:
-        record = self.ensure(key, byte_size=byte_size)
-        if not record.expected_layers:
-            record.expected_layers = frozenset({layer_name})
-        record.complete_layers.add(layer_name)
-        record.tier = tier
-        if byte_size:
-            record.byte_size = max(record.byte_size, byte_size)
-        record.state = _READY_BY_TIER[tier] if record.is_complete else SAVERObjectState.STORING_TO_CPU
-        record.last_error = None
-        return record
-
-    def mark_ready(self, key: str, tier: Tier) -> CatalogRecord:
-        record = self.ensure(key)
-        record.tier = tier
-        record.state = _READY_BY_TIER[tier]
-        record.last_error = None
-        return record
-
-    def begin_transition(self, key: str, state: SAVERObjectState) -> int:
-        record = self.ensure(key)
-        record.generation += 1
-        record.state = state
-        record.last_error = None
-        return record.generation
-
-    def finish_transition(self, key: str, generation: int, tier: Tier) -> bool:
-        record = self.get(key)
-        if record is None or record.generation != generation:
-            return False
-        record.tier = tier
-        record.state = _READY_BY_TIER[tier]
-        record.last_error = None
-        return True
-
-    def fail_transition(self, key: str, generation: int, error: str) -> bool:
-        record = self.get(key)
-        if record is None or record.generation != generation:
-            return False
-        record.state = _READY_BY_TIER[record.tier] if record.tier is not None else SAVERObjectState.EVICTED
-        record.last_error = error
-        return True
-
-    def pin(self, key: str) -> bool:
-        record = self.get(key)
-        if record is None or not record.is_loadable:
-            return False
-        record.pin_count += 1
-        return True
-
-    def unpin(self, key: str) -> None:
-        record = self.get(key)
-        if record is not None:
-            record.pin_count = max(0, record.pin_count - 1)
-
-    def mark_evicted(self, key: str) -> None:
-        record = self.ensure(key)
-        record.tier = None
-        record.state = SAVERObjectState.EVICTED
-        record.pin_count = 0
-
-    def count_complete_prefix(self, keys: Iterable[str]) -> int:
-        count = 0
-        for key in keys:
-            record = self.get(key)
-            if record is None or not record.is_loadable:
-                break
-            count += 1
-        return count
-
-    def snapshot(self) -> dict[str, dict]:
-        return {
-            key: {
-                "state": record.state.value,
-                "tier": record.tier.name if record.tier is not None else None,
-                "complete_layers": sorted(record.complete_layers),
-                "expected_layers": sorted(record.expected_layers),
-                "generation": record.generation,
-                "pin_count": record.pin_count,
-                "byte_size": record.byte_size,
-                "token_start": record.token_start,
-                "token_count": record.token_count,
-                "chunk_index": record.chunk_index,
-                "last_error": record.last_error,
-            }
-            for key, record in sorted(SAVERCatalog._records.items())
-        }

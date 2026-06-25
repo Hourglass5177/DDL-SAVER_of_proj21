@@ -101,6 +101,7 @@ class SAVERRuntime:
         priority: float = 0.0,
         deadline_ms: int | None = None,
         reason: str = "",
+        metadata: dict | None = None,
     ) -> int | None:
         generation = self.catalog.begin_transition(key, state)
         deadline_ns = None
@@ -117,6 +118,7 @@ class SAVERRuntime:
                 deadline_ns=deadline_ns,
                 byte_size=record.byte_size,
                 reason=reason,
+                metadata=dict(metadata or {}),
             )
         )
 
@@ -124,13 +126,15 @@ class SAVERRuntime:
         job = self.movement.complete(job_id)
         if job is None:
             return False
-        return self.catalog.finish_transition(job.key, job.generation, job.target_tier)
+        catalog_key = str(job.metadata.get("catalog_key", job.key))
+        return self.catalog.finish_transition(catalog_key, job.generation, job.target_tier)
 
     def fail_transition(self, job_id: int, error: str) -> bool:
         job = self.movement.fail(job_id)
         if job is None:
             return False
-        return self.catalog.fail_transition(job.key, job.generation, error)
+        catalog_key = str(job.metadata.get("catalog_key", job.key))
+        return self.catalog.fail_transition(catalog_key, job.generation, error)
 
     def stats(self) -> dict:
         return {

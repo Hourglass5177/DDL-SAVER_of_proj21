@@ -192,6 +192,8 @@ class PinnedStreamCopyAdapter(GpuCopyAdapter):
         self._fail_count = 0
 
     def _ensure_stream(self) -> torch.cuda.Stream:
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA stream copy requested but CUDA is unavailable")
         if self._stream is None:
             self._stream = torch.cuda.Stream()
         return self._stream
@@ -208,14 +210,25 @@ class PinnedStreamCopyAdapter(GpuCopyAdapter):
         self,
         copies: list[tuple[torch.Tensor, int, torch.Tensor]],
     ) -> int:
+        if not copies:
+            return 0
+        use_stream = torch.cuda.is_available() and any(
+            kv_cache.device.type == "cuda" for kv_cache, _, _ in copies
+        )
         ok = 0
-        stream = self._ensure_stream()
-        with torch.cuda.stream(stream):
+        ctx = torch.cuda.stream(self._ensure_stream()) if use_stream else contextlib.nullcontext()
+        with ctx:
             for kv_cache, block_id, tensor in copies:
                 try:
-                    kv_cache[block_id].copy_(tensor, non_blocking=True)
+                    target = tensor
+                    if target.dtype != kv_cache.dtype:
+                        target = target.to(dtype=kv_cache.dtype)
+                    if target.device != kv_cache.device:
+                        target = target.to(device=kv_cache.device, non_blocking=use_stream)
+                    kv_cache[block_id].copy_(target, non_blocking=use_stream)
                     ok += 1
-                    self._pending += 1
+                    if use_stream:
+                        self._pending += 1
                 except (RuntimeError, IndexError, ValueError):
                     self._fail_count += 1
         self._copy_count += ok
@@ -270,6 +283,14 @@ class BatchedCppCopyAdapter(GpuCopyAdapter):
             dsts.append(kv_cache[block_id])
             srcs.append(tensor)
         try:
+            normalized: list[tuple[torch.Tensor, torch.Tensor]] = []
+            for dst, src in zip(dsts, srcs):
+                target = src
+                if target.dtype != dst.dtype:
+                    target = target.to(dtype=dst.dtype)
+                normalized.append((dst, target))
+            dsts = [dst for dst, _ in normalized]
+            srcs = [src for _, src in normalized]
             ok = self._get_copier().copy_batch(dsts, srcs)
             self._copy_count += ok
             return ok
@@ -286,7 +307,11 @@ class BatchedCppCopyAdapter(GpuCopyAdapter):
             return ok
 
     def wait(self) -> None:
-        pass  # synchronous — copy_batch enqueues on default stream
+        if self._copier is not None:
+            try:
+                self._copier.wait()
+            except Exception:
+                pass
 
     def stats(self) -> dict[str, Any]:
         return {"copies": self._copy_count, "fails": self._fail_count}
@@ -326,10 +351,18 @@ class BatchedMemcpyAdapter(GpuCopyAdapter):
             src_ptrs: list[int] = []
             dst_ptrs: list[int] = []
             sz: list[int] = []
+            keepalive: list[torch.Tensor] = []
             for kv_cache, block_id, tensor in copies:
-                src_ptrs.append(tensor.data_ptr())
-                dst_ptrs.append(kv_cache[block_id].data_ptr())
-                sz.append(tensor.numel() * tensor.element_size())
+                dst = kv_cache[block_id]
+                target = tensor
+                if target.dtype != dst.dtype:
+                    target = target.to(dtype=dst.dtype)
+                if target.device != dst.device:
+                    target = target.to(device=dst.device)
+                keepalive.append(target)
+                src_ptrs.append(target.data_ptr())
+                dst_ptrs.append(dst.data_ptr())
+                sz.append(target.numel() * target.element_size())
             batched_memcpy(src_ptrs, dst_ptrs, sz)
             ok = len(copies)
         except Exception:

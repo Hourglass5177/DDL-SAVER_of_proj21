@@ -108,7 +108,10 @@ class SAVERLoadingPolicy(Proj21LoadingPolicy):
             decision = load_cost_us <= recompute_cost_us * effective_margin
 
         # EG exploration
-        if not costs_unavailable and random.random() < self.exploration_rate:
+        boundary = recompute_cost_us * effective_margin
+        ratio = load_cost_us / max(1e-6, boundary)
+        near_boundary = 0.5 <= ratio <= 2.0
+        if not costs_unavailable and near_boundary and random.random() < self.exploration_rate:
             decision = not decision
 
         self._total_decisions += 1

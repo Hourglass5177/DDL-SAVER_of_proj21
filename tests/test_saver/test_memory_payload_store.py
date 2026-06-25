@@ -3,6 +3,25 @@ import torch
 from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
 
 
+class _FakeMemoryObj:
+    def __init__(self, tensor):
+        self.tensor = tensor
+
+    def get_size(self):
+        return self.tensor.numel() * self.tensor.element_size()
+
+
+class _FakeAllocator:
+    def __init__(self):
+        self.freed = []
+
+    def allocate(self, shape, dtype, *_args):
+        return _FakeMemoryObj(torch.empty(tuple(shape), dtype=dtype))
+
+    def free(self, obj):
+        self.freed.append(obj)
+
+
 def test_memory_payload_store_round_trip_without_files(tmp_path):
     CpuTensorPayloadStore.clear_global_state()
     store = CpuTensorPayloadStore(str(tmp_path))
@@ -77,3 +96,40 @@ def test_memory_payload_store_loads_many_layers_in_one_lookup():
     assert set(loaded) == {"layer.0", "layer.1"}
     assert torch.equal(loaded["layer.0"], torch.ones(1))
     assert torch.equal(loaded["layer.1"], torch.ones(1) * 2)
+
+
+def test_memory_payload_store_packed_block_remains_complete_and_loadable():
+    CpuTensorPayloadStore.clear_global_state()
+    store = CpuTensorPayloadStore(allocator=_FakeAllocator())
+    store.set_known_layers(["layer.0", "layer.1"])
+    layer0 = torch.arange(2 * 3 * 2 * 4, dtype=torch.float32).reshape(2, 3, 2, 4)
+    layer1 = layer0 + 100
+
+    assert store.save_block_layer("k0", "layer.0", layer0)
+    assert store.save_block_layer("k0", "layer.1", layer1)
+    assert store.try_pack_contiguous("k0")
+
+    assert store.has_complete_block("k0")
+    packed = store.load_packed_block("k0")
+    loaded = store.load_block_layers("k0", ["layer.0", "layer.1"], keep_cpu=True)
+
+    assert packed is not None
+    assert packed.shape == (2, 2, 3, 8)
+    assert torch.equal(loaded["layer.0"], layer0)
+    assert torch.equal(loaded["layer.1"], layer1)
+
+
+def test_memory_payload_store_new_layer_invalidates_old_packed_layout():
+    CpuTensorPayloadStore.clear_global_state()
+    allocator = _FakeAllocator()
+    store = CpuTensorPayloadStore(allocator=allocator)
+    store.set_known_layers(["layer.0"])
+    original = torch.zeros(2, 3, 2, 4)
+    replacement = torch.ones(2, 3, 2, 4)
+
+    assert store.save_block_layer("k0", "layer.0", original)
+    assert store.try_pack_contiguous("k0")
+    assert store.save_block_layer("k0", "layer.0", replacement)
+
+    assert store.load_packed_block("k0") is None
+    assert torch.equal(store.load_block_layer("k0", "layer.0"), replacement)

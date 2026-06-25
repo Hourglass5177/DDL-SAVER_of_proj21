@@ -38,15 +38,15 @@ python -m pytest -q
 - **SAVER-v2内存payload store**：v2单进程smoke不再写`.pt`文件，`pt_files_added: 224 -> 0`，同配置12/12请求成功。
 - **内存store审查修复**：修复跨实例complete cache陈旧问题，增加容量/LRU控制，并把内部payload包装为LMCache `TensorMemoryObj`风格对象。
 - **SAVER-v2块级批量load接口**：v2新增`load_block_layers()`并改为block-major load，真实smoke 12/12成功、exact match、`pt_files_added=0`。
+- **SAVER-v2正确性修复**：034阶段修复request生命周期、catalog加锁、packed布局完整性、SSD layer-key迁移、copy adapter语义和加载策略随机性；`python -m pytest -q`为448 passed，最新`saver-v2` smoke 12/12成功、exact match、`pt_files_added=0`。
 - **异步保存计数修复**：保存成功回调用于更新runtime和FTRL计数，避免临时list计数器无法回写。
 - LMCache兼容路径保留作策略试验台和外部基线。
 
 ### ⚠️ 待完成
 
 - Async保存优化后的benchmark重跑验证。
-- v2数据面替换：用LMCache-derived MemoryObj/GPU connector/CPU backend批量路径替代逐block/layer `.pt` 热路径。
-- v2继续替换LMCache allocator/GPU connector；当前已完成MemoryObj风格包装、容量控制和块级批量load接口，但还没有接入LMCache大块allocator和真正GPU批量copy。
-- SSD层端到端loading（connector当前仅用CPU层）。
+- v2性能数据面替换：packed payload、C++ batch copy和LMCache-derived `multi_layer_kv_transfer`已经有实验边界，但默认关闭，必须先做CUDA形状测试和小矩阵验证。
+- SSD层真实长压测和SSD load性能验证。
 - 消融实验（gate off, FTRL off, SSD off）。
 - 比赛PPT、演示视频、系统开销报告。
 
@@ -176,7 +176,7 @@ python src/runtime/proj21_lmcache_bench.py \
   --gpu 0.55
 ```
 
-注意：`saver`是v1真实系统基线，`saver-v2`目前完成控制面、入口、单进程内存payload store和块级批量load接口；还没有接入最终LMCache allocator/GPU connector数据面。
+注意：`saver`是v1真实系统基线，`saver-v2`目前完成控制面、入口、单进程内存payload store、块级批量load接口和034正确性修复。packed payload、C++ batch copy和LMCache `multi_layer_kv_transfer`仍是显式opt-in实验路径，不是默认稳定数据面。
 
 ## 下一步
 
