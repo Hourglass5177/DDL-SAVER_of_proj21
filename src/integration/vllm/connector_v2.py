@@ -16,7 +16,7 @@ from vllm.logger import init_logger
 
 from src.integration.vllm.connector import SAVERConnector, SAVERRequestMeta
 from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
-from src.saver.dataplane.gpu_copy import GpuCopyAdapter, PerLayerCopyAdapter
+from src.saver.dataplane.gpu_copy import GpuCopyAdapter, PinnedStreamCopyAdapter
 
 logger = init_logger(__name__)
 
@@ -43,7 +43,7 @@ class SAVERConnectorV2(SAVERConnector):
             capacity_bytes=cpu_capacity_bytes,
             allocator=allocator,
         )
-        self._gpu_copy: GpuCopyAdapter = PerLayerCopyAdapter()
+        self._gpu_copy: GpuCopyAdapter = PinnedStreamCopyAdapter()
 
     def _load_from_ssd(
         self,
@@ -78,32 +78,38 @@ class SAVERConnectorV2(SAVERConnector):
         return result
 
     def _load_request_blocks(self, request: SAVERRequestMeta) -> int:
-        """Block-major v2 load path via pluggable GPU copy adapter.
+        """Block-major v2 load — CPU tensors + single-stream GPU batch.
 
-        The v1 connector loads layer-major and asks the payload store once per
-        (block, layer).  The v2 memory store can return all layers for a block
-        in one lookup; the copy adapter handles GPU transfers.
+        Phase 1: load all blocks as CPU tensors via ``keep_cpu=True``.
+        Phase 2: submit all (kv_cache, block_id, cpu_tensor) pairs to
+        the copy adapter, which queues them on a CUDA stream with
+        ``non_blocking=True`` and syncs once.
         """
-        loaded = 0
         layer_names = list(self._kv_caches)
         load_many = getattr(self._payload_store, "load_block_layers", None)
         if not callable(load_many):
             return super()._load_request_blocks(request)
 
+        pending: list[tuple[torch.Tensor, int, torch.Tensor]] = []
         for block_id, storage_key in zip(request.block_ids, request.storage_keys):
             if block_id < 0:
                 continue
-            tensors = load_many(storage_key, layer_names)
+            tensors = load_many(storage_key, layer_names, keep_cpu=True)
             if not tensors:
                 tensors = self._load_from_ssd(storage_key, layer_names)
             if not tensors:
                 continue
-            for layer_name, tensor in tensors.items():
+            for layer_name, cpu_tensor in tensors.items():
                 kv_cache = self._kv_caches.get(layer_name)
                 if kv_cache is None or block_id >= kv_cache.shape[0]:
                     continue
-                if self._gpu_copy.copy_one(kv_cache, block_id, tensor):
-                    loaded += 1
+                if cpu_tensor.dtype != kv_cache.dtype:
+                    cpu_tensor = cpu_tensor.to(dtype=kv_cache.dtype)
+                pending.append((kv_cache, block_id, cpu_tensor))
+
+        loaded = 0
+        if pending:
+            loaded = self._gpu_copy.copy_batch(pending)
         self._gpu_copy.wait()
         return loaded
         return loaded
