@@ -270,10 +270,16 @@ class SAVERConnector(KVConnectorBase_V1):
 
     def request_finished(self, request: Any, block_ids: list[int]
                          ) -> tuple[bool, Any]:
-        rid = getattr(request, 'request_id', None)
-        if rid is not None:
+        rid = str(getattr(request, 'request_id', '') or '')
+        if rid:
             # V2: unpin and evict from catalog; v1 coordinator tracks tier storage
-            mapping = self._request_block_id_to_key.get(str(rid), {})
+            mapping = self._request_block_id_to_key.pop(rid, {})
+            self._request_keys.pop(rid, None)
+            self._request_block_ids.pop(rid, None)
+            # Clean store cursors for finished request
+            for cursor_key in list(self._store_cursors):
+                if cursor_key.startswith(f"{rid}|"):
+                    del self._store_cursors[cursor_key]
             for bid in (block_ids or []):
                 key = mapping.get(bid)
                 if key is not None:

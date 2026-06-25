@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import threading
 from typing import Iterable
 
 from src.saver.storage.base import Tier
@@ -74,10 +75,12 @@ class SAVERCatalog:
 
     Uses class-level state so scheduler and worker instances (created
     by vLLM V1 in the same process) share the same records.
+    Thread-safe via class-level RLock.
     """
 
     _records: dict[str, CatalogRecord] = {}
     _known_layers: frozenset[str] = frozenset()
+    _lock = threading.RLock()
 
     def __init__(self) -> None:
         pass

@@ -67,13 +67,7 @@ class SAVERConnectorV2(SAVERConnector):
             tensor = _deserialize_kv_block(payload)
             if tensor is None:
                 continue
-            # Convert to GPU
-            kv_cache = self._kv_caches.get(layer_name)
-            if kv_cache is not None:
-                if tensor.dtype != kv_cache.dtype:
-                    tensor = tensor.to(dtype=kv_cache.dtype)
-                if tensor.device != kv_cache.device:
-                    tensor = tensor.to(device=kv_cache.device)
+            # Keep on CPU — the adapter handles GPU transfer in batch
             result[layer_name] = tensor
         return result
 
