@@ -208,20 +208,10 @@ class PinnedStreamCopyAdapter(GpuCopyAdapter):
         self,
         copies: list[tuple[torch.Tensor, int, torch.Tensor]],
     ) -> int:
-        # Pre-pin CPU tensors outside stream (pin_memory is CPU-side)
-        prepared: list[tuple[torch.Tensor, int, torch.Tensor]] = []
-        for kv_cache, block_id, tensor in copies:
-            if tensor.device.type == "cpu" and not tensor.is_pinned():
-                try:
-                    tensor = tensor.pin_memory()
-                except Exception:
-                    pass
-            prepared.append((kv_cache, block_id, tensor))
-
         ok = 0
         stream = self._ensure_stream()
         with torch.cuda.stream(stream):
-            for kv_cache, block_id, tensor in prepared:
+            for kv_cache, block_id, tensor in copies:
                 try:
                     kv_cache[block_id].copy_(tensor, non_blocking=True)
                     ok += 1
