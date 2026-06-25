@@ -110,9 +110,7 @@ class CpuTensorPayloadStore:
             if tensor is None:
                 return None
             self.__class__._touch(storage_key)
-            # Clone while locked — prevents use-after-free if another thread
-            # evicts this block between lock release and device conversion.
-            result = _payload_tensor(tensor).clone()
+            result = _payload_tensor(tensor).clone()  # safe: clone under lock
         if dtype is not None and result.dtype != dtype:
             result = result.to(dtype=dtype)
         if device is not None and result.device != torch.device(device):
@@ -139,14 +137,17 @@ class CpuTensorPayloadStore:
             if not payload_layers:
                 return {}
             self.__class__._touch(storage_key)
-            # Clone while locked — prevents use-after-free during conversion
             results = {
-                layer_name: _payload_tensor(payload).clone()
+                layer_name: _payload_tensor(payload)
                 for layer_name in layer_names
                 if (payload := payload_layers.get(layer_name)) is not None
             }
+        # Only clone if we need to convert outside the lock
         if keep_cpu:
             return results
+        # Safe path: clone under lock, convert outside
+        with self._lock:
+            results = {k: _payload_tensor(v).clone() for k, v in results.items()}
         converted: dict[str, torch.Tensor] = {}
         target_device = torch.device(device) if device is not None else None
         for layer_name, tensor in results.items():
