@@ -19,7 +19,7 @@ def load_results(path: str = "tmp/saver_bench/matrix_results.json") -> list[dict
 
 
 def _mode_label(mode: str) -> str:
-    return {"saver": "SAVER (CPU+SSD)", "lmcache-cpu": "LMCache CPU", "apc": "vLLM APC"}.get(mode, mode)
+    return {"saver": "SAVER v1 (CPU+SSD)", "saver-v2": "SAVER v2 (CPU+SSD)", "lmcache-cpu": "LMCache CPU", "apc": "vLLM APC"}.get(mode, mode)
 
 
 def analyse(results: list[dict]) -> dict[str, Any]:
@@ -108,7 +108,7 @@ def analyse(results: list[dict]) -> dict[str, Any]:
     report["competition_metrics"] = {
         "kv_cache_hit_rate": {
             mode: report["per_mode"].get(mode, {}).get("cache_hit_warm_mean", 0)
-            for mode in ["saver", "lmcache-cpu", "apc"]
+            for mode in ["saver-v2", "lmcache-cpu", "apc"]
         },
         "average_access_latency": {
             mode: {
@@ -116,19 +116,19 @@ def analyse(results: list[dict]) -> dict[str, Any]:
                 "warm_ttft_ms": round(mean([e["ttft_warm_ms"] for e in by_mode[mode]]), 1) if by_mode[mode] else 0,
                 "ttft_ratio": report["per_mode"].get(mode, {}).get("ttft_ratio_mean", 1),
             }
-            for mode in ["saver", "lmcache-cpu", "apc"]
+            for mode in ["saver-v2", "lmcache-cpu", "apc"]
         },
         "context_extension": {
             mode: report["per_mode"].get(mode, {}).get("context_extension_mean", 0)
-            for mode in ["saver", "lmcache-cpu", "apc"]
+            for mode in ["saver-v2", "lmcache-cpu", "apc"]
         },
         "throughput": {
             mode: report["per_mode"].get(mode, {}).get("throughput_mean", 0)
-            for mode in ["saver", "lmcache-cpu", "apc"]
+            for mode in ["saver-v2", "lmcache-cpu", "apc"]
         },
         "output_correctness": {
             mode: report["per_mode"].get(mode, {}).get("exact_match_rate", 0)
-            for mode in ["saver", "lmcache-cpu", "apc"]
+            for mode in ["saver-v2", "lmcache-cpu", "apc"]
         },
     }
 
