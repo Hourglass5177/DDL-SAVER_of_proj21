@@ -494,7 +494,7 @@ _MATRIX_CONTEXT_LENS = [1024, 2048, 4096]
 # 1.7B on 8GB: 0.55=min viable, 0.75=near max
 _MATRIX_GPU_UTILS = [0.55, 0.65, 0.75]
 _MATRIX_OUTPUT_LENS = [16, 128]   # short-answer + long-answer
-_MATRIX_MODES = ["saver", "saver-v2", "lmcache-cpu", "apc"]
+_MATRIX_MODES = ["saver-v2", "lmcache-cpu", "apc"]
 
 
 async def _run_matrix(args: argparse.Namespace) -> None:
