@@ -110,7 +110,9 @@ class CpuTensorPayloadStore:
             if tensor is None:
                 return None
             self.__class__._touch(storage_key)
-            result = _payload_tensor(tensor)
+            # Clone while locked — prevents use-after-free if another thread
+            # evicts this block between lock release and device conversion.
+            result = _payload_tensor(tensor).clone()
         if dtype is not None and result.dtype != dtype:
             result = result.to(dtype=dtype)
         if device is not None and result.device != torch.device(device):
@@ -137,8 +139,9 @@ class CpuTensorPayloadStore:
             if not payload_layers:
                 return {}
             self.__class__._touch(storage_key)
+            # Clone while locked — prevents use-after-free during conversion
             results = {
-                layer_name: _payload_tensor(payload)
+                layer_name: _payload_tensor(payload).clone()
                 for layer_name in layer_names
                 if (payload := payload_layers.get(layer_name)) is not None
             }
@@ -287,7 +290,10 @@ def _free_if_allocator_backed(payload: object, allocator: object | None) -> None
     if allocator is None:
         return
     if hasattr(payload, "parent_allocator") and payload.parent_allocator is not None:
-        payload.parent_allocator.free(payload)
+        try:
+            payload.parent_allocator.free(payload)
+        except Exception:
+            pass
         return
     if hasattr(payload, "tensor") and callable(getattr(allocator, "free", None)):
         try:
