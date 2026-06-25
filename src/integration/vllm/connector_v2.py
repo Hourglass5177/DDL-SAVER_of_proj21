@@ -72,13 +72,7 @@ class SAVERConnectorV2(SAVERConnector):
         return result
 
     def _load_request_blocks(self, request: SAVERRequestMeta) -> int:
-        """Block-major v2 load — CPU tensors + single-stream GPU batch.
-
-        Phase 1: load all blocks as CPU tensors via ``keep_cpu=True``.
-        Phase 2: submit all (kv_cache, block_id, cpu_tensor) pairs to
-        the copy adapter, which queues them on a CUDA stream with
-        ``non_blocking=True`` and syncs once.
-        """
+        """Block-major v2 load — CPU tensors + single-stream GPU batch."""
         layer_names = list(self._kv_caches)
         load_many = getattr(self._payload_store, "load_block_layers", None)
         if not callable(load_many):
@@ -105,7 +99,6 @@ class SAVERConnectorV2(SAVERConnector):
         if pending:
             loaded = self._gpu_copy.copy_batch(pending)
         self._gpu_copy.wait()
-        return loaded
         return loaded
 
 
