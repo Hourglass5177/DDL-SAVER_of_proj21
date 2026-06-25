@@ -34,6 +34,31 @@ class AsyncSaver:
         )
         self._futures: list[Future] = []
 
+    def submit_batch(
+        self,
+        entries: list[
+            tuple[
+                "torch.Tensor",   # block_tensor (already .cpu().contiguous())
+                str,               # storage_key_base
+                str,               # layer_name
+                "FilePayloadStore", # payload_store
+                "TieredStorageManager", # storage
+                "GhostTracker",    # ghost
+                int,               # ftrl_group
+                int,               # token_start
+                "Callable[[str, str, int], None] | None",  # on_success
+            ]
+        ],
+    ) -> None:
+        """Enqueue multiple (block, layer) pairs at once."""
+        for entry in entries:
+            block_tensor, skb, ln, ps, st, g, fg, ts, cb = entry
+            fut = self._executor.submit(
+                _persist_one_block,
+                block_tensor, skb, ln, ps, st, g, fg, ts, cb,
+            )
+            self._futures.append(fut)
+
     def submit(
         self,
         block_tensor: "torch.Tensor",          # already .cpu().contiguous()
