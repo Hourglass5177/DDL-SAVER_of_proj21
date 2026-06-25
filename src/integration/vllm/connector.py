@@ -460,26 +460,29 @@ class SAVERConnector(KVConnectorBase_V1):
         if not payload_entries:
             return
 
-        # V2 store admission: ask the policy engine whether this block
-        # is worth persisting (reuse probability, tier pressure, cost).
-        # Skipped blocks are simply not handed to the async saver.
-        admitted_entries: list[tuple[int, str]] = []
-        for block_id, storage_key_base in payload_entries:
-            from src.saver.runtime.policy_engine import PolicySignals
-            signals = PolicySignals(
-                key=storage_key_base,
-                token_start=block_id * self._geometry.block_size,
-                token_count=self._geometry.block_size,
-                cpu_pressure=self._coordinator._evicting_cpu and 0.85 or 0.3,
-                gpu_pressure=self._coordinator._evicting_gpu and 0.85 or 0.3,
-            )
-            decision = self._runtime.policy.decide_store(signals)
-            if decision.admit:
-                admitted_entries.append((block_id, storage_key_base))
-        if not admitted_entries:
-            return
+        # V2 store admission: worker-side saves unconditionally (the
+        # scheduler has already decided to route this request here).
+        # Only run the policy gate on the scheduler side.
+        store_entries = payload_entries
+        if self._role != KVConnectorRole.WORKER:
+            admitted: list[tuple[int, str]] = []
+            for block_id, storage_key_base in payload_entries:
+                from src.saver.runtime.policy_engine import PolicySignals
+                signals = PolicySignals(
+                    key=storage_key_base,
+                    token_start=block_id * self._geometry.block_size,
+                    token_count=self._geometry.block_size,
+                    cpu_pressure=self._coordinator._evicting_cpu and 0.85 or 0.3,
+                    gpu_pressure=self._coordinator._evicting_gpu and 0.85 or 0.3,
+                )
+                decision = self._runtime.policy.decide_store(signals)
+                if decision.admit:
+                    admitted.append((block_id, storage_key_base))
+            if not admitted:
+                return
+            store_entries = admitted
 
-        for block_id, storage_key_base in admitted_entries:
+        for block_id, storage_key_base in store_entries:
             block_tensor = self._extract_block_tensor(kv_layer, block_id)
             if block_tensor is None:
                 continue
