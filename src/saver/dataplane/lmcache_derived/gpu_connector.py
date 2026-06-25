@@ -77,7 +77,7 @@ def load_contiguous_to_gpu(
         device,
         page_buffer_size,
         lmc_ops.TransferDirection.H2D,
-        lmc_ops.GPUKVFormat.NL_X_TWO_NB_BS_NH_HS,
+        lmc_ops.GPUKVFormat(2)  # NL_X_NB_TWO_BS_NH_HS — [NB,2,BS,NH,HS],
         block_size=block_size,
         head_size=head_size,
     )
@@ -118,7 +118,7 @@ def save_gpu_to_contiguous(
         device,
         page_buffer_size,
         lmc_ops.TransferDirection.D2H,
-        lmc_ops.GPUKVFormat.NL_X_TWO_NB_BS_NH_HS,
+        lmc_ops.GPUKVFormat(2)  # NL_X_NB_TWO_BS_NH_HS — [NB,2,BS,NH,HS],
         block_size=block_size,
         head_size=head_size,
     )
