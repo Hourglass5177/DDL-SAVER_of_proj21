@@ -230,6 +230,68 @@ class PinnedStreamCopyAdapter(GpuCopyAdapter):
         return {"copies": self._copy_count, "fails": self._fail_count, "pending": self._pending}
 
 
+class BatchedCppCopyAdapter(GpuCopyAdapter):
+    """C++-level batch copy — 224 copies in one C++ call.
+
+    Eliminates Python-loop overhead (~10ms) by moving the copy loop
+    into a compiled C++ extension.  Each ``copy_(non_blocking=True)``
+    is enqueued on the default CUDA stream in C++ (function call
+    overhead ~nanoseconds vs Python ~microseconds).
+    """
+
+    def __init__(self) -> None:
+        self._copy_count = 0
+        self._fail_count = 0
+        self._copier = None
+
+    def _get_copier(self):
+        if self._copier is None:
+            from src.saver.dataplane.batch_copy_ext import BatchCopyExt
+            self._copier = BatchCopyExt()
+        return self._copier
+
+    def copy_one(
+        self,
+        kv_cache: torch.Tensor,
+        block_id: int,
+        tensor: torch.Tensor,
+    ) -> bool:
+        return self.copy_batch([(kv_cache, block_id, tensor)]) == 1
+
+    def copy_batch(
+        self,
+        copies: list[tuple[torch.Tensor, int, torch.Tensor]],
+    ) -> int:
+        if not copies:
+            return 0
+        dsts: list[torch.Tensor] = []
+        srcs: list[torch.Tensor] = []
+        for kv_cache, block_id, tensor in copies:
+            dsts.append(kv_cache[block_id])
+            srcs.append(tensor)
+        try:
+            ok = self._get_copier().copy_batch(dsts, srcs)
+            self._copy_count += ok
+            return ok
+        except Exception:
+            # Fallback: Python loop
+            ok = 0
+            for dst, src in zip(dsts, srcs):
+                try:
+                    dst.copy_(src, non_blocking=True)
+                    ok += 1
+                except (RuntimeError, IndexError, ValueError):
+                    self._fail_count += 1
+            self._copy_count += ok
+            return ok
+
+    def wait(self) -> None:
+        pass  # synchronous — copy_batch enqueues on default stream
+
+    def stats(self) -> dict[str, Any]:
+        return {"copies": self._copy_count, "fails": self._fail_count}
+
+
 class BatchedMemcpyAdapter(GpuCopyAdapter):
     """Batch CPU→GPU transfer via LMCache ``batched_memcpy``.
 
