@@ -16,7 +16,7 @@ from vllm.logger import init_logger
 
 from src.integration.vllm.connector import SAVERConnector, SAVERRequestMeta
 from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
-from src.saver.dataplane.gpu_copy import GpuCopyAdapter, CudaStreamCopyAdapter
+from src.saver.dataplane.gpu_copy import GpuCopyAdapter, PerLayerCopyAdapter, BatchedMemcpyAdapter
 
 logger = init_logger(__name__)
 
@@ -43,7 +43,7 @@ class SAVERConnectorV2(SAVERConnector):
             capacity_bytes=cpu_capacity_bytes,
             allocator=allocator,
         )
-        self._gpu_copy: GpuCopyAdapter = CudaStreamCopyAdapter()
+        self._gpu_copy: GpuCopyAdapter = PerLayerCopyAdapter()
 
     def _load_from_ssd(
         self,
