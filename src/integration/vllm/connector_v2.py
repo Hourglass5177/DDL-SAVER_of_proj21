@@ -16,7 +16,7 @@ from vllm.logger import init_logger
 
 from src.integration.vllm.connector import SAVERConnector, SAVERRequestMeta
 from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
-from src.saver.dataplane.gpu_copy import GpuCopyAdapter, PerLayerCopyAdapter, BatchedMemcpyAdapter
+from src.saver.dataplane.gpu_copy import GpuCopyAdapter, PerLayerCopyAdapter
 
 logger = init_logger(__name__)
 
@@ -82,8 +82,7 @@ class SAVERConnectorV2(SAVERConnector):
 
         The v1 connector loads layer-major and asks the payload store once per
         (block, layer).  The v2 memory store can return all layers for a block
-        in one lookup; the copy adapter handles (optionally batched) GPU
-        transfers.
+        in one lookup; the copy adapter handles GPU transfers.
         """
         loaded = 0
         layer_names = list(self._kv_caches)
@@ -96,7 +95,6 @@ class SAVERConnectorV2(SAVERConnector):
                 continue
             tensors = load_many(storage_key, layer_names)
             if not tensors:
-                # V2 SSD fallback: try loading from SSD tier storage
                 tensors = self._load_from_ssd(storage_key, layer_names)
             if not tensors:
                 continue
@@ -107,6 +105,7 @@ class SAVERConnectorV2(SAVERConnector):
                 if self._gpu_copy.copy_one(kv_cache, block_id, tensor):
                     loaded += 1
         self._gpu_copy.wait()
+        return loaded
         return loaded
 
 

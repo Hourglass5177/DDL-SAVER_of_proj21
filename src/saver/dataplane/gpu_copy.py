@@ -176,19 +176,15 @@ class CudaStreamCopyAdapter(GpuCopyAdapter):
 
 
 class BatchedMemcpyAdapter(GpuCopyAdapter):
-    """Bulk GPU copy via LMCache ``batched_memcpy`` (C-level, single call).
+    """Batch CPU→GPU transfer via LMCache ``batched_memcpy``.
 
-    Collects all (kv_cache, block_id, tensor) tuples across
-    ``copy_batch`` calls, then executes them in one C-level operation
-    that avoids Python-loop overhead on 224 individual copies.
-
-    Falls back to per-layer ``copy_()`` if ``batched_memcpy`` is
-    unavailable.
+    Collects all (kv_cache, block_id, tensor) pairs, then executes
+    them in a single C-level call that avoids Python-loop overhead on
+    224 individual copies.  Falls back to per-layer ``copy_()`` if
+    ``batched_memcpy`` is unavailable or fails.
     """
 
-    def __init__(self, max_batch: int = 512) -> None:
-        self._pending: list[tuple[torch.Tensor, int, torch.Tensor]] = []
-        self._max_batch = max_batch
+    def __init__(self) -> None:
         self._copy_count = 0
         self._fail_count = 0
         self._batch_count = 0
@@ -199,52 +195,43 @@ class BatchedMemcpyAdapter(GpuCopyAdapter):
         block_id: int,
         tensor: torch.Tensor,
     ) -> bool:
-        self._pending.append((kv_cache, block_id, tensor))
-        if len(self._pending) >= self._max_batch:
-            self._flush()
-        return True  # deferred — failures tracked on flush
+        return self.copy_batch([(kv_cache, block_id, tensor)]) == 1
 
     def copy_batch(
         self,
         copies: list[tuple[torch.Tensor, int, torch.Tensor]],
     ) -> int:
-        self._pending.extend(copies)
-        if len(self._pending) >= self._max_batch:
-            self._flush()
-        return len(copies)
-
-    def wait(self) -> None:
-        self._flush()
-
-    def _flush(self) -> None:
-        if not self._pending:
-            return
-        entries, self._pending = self._pending, []
+        if not copies:
+            return 0
         ok = 0
         try:
             from lmcache.c_ops import batched_memcpy
             src_ptrs: list[int] = []
             dst_ptrs: list[int] = []
-            sizes: list[int] = []
-            for kv_cache, block_id, tensor in entries:
+            sz: list[int] = []
+            for kv_cache, block_id, tensor in copies:
                 src_ptrs.append(tensor.data_ptr())
                 dst_ptrs.append(kv_cache[block_id].data_ptr())
-                sizes.append(tensor.numel() * tensor.element_size())
-            batched_memcpy(src_ptrs, dst_ptrs, sizes)
-            ok = len(entries)
+                sz.append(tensor.numel() * tensor.element_size())
+            batched_memcpy(src_ptrs, dst_ptrs, sz)
+            ok = len(copies)
         except Exception:
             # Fallback: per-layer synchronous copy
-            for kv_cache, block_id, tensor in entries:
+            for kv_cache, block_id, tensor in copies:
                 try:
                     kv_cache[block_id].copy_(tensor)
                     ok += 1
-                except (RuntimeError, IndexError):
+                except (RuntimeError, IndexError, ValueError):
                     self._fail_count += 1
         self._copy_count += ok
         self._batch_count += 1
+        return ok
+
+    def wait(self) -> None:
+        pass  # synchronous — copy_batch blocks until done
 
     def stats(self) -> dict[str, Any]:
         return {
             "copies": self._copy_count, "fails": self._fail_count,
-            "batches": self._batch_count, "pending": len(self._pending),
+            "batches": self._batch_count,
         }

@@ -124,8 +124,14 @@ class CpuTensorPayloadStore:
         *,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
+        keep_cpu: bool = False,
     ) -> dict[str, torch.Tensor]:
-        """Load all requested layers for one block with a single store lookup."""
+        """Load all requested layers for one block with a single store lookup.
+
+        When ``keep_cpu=True`` and ``device`` is a GPU, the tensors stay on
+        CPU so the caller can batch-transfer them to GPU later in one
+        operation (e.g. via ``batched_memcpy``).
+        """
         with self._lock:
             payload_layers = self.__class__._payloads.get(storage_key, {})
             if not payload_layers:
@@ -136,6 +142,8 @@ class CpuTensorPayloadStore:
                 for layer_name in layer_names
                 if (payload := payload_layers.get(layer_name)) is not None
             }
+        if keep_cpu:
+            return results
         converted: dict[str, torch.Tensor] = {}
         target_device = torch.device(device) if device is not None else None
         for layer_name, tensor in results.items():
