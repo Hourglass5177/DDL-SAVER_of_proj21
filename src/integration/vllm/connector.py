@@ -289,6 +289,16 @@ class SAVERConnector(KVConnectorBase_V1):
                     self._coordinator.on_block_freed(sk)
         self._step_count += 1
 
+        # V2: pack complete blocks into contiguous buffers for fast load
+        if hasattr(self._payload_store, "try_pack_contiguous"):
+            for bid in (block_ids or []):
+                key = mapping.get(bid)
+                if key is not None:
+                    try:
+                        self._payload_store.try_pack_contiguous(key.storage_key())
+                    except Exception:
+                        pass
+
         # Run coordinator step for migration at a reduced cadence
         if self._step_count % 4 == 0:
             for action in self._coordinator.step():

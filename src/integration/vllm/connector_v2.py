@@ -97,47 +97,9 @@ class SAVERConnectorV2(SAVERConnector):
 
         loaded = 0
         if pending:
-            loaded = self._load_via_lmcache_transfer(pending)
-            if loaded == 0:
-                loaded = self._gpu_copy.copy_batch(pending)
+            loaded = self._gpu_copy.copy_batch(pending)
         self._gpu_copy.wait()
         return loaded
-
-    def _load_via_lmcache_transfer(
-        self,
-        pending: list[tuple[torch.Tensor, int, torch.Tensor]],
-    ) -> int:
-        """Single C++ call per block via LMCache multi_layer_kv_transfer."""
-        try:
-            from src.saver.dataplane.lmcache_derived.gpu_connector import load_contiguous_to_gpu
-        except Exception:
-            return 0
-        import collections
-        by_block: dict[int, dict[str, torch.Tensor]] = collections.defaultdict(dict)
-        layer_to_name = {id(v): k for k, v in self._kv_caches.items()}
-        for kv_cache, block_id, tensor in pending:
-            name = layer_to_name.get(id(kv_cache))
-            if name is None: return 0
-            by_block[block_id][name] = tensor
-        total = 0
-        for block_id, layers in by_block.items():
-            names = sorted(layers)
-            if len(names) != len(self._kv_caches): continue
-            sample = layers[names[0]]
-            nl, bt, nh, hs = len(names), self._geometry.block_size, sample.shape[-2], sample.shape[-1]
-            shape = (2, nl, bt, nh * hs)
-            try:
-                from lmcache.v1.memory_management import MemoryFormat, PinMemoryAllocator
-                alloc = PinMemoryAllocator(size=sample.numel() * sample.element_size() * nl * 4)
-                mem = alloc.allocate(torch.Size(shape), sample.dtype, MemoryFormat.KV_2LTD)
-                buf = mem.tensor
-                for li, name in enumerate(names):
-                    buf[:, li, :, :] = layers[name].reshape(2, bt, nh * hs)
-                n = load_contiguous_to_gpu(buf, self._kv_caches, [block_id], bt)
-                total += n * nl
-            except Exception:
-                continue
-        return total
 
 
 def _deserialize_kv_block(payload: bytes) -> torch.Tensor | None:
