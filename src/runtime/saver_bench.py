@@ -254,6 +254,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     startup_s = time.perf_counter() - t0
     print(f"[bench] Server HTTP ready ({startup_s:.0f}s)", flush=True)
     args._server_startup_s = startup_s
+    args._server_pid = proc.pid
     return proc
 
 
@@ -318,16 +319,25 @@ async def _send_request(
 # Comprehensive metrics — covers all 5 competition scoring dimensions
 # ═══════════════════════════════════════════════════════════════════
 
-def _collect_system_metrics() -> dict:
-    """Collect system-level overhead metrics (competition 20% weight)."""
+def _collect_system_metrics(server_pid: int = 0) -> dict:
+    """Collect system-level overhead metrics from the vLLM server process."""
     info: dict[str, Any] = {}
-    # CPU RSS
     try:
         import psutil
-        proc = psutil.Process()
+        if server_pid > 0:
+            proc = psutil.Process(server_pid)
+        else:
+            proc = psutil.Process()
         mem = proc.memory_info()
         info["cpu_rss_mb"] = round(mem.rss / (1024 * 1024), 1)
-        info["cpu_pct"] = round(proc.cpu_percent(), 1)
+        # CPU% — seed first call, then get value
+        try:
+            proc.cpu_percent()
+            import time as _t
+            _t.sleep(0.1)
+            info["cpu_pct"] = round(proc.cpu_percent(), 1)
+        except Exception:
+            info["cpu_pct"] = 0
     except Exception:
         info["cpu_rss_mb"] = 0
         info["cpu_pct"] = 0
@@ -551,7 +561,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     pre_payload = _collect_payload_metrics()
     pre_payload_files = pre_payload["pt_files"]
     pre_payload_mb = pre_payload["payload_mb"]
-    pre_sys = _collect_system_metrics()
+    pre_sys = _collect_system_metrics(server_pid=getattr(args, '_server_pid', 0))
     t_start = time.perf_counter()
 
     model_name = args.model.split("/")[-1].lower()
@@ -562,7 +572,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     # Post-benchmark metrics — all 5 competition dimensions
-    post_sys = _collect_system_metrics()
+    post_sys = _collect_system_metrics(server_pid=getattr(args, '_server_pid', 0))
     post_payload = _collect_payload_metrics()
     saver_int = _collect_saver_internals()
     elapsed = time.perf_counter() - t_start
