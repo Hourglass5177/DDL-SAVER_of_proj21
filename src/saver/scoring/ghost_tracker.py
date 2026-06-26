@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from typing import Any, Optional
 
-_DIMS = ["shared", "complete", "chain", "recency", "frequency", "cost", "phase", "size"]
+from src.saver.scoring.features import SAVER_DIMS as _DIMS
 
 
 class GhostTracker:
@@ -87,6 +87,12 @@ class GhostTracker:
         # Only penalise the dimensions that actually drove the eviction
         for dim in blame_dims:
             self.ghosts[dim].add(block_id)
+            # Decay: halve the set when it grows too large, keeping
+            # recent entries (arbitrary subset retention via set pop).
+            if len(self.ghosts[dim]) > 512:
+                to_remove = list(self.ghosts[dim])[:256]
+                for old in to_remove:
+                    self.ghosts[dim].discard(old)
         return True, layer
 
     def get_ghost_counts(self) -> dict[str, int]:

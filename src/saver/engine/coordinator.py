@@ -33,16 +33,14 @@ class SAVERCoordinator:
                  eviction: Optional[SAVEREvictionEngine] = None):
         self.eviction = eviction or SAVEREvictionEngine()
 
-        # Pressure thresholds
-        self.cpu_high_watermark: float = 0.85
-        self.cpu_low_watermark: float = 0.60
+        # Pressure threshold (catalog block count, not bytes)
+        self.cpu_pressure_blocks: int = 10
 
         # Forced periodic eviction — keeps Ghost+FTRL feedback alive
         self._force_eviction_interval: int = 2
-        self._force_eviction_ratio: float = 0.25  # 5% per cycle — gentler
+        self._force_eviction_ratio: float = 0.25
 
         # State
-        self._evicting_cpu: bool = False
         self._current_step: int = 0
 
         # Per-block metadata (token_start, block_id, etc.)
@@ -83,7 +81,7 @@ class SAVERCoordinator:
         catalog = _get_catalog()
         if catalog is not None:
             cpu_blocks = len(catalog.list_blocks_by_tier(Tier.CPU))
-            if cpu_blocks >= 10:
+            if cpu_blocks >= self.cpu_pressure_blocks:
                 evicted_total += self._evict_tier(Tier.CPU, forced=False)
 
         # ── Forced periodic eviction (Ghost+FTRL feedback) ──
@@ -166,7 +164,6 @@ class SAVERCoordinator:
             step=self._current_step,
             eviction=self.eviction.get_stats(),
             block_meta_size=len(self.block_meta),
-            evicting_cpu=self._evicting_cpu,
         )
 
 
@@ -224,6 +221,6 @@ def _try_demote_to_ssd(block_key: str, catalog) -> bool:
 def _drop_payload_block(store, block_key: str) -> None:
     """Remove a block from the CPU payload store."""
     try:
-        store.__class__.drop_block(block_key)
+        store.__class__._drop_block(block_key)
     except Exception:
         pass
