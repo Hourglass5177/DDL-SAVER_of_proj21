@@ -137,15 +137,23 @@ class SAVERCoordinator:
                 finished_ids=set(),
             )
 
-        # Execute eviction: catalog + payload store
+        # Execute eviction: try SSD demotion first, then drop
         evicted = 0
         for block_key in victims:
-            # Mark as evicted in catalog
-            if catalog.force_evict(block_key):
+            # Try SSD demotion before eviction
+            if _try_demote_to_ssd(block_key, catalog):
                 evicted += 1
-            # Free payload store memory
-            if payload_store is not None:
-                _drop_payload_block(payload_store, block_key)
+                # Record demotion for observability
+                try:
+                    from src.saver.telemetry.metrics_collector import SAVERMetrics
+                    SAVERMetrics.record_demote("CPU", 0)
+                except Exception:
+                    pass
+            elif catalog.force_evict(block_key):
+                evicted += 1
+                # Free payload store memory
+                if payload_store is not None:
+                    _drop_payload_block(payload_store, block_key)
 
         # Record in metrics
         if evicted > 0:
@@ -200,6 +208,22 @@ def _cpu_payload_usage() -> float:
         return used / max(1, cap)
     except Exception:
         return 0.0
+
+
+def _try_demote_to_ssd(block_key: str, catalog) -> bool:
+    """Transition a CPU block to SSD_READY in the catalog.
+
+    Returns True if the demotion was accepted.
+    """
+    try:
+        from src.saver.runtime.catalog import SAVERObjectState
+        gen = catalog.begin_transition(block_key, SAVERObjectState.DEMOTING_TO_SSD)
+        if gen < 0:
+            return False
+        catalog.finish_transition(block_key, gen, Tier.SSD)
+        return True
+    except Exception:
+        return False
 
 
 def _drop_payload_block(store, block_key: str) -> None:
