@@ -293,6 +293,14 @@ class SAVERConnector(KVConnectorBase_V1):
                     self._coordinator.on_block_freed(sk)
         self._step_count += 1
 
+        # Dump SAVERMetrics to file for cross-process access by benchmark
+        if self._step_count % 5 == 0:
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                SAVERMetrics.dump_to_file()
+            except Exception:
+                pass
+
         # Run coordinator step for migration at a reduced cadence
         if self._step_count % 4 == 0:
             for action in self._coordinator.step():

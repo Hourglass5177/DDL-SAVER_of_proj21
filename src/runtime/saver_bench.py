@@ -356,11 +356,19 @@ def _collect_system_metrics(server_pid: int = 0) -> dict:
 
 
 def _collect_saver_internals() -> dict:
-    """Collect SAVER internal metrics (competition 15% innovation weight)."""
+    """Collect SAVER internal metrics from the vLLM worker process.
+
+    SAVERMetrics is a per-process singleton.  The connector (running in
+    vLLM's worker process) periodically dumps metrics to a file via
+    ``SAVERMetrics.dump_to_file()``.  We read that file from the
+    benchmark process to get cross-process eviction/ghost/FTLR data.
+    """
     info: dict[str, Any] = {}
     try:
         from src.saver.telemetry.metrics_collector import SAVERMetrics
-        d = SAVERMetrics.dump()
+        d = SAVERMetrics.load_from_file()
+        if not d:
+            d = SAVERMetrics.dump()  # fallback: same-process
         info.update({
             "ghost_hits": sum(d.get("ghost_hits", {}).values()),
             "ftrl_updates": d.get("ftrl_updates", 0),
