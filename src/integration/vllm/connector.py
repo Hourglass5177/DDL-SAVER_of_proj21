@@ -574,10 +574,13 @@ class SAVERConnector(KVConnectorBase_V1):
             # Without this, the coordinator's _block_meta dict is
             # empty and _evict_tier finds zero candidates → eviction
             # never fires → Ghost+FTRL never learns.
+            # Use full storage key (with layer) for unique ledger entry
+            block_key = f"{storage_key_base}|{layer_name}"
             self._coordinator.on_block_created(
-                storage_key_base,
+                block_key,
                 size_bytes=0,
-                metadata={"token_start": token_start, "block_id": block_id},
+                metadata={"token_start": token_start, "block_id": block_id,
+                          "layer_name": layer_name},
             )
             # V2 SSD activation: when CPU pressure warrants, enqueue
             # a CPU→SSD demotion through the movement scheduler.

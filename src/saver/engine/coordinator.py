@@ -54,7 +54,10 @@ class SAVERCoordinator:
         """Admit a new block into the system."""
         if metadata:
             self._block_meta[block_id] = metadata
-        return self.storage.register_block(block_id, size_bytes)
+        # Register with storage if not already tracked
+        if block_id not in self.storage._ledger:
+            self.storage.register_block(block_id, size_bytes)
+        return True
 
     def on_block_accessed(self, block_id: Any) -> None:
         """Record a block access for eviction scoring."""
