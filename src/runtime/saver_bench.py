@@ -195,8 +195,6 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     env.setdefault("VLLM_HOST_IP", "127.0.0.1")
     env.setdefault("GLOO_SOCKET_IFNAME", "lo")
     env.setdefault("NCCL_SOCKET_IFNAME", "lo")
-    env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, env=env, cwd=str(_REPO_ROOT),
