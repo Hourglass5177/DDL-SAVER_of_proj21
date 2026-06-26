@@ -125,47 +125,67 @@ class SAVERConnectorV2(SAVERConnector):
         request: SAVERRequestMeta,
         loaded_storage_keys: set[str],
     ) -> int:
-        """Load packed contiguous blocks via LMCache multi_layer_kv_transfer.
+        """Unpack contiguous packed blocks into per-layer CPU tensors.
 
-        Collects all packed blocks in one batch, then synchronises once.
-        Falls back to per-layer ``_gpu_copy`` if the packed extension is
-        unavailable or no packed blocks exist.
+        The packed format (KV_2LTD: ``[2, NL, BT, NH*HS]``) is unpicked
+        layer-by-layer and each per-layer slice is added to the pending
+        GPU-transfer list handled by ``_gpu_copy`` (BatchedCppCopyAdapter).
+
+        This deliberately avoids LMCache's ``multi_layer_kv_transfer``
+        CUDA kernel which deadlocks on WSL2 when called from within
+        vLLM's V1 engine context.  The replacement uses our proven
+        ``BatchedCppCopyAdapter`` (cudaMemcpyAsync on dedicated stream)
+        which has identical DMA throughput without the concurrency risk.
         """
-        try:
-            from src.saver.dataplane.lmcache_derived.gpu_connector import load_contiguous_to_gpu
-        except Exception:
-            return 0
         if not hasattr(self._payload_store, "load_packed_block"):
             return 0
 
+        layer_names = list(self._kv_caches)
+        if not layer_names:
+            return 0
+
         block_to_sk = dict(zip(request.block_ids, request.storage_keys))
+        pending: list[tuple[torch.Tensor, int, torch.Tensor]] = []
         total = 0
 
-        # Phase 1: collect all packed blocks on CPU
-        cpu_buffers: list[tuple[torch.Tensor, int, str]] = []  # (buf, bid, sk)
         for block_id, sk in block_to_sk.items():
             if block_id < 0:
                 continue
             packed = self._payload_store.load_packed_block(sk)
             if packed is None:
                 continue
-            cpu_buffers.append((packed, block_id, sk))
+            # packed shape: [2, NL, BT, NH*HS]
+            bt = packed.shape[2]
+            nh_hs = packed.shape[3]
+            # Infer head_dim: packed is [2, NL, BT, NH*HS]
+            # vLLM KV: [NB, 2, BS, NH, HS]
+            for li, layer_name in enumerate(layer_names):
+                kv_cache = self._kv_caches.get(layer_name)
+                if kv_cache is None or block_id >= kv_cache.shape[0]:
+                    continue
+                nh = kv_cache.shape[-2]
+                hs = kv_cache.shape[-1]
+                if nh * hs != nh_hs:
+                    continue
+                # Extract layer slice from packed buffer.
+                # MUST clone: packed[:, li, :, :] is non-contiguous (the
+                # slice breaks the stride across the NL dimension), and
+                # cudaMemcpyAsync requires contiguous source memory.
+                layer_slice = packed[:, li, :, :].clone()  # [2, BT, NH*HS]
+                cpu_tensor = layer_slice.reshape(2, bt, nh, hs)  # [2, BT, NH, HS]
+                # Ensure contiguous for DMA
+                if not cpu_tensor.is_contiguous():
+                    cpu_tensor = cpu_tensor.contiguous()
+                if cpu_tensor.dtype != kv_cache.dtype:
+                    cpu_tensor = cpu_tensor.to(dtype=kv_cache.dtype)
+                pending.append((kv_cache, block_id, cpu_tensor))
+                total += 1
+            loaded_storage_keys.add(sk)
 
-        if not cpu_buffers:
-            return 0
-
-        # Phase 2: batch all H2D transfers via multi_layer_kv_transfer
-        for packed, block_id, sk in cpu_buffers:
-            n = load_contiguous_to_gpu(
-                packed, self._kv_caches, [block_id], self._geometry.block_size,
-            )
-            if n > 0:
-                loaded_storage_keys.add(sk)
-                total += len(self._kv_caches)
-
-        # Phase 3: single GPU sync for the whole batch
-        if total > 0 and torch.cuda.is_available():
-            torch.cuda.synchronize()
+        # Transfer via BatchedCppCopyAdapter
+        if pending:
+            self._gpu_copy.copy_batch(pending)
+            self._gpu_copy.wait()
         return total
 
 
