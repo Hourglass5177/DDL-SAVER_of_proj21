@@ -97,9 +97,42 @@ class SAVERConnectorV2(SAVERConnector):
 
         loaded = 0
         if pending:
-            loaded = self._gpu_copy.copy_batch(pending)
+            # Try packed contiguous blocks first (fast LMCache-derived path)
+            loaded = self._load_packed_blocks(pending)
+            # Fall back to per-layer adapter copy for unpacked blocks
+            if loaded == 0:
+                loaded = self._gpu_copy.copy_batch(pending)
         self._gpu_copy.wait()
         return loaded
+
+    def _load_packed_blocks(
+        self,
+        pending: list[tuple[torch.Tensor, int, torch.Tensor]],
+    ) -> int:
+        """Load packed contiguous blocks via LMCache multi_layer_kv_transfer."""
+        try:
+            from src.saver.dataplane.lmcache_derived.gpu_connector import load_contiguous_to_gpu
+        except Exception:
+            return 0
+        # Map block_id → storage_key (first occurrence)
+        block_to_sk: dict[int, str] = {}
+        for _kv_cache, block_id, _tensor in pending:
+            if block_id not in block_to_sk:
+                # Find storage key from current pending entries
+                for b, s in zip(request.block_ids, request.storage_keys):
+                    if b == block_id:
+                        block_to_sk[block_id] = s
+                        break
+        if not hasattr(self._payload_store, "load_packed_block"):
+            return 0
+        total = 0
+        for block_id, sk in block_to_sk.items():
+            packed = self._payload_store.load_packed_block(sk)
+            if packed is None:
+                continue
+            n = load_contiguous_to_gpu(packed, self._kv_caches, [block_id], self._geometry.block_size)
+            total += n * len(self._kv_caches)
+        return total
 
 
 def _deserialize_kv_block(payload: bytes) -> torch.Tensor | None:

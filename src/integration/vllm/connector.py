@@ -117,7 +117,7 @@ class SAVERConnector(KVConnectorBase_V1):
         self._last_stored_token_ids: list[int] | None = None
         self._runtime = SAVERRuntime(block_size=self._geometry.block_size)
         self._async_success_lock = threading.Lock()
-        self._enable_packed_payload = bool(extra.get("enable_packed_payload", False))
+        self._enable_packed_payload = bool(extra.get("enable_packed_payload", True))
 
     # ── Scheduler-side ────────────────────────────────────────────
 
@@ -573,6 +573,13 @@ class SAVERConnector(KVConnectorBase_V1):
                 block_id=block_id,
                 tier=Tier.CPU,
             )
+            # V2 packed payload: try to pack into contiguous buffer
+            # when the block is complete (all layers saved).
+            if self._enable_packed_payload and hasattr(self._payload_store, "try_pack_contiguous"):
+                try:
+                    self._payload_store.try_pack_contiguous(storage_key_base)
+                except Exception:
+                    pass
             # V2 SSD activation: when CPU pressure warrants, enqueue
             # a CPU→SSD demotion through the movement scheduler.
             self._maybe_demote_to_ssd(storage_key_base)
