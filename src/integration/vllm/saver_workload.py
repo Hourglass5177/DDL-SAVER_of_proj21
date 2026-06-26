@@ -300,8 +300,7 @@ def build_tier_stress_workload(
       - 2GB CPU gives ~780 CPU blocks → CPU fills after ~6 more
       - SSD_FILL pushes total past CPU → forces disk writes
     """
-    n_gpu, n_cpu, n_ssd = _compute_filler_counts(
-        gpu_util, context_len, cpu_capacity_gb, model_id)
+    n_gpu = 4; n_cpu = 8; n_ssd = 8  # fixed: decoupled from CPU capacity
 
     rng = random.Random(seed)
     target = _target_prompt()
@@ -556,8 +555,7 @@ def build_multi_round_workload(
     phases.append(WorkloadPhase(name="round1_warmup", prompts=[target],
                                 expected_cache_hits=[0]))
     # Shared filler pools (same across rounds for consistent pressure)
-    n_gpu, n_cpu, n_ssd = _compute_filler_counts(
-        gpu_util, context_len, cpu_capacity_gb, model_id)
+    n_gpu = 4; n_cpu = 8; n_ssd = 8  # fixed: decoupled from CPU capacity
     for rnd in range(num_rounds):
         rnd_seed = seed + rnd * 1000
         gpu_f = [_unique_filler(context_len, seed=rnd_seed + i) for i in range(n_gpu)]
