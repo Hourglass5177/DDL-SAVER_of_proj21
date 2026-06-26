@@ -555,7 +555,7 @@ async def _run_workload_phases(
 async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     """Run a single benchmark configuration."""
     # Build workload — select by type
-    wl_type = getattr(args, 'workload', 'tier_stress')
+    wl_type = getattr(args, 'workload', 'multi_round')
     if wl_type == 'tier_stress':
         workload = _build_tier_stress_workload(
             model_id=args.model,
@@ -581,7 +581,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             gpu_util=args.gpu_memory_utilization,
             context_len=args.context_len,
             cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 2.0),
-            num_rounds=3,
+            num_rounds=5,
             seed=args.seed,
         )
     else:  # prefix_reuse (default)
