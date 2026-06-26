@@ -251,12 +251,11 @@ class CpuTensorPayloadStore:
                     buf[:, li, :, :] = tensor.reshape(2, bt, nh * hs)
             except Exception:
                 return False
-            old_bytes = sum(_payload_nbytes(v) for v in layers.values())
             packed = _PackedPayload(mem, layer_order, layer_shapes)
             nbytes = _payload_nbytes(packed)
-            self.__class__._payloads[storage_key] = {"_packed": packed}
-            self.__class__._sizes[storage_key] = nbytes
-            self.__class__._used_bytes = max(0, self.__class__._used_bytes - old_bytes + nbytes)
+            self.__class__._payloads[storage_key]["_packed"] = packed
+            self.__class__._sizes[storage_key] += nbytes
+            self.__class__._used_bytes += nbytes
             self.__class__._bump_version()
             return True
 

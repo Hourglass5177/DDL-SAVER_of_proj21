@@ -13,26 +13,15 @@ std::vector<torch::Tensor> batched_copy_to_gpu(
     if (dsts.empty()) return {};
     _init();
 
-    auto stream = at::cuda::getCurrentCUDAStream(dsts[0].device().index());
-    if (stream.stream() != _stream) {
-        // Use the caller's current stream, not our global one
-        for (size_t i = 0; i < dsts.size(); i++) {
-            auto nbytes = srcs[i].numel() * srcs[i].element_size();
-            cudaMemcpyAsync(
-                dsts[i].data_ptr(), srcs[i].data_ptr(), nbytes,
-                cudaMemcpyHostToDevice,
-                stream.stream()
-            );
-        }
-    } else {
-        for (size_t i = 0; i < dsts.size(); i++) {
-            auto nbytes = srcs[i].numel() * srcs[i].element_size();
-            cudaMemcpyAsync(
-                dsts[i].data_ptr(), srcs[i].data_ptr(), nbytes,
-                cudaMemcpyHostToDevice,
-                _stream
-            );
-        }
+    for (size_t i = 0; i < dsts.size(); i++) {
+        auto nbytes = srcs[i].numel() * srcs[i].element_size();
+        cudaMemcpyAsync(
+            dsts[i].data_ptr(),
+            srcs[i].data_ptr(),
+            nbytes,
+            cudaMemcpyHostToDevice,
+            _stream
+        );
     }
     return {};
 }
