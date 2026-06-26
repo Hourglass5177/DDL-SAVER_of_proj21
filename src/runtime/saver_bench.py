@@ -131,7 +131,7 @@ def _build_server_cmd(
             "--port", str(port),
             "--max-model-len", str(max_model_len),
             "--gpu-memory-utilization", str(gpu_util),
-            "--enforce-eager", "--disable-async-scheduling",
+            "--enforce-eager",
             "--enable-prompt-tokens-details",
             "--served-model-name", served,
         ]
@@ -142,7 +142,7 @@ def _build_server_cmd(
             "--port", str(port),
             "--max-model-len", str(max_model_len),
             "--gpu-memory-utilization", str(gpu_util),
-            "--enforce-eager", "--disable-async-scheduling",
+            "--enforce-eager",
             "--enable-prompt-tokens-details",
             "--served-model-name", served,
         ]
