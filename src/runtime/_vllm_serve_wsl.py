@@ -9,16 +9,9 @@ from __future__ import annotations
 
 import sys
 
-import os as _os
-
 from src.runtime.qwen_vllm_smoke import apply_wsl_uva_workaround
 
 apply_wsl_uva_workaround()
-
-# Preload Proj21 offload spec so OffloadingSpecFactory registry is populated
-# before vLLM creates the KV connector (avoids spec_module_path import issues).
-if _os.environ.get("PROJ21_PRELOAD_OFFLOAD_SPEC") == "1":
-    import src.runtime.proj21_offload_spec  # noqa: F401 — registers spec
 
 from vllm.entrypoints.serve.utils.api_utils import cli_env_setup
 from vllm.entrypoints.openai.api_server import make_arg_parser, run_server

@@ -82,11 +82,12 @@ class SAVERConnector(KVConnectorBase_V1):
         cpu_bytes = int(extra.get("cpu_capacity_bytes", 256 * 1024 * 1024))
         ssd_bytes = int(extra.get("ssd_capacity_bytes", 1024 * 1024 * 1024))
         enable_ssd = bool(extra.get("enable_ssd", True))
+        ssd_data_path = str(extra.get("ssd_data_path", "tmp/saver_ssd/data.bin"))
+        ssd_index_path = str(extra.get("ssd_index_path", "tmp/saver_ssd/index.json"))
 
         self._gpu_tier = GpuTier()
         self._cpu_tier = CpuTier(cpu_bytes)
-        self._ssd_tier = (SsdTier(ssd_bytes, "tmp/saver_ssd/data.bin",
-                                  "tmp/saver_ssd/index.json")
+        self._ssd_tier = (SsdTier(ssd_bytes, ssd_data_path, ssd_index_path)
                           if enable_ssd else None)
         self._storage = TieredStorageManager(self._gpu_tier, self._cpu_tier, self._ssd_tier)
         self._eviction = SAVEREvictionEngine()

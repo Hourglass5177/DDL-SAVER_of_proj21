@@ -14,9 +14,12 @@ class _FakeMemoryObj:
 class _FakeAllocator:
     def __init__(self):
         self.freed = []
+        self.allocated = []
 
     def allocate(self, shape, dtype, *_args):
-        return _FakeMemoryObj(torch.empty(tuple(shape), dtype=dtype))
+        obj = _FakeMemoryObj(torch.empty(tuple(shape), dtype=dtype))
+        self.allocated.append(obj)
+        return obj
 
     def free(self, obj):
         self.freed.append(obj)
@@ -119,7 +122,32 @@ def test_memory_payload_store_packed_block_remains_complete_and_loadable():
     assert torch.equal(loaded["layer.1"], layer1)
 
 
-def test_memory_payload_store_new_layer_invalidates_old_packed_layout():
+def test_memory_payload_store_direct_packed_waits_for_all_layers():
+    CpuTensorPayloadStore.clear_global_state()
+    allocator = _FakeAllocator()
+    store = CpuTensorPayloadStore(allocator=allocator)
+    store.set_known_layers(["layer.0", "layer.1"])
+    layer0 = torch.arange(2 * 3 * 2 * 4, dtype=torch.float32).reshape(2, 3, 2, 4)
+    layer1 = layer0 + 100
+
+    assert store.save_block_layer("k0", "layer.0", layer0)
+    assert store.load_packed_block("k0") is None
+    assert not store.has_complete_block("k0")
+
+    assert store.save_block_layer("k0", "layer.1", layer1)
+
+    packed = store.load_packed_block("k0")
+    loaded = store.load_block_layers("k0", ["layer.0", "layer.1"], keep_cpu=True)
+
+    assert packed is not None
+    assert packed.shape == (2, 2, 3, 8)
+    assert len(allocator.allocated) == 1
+    assert store.has_complete_block("k0")
+    assert torch.equal(loaded["layer.0"], layer0)
+    assert torch.equal(loaded["layer.1"], layer1)
+
+
+def test_memory_payload_store_new_layer_updates_direct_packed_layout():
     CpuTensorPayloadStore.clear_global_state()
     allocator = _FakeAllocator()
     store = CpuTensorPayloadStore(allocator=allocator)
@@ -131,5 +159,5 @@ def test_memory_payload_store_new_layer_invalidates_old_packed_layout():
     assert store.try_pack_contiguous("k0")
     assert store.save_block_layer("k0", "layer.0", replacement)
 
-    assert store.load_packed_block("k0") is None
+    assert store.load_packed_block("k0") is not None
     assert torch.equal(store.load_block_layer("k0", "layer.0"), replacement)
