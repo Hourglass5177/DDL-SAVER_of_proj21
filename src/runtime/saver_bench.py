@@ -501,7 +501,9 @@ async def _run_matrix(args: argparse.Namespace) -> None:
     """Run the full benchmark matrix with incremental save and OOM handling."""
     import shutil
 
-    matrix_dir = Path("tmp/saver_bench")
+    output_dir = getattr(args, 'output_dir', '') or ''
+    tag = getattr(args, 'tag', '') or ''
+    matrix_dir = Path(output_dir) if output_dir else Path("tmp/saver_bench")
     matrix_dir.mkdir(parents=True, exist_ok=True)
     results_path = matrix_dir / "matrix_results.json"
     progress_path = matrix_dir / "matrix_progress.txt"
@@ -526,10 +528,13 @@ async def _run_matrix(args: argparse.Namespace) -> None:
         return f"{clen}|{gpu_util}|{olen}|{mode}"
 
     total = 0; skipped = 0; errors = 0
+    # Respect --quick: only output_len=16
+    output_lens = [16] if getattr(args, 'quick', False) else _MATRIX_OUTPUT_LENS
+
     for model in _MATRIX_MODELS:
         for clen in _MATRIX_CONTEXT_LENS:
             for gpu_util in _MATRIX_GPU_UTILS:
-                for olen in _MATRIX_OUTPUT_LENS:
+                for olen in output_lens:
                     for mode in _MATRIX_MODES:
                         total += 1
                         k = _key(model, clen, gpu_util, olen, mode)
@@ -614,6 +619,15 @@ async def _run_matrix(args: argparse.Namespace) -> None:
 
                         try:
                             result = await _run_single_config(row_args)
+                            # Inject tag if provided
+                            if tag:
+                                result["tag"] = tag
+                            # Dump SAVERMetrics if available
+                            try:
+                                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                                result["saver_internal"] = SAVERMetrics.dump()
+                            except Exception:
+                                pass
                             all_results.append(result)
                             _save()
                             print(json.dumps({
@@ -681,6 +695,12 @@ def _parse_args():
                    help="Quick smoke: single small config")
     p.add_argument("--matrix", action="store_true",
                    help="Run full benchmark matrix")
+    p.add_argument("--quick", action="store_true",
+                   help="Quick matrix: only output_len=16 (half runtime)")
+    p.add_argument("--tag", type=str, default="",
+                   help="Label for this run (e.g. 'baseline-v1', 'mlt-enabled')")
+    p.add_argument("--output-dir", type=str, default="",
+                   help="Directory for results (default: tmp/saver_bench/)")
     return p.parse_args()
 
 
