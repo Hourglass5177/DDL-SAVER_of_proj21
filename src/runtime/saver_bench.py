@@ -517,7 +517,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
 # ═══════════════════════════════════════════════════════════════════
 
 _MATRIX_MODELS = ["Qwen/Qwen3-1.7B"]
-_MATRIX_CONTEXT_LENS = [1024, 2048, 4096]
+_MATRIX_CONTEXT_LENS = [2048, 4096, 8192]
 _MATRIX_GPU_UTILS = [0.55, 0.65, 0.75]
 _MATRIX_OUTPUT_LENS = [16, 128]
 _MATRIX_MODES = ["saver-v2", "lmcache-cpu", "apc", "native"]
@@ -569,20 +569,24 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             skipped += 1
                             continue
 
-                        # OOM guard: skip configs likely to exceed GPU memory
+                        # OOM guard: check if KV cache can hold context + fillers
                         mp = _model_params(model)
                         gpu_cache_mib = gpu_util * _gpu_mib()
                         kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
-                        if kv_cache_mib < 200:  # less than 200 MiB KV cache
+                        kv_cache_bytes = kv_cache_mib * 1024 * 1024
+                        available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
+                        context_blocks = clen // 16
+                        # Need at least context + 2 filler blocks
+                        if available_blocks < context_blocks + 2:
                             print(f"[matrix] SKIP ctx={clen} gpu={gpu_util} — "
-                                  f"KV cache={kv_cache_mib:.0f}MiB (too small)")
+                                  f"need {context_blocks+2} blocks, have {available_blocks}")
                             skipped += 1
                             continue
 
-                        # APC and native modes: pure GPU, no external KV — OOM risk
-                        if mode in ("apc", "native") and gpu_util < 0.65 and clen > 1024:
+                        # APC and native modes: pure GPU, no external KV — higher OOM risk
+                        if mode in ("apc", "native") and available_blocks < context_blocks * 2:
                             print(f"[matrix] SKIP {mode} ctx={clen} gpu={gpu_util} — "
-                                  f"pure GPU would OOM on 1.7B")
+                                  f"pure GPU needs 2x context blocks")
                             skipped += 1
                             complete_key = _key(model, clen, gpu_util, olen, mode)
                             # Mark as "skipped" in results
