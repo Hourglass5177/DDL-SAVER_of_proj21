@@ -230,6 +230,41 @@ class SAVERMetrics:
                 "elapsed_s": elapsed_s,
             }
 
+    # ── Cross-process persistence ──
+
+    _DUMP_PATH = "tmp/saver_metrics.json"
+
+    @classmethod
+    def dump_to_file(cls, path: str = "") -> None:
+        """Write current metrics to a JSON file (for cross-process access).
+
+        The vLLM worker process calls this to expose SAVERMetrics to the
+        benchmark process which cannot access the worker's memory space.
+        """
+        import json as _json
+        out = path or cls._DUMP_PATH
+        try:
+            _json.dump(cls.dump(), open(out, "w"), indent=2)
+        except Exception:
+            pass
+
+    @classmethod
+    def load_from_file(cls, path: str = "") -> dict:
+        """Read metrics dumped by another process.
+
+        Returns empty dict if the dump file doesn't exist (metrics
+        haven't been written yet).
+        """
+        import json as _json
+        from pathlib import Path
+        src = path or cls._DUMP_PATH
+        if not Path(src).exists():
+            return {}
+        try:
+            return _json.loads(Path(src).read_text())
+        except Exception:
+            return {}
+
     @classmethod
     def reset(cls) -> None:
         """Reset all counters (for testing)."""
