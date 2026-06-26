@@ -292,18 +292,6 @@ class SAVERConnector(KVConnectorBase_V1):
                     self._coordinator.on_block_freed(sk)
         self._step_count += 1
 
-        # Packed buffers are an opt-in performance experiment. The stable
-        # default keeps layered payloads so catalog hits remain directly
-        # loadable after request finish.
-        if self._enable_packed_payload and hasattr(self._payload_store, "try_pack_contiguous"):
-            for bid in (block_ids or []):
-                key = mapping.get(bid)
-                if key is not None:
-                    try:
-                        self._payload_store.try_pack_contiguous(key.storage_key())
-                    except Exception:
-                        pass
-
         # Run coordinator step for migration at a reduced cadence
         if self._step_count % 4 == 0:
             for action in self._coordinator.step():
@@ -573,13 +561,6 @@ class SAVERConnector(KVConnectorBase_V1):
                 block_id=block_id,
                 tier=Tier.CPU,
             )
-            # V2 packed payload: try to pack into contiguous buffer
-            # when the block is complete (all layers saved).
-            if self._enable_packed_payload and hasattr(self._payload_store, "try_pack_contiguous"):
-                try:
-                    self._payload_store.try_pack_contiguous(storage_key_base)
-                except Exception:
-                    pass
             # V2 SSD activation: when CPU pressure warrants, enqueue
             # a CPU→SSD demotion through the movement scheduler.
             self._maybe_demote_to_ssd(storage_key_base)
@@ -656,6 +637,14 @@ class SAVERConnector(KVConnectorBase_V1):
 
     def wait_for_save(self) -> None:
         self._async_saver.wait_all()
+        # All async saves are now complete — pack complete blocks into
+        # contiguous buffers for the next load to use multi_layer_kv_transfer.
+        if self._enable_packed_payload and hasattr(self._payload_store, "try_pack_contiguous"):
+            for sk in list(self._stored_block_keys):
+                try:
+                    self._payload_store.try_pack_contiguous(sk)
+                except Exception:
+                    pass
 
     # ── Helpers ───────────────────────────────────────────────────
 

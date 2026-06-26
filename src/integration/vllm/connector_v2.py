@@ -95,36 +95,32 @@ class SAVERConnectorV2(SAVERConnector):
                     cpu_tensor = cpu_tensor.to(dtype=kv_cache.dtype)
                 pending.append((kv_cache, block_id, cpu_tensor))
 
-        loaded = 0
-        if pending:
-            # Try packed contiguous blocks first (fast LMCache-derived path)
-            loaded = self._load_packed_blocks(pending)
-            # Fall back to per-layer adapter copy for unpacked blocks
-            if loaded == 0:
-                loaded = self._gpu_copy.copy_batch(pending)
+        # Try packed contiguous blocks first (fast LMCache-derived path).
+        # After packing, per-layer entries are replaced by a single packed
+        # buffer — so load_many returns empty but the packed block exists.
+        loaded = self._load_packed_blocks(pending, request)
+        if loaded == 0 and pending:
+            loaded = self._gpu_copy.copy_batch(pending)
         self._gpu_copy.wait()
         return loaded
 
     def _load_packed_blocks(
         self,
         pending: list[tuple[torch.Tensor, int, torch.Tensor]],
+        request: SAVERRequestMeta,
     ) -> int:
+        """Load packed contiguous blocks via LMCache multi_layer_kv_transfer.
+        The ``pending`` parameter is unused — storage keys come from
+        ``request`` metadata."""
+        _ = pending  # unused — storage keys come from request
         """Load packed contiguous blocks via LMCache multi_layer_kv_transfer."""
         try:
             from src.saver.dataplane.lmcache_derived.gpu_connector import load_contiguous_to_gpu
         except Exception:
             return 0
-        # Map block_id → storage_key (first occurrence)
-        block_to_sk: dict[int, str] = {}
-        for _kv_cache, block_id, _tensor in pending:
-            if block_id not in block_to_sk:
-                # Find storage key from current pending entries
-                for b, s in zip(request.block_ids, request.storage_keys):
-                    if b == block_id:
-                        block_to_sk[block_id] = s
-                        break
         if not hasattr(self._payload_store, "load_packed_block"):
             return 0
+        block_to_sk = dict(zip(request.block_ids, request.storage_keys))
         total = 0
         for block_id, sk in block_to_sk.items():
             packed = self._payload_store.load_packed_block(sk)
