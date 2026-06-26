@@ -278,8 +278,8 @@ def build_short_answer_workload(
 
 def build_tier_stress_workload(
     *,
-    gpu_util: float = 0.55,
-    context_len: int = 4096,
+    gpu_util: float = 0.45,
+    context_len: int = 2048,
     cpu_capacity_gb: float = 2.0,
     model_id: str = "Qwen/Qwen3-1.7B",
     seed: int = 42,
@@ -288,73 +288,60 @@ def build_tier_stress_workload(
 
     Phase layout::
 
-        WARMUP:  [TARGET]              — save target KV to SAVER
-        GPU_FILL: [F1][F2]...[FN]     — fill GPU, forced eviction GPU→CPU
-        CPU_FILL: [F(N+1)]...[F(N+M)] — fill CPU, forced demotion CPU→SSD
-        RECOVERY: [TARGET]             — SAVER must recover from CPU/SSD
+        WARMUP:   [TARGET]               — save target KV to SAVER
+        GPU_FILL: [F1][F2]...[FN]       — fill GPU past capacity
+        CPU_FILL: [F(N+1)]...[F(N+M)]   — overflow into CPU
+        SSD_FILL: [F(N+M+1)]...[F(N+M+K)] — push past CPU into SSD
+        RECOVERY: [TARGET]              — recover from CPU/SSD
 
-    Filler counts N and M are computed from actual GPU/CPU capacity
-    to ensure each tier is deliberately overfilled.  The 2× overfill on
-    GPU and 1.5× on CPU guarantees eviction pressure propagates through
-    the full chain.
+    Default params tuned for 8GB GPU + Qwen3-1.7B:
+      - ctx=2048 gives ~128 blocks per filler → more fillers
+      - gpu=0.45 gives ~240 GPU blocks → ~4 GPU fillers
+      - 2GB CPU gives ~780 CPU blocks → CPU fills after ~6 more
+      - SSD_FILL pushes total past CPU → forces disk writes
     """
-    # Model parameters
     bytes_per_token = _model_bytes_per_token(model_id)
     model_mb = _model_mb(model_id)
     gpu_mb = _gpu_mb()
-    bs = 16  # block size
-
-    # GPU capacity (blocks)
-    gpu_cache_bytes = gpu_util * gpu_mb * 1024 * 1024
-    kv_cache_bytes = max(0, gpu_cache_bytes - model_mb * 1024 * 1024)
-    gpu_blocks = int(kv_cache_bytes / bytes_per_token) // bs
-
-    # CPU capacity (blocks)
-    cpu_bytes = int(cpu_capacity_gb * 1024 ** 3)
-    cpu_blocks = max(1, int(cpu_bytes / (bytes_per_token * bs)))
-
+    bs = 16
     ctx_blocks = context_len // bs
 
-    # GPU fill: 2× overfill ensures eviction
-    n_gpu = max(1, int(gpu_blocks / max(1, ctx_blocks) * 2))
+    # Tier capacities in blocks
+    gpu_cache_bytes = max(0, gpu_util * gpu_mb * 1024**2 - model_mb * 1024**2)
+    gpu_blocks = max(1, int(gpu_cache_bytes / bytes_per_token) // bs)
+    cpu_bytes = int(cpu_capacity_gb * 1024**3)
+    cpu_blocks = max(1, int(cpu_bytes / (bytes_per_token * bs)))
 
-    # CPU fill: 1.5× overfill pushes into SSD
-    n_cpu = max(0, int(cpu_blocks / max(1, ctx_blocks) * 1.5))
+    # Aggressive overfill: 4× for GPU, 3× for CPU
+    n_gpu = max(2, int(gpu_blocks * 4 / max(1, ctx_blocks)))
+    n_cpu = max(2, int(cpu_blocks * 3 / max(1, ctx_blocks)))
+    n_ssd = max(2, int(cpu_blocks * 2 / max(1, ctx_blocks)))  # push past CPU→SSD
 
     rng = random.Random(seed)
     target = _target_prompt()
-    gpu_fillers = [_unique_filler(context_len, seed=seed + i) for i in range(n_gpu)]
-    cpu_fillers = [_unique_filler(context_len, seed=seed + n_gpu + i) for i in range(n_cpu)]
+    offset = 0
+    gpu_fillers = [_unique_filler(context_len, seed=seed + offset + i) for i in range(n_gpu)]
+    offset += n_gpu
+    cpu_fillers = [_unique_filler(context_len, seed=seed + offset + i) for i in range(n_cpu)]
+    offset += n_cpu
+    ssd_fillers = [_unique_filler(context_len, seed=seed + offset + i) for i in range(n_ssd)]
 
-    _TOTAL_FILLERS = n_gpu + n_cpu
+    filler_total = n_gpu + n_cpu + n_ssd
 
     return SAVERWorkload(
         name="tier-stress",
         phases=[
-            WorkloadPhase(
-                name="warmup",
-                prompts=[target],
-                expected_cache_hits=[0],
-            ),
-            WorkloadPhase(
-                name="gpu_fill",
-                prompts=gpu_fillers,
-                expected_cache_hits=[0] * len(gpu_fillers),
-                min_delay_s=0.5,
-            ),
-            WorkloadPhase(
-                name="cpu_fill",
-                prompts=cpu_fillers,
-                expected_cache_hits=[0] * len(cpu_fillers),
-                min_delay_s=0.3,
-            ),
-            WorkloadPhase(
-                name="recovery",
-                prompts=[target],
-                expected_cache_hits=[0],
-                min_delay_s=1.0,
-                validate_output=True,
-            ),
+            WorkloadPhase(name="warmup", prompts=[target],
+                          expected_cache_hits=[0]),
+            WorkloadPhase(name="gpu_fill", prompts=gpu_fillers,
+                          expected_cache_hits=[0]*n_gpu, min_delay_s=0.3),
+            WorkloadPhase(name="cpu_fill", prompts=cpu_fillers,
+                          expected_cache_hits=[0]*n_cpu, min_delay_s=0.2),
+            WorkloadPhase(name="ssd_fill", prompts=ssd_fillers,
+                          expected_cache_hits=[0]*n_ssd, min_delay_s=0.2),
+            WorkloadPhase(name="recovery", prompts=[target],
+                          expected_cache_hits=[0], min_delay_s=2.0,
+                          validate_output=True),
         ],
         target_prompt=target,
         reference_output="",
