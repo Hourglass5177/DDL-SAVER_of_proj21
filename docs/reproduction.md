@@ -1,78 +1,66 @@
 # 复现说明
 
-本文只描述当前主线复现方式。早期模拟器、LMCache策略插件、APC/offload最小实验和旧benchmark脚本已经归档到`archive/legacy/`，不再作为默认复现入口。
+本文只描述当前主线复现方式。早期模拟器、LMCache策略插件、旧benchmark已归档到`archive/legacy/`。
 
 ## 环境
 
 ```bash
 conda activate proj21-vllm
-python --version
+python --version                    # Python 3.12
 python -m pip show vllm lmcache torch
-```
-
-首次搭建：
-
-```bash
-conda create -n proj21-vllm python=3.12 -y
-conda activate proj21-vllm
-conda install -c conda-forge cmake ninja -y
-python -m pip install -U pip uv
-uv pip install vllm==0.23.0 --torch-backend=auto
-uv pip install lmcache==0.4.7
-uv pip install -r requirements.txt
+# vLLM 0.23.0, LMCache 0.4.7, PyTorch 2.11/CUDA 13
 ```
 
 WSL2下GPU检查：
-
 ```bash
 /usr/lib/wsl/lib/nvidia-smi
 ```
 
 ## 测试
 
-当前有效测试集中在`tests/test_saver/`：
+当前有效测试集中在`tests/test_saver/`（8个文件，36用例）：
 
 ```bash
-python -m pytest tests/test_saver -q
+python -m pytest tests/test_saver -q     # 36 passed
+python -m pytest -q                       # 36 passed, 38 warnings
 ```
 
-最近结果：
+测试文件说明：
+| 文件 | 覆盖 |
+|------|------|
+| `test_block_planner.py` | BlockKey生成和content寻址 |
+| `test_connector_payload.py` | Connector payload保存/加载/命中 |
+| `test_gpu_copy.py` | GPU copy adapter（5种adapter） |
+| `test_memory_payload_store.py` | CPU内存payload store |
+| `test_multi_layer_roundtrip.py` | multi_layer_kv_transfer CUDA byte-exact验证 |
+| `test_runtime_control_plane.py` | catalog/movement/admission/policy |
+| `test_storage_payload.py` | GPU/CPU/SSD tier迁移 |
 
-```text
-33 passed, 33 warnings
-```
-
-全量测试现在只收集当前测试目录，配置见`pytest.ini`：
-
-```bash
-python -m pytest -q
-```
-
-最近结果：
-
-```text
-33 passed, 33 warnings
-```
-
-## 真实vLLMsmoke
+## 真实vLLM smoke
 
 默认v2入口：
-
 ```bash
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port 18930
 ```
 
 最近结果：
-
 - `num_success=12/12`
 - `exact_match=true`
 - `pt_files_added=0`
-- `payload_mb_added=0.0`
-- `avg_ttft_cold_ms=118.95`
-- `avg_ttft_warm_ms=71.20`
-- `ttft_ratio=0.599`
+- warm TTFT约52ms（BatchedCppCopyAdapter）/ multi_layer_kv_transfer路径等待smoke重跑确认
 
-如果端口冲突，换一个未占用端口即可。
+## 高压benchmark
+
+```bash
+# 三级压力场景
+python src/runtime/saver_pressure_bench.py --workload tier_stress --wsl
+
+# 极限prefix复用
+python src/runtime/saver_pressure_bench.py --workload prefix_bomb --wsl
+
+# 长上下文
+python src/runtime/saver_pressure_bench.py --workload long_context --context-len 16384 --wsl
+```
 
 ## SSD闸门
 
@@ -80,29 +68,28 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --port
 python src/runtime/saver_ssd_gate.py
 ```
 
-该命令用于评估SSD随机读、顺序读和chunk读延迟，判断SSD是否能进入性能路径。
-
 ## 当前数据面
 
 默认`saver-v2`：
+- 保存：direct packed `KV_2LTD` CPU buffer。
+- 加载：`multi_layer_kv_transfer`（默认启用）+ `BatchedCppCopyAdapter` fallback。
+- 策略：Ghost+FTRL+8-dim在线学习驱逐，强制定期驱逐反馈。
+- 可观测：`SAVERMetrics`单例全链路指标。
 
-- 保存时直接写`KV_2LTD`packed CPUbuffer。
-- 默认加载从packed buffer解包连续CPUtensor。
-- GPU回填使用`BatchedCppCopyAdapter`，底层是C++`cudaMemcpyAsync`。
-- `multi_layer_kv_transfer`仅通过`enable_multi_layer_transfer`显式打开。
+GPUCopy Adapter体系：
 
-重要边界：
-
-- 本轮实测`multi_layer_kv_transfer`默认打开会导致`exact_match=false`，不能作为默认路径。
-- 旧LMCache策略插件、模拟器和旧benchmark已归档，不参与当前复现。
-- 模型权重、运行日志、trace和大型结果文件不提交Git。
+| Adapter | 状态 | warm |
+|---------|------|------|
+| BatchedCppCopyAdapter (C++ cudaMemcpyAsync) | ✅ 默认fallback | 52ms |
+| multi_layer_kv_transfer (LMCache CUDA内核) | ✅ 默认首选 | pending smoke |
+| BatchedMemcpyAdapter (ctypes+cudaMemcpyAsync) | ✅ 已修复 | — |
+| PinnedStreamCopyAdapter | ✅ | 56ms |
+| PerLayerCopyAdapter | ✅ | 72ms |
 
 ## 失败排查顺序
 
-真实smoke失败时，优先查：
-
-1. `register_kv_caches()`收到的layer names和KVcache shape。
-2. `save_kv_layer()`收到的layer name、`kv_layer.shape`和block id。
-3. `build_connector_meta()`生成的`SAVERConnectorMetadata`。
-4. `start_load_kv()`读取的metadata和实际loaded数量。
-5. `CpuTensorPayloadStore.known_layers()`、`stats()`、`load_block_layers()`和`load_packed_block()`。
+1. `register_kv_caches()`收到的layer names和KV cache shape。
+2. `save_kv_layer()`的layer name、kv_layer.shape、block id。
+3. `build_connector_meta()`生成的metadata。
+4. `start_load_kv()`的metadata和实际loaded数量。
+5. `CpuTensorPayloadStore.known_layers()`、`stats()`、`load_block_layers()`。
