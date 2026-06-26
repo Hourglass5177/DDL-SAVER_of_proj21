@@ -38,8 +38,8 @@ class SAVERCoordinator:
         self.cpu_low_watermark: float = 0.60
 
         # Forced periodic eviction — keeps Ghost+FTRL feedback alive
-        self._force_eviction_interval: int = 8
-        self._force_eviction_ratio: float = 0.05  # 5% per cycle — gentler
+        self._force_eviction_interval: int = 6
+        self._force_eviction_ratio: float = 0.12  # 5% per cycle — gentler
 
         # State
         self._evicting_cpu: bool = False
@@ -106,7 +106,7 @@ class SAVERCoordinator:
         # Freshness protection: skip blocks created in the last N steps.
         # Without this, forced eviction can delete the warmup prefix
         # needed for recovery verification, causing exact_match=false.
-        _PROTECTION_STEPS = 8
+        _PROTECTION_STEPS = 3
         candidates = []
         for block_key, record in blocks_in_tier:
             meta = self.block_meta.get(block_key, {})
@@ -123,19 +123,13 @@ class SAVERCoordinator:
             return 0
 
         n_evict = max(1, int(len(candidates) * self._force_eviction_ratio))
-        # Forced eviction: prefer blocks with high token_start (fillers).
-        # Warmup prefix blocks have low token_start and must survive
-        # for exact_match validation.  Without this heuristic, the
-        # cold-start eviction engine (no ghost/FTRL training) treats
-        # all blocks equally and may evict critical warmup blocks.
-        if forced:
-            candidates.sort(key=lambda x: x[1].get("token_start", 0), reverse=True)
-            victims = [c[0] for c in candidates[:n_evict]]
-        else:
-            victims = self.eviction.select_victims(
-                candidates, n_evict, tier,
-                finished_ids=set(),
-            )
+        # Use the eviction engine's scoring for ALL eviction decisions,
+        # including forced.  The FTRL learner now has ghost feedback and
+        # can distinguish important blocks from disposable ones.
+        victims = self.eviction.select_victims(
+            candidates, n_evict, tier,
+            finished_ids=set(),
+        )
 
         # Execute eviction: try SSD demotion first, then drop
         evicted = 0
