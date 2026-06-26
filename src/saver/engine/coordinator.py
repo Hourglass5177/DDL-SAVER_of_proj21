@@ -38,7 +38,7 @@ class SAVERCoordinator:
         self.cpu_low_watermark: float = 0.60
 
         # Forced periodic eviction — keeps Ghost+FTRL feedback alive
-        self._force_eviction_interval: int = 6
+        self._force_eviction_interval: int = 2
         self._force_eviction_ratio: float = 0.12  # 5% per cycle — gentler
 
         # State
