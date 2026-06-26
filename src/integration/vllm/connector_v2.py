@@ -118,6 +118,9 @@ class SAVERConnectorV2(SAVERConnector):
         if pending:
             loaded += self._gpu_copy.copy_batch(pending)
         self._gpu_copy.wait()
+        # Ghost tracking: notify coordinator of block accesses so it can
+        # detect ghost hits (blocks evicted earlier that are now reloaded).
+        _track_accesses(self, request)
         return loaded
 
     def _load_packed_blocks(
@@ -206,6 +209,21 @@ def _deserialize_kv_block(payload: bytes) -> torch.Tensor | None:
         return torch.frombuffer(bytearray(body), dtype=dtype).reshape(shape)
     except Exception:
         return None
+
+
+def _track_accesses(connector, request) -> None:
+    """Notify coordinator of block accesses for ghost detection.
+
+    Ghost+FTRL online learning depends on tracking which evicted
+    blocks are later re-accessed.  Each loaded storage_key maps to
+    per-layer catalog entries that may have been evicted.
+    """
+    try:
+        for storage_key in (request.storage_keys or []):
+            if storage_key:
+                connector._coordinator.on_block_accessed(storage_key)
+    except Exception:
+        pass
 
 
 def _record_load_latency(kind: str, num_layers: int, elapsed_s: float) -> None:
