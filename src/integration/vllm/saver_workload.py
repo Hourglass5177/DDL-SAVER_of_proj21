@@ -280,7 +280,7 @@ def build_tier_stress_workload(
     *,
     gpu_util: float = 0.45,
     context_len: int = 2048,
-    cpu_capacity_gb: float = 2.0,
+    cpu_capacity_gb: float = 0.032,
     model_id: str = "Qwen/Qwen3-1.7B",
     seed: int = 42,
 ) -> SAVERWorkload:
@@ -531,7 +531,7 @@ def build_multi_round_workload(
     *,
     gpu_util: float = 0.45,
     context_len: int = 2048,
-    cpu_capacity_gb: float = 2.0,
+    cpu_capacity_gb: float = 0.032,
     model_id: str = "Qwen/Qwen3-1.7B",
     num_rounds: int = 3,
     seed: int = 42,

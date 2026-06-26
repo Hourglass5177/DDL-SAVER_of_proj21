@@ -899,8 +899,8 @@ def _parse_args():
                    choices=["saver", "saver-v2", "lmcache-cpu", "apc"])
     p.add_argument("--max-num-seqs", type=int, default=4)
     p.add_argument("--max-model-len", type=int, default=4608)
-    p.add_argument("--lmcache-cpu-gb", type=float, default=2.0,
-                   help="LMCache/SAVER CPU pool size in GB (1.7B needs more)")
+    p.add_argument("--lmcache-cpu-gb", type=float, default=0.032,
+                   help="SAVER CPU pool size in GB (tiny=more evictions, HotMigrate uses 0.008)")
     p.add_argument("--port", type=int, default=18910)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--enable-prefix-caching", action="store_true",
