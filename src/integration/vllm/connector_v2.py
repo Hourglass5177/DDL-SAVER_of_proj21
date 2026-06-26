@@ -45,7 +45,7 @@ class SAVERConnectorV2(SAVERConnector):
         )
         self._gpu_copy: GpuCopyAdapter = BatchedCppCopyAdapter()
         self._enable_multi_layer_transfer = bool(
-            extra.get("enable_multi_layer_transfer", True)
+            extra.get("enable_multi_layer_transfer", False)
         )
 
     def _load_from_ssd(
