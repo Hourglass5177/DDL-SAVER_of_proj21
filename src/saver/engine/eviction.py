@@ -84,6 +84,12 @@ class SAVEREvictionEngine:
             gc = self.ghosts.get_ghost_counts()
             for g in range(3):
                 self.ftrl.update(g, gc)
+            # Record FTRL update for observability
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                SAVERMetrics.record_ftrl_update()
+            except Exception:
+                pass
             self._eviction_counter = 0
 
         return selected
@@ -102,6 +108,15 @@ class SAVEREvictionEngine:
             # Immediate ghost penalty — close the learning loop
             gc = self.ghosts.get_ghost_counts()
             self.ftrl.update(layer, gc)
+            # Record ghost hits for observability
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                for dim, count in gc.items():
+                    if count > 0:
+                        SAVERMetrics.record_ghost_hit(dim)
+                SAVERMetrics.record_ftrl_update()
+            except Exception:
+                pass
 
     def _score(self, block_id: Any, meta: dict,
                finished_ids: set = None) -> float:

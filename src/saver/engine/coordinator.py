@@ -115,6 +115,22 @@ class SAVERCoordinator:
                     victims = self._select_forced_victims(candidates_in_tier, forced, tier)
                     for bid in victims:
                         actions.append(self._make_evict_action(bid, tier))
+                    # Record forced evictions
+                    try:
+                        from src.saver.telemetry.metrics_collector import SAVERMetrics
+                        for bid in victims:
+                            SAVERMetrics.record_eviction(bid, forced=True)
+                    except Exception:
+                        pass
+
+        # Record evictions for observability
+        if actions:
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                for a in actions:
+                    SAVERMetrics.record_eviction(a.block_id, forced=False)
+            except Exception:
+                pass
 
         return actions
 
