@@ -36,8 +36,8 @@ class SAVERCoordinator:
 
         # Forced periodic eviction — keeps Ghost feedback signal alive
         # even in low-pressure scenarios, essential for FTRL online learning
-        self._force_eviction_interval: int = 50
-        self._force_eviction_ratio: float = 0.05  # evict 5% each cycle
+        self._force_eviction_interval: int = 4   # fire every 4 coordinator steps
+        self._force_eviction_ratio: float = 0.10  # evict 10% each cycle
 
         # State
         self._evicting_gpu: bool = False
