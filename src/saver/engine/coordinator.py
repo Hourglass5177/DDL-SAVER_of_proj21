@@ -77,10 +77,14 @@ class SAVERCoordinator:
         self._current_step += 1
         evicted_total = 0
 
-        # ── Pressure-driven eviction — fires every step while CPU full ──
-        cpu_usage = _cpu_payload_usage()
-        if cpu_usage > self.cpu_high_watermark:
-            evicted_total += self._evict_tier(Tier.CPU, forced=False)
+        # ── Pressure-driven: evict when enough blocks in catalog ──
+        # Use catalog block count (synchronous) instead of payload store
+        # bytes (asynchronous — may lag behind).
+        catalog = _get_catalog()
+        if catalog is not None:
+            cpu_blocks = len(catalog.list_blocks_by_tier(Tier.CPU))
+            if cpu_blocks >= 10:
+                evicted_total += self._evict_tier(Tier.CPU, forced=False)
 
         # ── Forced periodic eviction (Ghost+FTRL feedback) ──
         if self._current_step % self._force_eviction_interval == 0:
