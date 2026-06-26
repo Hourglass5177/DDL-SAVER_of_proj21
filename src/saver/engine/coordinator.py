@@ -53,6 +53,7 @@ class SAVERCoordinator:
                          metadata: dict = None) -> None:
         """Record block metadata for eviction scoring."""
         if metadata:
+            metadata["created_at_step"] = self._current_step
             self.block_meta[block_id] = metadata
 
     def on_block_accessed(self, block_id: Any) -> None:
@@ -102,6 +103,10 @@ class SAVERCoordinator:
         if len(blocks_in_tier) < 5:
             return 0  # too few to meaningfully evict
 
+        # Freshness protection: skip blocks created in the last N steps.
+        # Without this, forced eviction can delete the warmup prefix
+        # needed for recovery verification, causing exact_match=false.
+        _PROTECTION_STEPS = 8
         candidates = []
         for block_key, record in blocks_in_tier:
             meta = self.block_meta.get(block_key, {})
@@ -109,6 +114,9 @@ class SAVERCoordinator:
             meta.setdefault('token_count', record.token_count or 16)
             meta.setdefault('ref_count', 0)
             meta.setdefault('access_count', 0)
+            created_at = meta.get('created_at_step', 0)
+            if self._current_step - created_at < _PROTECTION_STEPS:
+                continue  # too fresh to evict
             candidates.append((block_key, meta))
 
         if not candidates:
