@@ -124,24 +124,14 @@ def _build_server_cmd(
     """Build vLLM server command with SAVER or baseline connector."""
     served = model.split("/")[-1].lower()
 
-    if wsl:
-        cmd = [
-            sys.executable, "-m", "src.runtime._vllm_serve_wsl",
-            model, "--port", str(port),
-            "--max-model-len", str(max_model_len),
-            "--gpu-memory-utilization", str(gpu_util),
-            "--enforce-eager", "--enable-prompt-tokens-details",
-            "--served-model-name", served,
-        ]
-    else:
-        cmd = [
-            "vllm", "serve", model,
-            "--port", str(port),
-            "--max-model-len", str(max_model_len),
-            "--gpu-memory-utilization", str(gpu_util),
-            "--enforce-eager", "--enable-prompt-tokens-details",
-            "--served-model-name", served,
-        ]
+    cmd = [
+        "vllm", "serve", model,
+        "--port", str(port),
+        "--max-model-len", str(max_model_len),
+        "--gpu-memory-utilization", str(gpu_util),
+        "--enforce-eager", "--enable-prompt-tokens-details",
+        "--served-model-name", served,
+    ]
     cmd.extend(["--max-num-seqs", str(max_num_seqs)])
 
     if connector_mode in ("saver", "saver-v2"):
@@ -211,6 +201,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         text=True, env=env, cwd=str(_REPO_ROOT),
     )
     t0 = time.perf_counter()
+    startup_detected = False
     while time.perf_counter() - t0 < 180:
         line = proc.stdout.readline()
         if not line:
@@ -223,9 +214,30 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
                 )
             continue
         if "Application startup complete" in line:
-            print(f"[bench] Server ready ({time.perf_counter()-t0:.0f}s)", flush=True)
-            return proc
-    raise RuntimeError("Server startup timed out")
+            startup_detected = True
+            print(f"[bench] Server startup log detected ({time.perf_counter()-t0:.0f}s), waiting for HTTP...", flush=True)
+            break
+
+    if not startup_detected:
+        raise RuntimeError("Server startup timed out — no 'Application startup complete' in 180s")
+
+    # Wait for actual HTTP readiness (health check with retry)
+    import urllib.request
+    http_ready = False
+    retry_deadline = time.perf_counter() + 120  # 2 min max for HTTP
+    while time.perf_counter() < retry_deadline:
+        try:
+            resp = urllib.request.urlopen(f"http://127.0.0.1:{args.port}/health", timeout=2)
+            if resp.status == 200:
+                http_ready = True
+                break
+        except Exception:
+            pass
+        time.sleep(1)
+    if not http_ready:
+        raise RuntimeError(f"Server HTTP not ready within 120s after startup log")
+    print(f"[bench] Server HTTP ready ({time.perf_counter()-t0:.0f}s)", flush=True)
+    return proc
 
 
 # ═══════════════════════════════════════════════════════════════════
