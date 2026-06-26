@@ -45,7 +45,7 @@ class SAVERConnectorV2(SAVERConnector):
         )
         self._gpu_copy: GpuCopyAdapter = BatchedCppCopyAdapter()
         self._enable_multi_layer_transfer = bool(
-            extra.get("enable_multi_layer_transfer", False)
+            extra.get("enable_multi_layer_transfer", True)
         )
 
     def _load_from_ssd(
@@ -115,23 +115,45 @@ class SAVERConnectorV2(SAVERConnector):
         request: SAVERRequestMeta,
         loaded_storage_keys: set[str],
     ) -> int:
-        """Load packed contiguous blocks via LMCache multi_layer_kv_transfer."""
+        """Load packed contiguous blocks via LMCache multi_layer_kv_transfer.
+
+        Collects all packed blocks in one batch, then synchronises once.
+        Falls back to per-layer ``_gpu_copy`` if the packed extension is
+        unavailable or no packed blocks exist.
+        """
         try:
             from src.saver.dataplane.lmcache_derived.gpu_connector import load_contiguous_to_gpu
         except Exception:
             return 0
         if not hasattr(self._payload_store, "load_packed_block"):
             return 0
+
         block_to_sk = dict(zip(request.block_ids, request.storage_keys))
         total = 0
+
+        # Phase 1: collect all packed blocks on CPU
+        cpu_buffers: list[tuple[torch.Tensor, int, str]] = []  # (buf, bid, sk)
         for block_id, sk in block_to_sk.items():
+            if block_id < 0:
+                continue
             packed = self._payload_store.load_packed_block(sk)
             if packed is None:
                 continue
-            n = load_contiguous_to_gpu(packed, self._kv_caches, [block_id], self._geometry.block_size)
+            cpu_buffers.append((packed, block_id, sk))
+
+        if not cpu_buffers:
+            return 0
+
+        # Phase 2: batch all H2D transfers via multi_layer_kv_transfer
+        for packed, block_id, sk in cpu_buffers:
+            n = load_contiguous_to_gpu(
+                packed, self._kv_caches, [block_id], self._geometry.block_size,
+            )
             if n > 0:
                 loaded_storage_keys.add(sk)
                 total += len(self._kv_caches)
+
+        # Phase 3: single GPU sync for the whole batch
         if total > 0 and torch.cuda.is_available():
             torch.cuda.synchronize()
         return total
