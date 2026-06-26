@@ -580,21 +580,12 @@ class SAVERConnector(KVConnectorBase_V1):
             # Without this, the coordinator's _block_meta dict is
             # empty and _evict_tier finds zero candidates → eviction
             # never fires → Ghost+FTRL never learns.
-            # Record both per-layer key (for catalog tracking) and
-            # base key (for ghost detection in the load path).
             block_key = f"{storage_key_base}|{layer_name}"
             self._coordinator.on_block_created(
                 block_key,
                 size_bytes=0,
                 metadata={"token_start": token_start, "block_id": block_id,
                           "layer_name": layer_name},
-            )
-            # Also record the base key so ghost detection works when
-            # the load path passes storage_key (without layer suffix).
-            self._coordinator.on_block_created(
-                storage_key_base,
-                size_bytes=0,
-                metadata={"token_start": token_start, "block_id": block_id},
             )
             # V2 SSD activation: when CPU pressure warrants, enqueue
             # a CPU→SSD demotion through the movement scheduler.
