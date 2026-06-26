@@ -1,0 +1,30 @@
+# SAVER-on-LMCache configuration
+# Uses LMCache's storage pipeline (PinMemoryAllocator + LocalDiskBackend)
+# with SAVER's strategy engine (Ghost+FTRL+8-dim eviction + admission gating).
+#
+# Usage with vLLM:
+#   vllm serve ... --kv-connector-config "configs/saver_lmcache.yaml"
+
+# --- LMCache core settings ---
+chunk_size: 256
+local_cpu: true
+max_local_cpu_size: 4.0           # 4 GiB pinned CPU cache
+local_disk: "/tmp/saver_lmcache_ssd"
+max_local_disk_size: 20.0          # 20 GiB SSD tier
+save_decode_cache: true
+enable_kv_events: true
+
+# --- SAVER strategy engine ---
+cache_policy: "saver_ftrl"         # SAVER Ghost+FTRL eviction (replaces LRU)
+storage_plugins: ["saver"]         # Load SAVERStorageBackend
+
+extra_config:
+  storage_plugin.saver.module_path: "src.saver.lmcache_plugin.saver_storage_backend"
+  storage_plugin.saver.class_name: "SAVERStorageBackend"
+  saver.cpu_capacity_bytes: 4294967296    # 4 GiB
+  saver.ssd_capacity_bytes: 21474836480   # 20 GiB
+  saver.admission_enabled: true
+  saver.ghost_max_tracked: 1024
+  saver.ftrl_eta: 0.10
+  saver.ftrl_update_interval: 5
+  saver.force_eviction_interval: 50       # periodic eviction for ghost feedback
