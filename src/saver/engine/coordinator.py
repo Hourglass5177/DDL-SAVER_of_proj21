@@ -77,13 +77,10 @@ class SAVERCoordinator:
         self._current_step += 1
         evicted_total = 0
 
-        # ── Pressure-driven eviction (CPU tier) ──
+        # ── Pressure-driven eviction — fires every step while CPU full ──
         cpu_usage = _cpu_payload_usage()
-        if cpu_usage > self.cpu_high_watermark and not self._evicting_cpu:
-            self._evicting_cpu = True
+        if cpu_usage > self.cpu_high_watermark:
             evicted_total += self._evict_tier(Tier.CPU, forced=False)
-        elif cpu_usage < self.cpu_low_watermark and self._evicting_cpu:
-            self._evicting_cpu = False
 
         # ── Forced periodic eviction (Ghost+FTRL feedback) ──
         if self._current_step % self._force_eviction_interval == 0:
