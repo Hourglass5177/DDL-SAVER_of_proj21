@@ -34,6 +34,11 @@ class SAVERCoordinator:
         self.cpu_high_watermark: float = 0.90
         self.cpu_low_watermark: float = 0.70
 
+        # Forced periodic eviction — keeps Ghost feedback signal alive
+        # even in low-pressure scenarios, essential for FTRL online learning
+        self._force_eviction_interval: int = 50
+        self._force_eviction_ratio: float = 0.05  # evict 5% each cycle
+
         # State
         self._evicting_gpu: bool = False
         self._evicting_cpu: bool = False
@@ -65,11 +70,21 @@ class SAVERCoordinator:
     # ── Periodic maintenance ──────────────────────────────────────
 
     def step(self) -> list[MigrationAction]:
-        """Run one scheduler step: check pressure, trigger eviction/migration."""
+        """Run one scheduler step: check pressure, trigger eviction/migration.
+
+        Two triggers:
+        1.  **Pressure-driven** — dual-watermark hysteresis on GPU and CPU
+            tiers.  When usage exceeds ``high_watermark``, evict ~12.5% of
+            blocks in that tier.
+        2.  **Forced periodic** — every ``_force_eviction_interval`` steps,
+            evict ``_force_eviction_ratio`` (5%) of blocks regardless of
+            pressure.  This ensures Ghost+FTRL feedback signals keep
+            flowing for online learning even in low-stress scenarios.
+        """
         self._current_step += 1
         actions: list[MigrationAction] = []
 
-        # Check GPU pressure
+        # ── Pressure-driven eviction ──
         gpu_stats = self.storage.gpu.get_stats()
         if gpu_stats.capacity_bytes > 0:
             gpu_usage = gpu_stats.used_bytes / gpu_stats.capacity_bytes
@@ -79,7 +94,6 @@ class SAVERCoordinator:
             elif gpu_usage < self.gpu_low_watermark and self._evicting_gpu:
                 self._evicting_gpu = False
 
-        # Check CPU pressure
         cpu_stats = self.storage.cpu.get_stats()
         cpu_usage = cpu_stats.used_bytes / max(1, cpu_stats.capacity_bytes)
         if cpu_usage > self.cpu_high_watermark and not self._evicting_cpu:
@@ -88,7 +102,46 @@ class SAVERCoordinator:
         elif cpu_usage < self.cpu_low_watermark and self._evicting_cpu:
             self._evicting_cpu = False
 
+        # ── Forced periodic eviction (Ghost+FTLR feedback) ──
+        if self._current_step % self._force_eviction_interval == 0:
+            # Only force-evict if there are enough blocks to spare
+            for tier in [Tier.GPU, Tier.CPU]:
+                candidates_in_tier = [
+                    bid for bid, ledger in self.storage._ledger.items()
+                    if ledger.current_tier == tier
+                ]
+                if len(candidates_in_tier) >= 10:
+                    forced = max(1, int(len(candidates_in_tier) * self._force_eviction_ratio))
+                    victims = self._select_forced_victims(candidates_in_tier, forced, tier)
+                    for bid in victims:
+                        actions.append(self._make_evict_action(bid, tier))
+
         return actions
+
+    def _select_forced_victims(
+        self, block_ids: list, n: int, tier: Tier,
+    ) -> list:
+        """Select n victims using SAVER eviction scoring."""
+        candidates = []
+        for bid in block_ids:
+            meta = self._block_meta.get(bid, {})
+            meta.setdefault('token_start', 0)
+            meta.setdefault('token_count', 16)
+            candidates.append((bid, meta))
+        return self.eviction.select_victims(candidates, n, tier, finished_ids=set())
+
+    def _make_evict_action(self, bid: Any, tier: Tier) -> MigrationAction:
+        downgrade = (
+            Tier.CPU if tier == Tier.GPU else
+            Tier.SSD if tier == Tier.CPU else None
+        )
+        return MigrationAction(
+            block_id=bid,
+            source_tier=tier,
+            target_tier=downgrade or Tier.CPU,
+            priority=50.0,  # neutral priority for forced evictions
+            utility=0.0,
+        )
 
     def _evict_tier(self, tier: Tier) -> list[MigrationAction]:
         """Evict blocks from a tier using SAVER scoring."""
