@@ -106,7 +106,7 @@ class SAVERCoordinator:
         # Freshness protection: skip blocks created in the last N steps.
         # Without this, forced eviction can delete the warmup prefix
         # needed for recovery verification, causing exact_match=false.
-        _PROTECTION_STEPS = 3
+        _PROTECTION_STEPS = 1
         candidates = []
         for block_key, record in blocks_in_tier:
             meta = self.block_meta.get(block_key, {})
