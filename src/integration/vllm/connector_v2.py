@@ -44,6 +44,9 @@ class SAVERConnectorV2(SAVERConnector):
             allocator=allocator,
         )
         self._gpu_copy: GpuCopyAdapter = BatchedCppCopyAdapter()
+        self._enable_multi_layer_transfer = bool(
+            extra.get("enable_multi_layer_transfer", False)
+        )
 
     def _load_from_ssd(
         self,
@@ -78,9 +81,16 @@ class SAVERConnectorV2(SAVERConnector):
         if not callable(load_many):
             return super()._load_request_blocks(request)
 
+        packed_loaded: set[str] = set()
+        loaded = 0
+        if self._enable_multi_layer_transfer:
+            loaded = self._load_packed_blocks(request, packed_loaded)
+
         pending: list[tuple[torch.Tensor, int, torch.Tensor]] = []
         for block_id, storage_key in zip(request.block_ids, request.storage_keys):
             if block_id < 0:
+                continue
+            if storage_key in packed_loaded:
                 continue
             tensors = load_many(storage_key, layer_names, keep_cpu=True)
             if not tensors:
@@ -95,24 +105,16 @@ class SAVERConnectorV2(SAVERConnector):
                     cpu_tensor = cpu_tensor.to(dtype=kv_cache.dtype)
                 pending.append((kv_cache, block_id, cpu_tensor))
 
-        # Try packed contiguous blocks first (fast LMCache-derived path).
-        # After packing, per-layer entries are replaced by a single packed
-        # buffer — so load_many returns empty but the packed block exists.
-        loaded = self._load_packed_blocks(pending, request)
-        if loaded == 0 and pending:
-            loaded = self._gpu_copy.copy_batch(pending)
+        if pending:
+            loaded += self._gpu_copy.copy_batch(pending)
         self._gpu_copy.wait()
         return loaded
 
     def _load_packed_blocks(
         self,
-        pending: list[tuple[torch.Tensor, int, torch.Tensor]],
         request: SAVERRequestMeta,
+        loaded_storage_keys: set[str],
     ) -> int:
-        """Load packed contiguous blocks via LMCache multi_layer_kv_transfer.
-        The ``pending`` parameter is unused — storage keys come from
-        ``request`` metadata."""
-        _ = pending  # unused — storage keys come from request
         """Load packed contiguous blocks via LMCache multi_layer_kv_transfer."""
         try:
             from src.saver.dataplane.lmcache_derived.gpu_connector import load_contiguous_to_gpu
@@ -127,7 +129,11 @@ class SAVERConnectorV2(SAVERConnector):
             if packed is None:
                 continue
             n = load_contiguous_to_gpu(packed, self._kv_caches, [block_id], self._geometry.block_size)
-            total += n * len(self._kv_caches)
+            if n > 0:
+                loaded_storage_keys.add(sk)
+                total += len(self._kv_caches)
+        if total > 0 and torch.cuda.is_available():
+            torch.cuda.synchronize()
         return total
 
 

@@ -15,6 +15,8 @@ def _cfg(tmp_path):
                 "tokenizer_hash": "test-tokenizer",
                 "block_size": 16,
                 "payload_store_path": str(tmp_path / "payload-store"),
+                "ssd_data_path": str(tmp_path / "saver-ssd" / "data.bin"),
+                "ssd_index_path": str(tmp_path / "saver-ssd" / "index.json"),
             }
         )
     )
