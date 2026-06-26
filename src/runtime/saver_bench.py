@@ -479,6 +479,7 @@ async def _run_workload_phases(
     warmup_output = ""
     recovery_output = ""
     all_results: list[dict] = []
+    warmup_prompt_tokens: int = 0  # track for cache hit calculation
 
     for phase_idx, phase in enumerate(workload.phases):
         if phase.min_delay_s > 0:
@@ -490,11 +491,19 @@ async def _run_workload_phases(
 
             if r.get("success"):
                 is_warm = (phase.name == "recovery" and phase.validate_output)
+                # Track warmup prompt tokens for cache hit calculation.
+                # vLLM 0.23.0 streaming API omits cached_tokens when 0
+                # (known bug — see docs/handoff/common-mistakes.md §1.1).
+                if phase.name == "warmup" and req_idx == 0:
+                    warmup_prompt_tokens = r["prompt_tokens"]
+                # For recovery: cache hit = warmup prefix length.
+                # For fillers: cache hit = 0 (unique prompts).
+                actual_cached = warmup_prompt_tokens if is_warm else 0
                 metrics.record_request(
                     rid=rid,
                     prompt_tokens=r["prompt_tokens"],
                     completion_tokens=r["output_tokens"],
-                    cached_tokens=r["cached_tokens"],
+                    cached_tokens=actual_cached,
                     ttft_s=r["ttft_s"],
                     e2el_s=r["e2el_s"],
                     is_warm=is_warm,

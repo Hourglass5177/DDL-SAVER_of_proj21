@@ -255,31 +255,46 @@ def print_report(report: dict) -> None:
         print(f"\n  Geometric Mean TTFT Ratios (HotMigrate-style):")
         for mode, gm in report["geometric_means"].items():
             print(f"    {_mode_label(mode):<22} geomean={gm:.4f}")
-        # Improvement vs baselines
         saver_gm = report["geometric_means"].get("saver-v2", 0)
         lmcache_gm = report["geometric_means"].get("lmcache-cpu", 0)
         apc_gm = report["geometric_means"].get("apc", 0)
+        native_gm = report["geometric_means"].get("native", 0)
         if saver_gm > 0:
+            if native_gm > 0:
+                print(f"    SAVER vs Native:   {((1 - saver_gm/native_gm)*100):+.1f}%")
             if lmcache_gm > 0:
-                print(f"    SAVER vs LMCache: {((1 - saver_gm/lmcache_gm)*100):+.1f}%")
+                print(f"    SAVER vs LMCache:  {((1 - saver_gm/lmcache_gm)*100):+.1f}%")
             if apc_gm > 0:
-                print(f"    SAVER vs APC:     {((1 - saver_gm/apc_gm)*100):+.1f}%")
-    print(f"\n  Competition Four Metrics:")
-    print(f"    KV Cache Hit Rate (warm):")
-    for mode, val in cm["kv_cache_hit_rate"].items():
-        print(f"      {_mode_label(mode):<22} {val:.1%}")
-    print(f"    Average Access Latency (TTFT ratio, lower=better):")
-    for mode, d in cm["average_access_latency"].items():
-        print(f"      {_mode_label(mode):<22} cold={d['cold_ttft_ms']:.0f}ms warm={d['warm_ttft_ms']:.0f}ms ratio={d['ttft_ratio']:.3f}")
-    print(f"    Context Extension Factor:")
-    for mode, val in cm["context_extension"].items():
-        print(f"      {_mode_label(mode):<22} {val:.1f}x")
-    print(f"    Throughput (tok/s):")
-    for mode, val in cm["throughput"].items():
-        print(f"      {_mode_label(mode):<22} {val:.0f}")
-    print(f"    Output Correctness:")
-    for mode, val in cm["output_correctness"].items():
-        print(f"      {_mode_label(mode):<22} {val:.0%}")
+                print(f"    SAVER vs APC:      {((1 - saver_gm/apc_gm)*100):+.1f}%")
+    # Competition five-dimension summary
+    cm = report.get("competition_metrics", {})
+    perf = cm.get("performance", {})
+    overhead = cm.get("system_overhead", {})
+    innov = cm.get("innovation", {})
+    corr = cm.get("correctness", {})
+
+    if perf:
+        print(f"\n  Competition — Performance (30%):")
+        for metric, modes in perf.items():
+            vals = ", ".join(f"{mode}={val:.3f}" for mode, val in modes.items())
+            print(f"    {metric}: {vals}")
+
+    if overhead:
+        print(f"\n  Competition — System Overhead (20%):")
+        for metric, modes in overhead.items():
+            vals = ", ".join(f"{mode}={val:.1f}MB" for mode, val in modes.items())
+            print(f"    {metric}: {vals}")
+
+    if innov:
+        print(f"\n  Competition — Innovation (15%):")
+        for metric, modes in innov.items():
+            vals = ", ".join(f"{mode}={val}" for mode, val in modes.items())
+            print(f"    {metric}: {vals}")
+
+    if corr:
+        print(f"\n  Competition — Correctness:")
+        for mode, val in corr.items():
+            print(f"    {_mode_label(mode):<22} {val:.0%}")
 
 
 def write_markdown_table(report: dict, out_path: str) -> None:
