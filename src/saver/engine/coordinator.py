@@ -38,8 +38,8 @@ class SAVERCoordinator:
         self.cpu_low_watermark: float = 0.60
 
         # Forced periodic eviction — keeps Ghost+FTRL feedback alive
-        self._force_eviction_interval: int = 4
-        self._force_eviction_ratio: float = 0.10
+        self._force_eviction_interval: int = 8
+        self._force_eviction_ratio: float = 0.05  # 5% per cycle — gentler
 
         # State
         self._evicting_cpu: bool = False
@@ -123,10 +123,19 @@ class SAVERCoordinator:
             return 0
 
         n_evict = max(1, int(len(candidates) * self._force_eviction_ratio))
-        victims = self.eviction.select_victims(
-            candidates, n_evict, tier,
-            finished_ids=set(),
-        )
+        # Forced eviction: prefer blocks with high token_start (fillers).
+        # Warmup prefix blocks have low token_start and must survive
+        # for exact_match validation.  Without this heuristic, the
+        # cold-start eviction engine (no ghost/FTRL training) treats
+        # all blocks equally and may evict critical warmup blocks.
+        if forced:
+            candidates.sort(key=lambda x: x[1].get("token_start", 0), reverse=True)
+            victims = [c[0] for c in candidates[:n_evict]]
+        else:
+            victims = self.eviction.select_victims(
+                candidates, n_evict, tier,
+                finished_ids=set(),
+            )
 
         # Execute eviction: catalog + payload store
         evicted = 0
