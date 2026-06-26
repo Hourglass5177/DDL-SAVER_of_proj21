@@ -282,29 +282,24 @@ class BatchedCppCopyAdapter(GpuCopyAdapter):
         for kv_cache, block_id, tensor in copies:
             dsts.append(kv_cache[block_id])
             srcs.append(tensor)
-        try:
-            normalized: list[tuple[torch.Tensor, torch.Tensor]] = []
-            for dst, src in zip(dsts, srcs):
-                target = src
-                if target.dtype != dst.dtype:
-                    target = target.to(dtype=dst.dtype)
-                normalized.append((dst, target))
-            dsts = [dst for dst, _ in normalized]
-            srcs = [src for _, src in normalized]
-            ok = self._get_copier().copy_batch(dsts, srcs)
-            self._copy_count += ok
-            return ok
-        except Exception:
-            # Fallback: Python loop
-            ok = 0
-            for dst, src in zip(dsts, srcs):
-                try:
-                    dst.copy_(src, non_blocking=True)
-                    ok += 1
-                except (RuntimeError, IndexError, ValueError):
-                    self._fail_count += 1
-            self._copy_count += ok
-            return ok
+        # Only use C++ path when CUDA is available (CPU tests fall through)
+        use_cpp = torch.cuda.is_available() and dsts[0].device.type == "cuda"
+        if use_cpp:
+            try:
+                ok = self._get_copier().copy_batch(dsts, srcs)
+                self._copy_count += ok
+                return ok
+            except Exception:
+                pass  # fall through to Python fallback
+        ok = 0
+        for dst, src in zip(dsts, srcs):
+            try:
+                dst.copy_(src, non_blocking=use_cpp)
+                ok += 1
+            except (RuntimeError, IndexError, ValueError):
+                self._fail_count += 1
+        self._copy_count += ok
+        return ok
 
     def wait(self) -> None:
         if self._copier is not None:
