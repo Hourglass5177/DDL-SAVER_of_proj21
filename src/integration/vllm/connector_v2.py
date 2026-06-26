@@ -118,6 +118,12 @@ class SAVERConnectorV2(SAVERConnector):
         if pending:
             loaded += self._gpu_copy.copy_batch(pending)
         self._gpu_copy.wait()
+        if loaded == 0 and request.block_ids:
+            logger.debug(
+                "SAVER V2: all phases failed for %d blocks (keys=%s)",
+                len(request.block_ids),
+                request.storage_keys[:3] if len(request.storage_keys) > 3 else request.storage_keys,
+            )
         return loaded
 
     def _load_packed_blocks(
@@ -127,9 +133,10 @@ class SAVERConnectorV2(SAVERConnector):
     ) -> int:
         """Load packed contiguous blocks via LMCache multi_layer_kv_transfer.
 
-        Collects all packed blocks in one batch, then synchronises once.
-        Falls back to per-layer ``_gpu_copy`` if the packed extension is
-        unavailable or no packed blocks exist.
+        Groups packed blocks by compatible shape and concatenates them along
+        the token dimension so that a single CUDA kernel launch handles all
+        blocks in each group.  Falls back to per-block transfer when
+        concatenation fails.
         """
         try:
             from src.saver.dataplane.lmcache_derived.gpu_connector import load_contiguous_to_gpu
@@ -139,29 +146,58 @@ class SAVERConnectorV2(SAVERConnector):
             return 0
 
         block_to_sk = dict(zip(request.block_ids, request.storage_keys))
-        total = 0
 
-        # Phase 1: collect all packed blocks on CPU
-        cpu_buffers: list[tuple[torch.Tensor, int, str]] = []  # (buf, bid, sk)
+        # Phase 1: collect packed blocks, grouped by compatible shape
+        shape_groups: dict[tuple, list[tuple[torch.Tensor, int, str]]] = {}
         for block_id, sk in block_to_sk.items():
             if block_id < 0:
                 continue
             packed = self._payload_store.load_packed_block(sk)
             if packed is None:
                 continue
-            cpu_buffers.append((packed, block_id, sk))
+            shape_key = tuple(packed.shape)
+            shape_groups.setdefault(shape_key, []).append((packed, block_id, sk))
 
-        if not cpu_buffers:
+        if not shape_groups:
             return 0
 
-        # Phase 2: batch all H2D transfers via multi_layer_kv_transfer
-        for packed, block_id, sk in cpu_buffers:
-            n = load_contiguous_to_gpu(
-                packed, self._kv_caches, [block_id], self._geometry.block_size,
-            )
-            if n > 0:
-                loaded_storage_keys.add(sk)
-                total += len(self._kv_caches)
+        total = 0
+        # Phase 2: batch-transfer each shape group
+        for _shape, group in shape_groups.items():
+            if len(group) == 1:
+                packed, block_id, sk = group[0]
+                n = load_contiguous_to_gpu(
+                    packed, self._kv_caches, [block_id], self._geometry.block_size,
+                )
+                if n > 0:
+                    loaded_storage_keys.add(sk)
+                    total += len(self._kv_caches)
+            else:
+                # Concatenate along token dimension (dim=2 for KV_2LTD:
+                # [2, NL, BT, NH*HS]), then transfer once
+                buffers = [buf for buf, _, _ in group]
+                block_ids_batch = [bid for _, bid, _ in group]
+                storage_keys_batch = [sk for _, _, sk in group]
+                try:
+                    cat_buffer = torch.cat(buffers, dim=2)
+                    n = load_contiguous_to_gpu(
+                        cat_buffer, self._kv_caches, block_ids_batch,
+                        self._geometry.block_size,
+                    )
+                    if n > 0:
+                        for sk in storage_keys_batch:
+                            loaded_storage_keys.add(sk)
+                        total += len(self._kv_caches) * len(block_ids_batch)
+                except Exception:
+                    # Fallback: per-block on concatenation failure
+                    for packed, block_id, sk in group:
+                        n = load_contiguous_to_gpu(
+                            packed, self._kv_caches, [block_id],
+                            self._geometry.block_size,
+                        )
+                        if n > 0:
+                            loaded_storage_keys.add(sk)
+                            total += len(self._kv_caches)
 
         # Phase 3: single GPU sync for the whole batch
         if total > 0 and torch.cuda.is_available():

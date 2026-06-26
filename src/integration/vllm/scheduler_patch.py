@@ -96,6 +96,14 @@ def _enable_gating(scheduler: Any, connector: Any) -> bool:
     ) -> tuple[Any, int]:
         conn = _get_connector(id(scheduler))
         if conn is not None and request.num_computed_tokens == 0:
+            # First, check if APC already has the tokens.
+            # APC uses GPU-internal copies and is always faster than
+            # SAVER's CPU-to-GPU transfer path.
+            apc_result = original(request)
+            apc_blocks, apc_tokens = apc_result
+            if apc_tokens > 0:
+                return apc_result
+            # APC has nothing — fall back to SAVER.
             try:
                 ext_tokens, _ = conn.get_num_new_matched_tokens(request, 0)
                 if ext_tokens and ext_tokens > 0:
@@ -105,6 +113,7 @@ def _enable_gating(scheduler: Any, connector: Any) -> bool:
                     return (mgr.empty_kv_cache_blocks, 0)
             except Exception:
                 pass  # fall through to original
+            return apc_result
         return original(request)
 
     mgr.get_computed_blocks = _patched_get_computed_blocks  # type: ignore[attr-defined]

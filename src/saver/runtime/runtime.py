@@ -89,6 +89,14 @@ class SAVERRuntime:
             return RuntimeLookup(0, 0, ())
         for key in lookup.keys:
             self.catalog.pin(key)
+        # V2: also pin the data-plane payload so LRU eviction cannot
+        # independently evict payloads while the catalog considers them pinned.
+        try:
+            from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
+            for key in lookup.keys:
+                CpuTensorPayloadStore.pin(key)
+        except Exception:
+            pass
         return lookup
 
     def enqueue_transition(
