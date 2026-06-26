@@ -183,6 +183,9 @@ def _build_server_cmd(
         if enable_prefix_caching:
             cmd.extend(["--enable-prefix-caching"])
         return cmd
+    elif connector_mode == "native":
+        # Pure vLLM — no external KV, no APC — true zero baseline
+        return cmd
     else:
         raise ValueError(f"Unknown connector_mode: {connector_mode}")
 
@@ -515,10 +518,10 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
 
 _MATRIX_MODELS = ["Qwen/Qwen3-1.7B"]
 _MATRIX_CONTEXT_LENS = [1024, 2048, 4096]
-# 1.7B on 8GB: 0.55=min viable, 0.75=near max
 _MATRIX_GPU_UTILS = [0.55, 0.65, 0.75]
-_MATRIX_OUTPUT_LENS = [16, 128]   # short-answer + long-answer
-_MATRIX_MODES = ["saver-v2", "lmcache-cpu", "apc"]
+_MATRIX_OUTPUT_LENS = [16, 128]
+_MATRIX_MODES = ["saver-v2", "lmcache-cpu", "apc", "native"]
+# native = pure vLLM, no external KV, no APC — true zero baseline
 
 
 async def _run_matrix(args: argparse.Namespace) -> None:
@@ -576,10 +579,10 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             skipped += 1
                             continue
 
-                        # APC mode with very low GPU util on 1.7B will OOM
-                        if mode == "apc" and gpu_util < 0.65 and clen > 1024:
-                            print(f"[matrix] SKIP apc ctx={clen} gpu={gpu_util} — "
-                                  f"APC would OOM on 1.7B")
+                        # APC and native modes: pure GPU, no external KV — OOM risk
+                        if mode in ("apc", "native") and gpu_util < 0.65 and clen > 1024:
+                            print(f"[matrix] SKIP {mode} ctx={clen} gpu={gpu_util} — "
+                                  f"pure GPU would OOM on 1.7B")
                             skipped += 1
                             complete_key = _key(model, clen, gpu_util, olen, mode)
                             # Mark as "skipped" in results
