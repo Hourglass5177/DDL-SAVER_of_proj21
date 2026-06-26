@@ -91,7 +91,7 @@ class SAVERConnector(KVConnectorBase_V1):
                           if enable_ssd else None)
         self._storage = TieredStorageManager(self._gpu_tier, self._cpu_tier, self._ssd_tier)
         self._eviction = SAVEREvictionEngine()
-        self._coordinator = SAVERCoordinator(self._storage, self._eviction)
+        self._coordinator = SAVERCoordinator(self._eviction)
         self._step_count = 0
         self._geometry = BlockGeometry(
             model_id=str(extra.get("model_id", self._infer_model_id(vllm_config))),
@@ -290,7 +290,7 @@ class SAVERConnector(KVConnectorBase_V1):
                 if key is not None:
                     sk = key.storage_key()
                     self._runtime.catalog.unpin(sk)
-                    self._coordinator.on_block_freed(sk)
+                    self._coordinator.block_meta.pop(sk, None)
         self._step_count += 1
 
         # Dump SAVERMetrics to file for cross-process access by benchmark
@@ -301,13 +301,9 @@ class SAVERConnector(KVConnectorBase_V1):
             except Exception:
                 pass
 
-        # Run coordinator step for migration at a reduced cadence
+        # Run coordinator step for eviction at a reduced cadence
         if self._step_count % 4 == 0:
-            for action in self._coordinator.step():
-                try:
-                    self._storage.migrate_block(action.block_id, action.target_tier)
-                except (MemoryError, RuntimeError, ValueError):
-                    logger.debug("migrate_block failed", exc_info=True)
+            self._coordinator.step()
 
         # V2 MovementScheduler: drain ready jobs from the async queue
         # and execute them through the tiered storage manager.
@@ -320,10 +316,20 @@ class SAVERConnector(KVConnectorBase_V1):
 
     def _maybe_demote_to_ssd(self, storage_key: str) -> None:
         """If CPU pressure warrants, enqueue a CPU→SSD demotion job."""
-        cpu_stats = self._storage.cpu.get_stats()
-        if cpu_stats.capacity_bytes <= 0:
-            return
-        cpu_usage = cpu_stats.used_bytes / cpu_stats.capacity_bytes
+        # v2 uses CpuTensorPayloadStore with class-level stats;
+        # v1 falls back to TieredStorageManager
+        if hasattr(type(self._payload_store), 'stats'):
+            payload_stats = type(self._payload_store).stats()
+            cpu_used = payload_stats.get("used_bytes", 0)
+            cpu_cap = payload_stats.get("capacity_bytes", 1)
+            if cpu_cap <= 0:
+                return
+            cpu_usage = cpu_used / cpu_cap
+        else:
+            cpu_stats = self._storage.cpu.get_stats()
+            if cpu_stats.capacity_bytes <= 0:
+                return
+            cpu_usage = cpu_stats.used_bytes / cpu_stats.capacity_bytes
         if cpu_usage < 0.85 or self._ssd_tier is None:
             return
         record = self._runtime.catalog.get(storage_key)
@@ -524,8 +530,8 @@ class SAVERConnector(KVConnectorBase_V1):
                     key=storage_key_base,
                     token_start=block_id * self._geometry.block_size,
                     token_count=self._geometry.block_size,
-                    cpu_pressure=self._coordinator._evicting_cpu and 0.85 or 0.3,
-                    gpu_pressure=self._coordinator._evicting_gpu and 0.85 or 0.3,
+                    cpu_pressure=0.0,
+                    gpu_pressure=0.0,
                 )
                 decision = self._runtime.policy.decide_store(signals)
                 if decision.admit:

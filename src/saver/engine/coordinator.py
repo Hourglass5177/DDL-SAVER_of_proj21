@@ -1,223 +1,193 @@
 """SAVER coordinator — orchestrates storage, eviction, and migration across tiers.
 
-Inspired by HotMigrate's async cache coordinator and Dogeheads' CacheCoordinator.
+Uses SAVERCatalog as the single source of truth for block state, and
+CpuTensorPayloadStore for CPU usage tracking.  This eliminates the
+dual-accounting problem where TieredStorageManager and CpuTensorPayloadStore
+held independent views of the same blocks.
 """
 
 from __future__ import annotations
 
-import time
 from typing import Any, Optional
 
 from src.saver.storage.base import Tier
-from src.saver.storage.tiered_manager import TieredStorageManager, MigrationAction
 from src.saver.engine.eviction import SAVEREvictionEngine
 
 
 class SAVERCoordinator:
     """Top-level coordinator for the SAVER multi-tier storage system.
 
+    In v2, the coordinator reads block state directly from
+    ``SAVERCatalog`` (class-level shared) and CPU usage from
+    ``CpuTensorPayloadStore`` (class-level shared).  This avoids the
+    dual-accounting problem where ``TieredStorageManager`` and
+    ``CpuTensorPayloadStore`` held disconnected views.
+
     Orchestrates:
-    - Block admission (GPU → CPU → SSD cascade)
-    - Migration scheduling (based on SAVER scoring and tier pressure)
-    - Eviction (when any tier is near capacity)
-    - Statistics collection
+    - Forced periodic eviction (Ghost+FTRL feedback loop)
+    - Pressure-driven eviction (when CPU pool nears capacity)
+    - Statistics collection via SAVERMetrics
     """
 
-    def __init__(self, storage: TieredStorageManager,
+    def __init__(self,
                  eviction: Optional[SAVEREvictionEngine] = None):
-        self.storage = storage
         self.eviction = eviction or SAVEREvictionEngine()
 
-        # Pressure thresholds (dual-watermark hysteresis)
-        self.gpu_high_watermark: float = 0.90
-        self.gpu_low_watermark: float = 0.70
-        self.cpu_high_watermark: float = 0.90
-        self.cpu_low_watermark: float = 0.70
+        # Pressure thresholds
+        self.cpu_high_watermark: float = 0.85
+        self.cpu_low_watermark: float = 0.60
 
-        # Forced periodic eviction — keeps Ghost feedback signal alive
-        # even in low-pressure scenarios, essential for FTRL online learning
-        self._force_eviction_interval: int = 4   # fire every 4 coordinator steps
-        self._force_eviction_ratio: float = 0.10  # evict 10% each cycle
+        # Forced periodic eviction — keeps Ghost+FTRL feedback alive
+        self._force_eviction_interval: int = 4
+        self._force_eviction_ratio: float = 0.10
 
         # State
-        self._evicting_gpu: bool = False
         self._evicting_cpu: bool = False
         self._current_step: int = 0
 
-        # Per-block metadata (token_start, request_phase, etc.)
-        self._block_meta: dict[Any, dict] = {}
-
+        # Per-block metadata (token_start, block_id, etc.)
+        self.block_meta: dict[Any, dict] = {}
     # ── Block lifecycle ───────────────────────────────────────────
 
     def on_block_created(self, block_id: Any, size_bytes: int = 0,
-                         metadata: dict = None) -> bool:
-        """Admit a new block into the system."""
+                         metadata: dict = None) -> None:
+        """Record block metadata for eviction scoring."""
         if metadata:
-            self._block_meta[block_id] = metadata
-        # Register with storage if not already tracked
-        if block_id not in self.storage._ledger:
-            self.storage.register_block(block_id, size_bytes)
-        return True
+            self.block_meta[block_id] = metadata
 
     def on_block_accessed(self, block_id: Any) -> None:
         """Record a block access for eviction scoring."""
         self._current_step += 1
-        meta = self._block_meta.get(block_id, {})
+        meta = self.block_meta.get(block_id, {})
         self.eviction.on_access(block_id, meta)
-
-    def on_block_freed(self, block_id: Any) -> bool:
-        """Remove a block from all tiers."""
-        self._block_meta.pop(block_id, None)
-        return self.storage.unregister_block(block_id)
 
     # ── Periodic maintenance ──────────────────────────────────────
 
-    def step(self) -> list[MigrationAction]:
-        """Run one scheduler step: check pressure, trigger eviction/migration.
+    def step(self) -> int:
+        """Run one scheduler step. Returns number of blocks evicted.
 
         Two triggers:
-        1.  **Pressure-driven** — dual-watermark hysteresis on GPU and CPU
-            tiers.  When usage exceeds ``high_watermark``, evict ~12.5% of
-            blocks in that tier.
-        2.  **Forced periodic** — every ``_force_eviction_interval`` steps,
-            evict ``_force_eviction_ratio`` (5%) of blocks regardless of
-            pressure.  This ensures Ghost+FTRL feedback signals keep
-            flowing for online learning even in low-stress scenarios.
+        1. **Pressure-driven** — when CpuTensorPayloadStore usage exceeds
+           ``cpu_high_watermark``, evict ~10% of CPU blocks.
+        2. **Forced periodic** — every ``_force_eviction_interval`` steps,
+           evict ``_force_eviction_ratio`` of blocks to ensure Ghost+FTRL
+           feedback signals keep flowing.
         """
         self._current_step += 1
-        actions: list[MigrationAction] = []
+        evicted_total = 0
 
-        # ── Pressure-driven eviction ──
-        gpu_stats = self.storage.gpu.get_stats()
-        if gpu_stats.capacity_bytes > 0:
-            gpu_usage = gpu_stats.used_bytes / gpu_stats.capacity_bytes
-            if gpu_usage > self.gpu_high_watermark and not self._evicting_gpu:
-                self._evicting_gpu = True
-                actions.extend(self._evict_tier(Tier.GPU))
-            elif gpu_usage < self.gpu_low_watermark and self._evicting_gpu:
-                self._evicting_gpu = False
-
-        cpu_stats = self.storage.cpu.get_stats()
-        cpu_usage = cpu_stats.used_bytes / max(1, cpu_stats.capacity_bytes)
+        # ── Pressure-driven eviction (CPU tier) ──
+        cpu_usage = _cpu_payload_usage()
         if cpu_usage > self.cpu_high_watermark and not self._evicting_cpu:
             self._evicting_cpu = True
-            actions.extend(self._evict_tier(Tier.CPU))
+            evicted_total += self._evict_tier(Tier.CPU, forced=False)
         elif cpu_usage < self.cpu_low_watermark and self._evicting_cpu:
             self._evicting_cpu = False
 
-        # ── Forced periodic eviction (Ghost+FTLR feedback) ──
+        # ── Forced periodic eviction (Ghost+FTRL feedback) ──
         if self._current_step % self._force_eviction_interval == 0:
-            # Only force-evict if there are enough blocks to spare
-            for tier in [Tier.GPU, Tier.CPU]:
-                candidates_in_tier = [
-                    bid for bid, ledger in self.storage._ledger.items()
-                    if ledger.current_tier == tier
-                ]
-                if len(candidates_in_tier) >= 10:
-                    forced = max(1, int(len(candidates_in_tier) * self._force_eviction_ratio))
-                    victims = self._select_forced_victims(candidates_in_tier, forced, tier)
-                    for bid in victims:
-                        actions.append(self._make_evict_action(bid, tier))
-                    # Record forced evictions
-                    try:
-                        from src.saver.telemetry.metrics_collector import SAVERMetrics
-                        for bid in victims:
-                            SAVERMetrics.record_eviction(bid, forced=True)
-                    except Exception:
-                        pass
+            evicted_total += self._evict_tier(Tier.CPU, forced=True)
 
-        # Record evictions for observability
-        if actions:
+        return evicted_total
+
+    def _evict_tier(self, tier: Tier, forced: bool) -> int:
+        """Evict blocks from a tier using SAVER scoring."""
+        catalog = _get_catalog()
+        payload_store = _get_payload_store()
+        if catalog is None:
+            return 0
+
+        # Collect evictable candidates from the catalog
+        blocks_in_tier = catalog.list_blocks_by_tier(tier)
+        if len(blocks_in_tier) < 5:
+            return 0  # too few to meaningfully evict
+
+        candidates = []
+        for block_key, record in blocks_in_tier:
+            meta = self.block_meta.get(block_key, {})
+            meta.setdefault('token_start', record.token_start or 0)
+            meta.setdefault('token_count', record.token_count or 16)
+            meta.setdefault('ref_count', 0)
+            meta.setdefault('access_count', 0)
+            candidates.append((block_key, meta))
+
+        if not candidates:
+            return 0
+
+        n_evict = max(1, int(len(candidates) * self._force_eviction_ratio))
+        victims = self.eviction.select_victims(
+            candidates, n_evict, tier,
+            finished_ids=set(),
+        )
+
+        # Execute eviction: catalog + payload store
+        evicted = 0
+        for block_key in victims:
+            # Mark as evicted in catalog
+            if catalog.force_evict(block_key):
+                evicted += 1
+            # Free payload store memory
+            if payload_store is not None:
+                _drop_payload_block(payload_store, block_key)
+
+        # Record in metrics
+        if evicted > 0:
             try:
                 from src.saver.telemetry.metrics_collector import SAVERMetrics
-                for a in actions:
-                    SAVERMetrics.record_eviction(a.block_id, forced=False)
+                for _ in range(evicted):
+                    SAVERMetrics.record_eviction(block_key, forced=forced)
             except Exception:
                 pass
 
-        return actions
-
-    def _select_forced_victims(
-        self, block_ids: list, n: int, tier: Tier,
-    ) -> list:
-        """Select n victims using SAVER eviction scoring."""
-        candidates = []
-        for bid in block_ids:
-            meta = self._block_meta.get(bid, {})
-            meta.setdefault('token_start', 0)
-            meta.setdefault('token_count', 16)
-            candidates.append((bid, meta))
-        return self.eviction.select_victims(candidates, n, tier, finished_ids=set())
-
-    def _make_evict_action(self, bid: Any, tier: Tier) -> MigrationAction:
-        downgrade = (
-            Tier.CPU if tier == Tier.GPU else
-            Tier.SSD if tier == Tier.CPU else None
-        )
-        return MigrationAction(
-            block_id=bid,
-            source_tier=tier,
-            target_tier=downgrade or Tier.CPU,
-            priority=50.0,  # neutral priority for forced evictions
-            utility=0.0,
-        )
-
-    def _evict_tier(self, tier: Tier) -> list[MigrationAction]:
-        """Evict blocks from a tier using SAVER scoring."""
-        actions: list[MigrationAction] = []
-
-        # Collect evictable candidates with metadata
-        candidates = []
-        for bid, ledger in self.storage._ledger.items():
-            if ledger.current_tier != tier:
-                continue
-            meta = self._block_meta.get(bid, {})
-            meta.setdefault('token_start', 0)
-            meta.setdefault('token_count', 16)
-            meta.setdefault('ref_count', 0)
-            meta.setdefault('access_count', 0)
-            meta.setdefault('request_id', '')
-            candidates.append((bid, meta))
-
-        if not candidates:
-            return actions
-
-        # Determine how many to evict
-        tier_obj = self.storage._get_tier(tier)
-        if tier_obj is None:
-            return actions
-        n_evict = max(1, len(candidates) // 8)  # evict ~12.5% of blocks
-
-        victims = self.eviction.select_victims(
-            candidates, n_evict, tier,
-            finished_ids=set(),  # TODO: track finished request IDs
-        )
-
-        # Generate migration actions
-        downgrade = (Tier.CPU if tier == Tier.GPU else Tier.SSD
-                     if tier == Tier.CPU else None)
-        if downgrade is None:
-            return actions
-
-        for bid in victims:
-            score = self.eviction._score(bid,
-                                         self._block_meta.get(bid, {}),
-                                         set())
-            actions.append(MigrationAction(
-                block_id=bid,
-                source_tier=tier,
-                target_tier=downgrade,
-                priority=score,
-                utility=score,
-            ))
-
-        return actions
+        return evicted
 
     def get_stats(self) -> dict:
         return dict(
             step=self._current_step,
-            storage=self.storage.get_stats(),
             eviction=self.eviction.get_stats(),
-            evicting_gpu=self._evicting_gpu,
+            block_meta_size=len(self.block_meta),
             evicting_cpu=self._evicting_cpu,
         )
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Internal helpers — access class-level shared state
+# ═══════════════════════════════════════════════════════════════════
+
+def _get_catalog():
+    try:
+        from src.saver.runtime.catalog import SAVERCatalog
+        return SAVERCatalog
+    except Exception:
+        return None
+
+
+def _get_payload_store():
+    try:
+        from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
+        # Access class-level state via a dummy instance
+        return CpuTensorPayloadStore()
+    except Exception:
+        return None
+
+
+def _cpu_payload_usage() -> float:
+    """Return CPU payload store usage ratio (0.0–1.0)."""
+    try:
+        store = _get_payload_store()
+        if store is None:
+            return 0.0
+        stats = store.__class__.stats()
+        cap = stats.get("capacity_bytes", 1)
+        used = stats.get("used_bytes", 0)
+        return used / max(1, cap)
+    except Exception:
+        return 0.0
+
+
+def _drop_payload_block(store, block_key: str) -> None:
+    """Remove a block from the CPU payload store."""
+    try:
+        store.__class__.drop_block(block_key)
+    except Exception:
+        pass
