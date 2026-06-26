@@ -704,7 +704,7 @@ _MATRIX_MODELS = ["Qwen/Qwen3-1.7B"]
 _MATRIX_CONTEXT_LENS = [2048, 4096, 8192]
 _MATRIX_GPU_UTILS = [0.55, 0.65, 0.75]
 _MATRIX_OUTPUT_LENS = [16, 128]
-_MATRIX_MODES = ["saver-v2", "lmcache-cpu", "apc", "native"]
+_MATRIX_MODES = ["saver-v2"]
 # native = pure vLLM, no external KV, no APC — true zero baseline
 
 
