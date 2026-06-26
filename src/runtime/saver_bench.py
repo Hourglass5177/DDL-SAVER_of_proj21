@@ -621,6 +621,11 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     metrics.write_report(report)
     metrics.write_samples()
 
+    # Count total filler prompts from workload (non-warmup, non-recovery phases)
+    _total_fillers = sum(
+        len(p.prompts) for p in workload.phases
+        if p.name not in ("warmup", "recovery")
+    )
     return {
         "config": {
             "model": args.model,
@@ -628,7 +633,8 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "gpu_util": args.gpu_memory_utilization,
             "output_len": args.output_len,
             "connector_mode": args.connector_mode,
-            "num_fillers": fillers,
+            "workload": wl_type,
+            "num_fillers": _total_fillers,
         },
         "phase": phase_result,
         # ── Performance (30%) ──
