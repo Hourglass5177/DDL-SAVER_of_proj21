@@ -117,14 +117,15 @@ class SAVERConnectorV2(SAVERConnector):
 
         if pending:
             loaded += self._gpu_copy.copy_batch(pending)
-        # Record block accesses for ghost detection and eviction scoring.
-        # Each loaded block is a potential ghost hit if it was previously
-        # evicted — this closes the Ghost+FTRL online learning loop.
-        for kv_cache, block_id, _cpu_tensor in pending:
-            try:
-                self._coordinator.on_block_accessed(block_id)
-            except Exception:
-                pass
+        # Record accesses: pass storage_key (catalog key) for ghost matching.
+        # block_id is a vLLM integer, but the coordinator tracks blocks
+        # by their catalog key (storage_key_base|layer_name).
+        for block_id, storage_key in zip(request.block_ids, request.storage_keys):
+            if block_id >= 0 and storage_key:
+                try:
+                    self._coordinator.on_block_accessed(storage_key)
+                except Exception:
+                    pass
         self._gpu_copy.wait()
         return loaded
 
