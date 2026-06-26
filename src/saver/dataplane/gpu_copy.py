@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import abc
 import contextlib
+import ctypes
 from typing import Any, Optional
 
 import torch
@@ -313,18 +314,93 @@ class BatchedCppCopyAdapter(GpuCopyAdapter):
 
 
 class BatchedMemcpyAdapter(GpuCopyAdapter):
-    """Batch CPU→GPU transfer via LMCache ``batched_memcpy``.
+    """Batch CPU↔GPU transfer via ctypes + ``cudaMemcpyAsync``.
 
-    Collects all (kv_cache, block_id, tensor) pairs, then executes
-    them in a single C-level call that avoids Python-loop overhead on
-    224 individual copies.  Falls back to per-layer ``copy_()`` if
-    ``batched_memcpy`` is unavailable or fails.
+    Uses the CUDA runtime library directly through ctypes to perform
+    ``cudaMemcpyAsync`` on a dedicated stream.  This bypasses the two
+    LMCache 0.4.7 bugs:
+
+    * ``lmcache.batched_memcpy`` — uses plain ``memcpy``, SIGSEGV when
+      given GPU pointers.
+    * ``lmcache.lmcache_memcpy_async`` — "invalid argument" CUDA error
+      at ``mem_kernels.cu:1083``, likely expects a different pointer or
+      stream format than what we can provide from Python.
+
+    Falls back to per-layer ``copy_()`` if CUDA runtime is unavailable.
     """
+
+    # ---- CUDA runtime (lazily loaded, shared across instances) ----
+    _CUDART: ctypes.CDLL | None | object = None  # None=未尝试, object=尝试失败
+
+    @classmethod
+    def _get_cudart(cls) -> ctypes.CDLL | None:
+        """Lazy-load libcudart.so and set up function signatures."""
+        if cls._CUDART is not None:
+            if isinstance(cls._CUDART, ctypes.CDLL):
+                return cls._CUDART
+            return None  # tried and failed
+        for libname in ["libcudart.so.12", "libcudart.so.11", "libcudart.so"]:
+            try:
+                lib = ctypes.CDLL(libname)
+                # cudaMemcpyAsync(dst, src, count, kind, stream) -> cudaError_t
+                lib.cudaMemcpyAsync.restype = ctypes.c_int
+                lib.cudaMemcpyAsync.argtypes = [
+                    ctypes.c_void_p,  # dst
+                    ctypes.c_void_p,  # src
+                    ctypes.c_size_t,  # count (bytes)
+                    ctypes.c_int,     # kind: 1=H2D, 2=D2H
+                    ctypes.c_void_p,  # stream (CUstream)
+                ]
+                # cudaStreamCreate(&stream) -> cudaError_t
+                lib.cudaStreamCreate.restype = ctypes.c_int
+                lib.cudaStreamCreate.argtypes = [
+                    ctypes.POINTER(ctypes.c_void_p),
+                ]
+                # cudaStreamSynchronize(stream) -> cudaError_t
+                lib.cudaStreamSynchronize.restype = ctypes.c_int
+                lib.cudaStreamSynchronize.argtypes = [ctypes.c_void_p]
+                # cudaStreamDestroy(stream) -> cudaError_t
+                lib.cudaStreamDestroy.restype = ctypes.c_int
+                lib.cudaStreamDestroy.argtypes = [ctypes.c_void_p]
+                cls._CUDART = lib
+                return lib
+            except OSError:
+                continue
+        cls._CUDART = object()  # mark as tried-and-failed
+        return None
+
+    _H2D: int = 1   # cudaMemcpyHostToDevice
+    _D2H: int = 2   # cudaMemcpyDeviceToHost
 
     def __init__(self) -> None:
         self._copy_count = 0
         self._fail_count = 0
-        self._batch_count = 0
+        self._stream: ctypes.c_void_p | None = None
+
+    def _ensure_stream(self) -> ctypes.c_void_p | None:
+        """Create a dedicated CUDA stream (once, lazily)."""
+        if self._stream is not None:
+            return self._stream
+        lib = self._get_cudart()
+        if lib is None:
+            return None
+        stream = ctypes.c_void_p()
+        ret = lib.cudaStreamCreate(ctypes.byref(stream))
+        if ret != 0:
+            return None
+        self._stream = stream
+        return stream
+
+    def _cuda_available(self, copies: list) -> bool:
+        if not copies:
+            return False
+        lib = self._get_cudart()
+        stream = self._ensure_stream()
+        if lib is None or stream is None:
+            return False
+        if not torch.cuda.is_available():
+            return False
+        return copies[0][0].device.type == "cuda"
 
     def copy_one(
         self,
@@ -341,27 +417,33 @@ class BatchedMemcpyAdapter(GpuCopyAdapter):
         if not copies:
             return 0
         ok = 0
-        try:
-            from lmcache.c_ops import batched_memcpy
-            src_ptrs: list[int] = []
-            dst_ptrs: list[int] = []
-            sz: list[int] = []
-            keepalive: list[torch.Tensor] = []
+        if self._cuda_available(copies):
+            lib = self._get_cudart()
+            stream = self._stream
             for kv_cache, block_id, tensor in copies:
-                dst = kv_cache[block_id]
-                target = tensor
-                if target.dtype != dst.dtype:
-                    target = target.to(dtype=dst.dtype)
-                if target.device != dst.device:
-                    target = target.to(device=dst.device)
-                keepalive.append(target)
-                src_ptrs.append(target.data_ptr())
-                dst_ptrs.append(dst.data_ptr())
-                sz.append(target.numel() * target.element_size())
-            batched_memcpy(src_ptrs, dst_ptrs, sz)
-            ok = len(copies)
-        except Exception:
-            # Fallback: per-layer synchronous copy
+                try:
+                    dst = kv_cache[block_id]
+                    target = tensor
+                    if target.dtype != dst.dtype:
+                        target = target.to(dtype=dst.dtype)
+                    if target.device != dst.device:
+                        target = target.to(device=dst.device)
+                    sz = target.numel() * target.element_size()
+                    ret = lib.cudaMemcpyAsync(
+                        dst.data_ptr(),
+                        target.data_ptr(),
+                        sz,
+                        self._H2D,
+                        stream,
+                    )
+                    if ret == 0:
+                        ok += 1
+                    else:
+                        self._fail_count += 1
+                except (RuntimeError, IndexError, ValueError):
+                    self._fail_count += 1
+        else:
+            # Python fallback: per-layer synchronous copy_()
             for kv_cache, block_id, tensor in copies:
                 try:
                     kv_cache[block_id].copy_(tensor)
@@ -369,14 +451,26 @@ class BatchedMemcpyAdapter(GpuCopyAdapter):
                 except (RuntimeError, IndexError, ValueError):
                     self._fail_count += 1
         self._copy_count += ok
-        self._batch_count += 1
         return ok
 
     def wait(self) -> None:
-        pass  # synchronous — copy_batch blocks until done
+        if self._stream is not None:
+            lib = self._get_cudart()
+            if lib is not None:
+                lib.cudaStreamSynchronize(self._stream)
 
     def stats(self) -> dict[str, Any]:
         return {
             "copies": self._copy_count, "fails": self._fail_count,
-            "batches": self._batch_count,
+            "stream": self._stream is not None,
         }
+
+    def __del__(self) -> None:
+        if self._stream is not None:
+            lib = self._get_cudart()
+            if lib is not None:
+                try:
+                    lib.cudaStreamDestroy(self._stream)
+                except Exception:
+                    pass
+            self._stream = None
