@@ -6,8 +6,13 @@ or any duck-typed block object.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
+
+# Single source of truth for SAVER scoring dimensions.
+# ghost_tracker and ftrl_learner import this to stay in sync.
+SAVER_DIMS = ("shared", "complete", "chain", "recency",
+              "frequency", "cost", "phase", "size")
 
 
 @dataclass
@@ -60,8 +65,7 @@ def extract_features(block: Any, current_step: int = 0,
         weights = _DEFAULT_WEIGHTS
 
     finished_ids = finished_ids or frozenset()
-    dim_names = ["shared", "complete", "chain", "recency",
-                 "frequency", "cost", "phase", "size"]
+    dim_names = list(SAVER_DIMS)
 
     # Extract raw features via duck-typing
     ref_count = max(0, getattr(block, 'ref_count', 0))

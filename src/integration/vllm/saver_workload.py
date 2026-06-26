@@ -16,7 +16,6 @@ import random
 from dataclasses import dataclass
 from typing import Any
 
-
 @dataclass
 class WorkloadPhase:
     """One phase of a multi-phase benchmark."""
@@ -26,7 +25,6 @@ class WorkloadPhase:
     min_delay_s: float = 0.0       # delay before this phase
     validate_output: bool = False   # compare output with reference
 
-
 @dataclass
 class SAVERWorkload:
     """A complete SAVER benchmark workload with multiple phases."""
@@ -34,7 +32,6 @@ class SAVERWorkload:
     phases: list[WorkloadPhase]
     target_prompt: str             # the prompt whose KV we want to recover
     reference_output: str = ""     # expected output (from warmup phase)
-
 
 # ── Filler text (deterministic, reproducible, content-diverse) ──────
 
@@ -164,7 +161,6 @@ _FILLER_POOL = [
 
 _FILLER_COUNTERS: dict[int, int] = {}
 
-
 def _unique_filler(target_tokens: int, seed: int = 0) -> str:
     """Return filler text that is unique per call (avoids APC sharing)."""
     global _FILLER_COUNTERS
@@ -180,7 +176,6 @@ def _unique_filler(target_tokens: int, seed: int = 0) -> str:
     needed = target_tokens * 4  # ~4 chars per token for English
     repeats = max(1, needed // max(len(text), 1) + 1)
     return (text * repeats)[:needed]
-
 
 def _target_prompt() -> str:
     """The prompt whose KV cache we want SAVER to recover.
@@ -201,7 +196,6 @@ def _target_prompt() -> str:
         "and deep learning. Recent advances in large language models have demonstrated "
         "remarkable capabilities in text generation, translation, and reasoning."
     )
-
 
 def build_prefix_reuse_workload(
     *,
@@ -253,13 +247,6 @@ def build_prefix_reuse_workload(
         reference_output="",
     )
 
-
-def build_short_answer_workload(
-    *,
-    filler_tokens: int = 2048,
-    num_fillers: int = 3,
-    seed: int = 42,
-) -> SAVERWorkload:
     """Short-answer variant — 16 token output amplifies prefill differences.
 
     Borrowed from HotMigrate: short output (16 tokens) minimizes decode
@@ -270,7 +257,6 @@ def build_short_answer_workload(
         num_fillers=num_fillers,
         seed=seed,
     )
-
 
 # ═══════════════════════════════════════════════════════════════════════
 # W2: tier_stress — GPU → CPU → SSD full migration chain
@@ -331,7 +317,6 @@ def build_tier_stress_workload(
         target_prompt=target,
         reference_output="",
     )
-
 
 # ═══════════════════════════════════════════════════════════════════════
 # W3: prefix_bomb — extreme prefix reuse with adversarial suffix switching
@@ -406,7 +391,6 @@ def build_prefix_bomb_workload(
         target_prompt=prompts[0],
         reference_output="",
     )
-
 
 # ═══════════════════════════════════════════════════════════════════════
 # W4: anchor_loop — embedded anchors with delayed revisit (HotMigrate style)
@@ -515,7 +499,6 @@ def build_anchor_loop_workload(
         reference_output="",
     )
 
-
 # ═══════════════════════════════════════════════════════════════════════
 # Helpers for capacity calculation
 # ═══════════════════════════════════════════════════════════════════════
@@ -524,7 +507,6 @@ _MODEL_PARAMS: dict[str, dict] = {
     "Qwen/Qwen3-0.6B": {"model_mb": 1229, "num_kv_heads": 8, "num_layers": 28, "head_dim": 128},
     "Qwen/Qwen3-1.7B": {"model_mb": 3482, "num_kv_heads": 12, "num_layers": 28, "head_dim": 128},
 }
-
 
 def build_multi_round_workload(
     *,
@@ -578,7 +560,6 @@ def build_multi_round_workload(
         reference_output="",
     )
 
-
 def _compute_filler_counts(gpu_util, context_len, cpu_capacity_gb, model_id):
     """Shared filler count calculation for aggressive pressure."""
     bytes_per_token = _model_bytes_per_token(model_id)
@@ -595,20 +576,17 @@ def _compute_filler_counts(gpu_util, context_len, cpu_capacity_gb, model_id):
     n_ssd = max(2, int(cpu_blocks * 2 / max(1, ctx_blocks)))
     return n_gpu, n_cpu, n_ssd
 
-
 def _model_bytes_per_token(model_id: str) -> int:
     for key, params in _MODEL_PARAMS.items():
         if key in model_id or model_id in key:
             return params["num_layers"] * params["num_kv_heads"] * params["head_dim"] * 2 * 2
     return 28 * 12 * 128 * 2 * 2  # default 1.7B
 
-
 def _model_mb(model_id: str) -> int:
     for key, params in _MODEL_PARAMS.items():
         if key in model_id or model_id in key:
             return params["model_mb"]
     return 3482
-
 
 def _gpu_mb() -> int:
     try:
