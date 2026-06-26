@@ -47,20 +47,39 @@ def analyse(results: list[dict]) -> dict[str, Any]:
         if m.get("ttft_ratio", 1.0) <= 0:
             continue  # invalid data
 
+        sys_info = r.get("system", {})
+        saver_info = r.get("saver", {})
         entry = {
             "context_len": cfg["context_len"],
             "gpu_util": cfg["gpu_util"],
             "output_len": cfg["output_len"],
+            # Performance
             "ttft_ratio": m["ttft_ratio"],
             "ttft_cold_ms": m["avg_ttft_cold_ms"],
             "ttft_warm_ms": m["avg_ttft_warm_ms"],
+            "e2e_cold_ms": m.get("avg_e2e_cold_ms", 0),
+            "e2e_warm_ms": m.get("avg_e2e_warm_ms", 0),
             "cache_hit_warm": m["cache_hit_rate_warm"],
             "cache_hit": m["cache_hit_rate"],
             "context_extension": m["context_extension_factor"],
             "throughput_tok_s": m["throughput_tok_s"],
+            "throughput_ratio": m.get("throughput_ratio", 1.0),
+            # System overhead
+            "cpu_rss_peak_mb": sys_info.get("cpu_rss_peak_mb", 0),
+            "cpu_pct_mean": sys_info.get("cpu_pct_mean", 0),
+            "gpu_mem_delta_mb": sys_info.get("gpu_mem_delta_mb", 0),
+            "server_startup_s": sys_info.get("server_startup_s", 0),
+            "pt_files": sys_info.get("pt_files_added", 0),
+            "payload_mb": sys_info.get("payload_mb_added", 0),
+            # SAVER internals
+            "ghost_hits": saver_info.get("ghost_hits", 0),
+            "ftrl_updates": saver_info.get("ftrl_updates", 0),
+            "eviction_count": saver_info.get("eviction_count", 0),
+            "demote_count": saver_info.get("demote_count", 0),
+            "admission_rejects": saver_info.get("admission_rejects", 0),
+            "load_latency_us": saver_info.get("load_avg_latency_us", 0),
+            # Validation
             "exact_match": v.get("exact_match"),
-            "pt_files": r.get("saver", {}).get("pt_files_added", 0),
-            "payload_mb": r.get("saver", {}).get("payload_mb_added", 0),
         }
         by_mode[mode].append(entry)
 
@@ -78,7 +97,7 @@ def analyse(results: list[dict]) -> dict[str, Any]:
         "geometric_means": {},
     }
 
-    # Per-mode aggregates
+    # Per-mode aggregates — all competition dimensions
     for mode, entries in by_mode.items():
         if not entries:
             continue
@@ -86,21 +105,33 @@ def analyse(results: list[dict]) -> dict[str, Any]:
         cache_hits = [e["cache_hit_warm"] for e in entries]
         extensions = [e["context_extension"] for e in entries]
         throughputs = [e["throughput_tok_s"] for e in entries]
+        cpu_rss = [e["cpu_rss_peak_mb"] for e in entries if e["cpu_rss_peak_mb"] > 0]
+        gpu_delta = [e["gpu_mem_delta_mb"] for e in entries if e["gpu_mem_delta_mb"] > 0]
+        ghosts = [e["ghost_hits"] for e in entries]
+        ftrls = [e["ftrl_updates"] for e in entries]
+        evictions = [e["eviction_count"] for e in entries]
         matches = [e["exact_match"] for e in entries if e["exact_match"] is not None]
 
         report["per_mode"][mode] = {
             "label": _mode_label(mode),
             "num_configs": len(entries),
+            # Performance
             "ttft_ratio_mean": round(mean(ttft_ratios), 4),
             "ttft_ratio_median": round(median(ttft_ratios), 4),
             "ttft_ratio_best": round(min(ttft_ratios), 4),
+            "ttft_ratio_geomean": round(geometric_mean(ttft_ratios), 4),
             "cache_hit_warm_mean": round(mean(cache_hits), 4),
             "context_extension_mean": round(mean(extensions), 2),
             "throughput_mean": round(mean(throughputs), 1),
+            # System overhead
+            "cpu_rss_peak_mean": round(mean(cpu_rss), 1) if cpu_rss else 0,
+            "gpu_delta_mean": round(mean(gpu_delta), 1) if gpu_delta else 0,
+            # SAVER internals
+            "ghost_hits_total": sum(ghosts),
+            "ftrl_updates_total": sum(ftrls),
+            "evictions_total": sum(evictions),
+            # Validation
             "exact_match_rate": round(sum(1 for m in matches if m) / max(len(matches), 1), 2) if matches else 0,
-            "saver_pt_files_mean": round(mean(e["pt_files"] for e in entries), 0),
-            "saver_payload_mb_mean": round(mean(e["payload_mb"] for e in entries), 2),
-            "ttft_ratio_geomean": round(geometric_mean(ttft_ratios), 4),
         }
 
     # Geometric mean TTFT ratios (HotMigrate-style headline)
@@ -124,31 +155,54 @@ def analyse(results: list[dict]) -> dict[str, Any]:
         sorted(saver_by_pressure.items(), key=lambda x: x[1]["ttft_ratio_mean"])
     )
 
-    # Competition four-metric summary
+    _all_modes = ["saver-v2", "lmcache-cpu", "apc", "native"]
+    # Competition five-dimension summary
     report["competition_metrics"] = {
-        "kv_cache_hit_rate": {
-            mode: report["per_mode"].get(mode, {}).get("cache_hit_warm_mean", 0)
-            for mode in ["saver-v2", "lmcache-cpu", "apc"]
+        "performance": {
+            "kv_cache_hit_rate": {
+                mode: report["per_mode"].get(mode, {}).get("cache_hit_warm_mean", 0)
+                for mode in _all_modes if mode in report["per_mode"]
+            },
+            "ttft_ratio": {
+                mode: report["per_mode"].get(mode, {}).get("ttft_ratio_geomean", 1)
+                for mode in _all_modes if mode in report["per_mode"]
+            },
+            "context_extension": {
+                mode: report["per_mode"].get(mode, {}).get("context_extension_mean", 0)
+                for mode in _all_modes if mode in report["per_mode"]
+            },
+            "throughput": {
+                mode: report["per_mode"].get(mode, {}).get("throughput_mean", 0)
+                for mode in _all_modes if mode in report["per_mode"]
+            },
         },
-        "average_access_latency": {
-            mode: {
-                "cold_ttft_ms": round(mean([e["ttft_cold_ms"] for e in by_mode[mode]]), 1) if by_mode[mode] else 0,
-                "warm_ttft_ms": round(mean([e["ttft_warm_ms"] for e in by_mode[mode]]), 1) if by_mode[mode] else 0,
-                "ttft_ratio": report["per_mode"].get(mode, {}).get("ttft_ratio_mean", 1),
-            }
-            for mode in ["saver-v2", "lmcache-cpu", "apc"]
+        "system_overhead": {
+            "cpu_rss_peak_mb": {
+                mode: report["per_mode"].get(mode, {}).get("cpu_rss_peak_mean", 0)
+                for mode in _all_modes if mode in report["per_mode"]
+            },
+            "gpu_mem_delta_mb": {
+                mode: report["per_mode"].get(mode, {}).get("gpu_delta_mean", 0)
+                for mode in _all_modes if mode in report["per_mode"]
+            },
         },
-        "context_extension": {
-            mode: report["per_mode"].get(mode, {}).get("context_extension_mean", 0)
-            for mode in ["saver-v2", "lmcache-cpu", "apc"]
+        "innovation": {
+            "ghost_hits": {
+                mode: report["per_mode"].get(mode, {}).get("ghost_hits_total", 0)
+                for mode in ["saver-v2"] if mode in report["per_mode"]
+            },
+            "ftrl_updates": {
+                mode: report["per_mode"].get(mode, {}).get("ftrl_updates_total", 0)
+                for mode in ["saver-v2"] if mode in report["per_mode"]
+            },
+            "evictions": {
+                mode: report["per_mode"].get(mode, {}).get("evictions_total", 0)
+                for mode in ["saver-v2"] if mode in report["per_mode"]
+            },
         },
-        "throughput": {
-            mode: report["per_mode"].get(mode, {}).get("throughput_mean", 0)
-            for mode in ["saver-v2", "lmcache-cpu", "apc"]
-        },
-        "output_correctness": {
+        "correctness": {
             mode: report["per_mode"].get(mode, {}).get("exact_match_rate", 0)
-            for mode in ["saver-v2", "lmcache-cpu", "apc"]
+            for mode in _all_modes if mode in report["per_mode"]
         },
     }
 
@@ -163,14 +217,32 @@ def print_report(report: dict) -> None:
 
     print(f"\n  Total valid configs: {report['total_configs']}")
 
-    # Per-mode table
-    print(f"\n  {'Mode':<20} {'Configs':>8} {'TTFT ratio':>10} {'Cache hit':>10} {'Ext':>6} {'Tput':>8} {'Match':>6}")
+    # ── Performance table ──
+    headers = ["Mode", "N", "TTFT geomean", "Cache hit", "Ext", "Tput", "Match"]
+    print(f"\n  {'Performance':—^68}")
+    print(f"  {headers[0]:<20} {headers[1]:>4} {headers[2]:>13} {headers[3]:>10} {headers[4]:>6} {headers[5]:>8} {headers[6]:>6}")
     print("  " + "-" * 68)
-    for mode in ["saver", "lmcache-cpu", "apc"]:
+    for mode in ["saver-v2", "lmcache-cpu", "apc", "native"]:
         m = report["per_mode"].get(mode, {})
         if not m:
             continue
-        print(f"  {m['label']:<20} {m['num_configs']:>8} {m['ttft_ratio_mean']:>10.3f} {m['cache_hit_warm_mean']:>10.1%} {m['context_extension_mean']:>6.1f} {m['throughput_mean']:>8.0f} {m['exact_match_rate']:>6.0%}")
+        print(f"  {m['label']:<20} {m['num_configs']:>4} {m['ttft_ratio_geomean']:>13.4f} {m['cache_hit_warm_mean']:>10.1%} {m['context_extension_mean']:>6.1f} {m['throughput_mean']:>8.0f} {m['exact_match_rate']:>6.0%}")
+
+    # ── System overhead table ──
+    print(f"\n  {'System Overhead':—^68}")
+    print(f"  {'Mode':<20} {'CPU RSS(MB)':>12} {'GPU Δ(MB)':>10}")
+    print("  " + "-" * 42)
+    for mode in ["saver-v2", "lmcache-cpu", "apc", "native"]:
+        m = report["per_mode"].get(mode, {})
+        if not m:
+            continue
+        print(f"  {m['label']:<20} {m['cpu_rss_peak_mean']:>12.1f} {m['gpu_delta_mean']:>10.1f}")
+
+    # ── SAVER internals table ──
+    if report["per_mode"].get("saver-v2"):
+        m = report["per_mode"]["saver-v2"]
+        print(f"\n  {'SAVER Internals (Innovation Evidence)':—^68}")
+        print(f"  Ghost hits: {m['ghost_hits_total']}  |  FTRL updates: {m['ftrl_updates_total']}  |  Evictions: {m['evictions_total']}")
 
     # Best pressure
     print(f"\n  Best pressure levels for SAVER (lowest TTFT ratio):")
