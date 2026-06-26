@@ -21,7 +21,7 @@ class SAVEREvictionEngine:
     """
 
     def __init__(self, sample_size: int = 64, update_interval: int = 5,
-                 cold_start_steps: int = 50, exploration_rate: float = 0.05):
+                 cold_start_steps: int = 100, exploration_rate: float = 0.15):
         self.sample_size = sample_size
         self.update_interval = update_interval
         self.cold_start_steps = cold_start_steps
@@ -89,9 +89,19 @@ class SAVEREvictionEngine:
         return selected
 
     def on_access(self, block_id: Any, metadata: dict = None) -> None:
-        """Record block access — triggers ghost hit detection."""
+        """Record block access — triggers ghost hit detection and FTRL update.
+
+        When a ghost hit is detected (a previously-evicted block is
+        re-accessed), the responsible dimensions are immediately penalised
+        via FTRL weight update.  This closes the online learning loop:
+        evict → ghost detect → weight update → better future evictions.
+        """
         self._current_step += 1
-        is_ghost, _layer = self.ghosts.check_ghost(block_id)
+        is_ghost, layer = self.ghosts.check_ghost(block_id)
+        if is_ghost:
+            # Immediate ghost penalty — close the learning loop
+            gc = self.ghosts.get_ghost_counts()
+            self.ftrl.update(layer, gc)
 
     def _score(self, block_id: Any, meta: dict,
                finished_ids: set = None) -> float:
