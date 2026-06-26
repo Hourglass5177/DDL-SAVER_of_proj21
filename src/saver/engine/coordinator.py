@@ -39,7 +39,7 @@ class SAVERCoordinator:
 
         # Forced periodic eviction — keeps Ghost+FTRL feedback alive
         self._force_eviction_interval: int = 2
-        self._force_eviction_ratio: float = 0.12  # 5% per cycle — gentler
+        self._force_eviction_ratio: float = 0.25  # 5% per cycle — gentler
 
         # State
         self._evicting_cpu: bool = False
@@ -101,7 +101,7 @@ class SAVERCoordinator:
 
         # Collect evictable candidates from the catalog
         blocks_in_tier = catalog.list_blocks_by_tier(tier)
-        if len(blocks_in_tier) < 2:
+        if len(blocks_in_tier) < 1:
             return 0  # too few to meaningfully evict
 
         # Freshness protection: skip blocks created in the last N steps.
