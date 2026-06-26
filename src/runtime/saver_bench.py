@@ -127,7 +127,7 @@ def _build_server_cmd(
     if wsl:
         cmd = [
             sys.executable, "-m", "src.runtime._vllm_serve_wsl",
-            model,
+            "--model", model,
             "--port", str(port),
             "--max-model-len", str(max_model_len),
             "--gpu-memory-utilization", str(gpu_util),
