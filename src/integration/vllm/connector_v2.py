@@ -76,6 +76,7 @@ class SAVERConnectorV2(SAVERConnector):
 
     def _load_request_blocks(self, request: SAVERRequestMeta) -> int:
         """Block-major v2 load — CPU tensors + single-stream GPU batch."""
+        import time as _time
         layer_names = list(self._kv_caches)
         load_many = getattr(self._payload_store, "load_block_layers", None)
         if not callable(load_many):
@@ -84,7 +85,9 @@ class SAVERConnectorV2(SAVERConnector):
         packed_loaded: set[str] = set()
         loaded = 0
         if self._enable_multi_layer_transfer:
+            t0 = _time.time()
             loaded = self._load_packed_blocks(request, packed_loaded)
+            _record_load_latency("packed", loaded, _time.time() - t0)
 
         pending: list[tuple[torch.Tensor, int, torch.Tensor]] = []
         for block_id, storage_key in zip(request.block_ids, request.storage_keys):
@@ -92,11 +95,18 @@ class SAVERConnectorV2(SAVERConnector):
                 continue
             if storage_key in packed_loaded:
                 continue
+            t0 = _time.time()
             tensors = load_many(storage_key, layer_names, keep_cpu=True)
+            hit = bool(tensors)
             if not tensors:
                 tensors = self._load_from_ssd(storage_key, layer_names)
             if not tensors:
+                _record_load_latency("miss", 0, _time.time() - t0)
                 continue
+            if hit:
+                _record_load_latency("hit", len(tensors), _time.time() - t0)
+            else:
+                _record_load_latency("ssd", len(tensors), _time.time() - t0)
             for layer_name, cpu_tensor in tensors.items():
                 kv_cache = self._kv_caches.get(layer_name)
                 if kv_cache is None or block_id >= kv_cache.shape[0]:
@@ -176,6 +186,21 @@ def _deserialize_kv_block(payload: bytes) -> torch.Tensor | None:
         return torch.frombuffer(bytearray(body), dtype=dtype).reshape(shape)
     except Exception:
         return None
+
+
+def _record_load_latency(kind: str, num_layers: int, elapsed_s: float) -> None:
+    """Record load latency for observability (non-fatal)."""
+    try:
+        from src.saver.telemetry.metrics_collector import SAVERMetrics
+        lat_us = elapsed_s * 1_000_000
+        if kind == "hit":
+            SAVERMetrics.record_load("", "", num_layers * 1024, lat_us, hit=True)
+        elif kind == "ssd":
+            SAVERMetrics.record_load("", "", num_layers * 1024, lat_us, hit=False)
+        else:
+            SAVERMetrics.record_load("", "", num_layers * 1024, lat_us, hit=False)
+    except Exception:
+        pass
 
 
 def _create_pin_memory_allocator(cpu_capacity_bytes: int) -> object | None:
