@@ -9,7 +9,7 @@ import math
 
 import numpy as np
 
-_DIMS = ["shared", "complete", "chain", "recency", "frequency", "cost", "phase", "size"]
+from src.saver.scoring.features import SAVER_DIMS as _DIMS
 
 
 class FTRLLearner:

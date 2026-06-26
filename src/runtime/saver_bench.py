@@ -106,7 +106,6 @@ def _fillers_for_config(gpu_util: float, context_len: int, model_id: str) -> int
     available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
     filler_blocks = max(1, context_len // 16)
     n = max(1, (available_blocks - 2) // filler_blocks)
-    n = min(n, (available_blocks - 2) // filler_blocks)
     return max(1, min(n, 20))
 
 
