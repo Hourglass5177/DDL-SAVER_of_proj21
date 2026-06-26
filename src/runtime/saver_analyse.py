@@ -6,11 +6,22 @@ evaluation dimensions.
 """
 
 import json
+import math
 import sys
 from collections import defaultdict
 from pathlib import Path
 from statistics import mean, median
 from typing import Any
+
+
+def geometric_mean(values: list[float]) -> float:
+    """Compute geometric mean (HotMigrate-style aggregation)."""
+    if not values:
+        return 0.0
+    vals = [v for v in values if v > 0]
+    if not vals:
+        return 0.0
+    return math.exp(sum(math.log(v) for v in vals) / len(vals))
 
 
 def load_results(path: str = "tmp/saver_bench/matrix_results.json") -> list[dict]:
@@ -64,6 +75,7 @@ def analyse(results: list[dict]) -> dict[str, Any]:
         "per_mode": {},
         "best_pressure": {},
         "competition_metrics": {},
+        "geometric_means": {},
     }
 
     # Per-mode aggregates
@@ -88,7 +100,15 @@ def analyse(results: list[dict]) -> dict[str, Any]:
             "exact_match_rate": round(sum(1 for m in matches if m) / max(len(matches), 1), 2) if matches else 0,
             "saver_pt_files_mean": round(mean(e["pt_files"] for e in entries), 0),
             "saver_payload_mb_mean": round(mean(e["payload_mb"] for e in entries), 2),
+            "ttft_ratio_geomean": round(geometric_mean(ttft_ratios), 4),
         }
+
+    # Geometric mean TTFT ratios (HotMigrate-style headline)
+    for mode, entries in by_mode.items():
+        if entries:
+            report["geometric_means"][mode] = round(
+                geometric_mean([e["ttft_ratio"] for e in entries]), 4
+            )
 
     # Best pressure level for SAVER (where ttft_ratio is lowest)
     saver_by_pressure = {}
@@ -158,8 +178,20 @@ def print_report(report: dict) -> None:
         print(f"    {pressure:<25} ttft_ratio={data['ttft_ratio_mean']:.3f} "
               f"(best={data['ttft_ratio_best']:.3f}) n={data['num_configs']}")
 
-    # Competition metrics
-    cm = report["competition_metrics"]
+    # Geometric mean headline
+    if report["geometric_means"]:
+        print(f"\n  Geometric Mean TTFT Ratios (HotMigrate-style):")
+        for mode, gm in report["geometric_means"].items():
+            print(f"    {_mode_label(mode):<22} geomean={gm:.4f}")
+        # Improvement vs baselines
+        saver_gm = report["geometric_means"].get("saver-v2", 0)
+        lmcache_gm = report["geometric_means"].get("lmcache-cpu", 0)
+        apc_gm = report["geometric_means"].get("apc", 0)
+        if saver_gm > 0:
+            if lmcache_gm > 0:
+                print(f"    SAVER vs LMCache: {((1 - saver_gm/lmcache_gm)*100):+.1f}%")
+            if apc_gm > 0:
+                print(f"    SAVER vs APC:     {((1 - saver_gm/apc_gm)*100):+.1f}%")
     print(f"\n  Competition Four Metrics:")
     print(f"    KV Cache Hit Rate (warm):")
     for mode, val in cm["kv_cache_hit_rate"].items():
@@ -178,15 +210,77 @@ def print_report(report: dict) -> None:
         print(f"      {_mode_label(mode):<22} {val:.0%}")
 
 
+def write_markdown_table(report: dict, out_path: str) -> None:
+    """Write a Markdown comparison table suitable for competition docs."""
+    lines = []
+    lines.append("# SAVER-on-LMCache Benchmark Results")
+    lines.append("")
+    lines.append("## Geometric Mean TTFT Ratios (HotMigrate-style)")
+    lines.append("")
+    lines.append("| Mode | Configs | TTFT Ratio (geomean) | Cache Hit (warm) | Exact Match |")
+    lines.append("|------|---------|----------------------|------------------|-------------|")
+    for mode in ["saver-v2", "lmcache-cpu", "apc"]:
+        m = report["per_mode"].get(mode, {})
+        gm = report.get("geometric_means", {}).get(mode, 0)
+        if not m:
+            continue
+        lines.append(
+            f"| {m['label']} | {m['num_configs']} | {gm:.4f} | "
+            f"{m['cache_hit_warm_mean']:.1%} | {m['exact_match_rate']:.0%} |"
+        )
+    lines.append("")
+
+    # Improvement summary
+    saver_gm = report.get("geometric_means", {}).get("saver-v2", 0)
+    lmcache_gm = report.get("geometric_means", {}).get("lmcache-cpu", 0)
+    apc_gm = report.get("geometric_means", {}).get("apc", 0)
+    if saver_gm > 0:
+        lines.append("## Improvement Summary")
+        lines.append("")
+        if lmcache_gm > 0:
+            pct = (1 - saver_gm/lmcache_gm) * 100
+            lines.append(f"- SAVER vs LMCache-CPU: **{pct:+.1f}%** TTFT ratio improvement")
+        if apc_gm > 0:
+            pct = (1 - saver_gm/apc_gm) * 100
+            lines.append(f"- SAVER vs vLLM APC: **{pct:+.1f}%** TTFT ratio improvement")
+        lines.append("")
+
+    # Per-config detail table
+    lines.append("## Per-Configuration Detail")
+    lines.append("")
+    lines.append("| Context | GPU | Out | Mode | TTFT Ratio | Cache Hit | Exact Match |")
+    lines.append("|---------|-----|-----|------|-----------|-----------|-------------|")
+    for mode in ["saver-v2", "lmcache-cpu", "apc"]:
+        if mode in report.get("_raw_entries", {}):
+            for e in report["_raw_entries"][mode]:
+                lines.append(
+                    f"| {e['context_len']} | {e['gpu_util']} | {e['output_len']} | "
+                    f"{mode} | {e['ttft_ratio']:.4f} | {e['cache_hit_warm']:.1%} | "
+                    f"{'✅' if e['exact_match'] else '❌'} |"
+                )
+
+    Path(out_path).write_text("\n".join(lines))
+    print(f"  Markdown report: {out_path}")
+
+
 def main():
-    path = sys.argv[1] if len(sys.argv) > 1 else "tmp/saver_bench/matrix_results.json"
-    results = load_results(path)
+    import argparse
+    p = argparse.ArgumentParser(description="Analyse SAVER benchmark results")
+    p.add_argument("path", nargs="?", default="tmp/saver_bench/matrix_results.json",
+                   help="Path to matrix_results.json")
+    p.add_argument("--markdown", type=str, default="",
+                   help="Write Markdown table to this path")
+    args = p.parse_args()
+
+    results = load_results(args.path)
     if not results:
         print("No valid results found.")
         return
     report = analyse(results)
     print_report(report)
 
+    if args.markdown:
+        write_markdown_table(report, args.markdown)
     # Save report
     out = Path("tmp/saver_bench/analysis_report.json")
     out.parent.mkdir(parents=True, exist_ok=True)
