@@ -270,3 +270,309 @@ def build_short_answer_workload(
         num_fillers=num_fillers,
         seed=seed,
     )
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# W2: tier_stress — GPU → CPU → SSD full migration chain
+# ═══════════════════════════════════════════════════════════════════════
+
+def build_tier_stress_workload(
+    *,
+    gpu_util: float = 0.55,
+    context_len: int = 4096,
+    cpu_capacity_gb: float = 2.0,
+    model_id: str = "Qwen/Qwen3-1.7B",
+    seed: int = 42,
+) -> SAVERWorkload:
+    """Force the full GPU → CPU → SSD migration chain.
+
+    Phase layout::
+
+        WARMUP:  [TARGET]              — save target KV to SAVER
+        GPU_FILL: [F1][F2]...[FN]     — fill GPU, forced eviction GPU→CPU
+        CPU_FILL: [F(N+1)]...[F(N+M)] — fill CPU, forced demotion CPU→SSD
+        RECOVERY: [TARGET]             — SAVER must recover from CPU/SSD
+
+    Filler counts N and M are computed from actual GPU/CPU capacity
+    to ensure each tier is deliberately overfilled.  The 2× overfill on
+    GPU and 1.5× on CPU guarantees eviction pressure propagates through
+    the full chain.
+    """
+    # Model parameters
+    bytes_per_token = _model_bytes_per_token(model_id)
+    model_mb = _model_mb(model_id)
+    gpu_mb = _gpu_mb()
+    bs = 16  # block size
+
+    # GPU capacity (blocks)
+    gpu_cache_bytes = gpu_util * gpu_mb * 1024 * 1024
+    kv_cache_bytes = max(0, gpu_cache_bytes - model_mb * 1024 * 1024)
+    gpu_blocks = int(kv_cache_bytes / bytes_per_token) // bs
+
+    # CPU capacity (blocks)
+    cpu_bytes = int(cpu_capacity_gb * 1024 ** 3)
+    cpu_blocks = max(1, int(cpu_bytes / (bytes_per_token * bs)))
+
+    ctx_blocks = context_len // bs
+
+    # GPU fill: 2× overfill ensures eviction
+    n_gpu = max(1, int(gpu_blocks / max(1, ctx_blocks) * 2))
+
+    # CPU fill: 1.5× overfill pushes into SSD
+    n_cpu = max(0, int(cpu_blocks / max(1, ctx_blocks) * 1.5))
+
+    rng = random.Random(seed)
+    target = _target_prompt()
+    gpu_fillers = [_unique_filler(context_len, seed=seed + i) for i in range(n_gpu)]
+    cpu_fillers = [_unique_filler(context_len, seed=seed + n_gpu + i) for i in range(n_cpu)]
+
+    _TOTAL_FILLERS = n_gpu + n_cpu
+
+    return SAVERWorkload(
+        name="tier-stress",
+        phases=[
+            WorkloadPhase(
+                name="warmup",
+                prompts=[target],
+                expected_cache_hits=[0],
+            ),
+            WorkloadPhase(
+                name="gpu_fill",
+                prompts=gpu_fillers,
+                expected_cache_hits=[0] * len(gpu_fillers),
+                min_delay_s=0.5,
+            ),
+            WorkloadPhase(
+                name="cpu_fill",
+                prompts=cpu_fillers,
+                expected_cache_hits=[0] * len(cpu_fillers),
+                min_delay_s=0.3,
+            ),
+            WorkloadPhase(
+                name="recovery",
+                prompts=[target],
+                expected_cache_hits=[0],
+                min_delay_s=1.0,
+                validate_output=True,
+            ),
+        ],
+        target_prompt=target,
+        reference_output="",
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# W3: prefix_bomb — extreme prefix reuse with adversarial suffix switching
+# ═══════════════════════════════════════════════════════════════════════
+
+def build_prefix_bomb_workload(
+    *,
+    context_len: int = 4096,
+    num_prompts: int = 32,
+    shared_ratio: float = 0.90,
+    seed: int = 42,
+) -> SAVERWorkload:
+    """Massive shared-prefix reuse with burst delivery.
+
+    32 prompts share a 90% common prefix but have unique suffixes.  The
+    burst delivery (0.1s between prompts) creates concurrent pressure on
+    the GPU cache.  The last 4 prompts have completely different content
+    to simulate a workload shift.
+
+    This workload specifically tests:
+    - Ghost+FTRL's ability to learn which blocks should be protected
+    - Admission gating under high prefix-reuse scenarios
+    - The effect of forced periodic eviction on learning
+    """
+    rng = random.Random(seed)
+    shared_len = int(context_len * shared_ratio)
+    unique_len = context_len - shared_len
+
+    # Build shared prefix from filler pool
+    shared_prefix = ""
+    pool_idx = 0
+    while len(shared_prefix) < shared_len * 4:  # ~4 chars/token
+        shared_prefix += _FILLER_POOL[pool_idx % len(_FILLER_POOL)]
+        pool_idx += 1
+    shared_prefix = shared_prefix[:shared_len * 4]
+
+    prompts = []
+    for i in range(num_prompts):
+        if i < num_prompts - 4:
+            # Shared prefix + unique suffix
+            suffix = f" [SECTION-{i}] " + _FILLER_POOL[i % len(_FILLER_POOL)][:unique_len * 4]
+            prompts.append(shared_prefix + suffix)
+        else:
+            # Completely different (workload shift)
+            prompts.append(_unique_filler(context_len, seed=seed + 100 + i))
+
+    return SAVERWorkload(
+        name="prefix-bomb",
+        phases=[
+            WorkloadPhase(
+                name="warmup",
+                prompts=[prompts[0]],
+                expected_cache_hits=[0],
+                min_delay_s=0.0,
+                validate_output=False,
+            ),
+            WorkloadPhase(
+                name="burst",
+                prompts=prompts[1:],
+                expected_cache_hits=[0] * (len(prompts) - 1),
+                min_delay_s=0.1,  # burst — 100ms between prompts
+                validate_output=False,
+            ),
+            WorkloadPhase(
+                name="recovery",
+                prompts=[prompts[0]],  # recover first prompt
+                expected_cache_hits=[0],
+                min_delay_s=1.0,
+                validate_output=True,
+            ),
+        ],
+        target_prompt=prompts[0],
+        reference_output="",
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# W4: anchor_loop — embedded anchors with delayed revisit (HotMigrate style)
+# ═══════════════════════════════════════════════════════════════════════
+
+def build_anchor_loop_workload(
+    *,
+    doc_tokens: int = 16384,
+    filler_tokens: int = 8192,
+    seed: int = 42,
+) -> SAVERWorkload:
+    """Long document with three embedded anchors, revisited after eviction.
+
+    Pattern::
+
+        FULL_DOC:  [......ANCHOR-A......ANCHOR-B......ANCHOR-C......]
+        FILLER:    [8K unique filler — evicts anchors from GPU]
+        RECOVER_A: [ANCHOR-A only]  — must restore from SSD
+        RECOVER_B: [ANCHOR-B only]  — selective restore
+        RECOVER_C: [ANCHOR-C only]  — third selective restore
+
+    This tests selective KV recovery: after eviction, the system should
+    be able to recover only the specific tokens needed for each anchor,
+    not the entire document.
+
+    Borrowed from HotMigrate's code_anchor_loop workload pattern.
+    """
+    rng = random.Random(seed)
+    bs = 16
+    doc_blocks = doc_tokens // bs
+    filler_blocks = filler_tokens // bs
+
+    # Build a long document with 3 anchors at different positions
+    anchor_positions = [
+        doc_blocks // 4,      # ANCHOR-A at 25%
+        doc_blocks // 2,      # ANCHOR-B at 50%
+        doc_blocks * 3 // 4,  # ANCHOR-C at 75%
+    ]
+    anchor_texts = [
+        "[ANCHOR-A] The critical finding of this analysis is that KV cache eviction strategies must account for block hotness transitions over time. " * 4,
+        "[ANCHOR-B] A secondary observation reveals that admission gating significantly reduces wasted storage for one-shot tokens that will never be reused. " * 4,
+        "[ANCHOR-C] Finally, we demonstrate that periodic forced eviction provides essential feedback signals for online learning algorithms to converge. " * 4,
+    ]
+
+    # Build full document
+    full_doc = ""
+    pool_idx = 0
+    current_block = 0
+    for block_idx in range(doc_blocks):
+        if block_idx in anchor_positions:
+            anchor_idx = anchor_positions.index(block_idx)
+            full_doc += anchor_texts[anchor_idx]
+        else:
+            chunk = _FILLER_POOL[pool_idx % len(_FILLER_POOL)]
+            full_doc += chunk
+            pool_idx += 1
+
+    # Trim to approximate token count
+    full_doc = full_doc[:doc_tokens * 4]
+
+    # Recovery prompts: just the anchor text (short, targeted)
+    recovery_prompts = [anchor_texts[i] for i in range(3)]
+
+    # Filler to evict the full document from GPU
+    filler = _unique_filler(filler_tokens, seed=seed)
+
+    return SAVERWorkload(
+        name="anchor-loop",
+        phases=[
+            WorkloadPhase(
+                name="full_doc",
+                prompts=[full_doc],
+                expected_cache_hits=[0],
+                min_delay_s=0.0,
+                validate_output=False,
+            ),
+            WorkloadPhase(
+                name="filler",
+                prompts=[filler],
+                expected_cache_hits=[0],
+                min_delay_s=2.0,  # wait for SAVER to persist
+            ),
+            WorkloadPhase(
+                name="recover_A",
+                prompts=[recovery_prompts[0]],
+                expected_cache_hits=[0],
+                min_delay_s=0.5,
+                validate_output=True,
+            ),
+            WorkloadPhase(
+                name="recover_B",
+                prompts=[recovery_prompts[1]],
+                expected_cache_hits=[0],
+                min_delay_s=0.3,
+                validate_output=False,
+            ),
+            WorkloadPhase(
+                name="recover_C",
+                prompts=[recovery_prompts[2]],
+                expected_cache_hits=[0],
+                min_delay_s=0.3,
+                validate_output=False,
+            ),
+        ],
+        target_prompt=anchor_texts[0],
+        reference_output="",
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Helpers for capacity calculation
+# ═══════════════════════════════════════════════════════════════════════
+
+_MODEL_PARAMS: dict[str, dict] = {
+    "Qwen/Qwen3-0.6B": {"model_mb": 1229, "num_kv_heads": 8, "num_layers": 28, "head_dim": 128},
+    "Qwen/Qwen3-1.7B": {"model_mb": 3482, "num_kv_heads": 12, "num_layers": 28, "head_dim": 128},
+}
+
+
+def _model_bytes_per_token(model_id: str) -> int:
+    for key, params in _MODEL_PARAMS.items():
+        if key in model_id or model_id in key:
+            return params["num_layers"] * params["num_kv_heads"] * params["head_dim"] * 2 * 2
+    return 28 * 12 * 128 * 2 * 2  # default 1.7B
+
+
+def _model_mb(model_id: str) -> int:
+    for key, params in _MODEL_PARAMS.items():
+        if key in model_id or model_id in key:
+            return params["model_mb"]
+    return 3482
+
+
+def _gpu_mb() -> int:
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return torch.cuda.get_device_properties(0).total_memory // 1024**2
+    except Exception:
+        pass
+    return 8188
