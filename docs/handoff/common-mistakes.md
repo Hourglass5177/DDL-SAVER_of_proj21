@@ -300,5 +300,47 @@ WSL2中使用`/usr/lib/wsl/lib/nvidia-smi`，原生Ubuntu中使用`/usr/bin/nvid
 ### 11.4 内容哈希+get_num_new_matched_tokens返回匹配数导致崩溃
 症状：`get_num_new_matched_tokens`返回正数（声称有外部缓存命中），但`start_load_kv`未加载实际KV数据→vLLM尝试使用不存在的块→HTTP 500。当前修复：`get_num_new_matched_tokens()`只在文件payload store中某个prefix block的全部已知layer都存在时才返回正数；worker侧`start_load_kv()`必须实际读取文件tensor并`copy_()`回填KV cache。后续如果真实Qwen smoke失败，不要直接关闭正命中，先查layer manifest、metadata和block id/shape。
 
+## 12. 2026-06-25发现的新易错点（C++/CUDA数据面时期）
+
+### 12.1 PinMemoryAllocator的is_pinned()返回False
+症状：`allocator.allocate(...).tensor.is_pinned()` 返回 `False`，代码误以为需要额外 `pin_memory()`。
+根因：PinMemoryAllocator底层使用 `cudaHostAlloc`（通过 `lmc_ops.alloc_pinned_ptr`），内存确实是page-locked的。但tensor通过 `torch.frombuffer()` 创建，PyTorch不知道这是pinned memory。首次CUDA操作后 `is_pinned()` 变为 `True`（lazy-pin）。
+修复：直接使用 `data_ptr()` 传给 `cudaMemcpyAsync`，不需要显式 `pin_memory()`。额外 `pin_memory()` 会分配新的pinned内存并拷贝，浪费15秒（224次调用）。
+
+### 12.2 batched_memcpy GPU指针SIGSEGV
+症状：`lmc_ops.batched_memcpy([gpu_ptr], [cpu_ptr], [size])` 触发 SIGSEGV。
+根因：LMCache 0.4.7的 `batched_memcpy` 编译版本只支持CPU指针。Python fallback用 `ctypes.memmove` 同样不能访问GPU内存。
+修复：不用 `batched_memcpy`。用 `cudaMemcpyAsync`（C++扩展）或 PyTorch `copy_(non_blocking=True)`。
+
+### 12.3 C++ torch::Tensor::copy_是同步的
+症状：C++中 `dst.copy_(src)` 每调用一次阻塞一次，224次调用=15秒。
+根因：PyTorch的 `torch::Tensor::copy_` 在C++中没有 `non_blocking` 参数，是同步操作。
+修复：用 `cudaMemcpyAsync`（CUDA Driver API）在专用stream上做异步拷贝。
+
+### 12.4 GPUKVFormat值选错
+症状：`multi_layer_kv_transfer` 用 `GPUKVFormat(1)` (`NL_X_TWO_NB_BS_NH_HS`) 导致数据错误(exact_match=false)。
+根因：vLLM V1 paged KV cache shape是 `[NB, 2, BS, NH, HS]`——K/V在dim=1。格式1期望K/V在dim=0 (`[2, NB, BS, NH, HS]`)。
+修复：用 `GPUKVFormat(2)` (`NL_X_NB_TWO_BS_NH_HS`)。通过 `normalize_kv_and_discover_format` 自动检测。
+
+### 12.5 pack在wait_for_save中阻塞
+症状：`try_pack_contiguous` 在 `wait_for_save` 中执行，把28层per-layer tensor拷贝进一个contiguous PinMemoryAllocator buffer太慢（8块×28层×196KB=~44MB拷贝），导致>5分钟阻塞。
+根因：per-layer→pack两步拷贝。应该是save时直接存contiguous格式。
+修复：pack默认关闭（`enable_packed_payload=False`），per-layer路径安全可用。未来需改为save时直接存contiguous。
+
+### 12.6 pack替换per-layer导致load失败
+症状：pack用 `{"_packed": mem}` 替换 `{"layer.0": t0, "layer.1": t1, ...}`，后续 `load_many` 返回空→load失败→exact_match=false。
+根因：`_load_request_blocks` 依赖per-layer entries，pack后全没了。
+修复：改为追加模式 `_payloads[key]["_packed"] = packed`，保留per-layer。per-layer永远安全。
+
+### 12.7 不要在async callback中做重型操作
+症状：在 `_record_async_persist_success`（AsyncSaver后台线程回调）中调用 `try_pack_contiguous` 和 `maybe_demote_to_ssd`。
+根因：callback在后台线程运行，重型操作（pack拷贝44MB）阻塞线程池，影响后续save。
+修复：pack移到 `wait_for_save`（前台），但发现pack本身太慢。
+
+### 12.8 Smoke前务必清理GPU残留进程
+症状：WSL2下多次vLLM启动崩溃，往C盘写30+GB错误缓存。
+根因：前次vLLM进程未完全退出，GPU内存泄漏累积。
+修复：每次smoke前 `fuser -k /dev/nvidia*` 强制清理。
+
 ### 11.5 单元测试机制闭环≠真实Qwen收益
 症状：看到`428 passed`就写“真实系统已完成”或“性能已提升”。根因：当前只验证了机制：三级存储状态机、bytes payload、文件tensor payload、正命中安全门和worker回填。尚未验证完整vLLM引擎路径下的layer name、block id布局、metadata生命周期和端到端TTFT/吞吐收益。修复：文档中只能写“机制闭环已通过单元测试，待真实Qwen smoke和benchmark验证”。
