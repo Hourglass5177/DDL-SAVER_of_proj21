@@ -117,7 +117,7 @@ class SAVERConnector(KVConnectorBase_V1):
         self._last_stored_token_ids: list[int] | None = None
         self._runtime = SAVERRuntime(block_size=self._geometry.block_size)
         self._async_success_lock = threading.Lock()
-        self._enable_packed_payload = bool(extra.get("enable_packed_payload", True))
+        self._enable_packed_payload = bool(extra.get("enable_packed_payload", False))
 
     # ── Scheduler-side ────────────────────────────────────────────
 
