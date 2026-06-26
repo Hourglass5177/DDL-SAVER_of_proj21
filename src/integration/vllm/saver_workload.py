@@ -302,6 +302,10 @@ def build_tier_stress_workload(
     """
     n_gpu, n_cpu, n_ssd = _compute_filler_counts(
         gpu_util, context_len, cpu_capacity_gb, model_id)
+    # Cap for matrix speed — enough to trigger eviction, not overkill
+    n_gpu = min(n_gpu, 3)
+    n_cpu = min(n_cpu, 4)
+    n_ssd = min(n_ssd, 3)
 
     rng = random.Random(seed)
     target = _target_prompt()
