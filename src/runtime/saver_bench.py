@@ -124,15 +124,28 @@ def _build_server_cmd(
     """Build vLLM server command with SAVER or baseline connector."""
     served = model.split("/")[-1].lower()
 
-    cmd = [
-        sys.executable, "-m", "vllm.entrypoints.openai.api_server",
-        "--model", model,
-        "--port", str(port),
-        "--max-model-len", str(max_model_len),
-        "--gpu-memory-utilization", str(gpu_util),
-        "--enforce-eager", "--enable-prompt-tokens-details",
-        "--served-model-name", served,
-    ]
+    if wsl:
+        cmd = [
+            sys.executable, "-m", "src.runtime._vllm_serve_wsl",
+            model,
+            "--port", str(port),
+            "--max-model-len", str(max_model_len),
+            "--gpu-memory-utilization", str(gpu_util),
+            "--enforce-eager", "--disable-async-scheduling",
+            "--enable-prompt-tokens-details",
+            "--served-model-name", served,
+        ]
+    else:
+        cmd = [
+            sys.executable, "-m", "vllm.entrypoints.openai.api_server",
+            "--model", model,
+            "--port", str(port),
+            "--max-model-len", str(max_model_len),
+            "--gpu-memory-utilization", str(gpu_util),
+            "--enforce-eager", "--disable-async-scheduling",
+            "--enable-prompt-tokens-details",
+            "--served-model-name", served,
+        ]
     cmd.extend(["--max-num-seqs", str(max_num_seqs)])
 
     if connector_mode in ("saver", "saver-v2"):
@@ -195,6 +208,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     env.setdefault("VLLM_HOST_IP", "127.0.0.1")
     env.setdefault("GLOO_SOCKET_IFNAME", "lo")
     env.setdefault("NCCL_SOCKET_IFNAME", "lo")
+    env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"  # required for WSL2 UVA workaround
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, env=env, cwd=str(_REPO_ROOT),
