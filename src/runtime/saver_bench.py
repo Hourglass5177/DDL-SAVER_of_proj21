@@ -251,7 +251,9 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         time.sleep(1)
     if not http_ready:
         raise RuntimeError(f"Server HTTP not ready within 120s after startup log")
-    print(f"[bench] Server HTTP ready ({time.perf_counter()-t0:.0f}s)", flush=True)
+    startup_s = time.perf_counter() - t0
+    print(f"[bench] Server HTTP ready ({startup_s:.0f}s)", flush=True)
+    args._server_startup_s = startup_s
     return proc
 
 
@@ -312,26 +314,106 @@ async def _send_request(
 
 
 # ═══════════════════════════════════════════════════════════════════
-# SAVER internal metrics
+# ═══════════════════════════════════════════════════════════════════
+# Comprehensive metrics — covers all 5 competition scoring dimensions
 # ═══════════════════════════════════════════════════════════════════
 
-def _collect_saver_metrics(payload_root: str = "tmp/saver_payload_store") -> dict:
-    """Collect SAVER-specific internal metrics from the file payload store."""
-    root = Path(payload_root)
+def _collect_system_metrics() -> dict:
+    """Collect system-level overhead metrics (competition 20% weight)."""
+    info: dict[str, Any] = {}
+    # CPU RSS
+    try:
+        import psutil
+        proc = psutil.Process()
+        mem = proc.memory_info()
+        info["cpu_rss_mb"] = round(mem.rss / (1024 * 1024), 1)
+        info["cpu_pct"] = round(proc.cpu_percent(), 1)
+    except Exception:
+        info["cpu_rss_mb"] = 0
+        info["cpu_pct"] = 0
+    # GPU memory
+    try:
+        import torch
+        if torch.cuda.is_available():
+            info["gpu_allocated_mb"] = round(torch.cuda.memory_allocated() / (1024 * 1024), 1)
+            info["gpu_reserved_mb"] = round(torch.cuda.memory_reserved() / (1024 * 1024), 1)
+    except Exception:
+        info["gpu_allocated_mb"] = 0
+    return info
+
+
+def _collect_saver_internals() -> dict:
+    """Collect SAVER internal metrics (competition 15% innovation weight)."""
+    info: dict[str, Any] = {}
+    try:
+        from src.saver.telemetry.metrics_collector import SAVERMetrics
+        d = SAVERMetrics.dump()
+        info.update({
+            "ghost_hits": sum(d.get("ghost_hits", {}).values()),
+            "ftrl_updates": d.get("ftrl_updates", 0),
+            "eviction_count": d.get("eviction_count", 0),
+            "forced_eviction_count": d.get("forced_eviction_count", 0),
+            "demote_count": d.get("demote_count", 0),
+            "promote_count": d.get("promote_count", 0),
+            "admission_accepts": d.get("admission_accepts", 0),
+            "admission_rejects": d.get("admission_rejects", 0),
+            "load_avg_latency_us": d.get("load_avg_latency_us", 0),
+        })
+    except Exception:
+        pass
+    return info
+
+
+def _collect_payload_metrics() -> dict:
+    """Collect payload store metrics."""
+    root = Path("tmp/saver_payload_store")
     if not root.exists():
-        return {"payload_store_exists": False}
+        return {"pt_files": 0, "payload_mb": 0.0}
     pt_files = list(root.glob("**/*.pt"))
     total_bytes = sum(f.stat().st_size for f in pt_files)
-    block_dirs = set()
-    for f in pt_files:
-        block_dirs.add(f.parent)
     return {
-        "payload_store_exists": True,
-        "num_pt_files": len(pt_files),
-        "total_payload_bytes": total_bytes,
-        "total_payload_mb": round(total_bytes / 1024 / 1024, 2),
-        "num_block_dirs": len(block_dirs),
+        "pt_files": len(pt_files),
+        "payload_mb": round(total_bytes / 1024 / 1024, 2),
     }
+
+
+def _merge_all_metrics(
+    report,
+    pre_sys: dict,
+    post_sys: dict,
+    saver_int: dict,
+    payload: dict,
+    server_startup_s: float,
+    num_success: int,
+    num_errors: int,
+) -> dict:
+    """Merge competition metrics, system overhead, and SAVER internals."""
+    report.cpu_rss_idle_mb = pre_sys.get("cpu_rss_mb", 0)
+    report.cpu_rss_peak_mb = max(pre_sys.get("cpu_rss_mb", 0), post_sys.get("cpu_rss_mb", 0))
+    report.cpu_pct_mean = post_sys.get("cpu_pct", 0)
+    report.gpu_mem_idle_mb = pre_sys.get("gpu_allocated_mb", 0)
+    report.gpu_mem_peak_mb = post_sys.get("gpu_allocated_mb", 0)
+    report.gpu_mem_delta_mb = max(0, report.gpu_mem_peak_mb - report.gpu_mem_idle_mb)
+    report.server_startup_s = server_startup_s
+    report.saver_ghost_hits = saver_int.get("ghost_hits", 0)
+    report.saver_ftrl_updates = saver_int.get("ftrl_updates", 0)
+    report.saver_eviction_count = saver_int.get("eviction_count", 0)
+    report.saver_forced_eviction_count = saver_int.get("forced_eviction_count", 0)
+    report.saver_demote_count = saver_int.get("demote_count", 0)
+    report.saver_promote_count = saver_int.get("promote_count", 0)
+    report.saver_admission_accepts = saver_int.get("admission_accepts", 0)
+    report.saver_admission_rejects = saver_int.get("admission_rejects", 0)
+    report.saver_load_avg_latency_us = saver_int.get("load_avg_latency_us", 0)
+    report.pt_files_added = payload.get("pt_files", 0) - pre_payload_files
+    report.payload_mb_added = payload.get("payload_mb", 0) - pre_payload_mb
+    report.num_success = num_success
+    report.num_errors = num_errors
+    return report
+
+
+# Track pre-benchmark payload state (set per run)
+pre_payload_files: int = 0
+pre_payload_mb: float = 0.0
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -464,8 +546,13 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         max_gpu_tokens=max_gpu_tokens,
     )
 
-    # Pre-benchmark SAVER metrics
-    pre_saver = _collect_saver_metrics()
+    # Pre-benchmark metrics
+    global pre_payload_files, pre_payload_mb
+    pre_payload = _collect_payload_metrics()
+    pre_payload_files = pre_payload["pt_files"]
+    pre_payload_mb = pre_payload["payload_mb"]
+    pre_sys = _collect_system_metrics()
+    t_start = time.perf_counter()
 
     model_name = args.model.split("/")[-1].lower()
     async with aiohttp.ClientSession() as session:
@@ -474,16 +561,19 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             workload, model_name, args.output_len, metrics,
         )
 
-    # Post-benchmark SAVER metrics
-    post_saver = _collect_saver_metrics()
-    saver_delta = {
-        "pt_files_added": post_saver.get("num_pt_files", 0) - pre_saver.get("num_pt_files", 0),
-        "payload_mb_added": round(
-            post_saver.get("total_payload_mb", 0) - pre_saver.get("total_payload_mb", 0), 2
-        ),
-    }
+    # Post-benchmark metrics — all 5 competition dimensions
+    post_sys = _collect_system_metrics()
+    post_payload = _collect_payload_metrics()
+    saver_int = _collect_saver_internals()
+    elapsed = time.perf_counter() - t_start
 
     report = metrics.compute()
+    report = _merge_all_metrics(
+        report, pre_sys, post_sys, saver_int, post_payload,
+        server_startup_s=getattr(args, '_server_startup_s', 0),
+        num_success=phase_result.get("num_success", 0),
+        num_errors=phase_result.get("num_errors", 0),
+    )
     metrics.write_report(report)
     metrics.write_samples()
 
@@ -497,17 +587,43 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "num_fillers": fillers,
         },
         "phase": phase_result,
+        # ── Performance (30%) ──
         "metrics": {
             "cache_hit_rate": report.cache_hit_rate,
             "cache_hit_rate_warm": report.cache_hit_rate_warm,
             "avg_ttft_cold_ms": report.avg_ttft_cold_ms,
             "avg_ttft_warm_ms": report.avg_ttft_warm_ms,
             "ttft_ratio": report.avg_ttft_ratio,
+            "avg_e2e_cold_ms": report.avg_e2e_cold_ms,
+            "avg_e2e_warm_ms": report.avg_e2e_warm_ms,
             "context_extension_factor": report.context_extension_factor,
             "throughput_tok_s": report.throughput_tok_s,
             "throughput_ratio": report.throughput_ratio,
         },
-        "saver": saver_delta,
+        # ── System overhead (20%) ──
+        "system": {
+            "cpu_rss_idle_mb": report.cpu_rss_idle_mb,
+            "cpu_rss_peak_mb": report.cpu_rss_peak_mb,
+            "cpu_pct_mean": report.cpu_pct_mean,
+            "gpu_mem_idle_mb": report.gpu_mem_idle_mb,
+            "gpu_mem_peak_mb": report.gpu_mem_peak_mb,
+            "gpu_mem_delta_mb": report.gpu_mem_delta_mb,
+            "server_startup_s": report.server_startup_s,
+            "pt_files_added": report.pt_files_added,
+            "payload_mb_added": report.payload_mb_added,
+        },
+        # ── SAVER internals — innovation (15%) ──
+        "saver": {
+            "ghost_hits": report.saver_ghost_hits,
+            "ftrl_updates": report.saver_ftrl_updates,
+            "eviction_count": report.saver_eviction_count,
+            "forced_eviction_count": report.saver_forced_eviction_count,
+            "demote_count": report.saver_demote_count,
+            "promote_count": report.saver_promote_count,
+            "admission_accepts": report.saver_admission_accepts,
+            "admission_rejects": report.saver_admission_rejects,
+            "load_avg_latency_us": report.saver_load_avg_latency_us,
+        },
         "validation": phase_result["validation"],
     }
 

@@ -39,31 +39,59 @@ class RequestSample:
 
 @dataclass
 class MetricsReport:
-    """Aggregated competition metrics."""
+    """Aggregated competition metrics covering all 5 scoring dimensions."""
 
-    # 1. KV cache hit rate (0.0 – 1.0)
+    # ── 1. KV cache hit rate (0.0 – 1.0) ──
     cache_hit_rate: float = 0.0
     cache_hit_rate_warm: float = 0.0  # warm-requests only
 
-    # 2. Average access latency (ms)
+    # ── 2. Average access latency (ms) ──
     avg_ttft_cold_ms: float = 0.0      # cold-prefill TTFT
     avg_ttft_warm_ms: float = 0.0      # externally-cached TTFT
     avg_ttft_ratio: float = 1.0        # warm / cold (lower = better)
+    avg_e2e_cold_ms: float = 0.0
+    avg_e2e_warm_ms: float = 0.0
 
-    # 3. Effective context length extension
+    # ── 3. Effective context length extension ──
     context_extension_factor: float = 1.0
 
-    # 4. Throughput (tokens/s)
+    # ── 4. Throughput (tokens/s) ──
     total_prompt_tokens: int = 0
     total_completion_tokens: int = 0
     total_elapsed_s: float = 0.0
     throughput_tok_s: float = 0.0
+    throughput_ratio: float = 1.0      # with_saver / baseline
 
-    # Metadata
+    # ── 5. System overhead (competition 20% weight) ──
+    cpu_rss_idle_mb: float = 0.0       # idle CPU RSS before benchmark
+    cpu_rss_peak_mb: float = 0.0       # peak CPU RSS during benchmark
+    cpu_pct_mean: float = 0.0          # mean CPU utilisation
+    gpu_mem_idle_mb: float = 0.0       # idle GPU memory
+    gpu_mem_peak_mb: float = 0.0       # peak GPU memory during benchmark
+    gpu_mem_delta_mb: float = 0.0      # additional GPU memory used
+    ssd_read_bytes: int = 0
+    ssd_write_bytes: int = 0
+    server_startup_s: float = 0.0      # time to server ready
+
+    # ── SAVER internal (competition 15% innovation weight) ──
+    saver_ghost_hits: int = 0
+    saver_ftrl_updates: int = 0
+    saver_eviction_count: int = 0
+    saver_forced_eviction_count: int = 0
+    saver_demote_count: int = 0
+    saver_promote_count: int = 0
+    saver_admission_accepts: int = 0
+    saver_admission_rejects: int = 0
+    saver_load_avg_latency_us: float = 0.0
+    pt_files_added: int = 0
+    payload_mb_added: float = 0.0
+
+    # ── Metadata ──
     num_requests: int = 0
     num_warm_requests: int = 0
     baseline_throughput_tok_s: float = 0.0
-    throughput_ratio: float = 1.0      # with_saver / baseline
+    num_success: int = 0
+    num_errors: int = 0
 
 
 class SAVERMetricsCollector:
@@ -144,6 +172,12 @@ class SAVERMetricsCollector:
         if self.baseline_throughput_tok_s > 0:
             report.throughput_ratio = report.throughput_tok_s / self.baseline_throughput_tok_s
 
+        # 5. E2E latency
+        if cold:
+            report.avg_e2e_cold_ms = mean(s.e2el_s for s in cold) * 1000.0
+        if warm:
+            report.avg_e2e_warm_ms = mean(s.e2el_s for s in warm) * 1000.0
+
         return report
 
     def write_report(self, report: MetricsReport | None = None) -> Path:
@@ -152,22 +186,49 @@ class SAVERMetricsCollector:
             report = self.compute()
         path = self.output_dir / "metrics_report.json"
         data: dict[str, Any] = {
-            "schema_version": "saver.metrics.v1",
+            "schema_version": "saver.metrics.v2",
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "num_requests": report.num_requests,
-            "num_warm_requests": report.num_warm_requests,
+            # Performance (30%)
             "cache_hit_rate": round(report.cache_hit_rate, 4),
             "cache_hit_rate_warm": round(report.cache_hit_rate_warm, 4),
             "avg_ttft_cold_ms": round(report.avg_ttft_cold_ms, 2),
             "avg_ttft_warm_ms": round(report.avg_ttft_warm_ms, 2),
             "avg_ttft_ratio": round(report.avg_ttft_ratio, 4),
+            "avg_e2e_cold_ms": round(report.avg_e2e_cold_ms, 2),
+            "avg_e2e_warm_ms": round(report.avg_e2e_warm_ms, 2),
             "context_extension_factor": round(report.context_extension_factor, 2),
+            "throughput_tok_s": round(report.throughput_tok_s, 2),
+            "throughput_ratio": round(report.throughput_ratio, 4),
+            # System overhead (20%)
+            "cpu_rss_idle_mb": round(report.cpu_rss_idle_mb, 1),
+            "cpu_rss_peak_mb": round(report.cpu_rss_peak_mb, 1),
+            "cpu_pct_mean": round(report.cpu_pct_mean, 1),
+            "gpu_mem_idle_mb": round(report.gpu_mem_idle_mb, 1),
+            "gpu_mem_peak_mb": round(report.gpu_mem_peak_mb, 1),
+            "gpu_mem_delta_mb": round(report.gpu_mem_delta_mb, 1),
+            "ssd_read_bytes": report.ssd_read_bytes,
+            "ssd_write_bytes": report.ssd_write_bytes,
+            "server_startup_s": round(report.server_startup_s, 1),
+            # SAVER internals — innovation (15%)
+            "saver_ghost_hits": report.saver_ghost_hits,
+            "saver_ftrl_updates": report.saver_ftrl_updates,
+            "saver_eviction_count": report.saver_eviction_count,
+            "saver_forced_eviction_count": report.saver_forced_eviction_count,
+            "saver_demote_count": report.saver_demote_count,
+            "saver_promote_count": report.saver_promote_count,
+            "saver_admission_accepts": report.saver_admission_accepts,
+            "saver_admission_rejects": report.saver_admission_rejects,
+            "saver_load_avg_latency_us": round(report.saver_load_avg_latency_us, 1),
+            "pt_files_added": report.pt_files_added,
+            "payload_mb_added": round(report.payload_mb_added, 2),
+            # Metadata
+            "num_requests": report.num_requests,
+            "num_warm_requests": report.num_warm_requests,
+            "num_success": report.num_success,
+            "num_errors": report.num_errors,
             "total_prompt_tokens": report.total_prompt_tokens,
             "total_completion_tokens": report.total_completion_tokens,
             "total_elapsed_s": round(report.total_elapsed_s, 3),
-            "throughput_tok_s": round(report.throughput_tok_s, 2),
-            "baseline_throughput_tok_s": round(self.baseline_throughput_tok_s, 2),
-            "throughput_ratio": round(report.throughput_ratio, 4),
         }
         path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         return path
