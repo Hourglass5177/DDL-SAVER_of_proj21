@@ -157,7 +157,7 @@ class SAVERCoordinator:
 def _get_catalog():
     try:
         from src.saver.runtime.catalog import SAVERCatalog
-        return SAVERCatalog
+        return SAVERCatalog()  # instance needed for classmethod access
     except Exception:
         return None
 

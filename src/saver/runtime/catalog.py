@@ -220,25 +220,27 @@ class SAVERCatalog:
                 count += 1
             return count
 
-    def list_blocks_by_tier(self, tier: Tier) -> list[tuple[str, CatalogRecord]]:
+    @classmethod
+    def list_blocks_by_tier(cls, tier: Tier) -> list[tuple[str, CatalogRecord]]:
         """Return all blocks currently in the given tier.
 
         Used by the coordinator to find eviction candidates.
         """
-        with SAVERCatalog._lock:
+        with cls._lock:
             return [
                 (key, record)
-                for key, record in SAVERCatalog._records.items()
+                for key, record in cls._records.items()
                 if record.tier == tier and record.state.is_ready
             ]
 
-    def force_evict(self, block_key: str) -> bool:
+    @classmethod
+    def force_evict(cls, block_key: str) -> bool:
         """Force-evict a block from the catalog.
 
         Returns True if the block was found and evicted.
         """
-        with SAVERCatalog._lock:
-            record = SAVERCatalog._records.get(block_key)
+        with cls._lock:
+            record = cls._records.get(block_key)
             if record is None or record.pin_count > 0:
                 return False
             record.state = SAVERObjectState.EVICTED
