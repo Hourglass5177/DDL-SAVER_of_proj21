@@ -47,6 +47,7 @@ from src.integration.vllm.saver_workload import (
     build_tier_stress_workload as _build_tier_stress_workload,
     build_prefix_bomb_workload as _build_prefix_bomb_workload,
     build_anchor_loop_workload as _build_anchor_loop_workload,
+    build_multi_round_workload as _build_multi_round_workload,
 )
 from src.integration.vllm.metrics import SAVERMetricsCollector
 
@@ -574,6 +575,15 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             filler_tokens=args.context_len,
             seed=args.seed,
         )
+    elif wl_type == 'multi_round':
+        workload = _build_multi_round_workload(
+            model_id=args.model,
+            gpu_util=args.gpu_memory_utilization,
+            context_len=args.context_len,
+            cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 2.0),
+            num_rounds=3,
+            seed=args.seed,
+        )
     else:  # prefix_reuse (default)
         from src.integration.vllm.saver_workload import build_prefix_reuse_workload
         fillers = _fillers_for_config(
@@ -907,7 +917,7 @@ def _parse_args():
     p.add_argument("--output-dir", type=str, default="",
                    help="Directory for results (default: tmp/saver_bench/)")
     p.add_argument("--workload", type=str, default="prefix_reuse",
-                   choices=["prefix_reuse", "tier_stress", "prefix_bomb", "anchor_loop"],
+                   choices=["prefix_reuse", "tier_stress", "prefix_bomb", "anchor_loop", "multi_round"],
                    help="Benchmark workload type (default: prefix_reuse)")
     p.add_argument("--cpu-pressure", action="store_true",
                    help="Enable CPU overflow in tier_stress workload")
