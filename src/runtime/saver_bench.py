@@ -125,7 +125,8 @@ def _build_server_cmd(
     served = model.split("/")[-1].lower()
 
     cmd = [
-        "vllm", "serve", model,
+        sys.executable, "-m", "vllm.entrypoints.openai.api_server",
+        "--model", model,
         "--port", str(port),
         "--max-model-len", str(max_model_len),
         "--gpu-memory-utilization", str(gpu_util),
