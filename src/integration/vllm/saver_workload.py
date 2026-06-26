@@ -300,22 +300,8 @@ def build_tier_stress_workload(
       - 2GB CPU gives ~780 CPU blocks → CPU fills after ~6 more
       - SSD_FILL pushes total past CPU → forces disk writes
     """
-    bytes_per_token = _model_bytes_per_token(model_id)
-    model_mb = _model_mb(model_id)
-    gpu_mb = _gpu_mb()
-    bs = 16
-    ctx_blocks = context_len // bs
-
-    # Tier capacities in blocks
-    gpu_cache_bytes = max(0, gpu_util * gpu_mb * 1024**2 - model_mb * 1024**2)
-    gpu_blocks = max(1, int(gpu_cache_bytes / bytes_per_token) // bs)
-    cpu_bytes = int(cpu_capacity_gb * 1024**3)
-    cpu_blocks = max(1, int(cpu_bytes / (bytes_per_token * bs)))
-
-    # Aggressive overfill: 4× for GPU, 3× for CPU
-    n_gpu = max(2, int(gpu_blocks * 4 / max(1, ctx_blocks)))
-    n_cpu = max(2, int(cpu_blocks * 3 / max(1, ctx_blocks)))
-    n_ssd = max(2, int(cpu_blocks * 2 / max(1, ctx_blocks)))  # push past CPU→SSD
+    n_gpu, n_cpu, n_ssd = _compute_filler_counts(
+        gpu_util, context_len, cpu_capacity_gb, model_id)
 
     rng = random.Random(seed)
     target = _target_prompt()
@@ -539,6 +525,77 @@ _MODEL_PARAMS: dict[str, dict] = {
     "Qwen/Qwen3-0.6B": {"model_mb": 1229, "num_kv_heads": 8, "num_layers": 28, "head_dim": 128},
     "Qwen/Qwen3-1.7B": {"model_mb": 3482, "num_kv_heads": 12, "num_layers": 28, "head_dim": 128},
 }
+
+
+def build_multi_round_workload(
+    *,
+    gpu_util: float = 0.45,
+    context_len: int = 2048,
+    cpu_capacity_gb: float = 2.0,
+    model_id: str = "Qwen/Qwen3-1.7B",
+    num_rounds: int = 3,
+    seed: int = 42,
+) -> SAVERWorkload:
+    """Multi-round tier_stress with repeated fill+recover cycles.
+
+    Each round re-uses the same warmup prefix. After round 1, the
+    warmup blocks have been evicted and re-accessed → ghost hits
+    accumulate → FTRL learns which blocks to protect.
+
+    Rounds::
+
+        Round 1: warmup → gpu_fill → cpu_fill → ssd_fill → recovery
+        Round 2:         gpu_fill → cpu_fill → ssd_fill → recovery
+        Round 3:         gpu_fill → cpu_fill → ssd_fill → recovery
+        ...
+    """
+    rng = random.Random(seed)
+    target = _target_prompt()
+    phases: list[WorkloadPhase] = []
+    # Phase 1: warmup (only first round)
+    phases.append(WorkloadPhase(name="round1_warmup", prompts=[target],
+                                expected_cache_hits=[0]))
+    # Shared filler pools (same across rounds for consistent pressure)
+    n_gpu, n_cpu, n_ssd = _compute_filler_counts(
+        gpu_util, context_len, cpu_capacity_gb, model_id)
+    for rnd in range(num_rounds):
+        rnd_seed = seed + rnd * 1000
+        gpu_f = [_unique_filler(context_len, seed=rnd_seed + i) for i in range(n_gpu)]
+        cpu_f = [_unique_filler(context_len, seed=rnd_seed + 100 + i) for i in range(n_cpu)]
+        ssd_f = [_unique_filler(context_len, seed=rnd_seed + 200 + i) for i in range(n_ssd)]
+        rnd_label = f"round{rnd+1}"
+        phases.append(WorkloadPhase(name=f"{rnd_label}_gpu", prompts=gpu_f,
+                                    expected_cache_hits=[0]*n_gpu, min_delay_s=0.3))
+        phases.append(WorkloadPhase(name=f"{rnd_label}_cpu", prompts=cpu_f,
+                                    expected_cache_hits=[0]*n_cpu, min_delay_s=0.2))
+        phases.append(WorkloadPhase(name=f"{rnd_label}_ssd", prompts=ssd_f,
+                                    expected_cache_hits=[0]*n_ssd, min_delay_s=0.2))
+        phases.append(WorkloadPhase(name=f"{rnd_label}_recovery", prompts=[target],
+                                    expected_cache_hits=[0], min_delay_s=2.0,
+                                    validate_output=True))
+    return SAVERWorkload(
+        name="multi-round",
+        phases=phases,
+        target_prompt=target,
+        reference_output="",
+    )
+
+
+def _compute_filler_counts(gpu_util, context_len, cpu_capacity_gb, model_id):
+    """Shared filler count calculation for aggressive pressure."""
+    bytes_per_token = _model_bytes_per_token(model_id)
+    model_mb = _model_mb(model_id)
+    gpu_mb = _gpu_mb()
+    bs = 16
+    ctx_blocks = context_len // bs
+    gpu_cache_bytes = max(0, gpu_util * gpu_mb * 1024**2 - model_mb * 1024**2)
+    gpu_blocks = max(1, int(gpu_cache_bytes / bytes_per_token) // bs)
+    cpu_bytes = int(cpu_capacity_gb * 1024**3)
+    cpu_blocks = max(1, int(cpu_bytes / (bytes_per_token * bs)))
+    n_gpu = max(2, int(gpu_blocks * 4 / max(1, ctx_blocks)))
+    n_cpu = max(2, int(cpu_blocks * 3 / max(1, ctx_blocks)))
+    n_ssd = max(2, int(cpu_blocks * 2 / max(1, ctx_blocks)))
+    return n_gpu, n_cpu, n_ssd
 
 
 def _model_bytes_per_token(model_id: str) -> int:
