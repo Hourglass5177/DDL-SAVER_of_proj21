@@ -100,7 +100,7 @@ class SAVERCoordinator:
 
         # Collect evictable candidates from the catalog
         blocks_in_tier = catalog.list_blocks_by_tier(tier)
-        if len(blocks_in_tier) < 5:
+        if len(blocks_in_tier) < 2:
             return 0  # too few to meaningfully evict
 
         # Freshness protection: skip blocks created in the last N steps.
