@@ -552,8 +552,8 @@ async def _run_workload_phases(
             await asyncio.sleep(phase.min_delay_s)
 
         for req_idx, prompt in enumerate(phase.prompts):
-            if req_idx % 5 == 0:  # heartbeat: prevent sandbox idle-kill
-                print(".", end="", flush=True, file=__import__('sys').stderr)
+            if req_idx % 3 == 0:  # heartbeat: prevent sandbox idle-kill
+                print(".", end="", flush=True)
             rid = f"{phase.name}-{req_idx}"
             r = await _send_request(session, base_url, prompt, max_tokens, model)
 
@@ -607,6 +607,7 @@ async def _run_workload_phases(
 
 async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     """Run a single benchmark configuration."""
+    print(".", end="", flush=True)  # heartbeat: sandbox idle-kill guard
     # Build workload — select by type
     wl_type = getattr(args, "workload", "prefix_reuse")
     if wl_type == 'tier_stress':
