@@ -1,27 +1,33 @@
-# proj21/DDL-SAVER benchmark matrix config
-# WSL2-verified parameters for triggering GPU→CPU→SSD eviction
-# 读取: python src/runtime/saver_bench.py --config configs/benchmark.yaml
+# proj21/DDL-SAVER benchmark — 单一配置源
+# 所有参数由此文件驱动，代码中零硬编码默认值
+# 用法: python src/runtime/saver_bench.py --config configs/benchmark.yaml
 
 model: Qwen/Qwen3-1.7B
-workload: multi_round       # WSL2验证: 5轮fill+recover, 触发ghost+FTRL
-cpu_pool_gb: 0.032          # 32MB HotMigrate式微型池, 强制频繁驱逐
-force_eviction_interval: 2  # coordinator步
-eviction_ratio: 0.25        # 每次驱逐25%候选块
-ftrl_eta: 0.10              # FTRL学习率
-cold_start_steps: 100       # epsilon-greedy探索步数
-exploration_rate: 0.15
+cpu_pool_gb: 0.032          # 32MB HotMigrate式微型池
 
-# 矩阵维度
+# 单配置默认参数
+defaults:
+  workload: prefix_reuse
+  context_len: 2048
+  gpu_memory_utilization: 0.55
+  output_len: 16
+  max_model_len: 4608
+  max_num_seqs: 4
+  seed: 42
+
+# 完整矩阵
 matrix:
+  models: ["Qwen/Qwen3-1.7B"]
+  workloads: ["prefix_reuse"]
   context_lens: [2048, 4096, 8192]
   gpu_utils: [0.55, 0.65, 0.75]
   output_lens: [16, 128]
   modes:
-    - saver-v2        # SAVER原生v2
-    - lmcache-cpu     # LMCache CPU后端基线
-    - apc             # vLLM APC基线
-    - native          # 纯vLLM无外部KV基线
+    - saver-v2
+    - lmcache-cpu
+    - apc
+    - native
 
-# 快速模式(仅out=16)
+# 快速矩阵 (仅out=16)
 quick:
   output_lens: [16]

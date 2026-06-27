@@ -746,26 +746,25 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
 # Matrix runner
 # ═══════════════════════════════════════════════════════════════════
 
-_MATRIX_MODELS = ["Qwen/Qwen3-1.7B"]
-_MATRIX_CONTEXT_LENS = [2048, 4096, 8192]
-_MATRIX_GPU_UTILS = [0.55, 0.65, 0.75]
-_MATRIX_OUTPUT_LENS = [16, 128]
-_MATRIX_MODES = ["saver-v2", "lmcache-cpu", "apc", "native"]
-# native = pure vLLM, no external KV, no APC — true zero baseline
-
 
 async def _run_matrix(args: argparse.Namespace) -> None:
-    """Run the full benchmark matrix with incremental save and OOM handling."""
+    """Run the full benchmark matrix — ALL dimensions from config."""
     import shutil
 
-    # Read matrix config from YAML (with hardcoded fallback for backwards compat)
-    mc = getattr(args, '_matrix_cfg', {}) or {}
-    qc = getattr(args, '_quick_cfg', {}) or {}
-    models = mc.get("context_lens") and ["Qwen/Qwen3-1.7B"] or _MATRIX_MODELS
-    context_lens = mc.get("context_lens") or _MATRIX_CONTEXT_LENS
-    gpu_utils = mc.get("gpu_utils") or _MATRIX_GPU_UTILS
-    output_lens = qc.get("output_lens") or mc.get("output_lens") or _MATRIX_OUTPUT_LENS
-    modes = mc.get("modes") or _MATRIX_MODES
+    cfg = getattr(args, '_cfg', {})
+    mc = cfg.get("matrix", {})
+    qc = cfg.get("quick", {})
+    if not mc:
+        raise ValueError("Config missing 'matrix' section — cannot run matrix")
+
+    models = mc.get("models", [cfg.get("model")])
+    workloads = mc.get("workloads", [cfg.get("defaults", {}).get("workload", "prefix_reuse")])
+    context_lens = mc["context_lens"]
+    gpu_utils = mc["gpu_utils"]
+    output_lens = qc.get("output_lens") if getattr(args, 'quick', False) else mc.get("output_lens")
+    if not output_lens:
+        output_lens = mc["output_lens"]
+    modes = mc["modes"]
 
     output_dir = getattr(args, 'output_dir', '') or ''
     tag = getattr(args, 'tag', '') or ''
@@ -781,7 +780,8 @@ async def _run_matrix(args: argparse.Namespace) -> None:
         try:
             all_results = json.loads(results_path.read_text())
             for r in all_results:
-                key = f"{r['config']['context_len']}|{r['config']['gpu_util']}|{r['config']['output_len']}|{r['config']['connector_mode']}"
+                c = r['config']
+                key = f"{c.get('workload','?')}|{c['context_len']}|{c['gpu_util']}|{c['output_len']}|{c['connector_mode']}"
                 completed.add(key)
             print(f"[matrix] Resuming: {len(all_results)} rows already completed")
         except Exception:
@@ -790,26 +790,28 @@ async def _run_matrix(args: argparse.Namespace) -> None:
     def _save():
         results_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
 
-    def _key(model, clen, gpu_util, olen, mode):
-        return f"{clen}|{gpu_util}|{olen}|{mode}"
+    def _key(model, wl, clen, gpu_util, olen, mode):
+        return f"{wl}|{clen}|{gpu_util}|{olen}|{mode}"
 
     total = 0; skipped = 0; errors = 0
+    expected_total = len(models) * len(workloads) * len(context_lens) * len(gpu_utils) * len(output_lens) * len(modes)
+    print(f"[matrix] {expected_total} configs: "
+          f"{len(workloads)}wl×{len(context_lens)}ctx×{len(gpu_utils)}gpu×{len(output_lens)}out×{len(modes)}mode",
+          flush=True)
     # Clean GPU before starting matrix — previous runs may leave residue
     _cleanup_gpu()
-    # Respect --quick: only output_len=16
-    if getattr(args, 'quick', False):
-        output_lens = [16]
 
     for model in models:
-        for clen in context_lens:
-            for gpu_util in gpu_utils:
-                for olen in output_lens:
-                    for mode in modes:
-                        total += 1
-                        k = _key(model, clen, gpu_util, olen, mode)
-                        if k in completed:
-                            skipped += 1
-                            continue
+        for wl in workloads:
+            for clen in context_lens:
+                for gpu_util in gpu_utils:
+                    for olen in output_lens:
+                        for mode in modes:
+                            total += 1
+                            k = _key(model, wl, clen, gpu_util, olen, mode)
+                            if k in completed:
+                                skipped += 1
+                                continue
 
                         # OOM guard: check if KV cache can hold context + fillers
                         mp = _model_params(model)
@@ -830,12 +832,13 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             print(f"[matrix] SKIP {mode} ctx={clen} gpu={gpu_util} — "
                                   f"pure GPU needs 2x context blocks")
                             skipped += 1
-                            complete_key = _key(model, clen, gpu_util, olen, mode)
+                            complete_key = _key(model, wl, clen, gpu_util, olen, mode)
                             # Mark as "skipped" in results
                             all_results.append({
-                                "config": {"model": model, "context_len": clen,
-                                           "gpu_util": gpu_util, "output_len": olen,
-                                           "connector_mode": mode, "num_fillers": 0},
+                                "config": {"model": model, "workload": wl,
+                                           "context_len": clen, "gpu_util": gpu_util,
+                                           "output_len": olen, "connector_mode": mode,
+                                           "num_fillers": 0},
                                 "phase": {"num_requests": 0, "num_success": 0, "num_errors": 0},
                                 "validation": {"match": None, "exact_match": None,
                                                "prefix_match_pct": 0},
@@ -853,21 +856,20 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             model=model, context_len=clen,
                             gpu_memory_utilization=gpu_util, output_len=olen,
                             connector_mode=mode,
-                            workload='multi_round',  # WSL2-verified: triggers GPU→CPU→SSD eviction
+                            workload=wl,
                             port=18910 + ((total * 3) % 40),
                             max_model_len=clen + 512,
-                            max_num_seqs=4,
-                            lmcache_cpu_gb=0.032,  # 32MB ← HotMigrate-style micro pool
+                            max_num_seqs=args.max_num_seqs,
+                            lmcache_cpu_gb=args.lmcache_cpu_gb,
                             wsl=args.wsl,
                             enable_prefix_caching=(mode == "apc"),
-                            seed=42,
+                            seed=args.seed,
                         )
                         row_args.max_model_len = min(row_args.max_model_len, clen + 512)
 
                         print(f"\n{'='*60}")
                         et = total - skipped
-                        print(f"[matrix {et}] {model.split('/')[-1]} "
-                              f"ctx={clen} gpu={gpu_util} "
+                        print(f"[matrix {et}] {wl} ctx={clen} gpu={gpu_util} "
                               f"out={olen} mode={mode}")
                         print(f"{'='*60}")
 
@@ -877,9 +879,10 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             print(f"[matrix] SERVER FAILED: {e}")
                             errors += 1
                             all_results.append({
-                                "config": {"model": model, "context_len": clen,
-                                           "gpu_util": gpu_util, "output_len": olen,
-                                           "connector_mode": mode, "num_fillers": 0},
+                                "config": {"model": model, "workload": wl,
+                                           "context_len": clen, "gpu_util": gpu_util,
+                                           "output_len": olen, "connector_mode": mode,
+                                           "num_fillers": 0},
                                 "phase": {"num_requests": 0, "num_success": 0, "num_errors": 1},
                                 "error": str(e)[:200], "skipped": "server_start_failed",
                             })
@@ -915,9 +918,10 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             print(f"[matrix] RUNTIME ERROR: {e}")
                             errors += 1
                             all_results.append({
-                                "config": {"model": model, "context_len": clen,
-                                           "gpu_util": gpu_util, "output_len": olen,
-                                           "connector_mode": mode, "num_fillers": 0},
+                                "config": {"model": model, "workload": wl,
+                                           "context_len": clen, "gpu_util": gpu_util,
+                                           "output_len": olen, "connector_mode": mode,
+                                           "num_fillers": 0},
                                 "error": str(e)[:200], "skipped": "runtime_error",
                             })
                             _save()
@@ -947,83 +951,74 @@ async def _run_matrix(args: argparse.Namespace) -> None:
 # CLI
 # ═══════════════════════════════════════════════════════════════════
 
+def _load_config(path: str) -> dict:
+    """Load YAML config, fail with clear error if missing or unparseable."""
+    import yaml
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Config not found: {p.resolve()}")
+    try:
+        cfg = yaml.safe_load(p.read_text()) or {}
+    except Exception as e:
+        raise ValueError(f"Failed to parse {p.resolve()}: {e}") from e
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Config must be a YAML dict, got {type(cfg).__name__}")
+    return cfg
+
+
 def _parse_args():
     p = argparse.ArgumentParser(description="SAVERConnector dedicated benchmark")
     p.add_argument("--config", type=str, default="configs/benchmark.yaml",
-                   help="YAML config file with benchmark parameters (default: configs/benchmark.yaml)")
+                   help="YAML config file (default: configs/benchmark.yaml)")
+    # CLI overrides (all None = read from config)
     p.add_argument("--model", default=None)
-    p.add_argument("--context-len", type=int, default=None,
-                   help="Filler context length per request (tokens)")
-    p.add_argument("--gpu-memory-utilization", "--gpu", type=float, default=None,
-                   help="GPU memory fraction (lower = more eviction pressure)")
-    p.add_argument("--output-len", type=int, default=None,
-                   help="Output tokens (16=short-answer amplification)")
+    p.add_argument("--context-len", type=int, default=None)
+    p.add_argument("--gpu-memory-utilization", "--gpu", type=float, default=None)
+    p.add_argument("--output-len", type=int, default=None)
     p.add_argument("--connector-mode", default=None,
                    choices=["saver", "saver-v2", "lmcache-cpu", "apc"])
     p.add_argument("--max-num-seqs", type=int, default=None)
     p.add_argument("--max-model-len", type=int, default=None)
-    p.add_argument("--lmcache-cpu-gb", type=float, default=None,
-                   help="SAVER CPU pool size in GB (tiny=more evictions, HotMigrate uses 0.008)")
+    p.add_argument("--lmcache-cpu-gb", type=float, default=None)
     p.add_argument("--port", type=int, default=18910)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--enable-prefix-caching", action="store_true")
-    p.add_argument("--wsl", action="store_true", help="Enable WSL2 workarounds")
-    p.add_argument("--smoke", action="store_true",
-                   help="Quick smoke: single small config")
-    p.add_argument("--matrix", action="store_true",
-                   help="Run full benchmark matrix")
-    p.add_argument("--quick", action="store_true",
-                   help="Quick matrix: only output_len=16 (half runtime)")
-    p.add_argument("--tag", type=str, default="",
-                   help="Label for this run (e.g. 'baseline-v1', 'mlt-enabled')")
-    p.add_argument("--output-dir", type=str, default="",
-                   help="Directory for results (default: tmp/saver_bench/)")
+    p.add_argument("--wsl", action="store_true")
+    p.add_argument("--smoke", action="store_true")
+    p.add_argument("--matrix", action="store_true")
+    p.add_argument("--quick", action="store_true")
+    p.add_argument("--tag", type=str, default="")
+    p.add_argument("--output-dir", type=str, default="")
     p.add_argument("--workload", type=str, default=None,
-                   choices=["prefix_reuse", "tier_stress", "prefix_bomb", "anchor_loop", "multi_round"],
-                   help="Benchmark workload type")
-    p.add_argument("--cpu-pressure", action="store_true",
-                   help="Enable CPU overflow in tier_stress workload")
-    cli_args = p.parse_args()
+                   choices=["prefix_reuse", "tier_stress", "prefix_bomb", "anchor_loop", "multi_round"])
+    p.add_argument("--cpu-pressure", action="store_true")
+    args = p.parse_args()
 
-    # Load defaults from YAML config, then CLI args override
-    import yaml
-    config_path = Path(cli_args.config)
-    cfg: dict = {}
-    if config_path.exists():
-        cfg = yaml.safe_load(config_path.read_text()) or {}
-    else:
-        print(f"[bench] Config not found: {config_path}, using CLI defaults only", flush=True)
+    # Load config (fail loudly if missing)
+    cfg = _load_config(args.config)
+    print(f"[bench] Config: {Path(args.config).resolve()}", flush=True)
 
-    # Map config keys to argparse defaults (config file → CLI arg)
-    _map = {
-        "model": "model",
-        "workload": "workload",
-        "cpu_pool_gb": "lmcache_cpu_gb",
-        "context_lens": None,  # matrix-only
-        "gpu_utils": None,
-        "output_lens": None,
-        "modes": None,
-    }
-    defaults = {
-        "model": cfg.get("model") or "Qwen/Qwen3-1.7B",
-        "context_len": 2048,
-        "gpu_memory_utilization": 0.65,
-        "output_len": 16,
-        "connector_mode": "saver",
-        "max_num_seqs": 4,
-        "max_model_len": 4608,
-        "lmcache_cpu_gb": cfg.get("cpu_pool_gb", 0.032),
-        "seed": 42,
-        "workload": cfg.get("workload") or "prefix_reuse",
-    }
-    for key, val in defaults.items():
-        if getattr(cli_args, key, None) is None:
-            setattr(cli_args, key, val)
-    # matrix-specific overrides stored on args for _run_matrix
-    cli_args._matrix_cfg = cfg.get("matrix", {})
-    cli_args._quick_cfg = cfg.get("quick", {})
+    # Apply config defaults, CLI overrides (CLI wins when set)
+    d = cfg.get("defaults", {})
+    _apply_if_none(args, "model", cfg.get("model"))
+    _apply_if_none(args, "lmcache_cpu_gb", cfg.get("cpu_pool_gb"))
+    _apply_if_none(args, "workload", d.get("workload"))
+    _apply_if_none(args, "context_len", d.get("context_len"))
+    _apply_if_none(args, "gpu_memory_utilization", d.get("gpu_memory_utilization"))
+    _apply_if_none(args, "output_len", d.get("output_len"))
+    _apply_if_none(args, "max_model_len", d.get("max_model_len"))
+    _apply_if_none(args, "max_num_seqs", d.get("max_num_seqs"))
+    _apply_if_none(args, "seed", d.get("seed"))
 
-    return cli_args
+    # Stash full config for matrix use
+    args._cfg = cfg
+    return args
+
+
+def _apply_if_none(args, attr: str, value):
+    """Set args.attr to value only if currently None."""
+    if getattr(args, attr, None) is None and value is not None:
+        setattr(args, attr, value)
 
 
 def main():
