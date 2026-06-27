@@ -1027,11 +1027,9 @@ def _parse_args():
     p.add_argument("--matrix", action="store_true")
     p.add_argument("--compression", action="store_true",
                    help="Enable KV cache compression")
-    p.add_argument("--compression-config", type=str, default="default",
+    p.add_argument("--compression-config", type=str, default="kivi",
                    choices=["default", "kivi", "aggressive", "fast"],
-                   help="Compression preset: default(per_tensor 8bit) | "
-                        "kivi(per_channel K + per_token V 8bit) | "
-                        "aggressive(kivi 4bit) | fast(per_tensor 4bit)")
+                   help="Compression preset (default: kivi 8-bit asymmetric)")
     p.add_argument("--quick", action="store_true")
     p.add_argument("--tag", type=str, default="")
     p.add_argument("--output-dir", type=str, default="")
