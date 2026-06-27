@@ -747,6 +747,15 @@ async def _run_matrix(args: argparse.Namespace) -> None:
     """Run the full benchmark matrix with incremental save and OOM handling."""
     import shutil
 
+    # Read matrix config from YAML (with hardcoded fallback for backwards compat)
+    mc = getattr(args, '_matrix_cfg', {}) or {}
+    qc = getattr(args, '_quick_cfg', {}) or {}
+    models = mc.get("context_lens") and ["Qwen/Qwen3-1.7B"] or _MATRIX_MODELS
+    context_lens = mc.get("context_lens") or _MATRIX_CONTEXT_LENS
+    gpu_utils = mc.get("gpu_utils") or _MATRIX_GPU_UTILS
+    output_lens = qc.get("output_lens") or mc.get("output_lens") or _MATRIX_OUTPUT_LENS
+    modes = mc.get("modes") or _MATRIX_MODES
+
     output_dir = getattr(args, 'output_dir', '') or ''
     tag = getattr(args, 'tag', '') or ''
     matrix_dir = Path(output_dir) if output_dir else Path("tmp/saver_bench")
@@ -777,13 +786,14 @@ async def _run_matrix(args: argparse.Namespace) -> None:
     # Clean GPU before starting matrix — previous runs may leave residue
     _cleanup_gpu()
     # Respect --quick: only output_len=16
-    output_lens = [16] if getattr(args, 'quick', False) else _MATRIX_OUTPUT_LENS
+    if getattr(args, 'quick', False):
+        output_lens = [16]
 
-    for model in _MATRIX_MODELS:
-        for clen in _MATRIX_CONTEXT_LENS:
-            for gpu_util in _MATRIX_GPU_UTILS:
+    for model in models:
+        for clen in context_lens:
+            for gpu_util in gpu_utils:
                 for olen in output_lens:
-                    for mode in _MATRIX_MODES:
+                    for mode in modes:
                         total += 1
                         k = _key(model, clen, gpu_util, olen, mode)
                         if k in completed:
@@ -928,23 +938,24 @@ async def _run_matrix(args: argparse.Namespace) -> None:
 
 def _parse_args():
     p = argparse.ArgumentParser(description="SAVERConnector dedicated benchmark")
-    p.add_argument("--model", default="Qwen/Qwen3-1.7B")
-    p.add_argument("--context-len", type=int, default=2048,
+    p.add_argument("--config", type=str, default="configs/benchmark.yaml",
+                   help="YAML config file with benchmark parameters (default: configs/benchmark.yaml)")
+    p.add_argument("--model", default=None)
+    p.add_argument("--context-len", type=int, default=None,
                    help="Filler context length per request (tokens)")
-    p.add_argument("--gpu-memory-utilization", "--gpu", type=float, default=0.65,
+    p.add_argument("--gpu-memory-utilization", "--gpu", type=float, default=None,
                    help="GPU memory fraction (lower = more eviction pressure)")
-    p.add_argument("--output-len", type=int, default=16,
+    p.add_argument("--output-len", type=int, default=None,
                    help="Output tokens (16=short-answer amplification)")
-    p.add_argument("--connector-mode", default="saver",
+    p.add_argument("--connector-mode", default=None,
                    choices=["saver", "saver-v2", "lmcache-cpu", "apc"])
-    p.add_argument("--max-num-seqs", type=int, default=4)
-    p.add_argument("--max-model-len", type=int, default=4608)
-    p.add_argument("--lmcache-cpu-gb", type=float, default=0.032,
+    p.add_argument("--max-num-seqs", type=int, default=None)
+    p.add_argument("--max-model-len", type=int, default=None)
+    p.add_argument("--lmcache-cpu-gb", type=float, default=None,
                    help="SAVER CPU pool size in GB (tiny=more evictions, HotMigrate uses 0.008)")
     p.add_argument("--port", type=int, default=18910)
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--enable-prefix-caching", action="store_true",
-                   help="Enable vLLM APC (for baseline mode)")
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--enable-prefix-caching", action="store_true")
     p.add_argument("--wsl", action="store_true", help="Enable WSL2 workarounds")
     p.add_argument("--smoke", action="store_true",
                    help="Quick smoke: single small config")
@@ -956,12 +967,52 @@ def _parse_args():
                    help="Label for this run (e.g. 'baseline-v1', 'mlt-enabled')")
     p.add_argument("--output-dir", type=str, default="",
                    help="Directory for results (default: tmp/saver_bench/)")
-    p.add_argument("--workload", type=str, default="prefix_reuse",
+    p.add_argument("--workload", type=str, default=None,
                    choices=["prefix_reuse", "tier_stress", "prefix_bomb", "anchor_loop", "multi_round"],
-                   help="Benchmark workload type (default: prefix_reuse)")
+                   help="Benchmark workload type")
     p.add_argument("--cpu-pressure", action="store_true",
                    help="Enable CPU overflow in tier_stress workload")
-    return p.parse_args()
+    cli_args = p.parse_args()
+
+    # Load defaults from YAML config, then CLI args override
+    import yaml
+    config_path = Path(cli_args.config)
+    cfg: dict = {}
+    if config_path.exists():
+        cfg = yaml.safe_load(config_path.read_text()) or {}
+    else:
+        print(f"[bench] Config not found: {config_path}, using CLI defaults only", flush=True)
+
+    # Map config keys to argparse defaults (config file → CLI arg)
+    _map = {
+        "model": "model",
+        "workload": "workload",
+        "cpu_pool_gb": "lmcache_cpu_gb",
+        "context_lens": None,  # matrix-only
+        "gpu_utils": None,
+        "output_lens": None,
+        "modes": None,
+    }
+    defaults = {
+        "model": cfg.get("model") or "Qwen/Qwen3-1.7B",
+        "context_len": 2048,
+        "gpu_memory_utilization": 0.65,
+        "output_len": 16,
+        "connector_mode": "saver",
+        "max_num_seqs": 4,
+        "max_model_len": 4608,
+        "lmcache_cpu_gb": cfg.get("cpu_pool_gb", 0.032),
+        "seed": 42,
+        "workload": cfg.get("workload") or "prefix_reuse",
+    }
+    for key, val in defaults.items():
+        if getattr(cli_args, key, None) is None:
+            setattr(cli_args, key, val)
+    # matrix-specific overrides stored on args for _run_matrix
+    cli_args._matrix_cfg = cfg.get("matrix", {})
+    cli_args._quick_cfg = cfg.get("quick", {})
+
+    return cli_args
 
 
 def main():
