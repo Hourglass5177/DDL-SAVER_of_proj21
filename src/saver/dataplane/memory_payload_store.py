@@ -38,6 +38,7 @@ class CpuTensorPayloadStore:
     _stored_token_ids: list[int] | None = None
     _allocator: object | None = None
     _pinned: set[str] = set()
+    _compression_config: object | None = None  # set via __init__
 
     def __init__(
         self,
@@ -45,6 +46,7 @@ class CpuTensorPayloadStore:
         *,
         capacity_bytes: int = 0,
         allocator: object | None = None,
+        compression_config: object | None = None,
     ):
         self.root = root
         self._complete_cache: dict[str, bool] = {}
@@ -55,6 +57,8 @@ class CpuTensorPayloadStore:
             with self._lock:
                 self.__class__._capacity_bytes = int(capacity_bytes)
                 self.__class__._evict_to_capacity()
+        if compression_config is not None:
+            self.__class__._compression_config = compression_config
 
     def set_known_layers(self, layer_names: list[str]) -> None:
         with self._lock:
@@ -70,6 +74,33 @@ class CpuTensorPayloadStore:
             cpu_tensor = tensor.detach().cpu().contiguous()
         except (RuntimeError, ValueError, TypeError):
             return False
+
+        # Compression path (disabled by default — no CompressionConfig)
+        compressed = _compress_kv(cpu_tensor)
+        if compressed[0] is not None:
+            with self._lock:
+                payload_layers = self.__class__._payloads[storage_key]
+                # Remove any existing packed entry (incompatible with compressed)
+                old_packed = payload_layers.pop("_packed", None)
+                if old_packed is not None:
+                    old_bytes = _payload_nbytes(old_packed)
+                    self.__class__._used_bytes -= old_bytes
+                    self.__class__._sizes[storage_key] -= old_bytes
+                # Remove old per-layer entry if present
+                old = payload_layers.pop(layer_name, None)
+                if old is not None:
+                    old_bytes = _payload_nbytes(old)
+                    self.__class__._used_bytes -= old_bytes
+                    self.__class__._sizes[storage_key] -= old_bytes
+                payload_layers[layer_name] = compressed
+                nbytes = payload_layers[layer_name][0].storage_bytes + \
+                         payload_layers[layer_name][1].storage_bytes
+                self.__class__._sizes[storage_key] += nbytes
+                self.__class__._used_bytes += nbytes
+                self.__class__._touch(storage_key)
+                self.__class__._evict_to_capacity(protected_key=storage_key)
+                self.__class__._bump_version()
+            return True
 
         if self.__class__._save_direct_packed_layer(storage_key, layer_name, cpu_tensor):
             return True
@@ -174,7 +205,13 @@ class CpuTensorPayloadStore:
                     continue
                 payload = payload_layers.get(layer_name)
                 if payload is not None:
-                    results[layer_name] = _payload_tensor(payload)
+                    # Decompress if stored as compressed tuple
+                    if isinstance(payload, tuple) and len(payload) == 2:
+                        tensor = _decompress_kv(payload[0], payload[1])
+                        if tensor is not None:
+                            results[layer_name] = tensor
+                    elif not isinstance(payload, tuple):
+                        results[layer_name] = _payload_tensor(payload)
         # Only clone if we need to convert outside the lock
         if keep_cpu:
             return results
@@ -549,6 +586,9 @@ def _free_any(payload: object, class_allocator: object | None = None) -> None:
 def _payload_nbytes(payload: object) -> int:
     if isinstance(payload, _PackedPayload):
         return _payload_nbytes(payload.memory_obj)
+    if isinstance(payload, tuple) and len(payload) == 2:
+        # Compressed: (QuantizedTensor, QuantizedTensor) for K, V
+        return payload[0].storage_bytes + payload[1].storage_bytes
     get_size = getattr(payload, "get_size", None)
     if callable(get_size):
         return int(get_size())
@@ -566,3 +606,59 @@ def _unpack_layers(packed: _PackedPayload, layer_names: list[str]) -> dict[str, 
             continue
         results[layer_name] = buffer[:, idx, :, :].reshape(shape).contiguous()
     return results
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Compression helpers
+# ═══════════════════════════════════════════════════════════════════
+
+def _compress_kv(tensor: torch.Tensor) -> tuple:
+    """Compress a single KV tensor ``[2, BT, NH, HS]``.
+
+    Returns (qt_k, qt_v) tuple of QuantizedTensor, or (None, None)
+    if compression is disabled or fails.
+    """
+    try:
+        from src.saver.compression.quantize import compress_tensor
+    except Exception:
+        return (None, None)
+    config = CpuTensorPayloadStore._compression_config
+    if config is None:
+        return (None, None)
+    if tensor.ndim != 4 or tensor.shape[0] != 2:
+        return (None, None)
+    try:
+        k = tensor[0]  # [BT, NH, HS]
+        v = tensor[1]  # [BT, NH, HS]
+        qt_k = compress_tensor(
+            k, method=config.method.value, bits=config.bits,
+            symmetric=config.symmetric, group_size=config.group_size,
+            clip_quantile=config.clip_quantile,
+            seq_group_size=config.seq_group_size,
+            residual_channels=config.residual_channels,
+        )
+        # V uses same config except residual (not needed for V)
+        qt_v = compress_tensor(
+            v, method=config.method.value, bits=config.bits,
+            symmetric=config.symmetric, group_size=config.group_size,
+            clip_quantile=config.clip_quantile,
+            seq_group_size=config.seq_group_size,
+            residual_channels=0,
+        )
+        return (qt_k, qt_v)
+    except Exception:
+        return (None, None)
+
+
+def _decompress_kv(qt_k, qt_v) -> torch.Tensor | None:
+    """Decompress (qt_k, qt_v) back to ``[2, BT, NH, HS]``."""
+    try:
+        from src.saver.compression.quantize import decompress_tensor
+    except Exception:
+        return None
+    try:
+        k = decompress_tensor(qt_k)  # [BT, NH, HS]
+        v = decompress_tensor(qt_v)  # [BT, NH, HS]
+        return torch.stack([k, v], dim=0)  # [2, BT, NH, HS]
+    except Exception:
+        return None

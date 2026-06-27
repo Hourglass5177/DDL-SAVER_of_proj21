@@ -39,9 +39,11 @@ class SAVERConnectorV2(SAVERConnector):
 
         cpu_capacity_bytes = int(extra.get("cpu_capacity_bytes", 0) or 0)
         allocator = _create_pin_memory_allocator(cpu_capacity_bytes)
+        compression_config = _create_compression_config(extra)
         self._payload_store = CpuTensorPayloadStore(
             capacity_bytes=cpu_capacity_bytes,
             allocator=allocator,
+            compression_config=compression_config,
         )
         self._gpu_copy: GpuCopyAdapter = BatchedCppCopyAdapter()
         # Multi-layer transfer: enabled by default on native Linux,
@@ -394,6 +396,26 @@ def _detect_wsl() -> bool:
         return "microsoft" in platform.uname().release.lower()
     except Exception:
         return False
+
+
+def _create_compression_config(extra: dict) -> object | None:
+    """Create a CompressionConfig from kv_connector_extra_config, if present."""
+    cc = extra.get("compression")
+    if not cc or not isinstance(cc, dict):
+        return None
+    try:
+        from src.saver.compression.quantize import CompressionConfig
+        return CompressionConfig(
+            method=cc.get("method", "per_tensor"),
+            bits=int(cc.get("bits", 8)),
+            symmetric=bool(cc.get("symmetric", False)),
+            group_size=cc.get("group_size"),
+            clip_quantile=float(cc.get("clip_quantile", 0.0)),
+            seq_group_size=cc.get("seq_group_size"),
+            residual_channels=int(cc.get("residual_channels", 0)),
+        )
+    except Exception:
+        return None
 
 
 def _create_pin_memory_allocator(cpu_capacity_bytes: int) -> object | None:
