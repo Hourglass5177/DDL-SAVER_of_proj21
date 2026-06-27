@@ -132,14 +132,14 @@ def _compression_config_for_preset(preset: str) -> dict:
       fast       — per_tensor 4-bit symmetric (fastest, ~4x compression)
     """
     presets = {
-        "default": {"method": "per_tensor", "bits": 8, "symmetric": True},
+        "per_tensor": {"method": "per_tensor", "bits": 8, "symmetric": True},
         "kivi": {"method": "kivi_asymmetric", "bits": 8, "symmetric": True,
                  "group_size": 16},
         "aggressive": {"method": "kivi_asymmetric", "bits": 4, "symmetric": True,
                        "group_size": 8, "residual_channels": 8},
         "fast": {"method": "per_tensor", "bits": 4, "symmetric": True},
     }
-    return presets.get(preset, presets["default"])
+    return presets.get(preset, presets["per_tensor"])
 
 
 def _gpu_mib() -> int:
@@ -184,7 +184,7 @@ def _build_server_cmd(
     wsl: bool,
     enable_prefix_caching: bool = False,
     enable_compression: bool = False,
-    compression_preset: str = "default",
+    compression_preset: str = "per_tensor",
 ) -> list[str]:
     """Build vLLM server command with SAVER or baseline connector."""
     served = model.split("/")[-1].lower()
@@ -1028,7 +1028,7 @@ def _parse_args():
     p.add_argument("--compression", action="store_true",
                    help="Enable KV cache compression")
     p.add_argument("--compression-config", type=str, default="kivi",
-                   choices=["default", "kivi", "aggressive", "fast"],
+                   choices=["per_tensor", "kivi", "aggressive", "fast"],
                    help="Compression preset (default: kivi 8-bit asymmetric)")
     p.add_argument("--quick", action="store_true")
     p.add_argument("--tag", type=str, default="")
