@@ -83,17 +83,37 @@ def _model_params(model_id: str) -> dict:
 
 
 def _cleanup_gpu() -> None:
-    """Kill all processes using the GPU, with retries."""
+    """Kill all processes using the GPU, with retries.
+
+    IMPORTANT: excludes the current process (pid) and its parent to avoid
+    self-kill when torch has been imported (see common-mistakes.md §9.5).
+    """
+    import psutil
+    my_pid = os.getpid()
+    safe_pids = {my_pid}
+    try:
+        safe_pids.add(psutil.Process(my_pid).ppid())
+    except Exception:
+        pass
+
     for _ in range(3):
-        for pid in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
-            try: os.kill(int(pid), signal.SIGKILL)
-            except Exception: pass
+        for pid_str in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
+            try:
+                pid = int(pid_str)
+                if pid not in safe_pids:
+                    os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
         time.sleep(1)
     # Also kill any known vLLM/saver subprocess patterns
     for pat in ["vllm.entrypoints", "_vllm_serve_wsl", "multiprocessing"]:
-        for pid in os.popen(f"pgrep -f '{pat}' 2>/dev/null").read().split():
-            try: os.kill(int(pid), signal.SIGKILL)
-            except Exception: pass
+        for pid_str in os.popen(f"pgrep -f '{pat}' 2>/dev/null").read().split():
+            try:
+                pid = int(pid_str)
+                if pid not in safe_pids:
+                    os.kill(pid, signal.SIGKILL)
+            except Exception:
+                pass
     time.sleep(2)
 
 
@@ -225,10 +245,11 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     )
     env = os.environ.copy()
     env["PYTHONPATH"] = str(_REPO_ROOT)
-    env.setdefault("VLLM_HOST_IP", "127.0.0.1")
-    env.setdefault("GLOO_SOCKET_IFNAME", "lo")
-    env.setdefault("NCCL_SOCKET_IFNAME", "lo")
-    env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"  # required for WSL2 UVA workaround
+    if args.wsl:
+        env.setdefault("VLLM_HOST_IP", "127.0.0.1")
+        env.setdefault("GLOO_SOCKET_IFNAME", "lo")
+        env.setdefault("NCCL_SOCKET_IFNAME", "lo")
+        env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, env=env, cwd=str(_REPO_ROOT),
