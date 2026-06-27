@@ -815,79 +815,81 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 skipped += 1
                                 continue
 
-                        # OOM guard: check if KV cache can hold context + fillers
-                        mp = _model_params(model)
-                        gpu_cache_mib = gpu_util * _gpu_mib()
-                        kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
-                        kv_cache_bytes = kv_cache_mib * 1024 * 1024
-                        available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
-                        context_blocks = clen // 16
-                        # Need at least context + 2 filler blocks
-                        if available_blocks < context_blocks + 2:
-                            print(f"[matrix] SKIP ctx={clen} gpu={gpu_util} — "
-                                  f"need {context_blocks+2} blocks, have {available_blocks}")
-                            skipped += 1
-                            continue
-
-                        # APC and native modes: pure GPU, no external KV — higher OOM risk
-                        if mode in ("apc", "native") and available_blocks < context_blocks * 2:
-                            print(f"[matrix] SKIP {mode} ctx={clen} gpu={gpu_util} — "
-                                  f"pure GPU needs 2x context blocks")
-                            skipped += 1
-                            complete_key = _key(model, wl, clen, gpu_util, olen, mode)
-                            # Mark as "skipped" in results
-                            all_results.append({
-                                "config": {"model": model, "workload": wl,
-                                           "context_len": clen, "gpu_util": gpu_util,
-                                           "output_len": olen, "connector_mode": mode,
-                                           "num_fillers": 0},
-                                "phase": {"num_requests": 0, "num_success": 0, "num_errors": 0},
-                                "validation": {"match": None, "exact_match": None,
-                                               "prefix_match_pct": 0},
-                                "metrics": {"cache_hit_rate": 0, "cache_hit_rate_warm": 0,
-                                            "avg_ttft_cold_ms": 0, "avg_ttft_warm_ms": 0,
-                                            "ttft_ratio": 1.0, "context_extension_factor": 0,
-                                            "throughput_tok_s": 0, "throughput_ratio": 1.0},
-                                "saver": {"pt_files_added": 0, "payload_mb_added": 0},
-                                "skipped": "apc_oom_guard",
-                            })
-                            _save()
-                            continue
-
-                        row_args = argparse.Namespace(
-                            model=model, context_len=clen,
-                            gpu_memory_utilization=gpu_util, output_len=olen,
-                            connector_mode=mode,
-                            workload=wl,
-                            port=18910 + ((total * 3) % 40),
-                            max_model_len=clen + 512,
-                            max_num_seqs=args.max_num_seqs,
-                            lmcache_cpu_gb=args.lmcache_cpu_gb,
-                            wsl=args.wsl,
-                            enable_prefix_caching=(mode == "apc"),
-                            seed=args.seed,
-                        )
-                        row_args.max_model_len = min(row_args.max_model_len, clen + 512)
-
-                        print(f"\n{'='*60}")
-                        et = total - skipped
-                        print(f"\n{'='*60}")
-                        print(f"[matrix {et}] {wl} ctx={clen} gpu={gpu_util} "
-                              f"out={olen} mode={mode}", flush=True)
-
-                        try:
-                            proc = _start_server(row_args)
-                        except RuntimeError as e:
-                            print(f"[matrix] SERVER FAILED: {e}")
-                            errors += 1
-                            all_results.append({
-                                "config": {"model": model, "workload": wl,
-                                           "context_len": clen, "gpu_util": gpu_util,
-                                           "output_len": olen, "connector_mode": mode,
-                                           "num_fillers": 0},
-                                "phase": {"num_requests": 0, "num_success": 0, "num_errors": 1},
-                                "error": str(e)[:200], "skipped": "server_start_failed",
-                            })
+                            # OOM guard: check if KV cache can hold context + fillers
+                            mp = _model_params(model)
+                            gpu_cache_mib = gpu_util * _gpu_mib()
+                            kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
+                            kv_cache_bytes = kv_cache_mib * 1024 * 1024
+                            available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
+                            context_blocks = clen // 16
+                            # Need at least context + 2 filler blocks
+                            if available_blocks < context_blocks + 2:
+                                print(f"[matrix] SKIP ctx={clen} gpu={gpu_util} — "
+                                      f"need {context_blocks+2} blocks, have {available_blocks}")
+                                skipped += 1
+                                continue
+    
+                            # APC and native modes: pure GPU, no external KV — higher OOM risk
+                            if mode in ("apc", "native") and available_blocks < context_blocks * 2:
+                                print(f"[matrix] SKIP {mode} ctx={clen} gpu={gpu_util} — "
+                                      f"pure GPU needs 2x context blocks")
+                                skipped += 1
+                                complete_key = _key(model, wl, clen, gpu_util, olen, mode)
+                                # Mark as "skipped" in results
+                                all_results.append({
+                                    "config": {"model": model, "workload": wl,
+                                               "context_len": clen, "gpu_util": gpu_util,
+                                               "output_len": olen, "connector_mode": mode,
+                                               "num_fillers": 0},
+                                    "phase": {"num_requests": 0, "num_success": 0, "num_errors": 0},
+                                    "validation": {"match": None, "exact_match": None,
+                                                   "prefix_match_pct": 0},
+                                    "metrics": {"cache_hit_rate": 0, "cache_hit_rate_warm": 0,
+                                                "avg_ttft_cold_ms": 0, "avg_ttft_warm_ms": 0,
+                                                "ttft_ratio": 1.0, "context_extension_factor": 0,
+                                                "throughput_tok_s": 0, "throughput_ratio": 1.0},
+                                    "saver": {"pt_files_added": 0, "payload_mb_added": 0},
+                                    "skipped": "apc_oom_guard",
+                                })
+                                _save()
+                                continue
+    
+                            row_args = argparse.Namespace(
+                                model=model, context_len=clen,
+                                gpu_memory_utilization=gpu_util, output_len=olen,
+                                connector_mode=mode,
+                                workload=wl,
+                                port=18910 + ((total * 3) % 40),
+                                max_model_len=clen + 512,
+                                max_num_seqs=args.max_num_seqs,
+                                lmcache_cpu_gb=args.lmcache_cpu_gb,
+                                wsl=args.wsl,
+                                enable_prefix_caching=(mode == "apc"),
+                                seed=args.seed,
+                            )
+                            row_args.max_model_len = min(row_args.max_model_len, clen + 512)
+    
+                            print(f"\n{'='*60}")
+                            et = total - skipped
+                            import sys as _sys
+                            _sys.stderr.flush()
+                            print(f"\n{'='*60}")
+                            print(f"[matrix {et}] {wl} ctx={clen} gpu={gpu_util} "
+                                  f"out={olen} mode={mode}", flush=True)
+    
+                            try:
+                                proc = _start_server(row_args)
+                            except RuntimeError as e:
+                                print(f"[matrix] SERVER FAILED: {e}")
+                                errors += 1
+                                all_results.append({
+                                    "config": {"model": model, "workload": wl,
+                                               "context_len": clen, "gpu_util": gpu_util,
+                                               "output_len": olen, "connector_mode": mode,
+                                               "num_fillers": 0},
+                                    "phase": {"num_requests": 0, "num_success": 0, "num_errors": 1},
+                                    "error": str(e)[:200], "skipped": "server_start_failed",
+                                })
                             _save()
                             # Aggressive GPU cleanup after failure
                             for pid in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
