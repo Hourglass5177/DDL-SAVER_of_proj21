@@ -27,12 +27,13 @@ logger = logging.getLogger(__name__)
 class AsyncSaver:
     """Fire-and-forget KV block persistence with a background thread pool."""
 
-    def __init__(self, max_workers: int = 2):
+    def __init__(self, max_workers: int = 2, max_pending: int = 64):
         self._executor = ThreadPoolExecutor(
             max_workers=max_workers,
             thread_name_prefix="saver-async",
         )
         self._futures: list[Future] = []
+        self._max_pending = max_pending
 
     def submit_batch(
         self,
@@ -43,8 +44,6 @@ class AsyncSaver:
                 str,               # layer_name
                 "FilePayloadStore", # payload_store
                 "TieredStorageManager", # storage
-                "GhostTracker",    # ghost
-                int,               # ftrl_group
                 int,               # token_start
                 "Callable[[str, str, int], None] | None",  # on_success
             ]
@@ -52,10 +51,17 @@ class AsyncSaver:
     ) -> None:
         """Enqueue multiple (block, layer) pairs at once."""
         for entry in entries:
-            block_tensor, skb, ln, ps, st, g, fg, ts, cb = entry
+            if len(self._futures) >= self._max_pending:
+                self._drain_completed()
+                if len(self._futures) >= self._max_pending:
+                    logger.warning(
+                        "AsyncSaver: pool full during batch — blocking"
+                    )
+                    self.wait_all()
+            block_tensor, skb, ln, ps, st, ts, cb = entry
             fut = self._executor.submit(
                 _persist_one_block,
-                block_tensor, skb, ln, ps, st, g, fg, ts, cb,
+                block_tensor, skb, ln, ps, st, ts, cb,
             )
             self._futures.append(fut)
 
@@ -66,12 +72,18 @@ class AsyncSaver:
         layer_name: str,
         payload_store: "FilePayloadStore",
         storage: "TieredStorageManager",
-        ghost: "GhostTracker",
-        ftrl_group: int,
         token_start: int,
         on_success: Callable[[str, str, int], None] | None = None,
     ) -> None:
         """Enqueue one (block, layer) pair for background persistence."""
+        if len(self._futures) >= self._max_pending:
+            drained = self._drain_completed()
+            if len(self._futures) >= self._max_pending:
+                logger.warning(
+                    "AsyncSaver: pool full (%d pending) after draining %d — blocking",
+                    len(self._futures), drained,
+                )
+                self.wait_all()
         fut = self._executor.submit(
             _persist_one_block,
             block_tensor,
@@ -79,8 +91,6 @@ class AsyncSaver:
             layer_name,
             payload_store,
             storage,
-            ghost,
-            ftrl_group,
             token_start,
             on_success,
         )
@@ -104,6 +114,28 @@ class AsyncSaver:
     def pending_count(self) -> int:
         return sum(1 for f in self._futures if not f.done())
 
+    def _drain_completed(self) -> int:
+        """Remove and count completed futures without blocking."""
+        count = 0
+        remaining: list[Future] = []
+        for f in self._futures:
+            if f.done():
+                try:
+                    if f.result():
+                        count += 1
+                except Exception:
+                    logger.debug("Async persist future failed", exc_info=True)
+            else:
+                remaining.append(f)
+        self._futures = remaining
+        return count
+
+    def is_full(self) -> bool:
+        return len(self._futures) >= self._max_pending
+
+    def available_slots(self) -> int:
+        return max(0, self._max_pending - len(self._futures))
+
     def shutdown(self, *, wait: bool = True) -> None:
         self._executor.shutdown(wait=wait)
         self._futures.clear()
@@ -115,8 +147,6 @@ def _persist_one_block(
     layer_name: str,
     payload_store: "FilePayloadStore",
     storage: "TieredStorageManager",
-    ghost: "GhostTracker",
-    ftrl_group: int,
     token_start: int,
     on_success: Callable[[str, str, int], None] | None,
 ) -> bool:
@@ -130,18 +160,12 @@ def _persist_one_block(
 
         from src.saver.storage.base import Tier
 
-        # Tier storage write (for ghost-tracking; non-critical)
+        # Tier storage write (non-critical)
         if storage.register_block(storage_key, len(payload), preferred_tier=Tier.CPU):
             storage.write_payload(storage_key, payload)
 
         # File payload store (critical — this is the load-path data)
         ok = payload_store.save_block_layer(storage_key_base, layer_name, block_tensor)
-        if ok:
-            ghost.record_eviction(
-                storage_key_base,
-                layer=ftrl_group,
-                token_start=token_start,
-            )
         return ok
     except Exception:
         logger.debug("Async persist failed: %s|%s", storage_key_base, layer_name, exc_info=True)

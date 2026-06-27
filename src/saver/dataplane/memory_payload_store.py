@@ -37,6 +37,7 @@ class CpuTensorPayloadStore:
     _version: int = 0
     _stored_token_ids: list[int] | None = None
     _allocator: object | None = None
+    _pinned: set[str] = set()
 
     def __init__(
         self,
@@ -308,6 +309,18 @@ class CpuTensorPayloadStore:
             }
 
     @classmethod
+    def pin(cls, storage_key: str) -> None:
+        """Prevent LRU eviction of the given key."""
+        with cls._lock:
+            cls._pinned.add(storage_key)
+
+    @classmethod
+    def unpin(cls, storage_key: str) -> None:
+        """Allow LRU eviction of the given key again."""
+        with cls._lock:
+            cls._pinned.discard(storage_key)
+
+    @classmethod
     def clear_global_state(cls) -> None:
         with cls._lock:
             cls._layers = []
@@ -318,6 +331,7 @@ class CpuTensorPayloadStore:
             cls._used_bytes = 0
             cls._stored_token_ids = None
             cls._allocator = None
+            cls._pinned.clear()
             cls._bump_version()
 
     def _refresh_cache_if_stale(self) -> None:
@@ -342,6 +356,13 @@ class CpuTensorPayloadStore:
                 break
             if victim == protected_key:
                 cls._lru.move_to_end(victim)
+                continue
+            # Skip pinned blocks — they are protected from LRU eviction
+            # while an in-flight request holds a catalog pin on them.
+            if victim in cls._pinned:
+                cls._lru.move_to_end(victim)
+                if len(cls._lru) <= len(cls._pinned):
+                    break  # all remaining LRU entries are pinned
                 continue
             cls._drop_block(victim)
 

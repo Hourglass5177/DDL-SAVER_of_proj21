@@ -6,6 +6,7 @@ Observes GPU block lifecycle, manages CPU/SSD storage, content-hash prefix track
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import threading
 from typing import Any, Optional
@@ -113,11 +114,11 @@ class SAVERConnector(KVConnectorBase_V1):
         self._stored_payload_count = 0
         self._load_plan_count = 0
         self._loaded_payload_count = 0
-        self._last_hit_cache: dict[str, tuple[int, bool]] = {}
+        self._last_hit_cache: OrderedDict[str, tuple[int, bool]] = OrderedDict()
         self._async_saver = AsyncSaver(max_workers=2)
         self._last_stored_token_ids: list[int] | None = None
         self._runtime = SAVERRuntime(block_size=self._geometry.block_size)
-        self._async_success_lock = threading.Lock()
+        self._eviction_lock = threading.Lock()
         self._enable_packed_payload = bool(extra.get("enable_packed_payload", False))
 
     # ── Scheduler-side ────────────────────────────────────────────
@@ -141,9 +142,10 @@ class SAVERConnector(KVConnectorBase_V1):
         cache_key = f"{rid}|{num_computed_tokens}"
         cached = self._last_hit_cache.get(cache_key)
         if cached is not None:
+            self._last_hit_cache.move_to_end(cache_key)
             return cached
-        if len(self._last_hit_cache) > 64:
-            self._last_hit_cache.clear()
+        if len(self._last_hit_cache) >= 64:
+            self._last_hit_cache.popitem(last=False)
 
         keys = self._remember_request_keys(request)
 
@@ -209,7 +211,8 @@ class SAVERConnector(KVConnectorBase_V1):
             # Ghost-hit check: was this block previously evicted (saved)?
             is_ghost, _ = self._eviction.ghosts.check_ghost(sk)
             if is_ghost:
-                self._eviction._eviction_counter += 1
+                with self._eviction_lock:
+                    self._eviction._eviction_counter += 1
             available_blocks += 1
         return available_blocks
 
@@ -291,6 +294,11 @@ class SAVERConnector(KVConnectorBase_V1):
                     sk = key.storage_key()
                     self._runtime.catalog.unpin(sk)
                     self._coordinator.block_meta.pop(sk, None)
+                    self._coordinator.block_meta.pop(sk, None)
+                    # V2: release data-plane pin (no-op for FilePayloadStore)
+                    _unpin_ps = getattr(self._payload_store, 'unpin', None)
+                    if callable(_unpin_ps):
+                        _unpin_ps(sk)
         self._step_count += 1
 
         # Dump SAVERMetrics to file for cross-process access by benchmark
@@ -397,13 +405,14 @@ class SAVERConnector(KVConnectorBase_V1):
         pressure to reach 90 % — it fires every ``request_finished`` and
         also after a positive KV hit is observed.
         """
-        engine = self._eviction
-        if engine._eviction_counter < engine.update_interval:
-            return
-        gc = engine.ghosts.get_ghost_counts()
-        for g in range(engine.ftrl.num_groups):
-            engine.ftrl.update(g, gc)
-        engine._eviction_counter = 0
+        with self._eviction_lock:
+            engine = self._eviction
+            if engine._eviction_counter < engine.update_interval:
+                return
+            gc = engine.ghosts.get_ghost_counts()
+            for g in range(engine.ftrl.num_groups):
+                engine.ftrl.update(g, gc)
+            engine._eviction_counter = 0
 
     def build_connector_meta(self, scheduler_output: Any
                              ) -> KVConnectorMetadata:
@@ -447,13 +456,21 @@ class SAVERConnector(KVConnectorBase_V1):
 
     def start_load_kv(self, forward_context: Any, **kwargs) -> None:
         loaded = 0
+        load_request_count = 0
         if self.has_connector_metadata():
             metadata = self._get_connector_metadata()
             if isinstance(metadata, SAVERConnectorMetadata):
                 for request in metadata.requests:
                     if request.is_store:
                         continue
+                    load_request_count += 1
                     loaded += self._load_request_blocks(request)
+                if load_request_count > 0 and loaded == 0:
+                    logger.warning(
+                        "SAVER: %d load request(s) returned zero blocks — "
+                        "scheduler will fall back to recompute",
+                        load_request_count,
+                    )
 
         rid = kwargs.get("request_id") or self._request_id(forward_context)
         if rid is None:
@@ -555,8 +572,6 @@ class SAVERConnector(KVConnectorBase_V1):
                 layer_name,
                 self._payload_store,
                 self._storage,
-                self._eviction.ghosts,
-                self._eviction.ftrl.get_group(block_id * self._geometry.block_size),
                 block_id * self._geometry.block_size,
                 self._record_async_persist_success,
             )
@@ -567,7 +582,7 @@ class SAVERConnector(KVConnectorBase_V1):
         layer_name: str,
         token_start: int,
     ) -> None:
-        with self._async_success_lock:
+        with self._eviction_lock:
             self._eviction._eviction_counter += 1
             block_id = token_start // max(1, self._geometry.block_size)
             self._runtime.record_layer_saved(
@@ -593,6 +608,16 @@ class SAVERConnector(KVConnectorBase_V1):
             # V2 SSD activation: when CPU pressure warrants, enqueue
             # a CPU→SSD demotion through the movement scheduler.
             self._maybe_demote_to_ssd(storage_key_base)
+        block_id = token_start // max(1, self._geometry.block_size)
+        self._runtime.record_layer_saved(
+            storage_key_base,
+            layer_name,
+            block_id=block_id,
+            tier=Tier.CPU,
+        )
+        # V2 SSD activation: when CPU pressure warrants, enqueue
+        # a CPU→SSD demotion through the movement scheduler.
+        self._maybe_demote_to_ssd(storage_key_base)
 
     def _metadata_store_entries(self, layer_name: str) -> list[tuple[int, str]]:
         if not self.has_connector_metadata():
@@ -633,6 +658,10 @@ class SAVERConnector(KVConnectorBase_V1):
                 if block_id >= kv_cache.shape[0]:
                     continue
                 try:
+                    if tensor.dtype != kv_cache.dtype:
+                        tensor = tensor.to(dtype=kv_cache.dtype)
+                    if tensor.device != kv_cache.device:
+                        tensor = tensor.to(device=kv_cache.device)
                     kv_cache[block_id].copy_(tensor)
                     loaded += 1
                 except RuntimeError:
