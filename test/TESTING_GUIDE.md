@@ -1,0 +1,373 @@
+# DDL-SAVER 测试指南
+
+> 本文档给接手人员使用，确保在任何环境下都能正确、高效地完成benchmark测试。
+
+## 一、项目概述
+
+DDL-SAVER是一个面向AI推理负载的异构KV Cache存储管理系统。在GPU显存、CPU内存、SSD外存之间管理KV Cache，通过Ghost+FTRL在线学习驱逐策略优化缓存复用。
+
+核心代码路径：
+- `src/saver/` — 三级存储系统（coordinator、catalog、eviction engine、GPU copy adapters）
+- `src/integration/vllm/` — vLLM Connector适配层
+- `src/runtime/saver_bench.py` — benchmark入口
+- `tests/test_saver/` — 85个测试用例
+
+## 二、比赛评分指标（必须全部采集）
+
+每次benchmark必须采集以下5个维度的指标：
+
+| 维度（权重） | 指标 | 说明 |
+|-------------|------|------|
+| **性能(30%)** | 冷TTFT(ms)、温TTFT(ms)、吞吐(tok/s)、缓存命中率、上下文扩展倍数 | 使用绝对指标，禁止TTFT比值 |
+| **系统开销(20%)** | CPU RSS峰值(MB)、GPU显存增量(MB)、SSD读写量、服务器启动时间 | — |
+| **通用性(20%)** | 按context长度分层、按GPU利用率分层、多模式对比 | 不能只看总体平均 |
+| **创新性(15%)** | Ghost命中数、FTRL更新次数、驱逐次数、准入拒绝数 | SAVER特有指标 |
+| **工程质量(15%)** | exact_match率、错误数 | 输出正确性 |
+
+**禁止使用TTFT比(warm/cold)**——不同系统的冷TTFT baseline不同，比值会制造统计幻觉。
+
+## 三、测试命令
+
+### 3.1 环境准备
+
+```bash
+conda activate proj21-vllm
+cd /path/to/proj21
+export PYTHONPATH=.:$PYTHONPATH
+
+# 验证环境
+python -m pytest tests/test_saver -q    # 必须85 passed
+/usr/lib/wsl/lib/nvidia-smi             # WSL2下检查GPU
+# 或
+nvidia-smi                              # 原生Linux下检查GPU
+
+# 强制清理GPU残留（如果之前跑过测试）
+fuser -k /dev/nvidia*
+```
+
+### 3.2 命令入口
+
+```bash
+python src/runtime/saver_bench.py [options]
+```
+
+### 3.3 全部CLI参数
+
+#### 核心参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `--model` | str | `Qwen/Qwen3-1.7B` | 模型ID |
+| `--context-len` | int | — | 上下文长度（tokens） |
+| `--gpu-memory-utilization` / `--gpu` | float | — | GPU显存利用率 |
+| `--output-len` | int | — | 输出长度（tokens） |
+| `--connector-mode` | str | — | 连接器模式：`saver`/`saver-v2`/`lmcache-cpu`/`apc`/`native` |
+| `--max-num-seqs` | int | — | 最大并发序列数 |
+| `--max-model-len` | int | — | 最大模型上下文长度 |
+| `--lmcache-cpu-gb` | float | — | CPU缓存池大小(GB)，默认32MB |
+| `--port` | int | 18910 | vLLM服务端口 |
+| `--seed` | int | — | 随机种子 |
+
+#### 运行模式
+
+| 参数 | 说明 |
+|------|------|
+| `--smoke` | 快速smoke测试（ctx=1024, gpu=0.65, out=16） |
+| `--matrix` | 运行完整benchmark矩阵 |
+| `--quick` | 快速矩阵（仅out=16，约减半时间） |
+| `--tag <name>` | 本次运行标签（用于结果区分） |
+| `--output-dir <path>` | 结果输出目录（默认`tmp/saver_bench/`） |
+
+#### Workload参数
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `--workload` | `multi_round` | workload类型（见3.4节） |
+| `--cpu-pressure` | — | 启用CPU溢出压力（tier_stress用） |
+
+#### 压缩参数
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| `--compression` | — | 启用KV cache压缩 |
+| `--compression-config` | `kivi` | 压缩预设：`per_tensor`/`kivi`/`aggressive`/`fast` |
+
+#### 环境参数
+
+| 参数 | 说明 |
+|------|------|
+| `--wsl` | WSL2环境适配（自动检测） |
+| `--enable-prefix-caching` | 启用vLLM APC（apc/native模式用） |
+
+### 3.4 Workload类型
+
+| workload | 描述 | 阶段 | 适用场景 |
+|----------|------|------|---------|
+| `prefix_reuse` | 基础前缀复用 | warmup→pressure→recovery | 快速正确性验证，所有模式兼容 |
+| `tier_stress` | 三级全链路压力 | warmup→gpu_fill→cpu_fill→ssd_fill→recovery | GPU→CPU→SSD全链路验证 |
+| `prefix_bomb` | 极端前缀复用 | warmup→burst→recovery | 32 prompts，90%共享前缀 |
+| `anchor_loop` | 锚点重访 | full_doc→filler→recover_A→recover_B→recover_C | 长文档选择性恢复 |
+| `multi_round` | **多轮学习**（默认） | warmup→[gpu_fill→cpu_fill→ssd_fill→recovery]×5轮 | Ghost+FTRL累积反馈，生产推荐 |
+
+### 3.5 压缩预设
+
+| 预设 | 方法 | 精度 | 压缩比 | 说明 |
+|------|------|------|--------|------|
+| `kivi`（默认） | KIVI非对称 | 8-bit | ~2× | K=per_channel, V=per_token, 最佳质量 |
+| `per_tensor` | per_tensor | 8-bit | ~2× | 简单安全基线 |
+| `aggressive` | KIVI+残差 | 4-bit | ~4× | group_size=8, 保留8通道FP16 |
+| `fast` | per_tensor | 4-bit | ~4× | 极速，质量可接受 |
+
+### 3.6 连接器模式
+
+| 模式 | 说明 |
+|------|------|
+| `saver-v2` | SAVER v2（默认，我们的系统） |
+| `saver` | SAVER v1（文件payload store基线） |
+| `lmcache-cpu` | LMCache CPU offload（直接竞品基线） |
+| `apc` | vLLM内置前缀缓存（GPU内基线） |
+| `native` | 纯vLLM无任何KV复用（零基线） |
+
+## 四、推荐测试流程
+
+### 4.1 第一步：环境验证
+
+```bash
+# 1. 测试通过
+python -m pytest -q                          # 必须85 passed
+
+# 2. 快速smoke（1个配置，约3分钟）
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
+
+# 预期结果: exact_match=true, num_success>=2, pt_files_added=0
+```
+
+### 4.2 第二步：单配压力验证
+
+```bash
+# 验证三级全链路和驱逐
+python src/runtime/saver_bench.py \
+    --model Qwen/Qwen3-1.7B \
+    --context-len 2048 \
+    --gpu-memory-utilization 0.55 \
+    --output-len 16 \
+    --connector-mode saver-v2 \
+    --workload tier_stress \
+    --wsl
+
+# 预期: eviction>0, demote>0, ghost_hits>0, exact_match=true
+```
+
+### 4.3 第三步：多轮学习验证
+
+```bash
+python src/runtime/saver_bench.py \
+    --model Qwen/Qwen3-1.7B \
+    --context-len 2048 \
+    --gpu-memory-utilization 0.55 \
+    --output-len 16 \
+    --connector-mode saver-v2 \
+    --workload multi_round \
+    --compression \
+    --wsl
+
+# 预期: ghost_hits>0, ftrl_updates>0, exact_match=true
+```
+
+### 4.4 第四步：快速矩阵
+
+```bash
+python src/runtime/saver_bench.py --matrix --quick \
+    --tag baseline-v1 --output-dir tmp/saver_bench/baseline --wsl
+
+# 预期: 约9个配置, 0 server_start_failed, exact_match全部true
+```
+
+### 4.5 第五步：完整矩阵
+
+```bash
+python src/runtime/saver_bench.py --matrix \
+    --tag full-v1 --output-dir tmp/saver_bench/full --wsl
+```
+
+### 4.6 第六步：压缩对比
+
+```bash
+# 无压缩基线
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl \
+    --tag no-compress
+
+# KIVI压缩
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl \
+    --compression --tag with-kivi
+
+# 激进4-bit
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl \
+    --compression --compression-config aggressive --tag with-aggressive
+```
+
+## 五、测试原则
+
+### 5.1 核心原则
+
+1. **大负载**：workload必须有足够多的请求才能触发驱逐。multi_round 5轮×25 filler=125+请求
+2. **低资源**：32MB CPU pool（不是2GB）强制频繁溢出驱逐
+3. **绝对指标**：用冷TTFT(ms)、温TTFT(ms)、吞吐(tok/s)，禁止TTFT比值
+4. **分层报告**：按context长度分层展示，不能只看总体geomean
+5. **全部维度**：每次测试报告全部5个比赛维度
+6. **公平对比**：SAVER和LMCache在相同GPU/CPU预算下对比
+
+### 5.2 Workload设计原则
+
+1. **可控压力**：filler计数基于实际GPU/CPU容量计算，确保每级溢出
+2. **确定性**：使用固定seed保证可复现
+3. **对抗性**：prefix_bomb和anchor_loop设计专门的对抗模式
+4. **多轮累积**：multi_round重复fill+recover以累积ghost反馈
+
+### 5.3 Benchamark配置原则
+
+1. GPU利用率应该覆盖低/中/高（0.55/0.65/0.75）
+2. 上下文长度应该覆盖小/中/大（2048/4096/8192）
+3. 输出长度应该短（16，放大预填充差异）和长（128，模拟真实解码）
+4. 必须包含外部基线（lmcache-cpu, apc, native）
+5. 单个配置间必须彻底清理GPU
+
+## 六、WSL2 vs 原生Linux 差异
+
+| 项目 | WSL2 | 原生Linux |
+|------|------|----------|
+| GPU驱动 | WDDM（半虚拟化） | 原生CUDA驱动 |
+| multi_layer_kv_transfer | **不可用**（CUDA hang），自动关闭 | **自动启用**，性能更好 |
+| GPU清理 | 需要多轮fuser+pgrep杀进程 | 通常一次SIGTERM足够 |
+| 模型加载 | 较慢 | 较快 |
+| nvidia-smi | `/usr/lib/wsl/lib/nvidia-smi` | `nvidia-smi` |
+| `--wsl` flag | 需要 | 不需要（自动检测） |
+| 环境变量 | 需要`VLLM_HOST_IP=127.0.0.1`等 | 不需要特殊env vars |
+| `VLLM_ENABLE_V1_MULTIPROCESSING=0` | 需要 | 需要（跨平台统一） |
+| 最大context | 受8GB显存限制 | 16GB可跑更大context |
+| 压缩功能 | 可用 | 可用 |
+| Ghost+FTRL | 可用 | 可用（预期驱逐更多） |
+
+### 6.1 WSL2特有步骤
+
+```bash
+# WSL2下每次测试前必须
+fuser -k /dev/nvidia*              # 清理GPU残留
+sleep 2
+# 使用 --wsl flag
+python src/runtime/saver_bench.py ... --wsl
+```
+
+### 6.2 原生Linux特有步骤
+
+```bash
+# 原生Linux下不需要--wsl
+# multi_layer_kv_transfer自动启用（更快）
+python src/runtime/saver_bench.py ...         # 不加--wsl
+# GPU清理简单
+pkill -f vllm.entrypoints
+```
+
+## 七、常见错误与处理
+
+### 7.1 服务器启动失败
+
+**症状**: `Server exited rc=1 after 30s. Last output:`
+
+**原因**: 
+1. GPU显存残留（最常见）
+2. 端口冲突
+3. `VLLM_ENABLE_V1_MULTIPROCESSING=0`未设置
+
+**处理**:
+```bash
+fuser -k /dev/nvidia*
+sleep 3
+# 确认GPU干净
+/usr/lib/wsl/lib/nvidia-smi --query-compute-apps=pid --format=csv
+# 换端口重试
+python ... --port 18999
+```
+
+### 7.2 benchmark卡住不动
+
+**症状**: 服务器打印"HTTP ready"后无进展
+
+**原因**: 
+1. WSL2上`multi_layer_kv_transfer` CUDA hang（WDDM驱动限制）
+2. LMCache-CPU模式在multi_round/tier_stress下崩溃
+
+**处理**:
+- multi_layer_kv_transfer在WSL2上自动禁用。如果手动开启→关闭`enable_multi_layer_transfer=false`
+- LMCache-CPU崩→改用prefix_reuse workload
+- 杀进程: `fuser -k /dev/nvidia*`
+
+### 7.3 exact_match=false
+
+**原因**:
+1. 压缩参数过于激进（4-bit可能误差太大）
+2. 强制驱逐误删了warmup块（冷启动未训练时可能）
+
+**处理**:
+- 先确认无压缩情况下exact_match为true
+- 逐步增加压缩强度测试
+- 降低`--compression-config`从aggressive→kivi→per_tensor
+
+### 7.4 第二个配置总是server_start_failed
+
+**原因**: GPU清理不彻底，上轮vLLM子进程残留
+
+**处理**: 已修复。benchmark的`_cleanup_gpu()`会杀3轮+pgrep匹配。如果仍出现→手动`fuser -k /dev/nvidia*; sleep 3`
+
+### 7.5 ghost_hits/eviction始终为0
+
+**原因**: 
+1. workload不够大（请求太少）
+2. CPU pool太大（驱逐阈值达不到）
+
+**处理**:
+- 使用`multi_round` workload（更多轮次）
+- 确保CPU pool为32MB（`--lmcache-cpu-gb 0.032`）
+- 检查catalog是否有足够block: coordinator需要≥10 CPU block才触发压力驱逐
+
+### 7.6 85个测试失败
+
+**症状**: `python -m pytest -q`有失败
+
+**处理**:
+```bash
+# 查看具体失败
+python -m pytest -q --tb=short
+# 确认conda环境
+conda activate proj21-vllm
+python -m pip show vllm lmcache torch
+# 确认PYTHONPATH
+echo $PYTHONPATH
+```
+
+## 八、测试矩阵默认值
+
+当前矩阵配置（`src/runtime/saver_bench.py`）:
+
+```python
+_MATRIX_MODELS = ["Qwen/Qwen3-1.7B"]
+_MATRIX_CONTEXT_LENS = [2048, 4096, 8192]
+_MATRIX_GPU_UTILS = [0.55, 0.65, 0.75]
+_MATRIX_OUTPUT_LENS = [16, 128]
+_MATRIX_MODES = ["saver-v2", "lmcache-cpu", "apc", "native"]
+# quick模式: 仅out=16
+```
+
+总共: 1×3×3×2×4 = 72配置，quick模式36配置。
+OOM守卫: ctx=8192 + gpu<0.65时跳过apc/native；KV cache不足200MiB时跳过。
+
+## 九、结果分析
+
+```bash
+# 分析矩阵结果
+python src/runtime/saver_analyse.py tmp/saver_bench/phase-a/matrix_results.json
+
+# 生成Markdown报告
+python src/runtime/saver_analyse.py tmp/saver_bench/phase-a/matrix_results.json \
+    --markdown docs/results/report.md
+```
