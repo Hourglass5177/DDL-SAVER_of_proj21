@@ -44,9 +44,13 @@ class SAVERConnectorV2(SAVERConnector):
             allocator=allocator,
         )
         self._gpu_copy: GpuCopyAdapter = BatchedCppCopyAdapter()
+        # Multi-layer transfer: enabled by default on native Linux,
+        # disabled on WSL2 (WDDM driver causes CUDA deadlock).
+        _on_wsl = _detect_wsl()
         self._enable_multi_layer_transfer = bool(
-            extra.get("enable_multi_layer_transfer", False)
+            extra.get("enable_multi_layer_transfer", not _on_wsl)
         )
+        self._on_wsl = _on_wsl
 
     def _load_from_ssd(
         self,
@@ -86,8 +90,11 @@ class SAVERConnectorV2(SAVERConnector):
         loaded = 0
         if self._enable_multi_layer_transfer:
             t0 = _time.time()
-            loaded = self._load_packed_blocks(request, packed_loaded)
-            _record_load_latency("packed", loaded, _time.time() - t0)
+            loaded = self._load_packed_blocks_mlt(request, packed_loaded)
+            _record_load_latency("packed_mlt", loaded, _time.time() - t0)
+        if loaded == 0:
+            # Fallback: unpack-to-per-layer + BatchedCppCopyAdapter
+            loaded = self._load_packed_blocks_unpack(request, packed_loaded)
 
         pending: list[tuple[torch.Tensor, int, torch.Tensor]] = []
         for block_id, storage_key in zip(request.block_ids, request.storage_keys):
@@ -129,7 +136,86 @@ class SAVERConnectorV2(SAVERConnector):
             )
         return loaded
 
-    def _load_packed_blocks(
+    def _load_packed_blocks_mlt(
+        self,
+        request: SAVERRequestMeta,
+        loaded_storage_keys: set[str],
+    ) -> int:
+        """Load packed blocks via LMCache multi_layer_kv_transfer CUDA kernel.
+
+        Groups same-shape blocks and concatenates them along the token
+        dimension so a single kernel launch handles the whole group
+        (Li Jinxuan's batch-transfer optimisation).
+
+        Requires ``enable_multi_layer_transfer=true`` (default on native
+        Linux, disabled on WSL2).
+        """
+        try:
+            from src.saver.dataplane.lmcache_derived.gpu_connector import load_contiguous_to_gpu
+        except Exception:
+            return 0
+        if not hasattr(self._payload_store, "load_packed_block"):
+            return 0
+
+        block_to_sk = dict(zip(request.block_ids, request.storage_keys))
+        total = 0
+
+        # Group by compatible shape for batch transfer
+        shape_groups: dict[tuple, list[tuple[torch.Tensor, int, str]]] = {}
+        for block_id, sk in block_to_sk.items():
+            if block_id < 0:
+                continue
+            packed = self._payload_store.load_packed_block(sk)
+            if packed is None:
+                continue
+            shape_key = tuple(packed.shape)
+            shape_groups.setdefault(shape_key, []).append((packed, block_id, sk))
+
+        if not shape_groups:
+            return 0
+
+        for _shape, group in shape_groups.items():
+            if len(group) == 1:
+                packed, bid, sk = group[0]
+                n = load_contiguous_to_gpu(
+                    packed, self._kv_caches, [bid],
+                    self._geometry.block_size,
+                )
+                if n > 0:
+                    loaded_storage_keys.add(sk)
+                    total += len(self._kv_caches)
+            else:
+                # Batch: torch.cat along token dim (dim=2 in KV_2LTD),
+                # single kernel launch for all blocks
+                buffers = [buf for buf, _, _ in group]
+                bids = [bid for _, bid, _ in group]
+                sks = [sk for _, _, sk in group]
+                try:
+                    cat_buffer = torch.cat(buffers, dim=2)
+                    n = load_contiguous_to_gpu(
+                        cat_buffer, self._kv_caches, bids,
+                        self._geometry.block_size,
+                    )
+                    if n > 0:
+                        for sk in sks:
+                            loaded_storage_keys.add(sk)
+                        total += len(self._kv_caches) * len(bids)
+                except Exception:
+                    # Fallback: per-block on concatenation failure
+                    for buf, bid, sk in group:
+                        n = load_contiguous_to_gpu(
+                            buf, self._kv_caches, [bid],
+                            self._geometry.block_size,
+                        )
+                        if n > 0:
+                            loaded_storage_keys.add(sk)
+                            total += len(self._kv_caches)
+
+        if total > 0 and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        return total
+
+    def _load_packed_blocks_unpack(
         self,
         request: SAVERRequestMeta,
         loaded_storage_keys: set[str],
@@ -299,6 +385,15 @@ def _record_load_latency(kind: str, num_layers: int, elapsed_s: float) -> None:
             SAVERMetrics.record_load("", "", num_layers * 1024, lat_us, hit=False)
     except Exception:
         pass
+
+
+def _detect_wsl() -> bool:
+    """Return True if running under WSL2."""
+    try:
+        import platform
+        return "microsoft" in platform.uname().release.lower()
+    except Exception:
+        return False
 
 
 def _create_pin_memory_allocator(cpu_capacity_bytes: int) -> object | None:

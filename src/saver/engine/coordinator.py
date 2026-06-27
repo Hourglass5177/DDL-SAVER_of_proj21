@@ -38,7 +38,7 @@ class SAVERCoordinator:
 
         # Forced periodic eviction — keeps Ghost+FTRL feedback alive
         self._force_eviction_interval: int = 2
-        self._force_eviction_ratio: float = 0.25
+        self._force_eviction_ratio: float = 0.50
 
         # State
         self._current_step: int = 0
@@ -97,63 +97,67 @@ class SAVERCoordinator:
         if catalog is None:
             return 0
 
-        # Collect evictable candidates from the catalog
+        # Collect evictable candidates from the catalog.
+        # Group by _base key_ (strip |layer.N suffix) so eviction
+        # decisions are per-block, not per-layer.  This means each
+        # evicted block produces 1 ghost-hit opportunity, not 28.
         blocks_in_tier = catalog.list_blocks_by_tier(tier)
-        if len(blocks_in_tier) < 1:
-            return 0  # too few to meaningfully evict
-
-        # Freshness protection: skip blocks created in the last N steps.
-        # Without this, forced eviction can delete the warmup prefix
-        # needed for recovery verification, causing exact_match=false.
-        _PROTECTION_STEPS = 1
-        candidates = []
-        for block_key, record in blocks_in_tier:
-            meta = self.block_meta.get(block_key, {})
-            meta.setdefault('token_start', record.token_start or 0)
-            meta.setdefault('token_count', record.token_count or 16)
-            meta.setdefault('ref_count', 0)
-            meta.setdefault('access_count', 0)
-            created_at = meta.get('created_at_step', 0)
-            if self._current_step - created_at < _PROTECTION_STEPS:
-                continue  # too fresh to evict
-            candidates.append((block_key, meta))
-
-        if not candidates:
+        if not blocks_in_tier:
             return 0
 
-        n_evict = max(1, int(len(candidates) * self._force_eviction_ratio))
-        # Use the eviction engine's scoring for ALL eviction decisions,
-        # including forced.  The FTRL learner now has ghost feedback and
-        # can distinguish important blocks from disposable ones.
+        _PROTECTION_STEPS = 1
+        # Group by base key
+        by_base: dict[str, list] = {}
+        for block_key, record in blocks_in_tier:
+            base = block_key.rsplit("|", 1)[0] if "|" in block_key else block_key
+            meta = self.block_meta.get(block_key, {})
+            meta.setdefault('token_start', record.token_start or 0)
+            created_at = meta.get('created_at_step', 0)
+            if self._current_step - created_at < _PROTECTION_STEPS:
+                continue
+            by_base.setdefault(base, []).append((block_key, meta))
+
+        if not by_base:
+            return 0
+
+        # Score each base key (use first layer's metadata)
+        base_candidates = []
+        for base, layer_entries in by_base.items():
+            _, meta = layer_entries[0]
+            meta.setdefault('token_count', 16)
+            meta.setdefault('ref_count', 0)
+            meta.setdefault('access_count', 0)
+            base_candidates.append((base, meta))
+
+        n_evict = max(1, int(len(base_candidates) * self._force_eviction_ratio))
         victims = self.eviction.select_victims(
-            candidates, n_evict, tier,
+            base_candidates, n_evict, tier,
             finished_ids=set(),
         )
 
-        # Execute eviction: try SSD demotion first, then drop
+        # Execute: demote/evict ALL layers of each victim base key
         evicted = 0
-        for block_key in victims:
-            # Try SSD demotion before eviction
-            if _try_demote_to_ssd(block_key, catalog):
-                evicted += 1
-                # Record demotion for observability
-                try:
-                    from src.saver.telemetry.metrics_collector import SAVERMetrics
-                    SAVERMetrics.record_demote("CPU", 0)
-                except Exception:
-                    pass
-            elif catalog.force_evict(block_key):
-                evicted += 1
-                # Free payload store memory
-                if payload_store is not None:
-                    _drop_payload_block(payload_store, block_key)
+        for base_key in victims:
+            for block_key, _meta in by_base.get(base_key, []):
+                if _try_demote_to_ssd(block_key, catalog):
+                    evicted += 1
+                    try:
+                        from src.saver.telemetry.metrics_collector import SAVERMetrics
+                        SAVERMetrics.record_demote("CPU", 0)
+                    except Exception:
+                        pass
+                elif catalog.force_evict(block_key):
+                    evicted += 1
+                    if payload_store is not None:
+                        _drop_payload_block(payload_store, block_key)
 
-        # Record in metrics
-        if evicted > 0:
+        # Record in metrics (count per base key, not per layer)
+        n_bases = len(victims)
+        if n_bases > 0:
             try:
                 from src.saver.telemetry.metrics_collector import SAVERMetrics
-                for _ in range(evicted):
-                    SAVERMetrics.record_eviction(block_key, forced=forced)
+                for base in victims:
+                    SAVERMetrics.record_eviction(base, forced=forced)
             except Exception:
                 pass
 
