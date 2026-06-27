@@ -870,9 +870,9 @@ async def _run_matrix(args: argparse.Namespace) -> None:
 
                         print(f"\n{'='*60}")
                         et = total - skipped
+                        print(f"\n{'='*60}")
                         print(f"[matrix {et}] {wl} ctx={clen} gpu={gpu_util} "
-                              f"out={olen} mode={mode}")
-                        print(f"{'='*60}")
+                              f"out={olen} mode={mode}", flush=True)
 
                         try:
                             proc = _start_server(row_args)
