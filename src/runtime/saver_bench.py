@@ -718,6 +718,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         "system": {
             "cpu_rss_idle_mb": report.cpu_rss_idle_mb,
             "cpu_rss_peak_mb": report.cpu_rss_peak_mb,
+            "cpu_rss_delta_mb": max(0, report.cpu_rss_peak_mb - report.cpu_rss_idle_mb),
             "cpu_pct_mean": report.cpu_pct_mean,
             "gpu_mem_idle_mb": report.gpu_mem_idle_mb,
             "gpu_mem_peak_mb": report.gpu_mem_peak_mb,
