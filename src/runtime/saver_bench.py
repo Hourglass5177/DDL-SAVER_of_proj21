@@ -245,11 +245,14 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     )
     env = os.environ.copy()
     env["PYTHONPATH"] = str(_REPO_ROOT)
+    # SAVER relies on class-level state sharing between scheduler and worker.
+    # vLLM V1 normally runs them in separate processes, which breaks SAVER's
+    # catalog and payload store. Single-process mode is REQUIRED on all platforms.
+    env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     if args.wsl:
         env.setdefault("VLLM_HOST_IP", "127.0.0.1")
         env.setdefault("GLOO_SOCKET_IFNAME", "lo")
         env.setdefault("NCCL_SOCKET_IFNAME", "lo")
-        env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, env=env, cwd=str(_REPO_ROOT),
@@ -526,7 +529,6 @@ async def _run_workload_phases(
     warmup_output = ""
     recovery_output = ""
     all_results: list[dict] = []
-    warmup_prompt_tokens: int = 0  # track for cache hit calculation
 
     for phase_idx, phase in enumerate(workload.phases):
         if phase.min_delay_s > 0:
@@ -538,14 +540,11 @@ async def _run_workload_phases(
 
             if r.get("success"):
                 is_warm = (phase.validate_output)
-                # Track warmup prompt tokens for cache hit calculation.
+                # Use actual cached_tokens from vLLM response.
                 # vLLM 0.23.0 streaming API omits cached_tokens when 0
                 # (known bug — see docs/handoff/common-mistakes.md §1.1).
-                if phase.name == "warmup" and req_idx == 0:
-                    warmup_prompt_tokens = r["prompt_tokens"]
-                # For recovery: cache hit = warmup prefix length.
-                # For fillers: cache hit = 0 (unique prompts).
-                actual_cached = warmup_prompt_tokens if is_warm else 0
+                # The monkey-patch + --enable-prompt-tokens-details fixes this.
+                actual_cached = r.get("cached_tokens", 0)
                 metrics.record_request(
                     rid=rid,
                     prompt_tokens=r["prompt_tokens"],
@@ -652,7 +651,8 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     t_start = time.perf_counter()
 
     model_name = args.model.split("/")[-1].lower()
-    async with aiohttp.ClientSession() as session:
+    timeout = aiohttp.ClientTimeout(total=120, connect=10)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
         phase_result = await _run_workload_phases(
             session, f"http://127.0.0.1:{args.port}",
             workload, model_name, args.output_len, metrics,
