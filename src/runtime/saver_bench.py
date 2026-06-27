@@ -170,6 +170,7 @@ def _build_server_cmd(
             "--max-model-len", str(max_model_len),
             "--gpu-memory-utilization", str(gpu_util),
             "--enforce-eager",
+            "--enable-prompt-tokens-details",
             "--served-model-name", served,
         ]
     else:
