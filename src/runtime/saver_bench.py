@@ -163,6 +163,7 @@ def _build_server_cmd(
     lmcache_cpu_gb: float,
     wsl: bool,
     enable_prefix_caching: bool = False,
+    enable_compression: bool = False,
 ) -> list[str]:
     """Build vLLM server command with SAVER or baseline connector."""
     served = model.split("/")[-1].lower()
@@ -208,6 +209,8 @@ def _build_server_cmd(
                 "cpu_capacity_bytes": cpu_bytes,
                 "ssd_capacity_bytes": int(cpu_bytes * 2),
                 "enable_ssd": True,
+                **({"compression": {"method": "per_tensor", "bits": 8}}
+                   if enable_compression else {}),
             },
         }
     elif connector_mode == "lmcache-cpu":
@@ -249,6 +252,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         lmcache_cpu_gb=args.lmcache_cpu_gb,
         wsl=args.wsl,
         enable_prefix_caching=args.enable_prefix_caching,
+        enable_compression=getattr(args, 'compression', False),
     )
     env = os.environ.copy()
     env["PYTHONPATH"] = str(_REPO_ROOT)
@@ -998,6 +1002,8 @@ def _parse_args():
     p.add_argument("--wsl", action="store_true")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--matrix", action="store_true")
+    p.add_argument("--compression", action="store_true",
+                   help="Enable KV cache compression (per_tensor 8-bit)")
     p.add_argument("--quick", action="store_true")
     p.add_argument("--tag", type=str, default="")
     p.add_argument("--output-dir", type=str, default="")
