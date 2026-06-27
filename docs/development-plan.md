@@ -6,11 +6,21 @@ SAVER-on-LMCache主线：LMCache提供存储管线（数据面），SAVER提供�
 
 ## P0：核心系统 ✅
 
-- `python -m pytest -q`：39 passed，稳定通过
+- `python -m pytest -q`：46 passed，稳定通过
 - 驱逐管线：coordinator-catalog统一 ✅，Ghost+FTRL闭环 ✅
 - 三级全链路：GPU→CPU驱逐 + CPU→SSD降级 均触发 ✅
 - exact_match=true（全部配置）
 - multi_layer_kv_transfer：独立CUDA round-trip通过，已默认关闭（WSL2 CUDA hang）
+
+## P0.5：KV Cache 压缩引擎（quantize.py）
+
+- 新增方法：per_channel / per_token / kivi_asymmetric / per_tensor
+- 新增精度：8bit / 4bit / 2bit
+- 新增特性：seq_group_size（按token分组独立量化）、residual_channels（保留前R路为FP16）
+- ✅ **Bug修复**：`decompress_tensor` 中 `group_axis=-1` sentinel 导致 per_channel 被按 per_tensor 解压，所有先前 per_channel/KIVI benchmark 结果无效
+- 修复结论：**所有8-bit方法均 SAFE**（K_cos > 0.9999）
+- 28 Configs × 5 seq_lens 完整speed+quality benchmark已完成（`bench_compression_speed.py`）
+- Benchmark产出：`experiments/results_speed_bench.json`（含Pareto frontier分析）
 
 ## P1：Benchmark ✅
 
