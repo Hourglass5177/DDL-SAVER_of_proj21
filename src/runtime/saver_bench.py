@@ -569,7 +569,7 @@ async def _run_workload_phases(
 async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     """Run a single benchmark configuration."""
     # Build workload — select by type
-    wl_type = getattr(args, 'workload', 'multi_round')
+    wl_type = getattr(args, "workload", "prefix_reuse")
     if wl_type == 'tier_stress':
         workload = _build_tier_stress_workload(
             model_id=args.model,
@@ -718,7 +718,7 @@ _MATRIX_MODELS = ["Qwen/Qwen3-1.7B"]
 _MATRIX_CONTEXT_LENS = [2048, 4096, 8192]
 _MATRIX_GPU_UTILS = [0.55, 0.65, 0.75]
 _MATRIX_OUTPUT_LENS = [16, 128]
-_MATRIX_MODES = ["saver-v2"]
+_MATRIX_MODES = ["saver-v2", "lmcache-cpu", "apc", "native"]
 # native = pure vLLM, no external KV, no APC — true zero baseline
 
 
