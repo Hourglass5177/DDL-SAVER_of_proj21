@@ -48,6 +48,9 @@ from src.integration.vllm.saver_workload import (
     build_prefix_bomb_workload as _build_prefix_bomb_workload,
     build_anchor_loop_workload as _build_anchor_loop_workload,
     build_multi_round_workload as _build_multi_round_workload,
+    build_prefix_fork_workload as _build_prefix_fork_workload,
+    build_recency_trap_workload as _build_recency_trap_workload,
+    build_hot_prefix_then_noise_workload as _build_hot_prefix_then_noise_workload,
 )
 from src.integration.vllm.metrics import SAVERMetricsCollector
 
@@ -665,6 +668,30 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             num_rounds=5,
             seed=args.seed,
         )
+    elif wl_type == 'prefix_fork':
+        workload = _build_prefix_fork_workload(
+            shared_tokens=args.context_len,
+            branch_tokens=min(512, args.context_len // 4),
+            num_branches=4,
+            noise_tokens=args.context_len,
+            num_noise=6,
+            seed=args.seed,
+        )
+    elif wl_type == 'recency_trap':
+        workload = _build_recency_trap_workload(
+            context_len=args.context_len,
+            num_hot=3,
+            num_noise=8,
+            seed=args.seed,
+        )
+    elif wl_type == 'hot_prefix_then_noise':
+        workload = _build_hot_prefix_then_noise_workload(
+            context_len=args.context_len,
+            num_hot_rounds=3,
+            num_noise=6,
+            seed=args.seed,
+        )
+
     else:  # prefix_reuse (default)
         from src.integration.vllm.saver_workload import build_prefix_reuse_workload
         fillers = _fillers_for_config(
@@ -1034,7 +1061,8 @@ def _parse_args():
     p.add_argument("--tag", type=str, default="")
     p.add_argument("--output-dir", type=str, default="")
     p.add_argument("--workload", type=str, default=None,
-                   choices=["prefix_reuse", "tier_stress", "prefix_bomb", "anchor_loop", "multi_round"])
+                   choices=["prefix_reuse", "tier_stress", "prefix_bomb", "anchor_loop",
+                            "multi_round", "prefix_fork", "recency_trap", "hot_prefix_then_noise"])
     p.add_argument("--cpu-pressure", action="store_true")
     args = p.parse_args()
 
