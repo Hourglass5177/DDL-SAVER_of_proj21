@@ -83,37 +83,42 @@ def _model_params(model_id: str) -> dict:
 
 
 def _cleanup_gpu() -> None:
-    """Kill all processes using the GPU, with retries.
+    """Kill known vLLM subprocess patterns, avoiding self/ancestor kill.
 
-    IMPORTANT: excludes the current process (pid) and its parent to avoid
-    self-kill when torch has been imported (see common-mistakes.md §9.5).
+    Uses process-tree protection: never kills current process or any of
+    its ancestors. Falls back to fuser only for unrecognized GPU processes
+    that are NOT in the protected tree.
     """
     import psutil
     my_pid = os.getpid()
+    # Build full ancestor set — protect the entire process tree up to init
     safe_pids = {my_pid}
     try:
-        safe_pids.add(psutil.Process(my_pid).ppid())
+        proc = psutil.Process(my_pid)
+        for ancestor in proc.parents():
+            safe_pids.add(ancestor.pid)
     except Exception:
         pass
 
     for _ in range(3):
-        for pid_str in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
-            try:
-                pid = int(pid_str)
-                if pid not in safe_pids:
-                    os.kill(pid, signal.SIGKILL)
-            except Exception:
-                pass
+        # Only kill known vLLM server patterns (safe, targeted)
+        for pat in ["vllm.entrypoints", "_vllm_serve_wsl"]:
+            for pid_str in os.popen(f"pgrep -f '{pat}' 2>/dev/null").read().split():
+                try:
+                    pid = int(pid_str)
+                    if pid not in safe_pids:
+                        os.kill(pid, signal.SIGKILL)
+                except Exception:
+                    pass
         time.sleep(1)
-    # Also kill any known vLLM/saver subprocess patterns
-    for pat in ["vllm.entrypoints", "_vllm_serve_wsl", "multiprocessing"]:
-        for pid_str in os.popen(f"pgrep -f '{pat}' 2>/dev/null").read().split():
-            try:
-                pid = int(pid_str)
-                if pid not in safe_pids:
-                    os.kill(pid, signal.SIGKILL)
-            except Exception:
-                pass
+    # Fallback: fuser for any remaining GPU processes outside our tree
+    for pid_str in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
+        try:
+            pid = int(pid_str)
+            if pid not in safe_pids:
+                os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
     time.sleep(2)
 
 
