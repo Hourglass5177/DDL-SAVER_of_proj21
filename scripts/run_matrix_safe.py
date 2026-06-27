@@ -46,7 +46,21 @@ for i, wl in enumerate(WLS):
                     elapsed = time.time() - t1
                     if proc.returncode == 0:
                         try:
-                            d = json.loads(proc.stdout.splitlines()[-1])
+                            out = proc.stdout
+                            # Find the last complete JSON object in stdout
+                            brace_start = out.rfind('{"config"')
+                            if brace_start >= 0:
+                                # Find matching closing brace
+                                depth = 0
+                                end = brace_start
+                                for j in range(brace_start, len(out)):
+                                    if out[j] == '{': depth += 1
+                                    elif out[j] == '}':
+                                        depth -= 1
+                                        if depth == 0:
+                                            end = j + 1
+                                            break
+                                d = json.loads(out[brace_start:end])
                             d["_label"] = label
                             results.append(d)
                             ok = d["validation"]["exact_match"]
