@@ -86,8 +86,11 @@ class SAVERConnectorV2(SAVERConnector):
         loaded = 0
         if self._enable_multi_layer_transfer:
             t0 = _time.time()
-            loaded = self._load_packed_blocks(request, packed_loaded)
-            _record_load_latency("packed", loaded, _time.time() - t0)
+            loaded = self._load_packed_blocks_mlt(request, packed_loaded)
+            _record_load_latency("packed_mlt", loaded, _time.time() - t0)
+        if loaded == 0:
+            # Fallback: unpack-to-per-layer + BatchedCppCopyAdapter
+            loaded = self._load_packed_blocks_unpack(request, packed_loaded)
 
         pending: list[tuple[torch.Tensor, int, torch.Tensor]] = []
         for block_id, storage_key in zip(request.block_ids, request.storage_keys):
@@ -123,7 +126,45 @@ class SAVERConnectorV2(SAVERConnector):
         _track_accesses(self, request)
         return loaded
 
-    def _load_packed_blocks(
+    def _load_packed_blocks_mlt(
+        self,
+        request: SAVERRequestMeta,
+        loaded_storage_keys: set[str],
+    ) -> int:
+        """Load packed blocks via LMCache multi_layer_kv_transfer CUDA kernel.
+
+        This is the fast path — single kernel launch per block.  Requires
+        ``enable_multi_layer_transfer=true`` in connector config.
+        Falls back to per-block unpack if the kernel extension is
+        unavailable or the packed buffer doesn't exist.
+        """
+        try:
+            from src.saver.dataplane.lmcache_derived.gpu_connector import load_contiguous_to_gpu
+        except Exception:
+            return 0
+        if not hasattr(self._payload_store, "load_packed_block"):
+            return 0
+
+        block_to_sk = dict(zip(request.block_ids, request.storage_keys))
+        total = 0
+        for block_id, sk in block_to_sk.items():
+            if block_id < 0:
+                continue
+            packed = self._payload_store.load_packed_block(sk)
+            if packed is None:
+                continue
+            n = load_contiguous_to_gpu(
+                packed, self._kv_caches, [block_id],
+                self._geometry.block_size,
+            )
+            if n > 0:
+                loaded_storage_keys.add(sk)
+                total += len(self._kv_caches)
+        if total > 0 and torch.cuda.is_available():
+            torch.cuda.synchronize()
+        return total
+
+    def _load_packed_blocks_unpack(
         self,
         request: SAVERRequestMeta,
         loaded_storage_keys: set[str],
