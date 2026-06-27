@@ -552,6 +552,8 @@ async def _run_workload_phases(
             await asyncio.sleep(phase.min_delay_s)
 
         for req_idx, prompt in enumerate(phase.prompts):
+            if req_idx % 5 == 0:  # heartbeat: prevent sandbox idle-kill
+                print(".", end="", flush=True, file=__import__('sys').stderr)
             rid = f"{phase.name}-{req_idx}"
             r = await _send_request(session, base_url, prompt, max_tokens, model)
 
