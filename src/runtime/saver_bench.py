@@ -82,6 +82,21 @@ def _model_params(model_id: str) -> dict:
     return _MODEL_BYTES_PER_TOKEN["Qwen/Qwen3-0.6B"]
 
 
+def _cleanup_gpu() -> None:
+    """Kill all processes using the GPU, with retries."""
+    for _ in range(3):
+        for pid in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
+            try: os.kill(int(pid), signal.SIGKILL)
+            except Exception: pass
+        time.sleep(1)
+    # Also kill any known vLLM/saver subprocess patterns
+    for pat in ["vllm.entrypoints", "_vllm_serve_wsl", "multiprocessing"]:
+        for pid in os.popen(f"pgrep -f '{pat}' 2>/dev/null").read().split():
+            try: os.kill(int(pid), signal.SIGKILL)
+            except Exception: pass
+    time.sleep(2)
+
+
 def _gpu_mib() -> int:
     """Auto-detect GPU memory size (MiB)."""
     try:
@@ -738,6 +753,8 @@ async def _run_matrix(args: argparse.Namespace) -> None:
         return f"{clen}|{gpu_util}|{olen}|{mode}"
 
     total = 0; skipped = 0; errors = 0
+    # Clean GPU before starting matrix — previous runs may leave residue
+    _cleanup_gpu()
     # Respect --quick: only output_len=16
     output_lens = [16] if getattr(args, 'quick', False) else _MATRIX_OUTPUT_LENS
 
@@ -865,14 +882,16 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             try: proc.send_signal(signal.SIGTERM)
                             except ProcessLookupError: pass
                             try: proc.wait(timeout=15)
-                            except (subprocess.TimeoutExpired, ProcessLookupError): pass
+                            except (subprocess.TimeoutExpired, ProcessLookupError):
+                                try: proc.kill()
+                                except Exception: pass
+                                try: proc.wait(timeout=5)
+                                except Exception: pass
                             if mode in ("saver", "saver-v2"):
                                 shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
                                 shutil.rmtree("tmp/saver_ssd", ignore_errors=True)
-                            # Aggressive GPU cleanup
-                            for pid in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
-                                try: os.kill(int(pid), signal.SIGKILL)
-                                except Exception: pass
+                            # Aggressive multi-round GPU cleanup
+                            _cleanup_gpu()
                             time.sleep(5)
 
     _save()
