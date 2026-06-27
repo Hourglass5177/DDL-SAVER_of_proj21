@@ -595,7 +595,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             model_id=args.model,
             gpu_util=args.gpu_memory_utilization,
             context_len=args.context_len,
-            cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 2.0),
+            cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 0.032),
             seed=args.seed,
         )
     elif wl_type == 'prefix_bomb':
@@ -614,7 +614,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             model_id=args.model,
             gpu_util=args.gpu_memory_utilization,
             context_len=args.context_len,
-            cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 2.0),
+            cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 0.032),
             num_rounds=5,
             seed=args.seed,
         )
@@ -832,10 +832,11 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             model=model, context_len=clen,
                             gpu_memory_utilization=gpu_util, output_len=olen,
                             connector_mode=mode,
-                            port=18910 + ((total * 3) % 40),  # spread across 40 ports to avoid TIME_WAIT
+                            workload='multi_round',  # WSL2-verified: triggers GPU→CPU→SSD eviction
+                            port=18910 + ((total * 3) % 40),
                             max_model_len=clen + 512,
                             max_num_seqs=4,
-                            lmcache_cpu_gb=2.0,
+                            lmcache_cpu_gb=0.032,  # 32MB ← HotMigrate-style micro pool
                             wsl=args.wsl,
                             enable_prefix_caching=(mode == "apc"),
                             seed=42,
