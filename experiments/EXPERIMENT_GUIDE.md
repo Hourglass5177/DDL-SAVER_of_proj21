@@ -108,6 +108,11 @@ python src/runtime/saver_bench.py [options]
 | `prefix_bomb` | 极端前缀复用 | warmup→burst→recovery | 32 prompts，90%共享前缀 |
 | `anchor_loop` | 锚点重访 | full_doc→filler→recover_A→recover_B→recover_C | 长文档选择性恢复 |
 | `multi_round` | **多轮学习**（默认） | warmup→[gpu_fill→cpu_fill→ssd_fill→recovery]×5轮 | Ghost+FTRL累积反馈，生产推荐 |
+| `prefix_fork` | 共享前缀分叉（对抗） | shared×4→noise→recover_A | 测试多分支共享前缀的驱逐保护 |
+| `recency_trap` | Recency陷阱（对抗） | hot×3→noise×8→recovery | 测试Ghost+FTRL是否比LRU更保护高频块 |
+| `hot_prefix_then_noise` | 热前缀+一次性噪声（对抗） | hot_prefix×3→one_shot_noise→recovery | 测试一次性噪声是否错误驱逐热前缀 |
+
+三种对抗模式借鉴自3384团队。所有workload使用**15段手写技术filler**（KV Cache、GPU显存、vLLM、操作系统、分布式共识、数据库、机器学习、网络协议、NLP、编译器、安全加密、存储、编程语言、AI训练、硬件），配合**Qwen3 tokenizer精确计量token数**（HotMigrate式），fallback字符÷4估算。
 
 ### 3.5 压缩预设
 
@@ -221,8 +226,10 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl \
 
 1. **可控压力**：filler计数基于实际GPU/CPU容量计算，确保每级溢出
 2. **确定性**：使用固定seed保证可复现
-3. **对抗性**：prefix_bomb和anchor_loop设计专门的对抗模式
+3. **对抗性**：prefix_fork（共享前缀分叉→噪声→恢复）、recency_trap（热块→长噪声→重访）、hot_prefix_then_noise（热前缀→一次性噪声→恢复）设计专门的对抗模式测试驱逐策略
 4. **多轮累积**：multi_round重复fill+recover以累积ghost反馈
+5. **真实感文本**：15段手写技术段落（~200词/段），覆盖KV Cache、GPU、vLLM、分布式、ML等领域，比机械重复更接近真实场景
+6. **精确计量**：使用Qwen3 tokenizer实际编码计算token数，而非字符÷4估算
 
 ### 5.3 Benchamark配置原则
 
