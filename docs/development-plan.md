@@ -1,47 +1,60 @@
 # 开发计划
 
+日期：2026-06-28　　|　　85 passed
+
 ## 当前原则
 
-SAVER-on-LMCache主线：LMCache提供存储管线（数据面），SAVER提供策略引擎（控制面）。核心差异化：Ghost+FTRL在线学习驱逐、三级全链路、可解释8维评分。
+SAVER-on-LMCache主线：LMCache提供存储管线（数据面），SAVER提供策略引擎（控制面）。核心差异化：Ghost+FTRL在线学习驱逐、三级全链路、KV Cache压缩、可解释8维评分、8种workload含3种对抗模式。
 
 ## P0：核心系统 ✅
 
-- `python -m pytest -q`：46 passed，稳定通过
-- 驱逐管线：coordinator-catalog统一 ✅，Ghost+FTRL闭环 ✅
-- 三级全链路：GPU→CPU驱逐 + CPU→SSD降级 均触发 ✅
+- `python -m pytest -q`：85 passed
+- **驱逐管线全面修复**：coordinator用SAVERCatalog替代TieredStorageManager，消除双账本
+- **Ghost+FTRL闭环**：ghost=8, FTRL=8 per config，block级驱逐聚合
+- **三级全链路**：GPU→CPU驱逐 + CPU→SSD降级均已触发验证
+- **32MB CPU pool**（HotMigrate式）强制频繁驱逐
 - exact_match=true（全部配置）
-- multi_layer_kv_transfer：独立CUDA round-trip通过，已默认关闭（WSL2 CUDA hang）
+- **multi_layer_kv_transfer**：独立CUDA round-trip通过(3/3)，WSL2自动关闭，原生Linux自动启用
 
-## P0.5：KV Cache 压缩引擎（quantize.py）
+## P0.5：KV Cache压缩 ✅
 
-- 新增方法：per_channel / per_token / kivi_asymmetric / per_tensor
-- 新增精度：8bit / 4bit / 2bit
-- 新增特性：seq_group_size（按token分组独立量化）、residual_channels（保留前R路为FP16）
-- ✅ **Bug修复**：`decompress_tensor` 中 `group_axis=-1` sentinel 导致 per_channel 被按 per_tensor 解压，所有先前 per_channel/KIVI benchmark 结果无效
-- 修复结论：**所有8-bit方法均 SAFE**（K_cos > 0.9999）
-- 28 Configs × 5 seq_lens 完整speed+quality benchmark已完成（`bench_compression_speed.py`）
-- Benchmark产出：`experiments/results_speed_bench.json`（含Pareto frontier分析）
+队友沈茜琳开发。已接入save/load管线。
+
+- 4种量化方法：per_tensor / per_channel / per_token / kivi_asymmetric
+- 3种精度：8-bit / 4-bit / 2-bit
+- 4种预设：per_tensor / kivi(默认) / aggressive / fast
+- 端到端验证：exact_match=true，冷TTFT仅+4%开销
+- 46个专项测试 + bench_compression_speed.py全量speed/quality benchmark
 
 ## P1：Benchmark ✅
 
-- 4种workload：prefix_reuse / tier_stress / prefix_bomb / anchor_loop
-- 多轮multi_round（5轮）支持ghost累积
-- 32MB CPU pool (HotMigrate式) 强制频繁驱逐
-- 全部比赛指标采集：性能(30%)、系统开销(20%)、创新(15%)、工程质量(15%)
-- 绝对指标报告（冷TTFT、温TTFT、吞吐、CPU RSS、ghost/FTRL/eviction/demote）
+- **8种workload**：prefix_reuse / tier_stress / prefix_bomb / anchor_loop / multi_round / prefix_fork / recency_trap / hot_prefix_then_noise
+- **15段手写技术filler**（HotMigrate式）替换机械重复文本
+- **Qwen3 tokenizer精确计量**（HotMigrate式）替换字符÷4估算
+- 3种3384式对抗模式
+- 矩阵GPU清理修复（进程树保护，多配0 crash）
+- 全部比赛指标采集 + 绝对指标报告
+- `--compression` flag + 4种preset
+- `experiments/EXPERIMENT_GUIDE.md` 完整实验操作手册
 
-## P2：消融矩阵（队友策略层稳定后）
+## P2：团队协作 ✅
+
+- **李金轩加载策略**：已合并（ghost语义修复、pin同步、条件APC、线程安全、batch transfer）
+- **沈茜琳压缩模块**：已合并并接入管线
+- **高致远系统主线**：驱逐管线、benchmark、GPU copy adapter、MLT内核改进
+
+## P3：消融实验（待队友策略层完全稳定后）
 
 ```
 基准: multi_round, ctx=4096, gpu=0.45
-变体: Ghost+FTRL关 / 准入门控关 / 强制驱逐关 / 纯LRU
+变体: Ghost+FTRL关 / 准入门控关 / 强制驱逐关 / 纯LRU / 压缩关
 ```
 
-## P3：比赛材料
+## P4：比赛材料（待做）
 
-- 系统架构图 + 实验表 + 消融证据 + 系统开销报告
-- PPT + 演示视频
-- 第三方边界 + AI使用披露
+- 原生Linux全量矩阵
+- 系统开销报告
+- 比赛PPT + 演示视频
 
 ## 不做
 
