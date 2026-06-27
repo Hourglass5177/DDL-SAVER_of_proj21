@@ -122,6 +122,26 @@ def _cleanup_gpu() -> None:
     time.sleep(2)
 
 
+def _compression_config_for_preset(preset: str) -> dict:
+    """Return compression config dict for a named preset.
+
+    Presets:
+      default    — per_tensor 8-bit symmetric (safe, 2x compression)
+      kivi       — KIVI asymmetric 8-bit (best quality, ~2x compression)
+      aggressive — KIVI 4-bit with residual (high compression, ~4x)
+      fast       — per_tensor 4-bit symmetric (fastest, ~4x compression)
+    """
+    presets = {
+        "default": {"method": "per_tensor", "bits": 8, "symmetric": True},
+        "kivi": {"method": "kivi_asymmetric", "bits": 8, "symmetric": True,
+                 "group_size": 16},
+        "aggressive": {"method": "kivi_asymmetric", "bits": 4, "symmetric": True,
+                       "group_size": 8, "residual_channels": 8},
+        "fast": {"method": "per_tensor", "bits": 4, "symmetric": True},
+    }
+    return presets.get(preset, presets["default"])
+
+
 def _gpu_mib() -> int:
     """Auto-detect GPU memory size (MiB)."""
     try:
@@ -164,9 +184,12 @@ def _build_server_cmd(
     wsl: bool,
     enable_prefix_caching: bool = False,
     enable_compression: bool = False,
+    compression_preset: str = "default",
 ) -> list[str]:
     """Build vLLM server command with SAVER or baseline connector."""
     served = model.split("/")[-1].lower()
+    # Build compression config dict for the selected preset
+    cc = _compression_config_for_preset(compression_preset) if enable_compression else {}
 
     if wsl:
         cmd = [
@@ -209,8 +232,7 @@ def _build_server_cmd(
                 "cpu_capacity_bytes": cpu_bytes,
                 "ssd_capacity_bytes": int(cpu_bytes * 2),
                 "enable_ssd": True,
-                **({"compression": {"method": "per_tensor", "bits": 8}}
-                   if enable_compression else {}),
+                **({"compression": cc} if cc else {}),
             },
         }
     elif connector_mode == "lmcache-cpu":
@@ -253,6 +275,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         wsl=args.wsl,
         enable_prefix_caching=args.enable_prefix_caching,
         enable_compression=getattr(args, 'compression', False),
+        compression_preset=getattr(args, 'compression_config', 'default'),
     )
     env = os.environ.copy()
     env["PYTHONPATH"] = str(_REPO_ROOT)
@@ -1003,7 +1026,12 @@ def _parse_args():
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--matrix", action="store_true")
     p.add_argument("--compression", action="store_true",
-                   help="Enable KV cache compression (per_tensor 8-bit)")
+                   help="Enable KV cache compression")
+    p.add_argument("--compression-config", type=str, default="default",
+                   choices=["default", "kivi", "aggressive", "fast"],
+                   help="Compression preset: default(per_tensor 8bit) | "
+                        "kivi(per_channel K + per_token V 8bit) | "
+                        "aggressive(kivi 4bit) | fast(per_tensor 4bit)")
     p.add_argument("--quick", action="store_true")
     p.add_argument("--tag", type=str, default="")
     p.add_argument("--output-dir", type=str, default="")
