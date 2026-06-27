@@ -232,6 +232,7 @@ def _build_server_cmd(
 
 
 def _start_server(args: argparse.Namespace) -> subprocess.Popen:
+    _cleanup_gpu()  # kill zombie vLLM processes before starting
     cmd = _build_server_cmd(
         model=args.model,
         port=args.port,
@@ -265,8 +266,18 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
             rc = proc.poll()
             if rc is not None:
                 remaining = proc.stdout.read() if proc.stdout else ""
+                # Check GPU state for diagnostics
+                gpu_free = "?"
+                try:
+                    import subprocess as _sp
+                    r = _sp.run(["/usr/bin/nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                              capture_output=True, text=True, timeout=5)
+                    gpu_free = f"{r.stdout.strip()}MiB"
+                except Exception:
+                    pass
                 raise RuntimeError(
                     f"Server exited rc={rc} after {time.perf_counter()-t0:.0f}s. "
+                    f"GPU free: {gpu_free}. "
                     f"Last output: {remaining[-500:]}"
                 )
             continue
@@ -1029,6 +1040,7 @@ def main():
 
     if args.smoke:
         # Override with minimal config for quick testing (1.7B on 8GB)
+        args.workload = "prefix_reuse"  # fast correctness, not pressure
         args.context_len = 1024
         args.gpu_memory_utilization = 0.65
         args.output_len = 16
