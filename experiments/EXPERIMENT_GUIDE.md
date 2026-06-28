@@ -43,6 +43,11 @@ nvidia-smi                              # AutoDL原生Linux检查GPU
 
 # 强制清理GPU残留（如果之前跑过测试）
 fuser -k /dev/nvidia*
+
+# ⚠️ AutoDL 离线环境额外检查
+# benchmark 客户端进程需要加载 tokenizer 但无法访问 huggingface.co
+# saver_workload.py 必须使用 local_files_only=True（已修复）
+# 如遇到只有 "." 无进展的 hang，检查 saver_workload.py 的 _tokens_for_text()
 ```
 
 ### 3.2 命令入口

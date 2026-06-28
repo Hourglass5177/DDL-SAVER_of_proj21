@@ -27,11 +27,25 @@
 
 ## 2. HuggingFace 网络不可达
 
-**症状**: vLLM 服务器启动时 `Error retrieving file list: [Errno 99] Cannot assign requested address`
+**症状**: 
+- vLLM 服务器启动时 `Error retrieving file list: [Errno 99] Cannot assign requested address`
+- **benchmark 客户端卡死**：只输出一个 `.` 后无限等待，无错误日志，GPU 0% 利用率
 
-**根因**: AutoDL 云电脑无法直连 huggingface.co。
+**根因**: AutoDL 云电脑位于中国境内，huggingface.co 被 GFW 封锁无法直连。vLLM 服务器子进程通过 `HF_ENDPOINT=https://hf-mirror.com`（国内镜像）可正常访问，但 **benchmark 客户端进程继承了不同的环境变量**（无 `HF_ENDPOINT`）。
 
-**修复**: 设置 `HF_ENDPOINT=https://hf-mirror.com` 使用 hf-mirror.com 镜像站
+**关键坑位**：`AutoTokenizer.from_pretrained("Qwen/Qwen3-1.7B")` 在 `saver_workload.py:_tokens_for_text()` 中被调用时，运行在 benchmark **客户端**进程（不是 vLLM 服务器子进程）。客户端进程没有 `HF_ENDPOINT` 镜像设置，且 `local_files_only=False`（默认），因此 `from_pretrained` 尝试直连 huggingface.co → **无限阻塞**（不抛异常、不超时）。
+
+**为什么 WSL2 没问题**：WSL2 开发机有互联网访问，tokenizer 下载成功。
+
+**为什么之前误判为 LMCache/CUDA hang**：所有模式（native、lmcache-cpu、saver、saver-v2）都卡在同一个点（workload 构建阶段），症状完全一样。没有先用 native 模式隔离测试就假设 LMCache 有问题。
+
+**修复**: 
+1. `saver_workload.py` 的 `_tokens_for_text()` 中添加 `local_files_only=True`
+2. 5 秒 `signal.SIGALRM` 超时硬守卫
+3. Fallback 到本地已有的 Qwen3-4B tokenizer
+4. 最终 fallback：char/4 字符估算
+5. **教训**: 服务器子进程的环境 ≠ 客户端进程的环境。离线机器上所有 `from_pretrained` 调用都必须加 `local_files_only=True`。
+6. **排查教训**: 当所有 connector mode 都出现问题时，先用 `--connector-mode native` 测试以隔离问题范围
 
 ---
 
@@ -93,17 +107,17 @@
 
 ---
 
-## 7. multi_layer_kv_transfer CUDA kernel hang (CUDA 13.0 + r580)
+## 7. multi_layer_kv_transfer CUDA kernel hang (SAVER 内部，非 LMCache)
 
-**症状**: vLLM 服务器在第二个请求时永远挂起（无HTTP响应、无错误日志），`nvidia-smi` 显示 GPU 利用率 0%
+**症状**: SAVER v2 在第二个请求时永远挂起（无HTTP响应、无错误日志），`nvidia-smi` 显示 GPU 利用率 0%
 
-**根因**: LMCache 的 `multi_layer_kv_transfer` CUDA kernel 在 CUDA 13.0 + driver 580.82.07 组合下挂死。该 kernel 在 WSL2 (WDDM driver) 上有已知问题，但在原生 Linux (CUDA 13.0) 上也触发了。怀疑是 vLLM V1 engine 的 CUDA stream 与 kernel 的 dedicated stream 之间存在隐式同步问题。
+**根因**: SAVER 自己 fork 的 `lmcache_derived/gpu_connector.py` 中使用的 `multi_layer_kv_transfer` CUDA kernel 在 CUDA 13.0 + driver 580.82.07 组合下挂死。**这是 SAVER 内部代码路径的问题，不是 LMCache 的问题。** LMCache 0.4.7 自身在 CUDA 13.0 + driver 580 上完全正常（已验证：lmcache-cpu smoke 22/22 success，multi_round 106/106 success）。
 
-**修复**: 在 `_load_request_blocks` 中始终使用 `_load_packed_blocks_unpack` + `BatchedCppCopyAdapter` 路径，不再调用 `_load_packed_blocks_mlt`。BatchedCppCopyAdapter 使用独立 CUDA stream 的 `cudaMemcpyAsync`，性能等同但无并发风险。
+**修复**: 在 SAVER 的 `_load_request_blocks` 中始终使用 `_load_packed_blocks_unpack` + `BatchedCppCopyAdapter` 路径，不再调用 `_load_packed_blocks_mlt`。BatchedCppCopyAdapter 使用独立 CUDA stream 的 `cudaMemcpyAsync`，性能等同但无并发风险。
 
 **教训**: 
 - CUDA kernel 兼容性测试必须在目标驱动/CUDA版本上进行
-- dedicated CUDA stream 不能防止所有 hang — 如果 driver 有 bug，即使独立 stream 也会阻塞
+- 先排除外部依赖问题再排查自己代码（用 native/lmcache-cpu 做对照）
 - 始终保留 fallback 路径（如 BatchedCppCopyAdapter）
 
 ---
@@ -158,8 +172,10 @@
 
 1. `nvidia-smi | grep MiB` — 确认 GPU 0MiB 占用（无僵尸进程）
 2. `ps aux | grep VLLM::EngineCore` — 确认无残留 multiprocessing worker
-3. `HF_ENDPOINT=https://hf-mirror.com` — 设置 HF 镜像
+3. `HF_ENDPOINT=https://hf-mirror.com` — 设置 HF 镜像（服务器子进程用）
 4. `HF_HOME` 指向 coder 可写的 `.hf_cache/` 目录
-5. `python -m pytest tests/test_saver -q` — 85 passed
-6. 预先 `rm -f tmp/saver_bench/matrix_results.json` — 清空旧结果
-7. 启动 benchmark 后，**不要再手动 kill 任何进程**
+5. **确认 `saver_workload.py` 的 tokenizer 使用 `local_files_only=True`** — 防止客户端进程网络下载卡死
+6. `python -m pytest tests/test_saver -q` — 85 passed
+7. 预先 `rm -f tmp/saver_bench/matrix_results.json` — 清空旧结果
+8. 启动 benchmark 后，**不要再手动 kill 任何进程**
+9. 如遇所有模式都 hang：先用 `--connector-mode native` 隔离问题范围

@@ -50,11 +50,17 @@ SAVER-on-LMCache主线：LMCache提供存储管线（数据面），SAVER提供�
 变体: Ghost+FTRL关 / 准入门控关 / 强制驱逐关 / 纯LRU / 压缩关
 ```
 
-## P4：比赛材料（待做）
+## P4：比赛材料（进行中）
 
-- 原生Linux全量矩阵
-- 系统开销报告
-- 比赛PPT + 演示视频
+- ✅ LMCache baseline 验证通过（native 22/22, lmcache-cpu 22/22 + multi_round 106/106）
+- ⬜ 原生Linux全量矩阵（5 mode × 4 ctx × 3 gpu_util = 60 config，已解除阻塞）
+- ⬜ 系统开销报告
+- ⬜ 比赛PPT + 演示视频
+
+### 网络限制关键修复（2026-06-29）
+
+- `saver_workload.py:_tokens_for_text()` 的 `AutoTokenizer.from_pretrained` 在AutoDL（中国境内，huggingface.co 被墙）上无限阻塞。修复：`local_files_only=True` + 5s超时 + fallback到本地tokenizer。
+- 教训：benchmark客户端进程和vLLM服务器子进程的环境变量不同。服务器有 `HF_ENDPOINT=https://hf-mirror.com`（国内镜像）≠客户端有。
 
 ## 不做
 
