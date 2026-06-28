@@ -64,9 +64,9 @@ _payload_nbytes()识别压缩payload → storage_bytes替代原始大小
 
 ### 5. Workload生成器升级
 
-- 15段手写技术filler（HotMigrate式）→ 替换机械重复
+- 15段手写技术filler（精简式）→ 替换机械重复
 - Qwen3 tokenizer精确计量 → 替换字符÷4估算
-- 8种workload含3种3384式对抗模式
+- 8种workload含3种对抗式对抗模式
 - multi_round 5轮学习 → ghost累积
 
 ### 6. Benchmark基础设施

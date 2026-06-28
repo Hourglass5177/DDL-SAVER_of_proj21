@@ -112,7 +112,7 @@ python src/runtime/saver_bench.py [options]
 | `recency_trap` | Recency陷阱（对抗） | hot×3→noise×8→recovery | 测试Ghost+FTRL是否比LRU更保护高频块 |
 | `hot_prefix_then_noise` | 热前缀+一次性噪声（对抗） | hot_prefix×3→one_shot_noise→recovery | 测试一次性噪声是否错误驱逐热前缀 |
 
-三种对抗模式借鉴自3384团队。所有workload使用**15段手写技术filler**（KV Cache、GPU显存、vLLM、操作系统、分布式共识、数据库、机器学习、网络协议、NLP、编译器、安全加密、存储、编程语言、AI训练、硬件），配合**Qwen3 tokenizer精确计量token数**（HotMigrate式），fallback字符÷4估算。
+三种对抗模式借鉴自参考设计。所有workload使用**15段手写技术filler**（KV Cache、GPU显存、vLLM、操作系统、分布式共识、数据库、机器学习、网络协议、NLP、编译器、安全加密、存储、编程语言、AI训练、硬件），配合**Qwen3 tokenizer精确计量token数**（精简式），fallback字符÷4估算。
 
 ### 3.5 压缩预设
 

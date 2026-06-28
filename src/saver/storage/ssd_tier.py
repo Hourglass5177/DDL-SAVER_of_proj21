@@ -1,6 +1,6 @@
 """SSD segment-log storage tier — append-only data file with JSON sidecar index.
 
-Inspired by HotMigrate's SsdSegmentLog design.
+Inspired by SSD segment log design.
 """
 
 from __future__ import annotations

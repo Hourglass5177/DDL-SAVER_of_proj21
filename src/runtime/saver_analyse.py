@@ -15,7 +15,7 @@ from typing import Any
 
 
 def geometric_mean(values: list[float]) -> float:
-    """Compute geometric mean (HotMigrate-style aggregation)."""
+    """Compute geometric mean (process-group aggregation)."""
     if not values:
         return 0.0
     vals = [v for v in values if v > 0]
@@ -134,7 +134,7 @@ def analyse(results: list[dict]) -> dict[str, Any]:
             "exact_match_rate": round(sum(1 for m in matches if m) / max(len(matches), 1), 2) if matches else 0,
         }
 
-    # Geometric mean TTFT ratios (HotMigrate-style headline)
+    # Geometric mean TTFT ratios (process-group headline)
     for mode, entries in by_mode.items():
         if entries:
             report["geometric_means"][mode] = round(
@@ -252,7 +252,7 @@ def print_report(report: dict) -> None:
 
     # Geometric mean headline
     if report["geometric_means"]:
-        print(f"\n  Geometric Mean TTFT Ratios (HotMigrate-style):")
+        print(f"\n  Geometric Mean TTFT Ratios (process-group):")
         for mode, gm in report["geometric_means"].items():
             print(f"    {_mode_label(mode):<22} geomean={gm:.4f}")
         saver_gm = report["geometric_means"].get("saver-v2", 0)
@@ -302,7 +302,7 @@ def write_markdown_table(report: dict, out_path: str) -> None:
     lines = []
     lines.append("# SAVER-on-LMCache Benchmark Results")
     lines.append("")
-    lines.append("## Geometric Mean TTFT Ratios (HotMigrate-style)")
+    lines.append("## Geometric Mean TTFT Ratios (process-group)")
     lines.append("")
     lines.append("| Mode | Configs | TTFT Ratio (geomean) | Cache Hit (warm) | Exact Match |")
     lines.append("|------|---------|----------------------|------------------|-------------|")

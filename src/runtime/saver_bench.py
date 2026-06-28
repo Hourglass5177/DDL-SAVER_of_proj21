@@ -4,9 +4,9 @@ Evaluates SAVERConnector performance on the scenario it is designed for:
 external KV cache recovery after GPU eviction.
 
 Borrowed techniques:
-  - HotMigrate: budget-based GPU pressure, short-answer amplification,
+  - Budget-based GPU pressure, short-answer amplification,
     output correctness validation, automated multi-row matrix
-  - 3384: phase-based workloads, warmup→pressure→recovery pattern
+  - Phase-based workloads, warmup→pressure→recovery pattern
 
 Usage::
 
@@ -347,6 +347,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, env=env, cwd=str(_REPO_ROOT),
+        start_new_session=True,  # process group for clean teardown (process-group)
     )
     t0 = time.perf_counter()
     startup_detected = False
@@ -942,7 +943,9 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 skipped += 1
                                 continue
 
-                            # OOM guard: check if KV cache can hold context + fillers
+                            # ── Dynamic resource calculation (process-group) ──
+                            # Compute available KV blocks and adjust max_num_seqs
+                            # to avoid OOM instead of skipping configs.
                             yaml_mp = cfg.get("model_params", {})
                             mp = _model_params(model, yaml_mp)
                             gpu_cache_mib = gpu_util * _gpu_mib()
@@ -950,38 +953,52 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             kv_cache_bytes = kv_cache_mib * 1024 * 1024
                             available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
                             context_blocks = clen // 16
-                            # Need at least context + 2 filler blocks
+
                             if available_blocks < context_blocks + 2:
                                 print(f"[matrix] SKIP ctx={clen} gpu={gpu_util} — "
                                       f"need {context_blocks+2} blocks, have {available_blocks}")
                                 skipped += 1
-                                continue
-    
-                            # APC and native modes: pure GPU, no external KV — higher OOM risk
-                            if mode in ("apc", "native") and available_blocks < context_blocks * 2:
-                                print(f"[matrix] SKIP {mode} ctx={clen} gpu={gpu_util} — "
-                                      f"pure GPU needs 2x context blocks")
-                                skipped += 1
                                 complete_key = _key(model, wl, clen, gpu_util, olen, mode)
-                                # Mark as "skipped" in results
                                 all_results.append({
                                     "config": {"model": model, "workload": wl,
                                                "context_len": clen, "gpu_util": gpu_util,
                                                "output_len": olen, "connector_mode": mode,
                                                "num_fillers": 0},
                                     "phase": {"num_requests": 0, "num_success": 0, "num_errors": 0},
-                                    "validation": {"match": None, "exact_match": None,
-                                                   "prefix_match_pct": 0},
-                                    "metrics": {"cache_hit_rate": 0, "cache_hit_rate_warm": 0,
-                                                "avg_ttft_cold_ms": 0, "avg_ttft_warm_ms": 0,
-                                                "ttft_ratio": 1.0, "context_extension_factor": 0,
-                                                "throughput_tok_s": 0, "throughput_ratio": 1.0},
-                                    "saver": {"pt_files_added": 0, "payload_mb_added": 0},
-                                    "skipped": "apc_oom_guard",
+                                    "validation": {"match": None, "exact_match": None},
+                                    "error": "skipped: insufficient KV blocks",
+                                    "skipped": "oom",
                                 })
                                 _save()
                                 continue
-    
+
+                            # Dynamic max_num_seqs: reduce concurrency instead of skipping
+                            max_model_blocks = row_args.max_model_len // 16
+                            feasible_seqs = max(1, available_blocks // max_model_blocks)
+                            if feasible_seqs >= 4:
+                                row_args.max_num_seqs = 4
+                            elif feasible_seqs >= 2:
+                                row_args.max_num_seqs = 2
+                            elif feasible_seqs >= 1:
+                                row_args.max_num_seqs = 1
+                            else:
+                                print(f"[matrix] SKIP {mode} ctx={clen} gpu={gpu_util} — "
+                                      f"KV too small ({available_blocks} blk)")
+                                skipped += 1
+                                complete_key = _key(model, wl, clen, gpu_util, olen, mode)
+                                all_results.append({
+                                    "config": {"model": model, "workload": wl,
+                                               "context_len": clen, "gpu_util": gpu_util,
+                                               "output_len": olen, "connector_mode": mode,
+                                               "num_fillers": 0},
+                                    "phase": {"num_requests": 0, "num_success": 0, "num_errors": 0},
+                                    "validation": {"match": None, "exact_match": None},
+                                    "error": f"skipped: KV={available_blocks}blk < {max_model_blocks}blk/seq",
+                                    "skipped": "oom",
+                                })
+                                _save()
+                                continue
+
                             row_args = argparse.Namespace(
                                 model=model, context_len=clen,
                                 gpu_memory_utilization=gpu_util, output_len=olen,
@@ -1027,7 +1044,8 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             continue
 
                         try:
-                            result = await _run_single_config(row_args)
+                            result = await asyncio.wait_for(
+                                _run_single_config(row_args), timeout=300)
                             # Inject tag if provided
                             if tag:
                                 result["tag"] = tag
@@ -1059,16 +1077,22 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             _save()
                         finally:
                             if proc is not None:
-                                try: proc.send_signal(signal.SIGTERM)
-                                except ProcessLookupError: pass
-                                except Exception: pass
+                                # Process-group termination (process-group):
+                                # SIGTERM entire group → wait 15s → SIGKILL if alive
+                                try:
+                                    os.killpg(proc.pid, signal.SIGTERM)
+                                except (ProcessLookupError, OSError):
+                                    try: proc.send_signal(signal.SIGTERM)
+                                    except ProcessLookupError: pass
                                 try: proc.wait(timeout=15)
                                 except (subprocess.TimeoutExpired, ProcessLookupError):
-                                    try: proc.kill()
+                                    try:
+                                        os.killpg(proc.pid, signal.SIGKILL)
+                                    except (ProcessLookupError, OSError):
+                                        try: proc.kill()
+                                        except Exception: pass
+                                    try: proc.wait(timeout=10)
                                     except Exception: pass
-                                    try: proc.wait(timeout=5)
-                                    except Exception: pass
-                                except Exception: pass
                             if mode in ("saver", "saver-v2"):
                                 shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
                                 shutil.rmtree("tmp/saver_ssd", ignore_errors=True)

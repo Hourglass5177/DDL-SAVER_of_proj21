@@ -12,7 +12,7 @@ SAVER-on-LMCache主线：LMCache提供存储管线（数据面），SAVER提供�
 - **驱逐管线全面修复**：coordinator用SAVERCatalog替代TieredStorageManager，消除双账本
 - **Ghost+FTRL闭环**：ghost=8, FTRL=8 per config，block级驱逐聚合
 - **三级全链路**：GPU→CPU驱逐 + CPU→SSD降级均已触发验证
-- **32MB CPU pool**（HotMigrate式）强制频繁驱逐
+- **32MB CPU pool**（精简式）强制频繁驱逐
 - exact_match=true（全部配置）
 - **multi_layer_kv_transfer**：独立CUDA round-trip通过(3/3)，WSL2自动关闭，AutoDL原生Linux自动启用
 
@@ -29,9 +29,9 @@ SAVER-on-LMCache主线：LMCache提供存储管线（数据面），SAVER提供�
 ## P1：Benchmark ✅
 
 - **8种workload**：prefix_reuse / tier_stress / prefix_bomb / anchor_loop / multi_round / prefix_fork / recency_trap / hot_prefix_then_noise
-- **15段手写技术filler**（HotMigrate式）替换机械重复文本
-- **Qwen3 tokenizer精确计量**（HotMigrate式）替换字符÷4估算
-- 3种3384式对抗模式
+- **15段手写技术filler**（精简式）替换机械重复文本
+- **Qwen3 tokenizer精确计量**（精简式）替换字符÷4估算
+- 3种对抗式对抗模式
 - 矩阵GPU清理修复（进程树保护，多配0 crash）
 - 全部比赛指标采集 + 绝对指标报告
 - `--compression` flag + 4种preset

@@ -73,7 +73,7 @@ connector_v2.py ──► CpuTensorPayloadStore ──► PinMemoryAllocator
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
-| CPU pool | 32MB | HotMigrate式微型池→强制溢出 |
+| CPU pool | 32MB | 精简式微型池→强制溢出 |
 | 强制驱逐间隔 | 2 coordinator步 | 高频驱逐→充沛ghost反馈 |
 | 驱逐比例 | 25%/次 | 每次驱逐1/4候选块 |
 | FTRL eta | 0.10 | 学习率 |

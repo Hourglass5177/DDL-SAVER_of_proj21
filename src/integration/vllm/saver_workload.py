@@ -4,9 +4,9 @@ Designed for the scenario where SAVERConnector provides the most value:
 external KV recovery after GPU cache eviction.
 
 Borrowed patterns:
-  - HotMigrate: ``budget_ratio`` GPU pressure, fixed-length short-answer
+  - budget_ratio GPU pressure, fixed-length short-answer
     amplification, output correctness validation
-  - 3384: adversarial workload structure, phase-based request scheduling
+  - adversarial workload structure, phase-based request scheduling
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ class SAVERWorkload:
     target_prompt: str             # the prompt whose KV we want to recover
     reference_output: str = ""     # expected output (from warmup phase)
 
-# ── Filler text (15 hand-crafted technical paragraphs, HotMigrate-style) ──
+# ── Filler text (15 hand-crafted technical paragraphs, process-group) ──
 
 _FILLER_POOL = [
     # 1 — KV Cache
@@ -343,7 +343,7 @@ def _unique_filler(target_tokens: int, seed: int = 0) -> str:
     # (different prefix = no APC sharing = forced new block allocation)
     unique_prefix = f"[FILLER-{pool_idx}-{cnt}-{hashlib.md5(str(cnt).encode()).hexdigest()[:8]}] "
     text = unique_prefix + base
-    # Tokenizer-accurate measurement (HotMigrate-style)
+    # Tokenizer-accurate measurement (process-group)
     current = _tokens_for_text(text)
     needed = max(target_tokens, 1)
     repeats = max(1, needed // max(current, 1) + 1)
@@ -377,7 +377,7 @@ def build_prefix_reuse_workload(
 ) -> SAVERWorkload:
     """Build the core SAVER benchmark workload.
 
-    Phase layout (matching HotMigrate's prefix rotation pattern)::
+    Phase layout (matching prefix rotation pattern)::
 
         WARMUP:  [TARGET]                  ← SAVER saves target KV blocks
         PRESSURE: [F1][F2][F3]            ← fill GPU with unique large prompts
@@ -421,7 +421,7 @@ def build_prefix_reuse_workload(
 
     """Short-answer variant — 16 token output amplifies prefill differences.
 
-    Borrowed from HotMigrate: short output (16 tokens) minimizes decode
+    Borrowed from reference: short output (16 tokens) minimizes decode
     time, making TTFT differences from external KV loading more visible.
     """
     return build_prefix_reuse_workload(
@@ -565,7 +565,7 @@ def build_prefix_bomb_workload(
     )
 
 # ═══════════════════════════════════════════════════════════════════════
-# W4: anchor_loop — embedded anchors with delayed revisit (HotMigrate style)
+# W4: anchor_loop — embedded anchors with delayed revisit (embedded-anchor style)
 # ═══════════════════════════════════════════════════════════════════════
 
 def build_anchor_loop_workload(
@@ -588,7 +588,7 @@ def build_anchor_loop_workload(
     be able to recover only the specific tokens needed for each anchor,
     not the entire document.
 
-    Borrowed from HotMigrate's code_anchor_loop workload pattern.
+    Borrowed from reference's code_anchor_loop workload pattern.
     """
     rng = random.Random(seed)
     bs = 16
@@ -673,7 +673,7 @@ def build_anchor_loop_workload(
 
 # ═══════════════════════════════════════════════════════════════════════
 # ═══════════════════════════════════════════════════════════════════════
-# W5: prefix_fork — shared prefix with divergent branches (3384-style)
+# W5: prefix_fork — shared prefix with divergent branches (adversarial)
 # ═══════════════════════════════════════════════════════════════════════
 
 def build_prefix_fork_workload(
@@ -730,7 +730,7 @@ def build_prefix_fork_workload(
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# W6: recency_trap — old hot blocks after long noise (3384-style)
+# W6: recency_trap — old hot blocks after long noise (adversarial)
 # ═══════════════════════════════════════════════════════════════════════
 
 def build_recency_trap_workload(
@@ -779,7 +779,7 @@ def build_recency_trap_workload(
 
 
 # ═══════════════════════════════════════════════════════════════════════
-# W7: hot_prefix_then_noise — hot prefix vs one-shot noise (3384-style)
+# W7: hot_prefix_then_noise — hot prefix vs one-shot noise (adversarial)
 # ═══════════════════════════════════════════════════════════════════════
 
 def build_hot_prefix_then_noise_workload(

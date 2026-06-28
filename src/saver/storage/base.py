@@ -1,6 +1,6 @@
 """Storage tier abstract base class — defines the interface for GPU/CPU/SSD tiers.
 
-Inspired by Dogeheads/KVHC and HotMigrate designs.
+Inspired by tiered storage designs.
 """
 
 from __future__ import annotations

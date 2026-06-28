@@ -1,6 +1,6 @@
 """CPU pinned memory storage tier — first-fit allocation with fragmentation tracking.
 
-Inspired by HotMigrate's RealCpuKvBufferPool design.
+Inspired by pinned-memory pool design.
 """
 
 from __future__ import annotations
