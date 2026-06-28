@@ -35,7 +35,7 @@
 
 **关键坑位**：`AutoTokenizer.from_pretrained("Qwen/Qwen3-1.7B")` 在 `saver_workload.py:_tokens_for_text()` 中被调用时，运行在 benchmark **客户端**进程（不是 vLLM 服务器子进程）。客户端进程没有 `HF_ENDPOINT` 镜像设置，且 `local_files_only=False`（默认），因此 `from_pretrained` 尝试直连 huggingface.co → **无限阻塞**（不抛异常、不超时）。
 
-**为什么 WSL2 没问题**：WSL2 开发机有互联网访问，tokenizer 下载成功。
+**为什么 WSL2 没问题**：WSL2 开发机配有代理，可通过代理访问 huggingface.co。
 
 **为什么之前误判为 LMCache/CUDA hang**：所有模式（native、lmcache-cpu、saver、saver-v2）都卡在同一个点（workload 构建阶段），症状完全一样。没有先用 native 模式隔离测试就假设 LMCache 有问题。
 
@@ -44,8 +44,9 @@
 2. 5 秒 `signal.SIGALRM` 超时硬守卫
 3. Fallback 到本地已有的 Qwen3-4B tokenizer
 4. 最终 fallback：char/4 字符估算
-5. **教训**: 服务器子进程的环境 ≠ 客户端进程的环境。离线机器上所有 `from_pretrained` 调用都必须加 `local_files_only=True`。
+5. **教训**: 服务器子进程的环境 ≠ 客户端进程的环境。国内机器上所有 `from_pretrained` 调用都必须加 `local_files_only=True`。
 6. **排查教训**: 当所有 connector mode 都出现问题时，先用 `--connector-mode native` 测试以隔离问题范围
+7. **网络策略**: 已知被墙网站（huggingface.co）直接用镜像/本地文件；其他国外网站先尝试连接+合理超时（5-10s），超时后再找替代方案；国内网站（如 gitlab.eduxiji.net）可直连
 
 ---
 

@@ -60,6 +60,8 @@ SAVER-on-LMCache主线：LMCache提供存储管线（数据面），SAVER提供�
 ### 网络限制关键修复（2026-06-29）
 
 - `saver_workload.py:_tokens_for_text()` 的 `AutoTokenizer.from_pretrained` 在AutoDL（中国境内，huggingface.co 被墙）上无限阻塞。修复：`local_files_only=True` + 5s超时 + fallback到本地tokenizer。
+- WSL2 通过代理访问国外网站 → 不受 GFW 影响。本赛题 GitLab (`gitlab.eduxiji.net`) 为国内平台，可直连。
+- 网络策略：已知被墙网站（huggingface.co）用镜像/本地文件；其他国外网站先试后超时，不直接放弃。
 - 教训：benchmark客户端进程和vLLM服务器子进程的环境变量不同。服务器有 `HF_ENDPOINT=https://hf-mirror.com`（国内镜像）≠客户端有。
 
 ## 不做

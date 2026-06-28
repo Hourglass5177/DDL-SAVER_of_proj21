@@ -7,7 +7,7 @@
 - **根因**: benchmark **客户端**进程没有 `HF_ENDPOINT` 镜像设置，`from_pretrained` 尝试直连 huggingface.co（国外网站）→ 永久等待。服务器子进程有 `HF_ENDPOINT=https://hf-mirror.com`（国内镜像）≠ 客户端有。
 - **修复**: `local_files_only=True` + 5s `SIGALRM` 超时 + fallback 到本地 Qwen3-4B tokenizer + char/4 估算
 - **影响**: 所有模式（native/lmcache-cpu/saver/saver-v2）都卡在 workload 构建阶段
-- **为什么 WSL2 没问题**: WSL2 位于境外环境，可直接访问 huggingface.co
+- **为什么 WSL2 没问题**: WSL2 开发机配有代理，可通过代理访问 huggingface.co
 - **教训**: 当所有 connector mode 都出问题时，先用 `native` 模式隔离。不要假设 LMCache/CUDA 有问题。
 
 ### LMCache 验证状态
