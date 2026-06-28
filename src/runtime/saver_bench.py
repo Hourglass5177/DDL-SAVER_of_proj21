@@ -919,6 +919,7 @@ async def _run_matrix(args: argparse.Namespace) -> None:
 
     def _save():
         results_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
+        sys.stdout.flush()
 
     def _key(model, wl, clen, gpu_util, olen, mode):
         return f"{wl}|{clen}|{gpu_util}|{olen}|{mode}"
