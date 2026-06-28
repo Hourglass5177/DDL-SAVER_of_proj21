@@ -117,8 +117,10 @@ def _cleanup_gpu() -> None:
         pass
 
     for _ in range(3):
-        # Only kill known vLLM server patterns (safe, targeted)
-        for pat in ["vllm.entrypoints", "_vllm_serve_wsl"]:
+        # Only kill known vLLM server patterns (safe, targeted).
+        # VLLM::EngineCore is the multiprocessing worker that survives
+        # parent kill and holds GPU memory; must be killed explicitly.
+        for pat in ["vllm.entrypoints", "VLLM::EngineCore", "multiprocessing.resource_tracker"]:
             for pid_str in os.popen(f"pgrep -f '{pat}' 2>/dev/null").read().split():
                 try:
                     pid = int(pid_str)
@@ -135,7 +137,7 @@ def _cleanup_gpu() -> None:
                 os.kill(pid, signal.SIGKILL)
         except Exception:
             pass
-    time.sleep(2)
+    time.sleep(3)  # allow CUDA driver to asynchronously free GPU memory
 
 
 def _compression_config_for_preset(preset: str) -> dict:
@@ -1004,9 +1006,10 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             print(f"[matrix {et}] {wl} ctx={clen} gpu={gpu_util} "
                                   f"out={olen} mode={mode}", flush=True)
     
+                            proc = None
                             try:
                                 proc = _start_server(row_args)
-                            except RuntimeError as e:
+                            except Exception as e:
                                 print(f"[matrix] SERVER FAILED: {e}")
                                 errors += 1
                                 all_results.append({
@@ -1018,10 +1021,8 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                     "error": str(e)[:200], "skipped": "server_start_failed",
                                 })
                             _save()
-                            # Aggressive GPU cleanup after failure
-                            for pid in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
-                                try: os.kill(int(pid), signal.SIGKILL)
-                                except Exception: pass
+                            # Aggressive GPU cleanup after server start failure
+                            _cleanup_gpu()
                             time.sleep(5)
                             continue
 
@@ -1057,13 +1058,16 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             })
                             _save()
                         finally:
-                            try: proc.send_signal(signal.SIGTERM)
-                            except ProcessLookupError: pass
-                            try: proc.wait(timeout=15)
-                            except (subprocess.TimeoutExpired, ProcessLookupError):
-                                try: proc.kill()
+                            if proc is not None:
+                                try: proc.send_signal(signal.SIGTERM)
+                                except ProcessLookupError: pass
                                 except Exception: pass
-                                try: proc.wait(timeout=5)
+                                try: proc.wait(timeout=15)
+                                except (subprocess.TimeoutExpired, ProcessLookupError):
+                                    try: proc.kill()
+                                    except Exception: pass
+                                    try: proc.wait(timeout=5)
+                                    except Exception: pass
                                 except Exception: pass
                             if mode in ("saver", "saver-v2"):
                                 shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
