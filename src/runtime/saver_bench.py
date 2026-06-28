@@ -344,6 +344,9 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     )
     env = os.environ.copy()
     env["PYTHONPATH"] = str(_REPO_ROOT)
+    # AutoDL is in China — huggingface.co blocked by GFW, use domestic mirror.
+    # Server subprocess inherits its own env; must set explicitly.
+    env["HF_ENDPOINT"] = "https://hf-mirror.com"
     # Override HF cache path — system may have root-owned default
     _hf_cache = str(_REPO_ROOT / ".hf_cache")
     if os.path.isdir(_hf_cache):
@@ -402,6 +405,21 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     if not startup_detected:
         raise RuntimeError("Server startup timed out — no 'Application startup complete' in 180s")
 
+    # Drain server stdout in background to prevent pipe-buffer deadlock.
+    # MUST start BEFORE the HTTP readiness loop: vLLM may continue writing
+    # engine logs (especially from the EngineCore child process). If the
+    # 64 KB pipe buffer fills during the up-to-120s HTTP wait, the server
+    # blocks on write and never becomes ready.
+    import threading
+    def _drain_stdout():
+        try:
+            for _ in proc.stdout:
+                pass
+        except Exception:
+            pass
+    t = threading.Thread(target=_drain_stdout, daemon=True, name="srv-stdout-drain")
+    t.start()
+
     # Wait for actual HTTP readiness (health check with retry)
     import urllib.request
     http_ready = False
@@ -421,20 +439,6 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     print(f"[bench] Server HTTP ready ({startup_s:.0f}s)", flush=True)
     args._server_startup_s = startup_s
     args._server_pid = proc.pid
-
-    # Drain server stdout in background to prevent pipe-buffer deadlock.
-    # After startup detection, the server (and its EngineCore child) may
-    # continue writing logs. If the pipe buffer fills (64 KB default),
-    # the write blocks the server process → hang.
-    import threading
-    def _drain_stdout():
-        try:
-            for _ in proc.stdout:
-                pass
-        except Exception:
-            pass
-    t = threading.Thread(target=_drain_stdout, daemon=True, name="srv-stdout-drain")
-    t.start()
     return proc
 
 
@@ -708,6 +712,7 @@ async def _run_workload_phases(
             r["phase"] = phase.name
             all_results.append(r)
 
+    print(flush=True)  # newline after per-request dots
     # Validate output correctness
     validation = {}
     if warmup_output and recovery_output:
@@ -938,7 +943,7 @@ async def _run_matrix(args: argparse.Namespace) -> None:
             all_results = json.loads(results_path.read_text())
             for r in all_results:
                 c = r['config']
-                key = f"{c.get('workload','?')}|{c['context_len']}|{c['gpu_util']}|{c['output_len']}|{c['connector_mode']}"
+                key = f"{r['config'].get('model','?')}|{c.get('workload','?')}|{c['context_len']}|{c['gpu_util']}|{c['output_len']}|{c['connector_mode']}"
                 completed.add(key)
             print(f"[matrix] Resuming: {len(all_results)} rows already completed")
         except Exception:
@@ -952,7 +957,7 @@ async def _run_matrix(args: argparse.Namespace) -> None:
         sys.stdout.flush()
 
     def _key(model, wl, clen, gpu_util, olen, mode):
-        return f"{wl}|{clen}|{gpu_util}|{olen}|{mode}"
+        return f"{model}|{wl}|{clen}|{gpu_util}|{olen}|{mode}"
 
     total = 0; skipped = 0; errors = 0
     expected_total = len(models) * len(workloads) * len(context_lens) * len(gpu_utils) * len(output_lens) * len(modes)
@@ -1009,7 +1014,7 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 connector_mode=mode,
                                 workload=wl,
                                 port=18910 + ((total * 3) % 40),
-                                max_model_len=clen + 512,
+                                max_model_len=clen + max(512, olen + 256),
                                 max_num_seqs=args.max_num_seqs,
                                 lmcache_cpu_gb=args.lmcache_cpu_gb,
                                 wsl=args.wsl,
@@ -1017,7 +1022,8 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 seed=args.seed,
                                 _cfg=cfg,  # pass YAML config for model_params/saver_params
                             )
-                            row_args.max_model_len = min(row_args.max_model_len, clen + 512)
+                            # Clamp max_model_len to olen-aware margin (must be ≥ clen+olen)
+                            row_args.max_model_len = max(row_args.max_model_len, clen + olen + 256)
 
                             # Dynamic max_num_seqs: reduce concurrency to avoid OOM
                             max_model_blocks = row_args.max_model_len // 16
@@ -1067,68 +1073,68 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                     "phase": {"num_requests": 0, "num_success": 0, "num_errors": 1},
                                     "error": str(e)[:200], "skipped": "server_start_failed",
                                 })
-                            _save()
-                            # Aggressive GPU cleanup after server start failure
-                            _cleanup_gpu()
-                            time.sleep(5)
-                            continue
+                                _save()
+                                # Aggressive GPU cleanup after server start failure
+                                _cleanup_gpu()
+                                time.sleep(5)
+                                continue
 
-                        try:
-                            result = await asyncio.wait_for(
-                                _run_single_config(row_args), timeout=300)
-                            # Inject tag if provided
-                            if tag:
-                                result["tag"] = tag
-                            # Dump SAVERMetrics if available
                             try:
-                                from src.saver.telemetry.metrics_collector import SAVERMetrics
-                                result["saver_internal"] = SAVERMetrics.dump()
-                            except Exception:
-                                pass
-                            all_results.append(result)
-                            _save()
-                            print(json.dumps({
-                                "config": result["config"],
-                                "ok": result["phase"]["num_errors"] == 0,
-                                "exact_match": result["validation"].get("exact_match"),
-                                "ttft_ratio": result["metrics"]["ttft_ratio"],
-                                "cache_hit_warm": result["metrics"]["cache_hit_rate_warm"],
-                            }, ensure_ascii=False))
-                        except Exception as e:
-                            print(f"[matrix] RUNTIME ERROR: {e}")
-                            errors += 1
-                            all_results.append({
-                                "config": {"model": model, "workload": wl,
-                                           "context_len": clen, "gpu_util": gpu_util,
-                                           "output_len": olen, "connector_mode": mode,
-                                           "num_fillers": 0},
-                                "error": str(e)[:200], "skipped": "runtime_error",
-                            })
-                            _save()
-                        finally:
-                            if proc is not None:
-                                # Process-group termination (process-group):
-                                # SIGTERM entire group → wait 15s → SIGKILL if alive
+                                result = await asyncio.wait_for(
+                                    _run_single_config(row_args), timeout=300)
+                                # Inject tag if provided
+                                if tag:
+                                    result["tag"] = tag
+                                # Dump SAVERMetrics if available
                                 try:
-                                    os.killpg(proc.pid, signal.SIGTERM)
-                                except (ProcessLookupError, OSError):
-                                    try: proc.send_signal(signal.SIGTERM)
-                                    except ProcessLookupError: pass
-                                try: proc.wait(timeout=15)
-                                except (subprocess.TimeoutExpired, ProcessLookupError):
+                                    from src.saver.telemetry.metrics_collector import SAVERMetrics
+                                    result["saver_internal"] = SAVERMetrics.dump()
+                                except Exception:
+                                    pass
+                                all_results.append(result)
+                                _save()
+                                print(json.dumps({
+                                    "config": result["config"],
+                                    "ok": result["phase"]["num_errors"] == 0,
+                                    "exact_match": result["validation"].get("exact_match"),
+                                    "ttft_ratio": result["metrics"]["ttft_ratio"],
+                                    "cache_hit_warm": result["metrics"]["cache_hit_rate_warm"],
+                                }, ensure_ascii=False))
+                            except Exception as e:
+                                print(f"[matrix] RUNTIME ERROR: {e}")
+                                errors += 1
+                                all_results.append({
+                                    "config": {"model": model, "workload": wl,
+                                               "context_len": clen, "gpu_util": gpu_util,
+                                               "output_len": olen, "connector_mode": mode,
+                                               "num_fillers": 0},
+                                    "error": str(e)[:200], "skipped": "runtime_error",
+                                })
+                                _save()
+                            finally:
+                                if proc is not None:
+                                    # Process-group termination (process-group):
+                                    # SIGTERM entire group → wait 15s → SIGKILL if alive
                                     try:
-                                        os.killpg(proc.pid, signal.SIGKILL)
+                                        os.killpg(proc.pid, signal.SIGTERM)
                                     except (ProcessLookupError, OSError):
-                                        try: proc.kill()
+                                        try: proc.send_signal(signal.SIGTERM)
+                                        except ProcessLookupError: pass
+                                    try: proc.wait(timeout=15)
+                                    except (subprocess.TimeoutExpired, ProcessLookupError):
+                                        try:
+                                            os.killpg(proc.pid, signal.SIGKILL)
+                                        except (ProcessLookupError, OSError):
+                                            try: proc.kill()
+                                            except Exception: pass
+                                        try: proc.wait(timeout=10)
                                         except Exception: pass
-                                    try: proc.wait(timeout=10)
-                                    except Exception: pass
-                            if mode in ("saver", "saver-v2"):
-                                shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
-                                shutil.rmtree("tmp/saver_ssd", ignore_errors=True)
-                            # Aggressive multi-round GPU cleanup
-                            _cleanup_gpu()
-                            time.sleep(5)
+                                if mode in ("saver", "saver-v2"):
+                                    shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
+                                    shutil.rmtree("tmp/saver_ssd", ignore_errors=True)
+                                # Aggressive multi-round GPU cleanup
+                                _cleanup_gpu()
+                                time.sleep(5)
 
     _save()
     print(f"\n[matrix] DONE: {len(all_results)} rows "
