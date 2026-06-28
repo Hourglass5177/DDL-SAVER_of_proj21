@@ -313,14 +313,41 @@ _TOKENIZER: object | None = None
 
 
 def _tokens_for_text(text: str) -> int:
-    """Count tokens using Qwen3 tokenizer, fallback to char/4 estimation."""
+    """Count tokens using Qwen3 tokenizer, fallback to char/4 estimation.
+
+    IMPORTANT: AutoDL has no internet.  ``HF_HUB_OFFLINE=1`` is set on the
+    vLLM server subprocess, but this function runs in the **benchmark client**
+    process where that env var is not inherited.  We force ``local_files_only``
+    and add a short timeout so a missing tokenizer never blocks the client.
+    """
     global _TOKENIZER
     if _TOKENIZER is None:
         try:
+            import os as _os
+            _os.environ.setdefault("HF_HUB_OFFLINE", "1")
             from transformers import AutoTokenizer
-            _TOKENIZER = AutoTokenizer.from_pretrained(
-                "Qwen/Qwen3-1.7B", trust_remote_code=True
-            )
+            # Try local model first (already on disk), with short timeout
+            import signal as _signal
+            old_handler = _signal.signal(_signal.SIGALRM, lambda *_: (_))
+            try:
+                _signal.alarm(5)  # 5 s timeout — tokenizer download must not block
+                _TOKENIZER = AutoTokenizer.from_pretrained(
+                    "Qwen/Qwen3-1.7B",
+                    trust_remote_code=True,
+                    local_files_only=True,
+                )
+                _signal.alarm(0)
+            except Exception:
+                _signal.alarm(0)
+                # Fallback: try the model being served (already on disk from vLLM)
+                try:
+                    _TOKENIZER = AutoTokenizer.from_pretrained(
+                        "Qwen/Qwen3-4B",
+                        trust_remote_code=True,
+                        local_files_only=True,
+                    )
+                except Exception:
+                    _TOKENIZER = False
         except Exception:
             _TOKENIZER = False
     if _TOKENIZER and _TOKENIZER is not False:

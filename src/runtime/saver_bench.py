@@ -84,13 +84,26 @@ _MODEL_BYTES_PER_TOKEN: dict[str, dict[str, Any]] = {
 }
 
 def _model_params(model_id: str, yaml_model_params: dict = None) -> dict:
-    """Look up model parameters from YAML config first, then hardcoded table."""
+    """Look up model parameters from YAML config first, then hardcoded table.
+
+    Canonicalises model_id to handle HF-format names ('Qwen/Qwen3-4B'),
+    local paths, and HF cache snapshots ('...models--Qwen--Qwen3-4B/...').
+    """
+    # Normalise path-style model_id to HF-style for matching
+    def _norm(s: str) -> str:
+        # Convert HF cache path to HF model name
+        # ".../models--Org--Model/snapshots/hash" → "Org/Model"
+        # Also handles double-dash as fallback separator
+        return s.replace("--", "/")
+
+    model_norm = _norm(model_id)
+
     if yaml_model_params:
         for key, params in yaml_model_params.items():
-            if key in model_id or model_id in key:
+            if key in model_norm or model_norm in key:
                 return params
     for key, params in _MODEL_BYTES_PER_TOKEN.items():
-        if key in model_id or model_id in key:
+        if key in model_norm or model_norm in key:
             return params
     import sys
     print(f"[WARNING] unknown model {model_id} — using 0.6B params as fallback", file=sys.stderr)
@@ -408,6 +421,20 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     print(f"[bench] Server HTTP ready ({startup_s:.0f}s)", flush=True)
     args._server_startup_s = startup_s
     args._server_pid = proc.pid
+
+    # Drain server stdout in background to prevent pipe-buffer deadlock.
+    # After startup detection, the server (and its EngineCore child) may
+    # continue writing logs. If the pipe buffer fills (64 KB default),
+    # the write blocks the server process → hang.
+    import threading
+    def _drain_stdout():
+        try:
+            for _ in proc.stdout:
+                pass
+        except Exception:
+            pass
+    t = threading.Thread(target=_drain_stdout, daemon=True, name="srv-stdout-drain")
+    t.start()
     return proc
 
 
@@ -663,7 +690,7 @@ async def _run_workload_phases(
                     e2el_s=r["e2el_s"],
                     is_warm=is_warm,
                 )
-                if phase.name == "warmup" and phase_idx == 0:
+                if "warmup" in phase.name and phase_idx == 0:
                     warmup_output = r["output_text"]
                 if phase.validate_output:
                     recovery_output = r["output_text"]
@@ -791,7 +818,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     t_start = time.perf_counter()
 
     model_name = args.model.split("/")[-1].lower()
-    timeout = aiohttp.ClientTimeout(total=120, connect=10)
+    timeout = aiohttp.ClientTimeout(total=600, connect=10, sock_read=300)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         phase_result = await _run_workload_phases(
             session, f"http://127.0.0.1:{args.port}",
@@ -918,7 +945,10 @@ async def _run_matrix(args: argparse.Namespace) -> None:
             all_results = []
 
     def _save():
-        results_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
+        # Atomic write: write to temp file, then rename — survives process kill mid-write
+        tmp_path = results_path.with_suffix(results_path.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
+        os.replace(tmp_path, results_path)  # atomic on POSIX
         sys.stdout.flush()
 
     def _key(model, wl, clen, gpu_util, olen, mode):
@@ -1135,7 +1165,7 @@ def _parse_args():
     p.add_argument("--gpu-memory-utilization", "--gpu", type=float, default=None)
     p.add_argument("--output-len", type=int, default=None)
     p.add_argument("--connector-mode", default=None,
-                   choices=["saver", "saver-v2", "lmcache-cpu", "apc"])
+                   choices=["saver", "saver-v2", "lmcache-cpu", "apc", "native"])
     p.add_argument("--max-num-seqs", type=int, default=None)
     p.add_argument("--max-model-len", type=int, default=None)
     p.add_argument("--lmcache-cpu-gb", type=float, default=None)
