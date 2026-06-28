@@ -39,6 +39,7 @@ class CpuTensorPayloadStore:
     _allocator: object | None = None
     _pinned: set[str] = set()
     _compression_config: object | None = None  # set via __init__
+    _enable_packed_payload: bool = True        # gate _save_direct_packed_layer
 
     def __init__(
         self,
@@ -47,6 +48,7 @@ class CpuTensorPayloadStore:
         capacity_bytes: int = 0,
         allocator: object | None = None,
         compression_config: object | None = None,
+        enable_packed_payload: bool = False,
     ):
         self.root = root
         self._complete_cache: dict[str, bool] = {}
@@ -59,6 +61,8 @@ class CpuTensorPayloadStore:
                 self.__class__._evict_to_capacity()
         if compression_config is not None:
             self.__class__._compression_config = compression_config
+        if enable_packed_payload:
+            self.__class__._enable_packed_payload = True
 
     def set_known_layers(self, layer_names: list[str]) -> None:
         with self._lock:
@@ -86,12 +90,14 @@ class CpuTensorPayloadStore:
                     old_bytes = _payload_nbytes(old_packed)
                     self.__class__._used_bytes -= old_bytes
                     self.__class__._sizes[storage_key] -= old_bytes
+                    _free_any(old_packed, self.__class__._allocator)
                 # Remove old per-layer entry if present
                 old = payload_layers.pop(layer_name, None)
                 if old is not None:
                     old_bytes = _payload_nbytes(old)
                     self.__class__._used_bytes -= old_bytes
                     self.__class__._sizes[storage_key] -= old_bytes
+                    _free_if_allocator_backed(old, self.__class__._allocator)
                 payload_layers[layer_name] = compressed
                 nbytes = payload_layers[layer_name][0].storage_bytes + \
                          payload_layers[layer_name][1].storage_bytes
@@ -102,7 +108,8 @@ class CpuTensorPayloadStore:
                 self.__class__._bump_version()
             return True
 
-        if self.__class__._save_direct_packed_layer(storage_key, layer_name, cpu_tensor):
+        if (self.__class__._enable_packed_payload
+                and self.__class__._save_direct_packed_layer(storage_key, layer_name, cpu_tensor)):
             return True
 
         # Use LMCache PinMemoryAllocator when available (DMA-fast GPU xfer).
@@ -125,12 +132,9 @@ class CpuTensorPayloadStore:
 
         with self._lock:
             payload_layers = self.__class__._payloads[storage_key]
-            packed = payload_layers.pop("_packed", None)
-            if packed is not None:
-                packed_bytes = _payload_nbytes(packed)
-                self.__class__._used_bytes -= packed_bytes
-                self.__class__._sizes[storage_key] -= packed_bytes
-                _free_any(packed, alloc)
+            # Do NOT destroy an existing packed buffer — layers already written
+            # into it would be lost.  Keep partial packed buffers intact and
+            # save the current layer as a per-layer entry alongside it.
             old = payload_layers.get(layer_name)
             if old is not None:
                 old_bytes = _payload_nbytes(old)
@@ -312,6 +316,16 @@ class CpuTensorPayloadStore:
                 return False
             packed = _PackedPayload(mem, layer_order, layer_shapes)
             nbytes = _payload_nbytes(packed)
+            # Remove per-layer entries to avoid double-counting:
+            # the packed buffer replaces them; their sizes must be
+            # subtracted before adding the packed buffer size.
+            for name in layer_order:
+                old = layers.pop(name, None)
+                if old is not None:
+                    old_bytes = _payload_nbytes(old)
+                    self.__class__._sizes[storage_key] -= old_bytes
+                    self.__class__._used_bytes -= old_bytes
+                    _free_if_allocator_backed(old, self.__class__._allocator)
             self.__class__._payloads[storage_key]["_packed"] = packed
             self.__class__._sizes[storage_key] += nbytes
             self.__class__._used_bytes += nbytes
@@ -368,6 +382,7 @@ class CpuTensorPayloadStore:
             cls._used_bytes = 0
             cls._stored_token_ids = None
             cls._allocator = None
+            cls._enable_packed_payload = True
             cls._pinned.clear()
             cls._bump_version()
 
@@ -547,7 +562,14 @@ def _payload_tensor(payload: object) -> torch.Tensor:
 
 
 def _free_if_allocator_backed(payload: object, allocator: object | None) -> None:
-    """Free allocator-backed payloads; no-op for clone()-based ones."""
+    """Free allocator-backed payloads; no-op for clone()-based ones.
+
+    Only frees through the payload's own parent_allocator.  Clone-backed
+    TensorMemoryObj instances have ``parent_allocator=None`` and are
+    garbage-collected by Python — passing them to a class-level
+    PinMemoryAllocator would register heap addresses in the pinned
+    AddressManager free list, corrupting it.
+    """
     if allocator is None:
         return
     if hasattr(payload, "parent_allocator") and payload.parent_allocator is not None:
@@ -555,16 +577,15 @@ def _free_if_allocator_backed(payload: object, allocator: object | None) -> None
             payload.parent_allocator.free(payload)
         except Exception:
             pass
-        return
-    if hasattr(payload, "tensor") and callable(getattr(allocator, "free", None)):
-        try:
-            allocator.free(payload)
-        except Exception:
-            pass
 
 
 def _free_any(payload: object, class_allocator: object | None = None) -> None:
-    """Try to free a payload through its parent allocator or class-level allocator."""
+    """Try to free a payload through its parent allocator or class-level allocator.
+
+    Only falls back to the class-level allocator when the payload's
+    ``parent_allocator`` already points to it (confirms allocator ownership).
+    Clone-backed TensorMemoryObj (``parent_allocator=None``) is safely skipped.
+    """
     if isinstance(payload, _PackedPayload):
         payload = payload.memory_obj
     # First try the payload's own parent_allocator
@@ -575,8 +596,11 @@ def _free_any(payload: object, class_allocator: object | None = None) -> None:
             return
         except Exception:
             pass
-    # Fall back to class-level allocator (PinMemoryAllocator path)
-    if class_allocator is not None and callable(getattr(class_allocator, "free", None)):
+    # Fall back to class-level allocator ONLY when the payload
+    # demonstrably belongs to it (parent_allocator is the class allocator).
+    if (class_allocator is not None
+            and callable(getattr(class_allocator, "free", None))
+            and getattr(payload, "parent_allocator", None) is class_allocator):
         try:
             class_allocator.free(payload)
         except Exception:

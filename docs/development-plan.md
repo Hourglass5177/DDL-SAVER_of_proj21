@@ -14,7 +14,7 @@ SAVER-on-LMCache主线：LMCache提供存储管线（数据面），SAVER提供�
 - **三级全链路**：GPU→CPU驱逐 + CPU→SSD降级均已触发验证
 - **32MB CPU pool**（HotMigrate式）强制频繁驱逐
 - exact_match=true（全部配置）
-- **multi_layer_kv_transfer**：独立CUDA round-trip通过(3/3)，WSL2自动关闭，原生Linux自动启用
+- **multi_layer_kv_transfer**：独立CUDA round-trip通过(3/3)，WSL2自动关闭，AutoDL原生Linux自动启用
 
 ## P0.5：KV Cache压缩 ✅
 

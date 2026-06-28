@@ -79,13 +79,13 @@ _payload_nbytes()识别压缩payload → storage_bytes替代原始大小
 ## 剩余风险
 
 1. **SSD长压测未做**：SSD降级已触发(demote>0)，但未做长时间持续压测
-2. **原生Linux未验证**：所有数据来自WSL2 8GB，原生Linux 16GB应该更好但未跑
+2. **正式矩阵待跑**：WSL2开发验证通过，AutoDL RTX 4090 24GB原生Linux已就绪，全量矩阵待执行
 3. **消融实验未跑**：队友策略层调优中，等完成后一次性跑全消融矩阵
-4. **multi_layer_kv_transfer WSL2限制**：WDDM驱动不可修复，原生Linux预期正常
+4. **multi_layer_kv_transfer**：WSL2上WDDM驱动CUDA hang（不可修复），AutoDL原生Linux上自动启用，预期正常
 5. **Ghost产量偏低**：ghost tracker pop机制限制，8/106请求。通过更多轮次和多workload可提升
 
 ## 下一步
 
-1. 原生Linux全量矩阵（优先级最高）
+1. AutoDL RTX 4090 原生Linux全量矩阵（优先级最高）
 2. 消融实验（队友策略稳定后）
 3. 比赛PPT + 演示视频

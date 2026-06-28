@@ -64,25 +64,38 @@ _MODEL_BYTES_PER_TOKEN: dict[str, dict[str, Any]] = {
         "model_mib": 1229,
         "num_layers": 28,
         "num_kv_heads": 8,
-        "head_dim": 128,
-        "bytes_per_token": 28 * 8 * 128 * 2 * 2,  # layers × heads × dim × KV × fp16
+        "head_dim": 64,      # hidden_size=1024, attn_heads=16
+        "bytes_per_token": 28 * 8 * 64 * 2 * 2,   # 56 KB/tok
     },
     "Qwen/Qwen3-1.7B": {
         "model_mib": 3482,
         "num_layers": 28,
-        "num_kv_heads": 12,
-        "head_dim": 128,
-        "bytes_per_token": 28 * 12 * 128 * 2 * 2,
+        "num_kv_heads": 8,   # GQA: 8 KV heads for 16 attn heads
+        "head_dim": 128,     # hidden_size=2048
+        "bytes_per_token": 28 * 8 * 128 * 2 * 2,  # 112 KB/tok
+    },
+    "Qwen/Qwen3-4B": {
+        "model_mib": 8192,
+        "num_layers": 36,
+        "num_kv_heads": 8,   # GQA: 8 KV heads for 32 attn heads
+        "head_dim": 80,       # hidden_size=2560
+        "bytes_per_token": 36 * 8 * 80 * 2 * 2,   # 90 KB/tok
     },
 }
 
-def _model_params(model_id: str) -> dict:
+def _model_params(model_id: str, yaml_model_params: dict = None) -> dict:
+    """Look up model parameters from YAML config first, then hardcoded table."""
+    if yaml_model_params:
+        for key, params in yaml_model_params.items():
+            if key in model_id or model_id in key:
+                return params
     for key, params in _MODEL_BYTES_PER_TOKEN.items():
         if key in model_id or model_id in key:
             return params
     import sys
     print(f"[WARNING] unknown model {model_id} — using 0.6B params as fallback", file=sys.stderr)
-    return _MODEL_BYTES_PER_TOKEN["Qwen/Qwen3-0.6B"]
+    fallback = yaml_model_params or _MODEL_BYTES_PER_TOKEN
+    return fallback.get("Qwen/Qwen3-0.6B", _MODEL_BYTES_PER_TOKEN["Qwen/Qwen3-0.6B"])
 
 
 def _cleanup_gpu() -> None:
@@ -156,12 +169,13 @@ def _gpu_mib() -> int:
     return 8188  # fallback for WSL2 / headless environments
 
 
-def _fillers_for_config(gpu_util: float, context_len: int, model_id: str) -> int:
+def _fillers_for_config(gpu_util: float, context_len: int, model_id: str,
+                        model_params_yaml: dict = None) -> int:
     """Compute filler count to fill GPU KV cache leaving 2-block margin.
 
     Depends on gpu_util, context_len, and model bytes_per_token.
     """
-    mp = _model_params(model_id)
+    mp = _model_params(model_id, model_params_yaml)
     gpu_mib = _gpu_mib()
     gpu_cache_bytes = gpu_util * gpu_mib * 1024 * 1024
     model_bytes = mp["model_mib"] * 1024 * 1024
@@ -188,8 +202,16 @@ def _build_server_cmd(
     enable_prefix_caching: bool = False,
     enable_compression: bool = False,
     compression_preset: str = "per_tensor",
+    ablation: str = "",
+    saver_params: dict = None,
+    model_params: dict = None,
 ) -> list[str]:
-    """Build vLLM server command with SAVER or baseline connector."""
+    """Build vLLM server command with SAVER or baseline connector.
+
+    ablation: one of '', 'no_ghost_ftrl', 'no_admission', 'no_force_eviction', 'no_mlt'
+    saver_params: dict of SAVER strategy engine parameters (from YAML config)
+    model_params: dict of per-model hardware parameters (bytes_per_token, etc.)
+    """
     served = model.split("/")[-1].lower()
     # Build compression config dict for the selected preset
     cc = _compression_config_for_preset(compression_preset) if enable_compression else {}
@@ -227,16 +249,34 @@ def _build_server_cmd(
             if connector_mode == "saver-v2"
             else "src.integration.vllm.connector"
         )
+        extra_cfg = {
+            "cpu_capacity_bytes": cpu_bytes,
+            "ssd_capacity_bytes": int(cpu_bytes * 2),
+            "enable_ssd": True,
+        }
+        if cc:
+            extra_cfg["compression"] = cc
+        # Inject SAVER strategy engine parameters (all configurable, no hardcoding)
+        if saver_params:
+            for k, v in saver_params.items():
+                extra_cfg.setdefault(k, v)
+        # Inject model params for auto-scaling
+        if model_params:
+            extra_cfg["model_params_mib"] = model_params.get("model_mib", 0)
+        # Ablation flags: injected directly into kv_connector_extra_config
+        if ablation == "no_mlt":
+            extra_cfg["enable_multi_layer_transfer"] = False
+        elif ablation == "no_ghost_ftrl":
+            extra_cfg["no_ghost_ftrl"] = True
+        elif ablation == "no_admission":
+            extra_cfg["no_admission"] = True
+        elif ablation == "no_force_eviction":
+            extra_cfg["no_force_eviction"] = True
         kv_config = {
             "kv_connector": connector_name,
             "kv_connector_module_path": connector_module,
             "kv_role": "kv_both",
-            "kv_connector_extra_config": {
-                "cpu_capacity_bytes": cpu_bytes,
-                "ssd_capacity_bytes": int(cpu_bytes * 2),
-                "enable_ssd": True,
-                **({"compression": cc} if cc else {}),
-            },
+            "kv_connector_extra_config": extra_cfg,
         }
     elif connector_mode == "lmcache-cpu":
         kv_config = {
@@ -267,6 +307,10 @@ def _build_server_cmd(
 
 def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     _cleanup_gpu()  # kill zombie vLLM processes before starting
+    cfg = getattr(args, '_cfg', {})
+    saver_params = cfg.get("saver_params", {})
+    model_params_yaml = cfg.get("model_params", {})
+    mp = _model_params(args.model, model_params_yaml)
     cmd = _build_server_cmd(
         model=args.model,
         port=args.port,
@@ -279,9 +323,17 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         enable_prefix_caching=args.enable_prefix_caching,
         enable_compression=getattr(args, 'compression', False),
         compression_preset=getattr(args, 'compression_config', 'default'),
+        ablation=getattr(args, 'ablation', ''),
+        saver_params=saver_params,
+        model_params=mp,
     )
     env = os.environ.copy()
     env["PYTHONPATH"] = str(_REPO_ROOT)
+    # Override HF cache path — system may have root-owned default
+    _hf_cache = str(_REPO_ROOT / ".hf_cache")
+    if os.path.isdir(_hf_cache):
+        env["HF_HOME"] = _hf_cache
+        env["HUGGINGFACE_HUB_CACHE"] = os.path.join(_hf_cache, "hub")
     # SAVER relies on class-level state sharing between scheduler and worker.
     # vLLM V1 normally runs them in separate processes, which breaks SAVER's
     # catalog and payload store. Single-process mode is REQUIRED on all platforms.
@@ -296,11 +348,20 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     )
     t0 = time.perf_counter()
     startup_detected = False
+    server_log: list[str] = []
     while time.perf_counter() - t0 < 180:
         line = proc.stdout.readline()
+        server_log.append(line)
+        # Capture vLLM errors for diagnosis
+        if "ERROR" in line or "Traceback" in line or "Exception" in line or "HTTP 500" in line:
+            print(f"  [srv] {line.rstrip()[-200:]}", flush=True)
         if not line:
             rc = proc.poll()
             if rc is not None:
+                # Server died — dump last 10 lines for diagnosis
+                print(f"[bench] Server early exit (rc={rc}) — last 10 lines:", flush=True)
+                for l in server_log[-10:]:
+                    print(f"  {l.rstrip()[:200]}", flush=True)
                 remaining = proc.stdout.read() if proc.stdout else ""
                 # Check GPU state for diagnostics
                 gpu_free = "?"
@@ -589,10 +650,6 @@ async def _run_workload_phases(
 
             if r.get("success"):
                 is_warm = (phase.validate_output)
-                # Use actual cached_tokens from vLLM response.
-                # vLLM 0.23.0 streaming API omits cached_tokens when 0
-                # (known bug — see docs/handoff/common-mistakes.md §1.1).
-                # The monkey-patch + --enable-prompt-tokens-details fixes this.
                 actual_cached = r.get("cached_tokens", 0)
                 metrics.record_request(
                     rid=rid,
@@ -608,6 +665,10 @@ async def _run_workload_phases(
                 if phase.validate_output:
                     recovery_output = r["output_text"]
             else:
+                err_msg = r.get("error", "unknown")
+                # Log first few errors for diagnosis
+                if req_idx < 3:
+                    print(f"  [!] {phase.name}[{req_idx}] error: {err_msg[:200]}", flush=True)
                 metrics.record_request(
                     rid=rid, prompt_tokens=0, completion_tokens=0,
                     cached_tokens=0, ttft_s=0, e2el_s=0, is_warm=False,
@@ -694,8 +755,9 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
 
     else:  # prefix_reuse (default)
         from src.integration.vllm.saver_workload import build_prefix_reuse_workload
+        yaml_mp = getattr(args, '_cfg', {}).get('model_params', {})
         fillers = _fillers_for_config(
-            args.gpu_memory_utilization, args.context_len, args.model
+            args.gpu_memory_utilization, args.context_len, args.model, yaml_mp
         )
         workload = build_prefix_reuse_workload(
             filler_tokens=args.context_len,
@@ -704,7 +766,8 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     # Compute max GPU tokens for context extension metric
-    mp = _model_params(args.model)
+    yaml_mp = getattr(args, '_cfg', {}).get('model_params', {})
+    mp = _model_params(args.model, yaml_mp)
     gpu_mib = _gpu_mib()
     gpu_cache_bytes = args.gpu_memory_utilization * gpu_mib * 1024 * 1024
     model_bytes = mp["model_mib"] * 1024 * 1024
@@ -878,7 +941,8 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 continue
 
                             # OOM guard: check if KV cache can hold context + fillers
-                            mp = _model_params(model)
+                            yaml_mp = cfg.get("model_params", {})
+                            mp = _model_params(model, yaml_mp)
                             gpu_cache_mib = gpu_util * _gpu_mib()
                             kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
                             kv_cache_bytes = kv_cache_mib * 1024 * 1024
@@ -928,6 +992,7 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 wsl=args.wsl,
                                 enable_prefix_caching=(mode == "apc"),
                                 seed=args.seed,
+                                _cfg=cfg,  # pass YAML config for model_params/saver_params
                             )
                             row_args.max_model_len = min(row_args.max_model_len, clen + 512)
     

@@ -21,14 +21,20 @@ class SAVEREvictionEngine:
     """
 
     def __init__(self, sample_size: int = 64, update_interval: int = 5,
-                 cold_start_steps: int = 100, exploration_rate: float = 0.15):
+                 cold_start_steps: int = 100, exploration_rate: float = 0.15,
+                 *,
+                 ftrl_eta: float = 0.10,
+                 ftrl_num_groups: int = 3,
+                 ghost_max_registry: int = 512,
+                 ghost_blame_top_k: int = 3):
         self.sample_size = sample_size
         self.update_interval = update_interval
         self.cold_start_steps = cold_start_steps
         self.exploration_rate = exploration_rate
 
-        self.ghosts = GhostTracker()
-        self.ftrl = FTRLLearner(num_groups=3)
+        self.ghosts = GhostTracker(max_registry=ghost_max_registry,
+                                   blame_top_k=ghost_blame_top_k)
+        self.ftrl = FTRLLearner(num_groups=ftrl_num_groups, eta=ftrl_eta)
         self._eviction_counter: int = 0
         self._current_step: int = 0
 

@@ -64,3 +64,7 @@ vllm_kv_connector_v1_reference.md
 lmcache_connector_v1.py
 lmcache_lookup_hash_data_format.md
 CLAUDE-UBUNTU.md
+
+.hf_cache/
+.ref/
+scripts/run_phase_a_smoke.sh

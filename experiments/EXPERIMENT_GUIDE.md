@@ -37,9 +37,9 @@ export PYTHONPATH=.:$PYTHONPATH
 
 # 验证环境
 python -m pytest tests/test_saver -q    # 必须85 passed
-/usr/lib/wsl/lib/nvidia-smi             # WSL2下检查GPU
+nvidia-smi                              # AutoDL原生Linux检查GPU
 # 或
-nvidia-smi                              # 原生Linux下检查GPU
+/usr/lib/wsl/lib/nvidia-smi             # WSL2下检查GPU
 
 # 强制清理GPU残留（如果之前跑过测试）
 fuser -k /dev/nvidia*
@@ -57,7 +57,7 @@ python src/runtime/saver_bench.py [options]
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `--model` | str | `Qwen/Qwen3-1.7B` | 模型ID |
+| `--model` | str | `Qwen/Qwen3-4B` | 模型ID（主力4B，8B在24GB GPU OOM） |
 | `--context-len` | int | — | 上下文长度（tokens） |
 | `--gpu-memory-utilization` / `--gpu` | float | — | GPU显存利用率 |
 | `--output-len` | int | — | 输出长度（tokens） |
@@ -142,6 +142,9 @@ python src/runtime/saver_bench.py [options]
 python -m pytest -q                          # 必须85 passed
 
 # 2. 快速smoke（1个配置，约3分钟）
+# AutoDL原生Linux:
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
+# WSL2开发环境:
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
 
 # 预期结果: exact_match=true, num_success>=2, pt_files_added=0
@@ -152,13 +155,12 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
 ```bash
 # 验证三级全链路和驱逐
 python src/runtime/saver_bench.py \
-    --model Qwen/Qwen3-1.7B \
+    --model Qwen/Qwen3-4B \
     --context-len 2048 \
-    --gpu-memory-utilization 0.55 \
+    --gpu-memory-utilization 0.40 \
     --output-len 16 \
     --connector-mode saver-v2 \
-    --workload tier_stress \
-    --wsl
+    --workload tier_stress
 
 # 预期: eviction>0, demote>0, ghost_hits>0, exact_match=true
 ```
@@ -167,14 +169,13 @@ python src/runtime/saver_bench.py \
 
 ```bash
 python src/runtime/saver_bench.py \
-    --model Qwen/Qwen3-1.7B \
+    --model Qwen/Qwen3-4B \
     --context-len 2048 \
-    --gpu-memory-utilization 0.55 \
+    --gpu-memory-utilization 0.40 \
     --output-len 16 \
     --connector-mode saver-v2 \
     --workload multi_round \
-    --compression \
-    --wsl
+    --compression
 
 # 预期: ghost_hits>0, ftrl_updates>0, exact_match=true
 ```
@@ -183,31 +184,31 @@ python src/runtime/saver_bench.py \
 
 ```bash
 python src/runtime/saver_bench.py --matrix --quick \
-    --tag baseline-v1 --output-dir tmp/saver_bench/baseline --wsl
+    --tag baseline-v1 --output-dir tmp/saver_bench/baseline
 
-# 预期: 约9个配置, 0 server_start_failed, exact_match全部true
+# 预期: 约36个配置, 0 server_start_failed, exact_match全部true
 ```
 
 ### 4.5 第五步：完整矩阵
 
 ```bash
 python src/runtime/saver_bench.py --matrix \
-    --tag full-v1 --output-dir tmp/saver_bench/full --wsl
+    --tag full-v1 --output-dir tmp/saver_bench/full
 ```
 
 ### 4.6 第六步：压缩对比
 
 ```bash
 # 无压缩基线
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl \
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
     --tag no-compress
 
 # KIVI压缩
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl \
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
     --compression --tag with-kivi
 
 # 激进4-bit
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl \
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
     --compression --compression-config aggressive --tag with-aggressive
 ```
 
@@ -239,21 +240,24 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl \
 4. 必须包含外部基线（lmcache-cpu, apc, native）
 5. 单个配置间必须彻底清理GPU
 
-## 六、WSL2 vs 原生Linux 差异
+## 六、开发环境(WSL2) vs 正式验证环境(AutoDL) 差异
 
-| 项目 | WSL2 | 原生Linux |
-|------|------|----------|
-| GPU驱动 | WDDM（半虚拟化） | 原生CUDA驱动 |
-| multi_layer_kv_transfer | **不可用**（CUDA hang），自动关闭 | **自动启用**，性能更好 |
-| GPU清理 | 需要多轮fuser+pgrep杀进程 | 通常一次SIGTERM足够 |
+| 项目 | WSL2（开发） | AutoDL原生Linux（正式验证） |
+|------|-------------|---------------------------|
+| GPU | RTX 4060 Laptop 8GB | **RTX 4090 24GB** |
+| RAM | 16GB | **90GB** |
+| SSD | 本地NVMe | **7TB NVMe** |
+| GPU驱动 | WDDM（半虚拟化） | 原生CUDA驱动 580.82 (CUDA 13.0) |
+| multi_layer_kv_transfer | **不可用**（CUDA hang），自动关闭 | **已绕过**（CUDA 13.0+r580 hang），改BatchedCppCopyAdapter |
+| GPU清理 | 需要多轮fuser+pgrep杀进程 | 通常fuser -k就够了 |
 | 模型加载 | 较慢 | 较快 |
 | nvidia-smi | `/usr/lib/wsl/lib/nvidia-smi` | `nvidia-smi` |
 | `--wsl` flag | 需要 | 不需要（自动检测） |
 | 环境变量 | 需要`VLLM_HOST_IP=127.0.0.1`等 | 不需要特殊env vars |
 | `VLLM_ENABLE_V1_MULTIPROCESSING=0` | 需要 | 需要（跨平台统一） |
-| 最大context | 受8GB显存限制 | 16GB可跑更大context |
+| 最大context | 受8GB显存限制（~4096） | 4B下ctx≤8192 (gpu=0.50)，大部分场景4096 |
 | 压缩功能 | 可用 | 可用 |
-| Ghost+FTRL | 可用 | 可用（预期驱逐更多） |
+| Ghost+FTRL | 可用 | 可用（通过低gpu_util制造等效高压） |
 
 ### 6.1 WSL2特有步骤
 
@@ -265,10 +269,10 @@ sleep 2
 python src/runtime/saver_bench.py ... --wsl
 ```
 
-### 6.2 原生Linux特有步骤
+### 6.2 AutoDL原生Linux步骤
 
 ```bash
-# 原生Linux下不需要--wsl
+# AutoDL原生Linux下不需要--wsl
 # multi_layer_kv_transfer自动启用（更快）
 python src/runtime/saver_bench.py ...         # 不加--wsl
 # GPU清理简单
@@ -357,7 +361,7 @@ echo $PYTHONPATH
 当前矩阵配置（`src/runtime/saver_bench.py`）:
 
 ```python
-_MATRIX_MODELS = ["Qwen/Qwen3-1.7B"]
+_MATRIX_MODELS = ["Qwen/Qwen3-4B"]
 _MATRIX_CONTEXT_LENS = [2048, 4096, 8192]
 _MATRIX_GPU_UTILS = [0.55, 0.65, 0.75]
 _MATRIX_OUTPUT_LENS = [16, 128]

@@ -83,11 +83,11 @@ connector_v2.py ──► CpuTensorPayloadStore ──► PinMemoryAllocator
 ## 已验证
 
 ```bash
-python -m pytest -q     # 39 passed
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
+python -m pytest -q     # 85 passed
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
 # 12/12 success, exact_match=true, pt_files_added=0
 
-python src/runtime/saver_bench.py --workload tier_stress --connector-mode saver-v2 --wsl
+python src/runtime/saver_bench.py --workload tier_stress --connector-mode saver-v2
 # eviction=4, demote=4, ghost=8, ftrl=8, 精确匹配
 ```
 

@@ -1,20 +1,28 @@
 # 进度记录索引
 
-## 最新进展（2026-06-27深夜）
+## 最新进展（2026-06-28）
 
-### 驱逐管线全面修复
-- coordinator-catalog统一（消除双账本），Ghost+FTRL闭环，三级全链路
-- 32MB CPU pool，block级驱逐聚合，ratio 50%
-- 矩阵GPU清理修复（3轮杀+pgrep），8/8通过
+### v2 崩溃彻底修复（8 bugs）
+- BUG 1: `_load_packed_blocks_unpack` Phase 2 死代码引用未导入函数 → NameError
+- BUG 2: `_free_if_allocator_backed` / `_free_any` 把clone堆地址注入PinMemoryAllocator → 内存损坏
+- BUG 3: Fallback路径销毁已有packed buffer → 数据丢失
+- BUG 4: 压缩路径缺少free调用 → 内存泄漏
+- BUG 5: `try_pack_contiguous` 重复计数 → 账本错误
+- BUG 6: `_save_direct_packed_layer` 缺少门控 → 一致性修复
+- BUG 7: `_load_request_blocks` 无异常保护 → 防御
+- BUG 8: MLT CUDA kernel hang (CUDA 13.0+r580) → 绕过改用BatchedCppCopyAdapter
 
-### MLT内核改进
-- CPU slot mapping、专用CUDA stream、set_device、无静默fallback
-- WSL2 hang确认（WDDM驱动限制），原生Linux自动启用
+### 模型策略调整
+- 主力模型: Qwen3-4B (8GB)，通过gpu_util=0.35-0.50调节驱逐压力
+- 8B模型在24GB GPU OOM → 已删除省16GB空间
+- context长度扩展到4096 (gpu≥0.40) 和8192 (gpu=0.50)
 
-### 李金轩加载策略合并
-- ghost语义修复（save≠eviction）、pin同步、条件APC、线程安全
+### v2 smoke验证
+- 22/22 success, exact_match=true
+- 三级迁移: eviction=1, demote=8
+- 无.pt文件，无crash，无hang
 
 ## 验证
 ```bash
-python -m pytest -q  # 39 passed
+python -m pytest -q  # 85 passed
 ```

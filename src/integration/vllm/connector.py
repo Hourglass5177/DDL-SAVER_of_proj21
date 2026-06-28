@@ -91,8 +91,48 @@ class SAVERConnector(KVConnectorBase_V1):
         self._ssd_tier = (SsdTier(ssd_bytes, ssd_data_path, ssd_index_path)
                           if enable_ssd else None)
         self._storage = TieredStorageManager(self._gpu_tier, self._cpu_tier, self._ssd_tier)
-        self._eviction = SAVEREvictionEngine()
-        self._coordinator = SAVERCoordinator(self._eviction)
+        # ── Strategy engine parameters (all configurable, no hardcoding) ──
+        eviction_kwargs = {
+            "sample_size": int(extra.get("eviction_sample_size", 64)),
+            "update_interval": int(extra.get("eviction_update_interval", 5)),
+            "cold_start_steps": int(extra.get("eviction_cold_start_steps", 100)),
+            "exploration_rate": float(extra.get("eviction_exploration_rate", 0.15)),
+            "ftrl_eta": float(extra.get("ftrl_eta", 0.10)),
+            "ftrl_num_groups": int(extra.get("ftrl_num_groups", 3)),
+            "ghost_max_registry": int(extra.get("ghost_max_registry", 512)),
+            "ghost_blame_top_k": int(extra.get("ghost_blame_top_k", 3)),
+        }
+        coordinator_kwargs = {
+            "cpu_pressure_blocks": int(extra.get("cpu_pressure_blocks", 10)),
+            "force_eviction_interval": int(extra.get("force_eviction_interval", 2)),
+            "force_eviction_ratio": float(extra.get("force_eviction_ratio", 0.50)),
+            "protection_steps": int(extra.get("protection_steps", 1)),
+        }
+        # Allow per-model CPU pressure override: larger models need higher threshold
+        if extra.get("cpu_pressure_blocks_auto"):
+            model_params_mib = int(extra.get("model_params_mib", 3500))
+            scale = max(1.0, model_params_mib / 3500.0)
+            coordinator_kwargs["cpu_pressure_blocks"] = max(10, int(10 * scale))
+
+        self._eviction = SAVEREvictionEngine(**eviction_kwargs)
+        self._coordinator = SAVERCoordinator(self._eviction, **coordinator_kwargs)
+
+        # ── Ablation controls ──
+        # no_ghost_ftrl: disable Ghost+FTRL online learning
+        if extra.get("no_ghost_ftrl"):
+            self._eviction.ghosts.clear()
+            self._eviction.exploration_rate = 0.0
+            self._eviction._eviction_counter = 1_000_000  # never trigger update
+        # no_admission: disable admission gating (accept all)
+        if extra.get("no_admission"):
+            pol = self._runtime.policy.admission
+            pol.min_store_tokens = 0
+            pol.min_ssd_saved_tokens = 0
+            pol.min_reuse_probability = 0.0
+        # no_force_eviction: disable periodic forced eviction
+        if extra.get("no_force_eviction"):
+            self._coordinator._force_eviction_interval = 1_000_000
+
         self._step_count = 0
         self._geometry = BlockGeometry(
             model_id=str(extra.get("model_id", self._infer_model_id(vllm_config))),
@@ -464,7 +504,15 @@ class SAVERConnector(KVConnectorBase_V1):
                     if request.is_store:
                         continue
                     load_request_count += 1
-                    loaded += self._load_request_blocks(request)
+                    try:
+                        loaded += self._load_request_blocks(request)
+                    except Exception:
+                        logger.exception(
+                            "SAVER: _load_request_blocks failed — "
+                            "block_ids=%s, storage_keys=%s",
+                            getattr(request, "block_ids", [])[:5],
+                            getattr(request, "storage_keys", [])[:3],
+                        )
                 if load_request_count > 0 and loaded == 0:
                     logger.warning(
                         "SAVER: %d load request(s) returned zero blocks — "
@@ -592,32 +640,14 @@ class SAVERConnector(KVConnectorBase_V1):
                 tier=Tier.CPU,
             )
             # Wire block into coordinator for eviction tracking.
-            # Without this, the coordinator's _block_meta dict is
-            # empty and _evict_tier finds zero candidates → eviction
-            # never fires → Ghost+FTRL never learns.
             block_key = f"{storage_key_base}|{layer_name}"
             meta = {"token_start": token_start, "block_id": block_id,
                     "layer_name": layer_name}
             self._coordinator.on_block_created(block_key, size_bytes=0,
                                                metadata=meta)
-            # Also record base key so the load path's ghost detection
-            # (which passes storage_key without layer suffix) can match
-            # evicted blocks.
             self._coordinator.on_block_created(storage_key_base, size_bytes=0,
                                                metadata=meta)
-            # V2 SSD activation: when CPU pressure warrants, enqueue
-            # a CPU→SSD demotion through the movement scheduler.
             self._maybe_demote_to_ssd(storage_key_base)
-        block_id = token_start // max(1, self._geometry.block_size)
-        self._runtime.record_layer_saved(
-            storage_key_base,
-            layer_name,
-            block_id=block_id,
-            tier=Tier.CPU,
-        )
-        # V2 SSD activation: when CPU pressure warrants, enqueue
-        # a CPU→SSD demotion through the movement scheduler.
-        self._maybe_demote_to_ssd(storage_key_base)
 
     def _metadata_store_entries(self, layer_name: str) -> list[tuple[int, str]]:
         if not self.has_connector_metadata():

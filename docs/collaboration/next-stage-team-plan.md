@@ -36,6 +36,11 @@
 | P2 | 压缩/稀疏化调研摘要 | 沈茜琳 | 待做 |
 | P2 | PPT和视频脚本 | 三人 | 待做 |
 
+## 当前验证平台
+
+- **开发**：WSL2 RTX 4060 Laptop 8GB
+- **正式benchmark**：AutoDL云电脑 RTX 4090 24GB + 90GB RAM 原生Linux
+
 ## 风险控制
 
 - 如果`multi_layer_kv_transfer`在真实Qwen smoke中仍exact_match=false，则恢复BatchedCppCopyAdapter为默认（代码已就绪）。

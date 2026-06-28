@@ -30,15 +30,23 @@ class SAVERCoordinator:
     """
 
     def __init__(self,
-                 eviction: Optional[SAVEREvictionEngine] = None):
+                 eviction: Optional[SAVEREvictionEngine] = None,
+                 *,
+                 cpu_pressure_blocks: int = 10,
+                 force_eviction_interval: int = 2,
+                 force_eviction_ratio: float = 0.50,
+                 protection_steps: int = 1):
         self.eviction = eviction or SAVEREvictionEngine()
 
         # Pressure threshold (catalog block count, not bytes)
-        self.cpu_pressure_blocks: int = 10
+        self.cpu_pressure_blocks: int = cpu_pressure_blocks
 
         # Forced periodic eviction — keeps Ghost+FTRL feedback alive
-        self._force_eviction_interval: int = 2
-        self._force_eviction_ratio: float = 0.50
+        self._force_eviction_interval: int = force_eviction_interval
+        self._force_eviction_ratio: float = force_eviction_ratio
+
+        # Minimum steps a block must exist before being eviction-eligible
+        self._protection_steps: int = protection_steps
 
         # State
         self._current_step: int = 0
@@ -105,7 +113,6 @@ class SAVERCoordinator:
         if not blocks_in_tier:
             return 0
 
-        _PROTECTION_STEPS = 1
         # Group by base key
         by_base: dict[str, list] = {}
         for block_key, record in blocks_in_tier:
@@ -113,7 +120,7 @@ class SAVERCoordinator:
             meta = self.block_meta.get(block_key, {})
             meta.setdefault('token_start', record.token_start or 0)
             created_at = meta.get('created_at_step', 0)
-            if self._current_step - created_at < _PROTECTION_STEPS:
+            if self._current_step - created_at < self._protection_steps:
                 continue
             by_base.setdefault(base, []).append((block_key, meta))
 
