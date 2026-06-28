@@ -972,33 +972,6 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 _save()
                                 continue
 
-                            # Dynamic max_num_seqs: reduce concurrency instead of skipping
-                            max_model_blocks = row_args.max_model_len // 16
-                            feasible_seqs = max(1, available_blocks // max_model_blocks)
-                            if feasible_seqs >= 4:
-                                row_args.max_num_seqs = 4
-                            elif feasible_seqs >= 2:
-                                row_args.max_num_seqs = 2
-                            elif feasible_seqs >= 1:
-                                row_args.max_num_seqs = 1
-                            else:
-                                print(f"[matrix] SKIP {mode} ctx={clen} gpu={gpu_util} — "
-                                      f"KV too small ({available_blocks} blk)")
-                                skipped += 1
-                                complete_key = _key(model, wl, clen, gpu_util, olen, mode)
-                                all_results.append({
-                                    "config": {"model": model, "workload": wl,
-                                               "context_len": clen, "gpu_util": gpu_util,
-                                               "output_len": olen, "connector_mode": mode,
-                                               "num_fillers": 0},
-                                    "phase": {"num_requests": 0, "num_success": 0, "num_errors": 0},
-                                    "validation": {"match": None, "exact_match": None},
-                                    "error": f"skipped: KV={available_blocks}blk < {max_model_blocks}blk/seq",
-                                    "skipped": "oom",
-                                })
-                                _save()
-                                continue
-
                             row_args = argparse.Namespace(
                                 model=model, context_len=clen,
                                 gpu_memory_utilization=gpu_util, output_len=olen,
@@ -1014,7 +987,33 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 _cfg=cfg,  # pass YAML config for model_params/saver_params
                             )
                             row_args.max_model_len = min(row_args.max_model_len, clen + 512)
-    
+
+                            # Dynamic max_num_seqs: reduce concurrency to avoid OOM
+                            max_model_blocks = row_args.max_model_len // 16
+                            feasible_seqs = max(1, available_blocks // max_model_blocks)
+                            if feasible_seqs >= 4:
+                                row_args.max_num_seqs = 4
+                            elif feasible_seqs >= 2:
+                                row_args.max_num_seqs = 2
+                            elif feasible_seqs >= 1:
+                                row_args.max_num_seqs = 1
+                            else:
+                                print(f"[matrix] SKIP {mode} ctx={clen} gpu={gpu_util} — "
+                                      f"KV too small ({available_blocks} blk)")
+                                skipped += 1
+                                all_results.append({
+                                    "config": {"model": model, "workload": wl,
+                                               "context_len": clen, "gpu_util": gpu_util,
+                                               "output_len": olen, "connector_mode": mode,
+                                               "num_fillers": 0},
+                                    "phase": {"num_requests": 0, "num_success": 0, "num_errors": 0},
+                                    "validation": {"match": None, "exact_match": None},
+                                    "error": f"skipped: KV={available_blocks}blk < {max_model_blocks}blk/seq",
+                                    "skipped": "oom",
+                                })
+                                _save()
+                                continue
+
                             print(f"\n{'='*60}")
                             et = total - skipped
                             import sys as _sys
