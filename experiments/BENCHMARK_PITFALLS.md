@@ -218,6 +218,65 @@
 
 ---
 
+## 14. Packed buffer 层序错位 — exact_match 全灭
+
+**症状**: BUG 10-13 修复后，exact_match 在 gpu≤0.45 时全部 False。recovery 输出垃圾（"boardboard..."）。
+
+**根因**: `_save_direct_packed_layer` 按 `sorted()` **字母序**存 layer：`[0, 1, 10, 11, ..., 19, 2, 20, ...]`。`_load_packed_blocks_unpack` 按 dict **插入序**（数字序 `[0, 1, 2, 3, ...]`）读取。层号 ≥2 全部错位 — layer 2 的数据从 packed buffer 的 layer 10 位置读取。
+
+**修复** (commit `b2e6207`): load 端用 `sorted(layer_names)` 构建索引映射，与 save 端对齐。
+
+---
+
+## 15. MLT kernel 从未启用 — warmTTFT 40x 差距
+
+**症状**: SAVER warmTTFT=2300ms vs LMCache=56ms。load 路径用逐层 clone + cudaMemcpy（224次/request）。
+
+**根因**: `connector_v2.py:_load_request_blocks` 硬编码调用 `_load_packed_blocks_unpack`，从未调用 `_load_packed_blocks_mlt`。后者使用 LMCache `multi_layer_kv_transfer` 单 kernel 处理全部层。
+
+**修复** (commit `77ccc5f`): `_load_request_blocks` 优先调用 MLT，失败时 fallback unpack。实测 load 时间从 224 次 API 调用降至 1 次 kernel launch（~15ms）。
+
+---
+
+## 16. `default_stream.synchronize()` 阻塞 warmTTFT
+
+**症状**: MLT 启用后，gpu=0.50 warmTTFT 仍 2149ms。load 本身只需 15ms。
+
+**根因**: `lmcache_derived/gpu_connector.py` 在 MLT kernel 前调用 `torch.cuda.default_stream().synchronize()`，阻塞 CPU 等待 vLLM prefill 完成（100+ms）。高并发时 queuing 效应放大。
+
+**修复** (commit `426c516`): `synchronize()` → CUDA Event + `stream.wait_event()`，保留 GPU 序但非阻塞。
+
+状态：**已修复但待 matrix 验证**。专用流+event 方案在低并发下 warmTTFT=72ms（接近 LMCache 60ms），高并发待验证。
+
+---
+
+## 17. exact_match 低 gpu 失败、高 gpu 通过（待解决）
+
+**症状**: 
+- gpu≤0.40: exact=False, warmTTFT=72ms ✅（快但错）
+- gpu=0.50: exact=True, warmTTFT≈2s ❌（对但慢）
+
+**已排除**: 层序错位(BUG14)、MLT 未启用(BUG15)、GPU stream 阻塞(BUG16)、admission gate(已修复)、async_saver 竞态(确认 `.cpu()` 同步)。
+
+**推测**: 低 gpu 时 CPU pool(512MB) 不够大，multi_round 的 filler 填充后强制驱逐 shared prefix block。Ghost+FTRL(27 ghost, 9 ftrl) 已激活但来不及学习。高 gpu 时 queue 效应放大 warmTTFT。
+
+**尝试过但未成功的方案**:
+- CPU pool 0.5→1.0GB：改善但 gpu=0.35 时 vLLM OOM（`_check_enough_kv_cache_memory`）
+- 强制驱逐 50%/2步→15%/4步：降低 churn 但 Ghost+FTRL 训练样本减少
+- 默认流替代专用流：MLT 和 vLLM prefill 串行，warmTTFT 更差
+
+---
+
+## 18. Admission gate 始终不触发
+
+**症状**: admission=0/0（修复前）。
+
+**根因**: 单进程模式 role=WORKER，代码跳过 admission gate。且 `PolicySignals.cpu_pressure=0.0` 硬编码。
+
+**修复** (commit `77ccc5f`): 单进程模式启用 admission + 真实 pressure 计算。现已显示 accepts/rejects。
+
+---
+
 ## 总结：跑 benchmark 前检查清单
 
 1. `nvidia-smi | grep MiB` — 确认 GPU 0MiB 占用（无僵尸进程）
