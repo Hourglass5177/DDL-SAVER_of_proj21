@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 # Using dedicated streams avoids deadlocks with vLLM's default stream
 # on WSL2 where the WDDM driver has limited concurrent-kernel support.
 _transfer_streams: dict[int, torch.cuda.Stream] = {}
+_pending_h2d_buffers: list[tuple[torch.Tensor, torch.cuda.Event]] = []
 
 
 def _get_stream(device: torch.device) -> torch.cuda.Stream:
@@ -41,6 +42,7 @@ def load_contiguous_to_gpu(
     block_ids: list[int],
     block_size: int = 16,
     skip_prefix_n_tokens: int = 0,
+    synchronize: bool = True,
 ) -> int:
     """Copy one contiguous CPU buffer into the paged GPU KV cache.
 
@@ -99,9 +101,11 @@ def load_contiguous_to_gpu(
             offset += 1
     slot_mapping = slot_cpu.to(device, non_blocking=True)
 
-    # 5. Synchronise default stream (clear any pending vLLM ops), then
-    #    launch on a dedicated stream to avoid deadlocks.
+    # 5. Order after existing vLLM work, launch on the dedicated stream,
+    #    then make the caller's current stream wait for completion.  This
+    #    preserves GPU ordering without blocking the CPU on hot load paths.
     stream = _get_stream(device)
+    consumer_stream = torch.cuda.current_stream(device)
     if device.type == "cuda":
         _order_evt = torch.cuda.Event()
         _order_evt.record(torch.cuda.default_stream(device))
@@ -121,7 +125,18 @@ def load_contiguous_to_gpu(
             skip_prefix_n_tokens=skip_prefix_n_tokens,
         )
 
-    stream.synchronize()
+    if device.type == "cuda":
+        done_evt = torch.cuda.Event()
+        done_evt.record(stream)
+        consumer_stream.wait_event(done_evt)
+        if synchronize:
+            done_evt.synchronize()
+        else:
+            # Keep CPU staging memory alive until the async H2D copy is done.
+            _pending_h2d_buffers.append((cpu_buffer, done_evt))
+            _release_completed_h2d_buffers()
+    else:
+        stream.synchronize()
     return num_tokens
 
 
@@ -186,6 +201,21 @@ def save_gpu_to_contiguous(
 
     stream.synchronize()
     return num_tokens
+
+
+def _release_completed_h2d_buffers() -> None:
+    """Drop async H2D staging buffers whose CUDA events have completed."""
+    if not _pending_h2d_buffers:
+        return
+    keep: list[tuple[torch.Tensor, torch.cuda.Event]] = []
+    for tensor, event in _pending_h2d_buffers:
+        try:
+            if event.query():
+                continue
+        except Exception:
+            continue
+        keep.append((tensor, event))
+    _pending_h2d_buffers[:] = keep[-32:]
 
 
 # ── Helpers ──────────────────────────────────────────────────────────

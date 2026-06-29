@@ -190,6 +190,7 @@ class SAVERConnectorV2(SAVERConnector):
                 n = load_contiguous_to_gpu(
                     packed, self._kv_caches, [bid],
                     self._geometry.block_size,
+                    synchronize=False,
                 )
                 if n > 0:
                     loaded_storage_keys.add(sk)
@@ -205,6 +206,7 @@ class SAVERConnectorV2(SAVERConnector):
                     n = load_contiguous_to_gpu(
                         cat_buffer, self._kv_caches, bids,
                         self._geometry.block_size,
+                        synchronize=False,
                     )
                     if n > 0:
                         for sk in sks:
@@ -216,13 +218,12 @@ class SAVERConnectorV2(SAVERConnector):
                         n = load_contiguous_to_gpu(
                             buf, self._kv_caches, [bid],
                             self._geometry.block_size,
+                            synchronize=False,
                         )
                         if n > 0:
                             loaded_storage_keys.add(sk)
                             total += len(self._kv_caches)
 
-        if total > 0 and torch.cuda.is_available():
-            torch.cuda.synchronize()
         return total
 
     def _load_packed_blocks_unpack(
@@ -335,8 +336,6 @@ class SAVERConnectorV2(SAVERConnector):
 
                 total += len(valid_block_ids)
 
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
         return total
 
 
