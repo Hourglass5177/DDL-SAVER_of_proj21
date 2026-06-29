@@ -485,7 +485,10 @@ def build_tier_stress_workload(
       - 2GB CPU gives ~780 CPU blocks → CPU fills after ~6 more
       - SSD_FILL pushes total past CPU → forces disk writes
     """
-    n_gpu = 4; n_cpu = 8; n_ssd = 8  # fixed: decoupled from CPU capacity
+    n_gpu, n_cpu, n_ssd = _compute_filler_counts(
+        gpu_util, context_len, cpu_capacity_gb, model_id,
+        gpu_mult=2.0, cpu_mult=1.5, ssd_mult=1.0,
+    )  # tier_stress: single pass → higher multipliers
 
     rng = random.Random(seed)
     target = _target_prompt()
@@ -891,7 +894,10 @@ def build_multi_round_workload(
     phases.append(WorkloadPhase(name="round1_warmup", prompts=[target],
                                 expected_cache_hits=[0]))
     # Shared filler pools (same across rounds for consistent pressure)
-    n_gpu = 4; n_cpu = 8; n_ssd = 8  # fixed: decoupled from CPU capacity
+    n_gpu, n_cpu, n_ssd = _compute_filler_counts(
+        gpu_util, context_len, cpu_capacity_gb, model_id,
+        gpu_mult=1.2, cpu_mult=1.0, ssd_mult=1.0,
+    )  # multi_round: 5 rounds → lower per-round multipliers
     for rnd in range(num_rounds):
         rnd_seed = seed + rnd * 1000
         gpu_f = [_unique_filler(context_len, seed=rnd_seed + i) for i in range(n_gpu)]
@@ -914,8 +920,21 @@ def build_multi_round_workload(
         reference_output="",
     )
 
-def _compute_filler_counts(gpu_util, context_len, cpu_capacity_gb, model_id):
-    """Shared filler count calculation for aggressive pressure."""
+def _compute_filler_counts(gpu_util, context_len, cpu_capacity_gb, model_id,
+                           gpu_mult=1.0, cpu_mult=1.0, ssd_mult=1.0):
+    """Shared filler count calculation — adaptive to actual hardware capacity.
+
+    Computes how many unique-filler requests are needed to **actually
+    saturate** each tier.  The multipliers allow callers to control
+    oversaturation::
+
+        multi_round (5 rounds):  gpu_mult=1.2  cpu_mult=1.0  ssd_mult=1.0
+        tier_stress (1 pass):    gpu_mult=2.0  cpu_mult=1.5  ssd_mult=1.0
+
+    HotMigrate insight: fillers must consume the tier's entire capacity
+    or vLLM never evicts, SAVER never saves, and the strategy engine
+    has nothing to learn from.
+    """
     bytes_per_token = _model_bytes_per_token(model_id)
     model_mb = _model_mb(model_id)
     gpu_mb = _gpu_mb()
@@ -925,9 +944,14 @@ def _compute_filler_counts(gpu_util, context_len, cpu_capacity_gb, model_id):
     gpu_blocks = max(1, int(gpu_cache_bytes / bytes_per_token) // bs)
     cpu_bytes = int(cpu_capacity_gb * 1024**3)
     cpu_blocks = max(1, int(cpu_bytes / (bytes_per_token * bs)))
-    n_gpu = max(2, int(gpu_blocks * 4 / max(1, ctx_blocks)))
-    n_cpu = max(2, int(cpu_blocks * 3 / max(1, ctx_blocks)))
-    n_ssd = max(2, int(cpu_blocks * 2 / max(1, ctx_blocks)))
+    # GPU: each filler consumes ctx_blocks.  Need enough to fill GPU once.
+    n_gpu = max(2, int(gpu_blocks * gpu_mult / max(1, ctx_blocks)))
+    n_cpu = max(2, int(cpu_blocks * cpu_mult / max(1, ctx_blocks)))
+    n_ssd = max(2, int(cpu_blocks * ssd_mult / max(1, ctx_blocks)))
+    # Cap per-tier to keep benchmark duration manageable
+    n_gpu = min(n_gpu, 24)
+    n_cpu = min(n_cpu, 16)
+    n_ssd = min(n_ssd, 12)
     return n_gpu, n_cpu, n_ssd
 
 def _model_bytes_per_token(model_id: str) -> int:
