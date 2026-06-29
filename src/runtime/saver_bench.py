@@ -1014,7 +1014,11 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 connector_mode=mode,
                                 workload=wl,
                                 port=18910 + ((total * 3) % 40),
-                                max_model_len=clen + max(512, olen + 256),
+                                # Tight max_model_len: only reserve what decode actually
+                                # needs (olen + 4 blocks headroom).  vLLM reserves
+                                # max_model_len blocks per request; over-reserving
+                                # starves concurrency → GPU never fills → no eviction.
+                                max_model_len=clen + olen + 64,
                                 max_num_seqs=args.max_num_seqs,
                                 lmcache_cpu_gb=args.lmcache_cpu_gb,
                                 wsl=args.wsl,
@@ -1022,8 +1026,8 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 seed=args.seed,
                                 _cfg=cfg,  # pass YAML config for model_params/saver_params
                             )
-                            # Clamp max_model_len to olen-aware margin (must be ≥ clen+olen)
-                            row_args.max_model_len = max(row_args.max_model_len, clen + olen + 256)
+                            # Clamp max_model_len to olen-aware margin
+                            row_args.max_model_len = max(row_args.max_model_len, clen + olen + 64)
 
                             # Dynamic max_num_seqs: ensure enough concurrency to
                             # actually fill the GPU and trigger vLLM eviction.
