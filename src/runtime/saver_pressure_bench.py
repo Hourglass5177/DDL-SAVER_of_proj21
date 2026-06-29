@@ -172,6 +172,8 @@ def _start_vllm(
     """Start vLLM server with SAVER connector."""
     env = os.environ.copy()
     env["PYTHONPATH"] = os.getcwd() + ":" + env.get("PYTHONPATH", "")
+    # SAVER requires single-process mode (see saver_bench.py for rationale)
+    env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
 
     cmd = [
         sys.executable, "-m", "vllm.entrypoints.openai.api_server",
@@ -191,7 +193,6 @@ def _start_vllm(
         env.setdefault("VLLM_HOST_IP", "127.0.0.1")
         env.setdefault("GLOO_SOCKET_IFNAME", "lo")
         env.setdefault("NCCL_SOCKET_IFNAME", "lo")
-        env.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
     return subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

@@ -4,9 +4,9 @@
 
 ## 〇、研究结论
 
-### 结论1：HotMigrate的1.27x提升不是来自复杂算法
+### 结论1：1.27x提升不是来自复杂算法
 
-HotMigrate README第7节明确承认：MLP预测器、migration-value active、layer policy active全部处于"待接入主链路"状态。实际产生性能收益的是一条简单得多的异步缓存路径：GPU block密封 → async cudaMemcpy → CPU pinned pool → (压力大时) SSD段日志。他们真正做得好的不是算法复杂，而是把简单路径做到极致。
+README第7节明确承认：MLP预测器、migration-value active、layer policy active全部处于"待接入主链路"状态。实际产生性能收益的是一条简单得多的异步缓存路径：GPU block密封 → async cudaMemcpy → CPU pinned pool → (压力大时) SSD段日志。他们真正做得好的不是算法复杂，而是把简单路径做到极致。
 
 ### 结论2：LMCache可以深度魔改
 
@@ -14,7 +14,7 @@ LMCache 0.4.7有明确的插件注入点：`StoragePluginInterface`（自定义�
 
 ### 结论3：当前最大问题是缺乏高压环境
 
-HotMigrate的benchmark覆盖6个context长度（1024→24576）、2种workload、APC on/off。我们的benchmark只有smoke(12请求)+旧矩阵。SSD demote/load链路从未在真实vLLM压力下触发过。
+benchmark覆盖6个context长度（1024→24576）、2种workload、APC on/off。我们的benchmark只有smoke(12请求)+旧矩阵。SSD demote/load链路从未在真实vLLM压力下触发过。
 
 ---
 

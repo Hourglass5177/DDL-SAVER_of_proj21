@@ -18,17 +18,43 @@ class SAVEREvictionEngine:
 
     Coordinates eviction across GPU/CPU/SSD tiers using a unified scoring
     framework. Ghost-tracked regret drives FTRL weight adaptation.
+
+    GhostTracker is a **class-level shared singleton** because vLLM
+    creates separate connector instances for the scheduler and worker
+    roles.  Evictions are recorded by the scheduler-side instance while
+    ghost-hit checks happen in the worker-side instance — they MUST
+    share the same registry or ghost hits are never detected.
     """
 
+    # Shared across all instances (scheduler + worker connectors)
+    _shared_ghosts: GhostTracker | None = None
+    _shared_ftrl: FTRLLearner | None = None
+
     def __init__(self, sample_size: int = 64, update_interval: int = 5,
-                 cold_start_steps: int = 100, exploration_rate: float = 0.15):
+                 cold_start_steps: int = 100, exploration_rate: float = 0.15,
+                 *,
+                 ftrl_eta: float = 0.10,
+                 ftrl_num_groups: int = 3,
+                 ghost_max_registry: int = 512,
+                 ghost_blame_top_k: int = 3):
         self.sample_size = sample_size
         self.update_interval = update_interval
         self.cold_start_steps = cold_start_steps
         self.exploration_rate = exploration_rate
 
-        self.ghosts = GhostTracker()
-        self.ftrl = FTRLLearner(num_groups=3)
+        # Share GhostTracker and FTRLLearner across all instances so
+        # scheduler-recorded evictions are visible to worker ghost checks.
+        if SAVEREvictionEngine._shared_ghosts is None:
+            SAVEREvictionEngine._shared_ghosts = GhostTracker(
+                max_registry=ghost_max_registry,
+                blame_top_k=ghost_blame_top_k,
+            )
+        if SAVEREvictionEngine._shared_ftrl is None:
+            SAVEREvictionEngine._shared_ftrl = FTRLLearner(
+                num_groups=ftrl_num_groups, eta=ftrl_eta,
+            )
+        self.ghosts = SAVEREvictionEngine._shared_ghosts
+        self.ftrl = SAVEREvictionEngine._shared_ftrl
         self._eviction_counter: int = 0
         self._current_step: int = 0
 

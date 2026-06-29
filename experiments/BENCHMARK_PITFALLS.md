@@ -1,0 +1,235 @@
+# Benchmark 踩坑记录
+
+记录 AutoDL RTX 4090 24GB + 90GB RAM 原生Linux 环境下 DDL-SAVER benchmark 测试中遇到的所有问题和修复。
+
+## 环境
+
+- GPU: NVIDIA GeForce RTX 4090 24GB
+- Driver: 580.82.07, CUDA 13.0
+- vLLM: 0.23.0
+- 用户: coder (非root)
+- 模型: Qwen3-4B (8GB, 主力), Qwen3-1.7B (3.5GB, 基线)
+
+---
+
+## 1. HF 缓存权限问题
+
+**症状**: vLLM 服务器启动时 `PermissionError: /root/autodl-tmp/huggingface/hub`
+
+**根因**: HuggingFace 模型首次由 root 用户下载到 `/root/autodl-tmp/huggingface/hub/`（默认路径），当前用户 coder 无写权限。后续即使是读操作，huggingface_hub 库也会尝试创建 lock 文件。
+
+**修复**: 
+- 将 `HF_HOME` 指向 repo 内的 `.hf_cache/` 目录（coder有完全权限）
+- `saver_bench.py` 的 `_start_server` 函数中自动设置 `env["HF_HOME"] = str(_REPO_ROOT / ".hf_cache")`
+- **教训**: 不要依赖系统默认 HF 路径。手动启动 vLLM 时必须显式设置 `HF_HOME` 或使用 `saver_bench.py` 封装
+
+---
+
+## 2. HuggingFace 网络不可达
+
+**症状**: 
+- vLLM 服务器启动时 `Error retrieving file list: [Errno 99] Cannot assign requested address`
+- **benchmark 客户端卡死**：只输出一个 `.` 后无限等待，无错误日志，GPU 0% 利用率
+
+**根因**: AutoDL 云电脑位于中国境内，huggingface.co 被 GFW 封锁无法直连。vLLM 服务器子进程通过 `HF_ENDPOINT=https://hf-mirror.com`（国内镜像）可正常访问，但 **benchmark 客户端进程继承了不同的环境变量**（无 `HF_ENDPOINT`）。
+
+**关键坑位**：`AutoTokenizer.from_pretrained("Qwen/Qwen3-1.7B")` 在 `saver_workload.py:_tokens_for_text()` 中被调用时，运行在 benchmark **客户端**进程（不是 vLLM 服务器子进程）。客户端进程没有 `HF_ENDPOINT` 镜像设置，且 `local_files_only=False`（默认），因此 `from_pretrained` 尝试直连 huggingface.co → **无限阻塞**（不抛异常、不超时）。
+
+**为什么 WSL2 没问题**：WSL2 开发机配有代理，可通过代理访问 huggingface.co。
+
+**为什么之前误判为 LMCache/CUDA hang**：所有模式（native、lmcache-cpu、saver、saver-v2）都卡在同一个点（workload 构建阶段），症状完全一样。没有先用 native 模式隔离测试就假设 LMCache 有问题。
+
+**修复**: 
+1. `saver_workload.py` 的 `_tokens_for_text()` 中添加 `local_files_only=True`
+2. 5 秒 `signal.SIGALRM` 超时硬守卫
+3. Fallback 到本地已有的 Qwen3-4B tokenizer
+4. 最终 fallback：char/4 字符估算
+5. **教训**: 服务器子进程的环境 ≠ 客户端进程的环境。国内机器上所有 `from_pretrained` 调用都必须加 `local_files_only=True`。
+6. **排查教训**: 当所有 connector mode 都出现问题时，先用 `--connector-mode native` 测试以隔离问题范围
+7. **网络策略**: 已知被墙网站（huggingface.co）直接用镜像/本地文件；其他国外网站先尝试连接+合理超时（5-10s），超时后再找替代方案；国内网站（如 gitlab.eduxiji.net）可直连
+
+---
+
+## 3. Qwen3-8B (16GB) 在 24GB GPU 上 OOM
+
+**症状**: `ValueError: No memory remaining for KV cache. Consider decreasing gpu_memory_utilization...`
+
+**根因**: Qwen3-8B FP16 占用 16GB + vLLM V1 内部开销 (CUDA context, workspace) ≈ 额外 1.5-2GB，即使 gpu_memory_utilization=0.95 也只有 22.8GB 可用，KV cache 空间为 0。
+
+**修复**: 
+- 删除 Qwen3-8B（释放 16GB 磁盘空间）
+- 改用 Qwen3-4B (8GB)，通过降低 gpu_memory_utilization 制造等效驱逐压力
+- 4B 在 gpu=0.35 时 KV 空间仅 4,660 tokens（等同于 8B 在更大 GPU 上的压力水平）
+- **教训**: 不要假设模型参数量的简单计算足够。vLLM V1 有额外 ~2GB 开销，必须在规划 GPU 利用率时考虑
+
+---
+
+## 4. GPU 显存僵尸进程 (VLLM::EngineCore)
+
+**症状**: 
+- `nvidia-smi` 显示 GPU 显存被占用但无进程列表
+- 或 `VLLM::EngineCore` 进程存活但父进程 (API server) 已死
+- benchmark 矩阵连续运行时 `Server exited rc=-9` (被 SIGKILL)
+
+**根因**: vLLM 的 multiprocessing worker (`VLLM::EngineCore`) 在父进程被 SIGKILL 后不会自动退出。GPU 显存被 CUDA driver 保留。`pgrep -f "vllm.entrypoints"` 不会匹配 `VLLM::EngineCore` 进程名。
+
+**修复**:
+1. `_cleanup_gpu()` 函数增加 kill pattern: `"VLLM::EngineCore"` 和 `"multiprocessing.resource_tracker"`
+2. 增加 `fuser -k /dev/nvidia*` 作为兜底
+3. 每次 cleanup 后 sleep 3-5s 等待 CUDA driver 异步释放显存
+4. **教训**: `VLLM::EngineCore` 是独立的 multiprocessing 进程，必须单独 kill。同一次 `nvidia-smi` 输出中的 "Processes" 列表才是真正占用显存的进程
+
+---
+
+## 5. Benchmark 矩阵中不要手动 kill 进程
+
+**症状**: 矩阵连续多配置全部 `rc=-9` (SIGKILL)
+
+**根因**: 在 benchmark 运行时手动执行 `pkill -f "vllm"` 或 `fuser -k /dev/nvidia*` 会杀死矩阵刚启动的 server 进程。
+
+**修复**: 
+- 让 benchmark 矩阵自己管理进程生命周期（`_cleanup_gpu()` + `finally` 清理）
+- 只在 benchmark 完全停止后手动清理 GPU
+- **教训**: 矩阵循环中的 `proc.send_signal(SIGTERM)` + `_cleanup_gpu()` 已经足够，不要额外干预
+
+---
+
+## 6. UnboundLocalError: proc 未赋值
+
+**症状**: `UnboundLocalError: cannot access local variable 'proc' where it is not associated with a value`
+
+**根因**: `_start_server()` 抛出非 `RuntimeError` 的异常（如 `OSError`）时，`proc` 变量从未赋值。后续 `finally` 块中引用 `proc.send_signal()` 导致崩溃。
+
+**修复**:
+1. 在外层 try 前初始化 `proc = None`
+2. `except RuntimeError` 改为 `except Exception` 捕获所有异常
+3. `finally` 块中加 `if proc is not None` 检查
+4. **教训**: `subprocess.Popen` 可能抛出多种异常（`FileNotFoundError`, `OSError`, `PermissionError`），不能只 catch `RuntimeError`
+
+---
+
+## 7. multi_layer_kv_transfer CUDA kernel hang (SAVER 内部，非 LMCache)
+
+**症状**: SAVER v2 在第二个请求时永远挂起（无HTTP响应、无错误日志），`nvidia-smi` 显示 GPU 利用率 0%
+
+**根因**: SAVER 自己 fork 的 `lmcache_derived/gpu_connector.py` 中使用的 `multi_layer_kv_transfer` CUDA kernel 在 CUDA 13.0 + driver 580.82.07 组合下挂死。**这是 SAVER 内部代码路径的问题，不是 LMCache 的问题。** LMCache 0.4.7 自身在 CUDA 13.0 + driver 580 上完全正常（已验证：lmcache-cpu smoke 22/22 success，multi_round 106/106 success）。
+
+**修复**: 在 SAVER 的 `_load_request_blocks` 中始终使用 `_load_packed_blocks_unpack` + `BatchedCppCopyAdapter` 路径，不再调用 `_load_packed_blocks_mlt`。BatchedCppCopyAdapter 使用独立 CUDA stream 的 `cudaMemcpyAsync`，性能等同但无并发风险。
+
+**教训**: 
+- CUDA kernel 兼容性测试必须在目标驱动/CUDA版本上进行
+- 先排除外部依赖问题再排查自己代码（用 native/lmcache-cpu 做对照）
+- 始终保留 fallback 路径（如 BatchedCppCopyAdapter）
+
+---
+
+## 8. PinMemoryAllocator 内存损坏（clone地址注入）
+
+**症状**: 不定时 CUDA 错误、segfault 或数据损坏
+
+**根因**: `_free_if_allocator_backed()` 和 `_free_any()` 函数在处理 clone()-backed 的 `TensorMemoryObj` 时，fall through 到 `PinMemoryAllocator.free(payload)` 调用。clone() 创建的 tensor 地址在常规 Python 堆上（非 pinned memory pool），该地址被注入 PinMemoryAllocator 的 `AddressManager` free list 后，后续 `allocate()` 可能返回重叠地址，导致数据损坏。
+
+**修复**:
+1. `_free_if_allocator_backed`: 删除 class-level allocator fallback，只通过 `payload.parent_allocator.free()` 释放
+2. `_free_any`: class-level allocator fallback 前添加所有权检查 `getattr(payload, "parent_allocator", None) is class_allocator`
+3. **教训**: clone() 和 PinMemoryAllocator 分配的内存在释放路径上必须严格区分
+
+---
+
+## 9. `_load_packed_blocks_unpack` 死代码 Phase 2
+
+**症状**: `NameError: name 'load_contiguous_to_gpu' is not defined` — 导致第二个请求 HTTP 500
+
+**根因**: Phase 1 解包 packed blocks 并传输后，Phase 2 是从 `_load_packed_blocks_mlt` 复制来的代码但缺少 `load_contiguous_to_gpu` 的 import。第二个请求找到 packed blocks → Phase 1 成功 → Phase 2 `NameError`。
+
+**修复**: 删除 Phase 2 全部代码，仅保留 Phase 1 的 `BatchedCppCopyAdapter` 传输 + GPU sync。
+
+---
+
+## 10. `_save_direct_packed_layer` Fallback 销毁已保存数据
+
+**症状**: 部分 block 的 layer 在加载时缺失（不完全块）
+
+**根因**: Fallback 路径无条件 `pop("_packed")` 并 `_free_any` 销毁 packed buffer。如果 `_save_direct_packed_layer` 成功为部分 layer 写入 packed buffer 后对新 layer 失败，fallback 会销毁整块 packed buffer，丢失已保存的 layer。
+
+**修复**: 删除 fallback 路径中的 `pop("_packed")` 块。保留 packed buffer，新 layer 作为 per-layer entry 存到旁边。
+
+---
+
+## 11. `_enable_packed_payload` 默认值不一致
+
+**症状**: `_save_direct_packed_layer` 与 `try_pack_contiguous` 行为不一致
+
+**根因**: 前者无条件运行（只要有 PinMemoryAllocator），后者受 `config.enable_packed_payload` 管控
+
+**修复**: 
+- `CpuTensorPayloadStore` 新增类变量 `_enable_packed_payload = True`
+- `save_block_layer` 中添加门控检查
+- `clear_global_state()` 重置为 `True`
+
+---
+
+## 12. Matrix 缩进错误 — server 启动后直接 skip
+
+**症状**: 所有 config server HTTP ready 后立即进入下一 config，workload 从未执行，results 文件始终为 `[]`。
+
+**根因**: `_save()`, `_cleanup_gpu()`, `sleep(5)`, `continue` 四行缩进在 `try/except` 外面而非 except 块内，导致 server 成功启动后无条件执行 cleanup+continue。
+
+**同时**: 第二个 `try:` 块（workload 执行）缩进与 `for mode in modes:` 同级，在循环外部。所有 mode 只启动了 server 但从未执行 workload。
+
+**修复**: 修正两处缩进（commit `a4712ad`）。
+
+---
+
+## 13. GPU 饥饿 — vLLM 永不驱逐
+
+**症状**: eviction=1~8，ghost=0，catalog 几乎为空。GPU 利用 9-44%。
+
+**根因链**:
+1. `max_model_len=clen+512` 过度预留 32+ blocks/请求
+2. `max_num_seqs` 硬 cap=4，但 ctx=1024 时 4×69=276 块仍不满 291 块 GPU
+3. benchmark 顺序发送请求 (`await` 逐个)，从不同时并发
+4. GPU 永不满 → vLLM 不驱逐 → SAVER save 不触发 → catalog 空 → coordinator 无 block 可驱逐 → Ghost+FTRL 饿死
+
+**修复** (commits `87f4b6f`, `8f5159d`, `84ba7bd`):
+- `max_model_len` 缩到 `clen+olen+64`（4 blocks 解码余量）
+- `max_num_seqs` 动态计算（目标 GPU≥85%），cap=24
+- filler 计数改用 `_compute_filler_counts` 自适应实际容量
+
+---
+
+## 14. GhostTracker 跨实例隔离
+
+**症状**: eviction=8, FTRL=1, 但 ghost=0。`_track_accesses` 被调用 155 次，`record_eviction` 记录 8 条，key 格式匹配，但 `check_ghost` 从未命中。
+
+**根因**: vLLM 为 scheduler 和 worker 角色各创建一个 Connector 实例。每个实例有独立的 Coordinator → EvictionEngine → GhostTracker。Scheduler 侧记录驱逐，Worker 侧检查 ghost — 用的是**不同 GhostTracker 实例**，registry 不互通。
+
+**修复** (commit `40619b7`): GhostTracker 和 FTRLLearner 改为 `SAVEREvictionEngine` 的 class-level 共享单例，所有实例共用同一 registry。
+
+---
+
+## 15. rsplit 截断 block_hash
+
+**症状**: ghost=0 即使所有其他路径正常。
+
+**根因**: `coordinator._evict_tier` 中 `block_key.rsplit("|", 1)[0]` 原意是去掉 `|layer.N` 后缀。但 catalog key 格式为 `BlockKey.storage_key()`（无 layer 后缀），`rsplit` 错误地将最后的 `|block_hash` 截掉。Ghost registry 记录截断的 key，lookup 用完整 key → 永远不匹配。
+
+**修复** (commit `a2cdf5c`): 移除 rsplit，直接用 catalog key。
+
+---
+
+## 总结：跑 benchmark 前检查清单
+
+1. `nvidia-smi | grep MiB` — 确认 GPU 0MiB 占用（无僵尸进程）
+2. `ps aux | grep VLLM::EngineCore` — 确认无残留 multiprocessing worker
+3. `HF_ENDPOINT=https://hf-mirror.com` — 设置 HF 镜像（`_start_server` 已自动设置）
+4. `HF_HOME` 指向 coder 可写的 `.hf_cache/` 目录（`_start_server` 已自动设置）
+5. **确认 `saver_workload.py` 的 tokenizer 使用 `local_files_only=True`** — 防止客户端进程网络下载卡死
+6. `python -m pytest tests/test_saver -q` — 85 passed
+7. 确认 `max_model_len=clen+olen+64`（非 +512）— 否则 GPU 不饱和
+8. 确认 `GhostTracker` 为 class-level 共享（`SAVEREvictionEngine._shared_ghosts`）
+9. 启动 benchmark 后，**不要再手动 kill 任何进程**
+10. 如遇所有模式都 hang：先用 `--connector-mode native` 隔离问题范围
+7. 预先 `rm -f tmp/saver_bench/matrix_results.json` — 清空旧结果
+8. 启动 benchmark 后，**不要再手动 kill 任何进程**
+9. 如遇所有模式都 hang：先用 `--connector-mode native` 隔离问题范围

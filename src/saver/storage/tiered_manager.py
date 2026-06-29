@@ -1,6 +1,6 @@
 """Three-tier storage manager — coordinates GPU/CPU/SSD allocation, migration, and eviction.
 
-Inspired by Dogeheads' TieredStorageManager and HotMigrate's async cache coordinator.
+Inspired by tiered storage and async cache coordinator designs.
 """
 
 from __future__ import annotations

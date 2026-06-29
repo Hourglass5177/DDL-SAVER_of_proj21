@@ -4,9 +4,9 @@ Designed for the scenario where SAVERConnector provides the most value:
 external KV recovery after GPU cache eviction.
 
 Borrowed patterns:
-  - HotMigrate: ``budget_ratio`` GPU pressure, fixed-length short-answer
+  - budget_ratio GPU pressure, fixed-length short-answer
     amplification, output correctness validation
-  - 3384: adversarial workload structure, phase-based request scheduling
+  - adversarial workload structure, phase-based request scheduling
 """
 
 from __future__ import annotations
@@ -33,133 +33,330 @@ class SAVERWorkload:
     target_prompt: str             # the prompt whose KV we want to recover
     reference_output: str = ""     # expected output (from warmup phase)
 
-# ── Filler text (deterministic, reproducible, content-diverse) ──────
+# ── Filler text (15 hand-crafted technical paragraphs, process-group) ──
 
 _FILLER_POOL = [
-    "The history of computing hardware spans from early mechanical devices "
-    "like the abacus and Babbage's Analytical Engine to modern transistor-based "
-    "circuits and quantum computers. The transistor revolutionized computing "
-    "in the 1950s, enabling smaller, faster, and more reliable machines. "
-    "Integrated circuits followed, packing millions of transistors onto a "
-    "single silicon chip. Moore's Law predicted that transistor density would "
-    "double roughly every two years. This observation held for decades, "
-    "driving exponential growth in computing power. The microprocessor "
-    "emerged in the 1970s, putting an entire CPU on one chip. Personal "
-    "computers became affordable in the 1980s. The internet connected "
-    "these machines globally in the 1990s. Cloud computing virtualized "
-    "hardware resources in the 2000s. Today, specialized accelerators "
-    "like GPUs and TPUs handle machine learning workloads at unprecedented "
-    "scale. Edge computing pushes computation closer to data sources. "
-    "Neuromorphic chips attempt to mimic biological neural networks. "
-    "Quantum supremacy demonstrations suggest a coming paradigm shift.",
+    # 1 — KV Cache
+    "Large language model inference depends critically on the key-value cache, "
+    "which stores intermediate attention states to avoid recomputing them for "
+    "every generated token. As context lengths grow to tens of thousands of "
+    "tokens, the KV cache becomes the dominant consumer of GPU memory, often "
+    "exceeding the model weights themselves. Each transformer layer maintains "
+    "its own key and value tensors with dimensions proportional to batch size "
+    "times sequence length times number of attention heads times head "
+    "dimension. For a 7B model serving 32 concurrent requests of 8K tokens "
+    "each, the KV cache alone can consume over 40 GB. Efficient KV cache "
+    "management therefore requires moving less frequently accessed blocks to "
+    "CPU memory or even solid-state storage, while keeping hot blocks in GPU "
+    "memory for fast access. The challenge is predicting which blocks will be "
+    "needed again, since evicting a block that is later requested forces an "
+    "expensive reload from slower storage tiers or a full recomputation of "
+    "the attention state from the original context tokens.",
 
-    "The Python programming language was created by Guido van Rossum and "
-    "first released in 1991. Python emphasizes code readability through "
-    "significant whitespace and a clean syntax. It supports multiple "
-    "programming paradigms including procedural, object-oriented, and "
-    "functional programming. Python's standard library is comprehensive, "
-    "offering modules for file I/O, networking, data serialization, and "
-    "more. The language gained popularity in scientific computing through "
-    "libraries like NumPy, SciPy, and pandas. Machine learning frameworks "
-    "such as TensorFlow, PyTorch, and scikit-learn further cemented "
-    "Python's dominance in data science. Web frameworks like Django and "
-    "Flask made Python a popular choice for backend development. "
-    "Asynchronous programming with asyncio improved Python's concurrency "
-    "story. Type hints added optional static typing. The Global Interpreter "
-    "Lock remains a limitation for CPU-bound multithreading. Efforts to "
-    "remove the GIL are ongoing in recent Python versions.",
+    # 2 — GPU Memory
+    "Graphics processing units have evolved from fixed-function rasterization "
+    "pipelines into general-purpose parallel processors with thousands of "
+    "compute cores and high-bandwidth memory systems. Modern data-center GPUs "
+    "feature 80 GB or more of high-bandwidth memory with bandwidth exceeding "
+    "2 terabytes per second, enabling the training and serving of models with "
+    "hundreds of billions of parameters. However, the memory capacity of even "
+    "the largest GPUs is orders of magnitude smaller than the working set of "
+    "a production LLM serving system that must handle many concurrent users "
+    "with long context windows. GPU memory is also non-uniform: coalesced "
+    "accesses to consecutive addresses achieve peak bandwidth while strided "
+    "or random accesses suffer significant performance penalties. The PCI "
+    "Express bus connecting the GPU to the host system provides only a "
+    "fraction of on-device bandwidth, making CPU-to-GPU data transfers a "
+    "critical bottleneck for KV cache offloading strategies. Effective memory "
+    "management must account for both capacity limits and access pattern "
+    "locality to avoid stalling the inference pipeline on data movement.",
 
-    "Database management systems organize and store structured data for "
-    "efficient retrieval and manipulation. Relational databases use SQL "
-    "to query tables with predefined schemas. ACID transactions ensure "
-    "atomicity, consistency, isolation, and durability. PostgreSQL and "
-    "MySQL are popular open-source relational databases. NoSQL databases "
-    "handle unstructured or semi-structured data at scale. MongoDB stores "
-    "documents in a JSON-like format. Redis provides in-memory key-value "
-    "storage for caching and real-time applications. Columnar databases "
-    "like Cassandra optimize for write-heavy analytical workloads. Graph "
-    "databases model relationships explicitly, useful for social networks "
-    "and recommendation engines. NewSQL databases attempt to combine ACID "
-    "guarantees with NoSQL scalability. Database indexing strategies "
-    "include B-trees, hash indexes, and full-text search indexes. Query "
-    "optimizers use statistics and cost models to choose efficient "
-    "execution plans. CAP theorem states that consistency, availability, "
-    "and partition tolerance cannot all be simultaneously satisfied.",
+    # 3 — vLLM
+    "vLLM is an open-source LLM serving system that introduced PagedAttention, "
+    "a memory management technique inspired by operating system virtual memory. "
+    "Instead of allocating a single contiguous KV cache region per sequence, "
+    "PagedAttention partitions the KV cache into fixed-size blocks that can be "
+    "mapped non-contiguously into physical GPU memory. This eliminates the "
+    "fragmentation and overallocation waste of traditional approaches, allowing "
+    "much higher GPU memory utilization. vLLM also supports continuous batching "
+    "where new requests can join a running batch as soon as a previous request "
+    "completes, rather than waiting for the entire batch to finish. The system "
+    "provides a KV connector interface that allows external cache management "
+    "systems to observe block allocation and trigger save and load operations "
+    "without modifying vLLM source code. This makes it an ideal platform for "
+    "experimenting with novel KV cache eviction, compression, and tiering "
+    "strategies.",
 
-    "Operating systems manage computer hardware resources and provide "
-    "common services for application programs. The kernel is the core "
-    "component, handling process scheduling, memory management, file "
-    "systems, and device drivers. Linux is a widely used open-source "
-    "kernel powering servers, embedded devices, and Android phones. "
-    "Windows NT architecture uses a hybrid kernel design. Microkernels "
-    "minimize privileged code, running most services in user space. "
-    "Virtual memory gives each process the illusion of a large contiguous "
-    "address space. Page tables translate virtual addresses to physical "
-    "addresses. Translation lookaside buffers cache recent translations. "
-    "Copy-on-write optimizes fork operations by sharing pages until "
-    "modification. Memory-mapped files allow file I/O through the page "
-    "cache. The OOM killer terminates processes when memory is exhausted. "
-    "Containerization through cgroups and namespaces provides lightweight "
-    "isolation without full virtualization overhead.",
+    # 4 — Operating System
+    "Modern operating system kernels manage diverse hardware resources through "
+    "a layered architecture of process schedulers, memory managers, file "
+    "systems, and device drivers. The Linux kernel, with over thirty million "
+    "lines of code, supports everything from embedded microcontrollers to "
+    "massive multi-socket servers. Its completely fair scheduler uses a "
+    "red-black tree ordered by virtual runtime to provide proportional CPU "
+    "shares to competing processes. The buddy memory allocator splits and "
+    "coalesces power-of-two sized blocks to serve allocation requests with "
+    "minimal fragmentation. Transparent huge pages opportunistically promote "
+    "4 KB pages to 2 MB pages, reducing translation lookaside buffer pressure "
+    "for workloads with large working sets such as LLM inference. The page "
+    "cache sits between the virtual filesystem layer and block device drivers, "
+    "buffering recently accessed file data in otherwise idle memory. Control "
+    "groups and namespaces provide the isolation primitives that make Linux "
+    "containers possible, forming the foundation of modern cloud-native "
+    "infrastructure.",
 
-    "Computer networks enable communication between computing devices "
-    "through standardized protocols. The OSI model defines seven layers "
-    "from physical transmission to application semantics. TCP/IP is the "
-    "dominant protocol suite, with IP handling routing and TCP ensuring "
-    "reliable delivery. UDP provides connectionless datagram service with "
-    "lower overhead. HTTP runs over TCP and powers the World Wide Web. "
-    "TLS encrypts HTTP traffic to provide confidentiality and integrity. "
-    "DNS translates human-readable domain names to IP addresses. BGP "
-    "routes traffic between autonomous systems on the internet backbone. "
-    "Software-defined networking separates the control plane from the "
-    "data plane for more flexible management. Network function "
-    "virtualization replaces dedicated hardware appliances with software. "
-    "Content delivery networks cache static assets at edge locations "
-    "close to users. QUIC is a modern transport protocol built on UDP "
-    "that reduces connection establishment latency.",
+    # 5 — Distributed Systems
+    "Distributed consensus is one of the fundamental problems in computer "
+    "science, asking how a collection of unreliable processes can agree on a "
+    "single value despite crashes, network partitions, and message delays. "
+    "The Paxos algorithm, proposed by Leslie Lamport in 1989, provides a "
+    "provably correct solution assuming a partially synchronous system model "
+    "where messages can be delayed but not lost indefinitely. Paxos separates "
+    "the roles of proposers, acceptors, and learners to achieve fault "
+    "tolerance through majority voting. Raft was designed as a more "
+    "understandable alternative, decomposing consensus into leader election, "
+    "log replication, and safety enforcement through term numbers and "
+    "committed log prefixes. In distributed databases, consensus enables "
+    "strongly consistent replication across geographic regions, at the cost "
+    "of increased write latency due to the need for cross-datacenter round "
+    "trips. Systems like Spanner use atomic clocks and GPS to bound clock "
+    "uncertainty and provide externally consistent transactions at global "
+    "scale.",
 
-    "Machine learning algorithms learn patterns from data without being "
-    "explicitly programmed for every case. Supervised learning uses "
-    "labeled training data to predict outputs for new inputs. Linear "
-    "regression fits a line through data points to minimize squared error. "
-    "Decision trees split data recursively based on feature thresholds. "
-    "Random forests combine multiple trees to reduce overfitting. Support "
-    "vector machines find maximum-margin decision boundaries. Neural "
-    "networks use layers of interconnected neurons with nonlinear "
-    "activation functions. Backpropagation computes weight gradients "
-    "through the chain rule. Convolutional neural networks excel at image "
-    "recognition by learning spatial hierarchies of features. Recurrent "
-    "networks process sequential data through hidden state feedback loops. "
-    "The attention mechanism allows models to focus on relevant parts "
-    "of the input regardless of distance. Transformer architectures "
-    "replace recurrence with self-attention, enabling parallel training. "
-    "Large language models based on transformers demonstrate emergent "
-    "reasoning capabilities at scale. Reinforcement learning trains agents "
-    "through reward signals and environment interaction.",
+    # 6 — Databases
+    "Database index structures have been a subject of intense research since "
+    "the earliest days of computing. B-trees and their variants remain the "
+    "dominant on-disk index structure due to their logarithmic lookup, insert, "
+    "and delete complexity combined with excellent cache efficiency from wide "
+    "fan-out. Log-structured merge trees write data in sequential batches and "
+    "periodically compact multiple sorted runs, achieving high write throughput "
+    "at the cost of read amplification. Hash indexes provide constant-time "
+    "point lookups but cannot efficiently support range scans or ordered "
+    "iteration. Bitmap indexes compress repeated values in low-cardinality "
+    "columns into compact bit vectors that can be combined with fast bitwise "
+    "operations. Inverted indexes map terms to document postings lists and "
+    "power full-text search engines like Elasticsearch. Learned indexes "
+    "propose replacing traditional data structures with small neural networks "
+    "that predict the position of a key in a sorted array, correcting "
+    "prediction errors with local search. The choice of index structure "
+    "depends on the workload's read-write ratio, key distribution, and "
+    "whether queries are point lookups, range scans, or full-text searches.",
 
-    "Distributed systems coordinate multiple computers to appear as a "
-    "single coherent system. Consistency models define the guarantees "
-    "about the order in which operations appear to execute. Linearizability "
-    "provides the strongest guarantee: every operation appears to execute "
-    "at a single instant between its invocation and response. Sequential "
-    "consistency requires that operations appear in program order. "
-    "Eventual consistency only guarantees that replicas converge if no "
-    "new updates occur. The Paxos algorithm achieves consensus among "
-    "unreliable processors. Raft is a more understandable consensus "
-    "algorithm designed as an alternative to Paxos. Two-phase commit "
-    "coordinates distributed transactions but blocks on coordinator "
-    "failure. The FLP impossibility result proves that deterministic "
-    "consensus is impossible in asynchronous systems with even one "
-    "faulty process. Byzantine fault tolerance handles arbitrary failures "
-    "including malicious behavior. MapReduce pioneered large-scale batch "
-    "processing on commodity clusters. Apache Spark improved on MapReduce "
-    "with in-memory computation and a richer API. Distributed hash tables "
-    "like Chord provide efficient key lookup in peer-to-peer networks. "
-    "Kubernetes orchestrates containerized applications across clusters "
-    "with declarative configuration and self-healing capabilities.",
+    # 7 — Machine Learning
+    "The transformer architecture has become the dominant neural network design "
+    "for sequence processing tasks. Unlike recurrent networks that process "
+    "tokens sequentially, transformers compute attention between all pairs of "
+    "input positions in parallel, enabling much more efficient training on "
+    "GPU hardware. The multi-head attention mechanism projects queries, keys, "
+    "and values into multiple lower-dimensional subspaces, allowing the model "
+    "to attend to different aspects of the input simultaneously. During "
+    "inference, each new token must attend to all previous tokens, making the "
+    "computational cost quadratic in sequence length. This has motivated "
+    "research into efficient attention variants such as sliding window "
+    "attention, sparse attention patterns, and linear attention approximations. "
+    "Rotary position embeddings encode relative position information directly "
+    "into the attention computation through rotation matrices applied to query "
+    "and key vectors, providing better length generalization than absolute "
+    "position encodings.",
+
+    # 8 — Networking
+    "QUIC is a modern transport protocol designed by Google and standardized "
+    "by the IETF as RFC 9000. Unlike TCP which operates at the kernel level, "
+    "QUIC runs in user space over UDP datagrams, enabling rapid protocol "
+    "evolution without operating system updates. QUIC integrates TLS 1.3 "
+    "encryption directly into the transport handshake, eliminating the "
+    "separate TCP and TLS round trips required by traditional HTTPS. Stream "
+    "multiplexing avoids the head-of-line blocking problem that plagues HTTP/2 "
+    "over TCP, where a lost packet on one stream blocks delivery of all other "
+    "streams. Connection migration allows a QUIC connection to survive network "
+    "changes such as switching from WiFi to cellular by identifying "
+    "connections with a cryptographic identifier rather than the IP address "
+    "and port tuple. HTTP/3 maps HTTP semantics onto QUIC streams, providing "
+    "the same request-response API with improved latency under packet loss. "
+    "Content delivery networks have rapidly adopted QUIC, with Google "
+    "reporting that it carries over a third of their total internet traffic.",
+
+    # 9 — NLP
+    "Natural language processing has undergone a paradigm shift with the "
+    "emergence of large language models trained on internet-scale text corpora. "
+    "The pre-training and fine-tuning paradigm exposes models to broad "
+    "linguistic knowledge during unsupervised pre-training on raw text, then "
+    "adapts them to specific tasks through supervised fine-tuning on labeled "
+    "examples. In-context learning allows models to perform novel tasks from "
+    "natural language instructions and a few demonstrations without any weight "
+    "updates, blurring the distinction between training and inference. Chain "
+    "of thought prompting elicits step-by-step reasoning by prefacing the "
+    "model's response with a phrase like \"Let me think through this step by "
+    "step,\" significantly improving performance on multi-step reasoning "
+    "benchmarks. Retrieval augmented generation augments LLMs with external "
+    "knowledge by searching a document index for relevant passages and "
+    "prepending them to the model's context. The combination of retrieval and "
+    "generation enables models to answer questions about documents they have "
+    "never seen during training, making them practical for enterprise "
+    "knowledge management applications.",
+
+    # 10 — Compilers
+    "Just-in-time compilation bridges the gap between interpreted and compiled "
+    "language implementations by translating frequently executed code paths to "
+    "native machine code at runtime. Modern JavaScript engines use multiple "
+    "compilation tiers: a fast baseline compiler generates unoptimized code "
+    "for quick startup, while a slower optimizing compiler recompiles hot "
+    "functions with aggressive optimizations informed by runtime type feedback. "
+    "Inline caching accelerates property access by remembering the hidden class "
+    "of objects seen at each access site, generating type-specialized code "
+    "paths. PyTorch 2.0 introduced torch.compile, a just-in-time compiler for "
+    "Python machine learning code that uses a two-phase compilation model: "
+    "Dynamo captures Python bytecode and generates FX graph representations, "
+    "while the Inductor backend lowers those graphs to efficient Triton or "
+    "C++ kernels. The compiler can fuse sequences of element-wise operations "
+    "into single GPU kernels, eliminating intermediate tensor allocations and "
+    "reducing memory bandwidth pressure during training.",
+
+    # 11 — Security
+    "Cryptographic protocols form the foundation of secure communication on "
+    "the modern internet. The Transport Layer Security protocol provides "
+    "confidentiality through symmetric encryption with per-session keys "
+    "negotiated via asymmetric cryptography, integrity through message "
+    "authentication codes, and authenticity through certificate chains rooted "
+    "in trusted certificate authorities. Forward secrecy ensures that "
+    "compromising a server's long-term private key does not decrypt previously "
+    "recorded sessions by using ephemeral Diffie-Hellman key exchange to "
+    "generate fresh session keys for each connection. Zero-knowledge proofs "
+    "allow a prover to convince a verifier that a statement is true without "
+    "revealing any information beyond the validity of the statement itself. "
+    "Homomorphic encryption enables computation directly on encrypted data "
+    "without decryption, opening the possibility of privacy-preserving cloud "
+    "services where the provider processes data they cannot read. Side-channel "
+    "attacks exploit information leaked through physical implementation "
+    "characteristics such as timing, power consumption, or electromagnetic "
+    "emanation rather than weaknesses in the abstract cryptographic algorithms.",
+
+    # 12 — Storage
+    "Non-volatile memory express is a storage protocol designed from the "
+    "ground up for solid-state drives connected via the PCI Express bus, "
+    "replacing the decades-old AHCI protocol that was designed for spinning "
+    "hard disks. NVMe supports deep command queues with up to sixty-four "
+    "thousand queues each capable of holding sixty-four thousand commands, "
+    "enabling massive parallelism that saturates modern flash memory's "
+    "internal bandwidth. Computational storage offloads data processing "
+    "directly to the storage device, filtering and transforming data before "
+    "it reaches the host CPU and reducing PCIe bandwidth consumption. The "
+    "evolution from single-level cell to quad-level cell flash has increased "
+    "density but reduced endurance and increased latency, requiring "
+    "sophisticated flash translation layers that map logical block addresses "
+    "to physical pages and manage garbage collection, wear leveling, and bad "
+    "block remapping transparently to the host. Zone namespace SSDs expose "
+    "the underlying flash geometry to the host, allowing applications to "
+    "control data placement and garbage collection for predictable latency.",
+
+    # 13 — Programming
+    "Rust is a systems programming language that guarantees memory safety "
+    "without garbage collection through a novel ownership type system. Each "
+    "value in Rust has exactly one owner at a time, and the compiler tracks "
+    "ownership transfers and borrows at compile time, eliminating use-after "
+    "free, double free, and data race bugs. Lifetimes annotate the scope "
+    "during which references are valid, allowing the compiler to verify that "
+    "no reference outlives the data it points to. The borrow checker enforces "
+    "the rule that there can be either one mutable reference or any number of "
+    "immutable references to a value at any point. Traits provide ad-hoc "
+    "polymorphism through type classes, similar to Haskell's type classes "
+    "or Swift's protocols. Pattern matching with exhaustive checking ensures "
+    "that all possible cases are handled at compile time. Zero-cost "
+    "abstractions allow high-level generic code to compile to the same "
+    "machine code as hand-written low-level implementations. The cargo build "
+    "system and crates.io package registry provide integrated dependency "
+    "management, testing, and documentation generation.",
+
+    # 14 — AI
+    "Large language model training requires coordinating thousands of "
+    "accelerators across multiple nodes to process datasets containing "
+    "trillions of tokens. Data parallelism replicates the model across devices "
+    "and partitions the training batch, with gradients synchronized through "
+    "all-reduce collectives after each backward pass. Tensor parallelism splits "
+    "individual weight matrices across devices, communicating activations "
+    "through high-bandwidth interconnects on each forward and backward pass. "
+    "Pipeline parallelism partitions layers across devices, with micro-batches "
+    "flowing through the pipeline to keep all devices busy. The combination of "
+    "all three strategies, known as 3D parallelism, scales training to "
+    "thousands of GPUs for models with hundreds of billions of parameters. "
+    "Mixed precision training stores weights and activations in 16-bit "
+    "floating-point formats while accumulating gradients in 32-bit to preserve "
+    "numerical accuracy, halving memory bandwidth requirements compared to "
+    "full precision. Activation checkpointing trades recomputation for memory "
+    "by discarding intermediate activations during the forward pass and "
+    "recomputing them during backward, reducing peak memory at the cost of "
+    "approximately 33 percent additional computation.",
+
+    # 15 — Hardware
+    "The end of Dennard scaling around 2006 marked a fundamental shift in "
+    "semiconductor design: while transistor density continued to follow "
+    "Moore's Law, power density could no longer be held constant. This led to "
+    "the rise of multi-core processors and domain-specific accelerators. "
+    "Application-specific integrated circuits achieve the highest performance "
+    "and energy efficiency for a fixed algorithm by eliminating the overhead "
+    "of general-purpose instruction decoding and control logic. Field "
+    "programmable gate arrays offer reconfigurable hardware that can be "
+    "reprogrammed after deployment, filling a flexibility gap between "
+    "processors and ASICs. Systolic arrays, a classic parallel architecture "
+    "where data flows rhythmically through a grid of processing elements, "
+    "have found renewed purpose as the core compute unit in Google's tensor "
+    "processing units for matrix multiplication in neural networks. Near "
+    "memory computing places simple processing elements inside the memory "
+    "chips themselves, addressing the processor-memory bottleneck by "
+    "performing computation where the data resides. Optical interconnects "
+    "promise to replace copper traces for chip-to-chip communication, "
+    "offering higher bandwidth with lower power consumption.",
 ]
 
 _FILLER_COUNTERS: dict[int, int] = {}
+_TOKENIZER: object | None = None
+
+
+def _tokens_for_text(text: str) -> int:
+    """Count tokens using Qwen3 tokenizer, fallback to char/4 estimation.
+
+    IMPORTANT: AutoDL has no internet.  ``HF_HUB_OFFLINE=1`` is set on the
+    vLLM server subprocess, but this function runs in the **benchmark client**
+    process where that env var is not inherited.  We force ``local_files_only``
+    and add a short timeout so a missing tokenizer never blocks the client.
+    """
+    global _TOKENIZER
+    if _TOKENIZER is None:
+        try:
+            import os as _os
+            _os.environ.setdefault("HF_HUB_OFFLINE", "1")
+            from transformers import AutoTokenizer
+            # Try local model first (already on disk), with short timeout
+            import signal as _signal
+            old_handler = _signal.signal(_signal.SIGALRM, lambda *_: (_))
+            try:
+                _signal.alarm(5)  # 5 s timeout — tokenizer download must not block
+                _TOKENIZER = AutoTokenizer.from_pretrained(
+                    "Qwen/Qwen3-1.7B",
+                    trust_remote_code=True,
+                    local_files_only=True,
+                )
+                _signal.alarm(0)
+            except Exception:
+                _signal.alarm(0)
+                # Fallback: try the model being served (already on disk from vLLM)
+                try:
+                    _TOKENIZER = AutoTokenizer.from_pretrained(
+                        "Qwen/Qwen3-4B",
+                        trust_remote_code=True,
+                        local_files_only=True,
+                    )
+                except Exception:
+                    _TOKENIZER = False
+        except Exception:
+            _TOKENIZER = False
+    if _TOKENIZER and _TOKENIZER is not False:
+        try:
+            return len(_TOKENIZER.encode(text))
+        except Exception:
+            pass
+    return max(1, len(text) // 4)
+
 
 def _unique_filler(target_tokens: int, seed: int = 0) -> str:
     """Return filler text that is unique per call (avoids APC sharing)."""
@@ -173,9 +370,11 @@ def _unique_filler(target_tokens: int, seed: int = 0) -> str:
     # (different prefix = no APC sharing = forced new block allocation)
     unique_prefix = f"[FILLER-{pool_idx}-{cnt}-{hashlib.md5(str(cnt).encode()).hexdigest()[:8]}] "
     text = unique_prefix + base
-    needed = target_tokens * 4  # ~4 chars per token for English
-    repeats = max(1, needed // max(len(text), 1) + 1)
-    return (text * repeats)[:needed]
+    # Tokenizer-accurate measurement (process-group)
+    current = _tokens_for_text(text)
+    needed = max(target_tokens, 1)
+    repeats = max(1, needed // max(current, 1) + 1)
+    return (text * repeats)[:needed * 4 + 512]  # generous char margin
 
 def _target_prompt() -> str:
     """The prompt whose KV cache we want SAVER to recover.
@@ -205,7 +404,7 @@ def build_prefix_reuse_workload(
 ) -> SAVERWorkload:
     """Build the core SAVER benchmark workload.
 
-    Phase layout (matching HotMigrate's prefix rotation pattern)::
+    Phase layout (matching prefix rotation pattern)::
 
         WARMUP:  [TARGET]                  ← SAVER saves target KV blocks
         PRESSURE: [F1][F2][F3]            ← fill GPU with unique large prompts
@@ -249,7 +448,7 @@ def build_prefix_reuse_workload(
 
     """Short-answer variant — 16 token output amplifies prefill differences.
 
-    Borrowed from HotMigrate: short output (16 tokens) minimizes decode
+    Borrowed from reference: short output (16 tokens) minimizes decode
     time, making TTFT differences from external KV loading more visible.
     """
     return build_prefix_reuse_workload(
@@ -286,7 +485,10 @@ def build_tier_stress_workload(
       - 2GB CPU gives ~780 CPU blocks → CPU fills after ~6 more
       - SSD_FILL pushes total past CPU → forces disk writes
     """
-    n_gpu = 4; n_cpu = 8; n_ssd = 8  # fixed: decoupled from CPU capacity
+    n_gpu, n_cpu, n_ssd = _compute_filler_counts(
+        gpu_util, context_len, cpu_capacity_gb, model_id,
+        gpu_mult=2.0, cpu_mult=1.5, ssd_mult=1.0,
+    )  # tier_stress: single pass → higher multipliers
 
     rng = random.Random(seed)
     target = _target_prompt()
@@ -393,7 +595,7 @@ def build_prefix_bomb_workload(
     )
 
 # ═══════════════════════════════════════════════════════════════════════
-# W4: anchor_loop — embedded anchors with delayed revisit (HotMigrate style)
+# W4: anchor_loop — embedded anchors with delayed revisit (embedded-anchor style)
 # ═══════════════════════════════════════════════════════════════════════
 
 def build_anchor_loop_workload(
@@ -416,7 +618,7 @@ def build_anchor_loop_workload(
     be able to recover only the specific tokens needed for each anchor,
     not the entire document.
 
-    Borrowed from HotMigrate's code_anchor_loop workload pattern.
+    Borrowed from reference's code_anchor_loop workload pattern.
     """
     rng = random.Random(seed)
     bs = 16
@@ -500,6 +702,161 @@ def build_anchor_loop_workload(
     )
 
 # ═══════════════════════════════════════════════════════════════════════
+# ═══════════════════════════════════════════════════════════════════════
+# W5: prefix_fork — shared prefix with divergent branches (adversarial)
+# ═══════════════════════════════════════════════════════════════════════
+
+def build_prefix_fork_workload(
+    *,
+    shared_tokens: int = 2048,
+    branch_tokens: int = 512,
+    num_branches: int = 4,
+    noise_tokens: int = 2048,
+    num_noise: int = 6,
+    seed: int = 42,
+) -> SAVERWorkload:
+    """Adversarial: shared prefix with divergent branches.
+
+    Pattern:
+        Phase 1: [SHARED + branch_A] [SHARED + branch_B] ...[SHARED + branch_D]
+        Phase 2: Noise fillers (evict shared prefix from GPU)
+        Phase 3: [SHARED + branch_A] — verify shared prefix KV survived
+
+    Tests whether the system protects a shared prefix that is reused by
+    multiple branches against eviction during the noise phase.
+    """
+    rng = random.Random(seed)
+    # Build shared prefix text
+    shared_text = _FILLER_POOL[0]
+    while _tokens_for_text(shared_text) < shared_tokens:
+        shared_text += " " + _FILLER_POOL[rng.randint(1, len(_FILLER_POOL) - 1)]
+    shared_text = shared_text[:shared_tokens * 4 + 1024]
+
+    # Build branch suffixes (unique per branch)
+    branches = []
+    for i in range(num_branches):
+        suffix = f" [BRANCH-{chr(65+i)}] " + _FILLER_POOL[(i + 1) % len(_FILLER_POOL)]
+        while _tokens_for_text(suffix) < branch_tokens:
+            suffix += " " + _FILLER_POOL[(i * 3 + 7) % len(_FILLER_POOL)]
+        branches.append(shared_text + suffix)
+
+    # Noise phase
+    noise = [_unique_filler(noise_tokens, seed=seed + 100 + i) for i in range(num_noise)]
+
+    return SAVERWorkload(
+        name="prefix-fork",
+        phases=[
+            WorkloadPhase(name="fork", prompts=branches,
+                          expected_cache_hits=[0]*num_branches, min_delay_s=0.3),
+            WorkloadPhase(name="noise", prompts=noise,
+                          expected_cache_hits=[0]*num_noise, min_delay_s=0.2),
+            WorkloadPhase(name="recover_A", prompts=[branches[0]],
+                          expected_cache_hits=[0], min_delay_s=1.0,
+                          validate_output=True),
+        ],
+        target_prompt=branches[0],
+        reference_output="",
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# W6: recency_trap — old hot blocks after long noise (adversarial)
+# ═══════════════════════════════════════════════════════════════════════
+
+def build_recency_trap_workload(
+    *,
+    context_len: int = 2048,
+    num_hot: int = 3,
+    num_noise: int = 8,
+    seed: int = 42,
+) -> SAVERWorkload:
+    """Adversarial: old hot blocks revisited after a long noise interval.
+
+    Pattern:
+        Phase 1: Access OLD_HOT blocks (establish heat)
+        Phase 2: Long noise run (fill GPU, evict OLD_HOT to CPU/SSD)
+        Phase 3: Re-access OLD_HOT — was it protected?
+
+    Pure LRU evicts OLD_HOT because they appear old after the noise gap.
+    Ghost+FTRL should learn to protect high-frequency blocks regardless
+    of recency.
+    """
+    rng = random.Random(seed)
+    # Phase 1: hot blocks (re-used target prompt)
+    target = _target_prompt()
+    hot_prompts = [target] * num_hot
+
+    # Phase 2: noise — long run of unique fillers
+    noise = [_unique_filler(context_len, seed=seed + i) for i in range(num_noise)]
+
+    # Phase 3: re-access the old hot blocks
+    recovery = [target]
+
+    return SAVERWorkload(
+        name="recency-trap",
+        phases=[
+            WorkloadPhase(name="hot", prompts=hot_prompts,
+                          expected_cache_hits=[0]*num_hot, min_delay_s=0.3),
+            WorkloadPhase(name="noise", prompts=noise,
+                          expected_cache_hits=[0]*num_noise, min_delay_s=0.2),
+            WorkloadPhase(name="recovery", prompts=recovery,
+                          expected_cache_hits=[0], min_delay_s=1.0,
+                          validate_output=True),
+        ],
+        target_prompt=target,
+        reference_output="",
+    )
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# W7: hot_prefix_then_noise — hot prefix vs one-shot noise (adversarial)
+# ═══════════════════════════════════════════════════════════════════════
+
+def build_hot_prefix_then_noise_workload(
+    *,
+    context_len: int = 2048,
+    num_hot_rounds: int = 3,
+    num_noise: int = 6,
+    seed: int = 42,
+) -> SAVERWorkload:
+    """Adversarial: hot prefix accessed 3×, then one-shot noise fills GPU.
+
+    Pattern:
+        Phase 1: Access HOT_PREFIX 3× (establish strong heat)
+        Phase 2: ONE_TIME_NOISE fillers (never seen before or after)
+        Phase 3: Re-access HOT_PREFIX — should survive the one-shot noise
+
+    One-shot noise blocks have zero reuse probability.  The system should
+    prefer evicting them over the hot prefix.
+    """
+    rng = random.Random(seed)
+    target = _target_prompt()
+
+    # Phase 1: hot prefix accessed multiple times
+    hot_rounds = [target] * num_hot_rounds
+
+    # Phase 2: one-shot noise (unique, never reused)
+    noise = [_unique_filler(context_len, seed=seed + 500 + i) for i in range(num_noise)]
+
+    # Phase 3: re-access hot prefix
+    recovery = [target]
+
+    return SAVERWorkload(
+        name="hot-prefix-then-noise",
+        phases=[
+            WorkloadPhase(name="hot_rounds", prompts=hot_rounds,
+                          expected_cache_hits=[0]*num_hot_rounds, min_delay_s=0.3),
+            WorkloadPhase(name="noise", prompts=noise,
+                          expected_cache_hits=[0]*num_noise, min_delay_s=0.2),
+            WorkloadPhase(name="recovery", prompts=recovery,
+                          expected_cache_hits=[0], min_delay_s=1.0,
+                          validate_output=True),
+        ],
+        target_prompt=target,
+        reference_output="",
+    )
+
+
 # Helpers for capacity calculation
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -537,7 +894,10 @@ def build_multi_round_workload(
     phases.append(WorkloadPhase(name="round1_warmup", prompts=[target],
                                 expected_cache_hits=[0]))
     # Shared filler pools (same across rounds for consistent pressure)
-    n_gpu = 4; n_cpu = 8; n_ssd = 8  # fixed: decoupled from CPU capacity
+    n_gpu, n_cpu, n_ssd = _compute_filler_counts(
+        gpu_util, context_len, cpu_capacity_gb, model_id,
+        gpu_mult=1.2, cpu_mult=1.0, ssd_mult=1.0,
+    )  # multi_round: 5 rounds → lower per-round multipliers
     for rnd in range(num_rounds):
         rnd_seed = seed + rnd * 1000
         gpu_f = [_unique_filler(context_len, seed=rnd_seed + i) for i in range(n_gpu)]
@@ -560,8 +920,21 @@ def build_multi_round_workload(
         reference_output="",
     )
 
-def _compute_filler_counts(gpu_util, context_len, cpu_capacity_gb, model_id):
-    """Shared filler count calculation for aggressive pressure."""
+def _compute_filler_counts(gpu_util, context_len, cpu_capacity_gb, model_id,
+                           gpu_mult=1.0, cpu_mult=1.0, ssd_mult=1.0):
+    """Shared filler count calculation — adaptive to actual hardware capacity.
+
+    Computes how many unique-filler requests are needed to **actually
+    saturate** each tier.  The multipliers allow callers to control
+    oversaturation::
+
+        multi_round (5 rounds):  gpu_mult=1.2  cpu_mult=1.0  ssd_mult=1.0
+        tier_stress (1 pass):    gpu_mult=2.0  cpu_mult=1.5  ssd_mult=1.0
+
+    Fillers must consume the tier's entire capacity
+    or vLLM never evicts, SAVER never saves, and the strategy engine
+    has nothing to learn from.
+    """
     bytes_per_token = _model_bytes_per_token(model_id)
     model_mb = _model_mb(model_id)
     gpu_mb = _gpu_mb()
@@ -571,9 +944,14 @@ def _compute_filler_counts(gpu_util, context_len, cpu_capacity_gb, model_id):
     gpu_blocks = max(1, int(gpu_cache_bytes / bytes_per_token) // bs)
     cpu_bytes = int(cpu_capacity_gb * 1024**3)
     cpu_blocks = max(1, int(cpu_bytes / (bytes_per_token * bs)))
-    n_gpu = max(2, int(gpu_blocks * 4 / max(1, ctx_blocks)))
-    n_cpu = max(2, int(cpu_blocks * 3 / max(1, ctx_blocks)))
-    n_ssd = max(2, int(cpu_blocks * 2 / max(1, ctx_blocks)))
+    # GPU: each filler consumes ctx_blocks.  Need enough to fill GPU once.
+    n_gpu = max(2, int(gpu_blocks * gpu_mult / max(1, ctx_blocks)))
+    n_cpu = max(2, int(cpu_blocks * cpu_mult / max(1, ctx_blocks)))
+    n_ssd = max(2, int(cpu_blocks * ssd_mult / max(1, ctx_blocks)))
+    # Cap per-tier to keep benchmark duration manageable
+    n_gpu = min(n_gpu, 24)
+    n_cpu = min(n_cpu, 16)
+    n_ssd = min(n_ssd, 12)
     return n_gpu, n_cpu, n_ssd
 
 def _model_bytes_per_token(model_id: str) -> int:

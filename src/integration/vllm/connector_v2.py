@@ -39,9 +39,12 @@ class SAVERConnectorV2(SAVERConnector):
 
         cpu_capacity_bytes = int(extra.get("cpu_capacity_bytes", 0) or 0)
         allocator = _create_pin_memory_allocator(cpu_capacity_bytes)
+        compression_config = _create_compression_config(extra)
         self._payload_store = CpuTensorPayloadStore(
             capacity_bytes=cpu_capacity_bytes,
             allocator=allocator,
+            compression_config=compression_config,
+            enable_packed_payload=bool(extra.get("enable_packed_payload", False)),
         )
         self._gpu_copy: GpuCopyAdapter = BatchedCppCopyAdapter()
         # Multi-layer transfer: enabled by default on native Linux,
@@ -87,14 +90,13 @@ class SAVERConnectorV2(SAVERConnector):
             return super()._load_request_blocks(request)
 
         packed_loaded: set[str] = set()
-        loaded = 0
-        if self._enable_multi_layer_transfer:
-            t0 = _time.time()
-            loaded = self._load_packed_blocks_mlt(request, packed_loaded)
-            _record_load_latency("packed_mlt", loaded, _time.time() - t0)
-        if loaded == 0:
-            # Fallback: unpack-to-per-layer + BatchedCppCopyAdapter
-            loaded = self._load_packed_blocks_unpack(request, packed_loaded)
+        # Always use per-layer unpack + BatchedCppCopyAdapter for packed
+        # blocks.  LMCache's multi_layer_kv_transfer CUDA kernel can hang
+        # on some GPU/driver combinations (observed: CUDA 13.0 + r580).
+        # The unpack path unpacks the same KV_2LTD packed buffer into
+        # per-layer CPU tensors and transfers via cudaMemcpyAsync on a
+        # dedicated stream — identical DMA throughput, no concurrency risk.
+        loaded = self._load_packed_blocks_unpack(request, packed_loaded)
 
         pending: list[tuple[torch.Tensor, int, torch.Tensor]] = []
         for block_id, storage_key in zip(request.block_ids, request.storage_keys):
@@ -248,8 +250,7 @@ class SAVERConnectorV2(SAVERConnector):
         total = 0
 
 
-        # Phase 1: collect packed blocks, grouped by compatible shape
-        shape_groups: dict[tuple, list[tuple[torch.Tensor, int, str]]] = {}
+        # Phase 1: unpack packed blocks into per-layer CPU tensors
         for block_id, sk in block_to_sk.items():
             if block_id < 0:
                 continue
@@ -288,52 +289,11 @@ class SAVERConnectorV2(SAVERConnector):
         if pending:
             self._gpu_copy.copy_batch(pending)
             self._gpu_copy.wait()
-            shape_key = tuple(packed.shape)
-            shape_groups.setdefault(shape_key, []).append((packed, block_id, sk))
 
-        if not shape_groups:
+        if total == 0:
             return 0
 
-        total = 0
-        # Phase 2: batch-transfer each shape group
-        for _shape, group in shape_groups.items():
-            if len(group) == 1:
-                packed, block_id, sk = group[0]
-                n = load_contiguous_to_gpu(
-                    packed, self._kv_caches, [block_id], self._geometry.block_size,
-                )
-                if n > 0:
-                    loaded_storage_keys.add(sk)
-                    total += len(self._kv_caches)
-            else:
-                # Concatenate along token dimension (dim=2 for KV_2LTD:
-                # [2, NL, BT, NH*HS]), then transfer once
-                buffers = [buf for buf, _, _ in group]
-                block_ids_batch = [bid for _, bid, _ in group]
-                storage_keys_batch = [sk for _, _, sk in group]
-                try:
-                    cat_buffer = torch.cat(buffers, dim=2)
-                    n = load_contiguous_to_gpu(
-                        cat_buffer, self._kv_caches, block_ids_batch,
-                        self._geometry.block_size,
-                    )
-                    if n > 0:
-                        for sk in storage_keys_batch:
-                            loaded_storage_keys.add(sk)
-                        total += len(self._kv_caches) * len(block_ids_batch)
-                except Exception:
-                    # Fallback: per-block on concatenation failure
-                    for packed, block_id, sk in group:
-                        n = load_contiguous_to_gpu(
-                            packed, self._kv_caches, [block_id],
-                            self._geometry.block_size,
-                        )
-                        if n > 0:
-                            loaded_storage_keys.add(sk)
-                            total += len(self._kv_caches)
-
-        # Phase 3: single GPU sync for the whole batch
-        if total > 0 and torch.cuda.is_available():
+        if torch.cuda.is_available():
             torch.cuda.synchronize()
         return total
 
@@ -363,6 +323,10 @@ def _track_accesses(connector, request) -> None:
     Ghost+FTRL online learning depends on tracking which evicted
     blocks are later re-accessed.  Each loaded storage_key maps to
     per-layer catalog entries that may have been evicted.
+
+    storage_keys from SAVERRequestMeta are BlockKey.storage_key()
+    format (no |layer.N suffix), matching the base keys used by
+    the coordinator's eviction logic.
     """
     try:
         for storage_key in (request.storage_keys or []):
@@ -394,6 +358,26 @@ def _detect_wsl() -> bool:
         return "microsoft" in platform.uname().release.lower()
     except Exception:
         return False
+
+
+def _create_compression_config(extra: dict) -> object | None:
+    """Create a CompressionConfig from kv_connector_extra_config, if present."""
+    cc = extra.get("compression")
+    if not cc or not isinstance(cc, dict):
+        return None
+    try:
+        from src.saver.compression.quantize import CompressionConfig
+        return CompressionConfig(
+            method=cc.get("method", "per_tensor"),
+            bits=int(cc.get("bits", 8)),
+            symmetric=bool(cc.get("symmetric", False)),
+            group_size=cc.get("group_size"),
+            clip_quantile=float(cc.get("clip_quantile", 0.0)),
+            seq_group_size=cc.get("seq_group_size"),
+            residual_channels=int(cc.get("residual_channels", 0)),
+        )
+    except Exception:
+        return None
 
 
 def _create_pin_memory_allocator(cpu_capacity_bytes: int) -> object | None:

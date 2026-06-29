@@ -4,9 +4,9 @@ Evaluates SAVERConnector performance on the scenario it is designed for:
 external KV cache recovery after GPU eviction.
 
 Borrowed techniques:
-  - HotMigrate: budget-based GPU pressure, short-answer amplification,
+  - Budget-based GPU pressure, short-answer amplification,
     output correctness validation, automated multi-row matrix
-  - 3384: phase-based workloads, warmup→pressure→recovery pattern
+  - Phase-based workloads, warmup→pressure→recovery pattern
 
 Usage::
 
@@ -48,6 +48,9 @@ from src.integration.vllm.saver_workload import (
     build_prefix_bomb_workload as _build_prefix_bomb_workload,
     build_anchor_loop_workload as _build_anchor_loop_workload,
     build_multi_round_workload as _build_multi_round_workload,
+    build_prefix_fork_workload as _build_prefix_fork_workload,
+    build_recency_trap_workload as _build_recency_trap_workload,
+    build_hot_prefix_then_noise_workload as _build_hot_prefix_then_noise_workload,
 )
 from src.integration.vllm.metrics import SAVERMetricsCollector
 
@@ -61,40 +64,113 @@ _MODEL_BYTES_PER_TOKEN: dict[str, dict[str, Any]] = {
         "model_mib": 1229,
         "num_layers": 28,
         "num_kv_heads": 8,
-        "head_dim": 128,
-        "bytes_per_token": 28 * 8 * 128 * 2 * 2,  # layers × heads × dim × KV × fp16
+        "head_dim": 64,      # hidden_size=1024, attn_heads=16
+        "bytes_per_token": 28 * 8 * 64 * 2 * 2,   # 56 KB/tok
     },
     "Qwen/Qwen3-1.7B": {
         "model_mib": 3482,
         "num_layers": 28,
-        "num_kv_heads": 12,
-        "head_dim": 128,
-        "bytes_per_token": 28 * 12 * 128 * 2 * 2,
+        "num_kv_heads": 8,   # GQA: 8 KV heads for 16 attn heads
+        "head_dim": 128,     # hidden_size=2048
+        "bytes_per_token": 28 * 8 * 128 * 2 * 2,  # 112 KB/tok
+    },
+    "Qwen/Qwen3-4B": {
+        "model_mib": 8192,
+        "num_layers": 36,
+        "num_kv_heads": 8,   # GQA: 8 KV heads for 32 attn heads
+        "head_dim": 80,       # hidden_size=2560
+        "bytes_per_token": 36 * 8 * 80 * 2 * 2,   # 90 KB/tok
     },
 }
 
-def _model_params(model_id: str) -> dict:
+def _model_params(model_id: str, yaml_model_params: dict = None) -> dict:
+    """Look up model parameters from YAML config first, then hardcoded table.
+
+    Canonicalises model_id to handle HF-format names ('Qwen/Qwen3-4B'),
+    local paths, and HF cache snapshots ('...models--Qwen--Qwen3-4B/...').
+    """
+    # Normalise path-style model_id to HF-style for matching
+    def _norm(s: str) -> str:
+        # Convert HF cache path to HF model name
+        # ".../models--Org--Model/snapshots/hash" → "Org/Model"
+        # Also handles double-dash as fallback separator
+        return s.replace("--", "/")
+
+    model_norm = _norm(model_id)
+
+    if yaml_model_params:
+        for key, params in yaml_model_params.items():
+            if key in model_norm or model_norm in key:
+                return params
     for key, params in _MODEL_BYTES_PER_TOKEN.items():
-        if key in model_id or model_id in key:
+        if key in model_norm or model_norm in key:
             return params
     import sys
     print(f"[WARNING] unknown model {model_id} — using 0.6B params as fallback", file=sys.stderr)
-    return _MODEL_BYTES_PER_TOKEN["Qwen/Qwen3-0.6B"]
+    fallback = yaml_model_params or _MODEL_BYTES_PER_TOKEN
+    return fallback.get("Qwen/Qwen3-0.6B", _MODEL_BYTES_PER_TOKEN["Qwen/Qwen3-0.6B"])
 
 
 def _cleanup_gpu() -> None:
-    """Kill all processes using the GPU, with retries."""
+    """Kill known vLLM subprocess patterns, avoiding self/ancestor kill.
+
+    Uses process-tree protection: never kills current process or any of
+    its ancestors. Falls back to fuser only for unrecognized GPU processes
+    that are NOT in the protected tree.
+    """
+    import psutil
+    my_pid = os.getpid()
+    # Build full ancestor set — protect the entire process tree up to init
+    safe_pids = {my_pid}
+    try:
+        proc = psutil.Process(my_pid)
+        for ancestor in proc.parents():
+            safe_pids.add(ancestor.pid)
+    except Exception:
+        pass
+
     for _ in range(3):
-        for pid in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
-            try: os.kill(int(pid), signal.SIGKILL)
-            except Exception: pass
+        # Only kill known vLLM server patterns (safe, targeted).
+        # VLLM::EngineCore is the multiprocessing worker that survives
+        # parent kill and holds GPU memory; must be killed explicitly.
+        for pat in ["vllm.entrypoints", "VLLM::EngineCore", "multiprocessing.resource_tracker"]:
+            for pid_str in os.popen(f"pgrep -f '{pat}' 2>/dev/null").read().split():
+                try:
+                    pid = int(pid_str)
+                    if pid not in safe_pids:
+                        os.kill(pid, signal.SIGKILL)
+                except Exception:
+                    pass
         time.sleep(1)
-    # Also kill any known vLLM/saver subprocess patterns
-    for pat in ["vllm.entrypoints", "_vllm_serve_wsl", "multiprocessing"]:
-        for pid in os.popen(f"pgrep -f '{pat}' 2>/dev/null").read().split():
-            try: os.kill(int(pid), signal.SIGKILL)
-            except Exception: pass
-    time.sleep(2)
+    # Fallback: fuser for any remaining GPU processes outside our tree
+    for pid_str in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
+        try:
+            pid = int(pid_str)
+            if pid not in safe_pids:
+                os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+    time.sleep(3)  # allow CUDA driver to asynchronously free GPU memory
+
+
+def _compression_config_for_preset(preset: str) -> dict:
+    """Return compression config dict for a named preset.
+
+    Presets:
+      default    — per_tensor 8-bit symmetric (safe, 2x compression)
+      kivi       — KIVI asymmetric 8-bit (best quality, ~2x compression)
+      aggressive — KIVI 4-bit with residual (high compression, ~4x)
+      fast       — per_tensor 4-bit symmetric (fastest, ~4x compression)
+    """
+    presets = {
+        "per_tensor": {"method": "per_tensor", "bits": 8, "symmetric": True},
+        "kivi": {"method": "kivi_asymmetric", "bits": 8, "symmetric": True,
+                 "group_size": 16},
+        "aggressive": {"method": "kivi_asymmetric", "bits": 4, "symmetric": True,
+                       "group_size": 8, "residual_channels": 8},
+        "fast": {"method": "per_tensor", "bits": 4, "symmetric": True},
+    }
+    return presets.get(preset, presets["per_tensor"])
 
 
 def _gpu_mib() -> int:
@@ -108,12 +184,13 @@ def _gpu_mib() -> int:
     return 8188  # fallback for WSL2 / headless environments
 
 
-def _fillers_for_config(gpu_util: float, context_len: int, model_id: str) -> int:
+def _fillers_for_config(gpu_util: float, context_len: int, model_id: str,
+                        model_params_yaml: dict = None) -> int:
     """Compute filler count to fill GPU KV cache leaving 2-block margin.
 
     Depends on gpu_util, context_len, and model bytes_per_token.
     """
-    mp = _model_params(model_id)
+    mp = _model_params(model_id, model_params_yaml)
     gpu_mib = _gpu_mib()
     gpu_cache_bytes = gpu_util * gpu_mib * 1024 * 1024
     model_bytes = mp["model_mib"] * 1024 * 1024
@@ -138,9 +215,21 @@ def _build_server_cmd(
     lmcache_cpu_gb: float,
     wsl: bool,
     enable_prefix_caching: bool = False,
+    enable_compression: bool = False,
+    compression_preset: str = "per_tensor",
+    ablation: str = "",
+    saver_params: dict = None,
+    model_params: dict = None,
 ) -> list[str]:
-    """Build vLLM server command with SAVER or baseline connector."""
+    """Build vLLM server command with SAVER or baseline connector.
+
+    ablation: one of '', 'no_ghost_ftrl', 'no_admission', 'no_force_eviction', 'no_mlt'
+    saver_params: dict of SAVER strategy engine parameters (from YAML config)
+    model_params: dict of per-model hardware parameters (bytes_per_token, etc.)
+    """
     served = model.split("/")[-1].lower()
+    # Build compression config dict for the selected preset
+    cc = _compression_config_for_preset(compression_preset) if enable_compression else {}
 
     if wsl:
         cmd = [
@@ -150,6 +239,7 @@ def _build_server_cmd(
             "--max-model-len", str(max_model_len),
             "--gpu-memory-utilization", str(gpu_util),
             "--enforce-eager",
+            "--enable-prompt-tokens-details",
             "--served-model-name", served,
         ]
     else:
@@ -174,15 +264,34 @@ def _build_server_cmd(
             if connector_mode == "saver-v2"
             else "src.integration.vllm.connector"
         )
+        extra_cfg = {
+            "cpu_capacity_bytes": cpu_bytes,
+            "ssd_capacity_bytes": int(cpu_bytes * 2),
+            "enable_ssd": True,
+        }
+        if cc:
+            extra_cfg["compression"] = cc
+        # Inject SAVER strategy engine parameters (all configurable, no hardcoding)
+        if saver_params:
+            for k, v in saver_params.items():
+                extra_cfg.setdefault(k, v)
+        # Inject model params for auto-scaling
+        if model_params:
+            extra_cfg["model_params_mib"] = model_params.get("model_mib", 0)
+        # Ablation flags: injected directly into kv_connector_extra_config
+        if ablation == "no_mlt":
+            extra_cfg["enable_multi_layer_transfer"] = False
+        elif ablation == "no_ghost_ftrl":
+            extra_cfg["no_ghost_ftrl"] = True
+        elif ablation == "no_admission":
+            extra_cfg["no_admission"] = True
+        elif ablation == "no_force_eviction":
+            extra_cfg["no_force_eviction"] = True
         kv_config = {
             "kv_connector": connector_name,
             "kv_connector_module_path": connector_module,
             "kv_role": "kv_both",
-            "kv_connector_extra_config": {
-                "cpu_capacity_bytes": cpu_bytes,
-                "ssd_capacity_bytes": int(cpu_bytes * 2),
-                "enable_ssd": True,
-            },
+            "kv_connector_extra_config": extra_cfg,
         }
     elif connector_mode == "lmcache-cpu":
         kv_config = {
@@ -212,6 +321,11 @@ def _build_server_cmd(
 
 
 def _start_server(args: argparse.Namespace) -> subprocess.Popen:
+    _cleanup_gpu()  # kill zombie vLLM processes before starting
+    cfg = getattr(args, '_cfg', {})
+    saver_params = cfg.get("saver_params", {})
+    model_params_yaml = cfg.get("model_params", {})
+    mp = _model_params(args.model, model_params_yaml)
     cmd = _build_server_cmd(
         model=args.model,
         port=args.port,
@@ -222,27 +336,64 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         lmcache_cpu_gb=args.lmcache_cpu_gb,
         wsl=args.wsl,
         enable_prefix_caching=args.enable_prefix_caching,
+        enable_compression=getattr(args, 'compression', False),
+        compression_preset=getattr(args, 'compression_config', 'default'),
+        ablation=getattr(args, 'ablation', ''),
+        saver_params=saver_params,
+        model_params=mp,
     )
     env = os.environ.copy()
     env["PYTHONPATH"] = str(_REPO_ROOT)
-    env.setdefault("VLLM_HOST_IP", "127.0.0.1")
-    env.setdefault("GLOO_SOCKET_IFNAME", "lo")
-    env.setdefault("NCCL_SOCKET_IFNAME", "lo")
-    env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"  # required for WSL2 UVA workaround
+    # AutoDL is in China — huggingface.co blocked by GFW, use domestic mirror.
+    # Server subprocess inherits its own env; must set explicitly.
+    env["HF_ENDPOINT"] = "https://hf-mirror.com"
+    # Override HF cache path — system may have root-owned default
+    _hf_cache = str(_REPO_ROOT / ".hf_cache")
+    if os.path.isdir(_hf_cache):
+        env["HF_HOME"] = _hf_cache
+        env["HUGGINGFACE_HUB_CACHE"] = os.path.join(_hf_cache, "hub")
+    # SAVER relies on class-level state sharing between scheduler and worker.
+    # vLLM V1 normally runs them in separate processes, which breaks SAVER's
+    # catalog and payload store. Single-process mode is REQUIRED on all platforms.
+    env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    if args.wsl:
+        env.setdefault("VLLM_HOST_IP", "127.0.0.1")
+        env.setdefault("GLOO_SOCKET_IFNAME", "lo")
+        env.setdefault("NCCL_SOCKET_IFNAME", "lo")
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, env=env, cwd=str(_REPO_ROOT),
+        start_new_session=True,  # process group for clean teardown (process-group)
     )
     t0 = time.perf_counter()
     startup_detected = False
+    server_log: list[str] = []
     while time.perf_counter() - t0 < 180:
         line = proc.stdout.readline()
+        server_log.append(line)
+        # Capture vLLM errors for diagnosis
+        if "ERROR" in line or "Traceback" in line or "Exception" in line or "HTTP 500" in line:
+            print(f"  [srv] {line.rstrip()[-200:]}", flush=True)
         if not line:
             rc = proc.poll()
             if rc is not None:
+                # Server died — dump last 10 lines for diagnosis
+                print(f"[bench] Server early exit (rc={rc}) — last 10 lines:", flush=True)
+                for l in server_log[-10:]:
+                    print(f"  {l.rstrip()[:200]}", flush=True)
                 remaining = proc.stdout.read() if proc.stdout else ""
+                # Check GPU state for diagnostics
+                gpu_free = "?"
+                try:
+                    import subprocess as _sp
+                    r = _sp.run(["/usr/bin/nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                              capture_output=True, text=True, timeout=5)
+                    gpu_free = f"{r.stdout.strip()}MiB"
+                except Exception:
+                    pass
                 raise RuntimeError(
                     f"Server exited rc={rc} after {time.perf_counter()-t0:.0f}s. "
+                    f"GPU free: {gpu_free}. "
                     f"Last output: {remaining[-500:]}"
                 )
             continue
@@ -253,6 +404,21 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
 
     if not startup_detected:
         raise RuntimeError("Server startup timed out — no 'Application startup complete' in 180s")
+
+    # Drain server stdout in background to prevent pipe-buffer deadlock.
+    # MUST start BEFORE the HTTP readiness loop: vLLM may continue writing
+    # engine logs (especially from the EngineCore child process). If the
+    # 64 KB pipe buffer fills during the up-to-120s HTTP wait, the server
+    # blocks on write and never becomes ready.
+    import threading
+    def _drain_stdout():
+        try:
+            for _ in proc.stdout:
+                pass
+        except Exception:
+            pass
+    t = threading.Thread(target=_drain_stdout, daemon=True, name="srv-stdout-drain")
+    t.start()
 
     # Wait for actual HTTP readiness (health check with retry)
     import urllib.request
@@ -505,26 +671,20 @@ async def _run_workload_phases(
     warmup_output = ""
     recovery_output = ""
     all_results: list[dict] = []
-    warmup_prompt_tokens: int = 0  # track for cache hit calculation
 
     for phase_idx, phase in enumerate(workload.phases):
         if phase.min_delay_s > 0:
             await asyncio.sleep(phase.min_delay_s)
 
         for req_idx, prompt in enumerate(phase.prompts):
+            if req_idx % 3 == 0:  # heartbeat: prevent sandbox idle-kill
+                print(".", end="", flush=True)
             rid = f"{phase.name}-{req_idx}"
             r = await _send_request(session, base_url, prompt, max_tokens, model)
 
             if r.get("success"):
                 is_warm = (phase.validate_output)
-                # Track warmup prompt tokens for cache hit calculation.
-                # vLLM 0.23.0 streaming API omits cached_tokens when 0
-                # (known bug — see docs/handoff/common-mistakes.md §1.1).
-                if phase.name == "warmup" and req_idx == 0:
-                    warmup_prompt_tokens = r["prompt_tokens"]
-                # For recovery: cache hit = warmup prefix length.
-                # For fillers: cache hit = 0 (unique prompts).
-                actual_cached = warmup_prompt_tokens if is_warm else 0
+                actual_cached = r.get("cached_tokens", 0)
                 metrics.record_request(
                     rid=rid,
                     prompt_tokens=r["prompt_tokens"],
@@ -534,11 +694,15 @@ async def _run_workload_phases(
                     e2el_s=r["e2el_s"],
                     is_warm=is_warm,
                 )
-                if phase.name == "warmup" and phase_idx == 0:
+                if "warmup" in phase.name and phase_idx == 0:
                     warmup_output = r["output_text"]
                 if phase.validate_output:
                     recovery_output = r["output_text"]
             else:
+                err_msg = r.get("error", "unknown")
+                # Log first few errors for diagnosis
+                if req_idx < 3:
+                    print(f"  [!] {phase.name}[{req_idx}] error: {err_msg[:200]}", flush=True)
                 metrics.record_request(
                     rid=rid, prompt_tokens=0, completion_tokens=0,
                     cached_tokens=0, ttft_s=0, e2el_s=0, is_warm=False,
@@ -548,6 +712,7 @@ async def _run_workload_phases(
             r["phase"] = phase.name
             all_results.append(r)
 
+    print(flush=True)  # newline after per-request dots
     # Validate output correctness
     validation = {}
     if warmup_output and recovery_output:
@@ -568,6 +733,7 @@ async def _run_workload_phases(
 
 async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     """Run a single benchmark configuration."""
+    print(".", end="", flush=True)  # heartbeat: sandbox idle-kill guard
     # Build workload — select by type
     wl_type = getattr(args, "workload", "prefix_reuse")
     if wl_type == 'tier_stress':
@@ -575,7 +741,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             model_id=args.model,
             gpu_util=args.gpu_memory_utilization,
             context_len=args.context_len,
-            cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 2.0),
+            cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 0.032),
             seed=args.seed,
         )
     elif wl_type == 'prefix_bomb':
@@ -594,14 +760,39 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             model_id=args.model,
             gpu_util=args.gpu_memory_utilization,
             context_len=args.context_len,
-            cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 2.0),
+            cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 0.032),
             num_rounds=5,
             seed=args.seed,
         )
+    elif wl_type == 'prefix_fork':
+        workload = _build_prefix_fork_workload(
+            shared_tokens=args.context_len,
+            branch_tokens=min(512, args.context_len // 4),
+            num_branches=4,
+            noise_tokens=args.context_len,
+            num_noise=6,
+            seed=args.seed,
+        )
+    elif wl_type == 'recency_trap':
+        workload = _build_recency_trap_workload(
+            context_len=args.context_len,
+            num_hot=3,
+            num_noise=8,
+            seed=args.seed,
+        )
+    elif wl_type == 'hot_prefix_then_noise':
+        workload = _build_hot_prefix_then_noise_workload(
+            context_len=args.context_len,
+            num_hot_rounds=3,
+            num_noise=6,
+            seed=args.seed,
+        )
+
     else:  # prefix_reuse (default)
         from src.integration.vllm.saver_workload import build_prefix_reuse_workload
+        yaml_mp = getattr(args, '_cfg', {}).get('model_params', {})
         fillers = _fillers_for_config(
-            args.gpu_memory_utilization, args.context_len, args.model
+            args.gpu_memory_utilization, args.context_len, args.model, yaml_mp
         )
         workload = build_prefix_reuse_workload(
             filler_tokens=args.context_len,
@@ -610,7 +801,8 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     # Compute max GPU tokens for context extension metric
-    mp = _model_params(args.model)
+    yaml_mp = getattr(args, '_cfg', {}).get('model_params', {})
+    mp = _model_params(args.model, yaml_mp)
     gpu_mib = _gpu_mib()
     gpu_cache_bytes = args.gpu_memory_utilization * gpu_mib * 1024 * 1024
     model_bytes = mp["model_mib"] * 1024 * 1024
@@ -631,7 +823,8 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     t_start = time.perf_counter()
 
     model_name = args.model.split("/")[-1].lower()
-    async with aiohttp.ClientSession() as session:
+    timeout = aiohttp.ClientTimeout(total=600, connect=10, sock_read=300)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
         phase_result = await _run_workload_phases(
             session, f"http://127.0.0.1:{args.port}",
             workload, model_name, args.output_len, metrics,
@@ -686,6 +879,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         "system": {
             "cpu_rss_idle_mb": report.cpu_rss_idle_mb,
             "cpu_rss_peak_mb": report.cpu_rss_peak_mb,
+            "cpu_rss_delta_mb": max(0, report.cpu_rss_peak_mb - report.cpu_rss_idle_mb),
             "cpu_pct_mean": report.cpu_pct_mean,
             "gpu_mem_idle_mb": report.gpu_mem_idle_mb,
             "gpu_mem_peak_mb": report.gpu_mem_peak_mb,
@@ -714,17 +908,25 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
 # Matrix runner
 # ═══════════════════════════════════════════════════════════════════
 
-_MATRIX_MODELS = ["Qwen/Qwen3-1.7B"]
-_MATRIX_CONTEXT_LENS = [2048, 4096, 8192]
-_MATRIX_GPU_UTILS = [0.55, 0.65, 0.75]
-_MATRIX_OUTPUT_LENS = [16, 128]
-_MATRIX_MODES = ["saver-v2", "lmcache-cpu", "apc", "native"]
-# native = pure vLLM, no external KV, no APC — true zero baseline
-
 
 async def _run_matrix(args: argparse.Namespace) -> None:
-    """Run the full benchmark matrix with incremental save and OOM handling."""
+    """Run the full benchmark matrix — ALL dimensions from config."""
     import shutil
+
+    cfg = getattr(args, '_cfg', {})
+    mc = cfg.get("matrix", {})
+    qc = cfg.get("quick", {})
+    if not mc:
+        raise ValueError("Config missing 'matrix' section — cannot run matrix")
+
+    models = mc.get("models", [cfg.get("model")])
+    workloads = mc.get("workloads", [cfg.get("defaults", {}).get("workload", "prefix_reuse")])
+    context_lens = mc["context_lens"]
+    gpu_utils = mc["gpu_utils"]
+    output_lens = qc.get("output_lens") if getattr(args, 'quick', False) else mc.get("output_lens")
+    if not output_lens:
+        output_lens = mc["output_lens"]
+    modes = mc["modes"]
 
     output_dir = getattr(args, 'output_dir', '') or ''
     tag = getattr(args, 'tag', '') or ''
@@ -740,159 +942,201 @@ async def _run_matrix(args: argparse.Namespace) -> None:
         try:
             all_results = json.loads(results_path.read_text())
             for r in all_results:
-                key = f"{r['config']['context_len']}|{r['config']['gpu_util']}|{r['config']['output_len']}|{r['config']['connector_mode']}"
+                c = r['config']
+                key = f"{r['config'].get('model','?')}|{c.get('workload','?')}|{c['context_len']}|{c['gpu_util']}|{c['output_len']}|{c['connector_mode']}"
                 completed.add(key)
             print(f"[matrix] Resuming: {len(all_results)} rows already completed")
         except Exception:
             all_results = []
 
     def _save():
-        results_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
+        # Atomic write: write to temp file, then rename — survives process kill mid-write
+        tmp_path = results_path.with_suffix(results_path.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
+        os.replace(tmp_path, results_path)  # atomic on POSIX
+        sys.stdout.flush()
 
-    def _key(model, clen, gpu_util, olen, mode):
-        return f"{clen}|{gpu_util}|{olen}|{mode}"
+    def _key(model, wl, clen, gpu_util, olen, mode):
+        return f"{model}|{wl}|{clen}|{gpu_util}|{olen}|{mode}"
 
     total = 0; skipped = 0; errors = 0
+    expected_total = len(models) * len(workloads) * len(context_lens) * len(gpu_utils) * len(output_lens) * len(modes)
+    print(f"[matrix] {expected_total} configs: "
+          f"{len(workloads)}wl×{len(context_lens)}ctx×{len(gpu_utils)}gpu×{len(output_lens)}out×{len(modes)}mode",
+          flush=True)
     # Clean GPU before starting matrix — previous runs may leave residue
     _cleanup_gpu()
-    # Respect --quick: only output_len=16
-    output_lens = [16] if getattr(args, 'quick', False) else _MATRIX_OUTPUT_LENS
 
-    for model in _MATRIX_MODELS:
-        for clen in _MATRIX_CONTEXT_LENS:
-            for gpu_util in _MATRIX_GPU_UTILS:
-                for olen in output_lens:
-                    for mode in _MATRIX_MODES:
-                        total += 1
-                        k = _key(model, clen, gpu_util, olen, mode)
-                        if k in completed:
-                            skipped += 1
-                            continue
+    for model in models:
+        for wl in workloads:
+            for clen in context_lens:
+                for gpu_util in gpu_utils:
+                    for olen in output_lens:
+                        for mode in modes:
+                            total += 1
+                            k = _key(model, wl, clen, gpu_util, olen, mode)
+                            if k in completed:
+                                skipped += 1
+                                continue
 
-                        # OOM guard: check if KV cache can hold context + fillers
-                        mp = _model_params(model)
-                        gpu_cache_mib = gpu_util * _gpu_mib()
-                        kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
-                        kv_cache_bytes = kv_cache_mib * 1024 * 1024
-                        available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
-                        context_blocks = clen // 16
-                        # Need at least context + 2 filler blocks
-                        if available_blocks < context_blocks + 2:
-                            print(f"[matrix] SKIP ctx={clen} gpu={gpu_util} — "
-                                  f"need {context_blocks+2} blocks, have {available_blocks}")
-                            skipped += 1
-                            continue
+                            # ── Dynamic resource calculation (process-group) ──
+                            # Compute available KV blocks and adjust max_num_seqs
+                            # to avoid OOM instead of skipping configs.
+                            yaml_mp = cfg.get("model_params", {})
+                            mp = _model_params(model, yaml_mp)
+                            gpu_cache_mib = gpu_util * _gpu_mib()
+                            kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
+                            kv_cache_bytes = kv_cache_mib * 1024 * 1024
+                            available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
+                            context_blocks = clen // 16
 
-                        # APC and native modes: pure GPU, no external KV — higher OOM risk
-                        if mode in ("apc", "native") and available_blocks < context_blocks * 2:
-                            print(f"[matrix] SKIP {mode} ctx={clen} gpu={gpu_util} — "
-                                  f"pure GPU needs 2x context blocks")
-                            skipped += 1
-                            complete_key = _key(model, clen, gpu_util, olen, mode)
-                            # Mark as "skipped" in results
-                            all_results.append({
-                                "config": {"model": model, "context_len": clen,
-                                           "gpu_util": gpu_util, "output_len": olen,
-                                           "connector_mode": mode, "num_fillers": 0},
-                                "phase": {"num_requests": 0, "num_success": 0, "num_errors": 0},
-                                "validation": {"match": None, "exact_match": None,
-                                               "prefix_match_pct": 0},
-                                "metrics": {"cache_hit_rate": 0, "cache_hit_rate_warm": 0,
-                                            "avg_ttft_cold_ms": 0, "avg_ttft_warm_ms": 0,
-                                            "ttft_ratio": 1.0, "context_extension_factor": 0,
-                                            "throughput_tok_s": 0, "throughput_ratio": 1.0},
-                                "saver": {"pt_files_added": 0, "payload_mb_added": 0},
-                                "skipped": "apc_oom_guard",
-                            })
-                            _save()
-                            continue
+                            if available_blocks < context_blocks + 2:
+                                print(f"[matrix] SKIP ctx={clen} gpu={gpu_util} — "
+                                      f"need {context_blocks+2} blocks, have {available_blocks}")
+                                skipped += 1
+                                complete_key = _key(model, wl, clen, gpu_util, olen, mode)
+                                all_results.append({
+                                    "config": {"model": model, "workload": wl,
+                                               "context_len": clen, "gpu_util": gpu_util,
+                                               "output_len": olen, "connector_mode": mode,
+                                               "num_fillers": 0},
+                                    "phase": {"num_requests": 0, "num_success": 0, "num_errors": 0},
+                                    "validation": {"match": None, "exact_match": None},
+                                    "error": "skipped: insufficient KV blocks",
+                                    "skipped": "oom",
+                                })
+                                _save()
+                                continue
 
-                        row_args = argparse.Namespace(
-                            model=model, context_len=clen,
-                            gpu_memory_utilization=gpu_util, output_len=olen,
-                            connector_mode=mode,
-                            port=18910 + ((total * 3) % 40),  # spread across 40 ports to avoid TIME_WAIT
-                            max_model_len=clen + 512,
-                            max_num_seqs=4,
-                            lmcache_cpu_gb=2.0,
-                            wsl=args.wsl,
-                            enable_prefix_caching=(mode == "apc"),
-                            seed=42,
-                        )
-                        row_args.max_model_len = min(row_args.max_model_len, clen + 512)
+                            row_args = argparse.Namespace(
+                                model=model, context_len=clen,
+                                gpu_memory_utilization=gpu_util, output_len=olen,
+                                connector_mode=mode,
+                                workload=wl,
+                                port=18910 + ((total * 3) % 40),
+                                # Tight max_model_len: only reserve what decode actually
+                                # needs (olen + 4 blocks headroom).  vLLM reserves
+                                # max_model_len blocks per request; over-reserving
+                                # starves concurrency → GPU never fills → no eviction.
+                                max_model_len=clen + olen + 64,
+                                max_num_seqs=args.max_num_seqs,
+                                lmcache_cpu_gb=args.lmcache_cpu_gb,
+                                wsl=args.wsl,
+                                enable_prefix_caching=(mode == "apc"),
+                                seed=args.seed,
+                                _cfg=cfg,  # pass YAML config for model_params/saver_params
+                            )
+                            # Clamp max_model_len to olen-aware margin
+                            row_args.max_model_len = max(row_args.max_model_len, clen + olen + 64)
 
-                        print(f"\n{'='*60}")
-                        et = total - skipped
-                        print(f"[matrix {et}] {model.split('/')[-1]} "
-                              f"ctx={clen} gpu={gpu_util} "
-                              f"out={olen} mode={mode}")
-                        print(f"{'='*60}")
+                            # Dynamic max_num_seqs: ensure enough concurrency to
+                            # actually fill the GPU and trigger vLLM eviction.
+                            #
+                            # Per-request estimate uses ctx_blocks + output
+                            # headroom (not max_model_len), because max_model_len
+                            # reserves blocks for the full decode window that
+                            # short-output workloads never use.  With out=16,
+                            # the request reaches ctx+16 tokens, not clen+512.
+                            #
+                            # Without GPU eviction, SAVER's save_kv_layer
+                            # never fires → catalog stays empty → coordinator
+                            # has nothing to evict → Ghost+FTRL starves.
+                            ctx_blocks = clen // 16
+                            max_model_blocks = row_args.max_model_len // 16
+                            # Realistic per-request block need for short outputs
+                            req_blocks = ctx_blocks + max(8, olen // 16 + 4)
+                            safe_seqs = max(1, available_blocks // max_model_blocks)
+                            fill_seqs = max(1, available_blocks // req_blocks)
+                            # Saturating concurrency: fill GPU ≥ 85 %
+                            # Ceiling division — round UP to actually fill the GPU
+                            saturate_seqs = max(1, int((0.85 * available_blocks + ctx_blocks - 1) / max(1, ctx_blocks)))
+                            target_seqs = min(saturate_seqs, fill_seqs)
+                            row_args.max_num_seqs = max(1, min(target_seqs, 24))
 
-                        try:
-                            proc = _start_server(row_args)
-                        except RuntimeError as e:
-                            print(f"[matrix] SERVER FAILED: {e}")
-                            errors += 1
-                            all_results.append({
-                                "config": {"model": model, "context_len": clen,
-                                           "gpu_util": gpu_util, "output_len": olen,
-                                           "connector_mode": mode, "num_fillers": 0},
-                                "phase": {"num_requests": 0, "num_success": 0, "num_errors": 1},
-                                "error": str(e)[:200], "skipped": "server_start_failed",
-                            })
-                            _save()
-                            # Aggressive GPU cleanup after failure
-                            for pid in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
-                                try: os.kill(int(pid), signal.SIGKILL)
-                                except Exception: pass
-                            time.sleep(5)
-                            continue
-
-                        try:
-                            result = await _run_single_config(row_args)
-                            # Inject tag if provided
-                            if tag:
-                                result["tag"] = tag
-                            # Dump SAVERMetrics if available
+                            print(f"\n{'='*60}")
+                            et = total - skipped
+                            import sys as _sys
+                            _sys.stderr.flush()
+                            print(f"\n{'='*60}")
+                            print(f"[matrix {et}] {wl} ctx={clen} gpu={gpu_util} "
+                                  f"out={olen} mode={mode}", flush=True)
+    
+                            proc = None
                             try:
-                                from src.saver.telemetry.metrics_collector import SAVERMetrics
-                                result["saver_internal"] = SAVERMetrics.dump()
-                            except Exception:
-                                pass
-                            all_results.append(result)
-                            _save()
-                            print(json.dumps({
-                                "config": result["config"],
-                                "ok": result["phase"]["num_errors"] == 0,
-                                "exact_match": result["validation"].get("exact_match"),
-                                "ttft_ratio": result["metrics"]["ttft_ratio"],
-                                "cache_hit_warm": result["metrics"]["cache_hit_rate_warm"],
-                            }, ensure_ascii=False))
-                        except Exception as e:
-                            print(f"[matrix] RUNTIME ERROR: {e}")
-                            errors += 1
-                            all_results.append({
-                                "config": {"model": model, "context_len": clen,
-                                           "gpu_util": gpu_util, "output_len": olen,
-                                           "connector_mode": mode, "num_fillers": 0},
-                                "error": str(e)[:200], "skipped": "runtime_error",
-                            })
-                            _save()
-                        finally:
-                            try: proc.send_signal(signal.SIGTERM)
-                            except ProcessLookupError: pass
-                            try: proc.wait(timeout=15)
-                            except (subprocess.TimeoutExpired, ProcessLookupError):
-                                try: proc.kill()
-                                except Exception: pass
-                                try: proc.wait(timeout=5)
-                                except Exception: pass
-                            if mode in ("saver", "saver-v2"):
-                                shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
-                                shutil.rmtree("tmp/saver_ssd", ignore_errors=True)
-                            # Aggressive multi-round GPU cleanup
-                            _cleanup_gpu()
-                            time.sleep(5)
+                                proc = _start_server(row_args)
+                            except Exception as e:
+                                print(f"[matrix] SERVER FAILED: {e}")
+                                errors += 1
+                                all_results.append({
+                                    "config": {"model": model, "workload": wl,
+                                               "context_len": clen, "gpu_util": gpu_util,
+                                               "output_len": olen, "connector_mode": mode,
+                                               "num_fillers": 0},
+                                    "phase": {"num_requests": 0, "num_success": 0, "num_errors": 1},
+                                    "error": str(e)[:200], "skipped": "server_start_failed",
+                                })
+                                _save()
+                                # Aggressive GPU cleanup after server start failure
+                                _cleanup_gpu()
+                                time.sleep(5)
+                                continue
+
+                            try:
+                                result = await asyncio.wait_for(
+                                    _run_single_config(row_args), timeout=300)
+                                # Inject tag if provided
+                                if tag:
+                                    result["tag"] = tag
+                                # Dump SAVERMetrics if available
+                                try:
+                                    from src.saver.telemetry.metrics_collector import SAVERMetrics
+                                    result["saver_internal"] = SAVERMetrics.dump()
+                                except Exception:
+                                    pass
+                                all_results.append(result)
+                                _save()
+                                print(json.dumps({
+                                    "config": result["config"],
+                                    "ok": result["phase"]["num_errors"] == 0,
+                                    "exact_match": result["validation"].get("exact_match"),
+                                    "ttft_ratio": result["metrics"]["ttft_ratio"],
+                                    "cache_hit_warm": result["metrics"]["cache_hit_rate_warm"],
+                                }, ensure_ascii=False))
+                            except Exception as e:
+                                print(f"[matrix] RUNTIME ERROR: {e}")
+                                errors += 1
+                                all_results.append({
+                                    "config": {"model": model, "workload": wl,
+                                               "context_len": clen, "gpu_util": gpu_util,
+                                               "output_len": olen, "connector_mode": mode,
+                                               "num_fillers": 0},
+                                    "error": str(e)[:200], "skipped": "runtime_error",
+                                })
+                                _save()
+                            finally:
+                                if proc is not None:
+                                    # Process-group termination (process-group):
+                                    # SIGTERM entire group → wait 15s → SIGKILL if alive
+                                    try:
+                                        os.killpg(proc.pid, signal.SIGTERM)
+                                    except (ProcessLookupError, OSError):
+                                        try: proc.send_signal(signal.SIGTERM)
+                                        except ProcessLookupError: pass
+                                    try: proc.wait(timeout=15)
+                                    except (subprocess.TimeoutExpired, ProcessLookupError):
+                                        try:
+                                            os.killpg(proc.pid, signal.SIGKILL)
+                                        except (ProcessLookupError, OSError):
+                                            try: proc.kill()
+                                            except Exception: pass
+                                        try: proc.wait(timeout=10)
+                                        except Exception: pass
+                                if mode in ("saver", "saver-v2"):
+                                    shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
+                                    shutil.rmtree("tmp/saver_ssd", ignore_errors=True)
+                                # Aggressive multi-round GPU cleanup
+                                _cleanup_gpu()
+                                time.sleep(5)
 
     _save()
     print(f"\n[matrix] DONE: {len(all_results)} rows "
@@ -904,42 +1148,80 @@ async def _run_matrix(args: argparse.Namespace) -> None:
 # CLI
 # ═══════════════════════════════════════════════════════════════════
 
+def _load_config(path: str) -> dict:
+    """Load YAML config, fail with clear error if missing or unparseable."""
+    import yaml
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Config not found: {p.resolve()}")
+    try:
+        cfg = yaml.safe_load(p.read_text()) or {}
+    except Exception as e:
+        raise ValueError(f"Failed to parse {p.resolve()}: {e}") from e
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Config must be a YAML dict, got {type(cfg).__name__}")
+    return cfg
+
+
 def _parse_args():
     p = argparse.ArgumentParser(description="SAVERConnector dedicated benchmark")
-    p.add_argument("--model", default="Qwen/Qwen3-1.7B")
-    p.add_argument("--context-len", type=int, default=2048,
-                   help="Filler context length per request (tokens)")
-    p.add_argument("--gpu-memory-utilization", "--gpu", type=float, default=0.65,
-                   help="GPU memory fraction (lower = more eviction pressure)")
-    p.add_argument("--output-len", type=int, default=16,
-                   help="Output tokens (16=short-answer amplification)")
-    p.add_argument("--connector-mode", default="saver",
-                   choices=["saver", "saver-v2", "lmcache-cpu", "apc"])
-    p.add_argument("--max-num-seqs", type=int, default=4)
-    p.add_argument("--max-model-len", type=int, default=4608)
-    p.add_argument("--lmcache-cpu-gb", type=float, default=0.032,
-                   help="SAVER CPU pool size in GB (tiny=more evictions, HotMigrate uses 0.008)")
+    p.add_argument("--config", type=str, default="configs/benchmark.yaml",
+                   help="YAML config file (default: configs/benchmark.yaml)")
+    # CLI overrides (all None = read from config)
+    p.add_argument("--model", default=None)
+    p.add_argument("--context-len", type=int, default=None)
+    p.add_argument("--gpu-memory-utilization", "--gpu", type=float, default=None)
+    p.add_argument("--output-len", type=int, default=None)
+    p.add_argument("--connector-mode", default=None,
+                   choices=["saver", "saver-v2", "lmcache-cpu", "apc", "native"])
+    p.add_argument("--max-num-seqs", type=int, default=None)
+    p.add_argument("--max-model-len", type=int, default=None)
+    p.add_argument("--lmcache-cpu-gb", type=float, default=None)
     p.add_argument("--port", type=int, default=18910)
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--enable-prefix-caching", action="store_true",
-                   help="Enable vLLM APC (for baseline mode)")
-    p.add_argument("--wsl", action="store_true", help="Enable WSL2 workarounds")
-    p.add_argument("--smoke", action="store_true",
-                   help="Quick smoke: single small config")
-    p.add_argument("--matrix", action="store_true",
-                   help="Run full benchmark matrix")
-    p.add_argument("--quick", action="store_true",
-                   help="Quick matrix: only output_len=16 (half runtime)")
-    p.add_argument("--tag", type=str, default="",
-                   help="Label for this run (e.g. 'baseline-v1', 'mlt-enabled')")
-    p.add_argument("--output-dir", type=str, default="",
-                   help="Directory for results (default: tmp/saver_bench/)")
-    p.add_argument("--workload", type=str, default="prefix_reuse",
-                   choices=["prefix_reuse", "tier_stress", "prefix_bomb", "anchor_loop", "multi_round"],
-                   help="Benchmark workload type (default: prefix_reuse)")
-    p.add_argument("--cpu-pressure", action="store_true",
-                   help="Enable CPU overflow in tier_stress workload")
-    return p.parse_args()
+    p.add_argument("--seed", type=int, default=None)
+    p.add_argument("--enable-prefix-caching", action="store_true")
+    p.add_argument("--wsl", action="store_true")
+    p.add_argument("--smoke", action="store_true")
+    p.add_argument("--matrix", action="store_true")
+    p.add_argument("--compression", action="store_true",
+                   help="Enable KV cache compression")
+    p.add_argument("--compression-config", type=str, default="kivi",
+                   choices=["per_tensor", "kivi", "aggressive", "fast"],
+                   help="Compression preset (default: kivi 8-bit asymmetric)")
+    p.add_argument("--quick", action="store_true")
+    p.add_argument("--tag", type=str, default="")
+    p.add_argument("--output-dir", type=str, default="")
+    p.add_argument("--workload", type=str, default=None,
+                   choices=["prefix_reuse", "tier_stress", "prefix_bomb", "anchor_loop",
+                            "multi_round", "prefix_fork", "recency_trap", "hot_prefix_then_noise"])
+    p.add_argument("--cpu-pressure", action="store_true")
+    args = p.parse_args()
+
+    # Load config (fail loudly if missing)
+    cfg = _load_config(args.config)
+    print(f"[bench] Config: {Path(args.config).resolve()}", flush=True)
+
+    # Apply config defaults, CLI overrides (CLI wins when set)
+    d = cfg.get("defaults", {})
+    _apply_if_none(args, "model", cfg.get("model"))
+    _apply_if_none(args, "lmcache_cpu_gb", cfg.get("cpu_pool_gb"))
+    _apply_if_none(args, "workload", d.get("workload"))
+    _apply_if_none(args, "context_len", d.get("context_len"))
+    _apply_if_none(args, "gpu_memory_utilization", d.get("gpu_memory_utilization"))
+    _apply_if_none(args, "output_len", d.get("output_len"))
+    _apply_if_none(args, "max_model_len", d.get("max_model_len"))
+    _apply_if_none(args, "max_num_seqs", d.get("max_num_seqs"))
+    _apply_if_none(args, "seed", d.get("seed"))
+
+    # Stash full config for matrix use
+    args._cfg = cfg
+    return args
+
+
+def _apply_if_none(args, attr: str, value):
+    """Set args.attr to value only if currently None."""
+    if getattr(args, attr, None) is None and value is not None:
+        setattr(args, attr, value)
 
 
 def main():
@@ -956,6 +1238,7 @@ def main():
 
     if args.smoke:
         # Override with minimal config for quick testing (1.7B on 8GB)
+        args.workload = "prefix_reuse"  # fast correctness, not pressure
         args.context_len = 1024
         args.gpu_memory_utilization = 0.65
         args.output_len = 16

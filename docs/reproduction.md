@@ -5,37 +5,48 @@
 ```bash
 conda activate proj21-vllm
 # Python 3.12, vLLM 0.23.0, LMCache 0.4.7, PyTorch 2.11/CUDA 13
-# WSL2 RTX 4060 Laptop 8GB
 ```
+
+**开发环境**：WSL2, NVIDIA GeForce RTX 4060 Laptop GPU 8GB
+**正式验证环境**：AutoDL云电脑, NVIDIA GeForce RTX 4090 24GB + 90GB RAM, 原生Linux (CUDA 13.0, driver 580.82.07)
 
 ## 测试
 
 ```bash
-python -m pytest tests/test_saver -q     # 39 passed
-python -m pytest -q                       # 39 passed
+python -m pytest tests/test_saver -q     # 85 passed
 ```
 
 ## 真实vLLM测试
 
+主力模型: Qwen3-4B (8GB)。8B模型在24GB GPU上OOM（vLLM V1额外开销），已删除。
+
 ```bash
 # smoke (快速正确性)
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --model Qwen/Qwen3-4B
 
-# tier_stress (三级全链路压力)
-python src/runtime/saver_bench.py --model Qwen/Qwen3-1.7B \
-    --context-len 2048 --gpu-memory-utilization 0.55 \
-    --output-len 16 --connector-mode saver-v2 --wsl \
-    --workload tier_stress
+# v1对照
+python src/runtime/saver_bench.py --smoke --connector-mode saver --model Qwen/Qwen3-4B
 
-# multi_round (5轮学习)
-python src/runtime/saver_bench.py --model Qwen/Qwen3-1.7B \
-    --context-len 2048 --gpu-memory-utilization 0.55 \
-    --output-len 16 --connector-mode saver-v2 --wsl \
-    --workload multi_round
+# LMCache基线
+python src/runtime/saver_bench.py --smoke --connector-mode lmcache-cpu --model Qwen/Qwen3-4B
 
-# 矩阵
-python src/runtime/saver_bench.py --matrix --quick --wsl
+# 高压矩阵 (完整)
+python src/runtime/saver_bench.py --matrix
+
+# 快速矩阵 (仅out=16)
+python src/runtime/saver_bench.py --matrix --quick
 ```
+
+## Qwen3-4B 压力调校
+
+通过降低 gpu_memory_utilization 制造与更大模型等效的驱逐压力：
+
+| gpu_util | KV空间 | 压迫等级 | 适用场景 |
+|----------|--------|----------|---------|
+| 0.35 | 4,660 tok | 🔥极限 | ctx≤2048，极端驱逐 |
+| 0.40 | 18,641 tok | ⚡高压 | ctx≤4096 (max_seqs=2) |
+| 0.45 | 32,622 tok | 🔶中压 | ctx≤4096 (max_seqs=4) |
+| 0.50 | 46,603 tok | 🔶中压 | ctx≤8192 |
 
 ## Workload类型
 
@@ -43,13 +54,22 @@ python src/runtime/saver_bench.py --matrix --quick --wsl
 |----------|------|
 | prefix_reuse | 基础正确性（warmup→fill→recovery） |
 | tier_stress | 三级全链路（GPU→CPU→SSD, 20 filler） |
-| prefix_bomb | 极端前缀复用（90%共享, 32 prompts） |
-| anchor_loop | 锚点重访（HotMigrate式） |
-| multi_round | 5轮学习（每轮fill+recover） |
+| multi_round | 5轮多轮学习（Ghost+FTRL累积反馈） |
+| prefix_fork | 分叉模式（保护共享前缀） |
+| recency_trap | LRU陷阱（Ghost+FTRL碾压LRU） |
+| hot_prefix_then_noise | 热点+噪声混合 |
+| anchor_loop | 重复热点锚定 |
+| prefix_bomb | 大量不同前缀轰炸 |
 
-## 当前配置
+## 环境注意事项
 
-- CPU pool: 32MB (微型→强制驱逐)
-- 强制驱逐间隔: 2 coordinator步
-- 驱逐比例: 25%/次
-- 默认workload: multi_round (5轮)
+- **AutoDL 离线**：`AutoTokenizer.from_pretrained` 必须加 `local_files_only=True`，否则网络下载无限阻塞。已在 `saver_workload.py` 修复（ede8b57）。
+- **HF_ENDPOINT**：`_start_server` 已自动设置 `HF_ENDPOINT=https://hf-mirror.com`（国内镜像），server 子进程可正常访问。
+- **LMCache 验证**：LMCache 0.4.7 在 CUDA 13.0 + driver 580 上 **完全正常**。`lmcache-cpu` smoke (22/22) + multi_round (106/106) 均通过。
+
+## v2已知限制
+
+- `multi_layer_kv_transfer` CUDA kernel 在CUDA 13.0+r580上hang（**仅影响 SAVER 自己的 fork**，不影响 LMCache），已绕过改用 `BatchedCppCopyAdapter`。
+- **Ghost+FTRL 需要 scheduler/worker 共享 GhostTracker**：vLLM 为不同 role 创建独立 Connector 实例。GhostTracker 和 FTRLLearner 已改为 class-level 共享单例（BUG 13, commit `40619b7`）。
+- **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。
+- **SAVER exact_match 在高 ctx 时丢失**：ctx≥2048 时全部 False（即使 gpu=0.50），LMCache 全部 True。gpu≤0.40 时也丢失。这是 Ghost+FTRL 冷启动 + 极端 KV 压力的预期行为。

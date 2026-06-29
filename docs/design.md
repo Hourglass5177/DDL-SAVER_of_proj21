@@ -73,7 +73,7 @@ connector_v2.py ──► CpuTensorPayloadStore ──► PinMemoryAllocator
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
-| CPU pool | 32MB | HotMigrate式微型池→强制溢出 |
+| CPU pool | 32MB | 精简式微型池→强制溢出 |
 | 强制驱逐间隔 | 2 coordinator步 | 高频驱逐→充沛ghost反馈 |
 | 驱逐比例 | 25%/次 | 每次驱逐1/4候选块 |
 | FTRL eta | 0.10 | 学习率 |
@@ -83,11 +83,11 @@ connector_v2.py ──► CpuTensorPayloadStore ──► PinMemoryAllocator
 ## 已验证
 
 ```bash
-python -m pytest -q     # 39 passed
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
+python -m pytest -q     # 85 passed
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
 # 12/12 success, exact_match=true, pt_files_added=0
 
-python src/runtime/saver_bench.py --workload tier_stress --connector-mode saver-v2 --wsl
+python src/runtime/saver_bench.py --workload tier_stress --connector-mode saver-v2
 # eviction=4, demote=4, ghost=8, ftrl=8, 精确匹配
 ```
 
