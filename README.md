@@ -9,14 +9,17 @@ SAVER-on-LMCache：LMCache提供存储管线（数据面），SAVER提供策略�
 ## 当前状态（2026-06-30）
 
 ```bash
-python -m pytest -q  # 85 passed
+python -m pytest -q  # 87 passed
 ```
 
 **核心能力**：
-- **Ghost+FTRL在线学习闭环已完全激活**：Ghost=27, FTRL=9, eviction=8 (ctx=1024 gpu=0.35 multi_round 156请求)
+- **Ghost+FTRL在线学习闭环已完全激活**：Ghost=3962, FTRL=75, eviction=2866
+- **MLT D2H bulk save**：coldTTFT 200→120ms (-40%)，warmTTFT 75→59ms (-21%)
+- **缓存命中率已修复**：warm hit rate 92%（之前 0%）
+- **21 个 Bug 已修复**（BUG 1-21），详见 `experiments/BENCHMARK_PITFALLS.md`
 - 三级全链路：GPU→CPU驱逐 + CPU→SSD降级
-- KV Cache压缩：KIVI非对称8-bit / 4-bit，端到端验证通过（exact_match=true）
-- 8种workload：含3种对抗模式（prefix_fork / recency_trap / hot_prefix_then_noise）
+- KV Cache压缩：KIVI非对称8-bit / 4-bit，端到端验证通过
+- 8种workload：含3种对抗模式
 - 15段手写技术filler + Qwen3 tokenizer精确token计量
 - 多模式基线：saver-v2 / saver / lmcache-cpu / apc / native
 - 开发环境：WSL2 RTX 4060 Laptop 8GB；正式验证：**AutoDL RTX 4090 24GB + 90GB RAM 原生Linux**

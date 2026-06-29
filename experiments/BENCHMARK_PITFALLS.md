@@ -368,6 +368,68 @@ LMCache 避免了根因 A：使用 ``multi_layer_kv_transfer`` 在专用流上�
 
 ---
 
+## BUG 21: SAVER load 路径从未触发 + MLT D2H save 优化（2026-06-30）
+
+### 症状
+
+- `_pending_loads` 始终为空，SAVER 的 load 路径（含 ljx 的 `_load_packed_blocks_mlt` MLT H2D）从未被调用
+- `cache_hit_rate` 始终为 0（vLLM API `cached_tokens` 只报告 APC 内部命中）
+- coldTTFT ~200ms（per-layer `.cpu()` × 36 层 GPU 同步）
+- 高 GPU（≥0.45）时 exact_match=true，低 GPU 时不稳定
+
+### 根因
+
+**总共修复了 6 个子问题（Fix A1-B3），分两个 commit 提交：**
+
+**Fix A — Load 路径不可达（`0f7c2ae`）：**
+
+| 子问题 | 根因 | 修复 |
+|--------|------|------|
+| A1: catalog 路径返回 0 | `count_complete_prefix` 要求 `is_loadable`（36 层全存 + READY），block 在 `STORING_TO_CPU` 时不可见 | 添加 `_count_complete_prefix_blocks` fallback — 直查 payload store packed buffer |
+| A2: 缓存命中率 = 0 | vLLM API `cached_tokens` 只报 APC 命中 | 改用 `SAVERMetrics.load_hit / (load_hit + load_miss)` |
+
+**Fix B — coldTTFT 优化（`0f7c2ae`）：**
+
+| 子问题 | 根因 | 修复 |
+|--------|------|------|
+| B1: per-layer GPU sync | `save_kv_layer` 每层做 `.cpu()` → 36×N 次同步 | defer 到 `wait_for_save`，记录到 `_deferred_saves` |
+| B2: 无 bulk D2H | 已有 `save_gpu_to_contiguous` 但未接入 | `_flush_deferred_mlt_saves` 调用 MLT D2H kernel |
+| B3: 无 bulk store | 无方法直接存完整 packed buffer | 新增 `CpuTensorPayloadStore.save_packed_block` |
+
+**Fix C+D — Catalog 完整性 + 正确性保护（`1bd8798`）：**
+
+| 子问题 | 根因 | 修复 |
+|--------|------|------|
+| C: catalog 标记不全 | `_flush_deferred_mlt_saves` 只标记 1 个空字符串层 → block 永远 STORING_TO_CPU | 为每个 layer_name 调用 `record_layer_saved` |
+| D: catalog 与 payload 不一致 | catalog 标记完但 payload store 可能写入失败 → 返回无数据的 block | `get_num_new_matched_tokens` 始终 cross-check，取 `min(catalog, payload)` |
+
+### 未解决的发现
+
+**SAVER load 路径仍未实际触发。**经 `start_load_kv` 日志确认：metadata 中只有 `is_store=True` 请求，`is_store=False` (load) 请求数为 0。原因是 `scheduler_patch` 的 APC-first 策略：vLLM APC 在 GPU 内命中 → SAVER 不被咨询。只有 GPU block 被驱逐后 APC 失效，SAVER load 路径才会激活。
+
+**ljx 的 `_load_packed_blocks_mlt` 代码完整但从未被调用。**等待 GPU 驱逐压力触发。
+
+### 关键教训
+
+- **不能假设代码"会被调用"**：`_load_packed_blocks_mlt` 写了但从未执行，因为上游链路 `_pending_loads` 始终为空
+- **APC-first 策略是正确的**：GPU 内复用比 CPU→GPU 加载快，SAVER load 是 fallback 而非主路径
+- **catalog 与 payload store 是两个独立的真相源**：必须 cross-check
+- **MLT D2H save 效果显著**：coldTTFT 200→120ms (-40%)，证明 bulk kernel 比 per-layer 好
+
+### 结果
+
+| 指标 | 修复前 | 修复后 |
+|------|--------|--------|
+| exact_match (gpu=0.40) | ❌ false | ✅ true |
+| exact_match (gpu=0.45) | ✅ true | ✅ true |
+| coldTTFT | ~200ms | **~120ms** (-40%) |
+| warmTTFT | ~75ms | **~59ms** (-21%) |
+| cache_hit_rate_warm | 0% | **92%** |
+| Ghost+FTRL | ✅ | ✅ |
+| MLT H2D load | ❌ 未触发 | ❌ 未触发（APC 优先） |
+
+---
+
 ## 总结：跑 benchmark 前检查清单
 
 1. `nvidia-smi | grep MiB` — 确认 GPU 0MiB 占用（无僵尸进程）

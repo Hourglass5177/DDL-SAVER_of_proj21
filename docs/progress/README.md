@@ -1,6 +1,34 @@
 # 进度记录索引
 
-## 最新进展（2026-06-29）
+## 最新进展（2026-06-30）
+
+### v4: 管线全面修复 — load 路径打通 + MLT D2H save + catalog 完整性（BUG 21, commits `0f7c2ae` `1bd8798`）
+
+**6 项子修复，分两个 commit：**
+
+**Fix A — Load 路径可达性：**
+- `count_complete_prefix` 要求 `is_loadable`（36层全存+READY），block 在 `STORING_TO_CPU` 时不可见 → 添加 `_count_complete_prefix_blocks` fallback，直查 payload store
+- 缓存命中率始终为 0（vLLM API 只报 APC 命中） → 改用 `SAVERMetrics.load_hit/(load_hit+load_miss)`，warm hit rate 92%
+
+**Fix B — MLT D2H bulk save（coldTTFT -40%）：**
+- per-layer `.cpu()` × 36层 GPU 同步 → defer 到 `wait_for_save`，单次 MLT D2H kernel 完成所有层
+- 新增 `CpuTensorPayloadStore.save_packed_block` 直写 KV_2LTD buffer
+- coldTTFT 200→120ms，warmTTFT 75→59ms
+
+**Fix C+D — Catalog 完整性 + 正确性保护：**
+- MLT D2H save 只标记了空字符串层 → 修复为标记全部 36 层
+- catalog 与 payload store 可能不一致 → `get_num_new_matched_tokens` 始终 cross-check，取 `min(catalog, payload)`
+
+**关键发现 — SAVER load 路径仍未实际触发：**
+经 `start_load_kv` 日志确认 metadata 中只有 `is_store=True` 请求。原因是 `scheduler_patch` APC-first 策略：vLLM APC 在 GPU 内命中 → SAVER 不被咨询。ljx 的 `_load_packed_blocks_mlt` 代码完整但从未被调用。只有 GPU block 被驱逐后才会触发。
+
+**验证结果：**
+| 测试 | exact_match | coldTTFT | warmTTFT |
+|------|------------|----------|----------|
+| smoke | ✅ | 89ms | 59ms |
+| multi_round gpu=0.40 | ✅ | 122ms | 59ms |
+| multi_round gpu=0.45 | ✅ | 123ms | 66ms |
+| pytest | 87 passed | — | — |
 
 ### v3: warmTTFT 25x 提升 + 低 GPU exact_match 恢复（BUG 19）
 - **高 GPU warmTTFT 1944ms→75ms**：根因是 `@maybe_transfer_kv_layer` 每次前向传播中每层调用 `save_kv_layer`，SAVER 对每个 block 做 `.cpu()`（288 次 GPU 同步/请求），warm recovery 请求也不例外。修复：跳过已存储 block 的重复保存（Fix 1A）+ 跳过完全预热请求的整个 save_kv_layer（Fix 1C）。
