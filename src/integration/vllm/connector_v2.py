@@ -112,10 +112,17 @@ class SAVERConnectorV2(SAVERConnector):
         # this exact system confirm MLT works correctly.
         loaded = 0
         if self._enable_multi_layer_transfer:
+            logger.warning("SAVER V2: attempting MLT H2D load — %d blocks, keys=%s",
+                           len(request.block_ids),
+                           request.storage_keys[:3] if len(request.storage_keys) > 3 else request.storage_keys)
             try:
                 loaded = self._load_packed_blocks_mlt(request, packed_loaded)
+                if loaded > 0:
+                    logger.warning("SAVER V2: MLT H2D loaded %d layers", loaded)
+                else:
+                    logger.warning("SAVER V2: MLT H2D returned 0 — falling back to unpack")
             except Exception:
-                logger.debug("SAVER V2: MLT packed load failed", exc_info=True)
+                logger.warning("SAVER V2: MLT packed load failed — falling back to unpack", exc_info=True)
         if loaded == 0:
             loaded = self._load_packed_blocks_unpack(request, packed_loaded)
 
@@ -194,25 +201,32 @@ class SAVERConnectorV2(SAVERConnector):
         block_to_sk = dict(zip(request.block_ids, request.storage_keys))
         max_blocks = self._max_cache_blocks()
         total = 0
+        n_negative = 0
+        n_exceed_max = 0
+        n_no_packed = 0
 
         # Group by compatible shape for batch transfer
         shape_groups: dict[tuple, list[tuple[torch.Tensor, int, str]]] = {}
         for block_id, sk in block_to_sk.items():
             if block_id < 0:
+                n_negative += 1
                 continue
             if max_blocks is not None and block_id >= max_blocks:
-                logger.debug(
-                    "SAVER V2: skip packed MLT block %d >= cache blocks %d",
-                    block_id, max_blocks,
-                )
+                n_exceed_max += 1
                 continue
             packed = self._payload_store.load_packed_block(sk)
             if packed is None:
+                n_no_packed += 1
                 continue
             shape_key = tuple(packed.shape)
             shape_groups.setdefault(shape_key, []).append((packed, block_id, sk))
 
         if not shape_groups:
+            logger.warning(
+                "SAVER V2: MLT H2D — no blocks to load "
+                "(total=%d, negative=%d, exceed_max=%d, no_packed=%d, max_blocks=%s)",
+                len(block_to_sk), n_negative, n_exceed_max, n_no_packed, max_blocks,
+            )
             return 0
 
         for _shape, group in shape_groups.items():

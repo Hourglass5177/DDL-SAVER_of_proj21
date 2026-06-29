@@ -233,13 +233,18 @@ class SAVERConnector(KVConnectorBase_V1):
                 lookup_keys = [k.storage_key() for k in alt_keys]
                 available_blocks = self._lookup_prefix_via_catalog(lookup_keys)
 
-        if available_blocks == 0 and keys:
-            # Catalog miss — fall back to direct payload-store check.
-            # _count_complete_prefix_blocks bypasses the catalog state machine
-            # and checks the packed buffer layer_shapes directly.  This catches
-            # blocks that are partially saved (STORING_TO_CPU) and not yet
-            # visible to the catalog's strict is_loadable gate.
-            available_blocks = self._count_complete_prefix_blocks(keys)
+        # Always cross-check with the payload store.  The catalog may
+        # report blocks as loadable (CPU_READY) before their packed
+        # buffers are fully written, causing the load path to serve
+        # incomplete data.  _count_complete_prefix_blocks checks the
+        # actual packed buffer layer_shapes and only returns blocks that
+        # have all layers physically present.
+        if keys:
+            payload_blocks = self._count_complete_prefix_blocks(keys)
+            if available_blocks > payload_blocks:
+                available_blocks = payload_blocks
+            elif available_blocks == 0:
+                available_blocks = payload_blocks
 
         if available_blocks == 0:
             # Check ghost hits even on catalog miss — evicted blocks that
@@ -927,9 +932,10 @@ class SAVERConnector(KVConnectorBase_V1):
                 continue
 
             if n > 0:
+                stored_ok = False
                 # Store the packed buffer directly (bypass per-layer writes).
                 try:
-                    self._payload_store.save_packed_block(
+                    stored_ok = self._payload_store.save_packed_block(
                         sk, cpu_buffer, layer_names,
                         num_heads=nh, head_dim=hs,
                     )
@@ -939,13 +945,26 @@ class SAVERConnector(KVConnectorBase_V1):
                     self._fallback_unpack_and_submit(
                         sk, cpu_buffer, layer_names, block_ids,
                     )
-                # Update catalog for each block.
-                token_start = info.get('token_start', 0)
-                for bid in block_ids:
-                    self._record_async_persist_success(
-                        sk, '',  # all layers at once
-                        token_start + (bid - block_ids[0]) * block_size,
-                    )
+                    stored_ok = True
+                except Exception:
+                    logger.warning("SAVER: save_packed_block failed for %s", sk, exc_info=True)
+                    del cpu_buffer
+                    self._dirty_pack_keys.discard(sk)
+                    self._deferred_saves.pop(sk, None)
+                    continue
+
+                if stored_ok:
+                    # Mark all layers in the catalog so the block reaches
+                    # CPU_READY.  The scheduler's get_num_new_matched_tokens
+                    # cross-checks with the payload store to ensure only
+                    # blocks with real packed buffers are returned.
+                    for layer_name in layer_names:
+                        self._runtime.record_layer_saved(
+                            sk, layer_name,
+                            block_id=block_ids[0] if block_ids else 0,
+                            byte_size=0,
+                            tier=Tier.CPU,
+                        )
             else:
                 del cpu_buffer
 
