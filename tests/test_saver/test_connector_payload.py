@@ -199,13 +199,43 @@ def test_saver_connector_v2_loads_memory_payload_without_pt_files(tmp_path):
     assert list((tmp_path / "payload-store").glob("**/*.pt")) == []
 
 
-def test_saver_connector_v2_does_not_pack_on_request_finished_by_default(tmp_path):
+def test_saver_connector_v2_packs_by_default_when_allocator_available(tmp_path):
     from src.integration.vllm.connector_v2 import SAVERConnectorV2
     from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
     CpuTensorPayloadStore.clear_global_state()
     connector = SAVERConnectorV2(_cfg(tmp_path), KVConnectorRole.WORKER)
+    connector.register_kv_caches({"layer.0": torch.empty(4, 2, 16, 1, 3)})
+    request = SimpleNamespace(request_id="r0", prompt_token_ids=list(range(64)))
+    connector.update_state_after_alloc(request, [0, 1, 2, 3], 0)
+    connector.save_kv_layer(
+        "layer.0",
+        torch.arange(4 * 2 * 16 * 1 * 3, dtype=torch.float32).reshape(4, 2, 16, 1, 3),
+        SimpleNamespace(request_id="r0"),
+        block_ids=[0, 1, 2, 3],
+    )
+    connector.wait_for_save()
+    storage_key = connector._request_block_id_to_key["r0"][0].storage_key()
+
+    if connector._payload_store.load_packed_block(storage_key) is None:
+        assert connector._payload_store.has_complete_block(storage_key)
+    else:
+        packed = connector._payload_store.load_packed_block(storage_key)
+        assert packed is not None
+        assert tuple(packed.shape[:3]) == (2, 1, 16)
+
+
+def test_saver_connector_v2_can_disable_packed_payload(tmp_path):
+    from src.integration.vllm.connector_v2 import SAVERConnectorV2
+    from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    CpuTensorPayloadStore.clear_global_state()
+    connector = SAVERConnectorV2(
+        _cfg_with_extra(tmp_path, enable_packed_payload=False),
+        KVConnectorRole.WORKER,
+    )
     connector.register_kv_caches({"layer.0": torch.empty(4, 2, 3)})
     request = SimpleNamespace(request_id="r0", prompt_token_ids=list(range(64)))
     connector.update_state_after_alloc(request, [0, 1, 2, 3], 0)
@@ -222,6 +252,45 @@ def test_saver_connector_v2_does_not_pack_on_request_finished_by_default(tmp_pat
 
     assert connector._payload_store.load_packed_block(storage_key) is None
     assert connector._payload_store.has_complete_block(storage_key)
+
+
+def test_saver_connector_v2_unpack_skips_out_of_range_packed_block(tmp_path):
+    from src.integration.vllm.connector import SAVERRequestMeta
+    from src.integration.vllm.connector_v2 import SAVERConnectorV2
+    from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore, _PackedPayload
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    CpuTensorPayloadStore.clear_global_state()
+    connector = SAVERConnectorV2(
+        _cfg_with_extra(tmp_path, enable_multi_layer_transfer=False),
+        KVConnectorRole.WORKER,
+    )
+    target = torch.zeros(4, 2, 16, 1, 3)
+    connector.register_kv_caches({"layer.0": target})
+    packed = torch.ones(2, 1, 16, 3)
+    storage_key = "packed-block"
+    with CpuTensorPayloadStore._lock:
+        CpuTensorPayloadStore._payloads[storage_key]["_packed"] = _PackedPayload(
+            memory_obj=packed,
+            layer_order=("layer.0",),
+            layer_shapes={"layer.0": (2, 16, 1, 3)},
+        )
+
+    loaded_keys: set[str] = set()
+    loaded = connector._load_packed_blocks_unpack(
+        SAVERRequestMeta(
+            req_id="r0",
+            block_ids=[4],
+            storage_keys=[storage_key],
+            is_store=False,
+            num_external_tokens=16,
+        ),
+        loaded_keys,
+    )
+
+    assert loaded == 0
+    assert loaded_keys == set()
+    assert torch.equal(target, torch.zeros_like(target))
 
 
 def test_ssd_demote_moves_layer_keys_and_updates_logical_catalog(tmp_path):

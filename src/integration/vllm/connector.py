@@ -48,6 +48,22 @@ import src.integration.vllm.scheduler_patch  # noqa: F401
 logger = init_logger(__name__)
 
 
+def _compute_cpu_pressure(payload_store: Any) -> float:
+    """Compute CPU payload store pressure as fraction of capacity used.
+
+    Returns 0.0 if the store doesn't track capacity.
+    """
+    try:
+        capacity = getattr(payload_store, 'capacity_bytes', 0)
+        if capacity <= 0:
+            return 0.0
+        stats = type(payload_store).stats() if hasattr(type(payload_store), 'stats') else {}
+        used = int(stats.get('payload_bytes', 0) if isinstance(stats, dict) else 0)
+        return min(1.0, used / capacity)
+    except Exception:
+        return 0.0
+
+
 @dataclass
 class SAVERRequestMeta:
     req_id: str
@@ -102,11 +118,14 @@ class SAVERConnector(KVConnectorBase_V1):
             "ghost_max_registry": int(extra.get("ghost_max_registry", 512)),
             "ghost_blame_top_k": int(extra.get("ghost_blame_top_k", 3)),
         }
+        # Compute GPU utilization early for coordinator (used by LRU fallback).
+        _gpu_util = float(getattr(vllm_config, 'gpu_memory_utilization', 0.45))
         coordinator_kwargs = {
             "cpu_pressure_blocks": int(extra.get("cpu_pressure_blocks", 10)),
             "force_eviction_interval": int(extra.get("force_eviction_interval", 2)),
             "force_eviction_ratio": float(extra.get("force_eviction_ratio", 0.50)),
             "protection_steps": int(extra.get("protection_steps", 1)),
+            "gpu_memory_utilization": _gpu_util,
         }
         # Allow per-model CPU pressure override: larger models need higher threshold
         if extra.get("cpu_pressure_blocks_auto"):
@@ -132,6 +151,11 @@ class SAVERConnector(KVConnectorBase_V1):
         # no_force_eviction: disable periodic forced eviction
         if extra.get("no_force_eviction"):
             self._coordinator._force_eviction_interval = 1_000_000
+
+        # Store gpu_memory_utilization for admission pressure signal
+        self._gpu_memory_utilization = float(
+            getattr(vllm_config, 'gpu_memory_utilization', 0.45)
+        )
 
         self._step_count = 0
         self._geometry = BlockGeometry(
@@ -160,6 +184,8 @@ class SAVERConnector(KVConnectorBase_V1):
         self._runtime = SAVERRuntime(block_size=self._geometry.block_size)
         self._eviction_lock = threading.Lock()
         self._enable_packed_payload = bool(extra.get("enable_packed_payload", False))
+        self._dirty_pack_keys: set[str] = set()  # blocks needing try_pack_contiguous
+        self._skip_save_request_ids: set[str] = set()  # fully-cached requests, skip save_kv_layer
 
     # ── Scheduler-side ────────────────────────────────────────────
 
@@ -316,6 +342,7 @@ class SAVERConnector(KVConnectorBase_V1):
     def request_finished(self, request: Any, block_ids: list[int]
                          ) -> tuple[bool, Any]:
         rid = str(getattr(request, 'request_id', '') or '')
+        self._skip_save_request_ids.discard(rid)  # Fix 1C: cleanup
         mapping = {}
         if rid:
             # V2: request finish only releases request-local pins/bookkeeping.
@@ -546,11 +573,34 @@ class SAVERConnector(KVConnectorBase_V1):
         )
         self._loaded_payload_count += loaded
 
+        # Fix 1C: Detect requests whose blocks are all already stored.
+        # Mark them so save_kv_layer can skip the entire per-layer
+        # extraction loop, avoiding 288 GPU syncs during the forward pass.
+        if block_ids and mapping:
+            all_stored = True
+            for bid in block_ids:
+                key = mapping.get(bid)
+                if key is None:
+                    all_stored = False
+                    break
+                if key.storage_key() not in self._stored_block_keys:
+                    all_stored = False
+                    break
+            if all_stored:
+                self._skip_save_request_ids.add(rid)
+
     def wait_for_layer_load(self, layer_name: str) -> None:
         pass
 
     def save_kv_layer(self, layer_name: str, kv_layer: torch.Tensor,
                       attn_metadata: Any, **kwargs) -> None:
+        # Fix 1C: Skip save entirely for fully-cached requests.
+        # Their KV is already in the CPU store — no need to re-extract
+        # and re-save, which would trigger expensive GPU synchronization.
+        rid = kwargs.get("request_id") or self._request_id(attn_metadata)
+        if rid is not None and str(rid) in self._skip_save_request_ids:
+            return
+
         metadata_entries = self._metadata_store_entries(layer_name)
         if metadata_entries:
             payload_entries = metadata_entries
@@ -583,11 +633,21 @@ class SAVERConnector(KVConnectorBase_V1):
         if not payload_entries:
             return
 
-        # V2 store admission: worker-side saves unconditionally (the
-        # scheduler has already decided to route this request here).
-        # Only run the policy gate on the scheduler side.
+        # V2 store admission: in single-process mode (VLLM_ENABLE_V1_MULTIPROCESSING=0),
+        # the connector runs as WORKER and must make its own admission decisions.
+        # In multi-process mode the scheduler handles admission and workers save
+        # unconditionally.
         store_entries = payload_entries
-        if self._role != KVConnectorRole.WORKER:
+        import os as _os
+        _single_process = _os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "0") == "0"
+        if _single_process or self._role != KVConnectorRole.WORKER:
+            # Compute real pressure signals instead of hardcoded zeros.
+            # CPU pressure = fraction of CPU payload store capacity used.
+            cpu_pressure = _compute_cpu_pressure(self._payload_store)
+            # GPU pressure = fraction of GPU memory used (from vLLM's
+            # perspective: gpu_memory_utilization setting).
+            gpu_pressure = getattr(self, '_gpu_memory_utilization', 0.45)
+
             admitted: list[tuple[int, str]] = []
             for block_id, storage_key_base in payload_entries:
                 from src.saver.runtime.policy_engine import PolicySignals
@@ -595,17 +655,29 @@ class SAVERConnector(KVConnectorBase_V1):
                     key=storage_key_base,
                     token_start=block_id * self._geometry.block_size,
                     token_count=self._geometry.block_size,
-                    cpu_pressure=0.0,
-                    gpu_pressure=0.0,
+                    cpu_pressure=cpu_pressure,
+                    gpu_pressure=gpu_pressure,
                 )
                 decision = self._runtime.policy.decide_store(signals)
                 if decision.admit:
                     admitted.append((block_id, storage_key_base))
+                # Record admission decision for observability
+                try:
+                    from src.saver.telemetry.metrics_collector import SAVERMetrics
+                    SAVERMetrics.record_admission(accepted=decision.admit)
+                except Exception:
+                    pass
             if not admitted:
                 return
             store_entries = admitted
 
         for block_id, storage_key_base in store_entries:
+            # Skip re-saving already-stored blocks.  Warm (recovery)
+            # requests have ALL their blocks already in the CPU store
+            # from the cold request.  This avoids expensive GPU sync
+            # (detach().cpu().contiguous()) during the model forward.
+            if storage_key_base in self._stored_block_keys:
+                continue
             block_tensor = self._extract_block_tensor(kv_layer, block_id)
             if block_tensor is None:
                 continue
@@ -614,6 +686,7 @@ class SAVERConnector(KVConnectorBase_V1):
             # so the forward pass is not blocked.
             self._stored_block_keys.add(storage_key_base)
             self._stored_payload_count += 1
+            self._dirty_pack_keys.add(storage_key_base)
             self._async_saver.submit(
                 block_tensor,
                 storage_key_base,
@@ -725,10 +798,14 @@ class SAVERConnector(KVConnectorBase_V1):
 
     def wait_for_save(self) -> None:
         self._async_saver.wait_all()
-        # All async saves are now complete — pack complete blocks into
-        # contiguous buffers for the next load to use multi_layer_kv_transfer.
+        # All async saves are now complete — pack newly-completed blocks into
+        # contiguous buffers.  Only iterate dirty blocks (those with new saves
+        # since the last wait_for_save) to avoid O(n²) scanning of the full
+        # block history.
         if self._enable_packed_payload and hasattr(self._payload_store, "try_pack_contiguous"):
-            for sk in list(self._stored_block_keys):
+            dirty = self._dirty_pack_keys
+            self._dirty_pack_keys = set()
+            for sk in dirty:
                 try:
                     self._payload_store.try_pack_contiguous(sk)
                 except Exception:

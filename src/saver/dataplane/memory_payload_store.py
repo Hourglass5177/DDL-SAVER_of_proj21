@@ -48,7 +48,7 @@ class CpuTensorPayloadStore:
         capacity_bytes: int = 0,
         allocator: object | None = None,
         compression_config: object | None = None,
-        enable_packed_payload: bool = False,
+        enable_packed_payload: bool = True,
     ):
         self.root = root
         self._complete_cache: dict[str, bool] = {}
@@ -61,8 +61,8 @@ class CpuTensorPayloadStore:
                 self.__class__._evict_to_capacity()
         if compression_config is not None:
             self.__class__._compression_config = compression_config
-        if enable_packed_payload:
-            self.__class__._enable_packed_payload = True
+        with self._lock:
+            self.__class__._enable_packed_payload = bool(enable_packed_payload)
 
     def set_known_layers(self, layer_names: list[str]) -> None:
         with self._lock:

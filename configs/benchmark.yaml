@@ -3,7 +3,7 @@
 # 用法: python src/runtime/saver_bench.py --config configs/benchmark.yaml
 
 model: Qwen/Qwen3-4B
-cpu_pool_gb: 0.5            # 512MB CPU pool（4B模型适配）
+cpu_pool_gb: 1.0            # 1GB CPU pool — enough to hold shared prefix (was 0.5)
 
 # ── 模型参数表（替代代码硬编码）──
 model_params:
@@ -37,9 +37,9 @@ saver_params:
   ghost_max_registry: 512
   ghost_blame_top_k: 3
   cpu_pressure_blocks: 10
-  force_eviction_interval: 2
-  force_eviction_ratio: 0.50
-  protection_steps: 1
+  force_eviction_interval: 4     # give Ghost+FTRL more steps to learn (was 2)
+  force_eviction_ratio: 0.15     # gentler cleanup — Ghost+FTRL does the real work (was 0.50)
+  protection_steps: 8       # base=8 → prefix=24, body=16, decode=8 coordinator steps
 
 # 单配置默认参数
 defaults:
@@ -70,7 +70,6 @@ matrix:
   gpu_utils: [0.35, 0.40, 0.45, 0.50]
   output_lens: [16, 64]
   modes:
-    - saver
     - saver-v2
     - lmcache-cpu
     - apc

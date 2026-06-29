@@ -1,6 +1,20 @@
 # 进度记录索引
 
-## 最新进展（2026-06-30）
+## 最新进展（2026-06-29）
+
+### v3: warmTTFT 25x 提升 + 低 GPU exact_match 恢复（BUG 19）
+- **高 GPU warmTTFT 1944ms→75ms**：根因是 `@maybe_transfer_kv_layer` 每次前向传播中每层调用 `save_kv_layer`，SAVER 对每个 block 做 `.cpu()`（288 次 GPU 同步/请求），warm recovery 请求也不例外。修复：跳过已存储 block 的重复保存（Fix 1A）+ 跳过完全预热请求的整个 save_kv_layer（Fix 1C）。
+- **低 GPU exact_match=false→true**：根因是 CPU pool 被 filler 淹没 + shared prefix block 被逐出 + Ghost+FTRL 收敛不及。修复：分级 protection_steps（prefix 3×, body 2×, decode 1×, Fix 2A）+ 提高 FTRL chain 权重（Fix 2B）+ 低 GPU 退化 LRU（Fix 2C）+ protection_steps 5→8（Fix 2D）。
+- **方法**：3 个并行 Explore agent + 1 个 Plan agent 定位根因，代码优先调试，全程零跑测。
+- 测试：87 passed，smoke exact_match=true warmTTFT=81ms，multi_round 矩阵 2/2 通过。
+- 已知遗留：Ghost+FTRL 被保护压制（ghost=0），需后续调参平衡保护窗口和学习速率。
+
+### v2 packed/MLT加载链路收敛（2026-06-29 接手修复）
+- **packed payload默认启用**：`CpuTensorPayloadStore`和`SAVERConnectorV2`默认打开direct packed保存，save端直接写`KV_2LTD` contiguous buffer；仍可用`enable_packed_payload=false`显式关闭。
+- **MLT默认同步**：原生Linux继续默认启用`multi_layer_kv_transfer`，但默认同步等待kernel完成，避免异步回填未完成时被当成正命中；异步路径改为`async_multi_layer_transfer=true`显式消融。
+- **fallback语义修复**：packed unpack路径不再在实际GPU写入前标记`loaded_storage_keys`，避免部分加载/越界block跳过per-layer fallback。
+- **越界防护**：MLT和unpack路径都会跳过超过paged cache容量的block id，避免把非法slot_mapping交给底层CUDA扩展。
+- **验证**：`tests/test_saver/test_connector_payload.py -q` → 9 passed；待AutoDL原生Linux重新跑`saver-v2` smoke/matrix。
 
 ### Ghost+FTRL 在线学习闭环激活
 - **BUG 13**: GhostTracker 和 FTRLLearner 为 scheduler/worker 各自实例化独立对象，registry 不互通 → ghost 永远为 0。

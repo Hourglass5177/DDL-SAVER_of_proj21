@@ -19,7 +19,8 @@ SAVER-on-LMCache主线：LMCache提供存储管线（数据面），SAVER提供�
 - **动态 filler 计数**：`_compute_filler_counts` 根据实际硬件容量自适应
 - **512MB CPU pool**强制频繁驱逐
 - exact_match 在 gpu≥0.45 ctx=1024 时通过，高 ctx 时有待改善
-- **multi_layer_kv_transfer**：在CUDA 13.0+r580上hang，已绕过改用 BatchedCppCopyAdapter
+- **packed payload默认启用**：v2 save端直接写`KV_2LTD` contiguous buffer，避免`wait_for_save`二次pack阻塞
+- **multi_layer_kv_transfer默认路径收敛**：原生Linux默认启用MLT但同步等待完成；WSL2默认关闭；异步MLT仅通过`async_multi_layer_transfer=true`做消融
 
 ## P0.5：KV Cache压缩 ✅
 
@@ -81,6 +82,7 @@ SAVER-on-LMCache主线：LMCache提供存储管线（数据面），SAVER提供�
 - SAVER exact_match 在 ctx≥2048 时全部 False（LMCache 全部 True）
 - admission gate 始终 0/0 — 准入门控未正确触发
 - SAVER 在 gpu≤0.40 时 exact_match 丢失 — 需要更多 KV 空间供 FTRL 学习
+- 异步MLT零同步路径仍可能在云端请求阶段hang，默认已回退为同步MLT以优先保证正确性
 
 ## 不做
 
