@@ -13,7 +13,7 @@
 
 ## AI辅助
 
-- 8队竞品分析：遍历HotMigrate/Dogeheads/KVCacheManager等全部项目源码
+- 8队竞品分析：遍历其他队伍/其他队伍/KVCacheManager等全部项目源码
 - 存储层代码生成：GPU/CPU/SSD tiers + 迁移账本 + 协调器 + 驱逐引擎
 - vLLM API验证：确认KVConnectorBase_V1接口、BlockPool属性
 - 边缘情况测试：8项边缘测试保证代码健壮性

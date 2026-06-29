@@ -6,7 +6,7 @@
 
 使用Codex辅助完成SAVER-native v2第一阶段工程重构：
 
-- 根据现有项目文档、比赛要求、LMCache/HotMigrate调研结论制定改造计划；
+- 根据现有项目文档、比赛要求、LMCache/其他队伍调研结论制定改造计划；
 - 新增SAVER v2控制面模块；
 - 修复异步保存计数器回写缺陷；
 - 增加v2 connector入口和benchmark选项；
