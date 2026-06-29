@@ -1025,15 +1025,29 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             # Clamp max_model_len to olen-aware margin (must be ≥ clen+olen)
                             row_args.max_model_len = max(row_args.max_model_len, clen + olen + 256)
 
-                            # Dynamic max_num_seqs: reduce concurrency to avoid OOM
+                            # Dynamic max_num_seqs: ensure enough concurrency to
+                            # actually fill the GPU and trigger vLLM eviction.
+                            #
+                            # Per-request estimate uses ctx_blocks + output
+                            # headroom (not max_model_len), because max_model_len
+                            # reserves blocks for the full decode window that
+                            # short-output workloads never use.  With out=16,
+                            # the request reaches ctx+16 tokens, not clen+512.
+                            #
+                            # Without GPU eviction, SAVER's save_kv_layer
+                            # never fires → catalog stays empty → coordinator
+                            # has nothing to evict → Ghost+FTRL starves.
+                            ctx_blocks = clen // 16
                             max_model_blocks = row_args.max_model_len // 16
-                            feasible_seqs = max(1, available_blocks // max_model_blocks)
-                            if feasible_seqs >= 4:
-                                row_args.max_num_seqs = 4
-                            elif feasible_seqs >= 2:
-                                row_args.max_num_seqs = 2
-                            elif feasible_seqs >= 1:
-                                row_args.max_num_seqs = 1
+                            # Realistic per-request block need for short outputs
+                            req_blocks = ctx_blocks + max(8, olen // 16 + 4)
+                            safe_seqs = max(1, available_blocks // max_model_blocks)
+                            fill_seqs = max(1, available_blocks // req_blocks)
+                            # Saturating concurrency: fill GPU ≥ 85 %
+                            # Ceiling division — round UP to actually fill the GPU
+                            saturate_seqs = max(1, int((0.85 * available_blocks + ctx_blocks - 1) / max(1, ctx_blocks)))
+                            target_seqs = min(saturate_seqs, fill_seqs)
+                            row_args.max_num_seqs = max(1, min(target_seqs, 24))
                             else:
                                 print(f"[matrix] SKIP {mode} ctx={clen} gpu={gpu_util} — "
                                       f"KV too small ({available_blocks} blk)")
