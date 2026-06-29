@@ -551,15 +551,36 @@ def _collect_saver_internals() -> dict:
         if not d:
             d = SAVERMetrics.dump()  # fallback: same-process
         info.update({
-            "ghost_hits": sum(d.get("ghost_hits", {}).values()),
+            "save_count": d.get("save_count", 0),
+            "save_bytes": d.get("save_bytes", 0),
+            "save_errors": d.get("save_errors", 0),
+            "load_count": d.get("load_count", 0),
+            "load_bytes": d.get("load_bytes", 0),
+            "load_errors": d.get("load_errors", 0),
+            "load_hit_count": d.get("load_hit_count", 0),
+            "load_miss_count": d.get("load_miss_count", 0),
+            "load_hit_rate": d.get("load_hit_rate", 0.0),
+            "load_avg_latency_us": d.get("load_avg_latency_us", 0.0),
+            "ghost_hits": d.get("ghost_hits", {}),
+            "ghost_total": sum(d.get("ghost_hits", {}).values()),
             "ftrl_updates": d.get("ftrl_updates", 0),
             "eviction_count": d.get("eviction_count", 0),
             "forced_eviction_count": d.get("forced_eviction_count", 0),
             "demote_count": d.get("demote_count", 0),
+            "demote_bytes": d.get("demote_bytes", 0),
             "promote_count": d.get("promote_count", 0),
+            "promote_bytes": d.get("promote_bytes", 0),
             "admission_accepts": d.get("admission_accepts", 0),
             "admission_rejects": d.get("admission_rejects", 0),
-            "load_avg_latency_us": d.get("load_avg_latency_us", 0),
+            "cpu_usage_mb": d.get("cpu_usage_mb", 0.0),
+            "gpu_usage_mb": d.get("gpu_usage_mb", 0.0),
+            "ssd_usage_mb": d.get("ssd_usage_mb", 0.0),
+            "pinned_blocks": d.get("pinned_blocks", 0),
+            "num_requests": d.get("num_requests", 0),
+            "ttft_cold_us": d.get("ttft_cold_us", 0.0),
+            "ttft_warm_us": d.get("ttft_warm_us", 0.0),
+            "ttft_ratio": d.get("ttft_ratio", 0.0),
+            "elapsed_s": d.get("elapsed_s", 0.0),
         })
     except Exception:
         pass
@@ -1087,10 +1108,11 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 # Inject tag if provided
                                 if tag:
                                     result["tag"] = tag
-                                # Dump SAVERMetrics if available
+                                # Collect SAVER internals from server's dump file
+                                # (SAVERMetrics is per-process; the server writes
+                                # tmp/saver_metrics.json, we read it here)
                                 try:
-                                    from src.saver.telemetry.metrics_collector import SAVERMetrics
-                                    result["saver_internal"] = SAVERMetrics.dump()
+                                    result["saver_internal"] = _collect_saver_internals()
                                 except Exception:
                                     pass
                                 all_results.append(result)
