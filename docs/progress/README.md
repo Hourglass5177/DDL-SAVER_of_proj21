@@ -1,6 +1,37 @@
 # 进度记录索引
 
-## 最新进展（2026-06-30）
+## 最新进展（2026-06-30 晚间）
+
+### v5: 准入门控修复 + SAVER load 路径验证 + exact_match ctx=4096（BUG 22, commit `4c5fd7c`）
+
+**3 项子修复：**
+
+**Fix 1 — 准入门控激活（BUG 22）：**
+- `_compute_cpu_pressure` 字段名不匹配：`stats.get('payload_bytes')` 应为 `stats.get('used_bytes')`
+- `getattr(payload_store, 'capacity_bytes')` → CpuTensorPayloadStore 无此属性（类变量是 `_capacity_bytes`）
+- 对齐 `_maybe_demote_to_ssd` 的已验证模式：`hasattr(type(payload_store), 'stats')` + `stats.get("used_bytes")`
+- 添加 `fallback_cpu_tier` 参数用于 FilePayloadStore 路径
+- **效果**：admission_rejects 从 0 → 403,776（ctx=4096），一次性 filler 被拒绝，共享 prefix 受保护
+
+**Fix 2 — SAVER load 路径验证：**
+- `scheduler_patch.py` 添加 `SAVER_LOAD_VERIFY` 环境变量
+- 设置后 SAVER 先于 APC 被查询，强制走 CPU→GPU load 路径
+- **效果**：验证 `_load_packed_blocks_mlt`/unpack 正确工作，warmTTFT=76ms (SAVER load) vs 61ms (APC)
+- ljx 的 MLT H2D 代码不再是死代码 ✅
+
+**Fix 3 — Benchmark 配置调优：**
+- `cpu_pool_gb: 1.0` → `1.5`（容纳 ctx=8192 的完整 prefix）
+- `force_eviction_ratio: 0.30` → `0.20`（减轻强制驱逐压力）
+
+**验证结果：**
+| 测试 | exact_match | admission_rejects | warmTTFT | Ghost |
+|------|------------|-------------------|----------|-------|
+| smoke (load verify) | ✅ | 11,268 | 64ms | 0 |
+| multi_round ctx=4096 | ✅ | 403,776 | 61ms | 582×3 |
+| multi_round ctx=4096 (load verify) | ✅ | 403,776 | 76ms | 582×3 |
+| pytest | 87 passed | — | — | — |
+
+**关键里程碑**：SAVER 首次在 ctx=4096 通过 exact_match，之前所有 SAVER 配置在 ctx≥2048 时全部为 false。
 
 ### v4: 管线全面修复 — load 路径打通 + MLT D2H save + catalog 完整性（BUG 21, commits `0f7c2ae` `1bd8798`）
 
