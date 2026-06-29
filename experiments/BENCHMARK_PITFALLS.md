@@ -169,14 +169,67 @@
 
 ---
 
+## 12. Matrix 缩进错误 — server 启动后直接 skip
+
+**症状**: 所有 config server HTTP ready 后立即进入下一 config，workload 从未执行，results 文件始终为 `[]`。
+
+**根因**: `_save()`, `_cleanup_gpu()`, `sleep(5)`, `continue` 四行缩进在 `try/except` 外面而非 except 块内，导致 server 成功启动后无条件执行 cleanup+continue。
+
+**同时**: 第二个 `try:` 块（workload 执行）缩进与 `for mode in modes:` 同级，在循环外部。所有 mode 只启动了 server 但从未执行 workload。
+
+**修复**: 修正两处缩进（commit `a4712ad`）。
+
+---
+
+## 13. GPU 饥饿 — vLLM 永不驱逐
+
+**症状**: eviction=1~8，ghost=0，catalog 几乎为空。GPU 利用 9-44%。
+
+**根因链**:
+1. `max_model_len=clen+512` 过度预留 32+ blocks/请求
+2. `max_num_seqs` 硬 cap=4，但 ctx=1024 时 4×69=276 块仍不满 291 块 GPU
+3. benchmark 顺序发送请求 (`await` 逐个)，从不同时并发
+4. GPU 永不满 → vLLM 不驱逐 → SAVER save 不触发 → catalog 空 → coordinator 无 block 可驱逐 → Ghost+FTRL 饿死
+
+**修复** (commits `87f4b6f`, `8f5159d`, `84ba7bd`):
+- `max_model_len` 缩到 `clen+olen+64`（4 blocks 解码余量）
+- `max_num_seqs` 动态计算（目标 GPU≥85%），cap=24
+- filler 计数改用 `_compute_filler_counts` 自适应实际容量
+
+---
+
+## 14. GhostTracker 跨实例隔离
+
+**症状**: eviction=8, FTRL=1, 但 ghost=0。`_track_accesses` 被调用 155 次，`record_eviction` 记录 8 条，key 格式匹配，但 `check_ghost` 从未命中。
+
+**根因**: vLLM 为 scheduler 和 worker 角色各创建一个 Connector 实例。每个实例有独立的 Coordinator → EvictionEngine → GhostTracker。Scheduler 侧记录驱逐，Worker 侧检查 ghost — 用的是**不同 GhostTracker 实例**，registry 不互通。
+
+**修复** (commit `40619b7`): GhostTracker 和 FTRLLearner 改为 `SAVEREvictionEngine` 的 class-level 共享单例，所有实例共用同一 registry。
+
+---
+
+## 15. rsplit 截断 block_hash
+
+**症状**: ghost=0 即使所有其他路径正常。
+
+**根因**: `coordinator._evict_tier` 中 `block_key.rsplit("|", 1)[0]` 原意是去掉 `|layer.N` 后缀。但 catalog key 格式为 `BlockKey.storage_key()`（无 layer 后缀），`rsplit` 错误地将最后的 `|block_hash` 截掉。Ghost registry 记录截断的 key，lookup 用完整 key → 永远不匹配。
+
+**修复** (commit `a2cdf5c`): 移除 rsplit，直接用 catalog key。
+
+---
+
 ## 总结：跑 benchmark 前检查清单
 
 1. `nvidia-smi | grep MiB` — 确认 GPU 0MiB 占用（无僵尸进程）
 2. `ps aux | grep VLLM::EngineCore` — 确认无残留 multiprocessing worker
-3. `HF_ENDPOINT=https://hf-mirror.com` — 设置 HF 镜像（服务器子进程用）
-4. `HF_HOME` 指向 coder 可写的 `.hf_cache/` 目录
+3. `HF_ENDPOINT=https://hf-mirror.com` — 设置 HF 镜像（`_start_server` 已自动设置）
+4. `HF_HOME` 指向 coder 可写的 `.hf_cache/` 目录（`_start_server` 已自动设置）
 5. **确认 `saver_workload.py` 的 tokenizer 使用 `local_files_only=True`** — 防止客户端进程网络下载卡死
 6. `python -m pytest tests/test_saver -q` — 85 passed
+7. 确认 `max_model_len=clen+olen+64`（非 +512）— 否则 GPU 不饱和
+8. 确认 `GhostTracker` 为 class-level 共享（`SAVEREvictionEngine._shared_ghosts`）
+9. 启动 benchmark 后，**不要再手动 kill 任何进程**
+10. 如遇所有模式都 hang：先用 `--connector-mode native` 隔离问题范围
 7. 预先 `rm -f tmp/saver_bench/matrix_results.json` — 清空旧结果
 8. 启动 benchmark 后，**不要再手动 kill 任何进程**
 9. 如遇所有模式都 hang：先用 `--connector-mode native` 隔离问题范围

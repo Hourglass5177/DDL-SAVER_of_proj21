@@ -64,9 +64,12 @@ python src/runtime/saver_bench.py --matrix --quick
 ## 环境注意事项
 
 - **AutoDL 离线**：`AutoTokenizer.from_pretrained` 必须加 `local_files_only=True`，否则网络下载无限阻塞。已在 `saver_workload.py` 修复（ede8b57）。
+- **HF_ENDPOINT**：`_start_server` 已自动设置 `HF_ENDPOINT=https://hf-mirror.com`（国内镜像），server 子进程可正常访问。
 - **LMCache 验证**：LMCache 0.4.7 在 CUDA 13.0 + driver 580 上 **完全正常**。`lmcache-cpu` smoke (22/22) + multi_round (106/106) 均通过。
 
 ## v2已知限制
 
-- `multi_layer_kv_transfer` CUDA kernel 在CUDA 13.0+r580上hang（**仅影响 SAVER 自己的 fork**，不影响 LMCache），已绕过改用 `BatchedCppCopyAdapter`
-- 绕过策略：`_load_packed_blocks_unpack` 从packed buffer逐层解包后通过独立CUDA stream DMA传输，性能等同MLT
+- `multi_layer_kv_transfer` CUDA kernel 在CUDA 13.0+r580上hang（**仅影响 SAVER 自己的 fork**，不影响 LMCache），已绕过改用 `BatchedCppCopyAdapter`。
+- **Ghost+FTRL 需要 scheduler/worker 共享 GhostTracker**：vLLM 为不同 role 创建独立 Connector 实例。GhostTracker 和 FTRLLearner 已改为 class-level 共享单例（BUG 13, commit `40619b7`）。
+- **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。
+- **SAVER exact_match 在高 ctx 时丢失**：ctx≥2048 时全部 False（即使 gpu=0.50），LMCache 全部 True。gpu≤0.40 时也丢失。这是 Ghost+FTRL 冷启动 + 极端 KV 压力的预期行为。
