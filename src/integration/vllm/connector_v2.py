@@ -53,6 +53,13 @@ class SAVERConnectorV2(SAVERConnector):
         self._enable_multi_layer_transfer = bool(
             extra.get("enable_multi_layer_transfer", not _on_wsl)
         )
+        # MLT D2H bulk save: opt-in via extra config (disabled by default
+        # because it requires real GPU tensors — not available in tests).
+        # Enable with enable_multi_layer_transfer=true in extra config,
+        # which is the default on native Linux.
+        self._enable_mlt_save = bool(
+            extra.get("enable_mlt_save", False)
+        )
         # The default path keeps the LMCache-derived kernel synchronous for
         # correctness and diagnosability.  Async can be enabled explicitly for
         # ablation after the native-Linux benchmark is stable.

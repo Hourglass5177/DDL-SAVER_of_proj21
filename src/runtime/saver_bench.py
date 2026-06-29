@@ -269,6 +269,10 @@ def _build_server_cmd(
             "ssd_capacity_bytes": int(cpu_bytes * 2),
             "enable_ssd": True,
         }
+        # Enable MLT D2H bulk save on native Linux (disabled on WSL2).
+        # Replaces per-layer .cpu() GPU syncs with a single kernel launch.
+        if not wsl and connector_mode == "saver-v2":
+            extra_cfg["enable_mlt_save"] = True
         if cc:
             extra_cfg["compression"] = cc
         # Inject SAVER strategy engine parameters (all configurable, no hardcoding)
@@ -627,6 +631,16 @@ def _merge_all_metrics(
     report.saver_admission_accepts = saver_int.get("admission_accepts", 0)
     report.saver_admission_rejects = saver_int.get("admission_rejects", 0)
     report.saver_load_avg_latency_us = saver_int.get("load_avg_latency_us", 0)
+
+    # Override cache hit rate from SAVER internals (vLLM API cached_tokens
+    # only reports APC-internal hits, not SAVER connector hits).
+    load_hits = saver_int.get("load_hit_count", 0)
+    load_misses = saver_int.get("load_miss_count", 0)
+    load_total = load_hits + load_misses
+    if load_total > 0:
+        report.cache_hit_rate = load_hits / load_total
+        report.cache_hit_rate_warm = load_hits / load_total
+
     report.pt_files_added = payload.get("pt_files", 0) - pre_payload_files
     report.payload_mb_added = payload.get("payload_mb", 0) - pre_payload_mb
     report.num_success = num_success
@@ -1103,8 +1117,12 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 continue
 
                             try:
+                                # Scale timeout with output length: out=16 → 300s,
+                                # out=64 → 600s, out=128 → 900s.  Multi-round workload
+                                # with long decode creates many requests that need time.
+                                _timeout = max(300, olen * 8 + 120)
                                 result = await asyncio.wait_for(
-                                    _run_single_config(row_args), timeout=300)
+                                    _run_single_config(row_args), timeout=_timeout)
                                 # Inject tag if provided
                                 if tag:
                                     result["tag"] = tag
@@ -1166,6 +1184,194 @@ async def _run_matrix(args: argparse.Namespace) -> None:
     print(f"[matrix] Results: {results_path}")
 
 
+async def _run_compression_matrix(args: argparse.Namespace) -> None:
+    """Run compression comparison matrix — saver-v2 across all presets + baselines."""
+    import shutil
+
+    cfg = getattr(args, '_cfg', {})
+    mc = cfg.get("matrix", {})
+    qc = cfg.get("quick", {})
+
+    COMPRESSION_PRESETS = ["none", "kivi", "per_tensor", "aggressive", "fast"]
+
+    models = mc.get("models", [cfg.get("model")])
+    workloads = mc.get("workloads", [cfg.get("defaults", {}).get("workload", "multi_round")])
+    context_lens = mc["context_lens"]
+    gpu_utils = mc["gpu_utils"]
+    output_lens = qc.get("output_lens") if getattr(args, 'quick', False) else mc.get("output_lens")
+    if not output_lens:
+        output_lens = mc["output_lens"]
+
+    output_dir = getattr(args, 'output_dir', '') or ''
+    tag = getattr(args, 'tag', '') or ''
+    matrix_dir = Path(output_dir) if output_dir else Path("tmp/saver_bench")
+    matrix_dir.mkdir(parents=True, exist_ok=True)
+    results_path = matrix_dir / "compression_matrix_results.json"
+
+    all_results: list[dict] = []
+    completed: set[str] = set()
+    if results_path.exists():
+        try:
+            all_results = json.loads(results_path.read_text())
+            for r in all_results:
+                c = r['config']
+                key = f"{c.get('model','?')}|{c.get('workload','?')}|{c['context_len']}|{c['gpu_util']}|{c['output_len']}|{c.get('compression','?')}"
+                completed.add(key)
+            print(f"[compression-matrix] Resuming: {len(all_results)} rows already completed")
+        except Exception:
+            all_results = []
+
+    def _save():
+        tmp_path = results_path.with_suffix(results_path.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
+        os.replace(tmp_path, results_path)
+        sys.stdout.flush()
+
+    def _key(model, wl, clen, gpu_util, olen, cpreset):
+        return f"{model}|{wl}|{clen}|{gpu_util}|{olen}|{cpreset}"
+
+    total = 0; skipped = 0; errors = 0
+    expected = len(models) * len(workloads) * len(context_lens) * len(gpu_utils) * len(output_lens) * len(COMPRESSION_PRESETS)
+    print(f"[compression-matrix] {expected} configs: "
+          f"{len(workloads)}wl×{len(context_lens)}ctx×{len(gpu_utils)}gpu×{len(output_lens)}out×{len(COMPRESSION_PRESETS)}compression",
+          flush=True)
+    _cleanup_gpu()
+
+    for model in models:
+        for wl in workloads:
+            for clen in context_lens:
+                for gpu_util in gpu_utils:
+                    for olen in output_lens:
+                        for cpreset in COMPRESSION_PRESETS:
+                            total += 1
+                            k = _key(model, wl, clen, gpu_util, olen, cpreset)
+                            if k in completed:
+                                skipped += 1
+                                continue
+
+                            yaml_mp = cfg.get("model_params", {})
+                            mp = _model_params(model, yaml_mp)
+                            gpu_cache_mib = gpu_util * _gpu_mib()
+                            kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
+                            kv_cache_bytes = kv_cache_mib * 1024 * 1024
+                            available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
+                            context_blocks = clen // 16
+
+                            if available_blocks < context_blocks + 2:
+                                print(f"[compression-matrix] SKIP ctx={clen} gpu={gpu_util} — "
+                                      f"need {context_blocks+2} blocks, have {available_blocks}")
+                                skipped += 1
+                                all_results.append({
+                                    "config": {"model": model, "workload": wl,
+                                               "context_len": clen, "gpu_util": gpu_util,
+                                               "output_len": olen, "connector_mode": "saver-v2",
+                                               "compression": cpreset, "num_fillers": 0},
+                                    "error": "skipped: insufficient KV blocks", "skipped": "oom",
+                                })
+                                _save()
+                                continue
+
+                            enable_comp = (cpreset != "none")
+                            comp_cfg = cpreset if enable_comp else "kivi"
+
+                            row_args = argparse.Namespace(
+                                model=model, context_len=clen,
+                                gpu_memory_utilization=gpu_util, output_len=olen,
+                                connector_mode="saver-v2",
+                                workload=wl,
+                                port=18910 + ((total * 3) % 40),
+                                max_model_len=clen + olen + 64,
+                                max_num_seqs=args.max_num_seqs,
+                                lmcache_cpu_gb=args.lmcache_cpu_gb,
+                                wsl=args.wsl,
+                                enable_prefix_caching=False,
+                                seed=args.seed,
+                                compression=enable_comp,
+                                compression_config=comp_cfg,
+                                _cfg=cfg,
+                            )
+                            row_args.max_model_len = max(row_args.max_model_len, clen + olen + 64)
+
+                            ctx_blocks = clen // 16
+                            max_model_blocks = row_args.max_model_len // 16
+                            req_blocks = ctx_blocks + max(8, olen // 16 + 4)
+                            saturate_seqs = max(1, int((0.85 * available_blocks + ctx_blocks - 1) / max(1, ctx_blocks)))
+                            fill_seqs = max(1, available_blocks // req_blocks)
+                            target_seqs = min(saturate_seqs, fill_seqs)
+                            row_args.max_num_seqs = max(1, min(target_seqs, 24))
+
+                            print(f"\n[compression-matrix {total - skipped}] {wl} ctx={clen} gpu={gpu_util} "
+                                  f"out={olen} compression={cpreset}", flush=True)
+
+                            proc = None
+                            try:
+                                proc = _start_server(row_args)
+                            except Exception as e:
+                                print(f"[compression-matrix] SERVER FAILED: {e}")
+                                errors += 1
+                                all_results.append({
+                                    "config": {"model": model, "workload": wl,
+                                               "context_len": clen, "gpu_util": gpu_util,
+                                               "output_len": olen, "connector_mode": "saver-v2",
+                                               "compression": cpreset, "num_fillers": 0},
+                                    "error": str(e)[:200], "skipped": "server_start_failed",
+                                })
+                                _save()
+                                _cleanup_gpu()
+                                time.sleep(5)
+                                continue
+
+                            try:
+                                _timeout = max(300, olen * 8 + 120)
+                                result = await asyncio.wait_for(
+                                    _run_single_config(row_args), timeout=_timeout)
+                                if tag:
+                                    result["tag"] = tag
+                                try:
+                                    result["saver_internal"] = _collect_saver_internals()
+                                except Exception:
+                                    pass
+                                all_results.append(result)
+                                _save()
+                                print(json.dumps({
+                                    "config": result["config"],
+                                    "ok": result["phase"]["num_errors"] == 0,
+                                    "exact_match": result["validation"].get("exact_match"),
+                                    "ttft_ratio": result["metrics"]["ttft_ratio"],
+                                    "cache_hit_warm": result["metrics"]["cache_hit_rate_warm"],
+                                }, ensure_ascii=False))
+                            except Exception as e:
+                                print(f"[compression-matrix] RUNTIME ERROR: {e}")
+                                errors += 1
+                                all_results.append({
+                                    "config": {"model": model, "workload": wl,
+                                               "context_len": clen, "gpu_util": gpu_util,
+                                               "output_len": olen, "connector_mode": "saver-v2",
+                                               "compression": cpreset, "num_fillers": 0},
+                                    "error": str(e)[:200], "skipped": "runtime_error",
+                                })
+                                _save()
+                            finally:
+                                if proc is not None:
+                                    try: os.killpg(proc.pid, signal.SIGTERM)
+                                    except Exception: pass
+                                    try: proc.wait(timeout=15)
+                                    except Exception:
+                                        try: os.killpg(proc.pid, signal.SIGKILL)
+                                        except Exception: pass
+                                        try: proc.wait(timeout=10)
+                                        except Exception: pass
+                                shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
+                                shutil.rmtree("tmp/saver_ssd", ignore_errors=True)
+                                _cleanup_gpu()
+                                time.sleep(5)
+
+    _save()
+    print(f"\n[compression-matrix] DONE: {len(all_results)} rows "
+          f"({total} attempted, {skipped} skipped, {errors} errors)")
+    print(f"[compression-matrix] Results: {results_path}")
+
+
 # ═══════════════════════════════════════════════════════════════════
 # CLI
 # ═══════════════════════════════════════════════════════════════════
@@ -1205,6 +1411,8 @@ def _parse_args():
     p.add_argument("--wsl", action="store_true")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--matrix", action="store_true")
+    p.add_argument("--compression-matrix", action="store_true",
+                   help="Run compression comparison matrix (saver-v2 only, all presets)")
     p.add_argument("--compression", action="store_true",
                    help="Enable KV cache compression")
     p.add_argument("--compression-config", type=str, default="kivi",
@@ -1268,6 +1476,10 @@ def main():
 
     if args.matrix:
         asyncio.run(_run_matrix(args))
+        return
+
+    if args.compression_matrix:
+        asyncio.run(_run_compression_matrix(args))
         return
 
     # Single config run

@@ -211,6 +211,13 @@ class SAVERCatalog:
             record.pin_count = 0
 
     def count_complete_prefix(self, keys: Iterable[str]) -> int:
+        """Count consecutive loadable blocks from the start of `keys`.
+
+        A block must be ``is_loadable`` (all expected layers saved AND
+        state is ``*_READY``).  Partially-saved blocks (``STORING_TO_CPU``)
+        are NOT counted — the caller should use the payload-store fallback
+        (``_count_complete_prefix_blocks``) for those.
+        """
         with SAVERCatalog._lock:
             count = 0
             for key in keys:

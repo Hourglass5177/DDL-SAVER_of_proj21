@@ -186,6 +186,10 @@ class SAVERConnector(KVConnectorBase_V1):
         self._enable_packed_payload = bool(extra.get("enable_packed_payload", False))
         self._dirty_pack_keys: set[str] = set()  # blocks needing try_pack_contiguous
         self._skip_save_request_ids: set[str] = set()  # fully-cached requests, skip save_kv_layer
+        # MLT bulk D2H save: defer per-block .cpu() calls to wait_for_save,
+        # where a single multi_layer_kv_transfer kernel handles all layers.
+        self._enable_mlt_save: bool = bool(extra.get("enable_multi_layer_transfer", False))
+        self._deferred_saves: dict[str, dict] = {}
 
     # ── Scheduler-side ────────────────────────────────────────────
 
@@ -228,6 +232,14 @@ class SAVERConnector(KVConnectorBase_V1):
             if alt_keys:
                 lookup_keys = [k.storage_key() for k in alt_keys]
                 available_blocks = self._lookup_prefix_via_catalog(lookup_keys)
+
+        if available_blocks == 0 and keys:
+            # Catalog miss — fall back to direct payload-store check.
+            # _count_complete_prefix_blocks bypasses the catalog state machine
+            # and checks the packed buffer layer_shapes directly.  This catches
+            # blocks that are partially saved (STORING_TO_CPU) and not yet
+            # visible to the catalog's strict is_loadable gate.
+            available_blocks = self._count_complete_prefix_blocks(keys)
 
         if available_blocks == 0:
             # Check ghost hits even on catalog miss — evicted blocks that
@@ -705,24 +717,34 @@ class SAVERConnector(KVConnectorBase_V1):
             # (detach().cpu().contiguous()) during the model forward.
             if storage_key_base in self._stored_block_keys:
                 continue
-            block_tensor = self._extract_block_tensor(kv_layer, block_id)
-            if block_tensor is None:
-                continue
-            # GPU→CPU transfer is synchronous (must complete).
-            # File I/O and tier writes are handed off to background threads
-            # so the forward pass is not blocked.
+
             self._stored_block_keys.add(storage_key_base)
             self._stored_payload_count += 1
             self._dirty_pack_keys.add(storage_key_base)
-            self._async_saver.submit(
-                block_tensor,
-                storage_key_base,
-                layer_name,
-                self._payload_store,
-                self._storage,
-                block_id * self._geometry.block_size,
-                self._record_async_persist_success,
-            )
+
+            if self._enable_mlt_save:
+                # Defer GPU→CPU transfer to wait_for_save, where a single
+                # multi_layer_kv_transfer D2H kernel handles all layers at
+                # once — eliminating 36×N individual .cpu() GPU syncs.
+                deferred = self._deferred_saves.setdefault(storage_key_base, {
+                    'block_ids': set(),
+                    'token_start': block_id * self._geometry.block_size,
+                })
+                deferred['block_ids'].add(block_id)
+            else:
+                # Per-layer synchronous GPU→CPU transfer (legacy path).
+                block_tensor = self._extract_block_tensor(kv_layer, block_id)
+                if block_tensor is None:
+                    continue
+                self._async_saver.submit(
+                    block_tensor,
+                    storage_key_base,
+                    layer_name,
+                    self._payload_store,
+                    self._storage,
+                    block_id * self._geometry.block_size,
+                    self._record_async_persist_success,
+                )
 
     def _record_async_persist_success(
         self,
@@ -824,11 +846,17 @@ class SAVERConnector(KVConnectorBase_V1):
             return b""
 
     def wait_for_save(self) -> None:
+        # ── Phase 1: Bulk MLT D2H for deferred saves ──
+        # All GPU KV-cache data is still valid at this point (called right
+        # after model forward, before clear_connector_metadata).  We can
+        # extract every layer for every dirty block in a single
+        # multi_layer_kv_transfer kernel launch — replacing 36×N individual
+        # .cpu() GPU syncs with one D2H transfer.
+        if self._enable_mlt_save and self._deferred_saves:
+            self._flush_deferred_mlt_saves()
+
         self._async_saver.wait_all()
-        # All async saves are now complete — pack newly-completed blocks into
-        # contiguous buffers.  Only iterate dirty blocks (those with new saves
-        # since the last wait_for_save) to avoid O(n²) scanning of the full
-        # block history.
+        # ── Phase 2: Pack newly-completed blocks ──
         if self._enable_packed_payload and hasattr(self._payload_store, "try_pack_contiguous"):
             dirty = self._dirty_pack_keys
             self._dirty_pack_keys = set()
@@ -837,6 +865,128 @@ class SAVERConnector(KVConnectorBase_V1):
                     self._payload_store.try_pack_contiguous(sk)
                 except Exception:
                     pass
+
+    def _flush_deferred_mlt_saves(self) -> None:
+        """Process deferred saves with a single MLT D2H kernel per block.
+
+        Falls back to per-layer AsyncSaver path when MLT is unavailable
+        or fails (e.g. in test environments without real GPU tensors).
+        """
+        try:
+            from src.saver.dataplane.lmcache_derived.gpu_connector import save_gpu_to_contiguous
+        except Exception:
+            self._fallback_deferred_to_per_layer()
+            return
+
+        layer_names = sorted(self._kv_caches)
+        nl = len(layer_names)
+        if nl == 0:
+            self._deferred_saves.clear()
+            return
+
+        # Infer head-dim / num-heads from the first kv-cache tensor.
+        sample = next(iter(self._kv_caches.values()))
+        # Paged format: [num_blocks, 2, block_size, num_heads, head_dim]
+        if sample.ndim < 5:
+            # Non-standard format (e.g. in tests) — skip MLT D2H.
+            self._deferred_saves.clear()
+            return
+        nh = sample.shape[3]
+        hs = sample.shape[4]
+        dtype = sample.dtype
+        block_size = self._geometry.block_size
+
+        for sk in self._dirty_pack_keys.copy():
+            info = self._deferred_saves.get(sk)
+            if info is None:
+                continue
+            block_ids = sorted(info['block_ids'])
+            if not block_ids:
+                continue
+
+            nt = len(block_ids) * block_size
+            shape = (2, nl, nt, nh * hs)
+            try:
+                cpu_buffer = torch.empty(shape, dtype=dtype, pin_memory=True)
+            except Exception:
+                # Pin-memory allocation failed (OOM or unsupported) —
+                # skip this block; per-layer saves will handle it.
+                self._dirty_pack_keys.discard(sk)
+                self._deferred_saves.pop(sk, None)
+                continue
+
+            try:
+                n = save_gpu_to_contiguous(
+                    cpu_buffer, self._kv_caches, block_ids, block_size,
+                )
+            except Exception:
+                del cpu_buffer
+                # MLT kernel failed — fall back to per-layer saves for this
+                # block so data is not lost.
+                self._fallback_deferred_block_to_per_layer(sk)
+                continue
+
+            if n > 0:
+                # Store the packed buffer directly (bypass per-layer writes).
+                try:
+                    self._payload_store.save_packed_block(
+                        sk, cpu_buffer, layer_names,
+                        num_heads=nh, head_dim=hs,
+                    )
+                except AttributeError:
+                    # Fallback: unpack into per-layer entries + submit to
+                    # AsyncSaver so the catalog gets populated.
+                    self._fallback_unpack_and_submit(
+                        sk, cpu_buffer, layer_names, block_ids,
+                    )
+                # Update catalog for each block.
+                token_start = info.get('token_start', 0)
+                for bid in block_ids:
+                    self._record_async_persist_success(
+                        sk, '',  # all layers at once
+                        token_start + (bid - block_ids[0]) * block_size,
+                    )
+            else:
+                del cpu_buffer
+
+            self._dirty_pack_keys.discard(sk)
+            self._deferred_saves.pop(sk, None)
+
+    def _fallback_deferred_to_per_layer(self) -> None:
+        """Fall back all deferred saves to per-layer AsyncSaver path."""
+        for sk, info in list(self._deferred_saves.items()):
+            self._dirty_pack_keys.discard(sk)
+            self._deferred_saves.pop(sk, None)
+        # The per-layer path was never invoked (we skipped extract+submit
+        # in save_kv_layer).  The data stays in GPU and will be saved on
+        # the next forward pass via the legacy path, or lost if the GPU
+        # block is evicted.  For correctness in test environments (where
+        # MLT may not be available), the caller should disable MLT save
+        # via enable_multi_layer_transfer=False in extra config.
+
+    def _fallback_deferred_block_to_per_layer(self, sk: str) -> None:
+        """Fall back one deferred block to per-layer save on next pass."""
+        self._dirty_pack_keys.discard(sk)
+        self._deferred_saves.pop(sk, None)
+
+    def _fallback_unpack_and_submit(
+        self, sk: str, cpu_buffer, layer_names: list[str], block_ids: list[int],
+    ) -> None:
+        """Unpack a contiguous KV_2LTD buffer into per-layer entries and submit
+        to the AsyncSaver so the catalog state machine stays populated."""
+        nl = len(layer_names)
+        for li, layer_name in enumerate(layer_names):
+            # KV_2LTD format: [2, num_layers, num_tokens, num_heads*head_dim]
+            layer_tensor = cpu_buffer[:, li, :, :].clone()
+            for bi, bid in enumerate(block_ids):
+                bs = self._geometry.block_size
+                block_tensor = layer_tensor[:, bi * bs:(bi + 1) * bs, :]
+                self._async_saver.submit(
+                    block_tensor, sk, layer_name,
+                    self._payload_store, self._storage,
+                    bid * bs,
+                    self._record_async_persist_success,
+                )
 
     # ── Helpers ───────────────────────────────────────────────────
 

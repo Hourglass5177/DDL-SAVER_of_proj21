@@ -349,6 +349,75 @@ class CpuTensorPayloadStore:
             return _payload_tensor(packed)
 
     @classmethod
+    def save_packed_block(
+        cls,
+        storage_key: str,
+        packed_buffer: torch.Tensor,
+        layer_names: list[str],
+        *,
+        num_heads: int = 0,
+        head_dim: int = 0,
+    ) -> bool:
+        """Store a complete KV_2LTD packed buffer for a block.
+
+        Replaces any existing per-layer entries and the previous ``_packed``
+        entry with the new buffer.  Used by the MLT D2H save path which
+        extracts all layers from GPU in one kernel launch.
+
+        Args:
+            storage_key: Block-level storage key (no ``|layer.N`` suffix).
+            packed_buffer: Contiguous CPU tensor in KV_2LTD format
+                ``[2, num_layers, num_tokens, num_heads * head_dim]``.
+            layer_names: Ordered list of layer names matching the second
+                dimension of ``packed_buffer``.
+            num_heads: Number of KV attention heads (needed for per-layer
+                shape reconstruction).
+            head_dim: Dimension per head.
+
+        Returns:
+            True if the buffer was stored successfully.
+        """
+        if packed_buffer is None or not layer_names:
+            return False
+        alloc = cls._allocator
+        if alloc is None:
+            return False
+        with cls._lock:
+            # Remove old per-layer entries and previous packed buffer.
+            old_layers = cls._payloads.pop(storage_key, {})
+            old_packed = old_layers.get("_packed")
+            if old_packed is not None:
+                old_bytes = _payload_nbytes(old_packed)
+                cls._used_bytes -= old_bytes
+                cls._sizes.pop(storage_key, None)
+                _free_any(old_packed, alloc)
+            for old_val in old_layers.values():
+                if old_val is not old_packed:
+                    _free_any(old_val, alloc)
+
+            layer_order = tuple(layer_names)
+            nt = packed_buffer.shape[2]
+            if num_heads > 0 and head_dim > 0:
+                per_layer_shape = (2, nt, num_heads, head_dim)
+            else:
+                # Fallback: keep the flattened NH*HS as a single dim.
+                per_layer_shape = (2, nt, packed_buffer.shape[-1])
+            packed = _PackedPayload(
+                memory_obj=packed_buffer,
+                layer_order=layer_order,
+                layer_shapes={
+                    name: per_layer_shape
+                    for name in layer_names
+                },
+            )
+            nbytes = _payload_nbytes(packed)
+            cls._payloads[storage_key] = {"_packed": packed}
+            cls._sizes[storage_key] = nbytes
+            cls._used_bytes += nbytes
+            cls._touch(storage_key)
+            return True
+
+    @classmethod
     def stats(cls) -> dict[str, int]:
         with cls._lock:
             return {

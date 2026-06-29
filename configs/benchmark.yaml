@@ -67,7 +67,7 @@ defaults:
 matrix:
   models: ["Qwen/Qwen3-4B"]
   workloads: ["multi_round"]
-  context_lens: [1024, 2048, 4096]
+  context_lens: [1024, 2048, 4096, 8192]
   gpu_utils: [0.35, 0.40, 0.45, 0.50]
   output_lens: [16, 64]
   modes:
