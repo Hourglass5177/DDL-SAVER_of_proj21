@@ -39,7 +39,7 @@ saver_params:
   cpu_pressure_blocks: 10
   force_eviction_interval: 4     # give Ghost+FTRL more steps to learn (was 2)
   force_eviction_ratio: 0.15     # gentler cleanup — Ghost+FTRL does the real work (was 0.50)
-  protection_steps: 5       # protect new blocks longer so Ghost+FTRL can learn (was 1)
+  protection_steps: 8       # base=8 → prefix=24, body=16, decode=8 coordinator steps
 
 # 单配置默认参数
 defaults:

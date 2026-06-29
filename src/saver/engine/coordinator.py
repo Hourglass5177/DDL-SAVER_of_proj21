@@ -35,7 +35,8 @@ class SAVERCoordinator:
                  cpu_pressure_blocks: int = 10,
                  force_eviction_interval: int = 2,
                  force_eviction_ratio: float = 0.50,
-                 protection_steps: int = 1):
+                 protection_steps: int = 1,
+                 gpu_memory_utilization: float = 0.50):
         self.eviction = eviction or SAVEREvictionEngine()
 
         # Pressure threshold (catalog block count, not bytes)
@@ -47,6 +48,11 @@ class SAVERCoordinator:
 
         # Minimum steps a block must exist before being eviction-eligible
         self._protection_steps: int = protection_steps
+
+        # At low GPU utilization, the CPU pool is under extreme pressure
+        # and Ghost+FTRL has too many candidates to learn effectively.
+        # Switch to deterministic LRU for reliable prefix-block protection.
+        self._use_lru_eviction: bool = gpu_memory_utilization < 0.45
 
         # State
         self._current_step: int = 0
@@ -115,12 +121,28 @@ class SAVERCoordinator:
 
         # Catalog keys are BlockKey.storage_key() format (no |layer.N suffix).
         # They already represent whole blocks — no grouping needed.
+        TOKEN_PREFIX_THRESHOLD = 256
+        TOKEN_BODY_THRESHOLD = 1024
+
         by_base: dict[str, list] = {}
         for block_key, record in blocks_in_tier:
             meta = self.block_meta.get(block_key, {})
             meta.setdefault('token_start', record.token_start or 0)
             created_at = meta.get('created_at_step', 0)
-            if self._current_step - created_at < self._protection_steps:
+            token_start = meta.get('token_start', 0)
+
+            # Graduated protection: prefix blocks get 3x protection so
+            # shared prefix survives filler-eviction cycles and can be
+            # reused by recovery requests.  Body gets 2x.  Decode gets
+            # base protection (most evictable).
+            if token_start < TOKEN_PREFIX_THRESHOLD:
+                min_age = self._protection_steps * 3
+            elif token_start < TOKEN_BODY_THRESHOLD:
+                min_age = self._protection_steps * 2
+            else:
+                min_age = self._protection_steps
+
+            if self._current_step - created_at < min_age:
                 continue
             by_base.setdefault(block_key, []).append((block_key, meta))
 
@@ -137,10 +159,23 @@ class SAVERCoordinator:
             base_candidates.append((base, meta))
 
         n_evict = max(1, int(len(base_candidates) * self._force_eviction_ratio))
-        victims = self.eviction.select_victims(
-            base_candidates, n_evict, tier,
-            finished_ids=set(),
-        )
+
+        # Fix 2C: At low GPU utilization, use deterministic LRU instead of
+        # Ghost+FTRL scoring.  The online learner has too many candidates
+        # and too few steps to converge; LRU with graduated protection
+        # (above) reliably preserves shared-prefix blocks.
+        if self._use_lru_eviction:
+            # Sort: decode (large token_start) first, then oldest first.
+            base_candidates.sort(key=lambda x: (
+                -(x[1].get('token_start', 0) or 0),
+                -(x[1].get('created_at_step', 0) or 0),
+            ))
+            victims = [bc[0] for bc in base_candidates[:n_evict]]
+        else:
+            victims = self.eviction.select_victims(
+                base_candidates, n_evict, tier,
+                finished_ids=set(),
+            )
 
         # Execute: demote/evict ALL layers of each victim base key
         evicted = 0
