@@ -103,7 +103,9 @@ def load_contiguous_to_gpu(
     #    launch on a dedicated stream to avoid deadlocks.
     stream = _get_stream(device)
     if device.type == "cuda":
-        torch.cuda.default_stream(device).synchronize()
+        _order_evt = torch.cuda.Event()
+        _order_evt.record(torch.cuda.default_stream(device))
+        stream.wait_event(_order_evt)
 
     with torch.cuda.stream(stream):
         lmc_ops.multi_layer_kv_transfer(
@@ -165,7 +167,9 @@ def save_gpu_to_contiguous(
 
     stream = _get_stream(device)
     if device.type == "cuda":
-        torch.cuda.default_stream(device).synchronize()
+        _order_evt = torch.cuda.Event()
+        _order_evt.record(torch.cuda.default_stream(device))
+        stream.wait_event(_order_evt)
 
     with torch.cuda.stream(stream):
         lmc_ops.multi_layer_kv_transfer(
