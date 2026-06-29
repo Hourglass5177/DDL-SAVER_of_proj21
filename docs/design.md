@@ -14,7 +14,7 @@ vLLM 0.23.0
 src/integration/vllm/
   SAVERConnectorV2 (默认) / SAVERConnector (v1基线)
   save → AsyncSaver → CpuTensorPayloadStore (direct packed KV_2LTD)
-  load  → BatchedCppCopyAdapter (cudaMemcpyAsync) 或 per-layer fallback
+  load  → multi_layer_kv_transfer(原生Linux默认同步) / packed unpack / BatchedCppCopyAdapter fallback
         |
         v
 src/saver/
@@ -41,9 +41,11 @@ src/saver/
 2. 只有完整loadable block才返回正命中
 
 ### 加载
-1. Worker 侧 `start_load_kv()` → `BatchedCppCopyAdapter` (cudaMemcpyAsync)
-2. 加载后记录 block access → coordinator.on_block_accessed → ghost检测
-3. Ghost命中 → FTRL权重更新
+1. Worker 侧 `start_load_kv()` 优先读取 packed `KV_2LTD` payload。
+2. 原生Linux默认走 LMCache-derived `multi_layer_kv_transfer`，默认同步等待kernel完成，避免未完成回填被当成正命中；WSL2默认关闭MLT。
+3. MLT失败或未命中packed时，fallback到packed unpack，再fallback到per-layer `BatchedCppCopyAdapter`。
+4. 加载后记录 block access → coordinator.on_block_accessed → ghost检测。
+5. Ghost命中 → FTRL权重更新。
 
 ### 驱逐 (Ghost+FTRL在线学习闭环)
 1. SAVERCatalog 作为唯一block状态源（消除双账本）
@@ -76,6 +78,8 @@ connector_v2.py ──► CpuTensorPayloadStore ──► PinMemoryAllocator
 | CPU pool | 32MB | 精简式微型池→强制溢出 |
 | 强制驱逐间隔 | 2 coordinator步 | 高频驱逐→充沛ghost反馈 |
 | 驱逐比例 | 25%/次 | 每次驱逐1/4候选块 |
+| packed payload | 默认开启 | save端直接写`KV_2LTD`，不依赖`wait_for_save`二次pack |
+| MLT | Linux默认开启，WSL2默认关闭 | 默认同步；`async_multi_layer_transfer=true`仅用于消融 |
 | FTRL eta | 0.10 | 学习率 |
 | 冷启动探索 | ε=0.15, 前100步 | epsilon-greedy |
 | PROTECTION_STEPS | 1 | 新建块保护窗口 |

@@ -2,6 +2,13 @@
 
 ## 最新进展（2026-06-30）
 
+### v2 packed/MLT加载链路收敛（2026-06-29接手修复）
+- **packed payload默认启用**：`CpuTensorPayloadStore`和`SAVERConnectorV2`默认打开direct packed保存，save端直接写`KV_2LTD` contiguous buffer；仍可用`enable_packed_payload=false`显式关闭。
+- **MLT默认同步**：原生Linux继续默认启用`multi_layer_kv_transfer`，但默认同步等待kernel完成，避免异步回填未完成时被当成正命中；异步路径改为`async_multi_layer_transfer=true`显式消融。
+- **fallback语义修复**：packed unpack路径不再在实际GPU写入前标记`loaded_storage_keys`，避免部分加载/越界block跳过per-layer fallback。
+- **越界防护**：MLT和unpack路径都会跳过超过paged cache容量的block id，避免把非法slot_mapping交给底层CUDA扩展。
+- **验证**：`tests/test_saver/test_connector_payload.py -q` → 9 passed；待AutoDL原生Linux重新跑`saver-v2` smoke/matrix。
+
 ### Ghost+FTRL 在线学习闭环激活
 - **BUG 13**: GhostTracker 和 FTRLLearner 为 scheduler/worker 各自实例化独立对象，registry 不互通 → ghost 永远为 0。
 - **根因**: vLLM 为 scheduler 和 worker 角色各创建独立的 Connector 实例，各自有 Coordinator → EvictionEngine → GhostTracker。Scheduler 侧记录驱逐，Worker 侧通过 `_track_accesses` → `on_block_accessed` → `check_ghost` 检测 ghost 命中 — 但用的是不同实例的 registry。

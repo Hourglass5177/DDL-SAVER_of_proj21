@@ -44,7 +44,7 @@ class SAVERConnectorV2(SAVERConnector):
             capacity_bytes=cpu_capacity_bytes,
             allocator=allocator,
             compression_config=compression_config,
-            enable_packed_payload=bool(extra.get("enable_packed_payload", False)),
+            enable_packed_payload=bool(extra.get("enable_packed_payload", True)),
         )
         self._gpu_copy: GpuCopyAdapter = BatchedCppCopyAdapter()
         # Multi-layer transfer: enabled by default on native Linux,
@@ -52,6 +52,12 @@ class SAVERConnectorV2(SAVERConnector):
         _on_wsl = _detect_wsl()
         self._enable_multi_layer_transfer = bool(
             extra.get("enable_multi_layer_transfer", not _on_wsl)
+        )
+        # The default path keeps the LMCache-derived kernel synchronous for
+        # correctness and diagnosability.  Async can be enabled explicitly for
+        # ablation after the native-Linux benchmark is stable.
+        self._async_multi_layer_transfer = bool(
+            extra.get("async_multi_layer_transfer", False)
         )
         self._on_wsl = _on_wsl
 
@@ -102,7 +108,7 @@ class SAVERConnectorV2(SAVERConnector):
             try:
                 loaded = self._load_packed_blocks_mlt(request, packed_loaded)
             except Exception:
-                pass
+                logger.debug("SAVER V2: MLT packed load failed", exc_info=True)
         if loaded == 0:
             loaded = self._load_packed_blocks_unpack(request, packed_loaded)
 
@@ -146,6 +152,17 @@ class SAVERConnectorV2(SAVERConnector):
             )
         return loaded
 
+    def _max_cache_blocks(self) -> int | None:
+        """Return the smallest registered paged-cache block count."""
+        counts = [
+            int(cache.shape[0])
+            for cache in self._kv_caches.values()
+            if getattr(cache, "ndim", 0) > 0
+        ]
+        if not counts:
+            return None
+        return min(counts)
+
     def _load_packed_blocks_mlt(
         self,
         request: SAVERRequestMeta,
@@ -168,12 +185,19 @@ class SAVERConnectorV2(SAVERConnector):
             return 0
 
         block_to_sk = dict(zip(request.block_ids, request.storage_keys))
+        max_blocks = self._max_cache_blocks()
         total = 0
 
         # Group by compatible shape for batch transfer
         shape_groups: dict[tuple, list[tuple[torch.Tensor, int, str]]] = {}
         for block_id, sk in block_to_sk.items():
             if block_id < 0:
+                continue
+            if max_blocks is not None and block_id >= max_blocks:
+                logger.debug(
+                    "SAVER V2: skip packed MLT block %d >= cache blocks %d",
+                    block_id, max_blocks,
+                )
                 continue
             packed = self._payload_store.load_packed_block(sk)
             if packed is None:
@@ -190,7 +214,7 @@ class SAVERConnectorV2(SAVERConnector):
                 n = load_contiguous_to_gpu(
                     packed, self._kv_caches, [bid],
                     self._geometry.block_size,
-                    synchronize=False,
+                    synchronize=not self._async_multi_layer_transfer,
                 )
                 if n > 0:
                     loaded_storage_keys.add(sk)
@@ -206,7 +230,7 @@ class SAVERConnectorV2(SAVERConnector):
                     n = load_contiguous_to_gpu(
                         cat_buffer, self._kv_caches, bids,
                         self._geometry.block_size,
-                        synchronize=False,
+                        synchronize=not self._async_multi_layer_transfer,
                     )
                     if n > 0:
                         for sk in sks:
@@ -218,7 +242,7 @@ class SAVERConnectorV2(SAVERConnector):
                         n = load_contiguous_to_gpu(
                             buf, self._kv_caches, [bid],
                             self._geometry.block_size,
-                            synchronize=False,
+                            synchronize=not self._async_multi_layer_transfer,
                         )
                         if n > 0:
                             loaded_storage_keys.add(sk)
@@ -262,22 +286,28 @@ class SAVERConnectorV2(SAVERConnector):
         layer_to_packed_idx = {name: idx for idx, name in enumerate(sorted_layers)}
 
         block_to_sk = dict(zip(request.block_ids, request.storage_keys))
-        pending: list[tuple[torch.Tensor, int, torch.Tensor]] = []
+        max_blocks = self._max_cache_blocks()
+        layer_hits_by_key: dict[str, int] = {}
         total = 0
 
         # Phase 1: load all packed blocks and group by compatible shape.
         # Shape key = (NL, BT, NH*HS) — blocks with the same key can be
         # concatenated along the BT dimension for bulk transfer.
-        shape_blocks: dict[tuple[int, int, int], list[tuple[int, torch.Tensor]]] = {}
+        shape_blocks: dict[tuple[int, int, int], list[tuple[int, str, torch.Tensor]]] = {}
         for block_id, sk in block_to_sk.items():
             if block_id < 0:
+                continue
+            if max_blocks is not None and block_id >= max_blocks:
+                logger.debug(
+                    "SAVER V2: skip packed unpack block %d >= cache blocks %d",
+                    block_id, max_blocks,
+                )
                 continue
             packed = self._payload_store.load_packed_block(sk)
             if packed is None:
                 continue
-            loaded_storage_keys.add(sk)
             shape = (packed.shape[1], packed.shape[2], packed.shape[3])
-            shape_blocks.setdefault(shape, []).append((block_id, packed))
+            shape_blocks.setdefault(shape, []).append((block_id, sk, packed))
 
         if not shape_blocks:
             return 0
@@ -288,12 +318,9 @@ class SAVERConnectorV2(SAVERConnector):
         # each layer into one contiguous tensor and transfer it in one shot.
         # On-GPU scatter to individual paged-cache slots is near-free.
         for (nl_cached, bt_cached, nh_hs), blocks in shape_blocks.items():
-            block_ids = [bid for bid, _ in blocks]
-            n_blocks = len(blocks)
-
             for layer_name in layer_names:
                 li = layer_to_packed_idx.get(layer_name)
-                if li is None:
+                if li is None or li >= nl_cached:
                     continue
                 kv_cache = self._kv_caches.get(layer_name)
                 if kv_cache is None:
@@ -305,20 +332,20 @@ class SAVERConnectorV2(SAVERConnector):
 
                 # Collect all blocks' [2, BT, NH*HS] slices for this layer
                 layer_slices: list[torch.Tensor] = []
-                valid_block_ids: list[int] = []
-                for block_id, packed in blocks:
+                valid_blocks: list[tuple[int, str]] = []
+                for block_id, sk, packed in blocks:
                     if block_id >= kv_cache.shape[0]:
                         continue
                     # View — not cloned yet; cat() will materialize
                     layer_slices.append(packed[:, li, :, :])
-                    valid_block_ids.append(block_id)
+                    valid_blocks.append((block_id, sk))
 
                 if not layer_slices:
                     continue
 
                 # Concat into one contiguous [2, B*BT, NH*HS] CPU tensor
                 concat = torch.cat(layer_slices, dim=1)  # dim=1 = BT axis
-                concat = concat.reshape(2, n_blocks * bt_cached, nh, hs)
+                concat = concat.reshape(2, len(valid_blocks) * bt_cached, nh, hs)
 
                 if concat.dtype != kv_cache.dtype:
                     concat = concat.to(dtype=kv_cache.dtype)
@@ -329,12 +356,18 @@ class SAVERConnectorV2(SAVERConnector):
                 # GPU-side scatter: write each block's slice into its
                 # designated paged-cache slot.  Pure GPU memcpy, zero CPU
                 # involvement.
-                for i, block_id in enumerate(valid_block_ids):
+                for i, (block_id, sk) in enumerate(valid_blocks):
                     start = i * bt_cached
                     end = start + bt_cached
                     kv_cache[block_id, :, :bt_cached, :] = gpu_tensor[:, start:end, :, :]
+                    layer_hits_by_key[sk] = layer_hits_by_key.get(sk, 0) + 1
 
-                total += len(valid_block_ids)
+                total += len(valid_blocks)
+
+        complete_layers = len(layer_names)
+        for sk, hit_layers in layer_hits_by_key.items():
+            if hit_layers >= complete_layers:
+                loaded_storage_keys.add(sk)
 
         return total
 
