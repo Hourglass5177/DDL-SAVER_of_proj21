@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 # Using dedicated streams avoids deadlocks with vLLM's default stream
 # on WSL2 where the WDDM driver has limited concurrent-kernel support.
 _transfer_streams: dict[int, torch.cuda.Stream] = {}
-_pending_h2d_buffers: list[tuple[torch.Tensor, torch.cuda.Event]] = []
+_pending_h2d_buffers: list[tuple[tuple[torch.Tensor, ...], torch.cuda.Event]] = []
 
 
 def _get_stream(device: torch.device) -> torch.cuda.Stream:
@@ -128,12 +128,16 @@ def load_contiguous_to_gpu(
     if device.type == "cuda":
         done_evt = torch.cuda.Event()
         done_evt.record(stream)
+        torch.cuda.default_stream(device).wait_event(done_evt)
         consumer_stream.wait_event(done_evt)
         if synchronize:
             done_evt.synchronize()
         else:
-            # Keep CPU staging memory alive until the async H2D copy is done.
-            _pending_h2d_buffers.append((cpu_buffer, done_evt))
+            # Keep staging and kernel argument tensors alive until the async
+            # H2D transfer is complete.  Without the old CPU-side synchronize,
+            # these locals may otherwise be freed while the CUDA kernel still
+            # references their device/host memory.
+            _pending_h2d_buffers.append(((cpu_buffer, kv_ptrs, slot_mapping), done_evt))
             _release_completed_h2d_buffers()
     else:
         stream.synchronize()
@@ -207,14 +211,14 @@ def _release_completed_h2d_buffers() -> None:
     """Drop async H2D staging buffers whose CUDA events have completed."""
     if not _pending_h2d_buffers:
         return
-    keep: list[tuple[torch.Tensor, torch.cuda.Event]] = []
-    for tensor, event in _pending_h2d_buffers:
+    keep: list[tuple[tuple[torch.Tensor, ...], torch.cuda.Event]] = []
+    for tensors, event in _pending_h2d_buffers:
         try:
             if event.query():
                 continue
         except Exception:
             continue
-        keep.append((tensor, event))
+        keep.append((tensors, event))
     _pending_h2d_buffers[:] = keep[-32:]
 
 
