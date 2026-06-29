@@ -1048,22 +1048,6 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             saturate_seqs = max(1, int((0.85 * available_blocks + ctx_blocks - 1) / max(1, ctx_blocks)))
                             target_seqs = min(saturate_seqs, fill_seqs)
                             row_args.max_num_seqs = max(1, min(target_seqs, 24))
-                            else:
-                                print(f"[matrix] SKIP {mode} ctx={clen} gpu={gpu_util} — "
-                                      f"KV too small ({available_blocks} blk)")
-                                skipped += 1
-                                all_results.append({
-                                    "config": {"model": model, "workload": wl,
-                                               "context_len": clen, "gpu_util": gpu_util,
-                                               "output_len": olen, "connector_mode": mode,
-                                               "num_fillers": 0},
-                                    "phase": {"num_requests": 0, "num_success": 0, "num_errors": 0},
-                                    "validation": {"match": None, "exact_match": None},
-                                    "error": f"skipped: KV={available_blocks}blk < {max_model_blocks}blk/seq",
-                                    "skipped": "oom",
-                                })
-                                _save()
-                                continue
 
                             print(f"\n{'='*60}")
                             et = total - skipped
