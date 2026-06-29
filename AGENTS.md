@@ -29,29 +29,33 @@ src/simulator/       — 模拟器（策略试验台）
 ### 技术栈
 
 Python(控制面) + C++(batch_copy_cuda.cpp, JIT编译) + CUDA(cudaMemcpyAsync DMA)
-**85** test_saver tests passed, 18 bugs fixed (BUG 1-18)
-Ghost+FTRL 闭环激活 (ghost=27, ftrl=9), MLT kernel 已启用
+**87** test_saver tests passed, **19** bugs fixed (BUG 1-19)
+Ghost+FTRL 闭环已激活但被保护压制，MLT kernel 已知 CUDA error 自动 fallback unpack
 
 ### 未解决核心问题
 
-**exact/warmTTFT 双指标困境**:
-- gpu≤0.40: exact=False 但 warmTTFT=72ms（快但错）
-- gpu=0.50: exact=True 但 warmTTFT≈1800ms（对但慢）
+**Ghost+FTRL 学习环路恢复**:
+- 当前 protection_steps=8 + 分级保护压制了所有逐出 → ghost=0
+- 需调低保护窗口或提高 force_eviction_ratio 重新激活学习
+- 低 GPU（<0.45）已退化为 LRU 确定性逐出（BUG 19 Fix 2C）
 
 ### 关键文件速查
 
 | 文件 | 行 | 作用 |
 |------|-----|------|
-| `src/integration/vllm/connector.py` | 763 | SAVERConnector (v1/v2基类) |
-| `src/integration/vllm/connector_v2.py` | 320 | SAVERConnectorV2 (MLT+unpack双路径) |
+| `src/integration/vllm/connector.py` | ~820 | SAVERConnector (v1/v2基类, BUG 19 fixes) |
+| `src/integration/vllm/connector_v2.py` | ~320 | SAVERConnectorV2 (MLT+unpack双路径) |
 | `src/saver/dataplane/gpu_copy.py` | 387 | 5种GPU copy adapter |
 | `src/saver/dataplane/batch_copy_cuda.cpp` | 39 | C++ CUDA扩展 (独立stream) |
-| `src/saver/dataplane/memory_payload_store.py` | 671 | 内存KV store (packed+per-layer) |
-| `src/saver/dataplane/lmcache_derived/gpu_connector.py` | 223 | LMCache multi_layer_kv_transfer封装 (event-based) |
+| `src/saver/dataplane/memory_payload_store.py` | ~671 | 内存KV store (packed+per-layer) |
+| `src/saver/dataplane/lmcache_derived/gpu_connector.py` | ~223 | LMCache multi_layer_kv_transfer封装 (event-based) |
+| `src/saver/engine/coordinator.py` | ~195 | 协调器 (分级保护+LRU退化) |
+| `src/saver/engine/eviction.py` | ~121 | Ghost+FTRL驱逐引擎 |
 | `src/saver/runtime/catalog.py` | 275 | KV catalog (class-level共享) |
 | `src/saver/runtime/runtime.py` | 144 | v2控制面facade |
+| `src/saver/scoring/ftrl_learner.py` | ~55 | FTRL在线学习 (prefix权重优化) |
 | `src/runtime/saver_bench.py` | 1264 | Benchmark矩阵 |
-| `experiments/BENCHMARK_PITFALLS.md` | — | 18 bugs完整记录 |
+| `experiments/BENCHMARK_PITFALLS.md` | — | 19 bugs完整记录 |
 
 ## 当前分工
 
@@ -89,3 +93,9 @@ Ghost+FTRL 闭环激活 (ghost=27, ftrl=9), MLT kernel 已启用
 - vLLM V1 scheduler和worker是不同connector实例，GhostTracker/FTRLLearner通过class-level共享
 - 测试前确保 `fuser -k /dev/nvidia*` 清GPU残留进程
 - **Admission gate**：单进程模式 (VLLM_ENABLE_V1_MULTIPROCESSING=0) 下 role=WORKER，需显式 `_single_process` 检查启用
+- **save_kv_layer 每次前向传播每层调用**：vLLM `@maybe_transfer_kv_layer` 装饰器对 warm recovery 请求也调用 save，务必在 `_stored_block_keys` 中检查跳过
+- **`.cpu()` 隐式 GPU 同步**：`kv_layer[bid].detach().cpu().contiguous()` 触发 GPU 同步，避免在模型前向中逐 block 调用。Warm请求的block已在store中直接跳过
+- **分级保护**：coordinator 按 token_start 分级（prefix<256: 3×, body<1024: 2×, decode: 1× protection_steps）
+- **低 GPU 退化 LRU**：gpu_memory_utilization<0.45 时 `_use_lru_eviction=True`，确定性 LRU 替代 Ghost+FTRL
+- **`_skip_save_request_ids`**：start_load_kv 检测全缓存请求，save_kv_layer 整个跳过
+- **`_dirty_pack_keys`**：只 pack 新 block，避免 O(n²) 遍历全部 `_stored_block_keys`

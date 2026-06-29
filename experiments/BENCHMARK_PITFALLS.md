@@ -277,7 +277,59 @@
 
 ---
 
+## 19. save_kv_layer 重复保存 + 低 GPU shared prefix 逐出（双指标困境解决）
+
+**症状**:
+- gpu=0.40: exact=false 但 warmTTFT=72ms（快但错）
+- gpu=0.50: exact=true 但 warmTTFT≈1944ms（对但慢，比 LMCache 慢 25x）
+
+**根因 A — 高 GPU warmTTFT 1944ms**:
+vLLM 的 ``@maybe_transfer_kv_layer`` 装饰器在每次前向传播中每层调用 ``save_kv_layer``。SAVER 对每个 block 执行 ``kv_layer[bid].detach().cpu().contiguous()``（36 层×8 blocks = 288 次 GPU 同步/请求）。关键是 **warm recovery 请求也执行全部 288 次 `.cpu()`**，即使其 KV 已在 CPU store 中。SAVER 没有 guard 跳过已存储 block 的重复保存。
+
+**根因 B — 低 GPU exact_match=false**:
+CPU pool（1GB ≈ 728 blocks）被 multi_round filler 淹没（~43 fillers/round，~2,752 唯一 block 引用）。shared prefix block 在 recovery 可复用前被逐出。Ghost+FTRL 冷启动+15% 探索率+无 per-block 学习能力 = 跟不上。
+
+LMCache 避免了根因 A：使用 ``multi_layer_kv_transfer`` 在专用流上异步传输，256-token chunk（少 16× 传输），页锁定内存。
+
+**修复** (commit `840ae41`):
+
+| Fix | 文件 | 改动 |
+|-----|------|------|
+| 1A: 跳过已存储 block 重复保存 | `connector.py:save_kv_layer` | ``if sk in self._stored_block_keys: continue`` |
+| 1C: 跳过整个 save_kv_layer | `connector.py:save_kv_layer/start_load_kv/request_finished` | ``_skip_save_request_ids`` set |
+| 2A: 按 token 位置分级保护 | `coordinator.py:_evict_tier` | prefix 3×, body 2×, decode 1× |
+| 2B: 提高 chain 权重 | `ftrl_learner.py:_init_weights` | prefix chain 0.05→0.25, complete 0.40→0.10 |
+| 2C: 低 GPU 退化 LRU | `coordinator.py:__init__+_evict_tier` | gpu<0.45 时使用确定性 LRU |
+| 2D: 提高 protection_steps | `benchmark.yaml` | 5→8 |
+
+**结果**:
+| 指标 | 修复前 gpu=0.40 | 修复后 gpu=0.40 | 修复前 gpu=0.50 | 修复后 gpu=0.50 |
+|------|----------------|----------------|----------------|----------------|
+| exact_match | false | **true** | true | **true** |
+| warmTTFT | 73ms | **72ms** | 1944ms | **75ms** |
+
+**教训**:
+- ``@maybe_transfer_kv_layer`` 在**每次**前向传播中**每层**调用 ``save_kv_layer``，包括 warm recovery 请求
+- ``.cpu()`` 隐式触发 GPU 同步 — 在模型前向中避免逐 block 调用
+- 分级保护（prefix block 长生命周期）替代均一保护窗口
+- 低 GPU 下在线学习无法收敛 → 退化为确定性 LRU
+- 代码优先调试：3 个并行 Explore agent + 1 个 Plan agent 定位根因，未跑一次测试
+
+---
+
 ## 总结：跑 benchmark 前检查清单
+
+1. `nvidia-smi | grep MiB` — 确认 GPU 0MiB 占用（无僵尸进程）
+2. `ps aux | grep VLLM::EngineCore` — 确认无残留 multiprocessing worker
+3. `HF_ENDPOINT=https://hf-mirror.com` — 设置 HF 镜像（`_start_server` 已自动设置）
+4. `HF_HOME` 指向 coder 可写的 `.hf_cache/` 目录（`_start_server` 已自动设置）
+5. **确认 `saver_workload.py` 的 tokenizer 使用 `local_files_only=True`** — 防止客户端进程网络下载卡死
+6. `python -m pytest tests/test_saver -q` — 87 passed
+7. 确认 `max_model_len=clen+olen+64`（非 +512）— 否则 GPU 不饱和
+8. 确认 `GhostTracker` 为 class-level 共享（`SAVEREvictionEngine._shared_ghosts`）
+9. 启动 benchmark 后，**不要再手动 kill 任何进程**
+10. 如遇所有模式都 hang：先用 `--connector-mode native` 隔离问题范围
+11. 预先 `rm -f tmp/saver_bench/matrix_results.json` — 清空旧结果
 
 1. `nvidia-smi | grep MiB` — 确认 GPU 0MiB 占用（无僵尸进程）
 2. `ps aux | grep VLLM::EngineCore` — 确认无残留 multiprocessing worker
