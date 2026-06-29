@@ -113,16 +113,16 @@ class SAVERCoordinator:
         if not blocks_in_tier:
             return 0
 
-        # Group by base key
+        # Catalog keys are BlockKey.storage_key() format (no |layer.N suffix).
+        # They already represent whole blocks — no grouping needed.
         by_base: dict[str, list] = {}
         for block_key, record in blocks_in_tier:
-            base = block_key.rsplit("|", 1)[0] if "|" in block_key else block_key
             meta = self.block_meta.get(block_key, {})
             meta.setdefault('token_start', record.token_start or 0)
             created_at = meta.get('created_at_step', 0)
             if self._current_step - created_at < self._protection_steps:
                 continue
-            by_base.setdefault(base, []).append((block_key, meta))
+            by_base.setdefault(block_key, []).append((block_key, meta))
 
         if not by_base:
             return 0

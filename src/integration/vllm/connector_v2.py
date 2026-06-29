@@ -323,6 +323,10 @@ def _track_accesses(connector, request) -> None:
     Ghost+FTRL online learning depends on tracking which evicted
     blocks are later re-accessed.  Each loaded storage_key maps to
     per-layer catalog entries that may have been evicted.
+
+    storage_keys from SAVERRequestMeta are BlockKey.storage_key()
+    format (no |layer.N suffix), matching the base keys used by
+    the coordinator's eviction logic.
     """
     try:
         for storage_key in (request.storage_keys or []):
