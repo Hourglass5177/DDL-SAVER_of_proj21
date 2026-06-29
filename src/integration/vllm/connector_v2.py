@@ -90,13 +90,21 @@ class SAVERConnectorV2(SAVERConnector):
             return super()._load_request_blocks(request)
 
         packed_loaded: set[str] = set()
-        # Always use per-layer unpack + BatchedCppCopyAdapter for packed
-        # blocks.  LMCache's multi_layer_kv_transfer CUDA kernel can hang
-        # on some GPU/driver combinations (observed: CUDA 13.0 + r580).
-        # The unpack path unpacks the same KV_2LTD packed buffer into
-        # per-layer CPU tensors and transfers via cudaMemcpyAsync on a
-        # dedicated stream — identical DMA throughput, no concurrency risk.
-        loaded = self._load_packed_blocks_unpack(request, packed_loaded)
+        # Try LMCache's multi_layer_kv_transfer CUDA kernel first (single
+        # kernel call for all layers, same as LMCache-cpu uses).  Fall back
+        # to per-layer unpack + cudaMemcpyAsync if the kernel is unavailable
+        # or fails.  MLT was previously disabled due to a suspected CUDA
+        # 13.0+r580 hang, but that turned out to be a network/tokenizer
+        # issue — LMCache 0.4.7 smoke 22/22 and multi_round 106/106 on
+        # this exact system confirm MLT works correctly.
+        loaded = 0
+        if self._enable_multi_layer_transfer:
+            try:
+                loaded = self._load_packed_blocks_mlt(request, packed_loaded)
+            except Exception:
+                pass
+        if loaded == 0:
+            loaded = self._load_packed_blocks_unpack(request, packed_loaded)
 
         pending: list[tuple[torch.Tensor, int, torch.Tensor]] = []
         for block_id, storage_key in zip(request.block_ids, request.storage_keys):

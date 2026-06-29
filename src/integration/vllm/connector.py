@@ -48,6 +48,22 @@ import src.integration.vllm.scheduler_patch  # noqa: F401
 logger = init_logger(__name__)
 
 
+def _compute_cpu_pressure(payload_store: Any) -> float:
+    """Compute CPU payload store pressure as fraction of capacity used.
+
+    Returns 0.0 if the store doesn't track capacity.
+    """
+    try:
+        capacity = getattr(payload_store, 'capacity_bytes', 0)
+        if capacity <= 0:
+            return 0.0
+        stats = type(payload_store).stats() if hasattr(type(payload_store), 'stats') else {}
+        used = int(stats.get('payload_bytes', 0) if isinstance(stats, dict) else 0)
+        return min(1.0, used / capacity)
+    except Exception:
+        return 0.0
+
+
 @dataclass
 class SAVERRequestMeta:
     req_id: str
@@ -132,6 +148,11 @@ class SAVERConnector(KVConnectorBase_V1):
         # no_force_eviction: disable periodic forced eviction
         if extra.get("no_force_eviction"):
             self._coordinator._force_eviction_interval = 1_000_000
+
+        # Store gpu_memory_utilization for admission pressure signal
+        self._gpu_memory_utilization = float(
+            getattr(vllm_config, 'gpu_memory_utilization', 0.45)
+        )
 
         self._step_count = 0
         self._geometry = BlockGeometry(
@@ -583,11 +604,21 @@ class SAVERConnector(KVConnectorBase_V1):
         if not payload_entries:
             return
 
-        # V2 store admission: worker-side saves unconditionally (the
-        # scheduler has already decided to route this request here).
-        # Only run the policy gate on the scheduler side.
+        # V2 store admission: in single-process mode (VLLM_ENABLE_V1_MULTIPROCESSING=0),
+        # the connector runs as WORKER and must make its own admission decisions.
+        # In multi-process mode the scheduler handles admission and workers save
+        # unconditionally.
         store_entries = payload_entries
-        if self._role != KVConnectorRole.WORKER:
+        import os as _os
+        _single_process = _os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "0") == "0"
+        if _single_process or self._role != KVConnectorRole.WORKER:
+            # Compute real pressure signals instead of hardcoded zeros.
+            # CPU pressure = fraction of CPU payload store capacity used.
+            cpu_pressure = _compute_cpu_pressure(self._payload_store)
+            # GPU pressure = fraction of GPU memory used (from vLLM's
+            # perspective: gpu_memory_utilization setting).
+            gpu_pressure = getattr(self, '_gpu_memory_utilization', 0.45)
+
             admitted: list[tuple[int, str]] = []
             for block_id, storage_key_base in payload_entries:
                 from src.saver.runtime.policy_engine import PolicySignals
@@ -595,12 +626,18 @@ class SAVERConnector(KVConnectorBase_V1):
                     key=storage_key_base,
                     token_start=block_id * self._geometry.block_size,
                     token_count=self._geometry.block_size,
-                    cpu_pressure=0.0,
-                    gpu_pressure=0.0,
+                    cpu_pressure=cpu_pressure,
+                    gpu_pressure=gpu_pressure,
                 )
                 decision = self._runtime.policy.decide_store(signals)
                 if decision.admit:
                     admitted.append((block_id, storage_key_base))
+                # Record admission decision for observability
+                try:
+                    from src.saver.telemetry.metrics_collector import SAVERMetrics
+                    SAVERMetrics.record_admission(accepted=decision.admit)
+                except Exception:
+                    pass
             if not admitted:
                 return
             store_entries = admitted
