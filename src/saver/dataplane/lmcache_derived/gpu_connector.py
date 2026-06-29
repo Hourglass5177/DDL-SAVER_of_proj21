@@ -99,29 +99,23 @@ def load_contiguous_to_gpu(
             offset += 1
     slot_mapping = slot_cpu.to(device, non_blocking=True)
 
-    # 5. Synchronise default stream (clear any pending vLLM ops), then
-    #    launch on a dedicated stream to avoid deadlocks.
-    stream = _get_stream(device)
-    if device.type == "cuda":
-        _order_evt = torch.cuda.Event()
-        _order_evt.record(torch.cuda.default_stream(device))
-        stream.wait_event(_order_evt)
-
-    with torch.cuda.stream(stream):
-        lmc_ops.multi_layer_kv_transfer(
-            cpu_buffer,
-            kv_ptrs,
-            slot_mapping,
-            device,
-            page_buffer_size,
-            lmc_ops.TransferDirection.H2D,
-            gpu_kv_format,
-            block_size=block_size,
-            head_size=head_size,
-            skip_prefix_n_tokens=skip_prefix_n_tokens,
-        )
-
-    stream.synchronize()
+    # 5. Launch MLT kernel on the default stream.  Using the default
+    #    stream means the transfer is naturally ordered with vLLM's
+    #    prefill kernels — no synchronize() or event-based ordering
+    #    is needed, avoiding the 100+ ms CPU-blocking delay that
+    #    was hurting warm TTFT under high concurrency.
+    lmc_ops.multi_layer_kv_transfer(
+        cpu_buffer,
+        kv_ptrs,
+        slot_mapping,
+        device,
+        page_buffer_size,
+        lmc_ops.TransferDirection.H2D,
+        gpu_kv_format,
+        block_size=block_size,
+        head_size=head_size,
+        skip_prefix_n_tokens=skip_prefix_n_tokens,
+    )
     return num_tokens
 
 
@@ -165,26 +159,19 @@ def save_gpu_to_contiguous(
             offset += 1
     slot_mapping = slot_cpu.to(device, non_blocking=True)
 
-    stream = _get_stream(device)
-    if device.type == "cuda":
-        _order_evt = torch.cuda.Event()
-        _order_evt.record(torch.cuda.default_stream(device))
-        stream.wait_event(_order_evt)
-
-    with torch.cuda.stream(stream):
-        lmc_ops.multi_layer_kv_transfer(
-            cpu_buffer,
-            kv_ptrs,
-            slot_mapping,
-            device,
-            page_buffer_size,
-            lmc_ops.TransferDirection.D2H,
-            gpu_kv_format,
-            block_size=block_size,
-            head_size=head_size,
-        )
-
-    stream.synchronize()
+    # Launch on the default stream — naturally ordered with vLLM's
+    # kernels, no sync or event needed.
+    lmc_ops.multi_layer_kv_transfer(
+        cpu_buffer,
+        kv_ptrs,
+        slot_mapping,
+        device,
+        page_buffer_size,
+        lmc_ops.TransferDirection.D2H,
+        gpu_kv_format,
+        block_size=block_size,
+        head_size=head_size,
+    )
     return num_tokens
 
 

@@ -3,7 +3,7 @@
 # 用法: python src/runtime/saver_bench.py --config configs/benchmark.yaml
 
 model: Qwen/Qwen3-4B
-cpu_pool_gb: 1.0            # 1GB CPU pool — enough to hold shared prefix (was 0.5)
+cpu_pool_gb: 0.5            # 512MB CPU pool
 
 # ── 模型参数表（替代代码硬编码）──
 model_params:
