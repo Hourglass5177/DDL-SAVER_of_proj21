@@ -48,18 +48,26 @@ import src.integration.vllm.scheduler_patch  # noqa: F401
 logger = init_logger(__name__)
 
 
-def _compute_cpu_pressure(payload_store: Any) -> float:
+def _compute_cpu_pressure(payload_store: Any, fallback_cpu_tier: Any = None) -> float:
     """Compute CPU payload store pressure as fraction of capacity used.
 
-    Returns 0.0 if the store doesn't track capacity.
+    Uses the same two-path pattern as ``_maybe_demote_to_ssd``:
+    1. CpuTensorPayloadStore (v2) — has a ``stats()`` classmethod.
+    2. FilePayloadStore (v1) — falls back to TieredStorageManager CPU tier.
+    Returns 0.0 when neither path has capacity tracking.
     """
     try:
-        capacity = getattr(payload_store, 'capacity_bytes', 0)
-        if capacity <= 0:
-            return 0.0
-        stats = type(payload_store).stats() if hasattr(type(payload_store), 'stats') else {}
-        used = int(stats.get('payload_bytes', 0) if isinstance(stats, dict) else 0)
-        return min(1.0, used / capacity)
+        if hasattr(type(payload_store), 'stats'):
+            payload_stats = type(payload_store).stats()
+            cpu_used = payload_stats.get("used_bytes", 0)
+            cpu_cap = payload_stats.get("capacity_bytes", 1)
+            if cpu_cap > 0:
+                return min(1.0, cpu_used / cpu_cap)
+        if fallback_cpu_tier is not None:
+            cpu_stats = fallback_cpu_tier.get_stats()
+            if cpu_stats.capacity_bytes > 0:
+                return min(1.0, cpu_stats.used_bytes / cpu_stats.capacity_bytes)
+        return 0.0
     except Exception:
         return 0.0
 
@@ -687,7 +695,7 @@ class SAVERConnector(KVConnectorBase_V1):
         if _single_process or self._role != KVConnectorRole.WORKER:
             # Compute real pressure signals instead of hardcoded zeros.
             # CPU pressure = fraction of CPU payload store capacity used.
-            cpu_pressure = _compute_cpu_pressure(self._payload_store)
+            cpu_pressure = _compute_cpu_pressure(self._payload_store, self._storage.cpu)
             # GPU pressure = fraction of GPU memory used (from vLLM's
             # perspective: gpu_memory_utilization setting).
             gpu_pressure = getattr(self, '_gpu_memory_utilization', 0.45)

@@ -3,7 +3,7 @@
 # 用法: python src/runtime/saver_bench.py --config configs/benchmark.yaml
 
 model: Qwen/Qwen3-4B
-cpu_pool_gb: 1.0            # 1GB CPU pool — enough to hold shared prefix (was 0.5)
+cpu_pool_gb: 1.5            # 1.5GB CPU pool — hold ctx=8192 prefix (~1.2GB with packed buffer)
 
 # ── 模型参数表（替代代码硬编码）──
 model_params:
@@ -38,7 +38,7 @@ saver_params:
   ghost_blame_top_k: 3
   cpu_pressure_blocks: 10
   force_eviction_interval: 2     # frequent forced eviction for Ghost+FTRL feedback
-  force_eviction_ratio: 0.30     # 30% per cycle — enough victims for ghost signal
+  force_eviction_ratio: 0.20     # 20% per cycle — reduced to protect shared prefix at high ctx
   protection_steps: 5       # base=5 → t0=25, prefix=15, body=10, decode=5
                              # t0 (<64 tokens) survives full test; prefix gets ghost chance
 

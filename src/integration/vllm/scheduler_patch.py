@@ -16,6 +16,7 @@ The patch is auto-installed when the module is imported — it patches
 from __future__ import annotations
 
 import functools
+import os
 import threading
 import weakref
 from typing import Any
@@ -26,6 +27,12 @@ from typing import Any
 _registry: dict[int, weakref.ref] = {}
 _lock = threading.Lock()
 _initialised = False
+
+# When set, SAVER is queried BEFORE vLLM APC.  This exercises the SAVER
+# load path (CPU→GPU transfer) on every warm request instead of letting
+# APC (GPU-internal copy) always win.  Only use for verification — the
+# default APC-first strategy is faster and correct for competition.
+_SAVER_LOAD_VERIFY = os.environ.get("SAVER_LOAD_VERIFY", "") == "1"
 
 
 def _get_connector(scheduler_id: int) -> Any | None:
@@ -96,7 +103,21 @@ def _enable_gating(scheduler: Any, connector: Any) -> bool:
     ) -> tuple[Any, int]:
         conn = _get_connector(id(scheduler))
         if conn is not None and request.num_computed_tokens == 0:
-            # First, check if APC already has the tokens.
+            if _SAVER_LOAD_VERIFY:
+                # ── Verification mode: SAVER first ──
+                # When SAVER_LOAD_VERIFY=1, query SAVER BEFORE APC so the
+                # SAVER load path (CPU→GPU transfer, MLT H2D kernel) is
+                # exercised on every request that has CPU-side blocks.
+                # APC serves as fallback when SAVER has nothing.
+                try:
+                    ext_tokens, _ = conn.get_num_new_matched_tokens(request, 0)
+                    if ext_tokens and ext_tokens > 0:
+                        return (mgr.empty_kv_cache_blocks, 0)
+                except Exception:
+                    pass
+                return original(request)
+
+            # ── Production mode: APC first ──
             # APC uses GPU-internal copies and is always faster than
             # SAVER's CPU-to-GPU transfer path.
             apc_result = original(request)
