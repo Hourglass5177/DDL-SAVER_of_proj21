@@ -70,7 +70,6 @@ matrix:
   gpu_utils: [0.35, 0.40, 0.45, 0.50]
   output_lens: [16, 64]
   modes:
-    - saver
     - saver-v2
     - lmcache-cpu
     - apc

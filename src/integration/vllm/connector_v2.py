@@ -245,6 +245,15 @@ class SAVERConnectorV2(SAVERConnector):
         if not layer_names:
             return 0
 
+        # Build sorted→index mapping to match the save-side layer order.
+        # _save_direct_packed_layer stores layers in sorted() alphabetical
+        # order: [0, 1, 10, 11, ..., 19, 2, 20, ..., 9].  Dict-iteration
+        # order (insertion order from vLLM) is numeric: [0, 1, 2, ..., 35].
+        # These diverge when layer names have multi-digit numbers, causing
+        # every layer >= 2 to receive wrong KV data.  See BUG 1.
+        sorted_layers = sorted(layer_names)
+        layer_to_packed_idx = {name: idx for idx, name in enumerate(sorted_layers)}
+
         block_to_sk = dict(zip(request.block_ids, request.storage_keys))
         pending: list[tuple[torch.Tensor, int, torch.Tensor]] = []
         total = 0
@@ -262,7 +271,10 @@ class SAVERConnectorV2(SAVERConnector):
             nh_hs = packed.shape[3]
             # Infer head_dim: packed is [2, NL, BT, NH*HS]
             # vLLM KV: [NB, 2, BS, NH, HS]
-            for li, layer_name in enumerate(layer_names):
+            for layer_name in layer_names:
+                li = layer_to_packed_idx.get(layer_name)
+                if li is None:
+                    continue
                 kv_cache = self._kv_caches.get(layer_name)
                 if kv_cache is None or block_id >= kv_cache.shape[0]:
                     continue
