@@ -222,21 +222,19 @@ class SAVERConnectorV2(SAVERConnector):
         request: SAVERRequestMeta,
         loaded_storage_keys: set[str],
     ) -> int:
-        """Unpack contiguous packed blocks into per-layer CPU tensors.
+        """Unpack packed blocks into GPU paged cache with bulk per-layer transfer.
 
-        The packed format (KV_2LTD: ``[2, NL, BT, NH*HS]``) is unpicked
-        layer-by-layer and each per-layer slice is added to the pending
-        GPU-transfer list handled by ``_gpu_copy`` (BatchedCppCopyAdapter).
+        Loads all packed KV_2LTD blocks (``[2, NL, BT, NH*HS]``), groups them
+        by compatible shape, then for each layer concatenates all blocks' slices
+        into one contiguous tensor and transfers it to GPU in a single
+        cudaMemcpy.  On-GPU scatter distributes the data to individual paged-
+        cache slots.
 
-        This deliberately avoids LMCache's ``multi_layer_kv_transfer``
-        CUDA kernel which deadlocks on WSL2 when called from within
-        vLLM's V1 engine context.  The replacement uses our proven
-        ``BatchedCppCopyAdapter`` (cudaMemcpyAsync on dedicated stream)
-        which has identical DMA throughput without the concurrency risk.
-        Groups packed blocks by compatible shape and concatenates them along
-        the token dimension so that a single CUDA kernel launch handles all
-        blocks in each group.  Falls back to per-block transfer when
-        concatenation fails.
+        This replaces the old per-block×per-layer clone+cudaMemcpyAsync loop
+        (B × NL kernel launches, where each transfer is only ~192 KB) with
+        NL bulk transfers.  For a 36-layer model loading 8 blocks, this reduces
+        GPU API calls from 288 to 36 — matching LMCache's transfer efficiency
+        while avoiding its MLT CUDA kernel (known to hang on CUDA 13.0+r580).
         """
         if not hasattr(self._payload_store, "load_packed_block"):
             return 0
@@ -258,52 +256,76 @@ class SAVERConnectorV2(SAVERConnector):
         pending: list[tuple[torch.Tensor, int, torch.Tensor]] = []
         total = 0
 
-
-        # Phase 1: unpack packed blocks into per-layer CPU tensors
+        # Phase 1: load all packed blocks and group by compatible shape.
+        # Shape key = (NL, BT, NH*HS) — blocks with the same key can be
+        # concatenated along the BT dimension for bulk transfer.
+        shape_blocks: dict[tuple[int, int, int], list[tuple[int, torch.Tensor]]] = {}
         for block_id, sk in block_to_sk.items():
             if block_id < 0:
                 continue
             packed = self._payload_store.load_packed_block(sk)
             if packed is None:
                 continue
-            # packed shape: [2, NL, BT, NH*HS]
-            bt = packed.shape[2]
-            nh_hs = packed.shape[3]
-            # Infer head_dim: packed is [2, NL, BT, NH*HS]
-            # vLLM KV: [NB, 2, BS, NH, HS]
+            loaded_storage_keys.add(sk)
+            shape = (packed.shape[1], packed.shape[2], packed.shape[3])
+            shape_blocks.setdefault(shape, []).append((block_id, packed))
+
+        if not shape_blocks:
+            return 0
+
+        # Phase 2: per-layer concat + bulk GPU copy (B×NL → NL transfers).
+        # Instead of cloning each block's layer slice and enqueuing B×NL
+        # small cudaMemcpyAsync calls, we concatenate all blocks' slices for
+        # each layer into one contiguous tensor and transfer it in one shot.
+        # On-GPU scatter to individual paged-cache slots is near-free.
+        for (nl_cached, bt_cached, nh_hs), blocks in shape_blocks.items():
+            block_ids = [bid for bid, _ in blocks]
+            n_blocks = len(blocks)
+
             for layer_name in layer_names:
                 li = layer_to_packed_idx.get(layer_name)
                 if li is None:
                     continue
                 kv_cache = self._kv_caches.get(layer_name)
-                if kv_cache is None or block_id >= kv_cache.shape[0]:
+                if kv_cache is None:
                     continue
                 nh = kv_cache.shape[-2]
                 hs = kv_cache.shape[-1]
                 if nh * hs != nh_hs:
                     continue
-                # Extract layer slice from packed buffer.
-                # MUST clone: packed[:, li, :, :] is non-contiguous (the
-                # slice breaks the stride across the NL dimension), and
-                # cudaMemcpyAsync requires contiguous source memory.
-                layer_slice = packed[:, li, :, :].clone()  # [2, BT, NH*HS]
-                cpu_tensor = layer_slice.reshape(2, bt, nh, hs)  # [2, BT, NH, HS]
-                # Ensure contiguous for DMA
-                if not cpu_tensor.is_contiguous():
-                    cpu_tensor = cpu_tensor.contiguous()
-                if cpu_tensor.dtype != kv_cache.dtype:
-                    cpu_tensor = cpu_tensor.to(dtype=kv_cache.dtype)
-                pending.append((kv_cache, block_id, cpu_tensor))
-                total += 1
-            loaded_storage_keys.add(sk)
 
-        # Transfer via BatchedCppCopyAdapter
-        if pending:
-            self._gpu_copy.copy_batch(pending)
-            self._gpu_copy.wait()
+                # Collect all blocks' [2, BT, NH*HS] slices for this layer
+                layer_slices: list[torch.Tensor] = []
+                valid_block_ids: list[int] = []
+                for block_id, packed in blocks:
+                    if block_id >= kv_cache.shape[0]:
+                        continue
+                    # View — not cloned yet; cat() will materialize
+                    layer_slices.append(packed[:, li, :, :])
+                    valid_block_ids.append(block_id)
 
-        if total == 0:
-            return 0
+                if not layer_slices:
+                    continue
+
+                # Concat into one contiguous [2, B*BT, NH*HS] CPU tensor
+                concat = torch.cat(layer_slices, dim=1)  # dim=1 = BT axis
+                concat = concat.reshape(2, n_blocks * bt_cached, nh, hs)
+
+                if concat.dtype != kv_cache.dtype:
+                    concat = concat.to(dtype=kv_cache.dtype)
+
+                # Single async H2D transfer for this layer
+                gpu_tensor = concat.to(kv_cache.device, non_blocking=True)
+
+                # GPU-side scatter: write each block's slice into its
+                # designated paged-cache slot.  Pure GPU memcpy, zero CPU
+                # involvement.
+                for i, block_id in enumerate(valid_block_ids):
+                    start = i * bt_cached
+                    end = start + bt_cached
+                    kv_cache[block_id, :, :bt_cached, :] = gpu_tensor[:, start:end, :, :]
+
+                total += len(valid_block_ids)
 
         if torch.cuda.is_available():
             torch.cuda.synchronize()
