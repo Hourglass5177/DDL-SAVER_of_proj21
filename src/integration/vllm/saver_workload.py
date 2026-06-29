@@ -931,7 +931,7 @@ def _compute_filler_counts(gpu_util, context_len, cpu_capacity_gb, model_id,
         multi_round (5 rounds):  gpu_mult=1.2  cpu_mult=1.0  ssd_mult=1.0
         tier_stress (1 pass):    gpu_mult=2.0  cpu_mult=1.5  ssd_mult=1.0
 
-    HotMigrate insight: fillers must consume the tier's entire capacity
+    Fillers must consume the tier's entire capacity
     or vLLM never evicts, SAVER never saves, and the strategy engine
     has nothing to learn from.
     """
