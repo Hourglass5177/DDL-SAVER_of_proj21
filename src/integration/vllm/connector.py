@@ -230,6 +230,21 @@ class SAVERConnector(KVConnectorBase_V1):
                 available_blocks = self._lookup_prefix_via_catalog(lookup_keys)
 
         if available_blocks == 0:
+            # Check ghost hits even on catalog miss — evicted blocks that
+            # are re-accessed generate counterfactual regret for FTRL.
+            for sk in (lookup_keys or []):
+                is_ghost, layer = self._eviction.ghosts.check_ghost(sk)
+                if is_ghost:
+                    with self._eviction_lock:
+                        self._eviction._eviction_counter += 1
+                    try:
+                        from src.saver.telemetry.metrics_collector import SAVERMetrics
+                        gc = self._eviction.ghosts.get_ghost_counts()
+                        for dim, count in gc.items():
+                            if count > 0:
+                                SAVERMetrics.record_ghost_hit(dim)
+                    except Exception:
+                        pass
             self._last_hit_cache[cache_key] = (0, False)
             return (0, False)
 
@@ -272,13 +287,25 @@ class SAVERConnector(KVConnectorBase_V1):
         available_blocks = 0
         for key in keys:
             sk = key.storage_key()
-            if not self._payload_store.has_complete_block(sk):
-                break
-            # Ghost-hit check: was this block previously evicted (saved)?
-            is_ghost, _ = self._eviction.ghosts.check_ghost(sk)
+            # Ghost-hit check: was this block previously evicted?
+            # Must fire BEFORE the has_complete_block check because
+            # force-evicted blocks are dropped from the payload store
+            # and would be skipped entirely — missing the ghost signal.
+            is_ghost, layer = self._eviction.ghosts.check_ghost(sk)
             if is_ghost:
                 with self._eviction_lock:
                     self._eviction._eviction_counter += 1
+                # Record ghost hit per dimension for observability
+                try:
+                    from src.saver.telemetry.metrics_collector import SAVERMetrics
+                    gc = self._eviction.ghosts.get_ghost_counts()
+                    for dim, count in gc.items():
+                        if count > 0:
+                            SAVERMetrics.record_ghost_hit(dim)
+                except Exception:
+                    pass
+            if not self._payload_store.has_complete_block(sk):
+                break
             available_blocks += 1
         return available_blocks
 

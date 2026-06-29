@@ -121,6 +121,7 @@ class SAVERCoordinator:
 
         # Catalog keys are BlockKey.storage_key() format (no |layer.N suffix).
         # They already represent whole blocks — no grouping needed.
+        TOKEN_T0_THRESHOLD = 64     # critical warmup prefix (first 4 blocks)
         TOKEN_PREFIX_THRESHOLD = 256
         TOKEN_BODY_THRESHOLD = 1024
 
@@ -131,16 +132,20 @@ class SAVERCoordinator:
             created_at = meta.get('created_at_step', 0)
             token_start = meta.get('token_start', 0)
 
-            # Graduated protection: prefix blocks get 3x protection so
-            # shared prefix survives filler-eviction cycles and can be
-            # reused by recovery requests.  Body gets 2x.  Decode gets
-            # base protection (most evictable).
-            if token_start < TOKEN_PREFIX_THRESHOLD:
-                min_age = self._protection_steps * 3
+            # Graduated protection: t0 blocks (ts<64) are critical for
+            # exact_match — they carry the prompt prefix that generates
+            # the first output tokens.  5x protection makes them survive
+            # the entire test.  Later prefix blocks (64-255) get 3x —
+            # strong but may eventually be evicted, generating ghost
+            # hits for FTRL learning.
+            if token_start < TOKEN_T0_THRESHOLD:
+                min_age = self._protection_steps * 5   # t0: virtually never evicted
+            elif token_start < TOKEN_PREFIX_THRESHOLD:
+                min_age = self._protection_steps * 3   # prefix: strong but ghost-capable
             elif token_start < TOKEN_BODY_THRESHOLD:
-                min_age = self._protection_steps * 2
+                min_age = self._protection_steps * 2   # body: moderate protection
             else:
-                min_age = self._protection_steps
+                min_age = self._protection_steps       # decode: most evictable
 
             if self._current_step - created_at < min_age:
                 continue

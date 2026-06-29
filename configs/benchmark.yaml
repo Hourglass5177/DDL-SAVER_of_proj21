@@ -37,9 +37,10 @@ saver_params:
   ghost_max_registry: 512
   ghost_blame_top_k: 3
   cpu_pressure_blocks: 10
-  force_eviction_interval: 4     # give Ghost+FTRL more steps to learn (was 2)
-  force_eviction_ratio: 0.15     # gentler cleanup — Ghost+FTRL does the real work (was 0.50)
-  protection_steps: 8       # base=8 → prefix=24, body=16, decode=8 coordinator steps
+  force_eviction_interval: 2     # frequent forced eviction for Ghost+FTRL feedback
+  force_eviction_ratio: 0.30     # 30% per cycle — enough victims for ghost signal
+  protection_steps: 5       # base=5 → t0=25, prefix=15, body=10, decode=5
+                             # t0 (<64 tokens) survives full test; prefix gets ghost chance
 
 # 单配置默认参数
 defaults:

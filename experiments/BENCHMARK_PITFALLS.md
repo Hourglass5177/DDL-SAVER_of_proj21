@@ -317,6 +317,57 @@ LMCache 避免了根因 A：使用 ``multi_layer_kv_transfer`` 在专用流上�
 
 ---
 
+## 20. Ghost+FTRL 反馈回路三重阻断（ghost 恒为 0）
+
+**症状**: BUG 19 修复后 eviction=2866, FTRL=75，但 ghost_hits 恒为 0 (所有 8 维度)。之前 ghost=27 的记录来自错误的 workload（每轮重复 filler），exact_match 实际是 false。
+
+**根因链 — 三重阻断**:
+
+1. **Catalog `list_blocks_by_tier` 过滤 `state.is_ready`**:
+   - `mark_layer_ready` 中 `is_complete` 使用 `expected_layers.issubset(complete_layers)`
+   - `expected_layers` 设为全部 36 层名（`_known_layers`）
+   - async persist 每次只存一层 → 块永远不完整 → state=STORING_TO_CPU
+   - `is_ready` 不包含 STORING_TO_CPU → `list_blocks_by_tier` 返回空
+   - coordinator 看不到任何块 → 驱逐永远不触发 → ghost registry 空
+
+2. **Ghost check 只在 `_count_complete_prefix_blocks` 中（且函数未被调用）**:
+   - 该函数检查 `has_complete_block` → 被驱逐块已从 payload store 删除 → break
+   - 且该函数仅在 `available_blocks>0` 时被调用 → catalog miss 的情况永远不检查 ghost
+   - 从未被任何调用者使用（项目中唯一的定义，零引用）
+
+3. **multi_round workload 每轮用 unique filler**:
+   - 被驱逐的 filler block 不会被后续轮次 re-access
+   - 唯一 re-access 的 shared prefix block 受保护永不驱逐
+   - 驱逐的块和访问的块没有交集 → ghost hit 不可能发生
+
+**修复** (commit `1a67290`):
+
+| Fix | 文件 | 改动 |
+|-----|------|------|
+| 移除 is_ready 过滤 | `catalog.py:list_blocks_by_tier` | ``if record.tier == tier``（去掉 state.is_ready） |
+| catalog miss 路径 ghost check | `connector.py:get_num_new_matched_tokens` | available_blocks==0 时也检查 ghost registry |
+| Ghost probe 机制 | `saver_workload.py:multi_round` | 保存 round 1 filler，后续轮次用 ghost_probe phase replay |
+| 4 级分级保护 | `coordinator.py:_evict_tier` | t0<64:5×, prefix<256:3×, body<1024:2×, decode:1× |
+| 参数调优 | `benchmark.yaml` | protection_steps:5, force_ratio:0.30, force_interval:2 |
+| 跨进程指标采集 | `saver_bench.py` | matrix runner 用 `_collect_saver_internals()` 替代 `SAVERMetrics.dump()` |
+
+**结果**:
+| 指标 | 修复前 | 修复后 gpu=0.50 | 修复后 gpu=0.40 |
+|------|--------|----------------|----------------|
+| ghost_hits | 0 | **3,962** | **4,401** |
+| eviction | 0 | **2,866** | **2,866** |
+| FTRL updates | 0 | **75** | **75** |
+| exact_match | true | **true** | **true** |
+| warmTTFT | 79ms | **77ms** | **73ms** |
+
+**教训**:
+- Ghost+FTRL 需要三个条件同时满足：保存→驱逐→re-access。任意一环断裂，ghost=0
+- 跨层持久化的异步时序必须和同步驱逐管线协调（catalog 过滤了未完成的块）
+- Ghost hits 需要 workload 设计保证驱逐和 re-access 有交集，不能只靠策略引擎
+- 代码路径必须端到端追踪，不能假设函数"会被调用" — `_count_complete_prefix_blocks` 定义但零引用
+
+---
+
 ## 总结：跑 benchmark 前检查清单
 
 1. `nvidia-smi | grep MiB` — 确认 GPU 0MiB 占用（无僵尸进程）

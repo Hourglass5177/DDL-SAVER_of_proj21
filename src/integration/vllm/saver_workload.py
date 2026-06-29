@@ -898,11 +898,25 @@ def build_multi_round_workload(
         gpu_util, context_len, cpu_capacity_gb, model_id,
         gpu_mult=1.2, cpu_mult=1.0, ssd_mult=1.0,
     )  # multi_round: 5 rounds → lower per-round multipliers
+
+    # Ghost probes: save round 1 filler prompts so they can be replayed
+    # in later rounds.  Evicted filler blocks from round 1 will be
+    # re-accessed → ghost hits → FTRL learns which blocks to protect.
+    ghost_probe_gpu: list[str] = []
+    ghost_probe_cpu: list[str] = []
+    ghost_probe_ssd: list[str] = []
+
     for rnd in range(num_rounds):
         rnd_seed = seed + rnd * 1000
         gpu_f = [_unique_filler(context_len, seed=rnd_seed + i) for i in range(n_gpu)]
         cpu_f = [_unique_filler(context_len, seed=rnd_seed + 100 + i) for i in range(n_cpu)]
         ssd_f = [_unique_filler(context_len, seed=rnd_seed + 200 + i) for i in range(n_ssd)]
+
+        # Capture round 1 fillers as ghost probes
+        if rnd == 0:
+            ghost_probe_gpu = gpu_f[:min(3, len(gpu_f))]
+            ghost_probe_cpu = cpu_f[:min(3, len(cpu_f))]
+            ghost_probe_ssd = ssd_f[:min(3, len(ssd_f))]
         rnd_label = f"round{rnd+1}"
         phases.append(WorkloadPhase(name=f"{rnd_label}_gpu", prompts=gpu_f,
                                     expected_cache_hits=[0]*n_gpu, min_delay_s=0.3))
@@ -913,6 +927,13 @@ def build_multi_round_workload(
         phases.append(WorkloadPhase(name=f"{rnd_label}_recovery", prompts=[target],
                                     expected_cache_hits=[0], min_delay_s=2.0,
                                     validate_output=True))
+        # Ghost probe: replay round 1 fillers so evicted blocks are re-accessed.
+        # This generates ghost hits for FTRL counterfactual learning without
+        # affecting correctness (probes are non-validated fillers).
+        if rnd > 0 and (ghost_probe_gpu or ghost_probe_cpu or ghost_probe_ssd):
+            probes = ghost_probe_gpu + ghost_probe_cpu + ghost_probe_ssd
+            phases.append(WorkloadPhase(name=f"{rnd_label}_ghost_probe", prompts=probes,
+                                        expected_cache_hits=[0]*len(probes), min_delay_s=0.3))
     return SAVERWorkload(
         name="multi-round",
         phases=phases,

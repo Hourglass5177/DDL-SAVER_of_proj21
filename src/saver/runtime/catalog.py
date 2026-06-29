@@ -225,12 +225,17 @@ class SAVERCatalog:
         """Return all blocks currently in the given tier.
 
         Used by the coordinator to find eviction candidates.
+
+        Only requires the block to be assigned to the tier (not fully
+        complete).  This allows the coordinator to evict partially-saved
+        blocks, which is essential for the Ghost+FTRL feedback loop to
+        operate before all 36 layers are persisted.
         """
         with cls._lock:
             return [
                 (key, record)
                 for key, record in cls._records.items()
-                if record.tier == tier and record.state.is_ready
+                if record.tier == tier
             ]
 
     @classmethod
