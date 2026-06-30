@@ -1,0 +1,26 @@
+{
+  "saver-v2": {
+    "cache_hit_rate": 0.0539401601348504,
+    "cache_hit_rate_warm": 0.920863309352518,
+    "cold_ttft_ms": 195.1818181818182,
+    "warm_ttft_ms": 80.3,
+    "throughput_tok_s": 917.109072578822,
+    "exact_match": true
+  },
+  "lmcache-cpu": {
+    "cache_hit_rate": 0.0539401601348504,
+    "cache_hit_rate_warm": 0.920863309352518,
+    "cold_ttft_ms": 106.72727272727272,
+    "warm_ttft_ms": 52.400000000000006,
+    "throughput_tok_s": 992.9989375739774,
+    "exact_match": true
+  },
+  "native": {
+    "cache_hit_rate": 0.0539401601348504,
+    "cache_hit_rate_warm": 0.920863309352518,
+    "cold_ttft_ms": 76.45454545454545,
+    "warm_ttft_ms": 48.5,
+    "throughput_tok_s": 1114.7944196369635,
+    "exact_match": true
+  }
+}

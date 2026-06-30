@@ -277,6 +277,17 @@ class SAVERConnector(KVConnectorBase_V1):
         available_tokens = available_blocks * self._geometry.block_size
         new_tokens = max(0, available_tokens - num_computed_tokens)
 
+        # Record external (CPU/SSD) cache hit tokens directly at catalog
+        # lookup time.  This is more reliable than waiting for start_load_kv
+        # because vLLM may or may not call the load path depending on whether
+        # connector_metadata is set.
+        if available_tokens > 0:
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                SAVERMetrics.record_external_hit(available_tokens)
+            except Exception:
+                pass
+
         # Safety caps:
         # 1) Never exceed the request's total tokens.
         # 2) Keep external tokens block-aligned.

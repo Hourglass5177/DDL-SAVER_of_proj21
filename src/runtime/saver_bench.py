@@ -382,6 +382,9 @@ def _build_server_cmd(
     cmd.extend(["--max-num-seqs", str(max_num_seqs)])
 
     if connector_mode in ("saver", "saver-v2"):
+        # Enable prefix caching for cached_tokens tracking in API responses.
+        # Scheduler patch ensures SAVER connector is evaluated correctly.
+        cmd.extend(["--enable-prefix-caching"])
         # SSD enabled by default — this is the full 3-tier system
         cpu_bytes = int(lmcache_cpu_gb * 1024 ** 3)
         connector_name = "SAVERConnectorV2" if connector_mode == "saver-v2" else "SAVERConnector"
@@ -424,6 +427,8 @@ def _build_server_cmd(
             "kv_connector_extra_config": extra_cfg,
         }
     elif connector_mode == "lmcache-cpu":
+        # Enable prefix caching for cached_tokens tracking in API responses
+        cmd.extend(["--enable-prefix-caching"])
         kv_config = {
             "kv_connector": "LMCacheConnectorV1Dynamic",
             "kv_connector_module_path": "lmcache.integration.vllm.lmcache_connector_v1",
@@ -437,11 +442,14 @@ def _build_server_cmd(
         }
     elif connector_mode == "apc":
         # vLLM APC only — no external connector
-        if enable_prefix_caching:
-            cmd.extend(["--enable-prefix-caching"])
+        cmd.extend(["--enable-prefix-caching"])
         return cmd
     elif connector_mode == "native":
-        # Pure vLLM — no external KV, no APC — true zero baseline
+        # Pure vLLM — no external KV cache baseline.
+        # Include APC so cached_tokens is tracked in API responses
+        # (needed for cache_hit_rate metric).  GPU-internal cache is the
+        # fair baseline — we measure external KV cache advantage on top.
+        cmd.extend(["--enable-prefix-caching"])
         return cmd
     else:
         raise ValueError(f"Unknown connector_mode: {connector_mode}")
@@ -695,6 +703,7 @@ def _collect_saver_internals() -> dict:
             "load_hit_count": d.get("load_hit_count", 0),
             "load_miss_count": d.get("load_miss_count", 0),
             "load_hit_rate": d.get("load_hit_rate", 0.0),
+            "external_hit_tokens": d.get("external_hit_tokens", 0),
             "load_avg_latency_us": d.get("load_avg_latency_us", 0.0),
             "ghost_hits": d.get("ghost_hits", {}),
             "ghost_total": sum(d.get("ghost_hits", {}).values()),
@@ -762,15 +771,17 @@ def _merge_all_metrics(
     report.saver_admission_accepts = saver_int.get("admission_accepts", 0)
     report.saver_admission_rejects = saver_int.get("admission_rejects", 0)
     report.saver_load_avg_latency_us = saver_int.get("load_avg_latency_us", 0)
+    report.saver_external_hit_tokens = saver_int.get("external_hit_tokens", 0)
 
-    # Override cache hit rate from SAVER internals (vLLM API cached_tokens
-    # only reports APC-internal hits, not SAVER connector hits).
-    load_hits = saver_int.get("load_hit_count", 0)
-    load_misses = saver_int.get("load_miss_count", 0)
-    load_total = load_hits + load_misses
-    if load_total > 0:
-        report.cache_hit_rate = load_hits / load_total
-        report.cache_hit_rate_warm = load_hits / load_total
+    # External (CPU/SSD) cache hit tokens — SAVER's own metric that doesn't
+    # depend on vLLM's cached_tokens API field (which only tracks APC-internal
+    # GPU hits).  When SAVER loads KV blocks from CPU/SSD back into GPU, it
+    # records the number of tokens served.  This directly measures the value
+    # of the three-tier storage system.
+    ext_hit = saver_int.get("external_hit_tokens", 0)
+    if ext_hit > 0:
+        report.cache_hit_rate = ext_hit / max(1, report.total_prompt_tokens)
+        report.cache_hit_rate_warm = ext_hit / max(1, report.total_prompt_tokens)
 
     report.pt_files_added = payload.get("pt_files", 0) - pre_payload_files
     report.payload_mb_added = payload.get("payload_mb", 0) - pre_payload_mb

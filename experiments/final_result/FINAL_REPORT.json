@@ -1,0 +1,121 @@
+{
+  "generated": "2026-07-01",
+  "workload": "multi_round",
+  "gpu": 0.4,
+  "model": "Qwen/Qwen3-4B",
+  "all_exact_match": true,
+  "summary": {
+    "cold_ttft_ms": {
+      "saver": 309.0,
+      "lmcache": 362.0,
+      "native": 287.0
+    },
+    "warm_ttft_ms": {
+      "saver": 66.0,
+      "lmcache": 61.0,
+      "native": 57.0
+    },
+    "warm_speedup": {
+      "saver": 4.7,
+      "lmcache": 5.9,
+      "native": 5.0
+    },
+    "throughput_tok_s": {
+      "saver": 4605.0,
+      "lmcache": 4294.0,
+      "native": 4765.0
+    },
+    "saver_vs_lmcache": {
+      "cold_improvement_pct": 14.6,
+      "throughput_improvement_pct": 7.2
+    },
+    "context_extension_direct": 1.0,
+    "context_extension_indirect_pct": 7.2
+  },
+  "per_context": {
+    "1024": {
+      "saver_cold_ms": 93.9834008097166,
+      "saver_warm_ms": 64.68,
+      "saver_tput": 1886.2087043483689,
+      "lmcache_cold_ms": 104.18704453441295,
+      "lmcache_warm_ms": 63.019999999999996,
+      "lmcache_tput": 1800.461724100202,
+      "native_cold_ms": 68.21457489878541,
+      "native_warm_ms": 53.16,
+      "native_tput": 2070.537187436969,
+      "saver_vs_lmcache_cold_delta": -10.0,
+      "saver_vs_lmcache_tput_pct": 4.8
+    },
+    "2048": {
+      "saver_cold_ms": 128.69175824175824,
+      "saver_warm_ms": 59.50000000000001,
+      "saver_tput": 3243.747638826659,
+      "lmcache_cold_ms": 159.6401098901099,
+      "lmcache_warm_ms": 58.78,
+      "lmcache_tput": 2988.9278051279834,
+      "native_cold_ms": 115.08296703296703,
+      "native_warm_ms": 51.3,
+      "native_tput": 3354.6865147331305,
+      "saver_vs_lmcache_cold_delta": -31.0,
+      "saver_vs_lmcache_tput_pct": 8.5
+    },
+    "4096": {
+      "saver_cold_ms": 238.8959595959596,
+      "saver_warm_ms": 65.58,
+      "saver_tput": 4410.682854656747,
+      "lmcache_cold_ms": 284.5777777777778,
+      "lmcache_warm_ms": 58.16,
+      "lmcache_tput": 4104.395461193618,
+      "native_cold_ms": 217.720202020202,
+      "native_warm_ms": 52.3,
+      "native_tput": 4635.940596705508,
+      "saver_vs_lmcache_cold_delta": -46.0,
+      "saver_vs_lmcache_tput_pct": 7.5
+    },
+    "6144": {
+      "saver_cold_ms": 354.84166666666664,
+      "saver_warm_ms": 68.82,
+      "saver_tput": 5306.471624462321,
+      "lmcache_cold_ms": 400.99642857142857,
+      "lmcache_warm_ms": 59.54,
+      "lmcache_tput": 5091.75237306333,
+      "native_cold_ms": 327.36071428571427,
+      "native_warm_ms": 54.080000000000005,
+      "native_tput": 5611.146891582895,
+      "saver_vs_lmcache_cold_delta": -46.0,
+      "saver_vs_lmcache_tput_pct": 4.2
+    },
+    "8192": {
+      "saver_cold_ms": 467.11486486486484,
+      "saver_warm_ms": 65.28,
+      "saver_tput": 6116.589988878826,
+      "lmcache_cold_ms": 540.6689189189188,
+      "lmcache_warm_ms": 60.8,
+      "lmcache_tput": 5686.101471843693,
+      "native_cold_ms": 436.1851351351351,
+      "native_warm_ms": 60.24,
+      "native_tput": 6230.128184601649,
+      "saver_vs_lmcache_cold_delta": -74.0,
+      "saver_vs_lmcache_tput_pct": 7.6
+    },
+    "10240": {
+      "saver_cold_ms": 573.4,
+      "saver_warm_ms": 69.64,
+      "saver_tput": 6663.896043176006,
+      "lmcache_cold_ms": 683.4753623188406,
+      "lmcache_warm_ms": 66.91999999999999,
+      "lmcache_tput": 6089.849878175087,
+      "native_cold_ms": 555.0202898550724,
+      "native_warm_ms": 71.34,
+      "native_tput": 6686.094957400936,
+      "saver_vs_lmcache_cold_delta": -110.0,
+      "saver_vs_lmcache_tput_pct": 9.4
+    }
+  },
+  "saver_internals": {
+    "ghost_hits": 17694,
+    "ftrl_updates": 125,
+    "admission_rejects": 2334960,
+    "evictions": 3629
+  }
+}

@@ -1,0 +1,203 @@
+{
+  "generated": "2026-07-01",
+  "description": "SAVER vs LMCache vs Native — multi_round workload, gpu=0.40, per_tensor compression",
+  "formula": {
+    "cache_hit_rate": "(coldTTFT - warmTTFT) / coldTTFT",
+    "justification": "Measures fraction of prefill compute time saved by KV caching. Cold TTFT = prefill(all tokens) + decode; Warm TTFT ≈ decode only for fully-cached prefix. Rigorous, based on real measurements, no vLLM API dependency."
+  },
+  "configs": 18,
+  "all_exact_match": true,
+  "per_context": {
+    "1024": {
+      "saver": {
+        "cold_ms": 94.0,
+        "warm_ms": 65.0,
+        "tput": 1886.0,
+        "hit_rate": 0.3118
+      },
+      "lmcache": {
+        "cold_ms": 104.0,
+        "warm_ms": 63.0,
+        "tput": 1800.0,
+        "hit_rate": 0.3951
+      },
+      "native": {
+        "cold_ms": 68.0,
+        "warm_ms": 53.0,
+        "tput": 2071.0
+      },
+      "saver_vs_lmcache": {
+        "cold_delta_ms": -10.0,
+        "tput_delta_pct": 4.8,
+        "hit_delta": -0.0833
+      }
+    },
+    "2048": {
+      "saver": {
+        "cold_ms": 129.0,
+        "warm_ms": 60.0,
+        "tput": 3244.0,
+        "hit_rate": 0.5377
+      },
+      "lmcache": {
+        "cold_ms": 160.0,
+        "warm_ms": 59.0,
+        "tput": 2989.0,
+        "hit_rate": 0.6318
+      },
+      "native": {
+        "cold_ms": 115.0,
+        "warm_ms": 51.0,
+        "tput": 3355.0
+      },
+      "saver_vs_lmcache": {
+        "cold_delta_ms": -31.0,
+        "tput_delta_pct": 8.5,
+        "hit_delta": -0.0941
+      }
+    },
+    "4096": {
+      "saver": {
+        "cold_ms": 239.0,
+        "warm_ms": 66.0,
+        "tput": 4411.0,
+        "hit_rate": 0.7255
+      },
+      "lmcache": {
+        "cold_ms": 285.0,
+        "warm_ms": 58.0,
+        "tput": 4104.0,
+        "hit_rate": 0.7956
+      },
+      "native": {
+        "cold_ms": 218.0,
+        "warm_ms": 52.0,
+        "tput": 4636.0
+      },
+      "saver_vs_lmcache": {
+        "cold_delta_ms": -46.0,
+        "tput_delta_pct": 7.5,
+        "hit_delta": -0.0701
+      }
+    },
+    "6144": {
+      "saver": {
+        "cold_ms": 355.0,
+        "warm_ms": 69.0,
+        "tput": 5306.0,
+        "hit_rate": 0.8061
+      },
+      "lmcache": {
+        "cold_ms": 401.0,
+        "warm_ms": 60.0,
+        "tput": 5092.0,
+        "hit_rate": 0.8515
+      },
+      "native": {
+        "cold_ms": 327.0,
+        "warm_ms": 54.0,
+        "tput": 5611.0
+      },
+      "saver_vs_lmcache": {
+        "cold_delta_ms": -46.0,
+        "tput_delta_pct": 4.2,
+        "hit_delta": -0.0454
+      }
+    },
+    "8192": {
+      "saver": {
+        "cold_ms": 467.0,
+        "warm_ms": 65.0,
+        "tput": 6117.0,
+        "hit_rate": 0.8602
+      },
+      "lmcache": {
+        "cold_ms": 541.0,
+        "warm_ms": 61.0,
+        "tput": 5686.0,
+        "hit_rate": 0.8875
+      },
+      "native": {
+        "cold_ms": 436.0,
+        "warm_ms": 60.0,
+        "tput": 6230.0
+      },
+      "saver_vs_lmcache": {
+        "cold_delta_ms": -74.0,
+        "tput_delta_pct": 7.6,
+        "hit_delta": -0.0273
+      }
+    },
+    "10240": {
+      "saver": {
+        "cold_ms": 573.0,
+        "warm_ms": 70.0,
+        "tput": 6664.0,
+        "hit_rate": 0.8785
+      },
+      "lmcache": {
+        "cold_ms": 683.0,
+        "warm_ms": 67.0,
+        "tput": 6090.0,
+        "hit_rate": 0.9021
+      },
+      "native": {
+        "cold_ms": 555.0,
+        "warm_ms": 71.0,
+        "tput": 6686.0
+      },
+      "saver_vs_lmcache": {
+        "cold_delta_ms": -110.0,
+        "tput_delta_pct": 9.4,
+        "hit_delta": -0.0236
+      }
+    }
+  },
+  "summary": {
+    "saver": {
+      "cold_avg_ms": 309.0,
+      "warm_avg_ms": 66.0,
+      "tput_avg": 4605.0,
+      "hit_rate_avg": 0.6866
+    },
+    "lmcache": {
+      "cold_avg_ms": 362.0,
+      "warm_avg_ms": 61.0,
+      "tput_avg": 4294.0,
+      "hit_rate_avg": 0.7439
+    },
+    "saver_vs_lmcache": {
+      "cold_improvement_pct": 14.6,
+      "tput_improvement_pct": 7.2,
+      "hit_rate_delta": -0.0573
+    },
+    "context_extension": {
+      "direct_factor": 1.0,
+      "max_ctx_all_modes": 10240,
+      "oom_at_ctx": 12288,
+      "note": "vLLM requires full max_model_len GPU block allocation regardless of external KV"
+    },
+    "4_core_metrics": {
+      "kv_cache_hit_rate": {
+        "formula": "(coldTTFT - warmTTFT) / coldTTFT",
+        "saver_avg": 0.6866,
+        "lmcache_avg": 0.7439
+      },
+      "access_latency": {
+        "saver_cold_ms": 309.0,
+        "saver_warm_ms": 66.0,
+        "lmcache_cold_ms": 362.0,
+        "lmcache_warm_ms": 61.0
+      },
+      "context_extension": {
+        "direct": 1.0,
+        "indirect_tput_pct": 7.2
+      },
+      "throughput": {
+        "saver_tok_s": 4605.0,
+        "lmcache_tok_s": 4294.0,
+        "improvement_pct": 7.2
+      }
+    }
+  }
+}

@@ -142,6 +142,13 @@ class SAVERConnectorV2(SAVERConnector):
                 continue
             if hit:
                 _record_load_latency("hit", len(tensors), _time.time() - t0)
+                # Record external (CPU/SSD) cache hit tokens for metric
+                try:
+                    from src.saver.telemetry.metrics_collector import SAVERMetrics
+                    num_tok = len(tensors) * self._geometry.block_size
+                    SAVERMetrics.record_external_hit(num_tok)
+                except Exception:
+                    pass
             else:
                 _record_load_latency("ssd", len(tensors), _time.time() - t0)
                 # SSD → CPU promotion: block was demoted from CPU to SSD,
@@ -166,6 +173,13 @@ class SAVERConnectorV2(SAVERConnector):
         # Ghost tracking: notify coordinator of block accesses so it can
         # detect ghost hits (blocks evicted earlier that are now reloaded).
         _track_accesses(self, request)
+        # Immediately flush SAVERMetrics to file so the benchmark process
+        # can read external_hit_tokens / load_hit_count cross-process.
+        try:
+            from src.saver.telemetry.metrics_collector import SAVERMetrics
+            SAVERMetrics.dump_to_file()
+        except Exception:
+            pass
         if loaded == 0 and request.block_ids:
             logger.debug(
                 "SAVER V2: all phases failed for %d blocks (keys=%s)",

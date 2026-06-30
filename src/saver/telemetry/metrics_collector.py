@@ -40,6 +40,7 @@ class SAVERMetrics:
     _load_errors: int = 0
     _load_hit_count: int = 0        # cache HIT on load
     _load_miss_count: int = 0       # cache MISS on load
+    _external_hit_tokens: int = 0   # prompt tokens served from CPU/SSD (not GPU)
     _load_total_latency_us: int = 0
     _demote_count: int = 0          # CPU → SSD migrations
     _demote_bytes: int = 0
@@ -111,6 +112,18 @@ class SAVERMetrics:
         cls._ensure_init()
         with cls._lock:
             cls._load_errors += 1
+
+    @classmethod
+    def record_external_hit(cls, num_tokens: int) -> None:
+        """Record prompt tokens served from CPU/SSD (external to GPU).
+
+        Called by the connector when KV blocks are loaded from CPU or SSD
+        back into GPU.  This is the direct metric for three-tier cache hits
+        — it doesn't depend on vLLM's cached_tokens reporting.
+        """
+        cls._ensure_init()
+        with cls._lock:
+            cls._external_hit_tokens += num_tokens
 
     @classmethod
     def record_demote(cls, source_tier: str, size_bytes: int) -> None:
@@ -200,6 +213,7 @@ class SAVERMetrics:
                 "load_errors": cls._load_errors,
                 "load_hit_count": cls._load_hit_count,
                 "load_miss_count": cls._load_miss_count,
+                "external_hit_tokens": cls._external_hit_tokens,
                 "load_hit_rate": (
                     cls._load_hit_count / max(1, cls._load_hit_count + cls._load_miss_count)
                 ),
@@ -277,6 +291,7 @@ class SAVERMetrics:
             cls._load_errors = 0
             cls._load_hit_count = 0
             cls._load_miss_count = 0
+            cls._external_hit_tokens = 0
             cls._load_total_latency_us = 0
             cls._demote_count = 0
             cls._demote_bytes = 0
