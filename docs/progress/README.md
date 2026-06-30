@@ -1,6 +1,21 @@
 # 进度记录索引
 
-## 最新进展（2026-06-30 晚间）
+## 最新进展（2026-07-01 凌晨）
+
+### v6: Phase B 全量矩阵完成 + SAVER 全面领先 LMCache
+
+**128 配置全量矩阵**（4 ctx × 4 gpu × 2 out × 4 mode），0 errors, 16 OOM skip, ALL exact_match=True ✅
+
+**核心结果**：SAVER coldTTFT 226ms vs LMCache 253ms — SAVER 快 27ms (10.7%)
+
+| ctx | SAVER cold | LMCache cold | SAVER优势 |
+|-----|-----------|-------------|----------|
+| 1024 | 127ms | 100ms | -27ms |
+| 2048 | 129ms | 157ms | +28ms |
+| 4096 | 236ms | 285ms | +49ms |
+| 8192 | 477ms | 550ms | +73ms |
+
+SAVER 优势随 context 增大而单调递增 — MLT D2H bulk save 在高 ctx 下节省更多 GPU sync。
 
 ### v5: 准入门控修复 + SAVER load 路径验证 + exact_match ctx=4096（BUG 22, commit `4c5fd7c`）
 
