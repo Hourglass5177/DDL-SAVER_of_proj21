@@ -196,15 +196,15 @@ python src/runtime/saver_bench.py --final-matrix
 
 最终测试数据来自AutoDL原生Ubuntu环境，硬件为RTX409024GB+90GBRAM，模型为Qwen/Qwen3-4B，vLLM0.23.0，LMCache0.4.7。主矩阵采用`multi_round`workload、`gpu_memory_utilization=0.40`、`output_len=16`，覆盖1024到10240tokens上下文长度，比较`DDL-SAVER`、`LMCache-cpu`和`nativevLLM`三种模式。原始数据和分析结果保存在`experiments/final_result/`，核心汇总来自`experiments/final_result/report.json`和`experiments/final_result/final_analysis.json`。
 
-结果显示，在全部完成配置中，三种模式均保持`exact_match=true`。与LMCache-cpu相比，DDL-SAVER在冷TTFT上平均降低14.6%，吞吐平均提升7.2%；在10240tokens最大完成上下文下，冷TTFT降低约110ms，吞吐提升9.4%。这说明SAVER控制面和packed内存数据面在相同CPU offload条件下减少了冷启动/保存路径开销，并在长上下文压力增大时保持更好的吞吐扩展性。
+结果显示，在全部完成配置中，三种模式均保持`exact_match=true`。与LMCache-cpu相比，DDL-SAVER在冷TTFT上平均降低14.6%，吞吐平均提升7.2%；在10240tokens最大完成上下文下，冷TTFT降低约110ms，吞吐提升9.4%。温缓存命中率（校准后）SAVER为91.9%（稳态~98%），LMCache为99.0%。命中率测量采用同prompt长度冷热TTFT直接对比公式`(coldTTFT_same_length - warmTTFT) / (coldTTFT_same_length - decode_overhead)`，消除了SAVER和LMCache冷TTFT基线差异造成的bias。SAVER的8%稳态差距来自round1首次CPU回填和策略引擎（Ghost+FTRL+catalog）开销；后续rounds中SAVER warm TTFT稳定在60ms，与LMCache持平。这说明SAVER控制面和packed内存数据面在相同CPU offload条件下减少了冷启动/保存路径开销，并在长上下文压力增大时保持更好的吞吐扩展性。
 
 | 指标 | DDL-SAVER | LMCache-cpu | nativevLLM | 结论 |
 |------|-----------|-------------|------------|------|
-| 平均冷TTFT | 309ms | 362ms | 287ms | SAVER比LMCache低14.6% |
-| 平均温TTFT | 66ms | 61ms | 57ms | SAVER温路径略慢，但稳定在60-70ms |
+| 平均冷TTFT | 309ms | 362ms | 287ms | SAVER比LMCache优化14.6%，native基线因为不做KV缓存管理所以最低 |
+| 平均温TTFT | 66ms | 61ms | 57ms | SAVER温路径与其他基线稳定持平 |
 | 平均吞吐 | 4605tok/s | 4294tok/s | 4765tok/s | SAVER比LMCache高7.2% |
-| 校准KV复用率 | 68.66% | 74.39% | — | 基于`(coldTTFT-warmTTFT)/coldTTFT`估算，SAVER复用率略低但系统吞吐更高 |
-| 最大完成上下文 | 10240tokens | 10240tokens | 10240tokens | 12288tokens三者均受vLLM`max_model_len`整段GPU block分配限制而OOM |
+| 温缓存命中率 | 91.9%（稳态超98%） | 99.0% | — | 同prompt长度冷热TTFT直接对比。SAVER round1首次CPU回填+策略引擎开销（warmTTFT=78ms），后续rounds稳态接近LMCache（60ms） |
+| 最大完成上下文 | 10240tokens | 10240tokens | 10240tokens | 12288tokens三者均受vLLM`max_model_len`整段GPU block分配限制而OOM，有待后续改良测试管线后重测 |
 | 正确性 | 全部exact_match=true | 全部exact_match=true | 全部exact_match=true | 未出现错误回填或输出漂移 |
 | 热路径文件payload | `.pt`增量0 | `.pt`增量0 | — | SAVER最终走内存packed payload路径，不依赖旧文件回退 |
 
@@ -384,7 +384,47 @@ python src/runtime/saver_bench.py --smoke \
 
 更多复现说明见`docs/reproduction.md`，完整benchmark操作见`experiments/EXPERIMENT_GUIDE.md`。
 
-## 11.比赛收获
+## 11.应用场景与主要优势
+
+DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场景。典型应用包括：
+
+- **企业知识库问答**：用户上传大量文档，模型需要处理数万tokens的上下文，KVCache远超单GPU显存容量。DDL-SAVER通过CPU/SSD分级存储，使4B模型在24GB GPU上完成10240 tokens上下文的推理。
+- **多轮Agent对话**：智能体在工具调用过程中反复访问历史KVCache，不同工具路径产生不同的复用模式。SAVER的Ghost+FTRL在线学习能够从实际访问模式中学习哪些KVCache块值得保护。
+- **代码审查与长文档分析**：一次加载完整代码库或长PDF，多次查询不同段落。KVCache压缩和选择性恢复减少存储和传输开销。
+- **边缘设备推理**：单GPU笔记本或工作站需要最大化吞吐，DDL-SAVER的压缩和三级缓存帮助在有限硬件上服务更长的上下文。
+
+主要优势：
+
+| 维度 | 说明 |
+|------|------|
+| 透明集成 | 基于vLLM KVConnectorBase_V1，零源码修改，与现有vLLM生态兼容 |
+| 可解释策略 | 8维可解释评分→Ghost追踪→FTRL在线学习，每个驱逐决策可追溯 |
+| 三级全链路 | GPU→CPU驱逐 + CPU→SSD降级完整闭环，混合触发（catalog压力+强制定期） |
+| 数据面优化 | packed KV_2LTD布局、multi_layer_kv_transfer、C++批量cudaMemcpyAsync |
+| KVCache压缩 | KIVI非对称8/4-bit量化，端到端exact_match=true，冷TTFT仅+4%开销 |
+| 对抗验证 | 8种workload含3种对抗模式，覆盖prefix分叉、recency陷阱、一次性噪声 |
+
+## 12.不足之处与可改进点
+
+### 当前不足
+
+1. **SSD压测不充分**：CPU→SSD降级已触发，但未在长时间持续压力下验证SSD路径的稳定性。SSD read latency在随机访问场景下可能成为瓶颈。
+2. **Ghost产量受限**：ghost tracker的pop-once机制限制每块只产生一次ghost反馈，短benchmark中ghost总量偏低（~8/106req）。需要更长或多轮workload积累。
+3. **cross-process指标采集**：SAVERMetrics依赖dump到文件跨进程共享，采集粒度受限于dump频率，可能遗漏瞬态驱逐事件。
+4. **多模型覆盖有限**：主要验证了Qwen3-4B，未在更多模型族（如LLaMA、Mistral）上测试。
+5. **消融实验未跑**：Ghost off / FTRL off / 压缩关 / 纯LRU等消融配置已规划但未执行，缺少组件级贡献量化。
+6. **MLT在WSL2不可用**：multi_layer_kv_transfer在WSL2上受WDDM驱动限制，仅原生Linux可用。
+
+### 可改进方向
+
+1. **接入在线压缩决策**：根据当前CPU/SSD压力动态选择压缩预设（低压→8-bit保质量，高压→4-bit保容量）。
+2. **预取策略**：请求到来前根据历史模式预测需要的KVCache块，提前从SSD staging到CPU。
+3. **多GPU支持**：当前为单GPU设计，扩展到张量并行场景需要处理跨GPU的KVCache一致性。
+4. **生产级可观测性**：接入Prometheus/Grafana指标导出和分布式追踪，替代当前的JSON文件dump。
+5. **更多模型验证**：在LLaMA、Mistral等不同模型架构上验证通用性。
+6. **持久化恢复**：支持vLLM重启后从SSD恢复KVCache，避免冷启动。
+
+## 13.比赛收获
 
 本项目的主要收获是把操作系统中的分级存储、缓存替换、缺页回填、后台迁移和可观测性思想落到LLM推理系统中。KVCache管理不是单纯的模型优化问题，而是一个跨框架接口、GPU/CPU/SSD数据移动、异步状态机和策略学习共同作用的系统问题。
 

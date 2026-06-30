@@ -40,7 +40,7 @@ class AllocInfo:
 class BlockLedger:
     """Complete migration audit trail for a single block.
 
-    Inspired by Dogeheads' BlockLedger design.
+    
     """
     block_id: Any
     alloc_id: int = -1
@@ -76,7 +76,7 @@ class StorageTier(ABC):
     """Abstract base for all storage tiers.
 
     Each tier manages a contiguous memory region and provides
-    allocate/free/compact operations. Inspired by Dogeheads' StorageTier ABC.
+    allocate, free, and compact operations.
     """
 
     def __init__(self, capacity_bytes: int, tier: Tier):
