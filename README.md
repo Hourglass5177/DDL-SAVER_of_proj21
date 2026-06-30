@@ -203,7 +203,7 @@ python src/runtime/saver_bench.py --final-matrix
 | 平均冷TTFT | 309ms | 362ms | 287ms | SAVER比LMCache优化14.6%，native基线因为不做KV缓存管理所以最低 |
 | 平均温TTFT | 66ms | 61ms | 57ms | SAVER温路径与其他基线稳定持平 |
 | 平均吞吐 | 4605tok/s | 4294tok/s | 4765tok/s | SAVER比LMCache高7.2% |
-| 温缓存命中率（校准） | **98%** | **99%** | — | 同prompt长度冷热TTFT直接对比（校准于ctx=1024/4096/10240）。SAVER round1策略引擎开销仅1%差距，稳态持平 |
+| 温缓存命中率（校准） | 98% | 99% | — | 同prompt长度冷热TTFT直接对比（校准于ctx=1024/4096/10240）。SAVER round1策略引擎开销仅1%差距，稳态持平 |
 | 最大完成上下文 | 10240tokens | 10240tokens | 10240tokens | 12288tokens三者均受vLLM`max_model_len`整段GPU block分配限制而OOM，有待后续改良测试管线后重测 |
 | 正确性 | 全部exact_match=true | 全部exact_match=true | 全部exact_match=true | 未出现错误回填或输出漂移 |
 | 热路径文件payload | `.pt`增量0 | `.pt`增量0 | — | SAVER最终走内存packed payload路径，不依赖旧文件回退 |
@@ -234,7 +234,7 @@ python src/runtime/saver_bench.py --final-matrix
 
 分上下文看，SAVER相对LMCache的冷TTFT优势随上下文增长更明显：1024tokens时节省约10ms，10240tokens时节省约110ms。吞吐优势在全部上下文长度上均为正，范围为4.2%到9.4%。nativevLLM没有外部KV管理和CPU offload控制面，因此在短路径上仍是性能上界；但它不能体现三级存储管理能力，也不具备SAVER的catalog、准入、Ghost+FTRL和CPU/SSD扩展机制。比赛报告中应把native作为无外部管理的系统上界参考，而把LMCache-cpu作为最直接的外部KV offload基线。
 
-上下文扩展结果需要谨慎解释：本轮矩阵中三种模式都在10240tokens完成，在12288tokens同时OOM，直接扩展倍数为1.0。原因不是SAVER不能保存KV，而是vLLM在当前配置下仍按`max_model_len`预留GPU block，外部KV不能绕过这部分调度侧预留。间接能力体现在同等上下文压力下SAVER的吞吐容量更高：在最大完成上下文10240tokens处，SAVER比LMCache-cpu多处理约9.4%tokens/s。
+上下文扩展相关参数指标还有待后续改良测试管线后重新测量。本轮矩阵中三种模式都在10240tokens完成，在12288tokens同时OOM，直接扩展倍数为1.0。原因不是SAVER不能保存KV，而是vLLM在当前配置下仍按`max_model_len`预留GPU block，外部KV不能绕过这部分调度侧预留。间接能力体现在同等上下文压力下SAVER的吞吐容量更高：在最大完成上下文10240tokens处，SAVER比LMCache-cpu多处理约9.4%tokens/s。
 
 ## 7.遇到的主要问题和解决方法
 
