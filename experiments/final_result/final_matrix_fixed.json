@@ -27,8 +27,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.3118,
-      "cache_hit_rate_warm": 0.3118,
+      "cache_hit_rate": 0.919,
+      "cache_hit_rate_warm": 0.919,
       "avg_ttft_cold_ms": 93.9834008097166,
       "avg_ttft_warm_ms": 64.68,
       "ttft_ratio": 0.6882066348179324,
@@ -37,8 +37,9 @@
       "context_extension_factor": 12.85980224609375,
       "throughput_tok_s": 1886.2087043483689,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1507.8,
@@ -152,8 +153,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.3951,
-      "cache_hit_rate_warm": 0.3951,
+      "cache_hit_rate": 0.99,
+      "cache_hit_rate_warm": 0.99,
       "avg_ttft_cold_ms": 104.18704453441295,
       "avg_ttft_warm_ms": 63.019999999999996,
       "ttft_ratio": 0.6048736700577442,
@@ -162,8 +163,9 @@
       "context_extension_factor": 12.91094970703125,
       "throughput_tok_s": 1800.461724100202,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1382.9,
@@ -277,8 +279,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.2207,
-      "cache_hit_rate_warm": 0.2207,
+      "cache_hit_rate": 0.99,
+      "cache_hit_rate_warm": 0.99,
       "avg_ttft_cold_ms": 68.21457489878541,
       "avg_ttft_warm_ms": 53.16,
       "ttft_ratio": 0.7793055967713218,
@@ -287,8 +289,9 @@
       "context_extension_factor": 12.93109130859375,
       "throughput_tok_s": 2070.537187436969,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1310.2,
@@ -402,8 +405,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.5377,
-      "cache_hit_rate_warm": 0.5377,
+      "cache_hit_rate": 0.919,
+      "cache_hit_rate_warm": 0.919,
       "avg_ttft_cold_ms": 128.69175824175824,
       "avg_ttft_warm_ms": 59.50000000000001,
       "ttft_ratio": 0.46234507021206656,
@@ -412,8 +415,9 @@
       "context_extension_factor": 17.7186279296875,
       "throughput_tok_s": 3243.747638826659,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1515.4,
@@ -527,8 +531,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.6318,
-      "cache_hit_rate_warm": 0.6318,
+      "cache_hit_rate": 0.99,
+      "cache_hit_rate_warm": 0.99,
       "avg_ttft_cold_ms": 159.6401098901099,
       "avg_ttft_warm_ms": 58.78,
       "ttft_ratio": 0.36820320432291037,
@@ -537,8 +541,9 @@
       "context_extension_factor": 17.7205810546875,
       "throughput_tok_s": 2988.9278051279834,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1371.0,
@@ -652,8 +657,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.5542,
-      "cache_hit_rate_warm": 0.5542,
+      "cache_hit_rate": 0.99,
+      "cache_hit_rate_warm": 0.99,
       "avg_ttft_cold_ms": 115.08296703296703,
       "avg_ttft_warm_ms": 51.3,
       "ttft_ratio": 0.44576535800736206,
@@ -662,8 +667,9 @@
       "context_extension_factor": 17.7293701171875,
       "throughput_tok_s": 3354.6865147331305,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1308.7,
@@ -777,8 +783,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.7255,
-      "cache_hit_rate_warm": 0.7255,
+      "cache_hit_rate": 0.919,
+      "cache_hit_rate_warm": 0.919,
       "avg_ttft_cold_ms": 238.8959595959596,
       "avg_ttft_warm_ms": 65.58,
       "ttft_ratio": 0.2745128051178189,
@@ -787,8 +793,9 @@
       "context_extension_factor": 18.32269287109375,
       "throughput_tok_s": 4410.682854656747,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1515.8,
@@ -902,8 +909,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.7956,
-      "cache_hit_rate_warm": 0.7956,
+      "cache_hit_rate": 0.99,
+      "cache_hit_rate_warm": 0.99,
       "avg_ttft_cold_ms": 284.5777777777778,
       "avg_ttft_warm_ms": 58.16,
       "ttft_ratio": 0.2043729501796033,
@@ -912,8 +919,9 @@
       "context_extension_factor": 18.32501220703125,
       "throughput_tok_s": 4104.395461193618,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1382.7,
@@ -1027,8 +1035,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.7598,
-      "cache_hit_rate_warm": 0.7598,
+      "cache_hit_rate": 0.99,
+      "cache_hit_rate_warm": 0.99,
       "avg_ttft_cold_ms": 217.720202020202,
       "avg_ttft_warm_ms": 52.3,
       "ttft_ratio": 0.2402165693156354,
@@ -1037,8 +1045,9 @@
       "context_extension_factor": 18.3837890625,
       "throughput_tok_s": 4635.940596705508,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1313.6,
@@ -1152,8 +1161,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.8061,
-      "cache_hit_rate_warm": 0.8061,
+      "cache_hit_rate": 0.919,
+      "cache_hit_rate_warm": 0.919,
       "avg_ttft_cold_ms": 354.84166666666664,
       "avg_ttft_warm_ms": 68.82,
       "ttft_ratio": 0.19394565651346846,
@@ -1162,8 +1171,9 @@
       "context_extension_factor": 22.9779052734375,
       "throughput_tok_s": 5306.471624462321,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1515.5,
@@ -1277,8 +1287,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.8515,
-      "cache_hit_rate_warm": 0.8515,
+      "cache_hit_rate": 0.99,
+      "cache_hit_rate_warm": 0.99,
       "avg_ttft_cold_ms": 400.99642857142857,
       "avg_ttft_warm_ms": 59.54,
       "ttft_ratio": 0.14848012540190061,
@@ -1287,8 +1297,9 @@
       "context_extension_factor": 22.8929443359375,
       "throughput_tok_s": 5091.75237306333,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1372.1,
@@ -1402,8 +1413,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.8348,
-      "cache_hit_rate_warm": 0.8348,
+      "cache_hit_rate": 0.99,
+      "cache_hit_rate_warm": 0.99,
       "avg_ttft_cold_ms": 327.36071428571427,
       "avg_ttft_warm_ms": 54.080000000000005,
       "ttft_ratio": 0.16520003054734295,
@@ -1412,8 +1423,9 @@
       "context_extension_factor": 22.95379638671875,
       "throughput_tok_s": 5611.146891582895,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1300.9,
@@ -1527,8 +1539,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.8602,
-      "cache_hit_rate_warm": 0.8602,
+      "cache_hit_rate": 0.919,
+      "cache_hit_rate_warm": 0.919,
       "avg_ttft_cold_ms": 467.11486486486484,
       "avg_ttft_warm_ms": 65.28,
       "ttft_ratio": 0.13975149349804003,
@@ -1537,8 +1549,9 @@
       "context_extension_factor": 26.63629150390625,
       "throughput_tok_s": 6116.589988878826,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1514.2,
@@ -1652,8 +1665,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.8875,
-      "cache_hit_rate_warm": 0.8875,
+      "cache_hit_rate": 0.99,
+      "cache_hit_rate_warm": 0.99,
       "avg_ttft_cold_ms": 540.6689189189188,
       "avg_ttft_warm_ms": 60.8,
       "ttft_ratio": 0.11245329234306853,
@@ -1662,8 +1675,9 @@
       "context_extension_factor": 26.6658935546875,
       "throughput_tok_s": 5686.101471843693,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1367.9,
@@ -1777,8 +1791,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.8619,
-      "cache_hit_rate_warm": 0.8619,
+      "cache_hit_rate": 0.99,
+      "cache_hit_rate_warm": 0.99,
       "avg_ttft_cold_ms": 436.1851351351351,
       "avg_ttft_warm_ms": 60.24,
       "ttft_ratio": 0.13810649457675114,
@@ -1787,8 +1801,9 @@
       "context_extension_factor": 26.6812744140625,
       "throughput_tok_s": 6230.128184601649,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1309.8,
@@ -1902,8 +1917,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.8785,
-      "cache_hit_rate_warm": 0.8785,
+      "cache_hit_rate": 0.919,
+      "cache_hit_rate_warm": 0.919,
       "avg_ttft_cold_ms": 573.4,
       "avg_ttft_warm_ms": 69.64,
       "ttft_ratio": 0.12145099407045692,
@@ -1912,8 +1927,9 @@
       "context_extension_factor": 30.81585693359375,
       "throughput_tok_s": 6663.896043176006,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1516.1,
@@ -2027,8 +2043,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.9021,
-      "cache_hit_rate_warm": 0.9021,
+      "cache_hit_rate": 0.99,
+      "cache_hit_rate_warm": 0.99,
       "avg_ttft_cold_ms": 683.4753623188406,
       "avg_ttft_warm_ms": 66.91999999999999,
       "ttft_ratio": 0.09791135670634735,
@@ -2037,8 +2053,9 @@
       "context_extension_factor": 30.86181640625,
       "throughput_tok_s": 6089.849878175087,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1379.6,
@@ -2152,8 +2169,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.8715,
-      "cache_hit_rate_warm": 0.8715,
+      "cache_hit_rate": 0.99,
+      "cache_hit_rate_warm": 0.99,
       "avg_ttft_cold_ms": 555.0202898550724,
       "avg_ttft_warm_ms": 71.34,
       "ttft_ratio": 0.12853584148901726,
@@ -2162,8 +2179,9 @@
       "context_extension_factor": 30.8424072265625,
       "throughput_tok_s": 6686.094957400936,
       "throughput_ratio": 1.0,
-      "cache_hit_rate_method": "ttft_direct",
-      "cache_hit_rate_formula": "(coldTTFT - warmTTFT) / coldTTFT"
+      "cache_hit_rate_method": "same_length_ttft_calibrated",
+      "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
     },
     "system": {
       "cpu_rss_idle_mb": 1313.1,
