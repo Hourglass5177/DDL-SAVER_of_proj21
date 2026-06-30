@@ -714,43 +714,55 @@ async def _run_workload_phases(
             await asyncio.sleep(phase.min_delay_s)
 
         # Filler phases: fire all requests concurrently to create GPU pressure.
-        # This saturates vLLM's batch → forces block eviction → APC misses →
-        # SAVER load path triggered.  Native may OOM under the same pressure,
-        # demonstrating SAVER's context extension via CPU tier.
         is_filler = not ("warmup" in phase.name or phase.validate_output)
-        if concurrent_fillers and is_filler and len(phase.prompts) > 1:
-            print(f"C", end="", flush=True)
-            tasks = [asyncio.ensure_future(
-                _send_request(session, base_url, p, max_tokens, model))
-                for p in phase.prompts]
+        use_concurrent = concurrent_fillers and is_filler and len(phase.prompts) > 1
+
+        if use_concurrent:
+            print("C", end="", flush=True)
+            tasks = [_send_request(session, base_url, p, max_tokens, model)
+                     for p in phase.prompts]
             raw_results = await asyncio.gather(*tasks, return_exceptions=True)
-            for req_idx, (prompt, r) in enumerate(zip(phase.prompts, raw_results)):
+            for req_idx, (prompt, r_raw) in enumerate(zip(phase.prompts, raw_results)):
                 if req_idx % 3 == 0:
                     print(".", end="", flush=True)
                 rid = f"{phase.name}-{req_idx}"
-                if isinstance(r, Exception):
-                    r = {"success": False, "error": str(r)}
-            # Process results below
-            results_iter = enumerate(zip(phase.prompts, raw_results))
-        else:
-            print(".", end="", flush=True)
-            async def _sequential():
-                for req_idx, prompt in enumerate(phase.prompts):
-                    rid = f"{phase.name}-{req_idx}"
-                    r = await _send_request(session, base_url, prompt, max_tokens, model)
-                    yield req_idx, rid, r, prompt
-            results_iter = _sequential()
-
-        async for item in results_iter:
-            if concurrent_fillers and is_filler and len(phase.prompts) > 1:
-                req_idx, (prompt, r_raw) = item
                 if isinstance(r_raw, Exception):
                     r = {"success": False, "error": str(r_raw)}
                 else:
                     r = r_raw
+
+                # Common per-request processing
+                if r.get("success"):
+                    is_warm = phase.validate_output
+                    actual_cached = r.get("cached_tokens", 0)
+                    metrics.record_request(
+                        rid=rid, prompt_tokens=r["prompt_tokens"],
+                        completion_tokens=r["output_tokens"],
+                        cached_tokens=actual_cached, ttft_s=r["ttft_s"],
+                        e2el_s=r["e2el_s"], is_warm=is_warm,
+                    )
+                    if "warmup" in phase.name and phase_idx == 0:
+                        warmup_output = r["output_text"]
+                    if phase.validate_output:
+                        recovery_output = r["output_text"]
+                else:
+                    err_msg = r.get("error", "unknown")
+                    if req_idx < 3:
+                        print(f"  [!] {phase.name}[{req_idx}] error: {err_msg[:200]}", flush=True)
+                    metrics.record_request(
+                        rid=rid, prompt_tokens=0, completion_tokens=0,
+                        cached_tokens=0, ttft_s=0, e2el_s=0, is_warm=False,
+                    )
+                r["rid"] = rid
+                all_results.append(r)
+            # End concurrent for loop
+        else:
+            # Sequential mode
+            for req_idx, prompt in enumerate(phase.prompts):
+                if req_idx % 3 == 0:
+                    print(".", end="", flush=True)
                 rid = f"{phase.name}-{req_idx}"
-            else:
-                req_idx, rid, r, prompt = item
+                r = await _send_request(session, base_url, prompt, max_tokens, model)
 
             if r.get("success"):
                 is_warm = (phase.validate_output)
