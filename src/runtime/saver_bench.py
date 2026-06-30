@@ -729,7 +729,7 @@ async def _run_workload_phases(
                     e2el_s=r["e2el_s"],
                     is_warm=is_warm,
                 )
-                if "warmup" in phase.name and phase_idx == 0:
+                if (phase_idx == 0 and not phase.validate_output) or "warmup" in phase.name:
                     warmup_output = r["output_text"]
                 if phase.validate_output:
                     recovery_output = r["output_text"]
