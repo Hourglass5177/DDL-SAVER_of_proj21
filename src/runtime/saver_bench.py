@@ -1184,6 +1184,47 @@ async def _run_matrix(args: argparse.Namespace) -> None:
     print(f"[matrix] Results: {results_path}")
 
 
+async def _run_final_matrix(args: argparse.Namespace) -> None:
+    """Run final competition matrix using `final_matrix` section of config.
+
+    Wider context range (up to 16384) to measure context extension factor.
+    Only 3 modes: saver-v2, lmcache-cpu, native.
+    Saves to ``tmp/saver_bench/final_matrix_results.json``.
+    """
+    import copy, shutil
+
+    cfg = getattr(args, '_cfg', {})
+    fm = cfg.get("final_matrix", {})
+    if not fm:
+        print("[final-matrix] ERROR: no 'final_matrix' section in config")
+        return
+
+    # Build a fake cfg with 'matrix' section from 'final_matrix'
+    fake_cfg = copy.deepcopy(cfg)
+    fake_cfg["matrix"] = fm
+    # Override 'quick' to match (out=16 only since we set that)
+    fake_cfg["quick"] = {"output_lens": fm.get("output_lens", [16])}
+
+    # Patch args to use the fake config
+    old_cfg = getattr(args, '_cfg', None)
+    args._cfg = fake_cfg
+
+    # Reuse _run_matrix with the patched config but save to final_matrix_results.json
+    output_dir = Path(getattr(args, 'output_dir', '') or 'tmp/saver_bench')
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    await _run_matrix(args)
+
+    # Rename result file
+    src = output_dir / "matrix_results.json"
+    dst = output_dir / "final_matrix_results.json"
+    if src.exists():
+        shutil.move(str(src), str(dst))
+    print(f"[final-matrix] Results: {dst}")
+
+    args._cfg = old_cfg
+
+
 async def _run_context_expansion_sweep(args: argparse.Namespace) -> None:
     """Sweep context lengths to find the max each mode can handle.
 
@@ -1539,6 +1580,8 @@ def _parse_args():
     p.add_argument("--wsl", action="store_true")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--matrix", action="store_true")
+    p.add_argument("--final-matrix", action="store_true",
+                   help="Run final competition matrix (context expansion + 4 metrics)")
     p.add_argument("--compression-matrix", action="store_true",
                    help="Run compression comparison matrix (saver-v2 only, all presets)")
     p.add_argument("--expansion-sweep", action="store_true",
@@ -1608,6 +1651,10 @@ def main():
 
     if args.matrix:
         asyncio.run(_run_matrix(args))
+        return
+
+    if getattr(args, 'final_matrix', False):
+        asyncio.run(_run_final_matrix(args))
         return
 
     if args.compression_matrix:
