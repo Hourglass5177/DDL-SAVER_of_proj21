@@ -1554,6 +1554,8 @@ def _parse_args():
     p.add_argument("--workload", type=str, default=None,
                    choices=["prefix_reuse", "tier_stress", "prefix_bomb", "anchor_loop",
                             "multi_round", "prefix_fork", "recency_trap", "hot_prefix_then_noise"])
+    p.add_argument("--ablation", type=str, default="",
+                   help="Ablation mode: no_ghost_ftrl, no_admission, no_force_eviction, no_mlt")
     p.add_argument("--cpu-pressure", action="store_true")
     args = p.parse_args()
 
