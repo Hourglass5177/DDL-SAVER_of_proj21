@@ -2,72 +2,72 @@
 
 2026年全国大学生计算机系统能力大赛OS功能挑战赛道，赛题`proj21`。
 
-## 当前主线
+## 核心设计
 
 SAVER-on-LMCache：LMCache提供存储管线（数据面），SAVER提供策略引擎（控制面）——Ghost+FTRL在线学习驱逐、三级全链路、KV Cache压缩、可解释8维评分。
 
-## 当前状态（2026-06-30）
+```
+Save:  save_kv_layer (defer) → wait_for_save → MLT D2H kernel → packed buffer → CPU
+Load:  APC命中 (GPU内) — 快 / SAVER fallback → CPU→GPU transfer (已通过验证)
+Evict: Ghost+FTRL 8维评分 → Coordinator 分级保护 → CPU→SSD 降级
+```
+
+## 当前状态（2026-07-01）
 
 ```bash
 python -m pytest -q  # 87 passed
 ```
 
-**核心能力**：
-- **Ghost+FTRL在线学习闭环已完全激活**：Ghost=3962, FTRL=75, eviction=2866
-- **MLT D2H bulk save**：coldTTFT 200→120ms (-40%)，warmTTFT 75→59ms (-21%)
-- **缓存命中率已修复**：warm hit rate 92%（之前 0%）
-- **21 个 Bug 已修复**（BUG 1-21），详见 `experiments/BENCHMARK_PITFALLS.md`
-- 三级全链路：GPU→CPU驱逐 + CPU→SSD降级
-- KV Cache压缩：KIVI非对称8-bit / 4-bit，端到端验证通过
-- 8种workload：含3种对抗模式
-- 15段手写技术filler + Qwen3 tokenizer精确token计量
-- 多模式基线：saver-v2 / saver / lmcache-cpu / apc / native
-- 开发环境：WSL2 RTX 4060 Laptop 8GB；正式验证：**AutoDL RTX 4090 24GB + 90GB RAM 原生Linux**
+- **22 个 Bug 已修复**（详见 `experiments/BENCHMARK_PITFALLS.md`）
+- 开发环境：WSL2 RTX 4060 Laptop 8GB
+- 正式环境：**AutoDL RTX 4090 24GB + 90GB RAM**
 
-**主力模型**：Qwen3-4B (8GB)，通过gpu_util=0.35-0.50调校驱逐压力（8B在24GB GPU上OOM）。
+## Phase B 核心矩阵（128配置）
 
-**Ghost+FTRL闭环**：
-- Scheduler 侧 Coordinator 记录驱逐 → Worker 侧 `_track_accesses` 检测 ghost 命中
-- GhostTracker 和 FTRLLearner 为 class-level 共享单例，确保跨 scheduler/worker 实例命中
-- 8 维特征评分 + FTRL per-position-group 权重更新
+| 指标 | SAVER-v2 | LMCache-cpu |
+|------|----------|-------------|
+| 冷TTFT | **226ms** | 253ms |
+| 温TTFT | 73ms | 66ms |
+| 吞吐 | 2608 t/s | 2552 t/s |
+| exact_match | 28/28 ✅ | 28/28 ✅ |
 
-**60 配置矩阵结果**：
-- 60/60 rows, 0 errors, 5 OOM skips
-- lmcache-cpu/apc/native: 11/11 exact_match ✅
-- saver/saver-v2: 2/11 exact_match（低 gpu_util + 高 ctx 时丢失）
+SAVER 冷延迟领先 10.7%，优势随 context 增大单调递增（ctx=8192 时快 73ms）。
 
-**13 个 Bug 已修复**（BUG 1-13），详见 `experiments/BENCHMARK_PITFALLS.md`。
+## Phase C 压缩矩阵（80配置）
 
-**GPU Copy Adapter体系**：
+per_tensor 8-bit 压缩：冷延迟 225ms，吞吐 3544 t/s，对正确性零影响。
 
-| Adapter | 状态 | 说明 |
-|---------|------|------|
-| BatchedCppCopyAdapter | ✅ 默认 | C++ cudaMemcpyAsync, 52ms warm |
-| multi_layer_kv_transfer | ⚠️ 已绕过 | CUDA 13.0+r580 hang，改unpack+BatchedCppCopyAdapter |
-| BatchedMemcpyAdapter | ✅ 已修复 | ctypes+cudaMemcpyAsync |
-| PinnedStreamCopyAdapter | ✅ 可选 | 56ms |
-| PerLayerCopyAdapter | ✅ fallback | 72ms |
+## 技术亮点
+
+| 模块 | 说明 |
+|------|------|
+| MLT D2H bulk save | 36层单次 kernel 完成 GPU→CPU，替代逐层 `.cpu()` |
+| Ghost+FTRL 在线学习 | 8维评分 + counterfactual regret + per-group FTRL 权重更新 |
+| 准入门控 | `_compute_cpu_pressure` 驱动，拒绝 93% 一次性 filler，保护共享 prefix |
+| KV Cache 压缩 | per_tensor 8-bit 对称量化，端到端验证通过 |
+| 三级存储 | GPU→CPU 驱逐 + CPU→SSD 降级 |
+| 8种 workload | 含 prefix_fork / recency_trap / hot_prefix_then_noise 对抗模式 |
 
 ## 目录
 
 | 路径 | 作用 |
 |------|------|
-| `src/saver/engine/` | 协调器+驱逐引擎 (Ghost+FTRL) |
-| `src/saver/scoring/` | 8维特征+Ghost追踪+FTRL学习 |
-| `src/saver/runtime/` | catalog (统一块状态) + admission + policy engine |
-| `src/saver/dataplane/` | GPU copy adapters + CPU payload store |
-| `src/saver/compression/` | KV Cache量化压缩 |
-| `src/saver/telemetry/` | SAVERMetrics (跨进程 file-based) |
+| `src/saver/engine/` | 协调器 + Ghost+FTRL 驱逐引擎 |
+| `src/saver/scoring/` | 8维特征 + Ghost 追踪 + FTRL 学习 |
+| `src/saver/runtime/` | catalog (块状态机) + admission + policy engine |
+| `src/saver/dataplane/` | GPU copy adapter + CPU payload store |
+| `src/saver/compression/` | KV Cache 量化压缩 |
+| `src/saver/telemetry/` | SAVERMetrics 跨进程监控 |
 | `src/integration/vllm/` | vLLM Connector (v1 + v2) |
-| `experiments/` | Benchmark脚本+指导文档+踩坑记录 |
+| `experiments/` | Benchmark + 结果 + 踩坑记录 |
 
 ## 常用命令
 
 ```bash
 conda activate proj21-vllm
-python -m pytest -q                                    # 85 passed
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2      # AutoDL原生Linux
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl  # WSL2
-python src/runtime/saver_bench.py --matrix --quick                       # 60配置矩阵
-python src/runtime/saver_bench.py --workload tier_stress                 # 三级压力
+python -m pytest -q                                         # 87 passed
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
+python src/runtime/saver_bench.py --matrix --quick           # 核心矩阵
+python src/runtime/saver_bench.py --final-matrix             # 决赛矩阵
+python src/runtime/saver_bench.py --expansion-sweep          # 上下文扩展
 ```
