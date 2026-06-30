@@ -144,6 +144,14 @@ class SAVERConnectorV2(SAVERConnector):
                 _record_load_latency("hit", len(tensors), _time.time() - t0)
             else:
                 _record_load_latency("ssd", len(tensors), _time.time() - t0)
+                # SSD → CPU promotion: block was demoted from CPU to SSD,
+                # now it's being loaded back.  Record the promotion so the
+                # three-tier telemetry shows actual SSD rescues.
+                try:
+                    from src.saver.telemetry.metrics_collector import SAVERMetrics
+                    SAVERMetrics.record_promote("cpu", len(tensors))
+                except Exception:
+                    pass
             for layer_name, cpu_tensor in tensors.items():
                 kv_cache = self._kv_caches.get(layer_name)
                 if kv_cache is None or block_id >= kv_cache.shape[0]:
