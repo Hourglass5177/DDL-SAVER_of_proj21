@@ -1,0 +1,76 @@
+{
+  "generated": "2026-07-01T22:00",
+  "phase_b": {
+    "saver": {
+      "configs": 6,
+      "cold_avg": 309.4879416964943,
+      "warm_avg": 65.58333333333333,
+      "tput_avg": 4604.599475724822,
+      "exact": 6
+    },
+    "lmcache": {
+      "configs": 6,
+      "cold_avg": 362.2576070019148,
+      "warm_avg": 61.203333333333326,
+      "tput_avg": 4293.581452250653
+    },
+    "native": {
+      "configs": 6
+    }
+  },
+  "by_ctx": {
+    "1024": {
+      "saver_cold": 93.9834008097166,
+      "saver_warm": 64.68,
+      "saver_tput": 1886.2087043483689,
+      "lmcache_cold": 104.18704453441295,
+      "lmcache_warm": 63.019999999999996,
+      "lmcache_tput": 1800.461724100202
+    },
+    "2048": {
+      "saver_cold": 128.69175824175824,
+      "saver_warm": 59.50000000000001,
+      "saver_tput": 3243.747638826659,
+      "lmcache_cold": 159.6401098901099,
+      "lmcache_warm": 58.78,
+      "lmcache_tput": 2988.9278051279834
+    },
+    "4096": {
+      "saver_cold": 238.8959595959596,
+      "saver_warm": 65.58,
+      "saver_tput": 4410.682854656747,
+      "lmcache_cold": 284.5777777777778,
+      "lmcache_warm": 58.16,
+      "lmcache_tput": 4104.395461193618
+    },
+    "6144": {
+      "saver_cold": 354.84166666666664,
+      "saver_warm": 68.82,
+      "saver_tput": 5306.471624462321,
+      "lmcache_cold": 400.99642857142857,
+      "lmcache_warm": 59.54,
+      "lmcache_tput": 5091.75237306333
+    },
+    "8192": {
+      "saver_cold": 467.11486486486484,
+      "saver_warm": 65.28,
+      "saver_tput": 6116.589988878826,
+      "lmcache_cold": 540.6689189189188,
+      "lmcache_warm": 60.8,
+      "lmcache_tput": 5686.101471843693
+    },
+    "10240": {
+      "saver_cold": 573.4,
+      "saver_warm": 69.64,
+      "saver_tput": 6663.896043176006,
+      "lmcache_cold": 683.4753623188406,
+      "lmcache_warm": 66.91999999999999,
+      "lmcache_tput": 6089.849878175087
+    }
+  },
+  "max_ctx": {
+    "saver": 10240,
+    "lmcache": 10240,
+    "native": 10240
+  }
+}

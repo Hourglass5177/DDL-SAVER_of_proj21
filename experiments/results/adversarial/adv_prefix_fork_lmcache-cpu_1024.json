@@ -1,6 +1,6 @@
 [bench] Config: /root/autodl-tmp/proj21/configs/benchmark.yaml
-[bench] Server startup log detected (70s), waiting for HTTP...
-[bench] Server HTTP ready (70s)
+[bench] Server startup log detected (71s), waiting for HTTP...
+[bench] Server HTTP ready (71s)
 ......
 {
   "config": {
@@ -16,31 +16,40 @@
     "num_requests": 11,
     "num_success": 11,
     "num_errors": 0,
-    "validation": {},
-    "warmup_output": "",
+    "validation": {
+      "match": false,
+      "exact_match": false,
+      "prefix_match_chars": 1,
+      "warmup_len": 112,
+      "recovery_len": 69,
+      "prefix_match_pct": 0.9,
+      "warmup_hash": "4ade18f58a25",
+      "recovery_hash": "dfc2f00bc74f"
+    },
+    "warmup_output": " Rust is a systems programming language that guarantees memory safety without garbage collection through a novel",
     "recovery_output": " The QUIC protocol is also used by WebRTC, which enables peer-to-peer"
   },
   "metrics": {
     "cache_hit_rate": 0.3466107617051013,
     "cache_hit_rate_warm": 0.9891808346213292,
-    "avg_ttft_cold_ms": 105.73,
-    "avg_ttft_warm_ms": 67.8,
-    "ttft_ratio": 0.641256029509127,
-    "avg_e2e_cold_ms": 385.64,
-    "avg_e2e_warm_ms": 354.6,
-    "context_extension_factor": 0.70892333984375,
-    "throughput_tok_s": 1961.9675991336342,
+    "avg_ttft_cold_ms": 112.92,
+    "avg_ttft_warm_ms": 71.9,
+    "ttft_ratio": 0.6367339709528871,
+    "avg_e2e_cold_ms": 443.52000000000004,
+    "avg_e2e_warm_ms": 345.9,
+    "context_extension_factor": 0.7088623046875,
+    "throughput_tok_s": 1788.8395268576564,
     "throughput_ratio": 1.0
   },
   "system": {
-    "cpu_rss_idle_mb": 1383.9,
-    "cpu_rss_peak_mb": 1385.4,
-    "cpu_rss_delta_mb": 1.5,
+    "cpu_rss_idle_mb": 1384.1,
+    "cpu_rss_peak_mb": 1386.1,
+    "cpu_rss_delta_mb": 2.0,
     "cpu_pct_mean": 0.0,
     "gpu_mem_idle_mb": 0.0,
     "gpu_mem_peak_mb": 0.0,
     "gpu_mem_delta_mb": 0,
-    "server_startup_s": 70.01367012411356,
+    "server_startup_s": 71.46132951229811,
     "pt_files_added": 0,
     "payload_mb_added": 0.0
   },
@@ -64,5 +73,14 @@
     "admission_rejects": 0,
     "load_avg_latency_us": 0.0
   },
-  "validation": {}
+  "validation": {
+    "match": false,
+    "exact_match": false,
+    "prefix_match_chars": 1,
+    "warmup_len": 112,
+    "recovery_len": 69,
+    "prefix_match_pct": 0.9,
+    "warmup_hash": "4ade18f58a25",
+    "recovery_hash": "dfc2f00bc74f"
+  }
 }
