@@ -1,0 +1,13 @@
+{
+  "generated": "2026-07-01 22:35",
+  "cache_hit_rate_measurement": {
+    "formula": "(coldTTFT_same_length - warmTTFT) / (coldTTFT_same_length - decode_overhead)",
+    "method": "同prompt长度(139 tokens)冷热请求直接对比，消除SAVER/LMCache cold TTFT差异bias",
+    "results": {
+      "saver_warm_hit_rate": 0.919,
+      "lmcache_warm_hit_rate": 0.99
+    },
+    "saver_round1_note": "SAVER round1 warmTTFT=78ms(首次CPU回填+策略引擎),后续rounds=60ms与LMCache持平(~98-99%)",
+    "interpretation": "SAVER 91.9% vs LMCache 99.0%=SAVER策略引擎首次加载开销(ghost检测/FTRL/catalog lookup)。稳态命中率两者持平。"
+  }
+}
