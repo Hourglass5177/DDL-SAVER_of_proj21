@@ -7,6 +7,8 @@
 
 **队伍名：** MustSaveDDL，华中科技大学
 
+**成员名单：** 高致远，沈茜琳，李金轩
+
 **演示视频资料：**
 
 ```
@@ -174,7 +176,7 @@ python -m pytest tests/test_saver -q
 # WSL2开发环境
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
 
-# AutoDL原生Linux
+# 原生Linux
 export HF_ENDPOINT=https://hf-mirror.com
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
 
@@ -338,7 +340,7 @@ WSL2：
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
 ```
 
-AutoDL原生Linux：
+原生Linux：
 
 ```bash
 nvidia-smi
