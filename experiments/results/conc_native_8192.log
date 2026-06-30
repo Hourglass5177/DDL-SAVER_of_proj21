@@ -1,0 +1,25 @@
+[bench] Config: /root/autodl-tmp/proj21/configs/benchmark.yaml
+[bench] Server startup log detected (67s), waiting for HTTP...
+[bench] Server HTTP ready (67s)
+..C..Traceback (most recent call last):
+  File "/root/autodl-tmp/proj21/src/runtime/saver_bench.py", line 1724, in <module>
+    main()
+  File "/root/autodl-tmp/proj21/src/runtime/saver_bench.py", line 1714, in main
+    result = asyncio.run(_run_single_config(args))
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/miniconda3/envs/proj21-vllm/lib/python3.12/asyncio/runners.py", line 195, in run
+    return runner.run(main)
+           ^^^^^^^^^^^^^^^^
+  File "/root/miniconda3/envs/proj21-vllm/lib/python3.12/asyncio/runners.py", line 118, in run
+    return self._loop.run_until_complete(task)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/miniconda3/envs/proj21-vllm/lib/python3.12/asyncio/base_events.py", line 691, in run_until_complete
+    return future.result()
+           ^^^^^^^^^^^^^^^
+  File "/root/autodl-tmp/proj21/src/runtime/saver_bench.py", line 898, in _run_single_config
+    phase_result = await _run_workload_phases(
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/autodl-tmp/proj21/src/runtime/saver_bench.py", line 744, in _run_workload_phases
+    async for item in results_iter:
+                      ^^^^^^^^^^^^
+TypeError: 'async for' requires an object with __aiter__ method, got enumerate

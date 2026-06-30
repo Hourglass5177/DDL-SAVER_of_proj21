@@ -1,0 +1,33 @@
+{
+  "ok": 18,
+  "skip": 9,
+  "error": 0,
+  "max_ctx": {
+    "saver-v2": 10240,
+    "lmcache-cpu": 10240,
+    "native": 10240
+  },
+  "per_mode": {
+    "saver-v2": {
+      "configs": 6,
+      "cold_avg": 309.4879416964943,
+      "warm_avg": 65.58333333333333,
+      "tput_avg": 4604.599475724822,
+      "ext_avg": 21.555196126302082
+    },
+    "lmcache-cpu": {
+      "configs": 6,
+      "cold_avg": 362.2576070019148,
+      "warm_avg": 61.203333333333326,
+      "tput_avg": 4293.581452250653,
+      "ext_avg": 21.5628662109375
+    },
+    "native": {
+      "configs": 6,
+      "cold_avg": 286.5973138713127,
+      "warm_avg": 57.07,
+      "tput_avg": 4764.755722076848,
+      "ext_avg": 21.586954752604168
+    }
+  }
+}

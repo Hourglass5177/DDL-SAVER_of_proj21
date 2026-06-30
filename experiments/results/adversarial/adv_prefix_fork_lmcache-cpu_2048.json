@@ -1,0 +1,68 @@
+[bench] Config: /root/autodl-tmp/proj21/configs/benchmark.yaml
+[bench] Server startup log detected (81s), waiting for HTTP...
+[bench] Server HTTP ready (81s)
+......
+{
+  "config": {
+    "model": "Qwen/Qwen3-4B",
+    "context_len": 2048,
+    "gpu_util": 0.4,
+    "output_len": 16,
+    "connector_mode": "lmcache-cpu",
+    "workload": "prefix_fork",
+    "num_fillers": 11
+  },
+  "phase": {
+    "num_requests": 11,
+    "num_success": 11,
+    "num_errors": 0,
+    "validation": {},
+    "warmup_output": "",
+    "recovery_output": " [BRANCH-B] [BRANCH-C] [BRANCH-D] ["
+  },
+  "metrics": {
+    "cache_hit_rate": 0.31139725758097014,
+    "cache_hit_rate_warm": 0.7239488117001828,
+    "avg_ttft_cold_ms": 157.4,
+    "avg_ttft_warm_ms": 122.0,
+    "ttft_ratio": 0.7750952986022871,
+    "avg_e2e_cold_ms": 441.78000000000003,
+    "avg_e2e_warm_ms": 417.2,
+    "context_extension_factor": 1.25201416015625,
+    "throughput_tok_s": 3134.3094921365964,
+    "throughput_ratio": 1.0
+  },
+  "system": {
+    "cpu_rss_idle_mb": 1383.5,
+    "cpu_rss_peak_mb": 1386.2,
+    "cpu_rss_delta_mb": 2.7000000000000455,
+    "cpu_pct_mean": 0.0,
+    "gpu_mem_idle_mb": 0.0,
+    "gpu_mem_peak_mb": 0.0,
+    "gpu_mem_delta_mb": 0,
+    "server_startup_s": 80.96173755452037,
+    "pt_files_added": 0,
+    "payload_mb_added": 0.0
+  },
+  "saver": {
+    "ghost_hits": {
+      "shared": 0,
+      "complete": 0,
+      "chain": 0,
+      "recency": 0,
+      "frequency": 0,
+      "cost": 0,
+      "phase": 0,
+      "size": 0
+    },
+    "ftrl_updates": 0,
+    "eviction_count": 0,
+    "forced_eviction_count": 0,
+    "demote_count": 0,
+    "promote_count": 0,
+    "admission_accepts": 40320,
+    "admission_rejects": 0,
+    "load_avg_latency_us": 0.0
+  },
+  "validation": {}
+}
