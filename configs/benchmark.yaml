@@ -2,7 +2,13 @@
 # 所有参数由此文件驱动，代码中零硬编码
 # 用法: python src/runtime/saver_bench.py --config configs/benchmark.yaml
 
-model: Qwen/Qwen3-4B
+model: Qwen/Qwen3-4B          # 逻辑模型ID，也用于报告和OpenAI API请求
+# model_path: /root/autodl-tmp/models/Qwen3-4B
+# model_path为空时，vLLM直接加载model；需要使用本地snapshot或自定义模型时填这里。
+# 多模型矩阵可用model_paths按模型ID指定加载位置：
+# model_paths:
+#   "Qwen/Qwen3-4B": /root/autodl-tmp/models/Qwen3-4B
+# served_model_name为空时自动取model最后一段的小写安全名。
 cpu_pool_gb: 1.5            # 1.5GB CPU pool — hold ctx=8192 prefix (~1.2GB with packed buffer)
 
 # ── 模型参数表（替代代码硬编码）──

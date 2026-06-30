@@ -155,7 +155,7 @@ GhostTracker记录被逐出的块。当后续请求重新访问这些块时，�
 
 ```bash
 python -m pytest tests/test_saver -q
-# 87 passed
+# 92 passed
 ```
 
 测试覆盖：
@@ -170,7 +170,7 @@ python -m pytest tests/test_saver -q
 
 ### 6.2真实系统测试
 
-真实测试使用Qwen3模型和vLLM0.23.0，在WSL2开发机和AutoDLRTX4090原生Linux上运行。常用命令：
+真实测试默认使用Qwen3-4B和vLLM0.23.0，在WSL2开发机和AutoDLRTX4090原生Linux上运行。模型不是硬编码：`--model`表示报告和OpenAI API请求中的逻辑模型ID，`--model-path`表示vLLM实际加载的HuggingFace ID或本地模型目录。不传`--model-path`时默认直接加载`--model`。
 
 ```bash
 # WSL2开发环境
@@ -179,6 +179,11 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
 # 原生Linux
 export HF_ENDPOINT=https://hf-mirror.com
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
+
+# 使用本地模型目录，逻辑模型名仍写入结果和请求
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
+  --model Qwen/Qwen3-4B \
+  --model-path /root/autodl-tmp/models/Qwen3-4B
 
 # 核心矩阵
 python src/runtime/saver_bench.py --matrix --quick
@@ -269,7 +274,7 @@ python src/runtime/saver_bench.py --final-matrix
 | 环境 | 用途 | 依赖文件 |
 |------|------|----------|
 | 轻量开发/文档/单元测试 | 运行`tests/test_saver`中不依赖真实vLLM服务的测试，做配置解析和结果分析 | `requirements.txt` |
-| 真实推理/benchmark | 启动vLLM0.23.0、LMCache0.4.7和Qwen模型，运行smoke、matrix和上下文扩展测试 | `requirements-inference.txt`+`requirements.txt` |
+| 真实推理/benchmark | 启动vLLM0.23.0、LMCache0.4.7和可配置HF模型，运行smoke、matrix和上下文扩展测试 | `requirements-inference.txt`+`requirements.txt` |
 
 已验证的主力环境：
 
@@ -346,6 +351,21 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
 nvidia-smi
 export HF_ENDPOINT=https://hf-mirror.com
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
+```
+
+模型选择：
+
+```bash
+# 默认：逻辑模型ID和加载位置相同
+python src/runtime/saver_bench.py --smoke --model Qwen/Qwen3-4B
+
+# 本地snapshot或自定义目录：--model用于报告/API，--model-path用于vLLM加载
+python src/runtime/saver_bench.py --smoke \
+  --model Qwen/Qwen3-4B \
+  --model-path /root/autodl-tmp/models/Qwen3-4B
+
+# 非Qwen模型建议在configs/benchmark.yaml的model_params中补充KV几何和权重大小，
+# 否则程序会尝试从本地HuggingFace config推断KV尺寸，并提示容量估算风险。
 ```
 
 更多复现说明见`docs/reproduction.md`，完整benchmark操作见`experiments/EXPERIMENT_GUIDE.md`。

@@ -310,10 +310,26 @@ _FILLER_POOL = [
 
 _FILLER_COUNTERS: dict[int, int] = {}
 _TOKENIZER: object | None = None
+_TOKENIZER_MODEL: str | None = None
+_MODEL_PARAM_OVERRIDES: dict[str, dict] = {}
+
+
+def set_tokenizer_model(model_ref: str | None) -> None:
+    """Set preferred tokenizer source for benchmark prompt sizing."""
+    global _TOKENIZER_MODEL, _TOKENIZER
+    if model_ref and model_ref != _TOKENIZER_MODEL:
+        _TOKENIZER_MODEL = model_ref
+        _TOKENIZER = None
+
+
+def set_model_params(model_id: str, params: dict | None) -> None:
+    """Register benchmark-inferred model KV geometry for workload sizing."""
+    if model_id and params:
+        _MODEL_PARAM_OVERRIDES[model_id] = dict(params)
 
 
 def _tokens_for_text(text: str) -> int:
-    """Count tokens using Qwen3 tokenizer, fallback to char/4 estimation.
+    """Count tokens using the served model tokenizer, fallback to char/4.
 
     IMPORTANT: AutoDL has no internet.  ``HF_HUB_OFFLINE=1`` is set on the
     vLLM server subprocess, but this function runs in the **benchmark client**
@@ -331,23 +347,32 @@ def _tokens_for_text(text: str) -> int:
             old_handler = _signal.signal(_signal.SIGALRM, lambda *_: (_))
             try:
                 _signal.alarm(5)  # 5 s timeout — tokenizer download must not block
-                _TOKENIZER = AutoTokenizer.from_pretrained(
-                    "Qwen/Qwen3-1.7B",
-                    trust_remote_code=True,
-                    local_files_only=True,
-                )
+                candidates = [
+                    c for c in (
+                        _TOKENIZER_MODEL,
+                        "Qwen/Qwen3-4B",
+                        "Qwen/Qwen3-1.7B",
+                    ) if c
+                ]
+                last_error: Exception | None = None
+                for candidate in dict.fromkeys(candidates):
+                    try:
+                        _TOKENIZER = AutoTokenizer.from_pretrained(
+                            candidate,
+                            trust_remote_code=True,
+                            local_files_only=True,
+                        )
+                        break
+                    except Exception as exc:
+                        last_error = exc
+                else:
+                    raise last_error or RuntimeError("no tokenizer candidate")
                 _signal.alarm(0)
             except Exception:
                 _signal.alarm(0)
-                # Fallback: try the model being served (already on disk from vLLM)
-                try:
-                    _TOKENIZER = AutoTokenizer.from_pretrained(
-                        "Qwen/Qwen3-4B",
-                        trust_remote_code=True,
-                        local_files_only=True,
-                    )
-                except Exception:
-                    _TOKENIZER = False
+                _TOKENIZER = False
+            finally:
+                _signal.signal(_signal.SIGALRM, old_handler)
         except Exception:
             _TOKENIZER = False
     if _TOKENIZER and _TOKENIZER is not False:
@@ -976,12 +1001,18 @@ def _compute_filler_counts(gpu_util, context_len, cpu_capacity_gb, model_id,
     return n_gpu, n_cpu, n_ssd
 
 def _model_bytes_per_token(model_id: str) -> int:
+    for key, params in _MODEL_PARAM_OVERRIDES.items():
+        if key in model_id or model_id in key:
+            return int(params["bytes_per_token"])
     for key, params in _MODEL_PARAMS.items():
         if key in model_id or model_id in key:
             return params["num_layers"] * params["num_kv_heads"] * params["head_dim"] * 2 * 2
     return 28 * 12 * 128 * 2 * 2  # default 1.7B
 
 def _model_mb(model_id: str) -> int:
+    for key, params in _MODEL_PARAM_OVERRIDES.items():
+        if key in model_id or model_id in key:
+            return int(params.get("model_mib", params.get("model_mb", 3482)))
     for key, params in _MODEL_PARAMS.items():
         if key in model_id or model_id in key:
             return params["model_mb"]

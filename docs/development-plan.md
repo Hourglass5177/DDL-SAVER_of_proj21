@@ -1,6 +1,6 @@
 # 开发计划与当前状态
 
-日期：2026-07-01　　|　　`tests/test_saver`：87 passed
+日期：2026-07-01　　|　　`tests/test_saver`：92 passed
 
 ## 总体路线
 
@@ -37,7 +37,7 @@
 
 ### P4：Benchmark和复现
 
-- `saver_bench.py`支持smoke、matrix、final-matrix、compression-matrix和expansion-sweep。
+- `saver_bench.py`支持smoke、matrix、final-matrix、compression-matrix和expansion-sweep，模型ID、实际加载路径和served model name可分别配置。
 - Workload覆盖prefix_reuse、tier_stress、multi_round、prefix_fork、recency_trap、hot_prefix_then_noise等场景。
 - 正式对比模式聚焦saver-v2、lmcache-cpu和native。vLLMAPC只作为vLLM内部机制背景，不纳入最终正式对比。
 - `experiments/BENCHMARK_PITFALLS.md`记录AutoDL、vLLM、MLT、catalog、Ghost+FTRL和benchmark矩阵中的关键问题。

@@ -10,7 +10,7 @@ DDL-SAVER是一个面向AI推理负载的异构KV Cache存储管理系统。在G
 - `src/saver/` — 三级存储系统（coordinator、catalog、eviction engine、GPU copy adapters）
 - `src/integration/vllm/` — vLLM Connector适配层
 - `src/runtime/saver_bench.py` — benchmark入口
-- `tests/test_saver/` — 87个测试用例
+- `tests/test_saver/` — 92个测试用例
 
 ## 二、比赛评分指标（必须全部采集）
 
@@ -36,7 +36,7 @@ cd /path/to/proj21
 export PYTHONPATH=.:$PYTHONPATH
 
 # 验证环境
-python -m pytest tests/test_saver -q    # 必须87 passed
+python -m pytest tests/test_saver -q    # 必须92 passed
 nvidia-smi                              # AutoDL原生Linux检查GPU
 # 或
 /usr/lib/wsl/lib/nvidia-smi             # WSL2下检查GPU
@@ -62,7 +62,9 @@ python src/runtime/saver_bench.py [options]
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `--model` | str | `Qwen/Qwen3-4B` | 模型ID（主力4B，8B在24GB GPU OOM） |
+| `--model` | str | `Qwen/Qwen3-4B` | 逻辑模型ID，用于结果记录和OpenAI API请求 |
+| `--model-path` | str | 同`--model` | vLLM实际加载位置，可为HF模型ID、本地snapshot或模型目录 |
+| `--served-model-name` | str | `--model`最后一段 | vLLM对外暴露的OpenAI API模型名，通常无需手动指定 |
 | `--context-len` | int | — | 上下文长度（tokens） |
 | `--gpu-memory-utilization` / `--gpu` | float | — | GPU显存利用率 |
 | `--output-len` | int | — | 输出长度（tokens） |
@@ -103,6 +105,18 @@ python src/runtime/saver_bench.py [options]
 |------|------|
 | `--wsl` | WSL2环境适配（自动检测） |
 | `--enable-prefix-caching` | 启用vLLM APC（apc/native模式用） |
+
+#### 模型替换说明
+
+默认配置仍使用Qwen3-4B。替换模型时，优先保留`--model`作为稳定的逻辑ID，把本地路径写到`--model-path`：
+
+```bash
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
+  --model Qwen/Qwen3-4B \
+  --model-path /root/autodl-tmp/models/Qwen3-4B
+```
+
+矩阵测试可在`configs/benchmark.yaml`中使用`model_path`或`model_paths`。非Qwen模型建议在`model_params`中补齐KV几何和`model_mib`，否则benchmark只会从本地HuggingFace配置做保守推断，GPU压力估算可能不准。
 
 ### 3.4 Workload类型
 

@@ -75,6 +75,7 @@ connector_v2.py ──► CpuTensorPayloadStore ──► PinMemoryAllocator
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
+| 模型 | 默认`Qwen/Qwen3-4B` | `--model`记录逻辑ID，`--model-path`指定vLLM实际加载位置 |
 | CPU pool | 由benchmark配置控制 | 小池制造CPU压力，正式结果需标注配置 |
 | 强制驱逐间隔 | 由benchmark配置控制 | 用于维持Ghost+FTRL反馈 |
 | 驱逐比例 | 由benchmark配置控制 | 控制每轮候选逐出比例 |
@@ -87,7 +88,7 @@ connector_v2.py ──► CpuTensorPayloadStore ──► PinMemoryAllocator
 ## 已验证
 
 ```bash
-python -m pytest tests/test_saver -q     # 87 passed
+python -m pytest tests/test_saver -q     # 92 passed
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
 # 真实结果以当前commit和输出目录记录为准
 

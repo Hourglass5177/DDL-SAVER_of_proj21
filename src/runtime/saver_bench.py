@@ -28,6 +28,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -44,6 +45,8 @@ if str(_REPO_ROOT) not in sys.path:
 from src.integration.vllm.saver_workload import (
     SAVERWorkload,
     build_prefix_reuse_workload,
+    set_model_params,
+    set_tokenizer_model,
     build_tier_stress_workload as _build_tier_stress_workload,
     build_prefix_bomb_workload as _build_prefix_bomb_workload,
     build_anchor_loop_workload as _build_anchor_loop_workload,
@@ -83,32 +86,151 @@ _MODEL_BYTES_PER_TOKEN: dict[str, dict[str, Any]] = {
     },
 }
 
-def _model_params(model_id: str, yaml_model_params: dict = None) -> dict:
+def _model_key_candidates(model_id: str, model_path: str | None = None) -> list[str]:
+    """Return comparable keys for HF ids, local dirs and HF cache snapshots."""
+    candidates: list[str] = []
+    for raw in (model_id, model_path or ""):
+        if not raw:
+            continue
+        s = str(raw).strip()
+        if not s:
+            continue
+        candidates.append(s)
+        candidates.append(s.replace("--", "/"))
+        parts = Path(s).parts
+        for part in parts:
+            if part.startswith("models--"):
+                candidates.append(part.removeprefix("models--").replace("--", "/"))
+        if len(parts) >= 2:
+            candidates.append("/".join(parts[-2:]))
+        candidates.append(Path(s).name)
+    out: list[str] = []
+    seen: set[str] = set()
+    for c in candidates:
+        if c and c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
+
+
+def _model_key_matches(key: str, candidates: list[str]) -> bool:
+    return any(key in c or c in key for c in candidates)
+
+
+def _sum_local_weight_mib(model_ref: str) -> int:
+    """Best-effort local model weight size in MiB for capacity estimates."""
+    p = Path(model_ref).expanduser()
+    if not p.exists() or not p.is_dir():
+        return 0
+    patterns = ("*.safetensors", "pytorch_model*.bin", "model*.bin")
+    files: list[Path] = []
+    for pattern in patterns:
+        files.extend(p.glob(pattern))
+    total = sum(f.stat().st_size for f in files if f.is_file())
+    return int(total / (1024 * 1024)) if total > 0 else 0
+
+
+def _infer_model_params_from_config(model_ref: str) -> dict[str, Any] | None:
+    """Infer generic KV geometry from a local HuggingFace config.
+
+    This keeps non-Qwen models usable without adding a Python-side download
+    path.  ``model_mib`` is exact for local directories with weight shards and
+    otherwise left as 0, because the benchmark should not guess remote weight
+    size.
+    """
+    try:
+        from transformers import AutoConfig
+        cfg = AutoConfig.from_pretrained(
+            model_ref,
+            trust_remote_code=True,
+            local_files_only=True,
+        )
+        num_layers = int(getattr(cfg, "num_hidden_layers"))
+        num_heads = int(getattr(cfg, "num_attention_heads"))
+        num_kv_heads = int(getattr(cfg, "num_key_value_heads", num_heads))
+        head_dim = getattr(cfg, "head_dim", None)
+        if head_dim is None:
+            head_dim = int(getattr(cfg, "hidden_size")) // max(1, num_heads)
+        head_dim = int(head_dim)
+        model_mib = _sum_local_weight_mib(model_ref)
+        return {
+            "model_mib": model_mib,
+            "num_layers": num_layers,
+            "num_kv_heads": num_kv_heads,
+            "head_dim": head_dim,
+            "bytes_per_token": num_layers * num_kv_heads * head_dim * 2 * 2,
+        }
+    except Exception:
+        return None
+
+
+def _model_params(
+    model_id: str,
+    yaml_model_params: dict | None = None,
+    model_path: str | None = None,
+) -> dict:
     """Look up model parameters from YAML config first, then hardcoded table.
 
     Canonicalises model_id to handle HF-format names ('Qwen/Qwen3-4B'),
     local paths, and HF cache snapshots ('...models--Qwen--Qwen3-4B/...').
     """
-    # Normalise path-style model_id to HF-style for matching
-    def _norm(s: str) -> str:
-        # Convert HF cache path to HF model name
-        # ".../models--Org--Model/snapshots/hash" → "Org/Model"
-        # Also handles double-dash as fallback separator
-        return s.replace("--", "/")
-
-    model_norm = _norm(model_id)
-
+    candidates = _model_key_candidates(model_id, model_path)
     if yaml_model_params:
         for key, params in yaml_model_params.items():
-            if key in model_norm or model_norm in key:
+            if _model_key_matches(str(key), candidates):
                 return params
     for key, params in _MODEL_BYTES_PER_TOKEN.items():
-        if key in model_norm or model_norm in key:
+        if _model_key_matches(str(key), candidates):
             return params
+    for ref in (model_path, model_id):
+        if ref:
+            inferred = _infer_model_params_from_config(str(ref))
+            if inferred:
+                if inferred.get("model_mib", 0) <= 0:
+                    print(
+                        f"[WARNING] inferred KV geometry for {model_id}, "
+                        "but model weight size is unknown; set model_params.model_mib "
+                        "for accurate capacity estimates.",
+                        file=sys.stderr,
+                    )
+                return inferred
     import sys
     print(f"[WARNING] unknown model {model_id} — using 0.6B params as fallback", file=sys.stderr)
     fallback = yaml_model_params or _MODEL_BYTES_PER_TOKEN
     return fallback.get("Qwen/Qwen3-0.6B", _MODEL_BYTES_PER_TOKEN["Qwen/Qwen3-0.6B"])
+
+
+def _safe_model_slug(model_id: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(model_id).strip()).strip("-")
+    return slug or "model"
+
+
+def _default_served_model_name(model_id: str) -> str:
+    return _safe_model_slug(Path(str(model_id)).name).lower()
+
+
+def _resolve_model_path(args: argparse.Namespace, model_id: str | None = None) -> str:
+    """Resolve the actual vLLM load path while preserving logical model id."""
+    cfg = getattr(args, "_cfg", {}) or {}
+    model_id = model_id or getattr(args, "model", None) or cfg.get("model")
+    cli_path = getattr(args, "model_path", None)
+    if cli_path:
+        return str(cli_path)
+    model_paths = cfg.get("model_paths", {}) or {}
+    if model_id in model_paths:
+        return str(model_paths[model_id])
+    top_path = cfg.get("model_path")
+    if top_path and (model_id == cfg.get("model") or not cfg.get("model")):
+        return str(top_path)
+    return str(model_id)
+
+
+def _served_model_name(args: argparse.Namespace, model_id: str | None = None) -> str:
+    return str(
+        getattr(args, "served_model_name", None)
+        or (getattr(args, "_cfg", {}) or {}).get("served_model_name")
+        or _default_served_model_name(model_id or getattr(args, "model", "model"))
+    )
 
 
 def _cleanup_gpu() -> None:
@@ -185,12 +307,13 @@ def _gpu_mib() -> int:
 
 
 def _fillers_for_config(gpu_util: float, context_len: int, model_id: str,
-                        model_params_yaml: dict = None) -> int:
+                        model_params_yaml: dict = None,
+                        model_path: str | None = None) -> int:
     """Compute filler count to fill GPU KV cache leaving 2-block margin.
 
     Depends on gpu_util, context_len, and model bytes_per_token.
     """
-    mp = _model_params(model_id, model_params_yaml)
+    mp = _model_params(model_id, model_params_yaml, model_path=model_path)
     gpu_mib = _gpu_mib()
     gpu_cache_bytes = gpu_util * gpu_mib * 1024 * 1024
     model_bytes = mp["model_mib"] * 1024 * 1024
@@ -207,6 +330,8 @@ def _fillers_for_config(gpu_util: float, context_len: int, model_id: str,
 
 def _build_server_cmd(
     model: str,
+    model_path: str | None,
+    served_model_name: str,
     port: int,
     max_model_len: int,
     gpu_util: float,
@@ -227,14 +352,15 @@ def _build_server_cmd(
     saver_params: dict of SAVER strategy engine parameters (from YAML config)
     model_params: dict of per-model hardware parameters (bytes_per_token, etc.)
     """
-    served = model.split("/")[-1].lower()
+    load_model = model_path or model
+    served = served_model_name
     # Build compression config dict for the selected preset
     cc = _compression_config_for_preset(compression_preset) if enable_compression else {}
 
     if wsl:
         cmd = [
             sys.executable, "-m", "src.runtime._vllm_serve_wsl",
-            model,
+            load_model,
             "--port", str(port),
             "--max-model-len", str(max_model_len),
             "--gpu-memory-utilization", str(gpu_util),
@@ -245,7 +371,7 @@ def _build_server_cmd(
     else:
         cmd = [
             sys.executable, "-m", "vllm.entrypoints.openai.api_server",
-            "--model", model,
+            "--model", load_model,
             "--port", str(port),
             "--max-model-len", str(max_model_len),
             "--gpu-memory-utilization", str(gpu_util),
@@ -329,9 +455,13 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     cfg = getattr(args, '_cfg', {})
     saver_params = cfg.get("saver_params", {})
     model_params_yaml = cfg.get("model_params", {})
-    mp = _model_params(args.model, model_params_yaml)
+    model_path = _resolve_model_path(args)
+    served_model_name = _served_model_name(args)
+    mp = _model_params(args.model, model_params_yaml, model_path=model_path)
     cmd = _build_server_cmd(
         model=args.model,
+        model_path=model_path,
+        served_model_name=served_model_name,
         port=args.port,
         max_model_len=args.max_model_len,
         gpu_util=args.gpu_memory_utilization,
@@ -346,6 +476,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         saver_params=saver_params,
         model_params=mp,
     )
+    print(f"[bench] Model: id={args.model} load={model_path} served={served_model_name}", flush=True)
     env = os.environ.copy()
     env["PYTHONPATH"] = str(_REPO_ROOT)
     # AutoDL is in China — huggingface.co blocked by GFW, use domestic mirror.
@@ -769,6 +900,12 @@ async def _run_workload_phases(
 async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     """Run a single benchmark configuration."""
     print(".", end="", flush=True)  # heartbeat: sandbox idle-kill guard
+    model_path = _resolve_model_path(args)
+    served_model = _served_model_name(args)
+    set_tokenizer_model(model_path)
+    yaml_mp = getattr(args, '_cfg', {}).get('model_params', {})
+    mp = _model_params(args.model, yaml_mp, model_path=model_path)
+    set_model_params(args.model, mp)
     # Build workload — select by type
     wl_type = getattr(args, "workload", "prefix_reuse")
     if wl_type == 'tier_stress':
@@ -825,9 +962,9 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
 
     else:  # prefix_reuse (default)
         from src.integration.vllm.saver_workload import build_prefix_reuse_workload
-        yaml_mp = getattr(args, '_cfg', {}).get('model_params', {})
         fillers = _fillers_for_config(
-            args.gpu_memory_utilization, args.context_len, args.model, yaml_mp
+            args.gpu_memory_utilization, args.context_len, args.model, yaml_mp,
+            model_path=model_path,
         )
         workload = build_prefix_reuse_workload(
             filler_tokens=args.context_len,
@@ -837,7 +974,6 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
 
     # Compute max GPU tokens for context extension metric
     yaml_mp = getattr(args, '_cfg', {}).get('model_params', {})
-    mp = _model_params(args.model, yaml_mp)
     gpu_mib = _gpu_mib()
     gpu_cache_bytes = args.gpu_memory_utilization * gpu_mib * 1024 * 1024
     model_bytes = mp["model_mib"] * 1024 * 1024
@@ -845,7 +981,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     max_gpu_tokens = int(kv_cache_bytes / mp["bytes_per_token"]) if kv_cache_bytes > 0 else 4096
 
     metrics = SAVERMetricsCollector(
-        output_dir=f"experiments/results/{args.model.split('/')[-1]}_{args.context_len}_{args.gpu_memory_utilization}",
+        output_dir=f"experiments/results/{_safe_model_slug(args.model)}_{args.context_len}_{args.gpu_memory_utilization}",
         max_gpu_tokens=max_gpu_tokens,
     )
 
@@ -857,12 +993,11 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     pre_sys = _collect_system_metrics(server_pid=getattr(args, '_server_pid', 0))
     t_start = time.perf_counter()
 
-    model_name = args.model.split("/")[-1].lower()
     timeout = aiohttp.ClientTimeout(total=600, connect=10, sock_read=300)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         phase_result = await _run_workload_phases(
             session, f"http://127.0.0.1:{args.port}",
-            workload, model_name, args.output_len, metrics,
+            workload, served_model, args.output_len, metrics,
         )
 
     # Post-benchmark metrics — all 5 competition dimensions
@@ -889,6 +1024,8 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     return {
         "config": {
             "model": args.model,
+            "model_path": model_path if model_path != args.model else "",
+            "served_model_name": served_model,
             "context_len": args.context_len,
             "gpu_util": args.gpu_memory_utilization,
             "output_len": args.output_len,
@@ -1018,7 +1155,9 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             # Compute available KV blocks and adjust max_num_seqs
                             # to avoid OOM instead of skipping configs.
                             yaml_mp = cfg.get("model_params", {})
-                            mp = _model_params(model, yaml_mp)
+                            model_path = _resolve_model_path(args, model)
+                            served_model = _served_model_name(args, model)
+                            mp = _model_params(model, yaml_mp, model_path=model_path)
                             gpu_cache_mib = gpu_util * _gpu_mib()
                             kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
                             kv_cache_bytes = kv_cache_mib * 1024 * 1024
@@ -1036,6 +1175,8 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 complete_key = _key(model, wl, clen, gpu_util, olen, mode)
                                 all_results.append({
                                     "config": {"model": model, "workload": wl,
+                                               "model_path": model_path if model_path != model else "",
+                                               "served_model_name": served_model,
                                                "context_len": clen, "gpu_util": gpu_util,
                                                "output_len": olen, "connector_mode": mode,
                                                "num_fillers": 0},
@@ -1049,6 +1190,8 @@ async def _run_matrix(args: argparse.Namespace) -> None:
 
                             row_args = argparse.Namespace(
                                 model=model, context_len=clen,
+                                model_path=model_path,
+                                served_model_name=served_model,
                                 gpu_memory_utilization=gpu_util, output_len=olen,
                                 connector_mode=mode,
                                 workload=wl,
@@ -1108,6 +1251,8 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 errors += 1
                                 all_results.append({
                                     "config": {"model": model, "workload": wl,
+                                               "model_path": model_path if model_path != model else "",
+                                               "served_model_name": served_model,
                                                "context_len": clen, "gpu_util": gpu_util,
                                                "output_len": olen, "connector_mode": mode,
                                                "num_fillers": 0},
@@ -1151,6 +1296,8 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 errors += 1
                                 all_results.append({
                                     "config": {"model": model, "workload": wl,
+                                               "model_path": model_path if model_path != model else "",
+                                               "served_model_name": served_model,
                                                "context_len": clen, "gpu_util": gpu_util,
                                                "output_len": olen, "connector_mode": mode,
                                                "num_fillers": 0},
@@ -1246,6 +1393,8 @@ async def _run_context_expansion_sweep(args: argparse.Namespace) -> None:
     gpu_util = float(getattr(args, 'gpu_memory_utilization', 0.45))
     olen = int(getattr(args, 'output_len', 16))
     model = getattr(args, 'model', 'Qwen/Qwen3-4B')
+    model_path = _resolve_model_path(args, model)
+    served_model = _served_model_name(args, model)
 
     output_dir = Path(getattr(args, 'output_dir', '') or 'experiments/results')
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1261,6 +1410,8 @@ async def _run_context_expansion_sweep(args: argparse.Namespace) -> None:
             # Skip if clearly OOM (based on GPU util)
             row_args = argparse.Namespace(
                 model=model, context_len=clen,
+                model_path=model_path,
+                served_model_name=served_model,
                 gpu_memory_utilization=gpu_util, output_len=olen,
                 connector_mode=mode,
                 workload="multi_round",
@@ -1279,7 +1430,7 @@ async def _run_context_expansion_sweep(args: argparse.Namespace) -> None:
 
             # Quick OOM estimate
             yaml_mp = cfg.get("model_params", {})
-            mp = _model_params(model, yaml_mp)
+            mp = _model_params(model, yaml_mp, model_path=model_path)
             gpu_mib = gpu_util * _gpu_mib()
             kv_cache_mib = max(0, gpu_mib - mp["model_mib"])
             avail_blocks = int(kv_cache_mib * 1024 * 1024 / mp["bytes_per_token"]) // 16
@@ -1421,7 +1572,9 @@ async def _run_compression_matrix(args: argparse.Namespace) -> None:
                                 continue
 
                             yaml_mp = cfg.get("model_params", {})
-                            mp = _model_params(model, yaml_mp)
+                            model_path = _resolve_model_path(args, model)
+                            served_model = _served_model_name(args, model)
+                            mp = _model_params(model, yaml_mp, model_path=model_path)
                             gpu_cache_mib = gpu_util * _gpu_mib()
                             kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
                             kv_cache_bytes = kv_cache_mib * 1024 * 1024
@@ -1437,6 +1590,8 @@ async def _run_compression_matrix(args: argparse.Namespace) -> None:
                                 skipped += 1
                                 all_results.append({
                                     "config": {"model": model, "workload": wl,
+                                               "model_path": model_path if model_path != model else "",
+                                               "served_model_name": served_model,
                                                "context_len": clen, "gpu_util": gpu_util,
                                                "output_len": olen, "connector_mode": "saver-v2",
                                                "compression": cpreset, "num_fillers": 0},
@@ -1450,6 +1605,8 @@ async def _run_compression_matrix(args: argparse.Namespace) -> None:
 
                             row_args = argparse.Namespace(
                                 model=model, context_len=clen,
+                                model_path=model_path,
+                                served_model_name=served_model,
                                 gpu_memory_utilization=gpu_util, output_len=olen,
                                 connector_mode="saver-v2",
                                 workload=wl,
@@ -1485,6 +1642,8 @@ async def _run_compression_matrix(args: argparse.Namespace) -> None:
                                 errors += 1
                                 all_results.append({
                                     "config": {"model": model, "workload": wl,
+                                               "model_path": model_path if model_path != model else "",
+                                               "served_model_name": served_model,
                                                "context_len": clen, "gpu_util": gpu_util,
                                                "output_len": olen, "connector_mode": "saver-v2",
                                                "compression": cpreset, "num_fillers": 0},
@@ -1522,6 +1681,8 @@ async def _run_compression_matrix(args: argparse.Namespace) -> None:
                                 errors += 1
                                 all_results.append({
                                     "config": {"model": model, "workload": wl,
+                                               "model_path": model_path if model_path != model else "",
+                                               "served_model_name": served_model,
                                                "context_len": clen, "gpu_util": gpu_util,
                                                "output_len": olen, "connector_mode": "saver-v2",
                                                "compression": cpreset, "num_fillers": 0},
@@ -1574,6 +1735,12 @@ def _parse_args():
                    help="YAML config file (default: configs/benchmark.yaml)")
     # CLI overrides (all None = read from config)
     p.add_argument("--model", default=None)
+    p.add_argument("--model-path", default=None,
+                   help="Actual HuggingFace id or local path loaded by vLLM. "
+                        "Defaults to --model/config model.")
+    p.add_argument("--served-model-name", default=None,
+                   help="OpenAI API model name exposed by vLLM. Defaults to "
+                        "the basename of --model.")
     p.add_argument("--context-len", type=int, default=None)
     p.add_argument("--gpu-memory-utilization", "--gpu", type=float, default=None)
     p.add_argument("--output-len", type=int, default=None)
@@ -1650,7 +1817,9 @@ def main():
             pass
 
     if args.smoke:
-        # Override with minimal config for quick testing (1.7B on 8GB)
+        # Override with minimal config for quick correctness testing.
+        # Keep args.model/model_path from CLI or config so smoke can test
+        # non-default models.
         args.workload = "prefix_reuse"  # fast correctness, not pressure
         args.context_len = 1024
         args.gpu_memory_utilization = 0.65

@@ -27,18 +27,24 @@ for i, wl in enumerate(WLS):
                     label = f"[{n}/{total}] {mode} ctx={ctx} gpu={gpu} out={out}"
                     print(f"{label} ...", flush=True, end=" ")
                     t1 = time.time()
+                    cmd = [
+                        sys.executable, str(REPO / "src/runtime/saver_bench.py"),
+                        "--model", CFG["model"],
+                        "--context-len", str(ctx),
+                        "--gpu-memory-utilization", str(gpu),
+                        "--output-len", str(out),
+                        "--connector-mode", mode,
+                        "--workload", wl,
+                        "--lmcache-cpu-gb", str(CFG.get("cpu_pool_gb", 0.032)),
+                        "--port", str(18950 + (n % 40)),
+                        "--config", str(REPO / "configs/benchmark.yaml"),
+                    ]
+                    if CFG.get("model_path"):
+                        cmd.extend(["--model-path", str(CFG["model_path"])])
+                    if CFG.get("served_model_name"):
+                        cmd.extend(["--served-model-name", str(CFG["served_model_name"])])
                     proc = subprocess.run(
-                        [sys.executable, str(REPO / "src/runtime/saver_bench.py"),
-                         "--model", CFG["model"],
-                         "--context-len", str(ctx),
-                         "--gpu-memory-utilization", str(gpu),
-                         "--output-len", str(out),
-                         "--connector-mode", mode,
-                         "--workload", wl,
-                         "--lmcache-cpu-gb", str(CFG.get("cpu_pool_gb", 0.032)),
-                         "--port", str(18950 + (n % 40)),
-                         "--config", str(REPO / "configs/benchmark.yaml"),
-                         ],
+                        cmd,
                         capture_output=True, text=True, timeout=300,
                         cwd=str(REPO),
                         env={**__import__('os').environ, "PYTHONPATH": str(REPO)},

@@ -19,7 +19,7 @@
 ## 当前状态
 
 - 主线Connector：`SAVERConnectorV2`
-- 主线测试：`python -m pytest tests/test_saver -q`，当前87 passed
+- 主线测试：`python -m pytest tests/test_saver -q`，当前92 passed
 - 主线benchmark：`src/runtime/saver_bench.py`
 - 核心文档：`README.md`、`docs/design.md`、`docs/reproduction.md`、`experiments/EXPERIMENT_GUIDE.md`
 - 问题记录：`experiments/BENCHMARK_PITFALLS.md`
@@ -32,3 +32,9 @@
 - 删除旧实验结果样例、agent说明文件和过期临时规划文档。
 - 保留`archive/legacy/`作为历史参考，不再把早期探索文件混入主线。
 - `docs/ai-usage/README.md`更新为AI辅助开发过程披露。
+
+2026-07-01补充benchmark模型可配置能力：
+
+- `saver_bench.py`区分逻辑模型ID、vLLM加载路径和served model name。
+- 新增`--model-path`、`--served-model-name`和`configs/benchmark.yaml`中的`model_path/model_paths`说明。
+- workload tokenizer和压力估算改为优先使用实际模型路径及推断出的KV几何。

@@ -13,7 +13,7 @@ conda activate proj21-vllm
 ## 测试
 
 ```bash
-python -m pytest tests/test_saver -q     # 87 passed
+python -m pytest tests/test_saver -q     # 92 passed
 ```
 
 ## WSL2 与 AutoDL 命令差异
@@ -31,11 +31,18 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --model Qwen
 
 ## 真实vLLM测试
 
-主力模型: Qwen3-4B (8GB)。8B模型在24GB GPU上OOM（vLLM V1额外开销），已删除。
+默认主力模型: Qwen3-4B (8GB)。8B模型在24GB GPU上OOM（vLLM V1额外开销），已删除。
+
+模型不是硬编码。`--model`是逻辑模型ID，用于结果记录和OpenAI API请求；`--model-path`是vLLM实际加载位置，可以是HuggingFace模型ID、本地snapshot目录或自定义模型目录。默认不传`--model-path`，此时直接加载`--model`。
 
 ```bash
 # smoke (快速正确性)
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --model Qwen/Qwen3-4B
+
+# 使用本地模型目录
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
+  --model Qwen/Qwen3-4B \
+  --model-path /root/autodl-tmp/models/Qwen3-4B
 
 # v1对照
 python src/runtime/saver_bench.py --smoke --connector-mode saver --model Qwen/Qwen3-4B
@@ -53,6 +60,17 @@ python src/runtime/saver_bench.py --matrix --quick
 python src/runtime/saver_bench.py --final-matrix
 python src/runtime/saver_bench.py --expansion-sweep
 ```
+
+矩阵运行可在`configs/benchmark.yaml`中配置：
+
+```yaml
+model: Qwen/Qwen3-4B
+# model_path: /root/autodl-tmp/models/Qwen3-4B
+# model_paths:
+#   "Qwen/Qwen3-4B": /root/autodl-tmp/models/Qwen3-4B
+```
+
+非Qwen模型建议同时在`model_params`里补充`model_mib`、`num_layers`、`num_kv_heads`、`head_dim`和`bytes_per_token`。如果本地目录含HuggingFace`config.json`，benchmark会尝试自动推断KV几何；若无法确定权重大小，会提示补充`model_mib`以保证GPU压力估算准确。
 
 ## Qwen3-4B 压力调校
 
