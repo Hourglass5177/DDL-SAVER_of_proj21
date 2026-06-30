@@ -1028,7 +1028,7 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             # SAVER can serve prefix from CPU; warm requests only need
                             # decode-space in GPU (olen blocks + headroom).
                             # Non-SAVER modes need full context blocks in GPU.
-                            min_blocks = (olen // 16 + 4) if mode in ("saver-v2", "saver") else (context_blocks + 2)
+                            min_blocks = (olen // 16 + 4) if mode in ("saver-v2", "saver", "lmcache-cpu") else (context_blocks + 2)
                             if available_blocks < min_blocks:
                                 print(f"[matrix] SKIP ctx={clen} gpu={gpu_util} mode={mode} — "
                                       f"need {min_blocks} blocks, have {available_blocks}")
@@ -1284,7 +1284,7 @@ async def _run_context_expansion_sweep(args: argparse.Namespace) -> None:
             kv_cache_mib = max(0, gpu_mib - mp["model_mib"])
             avail_blocks = int(kv_cache_mib * 1024 * 1024 / mp["bytes_per_token"]) // 16
             # SAVER serves prefix from CPU → GPU only needs decode space
-            need_blocks = (olen // 16 + 4) if mode in ("saver-v2", "saver") else (clen // 16 + 2)
+            need_blocks = (olen // 16 + 4) if mode in ("saver-v2", "saver", "lmcache-cpu") else (clen // 16 + 2)
             if avail_blocks < need_blocks:
                 print(f"[expansion-sweep] SKIP {mode} ctx={clen} — need {need_blocks} blocks, have {avail_blocks}")
                 all_results.append({
