@@ -1,66 +1,64 @@
-# 开发计划
+# 开发计划与当前状态
 
-日期：2026-07-01　　|　　87 passed
+日期：2026-07-01　　|　　`tests/test_saver`：87 passed
 
-## 当前原则
+## 总体路线
 
-SAVER-on-LMCache主线：LMCache提供存储管线（数据面），SAVER提供策略引擎（控制面）。核心差异化：Ghost+FTRL在线学习驱逐、三级全链路、KV Cache压缩、可解释8维评分。
+项目采用“真实系统优先”的开发路线：先通过vLLMConnector跑通真实Qwen推理，再逐步加入三级存储、策略学习、压缩和benchmark矩阵。早期模拟器、旧策略插件和旧测试脚本已归档到`archive/legacy/`，当前主线集中在`src/integration/vllm/`、`src/saver/`、`src/runtime/saver_bench.py`和`tests/test_saver/`。
 
-## P0：核心系统 ✅
+## 已完成工作
 
-- `python -m pytest -q`：**87 passed**
-- Ghost+FTRL闭环激活
-- MLT D2H bulk save 启用
-- 准入门控修复（BUG 22）
-- SAVER load 路径验证通过
-- 三级存储：GPU→CPU ✅ / CPU→SSD ✅ / SSD→CPU（高ctx触发）
+### P0：真实vLLM集成
 
-## P0.5：KV Cache压缩 ✅
+- 基于`KVConnectorBase_V1`实现SAVERConnector和SAVERConnectorV2。
+- 不修改vLLM源码，通过Connector接口完成save/load、metadata传递和scheduler侧命中判断。
+- 建立BlockKey、payload store、catalog和request lifecycle的完整链路。
 
-队友沈茜琳开发。已接入管线，per_tensor 8-bit 默认。
+### P1：三级存储控制面
 
-## P1：Benchmark ✅
+- `SAVERCatalog`作为KV对象状态机，记录GPU_READY、CPU_READY、SSD_READY、迁移中和已逐出状态。
+- `SAVERCoordinator`根据catalog和payload store执行CPU压力驱逐、强制驱逐和CPU到SSD降级。
+- `MovementScheduler`提供异步迁移队列，`TieredStorageManager`保留GPU/CPU/SSD底层读写能力。
 
-- 8种workload含3种对抗模式
-- Phase B 核心矩阵 128配置完成
-- Phase C 压缩矩阵 80配置完成
-- `--final-matrix` 决赛综合矩阵（上下文扩展）
-- `--expansion-sweep` 上下文扩展倍数
-- 4核心指标 + 5维度采集
+### P2：数据面优化
 
-## P2：团队协作 ✅
+- `CpuTensorPayloadStore`替代热路径`.pt`文件，支持packed payload、PinMemoryAllocator、LRU和pin。
+- packed`KV_2LTD`布局支持多层KV一次传输。
+- H2D load路径具备MLT、packed unpack和BatchedCppCopyAdapter三级fallback。
+- D2H save路径支持MLTbulk save，避免前向过程中大量逐层`.cpu()`同步。
 
-- 李金轩加载策略（MLT H2D、pin同步、batch transfer）
-- 沈茜琳压缩模块
-- 高致远系统主线（驱逐管线、benchmark、GPU copy adapter）
+### P3：策略和压缩
 
-## P3：消融实验 ✅
+- GhostTracker和FTRLLearner改为进程级共享，解决vLLMscheduler/worker实例隔离。
+- 8维可解释评分覆盖shared、complete、chain、recency、frequency、cost、phase和size。
+- 准入门控基于CPU/GPU压力和复用概率决定是否保存。
+- 低GPU压力下退化为确定性LRU，保证正确性和可复现性。
+- 压缩模块支持per_tensor、per_channel、per_token和KIVI风格量化，默认使用per_tensor8-bit对称量化。
 
-multi_round ctx=2048 gpu=0.40：baseline / -ghost_ftrl / -admission / -force_eviction / -mlt
+### P4：Benchmark和复现
 
-## P4：比赛材料
+- `saver_bench.py`支持smoke、matrix、final-matrix、compression-matrix和expansion-sweep。
+- Workload覆盖prefix_reuse、tier_stress、multi_round、prefix_fork、recency_trap、hot_prefix_then_noise等场景。
+- 对比模式包括saver-v2、saver、lmcache-cpu、apc和native。
+- `experiments/BENCHMARK_PITFALLS.md`记录AutoDL、vLLM、MLT、catalog、Ghost+FTRL和benchmark矩阵中的关键问题。
 
-- ✅ Phase B/C 矩阵完成
-- ✅ 消融实验
-- 🔄 决赛矩阵（上下文扩展）
-- ⬜ 对抗场景完整重跑
-- ⬜ 数据可视化（队友）
-- ⬜ 比赛PPT + 演示视频
+## 当前材料任务
 
-## 关键修复时间线
+- README已经按比赛报告结构重写，最终数据部分等待队友统一分析后补充。
+- `docs/ai-usage/README.md`用于披露AI辅助开发过程。
+- `docs/reproduction.md`和`experiments/EXPERIMENT_GUIDE.md`作为测试复现入口。
+- `docs/progress/README.md`保留压缩后的阶段性进展索引，详细历史记录放在`archive/legacy/`。
 
-| 日期 | 修复 |
-|------|------|
-| 06-29 | BUG 9-13: AutoTokenizer hang, matrix缩进, block_hash截断, GhostTracker共享 |
-| 06-30 | BUG 14-18: Packed buffer, MLT kernel, admission, GPU饱和 |
-| 06-30 | BUG 19: warmTTFT 25x + 低GPU exact_match |
-| 06-30 | BUG 20: Ghost+FTRL 三重阻断 |
-| 06-30 | BUG 21: load路径 + MLT D2H save + catalog (6项) |
-| 07-01 | BUG 22: admission gate + SAVER load verify + benchmark tuning |
-| 07-01 | 决赛冲刺：per_tensor压缩、--final-matrix、上下文扩展 |
+## 后续待补
 
-## 不做
+1. 队友完成最终矩阵数据清洗、图表和结论。
+2. 将最终冷TTFT、温TTFT、吞吐、命中率、上下文扩展倍数和系统开销填入README。
+3. 根据最终数据同步PPT、视频脚本和答辩材料。
+4. 决赛提交前在AutoDL原生Linux重新执行一次`tests/test_saver`和关键smoke，记录commit、命令和输出目录。
 
-- 不修改vLLM源码
-- 不把LMCache收益写成SAVER收益
-- 不用TTFT比（统计幻觉）
+## 不做事项
+
+- 不修改vLLM源码。
+- 不把LMCache策略路径收益写成SAVER收益。
+- 不把vLLMAPC的`cached_tokens`直接当作SAVER命中率。
+- 不引用未经清洗的旧矩阵结果作为最终结论。

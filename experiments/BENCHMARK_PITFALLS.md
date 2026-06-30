@@ -449,7 +449,7 @@ LMCache 避免了根因 A：使用 ``multi_layer_kv_transfer`` 在专用流上�
 3. `HF_ENDPOINT=https://hf-mirror.com` — 设置 HF 镜像（`_start_server` 已自动设置）
 4. `HF_HOME` 指向 coder 可写的 `.hf_cache/` 目录（`_start_server` 已自动设置）
 5. **确认 `saver_workload.py` 的 tokenizer 使用 `local_files_only=True`** — 防止客户端进程网络下载卡死
-6. `python -m pytest tests/test_saver -q` — 85 passed
+6. `python -m pytest tests/test_saver -q` — 87 passed
 7. 确认 `max_model_len=clen+olen+64`（非 +512）— 否则 GPU 不饱和
 8. 确认 `GhostTracker` 为 class-level 共享（`SAVEREvictionEngine._shared_ghosts`）
 9. 启动 benchmark 后，**不要再手动 kill 任何进程**

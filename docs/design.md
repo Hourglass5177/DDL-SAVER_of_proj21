@@ -13,8 +13,8 @@ vLLM 0.23.0
         v
 src/integration/vllm/
   SAVERConnectorV2 (默认) / SAVERConnector (v1基线)
-  save → AsyncSaver → CpuTensorPayloadStore (direct packed KV_2LTD)
-  load  → multi_layer_kv_transfer(原生Linux默认同步) / packed unpack / BatchedCppCopyAdapter fallback
+  save → AsyncSaver / MLT D2H bulk save → CpuTensorPayloadStore (packed KV_2LTD)
+  load  → multi_layer_kv_transfer / packed unpack / BatchedCppCopyAdapter fallback
         |
         v
 src/saver/
@@ -31,19 +31,19 @@ src/saver/
 ## 关键路径
 
 ### 保存
-1. vLLM worker 调用 `save_kv_layer()` → AsyncSaver 后台线程
-2. `CpuTensorPayloadStore` 直接写入 `KV_2LTD` packed buffer (PinMemoryAllocator)
-3. `_record_async_persist_success` → catalog.mark_layer_ready + coordinator.on_block_created
-4. Coordinator 记录 block metadata (token_start, created_at_step)
+1. vLLM worker 调用 `save_kv_layer()`，对已存储block直接跳过，避免warm请求重复保存。
+2. 常规路径由`AsyncSaver`后台保存；原生Linux可启用MLTD2Hbulk save，在`wait_for_save()`中一次性搬运多层KV。
+3. `CpuTensorPayloadStore`优先保存packed`KV_2LTD`buffer，fallback为per-layer entry。
+4. `_record_async_persist_success`或bulk save完成后更新catalog和coordinator metadata。
 
 ### 命中
 1. Scheduler 通过 `SAVERCatalog.count_complete_prefix` 查找可用block
 2. 只有完整loadable block才返回正命中
 
 ### 加载
-1. Worker 侧 `start_load_kv()` 优先读取 packed `KV_2LTD` payload。
-2. 原生Linux默认走 LMCache-derived `multi_layer_kv_transfer`，默认同步等待kernel完成，避免未完成回填被当成正命中；WSL2默认关闭MLT。
-3. MLT失败或未命中packed时，fallback到packed unpack，再fallback到per-layer `BatchedCppCopyAdapter`。
+1. Worker 侧 `start_load_kv()`优先读取packed`KV_2LTD`payload。
+2. 原生Linux可走LMCache-derived`multi_layer_kv_transfer`，默认同步等待kernel完成，避免未完成回填被当成正命中；WSL2默认关闭MLT。
+3. MLT失败或未命中packed时，fallback到packed unpack，再fallback到per-layer`BatchedCppCopyAdapter`。
 4. 加载后记录 block access → coordinator.on_block_accessed → ghost检测。
 5. Ghost命中 → FTRL权重更新。
 
@@ -75,24 +75,24 @@ connector_v2.py ──► CpuTensorPayloadStore ──► PinMemoryAllocator
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
-| CPU pool | 32MB | 精简式微型池→强制溢出 |
-| 强制驱逐间隔 | 2 coordinator步 | 高频驱逐→充沛ghost反馈 |
-| 驱逐比例 | 25%/次 | 每次驱逐1/4候选块 |
+| CPU pool | 由benchmark配置控制 | 小池制造CPU压力，正式结果需标注配置 |
+| 强制驱逐间隔 | 由benchmark配置控制 | 用于维持Ghost+FTRL反馈 |
+| 驱逐比例 | 由benchmark配置控制 | 控制每轮候选逐出比例 |
 | packed payload | 默认开启 | save端直接写`KV_2LTD`，不依赖`wait_for_save`二次pack |
-| MLT | Linux默认开启，WSL2默认关闭 | 默认同步；`async_multi_layer_transfer=true`仅用于消融 |
+| MLT | Linux可启用，WSL2默认关闭 | 默认同步；`async_multi_layer_transfer=true`仅用于消融 |
 | FTRL eta | 0.10 | 学习率 |
 | 冷启动探索 | ε=0.15, 前100步 | epsilon-greedy |
-| PROTECTION_STEPS | 1 | 新建块保护窗口 |
+| PROTECTION_STEPS | 由benchmark配置控制 | 新建块保护窗口 |
 
 ## 已验证
 
 ```bash
-python -m pytest -q     # 85 passed
+python -m pytest tests/test_saver -q     # 87 passed
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
-# 12/12 success, exact_match=true, pt_files_added=0
+# 真实结果以当前commit和输出目录记录为准
 
 python src/runtime/saver_bench.py --workload tier_stress --connector-mode saver-v2
-# eviction=4, demote=4, ghost=8, ftrl=8, 精确匹配
+# 用于验证GPU→CPU→SSD链路和策略指标
 ```
 
 ## 第三方边界

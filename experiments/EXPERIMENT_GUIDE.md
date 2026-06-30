@@ -10,7 +10,7 @@ DDL-SAVER是一个面向AI推理负载的异构KV Cache存储管理系统。在G
 - `src/saver/` — 三级存储系统（coordinator、catalog、eviction engine、GPU copy adapters）
 - `src/integration/vllm/` — vLLM Connector适配层
 - `src/runtime/saver_bench.py` — benchmark入口
-- `tests/test_saver/` — 85个测试用例
+- `tests/test_saver/` — 87个测试用例
 
 ## 二、比赛评分指标（必须全部采集）
 
@@ -36,7 +36,7 @@ cd /path/to/proj21
 export PYTHONPATH=.:$PYTHONPATH
 
 # 验证环境
-python -m pytest tests/test_saver -q    # 必须85 passed
+python -m pytest tests/test_saver -q    # 必须87 passed
 nvidia-smi                              # AutoDL原生Linux检查GPU
 # 或
 /usr/lib/wsl/lib/nvidia-smi             # WSL2下检查GPU
@@ -144,7 +144,7 @@ python src/runtime/saver_bench.py [options]
 
 ```bash
 # 1. 测试通过
-python -m pytest -q                          # 必须85 passed
+python -m pytest tests/test_saver -q          # 必须87 passed
 
 # 2. 快速smoke（1个配置，约3分钟）
 # AutoDL原生Linux:
@@ -237,7 +237,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 5. **真实感文本**：15段手写技术段落（~200词/段），覆盖KV Cache、GPU、vLLM、分布式、ML等领域，比机械重复更接近真实场景
 6. **精确计量**：使用Qwen3 tokenizer实际编码计算token数，而非字符÷4估算
 
-### 5.3 Benchamark配置原则
+### 5.3 Benchmark配置原则
 
 1. GPU利用率应该覆盖低/中/高（0.55/0.65/0.75）
 2. 上下文长度应该覆盖小/中/大（2048/4096/8192）
@@ -253,7 +253,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 | RAM | 16GB | **90GB** |
 | SSD | 本地NVMe | **7TB NVMe** |
 | GPU驱动 | WDDM（半虚拟化） | 原生CUDA驱动 580.82 (CUDA 13.0) |
-| multi_layer_kv_transfer | **不可用**（CUDA hang），自动关闭 | **已绕过**（CUDA 13.0+r580 hang），改BatchedCppCopyAdapter |
+| multi_layer_kv_transfer | 默认关闭 | 原生Linux可启用，默认同步并保留unpack/BatchedCppCopyAdapter fallback |
 | GPU清理 | 需要多轮fuser+pgrep杀进程 | 通常fuser -k就够了 |
 | 模型加载 | 较慢 | 较快 |
 | nvidia-smi | `/usr/lib/wsl/lib/nvidia-smi` | `nvidia-smi` |

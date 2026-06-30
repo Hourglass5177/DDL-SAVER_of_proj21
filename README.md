@@ -1,73 +1,288 @@
-# DDL-SAVER：面向AI推理负载的异构KVCache存储管理
+# DDL-SAVER：面向AI推理负载的异构KVCache存储管理系统
 
-2026年全国大学生计算机系统能力大赛OS功能挑战赛道，赛题`proj21`。
+本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-## 核心设计
+DDL-SAVER的目标是在不修改vLLM源码的前提下，为大模型推理过程中的KVCache构建GPU-CPU-SSD三级异构存储管理系统。系统通过可解释的SAVER策略引擎、Ghost+FTRL在线学习驱逐、准入门控、批量GPU传输和KVCache压缩，在显存受限场景下提升长上下文和共享前缀负载的可复用能力。
 
-SAVER-on-LMCache：LMCache提供存储管线（数据面），SAVER提供策略引擎（控制面）——Ghost+FTRL在线学习驱逐、三级全链路、KV Cache压缩、可解释8维评分。
+## 1.目标描述与项目概述
 
+现代LLM推理的KVCache随上下文长度线性增长。在agent、工具调用、长文档问答和多轮对话场景中，KVCache可能成为比模型权重更紧张的显存资源。赛题要求系统能够理解KVCache访问模式，基于模型结构和输入特征自适应迁移，并以透明方式接入主流推理框架。
+
+DDL-SAVER围绕这个要求实现了四个核心能力：
+
+- 透明集成：基于vLLM`KVConnectorBase_V1`实现out-of-treeConnector，不修改vLLM源码。
+- 三级存储：在GPU显存、CPU页锁定内存和SSD之间跟踪、迁移和回填KVblock。
+- 策略引擎：使用8维可解释特征、Ghost队列和FTRL在线学习决定准入、保护、驱逐和降级。
+- 数据面优化：使用packed`KV_2LTD`布局、LMCache-derived`multi_layer_kv_transfer`和C++批量`cudaMemcpyAsync`降低传输开销。
+
+当前主线是`SAVERConnectorV2`，它复用LMCache成熟的数据面思想，同时保留自研SAVER控制面。LMCache提供了值得借鉴的内存对象和GPU传输边界，SAVER负责策略、目录、准入、驱逐、压缩和benchmark验证。
+
+## 2.赛题分析和相关资料调研
+
+赛题明确给出五个评价维度：性能提升、系统开销、通用性、创新性和工程质量。我们据此将系统目标拆成以下可验证问题：
+
+- 性能提升：在相同GPU和CPU预算下，比较SAVER、LMCache-cpu、vLLMAPC和nativevLLM的冷TTFT、温TTFT、吞吐和正确性。
+- 系统开销：记录CPU内存池、SSD迁移、GPU显存压力、迁移延迟和服务启动成本。
+- 通用性：覆盖不同上下文长度、GPU利用率、输出长度、workload类型和压缩预设。
+- 创新性：验证Ghost命中、FTRL更新、准入拒绝、分级保护和对抗workload中的策略行为。
+- 工程质量：保证单元测试、真实Qwen+vLLMsmoke、矩阵benchmark和复现文档可执行。
+
+调研和对比对象包括：
+
+- vLLMAPC：GPU内自动前缀缓存，命中最快，但显存不足或前缀被逐出后缺少外部回填能力。
+- LMCache：成熟的CPU/SSDoffload和GPU传输实现，是本项目主要工程基线。
+- SGLangHiRadixTree等前缀缓存系统：强调prefix共享结构，对本项目workload设计有参考价值。
+- KVCache压缩相关工作：支撑per_tensor、per_channel、per_token和KIVI风格量化实现。
+
+第三方边界说明：
+
+- vLLM遵循Apache-2.0，本项目只通过公开Connector接口集成。
+- LMCache遵循Apache-2.0，本项目在`src/saver/dataplane/lmcache_derived/`保留最小衍生适配边界，并在源码中标注来源。
+- 项目源码按仓库`LICENSE`开源，文档和比赛材料按比赛要求遵循CC-BY-SA4.0口径整理。
+
+## 3.系统框架设计
+
+整体链路如下：
+
+```text
+vLLM0.23.0
+  Scheduler / Worker / PagedAttention
+        |
+        | KVConnectorBase_V1
+        v
+src/integration/vllm/
+  SAVERConnectorV2
+    save: save_kv_layer -> wait_for_save -> packed KV_2LTD -> CPU/SSD
+    load: catalog+payload双检查 -> MLT/unpack/BatchedCppCopyAdapter -> GPU
+    gating: scheduler_patch抑制APC误报，保证真实回填后再返回命中
+        |
+        v
+src/saver/
+  runtime/catalog       统一KV对象状态机
+  runtime/policy_engine 准入和加载决策
+  engine/coordinator    驱逐、降级和保护协调
+  engine/eviction       Ghost+FTRL驱逐引擎
+  scoring/              8维特征、GhostTracker、FTRLLearner
+  dataplane/            CPU payload store、GPU copy adapter、MLT适配
+  compression/          KVCache量化压缩
+  telemetry/            运行指标采集
 ```
-Save:  save_kv_layer (defer) → wait_for_save → MLT D2H kernel → packed buffer → CPU
-Load:  APC命中 (GPU内) — 快 / SAVER fallback → CPU→GPU transfer (已通过验证)
-Evict: Ghost+FTRL 8维评分 → Coordinator 分级保护 → CPU→SSD 降级
-```
 
-## 当前状态（2026-07-01）
+### 3.1控制面
+
+控制面以`SAVERCatalog`为唯一逻辑真相源，记录每个KV对象的层完整性、所在层级、迁移状态、pin计数和错误状态。由于vLLM会为scheduler和worker创建不同Connector实例，catalog、payload store、GhostTracker和FTRLLearner使用进程级共享状态，避免实例隔离导致的命中和学习断链。
+
+`SAVERPolicyEngine`负责store/load准入，`SAVERCoordinator`负责周期性驱逐、CPU压力驱逐和CPU到SSD的降级。驱逐前按token位置做分级保护：开头关键prefix保护最强，body次之，decode最容易逐出。低GPU利用率下系统会退化为确定性LRU，优先保证正确性和可复现性。
+
+### 3.2数据面
+
+数据面围绕减少小粒度拷贝和避免不必要GPU同步设计：
+
+- `CpuTensorPayloadStore`将KVblock保存在进程内CPU内存，支持PinMemoryAllocator、LRU、pin和packed payload。
+- packed payload使用`KV_2LTD`布局，即`[2,num_layers,num_tokens,num_heads*head_dim]`，便于一次kernel搬运多层KV。
+- load路径优先尝试LMCache-derived`multi_layer_kv_transfer`，失败后fallback到packed unpack，再fallback到per-layer批量copy。
+- save路径支持MLTD2Hbulk save，将原本逐层`.cpu()`同步改为延迟到`wait_for_save`后统一搬运。
+- `BatchedCppCopyAdapter`通过JIT编译C++扩展把多次`copy_`封装到一次C++调用中，减少Python循环开销。
+
+### 3.3策略面
+
+SAVER驱逐评分使用8维特征：
+
+| 维度 | 含义 |
+|------|------|
+| shared | 共享前缀和引用程度 |
+| complete | 请求是否结束 |
+| chain | 依赖链和prefix保护 |
+| recency | 最近访问间隔 |
+| frequency | 访问频率 |
+| cost | 重算代价 |
+| phase | prefix/body/decode阶段 |
+| size | KV块大小 |
+
+GhostTracker记录被逐出的块。当后续请求重新访问这些块时，系统把它识别为ghosthit，并将原驱逐决策中贡献最大的维度反馈给FTRLLearner。FTRL按prefix/body/decode三个位置组更新权重，形成“逐出-重访-修正”的在线学习闭环。
+
+### 3.4压缩面
+
+压缩模块位于`src/saver/compression/`，支持per_tensor、per_channel、per_token和KIVI风格非对称量化，覆盖8-bit、4-bit和2-bit配置。当前工程默认采用per_tensor8-bit对称量化作为稳健预设，其他预设用于压缩消融和质量评估。
+
+## 4.开发计划
+
+项目开发按“先真实链路、再策略优化、最后矩阵评估”的顺序推进：
+
+1. 环境和基线：跑通Qwen+vLLM、vLLMAPC和LMCache基础smoke，建立可复现benchmark入口。
+2. Connector原型：实现vLLMConnector、BlockKey、payload store和基础命中回填路径。
+3. 三级存储：接入GPU/CPU/SSDtier、catalog、movement queue和CPU到SSD降级。
+4. v2数据面：引入进程内memory store、packed payload、PinMemoryAllocator和GPUcopy adapter。
+5. 策略闭环：完成GhostTracker、FTRLLearner、8维评分、分级保护和准入门控。
+6. 压缩接入：将量化压缩纳入save/load管线，提供多种preset和质量测试。
+7. Benchmark矩阵：构建8种workload、baseline对比、消融开关、上下文扩展和压缩矩阵。
+8. 文档和材料：整理开发记录、踩坑记录、复现文档、AI使用披露和最终报告。
+
+## 5.比赛过程中的重要进展
+
+开发过程中经历了从模拟器到真实vLLM系统的多次重构，重要阶段如下：
+
+- 阶段一：构建基础模拟器和策略雏形，明确KVblock、tier、eviction和workload抽象。
+- 阶段二：验证vLLM、LMCache和Qwen模型环境，确认Connector是透明集成的合适切入点。
+- 阶段三：实现SAVERConnectorv1，打通文件payload、内容hashBlockKey和正命中判断。
+- 阶段四：实现SAVERConnectorV2，使用进程内memory store替代热路径`.pt`文件，减少序列化开销。
+- 阶段五：引入packed payload和MLT/GPUcopy adapter，解决per-layer传输过多的问题。
+- 阶段六：修复catalog双账本、scheduler/worker实例隔离、Ghost+FTRL断链等控制面问题。
+- 阶段七：加入准入门控、分级保护、低GPU确定性LRU和压缩模块，提升稳定性和可解释性。
+- 阶段八：重构benchmark矩阵，覆盖多workload、多baseline、消融实验和上下文扩展。
+
+关键问题和修复详见`experiments/BENCHMARK_PITFALLS.md`。该文档记录了从AutoDL网络、GPU僵尸进程、MLT兼容性、packed层序、catalog状态机到warmTTFT异常的完整排查过程。
+
+## 6.系统测试情况
+
+### 6.1单元测试
+
+当前主线测试集中在`tests/test_saver/`：
 
 ```bash
-python -m pytest -q  # 87 passed
+python -m pytest tests/test_saver -q
+# 87 passed
 ```
 
-- **22 个 Bug 已修复**（详见 `experiments/BENCHMARK_PITFALLS.md`）
-- 开发环境：WSL2 RTX 4060 Laptop 8GB
-- 正式环境：**AutoDL RTX 4090 24GB + 90GB RAM**
+测试覆盖：
 
-## Phase B 核心矩阵（128配置）
+- block规划和内容hash key生成
+- CPU/SSD存储和payload序列化
+- Runtime catalog、movement和policy控制面
+- Memory payload store、packed payload和LRU
+- GPUcopy adapter和MLT roundtrip
+- Connector save/load、正命中语义和越界防护
+- 压缩量化、反量化、误差和压缩比
 
-| 指标 | SAVER-v2 | LMCache-cpu |
-|------|----------|-------------|
-| 冷TTFT | **226ms** | 253ms |
-| 温TTFT | 73ms | 66ms |
-| 吞吐 | 2608 t/s | 2552 t/s |
-| exact_match | 28/28 ✅ | 28/28 ✅ |
+### 6.2真实系统测试
 
-SAVER 冷延迟领先 10.7%，优势随 context 增大单调递增（ctx=8192 时快 73ms）。
+真实测试使用Qwen3模型和vLLM0.23.0，在WSL2开发机和AutoDLRTX4090原生Linux上运行。常用命令：
 
-## Phase C 压缩矩阵（80配置）
+```bash
+# WSL2开发环境
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
 
-per_tensor 8-bit 压缩：冷延迟 225ms，吞吐 3544 t/s，对正确性零影响。
+# AutoDL原生Linux
+export HF_ENDPOINT=https://hf-mirror.com
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
 
-## 技术亮点
+# 核心矩阵
+python src/runtime/saver_bench.py --matrix --quick
 
-| 模块 | 说明 |
+# 决赛矩阵和上下文扩展
+python src/runtime/saver_bench.py --final-matrix
+python src/runtime/saver_bench.py --expansion-sweep
+```
+
+### 6.3结果占位
+
+最终数据由队友完成统一清洗和图表分析后补充。当前README只保留表结构，不在这里写未经整理的结论。
+
+| 指标 | DDL-SAVER | LMCache-cpu | vLLMAPC | nativevLLM | 备注 |
+|------|-----------|-------------|---------|------------|------|
+| 冷TTFT | 待补 | 待补 | 待补 | 待补 | ms |
+| 温TTFT | 待补 | 待补 | 待补 | 待补 | ms |
+| 吞吐 | 待补 | 待补 | 待补 | 待补 | tok/s |
+| exact_match | 待补 | 待补 | 待补 | 待补 | 正确性 |
+| KV命中率 | 待补 | 待补 | 待补 | 待补 | SAVER使用内部指标 |
+| 上下文扩展倍数 | 待补 | 待补 | 待补 | 待补 | expansion sweep |
+| CPU/SSD开销 | 待补 | 待补 | 待补 | 待补 | 系统开销 |
+
+## 7.遇到的主要问题和解决方法
+
+项目中最重要的问题不是单点bug，而是系统链路上的状态不一致。典型问题包括：
+
+- AutoDL无代理导致HuggingFace访问阻塞：为客户端tokenizer设置`local_files_only=True`、`HF_ENDPOINT`和超时fallback。
+- vLLM子进程残留占用GPU：benchmark加入`VLLM::EngineCore`和`fuser`清理逻辑，并避免矩阵运行中手工kill。
+- catalog和payload store双账本：以`SAVERCatalog`作为控制面真相源，但命中前必须与payload store交叉验证。
+- scheduler/worker实例隔离：GhostTracker、FTRLLearner、catalog和payload store改为进程级共享状态。
+- packed payload层序错位：save和load统一使用`sorted(layer_names)`建立层索引。
+- warmTTFT异常放大：跳过已存储block的重复保存，避免warm recovery请求在前向过程中再次触发大量`.cpu()`同步。
+- Ghost+FTRL无反馈：修复驱逐候选过滤、catalog miss路径ghost检测和workload重访设计。
+- 低GPU压力下在线学习不稳定：加入分级保护和确定性LRU退化策略，先保证正确性。
+- MLT和CUDAstream风险：保留同步默认和多级fallback，防止未真实回填就返回正命中。
+
+这些问题对应的工程记录见`experiments/BENCHMARK_PITFALLS.md`和`docs/progress/README.md`。
+
+## 8.分工和协作
+
+项目采用三人协作开发：
+
+| 成员 | 主要职责 |
+|------|----------|
+| 高致远 | 三级存储系统、vLLM集成、SAVER策略引擎、benchmark框架和主线调试 |
+| 李金轩 | 加载策略、预取策略、跨策略协调、GPU传输路径和系统开销分析 |
+| 沈茜琳 | KVCache压缩/稀疏化、工作负载设计、实验图表和结果分析 |
+
+协作原则：
+
+- 不修改vLLM源码，所有集成通过Connector和外部适配层完成。
+- 真实收益必须标注环境、命令、commit和指标来源。
+- 单元测试通过不等同于真实Qwen端到端收益，报告中区分清楚。
+- 对LMCache-derived代码、AI辅助过程和第三方资料来源单独披露。
+
+## 9.提交仓库目录和文件描述
+
+| 路径 | 说明 |
 |------|------|
-| MLT D2H bulk save | 36层单次 kernel 完成 GPU→CPU，替代逐层 `.cpu()` |
-| Ghost+FTRL 在线学习 | 8维评分 + counterfactual regret + per-group FTRL 权重更新 |
-| 准入门控 | `_compute_cpu_pressure` 驱动，拒绝 93% 一次性 filler，保护共享 prefix |
-| KV Cache 压缩 | per_tensor 8-bit 对称量化，端到端验证通过 |
-| 三级存储 | GPU→CPU 驱逐 + CPU→SSD 降级 |
-| 8种 workload | 含 prefix_fork / recency_trap / hot_prefix_then_noise 对抗模式 |
+| `src/integration/vllm/` | vLLMConnector、scheduler patch、payload store、workload构造 |
+| `src/saver/runtime/` | catalog、movement、admission和policy control plane |
+| `src/saver/engine/` | coordinator和Ghost+FTRL eviction engine |
+| `src/saver/scoring/` | 8维评分特征、GhostTracker、FTRLLearner |
+| `src/saver/dataplane/` | CPU memory store、GPUcopy adapter、LMCache-derived MLT适配 |
+| `src/saver/storage/` | GPU/CPU/SSDtier和TieredStorageManager |
+| `src/saver/compression/` | KVCache量化压缩实现和质量工具 |
+| `src/saver/telemetry/` | SAVERMetrics指标采集 |
+| `src/runtime/` | benchmark、分析脚本、GPU清理和WSL启动适配 |
+| `tests/test_saver/` | 当前主线单元测试 |
+| `configs/` | benchmark和消融配置 |
+| `experiments/` | 测试指南、踩坑记录和实验脚本 |
+| `docs/contest/` | 比赛题目、评分标准和提交要求资料 |
+| `docs/progress/` | 压缩后的阶段性进展记录 |
+| `docs/references/` | 参考论文和资料 |
+| `archive/legacy/` | 早期模拟器、旧策略、旧脚本和历史文档归档 |
 
-## 目录
+不提交内容：
 
-| 路径 | 作用 |
-|------|------|
-| `src/saver/engine/` | 协调器 + Ghost+FTRL 驱逐引擎 |
-| `src/saver/scoring/` | 8维特征 + Ghost 追踪 + FTRL 学习 |
-| `src/saver/runtime/` | catalog (块状态机) + admission + policy engine |
-| `src/saver/dataplane/` | GPU copy adapter + CPU payload store |
-| `src/saver/compression/` | KV Cache 量化压缩 |
-| `src/saver/telemetry/` | SAVERMetrics 跨进程监控 |
-| `src/integration/vllm/` | vLLM Connector (v1 + v2) |
-| `experiments/` | Benchmark + 结果 + 踩坑记录 |
+- 本地模型、数据集、临时benchmark结果、`tmp/`、缓存目录和`.pt`权重文件。
+- 本地个人工具配置、handoff目录和临时运行文件。
 
-## 常用命令
+## 10.复现入口
+
+环境：
 
 ```bash
 conda activate proj21-vllm
-python -m pytest -q                                         # 87 passed
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
-python src/runtime/saver_bench.py --matrix --quick           # 核心矩阵
-python src/runtime/saver_bench.py --final-matrix             # 决赛矩阵
-python src/runtime/saver_bench.py --expansion-sweep          # 上下文扩展
+python -m pytest tests/test_saver -q
 ```
+
+WSL2：
+
+```bash
+/usr/lib/wsl/lib/nvidia-smi
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
+```
+
+AutoDL原生Linux：
+
+```bash
+nvidia-smi
+export HF_ENDPOINT=https://hf-mirror.com
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
+```
+
+更多复现说明见`docs/reproduction.md`，完整benchmark操作见`experiments/EXPERIMENT_GUIDE.md`。
+
+## 11.比赛收获
+
+本项目的主要收获是把操作系统中的分级存储、缓存替换、缺页回填、后台迁移和可观测性思想落到LLM推理系统中。KVCache管理不是单纯的模型优化问题，而是一个跨框架接口、GPU/CPU/SSD数据移动、异步状态机和策略学习共同作用的系统问题。
+
+开发过程中，团队逐步建立了几个工程判断：
+
+- 先跑通真实系统，再讨论算法收益。
+- 正命中必须以真实payload可回填为准，不能只看catalog或APC指标。
+- 高性能路径必须有保守fallback，否则很难在CUDA、WSL2和云端Linux之间稳定复现。
+- Benchmark本身是系统的一部分，workload设计、GPU压力、网络环境和进程清理都会直接影响结论。
+- 文档和问题记录不是附属材料，而是比赛评审理解系统演进和工程质量的重要依据。
+
+DDL-SAVER最终形成了一套可运行、可解释、可复现的异构KVCache管理原型，为显存受限条件下的长上下文推理提供了一个面向操作系统赛题要求的实现路径。

@@ -13,7 +13,7 @@ conda activate proj21-vllm
 ## 测试
 
 ```bash
-python -m pytest tests/test_saver -q     # 85 passed
+python -m pytest tests/test_saver -q     # 87 passed
 ```
 
 ## WSL2 与 AutoDL 命令差异
@@ -43,11 +43,15 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver --model Qwen/Qw
 # LMCache基线
 python src/runtime/saver_bench.py --smoke --connector-mode lmcache-cpu --model Qwen/Qwen3-4B
 
-# 高压矩阵 (完整)
+# 高压矩阵
 python src/runtime/saver_bench.py --matrix
 
 # 快速矩阵 (仅out=16)
 python src/runtime/saver_bench.py --matrix --quick
+
+# 决赛综合矩阵和上下文扩展
+python src/runtime/saver_bench.py --final-matrix
+python src/runtime/saver_bench.py --expansion-sweep
 ```
 
 ## Qwen3-4B 压力调校
@@ -76,7 +80,7 @@ python src/runtime/saver_bench.py --matrix --quick
 
 ## 环境注意事项
 
-- **AutoDL 离线**：`AutoTokenizer.from_pretrained` 必须加 `local_files_only=True`，否则网络下载无限阻塞。已在 `saver_workload.py` 修复（ede8b57）。
+- **AutoDL 网络限制**：`AutoTokenizer.from_pretrained`必须加`local_files_only=True`，否则可能因访问huggingface.co阻塞。`saver_workload.py`已加本地优先、超时和fallback。
 - **HF_ENDPOINT**：`_start_server` 已自动设置 `HF_ENDPOINT=https://hf-mirror.com`（国内镜像），server 子进程可正常访问。
 - **LMCache 验证**：LMCache 0.4.7 在 CUDA 13.0 + driver 580 上 **完全正常**。`lmcache-cpu` smoke (22/22) + multi_round (106/106) 均通过。
 - **packed payload**：SAVERConnectorV2默认启用，save端直接写`KV_2LTD` contiguous buffer；`enable_packed_payload=false`仅用于回归/消融。
@@ -84,7 +88,7 @@ python src/runtime/saver_bench.py --matrix --quick
 
 ## v2已知限制
 
-- `multi_layer_kv_transfer`异步零同步路径仍需云端长压测确认；默认路径已改为同步MLT，优先保证真实回填后再返回命中。
+- `multi_layer_kv_transfer`异步零同步路径只用于消融；默认路径优先保证真实回填后再返回命中。
 - **Ghost+FTRL 需要 scheduler/worker 共享 GhostTracker**：vLLM 为不同 role 创建独立 Connector 实例。GhostTracker 和 FTRLLearner 已改为 class-level 共享单例（BUG 13, commit `40619b7`）。
 - **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。
-- **SAVER exact_match 在高 ctx 时丢失**：ctx≥2048 时全部 False（即使 gpu=0.50），LMCache 全部 True。gpu≤0.40 时也丢失。这是 Ghost+FTRL 冷启动 + 极端 KV 压力的预期行为。
+- **结果口径**：最终性能和上下文扩展数据以队友统一清洗后的矩阵结果为准。README中保留数据占位，避免引用旧矩阵结论。
