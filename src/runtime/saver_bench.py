@@ -1184,6 +1184,131 @@ async def _run_matrix(args: argparse.Namespace) -> None:
     print(f"[matrix] Results: {results_path}")
 
 
+async def _run_context_expansion_sweep(args: argparse.Namespace) -> None:
+    """Sweep context lengths to find the max each mode can handle.
+
+    For each mode, double the context length starting from 1024 until
+    the system fails (OOM or exact_match=false).  The expansion factor
+    is computed as max_context / native_max_context.
+
+    Only tests saver-v2, lmcache-cpu, and native (user request).
+    """
+    import shutil
+
+    cfg = getattr(args, '_cfg', {})
+    modes = ["saver-v2", "lmcache-cpu", "native"]
+    context_lens = [1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384]
+    gpu_util = float(getattr(args, 'gpu_memory_utilization', 0.45))
+    olen = int(getattr(args, 'output_len', 16))
+    model = getattr(args, 'model', 'Qwen/Qwen3-4B')
+
+    output_dir = Path(getattr(args, 'output_dir', '') or 'tmp/saver_bench')
+    output_dir.mkdir(parents=True, exist_ok=True)
+    results_path = output_dir / "expansion_sweep_results.json"
+
+    all_results: list[dict] = []
+    print(f"[expansion-sweep] {len(modes)} modes × {len(context_lens)} ctx levels",
+          flush=True)
+
+    for mode in modes:
+        max_ok_ctx = 0
+        for clen in context_lens:
+            # Skip if clearly OOM (based on GPU util)
+            row_args = argparse.Namespace(
+                model=model, context_len=clen,
+                gpu_memory_utilization=gpu_util, output_len=olen,
+                connector_mode=mode,
+                workload="multi_round",
+                port=18910 + ((len(all_results) * 3) % 40),
+                max_model_len=clen + olen + 64,
+                max_num_seqs=getattr(args, 'max_num_seqs', 4),
+                lmcache_cpu_gb=getattr(args, 'lmcache_cpu_gb', 4.0),
+                wsl=getattr(args, 'wsl', False),
+                enable_prefix_caching=(mode == "apc"),
+                seed=getattr(args, 'seed', 42),
+                compression=False,
+                compression_config="kivi",
+                _cfg=cfg,
+            )
+            row_args.max_model_len = max(row_args.max_model_len, clen + olen + 64)
+
+            # Quick OOM estimate
+            yaml_mp = cfg.get("model_params", {})
+            mp = _model_params(model, yaml_mp)
+            gpu_mib = gpu_util * _gpu_mib()
+            kv_cache_mib = max(0, gpu_mib - mp["model_mib"])
+            avail_blocks = int(kv_cache_mib * 1024 * 1024 / mp["bytes_per_token"]) // 16
+            need_blocks = clen // 16 + 2
+            if avail_blocks < need_blocks:
+                print(f"[expansion-sweep] SKIP {mode} ctx={clen} — need {need_blocks} blocks, have {avail_blocks}")
+                all_results.append({
+                    "mode": mode, "context_len": clen, "ok": False,
+                    "exact_match": None, "skipped": "oom",
+                })
+                continue
+
+            proc = None
+            try:
+                proc = _start_server(row_args)
+                _timeout = max(300, olen * 8 + 120)
+                result = await asyncio.wait_for(
+                    _run_single_config(row_args), timeout=_timeout)
+                # Inject compression info
+                result.setdefault("config", {})["compression"] = "none"
+                exact = result.get("validation", {}).get("exact_match", False)
+                all_results.append({
+                    "mode": mode, "context_len": clen, "ok": True,
+                    "exact_match": exact,
+                    "warmTTFT_ms": result["metrics"].get("avg_ttft_warm_ms", 0),
+                    "coldTTFT_ms": result["metrics"].get("avg_ttft_cold_ms", 0),
+                    "throughput_tok_s": result["metrics"].get("throughput_tok_s", 0),
+                    "cache_hit_warm": result["metrics"].get("cache_hit_rate_warm", 0),
+                })
+                if exact:
+                    max_ok_ctx = clen
+            except Exception as e:
+                print(f"[expansion-sweep] ERROR {mode} ctx={clen}: {e}")
+                all_results.append({
+                    "mode": mode, "context_len": clen, "ok": False,
+                    "exact_match": None, "error": str(e)[:200],
+                })
+            finally:
+                if proc is not None:
+                    try:
+                        proc.send_signal(signal.SIGTERM)
+                        proc.wait(timeout=30)
+                    except Exception:
+                        proc.kill()
+                _cleanup_gpu()
+                time.sleep(3)
+
+            # Early stop: if OOM/failure, higher ctx will also fail
+            if not all_results[-1].get("ok"):
+                break
+
+        print(f"[expansion-sweep] {mode}: max_ok_ctx={max_ok_ctx}", flush=True)
+
+    # Write report
+    tmp_path = results_path.with_suffix(results_path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
+    os.replace(tmp_path, results_path)
+
+    # Summary
+    max_per_mode = {}
+    for r in all_results:
+        m = r["mode"]
+        if r.get("exact_match"):
+            max_per_mode[m] = max(max_per_mode.get(m, 0), r["context_len"])
+
+    native_max = max_per_mode.get("native", 1024)
+    print(f"\n[expansion-sweep] RESULTS:", flush=True)
+    for mode in modes:
+        m = max_per_mode.get(mode, 0)
+        factor = m / max(1, native_max)
+        print(f"  {mode}: max_ctx={m}, expansion_factor={factor:.1f}x", flush=True)
+    print(f"  (native baseline: {native_max})", flush=True)
+
+
 async def _run_compression_matrix(args: argparse.Namespace) -> None:
     """Run compression comparison matrix — saver-v2 across all presets + baselines."""
     import shutil
@@ -1416,6 +1541,8 @@ def _parse_args():
     p.add_argument("--matrix", action="store_true")
     p.add_argument("--compression-matrix", action="store_true",
                    help="Run compression comparison matrix (saver-v2 only, all presets)")
+    p.add_argument("--expansion-sweep", action="store_true",
+                   help="Sweep context lengths to find max per mode (context extension factor)")
     p.add_argument("--compression", action="store_true",
                    help="Enable KV cache compression")
     p.add_argument("--compression-config", type=str, default="kivi",
@@ -1483,6 +1610,10 @@ def main():
 
     if args.compression_matrix:
         asyncio.run(_run_compression_matrix(args))
+        return
+
+    if getattr(args, 'expansion_sweep', False):
+        asyncio.run(_run_context_expansion_sweep(args))
         return
 
     # Single config run
