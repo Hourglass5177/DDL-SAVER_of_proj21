@@ -845,7 +845,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     max_gpu_tokens = int(kv_cache_bytes / mp["bytes_per_token"]) if kv_cache_bytes > 0 else 4096
 
     metrics = SAVERMetricsCollector(
-        output_dir=f"tmp/saver_bench/{args.model.split('/')[-1]}_{args.context_len}_{args.gpu_memory_utilization}",
+        output_dir=f"experiments/results/{args.model.split('/')[-1]}_{args.context_len}_{args.gpu_memory_utilization}",
         max_gpu_tokens=max_gpu_tokens,
     )
 
@@ -965,7 +965,7 @@ async def _run_matrix(args: argparse.Namespace) -> None:
 
     output_dir = getattr(args, 'output_dir', '') or ''
     tag = getattr(args, 'tag', '') or ''
-    matrix_dir = Path(output_dir) if output_dir else Path("tmp/saver_bench")
+    matrix_dir = Path(output_dir) if output_dir else Path("experiments/results")
     matrix_dir.mkdir(parents=True, exist_ok=True)
     results_path = matrix_dir / "matrix_results.json"
     progress_path = matrix_dir / "matrix_progress.txt"
@@ -1189,7 +1189,7 @@ async def _run_final_matrix(args: argparse.Namespace) -> None:
 
     Wider context range (up to 16384) to measure context extension factor.
     Only 3 modes: saver-v2, lmcache-cpu, native.
-    Saves to ``tmp/saver_bench/final_matrix_results.json``.
+    Saves to ``experiments/results/final_matrix_results.json``.
     """
     import copy, shutil
 
@@ -1210,7 +1210,7 @@ async def _run_final_matrix(args: argparse.Namespace) -> None:
     args._cfg = fake_cfg
 
     # Reuse _run_matrix with the patched config but save to final_matrix_results.json
-    output_dir = Path(getattr(args, 'output_dir', '') or 'tmp/saver_bench')
+    output_dir = Path(getattr(args, 'output_dir', '') or 'experiments/results')
     output_dir.mkdir(parents=True, exist_ok=True)
 
     await _run_matrix(args)
@@ -1243,7 +1243,7 @@ async def _run_context_expansion_sweep(args: argparse.Namespace) -> None:
     olen = int(getattr(args, 'output_len', 16))
     model = getattr(args, 'model', 'Qwen/Qwen3-4B')
 
-    output_dir = Path(getattr(args, 'output_dir', '') or 'tmp/saver_bench')
+    output_dir = Path(getattr(args, 'output_dir', '') or 'experiments/results')
     output_dir.mkdir(parents=True, exist_ok=True)
     results_path = output_dir / "expansion_sweep_results.json"
 
@@ -1370,7 +1370,7 @@ async def _run_compression_matrix(args: argparse.Namespace) -> None:
 
     output_dir = getattr(args, 'output_dir', '') or ''
     tag = getattr(args, 'tag', '') or ''
-    matrix_dir = Path(output_dir) if output_dir else Path("tmp/saver_bench")
+    matrix_dir = Path(output_dir) if output_dir else Path("experiments/results")
     matrix_dir.mkdir(parents=True, exist_ok=True)
     results_path = matrix_dir / "compression_matrix_results.json"
 
