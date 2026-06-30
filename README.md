@@ -7,6 +7,13 @@
 
 **队伍名：** MustSaveDDL，华中科技大学
 
+**演示视频资料：**
+
+```
+通过网盘分享的文件：OS赛-功能赛-Proj21-MustSaveDDL-demo展示资料
+链接: https://pan.baidu.com/s/1458Wuj552X5El_OrmthtLw?pwd=j6yt 提取码: j6yt
+```
+
 DDL-SAVER的目标是在不修改vLLM源码的前提下，为大模型推理过程中的KVCache构建GPU-CPU-SSD三级异构存储管理系统。系统通过可解释的SAVER策略引擎、Ghost+FTRL在线学习驱逐、准入门控、批量GPU传输和KVCache压缩，在显存受限场景下提升长上下文和共享前缀负载的可复用能力。
 
 ## 1.目标描述与项目概述
@@ -174,9 +181,8 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
 # 核心矩阵
 python src/runtime/saver_bench.py --matrix --quick
 
-# 决赛矩阵和上下文扩展
+# 最终矩阵
 python src/runtime/saver_bench.py --final-matrix
-python src/runtime/saver_bench.py --expansion-sweep
 ```
 
 ### 6.3结果占位
@@ -254,7 +260,71 @@ python src/runtime/saver_bench.py --expansion-sweep
 
 ## 10.复现入口
 
-环境：
+### 10.1环境说明
+
+项目分为两类运行环境：
+
+| 环境 | 用途 | 依赖文件 |
+|------|------|----------|
+| 轻量开发/文档/单元测试 | 运行`tests/test_saver`中不依赖真实vLLM服务的测试，做配置解析和结果分析 | `requirements.txt` |
+| 真实推理/benchmark | 启动vLLM0.23.0、LMCache0.4.7和Qwen模型，运行smoke、matrix和上下文扩展测试 | `requirements-inference.txt`+`requirements.txt` |
+
+已验证的主力环境：
+
+- Python3.12
+- vLLM0.23.0
+- LMCache0.4.7
+- PyTorch2.11.0+CUDA13.0（由vLLM安装时自动选择）
+- 开发机：WSL2，RTX4060Laptop8GB
+- 正式测试机：AutoDL原生Ubuntu，RTX409024GB+90GBRAM
+
+### 10.2轻量依赖安装
+
+只运行单元测试、脚本解析和图表分析时，可安装公共依赖：
+
+```bash
+conda create -n proj21-dev python=3.12 -y
+conda activate proj21-dev
+python -m pip install -U pip
+python -m pip install -r requirements.txt
+python -m pytest tests/test_saver -q
+```
+
+`requirements.txt`当前包含：
+
+- `pytest==9.1.0`
+- `numpy==2.2.6`
+- `PyYAML==6.0.3`
+- `matplotlib>=3.7,<4`
+
+### 10.3推理依赖安装
+
+真实vLLM推理栈建议单独建环境。不要手动先装torch，优先让vLLM根据平台选择匹配的PyTorch/CUDA后端：
+
+```bash
+conda create -n proj21-vllm python=3.12 -y
+conda activate proj21-vllm
+conda install -c conda-forge cmake ninja -y
+
+python -m pip install -U pip uv
+uv pip install vllm==0.23.0 --torch-backend=auto
+uv pip install lmcache==0.4.7
+uv pip install -r requirements.txt
+```
+
+`requirements-inference.txt`记录了推理栈固定版本。实际安装时建议按上面的分步命令执行，先安装`vllm==0.23.0`并让`uv`选择合适的torch backend，再安装`lmcache==0.4.7`和公共依赖。
+
+安装后做基础检查：
+
+```bash
+python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+python -c "import vllm, lmcache; print('vllm/lmcache ok')"
+python -m pytest tests/test_saver -q
+```
+
+### 10.4运行命令
+
+基础检查：
 
 ```bash
 conda activate proj21-vllm
