@@ -1025,9 +1025,13 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
                             context_blocks = clen // 16
 
-                            if available_blocks < context_blocks + 2:
-                                print(f"[matrix] SKIP ctx={clen} gpu={gpu_util} — "
-                                      f"need {context_blocks+2} blocks, have {available_blocks}")
+                            # SAVER can serve prefix from CPU; warm requests only need
+                            # decode-space in GPU (olen blocks + headroom).
+                            # Non-SAVER modes need full context blocks in GPU.
+                            min_blocks = (olen // 16 + 4) if mode in ("saver-v2", "saver") else (context_blocks + 2)
+                            if available_blocks < min_blocks:
+                                print(f"[matrix] SKIP ctx={clen} gpu={gpu_util} mode={mode} — "
+                                      f"need {min_blocks} blocks, have {available_blocks}")
                                 skipped += 1
                                 complete_key = _key(model, wl, clen, gpu_util, olen, mode)
                                 all_results.append({
@@ -1279,7 +1283,8 @@ async def _run_context_expansion_sweep(args: argparse.Namespace) -> None:
             gpu_mib = gpu_util * _gpu_mib()
             kv_cache_mib = max(0, gpu_mib - mp["model_mib"])
             avail_blocks = int(kv_cache_mib * 1024 * 1024 / mp["bytes_per_token"]) // 16
-            need_blocks = clen // 16 + 2
+            # SAVER serves prefix from CPU → GPU only needs decode space
+            need_blocks = (olen // 16 + 4) if mode in ("saver-v2", "saver") else (clen // 16 + 2)
             if avail_blocks < need_blocks:
                 print(f"[expansion-sweep] SKIP {mode} ctx={clen} — need {need_blocks} blocks, have {avail_blocks}")
                 all_results.append({
@@ -1423,9 +1428,12 @@ async def _run_compression_matrix(args: argparse.Namespace) -> None:
                             available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
                             context_blocks = clen // 16
 
-                            if available_blocks < context_blocks + 2:
+                            # Compression matrix is SAVER-v2 only; warm requests use
+                            # CPU-loaded prefix → GPU only needs decode space.
+                            min_blocks = olen // 16 + 4
+                            if available_blocks < min_blocks:
                                 print(f"[compression-matrix] SKIP ctx={clen} gpu={gpu_util} — "
-                                      f"need {context_blocks+2} blocks, have {available_blocks}")
+                                      f"need {min_blocks} blocks, have {available_blocks}")
                                 skipped += 1
                                 all_results.append({
                                     "config": {"model": model, "workload": wl,
