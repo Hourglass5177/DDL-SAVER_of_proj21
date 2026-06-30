@@ -39,7 +39,7 @@
 
 - `saver_bench.py`支持smoke、matrix、final-matrix、compression-matrix和expansion-sweep。
 - Workload覆盖prefix_reuse、tier_stress、multi_round、prefix_fork、recency_trap、hot_prefix_then_noise等场景。
-- 对比模式包括saver-v2、saver、lmcache-cpu、apc和native。
+- 正式对比模式聚焦saver-v2、lmcache-cpu和native。vLLMAPC只作为vLLM内部机制背景，不纳入最终正式对比。
 - `experiments/BENCHMARK_PITFALLS.md`记录AutoDL、vLLM、MLT、catalog、Ghost+FTRL和benchmark矩阵中的关键问题。
 
 ## 当前材料任务
@@ -60,5 +60,5 @@
 
 - 不修改vLLM源码。
 - 不把LMCache策略路径收益写成SAVER收益。
-- 不把vLLMAPC的`cached_tokens`直接当作SAVER命中率。
+- 不把vLLM内部`cached_tokens`直接当作SAVER命中率。
 - 不引用未经清洗的旧矩阵结果作为最终结论。
