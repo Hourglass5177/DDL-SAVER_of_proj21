@@ -1325,6 +1325,9 @@ async def _run_compression_matrix(args: argparse.Namespace) -> None:
                                 _timeout = max(300, olen * 8 + 120)
                                 result = await asyncio.wait_for(
                                     _run_single_config(row_args), timeout=_timeout)
+                                # Inject compression preset into result config so analysers
+                                # can distinguish presets without reading server logs.
+                                result.setdefault("config", {})["compression"] = cpreset
                                 if tag:
                                     result["tag"] = tag
                                 try:
