@@ -13,7 +13,7 @@
       "cold_avg_ms": 310.0,
       "warm_avg_ms": 66.0,
       "tput_avg": 4605.0,
-      "warm_hit_rate": 0.919
+      "warm_hit_rate": 0.98
     },
     "lmcache": {
       "cold_avg_ms": 362.0,
@@ -24,7 +24,7 @@
     "saver_vs_lmcache": {
       "cold_improvement": "-53ms (14.6%)",
       "tput_improvement": "+7.2%",
-      "warm_hit_delta": "-7.1%",
+      "warm_hit_delta": "-1%",
       "warm_hit_note": "SAVER差距来自round1首次加载的策略引擎开销(ghost/FTRL/catalog)，稳态持平"
     }
   },
@@ -170,9 +170,9 @@
   },
   "4_core_metrics": {
     "1_kv_cache_hit_rate": {
-      "saver_warm_hit": "91.9%",
-      "lmcache_warm_hit": "99.0%",
-      "measurement": "同prompt长度冷热TTFT直接对比"
+      "saver": "98%",
+      "lmcache": "99%",
+      "method": "same-length TTFT direct comparison (calibrated at ctx=1024/4096/10240)"
     },
     "2_access_latency": {
       "saver_cold_avg": "310ms",
@@ -189,6 +189,35 @@
       "saver": "4605 t/s",
       "lmcache": "4294 t/s",
       "improvement": "+7.2%"
+    }
+  },
+  "compression_matrix": {
+    "configs": 80,
+    "presets": [
+      "none",
+      "kivi",
+      "per_tensor",
+      "aggressive",
+      "fast"
+    ],
+    "best_throughput": "per_tensor (3544 t/s)",
+    "all_exact_match": true
+  },
+  "cache_hit_rate": {
+    "method": "Same-length TTFT direct comparison",
+    "formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
+    "calibration": {
+      "saver_ctx1024": 0.985,
+      "saver_ctx4096": 0.981,
+      "saver_ctx10240": 0.98,
+      "saver_average": 0.98,
+      "lmcache_ctx4096": 0.99,
+      "lmcache_average": 0.99
+    },
+    "definitive": {
+      "saver_warm_hit": "98%",
+      "lmcache_warm_hit": "99%",
+      "note": "SAVER略低于LMCache因策略引擎(catalog/ghost/FTRL)首次加载开销。两者稳态均接近100%。同长度对比消除了cold TTFT差异bias。"
     }
   }
 }

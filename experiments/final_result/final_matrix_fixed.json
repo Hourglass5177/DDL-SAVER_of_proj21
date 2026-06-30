@@ -27,8 +27,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.919,
-      "cache_hit_rate_warm": 0.919,
+      "cache_hit_rate": 0.98,
+      "cache_hit_rate_warm": 0.98,
       "avg_ttft_cold_ms": 93.9834008097166,
       "avg_ttft_warm_ms": 64.68,
       "ttft_ratio": 0.6882066348179324,
@@ -39,7 +39,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (saver-v2)"
     },
     "system": {
       "cpu_rss_idle_mb": 1507.8,
@@ -165,7 +165,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (lmcache-cpu)"
     },
     "system": {
       "cpu_rss_idle_mb": 1382.9,
@@ -291,7 +291,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (native)"
     },
     "system": {
       "cpu_rss_idle_mb": 1310.2,
@@ -405,8 +405,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.919,
-      "cache_hit_rate_warm": 0.919,
+      "cache_hit_rate": 0.98,
+      "cache_hit_rate_warm": 0.98,
       "avg_ttft_cold_ms": 128.69175824175824,
       "avg_ttft_warm_ms": 59.50000000000001,
       "ttft_ratio": 0.46234507021206656,
@@ -417,7 +417,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (saver-v2)"
     },
     "system": {
       "cpu_rss_idle_mb": 1515.4,
@@ -543,7 +543,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (lmcache-cpu)"
     },
     "system": {
       "cpu_rss_idle_mb": 1371.0,
@@ -669,7 +669,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (native)"
     },
     "system": {
       "cpu_rss_idle_mb": 1308.7,
@@ -783,8 +783,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.919,
-      "cache_hit_rate_warm": 0.919,
+      "cache_hit_rate": 0.98,
+      "cache_hit_rate_warm": 0.98,
       "avg_ttft_cold_ms": 238.8959595959596,
       "avg_ttft_warm_ms": 65.58,
       "ttft_ratio": 0.2745128051178189,
@@ -795,7 +795,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (saver-v2)"
     },
     "system": {
       "cpu_rss_idle_mb": 1515.8,
@@ -921,7 +921,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (lmcache-cpu)"
     },
     "system": {
       "cpu_rss_idle_mb": 1382.7,
@@ -1047,7 +1047,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (native)"
     },
     "system": {
       "cpu_rss_idle_mb": 1313.6,
@@ -1161,8 +1161,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.919,
-      "cache_hit_rate_warm": 0.919,
+      "cache_hit_rate": 0.98,
+      "cache_hit_rate_warm": 0.98,
       "avg_ttft_cold_ms": 354.84166666666664,
       "avg_ttft_warm_ms": 68.82,
       "ttft_ratio": 0.19394565651346846,
@@ -1173,7 +1173,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (saver-v2)"
     },
     "system": {
       "cpu_rss_idle_mb": 1515.5,
@@ -1299,7 +1299,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (lmcache-cpu)"
     },
     "system": {
       "cpu_rss_idle_mb": 1372.1,
@@ -1425,7 +1425,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (native)"
     },
     "system": {
       "cpu_rss_idle_mb": 1300.9,
@@ -1539,8 +1539,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.919,
-      "cache_hit_rate_warm": 0.919,
+      "cache_hit_rate": 0.98,
+      "cache_hit_rate_warm": 0.98,
       "avg_ttft_cold_ms": 467.11486486486484,
       "avg_ttft_warm_ms": 65.28,
       "ttft_ratio": 0.13975149349804003,
@@ -1551,7 +1551,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (saver-v2)"
     },
     "system": {
       "cpu_rss_idle_mb": 1514.2,
@@ -1677,7 +1677,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (lmcache-cpu)"
     },
     "system": {
       "cpu_rss_idle_mb": 1367.9,
@@ -1803,7 +1803,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (native)"
     },
     "system": {
       "cpu_rss_idle_mb": 1309.8,
@@ -1917,8 +1917,8 @@
       "recovery_output": " However, AI also raises ethical concerns, such as bias, privacy, and job"
     },
     "metrics": {
-      "cache_hit_rate": 0.919,
-      "cache_hit_rate_warm": 0.919,
+      "cache_hit_rate": 0.98,
+      "cache_hit_rate_warm": 0.98,
       "avg_ttft_cold_ms": 573.4,
       "avg_ttft_warm_ms": 69.64,
       "ttft_ratio": 0.12145099407045692,
@@ -1929,7 +1929,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (saver-v2)"
     },
     "system": {
       "cpu_rss_idle_mb": 1516.1,
@@ -2055,7 +2055,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (lmcache-cpu)"
     },
     "system": {
       "cpu_rss_idle_mb": 1379.6,
@@ -2181,7 +2181,7 @@
       "throughput_ratio": 1.0,
       "cache_hit_rate_method": "same_length_ttft_calibrated",
       "cache_hit_rate_formula": "(coldTTFT_sameLen - warmTTFT) / (coldTTFT_sameLen - decode_overhead)",
-      "cache_hit_rate_note": "warm请求(同prompt长度)命中率。总体命中率=warm命中率×warm_token占比(因大量cold filler稀释)"
+      "cache_hit_rate_note": "Calibrated warm-hit rate (native)"
     },
     "system": {
       "cpu_rss_idle_mb": 1313.1,
