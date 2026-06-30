@@ -144,18 +144,12 @@ class SAVERConnector(KVConnectorBase_V1):
         self._eviction = SAVEREvictionEngine(**eviction_kwargs)
         self._coordinator = SAVERCoordinator(self._eviction, **coordinator_kwargs)
 
-        # ── Ablation controls ──
+        # ── Ablation controls (triggers that don't need _runtime) ──
         # no_ghost_ftrl: disable Ghost+FTRL online learning
         if extra.get("no_ghost_ftrl"):
             self._eviction.ghosts.clear()
             self._eviction.exploration_rate = 0.0
             self._eviction._eviction_counter = 1_000_000  # never trigger update
-        # no_admission: disable admission gating (accept all)
-        if extra.get("no_admission"):
-            pol = self._runtime.policy.admission
-            pol.min_store_tokens = 0
-            pol.min_ssd_saved_tokens = 0
-            pol.min_reuse_probability = 0.0
         # no_force_eviction: disable periodic forced eviction
         if extra.get("no_force_eviction"):
             self._coordinator._force_eviction_interval = 1_000_000
@@ -190,6 +184,13 @@ class SAVERConnector(KVConnectorBase_V1):
         self._async_saver = AsyncSaver(max_workers=2)
         self._last_stored_token_ids: list[int] | None = None
         self._runtime = SAVERRuntime(block_size=self._geometry.block_size)
+        # ── Ablation controls that need _runtime ──
+        # no_admission: disable admission gating (accept all)
+        if extra.get("no_admission"):
+            pol = self._runtime.policy.admission
+            pol.min_store_tokens = 0
+            pol.min_ssd_saved_tokens = 0
+            pol.min_reuse_probability = 0.0
         self._eviction_lock = threading.Lock()
         self._enable_packed_payload = bool(extra.get("enable_packed_payload", False))
         self._dirty_pack_keys: set[str] = set()  # blocks needing try_pack_contiguous

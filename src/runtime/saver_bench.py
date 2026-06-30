@@ -1545,9 +1545,9 @@ def _parse_args():
                    help="Sweep context lengths to find max per mode (context extension factor)")
     p.add_argument("--compression", action="store_true",
                    help="Enable KV cache compression")
-    p.add_argument("--compression-config", type=str, default="kivi",
+    p.add_argument("--compression-config", type=str, default="per_tensor",
                    choices=["per_tensor", "kivi", "aggressive", "fast"],
-                   help="Compression preset (default: kivi 8-bit asymmetric)")
+                   help="Compression preset (default: per_tensor 8-bit symmetric, best throughput)")
     p.add_argument("--quick", action="store_true")
     p.add_argument("--tag", type=str, default="")
     p.add_argument("--output-dir", type=str, default="")
