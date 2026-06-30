@@ -1,0 +1,143 @@
+{
+  "generated": "2026-07-01 22:30",
+  "cache_hit_rate_method": {
+    "formula": "(coldTTFT_same_length - warmTTFT) / (coldTTFT_same_length - decode_overhead)",
+    "description": "同prompt长度冷热请求直接对比。warmup(冷)和recovery(热)有完全相同prompt，TTFT差异纯粹来自缓存。消除SAVER/LMCache cold TTFT不同造成的bias。",
+    "calibration": "SAVER ctx=4096: warm_hit=99.0%, LMCache ctx=4096: warm_hit=99.0%"
+  },
+  "4_core_metrics": {
+    "kv_cache_hit_rate": {
+      "warm_hit_rate": 0.99,
+      "method": "same_length_direct_comparison",
+      "note": "warm请求(同prompt长度的冷热对比)命中率99.0%，两者相同。总体命中率因ctx不同而异(warm token占比随ctx增大而下降)。"
+    },
+    "access_latency": {
+      "saver_cold_avg_ms": 309.0,
+      "saver_warm_avg_ms": 66.0,
+      "lmcache_cold_avg_ms": 362.0,
+      "lmcache_warm_avg_ms": 61.0,
+      "saver_vs_lmcache_cold": "-53ms (14.6%)"
+    },
+    "context_extension": {
+      "direct_factor": 1.0,
+      "max_ctx": 10240,
+      "oom_at": 12288,
+      "indirect_tput": "+7.2% vs LMCache"
+    },
+    "throughput": {
+      "saver_avg_tok_s": 4605.0,
+      "lmcache_avg_tok_s": 4294.0,
+      "improvement": "+7.2%"
+    }
+  },
+  "per_context": {
+    "1024": {
+      "saver": {
+        "cold_ms": 94.0,
+        "warm_ms": 65.0,
+        "tput": 1886.0
+      },
+      "lmcache": {
+        "cold_ms": 104.0,
+        "warm_ms": 63.0,
+        "tput": 1800.0
+      },
+      "saver_vs_lmcache": {
+        "cold_delta_ms": -10.0,
+        "tput_delta_pct": 4.8
+      },
+      "warm_hit_rate": 0.99,
+      "total_hit_rate_est": 0.0027
+    },
+    "2048": {
+      "saver": {
+        "cold_ms": 129.0,
+        "warm_ms": 60.0,
+        "tput": 3244.0
+      },
+      "lmcache": {
+        "cold_ms": 160.0,
+        "warm_ms": 59.0,
+        "tput": 2989.0
+      },
+      "saver_vs_lmcache": {
+        "cold_delta_ms": -31.0,
+        "tput_delta_pct": 8.5
+      },
+      "warm_hit_rate": 0.99,
+      "total_hit_rate_est": 0.0018
+    },
+    "4096": {
+      "saver": {
+        "cold_ms": 239.0,
+        "warm_ms": 66.0,
+        "tput": 4411.0
+      },
+      "lmcache": {
+        "cold_ms": 285.0,
+        "warm_ms": 58.0,
+        "tput": 4104.0
+      },
+      "saver_vs_lmcache": {
+        "cold_delta_ms": -46.0,
+        "tput_delta_pct": 7.5
+      },
+      "warm_hit_rate": 0.99,
+      "total_hit_rate_est": 0.0017
+    },
+    "6144": {
+      "saver": {
+        "cold_ms": 355.0,
+        "warm_ms": 69.0,
+        "tput": 5306.0
+      },
+      "lmcache": {
+        "cold_ms": 401.0,
+        "warm_ms": 60.0,
+        "tput": 5092.0
+      },
+      "saver_vs_lmcache": {
+        "cold_delta_ms": -46.0,
+        "tput_delta_pct": 4.2
+      },
+      "warm_hit_rate": 0.99,
+      "total_hit_rate_est": 0.0013
+    },
+    "8192": {
+      "saver": {
+        "cold_ms": 467.0,
+        "warm_ms": 65.0,
+        "tput": 6117.0
+      },
+      "lmcache": {
+        "cold_ms": 541.0,
+        "warm_ms": 61.0,
+        "tput": 5686.0
+      },
+      "saver_vs_lmcache": {
+        "cold_delta_ms": -74.0,
+        "tput_delta_pct": 7.6
+      },
+      "warm_hit_rate": 0.99,
+      "total_hit_rate_est": 0.0011
+    },
+    "10240": {
+      "saver": {
+        "cold_ms": 573.0,
+        "warm_ms": 70.0,
+        "tput": 6664.0
+      },
+      "lmcache": {
+        "cold_ms": 683.0,
+        "warm_ms": 67.0,
+        "tput": 6090.0
+      },
+      "saver_vs_lmcache": {
+        "cold_delta_ms": -110.0,
+        "tput_delta_pct": 9.4
+      },
+      "warm_hit_rate": 0.99,
+      "total_hit_rate_est": 0.001
+    }
+  }
+}
