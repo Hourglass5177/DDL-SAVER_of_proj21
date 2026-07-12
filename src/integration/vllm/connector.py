@@ -238,12 +238,14 @@ class SAVERConnector(KVConnectorBase_V1):
         # per-instance but not yet shared across scheduler/worker).
         available_blocks = 0
         lookup_keys: list[str] = []
+        payload_keys = keys
         if keys:
             lookup_keys = [k.storage_key() for k in keys]
             available_blocks = self._lookup_prefix_via_catalog(lookup_keys)
         if available_blocks == 0:
             alt_keys = self._alt_block_keys_from_stored()
             if alt_keys:
+                payload_keys = alt_keys
                 lookup_keys = [k.storage_key() for k in alt_keys]
                 available_blocks = self._lookup_prefix_via_catalog(lookup_keys)
 
@@ -253,14 +255,19 @@ class SAVERConnector(KVConnectorBase_V1):
         # incomplete data.  _count_complete_prefix_blocks checks the
         # actual packed buffer layer_shapes and only returns blocks that
         # have all layers physically present.
-        if keys:
-            payload_blocks = self._count_complete_prefix_blocks(keys)
+        if payload_keys:
+            payload_blocks = self._count_complete_prefix_blocks(payload_keys)
             if available_blocks > payload_blocks:
                 available_blocks = payload_blocks
             elif available_blocks == 0:
                 available_blocks = payload_blocks
 
         if available_blocks == 0:
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                SAVERMetrics.record_external_lookup(False)
+            except Exception:
+                pass
             # Check ghost hits even on catalog miss — evicted blocks that
             # are re-accessed generate counterfactual regret for FTRL.
             for sk in (lookup_keys or []):
@@ -295,6 +302,11 @@ class SAVERConnector(KVConnectorBase_V1):
             new_tokens = min(new_tokens, max_external)
 
         result = (new_tokens, False)
+        try:
+            from src.saver.telemetry.metrics_collector import SAVERMetrics
+            SAVERMetrics.record_external_lookup(new_tokens > 0)
+        except Exception:
+            pass
         self._last_hit_cache[cache_key] = result
         # V2 policy feedback: found blocks → signal reuse to online learner
         if available_blocks > 0 and lookup_keys:
@@ -347,6 +359,13 @@ class SAVERConnector(KVConnectorBase_V1):
                 return True
         except Exception:
             pass
+        shared_manifest = getattr(self, "_shared_manifest", None)
+        if shared_manifest is not None:
+            try:
+                if shared_manifest.has_complete_block(storage_key):
+                    return True
+            except Exception:
+                pass
         return self._has_complete_ssd_block(storage_key)
 
     def _storage_layer_names(self) -> list[str]:
@@ -375,6 +394,13 @@ class SAVERConnector(KVConnectorBase_V1):
         stored = self._last_stored_token_ids
         if not stored:
             stored = self._payload_store.get_stored_token_ids()
+        if not stored:
+            shared_manifest = getattr(self, "_shared_manifest", None)
+            if shared_manifest is not None:
+                try:
+                    stored = shared_manifest.get_stored_token_ids()
+                except Exception:
+                    stored = None
         if not stored:
             return ()
         req = type("_R", (), {"prompt_token_ids": stored})()
@@ -421,6 +447,11 @@ class SAVERConnector(KVConnectorBase_V1):
                 is_store=False,
                 num_external_tokens=num_external_tokens,
             )
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                SAVERMetrics.record_load_metadata(received=False)
+            except Exception:
+                pass
 
     def on_new_request(self, request: Any) -> None:
         self._remember_request_keys(request)
@@ -686,6 +717,12 @@ class SAVERConnector(KVConnectorBase_V1):
                 token_list = list(token_ids)
                 self._last_stored_token_ids = token_list
                 self._payload_store.set_stored_token_ids(token_list)
+                shared_manifest = getattr(self, "_shared_manifest", None)
+                if shared_manifest is not None:
+                    try:
+                        shared_manifest.set_stored_token_ids(token_list)
+                    except Exception:
+                        pass
                 meta.requests.append(SAVERRequestMeta(
                     req_id=req_id,
                     block_ids=list(block_ids[:len(storage_keys)]),
@@ -711,6 +748,11 @@ class SAVERConnector(KVConnectorBase_V1):
                     if request.is_store:
                         continue
                     load_request_count += 1
+                    try:
+                        from src.saver.telemetry.metrics_collector import SAVERMetrics
+                        SAVERMetrics.record_load_metadata(received=True)
+                    except Exception:
+                        pass
                     try:
                         loaded += self._load_request_blocks(request)
                     except Exception:
@@ -928,6 +970,12 @@ class SAVERConnector(KVConnectorBase_V1):
             complete = bool(record and record.is_loadable)
         if complete:
             self._stored_block_keys.add(storage_key_base)
+            shared_manifest = getattr(self, "_shared_manifest", None)
+            if shared_manifest is not None:
+                try:
+                    shared_manifest.mark_complete(storage_key_base)
+                except Exception:
+                    pass
 
     def _metadata_store_entries(self, layer_name: str) -> list[tuple[int, str]]:
         if not self.has_connector_metadata():
@@ -1121,6 +1169,17 @@ class SAVERConnector(KVConnectorBase_V1):
                     self._persist_packed_layers_to_tiers(
                         sk, cpu_buffer, layer_names, nh, hs,
                     )
+                    try:
+                        from src.saver.telemetry.metrics_collector import SAVERMetrics
+                        for layer_index, layer_name in enumerate(layer_names):
+                            SAVERMetrics.record_save(
+                                sk,
+                                layer_name,
+                                int(cpu_buffer[:, layer_index].numel()
+                                    * cpu_buffer.element_size()),
+                            )
+                    except Exception:
+                        pass
                     self._mark_block_persisted(sk)
                     self._maybe_demote_to_ssd(sk)
             else:

@@ -15,7 +15,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.logger import init_logger
 
 from src.integration.vllm.connector import SAVERConnector, SAVERRequestMeta
-from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
+from src.saver.dataplane.memory_payload_store import (
+    CpuTensorPayloadStore,
+    SharedPayloadManifest,
+)
 from src.saver.dataplane.gpu_copy import GpuCopyAdapter, BatchedCppCopyAdapter
 
 logger = init_logger(__name__)
@@ -46,6 +49,12 @@ class SAVERConnectorV2(SAVERConnector):
             compression_config=compression_config,
             enable_packed_payload=bool(extra.get("enable_packed_payload", True)),
         )
+        manifest_root = str(extra.get(
+            "v2_manifest_root",
+            __import__("os").environ.get("SAVER_V2_MANIFEST_ROOT", "tmp/saver_v2_manifest"),
+        ))
+        self._shared_manifest = SharedPayloadManifest(manifest_root)
+        CpuTensorPayloadStore.set_drop_callback(self._on_payload_store_drop)
         self._gpu_copy: GpuCopyAdapter = BatchedCppCopyAdapter()
         # Multi-layer transfer: enabled by default on native Linux,
         # disabled on WSL2 (WDDM driver causes CUDA deadlock).
@@ -67,6 +76,12 @@ class SAVERConnectorV2(SAVERConnector):
             extra.get("async_multi_layer_transfer", False)
         )
         self._on_wsl = _on_wsl
+
+    def _on_payload_store_drop(self, storage_key: str) -> None:
+        # A CPU LRU drop invalidates scheduler visibility unless the same block
+        # has already been demoted to SSD and remains recoverable there.
+        if not self._has_complete_ssd_block(storage_key):
+            self._shared_manifest.remove(storage_key)
 
     def _load_from_ssd(
         self,
@@ -99,6 +114,11 @@ class SAVERConnectorV2(SAVERConnector):
     def _load_request_blocks(self, request: SAVERRequestMeta) -> int:
         """Block-major v2 load — CPU tensors + single-stream GPU batch."""
         import time as _time
+        try:
+            from src.saver.telemetry.metrics_collector import SAVERMetrics
+            SAVERMetrics.record_load_handler_attempt(len(request.block_ids))
+        except Exception:
+            pass
         layer_names = list(self._kv_caches)
         load_many = getattr(self._payload_store, "load_block_layers", None)
         if not callable(load_many):
@@ -211,6 +231,8 @@ class SAVERConnectorV2(SAVERConnector):
         Requires ``enable_multi_layer_transfer=true`` (default on native
         Linux, disabled on WSL2).
         """
+        import time as _time
+
         try:
             from src.saver.dataplane.lmcache_derived.gpu_connector import load_contiguous_to_gpu
         except Exception:
@@ -221,6 +243,8 @@ class SAVERConnectorV2(SAVERConnector):
         block_to_sk = dict(zip(request.block_ids, request.storage_keys))
         max_blocks = self._max_cache_blocks()
         total = 0
+        loaded_this_call: set[str] = set()
+        t0 = _time.time()
         n_negative = 0
         n_exceed_max = 0
         n_no_packed = 0
@@ -259,6 +283,7 @@ class SAVERConnectorV2(SAVERConnector):
                 )
                 if n > 0:
                     loaded_storage_keys.add(sk)
+                    loaded_this_call.add(sk)
                     total += len(self._kv_caches)
             else:
                 # Batch: torch.cat along token dim (dim=2 in KV_2LTD),
@@ -276,6 +301,7 @@ class SAVERConnectorV2(SAVERConnector):
                     if n > 0:
                         for sk in sks:
                             loaded_storage_keys.add(sk)
+                            loaded_this_call.add(sk)
                         total += len(self._kv_caches) * len(bids)
                 except Exception:
                     # Fallback: per-block on concatenation failure
@@ -287,8 +313,15 @@ class SAVERConnectorV2(SAVERConnector):
                         )
                         if n > 0:
                             loaded_storage_keys.add(sk)
+                            loaded_this_call.add(sk)
                             total += len(self._kv_caches)
 
+        _record_packed_loads(
+            block_size=self._geometry.block_size,
+            layer_count=len(self._kv_caches),
+            block_count=len(loaded_this_call),
+            elapsed_s=_time.time() - t0,
+        )
         return total
 
     def _load_packed_blocks_unpack(
@@ -310,6 +343,8 @@ class SAVERConnectorV2(SAVERConnector):
         GPU API calls from 288 to 36 — matching LMCache's transfer efficiency
         while avoiding its MLT CUDA kernel (known to hang on CUDA 13.0+r580).
         """
+        import time as _time
+
         if not hasattr(self._payload_store, "load_packed_block"):
             return 0
 
@@ -330,6 +365,7 @@ class SAVERConnectorV2(SAVERConnector):
         max_blocks = self._max_cache_blocks()
         layer_hits_by_key: dict[str, int] = {}
         total = 0
+        t0 = _time.time()
 
         # Phase 1: load all packed blocks and group by compatible shape.
         # Shape key = (NL, BT, NH*HS) — blocks with the same key can be
@@ -406,10 +442,18 @@ class SAVERConnectorV2(SAVERConnector):
                 total += len(valid_blocks)
 
         complete_layers = len(layer_names)
+        loaded_this_call: set[str] = set()
         for sk, hit_layers in layer_hits_by_key.items():
             if hit_layers >= complete_layers:
                 loaded_storage_keys.add(sk)
+                loaded_this_call.add(sk)
 
+        _record_packed_loads(
+            block_size=self._geometry.block_size,
+            layer_count=complete_layers,
+            block_count=len(loaded_this_call),
+            elapsed_s=_time.time() - t0,
+        )
         return total
 
 
@@ -462,6 +506,26 @@ def _record_load_latency(kind: str, num_layers: int, elapsed_s: float) -> None:
             SAVERMetrics.record_load("", "", num_layers * 1024, lat_us, hit=False)
         else:
             SAVERMetrics.record_load("", "", num_layers * 1024, lat_us, hit=False)
+    except Exception:
+        pass
+
+
+def _record_packed_loads(
+    *,
+    block_size: int,
+    layer_count: int,
+    block_count: int,
+    elapsed_s: float,
+) -> None:
+    """Record successful packed H2D loads with the same unit as unpack loads."""
+    if block_count <= 0:
+        return
+    per_block_elapsed = elapsed_s / block_count
+    for _ in range(block_count):
+        _record_load_latency("hit", layer_count, per_block_elapsed)
+    try:
+        from src.saver.telemetry.metrics_collector import SAVERMetrics
+        SAVERMetrics.record_external_hit(block_count * block_size)
     except Exception:
         pass
 

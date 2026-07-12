@@ -10,6 +10,10 @@ MemoryObj backend is wired in.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
 import threading
 from collections import defaultdict
 from collections import OrderedDict
@@ -22,6 +26,54 @@ class _PackedPayload:
     memory_obj: object
     layer_order: tuple[str, ...]
     layer_shapes: dict[str, tuple[int, ...]]
+
+
+class SharedPayloadManifest:
+    """Small cross-process readiness manifest for v2 in-memory payloads.
+
+    KV tensors remain in ``CpuTensorPayloadStore``.  The manifest only lets a
+    scheduler process discover which content-addressed blocks were completed
+    by the worker process and regenerate matching keys from stored tokens.
+    """
+
+    def __init__(self, root: str | os.PathLike[str]):
+        self.root = Path(root)
+        self.ready_dir = self.root / "ready"
+        self.tokens_path = self.root / "stored_token_ids.json"
+        self.ready_dir.mkdir(parents=True, exist_ok=True)
+
+    def mark_complete(self, storage_key: str) -> None:
+        self._ready_path(storage_key).touch(exist_ok=True)
+
+    def remove(self, storage_key: str) -> None:
+        try:
+            self._ready_path(storage_key).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def has_complete_block(self, storage_key: str) -> bool:
+        return self._ready_path(storage_key).exists()
+
+    def set_stored_token_ids(self, token_ids: list[int]) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        tmp = self.tokens_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"token_ids": [int(token) for token in token_ids]}),
+                       encoding="utf-8")
+        os.replace(tmp, self.tokens_path)
+
+    def get_stored_token_ids(self) -> list[int] | None:
+        try:
+            data = json.loads(self.tokens_path.read_text(encoding="utf-8"))
+            token_ids = data.get("token_ids")
+            if isinstance(token_ids, list):
+                return [int(token) for token in token_ids]
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+        return None
+
+    def _ready_path(self, storage_key: str) -> Path:
+        digest = hashlib.sha256(storage_key.encode("utf-8")).hexdigest()
+        return self.ready_dir / f"{digest}.ready"
 
 
 class CpuTensorPayloadStore:
@@ -40,6 +92,7 @@ class CpuTensorPayloadStore:
     _pinned: set[str] = set()
     _compression_config: object | None = None  # set via __init__
     _enable_packed_payload: bool = True        # gate _save_direct_packed_layer
+    _drop_callback: object | None = None
 
     def __init__(
         self,
@@ -441,6 +494,11 @@ class CpuTensorPayloadStore:
             cls._pinned.discard(storage_key)
 
     @classmethod
+    def set_drop_callback(cls, callback: object | None) -> None:
+        with cls._lock:
+            cls._drop_callback = callback
+
+    @classmethod
     def clear_global_state(cls) -> None:
         with cls._lock:
             cls._layers = []
@@ -452,6 +510,7 @@ class CpuTensorPayloadStore:
             cls._stored_token_ids = None
             cls._allocator = None
             cls._enable_packed_payload = True
+            cls._drop_callback = None
             cls._pinned.clear()
             cls._bump_version()
 
@@ -497,6 +556,12 @@ class CpuTensorPayloadStore:
             _free_any(obj, alloc)
         cls._used_bytes = max(0, cls._used_bytes - cls._sizes.pop(storage_key, 0))
         cls._bump_version()
+        callback = cls._drop_callback
+        if callable(callback):
+            try:
+                callback(storage_key)
+            except Exception:
+                pass
 
     @classmethod
     def _bump_version(cls) -> None:

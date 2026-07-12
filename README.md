@@ -155,7 +155,7 @@ GhostTracker记录被逐出的块。当后续请求重新访问这些块时，�
 
 ```bash
 python -m pytest tests/test_saver -q
-# 95 passed
+# 99 passed
 ```
 
 测试覆盖：

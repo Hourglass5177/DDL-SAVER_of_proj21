@@ -82,7 +82,7 @@ AI辅助将大量阶段性记录压缩成当前README、`docs/progress/README.md
 
 ```bash
 python -m pytest tests/test_saver -q
-# 95 passed
+# 99 passed
 ```
 
 ## 归档记录索引

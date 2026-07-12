@@ -10,7 +10,7 @@ DDL-SAVER是一个面向AI推理负载的异构KV Cache存储管理系统。在G
 - `src/saver/` — 三级存储系统（coordinator、catalog、eviction engine、GPU copy adapters）
 - `src/integration/vllm/` — vLLM Connector适配层
 - `src/runtime/saver_bench.py` — benchmark入口
-- `tests/test_saver/` — 95个测试用例
+- `tests/test_saver/` — 99个测试用例
 
 ## 二、比赛评分指标（必须全部采集）
 
@@ -36,7 +36,7 @@ cd /path/to/proj21
 export PYTHONPATH=.:$PYTHONPATH
 
 # 验证环境
-python -m pytest tests/test_saver -q    # 必须95 passed
+python -m pytest tests/test_saver -q    # 必须99 passed
 nvidia-smi                              # AutoDL原生Linux检查GPU
 # 或
 /usr/lib/wsl/lib/nvidia-smi             # WSL2下检查GPU
@@ -158,7 +158,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 
 ```bash
 # 1. 测试通过
-python -m pytest tests/test_saver -q          # 必须95 passed
+python -m pytest tests/test_saver -q          # 必须99 passed
 
 # 2. 快速smoke（1个配置，约3分钟）
 # AutoDL原生Linux:
@@ -268,7 +268,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 | SSD | 本地NVMe | **7TB NVMe** |
 | GPU驱动 | WDDM（半虚拟化） | 原生CUDA驱动 580.82 (CUDA 13.0) |
 | multi_layer_kv_transfer | 默认关闭 | 原生Linux可启用，默认同步并保留unpack/BatchedCppCopyAdapter fallback |
-| GPU清理 | 需要多轮fuser+pgrep杀进程 | 通常fuser -k就够了 |
+| GPU清理 | 先查进程；仅在`/dev/nvidia*`存在时使用fuser | 通常fuser -k就够了 |
 | 模型加载 | 较慢 | 较快 |
 | nvidia-smi | `/usr/lib/wsl/lib/nvidia-smi` | `nvidia-smi` |
 | `--wsl` flag | 需要 | 不需要（自动检测） |
@@ -281,9 +281,9 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 ### 6.1 WSL2特有步骤
 
 ```bash
-# WSL2下每次测试前必须
-fuser -k /dev/nvidia*              # 清理GPU残留
-sleep 2
+# WSL2下每次测试前必须确认没有本项目残留服务。
+# 部分 WSL 环境没有 /dev/nvidia*，此时不要执行 fuser。
+pgrep -af 'saver_bench.py|_vllm_serve_wsl|VLLM::EngineCore'
 # 使用 --wsl flag
 python src/runtime/saver_bench.py ... --wsl
 ```
@@ -311,8 +311,9 @@ pkill -f vllm.entrypoints
 
 **处理**:
 ```bash
-fuser -k /dev/nvidia*
-sleep 3
+# 仅在 /dev/nvidia* 存在时才使用 fuser；否则检查 vLLM 进程。
+test ! -e /dev/nvidia0 || fuser -k /dev/nvidia*
+pgrep -af 'saver_bench.py|_vllm_serve_wsl|VLLM::EngineCore'
 # 确认GPU干净
 /usr/lib/wsl/lib/nvidia-smi --query-compute-apps=pid --format=csv
 # 换端口重试
