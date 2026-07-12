@@ -10,6 +10,7 @@ from collections.abc import MutableMapping
 from typing import Any, Optional
 
 from lmcache.v1.storage_backend.cache_policy.base_policy import BaseCachePolicy
+from src.saver.storage.base import Tier
 
 
 class SAVERFTRLCachePolicy(BaseCachePolicy):
@@ -48,23 +49,20 @@ class SAVERFTRLCachePolicy(BaseCachePolicy):
         engine = self._get_engine()
         if engine is not None:
             try:
-                engine.record_access(key)
+                engine.on_access(key)
             except Exception:
                 pass
 
     def update_on_put(self, key) -> None:
+        # The eviction engine learns from eviction/re-access pairs.  A put is
+        # not an access and therefore deliberately does not create feedback.
+        return None
+
+    def update_on_force_evict(self, key) -> None:
         engine = self._get_engine()
         if engine is not None:
             try:
-                engine.record_store(key)
-            except Exception:
-                pass
-
-    def update_on_force_evict(self, key) -> None:
-        ghost = self._get_ghost()
-        if ghost is not None:
-            try:
-                ghost.record_eviction(key)
+                engine.ghosts.record_eviction(key)
             except Exception:
                 pass
 
@@ -78,23 +76,21 @@ class SAVERFTRLCachePolicy(BaseCachePolicy):
             return []
 
         engine = self._get_engine()
-        ghost = self._get_ghost()
-        ftrl = self._get_ftrl()
-
-        if engine is None or ghost is None:
+        if engine is None:
             # Fallback to LRU when SAVER engine is unavailable
             return list(cache_dict.keys())[:num_candidates]
 
         try:
-            candidates = engine.select_victims(
-                cache_dict, num_candidates, ghost, ftrl
-            )
-            if candidates:
-                self._eviction_count += len(candidates)
-                # Record for ghost detection
-                for c in candidates:
-                    ghost.record_eviction(c)
-                return candidates
+            candidates = []
+            for key, value in cache_dict.items():
+                meta = dict(value) if isinstance(value, dict) else {}
+                meta.setdefault("token_start", 0)
+                meta.setdefault("token_count", 16)
+                candidates.append((key, meta))
+            selected = engine.select_victims(candidates, num_candidates, Tier.CPU)
+            if selected:
+                self._eviction_count += len(selected)
+                return selected
         except Exception:
             pass
 
@@ -117,8 +113,7 @@ class SAVERFTRLCachePolicy(BaseCachePolicy):
     def _get_ghost(self):
         if self._ghost_tracker is None:
             try:
-                from src.saver.scoring.ghost_tracker import GhostTracker
-                self._ghost_tracker = GhostTracker(max_tracked=1024)
+                self._ghost_tracker = self._get_engine().ghosts
             except Exception:
                 return None
         return self._ghost_tracker

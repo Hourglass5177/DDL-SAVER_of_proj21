@@ -155,7 +155,7 @@ GhostTracker记录被逐出的块。当后续请求重新访问这些块时，�
 
 ```bash
 python -m pytest tests/test_saver -q
-# 92 passed
+# 99 passed
 ```
 
 测试覆盖：
@@ -194,9 +194,11 @@ python src/runtime/saver_bench.py --final-matrix
 
 ### 6.3最终测试结果
 
-最终测试数据来自AutoDL原生Ubuntu环境，硬件为RTX409024GB+90GBRAM，模型为Qwen/Qwen3-4B，vLLM0.23.0，LMCache0.4.7。主矩阵采用`multi_round`workload、`gpu_memory_utilization=0.40`、`output_len=16`，覆盖1024到10240tokens上下文长度，比较`DDL-SAVER`、`LMCache-cpu`和`nativevLLM`三种模式。原始数据和分析结果保存在`experiments/final_result/`，核心汇总来自`experiments/final_result/report.json`和`experiments/final_result/final_analysis.json`。
+历史测试数据来自AutoDL原生Ubuntu环境，硬件为RTX409024GB+90GBRAM，模型为Qwen/Qwen3-4B，vLLM0.23.0，LMCache0.4.7。主矩阵采用`multi_round`workload、`gpu_memory_utilization=0.40`、`output_len=16`，覆盖1024到10240tokens上下文长度，比较`DDL-SAVER`、`LMCache-cpu`和`nativevLLM`三种模式。原始数据和分析结果保存在`experiments/final_result/`，核心汇总来自`experiments/final_result/final_report.json`和`experiments/final_result/final_analysis.json`。
 
-结果显示，在全部完成配置中，三种模式均保持`exact_match=true`。与LMCache-cpu相比，DDL-SAVER在冷TTFT上平均降低14.6%，吞吐平均提升7.2%；在10240tokens最大完成上下文下，冷TTFT降低约110ms，吞吐提升9.4%。温缓存命中率（校准后）SAVER为**98%**，LMCache为**99%**。校准入方法采用同prompt长度冷热TTFT直接对比（校准于ctx=1024/4096/10240三个上下文），消除了不同系统冷TTFT基线差异造成的bias。SAVER的1%差距来自round1首次CPU回填和策略引擎（Ghost+FTRL+catalog）开销；后续rounds中SAVER warm TTFT稳定在60ms，与LMCache持平（~98-99%）。这说明SAVER控制面和packed内存数据面在相同CPU offload条件下减少了冷启动/保存路径开销，并在长上下文压力增大时保持更好的吞吐扩展性。
+历史矩阵在全部完成配置中保持`exact_match=true`，记录到SAVER相对LMCache-cpu的冷TTFT平均降低14.6%、吞吐平均提升7.2%，以及经同长度冷热TTFT比较校准的98%/99%有效复用率。该校准消除了不同系统冷TTFT基线差异，但不是直接的物理回填计数。
+
+**证据边界（2026-07-12）**：`final_analysis.json`中该轮SAVER的`save_count`、`load_count`和`promote_count`均为0，原因是APC-first调度未触发SAVER外部load路径。因此历史性能数据只能表述为该端到端配置下的观测值，不能单独证明CPU/SSD回填、MLT H2D或SSD提升收益。多层保存、真实SSD迁移、外部命中遥测和4-bit位打包已在随后修复，正式引用这些指标前必须在原生Linux以禁用APC的验证模式重跑。
 
 | 指标 | DDL-SAVER | LMCache-cpu | nativevLLM | 结论 |
 |------|-----------|-------------|------------|------|
@@ -217,6 +219,8 @@ python src/runtime/saver_bench.py --final-matrix
 ![SAVER gain over LMCache](experiments/final_result/figures/saver_gain_vs_lmcache.png)
 
 #### 压缩矩阵结果
+
+以下为修复4-bit位打包前的历史矩阵；压缩比和性能结论需在当前代码上重新验证后再作为正式材料引用。
 
 在80配置压缩矩阵中（5种压缩预设×多上下文×多round），全部配置在准确性未受到影响、TTFT波动幅度不大的情况下，提升了吞吐量。
 

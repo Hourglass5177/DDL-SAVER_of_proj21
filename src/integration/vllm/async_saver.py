@@ -166,6 +166,12 @@ def _persist_one_block(
 
         # File payload store (critical — this is the load-path data)
         ok = payload_store.save_block_layer(storage_key_base, layer_name, block_tensor)
+        if ok:
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                SAVERMetrics.record_save(storage_key_base, layer_name, len(payload))
+            except Exception:
+                pass
         return ok
     except Exception:
         logger.debug("Async persist failed: %s|%s", storage_key_base, layer_name, exc_info=True)

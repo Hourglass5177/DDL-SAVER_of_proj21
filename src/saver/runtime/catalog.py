@@ -97,7 +97,12 @@ class SAVERCatalog:
         with SAVERCatalog._lock:
             SAVERCatalog._known_layers = frozenset(str(layer) for layer in layers)
             for record in SAVERCatalog._records.values():
-                if not record.expected_layers:
+                # Scheduler/worker instances share this process-wide catalog.
+                # A record first observed through a partial registration must
+                # adopt a later, strictly richer layer set; otherwise layer 0
+                # can incorrectly make a multi-layer KV block loadable.
+                if (not record.expected_layers
+                        or record.expected_layers.issubset(SAVERCatalog._known_layers)):
                     record.expected_layers = SAVERCatalog._known_layers
 
     def ensure(

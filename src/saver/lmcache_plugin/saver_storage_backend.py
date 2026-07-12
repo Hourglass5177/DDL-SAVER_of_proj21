@@ -126,7 +126,13 @@ class SAVERStorageBackend(StoragePluginInterface):
         accepted_objs = []
         for key, obj in zip(keys, objs):
             try:
-                if self._admission.decide_store(key):
+                from src.saver.runtime.policy_engine import PolicySignals
+                decision = self._policy_engine.decide_store(PolicySignals(
+                    key=str(key),
+                    token_count=self._token_count(obj),
+                    cpu_pressure=self._cpu_pressure(),
+                ))
+                if decision.admit:
                     accepted_keys.append(key)
                     accepted_objs.append(obj)
                     self._store_accepted += 1
@@ -222,6 +228,29 @@ class SAVERStorageBackend(StoragePluginInterface):
             return SAVERAdmissionPolicy()
         except Exception:
             return None
+
+    def _cpu_pressure(self) -> float:
+        """Best-effort backend pressure for the SAVER admission policy."""
+        try:
+            stats = self._cpu_backend.stats()
+            if isinstance(stats, dict):
+                used = float(stats.get("used_bytes", 0))
+                capacity = float(stats.get("capacity_bytes", 0))
+            else:
+                used = float(getattr(stats, "used_bytes", 0))
+                capacity = float(getattr(stats, "capacity_bytes", 0))
+            return min(1.0, used / capacity) if capacity > 0 else 0.0
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def _token_count(obj: Any) -> int:
+        """Extract a conservative token count without relying on LMCache internals."""
+        for attr in ("token_count", "num_tokens", "chunk_size"):
+            value = getattr(obj, attr, None)
+            if isinstance(value, int) and value > 0:
+                return value
+        return 16
 
     # ------------------------------------------------------------------
     # Stats

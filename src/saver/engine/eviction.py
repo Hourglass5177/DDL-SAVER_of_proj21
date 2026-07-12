@@ -5,6 +5,7 @@ Delegates scoring to src.saver.scoring, manages per-tier eviction decisions.
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from src.saver.scoring.features import extract_features
@@ -57,6 +58,7 @@ class SAVEREvictionEngine:
         self.ftrl = SAVEREvictionEngine._shared_ftrl
         self._eviction_counter: int = 0
         self._current_step: int = 0
+        self._counter_lock = threading.Lock()
 
     def select_victims(self, candidates: list[tuple[Any, dict]],
                        n: int, tier: Tier,
@@ -104,19 +106,7 @@ class SAVEREvictionEngine:
                 dimension_scores=dim_scores,
             )
 
-        # Periodic weight update
-        self._eviction_counter += len(selected)
-        if self._eviction_counter >= self.update_interval:
-            gc = self.ghosts.get_ghost_counts()
-            for g in range(3):
-                self.ftrl.update(g, gc)
-            # Record FTRL update for observability
-            try:
-                from src.saver.telemetry.metrics_collector import SAVERMetrics
-                SAVERMetrics.record_ftrl_update()
-            except Exception:
-                pass
-            self._eviction_counter = 0
+        self.increment_eviction_counter(len(selected))
 
         return selected
 
@@ -173,3 +163,39 @@ class SAVEREvictionEngine:
             ghost_counts=self.ghosts.get_ghost_counts(),
             eviction_counter=self._eviction_counter,
         )
+
+    # ── Counter management ──────────────────────────────────────────
+
+    def increment_eviction_counter(self, n: int = 1) -> None:
+        """Increment the eviction counter and trigger FTRL update if needed.
+
+        This is the **single entry point** for all counter modifications.
+        connector.py must route through here instead of touching
+        ``_eviction_counter`` directly.
+        """
+        with self._counter_lock:
+            self._eviction_counter += n
+            self._maybe_update_ftrl_locked()
+
+    def maybe_update_ftrl(self) -> None:
+        """Check counter and run FTRL update if threshold reached.
+
+        Called from ``request_finished`` to ensure accumulated ghost hits
+        trigger a weight update even when no eviction has occurred.
+        """
+        with self._counter_lock:
+            self._maybe_update_ftrl_locked()
+
+    def _maybe_update_ftrl_locked(self) -> None:
+        """Run FTRL weight update if counter >= interval.  Caller holds lock."""
+        if self._eviction_counter < self.update_interval:
+            return
+        gc = self.ghosts.get_ghost_counts()
+        for g in range(self.ftrl.num_groups):
+            self.ftrl.update(g, gc)
+        self._eviction_counter = 0
+        try:
+            from src.saver.telemetry.metrics_collector import SAVERMetrics
+            SAVERMetrics.record_ftrl_update()
+        except Exception:
+            pass

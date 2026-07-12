@@ -1,6 +1,9 @@
 import torch
 
-from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
+from src.saver.dataplane.memory_payload_store import (
+    CpuTensorPayloadStore,
+    SharedPayloadManifest,
+)
 
 
 class _FakeMemoryObj:
@@ -54,6 +57,21 @@ def test_memory_payload_store_shares_state_across_instances():
     assert reader.has_complete_block("k0")
     assert torch.equal(reader.load_block_layer("k0", "layer.0"), torch.ones(1))
     assert reader.get_stored_token_ids() == [1, 2, 3]
+
+
+def test_shared_payload_manifest_exposes_only_complete_blocks(tmp_path):
+    writer = SharedPayloadManifest(tmp_path / "manifest")
+    reader = SharedPayloadManifest(tmp_path / "manifest")
+
+    writer.set_stored_token_ids([1, 2, 3])
+    writer.mark_complete("block-0")
+
+    assert reader.get_stored_token_ids() == [1, 2, 3]
+    assert reader.has_complete_block("block-0")
+    assert not reader.has_complete_block("block-1")
+
+    writer.remove("block-0")
+    assert not reader.has_complete_block("block-0")
 
 
 def test_memory_payload_store_invalidates_negative_cache_across_instances():
