@@ -14,6 +14,13 @@ from typing import Any
 SAVER_DIMS = ("shared", "complete", "chain", "recency",
               "frequency", "cost", "phase", "size")
 
+# Token-position group boundaries — shared by coordinator, ftrl_learner,
+# and feature extraction so that every component agrees on prefix/body/decode
+# ranges without diverging silently.
+TOKEN_T0_BOUNDARY = 64       # critical warmup prefix (immutable during tests)
+TOKEN_PREFIX_BOUNDARY = 256  # prefix ↔ body split
+TOKEN_BODY_BOUNDARY = 1024   # body ↔ decode split
+
 
 @dataclass
 class ScoreFeatures:
@@ -80,11 +87,13 @@ def extract_features(block: Any, current_step: int = 0,
     feats = ScoreFeatures(
         shared=1.0 / (1.0 + ref_count),
         complete=3.0 if req_id in finished_ids else 0.0,
-        chain=1.0 / (1.0 + max(deps, 3 if ts < 256 else 0)),
+        chain=1.0 / (1.0 + max(deps, 3 if ts < TOKEN_PREFIX_BOUNDARY else 0)),
         recency=min(1.0, age / max(1.0, current_step * 0.3 + 1)),
         frequency=1.0 / (1.0 + ac),
         cost=1.0 / (1.0 + tc * 0.1),
-        phase=0.0 if ts < 256 else min(1.0, (ts - 256) / 768.0),
+        phase=(0.0 if ts < TOKEN_PREFIX_BOUNDARY
+               else min(1.0, (ts - TOKEN_PREFIX_BOUNDARY)
+                        / (TOKEN_BODY_BOUNDARY - TOKEN_PREFIX_BOUNDARY))),
         size=tc / 64.0,
     )
     raw = feats.vector

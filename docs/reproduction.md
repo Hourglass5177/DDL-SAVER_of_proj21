@@ -13,7 +13,7 @@ conda activate proj21-vllm
 ## 测试
 
 ```bash
-python -m pytest tests/test_saver -q     # 99 passed
+python -m pytest tests/test_saver -q     # 134 passed
 ```
 
 ## WSL2 与 AutoDL 命令差异

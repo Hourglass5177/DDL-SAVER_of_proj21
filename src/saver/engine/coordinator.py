@@ -13,6 +13,11 @@ from typing import Any, Optional
 
 from src.saver.storage.base import Tier
 from src.saver.engine.eviction import SAVEREvictionEngine
+from src.saver.scoring.features import (
+    TOKEN_T0_BOUNDARY,
+    TOKEN_PREFIX_BOUNDARY,
+    TOKEN_BODY_BOUNDARY,
+)
 
 
 class SAVERCoordinator:
@@ -127,9 +132,6 @@ class SAVERCoordinator:
 
         # Catalog keys are BlockKey.storage_key() format (no |layer.N suffix).
         # They already represent whole blocks — no grouping needed.
-        TOKEN_T0_THRESHOLD = 64     # critical warmup prefix (first 4 blocks)
-        TOKEN_PREFIX_THRESHOLD = 256
-        TOKEN_BODY_THRESHOLD = 1024
 
         by_base: dict[str, list] = {}
         for block_key, record in blocks_in_tier:
@@ -144,11 +146,11 @@ class SAVERCoordinator:
             # the entire test.  Later prefix blocks (64-255) get 3x —
             # strong but may eventually be evicted, generating ghost
             # hits for FTRL learning.
-            if token_start < TOKEN_T0_THRESHOLD:
+            if token_start < TOKEN_T0_BOUNDARY:
                 min_age = self._protection_steps * 5   # t0: virtually never evicted
-            elif token_start < TOKEN_PREFIX_THRESHOLD:
+            elif token_start < TOKEN_PREFIX_BOUNDARY:
                 min_age = self._protection_steps * 3   # prefix: strong but ghost-capable
-            elif token_start < TOKEN_BODY_THRESHOLD:
+            elif token_start < TOKEN_BODY_BOUNDARY:
                 min_age = self._protection_steps * 2   # body: moderate protection
             else:
                 min_age = self._protection_steps       # decode: most evictable

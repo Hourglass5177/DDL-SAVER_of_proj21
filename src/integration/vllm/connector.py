@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
-import threading
 from typing import Any, Optional
 
 import torch
@@ -149,7 +148,11 @@ class SAVERConnector(KVConnectorBase_V1):
         if extra.get("no_ghost_ftrl"):
             self._eviction.ghosts.clear()
             self._eviction.exploration_rate = 0.0
-            self._eviction._eviction_counter = 1_000_000  # never trigger update
+            self._eviction.increment_eviction_counter(1_000_000)
+            # Prevent future FTRL updates: push counter so far past
+            # update_interval that the reset-on-update pattern keeps
+            # it there indefinitely.
+            self._eviction.update_interval = 2_000_000_000
         # no_force_eviction: disable periodic forced eviction
         if extra.get("no_force_eviction"):
             self._coordinator._force_eviction_interval = 1_000_000
@@ -196,7 +199,6 @@ class SAVERConnector(KVConnectorBase_V1):
             pol.min_store_tokens = 0
             pol.min_ssd_saved_tokens = 0
             pol.min_reuse_probability = 0.0
-        self._eviction_lock = threading.Lock()
         self._enable_packed_payload = bool(extra.get("enable_packed_payload", False))
         self._dirty_pack_keys: set[str] = set()  # blocks needing try_pack_contiguous
         self._skip_save_request_ids: set[str] = set()  # fully-cached requests, skip save_kv_layer
@@ -273,8 +275,7 @@ class SAVERConnector(KVConnectorBase_V1):
             for sk in (lookup_keys or []):
                 is_ghost, layer = self._eviction.ghosts.check_ghost(sk)
                 if is_ghost:
-                    with self._eviction_lock:
-                        self._eviction._eviction_counter += 1
+                    self._eviction.increment_eviction_counter(1)
                     try:
                         from src.saver.telemetry.metrics_collector import SAVERMetrics
                         gc = self._eviction.ghosts.get_ghost_counts()
@@ -336,8 +337,7 @@ class SAVERConnector(KVConnectorBase_V1):
             # and would be skipped entirely — missing the ghost signal.
             is_ghost, layer = self._eviction.ghosts.check_ghost(sk)
             if is_ghost:
-                with self._eviction_lock:
-                    self._eviction._eviction_counter += 1
+                self._eviction.increment_eviction_counter(1)
                 # Record ghost hit per dimension for observability
                 try:
                     from src.saver.telemetry.metrics_collector import SAVERMetrics
@@ -683,14 +683,7 @@ class SAVERConnector(KVConnectorBase_V1):
         pressure to reach 90 % — it fires every ``request_finished`` and
         also after a positive KV hit is observed.
         """
-        with self._eviction_lock:
-            engine = self._eviction
-            if engine._eviction_counter < engine.update_interval:
-                return
-            gc = engine.ghosts.get_ghost_counts()
-            for g in range(engine.ftrl.num_groups):
-                engine.ftrl.update(g, gc)
-            engine._eviction_counter = 0
+        self._eviction.maybe_update_ftrl()
 
     def build_connector_meta(self, scheduler_output: Any
                              ) -> KVConnectorMetadata:
@@ -932,25 +925,24 @@ class SAVERConnector(KVConnectorBase_V1):
         layer_name: str,
         token_start: int,
     ) -> None:
-        with self._eviction_lock:
-            self._eviction._eviction_counter += 1
-            block_id = token_start // max(1, self._geometry.block_size)
-            self._runtime.record_layer_saved(
-                storage_key_base,
-                layer_name,
-                block_id=block_id,
-                tier=Tier.CPU,
-            )
-            # Wire block into coordinator for eviction tracking.
-            block_key = f"{storage_key_base}|{layer_name}"
-            meta = {"token_start": token_start, "block_id": block_id,
-                    "layer_name": layer_name}
-            self._coordinator.on_block_created(block_key, size_bytes=0,
-                                               metadata=meta)
-            self._coordinator.on_block_created(storage_key_base, size_bytes=0,
-                                               metadata=meta)
-            self._maybe_demote_to_ssd(storage_key_base)
-            self._mark_block_persisted(storage_key_base)
+        self._eviction.increment_eviction_counter(1)
+        block_id = token_start // max(1, self._geometry.block_size)
+        self._runtime.record_layer_saved(
+            storage_key_base,
+            layer_name,
+            block_id=block_id,
+            tier=Tier.CPU,
+        )
+        # Wire block into coordinator for eviction tracking.
+        block_key = f"{storage_key_base}|{layer_name}"
+        meta = {"token_start": token_start, "block_id": block_id,
+                "layer_name": layer_name}
+        self._coordinator.on_block_created(block_key, size_bytes=0,
+                                           metadata=meta)
+        self._coordinator.on_block_created(storage_key_base, size_bytes=0,
+                                           metadata=meta)
+        self._maybe_demote_to_ssd(storage_key_base)
+        self._mark_block_persisted(storage_key_base)
 
     def _mark_block_persisted(self, storage_key_base: str) -> None:
         """Publish a block only after its payload store has every layer."""
@@ -1000,7 +992,10 @@ class SAVERConnector(KVConnectorBase_V1):
         return entries
 
     def _load_request_blocks(self, request: SAVERRequestMeta) -> int:
+        import time as _time
+        t0 = _time.time()
         loaded = 0
+        loaded_keys: set[str] = set()
         # Layer-major iteration: better GPU locality (same kv_cache tensor
         # stays hot for all block copies within one layer).
         for layer_name, kv_cache in self._kv_caches.items():
@@ -1022,11 +1017,20 @@ class SAVERConnector(KVConnectorBase_V1):
                         tensor = tensor.to(device=kv_cache.device)
                     kv_cache[block_id].copy_(tensor)
                     loaded += 1
+                    loaded_keys.add(storage_key)
                 except RuntimeError:
                     logger.debug(
                         "layer %s block %d copy failed",
                         layer_name, block_id, exc_info=True,
                     )
+        if loaded_keys:
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                SAVERMetrics.record_load_handler_attempt(len(request.block_ids))
+                for sk in loaded_keys:
+                    SAVERMetrics.record_external_hit(self._geometry.block_size)
+            except Exception:
+                pass
         return loaded
 
     def _extract_block_tensor(self, kv_layer: torch.Tensor, block_id: int) -> torch.Tensor | None:

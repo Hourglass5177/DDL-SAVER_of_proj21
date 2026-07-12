@@ -36,7 +36,7 @@ cd /path/to/proj21
 export PYTHONPATH=.:$PYTHONPATH
 
 # 验证环境
-python -m pytest tests/test_saver -q    # 必须99 passed
+python -m pytest tests/test_saver -q    # 必须134 passed
 nvidia-smi                              # AutoDL原生Linux检查GPU
 # 或
 /usr/lib/wsl/lib/nvidia-smi             # WSL2下检查GPU
@@ -158,7 +158,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 
 ```bash
 # 1. 测试通过
-python -m pytest tests/test_saver -q          # 必须99 passed
+python -m pytest tests/test_saver -q          # 必须134 passed
 
 # 2. 快速smoke（1个配置，约3分钟）
 # AutoDL原生Linux:
