@@ -1,5 +1,7 @@
 # Finals Readiness Assessment
 
+> 本文件是高层摘要。2026-07-13 起，详细问题编号、原因、整改设计和验收状态以 `docs/analysis/2026-07-13-system-audit.md` 为准。
+
 Date: 2026-07-12
 
 This assessment compares the current source and evidence boundary with the local competition requirements. It is a prioritized work list, not a claim that the listed capabilities are already complete.
@@ -8,7 +10,7 @@ This assessment compares the current source and evidence boundary with the local
 
 - The contest requires KV-cache awareness, adaptive management, transparent framework integration, cache/latency/context/throughput evidence, heterogeneous hardware support, and strong engineering quality.
 - Finals weight code and execution, design documentation, defense, real development history, disclosures, and reproducible evidence heavily. See `docs/contest/比赛摘要.md`.
-- The current active path is `SAVERConnectorV2` plus an in-process CPU payload store, control plane, packed restore path, and WSL functional recovery smoke. The pre-cleanup evidence reports 138 passing focused tests and 18/18 functional WSL requests with observed external loads; see `handoff/gzy/2026-07-12-repository-and-validation.md`.
+- The current active path is `SAVERConnectorV2` plus an in-process CPU payload store, control plane, packed restore path, and WSL functional recovery smoke. The latest recorded evidence reports 141 passing focused tests and 18/18 functional WSL requests with observed external loads; see `handoff/gzy/2026-07-12-repository-and-validation.md`.
 
 ## Priority 0: Correctness and System Boundary
 
