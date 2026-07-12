@@ -1,6 +1,6 @@
 # 阶段性进展索引
 
-本目录保留压缩后的项目进展记录。早期逐日记录、旧模拟器和旧策略实现已归档到`archive/legacy/`，当前目录只保留十个以内的阶段入口，便于评审快速理解项目演进。
+本目录保留压缩后的项目阶段记录。早期逐日记录、旧模拟器和旧策略实现已归档到`archive/legacy/`；当前目录只保留少量稳定入口，便于评审快速理解项目演进。
 
 ## 阶段记录
 
@@ -15,26 +15,11 @@
 | `007-native-v2-control-plane.md` | v2控制面 | 引入catalog、movement和policy engine |
 | `008-v2-dataplane-and-packed.md` | v2数据面 | 引入memory store、packed payload和GPUcopy adapter |
 | `009-saver-on-lmcache.md` | SAVER-on-LMCache | 收敛为LMCache数据面思想+SAVER控制面的主线架构 |
+| `010-repository-governance-and-final-prep.md` | 决赛准备 | 整理协作规范、证据边界和决赛优先级 |
 
-## 当前状态
+## 使用约定
 
-- 主线Connector：`SAVERConnectorV2`
-- 主线测试：`python -m pytest tests/test_saver -q`，当前138 passed
-- 主线benchmark：`src/runtime/saver_bench.py`
-- 核心文档：`README.md`、`docs/design.md`、`docs/reproduction.md`、`experiments/EXPERIMENT_GUIDE.md`
-- 问题记录：`experiments/BENCHMARK_PITFALLS.md`
-
-## 最新整理
-
-2026-07-01完成仓库文档重整：
-
-- README改写为比赛报告式项目说明，最终数据区先保留占位。
-- 删除旧实验结果样例、agent说明文件和过期临时规划文档。
-- 保留`archive/legacy/`作为历史参考，不再把早期探索文件混入主线。
-- `docs/ai-usage/README.md`更新为AI辅助开发过程披露。
-
-2026-07-01补充benchmark模型可配置能力：
-
-- `saver_bench.py`区分逻辑模型ID、vLLM加载路径和served model name。
-- 新增`--model-path`、`--served-model-name`和`configs/benchmark.yaml`中的`model_path/model_paths`说明。
-- workload tokenizer和压力估算改为优先使用实际模型路径及推断出的KV几何。
+- 本目录记录已完成且可长期引用的阶段成果，不充当实时任务看板。
+- 当前分支、命令、验证结果、风险和下一步工作记录在已提交的`handoff/`，索引见`handoff/README.md`。
+- 主线代码入口为`SAVERConnectorV2`和`src/runtime/saver_bench.py`；测试、运行方式和证据边界以`docs/reproduction.md`、`experiments/EXPERIMENT_GUIDE.md`和README为准。
+- 当前面向决赛的系统性风险评估见`docs/analysis/finals-readiness.md`。

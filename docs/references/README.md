@@ -14,9 +14,9 @@
 
 ## 当前状态
 
-初始化版本未复制或引入第三方代码。
+当前未复制vLLM源码。仓库通过其公开的out-of-tree Connector接口集成。
 
-当前只在仓库内保存论文和调研结论，尚未复制vLLM或LMCache实现。后续接入优先使用官方包、公开配置和out-of-tree动态Connector接口。
+仓库包含最小LMCache-derived适配边界：`src/saver/dataplane/lmcache_derived/`调用已安装LMCache包提供的PinMemoryAllocator和`multi_layer_kv_transfer`能力，并在文件头和包说明中标注Apache-2.0来源。`src/saver/lmcache_plugin/`是面向LMCache公开插件接口的实验性实现。二者都不是对LMCache仓库的完整复制；后续引入或改编代码时仍必须记录具体来源、版本、范围和本队增量。
 
 ## 待调研项目
 
@@ -24,7 +24,6 @@
 
 - SGLang HiRadixTree
 - vLLM Automatic Prefix Caching
-- LMCache
 - HiSparse
 
 ## 已调研：LMCache
@@ -36,7 +35,7 @@
 - 关键优化：将小page聚合为可配置chunk，批量传输；逐层compute-I/O流水；排队期预取；独立数据移动进程；零拷贝和引用计数；动态offloading。
 - 对本队启发：不重写PagedAttention；先部署`vLLM + LMCache`基线，再通过vLLM动态Connector和独立策略层实现驱逐、加载/预取与压缩改进。
 - 重要边界：LMCache默认假设输入和输出token数量一致，依赖attention内部状态的token dropping并不适合直接在Connector层实现，应视为高风险方向。
-- 当前引入范围：论文调研、配置方式和接口设计参考；未复制第三方源代码。
+- 当前引入范围：论文调研、配置方式和接口设计参考；最小LMCache-derived数据面适配与实验性存储插件接口实现，位置见上文。当前主线benchmark使用`SAVERConnectorV2`，不把实验性插件路径的结果混入主线结论。
 
 ## 赛题参考文献
 

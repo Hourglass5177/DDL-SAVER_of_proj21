@@ -19,16 +19,11 @@ logs/
 tmp/
 *.tmp
 
-# Local agent configuration and handoff files (managed manually)
+# Local agent configuration
 .agent/
 .agents/
 .codex/
 .claude/
-Agent.md
-AGENT.md
-AGENTS.md
-CLAUDE.md
-docs/handoff/
 
 # IDE and operating system files
 .idea/

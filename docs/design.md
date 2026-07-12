@@ -42,7 +42,7 @@ src/saver/
 
 ### 加载
 1. Worker 侧 `start_load_kv()`优先读取packed`KV_2LTD`payload。
-2. 原生Linux可走LMCache-derived`multi_layer_kv_transfer`，默认同步等待kernel完成，避免未完成回填被当成正命中；WSL2默认关闭MLT。
+2. 原生Linux可走LMCache-derived`multi_layer_kv_transfer`，默认同步等待kernel完成，避免未完成回填被当成正命中；WSL2默认关闭H2D MLT。`no_mlt`消融同时关闭H2D和D2H MLT。
 3. MLT失败或未命中packed时，fallback到packed unpack，再fallback到per-layer`BatchedCppCopyAdapter`。
 4. 加载后记录 block access → coordinator.on_block_accessed → ghost检测。
 5. Ghost命中 → FTRL权重更新。
@@ -88,7 +88,7 @@ connector_v2.py ──► CpuTensorPayloadStore ──► PinMemoryAllocator
 ## 已验证
 
 ```bash
-python -m pytest tests/test_saver -q     # 138 passed
+python -m pytest tests/test_saver -q
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
 # 真实结果以当前commit和输出目录记录为准
 
@@ -99,5 +99,5 @@ python src/runtime/saver_bench.py --workload tier_stress --connector-mode saver-
 ## 第三方边界
 
 - vLLM: Apache-2.0, KVConnectorBase_V1, 零源码修改
-- LMCache: Apache-2.0, lmcache_derived/ 保留最小适配边界（PinMemoryAllocator + multi_layer_kv_transfer实验路径）
-- 旧LMCache策略插件已归档
+- LMCache: Apache-2.0, `lmcache_derived/`保留最小适配边界（PinMemoryAllocator + `multi_layer_kv_transfer`实验路径）
+- `src/saver/lmcache_plugin/`是独立的实验性LMCache插件边界；当前`SAVERConnectorV2` benchmark主线路径不依赖该插件

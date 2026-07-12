@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 from src.runtime.saver_bench import (
@@ -5,6 +6,8 @@ from src.runtime.saver_bench import (
     _model_params,
     _resolve_model_path,
     _served_model_name,
+    _single_result_dir,
+    _write_single_result,
 )
 
 
@@ -69,3 +72,53 @@ def test_server_command_uses_load_path_and_served_name():
     assert "--model" in cmd
     assert cmd[cmd.index("--model") + 1] == "/models/qwen3-4b"
     assert cmd[cmd.index("--served-model-name") + 1] == "qwen-local"
+
+
+def test_no_mlt_ablation_disables_both_transfer_directions():
+    cmd = _build_server_cmd(
+        model="Qwen/Qwen3-4B",
+        model_path=None,
+        served_model_name="qwen3-4b",
+        port=18910,
+        max_model_len=1536,
+        gpu_util=0.65,
+        max_num_seqs=4,
+        connector_mode="saver-v2",
+        lmcache_cpu_gb=1.5,
+        wsl=False,
+        ablation="no_mlt",
+    )
+
+    config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
+    extra = config["kv_connector_extra_config"]
+    assert extra["enable_multi_layer_transfer"] is False
+    assert extra["enable_mlt_save"] is False
+
+
+def test_single_result_uses_explicit_output_dir_and_writes_json(tmp_path):
+    args = SimpleNamespace(
+        output_dir=str(tmp_path / "smoke-artifacts"),
+        model="Qwen/Qwen3-1.7B",
+        context_len=1024,
+        gpu_memory_utilization=0.65,
+    )
+    result = {"validation": {"exact_match": True}, "phase": {"num_success": 2}}
+
+    assert _single_result_dir(args) == tmp_path / "smoke-artifacts"
+    result_path = _write_single_result(args, result)
+
+    assert result_path == tmp_path / "smoke-artifacts" / "single_result.json"
+    assert json.loads(result_path.read_text(encoding="utf-8")) == result
+
+
+def test_single_result_default_path_is_model_and_config_specific():
+    args = SimpleNamespace(
+        output_dir="",
+        model="Qwen/Qwen3-1.7B",
+        context_len=1024,
+        gpu_memory_utilization=0.65,
+    )
+
+    assert _single_result_dir(args).as_posix() == (
+        "experiments/results/Qwen-Qwen3-1.7B_1024_0.65"
+    )

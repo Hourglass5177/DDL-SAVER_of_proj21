@@ -10,7 +10,7 @@ DDL-SAVER是一个面向AI推理负载的异构KV Cache存储管理系统。在G
 - `src/saver/` — 三级存储系统（coordinator、catalog、eviction engine、GPU copy adapters）
 - `src/integration/vllm/` — vLLM Connector适配层
 - `src/runtime/saver_bench.py` — benchmark入口
-- `tests/test_saver/` — 138个测试用例
+- `tests/test_saver/` — 主线单元和聚焦集成测试
 
 ## 二、比赛评分指标（必须全部采集）
 
@@ -36,7 +36,7 @@ cd /path/to/proj21
 export PYTHONPATH=.:$PYTHONPATH
 
 # 验证环境
-python -m pytest tests/test_saver -q    # 必须138 passed
+python -m pytest tests/test_saver -q
 nvidia-smi                              # AutoDL原生Linux检查GPU
 # 或
 /usr/lib/wsl/lib/nvidia-smi             # WSL2下检查GPU
@@ -72,7 +72,7 @@ python src/runtime/saver_bench.py [options]
 | `--connector-mode` | str | — | 连接器模式：`saver`/`saver-v2`/`lmcache-cpu`/`apc`/`native` |
 | `--max-num-seqs` | int | — | 最大并发序列数 |
 | `--max-model-len` | int | — | 最大模型上下文长度 |
-| `--lmcache-cpu-gb` | float | — | CPU缓存池大小(GB)，默认32MB |
+| `--lmcache-cpu-gb` | float | `configs/benchmark.yaml` | CPU缓存池大小(GB)，当前基准配置为1.5GB |
 | `--port` | int | 18910 | vLLM服务端口 |
 | `--seed` | int | — | 随机种子 |
 
@@ -84,7 +84,7 @@ python src/runtime/saver_bench.py [options]
 | `--matrix` | 运行完整benchmark矩阵 |
 | `--quick` | 快速矩阵（仅out=16，约减半时间） |
 | `--tag <name>` | 本次运行标签（用于结果区分） |
-| `--output-dir <path>` | 结果输出目录（默认`tmp/saver_bench/`） |
+| `--output-dir <path>` | 结果工件目录；单配置会写`single_result.json`及指标样本，矩阵会写结果JSON。未指定时单配置按`experiments/results/<model>_<ctx>_<gpu>/`归档。 |
 
 #### Workload参数
 
@@ -98,7 +98,16 @@ python src/runtime/saver_bench.py [options]
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
 | `--compression` | — | 启用KV cache压缩 |
-| `--compression-config` | `kivi` | 压缩预设：`per_tensor`/`kivi`/`aggressive`/`fast` |
+| `--compression-config` | `per_tensor` | 压缩预设：`per_tensor`/`kivi`/`aggressive`/`fast` |
+
+#### 消融参数
+
+| 参数 | 说明 |
+|------|------|
+| `--ablation no_ghost_ftrl` | 关闭Ghost记录和FTRL更新 |
+| `--ablation no_admission` | 将准入门控改为全部接受 |
+| `--ablation no_force_eviction` | 关闭周期性强制驱逐 |
+| `--ablation no_mlt` | 同时关闭MLT H2D加载和MLT D2H保存，保留packed-unpack/copy fallback |
 
 #### 环境参数
 
@@ -127,7 +136,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 | `tier_stress` | 三级全链路压力 | warmup→gpu_fill→cpu_fill→ssd_fill→recovery | GPU→CPU→SSD全链路验证 |
 | `prefix_bomb` | 极端前缀复用 | warmup→burst→recovery | 32 prompts，90%共享前缀 |
 | `anchor_loop` | 锚点重访 | full_doc→filler→recover_A→recover_B→recover_C | 长文档选择性恢复 |
-| `multi_round` | **多轮学习**（默认） | warmup→[gpu_fill→cpu_fill→ssd_fill→recovery]×5轮 | Ghost+FTRL累积反馈，生产推荐 |
+| `multi_round` | 多轮学习压力 | warmup→[gpu_fill→cpu_fill→ssd_fill→recovery]×5轮 | Ghost+FTRL累积反馈和消融 |
 | `prefix_fork` | 共享前缀分叉（对抗） | shared×4→noise→recover_A | 测试多分支共享前缀的驱逐保护 |
 | `recency_trap` | Recency陷阱（对抗） | hot×3→noise×8→recovery | 测试Ghost+FTRL是否比LRU更保护高频块 |
 | `hot_prefix_then_noise` | 热前缀+一次性噪声（对抗） | hot_prefix×3→one_shot_noise→recovery | 测试一次性噪声是否错误驱逐热前缀 |
@@ -159,15 +168,16 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 
 ```bash
 # 1. 测试通过
-python -m pytest tests/test_saver -q          # 必须138 passed
+python -m pytest tests/test_saver -q
 
 # 2. 快速smoke（1个配置，约3分钟）
 # AutoDL原生Linux:
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
+SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
 # WSL2开发环境:
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
+SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
 
-# 预期结果: exact_match=true, num_success>=2, pt_files_added=0
+# 检查: exact_match=true、外部load/hit遥测、错误数和pt_files_added=0。
+# SAVER_LOAD_VERIFY=1仅用于功能路径验证，不用于正常性能结论。
 ```
 
 ### 4.2 第二步：单配压力验证
@@ -182,7 +192,8 @@ python src/runtime/saver_bench.py \
     --connector-mode saver-v2 \
     --workload tier_stress
 
-# 预期: eviction>0, demote>0, ghost_hits>0, exact_match=true
+# 检查: exact_match=true。仅在报告实际观测到demote/promote/ghost
+# 计数后，才能宣称三级链路或在线学习已被本次运行覆盖。
 ```
 
 ### 4.3 第三步：多轮学习验证
@@ -197,7 +208,7 @@ python src/runtime/saver_bench.py \
     --workload multi_round \
     --compression
 
-# 预期: ghost_hits>0, ftrl_updates>0, exact_match=true
+# 检查: exact_match=true；将Ghost/FTRL计数与关闭对应组件的消融结果并列记录。
 ```
 
 ### 4.4 第四步：快速矩阵
@@ -206,7 +217,7 @@ python src/runtime/saver_bench.py \
 python src/runtime/saver_bench.py --matrix --quick \
     --tag baseline-v1 --output-dir tmp/saver_bench/baseline
 
-# 预期: 约36个配置, 0 server_start_failed, exact_match全部true
+# 对每个配置分别记录成功数、错误、绝对延迟、吞吐和外部命中遥测。
 ```
 
 ### 4.5 第五步：完整矩阵
@@ -237,7 +248,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 ### 5.1 核心原则
 
 1. **大负载**：workload必须有足够多的请求才能触发驱逐。multi_round 5轮×25 filler=125+请求
-2. **低资源**：32MB CPU pool（不是2GB）强制频繁溢出驱逐
+2. **受控资源**：显式记录CPU pool和GPU利用率；用多个压力点而非单一小池制造驱逐。
 3. **绝对指标**：用冷TTFT(ms)、温TTFT(ms)、吞吐(tok/s)，禁止TTFT比值
 4. **分层报告**：按context长度分层展示，不能只看总体geomean
 5. **全部维度**：每次测试报告全部5个比赛维度
@@ -254,8 +265,8 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 
 ### 5.3 Benchmark配置原则
 
-1. GPU利用率应该覆盖低/中/高（0.55/0.65/0.75）
-2. 上下文长度应该覆盖小/中/大（2048/4096/8192）
+1. GPU利用率应该覆盖低/中/高压力（当前4B配置建议0.35/0.40/0.45/0.50，并随模型容量重算）
+2. 上下文长度应该覆盖小/中/大，并按实际模型和显存容量调整
 3. 输出长度应该短（16，放大预填充差异）和长（128，模拟真实解码）
 4. 必须包含外部基线（lmcache-cpu, apc, native）
 5. 单个配置间必须彻底清理GPU
@@ -293,7 +304,7 @@ python src/runtime/saver_bench.py ... --wsl
 
 ```bash
 # AutoDL原生Linux下不需要--wsl
-# multi_layer_kv_transfer自动启用（更快）
+# 原生Linux可启用MLT；正常和no_mlt消融都应保留输出以比较路径。
 python src/runtime/saver_bench.py ...         # 不加--wsl
 # GPU清理简单
 pkill -f vllm.entrypoints
@@ -330,7 +341,7 @@ python ... --port 18999
 2. LMCache-CPU模式在multi_round/tier_stress下崩溃
 
 **处理**:
-- multi_layer_kv_transfer在WSL2上自动禁用。如果手动开启→关闭`enable_multi_layer_transfer=false`
+- multi_layer_kv_transfer在WSL2上自动关闭H2D路径。不要手动打开；需要对照时使用原生Linux上的`--ablation no_mlt`，它同时关闭H2D和D2H。
 - LMCache-CPU崩→改用prefix_reuse workload
 - 杀进程: `fuser -k /dev/nvidia*`
 

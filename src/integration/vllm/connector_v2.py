@@ -340,8 +340,8 @@ class SAVERConnectorV2(SAVERConnector):
         This replaces the old per-block×per-layer clone+cudaMemcpyAsync loop
         (B × NL kernel launches, where each transfer is only ~192 KB) with
         NL bulk transfers.  For a 36-layer model loading 8 blocks, this reduces
-        GPU API calls from 288 to 36 — matching LMCache's transfer efficiency
-        while avoiding its MLT CUDA kernel (known to hang on CUDA 13.0+r580).
+        GPU API calls from 288 to 36. It is the explicit fallback and the
+        no-MLT ablation path; it does not depend on the MLT CUDA kernel.
         """
         import time as _time
 

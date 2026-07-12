@@ -437,9 +437,9 @@ LMCache 避免了根因 A：使用 ``multi_layer_kv_transfer`` 在专用流上�
 3. `HF_ENDPOINT=https://hf-mirror.com` — 设置 HF 镜像（`_start_server` 已自动设置）
 4. `HF_HOME` 指向 coder 可写的 `.hf_cache/` 目录（`_start_server` 已自动设置）
 5. **确认 `saver_workload.py` 的 tokenizer 使用 `local_files_only=True`** — 防止客户端进程网络下载卡死
-6. `python -m pytest tests/test_saver -q` — 138 passed
+6. `python -m pytest tests/test_saver -q` — 记录本次实际通过数和commit
 7. 确认 `max_model_len=clen+olen+64`（非 +512）— 否则 GPU 不饱和
 8. 确认 `GhostTracker` 为 class-level 共享（`SAVEREvictionEngine._shared_ghosts`）
 9. 启动 benchmark 后，**不要再手动 kill 任何进程**
 10. 如遇所有模式都 hang：先用 `--connector-mode native` 隔离问题范围
-11. 预先 `rm -f tmp/saver_bench/matrix_results.json` — 清空旧结果
+11. 为新矩阵使用新的`--output-dir`，或先审阅已有结果是否应继续resume；不要静默覆盖旧证据

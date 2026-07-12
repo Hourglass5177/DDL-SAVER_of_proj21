@@ -13,7 +13,7 @@ conda activate proj21-vllm
 ## 测试
 
 ```bash
-python -m pytest tests/test_saver -q     # 138 passed
+python -m pytest tests/test_saver -q
 ```
 
 ## WSL2 与 AutoDL 命令差异
@@ -21,13 +21,16 @@ python -m pytest tests/test_saver -q     # 138 passed
 ```bash
 # WSL2 本机开发
 /usr/lib/wsl/lib/nvidia-smi
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl --model Qwen/Qwen3-4B
+SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
+  --smoke --connector-mode saver-v2 --wsl --model Qwen/Qwen3-4B
 
 # AutoDL / 原生 Ubuntu
 nvidia-smi
 export HF_ENDPOINT=https://hf-mirror.com
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --model Qwen/Qwen3-4B
 ```
+
+`SAVER_LOAD_VERIFY=1`会在有外部payload时让调度器先走SAVER恢复路径，用于验证CPU到GPU真实回填和外部遥测。它不是正常性能配置；正式性能矩阵应单独执行并明确APC、SAVER外部命中和基线的关系。
 
 ## 真实vLLM测试
 
@@ -38,6 +41,10 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --model Qwen
 ```bash
 # smoke (快速正确性)
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --model Qwen/Qwen3-4B
+
+# 将单配置的指标、样本和single_result.json写入指定目录
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
+  --output-dir tmp/saver_bench/smoke-$(date +%Y%m%d-%H%M%S)
 
 # 使用本地模型目录
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
@@ -102,11 +109,11 @@ model: Qwen/Qwen3-4B
 - **HF_ENDPOINT**：`_start_server` 已自动设置 `HF_ENDPOINT=https://hf-mirror.com`（国内镜像），server 子进程可正常访问。
 - **LMCache 验证**：LMCache 0.4.7 在 CUDA 13.0 + driver 580 上 **完全正常**。`lmcache-cpu` smoke (22/22) + multi_round (106/106) 均通过。
 - **packed payload**：SAVERConnectorV2默认启用，save端直接写`KV_2LTD` contiguous buffer；`enable_packed_payload=false`仅用于回归/消融。
-- **MLT默认策略**：原生Linux默认启用`multi_layer_kv_transfer`，但默认同步等待kernel完成；`async_multi_layer_transfer=true`只用于性能消融，不能作为 correctness baseline。
+- **MLT策略**：原生Linux的V2路径可启用MLT H2D，benchmark runner可启用MLT D2H bulk save；WSL2默认关闭H2D。两端都有packed-unpack/copy fallback。`--ablation no_mlt`必须同时关闭H2D和D2H，`async_multi_layer_transfer=true`只用于性能消融，不能作为correctness baseline。
 
 ## v2已知限制
 
 - `multi_layer_kv_transfer`异步零同步路径只用于消融；默认路径优先保证真实回填后再返回命中。
 - **Ghost+FTRL 需要 scheduler/worker 共享 GhostTracker**：vLLM 为不同 role 创建独立 Connector 实例。GhostTracker 和 FTRLLearner 已改为 class-level 共享单例（BUG 13, commit `40619b7`）。
 - **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。
-- **结果口径**：最终性能和上下文扩展数据以队友统一清洗后的矩阵结果为准。README中保留数据占位，避免引用旧矩阵结论。
+- **结果口径**：最终性能和上下文扩展数据必须有当前commit、环境、命令和原始输出目录。APC-first历史矩阵不能单独证明SAVER外部回填；当前风险和验证顺序见`docs/analysis/finals-readiness.md`。

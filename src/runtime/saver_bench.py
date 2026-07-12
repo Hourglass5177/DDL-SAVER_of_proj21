@@ -43,6 +43,13 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+_ABLATION_MODES = (
+    "no_ghost_ftrl",
+    "no_admission",
+    "no_force_eviction",
+    "no_mlt",
+)
+
 from src.integration.vllm.saver_workload import (
     SAVERWorkload,
     build_prefix_reuse_workload,
@@ -349,7 +356,8 @@ def _build_server_cmd(
 ) -> list[str]:
     """Build vLLM server command with SAVER or baseline connector.
 
-    ablation: one of '', 'no_ghost_ftrl', 'no_admission', 'no_force_eviction', 'no_mlt'
+    ablation: one of None, 'no_ghost_ftrl', 'no_admission',
+        'no_force_eviction', or 'no_mlt'
     saver_params: dict of SAVER strategy engine parameters (from YAML config)
     model_params: dict of per-model hardware parameters (bytes_per_token, etc.)
     """
@@ -415,6 +423,10 @@ def _build_server_cmd(
         # Ablation flags: injected directly into kv_connector_extra_config
         if ablation == "no_mlt":
             extra_cfg["enable_multi_layer_transfer"] = False
+            # The native runner otherwise enables MLT D2H save separately.
+            # A no-MLT ablation must remove both H2D and D2H kernel paths;
+            # leaving bulk save enabled would confound the comparison.
+            extra_cfg["enable_mlt_save"] = False
         elif ablation == "no_ghost_ftrl":
             extra_cfg["no_ghost_ftrl"] = True
         elif ablation == "no_admission":
@@ -1003,7 +1015,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     max_gpu_tokens = int(kv_cache_bytes / mp["bytes_per_token"]) if kv_cache_bytes > 0 else 4096
 
     metrics = SAVERMetricsCollector(
-        output_dir=f"experiments/results/{_safe_model_slug(args.model)}_{args.context_len}_{args.gpu_memory_utilization}",
+        output_dir=str(_single_result_dir(args)),
         max_gpu_tokens=max_gpu_tokens,
     )
 
@@ -1104,6 +1116,31 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         },
         "validation": phase_result["validation"],
     }
+
+
+def _single_result_dir(args: argparse.Namespace) -> Path:
+    """Return the artifact directory for a one-configuration benchmark."""
+    configured = str(getattr(args, "output_dir", "") or "").strip()
+    if configured:
+        return Path(configured)
+    return Path("experiments/results") / (
+        f"{_safe_model_slug(args.model)}_"
+        f"{args.context_len}_{args.gpu_memory_utilization}"
+    )
+
+
+def _write_single_result(args: argparse.Namespace, result: dict[str, Any]) -> Path:
+    """Atomically persist a one-configuration result beside metric artifacts."""
+    output_dir = _single_result_dir(args)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result_path = output_dir / "single_result.json"
+    temporary_path = result_path.with_suffix(result_path.suffix + ".tmp")
+    temporary_path.write_text(
+        json.dumps(result, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    os.replace(temporary_path, result_path)
+    return result_path
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1802,8 +1839,8 @@ def _parse_args():
     p.add_argument("--workload", type=str, default=None,
                    choices=["prefix_reuse", "tier_stress", "prefix_bomb", "anchor_loop",
                             "multi_round", "prefix_fork", "recency_trap", "hot_prefix_then_noise"])
-    p.add_argument("--ablation", type=str, default="",
-                   help="Ablation mode: no_ghost_ftrl, no_admission, no_force_eviction, no_mlt")
+    p.add_argument("--ablation", choices=_ABLATION_MODES, default=None,
+                   help="Disable one implemented component for an ablation run")
     p.add_argument("--cpu-pressure", action="store_true")
     args = p.parse_args()
 
@@ -1876,7 +1913,9 @@ def main():
     proc = _start_server(args)
     try:
         result = asyncio.run(_run_single_config(args))
+        result_path = _write_single_result(args, result)
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(f"[bench] Result: {result_path}", flush=True)
     finally:
         try: proc.send_signal(signal.SIGTERM)
         except ProcessLookupError: pass
