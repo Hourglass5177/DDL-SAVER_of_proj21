@@ -114,6 +114,7 @@ def test_saver_connector_loads_file_payload_into_registered_kv_cache(tmp_path):
         SAVERConnectorMetadata,
         SAVERRequestMeta,
     )
+    from src.saver.telemetry.metrics_collector import SAVERMetrics
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
     connector = SAVERConnector(_cfg(tmp_path), KVConnectorRole.WORKER)
@@ -145,11 +146,97 @@ def test_saver_connector_loads_file_payload_into_registered_kv_cache(tmp_path):
             num_external_tokens=48,
         )
     ]))
+    SAVERMetrics.reset()
     connector.start_load_kv(SimpleNamespace())
 
     assert torch.equal(target[:3], source[:3])
     assert torch.equal(target[3], torch.zeros_like(target[3]))
     assert connector._loaded_payload_count == 3
+    metrics = SAVERMetrics.dump()
+    assert metrics["load_handler_call_count"] == 1
+    assert metrics["load_block_attempt_count"] == 3
+    assert metrics["load_count"] == 3
+    assert metrics["load_hit_count"] == 3
+    assert metrics["external_hit_tokens"] == 48
+
+
+def test_saver_connector_v1_partial_payload_records_miss_without_external_hit(tmp_path):
+    from src.integration.vllm.connector import (
+        SAVERConnector,
+        SAVERConnectorMetadata,
+        SAVERRequestMeta,
+    )
+    from src.saver.telemetry.metrics_collector import SAVERMetrics
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    connector = SAVERConnector(_cfg(tmp_path), KVConnectorRole.WORKER)
+    target0 = torch.zeros(2, 2, 3)
+    target1 = torch.zeros_like(target0)
+    connector.register_kv_caches({"layer.0": target0, "layer.1": target1})
+    storage_key = "partial"
+    assert connector._payload_store.save_block_layer(
+        storage_key, "layer.0", torch.ones_like(target0[0]),
+    )
+    connector.bind_connector_metadata(SAVERConnectorMetadata(requests=[
+        SAVERRequestMeta("r0", [0], [storage_key], False, 16),
+    ]))
+
+    SAVERMetrics.reset()
+    connector.start_load_kv(SimpleNamespace())
+
+    assert torch.equal(target0[0], torch.ones_like(target0[0]))
+    assert torch.equal(target1, torch.zeros_like(target1))
+    metrics = SAVERMetrics.dump()
+    assert metrics["load_handler_call_count"] == 1
+    assert metrics["load_block_attempt_count"] == 1
+    assert metrics["load_count"] == 1
+    assert metrics["load_hit_count"] == 0
+    assert metrics["load_miss_count"] == 1
+    assert metrics["external_hit_tokens"] == 0
+
+
+def test_async_persist_callbacks_serialize_control_plane_updates(tmp_path):
+    import threading
+    import time
+
+    from src.integration.vllm.connector import SAVERConnector
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    connector = SAVERConnector(_cfg(tmp_path), KVConnectorRole.WORKER)
+    connector.register_kv_caches({"layer.0": torch.empty(2, 2, 3),
+                                  "layer.1": torch.empty(2, 2, 3)})
+    start = threading.Barrier(3)
+    state_lock = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def observe_demotion(_storage_key):
+        nonlocal active, max_active
+        with state_lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.02)
+        with state_lock:
+            active -= 1
+
+    connector._maybe_demote_to_ssd = observe_demotion
+
+    def persist(storage_key, layer_name):
+        start.wait()
+        connector._record_async_persist_success(storage_key, layer_name, 0)
+
+    workers = [
+        threading.Thread(target=persist, args=("k0", "layer.0")),
+        threading.Thread(target=persist, args=("k1", "layer.1")),
+    ]
+    for worker in workers:
+        worker.start()
+    start.wait()
+    for worker in workers:
+        worker.join(timeout=2)
+
+    assert all(not worker.is_alive() for worker in workers)
+    assert max_active == 1
 
 
 def test_saver_connector_v2_loads_memory_payload_without_pt_files(tmp_path):

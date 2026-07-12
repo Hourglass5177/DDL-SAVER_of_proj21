@@ -10,7 +10,7 @@ DDL-SAVER是一个面向AI推理负载的异构KV Cache存储管理系统。在G
 - `src/saver/` — 三级存储系统（coordinator、catalog、eviction engine、GPU copy adapters）
 - `src/integration/vllm/` — vLLM Connector适配层
 - `src/runtime/saver_bench.py` — benchmark入口
-- `tests/test_saver/` — 99个测试用例
+- `tests/test_saver/` — 138个测试用例
 
 ## 二、比赛评分指标（必须全部采集）
 
@@ -36,13 +36,14 @@ cd /path/to/proj21
 export PYTHONPATH=.:$PYTHONPATH
 
 # 验证环境
-python -m pytest tests/test_saver -q    # 必须134 passed
+python -m pytest tests/test_saver -q    # 必须138 passed
 nvidia-smi                              # AutoDL原生Linux检查GPU
 # 或
 /usr/lib/wsl/lib/nvidia-smi             # WSL2下检查GPU
 
-# 强制清理GPU残留（如果之前跑过测试）
-fuser -k /dev/nvidia*
+# 清理GPU残留。WSL 未暴露 /dev/nvidia* 时只检查服务进程。
+test ! -e /dev/nvidia0 || fuser -k /dev/nvidia*
+pgrep -af 'saver_bench.py|_vllm_serve_wsl|VLLM::EngineCore'
 
 # ⚠️ AutoDL 离线环境额外检查
 # benchmark 客户端进程需要加载 tokenizer 但无法访问 huggingface.co
@@ -158,7 +159,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 
 ```bash
 # 1. 测试通过
-python -m pytest tests/test_saver -q          # 必须134 passed
+python -m pytest tests/test_saver -q          # 必须138 passed
 
 # 2. 快速smoke（1个配置，约3分钟）
 # AutoDL原生Linux:

@@ -1,6 +1,6 @@
 # 开发计划与当前状态
 
-日期：2026-07-12　　|　　`tests/test_saver`：134 passed（新增 ghost_tracker + ftrl_learner 单元测试 35 个）
+日期：2026-07-12　　|　　`tests/test_saver`：138 passed
 
 ## 总体路线
 

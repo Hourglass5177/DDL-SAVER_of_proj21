@@ -8,7 +8,7 @@ Usage::
     from src.saver.telemetry.metrics_collector import SAVERMetrics
 
     SAVERMetrics.record_save(storage_key, layer_name, size_bytes)
-    SAVERMetrics.record_load(storage_key, layer_name, latency_us)
+    SAVERMetrics.record_load(storage_key, layer_name, size_bytes, latency_us, hit=True)
     SAVERMetrics.record_ghost_hit(dimension)
     ...
     stats = SAVERMetrics.dump()
