@@ -61,7 +61,7 @@ def analyse(results: list[dict]) -> dict[str, Any]:
             "e2e_warm_ms": m.get("avg_e2e_warm_ms", 0),
             "cache_hit_warm": m["cache_hit_rate_warm"],
             "cache_hit": m["cache_hit_rate"],
-            "context_extension": m["context_extension_factor"],
+            "context_extension": m.get("context_extension_factor"),
             "throughput_tok_s": m["throughput_tok_s"],
             "throughput_ratio": m.get("throughput_ratio", 1.0),
             # System overhead
@@ -103,7 +103,10 @@ def analyse(results: list[dict]) -> dict[str, Any]:
             continue
         ttft_ratios = [e["ttft_ratio"] for e in entries]
         cache_hits = [e["cache_hit_warm"] for e in entries]
-        extensions = [e["context_extension"] for e in entries]
+        extensions = [
+            e["context_extension"] for e in entries
+            if e["context_extension"] is not None
+        ]
         throughputs = [e["throughput_tok_s"] for e in entries]
         cpu_rss = [e["cpu_rss_peak_mb"] for e in entries if e["cpu_rss_peak_mb"] > 0]
         gpu_delta = [e["gpu_mem_delta_mb"] for e in entries if e["gpu_mem_delta_mb"] > 0]
@@ -121,7 +124,9 @@ def analyse(results: list[dict]) -> dict[str, Any]:
             "ttft_ratio_best": round(min(ttft_ratios), 4),
             "ttft_ratio_geomean": round(geometric_mean(ttft_ratios), 4),
             "cache_hit_warm_mean": round(mean(cache_hits), 4),
-            "context_extension_mean": round(mean(extensions), 2),
+            "context_extension_mean": (
+                round(mean(extensions), 2) if extensions else None
+            ),
             "throughput_mean": round(mean(throughputs), 1),
             # System overhead
             "cpu_rss_peak_mean": round(mean(cpu_rss), 1) if cpu_rss else 0,
@@ -226,7 +231,9 @@ def print_report(report: dict) -> None:
         m = report["per_mode"].get(mode, {})
         if not m:
             continue
-        print(f"  {m['label']:<20} {m['num_configs']:>4} {m['ttft_ratio_geomean']:>13.4f} {m['cache_hit_warm_mean']:>10.1%} {m['context_extension_mean']:>6.1f} {m['throughput_mean']:>8.0f} {m['exact_match_rate']:>6.0%}")
+        extension = m["context_extension_mean"]
+        extension_text = f"{extension:>6.1f}" if extension is not None else "   N/A"
+        print(f"  {m['label']:<20} {m['num_configs']:>4} {m['ttft_ratio_geomean']:>13.4f} {m['cache_hit_warm_mean']:>10.1%} {extension_text} {m['throughput_mean']:>8.0f} {m['exact_match_rate']:>6.0%}")
 
     # ── System overhead table ──
     print(f"\n  {'System Overhead':—^68}")

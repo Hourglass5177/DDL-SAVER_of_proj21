@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
+import os
 import threading
 import time
 from typing import Any, Optional
@@ -96,6 +97,14 @@ class SAVERConnector(KVConnectorBase_V1):
         if (hasattr(vllm_config, 'kv_transfer_config')
                 and vllm_config.kv_transfer_config is not None):
             extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
+        multiprocessing_mode = os.environ.get(
+            "VLLM_ENABLE_V1_MULTIPROCESSING", "1"
+        ).strip().lower()
+        if multiprocessing_mode not in {"0", "false", "no", "off"}:
+            raise RuntimeError(
+                "SAVERConnector requires VLLM_ENABLE_V1_MULTIPROCESSING=0: "
+                "its catalog and in-memory payload store are process-local."
+            )
         try:
             super().__init__(vllm_config, role, kv_cache_config)
         except (TypeError, ValueError, AttributeError):
@@ -247,7 +256,7 @@ class SAVERConnector(KVConnectorBase_V1):
             lookup_keys = [k.storage_key() for k in keys]
             available_blocks = self._lookup_prefix_via_catalog(lookup_keys)
         if available_blocks == 0:
-            alt_keys = self._alt_block_keys_from_stored()
+            alt_keys = self._alt_block_keys_from_stored(request)
             if alt_keys:
                 payload_keys = alt_keys
                 lookup_keys = [k.storage_key() for k in alt_keys]
@@ -275,17 +284,7 @@ class SAVERConnector(KVConnectorBase_V1):
             # Check ghost hits even on catalog miss — evicted blocks that
             # are re-accessed generate counterfactual regret for FTRL.
             for sk in (lookup_keys or []):
-                is_ghost, layer = self._eviction.ghosts.check_ghost(sk)
-                if is_ghost:
-                    self._eviction.increment_eviction_counter(1)
-                    try:
-                        from src.saver.telemetry.metrics_collector import SAVERMetrics
-                        gc = self._eviction.ghosts.get_ghost_counts()
-                        for dim, count in gc.items():
-                            if count > 0:
-                                SAVERMetrics.record_ghost_hit(dim)
-                    except Exception:
-                        pass
+                self._coordinator.on_block_accessed(sk)
             self._last_hit_cache[cache_key] = (0, False)
             return (0, False)
 
@@ -337,18 +336,7 @@ class SAVERConnector(KVConnectorBase_V1):
             # Must fire BEFORE the has_complete_block check because
             # force-evicted blocks are dropped from the payload store
             # and would be skipped entirely — missing the ghost signal.
-            is_ghost, layer = self._eviction.ghosts.check_ghost(sk)
-            if is_ghost:
-                self._eviction.increment_eviction_counter(1)
-                # Record ghost hit per dimension for observability
-                try:
-                    from src.saver.telemetry.metrics_collector import SAVERMetrics
-                    gc = self._eviction.ghosts.get_ghost_counts()
-                    for dim, count in gc.items():
-                        if count > 0:
-                            SAVERMetrics.record_ghost_hit(dim)
-                except Exception:
-                    pass
+            self._coordinator.on_block_accessed(sk)
             if not self._has_complete_payload(sk):
                 break
             available_blocks += 1
@@ -361,13 +349,9 @@ class SAVERConnector(KVConnectorBase_V1):
                 return True
         except Exception:
             pass
-        shared_manifest = getattr(self, "_shared_manifest", None)
-        if shared_manifest is not None:
-            try:
-                if shared_manifest.has_complete_block(storage_key):
-                    return True
-            except Exception:
-                pass
+        # A shared manifest contains readiness metadata, not tensor bytes.
+        # It may help regenerate compatibility keys, but must never advertise
+        # a hit when this process has no readable CPU/SSD payload.
         return self._has_complete_ssd_block(storage_key)
 
     def _storage_layer_names(self) -> list[str]:
@@ -389,10 +373,14 @@ class SAVERConnector(KVConnectorBase_V1):
                 return False
         return True
 
-    def _alt_block_keys_from_stored(self) -> tuple:
+    def _alt_block_keys_from_stored(self, request: Any | None = None) -> tuple:
         """Generate BlockKeys from the last stored token_ids (from
-        ``build_connector_meta``). These match the worker's saved keys.
-        Uses in-memory cache first, falls back to file for cross-process."""
+        ``build_connector_meta``) only for the identical request token stream.
+
+        The manifest stores one compatibility token sequence, not a mapping
+        for every request. Reusing it for a different request can load valid
+        but unrelated KV tensors and silently corrupt generation.
+        """
         stored = self._last_stored_token_ids
         if not stored:
             stored = self._payload_store.get_stored_token_ids()
@@ -404,6 +392,14 @@ class SAVERConnector(KVConnectorBase_V1):
                 except Exception:
                     stored = None
         if not stored:
+            return ()
+        if request is None:
+            return ()
+        request_tokens = (
+            getattr(request, "prompt_token_ids", None)
+            or getattr(request, "token_ids", None)
+        )
+        if request_tokens is None or list(request_tokens) != list(stored):
             return ()
         req = type("_R", (), {"prompt_token_ids": stored})()
         return block_keys_for_request(req, self._geometry)
@@ -426,7 +422,7 @@ class SAVERConnector(KVConnectorBase_V1):
             # V2: run load admission through the runtime policy engine.
             # Returns pinned keys if admitted, empty lookup if rejected.
             key_strs = [k.storage_key() for k in keys]
-            plan = self._runtime.plan_load(
+            plan, load_decision = self._runtime.evaluate_load(
                 key_strs,
                 apc_tokens=0,
                 recompute_cost_us=float(num_external_tokens * 130),
@@ -434,9 +430,13 @@ class SAVERConnector(KVConnectorBase_V1):
             )
             if plan.complete_blocks > 0 and plan.keys:
                 load_keys = list(plan.keys[:num_blocks])
+            elif load_decision is not None and not load_decision.admit:
+                # An explicit policy rejection is authoritative. Compatibility
+                # key regeneration is only valid when the catalog had no plan.
+                return
             else:
                 # Fallback: use stored token_ids for key generation.
-                alt_keys = self._alt_block_keys_from_stored()
+                alt_keys = self._alt_block_keys_from_stored(request)
                 if alt_keys and len(alt_keys) >= len(load_block_ids):
                     alt_mapping = block_ids_to_block_keys(load_block_ids, alt_keys)
                     load_keys = [alt_mapping[bid].storage_key() for bid in load_block_ids if bid in alt_mapping]
@@ -479,8 +479,6 @@ class SAVERConnector(KVConnectorBase_V1):
                 if key is not None:
                     sk = key.storage_key()
                     self._runtime.catalog.unpin(sk)
-                    self._coordinator.block_meta.pop(sk, None)
-                    self._coordinator.block_meta.pop(sk, None)
                     # V2: release data-plane pin (no-op for FilePayloadStore)
                     _unpin_ps = getattr(self._payload_store, 'unpin', None)
                     if callable(_unpin_ps):
@@ -646,13 +644,14 @@ class SAVERConnector(KVConnectorBase_V1):
         """Pop ready movement jobs and execute them synchronously."""
         while True:
             job = self._runtime.movement.pop_ready()
+            self._runtime.reconcile_expired_transitions()
             if job is None:
                 break
+            migrated: list[str] = []
             try:
                 layer_keys = tuple(job.metadata.get("layer_keys", ()) or ())
                 if layer_keys:
                     ok = True
-                    migrated: list[str] = []
                     for layer_key in layer_keys:
                         current_tier = self._storage.get_tier(layer_key)
                         if current_tier == job.target_tier:
@@ -666,8 +665,14 @@ class SAVERConnector(KVConnectorBase_V1):
                             self._storage.migrate_block(layer_key, job.source_tier)
                 else:
                     ok = self._storage.migrate_block(job.key, job.target_tier)
+                    if ok:
+                        migrated.append(job.key)
                 if ok:
-                    self._runtime.complete_transition(job.job_id)
+                    committed = self._runtime.complete_transition(job.job_id)
+                    if not committed:
+                        for migrated_key in reversed(migrated):
+                            self._storage.migrate_block(migrated_key, job.source_tier)
+                        continue
                     catalog_key = str(job.metadata.get("catalog_key", job.key))
                     if job.target_tier == Tier.SSD:
                         drop_block = getattr(type(self._payload_store), "_drop_block", None)
@@ -679,8 +684,15 @@ class SAVERConnector(KVConnectorBase_V1):
                         except Exception:
                             pass
                 else:
+                    for migrated_key in reversed(migrated):
+                        self._storage.migrate_block(migrated_key, job.source_tier)
                     self._runtime.fail_transition(job.job_id, "migrate_block returned False")
             except Exception as exc:
+                for migrated_key in reversed(migrated):
+                    try:
+                        self._storage.migrate_block(migrated_key, job.source_tier)
+                    except Exception:
+                        pass
                 self._runtime.fail_transition(job.job_id, str(exc))
 
     def _step_ftrl(self) -> None:
@@ -848,7 +860,7 @@ class SAVERConnector(KVConnectorBase_V1):
                 cursor=cursor,
             )
             payload_entries = [
-                (entry.block_id, entry.block_key.storage_key())
+                (entry.block_id, entry.block_key.storage_key(), entry.block_index)
                 for entry in plan
             ]
 
@@ -870,19 +882,19 @@ class SAVERConnector(KVConnectorBase_V1):
             # perspective: gpu_memory_utilization setting).
             gpu_pressure = getattr(self, '_gpu_memory_utilization', 0.45)
 
-            admitted: list[tuple[int, str]] = []
-            for block_id, storage_key_base in payload_entries:
+            admitted: list[tuple[int, str, int]] = []
+            for block_id, storage_key_base, block_index in payload_entries:
                 from src.saver.runtime.policy_engine import PolicySignals
                 signals = PolicySignals(
                     key=storage_key_base,
-                    token_start=block_id * self._geometry.block_size,
+                    token_start=block_index * self._geometry.block_size,
                     token_count=self._geometry.block_size,
                     cpu_pressure=cpu_pressure,
                     gpu_pressure=gpu_pressure,
                 )
                 decision = self._runtime.policy.decide_store(signals)
                 if decision.admit:
-                    admitted.append((block_id, storage_key_base))
+                    admitted.append((block_id, storage_key_base, block_index))
                 # Record admission decision for observability
                 try:
                     from src.saver.telemetry.metrics_collector import SAVERMetrics
@@ -893,7 +905,7 @@ class SAVERConnector(KVConnectorBase_V1):
                 return
             store_entries = admitted
 
-        for block_id, storage_key_base in store_entries:
+        for block_id, storage_key_base, block_index in store_entries:
             # Skip only fully persisted blocks.  ``save_kv_layer`` is called
             # once per model layer, so adding a key after layer 0 would skip
             # every remaining layer and leave an unloadable partial block.
@@ -908,7 +920,7 @@ class SAVERConnector(KVConnectorBase_V1):
                 # once — eliminating 36×N individual .cpu() GPU syncs.
                 deferred = self._deferred_saves.setdefault(storage_key_base, {
                     'block_ids': set(),
-                    'token_start': block_id * self._geometry.block_size,
+                    'token_start': block_index * self._geometry.block_size,
                 })
                 deferred['block_ids'].add(block_id)
             else:
@@ -922,7 +934,7 @@ class SAVERConnector(KVConnectorBase_V1):
                     layer_name,
                     self._payload_store,
                     self._storage,
-                    block_id * self._geometry.block_size,
+                    block_index * self._geometry.block_size,
                     self._record_async_persist_success,
                 )
 
@@ -933,7 +945,6 @@ class SAVERConnector(KVConnectorBase_V1):
         token_start: int,
     ) -> None:
         with self._control_plane_lock:
-            self._eviction.increment_eviction_counter(1)
             block_id = token_start // max(1, self._geometry.block_size)
             self._runtime.record_layer_saved(
                 storage_key_base,
@@ -978,13 +989,15 @@ class SAVERConnector(KVConnectorBase_V1):
                     except Exception:
                         pass
 
-    def _metadata_store_entries(self, layer_name: str) -> list[tuple[int, str]]:
+    def _metadata_store_entries(
+        self, layer_name: str
+    ) -> list[tuple[int, str, int]]:
         if not self.has_connector_metadata():
             return []
         metadata = self._get_connector_metadata()
         if not isinstance(metadata, SAVERConnectorMetadata):
             return []
-        entries: list[tuple[int, str]] = []
+        entries: list[tuple[int, str, int]] = []
         for request in metadata.requests:
             if not request.is_store:
                 continue
@@ -996,7 +1009,11 @@ class SAVERConnector(KVConnectorBase_V1):
                 continue
             for index in range(cursor.last_stored_block_index, end_index):
                 if index < len(request.storage_keys):
-                    entries.append((request.block_ids[index], request.storage_keys[index]))
+                    entries.append((
+                        request.block_ids[index],
+                        request.storage_keys[index],
+                        index,
+                    ))
             cursor.last_stored_block_index = end_index
         return entries
 

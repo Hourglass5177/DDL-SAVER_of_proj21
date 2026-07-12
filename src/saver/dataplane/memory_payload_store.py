@@ -432,25 +432,22 @@ class CpuTensorPayloadStore:
         """
         if packed_buffer is None or not layer_names:
             return False
+        if (
+            packed_buffer.ndim != 4
+            or packed_buffer.shape[0] != 2
+            or packed_buffer.shape[1] != len(layer_names)
+            or len(set(layer_names)) != len(layer_names)
+        ):
+            return False
         alloc = cls._allocator
         if alloc is None:
             return False
         with cls._lock:
-            # Remove old per-layer entries and previous packed buffer.
-            old_layers = cls._payloads.pop(storage_key, {})
-            old_packed = old_layers.get("_packed")
-            if old_packed is not None:
-                old_bytes = _payload_nbytes(old_packed)
-                cls._used_bytes -= old_bytes
-                cls._sizes.pop(storage_key, None)
-                _free_any(old_packed, alloc)
-            for old_val in old_layers.values():
-                if old_val is not old_packed:
-                    _free_any(old_val, alloc)
-
             layer_order = tuple(layer_names)
             nt = packed_buffer.shape[2]
             if num_heads > 0 and head_dim > 0:
+                if packed_buffer.shape[-1] != num_heads * head_dim:
+                    return False
                 per_layer_shape = (2, nt, num_heads, head_dim)
             else:
                 # Fallback: keep the flattened NH*HS as a single dim.
@@ -458,16 +455,42 @@ class CpuTensorPayloadStore:
             packed = _PackedPayload(
                 memory_obj=packed_buffer,
                 layer_order=layer_order,
-                layer_shapes={
-                    name: per_layer_shape
-                    for name in layer_names
-                },
+                layer_shapes={name: per_layer_shape for name in layer_names},
             )
             nbytes = _payload_nbytes(packed)
+            if cls._capacity_bytes > 0 and nbytes > cls._capacity_bytes:
+                return False
+
+            old_layers = cls._payloads.get(storage_key, {})
+            old_size = cls._sizes.get(storage_key, 0)
+            projected = cls._used_bytes - old_size + nbytes
+            if cls._capacity_bytes > 0:
+                # Evict eligible older blocks before replacing the current
+                # value, so a failed admission leaves the old value intact.
+                for victim in tuple(cls._lru):
+                    if projected <= cls._capacity_bytes:
+                        break
+                    if victim == storage_key or victim in cls._pinned:
+                        continue
+                    victim_size = cls._sizes.get(victim, 0)
+                    cls._drop_block(victim)
+                    projected -= victim_size
+                if projected > cls._capacity_bytes:
+                    return False
+
+            # Capacity is reserved; replace old per-layer/packed entries.
+            cls._payloads.pop(storage_key, None)
+            old_packed = old_layers.get("_packed")
+            if old_packed is not None:
+                _free_any(old_packed, alloc)
+            for old_val in old_layers.values():
+                if old_val is not old_packed:
+                    _free_any(old_val, alloc)
             cls._payloads[storage_key] = {"_packed": packed}
             cls._sizes[storage_key] = nbytes
-            cls._used_bytes += nbytes
+            cls._used_bytes = max(0, cls._used_bytes - old_size) + nbytes
             cls._touch(storage_key)
+            cls._bump_version()
             return True
 
     @classmethod

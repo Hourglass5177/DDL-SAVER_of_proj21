@@ -82,6 +82,7 @@ class SAVERConnectorV2(SAVERConnector):
         # has already been demoted to SSD and remains recoverable there.
         if not self._has_complete_ssd_block(storage_key):
             self._shared_manifest.remove(storage_key)
+            self._coordinator.block_meta.pop(storage_key, None)
 
     def _load_from_ssd(
         self,
@@ -107,8 +108,9 @@ class SAVERConnectorV2(SAVERConnector):
                 continue
             # Keep on CPU — the adapter handles GPU transfer in batch
             result[layer_name] = tensor
-        if len(result) == len(layer_names):
-            self._promote_ssd_block_to_cpu(storage_key, result)
+        if set(result) != set(layer_names):
+            return {}
+        self._promote_ssd_block_to_cpu(storage_key, result)
         return result
 
     def _load_request_blocks(self, request: SAVERRequestMeta) -> int:
@@ -148,7 +150,7 @@ class SAVERConnectorV2(SAVERConnector):
         if loaded == 0:
             loaded = self._load_packed_blocks_unpack(request, packed_loaded)
 
-        pending: list[tuple[torch.Tensor, int, torch.Tensor]] = []
+        required_layers = set(layer_names)
         for block_id, storage_key in zip(request.block_ids, request.storage_keys):
             if block_id < 0:
                 continue
@@ -156,41 +158,48 @@ class SAVERConnectorV2(SAVERConnector):
                 continue
             t0 = _time.time()
             tensors = load_many(storage_key, layer_names, keep_cpu=True)
-            hit = bool(tensors)
-            if not tensors:
+            source = "hit"
+            if set(tensors) != required_layers:
                 tensors = self._load_from_ssd(storage_key, layer_names)
-            if not tensors:
+                source = "ssd"
+            if set(tensors) != required_layers:
                 _record_load_latency("miss", 0, _time.time() - t0)
                 continue
-            if hit:
-                _record_load_latency("hit", len(tensors), _time.time() - t0)
-                # Record external (CPU/SSD) cache hit tokens for metric
-                try:
-                    from src.saver.telemetry.metrics_collector import SAVERMetrics
-                    SAVERMetrics.record_external_hit(self._geometry.block_size)
-                except Exception:
-                    pass
-            else:
-                _record_load_latency("ssd", len(tensors), _time.time() - t0)
-                try:
-                    from src.saver.telemetry.metrics_collector import SAVERMetrics
-                    SAVERMetrics.record_external_hit(self._geometry.block_size)
-                except Exception:
-                    pass
-            for layer_name, cpu_tensor in tensors.items():
+
+            block_copies: list[tuple[torch.Tensor, int, torch.Tensor]] = []
+            valid = True
+            for layer_name in layer_names:
+                cpu_tensor = tensors[layer_name]
                 kv_cache = self._kv_caches.get(layer_name)
                 if kv_cache is None or block_id >= kv_cache.shape[0]:
-                    continue
+                    valid = False
+                    break
                 if cpu_tensor.dtype != kv_cache.dtype:
                     cpu_tensor = cpu_tensor.to(dtype=kv_cache.dtype)
-                pending.append((kv_cache, block_id, cpu_tensor))
+                if tuple(cpu_tensor.shape) != tuple(kv_cache[block_id].shape):
+                    valid = False
+                    break
+                block_copies.append((kv_cache, block_id, cpu_tensor))
+            if not valid or len(block_copies) != len(layer_names):
+                _record_load_latency("miss", 0, _time.time() - t0)
+                continue
 
-        if pending:
-            loaded += self._gpu_copy.copy_batch(pending)
-        self._gpu_copy.wait()
+            copied = self._gpu_copy.copy_batch(block_copies)
+            self._gpu_copy.wait()
+            if copied != len(block_copies):
+                _record_load_latency("miss", copied, _time.time() - t0)
+                continue
+            loaded += copied
+            packed_loaded.add(storage_key)
+            _record_load_latency(source, len(tensors), _time.time() - t0)
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                SAVERMetrics.record_external_hit(self._geometry.block_size)
+            except Exception:
+                pass
         # Ghost tracking: notify coordinator of block accesses so it can
         # detect ghost hits (blocks evicted earlier that are now reloaded).
-        _track_accesses(self, request)
+        _track_accesses(self, request, packed_loaded)
         # Immediately flush SAVERMetrics to file so the benchmark process
         # can read external_hit_tokens / load_hit_count cross-process.
         try:
@@ -476,7 +485,7 @@ def _deserialize_kv_block(payload: bytes) -> torch.Tensor | None:
         return None
 
 
-def _track_accesses(connector, request) -> None:
+def _track_accesses(connector, request, loaded_storage_keys: set[str]) -> None:
     """Notify coordinator of block accesses for ghost detection.
 
     Ghost+FTRL online learning depends on tracking which evicted
@@ -489,7 +498,7 @@ def _track_accesses(connector, request) -> None:
     """
     try:
         for storage_key in (request.storage_keys or []):
-            if storage_key:
+            if storage_key and storage_key in loaded_storage_keys:
                 connector._coordinator.on_block_accessed(storage_key)
     except Exception:
         pass
@@ -503,7 +512,7 @@ def _record_load_latency(kind: str, num_layers: int, elapsed_s: float) -> None:
         if kind == "hit":
             SAVERMetrics.record_load("", "", num_layers * 1024, lat_us, hit=True)
         elif kind == "ssd":
-            SAVERMetrics.record_load("", "", num_layers * 1024, lat_us, hit=False)
+            SAVERMetrics.record_load("", "", num_layers * 1024, lat_us, hit=True)
         else:
             SAVERMetrics.record_load("", "", num_layers * 1024, lat_us, hit=False)
     except Exception:

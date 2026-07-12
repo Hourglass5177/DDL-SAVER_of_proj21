@@ -44,6 +44,7 @@ class MetricsReport:
     # ── 1. KV cache hit rate (0.0 – 1.0) ──
     cache_hit_rate: float = 0.0
     cache_hit_rate_warm: float = 0.0  # warm-requests only
+    cache_hit_metric_source: str = "api_cached_tokens"
 
     # ── 2. Average access latency (ms) ──
     avg_ttft_cold_ms: float = 0.0      # cold-prefill TTFT
@@ -53,10 +54,11 @@ class MetricsReport:
     avg_e2e_warm_ms: float = 0.0
 
     # ── 3. Effective context length extension ──
-    context_extension_factor: float = 1.0
+    context_extension_factor: float | None = None
 
     # ── 4. Throughput (tokens/s) ──
     total_prompt_tokens: int = 0
+    total_warm_prompt_tokens: int = 0
     total_completion_tokens: int = 0
     total_elapsed_s: float = 0.0
     throughput_tok_s: float = 0.0
@@ -139,13 +141,8 @@ class SAVERMetricsCollector:
         cold = [s for s in self.samples if not s.is_warm]
         report.num_warm_requests = len(warm)
 
-        # 1. Cache hit rate — two sources:
-        #    (a) vLLM API cached_tokens (works when APC is enabled and blocks
-        #        are in GPU hash table; unreliable for connector CPU reloads)
-        #    (b) TTFT direct-comparison fallback (below) — when (a) is zero,
-        #        compare each warm request against a cold request with the
-        #        same prompt length.  Same-length comparison is exact because
-        #        the only difference is whether the prefix was pre-computed.
+        # 1. Cache hit rate. Only physical token counters are accepted here;
+        # latency differences are outcomes, not proof of a cache hit.
         total_prompt = sum(s.prompt_tokens for s in self.samples)
         total_cached = sum(s.cached_tokens for s in self.samples)
         report.cache_hit_rate = total_cached / max(1, total_prompt)
@@ -153,47 +150,6 @@ class SAVERMetricsCollector:
             warm_prompt = sum(s.prompt_tokens for s in warm)
             warm_cached = sum(s.cached_tokens for s in warm)
             report.cache_hit_rate_warm = warm_cached / max(1, warm_prompt)
-
-        # Fallback (b): TTFT direct-comparison cache-hit estimation.
-        #
-        # Principle: TTFT_cold = prefill(prompt_tokens) + decode_overhead
-        #            TTFT_warm = prefill(prompt_tokens − cached_tokens) + decode_overhead
-        #
-        # For two requests with identical prompt_tokens, the TTFT difference
-        # is exactly the time saved by caching:
-        #   cached_ratio = (TTFT_cold − TTFT_warm) / (TTFT_cold − decode_overhead)
-        #
-        # decode_overhead = minimum TTFT among warm requests (pure decode,
-        # no prefill at all).  For each warm request we look up a cold
-        # request with the same prompt_tokens for direct comparison.
-        # When no same-length cold request exists we fall back to a linear
-        # fit of the cold-request (prompt_tokens, TTFT) pairs.
-        if total_cached == 0 and cold and warm:
-            # Group cold requests by prompt_tokens → list of TTFT values
-            cold_by_len: dict[int, list[float]] = {}
-            for s in cold:
-                cold_by_len.setdefault(s.prompt_tokens, []).append(s.ttft_s)
-            decode_overhead = min(s.ttft_s for s in warm)
-
-            est_cached = 0.0
-            est_warm_cached = 0.0
-            for s in self.samples:
-                matched_cold = cold_by_len.get(s.prompt_tokens)
-                if matched_cold:
-                    # Direct comparison: same prompt length, only difference is cache
-                    cold_ttft = sum(matched_cold) / len(matched_cold)
-                    denom = max(1e-9, cold_ttft - decode_overhead)
-                    ratio = max(0.0, min(1.0, (cold_ttft - s.ttft_s) / denom))
-                else:
-                    # No same-length cold reference — skip estimation for this sample
-                    ratio = 0.0
-                n_cached = ratio * s.prompt_tokens
-                est_cached += n_cached
-                if s.is_warm:
-                    est_warm_cached += n_cached
-            report.cache_hit_rate = est_cached / max(1, total_prompt)
-            warm_prompt_t = sum(s.prompt_tokens for s in warm)
-            report.cache_hit_rate_warm = est_warm_cached / max(1, warm_prompt_t)
 
         # 2. Average access latency
         if cold:
@@ -203,13 +159,13 @@ class SAVERMetricsCollector:
         if report.avg_ttft_cold_ms > 0:
             report.avg_ttft_ratio = report.avg_ttft_warm_ms / max(1, report.avg_ttft_cold_ms)
 
-        # 3. Context extension factor
-        if self.max_gpu_tokens > 0:
-            total_tokens = total_prompt + sum(s.completion_tokens for s in self.samples)
-            report.context_extension_factor = total_tokens / max(1, self.max_gpu_tokens)
+        # 3. Context extension is intentionally not inferred from aggregate
+        # workload tokens. It is populated only by the dedicated OOM-boundary
+        # expansion sweep, which compares validated maximum contexts.
 
         # 4. Throughput
         report.total_prompt_tokens = total_prompt
+        report.total_warm_prompt_tokens = sum(s.prompt_tokens for s in warm)
         report.total_completion_tokens = sum(s.completion_tokens for s in self.samples)
         elapsed_s = (time.monotonic_ns() - self._start_ns) / 1e9
         report.total_elapsed_s = max(elapsed_s, 0.001)
@@ -243,7 +199,11 @@ class SAVERMetricsCollector:
             "avg_ttft_ratio": round(report.avg_ttft_ratio, 4),
             "avg_e2e_cold_ms": round(report.avg_e2e_cold_ms, 2),
             "avg_e2e_warm_ms": round(report.avg_e2e_warm_ms, 2),
-            "context_extension_factor": round(report.context_extension_factor, 2),
+            "cache_hit_metric_source": report.cache_hit_metric_source,
+            "context_extension_factor": (
+                round(report.context_extension_factor, 2)
+                if report.context_extension_factor is not None else None
+            ),
             "throughput_tok_s": round(report.throughput_tok_s, 2),
             "throughput_ratio": round(report.throughput_ratio, 4),
             # System overhead (20%)
@@ -274,6 +234,7 @@ class SAVERMetricsCollector:
             "num_success": report.num_success,
             "num_errors": report.num_errors,
             "total_prompt_tokens": report.total_prompt_tokens,
+            "total_warm_prompt_tokens": report.total_warm_prompt_tokens,
             "total_completion_tokens": report.total_completion_tokens,
             "total_elapsed_s": round(report.total_elapsed_s, 3),
         }

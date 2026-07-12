@@ -67,12 +67,64 @@ def test_movement_scheduler_priority_and_expiry():
     assert scheduler.stats()["expired"] == 1
 
 
+def test_runtime_restores_catalog_when_movement_queue_rejects_job():
+    SAVERCatalog.clear_global_state()
+    runtime = SAVERRuntime(movement=MovementScheduler(max_pending=0))
+    runtime.set_known_layers(["layer.0"])
+    runtime.record_layer_saved("k0", "layer.0", tier=Tier.CPU)
+
+    job_id = runtime.enqueue_transition(
+        "k0",
+        source_tier=Tier.CPU,
+        target_tier=Tier.SSD,
+        state=SAVERObjectState.DEMOTING_TO_SSD,
+    )
+
+    assert job_id is None
+    record = runtime.catalog.get("k0")
+    assert record.state == SAVERObjectState.CPU_READY
+    assert record.last_error == "movement queue full"
+
+
+def test_runtime_restores_catalog_when_movement_deadline_expires():
+    SAVERCatalog.clear_global_state()
+    runtime = SAVERRuntime()
+    runtime.set_known_layers(["layer.0"])
+    runtime.record_layer_saved("k0", "layer.0", tier=Tier.CPU)
+    assert runtime.enqueue_transition(
+        "k0",
+        source_tier=Tier.CPU,
+        target_tier=Tier.SSD,
+        state=SAVERObjectState.DEMOTING_TO_SSD,
+        deadline_ms=0,
+    ) is not None
+
+    assert runtime.movement.pop_ready(now_ns=2**63 - 1) is None
+    assert runtime.reconcile_expired_transitions() == 1
+    record = runtime.catalog.get("k0")
+    assert record.state == SAVERObjectState.CPU_READY
+    assert record.last_error == "movement deadline expired"
+
+
 def test_admission_prefers_apc_when_it_already_covers_saved_tokens():
     policy = SAVERAdmissionPolicy()
     decision = policy.decide_load(AdmissionSignals(saved_tokens=128, apc_tokens=128))
 
     assert not decision.admit
     assert decision.reason == "apc_already_better"
+
+
+def test_store_admission_rejects_low_reuse_at_hot_cpu_watermark():
+    policy = SAVERAdmissionPolicy()
+    decision = policy.decide_store(AdmissionSignals(
+        token_count=64,
+        saved_tokens=64,
+        cpu_pressure=policy.cpu_hot_ratio,
+        reuse_probability=policy.min_reuse_probability / 2,
+    ))
+
+    assert not decision.admit
+    assert decision.reason == "cpu_hot_low_reuse"
 
 
 def test_policy_feedback_changes_online_weights():
@@ -108,6 +160,25 @@ def test_runtime_lookup_and_transition_lifecycle():
     assert job is not None
     assert runtime.complete_transition(job.job_id)
     assert runtime.catalog.get("k0").state == SAVERObjectState.SSD_READY
+
+
+def test_runtime_exposes_rejected_load_decision_without_pinning():
+    SAVERCatalog.clear_global_state()
+    runtime = SAVERRuntime(block_size=16)
+    runtime.set_known_layers(["layer.0"])
+    runtime.record_layer_saved("k0", "layer.0", tier=Tier.CPU)
+
+    lookup, decision = runtime.evaluate_load(
+        ["k0"],
+        apc_tokens=16,
+        recompute_cost_us=2000,
+        load_cost_us=100,
+    )
+
+    assert lookup.complete_blocks == 0
+    assert decision is not None and not decision.admit
+    assert decision.reason == "apc_already_better"
+    assert runtime.catalog.get("k0").pin_count == 0
 
 
 def test_catalog_state_is_shared_and_clearable():

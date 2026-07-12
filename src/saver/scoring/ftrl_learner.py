@@ -1,6 +1,8 @@
-"""FTRL online learner — Follow The Regularized Leader weight adaptation.
+"""Entropy-regularized FTRL weight adaptation.
 
-Uses ghost-queue counterfactual regret to update per-dimension weights.
+The multiplicative update is the closed-form simplex solution for FTRL with
+negative-entropy regularization. Inputs must be newly observed event counts,
+not cumulative counters that would penalize the same ghost repeatedly.
 """
 
 from __future__ import annotations
@@ -47,15 +49,18 @@ class FTRLLearner:
             w = np.array([0.05, 0.05, 0.05, 0.40, 0.10, 0.10, 0.05, 0.20])
         return w / w.sum()
 
-    def update(self, group_idx: int, ghost_counts: dict[str, int]) -> None:
-        """Update weights for one group based on ghost counts."""
-        if group_idx >= self.num_groups:
-            return
+    def update(self, group_idx: int, ghost_counts: dict[str, int]) -> bool:
+        """Apply one batch of new ghost-event losses to a position group."""
+        if group_idx < 0 or group_idx >= self.num_groups:
+            return False
+        if not any(max(0, ghost_counts.get(dim, 0)) for dim in _DIMS):
+            return False
         w = self.weights[group_idx]
         for i, dim in enumerate(_DIMS):
             loss = ghost_counts.get(dim, 0) * 0.5
             w[i] *= math.exp(-self.eta * max(0.0, loss - self.uniform_prior))
         w /= w.sum()
+        return True
 
     def get_weights(self, group_idx: int) -> np.ndarray:
         return self.weights[group_idx]

@@ -97,20 +97,20 @@ class SAVEREvictionEngine:
             else:
                 selected = [s[0] for s in scored[:n]]
 
-            # Record evictions for ghost tracking with selective dimension blame
-            for bid in selected:
-                meta = next((m for b, m in candidates if b == bid), {})
-                group = self.ftrl.get_group(meta.get('token_start', 0))
-                dim_scores = meta.get("_saver_dim_scores")
-                self.ghosts.record_eviction(
-                    bid,
-                    layer=group,
-                    token_start=meta.get('token_start', 0),
-                    dimension_scores=dim_scores,
-                )
-
-            self.increment_eviction_counter(len(selected))
             return selected
+
+    def record_eviction(self, block_id: Any, metadata: dict | None = None) -> None:
+        """Commit one successful physical eviction to online learning state."""
+        meta = metadata or {}
+        with self._counter_lock:
+            group = self.ftrl.get_group(meta.get("token_start", 0))
+            self.ghosts.record_eviction(
+                block_id,
+                layer=group,
+                token_start=meta.get("token_start", 0),
+                dimension_scores=meta.get("_saver_dim_scores"),
+            )
+            self.increment_eviction_counter()
 
     def on_access(self, block_id: Any, metadata: dict = None) -> None:
         """Record block access — triggers ghost hit detection and FTRL update.
@@ -125,17 +125,19 @@ class SAVEREvictionEngine:
             is_ghost, layer = self.ghosts.check_ghost(block_id)
             if not is_ghost:
                 return
-            gc = self.ghosts.get_ghost_counts()
+            event_counts = self.ghosts.consume_pending(layer)
             if self._ftrl_updates_enabled:
                 # Immediate ghost penalty — close the learning loop.
-                self.ftrl.update(layer, gc)
+                updated = self.ftrl.update(layer, event_counts)
+            else:
+                updated = False
             # Record ghost hits for observability.
             try:
                 from src.saver.telemetry.metrics_collector import SAVERMetrics
-                for dim, count in gc.items():
-                    if count > 0:
+                for dim, count in event_counts.items():
+                    for _ in range(count):
                         SAVERMetrics.record_ghost_hit(dim)
-                if self._ftrl_updates_enabled:
+                if updated:
                     SAVERMetrics.record_ftrl_update()
             except Exception:
                 pass
@@ -160,7 +162,7 @@ class SAVEREvictionEngine:
             b, self._current_step, finished_ids,
             weights=list(weights), return_dimensions=True,
         )
-        meta.setdefault("_saver_dim_scores", dims)
+        meta["_saver_dim_scores"] = dims
         return total
 
     def get_stats(self) -> dict:
@@ -205,17 +207,13 @@ class SAVEREvictionEngine:
             return
         if self._eviction_counter < self.update_interval:
             return
-        gc = self.ghosts.get_ghost_counts()
-        if not any(gc.values()):
-            # No counterfactual signal means this is a bookkeeping boundary,
-            # not an FTRL update. Keep metrics and weights honest.
-            self._eviction_counter = 0
-            return
+        updated = False
         for g in range(self.ftrl.num_groups):
-            self.ftrl.update(g, gc)
+            updated = self.ftrl.update(g, self.ghosts.consume_pending(g)) or updated
         self._eviction_counter = 0
-        try:
-            from src.saver.telemetry.metrics_collector import SAVERMetrics
-            SAVERMetrics.record_ftrl_update()
-        except Exception:
-            pass
+        if updated:
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                SAVERMetrics.record_ftrl_update()
+            except Exception:
+                pass

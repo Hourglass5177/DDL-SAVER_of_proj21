@@ -1,6 +1,8 @@
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from src.runtime.saver_bench import (
     _build_server_cmd,
     _model_params,
@@ -53,6 +55,11 @@ def test_model_params_match_hf_cache_snapshot_path():
 
     assert params["model_mib"] == 8192
     assert params["bytes_per_token"] == 92160
+
+
+def test_unknown_model_geometry_fails_instead_of_using_unrelated_fallback():
+    with pytest.raises(ValueError, match="Unknown model geometry"):
+        _model_params("unknown/vendor-model-without-local-config")
 
 
 def test_server_command_uses_load_path_and_served_name():
