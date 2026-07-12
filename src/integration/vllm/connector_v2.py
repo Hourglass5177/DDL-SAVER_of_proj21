@@ -92,6 +92,8 @@ class SAVERConnectorV2(SAVERConnector):
                 continue
             # Keep on CPU — the adapter handles GPU transfer in batch
             result[layer_name] = tensor
+        if len(result) == len(layer_names):
+            self._promote_ssd_block_to_cpu(storage_key, result)
         return result
 
     def _load_request_blocks(self, request: SAVERRequestMeta) -> int:
@@ -145,18 +147,14 @@ class SAVERConnectorV2(SAVERConnector):
                 # Record external (CPU/SSD) cache hit tokens for metric
                 try:
                     from src.saver.telemetry.metrics_collector import SAVERMetrics
-                    num_tok = len(tensors) * self._geometry.block_size
-                    SAVERMetrics.record_external_hit(num_tok)
+                    SAVERMetrics.record_external_hit(self._geometry.block_size)
                 except Exception:
                     pass
             else:
                 _record_load_latency("ssd", len(tensors), _time.time() - t0)
-                # SSD → CPU promotion: block was demoted from CPU to SSD,
-                # now it's being loaded back.  Record the promotion so the
-                # three-tier telemetry shows actual SSD rescues.
                 try:
                     from src.saver.telemetry.metrics_collector import SAVERMetrics
-                    SAVERMetrics.record_promote("cpu", len(tensors))
+                    SAVERMetrics.record_external_hit(self._geometry.block_size)
                 except Exception:
                     pass
             for layer_name, cpu_tensor in tensors.items():

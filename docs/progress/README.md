@@ -19,7 +19,7 @@
 ## 当前状态
 
 - 主线Connector：`SAVERConnectorV2`
-- 主线测试：`python -m pytest tests/test_saver -q`，当前92 passed
+- 主线测试：`python -m pytest tests/test_saver -q`，当前95 passed
 - 主线benchmark：`src/runtime/saver_bench.py`
 - 核心文档：`README.md`、`docs/design.md`、`docs/reproduction.md`、`experiments/EXPERIMENT_GUIDE.md`
 - 问题记录：`experiments/BENCHMARK_PITFALLS.md`

@@ -149,6 +149,7 @@ class QuantizedTensor:
     seq_group_size: Optional[int] = None
     residual_channels: int = 0
     residual_data: Optional[torch.Tensor] = None
+    data_shape: Optional[tuple] = None
 
     @property
     def storage_bytes(self) -> int:
@@ -370,6 +371,7 @@ def _dequantize_group(
     scale: torch.Tensor,
     zero_point: Optional[torch.Tensor],
     axis: Optional[int] = None,
+    bits: int = 8,
     symmetric: bool = False,
     group_size: Optional[int] = None,
     seq_group_size: Optional[int] = None,
@@ -390,8 +392,8 @@ def _dequantize_group(
     """
     if axis is None:
         if symmetric or zero_point is None:
-            mid = (1 << 8) - 1  # stored as uint8 always
-            return (q.float() - mid // 2) * scale[0]
+            qmax = (1 << bits) - 1
+            return (q.float() - qmax // 2) * scale[0]
         else:
             return (q.float() - zero_point[0].float()) * scale[0]
     else:
@@ -420,8 +422,8 @@ def _dequantize_group(
             q_flat = q_seq.reshape(new_axis_size, -1).float()
 
             if symmetric or zero_point is None:
-                mid = (1 << 8) - 1
-                x_flat = (q_flat - mid // 2) * scale.unsqueeze(1)
+                qmax = (1 << bits) - 1
+                x_flat = (q_flat - qmax // 2) * scale.unsqueeze(1)
             else:
                 x_flat = (q_flat - zero_point.unsqueeze(1).float()) * scale.unsqueeze(1)
 
@@ -457,8 +459,8 @@ def _dequantize_group(
             q_flat = q_grouped.reshape(n_groups, -1).float()
 
             if symmetric or zero_point is None:
-                mid = (1 << 8) - 1
-                x_flat = (q_flat - mid // 2) * scale.unsqueeze(1)
+                qmax = (1 << bits) - 1
+                x_flat = (q_flat - qmax // 2) * scale.unsqueeze(1)
             else:
                 x_flat = (q_flat - zero_point.unsqueeze(1).float()) * scale.unsqueeze(1)
 
@@ -476,8 +478,8 @@ def _dequantize_group(
             group_count = q_moved.shape[0]
             q_flat = q_moved.reshape(group_count, -1).float()
             if symmetric or zero_point is None:
-                mid = (1 << 8) - 1
-                x_flat = (q_flat - mid // 2) * scale.unsqueeze(1)
+                qmax = (1 << bits) - 1
+                x_flat = (q_flat - qmax // 2) * scale.unsqueeze(1)
             else:
                 x_flat = (q_flat - zero_point.unsqueeze(1).float()) * scale.unsqueeze(1)
             x = x_flat.reshape(orig_moved_shape).movedim(0, axis)
@@ -551,9 +553,10 @@ def compress_tensor(
         group_size=group_size, clip_quantile=clip_quantile,
         seq_group_size=seq_group_size,
     )
+    packed_data, data_shape = _pack_quantized(q_data, bits)
 
     return QuantizedTensor(
-        data=q_data,
+        data=packed_data,
         scale=scale,
         zero_point=zp,
         method=method.value,
@@ -566,6 +569,7 @@ def compress_tensor(
         seq_group_size=seq_group_size,
         residual_channels=residual_channels,
         residual_data=residual_data,
+        data_shape=data_shape,
     )
 
 
@@ -577,9 +581,14 @@ def decompress_tensor(qt: QuantizedTensor) -> torch.Tensor:
     """
     _require_torch()
     axis = qt.group_axis
+    q_data = _unpack_quantized(
+        qt.data,
+        qt.bits,
+        qt.data_shape or qt.original_shape,
+    )
     x = _dequantize_group(
-        qt.data, qt.scale, qt.zero_point,
-        axis=axis, symmetric=qt.symmetric,
+        q_data, qt.scale, qt.zero_point,
+        axis=axis, bits=qt.bits, symmetric=qt.symmetric,
         group_size=qt.group_size,
         seq_group_size=qt.seq_group_size,
     )
@@ -590,6 +599,47 @@ def decompress_tensor(qt: QuantizedTensor) -> torch.Tensor:
         x = torch.cat([qt.residual_data.float(), x], dim=-1)
 
     return x
+
+
+def _pack_quantized(q_data: torch.Tensor, bits: int) -> tuple[torch.Tensor, tuple]:
+    """Pack 2-bit/4-bit values into bytes while retaining their original shape."""
+    shape = tuple(q_data.shape)
+    if bits == 8:
+        return q_data.contiguous(), shape
+
+    values_per_byte = 8 // bits
+    flat = q_data.contiguous().reshape(-1).to(torch.int16)
+    pad = (-flat.numel()) % values_per_byte
+    if pad:
+        flat = torch.cat([
+            flat,
+            torch.zeros(pad, dtype=flat.dtype, device=flat.device),
+        ])
+    packed = torch.zeros(
+        flat.numel() // values_per_byte,
+        dtype=torch.int16,
+        device=flat.device,
+    )
+    mask = (1 << bits) - 1
+    for offset in range(values_per_byte):
+        packed |= (flat[offset::values_per_byte] & mask) << (offset * bits)
+    return packed.to(torch.uint8), shape
+
+
+def _unpack_quantized(data: torch.Tensor, bits: int, shape: tuple) -> torch.Tensor:
+    """Recover the uint8 quantization values expected by dequantization."""
+    if bits == 8:
+        return data.reshape(shape)
+
+    values_per_byte = 8 // bits
+    mask = (1 << bits) - 1
+    packed = data.reshape(-1).to(torch.int16)
+    values = [((packed >> (offset * bits)) & mask) for offset in range(values_per_byte)]
+    flat = torch.stack(values, dim=1).reshape(-1)
+    count = 1
+    for dim in shape:
+        count *= dim
+    return flat[:count].to(torch.uint8).reshape(shape)
 
 
 # ═══════════════════════════════════════════════════════════════════════

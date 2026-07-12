@@ -159,9 +159,11 @@ def test_saver_connector_v2_loads_memory_payload_without_pt_files(tmp_path):
     )
     from src.integration.vllm.connector_v2 import SAVERConnectorV2
     from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
+    from src.saver.runtime.catalog import SAVERCatalog
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
     CpuTensorPayloadStore.clear_global_state()
+    SAVERCatalog.clear_global_state()
     connector = SAVERConnectorV2(_cfg(tmp_path), KVConnectorRole.WORKER)
     source = torch.arange(4 * 2 * 3, dtype=torch.float32).reshape(4, 2, 3)
     target = torch.zeros_like(source)
@@ -252,6 +254,84 @@ def test_saver_connector_v2_can_disable_packed_payload(tmp_path):
 
     assert connector._payload_store.load_packed_block(storage_key) is None
     assert connector._payload_store.has_complete_block(storage_key)
+
+
+def test_saver_connector_v2_persists_all_layers_before_marking_block_complete(tmp_path):
+    from src.integration.vllm.connector import SAVERConnectorMetadata, SAVERRequestMeta
+    from src.integration.vllm.connector_v2 import SAVERConnectorV2
+    from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
+    from src.saver.runtime.catalog import SAVERCatalog
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    CpuTensorPayloadStore.clear_global_state()
+    SAVERCatalog.clear_global_state()
+    connector = SAVERConnectorV2(
+        _cfg_with_extra(tmp_path, enable_mlt_save=False, enable_packed_payload=False),
+        KVConnectorRole.WORKER,
+    )
+    source0 = torch.arange(4 * 2 * 3, dtype=torch.float32).reshape(4, 2, 3)
+    source1 = source0 + 100
+    target0 = torch.zeros_like(source0)
+    target1 = torch.zeros_like(source1)
+    connector.register_kv_caches({"layer.0": target0, "layer.1": target1})
+
+    request = SimpleNamespace(request_id="r0", prompt_token_ids=list(range(64)))
+    connector.update_state_after_alloc(request, [0, 1, 2, 3], 0)
+    connector.save_kv_layer("layer.0", source0, SimpleNamespace(request_id="r0"),
+                            block_ids=[0, 1, 2, 3])
+    connector.save_kv_layer("layer.1", source1, SimpleNamespace(request_id="r0"),
+                            block_ids=[0, 1, 2, 3])
+    connector.wait_for_save()
+
+    storage_keys = [
+        connector._request_block_id_to_key["r0"][block_id].storage_key()
+        for block_id in [0, 1, 2]
+    ]
+    assert set(storage_keys).issubset(connector._stored_block_keys)
+    assert all(connector._payload_store.has_complete_block(key) for key in storage_keys)
+
+    connector.bind_connector_metadata(SAVERConnectorMetadata(requests=[
+        SAVERRequestMeta("r0", [0, 1, 2], storage_keys, False, 48),
+    ]))
+    connector.start_load_kv(SimpleNamespace())
+
+    assert torch.equal(target0[:3], source0[:3])
+    assert torch.equal(target1[:3], source1[:3])
+
+
+def test_saver_connector_v2_ssd_demote_and_promote_moves_payload(tmp_path):
+    from src.integration.vllm.connector_v2 import SAVERConnectorV2
+    from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
+    from src.saver.runtime.catalog import SAVERCatalog, SAVERObjectState
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    CpuTensorPayloadStore.clear_global_state()
+    SAVERCatalog.clear_global_state()
+    connector = SAVERConnectorV2(_cfg_with_extra(tmp_path, enable_ssd=True),
+                                 KVConnectorRole.WORKER)
+    source0 = torch.arange(4 * 2 * 3, dtype=torch.float32).reshape(4, 2, 3)
+    source1 = source0 + 100
+    connector.register_kv_caches({"layer.0": torch.zeros_like(source0),
+                                  "layer.1": torch.zeros_like(source1)})
+    request = SimpleNamespace(request_id="r0", prompt_token_ids=list(range(64)))
+    connector.update_state_after_alloc(request, [0, 1, 2, 3], 0)
+    connector.save_kv_layer("layer.0", source0, SimpleNamespace(request_id="r0"),
+                            block_ids=[0, 1, 2, 3])
+    connector.save_kv_layer("layer.1", source1, SimpleNamespace(request_id="r0"),
+                            block_ids=[0, 1, 2, 3])
+    connector.wait_for_save()
+
+    storage_key = connector._request_block_id_to_key["r0"][0].storage_key()
+    assert connector._demote_payload_block_to_ssd(storage_key) > 0
+    assert connector._runtime.catalog.get(storage_key).state == SAVERObjectState.SSD_READY
+    assert not connector._payload_store.has_complete_block(storage_key)
+    assert connector._has_complete_ssd_block(storage_key)
+
+    restored = connector._load_from_ssd(storage_key, ["layer.0", "layer.1"])
+    assert torch.equal(restored["layer.0"], source0[0])
+    assert torch.equal(restored["layer.1"], source1[0])
+    assert connector._payload_store.has_complete_block(storage_key)
+    assert connector._runtime.catalog.get(storage_key).state == SAVERObjectState.CPU_READY
 
 
 def test_saver_connector_v2_unpack_skips_out_of_range_packed_block(tmp_path):

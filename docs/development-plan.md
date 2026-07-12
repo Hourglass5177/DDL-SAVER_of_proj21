@@ -1,6 +1,6 @@
 # 开发计划与当前状态
 
-日期：2026-07-01　　|　　`tests/test_saver`：92 passed
+日期：2026-07-12　　|　　`tests/test_saver`：95 passed
 
 ## 总体路线
 
@@ -55,6 +55,7 @@
 2. 将最终冷TTFT、温TTFT、吞吐、命中率、上下文扩展倍数和系统开销填入README。
 3. 根据最终数据同步PPT、视频脚本和答辩材料。
 4. 决赛提交前在AutoDL原生Linux重新执行一次`tests/test_saver`和关键smoke，记录commit、命令和输出目录。
+5. 以禁用APC的验证模式重跑CPU/SSD回填、MLT H2D和压缩矩阵；历史APC-first矩阵不可作为这些路径的直接证据。
 
 ## 不做事项
 

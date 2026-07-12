@@ -10,7 +10,7 @@ DDL-SAVER是一个面向AI推理负载的异构KV Cache存储管理系统。在G
 - `src/saver/` — 三级存储系统（coordinator、catalog、eviction engine、GPU copy adapters）
 - `src/integration/vllm/` — vLLM Connector适配层
 - `src/runtime/saver_bench.py` — benchmark入口
-- `tests/test_saver/` — 92个测试用例
+- `tests/test_saver/` — 95个测试用例
 
 ## 二、比赛评分指标（必须全部采集）
 
@@ -36,7 +36,7 @@ cd /path/to/proj21
 export PYTHONPATH=.:$PYTHONPATH
 
 # 验证环境
-python -m pytest tests/test_saver -q    # 必须92 passed
+python -m pytest tests/test_saver -q    # 必须95 passed
 nvidia-smi                              # AutoDL原生Linux检查GPU
 # 或
 /usr/lib/wsl/lib/nvidia-smi             # WSL2下检查GPU
@@ -158,7 +158,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 
 ```bash
 # 1. 测试通过
-python -m pytest tests/test_saver -q          # 必须87 passed
+python -m pytest tests/test_saver -q          # 必须95 passed
 
 # 2. 快速smoke（1个配置，约3分钟）
 # AutoDL原生Linux:
@@ -360,7 +360,7 @@ python ... --port 18999
 - 确保CPU pool为32MB（`--lmcache-cpu-gb 0.032`）
 - 检查catalog是否有足够block: coordinator需要≥10 CPU block才触发压力驱逐
 
-### 7.6 85个测试失败
+### 7.6 主线单元测试失败
 
 **症状**: `python -m pytest -q`有失败
 
