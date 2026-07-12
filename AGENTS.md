@@ -2,6 +2,10 @@
 
 This file defines durable collaboration rules for every coding agent and team member. The companion policy file contains the same rules. Update both files in the same commit whenever a durable rule changes.
 
+## 0. Language
+
+Unless a technical term, source quotation, command, code identifier, license text, or external submission requirement makes another language necessary, use Chinese for new agent communication and project-facing collaboration material. Preserve identifiers and verbatim external material; do not translate them in a way that changes their meaning.
+
 ## 1. Read Before Acting
 
 Use this order when starting a task:
