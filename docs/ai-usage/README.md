@@ -12,7 +12,7 @@
 | Claude Code类本地代码辅助工具 | 多文件重构、模块迁移、并行审计、历史阶段文档整理 |
 | 资料整理类大模型工具 | 辅助归纳赛题要求、参考资料和文档结构 |
 
-AI工具均作为开发辅助使用，不作为自动提交或自动决策系统。
+AI工具均作为开发辅助使用。只有在团队成员明确授权任务范围后，工具才可执行提交或推送；架构取舍、正式实验采信、比赛结论和对外材料仍由团队成员复核。
 
 ## 协作分层
 
@@ -30,6 +30,7 @@ AI工具均作为开发辅助使用，不作为自动提交或自动决策系统
 | SAVER-v2数据面 | 决定采用LMCache-derived数据面适配+SAVER控制面策略引擎 | 辅助实现`CpuTensorPayloadStore`、packed`KV_2LTD`、PinMemoryAllocator、GPUcopy adapter和MLT边界 | 通过`tests/test_saver`、MLT roundtrip和真实smoke验证，保留fallback |
 | Benchmark与调试 | 确定以AutoDLRTX4090为正式测试环境，设计多workload和baseline | 辅助排查HF网络阻塞、GPU残留进程、矩阵缩进、packed层序、warmTTFT异常、Ghost+FTRL断链等问题 | 每条结论记录环境、命令、commit和输出目录，关键问题写入`BENCHMARK_PITFALLS.md` |
 | 文档和比赛材料 | 决定报告结构、最终对比口径和数据占位策略 | 辅助压缩历史进展、重写README、整理复现说明、AI使用披露和目录说明 | 人工校对比赛要求、第三方来源、结果边界和语言风格 |
+| 2026-07-13系统审计整改 | 要求先提交完整审计，再自动完成本地可修复项，AutoDL留项延后 | Codex类工具逐文件审计状态机、payload、SSD、在线学习和benchmark，补故障测试，执行WSL烟测并根据失败结果继续定位key与逻辑位置缺陷 | 首版审计单独提交；本地全量测试和真实Qwen烟测门禁；正式性能、PPT和最终披露留团队复核 |
 
 ## 典型AI辅助案例
 
@@ -60,6 +61,14 @@ AutoDL环境中曾出现网络阻塞、vLLM子进程残留、GPU显存僵尸进�
 ### 5. 文档整理和材料收敛
 
 AI辅助将大量阶段性记录压缩成当前README、`docs/progress/README.md`和`docs/reproduction.md`。团队人工决定最终文档口径：正式对比聚焦DDL-SAVER、LMCache-cpu和nativevLLM；vLLMAPC只作为背景机制，不作为最终正式基线；最终数据以队友清洗后的矩阵分析为准。
+
+### 6. 2026-07-13审计与失败驱动修复交互摘要
+
+团队成员要求Codex类高可信代码工具先生成完整审计报告并独立提交，再按报告自动修复本地可完成项，跳过必须在AutoDL验证的性能工作。AI完成源码、测试、实验指南和比赛口径审计，首版报告见`docs/analysis/2026-07-13-system-audit.md`和提交`a35b55e`。
+
+整改阶段由AI生成并审查补丁、补充故障测试、运行WSL Qwen3-1.7B烟测。首次烟测虽然18/18请求成功，但`exact_match=false`；AI没有采信表面成功，而是继续追踪到跨请求last-token fallback误加载KV。第二轮修复恢复exact match但没有真实外部load，随后继续定位scheduler/worker key规范不一致和物理block ID冒充逻辑token位置。最终烟测达到18/18、`exact_match=true`、7个完整block/112tokens物理回填。交接摘要、命令、证据边界和AutoDL留项见`handoff/gzy/2026-07-13-audit-remediation.md`。
+
+该摘要不包含凭据、原始私密对话或模型内部推理。团队仍需在最终设计文档和答辩PPT中按比赛格式列出AI工具/模型名称、使用场景、代表性成果、人工复核方式和对应提交。
 
 ## 人工决策边界
 

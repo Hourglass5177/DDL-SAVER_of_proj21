@@ -16,10 +16,11 @@
 | `008-v2-dataplane-and-packed.md` | v2数据面 | 引入memory store、packed payload和GPUcopy adapter |
 | `009-saver-on-lmcache.md` | SAVER-on-LMCache | 收敛为LMCache数据面思想+SAVER控制面的主线架构 |
 | `010-repository-governance-and-final-prep.md` | 决赛准备 | 整理协作规范、证据边界和决赛优先级 |
+| `011-system-audit-remediation.md` | 系统审计整改 | 修复事务/完整性/SSD/metrics并通过WSL真实回填门禁 |
 
 ## 使用约定
 
 - 本目录记录已完成且可长期引用的阶段成果，不充当实时任务看板。
 - 当前分支、命令、验证结果、风险和下一步工作记录在已提交的`handoff/`，索引见`handoff/README.md`。
 - 主线代码入口为`SAVERConnectorV2`和`src/runtime/saver_bench.py`；测试、运行方式和证据边界以`docs/reproduction.md`、`experiments/EXPERIMENT_GUIDE.md`和README为准。
-- 当前面向决赛的系统性风险评估见`docs/analysis/finals-readiness.md`。
+- 当前面向决赛的系统性风险和逐项整改状态见`docs/analysis/2026-07-13-system-audit.md`；简版准备清单见`docs/analysis/finals-readiness.md`。

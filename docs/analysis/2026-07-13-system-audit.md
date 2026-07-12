@@ -2,11 +2,11 @@
 
 日期：2026-07-13
 
-审计基线：`gzy` 分支，提交 `d49ec03`
+首版审计基线：`gzy` 分支，提交 `d49ec03`；整改起点为审计提交 `a35b55e`
 
 审计范围：源代码、测试、README、设计/复现文档、实验指南、历史结果与本地赛题要求
 
-报告状态：第一版，只记录问题与整改计划；尚未把后续修复标记为完成
+报告状态：第二版；首版审计已由提交 `a35b55e` 推送，本地源码整改提交为`fc982d6`，当前版已记录WSL复核和AutoDL留项
 
 ## 1. 报告目的
 
@@ -52,21 +52,21 @@
 
 - benchmark 强制 `VLLM_ENABLE_V1_MULTIPROCESSING=0`；V2 payload 不是跨进程共享后端。
 - `SharedPayloadManifest` 只共享 ready 标记和 token IDs，不共享 tensor payload。
-- 最近 WSL 功能 smoke 证明 CPU payload 到 GPU 的外部恢复路径可用，但没有触发 SSD、驱逐、admission reject 或 Ghost/FTRL。
+- 2026-07-13 最终 WSL 功能 smoke 证明 7 个完整 CPU block、112 tokens 真实回填且输出 exact match；该次运行触发了 eviction/Ghost/FTRL，但没有触发 SSD 或 admission reject。
 - 历史 APC-first 矩阵中 SAVER 外部 load 为 0，不能证明 CPU/SSD/MLT 回填收益。
 
 ## 4. 执行摘要
 
-当前项目已经达到“真实 vLLM 链路可运行、外部 CPU KV 恢复有功能证据”的阶段，但还不能把“完整三级异构系统、自适应策略收益、正式系统开销、上下文扩展能力”作为已证实结论。
+当前项目已完成本地可安全实施的首轮系统整改：P0 状态机、完整性、key 一致性和指标定义问题已关闭，SSD 具备进程重建和物理 compaction 单测，WSL 外部恢复保持 exact match。仍不能把“原生 Linux MLT/SSD 性能、自适应策略收益、正式系统开销、上下文扩展能力”作为已证实结论。
 
-最高优先级问题集中在四类：
+剩余最高优先级工作集中在四类：
 
-1. 状态机和 payload 完整性仍存在可导致假命中或卡死中间态的缺陷。
-2. packed/SSD 容量与持久化语义不完整，长压和重启不可依赖。
-3. benchmark 的 GPU/SSD 开销、completion token、cache hit 和上下文扩展定义存在失真。
-4. admission、Ghost/FTRL 和 8 维特征尚未形成同一条可证明有效的策略闭环。
+1. AutoDL 原生 Linux 上重跑 SAVER-first、APC-first、SSD、MLT 与基线矩阵。
+2. 为 GPU peak、设备 I/O 和 SSD 延迟形成正式环境证据，而非依赖 WSL 缺失的进程级显存记账。
+3. 补齐 shared/ref/dependency/finished 特征，或收缩“8 维真实信号”声明。
+4. 通过多次重复消融证明 admission、Ghost/FTRL 和分级保护的实际收益。
 
-因此整改顺序必须是：正确性与状态机 → 指标可信度 → SSD/容量 → 策略闭环 → WSL 回归 → AutoDL 功能/性能矩阵 → 决赛材料。
+后续顺序为：AutoDL 功能门禁 → 系统开销采样 → 正常性能矩阵 → 策略/MLT/压缩消融 → 上下文 sweep → 决赛材料。
 
 ## 5. 详细问题清单
 
@@ -74,7 +74,7 @@
 
 - 严重度：P0
 - 证据：E1
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/saver/runtime/runtime.py::enqueue_transition`
 
 现象：代码先调用 `catalog.begin_transition()`，再调用 `movement.submit()`。当 queue 达到 `max_pending` 时，`submit()` 返回 `None`，但 catalog 不回滚。
@@ -95,7 +95,7 @@
 
 - 严重度：P0
 - 证据：E1
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/integration/vllm/connector_v2.py::_load_request_blocks`
 
 现象：CPU 路径使用 `bool(tensors)` 判断 hit；只要返回一个 layer，就记录一个完整 block 的 external hit token。SSD 路径也会接受非空但不完整的 layer dict。
@@ -112,7 +112,7 @@
 
 - 严重度：P0
 - 证据：E1
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/integration/vllm/connector.py::update_state_after_alloc`
 
 现象：`runtime.plan_load()` 返回空计划后，代码仍尝试从 stored token IDs 或 block mapping 构造 load keys，并加入 `_pending_loads`。
@@ -127,7 +127,7 @@
 
 - 严重度：P0
 - 证据：E1
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/saver/dataplane/memory_payload_store.py::save_packed_block`
 
 现象：`save_packed_block()` 增加 `_used_bytes` 后直接返回，没有调用 `_evict_to_capacity()` 和 `_bump_version()`。
@@ -142,7 +142,7 @@
 
 - 严重度：P0
 - 证据：E1/E3
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/integration/vllm/connector.py::_drain_movement_queue`
 
 现象：物理 layer migration 成功后调用 `complete_transition()`，但忽略返回值。若 generation 已过期，仍可能删除 CPU payload并记录 demote。
@@ -157,7 +157,7 @@
 
 - 严重度：P1
 - 证据：E1
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/saver/engine/eviction.py::select_victims`、`src/saver/engine/coordinator.py::_evict_tier`
 
 现象：victim selection 时立刻写 ghost；coordinator 按 victim 列表记录 eviction 指标，而非按成功迁移/删除结果。被 pin 或迁移失败的 block 也可能留下 ghost。
@@ -172,7 +172,7 @@
 
 - 严重度：P1
 - 证据：E1/E2
-- 状态：OPEN
+- 状态：PARTIAL_LOCAL
 - 位置：`src/saver/scoring/features.py`、`src/saver/engine/coordinator.py`
 
 现象：connector 创建的 block metadata 主要只有 token_start、block_id、layer_name；`ref_count`、`access_count`、`last_access_step`、`dependent_count`、finished request 集合没有被持续更新。complete 维度在 eviction 时固定传空集合。
@@ -187,7 +187,7 @@
 
 - 严重度：P1
 - 证据：E1/E2
-- 状态：OPEN
+- 状态：PARTIAL_LOCAL
 - 位置：`src/saver/runtime/admission.py::decide_store`
 
 现象：达到一个 block 的 token 数后，只要 CPU pressure 未超过 SSD 阈值就直接 admit CPU；`min_reuse_probability` 和 `cpu_hot_ratio` 没有参与普通 store gate。最近 smoke 为 224 accept / 0 reject。
@@ -202,7 +202,7 @@
 
 - 严重度：P1
 - 证据：E1
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/saver/scoring/ftrl_learner.py`
 
 现象：当前 update 是按累计 ghost count 对权重做指数衰减并归一化，没有标准 FTRL 的累计梯度、二阶项和正则化状态；Ghost 集合又是累计而非逐事件梯度。
@@ -220,7 +220,7 @@
 
 - 严重度：P1
 - 证据：E1/E3
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/runtime/saver_bench.py::_start_server`、`SharedPayloadManifest`
 
 现象：benchmark 设置单进程环境变量，但用户直接通过 vLLM 加载 connector 时可能仍使用多进程。manifest 的 ready 标记不携带 tensor payload。
@@ -233,7 +233,7 @@
 
 - 严重度：P1
 - 证据：E1
-- 状态：OPEN
+- 状态：PARTIAL_LOCAL
 - 位置：`src/saver/storage/ssd_tier.py`
 
 现象：启动时读取 JSON index，但不恢复 `_allocations`、block ID、allocation counter；新 allocation 可能与旧 alloc ID 冲突。上层 ledger/catalog 也不持久化。
@@ -248,7 +248,7 @@
 
 - 严重度：P1
 - 证据：E1
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/saver/storage/ssd_tier.py::free/compact`
 
 现象：free 只删 index；`_current_size` 不减少；compact 只清理 index，不重写 segment 文件。
@@ -263,7 +263,7 @@
 
 - 严重度：P1
 - 证据：E1
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/saver/storage/ssd_tier.py::allocate/write_data`
 
 现象：OSError 后把数据放入 `_mem_cache`，接口仍返回成功，ledger/catalog 可继续标为 SSD。
@@ -276,7 +276,7 @@
 
 - 严重度：P1
 - 证据：E1/E3
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/saver/telemetry/metrics_collector.py::dump_to_file/load_from_file`
 
 现象：固定使用 `tmp/saver_metrics.json`，写入非原子，run 前未绑定 run ID。读取失败时返回空，读取旧文件时没有 commit/model/port 校验。
@@ -289,7 +289,7 @@
 
 - 严重度：P0（比赛证据）
 - 证据：E1/E2
-- 状态：OPEN
+- 状态：PARTIAL_LOCAL_AUTODL
 - 位置：`src/runtime/saver_bench.py::_collect_system_metrics`
 
 现象：GPU memory 使用 benchmark 客户端进程的 PyTorch allocator，不是 vLLM 进程；CPU 只采前后两个瞬时点；SSD read/write 字段没有实际赋值。最近 WSL smoke 在真实占用 GPU 时仍报告 0 MB。
@@ -308,7 +308,7 @@
 
 - 严重度：P0（比赛证据）
 - 证据：E1
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/runtime/saver_bench.py::_send_request`
 
 现象：代码读取 usage 的 prompt tokens，却用 `len(tokens)` 作为 completion tokens；SSE chunk 与 tokenizer token 没有一一对应保证。
@@ -321,7 +321,7 @@
 
 - 严重度：P0（比赛证据）
 - 证据：E1/E2
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/integration/vllm/metrics.py::compute`
 
 现象：external/cached token 为 0 时，以同长度冷热 TTFT 推算命中率。该模型受排队、kernel、保存开销、CPU 调度和 decode overhead 影响，源码注释却称“exact”。
@@ -334,7 +334,7 @@
 
 - 严重度：P0（比赛证据）
 - 证据：E1
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/integration/vllm/metrics.py::compute`
 
 现象：当前用整场 workload 的总 prompt+completion tokens 除以估算 GPU capacity。这不是单请求最大可完成上下文，也不是 SAVER/native 最大上下文比。
@@ -347,7 +347,7 @@
 
 - 严重度：P1（通用性）
 - 证据：E1
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/runtime/saver_bench.py::_model_params`
 
 现象：本地 config 推断失败后使用 Qwen3-0.6B 参数继续运行。
@@ -360,7 +360,7 @@
 
 - 严重度：P1（工程安全）
 - 证据：E1
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 - 位置：`src/runtime/saver_bench.py::_cleanup_gpu`
 
 现象：按全局进程名扫描并 SIGKILL 非祖先进程，最后还扫描 `/dev/nvidia*` 所有 PID。
@@ -373,7 +373,7 @@
 
 - 严重度：P2
 - 证据：E1
-- 状态：OPEN
+- 状态：OPEN_ARCHITECTURE
 
 现象：主线 V2 connector、`SAVERPolicyEngine`、`SAVEREvictionEngine` 和实验性 `lmcache_plugin` 各自维护部分策略；插件没有主线测试，配置也不被 benchmark 直接消费。
 
@@ -385,9 +385,9 @@
 
 - 严重度：P1
 - 证据：E2/E3
-- 状态：OPEN
+- 状态：RESOLVED_LOCAL
 
-当前 141 tests 已覆盖压缩、基础 storage roundtrip、packed/per-layer、GPU MLT roundtrip、catalog generation 和 WSL 外部恢复。但以下没有系统覆盖：
+首版审计时的 141 tests 已覆盖压缩、基础 storage roundtrip、packed/per-layer、GPU MLT roundtrip、catalog generation 和 WSL 外部恢复，但当时以下路径没有系统覆盖：
 
 - queue full/expired 后 catalog 回滚；
 - stale generation 与物理 migration 冲突；
@@ -402,7 +402,7 @@
 
 - 严重度：P0（交付）
 - 证据：E2
-- 状态：OPEN
+- 状态：OPEN_AUTODL
 
 现象：README 保留历史 AutoDL 表格和图片，同时声明该轮 external load 为 0、4-bit 修复发生在之后。
 
@@ -414,11 +414,48 @@
 
 - 严重度：P2
 - 证据：E2
-- 状态：OPEN
+- 状态：PARTIAL_LOCAL_TEAM
 
 问题：LMCache-derived 源码有头部说明，但 `third_party/` 没有对应 Apache-2.0 LICENSE/NOTICE 副本和逐文件来源映射；AI 文档为汇总叙述，仍需与最终设计/PPT/提交记录一致。
 
 计划方案：增加第三方清单（项目、commit、许可证、文件、用途、本队改动）；保存代表性 AI 交互摘要，不包含凭据；在设计文档、PPT 和最终 README 使用同一口径。
+
+### A25：全局 last-token fallback 可加载其他请求的 KV
+
+- 严重度：P0
+- 证据：E1/E3
+- 状态：RESOLVED_LOCAL
+- 位置：`src/integration/vllm/connector.py::_alt_block_keys_from_stored`
+
+现象：首次整改后的 WSL smoke 出现 `18/18` 请求成功但 `exact_match=false`。当当前请求的块已被驱逐时，兼容路径使用最近一次保存的其他请求 token IDs 构造 load keys，7 个完整但不相关的 KV block 被写回当前请求。
+
+解决：备用 token 序列必须与当前请求完整一致；同时统一 scheduler/worker 的规范 key，显式 BlockKey 优先，其次使用 token 内容哈希，只有没有 token 时才使用 vLLM raw hash。跨请求全局 last-token 不再产生正命中。
+
+验收：新增“其他请求 token 不得兼容命中”和“双输入角色 key 一致”测试；最终 WSL smoke `exact_match=true` 且物理 external hit 为 112 tokens。
+
+### A26：物理 block ID 被误当作逻辑 token 位置
+
+- 严重度：P1
+- 证据：E1/E3
+- 状态：RESOLVED_LOCAL
+- 位置：`src/integration/vllm/block_planner.py`、`src/integration/vllm/connector.py::save_kv_layer`
+
+现象：store plan 只携带 vLLM 物理 block ID，admission、catalog 和分级保护使用 `block_id * block_size` 作为 token offset。物理槽位与请求中的逻辑位置无关，导致 prefix/body/decode 特征和保护窗口失真。
+
+解决：`StorePlanEntry` 增加 `block_index`；metadata 和本地 planner 两条保存路径都把逻辑 index 传入 token_start，物理 block ID 只用于 GPU KV 槽位访问。
+
+验收：planner 单测验证物理 ID `[10, 11, 12]` 对应逻辑 index `[0, 1, 2]`；最终 WSL smoke 保持真实回填和 exact match。
+
+## 5.1 第二版整改复核
+
+| 范围 | 已完成 | 尚未关闭 |
+|---|---|---|
+| 状态机与完整性 | queue reject/expiry 回滚；stale generation 物理回滚；V2 all-layer 二次校验；明确 load reject 不走 fallback；packed capacity/version 事务 | GPU copy adapter 在底层不可恢复硬件错误下仍只能 fail-closed 计 miss，原生 CUDA 故障注入留 AutoDL |
+| 淘汰与在线学习 | 候选选择不再写 Ghost；只在真实 demote/evict 后提交；访问频率/最近访问更新；新增反馈按位置组消费一次；算法表述明确为负熵正则 FTRL 的乘法权重闭式更新 | shared/ref/dependency/finished 信号尚未全部接入；策略收益和消融留 AutoDL |
+| SSD | index v2 保存 block ID；恢复 allocation counter/ledger；原子 index；live rewrite compaction；I/O fail-closed | catalog 跨进程持久化、checksum 和真实 NVMe 长压尚未完成 |
+| Metrics | run ID/独立路径/原子文件；usage completion tokens；取消 TTFT 假命中；单配 context extension 为 N/A；进程树周期采样；逻辑 SSD 字节 | WSL 的 NVIDIA 进程级显存记账不可用，正式 GPU peak、设备 I/O 和时间序列工件留 AutoDL |
+| 工程安全与合规 | connector 多进程 fail-fast；manifest 不冒充 payload；unknown model fail-fast；GPU cleanup 只处理登记进程组；第三方清单与 Apache-2.0 副本 | PPT/视频/最终设计的 AI 与第三方口径需团队最终复核 |
+| 测试 | 全量本地单测扩展到 165 项；新增关键事务、SSD、metrics、key 和逻辑位置测试；WSL 最终烟测通过 | 原生 Linux MLT、SSD 压力、正式矩阵与重复实验未执行 |
 
 ## 6. 整改路线与依赖
 
@@ -449,10 +486,10 @@ AutoDL 依赖：真实 NVMe I/O、长压吞吐、SSD 延迟和 GPU/CPU peak 的�
 
 本地可完成：
 
-- 真实更新 access/frequency/finished/share 信号；
-- 修复 store/load admission；
-- 决定实现真实 FTRL 或更名为 multiplicative weights；
-- 统一 policy feedback 与 eviction feedback。
+- 已接入逻辑 token position、access/frequency 信号；finished/share/dependency 继续列为留项；
+- 已修复 load reject 和 CPU-hot/low-reuse store gate；
+- 已把实现和文档统一为负熵正则 FTRL 的乘法权重闭式形式，并改为新增事件、分位置组消费；
+- 已把 Ghost/eviction 提交统一到真实物理动作成功之后。
 
 AutoDL 依赖：LRU、Ghost-only、learner-off、admission-off、full policy 的公平消融和统计显著性。
 
@@ -460,7 +497,7 @@ AutoDL 依赖：LRU、Ghost-only、learner-off、admission-off、full policy 的
 
 - 完整 `tests/test_saver`。
 - WSL `SAVER_LOAD_VERIFY=1` 功能 smoke。
-- WSL no-MLT 对照 smoke。
+- WSL 默认 no-MLT fallback smoke（Qwen3-1.7B：18/18、exact match、112 external hit tokens）。
 - 本地 SSD 小容量压力、故障注入和 restart 测试。
 
 WSL 结果只证明功能和回归，不进入最终性能表。
@@ -511,8 +548,8 @@ WSL 结果只证明功能和回归，不进入最终性能表。
 
 团队成员负责：正式环境授权与执行、结果筛选、比赛口径、PPT/视频、第三方和 AI 最终披露。
 
-## 10. 第一版结论
+## 10. 第二版结论
 
-当前最可靠的项目陈述是：DDL-SAVER 已通过真实 vLLM Connector 在单进程拓扑下实现 CPU 侧 KV payload 保存与外部恢复，并有 WSL exact-match 功能证据；三级 SSD、完整自适应策略收益和五维正式性能数据仍在整改与验证中。
+当前最可靠的项目陈述是：DDL-SAVER 在受支持的 vLLM 单进程拓扑下实现了完整 CPU KV payload 保存与外部恢复，控制面事务和物理 payload 命中已经过单元故障测试；WSL 的 Qwen3-1.7B 功能 smoke 为 `18/18` 成功、`exact_match=true`、7 个完整块/112 tokens 外部回填。SSD allocator/ledger 重启恢复、compaction 和 fail-closed 已有本地字节级测试，但原生 NVMe 长压、MLT、完整自适应策略收益和五维正式性能数据仍待 AutoDL。
 
-在 A01-A18 关闭、AutoDL R5 完成以前，不应宣称“生产级三级存储完成”“FTRL 已证明优于 LRU”“外部命中率 98%”或“上下文扩展倍数已提升”。
+在 AutoDL R5 完成以前，仍不应宣称“生产级三级存储完成”“FTRL 已证明优于 LRU”“外部命中率 98%”或“上下文扩展倍数已提升”。历史 TTFT 推算图只能标为历史 estimated reuse，不是物理 cache hit。

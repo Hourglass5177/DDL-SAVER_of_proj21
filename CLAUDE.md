@@ -36,9 +36,12 @@ Protected boundaries include the `SAVERConnectorV2` lifecycle, catalog/payload c
 - Do not modify vLLM source code. Integrate through the supported connector and external adapter boundaries.
 - A positive external cache hit requires an existing, complete payload that has actually been restored into the worker KV cache. Catalog metadata alone is insufficient.
 - Do not put tensor payloads in metadata, and do not mark an open tail as a complete block.
+- Keep physical GPU block IDs separate from logical block positions. Key generation, token offsets, prefix protection, and policy features must use canonical content/position data, never allocator slot numbers.
+- Compatibility metadata for one request must never generate a positive hit for another request. Prefer canonical token-content keys across scheduler and worker; a global last-request token list is not a cache index.
 - Keep the catalog, payload store, tier ledger, movement state, and telemetry mutually consistent. Define ownership and failure behavior before changing any one of them.
 - `SAVERConnectorV2` currently requires the documented single-process vLLM mode because its in-process state is not a general multiprocess payload backend. Do not represent this limitation as solved without a verified shared backend.
 - The project must distinguish SAVER external hits from vLLM APC/internal `cached_tokens`. One is never evidence for the other.
+- Cache-hit rates require physical token counters. Do not infer them from TTFT. Single-run context-extension fields stay unavailable unless a validated maximum-context sweep supplies a SAVER/native boundary ratio.
 - Preserve fallback behavior and correctness checks around GPU copy paths. A faster path that cannot prove exact recovery is not a cache-hit path.
 
 ## 4. Evidence and Benchmark Rules
@@ -49,6 +52,7 @@ Protected boundaries include the `SAVERConnectorV2` lifecycle, catalog/payload c
 - `SAVER_LOAD_VERIFY=1` is functional-path evidence; it is not a normal performance configuration.
 - Unit tests prove local behavior, not real vLLM recovery, SSD durability, or performance gain. APC-first historical results cannot prove SAVER external recovery unless external telemetry confirms it.
 - Native Linux is the authority for final performance evidence. WSL is useful for smoke and regression checks when the documented WSL flags and GPU precautions are used.
+- Cross-process metrics must be run-scoped and atomically published. Never reuse a stale fixed-path metrics file as evidence.
 
 ## 5. Working Procedure
 
@@ -74,10 +78,10 @@ WSL functional smoke must use the documented flag and an explicit functional-evi
 ```bash
 /usr/lib/wsl/lib/nvidia-smi
 SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
-  --smoke --connector-mode saver-v2 --wsl
+  --smoke --connector-mode saver-v2 --wsl --model Qwen/Qwen3-1.7B
 ```
 
-Only use GPU cleanup tools after confirming the target device exists and identifying the process. Do not kill unrelated workloads. Record incomplete verification and its reason instead of presenting it as a pass.
+Only terminate benchmark process groups whose PID, creation time, and repository ownership were recorded by this runner. Do not use global process-name or device-wide GPU cleanup by default. Record incomplete verification and its reason instead of presenting it as a pass.
 
 ## 7. Documentation and Handoff
 

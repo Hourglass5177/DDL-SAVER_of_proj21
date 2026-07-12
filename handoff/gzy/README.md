@@ -1,9 +1,10 @@
-# gzy Handoff Index
+# gzy 交接索引
 
-This index points to the latest branch-level operational context. It is not a substitute for the source code, tests, or durable documentation.
+本索引只指向当前仍有参考价值的分支级交接信息，不能替代源码、测试或稳定文档。
 
-| Entry | Scope |
+| 条目 | 范围 |
 |---|---|
-| [2026-07-12-repository-and-validation.md](2026-07-12-repository-and-validation.md) | Repository governance, latest WSL functional evidence, and final-preparation risks |
+| [2026-07-13-audit-remediation.md](2026-07-13-audit-remediation.md) | 系统审计、本地整改、WSL功能门禁和AutoDL留项 |
+| [2026-07-12-repository-and-validation.md](2026-07-12-repository-and-validation.md) | 仓库治理、此前WSL证据和决赛准备风险 |
 
-Before taking a task, read the linked entry, then confirm the working tree and current branch with `git status --short --branch`.
+开始任务前先读最新条目，再用 `git status --short --branch` 确认工作树和分支。旧条目在内容已稳定归纳进 `docs/progress/` 且满足 `handoff/README.md` 的清理条件后可以删除。

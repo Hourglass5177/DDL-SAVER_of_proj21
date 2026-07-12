@@ -2,7 +2,7 @@
 
 > 本文件是高层摘要。2026-07-13 起，详细问题编号、原因、整改设计和验收状态以 `docs/analysis/2026-07-13-system-audit.md` 为准。
 
-Date: 2026-07-12
+Date: 2026-07-13
 
 This assessment compares the current source and evidence boundary with the local competition requirements. It is a prioritized work list, not a claim that the listed capabilities are already complete.
 
@@ -10,7 +10,7 @@ This assessment compares the current source and evidence boundary with the local
 
 - The contest requires KV-cache awareness, adaptive management, transparent framework integration, cache/latency/context/throughput evidence, heterogeneous hardware support, and strong engineering quality.
 - Finals weight code and execution, design documentation, defense, real development history, disclosures, and reproducible evidence heavily. See `docs/contest/比赛摘要.md`.
-- The current active path is `SAVERConnectorV2` plus an in-process CPU payload store, control plane, packed restore path, and WSL functional recovery smoke. The latest recorded evidence reports 141 passing focused tests and 18/18 functional WSL requests with observed external loads; see `handoff/gzy/2026-07-12-repository-and-validation.md`.
+- The current active path is `SAVERConnectorV2` plus an in-process CPU payload store, fail-fast single-process topology, transactional control plane, packed restore path, restartable SSD ledger, and WSL functional recovery smoke. The latest evidence reports 165 passing tests and 18/18 WSL requests with exact output plus 7 complete blocks/112 physical external-hit tokens; see `handoff/gzy/2026-07-13-audit-remediation.md`.
 
 ## Priority 0: Correctness and System Boundary
 
@@ -18,7 +18,7 @@ This assessment compares the current source and evidence boundary with the local
 |---|---|---|
 | In-process payload store and disabled vLLM multiprocessing | The implementation is not yet a general cross-process or restart-durable payload backend. Claiming transparent production integration beyond its topology would be misleading. | Explicit supported-topology contract, plus either a verified shared/durable backend or final materials that clearly scope the system to the supported single-process mode. |
 | SSD tier has not been exercised in the latest functional smoke | The contest is about heterogeneous storage; zero demote/promote counters do not validate the third tier. | Controlled pressure test proving CPU-to-SSD, SSD-to-CPU restore, correct output, accounting, cleanup, and partial-failure handling. |
-| Catalog, payload, movement, and telemetry are separate state surfaces | A race, partial write, duplicate move, or restart can create a false hit or metric corruption. | Tests for idempotent transitions, failed/partial movement, duplicate callbacks, concurrency/locking, payload deletion, and restart contract. |
+| Catalog, payload, movement, and telemetry remain separate state surfaces | Local queue/expiry/stale-generation/partial-payload transactions and run-isolated metrics are repaired; crash durability is still not production-grade. | AutoDL long-pressure evidence plus remaining duplicate-callback, crash/restart, checksum, and reconciliation tests. |
 | GPU recovery path relies on several fallback layers | A performance optimization must not become a positive hit before true data restoration and exact output confirmation. | Focused multi-layer/block-order tests, a real recovery smoke, error-injection coverage, and clear fallback telemetry. |
 
 ## Priority 1: Credible Measurement
@@ -35,9 +35,9 @@ This assessment compares the current source and evidence boundary with the local
 | Gap | Why it matters | Required completion evidence |
 |---|---|---|
 | Admission is insufficiently exercised | The latest WSL smoke accepted admissions but did not demonstrate rejections or calibration quality. | Pressure and reuse-distribution tests that show accepted/rejected cases, false-positive cost, and threshold rationale. |
-| Ghost/FTRL claims are ahead of evidence | The learner uses cumulative ghost-derived signals and needs evidence that it beats simple baselines rather than merely runs. | Fixed-seed ablation: LRU, admission-off, Ghost-off, FTRL-off, and full policy, with the same workload/pressure matrix and confidence/variance reporting. |
+| Ghost/FTRL claims are ahead of performance evidence | The learner now consumes new group-specific events using the documented entropy-regularized multiplicative update, but still needs evidence that it beats simple baselines rather than merely runs. | Fixed-seed ablation: LRU, admission-off, Ghost-off, learner-off, and full policy, with the same workload/pressure matrix and confidence/variance reporting. |
 | Model and hardware scope is narrow | The rubric values generality and broad hardware support; one model/GPU cannot establish it. | Derive geometry/config where possible, run at least two realistic model configurations, and document supported versus unverified CPU/GPU/platform combinations. |
-| Telemetry is not yet a final artifact schema | Reliable defense needs understandable data, not only log fragments. | Versioned result schema covering tier bytes, moves, errors, external hits/tokens, latency distribution, policy decisions, and environment metadata. |
+| Telemetry schema is versioned but formal sampling is incomplete | Run ID, atomic dump, physical hit tokens and process-tree sampling now exist; WSL lacks process-level NVIDIA accounting and device-level SSD I/O. | AutoDL artifact covering tier bytes, moves, errors, external hits/tokens, latency distribution, policy decisions, GPU peak, device I/O and environment metadata. |
 
 ## Priority 3: Delivery and Defensibility
 

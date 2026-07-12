@@ -16,7 +16,7 @@
 
 当前未复制vLLM源码。仓库通过其公开的out-of-tree Connector接口集成。
 
-仓库包含最小LMCache-derived适配边界：`src/saver/dataplane/lmcache_derived/`调用已安装LMCache包提供的PinMemoryAllocator和`multi_layer_kv_transfer`能力，并在文件头和包说明中标注Apache-2.0来源。`src/saver/lmcache_plugin/`是面向LMCache公开插件接口的实验性实现。二者都不是对LMCache仓库的完整复制；后续引入或改编代码时仍必须记录具体来源、版本、范围和本队增量。
+仓库包含最小LMCache-derived适配边界：`src/saver/dataplane/lmcache_derived/`调用已安装LMCache包提供的PinMemoryAllocator和`multi_layer_kv_transfer`能力，并在文件头和包说明中标注Apache-2.0来源。`src/saver/lmcache_plugin/`是面向LMCache公开插件接口的实验性实现。二者都不是对LMCache仓库的完整复制；逐文件来源、版本、用途、本队增量和许可证副本见`third_party/README.md`及`third_party/LMCache-LICENSE-Apache-2.0.txt`。
 
 ## 待调研项目
 

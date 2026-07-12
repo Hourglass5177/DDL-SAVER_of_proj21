@@ -5,6 +5,8 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
+当前代码能力、已关闭问题和 AutoDL 留项以[2026-07-13 系统审计与整改报告](docs/analysis/2026-07-13-system-audit.md)为准。2026-07-13 的 WSL 功能门禁使用 Qwen3-1.7B，结果为 18/18 请求成功、`exact_match=true`、7 个完整 CPU block/112 tokens 真实回填；该结果只证明功能，不代表 RTX 4090 性能。
+
 **队伍名：** MustSaveDDL，华中科技大学
 
 **成员名单：** 高致远，沈茜琳，李金轩
@@ -196,16 +198,16 @@ python src/runtime/saver_bench.py --final-matrix
 
 历史测试数据来自AutoDL原生Ubuntu环境，硬件为RTX409024GB+90GBRAM，模型为Qwen/Qwen3-4B，vLLM0.23.0，LMCache0.4.7。主矩阵采用`multi_round`workload、`gpu_memory_utilization=0.40`、`output_len=16`，覆盖1024到10240tokens上下文长度，比较`DDL-SAVER`、`LMCache-cpu`和`nativevLLM`三种模式。原始数据和分析结果保存在`experiments/final_result/`，核心汇总来自`experiments/final_result/final_report.json`和`experiments/final_result/final_analysis.json`。
 
-历史矩阵在全部完成配置中保持`exact_match=true`，记录到SAVER相对LMCache-cpu的冷TTFT平均降低14.6%、吞吐平均提升7.2%，以及经同长度冷热TTFT比较校准的98%/99%有效复用率。该校准消除了不同系统冷TTFT基线差异，但不是直接的物理回填计数。
+历史矩阵在全部完成配置中保持`exact_match=true`，记录到SAVER相对LMCache-cpu的冷TTFT平均降低14.6%、吞吐平均提升7.2%，以及经同长度冷热TTFT推算的98%/99% estimated reuse。后者不是物理回填计数，也不再作为正式 cache hit rate。
 
-**证据边界（2026-07-12）**：`final_analysis.json`中该轮SAVER的`save_count`、`load_count`和`promote_count`均为0，原因是APC-first调度未触发SAVER外部load路径。因此历史性能数据只能表述为该端到端配置下的观测值，不能单独证明CPU/SSD回填、MLT H2D或SSD提升收益。多层保存、真实SSD迁移、外部命中遥测和4-bit位打包已在随后修复，正式引用这些指标前必须在原生Linux以SAVER-first（`SAVER_LOAD_VERIFY=1`）验证模式重跑；该模式仍以APC作为外部payload缺失时的fallback。
+**证据边界（2026-07-13）**：`final_analysis.json`中该轮SAVER的`save_count`、`load_count`和`promote_count`均为0，原因是APC-first调度未触发SAVER外部load路径。因此历史性能数据只能表述为该端到端配置下的观测值，不能单独证明CPU/SSD回填、MLT H2D或SSD提升收益。当前 WSL 已验证 CPU 外部回填，但正式引用性能、SSD、MLT 或扩展指标前仍必须在原生 Linux 重跑 SAVER-first 功能门禁和 APC-first 正常矩阵。
 
 | 指标 | DDL-SAVER | LMCache-cpu | nativevLLM | 结论 |
 |------|-----------|-------------|------------|------|
 | 平均冷TTFT | 309ms | 362ms | 287ms | SAVER比LMCache优化14.6%，native基线因为不做KV缓存管理所以最低 |
 | 平均温TTFT | 66ms | 61ms | 57ms | SAVER温路径与其他基线稳定持平 |
 | 平均吞吐 | 4605tok/s | 4294tok/s | 4765tok/s | SAVER比LMCache高7.2% |
-| 温缓存命中率（校准） | 98% | 99% | — | 同prompt长度冷热TTFT直接对比（校准于ctx=1024/4096/10240）。SAVER round1策略引擎开销仅1%差距，稳态持平 |
+| TTFT推算复用率（历史诊断） | 98% | 99% | — | 不是物理cache hit；不得作为正式命中率引用 |
 | 最大完成上下文 | 10240tokens | 10240tokens | 10240tokens | 12288tokens三者均受vLLM`max_model_len`整段GPU block分配限制而OOM，有待后续改良测试管线后重测 |
 | 正确性 | 全部exact_match=true | 全部exact_match=true | 全部exact_match=true | 未出现错误回填或输出漂移 |
 | 热路径文件payload | `.pt`增量0 | `.pt`增量0 | — | SAVER最终走内存packed payload路径，不依赖旧文件回退 |
@@ -214,7 +216,7 @@ python src/runtime/saver_bench.py --final-matrix
 
 ![Throughput by context](experiments/final_result/figures/throughput_by_context.png)
 
-![Calibrated KV reuse rate](experiments/final_result/figures/cache_hit_rate_by_context.png)
+![Historical TTFT-estimated reuse rate](experiments/final_result/figures/cache_hit_rate_by_context.png)
 
 ![SAVER gain over LMCache](experiments/final_result/figures/saver_gain_vs_lmcache.png)
 
@@ -245,7 +247,7 @@ python src/runtime/saver_bench.py --final-matrix
 项目中最重要的问题不是单点bug，而是系统链路上的状态不一致。典型问题包括：
 
 - AutoDL无代理导致HuggingFace访问阻塞：为客户端tokenizer设置`local_files_only=True`、`HF_ENDPOINT`和超时fallback。
-- vLLM子进程残留占用GPU：benchmark加入`VLLM::EngineCore`和`fuser`清理逻辑，并避免矩阵运行中手工kill。
+- vLLM子进程残留占用GPU：benchmark为自己启动的服务保存PID、创建时间和进程组，只清理登记对象；不再全局`pgrep/fuser`强杀同机任务。
 - catalog和payload store双账本：以`SAVERCatalog`作为控制面真相源，但命中前必须与payload store交叉验证。
 - scheduler/worker实例隔离：GhostTracker、FTRLLearner、catalog和payload store改为进程级共享状态。
 - packed payload层序错位：save和load统一使用`sorted(layer_names)`建立层索引。
@@ -293,6 +295,7 @@ python src/runtime/saver_bench.py --final-matrix
 | `docs/progress/` | 压缩后的阶段性进展记录 |
 | `docs/analysis/` | 当前技术评估、风险和决赛准备优先级 |
 | `docs/references/` | 参考论文和资料 |
+| `third_party/` | 第三方逐文件清单和许可证副本，不存放未审查源码镜像 |
 | `docs/repository-layout.md` | 活跃代码、文档、归档和生成物的维护边界 |
 | `AGENTS.md`、`CLAUDE.md` | 面向协作开发的长期规则和受保护架构边界 |
 | `handoff/` | 已提交的高频交接记录，供队友和编码代理共同使用 |

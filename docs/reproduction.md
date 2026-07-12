@@ -22,7 +22,7 @@ python -m pytest tests/test_saver -q
 # WSL2 本机开发
 /usr/lib/wsl/lib/nvidia-smi
 SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
-  --smoke --connector-mode saver-v2 --wsl --model Qwen/Qwen3-4B
+  --smoke --connector-mode saver-v2 --wsl --model Qwen/Qwen3-1.7B
 
 # AutoDL / 原生 Ubuntu
 nvidia-smi
@@ -32,9 +32,11 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --model Qwen
 
 `SAVER_LOAD_VERIFY=1`会在有外部payload时让调度器先走SAVER恢复路径，用于验证CPU到GPU真实回填和外部遥测。它不是正常性能配置；正式性能矩阵应单独执行并明确APC、SAVER外部命中和基线的关系。
 
+2026-07-13 WSL 功能门禁结果：18/18 请求成功、`exact_match=true`、`load_count=7`、`load_hit_count=7`、`external_hit_tokens=112`、`num_errors=0`、`.pt` 增量为 0；cache hit来源为`saver_external_hit_tokens`，completion token均来自API usage。工件位于本地忽略目录 `tmp/saver_bench/audit-remediation-wsl-verified/`；该结果不进入正式性能表。
+
 ## 真实vLLM测试
 
-默认主力模型: Qwen3-4B (8GB)。8B模型在24GB GPU上OOM（vLLM V1额外开销），已删除。
+AutoDL正式主力模型为Qwen3-4B（权重约8GB）；8GB显存的WSL开发机使用Qwen3-1.7B功能门禁。8B参数模型在24GB GPU上因vLLM V1额外开销OOM，已从当前矩阵删除。
 
 模型不是硬编码。`--model`是逻辑模型ID，用于结果记录和OpenAI API请求；`--model-path`是vLLM实际加载位置，可以是HuggingFace模型ID、本地snapshot目录或自定义模型目录。默认不传`--model-path`，此时直接加载`--model`。
 
@@ -77,7 +79,7 @@ model: Qwen/Qwen3-4B
 #   "Qwen/Qwen3-4B": /root/autodl-tmp/models/Qwen3-4B
 ```
 
-非Qwen模型建议同时在`model_params`里补充`model_mib`、`num_layers`、`num_kv_heads`、`head_dim`和`bytes_per_token`。如果本地目录含HuggingFace`config.json`，benchmark会尝试自动推断KV几何；若无法确定权重大小，会提示补充`model_mib`以保证GPU压力估算准确。
+非Qwen模型建议同时在`model_params`里补充`model_mib`、`num_layers`、`num_kv_heads`、`head_dim`和`bytes_per_token`。如果本地目录含HuggingFace`config.json`，benchmark会尝试自动推断KV几何；无法确定几何时直接失败，不再套用Qwen3-0.6B参数生成看似正常的错误结果。若只能推断KV几何但无法确定权重大小，必须补充`model_mib`后再做容量或压力结论。
 
 ## Qwen3-4B 压力调校
 
@@ -107,6 +109,8 @@ model: Qwen/Qwen3-4B
 
 - **AutoDL 网络限制**：`AutoTokenizer.from_pretrained`必须加`local_files_only=True`，否则可能因访问huggingface.co阻塞。`saver_workload.py`已加本地优先、超时和fallback。
 - **HF_ENDPOINT**：`_start_server` 已自动设置 `HF_ENDPOINT=https://hf-mirror.com`（国内镜像），server 子进程可正常访问。
+- **进程清理**：runner 只终止自己登记的PID/创建时间/进程组，不再全局扫描`vllm.entrypoints`或`/dev/nvidia*`。启动失败时先检查`tmp/saver_owned_servers.json`和端口，不要在共享机器直接`fuser -k /dev/nvidia*`。
+- **run隔离**：每次服务使用独立runtime目录、metrics路径和`run_id`；metrics以临时文件+`os.replace`发布，benchmark拒绝读取其他run的数据。
 - **LMCache 验证**：LMCache 0.4.7 在 CUDA 13.0 + driver 580 上 **完全正常**。`lmcache-cpu` smoke (22/22) + multi_round (106/106) 均通过。
 - **packed payload**：SAVERConnectorV2默认启用，save端直接写`KV_2LTD` contiguous buffer；`enable_packed_payload=false`仅用于回归/消融。
 - **MLT策略**：原生Linux的V2路径可启用MLT H2D，benchmark runner可启用MLT D2H bulk save；WSL2默认关闭H2D。两端都有packed-unpack/copy fallback。`--ablation no_mlt`必须同时关闭H2D和D2H，`async_multi_layer_transfer=true`只用于性能消融，不能作为correctness baseline。
@@ -114,6 +118,8 @@ model: Qwen/Qwen3-4B
 ## v2已知限制
 
 - `multi_layer_kv_transfer`异步零同步路径只用于消融；默认路径优先保证真实回填后再返回命中。
-- **Ghost+FTRL 需要 scheduler/worker 共享 GhostTracker**：vLLM 为不同 role 创建独立 Connector 实例。GhostTracker 和 FTRLLearner 已改为 class-level 共享单例（BUG 13, commit `40619b7`）。
+- SAVER当前只支持`VLLM_ENABLE_V1_MULTIPROCESSING=0`；connector初始化会fail-fast。manifest不包含tensor，不能把manifest ready当作命中。
+- **Ghost+FTRL 需要 scheduler/worker 共享 GhostTracker**：vLLM 为不同 role 创建独立 Connector 实例。GhostTracker 和 FTRLLearner 在受支持的单进程拓扑内使用class-level共享状态。
 - **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。
 - **结果口径**：最终性能和上下文扩展数据必须有当前commit、环境、命令和原始输出目录。APC-first历史矩阵不能单独证明SAVER外部回填；当前风险和验证顺序见`docs/analysis/finals-readiness.md`。
+- **指标口径**：cache hit只取API/connector的物理token计数；没有物理计数时报0或N/A，不再用TTFT反推。单配置`context_extension_factor`为N/A，只由成功+exact-match门禁的expansion sweep计算SAVER/native最大上下文比。WSL无法提供NVIDIA按进程显存时明确标为unavailable，不把0MB解释为真实峰值。
