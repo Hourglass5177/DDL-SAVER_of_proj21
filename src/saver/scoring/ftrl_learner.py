@@ -9,7 +9,11 @@ import math
 
 import numpy as np
 
-from src.saver.scoring.features import SAVER_DIMS as _DIMS
+from src.saver.scoring.features import (
+    SAVER_DIMS as _DIMS,
+    TOKEN_PREFIX_BOUNDARY,
+    TOKEN_BODY_BOUNDARY,
+)
 
 
 class FTRLLearner:
@@ -19,9 +23,11 @@ class FTRLLearner:
     Ghost hits on a dimension increase its loss → weight shrinks.
     """
 
-    def __init__(self, num_groups: int = 3, eta: float = 0.10):
+    def __init__(self, num_groups: int = 3, eta: float = 0.10,
+                 uniform_prior: float = 0.01):
         self.num_groups = num_groups
         self.eta = eta
+        self.uniform_prior = uniform_prior
         self.weights: list[np.ndarray] = [
             self._init_weights(g) for g in range(num_groups)
         ]
@@ -46,10 +52,9 @@ class FTRLLearner:
         if group_idx >= self.num_groups:
             return
         w = self.weights[group_idx]
-        uniform_prior = 0.01
         for i, dim in enumerate(_DIMS):
             loss = ghost_counts.get(dim, 0) * 0.5
-            w[i] *= math.exp(-self.eta * max(0.0, loss - uniform_prior))
+            w[i] *= math.exp(-self.eta * max(0.0, loss - self.uniform_prior))
         w /= w.sum()
 
     def get_weights(self, group_idx: int) -> np.ndarray:
@@ -57,9 +62,9 @@ class FTRLLearner:
 
     def get_group(self, token_start: int) -> int:
         """Map token_start to position group."""
-        if token_start < 256:
+        if token_start < TOKEN_PREFIX_BOUNDARY:
             return 0  # prefix
-        elif token_start < 1024:
+        elif token_start < TOKEN_BODY_BOUNDARY:
             return 1  # body
         else:
             return 2  # decode

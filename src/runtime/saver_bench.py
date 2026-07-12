@@ -30,6 +30,7 @@ import json
 import os
 import re
 import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -503,6 +504,10 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         env.setdefault("VLLM_HOST_IP", "127.0.0.1")
         env.setdefault("GLOO_SOCKET_IFNAME", "lo")
         env.setdefault("NCCL_SOCKET_IFNAME", "lo")
+    if args.connector_mode == "saver-v2":
+        manifest_root = _REPO_ROOT / "tmp" / "saver_v2_manifests" / f"port-{args.port}"
+        shutil.rmtree(manifest_root, ignore_errors=True)
+        env["SAVER_V2_MANIFEST_ROOT"] = str(manifest_root)
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, env=env, cwd=str(_REPO_ROOT),
@@ -704,6 +709,12 @@ def _collect_saver_internals() -> dict:
             "load_miss_count": d.get("load_miss_count", 0),
             "load_hit_rate": d.get("load_hit_rate", 0.0),
             "external_hit_tokens": d.get("external_hit_tokens", 0),
+            "external_lookup_count": d.get("external_lookup_count", 0),
+            "external_lookup_positive_count": d.get("external_lookup_positive_count", 0),
+            "load_metadata_enqueued_count": d.get("load_metadata_enqueued_count", 0),
+            "load_metadata_received_count": d.get("load_metadata_received_count", 0),
+            "load_handler_call_count": d.get("load_handler_call_count", 0),
+            "load_block_attempt_count": d.get("load_block_attempt_count", 0),
             "load_avg_latency_us": d.get("load_avg_latency_us", 0.0),
             "ghost_hits": d.get("ghost_hits", {}),
             "ghost_total": sum(d.get("ghost_hits", {}).values()),
@@ -1073,6 +1084,14 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         },
         # ── SAVER internals — innovation (15%) ──
         "saver": {
+            "save_count": saver_int.get("save_count", 0),
+            "load_count": saver_int.get("load_count", 0),
+            "load_hit_count": saver_int.get("load_hit_count", 0),
+            "external_hit_tokens": saver_int.get("external_hit_tokens", 0),
+            "external_lookup_count": saver_int.get("external_lookup_count", 0),
+            "external_lookup_positive_count": saver_int.get("external_lookup_positive_count", 0),
+            "load_metadata_enqueued_count": saver_int.get("load_metadata_enqueued_count", 0),
+            "load_metadata_received_count": saver_int.get("load_metadata_received_count", 0),
             "ghost_hits": report.saver_ghost_hits,
             "ftrl_updates": report.saver_ftrl_updates,
             "eviction_count": report.saver_eviction_count,

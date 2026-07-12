@@ -196,6 +196,15 @@ class TestSymmetricQuantization:
         # Difference should be tiny
         assert abs(cos_asym - cos_sym) < 0.001
 
+    def test_int4_symmetric_roundtrip_and_bit_packing(self, normal_k):
+        qt = compress_tensor(normal_k, method="per_tensor", bits=4, symmetric=True)
+        recon = decompress_tensor(qt)
+        mean_cos = sum(cosine_sim_per_token(normal_k, recon)) / normal_k.shape[0]
+
+        assert qt.data.numel() == (normal_k.numel() + 1) // 2
+        assert qt.compression_ratio > 3.8
+        assert mean_cos > 0.97
+
 
 class TestPerChannelQuantization:
     """Per-channel quantisation (K along head_dim)."""
@@ -385,7 +394,7 @@ class TestMetadata:
         qt = compress_tensor(normal_k, method="per_tensor", bits=4)
         original_bytes = 2 * normal_k.numel()
         # int4 packs 2 values per uint8 → storage ~half of original
-        assert qt.storage_bytes < original_bytes * 0.55  # ~4x compression
+        assert qt.storage_bytes < original_bytes * 0.30  # ~4x compression
 
     def test_original_shape_preserved(self, normal_k):
         qt = compress_tensor(normal_k, method="per_tensor", bits=8)
@@ -506,10 +515,7 @@ class TestSeqGroupQuantization:
         cos_list = cosine_sim_per_token(t, recon)
         mean_cos = sum(cos_list) / len(cos_list)
         if bits == 4:
-            # 4-bit symmetric is fundamentally broken (values near 0
-            # cluster around qmid, losing sign).  This is a known
-            # limitation, not a seq_group bug — verify roundtrip only.
-            assert recon.shape == t.shape
+            assert mean_cos > 0.90
         else:
             assert mean_cos > 0.95
 

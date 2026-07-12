@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
-import threading
 from typing import Any, Optional
 
 import torch
@@ -149,7 +148,11 @@ class SAVERConnector(KVConnectorBase_V1):
         if extra.get("no_ghost_ftrl"):
             self._eviction.ghosts.clear()
             self._eviction.exploration_rate = 0.0
-            self._eviction._eviction_counter = 1_000_000  # never trigger update
+            self._eviction.increment_eviction_counter(1_000_000)
+            # Prevent future FTRL updates: push counter so far past
+            # update_interval that the reset-on-update pattern keeps
+            # it there indefinitely.
+            self._eviction.update_interval = 2_000_000_000
         # no_force_eviction: disable periodic forced eviction
         if extra.get("no_force_eviction"):
             self._coordinator._force_eviction_interval = 1_000_000
@@ -170,6 +173,9 @@ class SAVERConnector(KVConnectorBase_V1):
         self._request_block_ids: dict[str, tuple[int, ...]] = {}
         self._request_block_id_to_key: dict[str, dict[int, BlockKey]] = {}
         self._store_cursors: dict[str, StoreCursor] = {}
+        # A key enters this set only after every KV layer has persisted.
+        # It gates warm-request save skipping, so treating a first-layer write
+        # as a complete block would make all following layers disappear.
         self._stored_block_keys: set[str] = set()
         self._pending_loads: dict[str, SAVERRequestMeta] = {}
         self._kv_caches: dict[str, torch.Tensor] = {}
@@ -178,12 +184,14 @@ class SAVERConnector(KVConnectorBase_V1):
         )
         self._enable_positive_hits = bool(extra.get("enable_positive_hits", True))
         self._stored_payload_count = 0
+        self._persisted_payload_keys: set[str] = set()
         self._load_plan_count = 0
         self._loaded_payload_count = 0
         self._last_hit_cache: OrderedDict[str, tuple[int, bool]] = OrderedDict()
         self._async_saver = AsyncSaver(max_workers=2)
         self._last_stored_token_ids: list[int] | None = None
         self._runtime = SAVERRuntime(block_size=self._geometry.block_size)
+        self._coordinator._demote_callback = self._demote_payload_block_to_ssd
         # ── Ablation controls that need _runtime ──
         # no_admission: disable admission gating (accept all)
         if extra.get("no_admission"):
@@ -191,7 +199,6 @@ class SAVERConnector(KVConnectorBase_V1):
             pol.min_store_tokens = 0
             pol.min_ssd_saved_tokens = 0
             pol.min_reuse_probability = 0.0
-        self._eviction_lock = threading.Lock()
         self._enable_packed_payload = bool(extra.get("enable_packed_payload", False))
         self._dirty_pack_keys: set[str] = set()  # blocks needing try_pack_contiguous
         self._skip_save_request_ids: set[str] = set()  # fully-cached requests, skip save_kv_layer
@@ -233,12 +240,14 @@ class SAVERConnector(KVConnectorBase_V1):
         # per-instance but not yet shared across scheduler/worker).
         available_blocks = 0
         lookup_keys: list[str] = []
+        payload_keys = keys
         if keys:
             lookup_keys = [k.storage_key() for k in keys]
             available_blocks = self._lookup_prefix_via_catalog(lookup_keys)
         if available_blocks == 0:
             alt_keys = self._alt_block_keys_from_stored()
             if alt_keys:
+                payload_keys = alt_keys
                 lookup_keys = [k.storage_key() for k in alt_keys]
                 available_blocks = self._lookup_prefix_via_catalog(lookup_keys)
 
@@ -248,21 +257,25 @@ class SAVERConnector(KVConnectorBase_V1):
         # incomplete data.  _count_complete_prefix_blocks checks the
         # actual packed buffer layer_shapes and only returns blocks that
         # have all layers physically present.
-        if keys:
-            payload_blocks = self._count_complete_prefix_blocks(keys)
+        if payload_keys:
+            payload_blocks = self._count_complete_prefix_blocks(payload_keys)
             if available_blocks > payload_blocks:
                 available_blocks = payload_blocks
             elif available_blocks == 0:
                 available_blocks = payload_blocks
 
         if available_blocks == 0:
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                SAVERMetrics.record_external_lookup(False)
+            except Exception:
+                pass
             # Check ghost hits even on catalog miss — evicted blocks that
             # are re-accessed generate counterfactual regret for FTRL.
             for sk in (lookup_keys or []):
                 is_ghost, layer = self._eviction.ghosts.check_ghost(sk)
                 if is_ghost:
-                    with self._eviction_lock:
-                        self._eviction._eviction_counter += 1
+                    self._eviction.increment_eviction_counter(1)
                     try:
                         from src.saver.telemetry.metrics_collector import SAVERMetrics
                         gc = self._eviction.ghosts.get_ghost_counts()
@@ -277,17 +290,6 @@ class SAVERConnector(KVConnectorBase_V1):
         available_tokens = available_blocks * self._geometry.block_size
         new_tokens = max(0, available_tokens - num_computed_tokens)
 
-        # Record external (CPU/SSD) cache hit tokens directly at catalog
-        # lookup time.  This is more reliable than waiting for start_load_kv
-        # because vLLM may or may not call the load path depending on whether
-        # connector_metadata is set.
-        if available_tokens > 0:
-            try:
-                from src.saver.telemetry.metrics_collector import SAVERMetrics
-                SAVERMetrics.record_external_hit(available_tokens)
-            except Exception:
-                pass
-
         # Safety caps:
         # 1) Never exceed the request's total tokens.
         # 2) Keep external tokens block-aligned.
@@ -301,6 +303,11 @@ class SAVERConnector(KVConnectorBase_V1):
             new_tokens = min(new_tokens, max_external)
 
         result = (new_tokens, False)
+        try:
+            from src.saver.telemetry.metrics_collector import SAVERMetrics
+            SAVERMetrics.record_external_lookup(new_tokens > 0)
+        except Exception:
+            pass
         self._last_hit_cache[cache_key] = result
         # V2 policy feedback: found blocks → signal reuse to online learner
         if available_blocks > 0 and lookup_keys:
@@ -330,8 +337,7 @@ class SAVERConnector(KVConnectorBase_V1):
             # and would be skipped entirely — missing the ghost signal.
             is_ghost, layer = self._eviction.ghosts.check_ghost(sk)
             if is_ghost:
-                with self._eviction_lock:
-                    self._eviction._eviction_counter += 1
+                self._eviction.increment_eviction_counter(1)
                 # Record ghost hit per dimension for observability
                 try:
                     from src.saver.telemetry.metrics_collector import SAVERMetrics
@@ -341,10 +347,45 @@ class SAVERConnector(KVConnectorBase_V1):
                             SAVERMetrics.record_ghost_hit(dim)
                 except Exception:
                     pass
-            if not self._payload_store.has_complete_block(sk):
+            if not self._has_complete_payload(sk):
                 break
             available_blocks += 1
         return available_blocks
+
+    def _has_complete_payload(self, storage_key: str) -> bool:
+        """Check CPU payload first, then a fully materialized SSD block."""
+        try:
+            if self._payload_store.has_complete_block(storage_key):
+                return True
+        except Exception:
+            pass
+        shared_manifest = getattr(self, "_shared_manifest", None)
+        if shared_manifest is not None:
+            try:
+                if shared_manifest.has_complete_block(storage_key):
+                    return True
+            except Exception:
+                pass
+        return self._has_complete_ssd_block(storage_key)
+
+    def _storage_layer_names(self) -> list[str]:
+        known_layers = getattr(self._payload_store, "known_layers", None)
+        layers = list(known_layers()) if callable(known_layers) else []
+        return layers or list(self._kv_caches)
+
+    def _has_complete_ssd_block(self, storage_key: str) -> bool:
+        if self._ssd_tier is None:
+            return False
+        layer_names = self._storage_layer_names()
+        if not layer_names:
+            return False
+        for layer_name in layer_names:
+            layer_key = f"{storage_key}|{layer_name}"
+            if self._storage.get_tier(layer_key) != Tier.SSD:
+                return False
+            if self._storage.read_payload(layer_key) is None:
+                return False
+        return True
 
     def _alt_block_keys_from_stored(self) -> tuple:
         """Generate BlockKeys from the last stored token_ids (from
@@ -353,6 +394,13 @@ class SAVERConnector(KVConnectorBase_V1):
         stored = self._last_stored_token_ids
         if not stored:
             stored = self._payload_store.get_stored_token_ids()
+        if not stored:
+            shared_manifest = getattr(self, "_shared_manifest", None)
+            if shared_manifest is not None:
+                try:
+                    stored = shared_manifest.get_stored_token_ids()
+                except Exception:
+                    stored = None
         if not stored:
             return ()
         req = type("_R", (), {"prompt_token_ids": stored})()
@@ -399,6 +447,11 @@ class SAVERConnector(KVConnectorBase_V1):
                 is_store=False,
                 num_external_tokens=num_external_tokens,
             )
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                SAVERMetrics.record_load_metadata(received=False)
+            except Exception:
+                pass
 
     def on_new_request(self, request: Any) -> None:
         self._remember_request_keys(request)
@@ -477,12 +530,7 @@ class SAVERConnector(KVConnectorBase_V1):
             SAVERObjectState.SSD_READY,
         }:
             return
-        layer_names = []
-        known_layers = getattr(self._payload_store, "known_layers", None)
-        if callable(known_layers):
-            layer_names = list(known_layers())
-        if not layer_names:
-            layer_names = list(self._kv_caches)
+        layer_names = self._storage_layer_names()
         layer_keys = [f"{storage_key}|{layer}" for layer in layer_names]
         if not layer_keys or any(self._storage.get_ledger(key) is None for key in layer_keys):
             return
@@ -503,6 +551,90 @@ class SAVERConnector(KVConnectorBase_V1):
             reason=f"cpu_pressure={cpu_usage:.1%}",
         )
 
+    def _demote_payload_block_to_ssd(self, storage_key: str) -> int:
+        """Synchronously demote one complete logical block to SSD.
+
+        The coordinator can only make a policy decision.  This callback binds
+        that decision to the real tier manager so an SSD_READY catalog record
+        always has corresponding per-layer bytes on disk.
+        """
+        if self._ssd_tier is None:
+            return 0
+        record = self._runtime.catalog.get(storage_key)
+        if record is not None and record.pin_count > 0:
+            return 0
+
+        layer_keys = [
+            f"{storage_key}|{layer_name}"
+            for layer_name in self._storage_layer_names()
+        ]
+        if not layer_keys:
+            return 0
+        ledgers = [self._storage.get_ledger(layer_key) for layer_key in layer_keys]
+        if any(ledger is None for ledger in ledgers):
+            return 0
+
+        moved_bytes = 0
+        migrated: list[str] = []
+        for layer_key, ledger in zip(layer_keys, ledgers):
+            assert ledger is not None
+            if ledger.current_tier == Tier.SSD:
+                moved_bytes += ledger.size_bytes
+                continue
+            if ledger.current_tier != Tier.CPU:
+                break
+            if not self._storage.migrate_block(layer_key, Tier.SSD):
+                break
+            migrated.append(layer_key)
+            moved_bytes += ledger.size_bytes
+        else:
+            self._runtime.catalog.mark_ready(storage_key, Tier.SSD)
+            drop_block = getattr(type(self._payload_store), "_drop_block", None)
+            if callable(drop_block):
+                drop_block(storage_key)
+            return moved_bytes
+
+        # Restore the already-moved layers when a whole-block demotion fails.
+        for layer_key in migrated:
+            self._storage.migrate_block(layer_key, Tier.CPU)
+        return 0
+
+    def _promote_ssd_block_to_cpu(
+        self,
+        storage_key: str,
+        tensors: dict[str, torch.Tensor],
+    ) -> int:
+        """Restore a complete SSD block to CPU storage after a successful read."""
+        layer_names = self._storage_layer_names()
+        if not layer_names or any(name not in tensors for name in layer_names):
+            return 0
+
+        moved_bytes = 0
+        migrated: list[str] = []
+        for layer_name in layer_names:
+            layer_key = f"{storage_key}|{layer_name}"
+            ledger = self._storage.get_ledger(layer_key)
+            if ledger is None:
+                return 0
+            if ledger.current_tier == Tier.SSD:
+                if not self._storage.migrate_block(layer_key, Tier.CPU):
+                    for moved_key in migrated:
+                        self._storage.migrate_block(moved_key, Tier.SSD)
+                    return 0
+                migrated.append(layer_key)
+                moved_bytes += ledger.size_bytes
+
+        for layer_name, tensor in tensors.items():
+            if not self._payload_store.save_block_layer(storage_key, layer_name, tensor):
+                return 0
+        self._runtime.catalog.mark_ready(storage_key, Tier.CPU)
+        try:
+            from src.saver.telemetry.metrics_collector import SAVERMetrics
+            SAVERMetrics.record_promote("CPU", moved_bytes)
+        except Exception:
+            pass
+        return moved_bytes
+
     def _drain_movement_queue(self) -> None:
         """Pop ready movement jobs and execute them synchronously."""
         while True:
@@ -513,6 +645,7 @@ class SAVERConnector(KVConnectorBase_V1):
                 layer_keys = tuple(job.metadata.get("layer_keys", ()) or ())
                 if layer_keys:
                     ok = True
+                    migrated: list[str] = []
                     for layer_key in layer_keys:
                         current_tier = self._storage.get_tier(layer_key)
                         if current_tier == job.target_tier:
@@ -520,10 +653,24 @@ class SAVERConnector(KVConnectorBase_V1):
                         if not self._storage.migrate_block(layer_key, job.target_tier):
                             ok = False
                             break
+                        migrated.append(layer_key)
+                    if not ok:
+                        for layer_key in migrated:
+                            self._storage.migrate_block(layer_key, job.source_tier)
                 else:
                     ok = self._storage.migrate_block(job.key, job.target_tier)
                 if ok:
                     self._runtime.complete_transition(job.job_id)
+                    catalog_key = str(job.metadata.get("catalog_key", job.key))
+                    if job.target_tier == Tier.SSD:
+                        drop_block = getattr(type(self._payload_store), "_drop_block", None)
+                        if callable(drop_block):
+                            drop_block(catalog_key)
+                        try:
+                            from src.saver.telemetry.metrics_collector import SAVERMetrics
+                            SAVERMetrics.record_demote("CPU", job.byte_size)
+                        except Exception:
+                            pass
                 else:
                     self._runtime.fail_transition(job.job_id, "migrate_block returned False")
             except Exception as exc:
@@ -536,14 +683,7 @@ class SAVERConnector(KVConnectorBase_V1):
         pressure to reach 90 % — it fires every ``request_finished`` and
         also after a positive KV hit is observed.
         """
-        with self._eviction_lock:
-            engine = self._eviction
-            if engine._eviction_counter < engine.update_interval:
-                return
-            gc = engine.ghosts.get_ghost_counts()
-            for g in range(engine.ftrl.num_groups):
-                engine.ftrl.update(g, gc)
-            engine._eviction_counter = 0
+        self._eviction.maybe_update_ftrl()
 
     def build_connector_meta(self, scheduler_output: Any
                              ) -> KVConnectorMetadata:
@@ -570,6 +710,12 @@ class SAVERConnector(KVConnectorBase_V1):
                 token_list = list(token_ids)
                 self._last_stored_token_ids = token_list
                 self._payload_store.set_stored_token_ids(token_list)
+                shared_manifest = getattr(self, "_shared_manifest", None)
+                if shared_manifest is not None:
+                    try:
+                        shared_manifest.set_stored_token_ids(token_list)
+                    except Exception:
+                        pass
                 meta.requests.append(SAVERRequestMeta(
                     req_id=req_id,
                     block_ids=list(block_ids[:len(storage_keys)]),
@@ -595,6 +741,11 @@ class SAVERConnector(KVConnectorBase_V1):
                     if request.is_store:
                         continue
                     load_request_count += 1
+                    try:
+                        from src.saver.telemetry.metrics_collector import SAVERMetrics
+                        SAVERMetrics.record_load_metadata(received=True)
+                    except Exception:
+                        pass
                     try:
                         loaded += self._load_request_blocks(request)
                     except Exception:
@@ -736,15 +887,12 @@ class SAVERConnector(KVConnectorBase_V1):
             store_entries = admitted
 
         for block_id, storage_key_base in store_entries:
-            # Skip re-saving already-stored blocks.  Warm (recovery)
-            # requests have ALL their blocks already in the CPU store
-            # from the cold request.  This avoids expensive GPU sync
-            # (detach().cpu().contiguous()) during the model forward.
+            # Skip only fully persisted blocks.  ``save_kv_layer`` is called
+            # once per model layer, so adding a key after layer 0 would skip
+            # every remaining layer and leave an unloadable partial block.
             if storage_key_base in self._stored_block_keys:
                 continue
 
-            self._stored_block_keys.add(storage_key_base)
-            self._stored_payload_count += 1
             self._dirty_pack_keys.add(storage_key_base)
 
             if self._enable_mlt_save:
@@ -777,24 +925,49 @@ class SAVERConnector(KVConnectorBase_V1):
         layer_name: str,
         token_start: int,
     ) -> None:
-        with self._eviction_lock:
-            self._eviction._eviction_counter += 1
-            block_id = token_start // max(1, self._geometry.block_size)
-            self._runtime.record_layer_saved(
-                storage_key_base,
-                layer_name,
-                block_id=block_id,
-                tier=Tier.CPU,
-            )
-            # Wire block into coordinator for eviction tracking.
-            block_key = f"{storage_key_base}|{layer_name}"
-            meta = {"token_start": token_start, "block_id": block_id,
-                    "layer_name": layer_name}
-            self._coordinator.on_block_created(block_key, size_bytes=0,
-                                               metadata=meta)
-            self._coordinator.on_block_created(storage_key_base, size_bytes=0,
-                                               metadata=meta)
-            self._maybe_demote_to_ssd(storage_key_base)
+        self._eviction.increment_eviction_counter(1)
+        block_id = token_start // max(1, self._geometry.block_size)
+        self._runtime.record_layer_saved(
+            storage_key_base,
+            layer_name,
+            block_id=block_id,
+            tier=Tier.CPU,
+        )
+        # Wire block into coordinator for eviction tracking.
+        block_key = f"{storage_key_base}|{layer_name}"
+        meta = {"token_start": token_start, "block_id": block_id,
+                "layer_name": layer_name}
+        self._coordinator.on_block_created(block_key, size_bytes=0,
+                                           metadata=meta)
+        self._coordinator.on_block_created(storage_key_base, size_bytes=0,
+                                           metadata=meta)
+        self._maybe_demote_to_ssd(storage_key_base)
+        self._mark_block_persisted(storage_key_base)
+
+    def _mark_block_persisted(self, storage_key_base: str) -> None:
+        """Publish a block only after its payload store has every layer."""
+        if storage_key_base not in self._persisted_payload_keys:
+            self._persisted_payload_keys.add(storage_key_base)
+            self._stored_payload_count += 1
+        if storage_key_base in self._stored_block_keys:
+            return
+        try:
+            complete = self._payload_store.has_complete_block(storage_key_base)
+        except Exception:
+            complete = False
+        if not complete:
+            record = self._runtime.catalog.get(storage_key_base)
+            # Legacy v1 tests and pre-registration call paths have no layer
+            # manifest yet; the catalog then records the one observed layer.
+            complete = bool(record and record.is_loadable)
+        if complete:
+            self._stored_block_keys.add(storage_key_base)
+            shared_manifest = getattr(self, "_shared_manifest", None)
+            if shared_manifest is not None:
+                try:
+                    shared_manifest.mark_complete(storage_key_base)
+                except Exception:
+                    pass
 
     def _metadata_store_entries(self, layer_name: str) -> list[tuple[int, str]]:
         if not self.has_connector_metadata():
@@ -819,7 +992,10 @@ class SAVERConnector(KVConnectorBase_V1):
         return entries
 
     def _load_request_blocks(self, request: SAVERRequestMeta) -> int:
+        import time as _time
+        t0 = _time.time()
         loaded = 0
+        loaded_keys: set[str] = set()
         # Layer-major iteration: better GPU locality (same kv_cache tensor
         # stays hot for all block copies within one layer).
         for layer_name, kv_cache in self._kv_caches.items():
@@ -841,11 +1017,20 @@ class SAVERConnector(KVConnectorBase_V1):
                         tensor = tensor.to(device=kv_cache.device)
                     kv_cache[block_id].copy_(tensor)
                     loaded += 1
+                    loaded_keys.add(storage_key)
                 except RuntimeError:
                     logger.debug(
                         "layer %s block %d copy failed",
                         layer_name, block_id, exc_info=True,
                     )
+        if loaded_keys:
+            try:
+                from src.saver.telemetry.metrics_collector import SAVERMetrics
+                SAVERMetrics.record_load_handler_attempt(len(request.block_ids))
+                for sk in loaded_keys:
+                    SAVERMetrics.record_external_hit(self._geometry.block_size)
+            except Exception:
+                pass
         return loaded
 
     def _extract_block_tensor(self, kv_layer: torch.Tensor, block_id: int) -> torch.Tensor | None:
@@ -985,11 +1170,53 @@ class SAVERConnector(KVConnectorBase_V1):
                             byte_size=0,
                             tier=Tier.CPU,
                         )
+                    self._persist_packed_layers_to_tiers(
+                        sk, cpu_buffer, layer_names, nh, hs,
+                    )
+                    try:
+                        from src.saver.telemetry.metrics_collector import SAVERMetrics
+                        for layer_index, layer_name in enumerate(layer_names):
+                            SAVERMetrics.record_save(
+                                sk,
+                                layer_name,
+                                int(cpu_buffer[:, layer_index].numel()
+                                    * cpu_buffer.element_size()),
+                            )
+                    except Exception:
+                        pass
+                    self._mark_block_persisted(sk)
+                    self._maybe_demote_to_ssd(sk)
             else:
                 del cpu_buffer
 
             self._dirty_pack_keys.discard(sk)
             self._deferred_saves.pop(sk, None)
+
+    def _persist_packed_layers_to_tiers(
+        self,
+        storage_key: str,
+        packed_buffer: torch.Tensor,
+        layer_names: list[str],
+        num_heads: int,
+        head_dim: int,
+    ) -> None:
+        """Mirror MLT D2H payloads into the tier manager for SSD migration."""
+        for layer_index, layer_name in enumerate(layer_names):
+            try:
+                tensor = packed_buffer[:, layer_index, :, :].reshape(
+                    2, packed_buffer.shape[2], num_heads, head_dim,
+                ).contiguous()
+                payload = self._serialize_kv_block(layer_name, tensor)
+                if not payload:
+                    continue
+                layer_key = f"{storage_key}|{layer_name}"
+                if self._storage.register_block(
+                    layer_key, len(payload), preferred_tier=Tier.CPU,
+                ):
+                    self._storage.write_payload(layer_key, payload)
+            except Exception:
+                logger.debug("SAVER: tier mirror failed for %s|%s", storage_key,
+                             layer_name, exc_info=True)
 
     def _fallback_deferred_to_per_layer(self) -> None:
         """Fall back all deferred saves to per-layer AsyncSaver path."""

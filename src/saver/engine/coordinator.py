@@ -8,10 +8,16 @@ held independent views of the same blocks.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any, Optional
 
 from src.saver.storage.base import Tier
 from src.saver.engine.eviction import SAVEREvictionEngine
+from src.saver.scoring.features import (
+    TOKEN_T0_BOUNDARY,
+    TOKEN_PREFIX_BOUNDARY,
+    TOKEN_BODY_BOUNDARY,
+)
 
 
 class SAVERCoordinator:
@@ -36,7 +42,8 @@ class SAVERCoordinator:
                  force_eviction_interval: int = 2,
                  force_eviction_ratio: float = 0.50,
                  protection_steps: int = 1,
-                 gpu_memory_utilization: float = 0.50):
+                 gpu_memory_utilization: float = 0.50,
+                 demote_callback: Callable[[str], int] | None = None):
         self.eviction = eviction or SAVEREvictionEngine()
 
         # Pressure threshold (catalog block count, not bytes)
@@ -53,6 +60,10 @@ class SAVERCoordinator:
         # and Ghost+FTRL has too many candidates to learn effectively.
         # Switch to deterministic LRU for reliable prefix-block protection.
         self._use_lru_eviction: bool = gpu_memory_utilization < 0.45
+        # Tensor movement belongs to the connector/data plane.  The
+        # coordinator may request a demotion, but must never manufacture an
+        # SSD_READY state without a successful payload migration.
+        self._demote_callback = demote_callback
 
         # State
         self._current_step: int = 0
@@ -121,9 +132,6 @@ class SAVERCoordinator:
 
         # Catalog keys are BlockKey.storage_key() format (no |layer.N suffix).
         # They already represent whole blocks — no grouping needed.
-        TOKEN_T0_THRESHOLD = 64     # critical warmup prefix (first 4 blocks)
-        TOKEN_PREFIX_THRESHOLD = 256
-        TOKEN_BODY_THRESHOLD = 1024
 
         by_base: dict[str, list] = {}
         for block_key, record in blocks_in_tier:
@@ -138,11 +146,11 @@ class SAVERCoordinator:
             # the entire test.  Later prefix blocks (64-255) get 3x —
             # strong but may eventually be evicted, generating ghost
             # hits for FTRL learning.
-            if token_start < TOKEN_T0_THRESHOLD:
+            if token_start < TOKEN_T0_BOUNDARY:
                 min_age = self._protection_steps * 5   # t0: virtually never evicted
-            elif token_start < TOKEN_PREFIX_THRESHOLD:
+            elif token_start < TOKEN_PREFIX_BOUNDARY:
                 min_age = self._protection_steps * 3   # prefix: strong but ghost-capable
-            elif token_start < TOKEN_BODY_THRESHOLD:
+            elif token_start < TOKEN_BODY_BOUNDARY:
                 min_age = self._protection_steps * 2   # body: moderate protection
             else:
                 min_age = self._protection_steps       # decode: most evictable
@@ -186,11 +194,17 @@ class SAVERCoordinator:
         evicted = 0
         for base_key in victims:
             for block_key, _meta in by_base.get(base_key, []):
-                if _try_demote_to_ssd(block_key, catalog):
+                moved_bytes = 0
+                if self._demote_callback is not None:
+                    try:
+                        moved_bytes = self._demote_callback(block_key)
+                    except Exception:
+                        moved_bytes = 0
+                if moved_bytes > 0:
                     evicted += 1
                     try:
                         from src.saver.telemetry.metrics_collector import SAVERMetrics
-                        SAVERMetrics.record_demote("CPU", 0)
+                        SAVERMetrics.record_demote("CPU", moved_bytes)
                     except Exception:
                         pass
                 elif catalog.force_evict(block_key):
@@ -251,22 +265,6 @@ def _cpu_payload_usage() -> float:
         return used / max(1, cap)
     except Exception:
         return 0.0
-
-
-def _try_demote_to_ssd(block_key: str, catalog) -> bool:
-    """Transition a CPU block to SSD_READY in the catalog.
-
-    Returns True if the demotion was accepted.
-    """
-    try:
-        from src.saver.runtime.catalog import SAVERObjectState
-        gen = catalog.begin_transition(block_key, SAVERObjectState.DEMOTING_TO_SSD)
-        if gen < 0:
-            return False
-        catalog.finish_transition(block_key, gen, Tier.SSD)
-        return True
-    except Exception:
-        return False
 
 
 def _drop_payload_block(store, block_key: str) -> None:

@@ -88,7 +88,7 @@ connector_v2.py ──► CpuTensorPayloadStore ──► PinMemoryAllocator
 ## 已验证
 
 ```bash
-python -m pytest tests/test_saver -q     # 92 passed
+python -m pytest tests/test_saver -q     # 134 passed
 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
 # 真实结果以当前commit和输出目录记录为准
 

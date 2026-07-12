@@ -41,6 +41,12 @@ class SAVERMetrics:
     _load_hit_count: int = 0        # cache HIT on load
     _load_miss_count: int = 0       # cache MISS on load
     _external_hit_tokens: int = 0   # prompt tokens served from CPU/SSD (not GPU)
+    _external_lookup_count: int = 0
+    _external_lookup_positive_count: int = 0
+    _load_metadata_enqueued_count: int = 0
+    _load_metadata_received_count: int = 0
+    _load_handler_call_count: int = 0
+    _load_block_attempt_count: int = 0
     _load_total_latency_us: int = 0
     _demote_count: int = 0          # CPU → SSD migrations
     _demote_bytes: int = 0
@@ -124,6 +130,33 @@ class SAVERMetrics:
         cls._ensure_init()
         with cls._lock:
             cls._external_hit_tokens += num_tokens
+
+    @classmethod
+    def record_external_lookup(cls, positive: bool) -> None:
+        """Record scheduler-side external-prefix lookup outcomes."""
+        cls._ensure_init()
+        with cls._lock:
+            cls._external_lookup_count += 1
+            if positive:
+                cls._external_lookup_positive_count += 1
+
+    @classmethod
+    def record_load_metadata(cls, *, received: bool) -> None:
+        """Record scheduler-to-worker load metadata delivery."""
+        cls._ensure_init()
+        with cls._lock:
+            if received:
+                cls._load_metadata_received_count += 1
+            else:
+                cls._load_metadata_enqueued_count += 1
+
+    @classmethod
+    def record_load_handler_attempt(cls, block_count: int) -> None:
+        """Record worker entry into the concrete external-KV load path."""
+        cls._ensure_init()
+        with cls._lock:
+            cls._load_handler_call_count += 1
+            cls._load_block_attempt_count += max(0, int(block_count))
 
     @classmethod
     def record_demote(cls, source_tier: str, size_bytes: int) -> None:
@@ -214,6 +247,12 @@ class SAVERMetrics:
                 "load_hit_count": cls._load_hit_count,
                 "load_miss_count": cls._load_miss_count,
                 "external_hit_tokens": cls._external_hit_tokens,
+                "external_lookup_count": cls._external_lookup_count,
+                "external_lookup_positive_count": cls._external_lookup_positive_count,
+                "load_metadata_enqueued_count": cls._load_metadata_enqueued_count,
+                "load_metadata_received_count": cls._load_metadata_received_count,
+                "load_handler_call_count": cls._load_handler_call_count,
+                "load_block_attempt_count": cls._load_block_attempt_count,
                 "load_hit_rate": (
                     cls._load_hit_count / max(1, cls._load_hit_count + cls._load_miss_count)
                 ),
@@ -292,6 +331,12 @@ class SAVERMetrics:
             cls._load_hit_count = 0
             cls._load_miss_count = 0
             cls._external_hit_tokens = 0
+            cls._external_lookup_count = 0
+            cls._external_lookup_positive_count = 0
+            cls._load_metadata_enqueued_count = 0
+            cls._load_metadata_received_count = 0
+            cls._load_handler_call_count = 0
+            cls._load_block_attempt_count = 0
             cls._load_total_latency_us = 0
             cls._demote_count = 0
             cls._demote_bytes = 0
