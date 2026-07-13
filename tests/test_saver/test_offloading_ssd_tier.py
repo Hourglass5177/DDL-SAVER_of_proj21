@@ -94,6 +94,16 @@ def test_ssd_corruption_fails_closed_without_modifying_destination(tmp_path):
     tier.submit_load(_job(2, key, 3, True))
     assert not _wait(tier, 2).success
     np.testing.assert_array_equal(rows[3], before)
+
+    assert tier.lookup(key, ReqContext("invalidated")) is False
+    rows[0] = np.arange(96, dtype=np.uint8)
+    expected = rows[0].copy()
+    tier.submit_store(_job(3, key, 0, False))
+    assert _wait(tier, 3).success
+    rows[3].fill(0)
+    tier.submit_load(_job(4, key, 3, True))
+    assert _wait(tier, 4).success
+    np.testing.assert_array_equal(rows[3], expected)
     tier.shutdown()
 
 

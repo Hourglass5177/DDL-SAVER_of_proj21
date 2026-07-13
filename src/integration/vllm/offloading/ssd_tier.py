@@ -270,7 +270,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                             path.stat().st_size,
                             len(payload),
                             header["checksum"],
-                            time.monotonic_ns(),
+                            time.time_ns(),
                         ),
                     )
                 except Exception:
@@ -315,7 +315,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 return False
             self._db.execute(
                 "UPDATE blocks SET last_access_ns = ? WHERE key = ?",
-                (time.monotonic_ns(), key_text),
+                (time.time_ns(), key_text),
             )
             self._db.commit()
             return True
@@ -324,7 +324,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         return RequestOffloadingContext()
 
     def touch(self, keys: Iterable[OffloadKey], req_context: ReqContext) -> None:
-        now = time.monotonic_ns()
+        now = time.time_ns()
         with self._lock:
             self._db.executemany(
                 "UPDATE blocks SET last_access_ns = ? WHERE key = ?",
@@ -392,7 +392,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                             len(encoded),
                             len(payload),
                             checksum,
-                            time.monotonic_ns(),
+                            time.time_ns(),
                         ),
                     )
                     self._db.commit()
@@ -429,7 +429,14 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 if row is None:
                     return False
                 path = self._absolute_path(row[0])
-                _, payload = self._decode_file(path, expected_key=key_text)
+                try:
+                    _, payload = self._decode_file(path, expected_key=key_text)
+                except Exception:
+                    with self._lock:
+                        self._db.execute("DELETE FROM blocks WHERE key = ?", (key_text,))
+                        self._db.commit()
+                        self._quarantine(path)
+                    return False
                 staged.append((int(block_id), payload))
             for block_id, payload in staged:
                 offset = block_id * self._block_size

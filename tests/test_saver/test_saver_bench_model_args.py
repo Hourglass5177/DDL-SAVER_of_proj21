@@ -5,12 +5,27 @@ import pytest
 
 from src.runtime.saver_bench import (
     _build_server_cmd,
+    _load_config,
     _model_params,
     _resolve_model_path,
+    _required_active_gpu_blocks,
     _served_model_name,
     _single_result_dir,
     _write_single_result,
 )
+
+
+def test_default_benchmark_config_uses_primary_offload_path():
+    config = _load_config("configs/benchmark.yaml")
+
+    assert config["defaults"]["connector_mode"] == "saver-offload"
+    assert config["matrix"]["modes"][0] == "saver-offload"
+    assert config["final_matrix"]["modes"][0] == "saver-offload"
+
+
+def test_external_reuse_still_requires_full_active_gpu_context():
+    assert _required_active_gpu_blocks(1024, 16) == 67
+    assert _required_active_gpu_blocks(1025, 1) == 67
 
 
 def test_resolve_model_path_prefers_cli_path():

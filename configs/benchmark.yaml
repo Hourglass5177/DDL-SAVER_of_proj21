@@ -51,6 +51,7 @@ saver_params:
 
 # 单配置默认参数
 defaults:
+  connector_mode: saver-offload
   workload: prefix_reuse
   context_len: 2048
   gpu_memory_utilization: 0.45
@@ -71,7 +72,7 @@ matrix:
   gpu_utils: [0.35, 0.40, 0.45, 0.50]
   output_lens: [16, 64]
   modes:
-    - saver-v2
+    - saver-offload
     - lmcache-cpu
     - apc
     - native
@@ -86,7 +87,7 @@ final_matrix:
   gpu_utils: [0.40]
   output_lens: [16]
   modes:
-    - saver-v2
+    - saver-offload
     - lmcache-cpu
     - native
 

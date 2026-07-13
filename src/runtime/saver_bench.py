@@ -472,6 +472,11 @@ def _fillers_for_config(gpu_util: float, context_len: int, model_id: str,
     return n
 
 
+def _required_active_gpu_blocks(context_len: int, output_len: int) -> int:
+    """GPU blocks required while one restored request is actively executing."""
+    return (max(0, context_len) + max(0, output_len) + 15) // 16 + 2
+
+
 # ═══════════════════════════════════════════════════════════════════
 # Server management
 # ═══════════════════════════════════════════════════════════════════
@@ -1646,12 +1651,10 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                             kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
                             kv_cache_bytes = kv_cache_mib * 1024 * 1024
                             available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
-                            context_blocks = clen // 16
-
-                            # SAVER can serve prefix from CPU; warm requests only need
-                            # decode-space in GPU (olen blocks + headroom).
-                            # Non-SAVER modes need full context blocks in GPU.
-                            min_blocks = (olen // 16 + 4) if mode in ("saver-v2", "saver", "lmcache-cpu") else (context_blocks + 2)
+                            # External reuse avoids prefill compute but the active
+                            # request still needs GPU slots for its restored prefix.
+                            # No connector mode may bypass this vLLM capacity bound.
+                            min_blocks = _required_active_gpu_blocks(clen, olen)
                             if available_blocks < min_blocks:
                                 print(f"[matrix] SKIP ctx={clen} gpu={gpu_util} mode={mode} — "
                                       f"need {min_blocks} blocks, have {available_blocks}")
@@ -1809,7 +1812,7 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                             except Exception: pass
                                         try: proc.wait(timeout=10)
                                         except Exception: pass
-                                if mode in ("saver", "saver-v2"):
+                                if mode in ("saver", "saver-v2", "saver-v2-legacy"):
                                     shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
                                     shutil.rmtree("tmp/saver_ssd", ignore_errors=True)
                                 # Aggressive multi-round GPU cleanup
@@ -1870,12 +1873,12 @@ async def _run_context_expansion_sweep(args: argparse.Namespace) -> None:
     the system fails (OOM or exact_match=false).  The expansion factor
     is computed as max_context / native_max_context.
 
-    Only tests saver-v2, lmcache-cpu, and native (user request).
+    Only tests the primary SAVER offload path, LMCache CPU, and native.
     """
     import shutil
 
     cfg = getattr(args, '_cfg', {})
-    modes = ["saver-v2", "lmcache-cpu", "native"]
+    modes = ["saver-offload", "lmcache-cpu", "native"]
     context_lens = [1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384]
     gpu_util = float(getattr(args, 'gpu_memory_utilization', 0.45))
     olen = int(getattr(args, 'output_len', 16))
@@ -1921,8 +1924,8 @@ async def _run_context_expansion_sweep(args: argparse.Namespace) -> None:
             gpu_mib = gpu_util * _gpu_mib()
             kv_cache_mib = max(0, gpu_mib - mp["model_mib"])
             avail_blocks = int(kv_cache_mib * 1024 * 1024 / mp["bytes_per_token"]) // 16
-            # SAVER serves prefix from CPU → GPU only needs decode space
-            need_blocks = (olen // 16 + 4) if mode in ("saver-v2", "saver", "lmcache-cpu") else (clen // 16 + 2)
+            # A restored prefix must still reside in GPU slots while active.
+            need_blocks = _required_active_gpu_blocks(clen, olen)
             if avail_blocks < need_blocks:
                 print(f"[expansion-sweep] SKIP {mode} ctx={clen} — need {need_blocks} blocks, have {avail_blocks}")
                 all_results.append({
@@ -2287,6 +2290,7 @@ def _parse_args():
     _apply_if_none(args, "model", cfg.get("model"))
     _apply_if_none(args, "lmcache_cpu_gb", cfg.get("cpu_pool_gb"))
     _apply_if_none(args, "saver_ssd_gb", cfg.get("ssd_pool_gb"))
+    _apply_if_none(args, "connector_mode", d.get("connector_mode", "saver-offload"))
     _apply_if_none(args, "workload", d.get("workload"))
     _apply_if_none(args, "context_len", d.get("context_len"))
     _apply_if_none(args, "gpu_memory_utilization", d.get("gpu_memory_utilization"))
