@@ -3,7 +3,11 @@ import json
 from src.integration.vllm.offloading.metrics import OffloadMetrics, aggregate_metrics
 
 
-def test_aggregate_metrics_is_run_scoped_and_counts_success_only(tmp_path):
+def test_aggregate_metrics_is_run_scoped_and_counts_success_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("SAVER_GIT_COMMIT", "abc123")
+    monkeypatch.setenv("SAVER_GIT_DIRTY", "0")
+    monkeypatch.setenv("SAVER_MODEL_ID", "model/unit")
+    monkeypatch.setenv("SAVER_SERVER_PORT", "18910")
     current = OffloadMetrics(str(tmp_path), "run-current", "worker-r0")
     current.record(
         "cpu_to_gpu_complete", success=True, blocks=2, tokens=32, bytes=4096
@@ -28,6 +32,10 @@ def test_aggregate_metrics_is_run_scoped_and_counts_success_only(tmp_path):
     assert result["external_lookup_count"] == 1
     assert result["external_lookup_positive_count"] == 1
     assert result["admission_accepts"] == 1
+    assert result["metrics_git_commit"] == "abc123"
+    assert result["metrics_git_dirty"] is False
+    assert result["metrics_model_id"] == "model/unit"
+    assert result["metrics_server_port"] == 18910
 
 
 def test_aggregate_metrics_ignores_invalid_and_wrong_run_lines(tmp_path):

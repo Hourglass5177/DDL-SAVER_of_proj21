@@ -18,7 +18,13 @@ class OffloadMetrics:
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / f"{self.run_id}.{role}.p{os.getpid()}.jsonl"
         self._lock = threading.Lock()
-        self.record("process_start")
+        self.record(
+            "process_start",
+            git_commit=os.environ.get("SAVER_GIT_COMMIT", ""),
+            git_dirty=os.environ.get("SAVER_GIT_DIRTY", "1") == "1",
+            model_id=os.environ.get("SAVER_MODEL_ID", ""),
+            server_port=int(os.environ.get("SAVER_SERVER_PORT", "0") or 0),
+        )
 
     def record(self, event: str, **fields: Any) -> None:
         payload = {
@@ -54,6 +60,10 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     fallback_reasons: dict[str, int] = {}
     admission_accepts = 0
     admission_rejects = 0
+    git_commit = ""
+    git_dirty = True
+    model_id = ""
+    server_port = 0
     root_path = Path(root)
     if not root_path.is_dir():
         return {}
@@ -82,7 +92,12 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                     event.get("tokens", 0) or 0
                 )
             processes.add((str(event.get("role", "")), int(event.get("pid", 0))))
-            if name == "mlt_qualification":
+            if name == "process_start":
+                git_commit = str(event.get("git_commit", "")) or git_commit
+                git_dirty = bool(event.get("git_dirty", True))
+                model_id = str(event.get("model_id", "")) or model_id
+                server_port = int(event.get("server_port", 0) or server_port)
+            elif name == "mlt_qualification":
                 mlt_requested = str(event.get("requested", ""))
                 mlt_effective = str(event.get("effective", ""))
                 reason = str(event.get("reason", ""))
@@ -96,6 +111,10 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     return {
         "metrics_schema_version": 1,
         "metrics_run_id": expected_run_id,
+        "metrics_git_commit": git_commit,
+        "metrics_git_dirty": git_dirty,
+        "metrics_model_id": model_id,
+        "metrics_server_port": server_port,
         "metrics_processes": [f"{role}:p{pid}" for role, pid in sorted(processes)],
         "event_counts": counts,
         "event_bytes": byte_counts,
