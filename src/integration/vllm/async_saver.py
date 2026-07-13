@@ -160,9 +160,12 @@ def _persist_one_block(
 
         from src.saver.storage.base import Tier
 
-        # Tier storage write (non-critical)
-        if storage.register_block(storage_key, len(payload), preferred_tier=Tier.CPU):
-            storage.write_payload(storage_key, payload)
+        # V2's tensor store is the sole CPU payload owner. It serializes only
+        # when a complete logical block is handed to SSD. V1 keeps the legacy
+        # CPU tier mirror because its file payload path still depends on it.
+        if not hasattr(type(payload_store), "stats"):
+            if storage.register_block(storage_key, len(payload), preferred_tier=Tier.CPU):
+                storage.write_payload(storage_key, payload)
 
         # File payload store (critical — this is the load-path data)
         ok = payload_store.save_block_layer(storage_key_base, layer_name, block_tensor)

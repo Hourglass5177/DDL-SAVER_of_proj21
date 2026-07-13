@@ -79,6 +79,44 @@ def test_server_command_uses_load_path_and_served_name():
     assert "--model" in cmd
     assert cmd[cmd.index("--model") + 1] == "/models/qwen3-4b"
     assert cmd[cmd.index("--served-model-name") + 1] == "qwen-local"
+    assert "--enable-prefix-caching" not in cmd
+
+
+def test_mlt_requires_explicit_opt_in():
+    cmd = _build_server_cmd(
+        model="Qwen/Qwen3-4B",
+        model_path=None,
+        served_model_name="qwen3-4b",
+        port=18910,
+        max_model_len=1536,
+        gpu_util=0.65,
+        max_num_seqs=4,
+        connector_mode="saver-v2",
+        lmcache_cpu_gb=1.5,
+        wsl=False,
+    )
+    config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
+    extra = config["kv_connector_extra_config"]
+    assert "enable_multi_layer_transfer" not in extra
+    assert "enable_mlt_save" not in extra
+
+    enabled = _build_server_cmd(
+        model="Qwen/Qwen3-4B",
+        model_path=None,
+        served_model_name="qwen3-4b",
+        port=18910,
+        max_model_len=1536,
+        gpu_util=0.65,
+        max_num_seqs=4,
+        connector_mode="saver-v2",
+        lmcache_cpu_gb=1.5,
+        wsl=False,
+        enable_mlt=True,
+    )
+    config = json.loads(enabled[enabled.index("--kv-transfer-config") + 1])
+    extra = config["kv_connector_extra_config"]
+    assert extra["enable_multi_layer_transfer"] is True
+    assert extra["enable_mlt_save"] is True
 
 
 def test_no_mlt_ablation_disables_both_transfer_directions():
@@ -100,6 +138,23 @@ def test_no_mlt_ablation_disables_both_transfer_directions():
     extra = config["kv_connector_extra_config"]
     assert extra["enable_multi_layer_transfer"] is False
     assert extra["enable_mlt_save"] is False
+
+
+def test_wsl_server_command_passes_model_explicitly():
+    cmd = _build_server_cmd(
+        model="Qwen/Qwen3-1.7B",
+        model_path="/models/qwen3-1.7b",
+        served_model_name="qwen-local",
+        port=18910,
+        max_model_len=1536,
+        gpu_util=0.65,
+        max_num_seqs=4,
+        connector_mode="native",
+        lmcache_cpu_gb=1.5,
+        wsl=True,
+    )
+
+    assert cmd[cmd.index("--model") + 1] == "/models/qwen3-1.7b"
 
 
 def test_single_result_uses_explicit_output_dir_and_writes_json(tmp_path):

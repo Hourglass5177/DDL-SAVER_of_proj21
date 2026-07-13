@@ -8,6 +8,8 @@ name lets benchmarks select ``SAVERConnectorV2`` without breaking the existing
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any, Optional
 
 import torch
@@ -54,18 +56,21 @@ class SAVERConnectorV2(SAVERConnector):
             __import__("os").environ.get("SAVER_V2_MANIFEST_ROOT", "tmp/saver_v2_manifest"),
         ))
         self._shared_manifest = SharedPayloadManifest(manifest_root)
+        CpuTensorPayloadStore.set_eviction_callback(
+            self._demote_before_payload_eviction
+        )
         CpuTensorPayloadStore.set_drop_callback(self._on_payload_store_drop)
         self._gpu_copy: GpuCopyAdapter = BatchedCppCopyAdapter()
-        # Multi-layer transfer: enabled by default on native Linux,
-        # disabled on WSL2 (WDDM driver causes CUDA deadlock).
+        # MLT remains explicit opt-in until native correctness is proven for
+        # the exact vLLM/LMCache/layout combination. The synchronous unpack
+        # path is slower but has current exact-recovery evidence.
         _on_wsl = _detect_wsl()
         self._enable_multi_layer_transfer = bool(
-            extra.get("enable_multi_layer_transfer", not _on_wsl)
+            extra.get("enable_multi_layer_transfer", False)
         )
         # MLT D2H bulk save: opt-in via extra config (disabled by default
         # because it requires real GPU tensors — not available in tests).
-        # Enable with enable_multi_layer_transfer=true in extra config,
-        # which is the default on native Linux.
+        # Enable only through the runner's explicit native --enable-mlt gate.
         self._enable_mlt_save = bool(
             extra.get("enable_mlt_save", False)
         )
@@ -77,12 +82,64 @@ class SAVERConnectorV2(SAVERConnector):
         )
         self._on_wsl = _on_wsl
 
+    def _demote_before_payload_eviction(self, storage_key: str) -> bool:
+        if self._has_complete_ssd_block(storage_key):
+            return True
+        moved_bytes = self._demote_payload_block_to_ssd(storage_key)
+        if moved_bytes <= 0:
+            return False
+        try:
+            from src.saver.telemetry.metrics_collector import SAVERMetrics
+            SAVERMetrics.record_demote("CPU", moved_bytes)
+        except Exception:
+            pass
+        return True
+
     def _on_payload_store_drop(self, storage_key: str) -> None:
         # A CPU LRU drop invalidates scheduler visibility unless the same block
         # has already been demoted to SSD and remains recoverable there.
         if not self._has_complete_ssd_block(storage_key):
             self._shared_manifest.remove(storage_key)
             self._coordinator.block_meta.pop(storage_key, None)
+            self._stored_block_keys.discard(storage_key)
+            self._persisted_payload_keys.discard(storage_key)
+            self._runtime.catalog.force_evict(storage_key)
+
+    def _has_complete_payload(self, storage_key: str) -> bool:
+        """Publish an SSD hit only after it has been staged back to CPU."""
+        try:
+            if self._payload_store.has_complete_block(storage_key):
+                return True
+        except Exception:
+            return False
+        if not self._has_complete_ssd_block(storage_key):
+            return False
+        tensors = self._read_ssd_block(storage_key, self._storage_layer_names())
+        if not tensors:
+            return False
+        if self._promote_ssd_block_to_cpu(storage_key, tensors) <= 0:
+            return False
+        return self._payload_store.has_complete_block(storage_key)
+
+    def _read_ssd_block(
+        self,
+        storage_key: str,
+        layer_names: list[str],
+    ) -> dict[str, torch.Tensor]:
+        if self._ssd_tier is None or not layer_names:
+            return {}
+        result: dict[str, torch.Tensor] = {}
+        for layer_name in layer_names:
+            payload = self._storage.read_payload(f"{storage_key}|{layer_name}")
+            if payload is None:
+                logger.warning("SAVER V2: SSD read failed for %s|%s", storage_key, layer_name)
+                return {}
+            tensor = _deserialize_kv_block(payload)
+            if tensor is None:
+                logger.warning("SAVER V2: SSD payload invalid for %s|%s", storage_key, layer_name)
+                return {}
+            result[layer_name] = tensor
+        return result
 
     def _load_from_ssd(
         self,
@@ -95,21 +152,9 @@ class SAVERConnectorV2(SAVERConnector):
         read the payload, reconstruct the shape/dtype from the header,
         and convert back to a GPU tensor.
         """
-        if self._ssd_tier is None:
-            return {}
-        result: dict[str, torch.Tensor] = {}
-        for layer_name in layer_names:
-            ssk = f"{storage_key}|{layer_name}"
-            payload = self._storage.read_payload(ssk)
-            if payload is None:
-                continue
-            tensor = _deserialize_kv_block(payload)
-            if tensor is None:
-                continue
-            # Keep on CPU — the adapter handles GPU transfer in batch
-            result[layer_name] = tensor
-        if set(result) != set(layer_names):
-            return {}
+        result = self._read_ssd_block(storage_key, layer_names)
+        if not result:
+            return result
         self._promote_ssd_block_to_cpu(storage_key, result)
         return result
 
@@ -181,12 +226,20 @@ class SAVERConnectorV2(SAVERConnector):
                     break
                 block_copies.append((kv_cache, block_id, cpu_tensor))
             if not valid or len(block_copies) != len(layer_names):
+                logger.warning(
+                    "SAVER V2: load shape/slot validation failed for %s block=%s",
+                    storage_key, block_id,
+                )
                 _record_load_latency("miss", 0, _time.time() - t0)
                 continue
 
             copied = self._gpu_copy.copy_batch(block_copies)
             self._gpu_copy.wait()
             if copied != len(block_copies):
+                logger.warning(
+                    "SAVER V2: GPU copy incomplete for %s: %d/%d",
+                    storage_key, copied, len(block_copies),
+                )
                 _record_load_latency("miss", copied, _time.time() - t0)
                 continue
             loaded += copied
@@ -290,7 +343,7 @@ class SAVERConnectorV2(SAVERConnector):
                     self._geometry.block_size,
                     synchronize=not self._async_multi_layer_transfer,
                 )
-                if n > 0:
+                if n == self._geometry.block_size:
                     loaded_storage_keys.add(sk)
                     loaded_this_call.add(sk)
                     total += len(self._kv_caches)
@@ -307,7 +360,7 @@ class SAVERConnectorV2(SAVERConnector):
                         self._geometry.block_size,
                         synchronize=not self._async_multi_layer_transfer,
                     )
-                    if n > 0:
+                    if n == len(bids) * self._geometry.block_size:
                         for sk in sks:
                             loaded_storage_keys.add(sk)
                             loaded_this_call.add(sk)
@@ -320,7 +373,7 @@ class SAVERConnectorV2(SAVERConnector):
                             self._geometry.block_size,
                             synchronize=not self._async_multi_layer_transfer,
                         )
-                        if n > 0:
+                        if n == self._geometry.block_size:
                             loaded_storage_keys.add(sk)
                             loaded_this_call.add(sk)
                             total += len(self._kv_caches)
@@ -472,14 +525,31 @@ def _deserialize_kv_block(payload: bytes) -> torch.Tensor | None:
     try:
         header_end = payload.index(b"\n")
         header = payload[:header_end].decode("utf-8")
-        parts = header.split("|")
-        if len(parts) < 3:
-            return None
-        shape = tuple(int(s) for s in re.findall(r"\d+", parts[2]))
-        # dtype is in parts[1]; default to float32
-        dtype_str = parts[1].split(".")[-1] if "." in parts[1] else parts[1]
-        dtype = getattr(torch, dtype_str, torch.float32)
         body = payload[header_end + 1:]
+        if header.startswith("{"):
+            metadata = json.loads(header)
+            if int(metadata.get("schema_version", 0)) != 2:
+                return None
+            shape = tuple(int(value) for value in metadata["shape"])
+            dtype_value = str(metadata["dtype"])
+            if int(metadata.get("body_bytes", -1)) != len(body):
+                return None
+            if hashlib.sha256(body).hexdigest() != metadata.get("sha256"):
+                return None
+        else:
+            # Read-only compatibility with schema v1 payloads.
+            parts = header.split("|")
+            if len(parts) < 3:
+                return None
+            shape = tuple(int(s) for s in re.findall(r"\d+", parts[2]))
+            dtype_value = parts[1]
+        dtype_str = dtype_value.split(".")[-1] if "." in dtype_value else dtype_value
+        dtype = getattr(torch, dtype_str, torch.float32)
+        expected_bytes = int(torch.empty((), dtype=dtype).element_size())
+        for dimension in shape:
+            expected_bytes *= dimension
+        if expected_bytes != len(body):
+            return None
         return torch.frombuffer(bytearray(body), dtype=dtype).reshape(shape)
     except Exception:
         return None

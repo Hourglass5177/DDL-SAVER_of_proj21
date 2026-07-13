@@ -493,6 +493,7 @@ def build_tier_stress_workload(
     cpu_capacity_gb: float = 0.032,
     model_id: str = "Qwen/Qwen3-1.7B",
     seed: int = 42,
+    gpu_blocks: int | None = None,
 ) -> SAVERWorkload:
     """Force the full GPU → CPU → SSD migration chain.
 
@@ -513,6 +514,7 @@ def build_tier_stress_workload(
     n_gpu, n_cpu, n_ssd = _compute_filler_counts(
         gpu_util, context_len, cpu_capacity_gb, model_id,
         gpu_mult=2.0, cpu_mult=1.5, ssd_mult=1.0,
+        gpu_blocks=gpu_blocks,
     )  # tier_stress: single pass → higher multipliers
 
     rng = random.Random(seed)
@@ -898,6 +900,7 @@ def build_multi_round_workload(
     model_id: str = "Qwen/Qwen3-1.7B",
     num_rounds: int = 3,
     seed: int = 42,
+    gpu_blocks: int | None = None,
 ) -> SAVERWorkload:
     """Multi-round tier_stress with repeated fill+recover cycles.
 
@@ -922,6 +925,7 @@ def build_multi_round_workload(
     n_gpu, n_cpu, n_ssd = _compute_filler_counts(
         gpu_util, context_len, cpu_capacity_gb, model_id,
         gpu_mult=1.2, cpu_mult=1.0, ssd_mult=1.0,
+        gpu_blocks=gpu_blocks,
     )  # multi_round: 5 rounds → lower per-round multipliers
 
     # Ghost probes: save round 1 filler prompts so they can be replayed
@@ -967,7 +971,8 @@ def build_multi_round_workload(
     )
 
 def _compute_filler_counts(gpu_util, context_len, cpu_capacity_gb, model_id,
-                           gpu_mult=1.0, cpu_mult=1.0, ssd_mult=1.0):
+                           gpu_mult=1.0, cpu_mult=1.0, ssd_mult=1.0,
+                           gpu_blocks: int | None = None):
     """Shared filler count calculation — adaptive to actual hardware capacity.
 
     Computes how many unique-filler requests are needed to **actually
@@ -987,17 +992,14 @@ def _compute_filler_counts(gpu_util, context_len, cpu_capacity_gb, model_id,
     bs = 16
     ctx_blocks = context_len // bs
     gpu_cache_bytes = max(0, gpu_util * gpu_mb * 1024**2 - model_mb * 1024**2)
-    gpu_blocks = max(1, int(gpu_cache_bytes / bytes_per_token) // bs)
+    if gpu_blocks is None or gpu_blocks <= 0:
+        gpu_blocks = max(1, int(gpu_cache_bytes / bytes_per_token) // bs)
     cpu_bytes = int(cpu_capacity_gb * 1024**3)
     cpu_blocks = max(1, int(cpu_bytes / (bytes_per_token * bs)))
     # GPU: each filler consumes ctx_blocks.  Need enough to fill GPU once.
     n_gpu = max(2, int(gpu_blocks * gpu_mult / max(1, ctx_blocks)))
     n_cpu = max(2, int(cpu_blocks * cpu_mult / max(1, ctx_blocks)))
     n_ssd = max(2, int(cpu_blocks * ssd_mult / max(1, ctx_blocks)))
-    # Cap per-tier to keep benchmark duration manageable
-    n_gpu = min(n_gpu, 24)
-    n_cpu = min(n_cpu, 16)
-    n_ssd = min(n_ssd, 12)
     return n_gpu, n_cpu, n_ssd
 
 def _model_bytes_per_token(model_id: str) -> int:

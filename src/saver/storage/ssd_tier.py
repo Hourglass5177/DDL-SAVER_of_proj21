@@ -5,6 +5,7 @@ Inspired by SSD segment log design.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import struct
@@ -56,12 +57,15 @@ class SsdTier(StorageTier):
             try:
                 with open(self._index_path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
+                schema_version = int(raw.get("schema_version", 1)) if isinstance(raw, dict) else 1
                 records = raw.get("allocations", raw) if isinstance(raw, dict) else {}
                 for key, entry in records.items():
                     aid = int(key)
                     offset = int(entry["offset"])
                     size = int(entry["size"])
-                    if offset < 0 or size < 0 or not self._entry_is_valid(aid, offset, size):
+                    complete = bool(entry.get("complete", schema_version < 3))
+                    if (not complete or offset < 0 or size < 0
+                            or not self._entry_is_valid(aid, offset, size)):
                         continue
                     block_id = entry.get("block_id", f"recovered:{aid}")
                     alloc = AllocInfo(aid, block_id, offset, size, Tier.SSD)
@@ -69,6 +73,8 @@ class SsdTier(StorageTier):
                         "offset": offset,
                         "size": size,
                         "block_id": block_id,
+                        "complete": True,
+                        "checksum": entry.get("checksum"),
                     }
                     self._allocations[aid] = alloc
                     self._alloc_counter = max(self._alloc_counter, aid)
@@ -89,7 +95,7 @@ class SsdTier(StorageTier):
 
     def _save_index(self, index: dict[int, dict] | None = None) -> None:
         records = self._index if index is None else index
-        payload = {"schema_version": 2, "allocations": records}
+        payload = {"schema_version": 3, "allocations": records}
         temp_path = self._index_path.with_name(
             f"{self._index_path.name}.tmp.{os.getpid()}"
         )
@@ -131,6 +137,8 @@ class SsdTier(StorageTier):
                     "offset": alloc.offset,
                     "size": size_bytes,
                     "block_id": self._json_block_id(block_id),
+                    "complete": False,
+                    "checksum": None,
                 }
                 self._allocations[alloc.alloc_id] = alloc
                 self._save_index()
@@ -181,8 +189,13 @@ class SsdTier(StorageTier):
                     data_file.write(data)
                     data_file.flush()
                     os.fsync(data_file.fileno())
+                entry["checksum"] = hashlib.sha256(data).hexdigest()
+                entry["complete"] = True
+                self._save_index()
                 return True
             except OSError:
+                entry["complete"] = False
+                entry["checksum"] = None
                 self._available = False
                 return False
 
@@ -195,10 +208,17 @@ class SsdTier(StorageTier):
                 return None
             try:
                 entry = self._index[alloc_id]
+                if not entry.get("complete", False):
+                    return None
                 with open(self._data_path, "rb") as data_file:
                     data_file.seek(entry["offset"] + self._HEADER_SIZE)
                     payload = data_file.read(entry["size"])
-                return payload if len(payload) == entry["size"] else None
+                if len(payload) != entry["size"]:
+                    return None
+                checksum = entry.get("checksum")
+                if checksum and hashlib.sha256(payload).hexdigest() != checksum:
+                    return None
+                return payload
             except OSError:
                 self._available = False
                 return None
@@ -235,6 +255,8 @@ class SsdTier(StorageTier):
                             "offset": offset,
                             "size": alloc.size,
                             "block_id": self._json_block_id(alloc.block_id),
+                            "complete": True,
+                            "checksum": hashlib.sha256(payload).hexdigest(),
                         }
                         offset += self._HEADER_SIZE + alloc.size
                     output.flush()

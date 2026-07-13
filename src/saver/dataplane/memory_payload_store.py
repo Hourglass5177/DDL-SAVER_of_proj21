@@ -92,6 +92,7 @@ class CpuTensorPayloadStore:
     _pinned: set[str] = set()
     _compression_config: object | None = None  # set via __init__
     _enable_packed_payload: bool = True        # gate _save_direct_packed_layer
+    _eviction_callback: object | None = None
     _drop_callback: object | None = None
 
     def __init__(
@@ -137,23 +138,37 @@ class CpuTensorPayloadStore:
         if compressed[0] is not None:
             with self._lock:
                 payload_layers = self.__class__._payloads[storage_key]
+                old_packed = payload_layers.get("_packed")
+                old = payload_layers.get(layer_name)
+                old_bytes = (
+                    (_payload_nbytes(old_packed) if old_packed is not None else 0)
+                    + (_payload_nbytes(old) if old is not None else 0)
+                )
+                nbytes = _payload_nbytes(compressed)
+                new_block_size = (
+                    self.__class__._sizes.get(storage_key, 0)
+                    - old_bytes
+                    + nbytes
+                )
+                if not self.__class__._ensure_capacity_for(
+                    storage_key, new_block_size,
+                ):
+                    return False
                 # Remove any existing packed entry (incompatible with compressed)
                 old_packed = payload_layers.pop("_packed", None)
                 if old_packed is not None:
-                    old_bytes = _payload_nbytes(old_packed)
-                    self.__class__._used_bytes -= old_bytes
-                    self.__class__._sizes[storage_key] -= old_bytes
+                    packed_bytes = _payload_nbytes(old_packed)
+                    self.__class__._used_bytes -= packed_bytes
+                    self.__class__._sizes[storage_key] -= packed_bytes
                     _free_any(old_packed, self.__class__._allocator)
                 # Remove old per-layer entry if present
                 old = payload_layers.pop(layer_name, None)
                 if old is not None:
-                    old_bytes = _payload_nbytes(old)
-                    self.__class__._used_bytes -= old_bytes
-                    self.__class__._sizes[storage_key] -= old_bytes
+                    layer_bytes = _payload_nbytes(old)
+                    self.__class__._used_bytes -= layer_bytes
+                    self.__class__._sizes[storage_key] -= layer_bytes
                     _free_if_allocator_backed(old, self.__class__._allocator)
                 payload_layers[layer_name] = compressed
-                nbytes = payload_layers[layer_name][0].storage_bytes + \
-                         payload_layers[layer_name][1].storage_bytes
                 self.__class__._sizes[storage_key] += nbytes
                 self.__class__._used_bytes += nbytes
                 self.__class__._touch(storage_key)
@@ -189,13 +204,21 @@ class CpuTensorPayloadStore:
             # into it would be lost.  Keep partial packed buffers intact and
             # save the current layer as a per-layer entry alongside it.
             old = payload_layers.get(layer_name)
+            old_bytes = _payload_nbytes(old) if old is not None else 0
+            nbytes = _payload_nbytes(memory_obj)
+            new_block_size = (
+                self.__class__._sizes.get(storage_key, 0)
+                - old_bytes
+                + nbytes
+            )
+            if not self.__class__._ensure_capacity_for(storage_key, new_block_size):
+                _free_any(memory_obj, alloc)
+                return False
             if old is not None:
-                old_bytes = _payload_nbytes(old)
                 self.__class__._used_bytes -= old_bytes
                 self.__class__._sizes[storage_key] -= old_bytes
                 # Free allocator-backed old payload
                 _free_if_allocator_backed(old, alloc)
-            nbytes = _payload_nbytes(memory_obj)
             payload_layers[layer_name] = memory_obj
             self.__class__._sizes[storage_key] += nbytes
             self.__class__._used_bytes += nbytes
@@ -473,7 +496,10 @@ class CpuTensorPayloadStore:
                     if victim == storage_key or victim in cls._pinned:
                         continue
                     victim_size = cls._sizes.get(victim, 0)
-                    cls._drop_block(victim)
+                    if not cls._prepare_eviction(victim):
+                        continue
+                    if victim in cls._payloads:
+                        cls._drop_block(victim)
                     projected -= victim_size
                 if projected > cls._capacity_bytes:
                     return False
@@ -522,6 +548,31 @@ class CpuTensorPayloadStore:
             cls._drop_callback = callback
 
     @classmethod
+    def set_eviction_callback(cls, callback: object | None) -> None:
+        """Install a pre-drop callback used to hand a block to SSD.
+
+        The callback returns true only after another durable/readable copy has
+        been published. A false result preserves the CPU payload and makes the
+        new admission fail instead of silently losing the older block.
+        """
+        with cls._lock:
+            cls._eviction_callback = callback
+
+    @classmethod
+    def reserve_capacity(
+        cls,
+        storage_key: str,
+        new_block_size: int,
+        *,
+        allow_drop: bool = False,
+    ) -> bool:
+        """Reserve room before a multi-layer write or SSD promotion."""
+        with cls._lock:
+            return cls._ensure_capacity_for(
+                storage_key, new_block_size, allow_drop=allow_drop,
+            )
+
+    @classmethod
     def clear_global_state(cls) -> None:
         with cls._lock:
             cls._layers = []
@@ -532,7 +583,9 @@ class CpuTensorPayloadStore:
             cls._used_bytes = 0
             cls._stored_token_ids = None
             cls._allocator = None
+            cls._compression_config = None
             cls._enable_packed_payload = True
+            cls._eviction_callback = None
             cls._drop_callback = None
             cls._pinned.clear()
             cls._bump_version()
@@ -553,21 +606,59 @@ class CpuTensorPayloadStore:
     def _evict_to_capacity(cls, *, protected_key: str | None = None) -> None:
         if cls._capacity_bytes <= 0:
             return
+        attempted: set[str] = set()
         while cls._used_bytes > cls._capacity_bytes and cls._lru:
-            victim, _ = next(iter(cls._lru.items()))
-            if victim == protected_key and len(cls._lru) == 1:
+            victim = next(
+                (
+                    key for key in cls._lru
+                    if key != protected_key
+                    and key not in cls._pinned
+                    and key not in attempted
+                ),
+                None,
+            )
+            if victim is None:
                 break
-            if victim == protected_key:
-                cls._lru.move_to_end(victim)
+            attempted.add(victim)
+            if not cls._prepare_eviction(victim):
                 continue
-            # Skip pinned blocks — they are protected from LRU eviction
-            # while an in-flight request holds a catalog pin on them.
-            if victim in cls._pinned:
-                cls._lru.move_to_end(victim)
-                if len(cls._lru) <= len(cls._pinned):
-                    break  # all remaining LRU entries are pinned
+            if victim in cls._payloads:
+                cls._drop_block(victim)
+
+    @classmethod
+    def _prepare_eviction(cls, storage_key: str) -> bool:
+        callback = cls._eviction_callback
+        if not callable(callback):
+            return True
+        try:
+            return bool(callback(storage_key))
+        except Exception:
+            return False
+
+    @classmethod
+    def _ensure_capacity_for(
+        cls,
+        storage_key: str,
+        new_block_size: int,
+        *,
+        allow_drop: bool = False,
+    ) -> bool:
+        if cls._capacity_bytes <= 0:
+            return True
+        old_size = cls._sizes.get(storage_key, 0)
+        projected = cls._used_bytes - old_size + max(0, new_block_size)
+        for victim in tuple(cls._lru):
+            if projected <= cls._capacity_bytes:
+                break
+            if victim == storage_key or victim in cls._pinned:
                 continue
-            cls._drop_block(victim)
+            victim_size = cls._sizes.get(victim, 0)
+            if not cls._prepare_eviction(victim) and not allow_drop:
+                continue
+            if victim in cls._payloads:
+                cls._drop_block(victim)
+            projected -= victim_size
+        return projected <= cls._capacity_bytes
 
     @classmethod
     def _drop_block(cls, storage_key: str) -> None:
@@ -624,6 +715,8 @@ class CpuTensorPayloadStore:
             shape = (2, len(layer_order), bt, nh * hs)
             total_bytes = 2 * len(layer_order) * bt * nh * hs * cpu_tensor.element_size()
             if total_bytes > cls._MAX_PACKED_BLOCK_BYTES:
+                return False
+            if not cls._ensure_capacity_for(storage_key, total_bytes):
                 return False
 
             payload_layers = cls._payloads[storage_key]

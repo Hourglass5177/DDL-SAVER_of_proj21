@@ -214,3 +214,66 @@ def test_save_packed_block_rejects_oversize_without_losing_old_value():
 
     assert torch.equal(store.load_packed_block("k0"), original)
     assert CpuTensorPayloadStore.stats()["used_bytes"] == 8
+
+
+def test_capacity_rejection_preserves_old_blocks_when_demotion_fails():
+    CpuTensorPayloadStore.clear_global_state()
+    store = CpuTensorPayloadStore(capacity_bytes=16, allocator=_FakeAllocator())
+    store.set_known_layers(["layer.0"])
+    packed = torch.ones(2, 1, 1, 1)
+    attempted = []
+    CpuTensorPayloadStore.set_eviction_callback(
+        lambda key: attempted.append(key) or False
+    )
+
+    assert CpuTensorPayloadStore.save_packed_block("k0", packed, ["layer.0"])
+    assert CpuTensorPayloadStore.save_packed_block("k1", packed, ["layer.0"])
+    assert not CpuTensorPayloadStore.save_packed_block("k2", packed, ["layer.0"])
+
+    assert attempted == ["k0", "k1"]
+    assert store.has_complete_block("k0")
+    assert store.has_complete_block("k1")
+    assert not store.has_complete_block("k2")
+
+
+def test_capacity_evicts_only_after_pre_drop_handoff_succeeds():
+    CpuTensorPayloadStore.clear_global_state()
+    store = CpuTensorPayloadStore(capacity_bytes=8, allocator=_FakeAllocator())
+    store.set_known_layers(["layer.0"])
+    packed = torch.ones(2, 1, 1, 1)
+    events = []
+    CpuTensorPayloadStore.set_eviction_callback(
+        lambda key: events.append(("handoff", key, store.has_complete_block(key))) or True
+    )
+    CpuTensorPayloadStore.set_drop_callback(
+        lambda key: events.append(("drop", key, store.has_complete_block(key)))
+    )
+
+    assert CpuTensorPayloadStore.save_packed_block("k0", packed, ["layer.0"])
+    assert CpuTensorPayloadStore.save_packed_block("k1", packed, ["layer.0"])
+
+    assert events == [("handoff", "k0", True), ("drop", "k0", False)]
+    assert not store.has_complete_block("k0")
+    assert store.has_complete_block("k1")
+
+
+def test_compressed_admission_preserves_old_block_when_demotion_fails():
+    from src.saver.compression.quantize import CompressionConfig
+
+    CpuTensorPayloadStore.clear_global_state()
+    store = CpuTensorPayloadStore(
+        capacity_bytes=1024,
+        compression_config=CompressionConfig(method="per_tensor", bits=8),
+        enable_packed_payload=False,
+    )
+    store.set_known_layers(["layer.0"])
+    tensor = torch.ones(2, 1, 1, 4)
+    assert store.save_block_layer("k0", "layer.0", tensor)
+    used = CpuTensorPayloadStore.stats()["used_bytes"]
+    CpuTensorPayloadStore(capacity_bytes=used)
+    CpuTensorPayloadStore.set_eviction_callback(lambda _key: False)
+
+    assert not store.save_block_layer("k1", "layer.0", tensor)
+    assert store.has_complete_block("k0")
+    assert not store.has_complete_block("k1")
+    assert CpuTensorPayloadStore.stats()["used_bytes"] == used

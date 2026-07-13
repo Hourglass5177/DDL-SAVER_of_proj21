@@ -279,6 +279,27 @@ def _unregister_owned_server(pid: int) -> None:
     _save_owned_servers([e for e in _load_owned_servers() if e.get("pid") != pid])
 
 
+def _terminate_owned_server(proc: subprocess.Popen, timeout_s: float = 15.0) -> None:
+    """Stop one runner-owned process group and remove its registry entry."""
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.wait(timeout=timeout_s)
+    except (subprocess.TimeoutExpired, ProcessLookupError):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except (subprocess.TimeoutExpired, ProcessLookupError):
+            pass
+    finally:
+        _unregister_owned_server(proc.pid)
+
+
 def _cleanup_gpu() -> None:
     """Terminate only benchmark server process groups registered by this repo."""
     import psutil
@@ -358,9 +379,80 @@ def _gpu_mib() -> int:
     return 8188  # fallback for WSL2 / headless environments
 
 
+def _extract_num_gpu_blocks(lines: list[str]) -> int | None:
+    """Extract vLLM's actual GPU KV block count from startup output."""
+    import re
+    patterns = (
+        (r"num_gpu_blocks\s*[=:]\s*([\d,]+)", 1),
+        (r"GPU KV cache size:\s*([\d,]+)\s*tokens", 16),
+        (r"# GPU blocks:\s*([\d,]+)", 1),
+    )
+    for line in reversed(lines):
+        for pattern, divisor in patterns:
+            match = re.search(pattern, line, flags=re.IGNORECASE)
+            if match:
+                return int(match.group(1).replace(",", "")) // divisor
+    return None
+
+
+def _capture_environment(root: Path, *, run_id: str, model: str) -> Path:
+    """Capture host-visible and effective container resources separately."""
+    import importlib.metadata
+    import platform
+
+    def read_optional(path: str) -> str | None:
+        try:
+            return Path(path).read_text(encoding="utf-8").strip()
+        except OSError:
+            return None
+
+    def version(package: str) -> str | None:
+        try:
+            return importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            return None
+
+    nvidia_smi = shutil.which("nvidia-smi") or "/usr/lib/wsl/lib/nvidia-smi"
+    gpu_query = None
+    try:
+        query = subprocess.run(
+            [nvidia_smi, "--query-gpu=name,uuid,memory.total,driver_version",
+             "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        gpu_query = query.stdout.strip() or query.stderr.strip()
+    except OSError:
+        pass
+    disk = shutil.disk_usage(root)
+    payload = {
+        "run_id": run_id,
+        "model": model,
+        "platform": platform.platform(),
+        "kernel": platform.release(),
+        "host_visible_cpu_count": os.cpu_count(),
+        "effective_cpu_count": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
+        "meminfo": read_optional("/proc/meminfo"),
+        "cgroup_v2_cpu_max": read_optional("/sys/fs/cgroup/cpu.max"),
+        "cgroup_v2_memory_max": read_optional("/sys/fs/cgroup/memory.max"),
+        "cgroup_v1_cpu_quota": read_optional("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
+        "cgroup_v1_cpu_period": read_optional("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
+        "cgroup_v1_memory_limit": read_optional("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+        "artifact_fs": {"total": disk.total, "used": disk.used, "free": disk.free},
+        "gpu_query": gpu_query,
+        "python": platform.python_version(),
+        "torch": version("torch"),
+        "vllm": version("vllm"),
+        "lmcache": version("lmcache"),
+    }
+    path = root / "environment.json"
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
 def _fillers_for_config(gpu_util: float, context_len: int, model_id: str,
                         model_params_yaml: dict = None,
-                        model_path: str | None = None) -> int:
+                        model_path: str | None = None,
+                        gpu_blocks: int | None = None) -> int:
     """Compute filler count to fill GPU KV cache leaving 2-block margin.
 
     Depends on gpu_util, context_len, and model bytes_per_token.
@@ -370,10 +462,14 @@ def _fillers_for_config(gpu_util: float, context_len: int, model_id: str,
     gpu_cache_bytes = gpu_util * gpu_mib * 1024 * 1024
     model_bytes = mp["model_mib"] * 1024 * 1024
     kv_cache_bytes = max(0, gpu_cache_bytes - model_bytes)
-    available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
+    available_blocks = (
+        int(gpu_blocks)
+        if gpu_blocks is not None and gpu_blocks > 0
+        else int(kv_cache_bytes / mp["bytes_per_token"]) // 16
+    )
     filler_blocks = max(1, context_len // 16)
     n = max(1, (available_blocks - 2) // filler_blocks)
-    return max(1, min(n, 20))
+    return n
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -398,6 +494,7 @@ def _build_server_cmd(
     saver_params: dict = None,
     model_params: dict = None,
     runtime_root: str = "",
+    enable_mlt: bool = False,
 ) -> list[str]:
     """Build vLLM server command with SAVER or baseline connector.
 
@@ -414,7 +511,7 @@ def _build_server_cmd(
     if wsl:
         cmd = [
             sys.executable, "-m", "src.runtime._vllm_serve_wsl",
-            load_model,
+            "--model", load_model,
             "--port", str(port),
             "--max-model-len", str(max_model_len),
             "--gpu-memory-utilization", str(gpu_util),
@@ -459,9 +556,10 @@ def _build_server_cmd(
                 "ssd_data_path": str(root / "ssd" / "data.bin"),
                 "ssd_index_path": str(root / "ssd" / "index.json"),
             })
-        # Enable MLT D2H bulk save on native Linux (disabled on WSL2).
-        # Replaces per-layer .cpu() GPU syncs with a single kernel launch.
-        if not wsl and connector_mode == "saver-v2":
+        # MLT is explicit opt-in until the exact vLLM/LMCache/layout
+        # combination passes native correctness gates.
+        if enable_mlt and not wsl and connector_mode == "saver-v2":
+            extra_cfg["enable_multi_layer_transfer"] = True
             extra_cfg["enable_mlt_save"] = True
         if cc:
             extra_cfg["compression"] = cc
@@ -510,11 +608,7 @@ def _build_server_cmd(
         cmd.extend(["--enable-prefix-caching"])
         return cmd
     elif connector_mode == "native":
-        # Pure vLLM — no external KV cache baseline.
-        # Include APC so cached_tokens is tracked in API responses
-        # (needed for cache_hit_rate metric).  GPU-internal cache is the
-        # fair baseline — we measure external KV cache advantage on top.
-        cmd.extend(["--enable-prefix-caching"])
+        # Pure vLLM without APC or an external connector.
         return cmd
     else:
         raise ValueError(f"Unknown connector_mode: {connector_mode}")
@@ -533,6 +627,8 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     mp = _model_params(args.model, model_params_yaml, model_path=model_path)
     run_id = f"{time.time_ns()}-p{os.getpid()}-port{args.port}"
     runtime_root = _REPO_ROOT / "tmp" / "saver_runtime" / run_id
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    _capture_environment(runtime_root, run_id=run_id, model=str(args.model))
     cmd = _build_server_cmd(
         model=args.model,
         model_path=model_path,
@@ -551,6 +647,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         saver_params=saver_params,
         model_params=mp,
         runtime_root=str(runtime_root),
+        enable_mlt=bool(getattr(args, "enable_mlt", False)),
     )
     print(f"[bench] Model: id={args.model} load={model_path} served={served_model_name}", flush=True)
     env = os.environ.copy()
@@ -594,6 +691,15 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         manifest_root = runtime_root / "manifest"
         shutil.rmtree(manifest_root, ignore_errors=True)
         env["SAVER_V2_MANIFEST_ROOT"] = str(manifest_root)
+    (runtime_root / "command.json").write_text(json.dumps({
+        "argv": cmd,
+        "connector_mode": args.connector_mode,
+        "workload": getattr(args, "workload", None),
+        "enable_mlt": bool(getattr(args, "enable_mlt", False)),
+        "ablation": getattr(args, "ablation", None),
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    server_log_path = runtime_root / "server.log"
+    server_log_file = server_log_path.open("w", encoding="utf-8", buffering=1)
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, env=env, cwd=str(_REPO_ROOT),
@@ -606,6 +712,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     while time.perf_counter() - t0 < 180:
         line = proc.stdout.readline()
         server_log.append(line)
+        server_log_file.write(line)
         # Capture vLLM errors for diagnosis
         if "ERROR" in line or "Traceback" in line or "Exception" in line or "HTTP 500" in line:
             print(f"  [srv] {line.rstrip()[-200:]}", flush=True)
@@ -617,6 +724,9 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
                 for l in server_log[-10:]:
                     print(f"  {l.rstrip()[:200]}", flush=True)
                 remaining = proc.stdout.read() if proc.stdout else ""
+                if remaining:
+                    server_log_file.write(remaining)
+                server_log_file.close()
                 # Check GPU state for diagnostics
                 gpu_free = "?"
                 try:
@@ -626,6 +736,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
                     gpu_free = f"{r.stdout.strip()}MiB"
                 except Exception:
                     pass
+                _terminate_owned_server(proc)
                 raise RuntimeError(
                     f"Server exited rc={rc} after {time.perf_counter()-t0:.0f}s. "
                     f"GPU free: {gpu_free}. "
@@ -638,6 +749,8 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
             break
 
     if not startup_detected:
+        server_log_file.close()
+        _terminate_owned_server(proc)
         raise RuntimeError("Server startup timed out — no 'Application startup complete' in 180s")
 
     # Drain server stdout in background to prevent pipe-buffer deadlock.
@@ -648,10 +761,12 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     import threading
     def _drain_stdout():
         try:
-            for _ in proc.stdout:
-                pass
+            for line in proc.stdout:
+                server_log_file.write(line)
         except Exception:
             pass
+        finally:
+            server_log_file.close()
     t = threading.Thread(target=_drain_stdout, daemon=True, name="srv-stdout-drain")
     t.start()
 
@@ -669,11 +784,25 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
             pass
         time.sleep(1)
     if not http_ready:
+        _terminate_owned_server(proc)
+        t.join(timeout=2)
         raise RuntimeError(f"Server HTTP not ready within 120s after startup log")
     startup_s = time.perf_counter() - t0
     print(f"[bench] Server HTTP ready ({startup_s:.0f}s)", flush=True)
     args._server_startup_s = startup_s
     args._server_pid = proc.pid
+    args._server_log_path = str(server_log_path)
+    args._runtime_root = str(runtime_root)
+    args._num_gpu_blocks = _extract_num_gpu_blocks(server_log)
+    capability_path = runtime_root / "runtime_capability.json"
+    capability_path.write_text(json.dumps({
+        "run_id": run_id,
+        "server_pid": proc.pid,
+        "num_gpu_blocks": args._num_gpu_blocks,
+        "server_log": str(server_log_path),
+        "gpu_memory_utilization": args.gpu_memory_utilization,
+        "model": args.model,
+    }, indent=2), encoding="utf-8")
     return proc
 
 
@@ -1143,6 +1272,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             context_len=args.context_len,
             cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 0.032),
             seed=args.seed,
+            gpu_blocks=getattr(args, "_num_gpu_blocks", None),
         )
     elif wl_type == 'prefix_bomb':
         workload = _build_prefix_bomb_workload(
@@ -1163,6 +1293,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 0.032),
             num_rounds=5,
             seed=args.seed,
+            gpu_blocks=getattr(args, "_num_gpu_blocks", None),
         )
     elif wl_type == 'prefix_fork':
         workload = _build_prefix_fork_workload(
@@ -1190,9 +1321,10 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
 
     else:  # prefix_reuse (default)
         from src.integration.vllm.saver_workload import build_prefix_reuse_workload
-        fillers = _fillers_for_config(
+        fillers = 2 if getattr(args, "smoke", False) else _fillers_for_config(
             args.gpu_memory_utilization, args.context_len, args.model, yaml_mp,
             model_path=model_path,
+            gpu_blocks=getattr(args, "_num_gpu_blocks", None),
         )
         workload = build_prefix_reuse_workload(
             filler_tokens=args.context_len,
@@ -1355,6 +1487,22 @@ def _write_single_result(args: argparse.Namespace, result: dict[str, Any]) -> Pa
     )
     os.replace(temporary_path, result_path)
     return result_path
+
+
+def _write_sha256_manifest(root: Path) -> Path:
+    """Write a deterministic checksum manifest for non-empty run artifacts."""
+    import hashlib
+    entries: list[str] = []
+    manifest_path = root / "MANIFEST.sha256"
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or path == manifest_path or path.stat().st_size == 0:
+            continue
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        entries.append(f"{digest}  {path.relative_to(root).as_posix()}")
+    temporary = manifest_path.with_suffix(".sha256.tmp")
+    temporary.write_text("\n".join(entries) + ("\n" if entries else ""), encoding="utf-8")
+    os.replace(temporary, manifest_path)
+    return manifest_path
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2039,6 +2187,8 @@ def _parse_args():
     p.add_argument("--port", type=int, default=18910)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--enable-prefix-caching", action="store_true")
+    p.add_argument("--enable-mlt", action="store_true",
+                   help="Opt in to native MLT H2D+D2H after correctness qualification")
     p.add_argument("--wsl", action="store_true")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--matrix", action="store_true")
@@ -2131,19 +2281,24 @@ def main():
 
     # Single config run
     proc = _start_server(args)
+    result_path: Path | None = None
     try:
         result = asyncio.run(_run_single_config(args))
         result_path = _write_single_result(args, result)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         print(f"[bench] Result: {result_path}", flush=True)
     finally:
-        try: os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError: pass
-        try: proc.wait(timeout=15)
-        except (subprocess.TimeoutExpired, ProcessLookupError):
-            try: os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError: pass
-        _unregister_owned_server(proc.pid)
+        _terminate_owned_server(proc)
+    if result_path is not None:
+        output_dir = result_path.parent
+        for source_name in (
+            "server.log", "runtime_capability.json", "environment.json", "command.json",
+        ):
+            source = Path(getattr(args, "_runtime_root", "")) / source_name
+            if source.is_file() and source.stat().st_size > 0:
+                shutil.copy2(source, output_dir / source_name)
+        manifest_path = _write_sha256_manifest(output_dir)
+        print(f"[bench] Manifest: {manifest_path}", flush=True)
 
 
 if __name__ == "__main__":

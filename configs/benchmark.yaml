@@ -44,8 +44,8 @@ saver_params:
   ghost_max_registry: 512
   ghost_blame_top_k: 3
   cpu_pressure_blocks: 10
-  force_eviction_interval: 2     # frequent forced eviction for Ghost+FTRL feedback
-  force_eviction_ratio: 0.20     # 20% per cycle — reduced to protect shared prefix at high ctx
+  force_eviction_interval: 0     # production/functional default: no synthetic eviction
+  force_eviction_ratio: 0.20     # used only when an explicit strategy experiment enables it
   protection_steps: 5       # base=5 → t0=25, prefix=15, body=10, decode=5
                              # t0 (<64 tokens) survives full test; prefix gets ghost chance
 

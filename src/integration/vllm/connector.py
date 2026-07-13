@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
+import hashlib
+import json
 import os
 import threading
 import time
@@ -140,7 +142,7 @@ class SAVERConnector(KVConnectorBase_V1):
         _gpu_util = float(getattr(vllm_config, 'gpu_memory_utilization', 0.45))
         coordinator_kwargs = {
             "cpu_pressure_blocks": int(extra.get("cpu_pressure_blocks", 10)),
-            "force_eviction_interval": int(extra.get("force_eviction_interval", 2)),
+            "force_eviction_interval": int(extra.get("force_eviction_interval", 0)),
             "force_eviction_ratio": float(extra.get("force_eviction_ratio", 0.50)),
             "protection_steps": int(extra.get("protection_steps", 1)),
             "gpu_memory_utilization": _gpu_util,
@@ -569,6 +571,10 @@ class SAVERConnector(KVConnectorBase_V1):
         if record is not None and record.pin_count > 0:
             return 0
 
+        load_many = getattr(self._payload_store, "load_block_layers", None)
+        if callable(load_many) and hasattr(type(self._payload_store), "stats"):
+            return self._demote_tensor_payload_block_to_ssd(storage_key, load_many)
+
         layer_keys = [
             f"{storage_key}|{layer_name}"
             for layer_name in self._storage_layer_names()
@@ -604,6 +610,47 @@ class SAVERConnector(KVConnectorBase_V1):
             self._storage.migrate_block(layer_key, Tier.CPU)
         return 0
 
+    def _demote_tensor_payload_block_to_ssd(
+        self,
+        storage_key: str,
+        load_many: Any,
+    ) -> int:
+        """Publish the sole V2 CPU representation directly to SSD."""
+        layer_names = self._storage_layer_names()
+        tensors = load_many(storage_key, layer_names, keep_cpu=True)
+        if not layer_names or set(tensors) != set(layer_names):
+            return 0
+
+        payloads: dict[str, bytes] = {}
+        for layer_name in layer_names:
+            payload = self._serialize_kv_block(layer_name, tensors[layer_name])
+            if not payload:
+                return 0
+            payloads[layer_name] = payload
+
+        registered: list[str] = []
+        for layer_name in layer_names:
+            layer_key = f"{storage_key}|{layer_name}"
+            if self._storage.get_ledger(layer_key) is not None:
+                self._storage.unregister_block(layer_key)
+            payload = payloads[layer_name]
+            if not self._storage.register_block(
+                layer_key, len(payload), preferred_tier=Tier.SSD,
+            ) or not self._storage.write_payload(layer_key, payload):
+                for registered_key in registered:
+                    self._storage.unregister_block(registered_key)
+                self._storage.unregister_block(layer_key)
+                return 0
+            registered.append(layer_key)
+
+        moved_bytes = sum(len(payload) for payload in payloads.values())
+        self._runtime.catalog.ensure(storage_key, byte_size=moved_bytes)
+        self._runtime.catalog.mark_ready(storage_key, Tier.SSD)
+        drop_block = getattr(type(self._payload_store), "_drop_block", None)
+        if callable(drop_block):
+            drop_block(storage_key)
+        return moved_bytes
+
     def _promote_ssd_block_to_cpu(
         self,
         storage_key: str,
@@ -613,6 +660,12 @@ class SAVERConnector(KVConnectorBase_V1):
         layer_names = self._storage_layer_names()
         if not layer_names or any(name not in tensors for name in layer_names):
             return 0
+
+
+        if hasattr(type(self._payload_store), "stats"):
+            return self._promote_tensor_payload_block_to_cpu(
+                storage_key, tensors, layer_names,
+            )
 
         moved_bytes = 0
         migrated: list[str] = []
@@ -631,7 +684,55 @@ class SAVERConnector(KVConnectorBase_V1):
 
         for layer_name, tensor in tensors.items():
             if not self._payload_store.save_block_layer(storage_key, layer_name, tensor):
+                drop_block = getattr(type(self._payload_store), "_drop_block", None)
+                if callable(drop_block):
+                    drop_block(storage_key)
+                for moved_key in reversed(migrated):
+                    self._storage.migrate_block(moved_key, Tier.SSD)
+                self._runtime.catalog.mark_ready(storage_key, Tier.SSD)
                 return 0
+        self._runtime.catalog.mark_ready(storage_key, Tier.CPU)
+        try:
+            from src.saver.telemetry.metrics_collector import SAVERMetrics
+            SAVERMetrics.record_promote("CPU", moved_bytes)
+        except Exception:
+            pass
+        return moved_bytes
+
+    def _promote_tensor_payload_block_to_cpu(
+        self,
+        storage_key: str,
+        tensors: dict[str, torch.Tensor],
+        layer_names: list[str],
+    ) -> int:
+        """Restore V2 to its sole CPU owner, retaining SSD on failure."""
+        ledgers = [
+            self._storage.get_ledger(f"{storage_key}|{name}")
+            for name in layer_names
+        ]
+        if any(ledger is None or ledger.current_tier != Tier.SSD for ledger in ledgers):
+            return 0
+        moved_bytes = sum(ledger.size_bytes for ledger in ledgers if ledger is not None)
+        reserve_capacity = getattr(type(self._payload_store), "reserve_capacity", None)
+        tensor_bytes = sum(
+            int(tensor.numel() * tensor.element_size())
+            for tensor in tensors.values()
+        )
+        if callable(reserve_capacity) and not reserve_capacity(
+            storage_key, tensor_bytes, allow_drop=True,
+        ):
+            return 0
+        for layer_name in layer_names:
+            if not self._payload_store.save_block_layer(
+                storage_key, layer_name, tensors[layer_name]
+            ):
+                drop_block = getattr(type(self._payload_store), "_drop_block", None)
+                if callable(drop_block):
+                    drop_block(storage_key)
+                self._runtime.catalog.mark_ready(storage_key, Tier.SSD)
+                return 0
+        for layer_name in layer_names:
+            self._storage.unregister_block(f"{storage_key}|{layer_name}")
         self._runtime.catalog.mark_ready(storage_key, Tier.CPU)
         try:
             from src.saver.telemetry.metrics_collector import SAVERMetrics
@@ -1097,11 +1198,22 @@ class SAVERConnector(KVConnectorBase_V1):
 
     def _serialize_kv_block(self, layer_name: str, block_tensor: torch.Tensor) -> bytes:
         try:
-            header = f"{layer_name}|{block_tensor.dtype}|{tuple(block_tensor.shape)}\n".encode()
             try:
                 body = block_tensor.numpy().tobytes()
             except TypeError:
                 body = block_tensor.view(torch.uint8).numpy().tobytes()
+            header = json.dumps(
+                {
+                    "schema_version": 2,
+                    "layer": layer_name,
+                    "dtype": str(block_tensor.dtype),
+                    "shape": list(block_tensor.shape),
+                    "body_bytes": len(body),
+                    "sha256": hashlib.sha256(body).hexdigest(),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8") + b"\n"
             return header + body
         except (ValueError, RuntimeError, TypeError) as exc:
             logger.debug("SAVER: serialize failed for %s: %s", layer_name, exc)
@@ -1223,9 +1335,6 @@ class SAVERConnector(KVConnectorBase_V1):
                                 byte_size=0,
                                 tier=Tier.CPU,
                             )
-                        self._persist_packed_layers_to_tiers(
-                            sk, cpu_buffer, layer_names, nh, hs,
-                        )
                         try:
                             from src.saver.telemetry.metrics_collector import SAVERMetrics
                             for layer_index, layer_name in enumerate(layer_names):
@@ -1245,48 +1354,41 @@ class SAVERConnector(KVConnectorBase_V1):
             self._dirty_pack_keys.discard(sk)
             self._deferred_saves.pop(sk, None)
 
-    def _persist_packed_layers_to_tiers(
-        self,
-        storage_key: str,
-        packed_buffer: torch.Tensor,
-        layer_names: list[str],
-        num_heads: int,
-        head_dim: int,
-    ) -> None:
-        """Mirror MLT D2H payloads into the tier manager for SSD migration."""
-        for layer_index, layer_name in enumerate(layer_names):
-            try:
-                tensor = packed_buffer[:, layer_index, :, :].reshape(
-                    2, packed_buffer.shape[2], num_heads, head_dim,
-                ).contiguous()
-                payload = self._serialize_kv_block(layer_name, tensor)
-                if not payload:
-                    continue
-                layer_key = f"{storage_key}|{layer_name}"
-                if self._storage.register_block(
-                    layer_key, len(payload), preferred_tier=Tier.CPU,
-                ):
-                    self._storage.write_payload(layer_key, payload)
-            except Exception:
-                logger.debug("SAVER: tier mirror failed for %s|%s", storage_key,
-                             layer_name, exc_info=True)
-
     def _fallback_deferred_to_per_layer(self) -> None:
-        """Fall back all deferred saves to per-layer AsyncSaver path."""
-        for sk, info in list(self._deferred_saves.items()):
-            self._dirty_pack_keys.discard(sk)
-            self._deferred_saves.pop(sk, None)
-        # The per-layer path was never invoked (we skipped extract+submit
-        # in save_kv_layer).  The data stays in GPU and will be saved on
-        # the next forward pass via the legacy path, or lost if the GPU
-        # block is evicted.  For correctness in test environments (where
-        # MLT may not be available), the caller should disable MLT save
-        # via enable_multi_layer_transfer=False in extra config.
+        """Immediately fall back all deferred saves to per-layer copies."""
+        for sk in list(self._deferred_saves):
+            self._fallback_deferred_block_to_per_layer(sk)
 
     def _fallback_deferred_block_to_per_layer(self, sk: str) -> None:
-        """Fall back one deferred block to per-layer save on next pass."""
-        self._dirty_pack_keys.discard(sk)
-        self._deferred_saves.pop(sk, None)
+        """Fall back one deferred block without leaving a data-loss window."""
+        info = self._deferred_saves.pop(sk, None)
+        if info is None:
+            return
+        block_ids = sorted(info.get("block_ids", ()))
+        if len(block_ids) != 1:
+            # One content key must describe exactly one logical block. Serving
+            # an arbitrary physical duplicate would be a false positive hit.
+            self._dirty_pack_keys.discard(sk)
+            return
+        block_id = block_ids[0]
+        token_start = int(info.get("token_start", 0))
+        submitted = 0
+        for layer_name, kv_layer in self._kv_caches.items():
+            block_tensor = self._extract_block_tensor(kv_layer, block_id)
+            if block_tensor is None:
+                break
+            self._async_saver.submit(
+                block_tensor,
+                sk,
+                layer_name,
+                self._payload_store,
+                self._storage,
+                token_start,
+                self._record_async_persist_success,
+            )
+            submitted += 1
+        if submitted != len(self._kv_caches):
+            self._dirty_pack_keys.discard(sk)
 
     def _fallback_unpack_and_submit(
         self, sk: str, cpu_buffer, layer_names: list[str], block_ids: list[int],

@@ -129,6 +129,31 @@ def test_ssd_allocations_and_manager_ledger_survive_restart(tmp_path):
     assert restored.read_payload("ssd-block") == payload
 
 
+def test_incomplete_ssd_allocation_is_not_restored(tmp_path):
+    data_path = tmp_path / "incomplete.bin"
+    index_path = tmp_path / "incomplete.idx"
+    first = SsdTier(512, str(data_path), str(index_path))
+
+    assert first.allocate(32, "partial") is not None
+
+    restored = SsdTier(512, str(data_path), str(index_path))
+    assert restored.list_allocations() == ()
+
+
+def test_ssd_checksum_mismatch_fails_closed(tmp_path):
+    data_path = tmp_path / "corrupt.bin"
+    tier = SsdTier(512, str(data_path), str(tmp_path / "corrupt.idx"))
+    alloc = tier.allocate(32, "corrupt")
+    assert alloc is not None
+    assert tier.write_data(alloc.alloc_id, b"a" * 32)
+
+    with data_path.open("r+b") as data_file:
+        data_file.seek(alloc.offset + tier._HEADER_SIZE)
+        data_file.write(b"b")
+
+    assert tier.read_data(alloc.alloc_id) is None
+
+
 def test_ssd_compaction_reclaims_space_for_new_allocation(tmp_path):
     data_path = tmp_path / "compact.bin"
     tier = SsdTier(96, str(data_path), str(tmp_path / "compact.idx"))

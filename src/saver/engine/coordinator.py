@@ -39,7 +39,7 @@ class SAVERCoordinator:
                  eviction: Optional[SAVEREvictionEngine] = None,
                  *,
                  cpu_pressure_blocks: int = 10,
-                 force_eviction_interval: int = 2,
+                 force_eviction_interval: int = 0,
                  force_eviction_ratio: float = 0.50,
                  protection_steps: int = 1,
                  gpu_memory_utilization: float = 0.50,
@@ -115,7 +115,8 @@ class SAVERCoordinator:
                 evicted_total += self._evict_tier(Tier.CPU, forced=False)
 
         # ── Forced periodic eviction (Ghost+FTRL feedback) ──
-        if self._current_step % self._force_eviction_interval == 0:
+        if (self._force_eviction_interval > 0
+                and self._current_step % self._force_eviction_interval == 0):
             evicted_total += self._evict_tier(Tier.CPU, forced=True)
 
         return evicted_total
@@ -214,7 +215,7 @@ class SAVERCoordinator:
                         SAVERMetrics.record_demote("CPU", moved_bytes)
                     except Exception:
                         pass
-                elif catalog.force_evict(block_key):
+                elif self._demote_callback is None and catalog.force_evict(block_key):
                     evicted += 1
                     successful.append((base_key, _meta))
                     if payload_store is not None:
