@@ -1,0 +1,152 @@
+import time
+from types import SimpleNamespace
+
+import numpy as np
+
+from src.integration.vllm.offloading.ssd_tier import SAVERSSDSecondaryTier
+from vllm.v1.kv_offload.base import ReqContext
+from vllm.v1.kv_offload.tiering.base import JobMetadata
+
+
+def _key(byte: int, group: int = 0) -> bytes:
+    return bytes([byte]) * 16 + int(group).to_bytes(4, "big")
+
+
+def _tier(tmp_path, array, *, namespace=None, capacity=64 * 1024):
+    spec = SimpleNamespace(extra_config={})
+    return SAVERSSDSecondaryTier(
+        spec,
+        memoryview(array),
+        root_dir=str(tmp_path),
+        capacity_bytes=capacity,
+        namespace=namespace or {"model": "unit", "layout": "canonical"},
+    )
+
+
+def _wait(tier, job_id, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for result in tier.get_finished_jobs():
+            if result.job_id == job_id:
+                return result
+        time.sleep(0.01)
+    raise AssertionError(f"job {job_id} did not finish")
+
+
+def _job(job_id, key, block_id, promotion):
+    return JobMetadata(
+        job_id=job_id,
+        keys=[key],
+        block_ids=np.array([block_id], dtype=np.int64),
+        is_promotion=promotion,
+        req_context=ReqContext(f"r{job_id}"),
+    )
+
+
+def test_ssd_whole_block_roundtrip_and_restart(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    expected = rows[1].copy()
+    key = _key(7)
+    tier = _tier(tmp_path, rows)
+
+    tier.submit_store(_job(1, key, 1, False))
+    assert _wait(tier, 1).success
+    assert tier.lookup(key, ReqContext("lookup")) is True
+    namespace_id = tier.namespace_id
+    tier.shutdown()
+
+    rows[2].fill(0)
+    restarted = _tier(tmp_path, rows)
+    assert restarted.namespace_id == namespace_id
+    assert restarted.lookup(key, ReqContext("lookup2")) is True
+    restarted.submit_load(_job(2, key, 2, True))
+    assert _wait(restarted, 2).success
+    np.testing.assert_array_equal(rows[2], expected)
+    restarted.shutdown()
+
+
+def test_ssd_namespace_mismatch_is_a_miss(tmp_path):
+    rows = np.arange(4 * 64, dtype=np.uint8).reshape(4, 64)
+    key = _key(8)
+    first = _tier(tmp_path, rows, namespace={"model": "a"})
+    first.submit_store(_job(1, key, 0, False))
+    assert _wait(first, 1).success
+    first.shutdown()
+
+    second = _tier(tmp_path, rows, namespace={"model": "b"})
+    assert second.lookup(key, ReqContext("lookup")) is False
+    second.shutdown()
+
+
+def test_ssd_corruption_fails_closed_without_modifying_destination(tmp_path):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    key = _key(9)
+    tier = _tier(tmp_path, rows)
+    tier.submit_store(_job(1, key, 0, False))
+    assert _wait(tier, 1).success
+    block_file = next((tmp_path / tier.namespace_id / "blocks").rglob("*.saver"))
+    raw = bytearray(block_file.read_bytes())
+    raw[-1] ^= 0xFF
+    block_file.write_bytes(raw)
+
+    rows[3].fill(17)
+    before = rows[3].copy()
+    tier.submit_load(_job(2, key, 3, True))
+    assert not _wait(tier, 2).success
+    np.testing.assert_array_equal(rows[3], before)
+    tier.shutdown()
+
+
+def test_ssd_capacity_evicts_oldest_complete_file(tmp_path):
+    rows = np.arange(5 * 128, dtype=np.uint8).reshape(5, 128)
+    probe = _tier(tmp_path, rows)
+    encoded_size = len(probe._encode_file(_key(1), bytes(rows[0]))[0])
+    probe.shutdown()
+    tier = _tier(tmp_path, rows, capacity=encoded_size * 2 + 16)
+    keys = [_key(1), _key(2), _key(3)]
+    for index, key in enumerate(keys):
+        tier.submit_store(_job(index + 1, key, index, False))
+        assert _wait(tier, index + 1).success
+
+    assert tier.stats()["blocks"] == 2
+    assert tier.lookup(keys[0], ReqContext("old")) is False
+    assert tier.lookup(keys[1], ReqContext("middle")) is True
+    assert tier.lookup(keys[2], ReqContext("new")) is True
+    tier.shutdown()
+
+
+def test_restart_removes_partial_temp_and_quarantines_bad_orphan(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    tier = _tier(tmp_path, rows)
+    root = tmp_path / tier.namespace_id
+    blocks = root / "blocks"
+    partial = blocks / "aa" / "bb" / "partial.saver.tmp.1"
+    partial.parent.mkdir(parents=True, exist_ok=True)
+    partial.write_bytes(b"partial")
+    orphan = blocks / "cc" / "dd" / "bad.saver"
+    orphan.parent.mkdir(parents=True, exist_ok=True)
+    orphan.write_bytes(b"not-a-valid-block")
+    tier.shutdown()
+
+    restarted = _tier(tmp_path, rows)
+    assert not partial.exists()
+    assert not orphan.exists()
+    assert list((root / "quarantine").glob("bad.saver.*.bad"))
+    restarted.shutdown()
+
+
+def test_restart_does_not_trust_index_row_with_wrong_file_size(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(17)
+    tier = _tier(tmp_path, rows)
+    tier.submit_store(_job(1, key, 0, False))
+    assert _wait(tier, 1).success
+    block_file = next((tmp_path / tier.namespace_id / "blocks").rglob("*.saver"))
+    block_file.write_bytes(block_file.read_bytes()[:-1])
+    tier.shutdown()
+
+    restarted = _tier(tmp_path, rows)
+    assert restarted.lookup(key, ReqContext("after-corruption")) is False
+    assert not block_file.exists()
+    assert list((tmp_path / tier.namespace_id / "quarantine").glob("*.bad"))
+    restarted.shutdown()

@@ -1,0 +1,578 @@
+"""Capability-gated LMCache multi-layer transfer handlers for vLLM offload."""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections import deque
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
+
+import torch
+from vllm.v1.kv_offload.base import CanonicalKVCaches, GPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.worker.worker import (
+    OffloadingHandler,
+    TransferResult,
+    TransferSpec,
+)
+
+logger = logging.getLogger(__name__)
+
+from .metrics import OffloadMetrics
+
+
+@dataclass
+class _Pending:
+    job_id: int
+    event: torch.cuda.Event
+    staging: torch.Tensor
+    cpu_blocks: list[int]
+    start_ns: int
+    buffers: tuple[torch.Tensor, ...]
+    completed: bool = False
+    success: bool = False
+
+
+class _MLTContext:
+    def __init__(self, native: Any, kv_caches: CanonicalKVCaches, spec: Any) -> None:
+        if len(kv_caches.group_data_refs) != 1:
+            raise ValueError("MLT requires exactly one KV cache group")
+        if spec.block_size_factor != 1:
+            raise ValueError("MLT requires block_size_factor=1")
+        if int(spec.vllm_config.parallel_config.world_size) != 1:
+            raise ValueError("MLT is currently qualified only for world_size=1")
+
+        refs = list(kv_caches.group_data_refs[0])
+        tensor_ids = [ref.tensor_idx for ref in refs]
+        if len(set(tensor_ids)) != len(tensor_ids):
+            raise ValueError("MLT requires one canonical tensor per layer")
+        self.gpu_layers = [kv_caches.tensors[idx].tensor for idx in tensor_ids]
+        self.cpu_layers = [native.gpu_to_cpu_handler.dst_tensors[idx] for idx in tensor_ids]
+        self.page_sizes = [int(ref.page_size_bytes) for ref in refs]
+        if not self.gpu_layers:
+            raise ValueError("MLT received no KV layers")
+
+        dtype = self.gpu_layers[0].dtype
+        if dtype not in {torch.float16, torch.bfloat16, torch.float32}:
+            raise ValueError(f"MLT does not support KV dtype {dtype}")
+        if any(layer.dtype != dtype for layer in self.gpu_layers):
+            raise ValueError("MLT requires homogeneous KV dtypes")
+        if any(layer.ndim != 5 or layer.shape[1] != 2 for layer in self.gpu_layers):
+            raise ValueError("MLT requires block-major five-dimensional KV layers")
+        if any(layer.device.type != "cuda" for layer in self.gpu_layers):
+            raise ValueError("MLT requires CUDA KV tensors")
+
+        from vllm.v1.attention.backends.utils import get_kv_cache_layout
+
+        self.layout = str(get_kv_cache_layout())
+        if self.layout not in {"NHD", "HND"}:
+            raise ValueError(f"MLT received unsupported KV layout {self.layout!r}")
+        self.dtype = dtype
+        self.block_size, self.flat_dim = self._geometry(self.gpu_layers[0])
+        for layer, page_size in zip(self.gpu_layers, self.page_sizes):
+            block_size, flat_dim = self._geometry(layer)
+            if (block_size, flat_dim) != (self.block_size, self.flat_dim):
+                raise ValueError("MLT requires homogeneous per-layer geometry")
+            expected = layer[0].numel() * layer.element_size()
+            if expected != page_size:
+                raise ValueError("MLT canonical page size does not match raw layer")
+
+        self.device = self.gpu_layers[0].device
+        self.stream = torch.cuda.Stream(device=self.device)
+
+    def _geometry(self, layer: torch.Tensor) -> tuple[int, int]:
+        if self.layout == "NHD":
+            _, _, block_size, heads, head_size = layer.shape
+        else:
+            _, _, heads, block_size, head_size = layer.shape
+        return int(block_size), int(heads * head_size)
+
+    def allocate_staging(self, num_blocks: int) -> torch.Tensor:
+        return torch.empty(
+            (2, len(self.gpu_layers), num_blocks * self.block_size, self.flat_dim),
+            dtype=self.dtype,
+            device="cpu",
+            pin_memory=True,
+        )
+
+    def gather_cpu(self, staging: torch.Tensor, cpu_blocks: list[int]) -> None:
+        for block_offset, cpu_id in enumerate(cpu_blocks):
+            start = block_offset * self.block_size
+            end = start + self.block_size
+            for layer_idx, (cpu, gpu) in enumerate(zip(self.cpu_layers, self.gpu_layers)):
+                raw = cpu[cpu_id, : self.page_sizes[layer_idx]].view(self.dtype)
+                raw = raw.view(tuple(gpu.shape[1:]))
+                if self.layout == "HND":
+                    raw = raw.permute(0, 2, 1, 3)
+                staging[:, layer_idx, start:end].copy_(
+                    raw.reshape(2, self.block_size, self.flat_dim)
+                )
+
+    def scatter_cpu(self, staging: torch.Tensor, cpu_blocks: list[int]) -> None:
+        for block_offset, cpu_id in enumerate(cpu_blocks):
+            start = block_offset * self.block_size
+            end = start + self.block_size
+            for layer_idx, (cpu, gpu) in enumerate(zip(self.cpu_layers, self.gpu_layers)):
+                raw = staging[:, layer_idx, start:end]
+                if self.layout == "NHD":
+                    target = raw.reshape(tuple(gpu.shape[1:]))
+                else:
+                    _, _, heads, _, head_size = gpu.shape
+                    target = raw.view(2, self.block_size, heads, head_size).permute(
+                        0, 2, 1, 3
+                    )
+                cpu[cpu_id, : self.page_sizes[layer_idx]].view(self.dtype).copy_(
+                    target.contiguous().view(-1)
+                )
+
+    def launch(
+        self,
+        staging: torch.Tensor,
+        gpu_blocks: list[int],
+        *,
+        gpu_to_cpu: bool,
+        gpu_layers: list[torch.Tensor] | None = None,
+    ) -> tuple[torch.cuda.Event, tuple[torch.Tensor, ...]]:
+        import lmcache.c_ops as lmc_ops
+        from lmcache.utils import EngineType
+        from lmcache.v1.gpu_connector.utils import (
+            get_block_size,
+            get_head_size,
+            get_num_blocks,
+            normalize_kv_and_discover_format,
+        )
+
+        layers = gpu_layers or self.gpu_layers
+        kv_format, normalized = normalize_kv_and_discover_format(
+            layers,
+            EngineType.VLLM,
+            layout_hints={"kv_layout": self.layout},
+        )
+        normalized = list(normalized)
+        real_block_size = int(get_block_size(normalized, kv_format))
+        if real_block_size != self.block_size:
+            raise ValueError(
+                f"MLT block size mismatch: expected {self.block_size}, got {real_block_size}"
+            )
+        num_tokens = len(gpu_blocks) * self.block_size
+        if staging.shape[2] != num_tokens:
+            raise ValueError("MLT staging token count mismatch")
+        num_gpu_blocks = int(get_num_blocks(normalized, kv_format))
+        if any(block < 0 or block >= num_gpu_blocks for block in gpu_blocks):
+            raise ValueError("MLT GPU block id is out of range")
+        if not staging.is_contiguous() or not staging.is_pinned():
+            raise ValueError("MLT staging buffer must be contiguous pinned memory")
+
+        kv_ptrs = torch.tensor(
+            [tensor.data_ptr() for tensor in normalized],
+            dtype=torch.int64,
+            device=self.device,
+        )
+        block_tensor = torch.tensor(gpu_blocks, dtype=torch.int64)
+        offsets = torch.arange(self.block_size, dtype=torch.int64)
+        slot_cpu = (block_tensor[:, None] * self.block_size + offsets).reshape(-1)
+        slot_mapping = slot_cpu.to(self.device, non_blocking=True)
+
+        current = torch.cuda.current_stream(self.device)
+        if gpu_to_cpu:
+            self.stream.wait_stream(current)
+        with torch.cuda.stream(self.stream):
+            lmc_ops.multi_layer_kv_transfer(
+                staging,
+                kv_ptrs,
+                slot_mapping,
+                self.device,
+                num_gpu_blocks * self.block_size,
+                (
+                    lmc_ops.TransferDirection.D2H
+                    if gpu_to_cpu
+                    else lmc_ops.TransferDirection.H2D
+                ),
+                kv_format,
+                block_size=self.block_size,
+                head_size=int(get_head_size(normalized, kv_format)),
+            )
+            done = torch.cuda.Event()
+            done.record(self.stream)
+        if not gpu_to_cpu:
+            current.wait_event(done)
+        return done, (staging, kv_ptrs, slot_mapping, block_tensor, offsets)
+
+    def self_test(self) -> None:
+        scratch: list[torch.Tensor] = []
+        for layer_idx, layer in enumerate(self.gpu_layers):
+            shape = (3, *layer.shape[1:])
+            tensor = torch.empty(shape, dtype=layer.dtype, device=layer.device)
+            values = torch.arange(tensor[0].numel(), device=layer.device)
+            values = ((values + layer_idx * 17) % 251).to(layer.dtype)
+            tensor[0].copy_(values.view_as(tensor[0]))
+            tensor[1].zero_()
+            tensor[2].fill_(7 + layer_idx % 5)
+            scratch.append(tensor)
+        guards = [tensor[2].clone() for tensor in scratch]
+        staging = self.allocate_staging(1)
+        event, _ = self.launch(staging, [0], gpu_to_cpu=True, gpu_layers=scratch)
+        event.synchronize()
+        event, _ = self.launch(staging, [1], gpu_to_cpu=False, gpu_layers=scratch)
+        event.synchronize()
+        for source, guard in zip(scratch, guards):
+            if not torch.equal(source[0], source[1]):
+                raise RuntimeError("MLT startup self-test roundtrip mismatch")
+            if not torch.equal(source[2], guard):
+                raise RuntimeError("MLT startup self-test modified a guard block")
+
+
+class _MLTHandler(OffloadingHandler):
+    def __init__(self, context: _MLTContext, *, gpu_to_cpu: bool, metrics: OffloadMetrics) -> None:
+        self.context = context
+        self.gpu_to_cpu = gpu_to_cpu
+        self._pending: deque[_Pending] = deque()
+        self._max_pending = 32
+        self._metrics = metrics
+
+    def transfer_async(self, job_id: int, spec: TransferSpec) -> bool:
+        if len(self._pending) >= self._max_pending:
+            return False
+        src, dst = spec
+        gpu_spec = src if self.gpu_to_cpu else dst
+        cpu_spec = dst if self.gpu_to_cpu else src
+        if not isinstance(gpu_spec, GPULoadStoreSpec) or not isinstance(
+            cpu_spec, CPULoadStoreSpec
+        ):
+            return False
+        if len(gpu_spec.group_sizes) != 1 or gpu_spec.group_sizes[0] != len(
+            gpu_spec.block_ids
+        ):
+            return False
+        gpu_blocks = [int(value) for value in gpu_spec.block_ids]
+        cpu_blocks = [int(value) for value in cpu_spec.block_ids]
+        if len(gpu_blocks) != len(cpu_blocks) or not gpu_blocks:
+            return False
+        staging = self.context.allocate_staging(len(gpu_blocks))
+        try:
+            if not self.gpu_to_cpu:
+                self.context.gather_cpu(staging, cpu_blocks)
+            event, buffers = self.context.launch(
+                staging, gpu_blocks, gpu_to_cpu=self.gpu_to_cpu
+            )
+        except Exception:
+            logger.exception("MLT transfer submission failed")
+            return False
+        self._pending.append(
+            _Pending(job_id, event, staging, cpu_blocks, time.monotonic_ns(), buffers)
+        )
+        return True
+
+    def _finish_head(self, *, wait: bool) -> TransferResult | None:
+        if not self._pending:
+            return None
+        pending = self._pending[0]
+        if not pending.completed:
+            try:
+                if wait:
+                    pending.event.synchronize()
+                elif not pending.event.query():
+                    return None
+                if self.gpu_to_cpu:
+                    self.context.scatter_cpu(pending.staging, pending.cpu_blocks)
+                pending.success = True
+            except Exception:
+                logger.exception("MLT transfer completion failed")
+                pending.success = False
+            pending.completed = True
+        self._pending.popleft()
+        elapsed = (time.monotonic_ns() - pending.start_ns) / 1e9
+        transfer_bytes = pending.staging.numel() * pending.staging.element_size()
+        self._metrics.record(
+            "gpu_to_cpu_complete" if self.gpu_to_cpu else "cpu_to_gpu_complete",
+            success=pending.success,
+            bytes=transfer_bytes,
+            blocks=len(pending.cpu_blocks),
+            tokens=len(pending.cpu_blocks) * self.context.block_size,
+            engine="mlt",
+            latency_s=elapsed,
+        )
+        return TransferResult(
+            job_id=pending.job_id,
+            success=pending.success,
+            transfer_size=transfer_bytes,
+            transfer_time=elapsed,
+            transfer_type=("GPU", "CPU") if self.gpu_to_cpu else ("CPU", "GPU"),
+        )
+
+    def get_finished(self) -> list[TransferResult]:
+        results: list[TransferResult] = []
+        while True:
+            result = self._finish_head(wait=False)
+            if result is None:
+                break
+            results.append(result)
+        return results
+
+    def wait(self, job_ids: set[int]) -> None:
+        for pending in self._pending:
+            if pending.job_id not in job_ids or pending.completed:
+                continue
+            try:
+                pending.event.synchronize()
+                if self.gpu_to_cpu:
+                    self.context.scatter_cpu(pending.staging, pending.cpu_blocks)
+                pending.success = True
+            except Exception:
+                logger.exception("MLT transfer wait failed")
+                pending.success = False
+            pending.completed = True
+
+    def shutdown(self) -> None:
+        while self._pending:
+            self._finish_head(wait=True)
+
+
+class _SafeCanonicalHandler(OffloadingHandler):
+    """Synchronous WSL fallback that never dereferences unpinned host pointers."""
+
+    def __init__(
+        self,
+        native_handler: OffloadingHandler,
+        *,
+        gpu_to_cpu: bool,
+        group_refs: list[list[Any]],
+        metrics: OffloadMetrics,
+        tokens_per_block: int,
+    ) -> None:
+        self._native = native_handler
+        self._gpu_to_cpu = gpu_to_cpu
+        self._group_refs = group_refs
+        self._metrics = metrics
+        self._tokens_per_block = int(tokens_per_block)
+        self._finished: deque[TransferResult] = deque()
+
+    def transfer_async(self, job_id: int, spec: TransferSpec) -> bool:
+        src_spec, dst_spec = spec
+        gpu_spec = src_spec if self._gpu_to_cpu else dst_spec
+        cpu_spec = dst_spec if self._gpu_to_cpu else src_spec
+        if not isinstance(gpu_spec, GPULoadStoreSpec) or not isinstance(
+            cpu_spec, CPULoadStoreSpec
+        ):
+            return False
+        if len(gpu_spec.group_sizes) != len(self._group_refs):
+            return False
+        gpu_blocks = [int(value) for value in gpu_spec.block_ids]
+        cpu_blocks = [int(value) for value in cpu_spec.block_ids]
+        if len(gpu_blocks) != len(cpu_blocks):
+            return False
+
+        source_tensors = self._native.src_tensors
+        target_tensors = self._native.dst_tensors
+        copied = 0
+        block_offset = 0
+        start = time.monotonic()
+        try:
+            for group_size, refs in zip(gpu_spec.group_sizes, self._group_refs):
+                group_size = int(group_size)
+                for local_idx in range(group_size):
+                    gpu_id = gpu_blocks[block_offset + local_idx]
+                    cpu_id = cpu_blocks[block_offset + local_idx]
+                    src_id = gpu_id if self._gpu_to_cpu else cpu_id
+                    dst_id = cpu_id if self._gpu_to_cpu else gpu_id
+                    for ref in refs:
+                        size = int(ref.page_size_bytes)
+                        tensor_idx = int(ref.tensor_idx)
+                        target_tensors[tensor_idx][dst_id, :size].copy_(
+                            source_tensors[tensor_idx][src_id, :size],
+                            non_blocking=False,
+                        )
+                        copied += size
+                block_offset += group_size
+            torch.cuda.synchronize()
+            success = block_offset == len(gpu_blocks)
+        except Exception:
+            logger.exception("WSL safe canonical transfer failed")
+            success = False
+        elapsed = time.monotonic() - start
+        self._metrics.record(
+            "gpu_to_cpu_complete" if self._gpu_to_cpu else "cpu_to_gpu_complete",
+            success=success,
+            bytes=copied,
+            blocks=len(cpu_blocks),
+            tokens=len(cpu_blocks) * self._tokens_per_block,
+            engine="wsl-safe-copy",
+            latency_s=elapsed,
+        )
+        self._finished.append(
+            TransferResult(
+                job_id=job_id,
+                success=success,
+                transfer_size=copied,
+                transfer_time=elapsed,
+                transfer_type=("GPU", "CPU") if self._gpu_to_cpu else ("CPU", "GPU"),
+            )
+        )
+        return True
+
+    def get_finished(self) -> list[TransferResult]:
+        results = list(self._finished)
+        self._finished.clear()
+        return results
+
+    def wait(self, job_ids: set[int]) -> None:
+        return None
+
+    def shutdown(self) -> None:
+        self._native.shutdown()
+
+
+def _wsl_safe_handlers(
+    native: Any,
+    kv_caches: CanonicalKVCaches,
+    metrics: OffloadMetrics,
+    tokens_per_block: int,
+) -> Any:
+    return SimpleNamespace(
+        gpu_to_cpu_handler=_SafeCanonicalHandler(
+            native.gpu_to_cpu_handler,
+            gpu_to_cpu=True,
+            group_refs=kv_caches.group_data_refs,
+            metrics=metrics,
+            tokens_per_block=tokens_per_block,
+        ),
+        cpu_to_gpu_handler=_SafeCanonicalHandler(
+            native.cpu_to_gpu_handler,
+            gpu_to_cpu=False,
+            group_refs=kv_caches.group_data_refs,
+            metrics=metrics,
+            tokens_per_block=tokens_per_block,
+        ),
+    )
+
+
+class _TelemetryHandler(OffloadingHandler):
+    def __init__(
+        self,
+        native: OffloadingHandler,
+        *,
+        gpu_to_cpu: bool,
+        metrics: OffloadMetrics,
+        tokens_per_block: int,
+    ) -> None:
+        self._native = native
+        self._gpu_to_cpu = gpu_to_cpu
+        self._metrics = metrics
+        self._tokens_per_block = int(tokens_per_block)
+        self._blocks: dict[int, int] = {}
+
+    def transfer_async(self, job_id: int, spec: TransferSpec) -> bool:
+        gpu_spec = spec[0] if self._gpu_to_cpu else spec[1]
+        blocks = len(gpu_spec.block_ids) if isinstance(gpu_spec, GPULoadStoreSpec) else 0
+        accepted = self._native.transfer_async(job_id, spec)
+        if accepted:
+            self._blocks[job_id] = blocks
+        return accepted
+
+    def get_finished(self) -> list[TransferResult]:
+        results = self._native.get_finished()
+        for result in results:
+            blocks = self._blocks.pop(result.job_id, 0)
+            self._metrics.record(
+                "gpu_to_cpu_complete" if self._gpu_to_cpu else "cpu_to_gpu_complete",
+                success=result.success,
+                bytes=int(result.transfer_size or 0),
+                blocks=blocks,
+                tokens=blocks * self._tokens_per_block,
+                engine="vllm-native",
+                latency_s=float(result.transfer_time or 0.0),
+            )
+        return results
+
+    def wait(self, job_ids: set[int]) -> None:
+        self._native.wait(job_ids)
+
+    def shutdown(self) -> None:
+        self._native.shutdown()
+
+
+def wrap_native_with_metrics(
+    *, native: Any, spec: Any, requested: str, reason: str = ""
+) -> Any:
+    metrics = OffloadMetrics(
+        str(spec.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")),
+        str(spec.extra_config.get("metrics_run_id", "unscoped")),
+        f"worker-r{torch.accelerator.current_device_index()}",
+    )
+    metrics.record(
+        "mlt_qualification",
+        requested=requested,
+        effective="native",
+        reason=reason,
+    )
+    tokens = int(spec.gpu_block_size[0])
+    return SimpleNamespace(
+        gpu_to_cpu_handler=_TelemetryHandler(
+            native.gpu_to_cpu_handler,
+            gpu_to_cpu=True,
+            metrics=metrics,
+            tokens_per_block=tokens,
+        ),
+        cpu_to_gpu_handler=_TelemetryHandler(
+            native.cpu_to_gpu_handler,
+            gpu_to_cpu=False,
+            metrics=metrics,
+            tokens_per_block=tokens,
+        ),
+    )
+
+
+def maybe_wrap_with_mlt(
+    *,
+    native: Any,
+    kv_caches: CanonicalKVCaches,
+    spec: Any,
+    mode: str,
+    is_wsl: bool,
+) -> Any:
+    """Return MLT handlers after capability checks and a real startup self-test."""
+
+    try:
+        metrics = OffloadMetrics(
+            str(spec.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")),
+            str(spec.extra_config.get("metrics_run_id", "unscoped")),
+            f"worker-r{torch.accelerator.current_device_index()}",
+        )
+        if is_wsl:
+            raise ValueError("MLT auto mode is disabled on WSL")
+        context = _MLTContext(native, kv_caches, spec)
+        context.self_test()
+        metrics.record("mlt_qualification", requested=mode, effective="mlt")
+        logger.info("SAVER MLT startup self-test passed; enabling H2D and D2H")
+        return SimpleNamespace(
+            gpu_to_cpu_handler=_MLTHandler(context, gpu_to_cpu=True, metrics=metrics),
+            cpu_to_gpu_handler=_MLTHandler(context, gpu_to_cpu=False, metrics=metrics),
+        )
+    except Exception as exc:
+        if mode == "on":
+            raise RuntimeError(f"MLT was required but qualification failed: {exc}") from exc
+        if is_wsl:
+            try:
+                metrics.record(
+                    "mlt_qualification",
+                    requested=mode,
+                    effective="wsl-safe-copy",
+                    reason=str(exc),
+                )
+            except UnboundLocalError:
+                pass
+        logger.warning("SAVER MLT unavailable; using native batch transfer: %s", exc)
+        return (
+            _wsl_safe_handlers(
+                native,
+                kv_caches,
+                metrics,
+                int(spec.gpu_block_size[0]),
+            )
+            if is_wsl
+            else wrap_native_with_metrics(
+                native=native, spec=spec, requested=mode, reason=str(exc)
+            )
+        )

@@ -495,6 +495,10 @@ def _build_server_cmd(
     model_params: dict = None,
     runtime_root: str = "",
     enable_mlt: bool = False,
+    mlt_mode: str = "auto",
+    saver_ssd_gb: float | None = None,
+    saver_ssd_root: str | None = None,
+    saver_model_fingerprint: str | None = None,
 ) -> list[str]:
     """Build vLLM server command with SAVER or baseline connector.
 
@@ -532,56 +536,91 @@ def _build_server_cmd(
         ]
     cmd.extend(["--max-num-seqs", str(max_num_seqs)])
 
-    if connector_mode in ("saver", "saver-v2"):
+    if connector_mode in ("saver", "saver-v2", "saver-v2-legacy", "saver-offload"):
         # Enable prefix caching for cached_tokens tracking in API responses.
         # Scheduler patch ensures SAVER connector is evaluated correctly.
         cmd.extend(["--enable-prefix-caching"])
         # SSD enabled by default — this is the full 3-tier system
         cpu_bytes = int(lmcache_cpu_gb * 1024 ** 3)
-        connector_name = "SAVERConnectorV2" if connector_mode == "saver-v2" else "SAVERConnector"
-        connector_module = (
-            "src.integration.vllm.connector_v2"
-            if connector_mode == "saver-v2"
-            else "src.integration.vllm.connector"
-        )
-        extra_cfg = {
-            "cpu_capacity_bytes": cpu_bytes,
-            "ssd_capacity_bytes": int(cpu_bytes * 2),
-            "enable_ssd": True,
-        }
-        if runtime_root:
-            root = Path(runtime_root)
-            extra_cfg.update({
-                "payload_store_path": str(root / "payload"),
-                "ssd_data_path": str(root / "ssd" / "data.bin"),
-                "ssd_index_path": str(root / "ssd" / "index.json"),
-            })
+        if connector_mode == "saver-offload":
+            if cc:
+                raise ValueError(
+                    "saver-offload compression is not implemented; requested/effective "
+                    "codec must remain none until the cold-tier codec gate is complete"
+                )
+            connector_name = "OffloadingConnector"
+            connector_module = (
+                "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector"
+            )
+            root = Path(runtime_root or "tmp/saver_runtime/manual")
+            effective_mlt_mode = "on" if enable_mlt else mlt_mode
+            if ablation == "no_mlt":
+                effective_mlt_mode = "off"
+            extra_cfg = {
+                "spec_name": "SAVEROffloadingSpec",
+                "spec_module_path": "src.integration.vllm.offloading.spec",
+                "cpu_bytes_to_use": cpu_bytes,
+                "ssd_bytes_to_use": int(
+                    (saver_ssd_gb * 1024 ** 3)
+                    if saver_ssd_gb is not None
+                    else cpu_bytes * 2
+                ),
+                "ssd_root": str(Path(saver_ssd_root) if saver_ssd_root else root / "ssd"),
+                "mlt_mode": effective_mlt_mode,
+                "eviction_policy": "lru",
+                "policy_mode": "lru" if ablation == "no_ghost_ftrl" else "saver",
+                "admission_enabled": ablation != "no_admission",
+                "metrics_dir": str(root / "metrics"),
+                "metrics_run_id": root.name,
+            }
+            if saver_model_fingerprint:
+                extra_cfg["model_fingerprint"] = saver_model_fingerprint
+        else:
+            is_v2 = connector_mode in ("saver-v2", "saver-v2-legacy")
+            connector_name = "SAVERConnectorV2" if is_v2 else "SAVERConnector"
+            connector_module = (
+                "src.integration.vllm.connector_v2"
+                if is_v2
+                else "src.integration.vllm.connector"
+            )
+            extra_cfg = {
+                "cpu_capacity_bytes": cpu_bytes,
+                "ssd_capacity_bytes": int(cpu_bytes * 2),
+                "enable_ssd": True,
+            }
+            if runtime_root:
+                root = Path(runtime_root)
+                extra_cfg.update({
+                    "payload_store_path": str(root / "payload"),
+                    "ssd_data_path": str(root / "ssd" / "data.bin"),
+                    "ssd_index_path": str(root / "ssd" / "index.json"),
+                })
         # MLT is explicit opt-in until the exact vLLM/LMCache/layout
         # combination passes native correctness gates.
-        if enable_mlt and not wsl and connector_mode == "saver-v2":
+        if enable_mlt and not wsl and connector_mode in ("saver-v2", "saver-v2-legacy"):
             extra_cfg["enable_multi_layer_transfer"] = True
             extra_cfg["enable_mlt_save"] = True
-        if cc:
+        if cc and connector_mode != "saver-offload":
             extra_cfg["compression"] = cc
         # Inject SAVER strategy engine parameters (all configurable, no hardcoding)
-        if saver_params:
+        if saver_params and connector_mode != "saver-offload":
             for k, v in saver_params.items():
                 extra_cfg.setdefault(k, v)
         # Inject model params for auto-scaling
-        if model_params:
+        if model_params and connector_mode != "saver-offload":
             extra_cfg["model_params_mib"] = model_params.get("model_mib", 0)
         # Ablation flags: injected directly into kv_connector_extra_config
-        if ablation == "no_mlt":
+        if ablation == "no_mlt" and connector_mode != "saver-offload":
             extra_cfg["enable_multi_layer_transfer"] = False
             # The native runner otherwise enables MLT D2H save separately.
             # A no-MLT ablation must remove both H2D and D2H kernel paths;
             # leaving bulk save enabled would confound the comparison.
             extra_cfg["enable_mlt_save"] = False
-        elif ablation == "no_ghost_ftrl":
+        elif ablation == "no_ghost_ftrl" and connector_mode != "saver-offload":
             extra_cfg["no_ghost_ftrl"] = True
-        elif ablation == "no_admission":
+        elif ablation == "no_admission" and connector_mode != "saver-offload":
             extra_cfg["no_admission"] = True
-        elif ablation == "no_force_eviction":
+        elif ablation == "no_force_eviction" and connector_mode != "saver-offload":
             extra_cfg["no_force_eviction"] = True
         kv_config = {
             "kv_connector": connector_name,
@@ -648,6 +687,10 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         model_params=mp,
         runtime_root=str(runtime_root),
         enable_mlt=bool(getattr(args, "enable_mlt", False)),
+        mlt_mode=str(getattr(args, "mlt_mode", "auto")),
+        saver_ssd_gb=getattr(args, "saver_ssd_gb", None),
+        saver_ssd_root=getattr(args, "saver_ssd_root", None),
+        saver_model_fingerprint=getattr(args, "saver_model_fingerprint", None),
     )
     print(f"[bench] Model: id={args.model} load={model_path} served={served_model_name}", flush=True)
     env = os.environ.copy()
@@ -663,10 +706,17 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     # SAVER relies on class-level state sharing between scheduler and worker.
     # vLLM V1 normally runs them in separate processes, which breaks SAVER's
     # catalog and payload store. Single-process mode is REQUIRED on all platforms.
-    env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
-    metrics_path = _REPO_ROOT / "tmp" / "saver_metrics" / "runs" / f"{run_id}.json"
-    metrics_path.parent.mkdir(parents=True, exist_ok=True)
-    metrics_path.unlink(missing_ok=True)
+    if args.connector_mode in ("saver", "saver-v2", "saver-v2-legacy"):
+        env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    else:
+        env.pop("VLLM_ENABLE_V1_MULTIPROCESSING", None)
+    if args.connector_mode == "saver-offload":
+        metrics_path = runtime_root / "metrics"
+        metrics_path.mkdir(parents=True, exist_ok=True)
+    else:
+        metrics_path = _REPO_ROOT / "tmp" / "saver_metrics" / "runs" / f"{run_id}.json"
+        metrics_path.parent.mkdir(parents=True, exist_ok=True)
+        metrics_path.unlink(missing_ok=True)
     args._metrics_run_id = run_id
     args._metrics_path = str(metrics_path)
     env["SAVER_RUN_ID"] = run_id
@@ -687,7 +737,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         env.setdefault("VLLM_HOST_IP", "127.0.0.1")
         env.setdefault("GLOO_SOCKET_IFNAME", "lo")
         env.setdefault("NCCL_SOCKET_IFNAME", "lo")
-    if args.connector_mode == "saver-v2":
+    if args.connector_mode in ("saver-v2", "saver-v2-legacy"):
         manifest_root = runtime_root / "manifest"
         shutil.rmtree(manifest_root, ignore_errors=True)
         env["SAVER_V2_MANIFEST_ROOT"] = str(manifest_root)
@@ -696,6 +746,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         "connector_mode": args.connector_mode,
         "workload": getattr(args, "workload", None),
         "enable_mlt": bool(getattr(args, "enable_mlt", False)),
+        "mlt_mode": str(getattr(args, "mlt_mode", "auto")),
         "ablation": getattr(args, "ablation", None),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     server_log_path = runtime_root / "server.log"
@@ -1009,6 +1060,10 @@ def _collect_saver_internals(path: str = "", expected_run_id: str = "") -> dict:
     """
     info: dict[str, Any] = {}
     try:
+        if path and Path(path).is_dir() and expected_run_id:
+            from src.integration.vllm.offloading.metrics import aggregate_metrics
+
+            return aggregate_metrics(path, expected_run_id)
         from src.saver.telemetry.metrics_collector import SAVERMetrics
         d = SAVERMetrics.load_from_file(path, expected_run_id=expected_run_id)
         if not d and not expected_run_id:
@@ -2180,15 +2235,24 @@ def _parse_args():
     p.add_argument("--gpu-memory-utilization", "--gpu", type=float, default=None)
     p.add_argument("--output-len", type=int, default=None)
     p.add_argument("--connector-mode", default=None,
-                   choices=["saver", "saver-v2", "lmcache-cpu", "apc", "native"])
+                   choices=["saver", "saver-v2", "saver-v2-legacy", "saver-offload",
+                            "lmcache-cpu", "apc", "native"])
     p.add_argument("--max-num-seqs", type=int, default=None)
     p.add_argument("--max-model-len", type=int, default=None)
     p.add_argument("--lmcache-cpu-gb", type=float, default=None)
+    p.add_argument("--saver-ssd-gb", type=float, default=None,
+                   help="SSD capacity for saver-offload; defaults to 2x CPU bytes")
+    p.add_argument("--saver-ssd-root", type=str, default=None,
+                   help="Persistent SSD root for saver-offload; defaults to the run directory")
+    p.add_argument("--saver-model-fingerprint", type=str, default=None,
+                   help="Explicit immutable model fingerprint for mutable local model paths")
     p.add_argument("--port", type=int, default=18910)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--enable-prefix-caching", action="store_true")
     p.add_argument("--enable-mlt", action="store_true",
                    help="Opt in to native MLT H2D+D2H after correctness qualification")
+    p.add_argument("--mlt-mode", choices=["auto", "on", "off"], default="auto",
+                   help="MLT transfer policy for saver-offload (default: auto)")
     p.add_argument("--wsl", action="store_true")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--matrix", action="store_true")
@@ -2222,6 +2286,7 @@ def _parse_args():
     d = cfg.get("defaults", {})
     _apply_if_none(args, "model", cfg.get("model"))
     _apply_if_none(args, "lmcache_cpu_gb", cfg.get("cpu_pool_gb"))
+    _apply_if_none(args, "saver_ssd_gb", cfg.get("ssd_pool_gb"))
     _apply_if_none(args, "workload", d.get("workload"))
     _apply_if_none(args, "context_len", d.get("context_len"))
     _apply_if_none(args, "gpu_memory_utilization", d.get("gpu_memory_utilization"))

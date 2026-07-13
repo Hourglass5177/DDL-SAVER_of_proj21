@@ -1258,14 +1258,27 @@ class SAVERConnector(KVConnectorBase_V1):
             self._deferred_saves.clear()
             return
 
-        # Infer head-dim / num-heads from the first kv-cache tensor.
+        # Infer head geometry from the active vLLM layout. Do not treat HND as
+        # NHD: both are five-dimensional but swap the block/head axes.
         sample = next(iter(self._kv_caches.values()))
-        # Paged format: [num_blocks, 2, block_size, num_heads, head_dim]
         if sample.ndim < 5:
             # Non-standard format (e.g. in tests) — skip MLT D2H.
-            self._deferred_saves.clear()
+            self._fallback_deferred_to_per_layer()
             return
-        nh = sample.shape[3]
+        try:
+            from vllm.v1.attention.backends.utils import get_kv_cache_layout
+
+            kv_layout = str(get_kv_cache_layout())
+        except Exception:
+            self._fallback_deferred_to_per_layer()
+            return
+        if kv_layout == "NHD":
+            nh = sample.shape[3]
+        elif kv_layout == "HND":
+            nh = sample.shape[2]
+        else:
+            self._fallback_deferred_to_per_layer()
+            return
         hs = sample.shape[4]
         dtype = sample.dtype
         block_size = self._geometry.block_size
@@ -1274,7 +1287,10 @@ class SAVERConnector(KVConnectorBase_V1):
             info = self._deferred_saves.get(sk)
             if info is None:
                 continue
-            block_ids = sorted(info['block_ids'])
+            candidate_ids = sorted(info['block_ids'])
+            # A storage key names one content block. Multiple physical IDs are
+            # allocator duplicates of that content, not a multi-block payload.
+            block_ids = candidate_ids[:1]
             if not block_ids:
                 continue
 
@@ -1283,10 +1299,9 @@ class SAVERConnector(KVConnectorBase_V1):
             try:
                 cpu_buffer = torch.empty(shape, dtype=dtype, pin_memory=True)
             except Exception:
-                # Pin-memory allocation failed (OOM or unsupported) —
-                # skip this block; per-layer saves will handle it.
-                self._dirty_pack_keys.discard(sk)
-                self._deferred_saves.pop(sk, None)
+                # Pin-memory allocation failed (OOM or unsupported). Preserve
+                # correctness by using the ordinary per-layer save path.
+                self._fallback_deferred_block_to_per_layer(sk)
                 continue
 
             try:
@@ -1300,7 +1315,7 @@ class SAVERConnector(KVConnectorBase_V1):
                 self._fallback_deferred_block_to_per_layer(sk)
                 continue
 
-            if n > 0:
+            if n == nt:
                 stored_ok = False
                 # Store the packed buffer directly (bypass per-layer writes).
                 try:
@@ -1318,8 +1333,7 @@ class SAVERConnector(KVConnectorBase_V1):
                 except Exception:
                     logger.warning("SAVER: save_packed_block failed for %s", sk, exc_info=True)
                     del cpu_buffer
-                    self._dirty_pack_keys.discard(sk)
-                    self._deferred_saves.pop(sk, None)
+                    self._fallback_deferred_block_to_per_layer(sk)
                     continue
 
                 if stored_ok:
@@ -1350,6 +1364,8 @@ class SAVERConnector(KVConnectorBase_V1):
                         self._maybe_demote_to_ssd(sk)
             else:
                 del cpu_buffer
+                self._fallback_deferred_block_to_per_layer(sk)
+                continue
 
             self._dirty_pack_keys.discard(sk)
             self._deferred_saves.pop(sk, None)
@@ -1365,9 +1381,7 @@ class SAVERConnector(KVConnectorBase_V1):
         if info is None:
             return
         block_ids = sorted(info.get("block_ids", ()))
-        if len(block_ids) != 1:
-            # One content key must describe exactly one logical block. Serving
-            # an arbitrary physical duplicate would be a false positive hit.
+        if not block_ids:
             self._dirty_pack_keys.discard(sk)
             return
         block_id = block_ids[0]

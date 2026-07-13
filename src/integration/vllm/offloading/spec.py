@@ -1,0 +1,237 @@
+"""SAVER OffloadingSpec built on vLLM's supported connector boundary."""
+
+from __future__ import annotations
+
+import importlib.metadata
+import hashlib
+import json
+import logging
+import platform
+from typing import Any, Iterator
+
+import torch
+from vllm.v1.kv_offload.base import (
+    CanonicalKVCaches,
+    LoadStoreSpec,
+    OffloadingManager,
+)
+from vllm.v1.kv_offload.cpu.gpu_worker import CpuGpuOffloadingHandlers
+from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.worker.worker import OffloadingHandler
+
+from .ssd_tier import SAVERSSDSecondaryTier
+from .manager import SAVERPrimaryTierOffloadingManager
+from .manager import SAVERTieringOffloadingManager
+
+logger = logging.getLogger(__name__)
+
+
+_ALLOWED_EXTRA_CONFIG = {
+    "spec_name",
+    "spec_module_path",
+    "cpu_bytes_to_use",
+    "ssd_bytes_to_use",
+    "ssd_root",
+    "eviction_policy",
+    "offload_prompt_only",
+    "block_size",
+    "mlt_mode",
+    "ssd_read_threads",
+    "ssd_write_threads",
+    "ssd_max_pending_jobs",
+    "metrics_dir",
+    "metrics_run_id",
+    "policy_mode",
+    "admission_enabled",
+    "model_fingerprint",
+}
+
+
+def _package_version(name: str) -> str:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "unavailable"
+
+
+class SAVEROffloadingSpec(CPUOffloadingSpec):
+    """CPU primary tier plus SAVER's persistent SSD and MLT handlers."""
+
+    BLOCK_SIZE_ALIGNMENT = SharedOffloadRegion.BLOCK_SIZE_ALIGNMENT
+
+    def __init__(self, vllm_config, kv_cache_config) -> None:
+        super().__init__(vllm_config, kv_cache_config)
+        unknown = set(self.extra_config) - _ALLOWED_EXTRA_CONFIG
+        if unknown:
+            raise ValueError(f"Unknown SAVER offloading config fields: {sorted(unknown)}")
+
+        self._manager: OffloadingManager | None = None
+        self._scheduler_mmap: SharedOffloadRegion | None = None
+        self._worker_handlers: Any | None = None
+        self.mlt_mode = str(self.extra_config.get("mlt_mode", "auto")).lower()
+        if self.mlt_mode not in {"auto", "on", "off"}:
+            raise ValueError("mlt_mode must be one of: auto, on, off")
+        if self.num_blocks < 1:
+            raise ValueError("cpu_bytes_to_use cannot hold one complete KV block")
+
+        self.ssd_bytes = int(self.extra_config.get("ssd_bytes_to_use", 0))
+        self.ssd_root = str(self.extra_config.get("ssd_root", "tmp/saver_offload_ssd"))
+        if self.ssd_bytes < 0:
+            raise ValueError("ssd_bytes_to_use cannot be negative")
+        if self.eviction_policy not in {"lru", "arc"}:
+            raise ValueError("eviction_policy must be lru or arc")
+        self.policy_mode = str(self.extra_config.get("policy_mode", "saver")).lower()
+        if self.policy_mode not in {"saver", "lru", "arc"}:
+            raise ValueError("policy_mode must be saver, lru, or arc")
+
+    def _namespace(self) -> dict[str, object]:
+        model = self.vllm_config.model_config
+        parallel = self.vllm_config.parallel_config
+        cache = self.vllm_config.cache_config
+        groups = [
+            {
+                "block_size": int(group.kv_cache_spec.block_size),
+                "layers": list(group.layer_names),
+                "spec": type(group.kv_cache_spec).__name__,
+            }
+            for group in self.kv_cache_config.kv_cache_groups
+        ]
+        hf_config = getattr(model, "hf_config", None)
+        resolved_commit = getattr(hf_config, "_commit_hash", None)
+        try:
+            config_data = hf_config.to_dict() if hf_config is not None else {}
+            config_digest = hashlib.sha256(
+                json.dumps(config_data, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()
+        except (TypeError, ValueError, AttributeError):
+            config_digest = "unavailable"
+        return {
+            "model": str(model.model),
+            "model_revision": str(getattr(model, "revision", None) or "default"),
+            "model_resolved_commit": str(resolved_commit or "unavailable"),
+            "model_config_sha256": config_digest,
+            "model_fingerprint": str(
+                self.extra_config.get("model_fingerprint", "automatic")
+            ),
+            "tokenizer": str(getattr(model, "tokenizer", None) or model.model),
+            "tokenizer_revision": str(
+                getattr(model, "tokenizer_revision", None) or "default"
+            ),
+            "dtype": str(getattr(cache, "cache_dtype", "auto")),
+            "rope_scaling": getattr(model, "rope_scaling", None),
+            "hash_block_size": int(self.hash_block_size),
+            "block_size_factor": int(self.block_size_factor),
+            "kv_groups": groups,
+            "tp": int(parallel.tensor_parallel_size),
+            "pp": int(parallel.pipeline_parallel_size),
+            "dcp": int(parallel.decode_context_parallel_size),
+            "pcp": int(parallel.prefill_context_parallel_size),
+            "world_size": int(parallel.world_size),
+            "row_bytes": int(self.kv_bytes_per_offloaded_block),
+            "representation": "vllm-canonical-v1",
+            "vllm": _package_version("vllm"),
+            "lmcache": _package_version("lmcache"),
+        }
+
+    def get_manager(self) -> OffloadingManager:
+        if self._manager is not None:
+            return self._manager
+
+        mmap_region = SharedOffloadRegion(
+            instance_id=self.vllm_config.instance_id,
+            num_blocks=self.num_blocks,
+            rank=None,
+            kv_bytes_per_block=self.kv_bytes_per_offloaded_block,
+            cpu_page_size=self.cpu_page_size_per_worker,
+        )
+        self._scheduler_mmap = mmap_region
+        kv_events = self.vllm_config.kv_events_config
+        enable_events = bool(kv_events is not None and kv_events.enable_kv_cache_events)
+        primary = SAVERPrimaryTierOffloadingManager(
+            num_blocks=self.num_blocks,
+            enable_events=enable_events,
+            mmap_region=mmap_region,
+            hash_block_size=self.hash_block_size,
+            policy_mode=self.policy_mode,
+            admission_enabled=bool(self.extra_config.get("admission_enabled", True)),
+            metrics_dir=str(self.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")),
+            metrics_run_id=str(self.extra_config.get("metrics_run_id", "unscoped")),
+        )
+        secondary = []
+        if self.ssd_bytes:
+            secondary.append(
+                SAVERSSDSecondaryTier(
+                    self,
+                    primary.get_kv_memoryview(),
+                    root_dir=self.ssd_root,
+                    capacity_bytes=self.ssd_bytes,
+                    namespace=self._namespace(),
+                    n_read_threads=int(self.extra_config.get("ssd_read_threads", 2)),
+                    n_write_threads=int(self.extra_config.get("ssd_write_threads", 1)),
+                    max_pending_jobs=int(
+                        self.extra_config.get("ssd_max_pending_jobs", 64)
+                    ),
+                )
+            )
+        self._manager = SAVERTieringOffloadingManager(
+            primary_tier=primary,
+            secondary_tiers=secondary,
+            enable_events=enable_events,
+            metrics_dir=str(self.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")),
+            metrics_run_id=str(self.extra_config.get("metrics_run_id", "unscoped")),
+            hash_block_size=self.hash_block_size,
+        )
+        logger.info(
+            "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, mlt_mode=%s",
+            self.num_blocks,
+            self.ssd_bytes,
+            self.mlt_mode,
+        )
+        return self._manager
+
+    def create_handlers(self, kv_caches: CanonicalKVCaches) -> CpuGpuOffloadingHandlers:
+        rank = torch.accelerator.current_device_index()
+        mmap_region = SharedOffloadRegion(
+            instance_id=self.vllm_config.instance_id,
+            num_blocks=self.num_blocks,
+            rank=rank,
+            kv_bytes_per_block=self.kv_bytes_per_offloaded_block,
+            cpu_page_size=self.cpu_page_size_per_worker,
+        )
+        native = CpuGpuOffloadingHandlers(
+            kv_caches=kv_caches,
+            block_size_factor=self.block_size_factor,
+            num_cpu_blocks=self.num_blocks,
+            mmap_region=mmap_region,
+        )
+        if self.mlt_mode == "off":
+            from .mlt_handler import wrap_native_with_metrics
+
+            return wrap_native_with_metrics(
+                native=native,
+                spec=self,
+                requested="off",
+                reason="disabled_by_configuration",
+            )
+        from .mlt_handler import maybe_wrap_with_mlt
+
+        return maybe_wrap_with_mlt(
+            native=native,
+            kv_caches=kv_caches,
+            spec=self,
+            mode=self.mlt_mode,
+            is_wsl="microsoft" in platform.release().lower(),
+        )
+
+    def get_handlers(
+        self, kv_caches: CanonicalKVCaches
+    ) -> Iterator[tuple[type[LoadStoreSpec], type[LoadStoreSpec], OffloadingHandler]]:
+        if self._worker_handlers is None:
+            self._worker_handlers = self.create_handlers(kv_caches)
+        handlers = self._worker_handlers
+        from vllm.v1.kv_offload.base import GPULoadStoreSpec
+        from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+
+        yield GPULoadStoreSpec, CPULoadStoreSpec, handlers.gpu_to_cpu_handler
+        yield CPULoadStoreSpec, GPULoadStoreSpec, handlers.cpu_to_gpu_handler

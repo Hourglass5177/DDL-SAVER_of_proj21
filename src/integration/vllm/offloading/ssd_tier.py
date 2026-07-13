@@ -1,0 +1,481 @@
+"""Crash-consistent SSD secondary tier for vLLM KV offloading."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import struct
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+from typing import TYPE_CHECKING, Iterable
+
+from vllm.v1.kv_offload.base import (
+    OffloadKey,
+    ReqContext,
+    RequestOffloadingContext,
+    get_offload_block_hash,
+    get_offload_group_idx,
+)
+from vllm.v1.kv_offload.tiering.base import (
+    JobMetadata,
+    JobResult,
+    SecondaryTierManager,
+)
+
+from .metrics import OffloadMetrics
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_offload.base import OffloadingSpec
+
+
+_MAGIC = b"SVRKVSSD"
+_SCHEMA_VERSION = 1
+_PREFIX = struct.Struct("<8sII")
+_MAX_HEADER_BYTES = 64 * 1024
+
+
+def _canonical_json(value: object) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+
+
+def _key_parts(key: OffloadKey) -> tuple[str, int]:
+    return get_offload_block_hash(key).hex(), int(get_offload_group_idx(key))
+
+
+def _key_text(key: OffloadKey) -> str:
+    digest, group = _key_parts(key)
+    return f"{digest}:g{group}"
+
+
+class SAVERSSDSecondaryTier(SecondaryTierManager):
+    """Persistent, bounded, whole-block SSD tier.
+
+    The scheduler is the only owner of this object. Worker processes write
+    their rank slices into the shared CPU mmap; vLLM calls ``submit_store``
+    only after all worker transfers for the logical block have completed.
+    """
+
+    def __init__(
+        self,
+        offloading_spec: "OffloadingSpec",
+        primary_kv_view: memoryview,
+        tier_type: str = "saver_ssd",
+        *,
+        root_dir: str,
+        capacity_bytes: int,
+        namespace: dict[str, object],
+        n_read_threads: int = 2,
+        n_write_threads: int = 1,
+        max_pending_jobs: int = 64,
+    ) -> None:
+        super().__init__(offloading_spec, primary_kv_view, tier_type)
+        if capacity_bytes <= 0:
+            raise ValueError("SSD capacity_bytes must be positive")
+        if primary_kv_view.ndim != 2 or primary_kv_view.strides is None:
+            raise ValueError("primary KV view must be a two-dimensional row view")
+
+        self._block_size = int(primary_kv_view.shape[1])
+        self._primary_bytes = primary_kv_view.cast("B")
+        if capacity_bytes < self._block_size + _PREFIX.size:
+            raise ValueError("SSD capacity cannot hold one complete logical block")
+        self._capacity_bytes = int(capacity_bytes)
+        self._max_pending_jobs = max(1, int(max_pending_jobs))
+        self._namespace = dict(namespace)
+        self._namespace["ssd_schema"] = _SCHEMA_VERSION
+        namespace_json = _canonical_json(self._namespace)
+        self._namespace_id = hashlib.sha256(namespace_json).hexdigest()[:24]
+        extra = getattr(offloading_spec, "extra_config", {})
+        self._metrics = OffloadMetrics(
+            str(extra.get("metrics_dir", Path(root_dir) / "metrics")),
+            str(extra.get("metrics_run_id", "unscoped")),
+            "scheduler",
+        )
+
+        self._root = Path(root_dir).expanduser().resolve() / self._namespace_id
+        self._blocks_dir = self._root / "blocks"
+        self._quarantine_dir = self._root / "quarantine"
+        self._blocks_dir.mkdir(parents=True, exist_ok=True)
+        self._quarantine_dir.mkdir(parents=True, exist_ok=True)
+        self._write_namespace(namespace_json)
+
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(
+            self._root / "index.sqlite3", check_same_thread=False, timeout=30.0
+        )
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=FULL")
+        self._db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS blocks (
+                key TEXT PRIMARY KEY,
+                relpath TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                payload_size INTEGER NOT NULL,
+                checksum TEXT NOT NULL,
+                last_access_ns INTEGER NOT NULL
+            )
+            """
+        )
+        self._db.commit()
+
+        self._active_keys: set[str] = set()
+        self._reserved_bytes = 0
+        self._jobs: dict[int, tuple[Future[bool], set[str], int, str]] = {}
+        self._reads = ThreadPoolExecutor(
+            max_workers=max(1, int(n_read_threads)), thread_name_prefix="saver-ssd-read"
+        )
+        self._writes = ThreadPoolExecutor(
+            max_workers=max(1, int(n_write_threads)), thread_name_prefix="saver-ssd-write"
+        )
+        self._reconcile()
+
+    @property
+    def namespace_id(self) -> str:
+        return self._namespace_id
+
+    def _write_namespace(self, payload: bytes) -> None:
+        path = self._root / "namespace.json"
+        if path.exists():
+            if path.read_bytes() != payload:
+                raise ValueError("SSD namespace digest collision")
+            return
+        tmp = path.with_suffix(f".tmp.{os.getpid()}")
+        self._write_all(tmp, payload)
+        os.replace(tmp, path)
+        self._fsync_dir(path.parent)
+
+    def _relative_path(self, key: OffloadKey) -> Path:
+        digest, group = _key_parts(key)
+        return Path(digest[:2]) / digest[2:4] / f"{digest}.g{group}.saver"
+
+    def _absolute_path(self, relative: str | Path) -> Path:
+        return self._blocks_dir / relative
+
+    def _header(self, key: OffloadKey, checksum: str) -> dict[str, object]:
+        digest, group = _key_parts(key)
+        return {
+            "schema": _SCHEMA_VERSION,
+            "namespace": self._namespace_id,
+            "block_hash": digest,
+            "group": group,
+            "payload_size": self._block_size,
+            "checksum": checksum,
+            "checksum_algorithm": "blake2b-128",
+            "codec_requested": "none",
+            "codec_effective": "none",
+        }
+
+    @staticmethod
+    def _write_all(path: Path, payload: bytes | memoryview) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            view = memoryview(payload)
+            offset = 0
+            while offset < len(view):
+                written = os.write(fd, view[offset:])
+                if written <= 0:
+                    raise OSError("short SSD write")
+                offset += written
+            os.fdatasync(fd)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _fsync_dir(path: Path) -> None:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _encode_file(self, key: OffloadKey, payload: bytes) -> tuple[bytes, str]:
+        checksum = hashlib.blake2b(payload, digest_size=16).hexdigest()
+        header = _canonical_json(self._header(key, checksum))
+        if len(header) > _MAX_HEADER_BYTES:
+            raise ValueError("SSD block header is unexpectedly large")
+        return _PREFIX.pack(_MAGIC, _SCHEMA_VERSION, len(header)) + header + payload, checksum
+
+    def _decode_file(self, path: Path, expected_key: str | None = None) -> tuple[dict, bytes]:
+        raw = path.read_bytes()
+        if len(raw) < _PREFIX.size:
+            raise ValueError("truncated SSD block header")
+        magic, version, header_len = _PREFIX.unpack_from(raw)
+        if magic != _MAGIC or version != _SCHEMA_VERSION:
+            raise ValueError("unsupported SSD block schema")
+        if header_len <= 0 or header_len > _MAX_HEADER_BYTES:
+            raise ValueError("invalid SSD block header length")
+        payload_offset = _PREFIX.size + header_len
+        if payload_offset > len(raw):
+            raise ValueError("truncated SSD block metadata")
+        header = json.loads(raw[_PREFIX.size:payload_offset])
+        payload = raw[payload_offset:]
+        key_text = f"{header.get('block_hash')}:g{header.get('group')}"
+        if expected_key is not None and key_text != expected_key:
+            raise ValueError("SSD block key mismatch")
+        if header.get("namespace") != self._namespace_id:
+            raise ValueError("SSD block namespace mismatch")
+        if int(header.get("payload_size", -1)) != self._block_size:
+            raise ValueError("SSD block payload geometry mismatch")
+        if len(payload) != self._block_size:
+            raise ValueError("truncated SSD block payload")
+        checksum = hashlib.blake2b(payload, digest_size=16).hexdigest()
+        if checksum != header.get("checksum"):
+            raise ValueError("SSD block checksum mismatch")
+        return header, payload
+
+    def _quarantine(self, path: Path) -> None:
+        if not path.exists():
+            return
+        self._quarantine_dir.mkdir(parents=True, exist_ok=True)
+        target = self._quarantine_dir / f"{path.name}.{time.time_ns()}.bad"
+        try:
+            os.replace(path, target)
+        except OSError:
+            path.unlink(missing_ok=True)
+
+    def _reconcile(self) -> None:
+        for tmp in self._blocks_dir.rglob("*.tmp.*"):
+            tmp.unlink(missing_ok=True)
+
+        with self._lock:
+            rows = list(self._db.execute("SELECT key, relpath, file_size FROM blocks"))
+            for key, relpath, file_size in rows:
+                path = self._absolute_path(relpath)
+                if not path.is_file() or path.stat().st_size != int(file_size):
+                    self._db.execute("DELETE FROM blocks WHERE key = ?", (key,))
+
+            known = {
+                row[0] for row in self._db.execute("SELECT relpath FROM blocks")
+            }
+
+            for path in self._blocks_dir.rglob("*.saver"):
+                relpath = str(path.relative_to(self._blocks_dir))
+                if relpath in known:
+                    continue
+                try:
+                    header, payload = self._decode_file(path)
+                    key = f"{header['block_hash']}:g{header['group']}"
+                    self._db.execute(
+                        "INSERT OR REPLACE INTO blocks VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            key,
+                            relpath,
+                            path.stat().st_size,
+                            len(payload),
+                            header["checksum"],
+                            time.monotonic_ns(),
+                        ),
+                    )
+                except Exception:
+                    self._quarantine(path)
+            self._db.commit()
+
+    def _used_bytes(self) -> int:
+        row = self._db.execute("SELECT COALESCE(SUM(file_size), 0) FROM blocks").fetchone()
+        return int(row[0] if row else 0)
+
+    def _evict_for(self, required: int, protected: set[str]) -> bool:
+        with self._lock:
+            while self._used_bytes() + self._reserved_bytes + required > self._capacity_bytes:
+                exclusions = protected | self._active_keys
+                rows = self._db.execute(
+                    "SELECT key, relpath, file_size FROM blocks ORDER BY last_access_ns ASC"
+                ).fetchall()
+                victim = next((row for row in rows if row[0] not in exclusions), None)
+                if victim is None:
+                    return False
+                key, relpath, _ = victim
+                victim_path = self._absolute_path(relpath)
+                victim_path.unlink(missing_ok=True)
+                self._fsync_dir(victim_path.parent)
+                self._db.execute("DELETE FROM blocks WHERE key = ?", (key,))
+                self._db.commit()
+            self._reserved_bytes += required
+            return True
+
+    def lookup(self, key: OffloadKey, req_context: ReqContext | None = None) -> bool | None:
+        key_text = _key_text(key)
+        with self._lock:
+            row = self._db.execute(
+                "SELECT relpath, file_size FROM blocks WHERE key = ?", (key_text,)
+            ).fetchone()
+            if row is None:
+                return False
+            path = self._absolute_path(row[0])
+            if not path.is_file() or path.stat().st_size != int(row[1]):
+                self._db.execute("DELETE FROM blocks WHERE key = ?", (key_text,))
+                self._db.commit()
+                return False
+            self._db.execute(
+                "UPDATE blocks SET last_access_ns = ? WHERE key = ?",
+                (time.monotonic_ns(), key_text),
+            )
+            self._db.commit()
+            return True
+
+    def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+        return RequestOffloadingContext()
+
+    def touch(self, keys: Iterable[OffloadKey], req_context: ReqContext) -> None:
+        now = time.monotonic_ns()
+        with self._lock:
+            self._db.executemany(
+                "UPDATE blocks SET last_access_ns = ? WHERE key = ?",
+                ((now, _key_text(key)) for key in keys),
+            )
+            self._db.commit()
+
+    def submit_store(self, job_metadata: JobMetadata) -> None:
+        keys = list(job_metadata.keys)
+        key_texts = {_key_text(key) for key in keys}
+        with self._lock:
+            existing = {
+                row[0]
+                for row in self._db.execute(
+                    f"SELECT key FROM blocks WHERE key IN ({','.join('?' for _ in key_texts)})",
+                    tuple(key_texts),
+                )
+            } if key_texts else set()
+            estimate = sum(
+                _PREFIX.size
+                + len(_canonical_json(self._header(key, "0" * 32)))
+                + self._block_size
+                for key in keys
+                if _key_text(key) not in existing
+            )
+            if len(self._jobs) >= self._max_pending_jobs or not self._evict_for(
+                estimate, key_texts
+            ):
+                future: Future[bool] = Future()
+                future.set_result(False)
+                self._jobs[job_metadata.job_id] = (future, set(), 0, "store")
+                return
+            self._active_keys.update(key_texts)
+        future = self._writes.submit(self._store_job, job_metadata)
+        with self._lock:
+            self._jobs[job_metadata.job_id] = (future, key_texts, estimate, "store")
+
+    def _store_job(self, job: JobMetadata) -> bool:
+        success = True
+        for key, block_id in zip(job.keys, job.block_ids):
+            key_text = _key_text(key)
+            with self._lock:
+                existing = self._db.execute(
+                    "SELECT relpath FROM blocks WHERE key = ?", (key_text,)
+                ).fetchone()
+            if existing is not None and self._absolute_path(existing[0]).is_file():
+                continue
+            try:
+                offset = int(block_id) * self._block_size
+                payload = bytes(self._primary_bytes[offset : offset + self._block_size])
+                encoded, checksum = self._encode_file(key, payload)
+                relative = self._relative_path(key)
+                final = self._absolute_path(relative)
+                final.parent.mkdir(parents=True, exist_ok=True)
+                tmp = final.with_suffix(final.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
+                self._write_all(tmp, encoded)
+                os.replace(tmp, final)
+                self._fsync_dir(final.parent)
+                with self._lock:
+                    self._db.execute(
+                        "INSERT OR REPLACE INTO blocks VALUES (?, ?, ?, ?, ?, ?)",
+                        (
+                            key_text,
+                            str(relative),
+                            len(encoded),
+                            len(payload),
+                            checksum,
+                            time.monotonic_ns(),
+                        ),
+                    )
+                    self._db.commit()
+            except Exception:
+                success = False
+                try:
+                    tmp.unlink(missing_ok=True)
+                except (OSError, UnboundLocalError):
+                    pass
+        return success
+
+    def submit_load(self, job_metadata: JobMetadata) -> None:
+        key_texts = {_key_text(key) for key in job_metadata.keys}
+        with self._lock:
+            if len(self._jobs) >= self._max_pending_jobs:
+                future: Future[bool] = Future()
+                future.set_result(False)
+                self._jobs[job_metadata.job_id] = (future, set(), 0, "load")
+                return
+            self._active_keys.update(key_texts)
+        future = self._reads.submit(self._load_job, job_metadata)
+        with self._lock:
+            self._jobs[job_metadata.job_id] = (future, key_texts, 0, "load")
+
+    def _load_job(self, job: JobMetadata) -> bool:
+        staged: list[tuple[int, bytes]] = []
+        try:
+            for key, block_id in zip(job.keys, job.block_ids):
+                key_text = _key_text(key)
+                with self._lock:
+                    row = self._db.execute(
+                        "SELECT relpath FROM blocks WHERE key = ?", (key_text,)
+                    ).fetchone()
+                if row is None:
+                    return False
+                path = self._absolute_path(row[0])
+                _, payload = self._decode_file(path, expected_key=key_text)
+                staged.append((int(block_id), payload))
+            for block_id, payload in staged:
+                offset = block_id * self._block_size
+                self._primary_bytes[offset : offset + self._block_size] = payload
+            return True
+        except Exception:
+            return False
+
+    def get_finished_jobs(self) -> Iterable[JobResult]:
+        finished: list[JobResult] = []
+        with self._lock:
+            for job_id, (future, keys, reservation, direction) in list(self._jobs.items()):
+                if not future.done():
+                    continue
+                try:
+                    success = bool(future.result())
+                except Exception:
+                    success = False
+                self._active_keys.difference_update(keys)
+                self._reserved_bytes = max(0, self._reserved_bytes - reservation)
+                del self._jobs[job_id]
+                finished.append(JobResult(job_id=job_id, success=success))
+                self._metrics.record(
+                    f"ssd_{direction}_complete",
+                    success=success,
+                    blocks=len(keys),
+                    bytes=len(keys) * self._block_size,
+                )
+        return finished
+
+    def stats(self) -> dict[str, int | str]:
+        with self._lock:
+            count = int(self._db.execute("SELECT COUNT(*) FROM blocks").fetchone()[0])
+            return {
+                "namespace": self._namespace_id,
+                "blocks": count,
+                "used_bytes": self._used_bytes(),
+                "capacity_bytes": self._capacity_bytes,
+                "reserved_bytes": self._reserved_bytes,
+                "pending_jobs": len(self._jobs),
+            }
+
+    def shutdown(self) -> None:
+        self._reads.shutdown(wait=True, cancel_futures=False)
+        self._writes.shutdown(wait=True, cancel_futures=False)
+        list(self.get_finished_jobs())
+        with self._lock:
+            self._db.commit()
+            self._db.close()

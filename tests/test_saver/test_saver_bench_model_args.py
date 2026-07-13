@@ -140,6 +140,58 @@ def test_no_mlt_ablation_disables_both_transfer_directions():
     assert extra["enable_mlt_save"] is False
 
 
+def test_offload_mode_uses_out_of_tree_spec_and_auto_mlt(tmp_path):
+    cmd = _build_server_cmd(
+        model="Qwen/Qwen3-1.7B",
+        model_path=None,
+        served_model_name="qwen3-1.7b",
+        port=18910,
+        max_model_len=1536,
+        gpu_util=0.65,
+        max_num_seqs=4,
+        connector_mode="saver-offload",
+        lmcache_cpu_gb=0.25,
+        wsl=True,
+        runtime_root=str(tmp_path),
+        saver_ssd_root=str(tmp_path / "persistent-ssd"),
+        saver_model_fingerprint="weights-v1",
+    )
+
+    config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
+    extra = config["kv_connector_extra_config"]
+    assert config["kv_connector"] == "OffloadingConnector"
+    assert extra["spec_name"] == "SAVEROffloadingSpec"
+    assert extra["mlt_mode"] == "auto"
+    assert extra["cpu_bytes_to_use"] == 256 * 1024 * 1024
+    assert extra["ssd_bytes_to_use"] == 512 * 1024 * 1024
+    assert extra["policy_mode"] == "saver"
+    assert extra["ssd_root"] == str(tmp_path / "persistent-ssd")
+    assert extra["model_fingerprint"] == "weights-v1"
+
+
+def test_offload_mlt_alias_forces_on_and_ablation_forces_off(tmp_path):
+    common = dict(
+        model="Qwen/Qwen3-1.7B",
+        model_path=None,
+        served_model_name="qwen3-1.7b",
+        port=18910,
+        max_model_len=1536,
+        gpu_util=0.65,
+        max_num_seqs=4,
+        connector_mode="saver-offload",
+        lmcache_cpu_gb=0.25,
+        wsl=False,
+        runtime_root=str(tmp_path),
+    )
+    enabled = _build_server_cmd(**common, enable_mlt=True)
+    config = json.loads(enabled[enabled.index("--kv-transfer-config") + 1])
+    assert config["kv_connector_extra_config"]["mlt_mode"] == "on"
+
+    disabled = _build_server_cmd(**common, enable_mlt=True, ablation="no_mlt")
+    config = json.loads(disabled[disabled.index("--kv-transfer-config") + 1])
+    assert config["kv_connector_extra_config"]["mlt_mode"] == "off"
+
+
 def test_wsl_server_command_passes_model_explicitly():
     cmd = _build_server_cmd(
         model="Qwen/Qwen3-1.7B",

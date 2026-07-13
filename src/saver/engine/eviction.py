@@ -38,7 +38,8 @@ class SAVEREvictionEngine:
                  ftrl_eta: float = 0.10,
                  ftrl_num_groups: int = 3,
                  ghost_max_registry: int = 512,
-                 ghost_blame_top_k: int = 3):
+                 ghost_blame_top_k: int = 3,
+                 shared_state: bool = True):
         self.sample_size = sample_size
         self.update_interval = update_interval
         self.cold_start_steps = cold_start_steps
@@ -46,20 +47,28 @@ class SAVEREvictionEngine:
 
         # Share GhostTracker and FTRLLearner across all instances so
         # scheduler-recorded evictions are visible to worker ghost checks.
-        if SAVEREvictionEngine._shared_ghosts is None:
-            SAVEREvictionEngine._shared_ghosts = GhostTracker(
+        if not shared_state:
+            self.ghosts = GhostTracker(
                 max_registry=ghost_max_registry,
                 blame_top_k=ghost_blame_top_k,
             )
-        if SAVEREvictionEngine._shared_ftrl is None:
-            SAVEREvictionEngine._shared_ftrl = FTRLLearner(
-                num_groups=ftrl_num_groups, eta=ftrl_eta,
-            )
-        self.ghosts = SAVEREvictionEngine._shared_ghosts
-        self.ftrl = SAVEREvictionEngine._shared_ftrl
+            self.ftrl = FTRLLearner(num_groups=ftrl_num_groups, eta=ftrl_eta)
+            self._counter_lock = threading.RLock()
+        else:
+            if SAVEREvictionEngine._shared_ghosts is None:
+                SAVEREvictionEngine._shared_ghosts = GhostTracker(
+                    max_registry=ghost_max_registry,
+                    blame_top_k=ghost_blame_top_k,
+                )
+            if SAVEREvictionEngine._shared_ftrl is None:
+                SAVEREvictionEngine._shared_ftrl = FTRLLearner(
+                    num_groups=ftrl_num_groups, eta=ftrl_eta,
+                )
+            self.ghosts = SAVEREvictionEngine._shared_ghosts
+            self.ftrl = SAVEREvictionEngine._shared_ftrl
+            self._counter_lock = SAVEREvictionEngine._shared_state_lock
         self._eviction_counter: int = 0
         self._current_step: int = 0
-        self._counter_lock = SAVEREvictionEngine._shared_state_lock
         self._ftrl_updates_enabled = True
 
     def select_victims(self, candidates: list[tuple[Any, dict]],

@@ -1,0 +1,126 @@
+"""Run-scoped, process-sharded telemetry for SAVER offloading."""
+
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+
+class OffloadMetrics:
+    def __init__(self, root: str, run_id: str, role: str) -> None:
+        self.run_id = run_id or "unscoped"
+        self.role = role
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.path = self.root / f"{self.run_id}.{role}.p{os.getpid()}.jsonl"
+        self._lock = threading.Lock()
+        self.record("process_start")
+
+    def record(self, event: str, **fields: Any) -> None:
+        payload = {
+            "schema_version": 1,
+            "run_id": self.run_id,
+            "role": self.role,
+            "pid": os.getpid(),
+            "timestamp_ns": time.time_ns(),
+            "event": event,
+            **fields,
+        }
+        line = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+        with self._lock:
+            fd = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, line.encode("utf-8"))
+            finally:
+                os.close(fd)
+
+
+def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
+    counts: dict[str, int] = {}
+    byte_counts: dict[str, int] = {}
+    token_counts: dict[str, int] = {}
+    block_counts: dict[str, int] = {}
+    success_counts: dict[str, int] = {}
+    success_block_counts: dict[str, int] = {}
+    success_token_counts: dict[str, int] = {}
+    failures: dict[str, int] = {}
+    processes: set[tuple[str, int]] = set()
+    mlt_requested = ""
+    mlt_effective = ""
+    fallback_reasons: dict[str, int] = {}
+    admission_accepts = 0
+    admission_rejects = 0
+    root_path = Path(root)
+    if not root_path.is_dir():
+        return {}
+    for path in root_path.glob(f"{expected_run_id}.*.jsonl"):
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("run_id") != expected_run_id:
+                continue
+            name = str(event.get("event", "unknown"))
+            counts[name] = counts.get(name, 0) + 1
+            size = int(event.get("bytes", 0) or 0)
+            byte_counts[name] = byte_counts.get(name, 0) + size
+            token_counts[name] = token_counts.get(name, 0) + int(event.get("tokens", 0) or 0)
+            block_counts[name] = block_counts.get(name, 0) + int(event.get("blocks", 0) or 0)
+            if event.get("success") is False:
+                failures[name] = failures.get(name, 0) + 1
+            elif event.get("success") is True:
+                success_counts[name] = success_counts.get(name, 0) + 1
+                success_block_counts[name] = success_block_counts.get(name, 0) + int(
+                    event.get("blocks", 0) or 0
+                )
+                success_token_counts[name] = success_token_counts.get(name, 0) + int(
+                    event.get("tokens", 0) or 0
+                )
+            processes.add((str(event.get("role", "")), int(event.get("pid", 0))))
+            if name == "mlt_qualification":
+                mlt_requested = str(event.get("requested", ""))
+                mlt_effective = str(event.get("effective", ""))
+                reason = str(event.get("reason", ""))
+                if reason:
+                    fallback_reasons[reason] = fallback_reasons.get(reason, 0) + 1
+            elif name == "admission":
+                if event.get("accepted") is True:
+                    admission_accepts += 1
+                elif event.get("accepted") is False:
+                    admission_rejects += 1
+    return {
+        "metrics_schema_version": 1,
+        "metrics_run_id": expected_run_id,
+        "metrics_processes": [f"{role}:p{pid}" for role, pid in sorted(processes)],
+        "event_counts": counts,
+        "event_bytes": byte_counts,
+        "event_tokens": token_counts,
+        "event_blocks": block_counts,
+        "event_failures": failures,
+        "mlt_requested": mlt_requested,
+        "mlt_effective": mlt_effective,
+        "mlt_fallback_reasons": fallback_reasons,
+        "save_count": success_block_counts.get("gpu_to_cpu_complete", 0),
+        "save_bytes": byte_counts.get("gpu_to_cpu_complete", 0),
+        "save_errors": failures.get("gpu_to_cpu_complete", 0),
+        "load_count": success_block_counts.get("cpu_to_gpu_complete", 0),
+        "load_bytes": byte_counts.get("cpu_to_gpu_complete", 0),
+        "load_errors": failures.get("cpu_to_gpu_complete", 0),
+        "load_hit_count": success_block_counts.get("cpu_to_gpu_complete", 0),
+        "external_hit_tokens": success_token_counts.get("cpu_to_gpu_complete", 0),
+        "external_ready_count": block_counts.get("external_lookup", 0),
+        "external_ready_tokens": token_counts.get("external_lookup", 0),
+        "external_lookup_count": counts.get("external_lookup", 0),
+        "external_lookup_positive_count": block_counts.get("external_lookup", 0),
+        "demote_count": success_block_counts.get("ssd_store_complete", 0),
+        "demote_bytes": byte_counts.get("ssd_store_complete", 0),
+        "promote_count": success_block_counts.get("ssd_load_complete", 0),
+        "promote_bytes": byte_counts.get("ssd_load_complete", 0),
+        "admission_accepts": admission_accepts,
+        "admission_rejects": admission_rejects,
+    }

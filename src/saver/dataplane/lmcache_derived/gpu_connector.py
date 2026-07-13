@@ -70,7 +70,9 @@ def load_contiguous_to_gpu(
     #    silent data corruption (native Linux).
     layer_names = sorted(kv_caches)
     kv_cache_list = [kv_caches[name] for name in layer_names]
-    gpu_kv_format, normalized = _normalize_vllm_kv_caches(kv_cache_list)
+    gpu_kv_format, normalized = _normalize_vllm_kv_caches(
+        kv_cache_list, expected_block_size=block_size
+    )
     device = normalized[0].device
 
     # 2. Set CUDA device context (LMCache does this in CreateGPUConnector).
@@ -85,10 +87,13 @@ def load_contiguous_to_gpu(
 
     real_block_size = _get_block_size(normalized, gpu_kv_format)
     if real_block_size != block_size:
-        block_size = real_block_size
-        num_tokens = len(block_ids) * block_size
+        raise ValueError(
+            f"MLT block size mismatch: requested {block_size}, detected {real_block_size}"
+        )
     page_buffer_size = _get_num_blocks(normalized, gpu_kv_format) * block_size
     head_size = _get_head_size(normalized, gpu_kv_format)
+    flat_dim = int(normalized[0][0].numel()) // (2 * block_size)
+    _validate_cpu_buffer(cpu_buffer, normalized, num_tokens, flat_dim)
 
     # 4. Build slot_mapping on CPU, then upload in one shot.
     #    Element-by-element assignment on GPU creates 256 tiny kernel
@@ -108,7 +113,7 @@ def load_contiguous_to_gpu(
     consumer_stream = torch.cuda.current_stream(device)
     if device.type == "cuda":
         _order_evt = torch.cuda.Event()
-        _order_evt.record(torch.cuda.default_stream(device))
+        _order_evt.record(consumer_stream)
         stream.wait_event(_order_evt)
 
     with torch.cuda.stream(stream):
@@ -128,7 +133,6 @@ def load_contiguous_to_gpu(
     if device.type == "cuda":
         done_evt = torch.cuda.Event()
         done_evt.record(stream)
-        torch.cuda.default_stream(device).wait_event(done_evt)
         consumer_stream.wait_event(done_evt)
         if synchronize:
             done_evt.synchronize()
@@ -157,7 +161,9 @@ def save_gpu_to_contiguous(
 
     layer_names = sorted(kv_caches)
     kv_cache_list = [kv_caches[name] for name in layer_names]
-    gpu_kv_format, normalized = _normalize_vllm_kv_caches(kv_cache_list)
+    gpu_kv_format, normalized = _normalize_vllm_kv_caches(
+        kv_cache_list, expected_block_size=block_size
+    )
     device = normalized[0].device
 
     if device.type == "cuda":
@@ -170,10 +176,13 @@ def save_gpu_to_contiguous(
 
     real_block_size = _get_block_size(normalized, gpu_kv_format)
     if real_block_size != block_size:
-        block_size = real_block_size
-        num_tokens = len(block_ids) * block_size
+        raise ValueError(
+            f"MLT block size mismatch: requested {block_size}, detected {real_block_size}"
+        )
     page_buffer_size = _get_num_blocks(normalized, gpu_kv_format) * block_size
     head_size = _get_head_size(normalized, gpu_kv_format)
+    flat_dim = int(normalized[0][0].numel()) // (2 * block_size)
+    _validate_cpu_buffer(cpu_buffer, normalized, num_tokens, flat_dim)
 
     # CPU-built slot mapping
     slot_cpu = torch.empty(num_tokens, dtype=torch.int64)
@@ -185,9 +194,10 @@ def save_gpu_to_contiguous(
     slot_mapping = slot_cpu.to(device, non_blocking=True)
 
     stream = _get_stream(device)
+    producer_stream = torch.cuda.current_stream(device)
     if device.type == "cuda":
         _order_evt = torch.cuda.Event()
-        _order_evt.record(torch.cuda.default_stream(device))
+        _order_evt.record(producer_stream)
         stream.wait_event(_order_evt)
 
     with torch.cuda.stream(stream):
@@ -219,7 +229,7 @@ def _release_completed_h2d_buffers() -> None:
         except Exception:
             continue
         keep.append((tensors, event))
-    _pending_h2d_buffers[:] = keep[-32:]
+    _pending_h2d_buffers[:] = keep
 
 
 # ── Helpers ──────────────────────────────────────────────────────────
@@ -227,6 +237,8 @@ def _release_completed_h2d_buffers() -> None:
 
 def _normalize_vllm_kv_caches(
     kv_caches: list[torch.Tensor],
+    *,
+    expected_block_size: int,
 ) -> tuple[Any, list[torch.Tensor]]:
     """Discover GPU KV format from real tensor shapes.
 
@@ -236,13 +248,56 @@ def _normalize_vllm_kv_caches(
     from lmcache.utils import EngineType
     from lmcache.v1.gpu_connector.utils import normalize_kv_and_discover_format
 
+    from vllm.v1.attention.backends.utils import get_kv_cache_layout
+
+    try:
+        layout = str(get_kv_cache_layout())
+    except AssertionError:
+        probe = kv_caches[0]
+        if probe.ndim != 5 or probe.shape[1] != 2:
+            raise ValueError(
+                "Cannot infer vLLM KV layout outside an active vLLM config"
+            ) from None
+        nhd = int(probe.shape[2]) == expected_block_size
+        hnd = int(probe.shape[3]) == expected_block_size
+        if nhd == hnd:
+            raise ValueError(
+                "Ambiguous vLLM KV layout; an active vLLM config is required"
+            ) from None
+        layout = "NHD" if nhd else "HND"
+    if layout not in {"NHD", "HND"}:
+        raise ValueError(f"Unsupported vLLM KV cache layout: {layout!r}")
     gpu_kv_format, normalized = normalize_kv_and_discover_format(
         kv_caches,
         EngineType.VLLM,
+        layout_hints={"kv_layout": layout},
     )
     logger.debug("Detected GPU KV format: %s, %d layers",
                  gpu_kv_format, len(normalized))
     return gpu_kv_format, list(normalized)
+
+
+def _validate_cpu_buffer(
+    cpu_buffer: torch.Tensor,
+    kv_caches: list[torch.Tensor],
+    num_tokens: int,
+    flat_dim: int,
+) -> None:
+    """Reject unsafe MLT buffers before handing pointers to the CUDA kernel."""
+    if cpu_buffer.device.type != "cpu":
+        raise ValueError("MLT staging buffer must be a CPU tensor")
+    if not cpu_buffer.is_contiguous() or not cpu_buffer.is_pinned():
+        raise ValueError("MLT staging buffer must be contiguous pinned memory")
+    if cpu_buffer.dtype != kv_caches[0].dtype:
+        raise ValueError("MLT staging dtype does not match the KV cache")
+    if cpu_buffer.ndim != 4:
+        raise ValueError("MLT staging buffer must use [2, layers, tokens, hidden]")
+    if tuple(cpu_buffer.shape[:3]) != (2, len(kv_caches), num_tokens):
+        raise ValueError(
+            "MLT staging geometry does not match the KV layers and requested tokens"
+        )
+    if int(cpu_buffer.shape[3]) != flat_dim:
+        raise ValueError("MLT staging hidden dimension does not match the KV cache")
 
 
 def _get_num_blocks(kv_caches: list[torch.Tensor], gpu_kv_format: Any) -> int:

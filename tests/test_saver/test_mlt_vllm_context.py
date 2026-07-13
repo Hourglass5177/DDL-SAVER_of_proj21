@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from types import SimpleNamespace
 
 from src.saver.dataplane.lmcache_derived.gpu_connector import (
     load_contiguous_to_gpu,
@@ -140,3 +141,68 @@ class TestMLTinVLLMContext:
         assert n == num_tokens
         torch.cuda.synchronize()
         print("[H2D] OK — no hang")
+
+    def test_offloading_handler_selftest_and_async_roundtrip(self, tmp_path):
+        """Exercise the exact OffloadingHandler API used by vLLM 0.23."""
+        from vllm.v1.attention.backends.utils import set_kv_cache_layout
+        from vllm.v1.kv_offload.base import (
+            CanonicalKVCaches,
+            CanonicalKVCacheRef,
+            CanonicalKVCacheTensor,
+            GPULoadStoreSpec,
+        )
+        from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+        from vllm.v1.kv_offload.cpu.gpu_worker import CpuGpuOffloadingHandlers
+        from src.integration.vllm.offloading.mlt_handler import maybe_wrap_with_mlt
+
+        set_kv_cache_layout("NHD")
+        layers = [
+            torch.zeros((4, 2, 16, 2, 8), dtype=torch.float16, device="cuda")
+            for _ in range(3)
+        ]
+        page_bytes = layers[0][0].numel() * layers[0].element_size()
+        caches = CanonicalKVCaches(
+            [CanonicalKVCacheTensor(layer, page_bytes) for layer in layers],
+            [[CanonicalKVCacheRef(i, page_bytes) for i in range(len(layers))]],
+        )
+        native = CpuGpuOffloadingHandlers(caches, block_size_factor=1, num_cpu_blocks=4)
+        spec = SimpleNamespace(
+            block_size_factor=1,
+            vllm_config=SimpleNamespace(
+                parallel_config=SimpleNamespace(world_size=1)
+            ),
+            extra_config={
+                "metrics_dir": str(tmp_path),
+                "metrics_run_id": "handler-test",
+            },
+        )
+        wrapped = maybe_wrap_with_mlt(
+            native=native,
+            kv_caches=caches,
+            spec=spec,
+            mode="on",
+            is_wsl=False,
+        )
+        for layer_idx, layer in enumerate(layers):
+            values = torch.arange(layer[0].numel(), device="cuda", dtype=torch.float16)
+            layer[0].copy_((values + layer_idx).view_as(layer[0]))
+        expected = [layer[0].clone() for layer in layers]
+
+        gpu_source = GPULoadStoreSpec([0], [1], [0])
+        cpu_block = CPULoadStoreSpec([0])
+        assert wrapped.gpu_to_cpu_handler.transfer_async(1, (gpu_source, cpu_block))
+        wrapped.gpu_to_cpu_handler.wait({1})
+        assert wrapped.gpu_to_cpu_handler.get_finished()[0].success
+
+        for layer in layers:
+            layer[1].zero_()
+        gpu_target = GPULoadStoreSpec([1], [1], [0])
+        assert wrapped.cpu_to_gpu_handler.transfer_async(2, (cpu_block, gpu_target))
+        wrapped.cpu_to_gpu_handler.wait({2})
+        assert wrapped.cpu_to_gpu_handler.get_finished()[0].success
+        assert all(torch.equal(reference, layer[1]) for reference, layer in zip(expected, layers))
+
+        wrapped.gpu_to_cpu_handler.shutdown()
+        wrapped.cpu_to_gpu_handler.shutdown()
+        native.gpu_to_cpu_handler.shutdown()
+        native.cpu_to_gpu_handler.shutdown()
