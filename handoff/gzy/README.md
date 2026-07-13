@@ -4,6 +4,7 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-13-autodl-validation-prompt.md](2026-07-13-autodl-validation-prompt.md) | 发给云端DeepSeek Agent的完整数据门禁与报告提示词 |
 | [2026-07-13-data-first-remediation.md](2026-07-13-data-first-remediation.md) | 数据所有权、三级链路、benchmark证据和WSL连续门禁整改 |
 | [2026-07-13-autodl-baseline.md](2026-07-13-autodl-baseline.md) | AutoDL历史诊断；原摘要已更正，不得作为正式性能结论 |
 | [2026-07-13-dynamic-test-environment.md](2026-07-13-dynamic-test-environment.md) | 正式云环境能力下限、逐run环境采集和压力矩阵校准规范 |
