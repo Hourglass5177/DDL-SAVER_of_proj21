@@ -115,7 +115,7 @@
 
 **根因**: SAVER 自己 fork 的 `lmcache_derived/gpu_connector.py` 中使用的 `multi_layer_kv_transfer` CUDA kernel 在 CUDA 13.0 + driver 580.82.07 组合下挂死。**这是 SAVER 内部代码路径的问题，不是 LMCache 的问题。** LMCache 0.4.7 自身在 CUDA 13.0 + driver 580 上完全正常（已验证：lmcache-cpu smoke 22/22 success，multi_round 106/106 success）。
 
-**当时修复**: WSL路径改用`_load_packed_blocks_unpack` + `BatchedCppCopyAdapter`。2026-07-13后MLT已改为所有平台默认关闭，只有原生Linux通过正确性门禁后才用`--enable-mlt`显式开启；本条历史行为不得作为当前默认配置。
+**当时修复**: legacy WSL路径改用`_load_packed_blocks_unpack` + `BatchedCppCopyAdapter`。2026-07-14新`saver-offload`改为`--mlt-mode auto|on|off`：`auto`必须通过能力门禁和CUDA启动自检；WSL明确选择`wsl-safe-copy`，原生Linux门禁失败才回退native handler。本条历史行为不得作为当前默认配置。
 
 **教训**: 
 - CUDA kernel 兼容性测试必须在目标驱动/CUDA版本上进行
@@ -459,10 +459,31 @@ LMCache 避免了根因 A：使用 ``multi_layer_kv_transfer`` 在专用流上�
 
 ---
 
+## BUG 23: WSL native shared-mmap swap非法地址、offload证据身份丢失（2026-07-14）
+
+### 症状与根因
+
+- 新`SAVEROffloadingSpec`首次WSL smoke在vLLM native CPU/GPU handler的`swap_blocks_batch`出现CUDA illegal address。WSL shared mmap并未形成该kernel要求的安全锁页指针，继续重试会污染CUDA context。
+- 修复后三级链路正确，但新JSONL汇总没有`external_lookup_count`和Git身份，结果错误显示lookup为0、commit为空、dirty=true。
+
+### 修复
+
+- WSL `mlt_mode=auto`不调用高风险native mmap swap，使用同步canonical tensor copy并记录`effective=wsl-safe-copy`。`mlt_mode=on`仍严格失败，不把fallback伪装成MLT。
+- 原生Linux只有在layout、geometry、world size、锁页staging和CUDA guard roundtrip全部通过后启用MLT；失败原因进入qualification事件。
+- `process_start`写入commit/dirty/model/port；汇总只读取目标run ID，并分别统计scheduler ready、SSD block和CPU→GPU token。
+- 干净提交`a6ed2eb`的WSL tier stress为40/40、exact match、429 demote、8 promote和128 external tokens。
+
+### 教训
+
+- `torch.Tensor.is_pinned()`或接口名称相同不等于WSL mmap指针对自定义CUDA kernel安全；必须做真实启动roundtrip并保留guard block。
+- 功能成功但证据身份为空同样不能提交为正式结果。commit、dirty、环境、命令和raw metrics必须来自同一run。
+
+---
+
 ## 总结：跑 benchmark 前检查清单
 
-1. `nvidia-smi | grep MiB` — 确认 GPU 0MiB 占用（无僵尸进程）
-2. `ps aux | grep VLLM::EngineCore` — 确认无残留 multiprocessing worker
+1. `nvidia-smi`只用于记录环境和观察；共享机器不要求全设备0MiB，也不清理不属于本runner的进程
+2. 检查`tmp/saver_owned_servers.json`，只按登记PID、创建时间和进程组处理本项目残留
 3. `HF_ENDPOINT=https://hf-mirror.com` — 设置 HF 镜像（`_start_server` 已自动设置）
 4. `HF_HOME` 指向 coder 可写的 `.hf_cache/` 目录（`_start_server` 已自动设置）
 5. **确认 `saver_workload.py` 的 tokenizer 使用 `local_files_only=True`** — 防止客户端进程网络下载卡死
@@ -473,3 +494,4 @@ LMCache 避免了根因 A：使用 ``multi_layer_kv_transfer`` 在专用流上�
 10. 如遇所有模式都 hang：先用 `--connector-mode native` 隔离问题范围
 11. 为新矩阵使用新的`--output-dir`，或先审阅已有结果是否应继续resume；不要静默覆盖旧证据
 12. 检查`server.log`中的实际模型和`runtime_capability.json.num_gpu_blocks`，不得只看结果标签
+13. 新主路径检查`mlt_requested/mlt_effective/fallback_reason`，不得把WSL safe copy或native fallback写成MLT

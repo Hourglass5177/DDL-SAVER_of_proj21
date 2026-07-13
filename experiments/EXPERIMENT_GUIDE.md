@@ -69,10 +69,13 @@ python src/runtime/saver_bench.py [options]
 | `--context-len` | int | — | 上下文长度（tokens） |
 | `--gpu-memory-utilization` / `--gpu` | float | — | GPU显存利用率 |
 | `--output-len` | int | — | 输出长度（tokens） |
-| `--connector-mode` | str | — | 连接器模式：`saver`/`saver-v2`/`lmcache-cpu`/`apc`/`native` |
+| `--connector-mode` | str | `saver-offload` | 连接器模式：`saver-offload`/`saver-v2-legacy`/`saver`/`lmcache-cpu`/`apc`/`native` |
 | `--max-num-seqs` | int | — | 最大并发序列数 |
 | `--max-model-len` | int | — | 最大模型上下文长度 |
 | `--lmcache-cpu-gb` | float | `configs/benchmark.yaml` | CPU缓存池大小(GB)，当前基准配置为1.5GB |
+| `--saver-ssd-gb` | float | CPU pool的2倍 | `saver-offload` SSD物理容量(GB) |
+| `--saver-ssd-root` | path | run独立目录 | 持久SSD根目录；跨服务复用时显式指定 |
+| `--saver-model-fingerprint` | str | 自动 | 可变本地权重目录的不可变内容身份 |
 | `--port` | int | 18910 | vLLM服务端口 |
 | `--seed` | int | — | 随机种子 |
 
@@ -107,7 +110,7 @@ python src/runtime/saver_bench.py [options]
 | `--ablation no_ghost_ftrl` | 关闭Ghost记录和FTRL更新 |
 | `--ablation no_admission` | 将准入门控改为全部接受 |
 | `--ablation no_force_eviction` | 关闭周期性强制驱逐 |
-| `--ablation no_mlt` | 同时关闭MLT H2D加载和MLT D2H保存，保留packed-unpack/copy fallback |
+| `--ablation no_mlt` | 新路径等价于`--mlt-mode off`；legacy同时关闭H2D和D2H MLT |
 
 #### 环境参数
 
@@ -115,13 +118,15 @@ python src/runtime/saver_bench.py [options]
 |------|------|
 | `--wsl` | WSL2环境适配（自动检测） |
 | `--enable-prefix-caching` | 启用vLLM APC（apc/native模式用） |
+| `--mlt-mode auto|on|off` | 新路径MLT策略：默认能力门禁、强制要求、明确关闭 |
+| `--enable-mlt` | 兼容别名；新路径等价于`--mlt-mode on` |
 
 #### 模型替换说明
 
 默认配置仍使用Qwen3-4B。替换模型时，优先保留`--model`作为稳定的逻辑ID，把本地路径写到`--model-path`：
 
 ```bash
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
+python src/runtime/saver_bench.py --smoke --connector-mode saver-offload \
   --model Qwen/Qwen3-4B \
   --model-path /root/autodl-tmp/models/Qwen3-4B
 ```
@@ -143,7 +148,9 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 
 三种对抗模式借鉴自参考设计。所有workload使用**15段手写技术filler**（KV Cache、GPU显存、vLLM、操作系统、分布式共识、数据库、机器学习、网络协议、NLP、编译器、安全加密、存储、编程语言、AI训练、硬件），配合**Qwen3 tokenizer精确计量token数**（精简式），fallback字符÷4估算。
 
-### 3.5 压缩预设
+### 3.5 压缩预设（legacy实验）
+
+新主路径尚未接入SSD冷层压缩，`saver-offload --compression`会明确失败。以下预设只用于`saver-v2-legacy`历史回归，不能作为当前主路径收益；sql完成新冷层codec门禁后再恢复正式压缩矩阵。
 
 | 预设 | 方法 | 精度 | 压缩比 | 说明 |
 |------|------|------|--------|------|
@@ -156,7 +163,8 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 
 | 模式 | 说明 |
 |------|------|
-| `saver-v2` | SAVER v2（默认，我们的系统） |
+| `saver-offload` | 当前默认主路径：vLLM canonical CPU + SAVER完整块SSD/MLT/telemetry |
+| `saver-v2-legacy` | 旧V2兼容和压缩实验；不新增数据面功能 |
 | `saver` | SAVER v1（文件payload store基线） |
 | `lmcache-cpu` | LMCache CPU offload（直接竞品基线） |
 | `apc` | vLLM内置前缀缓存（GPU内基线） |
@@ -172,10 +180,10 @@ python -m pytest tests/test_saver -q
 
 # 2. 快速smoke（1个配置，约3分钟）
 # AutoDL原生Linux:
-SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
+SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py --smoke --connector-mode saver-offload
 # WSL2开发环境（8GB显存使用已缓存的1.7B功能模型）:
 SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py --smoke \
-  --connector-mode saver-v2 --wsl --model Qwen/Qwen3-1.7B
+  --connector-mode saver-offload --wsl --model Qwen/Qwen3-1.7B
 
 # 检查: exact_match=true、load_count/load_hit_count/external_hit_tokens>0、
 # metrics_run_id匹配、错误数为0、pt_files_added=0。
@@ -191,14 +199,14 @@ python src/runtime/saver_bench.py \
     --context-len 2048 \
     --gpu-memory-utilization 0.40 \
     --output-len 16 \
-    --connector-mode saver-v2 \
+    --connector-mode saver-offload \
     --workload tier_stress
 
 # 检查: exact_match=true。仅在报告实际观测到demote/promote/ghost
 # 计数后，才能宣称三级链路或在线学习已被本次运行覆盖。
 ```
 
-### 4.3 第三步：多轮学习验证
+### 4.3 第三步：多轮功能验证（非收益消融）
 
 ```bash
 python src/runtime/saver_bench.py \
@@ -206,11 +214,10 @@ python src/runtime/saver_bench.py \
     --context-len 2048 \
     --gpu-memory-utilization 0.40 \
     --output-len 16 \
-    --connector-mode saver-v2 \
-    --workload multi_round \
-    --compression
+    --connector-mode saver-offload \
+    --workload multi_round
 
-# 检查: exact_match=true；将Ghost/FTRL计数与关闭对应组件的消融结果并列记录。
+# 当前只检查exact_match和物理tier事件。系统稳定前不运行或解释正式策略消融。
 ```
 
 ### 4.4 第四步：快速矩阵
@@ -229,19 +236,19 @@ python src/runtime/saver_bench.py --matrix \
     --tag full-v1 --output-dir tmp/saver_bench/full
 ```
 
-### 4.6 第六步：压缩对比
+### 4.6 第六步：压缩对比（暂缓）
 
 ```bash
 # 无压缩基线
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
     --tag no-compress
 
 # KIVI压缩
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
     --compression --tag with-kivi
 
 # 激进4-bit
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
     --compression --compression-config aggressive --tag with-aggressive
 ```
 
@@ -282,15 +289,15 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 | RAM | 16GB | 不少于90GiB，实际容量逐次记录 |
 | SSD | 本地NVMe | 型号、容量、文件系统和挂载方式逐次记录 |
 | GPU驱动 | WDDM（半虚拟化） | 原生驱动；具体版本、CUDA/ROCm逐次记录 |
-| multi_layer_kv_transfer | 默认关闭 | 原生Linux可启用，默认同步并保留unpack/BatchedCppCopyAdapter fallback |
+| multi_layer_kv_transfer | `auto`选择`wsl-safe-copy` | `auto`通过启动门禁后MLT，否则native handler；`on`强制要求 |
 | GPU清理 | runner登记PID/创建时间/进程组 | 同左；全局fuser仅能由机器所有者显式执行 |
 | 模型加载 | 较慢 | 较快 |
 | nvidia-smi | `/usr/lib/wsl/lib/nvidia-smi` | `nvidia-smi` |
 | `--wsl` flag | 需要 | 不需要（自动检测） |
 | 环境变量 | 需要`VLLM_HOST_IP=127.0.0.1`等 | 不需要特殊env vars |
-| `VLLM_ENABLE_V1_MULTIPROCESSING=0` | 需要 | 需要（跨平台统一） |
+| 进程拓扑 | WSL wrapper使用单进程 | 新主路径不强制legacy单进程变量；实际拓扑逐run记录并验证 |
 | 最大context | 受8GB显存限制（约4096） | 不预设；由当次模型、KV blocks和exact-match sweep确定 |
-| 压缩功能 | 可用 | 可用 |
+| 主路径压缩 | 未接入，明确拒绝 | 未接入，等待sql完成冷层codec门禁 |
 | Ghost+FTRL | 可用 | 可用（通过低gpu_util制造等效高压） |
 
 正式测试不得直接套用历史容量表。每个run必须保存GPU/CPU/RAM/SSD/驱动/软件栈探测输出，并根据实际`num_gpu_blocks`、maximum concurrency和模型KV几何重新选择上下文、并发与压力点。
@@ -309,9 +316,10 @@ python src/runtime/saver_bench.py ... --wsl
 
 ```bash
 # AutoDL原生Linux下不需要--wsl
-# 原生Linux默认也走安全fallback；通过正确性门禁后才显式启用MLT。
-python src/runtime/saver_bench.py ...              # 安全默认，不加--wsl
-python src/runtime/saver_bench.py ... --enable-mlt # MLT H2D+D2H显式门禁
+# 原生Linux分别跑auto/on/off功能门禁，不加--wsl。
+python src/runtime/saver_bench.py ... --connector-mode saver-offload --mlt-mode auto
+python src/runtime/saver_bench.py ... --connector-mode saver-offload --mlt-mode on
+python src/runtime/saver_bench.py ... --connector-mode saver-offload --mlt-mode off
 # 只让runner按登记信息清理；共享实例禁止全局pkill/fuser
 ```
 
@@ -324,7 +332,7 @@ python src/runtime/saver_bench.py ... --enable-mlt # MLT H2D+D2H显式门禁
 **原因**: 
 1. GPU显存残留（最常见）
 2. 端口冲突
-3. `VLLM_ENABLE_V1_MULTIPROCESSING=0`未设置
+3. legacy V2直接启动时未满足其单进程限制（新`saver-offload`不使用该诊断）
 
 **处理**:
 ```bash
@@ -402,7 +410,7 @@ _MATRIX_MODELS = ["Qwen/Qwen3-4B"]
 _MATRIX_CONTEXT_LENS = [2048, 4096, 8192]
 _MATRIX_GPU_UTILS = [0.55, 0.65, 0.75]
 _MATRIX_OUTPUT_LENS = [16, 128]
-_MATRIX_MODES = ["saver-v2", "lmcache-cpu", "apc", "native"]
+_MATRIX_MODES = ["saver-offload", "lmcache-cpu", "apc", "native"]
 # quick模式: 仅out=16
 ```
 

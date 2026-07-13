@@ -10,14 +10,14 @@ This assessment compares the current source and evidence boundary with the local
 
 - The contest requires KV-cache awareness, adaptive management, transparent framework integration, cache/latency/context/throughput evidence, heterogeneous hardware support, and strong engineering quality.
 - Finals weight code and execution, design documentation, defense, real development history, disclosures, and reproducible evidence heavily. See `docs/contest/比赛摘要.md`.
-- 当前主路径为`SAVERConnectorV2`、进程内唯一CPU tensor owner、单进程fail-fast拓扑、demote-before-drop、带checksum的SSD和packed恢复路径。最新开发门禁为175项单测通过；服务日志确认实际Qwen3-1.7B的CPU smoke为4/4，三级压力连续三轮39/39、exact match、demote/promote各8和112个physical external-hit tokens，见`handoff/gzy/2026-07-13-data-first-remediation.md`。
+- 当前主路径为vLLM `OffloadingConnector`加载`SAVEROffloadingSpec`、canonical shared CPU region、完整块原子SSD、MLT能力门禁和run-scoped指标。最新开发门禁为190项单测通过；干净提交`a6ed2eb`的实际Qwen3-1.7B三级压力为40/40、exact match、429个demote、8个promote和128个physical external-hit tokens。
 
 ## Priority 0: Correctness and System Boundary
 
 | Gap | Why it matters | Required completion evidence |
 |---|---|---|
-| In-process payload store and disabled vLLM multiprocessing | The implementation is not yet a general cross-process or restart-durable payload backend. Claiming transparent production integration beyond its topology would be misleading. | Explicit supported-topology contract, plus either a verified shared/durable backend or final materials that clearly scope the system to the supported single-process mode. |
-| SSD tier lacks clean native-Linux evidence | WSL开发门禁已触发三级闭环，但dirty working tree和WSL文件系统不能证明正式NVMe性能或最终提交。 | 干净最终提交上的原生Linux压力、CPU-to-SSD、SSD-to-CPU、正确输出、物理I/O、清理和故障处理。 |
+| New offload path lacks multi-topology evidence | The canonical shared region removes the legacy tensor singleton, but multi-process, TP/PP and multi-group behavior is not yet qualified. | Explicit supported-topology matrix with exact recovery or clear fail/fallback behavior. |
+| SSD tier lacks clean native-Linux evidence | 干净WSL提交已触发三级闭环，但WSL文件系统不能证明正式NVMe性能。 | 原生Linux压力、CPU-to-SSD、SSD-to-CPU、正确输出、物理I/O、清理和故障处理。 |
 | Catalog, payload, movement, and telemetry remain separate state surfaces | Local queue/expiry/stale-generation/partial-payload transactions and run-isolated metrics are repaired; crash durability is still not production-grade. | AutoDL long-pressure evidence plus remaining duplicate-callback, crash/restart, checksum, and reconciliation tests. |
 | GPU recovery path relies on several fallback layers | A performance optimization must not become a positive hit before true data restoration and exact output confirmation. | Focused multi-layer/block-order tests, a real recovery smoke, error-injection coverage, and clear fallback telemetry. |
 

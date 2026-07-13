@@ -37,19 +37,19 @@ python -m pytest tests/test_saver -q
 # WSL2 本机开发
 /usr/lib/wsl/lib/nvidia-smi
 SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
-  --smoke --connector-mode saver-v2 --wsl --model Qwen/Qwen3-1.7B
+  --smoke --connector-mode saver-offload --wsl --model Qwen/Qwen3-1.7B
 
 # AutoDL / 原生 Ubuntu
 nvidia-smi
 export HF_ENDPOINT=https://hf-mirror.com
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --model Qwen/Qwen3-4B
+python src/runtime/saver_bench.py --smoke --connector-mode saver-offload --model Qwen/Qwen3-4B
 ```
 
 `SAVER_LOAD_VERIFY=1`会在有外部payload时让调度器先走SAVER恢复路径，用于验证CPU到GPU真实回填和外部遥测。它不是正常性能配置；正式性能矩阵应单独执行并明确APC、SAVER外部命中和基线的关系。
 
 2026-07-13 证据更正：旧 `audit-remediation-wsl-verified` 工件虽然报告 `--model Qwen/Qwen3-1.7B`，但 WSL wrapper 当时没有收到显式 `--model` 参数，EngineCore 实际加载默认 Qwen3-0.6B。其“1.7B、18/18”标签失效，不得继续作为模型级证据引用。
 
-修复 runner 后，`server.log`确认实际加载 Qwen3-1.7B。提交`47c5da3`的干净CPU smoke位于`tmp/saver_bench/clean-47c5da3-smoke/`，结果4/4、`exact_match=true`、7次load hit/112 external tokens、`git_dirty=false`，manifest全项通过。三级压力位于`data-first-wsl-tier-model-fix/`、`data-first-wsl-tier-repeat2/`和`data-first-wsl-tier-repeat3/`，连续三轮均为39/39、`exact_match=true`、`demote_count=8`、`promote_count=8`、SSD读写各14,725,456 bytes、external hit 112 tokens；这三轮记录的运行时HEAD为`e524dae`且`git_dirty=true`。两类结果只作为开发门禁；正式结果必须对最终提交在原生Linux重跑。
+修复runner并切换到原生OffloadingSpec主路径后，提交`a6ed2eb`的干净WSL三级压力位于`tmp/saver-offload-tier-a6ed2eb/`。实际加载Qwen3-1.7B，40/40请求、`exact_match=true`、429个完整block GPU→CPU并CPU→SSD、8个block SSD→CPU并CPU→GPU、128个external hit tokens；SSD读14,680,064 bytes、写787,218,432 bytes，`metrics_git_dirty=false`。WSL effective transfer engine为`wsl-safe-copy`，不是MLT性能证据；该结果只作为开发功能门禁，正式结果必须在原生Linux重跑。
 
 ## 真实vLLM测试
 
@@ -59,14 +59,14 @@ Qwen3-4B是正式矩阵的默认候选，8GB显存的WSL开发机使用Qwen3-1.7
 
 ```bash
 # smoke (快速正确性)
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --model Qwen/Qwen3-4B
+python src/runtime/saver_bench.py --smoke --connector-mode saver-offload --model Qwen/Qwen3-4B
 
 # 将单配置的指标、样本和single_result.json写入指定目录
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
+python src/runtime/saver_bench.py --smoke --connector-mode saver-offload \
   --output-dir tmp/saver_bench/smoke-$(date +%Y%m%d-%H%M%S)
 
 # 使用本地模型目录
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
+python src/runtime/saver_bench.py --smoke --connector-mode saver-offload \
   --model Qwen/Qwen3-4B \
   --model-path /root/autodl-tmp/models/Qwen3-4B
 
@@ -131,14 +131,15 @@ model: Qwen/Qwen3-4B
 - **进程清理**：runner 只终止自己登记的PID/创建时间/进程组，不再全局扫描`vllm.entrypoints`或`/dev/nvidia*`。启动失败时先检查`tmp/saver_owned_servers.json`和端口，不要在共享机器直接`fuser -k /dev/nvidia*`。
 - **run隔离**：每次服务使用独立runtime目录、metrics路径和`run_id`；metrics以临时文件+`os.replace`发布，benchmark拒绝读取其他run的数据。
 - **LMCache 验证**：LMCache 0.4.7 在 CUDA 13.0 + driver 580 上 **完全正常**。`lmcache-cpu` smoke (22/22) + multi_round (106/106) 均通过。
-- **packed payload**：SAVERConnectorV2默认启用，save端直接写`KV_2LTD` contiguous buffer；`enable_packed_payload=false`仅用于回归/消融。
-- **MLT策略**：V2在所有平台默认关闭MLT，先使用已有正确性证据的packed-unpack/copy fallback。只有原生Linux通过正确性门禁后才用`--enable-mlt`同时显式开启H2D和D2H；`--ablation no_mlt`必须同时关闭二者，`async_multi_layer_transfer=true`只用于性能消融，不能作为correctness baseline。
+- **主路径**：`saver-offload`使用vLLM canonical `SharedOffloadRegion`和SAVER完整块SSD后端。`saver-v2-legacy`只用于历史回归或尚未迁移的压缩实验。
+- **MLT策略**：新路径默认`--mlt-mode auto`，只有布局/拓扑/锁页内存门禁和真实CUDA启动自检全部通过才启用双向MLT；`on`要求必须启用，`off`明确使用native handler。WSL的`auto`使用`wsl-safe-copy`。`--enable-mlt`是兼容别名，等价于`on`。
+- **SSD持久目录**：默认每个run隔离。跨服务复用时显式传`--saver-ssd-root`；可变本地权重目录同时传`--saver-model-fingerprint`，防止同路径权重变化后错误复用。
 
-## v2已知限制
+## 已知限制
 
-- `multi_layer_kv_transfer`异步零同步路径只用于消融；默认路径优先保证真实回填后再返回命中。
-- SAVER当前只支持`VLLM_ENABLE_V1_MULTIPROCESSING=0`；connector初始化会fail-fast。manifest不包含tensor，不能把manifest ready当作命中。
-- **Ghost+FTRL 需要 scheduler/worker 共享 GhostTracker**：vLLM 为不同 role 创建独立 Connector 实例。GhostTracker 和 FTRLLearner 在受支持的单进程拓扑内使用class-level共享状态。
+- 新主路径不再依赖legacy connector的进程内tensor payload单例，但MLT当前只验收到`world_size=1`；多GPU/TP/PP会回退native handler，尚未做正式功能矩阵。
+- 外部offload不能绕过vLLM启动时至少容纳一个`max_model_len`请求的GPU KV容量检查，也不等于活跃请求attention级分页。
+- SSD文件和索引支持进程重启重建；跨服务真实模型命中、模型权重变更隔离及原生NVMe长压仍待验证。
 - **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。
 - **结果口径**：最终性能和上下文扩展数据必须有当前commit、环境、命令和原始输出目录。APC-first历史矩阵不能单独证明SAVER外部回填；当前风险和验证顺序见`docs/analysis/finals-readiness.md`。
 - **指标口径**：cache hit只取API/connector的物理token计数；没有物理计数时报0或N/A，不再用TTFT反推。单配置`context_extension_factor`为N/A，只由成功+exact-match门禁的expansion sweep计算SAVER/native最大上下文比。WSL无法提供NVIDIA按进程显存时明确标为unavailable，不把0MB解释为真实峰值。

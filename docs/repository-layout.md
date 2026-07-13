@@ -17,7 +17,8 @@
 | 路径 | 用途 |
 |---|---|
 | `src/saver/` | SAVER数据面、runtime/control plane、engine、scoring、compression、storage、telemetry和实验性plugin边界 |
-| `src/integration/vllm/` | vLLM Connector集成、workload构造和connector工具 |
+| `src/integration/vllm/offloading/` | 当前主路径：SAVER OffloadingSpec、CPU/SSD tier、MLT handler、策略适配和指标 |
+| `src/integration/vllm/`其余文件 | legacy Connector、workload构造和兼容工具；新增数据面功能不得继续分叉到legacy路径 |
 | `src/runtime/` | 维护中的benchmark和运行入口；`saver_bench.py`是主要复现runner，以`_`开头的文件是维护/研究辅助入口 |
 | `src/events/` | trace/observability预留事件schema；除非正式废弃该边界，否则保留 |
 | `tests/test_saver/` | 主线单元和聚焦集成回归测试 |

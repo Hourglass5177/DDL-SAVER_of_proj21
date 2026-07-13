@@ -5,7 +5,7 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)和[2026-07-13 系统审计与整改报告](docs/analysis/2026-07-13-system-audit.md)为准。提交`47c5da3`的干净WSL smoke由服务日志确认实际加载Qwen3-1.7B：4/4、`exact_match=true`、7/7 load hit和112 external tokens。此前同代码工作树的三级压力连续三轮均为39/39、`exact_match=true`，并观测到8次demote、8次promote和双向SSD I/O，但三轮均为dirty working tree。两类结果只用于功能门禁，不代表正式云环境性能。
+当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)和[2026-07-13 系统审计与整改报告](docs/analysis/2026-07-13-system-audit.md)为准。提交`a6ed2eb`的干净WSL三级压力由服务日志确认实际加载Qwen3-1.7B：40/40、`exact_match=true`、429个完整block写入CPU并降级SSD、8个block从SSD提升并回填GPU、128个external hit tokens，SSD读写均非零。该结果只用于功能门禁，不代表原生Linux、正式NVMe或性能收益。
 
 **队伍名：** MustSaveDDL，华中科技大学
 
@@ -26,12 +26,12 @@ DDL-SAVER的目标是在不修改vLLM源码的前提下，为大模型推理过�
 
 DDL-SAVER围绕这个要求实现了四个核心能力：
 
-- 透明集成：基于vLLM`KVConnectorBase_V1`实现out-of-treeConnector，不修改vLLM源码。
+- 透明集成：使用vLLM内置`OffloadingConnector`加载out-of-tree `SAVEROffloadingSpec`，不修改vLLM源码。
 - 三级存储：在GPU显存、CPU页锁定内存和SSD之间跟踪、迁移和回填KVblock。
 - 策略引擎：使用8维可解释特征、Ghost队列和FTRL**在线学习**决定准入、保护、驱逐和降级。
-- 数据面优化：基于LMCache机制做定制适配，使用packed KV_2LTD布局、LMCache-derived MLT和C++批量cudaMemcpyAsync降低传输开销。
+- 数据面优化：复用vLLM canonical shared offload region，并以能力门禁接入LMCache-derived MLT；不满足门禁时使用可观测的安全fallback。
 
-当前主线是`SAVERConnectorV2`。底层数据面不是从零重写，也不是直接照搬原版LMCacheConnector，而是在LMCacheApache-2.0实现基础上抽取并改造PinMemoryAllocator、MemoryObj和`multi_layer_kv_transfer`等关键机制，形成`src/saver/dataplane/lmcache_derived/`适配边界；上层控制面则由SAVER自研，负责catalog、movement、policy、admission、coordinator、Ghost+FTRL、压缩和telemetry。换言之，DDL-SAVER是“LMCache-derived数据面适配+SAVER控制面策略引擎”的组合系统。
+当前主线是`src/integration/vllm/offloading/`中的`SAVEROffloadingSpec`，runner模式为`saver-offload`。它复用vLLM公开的canonical CPU offload和tiering生命周期，自研完整块SSD后端、命名空间、准入/替换适配和run-scoped telemetry，并以LMCache的`multi_layer_kv_transfer`作为门禁优化。旧`SAVERConnectorV2`保留为`saver-v2-legacy`历史兼容和压缩实验路径，不再承接新的数据面功能。
 
 ## 2.赛题分析和相关资料调研
 
@@ -66,11 +66,11 @@ vLLM0.23.0
         |
         | KVConnectorBase_V1
         v
-src/integration/vllm/
-  SAVERConnectorV2
-    save: save_kv_layer -> wait_for_save -> packed KV_2LTD -> CPU/SSD
-    load: catalog+payload双检查 -> MLT/unpack/BatchedCppCopyAdapter -> GPU
-    gating: scheduler_patch协调vLLM内部前缀缓存行为，保证真实回填后再返回命中
+src/integration/vllm/offloading/
+  SAVEROffloadingSpec + built-in OffloadingConnector
+    save: GPU canonical block -> SharedOffloadRegion -> persistent SSD block
+    load: checksum SSD block -> SharedOffloadRegion -> qualified MLT/safe copy -> GPU
+    gating: vLLM ref/protected rules + complete-block promotion + physical metrics
         |
         v
 src/saver/
@@ -86,23 +86,15 @@ src/saver/
 
 ### 3.1控制面
 
-控制面以`SAVERCatalog`为唯一逻辑真相源，记录每个KV对象的层完整性、所在层级、迁移状态、pin计数和错误状态。由于vLLM会为scheduler和worker创建不同Connector实例，catalog、payload store、GhostTracker和FTRLLearner使用进程级共享状态，避免实例隔离导致的命中和学习断链。
-
-`SAVERPolicyEngine`负责store/load准入，`SAVERCoordinator`负责周期性驱逐、CPU压力驱逐和CPU到SSD的降级。驱逐前按token位置做分级保护：开头关键prefix保护最强，body次之，decode最容易逐出。低GPU利用率下系统会退化为确定性LRU，优先保证正确性和可复现性。
+新主线复用vLLM scheduler拥有的`TieringOffloadingManager`和ref/protected规则。SAVER在该边界增加logical block级sticky admission和advisory replacement；策略只选择候选，不直接篡改共享区、SSD索引或vLLM block状态。旧catalog/coordinator继续服务legacy路径。
 
 ### 3.2数据面
 
-数据面围绕减少小粒度拷贝和避免不必要GPU同步设计：
-
-- `CpuTensorPayloadStore`将KVblock保存在进程内CPU内存，支持PinMemoryAllocator、LRU、pin和packed payload。
-- packed payload使用`KV_2LTD`布局，即`[2,num_layers,num_tokens,num_heads*head_dim]`，便于一次kernel搬运多层KV。
-- load路径优先尝试LMCache-derived`multi_layer_kv_transfer`，失败后fallback到packed unpack，再fallback到per-layer批量copy。
-- save路径支持MLTD2Hbulk save，将原本逐层`.cpu()`同步改为延迟到`wait_for_save`后统一搬运。
-- `BatchedCppCopyAdapter`通过JIT编译C++扩展把多次`copy_`封装到一次C++调用中，减少Python循环开销。
+CPU主层使用vLLM `SharedOffloadRegion`的canonical完整block表示；SSD次层以不可变完整block文件、checksum、SQLite WAL索引和原子发布实现持久化。load在全部SSD block校验成功后才写CPU目标，再通过MLT或安全fallback回填GPU。详细事务和失败行为见`docs/design.md`。
 
 ### 3.3策略面
 
-SAVER驱逐评分使用8维特征：
+现有SAVER驱逐评分保留8维候选接口：
 
 | 维度 | 含义 |
 |------|------|
@@ -115,11 +107,11 @@ SAVER驱逐评分使用8维特征：
 | phase | prefix/body/decode阶段 |
 | size | KV块大小 |
 
-GhostTracker记录被逐出的块。当后续请求重新访问这些块时，系统把它识别为ghosthit，并将原驱逐决策中贡献最大的维度反馈给FTRLLearner。FTRL按prefix/body/decode三个位置组更新权重，形成“逐出-重访-修正”的在线学习闭环。
+GhostTracker记录真实逐出后的块，并把重访问反馈给分位置组权重。当前`complete`是死特征，其他若干维度也缺少稳定动态来源；正式材料不得把维度数量本身写成已证明创新收益。该部分由ljx在数据门禁之后重构和消融。
 
 ### 3.4压缩面
 
-压缩模块位于`src/saver/compression/`，支持per_tensor、per_channel、per_token和KIVI风格非对称量化，覆盖8-bit、4-bit和2-bit配置。当前工程默认采用per_tensor8-bit对称量化作为稳健预设，其他预设用于压缩消融和质量评估。
+压缩模块位于`src/saver/compression/`，但尚未接入新SSD主路径。`saver-offload`当前明确拒绝压缩配置，requested/effective codec均保持`none`，避免把legacy路径的静默fallback误写为冷层压缩。SSD在线压缩由sql后续实现并单独做质量与物理压缩比门禁。
 
 ## 4.开发计划
 
@@ -157,7 +149,7 @@ GhostTracker记录被逐出的块。当后续请求重新访问这些块时，�
 
 ```bash
 python -m pytest tests/test_saver -q
-# Latest repository-governance verification: 141 passed.
+# 2026-07-14，主路径与文档收敛后的本地回归：190 passed。
 ```
 
 测试覆盖：
@@ -176,15 +168,16 @@ python -m pytest tests/test_saver -q
 
 ```bash
 # WSL2开发环境
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl \
+SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py --smoke \
+  --connector-mode saver-offload --wsl \
   --model Qwen/Qwen3-1.7B
 
 # 原生Linux
 export HF_ENDPOINT=https://hf-mirror.com
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
+python src/runtime/saver_bench.py --smoke --connector-mode saver-offload
 
 # 使用本地模型目录，逻辑模型名仍写入结果和请求
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
+python src/runtime/saver_bench.py --smoke --connector-mode saver-offload \
   --model Qwen/Qwen3-4B \
   --model-path /root/autodl-tmp/models/Qwen3-4B
 
@@ -384,7 +377,8 @@ WSL2：
 
 ```bash
 /usr/lib/wsl/lib/nvidia-smi
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
+SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
+  --smoke --connector-mode saver-offload --wsl
 ```
 
 原生Linux：
@@ -392,7 +386,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
 ```bash
 nvidia-smi
 export HF_ENDPOINT=https://hf-mirror.com
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2
+python src/runtime/saver_bench.py --smoke --connector-mode saver-offload
 ```
 
 模型选择：
@@ -436,12 +430,12 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 
 ### 当前不足
 
-1. **SSD正式验证不充分**：WSL 开发门禁已连续三轮观测到 demote/promote 和双向 I/O，但仍缺最终提交上的原生 Linux/NVMe 长压、重启及故障注入证据。
-2. **进程拓扑受限**：V2 CPU payload store是进程内实现；当前runner强制vLLM单进程，尚不是可跨进程或重启恢复的数据面。
+1. **SSD正式验证不充分**：干净WSL开发门禁已观测到demote/promote和双向I/O，但仍缺原生Linux/NVMe长压、跨服务复用及故障注入证据。
+2. **进程拓扑待验收**：新主路径使用vLLM shared offload region，不再依赖legacy tensor单例；多进程、多GPU、TP/PP和多KV group仍缺正式矩阵。
 3. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。
 4. **多模型和硬件覆盖有限**：当前功能证据集中在Qwen与NVIDIA环境，未能证明通用平台支持。
 5. **策略消融未完成**：Ghost/FTRL、准入和强制驱逐已有开关，但缺少同条件原生Linux矩阵来量化组件贡献。
-6. **MLT环境差异**：MLT 当前在所有平台默认关闭；原生 Linux 只能用 `--enable-mlt` 显式开启并与安全 fallback 独立验证，不能把一个环境的结果外推到另一个环境。
+6. **MLT环境差异**：MLT默认`auto`并要求能力门禁和启动自检；WSL effective engine为`wsl-safe-copy`，原生Linux仍须分别验证`auto/on/off`，不能跨环境外推。
 
 ### 可改进方向
 

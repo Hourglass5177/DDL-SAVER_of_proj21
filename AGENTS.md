@@ -29,7 +29,7 @@ The project deliberately assigns different work to agents with different reliabi
 | Local refactors, isolated implementation, test additions, documentation maintenance, configuration, formatting, and routine bug fixes | Claude/DeepSeek or another implementation agent | Human or Codex review when behavior reaches a protected boundary |
 | Competition claims, final design, presentation, video, AI disclosure, and third-party attribution | Team members | Team review and source-backed evidence |
 
-Protected boundaries include the `SAVERConnectorV2` lifecycle, catalog/payload consistency, CPU/SSD movement protocol, cross-process state, cache-hit accounting, metric definitions, and vLLM/LMCache integration. Routine agents must not change these boundaries, their invariants, or benchmark conclusions without an explicit review task.
+Protected boundaries include the `SAVEROffloadingSpec` and legacy `SAVERConnectorV2` lifecycles, complete-block CPU/SSD protocol, cross-process state, cache-hit accounting, metric definitions, and vLLM/LMCache integration. Routine agents must not change these boundaries, their invariants, or benchmark conclusions without an explicit review task.
 
 ## 3. Architecture Invariants
 
@@ -39,7 +39,10 @@ Protected boundaries include the `SAVERConnectorV2` lifecycle, catalog/payload c
 - Keep physical GPU block IDs separate from logical block positions. Key generation, token offsets, prefix protection, and policy features must use canonical content/position data, never allocator slot numbers.
 - Compatibility metadata for one request must never generate a positive hit for another request. Prefer canonical token-content keys across scheduler and worker; a global last-request token list is not a cache index.
 - Keep the catalog, payload store, tier ledger, movement state, and telemetry mutually consistent. Define ownership and failure behavior before changing any one of them.
-- `SAVERConnectorV2` currently requires the documented single-process vLLM mode because its in-process state is not a general multiprocess payload backend. Do not represent this limitation as solved without a verified shared backend.
+- The primary data path is `saver-offload` / `SAVEROffloadingSpec`. Add new CPU, SSD, MLT, namespace, or tier-lifecycle behavior there. Keep `SAVERConnectorV2` as `saver-v2-legacy` for correctness regression and unmigrated experiments; do not grow two competing data planes.
+- SSD publication and recovery operate on complete logical offload blocks. Preserve namespace isolation, checksum validation, write/fsync/rename/index ordering, staged all-or-nothing loads, bounded capacity, and restart reconciliation.
+- MLT defaults to capability-gated `auto`. `on` must fail if qualification or the CUDA guard roundtrip fails; fallback must record its effective engine and must never be reported as MLT. WSL safe-copy evidence is not native-Linux MLT evidence.
+- Legacy `SAVERConnectorV2` requires the documented single-process mode. The primary path uses vLLM shared offload regions, but multiprocess, multi-GPU, TP/PP, and multi-group support remain unverified until an explicit topology matrix passes.
 - The project must distinguish SAVER external hits from vLLM APC/internal `cached_tokens`. One is never evidence for the other.
 - Cache-hit rates require physical token counters. Do not infer them from TTFT. Single-run context-extension fields stay unavailable unless a validated maximum-context sweep supplies a SAVER/native boundary ratio.
 - Preserve fallback behavior and correctness checks around GPU copy paths. A faster path that cannot prove exact recovery is not a cache-hit path.
@@ -80,7 +83,7 @@ WSL functional smoke must use the documented flag and an explicit functional-evi
 ```bash
 /usr/lib/wsl/lib/nvidia-smi
 SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
-  --smoke --connector-mode saver-v2 --wsl --model Qwen/Qwen3-1.7B
+  --smoke --connector-mode saver-offload --wsl --model Qwen/Qwen3-1.7B
 ```
 
 Only terminate benchmark process groups whose PID, creation time, and repository ownership were recorded by this runner. Do not use global process-name or device-wide GPU cleanup by default. Record incomplete verification and its reason instead of presenting it as a pass.

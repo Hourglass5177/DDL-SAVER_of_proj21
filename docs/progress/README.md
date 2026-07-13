@@ -18,10 +18,11 @@
 | `010-repository-governance-and-final-prep.md` | 决赛准备 | 整理协作规范、证据边界和决赛优先级 |
 | `011-system-audit-remediation.md` | 系统审计整改 | 修复事务/完整性/SSD/metrics并通过WSL真实回填门禁 |
 | `012-data-first-three-tier.md` | 数据优先三级链路 | 收敛CPU所有权、demote-before-drop、SSD完整性和可信runner |
+| `013-native-offload-and-mlt.md` | 原生offload主路径 | 通过OffloadingSpec go/no-go，完成完整块SSD、MLT门禁和干净WSL三级证据 |
 
 ## 使用约定
 
 - 本目录记录已完成且可长期引用的阶段成果，不充当实时任务看板。
 - 当前分支、命令、验证结果、风险和下一步工作记录在已提交的`handoff/`，索引见`handoff/README.md`。
-- 主线代码入口为`SAVERConnectorV2`和`src/runtime/saver_bench.py`；测试、运行方式和证据边界以`docs/reproduction.md`、`experiments/EXPERIMENT_GUIDE.md`和README为准。
+- 主线代码入口为`SAVEROffloadingSpec`（`src/integration/vllm/offloading/`）和`src/runtime/saver_bench.py --connector-mode saver-offload`；旧V2为legacy。测试、运行方式和证据边界以`docs/reproduction.md`、`experiments/EXPERIMENT_GUIDE.md`和README为准。
 - 当前面向决赛的系统性风险和逐项整改状态见`docs/analysis/2026-07-13-system-audit.md`；简版准备清单见`docs/analysis/finals-readiness.md`。

@@ -1,110 +1,84 @@
 # 设计方案
 
-## 目标
+## 目标与边界
 
-DDL-SAVER面向AI推理负载优化KVCache存储管理。系统在GPU显存、CPU内存和SSD外存之间保存、迁移和回填KV block，目标是在有限显存下提升长上下文和共享prefix场景的可复用能力。
+DDL-SAVER通过vLLM公开KV Connector接口管理跨请求的完整KV block副本，在GPU、CPU和SSD之间保存、降级、提升和回填，不修改vLLM源码。当前能力是外部prefix/KV复用，不拥有vLLM活跃请求的GPU block，也不能绕过vLLM启动时“至少容纳一个`max_model_len`请求”的KV pool检查。
 
-## 当前架构
+## 当前主架构
 
-```
-vLLM 0.23.0
-  Scheduler / Worker / PagedAttention
-        | KVConnectorBase_V1
+```text
+vLLM 0.23.0 Scheduler / Worker / PagedAttention
+        |
+        | built-in OffloadingConnector
         v
-src/integration/vllm/
-  SAVERConnectorV2 (默认) / SAVERConnector (v1基线)
-  save → AsyncSaver / MLT D2H bulk save → CpuTensorPayloadStore (packed KV_2LTD)
-  load  → multi_layer_kv_transfer / packed unpack / BatchedCppCopyAdapter fallback
+SAVEROffloadingSpec（仓库外加载）
+  scheduler:
+    SAVER sticky admission + advisory replacement
+    SharedOffloadRegion（完整逻辑块CPU主层）
+    SAVERSSDSecondaryTier（持久化SSD次层）
+  worker:
+    canonical KV cache handlers
+    MLT H2D/D2H或经过遥测的安全fallback
         |
         v
-src/saver/
-  engine/coordinator    ── 驱逐协调器（读SAVERCatalog + 写SAVERMetrics）
-  engine/eviction       ── SAVEREvictionEngine (Ghost+FTRL+8-dim评分)
-  scoring/features      ── 8维特征提取 (shared/complete/chain/recency/frequency/cost/phase/size)
-  scoring/ghost_tracker ── Ghost追踪（记录驱逐+检测重访问→FTRL反馈）
-  scoring/ftrl_learner  ── 负熵正则FTRL（per-position-group乘法权重闭式更新）
-  runtime/catalog       ── 统一块状态目录（GPU_READY/CPU_READY/SSD_READY）
-  dataplane/            ── CpuTensorPayloadStore + GPU copy adapters
-  telemetry/            ── SAVERMetrics单例（run-scoped原子dump）
+run-scoped process-sharded JSONL metrics
 ```
 
-## 关键路径
+主入口是`--connector-mode saver-offload`，实现位于`src/integration/vllm/offloading/`。旧`SAVERConnectorV2`保留为`saver-v2-legacy`兼容、历史回归和尚未迁移的压缩实验路径，不再作为新增数据面功能的默认落点。
 
-### 保存
-1. vLLM worker 调用 `save_kv_layer()`，对已存储block直接跳过，避免warm请求重复保存。
-2. 常规路径由`AsyncSaver`后台保存；通过原生 Linux 正确性门禁后可用`--enable-mlt`显式启用MLT D2H bulk save。
-3. V2 只由`CpuTensorPayloadStore`持有 CPU tensor payload，不再把每层复制到 serialized `CpuTier`；store优先保存packed`KV_2LTD`buffer，fallback为per-layer entry。
-4. store plan 同时携带物理 block ID 和逻辑 block index；GPU访问使用前者，token position、catalog和策略元数据使用后者。
-5. `_record_async_persist_success`或bulk save完成后更新catalog和coordinator metadata。
+## 数据所有权
 
-### 命中
-1. Scheduler 使用规范 BlockKey 查找：显式 key 优先，其次 token 内容哈希，只有缺少 token 时才使用 raw hash。
-2. Scheduler 通过 `SAVERCatalog.count_complete_prefix` 查找可用block，并与当前进程可读的 payload 交叉检查；SSD block 必须先校验并完整预提升到 CPU，预提升失败时返回 miss/recompute。
-3. `SharedPayloadManifest`只辅助同 token 请求的 key 兼容，不作为 payload 命中证据。
-4. 只有完整 loadable block 才返回正命中；策略明确拒绝时禁止 fallback 绕过。
+### GPU与CPU
 
-### 加载
-1. Worker 侧 `start_load_kv()`优先读取packed`KV_2LTD`payload。
-2. 默认使用已验证的同步 unpack/copy 路径。LMCache-derived`multi_layer_kv_transfer`在所有平台默认关闭，只能在原生Linux用`--enable-mlt`显式开启并等待完整token数；`no_mlt`消融同时关闭H2D和D2H MLT。
-3. MLT失败或未命中packed时，fallback到packed unpack，再fallback到per-layer`BatchedCppCopyAdapter`；worker 在 copy 前再次检查全部 layer、shape 和 block 边界。
-4. 加载后记录 block access → coordinator.on_block_accessed → ghost检测。
-5. Ghost命中 → FTRL权重更新。
+- GPU KV block始终由vLLM拥有；SAVER只通过公开load/store spec读取或回填vLLM分配的物理槽位。
+- `SharedOffloadRegion`的一行对应一个完整逻辑offload block，包含全部worker/rank切片；scheduler只在worker transfer成功完成后将其视为CPU可加载。
+- logical content hash和group组成`OffloadKey`，物理GPU/CPU block ID只用于寻址，不参与内容身份或prefix位置计算。
 
-### 驱逐 (Ghost+FTRL在线学习闭环)
-1. SAVERCatalog 作为唯一block状态源（消除双账本）
-2. 生产/功能默认关闭周期性强制驱逐；容量不足先同步 demote 到 SSD，只有 SSD 完整副本发布后才删除 CPU payload。策略实验可显式启用强制驱逐。
-3. 8维评分只选择候选；真实 demote/force-evict 成功后才向 GhostTracker 和 metrics 提交驱逐。
-4. Recovery phase 重访问 → ghost命中 → 新增 blame 事件按 prefix/body/decode 位置组消费一次。
-5. FTRLLearner 使用负熵正则 FTRL 的 simplex 乘法权重闭式更新；旧累计 ghost 不会重复惩罚。
+### SSD
 
-## 模块依赖
+`SAVERSSDSecondaryTier`以一个不可变文件保存一个完整逻辑block。写入顺序为：临时文件完整写入、`fdatasync`、原子`rename`、目录`fsync`、SQLite WAL索引提交。文件头记录schema、namespace、内容键、group、payload长度、checksum和effective codec。
 
-```
-connector_v2.py ──► CpuTensorPayloadStore ──► PinMemoryAllocator
-     │                      │
-     ├──► BatchedCppCopyAdapter (GPU copy)
-     │
-     └──► coordinator ──► SAVERCatalog (唯一真相源)
-               │
-               ├──► SAVEREvictionEngine
-               │       ├──► extract_features (8-dim)
-               │       ├──► GhostTracker (驱逐记录+ghost检测)
-               │       └──► FTRLLearner (权重更新)
-               │
-               └──► SAVERMetrics (dump到文件)
-```
+读取先把同一promotion job的全部block解码、校验并暂存；任一block失败时不修改CPU目标。全部校验成功后才写入CPU共享区。LRU容量按实际文件字节计算，活跃或受保护key不能被删除；重启时清理半写临时文件、删除失效索引并校验孤儿文件。
 
-## 当前配置参数
+namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑以及vLLM/LMCache版本。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。
 
-| 参数 | 值 | 说明 |
-|------|-----|------|
-| 模型 | 默认`Qwen/Qwen3-4B` | `--model`记录逻辑ID，`--model-path`指定vLLM实际加载位置 |
-| CPU pool | 由benchmark配置控制 | 小池制造CPU压力，正式结果需标注配置 |
-| 强制驱逐间隔 | 默认0 | 仅策略训练/消融显式启用 |
-| 驱逐比例 | 由benchmark配置控制 | 控制每轮候选逐出比例 |
-| packed payload | 默认开启 | save端直接写`KV_2LTD`，不依赖`wait_for_save`二次pack |
-| MLT | 所有平台默认关闭 | 原生Linux用`--enable-mlt`显式启用；异步模式仅用于消融 |
-| FTRL eta | 0.10 | 学习率 |
-| 冷启动探索 | ε=0.15, 前100步 | epsilon-greedy |
-| PROTECTION_STEPS | 由benchmark配置控制 | 新建块保护窗口 |
+## MLT与fallback
 
-## 已验证
+`--mlt-mode auto|on|off`控制新路径的双向MLT：
 
-```bash
-python -m pytest tests/test_saver -q
-SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
-  --smoke --connector-mode saver-v2 --wsl --model Qwen/Qwen3-1.7B
-# 2026-07-13 WSL：实际1.7B CPU smoke 4/4；tier_stress连续三轮39/39
-# 每轮 exact_match=true、demote=8、promote=8、external tokens=112
-# 运行时工作树为dirty，只作为开发门禁；正式性能仍以AutoDL最终提交工件为准
+- `auto`是默认值。只有单KV group、`block_size_factor=1`、单worker、标准五维同dtype布局、锁页连续staging和精确page geometry全部满足，并通过真实CUDA启动自检后，才同时启用H2D与D2H MLT。
+- `on`要求MLT门禁必须通过，否则服务启动失败，不允许静默降级。
+- `off`使用vLLM原生批量handler并保留同口径遥测。
+- WSL的原生shared-mmap swap在本机出现过CUDA illegal address，因此`auto`明确使用同步canonical copy，effective engine记录为`wsl-safe-copy`。这不是原生Linux性能配置。
 
-python src/runtime/saver_bench.py --workload tier_stress --connector-mode saver-v2
-# 用于验证GPU→CPU→SSD链路和策略指标
-```
+启动自检使用独立scratch KV tensor执行D2H/H2D roundtrip，并检查目标和guard block。运行时每个异步job持有staging、kernel参数和CUDA event直到完成；H2D consumer等待transfer event，D2H在生产stream之后提交。几何、布局、dtype、边界、完整token数或copy结果不符均fail closed。
+
+旧LMCache-derived helper也遵守相同底线：不再静默替换block size，不截断仍在飞行的buffer引用，显式区分NHD/HND，并在MLT保存失败时回退到per-layer完整保存。
+
+## 调度与策略
+
+- admission对同一`OffloadKey`使用有界sticky decision，避免每层/每次回调重新决策；已存在块不重复拒绝。
+- replacement policy必须遵守vLLM ref count和protected key，候选不足时返回`None`，不得部分逐出。
+- `policy_mode=saver`接入现有Ghost/乘法权重ranking，异常或选择结果非法时确定性回退LRU。
+- 现有八维策略仍有`complete`死特征和部分近常量信号，策略收益尚未验收。它由ljx在数据门禁之后按`docs/advanced_plan.md`重构；当前三级链路正确性不依赖策略收益结论。
+
+## 指标语义
+
+每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason、成功与失败block/token/bytes、admission、external lookup、SSD store/load和transfer latency。
+
+- `external_lookup_positive_count`：scheduler发现完整块已在CPU主层就绪的次数。
+- `external_hit_tokens`：CPU到GPU handler成功完成的物理token数；失败job不计入。
+- `demote_count`/`promote_count`：成功SSD store/load的逻辑block数，不是job数。
+- vLLM APC `cached_tokens`与SAVER外部token严格分开。
+
+## 已验证与未验证
+
+提交`a6ed2eb`在WSL、Qwen3-1.7B、`SAVER_LOAD_VERIFY=1`、`tier_stress`下完成40/40请求并`exact_match=true`；429个完整block保存并降级到SSD，8个block从SSD提升并回填GPU，外部恢复128 tokens，SSD读写均非零。工件为`tmp/saver-offload-tier-a6ed2eb/`，只作开发功能证据。
+
+尚未完成：原生Linux MLT门禁和性能、正式NVMe长压/故障注入、跨服务持久化复用、多模型/非标准KV group、策略收益、冷层压缩、多GPU/TP/PP以及正式五维矩阵。WSL进程级GPU显存采样不可用，结果中的0不得解释为真实峰值。
 
 ## 第三方边界
 
-- vLLM: Apache-2.0, KVConnectorBase_V1, 零源码修改
-- LMCache: Apache-2.0, `lmcache_derived/`保留最小适配边界（PinMemoryAllocator + `multi_layer_kv_transfer`实验路径）
-- `src/saver/lmcache_plugin/`是独立的实验性LMCache插件边界；当前`SAVERConnectorV2` benchmark主线路径不依赖该插件
-- 完整版本、文件映射、本队增量和许可证副本见`third_party/README.md`
+- vLLM：Apache-2.0；使用built-in `OffloadingConnector`、公开`OffloadingSpec`和canonical KV offload API，未复制或修改vLLM源码。
+- LMCache：Apache-2.0；只调用已安装包的`multi_layer_kv_transfer`和布局工具，衍生适配文件保留来源说明。
+- 逐文件归属、版本和许可证见`third_party/README.md`及`docs/references/README.md`。

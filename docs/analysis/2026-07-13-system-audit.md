@@ -6,7 +6,7 @@
 
 审计范围：源代码、测试、README、设计/复现文档、实验指南、历史结果与本地赛题要求
 
-报告状态：第三版；首版审计已由提交 `a35b55e` 推送，第二版源码整改提交为`fc982d6`，当前版已记录数据优先三级链路整改和证据更正
+报告状态：第四版；首版审计提交为`a35b55e`，2026-07-14已记录原生OffloadingSpec主路径、完整块SSD、MLT能力门禁和干净WSL三级证据
 
 ## 1. 报告目的
 
@@ -40,24 +40,23 @@
 
 ## 3. 当前系统边界
 
-当前主线是 `SAVERConnectorV2`，主要能力包括：
+当前主线是vLLM内置`OffloadingConnector`加载仓库外`SAVEROffloadingSpec`，主要能力包括：
 
-- 通过 vLLM `KVConnectorBase_V1` out-of-tree 接入，不修改 vLLM 源码。
-- 使用进程内 `CpuTensorPayloadStore` 保存 per-layer 或 packed `KV_2LTD` payload。
-- 使用 catalog、movement、coordinator、Ghost/FTRL、admission 和 telemetry 组成控制面。
-- 使用 MLT、packed unpack 和批量 copy 组成多级 GPU 回填路径。
-- 使用 `TieredStorageManager` 和 `SsdTier` 实现 CPU/SSD 字节 payload 的实验性迁移。
+- 通过公开`OffloadingSpec`和canonical KV offload API接入，不修改vLLM源码。
+- 使用vLLM `SharedOffloadRegion`保存完整逻辑CPU block，由scheduler管理tier生命周期。
+- 使用SAVER完整块SSD次层实现原子写、checksum、SQLite WAL index、restart reconciliation和LRU容量。
+- 使用sticky admission、受ref/protected约束的advisory replacement和run-scoped telemetry。
+- 使用启动自检后的双向MLT；不满足门禁时使用明确记录effective engine的安全fallback。
 
 必须明确的限制：
 
-- benchmark 强制 `VLLM_ENABLE_V1_MULTIPROCESSING=0`；V2 payload 不是跨进程共享后端。
-- `SharedPayloadManifest` 只共享 ready 标记和 token IDs，不共享 tensor payload。
-- 旧WSL工件报告为Qwen3-1.7B但EngineCore实际加载默认Qwen3-0.6B，其模型标签已作废。修复runner后，服务日志确认实际Qwen3-1.7B：CPU smoke证明7个完整block/112 tokens回填，三级压力连续三轮出现demote/promote和双向SSD I/O且输出exact match。
+- legacy V2仍受单进程tensor payload限制；新主路径的CPU数据由vLLM shared region管理，但多进程/多GPU拓扑尚未形成正式验证证据。
+- 旧WSL工件报告为Qwen3-1.7B但EngineCore实际加载默认Qwen3-0.6B，其模型标签已作废。提交`a6ed2eb`的干净WSL新主路径确认实际Qwen3-1.7B：40/40、exact match、429个demote、8个promote、128 external tokens和双向SSD I/O。
 - 历史 APC-first 矩阵中 SAVER 外部 load 为 0，不能证明 CPU/SSD/MLT 回填收益。
 
 ## 4. 执行摘要
 
-当前项目已完成本地可安全实施的首轮系统整改：P0 状态机、完整性、key 一致性和指标定义问题已关闭，SSD 具备进程重建和物理 compaction 单测，WSL 外部恢复保持 exact match。仍不能把“原生 Linux MLT/SSD 性能、自适应策略收益、正式系统开销、上下文扩展能力”作为已证实结论。
+当前项目已完成本地数据主路径收敛：原生OffloadingSpec通过go/no-go，CPU/SSD以完整逻辑block为事务单位，SSD具备原子发布、checksum、重启/损坏单测，MLT默认`auto`并要求能力门禁和启动自检，WSL三级外部恢复保持exact match。仍不能把“原生Linux MLT/SSD性能、自适应策略收益、正式系统开销、上下文扩展能力”作为已证实结论。
 
 剩余最高优先级工作集中在四类：
 
@@ -67,6 +66,20 @@
 4. 通过多次重复消融证明 admission、Ghost/FTRL 和分级保护的实际收益。
 
 后续顺序为：AutoDL 功能门禁 → 系统开销采样 → 正常性能矩阵 → 策略/MLT/压缩消融 → 上下文 sweep → 决赛材料。
+
+### 4.1 2026-07-14主路径复核
+
+本轮没有继续为legacy V2叠加第三套状态机，而是完成了本报告第7节建议的限时原型并通过go/no-go：
+
+1. vLLM内置`OffloadingConnector`拥有scheduler/worker lifecycle；SAVER不再自行模拟完整块完成通知。
+2. CPU主层只有canonical shared row这一种物理表示；SSD以完整row为事务，不存在per-layer catalog先完成、payload后补齐的窗口。
+3. SSD写入使用临时文件、数据同步、原子rename、目录同步和WAL索引；load先全量staging/checksum再修改CPU目标。
+4. MLT由几何/布局/拓扑/锁页内存和CUDA roundtrip共同门禁，requested/effective/fallback reason进入run-scoped指标；WSL不再调用会触发illegal address的shared-mmap native swap。
+5. admission对logical key做sticky decision，SSD成功block数、CPU→GPU成功token和scheduler ready事件分别计数，不用job数或TTFT代替物理量。
+
+本轮新发现并已关闭的问题包括：legacy MLT静默替换block size、在飞行H2D buffer只保留最近32个、默认stream与current stream排序错误、MLT pin分配/packed保存失败后丢弃deferred payload、SSD重启reconcile使用陈旧known集合、删除文件未同步目录、offload指标未透传commit/dirty身份。
+
+仍保持OPEN：原生Linux MLT和NVMe；跨服务SSD复用；ENOSPC/cancel/crash长压；TP/PP/多GPU/多group；非Qwen模型；八维死/常量信号；SSD在线压缩；正式性能和消融。旧A01-A23的`RESOLVED_LOCAL`只描述legacy实现本身，不自动构成新主路径的性能或平台证据。
 
 ## 5. 详细问题清单
 
@@ -373,13 +386,13 @@
 
 - 严重度：P2
 - 证据：E1
-- 状态：OPEN_ARCHITECTURE
+- 状态：RESOLVED_ARCHITECTURE
 
 现象：主线 V2 connector、`SAVERPolicyEngine`、`SAVEREvictionEngine` 和实验性 `lmcache_plugin` 各自维护部分策略；插件没有主线测试，配置也不被 benchmark 直接消费。
 
 影响：材料容易把“存在代码”误写成“主线已验证能力”，后续 agent 也可能修错路线。
 
-计划方案：冻结主线为 `SAVERConnectorV2`；plugin 明确标注 experimental，除非决赛确定采用，否则不扩展。统一策略反馈入口。
+解决：冻结主线为`saver-offload`/`SAVEROffloadingSpec`；V2改为legacy，plugin继续标注experimental。新增数据面功能只进入OffloadingSpec边界，策略通过manager接口选择候选。
 
 ### A22：测试数量充足但关键故障路径缺失
 
@@ -455,7 +468,7 @@
 | SSD | index v3保存complete/checksum；恢复allocation counter/ledger；原子index；live compaction；损坏/未完成读取fail-closed；demote-before-drop | catalog跨进程持久化、双文件崩溃事务和真实NVMe长压尚未完成 |
 | Metrics | run ID/独立路径/原子文件；usage completion tokens；取消 TTFT 假命中；单配 context extension 为 N/A；进程树周期采样；逻辑 SSD 字节 | WSL 的 NVIDIA 进程级显存记账不可用，正式 GPU peak、设备 I/O 和时间序列工件留 AutoDL |
 | 工程安全与合规 | connector 多进程 fail-fast；manifest 不冒充 payload；unknown model fail-fast；GPU cleanup 只处理登记进程组；第三方清单与 Apache-2.0 副本 | PPT/视频/最终设计的 AI 与第三方口径需团队最终复核 |
-| 测试 | 全量本地单测扩展到175项；实际1.7B CPU smoke通过；WSL三级压力连续三轮39/39、exact match、demote/promote各8 | 原生Linux MLT、干净提交NVMe压力、正式矩阵未执行 |
+| 测试 | 全量本地单测190项；干净提交实际1.7B WSL三级压力40/40、exact match、429个demote、8个promote、128 external tokens | 原生Linux MLT/NVMe压力、正式矩阵未执行 |
 
 ## 6. 整改路线与依赖
 
@@ -497,7 +510,7 @@ AutoDL 依赖：LRU、Ghost-only、learner-off、admission-off、full policy 的
 
 - 完整 `tests/test_saver`。
 - WSL `SAVER_LOAD_VERIFY=1` 功能 smoke。
-- WSL 默认no-MLT fallback：实际Qwen3-1.7B CPU smoke 4/4；三级压力连续三轮39/39、exact match、112 external hit tokens并有双向SSD I/O。
+- WSL `mlt_mode=auto`按能力门禁选择`wsl-safe-copy`：实际Qwen3-1.7B三级压力40/40、exact match、128 external hit tokens并有双向SSD I/O。
 - 本地 SSD 小容量压力、故障注入和 restart 测试。
 
 WSL 结果只证明功能和回归，不进入最终性能表。
@@ -550,6 +563,6 @@ WSL 结果只证明功能和回归，不进入最终性能表。
 
 ## 10. 第二版结论
 
-当前最可靠的项目陈述是：DDL-SAVER在受支持的vLLM单进程拓扑下实现了完整CPU KV payload保存、SSD降级和外部恢复，控制面事务及物理payload命中经过单元故障测试；WSL服务日志确认实际Qwen3-1.7B，干净提交`47c5da3`的CPU smoke为4/4，三级压力在同代码dirty工作树上连续三轮39/39、`exact_match=true`、demote/promote各8、112 tokens外部回填和双向SSD I/O。原生NVMe最终提交复验、MLT、完整自适应策略收益和五维正式性能数据仍待AutoDL。
+当前最可靠的项目陈述是：DDL-SAVER通过vLLM公开OffloadingSpec实现完整CPU KV block保存、SSD降级和外部恢复，SSD事务、重启、损坏和物理命中经过聚焦故障测试；WSL服务日志确认实际Qwen3-1.7B，干净提交`a6ed2eb`的三级压力为40/40、`exact_match=true`、429个demote、8个promote、128 tokens外部回填和双向SSD I/O。原生NVMe复验、原生MLT、多模型/多拓扑、完整自适应策略收益和五维正式性能数据仍待AutoDL。
 
 在 AutoDL R5 完成以前，仍不应宣称“生产级三级存储完成”“FTRL 已证明优于 LRU”“外部命中率 98%”或“上下文扩展倍数已提升”。历史 TTFT 推算图只能标为历史 estimated reuse，不是物理 cache hit。

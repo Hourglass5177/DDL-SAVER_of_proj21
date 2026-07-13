@@ -1,0 +1,38 @@
+# 013 原生OffloadingSpec与MLT数据面收敛
+
+## 阶段目标
+
+完成`docs/advanced_plan.md`中的vLLM native OffloadingSpec go/no-go，修复MLT和CPU/SSD数据边界，使GPU→CPU→SSD→CPU→GPU成为唯一新增主路径，并保留可审计fallback。
+
+## 稳定成果
+
+- 新增`src/integration/vllm/offloading/`，通过vLLM内置`OffloadingConnector`动态加载`SAVEROffloadingSpec`，未修改vLLM源码。
+- CPU主层复用`SharedOffloadRegion`的完整逻辑block；SSD次层采用一block一文件、BLAKE2b checksum、临时写+`fdatasync`+原子rename+目录`fsync`、SQLite WAL索引和实际字节LRU。
+- SSD namespace覆盖模型/revision/config摘要、tokenizer/RoPE、KV groups、dtype、并行拓扑和依赖版本；可变本地权重支持显式fingerprint。
+- MLT改为`auto|on|off`：`auto`经过布局、拓扑、锁页内存、精确geometry和CUDA启动roundtrip门禁；`on`失败即拒绝启动；WSL `auto`使用可观测的`wsl-safe-copy`。
+- legacy MLT不再静默修改block size或丢弃在飞行buffer；保存失败、pin分配失败、layout异常和不完整token数均回退到完整per-layer保存。
+- admission改为logical key级sticky decision；replacement遵守vLLM ref/protected规则；指标按run/role/PID分片，区分scheduler ready、CPU→GPU成功token和SSD成功block。
+- runner默认、主矩阵和context sweep切换到`saver-offload`；`saver-v2-legacy`仅保留兼容和未迁移压缩实验。
+- OOM预检不再假设外部prefix只占decode GPU空间；所有模式按完整活跃context+output计算GPU block下限，context extension只能来自成功且exact的实测边界。
+
+## 验证
+
+代码提交：`81888b3`；证据身份修复：`a6ed2eb`。
+
+```bash
+python -m pytest tests/test_saver -q
+# 190 passed
+
+SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
+  --connector-mode saver-offload --wsl --model Qwen/Qwen3-1.7B \
+  --workload tier_stress --context-len 1024 --max-model-len 1536 \
+  --gpu-memory-utilization 0.65 --max-num-seqs 2 \
+  --lmcache-cpu-gb 0.25 --saver-ssd-gb 4 --output-len 4 \
+  --mlt-mode auto --output-dir tmp/saver-offload-tier-a6ed2eb
+```
+
+干净提交结果：40/40、`exact_match=true`、429个GPU→CPU完整block、429个SSD store、8个SSD load/promotion、8个CPU→GPU block、128 external hit tokens；SSD读14,680,064 bytes、写787,218,432 bytes，`metrics_git_commit=a6ed2eb...`、`metrics_git_dirty=false`。工件只在本地`tmp/`，不提交大型原始日志。
+
+## 阶段边界
+
+该结果是WSL功能门禁，不证明原生Linux MLT性能、NVMe收益或正式系统开销。WSL按进程GPU显存采样仍不可用；`wsl-safe-copy`不是MLT性能结果。跨服务SSD复用、多进程/多GPU/多KV group、多模型、ENOSPC/cancel/crash长压、策略收益和在线压缩仍待后续阶段。

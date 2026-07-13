@@ -12,14 +12,14 @@
 
 > 2026-07-13 优先级更正：AutoDL SAVER-first 已实际触发外部恢复但输出错误，且当时真实 SSD 闭环未出现。数据正确性和三级链路因此先于策略、压缩、性能与消融。
 >
-> 2026-07-13 实施状态：首轮数据修复已完成，干净提交`47c5da3`的实际Qwen3-1.7B CPU smoke通过；同代码dirty working tree上的三级链路连续三轮通过。原生Linux最终提交、性能和故障长压仍未验收。
+> 2026-07-14 实施状态：原生OffloadingSpec原型通过go/no-go并成为主路径。干净提交`a6ed2eb`的实际Qwen3-1.7B WSL三级压力为40/40、exact match，出现429个demote、8个promote、128个physical external-hit tokens和双向SSD I/O。原生Linux MLT、正式NVMe性能/长压、多模型、策略和压缩仍未验收。
 
 ## 1. 执行摘要
 
 DDL-SAVER 当前已经具备以下可信能力：
 
 1. 通过 vLLM V1 KV Connector 在不修改 vLLM 源代码的前提下保存和恢复完整 KV block。
-2. WSL 上已有服务日志确认的 Qwen3-1.7B CPU smoke 和三级压力开发门禁；三级压力连续三轮39/39、输出 exact match，并有8次demote、8次promote、112个external hit tokens和双向SSD I/O。
+2. WSL 上已有干净提交的Qwen3-1.7B三级压力开发门禁：40/40、输出exact match，429个完整block降级SSD、8个block提升并回填GPU、128个external hit tokens和双向SSD I/O。
 3. CPU/SSD 字节迁移、SSD allocator、重启 ledger、compaction 和部分失败回滚具备单元测试覆盖。
 4. 具备内容寻址 BlockKey、catalog、movement、admission、Ghost/FTRL、packed payload、GPU copy fallback、压缩和 benchmark 骨架。
 
@@ -29,10 +29,10 @@ DDL-SAVER 当前已经具备以下可信能力：
 - CPU→SSD→CPU→GPU 已在 WSL 开发工作树连续三轮跑通，但尚无干净最终提交上的原生 Linux/NVMe 证据。
 - vLLM 启动时要求 GPU KV pool 至少容纳一个 `max_model_len` 请求；Connector 无法在该检查前把活跃 KV 迁移到 CPU/SSD。
 - 首轮修复已把 CPU 容量淘汰改为 demote-before-drop；SSD 写入失败时保留旧 CPU payload 并拒绝新 admission。
-- AutoDL 两次 SAVER-first 均出现 `load_count=7`、`external_hit_tokens=112` 且 `exact_match=false`；当前首要风险是错误 KV 被当作正命中，而不是外部恢复没有发生。
+- 历史AutoDL两次legacy SAVER-first均出现`load_count=7`、`external_hit_tokens=112`且`exact_match=false`；该证据已隔离。新主路径WSL exact恢复通过，但仍须在原生Linux确认问题没有环境相关残留。
 - 八维策略只有少数特征接入了真实动态信号；历史结果中的两个 0 是 Ghost 归因计数，不是权重。
 - KIVI 压缩配置当前会异常并静默回退为不压缩；MLT packed 与 SSD 镜像也没有形成端到端压缩链。
-- 当前高性能路径、单进程共享状态和 scheduler monkey patch 限制了多进程、AMD/XPU 和多模型通用性。
+- 新主路径已移除legacy scheduler monkey patch和tensor payload单例依赖，但高性能MLT、多进程/多GPU、AMD/XPU和多模型通用性仍缺正式证据。
 
 决赛主线应遵循以下优先级：
 
@@ -73,7 +73,7 @@ DDL-SAVER 当前已经具备以下可信能力：
 python -m pytest tests/test_saver -q
 ```
 
-结果：`165 passed in 11.09s`。
+结果：2026-07-14主路径与文档收敛后为`190 passed in 8.59s`。
 
 解释：现有局部契约无回归，但不能证明真实 SSD 压力能触发、策略特征有效、压缩矩阵可信或性能有收益。
 
@@ -226,10 +226,10 @@ vLLM 0.23 在创建 KV cache 时会先检查可用内存是否足以服务至少
 | 链路 | 代码状态 | 当前证据 | 结论 |
 |---|---|---|---|
 | GPU→CPU | Connector 保存完整 sealed block | WSL 真实恢复 E1 | 已打通外部副本保存，不等于 vLLM 活跃逐出 |
-| CPU payload→SSD | demote-before-drop同步事务 | WSL dirty-tree E1 + 单元 E2 | 开发门禁已触发；留原生Linux复验 |
-| SSD→CPU | checksum校验、全层读取、预提升 | WSL dirty-tree E1 + 单元 E2 | 开发门禁已恢复；留原生NVMe复验 |
+| CPU payload→SSD | vLLM完整CPU row→原子SSD block | 干净提交WSL E1 + 单元 E2 | 429个block成功；留原生Linux复验 |
+| SSD→CPU | checksum校验、全job staging、再写CPU | 干净提交WSL E1 + 单元 E2 | 8个block成功；留原生NVMe复验 |
 | CPU→GPU | batched copy/packed/MLT fallback | WSL no-MLT E1 | fallback 已证实；原生 MLT 留 AutoDL |
-| SSD→CPU→GPU | scheduler预提升后worker回填 | WSL连续三轮dirty-tree E1 | 功能方向已证实，仍是正式环境P0门禁 |
+| SSD→CPU→GPU | tier promotion后canonical handler回填 | 干净提交WSL E1 | 128 tokens且exact；仍是正式环境P0门禁 |
 | 活跃 KV preemption/offload | 当前 Connector 不拥有 | 静态 E3 | 未打通 |
 | 单请求超 GPU KV 容量 | vLLM 启动/调度约束 | 静态 E3 | 当前架构不支持 |
 
@@ -269,26 +269,24 @@ vLLM 0.23 在创建 KV cache 时会先检查可用内存是否足以服务至少
 - 通过 `spec_module_path` 和 `spec_name` 加载仓库外 OffloadingSpec。
 - CUDA-like 和 XPU 平台检查，比当前 CUDA 专用 copy 路线更接近比赛通用性要求。
 
-### 7.1 推荐三天限时原型
+### 7.1 原型结论（2026-07-14）
 
-目标：实现 out-of-tree `SAVEROffloadingSpec`，复用 vLLM 数据面和调度生命周期，仅替换策略、压缩、SSD backend 或遥测，不修改 vLLM 源代码。
+已实现out-of-tree `SAVEROffloadingSpec`，复用vLLM数据面和调度生命周期，仅替换策略适配、SSD backend、MLT capability gate和遥测，不修改vLLM源码。WSL小CPU池真实触发CPU→SSD→CPU→GPU并保持exact match，因此原型通过本地go/no-go，`saver-offload`成为新增数据面功能的唯一主路径；旧V2降为legacy，不再并行扩展。
 
-必须验证：
+本地已完成：
 
-1. Qwen3-1.7B CPU save/load exact match 和 physical external tokens。
-2. CPU pool 很小时真实 CPU→FS/SSD→CPU→GPU 恢复。
-3. scheduler/worker 多进程模式可运行，不依赖 class-level 共享单例。
-4. 与当前 V2、vLLM 原生 LRU/ARC tiering 使用相同 workload 对比。
-5. 自定义策略可以取得完整 block 信号；无法取得的八维信号不得伪造。
+1. Qwen3-1.7B CPU save/load exact match和physical external tokens。
+2. CPU pool很小时真实CPU→SSD→CPU→GPU恢复。
+3. canonical共享区由vLLM管理，不依赖legacy tensor payload/catalog单例。
+4. SSD完整块原子发布、checksum、restart、corruption和run隔离单测。
+5. MLT双向门禁、启动自检、WSL安全fallback和requested/effective telemetry。
 
-停止条件：
+仍需原生Linux验证：
 
-- 三天内无法稳定 exact match。
-- 自定义策略必须侵入修改 vLLM 源码。
-- API 实验性变化导致维护成本超过现有 V2 修复成本。
-- 无法获得满足比赛所需的自有创新边界。
-
-若停止原型，则继续加固当前 `SAVERConnectorV2`，但最终材料明确单进程和 external prefix cache 边界。
+- 原生MLT H2D/D2H startup gate、exact recovery和与native handler的绝对性能。
+- vLLM常规多进程、TP/PP、多KV group和非标准layout能力矩阵。
+- 与vLLM LRU/ARC、LMCache和native的公平对照。
+- 跨服务SSD复用、真实NVMe长压、ENOSPC/cancel/crash故障门禁。
 
 ### 7.2 不能由原生 offloading 自动解决的问题
 
@@ -371,7 +369,7 @@ BlockKey 至少包含：模型内容身份、tokenizer 身份、KV group/layout 
 
 - 正式功能证据集中在 NVIDIA CUDA。
 - MLT 和 C++ batch copy 依赖 CUDA/LMCache；WSL 已需要特殊禁用路径。
-- 单进程要求阻止 vLLM 常规多进程拓扑。
+- legacy V2受单进程限制；新主路径使用vLLM shared region，但常规多进程和多GPU拓扑尚未验收。
 - `CpuTier` 注释称 pinned，但 ctypes 分配并非 CUDA pinned memory。
 - 本地路径、SSD 文件系统、模型下载和环境变量仍有平台差异。
 
@@ -487,13 +485,13 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 
 ## 15. 分阶段实施计划
 
-### 15.0 当前实施状态（2026-07-13）
+### 15.0 当前实施状态（2026-07-14）
 
 | 阶段 | 状态 | 已完成 | 仍需完成 |
 |---|---|---|---|
-| A 数据正确性 | 部分完成 | CPU owner收敛、MLT默认关闭、copy fail-closed、checksum | 原生Linux MLT二分、OffloadingSpec go/no-go、block级sticky admission审计 |
-| B 三级闭环 | WSL开发门禁通过 | demote-before-drop、SSD预提升、连续三轮exact recovery | 干净提交原生NVMe、restart/ENOSPC/cancel长压、异步I/O |
-| C 基线与证据 | 部分完成 | native/APC分离、实际GPU blocks、动态压力、环境/log/manifest | 原生进程GPU峰值、设备I/O、矩阵级manifest和异常分类 |
+| A 数据正确性 | WSL主路径完成 | OffloadingSpec go、canonical CPU owner、sticky admission、MLT gate、copy fail-closed、checksum | 原生Linux MLT和多拓扑/模型复验 |
+| B 三级闭环 | 干净WSL门禁通过 | 原子完整块SSD、restart/corruption单测、40/40 exact recovery | 原生NVMe、ENOSPC/cancel/crash长压 |
+| C 基线与证据 | 部分完成 | native/APC分离、实际GPU blocks、动态压力、run-scoped JSONL、commit/dirty/log/manifest | 原生进程GPU峰值、设备I/O、矩阵级manifest和异常分类 |
 | D 策略/压缩/多模型 | 未开始正式收益工作 | 责任和接口边界已确定 | ljx策略、sql压缩、多模型和MLT能力矩阵 |
 | E 正式实验 | 暂缓 | 无 | 系统稳定后再做重复矩阵和消融 |
 | F 交付 | 未开始冻结 | 文档证据边界已更新 | 三人共同复核最终材料 |
@@ -506,7 +504,7 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 - 唯一 CPU payload owner、logical `BlockRecord` 和状态转换设计。
 - block 级 sticky admission、demote-before-drop 和 fail-closed load。
 - SSD checksum、generation、partial-write/restart/corruption 门禁。
-- vLLM native OffloadingSpec 限时原型；只按既定退出标准决定主路径，不并行维护两套实现。
+- 已完成vLLM native OffloadingSpec go/no-go；后续数据面只扩展`saver-offload`，legacy V2只修正确性回归。
 
 退出标准：CPU 外部恢复在默认和安全 fallback 下均无错误正命中；团队明确只维护一条决赛主实现路径。
 
@@ -622,7 +620,7 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 1. 消除外部恢复错误正命中，任何 copy/layout/generation 失败均 fail closed。
 2. block 级 admission、单一容量所有权和 demote-before-drop。
 3. 真实 CPU→SSD→CPU→GPU exact recovery 与故障门禁。
-4. native OffloadingSpec 主路径 go/no-go 和模型/layout compatibility key。
+4. 已完成native OffloadingSpec主路径go/no-go和首版模型/layout compatibility namespace；继续补多模型门禁。
 5. 原生 Linux 正式功能矩阵、可靠物理指标和历史证据隔离。
 6. 数据稳定后再完成真实策略信号、KIVI/effective codec 和最终收益验证。
 
@@ -651,7 +649,7 @@ P2 不得挤占 P0 的正确性、证据和交付时间。
 
 | 风险 | 预警信号 | 降级方案 |
 |---|---|---|
-| native offloading API 不稳定 | exact mismatch、接口频繁变化 | 回退加固 V2，明确单进程 |
+| native offloading API 不稳定 | exact mismatch、接口频繁变化 | 固定vLLM 0.23并保留legacy仅作应急正确性回归，不双线扩展 |
 | MLT/CUDA hang | 请求无响应、stream不完成 | 默认同步 batch copy，MLT仅显式配置 |
 | SSD 性能不及重算 | load cost高于recompute | SSD只作 backing store，不宣称性能层 |
 | lossy压缩影响质量 | 输出/任务质量超过阈值 | 默认原精度或INT8，INT4仅实验 |
@@ -674,4 +672,4 @@ P2 不得挤占 P0 的正确性、证据和交付时间。
 8. 压缩结果记录实际生效 codec、物理压缩比、质量和端到端成本。
 9. README、设计、复现、PPT、视频、AI披露和引用使用同一证据集。
 
-在这些门禁完成前，最准确的项目陈述仍是：DDL-SAVER 已在受支持的 vLLM 单进程模式下实现完整 CPU KV payload 的外部保存与恢复，并具备实验性的 CPU/SSD 迁移控制面；完整 SSD 真实模型闭环、原生性能、自适应策略收益、多模型和跨平台能力仍处于决赛开发与验证阶段。
+在这些门禁完成前，最准确的项目陈述是：DDL-SAVER已通过vLLM公开OffloadingSpec实现完整CPU KV block的外部保存、SSD降级、提升和GPU回填，并在干净WSL提交上完成真实模型三级功能闭环；原生Linux/NVMe性能、MLT、多拓扑、自适应策略收益、在线压缩、多模型和跨平台能力仍处于决赛开发与验证阶段。

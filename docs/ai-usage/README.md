@@ -31,6 +31,7 @@ AI工具均作为开发辅助使用。只有在团队成员明确授权任务范
 | Benchmark与调试 | 确定以满足能力下限的AutoDL原生Linux动态实例作为正式环境，设计多workload和baseline | 辅助排查HF网络阻塞、GPU残留进程、矩阵缩进、packed层序、warmTTFT异常、Ghost+FTRL断链等问题 | 每条结论实时记录实际硬件、软件、命令、commit和输出目录，关键问题写入`BENCHMARK_PITFALLS.md` |
 | 文档和比赛材料 | 决定报告结构、最终对比口径和数据占位策略 | 辅助压缩历史进展、重写README、整理复现说明、AI使用披露和目录说明 | 人工校对比赛要求、第三方来源、结果边界和语言风格 |
 | 2026-07-13系统审计整改 | 要求先提交完整审计，再自动完成本地可修复项，AutoDL留项延后 | Codex类工具逐文件审计状态机、payload、SSD、在线学习和benchmark，补故障测试，执行WSL烟测并根据失败结果继续定位key与逻辑位置缺陷 | 首版审计单独提交；本地全量测试和真实Qwen烟测门禁；正式性能、PPT和最终披露留团队复核 |
+| 2026-07-14原生offload主路径 | 人工确定数据层优先、MLT不能因故障长期关闭，并要求全面修复 | Codex类工具审计vLLM 0.23 Offloading API，实现完整块SSD、MLT门禁/自检、sticky admission、物理指标和故障测试，并反复运行WSL三级压力 | 干净提交40/40 exact recovery；任何CUDA/指标异常均修复后重跑；原生性能、策略和压缩留团队/AutoDL复核 |
 
 ## 典型AI辅助案例
 
