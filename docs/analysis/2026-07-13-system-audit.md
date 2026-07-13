@@ -550,6 +550,6 @@ WSL 结果只证明功能和回归，不进入最终性能表。
 
 ## 10. 第二版结论
 
-当前最可靠的项目陈述是：DDL-SAVER在受支持的vLLM单进程拓扑下实现了完整CPU KV payload保存、SSD降级和外部恢复，控制面事务及物理payload命中经过单元故障测试；WSL服务日志确认实际Qwen3-1.7B，CPU smoke为4/4，三级压力连续三轮39/39、`exact_match=true`、demote/promote各8、112 tokens外部回填和双向SSD I/O。工件运行时工作树为dirty，因此原生NVMe长压、干净提交复验、MLT、完整自适应策略收益和五维正式性能数据仍待AutoDL。
+当前最可靠的项目陈述是：DDL-SAVER在受支持的vLLM单进程拓扑下实现了完整CPU KV payload保存、SSD降级和外部恢复，控制面事务及物理payload命中经过单元故障测试；WSL服务日志确认实际Qwen3-1.7B，干净提交`47c5da3`的CPU smoke为4/4，三级压力在同代码dirty工作树上连续三轮39/39、`exact_match=true`、demote/promote各8、112 tokens外部回填和双向SSD I/O。原生NVMe最终提交复验、MLT、完整自适应策略收益和五维正式性能数据仍待AutoDL。
 
 在 AutoDL R5 完成以前，仍不应宣称“生产级三级存储完成”“FTRL 已证明优于 LRU”“外部命中率 98%”或“上下文扩展倍数已提升”。历史 TTFT 推算图只能标为历史 estimated reuse，不是物理 cache hit。

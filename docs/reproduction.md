@@ -49,7 +49,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --model Qwen
 
 2026-07-13 证据更正：旧 `audit-remediation-wsl-verified` 工件虽然报告 `--model Qwen/Qwen3-1.7B`，但 WSL wrapper 当时没有收到显式 `--model` 参数，EngineCore 实际加载默认 Qwen3-0.6B。其“1.7B、18/18”标签失效，不得继续作为模型级证据引用。
 
-修复 runner 后，`server.log`确认实际加载 Qwen3-1.7B。CPU smoke 位于`tmp/saver_bench/data-first-wsl-smoke-model-fix/`，结果4/4、`exact_match=true`、7次load hit/112 external tokens。三级压力位于`data-first-wsl-tier-model-fix/`、`data-first-wsl-tier-repeat2/`和`data-first-wsl-tier-repeat3/`，连续三轮均为39/39、`exact_match=true`、`demote_count=8`、`promote_count=8`、SSD读写各14,725,456 bytes、external hit 112 tokens。上述工件记录的运行时HEAD为`e524dae`且`git_dirty=true`，因此只作为开发门禁；正式结果必须对干净最终提交在原生Linux重跑。
+修复 runner 后，`server.log`确认实际加载 Qwen3-1.7B。提交`47c5da3`的干净CPU smoke位于`tmp/saver_bench/clean-47c5da3-smoke/`，结果4/4、`exact_match=true`、7次load hit/112 external tokens、`git_dirty=false`，manifest全项通过。三级压力位于`data-first-wsl-tier-model-fix/`、`data-first-wsl-tier-repeat2/`和`data-first-wsl-tier-repeat3/`，连续三轮均为39/39、`exact_match=true`、`demote_count=8`、`promote_count=8`、SSD读写各14,725,456 bytes、external hit 112 tokens；这三轮记录的运行时HEAD为`e524dae`且`git_dirty=true`。两类结果只作为开发门禁；正式结果必须对最终提交在原生Linux重跑。
 
 ## 真实vLLM测试
 

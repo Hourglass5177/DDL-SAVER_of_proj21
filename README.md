@@ -5,7 +5,7 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)和[2026-07-13 系统审计与整改报告](docs/analysis/2026-07-13-system-audit.md)为准。修复后的 WSL 开发门禁由服务日志确认实际加载 Qwen3-1.7B：CPU smoke 为 4/4，三级压力连续三轮均为 39/39、`exact_match=true`，并观测到 8 次 demote、8 次 promote、112 个 external hit tokens 和双向 SSD I/O。该结果来自 dirty working tree，只证明修复方向和功能门禁，不代表正式云环境性能或最终提交证据。
+当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)和[2026-07-13 系统审计与整改报告](docs/analysis/2026-07-13-system-audit.md)为准。提交`47c5da3`的干净WSL smoke由服务日志确认实际加载Qwen3-1.7B：4/4、`exact_match=true`、7/7 load hit和112 external tokens。此前同代码工作树的三级压力连续三轮均为39/39、`exact_match=true`，并观测到8次demote、8次promote和双向SSD I/O，但三轮均为dirty working tree。两类结果只用于功能门禁，不代表正式云环境性能。
 
 **队伍名：** MustSaveDDL，华中科技大学
 

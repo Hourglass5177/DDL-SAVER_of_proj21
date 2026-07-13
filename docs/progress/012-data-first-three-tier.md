@@ -15,9 +15,9 @@
 
 ## WSL开发门禁
 
-修复后的服务日志确认实际加载Qwen3-1.7B。CPU smoke为4/4、exact match、7次load hit/112 external tokens。三级`tier_stress`连续三轮均为39/39、exact match、demote=8、promote=8、SSD读写各14,725,456 bytes、external hit=112 tokens。
+修复后的服务日志确认实际加载Qwen3-1.7B。提交`47c5da3`的干净CPU smoke为4/4、exact match、7次load hit/112 external tokens，`git_dirty=false`且manifest全项通过。三级`tier_stress`连续三轮均为39/39、exact match、demote=8、promote=8、SSD读写各14,725,456 bytes、external hit=112 tokens。
 
-这些运行记录的HEAD为`e524dae`且`git_dirty=true`，不进入正式性能表。旧“Qwen3-1.7B 18/18”WSL工件实际加载默认Qwen3-0.6B，模型级标签已作废。
+三级运行记录的HEAD为`e524dae`且`git_dirty=true`，干净提交只复验了CPU smoke；两者均不进入正式性能表。旧“Qwen3-1.7B 18/18”WSL工件实际加载默认Qwen3-0.6B，模型级标签已作废。
 
 ## 阶段边界
 

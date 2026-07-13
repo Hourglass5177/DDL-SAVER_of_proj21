@@ -30,9 +30,11 @@ SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
 
 实际1.7B smoke为4/4、exact match、external hit 112 tokens。三级压力连续三轮均39/39、exact match、demote/promote各8、SSD读写各14,725,456 bytes、external hit 112 tokens；对应目录为`data-first-wsl-tier-model-fix`、`data-first-wsl-tier-repeat2`和`data-first-wsl-tier-repeat3`。
 
+提交后又对干净`47c5da3`运行`clean-47c5da3-smoke`：`git_dirty=false`、4/4、0错误、exact match、7/7 load hit、112 external tokens，服务日志确认实际Qwen3-1.7B和1072个GPU KV blocks，manifest全项通过；runner退出后登记表为空且无服务残留。该次warm E2E异常偏高，只作为正确性证据。
+
 ## 证据限制与风险
 
-- WSL运行时HEAD为`e524dae`且工作树dirty，只是开发门禁，不是最终提交证据，也不产生性能结论。
+- 三级WSL运行时HEAD为`e524dae`且工作树dirty；干净`47c5da3`只复验了CPU smoke。两者均不产生性能结论。
 - 旧WSL“1.7B 18/18”实际加载0.6B，已在复现文档中作废。
 - 原生Linux MLT二分、干净提交三级复验、ENOSPC/restart/cancel长压和可靠GPU/device I/O仍未完成。
 - V2仍受单进程拓扑限制，且保存的是外部副本，不拥有vLLM活跃GPU block的主动逐出。
