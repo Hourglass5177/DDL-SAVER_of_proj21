@@ -8,7 +8,7 @@ Usage::
     from src.saver.telemetry.metrics_collector import SAVERMetrics
 
     SAVERMetrics.record_save(storage_key, layer_name, size_bytes)
-    SAVERMetrics.record_load(storage_key, layer_name, latency_us)
+    SAVERMetrics.record_load(storage_key, layer_name, size_bytes, latency_us, hit=True)
     SAVERMetrics.record_ghost_hit(dimension)
     ...
     stats = SAVERMetrics.dump()
@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import threading
 import time
+import os
+from pathlib import Path
 from typing import Any
 
 
@@ -67,6 +69,7 @@ class SAVERMetrics:
 
     # ── Timing ──
     _start_time: float = 0.0
+    _run_id: str = ""
 
     # ── Request-level ──
     _request_ttft_us: list[float] = []
@@ -78,6 +81,7 @@ class SAVERMetrics:
             with cls._lock:
                 if not cls._initialized:
                     cls._start_time = time.time()
+                    cls._run_id = os.environ.get("SAVER_RUN_ID", "")
                     cls._ghost_hits = {
                         "shared": 0, "complete": 0, "chain": 0,
                         "recency": 0, "frequency": 0, "cost": 0,
@@ -237,6 +241,14 @@ class SAVERMetrics:
                          if len(warm_ttfts) > 1 else 0.0)
 
             return {
+                "schema_version": "saver.internal_metrics.v2",
+                "run_id": cls._run_id,
+                "writer_pid": os.getpid(),
+                "snapshot_unix_ns": time.time_ns(),
+                "git_commit": os.environ.get("SAVER_GIT_COMMIT", ""),
+                "git_dirty": os.environ.get("SAVER_GIT_DIRTY", "") == "1",
+                "model_id": os.environ.get("SAVER_MODEL_ID", ""),
+                "server_port": int(os.environ.get("SAVER_SERVER_PORT", "0") or 0),
                 # ── Counters ──
                 "save_count": cls._save_count,
                 "save_bytes": cls._save_bytes,
@@ -288,33 +300,44 @@ class SAVERMetrics:
     _DUMP_PATH = "tmp/saver_metrics.json"
 
     @classmethod
-    def dump_to_file(cls, path: str = "") -> None:
+    def dump_to_file(cls, path: str = "") -> bool:
         """Write current metrics to a JSON file (for cross-process access).
 
         The vLLM worker process calls this to expose SAVERMetrics to the
         benchmark process which cannot access the worker's memory space.
         """
         import json as _json
-        out = path or cls._DUMP_PATH
+        out = Path(path or os.environ.get("SAVER_METRICS_PATH", cls._DUMP_PATH))
         try:
-            _json.dump(cls.dump(), open(out, "w"), indent=2)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            temp = out.with_name(
+                f"{out.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+            )
+            with temp.open("w", encoding="utf-8") as metrics_file:
+                _json.dump(cls.dump(), metrics_file, indent=2)
+                metrics_file.flush()
+                os.fsync(metrics_file.fileno())
+            os.replace(temp, out)
+            return True
         except Exception:
-            pass
+            return False
 
     @classmethod
-    def load_from_file(cls, path: str = "") -> dict:
+    def load_from_file(cls, path: str = "", expected_run_id: str = "") -> dict:
         """Read metrics dumped by another process.
 
         Returns empty dict if the dump file doesn't exist (metrics
         haven't been written yet).
         """
         import json as _json
-        from pathlib import Path
-        src = path or cls._DUMP_PATH
-        if not Path(src).exists():
+        src = Path(path or os.environ.get("SAVER_METRICS_PATH", cls._DUMP_PATH))
+        if not src.exists():
             return {}
         try:
-            return _json.loads(Path(src).read_text())
+            payload = _json.loads(src.read_text(encoding="utf-8"))
+            if expected_run_id and payload.get("run_id") != expected_run_id:
+                return {}
+            return payload
         except Exception:
             return {}
 

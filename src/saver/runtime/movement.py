@@ -71,6 +71,7 @@ class MovementScheduler:
         self.max_pending = max_pending
         self._queue: list[MovementJob] = []
         self._inflight: dict[int, MovementJob] = {}
+        self._expired_jobs: list[MovementJob] = []
         self._counter = 0
         self.submitted = 0
         self.completed = 0
@@ -94,10 +95,17 @@ class MovementScheduler:
             job = heapq.heappop(self._queue)
             if job.is_expired(now):
                 self.expired += 1
+                self._expired_jobs.append(job)
                 continue
             self._inflight[job.job_id] = job
             return job
         return None
+
+    def take_expired(self) -> tuple[MovementJob, ...]:
+        """Return newly expired jobs so the catalog can roll them back."""
+        jobs = tuple(self._expired_jobs)
+        self._expired_jobs.clear()
+        return jobs
 
     def complete(self, job_id: int) -> MovementJob | None:
         job = self._inflight.pop(job_id, None)

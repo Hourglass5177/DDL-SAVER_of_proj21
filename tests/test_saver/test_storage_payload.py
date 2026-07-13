@@ -105,3 +105,62 @@ def test_reserved_capacity_is_released_after_migration(tmp_path):
     assert manager.cpu.reserved_bytes == 0
     assert manager.cpu.used_bytes == len(payload)
     assert manager.read_payload("b0") == payload
+
+
+def test_ssd_allocations_and_manager_ledger_survive_restart(tmp_path):
+    data_path = tmp_path / "restart.bin"
+    index_path = tmp_path / "restart.idx"
+    first = TieredStorageManager(
+        GpuTier(32),
+        CpuTier(32),
+        SsdTier(512, str(data_path), str(index_path)),
+    )
+    payload = b"restart-safe" * 3
+    assert first.register_block("ssd-block", len(payload), preferred_tier=Tier.SSD)
+    assert first.write_payload("ssd-block", payload)
+
+    restored = TieredStorageManager(
+        GpuTier(32),
+        CpuTier(32),
+        SsdTier(512, str(data_path), str(index_path)),
+    )
+
+    assert restored.get_tier("ssd-block") == Tier.SSD
+    assert restored.read_payload("ssd-block") == payload
+
+
+def test_ssd_compaction_reclaims_space_for_new_allocation(tmp_path):
+    data_path = tmp_path / "compact.bin"
+    tier = SsdTier(96, str(data_path), str(tmp_path / "compact.idx"))
+    first = tier.allocate(32, "first")
+    second = tier.allocate(32, "second")
+    assert first is not None and second is not None
+    assert tier.write_data(second.alloc_id, b"b" * 32)
+    assert tier.free(first.alloc_id)
+
+    third = tier.allocate(32, "third")
+
+    assert third is not None
+    assert tier.write_data(third.alloc_id, b"c" * 32)
+    assert data_path.stat().st_size == 96
+    assert tier.read_data(second.alloc_id) == b"b" * 32
+    assert tier.read_data(third.alloc_id) == b"c" * 32
+
+
+def test_ssd_write_failure_fails_closed_without_ram_fallback(tmp_path, monkeypatch):
+    import builtins
+
+    data_path = tmp_path / "failed.bin"
+    tier = SsdTier(128, str(data_path), str(tmp_path / "failed.idx"))
+    real_open = builtins.open
+
+    def failing_open(path, mode="r", *args, **kwargs):
+        if str(path) == str(data_path) and mode == "ab":
+            raise OSError("simulated SSD failure")
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", failing_open)
+
+    assert tier.allocate(32, "must-not-fallback") is None
+    assert not tier.is_available
+    assert tier.used_bytes == 0

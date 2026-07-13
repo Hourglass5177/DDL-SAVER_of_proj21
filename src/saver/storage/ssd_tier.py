@@ -20,8 +20,8 @@ class SsdTier(StorageTier):
 
     Data file: sequential append of [header: alloc_id(int64)+size(int64)] [data]
     Index file: JSON sidecar mapping alloc_id → {offset, size}
-    Lazy deletion: entries removed from index; garbage collection reclaims space.
-    Graceful degradation: write failures → fall back to in-memory cache.
+    Lazy deletion: entries are removed from the index and compaction reclaims
+    physical bytes. I/O failures fail closed; RAM is never reported as SSD.
     """
 
     _HEADER_FMT = struct.Struct("!qq")  # alloc_id (int64), size (int64)
@@ -36,44 +36,80 @@ class SsdTier(StorageTier):
         self._lock = threading.RLock()
         self._available = True
 
-        # In-memory fallback cache (used when SSD I/O fails)
-        self._mem_cache: dict[int, bytes] = {}
-
-        # Index: alloc_id → {"offset": int, "size": int}
+        # Index: alloc_id → {"offset": int, "size": int, "block_id": JSON value}
         self._index: dict[int, dict] = {}
 
         # Ensure directories exist
         self._data_path.parent.mkdir(parents=True, exist_ok=True)
+        self._index_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Load existing index
+        # Physical usage is independent of logical live bytes.
+        self._current_size = (
+            self._data_path.stat().st_size if self._data_path.exists() else 0
+        )
+
+        # Restore live allocations so a new manager can recover SSD payloads.
         self._load_index()
-
-        # Compute current usage from data file size
-        if self._data_path.exists():
-            self._current_size = self._data_path.stat().st_size
-        else:
-            self._current_size = 0
 
     def _load_index(self) -> None:
         if self._index_path.exists():
             try:
-                with open(self._index_path, 'r') as f:
+                with open(self._index_path, "r", encoding="utf-8") as f:
                     raw = json.load(f)
-                    # Convert string keys back to int
-                    self._index = {int(k): v for k, v in raw.items()}
-            except (json.JSONDecodeError, KeyError):
+                records = raw.get("allocations", raw) if isinstance(raw, dict) else {}
+                for key, entry in records.items():
+                    aid = int(key)
+                    offset = int(entry["offset"])
+                    size = int(entry["size"])
+                    if offset < 0 or size < 0 or not self._entry_is_valid(aid, offset, size):
+                        continue
+                    block_id = entry.get("block_id", f"recovered:{aid}")
+                    alloc = AllocInfo(aid, block_id, offset, size, Tier.SSD)
+                    self._index[aid] = {
+                        "offset": offset,
+                        "size": size,
+                        "block_id": block_id,
+                    }
+                    self._allocations[aid] = alloc
+                    self._alloc_counter = max(self._alloc_counter, aid)
+            except (OSError, TypeError, ValueError, json.JSONDecodeError, KeyError):
                 self._index = {}
+                self._allocations = {}
 
-    def _save_index(self) -> None:
-        with open(self._index_path, 'w') as f:
-            json.dump(self._index, f)
+    def _entry_is_valid(self, alloc_id: int, offset: int, size: int) -> bool:
+        if offset + self._HEADER_SIZE + size > self._current_size:
+            return False
+        try:
+            with open(self._data_path, "rb") as data_file:
+                data_file.seek(offset)
+                header = data_file.read(self._HEADER_SIZE)
+            return header == self._HEADER_FMT.pack(alloc_id, size)
+        except OSError:
+            return False
+
+    def _save_index(self, index: dict[int, dict] | None = None) -> None:
+        records = self._index if index is None else index
+        payload = {"schema_version": 2, "allocations": records}
+        temp_path = self._index_path.with_name(
+            f"{self._index_path.name}.tmp.{os.getpid()}"
+        )
+        with open(temp_path, "w", encoding="utf-8") as index_file:
+            json.dump(payload, index_file, sort_keys=True)
+            index_file.flush()
+            os.fsync(index_file.fileno())
+        os.replace(temp_path, self._index_path)
 
     def allocate(self, size_bytes: int, block_id: Any) -> Optional[AllocInfo]:
         with self._lock:
-            total_needed = self._HEADER_SIZE + size_bytes
-            if self._current_size + total_needed > self.capacity_bytes:
+            if size_bytes <= 0 or not self._available:
                 self._allocation_failures += 1
                 return None
+            total_needed = self._HEADER_SIZE + size_bytes
+            if self._current_size + total_needed > self.capacity_bytes:
+                self.compact()
+                if self._current_size + total_needed > self.capacity_bytes:
+                    self._allocation_failures += 1
+                    return None
 
             self._alloc_counter += 1
             alloc = AllocInfo(
@@ -84,30 +120,33 @@ class SsdTier(StorageTier):
                 tier=Tier.SSD,
             )
 
-            if not self._available:
-                # Degraded mode: use memory cache
-                self._mem_cache[alloc.alloc_id] = b'\x00' * size_bytes
-                self._index[alloc.alloc_id] = {"offset": -1, "size": size_bytes}
-            else:
+            try:
+                with open(self._data_path, "ab") as data_file:
+                    data_file.write(self._HEADER_FMT.pack(alloc.alloc_id, size_bytes))
+                    data_file.write(b"\x00" * size_bytes)
+                    data_file.flush()
+                    os.fsync(data_file.fileno())
+                self._current_size += total_needed
+                self._index[alloc.alloc_id] = {
+                    "offset": alloc.offset,
+                    "size": size_bytes,
+                    "block_id": self._json_block_id(block_id),
+                }
+                self._allocations[alloc.alloc_id] = alloc
+                self._save_index()
+                return alloc
+            except OSError:
+                self._available = False
+                self._index.pop(alloc.alloc_id, None)
+                self._allocations.pop(alloc.alloc_id, None)
                 try:
-                    # Write header + zero-filled data
-                    with open(self._data_path, 'ab') as f:
-                        header = self._HEADER_FMT.pack(alloc.alloc_id, size_bytes)
-                        f.write(header)
-                        f.write(b'\x00' * size_bytes)
-
-                    self._index[alloc.alloc_id] = {
-                        "offset": alloc.offset, "size": size_bytes,
-                    }
-                    self._current_size += total_needed
+                    with open(self._data_path, "r+b") as data_file:
+                        data_file.truncate(alloc.offset)
+                    self._current_size = alloc.offset
                 except OSError:
-                    self._available = False
-                    self._mem_cache[alloc.alloc_id] = b'\x00' * size_bytes
-                    self._index[alloc.alloc_id] = {"offset": -1, "size": size_bytes}
-
-            self._allocations[alloc.alloc_id] = alloc
-            self._save_index()
-            return alloc
+                    pass
+                self._allocation_failures += 1
+                return None
 
     def free(self, alloc_id: int) -> bool:
         with self._lock:
@@ -115,60 +154,117 @@ class SsdTier(StorageTier):
             if alloc is None:
                 return False
 
-            self._index.pop(alloc_id, None)
-            self._mem_cache.pop(alloc_id, None)
-            self._save_index()
-            return True
+            entry = self._index.pop(alloc_id, None)
+            try:
+                self._save_index()
+                return True
+            except OSError:
+                self._allocations[alloc_id] = alloc
+                if entry is not None:
+                    self._index[alloc_id] = entry
+                self._available = False
+                return False
 
     def write_data(self, alloc_id: int, data: bytes) -> bool:
         """Write actual KV data to an allocated block."""
         with self._lock:
             if alloc_id not in self._index:
                 return False
-            if not self._available or self._index[alloc_id]["offset"] < 0:
-                self._mem_cache[alloc_id] = data
-                return True
+            if not self._available:
+                return False
+            entry = self._index[alloc_id]
+            if len(data) != entry["size"]:
+                return False
             try:
-                entry = self._index[alloc_id]
-                with open(self._data_path, 'r+b') as f:
-                    f.seek(entry["offset"] + self._HEADER_SIZE)
-                    f.write(data[:entry["size"]])
+                with open(self._data_path, "r+b") as data_file:
+                    data_file.seek(entry["offset"] + self._HEADER_SIZE)
+                    data_file.write(data)
+                    data_file.flush()
+                    os.fsync(data_file.fileno())
                 return True
             except OSError:
                 self._available = False
-                self._mem_cache[alloc_id] = data
-                return True
+                return False
 
     def read_data(self, alloc_id: int) -> Optional[bytes]:
         """Read KV data from an allocated block."""
         with self._lock:
-            if alloc_id in self._mem_cache:
-                return self._mem_cache[alloc_id]
             if alloc_id not in self._index:
                 return None
             if not self._available:
                 return None
             try:
                 entry = self._index[alloc_id]
-                with open(self._data_path, 'rb') as f:
-                    f.seek(entry["offset"] + self._HEADER_SIZE)
-                    return f.read(entry["size"])
+                with open(self._data_path, "rb") as data_file:
+                    data_file.seek(entry["offset"] + self._HEADER_SIZE)
+                    payload = data_file.read(entry["size"])
+                return payload if len(payload) == entry["size"] else None
             except OSError:
+                self._available = False
                 return None
 
     def collect_garbage(self) -> int:
-        """Remove dead blocks (in index but not in _allocations). Returns bytes freed."""
-        with self._lock:
-            dead = [aid for aid in self._index if aid not in self._allocations]
-            for aid in dead:
-                self._index.pop(aid, None)
-            self._save_index()
-            # Actual space reclamation would require compaction (deferred)
-            return len(dead)
+        """Compact the segment log and return reclaimed physical bytes."""
+        return self.compact()
 
     def compact(self) -> int:
-        """Garbage collect dead blocks. Full compaction deferred."""
-        return self.collect_garbage()
+        """Rewrite live records into a dense segment and atomically publish it."""
+        with self._lock:
+            if not self._available:
+                return 0
+            old_size = self._current_size
+            temp_data = self._data_path.with_name(
+                f"{self._data_path.name}.compact.{os.getpid()}"
+            )
+            new_index: dict[int, dict] = {}
+            new_offsets: dict[int, int] = {}
+            offset = 0
+            try:
+                with open(temp_data, "wb") as output:
+                    for alloc_id, alloc in sorted(
+                        self._allocations.items(),
+                        key=lambda item: item[1].offset,
+                    ):
+                        payload = self.read_data(alloc_id)
+                        if payload is None or len(payload) != alloc.size:
+                            raise OSError(f"unable to read live SSD allocation {alloc_id}")
+                        output.write(self._HEADER_FMT.pack(alloc_id, alloc.size))
+                        output.write(payload)
+                        new_offsets[alloc_id] = offset
+                        new_index[alloc_id] = {
+                            "offset": offset,
+                            "size": alloc.size,
+                            "block_id": self._json_block_id(alloc.block_id),
+                        }
+                        offset += self._HEADER_SIZE + alloc.size
+                    output.flush()
+                    os.fsync(output.fileno())
+                self._save_index(new_index)
+                os.replace(temp_data, self._data_path)
+            except OSError:
+                try:
+                    temp_data.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                self._available = False
+                return 0
+
+            self._index = new_index
+            for alloc_id, new_offset in new_offsets.items():
+                self._allocations[alloc_id].offset = new_offset
+            self._current_size = offset
+            return max(0, old_size - offset)
+
+    def list_allocations(self) -> tuple[AllocInfo, ...]:
+        """Return restored/live allocations for manager ledger recovery."""
+        with self._lock:
+            return tuple(self._allocations.values())
+
+    @staticmethod
+    def _json_block_id(block_id: Any) -> Any:
+        if block_id is None or isinstance(block_id, (str, int, float, bool)):
+            return block_id
+        return repr(block_id)
 
     @property
     def is_available(self) -> bool:

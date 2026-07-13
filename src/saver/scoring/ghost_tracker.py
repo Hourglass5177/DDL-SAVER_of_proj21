@@ -30,6 +30,7 @@ class GhostTracker:
         self.max_registry = max_registry
         self.blame_top_k = blame_top_k
         self.ghosts: dict[str, set[Any]] = {d: set() for d in _DIMS}
+        self._pending_by_group: dict[int, dict[str, int]] = {}
         self.total_evictions: int = 0
 
     def record_eviction(
@@ -87,6 +88,10 @@ class GhostTracker:
         # Only penalise the dimensions that actually drove the eviction
         for dim in blame_dims:
             self.ghosts[dim].add(block_id)
+            pending = self._pending_by_group.setdefault(
+                layer, {dimension: 0 for dimension in _DIMS}
+            )
+            pending[dim] += 1
             # Decay: halve the set when it grows too large, keeping
             # recent entries (arbitrary subset retention via set pop).
             if len(self.ghosts[dim]) > 512:
@@ -94,6 +99,12 @@ class GhostTracker:
                 for old in to_remove:
                     self.ghosts[dim].discard(old)
         return True, layer
+
+    def consume_pending(self, layer: int) -> dict[str, int]:
+        """Consume new ghost events for one position group exactly once."""
+        return self._pending_by_group.pop(
+            layer, {dimension: 0 for dimension in _DIMS}
+        )
 
     def get_ghost_counts(self) -> dict[str, int]:
         """Get ghost count per dimension."""
@@ -103,4 +114,5 @@ class GhostTracker:
         self.evicted_registry.clear()
         for d in _DIMS:
             self.ghosts[d].clear()
+        self._pending_by_group.clear()
         self.total_evictions = 0

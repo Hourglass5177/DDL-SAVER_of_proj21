@@ -75,7 +75,7 @@
 
 **修复**:
 1. `_cleanup_gpu()` 函数增加 kill pattern: `"VLLM::EngineCore"` 和 `"multiprocessing.resource_tracker"`
-2. 增加 `fuser -k /dev/nvidia*` 作为兜底
+2. 历史上曾增加`fuser -k /dev/nvidia*`兜底；该做法会误杀同机任务，2026-07-13已由PID+创建时间+进程组登记机制替代
 3. 每次 cleanup 后 sleep 3-5s 等待 CUDA driver 异步释放显存
 4. **教训**: `VLLM::EngineCore` 是独立的 multiprocessing 进程，必须单独 kill。同一次 `nvidia-smi` 输出中的 "Processes" 列表才是真正占用显存的进程
 
@@ -114,7 +114,7 @@
 
 **根因**: SAVER 自己 fork 的 `lmcache_derived/gpu_connector.py` 中使用的 `multi_layer_kv_transfer` CUDA kernel 在 CUDA 13.0 + driver 580.82.07 组合下挂死。**这是 SAVER 内部代码路径的问题，不是 LMCache 的问题。** LMCache 0.4.7 自身在 CUDA 13.0 + driver 580 上完全正常（已验证：lmcache-cpu smoke 22/22 success，multi_round 106/106 success）。
 
-**修复**: 在 SAVER 的 `_load_request_blocks` 中始终使用 `_load_packed_blocks_unpack` + `BatchedCppCopyAdapter` 路径，不再调用 `_load_packed_blocks_mlt`。BatchedCppCopyAdapter 使用独立 CUDA stream 的 `cudaMemcpyAsync`，性能等同但无并发风险。
+**当时修复**: WSL路径改用`_load_packed_blocks_unpack` + `BatchedCppCopyAdapter`。后续原生Linux已恢复“同步MLT优先、失败后unpack/copy fallback”；WSL仍默认关闭MLT，异步零同步只允许作为消融，不能把本条历史结论理解为当前所有平台都禁用MLT。
 
 **教训**: 
 - CUDA kernel 兼容性测试必须在目标驱动/CUDA版本上进行
@@ -437,9 +437,9 @@ LMCache 避免了根因 A：使用 ``multi_layer_kv_transfer`` 在专用流上�
 3. `HF_ENDPOINT=https://hf-mirror.com` — 设置 HF 镜像（`_start_server` 已自动设置）
 4. `HF_HOME` 指向 coder 可写的 `.hf_cache/` 目录（`_start_server` 已自动设置）
 5. **确认 `saver_workload.py` 的 tokenizer 使用 `local_files_only=True`** — 防止客户端进程网络下载卡死
-6. `python -m pytest tests/test_saver -q` — 134 passed
+6. `python -m pytest tests/test_saver -q` — 记录本次实际通过数和commit
 7. 确认 `max_model_len=clen+olen+64`（非 +512）— 否则 GPU 不饱和
 8. 确认 `GhostTracker` 为 class-level 共享（`SAVEREvictionEngine._shared_ghosts`）
 9. 启动 benchmark 后，**不要再手动 kill 任何进程**
 10. 如遇所有模式都 hang：先用 `--connector-mode native` 隔离问题范围
-11. 预先 `rm -f tmp/saver_bench/matrix_results.json` — 清空旧结果
+11. 为新矩阵使用新的`--output-dir`，或先审阅已有结果是否应继续resume；不要静默覆盖旧证据

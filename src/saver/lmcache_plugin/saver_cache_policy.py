@@ -62,7 +62,7 @@ class SAVERFTRLCachePolicy(BaseCachePolicy):
         engine = self._get_engine()
         if engine is not None:
             try:
-                engine.ghosts.record_eviction(key)
+                engine.record_eviction(key)
             except Exception:
                 pass
 

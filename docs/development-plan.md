@@ -1,6 +1,6 @@
 # 开发计划与当前状态
 
-日期：2026-07-12　　|　　`tests/test_saver`：134 passed（新增 ghost_tracker + ftrl_learner 单元测试 35 个）
+日期：2026-07-12　　|　　当前验证与可变状态见`handoff/gzy/`
 
 ## 总体路线
 
@@ -38,6 +38,7 @@
 ### P4：Benchmark和复现
 
 - `saver_bench.py`支持smoke、matrix、final-matrix、compression-matrix和expansion-sweep，模型ID、实际加载路径和served model name可分别配置。
+- 单配置和smoke支持通过`--output-dir`落盘`single_result.json`、指标报告和请求样本，避免只依赖终端输出。
 - Workload覆盖prefix_reuse、tier_stress、multi_round、prefix_fork、recency_trap、hot_prefix_then_noise等场景。
 - 正式对比模式聚焦saver-v2、lmcache-cpu和native。vLLMAPC只作为vLLM内部机制背景，不纳入最终正式对比。
 - `experiments/BENCHMARK_PITFALLS.md`记录AutoDL、vLLM、MLT、catalog、Ghost+FTRL和benchmark矩阵中的关键问题。
@@ -48,6 +49,7 @@
 - `docs/ai-usage/README.md`用于披露AI辅助开发过程。
 - `docs/reproduction.md`和`experiments/EXPERIMENT_GUIDE.md`作为测试复现入口。
 - `docs/progress/README.md`保留压缩后的阶段性进展索引，详细历史记录放在`archive/legacy/`。
+- `docs/analysis/finals-readiness.md`维护决赛前的正确性、测量、通用性和交付优先级。
 
 ## 后续待补
 
@@ -55,7 +57,7 @@
 2. 将最终冷TTFT、温TTFT、吞吐、命中率、上下文扩展倍数和系统开销填入README。
 3. 根据最终数据同步PPT、视频脚本和答辩材料。
 4. 决赛提交前在AutoDL原生Linux重新执行一次`tests/test_saver`和关键smoke，记录commit、命令和输出目录。
-5. 以禁用APC的验证模式重跑CPU/SSD回填、MLT H2D和压缩矩阵；历史APC-first矩阵不可作为这些路径的直接证据。
+5. 以SAVER-first（`SAVER_LOAD_VERIFY=1`）验证模式重跑CPU/SSD回填、MLT H2D和压缩矩阵；该模式在外部payload缺失时仍回退APC。历史APC-first矩阵不可作为这些路径的直接证据。
 
 ## 不做事项
 

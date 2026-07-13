@@ -52,6 +52,16 @@ class TieredStorageManager:
 
         # Per-block migration ledger
         self._ledger: dict[Any, BlockLedger] = {}
+        if self.ssd is not None:
+            for alloc in self.ssd.list_allocations():
+                self._ledger[alloc.block_id] = BlockLedger(
+                    block_id=alloc.block_id,
+                    alloc_id=alloc.alloc_id,
+                    size_bytes=alloc.size,
+                    current_tier=Tier.SSD,
+                    ssd_has_payload=True,
+                    registered_at_ns=time.monotonic_ns(),
+                )
 
         # Statistics
         self._total_migrations: int = 0

@@ -179,3 +179,38 @@ def test_memory_payload_store_new_layer_updates_direct_packed_layout():
 
     assert store.load_packed_block("k0") is not None
     assert torch.equal(store.load_block_layer("k0", "layer.0"), replacement)
+
+
+def test_save_packed_block_enforces_capacity_and_updates_version():
+    CpuTensorPayloadStore.clear_global_state()
+    store = CpuTensorPayloadStore(capacity_bytes=16, allocator=_FakeAllocator())
+    store.set_known_layers(["layer.0"])
+    packed = torch.ones(2, 1, 1, 1)
+
+    assert CpuTensorPayloadStore.save_packed_block("k0", packed, ["layer.0"])
+    assert CpuTensorPayloadStore.save_packed_block("k1", packed, ["layer.0"])
+    version = CpuTensorPayloadStore.stats()["version"]
+    assert CpuTensorPayloadStore.save_packed_block("k2", packed, ["layer.0"])
+
+    assert not store.has_complete_block("k0")
+    assert store.has_complete_block("k1")
+    assert store.has_complete_block("k2")
+    stats = CpuTensorPayloadStore.stats()
+    assert stats["used_bytes"] <= stats["capacity_bytes"]
+    assert stats["version"] > version
+
+
+def test_save_packed_block_rejects_oversize_without_losing_old_value():
+    CpuTensorPayloadStore.clear_global_state()
+    store = CpuTensorPayloadStore(capacity_bytes=8, allocator=_FakeAllocator())
+    store.set_known_layers(["layer.0"])
+    original = torch.ones(2, 1, 1, 1)
+    oversized = torch.zeros(2, 1, 2, 1)
+
+    assert CpuTensorPayloadStore.save_packed_block("k0", original, ["layer.0"])
+    assert not CpuTensorPayloadStore.save_packed_block(
+        "k0", oversized, ["layer.0"]
+    )
+
+    assert torch.equal(store.load_packed_block("k0"), original)
+    assert CpuTensorPayloadStore.stats()["used_bytes"] == 8
