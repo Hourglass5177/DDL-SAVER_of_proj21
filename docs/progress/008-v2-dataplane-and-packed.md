@@ -16,8 +16,8 @@ memorypayloadstore审计和correctness修复补齐了层完整性、block覆盖�
 
 directpacked保存已把pack从`wait_for_save`后处理改为`save_kv_layer`阶段直接保存contiguous`KV_2LTD`格式，避免per-layer到pack的二次阻塞拷贝。`multi_layer_kv_transfer`代码仍保留为显式实验路径，默认未启用，等待独立CUDAround-trip测试确认。
 
-## 当前状态
+## 阶段结束时状态
 
 - 当前默认数据面：directpacked保存 + `BatchedCppCopyAdapter`加载。
 - `multi_layer_kv_transfer`通过`enable_multi_layer_transfer`显式开启。
-- 最新当前测试集：`python -m pytest -q`为33 passed，33 warnings。
+- 当时的测试集为`python -m pytest -q`，记录到33 passed和33 warnings。当前测试状态以`handoff/`和主线测试命令为准。

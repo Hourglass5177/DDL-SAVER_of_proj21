@@ -28,6 +28,20 @@ def _cfg_with_extra(tmp_path, **extra):
     return cfg
 
 
+def test_connector_fails_fast_when_vllm_multiprocessing_is_enabled(
+    tmp_path, monkeypatch
+):
+    import pytest
+
+    from src.integration.vllm.connector import SAVERConnector
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "1")
+
+    with pytest.raises(RuntimeError, match="requires VLLM_ENABLE_V1_MULTIPROCESSING=0"):
+        SAVERConnector(_cfg(tmp_path), KVConnectorRole.WORKER)
+
+
 def test_saver_connector_stores_sealed_blocks_on_cpu(tmp_path):
     from src.integration.vllm.connector import SAVERConnector
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
@@ -47,7 +61,7 @@ def test_saver_connector_stores_sealed_blocks_on_cpu(tmp_path):
     connector.wait_for_save()
 
     assert connector._stored_payload_count == 3
-    assert connector._eviction._eviction_counter == 3
+    assert connector._eviction._eviction_counter == 0
     assert connector._runtime.lookup_prefix(connector._stored_block_keys).complete_blocks == 3
     ledgers = connector._storage._ledger
     assert len(ledgers) == 3
@@ -114,6 +128,7 @@ def test_saver_connector_loads_file_payload_into_registered_kv_cache(tmp_path):
         SAVERConnectorMetadata,
         SAVERRequestMeta,
     )
+    from src.saver.telemetry.metrics_collector import SAVERMetrics
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
     connector = SAVERConnector(_cfg(tmp_path), KVConnectorRole.WORKER)
@@ -145,11 +160,135 @@ def test_saver_connector_loads_file_payload_into_registered_kv_cache(tmp_path):
             num_external_tokens=48,
         )
     ]))
+    SAVERMetrics.reset()
     connector.start_load_kv(SimpleNamespace())
 
     assert torch.equal(target[:3], source[:3])
     assert torch.equal(target[3], torch.zeros_like(target[3]))
     assert connector._loaded_payload_count == 3
+    metrics = SAVERMetrics.dump()
+    assert metrics["load_handler_call_count"] == 1
+    assert metrics["load_block_attempt_count"] == 3
+    assert metrics["load_count"] == 3
+    assert metrics["load_hit_count"] == 3
+    assert metrics["external_hit_tokens"] == 48
+
+
+def test_saver_connector_v1_partial_payload_records_miss_without_external_hit(tmp_path):
+    from src.integration.vllm.connector import (
+        SAVERConnector,
+        SAVERConnectorMetadata,
+        SAVERRequestMeta,
+    )
+    from src.saver.telemetry.metrics_collector import SAVERMetrics
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    connector = SAVERConnector(_cfg(tmp_path), KVConnectorRole.WORKER)
+    target0 = torch.zeros(2, 2, 3)
+    target1 = torch.zeros_like(target0)
+    connector.register_kv_caches({"layer.0": target0, "layer.1": target1})
+    storage_key = "partial"
+    assert connector._payload_store.save_block_layer(
+        storage_key, "layer.0", torch.ones_like(target0[0]),
+    )
+    connector.bind_connector_metadata(SAVERConnectorMetadata(requests=[
+        SAVERRequestMeta("r0", [0], [storage_key], False, 16),
+    ]))
+
+    SAVERMetrics.reset()
+    connector.start_load_kv(SimpleNamespace())
+
+    assert torch.equal(target0[0], torch.ones_like(target0[0]))
+    assert torch.equal(target1, torch.zeros_like(target1))
+    metrics = SAVERMetrics.dump()
+    assert metrics["load_handler_call_count"] == 1
+    assert metrics["load_block_attempt_count"] == 1
+    assert metrics["load_count"] == 1
+    assert metrics["load_hit_count"] == 0
+    assert metrics["load_miss_count"] == 1
+    assert metrics["external_hit_tokens"] == 0
+
+
+def test_saver_connector_v2_partial_payload_is_not_copied_or_counted(tmp_path):
+    from src.integration.vllm.connector import SAVERConnectorMetadata, SAVERRequestMeta
+    from src.integration.vllm.connector_v2 import SAVERConnectorV2
+    from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
+    from src.saver.telemetry.metrics_collector import SAVERMetrics
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    CpuTensorPayloadStore.clear_global_state()
+    connector = SAVERConnectorV2(
+        _cfg_with_extra(
+            tmp_path,
+            enable_multi_layer_transfer=False,
+            enable_packed_payload=False,
+        ),
+        KVConnectorRole.WORKER,
+    )
+    target0 = torch.zeros(2, 2, 3)
+    target1 = torch.zeros_like(target0)
+    connector.register_kv_caches({"layer.0": target0, "layer.1": target1})
+    assert connector._payload_store.save_block_layer(
+        "partial-v2", "layer.0", torch.ones_like(target0[0])
+    )
+    connector.bind_connector_metadata(SAVERConnectorMetadata(requests=[
+        SAVERRequestMeta("r0", [0], ["partial-v2"], False, 16),
+    ]))
+
+    SAVERMetrics.reset()
+    connector.start_load_kv(SimpleNamespace())
+
+    assert torch.equal(target0, torch.zeros_like(target0))
+    assert torch.equal(target1, torch.zeros_like(target1))
+    metrics = SAVERMetrics.dump()
+    assert metrics["load_count"] == 1
+    assert metrics["load_hit_count"] == 0
+    assert metrics["load_miss_count"] == 1
+    assert metrics["external_hit_tokens"] == 0
+
+
+def test_async_persist_callbacks_serialize_control_plane_updates(tmp_path):
+    import threading
+    import time
+
+    from src.integration.vllm.connector import SAVERConnector
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    connector = SAVERConnector(_cfg(tmp_path), KVConnectorRole.WORKER)
+    connector.register_kv_caches({"layer.0": torch.empty(2, 2, 3),
+                                  "layer.1": torch.empty(2, 2, 3)})
+    start = threading.Barrier(3)
+    state_lock = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def observe_demotion(_storage_key):
+        nonlocal active, max_active
+        with state_lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.02)
+        with state_lock:
+            active -= 1
+
+    connector._maybe_demote_to_ssd = observe_demotion
+
+    def persist(storage_key, layer_name):
+        start.wait()
+        connector._record_async_persist_success(storage_key, layer_name, 0)
+
+    workers = [
+        threading.Thread(target=persist, args=("k0", "layer.0")),
+        threading.Thread(target=persist, args=("k1", "layer.1")),
+    ]
+    for worker in workers:
+        worker.start()
+    start.wait()
+    for worker in workers:
+        worker.join(timeout=2)
+
+    assert all(not worker.is_alive() for worker in workers)
+    assert max_active == 1
 
 
 def test_saver_connector_v2_loads_memory_payload_without_pt_files(tmp_path):
@@ -302,7 +441,7 @@ def test_saver_connector_v2_persists_all_layers_before_marking_block_complete(tm
     assert torch.equal(target1[:3], source1[:3])
 
 
-def test_saver_connector_v2_manifest_allows_scheduler_prefix_discovery(tmp_path):
+def test_saver_connector_v2_manifest_does_not_claim_payload_only_hit(tmp_path):
     from src.integration.vllm.connector_v2 import SAVERConnectorV2
     from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
     from src.saver.runtime.catalog import SAVERCatalog
@@ -335,7 +474,39 @@ def test_saver_connector_v2_manifest_allows_scheduler_prefix_discovery(tmp_path)
     SAVERCatalog.clear_global_state()
     scheduler = SAVERConnectorV2(cfg, KVConnectorRole.SCHEDULER)
 
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (48, False)
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
+
+
+def test_compatibility_keys_never_reuse_another_requests_tokens(tmp_path):
+    from src.integration.vllm.block_planner import block_keys_for_request
+    from src.integration.vllm.connector_v2 import SAVERConnectorV2
+    from src.saver.dataplane.memory_payload_store import CpuTensorPayloadStore
+    from src.saver.runtime.catalog import SAVERCatalog
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    CpuTensorPayloadStore.clear_global_state()
+    SAVERCatalog.clear_global_state()
+    connector = SAVERConnectorV2(
+        _cfg_with_extra(tmp_path, enable_packed_payload=False),
+        KVConnectorRole.SCHEDULER,
+    )
+    connector.register_kv_caches({"layer.0": torch.empty(4, 2, 3)})
+    other_tokens = list(range(100, 132))
+    other_request = SimpleNamespace(prompt_token_ids=other_tokens)
+    other_keys = block_keys_for_request(other_request, connector._geometry)
+    for key in other_keys:
+        assert connector._payload_store.save_block_layer(
+            key.storage_key(), "layer.0", torch.ones(2, 3)
+        )
+    connector._payload_store.set_stored_token_ids(other_tokens)
+
+    current = SimpleNamespace(
+        request_id="current",
+        prompt_token_ids=list(range(32)),
+        num_tokens=32,
+    )
+
+    assert connector.get_num_new_matched_tokens(current, 0) == (0, False)
 
 
 def test_saver_connector_builds_load_metadata_after_external_allocation(tmp_path):
@@ -521,3 +692,65 @@ def test_ssd_demote_moves_layer_keys_and_updates_logical_catalog(tmp_path):
     assert connector._storage.get_tier(f"{base_key}|layer.0") == Tier.SSD
     assert connector._storage.get_tier(f"{base_key}|layer.1") == Tier.SSD
     assert connector._runtime.catalog.get(base_key).state == SAVERObjectState.SSD_READY
+
+
+def test_stale_demote_generation_rolls_physical_layers_back(tmp_path):
+    from src.integration.vllm.connector import SAVERConnector
+    from src.saver.runtime.catalog import SAVERCatalog, SAVERObjectState
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    SAVERCatalog.clear_global_state()
+    connector = SAVERConnector(
+        _cfg_with_extra(
+            tmp_path,
+            enable_ssd=True,
+            cpu_capacity_bytes=64,
+            ssd_capacity_bytes=1024,
+        ),
+        KVConnectorRole.WORKER,
+    )
+    connector.register_kv_caches({"layer.0": torch.empty(1, 2, 3)})
+    base_key = "stale-block"
+    layer_key = f"{base_key}|layer.0"
+    payload = b"x" * 32
+    assert connector._storage.register_block(layer_key, len(payload), preferred_tier=Tier.CPU)
+    assert connector._storage.write_payload(layer_key, payload)
+    connector._runtime.record_layer_saved(
+        base_key, "layer.0", tier=Tier.CPU, byte_size=len(payload)
+    )
+    connector._maybe_demote_to_ssd(base_key)
+    connector._runtime.catalog.begin_transition(
+        base_key, SAVERObjectState.STAGING_TO_CPU
+    )
+
+    connector._drain_movement_queue()
+
+    assert connector._storage.get_tier(layer_key) == Tier.CPU
+    assert connector._runtime.catalog.get(base_key).state == SAVERObjectState.STAGING_TO_CPU
+
+
+def test_explicit_load_rejection_does_not_use_compatibility_fallback(
+    tmp_path, monkeypatch
+):
+    from src.integration.vllm.connector import SAVERConnector
+    from src.saver.runtime.policy_engine import SAVERDecision
+    from src.saver.runtime.runtime import RuntimeLookup
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    connector = SAVERConnector(_cfg(tmp_path), KVConnectorRole.SCHEDULER)
+    request = SimpleNamespace(request_id="rejected", prompt_token_ids=list(range(32)))
+    rejected = SAVERDecision("load", False, None, -1.0, "apc_already_better")
+    monkeypatch.setattr(
+        connector._runtime,
+        "evaluate_load",
+        lambda *_args, **_kwargs: (RuntimeLookup(0, 0, ()), rejected),
+    )
+    monkeypatch.setattr(
+        connector,
+        "_alt_block_keys_from_stored",
+        lambda: (_ for _ in ()).throw(AssertionError("fallback must not run")),
+    )
+
+    connector.update_state_after_alloc(request, [0, 1], 16)
+
+    assert "rejected" not in connector._pending_loads

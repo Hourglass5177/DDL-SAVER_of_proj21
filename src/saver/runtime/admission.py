@@ -47,6 +47,11 @@ class SAVERAdmissionPolicy:
             if self._ssd_allowed(signals):
                 return AdmissionDecision(True, Tier.SSD, "cpu_pressure_demote")
             return AdmissionDecision(False, None, "cpu_pressure_no_ssd_budget")
+        if (
+            signals.cpu_pressure >= self.cpu_hot_ratio
+            and signals.reuse_probability < self.min_reuse_probability
+        ):
+            return AdmissionDecision(False, None, "cpu_hot_low_reuse")
         return AdmissionDecision(True, Tier.CPU, "cpu_hot_admit")
 
     def decide_load(self, signals: AdmissionSignals) -> AdmissionDecision:

@@ -54,6 +54,7 @@ class LoadPlanEntry:
 class StorePlanEntry:
     block_id: int
     block_key: BlockKey
+    block_index: int
 
 
 @dataclass
@@ -66,16 +67,19 @@ def block_keys_for_request(request: Any, geometry: BlockGeometry) -> tuple[Block
     direct = _direct_block_keys(request)
     if direct is not None:
         return direct
+    # Token-content hashing is the canonical cross-role representation:
+    # scheduler requests may expose native hashes while worker metadata only
+    # carries tokens. Raw-hash priority would create two keys for one block.
+    token_ids = getattr(request, "prompt_token_ids", None) or getattr(request, "token_ids", None)
+    if token_ids is not None:
+        return tuple(
+            _make_key(hash_token_block(token_ids[i : i + geometry.block_size]), geometry)
+            for i in range(0, len(token_ids), geometry.block_size)
+        )
     raw_hashes = _raw_block_hashes(request)
     if raw_hashes:
         return tuple(_make_key(stable_hash_text(raw), geometry) for raw in raw_hashes)
-    token_ids = getattr(request, "prompt_token_ids", None) or getattr(request, "token_ids", None)
-    if token_ids is None:
-        return ()
-    return tuple(
-        _make_key(hash_token_block(token_ids[i : i + geometry.block_size]), geometry)
-        for i in range(0, len(token_ids), geometry.block_size)
-    )
+    return ()
 
 
 def block_ids_to_block_keys(
@@ -106,7 +110,11 @@ def pending_store_plan(
         key = block_id_to_key.get(block_id)
         if key is None:
             break
-        entries.append(StorePlanEntry(block_id=block_id, block_key=key))
+        entries.append(StorePlanEntry(
+            block_id=block_id,
+            block_key=key,
+            block_index=index,
+        ))
     cursor.last_stored_block_index = end_index
     return tuple(entries)
 

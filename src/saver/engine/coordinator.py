@@ -76,13 +76,18 @@ class SAVERCoordinator:
                          metadata: dict = None) -> None:
         """Record block metadata for eviction scoring."""
         if metadata:
-            metadata["created_at_step"] = self._current_step
-            self.block_meta[block_id] = metadata
+            block_metadata = dict(metadata)
+            block_metadata.setdefault("created_at_step", self._current_step)
+            block_metadata.setdefault("access_count", 0)
+            block_metadata.setdefault("last_access_step", self._current_step)
+            self.block_meta[block_id] = block_metadata
 
     def on_block_accessed(self, block_id: Any) -> None:
         """Record a block access for eviction scoring."""
         self._current_step += 1
         meta = self.block_meta.get(block_id, {})
+        meta["access_count"] = int(meta.get("access_count", 0)) + 1
+        meta["last_access_step"] = self._current_step
         self.eviction.on_access(block_id, meta)
 
     # ── Periodic maintenance ──────────────────────────────────────
@@ -192,6 +197,7 @@ class SAVERCoordinator:
 
         # Execute: demote/evict ALL layers of each victim base key
         evicted = 0
+        successful: list[tuple[str, dict]] = []
         for base_key in victims:
             for block_key, _meta in by_base.get(base_key, []):
                 moved_bytes = 0
@@ -202,6 +208,7 @@ class SAVERCoordinator:
                         moved_bytes = 0
                 if moved_bytes > 0:
                     evicted += 1
+                    successful.append((base_key, _meta))
                     try:
                         from src.saver.telemetry.metrics_collector import SAVERMetrics
                         SAVERMetrics.record_demote("CPU", moved_bytes)
@@ -209,15 +216,18 @@ class SAVERCoordinator:
                         pass
                 elif catalog.force_evict(block_key):
                     evicted += 1
+                    successful.append((base_key, _meta))
                     if payload_store is not None:
                         _drop_payload_block(payload_store, block_key)
+                    self.block_meta.pop(block_key, None)
 
-        # Record in metrics (count per base key, not per layer)
-        n_bases = len(victims)
-        if n_bases > 0:
+        # Record only committed physical outcomes, once per logical block.
+        if successful:
+            for base, meta in successful:
+                self.eviction.record_eviction(base, meta)
             try:
                 from src.saver.telemetry.metrics_collector import SAVERMetrics
-                for base in victims:
+                for base, meta in successful:
                     SAVERMetrics.record_eviction(base, forced=forced)
             except Exception:
                 pass

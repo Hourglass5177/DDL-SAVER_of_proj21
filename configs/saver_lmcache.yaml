@@ -2,8 +2,10 @@
 # Uses LMCache's storage pipeline (PinMemoryAllocator + LocalDiskBackend)
 # with SAVER's strategy engine (Ghost+FTRL+8-dim eviction + admission gating).
 #
-# Usage with vLLM:
-#   vllm serve ... --kv-connector-config "configs/saver_lmcache.yaml"
+# Experimental LMCache plugin configuration. It is not consumed directly by
+# `src/runtime/saver_bench.py` and is not a standalone final reproduction
+# command. Wire it through the matching LMCache/vLLM plugin API only after
+# verifying the installed versions and plugin registration.
 
 # --- LMCache core settings ---
 chunk_size: 256

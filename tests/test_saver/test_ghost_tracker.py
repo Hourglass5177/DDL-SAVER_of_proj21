@@ -142,6 +142,21 @@ class TestGetGhostCounts:
         counts = gt.get_ghost_counts()
         assert counts["recency"] == 5
 
+    def test_pending_events_are_grouped_and_consumed_once(self):
+        gt = GhostTracker(blame_top_k=2)
+        gt.record_eviction(
+            "body-block",
+            layer=1,
+            dimension_scores={"recency": 0.9, "cost": 0.8, "phase": 0.1},
+        )
+        assert gt.check_ghost("body-block") == (True, 1)
+
+        pending = gt.consume_pending(1)
+        assert pending["recency"] == 1
+        assert pending["cost"] == 1
+        assert not any(gt.consume_pending(1).values())
+        assert not any(gt.consume_pending(0).values())
+
 
 class TestClear:
     def test_clear_resets_all_state(self):

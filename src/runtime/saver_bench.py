@@ -42,6 +42,14 @@ import aiohttp
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+_OWNED_SERVER_REGISTRY = _REPO_ROOT / "tmp" / "saver_owned_servers.json"
+
+_ABLATION_MODES = (
+    "no_ghost_ftrl",
+    "no_admission",
+    "no_force_eviction",
+    "no_mlt",
+)
 
 from src.integration.vllm.saver_workload import (
     SAVERWorkload,
@@ -195,10 +203,11 @@ def _model_params(
                         file=sys.stderr,
                     )
                 return inferred
-    import sys
-    print(f"[WARNING] unknown model {model_id} — using 0.6B params as fallback", file=sys.stderr)
-    fallback = yaml_model_params or _MODEL_BYTES_PER_TOKEN
-    return fallback.get("Qwen/Qwen3-0.6B", _MODEL_BYTES_PER_TOKEN["Qwen/Qwen3-0.6B"])
+    raise ValueError(
+        f"Unknown model geometry for {model_id!r}. Add an exact model_params "
+        "entry to the benchmark config or provide a local HuggingFace model "
+        "directory with config.json and weight shards."
+    )
 
 
 def _safe_model_slug(model_id: str) -> str:
@@ -234,46 +243,88 @@ def _served_model_name(args: argparse.Namespace, model_id: str | None = None) ->
     )
 
 
-def _cleanup_gpu() -> None:
-    """Kill known vLLM subprocess patterns, avoiding self/ancestor kill.
-
-    Uses process-tree protection: never kills current process or any of
-    its ancestors. Falls back to fuser only for unrecognized GPU processes
-    that are NOT in the protected tree.
-    """
-    import psutil
-    my_pid = os.getpid()
-    # Build full ancestor set — protect the entire process tree up to init
-    safe_pids = {my_pid}
+def _load_owned_servers() -> list[dict[str, Any]]:
     try:
-        proc = psutil.Process(my_pid)
-        for ancestor in proc.parents():
-            safe_pids.add(ancestor.pid)
+        payload = json.loads(_OWNED_SERVER_REGISTRY.read_text(encoding="utf-8"))
+        return payload if isinstance(payload, list) else []
+    except Exception:
+        return []
+
+
+def _save_owned_servers(entries: list[dict[str, Any]]) -> None:
+    _OWNED_SERVER_REGISTRY.parent.mkdir(parents=True, exist_ok=True)
+    temp = _OWNED_SERVER_REGISTRY.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(entries, indent=2), encoding="utf-8")
+    os.replace(temp, _OWNED_SERVER_REGISTRY)
+
+
+def _register_owned_server(proc: subprocess.Popen) -> None:
+    import psutil
+    try:
+        process = psutil.Process(proc.pid)
+        entries = [e for e in _load_owned_servers() if e.get("pid") != proc.pid]
+        entries.append({
+            "pid": proc.pid,
+            "create_time": process.create_time(),
+            "repo_root": str(_REPO_ROOT),
+            "owner_pid": os.getpid(),
+            "owner_create_time": psutil.Process(os.getpid()).create_time(),
+        })
+        _save_owned_servers(entries)
     except Exception:
         pass
 
-    for _ in range(3):
-        # Only kill known vLLM server patterns (safe, targeted).
-        # VLLM::EngineCore is the multiprocessing worker that survives
-        # parent kill and holds GPU memory; must be killed explicitly.
-        for pat in ["vllm.entrypoints", "VLLM::EngineCore", "multiprocessing.resource_tracker"]:
-            for pid_str in os.popen(f"pgrep -f '{pat}' 2>/dev/null").read().split():
-                try:
-                    pid = int(pid_str)
-                    if pid not in safe_pids:
-                        os.kill(pid, signal.SIGKILL)
-                except Exception:
-                    pass
-        time.sleep(1)
-    # Fallback: fuser for any remaining GPU processes outside our tree
-    for pid_str in os.popen("fuser /dev/nvidia* 2>/dev/null").read().split():
+
+def _unregister_owned_server(pid: int) -> None:
+    _save_owned_servers([e for e in _load_owned_servers() if e.get("pid") != pid])
+
+
+def _cleanup_gpu() -> None:
+    """Terminate only benchmark server process groups registered by this repo."""
+    import psutil
+    killed = False
+    retained: list[dict[str, Any]] = []
+    for entry in _load_owned_servers():
         try:
-            pid = int(pid_str)
-            if pid not in safe_pids:
-                os.kill(pid, signal.SIGKILL)
+            owner_pid = int(entry.get("owner_pid", 0) or 0)
+            if owner_pid and owner_pid != os.getpid():
+                try:
+                    owner = psutil.Process(owner_pid)
+                    owner_started = float(entry.get("owner_create_time", 0) or 0)
+                    if abs(owner.create_time() - owner_started) <= 0.01:
+                        retained.append(entry)
+                        continue
+                except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+                    pass
+            pid = int(entry["pid"])
+            process = psutil.Process(pid)
+            if abs(process.create_time() - float(entry["create_time"])) > 0.01:
+                continue
+            if Path(entry.get("repo_root", "")).resolve() != _REPO_ROOT:
+                continue
+            command = " ".join(process.cmdline())
+            if not any(
+                marker in command
+                for marker in ("vllm.entrypoints", "src.runtime._vllm_serve_wsl")
+            ):
+                continue
+            process_group = os.getpgid(pid)
+            os.killpg(process_group, signal.SIGTERM)
+            try:
+                process.wait(timeout=10)
+            except psutil.TimeoutExpired:
+                pass
+            try:
+                os.killpg(process_group, 0)
+                os.killpg(process_group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            killed = True
         except Exception:
             pass
-    time.sleep(3)  # allow CUDA driver to asynchronously free GPU memory
+    _save_owned_servers(retained)
+    if killed:
+        time.sleep(1)
 
 
 def _compression_config_for_preset(preset: str) -> dict:
@@ -346,10 +397,12 @@ def _build_server_cmd(
     ablation: str = "",
     saver_params: dict = None,
     model_params: dict = None,
+    runtime_root: str = "",
 ) -> list[str]:
     """Build vLLM server command with SAVER or baseline connector.
 
-    ablation: one of '', 'no_ghost_ftrl', 'no_admission', 'no_force_eviction', 'no_mlt'
+    ablation: one of None, 'no_ghost_ftrl', 'no_admission',
+        'no_force_eviction', or 'no_mlt'
     saver_params: dict of SAVER strategy engine parameters (from YAML config)
     model_params: dict of per-model hardware parameters (bytes_per_token, etc.)
     """
@@ -399,6 +452,13 @@ def _build_server_cmd(
             "ssd_capacity_bytes": int(cpu_bytes * 2),
             "enable_ssd": True,
         }
+        if runtime_root:
+            root = Path(runtime_root)
+            extra_cfg.update({
+                "payload_store_path": str(root / "payload"),
+                "ssd_data_path": str(root / "ssd" / "data.bin"),
+                "ssd_index_path": str(root / "ssd" / "index.json"),
+            })
         # Enable MLT D2H bulk save on native Linux (disabled on WSL2).
         # Replaces per-layer .cpu() GPU syncs with a single kernel launch.
         if not wsl and connector_mode == "saver-v2":
@@ -415,6 +475,10 @@ def _build_server_cmd(
         # Ablation flags: injected directly into kv_connector_extra_config
         if ablation == "no_mlt":
             extra_cfg["enable_multi_layer_transfer"] = False
+            # The native runner otherwise enables MLT D2H save separately.
+            # A no-MLT ablation must remove both H2D and D2H kernel paths;
+            # leaving bulk save enabled would confound the comparison.
+            extra_cfg["enable_mlt_save"] = False
         elif ablation == "no_ghost_ftrl":
             extra_cfg["no_ghost_ftrl"] = True
         elif ablation == "no_admission":
@@ -467,6 +531,8 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     model_path = _resolve_model_path(args)
     served_model_name = _served_model_name(args)
     mp = _model_params(args.model, model_params_yaml, model_path=model_path)
+    run_id = f"{time.time_ns()}-p{os.getpid()}-port{args.port}"
+    runtime_root = _REPO_ROOT / "tmp" / "saver_runtime" / run_id
     cmd = _build_server_cmd(
         model=args.model,
         model_path=model_path,
@@ -484,6 +550,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         ablation=getattr(args, 'ablation', ''),
         saver_params=saver_params,
         model_params=mp,
+        runtime_root=str(runtime_root),
     )
     print(f"[bench] Model: id={args.model} load={model_path} served={served_model_name}", flush=True)
     env = os.environ.copy()
@@ -500,12 +567,31 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     # vLLM V1 normally runs them in separate processes, which breaks SAVER's
     # catalog and payload store. Single-process mode is REQUIRED on all platforms.
     env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    metrics_path = _REPO_ROOT / "tmp" / "saver_metrics" / "runs" / f"{run_id}.json"
+    metrics_path.parent.mkdir(parents=True, exist_ok=True)
+    metrics_path.unlink(missing_ok=True)
+    args._metrics_run_id = run_id
+    args._metrics_path = str(metrics_path)
+    env["SAVER_RUN_ID"] = run_id
+    env["SAVER_METRICS_PATH"] = str(metrics_path)
+    try:
+        env["SAVER_GIT_COMMIT"] = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=_REPO_ROOT, text=True
+        ).strip()
+        env["SAVER_GIT_DIRTY"] = "1" if subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=_REPO_ROOT, text=True
+        ).strip() else "0"
+    except (OSError, subprocess.CalledProcessError):
+        env["SAVER_GIT_COMMIT"] = ""
+        env["SAVER_GIT_DIRTY"] = "1"
+    env["SAVER_MODEL_ID"] = str(args.model)
+    env["SAVER_SERVER_PORT"] = str(args.port)
     if args.wsl:
         env.setdefault("VLLM_HOST_IP", "127.0.0.1")
         env.setdefault("GLOO_SOCKET_IFNAME", "lo")
         env.setdefault("NCCL_SOCKET_IFNAME", "lo")
     if args.connector_mode == "saver-v2":
-        manifest_root = _REPO_ROOT / "tmp" / "saver_v2_manifests" / f"port-{args.port}"
+        manifest_root = runtime_root / "manifest"
         shutil.rmtree(manifest_root, ignore_errors=True)
         env["SAVER_V2_MANIFEST_ROOT"] = str(manifest_root)
     proc = subprocess.Popen(
@@ -513,6 +599,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         text=True, env=env, cwd=str(_REPO_ROOT),
         start_new_session=True,  # process group for clean teardown (process-group)
     )
+    _register_owned_server(proc)
     t0 = time.perf_counter()
     startup_detected = False
     server_log: list[str] = []
@@ -607,7 +694,7 @@ async def _send_request(
         "stream": True, "stream_options": {"include_usage": True},
     }
     ttft = 0.0; e2el = 0.0; tokens: list[str] = []
-    cached = 0; ptoks = 0
+    cached = 0; ptoks = 0; completion_tokens = 0
     t_start = time.perf_counter()
     try:
         async with session.post(f"{base_url}/v1/completions", json=payload) as r:
@@ -629,18 +716,28 @@ async def _send_request(
                     usage = chunk.get("usage")
                     if usage:
                         ptoks = max(ptoks, usage.get("prompt_tokens", 0))
+                        completion_tokens = max(
+                            completion_tokens, usage.get("completion_tokens", 0)
+                        )
                         det = usage.get("prompt_tokens_details")
                         if det: cached = max(cached, det.get("cached_tokens", 0))
                 except json.JSONDecodeError: pass
         e2el = time.perf_counter() - t_start
     except Exception as e:
         return {"error": str(e)}
+    output_text = "".join(tokens)
+    completion_estimated = completion_tokens <= 0 and bool(output_text)
+    if completion_estimated:
+        # Usage is expected because include_usage=True. This fallback is
+        # explicitly marked and counts text, never transport/SSE chunks.
+        completion_tokens = max(1, (len(output_text) + 3) // 4)
     return {
         "success": True,
         "ttft_s": round(ttft, 4),
         "e2el_s": round(e2el, 4),
-        "output_text": "".join(tokens),
-        "output_tokens": len(tokens),
+        "output_text": output_text,
+        "output_tokens": completion_tokens,
+        "output_tokens_estimated": completion_estimated,
         "prompt_tokens": ptoks,
         "cached_tokens": cached,
     }
@@ -652,39 +749,128 @@ async def _send_request(
 # ═══════════════════════════════════════════════════════════════════
 
 def _collect_system_metrics(server_pid: int = 0) -> dict:
-    """Collect system-level overhead metrics from the vLLM server process."""
+    """Collect one process-tree snapshot for the owned vLLM server."""
     info: dict[str, Any] = {}
+    process_pids: set[int] = set()
     try:
         import psutil
         if server_pid > 0:
             proc = psutil.Process(server_pid)
         else:
             proc = psutil.Process()
-        mem = proc.memory_info()
-        info["cpu_rss_mb"] = round(mem.rss / (1024 * 1024), 1)
-        # CPU% — seed first call, then get value
-        try:
-            proc.cpu_percent()
-            import time as _t
-            _t.sleep(0.1)
-            info["cpu_pct"] = round(proc.cpu_percent(), 1)
-        except Exception:
-            info["cpu_pct"] = 0
+        processes = [proc, *proc.children(recursive=True)]
+        rss = 0
+        cpu_time = 0.0
+        io_read = 0
+        io_write = 0
+        for process in processes:
+            try:
+                process_pids.add(process.pid)
+                rss += process.memory_info().rss
+                cpu = process.cpu_times()
+                cpu_time += cpu.user + cpu.system
+                io = process.io_counters()
+                io_read += io.read_bytes
+                io_write += io.write_bytes
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+        info["cpu_rss_mb"] = round(rss / (1024 * 1024), 1)
+        info["cpu_time_s"] = cpu_time
+        info["process_read_bytes"] = io_read
+        info["process_write_bytes"] = io_write
+        info["sampled_process_count"] = len(process_pids)
     except Exception:
         info["cpu_rss_mb"] = 0
-        info["cpu_pct"] = 0
-    # GPU memory
+        info["cpu_time_s"] = 0.0
+        info["process_read_bytes"] = 0
+        info["process_write_bytes"] = 0
+        info["sampled_process_count"] = 0
+
+    # GPU memory attributed to the same server process tree.
+    info["gpu_allocated_mb"] = 0.0
     try:
-        import torch
-        if torch.cuda.is_available():
-            info["gpu_allocated_mb"] = round(torch.cuda.memory_allocated() / (1024 * 1024), 1)
-            info["gpu_reserved_mb"] = round(torch.cuda.memory_reserved() / (1024 * 1024), 1)
+        nvidia_smi = shutil.which("nvidia-smi") or "/usr/lib/wsl/lib/nvidia-smi"
+        result = subprocess.run(
+            [
+                nvidia_smi,
+                "--query-compute-apps=pid,used_memory",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        gpu_mb = 0.0
+        matched_process = False
+        for line in result.stdout.splitlines():
+            fields = [field.strip() for field in line.split(",")]
+            if len(fields) != 2:
+                continue
+            try:
+                if int(fields[0]) in process_pids:
+                    gpu_mb += float(fields[1])
+                    matched_process = True
+            except ValueError:
+                continue
+        info["gpu_allocated_mb"] = round(gpu_mb, 1)
+        info["gpu_metric_source"] = (
+            "nvidia-smi-process-tree"
+            if matched_process else "unavailable-no-matched-process"
+        )
     except Exception:
-        info["gpu_allocated_mb"] = 0
+        info["gpu_metric_source"] = "unavailable"
     return info
 
 
-def _collect_saver_internals() -> dict:
+class _SystemMetricsSampler:
+    """Low-frequency sampler that preserves process-tree peak observations."""
+
+    def __init__(self, server_pid: int, interval_s: float = 1.0):
+        import threading
+        self.server_pid = server_pid
+        self.interval_s = interval_s
+        self.samples: list[tuple[float, dict[str, Any]]] = []
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self.samples.append((time.monotonic(), _collect_system_metrics(self.server_pid)))
+            self._stop.wait(self.interval_s)
+
+    def stop(self) -> dict[str, Any]:
+        self._stop.set()
+        self._thread.join(timeout=self.interval_s + 6)
+        self.samples.append((time.monotonic(), _collect_system_metrics(self.server_pid)))
+        if not self.samples:
+            return {}
+        first_t, first = self.samples[0]
+        last_t, last = self.samples[-1]
+        result = dict(last)
+        result["cpu_rss_peak_mb"] = max(
+            sample.get("cpu_rss_mb", 0) for _, sample in self.samples
+        )
+        result["gpu_mem_peak_mb"] = max(
+            sample.get("gpu_allocated_mb", 0) for _, sample in self.samples
+        )
+        elapsed = max(1e-6, last_t - first_t)
+        cpu_delta = max(0.0, last.get("cpu_time_s", 0) - first.get("cpu_time_s", 0))
+        result["cpu_pct"] = round(cpu_delta / elapsed * 100.0, 1)
+        result["process_read_delta_bytes"] = max(
+            0, last.get("process_read_bytes", 0) - first.get("process_read_bytes", 0)
+        )
+        result["process_write_delta_bytes"] = max(
+            0, last.get("process_write_bytes", 0) - first.get("process_write_bytes", 0)
+        )
+        result["sample_count"] = len(self.samples)
+        return result
+
+
+def _collect_saver_internals(path: str = "", expected_run_id: str = "") -> dict:
     """Collect SAVER internal metrics from the vLLM worker process.
 
     SAVERMetrics is a per-process singleton.  The connector (running in
@@ -695,10 +881,17 @@ def _collect_saver_internals() -> dict:
     info: dict[str, Any] = {}
     try:
         from src.saver.telemetry.metrics_collector import SAVERMetrics
-        d = SAVERMetrics.load_from_file()
-        if not d:
+        d = SAVERMetrics.load_from_file(path, expected_run_id=expected_run_id)
+        if not d and not expected_run_id:
             d = SAVERMetrics.dump()  # fallback: same-process
         info.update({
+            "metrics_schema_version": d.get("schema_version", ""),
+            "metrics_run_id": d.get("run_id", ""),
+            "metrics_writer_pid": d.get("writer_pid", 0),
+            "metrics_git_commit": d.get("git_commit", ""),
+            "metrics_git_dirty": d.get("git_dirty", True),
+            "metrics_model_id": d.get("model_id", ""),
+            "metrics_server_port": d.get("server_port", 0),
             "save_count": d.get("save_count", 0),
             "save_bytes": d.get("save_bytes", 0),
             "save_errors": d.get("save_errors", 0),
@@ -767,13 +960,18 @@ def _merge_all_metrics(
 ) -> dict:
     """Merge competition metrics, system overhead, and SAVER internals."""
     report.cpu_rss_idle_mb = pre_sys.get("cpu_rss_mb", 0)
-    report.cpu_rss_peak_mb = max(pre_sys.get("cpu_rss_mb", 0), post_sys.get("cpu_rss_mb", 0))
+    report.cpu_rss_peak_mb = max(
+        pre_sys.get("cpu_rss_mb", 0),
+        post_sys.get("cpu_rss_peak_mb", post_sys.get("cpu_rss_mb", 0)),
+    )
     report.cpu_pct_mean = post_sys.get("cpu_pct", 0)
     report.gpu_mem_idle_mb = pre_sys.get("gpu_allocated_mb", 0)
-    report.gpu_mem_peak_mb = post_sys.get("gpu_allocated_mb", 0)
+    report.gpu_mem_peak_mb = post_sys.get(
+        "gpu_mem_peak_mb", post_sys.get("gpu_allocated_mb", 0)
+    )
     report.gpu_mem_delta_mb = max(0, report.gpu_mem_peak_mb - report.gpu_mem_idle_mb)
     report.server_startup_s = server_startup_s
-    report.saver_ghost_hits = saver_int.get("ghost_hits", 0)
+    report.saver_ghost_hits = saver_int.get("ghost_total", 0)
     report.saver_ftrl_updates = saver_int.get("ftrl_updates", 0)
     report.saver_eviction_count = saver_int.get("eviction_count", 0)
     report.saver_forced_eviction_count = saver_int.get("forced_eviction_count", 0)
@@ -783,6 +981,8 @@ def _merge_all_metrics(
     report.saver_admission_rejects = saver_int.get("admission_rejects", 0)
     report.saver_load_avg_latency_us = saver_int.get("load_avg_latency_us", 0)
     report.saver_external_hit_tokens = saver_int.get("external_hit_tokens", 0)
+    report.ssd_read_bytes = saver_int.get("promote_bytes", 0)
+    report.ssd_write_bytes = saver_int.get("demote_bytes", 0)
 
     # External (CPU/SSD) cache hit tokens — SAVER's own metric that doesn't
     # depend on vLLM's cached_tokens API field (which only tracks APC-internal
@@ -791,8 +991,11 @@ def _merge_all_metrics(
     # of the three-tier storage system.
     ext_hit = saver_int.get("external_hit_tokens", 0)
     if ext_hit > 0:
-        report.cache_hit_rate = ext_hit / max(1, report.total_prompt_tokens)
-        report.cache_hit_rate_warm = ext_hit / max(1, report.total_prompt_tokens)
+        report.cache_hit_metric_source = "saver_external_hit_tokens"
+        report.cache_hit_rate = min(1.0, ext_hit / max(1, report.total_prompt_tokens))
+        report.cache_hit_rate_warm = min(
+            1.0, ext_hit / max(1, report.total_warm_prompt_tokens)
+        )
 
     report.pt_files_added = payload.get("pt_files", 0) - pre_payload_files
     report.payload_mb_added = payload.get("payload_mb", 0) - pre_payload_mb
@@ -913,6 +1116,9 @@ async def _run_workload_phases(
         "num_requests": len(all_results),
         "num_success": sum(1 for r in all_results if r.get("success")),
         "num_errors": sum(1 for r in all_results if not r.get("success")),
+        "completion_token_estimate_count": sum(
+            1 for r in all_results if r.get("output_tokens_estimated")
+        ),
         "validation": validation,
         "warmup_output": warmup_output[:200],
         "recovery_output": recovery_output[:200],
@@ -1003,7 +1209,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     max_gpu_tokens = int(kv_cache_bytes / mp["bytes_per_token"]) if kv_cache_bytes > 0 else 4096
 
     metrics = SAVERMetricsCollector(
-        output_dir=f"experiments/results/{_safe_model_slug(args.model)}_{args.context_len}_{args.gpu_memory_utilization}",
+        output_dir=str(_single_result_dir(args)),
         max_gpu_tokens=max_gpu_tokens,
     )
 
@@ -1013,19 +1219,26 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     pre_payload_files = pre_payload["pt_files"]
     pre_payload_mb = pre_payload["payload_mb"]
     pre_sys = _collect_system_metrics(server_pid=getattr(args, '_server_pid', 0))
+    system_sampler = _SystemMetricsSampler(getattr(args, '_server_pid', 0))
+    system_sampler.start()
     t_start = time.perf_counter()
 
     timeout = aiohttp.ClientTimeout(total=600, connect=10, sock_read=300)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        phase_result = await _run_workload_phases(
-            session, f"http://127.0.0.1:{args.port}",
-            workload, served_model, args.output_len, metrics,
-        )
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            phase_result = await _run_workload_phases(
+                session, f"http://127.0.0.1:{args.port}",
+                workload, served_model, args.output_len, metrics,
+            )
+    finally:
+        post_sys = system_sampler.stop()
 
     # Post-benchmark metrics — all 5 competition dimensions
-    post_sys = _collect_system_metrics(server_pid=getattr(args, '_server_pid', 0))
     post_payload = _collect_payload_metrics()
-    saver_int = _collect_saver_internals()
+    saver_int = _collect_saver_internals(
+        getattr(args, "_metrics_path", ""),
+        getattr(args, "_metrics_run_id", ""),
+    )
     elapsed = time.perf_counter() - t_start
 
     report = metrics.compute()
@@ -1045,6 +1258,12 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     )
     return {
         "config": {
+            "run_id": getattr(args, "_metrics_run_id", ""),
+            "metrics_run_id": saver_int.get("metrics_run_id", ""),
+            "metrics_schema_version": saver_int.get("metrics_schema_version", ""),
+            "metrics_git_commit": saver_int.get("metrics_git_commit", ""),
+            "metrics_git_dirty": saver_int.get("metrics_git_dirty", True),
+            "port": args.port,
             "model": args.model,
             "model_path": model_path if model_path != args.model else "",
             "served_model_name": served_model,
@@ -1060,6 +1279,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         "metrics": {
             "cache_hit_rate": report.cache_hit_rate,
             "cache_hit_rate_warm": report.cache_hit_rate_warm,
+            "cache_hit_metric_source": report.cache_hit_metric_source,
             "avg_ttft_cold_ms": report.avg_ttft_cold_ms,
             "avg_ttft_warm_ms": report.avg_ttft_warm_ms,
             "ttft_ratio": report.avg_ttft_ratio,
@@ -1078,6 +1298,12 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "gpu_mem_idle_mb": report.gpu_mem_idle_mb,
             "gpu_mem_peak_mb": report.gpu_mem_peak_mb,
             "gpu_mem_delta_mb": report.gpu_mem_delta_mb,
+            "gpu_metric_source": post_sys.get("gpu_metric_source", "unavailable"),
+            "sample_count": post_sys.get("sample_count", 0),
+            "process_read_bytes": post_sys.get("process_read_delta_bytes", 0),
+            "process_write_bytes": post_sys.get("process_write_delta_bytes", 0),
+            "ssd_read_bytes": report.ssd_read_bytes,
+            "ssd_write_bytes": report.ssd_write_bytes,
             "server_startup_s": report.server_startup_s,
             "pt_files_added": report.pt_files_added,
             "payload_mb_added": report.payload_mb_added,
@@ -1104,6 +1330,31 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         },
         "validation": phase_result["validation"],
     }
+
+
+def _single_result_dir(args: argparse.Namespace) -> Path:
+    """Return the artifact directory for a one-configuration benchmark."""
+    configured = str(getattr(args, "output_dir", "") or "").strip()
+    if configured:
+        return Path(configured)
+    return Path("experiments/results") / (
+        f"{_safe_model_slug(args.model)}_"
+        f"{args.context_len}_{args.gpu_memory_utilization}"
+    )
+
+
+def _write_single_result(args: argparse.Namespace, result: dict[str, Any]) -> Path:
+    """Atomically persist a one-configuration result beside metric artifacts."""
+    output_dir = _single_result_dir(args)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result_path = output_dir / "single_result.json"
+    temporary_path = result_path.with_suffix(result_path.suffix + ".tmp")
+    temporary_path.write_text(
+        json.dumps(result, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    os.replace(temporary_path, result_path)
+    return result_path
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1309,7 +1560,10 @@ async def _run_matrix(args: argparse.Namespace) -> None:
                                 # (SAVERMetrics is per-process; the server writes
                                 # tmp/saver_metrics.json, we read it here)
                                 try:
-                                    result["saver_internal"] = _collect_saver_internals()
+                                    result["saver_internal"] = _collect_saver_internals(
+                                        getattr(row_args, "_metrics_path", ""),
+                                        getattr(row_args, "_metrics_run_id", ""),
+                                    )
                                 except Exception:
                                     pass
                                 all_results.append(result)
@@ -1694,7 +1948,10 @@ async def _run_compression_matrix(args: argparse.Namespace) -> None:
                                 if tag:
                                     result["tag"] = tag
                                 try:
-                                    result["saver_internal"] = _collect_saver_internals()
+                                    result["saver_internal"] = _collect_saver_internals(
+                                        getattr(row_args, "_metrics_path", ""),
+                                        getattr(row_args, "_metrics_run_id", ""),
+                                    )
                                 except Exception:
                                     pass
                                 all_results.append(result)
@@ -1802,8 +2059,8 @@ def _parse_args():
     p.add_argument("--workload", type=str, default=None,
                    choices=["prefix_reuse", "tier_stress", "prefix_bomb", "anchor_loop",
                             "multi_round", "prefix_fork", "recency_trap", "hot_prefix_then_noise"])
-    p.add_argument("--ablation", type=str, default="",
-                   help="Ablation mode: no_ghost_ftrl, no_admission, no_force_eviction, no_mlt")
+    p.add_argument("--ablation", choices=_ABLATION_MODES, default=None,
+                   help="Disable one implemented component for an ablation run")
     p.add_argument("--cpu-pressure", action="store_true")
     args = p.parse_args()
 
@@ -1876,12 +2133,17 @@ def main():
     proc = _start_server(args)
     try:
         result = asyncio.run(_run_single_config(args))
+        result_path = _write_single_result(args, result)
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        print(f"[bench] Result: {result_path}", flush=True)
     finally:
-        try: proc.send_signal(signal.SIGTERM)
+        try: os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError: pass
         try: proc.wait(timeout=15)
-        except (subprocess.TimeoutExpired, ProcessLookupError): pass
+        except (subprocess.TimeoutExpired, ProcessLookupError):
+            try: os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
+        _unregister_owned_server(proc.pid)
 
 
 if __name__ == "__main__":

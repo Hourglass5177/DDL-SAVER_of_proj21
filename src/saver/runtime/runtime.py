@@ -10,7 +10,7 @@ from src.saver.storage.base import Tier
 
 from .catalog import SAVERCatalog, SAVERObjectState
 from .movement import MovementJob, MovementScheduler
-from .policy_engine import PolicySignals, SAVERPolicyEngine
+from .policy_engine import PolicySignals, SAVERDecision, SAVERPolicyEngine
 
 
 @dataclass(frozen=True)
@@ -74,9 +74,31 @@ class SAVERRuntime:
         recompute_cost_us: float = 0.0,
         load_cost_us: float = 0.0,
     ) -> RuntimeLookup:
+        lookup, _decision = self.evaluate_load(
+            keys,
+            apc_tokens=apc_tokens,
+            recompute_cost_us=recompute_cost_us,
+            load_cost_us=load_cost_us,
+        )
+        return lookup
+
+    def evaluate_load(
+        self,
+        keys: Iterable[str],
+        *,
+        apc_tokens: int = 0,
+        recompute_cost_us: float = 0.0,
+        load_cost_us: float = 0.0,
+    ) -> tuple[RuntimeLookup, SAVERDecision | None]:
+        """Return both the load plan and its admission decision.
+
+        A ``None`` decision means there was no complete catalog prefix to
+        evaluate. Callers may then try a compatibility key lookup. An explicit
+        rejected decision must not be converted into a load by a fallback.
+        """
         lookup = self.lookup_prefix(keys)
         if lookup.complete_tokens <= 0:
-            return lookup
+            return lookup, None
         signals = PolicySignals(
             token_count=lookup.complete_tokens,
             recompute_cost_us=recompute_cost_us,
@@ -86,7 +108,7 @@ class SAVERRuntime:
         )
         decision = self.policy.decide_load(signals, saved_tokens=lookup.complete_tokens)
         if not decision.admit:
-            return RuntimeLookup(0, 0, ())
+            return RuntimeLookup(0, 0, ()), decision
         for key in lookup.keys:
             self.catalog.pin(key)
         # V2: also pin the data-plane payload so LRU eviction cannot
@@ -97,7 +119,7 @@ class SAVERRuntime:
                 CpuTensorPayloadStore.pin(key)
         except Exception:
             pass
-        return lookup
+        return lookup, decision
 
     def enqueue_transition(
         self,
@@ -116,7 +138,7 @@ class SAVERRuntime:
         if deadline_ms is not None:
             deadline_ns = time.monotonic_ns() + deadline_ms * 1_000_000
         record = self.catalog.ensure(key)
-        return self.movement.submit(
+        job_id = self.movement.submit(
             MovementJob(
                 key=key,
                 source_tier=source_tier,
@@ -129,6 +151,22 @@ class SAVERRuntime:
                 metadata=dict(metadata or {}),
             )
         )
+        if job_id is None:
+            self.catalog.fail_transition(key, generation, "movement queue full")
+        return job_id
+
+    def reconcile_expired_transitions(self) -> int:
+        """Restore ready catalog state for jobs discarded at their deadline."""
+        reconciled = 0
+        for job in self.movement.take_expired():
+            catalog_key = str(job.metadata.get("catalog_key", job.key))
+            if self.catalog.fail_transition(
+                catalog_key,
+                job.generation,
+                "movement deadline expired",
+            ):
+                reconciled += 1
+        return reconciled
 
     def complete_transition(self, job_id: int) -> bool:
         job = self.movement.complete(job_id)

@@ -22,6 +22,20 @@ def test_token_ids_create_stable_block_keys():
     assert keys[0].storage_key() != keys[1].storage_key()
 
 
+def test_token_hash_is_canonical_when_scheduler_also_exposes_raw_hashes():
+    geometry = BlockGeometry("model", "tok", block_size=4)
+    tokens = [1, 2, 3, 4, 5, 6, 7, 8]
+    scheduler_request = SimpleNamespace(
+        prompt_token_ids=tokens,
+        block_hashes=["scheduler-hash-a", "scheduler-hash-b"],
+    )
+    worker_request = SimpleNamespace(prompt_token_ids=tokens)
+
+    assert block_keys_for_request(
+        scheduler_request, geometry
+    ) == block_keys_for_request(worker_request, geometry)
+
+
 def test_store_plan_skips_open_tail_and_advances_cursor():
     request = SimpleNamespace(prompt_token_ids=list(range(64)))
     geometry = BlockGeometry("model", "tok", block_size=16)
@@ -33,6 +47,7 @@ def test_store_plan_skips_open_tail_and_advances_cursor():
     second = pending_store_plan(block_id_to_key=mapping, block_ids=[10, 11, 12, 13], cursor=cursor)
 
     assert [entry.block_id for entry in first] == [10, 11, 12]
+    assert [entry.block_index for entry in first] == [0, 1, 2]
     assert second == ()
     assert cursor.last_stored_block_index == 3
 
