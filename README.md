@@ -5,7 +5,7 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-当前代码能力、已关闭问题和 AutoDL 留项以[2026-07-13 系统审计与整改报告](docs/analysis/2026-07-13-system-audit.md)为准。2026-07-13 的 WSL 功能门禁使用 Qwen3-1.7B，结果为 18/18 请求成功、`exact_match=true`、7 个完整 CPU block/112 tokens 真实回填；该结果只证明功能，不代表 RTX 4090 性能。
+当前代码能力、已关闭问题和 AutoDL 留项以[2026-07-13 系统审计与整改报告](docs/analysis/2026-07-13-system-audit.md)为准。2026-07-13 的 WSL 功能门禁使用 Qwen3-1.7B，结果为 18/18 请求成功、`exact_match=true`、7 个完整 CPU block/112 tokens 真实回填；该结果只证明功能，不代表任何正式云环境的性能。
 
 **队伍名：** MustSaveDDL，华中科技大学
 
@@ -172,7 +172,7 @@ python -m pytest tests/test_saver -q
 
 ### 6.2真实系统测试
 
-真实测试默认使用Qwen3-4B和vLLM0.23.0，在WSL2开发机和AutoDLRTX4090原生Linux上运行。模型不是硬编码：`--model`表示报告和OpenAI API请求中的逻辑模型ID，`--model-path`表示vLLM实际加载的HuggingFace ID或本地模型目录。不传`--model-path`时默认直接加载`--model`。
+真实测试默认使用Qwen3-4B和vLLM0.23.0，在WSL2开发机和当时可用的AutoDL原生Linux实例上运行。正式云环境只规定GPU性能不低于RTX4090级别、显存不少于24GiB、系统内存不少于90GiB，不固定实际GPU型号；每次测试以run artifact实时记录的硬件为准。模型也不是硬编码：`--model`表示报告和OpenAI API请求中的逻辑模型ID，`--model-path`表示vLLM实际加载的HuggingFace ID或本地模型目录。不传`--model-path`时默认直接加载`--model`。
 
 ```bash
 # WSL2开发环境
@@ -196,7 +196,7 @@ python src/runtime/saver_bench.py --final-matrix
 
 ### 6.3最终测试结果
 
-历史测试数据来自AutoDL原生Ubuntu环境，硬件为RTX409024GB+90GBRAM，模型为Qwen/Qwen3-4B，vLLM0.23.0，LMCache0.4.7。主矩阵采用`multi_round`workload、`gpu_memory_utilization=0.40`、`output_len=16`，覆盖1024到10240tokens上下文长度，比较`DDL-SAVER`、`LMCache-cpu`和`nativevLLM`三种模式。原始数据和分析结果保存在`experiments/final_result/`，核心汇总来自`experiments/final_result/final_report.json`和`experiments/final_result/final_analysis.json`。
+历史测试数据来自一次AutoDL原生Ubuntu运行，实际硬件只能以对应原始工件中的环境记录为准，不作为后续实例的固定配置。该轮模型为Qwen/Qwen3-4B，软件栈为vLLM0.23.0和LMCache0.4.7；主矩阵采用`multi_round`workload、`gpu_memory_utilization=0.40`、`output_len=16`，覆盖1024到10240tokens上下文长度，比较`DDL-SAVER`、`LMCache-cpu`和`nativevLLM`三种模式。原始数据和分析结果保存在`experiments/final_result/`，核心汇总来自`experiments/final_result/final_report.json`和`experiments/final_result/final_analysis.json`。
 
 历史矩阵在全部完成配置中保持`exact_match=true`，记录到SAVER相对LMCache-cpu的冷TTFT平均降低14.6%、吞吐平均提升7.2%，以及经同长度冷热TTFT推算的98%/99% estimated reuse。后者不是物理回填计数，也不再作为正式 cache hit rate。
 
@@ -324,7 +324,7 @@ python src/runtime/saver_bench.py --final-matrix
 - LMCache0.4.7
 - PyTorch2.11.0+CUDA13.0（由vLLM安装时自动选择）
 - 开发机：WSL2，RTX4060Laptop8GB
-- 正式测试机：AutoDL原生Ubuntu，RTX409024GB+90GBRAM
+- 正式测试机：AutoDL原生Linux动态实例；能力下限为RTX4090级别、24GiB显存和90GiB系统内存，实际型号与完整配置在每次运行时记录
 
 ### 10.2轻量依赖安装
 

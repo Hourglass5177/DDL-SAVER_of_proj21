@@ -1,11 +1,12 @@
 # Benchmark 踩坑记录
 
-记录 AutoDL RTX 4090 24GB + 90GB RAM 原生Linux 环境下 DDL-SAVER benchmark 测试中遇到的所有问题和修复。
+记录AutoDL原生Linux动态实例上DDL-SAVER benchmark遇到的问题和修复。正式环境只规定不低于RTX4090级别、24GiB显存和90GiB系统内存；实际设备配置必须以每次run artifact为准，本文经验不绑定某一GPU型号。
 
-## 环境
+## 环境记录规则
 
-- GPU: NVIDIA GeForce RTX 4090 24GB
-- Driver: 580.82.07, CUDA 13.0
+- GPU/显存: 每次运行实时记录，不固定型号
+- CPU/RAM/SSD: 每次运行实时记录
+- Driver/CUDA/ROCm: 每次运行实时记录
 - vLLM: 0.23.0
 - 用户: coder (非root)
 - 模型: Qwen3-4B (8GB, 主力), Qwen3-1.7B (3.5GB, 基线)
@@ -50,16 +51,16 @@
 
 ---
 
-## 3. Qwen3-8B (16GB) 在 24GB GPU 上 OOM
+## 3. 较大模型在历史显存预算下 OOM
 
 **症状**: `ValueError: No memory remaining for KV cache. Consider decreasing gpu_memory_utilization...`
 
-**根因**: Qwen3-8B FP16 占用 16GB + vLLM V1 内部开销 (CUDA context, workspace) ≈ 额外 1.5-2GB，即使 gpu_memory_utilization=0.95 也只有 22.8GB 可用，KV cache 空间为 0。
+**根因**: 历史实例中，Qwen3-8B FP16权重加上vLLM V1的CUDA context和workspace等额外开销后，分配给KV cache的空间为0。该现象说明不能只按模型权重估算，但具体边界不应外推到5090或其他更高配置实例。
 
 **修复**: 
 - 删除 Qwen3-8B（释放 16GB 磁盘空间）
 - 改用 Qwen3-4B (8GB)，通过降低 gpu_memory_utilization 制造等效驱逐压力
-- 4B 在 gpu=0.35 时 KV 空间仅 4,660 tokens（等同于 8B 在更大 GPU 上的压力水平）
+- 使用较小模型和经当次容量预检确认的`gpu_memory_utilization`制造等效压力
 - **教训**: 不要假设模型参数量的简单计算足够。vLLM V1 有额外 ~2GB 开销，必须在规划 GPU 利用率时考虑
 
 ---

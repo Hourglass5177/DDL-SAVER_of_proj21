@@ -53,6 +53,8 @@ Protected boundaries include the `SAVERConnectorV2` lifecycle, catalog/payload c
 - Unit tests prove local behavior, not real vLLM recovery, SSD durability, or performance gain. APC-first historical results cannot prove SAVER external recovery unless external telemetry confirms it.
 - Native Linux is the authority for final performance evidence. WSL is useful for smoke and regression checks when the documented WSL flags and GPU precautions are used.
 - Cross-process metrics must be run-scoped and atomically published. Never reuse a stale fixed-path metrics file as evidence.
+- 正式云环境只规定能力下限，不固定具体设备型号：GPU 性能级别不低于 RTX 4090、显存不少于 24 GiB、系统内存不少于 90 GiB；实际实例可能是 5090 或其他更高配置。不得把某一 GPU 型号、显存、RAM、SSD、驱动版本或容量速查表硬编码为后续测试环境事实。
+- 每次正式运行必须在 run-scoped 工件中实时记录实际 GPU 型号/UUID/显存、CPU、RAM、SSD/文件系统、内核、驱动、CUDA/ROCm、PyTorch、vLLM、LMCache 和模型身份。上下文、并发和压力参数必须按该次探测结果重新校准；历史环境只能作为绑定原始工件的历史事实，不能外推。
 
 ## 5. Working Procedure
 

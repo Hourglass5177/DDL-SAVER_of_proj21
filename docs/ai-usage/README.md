@@ -28,7 +28,7 @@ AI工具均作为开发辅助使用。只有在团队成员明确授权任务范
 | 真实vLLM迁移 | 决定以vLLMConnector为透明集成边界，不修改vLLM源码 | 辅助适配BaseCachePolicy、Connector生命周期、payload store和真实smoke脚本 | 使用Qwen+vLLMsmoke验证，不把模拟器结论直接写成真实收益 |
 | SAVER-v2控制面 | 确定catalog为唯一逻辑真相源，解决scheduler/worker实例隔离 | 辅助实现`SAVERCatalog`、movement、policy engine、class-level共享状态和回归测试 | 人工核查状态机语义，确保正命中必须有真实payload支撑 |
 | SAVER-v2数据面 | 决定采用LMCache-derived数据面适配+SAVER控制面策略引擎 | 辅助实现`CpuTensorPayloadStore`、packed`KV_2LTD`、PinMemoryAllocator、GPUcopy adapter和MLT边界 | 通过`tests/test_saver`、MLT roundtrip和真实smoke验证，保留fallback |
-| Benchmark与调试 | 确定以AutoDLRTX4090为正式测试环境，设计多workload和baseline | 辅助排查HF网络阻塞、GPU残留进程、矩阵缩进、packed层序、warmTTFT异常、Ghost+FTRL断链等问题 | 每条结论记录环境、命令、commit和输出目录，关键问题写入`BENCHMARK_PITFALLS.md` |
+| Benchmark与调试 | 确定以满足能力下限的AutoDL原生Linux动态实例作为正式环境，设计多workload和baseline | 辅助排查HF网络阻塞、GPU残留进程、矩阵缩进、packed层序、warmTTFT异常、Ghost+FTRL断链等问题 | 每条结论实时记录实际硬件、软件、命令、commit和输出目录，关键问题写入`BENCHMARK_PITFALLS.md` |
 | 文档和比赛材料 | 决定报告结构、最终对比口径和数据占位策略 | 辅助压缩历史进展、重写README、整理复现说明、AI使用披露和目录说明 | 人工校对比赛要求、第三方来源、结果边界和语言风格 |
 | 2026-07-13系统审计整改 | 要求先提交完整审计，再自动完成本地可修复项，AutoDL留项延后 | Codex类工具逐文件审计状态机、payload、SSD、在线学习和benchmark，补故障测试，执行WSL烟测并根据失败结果继续定位key与逻辑位置缺陷 | 首版审计单独提交；本地全量测试和真实Qwen烟测门禁；正式性能、PPT和最终披露留团队复核 |
 

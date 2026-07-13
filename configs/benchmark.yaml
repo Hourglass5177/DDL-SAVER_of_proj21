@@ -1,5 +1,6 @@
-# proj21/DDL-SAVER benchmark — AutoDL RTX 4090 24GB 配置
-# 所有参数由此文件驱动，代码中零硬编码
+# proj21/DDL-SAVER benchmark — AutoDL原生Linux动态实例配置
+# 正式环境能力下限为RTX4090级别、24GiB显存、90GiB内存，但实际型号可能更高。
+# 每次运行先记录实际环境并按探测到的KV容量校准本文件；下面数值只是候选矩阵，不是硬件容量事实。
 # 用法: python src/runtime/saver_bench.py --config configs/benchmark.yaml
 
 model: Qwen/Qwen3-4B          # 逻辑模型ID，也用于报告和OpenAI API请求
@@ -58,11 +59,8 @@ defaults:
   max_num_seqs: 4
   seed: 42
 
-# ── Qwen3-4B KV容量速查（24GB GPU）──
-# gpu=0.50: 46,603 tok → ctx≤8192 (max_seqs=4)
-# gpu=0.45: 32,622 tok → ctx≤4096 (max_seqs=4)
-# gpu=0.40: 18,641 tok → ctx≤4096 (max_seqs=2)
-# gpu=0.35:  4,660 tok → ctx≤2048 (max_seqs=2) 极限压迫
+# 不保留按某一GPU推算的KV容量速查。模型权重、vLLM开销、GPU型号和驱动都会改变实际容量；
+# 正式运行必须以server启动日志/预检得到的num_gpu_blocks和maximum concurrency为准。
 
 # ── Phase B: 核心矩阵 ──
 # Qwen3-4B 高压主矩阵
@@ -79,8 +77,8 @@ matrix:
     - native
 
 # ── 决赛综合矩阵: 上下文扩展 + 全4指标 ──
-# gpu=0.40 固定 (高压点，18,641 tok capacity)
-# Native 应在 ctx≥12288 时 OOM → 扩展倍数 = SAVER_max / Native_max
+# gpu=0.40是候选高压点；若当次硬件下无法启动或压力不足，必须按预检结果调整并记录。
+# Native边界由当次成功且exact-match的sweep实测，不预设在哪个context OOM。
 final_matrix:
   models: ["Qwen/Qwen3-4B"]
   workloads: ["multi_round"]

@@ -278,10 +278,10 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 
 | 项目 | WSL2（开发） | AutoDL原生Linux（正式验证） |
 |------|-------------|---------------------------|
-| GPU | RTX 4060 Laptop 8GB | **RTX 4090 24GB** |
-| RAM | 16GB | **90GB** |
-| SSD | 本地NVMe | **7TB NVMe** |
-| GPU驱动 | WDDM（半虚拟化） | 原生CUDA驱动 580.82 (CUDA 13.0) |
+| GPU | RTX 4060 Laptop 8GB | 动态实例；不低于RTX4090级别且显存不少于24GiB，实际型号逐次记录 |
+| RAM | 16GB | 不少于90GiB，实际容量逐次记录 |
+| SSD | 本地NVMe | 型号、容量、文件系统和挂载方式逐次记录 |
+| GPU驱动 | WDDM（半虚拟化） | 原生驱动；具体版本、CUDA/ROCm逐次记录 |
 | multi_layer_kv_transfer | 默认关闭 | 原生Linux可启用，默认同步并保留unpack/BatchedCppCopyAdapter fallback |
 | GPU清理 | runner登记PID/创建时间/进程组 | 同左；全局fuser仅能由机器所有者显式执行 |
 | 模型加载 | 较慢 | 较快 |
@@ -289,9 +289,11 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 \
 | `--wsl` flag | 需要 | 不需要（自动检测） |
 | 环境变量 | 需要`VLLM_HOST_IP=127.0.0.1`等 | 不需要特殊env vars |
 | `VLLM_ENABLE_V1_MULTIPROCESSING=0` | 需要 | 需要（跨平台统一） |
-| 最大context | 受8GB显存限制（~4096） | 4B下ctx≤8192 (gpu=0.50)，大部分场景4096 |
+| 最大context | 受8GB显存限制（约4096） | 不预设；由当次模型、KV blocks和exact-match sweep确定 |
 | 压缩功能 | 可用 | 可用 |
 | Ghost+FTRL | 可用 | 可用（通过低gpu_util制造等效高压） |
+
+正式测试不得直接套用历史容量表。每个run必须保存GPU/CPU/RAM/SSD/驱动/软件栈探测输出，并根据实际`num_gpu_blocks`、maximum concurrency和模型KV几何重新选择上下文、并发与压力点。
 
 ### 6.1 WSL2特有步骤
 

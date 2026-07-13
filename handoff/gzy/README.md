@@ -4,6 +4,7 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-13-dynamic-test-environment.md](2026-07-13-dynamic-test-environment.md) | 正式云环境能力下限、逐run环境采集和压力矩阵校准规范 |
 | [2026-07-13-audit-remediation.md](2026-07-13-audit-remediation.md) | 系统审计、本地整改、WSL功能门禁和AutoDL留项 |
 | [2026-07-12-repository-and-validation.md](2026-07-12-repository-and-validation.md) | 仓库治理、此前WSL证据和决赛准备风险 |
 

@@ -58,4 +58,4 @@ workload:
 # ---- Hardware profile (for documentation) ----
 environment:
   development: "WSL2 Ubuntu, NVIDIA GeForce RTX 4060 Laptop GPU 8GB"
-  formal_test: "AutoDL Cloud, NVIDIA GeForce RTX 4090 24GB, 90GB RAM, Native Linux"
+  formal_test: "AutoDL Native Linux dynamic instance; >= RTX 4090-class, >=24 GiB VRAM, >=90 GiB RAM; record actual hardware per run"

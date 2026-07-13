@@ -8,7 +8,22 @@ conda activate proj21-vllm
 ```
 
 **开发环境**：WSL2, NVIDIA GeForce RTX 4060 Laptop GPU 8GB
-**正式验证环境**：AutoDL云电脑, NVIDIA GeForce RTX 4090 24GB + 90GB RAM, 原生Linux (CUDA 13.0, driver 580.82.07)
+
+**正式验证环境**：AutoDL原生Linux动态实例。能力下限为RTX4090级别、GPU显存不少于24GiB、系统内存不少于90GiB；实际可能使用5090或其他更高配置，不预设GPU型号、SSD、驱动和CUDA版本。每次运行必须把实际环境写入独立工件。
+
+正式运行开始前至少记录：
+
+```bash
+uname -a
+lscpu
+free -h
+lsblk -o NAME,MODEL,SIZE,ROTA,TYPE,MOUNTPOINTS
+df -hT
+nvidia-smi --query-gpu=name,uuid,memory.total,driver_version --format=csv
+python -c "import torch, vllm; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'vllm', vllm.__version__)"
+```
+
+上述输出、LMCache版本、模型ID/revision、Git commit和完整命令必须进入run-scoped目录。benchmark的上下文、并发、`gpu_memory_utilization`和压力点应根据当次实际可用KV容量重新校准。
 
 ## 测试
 
@@ -36,7 +51,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --model Qwen
 
 ## 真实vLLM测试
 
-AutoDL正式主力模型为Qwen3-4B（权重约8GB）；8GB显存的WSL开发机使用Qwen3-1.7B功能门禁。8B参数模型在24GB GPU上因vLLM V1额外开销OOM，已从当前矩阵删除。
+Qwen3-4B是正式矩阵的默认候选，8GB显存的WSL开发机使用Qwen3-1.7B功能门禁。模型选择和最大上下文必须以当次AutoDL实例的实际可用KV容量预检为准；历史上更大模型曾因vLLM V1额外开销导致KV cache无法初始化，但该结果不能直接外推到更高配置实例。
 
 模型不是硬编码。`--model`是逻辑模型ID，用于结果记录和OpenAI API请求；`--model-path`是vLLM实际加载位置，可以是HuggingFace模型ID、本地snapshot目录或自定义模型目录。默认不传`--model-path`，此时直接加载`--model`。
 
@@ -83,14 +98,16 @@ model: Qwen/Qwen3-4B
 
 ## Qwen3-4B 压力调校
 
-通过降低 gpu_memory_utilization 制造与更大模型等效的驱逐压力：
+`configs/benchmark.yaml`中的`gpu_memory_utilization`只是候选起点，不能当作跨设备容量表。每次正式运行应先从server启动日志记录`num_gpu_blocks`和maximum concurrency，再用小规模sweep选择压力点：
 
-| gpu_util | KV空间 | 压迫等级 | 适用场景 |
-|----------|--------|----------|---------|
-| 0.35 | 4,660 tok | 🔥极限 | ctx≤2048，极端驱逐 |
-| 0.40 | 18,641 tok | ⚡高压 | ctx≤4096 (max_seqs=2) |
-| 0.45 | 32,622 tok | 🔶中压 | ctx≤4096 (max_seqs=4) |
-| 0.50 | 46,603 tok | 🔶中压 | ctx≤8192 |
+| 目标 | 接受条件 |
+|------|----------|
+| 正确性基线 | 服务稳定启动，所有请求完成且`exact_match=true` |
+| GPU→CPU | GPU接近目标占用，并且SAVER的CPU save/load物理计数均非零 |
+| CPU→SSD | 在显式CPU容量限制下，SSD写入、SSD恢复和最终回填物理计数均非零 |
+| Native边界 | 逐级增加context/并发，记录最后一个成功点与首个启动失败、OOM或正确性失败点 |
+
+参数调整及其理由必须写入该次run artifact。更换GPU、模型、驱动、vLLM版本或并发后重新预检，不能沿用历史KV token数和上下文上限。
 
 ## Workload类型
 
