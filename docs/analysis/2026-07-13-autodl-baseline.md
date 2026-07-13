@@ -1,4 +1,4 @@
-# DDL-SAVER AutoDL 正式基线测试报告
+# DDL-SAVER AutoDL 诊断基线报告
 
 日期：2026-07-13
 
@@ -6,17 +6,21 @@
 
 ## 1. 执行摘要
 
-本次在 AutoDL 原生 Linux 实例（RTX 5090 32GB）上对 DDL-SAVER commit `2d8d3e4` 执行了正式基线测试。核心发现：
+本次在 AutoDL 原生 Linux 实例上对 DDL-SAVER commit `2d8d3e4` 执行了诊断性基线测试。由于正确性、基线语义、重复次数和工件完整性均未达到正式证据门槛，本报告不得作为决赛正式性能基线。核心发现：
 
-1. **SAVER 外部恢复路径在当前硬件上从未触发**（`load_count=0`）：RTX 5090 32GB 显存充足，vLLM APC 内部前缀缓存在 GPU 内覆盖所有复用场景，SAVER 的 CPU/SSD 回填路径始终不被调用。
-2. **SAVER-v2 冷 TTFT 显著偏高**：ctx=1024 时 SAVER-v2 冷 TTFT（559ms）是 lmcache-cpu（70ms）的 **8 倍**，是 native（51ms）的 **11 倍**。原因为 save 路径开销（12万+次保存）在没有外部恢复需求时成为纯负担。
-3. **exact_match 在 gpu_util=0.65 smoke 测试中失败**：两次独立复现均 `exact_match=false`（prefix_match_pct=63.2%），但 gpu_util=0.40 下 exact_match=true。
+1. **SAVER 外部恢复发生了错误正命中**：两次 `SAVER_LOAD_VERIFY=1` smoke 均为 `load_count=7`、`external_hit_tokens=112`，但 `exact_match=false`。这证明外部路径确实执行，也证明当前 native 默认路径不能作为正确恢复证据。
+2. **SAVER-v2 诊断性能显著偏低**：ctx=1024 的单次运行中 SAVER-v2 冷 TTFT 为 559ms，lmcache-cpu 为 70ms；但 `native` 与 `apc` 实际启用了相同 APC 配置，且各性能点没有三次重复，因此不能形成正式倍率结论。
+3. **错误输出可确定复现**：两次 smoke 的输出 hash 相同，表明问题不是随机采样；MLT/packed layout、block mapping 和 copy 完成语义均需二分定位。
 4. **SSD 三级链路未打通**：所有测试中 `demote_count=0`、`promote_count=0`，SSD 降级从未触发。
-5. **MLT 对冷 TTFT 有 5 倍提升**：no_mlt 消融下冷 TTFT 从 733ms 恶化到 3619ms。
-6. **Ghost+FTRL 在线学习活跃**：tier_stress 中 ghost_hits=1407、ftrl_updates=469，但无法证明策略收益优于简单基线（外部恢复路径未触发）。
+5. **MLT 只有保存侧诊断差异**：单次 MLT/no-MLT 运行均 `load_count=0`，只能说明当次保存路径开销不同，不能证明恢复性能或形成“5倍收益”结论。
+6. **Ghost+FTRL 计数增长**：tier_stress 中 ghost_hits=1407、ftrl_updates=469；计数不证明特征有效、学习正确或策略优于简单基线。
 7. **GPU 显存采样失效**：所有运行中 `gpu_mem_delta_mb=2.0`，与审计报告 A15 一致。
 
-**总体结论**：在 RTX 5090 32GB + Qwen3-4B 组合下，SAVER 的外部 KV 恢复路径因 GPU 空间充足而未被实际验证。SAVER 的 save 路径开销在当前条件下构成纯性能负担。SSD 三级链路、外部命中率、策略消融收益和上下文扩展能力均未能在本次环境中完成验证。
+**总体结论**：SAVER-first CPU→GPU 外部路径已执行但输出错误，是当前最高优先级缺陷；SSD 三级链路仍未触发。性能、策略、压缩和上下文扩展数据均只可用于定位问题，不得进入正式结论。
+
+### 后续诊断与整改状态
+
+本报告记录的是 commit `2d8d3e4` 的历史诊断，不随新代码自动转为通过。后续首轮整改已完成以下工作：MLT改为所有平台默认关闭且只允许显式启用；完整copy/token数不足时fail-closed；V2收敛为唯一CPU tensor owner；容量淘汰改为demote-before-drop；SSD增加完整性位和checksum；scheduler只有在SSD全层读取并成功预提升到CPU后才发布正命中。WSL修复工作树上的实际Qwen3-1.7B三级压力连续三轮输出正确并出现demote/promote，但运行时`git_dirty=true`。因此这些结果只证明整改方向有效，不能关闭本报告的原生Linux复验项；历史错误正命中的单一根因也尚未在原生Linux上完成MLT/fallback二分。
 
 ## 2. 测试环境
 
@@ -31,9 +35,9 @@
 | 驱动版本 | 580.105.08 |
 | CUDA | 13.0 |
 | CPU | Intel(R) Xeon(R) Platinum 8470Q |
-| CPU 核心 | 208 (2 sockets × 52 cores × 2 threads) |
-| 系统内存 | 754 GiB |
-| SSD | 3× NVMe HWE62P447T6L00LN 7TB (RAID5, 14TB) |
+| 宿主 CPU 拓扑 | 208 逻辑 CPU；容器有效 `nproc=25` |
+| 宿主/实例内存 | 宿主可见 754 GiB；实例分配约 90 GiB，未保存完整 cgroup 原始值 |
+| 宿主/实例存储 | 宿主可见 3× NVMe RAID；`/root/autodl-tmp` 实例数据盘约 50GB |
 | SSD 文件系统 | xfs |
 | SSD 挂载 | /root/autodl-tmp |
 | 系统盘 | SAMSUNG MZ7L3960 894G ext4 |
@@ -66,7 +70,7 @@
 |------|-----|
 | Tested commit | `2d8d3e46613681f2a915e5c3b0c1f12e7b60b457` |
 | 分支 | origin/gzy |
-| 工作区 | clean worktree from origin/gzy |
+| 工作区 | 从 origin/gzy 创建，但被缓存 symlink 标记为 dirty |
 | 包含 2d8d3e4 | 是 (`git merge-base --is-ancestor 2d8d3e4 HEAD` = OK) |
 | git_dirty | true (worktree 中有 .hf_cache symlink) |
 
@@ -86,6 +90,8 @@ FlashInfer JIT 编译时 `check_cuda_arch()` 检查预编译目标架构而非�
 
 worktree 通过 symlink `.hf_cache -> /root/autodl-tmp/proj21/.hf_cache` 共享主仓库的 HF 模型缓存，避免重新下载 7.6GB 模型。
 
+该 symlink 使 `git_dirty=true`，因此不是合格的 clean-worktree 证据。后续必须改用 worktree 外部 `HF_HOME`，不在仓库中创建缓存链接。
+
 ## 4. 参数校准
 
 ### 4.1 GPU 内存分配
@@ -94,9 +100,9 @@ worktree 通过 symlink `.hf_cache -> /root/autodl-tmp/proj21/.hf_cache` 共享�
 
 | gpu_util | gpu_mem_idle_mb | 说明 |
 |----------|----------------|------|
-| 0.65 | 21,438 | smoke 默认值 |
-| 0.40 | 13,446 | 矩阵/消融压力点 |
-| 0.35 | 11,862 | 极限压力点 |
+| 0.65 | 21,438 | smoke 默认值；通常分配更大的 vLLM KV pool |
+| 0.40 | 13,446 | 诊断矩阵点 |
+| 0.35 | 11,862 | 更小的 vLLM KV pool，但旧 workload 同时减少 filler |
 
 注意：`gpu_mem_delta_mb` 在所有运行中均为 2.0 MiB，GPU 显存采样工具对 KV cache 动态分配不敏感（已知问题 A15）。
 
@@ -104,7 +110,7 @@ worktree 通过 symlink `.hf_cache -> /root/autodl-tmp/proj21/.hf_cache` 共享�
 
 校准结论：
 - **gpu_util=0.40**：可启动且能完成 multi_round 242-302 请求，exact_match=true。选为主要测试点。
-- **gpu_util=0.35**：可启动但 filler 数量降至 28（vs 44 at 0.40），极端驱逐场景。
+- **gpu_util=0.35**：可启动但 filler 数量反而降至 28（vs 44 at 0.40），说明 workload 的估算和硬上限没有按实际 `num_gpu_blocks` 制造可比压力。
 - **gpu_util=0.65**：smoke 默认值，但 exact_match=false（两次复现一致）。
 - **context_len=1024/2048/4096**：1024 和 2048 全部模式可完成，4096 saver-v2 超时未完成。
 
@@ -180,7 +186,7 @@ SAVER_LOAD_VERIFY=1 VLLM_USE_FLASHINFER_SAMPLER=0 python src/runtime/saver_bench
 - recovery: " However, AI also raises ethical concerns, such as bias, privacy, and job"
 - 前 55 字符匹配，之后发散。"in algorithms, job displacement" → "privacy, and job"
 - 两次独立运行产生完全相同的输出（相同 warmup_hash 和 recovery_hash），表明问题为确定性而非随机
-- gpu_util=0.65 下 GPU KV cache 压力较高，可能触发不完整 block 回填或跨请求 token 污染
+- `gpu_memory_utilization=0.65` 通常提供更大的 KV pool，不能解释为更高压力；错误更可能与 native 默认 MLT/packed 路径、logical/physical block mapping 或 copy 完成语义有关，但尚未二分确认
 - 同一 workload 在 gpu_util=0.40 下 exact_match=true
 
 ### 5.4 三级链路门禁
@@ -219,13 +225,13 @@ SAVER_LOAD_VERIFY=1 VLLM_USE_FLASHINFER_SAMPLER=0 python src/runtime/saver_bench
 | GPU 生成→CPU 保存 | ✅ (save_count>0) |
 | CPU→SSD 降级 (demote_count>0) | ❌ (所有运行 demote_count=0) |
 | SSD→CPU 恢复 (promote_count>0) | ❌ (所有运行 promote_count=0) |
-| CPU→GPU 回填 (load_count>0) | ❌ (所有运行 load_count=0，APC 覆盖) |
-| 外部恢复正确输出 | ❌ (未触发) |
+| CPU→GPU 回填 (load_count>0) | ⚠️ SAVER-first smoke 已触发 7 次；tier_stress 未触发 |
+| 外部恢复正确输出 | ❌ smoke 已回填但 exact mismatch |
 | 真实 SSD I/O | ❌ (ssd_read/write_bytes=0) |
 
-**结论：三级链路未打通。** SAVER 外部恢复路径在当前硬件条件下从未被触发（vLLM APC 在 GPU 内覆盖所有复用）。SSD 降级/恢复因 CPU 池未达触发阈值也未激活。按规范记为观测缺口。
+**结论：三级链路未打通。** CPU→GPU 外部恢复在 SAVER-first 中已触发但不正确；SSD 降级/恢复没有发生。当前 workload 的 filler 硬上限和 CPU store 的 drop-before-demote 行为均会阻止有效三级压力。
 
-### 5.5 MLT A/B
+### 5.5 MLT 保存侧诊断（非正式消融）
 
 ctx=2048, gpu_util=0.40, multi_round, seed=42：
 
@@ -234,15 +240,13 @@ ctx=2048, gpu_util=0.40, multi_round, seed=42：
 | MLT default | 732.9 | 43.9 | 1613 | true | 242 |
 | no_mlt | 3618.9 | 46.0 | 403 | true | 242 |
 
-MLT 默认路径相比 no_mlt：
-- Cold TTFT 降低 79.7%（5 倍改善）
-- Throughput 提升 300%
-- Warm TTFT 基本持平（43.9 vs 46.0 ms）
-- 两者均 exact_match=true
+两组均为单次运行且 `load_count=0`，因此只观测到保存侧路径和总体工作量差异。不能据此声称 MLT 恢复正确、恢复更快或有稳定的 5 倍收益。下一步只允许用 SAVER-first 默认/no-MLT 三次重复做正确性二分。
 
 ### 5.6 四基线性能矩阵
 
 #### ctx=1024 (gpu_util=0.40, multi_round, output=16, seed=42)
+
+注意：当前 runner 的 `native` 与 `apc` 均传入 `--enable-prefix-caching`，两行实际是同一 APC 语义；以下数据不得用于 native-no-cache 对比。
 
 | Mode | Cold TTFT (ms) | Warm TTFT (ms) | Throughput (tok/s) | exact_match | Reqs | Succ/Err | SAVER load |
 |------|---------------|----------------|-------------------|-------------|------|----------|------------|
@@ -344,13 +348,13 @@ SAVER-v2 在 ctx=4096 处服务器启动成功但 workload 执行超时（>10 �
 
 ## 7. 证据限制
 
-1. **外部恢复路径未验证**：所有运行 `load_count=0`。RTX 5090 32GB 上 vLLM APC 内部前缀缓存在 GPU 内覆盖所有复用场景，SAVER CPU/SSD 回填路径从未被触发。
+1. **外部恢复路径不正确**：SAVER-first 两次均 `load_count=7`、`external_hit_tokens=112`，但输出 exact mismatch；其他正常调度运行多为 `load_count=0`。
 2. **SSD 三级链路未打通**：`demote_count=0`, `promote_count=0`。CPU 池压力未达 SSD 降级阈值。
 3. **GPU 显存采样失效**：所有运行 `gpu_mem_delta_mb=2.0`（已知问题 A15），GPU/显存开销不可测量。
 4. **exact_match 条件性失败**：gpu_util=0.40 时 exact_match=true，gpu_util=0.65 时 exact_match=false。失败原因未定位。
 5. **单次运行**：除 SAVER-first smoke 外均为单次运行，未采集 3 次重复的方差。
 6. **ctx=4096 缺失**：SAVER-v2 超时未完成，apc/native 未运行。
-7. **硬件限制**：RTX 5090 32GB 对 Qwen3-4B 而言显存过于充足，无法制造足够的驱逐压力触发外部恢复。
+7. **压力生成无效**：旧 workload 使用估算容量和固定 filler 上限，不能证明硬件本身无法制造驱逐压力。
 8. **FlashInfer 不兼容**：Blackwell 架构（sm_120）需 `VLLM_USE_FLASHINFER_SAMPLER=0`，可能影响采样性能和基准可比性。
 
 ## 8. 声明
@@ -369,9 +373,9 @@ SAVER-v2 在 ctx=4096 处服务器启动成功但 workload 执行超时（>10 �
 - ✅ 单元测试 165 passed
 - ✅ SAVER 外部恢复功能路径在 gpu_util=0.65 下触发（load_count=7, external_hit_tokens=112）但 exact_match=false
 - ✅ Ghost+FTRL 在线学习活跃（ghost_hits 141-3237）
-- ✅ Admission 门控正常（accept/reject 分布合理）
-- ✅ MLT 对冷 TTFT 有 5 倍改善
-- ✅ gpu_util=0.40 下所有模式 exact_match=true
+- ⚠️ Admission 接受/拒绝计数非零，但尚未证明 block 级语义和收益正确
+- ⚠️ 单次 MLT/no-MLT 保存侧诊断存在显著差异，不能形成收益结论
+- ⚠️ gpu_util=0.40 下已完成运行 exact_match=true，但这些运行没有外部恢复
 
 ## 9. P0/P1/P2 问题清单
 
@@ -380,7 +384,7 @@ SAVER-v2 在 ctx=4096 处服务器启动成功但 workload 执行超时（>10 �
 | # | 问题 | 状态 |
 |---|------|------|
 | P0-1 | exact_match=false at gpu_util=0.65（两次复现一致） | OPEN |
-| P0-2 | load_count=0 on RTX 5090 — SAVER 外部恢复无法验证 | OPEN（硬件限制） |
+| P0-2 | SAVER-first 外部恢复产生错误正命中 | OPEN（数据正确性） |
 | P0-3 | demote_count=0 — SSD 三级链路未打通 | OPEN |
 | P0-4 | GPU 显存采样失效（gpu_mem_delta_mb=2.0） | OPEN（已知 A15） |
 
@@ -392,14 +396,14 @@ SAVER-v2 在 ctx=4096 处服务器启动成功但 workload 执行超时（>10 �
 | P1-2 | 单次运行无重复（除 smoke 外） | OPEN |
 | P1-3 | ctx=4096 未完成 | OPEN |
 | P1-4 | expansion-sweep 挂起 | OPEN |
-| P1-5 | 策略/压缩消融未执行 | OPEN（load_count=0 条件下无意义） |
+| P1-5 | 策略/压缩消融未执行 | DEFERRED（系统稳定后执行） |
 
 ### P2（文档/工程）
 
 | # | 问题 | 状态 |
 |---|------|------|
 | P2-1 | SAVER-v2 cold TTFT 显著高于 lmcache-cpu（6-11×） | OPEN |
-| P2-2 | 4B 模型 + 32GB GPU 组合无法体现 SAVER 设计收益 | OPEN（需更大模型或更小 GPU） |
+| P2-2 | 旧 workload 未按实际 KV 容量制造有效三级压力 | OPEN（需修复容量探测和 filler） |
 
 ## 10. 精确复现命令
 
@@ -471,9 +475,8 @@ done
 
 ## 12. 下一步建议
 
-1. **使用更小 GPU 或更大模型**复现外部恢复路径（如 24GB GPU + 8B 模型，或降低 gpu_util 至 0.25）
-2. **修复 exact_match=false at gpu_util=0.65**：对比 gpu_util=0.40 和 0.65 的 KV block 回填完整性
-3. **更新 FlashInfer**：等待支持 Blackwell (sm_120) 的新版本
-4. **修复 GPU 显存采样**：使用 NVML per-process 或 CUDA API 替代 nvidia-smi process tree
-5. **降低 CPU 池至 32MB** 并确认 SSD 降级触发阈值
-6. **在可触发外部恢复的环境下**重新运行策略消融、压缩矩阵和 expansion sweep
+1. 用 SAVER-first 默认/no-MLT 各三次正确性对照，定位错误正命中属于 MLT 还是公共 mapping/metadata 路径。
+2. 修复单一 CPU payload owner、demote-before-drop、SSD checksum 和 fail-closed copy。
+3. 从 server 实际 `num_gpu_blocks` 和 KV geometry 生成三级压力，不再使用固定 filler 上限。
+4. 修复 native/APC 基线语义、有效资源采集、完整 server log、GPU采样和 SHA256 manifest。
+5. 正确性和三级闭环稳定后再运行性能、策略、压缩与 expansion sweep。

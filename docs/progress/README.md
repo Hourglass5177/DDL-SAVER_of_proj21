@@ -17,6 +17,7 @@
 | `009-saver-on-lmcache.md` | SAVER-on-LMCache | 收敛为LMCache数据面思想+SAVER控制面的主线架构 |
 | `010-repository-governance-and-final-prep.md` | 决赛准备 | 整理协作规范、证据边界和决赛优先级 |
 | `011-system-audit-remediation.md` | 系统审计整改 | 修复事务/完整性/SSD/metrics并通过WSL真实回填门禁 |
+| `012-data-first-three-tier.md` | 数据优先三级链路 | 收敛CPU所有权、demote-before-drop、SSD完整性和可信runner |
 
 ## 使用约定
 

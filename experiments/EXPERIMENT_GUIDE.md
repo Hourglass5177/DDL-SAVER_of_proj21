@@ -309,8 +309,9 @@ python src/runtime/saver_bench.py ... --wsl
 
 ```bash
 # AutoDL原生Linux下不需要--wsl
-# 原生Linux可启用MLT；正常和no_mlt消融都应保留输出以比较路径。
-python src/runtime/saver_bench.py ...         # 不加--wsl
+# 原生Linux默认也走安全fallback；通过正确性门禁后才显式启用MLT。
+python src/runtime/saver_bench.py ...              # 安全默认，不加--wsl
+python src/runtime/saver_bench.py ... --enable-mlt # MLT H2D+D2H显式门禁
 # 只让runner按登记信息清理；共享实例禁止全局pkill/fuser
 ```
 

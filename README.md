@@ -5,7 +5,7 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-当前代码能力、已关闭问题和 AutoDL 留项以[2026-07-13 系统审计与整改报告](docs/analysis/2026-07-13-system-audit.md)为准。2026-07-13 的 WSL 功能门禁使用 Qwen3-1.7B，结果为 18/18 请求成功、`exact_match=true`、7 个完整 CPU block/112 tokens 真实回填；该结果只证明功能，不代表任何正式云环境的性能。
+当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)和[2026-07-13 系统审计与整改报告](docs/analysis/2026-07-13-system-audit.md)为准。修复后的 WSL 开发门禁由服务日志确认实际加载 Qwen3-1.7B：CPU smoke 为 4/4，三级压力连续三轮均为 39/39、`exact_match=true`，并观测到 8 次 demote、8 次 promote、112 个 external hit tokens 和双向 SSD I/O。该结果来自 dirty working tree，只证明修复方向和功能门禁，不代表正式云环境性能或最终提交证据。
 
 **队伍名：** MustSaveDDL，华中科技大学
 
@@ -176,7 +176,8 @@ python -m pytest tests/test_saver -q
 
 ```bash
 # WSL2开发环境
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --wsl \
+  --model Qwen/Qwen3-1.7B
 
 # 原生Linux
 export HF_ENDPOINT=https://hf-mirror.com
@@ -200,7 +201,7 @@ python src/runtime/saver_bench.py --final-matrix
 
 历史矩阵在全部完成配置中保持`exact_match=true`，记录到SAVER相对LMCache-cpu的冷TTFT平均降低14.6%、吞吐平均提升7.2%，以及经同长度冷热TTFT推算的98%/99% estimated reuse。后者不是物理回填计数，也不再作为正式 cache hit rate。
 
-**证据边界（2026-07-13）**：`final_analysis.json`中该轮SAVER的`save_count`、`load_count`和`promote_count`均为0，原因是APC-first调度未触发SAVER外部load路径。因此历史性能数据只能表述为该端到端配置下的观测值，不能单独证明CPU/SSD回填、MLT H2D或SSD提升收益。当前 WSL 已验证 CPU 外部回填，但正式引用性能、SSD、MLT 或扩展指标前仍必须在原生 Linux 重跑 SAVER-first 功能门禁和 APC-first 正常矩阵。
+**证据边界（2026-07-13）**：`final_analysis.json`中该轮SAVER的`save_count`、`load_count`和`promote_count`均为0，原因是APC-first调度未触发SAVER外部load路径。因此历史性能数据只能表述为该端到端配置下的观测值，不能单独证明CPU/SSD回填、MLT H2D或SSD提升收益。当前 WSL 已验证 CPU 外部回填和同步 CPU→SSD→CPU→GPU 闭环，但正式引用性能、SSD、MLT 或扩展指标前仍必须在原生 Linux 对最终提交重跑功能门禁和正常矩阵。
 
 | 指标 | DDL-SAVER | LMCache-cpu | nativevLLM | 结论 |
 |------|-----------|-------------|------------|------|
@@ -435,12 +436,12 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 
 ### 当前不足
 
-1. **SSD验证不充分**：最近功能smoke没有观测到demote/promote，仍需在持续压力、故障和恢复场景验证SSD路径。
+1. **SSD正式验证不充分**：WSL 开发门禁已连续三轮观测到 demote/promote 和双向 I/O，但仍缺最终提交上的原生 Linux/NVMe 长压、重启及故障注入证据。
 2. **进程拓扑受限**：V2 CPU payload store是进程内实现；当前runner强制vLLM单进程，尚不是可跨进程或重启恢复的数据面。
 3. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。
 4. **多模型和硬件覆盖有限**：当前功能证据集中在Qwen与NVIDIA环境，未能证明通用平台支持。
 5. **策略消融未完成**：Ghost/FTRL、准入和强制驱逐已有开关，但缺少同条件原生Linux矩阵来量化组件贡献。
-6. **MLT环境差异**：WSL2关闭H2D MLT；原生Linux的MLT与fallback都需要独立记录，不能把一个环境的结果外推到另一个环境。
+6. **MLT环境差异**：MLT 当前在所有平台默认关闭；原生 Linux 只能用 `--enable-mlt` 显式开启并与安全 fallback 独立验证，不能把一个环境的结果外推到另一个环境。
 
 ### 可改进方向
 

@@ -1,5 +1,7 @@
 # 2026-07-12 Repository and Validation Handoff
 
+> **后续证据更正**：本条WSL运行的逻辑标签与EngineCore实际模型未绑定，不得继续作为Qwen 1.7B模型级证据；当前更正和实际1.7B结果见`2026-07-13-data-first-remediation.md`。
+
 ## Scope and Decisions
 
 - The repository now tracks collaboration policy and frequent handoff material. Long-lived policy belongs in `AGENTS.md` and `CLAUDE.md`; durable reports belong in `docs/`; active operational context belongs in `handoff/gzy/`.

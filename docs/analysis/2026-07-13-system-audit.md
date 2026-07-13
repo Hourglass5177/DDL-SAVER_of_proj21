@@ -6,7 +6,7 @@
 
 审计范围：源代码、测试、README、设计/复现文档、实验指南、历史结果与本地赛题要求
 
-报告状态：第二版；首版审计已由提交 `a35b55e` 推送，本地源码整改提交为`fc982d6`，当前版已记录WSL复核和AutoDL留项
+报告状态：第三版；首版审计已由提交 `a35b55e` 推送，第二版源码整改提交为`fc982d6`，当前版已记录数据优先三级链路整改和证据更正
 
 ## 1. 报告目的
 
@@ -52,7 +52,7 @@
 
 - benchmark 强制 `VLLM_ENABLE_V1_MULTIPROCESSING=0`；V2 payload 不是跨进程共享后端。
 - `SharedPayloadManifest` 只共享 ready 标记和 token IDs，不共享 tensor payload。
-- 2026-07-13 最终 WSL 功能 smoke 证明 7 个完整 CPU block、112 tokens 真实回填且输出 exact match；该次运行触发了 eviction/Ghost/FTRL，但没有触发 SSD 或 admission reject。
+- 旧WSL工件报告为Qwen3-1.7B但EngineCore实际加载默认Qwen3-0.6B，其模型标签已作废。修复runner后，服务日志确认实际Qwen3-1.7B：CPU smoke证明7个完整block/112 tokens回填，三级压力连续三轮出现demote/promote和双向SSD I/O且输出exact match。
 - 历史 APC-first 矩阵中 SAVER 外部 load 为 0，不能证明 CPU/SSD/MLT 回填收益。
 
 ## 4. 执行摘要
@@ -452,10 +452,10 @@
 |---|---|---|
 | 状态机与完整性 | queue reject/expiry 回滚；stale generation 物理回滚；V2 all-layer 二次校验；明确 load reject 不走 fallback；packed capacity/version 事务 | GPU copy adapter 在底层不可恢复硬件错误下仍只能 fail-closed 计 miss，原生 CUDA 故障注入留 AutoDL |
 | 淘汰与在线学习 | 候选选择不再写 Ghost；只在真实 demote/evict 后提交；访问频率/最近访问更新；新增反馈按位置组消费一次；算法表述明确为负熵正则 FTRL 的乘法权重闭式更新 | shared/ref/dependency/finished 信号尚未全部接入；策略收益和消融留 AutoDL |
-| SSD | index v2 保存 block ID；恢复 allocation counter/ledger；原子 index；live rewrite compaction；I/O fail-closed | catalog 跨进程持久化、checksum 和真实 NVMe 长压尚未完成 |
+| SSD | index v3保存complete/checksum；恢复allocation counter/ledger；原子index；live compaction；损坏/未完成读取fail-closed；demote-before-drop | catalog跨进程持久化、双文件崩溃事务和真实NVMe长压尚未完成 |
 | Metrics | run ID/独立路径/原子文件；usage completion tokens；取消 TTFT 假命中；单配 context extension 为 N/A；进程树周期采样；逻辑 SSD 字节 | WSL 的 NVIDIA 进程级显存记账不可用，正式 GPU peak、设备 I/O 和时间序列工件留 AutoDL |
 | 工程安全与合规 | connector 多进程 fail-fast；manifest 不冒充 payload；unknown model fail-fast；GPU cleanup 只处理登记进程组；第三方清单与 Apache-2.0 副本 | PPT/视频/最终设计的 AI 与第三方口径需团队最终复核 |
-| 测试 | 全量本地单测扩展到 165 项；新增关键事务、SSD、metrics、key 和逻辑位置测试；WSL 最终烟测通过 | 原生 Linux MLT、SSD 压力、正式矩阵与重复实验未执行 |
+| 测试 | 全量本地单测扩展到175项；实际1.7B CPU smoke通过；WSL三级压力连续三轮39/39、exact match、demote/promote各8 | 原生Linux MLT、干净提交NVMe压力、正式矩阵未执行 |
 
 ## 6. 整改路线与依赖
 
@@ -497,7 +497,7 @@ AutoDL 依赖：LRU、Ghost-only、learner-off、admission-off、full policy 的
 
 - 完整 `tests/test_saver`。
 - WSL `SAVER_LOAD_VERIFY=1` 功能 smoke。
-- WSL 默认 no-MLT fallback smoke（Qwen3-1.7B：18/18、exact match、112 external hit tokens）。
+- WSL 默认no-MLT fallback：实际Qwen3-1.7B CPU smoke 4/4；三级压力连续三轮39/39、exact match、112 external hit tokens并有双向SSD I/O。
 - 本地 SSD 小容量压力、故障注入和 restart 测试。
 
 WSL 结果只证明功能和回归，不进入最终性能表。
@@ -550,6 +550,6 @@ WSL 结果只证明功能和回归，不进入最终性能表。
 
 ## 10. 第二版结论
 
-当前最可靠的项目陈述是：DDL-SAVER 在受支持的 vLLM 单进程拓扑下实现了完整 CPU KV payload 保存与外部恢复，控制面事务和物理 payload 命中已经过单元故障测试；WSL 的 Qwen3-1.7B 功能 smoke 为 `18/18` 成功、`exact_match=true`、7 个完整块/112 tokens 外部回填。SSD allocator/ledger 重启恢复、compaction 和 fail-closed 已有本地字节级测试，但原生 NVMe 长压、MLT、完整自适应策略收益和五维正式性能数据仍待 AutoDL。
+当前最可靠的项目陈述是：DDL-SAVER在受支持的vLLM单进程拓扑下实现了完整CPU KV payload保存、SSD降级和外部恢复，控制面事务及物理payload命中经过单元故障测试；WSL服务日志确认实际Qwen3-1.7B，CPU smoke为4/4，三级压力连续三轮39/39、`exact_match=true`、demote/promote各8、112 tokens外部回填和双向SSD I/O。工件运行时工作树为dirty，因此原生NVMe长压、干净提交复验、MLT、完整自适应策略收益和五维正式性能数据仍待AutoDL。
 
 在 AutoDL R5 完成以前，仍不应宣称“生产级三级存储完成”“FTRL 已证明优于 LRU”“外部命中率 98%”或“上下文扩展倍数已提升”。历史 TTFT 推算图只能标为历史 estimated reuse，不是物理 cache hit。

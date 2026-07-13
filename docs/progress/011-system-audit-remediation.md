@@ -18,6 +18,8 @@
 
 ## 验证结论
 
+后续更正：本阶段旧WSL工件的`Qwen3-1.7B`只是报告标签，EngineCore实际加载默认Qwen3-0.6B；下述18/18只能保留为历史路径诊断。runner修复后的实际1.7B与三级链路门禁见`012-data-first-three-tier.md`。
+
 - 本地全量单元测试165项通过，源码静态编译通过。
 - WSL2 Qwen3-1.7B SAVER-first功能烟测：18/18 success、0 errors、exact match、7个完整CPU block/112tokens外部回填、无`.pt`文件增量。
 - WSL不提供可靠的NVIDIA按进程显存数据，因此GPU peak仍是AutoDL留项；本阶段不产生性能收益结论。

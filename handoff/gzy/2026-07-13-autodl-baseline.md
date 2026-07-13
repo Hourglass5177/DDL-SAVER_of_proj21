@@ -1,5 +1,7 @@
 # 2026-07-13 AutoDL 正式基线测试交接
 
+> **2026-07-13 更正**：本条目的原始摘要与工件矛盾，不得按“正式基线”引用。SAVER-first 两次运行实际均有 `load_count=7`、`external_hit_tokens=112` 且 `exact_match=false`；四基线中的 `native` 与 `apc` 当时语义相同；MLT/no-MLT 只有单次保存侧诊断，不能得出5倍恢复收益。权威更正见 `docs/analysis/2026-07-13-autodl-baseline.md`，本文件保留原文用于追踪误判来源。
+
 ## 范围与决定
 
 - 在 AutoDL RTX 5090 32GB + Qwen3-4B 上完成正式基线测试

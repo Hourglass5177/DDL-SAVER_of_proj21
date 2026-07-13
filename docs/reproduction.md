@@ -47,7 +47,9 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2 --model Qwen
 
 `SAVER_LOAD_VERIFY=1`会在有外部payload时让调度器先走SAVER恢复路径，用于验证CPU到GPU真实回填和外部遥测。它不是正常性能配置；正式性能矩阵应单独执行并明确APC、SAVER外部命中和基线的关系。
 
-2026-07-13 WSL 功能门禁结果：18/18 请求成功、`exact_match=true`、`load_count=7`、`load_hit_count=7`、`external_hit_tokens=112`、`num_errors=0`、`.pt` 增量为 0；cache hit来源为`saver_external_hit_tokens`，completion token均来自API usage。工件位于本地忽略目录 `tmp/saver_bench/audit-remediation-wsl-verified/`；该结果不进入正式性能表。
+2026-07-13 证据更正：旧 `audit-remediation-wsl-verified` 工件虽然报告 `--model Qwen/Qwen3-1.7B`，但 WSL wrapper 当时没有收到显式 `--model` 参数，EngineCore 实际加载默认 Qwen3-0.6B。其“1.7B、18/18”标签失效，不得继续作为模型级证据引用。
+
+修复 runner 后，`server.log`确认实际加载 Qwen3-1.7B。CPU smoke 位于`tmp/saver_bench/data-first-wsl-smoke-model-fix/`，结果4/4、`exact_match=true`、7次load hit/112 external tokens。三级压力位于`data-first-wsl-tier-model-fix/`、`data-first-wsl-tier-repeat2/`和`data-first-wsl-tier-repeat3/`，连续三轮均为39/39、`exact_match=true`、`demote_count=8`、`promote_count=8`、SSD读写各14,725,456 bytes、external hit 112 tokens。上述工件记录的运行时HEAD为`e524dae`且`git_dirty=true`，因此只作为开发门禁；正式结果必须对干净最终提交在原生Linux重跑。
 
 ## 真实vLLM测试
 
@@ -114,7 +116,7 @@ model: Qwen/Qwen3-4B
 | workload | 说明 |
 |----------|------|
 | prefix_reuse | 基础正确性（warmup→fill→recovery） |
-| tier_stress | 三级全链路（GPU→CPU→SSD, 20 filler） |
+| tier_stress | 三级全链路；filler按服务日志中的实际GPU KV block数动态计算 |
 | multi_round | 5轮多轮学习（Ghost+FTRL累积反馈） |
 | prefix_fork | 分叉模式（保护共享前缀） |
 | recency_trap | LRU陷阱（Ghost+FTRL碾压LRU） |
@@ -130,7 +132,7 @@ model: Qwen/Qwen3-4B
 - **run隔离**：每次服务使用独立runtime目录、metrics路径和`run_id`；metrics以临时文件+`os.replace`发布，benchmark拒绝读取其他run的数据。
 - **LMCache 验证**：LMCache 0.4.7 在 CUDA 13.0 + driver 580 上 **完全正常**。`lmcache-cpu` smoke (22/22) + multi_round (106/106) 均通过。
 - **packed payload**：SAVERConnectorV2默认启用，save端直接写`KV_2LTD` contiguous buffer；`enable_packed_payload=false`仅用于回归/消融。
-- **MLT策略**：原生Linux的V2路径可启用MLT H2D，benchmark runner可启用MLT D2H bulk save；WSL2默认关闭H2D。两端都有packed-unpack/copy fallback。`--ablation no_mlt`必须同时关闭H2D和D2H，`async_multi_layer_transfer=true`只用于性能消融，不能作为correctness baseline。
+- **MLT策略**：V2在所有平台默认关闭MLT，先使用已有正确性证据的packed-unpack/copy fallback。只有原生Linux通过正确性门禁后才用`--enable-mlt`同时显式开启H2D和D2H；`--ablation no_mlt`必须同时关闭二者，`async_multi_layer_transfer=true`只用于性能消融，不能作为correctness baseline。
 
 ## v2已知限制
 

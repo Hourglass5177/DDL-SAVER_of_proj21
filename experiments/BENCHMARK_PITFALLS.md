@@ -115,7 +115,7 @@
 
 **根因**: SAVER 自己 fork 的 `lmcache_derived/gpu_connector.py` 中使用的 `multi_layer_kv_transfer` CUDA kernel 在 CUDA 13.0 + driver 580.82.07 组合下挂死。**这是 SAVER 内部代码路径的问题，不是 LMCache 的问题。** LMCache 0.4.7 自身在 CUDA 13.0 + driver 580 上完全正常（已验证：lmcache-cpu smoke 22/22 success，multi_round 106/106 success）。
 
-**当时修复**: WSL路径改用`_load_packed_blocks_unpack` + `BatchedCppCopyAdapter`。后续原生Linux已恢复“同步MLT优先、失败后unpack/copy fallback”；WSL仍默认关闭MLT，异步零同步只允许作为消融，不能把本条历史结论理解为当前所有平台都禁用MLT。
+**当时修复**: WSL路径改用`_load_packed_blocks_unpack` + `BatchedCppCopyAdapter`。2026-07-13后MLT已改为所有平台默认关闭，只有原生Linux通过正确性门禁后才用`--enable-mlt`显式开启；本条历史行为不得作为当前默认配置。
 
 **教训**: 
 - CUDA kernel 兼容性测试必须在目标驱动/CUDA版本上进行
@@ -431,6 +431,34 @@ LMCache 避免了根因 A：使用 ``multi_layer_kv_transfer`` 在专用流上�
 
 ---
 
+## BUG 22: 模型标签与实际EngineCore模型不一致、SSD正命中发布过早（2026-07-13）
+
+### 症状
+
+- WSL结果报告`model=Qwen/Qwen3-1.7B`，但server命令没有显式`--model`，EngineCore实际加载wrapper默认Qwen3-0.6B。
+- 三级压力中catalog和SSD均显示ready，scheduler返回正命中，但worker只读CPU tensor store；结果`external_lookup_positive_count=1`而`load_hit_count=0`，恢复输出错误。
+
+### 根因
+
+1. WSL wrapper的第一个位置参数只是历史`model_tag`，runner把模型写入报告却没有传给服务端参数解析器。
+2. V2在CPU容量驱逐时先drop再尝试demote，且每层又镜像到独立serialized CPU tier，造成容量与所有权分裂。
+3. Scheduler把SSD可读元数据当作可加载payload，但SSD→CPU提升发生在worker路径之后；正命中一旦发布就没有安全重算机会。
+
+### 修复和门禁
+
+- WSL命令显式传`--model <model_path>`，并从完整`server.log`读取实际模型和`num_gpu_blocks`。
+- V2只保留一个CPU tensor owner；容量不足先完整写SSD并发布checksum，再drop CPU。失败则保留旧payload并拒绝新admission。
+- SSD命中在scheduler阶段全层读取、校验和预提升到CPU；任一层读取、反序列化、容量或copy失败均返回miss。
+- 修复后实际Qwen3-1.7B的`tier_stress`连续三轮均39/39、exact match、demote=8、promote=8、SSD双向I/O非零、external hit=112 tokens。工件为dirty working tree，只是开发门禁。
+
+### 教训
+
+- 逻辑模型ID、加载路径、served name和EngineCore日志必须四者一致，不能只相信结果JSON标签。
+- catalog/ledger存在不是正命中；必须证明当前worker能够完整恢复并在失败时回退重算。
+- 压力数量必须依据服务启动后的真实KV block数，不能依赖固定filler上限。
+
+---
+
 ## 总结：跑 benchmark 前检查清单
 
 1. `nvidia-smi | grep MiB` — 确认 GPU 0MiB 占用（无僵尸进程）
@@ -444,3 +472,4 @@ LMCache 避免了根因 A：使用 ``multi_layer_kv_transfer`` 在专用流上�
 9. 启动 benchmark 后，**不要再手动 kill 任何进程**
 10. 如遇所有模式都 hang：先用 `--connector-mode native` 隔离问题范围
 11. 为新矩阵使用新的`--output-dir`，或先审阅已有结果是否应继续resume；不要静默覆盖旧证据
+12. 检查`server.log`中的实际模型和`runtime_capability.json.num_gpu_blocks`，不得只看结果标签

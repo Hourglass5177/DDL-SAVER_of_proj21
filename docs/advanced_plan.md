@@ -4,34 +4,39 @@
 >
 > 审计基线：`gzy` 分支，commit `911e146`
 >
-> 审计方式：源代码静态审计、历史工件交叉检查、WSL 单元与聚焦诊断；本轮未修改源代码
+> 审计方式：源代码静态审计、历史工件交叉检查、WSL 单元与聚焦诊断；随后按本计划实施首轮数据链路整改
 >
 > 适用阶段：2026 年 7 月中旬至 8 月中旬决赛
 >
 > 维护责任：架构、验收口径或优先级变化时更新本文件；临时执行记录写入 `handoff/gzy/`
+
+> 2026-07-13 优先级更正：AutoDL SAVER-first 已实际触发外部恢复但输出错误，且当时真实 SSD 闭环未出现。数据正确性和三级链路因此先于策略、压缩、性能与消融。
+>
+> 2026-07-13 实施状态：首轮数据修复已完成，WSL dirty working tree 上实际 Qwen3-1.7B 三级链路连续三轮通过；原生 Linux、干净提交、性能和故障长压仍未验收。
 
 ## 1. 执行摘要
 
 DDL-SAVER 当前已经具备以下可信能力：
 
 1. 通过 vLLM V1 KV Connector 在不修改 vLLM 源代码的前提下保存和恢复完整 KV block。
-2. WSL 上已有 Qwen3-1.7B、18/18 请求成功、输出 exact match、7 个完整 CPU block / 112 个 external hit tokens 的功能证据。
+2. WSL 上已有服务日志确认的 Qwen3-1.7B CPU smoke 和三级压力开发门禁；三级压力连续三轮39/39、输出 exact match，并有8次demote、8次promote、112个external hit tokens和双向SSD I/O。
 3. CPU/SSD 字节迁移、SSD allocator、重启 ledger、compaction 和部分失败回滚具备单元测试覆盖。
 4. 具备内容寻址 BlockKey、catalog、movement、admission、Ghost/FTRL、packed payload、GPU copy fallback、压缩和 benchmark 骨架。
 
 但是，当前项目还不能对外宣称已经完成“生产级 GPU-CPU-SSD 三级 KV 存储系统”。最重要的事实边界如下：
 
 - SAVER 当前保存的是 vLLM 已生成 KV 的外部副本，并不拥有活跃 GPU KV block 的分配和逐出。
-- CPU→SSD→CPU→GPU 的函数级路径存在，但最新真实烟测没有 SSD demote/promote，尚无完整端到端证据。
+- CPU→SSD→CPU→GPU 已在 WSL 开发工作树连续三轮跑通，但尚无干净最终提交上的原生 Linux/NVMe 证据。
 - vLLM 启动时要求 GPU KV pool 至少容纳一个 `max_model_len` 请求；Connector 无法在该检查前把活跃 KV 迁移到 CPU/SSD。
-- 当前 CPU 容量淘汰可能先于 SSD demotion，导致压力被内部 LRU 吸收，三级链路难以自然触发。
+- 首轮修复已把 CPU 容量淘汰改为 demote-before-drop；SSD 写入失败时保留旧 CPU payload 并拒绝新 admission。
+- AutoDL 两次 SAVER-first 均出现 `load_count=7`、`external_hit_tokens=112` 且 `exact_match=false`；当前首要风险是错误 KV 被当作正命中，而不是外部恢复没有发生。
 - 八维策略只有少数特征接入了真实动态信号；历史结果中的两个 0 是 Ghost 归因计数，不是权重。
 - KIVI 压缩配置当前会异常并静默回退为不压缩；MLT packed 与 SSD 镜像也没有形成端到端压缩链。
 - 当前高性能路径、单进程共享状态和 scheduler monkey patch 限制了多进程、AMD/XPU 和多模型通用性。
 
 决赛主线应遵循以下优先级：
 
-1. 首先统一数据所有权、block 级 admission、CPU/SSD 压力与状态机，获得真实三级闭环证据。
+1. 首先定位并消除错误正命中，统一数据所有权、block 级 admission、CPU/SSD 压力与状态机，获得真实三级闭环证据。
 2. 然后让策略输入真实、可观测、可消融，不为“八维”保留无信息量特征。
 3. 再完成 SSD 冷层在线压缩、多模型能力探测、异步 I/O 和正式 benchmark。
 4. 最后统一 README、设计、复现、PPT、视频和 AI/第三方披露，不使用过期工件支撑最终结论。
@@ -221,10 +226,10 @@ vLLM 0.23 在创建 KV cache 时会先检查可用内存是否足以服务至少
 | 链路 | 代码状态 | 当前证据 | 结论 |
 |---|---|---|---|
 | GPU→CPU | Connector 保存完整 sealed block | WSL 真实恢复 E1 | 已打通外部副本保存，不等于 vLLM 活跃逐出 |
-| CPU payload→SSD | 具备同步 callback 和 movement queue | 单元 E2 | 函数可用，真实压力触发未证实 |
-| SSD→CPU | 逐层读取、反序列化、重建 payload | 单元 E2 | 局部可用，缺真实 NVMe/模型恢复证据 |
+| CPU payload→SSD | demote-before-drop同步事务 | WSL dirty-tree E1 + 单元 E2 | 开发门禁已触发；留原生Linux复验 |
+| SSD→CPU | checksum校验、全层读取、预提升 | WSL dirty-tree E1 + 单元 E2 | 开发门禁已恢复；留原生NVMe复验 |
 | CPU→GPU | batched copy/packed/MLT fallback | WSL no-MLT E1 | fallback 已证实；原生 MLT 留 AutoDL |
-| SSD→CPU→GPU | 组合路径存在 | 无当前 E1 | 决赛 P0 门禁 |
+| SSD→CPU→GPU | scheduler预提升后worker回填 | WSL连续三轮dirty-tree E1 | 功能方向已证实，仍是正式环境P0门禁 |
 | 活跃 KV preemption/offload | 当前 Connector 不拥有 | 静态 E3 | 未打通 |
 | 单请求超 GPU KV 容量 | vLLM 启动/调度约束 | 静态 E3 | 当前架构不支持 |
 
@@ -482,56 +487,68 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 
 ## 15. 分阶段实施计划
 
-### 阶段 A：架构决策和可观测性（7 月 13 日至 17 日）
+### 15.0 当前实施状态（2026-07-13）
+
+| 阶段 | 状态 | 已完成 | 仍需完成 |
+|---|---|---|---|
+| A 数据正确性 | 部分完成 | CPU owner收敛、MLT默认关闭、copy fail-closed、checksum | 原生Linux MLT二分、OffloadingSpec go/no-go、block级sticky admission审计 |
+| B 三级闭环 | WSL开发门禁通过 | demote-before-drop、SSD预提升、连续三轮exact recovery | 干净提交原生NVMe、restart/ENOSPC/cancel长压、异步I/O |
+| C 基线与证据 | 部分完成 | native/APC分离、实际GPU blocks、动态压力、环境/log/manifest | 原生进程GPU峰值、设备I/O、矩阵级manifest和异常分类 |
+| D 策略/压缩/多模型 | 未开始正式收益工作 | 责任和接口边界已确定 | ljx策略、sql压缩、多模型和MLT能力矩阵 |
+| E 正式实验 | 暂缓 | 无 | 系统稳定后再做重复矩阵和消融 |
+| F 交付 | 未开始冻结 | 文档证据边界已更新 | 三人共同复核最终材料 |
+
+### 阶段 A：数据正确性和实现路径收敛（立即执行）
 
 交付：
 
-- vLLM native OffloadingSpec 三天原型及 go/no-go 记录。
-- BlockSignals、tier ownership 和状态转换设计。
-- 八维原始值、贡献值、权重和 decision reason 遥测方案。
-- 精确 KV bytes/block、模型启动下限和压力配置探测。
-- 历史结果 evidence status 清单。
+- MLT/fallback 正确性二分和错误正命中根因记录。
+- 唯一 CPU payload owner、logical `BlockRecord` 和状态转换设计。
+- block 级 sticky admission、demote-before-drop 和 fail-closed load。
+- SSD checksum、generation、partial-write/restart/corruption 门禁。
+- vLLM native OffloadingSpec 限时原型；只按既定退出标准决定主路径，不并行维护两套实现。
 
-退出标准：团队明确只维护一条决赛主实现路径，另一条作为基线/回退，不并行扩散两套控制面。
+退出标准：CPU 外部恢复在默认和安全 fallback 下均无错误正命中；团队明确只维护一条决赛主实现路径。
 
-### 阶段 B：三级正确性（7 月 18 日至 25 日）
+### 阶段 B：三级闭环和故障门禁
 
 交付：
 
 - logical block 级 sticky admission。
 - 单一 CPU 容量所有者和 byte watermarks。
 - demote-before-drop、SSD index-only lookup、单次读取和 checksum。
-- 异步 movement/backpressure。
+- 先完成同步迁移事务，再实现有界异步 movement、读优先和 backpressure。
 - WSL/AutoDL CPU→SSD→CPU→GPU exact recovery。
 - restart、ENOSPC、partial write、corruption、cancel 故障门禁。
 
 退出标准：真实模型恢复发生 `demote_count>0`、`promote_count>0`、SSD physical bytes>0、external SSD hit tokens>0、输出正确，且 catalog/payload/ledger 一致。
 
-### 阶段 C：策略与在线压缩（7 月 26 日至 31 日）
+### 阶段 C：基线语义和可观测性
 
 交付：
 
-- 有真实来源的策略特征；删除/替换死维度。
-- LRU、ARC、GDSF 和 SAVER 固定种子消融。
-- SSD cold-tier INT8 在线压缩。
-- KIVI 修复后独立质量和速度门禁。
-- 策略与 codec 的成本反馈。
+- 独立的 native-no-cache、APC、LMCache 和 SAVER 模式。
+- 实际 `num_gpu_blocks`、maximum concurrency、KV geometry 和动态 filler 计算。
+- cgroup 有效资源、server log、run-scoped metrics、GPU/SSD 物理采样和 SHA256 manifest。
+- 历史结果 evidence status 和不可信性能结论隔离。
 
-退出标准：至少一个目标 workload 上，SAVER 相对强基线有重复可见收益；压缩工件能证明 effective codec 和真实 SSD bytes 减少。
+退出标准：每次运行可追溯到 commit、环境、命令、完整日志和原始工件，且四种模式语义不重叠。
 
-### 阶段 D：多模型、可移植性与性能（8 月 1 日至 5 日）
+### 阶段 D：策略、压缩与多模型（数据门禁通过后）
 
 交付：
 
-- Qwen3-1.7B、Qwen3-4B 和另一 GQA 模型矩阵。
+- 由 ljx 完成真实 `BlockSignals`、LRU/ARC/GDSF 和在线策略；删除或替换死维度。
+- 由 sql 完成 SSD cold-tier INT8/KIVI、effective codec 和物理压缩比门禁。
+- Qwen3-1.7B、Qwen3-4B 和另一 GQA 模型能力矩阵。
 - 非标准 layout capability detection/fail-fast。
-- NVIDIA native MLT 与 fallback A/B。
+- NVIDIA native MLT 与 fallback 正确性和性能对照。
 - AMD/XPU 能力矩阵和可运行条件说明。
 - CPU RSS、GPU peak、SSD I/O 和队列时间序列。
 
 退出标准：不能支持的模型/平台明确拒绝；支持路径不依赖 Qwen 硬编码或 `unknown` compatibility key。
 
-### 阶段 E：正式实验（8 月 6 日至 10 日）
+### 阶段 E：正式实验和消融（系统稳定后）
 
 交付：
 
@@ -542,6 +559,8 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 - 对异常、失败、跳过和不可用指标的完整记录。
 
 退出标准：所有最终图表可以追溯到 commit、命令和原始 JSON；结论没有使用 TTFT 反推命中率。
+
+在阶段 A 至 D 的正确性、三级链路和证据门禁全部通过前，不运行也不解释正式策略、压缩或 MLT 性能消融。
 
 ### 阶段 F：提交和答辩（8 月 11 日至决赛）
 
@@ -563,27 +582,26 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 ### 16.1 gzy：架构和最终技术责任
 
 - vLLM OffloadingSpec go/no-go。
-- 数据所有权、状态机、block contract、跨进程和持久性设计。
-- 八维/FTRL目标函数、统一策略信号和消融口径。
+- 主责数据侧：数据所有权、状态机、block contract、CPU/SSD payload、迁移事务、checksum、H2D/D2H、MLT/fallback、多模型布局、跨进程和持久性。
+- 审核策略目标函数、统一信号和消融口径，但不承担策略侧日常实现。
 - 关键 PR/commit 审核和主分支集成。
 - 最终性能结论、限制、设计文档和答辩技术口径。
 - 负责阶段 A、阶段 B 的退出门禁。
 
-### 16.2 ljx：数据面和兼容性
+### 16.2 ljx：驱逐、加载和在线策略
 
-- CPU/SSD payload format、checksum、异步 I/O、compaction 和故障恢复。
-- H2D/D2H、packed、MLT、batch copy 与 fallback。
-- 多模型 KV layout、dtype、block geometry 和 capability detection。
-- 针对数据面和故障路径补充单元/集成测试。
-- 为压缩路径提供稳定的异步存储、payload format 和错误处理接口，与 sql 联调，但不承担压缩算法和压缩实验主责。
-- 所有数据面性能优化由 gzy 审核正确性，由 sql 独立 A/B。
+- 驱逐、加载选择、admission、prefetch 和 tier placement 策略。
+- Ghost/FTRL 或其替代在线学习算法、真实特征来源、反馈目标和策略遥测。
+- LRU、ARC、GDSF 等确定性强基线和固定种子策略回归。
+- 策略只能通过 gzy 定义的数据层接口请求 admit/load/demote/drop，不直接修改 payload、ledger 或 catalog 状态。
+- 数据门禁通过前只做接口设计和纯策略单元测试，不进行收益消融或更改受保护数据边界。
 
 ### 16.3 sql：压缩、实验和指标
 
 - SSD cold-tier 在线压缩的设计与实现，修复 KIVI 静默失效，并完成 INT8/KIVI/INT4 的质量、速度和物理压缩比验证。
 - 压缩 requested/effective codec、编解码耗时、fallback reason、SSD bytes 和质量指标的遥测与分析。
 - benchmark runner、workload、process sampler、run manifest 和分析脚本。
-- native/APC、vLLM offloading、LMCache、LRU/ARC/SAVER baseline 矩阵。
+- native/APC、vLLM offloading、LMCache 和 SAVER 的 runner、环境采集与正式矩阵；LRU/ARC/SAVER 策略实现由 ljx 负责。
 - RAG、多轮、多租户、tier stress 和 context sweep 数据。
 - 实验图表、结果表和历史工件 evidence status，为三人共同制作最终材料提供可追溯数据。
 - 不独立解释异常性能数字；最终结论由 gzy 对照原始工件复核。
@@ -595,20 +613,18 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 - 每天把短期执行状态写入 `handoff/gzy/`，每个稳定阶段更新 `docs/progress/`。
 - 架构/状态/指标变更小提交；代码和对应测试同 commit 或紧邻 commit。
 - 每两天集成一次，避免三条长期分叉的大分支。
-- sql 尽早提供最小 runner 和压缩有效性门禁；ljx 尽早提供可接入压缩的稳定存储接口；gzy 不在实验完成前写收益结论。
+- sql 先提供可信 runner 和工件门禁；gzy 先稳定数据接口；ljx 在该接口上开发策略。三人都不得在正确性和正式重复实验完成前写收益结论。
 
 ## 17. 优先级总表
 
 ### P0：决赛必须完成
 
-1. native OffloadingSpec 架构决策。
-2. block 级 admission 和单一容量所有权。
-3. 真实 SSD 全链路 exact recovery。
-4. 八维真实信号、权重可观测或删减维度。
-5. KIVI 静默失效修复与 effective codec 指标。
-6. 模型/layout compatibility key 完整化。
-7. 原生 Linux 正式功能矩阵和可靠物理指标。
-8. 历史不可信结果隔离，最终材料证据统一。
+1. 消除外部恢复错误正命中，任何 copy/layout/generation 失败均 fail closed。
+2. block 级 admission、单一容量所有权和 demote-before-drop。
+3. 真实 CPU→SSD→CPU→GPU exact recovery 与故障门禁。
+4. native OffloadingSpec 主路径 go/no-go 和模型/layout compatibility key。
+5. 原生 Linux 正式功能矩阵、可靠物理指标和历史证据隔离。
+6. 数据稳定后再完成真实策略信号、KIVI/effective codec 和最终收益验证。
 
 ### P1：高价值改进
 

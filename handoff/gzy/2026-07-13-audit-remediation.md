@@ -1,5 +1,7 @@
 # 2026-07-13 系统审计与本地整改交接
 
+> **后续证据更正**：本条WSL命令当时没有把`--model`传入WSL服务wrapper，EngineCore实际加载默认Qwen3-0.6B，因此下文“Qwen3-1.7B 18/18”模型标签失效。该运行仍可作为旧代码路径诊断，当前实际1.7B和三级链路证据见`2026-07-13-data-first-remediation.md`。
+
 ## 范围与提交
 
 - 首版完整审计已单独提交并推送：`a35b55e docs: add system audit and remediation plan`。

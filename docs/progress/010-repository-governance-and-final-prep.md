@@ -18,6 +18,8 @@ After passing the preliminary stage, prepare the repository for iterative final-
 
 ## Evidence Boundary
 
+后续更正：本阶段WSL工件的逻辑模型标签没有传入EngineCore，不得作为Qwen3-1.7B模型级证据；它只保留为历史路径诊断。实际模型绑定修复和新门禁见`012-data-first-three-tier.md`。
+
 The same revision passed `python -m pytest tests/test_saver -q` with 141 tests. A WSL `SAVER_LOAD_VERIFY=1` smoke completed 18/18 requests with exact output recovery and observed external loads; its ignored local artifact is indexed by the current `gzy` handoff. This is functional evidence only: it does not prove native-Linux final performance, SSD tier movement, general multiprocess durability, or adaptive-policy gain. Historic APC-first benchmark results remain contextual and must not be reused as external-recovery evidence without matching telemetry.
 
 ## Outcome

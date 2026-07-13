@@ -97,6 +97,8 @@ Only terminate benchmark process groups whose PID, creation time, and repository
 ## 8. Git and Safety
 
 - Preserve user and teammate changes. Never reset, force-push, or delete artifacts unless the task explicitly requires it and the scope is understood.
+- Do not create a local or remote branch unless the task explicitly requires one. Use a detached clean worktree for isolated validation; publish requested reports only to the named target branch with a normal fast-forward push.
+- Do not silently replace, skip, or narrow an assigned verification gate. If a gate is infeasible or its premise is wrong, preserve the evidence, stop that gate, and report the conflict for review.
 - Keep commits small, reviewable, and truthful. Use conventional prefixes such as `feat:`, `fix:`, `test:`, `docs:`, `refactor:`, or `chore:`. Do not place secrets or credentials in commits, handoffs, source, or command history.
 - Do not claim a benchmark was run or a defect was fixed without the command/output evidence. Mark assumptions and unverified follow-ups plainly.
 - Keep `AGENTS.md` and `CLAUDE.md` synchronized in the same commit.

@@ -66,7 +66,7 @@ AI辅助将大量阶段性记录压缩成当前README、`docs/progress/README.md
 
 团队成员要求Codex类高可信代码工具先生成完整审计报告并独立提交，再按报告自动修复本地可完成项，跳过必须在AutoDL验证的性能工作。AI完成源码、测试、实验指南和比赛口径审计，首版报告见`docs/analysis/2026-07-13-system-audit.md`和提交`a35b55e`。
 
-整改阶段由AI生成并审查补丁、补充故障测试、运行WSL Qwen3-1.7B烟测。首次烟测虽然18/18请求成功，但`exact_match=false`；AI没有采信表面成功，而是继续追踪到跨请求last-token fallback误加载KV。第二轮修复恢复exact match但没有真实外部load，随后继续定位scheduler/worker key规范不一致和物理block ID冒充逻辑token位置。最终烟测达到18/18、`exact_match=true`、7个完整block/112tokens物理回填。交接摘要、命令、证据边界和AutoDL留项见`handoff/gzy/2026-07-13-audit-remediation.md`。
+整改阶段由AI生成并审查补丁、补充故障测试并运行WSL烟测。首次运行虽然18/18请求成功但`exact_match=false`；AI没有采信表面成功，而是继续追踪到跨请求last-token fallback误加载KV，随后修复scheduler/worker key和逻辑位置问题。后续审计又发现这些旧WSL工件只在报告层标记Qwen3-1.7B，EngineCore实际加载默认Qwen3-0.6B，因此主动撤销模型级结论。修复runner和三级链路后，服务日志确认实际Qwen3-1.7B：CPU smoke 4/4，三级压力连续三轮39/39、exact match、demote/promote各8和112 tokens物理回填。当前交接见`handoff/gzy/2026-07-13-data-first-remediation.md`。
 
 该摘要不包含凭据、原始私密对话或模型内部推理。团队仍需在最终设计文档和答辩PPT中按比赛格式列出AI工具/模型名称、使用场景、代表性成果、人工复核方式和对应提交。
 
