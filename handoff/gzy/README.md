@@ -4,6 +4,7 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-13-autodl-baseline.md](2026-07-13-autodl-baseline.md) | AutoDL RTX5090 32GB 正式基线测试：SAVER-first、三级链路、MLT A/B、四基线矩阵 |
 | [2026-07-13-dynamic-test-environment.md](2026-07-13-dynamic-test-environment.md) | 正式云环境能力下限、逐run环境采集和压力矩阵校准规范 |
 | [2026-07-13-audit-remediation.md](2026-07-13-audit-remediation.md) | 系统审计、本地整改、WSL功能门禁和AutoDL留项 |
 | [2026-07-12-repository-and-validation.md](2026-07-12-repository-and-validation.md) | 仓库治理、此前WSL证据和决赛准备风险 |
