@@ -543,6 +543,8 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 
 ### 阶段 F：提交和答辩（8 月 11 日至决赛）
 
+责任：gzy、ljx、sql 三人共同完成并共同复核，不由任何一人单独承担最终交付。
+
 交付：
 
 - README、design、reproduction、progress、PPT、视频脚本统一。
@@ -565,31 +567,33 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 - 最终性能结论、限制、设计文档和答辩技术口径。
 - 负责阶段 A、阶段 B 的退出门禁。
 
-### 16.2 ljx：数据面、压缩和兼容性
+### 16.2 ljx：数据面和兼容性
 
 - CPU/SSD payload format、checksum、异步 I/O、compaction 和故障恢复。
 - H2D/D2H、packed、MLT、batch copy 与 fallback。
-- SSD cold-tier 在线压缩、KIVI/INT8/INT4 质量和速度验证。
 - 多模型 KV layout、dtype、block geometry 和 capability detection。
 - 针对数据面和故障路径补充单元/集成测试。
-- 所有性能优化由 gzy 审核正确性，由 sql 独立 A/B。
+- 为压缩路径提供稳定的异步存储、payload format 和错误处理接口，与 sql 联调，但不承担压缩算法和压缩实验主责。
+- 所有数据面性能优化由 gzy 审核正确性，由 sql 独立 A/B。
 
-### 16.3 sql：实验、指标和交付材料
+### 16.3 sql：压缩、实验和指标
 
+- SSD cold-tier 在线压缩的设计与实现，修复 KIVI 静默失效，并完成 INT8/KIVI/INT4 的质量、速度和物理压缩比验证。
+- 压缩 requested/effective codec、编解码耗时、fallback reason、SSD bytes 和质量指标的遥测与分析。
 - benchmark runner、workload、process sampler、run manifest 和分析脚本。
 - native/APC、vLLM offloading、LMCache、LRU/ARC/SAVER baseline 矩阵。
 - RAG、多轮、多租户、tier stress 和 context sweep 数据。
-- 图表、结果表、README/PPT/视频脚本和复现材料。
-- AI/第三方披露和历史工件 evidence status。
+- 实验图表、结果表和历史工件 evidence status，为三人共同制作最终材料提供可追溯数据。
 - 不独立解释异常性能数字；最终结论由 gzy 对照原始工件复核。
 
 ### 16.4 协作节奏
 
+- README、设计、复现、PPT、视频脚本、AI/第三方披露和最终提交由 gzy、ljx、sql 三人共同制作、交叉复核并共同确认，不指定单一负责人包办交付材料。
 - 每个任务先写 invariant、输入输出、失败行为和验收命令。
 - 每天把短期执行状态写入 `handoff/gzy/`，每个稳定阶段更新 `docs/progress/`。
 - 架构/状态/指标变更小提交；代码和对应测试同 commit 或紧邻 commit。
 - 每两天集成一次，避免三条长期分叉的大分支。
-- sql 尽早提供最小 runner；ljx 不等待最终 benchmark 才测性能；gzy 不在实验完成前写收益结论。
+- sql 尽早提供最小 runner 和压缩有效性门禁；ljx 尽早提供可接入压缩的稳定存储接口；gzy 不在实验完成前写收益结论。
 
 ## 17. 优先级总表
 
