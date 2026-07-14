@@ -14,8 +14,10 @@ run-scoped 指标新增策略 decision/reason/backing、feedback、weight update
 
 提交前本地运行 `python -m pytest tests/test_saver -q`，结果为 232 项通过。新增契约测试覆盖真实位置/共享/完成/ref信号、scheduler recency时钟、未知成本、miss不训练、Ghost权重更新、异常决策fallback、SSD backing跳过和load拒绝，以及发布后故障reconcile和load取消不部分写入。
 
-clean提交`847745d`在WSL、Qwen3-1.7B、prefix_reuse smoke下完成4/4 exact、109个GPU→CPU完整块和54个SSD物理发布，策略无fallback；`is_complete`和`recency_steps`分别有117/226和120/226次非零采样。该workload没有external recovery，reuse/shared/ghost也未覆盖，只证明真实服务初始化、store/backing动作和特征发布。
+clean提交`847745d`的WSL smoke完成4/4 exact、109个GPU->CPU完整块和54个SSD物理发布。随后clean原生提交`60426bc`完成`auto` MLT strict三级闭环：17/17 exact、202个GPU->CPU、8个CPU->GPU、202/8个SSD demote/promote、128 external tokens，双向effective engine均为MLT。
 
-这证明接口和局部动作合同，不证明原生服务回归或策略性能收益。下一门禁是在clean原生Linux上运行 off/auto 三级 strict gate 和 `multi_round` 策略功能工件，确认 exact、物理链路、特征非零、decision/feedback/weight事件同时成立。正式 LRU/ARC/策略收益消融仍在系统稳定和成本信号校准之后执行。
+同提交的`multi_round`完成84/84 exact、2132次物理驱逐、712次Ghost命中和712次FTRL更新；access/reuse/complete/recency/dependency/tier信号均有非零原生样本，策略fallback为0。shared仍因顺序workload为0，ref为0是合法驱逐候选前置条件，APC/recompute保持unavailable。三种SSD故障hook也在原生服务中完成定点验证，详见`docs/analysis/2026-07-14-native-policy-and-fault-gates.md`。
+
+这证明单卡Qwen3-4B/BF16下的接口、物理动作和在线反馈合同，不证明策略或MLT性能收益。正式LRU/ARC/GDSF/策略收益消融仍需先补并发共享与成本信号，再在关闭功能验证配置后执行重复矩阵。
 
 完整接口见 `docs/policy-contract.md`。

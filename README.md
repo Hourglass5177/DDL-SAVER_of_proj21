@@ -5,7 +5,7 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)、[系统审计](docs/analysis/2026-07-13-system-audit.md)、[clean P0 原生复验](docs/analysis/2026-07-14-native-p0-clean-rerun.md)和[MLT auto双向硬门禁](docs/analysis/2026-07-14-native-auto-strict-gate.md)为准。commit `22cd883` 的clean工件确认了off模式GPU→CPU→SSD→CPU→GPU闭环、跨服务复用、定点corruption fail-closed和`mlt-mode=on`双向MLT；事件复核更正了旧`auto`单向误报及复用时序数量。修复后的commit `c4316ec`使用机器硬门禁重新确认`auto`的MLT D2H/H2D、128 external tokens和exact recovery，仍不构成性能收益或多拓扑证据。
+当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)、[系统审计](docs/analysis/2026-07-13-system-audit.md)、[clean P0 原生复验](docs/analysis/2026-07-14-native-p0-clean-rerun.md)、[MLT auto双向硬门禁](docs/analysis/2026-07-14-native-auto-strict-gate.md)和[原生策略/故障门禁](docs/analysis/2026-07-14-native-policy-and-fault-gates.md)为准。commit `60426bc` 的clean原生工件确认了`auto`双向MLT三级闭环、`multi_round` Ghost/FTRL真实反馈，以及ENOSPC、发布窗口错误和load取消的定点故障语义；这些仍不构成性能收益、多模型或多拓扑证据。
 
 **队伍名：** MustSaveDDL，华中科技大学
 
@@ -260,9 +260,11 @@ python src/runtime/saver_bench.py --final-matrix
 
 | 成员 | 主要职责 |
 |------|----------|
-| 高致远 | 三级存储系统、vLLM集成、SAVER策略引擎、benchmark框架和主线调试 |
-| 李金轩 | 加载策略、预取策略、跨策略协调、GPU传输路径和系统开销分析 |
-| 沈茜琳 | KVCache压缩/稀疏化、工作负载设计、实验图表和结果分析 |
+| 高致远 | 三级数据面、vLLM集成、稳定策略合同、架构决策、主线审计和最终claim审核 |
+| 李金轩 | 准入、驱逐、加载、预取、tier placement、Ghost/FTRL及确定性策略基线 |
+| 沈茜琳 | 冷层KVCache在线压缩/稀疏化、压缩runner、工作负载与实验分析 |
+
+比赛设计、演示、视频、AI披露、第三方归因和最终交付材料由三人共同完成，不由单一成员独自承担。
 
 协作原则：
 
@@ -432,7 +434,7 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 
 ### 当前不足
 
-1. **SSD故障覆盖仍不完整**：clean原生Linux已通过跨服务复用与定点checksum corruption门禁，但仍缺ENOSPC、short-write、cancel、crash、queue saturation和NVMe长压证据。
+1. **SSD故障覆盖仍不完整**：clean原生Linux已通过跨服务复用、定点checksum corruption、ENOSPC、publish窗口错误和load取消门禁，但仍缺真实short-write、进程crash、queue saturation和NVMe长压证据。
 2. **进程拓扑待验收**：新主路径使用vLLM shared offload region，不再依赖legacy tensor单例；多进程、多GPU、TP/PP和多KV group仍缺正式矩阵。
 3. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。
 4. **多模型和硬件覆盖有限**：当前功能证据集中在Qwen与NVIDIA环境，未能证明通用平台支持。

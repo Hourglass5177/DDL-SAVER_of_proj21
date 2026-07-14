@@ -34,8 +34,19 @@ SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
 
 clean提交`847745d`：4/4 exact；GPU→CPU 109 blocks；SSD store 54 blocks；`policy_decisions.store.accepted=109`、SSD backing 109、fallback 0。feature summary中`is_complete`117/226、`recency_steps`120/226、dependency/position/CPU/SSD pressure均非零。`mlt_effective=wsl-safe-copy`，没有CPU→GPU/SSD→CPU恢复；reuse/shared/ghost为0是本workload未覆盖，不是策略收益结论。工件位于上述ignored本地目录并含manifest。
 
+## 原生验收
+
+clean提交`60426bc`在本次原生Linux实例完成：
+
+- 单元测试`232 passed`。
+- `auto` strict：17/17 exact，双向MLT 202/8 blocks，SSD demote/promote 202/8，128 external tokens，门禁全通过。
+- `multi_round`：84/84 exact，2132 evictions、712 Ghost hits、712 FTRL updates，核心访问/复用/完整性/时序/tier信号非零，fallback 0。
+- 三个定点SSD故障：ENOSPC失败块未计完成；publish后index前错误由后续重试对账；load commit前取消为0块完成并在后续重试恢复。三次最终均exact。
+
+完整命令、实际环境、指标、工件路径和限制见`docs/analysis/2026-07-14-native-policy-and-fault-gates.md`。
+
 ## 证据边界与下一步
 
-- 当前是WSL/CPU侧单元和合同证据，不是原生vLLM服务证据，也不是策略收益证据。
-- 下一步在clean原生Linux上先重跑off/auto strict三级回归，再运行`multi_round`功能工件；必须同时报告exact、demote/promote/external tokens、策略decision/feedback/feature/weight/fallback和原始工件。
-- 正式LRU/ARC/策略消融仍暂缓；先确认新协调器没有破坏已通过的数据面和MLT。
+- 当前证明单卡Qwen3-4B/BF16主路径、策略闭环和三种定点故障语义，不是策略或MLT性能收益证据。
+- shared特征仍需并发共享workload；APC/recompute成本仍无可信来源；多模型、多group、多GPU/TP/PP和真实crash/short-write/长压未覆盖。
+- 数据/策略合同可供ljx开始策略实现，但不得直接修改payload、索引、ref count或vLLM生命周期。正式消融在上述信号和系统矩阵补齐后再做。

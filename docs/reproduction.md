@@ -164,7 +164,7 @@ python experiments/run_persistence_gate.py \
 - 新主路径不再依赖legacy connector的进程内tensor payload单例，但MLT当前只验收到`world_size=1`；多GPU/TP/PP会回退native handler，尚未做正式功能矩阵。
 - clean原生Linux单卡、单KV group、BF16逻辑布局中，`on`已观察到双向MLT和exact external recovery；旧`auto`只有MLT D2H而无CPU→GPU完成事件，不能列为通过。commit `c4316ec`随后使用`--require-mlt-roundtrip`重新确认`auto`双向MLT、128 external tokens和exact recovery；这些仍是单次功能证据，不是性能收益证据。
 - 外部offload不能绕过vLLM启动时至少容纳一个`max_model_len`请求的GPU KV容量检查，也不等于活跃请求attention级分页。
-- SSD文件和索引支持进程重启重建；提交`0abac5b`已提供稳定key和自动门禁，但跨服务真实模型命中、模型权重变更隔离及原生NVMe长压仍待原生Linux验证。
+- SSD文件和索引支持进程重启重建；clean原生三运行门禁已验证跨服务真实模型复用与定点corruption。提交`60426bc`又验证了ENOSPC、publish后index前错误和load commit前取消的单次故障语义。模型权重变更隔离、真实进程crash/short-write/queue saturation及原生NVMe长压仍待验证。
 - **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。
 - **结果口径**：最终性能和上下文扩展数据必须有当前commit、环境、命令和原始输出目录。APC-first历史矩阵不能单独证明SAVER外部回填；当前风险和验证顺序见`docs/analysis/finals-readiness.md`。
 - **指标口径**：cache hit只取API/connector的物理token计数；没有物理计数时报0或N/A，不再用TTFT反推。单配置`context_extension_factor`为N/A，只由成功+exact-match门禁的expansion sweep计算SAVER/native最大上下文比。WSL无法提供NVIDIA按进程显存时明确标为unavailable，不把0MB解释为真实峰值。

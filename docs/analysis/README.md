@@ -7,6 +7,7 @@
 | `2026-07-13-system-audit.md` | 当前完整系统审计、问题编号、整改方案和验收矩阵 | 主审计报告 |
 | `2026-07-14-native-p0-clean-rerun.md` | clean原生Linux三级链路、持久化/corruption与MLT事件复核 | 历史run及Codex纠偏 |
 | `2026-07-14-native-auto-strict-gate.md` | 修复后`auto` MLT双向物理硬门禁 | 当前单卡BF16功能证据 |
+| `2026-07-14-native-policy-and-fault-gates.md` | 原生策略反馈闭环、特征可用性和三种SSD定点故障 | 当前策略/故障功能证据 |
 | `finals-readiness.md` | 决赛准备的高层优先级摘要 | 背景摘要，以主审计报告为准 |
 
 审计项只有在代码、测试和要求的运行环境证据均满足后才能标记为完成。需要 AutoDL 的任务不得以 WSL 结果关闭。

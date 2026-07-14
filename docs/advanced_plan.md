@@ -18,6 +18,8 @@
 
 > 2026-07-14 clean原生复验更新：单卡BF16的`mlt-mode=on`通过CUDA guard、双向MLT事件和exact external recovery；旧`auto`只有MLT D2H而没有H2D完成事件，已按失败更正。三运行持久化/corruption门禁已通过；run2总复用112个run1 key，其中94个在本轮首次新物理store前完成。commit `c4316ec`新增物理硬门禁后重新确认`auto`双向MLT、128 external tokens和exact recovery；仍不进入策略、压缩或正式性能消融。
 
+> 2026-07-14 策略合同更新：提交`60426bc`已把PolicyCoordinator接入primary/SSD/MLT生命周期，并在clean原生Linux完成`auto` strict三级闭环、84请求`multi_round`、712次Ghost/FTRL更新及ENOSPC/publish-window/cancel三种故障工件。数据合同已开放给ljx进行策略实现；shared并发工件、APC/recompute成本、多模型/拓扑、压缩和正式收益矩阵仍未完成。完整证据见`docs/analysis/2026-07-14-native-policy-and-fault-gates.md`。
+
 ## 1. 执行摘要
 
 DDL-SAVER 当前已经具备以下可信能力：
@@ -494,9 +496,9 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 | 阶段 | 状态 | 已完成 | 仍需完成 |
 |---|---|---|---|
 | A 数据正确性 | 单卡主路径完成，扩展矩阵待验 | OffloadingSpec go、canonical CPU owner、stable hash identity、MLT canonical ABI、clean原生单卡BF16 auto/on MLT、copy fail-closed、checksum | 多拓扑/模型复验 |
-| B 三级闭环 | clean单卡原生与WSL通过 | 原子完整块SSD、三运行跨服务复用/定点corruption、自愈对账、40/40 exact recovery、单次ENOSPC/publish-window/cancel故障hook | 故障hook原生工件和长压 |
+| B 三级闭环 | clean单卡原生与WSL通过 | 原子完整块SSD、三运行跨服务复用/定点corruption、自愈对账、40/40 exact recovery、原生ENOSPC/publish-window/cancel定点故障工件 | 真实short-write/crash/queue saturation和长压 |
 | C 基线与证据 | 部分完成 | native/APC分离、动态压力、run-scoped JSONL、失败工件、真实completed bytes、commit/dirty/log/manifest | 原生进程GPU峰值、设备I/O、矩阵级manifest和异常分类 |
-| D 策略/压缩/多模型 | 策略接口完成，收益工作未开始 | 统一PolicyCoordinator、真实position/access/shared/dependency/complete/ref和tier信号、store/load/backing真实动作、Ghost反馈与权重遥测 | 原生multi_round功能门禁、APC/recompute成本、ljx策略优化、sql压缩、多模型和MLT能力矩阵 |
+| D 策略/压缩/多模型 | 策略接口与原生反馈闭环完成，收益工作未开始 | 统一PolicyCoordinator、真实position/access/dependency/complete/ref和tier信号、store/load/backing真实动作；原生multi_round完成712次Ghost/FTRL更新 | 并发shared工件、APC/recompute成本、ljx策略优化、sql压缩、多模型和MLT能力矩阵 |
 | E 正式实验 | 暂缓 | 无 | 系统稳定后再做重复矩阵和消融 |
 | F 交付 | 未开始冻结 | 文档证据边界已更新 | 三人共同复核最终材料 |
 
