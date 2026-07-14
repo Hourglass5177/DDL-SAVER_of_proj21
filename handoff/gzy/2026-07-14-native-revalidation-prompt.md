@@ -19,6 +19,8 @@
 
 仓库固定为`/root/proj21`，目标分支固定为`gzy`。禁止创建、重命名或推送任何新分支，禁止合并`develop/main`，禁止reset/clean/stash/force-push，禁止删除或覆盖未知文件，禁止全局`pkill -f vllm`、`killall`、`fuser -k /dev/nvidia*`。
 
+云端当前允许保留两个已知的未跟踪历史备份目录：`docs/analysis_old/`和`handoff_old/`。它们不是本轮dirty blocker，但必须保持只读，不得删除、移动、修改或提交。除这两个明确例外外，出现任何其他未知修改或未跟踪文件都要停止并汇报。
+
 开始先执行并把输出保存到本次总工件目录：
 
 ```bash
