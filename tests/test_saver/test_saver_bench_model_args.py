@@ -5,6 +5,7 @@ import pytest
 
 from src.runtime.saver_bench import (
     _build_server_cmd,
+    _finalize_run_artifacts,
     _load_config,
     _model_params,
     _resolve_model_path,
@@ -181,7 +182,29 @@ def test_offload_mode_uses_out_of_tree_spec_and_auto_mlt(tmp_path):
     assert extra["ssd_bytes_to_use"] == 512 * 1024 * 1024
     assert extra["policy_mode"] == "saver"
     assert extra["ssd_root"] == str(tmp_path / "persistent-ssd")
+    assert extra["ssd_persistence_mode"] == "restart"
     assert extra["model_fingerprint"] == "weights-v1"
+
+
+def test_offload_run_scoped_ssd_and_kv_dtype_forwarding(tmp_path):
+    cmd = _build_server_cmd(
+        model="Qwen/Qwen3-1.7B",
+        model_path=None,
+        served_model_name="qwen3-1.7b",
+        port=18910,
+        max_model_len=1536,
+        gpu_util=0.65,
+        max_num_seqs=4,
+        connector_mode="saver-offload",
+        lmcache_cpu_gb=0.25,
+        wsl=False,
+        runtime_root=str(tmp_path),
+        kv_cache_dtype="bfloat16",
+    )
+
+    config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
+    assert config["kv_connector_extra_config"]["ssd_persistence_mode"] == "run"
+    assert cmd[cmd.index("--kv-cache-dtype") + 1] == "bfloat16"
 
 
 def test_offload_mlt_alias_forces_on_and_ablation_forces_off(tmp_path):
@@ -238,6 +261,34 @@ def test_single_result_uses_explicit_output_dir_and_writes_json(tmp_path):
 
     assert result_path == tmp_path / "smoke-artifacts" / "single_result.json"
     assert json.loads(result_path.read_text(encoding="utf-8")) == result
+
+
+def test_failed_run_artifact_includes_raw_metrics_and_portable_manifest(tmp_path):
+    runtime = tmp_path / "runtime"
+    metrics = runtime / "metrics"
+    metrics.mkdir(parents=True)
+    (runtime / "server.log").write_text("failed\n", encoding="utf-8")
+    (runtime / "command.json").write_text("{}\n", encoding="utf-8")
+    (metrics / "run.scheduler.p1.jsonl").write_text("{}\n", encoding="utf-8")
+    args = SimpleNamespace(
+        output_dir=str(tmp_path / "artifacts"),
+        model="Qwen/Qwen3-1.7B",
+        context_len=1024,
+        gpu_memory_utilization=0.65,
+        _runtime_root=str(runtime),
+    )
+
+    manifest = _finalize_run_artifacts(
+        args, status="failed", error=RuntimeError("qualification failed")
+    )
+
+    status = json.loads((manifest.parent / "run_status.json").read_text())
+    assert status["status"] == "failed"
+    assert status["error_type"] == "RuntimeError"
+    assert (manifest.parent / "raw_metrics" / "run.scheduler.p1.jsonl").is_file()
+    entries = manifest.read_text(encoding="utf-8")
+    assert "server.log" in entries
+    assert "raw_metrics/run.scheduler.p1.jsonl" in entries
 
 
 def test_single_result_default_path_is_model_and_config_specific():

@@ -28,7 +28,7 @@ class OffloadMetrics:
 
     def record(self, event: str, **fields: Any) -> None:
         payload = {
-            "schema_version": 1,
+            "schema_version": 2,
             "run_id": self.run_id,
             "role": self.role,
             "pid": os.getpid(),
@@ -53,6 +53,8 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     success_counts: dict[str, int] = {}
     success_block_counts: dict[str, int] = {}
     success_token_counts: dict[str, int] = {}
+    completed_block_counts: dict[str, int] = {}
+    completed_byte_counts: dict[str, int] = {}
     failures: dict[str, int] = {}
     processes: set[tuple[str, int]] = set()
     mlt_requested = ""
@@ -81,6 +83,23 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             byte_counts[name] = byte_counts.get(name, 0) + size
             token_counts[name] = token_counts.get(name, 0) + int(event.get("tokens", 0) or 0)
             block_counts[name] = block_counts.get(name, 0) + int(event.get("blocks", 0) or 0)
+            completed_block_counts[name] = completed_block_counts.get(name, 0) + int(
+                event.get(
+                    "completed_blocks",
+                    event.get("blocks", 0) if event.get("success") is True else 0,
+                )
+                or 0
+            )
+            schema_version = int(event.get("schema_version", 1) or 1)
+            completed_byte_counts[name] = completed_byte_counts.get(name, 0) + int(
+                event.get(
+                    "completed_bytes",
+                    event.get("bytes", 0)
+                    if schema_version >= 2 or event.get("success") is True
+                    else 0,
+                )
+                or 0
+            )
             if event.get("success") is False:
                 failures[name] = failures.get(name, 0) + 1
             elif event.get("success") is True:
@@ -109,7 +128,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 elif event.get("accepted") is False:
                     admission_rejects += 1
     return {
-        "metrics_schema_version": 1,
+        "metrics_schema_version": 2,
         "metrics_run_id": expected_run_id,
         "metrics_git_commit": git_commit,
         "metrics_git_dirty": git_dirty,
@@ -136,10 +155,10 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "external_ready_tokens": token_counts.get("external_lookup", 0),
         "external_lookup_count": counts.get("external_lookup", 0),
         "external_lookup_positive_count": block_counts.get("external_lookup", 0),
-        "demote_count": success_block_counts.get("ssd_store_complete", 0),
-        "demote_bytes": byte_counts.get("ssd_store_complete", 0),
-        "promote_count": success_block_counts.get("ssd_load_complete", 0),
-        "promote_bytes": byte_counts.get("ssd_load_complete", 0),
+        "demote_count": completed_block_counts.get("ssd_store_complete", 0),
+        "demote_bytes": completed_byte_counts.get("ssd_store_complete", 0),
+        "promote_count": completed_block_counts.get("ssd_load_complete", 0),
+        "promote_bytes": completed_byte_counts.get("ssd_load_complete", 0),
         "admission_accepts": admission_accepts,
         "admission_rejects": admission_rejects,
     }

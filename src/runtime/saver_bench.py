@@ -395,7 +395,9 @@ def _extract_num_gpu_blocks(lines: list[str]) -> int | None:
     return None
 
 
-def _capture_environment(root: Path, *, run_id: str, model: str) -> Path:
+def _capture_environment(
+    root: Path, *, run_id: str, model: str, server_python_hash_seed: str
+) -> Path:
     """Capture host-visible and effective container resources separately."""
     import importlib.metadata
     import platform
@@ -423,6 +425,31 @@ def _capture_environment(root: Path, *, run_id: str, model: str) -> Path:
         gpu_query = query.stdout.strip() or query.stderr.strip()
     except OSError:
         pass
+    cgroup_v2_cpu_max = read_optional("/sys/fs/cgroup/cpu.max")
+    affinity_count = (
+        len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+    )
+    cpu_quota_count: float | None = None
+    if cgroup_v2_cpu_max:
+        parts = cgroup_v2_cpu_max.split()
+        if len(parts) == 2 and parts[0] != "max":
+            try:
+                cpu_quota_count = int(parts[0]) / int(parts[1])
+            except (ValueError, ZeroDivisionError):
+                pass
+    effective_candidates = [value for value in (os.cpu_count(), affinity_count) if value]
+    if cpu_quota_count is not None:
+        effective_candidates.append(cpu_quota_count)
+    effective_cpu_count = min(effective_candidates) if effective_candidates else None
+    torch_cuda_runtime = None
+    torch_cuda_available = None
+    try:
+        import torch
+
+        torch_cuda_runtime = torch.version.cuda
+        torch_cuda_available = torch.cuda.is_available()
+    except Exception:
+        pass
     disk = shutil.disk_usage(root)
     payload = {
         "run_id": run_id,
@@ -430,9 +457,12 @@ def _capture_environment(root: Path, *, run_id: str, model: str) -> Path:
         "platform": platform.platform(),
         "kernel": platform.release(),
         "host_visible_cpu_count": os.cpu_count(),
-        "effective_cpu_count": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None,
+        "cpu_affinity_count": affinity_count,
+        "cpu_quota_count": cpu_quota_count,
+        "effective_cpu_count": effective_cpu_count,
+        "cpuset_cpus_effective": read_optional("/sys/fs/cgroup/cpuset.cpus.effective"),
         "meminfo": read_optional("/proc/meminfo"),
-        "cgroup_v2_cpu_max": read_optional("/sys/fs/cgroup/cpu.max"),
+        "cgroup_v2_cpu_max": cgroup_v2_cpu_max,
         "cgroup_v2_memory_max": read_optional("/sys/fs/cgroup/memory.max"),
         "cgroup_v1_cpu_quota": read_optional("/sys/fs/cgroup/cpu/cpu.cfs_quota_us"),
         "cgroup_v1_cpu_period": read_optional("/sys/fs/cgroup/cpu/cpu.cfs_period_us"),
@@ -441,8 +471,11 @@ def _capture_environment(root: Path, *, run_id: str, model: str) -> Path:
         "gpu_query": gpu_query,
         "python": platform.python_version(),
         "torch": version("torch"),
+        "torch_cuda_runtime": torch_cuda_runtime,
+        "torch_cuda_available": torch_cuda_available,
         "vllm": version("vllm"),
         "lmcache": version("lmcache"),
+        "server_python_hash_seed": server_python_hash_seed,
     }
     path = root / "environment.json"
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -574,6 +607,7 @@ def _build_server_cmd(
                     else cpu_bytes * 2
                 ),
                 "ssd_root": str(Path(saver_ssd_root) if saver_ssd_root else root / "ssd"),
+                "ssd_persistence_mode": "restart" if saver_ssd_root else "run",
                 "mlt_mode": effective_mlt_mode,
                 "eviction_policy": "lru",
                 "policy_mode": "lru" if ablation == "no_ghost_ftrl" else "saver",
@@ -675,7 +709,14 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     run_id = f"{time.time_ns()}-p{os.getpid()}-port{args.port}"
     runtime_root = _REPO_ROOT / "tmp" / "saver_runtime" / run_id
     runtime_root.mkdir(parents=True, exist_ok=True)
-    _capture_environment(runtime_root, run_id=run_id, model=str(args.model))
+    args._runtime_root = str(runtime_root)
+    server_python_hash_seed = os.environ.get("PYTHONHASHSEED") or "0"
+    _capture_environment(
+        runtime_root,
+        run_id=run_id,
+        model=str(args.model),
+        server_python_hash_seed=server_python_hash_seed,
+    )
     cmd = _build_server_cmd(
         model=args.model,
         model_path=model_path,
@@ -703,6 +744,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     )
     print(f"[bench] Model: id={args.model} load={model_path} served={served_model_name}", flush=True)
     env = os.environ.copy()
+    env["PYTHONHASHSEED"] = server_python_hash_seed
     env["PYTHONPATH"] = str(_REPO_ROOT)
     # AutoDL is in China — huggingface.co blocked by GFW, use domestic mirror.
     # Server subprocess inherits its own env; must set explicitly.
@@ -751,7 +793,16 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         shutil.rmtree(manifest_root, ignore_errors=True)
         env["SAVER_V2_MANIFEST_ROOT"] = str(manifest_root)
     (runtime_root / "command.json").write_text(json.dumps({
+        "schema_version": 2,
+        "runner_argv": sys.argv,
+        "server_argv": cmd,
         "argv": cmd,
+        "server_environment": {
+            "PYTHONHASHSEED": env["PYTHONHASHSEED"],
+            "VLLM_ENABLE_V1_MULTIPROCESSING": env.get(
+                "VLLM_ENABLE_V1_MULTIPROCESSING"
+            ),
+        },
         "connector_mode": args.connector_mode,
         "workload": getattr(args, "workload", None),
         "enable_mlt": bool(getattr(args, "enable_mlt", False)),
@@ -852,7 +903,6 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     args._server_startup_s = startup_s
     args._server_pid = proc.pid
     args._server_log_path = str(server_log_path)
-    args._runtime_root = str(runtime_root)
     args._num_gpu_blocks = _extract_num_gpu_blocks(server_log)
     capability_path = runtime_root / "runtime_capability.json"
     capability_path.write_text(json.dumps({
@@ -1567,6 +1617,49 @@ def _write_sha256_manifest(root: Path) -> Path:
     temporary.write_text("\n".join(entries) + ("\n" if entries else ""), encoding="utf-8")
     os.replace(temporary, manifest_path)
     return manifest_path
+
+
+def _finalize_run_artifacts(
+    args: argparse.Namespace,
+    *,
+    status: str,
+    error: BaseException | None = None,
+) -> Path:
+    """Publish one portable artifact directory for successful or failed runs."""
+    output_dir = _single_result_dir(args)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    runtime_root_value = str(getattr(args, "_runtime_root", ""))
+    runtime_root = Path(runtime_root_value) if runtime_root_value else None
+    if runtime_root is not None and runtime_root.is_dir():
+        for source_name in (
+            "server.log",
+            "runtime_capability.json",
+            "environment.json",
+            "command.json",
+        ):
+            source = runtime_root / source_name
+            if source.is_file() and source.stat().st_size > 0:
+                shutil.copy2(source, output_dir / source_name)
+        metrics_source = runtime_root / "metrics"
+        metrics_target = output_dir / "raw_metrics"
+        if metrics_source.is_dir():
+            if metrics_target.exists():
+                shutil.rmtree(metrics_target)
+            shutil.copytree(metrics_source, metrics_target)
+    run_status = {
+        "schema_version": 1,
+        "status": status,
+        "error_type": type(error).__name__ if error is not None else None,
+        "error": str(error) if error is not None else None,
+        "runtime_root": str(runtime_root) if runtime_root is not None else None,
+        "timestamp_ns": time.time_ns(),
+    }
+    status_tmp = output_dir / "run_status.json.tmp"
+    status_tmp.write_text(
+        json.dumps(run_status, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    os.replace(status_tmp, output_dir / "run_status.json")
+    return _write_sha256_manifest(output_dir)
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -2355,24 +2448,26 @@ def main():
         return
 
     # Single config run
-    proc = _start_server(args)
+    proc: subprocess.Popen | None = None
     result_path: Path | None = None
     try:
+        proc = _start_server(args)
         result = asyncio.run(_run_single_config(args))
         result_path = _write_single_result(args, result)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         print(f"[bench] Result: {result_path}", flush=True)
+    except BaseException as exc:
+        if proc is not None:
+            _terminate_owned_server(proc)
+            proc = None
+        manifest_path = _finalize_run_artifacts(args, status="failed", error=exc)
+        print(f"[bench] Failure manifest: {manifest_path}", flush=True)
+        raise
     finally:
-        _terminate_owned_server(proc)
+        if proc is not None:
+            _terminate_owned_server(proc)
     if result_path is not None:
-        output_dir = result_path.parent
-        for source_name in (
-            "server.log", "runtime_capability.json", "environment.json", "command.json",
-        ):
-            source = Path(getattr(args, "_runtime_root", "")) / source_name
-            if source.is_file() and source.stat().st_size > 0:
-                shutil.copy2(source, output_dir / source_name)
-        manifest_path = _write_sha256_manifest(output_dir)
+        manifest_path = _finalize_run_artifacts(args, status="passed")
         print(f"[bench] Manifest: {manifest_path}", flush=True)
 
 

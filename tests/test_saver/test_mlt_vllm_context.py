@@ -145,6 +145,7 @@ class TestMLTinVLLMContext:
     def test_offloading_handler_selftest_and_async_roundtrip(self, tmp_path):
         """Exercise the exact OffloadingHandler API used by vLLM 0.23."""
         from vllm.v1.attention.backends.utils import set_kv_cache_layout
+        from vllm.v1.kv_cache_interface import FullAttentionSpec
         from vllm.v1.kv_offload.base import (
             CanonicalKVCaches,
             CanonicalKVCacheRef,
@@ -156,18 +157,40 @@ class TestMLTinVLLMContext:
         from src.integration.vllm.offloading.mlt_handler import maybe_wrap_with_mlt
 
         set_kv_cache_layout("NHD")
-        layers = [
+        backing_layers = [
             torch.zeros((4, 2, 16, 2, 8), dtype=torch.float16, device="cuda")
             for _ in range(3)
         ]
-        page_bytes = layers[0][0].numel() * layers[0].element_size()
+        page_bytes = backing_layers[0][0].numel() * backing_layers[0].element_size()
+        canonical_layers = [
+            torch.empty(0, dtype=torch.int8, device="cuda")
+            .set_(layer.untyped_storage())
+            .view(4, page_bytes)
+            for layer in backing_layers
+        ]
         caches = CanonicalKVCaches(
-            [CanonicalKVCacheTensor(layer, page_bytes) for layer in layers],
-            [[CanonicalKVCacheRef(i, page_bytes) for i in range(len(layers))]],
+            [CanonicalKVCacheTensor(layer, page_bytes) for layer in canonical_layers],
+            [[CanonicalKVCacheRef(i, page_bytes) for i in range(len(canonical_layers))]],
         )
         native = CpuGpuOffloadingHandlers(caches, block_size_factor=1, num_cpu_blocks=4)
+        layer_names = [f"model.layers.{i}.self_attn.attn" for i in range(3)]
+        attention_spec = FullAttentionSpec(
+            block_size=16,
+            num_kv_heads=2,
+            head_size=8,
+            dtype=torch.float16,
+        )
         spec = SimpleNamespace(
             block_size_factor=1,
+            gpu_block_size=(16,),
+            kv_cache_config=SimpleNamespace(
+                kv_cache_groups=[
+                    SimpleNamespace(
+                        layer_names=layer_names,
+                        kv_cache_spec=attention_spec,
+                    )
+                ]
+            ),
             vllm_config=SimpleNamespace(
                 parallel_config=SimpleNamespace(world_size=1)
             ),
@@ -183,10 +206,10 @@ class TestMLTinVLLMContext:
             mode="on",
             is_wsl=False,
         )
-        for layer_idx, layer in enumerate(layers):
+        for layer_idx, layer in enumerate(backing_layers):
             values = torch.arange(layer[0].numel(), device="cuda", dtype=torch.float16)
             layer[0].copy_((values + layer_idx).view_as(layer[0]))
-        expected = [layer[0].clone() for layer in layers]
+        expected = [layer[0].clone() for layer in backing_layers]
 
         gpu_source = GPULoadStoreSpec([0], [1], [0])
         cpu_block = CPULoadStoreSpec([0])
@@ -194,13 +217,27 @@ class TestMLTinVLLMContext:
         wrapped.gpu_to_cpu_handler.wait({1})
         assert wrapped.gpu_to_cpu_handler.get_finished()[0].success
 
-        for layer in layers:
+        for layer in backing_layers:
             layer[1].zero_()
         gpu_target = GPULoadStoreSpec([1], [1], [0])
         assert wrapped.cpu_to_gpu_handler.transfer_async(2, (cpu_block, gpu_target))
         wrapped.cpu_to_gpu_handler.wait({2})
         assert wrapped.cpu_to_gpu_handler.get_finished()[0].success
-        assert all(torch.equal(reference, layer[1]) for reference, layer in zip(expected, layers))
+        assert all(
+            torch.equal(reference, layer[1])
+            for reference, layer in zip(expected, backing_layers)
+        )
+        events = [
+            __import__("json").loads(line)
+            for path in tmp_path.glob("*.jsonl")
+            for line in path.read_text(encoding="utf-8").splitlines()
+        ]
+        qualification = [
+            event for event in events if event["event"] == "mlt_qualification"
+        ][-1]
+        assert qualification["effective"] == "mlt"
+        assert qualification["storage_dtype"] == "torch.int8"
+        assert qualification["logical_dtype"] == "torch.float16"
 
         wrapped.gpu_to_cpu_handler.shutdown()
         wrapped.cpu_to_gpu_handler.shutdown()

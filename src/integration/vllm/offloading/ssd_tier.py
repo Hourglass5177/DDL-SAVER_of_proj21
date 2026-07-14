@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import errno
 import json
 import os
 import sqlite3
@@ -10,6 +11,7 @@ import struct
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable
 
@@ -36,6 +38,17 @@ _MAGIC = b"SVRKVSSD"
 _SCHEMA_VERSION = 1
 _PREFIX = struct.Struct("<8sII")
 _MAX_HEADER_BYTES = 64 * 1024
+
+
+@dataclass(frozen=True)
+class _JobOutcome:
+    success: bool
+    attempted_blocks: int
+    completed_blocks: int = 0
+    completed_bytes: int = 0
+    failure_code: str = ""
+    failed_key: str = ""
+    quarantined: bool = False
 
 
 def _canonical_json(value: object) -> bytes:
@@ -126,7 +139,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
 
         self._active_keys: set[str] = set()
         self._reserved_bytes = 0
-        self._jobs: dict[int, tuple[Future[bool], set[str], int, str]] = {}
+        self._jobs: dict[int, tuple[Future[_JobOutcome], set[str], int, str]] = {}
         self._reads = ThreadPoolExecutor(
             max_workers=max(1, int(n_read_threads)), thread_name_prefix="saver-ssd-read"
         )
@@ -229,6 +242,26 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         if checksum != header.get("checksum"):
             raise ValueError("SSD block checksum mismatch")
         return header, payload
+
+    @staticmethod
+    def _failure_code(exc: BaseException) -> str:
+        if isinstance(exc, OSError):
+            if exc.errno == errno.ENOSPC:
+                return "enospc"
+            return f"oserror_{exc.errno or 'unknown'}"
+        message = str(exc).lower()
+        for marker, code in (
+            ("checksum", "checksum_mismatch"),
+            ("truncated", "truncated"),
+            ("namespace", "namespace_mismatch"),
+            ("key mismatch", "key_mismatch"),
+            ("geometry", "geometry_mismatch"),
+            ("schema", "schema_mismatch"),
+            ("short ssd write", "short_write"),
+        ):
+            if marker in message:
+                return code
+        return type(exc).__name__.lower()
 
     def _quarantine(self, path: Path) -> None:
         if not path.exists():
@@ -350,22 +383,41 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 for key in keys
                 if _key_text(key) not in existing
             )
-            if len(self._jobs) >= self._max_pending_jobs or not self._evict_for(
-                estimate, key_texts
-            ):
-                future: Future[bool] = Future()
-                future.set_result(False)
-                self._jobs[job_metadata.job_id] = (future, set(), 0, "store")
+            failure_code = ""
+            if len(self._jobs) >= self._max_pending_jobs:
+                failure_code = "queue_full"
+            elif not self._evict_for(estimate, key_texts):
+                failure_code = "capacity_exhausted"
+            if failure_code:
+                future: Future[_JobOutcome] = Future()
+                future.set_result(
+                    _JobOutcome(
+                        success=False,
+                        attempted_blocks=len(keys),
+                        failure_code=failure_code,
+                    )
+                )
+                self._jobs[job_metadata.job_id] = (
+                    future,
+                    key_texts,
+                    0,
+                    "store",
+                )
                 return
             self._active_keys.update(key_texts)
         future = self._writes.submit(self._store_job, job_metadata)
         with self._lock:
             self._jobs[job_metadata.job_id] = (future, key_texts, estimate, "store")
 
-    def _store_job(self, job: JobMetadata) -> bool:
+    def _store_job(self, job: JobMetadata) -> _JobOutcome:
         success = True
+        completed_blocks = 0
+        completed_bytes = 0
+        failure_code = ""
+        failed_key = ""
         for key, block_id in zip(job.keys, job.block_ids):
             key_text = _key_text(key)
+            tmp: Path | None = None
             with self._lock:
                 existing = self._db.execute(
                     "SELECT relpath FROM blocks WHERE key = ?", (key_text,)
@@ -379,7 +431,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 relative = self._relative_path(key)
                 final = self._absolute_path(relative)
                 final.parent.mkdir(parents=True, exist_ok=True)
-                tmp = final.with_suffix(final.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
+                tmp = final.with_suffix(
+                    final.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}"
+                )
                 self._write_all(tmp, encoded)
                 os.replace(tmp, final)
                 self._fsync_dir(final.parent)
@@ -396,28 +450,46 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         ),
                     )
                     self._db.commit()
-            except Exception:
+                completed_blocks += 1
+                completed_bytes += len(payload)
+            except Exception as exc:
                 success = False
+                failure_code = failure_code or self._failure_code(exc)
+                failed_key = failed_key or key_text
                 try:
-                    tmp.unlink(missing_ok=True)
-                except (OSError, UnboundLocalError):
+                    if tmp is not None:
+                        tmp.unlink(missing_ok=True)
+                except OSError:
                     pass
-        return success
+        return _JobOutcome(
+            success=success,
+            attempted_blocks=len(job.keys),
+            completed_blocks=completed_blocks,
+            completed_bytes=completed_bytes,
+            failure_code=failure_code,
+            failed_key=failed_key,
+        )
 
     def submit_load(self, job_metadata: JobMetadata) -> None:
         key_texts = {_key_text(key) for key in job_metadata.keys}
         with self._lock:
             if len(self._jobs) >= self._max_pending_jobs:
-                future: Future[bool] = Future()
-                future.set_result(False)
-                self._jobs[job_metadata.job_id] = (future, set(), 0, "load")
+                future: Future[_JobOutcome] = Future()
+                future.set_result(
+                    _JobOutcome(
+                        success=False,
+                        attempted_blocks=len(job_metadata.keys),
+                        failure_code="queue_full",
+                    )
+                )
+                self._jobs[job_metadata.job_id] = (future, key_texts, 0, "load")
                 return
             self._active_keys.update(key_texts)
         future = self._reads.submit(self._load_job, job_metadata)
         with self._lock:
             self._jobs[job_metadata.job_id] = (future, key_texts, 0, "load")
 
-    def _load_job(self, job: JobMetadata) -> bool:
+    def _load_job(self, job: JobMetadata) -> _JobOutcome:
         staged: list[tuple[int, bytes]] = []
         try:
             for key, block_id in zip(job.keys, job.block_ids):
@@ -427,23 +499,51 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         "SELECT relpath FROM blocks WHERE key = ?", (key_text,)
                     ).fetchone()
                 if row is None:
-                    return False
+                    return _JobOutcome(
+                        success=False,
+                        attempted_blocks=len(job.keys),
+                        failure_code="index_miss",
+                        failed_key=key_text,
+                    )
                 path = self._absolute_path(row[0])
                 try:
                     _, payload = self._decode_file(path, expected_key=key_text)
-                except Exception:
+                except Exception as exc:
+                    failure_code = self._failure_code(exc)
                     with self._lock:
                         self._db.execute("DELETE FROM blocks WHERE key = ?", (key_text,))
                         self._db.commit()
                         self._quarantine(path)
-                    return False
+                    self._metrics.record(
+                        "ssd_load_rejected",
+                        success=False,
+                        key_id=key_text,
+                        failure_code=failure_code,
+                        quarantined=True,
+                    )
+                    return _JobOutcome(
+                        success=False,
+                        attempted_blocks=len(job.keys),
+                        failure_code=failure_code,
+                        failed_key=key_text,
+                        quarantined=True,
+                    )
                 staged.append((int(block_id), payload))
             for block_id, payload in staged:
                 offset = block_id * self._block_size
                 self._primary_bytes[offset : offset + self._block_size] = payload
-            return True
-        except Exception:
-            return False
+            return _JobOutcome(
+                success=True,
+                attempted_blocks=len(job.keys),
+                completed_blocks=len(staged),
+                completed_bytes=sum(len(payload) for _, payload in staged),
+            )
+        except Exception as exc:
+            return _JobOutcome(
+                success=False,
+                attempted_blocks=len(job.keys),
+                failure_code=self._failure_code(exc),
+            )
 
     def get_finished_jobs(self) -> Iterable[JobResult]:
         finished: list[JobResult] = []
@@ -452,18 +552,29 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 if not future.done():
                     continue
                 try:
-                    success = bool(future.result())
-                except Exception:
-                    success = False
+                    outcome = future.result()
+                except Exception as exc:
+                    outcome = _JobOutcome(
+                        success=False,
+                        attempted_blocks=len(keys),
+                        failure_code=self._failure_code(exc),
+                    )
                 self._active_keys.difference_update(keys)
                 self._reserved_bytes = max(0, self._reserved_bytes - reservation)
                 del self._jobs[job_id]
-                finished.append(JobResult(job_id=job_id, success=success))
+                finished.append(JobResult(job_id=job_id, success=outcome.success))
                 self._metrics.record(
                     f"ssd_{direction}_complete",
-                    success=success,
-                    blocks=len(keys),
-                    bytes=len(keys) * self._block_size,
+                    success=outcome.success,
+                    attempted_blocks=outcome.attempted_blocks,
+                    completed_blocks=outcome.completed_blocks,
+                    blocks=outcome.completed_blocks,
+                    bytes=outcome.completed_bytes,
+                    completed_bytes=outcome.completed_bytes,
+                    key_ids=sorted(keys),
+                    failure_code=outcome.failure_code,
+                    failed_key=outcome.failed_key,
+                    quarantined=outcome.quarantined,
                 )
         return finished
 

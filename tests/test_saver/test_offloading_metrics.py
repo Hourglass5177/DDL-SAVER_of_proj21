@@ -50,3 +50,47 @@ def test_aggregate_metrics_ignores_invalid_and_wrong_run_lines(tmp_path):
     result = aggregate_metrics(tmp_path, "run-a")
 
     assert result["external_ready_count"] == 0
+
+
+def test_partial_ssd_job_reports_only_completed_payload(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run-partial", "scheduler")
+    metrics.record(
+        "ssd_store_complete",
+        success=False,
+        attempted_blocks=3,
+        completed_blocks=2,
+        blocks=2,
+        bytes=4096,
+        failure_code="enospc",
+    )
+
+    result = aggregate_metrics(tmp_path, "run-partial")
+
+    assert result["demote_count"] == 2
+    assert result["demote_bytes"] == 4096
+    assert result["event_failures"]["ssd_store_complete"] == 1
+
+
+def test_legacy_failed_ssd_job_does_not_count_requested_bytes(tmp_path):
+    metrics_path = tmp_path / "legacy.jsonl"
+    metrics_path.write_text(
+        __import__("json").dumps(
+            {
+                "schema_version": 1,
+                "run_id": "run-legacy",
+                "role": "scheduler",
+                "pid": 1,
+                "event": "ssd_store_complete",
+                "success": False,
+                "blocks": 3,
+                "bytes": 6144,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = aggregate_metrics(tmp_path, "run-legacy")
+
+    assert result["demote_count"] == 0
+    assert result["demote_bytes"] == 0

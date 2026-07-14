@@ -6,6 +6,7 @@ import importlib.metadata
 import hashlib
 import json
 import logging
+import os
 import platform
 from typing import Any, Iterator
 
@@ -33,6 +34,7 @@ _ALLOWED_EXTRA_CONFIG = {
     "cpu_bytes_to_use",
     "ssd_bytes_to_use",
     "ssd_root",
+    "ssd_persistence_mode",
     "eviction_policy",
     "offload_prompt_only",
     "block_size",
@@ -53,6 +55,22 @@ def _package_version(name: str) -> str:
         return importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError:
         return "unavailable"
+
+
+def _validate_persistence_config(
+    mode: str, python_hash_seed: str | None
+) -> tuple[str, str]:
+    normalized = str(mode).lower()
+    if normalized not in {"run", "restart"}:
+        raise ValueError("ssd_persistence_mode must be run or restart")
+    if normalized == "restart" and (
+        not python_hash_seed or python_hash_seed.lower() == "random"
+    ):
+        raise ValueError(
+            "restart-persistent SSD requires a stable PYTHONHASHSEED before "
+            "the vLLM process starts"
+        )
+    return normalized, python_hash_seed or "random-process"
 
 
 class SAVEROffloadingSpec(CPUOffloadingSpec):
@@ -77,6 +95,12 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
 
         self.ssd_bytes = int(self.extra_config.get("ssd_bytes_to_use", 0))
         self.ssd_root = str(self.extra_config.get("ssd_root", "tmp/saver_offload_ssd"))
+        self.ssd_persistence_mode, self.python_hash_seed = (
+            _validate_persistence_config(
+                str(self.extra_config.get("ssd_persistence_mode", "run")),
+                os.environ.get("PYTHONHASHSEED"),
+            )
+        )
         if self.ssd_bytes < 0:
             raise ValueError("ssd_bytes_to_use cannot be negative")
         if self.eviction_policy not in {"lru", "arc"}:
@@ -119,6 +143,11 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                 getattr(model, "tokenizer_revision", None) or "default"
             ),
             "dtype": str(getattr(cache, "cache_dtype", "auto")),
+            "prefix_caching_hash_algo": str(
+                getattr(cache, "prefix_caching_hash_algo", "unknown")
+            ),
+            "python_hash_seed": self.python_hash_seed,
+            "ssd_persistence_mode": self.ssd_persistence_mode,
             "rope_scaling": getattr(model, "rope_scaling", None),
             "hash_block_size": int(self.hash_block_size),
             "block_size_factor": int(self.block_size_factor),

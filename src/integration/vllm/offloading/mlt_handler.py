@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import torch
+from vllm.v1.kv_cache_interface import AttentionSpec, UniformTypeKVCacheSpecs
 from vllm.v1.kv_offload.base import CanonicalKVCaches, GPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.worker.worker import (
@@ -45,24 +46,44 @@ class _MLTContext:
             raise ValueError("MLT is currently qualified only for world_size=1")
 
         refs = list(kv_caches.group_data_refs[0])
+        group = spec.kv_cache_config.kv_cache_groups[0]
+        if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs):
+            logical_specs = [
+                group.kv_cache_spec.kv_cache_specs[layer_name]
+                for layer_name in group.layer_names
+            ]
+        else:
+            logical_specs = [group.kv_cache_spec for _ in group.layer_names]
+        if len(refs) != len(logical_specs):
+            raise ValueError("MLT requires one canonical reference per attention layer")
+        if not all(isinstance(layer_spec, AttentionSpec) for layer_spec in logical_specs):
+            raise ValueError("MLT currently supports attention KV cache specs only")
         tensor_ids = [ref.tensor_idx for ref in refs]
         if len(set(tensor_ids)) != len(tensor_ids):
             raise ValueError("MLT requires one canonical tensor per layer")
-        self.gpu_layers = [kv_caches.tensors[idx].tensor for idx in tensor_ids]
+        canonical_layers = [kv_caches.tensors[idx] for idx in tensor_ids]
         self.cpu_layers = [native.gpu_to_cpu_handler.dst_tensors[idx] for idx in tensor_ids]
         self.page_sizes = [int(ref.page_size_bytes) for ref in refs]
-        if not self.gpu_layers:
+        if not canonical_layers:
             raise ValueError("MLT received no KV layers")
-
-        dtype = self.gpu_layers[0].dtype
+        dtype = logical_specs[0].dtype
         if dtype not in {torch.float16, torch.bfloat16, torch.float32}:
-            raise ValueError(f"MLT does not support KV dtype {dtype}")
-        if any(layer.dtype != dtype for layer in self.gpu_layers):
+            raise ValueError(f"MLT does not support logical KV dtype {dtype}")
+        if any(layer_spec.dtype != dtype for layer_spec in logical_specs):
             raise ValueError("MLT requires homogeneous KV dtypes")
-        if any(layer.ndim != 5 or layer.shape[1] != 2 for layer in self.gpu_layers):
-            raise ValueError("MLT requires block-major five-dimensional KV layers")
-        if any(layer.device.type != "cuda" for layer in self.gpu_layers):
+        if any(getattr(layer_spec.kv_quant_mode, "value", 0) != 0 for layer_spec in logical_specs):
+            raise ValueError("MLT does not support quantized KV cache modes")
+        if any(
+            layer_spec.page_size_padded is not None
+            or getattr(layer_spec, "head_size_v", layer_spec.head_size)
+            not in {None, layer_spec.head_size}
+            for layer_spec in logical_specs
+        ):
+            raise ValueError("MLT does not support padded or asymmetric KV pages")
+        if any(layer.tensor.device.type != "cuda" for layer in canonical_layers):
             raise ValueError("MLT requires CUDA KV tensors")
+        if any(layer.tensor.dtype != torch.int8 or layer.tensor.ndim != 2 for layer in canonical_layers):
+            raise ValueError("MLT requires vLLM canonical int8 byte pages")
 
         from vllm.v1.attention.backends.utils import get_kv_cache_layout
 
@@ -70,6 +91,14 @@ class _MLTContext:
         if self.layout not in {"NHD", "HND"}:
             raise ValueError(f"MLT received unsupported KV layout {self.layout!r}")
         self.dtype = dtype
+        self.storage_dtype = canonical_layers[0].tensor.dtype
+        self.quant_mode = str(logical_specs[0].kv_quant_mode)
+        self.gpu_layers = [
+            self._logical_view(canonical, layer_spec, ref)
+            for canonical, layer_spec, ref in zip(
+                canonical_layers, logical_specs, refs
+            )
+        ]
         self.block_size, self.flat_dim = self._geometry(self.gpu_layers[0])
         for layer, page_size in zip(self.gpu_layers, self.page_sizes):
             block_size, flat_dim = self._geometry(layer)
@@ -81,6 +110,40 @@ class _MLTContext:
 
         self.device = self.gpu_layers[0].device
         self.stream = torch.cuda.Stream(device=self.device)
+
+    def _logical_view(
+        self, canonical: Any, layer_spec: AttentionSpec, ref: Any
+    ) -> torch.Tensor:
+        raw = canonical.tensor
+        page_size = int(canonical.page_size_bytes)
+        real_page_size = int(layer_spec.real_page_size_bytes)
+        if page_size != int(layer_spec.page_size_bytes) or int(ref.page_size_bytes) != real_page_size:
+            raise ValueError("MLT canonical page geometry does not match AttentionSpec")
+        if raw.shape[1] != page_size or page_size % layer_spec.dtype.itemsize:
+            raise ValueError("MLT canonical byte page cannot be viewed as logical KV dtype")
+        if self.layout == "NHD":
+            shape = (
+                raw.shape[0],
+                2,
+                int(layer_spec.block_size),
+                int(layer_spec.num_kv_heads),
+                int(layer_spec.head_size),
+            )
+        else:
+            shape = (
+                raw.shape[0],
+                2,
+                int(layer_spec.num_kv_heads),
+                int(layer_spec.block_size),
+                int(layer_spec.head_size),
+            )
+        logical = raw.view(layer_spec.dtype)
+        expected = 1
+        for size in shape:
+            expected *= int(size)
+        if logical.numel() != expected:
+            raise ValueError("MLT logical KV shape does not cover the canonical page")
+        return logical.view(shape)
 
     def _geometry(self, layer: torch.Tensor) -> tuple[int, int]:
         if self.layout == "NHD":
@@ -544,7 +607,16 @@ def maybe_wrap_with_mlt(
             raise ValueError("MLT auto mode is disabled on WSL")
         context = _MLTContext(native, kv_caches, spec)
         context.self_test()
-        metrics.record("mlt_qualification", requested=mode, effective="mlt")
+        metrics.record(
+            "mlt_qualification",
+            requested=mode,
+            effective="mlt",
+            storage_dtype=str(context.storage_dtype),
+            logical_dtype=str(context.dtype),
+            layout=context.layout,
+            quant_mode=context.quant_mode,
+            block_size=context.block_size,
+        )
         logger.info("SAVER MLT startup self-test passed; enabling H2D and D2H")
         return SimpleNamespace(
             gpu_to_cpu_handler=_MLTHandler(context, gpu_to_cpu=True, metrics=metrics),

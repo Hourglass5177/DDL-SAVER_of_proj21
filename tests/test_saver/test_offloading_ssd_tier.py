@@ -1,3 +1,5 @@
+import errno
+import json
 import time
 from types import SimpleNamespace
 
@@ -96,6 +98,15 @@ def test_ssd_corruption_fails_closed_without_modifying_destination(tmp_path):
     np.testing.assert_array_equal(rows[3], before)
 
     assert tier.lookup(key, ReqContext("invalidated")) is False
+    events = [
+        json.loads(line)
+        for path in (tmp_path / "metrics").glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    rejected = [event for event in events if event["event"] == "ssd_load_rejected"]
+    assert rejected[-1]["failure_code"] == "checksum_mismatch"
+    assert rejected[-1]["quarantined"] is True
+    assert list((tmp_path / tier.namespace_id / "quarantine").glob("*.bad"))
     rows[0] = np.arange(96, dtype=np.uint8)
     expected = rows[0].copy()
     tier.submit_store(_job(3, key, 0, False))
@@ -159,4 +170,66 @@ def test_restart_does_not_trust_index_row_with_wrong_file_size(tmp_path):
     assert restarted.lookup(key, ReqContext("after-corruption")) is False
     assert not block_file.exists()
     assert list((tmp_path / tier.namespace_id / "quarantine").glob("*.bad"))
+    restarted.shutdown()
+
+
+def test_duplicate_store_does_not_report_physical_payload_bytes(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(22)
+    tier = _tier(tmp_path, rows)
+    tier.submit_store(_job(1, key, 0, False))
+    assert _wait(tier, 1).success
+    tier.submit_store(_job(2, key, 1, False))
+    assert _wait(tier, 2).success
+    tier.shutdown()
+
+    events = [
+        json.loads(line)
+        for path in (tmp_path / "metrics").glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if '"event":"ssd_store_complete"' in line
+    ]
+    assert events[-1]["attempted_blocks"] == 1
+    assert events[-1]["completed_blocks"] == 0
+    assert events[-1]["bytes"] == 0
+
+
+def test_enospc_store_does_not_publish_index_or_file(tmp_path, monkeypatch):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(23)
+    tier = _tier(tmp_path, rows)
+
+    def fail_write(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "no space left")
+
+    monkeypatch.setattr(tier, "_write_all", fail_write)
+    tier.submit_store(_job(1, key, 0, False))
+    assert not _wait(tier, 1).success
+    assert tier.lookup(key, ReqContext("missing")) is False
+    assert not list((tmp_path / tier.namespace_id / "blocks").rglob("*.saver"))
+    tier.shutdown()
+
+
+def test_write_all_retries_partial_os_writes(tmp_path, monkeypatch):
+    payload = bytes(range(251)) * 4
+    target = tmp_path / "partial-write.bin"
+    real_write = __import__("os").write
+
+    def partial_write(fd, data):
+        return real_write(fd, data[:7])
+
+    monkeypatch.setattr("src.integration.vllm.offloading.ssd_tier.os.write", partial_write)
+    SAVERSSDSecondaryTier._write_all(target, payload)
+    assert target.read_bytes() == payload
+
+
+def test_shutdown_drains_pending_store_before_restart(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(24)
+    tier = _tier(tmp_path, rows)
+    tier.submit_store(_job(1, key, 0, False))
+    tier.shutdown()
+
+    restarted = _tier(tmp_path, rows)
+    assert restarted.lookup(key, ReqContext("after-shutdown")) is True
     restarted.shutdown()
