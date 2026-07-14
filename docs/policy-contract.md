@@ -1,0 +1,134 @@
+# 数据层与策略层接口合同
+
+本文定义 `saver-offload` 主路径中数据层向策略层提供的稳定合同。目标是让策略开发只依赖真实、可追踪的 scheduler 信号，并通过决策对象请求动作；策略代码不得直接修改 CPU/SSD payload、vLLM block、SQLite 索引、引用计数或异步任务状态。
+
+## 1. 所有权与调用链
+
+```text
+vLLM scheduler lifecycle
+  lookup / prepare_store / touch / request_finished / schedule_end
+                    |
+                    v
+SAVERPolicyCoordinator（单 scheduler 所有者）
+  信号状态 + sticky store decision + Ghost/FTRL反馈 + 策略遥测
+        |                 |                    |
+        v                 v                    v
+primary admission    CPU replacement     SSD backing/load gate
+        |                 |                    |
+        +-----------------+--------------------+
+                          |
+                          v
+              vLLM原生完整块tiering生命周期
+```
+
+- `SAVERPolicyCoordinator` 只存在于 scheduler 侧，并由 primary manager、tiering manager 和 SSD tier 共享。
+- `SAVERPolicyEngine` 是策略实现边界；`PolicySignals` 是只读输入，`SAVERDecision` 是输出。
+- `SAVERAdvisoryCachePolicy` 只负责符合 vLLM `CachePolicy` 合同的 CPU 候选排序。ref count 非零或受保护 key 永远不进入候选集合。
+- `SAVERSSDSecondaryTier` 执行完整块原子发布、校验和 staged load；策略无权绕过这些数据门禁。
+
+## 2. 信号合同
+
+`PolicySignals` 中观测不到的数值使用 `None`，不使用伪造的 `0`。`0` 只表示实际观测值为零。
+
+| 字段 | 来源与语义 | 当前状态 |
+|---|---|---|
+| `key` | canonical content hash + KV group，不是物理槽位 | 可用 |
+| `token_start` | 请求内 canonical block 顺序乘 block tokens；首次确定后不被后续请求覆盖 | 可用 |
+| `token_count` | OffloadingSpec 的完整 hash block token 数 | 可用 |
+| `access_count` | 块真实 ready/touch 后的访问次数；lookup miss 不计 | 可用 |
+| `reuse_count` | 同一内容在已有访问后再次真实 ready/touch | 可用 |
+| `recency_steps` | 当前 scheduler 步减最后真实访问步 | 可用 |
+| `is_complete` | 至少一个拥有者完成且当前无活跃请求 | 可用 |
+| `active_request_count` | 当前引用该逻辑 key 的请求数 | 可用 |
+| `shared_prefix_degree` | `max(active_request_count - 1, 0)` | 可用 |
+| `dependent_count` | 同一请求中位于该块之后的完整块数上界 | 可用 |
+| `ref_count` | vLLM CPU `BlockStatus.ref_cnt` 的候选排序时快照 | 可用 |
+| `cpu_resident` | CPU cache policy insert/remove 的物理状态 | 可用 |
+| `ssd_resident` | SSD 索引和文件存在，或成功发布后的状态 | 可用 |
+| `ssd_backing_state` | `unavailable/not_requested/requested/inflight/resident/failed/evicted` | 可用 |
+| `cpu_pressure` | primary 已分配块数/总块数 | 可用 |
+| `ssd_pressure` | `(used + reserved) / capacity` | SSD启用时可用 |
+| `pending_ssd_jobs` | 当前 SSD tier 未回收异步任务数 | SSD启用时可用 |
+| `load_cost_us` | 成功或失败 SSD load job 的 EWMA wall latency | 首次load前不可用 |
+| `recompute_cost_us` | 同一 key 的可比重算成本 | 尚不可用 |
+| `apc_tokens` | vLLM APC 对同一请求的物理覆盖 tokens | 尚不可用 |
+| `last_action` / `last_action_success` | 最近 store/load/evict/SSD store 动作及完成状态 | 可用 |
+
+策略必须显式处理 `None`。当前 load gate 在 APC 和成本不可用时保持正确性优先，允许已校验的外部块恢复；不得把未知重算成本当成 0 后错误拒绝全部 SSD load。
+
+## 3. 决策合同
+
+`SAVERDecision` 字段：
+
+| 字段 | 语义 |
+|---|---|
+| `action` | 当前仅允许 `store` 或 `load`；CPU 驱逐由候选排序接口处理 |
+| `admit` | 是否允许该动作进入数据生命周期 |
+| `target_tier` | 动作完成后的直接目标；primary store 为 CPU，load 为 GPU |
+| `backing_tier` | primary store 后是否请求 SSD 物理副本；`None` 表示明确不发布 |
+| `score` | 策略内部可比较分数，不替代物理性能指标 |
+| `reason` | 稳定、可聚合的原因码 |
+| `metadata` | 诊断扩展；不能携带 tensor payload 或改写数据状态 |
+
+行为规则：
+
+1. store decision 对同一 `OffloadKey` 有界 sticky，避免同一完整块在多次回调中改变 backing 承诺。
+2. 内置策略对已接纳块显式设置 `backing_tier=SSD`，保留 demote-before-drop 所需的预先持久副本。
+3. 策略明确返回 `backing_tier=None` 时，SSD tier 不写文件，但仍以成功的父任务结束，确保 vLLM 正确释放 CPU ref count。
+4. load rejection 只把该 SSD payload 当作本次 miss，不删除仍有效的文件；checksum/geometry/namespace 失败才隔离或删除。
+5. 策略抛异常、返回错误 action 或非法驱逐集合时，store/load 安全接纳，CPU 驱逐确定性回退 LRU。fallback 必须记录原因。
+6. 数据层对策略只有“请求动作”的承诺，不保证请求一定成功。capacity、queue、I/O、checksum 和 copy 失败均以完成反馈和遥测返回。
+
+## 4. 在线反馈闭环
+
+物理反馈顺序为：
+
+1. CPU 实际逐出后记录 eviction 和当次八维贡献，不在“成为候选”时记录。
+2. 被逐出的 canonical key 后续真实 ready 时才算 ghost hit；普通 lookup miss 不训练。
+3. GhostTracker 只归因原驱逐贡献最高的维度；新增事件只消费一次。
+4. Ghost 命中同时更新分位置组的乘法权重和轻量 action weights。
+5. SSD store/load 完成后回写 resident、failure 和 load latency；失败不得产生正命中。
+
+当前算法是 Ghost-guided、负熵正则的 multiplicative weights。除非后续给出与实现一致的目标函数和推导，比赛材料不应把它扩大表述为完整 FTRL-Proximal。
+
+## 5. 遥测与验收
+
+run-scoped JSONL 至少包含：
+
+- `policy_decision`：action、accepted、target/backing tier、reason、不可用字段。
+- `policy_feedback`：access、reuse、ghost hit、eviction 和 load result。
+- `policy_weight_update`：更新前后分组权重。
+- `policy_fallback`：异常或非法结果的回退原因。
+- `policy_feature_summary`：各信号的 available/nonzero/min/max/mean。
+- `ssd_store_complete`：包括 `policy_skipped_key_ids`，与 completed/skipped-existing 分开。
+
+`single_result.json` 的 `saver` 段会汇总 decision、reason、backing tier、feedback、fallback、weight update 和 feature summary。策略功能门禁至少要求：
+
+```bash
+python -m pytest tests/test_saver -q
+
+# 原生Linux；先按实际设备预检参数，不使用正式性能口径
+python src/runtime/saver_bench.py \
+  --connector-mode saver-offload --workload multi_round \
+  --model <actual-model> --model-path <actual-path> \
+  --require-offload-roundtrip --output-dir <new-run-dir>
+```
+
+报告必须同时检查 exact、物理 demote/promote/external tokens，以及策略特征可用性和 decision/feedback 分布。权重发生变化只证明闭环执行，不证明策略优于 LRU/ARC；收益结论仍需系统稳定后的重复对照和消融。
+
+## 6. 策略开发边界
+
+ljx 或其他策略实现者应优先修改：
+
+- `src/saver/runtime/policy_engine.py`：store/load决策和可解释原因码。
+- `src/saver/engine/eviction.py`、`src/saver/scoring/`：候选评分与在线学习。
+- 对应 `tests/test_saver/` 策略单元测试。
+
+除非经过 gzy/Codex 的数据边界审查，不修改：
+
+- `SAVEROffloadingSpec`、manager 生命周期和 vLLM ref count处理。
+- `SharedOffloadRegion`、SSD 文件格式、原子发布、checksum、namespace和reconcile。
+- MLT/native copy 的 geometry、stream、guard和fallback。
+- external hit、demote/promote等物理指标定义。
+
+新增信号时先定义来源、采样时机、请求/进程作用域、缺失语义和重启行为，再加入 `PolicySignals`。无法由当前主路径可靠观测的字段保持 `None`，不得从 TTFT 或物理 allocator slot 反推。

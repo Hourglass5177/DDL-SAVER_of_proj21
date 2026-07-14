@@ -13,7 +13,8 @@ vLLM 0.23.0 Scheduler / Worker / PagedAttention
         v
 SAVEROffloadingSpec（仓库外加载）
   scheduler:
-    SAVER sticky admission + advisory replacement
+    SAVERPolicyCoordinator（信号、决策、反馈唯一所有者）
+    sticky admission + Ghost-guided replacement
     SharedOffloadRegion（完整逻辑块CPU主层）
     SAVERSSDSecondaryTier（持久化SSD次层）
   worker:
@@ -59,14 +60,16 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 
 ## 调度与策略
 
+- primary、tiering和SSD tier共享一个scheduler侧`SAVERPolicyCoordinator`；策略接口和字段语义见`docs/policy-contract.md`。
 - admission对同一`OffloadKey`使用有界sticky decision，避免每层/每次回调重新决策；已存在块不重复拒绝。
 - replacement policy必须遵守vLLM ref count和protected key，候选不足时返回`None`，不得部分逐出。
-- `policy_mode=saver`接入现有Ghost/乘法权重ranking，异常或选择结果非法时确定性回退LRU。
-- 现有八维策略仍有`complete`死特征和部分近常量信号，策略收益尚未验收。它由ljx在数据门禁之后按`docs/advanced_plan.md`重构；当前三级链路正确性不依赖策略收益结论。
+- store decision同时表达CPU admission和可选SSD backing；load decision只控制本次promotion。策略不能直接改payload、索引、ref count或任务完成状态。
+- `policy_mode=saver`接入Ghost/乘法权重ranking；只有物理逐出才登记ghost，之后真实ready才产生反馈。异常或选择结果非法时确定性回退LRU。
+- 八维position/dependency/access/recency/shared/ref/complete均已有scheduler真实来源；`complete`不再是死特征。APC覆盖和同key重算成本仍不可用，必须保持`None`。策略收益尚未验收，当前三级链路正确性不依赖策略收益结论。
 
 ## 指标语义
 
-每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason、成功与失败block/token/bytes、admission、external lookup、SSD store/load和transfer latency。
+每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason、成功与失败block/token/bytes、admission、external lookup、SSD store/load、transfer latency以及策略feature/decision/feedback/weight/fallback。
 
 - `external_lookup_positive_count`：scheduler发现完整块已在CPU主层就绪的次数。
 - `external_hit_tokens`：CPU到GPU handler成功完成的物理token数；失败job不计入。
@@ -77,7 +80,9 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 
 提交`a6ed2eb`在WSL、Qwen3-1.7B、`SAVER_LOAD_VERIFY=1`、`tier_stress`下完成40/40请求并`exact_match=true`；429个完整block保存并降级到SSD，8个block从SSD提升并回填GPU，外部恢复128 tokens，SSD读写均非零。工件为`tmp/saver-offload-tier-a6ed2eb/`，只作开发功能证据。
 
-提交`0abac5b`修复了跨服务hash身份和canonical MLT ABI，本地201项单元测试通过；提交前同内容的dirty WSL工作树通过真实三级回归，只作开发证据。尚未完成：该提交上的clean原生Linux MLT门禁、跨服务持久化/定点corruption、正式NVMe长压/故障注入、多模型/非标准KV group、策略收益、冷层压缩、多GPU/TP/PP以及正式五维矩阵。WSL进程级GPU显存采样不可用，结果中的0不得解释为真实峰值。
+clean原生Linux证据已分别完成：`9471389`记录三运行跨服务持久化、首次新store前复用、定点corruption/quarantine和exact自愈；`e963aa2`记录`mlt-mode=auto`的双向MLT strict roundtrip。两者证明当时clean commit上的单卡Qwen3-4B功能，不证明正式性能、多拓扑或多模型。
+
+当前策略数据合同和单次SSD故障hook修改在本地231项单元测试通过，尚未在原生服务复验。仍未完成：正式NVMe长压及故障hook原生工件、多模型/非标准KV group、策略收益、冷层压缩、多GPU/TP/PP以及正式五维矩阵。WSL进程级GPU显存采样不可用，结果中的0不得解释为真实峰值。
 
 ## 第三方边界
 

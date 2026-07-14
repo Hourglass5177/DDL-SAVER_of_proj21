@@ -493,10 +493,10 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 
 | 阶段 | 状态 | 已完成 | 仍需完成 |
 |---|---|---|---|
-| A 数据正确性 | 单卡主路径基本完成 | OffloadingSpec go、canonical CPU owner、stable hash identity、MLT canonical ABI、原生单卡BF16 MLT功能、copy fail-closed、checksum | clean持久化/corruption门禁和多拓扑/模型复验 |
-| B 三级闭环 | 单服务原生与WSL通过 | 原子完整块SSD、restart/corruption单测、三运行自动门禁、40/40 exact recovery | 原生跨服务复用/定点corruption、ENOSPC/cancel/crash长压 |
+| A 数据正确性 | 单卡主路径完成，扩展矩阵待验 | OffloadingSpec go、canonical CPU owner、stable hash identity、MLT canonical ABI、clean原生单卡BF16 auto/on MLT、copy fail-closed、checksum | 多拓扑/模型复验 |
+| B 三级闭环 | clean单卡原生与WSL通过 | 原子完整块SSD、三运行跨服务复用/定点corruption、自愈对账、40/40 exact recovery、单次ENOSPC/publish-window/cancel故障hook | 故障hook原生工件和长压 |
 | C 基线与证据 | 部分完成 | native/APC分离、动态压力、run-scoped JSONL、失败工件、真实completed bytes、commit/dirty/log/manifest | 原生进程GPU峰值、设备I/O、矩阵级manifest和异常分类 |
-| D 策略/压缩/多模型 | 未开始正式收益工作 | 责任和接口边界已确定 | ljx策略、sql压缩、多模型和MLT能力矩阵 |
+| D 策略/压缩/多模型 | 策略接口完成，收益工作未开始 | 统一PolicyCoordinator、真实position/access/shared/dependency/complete/ref和tier信号、store/load/backing真实动作、Ghost反馈与权重遥测 | 原生multi_round功能门禁、APC/recompute成本、ljx策略优化、sql压缩、多模型和MLT能力矩阵 |
 | E 正式实验 | 暂缓 | 无 | 系统稳定后再做重复矩阵和消融 |
 | F 交付 | 未开始冻结 | 文档证据边界已更新 | 三人共同复核最终材料 |
 
@@ -540,7 +540,8 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 
 交付：
 
-- 由 ljx 完成真实 `BlockSignals`、LRU/ARC/GDSF 和在线策略；删除或替换死维度。
+- gzy已完成首版稳定`PolicySignals`/`SAVERDecision`数据合同和真实动作接线；后续合同以`docs/policy-contract.md`为准。
+- 由 ljx 在该合同上完成LRU/ARC/GDSF和在线策略，补APC/recompute成本并校准特征，不直接修改数据生命周期。
 - 由 sql 完成 SSD cold-tier INT8/KIVI、effective codec 和物理压缩比门禁。
 - Qwen3-1.7B、Qwen3-4B 和另一 GQA 模型能力矩阵。
 - 非标准 layout capability detection/fail-fast。

@@ -31,6 +31,10 @@ python -c "import torch, vllm; print('torch', torch.__version__, 'cuda', torch.v
 python -m pytest tests/test_saver -q
 ```
 
+策略层只能通过`docs/policy-contract.md`定义的接口请求store/load/backing/eviction。`multi_round`用于验证真实信号和在线反馈是否执行，不自动构成收益结论。原生功能运行后检查`single_result.json`的`saver.policy_decisions`、`policy_feedback`、`policy_weight_updates`和`policy_feature_summary`；未知信号应显示为unavailable，而不是伪造0。
+
+SSD提供默认关闭、单次触发的功能故障hook：`--saver-ssd-fault-mode enospc_before_write|error_after_publish|cancel_before_load_commit`。它们分别验证写前容量失败、payload原子发布后索引提交前故障、staged load写入CPU前取消。每种模式必须使用新的run/SSD目录单独运行并检查raw JSONL中的failure code、正命中未增加、目标CPU块未被部分修改及restart reconcile；禁止带入正常性能或正式收益配置。
+
 ## WSL2 与 AutoDL 命令差异
 
 ```bash

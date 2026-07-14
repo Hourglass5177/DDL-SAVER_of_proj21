@@ -19,6 +19,7 @@
 | `011-system-audit-remediation.md` | 系统审计整改 | 修复事务/完整性/SSD/metrics并通过WSL真实回填门禁 |
 | `012-data-first-three-tier.md` | 数据优先三级链路 | 收敛CPU所有权、demote-before-drop、SSD完整性和可信runner |
 | `013-native-offload-and-mlt.md` | 原生offload主路径 | 通过OffloadingSpec go/no-go，完成完整块SSD、MLT门禁和干净WSL三级证据 |
+| `014-policy-data-contract.md` | 策略数据合同 | 统一真实信号、动作、Ghost反馈和策略遥测边界 |
 
 ## 使用约定
 

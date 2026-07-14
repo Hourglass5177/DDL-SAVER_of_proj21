@@ -30,6 +30,7 @@
 | 路径 | 用途 |
 |---|---|
 | `docs/design.md` | 架构和设计决策 |
+| `docs/policy-contract.md` | 数据层向策略层提供的信号、动作、反馈和失败合同 |
 | `docs/reproduction.md` | 环境与执行说明 |
 | `docs/contest/` | 本地比赛要求和原始资料 |
 | `docs/progress/` | 稳定阶段报告，供评审和比赛历史引用 |

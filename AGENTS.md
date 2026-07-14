@@ -47,6 +47,7 @@
 - vLLM canonical KV tensor 的 `torch.int8` 可只是底层字节页视图，不等于 FP8/int8 量化。MLT 必须从 `AttentionSpec` 读取逻辑 dtype、量化模式、page geometry 和布局后再建立零拷贝逻辑视图；没有量化配置证据不得把 storage dtype 写成 FP8 结论。
 - legacy `SAVERConnectorV2` 只能使用文档规定的单进程模式。新主路径使用 vLLM shared offload region，但 multiprocess、多 GPU、TP/PP、多 group 在明确矩阵通过前都属于未验证。
 - SAVER external hit 与 vLLM APC/internal `cached_tokens` 必须分开，二者不能互相作为证据。
+- 策略层只通过 `docs/policy-contract.md` 定义的 `PolicySignals` / `SAVERDecision` 请求动作，不直接修改 payload、索引、ref count 或异步任务状态。观测不到的信号使用 `None`，不得用伪造的 0 参与决策或结论。
 - 命中率必须使用物理 token counter，不能从 TTFT 反推。只有经过最大上下文 sweep 验证后才能报告 context-extension ratio。
 - GPU copy 快路径必须保留 fallback 和正确性验证。无法证明精确恢复的快速传输不是命中路径。
 
