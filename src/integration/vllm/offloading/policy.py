@@ -211,7 +211,8 @@ class SAVERPolicyCoordinator:
 
     def finish_request(self, req_id: str) -> None:
         request_length = len(self._lookup_order.get(req_id, ()))
-        for key in self._request_keys.pop(req_id, set()):
+        finished_keys = self._request_keys.pop(req_id, set())
+        for key in finished_keys:
             state = self._states.get(key)
             if state is None:
                 continue
@@ -226,8 +227,11 @@ class SAVERPolicyCoordinator:
         self._lookup_order.pop(req_id, None)
         self._request_positions.pop(req_id, None)
         self._ready_accesses.pop(req_id, None)
+        for key in finished_keys:
+            if key in self._states:
+                self.snapshot(key)
         self._finished_requests += 1
-        if self._finished_requests % 16 == 0:
+        if self._finished_requests % 4 == 0:
             self.emit_feature_summary()
         self._trim_states()
 

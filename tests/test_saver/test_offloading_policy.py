@@ -93,6 +93,18 @@ def test_request_position_and_dependencies_continue_across_store_batches():
     ]
 
 
+def test_request_finish_samples_nonzero_complete_feature():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16)
+    key = _key(19)
+    coordinator.observe_request([key], "r1")
+
+    coordinator.finish_request("r1")
+
+    complete = coordinator.feature_summary()["is_complete"]
+    assert complete["available"] == 1
+    assert complete["nonzero"] == 1
+
+
 def test_lookup_miss_does_not_train_but_ready_block_does():
     coordinator = SAVERPolicyCoordinator(block_tokens=16)
     key = _key(4)
