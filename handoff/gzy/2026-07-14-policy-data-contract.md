@@ -23,7 +23,16 @@
 python -m pytest tests/test_saver -q
 ```
 
-结果：231 passed。覆盖真实position/shared/dependency/complete/ref、scheduler recency时钟、未知成本、miss不训练、Ghost权重更新、fallback、SSD backing跳过/load拒绝、publish后reconcile和取消时staged all-or-nothing。
+结果：232 passed。覆盖真实position/shared/dependency/complete/ref、scheduler recency时钟、未知成本、miss不训练、Ghost权重更新、fallback、SSD backing跳过/load拒绝、publish后reconcile和取消时staged all-or-nothing。
+
+```bash
+SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
+  --smoke --connector-mode saver-offload --wsl \
+  --model Qwen/Qwen3-1.7B \
+  --output-dir tmp/saver-policy-wsl-847745d
+```
+
+clean提交`847745d`：4/4 exact；GPU→CPU 109 blocks；SSD store 54 blocks；`policy_decisions.store.accepted=109`、SSD backing 109、fallback 0。feature summary中`is_complete`117/226、`recency_steps`120/226、dependency/position/CPU/SSD pressure均非零。`mlt_effective=wsl-safe-copy`，没有CPU→GPU/SSD→CPU恢复；reuse/shared/ghost为0是本workload未覆盖，不是策略收益结论。工件位于上述ignored本地目录并含manifest。
 
 ## 证据边界与下一步
 

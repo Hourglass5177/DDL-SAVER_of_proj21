@@ -82,7 +82,7 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 
 clean原生Linux证据已分别完成：`9471389`记录三运行跨服务持久化、首次新store前复用、定点corruption/quarantine和exact自愈；`e963aa2`记录`mlt-mode=auto`的双向MLT strict roundtrip。两者证明当时clean commit上的单卡Qwen3-4B功能，不证明正式性能、多拓扑或多模型。
 
-当前策略数据合同和单次SSD故障hook修改在本地231项单元测试通过，尚未在原生服务复验。仍未完成：正式NVMe长压及故障hook原生工件、多模型/非标准KV group、策略收益、冷层压缩、多GPU/TP/PP以及正式五维矩阵。WSL进程级GPU显存采样不可用，结果中的0不得解释为真实峰值。
+当前策略数据合同和单次SSD故障hook修改在本地232项单元测试通过。clean提交`847745d`的WSL smoke完成4/4 exact、109个GPU→CPU完整块和54个SSD物理发布；feature summary中`is_complete`与`recency_steps`均出现非零值。该顺序/APC主导workload没有external recovery，也没有覆盖reuse/shared/ghost，不能替代原生三级和策略门禁。仍未完成：正式NVMe长压及故障hook原生工件、多模型/非标准KV group、策略收益、冷层压缩、多GPU/TP/PP以及正式五维矩阵。WSL进程级GPU显存采样不可用，结果中的0不得解释为真实峰值。
 
 ## 第三方边界
 

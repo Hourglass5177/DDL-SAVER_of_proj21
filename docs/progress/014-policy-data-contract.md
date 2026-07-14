@@ -12,7 +12,9 @@ run-scoped 指标新增策略 decision/reason/backing、feedback、weight update
 
 ## 验证与边界
 
-提交前本地运行 `python -m pytest tests/test_saver -q`，结果为 231 项通过。新增契约测试覆盖真实位置/共享/完成/ref信号、scheduler recency时钟、未知成本、miss不训练、Ghost权重更新、异常决策fallback、SSD backing跳过和load拒绝，以及发布后故障reconcile和load取消不部分写入。
+提交前本地运行 `python -m pytest tests/test_saver -q`，结果为 232 项通过。新增契约测试覆盖真实位置/共享/完成/ref信号、scheduler recency时钟、未知成本、miss不训练、Ghost权重更新、异常决策fallback、SSD backing跳过和load拒绝，以及发布后故障reconcile和load取消不部分写入。
+
+clean提交`847745d`在WSL、Qwen3-1.7B、prefix_reuse smoke下完成4/4 exact、109个GPU→CPU完整块和54个SSD物理发布，策略无fallback；`is_complete`和`recency_steps`分别有117/226和120/226次非零采样。该workload没有external recovery，reuse/shared/ghost也未覆盖，只证明真实服务初始化、store/backing动作和特征发布。
 
 这证明接口和局部动作合同，不证明原生服务回归或策略性能收益。下一门禁是在clean原生Linux上运行 off/auto 三级 strict gate 和 `multi_round` 策略功能工件，确认 exact、物理链路、特征非零、decision/feedback/weight事件同时成立。正式 LRU/ARC/策略收益消融仍在系统稳定和成本信号校准之后执行。
 
