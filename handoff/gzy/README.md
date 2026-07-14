@@ -4,6 +4,7 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-14-autodl-native-offload.md](2026-07-14-autodl-native-offload.md) | 原生Linux三级链路验证、MLT分类、SSD持久化/corruption和诊断性能 |
 | [2026-07-14-native-offload-mlt.md](2026-07-14-native-offload-mlt.md) | 原生OffloadingSpec主路径、完整块SSD、MLT门禁和干净WSL三级证据 |
 | [2026-07-13-autodl-validation-prompt.md](2026-07-13-autodl-validation-prompt.md) | 发给云端DeepSeek Agent的完整数据门禁与报告提示词 |
 | [2026-07-13-data-first-remediation.md](2026-07-13-data-first-remediation.md) | 数据所有权、三级链路、benchmark证据和WSL连续门禁整改 |
