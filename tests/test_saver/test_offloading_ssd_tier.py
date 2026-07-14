@@ -135,6 +135,16 @@ def test_ssd_capacity_evicts_oldest_complete_file(tmp_path):
     assert tier.lookup(keys[2], ReqContext("new")) is True
     tier.shutdown()
 
+    events = [
+        json.loads(line)
+        for path in (tmp_path / "metrics").glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    evictions = [event for event in events if event["event"] == "ssd_evict_complete"]
+    assert evictions[-1]["key_id"].startswith(bytes([1]).hex())
+    assert evictions[-1]["blocks"] == 1
+    assert evictions[-1]["bytes"] == encoded_size
+
 
 def test_restart_removes_partial_temp_and_quarantines_bad_orphan(tmp_path):
     rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
@@ -192,6 +202,38 @@ def test_duplicate_store_does_not_report_physical_payload_bytes(tmp_path):
     assert events[-1]["attempted_blocks"] == 1
     assert events[-1]["completed_blocks"] == 0
     assert events[-1]["bytes"] == 0
+    assert events[-1]["attempted_key_ids"] == events[-1]["key_ids"]
+    assert events[-1]["completed_key_ids"] == []
+    assert events[-1]["skipped_existing_key_ids"] == events[-1]["key_ids"]
+
+
+def test_ssd_events_identify_exact_completed_load_and_store_keys(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(25)
+    tier = _tier(tmp_path, rows)
+    tier.submit_store(_job(1, key, 0, False))
+    assert _wait(tier, 1).success
+    rows[2].fill(0)
+    tier.submit_load(_job(2, key, 2, True))
+    assert _wait(tier, 2).success
+    tier.shutdown()
+
+    events = [
+        json.loads(line)
+        for path in (tmp_path / "metrics").glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if '"event":"ssd_' in line
+    ]
+    store = next(event for event in events if event["event"] == "ssd_store_complete")
+    load = next(event for event in events if event["event"] == "ssd_load_complete")
+    published = next(
+        event for event in events if event["event"] == "ssd_store_published"
+    )
+    assert store["completed_key_ids"] == store["attempted_key_ids"]
+    assert store["skipped_existing_key_ids"] == []
+    assert published["key_id"] == store["completed_key_ids"][0]
+    assert load["completed_key_ids"] == load["attempted_key_ids"]
+    assert load["skipped_existing_key_ids"] == []
 
 
 def test_enospc_store_does_not_publish_index_or_file(tmp_path, monkeypatch):

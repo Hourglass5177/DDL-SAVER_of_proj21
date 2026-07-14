@@ -49,6 +49,8 @@ class _JobOutcome:
     failure_code: str = ""
     failed_key: str = ""
     quarantined: bool = False
+    completed_keys: tuple[str, ...] = ()
+    skipped_existing_keys: tuple[str, ...] = ()
 
 
 def _canonical_json(value: object) -> bytes:
@@ -324,12 +326,19 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 victim = next((row for row in rows if row[0] not in exclusions), None)
                 if victim is None:
                     return False
-                key, relpath, _ = victim
+                key, relpath, file_size = victim
                 victim_path = self._absolute_path(relpath)
                 victim_path.unlink(missing_ok=True)
                 self._fsync_dir(victim_path.parent)
                 self._db.execute("DELETE FROM blocks WHERE key = ?", (key,))
                 self._db.commit()
+                self._metrics.record(
+                    "ssd_evict_complete",
+                    success=True,
+                    key_id=key,
+                    blocks=1,
+                    bytes=int(file_size),
+                )
             self._reserved_bytes += required
             return True
 
@@ -415,6 +424,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         completed_bytes = 0
         failure_code = ""
         failed_key = ""
+        completed_keys: list[str] = []
+        skipped_existing_keys: list[str] = []
         for key, block_id in zip(job.keys, job.block_ids):
             key_text = _key_text(key)
             tmp: Path | None = None
@@ -423,6 +434,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     "SELECT relpath FROM blocks WHERE key = ?", (key_text,)
                 ).fetchone()
             if existing is not None and self._absolute_path(existing[0]).is_file():
+                skipped_existing_keys.append(key_text)
                 continue
             try:
                 offset = int(block_id) * self._block_size
@@ -452,6 +464,14 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     self._db.commit()
                 completed_blocks += 1
                 completed_bytes += len(payload)
+                completed_keys.append(key_text)
+                self._metrics.record(
+                    "ssd_store_published",
+                    success=True,
+                    key_id=key_text,
+                    blocks=1,
+                    bytes=len(payload),
+                )
             except Exception as exc:
                 success = False
                 failure_code = failure_code or self._failure_code(exc)
@@ -468,6 +488,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             completed_bytes=completed_bytes,
             failure_code=failure_code,
             failed_key=failed_key,
+            completed_keys=tuple(completed_keys),
+            skipped_existing_keys=tuple(skipped_existing_keys),
         )
 
     def submit_load(self, job_metadata: JobMetadata) -> None:
@@ -537,6 +559,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 attempted_blocks=len(job.keys),
                 completed_blocks=len(staged),
                 completed_bytes=sum(len(payload) for _, payload in staged),
+                completed_keys=tuple(_key_text(key) for key in job.keys),
             )
         except Exception as exc:
             return _JobOutcome(
@@ -572,6 +595,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     bytes=outcome.completed_bytes,
                     completed_bytes=outcome.completed_bytes,
                     key_ids=sorted(keys),
+                    attempted_key_ids=sorted(keys),
+                    completed_key_ids=list(outcome.completed_keys),
+                    skipped_existing_key_ids=list(outcome.skipped_existing_keys),
                     failure_code=outcome.failure_code,
                     failed_key=outcome.failed_key,
                     quarantined=outcome.quarantined,

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -127,6 +129,113 @@ def _successful_loads(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+def _event_key_ids(event: dict[str, Any], field: str) -> tuple[str, ...]:
+    value = event.get(field, [])
+    if not isinstance(value, list):
+        raise AssertionError(f"{event.get('event')}: {field} must be a list")
+    keys = tuple(str(key) for key in value)
+    if len(keys) != len(set(keys)):
+        raise AssertionError(f"{event.get('event')}: {field} contains duplicate keys")
+    return keys
+
+
+def _completed_key_ids(event: dict[str, Any]) -> tuple[str, ...]:
+    completed = int(event.get("completed_blocks", 0) or 0)
+    if "completed_key_ids" in event:
+        keys = _event_key_ids(event, "completed_key_ids")
+        if len(keys) != completed:
+            raise AssertionError(
+                f"{event.get('event')}: completed key/count mismatch "
+                f"({len(keys)} != {completed})"
+            )
+        return keys
+    if completed == 0:
+        return ()
+    attempted = _event_key_ids(event, "key_ids")
+    attempted_blocks = int(event.get("attempted_blocks", len(attempted)) or 0)
+    if event.get("success") is True and completed == attempted_blocks == len(attempted):
+        return attempted
+    raise AssertionError(
+        f"{event.get('event')}: exact completed_key_ids telemetry is required"
+    )
+
+
+def _reconcile_persistence_events(
+    initial_keys: set[str],
+    events: list[dict[str, Any]],
+    final_keys: set[str],
+    final_file_count: int,
+) -> dict[str, int]:
+    ledger = set(initial_keys)
+    completed_store_count = 0
+    skipped_existing_count = 0
+    evicted_count = 0
+    rejected_count = 0
+
+    for event in events:
+        name = event.get("event")
+        if name == "ssd_evict_complete" and event.get("success") is True:
+            key = str(event.get("key_id", ""))
+            if not key or key not in ledger:
+                raise AssertionError("SSD eviction did not reference a present key")
+            ledger.remove(key)
+            evicted_count += 1
+        elif name == "ssd_load_rejected":
+            key = str(event.get("key_id", ""))
+            if key:
+                ledger.discard(key)
+                rejected_count += 1
+        elif name == "ssd_store_published" and event.get("success") is True:
+            key = str(event.get("key_id", ""))
+            if not key:
+                raise AssertionError("SSD publication did not identify its key")
+            if key in ledger:
+                raise AssertionError(
+                    "SSD store reported new physical publication for existing key: "
+                    + key
+                )
+            ledger.add(key)
+            completed_store_count += 1
+        elif name == "ssd_store_complete":
+            skipped = _event_key_ids(event, "skipped_existing_key_ids")
+            skipped_existing_count += len(skipped)
+
+    published = Counter(
+        str(event.get("key_id"))
+        for event in events
+        if event.get("event") == "ssd_store_published"
+        and event.get("success") is True
+    )
+    completed = Counter(
+        key
+        for event in events
+        if event.get("event") == "ssd_store_complete"
+        for key in _completed_key_ids(event)
+    )
+    if published != completed:
+        raise AssertionError(
+            "SSD physical publication events do not match completed store keys"
+        )
+
+    if ledger != final_keys:
+        raise AssertionError(
+            "SSD event ledger does not match the final index "
+            f"(event_only={len(ledger - final_keys)}, "
+            f"index_only={len(final_keys - ledger)})"
+        )
+    if final_file_count != len(final_keys):
+        raise AssertionError(
+            "SSD file/index mismatch "
+            f"({final_file_count} files != {len(final_keys)} indexed keys)"
+        )
+    return {
+        "completed_store_count": completed_store_count,
+        "skipped_existing_count": skipped_existing_count,
+        "evicted_count": evicted_count,
+        "rejected_count": rejected_count,
+    }
+
+
 def _assert_exact(result: dict[str, Any], name: str) -> None:
     if result.get("phase", {}).get("num_errors") != 0:
         raise AssertionError(f"{name}: request errors were reported")
@@ -169,7 +278,7 @@ def _write_manifest(root: Path) -> Path:
     return manifest
 
 
-def main() -> None:
+def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--model-path")
@@ -186,19 +295,17 @@ def main() -> None:
     parser.add_argument("--hash-seed", default="0")
     parser.add_argument("--port", type=int, default=18910)
     parser.add_argument("--wsl", action="store_true")
-    args = parser.parse_args()
+    return parser.parse_args()
 
-    args.output_root = args.output_root.resolve()
-    args.ssd_root = args.ssd_root.resolve()
-    _require_empty(args.output_root)
-    _require_empty(args.ssd_root)
+
+def _execute(args: argparse.Namespace, report: dict[str, Any]) -> None:
+    commands = report["commands"]
+
     corrupt_root = args.output_root / "corrupt-ssd"
 
     run1 = args.output_root / "run1-populate"
     run2 = args.output_root / "run2-restart"
     run_corrupt = args.output_root / "run3-corrupt"
-    commands: list[list[str]] = []
-
     command = _command(args, run1, args.ssd_root)
     commands.append(command)
     _run(command, args.output_root / "run1.runner.log", args.hash_seed)
@@ -209,9 +316,16 @@ def main() -> None:
     run1_loads = _successful_loads(_events(run1))
     if not run1_loads:
         raise AssertionError("run1 did not promote any SSD block")
-    target_keys = set(run1_loads[-1].get("key_ids", []))
+    target_keys = set(_completed_key_ids(run1_loads[-1]))
     if not target_keys:
-        raise AssertionError("run1 SSD load event did not record key_ids")
+        raise AssertionError("run1 SSD load event did not record completed_key_ids")
+    report.update(
+        {
+            "completed_stage": "run1-populate",
+            "run1_key_count": len(run1_keys),
+            "run1_file_count": run1_file_count,
+        }
+    )
     shutil.copytree(args.ssd_root, corrupt_root)
 
     command = _command(args, run2, args.ssd_root)
@@ -224,20 +338,40 @@ def main() -> None:
     stores2 = [
         event
         for event in events2
-        if event.get("event") == "ssd_store_complete"
-        and int(event.get("completed_blocks", 0) or 0) > 0
+        if event.get("event") == "ssd_store_published"
+        and event.get("success") is True
     ]
     if not loads2:
         raise AssertionError("run2 did not load a persisted SSD block")
     if stores2 and int(loads2[0]["timestamp_ns"]) >= int(stores2[0]["timestamp_ns"]):
         raise AssertionError("run2 SSD load did not precede this run's first store")
-    loaded_keys2 = {key for event in loads2 for key in event.get("key_ids", [])}
-    if not (loaded_keys2 & run1_keys):
+    loaded_keys2 = {key for event in loads2 for key in _completed_key_ids(event)}
+    reused_keys2 = loaded_keys2 & run1_keys
+    if not reused_keys2:
         raise AssertionError("run2 loaded keys do not intersect run1 persisted keys")
-    if _saver_files(args.ssd_root) != run1_file_count:
-        raise AssertionError("identical restart workload created duplicate SSD files")
+    _, run2_keys = _index(args.ssd_root)
+    run2_file_count = _saver_files(args.ssd_root)
+    reconciliation = _reconcile_persistence_events(
+        run1_keys, events2, run2_keys, run2_file_count
+    )
     if int(result2.get("saver", {}).get("external_hit_tokens", 0)) <= 0:
         raise AssertionError("run2 reported no physical external hit tokens")
+    report.update(
+        {
+            "completed_stage": "run2-restart",
+            "run2_key_count": len(run2_keys),
+            "run2_file_count": run2_file_count,
+            "run2_first_load_timestamp_ns": int(loads2[0]["timestamp_ns"]),
+            "run2_first_store_timestamp_ns": (
+                int(stores2[0]["timestamp_ns"]) if stores2 else None
+            ),
+            "run2_reused_key_count": len(reused_keys2),
+            "run2_external_hit_tokens": int(
+                result2.get("saver", {}).get("external_hit_tokens", 0)
+            ),
+            "run2_reconciliation": reconciliation,
+        }
+    )
 
     corrupt_key = sorted(target_keys)[0]
     corrupted_path = _corrupt_key(corrupt_root, corrupt_key)
@@ -260,34 +394,57 @@ def main() -> None:
     quarantine = list(corrupt_root.glob("*/quarantine/*.bad"))
     if not quarantine:
         raise AssertionError("corrupt SSD block was not preserved in quarantine")
+    report.update(
+        {
+            "status": "passed",
+            "completed_stage": "run3-corrupt",
+            "corrupt_key": corrupt_key,
+            "corrupted_path": str(corrupted_path),
+            "quarantine_files": [str(path) for path in quarantine],
+            "exact_match": [
+                result1["validation"]["exact_match"],
+                result2["validation"]["exact_match"],
+                result3["validation"]["exact_match"],
+            ],
+        }
+    )
 
-    report = {
-        "schema_version": 1,
-        "status": "passed",
+
+def main() -> None:
+    args = _parse_args()
+    args.output_root = args.output_root.resolve()
+    args.ssd_root = args.ssd_root.resolve()
+    _require_empty(args.output_root)
+    _require_empty(args.ssd_root)
+    report: dict[str, Any] = {
+        "schema_version": 2,
+        "status": "running",
+        "completed_stage": "initialized",
         "python_hash_seed": args.hash_seed,
-        "commands": commands,
-        "run1_key_count": len(run1_keys),
-        "run1_file_count": run1_file_count,
-        "run2_first_load_timestamp_ns": int(loads2[0]["timestamp_ns"]),
-        "run2_first_store_timestamp_ns": (
-            int(stores2[0]["timestamp_ns"]) if stores2 else None
-        ),
-        "run2_reused_key_count": len(loaded_keys2 & run1_keys),
-        "corrupt_key": corrupt_key,
-        "corrupted_path": str(corrupted_path),
-        "quarantine_files": [str(path) for path in quarantine],
-        "exact_match": [
-            result1["validation"]["exact_match"],
-            result2["validation"]["exact_match"],
-            result3["validation"]["exact_match"],
-        ],
+        "commands": [],
     }
-    (args.output_root / "persistence_gate.json").write_text(
+    failure: Exception | None = None
+    try:
+        _execute(args, report)
+    except Exception as exc:
+        failure = exc
+        report.update(
+            {
+                "status": "failed",
+                "error_type": type(exc).__name__,
+                "error": str(exc),
+                "traceback": traceback.format_exc(),
+            }
+        )
+    report_path = args.output_root / "persistence_gate.json"
+    report_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     manifest = _write_manifest(args.output_root)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     print(f"Manifest: {manifest}")
+    if failure is not None:
+        raise failure
 
 
 if __name__ == "__main__":
