@@ -4,6 +4,7 @@
 
 | 条目 | 范围 |
 |---|---|
+| [../../docs/analysis/2026-07-14-native-auto-strict-gate.md](../../docs/analysis/2026-07-14-native-auto-strict-gate.md) | clean原生Linux `auto` MLT双向物理硬门禁报告 |
 | [2026-07-14-physical-evidence-gates.md](2026-07-14-physical-evidence-gates.md) | Codex事件复核纠偏、三级/MLT物理硬门禁和持久化终态验证 |
 | [2026-07-14-native-p0-clean-rerun.md](2026-07-14-native-p0-clean-rerun.md) | clean原生P0结果及Codex复核后的有效证据边界 |
 | [2026-07-14-native-p0-clean-rerun-prompt.md](2026-07-14-native-p0-clean-rerun-prompt.md) | 当前云端DeepSeek任务书：clean持久化/corruption与MLT P0复验 |

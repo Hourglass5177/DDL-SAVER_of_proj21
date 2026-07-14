@@ -37,6 +37,8 @@ SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
 
 clean原生Linux工件`tmp/native-p0-clean-20260714-200632/`进一步确认：off模式17/17 exact、194 demote、8 promote、128 external tokens；持久化run2总复用112个run1 key，其中94个在首次新物理store前完成；corruption旧payload被拒绝/隔离后有效重发布。BF16 `mlt-mode=on`完成MLT D2H/H2D和128 external tokens；`auto`只有MLT D2H且external为0，不能算双向通过。
 
+修复证据门禁后的commit `c4316ec`又以`--require-mlt-roundtrip`复验`auto`：194个MLT D2H block、8个MLT H2D block、128 external tokens、17/17 exact，12项物理谓词全部通过。旧run失败仍保留，不能用新通过覆盖为历史telemetry错误。
+
 ## 阶段边界
 
 现有结果证明单卡、单KV group、Qwen、BF16主路径功能，不证明MLT或NVMe性能收益及正式系统开销。WSL按进程GPU显存采样仍不可用；`wsl-safe-copy`不是MLT性能结果。多进程/多GPU/多KV group、多模型、ENOSPC/short-write/cancel/crash长压、`auto`双向复验、策略收益和在线压缩仍待后续阶段。

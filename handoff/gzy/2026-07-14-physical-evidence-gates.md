@@ -23,5 +23,6 @@ python -m pytest tests/test_saver -q
 ## 证据边界与下一步
 
 - 旧clean工件仍可证明`on`双向MLT和off三级闭环；不能证明`auto`双向MLT或性能收益。
-- 代码提交并同步云端后，先只重跑`auto + --require-mlt-roundtrip`。若失败，保留failed工件并按vLLM offloading生命周期定位，不允许把exact、promote或D2H重新解释为通过。
+- 云端已在clean commit `c4316ec`重跑`auto + --require-mlt-roundtrip`：17/17 exact，D2H/H2D分别为194/8个MLT block，demote/promote=194/8，external=128，SSD读写非零，12项硬门禁全部通过，manifest校验通过。
+- 原始工件：`/root/proj21/tmp/native-auto-strict-20260714-c4316ec/`；长期报告：`docs/analysis/2026-07-14-native-auto-strict-gate.md`。
 - 功能硬门禁稳定前不进入MLT性能对照、策略消融或压缩收益测试。

@@ -5,7 +5,7 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)、[系统审计](docs/analysis/2026-07-13-system-audit.md)和[最新 clean P0 原生复验](docs/analysis/2026-07-14-native-p0-clean-rerun.md)为准。commit `22cd883` 的 clean 原生 Linux 工件确认了 off 模式 GPU→CPU→SSD→CPU→GPU 闭环、跨服务复用和定点 corruption fail-closed；`mlt-mode=on`还确认了BF16逻辑布局下双向MLT。Codex事件复核同时发现：`auto`运行只有MLT D2H、没有CPU→GPU完成事件，exact来自重算，不能写成双向MLT通过；run2总复用112个key，其中94个发生在本轮首次新物理store之前。
+当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)、[系统审计](docs/analysis/2026-07-13-system-audit.md)、[clean P0 原生复验](docs/analysis/2026-07-14-native-p0-clean-rerun.md)和[MLT auto双向硬门禁](docs/analysis/2026-07-14-native-auto-strict-gate.md)为准。commit `22cd883` 的clean工件确认了off模式GPU→CPU→SSD→CPU→GPU闭环、跨服务复用、定点corruption fail-closed和`mlt-mode=on`双向MLT；事件复核更正了旧`auto`单向误报及复用时序数量。修复后的commit `c4316ec`使用机器硬门禁重新确认`auto`的MLT D2H/H2D、128 external tokens和exact recovery，仍不构成性能收益或多拓扑证据。
 
 **队伍名：** MustSaveDDL，华中科技大学
 
@@ -437,7 +437,7 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 3. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。
 4. **多模型和硬件覆盖有限**：当前功能证据集中在Qwen与NVIDIA环境，未能证明通用平台支持。
 5. **策略消融未完成**：Ghost/FTRL、准入和强制驱逐已有开关，但缺少同条件原生Linux矩阵来量化组件贡献。
-6. **MLT环境与ABI差异**：MLT默认`auto`并要求能力门禁和启动自检；canonical二维`torch.int8`只是字节页，不等于FP8。WSL effective engine为`wsl-safe-copy`；clean原生Linux单卡BF16的`on`已见双向MLT，`auto`本轮只见D2H，仍须用新的双向硬门禁复验，性能、多布局和多拓扑不能外推。
+6. **MLT环境与ABI差异**：MLT默认`auto`并要求能力门禁和启动自检；canonical二维`torch.int8`只是字节页，不等于FP8。WSL effective engine为`wsl-safe-copy`；clean原生Linux单卡BF16的`auto/on`已分别由双向物理事件通过，但性能、多布局和多拓扑不能外推。
 7. **跨服务持久化**：显式SSD root必须配合server启动前固定`PYTHONHASHSEED`和namespace身份。run2允许在复用旧key后继续持久化其他逻辑块；门禁按completed/skipped/evicted/rejected事件重放集合并核对索引与文件，corruption后还必须证明目标key缺席或已被有效重发布，不能用文件数、exact或quarantine单项代替。
 
 ### 可改进方向

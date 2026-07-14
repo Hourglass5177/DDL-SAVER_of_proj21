@@ -16,7 +16,7 @@
 >
 > 2026-07-14 复核更正：旧AutoDL单服务原生三级闭环有效，但其跨重启SSD复用和corruption结论无效；canonical `torch.int8`也被误判为FP8。提交`0abac5b`已修复稳定hash身份、canonical MLT adapter、SSD完成量/失败遥测和三运行持久化门禁，本地201项单测通过；提交前同内容的dirty WSL工作树完成40/40 exact三级回归，只作开发证据。原生Linux MLT、跨重启复用和定点corruption必须在clean提交上重新验收，验收前继续暂缓策略/压缩/性能消融。
 
-> 2026-07-14 clean原生复验更新：单卡BF16的`mlt-mode=on`通过CUDA guard、双向MLT事件和exact external recovery；`auto`只有MLT D2H而没有H2D完成事件，不能算双向通过。三运行持久化/corruption门禁已通过；run2总复用112个run1 key，其中94个在本轮首次新物理store前完成。runner现以物理三级闭环和MLT双向硬门禁判定结果；完成`auto`复验前仍不进入策略、压缩或正式性能消融。
+> 2026-07-14 clean原生复验更新：单卡BF16的`mlt-mode=on`通过CUDA guard、双向MLT事件和exact external recovery；旧`auto`只有MLT D2H而没有H2D完成事件，已按失败更正。三运行持久化/corruption门禁已通过；run2总复用112个run1 key，其中94个在本轮首次新物理store前完成。commit `c4316ec`新增物理硬门禁后重新确认`auto`双向MLT、128 external tokens和exact recovery；仍不进入策略、压缩或正式性能消融。
 
 ## 1. 执行摘要
 
@@ -676,4 +676,4 @@ P2 不得挤占 P0 的正确性、证据和交付时间。
 8. 压缩结果记录实际生效 codec、物理压缩比、质量和端到端成本。
 9. README、设计、复现、PPT、视频、AI披露和引用使用同一证据集。
 
-在这些门禁完成前，最准确的项目陈述是：DDL-SAVER已通过vLLM公开OffloadingSpec实现完整CPU KV block的外部保存、SSD降级、提升和GPU回填，并在WSL及clean原生Linux完成真实模型三级功能闭环；原生单卡BF16的`mlt-mode=on`已观察到双向MLT和exact external recovery，三运行跨服务持久化/corruption也已通过事件级复核。`auto`的最近一次clean运行只有MLT D2H、没有H2D，须用双向硬门禁复验；正式性能、多拓扑、自适应策略收益、在线压缩、多模型、完整故障注入和跨平台能力仍处于决赛开发与验证阶段。
+在这些门禁完成前，最准确的项目陈述是：DDL-SAVER已通过vLLM公开OffloadingSpec实现完整CPU KV block的外部保存、SSD降级、提升和GPU回填，并在WSL及clean原生Linux完成真实模型三级功能闭环；原生单卡BF16的`mlt-mode=auto/on`已分别观察到双向MLT和exact external recovery，三运行跨服务持久化/corruption也已通过事件级复核。正式性能、多拓扑、自适应策略收益、在线压缩、多模型、完整故障注入和跨平台能力仍处于决赛开发与验证阶段。
