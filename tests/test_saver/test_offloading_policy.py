@@ -177,6 +177,7 @@ def test_eviction_ghost_hit_updates_the_scoring_weights():
 
     assert not np.array_equal(before, after)
     assert sum(coordinator.eviction_engine.ghosts.get_ghost_counts().values()) > 0
+    assert coordinator.snapshot(key).reuse_count == 1
 
 
 def test_eviction_recency_uses_scheduler_step_clock():

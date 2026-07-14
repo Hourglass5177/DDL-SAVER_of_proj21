@@ -184,12 +184,13 @@ class SAVERPolicyCoordinator:
         might_be_ghost = key in self.eviction_engine.ghosts.evicted_registry
         before = self._weight_snapshot() if might_be_ghost else None
         state.access_count += 1
-        state.reuse_count += int(reused)
         state.last_access_step = self._step
         ghost_hit = self.eviction_engine.on_access(key, self._meta(state))
+        effective_reuse = reused or ghost_hit
+        state.reuse_count += int(effective_reuse)
         self.engine.record_feedback(
             self.key_text(key),
-            reused=reused,
+            reused=effective_reuse,
             ghost_hit=ghost_hit,
         )
         after = self._weight_snapshot() if ghost_hit else None
@@ -197,7 +198,9 @@ class SAVERPolicyCoordinator:
             "policy_feedback",
             key_id=self.key_text(key),
             feedback=(
-                "ghost_hit" if ghost_hit else ("reuse" if reused else "access")
+                "ghost_hit"
+                if ghost_hit
+                else ("reuse" if effective_reuse else "access")
             ),
             success=True,
         )
@@ -231,8 +234,7 @@ class SAVERPolicyCoordinator:
             if key in self._states:
                 self.snapshot(key)
         self._finished_requests += 1
-        if self._finished_requests % 4 == 0:
-            self.emit_feature_summary()
+        self.emit_feature_summary()
         self._trim_states()
 
     def advance_step(self) -> None:
