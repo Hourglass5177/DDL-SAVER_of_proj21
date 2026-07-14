@@ -14,10 +14,12 @@
 - admission改为logical key级sticky decision；replacement遵守vLLM ref/protected规则；指标按run/role/PID分片，区分scheduler ready、CPU→GPU成功token和SSD成功block。
 - runner默认、主矩阵和context sweep切换到`saver-offload`；`saver-v2-legacy`仅保留兼容和未迁移压缩实验。
 - OOM预检不再假设外部prefix只占decode GPU空间；所有模式按完整活跃context+output计算GPU block下限，context extension只能来自成功且exact的实测边界。
+- runner新增`--require-offload-roundtrip`和`--require-mlt-roundtrip`硬门禁，只有GPU→CPU、SSD双向I/O、SSD→CPU、CPU→GPU、external token和exact全部满足才发布功能通过；MLT还要求两方向成功事件的effective engine均为`mlt`。
+- 三运行持久化门禁区分总复用和首次新store前复用，并验证corruption后目标key最终缺席或已被有效重发布。
 
 ## 验证
 
-代码提交：`81888b3`；证据身份修复：`a6ed2eb`。
+首版代码提交：`81888b3`；证据身份修复：`a6ed2eb`；clean原生Linux数据面提交：`22cd883`。
 
 ```bash
 python -m pytest tests/test_saver -q
@@ -33,6 +35,8 @@ SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
 
 干净提交结果：40/40、`exact_match=true`、429个GPU→CPU完整block、429个SSD store、8个SSD load/promotion、8个CPU→GPU block、128 external hit tokens；SSD读14,680,064 bytes、写787,218,432 bytes，`metrics_git_commit=a6ed2eb...`、`metrics_git_dirty=false`。工件只在本地`tmp/`，不提交大型原始日志。
 
+clean原生Linux工件`tmp/native-p0-clean-20260714-200632/`进一步确认：off模式17/17 exact、194 demote、8 promote、128 external tokens；持久化run2总复用112个run1 key，其中94个在首次新物理store前完成；corruption旧payload被拒绝/隔离后有效重发布。BF16 `mlt-mode=on`完成MLT D2H/H2D和128 external tokens；`auto`只有MLT D2H且external为0，不能算双向通过。
+
 ## 阶段边界
 
-该结果是WSL功能门禁，不证明原生Linux MLT性能、NVMe收益或正式系统开销。WSL按进程GPU显存采样仍不可用；`wsl-safe-copy`不是MLT性能结果。跨服务SSD复用、多进程/多GPU/多KV group、多模型、ENOSPC/cancel/crash长压、策略收益和在线压缩仍待后续阶段。
+现有结果证明单卡、单KV group、Qwen、BF16主路径功能，不证明MLT或NVMe性能收益及正式系统开销。WSL按进程GPU显存采样仍不可用；`wsl-safe-copy`不是MLT性能结果。多进程/多GPU/多KV group、多模型、ENOSPC/short-write/cancel/crash长压、`auto`双向复验、策略收益和在线压缩仍待后续阶段。

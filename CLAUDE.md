@@ -55,7 +55,7 @@
 - 每个结论都要记录环境、commit、模型、connector mode、workload、关键参数、重复次数、原始工件位置和已知限制。
 - 先报告绝对指标：cold/warm TTFT、吞吐、正确性、external hit block/token、上下文能力、CPU RSS、GPU 增量、SSD I/O、启动时间。比例不能掩盖更差的绝对值。
 - 按上下文长度和压力档位分层，不得只依赖总体均值。
-- `SAVER_LOAD_VERIFY=1` 只证明功能路径，不能作为正常性能配置。
+- `SAVER_LOAD_VERIFY=1` 只是功能配置标签和 legacy SAVER-first 开关；它不会强制主 `saver-offload` 生命周期发生外部恢复。主路径必须同时使用 `--require-offload-roundtrip`，MLT 双向证据必须使用 `--require-mlt-roundtrip`，并由物理事件通过门禁；该环境变量不能作为正常性能配置。
 - 单元测试只能证明局部行为，不能证明真实 vLLM 恢复、SSD 持久性或性能收益。APC-first 历史结果在 external telemetry 为零时不能证明 SAVER 回填。
 - 原生 Linux 是最终性能证据的权威环境。WSL 仅用于带规定参数的 smoke 和回归。
 - 跨进程指标必须 run-scoped 并原子发布，不得使用旧的固定路径 metrics 作为证据。
@@ -81,13 +81,15 @@
 python -m pytest tests/test_saver -q
 ```
 
-WSL 功能 smoke：
+WSL 启动与正确性 smoke（不单独证明三级恢复）：
 
 ```bash
 /usr/lib/wsl/lib/nvidia-smi
-SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
+ SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
   --smoke --connector-mode saver-offload --wsl --model Qwen/Qwen3-1.7B
 ```
+
+三级恢复使用能制造真实压力的 workload，并添加 `--require-offload-roundtrip`；MLT 双向恢复改用 `--require-mlt-roundtrip`。门禁失败必须保留失败工件，不能以 `exact_match` 或 `promote_count` 单项代替。
 
 只能终止由本 runner 记录且 PID、创建时间和仓库所有权一致的 benchmark 进程组。默认禁止全局按进程名或整个 GPU 设备清理。无法完成的验证必须记录原因，不能伪装成通过。
 
@@ -153,9 +155,9 @@ SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
 必须按顺序执行，正确性失败时不得继续后续收益测试：
 
 1. 在目标推理环境运行 `python -m pytest tests/test_saver -q`。
-2. 使用实际存在的本地模型运行原生 Linux `saver-offload` 短功能 smoke，设置 `SAVER_LOAD_VERIFY=1`，云端禁止添加 `--wsl`。
-3. 运行 `tier_stress`：GPU budget 要足以启动 vLLM，SAVER CPU pool 要刻意较小，SSD pool 要有界。根据当次 `num_gpu_blocks` 和 KV geometry 校准，不能通过触发 vLLM 最大请求启动检查失败来制造 SSD 压力。
-4. 在完全相同的单 GPU、单模型配置上依次运行 `--mlt-mode off`、`auto`、`on`。`off` 建立 native-copy 正确性；`auto` 必须记录 requested/effective engine 和 fallback reason；`on` 必须通过 CUDA guard roundtrip 和 exact recovery，否则应明确失败。`on` 失败是证据，不能把 fallback 报成 MLT。
+2. 使用实际存在的本地模型运行原生 Linux `saver-offload` 短 smoke；`SAVER_LOAD_VERIFY=1` 只标记功能配置，云端禁止添加 `--wsl`，也不得把 smoke 单独写成三级恢复证据。
+3. 运行 `tier_stress` 并添加 `--require-offload-roundtrip`：GPU budget 要足以启动 vLLM，SAVER CPU pool 要刻意较小，SSD pool 要有界。根据当次 `num_gpu_blocks` 和 KV geometry 校准，不能通过触发 vLLM 最大请求启动检查失败来制造 SSD 压力。
+4. 在完全相同的单 GPU、单模型配置上依次运行 `--mlt-mode off`、`auto`、`on`。`off` 使用 `--require-offload-roundtrip` 建立 native-copy 正确性；`auto/on` 使用 `--require-mlt-roundtrip`，必须记录 requested/effective engine，并由 D2H、H2D 两方向成功事件同时通过。`on` 失败是证据，不能把 fallback 报成 MLT。
 5. 每个成功功能运行必须同时满足：零请求错误、`exact_match=true`、`demote_count>0`、`promote_count>0`、SSD physical read/write bytes 均大于零、SAVER physical external-hit tokens 大于零、run ID 一致、commit 正确、dirty 与实际一致。APC counter 不满足这些门禁。
 6. 三种传输模式分类后，用固定显式 `--saver-ssd-root` 验证服务重启复用，再验证 corruption/reconciliation。ENOSPC、short-write、cancel、crash、queue saturation 只能通过已有安全 hook 测试；没有 hook 就记录缺口，不得伪造结果。
 7. 功能稳定后，才可在关闭 `SAVER_LOAD_VERIFY` 的情况下做少量诊断对照，定位 GPU→CPU、CPU→SSD、SSD→CPU、CPU→GPU、队列和 scheduler wait 成本。这不是正式性能或消融结论。

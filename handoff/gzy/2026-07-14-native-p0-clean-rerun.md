@@ -6,12 +6,12 @@
 
 ## 关键结果
 
-### 全部通过
+### Codex复核后的有效结论
 
 - **单元测试**：208 passed（含新增 7 项持久化集合测试）
 - **clean off 三级基线**：17/17 exact, demote=194, promote=8, external=128, dirty=false
-- **三运行持久化与定点 corruption**：`persistence_gate.json` status=**passed**，三 run exact，跨服务 112 key 复用，事件/索引/文件三账一致，target key checksum rejection + quarantine
-- **MLT auto (BF16)**：effective=mlt, D2H engine=mlt (3 batches, 202 blocks), exact, dirty=false
+- **三运行持久化与定点 corruption**：`persistence_gate.json` status=**passed**，三 run exact，总复用112 key、首次新store前94 key，事件/索引/文件三账一致，target key checksum rejection + quarantine + 有效重发布
+- **MLT auto (BF16)**：只证明effective=mlt资格和D2H engine=mlt (3 batches, 202 blocks)；无H2D、load=0、external=0，双向门禁未通过
 - **MLT on (BF16)**：effective=mlt, D2H+H2D engine=mlt, exact, dirty=false, 无 fallback
 
 ### 事件级持久化证据
@@ -19,12 +19,13 @@
 | 项目 | 值 |
 |------|-----|
 | run1 keys | 202 |
-| run2 reused (load before store) | 112 |
+| run2 reused total / before first store | 112 / 94 |
 | run2 new completed | 204 |
 | run2 skipped_existing | 0（无重复物理发布）|
 | 最终索引/文件数 | 406 |
 | corrupt key | `59309ae7...:g0` |
 | quarantine | 1 .bad 文件 |
+| corrupt key最终状态 | 重算后有效重发布，replacement checksum有效 |
 | 三次 exact | [true, true, true] |
 
 ## 环境
@@ -46,12 +47,12 @@
 
 ## 注记
 
-- `SAVER_LOAD_VERIFY=1` 功能配置，不用于性能结论
-- auto 模式 `external_hit_tokens=0` 但 `promote=10`：为指标口径问题，exact match 成立
+- `SAVER_LOAD_VERIFY=1`不会强制主`saver-offload`发生恢复，也不用于性能结论
+- auto模式`promote=10`只到达CPU层；没有`cpu_to_gpu_complete`，exact来自重算，不是指标汇总问题
 - 单 GPU、单 KV group、BF16 非量化
 
 ## 下一步
 
-1. Codex 复核 P0 证据，决定是否进入关闭 LOAD_VERIFY 的重复性能诊断
-2. `auto` 模式 external_hit_tokens 口径复核
+1. 先用runner `--require-mlt-roundtrip`硬门禁复验`auto`
+2. 三级功能运行统一使用`--require-offload-roundtrip`，不再靠环境变量或人工读表判定
 3. 多模型/拓扑矩阵和故障注入

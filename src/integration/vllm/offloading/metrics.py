@@ -53,6 +53,14 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     success_counts: dict[str, int] = {}
     success_block_counts: dict[str, int] = {}
     success_token_counts: dict[str, int] = {}
+    transfer_engine_blocks: dict[str, dict[str, int]] = {
+        "gpu_to_cpu": {},
+        "cpu_to_gpu": {},
+    }
+    transfer_engine_batches: dict[str, dict[str, int]] = {
+        "gpu_to_cpu": {},
+        "cpu_to_gpu": {},
+    }
     completed_block_counts: dict[str, int] = {}
     completed_byte_counts: dict[str, int] = {}
     failures: dict[str, int] = {}
@@ -110,6 +118,19 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 success_token_counts[name] = success_token_counts.get(name, 0) + int(
                     event.get("tokens", 0) or 0
                 )
+                direction = {
+                    "gpu_to_cpu_complete": "gpu_to_cpu",
+                    "cpu_to_gpu_complete": "cpu_to_gpu",
+                }.get(name)
+                engine = str(event.get("engine", "") or "unknown")
+                if direction is not None:
+                    transfer_engine_blocks[direction][engine] = (
+                        transfer_engine_blocks[direction].get(engine, 0)
+                        + int(event.get("blocks", 0) or 0)
+                    )
+                    transfer_engine_batches[direction][engine] = (
+                        transfer_engine_batches[direction].get(engine, 0) + 1
+                    )
             processes.add((str(event.get("role", "")), int(event.get("pid", 0))))
             if name == "process_start":
                 git_commit = str(event.get("git_commit", "")) or git_commit
@@ -143,6 +164,8 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "mlt_requested": mlt_requested,
         "mlt_effective": mlt_effective,
         "mlt_fallback_reasons": fallback_reasons,
+        "transfer_engine_blocks": transfer_engine_blocks,
+        "transfer_engine_batches": transfer_engine_batches,
         "save_count": success_block_counts.get("gpu_to_cpu_complete", 0),
         "save_bytes": byte_counts.get("gpu_to_cpu_complete", 0),
         "save_errors": failures.get("gpu_to_cpu_complete", 0),

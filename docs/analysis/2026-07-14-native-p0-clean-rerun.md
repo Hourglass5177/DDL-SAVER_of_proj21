@@ -8,6 +8,15 @@
 >
 > 原始工件：`tmp/native-p0-clean-20260714-200632/`
 
+## Codex 事件级复核更正
+
+本节覆盖下文执行代理的原始判定，但保留原始数字以便追溯。
+
+1. **`auto`不是双向MLT通过**：该run有MLT资格检查和202个D2H block，也有10个SSD promote block，但没有任何成功`cpu_to_gpu_complete`事件，`load_count=0`、`external_hit_tokens=0`。输出exact来自重算，不能作为H2D或external recovery证据。`on`的D2H/H2D、128 external tokens和exact证据有效。
+2. **首次store前复用数是94，不是112**：112是run2整个生命周期加载的run1 key总数；按事件时间戳过滤到本轮首个`ssd_store_published`之前为94。跨服务复用结论仍成立，但原报告的时序数量错误。
+3. **corruption最终发生了有效重发布**：目标旧文件checksum失败后被拒绝并移入quarantine，随后重算并重新发布同一key；最终索引指向的新文件checksum有效。因此这里证明的是fail-closed加自愈，不是目标key永久从索引失效。
+4. **`SAVER_LOAD_VERIFY=1`没有强制主路径恢复**：它的SAVER-first补丁只适用于legacy connector。主`saver-offload`遵循vLLM原生生命周期；后续必须由runner的`--require-offload-roundtrip`或`--require-mlt-roundtrip`硬门禁判定。
+
 ## 阅读清单
 
 1. `AGENTS.md`、`CLAUDE.md` — 协作规范和受保护边界
@@ -119,7 +128,7 @@ python experiments/run_persistence_gate.py \
 | run3 exact (corrupted) | true | ✅ |
 | run1 key/files | 202/202 | ✅ |
 | run2 首次 load 早于首次 store | 是 (ts: ...78457 < ...63226) | ✅ |
-| run2 reused keys | 112 | ✅ |
+| run2 reused keys | 总计112；首次store前94 | ✅（数量更正） |
 | run2 external_hit_tokens | 1632 (>0) | ✅ |
 | 事件账本对账 | completed=204, skipped=0, evicted=0, rejected=0 | ✅ |
 | corrupt_key | `59309ae7d7a5f100f7a20022030abaa8b0969e6d8635e57ebeb64bf9204e9d4c:g0` | ✅ |
@@ -128,9 +137,9 @@ python experiments/run_persistence_gate.py \
 
 #### 事件级关键证据
 
-- **跨服务复用**：run2 在首次物理 store 之前从 run1 SSD 成功 load 了 112 个 key（全部来自 run1 store 集合），时序验证通过。
+- **跨服务复用**：run2共从run1 SSD成功load 112个key，其中94个在首次物理store之前完成；时序门禁通过。
 - **集合扩充**：run1 初始 202 个 key → run2 新增 204 个 key → 最终 406 个 key/文件。`skipped_existing=0` 表示没有重复物理发布（已存在的 key 未被重新写入）。
-- **定点 corruption**：从 run1 成功 load 事件中选取目标 key，翻转最后 1 byte 模拟 checksum 损坏。run3 产生 `checksum_mismatch` 拒绝事件，key 从索引失效，payload 移入 quarantine 目录，请求仍 exact match。
+- **定点 corruption**：从run1成功load事件中选取目标key，翻转最后1 byte。run3先产生`checksum_mismatch`拒绝并把旧payload移入quarantine，随后重算并有效重发布同一key；请求exact。
 - **事件账本一致**：completed_store(204) + 初始(202) = 最终 SQLite 索引(406) = 物理文件(406)，无缺漏或多余。
 
 工件：`03-persistence-gate/`（含 `persistence_gate.json`、`MANIFEST.sha256`、run1/run2/run3 子目录）
@@ -155,6 +164,10 @@ python experiments/run_persistence_gate.py \
 | demote / promote | 202 / 10 | ✅ |
 | ssd_read / ssd_write | 23,592,960 / 476,577,792 | ✅ |
 | GPU→CPU engine | mlt (3 批次: 8+86+108 blocks) | ✅ |
+| CPU→GPU engine | 无成功事件 | ❌ |
+| load_count / external_hit_tokens | 0 / 0 | ❌ |
+
+**判定：只通过MLT资格检查和D2H，不通过MLT双向/外部恢复门禁。`promote_count`仅说明SSD数据进入CPU层，不能替代物理GPU回填。**
 
 #### 4.2 mlt-mode=on
 
@@ -180,7 +193,7 @@ python experiments/run_persistence_gate.py \
 | 模式 | Requested | Effective | Guard | D2H | H2D | exact | 状态 |
 |------|-----------|-----------|-------|-----|-----|-------|------|
 | off | off | native (disabled) | N/A | native | native | ✅ | clean 基线 |
-| auto | auto | **mlt** | ✅ | **mlt** | - | ✅ | **clean 复验通过** |
+| auto | auto | **mlt** | ✅ | **mlt** | - | ✅ | **仅资格+D2H；双向失败** |
 | on | on | **mlt** | ✅ | **mlt** | **mlt** | ✅ | **clean 复验通过** |
 
 ### 诊断性能注记
@@ -198,8 +211,8 @@ python experiments/run_persistence_gate.py \
 ### 可以成立
 
 1. **clean 三级链路**：commit `22cd883`、`metrics_git_dirty=false`、17/17 exact、全部门禁通过。
-2. **三运行持久化与定点 corruption 全部通过**：跨服务 112 key 复用、时序正确、事件/索引/文件三账一致、目标 key checksum rejection + quarantine + exact。
-3. **clean MLT auto/on 功能验证**：BF16 逻辑 dtype、canonical int8 byte page、`effective=mlt`、CUDA guard 通过、D2H/H2D 实际执行、exact match。
+2. **三运行持久化与定点 corruption 全部通过**：跨服务总复用112 key、首次store前94 key，事件/索引/文件三账一致，目标key checksum rejection、quarantine、有效重发布和exact。
+3. **clean MLT `on`双向功能验证**：BF16逻辑dtype、canonical int8 byte page、`effective=mlt`、CUDA guard、D2H/H2D和external recovery均通过。
 4. **208 单元测试无回归**。
 
 ### 不能成立
@@ -208,6 +221,7 @@ python experiments/run_persistence_gate.py \
 2. **多 GPU/TP/PP/多 KV group**：仅在 world_size=1 验证。
 3. **非 Qwen 模型**：仅 Qwen3-4B。
 4. **ENOSPC/cancel/crash 故障注入**：尚无服务级 hook。
+5. **MLT `auto`双向恢复**：本轮没有H2D完成事件，仍需使用新的硬门禁重跑。
 
 ## 修改
 
@@ -227,6 +241,6 @@ python experiments/run_persistence_gate.py \
 
 ## 剩余风险与下一步
 
-1. `auto` 模式 `external_hit_tokens=0` 而 `promote_count=10`：可能为指标汇总口径问题，不影响功能正确性（exact_match=true），但需在正常矩阵前复核 telemetry。
-2. 关闭 `SAVER_LOAD_VERIFY` 的重复性能诊断：Codex 复核 P0 功能证据后安排。
-3. 多模型、多拓扑和故障注入矩阵。
+1. 使用`--require-mlt-roundtrip`重跑`auto`；若没有H2D，必须按失败保留工件，不能归因于telemetry。
+2. 功能硬门禁稳定后，再关闭`SAVER_LOAD_VERIFY`做重复性能诊断。
+3. 多模型、多拓扑和ENOSPC/cancel/crash故障注入矩阵。

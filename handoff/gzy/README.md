@@ -4,6 +4,8 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-14-physical-evidence-gates.md](2026-07-14-physical-evidence-gates.md) | Codex事件复核纠偏、三级/MLT物理硬门禁和持久化终态验证 |
+| [2026-07-14-native-p0-clean-rerun.md](2026-07-14-native-p0-clean-rerun.md) | clean原生P0结果及Codex复核后的有效证据边界 |
 | [2026-07-14-native-p0-clean-rerun-prompt.md](2026-07-14-native-p0-clean-rerun-prompt.md) | 当前云端DeepSeek任务书：clean持久化/corruption与MLT P0复验 |
 | [2026-07-14-persistence-gate-repair.md](2026-07-14-persistence-gate-repair.md) | SSD精确key遥测、集合重放门禁和原生报告纠偏 |
 | [2026-07-14-native-revalidation-prompt.md](2026-07-14-native-revalidation-prompt.md) | 发给云端DeepSeek的原生持久化、定点corruption和MLT严格复验任务书 |

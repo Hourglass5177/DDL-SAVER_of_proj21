@@ -45,13 +45,13 @@ export HF_ENDPOINT=https://hf-mirror.com
 python src/runtime/saver_bench.py --smoke --connector-mode saver-offload --model Qwen/Qwen3-4B
 ```
 
-`SAVER_LOAD_VERIFY=1`会在有外部payload时让调度器先走SAVER恢复路径，用于验证CPU到GPU真实回填和外部遥测。它不是正常性能配置；正式性能矩阵应单独执行并明确APC、SAVER外部命中和基线的关系。
+`SAVER_LOAD_VERIFY=1`只会给legacy `SAVERConnector`安装SAVER-first调度补丁；主路径`SAVEROffloadingSpec`遵循vLLM原生offloading生命周期，不受该补丁强制。它可继续作为功能配置标签，但不能证明真实回填。主路径三级功能运行必须添加`--require-offload-roundtrip`，MLT双向功能运行必须添加`--require-mlt-roundtrip`；runner会在结果落盘后按GPU→CPU、SSD写读、SSD→CPU、CPU→GPU、external token和exact物理事件失败关门。正式性能矩阵不得使用这两个硬门禁替代重复实验和基线比较。
 
 2026-07-13 证据更正：旧 `audit-remediation-wsl-verified` 工件虽然报告 `--model Qwen/Qwen3-1.7B`，但 WSL wrapper 当时没有收到显式 `--model` 参数，EngineCore 实际加载默认 Qwen3-0.6B。其“1.7B、18/18”标签失效，不得继续作为模型级证据引用。
 
 修复runner并切换到原生OffloadingSpec主路径后，提交`a6ed2eb`的干净WSL三级压力位于`tmp/saver-offload-tier-a6ed2eb/`。实际加载Qwen3-1.7B，40/40请求、`exact_match=true`、429个完整block GPU→CPU并CPU→SSD、8个block SSD→CPU并CPU→GPU、128个external hit tokens；SSD读14,680,064 bytes、写787,218,432 bytes，`metrics_git_dirty=false`。WSL effective transfer engine为`wsl-safe-copy`，不是MLT性能证据；该结果只作为开发功能门禁，正式结果必须在原生Linux重跑。
 
-2026-07-14 证据更正：旧AutoDL持久化run未固定`PYTHONHASHSEED`，文件数约202→404，第二次load晚于本轮store，不能证明跨服务复用；旧corruption run又增至约593个文件且无目标key拒绝/quarantine事件，也不能证明真实腐化恢复。后续原生复验中，run2在首次store前成功加载run1的112个key，确认跨服务复用；但旧门禁错误地要求文件数不增长，导致run3未执行。当前脚本改为按提交点published与精确completed/skipped-existing/evicted事件重放并对账持久集合，并保证普通失败也生成状态报告和manifest；仍须在clean原生环境完成三运行验收。
+2026-07-14 clean P0 证据更正：三运行门禁已完成，run2共复用run1的112个key，其中94个在本轮首次新物理store前完成；事件、索引和文件集合一致。run3目标key发生`checksum_mismatch`并进入quarantine，随后正确重算并以有效checksum重新发布，因此安全终态是“隔离旧payload后有效自愈”，不是目标key永久缺席。脚本现会分别记录总复用/首次store前复用，并要求腐化key最终缺席或指向可重新解码、key/geometry/checksum一致的有效文件。
 
 ## 真实vLLM测试
 
@@ -153,12 +153,12 @@ python experiments/run_persistence_gate.py \
   --gpu-memory-utilization 0.40 --cpu-gb 0.25 --ssd-gb 4
 ```
 
-脚本连续执行populate、restart reuse、targeted corruption三次服务。通过要求包括：三次exact；run2第一笔成功持久load早于本轮第一笔新物理store、复用run1 key且external token非零；completed/skipped/evicted事件顺序重放后与最终索引和物理文件集合一致；run3破坏的key来自run1成功load事件，并产生`checksum_mismatch`、索引失效、quarantine和正确重算。文件总数可以因首次持久化其他逻辑key而增长；只比较文件数、promote数量或两次都exact都不算通过。
+脚本连续执行populate、restart reuse、targeted corruption三次服务，每次内部都启用`--require-offload-roundtrip`。通过要求包括：三次exact且完整物理闭环；run2至少一个run1 key在本轮第一笔新物理store前恢复，且总复用和external token非零；completed/skipped/evicted/rejected事件顺序重放后与最终索引和物理文件集合一致；run3破坏的key来自run1成功load事件，并产生`checksum_mismatch`和quarantine，最终要么从索引缺席，要么已重算并发布为key/geometry/checksum均有效的新文件。文件总数可以因首次持久化其他逻辑key而增长；只比较文件数、promote数量、quarantine或exact都不算通过。
 
 ## 已知限制
 
 - 新主路径不再依赖legacy connector的进程内tensor payload单例，但MLT当前只验收到`world_size=1`；多GPU/TP/PP会回退native handler，尚未做正式功能矩阵。
-- 原生Linux单卡、单KV group、BF16逻辑布局已观察到`auto/on`的`effective=mlt`、双向MLT传输和exact recovery；该轮`metrics_git_dirty=true`且使用`SAVER_LOAD_VERIFY=1`，因此是功能证据，不是正式性能证据。
+- clean原生Linux单卡、单KV group、BF16逻辑布局中，`on`已观察到双向MLT和exact external recovery；`auto`本轮只有MLT D2H而无CPU→GPU完成事件，不能列为双向通过。后续必须使用`--require-mlt-roundtrip`复验；这些仍是功能证据，不是性能收益证据。
 - 外部offload不能绕过vLLM启动时至少容纳一个`max_model_len`请求的GPU KV容量检查，也不等于活跃请求attention级分页。
 - SSD文件和索引支持进程重启重建；提交`0abac5b`已提供稳定key和自动门禁，但跨服务真实模型命中、模型权重变更隔离及原生NVMe长压仍待原生Linux验证。
 - **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。

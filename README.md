@@ -5,7 +5,7 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)、[系统审计](docs/analysis/2026-07-13-system-audit.md)和[最新原生复验](docs/analysis/2026-07-14-native-revalidation.md)为准。历史干净WSL提交和原生Linux运行都证明了真实GPU→CPU→SSD→CPU→GPU功能闭环；原生复验还首次确认BF16逻辑布局下`auto/on`实际使用双向MLT并保持exact。该轮tracked源码固定在`32f0478`，但未跟踪备份使`metrics_git_dirty=true`，所以仍需clean复验。run2在首次store前复用了run1的112个SSD key；旧门禁错误地要求文件数不增长，corruption因而未执行，不能宣称三运行持久化门禁已通过。
+当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)、[系统审计](docs/analysis/2026-07-13-system-audit.md)和[最新 clean P0 原生复验](docs/analysis/2026-07-14-native-p0-clean-rerun.md)为准。commit `22cd883` 的 clean 原生 Linux 工件确认了 off 模式 GPU→CPU→SSD→CPU→GPU 闭环、跨服务复用和定点 corruption fail-closed；`mlt-mode=on`还确认了BF16逻辑布局下双向MLT。Codex事件复核同时发现：`auto`运行只有MLT D2H、没有CPU→GPU完成事件，exact来自重算，不能写成双向MLT通过；run2总复用112个key，其中94个发生在本轮首次新物理store之前。
 
 **队伍名：** MustSaveDDL，华中科技大学
 
@@ -149,7 +149,7 @@ GhostTracker记录真实逐出后的块，并把重访问反馈给分位置组�
 
 ```bash
 python -m pytest tests/test_saver -q
-# 2026-07-14，持久化集合门禁与精确SSD key遥测整改后的本地回归：208 passed。
+# 2026-07-14，物理闭环/MLT硬门禁与持久化终态整改后的本地回归：214 passed。
 ```
 
 测试覆盖：
@@ -187,6 +187,8 @@ python src/runtime/saver_bench.py --matrix --quick
 # 最终矩阵
 python src/runtime/saver_bench.py --final-matrix
 ```
+
+上述 smoke 只检查启动和输出正确性。主 `saver-offload` 的真实三级恢复必须使用能触发驱逐的 workload，并添加 `--require-offload-roundtrip`；MLT 双向恢复使用 `--require-mlt-roundtrip`。`SAVER_LOAD_VERIFY=1` 本身不会强制主路径恢复。
 
 ### 6.3最终测试结果
 
@@ -430,13 +432,13 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 
 ### 当前不足
 
-1. **SSD正式验证不充分**：干净WSL开发门禁已观测到demote/promote和双向I/O，但仍缺原生Linux/NVMe长压、跨服务复用及故障注入证据。
+1. **SSD故障覆盖仍不完整**：clean原生Linux已通过跨服务复用与定点checksum corruption门禁，但仍缺ENOSPC、short-write、cancel、crash、queue saturation和NVMe长压证据。
 2. **进程拓扑待验收**：新主路径使用vLLM shared offload region，不再依赖legacy tensor单例；多进程、多GPU、TP/PP和多KV group仍缺正式矩阵。
 3. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。
 4. **多模型和硬件覆盖有限**：当前功能证据集中在Qwen与NVIDIA环境，未能证明通用平台支持。
 5. **策略消融未完成**：Ghost/FTRL、准入和强制驱逐已有开关，但缺少同条件原生Linux矩阵来量化组件贡献。
-6. **MLT环境与ABI差异**：MLT默认`auto`并要求能力门禁和启动自检；canonical二维`torch.int8`只是字节页，不等于FP8。WSL effective engine为`wsl-safe-copy`；原生Linux单卡BF16功能已见`effective=mlt`和双向传输事件，但clean性能、多布局和多拓扑不能外推。
-7. **跨服务持久化**：显式SSD root必须配合server启动前固定`PYTHONHASHSEED`和namespace身份。run2允许在复用旧key后继续持久化其他逻辑块；门禁必须按completed/skipped/evicted事件重放集合并核对索引与文件，不能用“文件数不增长”代替重复发布检查。
+6. **MLT环境与ABI差异**：MLT默认`auto`并要求能力门禁和启动自检；canonical二维`torch.int8`只是字节页，不等于FP8。WSL effective engine为`wsl-safe-copy`；clean原生Linux单卡BF16的`on`已见双向MLT，`auto`本轮只见D2H，仍须用新的双向硬门禁复验，性能、多布局和多拓扑不能外推。
+7. **跨服务持久化**：显式SSD root必须配合server启动前固定`PYTHONHASHSEED`和namespace身份。run2允许在复用旧key后继续持久化其他逻辑块；门禁按completed/skipped/evicted/rejected事件重放集合并核对索引与文件，corruption后还必须证明目标key缺席或已被有效重发布，不能用文件数、exact或quarantine单项代替。
 
 ### 可改进方向
 

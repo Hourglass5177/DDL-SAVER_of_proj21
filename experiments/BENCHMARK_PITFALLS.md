@@ -545,6 +545,26 @@ vLLM 0.23的block hash由父hash、token IDs和extra keys派生，不包含物�
 
 ---
 
+## BUG 27: 把SSD promote和exact误报为MLT H2D通过（2026-07-14）
+
+### 症状与误判
+
+clean原生Linux的`mlt-mode=auto`运行记录了`effective=mlt`、202个MLT D2H block、10个SSD promote block和exact输出，因此被报告为双向MLT通过；同时把`external_hit_tokens=0`解释为指标汇总问题。
+
+### 根因与修复
+
+- `ssd_load_complete`只证明payload从SSD回到CPU shared region，不证明随后写入GPU KV cache。
+- 该run没有任何成功`cpu_to_gpu_complete`事件，`load_count=0`、`external_hit_tokens=0`；exact来自vLLM重算，而不是external recovery。
+- `SAVER_LOAD_VERIFY=1`的SAVER-first scheduler patch只适配legacy connector，主`SAVEROffloadingSpec`仍由vLLM原生offloading生命周期决定，因此环境变量本身不是恢复门禁。
+- telemetry现在按`gpu_to_cpu`/`cpu_to_gpu`和实际engine分别汇总成功batch/block。
+- runner新增`--require-offload-roundtrip`和`--require-mlt-roundtrip`：前者要求完整物理三级闭环，后者还要求D2H/H2D两方向均由MLT成功完成。失败结果仍落盘并以failed manifest结束。
+
+### 教训
+
+`effective=mlt`是能力选择，`promote_count`是SSD→CPU完成，`exact_match`也可能来自重算。三者都不能代替CPU→GPU完成事件和physical external token；功能报告应直接由硬门禁生成，而不是人工拼接若干看似正向的计数器。
+
+---
+
 ## 总结：跑 benchmark 前检查清单
 
 1. `nvidia-smi`只用于记录环境和观察；共享机器不要求全设备0MiB，也不清理不属于本runner的进程
@@ -560,3 +580,4 @@ vLLM 0.23的block hash由父hash、token IDs和extra keys派生，不包含物�
 11. 为新矩阵使用新的`--output-dir`，或先审阅已有结果是否应继续resume；不要静默覆盖旧证据
 12. 检查`server.log`中的实际模型和`runtime_capability.json.num_gpu_blocks`，不得只看结果标签
 13. 新主路径检查`mlt_requested/mlt_effective/fallback_reason`，不得把WSL safe copy或native fallback写成MLT
+14. 主路径三级运行添加`--require-offload-roundtrip`；MLT双向运行添加`--require-mlt-roundtrip`，不能用promote、exact或effective engine单项代替

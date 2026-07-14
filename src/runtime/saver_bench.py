@@ -807,6 +807,12 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         "workload": getattr(args, "workload", None),
         "enable_mlt": bool(getattr(args, "enable_mlt", False)),
         "mlt_mode": str(getattr(args, "mlt_mode", "auto")),
+        "require_offload_roundtrip": bool(
+            getattr(args, "require_offload_roundtrip", False)
+        ),
+        "require_mlt_roundtrip": bool(
+            getattr(args, "require_mlt_roundtrip", False)
+        ),
         "ablation": getattr(args, "ablation", None),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     server_log_path = runtime_root / "server.log"
@@ -1556,6 +1562,11 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         },
         # ── SAVER internals — innovation (15%) ──
         "saver": {
+            "mlt_requested": saver_int.get("mlt_requested", ""),
+            "mlt_effective": saver_int.get("mlt_effective", ""),
+            "mlt_fallback_reasons": saver_int.get("mlt_fallback_reasons", {}),
+            "transfer_engine_blocks": saver_int.get("transfer_engine_blocks", {}),
+            "transfer_engine_batches": saver_int.get("transfer_engine_batches", {}),
             "save_count": saver_int.get("save_count", 0),
             "load_count": saver_int.get("load_count", 0),
             "load_hit_count": saver_int.get("load_hit_count", 0),
@@ -1601,6 +1612,66 @@ def _write_single_result(args: argparse.Namespace, result: dict[str, Any]) -> Pa
     )
     os.replace(temporary_path, result_path)
     return result_path
+
+
+def _validate_functional_evidence(
+    args: argparse.Namespace, result: dict[str, Any]
+) -> None:
+    """Fail a functional run unless the requested physical path completed."""
+    require_mlt = bool(getattr(args, "require_mlt_roundtrip", False))
+    require_offload = (
+        bool(getattr(args, "require_offload_roundtrip", False)) or require_mlt
+    )
+    if not require_offload:
+        return
+    if getattr(args, "connector_mode", None) != "saver-offload":
+        raise RuntimeError(
+            "functional evidence gates require --connector-mode saver-offload"
+        )
+
+    phase = result.get("phase", {})
+    validation = result.get("validation", {})
+    saver = result.get("saver", {})
+    system = result.get("system", {})
+    predicates = {
+        "request_errors=0": int(phase.get("num_errors", 0) or 0) == 0,
+        "exact_match=true": validation.get("exact_match") is True,
+        "gpu_to_cpu_blocks>0": int(saver.get("save_count", 0) or 0) > 0,
+        "ssd_demote_blocks>0": int(saver.get("demote_count", 0) or 0) > 0,
+        "ssd_promote_blocks>0": int(saver.get("promote_count", 0) or 0) > 0,
+        "cpu_to_gpu_blocks>0": int(saver.get("load_count", 0) or 0) > 0,
+        "external_hit_tokens>0": int(saver.get("external_hit_tokens", 0) or 0) > 0,
+        "ssd_write_bytes>0": int(system.get("ssd_write_bytes", 0) or 0) > 0,
+        "ssd_read_bytes>0": int(system.get("ssd_read_bytes", 0) or 0) > 0,
+    }
+    if require_mlt:
+        engine_blocks = saver.get("transfer_engine_blocks", {})
+        if not isinstance(engine_blocks, dict):
+            engine_blocks = {}
+        d2h = engine_blocks.get("gpu_to_cpu", {})
+        h2d = engine_blocks.get("cpu_to_gpu", {})
+        predicates.update(
+            {
+                "mlt_effective=mlt": saver.get("mlt_effective") == "mlt",
+                "mlt_gpu_to_cpu_blocks>0": int(
+                    d2h.get("mlt", 0) if isinstance(d2h, dict) else 0
+                ) > 0,
+                "mlt_cpu_to_gpu_blocks>0": int(
+                    h2d.get("mlt", 0) if isinstance(h2d, dict) else 0
+                ) > 0,
+            }
+        )
+    failed = [name for name, passed in predicates.items() if not passed]
+    result["functional_evidence_gate"] = {
+        "requested": "mlt-roundtrip" if require_mlt else "offload-roundtrip",
+        "passed": not failed,
+        "predicates": predicates,
+        "failed_predicates": failed,
+    }
+    if failed:
+        raise RuntimeError(
+            "functional evidence gate failed: " + ", ".join(failed)
+        )
 
 
 def _write_sha256_manifest(root: Path) -> Path:
@@ -2355,6 +2426,10 @@ def _parse_args():
                    help="MLT transfer policy for saver-offload (default: auto)")
     p.add_argument("--kv-cache-dtype", default=None,
                    help="vLLM KV cache dtype (auto/bfloat16/float16/fp8); default follows vLLM auto")
+    p.add_argument("--require-offload-roundtrip", action="store_true",
+                   help="Fail unless GPU->CPU->SSD->CPU->GPU recovery is physically observed")
+    p.add_argument("--require-mlt-roundtrip", action="store_true",
+                   help="Fail unless the offload roundtrip uses MLT in both directions")
     p.add_argument("--wsl", action="store_true")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--matrix", action="store_true")
@@ -2412,6 +2487,27 @@ def _apply_if_none(args, attr: str, value):
 def main():
     args = _parse_args()
 
+    evidence_gate = bool(
+        args.require_offload_roundtrip or args.require_mlt_roundtrip
+    )
+    if evidence_gate and any(
+        (
+            args.matrix,
+            args.final_matrix,
+            args.compression_matrix,
+            args.expansion_sweep,
+        )
+    ):
+        raise SystemExit("functional evidence gates support single-config runs only")
+    if evidence_gate and args.connector_mode != "saver-offload":
+        raise SystemExit(
+            "functional evidence gates require --connector-mode saver-offload"
+        )
+    if args.require_mlt_roundtrip and (
+        args.mlt_mode == "off" or args.ablation == "no_mlt"
+    ):
+        raise SystemExit("--require-mlt-roundtrip conflicts with disabled MLT")
+
     # Auto-detect WSL
     if not args.wsl:
         try:
@@ -2453,7 +2549,10 @@ def main():
     try:
         proc = _start_server(args)
         result = asyncio.run(_run_single_config(args))
-        result_path = _write_single_result(args, result)
+        try:
+            _validate_functional_evidence(args, result)
+        finally:
+            result_path = _write_single_result(args, result)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         print(f"[bench] Result: {result_path}", flush=True)
     except BaseException as exc:

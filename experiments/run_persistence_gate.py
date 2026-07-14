@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import traceback
@@ -18,6 +19,10 @@ from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+_SAVER_PREFIX = struct.Struct("<8sII")
+_SAVER_MAGIC = b"SVRKVSSD"
+_SAVER_SCHEMA_VERSION = 1
+_MAX_SAVER_HEADER_BYTES = 64 * 1024
 
 
 def _require_empty(path: Path) -> None:
@@ -52,6 +57,7 @@ def _command(args: argparse.Namespace, output_dir: Path, ssd_root: Path) -> list
         str(ssd_root),
         "--mlt-mode",
         "off",
+        "--require-offload-roundtrip",
         "--seed",
         str(args.seed),
         "--port",
@@ -115,6 +121,20 @@ def _index(ssd_root: Path) -> tuple[Path, set[str]]:
     return indexes[0], keys
 
 
+def _indexed_path(ssd_root: Path, key: str) -> Path | None:
+    index_path, _ = _index(ssd_root)
+    connection = sqlite3.connect(index_path)
+    try:
+        row = connection.execute(
+            "SELECT relpath FROM blocks WHERE key = ?", (key,)
+        ).fetchone()
+    finally:
+        connection.close()
+    if row is None:
+        return None
+    return index_path.parent / "blocks" / str(row[0])
+
+
 def _saver_files(ssd_root: Path) -> int:
     return sum(1 for _ in ssd_root.glob("*/blocks/**/*.saver"))
 
@@ -127,6 +147,20 @@ def _successful_loads(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         and event.get("success") is True
         and int(event.get("completed_blocks", 0) or 0) > 0
     ]
+
+
+def _loaded_keys_before_first_store(
+    loads: list[dict[str, Any]], stores: list[dict[str, Any]]
+) -> set[str]:
+    first_store_ns = (
+        int(stores[0].get("timestamp_ns", 0)) if stores else sys.maxsize
+    )
+    return {
+        key
+        for event in loads
+        if int(event.get("timestamp_ns", 0)) < first_store_ns
+        for key in _completed_key_ids(event)
+    }
 
 
 def _event_key_ids(event: dict[str, Any], field: str) -> tuple[str, ...]:
@@ -261,6 +295,35 @@ def _corrupt_key(ssd_root: Path, key: str) -> Path:
     return path
 
 
+def _validate_saver_file(path: Path, expected_key: str) -> dict[str, Any]:
+    raw = path.read_bytes()
+    if len(raw) < _SAVER_PREFIX.size:
+        raise AssertionError("replacement SSD block has a truncated header")
+    magic, version, header_len = _SAVER_PREFIX.unpack_from(raw)
+    if magic != _SAVER_MAGIC or version != _SAVER_SCHEMA_VERSION:
+        raise AssertionError("replacement SSD block has an unsupported schema")
+    if header_len <= 0 or header_len > _MAX_SAVER_HEADER_BYTES:
+        raise AssertionError("replacement SSD block has an invalid header length")
+    payload_offset = _SAVER_PREFIX.size + header_len
+    if payload_offset > len(raw):
+        raise AssertionError("replacement SSD block metadata is truncated")
+    header = json.loads(raw[_SAVER_PREFIX.size:payload_offset])
+    payload = raw[payload_offset:]
+    actual_key = f"{header.get('block_hash')}:g{header.get('group')}"
+    if actual_key != expected_key:
+        raise AssertionError("replacement SSD block key does not match its index")
+    if int(header.get("payload_size", -1)) != len(payload):
+        raise AssertionError("replacement SSD block payload geometry is invalid")
+    checksum = hashlib.blake2b(payload, digest_size=16).hexdigest()
+    if checksum != header.get("checksum"):
+        raise AssertionError("replacement SSD block checksum is invalid")
+    return {
+        "path": str(path),
+        "payload_bytes": len(payload),
+        "checksum": checksum,
+    }
+
+
 def _write_manifest(root: Path) -> Path:
     manifest = root / "MANIFEST.sha256"
     lines = []
@@ -347,8 +410,15 @@ def _execute(args: argparse.Namespace, report: dict[str, Any]) -> None:
         raise AssertionError("run2 SSD load did not precede this run's first store")
     loaded_keys2 = {key for event in loads2 for key in _completed_key_ids(event)}
     reused_keys2 = loaded_keys2 & run1_keys
+    reused_before_first_store = (
+        _loaded_keys_before_first_store(loads2, stores2) & run1_keys
+    )
     if not reused_keys2:
         raise AssertionError("run2 loaded keys do not intersect run1 persisted keys")
+    if not reused_before_first_store:
+        raise AssertionError(
+            "run2 did not reuse a run1 key before this run's first store"
+        )
     _, run2_keys = _index(args.ssd_root)
     run2_file_count = _saver_files(args.ssd_root)
     reconciliation = _reconcile_persistence_events(
@@ -366,6 +436,9 @@ def _execute(args: argparse.Namespace, report: dict[str, Any]) -> None:
                 int(stores2[0]["timestamp_ns"]) if stores2 else None
             ),
             "run2_reused_key_count": len(reused_keys2),
+            "run2_reused_before_first_store_count": len(
+                reused_before_first_store
+            ),
             "run2_external_hit_tokens": int(
                 result2.get("saver", {}).get("external_hit_tokens", 0)
             ),
@@ -394,12 +467,21 @@ def _execute(args: argparse.Namespace, report: dict[str, Any]) -> None:
     quarantine = list(corrupt_root.glob("*/quarantine/*.bad"))
     if not quarantine:
         raise AssertionError("corrupt SSD block was not preserved in quarantine")
+    replacement_path = _indexed_path(corrupt_root, corrupt_key)
+    if replacement_path is None:
+        corrupt_key_final_state = "absent_after_rejection"
+        replacement = None
+    else:
+        replacement = _validate_saver_file(replacement_path, corrupt_key)
+        corrupt_key_final_state = "republished_valid"
     report.update(
         {
             "status": "passed",
             "completed_stage": "run3-corrupt",
             "corrupt_key": corrupt_key,
             "corrupted_path": str(corrupted_path),
+            "corrupt_key_final_state": corrupt_key_final_state,
+            "corrupt_key_replacement": replacement,
             "quarantine_files": [str(path) for path in quarantine],
             "exact_match": [
                 result1["validation"]["exact_match"],
@@ -417,7 +499,7 @@ def main() -> None:
     _require_empty(args.output_root)
     _require_empty(args.ssd_root)
     report: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "status": "running",
         "completed_stage": "initialized",
         "python_hash_seed": args.hash_seed,

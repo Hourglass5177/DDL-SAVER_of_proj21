@@ -12,6 +12,7 @@ from src.runtime.saver_bench import (
     _required_active_gpu_blocks,
     _served_model_name,
     _single_result_dir,
+    _validate_functional_evidence,
     _write_single_result,
 )
 
@@ -302,3 +303,68 @@ def test_single_result_default_path_is_model_and_config_specific():
     assert _single_result_dir(args).as_posix() == (
         "experiments/results/Qwen-Qwen3-1.7B_1024_0.65"
     )
+
+
+def _functional_result(*, external_tokens=128, h2d_engine="mlt"):
+    return {
+        "phase": {"num_errors": 0},
+        "validation": {"exact_match": True},
+        "system": {"ssd_read_bytes": 1024, "ssd_write_bytes": 2048},
+        "saver": {
+            "mlt_effective": "mlt",
+            "save_count": 8,
+            "demote_count": 8,
+            "promote_count": 2,
+            "load_count": 2 if external_tokens else 0,
+            "external_hit_tokens": external_tokens,
+            "transfer_engine_blocks": {
+                "gpu_to_cpu": {"mlt": 8},
+                "cpu_to_gpu": {h2d_engine: 2},
+            },
+        },
+    }
+
+
+def test_offload_evidence_gate_accepts_physical_roundtrip():
+    args = SimpleNamespace(
+        connector_mode="saver-offload",
+        require_offload_roundtrip=True,
+        require_mlt_roundtrip=False,
+    )
+
+    result = _functional_result()
+
+    _validate_functional_evidence(args, result)
+
+    assert result["functional_evidence_gate"]["passed"] is True
+
+
+def test_offload_evidence_gate_rejects_exact_recompute_without_gpu_restore():
+    args = SimpleNamespace(
+        connector_mode="saver-offload",
+        require_offload_roundtrip=True,
+        require_mlt_roundtrip=False,
+    )
+
+    result = _functional_result(external_tokens=0)
+
+    with pytest.raises(RuntimeError, match="cpu_to_gpu_blocks>0"):
+        _validate_functional_evidence(args, result)
+
+    assert result["functional_evidence_gate"]["passed"] is False
+    assert "cpu_to_gpu_blocks>0" in result["functional_evidence_gate"][
+        "failed_predicates"
+    ]
+
+
+def test_mlt_evidence_gate_requires_both_transfer_directions():
+    args = SimpleNamespace(
+        connector_mode="saver-offload",
+        require_offload_roundtrip=False,
+        require_mlt_roundtrip=True,
+    )
+
+    with pytest.raises(RuntimeError, match="mlt_cpu_to_gpu_blocks>0"):
+        _validate_functional_evidence(
+            args, _functional_result(h2d_engine="native")
+        )
