@@ -5,7 +5,7 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)、[系统审计](docs/analysis/2026-07-13-system-audit.md)和[原生验证复核](docs/analysis/2026-07-14-autodl-native-offload.md)为准。历史干净WSL提交和旧AutoDL单服务运行都证明了真实GPU→CPU→SSD→CPU→GPU功能闭环；提交`0abac5b`又修复了跨服务hash身份、canonical MLT ABI和SSD失败遥测。提交前同内容的dirty WSL工作树达到40/40 exact、456 demote、8 promote、128 external tokens，只能作为整改方向回归，仍需在clean提交上复验。旧AutoDL“跨服务复用/corruption通过”和“canonical int8即FP8”的结论已撤回；整改后的原生复验与正式性能仍待完成。
+当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)、[系统审计](docs/analysis/2026-07-13-system-audit.md)和[最新原生复验](docs/analysis/2026-07-14-native-revalidation.md)为准。历史干净WSL提交和原生Linux运行都证明了真实GPU→CPU→SSD→CPU→GPU功能闭环；原生复验还首次确认BF16逻辑布局下`auto/on`实际使用双向MLT并保持exact。该轮tracked源码固定在`32f0478`，但未跟踪备份使`metrics_git_dirty=true`，所以仍需clean复验。run2在首次store前复用了run1的112个SSD key；旧门禁错误地要求文件数不增长，corruption因而未执行，不能宣称三运行持久化门禁已通过。
 
 **队伍名：** MustSaveDDL，华中科技大学
 
@@ -149,7 +149,7 @@ GhostTracker记录真实逐出后的块，并把重访问反馈给分位置组�
 
 ```bash
 python -m pytest tests/test_saver -q
-# 2026-07-14，持久化与canonical MLT整改后的本地回归：201 passed。
+# 2026-07-14，持久化集合门禁与精确SSD key遥测整改后的本地回归：208 passed。
 ```
 
 测试覆盖：
@@ -435,8 +435,8 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 3. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。
 4. **多模型和硬件覆盖有限**：当前功能证据集中在Qwen与NVIDIA环境，未能证明通用平台支持。
 5. **策略消融未完成**：Ghost/FTRL、准入和强制驱逐已有开关，但缺少同条件原生Linux矩阵来量化组件贡献。
-6. **MLT环境与ABI差异**：MLT默认`auto`并要求能力门禁和启动自检；canonical二维`torch.int8`只是字节页，不等于FP8。WSL effective engine为`wsl-safe-copy`，整改后的原生Linux仍须分别验证`auto/on/off`，不能跨环境外推。
-7. **跨服务持久化**：显式SSD root必须配合server启动前固定`PYTHONHASHSEED`和namespace身份；旧AutoDL文件数202→404→593的运行不能证明复用或定点corruption，须以自动三运行门禁重新验收。
+6. **MLT环境与ABI差异**：MLT默认`auto`并要求能力门禁和启动自检；canonical二维`torch.int8`只是字节页，不等于FP8。WSL effective engine为`wsl-safe-copy`；原生Linux单卡BF16功能已见`effective=mlt`和双向传输事件，但clean性能、多布局和多拓扑不能外推。
+7. **跨服务持久化**：显式SSD root必须配合server启动前固定`PYTHONHASHSEED`和namespace身份。run2允许在复用旧key后继续持久化其他逻辑块；门禁必须按completed/skipped/evicted事件重放集合并核对索引与文件，不能用“文件数不增长”代替重复发布检查。
 
 ### 可改进方向
 

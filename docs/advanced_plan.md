@@ -16,6 +16,8 @@
 >
 > 2026-07-14 复核更正：旧AutoDL单服务原生三级闭环有效，但其跨重启SSD复用和corruption结论无效；canonical `torch.int8`也被误判为FP8。提交`0abac5b`已修复稳定hash身份、canonical MLT adapter、SSD完成量/失败遥测和三运行持久化门禁，本地201项单测通过；提交前同内容的dirty WSL工作树完成40/40 exact三级回归，只作开发证据。原生Linux MLT、跨重启复用和定点corruption必须在clean提交上重新验收，验收前继续暂缓策略/压缩/性能消融。
 
+> 2026-07-14 原生复验更新：单卡BF16下`auto/on`均通过CUDA guard、双向MLT事件和exact recovery；run2也在首次store前复用了run1的112个SSD key。初版报告把后续新增200个持久key误归因为物理block分配改变内容hash，Codex源码复核已否定该归因：失败的是“文件数必须不增长”的门禁。当前优先修复精确key遥测、事件集合重放和失败工件，再在真正clean环境完成corruption与MLT功能复验；此前仍不进入策略、压缩或正式性能消融。
+
 ## 1. 执行摘要
 
 DDL-SAVER 当前已经具备以下可信能力：
@@ -491,7 +493,7 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 
 | 阶段 | 状态 | 已完成 | 仍需完成 |
 |---|---|---|---|
-| A 数据正确性 | WSL主路径完成 | OffloadingSpec go、canonical CPU owner、stable hash identity、MLT canonical ABI、copy fail-closed、checksum | 原生Linux MLT和多拓扑/模型复验 |
+| A 数据正确性 | 单卡主路径基本完成 | OffloadingSpec go、canonical CPU owner、stable hash identity、MLT canonical ABI、原生单卡BF16 MLT功能、copy fail-closed、checksum | clean持久化/corruption门禁和多拓扑/模型复验 |
 | B 三级闭环 | 单服务原生与WSL通过 | 原子完整块SSD、restart/corruption单测、三运行自动门禁、40/40 exact recovery | 原生跨服务复用/定点corruption、ENOSPC/cancel/crash长压 |
 | C 基线与证据 | 部分完成 | native/APC分离、动态压力、run-scoped JSONL、失败工件、真实completed bytes、commit/dirty/log/manifest | 原生进程GPU峰值、设备I/O、矩阵级manifest和异常分类 |
 | D 策略/压缩/多模型 | 未开始正式收益工作 | 责任和接口边界已确定 | ljx策略、sql压缩、多模型和MLT能力矩阵 |
@@ -674,4 +676,4 @@ P2 不得挤占 P0 的正确性、证据和交付时间。
 8. 压缩结果记录实际生效 codec、物理压缩比、质量和端到端成本。
 9. README、设计、复现、PPT、视频、AI披露和引用使用同一证据集。
 
-在这些门禁完成前，最准确的项目陈述是：DDL-SAVER已通过vLLM公开OffloadingSpec实现完整CPU KV block的外部保存、SSD降级、提升和GPU回填，并在WSL及一次原生Linux单服务运行中完成真实模型三级功能闭环；整改后的跨服务SSD复用、定点corruption、原生MLT与正式性能尚待复验，多拓扑、自适应策略收益、在线压缩、多模型和跨平台能力仍处于决赛开发与验证阶段。
+在这些门禁完成前，最准确的项目陈述是：DDL-SAVER已通过vLLM公开OffloadingSpec实现完整CPU KV block的外部保存、SSD降级、提升和GPU回填，并在WSL及原生Linux完成真实模型三级功能闭环；原生单卡BF16已观察到双向MLT和exact recovery，跨服务SSD复用也已有load-before-store证据。真正clean的三运行持久化/corruption验收、正式性能、多拓扑、自适应策略收益、在线压缩、多模型和跨平台能力仍处于决赛开发与验证阶段。

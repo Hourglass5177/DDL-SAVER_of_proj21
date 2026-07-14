@@ -2,7 +2,7 @@
 
 ## 范围
 
-在原生 Linux (RTX 4090, CUDA 13.0) 对 commit `32f0478` 执行完整的强制测试顺序：单元测试 → 1.7B smoke → 4B 三级链路 → 跨服务持久化 → MLT off/auto/on 分类。这是 `0abac5b` 持久化/MLT 修复后首次原生 Linux 复验。
+在原生 Linux (RTX 4090, CUDA 13.0) 对 commit `32f0478` 执行强制测试顺序：单元测试 → 1.7B smoke → 4B 三级链路 → 跨服务持久化 → MLT off/auto/on 分类。这是 `0abac5b` 持久化/MLT 修复后首次原生 Linux 复验。tracked files 与提交一致，但 worktree 因未跟踪备份目录记录为 dirty。
 
 ## 关键结果
 
@@ -18,7 +18,7 @@
 
 ### 失败/部分通过
 
-- **持久化文件计数断言**：run1 和 run2 的 store key 交集为 0（189 vs 200 个完全不同的 key），导致文件数从 189 增至 389。根因：vLLM block 分配非确定性，相同 workload 产生不同的 `block_hashes`。
+- **持久化文件计数断言**：run1 有 189 个持久 key；run2 先复用其中 112 个，再新持久化其他 200 个逻辑 key，文件数因此增至 389。Codex 源码复核确认 vLLM 内容 hash 不依赖物理 block ID；失败根因是“run2 文件数必须不变”的断言错误，不是 block hash 非确定性。
 - **Corruption 门禁**：因 run2 断言失败未执行。
 
 ## MLT 分类
@@ -46,17 +46,17 @@
 
 ## 已知限制
 
-- `metrics_git_dirty=true`：已知备份目录 `docs/analysis_old/` 和 `handoff_old/` 导致
-- 所有运行在 `SAVER_LOAD_VERIFY=1` 下，warm > cold TTFT 为预期行为
+- `metrics_git_dirty=true`：已知备份目录 `docs/analysis_old/` 和 `handoff_old/` 导致；本轮不能称为正式 clean 证据
+- 所有运行在 `SAVER_LOAD_VERIFY=1` 下且每模式只有单样本，不能解释性能差异
 - only world_size=1, single KV group, BF16
 
 ## 修改
 
-无源码修改。所有测试在 clean commit `32f0478` 上运行。
+DeepSeek 无源码修改。所有测试使用 commit `32f0478` 的 tracked 源码运行，但 worktree 不是 clean。
 
 ## 下一步
 
-1. Codex 评估 vLLM block 分配非确定性对持久化门禁的影响
-2. 在确定性保证后重跑完整 `run_persistence_gate.py`
-3. 关闭 `SAVER_LOAD_VERIFY` 做 MLT vs native handler 诊断性能对比
-4. 扩展多模型/拓扑矩阵
+1. Codex 为 SSD 事件补充 completed/skipped-existing/evicted key，并把门禁改为事件集合重放
+2. 移出仓库内未跟踪备份，在真正 clean worktree 上重跑完整 `run_persistence_gate.py` 和 run3 corruption
+3. clean 复验 MLT auto/on 功能；P0 通过后才安排关闭 `SAVER_LOAD_VERIFY` 的重复性能诊断
+4. P0 稳定后扩展多模型/拓扑矩阵

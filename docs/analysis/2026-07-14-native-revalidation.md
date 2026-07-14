@@ -4,7 +4,7 @@
 >
 > 测试环境：AutoDL 原生 Linux 动态实例
 >
-> 起始 commit：`32f0478` (clean, gzy 分支)
+> 起始 commit：`32f0478`（tracked files 与该提交一致，但 worktree 因未跟踪备份目录为 dirty，gzy 分支）
 >
 > 原始工件：`tmp/native-revalidation-20260714-192235/`
 
@@ -25,6 +25,16 @@
 11. `src/integration/vllm/offloading/` 全部 7 个源文件
 12. `tests/test_saver/` — 单元测试套件
 
+## Codex 复核结论（2026-07-14）
+
+原始工件和 MLT 功能结果可信，但本报告初版对持久化失败的根因和单次性能差异作了错误归因，现更正如下：
+
+1. vLLM 0.23 的 block hash 由父 block hash、token IDs 和 extra keys 派生，不含物理 GPU block ID。相同 prompt token 序列不能因为物理块槽位不同就生成不同内容 hash。
+2. run2 确实在本轮首次物理 store 前加载了 run1 的 112 个 key；随后新增的 200 个 store key 与 run1 store 集合不相交，表示热身后的 tier/cache 状态使本轮又驱逐并持久化了工作负载中的其他逻辑块。最终 389 个文件恰好等于 `189 + 200`，没有重复 key 或重复物理文件证据。
+3. 因而失败的是“重启后文件数必须保持不变”这一门禁断言，不是内容 key 稳定性或跨服务复用。正确门禁应在SQLite提交点记录逐key publication，按顺序重放“初始索引 + 新发布 - 驱逐/拒绝”，再与完成事件、最终SQLite索引和物理文件集合对账。
+4. `auto` 与 `on` 资格检查通过后返回同一种 MLT handler；`on` 只改变资格失败时是否抛错。一次运行中 `on` 较慢不能归因于 strict gate 的额外同步。
+5. 所有运行均记录 `metrics_git_dirty=true`。未跟踪备份目录不改变 tracked 源码，但按项目证据规范，本轮只能作为高可信功能复验，仍需在真正 clean worktree 上复跑后才能作为正式提交证据。
+
 ## 对上次错误结论的更正
 
 本报告必须首先明确更正 2026-07-14 旧报告（`docs/analysis/2026-07-14-autodl-native-offload.md`）中经 Codex 复核确认的错误：
@@ -33,13 +43,13 @@
 
 2. **旧跨服务复用未通过**：文件数约 202→404，run2 的 load 发生在本轮 store 之后。本次 run2 在首次 store 前成功 load 了 112 个 run1 key，证明修复后跨服务复用功能有效。
 
-3. **旧 corruption 未通过**：文件约 404→593，没有目标 key 的 `checksum_mismatch`/quarantine 事件。本次测试因 workload 非确定性导致 store key 完全不相交（见下文），corruption 阶段未执行。
+3. **旧 corruption 未通过**：文件约 404→593，没有目标 key 的 `checksum_mismatch`/quarantine 事件。本次测试因门禁错误地要求 run2 文件数不增长而提前中断，corruption 阶段仍未执行。
 
 4. **`mlt-mode=on` 启动失败只证明 strict gate 无静默 fallback**：不能写成"MLT 功能通过"。本次 `on` 模式在 BF16 配置下成功通过 CUDA guard、exact recovery 和全部门禁。
 
 5. **nvidia-smi CUDA 13.2 vs PyTorch CUDA 13.0**：驱动能力上限不等于 PyTorch runtime。本次报告分开记录。
 
-6. **上次报告缺少失败运行的完整工件和 manifest**：本次每个运行（无论成功或失败）都有完整 `single_result.json`、raw metrics、server log、command、environment 和 manifest。
+6. **上次报告缺少失败运行的完整工件和 manifest**：本次根目录有 manifest，已完成的 benchmark 子运行保留了 `single_result.json`、raw metrics、server log、command 和 environment；但持久化脚本在断言失败时没有生成 `persistence_gate.json`，失败工件契约仍不完整。
 
 ## 环境
 
@@ -155,27 +165,27 @@ python experiments/run_persistence_gate.py \
 | run2 loaded keys ∩ run1 persisted keys | 112 keys | ✅ |
 | run2 external_hit_tokens | 1632 (>0) | ✅ |
 
-#### 失败的门禁
+#### 错误失败的门禁
 
 | 门禁 | 实际 | 根因 |
 |------|------|------|
-| 文件数不变 | run1: 189 keys → run2 新增 200 keys → 总计 389 文件 | **两次运行 store key 交集为 0** |
+| 文件数不变 | run1: 189 keys → run2 新增 200 keys → 总计 389 文件 | 断言错误：同一 workload 的第二轮可以在复用旧 key 后持久化其他逻辑块 |
 
 #### 根因分析
 
-Run1 和 run2 的 SSD store key 集合完全不相交（交集 = 0）。尽管 workload 使用相同 seed=42、相同 PYTHONHASHSEED=0、相同 num_gpu_blocks=727，vLLM 在不同运行中对相同逻辑内容分配了不同的物理 block，导致 `Request.block_hashes` 不同，进而产生不同的 `OffloadKey`。
+Run1 和 run2 的“本轮新物理 store”key 集合完全不相交（交集 = 0），但这不表示相同逻辑内容产生了不同 key。vLLM 的 block hash 由 token 内容链和 extra keys 派生，不依赖物理 block ID。两轮 prompt token 序列一致；run2 已从 run1 集合加载 112 个 key，缓存热身和 tier 状态随之改变，后续被驱逐到 SSD 的是该工作负载中的其他逻辑块。
 
 **关键证据**：run2 在首次 store 前成功 load 了 112 个 run1 的 block（全部来自 run1 的 store 集合），证明跨服务 key 复用机制本身有效。问题不在于 key 查找/匹配，而在于 workload 产生了不同的 block 分配。
 
-**文件数变化**：run1 产生 189 个唯一 key，run2 产生 200 个不同 key，总计 389 个 `.saver` 文件。没有重复 key 意味着 run2 未复用 run1 的 key 进行存储，这指向 vLLM block 哈希分配的非确定性。
+**文件数变化**：run1 产生 189 个唯一 key，run2 成功复用其中 112 个，又新发布 200 个不同 key，最终正好有 389 个 `.saver` 文件。该结果符合持久集合单调扩充；它既不能要求文件数不变，也不能据此推断 hash 非确定性。
 
 #### 影响评估
 
 - ✅ 跨服务 SSD 复用**功能**有效（run2 成功 load 了 run1 的 112 个 block）
-- ❌ 相同 workload 的 block 哈希可复现性不足（store key 完全不相交）
+- ✅ 当前工件没有发现重复物理发布或 hash 身份漂移证据；需要新事件字段和集合重放门禁正式核对
 - ❌ corruption 阶段未执行（因 run2 断言失败而中断）
 
-这是 vLLM 内部 block 分配非确定性的已知限制，不是 SAVER key 管理或 SSD 事务的缺陷。
+这是门禁判定方法缺陷。提交 `5ce8bac` 本身没有修改源码；后续修复需要让 SSD 事件报告提交点published及attempted、completed、skipped-existing、evicted key，并让门禁按顺序核对事件账本、索引与文件集合。
 
 工件：`04-persistence-gate/`（含 run1-populate、run2-restart、persistence_gate.json 未生成）
 
@@ -268,10 +278,10 @@ GPU↔CPU 传输事件全部标记 `engine=mlt`，证明 MLT D2H 和 H2D 双向�
 | 模式 | cold TTFT | warm TTFT | 注记 |
 |------|-----------|-----------|------|
 | off | 124.8 ms | 161.8 ms | warm > cold，SSD→CPU→GPU 延迟高于 GPU 重算 |
-| auto (MLT) | 140.6 ms | 151.2 ms | cold 略慢（MLT D2H 开销），warm 改善 |
-| on (MLT) | 156.1 ms | 216.5 ms | 最慢，可能与 strict gate 的额外同步有关 |
+| auto (MLT) | 140.6 ms | 151.2 ms | 单次诊断值，不归因 |
+| on (MLT) | 156.1 ms | 216.5 ms | 单次诊断值；通过资格检查后与 auto 使用同一 handler |
 
-**重要**：所有运行在 `SAVER_LOAD_VERIFY=1` 下进行，这不是正常性能配置。warm > cold 的现象在 context=2048 下属于预期行为——SSD→CPU→GPU 的恢复路径在当前上下文长度下比 GPU 重算更慢。这些数字不能作为性能收益或 MLT 性能证据。
+**重要**：所有运行在 `SAVER_LOAD_VERIFY=1` 下进行且没有重复样本，这不是正常性能配置。不能把 warm > cold 解释为稳定规律，也不能从三次单样本差异推断 MLT 开销或收益。
 
 ## 成立与不成立的结论
 
@@ -285,7 +295,7 @@ GPU↔CPU 传输事件全部标记 `engine=mlt`，证明 MLT D2H 和 H2D 双向�
 
 ### 不能成立
 
-1. **跨服务 workload 级 block 哈希可复现性**：相同 workload 在两个 run 中产生了完全不相交的 store key 集合。根因是 vLLM 内部 block 分配的非确定性，不是 SAVER 的 key 管理或 SSD 事务缺陷。
+1. **跨服务持久化门禁整体通过**：复用事实成立，但旧文件数断言错误，且 corruption 阶段未执行；因此三运行门禁尚未整体通过。
 2. **定点 corruption 恢复**：因 run2 文件计数断言失败，corruption 阶段未执行。
 3. **正式性能结论**：所有功能运行在 `SAVER_LOAD_VERIFY=1` 下，warm TTFT > cold TTFT 在该上下文长度下是预期行为。
 4. **多 GPU/TP/PP/多 KV group**：仅在 world_size=1 验证。
@@ -308,16 +318,16 @@ GPU↔CPU 传输事件全部标记 `engine=mlt`，证明 MLT D2H 和 H2D 双向�
 
 ## 剩余风险
 
-1. **vLLM block 分配非确定性**：导致相同 workload 的 block hash 不可复现，影响持久化门禁的文件数稳定性和定点 corruption 测试。
-2. **corruption 门禁未执行**：需在解决 block 分配确定性后重跑。
+1. **持久化事件旧口径不精确**：`key_ids` 混合 attempted 与 completed，无法严格重放新增、跳过和驱逐集合。
+2. **corruption 门禁未执行**：需在修复事件口径和集合重放断言后重跑。
 3. **多拓扑和模型**：MLT 仅在 world_size=1、单 KV group、非量化 BF16 配置下验证。
 4. **性能矩阵**：当前所有数据为 `SAVER_LOAD_VERIFY=1` 功能配置，不能用于正式性能结论。
 5. **Ghost/FTRL 和策略**：当前配置下 ghost_hits=0、ftrl_updates=0，策略收益未验证。
 
 ## 给 Codex 的下一步建议
 
-1. **解决 vLLM block 分配非确定性**：调查 vLLM scheduler 是否可配置确定性 block 分配（如固定 block 分配顺序），或让 SAVER 的持久化 key 不依赖 vLLM 的 `block_hashes` 而使用内容派生的 token-content hash。
-2. **重跑完整持久化门禁**：在 block 分配确定性保证后，重新运行 `run_persistence_gate.py` 并验证 run3 corruption 门禁。
-3. **运行 MLT 性能对照**：在关闭 `SAVER_LOAD_VERIFY` 的情况下比较 off/auto 的绝对性能（TTFT、吞吐、CPU/GPU 资源），评估 MLT 在原生 Linux 上的实际收益。
+1. **修复持久化遥测和门禁**：记录提交点published及精确completed/skipped-existing/evicted key，按事件顺序重放并对账集合、最终索引和文件，不再要求文件数不增长。
+2. **重跑完整持久化门禁**：在真正 clean worktree 上验证 run1、run2 复用和 run3 定点 corruption，并保存失败或成功状态报告与 manifest。
+3. **clean 复验 MLT 功能**：先复跑 auto/on exact 与 effective engine；P0 数据门禁全部通过后，再关闭 `SAVER_LOAD_VERIFY` 做有重复、分上下文长度的 off/auto 诊断性能对照。
 4. **多模型和拓扑矩阵**：在数据面和 MLT 稳定后，扩展验证范围。
-5. **持久化门禁脚本改进**：考虑在 `run_persistence_gate.py` 中增加对 block 哈希交集而非文件计数的检查，或限定为特定的确定性 workload。
+5. **故障注入**：在 corruption 通过后补齐 ENOSPC、short-write、取消和进程崩溃的服务级工件。

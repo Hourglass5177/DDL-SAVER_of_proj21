@@ -493,7 +493,7 @@ vLLM默认prefix hash使用Python `hash()`，没有在进程启动前固定`PYTH
 
 - runner对子进程固定稳定seed；显式SSD root标记`restart`模式。
 - namespace记录prefix hash算法、seed身份和持久化模式；直接启动restart模式但无稳定seed时fail-fast。
-- `run_persistence_gate.py`要求run2第一笔load早于本轮store、复用run1 key且文件数不翻倍。
+- `run_persistence_gate.py`要求run2第一笔持久load早于本轮新物理store、复用run1 key，并按精确key事件核对最终索引和文件集合。
 
 ### 教训
 
@@ -518,6 +518,30 @@ vLLM 0.23的`CanonicalKVCacheTensor`统一用二维`torch.int8`表示底层byte 
 ### 教训
 
 storage dtype不等于logical dtype，更不等于量化格式。`on`严格失败只说明门禁没有静默回退，不是MLT功能通过；修复必须在原生Linux重新跑CUDA guard和exact recovery。
+
+---
+
+## BUG 26: 把重启后的持久集合增长误判为重复SSD文件（2026-07-14）
+
+### 症状与错误归因
+
+- run1持久化189个key；run2在首次store前从run1加载112个key，又新持久化200个key，最终文件数为389。
+- 旧门禁要求run2后文件数仍等于189，因此提前失败，未执行run3 corruption。
+- 初版报告又把两轮“新store集合不相交”错误归因于物理block分配使`Request.block_hashes`变化。
+
+### 根因与修复
+
+vLLM 0.23的block hash由父hash、token IDs和extra keys派生，不包含物理GPU block ID。run2复用旧key后，缓存和tier状态已改变，后续完全可以把同一工作负载中的其他逻辑块首次持久化；`189 + 200 = 389`本身没有重复发布证据。
+
+- SQLite提交后立即写逐key的`ssd_store_published`物理事件；`ssd_store_complete`分别记录`attempted_key_ids`、`completed_key_ids`和`skipped_existing_key_ids`，两类事件还要相互对账。
+- SSD容量驱逐记录`ssd_evict_complete.key_id`。
+- 门禁从run1索引开始，按时间顺序重放新发布、驱逐和拒绝事件，再与run2最终SQLite索引及`.saver`文件数核对。
+- 重复物理发布的定义是：未先驱逐的已有key再次出现在`completed_key_ids`，而不是“文件总数增长”。
+- 门禁在普通异常或断言失败时也生成`persistence_gate.json`和`MANIFEST.sha256`，避免只有通过运行才有可审计工件。
+
+### 教训
+
+持久缓存是集合状态机，不是单个文件计数器。跨重启门禁必须同时区分“复用旧key”“跳过已有key”“首次发布新key”“驱逐后重建”，并以事件、索引和物理文件三方一致为准。
 
 ---
 

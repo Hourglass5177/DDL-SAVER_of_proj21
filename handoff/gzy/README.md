@@ -4,6 +4,8 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-14-native-p0-clean-rerun-prompt.md](2026-07-14-native-p0-clean-rerun-prompt.md) | 当前云端DeepSeek任务书：clean持久化/corruption与MLT P0复验 |
+| [2026-07-14-persistence-gate-repair.md](2026-07-14-persistence-gate-repair.md) | SSD精确key遥测、集合重放门禁和原生报告纠偏 |
 | [2026-07-14-native-revalidation-prompt.md](2026-07-14-native-revalidation-prompt.md) | 发给云端DeepSeek的原生持久化、定点corruption和MLT严格复验任务书 |
 | [2026-07-14-persistence-mlt-remediation.md](2026-07-14-persistence-mlt-remediation.md) | 稳定hash、canonical MLT、SSD失败遥测整改及WSL验证 |
 | [2026-07-14-autodl-native-offload.md](2026-07-14-autodl-native-offload.md) | 原生Linux旧证据复核；保留单服务三级闭环，撤回持久化/corruption/int8根因结论 |
