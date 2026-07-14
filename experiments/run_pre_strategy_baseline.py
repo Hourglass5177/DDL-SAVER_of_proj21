@@ -44,7 +44,7 @@ os.chdir(_REPO)
 MODEL_ID = "Qwen/Qwen3-4B"
 MAX_MODEL_LEN = 4608
 CPU_GB = 0.25       # SAVER/LMCache 共享 CPU 池
-SSD_GB = 4           # SAVER SSD 容量
+SSD_GB = 1           # SAVER SSD 容量（有界，1GB 足够触发 demote/promote）
 MLT_MODE = "auto"    # SAVER MLT 策略
 KV_CACHE_DTYPE = "bfloat16"
 
@@ -297,6 +297,19 @@ def _run_single(args: argparse.Namespace, mode: str, ctx: int, gpu: float,
     # 解析结果
     result = _parse_single_result(output_dir / "single_result.json")
     samples = _parse_request_samples(output_dir / "request_samples.jsonl")
+
+    # 清理运行时目录防止磁盘累积
+    try:
+        import shutil
+        run_id = ""
+        if result:
+            run_id = result.get("config", {}).get("run_id", "")
+        if run_id:
+            runtime_dir = _REPO / "tmp" / "saver_runtime" / run_id
+            if runtime_dir.exists():
+                shutil.rmtree(runtime_dir, ignore_errors=True)
+    except Exception:
+        pass
 
     if result is None:
         return {"status": "failed", "elapsed_s": elapsed,
