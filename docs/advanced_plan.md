@@ -13,6 +13,8 @@
 > 2026-07-13 优先级更正：AutoDL SAVER-first 已实际触发外部恢复但输出错误，且当时真实 SSD 闭环未出现。数据正确性和三级链路因此先于策略、压缩、性能与消融。
 >
 > 2026-07-14 实施状态：原生OffloadingSpec原型通过go/no-go并成为主路径。干净提交`a6ed2eb`的实际Qwen3-1.7B WSL三级压力为40/40、exact match，出现429个demote、8个promote、128个physical external-hit tokens和双向SSD I/O。原生Linux MLT、正式NVMe性能/长压、多模型、策略和压缩仍未验收。
+>
+> 2026-07-14 复核更正：旧AutoDL单服务原生三级闭环有效，但其跨重启SSD复用和corruption结论无效；canonical `torch.int8`也被误判为FP8。提交`0abac5b`已修复稳定hash身份、canonical MLT adapter、SSD完成量/失败遥测和三运行持久化门禁，本地201项单测通过；提交前同内容的dirty WSL工作树完成40/40 exact三级回归，只作开发证据。原生Linux MLT、跨重启复用和定点corruption必须在clean提交上重新验收，验收前继续暂缓策略/压缩/性能消融。
 
 ## 1. 执行摘要
 
@@ -26,7 +28,7 @@ DDL-SAVER 当前已经具备以下可信能力：
 但是，当前项目还不能对外宣称已经完成“生产级 GPU-CPU-SSD 三级 KV 存储系统”。最重要的事实边界如下：
 
 - SAVER 当前保存的是 vLLM 已生成 KV 的外部副本，并不拥有活跃 GPU KV block 的分配和逐出。
-- CPU→SSD→CPU→GPU 已在 WSL 开发工作树连续三轮跑通，但尚无干净最终提交上的原生 Linux/NVMe 证据。
+- CPU→SSD→CPU→GPU 已在WSL干净历史提交和当前整改工作树跑通；旧AutoDL也证明单服务原生闭环，但跨服务持久化证据失效，最终提交上的原生Linux/NVMe复验仍是P0。
 - vLLM 启动时要求 GPU KV pool 至少容纳一个 `max_model_len` 请求；Connector 无法在该检查前把活跃 KV 迁移到 CPU/SSD。
 - 首轮修复已把 CPU 容量淘汰改为 demote-before-drop；SSD 写入失败时保留旧 CPU payload 并拒绝新 admission。
 - 历史AutoDL两次legacy SAVER-first均出现`load_count=7`、`external_hit_tokens=112`且`exact_match=false`；该证据已隔离。新主路径WSL exact恢复通过，但仍须在原生Linux确认问题没有环境相关残留。
@@ -73,7 +75,7 @@ DDL-SAVER 当前已经具备以下可信能力：
 python -m pytest tests/test_saver -q
 ```
 
-结果：2026-07-14主路径与文档收敛后为`190 passed in 8.59s`。
+结果：2026-07-14持久化与canonical MLT整改后为`201 passed`；提交文档前完整复跑耗时12.16s。
 
 解释：现有局部契约无回归，但不能证明真实 SSD 压力能触发、策略特征有效、压缩矩阵可信或性能有收益。
 
@@ -489,9 +491,9 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 
 | 阶段 | 状态 | 已完成 | 仍需完成 |
 |---|---|---|---|
-| A 数据正确性 | WSL主路径完成 | OffloadingSpec go、canonical CPU owner、sticky admission、MLT gate、copy fail-closed、checksum | 原生Linux MLT和多拓扑/模型复验 |
-| B 三级闭环 | 干净WSL门禁通过 | 原子完整块SSD、restart/corruption单测、40/40 exact recovery | 原生NVMe、ENOSPC/cancel/crash长压 |
-| C 基线与证据 | 部分完成 | native/APC分离、实际GPU blocks、动态压力、run-scoped JSONL、commit/dirty/log/manifest | 原生进程GPU峰值、设备I/O、矩阵级manifest和异常分类 |
+| A 数据正确性 | WSL主路径完成 | OffloadingSpec go、canonical CPU owner、stable hash identity、MLT canonical ABI、copy fail-closed、checksum | 原生Linux MLT和多拓扑/模型复验 |
+| B 三级闭环 | 单服务原生与WSL通过 | 原子完整块SSD、restart/corruption单测、三运行自动门禁、40/40 exact recovery | 原生跨服务复用/定点corruption、ENOSPC/cancel/crash长压 |
+| C 基线与证据 | 部分完成 | native/APC分离、动态压力、run-scoped JSONL、失败工件、真实completed bytes、commit/dirty/log/manifest | 原生进程GPU峰值、设备I/O、矩阵级manifest和异常分类 |
 | D 策略/压缩/多模型 | 未开始正式收益工作 | 责任和接口边界已确定 | ljx策略、sql压缩、多模型和MLT能力矩阵 |
 | E 正式实验 | 暂缓 | 无 | 系统稳定后再做重复矩阵和消融 |
 | F 交付 | 未开始冻结 | 文档证据边界已更新 | 三人共同复核最终材料 |
@@ -650,7 +652,7 @@ P2 不得挤占 P0 的正确性、证据和交付时间。
 | 风险 | 预警信号 | 降级方案 |
 |---|---|---|
 | native offloading API 不稳定 | exact mismatch、接口频繁变化 | 固定vLLM 0.23并保留legacy仅作应急正确性回归，不双线扩展 |
-| MLT/CUDA hang | 请求无响应、stream不完成 | 默认同步 batch copy，MLT仅显式配置 |
+| MLT/CUDA hang或ABI误判 | 请求无响应、stream不完成、把canonical int8误写成FP8 | `auto`能力门禁；按AttentionSpec解释byte page；失败记录effective fallback，`on`严格拒绝 |
 | SSD 性能不及重算 | load cost高于recompute | SSD只作 backing store，不宣称性能层 |
 | lossy压缩影响质量 | 输出/任务质量超过阈值 | 默认原精度或INT8，INT4仅实验 |
 | 策略不优于 ARC/LRU | 重复实验无稳定增益 | 使用简单强基线，降低在线学习声明 |
@@ -672,4 +674,4 @@ P2 不得挤占 P0 的正确性、证据和交付时间。
 8. 压缩结果记录实际生效 codec、物理压缩比、质量和端到端成本。
 9. README、设计、复现、PPT、视频、AI披露和引用使用同一证据集。
 
-在这些门禁完成前，最准确的项目陈述是：DDL-SAVER已通过vLLM公开OffloadingSpec实现完整CPU KV block的外部保存、SSD降级、提升和GPU回填，并在干净WSL提交上完成真实模型三级功能闭环；原生Linux/NVMe性能、MLT、多拓扑、自适应策略收益、在线压缩、多模型和跨平台能力仍处于决赛开发与验证阶段。
+在这些门禁完成前，最准确的项目陈述是：DDL-SAVER已通过vLLM公开OffloadingSpec实现完整CPU KV block的外部保存、SSD降级、提升和GPU回填，并在WSL及一次原生Linux单服务运行中完成真实模型三级功能闭环；整改后的跨服务SSD复用、定点corruption、原生MLT与正式性能尚待复验，多拓扑、自适应策略收益、在线压缩、多模型和跨平台能力仍处于决赛开发与验证阶段。

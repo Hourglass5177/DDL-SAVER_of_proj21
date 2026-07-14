@@ -40,7 +40,7 @@ run-scoped process-sharded JSONL metrics
 
 读取先把同一promotion job的全部block解码、校验并暂存；任一block失败时不修改CPU目标。全部校验成功后才写入CPU共享区。LRU容量按实际文件字节计算，活跃或受保护key不能被删除；重启时清理半写临时文件、删除失效索引并校验孤儿文件。
 
-namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑以及vLLM/LMCache版本。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。
+namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑、vLLM/LMCache版本、prefix hash算法、Python hash seed身份和SSD持久化模式。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。显式`--saver-ssd-root`表示跨服务restart模式，runner在server进程启动前固定`PYTHONHASHSEED`；没有稳定seed的随机Python hash只能用于run-scoped目录，不能复用旧索引。
 
 ## MLT与fallback
 
@@ -51,7 +51,9 @@ namespace至少包含模型ID、显式revision、解析后的HuggingFace commit�
 - `off`使用vLLM原生批量handler并保留同口径遥测。
 - WSL的原生shared-mmap swap在本机出现过CUDA illegal address，因此`auto`明确使用同步canonical copy，effective engine记录为`wsl-safe-copy`。这不是原生Linux性能配置。
 
-启动自检使用独立scratch KV tensor执行D2H/H2D roundtrip，并检查目标和guard block。运行时每个异步job持有staging、kernel参数和CUDA event直到完成；H2D consumer等待transfer event，D2H在生产stream之后提交。几何、布局、dtype、边界、完整token数或copy结果不符均fail closed。
+vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。它是storage view，不代表逻辑KV采用FP8/int8量化。adapter必须从`AttentionSpec`取得逻辑dtype、`kv_quant_mode`、block/head geometry、padding和NHD/HND布局，再把完整字节页零拷贝解释成MLT需要的五维视图。当前只资格化单group、单worker、非量化、无padding且K/V对称的FP16/BF16/FP32 attention；真实量化或非标准page明确拒绝，不能猜测。
+
+启动自检使用独立scratch KV tensor执行D2H/H2D roundtrip，并检查目标和guard block。运行时每个异步job持有staging、kernel参数和CUDA event直到完成；H2D consumer等待transfer event，D2H在生产stream之后提交。几何、布局、逻辑dtype、量化模式、边界、完整token数或copy结果不符均fail closed。
 
 旧LMCache-derived helper也遵守相同底线：不再静默替换block size，不截断仍在飞行的buffer引用，显式区分NHD/HND，并在MLT保存失败时回退到per-layer完整保存。
 
@@ -68,14 +70,14 @@ namespace至少包含模型ID、显式revision、解析后的HuggingFace commit�
 
 - `external_lookup_positive_count`：scheduler发现完整块已在CPU主层就绪的次数。
 - `external_hit_tokens`：CPU到GPU handler成功完成的物理token数；失败job不计入。
-- `demote_count`/`promote_count`：成功SSD store/load的逻辑block数，不是job数。
+- `demote_count`/`promote_count`：SSD job实际完成并物理发布/恢复的逻辑block数，不是尝试数或job数；部分失败只计已完成block和bytes，同时保留failure code与failed key。
 - vLLM APC `cached_tokens`与SAVER外部token严格分开。
 
 ## 已验证与未验证
 
 提交`a6ed2eb`在WSL、Qwen3-1.7B、`SAVER_LOAD_VERIFY=1`、`tier_stress`下完成40/40请求并`exact_match=true`；429个完整block保存并降级到SSD，8个block从SSD提升并回填GPU，外部恢复128 tokens，SSD读写均非零。工件为`tmp/saver-offload-tier-a6ed2eb/`，只作开发功能证据。
 
-尚未完成：原生Linux MLT门禁和性能、正式NVMe长压/故障注入、跨服务持久化复用、多模型/非标准KV group、策略收益、冷层压缩、多GPU/TP/PP以及正式五维矩阵。WSL进程级GPU显存采样不可用，结果中的0不得解释为真实峰值。
+提交`0abac5b`修复了跨服务hash身份和canonical MLT ABI，本地201项单元测试通过；提交前同内容的dirty WSL工作树通过真实三级回归，只作开发证据。尚未完成：该提交上的clean原生Linux MLT门禁、跨服务持久化/定点corruption、正式NVMe长压/故障注入、多模型/非标准KV group、策略收益、冷层压缩、多GPU/TP/PP以及正式五维矩阵。WSL进程级GPU显存采样不可用，结果中的0不得解释为真实峰值。
 
 ## 第三方边界
 

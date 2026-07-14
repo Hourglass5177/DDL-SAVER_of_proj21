@@ -480,6 +480,47 @@ LMCache 避免了根因 A：使用 ``multi_layer_kv_transfer`` 在专用流上�
 
 ---
 
+## BUG 24: 随机Python hash让“跨服务复用”实际写出第二套SSD文件（2026-07-14）
+
+### 症状与误判
+
+- 固定`--saver-ssd-root`的run1和run2都exact、都有promote，于是被报告为跨服务复用成功。
+- 实际`.saver`文件数约202→404，run2成功load发生在本轮store之后；corruption run又增至约593。
+
+### 根因与修复
+
+vLLM默认prefix hash使用Python `hash()`，没有在进程启动前固定`PYTHONHASHSEED`时，同一token内容跨服务得到不同key。旧namespace也未记录hash算法和seed，因此“namespace相同”不能保证key相同。
+
+- runner对子进程固定稳定seed；显式SSD root标记`restart`模式。
+- namespace记录prefix hash算法、seed身份和持久化模式；直接启动restart模式但无稳定seed时fail-fast。
+- `run_persistence_gate.py`要求run2第一笔load早于本轮store、复用run1 key且文件数不翻倍。
+
+### 教训
+
+两次都exact、promote非零只证明两次各自可恢复。跨重启复用必须验证key交集、事件先后和物理文件增量。
+
+---
+
+## BUG 25: 把canonical `torch.int8`字节页误判为FP8量化（2026-07-14）
+
+### 症状与误判
+
+原生Linux `auto`因“MLT不支持torch.int8”回退，`on`启动失败；即使传`--kv-cache-dtype bfloat16`仍看到int8，于是错误归因于硬件/FP8 KV量化。
+
+### 根因与修复
+
+vLLM 0.23的`CanonicalKVCacheTensor`统一用二维`torch.int8`表示底层byte page。逻辑dtype、量化模式、block/head geometry和布局位于`AttentionSpec`。旧adapter直接检查storage tensor dtype，并用伪造五维tensor测试，测试没有覆盖真实ABI。
+
+- adapter从`AttentionSpec`建立零拷贝逻辑五维视图，再传给MLT。
+- 资格检查独立验证逻辑dtype、`kv_quant_mode`、page padding、K/V对称和拓扑。
+- 聚焦测试用真实canonical int8 view作为输入，同时检查逻辑FP16 roundtrip和资格遥测。
+
+### 教训
+
+storage dtype不等于logical dtype，更不等于量化格式。`on`严格失败只说明门禁没有静默回退，不是MLT功能通过；修复必须在原生Linux重新跑CUDA guard和exact recovery。
+
+---
+
 ## 总结：跑 benchmark 前检查清单
 
 1. `nvidia-smi`只用于记录环境和观察；共享机器不要求全设备0MiB，也不清理不属于本runner的进程

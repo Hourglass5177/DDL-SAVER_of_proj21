@@ -51,6 +51,8 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-offload --model
 
 修复runner并切换到原生OffloadingSpec主路径后，提交`a6ed2eb`的干净WSL三级压力位于`tmp/saver-offload-tier-a6ed2eb/`。实际加载Qwen3-1.7B，40/40请求、`exact_match=true`、429个完整block GPU→CPU并CPU→SSD、8个block SSD→CPU并CPU→GPU、128个external hit tokens；SSD读14,680,064 bytes、写787,218,432 bytes，`metrics_git_dirty=false`。WSL effective transfer engine为`wsl-safe-copy`，不是MLT性能证据；该结果只作为开发功能门禁，正式结果必须在原生Linux重跑。
 
+2026-07-14 证据更正：旧AutoDL持久化run未固定`PYTHONHASHSEED`，文件数约202→404，第二次load晚于本轮store，不能证明跨服务复用；旧corruption run又增至约593个文件且无目标key拒绝/quarantine事件，也不能证明真实腐化恢复。提交`0abac5b`已修复hash身份、MLT canonical ABI和原始工件采集；提交前同内容的dirty WSL工作树回归为40/40 exact、456 demote、8 promote、128 external tokens，只是开发证据，clean原生复验仍待完成。
+
 ## 真实vLLM测试
 
 Qwen3-4B是正式矩阵的默认候选，8GB显存的WSL开发机使用Qwen3-1.7B功能门禁。模型选择和最大上下文必须以当次AutoDL实例的实际可用KV容量预检为准；历史上更大模型曾因vLLM V1额外开销导致KV cache无法初始化，但该结果不能直接外推到更高配置实例。
@@ -133,13 +135,31 @@ model: Qwen/Qwen3-4B
 - **LMCache 验证**：LMCache 0.4.7 在 CUDA 13.0 + driver 580 上 **完全正常**。`lmcache-cpu` smoke (22/22) + multi_round (106/106) 均通过。
 - **主路径**：`saver-offload`使用vLLM canonical `SharedOffloadRegion`和SAVER完整块SSD后端。`saver-v2-legacy`只用于历史回归或尚未迁移的压缩实验。
 - **MLT策略**：新路径默认`--mlt-mode auto`，只有布局/拓扑/锁页内存门禁和真实CUDA启动自检全部通过才启用双向MLT；`on`要求必须启用，`off`明确使用native handler。WSL的`auto`使用`wsl-safe-copy`。`--enable-mlt`是兼容别名，等价于`on`。
-- **SSD持久目录**：默认每个run隔离。跨服务复用时显式传`--saver-ssd-root`；可变本地权重目录同时传`--saver-model-fingerprint`，防止同路径权重变化后错误复用。
+- **MLT canonical ABI**：vLLM canonical tensor的二维`torch.int8`是字节页，不是FP8证据。逻辑dtype、量化模式和page geometry取自`AttentionSpec`；当前真实量化、padding、非对称KV和复杂拓扑会fail-fast。
+- **SSD持久目录**：默认每个run隔离。跨服务复用时显式传`--saver-ssd-root`，runner会在server启动前固定`PYTHONHASHSEED`并把seed/hash算法写入namespace；外部自定义启动也必须满足这一点。可变本地权重目录同时传`--saver-model-fingerprint`。
+- **工件**：单配置无论成功或启动/运行失败，都应在`--output-dir`得到`run_status.json`、command、environment、server log、raw metrics和`MANIFEST.sha256`。失败后先保存该目录再修改或重试。
+
+## 跨服务持久化与定点corruption门禁
+
+输出目录和SSD目录必须是两个全新且互不包含的路径；脚本拒绝覆盖非空目录。原生Linux不要传`--wsl`：
+
+```bash
+python experiments/run_persistence_gate.py \
+  --model Qwen/Qwen3-4B \
+  --model-path /actual/model/snapshot \
+  --output-root /root/proj21/tmp/persistence-$(date +%Y%m%d-%H%M%S) \
+  --ssd-root /root/autodl-tmp/saver-persistent-$(date +%Y%m%d-%H%M%S) \
+  --context-len 2048 --max-model-len 4608 \
+  --gpu-memory-utilization 0.40 --cpu-gb 0.25 --ssd-gb 4
+```
+
+脚本连续执行populate、restart reuse、targeted corruption三次服务。通过要求包括：三次exact；run2第一笔成功load早于本轮第一笔物理store、复用run1 key、文件数不翻倍且external token非零；run3破坏的key来自run1成功load事件，并产生`checksum_mismatch`、索引失效、quarantine和正确重算。只比较promote数量或两次都exact不算通过。
 
 ## 已知限制
 
 - 新主路径不再依赖legacy connector的进程内tensor payload单例，但MLT当前只验收到`world_size=1`；多GPU/TP/PP会回退native handler，尚未做正式功能矩阵。
 - 外部offload不能绕过vLLM启动时至少容纳一个`max_model_len`请求的GPU KV容量检查，也不等于活跃请求attention级分页。
-- SSD文件和索引支持进程重启重建；跨服务真实模型命中、模型权重变更隔离及原生NVMe长压仍待验证。
+- SSD文件和索引支持进程重启重建；提交`0abac5b`已提供稳定key和自动门禁，但跨服务真实模型命中、模型权重变更隔离及原生NVMe长压仍待原生Linux验证。
 - **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。
 - **结果口径**：最终性能和上下文扩展数据必须有当前commit、环境、命令和原始输出目录。APC-first历史矩阵不能单独证明SAVER外部回填；当前风险和验证顺序见`docs/analysis/finals-readiness.md`。
 - **指标口径**：cache hit只取API/connector的物理token计数；没有物理计数时报0或N/A，不再用TTFT反推。单配置`context_extension_factor`为N/A，只由成功+exact-match门禁的expansion sweep计算SAVER/native最大上下文比。WSL无法提供NVIDIA按进程显存时明确标为unavailable，不把0MB解释为真实峰值。

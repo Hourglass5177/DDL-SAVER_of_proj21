@@ -38,11 +38,13 @@
 - 外部缓存正命中必须存在完整 payload，并且已真实恢复到 worker GPU KV cache；只有 catalog 元数据不算命中。
 - tensor payload 不得放入 metadata；开放 tail 不得标为完整 block。
 - 物理 GPU block ID 和逻辑 block 位置必须分离。key、token offset、前缀保护和策略特征使用规范内容/位置，不能使用 allocator slot。
+- 使用 vLLM 默认 Python `hash()` 生成内容 key 时，跨服务 SSD 持久化必须在 vLLM 进程启动前固定 `PYTHONHASHSEED`，并把 hash 算法、seed 身份和持久化模式写入 namespace。随机 hash 只能用于 run-scoped SSD，不能宣称跨重启复用。
 - 一个请求的兼容 metadata 不得让另一个请求产生正命中。优先使用 scheduler/worker 一致的 token-content key；全局“最近请求 token”不是缓存索引。
 - catalog、payload store、tier ledger、movement state 和 telemetry 必须一致。修改任一组件前先定义所有权和失败行为。
 - 主数据路径是 `saver-offload` / `SAVEROffloadingSpec`。新增 CPU、SSD、MLT、namespace 或 tier 生命周期能力只能进入该路径。`SAVERConnectorV2` 仅作为 `saver-v2-legacy` 正确性回归及未迁移实验，不得继续形成第二套主数据面。
 - SSD 以完整逻辑 offload block 发布和恢复。保持 namespace 隔离、checksum、write/fsync/rename/index 顺序、staged all-or-nothing load、有界容量和 restart reconciliation。
 - MLT 默认是 capability-gated `auto`。`on` 的资格检查或 CUDA guard roundtrip 失败必须明确启动失败；fallback 必须记录 effective engine，绝不能报告为 MLT。WSL safe-copy 不是原生 Linux MLT 证据。
+- vLLM canonical KV tensor 的 `torch.int8` 可只是底层字节页视图，不等于 FP8/int8 量化。MLT 必须从 `AttentionSpec` 读取逻辑 dtype、量化模式、page geometry 和布局后再建立零拷贝逻辑视图；没有量化配置证据不得把 storage dtype 写成 FP8 结论。
 - legacy `SAVERConnectorV2` 只能使用文档规定的单进程模式。新主路径使用 vLLM shared offload region，但 multiprocess、多 GPU、TP/PP、多 group 在明确矩阵通过前都属于未验证。
 - SAVER external hit 与 vLLM APC/internal `cached_tokens` 必须分开，二者不能互相作为证据。
 - 命中率必须使用物理 token counter，不能从 TTFT 反推。只有经过最大上下文 sweep 验证后才能报告 context-extension ratio。

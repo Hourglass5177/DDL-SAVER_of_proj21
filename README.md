@@ -5,7 +5,7 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)和[2026-07-13 系统审计与整改报告](docs/analysis/2026-07-13-system-audit.md)为准。提交`a6ed2eb`的干净WSL三级压力由服务日志确认实际加载Qwen3-1.7B：40/40、`exact_match=true`、429个完整block写入CPU并降级SSD、8个block从SSD提升并回填GPU、128个external hit tokens，SSD读写均非零。该结果只用于功能门禁，不代表原生Linux、正式NVMe或性能收益。
+当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)、[系统审计](docs/analysis/2026-07-13-system-audit.md)和[原生验证复核](docs/analysis/2026-07-14-autodl-native-offload.md)为准。历史干净WSL提交和旧AutoDL单服务运行都证明了真实GPU→CPU→SSD→CPU→GPU功能闭环；提交`0abac5b`又修复了跨服务hash身份、canonical MLT ABI和SSD失败遥测。提交前同内容的dirty WSL工作树达到40/40 exact、456 demote、8 promote、128 external tokens，只能作为整改方向回归，仍需在clean提交上复验。旧AutoDL“跨服务复用/corruption通过”和“canonical int8即FP8”的结论已撤回；整改后的原生复验与正式性能仍待完成。
 
 **队伍名：** MustSaveDDL，华中科技大学
 
@@ -149,7 +149,7 @@ GhostTracker记录真实逐出后的块，并把重访问反馈给分位置组�
 
 ```bash
 python -m pytest tests/test_saver -q
-# 2026-07-14，主路径与文档收敛后的本地回归：190 passed。
+# 2026-07-14，持久化与canonical MLT整改后的本地回归：201 passed。
 ```
 
 测试覆盖：
@@ -435,7 +435,8 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 3. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。
 4. **多模型和硬件覆盖有限**：当前功能证据集中在Qwen与NVIDIA环境，未能证明通用平台支持。
 5. **策略消融未完成**：Ghost/FTRL、准入和强制驱逐已有开关，但缺少同条件原生Linux矩阵来量化组件贡献。
-6. **MLT环境差异**：MLT默认`auto`并要求能力门禁和启动自检；WSL effective engine为`wsl-safe-copy`，原生Linux仍须分别验证`auto/on/off`，不能跨环境外推。
+6. **MLT环境与ABI差异**：MLT默认`auto`并要求能力门禁和启动自检；canonical二维`torch.int8`只是字节页，不等于FP8。WSL effective engine为`wsl-safe-copy`，整改后的原生Linux仍须分别验证`auto/on/off`，不能跨环境外推。
+7. **跨服务持久化**：显式SSD root必须配合server启动前固定`PYTHONHASHSEED`和namespace身份；旧AutoDL文件数202→404→593的运行不能证明复用或定点corruption，须以自动三运行门禁重新验收。
 
 ### 可改进方向
 
