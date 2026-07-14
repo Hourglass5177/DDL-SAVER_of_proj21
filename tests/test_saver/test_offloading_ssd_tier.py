@@ -5,7 +5,13 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from src.integration.vllm.offloading.ssd_tier import SAVERSSDSecondaryTier
+from src.integration.vllm.offloading.ssd_tier import (
+    SAVERSSDSecondaryTier,
+    SSDFaultInjector,
+)
+from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
+from src.saver.runtime.policy_engine import SAVERDecision, SAVERPolicyEngine
+from src.saver.storage.base import Tier
 from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.tiering.base import JobMetadata
 
@@ -14,7 +20,15 @@ def _key(byte: int, group: int = 0) -> bytes:
     return bytes([byte]) * 16 + int(group).to_bytes(4, "big")
 
 
-def _tier(tmp_path, array, *, namespace=None, capacity=64 * 1024):
+def _tier(
+    tmp_path,
+    array,
+    *,
+    namespace=None,
+    capacity=64 * 1024,
+    coordinator=None,
+    fault_mode="none",
+):
     spec = SimpleNamespace(extra_config={})
     return SAVERSSDSecondaryTier(
         spec,
@@ -22,6 +36,8 @@ def _tier(tmp_path, array, *, namespace=None, capacity=64 * 1024):
         root_dir=str(tmp_path),
         capacity_bytes=capacity,
         namespace=namespace or {"model": "unit", "layout": "canonical"},
+        coordinator=coordinator,
+        fault_injector=SSDFaultInjector(fault_mode),
     )
 
 
@@ -265,6 +281,13 @@ def test_write_all_retries_partial_os_writes(tmp_path, monkeypatch):
     assert target.read_bytes() == payload
 
 
+def test_short_write_failure_has_stable_reason_code():
+    assert (
+        SAVERSSDSecondaryTier._failure_code(OSError("short SSD write"))
+        == "short_write"
+    )
+
+
 def test_shutdown_drains_pending_store_before_restart(tmp_path):
     rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
     key = _key(24)
@@ -275,3 +298,97 @@ def test_shutdown_drains_pending_store_before_restart(tmp_path):
     restarted = _tier(tmp_path, rows)
     assert restarted.lookup(key, ReqContext("after-shutdown")) is True
     restarted.shutdown()
+
+
+class _CPUOnlyStoreEngine(SAVERPolicyEngine):
+    def decide_store(self, signals):
+        return SAVERDecision(
+            "store",
+            True,
+            Tier.CPU,
+            1.0,
+            "cpu_only",
+            backing_tier=None,
+        )
+
+
+class _RejectLoadEngine(SAVERPolicyEngine):
+    def decide_load(self, signals, *, saved_tokens):
+        return SAVERDecision("load", False, None, -1.0, "recompute_preferred")
+
+
+def test_policy_can_skip_ssd_publication_without_failing_parent_job(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(27)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        engine=_CPUOnlyStoreEngine(),
+    )
+    coordinator.observe_request([key], "r1")
+    assert coordinator.decide_store(key).backing_tier is None
+    tier = _tier(tmp_path, rows, coordinator=coordinator)
+
+    tier.submit_store(_job(1, key, 0, False))
+
+    assert _wait(tier, 1).success
+    assert tier.stats()["blocks"] == 0
+    assert tier.lookup(key, ReqContext("missing")) is False
+    tier.shutdown()
+
+
+def test_policy_can_reject_ssd_load_without_deleting_valid_payload(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(28)
+    writer = _tier(tmp_path, rows)
+    writer.submit_store(_job(1, key, 0, False))
+    assert _wait(writer, 1).success
+    namespace_id = writer.namespace_id
+    writer.shutdown()
+
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        engine=_RejectLoadEngine(),
+    )
+    reader = _tier(tmp_path, rows, coordinator=coordinator)
+
+    assert reader.namespace_id == namespace_id
+    assert reader.lookup(key, ReqContext("rejected")) is False
+    assert reader.stats()["blocks"] == 1
+    assert coordinator.snapshot(key).ssd_resident
+    reader.shutdown()
+
+
+def test_fault_after_publish_is_reconciled_as_valid_orphan(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(29)
+    tier = _tier(tmp_path, rows, fault_mode="error_after_publish")
+
+    tier.submit_store(_job(1, key, 0, False))
+
+    assert not _wait(tier, 1).success
+    assert tier.lookup(key, ReqContext("before-restart")) is False
+    tier.shutdown()
+    restarted = _tier(tmp_path, rows)
+    assert restarted.lookup(key, ReqContext("after-restart")) is True
+    restarted.shutdown()
+
+
+def test_injected_load_cancellation_preserves_destination(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(30)
+    writer = _tier(tmp_path, rows)
+    writer.submit_store(_job(1, key, 0, False))
+    assert _wait(writer, 1).success
+    writer.shutdown()
+
+    rows[3].fill(19)
+    before = rows[3].copy()
+    reader = _tier(tmp_path, rows, fault_mode="cancel_before_load_commit")
+    reader.submit_load(_job(2, key, 3, True))
+
+    assert not _wait(reader, 2).success
+    np.testing.assert_array_equal(rows[3], before)
+    assert reader.lookup(key, ReqContext("still-valid")) is True
+    reader.shutdown()

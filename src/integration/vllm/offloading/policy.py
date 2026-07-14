@@ -1,74 +1,637 @@
-"""Scheduler-owned advisory cache policy for SAVER offloading."""
+"""Scheduler-owned policy coordination for SAVER offloading."""
 
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Iterable
+from dataclasses import dataclass, field, replace
+from typing import Any, Iterable
 
-from vllm.v1.kv_offload.base import OffloadKey
+from vllm.v1.kv_offload.base import (
+    OffloadKey,
+    get_offload_block_hash,
+    get_offload_group_idx,
+)
 from vllm.v1.kv_offload.cpu.policies.base import BlockStatus, CachePolicy
 
 from src.saver.engine.eviction import SAVEREvictionEngine
+from src.saver.runtime.admission import SAVERAdmissionPolicy
+from src.saver.runtime.policy_engine import (
+    PolicySignals,
+    SAVERDecision,
+    SAVERPolicyEngine,
+)
 from src.saver.storage.base import Tier
 
 
-class SAVERAdvisoryCachePolicy(CachePolicy):
-    """Ghost/FTRL ranking with deterministic LRU as the safety fallback."""
+@dataclass
+class _SignalState:
+    token_start: int = 0
+    token_count: int = 0
+    position_known: bool = False
+    access_count: int = 0
+    reuse_count: int = 0
+    last_access_step: int = 0
+    dependent_count: int = 0
+    request_positions: dict[str, int] = field(default_factory=dict)
+    active_requests: set[str] = field(default_factory=set)
+    finished_owners: int = 0
+    cpu_resident: bool = False
+    ssd_resident: bool = False
+    ssd_backing_state: str = "unavailable"
+    last_action: str = ""
+    last_action_success: bool | None = None
 
-    def __init__(self, cache_capacity: int) -> None:
-        self.blocks: OrderedDict[OffloadKey, BlockStatus] = OrderedDict()
-        self.meta: dict[OffloadKey, dict] = {}
-        self._step = 0
-        self._engine = SAVEREvictionEngine(
+
+class SAVERPolicyCoordinator:
+    """Single scheduler-side owner of signals, decisions and feedback."""
+
+    def __init__(
+        self,
+        *,
+        block_tokens: int,
+        metrics: Any | None = None,
+        ssd_enabled: bool = False,
+        max_entries: int = 64_000,
+        engine: SAVERPolicyEngine | None = None,
+    ) -> None:
+        self.block_tokens = max(1, int(block_tokens))
+        self.metrics = metrics
+        self.ssd_enabled = bool(ssd_enabled)
+        self.max_entries = max(1, int(max_entries))
+        admission = SAVERAdmissionPolicy(
+            min_store_tokens=self.block_tokens,
+            min_ssd_saved_tokens=self.block_tokens,
+        )
+        self.engine = engine or SAVERPolicyEngine(admission)
+        self.eviction_engine = SAVEREvictionEngine(
             exploration_rate=0.0,
             shared_state=False,
         )
+        self._states: OrderedDict[OffloadKey, _SignalState] = OrderedDict()
+        self._keys_by_text: dict[str, OffloadKey] = {}
+        self._request_keys: dict[str, set[OffloadKey]] = {}
+        self._lookup_order: dict[str, list[OffloadKey]] = {}
+        self._request_positions: dict[str, dict[OffloadKey, int]] = {}
+        self._ready_accesses: dict[str, set[OffloadKey]] = {}
+        self._store_decisions: OrderedDict[OffloadKey, SAVERDecision] = OrderedDict()
+        self._eviction_meta: dict[OffloadKey, dict[str, Any]] = {}
+        self._step = 0
+        self._cpu_pressure: float | None = None
+        self._ssd_pressure: float | None = None
+        self._pending_ssd_jobs: int | None = None
+        self._ssd_load_cost_us: float | None = None
+        self._finished_requests = 0
+        self._feature_stats: dict[str, dict[str, float]] = {}
 
-    def observe_request(self, keys: Iterable[OffloadKey], block_tokens: int) -> None:
-        key_list = list(keys)
-        for index, key in enumerate(key_list):
-            meta = self.meta.setdefault(key, {})
-            meta.setdefault("token_start", index * block_tokens)
-            meta.setdefault("token_count", block_tokens)
-            meta.setdefault("created_at_step", self._step)
-            meta.setdefault("last_access_step", self._step)
-            meta.setdefault("access_count", 0)
-            meta.setdefault("ref_count", 0)
-            meta.setdefault("dependent_count", max(0, len(key_list) - index - 1))
+    @staticmethod
+    def key_text(key: OffloadKey) -> str:
+        return (
+            f"{get_offload_block_hash(key).hex()}:"
+            f"g{int(get_offload_group_idx(key))}"
+        )
+
+    def _state(self, key: OffloadKey) -> _SignalState:
+        state = self._states.get(key)
+        if state is None:
+            state = _SignalState(
+                token_count=self.block_tokens,
+                last_access_step=self._step,
+                ssd_backing_state=("not_requested" if self.ssd_enabled else "unavailable"),
+            )
+            self._states[key] = state
+            self._keys_by_text[self.key_text(key)] = key
+            self._trim_states(protected=key)
+        else:
+            self._states.move_to_end(key)
+        return state
+
+    def _trim_states(self, *, protected: OffloadKey | None = None) -> None:
+        while len(self._states) > self.max_entries:
+            victim = next(
+                (
+                    key
+                    for key, state in self._states.items()
+                    if key != protected
+                    and not state.active_requests
+                    and not state.cpu_resident
+                ),
+                None,
+            )
+            if victim is None:
+                break
+            self._states.pop(victim, None)
+            self._keys_by_text.pop(self.key_text(victim), None)
+            self._store_decisions.pop(victim, None)
+
+    def observe_request(
+        self,
+        keys: Iterable[OffloadKey],
+        req_id: str,
+        block_tokens: int | None = None,
+    ) -> None:
+        tokens = max(1, int(block_tokens or self.block_tokens))
+        self._observe_request_order(keys, req_id, tokens)
+
+    def observe_lookup(self, key: OffloadKey, req_id: str) -> None:
+        self._observe_request_order([key], req_id, self.block_tokens)
+
+    def _observe_request_order(
+        self,
+        keys: Iterable[OffloadKey],
+        req_id: str,
+        block_tokens: int,
+    ) -> None:
+        order = self._lookup_order.setdefault(req_id, [])
+        positions = self._request_positions.setdefault(req_id, {})
+        request_keys = self._request_keys.setdefault(req_id, set())
+        for key in keys:
+            position = positions.get(key)
+            if position is None:
+                position = len(order)
+                order.append(key)
+                positions[key] = position
+            state = self._state(key)
+            if not state.position_known:
+                state.token_start = position * block_tokens
+                state.position_known = True
+            state.token_count = block_tokens
+            state.request_positions.setdefault(req_id, position)
+            state.active_requests.add(req_id)
+            request_keys.add(key)
+
+    def record_ready(self, key: OffloadKey, req_id: str) -> None:
+        ready = self._ready_accesses.setdefault(req_id, set())
+        if key in ready:
+            return
+        ready.add(key)
+        state = self._state(key)
+        self._record_access(key, state, reused=state.access_count > 0)
+
+    def touch(self, keys: Iterable[OffloadKey], req_id: str | None = None) -> None:
+        self._step += 1
+        ready = self._ready_accesses.setdefault(req_id, set()) if req_id else None
+        for key in keys:
+            if ready is not None:
+                if key in ready:
+                    continue
+                ready.add(key)
+            state = self._state(key)
+            self._record_access(key, state, reused=state.access_count > 0)
+
+    def _record_access(
+        self, key: OffloadKey, state: _SignalState, *, reused: bool
+    ) -> None:
+        might_be_ghost = key in self.eviction_engine.ghosts.evicted_registry
+        before = self._weight_snapshot() if might_be_ghost else None
+        state.access_count += 1
+        state.reuse_count += int(reused)
+        state.last_access_step = self._step
+        ghost_hit = self.eviction_engine.on_access(key, self._meta(state))
+        self.engine.record_feedback(
+            self.key_text(key),
+            reused=reused,
+            ghost_hit=ghost_hit,
+        )
+        after = self._weight_snapshot() if ghost_hit else None
+        self._record(
+            "policy_feedback",
+            key_id=self.key_text(key),
+            feedback=(
+                "ghost_hit" if ghost_hit else ("reuse" if reused else "access")
+            ),
+            success=True,
+        )
+        if ghost_hit and before != after:
+            self._record(
+                "policy_weight_update",
+                key_id=self.key_text(key),
+                old_weights=before,
+                new_weights=after,
+            )
+
+    def finish_request(self, req_id: str) -> None:
+        request_length = len(self._lookup_order.get(req_id, ()))
+        for key in self._request_keys.pop(req_id, set()):
+            state = self._states.get(key)
+            if state is None:
+                continue
+            position = state.request_positions.pop(req_id, None)
+            if position is not None:
+                state.dependent_count = max(
+                    state.dependent_count,
+                    request_length - position - 1,
+                )
+            state.active_requests.discard(req_id)
+            state.finished_owners += 1
+        self._lookup_order.pop(req_id, None)
+        self._request_positions.pop(req_id, None)
+        self._ready_accesses.pop(req_id, None)
+        self._finished_requests += 1
+        if self._finished_requests % 16 == 0:
+            self.emit_feature_summary()
+        self._trim_states()
+
+    def advance_step(self) -> None:
+        self._step += 1
+
+    def update_cpu_pressure(self, pressure: float) -> None:
+        self._cpu_pressure = min(1.0, max(0.0, float(pressure)))
+
+    def update_ssd_stats(self, stats: dict[str, Any]) -> None:
+        capacity = int(stats.get("capacity_bytes", 0) or 0)
+        used = int(stats.get("used_bytes", 0) or 0)
+        reserved = int(stats.get("reserved_bytes", 0) or 0)
+        self._ssd_pressure = (
+            min(1.0, max(0.0, (used + reserved) / capacity))
+            if capacity > 0
+            else None
+        )
+        self._pending_ssd_jobs = int(stats.get("pending_jobs", 0) or 0)
+
+    def record_ssd_latency(self, direction: str, latency_us: float) -> None:
+        if direction != "load" or latency_us < 0:
+            return
+        if self._ssd_load_cost_us is None:
+            self._ssd_load_cost_us = float(latency_us)
+        else:
+            self._ssd_load_cost_us = (
+                0.8 * self._ssd_load_cost_us + 0.2 * float(latency_us)
+            )
+
+    def snapshot(self, key: OffloadKey, *, ref_count: int = 0) -> PolicySignals:
+        state = self._state(key)
+        active_dependencies = [
+            len(self._lookup_order.get(req_id, ())) - position - 1
+            for req_id, position in state.request_positions.items()
+        ]
+        if active_dependencies:
+            state.dependent_count = max(
+                state.dependent_count,
+                *active_dependencies,
+            )
+        signals = PolicySignals(
+            key=self.key_text(key),
+            token_start=state.token_start,
+            token_count=state.token_count,
+            access_count=state.access_count,
+            reuse_count=state.reuse_count,
+            recency_steps=max(0, self._step - state.last_access_step),
+            is_complete=state.finished_owners > 0 and not state.active_requests,
+            active_request_count=len(state.active_requests),
+            shared_prefix_degree=max(0, len(state.active_requests) - 1),
+            dependent_count=state.dependent_count,
+            ref_count=max(0, int(ref_count)),
+            cpu_resident=state.cpu_resident,
+            ssd_resident=state.ssd_resident,
+            ssd_backing_state=state.ssd_backing_state,
+            cpu_pressure=self._cpu_pressure,
+            ssd_pressure=self._ssd_pressure,
+            pending_ssd_jobs=self._pending_ssd_jobs,
+            load_cost_us=self._ssd_load_cost_us,
+            last_action=state.last_action,
+            last_action_success=state.last_action_success,
+        )
+        self._accumulate(signals)
+        return signals
+
+    def decide_store(self, key: OffloadKey) -> SAVERDecision:
+        existing = self._store_decisions.get(key)
+        if existing is not None:
+            self._store_decisions.move_to_end(key)
+            return existing
+        signals = self.snapshot(key)
+        try:
+            decision = self.engine.decide_store(signals)
+            if decision.action != "store":
+                raise ValueError("store decision returned the wrong action")
+            if decision.admit:
+                if decision.target_tier not in {Tier.CPU, Tier.SSD}:
+                    raise ValueError("store decision returned an invalid target tier")
+                if decision.backing_tier not in {None, Tier.SSD}:
+                    raise ValueError("store decision returned an invalid backing tier")
+                decision = replace(
+                    decision,
+                    target_tier=Tier.CPU,
+                    backing_tier=(
+                        Tier.SSD
+                        if decision.target_tier == Tier.SSD
+                        else decision.backing_tier
+                    ),
+                )
+            elif decision.target_tier is not None or decision.backing_tier is not None:
+                raise ValueError("rejected store decision returned a target tier")
+        except Exception as exc:
+            decision = SAVERDecision(
+                "store",
+                True,
+                Tier.CPU,
+                0.0,
+                "safe_fallback",
+                metadata={"fallback_reason": type(exc).__name__},
+                backing_tier=Tier.SSD if self.ssd_enabled else None,
+            )
+            self._record("policy_fallback", action="store", reason=type(exc).__name__)
+        if not self.ssd_enabled and decision.backing_tier is not None:
+            decision = replace(decision, backing_tier=None)
+        state = self._state(key)
+        state.last_action = "store"
+        state.last_action_success = None
+        state.ssd_backing_state = (
+            "requested" if decision.backing_tier == Tier.SSD else "not_requested"
+        )
+        self._store_decisions[key] = decision
+        if len(self._store_decisions) > self.max_entries:
+            self._store_decisions.popitem(last=False)
+        self._record_decision(key, decision, signals)
+        return decision
+
+    def decide_load(self, key: OffloadKey, *, saved_tokens: int) -> SAVERDecision:
+        signals = self.snapshot(key)
+        try:
+            decision = self.engine.decide_load(signals, saved_tokens=saved_tokens)
+            if decision.action != "load":
+                raise ValueError("load decision returned the wrong action")
+            expected_target = Tier.GPU if decision.admit else None
+            if decision.target_tier != expected_target or decision.backing_tier is not None:
+                raise ValueError("load decision returned invalid tier fields")
+        except Exception as exc:
+            decision = SAVERDecision(
+                "load",
+                True,
+                Tier.GPU,
+                0.0,
+                "safe_fallback",
+                metadata={"fallback_reason": type(exc).__name__},
+            )
+            self._record("policy_fallback", action="load", reason=type(exc).__name__)
+        state = self._state(key)
+        state.last_action = "load"
+        state.last_action_success = None
+        self._record_decision(key, decision, signals)
+        return decision
+
+    def should_persist(self, key: OffloadKey) -> bool:
+        decision = self._store_decisions.get(key)
+        return decision is None or decision.backing_tier == Tier.SSD
+
+    def mark_cpu_resident(self, key: OffloadKey, resident: bool) -> None:
+        self._state(key).cpu_resident = bool(resident)
+
+    def mark_ssd_pending(self, key: OffloadKey) -> None:
+        self._state(key).ssd_backing_state = "inflight"
+
+    def mark_ssd_result(self, key: OffloadKey, *, success: bool) -> None:
+        state = self._state(key)
+        state.ssd_resident = bool(success)
+        state.ssd_backing_state = "resident" if success else "failed"
+        state.last_action = "ssd_store"
+        state.last_action_success = bool(success)
+
+    def observe_ssd_resident(self, key: OffloadKey) -> None:
+        state = self._state(key)
+        state.ssd_resident = True
+        state.ssd_backing_state = "resident"
+
+    def mark_load_result(self, keys: Iterable[OffloadKey], *, success: bool) -> None:
+        for key in keys:
+            state = self._state(key)
+            state.last_action = "load"
+            state.last_action_success = bool(success)
+            self._record(
+                "policy_feedback",
+                key_id=self.key_text(key),
+                feedback="load_result",
+                success=bool(success),
+            )
+
+    def mark_ssd_absent(self, key: OffloadKey) -> None:
+        state = self._state(key)
+        state.ssd_resident = False
+        if state.ssd_backing_state == "resident":
+            state.ssd_backing_state = "evicted"
+
+    def mark_ssd_absent_by_id(self, key_id: str) -> None:
+        key = self._keys_by_text.get(key_id)
+        if key is not None:
+            self.mark_ssd_absent(key)
+
+    def rank_eviction_candidates(
+        self,
+        candidates: list[tuple[OffloadKey, BlockStatus]],
+        n: int,
+    ) -> list[OffloadKey]:
+        payload = []
+        for key, block in candidates:
+            self.snapshot(key, ref_count=block.ref_cnt)
+            meta = self._meta(self._state(key))
+            meta["ref_count"] = block.ref_cnt
+            payload.append((key, meta))
+        try:
+            selected = self.eviction_engine.select_victims(
+                payload,
+                n,
+                Tier.CPU,
+                current_step=self._step,
+            )
+        except Exception as exc:
+            self._record("policy_fallback", action="evict", reason=type(exc).__name__)
+            return []
+        allowed = {key for key, _ in candidates}
+        if len(selected) != n or len(set(selected)) != n or any(
+            key not in allowed for key in selected
+        ):
+            self._record("policy_fallback", action="evict", reason="invalid_candidates")
+            return []
+        selected_set = set(selected)
+        self._eviction_meta.update(
+            {key: meta for key, meta in payload if key in selected_set}
+        )
+        return list(selected)
+
+    def record_eviction(self, key: OffloadKey) -> None:
+        state = self._state(key)
+        meta = self._eviction_meta.pop(key, self._meta(state))
+        self.eviction_engine.record_eviction(key, meta)
+        state.cpu_resident = False
+        state.last_action = "evict"
+        state.last_action_success = True
+        self._record(
+            "policy_feedback",
+            key_id=self.key_text(key),
+            feedback="eviction",
+            success=True,
+            dimension_scores=meta.get("_saver_dim_scores", {}),
+        )
+
+    def reset(self) -> None:
+        self.emit_feature_summary()
+        self._states.clear()
+        self._keys_by_text.clear()
+        self._request_keys.clear()
+        self._lookup_order.clear()
+        self._request_positions.clear()
+        self._ready_accesses.clear()
+        self._store_decisions.clear()
+        self._eviction_meta.clear()
+        self._feature_stats.clear()
+        self.eviction_engine.ghosts.clear()
+
+    def feature_summary(self) -> dict[str, dict[str, float]]:
+        result = {}
+        for name, values in self._feature_stats.items():
+            count = values["count"]
+            result[name] = {
+                "count": count,
+                "available": values["available"],
+                "nonzero": values["nonzero"],
+                "min": values["min"] if values["available"] else 0.0,
+                "max": values["max"] if values["available"] else 0.0,
+                "mean": (
+                    values["sum"] / values["available"]
+                    if values["available"]
+                    else 0.0
+                ),
+            }
+        return result
+
+    def emit_feature_summary(self) -> None:
+        summary = self.feature_summary()
+        if summary:
+            self._record("policy_feature_summary", features=summary)
+
+    def _accumulate(self, signals: PolicySignals) -> None:
+        fields = (
+            "token_start",
+            "token_count",
+            "access_count",
+            "reuse_count",
+            "recency_steps",
+            "is_complete",
+            "active_request_count",
+            "shared_prefix_degree",
+            "dependent_count",
+            "ref_count",
+            "cpu_resident",
+            "ssd_resident",
+            "cpu_pressure",
+            "ssd_pressure",
+            "pending_ssd_jobs",
+            "recompute_cost_us",
+            "load_cost_us",
+            "apc_tokens",
+        )
+        for name in fields:
+            value = getattr(signals, name)
+            stats = self._feature_stats.setdefault(
+                name,
+                {
+                    "count": 0.0,
+                    "available": 0.0,
+                    "nonzero": 0.0,
+                    "min": float("inf"),
+                    "max": float("-inf"),
+                    "sum": 0.0,
+                },
+            )
+            stats["count"] += 1
+            if value is None:
+                continue
+            number = float(value)
+            stats["available"] += 1
+            stats["nonzero"] += int(number != 0.0)
+            stats["min"] = min(stats["min"], number)
+            stats["max"] = max(stats["max"], number)
+            stats["sum"] += number
+
+    def _record_decision(
+        self, key: OffloadKey, decision: SAVERDecision, signals: PolicySignals
+    ) -> None:
+        unavailable = [
+            name
+            for name in (
+                "cpu_pressure",
+                "ssd_pressure",
+                "pending_ssd_jobs",
+                "recompute_cost_us",
+                "load_cost_us",
+                "apc_tokens",
+            )
+            if getattr(signals, name) is None
+        ]
+        self._record(
+            "policy_decision",
+            key_id=self.key_text(key),
+            action=decision.action,
+            accepted=decision.admit,
+            target_tier=(decision.target_tier.name if decision.target_tier else "none"),
+            backing_tier=(
+                decision.backing_tier.name if decision.backing_tier else "none"
+            ),
+            score=decision.score,
+            reason=decision.reason,
+            unavailable_fields=unavailable,
+        )
+
+    def _record(self, event: str, **fields: Any) -> None:
+        if self.metrics is not None:
+            self.metrics.record(event, **fields)
+
+    def _weight_snapshot(self) -> dict[str, list[float]]:
+        return {
+            f"group_{index}": self.eviction_engine.ftrl.get_weights(index).tolist()
+            for index in range(self.eviction_engine.ftrl.num_groups)
+        }
+
+    @staticmethod
+    def _meta(state: _SignalState) -> dict[str, Any]:
+        return {
+            "token_start": state.token_start,
+            "token_count": state.token_count,
+            "last_access_step": state.last_access_step,
+            "access_count": state.access_count,
+            "ref_count": 0,
+            "shared_prefix_degree": max(0, len(state.active_requests) - 1),
+            "dependent_count": state.dependent_count,
+            "is_complete": state.finished_owners > 0 and not state.active_requests,
+        }
+
+
+class SAVERAdvisoryCachePolicy(CachePolicy):
+    """SAVER ranking with deterministic LRU as the safety fallback."""
+
+    def __init__(
+        self,
+        cache_capacity: int,
+        coordinator: SAVERPolicyCoordinator | None = None,
+    ) -> None:
+        self.blocks: OrderedDict[OffloadKey, BlockStatus] = OrderedDict()
+        self.coordinator = coordinator or SAVERPolicyCoordinator(block_tokens=16)
+        self.cache_capacity = int(cache_capacity)
+
+    def observe_request(
+        self,
+        keys: Iterable[OffloadKey],
+        block_tokens: int,
+        req_id: str = "policy-direct",
+    ) -> None:
+        self.coordinator.observe_request(keys, req_id, block_tokens)
 
     def get(self, key: OffloadKey) -> BlockStatus | None:
         return self.blocks.get(key)
 
     def insert(self, key: OffloadKey, block: BlockStatus) -> None:
         self.blocks[key] = block
-        self.meta.setdefault(
-            key,
-            {
-                "token_start": 0,
-                "token_count": 1,
-                "created_at_step": self._step,
-                "last_access_step": self._step,
-                "access_count": 0,
-                "ref_count": 0,
-                "dependent_count": 0,
-            },
-        )
-        self._engine.on_access(key, self.meta[key])
+        self.coordinator.mark_cpu_resident(key, True)
 
     def remove(self, key: OffloadKey) -> None:
         del self.blocks[key]
-        self.meta.pop(key, None)
+        self.coordinator.mark_cpu_resident(key, False)
 
     def touch(self, keys: Iterable[OffloadKey]) -> None:
-        self._step += 1
-        for key in reversed(list(keys)):
-            if key not in self.blocks:
-                continue
-            self.blocks.move_to_end(key)
-            meta = self.meta.setdefault(key, {})
-            meta["last_access_step"] = self._step
-            meta["access_count"] = int(meta.get("access_count", 0)) + 1
-            self._engine.on_access(key, meta)
+        key_list = list(keys)
+        for key in reversed(key_list):
+            if key in self.blocks:
+                self.blocks.move_to_end(key)
 
     def evict(
         self, n: int, protected: set[OffloadKey]
@@ -76,26 +639,21 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         if n == 0:
             return []
         candidates = [
-            (key, self.meta.setdefault(key, {}))
+            (key, block)
             for key, block in self.blocks.items()
             if block.ref_cnt == 0 and key not in protected
         ]
         if len(candidates) < n:
             return None
-        try:
-            selected = self._engine.select_victims(candidates, n, Tier.CPU)
-        except Exception:
-            selected = []
-        if len(selected) != n or len(set(selected)) != n:
+        selected = self.coordinator.rank_eviction_candidates(candidates, n)
+        if not selected:
             selected = [key for key, _ in candidates[:n]]
         victims = [(key, self.blocks[key]) for key in selected]
         for key, _ in victims:
             del self.blocks[key]
-            self._engine.record_eviction(key, self.meta.get(key, {}))
-            self.meta.pop(key, None)
+            self.coordinator.record_eviction(key)
         return victims
 
     def clear(self) -> None:
         self.blocks.clear()
-        self.meta.clear()
-        self._engine.ghosts.clear()
+        self.coordinator.reset()

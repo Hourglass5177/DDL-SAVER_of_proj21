@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable
 
+import numpy as np
+
 from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
@@ -33,11 +35,42 @@ from .metrics import OffloadMetrics
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
 
+    from .policy import SAVERPolicyCoordinator
+
 
 _MAGIC = b"SVRKVSSD"
 _SCHEMA_VERSION = 1
 _PREFIX = struct.Struct("<8sII")
 _MAX_HEADER_BYTES = 64 * 1024
+_FAULT_MODES = {
+    "none",
+    "enospc_before_write",
+    "error_after_publish",
+    "cancel_before_load_commit",
+}
+
+
+class SSDFaultInjector:
+    """One-shot phase fault used only by explicit correctness gates."""
+
+    def __init__(self, mode: str = "none") -> None:
+        normalized = str(mode).lower()
+        if normalized not in _FAULT_MODES:
+            raise ValueError(f"unknown SSD fault mode: {mode}")
+        self.mode = normalized
+        self._fired = False
+        self._lock = threading.Lock()
+
+    def trigger(self, phase: str) -> None:
+        with self._lock:
+            if self._fired or self.mode != phase:
+                return
+            self._fired = True
+        if phase == "enospc_before_write":
+            raise OSError(errno.ENOSPC, "injected SSD capacity failure")
+        if phase == "cancel_before_load_commit":
+            raise OSError(errno.ECANCELED, "injected SSD load cancellation")
+        raise RuntimeError("injected SSD failure after payload publication")
 
 
 @dataclass(frozen=True)
@@ -51,6 +84,17 @@ class _JobOutcome:
     quarantined: bool = False
     completed_keys: tuple[str, ...] = ()
     skipped_existing_keys: tuple[str, ...] = ()
+    policy_skipped_keys: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class _PendingJob:
+    future: Future[_JobOutcome]
+    keys: dict[str, OffloadKey]
+    active_keys: frozenset[str]
+    reservation: int
+    direction: str
+    start_ns: int
 
 
 def _canonical_json(value: object) -> bytes:
@@ -88,6 +132,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         n_read_threads: int = 2,
         n_write_threads: int = 1,
         max_pending_jobs: int = 64,
+        coordinator: "SAVERPolicyCoordinator | None" = None,
+        fault_injector: SSDFaultInjector | None = None,
     ) -> None:
         super().__init__(offloading_spec, primary_kv_view, tier_type)
         if capacity_bytes <= 0:
@@ -101,6 +147,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             raise ValueError("SSD capacity cannot hold one complete logical block")
         self._capacity_bytes = int(capacity_bytes)
         self._max_pending_jobs = max(1, int(max_pending_jobs))
+        self._coordinator = coordinator
+        self._fault_injector = fault_injector or SSDFaultInjector()
         self._namespace = dict(namespace)
         self._namespace["ssd_schema"] = _SCHEMA_VERSION
         namespace_json = _canonical_json(self._namespace)
@@ -141,7 +189,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
 
         self._active_keys: set[str] = set()
         self._reserved_bytes = 0
-        self._jobs: dict[int, tuple[Future[_JobOutcome], set[str], int, str]] = {}
+        self._jobs: dict[int, _PendingJob] = {}
         self._reads = ThreadPoolExecutor(
             max_workers=max(1, int(n_read_threads)), thread_name_prefix="saver-ssd-read"
         )
@@ -149,6 +197,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             max_workers=max(1, int(n_write_threads)), thread_name_prefix="saver-ssd-write"
         )
         self._reconcile()
+        if self._coordinator is not None:
+            self._coordinator.update_ssd_stats(self.stats())
 
     @property
     def namespace_id(self) -> str:
@@ -250,6 +300,10 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         if isinstance(exc, OSError):
             if exc.errno == errno.ENOSPC:
                 return "enospc"
+            if exc.errno == errno.ECANCELED:
+                return "canceled"
+            if "short ssd write" in str(exc).lower():
+                return "short_write"
             return f"oserror_{exc.errno or 'unknown'}"
         message = str(exc).lower()
         for marker, code in (
@@ -260,6 +314,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             ("geometry", "geometry_mismatch"),
             ("schema", "schema_mismatch"),
             ("short ssd write", "short_write"),
+            ("injected ssd failure after payload publication", "after_publish"),
         ):
             if marker in message:
                 return code
@@ -332,6 +387,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 self._fsync_dir(victim_path.parent)
                 self._db.execute("DELETE FROM blocks WHERE key = ?", (key,))
                 self._db.commit()
+                if self._coordinator is not None:
+                    self._coordinator.mark_ssd_absent_by_id(key)
                 self._metrics.record(
                     "ssd_evict_complete",
                     success=True,
@@ -349,12 +406,25 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 "SELECT relpath, file_size FROM blocks WHERE key = ?", (key_text,)
             ).fetchone()
             if row is None:
+                if self._coordinator is not None:
+                    self._coordinator.mark_ssd_absent(key)
                 return False
             path = self._absolute_path(row[0])
             if not path.is_file() or path.stat().st_size != int(row[1]):
                 self._db.execute("DELETE FROM blocks WHERE key = ?", (key_text,))
                 self._db.commit()
+                if self._coordinator is not None:
+                    self._coordinator.mark_ssd_absent(key)
                 return False
+            if self._coordinator is not None:
+                self._coordinator.observe_ssd_resident(key)
+                self._coordinator.update_ssd_stats(self.stats())
+                decision = self._coordinator.decide_load(
+                    key,
+                    saved_tokens=self._coordinator.block_tokens,
+                )
+                if not decision.admit:
+                    return False
             self._db.execute(
                 "UPDATE blocks SET last_access_ns = ? WHERE key = ?",
                 (time.time_ns(), key_text),
@@ -376,7 +446,46 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
 
     def submit_store(self, job_metadata: JobMetadata) -> None:
         keys = list(job_metadata.keys)
-        key_texts = {_key_text(key) for key in keys}
+        selected_indexes = [
+            index
+            for index, key in enumerate(keys)
+            if self._coordinator is None or self._coordinator.should_persist(key)
+        ]
+        selected_index_set = set(selected_indexes)
+        selected_keys = [keys[index] for index in selected_indexes]
+        skipped_keys = [
+            key for index, key in enumerate(keys) if index not in selected_index_set
+        ]
+        filtered_job = JobMetadata(
+            job_id=job_metadata.job_id,
+            keys=selected_keys,
+            block_ids=np.asarray(job_metadata.block_ids)[selected_indexes],
+            is_promotion=job_metadata.is_promotion,
+            req_context=job_metadata.req_context,
+        )
+        key_map = {_key_text(key): key for key in keys}
+        key_texts = {_key_text(key) for key in selected_keys}
+        skipped_key_texts = tuple(_key_text(key) for key in skipped_keys)
+        if not selected_keys:
+            future: Future[_JobOutcome] = Future()
+            future.set_result(
+                _JobOutcome(
+                    success=True,
+                    attempted_blocks=len(keys),
+                    policy_skipped_keys=skipped_key_texts,
+                )
+            )
+            self._jobs[job_metadata.job_id] = _PendingJob(
+                future=future,
+                keys=key_map,
+                active_keys=frozenset(),
+                reservation=0,
+                direction="store",
+                start_ns=time.time_ns(),
+            )
+            if self._coordinator is not None:
+                self._coordinator.update_ssd_stats(self.stats())
+            return
         with self._lock:
             existing = {
                 row[0]
@@ -389,7 +498,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 _PREFIX.size
                 + len(_canonical_json(self._header(key, "0" * 32)))
                 + self._block_size
-                for key in keys
+                for key in selected_keys
                 if _key_text(key) not in existing
             )
             failure_code = ""
@@ -404,21 +513,48 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         success=False,
                         attempted_blocks=len(keys),
                         failure_code=failure_code,
+                        policy_skipped_keys=skipped_key_texts,
                     )
                 )
-                self._jobs[job_metadata.job_id] = (
-                    future,
-                    key_texts,
-                    0,
-                    "store",
+                self._jobs[job_metadata.job_id] = _PendingJob(
+                    future=future,
+                    keys=key_map,
+                    active_keys=frozenset(),
+                    reservation=0,
+                    direction="store",
+                    start_ns=time.time_ns(),
                 )
+                if self._coordinator is not None:
+                    self._coordinator.update_ssd_stats(self.stats())
                 return
             self._active_keys.update(key_texts)
-        future = self._writes.submit(self._store_job, job_metadata)
+            if self._coordinator is not None:
+                for key in selected_keys:
+                    self._coordinator.mark_ssd_pending(key)
+        future = self._writes.submit(
+            self._store_job,
+            filtered_job,
+            len(keys),
+            skipped_key_texts,
+        )
         with self._lock:
-            self._jobs[job_metadata.job_id] = (future, key_texts, estimate, "store")
+            self._jobs[job_metadata.job_id] = _PendingJob(
+                future=future,
+                keys=key_map,
+                active_keys=frozenset(key_texts),
+                reservation=estimate,
+                direction="store",
+                start_ns=time.time_ns(),
+            )
+            if self._coordinator is not None:
+                self._coordinator.update_ssd_stats(self.stats())
 
-    def _store_job(self, job: JobMetadata) -> _JobOutcome:
+    def _store_job(
+        self,
+        job: JobMetadata,
+        attempted_blocks: int | None = None,
+        policy_skipped_keys: tuple[str, ...] = (),
+    ) -> _JobOutcome:
         success = True
         completed_blocks = 0
         completed_bytes = 0
@@ -446,9 +582,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 tmp = final.with_suffix(
                     final.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}"
                 )
+                self._fault_injector.trigger("enospc_before_write")
                 self._write_all(tmp, encoded)
                 os.replace(tmp, final)
                 self._fsync_dir(final.parent)
+                self._fault_injector.trigger("error_after_publish")
                 with self._lock:
                     self._db.execute(
                         "INSERT OR REPLACE INTO blocks VALUES (?, ?, ?, ?, ?, ?)",
@@ -483,17 +621,21 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     pass
         return _JobOutcome(
             success=success,
-            attempted_blocks=len(job.keys),
+            attempted_blocks=(
+                len(job.keys) if attempted_blocks is None else attempted_blocks
+            ),
             completed_blocks=completed_blocks,
             completed_bytes=completed_bytes,
             failure_code=failure_code,
             failed_key=failed_key,
             completed_keys=tuple(completed_keys),
             skipped_existing_keys=tuple(skipped_existing_keys),
+            policy_skipped_keys=policy_skipped_keys,
         )
 
     def submit_load(self, job_metadata: JobMetadata) -> None:
-        key_texts = {_key_text(key) for key in job_metadata.keys}
+        key_map = {_key_text(key): key for key in job_metadata.keys}
+        key_texts = set(key_map)
         with self._lock:
             if len(self._jobs) >= self._max_pending_jobs:
                 future: Future[_JobOutcome] = Future()
@@ -504,12 +646,30 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         failure_code="queue_full",
                     )
                 )
-                self._jobs[job_metadata.job_id] = (future, key_texts, 0, "load")
+                self._jobs[job_metadata.job_id] = _PendingJob(
+                    future=future,
+                    keys=key_map,
+                    active_keys=frozenset(),
+                    reservation=0,
+                    direction="load",
+                    start_ns=time.time_ns(),
+                )
+                if self._coordinator is not None:
+                    self._coordinator.update_ssd_stats(self.stats())
                 return
             self._active_keys.update(key_texts)
         future = self._reads.submit(self._load_job, job_metadata)
         with self._lock:
-            self._jobs[job_metadata.job_id] = (future, key_texts, 0, "load")
+            self._jobs[job_metadata.job_id] = _PendingJob(
+                future=future,
+                keys=key_map,
+                active_keys=frozenset(key_texts),
+                reservation=0,
+                direction="load",
+                start_ns=time.time_ns(),
+            )
+            if self._coordinator is not None:
+                self._coordinator.update_ssd_stats(self.stats())
 
     def _load_job(self, job: JobMetadata) -> _JobOutcome:
         staged: list[tuple[int, bytes]] = []
@@ -536,6 +696,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         self._db.execute("DELETE FROM blocks WHERE key = ?", (key_text,))
                         self._db.commit()
                         self._quarantine(path)
+                        if self._coordinator is not None:
+                            self._coordinator.mark_ssd_absent(key)
                     self._metrics.record(
                         "ssd_load_rejected",
                         success=False,
@@ -551,6 +713,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         quarantined=True,
                     )
                 staged.append((int(block_id), payload))
+            self._fault_injector.trigger("cancel_before_load_commit")
             for block_id, payload in staged:
                 offset = block_id * self._block_size
                 self._primary_bytes[offset : offset + self._block_size] = payload
@@ -571,33 +734,58 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
     def get_finished_jobs(self) -> Iterable[JobResult]:
         finished: list[JobResult] = []
         with self._lock:
-            for job_id, (future, keys, reservation, direction) in list(self._jobs.items()):
-                if not future.done():
+            for job_id, pending in list(self._jobs.items()):
+                if not pending.future.done():
                     continue
                 try:
-                    outcome = future.result()
+                    outcome = pending.future.result()
                 except Exception as exc:
                     outcome = _JobOutcome(
                         success=False,
-                        attempted_blocks=len(keys),
+                        attempted_blocks=len(pending.keys),
                         failure_code=self._failure_code(exc),
                     )
-                self._active_keys.difference_update(keys)
-                self._reserved_bytes = max(0, self._reserved_bytes - reservation)
+                self._active_keys.difference_update(pending.active_keys)
+                self._reserved_bytes = max(
+                    0, self._reserved_bytes - pending.reservation
+                )
                 del self._jobs[job_id]
                 finished.append(JobResult(job_id=job_id, success=outcome.success))
+                if self._coordinator is not None:
+                    completed = set(outcome.completed_keys) | set(
+                        outcome.skipped_existing_keys
+                    )
+                    for key_id, key in pending.keys.items():
+                        if pending.direction == "store" and key_id not in set(
+                            outcome.policy_skipped_keys
+                        ):
+                            self._coordinator.mark_ssd_result(
+                                key,
+                                success=key_id in completed,
+                            )
+                    if pending.direction == "load":
+                        self._coordinator.mark_load_result(
+                            pending.keys.values(),
+                            success=outcome.success,
+                        )
+                    self._coordinator.record_ssd_latency(
+                        pending.direction,
+                        (time.time_ns() - pending.start_ns) / 1_000.0,
+                    )
+                    self._coordinator.update_ssd_stats(self.stats())
                 self._metrics.record(
-                    f"ssd_{direction}_complete",
+                    f"ssd_{pending.direction}_complete",
                     success=outcome.success,
                     attempted_blocks=outcome.attempted_blocks,
                     completed_blocks=outcome.completed_blocks,
                     blocks=outcome.completed_blocks,
                     bytes=outcome.completed_bytes,
                     completed_bytes=outcome.completed_bytes,
-                    key_ids=sorted(keys),
-                    attempted_key_ids=sorted(keys),
+                    key_ids=sorted(pending.keys),
+                    attempted_key_ids=sorted(pending.keys),
                     completed_key_ids=list(outcome.completed_keys),
                     skipped_existing_key_ids=list(outcome.skipped_existing_keys),
+                    policy_skipped_key_ids=list(outcome.policy_skipped_keys),
                     failure_code=outcome.failure_code,
                     failed_key=outcome.failed_key,
                     quarantined=outcome.quarantined,

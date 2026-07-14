@@ -76,7 +76,11 @@ def extract_features(block: Any, current_step: int = 0,
 
     # Extract raw features via duck-typing
     ref_count = max(0, getattr(block, 'ref_count', 0))
+    shared_degree = max(
+        0, getattr(block, 'shared_prefix_degree', ref_count)
+    )
     req_id = getattr(block, 'request_id', '')
+    is_complete = bool(getattr(block, 'is_complete', False))
     ac = max(0, getattr(block, 'access_count', 0))
     ts = max(0, getattr(block, 'token_start', 0))
     tc = max(1, getattr(block, 'token_count', 16))
@@ -85,8 +89,8 @@ def extract_features(block: Any, current_step: int = 0,
 
     age = max(0, current_step - last_step)
     feats = ScoreFeatures(
-        shared=1.0 / (1.0 + ref_count),
-        complete=3.0 if req_id in finished_ids else 0.0,
+        shared=1.0 / (1.0 + shared_degree),
+        complete=3.0 if is_complete or req_id in finished_ids else 0.0,
         chain=1.0 / (1.0 + max(deps, 3 if ts < TOKEN_PREFIX_BOUNDARY else 0)),
         recency=min(1.0, age / max(1.0, current_step * 0.3 + 1)),
         frequency=1.0 / (1.0 + ac),

@@ -11,13 +11,17 @@ from typing import Any
 
 
 class OffloadMetrics:
+    _locks_guard = threading.Lock()
+    _path_locks: dict[Path, threading.Lock] = {}
+
     def __init__(self, root: str, run_id: str, role: str) -> None:
         self.run_id = run_id or "unscoped"
         self.role = role
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / f"{self.run_id}.{role}.p{os.getpid()}.jsonl"
-        self._lock = threading.Lock()
+        with self._locks_guard:
+            self._lock = self._path_locks.setdefault(self.path, threading.Lock())
         self.record(
             "process_start",
             git_commit=os.environ.get("SAVER_GIT_COMMIT", ""),
@@ -40,7 +44,13 @@ class OffloadMetrics:
         with self._lock:
             fd = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
             try:
-                os.write(fd, line.encode("utf-8"))
+                payload = line.encode("utf-8")
+                offset = 0
+                while offset < len(payload):
+                    written = os.write(fd, payload[offset:])
+                    if written <= 0:
+                        raise OSError("short metrics write")
+                    offset += written
             finally:
                 os.close(fd)
 
@@ -70,6 +80,15 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     fallback_reasons: dict[str, int] = {}
     admission_accepts = 0
     admission_rejects = 0
+    policy_decisions: dict[str, dict[str, int]] = {}
+    policy_reasons: dict[str, int] = {}
+    policy_backing_tiers: dict[str, int] = {}
+    policy_unavailable_fields: dict[str, int] = {}
+    policy_feedback: dict[str, int] = {}
+    policy_fallbacks: dict[str, int] = {}
+    policy_weight_updates = 0
+    policy_feature_summary: dict[str, Any] = {}
+    policy_feature_timestamp = -1
     git_commit = ""
     git_dirty = True
     model_id = ""
@@ -148,6 +167,39 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                     admission_accepts += 1
                 elif event.get("accepted") is False:
                     admission_rejects += 1
+            elif name == "policy_decision":
+                action = str(event.get("action", "unknown"))
+                outcome = (
+                    "accepted" if event.get("accepted") is True else "rejected"
+                )
+                action_counts = policy_decisions.setdefault(
+                    action, {"accepted": 0, "rejected": 0}
+                )
+                action_counts[outcome] += 1
+                reason = str(event.get("reason", "unknown"))
+                policy_reasons[reason] = policy_reasons.get(reason, 0) + 1
+                backing = str(event.get("backing_tier", "none"))
+                policy_backing_tiers[backing] = (
+                    policy_backing_tiers.get(backing, 0) + 1
+                )
+                for field in event.get("unavailable_fields", []) or []:
+                    field_name = str(field)
+                    policy_unavailable_fields[field_name] = (
+                        policy_unavailable_fields.get(field_name, 0) + 1
+                    )
+            elif name == "policy_feedback":
+                feedback = str(event.get("feedback", "unknown"))
+                policy_feedback[feedback] = policy_feedback.get(feedback, 0) + 1
+            elif name == "policy_fallback":
+                reason = str(event.get("reason", "unknown"))
+                policy_fallbacks[reason] = policy_fallbacks.get(reason, 0) + 1
+            elif name == "policy_weight_update":
+                policy_weight_updates += 1
+            elif name == "policy_feature_summary":
+                timestamp = int(event.get("timestamp_ns", 0) or 0)
+                if timestamp >= policy_feature_timestamp:
+                    policy_feature_timestamp = timestamp
+                    policy_feature_summary = dict(event.get("features", {}) or {})
     return {
         "metrics_schema_version": 2,
         "metrics_run_id": expected_run_id,
@@ -184,4 +236,16 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "promote_bytes": completed_byte_counts.get("ssd_load_complete", 0),
         "admission_accepts": admission_accepts,
         "admission_rejects": admission_rejects,
+        "policy_decisions": policy_decisions,
+        "policy_reasons": policy_reasons,
+        "policy_backing_tiers": policy_backing_tiers,
+        "policy_unavailable_fields": policy_unavailable_fields,
+        "policy_feedback": policy_feedback,
+        "policy_fallbacks": policy_fallbacks,
+        "policy_weight_updates": policy_weight_updates,
+        "policy_feature_summary": policy_feature_summary,
+        "ghost_hits": {"policy": policy_feedback.get("ghost_hit", 0)},
+        "ghost_total": policy_feedback.get("ghost_hit", 0),
+        "ftrl_updates": policy_weight_updates,
+        "eviction_count": policy_feedback.get("eviction", 0),
     }

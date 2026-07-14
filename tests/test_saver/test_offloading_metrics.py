@@ -1,4 +1,5 @@
 import json
+import os
 
 from src.integration.vllm.offloading.metrics import OffloadMetrics, aggregate_metrics
 
@@ -17,6 +18,20 @@ def test_aggregate_metrics_is_run_scoped_and_counts_success_only(tmp_path, monke
         "cpu_to_gpu_complete", success=False, blocks=3, tokens=48, bytes=6144
     )
     current.record("admission", accepted=True)
+    current.record(
+        "policy_decision",
+        action="store",
+        accepted=True,
+        reason="cpu_hot_admit",
+        backing_tier="SSD",
+        unavailable_fields=["apc_tokens", "recompute_cost_us"],
+    )
+    current.record("policy_feedback", feedback="reuse", success=True)
+    current.record("policy_weight_update", old_weights={}, new_weights={})
+    current.record(
+        "policy_feature_summary",
+        features={"complete": {"available": 2, "nonzero": 1}},
+    )
     current.record("external_lookup", ready=True, blocks=1, tokens=16)
     stale = OffloadMetrics(str(tmp_path), "run-stale", "worker-r0")
     stale.record(
@@ -33,6 +48,16 @@ def test_aggregate_metrics_is_run_scoped_and_counts_success_only(tmp_path, monke
     assert result["external_lookup_count"] == 1
     assert result["external_lookup_positive_count"] == 1
     assert result["admission_accepts"] == 1
+    assert result["policy_decisions"]["store"]["accepted"] == 1
+    assert result["policy_reasons"] == {"cpu_hot_admit": 1}
+    assert result["policy_backing_tiers"] == {"SSD": 1}
+    assert result["policy_unavailable_fields"] == {
+        "apc_tokens": 1,
+        "recompute_cost_us": 1,
+    }
+    assert result["policy_feedback"] == {"reuse": 1}
+    assert result["policy_weight_updates"] == 1
+    assert result["policy_feature_summary"]["complete"]["nonzero"] == 1
     assert result["metrics_git_commit"] == "abc123"
     assert result["metrics_git_dirty"] is False
     assert result["metrics_model_id"] == "model/unit"
@@ -97,3 +122,23 @@ def test_legacy_failed_ssd_job_does_not_count_requested_bytes(tmp_path):
 
     assert result["demote_count"] == 0
     assert result["demote_bytes"] == 0
+
+
+def test_metrics_writer_retries_partial_writes(tmp_path, monkeypatch):
+    real_write = os.write
+
+    def partial_write(fd, payload):
+        return real_write(fd, payload[:11])
+
+    monkeypatch.setattr(
+        "src.integration.vllm.offloading.metrics.os.write",
+        partial_write,
+    )
+    metrics = OffloadMetrics(str(tmp_path), "partial-write", "scheduler")
+    metrics.record("policy_feedback", feedback="reuse", success=True)
+
+    lines = metrics.path.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["event"] for line in lines] == [
+        "process_start",
+        "policy_feedback",
+    ]

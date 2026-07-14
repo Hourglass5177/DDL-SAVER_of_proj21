@@ -73,7 +73,8 @@ class SAVEREvictionEngine:
 
     def select_victims(self, candidates: list[tuple[Any, dict]],
                        n: int, tier: Tier,
-                       finished_ids: set = None) -> list[Any]:
+                       finished_ids: set = None, *,
+                       current_step: int | None = None) -> list[Any]:
         """Select n victims from candidates using SAVER scoring.
 
         Args:
@@ -92,7 +93,12 @@ class SAVEREvictionEngine:
             # Score each candidate
             scored = []
             for block_id, meta in candidates:
-                score = self._score(block_id, meta, finished_ids)
+                score = self._score(
+                    block_id,
+                    meta,
+                    finished_ids,
+                    current_step=current_step,
+                )
                 scored.append((block_id, score))
 
             # Sort: higher score = more evictable
@@ -121,7 +127,7 @@ class SAVEREvictionEngine:
             )
             self.increment_eviction_counter()
 
-    def on_access(self, block_id: Any, metadata: dict = None) -> None:
+    def on_access(self, block_id: Any, metadata: dict = None) -> bool:
         """Record block access — triggers ghost hit detection and FTRL update.
 
         When a ghost hit is detected (a previously-evicted block is
@@ -133,7 +139,7 @@ class SAVEREvictionEngine:
             self._current_step += 1
             is_ghost, layer = self.ghosts.check_ghost(block_id)
             if not is_ghost:
-                return
+                return False
             event_counts = self.ghosts.consume_pending(layer)
             if self._ftrl_updates_enabled:
                 # Immediate ghost penalty — close the learning loop.
@@ -150,9 +156,11 @@ class SAVEREvictionEngine:
                     SAVERMetrics.record_ftrl_update()
             except Exception:
                 pass
+            return True
 
     def _score(self, block_id: Any, meta: dict,
-               finished_ids: set = None) -> float:
+               finished_ids: set = None, *,
+               current_step: int | None = None) -> float:
         """Compute SAVER score for a single block."""
         # Build a duck-typed block from metadata
         class _Block:
@@ -168,7 +176,9 @@ class SAVEREvictionEngine:
         group = self.ftrl.get_group(meta.get('token_start', 0) if meta else 0)
         weights = self.ftrl.get_weights(group)
         dims, total = extract_features(
-            b, self._current_step, finished_ids,
+            b,
+            self._current_step if current_step is None else max(0, current_step),
+            finished_ids,
             weights=list(weights), return_dimensions=True,
         )
         meta["_saver_dim_scores"] = dims

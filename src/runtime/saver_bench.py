@@ -537,6 +537,7 @@ def _build_server_cmd(
     saver_ssd_gb: float | None = None,
     saver_ssd_root: str | None = None,
     saver_model_fingerprint: str | None = None,
+    saver_ssd_fault_mode: str = "none",
     kv_cache_dtype: str | None = None,
 ) -> list[str]:
     """Build vLLM server command with SAVER or baseline connector.
@@ -614,6 +615,7 @@ def _build_server_cmd(
                 "admission_enabled": ablation != "no_admission",
                 "metrics_dir": str(root / "metrics"),
                 "metrics_run_id": root.name,
+                "ssd_fault_mode": saver_ssd_fault_mode,
             }
             if saver_model_fingerprint:
                 extra_cfg["model_fingerprint"] = saver_model_fingerprint
@@ -740,6 +742,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         saver_ssd_gb=getattr(args, "saver_ssd_gb", None),
         saver_ssd_root=getattr(args, "saver_ssd_root", None),
         saver_model_fingerprint=getattr(args, "saver_model_fingerprint", None),
+        saver_ssd_fault_mode=getattr(args, "saver_ssd_fault_mode", "none"),
         kv_cache_dtype=getattr(args, "kv_cache_dtype", None),
     )
     print(f"[bench] Model: id={args.model} load={model_path} served={served_model_name}", flush=True)
@@ -1584,6 +1587,18 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "admission_accepts": report.saver_admission_accepts,
             "admission_rejects": report.saver_admission_rejects,
             "load_avg_latency_us": report.saver_load_avg_latency_us,
+            "policy_decisions": saver_int.get("policy_decisions", {}),
+            "policy_reasons": saver_int.get("policy_reasons", {}),
+            "policy_backing_tiers": saver_int.get("policy_backing_tiers", {}),
+            "policy_unavailable_fields": saver_int.get(
+                "policy_unavailable_fields", {}
+            ),
+            "policy_feedback": saver_int.get("policy_feedback", {}),
+            "policy_fallbacks": saver_int.get("policy_fallbacks", {}),
+            "policy_weight_updates": saver_int.get("policy_weight_updates", 0),
+            "policy_feature_summary": saver_int.get(
+                "policy_feature_summary", {}
+            ),
         },
         "validation": phase_result["validation"],
     }
@@ -2417,6 +2432,17 @@ def _parse_args():
                    help="Persistent SSD root for saver-offload; defaults to the run directory")
     p.add_argument("--saver-model-fingerprint", type=str, default=None,
                    help="Explicit immutable model fingerprint for mutable local model paths")
+    p.add_argument(
+        "--saver-ssd-fault-mode",
+        choices=[
+            "none",
+            "enospc_before_write",
+            "error_after_publish",
+            "cancel_before_load_commit",
+        ],
+        default="none",
+        help="One-shot saver-offload SSD fault for correctness gates only",
+    )
     p.add_argument("--port", type=int, default=18910)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--enable-prefix-caching", action="store_true")

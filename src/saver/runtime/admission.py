@@ -12,13 +12,13 @@ class AdmissionSignals:
     token_count: int = 0
     saved_tokens: int = 0
     reuse_probability: float = 0.0
-    recompute_cost_us: float = 0.0
-    load_cost_us: float = 0.0
-    cpu_pressure: float = 0.0
-    gpu_pressure: float = 0.0
-    ssd_pressure: float = 0.0
-    pending_ssd_jobs: int = 0
-    apc_tokens: int = 0
+    recompute_cost_us: float | None = None
+    load_cost_us: float | None = None
+    cpu_pressure: float | None = None
+    gpu_pressure: float | None = None
+    ssd_pressure: float | None = None
+    pending_ssd_jobs: int | None = None
+    apc_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -41,14 +41,15 @@ class SAVERAdmissionPolicy:
     load_margin_us: float = 100.0
 
     def decide_store(self, signals: AdmissionSignals) -> AdmissionDecision:
+        cpu_pressure = signals.cpu_pressure or 0.0
         if signals.token_count < self.min_store_tokens:
             return AdmissionDecision(False, None, "too_few_tokens")
-        if signals.cpu_pressure >= self.ssd_demote_ratio:
+        if cpu_pressure >= self.ssd_demote_ratio:
             if self._ssd_allowed(signals):
                 return AdmissionDecision(True, Tier.SSD, "cpu_pressure_demote")
             return AdmissionDecision(False, None, "cpu_pressure_no_ssd_budget")
         if (
-            signals.cpu_pressure >= self.cpu_hot_ratio
+            cpu_pressure >= self.cpu_hot_ratio
             and signals.reuse_probability < self.min_reuse_probability
         ):
             return AdmissionDecision(False, None, "cpu_hot_low_reuse")
@@ -57,16 +58,22 @@ class SAVERAdmissionPolicy:
     def decide_load(self, signals: AdmissionSignals) -> AdmissionDecision:
         if signals.saved_tokens <= 0:
             return AdmissionDecision(False, None, "no_saved_tokens")
-        if signals.apc_tokens >= signals.saved_tokens:
+        if (
+            signals.apc_tokens is not None
+            and signals.apc_tokens >= signals.saved_tokens
+        ):
             return AdmissionDecision(False, None, "apc_already_better")
-        if signals.load_cost_us and signals.recompute_cost_us:
+        if (
+            signals.load_cost_us is not None
+            and signals.recompute_cost_us is not None
+        ):
             if signals.load_cost_us + self.load_margin_us >= signals.recompute_cost_us:
                 return AdmissionDecision(False, None, "load_not_cheaper")
         return AdmissionDecision(True, Tier.GPU, "external_kv_beneficial")
 
     def should_demote_to_ssd(self, signals: AdmissionSignals) -> bool:
         return (
-            signals.cpu_pressure >= self.ssd_demote_ratio
+            (signals.cpu_pressure or 0.0) >= self.ssd_demote_ratio
             and signals.saved_tokens >= self.min_ssd_saved_tokens
             and signals.reuse_probability >= self.min_reuse_probability
             and self._ssd_allowed(signals)
@@ -74,7 +81,8 @@ class SAVERAdmissionPolicy:
 
     def _ssd_allowed(self, signals: AdmissionSignals) -> bool:
         return (
-            signals.pending_ssd_jobs < self.max_pending_ssd_jobs
+            (signals.pending_ssd_jobs or 0) < self.max_pending_ssd_jobs
+            and signals.ssd_pressure is not None
             and signals.ssd_pressure < 0.95
             and signals.saved_tokens >= self.min_ssd_saved_tokens
         )

@@ -39,8 +39,8 @@ class FTRLLearner:
         if group_idx == 0:  # prefix
             # chain=0.25: amplifies the inherent ts<256 protection (1/(1+3)=0.25)
             #   so prefix blocks resist eviction from cold start.
-            # complete=0.10: reduced from 0.40 — this dimension is always 0
-            #   during eviction (no finished_ids passed), so high weight was dead.
+            # complete=0.10: completion now comes from scheduler-owned block
+            #   signals, but remains lower than chain protection for prefixes.
             # phase=0.20: prefix blocks naturally at phase=0 (protective).
             w = np.array([0.05, 0.10, 0.25, 0.05, 0.05, 0.10, 0.20, 0.05])
         elif group_idx == 1:  # body

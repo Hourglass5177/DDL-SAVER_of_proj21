@@ -1,5 +1,19 @@
-from src.integration.vllm.offloading.policy import SAVERAdvisoryCachePolicy
+from types import SimpleNamespace
+
+import numpy as np
+
+from src.integration.vllm.offloading.manager import (
+    SAVERPrimaryTierOffloadingManager,
+)
+from src.integration.vllm.offloading.policy import (
+    SAVERAdvisoryCachePolicy,
+    SAVERPolicyCoordinator,
+)
+from src.saver.runtime.policy_engine import SAVERDecision, SAVERPolicyEngine
+from src.saver.storage.base import Tier
 from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+from vllm.v1.kv_offload.base import ReqContext
+from vllm.v1.kv_offload.tiering.manager import CPUPrimaryTierOffloadingManager
 
 
 def _key(value: int) -> bytes:
@@ -33,3 +47,196 @@ def test_advisory_policy_returns_none_without_partial_eviction():
 
     assert policy.evict(1, protected=set()) is None
     assert all(policy.get(key) is not None for key in keys)
+
+
+def test_coordinator_tracks_position_sharing_completion_and_unavailable_signals():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, ssd_enabled=True)
+    keys = [_key(1), _key(2), _key(3)]
+
+    coordinator.observe_request(keys, "r1")
+    coordinator.observe_request([keys[1]], "r2")
+    active = coordinator.snapshot(keys[1], ref_count=2)
+
+    assert active.token_start == 16
+    assert active.dependent_count == 1
+    assert active.active_request_count == 2
+    assert active.shared_prefix_degree == 1
+    assert active.ref_count == 2
+    assert active.recompute_cost_us is None
+    assert active.load_cost_us is None
+    assert not active.is_complete
+
+    coordinator.finish_request("r1")
+    assert not coordinator.snapshot(keys[1]).is_complete
+    coordinator.finish_request("r2")
+    assert coordinator.snapshot(keys[1]).is_complete
+
+
+def test_request_position_and_dependencies_continue_across_store_batches():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16)
+    keys = [_key(11), _key(12), _key(13), _key(14)]
+
+    coordinator.observe_request(keys[:2], "r1")
+    coordinator.observe_request(keys[2:], "r1")
+
+    assert [coordinator.snapshot(key).token_start for key in keys] == [
+        0,
+        16,
+        32,
+        48,
+    ]
+    assert [coordinator.snapshot(key).dependent_count for key in keys] == [
+        3,
+        2,
+        1,
+        0,
+    ]
+
+
+def test_lookup_miss_does_not_train_but_ready_block_does():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16)
+    key = _key(4)
+
+    coordinator.observe_lookup(key, "r1")
+    assert coordinator.snapshot(key).access_count == 0
+    coordinator.record_ready(key, "r1")
+    coordinator.record_ready(key, "r1")
+
+    assert coordinator.snapshot(key).access_count == 1
+
+
+def test_request_touch_feedback_is_deduplicated_until_request_finishes():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16)
+    key = _key(10)
+
+    coordinator.touch([key], "r1")
+    coordinator.touch([key], "r1")
+    assert coordinator.snapshot(key).access_count == 1
+
+    coordinator.finish_request("r1")
+    coordinator.touch([key], "r2")
+    assert coordinator.snapshot(key).access_count == 2
+    assert coordinator.snapshot(key).reuse_count == 1
+
+
+def test_primary_touch_only_trains_ready_resident_blocks(monkeypatch):
+    coordinator = SAVERPolicyCoordinator(block_tokens=16)
+    ready_key = _key(15)
+    inflight_key = _key(16)
+    missing_key = _key(17)
+    ready = BlockStatus(0)
+    inflight = BlockStatus(1)
+    ready.ref_cnt = 0
+    inflight.ref_cnt = -1
+    blocks = {ready_key: ready, inflight_key: inflight}
+    manager = object.__new__(SAVERPrimaryTierOffloadingManager)
+    manager._policy = SimpleNamespace(get=blocks.get)
+    manager._coordinator = coordinator
+    monkeypatch.setattr(
+        CPUPrimaryTierOffloadingManager,
+        "touch",
+        lambda *_args, **_kwargs: None,
+    )
+
+    manager.touch(
+        [ready_key, inflight_key, missing_key],
+        ReqContext("r1"),
+    )
+
+    assert coordinator.snapshot(ready_key).access_count == 1
+    assert inflight_key not in coordinator._states
+    assert missing_key not in coordinator._states
+
+
+def test_eviction_ghost_hit_updates_the_scoring_weights():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16)
+    policy = SAVERAdvisoryCachePolicy(cache_capacity=1, coordinator=coordinator)
+    key = _key(5)
+    block = BlockStatus(0)
+    block.ref_cnt = 0
+    policy.insert(key, block)
+    coordinator.observe_request([key], "r1")
+    before = coordinator.eviction_engine.ftrl.get_weights(0).copy()
+
+    assert policy.evict(1, protected=set()) is not None
+    coordinator.observe_lookup(key, "r2")
+    coordinator.record_ready(key, "r2")
+    after = coordinator.eviction_engine.ftrl.get_weights(0)
+
+    assert not np.array_equal(before, after)
+    assert sum(coordinator.eviction_engine.ghosts.get_ghost_counts().values()) > 0
+
+
+def test_eviction_recency_uses_scheduler_step_clock():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16)
+    key = _key(7)
+    block = BlockStatus(0)
+    block.ref_cnt = 0
+    coordinator.observe_request([key], "r1")
+    coordinator.record_ready(key, "r1")
+    coordinator.finish_request("r1")
+    coordinator.advance_step()
+    coordinator.advance_step()
+
+    assert coordinator.rank_eviction_candidates([(key, block)], 1) == [key]
+    assert coordinator._eviction_meta[key]["_saver_dim_scores"]["recency"] > 0
+    assert coordinator._eviction_meta[key]["_saver_dim_scores"]["complete"] > 0
+
+
+def test_shared_dimension_uses_logical_request_sharing_not_cpu_refcount():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16)
+    shared = _key(8)
+    private = _key(9)
+    shared_block = BlockStatus(0)
+    private_block = BlockStatus(1)
+    shared_block.ref_cnt = private_block.ref_cnt = 0
+    coordinator.observe_request([shared, private], "r1")
+    coordinator.observe_request([shared], "r2")
+
+    coordinator.rank_eviction_candidates(
+        [(shared, shared_block), (private, private_block)],
+        2,
+    )
+
+    shared_score = coordinator._eviction_meta[shared]["_saver_dim_scores"]["shared"]
+    private_score = coordinator._eviction_meta[private]["_saver_dim_scores"]["shared"]
+    assert shared_score < private_score
+
+
+class _InvalidStoreEngine(SAVERPolicyEngine):
+    def decide_store(self, signals):
+        return SAVERDecision("load", False, None, -1.0, "invalid")
+
+
+def test_invalid_store_decision_falls_back_without_losing_ssd_backing():
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        engine=_InvalidStoreEngine(),
+    )
+
+    decision = coordinator.decide_store(_key(6))
+
+    assert decision.admit
+    assert decision.target_tier == Tier.CPU
+    assert decision.backing_tier == Tier.SSD
+    assert decision.reason == "safe_fallback"
+
+
+def test_ssd_admission_is_normalized_to_cpu_store_with_ssd_backing():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, ssd_enabled=True)
+    coordinator.update_cpu_pressure(0.9)
+    coordinator.update_ssd_stats(
+        {
+            "capacity_bytes": 1024,
+            "used_bytes": 0,
+            "reserved_bytes": 0,
+            "pending_jobs": 0,
+        }
+    )
+
+    decision = coordinator.decide_store(_key(18))
+
+    assert decision.admit
+    assert decision.target_tier == Tier.CPU
+    assert decision.backing_tier == Tier.SSD

@@ -21,9 +21,11 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.worker.worker import OffloadingHandler
 
-from .ssd_tier import SAVERSSDSecondaryTier
+from .ssd_tier import SAVERSSDSecondaryTier, SSDFaultInjector
 from .manager import SAVERPrimaryTierOffloadingManager
 from .manager import SAVERTieringOffloadingManager
+from .metrics import OffloadMetrics
+from .policy import SAVERPolicyCoordinator
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +49,7 @@ _ALLOWED_EXTRA_CONFIG = {
     "policy_mode",
     "admission_enabled",
     "model_fingerprint",
+    "ssd_fault_mode",
 }
 
 
@@ -177,6 +180,16 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self._scheduler_mmap = mmap_region
         kv_events = self.vllm_config.kv_events_config
         enable_events = bool(kv_events is not None and kv_events.enable_kv_cache_events)
+        metrics_dir = str(
+            self.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")
+        )
+        metrics_run_id = str(self.extra_config.get("metrics_run_id", "unscoped"))
+        policy_metrics = OffloadMetrics(metrics_dir, metrics_run_id, "scheduler")
+        coordinator = SAVERPolicyCoordinator(
+            block_tokens=self.hash_block_size,
+            metrics=policy_metrics,
+            ssd_enabled=bool(self.ssd_bytes),
+        )
         primary = SAVERPrimaryTierOffloadingManager(
             num_blocks=self.num_blocks,
             enable_events=enable_events,
@@ -184,8 +197,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             hash_block_size=self.hash_block_size,
             policy_mode=self.policy_mode,
             admission_enabled=bool(self.extra_config.get("admission_enabled", True)),
-            metrics_dir=str(self.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")),
-            metrics_run_id=str(self.extra_config.get("metrics_run_id", "unscoped")),
+            metrics_dir=metrics_dir,
+            metrics_run_id=metrics_run_id,
+            coordinator=coordinator,
         )
         secondary = []
         if self.ssd_bytes:
@@ -201,15 +215,20 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                     max_pending_jobs=int(
                         self.extra_config.get("ssd_max_pending_jobs", 64)
                     ),
+                    coordinator=coordinator,
+                    fault_injector=SSDFaultInjector(
+                        str(self.extra_config.get("ssd_fault_mode", "none"))
+                    ),
                 )
             )
         self._manager = SAVERTieringOffloadingManager(
             primary_tier=primary,
             secondary_tiers=secondary,
             enable_events=enable_events,
-            metrics_dir=str(self.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")),
-            metrics_run_id=str(self.extra_config.get("metrics_run_id", "unscoped")),
+            metrics_dir=metrics_dir,
+            metrics_run_id=metrics_run_id,
             hash_block_size=self.hash_block_size,
+            coordinator=coordinator,
         )
         logger.info(
             "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, mlt_mode=%s",

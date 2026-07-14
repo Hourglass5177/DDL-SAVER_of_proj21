@@ -114,6 +114,22 @@ def test_admission_prefers_apc_when_it_already_covers_saved_tokens():
     assert decision.reason == "apc_already_better"
 
 
+def test_admission_does_not_treat_unavailable_costs_as_zero_measurements():
+    policy = SAVERAdmissionPolicy()
+
+    decision = policy.decide_load(
+        AdmissionSignals(
+            saved_tokens=128,
+            apc_tokens=None,
+            recompute_cost_us=None,
+            load_cost_us=None,
+        )
+    )
+
+    assert decision.admit
+    assert decision.reason == "external_kv_beneficial"
+
+
 def test_store_admission_rejects_low_reuse_at_hot_cpu_watermark():
     policy = SAVERAdmissionPolicy()
     decision = policy.decide_store(AdmissionSignals(
