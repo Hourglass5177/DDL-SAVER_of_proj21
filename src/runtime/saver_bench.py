@@ -504,6 +504,7 @@ def _build_server_cmd(
     saver_ssd_gb: float | None = None,
     saver_ssd_root: str | None = None,
     saver_model_fingerprint: str | None = None,
+    kv_cache_dtype: str | None = None,
 ) -> list[str]:
     """Build vLLM server command with SAVER or baseline connector.
 
@@ -539,6 +540,8 @@ def _build_server_cmd(
             "--enable-prompt-tokens-details",
             "--served-model-name", served,
         ]
+    if kv_cache_dtype:
+        cmd.extend(["--kv-cache-dtype", kv_cache_dtype])
     cmd.extend(["--max-num-seqs", str(max_num_seqs)])
 
     if connector_mode in ("saver", "saver-v2", "saver-v2-legacy", "saver-offload"):
@@ -696,6 +699,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         saver_ssd_gb=getattr(args, "saver_ssd_gb", None),
         saver_ssd_root=getattr(args, "saver_ssd_root", None),
         saver_model_fingerprint=getattr(args, "saver_model_fingerprint", None),
+        kv_cache_dtype=getattr(args, "kv_cache_dtype", None),
     )
     print(f"[bench] Model: id={args.model} load={model_path} served={served_model_name}", flush=True)
     env = os.environ.copy()
@@ -2256,6 +2260,8 @@ def _parse_args():
                    help="Opt in to native MLT H2D+D2H after correctness qualification")
     p.add_argument("--mlt-mode", choices=["auto", "on", "off"], default="auto",
                    help="MLT transfer policy for saver-offload (default: auto)")
+    p.add_argument("--kv-cache-dtype", default=None,
+                   help="vLLM KV cache dtype (auto/bfloat16/float16/fp8); default follows vLLM auto")
     p.add_argument("--wsl", action="store_true")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--matrix", action="store_true")
