@@ -590,6 +590,15 @@ def _read_working_set_tokens(run_dir: Path) -> int | None:
     )
 
 
+def _capacity_reuse_source(recovery_cached: int, external: int) -> str | None:
+    """Classify physical reuse across the complete GPU and external hierarchy."""
+    if external > 0:
+        return "external"
+    if recovery_cached > 0:
+        return "gpu-apc"
+    return None
+
+
 def _build_capacity_command(
     args: argparse.Namespace,
     mode: str,
@@ -680,7 +689,8 @@ def _run_capacity_point(
         saver = payload.get("saver", {})
         demote_count = int(saver.get("demote_count", 0) or 0)
         promote_count = int(saver.get("promote_count", 0) or 0)
-        physical_reuse = recovery_cached > 0 if mode == "apc" else external > 0
+        reuse_source = _capacity_reuse_source(recovery_cached, external)
+        physical_reuse = reuse_source is not None
         passed = process.returncode == 0 and exact and errors == 0 and physical_reuse
         reason = ""
         if not passed:
@@ -698,6 +708,7 @@ def _run_capacity_point(
             "working_set_tokens": _read_working_set_tokens(run_dir),
             "recovery_cached_tokens": recovery_cached,
             "external_hit_tokens": external,
+            "physical_reuse_source": reuse_source,
             "saver_demote_count": demote_count,
             "saver_promote_count": promote_count,
             "saver_reuse_tier": (
@@ -775,6 +786,25 @@ def run_capacity(args: argparse.Namespace, modes: list[str], root: Path) -> dict
             "search": boundary.to_dict(),
             "max_reusable_fillers": max_fillers,
             "effective_context_tokens": working_set,
+            "boundary_physical_reuse_sources": sorted({
+                str(point["physical_reuse_source"])
+                for point in matching
+                if point.get("physical_reuse_source")
+            }),
+            "boundary_external_hit_tokens": (
+                int(statistics.median(
+                    int(point.get("external_hit_tokens", 0) or 0)
+                    for point in matching
+                ))
+                if matching else None
+            ),
+            "boundary_saver_promote_count": (
+                int(statistics.median(
+                    int(point.get("saver_promote_count", 0) or 0)
+                    for point in matching
+                ))
+                if matching and mode == "saver-offload" else None
+            ),
         }
         all_points[mode] = points
         _atomic_json(root / "capacity-progress.json", {

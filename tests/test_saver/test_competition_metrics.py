@@ -7,6 +7,7 @@ from pathlib import Path
 from experiments.run_competition_metrics import (
     _build_capacity_command,
     _build_vllm_bench_command,
+    _capacity_reuse_source,
     _cleanup_point_ssd,
     _validate_gate,
 )
@@ -137,6 +138,13 @@ def test_capacity_command_scopes_saver_ssd_payload_to_point(tmp_path):
 
     assert command[command.index("--saver-ssd-root") + 1] == str(tmp_path / "ssd")
     assert command[command.index("--capacity-fillers") + 1] == "8"
+
+
+def test_capacity_reuse_is_monotonic_across_gpu_and_external_tiers():
+    assert _capacity_reuse_source(recovery_cached=128, external=0) == "gpu-apc"
+    assert _capacity_reuse_source(recovery_cached=0, external=128) == "external"
+    assert _capacity_reuse_source(recovery_cached=128, external=128) == "external"
+    assert _capacity_reuse_source(recovery_cached=0, external=0) is None
 
 
 def _gate_payload(mode: str, *, api_tokens: int = 0) -> dict:
