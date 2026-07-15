@@ -1362,6 +1362,30 @@ async def _scrape_lmcache_metrics(
     return _combine_lmcache_snapshots(snapshots, failures)
 
 
+async def _wait_for_lmcache_metrics(
+    session: aiohttp.ClientSession,
+    port_start: int,
+    before: dict[str, Any],
+    *,
+    timeout_s: float = 12.0,
+    interval_s: float = 0.5,
+) -> dict[str, Any]:
+    """Wait for LMCache's 10-second stats logger to publish physical events."""
+    deadline = time.monotonic() + timeout_s
+    latest: dict[str, Any] = {}
+    while True:
+        latest = await _scrape_lmcache_metrics(session, port_start)
+        delta = _delta_lmcache_metrics(before, latest)
+        if (
+            float(delta.get("hit_tokens", 0.0) or 0.0) > 0
+            or float(delta.get("retrieve_count", 0.0) or 0.0) > 0
+        ):
+            return latest
+        if time.monotonic() >= deadline:
+            return latest
+        await asyncio.sleep(interval_s)
+
+
 def _merge_all_metrics(
     report,
     pre_sys: dict,
@@ -1757,8 +1781,8 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
                 workload, served_model, args.output_len, metrics,
             )
             if args.connector_mode == "lmcache-cpu":
-                lmcache_after = await _scrape_lmcache_metrics(
-                    session, args.port + 1000
+                lmcache_after = await _wait_for_lmcache_metrics(
+                    session, args.port + 1000, lmcache_before
                 )
     finally:
         metrics.stop_measurement()

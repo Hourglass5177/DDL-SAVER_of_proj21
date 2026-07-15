@@ -163,7 +163,8 @@ retrieve latency，但vLLM主`/metrics`不会自动汇聚。runner通过LMCache�
 前后差值，绝不把两个端口相加；lookup token
 和vLLM APC token分别保留，不能冒充物理retrieve。正式LMCache
 门禁要求physical hit和retrieve count均非零；可用计数器测得的0%与接口不可用N/A
-是两种不同结果。
+是两种不同结果。LMCache 0.4.7的Prometheus logger每10秒发布一次，功能runner在
+workload后最多轮询12秒，正式LMCache point至少等待11秒；立即抓取的0不能作为结论。
 
 ### 正式编排器
 

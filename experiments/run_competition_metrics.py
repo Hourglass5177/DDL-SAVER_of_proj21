@@ -363,7 +363,14 @@ def _run_goodput_point(
         if process.returncode != 0:
             raise RuntimeError(f"vllm bench serve exited {process.returncode}")
         raw = json.loads(_find_saved_result(run_dir).read_text(encoding="utf-8"))
-        time.sleep(args.settle_seconds)
+        # LMCache 0.4.7 publishes request stats on a 10-second logger tick.
+        # Other modes do not pay this telemetry-only delay.
+        settle_seconds = (
+            max(args.settle_seconds, 11.0)
+            if mode == "lmcache-cpu"
+            else args.settle_seconds
+        )
+        time.sleep(settle_seconds)
         saver = _collect_saver_internals(
             server_args._metrics_path, server_args._metrics_run_id
         )

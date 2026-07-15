@@ -662,3 +662,7 @@ retrieve。同时vLLM 0.23的native进程在未传正向开关时仍可能启用
 只证明各自功能资格，允许使用定点的tier压力和容量，不能比较gate性能；正式point
 仍由同一编排器统一模型、资源预算、trace、到达率和SLO。LMCache分配失败日志不能
 通过把APC命中改名为外部命中绕过，应提高资格池容量或改用能保留目标的定点workload。
+
+此外，LMCache 0.4.7的`LMCacheStatsLogger`每10秒才把interval stats刷新到Prometheus。
+recovery后立即抓取会出现“日志已写need to load，结构化计数仍为0”的假阴性。runner
+必须等待下一次发布或超时保留0，不能手工从日志改写结果JSON。
