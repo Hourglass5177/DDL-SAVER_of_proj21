@@ -4,7 +4,7 @@
 
 | 文件 | 用途 | 状态 |
 |---|---|---|
-| `2026-07-15-recovery-benchmark-audit.md` | 恢复正确性基准、跨模式公平性和旧pre-LJX结论复核 | 当前benchmark方法审计，待原生定向复验 |
+| `2026-07-15-recovery-benchmark-audit.md` | 恢复正确性基准、跨模式公平性和旧pre-LJX结论复核 | 当前benchmark方法审计，原生定向门禁已通过 |
 | `2026-07-13-system-audit.md` | 当前完整系统审计、问题编号、整改方案和验收矩阵 | 主审计报告 |
 | `2026-07-14-native-p0-clean-rerun.md` | clean原生Linux三级链路、持久化/corruption与MLT事件复核 | 历史run及Codex纠偏 |
 | `2026-07-14-native-auto-strict-gate.md` | 修复后`auto` MLT双向物理硬门禁 | 当前单卡BF16功能证据 |

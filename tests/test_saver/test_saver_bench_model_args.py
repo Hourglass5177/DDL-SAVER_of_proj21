@@ -1,8 +1,10 @@
+import asyncio
 import json
 from types import SimpleNamespace
 
 import pytest
 
+import src.runtime.saver_bench as saver_bench
 from src.runtime.saver_bench import (
     _build_server_cmd,
     _finalize_run_artifacts,
@@ -10,16 +12,72 @@ from src.runtime.saver_bench import (
     _model_params,
     _resolve_model_path,
     _required_active_gpu_blocks,
+    _resolve_run_git_identity,
+    _run_workload_phases,
     _served_model_name,
     _single_result_dir,
     _validate_functional_evidence,
     _write_single_result,
 )
 from src.integration.vllm.saver_workload import (
+    SAVERWorkload,
+    WorkloadPhase,
     build_multi_round_workload,
     build_prefix_reuse_workload,
     build_tier_stress_workload,
 )
+
+
+def test_baseline_run_uses_runner_git_identity_without_connector_metrics():
+    args = SimpleNamespace(_git_commit="abc123", _git_dirty=False)
+
+    assert _resolve_run_git_identity(
+        {"metrics_run_id": "", "metrics_git_commit": "", "metrics_git_dirty": True},
+        args,
+    ) == ("abc123", False)
+
+
+def test_workload_validation_records_both_cached_boundaries(monkeypatch):
+    workload = SAVERWorkload(
+        name="reference-test",
+        target_prompt="target",
+        phases=[
+            WorkloadPhase("warmup", ["target"], [0]),
+            WorkloadPhase("reference", ["target"], [1]),
+            WorkloadPhase("recovery", ["target"], [1], validate_output=True),
+        ],
+    )
+    responses = iter(
+        [
+            {"success": True, "output_text": "cold", "cached_tokens": 0},
+            {"success": True, "output_text": "cached", "cached_tokens": 128},
+            {"success": True, "output_text": "cached", "cached_tokens": 128},
+        ]
+    )
+
+    async def fake_send_request(*_args, **_kwargs):
+        response = next(responses)
+        return {
+            "prompt_tokens": 139,
+            "output_tokens": 16,
+            "ttft_s": 0.01,
+            "e2el_s": 0.02,
+            **response,
+        }
+
+    class Metrics:
+        def record_request(self, **_kwargs):
+            return None
+
+    monkeypatch.setattr(saver_bench, "_send_request", fake_send_request)
+    result = asyncio.run(
+        _run_workload_phases(None, "http://unused", workload, "model", 16, Metrics())
+    )
+
+    assert result["validation"]["exact_match"] is True
+    assert result["validation"]["reference_cached_tokens"] == 128
+    assert result["validation"]["recovery_cached_tokens"] == 128
+    assert result["validation"]["cold_matches_reference"] is False
 
 
 def test_default_benchmark_config_uses_primary_offload_path():
@@ -405,7 +463,11 @@ def test_single_result_default_path_is_model_and_config_specific():
 def _functional_result(*, external_tokens=128, h2d_engine="mlt"):
     return {
         "phase": {"num_errors": 0},
-        "validation": {"exact_match": True, "reference_cached_tokens": 128},
+        "validation": {
+            "exact_match": True,
+            "reference_cached_tokens": 128,
+            "recovery_cached_tokens": 128,
+        },
         "system": {"ssd_read_bytes": 1024, "ssd_write_bytes": 2048},
         "saver": {
             "mlt_effective": "mlt",

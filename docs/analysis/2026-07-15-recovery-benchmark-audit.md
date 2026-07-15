@@ -1,7 +1,7 @@
 # 恢复正确性与基准方法审计
 
 > 日期：2026-07-15  
-> 状态：本地诊断和修复已完成，等待原生 Linux 定向复验  
+> 状态：本地修复与原生 Linux 定向复验已完成
 > 审计起点：`4243fb9`
 
 ## 1. 范围与阅读记录
@@ -75,8 +75,8 @@ GPU驻留reference后，SAVER的reference与恢复逐字一致，物理external 
 
 ## 4. 本地验证
 
-- 聚焦runner/workload/编排器测试：32 passed。
-- 完整`tests/test_saver`回归：246 passed。
+- 聚焦runner/workload/编排器测试：新增reference/cache/Git身份用例均通过。
+- 最终完整`tests/test_saver`回归：248 passed。
 - pure native `tier_stress/out=128`：53/53，冷态两次exact。
 - vLLM CPU offload旧比较：25/25，冷态与恢复分叉；新GPU reference比较exact。
 - SAVER新比较：25/25，GPU reference与恢复exact，GPU→CPU和CPU→GPU各8 blocks，
@@ -85,17 +85,30 @@ GPU驻留reference后，SAVER的reference与恢复逐字一致，物理external 
 本地工件位于`tmp/codex-wsl-out128-*`，工作树为dirty开发态，因此不作为原生Linux
 正式证据，也不用于性能结论。
 
-## 5. 原生Linux最小复验计划
+## 5. 原生Linux定向复验
 
-只运行能回答当前问题的门禁，不跑正式矩阵或消融：
+环境为RTX 4090 24 GiB、约12个cgroup CPU、90 GiB有效内存、XFS SSD、
+PyTorch 2.11.0+cu130、vLLM 0.23.0和Qwen3-4B。被测commit为`c1ba67a`，
+SAVER结果`metrics_git_dirty=false`。完整单元测试为246 passed。
 
-1. 完整单元测试。
-2. `vllm-cpu-offload + tier_stress + out=128`，确认cold/reference差异及
-   reference/recovery一致性在原生环境复现。
-3. `saver-offload + tier_stress + out=128 + require-offload-roundtrip`，要求新reference
-   门禁和GPU→CPU→SSD→CPU→GPU全部物理predicate通过。
-4. 如auto通过，再用相同配置加`require-mlt-roundtrip`确认MLT双向；若功能门禁失败，
-   停止，不进入任何收益测试。
+| 运行 | 结果 | 关键证据 |
+|---|---|---|
+| vLLM CPU tier_stress, CPU 0.25 GiB | 诊断失败，未恢复 | reference cached=128；recovery回到cold hash，目标已从CPU淘汰 |
+| vLLM CPU prefix_reuse, CPU 4 GiB | 通过 | 8/8请求；reference/recovery均cached=128；`fd1e9df0ca4d`逐字一致 |
+| SAVER tier_stress, SSD 1 GiB | 门禁失败 | 写约1.14 GB后目标被容量淘汰；promote/load/external/SSD read均为0 |
+| SAVER tier_stress, SSD 2 GiB | 全部10项通过 | 18/18；865 demote、8 promote/load、128 external tokens；SSD读18,874,368、写2,040,791,040 bytes |
+
+SAVER通过运行的cold hash为`f5db09af5d86`，GPU reference和SSD recovery均为
+`fd1e9df0ca4d`。`auto`实际记录MLT D2H 865 blocks、H2D 8 blocks且无fallback；
+本轮只请求`require-offload-roundtrip`，因此它补强功能事实，但不替代已有的
+`require-mlt-roundtrip`严格证据，也不构成MLT性能收益。
+
+原始工件位于云端`tmp/recovery-audit-c1ba67a/`。manifest文件自身SHA256：
+
+- SAVER 2 GiB通过：`9bf0c4a2dfacfd00d08db24dba0ecfca67ed0d33dc25a0978127eb286268ce00`
+- SAVER 1 GiB失败：`81513613c5d8966b412b822501c9e45778e34e84a03489c669a02392243299c2`
+- vLLM CPU prefix通过：`975a24f829a6336878d46eb094234a3bca1459c334a1ddfddbd887c3920aa8b9`
+- vLLM CPU tier失败：`47b0baf2df350c697700e2f2a7f5c55e7a9df22595fbf974649937f337d154a8`
 
 ## 6. 仍未解决和后续顺序
 
@@ -103,5 +116,7 @@ GPU驻留reference后，SAVER的reference与恢复逐字一致，物理external 
   ljx策略改进和系统稳定后执行，当前不消耗云资源。
 - 多模型、多GPU、TP/PP、多KV group仍未验证。
 - ENOSPC/cancel/crash等故障注入范围不因本次修改而扩大。
+- SSD容量不是跨模型常量；本次1/2 GiB结果只说明该Qwen3-4B长输出门禁的工作集，
+  后续必须按实际写入量和目标存活校准，不能把2 GiB硬编码为所有环境事实。
 - GPU reference与冷态不同属于可解释的数值路径差异；若比赛要求bitwise对齐冷态
   prefill，需要另设logit/KV字节级诊断，不能通过放宽exact门禁掩盖。

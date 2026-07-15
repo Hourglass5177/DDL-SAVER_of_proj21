@@ -45,7 +45,7 @@ os.chdir(_REPO)
 MODEL_ID = "Qwen/Qwen3-4B"
 MAX_MODEL_LEN = 4608
 CPU_GB = 0.25       # SAVER/LMCache 共享 CPU 池
-SSD_GB = 1           # SAVER SSD 容量（有界，1GB 足够触发 demote/promote）
+SSD_GB = 2           # Qwen3-4B长输出门禁实测1GB会在恢复前淘汰目标
 MLT_MODE = "auto"    # SAVER MLT 策略
 KV_CACHE_DTYPE = "bfloat16"
 

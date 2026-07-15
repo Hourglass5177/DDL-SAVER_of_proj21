@@ -23,18 +23,26 @@
 ## 本地验证与工件
 
 - `python -m pytest tests/test_saver/test_saver_bench_model_args.py tests/test_saver/test_pre_strategy_baseline.py -q`
-- 结果：32 passed。
-- 完整回归：`python -m pytest tests/test_saver -q`，246 passed。
+- 聚焦用例通过。
+- 最终完整回归：`python -m pytest tests/test_saver -q`，248 passed；云端被测
+  `c1ba67a`在提交后遥测补丁前为246 passed。
 - 工件：`tmp/codex-wsl-out128-native-valid/`、`tmp/codex-wsl-out128-vllm-cpu-reference/`、
   `tmp/codex-wsl-out128-saver-reference/`。
 - SAVER开发态结果：25/25，reference/recovery exact，external hit 128 tokens；目标未走SSD。
 
 ## 证据限制
 
-以上为WSL dirty开发验证，不是原生性能证据。旧pre-ljx矩阵的性能、消融、正确性和
-context结论均不可引用。原生定向复验完成后更新本交接和analysis。
+WSL结果不是原生性能证据。旧pre-ljx矩阵的性能、消融、正确性和context结论均不可
+引用。原生`c1ba67a`已完成246项单元测试和定向复验：
+
+- vLLM CPU `prefix_reuse/out=128/CPU=4GiB`：8/8，reference/recovery均cached=128且exact。
+- SAVER `tier_stress/out=128/SSD=2GiB`：18/18，10项物理门禁全通过；865 demote、
+  8 promote/load、128 external tokens，SSD双向I/O非零。
+- 相同SAVER配置使用1GiB SSD时目标在约1.14GB写入后被容量淘汰，门禁按预期失败。
+- 云端工件：`tmp/recovery-audit-c1ba67a/`，manifest hash见长期审计报告。
 
 ## 下一步
 
-提交并推送`gzy`后，云端只跑单元测试、vLLM CPU长输出诊断、SAVER长输出三级物理
-门禁；通过后再决定是否补MLT同配置门禁。不要运行完整矩阵或策略消融。
+数据层长输出三级正确性问题已关闭。下一步由ljx基于`docs/policy-contract.md`优化
+策略；稳定后再按统一`--workload-gpu-blocks`协议重建正式基线和消融。当前不要复用
+旧pre-ljx数值，也不要立即运行完整矩阵。

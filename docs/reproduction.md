@@ -57,7 +57,8 @@ external recovery逐字比较。冷态完整prefill与“缓存完整块+重算�
 因GPU kernel分段产生微小数值差异，长解码后放大为不同文本；这种差异在vLLM
 原生`CPUOffloadingSpec`中同样存在，不能单独归因于SAVER payload损坏。结果同时
 保留`cold_warmup_hash`、`reference_hash`和`reference_cached_tokens`，功能门禁要求
-reference真实命中GPU APC。诊断vLLM共享生命周期时使用
+reference真实命中GPU APC；结果还记录`recovery_cached_tokens`，用于判断非SAVER
+诊断基线是外部恢复还是冷态重算。诊断vLLM共享生命周期时使用
 `--connector-mode vllm-cpu-offload`，它不是竞品性能基线。
 
 2026-07-13 证据更正：旧 `audit-remediation-wsl-verified` 工件虽然报告 `--model Qwen/Qwen3-1.7B`，但 WSL wrapper 当时没有收到显式 `--model` 参数，EngineCore 实际加载默认 Qwen3-0.6B。其“1.7B、18/18”标签失效，不得继续作为模型级证据引用。
@@ -136,6 +137,10 @@ connector按各自启动后block数生成不同数量的filler。正式编排器
 拒绝运行。context sweep的`max_model_len`必须至少覆盖
 `context_len + output_len + margin`，HTTP 400或启动容量检查失败要按失败类型记录，
 不能当成已测得的context-extension边界。
+
+冷层容量也必须按当次工作集校准。2026-07-15的Qwen3-4B长输出门禁中，1 GiB SSD
+在约1.14 GB写入后淘汰目标并使恢复门禁失败，2 GiB在相同参数下完成三级恢复；这
+只是该次配置的上下界证据，不是可硬编码到其他模型或设备的容量表。
 
 ## Workload类型
 

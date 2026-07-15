@@ -802,6 +802,8 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     except (OSError, subprocess.CalledProcessError):
         env["SAVER_GIT_COMMIT"] = ""
         env["SAVER_GIT_DIRTY"] = "1"
+    args._git_commit = env["SAVER_GIT_COMMIT"]
+    args._git_dirty = env["SAVER_GIT_DIRTY"] == "1"
     env["SAVER_MODEL_ID"] = str(args.model)
     env["SAVER_SERVER_PORT"] = str(args.port)
     if args.wsl:
@@ -1340,6 +1342,7 @@ async def _run_workload_phases(
     reference_phase = "warmup"
     reference_cached_tokens = 0
     recovery_output = ""
+    recovery_cached_tokens = 0
     all_results: list[dict] = []
 
     for phase_idx, phase in enumerate(workload.phases):
@@ -1378,6 +1381,7 @@ async def _run_workload_phases(
                     reference_cached_tokens = int(actual_cached or 0)
                 if phase.validate_output:
                     recovery_output = r["output_text"]
+                    recovery_cached_tokens = int(actual_cached or 0)
             else:
                 err_msg = r.get("error", "unknown")
                 # Log first few errors for diagnosis
@@ -1404,6 +1408,7 @@ async def _run_workload_phases(
         validation["reference_hash"] = validation["warmup_hash"]
         validation["reference_len"] = validation["warmup_len"]
         validation["reference_cached_tokens"] = reference_cached_tokens
+        validation["recovery_cached_tokens"] = recovery_cached_tokens
         if cold_warmup_output:
             validation["cold_warmup_hash"] = hashlib.md5(
                 cold_warmup_output.encode()
@@ -1564,13 +1569,14 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             and "recovery" not in p.name
         )
     )
+    run_git_commit, run_git_dirty = _resolve_run_git_identity(saver_int, args)
     return {
         "config": {
             "run_id": getattr(args, "_metrics_run_id", ""),
             "metrics_run_id": saver_int.get("metrics_run_id", ""),
             "metrics_schema_version": saver_int.get("metrics_schema_version", ""),
-            "metrics_git_commit": saver_int.get("metrics_git_commit", ""),
-            "metrics_git_dirty": saver_int.get("metrics_git_dirty", True),
+            "metrics_git_commit": run_git_commit,
+            "metrics_git_dirty": run_git_dirty,
             "port": args.port,
             "model": args.model,
             "model_path": model_path if model_path != args.model else "",
@@ -1657,6 +1663,21 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         },
         "validation": phase_result["validation"],
     }
+
+
+def _resolve_run_git_identity(
+    saver_int: dict[str, Any], args: argparse.Namespace
+) -> tuple[str, bool]:
+    """Use run-scoped connector identity, or the runner identity for baselines."""
+    if saver_int.get("metrics_run_id"):
+        return (
+            str(saver_int.get("metrics_git_commit", "")),
+            bool(saver_int.get("metrics_git_dirty", True)),
+        )
+    return (
+        str(getattr(args, "_git_commit", "")),
+        bool(getattr(args, "_git_dirty", True)),
+    )
 
 
 def _single_result_dir(args: argparse.Namespace) -> Path:
