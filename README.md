@@ -244,7 +244,9 @@ estimated reuse。**2026-07-15审计已撤销这组性能、命中率和上下�
 TTFT/E2E SLO，搜索最大可持续goodput；有效上下文采用固定单请求长度，循环回放整个
 唯一前缀工作集并逐请求验证物理命中覆盖率与正确性，搜索仍能
 物理复用的最大KV工作集token，并以APC GPU-only容量为基线。实现和完整口径见
-`docs/reproduction.md`，新原生Linux数值尚待当前提交在云端运行后填写。
+`docs/reproduction.md`。当前原生Linux单卡基线中，SAVER、LMCache和APC的稳定工作集
+均为11038 tokens（1.0x）；SAVER在固定SLO下尚无可报告的正goodput边界。完整证据和
+限制见`docs/analysis/2026-07-15-native-metrics-calibration.md`。
 
 ## 7.遇到的主要问题和解决方法
 

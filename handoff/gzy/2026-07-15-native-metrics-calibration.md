@@ -1,41 +1,65 @@
-# 2026-07-15 原生竞赛指标校准与promotion活锁修复
+# 2026-07-15 原生四项指标闭环交接
 
 ## Scope
 
-执行四项比赛指标的功能资格和最小负载校准，诊断并修复正式goodput首点暴露的并发
-SSD promotion活锁。起点`edde41d`，修复commit `4785494`。
+从`edde41d`开始校准四项比赛指标，修复promotion活锁、容量工件生命周期、整工作集
+容量口径和不稳定边界确认。正式goodput证据commit为`e37f359`，正式容量证据commit为
+`81d9e70`；详细结论见`docs/analysis/2026-07-15-native-metrics-calibration.md`。
 
-## 决策与修改
+## 关键决策
 
-- 固定Qwen3-4B、ctx=2048、out=32、16 prefixes、TTFT SLO 1000 ms、E2E SLO
-  5000 ms、99% SLO成功率和0.90跟载率；结果出来后没有调整SLO。
-- 4 GiB CPU不会触发SSD promote，正式SAVER资源点使用1 GiB CPU和4 GiB SSD。
-- 多请求promotion工作集超过CPU池会互相驱逐并活锁。`SAVERTieringOffloadingManager`
-  新增单owner promotion、竞争请求重算和30秒无进展重算；fallback不计命中。
-- `promotion_stall_timeout_s`是正数配置，默认30秒。
+- goodput固定ctx=2048、out=32、32 prompts、16 prefixes、TTFT 1000 ms、E2E 5000 ms、
+  99% SLO成功率、0.90跟载率；结果后未放宽。
+- SAVER正式压力使用CPU 1 GiB、SSD 4 GiB；4 GiB CPU点不发生SSD promote，不能替代。
+- 容量使用`working_set_reuse`回放整个唯一前缀集合，逐请求最小命中覆盖率至少95%，
+  全部pairwise exact；right-censored只报下界。
+- 边界候选确认失败时回退确认次高通过点，不把不稳定点或重算写成容量。
+- SAVER point SSD payload默认清理，结果、raw metrics、日志和清理marker保留。
 
-## 验证与工件
+## 验证结果
 
-- 本地：`conda run -n proj21-vllm python -m pytest tests/test_saver -q`，263 passed。
-- 云端：`/root/miniconda3/envs/proj21-vllm/bin/python -m pytest tests/test_saver -q`，
-  263 passed，clean `4785494`。
-- `edde41d`四模式资格全部通过；工件：
-  `/root/autodl-tmp/proj21/tmp/codex-competition-edde41d-20260715/`。
-- 修复后复现命令使用`run_competition_metrics.py --phase throughput --diagnostic`，
-  `--modes saver-offload --context-len 2048 --output-len 32 --cpu-gb 1 --ssd-gb 4
-  --num-prompts 32 --num-prefixes 16 --ttft-slo-ms 1000 --e2e-slo-ms 5000
-  --start-rps 1 --max-rps 1`。结果32/32完成、零错误、SLO 93.75%、
-  demote=1304、promote=353、external=1952；工件：
-  `/root/autodl-tmp/proj21/tmp/codex-competition-4785494-20260715/`。
+- 本地：`python -m pytest tests/test_saver -q`，`271 passed`。
+- 云端：同命令，clean `81d9e70`，`271 passed`。
+- 当前资格：SAVER三级/MLT双向exact；LMCache physical retrieve exact；APC cached token
+  exact；native显式无APC。
+- goodput：SAVER在0.125 RPS仍失败固定SLO；LMCache/APC/native最大可持续RPS为
+  2.5/3.0/2.5。
+- 容量：SAVER/LMCache/APC均为7 prefixes / 11038 tokens，8 / 12717失败，边界3/3
+  确认，扩展倍数均1.0x。
 
-修复前失败点完成629个SSD load batch却产生92004次lookup并长期保留4个deferred请求，
-证明是promotion thrash而非SSD失败。详细证据与解释见
-`docs/analysis/2026-07-15-native-metrics-calibration.md`。
+## 代表命令
 
-## 未完成与下一步
+功能资格先分别运行`src/runtime/saver_bench.py`。正式容量入口：
 
-`0.5 RPS`点运行中云实例入口关闭并变为`Connection refused`，未确认完整工件；没有新的
-正式吞吐增幅或有效工作集倍数。由于commit变化，云端恢复后必须先在clean `4785494`
-重跑四模式资格，再从SAVER 0.5至1.0边界继续，最后执行其他模式和容量搜索。先核对
-runner登记进程和断线工件，禁止全局清理或把断线点标成通过。
+```bash
+python experiments/run_competition_metrics.py \
+  --phase capacity --model Qwen/Qwen3-4B --model-path /actual/model/snapshot \
+  --output-root /run-scoped/output --modes saver-offload,lmcache-cpu,apc \
+  --gate-result saver-offload=/gate/saver/single_result.json \
+  --gate-result lmcache-cpu=/gate/lmcache/single_result.json \
+  --gate-result apc=/gate/apc/single_result.json \
+  --capacity-baseline apc --context-len 2048 --output-len 32 \
+  --gpu-memory-utilization 0.40 --cpu-gb 1 --ssd-gb 4 \
+  --start-fillers 1 --max-fillers 16 --capacity-confirmations 3 \
+  --capacity-hit-fraction 0.95
+```
 
+## 工件
+
+- `/root/autodl-tmp/proj21/tmp/codex-competition-e37f359-20260715/`
+- `/root/autodl-tmp/proj21/tmp/codex-capacity-81d9e70-20260715/`
+- 两个目录均有`MANIFEST.sha256`。容量根目录356个文件，goodput根目录170个文件。
+- 原始工件留在云端，不提交Git；9个正式SAVER容量点的SSD payload均已删除并有marker。
+
+## 限制与风险
+
+- 单卡、单模型、单seed；还不是跨模型或多GPU结论。
+- 当前SAVER没有可报告的正goodput增幅，稳定工作集扩展只有1.0x。
+- 0.125 RPS点SSD store batch均值约6.60 s、最大约19.27 s，是当前P0性能阻塞。
+- external层在8-prefix以上出现请求级0命中，策略与冷层事务都需要优化。
+
+## 下一步
+
+先对SSD store/fsync/queue/eviction/load做分段时序，随后由ljx优化准入、驱逐、加载与
+在线策略。每次修改只复跑SAVER 8-prefix和0.125 RPS两个痛点；两者稳定改善后再扩大
+正式矩阵、模型适配、压缩或消融。

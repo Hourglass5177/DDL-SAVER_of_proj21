@@ -200,6 +200,11 @@ Poisson到达发送请求，使用显式TTFT/E2E SLO，先指数扩大RPS再二�
 
 `--diagnostic`只用于调试编排器，会跳过功能资格结果要求，不能产生正式结论。
 
+正式编排器默认把SAVER测点SSD root限定在该point目录。服务完全退出后删除可重建的
+多GiB payload，并写入`ssd_payload_cleanup.json`；`single_result.json`、point摘要、
+raw metrics和日志继续保留。只有故障复盘确实需要payload时才显式传
+`--retain-point-ssd`，不能让边界搜索把云盘逐点填满。
+
 冷层容量也必须按当次工作集校准。2026-07-15的Qwen3-4B长输出门禁中，1 GiB SSD
 在约1.14 GB写入后淘汰目标并使恢复门禁失败，2 GiB在相同参数下完成三级恢复；这
 只是该次配置的上下界证据，不是可硬编码到其他模型或设备的容量表。
