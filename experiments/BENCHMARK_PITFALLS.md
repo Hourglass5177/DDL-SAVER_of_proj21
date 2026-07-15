@@ -666,6 +666,8 @@ clean原生Linux的`mlt-mode=auto`运行记录了`effective=mlt`、202个MLT D2H
 - reference/recovery输出按前缀逐一exact，不能只比较最后一个请求；
 - SAVER/LMCache保留external token和SSD事件作为层级来源证据；
 - 没有找到失败点时标记right-censored，只报告容量下界，扩展倍数为N/A。
+- 边界候选确认首次失败后立即降级为失败上界，并回退确认次高通过点；不得继续运行
+  已不可能满足全通过合同的剩余重复，也不能直接把整个模式汇总为N/A。
 
 ### 教训
 

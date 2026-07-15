@@ -38,6 +38,28 @@ def test_integer_boundary_uses_exponential_then_binary_and_confirms_edge():
     assert len(calls) < 16
 
 
+def test_integer_boundary_backs_off_when_edge_is_not_repeatable():
+    attempts = {}
+
+    def probe(value, attempt):
+        attempts[value] = attempts.get(value, 0) + 1
+        if value > 13:
+            return False, "capacity"
+        if value == 13 and attempts[value] > 1:
+            return False, "unstable edge"
+        return True, ""
+
+    result = search_integer_boundary(
+        probe, start=1, maximum=32, resolution=1, confirmations=3
+    )
+
+    assert result.max_passing == 12
+    assert result.first_failing == 13
+    assert result.confirmed is True
+    assert attempts[13] == 2
+    assert attempts[12] == 4
+
+
 def test_sustainable_rate_requires_confirmed_slo_boundary():
     def probe(value, attempt):
         return value <= 5.0, "latency SLO" if value > 5.0 else ""
@@ -55,6 +77,32 @@ def test_sustainable_rate_requires_confirmed_slo_boundary():
     assert 4.75 <= result.max_passing <= 5.0
     assert result.first_failing is not None
     assert result.first_failing > result.max_passing
+
+
+def test_sustainable_rate_backs_off_from_unstable_edge():
+    attempts = {}
+
+    def probe(value, attempt):
+        attempts[value] = attempts.get(value, 0) + 1
+        if value > 5.0:
+            return False, "SLO"
+        if value == 5.0 and attempts[value] > 1:
+            return False, "unstable edge"
+        return True, ""
+
+    result = search_sustainable_rate(
+        probe,
+        start_rps=1.0,
+        max_rps=8.0,
+        relative_precision=0.25,
+        confirmations=2,
+    )
+
+    assert result.confirmed is True
+    assert result.max_passing is not None
+    assert result.max_passing < 5.0
+    assert result.first_failing == 5.0
+    assert attempts[5.0] == 2
 
 
 def test_relative_improvement_is_null_without_paired_baseline():

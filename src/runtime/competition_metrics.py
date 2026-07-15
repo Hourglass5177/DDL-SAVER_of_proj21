@@ -93,11 +93,28 @@ def search_integer_boundary(
             else:
                 high = midpoint
 
-    confirmation_passes = 0
-    for attempt in range(1, confirmations + 1):
-        if run(low, attempt):
-            confirmation_passes += 1
-    confirmed = confirmation_passes == confirmations
+    confirmed = False
+    candidate_low = low
+    while True:
+        confirmation_passes = 0
+        for attempt in range(1, confirmations + 1):
+            if run(candidate_low, attempt):
+                confirmation_passes += 1
+            else:
+                high = candidate_low if high is None else min(high, candidate_low)
+                break
+        if confirmation_passes == confirmations:
+            low = candidate_low
+            confirmed = True
+            break
+        fallback = sorted({
+            record.value
+            for record in records
+            if record.passed and record.value < candidate_low
+        })
+        if not fallback:
+            break
+        candidate_low = fallback[-1]
     return BoundaryResult(
         max_passing=low if confirmed else None,
         first_failing=high,
@@ -163,11 +180,28 @@ def search_sustainable_rate(
             else:
                 high = midpoint
 
-    confirmation_passes = 0
-    for attempt in range(1, confirmations + 1):
-        if run(low, attempt):
-            confirmation_passes += 1
-    confirmed = confirmation_passes == confirmations
+    confirmed = False
+    candidate_low = low
+    while True:
+        confirmation_passes = 0
+        for attempt in range(1, confirmations + 1):
+            if run(candidate_low, attempt):
+                confirmation_passes += 1
+            else:
+                high = candidate_low if high is None else min(high, candidate_low)
+                break
+        if confirmation_passes == confirmations:
+            low = candidate_low
+            confirmed = True
+            break
+        fallback = sorted({
+            record.value
+            for record in records
+            if record.passed and record.value < candidate_low
+        })
+        if not fallback:
+            break
+        candidate_low = fallback[-1]
     return BoundaryResult(
         max_passing=round(low, 6) if confirmed else None,
         first_failing=round(high, 6) if high is not None else None,
