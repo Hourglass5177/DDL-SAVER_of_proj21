@@ -5,6 +5,7 @@ from argparse import Namespace
 from pathlib import Path
 
 from experiments.run_competition_metrics import (
+    _build_capacity_command,
     _build_vllm_bench_command,
     _cleanup_point_ssd,
     _validate_gate,
@@ -108,6 +109,34 @@ def test_point_ssd_cleanup_preserves_marker_and_structured_results(tmp_path):
     marker = json.loads((tmp_path / "ssd_payload_cleanup.json").read_text())
     assert marker["removed"] is True
     assert marker["retained"] is False
+
+
+def test_capacity_command_scopes_saver_ssd_payload_to_point(tmp_path):
+    args = Namespace(
+        config="configs/benchmark.yaml",
+        model="Qwen/Qwen3-4B",
+        model_path="/models/qwen",
+        served_model_name="qwen3-4b",
+        context_len=2048,
+        output_len=32,
+        context_margin=256,
+        max_model_len=4096,
+        gpu_memory_utilization=0.4,
+        max_num_seqs=16,
+        cpu_gb=1.0,
+        ssd_gb=4.0,
+        mlt_mode="auto",
+        seed=42,
+        kv_cache_dtype=None,
+        wsl=False,
+    )
+
+    command = _build_capacity_command(
+        args, "saver-offload", fillers=8, run_dir=tmp_path, port=19000
+    )
+
+    assert command[command.index("--saver-ssd-root") + 1] == str(tmp_path / "ssd")
+    assert command[command.index("--capacity-fillers") + 1] == "8"
 
 
 def _gate_payload(mode: str, *, api_tokens: int = 0) -> dict:

@@ -590,15 +590,13 @@ def _read_working_set_tokens(run_dir: Path) -> int | None:
     )
 
 
-def _run_capacity_point(
+def _build_capacity_command(
     args: argparse.Namespace,
     mode: str,
     fillers: int,
-    attempt: int,
     run_dir: Path,
     port: int,
-) -> dict[str, Any]:
-    run_dir.mkdir(parents=True, exist_ok=False)
+) -> list[str]:
     command = [
         sys.executable,
         "src/runtime/saver_bench.py",
@@ -639,56 +637,91 @@ def _run_capacity_point(
         "--output-dir",
         str(run_dir),
     ]
+    if mode == "saver-offload":
+        command.extend(["--saver-ssd-root", str(run_dir / "ssd")])
     if args.kv_cache_dtype:
         command.extend(["--kv-cache-dtype", args.kv_cache_dtype])
     if args.wsl:
         command.append("--wsl")
+    return command
+
+
+def _run_capacity_point(
+    args: argparse.Namespace,
+    mode: str,
+    fillers: int,
+    attempt: int,
+    run_dir: Path,
+    port: int,
+) -> dict[str, Any]:
+    run_dir.mkdir(parents=True, exist_ok=False)
+    command = _build_capacity_command(args, mode, fillers, run_dir, port)
     started = time.monotonic()
-    process = subprocess.run(
-        command,
-        cwd=REPO,
-        text=True,
-        capture_output=True,
-        timeout=args.point_timeout_s,
-    )
-    (run_dir / "stdout.log").write_text(process.stdout, encoding="utf-8")
-    (run_dir / "stderr.log").write_text(process.stderr, encoding="utf-8")
-    result_path = run_dir / "single_result.json"
-    payload = json.loads(result_path.read_text()) if result_path.is_file() else {}
-    exact = payload.get("validation", {}).get("exact_match") is True
-    errors = int(payload.get("phase", {}).get("num_errors", 1) or 0)
-    recovery_cached = int(
-        payload.get("validation", {}).get("recovery_cached_tokens", 0) or 0
-    )
-    external = int(
-        payload.get("metrics", {}).get("external_cache_hit_tokens", 0) or 0
-    )
-    physical_reuse = (
-        recovery_cached > 0 if mode == "apc" else external > 0
-    )
-    passed = process.returncode == 0 and exact and errors == 0 and physical_reuse
-    reason = ""
-    if not passed:
-        reason = (
-            f"exit={process.returncode}, exact={exact}, errors={errors}, "
-            f"recovery_cached={recovery_cached}, external={external}"
+    try:
+        process = subprocess.run(
+            command,
+            cwd=REPO,
+            text=True,
+            capture_output=True,
+            timeout=args.point_timeout_s,
         )
-    point = {
-        "schema_version": "saver.effective-context.v1",
-        "mode": mode,
-        "fillers": fillers,
-        "attempt": attempt,
-        "passed": passed,
-        "reason": reason,
-        "working_set_tokens": _read_working_set_tokens(run_dir),
-        "recovery_cached_tokens": recovery_cached,
-        "external_hit_tokens": external,
-        "git_commit": payload.get("config", {}).get("metrics_git_commit"),
-        "git_dirty": payload.get("config", {}).get("metrics_git_dirty"),
-        "elapsed_s": time.monotonic() - started,
-        "command": command,
-    }
+        (run_dir / "stdout.log").write_text(process.stdout, encoding="utf-8")
+        (run_dir / "stderr.log").write_text(process.stderr, encoding="utf-8")
+        result_path = run_dir / "single_result.json"
+        payload = json.loads(result_path.read_text()) if result_path.is_file() else {}
+        exact = payload.get("validation", {}).get("exact_match") is True
+        errors = int(payload.get("phase", {}).get("num_errors", 1) or 0)
+        recovery_cached = int(
+            payload.get("validation", {}).get("recovery_cached_tokens", 0) or 0
+        )
+        external = int(
+            payload.get("metrics", {}).get("external_cache_hit_tokens", 0) or 0
+        )
+        saver = payload.get("saver", {})
+        demote_count = int(saver.get("demote_count", 0) or 0)
+        promote_count = int(saver.get("promote_count", 0) or 0)
+        physical_reuse = recovery_cached > 0 if mode == "apc" else external > 0
+        passed = process.returncode == 0 and exact and errors == 0 and physical_reuse
+        reason = ""
+        if not passed:
+            reason = (
+                f"exit={process.returncode}, exact={exact}, errors={errors}, "
+                f"recovery_cached={recovery_cached}, external={external}"
+            )
+        point = {
+            "schema_version": "saver.effective-context.v1",
+            "mode": mode,
+            "fillers": fillers,
+            "attempt": attempt,
+            "passed": passed,
+            "reason": reason,
+            "working_set_tokens": _read_working_set_tokens(run_dir),
+            "recovery_cached_tokens": recovery_cached,
+            "external_hit_tokens": external,
+            "saver_demote_count": demote_count,
+            "saver_promote_count": promote_count,
+            "saver_reuse_tier": (
+                "ssd" if promote_count > 0 else "cpu" if external > 0 else None
+            ),
+            "git_commit": payload.get("config", {}).get("metrics_git_commit"),
+            "git_dirty": payload.get("config", {}).get("metrics_git_dirty"),
+            "elapsed_s": time.monotonic() - started,
+            "command": command,
+        }
+    except Exception as exc:
+        point = {
+            "schema_version": "saver.effective-context.v1",
+            "mode": mode,
+            "fillers": fillers,
+            "attempt": attempt,
+            "passed": False,
+            "reason": f"{type(exc).__name__}: {exc}",
+            "elapsed_s": time.monotonic() - started,
+            "command": command,
+        }
     _atomic_json(run_dir / "capacity_point.json", point)
+    if mode == "saver-offload":
+        _cleanup_point_ssd(run_dir, retain=args.retain_point_ssd)
     return point
 
 
@@ -796,7 +829,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--retain-point-ssd",
         action="store_true",
-        help="retain multi-GiB SAVER SSD payloads after each goodput point",
+        help="retain multi-GiB SAVER SSD payloads after each benchmark point",
     )
     parser.add_argument("--num-prompts", type=int, default=64)
     parser.add_argument("--num-warmups", type=int, default=4)
