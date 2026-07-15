@@ -672,6 +672,23 @@ def _build_server_cmd(
             "kv_role": "kv_both",
             "kv_connector_extra_config": extra_cfg,
         }
+    elif connector_mode == "vllm-cpu-offload":
+        # Upstream vLLM OffloadingConnector + CPUOffloadingSpec baseline.
+        # This isolates SAVER's manager/spec from the shared connector lifecycle.
+        cmd.extend(["--enable-prefix-caching"])
+        kv_config = {
+            "kv_connector": "OffloadingConnector",
+            "kv_connector_module_path": (
+                "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector"
+            ),
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "spec_name": "CPUOffloadingSpec",
+                "spec_module_path": "vllm.v1.kv_offload.cpu.spec",
+                "cpu_bytes_to_use": int(lmcache_cpu_gb * 1024 ** 3),
+                "eviction_policy": "lru",
+            },
+        }
     elif connector_mode == "lmcache-cpu":
         # Enable prefix caching for cached_tokens tracking in API responses
         cmd.extend(["--enable-prefix-caching"])
@@ -912,12 +929,19 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     args._server_startup_s = startup_s
     args._server_pid = proc.pid
     args._server_log_path = str(server_log_path)
-    args._num_gpu_blocks = _extract_num_gpu_blocks(server_log)
+    args._discovered_num_gpu_blocks = _extract_num_gpu_blocks(server_log)
+    workload_gpu_blocks = getattr(args, "workload_gpu_blocks", None)
+    args._num_gpu_blocks = (
+        workload_gpu_blocks
+        if workload_gpu_blocks is not None
+        else args._discovered_num_gpu_blocks
+    )
     capability_path = runtime_root / "runtime_capability.json"
     capability_path.write_text(json.dumps({
         "run_id": run_id,
         "server_pid": proc.pid,
-        "num_gpu_blocks": args._num_gpu_blocks,
+        "num_gpu_blocks": args._discovered_num_gpu_blocks,
+        "workload_gpu_blocks": args._num_gpu_blocks,
         "server_log": str(server_log_path),
         "gpu_memory_utilization": args.gpu_memory_utilization,
         "model": args.model,
@@ -1311,7 +1335,10 @@ async def _run_workload_phases(
     metrics: SAVERMetricsCollector,
 ) -> dict[str, Any]:
     """Run all phases of a workload, collecting metrics and validating output."""
-    warmup_output = ""
+    cold_warmup_output = ""
+    reference_output = ""
+    reference_phase = "warmup"
+    reference_cached_tokens = 0
     recovery_output = ""
     all_results: list[dict] = []
 
@@ -1328,17 +1355,27 @@ async def _run_workload_phases(
             if r.get("success"):
                 is_warm = (phase.validate_output)
                 actual_cached = r.get("cached_tokens", 0)
-                metrics.record_request(
-                    rid=rid,
-                    prompt_tokens=r["prompt_tokens"],
-                    completion_tokens=r["output_tokens"],
-                    cached_tokens=actual_cached,
-                    ttft_s=r["ttft_s"],
-                    e2el_s=r["e2el_s"],
-                    is_warm=is_warm,
-                )
+                if phase.name != "reference":
+                    metrics.record_request(
+                        rid=rid,
+                        prompt_tokens=r["prompt_tokens"],
+                        completion_tokens=r["output_tokens"],
+                        cached_tokens=actual_cached,
+                        ttft_s=r["ttft_s"],
+                        e2el_s=r["e2el_s"],
+                        is_warm=is_warm,
+                    )
                 if (phase_idx == 0 and not phase.validate_output) or "warmup" in phase.name:
-                    warmup_output = r["output_text"]
+                    cold_warmup_output = r["output_text"]
+                    if not reference_output:
+                        reference_output = cold_warmup_output
+                if phase.name == "reference":
+                    # Match external recovery against a GPU-resident APC replay.
+                    # Comparing it with cold full-prefill can conflate harmless
+                    # kernel partitioning differences with payload corruption.
+                    reference_output = r["output_text"]
+                    reference_phase = phase.name
+                    reference_cached_tokens = int(actual_cached or 0)
                 if phase.validate_output:
                     recovery_output = r["output_text"]
             else:
@@ -1358,11 +1395,22 @@ async def _run_workload_phases(
     print(flush=True)  # newline after per-request dots
     # Validate output correctness
     validation = {}
-    if warmup_output and recovery_output:
+    if reference_output and recovery_output:
         validation = _validate_output(
-            warmup_output=warmup_output,
+            warmup_output=reference_output,
             recovery_output=recovery_output,
         )
+        validation["reference_phase"] = reference_phase
+        validation["reference_hash"] = validation["warmup_hash"]
+        validation["reference_len"] = validation["warmup_len"]
+        validation["reference_cached_tokens"] = reference_cached_tokens
+        if cold_warmup_output:
+            validation["cold_warmup_hash"] = hashlib.md5(
+                cold_warmup_output.encode()
+            ).hexdigest()[:12]
+            validation["cold_matches_reference"] = (
+                cold_warmup_output == reference_output
+            )
 
     return {
         "num_requests": len(all_results),
@@ -1372,7 +1420,8 @@ async def _run_workload_phases(
             1 for r in all_results if r.get("output_tokens_estimated")
         ),
         "validation": validation,
-        "warmup_output": warmup_output[:200],
+        "warmup_output": cold_warmup_output[:200],
+        "reference_output": reference_output[:200],
         "recovery_output": recovery_output[:200],
     }
 
@@ -1509,7 +1558,11 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     # Count total filler prompts from workload (non-warmup, non-recovery phases)
     _total_fillers = sum(
         len(p.prompts) for p in workload.phases
-        if p.name not in ("warmup", "recovery")
+        if (
+            p.name != "reference"
+            and "warmup" not in p.name
+            and "recovery" not in p.name
+        )
     )
     return {
         "config": {
@@ -1528,6 +1581,8 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "connector_mode": args.connector_mode,
             "workload": wl_type,
             "num_fillers": _total_fillers,
+            "num_gpu_blocks": getattr(args, "_discovered_num_gpu_blocks", None),
+            "workload_gpu_blocks": getattr(args, "_num_gpu_blocks", None),
         },
         "phase": phase_result,
         # ── Performance (30%) ──
@@ -1651,6 +1706,9 @@ def _validate_functional_evidence(
     predicates = {
         "request_errors=0": int(phase.get("num_errors", 0) or 0) == 0,
         "exact_match=true": validation.get("exact_match") is True,
+        "gpu_reference_cached_tokens>0": int(
+            validation.get("reference_cached_tokens", 0) or 0
+        ) > 0,
         "gpu_to_cpu_blocks>0": int(saver.get("save_count", 0) or 0) > 0,
         "ssd_demote_blocks>0": int(saver.get("demote_count", 0) or 0) > 0,
         "ssd_promote_blocks>0": int(saver.get("promote_count", 0) or 0) > 0,
@@ -2422,9 +2480,18 @@ def _parse_args():
     p.add_argument("--output-len", type=int, default=None)
     p.add_argument("--connector-mode", default=None,
                    choices=["saver", "saver-v2", "saver-v2-legacy", "saver-offload",
-                            "lmcache-cpu", "apc", "native"])
+                            "vllm-cpu-offload", "lmcache-cpu", "apc", "native"])
     p.add_argument("--max-num-seqs", type=int, default=None)
     p.add_argument("--max-model-len", type=int, default=None)
+    p.add_argument(
+        "--workload-gpu-blocks",
+        type=int,
+        default=None,
+        help=(
+            "Fixed GPU block budget used only to construct pressure workloads. "
+            "Use the same calibrated value across compared connector modes."
+        ),
+    )
     p.add_argument("--lmcache-cpu-gb", type=float, default=None)
     p.add_argument("--saver-ssd-gb", type=float, default=None,
                    help="SSD capacity for saver-offload; defaults to 2x CPU bytes")

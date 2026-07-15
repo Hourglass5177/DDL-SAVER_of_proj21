@@ -565,6 +565,39 @@ clean原生Linux的`mlt-mode=auto`运行记录了`effective=mlt`、202个MLT D2H
 
 ---
 
+## BUG 28: 把不等价prefill和不公平workload误报为数据/策略结论（2026-07-15）
+
+### 症状与误判
+
+- `out=128`时SAVER恢复输出与冷态warmup在长解码后分叉，被报告为SAVER特有
+  payload损坏。
+- 正式矩阵中SAVER/LMCache与native/APC的请求数不同，却直接比较TTFT和吞吐。
+- `no_admission`更快，但该运行`promote_count=0`、`external_hit_tokens=0`、SSD读为0，
+  实际走重算而不是恢复。
+- expansion固定`max_model_len=4608`却请求6144--16384 context，把HTTP 400当成
+  context-extension边界。
+
+### 根因与修复
+
+冷态完整prefill与缓存完整块后重算开放tail使用不同kernel分段；微小数值差异可在
+长贪心解码后放大。vLLM原生`CPUOffloadingSpec`复现了与SAVER相同的恢复输出哈希，
+而纯native冷态重算一致，证明旧比较不能定位到SAVER数据层。
+
+- recovery workload在压力前增加GPU驻留`reference`重放；external recovery只和
+  等价APC路径逐字比较，同时保留cold/reference两个hash。
+- 功能门禁新增`reference_cached_tokens>0`，防止“参考”其实又是冷态重算。
+- runner新增`vllm-cpu-offload`诊断模式，隔离共享vLLM生命周期与SAVER spec。
+- runner新增`--workload-gpu-blocks`；跨模式正式矩阵必须使用同一预算。
+- 编排器非零退出、请求错误或exact失败不再聚合为成功；扩展sweep动态保证
+  `max_model_len >= context + output + margin`；p95/p99和CV追加重复真实汇总。
+
+### 教训
+
+正确性对照必须保持相同缓存边界，性能对照必须保持相同请求集合。没有物理恢复的
+消融不能评价恢复策略；参数上限导致的HTTP错误不能报告为容量极限。
+
+---
+
 ## 总结：跑 benchmark 前检查清单
 
 1. `nvidia-smi`只用于记录环境和观察；共享机器不要求全设备0MiB，也不清理不属于本runner的进程
@@ -581,3 +614,5 @@ clean原生Linux的`mlt-mode=auto`运行记录了`effective=mlt`、202个MLT D2H
 12. 检查`server.log`中的实际模型和`runtime_capability.json.num_gpu_blocks`，不得只看结果标签
 13. 新主路径检查`mlt_requested/mlt_effective/fallback_reason`，不得把WSL safe copy或native fallback写成MLT
 14. 主路径三级运行添加`--require-offload-roundtrip`；MLT双向运行添加`--require-mlt-roundtrip`，不能用promote、exact或effective engine单项代替
+15. 长输出恢复用GPU驻留`reference`作等价正确性基准，并检查`reference_cached_tokens>0`
+16. 跨connector矩阵显式传相同`--workload-gpu-blocks`，先核对各run请求数一致

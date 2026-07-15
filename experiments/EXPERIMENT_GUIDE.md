@@ -137,11 +137,11 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-offload \
 
 | workload | 描述 | 阶段 | 适用场景 |
 |----------|------|------|---------|
-| `prefix_reuse` | 基础前缀复用 | warmup→pressure→recovery | 快速正确性验证，所有模式兼容 |
-| `tier_stress` | 三级全链路压力 | warmup→gpu_fill→cpu_fill→ssd_fill→recovery | GPU→CPU→SSD全链路验证 |
+| `prefix_reuse` | 基础前缀复用 | warmup→GPU reference→pressure→recovery | 快速正确性验证，所有模式兼容 |
+| `tier_stress` | 三级全链路压力 | warmup→GPU reference→gpu_fill→cpu_fill→ssd_fill→recovery | GPU→CPU→SSD全链路验证 |
 | `prefix_bomb` | 极端前缀复用 | warmup→burst→recovery | 32 prompts，90%共享前缀 |
 | `anchor_loop` | 锚点重访 | full_doc→filler→recover_A→recover_B→recover_C | 长文档选择性恢复 |
-| `multi_round` | 多轮学习压力 | warmup→[gpu_fill→cpu_fill→ssd_fill→recovery]×5轮 | Ghost+FTRL累积反馈和消融 |
+| `multi_round` | 多轮学习压力 | warmup→GPU reference→[gpu_fill→cpu_fill→ssd_fill→recovery]×5轮 | Ghost+FTRL累积反馈和消融 |
 | `prefix_fork` | 共享前缀分叉（对抗） | shared×4→noise→recover_A | 测试多分支共享前缀的驱逐保护 |
 | `recency_trap` | Recency陷阱（对抗） | hot×3→noise×8→recovery | 测试Ghost+FTRL是否比LRU更保护高频块 |
 | `hot_prefix_then_noise` | 热前缀+一次性噪声（对抗） | hot_prefix×3→one_shot_noise→recovery | 测试一次性噪声是否错误驱逐热前缀 |
@@ -166,6 +166,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-offload \
 | `saver-offload` | 当前默认主路径：vLLM canonical CPU + SAVER完整块SSD/MLT/telemetry |
 | `saver-v2-legacy` | 旧V2兼容和压缩实验；不新增数据面功能 |
 | `saver` | SAVER v1（文件payload store基线） |
+| `vllm-cpu-offload` | vLLM原生OffloadingConnector+CPUOffloadingSpec诊断基线 |
 | `lmcache-cpu` | LMCache CPU offload（直接竞品基线） |
 | `apc` | vLLM内置前缀缓存（GPU内基线） |
 | `native` | 纯vLLM无任何KV复用（零基线） |
@@ -198,11 +199,11 @@ python src/runtime/saver_bench.py \
     --model Qwen/Qwen3-4B \
     --context-len 2048 \
     --gpu-memory-utilization 0.40 \
-    --output-len 16 \
+    --output-len 128 \
     --connector-mode saver-offload \
     --workload tier_stress
 
-# 检查: exact_match=true。仅在报告实际观测到demote/promote/ghost
+# 检查: reference_cached_tokens>0、exact_match=true。仅在报告实际观测到demote/promote/ghost
 # 计数后，才能宣称三级链路或在线学习已被本次运行覆盖。
 ```
 
@@ -222,8 +223,11 @@ python src/runtime/saver_bench.py \
 
 ### 4.4 第四步：快速矩阵
 
+先从同环境SAVER功能门禁的`single_result.json.config.num_gpu_blocks`取得统一预算。
+所有connector必须复用该值，否则filler数量和请求数不同，结果不可比较。
+
 ```bash
-python src/runtime/saver_bench.py --matrix --quick \
+python src/runtime/saver_bench.py --matrix --quick --workload-gpu-blocks <blocks> \
     --tag baseline-v1 --output-dir tmp/saver_bench/baseline
 
 # 对每个配置分别记录成功数、错误、绝对延迟、吞吐和外部命中遥测。

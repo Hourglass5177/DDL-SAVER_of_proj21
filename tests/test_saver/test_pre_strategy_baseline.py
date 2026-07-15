@@ -5,10 +5,43 @@ from pathlib import Path
 # 直接执行脚本中的 _collect_grids 和相关常量
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from experiments.run_pre_strategy_baseline import (
-    _collect_grids, _grid_key, _config_key, _percentiles,
+    _aggregate_runs, _collect_grids, _grid_key, _config_key, _percentiles,
     C_SHORT, C_MID, C_LONG, P_LOW, P_MID, P_HIGH,
     OUT_SHORT, OUT_LONG, MAIN_MODES, MATRIX_E_ABLATIONS,
 )
+
+
+def test_aggregate_excludes_failed_gates_and_keeps_tail_latency():
+    good = {
+        "status": "ok",
+        "metrics": {
+            "avg_ttft_cold_ms": 100.0,
+            "avg_ttft_warm_ms": 50.0,
+            "throughput_tok_s": 1000.0,
+        },
+        "samples": {
+            "cold_ttft": {"count": 10, "p95": 140.0, "p99": 160.0},
+            "warm_ttft": {"count": 2, "p95": 70.0, "p99": 75.0},
+        },
+        "validation": {"exact_match": True},
+    }
+    failed = {
+        "status": "failed_gate",
+        "metrics": {
+            "avg_ttft_cold_ms": 1.0,
+            "avg_ttft_warm_ms": 1.0,
+            "throughput_tok_s": 99999.0,
+        },
+        "validation": {"exact_match": False},
+    }
+
+    aggregate = _aggregate_runs([good, failed])
+
+    assert aggregate["num_ok"] == 1
+    assert aggregate["num_failed"] == 1
+    assert aggregate["cold_ttft_ms"]["median"] == 100.0
+    assert aggregate["cold_ttft_p95_ms"]["median"] == 140.0
+    assert aggregate["warm_ttft_p99_ms"]["median"] == 75.0
 
 
 def test_grid_dedup():
@@ -98,6 +131,11 @@ def test_matrix_a_has_all_contexts():
     assert C_SHORT in a_contexts
     assert C_MID in a_contexts
     assert C_LONG in a_contexts
+
+
+def test_formal_matrix_excludes_workloads_without_single_reference_semantics():
+    workloads = {grid[4] for grid in _collect_grids()}
+    assert "anchor_loop" not in workloads
 
 
 def test_matrix_b_has_all_pressures():

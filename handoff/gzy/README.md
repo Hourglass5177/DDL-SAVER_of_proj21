@@ -4,6 +4,7 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-15-recovery-benchmark-audit.md](2026-07-15-recovery-benchmark-audit.md) | 长输出恢复正确性、统一workload预算和旧性能/消融/扩展结论撤销 |
 | [../../docs/analysis/2026-07-14-native-policy-and-fault-gates.md](../../docs/analysis/2026-07-14-native-policy-and-fault-gates.md) | clean原生策略闭环、MLT strict与三种SSD定点故障门禁 |
 | [2026-07-14-policy-data-contract.md](2026-07-14-policy-data-contract.md) | 数据层/策略层统一合同、真实动作、Ghost反馈和下一轮原生门禁 |
 | [../../docs/analysis/2026-07-14-native-auto-strict-gate.md](../../docs/analysis/2026-07-14-native-auto-strict-gate.md) | clean原生Linux `auto` MLT双向物理硬门禁报告 |

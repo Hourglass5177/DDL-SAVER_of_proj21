@@ -49,6 +49,7 @@
 - SAVER external hit 与 vLLM APC/internal `cached_tokens` 必须分开，二者不能互相作为证据。
 - 策略层只通过 `docs/policy-contract.md` 定义的 `PolicySignals` / `SAVERDecision` 请求动作，不直接修改 payload、索引、ref count 或异步任务状态。观测不到的信号使用 `None`，不得用伪造的 0 参与决策或结论。
 - 命中率必须使用物理 token counter，不能从 TTFT 反推。只有经过最大上下文 sweep 验证后才能报告 context-extension ratio。
+- 恢复正确性必须和相同缓存边界的GPU驻留reference比较，并证明reference真实命中APC；冷态完整prefill与缓存完整块后重算开放tail的输出差异只能作为数值路径诊断，不能单独归因于payload损坏。
 - GPU copy 快路径必须保留 fallback 和正确性验证。无法证明精确恢复的快速传输不是命中路径。
 
 ## 4. 证据与 benchmark 规则
@@ -56,6 +57,7 @@
 - 每个结论都要记录环境、commit、模型、connector mode、workload、关键参数、重复次数、原始工件位置和已知限制。
 - 先报告绝对指标：cold/warm TTFT、吞吐、正确性、external hit block/token、上下文能力、CPU RSS、GPU 增量、SSD I/O、启动时间。比例不能掩盖更差的绝对值。
 - 按上下文长度和压力档位分层，不得只依赖总体均值。
+- 跨connector对照必须复用完全相同的请求集合和压力计划。根据各服务自己的`num_gpu_blocks`分别生成filler会使结果不可比；应先校准并显式传同一个`--workload-gpu-blocks`。
 - `SAVER_LOAD_VERIFY=1` 只是功能配置标签和 legacy SAVER-first 开关；它不会强制主 `saver-offload` 生命周期发生外部恢复。主路径必须同时使用 `--require-offload-roundtrip`，MLT 双向证据必须使用 `--require-mlt-roundtrip`，并由物理事件通过门禁；该环境变量不能作为正常性能配置。
 - 单元测试只能证明局部行为，不能证明真实 vLLM 恢复、SSD 持久性或性能收益。APC-first 历史结果在 external telemetry 为零时不能证明 SAVER 回填。
 - 原生 Linux 是最终性能证据的权威环境。WSL 仅用于带规定参数的 smoke 和回归。

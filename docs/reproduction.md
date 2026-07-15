@@ -51,6 +51,15 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-offload --model
 
 `SAVER_LOAD_VERIFY=1`只会给legacy `SAVERConnector`安装SAVER-first调度补丁；主路径`SAVEROffloadingSpec`遵循vLLM原生offloading生命周期，不受该补丁强制。它可继续作为功能配置标签，但不能证明真实回填。主路径三级功能运行必须添加`--require-offload-roundtrip`，MLT双向功能运行必须添加`--require-mlt-roundtrip`；runner会在结果落盘后按GPU→CPU、SSD写读、SSD→CPU、CPU→GPU、external token和exact物理事件失败关门。正式性能矩阵不得使用这两个硬门禁替代重复实验和基线比较。
 
+恢复正确性使用等价执行路径：`prefix_reuse`、`tier_stress`和`multi_round`
+会在冷态warmup后立即增加一次GPU驻留的`reference`重放，再施加压力并与
+external recovery逐字比较。冷态完整prefill与“缓存完整块+重算开放tail”可能
+因GPU kernel分段产生微小数值差异，长解码后放大为不同文本；这种差异在vLLM
+原生`CPUOffloadingSpec`中同样存在，不能单独归因于SAVER payload损坏。结果同时
+保留`cold_warmup_hash`、`reference_hash`和`reference_cached_tokens`，功能门禁要求
+reference真实命中GPU APC。诊断vLLM共享生命周期时使用
+`--connector-mode vllm-cpu-offload`，它不是竞品性能基线。
+
 2026-07-13 证据更正：旧 `audit-remediation-wsl-verified` 工件虽然报告 `--model Qwen/Qwen3-1.7B`，但 WSL wrapper 当时没有收到显式 `--model` 参数，EngineCore 实际加载默认 Qwen3-0.6B。其“1.7B、18/18”标签失效，不得继续作为模型级证据引用。
 
 修复runner并切换到原生OffloadingSpec主路径后，提交`a6ed2eb`的干净WSL三级压力位于`tmp/saver-offload-tier-a6ed2eb/`。实际加载Qwen3-1.7B，40/40请求、`exact_match=true`、429个完整block GPU→CPU并CPU→SSD、8个block SSD→CPU并CPU→GPU、128个external hit tokens；SSD读14,680,064 bytes、写787,218,432 bytes，`metrics_git_dirty=false`。WSL effective transfer engine为`wsl-safe-copy`，不是MLT性能证据；该结果只作为开发功能门禁，正式结果必须在原生Linux重跑。
@@ -81,6 +90,10 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver --model Qwen/Qw
 
 # LMCache基线
 python src/runtime/saver_bench.py --smoke --connector-mode lmcache-cpu --model Qwen/Qwen3-4B
+
+# vLLM原生CPU offload诊断基线（隔离SAVER spec/manager）
+python src/runtime/saver_bench.py --connector-mode vllm-cpu-offload \
+  --workload tier_stress --output-len 128 --lmcache-cpu-gb 0.25
 
 # 高压矩阵
 python src/runtime/saver_bench.py --matrix
@@ -117,13 +130,20 @@ model: Qwen/Qwen3-4B
 
 参数调整及其理由必须写入该次run artifact。更换GPU、模型、驱动、vLLM版本或并发后重新预检，不能沿用历史KV token数和上下文上限。
 
+跨connector比较必须给各模式传相同的`--workload-gpu-blocks`。该值取同环境、
+同模型、同GPU利用率下SAVER功能门禁记录的`config.num_gpu_blocks`；不能让每个
+connector按各自启动后block数生成不同数量的filler。正式编排器缺少该参数时会
+拒绝运行。context sweep的`max_model_len`必须至少覆盖
+`context_len + output_len + margin`，HTTP 400或启动容量检查失败要按失败类型记录，
+不能当成已测得的context-extension边界。
+
 ## Workload类型
 
 | workload | 说明 |
 |----------|------|
-| prefix_reuse | 基础正确性（warmup→fill→recovery） |
-| tier_stress | 三级全链路；filler按服务日志中的实际GPU KV block数动态计算 |
-| multi_round | 5轮多轮学习（Ghost+FTRL累积反馈） |
+| prefix_reuse | 基础正确性（warmup→GPU reference→fill→recovery） |
+| tier_stress | 三级全链路（warmup→GPU reference→三级压力→recovery） |
+| multi_round | GPU reference后进行5轮学习（Ghost+FTRL累积反馈） |
 | prefix_fork | 分叉模式（保护共享前缀） |
 | recency_trap | LRU陷阱（Ghost+FTRL碾压LRU） |
 | hot_prefix_then_noise | 热点+噪声混合 |

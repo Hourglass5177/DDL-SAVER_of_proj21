@@ -1,5 +1,13 @@
 # DDL-SAVER 优化前基线对比实验报告
 
+> **审计状态：已撤销，不得作为性能、正确性、消融或上下文扩展证据。**
+> 2026-07-15 Codex 复核发现：不同 connector 根据各自 `num_gpu_blocks`
+> 生成了不同数量的 filler（SAVER/LMCache 与 native/APC 请求数不一致）；
+> expansion 在 `max_model_len=4608` 下请求 6144--16384 context；
+> `no_admission` 运行没有 external recovery；`out=128` 则把冷态完整 prefill
+> 与缓存恢复 prefill 的不同数值路径错误地当作 payload 损坏。更正、复现证据
+> 和新门禁见 `docs/analysis/2026-07-15-recovery-benchmark-audit.md`。
+
 > 日期：2026-07-14/15
 > 环境：AutoDL 原生 Linux 动态实例
 > 基线 commit：`2481d04`（实验脚本）、`6c8b1a7`（SSD 修复）
@@ -166,7 +174,7 @@ SAVER 特有指标：
 
 ## 7. 成立与不成立
 
-### 可以成立
+### 历史原结论（均待按新门禁复验，不再视为成立）
 
 1. SAVER 冷 TTFT 随上下文增长而下降（320→205→224ms），ctx=4096 时比 LMCache 快 21%（224 vs 285ms）
 2. SAVER 吞吐随上下文增长改善良好（907→1642→2849 tok/s）
@@ -174,7 +182,7 @@ SAVER 特有指标：
 4. SAVER no_admission 冷 TTFT 优于 full SAVER（175 vs 252ms），准入策略可能过于保守
 5. 四种模式上下文扩展受限于 vLLM GPU KV 池容量（1.0×）
 
-### 不能成立
+### 原报告已知限制
 
 1. **Ghost/FTRL 优于 LRU**：两者在当前 workload 下差异极小（252 vs 256ms），未观察到稳定收益
 2. **SAVER 长 decode 正确性**：out=128 时存在正确性缺陷（2/3 False），需修复

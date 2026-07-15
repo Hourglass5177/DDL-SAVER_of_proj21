@@ -15,6 +15,11 @@ from src.runtime.saver_bench import (
     _validate_functional_evidence,
     _write_single_result,
 )
+from src.integration.vllm.saver_workload import (
+    build_multi_round_workload,
+    build_prefix_reuse_workload,
+    build_tier_stress_workload,
+)
 
 
 def test_default_benchmark_config_uses_primary_offload_path():
@@ -28,6 +33,29 @@ def test_default_benchmark_config_uses_primary_offload_path():
 def test_external_reuse_still_requires_full_active_gpu_context():
     assert _required_active_gpu_blocks(1024, 16) == 67
     assert _required_active_gpu_blocks(1025, 1) == 67
+
+
+def test_pressure_workload_can_use_explicit_cross_mode_gpu_budget():
+    workload_a = build_tier_stress_workload(
+        model_id="Qwen/Qwen3-1.7B",
+        gpu_util=0.40,
+        context_len=1024,
+        cpu_capacity_gb=0.05,
+        seed=41,
+        gpu_blocks=512,
+    )
+    workload_b = build_tier_stress_workload(
+        model_id="Qwen/Qwen3-1.7B",
+        gpu_util=0.65,
+        context_len=1024,
+        cpu_capacity_gb=0.05,
+        seed=41,
+        gpu_blocks=512,
+    )
+
+    assert [len(p.prompts) for p in workload_a.phases] == [
+        len(p.prompts) for p in workload_b.phases
+    ]
 
 
 def test_resolve_model_path_prefers_cli_path():
@@ -233,6 +261,73 @@ def test_offload_mlt_alias_forces_on_and_ablation_forces_off(tmp_path):
     assert config["kv_connector_extra_config"]["mlt_mode"] == "off"
 
 
+def test_vllm_cpu_offload_baseline_uses_upstream_spec():
+    cmd = _build_server_cmd(
+        model="Qwen/Qwen3-1.7B",
+        model_path=None,
+        served_model_name="qwen3-1.7b",
+        port=18910,
+        max_model_len=1536,
+        gpu_util=0.65,
+        max_num_seqs=4,
+        connector_mode="vllm-cpu-offload",
+        lmcache_cpu_gb=0.25,
+        wsl=True,
+    )
+
+    config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
+    extra = config["kv_connector_extra_config"]
+    assert "--enable-prefix-caching" in cmd
+    assert config["kv_connector"] == "OffloadingConnector"
+    assert extra == {
+        "spec_name": "CPUOffloadingSpec",
+        "spec_module_path": "vllm.v1.kv_offload.cpu.spec",
+        "cpu_bytes_to_use": 256 * 1024 * 1024,
+        "eviction_policy": "lru",
+    }
+
+
+def test_tier_stress_has_gpu_resident_reference_before_pressure():
+    workload = build_tier_stress_workload(
+        model_id="Qwen/Qwen3-1.7B",
+        gpu_util=0.55,
+        context_len=1024,
+        cpu_capacity_gb=0.05,
+        seed=41,
+        gpu_blocks=256,
+    )
+
+    names = [phase.name for phase in workload.phases]
+    assert names[:3] == ["warmup", "reference", "gpu_fill"]
+    assert workload.phases[1].prompts == workload.phases[0].prompts
+    assert names.index("reference") < names.index("gpu_fill")
+    assert names.index("reference") < names.index("recovery")
+
+
+@pytest.mark.parametrize(
+    "workload",
+    [
+        build_prefix_reuse_workload(filler_tokens=1024, num_fillers=2, seed=41),
+        build_multi_round_workload(
+            model_id="Qwen/Qwen3-1.7B",
+            gpu_util=0.55,
+            context_len=1024,
+            cpu_capacity_gb=0.05,
+            num_rounds=2,
+            seed=41,
+            gpu_blocks=256,
+        ),
+    ],
+)
+def test_recovery_workloads_reference_gpu_replay_before_pressure(workload):
+    names = [phase.name for phase in workload.phases]
+    assert names[1] == "reference"
+    assert workload.phases[1].prompts == workload.phases[0].prompts
+    assert names.index("reference") < next(
+        i for i, phase in enumerate(workload.phases) if phase.validate_output
+    )
+
+
 def test_wsl_server_command_passes_model_explicitly():
     cmd = _build_server_cmd(
         model="Qwen/Qwen3-1.7B",
@@ -310,7 +405,7 @@ def test_single_result_default_path_is_model_and_config_specific():
 def _functional_result(*, external_tokens=128, h2d_engine="mlt"):
     return {
         "phase": {"num_errors": 0},
-        "validation": {"exact_match": True},
+        "validation": {"exact_match": True, "reference_cached_tokens": 128},
         "system": {"ssd_read_bytes": 1024, "ssd_write_bytes": 2048},
         "saver": {
             "mlt_effective": "mlt",

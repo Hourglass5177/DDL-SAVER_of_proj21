@@ -1,5 +1,9 @@
 # 2026-07-15 优化前基线交接
 
+> **已被后续审计取代。** 本文中的性能、`no_admission`、`out=128` 和
+> context-extension 结论不得继续引用。原因和新验证协议见
+> `docs/analysis/2026-07-15-recovery-benchmark-audit.md` 与同日最新 handoff。
+
 ## 范围
 
 在 commit `6c8b1a7`（实验脚本 `2481d04`）上完成 DDL-SAVER 优化前正式基线对比实验。比较 saver-offload / lmcache-cpu / apc / native 四种主模式，以及 no_ghost_ftrl / no_admission 消融。

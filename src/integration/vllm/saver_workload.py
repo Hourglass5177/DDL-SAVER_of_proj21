@@ -432,6 +432,7 @@ def build_prefix_reuse_workload(
     Phase layout (matching prefix rotation pattern)::
 
         WARMUP:  [TARGET]                  ← SAVER saves target KV blocks
+        REFERENCE:[TARGET]                 ← replay while target remains on GPU
         PRESSURE: [F1][F2][F3]            ← fill GPU with unique large prompts
         RECOVERY: [TARGET]                ← GPU cache evicted; SAVER must recover
 
@@ -449,6 +450,13 @@ def build_prefix_reuse_workload(
                 name="warmup",
                 prompts=[target],
                 expected_cache_hits=[0],
+                min_delay_s=0.0,
+                validate_output=False,
+            ),
+            WorkloadPhase(
+                name="reference",
+                prompts=[target],
+                expected_cache_hits=[1],
                 min_delay_s=0.0,
                 validate_output=False,
             ),
@@ -500,6 +508,7 @@ def build_tier_stress_workload(
     Phase layout::
 
         WARMUP:   [TARGET]               — save target KV to SAVER
+        REFERENCE:[TARGET]               — replay while KV is still on GPU
         GPU_FILL: [F1][F2]...[FN]       — fill GPU past capacity
         CPU_FILL: [F(N+1)]...[F(N+M)]   — overflow into CPU
         SSD_FILL: [F(N+M+1)]...[F(N+M+K)] — push past CPU into SSD
@@ -533,6 +542,8 @@ def build_tier_stress_workload(
         phases=[
             WorkloadPhase(name="warmup", prompts=[target],
                           expected_cache_hits=[0]),
+            WorkloadPhase(name="reference", prompts=[target],
+                          expected_cache_hits=[1]),
             WorkloadPhase(name="gpu_fill", prompts=gpu_fillers,
                           expected_cache_hits=[0]*n_gpu, min_delay_s=0.3),
             WorkloadPhase(name="cpu_fill", prompts=cpu_fillers,
@@ -910,7 +921,7 @@ def build_multi_round_workload(
 
     Rounds::
 
-        Round 1: warmup → gpu_fill → cpu_fill → ssd_fill → recovery
+        Round 1: warmup → reference → gpu_fill → cpu_fill → ssd_fill → recovery
         Round 2:         gpu_fill → cpu_fill → ssd_fill → recovery
         Round 3:         gpu_fill → cpu_fill → ssd_fill → recovery
         ...
@@ -921,6 +932,8 @@ def build_multi_round_workload(
     # Phase 1: warmup (only first round)
     phases.append(WorkloadPhase(name="round1_warmup", prompts=[target],
                                 expected_cache_hits=[0]))
+    phases.append(WorkloadPhase(name="reference", prompts=[target],
+                                expected_cache_hits=[1]))
     # Shared filler pools (same across rounds for consistent pressure)
     n_gpu, n_cpu, n_ssd = _compute_filler_counts(
         gpu_util, context_len, cpu_capacity_gb, model_id,

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """DDL-SAVER 优化前基线对比实验编排器。
 
-在 commit a2572fb 上严格比较 saver-offload / lmcache-cpu / apc / native
-四种模式，及 saver-offload 的 no_ghost_ftrl / no_admission 消融。
+严格比较 saver-offload / lmcache-cpu / apc / native 四种模式，及
+saver-offload 的 no_ghost_ftrl / no_admission 消融。正式矩阵必须先通过
+功能门禁，并复用门禁探测到的统一 workload GPU block 预算。
 
 特性：
 - 每配置至少 3 次重复（seed 41/42/43），CV>10% 自动扩展至 5 次
@@ -40,7 +41,7 @@ from typing import Any
 _REPO = Path(__file__).resolve().parent.parent
 os.chdir(_REPO)
 
-# ── 校准常量（2026-07-14，RTX 4090 24GB，Qwen3-4B，gpu=0.40 → 727 blocks）──
+# ── 默认实验参数；实际环境和容量由每次运行实时记录 ──
 MODEL_ID = "Qwen/Qwen3-4B"
 MAX_MODEL_LEN = 4608
 CPU_GB = 0.25       # SAVER/LMCache 共享 CPU 池
@@ -91,7 +92,6 @@ MATRIX_C = [
 # D: 应用型 workload（C_mid, P_mid, out=16）
 MATRIX_D = [
     (C_MID, P_MID, OUT_SHORT, "prefix_reuse"),
-    (C_MID, P_MID, OUT_SHORT, "anchor_loop"),
 ]
 
 # E: 策略消融（multi_round, C_mid, P_high, out=16）
@@ -148,7 +148,7 @@ def _collect_grids():
     for ctx, gpu, out, wl in MATRIX_C:
         _add("C", ctx, gpu, out, wl, MAIN_MODES)
 
-    # D: Workload × multi_round × C_mid × P_mid × out=16 × 4 modes
+    # D: 有单一reference语义的应用workload；anchor_loop需专用多目标校验器
     for ctx, gpu, out, wl in MATRIX_D:
         _add("D", ctx, gpu, out, wl, MAIN_MODES)
 
@@ -236,33 +236,37 @@ def _run_single(args: argparse.Namespace, mode: str, ctx: int, gpu: float,
     """调用 saver_bench.py 运行单个配置。"""
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    max_model_len = max(args.max_model_len, ctx + out + args.context_margin)
     cmd = [
         sys.executable, "src/runtime/saver_bench.py",
         "--connector-mode", mode,
         "--workload", wl,
-        "--model", MODEL_ID,
+        "--model", args.model,
         "--model-path", model_path,
         "--context-len", str(ctx),
-        "--max-model-len", str(MAX_MODEL_LEN),
+        "--max-model-len", str(max_model_len),
         "--gpu-memory-utilization", str(gpu),
         "--output-len", str(out),
         "--port", str(18910 + (hash(f"{mode}{ctx}{gpu}{out}{wl}{seed}") % 40)),
         "--seed", str(seed),
         "--output-dir", str(output_dir),
-        "--mlt-mode", MLT_MODE,
-        "--kv-cache-dtype", KV_CACHE_DTYPE,
+        "--mlt-mode", args.mlt_mode,
+        "--kv-cache-dtype", args.kv_cache_dtype,
     ]
+
+    if args.workload_gpu_blocks is not None:
+        cmd.extend(["--workload-gpu-blocks", str(args.workload_gpu_blocks)])
 
     if mode == "apc":
         cmd.append("--enable-prefix-caching")
 
-    if mode in ("saver-offload", "lmcache-cpu"):
+    if mode in ("saver-offload", "vllm-cpu-offload", "lmcache-cpu"):
         cmd.append("--lmcache-cpu-gb")
-        cmd.append(str(CPU_GB))
+        cmd.append(str(args.cpu_gb))
 
     if mode == "saver-offload":
         cmd.append("--saver-ssd-gb")
-        cmd.append(str(SSD_GB))
+        cmd.append(str(args.ssd_gb))
         if ablation:
             cmd.append("--ablation")
             cmd.append(ablation)
@@ -312,11 +316,22 @@ def _run_single(args: argparse.Namespace, mode: str, ctx: int, gpu: float,
         pass
 
     if result is None:
-        return {"status": "failed", "elapsed_s": elapsed,
-                "stderr_tail": proc.stderr[-500:] if proc.stderr else ""}
+        return {
+            "status": "failed",
+            "elapsed_s": elapsed,
+            "exit_code": proc.returncode,
+        }
+
+    phase = result.get("phase", {})
+    validation = result.get("validation", {})
+    passed = (
+        proc.returncode == 0
+        and int(phase.get("num_errors", 0) or 0) == 0
+        and validation.get("exact_match") is True
+    )
 
     return {
-        "status": "ok",
+        "status": "ok" if passed else "failed_gate",
         "elapsed_s": elapsed,
         "config": result.get("config", {}),
         "metrics": result.get("metrics", {}),
@@ -351,6 +366,10 @@ def _aggregate_runs(runs: list[dict]) -> dict[str, Any]:
     cold_ttfts = []
     warm_ttfts = []
     throughputs = []
+    cold_p95s = []
+    cold_p99s = []
+    warm_p95s = []
+    warm_p99s = []
     for r in ok_runs:
         m = r.get("metrics", {})
         if m.get("avg_ttft_cold_ms"):
@@ -359,6 +378,15 @@ def _aggregate_runs(runs: list[dict]) -> dict[str, Any]:
             warm_ttfts.append(m["avg_ttft_warm_ms"])
         if m.get("throughput_tok_s"):
             throughputs.append(m["throughput_tok_s"])
+        samples = r.get("samples", {})
+        for key, target95, target99 in (
+            ("cold_ttft", cold_p95s, cold_p99s),
+            ("warm_ttft", warm_p95s, warm_p99s),
+        ):
+            percentiles = samples.get(key, {})
+            if percentiles.get("count", 0) > 0:
+                target95.append(percentiles["p95"])
+                target99.append(percentiles["p99"])
 
     def _agg(vals):
         if not vals:
@@ -369,20 +397,6 @@ def _aggregate_runs(runs: list[dict]) -> dict[str, Any]:
         return {"median": med, "min": s[0], "max": s[-1],
                 "cv": _cv(vals), "n": n}
 
-    # 合并样本级延迟（全部 run 的请求样本聚集）
-    all_cold_ttft = []
-    all_warm_ttft = []
-    all_e2e_cold = []
-    all_e2e_warm = []
-    for r in ok_runs:
-        samples = r.get("samples", {})
-        for key, target in [("cold_ttft", all_cold_ttft),
-                            ("warm_ttft", all_warm_ttft)]:
-            d = samples.get(key, {})
-            if d.get("count", 0) > 0:
-                # Cannot recover raw values from percentiles, so use run-level mean
-                pass
-
     return {
         "num_runs": len(runs),
         "num_ok": len(ok_runs),
@@ -390,6 +404,10 @@ def _aggregate_runs(runs: list[dict]) -> dict[str, Any]:
         "cold_ttft_ms": _agg(cold_ttfts),
         "warm_ttft_ms": _agg(warm_ttfts),
         "throughput_tok_s": _agg(throughputs),
+        "cold_ttft_p95_ms": _agg(cold_p95s),
+        "cold_ttft_p99_ms": _agg(cold_p99s),
+        "warm_ttft_p95_ms": _agg(warm_p95s),
+        "warm_ttft_p99_ms": _agg(warm_p99s),
         "exact_match_all": all(r.get("validation", {}).get("exact_match")
                                for r in ok_runs) if ok_runs else False,
     }
@@ -399,6 +417,11 @@ async def run_matrix(args: argparse.Namespace):
     """运行完整正式矩阵。"""
     output_root = Path(args.output_root)
     model_path = args.model_path
+    if args.workload_gpu_blocks is None:
+        raise RuntimeError(
+            "正式矩阵必须传 --workload-gpu-blocks；使用同环境 SAVER 功能门禁"
+            "记录的 num_gpu_blocks，禁止各 connector 自行改变 workload"
+        )
     grids = _collect_grids()
 
     print(f"[baseline] 共 {len(grids)} 个格子，每格 {len(SEEDS)} 次重复，"
@@ -470,6 +493,34 @@ async def run_matrix(args: argparse.Namespace):
             }
             (run_dir / "run_result.json").write_text(json.dumps(run_json, indent=2))
 
+        initial_agg = _aggregate_runs(run_results)
+        observed_cvs = [
+            initial_agg.get(metric, {}).get("cv")
+            for metric in ("cold_ttft_ms", "warm_ttft_ms", "throughput_tok_s")
+        ]
+        if any(cv is not None and cv > 0.10 for cv in observed_cvs):
+            extra_seeds = range(
+                max(SEEDS) + 1,
+                max(SEEDS) + 1 + (MAX_SEEDS - len(SEEDS)),
+            )
+            for seed in extra_seeds:
+                seeds_to_run.append(seed)
+                run_dir = grid_dir / f"seed{seed}"
+                print(
+                    f"[baseline] {full_gk} seed={seed} (CV扩展) ...",
+                    end=" ",
+                    flush=True,
+                )
+                r = _run_single(
+                    args, mode, ctx, gpu, out, wl, seed, ablation,
+                    run_dir, model_path,
+                )
+                print(
+                    f"{r.get('status')} "
+                    f"exact={r.get('validation', {}).get('exact_match')}"
+                )
+                run_results.append(r)
+
         # 汇总
         agg = _aggregate_runs(run_results)
         # 构建 per-seed summary
@@ -498,10 +549,10 @@ async def run_matrix(args: argparse.Namespace):
         all_summaries.append(summary_entry)
 
         # 增量保存
-        _save_summary(output_root, all_summaries)
+        _save_summary(output_root, all_summaries, args)
 
     # 最终保存
-    _save_summary(output_root, all_summaries)
+    _save_summary(output_root, all_summaries, args)
 
     # 生成 CSV
     _write_csv(output_root, all_summaries)
@@ -512,7 +563,9 @@ async def run_matrix(args: argparse.Namespace):
     print(f"\n[baseline] 完成: {len(results)} 个格子 ({len(all_summaries)} 总计)")
 
 
-def _save_summary(output_root: Path, all_summaries: list):
+def _save_summary(
+    output_root: Path, all_summaries: list, args: argparse.Namespace
+):
     """保存 summary.json。"""
     summary = {
         "title": "DDL-SAVER Pre-Strategy Baseline",
@@ -522,11 +575,13 @@ def _save_summary(output_root: Path, all_summaries: list):
             "C_short": C_SHORT, "C_mid": C_MID, "C_long": C_LONG,
             "P_low": P_LOW, "P_mid": P_MID, "P_high": P_HIGH,
             "out_short": OUT_SHORT, "out_long": OUT_LONG,
-            "cpu_gb": CPU_GB, "ssd_gb": SSD_GB,
-            "mlt_mode": MLT_MODE,
-            "kv_cache_dtype": KV_CACHE_DTYPE,
-            "max_model_len": MAX_MODEL_LEN,
-            "model": MODEL_ID,
+            "cpu_gb": args.cpu_gb, "ssd_gb": args.ssd_gb,
+            "mlt_mode": args.mlt_mode,
+            "kv_cache_dtype": args.kv_cache_dtype,
+            "max_model_len": args.max_model_len,
+            "context_margin": args.context_margin,
+            "model": args.model,
+            "workload_gpu_blocks": args.workload_gpu_blocks,
         },
         "num_grids": len(all_summaries),
         "results": all_summaries,
@@ -545,6 +600,8 @@ def _write_csv(output_root: Path, all_summaries: list):
         "num_runs", "num_ok", "exact_match_all",
         "cold_ttft_median_ms", "cold_ttft_min_ms", "cold_ttft_max_ms", "cold_ttft_cv",
         "warm_ttft_median_ms", "warm_ttft_min_ms", "warm_ttft_max_ms", "warm_ttft_cv",
+        "cold_ttft_p95_median_ms", "cold_ttft_p99_median_ms",
+        "warm_ttft_p95_median_ms", "warm_ttft_p99_median_ms",
         "throughput_median_tok_s", "throughput_min_tok_s", "throughput_max_tok_s",
     ]
     with open(csv_path, "w", newline="") as f:
@@ -573,6 +630,15 @@ def _write_csv(output_root: Path, all_summaries: list):
                 row[f"{prefix}_max_ms" if "ttft" in prefix else
                     f"{prefix}_max_tok_s"] = a.get("max")
                 row[f"{prefix}_cv"] = a.get("cv")
+            for prefix in (
+                "cold_ttft_p95_ms",
+                "cold_ttft_p99_ms",
+                "warm_ttft_p95_ms",
+                "warm_ttft_p99_ms",
+            ):
+                row[f"{prefix.removesuffix('_ms')}_median_ms"] = agg.get(
+                    prefix, {}
+                ).get("median")
             w.writerow(row)
 
 
@@ -624,6 +690,10 @@ async def run_expansion_sweep(args: argparse.Namespace):
     """运行上下文扩展 sweep：四种模式，每个边界至少 3 次重复。"""
     output_root = Path(args.output_root) / "expansion"
     model_path = args.model_path
+    if args.workload_gpu_blocks is None:
+        raise RuntimeError(
+            "上下文扩展对照必须传 --workload-gpu-blocks，保证各模式压力一致"
+        )
 
     modes = ["saver-offload", "lmcache-cpu", "apc", "native"]
     context_lens = [1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384]
@@ -670,7 +740,7 @@ async def run_expansion_sweep(args: argparse.Namespace):
     }, indent=2))
 
 
-async def run_functional_gate(args: argparse.Namespace):
+async def run_functional_gate(args: argparse.Namespace) -> bool:
     """运行功能门禁。"""
     output_root = Path(args.output_root) / "functional_gates"
     model_path = args.model_path
@@ -681,16 +751,18 @@ async def run_functional_gate(args: argparse.Namespace):
         sys.executable, "src/runtime/saver_bench.py",
         "--connector-mode", "saver-offload",
         "--workload", "tier_stress",
-        "--model", MODEL_ID,
+        "--model", args.model,
         "--model-path", model_path,
         "--context-len", str(C_MID),
-        "--max-model-len", str(MAX_MODEL_LEN),
+        "--max-model-len", str(
+            max(args.max_model_len, C_MID + OUT_LONG + args.context_margin)
+        ),
         "--gpu-memory-utilization", str(P_MID),
-        "--output-len", "4",
-        "--lmcache-cpu-gb", str(CPU_GB),
-        "--saver-ssd-gb", str(SSD_GB),
-        "--mlt-mode", MLT_MODE,
-        "--kv-cache-dtype", KV_CACHE_DTYPE,
+        "--output-len", str(OUT_LONG),
+        "--lmcache-cpu-gb", str(args.cpu_gb),
+        "--saver-ssd-gb", str(args.ssd_gb),
+        "--mlt-mode", args.mlt_mode,
+        "--kv-cache-dtype", args.kv_cache_dtype,
         "--require-offload-roundtrip",
         "--port", "18951",
         "--seed", "42",
@@ -705,51 +777,48 @@ async def run_functional_gate(args: argparse.Namespace):
 
     # 检查 result
     result = _parse_single_result(output_root / "01-saver-gate" / "single_result.json")
+    passed = False
     if result:
         gate = result.get("functional_evidence_gate", {})
         print(f"  passed={gate.get('passed')}")
         for k, v in gate.get("predicates", {}).items():
             print(f"  {k}: {v}")
-
-    # 其他模式 smoke
-    for mode in ["native", "apc", "lmcache-cpu"]:
-        print(f"\n=== Smoke: {mode} ===")
-        smoke_cmd = [
-            sys.executable, "src/runtime/saver_bench.py",
-            "--connector-mode", mode,
-            "--workload", "prefix_reuse",
-            "--model", MODEL_ID,
-            "--model-path", model_path,
-            "--context-len", str(C_MID),
-            "--max-model-len", str(MAX_MODEL_LEN),
-            "--gpu-memory-utilization", str(P_MID),
-            "--output-len", str(OUT_SHORT),
-            "--port", str(18952 + hash(mode) % 40),
-            "--seed", "42",
-            "--output-dir", str(output_root / f"02-smoke-{mode}"),
-        ]
-        if mode == "apc":
-            smoke_cmd.append("--enable-prefix-caching")
-        if mode == "lmcache-cpu":
-            smoke_cmd.extend(["--lmcache-cpu-gb", str(CPU_GB)])
-        proc = subprocess.run(smoke_cmd, env=env, capture_output=True, text=True, timeout=600)
-        result = _parse_single_result(output_root / f"02-smoke-{mode}" / "single_result.json")
-        if result:
-            v = result.get("validation", {})
-            print(f"  exact_match={v.get('exact_match')}, "
-                  f"errors={result.get('phase', {}).get('num_errors')}")
+        passed = proc.returncode == 0 and gate.get("passed") is True
+        detected_blocks = result.get("config", {}).get("num_gpu_blocks")
+        if passed and args.workload_gpu_blocks is None and detected_blocks:
+            args.workload_gpu_blocks = int(detected_blocks)
+            print(
+                "  后续矩阵统一 workload_gpu_blocks="
+                f"{args.workload_gpu_blocks}"
+            )
+    return passed
 
 
 def main():
     parser = argparse.ArgumentParser(description="DDL-SAVER 优化前基线实验编排器")
+    parser.add_argument("--model", default=MODEL_ID,
+                        help="逻辑模型 ID，用于模型几何和结果标识")
     parser.add_argument("--model-path", required=True,
-                        help="Qwen3-4B 本地模型路径")
+                        help="实际加载的本地模型路径")
     parser.add_argument("--output-root", required=True,
                         help="工件根目录")
     parser.add_argument("--phase", default="all",
                         choices=["functional_gate", "calibration", "matrix",
                                  "expansion", "all"],
                         help="执行阶段（默认 all）")
+    parser.add_argument("--cpu-gb", type=float, default=CPU_GB)
+    parser.add_argument("--ssd-gb", type=float, default=SSD_GB)
+    parser.add_argument("--mlt-mode", choices=["off", "auto", "on"],
+                        default=MLT_MODE)
+    parser.add_argument("--kv-cache-dtype", default=KV_CACHE_DTYPE)
+    parser.add_argument("--max-model-len", type=int, default=MAX_MODEL_LEN)
+    parser.add_argument("--context-margin", type=int, default=256)
+    parser.add_argument(
+        "--workload-gpu-blocks",
+        type=int,
+        default=None,
+        help="跨 connector 固定的压力 workload GPU block 预算",
+    )
     args = parser.parse_args()
 
     if not Path(args.model_path).exists():
@@ -760,7 +829,8 @@ def main():
 
     async def _run():
         if args.phase in ("functional_gate", "all"):
-            await run_functional_gate(args)
+            if not await run_functional_gate(args):
+                raise RuntimeError("功能门禁失败，停止后续性能、矩阵和扩展测试")
         if args.phase in ("calibration", "all"):
             await run_calibration(args)
         if args.phase in ("matrix", "all"):
