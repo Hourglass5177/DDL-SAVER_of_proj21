@@ -102,10 +102,13 @@ python src/runtime/saver_bench.py --matrix
 # 快速矩阵 (仅out=16)
 python src/runtime/saver_bench.py --matrix --quick
 
-# 决赛综合矩阵和上下文扩展
+# 决赛诊断矩阵（不直接产生正式吞吐增幅）
 python src/runtime/saver_bench.py --final-matrix
-python src/runtime/saver_bench.py --expansion-sweep
 ```
+
+旧`--expansion-sweep`已退役：逐级增大单请求`max_model_len`主要测到vLLM活跃请求
+GPU容量约束，既昂贵，也不代表外部KV工作集扩展。四项比赛核心指标统一由
+`experiments/run_competition_metrics.py`生成。
 
 矩阵运行可在`configs/benchmark.yaml`中配置：
 
@@ -127,16 +130,67 @@ model: Qwen/Qwen3-4B
 | 正确性基线 | 服务稳定启动，所有请求完成且`exact_match=true` |
 | GPU→CPU | GPU接近目标占用，并且SAVER的CPU save/load物理计数均非零 |
 | CPU→SSD | 在显式CPU容量限制下，SSD写入、SSD恢复和最终回填物理计数均非零 |
-| Native边界 | 逐级增加context/并发，记录最后一个成功点与首个启动失败、OOM或正确性失败点 |
+| GPU-only工作集边界 | 固定单请求长度，以APC为基线搜索仍可物理复用的最大唯一prompt工作集 |
 
 参数调整及其理由必须写入该次run artifact。更换GPU、模型、驱动、vLLM版本或并发后重新预检，不能沿用历史KV token数和上下文上限。
 
 跨connector比较必须给各模式传相同的`--workload-gpu-blocks`。该值取同环境、
 同模型、同GPU利用率下SAVER功能门禁记录的`config.num_gpu_blocks`；不能让每个
 connector按各自启动后block数生成不同数量的filler。正式编排器缺少该参数时会
-拒绝运行。context sweep的`max_model_len`必须至少覆盖
-`context_len + output_len + margin`，HTTP 400或启动容量检查失败要按失败类型记录，
-不能当成已测得的context-extension边界。
+拒绝运行。单请求`max_model_len`只保证活跃请求可执行，不再用它计算
+context-extension；HTTP 400或启动容量检查失败必须归为配置/活跃容量错误。
+
+## 四项核心指标
+
+### 指标合同
+
+| 指标 | 正式定义 | 无效条件 |
+|---|---|---|
+| KV缓存命中率 | 物理命中token / 本次测量prompt token；SAVER只取成功CPU→GPU token | TTFT反推、分子大于分母、请求错误、来源不明 |
+| 平均访问延迟 | cold/recovery TTFT与E2E；四级迁移成功batch的mean/p50/p95/p99 | 无样本写0、混入pressure请求、只报策略EWMA |
+| 有效上下文扩展 | 固定单请求长度下最大可物理复用KV工作集token / APC同口径上限 | 单请求OOM sweep、重算冒充命中、未确认边界 |
+| 吞吐率提升 | SLO约束下SAVER最大可持续goodput相对配对基线的增幅 | 单次绝对tok/s、不同trace、错误请求、无物理恢复 |
+
+单配置`throughput_ratio`和`context_extension_factor`正常情况下为`null`。前者只有
+配对基线才能计算；后者只由容量边界编排器写入。SAVER的run-scoped物理事件无法
+可靠归属到某个HTTP请求，因此`cache_hit_rate_warm`为`null`，保留可审计的总体分子、
+分母和source。
+
+当前固定的LMCache版本在worker内部Prometheus registry暴露物理`num_hit_tokens`和
+retrieve latency，但vLLM主`/metrics`不会自动汇聚。runner通过LMCache公开配置启用
+仅监听`127.0.0.1`的内部只读metrics API，单卡优先选择worker registry并取workload
+前后差值，scheduler端口只作fallback，不能把共享registry的两个端口相加；lookup token
+和vLLM APC token分别保留，不能冒充物理retrieve。正式LMCache
+门禁要求physical hit和retrieve count均非零；可用计数器测得的0%与接口不可用N/A
+是两种不同结果。
+
+### 正式编排器
+
+先为四个模式各准备相同workload、context、output、GPU压力和filler预算的clean功能
+结果。SAVER结果还必须通过`functional_evidence_gate`并包含SSD load和CPU→GPU延迟
+样本。随后运行：
+
+```bash
+python experiments/run_competition_metrics.py \
+  --model Qwen/Qwen3-4B \
+  --model-path /actual/model/snapshot \
+  --served-model-name qwen3-4b \
+  --output-root tmp/competition-metrics-$(date +%Y%m%d-%H%M%S) \
+  --gate-result saver-offload=/path/saver/single_result.json \
+  --gate-result lmcache-cpu=/path/lmcache/single_result.json \
+  --gate-result apc=/path/apc/single_result.json \
+  --gate-result native=/path/native/single_result.json \
+  --context-len 2048 --output-len 32 \
+  --ttft-slo-ms 1000 --e2e-slo-ms 5000
+```
+
+吞吐阶段调用当前环境的官方`vllm bench serve`：固定prefix-repetition trace，以
+Poisson到达发送请求，使用显式TTFT/E2E SLO，先指数扩大RPS再二分搜索，最终边界
+重复两次。容量阶段固定单请求长度，对SAVER、LMCache和APC搜索唯一filler数量；探索点只跑一次，最终边界
+重复三次。正式报告在`competition_metrics.json`中同时保存门禁命中率/访问延迟、
+最大可持续RPS及增幅、最大有效工作集token及扩展倍数和所有point工件。
+
+`--diagnostic`只用于调试编排器，会跳过同配置功能结果要求，不能产生正式结论。
 
 冷层容量也必须按当次工作集校准。2026-07-15的Qwen3-4B长输出门禁中，1 GiB SSD
 在约1.14 GB写入后淘汰目标并使恢复门禁失败，2 GiB在相同参数下完成三级恢复；这
@@ -192,4 +246,4 @@ python experiments/run_persistence_gate.py \
 - SSD文件和索引支持进程重启重建；clean原生三运行门禁已验证跨服务真实模型复用与定点corruption。提交`60426bc`又验证了ENOSPC、publish后index前错误和load commit前取消的单次故障语义。模型权重变更隔离、真实进程crash/short-write/queue saturation及原生NVMe长压仍待验证。
 - **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。
 - **结果口径**：最终性能和上下文扩展数据必须有当前commit、环境、命令和原始输出目录。APC-first历史矩阵不能单独证明SAVER外部回填；当前风险和验证顺序见`docs/analysis/finals-readiness.md`。
-- **指标口径**：cache hit只取API/connector的物理token计数；没有物理计数时报0或N/A，不再用TTFT反推。单配置`context_extension_factor`为N/A，只由成功+exact-match门禁的expansion sweep计算SAVER/native最大上下文比。WSL无法提供NVIDIA按进程显存时明确标为unavailable，不把0MB解释为真实峰值。
+- **指标口径**：cache hit只取API/connector的物理token计数；没有物理计数时填N/A，不再用TTFT反推。单配置`context_extension_factor`为N/A；正式倍数只由固定单请求长度、物理复用门禁通过的工作集边界搜索计算，并以APC为GPU-only基线。该值不表示活跃请求`max_model_len`被扩展。WSL无法提供NVIDIA按进程显存时明确标为unavailable，不把0MB解释为真实峰值。

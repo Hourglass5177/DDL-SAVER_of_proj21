@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+from statistics import mean
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     }
     completed_block_counts: dict[str, int] = {}
     completed_byte_counts: dict[str, int] = {}
+    latency_samples_us: dict[str, list[float]] = {}
     failures: dict[str, int] = {}
     processes: set[tuple[str, int]] = set()
     mlt_requested = ""
@@ -127,6 +129,14 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 )
                 or 0
             )
+            latency_s = event.get("latency_s")
+            if event.get("success") is True and latency_s is not None:
+                try:
+                    latency_us = float(latency_s) * 1_000_000.0
+                except (TypeError, ValueError):
+                    latency_us = -1.0
+                if latency_us >= 0:
+                    latency_samples_us.setdefault(name, []).append(latency_us)
             if event.get("success") is False:
                 failures[name] = failures.get(name, 0) + 1
             elif event.get("success") is True:
@@ -200,6 +210,45 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 if timestamp >= policy_feature_timestamp:
                     policy_feature_timestamp = timestamp
                     policy_feature_summary = dict(event.get("features", {}) or {})
+    def latency_distribution(values: list[float]) -> dict[str, float | int | None]:
+        if not values:
+            return {
+                "count": 0,
+                "mean": None,
+                "p50": None,
+                "p95": None,
+                "p99": None,
+                "max": None,
+            }
+        ordered = sorted(values)
+
+        def percentile(q: float) -> float:
+            if len(ordered) == 1:
+                return ordered[0]
+            position = (len(ordered) - 1) * q
+            lower = int(position)
+            upper = min(lower + 1, len(ordered) - 1)
+            fraction = position - lower
+            return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
+
+        return {
+            "count": len(ordered),
+            "mean": mean(ordered),
+            "p50": percentile(0.50),
+            "p95": percentile(0.95),
+            "p99": percentile(0.99),
+            "max": ordered[-1],
+        }
+
+    tier_latency_us = {
+        event: latency_distribution(latency_samples_us.get(event, []))
+        for event in (
+            "gpu_to_cpu_complete",
+            "ssd_store_complete",
+            "ssd_load_complete",
+            "cpu_to_gpu_complete",
+        )
+    }
     return {
         "metrics_schema_version": 2,
         "metrics_run_id": expected_run_id,
@@ -218,6 +267,8 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "mlt_fallback_reasons": fallback_reasons,
         "transfer_engine_blocks": transfer_engine_blocks,
         "transfer_engine_batches": transfer_engine_batches,
+        "tier_latency_us": tier_latency_us,
+        "load_avg_latency_us": tier_latency_us["cpu_to_gpu_complete"]["mean"],
         "save_count": success_block_counts.get("gpu_to_cpu_complete", 0),
         "save_bytes": byte_counts.get("gpu_to_cpu_complete", 0),
         "save_errors": failures.get("gpu_to_cpu_complete", 0),

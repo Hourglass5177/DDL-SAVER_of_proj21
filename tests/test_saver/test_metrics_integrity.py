@@ -1,8 +1,17 @@
 import json
 import os
 
+import pytest
+
 from src.integration.vllm.metrics import SAVERMetricsCollector
-from src.runtime.saver_bench import _collect_saver_internals, _collect_system_metrics
+from src.runtime.saver_bench import (
+    _combine_lmcache_snapshots,
+    _collect_saver_internals,
+    _collect_system_metrics,
+    _delta_lmcache_metrics,
+    _merge_all_metrics,
+    _parse_lmcache_prometheus,
+)
 from src.saver.telemetry.metrics_collector import SAVERMetrics
 
 
@@ -47,8 +56,13 @@ def test_benchmark_reader_does_not_fallback_to_wrong_run(tmp_path, monkeypatch):
 
 def test_latency_difference_is_not_reported_as_physical_cache_hit(tmp_path):
     collector = SAVERMetricsCollector(tmp_path, max_gpu_tokens=100)
-    collector.record_request("cold", 100, 10, 0, 1.0, 1.2, is_warm=False)
-    collector.record_request("warm", 100, 10, 0, 0.1, 0.2, is_warm=True)
+    collector.record_request(
+        "cold", 100, 10, 0, 1.0, 1.2, is_warm=False, metric_role="cold"
+    )
+    collector.record_request(
+        "warm", 100, 10, 0, 0.1, 0.2,
+        is_warm=True, metric_role="recovery",
+    )
 
     report = collector.compute()
 
@@ -56,6 +70,145 @@ def test_latency_difference_is_not_reported_as_physical_cache_hit(tmp_path):
     assert report.cache_hit_rate_warm == 0
     assert report.cache_hit_metric_source == "api_cached_tokens"
     assert report.context_extension_factor is None
+
+
+def test_missing_latency_and_cache_denominator_are_null_not_zero(tmp_path):
+    report = SAVERMetricsCollector(tmp_path).compute()
+
+    assert report.cache_hit_rate is None
+    assert report.cache_hit_valid is False
+    assert report.avg_ttft_cold_ms is None
+    assert report.avg_ttft_warm_ms is None
+    assert report.avg_ttft_ratio is None
+
+
+def test_throughput_window_counts_reference_but_latency_roles_stay_separate(tmp_path):
+    collector = SAVERMetricsCollector(tmp_path)
+    collector.record_request(
+        "cold", 100, 10, 0, 0.10, 0.20, phase="warmup", metric_role="cold"
+    )
+    collector.record_request(
+        "ref", 100, 10, 100, 0.01, 0.02,
+        phase="reference", metric_role="gpu_reference",
+    )
+    collector.record_request(
+        "recovery", 100, 10, 0, 0.03, 0.04, is_warm=True,
+        phase="recovery", metric_role="recovery",
+    )
+    collector._start_ns = 1_000_000_000
+    collector._stop_ns = 2_000_000_000
+
+    report = collector.compute()
+
+    assert report.total_prompt_tokens == 300
+    assert report.total_completion_tokens == 30
+    assert report.throughput_tok_s == 330.0
+    assert report.output_throughput_tok_s == 30.0
+    assert report.request_throughput_rps == 3.0
+    assert report.throughput_ratio is None
+    assert report.avg_ttft_cold_ms == 100.0
+    assert report.avg_ttft_warm_ms == 30.0
+    assert report.latency_by_phase["reference"]["metric_role"] == "gpu_reference"
+
+
+def test_external_hit_rate_rejects_bad_denominator_and_warm_attribution(tmp_path):
+    collector = SAVERMetricsCollector(tmp_path)
+    collector.record_request(
+        "recovery", 16, 1, 0, 0.01, 0.02,
+        is_warm=True, phase="recovery", metric_role="recovery",
+    )
+    report = collector.compute()
+    saver = {
+        "metrics_schema_version": 2,
+        "external_hit_tokens": 32,
+        "tier_latency_us": {"cpu_to_gpu_complete": {"mean": 100.0}},
+    }
+
+    merged = _merge_all_metrics(
+        report, {}, {}, saver, {}, 0.0, num_success=1, num_errors=0
+    )
+
+    assert merged.cache_hit_metric_source == "saver_external_hit_tokens"
+    assert merged.cache_hit_tokens == 32
+    assert merged.cache_eligible_tokens == 16
+    assert merged.cache_hit_rate is None
+    assert merged.cache_hit_rate_warm is None
+    assert merged.cache_hit_valid is False
+    assert "exceeds" in merged.cache_hit_invalid_reason
+    assert merged.saver_tier_latency_us == saver["tier_latency_us"]
+
+
+def test_lmcache_hit_rate_is_unavailable_without_physical_counter(tmp_path):
+    collector = SAVERMetricsCollector(tmp_path)
+    collector.record_request(
+        "recovery", 64, 1, 0, 0.01, 0.02,
+        is_warm=True, phase="recovery", metric_role="recovery",
+    )
+
+    merged = _merge_all_metrics(
+        collector.compute(), {}, {}, {}, {}, 0.0,
+        num_success=1, num_errors=0, connector_mode="lmcache-cpu",
+    )
+
+    assert merged.cache_hit_rate is None
+    assert merged.cache_hit_rate_warm is None
+    assert merged.cache_hit_valid is False
+    assert merged.cache_hit_metric_source == (
+        "unavailable_lmcache_physical_token_counter"
+    )
+
+
+def test_lmcache_prometheus_delta_provides_physical_hit_rate(tmp_path):
+    before = _parse_lmcache_prometheus(
+        """
+# TYPE lmcache:num_hit_tokens counter
+lmcache:num_hit_tokens_total{worker=\"0\"} 64
+lmcache:num_requested_tokens_total{worker=\"0\"} 128
+lmcache:time_to_retrieve_count{worker=\"0\"} 2
+lmcache:time_to_retrieve_sum{worker=\"0\"} 0.02
+"""
+    )
+    after = _parse_lmcache_prometheus(
+        """
+# TYPE lmcache:num_hit_tokens counter
+lmcache:num_hit_tokens_total{worker=\"0\"} 160
+lmcache:num_requested_tokens_total{worker=\"0\"} 256
+lmcache:time_to_retrieve_count{worker=\"0\"} 5
+lmcache:time_to_retrieve_sum{worker=\"0\"} 0.05
+"""
+    )
+    delta = _delta_lmcache_metrics(before, after)
+    assert delta["available"] is True
+    assert delta["hit_tokens"] == 96
+    assert delta["requested_tokens"] == 128
+    assert delta["retrieve_count"] == 3
+    assert delta["retrieve_mean_latency_us"] == pytest.approx(10_000)
+
+    collector = SAVERMetricsCollector(tmp_path)
+    collector.record_request(
+        "recovery", 192, 1, 0, 0.01, 0.02,
+        is_warm=True, metric_role="recovery",
+    )
+    merged = _merge_all_metrics(
+        collector.compute(), {}, {}, {}, {}, 0.0,
+        num_success=1, num_errors=0, connector_mode="lmcache-cpu",
+        lmcache_int=delta,
+    )
+    assert merged.cache_hit_metric_source == "lmcache_physical_retrieved_tokens"
+    assert merged.cache_hit_tokens == 96
+    assert merged.cache_hit_rate == 0.5
+    assert merged.cache_hit_valid is True
+
+
+def test_lmcache_shared_registry_ports_are_not_double_counted():
+    scheduler = {"available": True, "port": 19910, "hit_tokens": 64.0}
+    worker = {"available": True, "port": 19911, "hit_tokens": 64.0}
+
+    combined = _combine_lmcache_snapshots([scheduler, worker], [])
+
+    assert combined["selected_port"] == 19911
+    assert combined["other_available_ports"] == [19910]
+    assert combined["hit_tokens"] == 64.0
 
 
 def test_system_metrics_cover_current_process_tree():

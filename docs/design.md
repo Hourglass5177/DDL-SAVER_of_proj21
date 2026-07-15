@@ -75,6 +75,15 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 - `external_hit_tokens`：CPU到GPU handler成功完成的物理token数；失败job不计入。
 - `demote_count`/`promote_count`：SSD job实际完成并物理发布/恢复的逻辑block数，不是尝试数或job数；部分失败只计已完成block和bytes，同时保留failure code与failed key。
 - vLLM APC `cached_tokens`与SAVER外部token严格分开。
+- 请求样本显式标记`cold`、`gpu_reference`、`pressure`和`recovery`；reference请求计入
+  workload吞吐，但不混入cold/recovery平均延迟。吞吐窗口只覆盖实际请求和规定的
+  arrival delay，不包含启动、环境采集或报告写入。
+- GPU→CPU、CPU→SSD、SSD→CPU和CPU→GPU成功任务分别记录batch latency，聚合
+  count/mean/p50/p95/p99/max。没有样本保持`null`，策略侧`load_cost_us` EWMA不能
+  替代比赛访问延迟。
+- 单run只发布绝对request/output/total-token throughput。正式增幅由外部编排器在
+  固定trace和SLO下配对计算；有效上下文扩展以固定请求长度的物理可复用工作集为
+  对象，以GPU-only APC为基线，不使用单请求OOM边界。
 
 ## 已验证与未验证
 

@@ -266,7 +266,25 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
 4. **分层报告**：按context长度分层展示，不能只看总体geomean
 5. **全部维度**：每次测试报告全部5个比赛维度
 6. **公平对比**：SAVER和LMCache在相同GPU/CPU预算下对比
-7. **物理证据**：cache hit只使用API或connector的物理token计数；TTFT差异不得反推命中率。completion token优先使用API usage。单配置上下文扩展填N/A，只由成功且exact-match的expansion sweep计算。GPU/CPU/SSD采样必须携带source和run ID，采样不可用时填N/A而不是解释0值。
+7. **物理证据**：cache hit只使用API或connector的物理token计数；TTFT差异不得反推命中率。completion token优先使用API usage。单配置上下文扩展填N/A，只由固定请求长度、物理复用成功的工作集边界搜索计算。GPU/CPU/SSD采样必须携带source和run ID，采样不可用时填N/A而不是解释0值。
+
+### 5.4 四项比赛核心指标
+
+正式入口为`experiments/run_competition_metrics.py`，不要再运行旧
+`saver_bench.py --expansion-sweep`。
+
+1. 四模式先用同一workload、context、output、GPU压力和filler预算生成clean
+   `single_result.json`；SAVER必须通过完整物理三级门禁。
+2. KV命中率读取明确source的物理token分子和prompt-token分母。SAVER的run级事件
+   不强行归属到单个warm请求，因此warm-only字段可以为N/A。
+3. 平均访问延迟同时检查cold/recovery TTFT/E2E和四段tier latency分布；count=0时
+   mean/p50/p95/p99必须为N/A。
+4. 吞吐使用`vllm bench serve`的prefix-repetition固定trace、Poisson到达和显式
+   TTFT/E2E SLO。指数扩大RPS建立成功/失败区间，再二分定位最大可持续goodput；
+   最终边界重复确认。单run的`throughput_ratio=N/A`是正确行为。
+5. 有效上下文固定单请求长度，按唯一filler数量搜索仍可物理复用的最大KV工作集；
+   以APC GPU-only工作集为1.0x。探索点单次，边界三次，不逐级拉长单请求直到OOM。
+6. 正式编排器要求已有门禁且校验配置签名；`--diagnostic`结果不可进比赛图表。
 
 ### 5.2 Workload设计原则
 

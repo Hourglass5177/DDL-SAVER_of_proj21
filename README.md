@@ -37,7 +37,7 @@ DDL-SAVER围绕这个要求实现了四个核心能力：
 
 赛题明确给出五个评价维度：性能提升、系统开销、通用性、创新性和工程质量。我们据此将系统目标拆成以下可验证问题：
 
-- 性能提升：在相同GPU和CPU预算下，比较SAVER、LMCache-cpu和nativevLLM的冷TTFT、温TTFT、吞吐和正确性。时间原因，最终报告不再把vLLMAPC作为正式对比基线。
+- 性能提升：在相同GPU和CPU预算下，比较SAVER、LMCache-cpu、vLLM APC和native vLLM。APC是有效上下文工作集的GPU-only基线，native是无复用吞吐基线。
 - 系统开销：记录CPU内存池、SSD迁移、GPU显存压力、迁移延迟和服务启动成本。
 - 通用性：覆盖不同上下文长度、GPU利用率、输出长度、workload类型和压缩预设。
 - 创新性：验证Ghost命中、FTRL更新、准入拒绝、分级保护和对抗workload中的策略行为。
@@ -186,6 +186,9 @@ python src/runtime/saver_bench.py --matrix --quick
 
 # 最终矩阵
 python src/runtime/saver_bench.py --final-matrix
+
+# 四项比赛核心指标：物理命中、访问延迟、有效工作集扩展、SLO约束goodput增幅
+python experiments/run_competition_metrics.py --help
 ```
 
 上述 smoke 只检查启动和输出正确性。主 `saver-offload` 的真实三级恢复必须使用能触发驱逐的 workload，并添加 `--require-offload-roundtrip`；MLT 双向恢复使用 `--require-mlt-roundtrip`。`SAVER_LOAD_VERIFY=1` 本身不会强制主路径恢复。
@@ -194,7 +197,10 @@ python src/runtime/saver_bench.py --final-matrix
 
 历史测试数据来自一次AutoDL原生Ubuntu运行，实际硬件只能以对应原始工件中的环境记录为准，不作为后续实例的固定配置。该轮模型为Qwen/Qwen3-4B，软件栈为vLLM0.23.0和LMCache0.4.7；主矩阵采用`multi_round`workload、`gpu_memory_utilization=0.40`、`output_len=16`，覆盖1024到10240tokens上下文长度，比较`DDL-SAVER`、`LMCache-cpu`和`nativevLLM`三种模式。原始数据和分析结果保存在`experiments/final_result/`，核心汇总来自`experiments/final_result/final_report.json`和`experiments/final_result/final_analysis.json`。
 
-历史矩阵在全部完成配置中保持`exact_match=true`，记录到SAVER相对LMCache-cpu的冷TTFT平均降低14.6%、吞吐平均提升7.2%，以及经同长度冷热TTFT推算的98%/99% estimated reuse。后者不是物理回填计数，也不再作为正式 cache hit rate。
+历史矩阵曾记录SAVER相对LMCache-cpu的冷TTFT和吞吐差异，以及经冷热TTFT推算的
+estimated reuse。**2026-07-15审计已撤销这组性能、命中率和上下文结论**：不同模式
+实际执行了不同数量的请求，命中率不是物理计数，旧扩展扫描又受错误`max_model_len`
+限制。下表和图片只保留为历史问题记录，禁止进入决赛图表或结论。
 
 **证据边界（2026-07-13）**：`final_analysis.json`中该轮SAVER的`save_count`、`load_count`和`promote_count`均为0，原因是APC-first调度未触发SAVER外部load路径。因此历史性能数据只能表述为该端到端配置下的观测值，不能单独证明CPU/SSD回填、MLT H2D或SSD提升收益。当前 WSL 已验证 CPU 外部回填和同步 CPU→SSD→CPU→GPU 闭环，但正式引用性能、SSD、MLT 或扩展指标前仍必须在原生 Linux 对最终提交重跑功能门禁和正常矩阵。
 
@@ -234,9 +240,10 @@ python src/runtime/saver_bench.py --final-matrix
 
 压缩开销极小（冷TTFT ±4ms，吞吐变化 <2%），在几乎不损失性能的前提下实现2-4×存储压缩。
 
-分上下文看，SAVER相对LMCache的冷TTFT优势随上下文增长更明显：1024tokens时节省约10ms，10240tokens时节省约110ms。吞吐优势在全部上下文长度上均为正，范围为4.2%到9.4%。nativevLLM没有外部KV管理和CPU offload控制面，在短路径上是性能上界，但无法体现三级存储管理能力。LMCache-cpu作为外部KV offload系统的直接对照基线。
-
-上下文扩展相关参数指标还有待后续改良测试管线后重新测量。本轮矩阵中三种模式都在10240tokens完成，在12288tokens同时OOM，直接扩展倍数为1.0。原因不是SAVER不能保存KV，而是vLLM在当前配置下仍按`max_model_len`预留GPU block，外部KV不能绕过这部分调度侧预留。间接能力体现在同等上下文压力下SAVER的吞吐容量更高：在最大完成上下文10240tokens处，SAVER比LMCache-cpu多处理约9.4%tokens/s。
+当前正式方法不再逐级拉长单请求直到OOM。吞吐采用固定trace、Poisson到达和显式
+TTFT/E2E SLO，搜索最大可持续goodput；有效上下文采用固定单请求长度，搜索仍能
+物理复用的最大KV工作集token，并以APC GPU-only容量为基线。实现和完整口径见
+`docs/reproduction.md`，新原生Linux数值尚待当前提交在云端运行后填写。
 
 ## 7.遇到的主要问题和解决方法
 
@@ -391,6 +398,9 @@ SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
 nvidia-smi
 export HF_ENDPOINT=https://hf-mirror.com
 python src/runtime/saver_bench.py --smoke --connector-mode saver-offload
+
+# 四项指标正式编排器需要四模式同配置功能结果，完整参数见docs/reproduction.md
+python experiments/run_competition_metrics.py --help
 ```
 
 模型选择：

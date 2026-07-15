@@ -692,6 +692,7 @@ def _build_server_cmd(
     elif connector_mode == "lmcache-cpu":
         # Enable prefix caching for cached_tokens tracking in API responses
         cmd.extend(["--enable-prefix-caching"])
+        lmcache_metrics_port = port + 1000
         kv_config = {
             "kv_connector": "LMCacheConnectorV1Dynamic",
             "kv_connector_module_path": "lmcache.integration.vllm.lmcache_connector_v1",
@@ -701,6 +702,9 @@ def _build_server_cmd(
                 "lmcache.max_local_cpu_size": lmcache_cpu_gb,
                 "lmcache.save_decode_cache": True,
                 "lmcache.chunk_size": 64,
+                "lmcache.internal_api_server_enabled": True,
+                "lmcache.internal_api_server_host": "127.0.0.1",
+                "lmcache.internal_api_server_port_start": lmcache_metrics_port,
             },
         }
     elif connector_mode == "apc":
@@ -1226,6 +1230,117 @@ def _collect_payload_metrics() -> dict:
     }
 
 
+def _parse_lmcache_prometheus(text: str) -> dict[str, Any]:
+    """Extract physical LMCache counters and latency sums from /metrics."""
+    try:
+        from prometheus_client.parser import text_string_to_metric_families
+    except ImportError:
+        return {"available": False, "reason": "prometheus_client parser unavailable"}
+
+    wanted = {
+        "lmcache_num_requested_tokens_total": "requested_tokens",
+        "lmcache_num_hit_tokens_total": "hit_tokens",
+        "lmcache_num_vllm_hit_tokens_total": "vllm_hit_tokens",
+        "lmcache_num_prompt_tokens_total": "prompt_tokens",
+        "lmcache_time_to_retrieve_count": "retrieve_count",
+        "lmcache_time_to_retrieve_sum": "retrieve_time_s",
+        "lmcache_retrieve_to_gpu_time_count": "retrieve_to_gpu_count",
+        "lmcache_retrieve_to_gpu_time_sum": "retrieve_to_gpu_time_s",
+    }
+    values = {field: 0.0 for field in wanted.values()}
+    found: set[str] = set()
+    try:
+        for family in text_string_to_metric_families(text):
+            for sample in family.samples:
+                normalized = sample.name.replace(":", "_")
+                field = wanted.get(normalized)
+                if field is not None:
+                    values[field] += float(sample.value)
+                    found.add(field)
+    except (TypeError, ValueError) as exc:
+        return {"available": False, "reason": f"invalid prometheus payload: {exc}"}
+
+    if "hit_tokens" not in found:
+        return {"available": False, "reason": "LMCache physical hit counter not exposed"}
+    return {"available": True, "source": "lmcache_prometheus", **values}
+
+
+def _delta_lmcache_metrics(before: dict, after: dict) -> dict[str, Any]:
+    if not after.get("available"):
+        return dict(after)
+    fields = (
+        "requested_tokens",
+        "hit_tokens",
+        "vllm_hit_tokens",
+        "prompt_tokens",
+        "retrieve_count",
+        "retrieve_time_s",
+        "retrieve_to_gpu_count",
+        "retrieve_to_gpu_time_s",
+    )
+    result: dict[str, Any] = {
+        "available": True,
+        "source": "lmcache_prometheus_delta",
+        "selected_port": after.get("selected_port"),
+        "other_available_ports": after.get("other_available_ports", []),
+        "partial_failures": after.get("partial_failures", []),
+    }
+    for field in fields:
+        result[field] = max(
+            0.0,
+            float(after.get(field, 0.0)) - float(before.get(field, 0.0)),
+        )
+    for prefix in ("retrieve", "retrieve_to_gpu"):
+        count = result[f"{prefix}_count"]
+        total_s = result[f"{prefix}_time_s"]
+        result[f"{prefix}_mean_latency_us"] = (
+            total_s * 1_000_000.0 / count if count > 0 else None
+        )
+    return result
+
+
+def _combine_lmcache_snapshots(
+    snapshots: list[dict[str, Any]], failures: list[str]
+) -> dict[str, Any]:
+    """Select one registry snapshot; scheduler/worker may share a process."""
+    if not snapshots:
+        return {"available": False, "reason": "; ".join(failures)}
+    selected = max(snapshots, key=lambda snapshot: int(snapshot["port"]))
+    combined: dict[str, Any] = {
+        **selected,
+        "source": "lmcache_worker_internal_api_prometheus",
+        "selected_port": selected["port"],
+        "other_available_ports": [
+            snapshot["port"] for snapshot in snapshots if snapshot is not selected
+        ],
+        "partial_failures": failures,
+    }
+    combined.pop("port", None)
+    return combined
+
+
+async def _scrape_lmcache_metrics(
+    session: aiohttp.ClientSession, port_start: int
+) -> dict[str, Any]:
+    snapshots: list[dict[str, Any]] = []
+    failures: list[str] = []
+    for port in (port_start, port_start + 1):
+        try:
+            async with session.get(f"http://127.0.0.1:{port}/metrics") as response:
+                if response.status != 200:
+                    failures.append(f"port {port}: HTTP {response.status}")
+                    continue
+                snapshot = _parse_lmcache_prometheus(await response.text())
+                if snapshot.get("available"):
+                    snapshot["port"] = port
+                    snapshots.append(snapshot)
+                else:
+                    failures.append(f"port {port}: {snapshot.get('reason', 'unavailable')}")
+        except Exception as exc:
+            failures.append(f"port {port}: {type(exc).__name__}: {exc}")
+    return _combine_lmcache_snapshots(snapshots, failures)
+
+
 def _merge_all_metrics(
     report,
     pre_sys: dict,
@@ -1235,6 +1350,8 @@ def _merge_all_metrics(
     server_startup_s: float,
     num_success: int,
     num_errors: int,
+    connector_mode: str = "",
+    lmcache_int: dict | None = None,
 ) -> dict:
     """Merge competition metrics, system overhead, and SAVER internals."""
     report.cpu_rss_idle_mb = pre_sys.get("cpu_rss_mb", 0)
@@ -1257,23 +1374,78 @@ def _merge_all_metrics(
     report.saver_promote_count = saver_int.get("promote_count", 0)
     report.saver_admission_accepts = saver_int.get("admission_accepts", 0)
     report.saver_admission_rejects = saver_int.get("admission_rejects", 0)
-    report.saver_load_avg_latency_us = saver_int.get("load_avg_latency_us", 0)
+    report.saver_load_avg_latency_us = saver_int.get("load_avg_latency_us")
     report.saver_external_hit_tokens = saver_int.get("external_hit_tokens", 0)
     report.ssd_read_bytes = saver_int.get("promote_bytes", 0)
     report.ssd_write_bytes = saver_int.get("demote_bytes", 0)
 
-    # External (CPU/SSD) cache hit tokens — SAVER's own metric that doesn't
+    # External (CPU/SSD) cache hit tokens — SAVER's own physical metric that
     # depend on vLLM's cached_tokens API field (which only tracks APC-internal
     # GPU hits).  When SAVER loads KV blocks from CPU/SSD back into GPU, it
     # records the number of tokens served.  This directly measures the value
     # of the three-tier storage system.
     ext_hit = saver_int.get("external_hit_tokens", 0)
-    if ext_hit > 0:
+    if saver_int.get("metrics_schema_version") == 2:
         report.cache_hit_metric_source = "saver_external_hit_tokens"
-        report.cache_hit_rate = min(1.0, ext_hit / max(1, report.total_prompt_tokens))
-        report.cache_hit_rate_warm = min(
-            1.0, ext_hit / max(1, report.total_warm_prompt_tokens)
+        report.cache_hit_tokens = int(ext_hit)
+        report.external_cache_hit_tokens = int(ext_hit)
+        report.cache_eligible_tokens = int(report.total_prompt_tokens)
+        if ext_hit > report.total_prompt_tokens:
+            report.cache_hit_rate = None
+            report.external_cache_hit_rate = None
+            report.cache_hit_valid = False
+            report.cache_hit_invalid_reason = (
+                "external_hit_tokens exceeds measured prompt-token denominator"
+            )
+        else:
+            report.cache_hit_rate = ext_hit / max(1, report.total_prompt_tokens)
+            report.external_cache_hit_rate = report.cache_hit_rate
+        # CPU->GPU completion events are currently run-scoped, not attributed
+        # to one HTTP request. Do not fabricate a warm-only denominator.
+        report.cache_hit_rate_warm = None
+    if num_errors > 0:
+        report.cache_hit_valid = False
+        report.cache_hit_invalid_reason = (
+            report.cache_hit_invalid_reason or "request errors present"
         )
+
+    if connector_mode == "lmcache-cpu":
+        lmcache_int = lmcache_int or {}
+        report.cache_hit_rate_warm = None
+        if lmcache_int.get("available"):
+            lmcache_hits = int(lmcache_int.get("hit_tokens", 0) or 0)
+            report.cache_hit_metric_source = "lmcache_physical_retrieved_tokens"
+            report.cache_hit_tokens = lmcache_hits
+            report.external_cache_hit_tokens = lmcache_hits
+            report.cache_eligible_tokens = int(report.total_prompt_tokens)
+            report.cache_hit_valid = (
+                num_errors == 0 and 0 <= lmcache_hits <= report.total_prompt_tokens
+            )
+            report.cache_hit_invalid_reason = ""
+            if lmcache_hits > report.total_prompt_tokens:
+                report.cache_hit_invalid_reason = (
+                    "LMCache hit tokens exceeds measured prompt-token denominator"
+                )
+            elif num_errors > 0:
+                report.cache_hit_invalid_reason = "request errors present"
+            report.cache_hit_rate = (
+                lmcache_hits / report.total_prompt_tokens
+                if report.cache_hit_valid and report.total_prompt_tokens > 0
+                else None
+            )
+            report.external_cache_hit_rate = report.cache_hit_rate
+        else:
+            report.cache_hit_rate = None
+            report.cache_hit_metric_source = (
+                "unavailable_lmcache_physical_token_counter"
+            )
+            report.cache_hit_tokens = 0
+            report.cache_hit_valid = False
+            report.cache_hit_invalid_reason = lmcache_int.get(
+                "reason", "LMCache physical token counter unavailable"
+            )
+
+    report.saver_tier_latency_us = saver_int.get("tier_latency_us", {})
 
     report.pt_files_added = payload.get("pt_files", 0) - pre_payload_files
     report.payload_mb_added = payload.get("payload_mb", 0) - pre_payload_mb
@@ -1358,16 +1530,23 @@ async def _run_workload_phases(
             if r.get("success"):
                 is_warm = (phase.validate_output)
                 actual_cached = r.get("cached_tokens", 0)
-                if phase.name != "reference":
-                    metrics.record_request(
-                        rid=rid,
-                        prompt_tokens=r["prompt_tokens"],
-                        completion_tokens=r["output_tokens"],
-                        cached_tokens=actual_cached,
-                        ttft_s=r["ttft_s"],
-                        e2el_s=r["e2el_s"],
-                        is_warm=is_warm,
-                    )
+                metric_role = (
+                    "recovery" if phase.validate_output
+                    else "gpu_reference" if phase.name == "reference"
+                    else "cold" if phase_idx == 0
+                    else "pressure"
+                )
+                metrics.record_request(
+                    rid=rid,
+                    prompt_tokens=r["prompt_tokens"],
+                    completion_tokens=r["output_tokens"],
+                    cached_tokens=actual_cached,
+                    ttft_s=r["ttft_s"],
+                    e2el_s=r["e2el_s"],
+                    is_warm=is_warm,
+                    phase=phase.name,
+                    metric_role=metric_role,
+                )
                 if (phase_idx == 0 and not phase.validate_output) or "warmup" in phase.name:
                     cold_warmup_output = r["output_text"]
                     if not reference_output:
@@ -1390,6 +1569,8 @@ async def _run_workload_phases(
                 metrics.record_request(
                     rid=rid, prompt_tokens=0, completion_tokens=0,
                     cached_tokens=0, ttft_s=0, e2el_s=0, is_warm=False,
+                    phase=phase.name,
+                    metric_role=("cold" if phase_idx == 0 else "pressure"),
                 )
 
             r["rid"] = rid
@@ -1498,11 +1679,19 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
 
     else:  # prefix_reuse (default)
         from src.integration.vllm.saver_workload import build_prefix_reuse_workload
-        fillers = 2 if getattr(args, "smoke", False) else _fillers_for_config(
-            args.gpu_memory_utilization, args.context_len, args.model, yaml_mp,
-            model_path=model_path,
-            gpu_blocks=getattr(args, "_num_gpu_blocks", None),
+        explicit_fillers = getattr(args, "capacity_fillers", None)
+        fillers = (
+            int(explicit_fillers)
+            if explicit_fillers is not None
+            else 2 if getattr(args, "smoke", False)
+            else _fillers_for_config(
+                args.gpu_memory_utilization, args.context_len, args.model, yaml_mp,
+                model_path=model_path,
+                gpu_blocks=getattr(args, "_num_gpu_blocks", None),
+            )
         )
+        if fillers < 0:
+            raise ValueError("capacity_fillers must be non-negative")
         workload = build_prefix_reuse_workload(
             filler_tokens=args.context_len,
             num_fillers=fillers,
@@ -1533,13 +1722,25 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     t_start = time.perf_counter()
 
     timeout = aiohttp.ClientTimeout(total=600, connect=10, sock_read=300)
+    lmcache_before: dict[str, Any] = {}
+    lmcache_after: dict[str, Any] = {}
     try:
         async with aiohttp.ClientSession(timeout=timeout) as session:
+            if args.connector_mode == "lmcache-cpu":
+                lmcache_before = await _scrape_lmcache_metrics(
+                    session, args.port + 1000
+                )
+            metrics.start_measurement()
             phase_result = await _run_workload_phases(
                 session, f"http://127.0.0.1:{args.port}",
                 workload, served_model, args.output_len, metrics,
             )
+            if args.connector_mode == "lmcache-cpu":
+                lmcache_after = await _scrape_lmcache_metrics(
+                    session, args.port + 1000
+                )
     finally:
+        metrics.stop_measurement()
         post_sys = system_sampler.stop()
 
     # Post-benchmark metrics — all 5 competition dimensions
@@ -1548,6 +1749,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         getattr(args, "_metrics_path", ""),
         getattr(args, "_metrics_run_id", ""),
     )
+    lmcache_int = _delta_lmcache_metrics(lmcache_before, lmcache_after)
     elapsed = time.perf_counter() - t_start
 
     report = metrics.compute()
@@ -1556,6 +1758,8 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         server_startup_s=getattr(args, '_server_startup_s', 0),
         num_success=phase_result.get("num_success", 0),
         num_errors=phase_result.get("num_errors", 0),
+        connector_mode=args.connector_mode,
+        lmcache_int=lmcache_int,
     )
     metrics.write_report(report)
     metrics.write_samples()
@@ -1587,6 +1791,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "connector_mode": args.connector_mode,
             "workload": wl_type,
             "num_fillers": _total_fillers,
+            "capacity_fillers": getattr(args, "capacity_fillers", None),
             "num_gpu_blocks": getattr(args, "_discovered_num_gpu_blocks", None),
             "workload_gpu_blocks": getattr(args, "_num_gpu_blocks", None),
         },
@@ -1596,14 +1801,26 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "cache_hit_rate": report.cache_hit_rate,
             "cache_hit_rate_warm": report.cache_hit_rate_warm,
             "cache_hit_metric_source": report.cache_hit_metric_source,
+            "cache_hit_tokens": report.cache_hit_tokens,
+            "cache_eligible_tokens": report.cache_eligible_tokens,
+            "cache_hit_valid": report.cache_hit_valid,
+            "cache_hit_invalid_reason": report.cache_hit_invalid_reason,
+            "api_cache_hit_tokens": report.api_cache_hit_tokens,
+            "api_cache_hit_rate": report.api_cache_hit_rate,
+            "external_cache_hit_tokens": report.external_cache_hit_tokens,
+            "external_cache_hit_rate": report.external_cache_hit_rate,
             "avg_ttft_cold_ms": report.avg_ttft_cold_ms,
             "avg_ttft_warm_ms": report.avg_ttft_warm_ms,
             "ttft_ratio": report.avg_ttft_ratio,
             "avg_e2e_cold_ms": report.avg_e2e_cold_ms,
             "avg_e2e_warm_ms": report.avg_e2e_warm_ms,
+            "latency_by_phase": report.latency_by_phase,
             "context_extension_factor": report.context_extension_factor,
             "throughput_tok_s": report.throughput_tok_s,
+            "output_throughput_tok_s": report.output_throughput_tok_s,
+            "request_throughput_rps": report.request_throughput_rps,
             "throughput_ratio": report.throughput_ratio,
+            "throughput_measurement_scope": report.throughput_measurement_scope,
         },
         # ── System overhead (20%) ──
         "system": {
@@ -1648,6 +1865,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "admission_accepts": report.saver_admission_accepts,
             "admission_rejects": report.saver_admission_rejects,
             "load_avg_latency_us": report.saver_load_avg_latency_us,
+            "tier_latency_us": report.saver_tier_latency_us,
             "policy_decisions": saver_int.get("policy_decisions", {}),
             "policy_reasons": saver_int.get("policy_reasons", {}),
             "policy_backing_tiers": saver_int.get("policy_backing_tiers", {}),
@@ -1661,6 +1879,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
                 "policy_feature_summary", {}
             ),
         },
+        "lmcache": lmcache_int,
         "validation": phase_result["validation"],
     }
 
@@ -2129,133 +2348,12 @@ async def _run_final_matrix(args: argparse.Namespace) -> None:
 
 
 async def _run_context_expansion_sweep(args: argparse.Namespace) -> None:
-    """Sweep context lengths to find the max each mode can handle.
-
-    For each mode, double the context length starting from 1024 until
-    the system fails (OOM or exact_match=false).  The expansion factor
-    is computed as max_context / native_max_context.
-
-    Only tests the primary SAVER offload path, LMCache CPU, and native.
-    """
-    import shutil
-
-    cfg = getattr(args, '_cfg', {})
-    modes = ["saver-offload", "lmcache-cpu", "native"]
-    context_lens = [1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384]
-    gpu_util = float(getattr(args, 'gpu_memory_utilization', 0.45))
-    olen = int(getattr(args, 'output_len', 16))
-    model = getattr(args, 'model', 'Qwen/Qwen3-4B')
-    model_path = _resolve_model_path(args, model)
-    served_model = _served_model_name(args, model)
-
-    output_dir = Path(getattr(args, 'output_dir', '') or 'experiments/results')
-    output_dir.mkdir(parents=True, exist_ok=True)
-    results_path = output_dir / "expansion_sweep_results.json"
-
-    all_results: list[dict] = []
-    print(f"[expansion-sweep] {len(modes)} modes × {len(context_lens)} ctx levels",
-          flush=True)
-
-    for mode in modes:
-        max_ok_ctx = 0
-        for clen in context_lens:
-            # Skip if clearly OOM (based on GPU util)
-            row_args = argparse.Namespace(
-                model=model, context_len=clen,
-                model_path=model_path,
-                served_model_name=served_model,
-                gpu_memory_utilization=gpu_util, output_len=olen,
-                connector_mode=mode,
-                workload="multi_round",
-                port=18910 + ((len(all_results) * 3) % 40),
-                max_model_len=clen + olen + 64,
-                max_num_seqs=getattr(args, 'max_num_seqs', 4),
-                lmcache_cpu_gb=getattr(args, 'lmcache_cpu_gb', 4.0),
-                wsl=getattr(args, 'wsl', False),
-                enable_prefix_caching=(mode == "apc"),
-                seed=getattr(args, 'seed', 42),
-                compression=False,
-                compression_config="kivi",
-                _cfg=cfg,
-            )
-            row_args.max_model_len = max(row_args.max_model_len, clen + olen + 64)
-
-            # Quick OOM estimate
-            yaml_mp = cfg.get("model_params", {})
-            mp = _model_params(model, yaml_mp, model_path=model_path)
-            gpu_mib = gpu_util * _gpu_mib()
-            kv_cache_mib = max(0, gpu_mib - mp["model_mib"])
-            avail_blocks = int(kv_cache_mib * 1024 * 1024 / mp["bytes_per_token"]) // 16
-            # A restored prefix must still reside in GPU slots while active.
-            need_blocks = _required_active_gpu_blocks(clen, olen)
-            if avail_blocks < need_blocks:
-                print(f"[expansion-sweep] SKIP {mode} ctx={clen} — need {need_blocks} blocks, have {avail_blocks}")
-                all_results.append({
-                    "mode": mode, "context_len": clen, "ok": False,
-                    "exact_match": None, "skipped": "oom",
-                })
-                continue
-
-            proc = None
-            try:
-                proc = _start_server(row_args)
-                _timeout = max(300, olen * 8 + 120)
-                result = await asyncio.wait_for(
-                    _run_single_config(row_args), timeout=_timeout)
-                # Inject compression info
-                result.setdefault("config", {})["compression"] = "none"
-                exact = result.get("validation", {}).get("exact_match", False)
-                all_results.append({
-                    "mode": mode, "context_len": clen, "ok": True,
-                    "exact_match": exact,
-                    "warmTTFT_ms": result["metrics"].get("avg_ttft_warm_ms", 0),
-                    "coldTTFT_ms": result["metrics"].get("avg_ttft_cold_ms", 0),
-                    "throughput_tok_s": result["metrics"].get("throughput_tok_s", 0),
-                    "cache_hit_warm": result["metrics"].get("cache_hit_rate_warm", 0),
-                })
-                if exact:
-                    max_ok_ctx = clen
-            except Exception as e:
-                print(f"[expansion-sweep] ERROR {mode} ctx={clen}: {e}")
-                all_results.append({
-                    "mode": mode, "context_len": clen, "ok": False,
-                    "exact_match": None, "error": str(e)[:200],
-                })
-            finally:
-                if proc is not None:
-                    try:
-                        proc.send_signal(signal.SIGTERM)
-                        proc.wait(timeout=30)
-                    except Exception:
-                        proc.kill()
-                _cleanup_gpu()
-                time.sleep(3)
-
-            # Early stop: if OOM/failure, higher ctx will also fail
-            if not all_results[-1].get("ok"):
-                break
-
-        print(f"[expansion-sweep] {mode}: max_ok_ctx={max_ok_ctx}", flush=True)
-
-    # Write report
-    tmp_path = results_path.with_suffix(results_path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
-    os.replace(tmp_path, results_path)
-
-    # Summary
-    max_per_mode = {}
-    for r in all_results:
-        m = r["mode"]
-        if r.get("exact_match"):
-            max_per_mode[m] = max(max_per_mode.get(m, 0), r["context_len"])
-
-    native_max = max_per_mode.get("native", 1024)
-    print(f"\n[expansion-sweep] RESULTS:", flush=True)
-    for mode in modes:
-        m = max_per_mode.get(mode, 0)
-        factor = m / max(1, native_max)
-        print(f"  {mode}: max_ctx={m}, expansion_factor={factor:.1f}x", flush=True)
-    print(f"  (native baseline: {native_max})", flush=True)
+    """Reject the retired single-request OOM sweep."""
+    raise SystemExit(
+        "--expansion-sweep已退役：单请求max_model_len不能代表可复用KV工作集。"
+        "请使用experiments/run_competition_metrics.py --phase capacity；"
+        "新入口使用物理命中门禁、指数扩张和二分搜索。"
+    )
 
 
 async def _run_compression_matrix(args: argparse.Namespace) -> None:
@@ -2513,6 +2611,15 @@ def _parse_args():
             "Use the same calibrated value across compared connector modes."
         ),
     )
+    p.add_argument(
+        "--capacity-fillers",
+        type=int,
+        default=None,
+        help=(
+            "Explicit unique filler count for prefix_reuse capacity probes. "
+            "Used by the bounded effective-context search."
+        ),
+    )
     p.add_argument("--lmcache-cpu-gb", type=float, default=None)
     p.add_argument("--saver-ssd-gb", type=float, default=None,
                    help="SSD capacity for saver-offload; defaults to 2x CPU bytes")
@@ -2551,8 +2658,14 @@ def _parse_args():
                    help="Run final competition matrix (context expansion + 4 metrics)")
     p.add_argument("--compression-matrix", action="store_true",
                    help="Run compression comparison matrix (saver-v2 only, all presets)")
-    p.add_argument("--expansion-sweep", action="store_true",
-                   help="Sweep context lengths to find max per mode (context extension factor)")
+    p.add_argument(
+        "--expansion-sweep",
+        action="store_true",
+        help=(
+            "Retired compatibility flag; use "
+            "experiments/run_competition_metrics.py --phase capacity"
+        ),
+    )
     p.add_argument("--compression", action="store_true",
                    help="Enable KV cache compression")
     p.add_argument("--compression-config", type=str, default="per_tensor",

@@ -449,7 +449,7 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 | 多轮 | shared prefix + conversation growth | reuse 与在线反馈 |
 | RAG | 热文档、长尾文档、噪声查询 | 应用价值和共享程度 |
 | 多租户 | 多组 prefix 和配额竞争 | 公平性、污染和 admission |
-| 长上下文 | context sweep | 最大可服务长度，不与外部容量混淆 |
+| 有效上下文 | 固定请求长度的可复用工作集边界 | APC GPU-only与三级缓存可保留KV容量 |
 | 策略陷阱 | recency trap / hot-prefix-noise | LRU/ARC/SAVER 差异 |
 | 故障 | ENOSPC、corruption、cancel、restart | 健壮性和 fail closed |
 
@@ -466,6 +466,11 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 - compression requested/effective codec、ratio、encode/decode latency。
 - policy feature/weight、decision reason、ghost/reuse 和实际 regret/cost。
 - server startup、后台线程、队列深度和 compaction 开销。
+
+四项赛题核心指标采用固定合同：物理token命中率；请求TTFT/E2E和四段tier latency；
+固定单请求长度下的最大物理可复用工作集/APC基线；Poisson到达、显式SLO下的最大
+可持续goodput及其配对增幅。工作集和RPS都使用指数建区间、二分定位，只在边界重复，
+不再线性扫描单请求长度直到OOM。
 
 每个正式结论必须记录 commit、环境、模型和 revision、命令、flags、重复次数、输出目录和限制。每个配置至少重复 3 次；按上下文和压力分层，不只报聚合均值。
 
@@ -559,7 +564,7 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 
 - 功能矩阵和正常性能矩阵。
 - 每配置至少三次重复，按上下文/压力分层。
-- baseline、ablation、压缩和上下文 sweep。
+- baseline、ablation、压缩、有效工作集边界和SLO约束goodput搜索。
 - 原始工件 manifest、自动分析和图表。
 - 对异常、失败、跳过和不可用指标的完整记录。
 
@@ -607,7 +612,7 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 - 压缩 requested/effective codec、编解码耗时、fallback reason、SSD bytes 和质量指标的遥测与分析。
 - benchmark runner、workload、process sampler、run manifest 和分析脚本。
 - native/APC、vLLM offloading、LMCache 和 SAVER 的 runner、环境采集与正式矩阵；LRU/ARC/SAVER 策略实现由 ljx 负责。
-- RAG、多轮、多租户、tier stress 和 context sweep 数据。
+- RAG、多轮、多租户、tier stress、有效工作集边界和goodput数据。
 - 实验图表、结果表和历史工件 evidence status，为三人共同制作最终材料提供可追溯数据。
 - 不独立解释异常性能数字；最终结论由 gzy 对照原始工件复核。
 

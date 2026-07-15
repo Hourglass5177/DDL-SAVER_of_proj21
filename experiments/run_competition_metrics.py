@@ -1,0 +1,822 @@
+#!/usr/bin/env python3
+"""Run competition-grade throughput and effective-context measurements.
+
+Throughput follows the online-serving convention used by ``vllm bench serve``:
+Poisson arrivals, explicit TTFT/E2E SLOs, and a binary search for maximum
+sustainable request goodput. Effective context measures the largest reusable
+KV working set at a fixed per-request context length, using exponential
+bracketing and binary search over unique filler requests.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from src.runtime.competition_metrics import (
+    relative_improvement,
+    search_integer_boundary,
+    search_sustainable_rate,
+)
+from src.runtime.saver_bench import (
+    _combine_lmcache_snapshots,
+    _collect_saver_internals,
+    _delta_lmcache_metrics,
+    _load_config,
+    _parse_lmcache_prometheus,
+    _start_server,
+    _terminate_owned_server,
+)
+
+def _atomic_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    os.replace(temporary, path)
+
+
+def _parse_modes(raw: str) -> list[str]:
+    modes = [part.strip() for part in raw.split(",") if part.strip()]
+    allowed = {"saver-offload", "lmcache-cpu", "apc", "native"}
+    invalid = sorted(set(modes) - allowed)
+    if invalid or not modes:
+        raise ValueError(f"invalid modes: {invalid or modes}")
+    return modes
+
+
+def _load_gate_map(items: list[str]) -> dict[str, Path]:
+    result: dict[str, Path] = {}
+    for item in items:
+        if "=" not in item:
+            raise ValueError("--gate-result must use MODE=PATH")
+        mode, raw_path = item.split("=", 1)
+        result[mode.strip()] = Path(raw_path).expanduser().resolve()
+    return result
+
+
+def _validate_gate(mode: str, path: Path) -> dict[str, Any]:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if payload.get("config", {}).get("connector_mode") != mode:
+        raise RuntimeError(f"gate connector mismatch for {mode}: {path}")
+    if payload.get("phase", {}).get("num_errors", 1) != 0:
+        raise RuntimeError(f"gate has request errors for {mode}: {path}")
+    if payload.get("validation", {}).get("exact_match") is not True:
+        raise RuntimeError(f"gate is not exact for {mode}: {path}")
+    commit = str(payload.get("config", {}).get("metrics_git_commit") or "")
+    dirty = payload.get("config", {}).get("metrics_git_dirty")
+    if not commit or dirty is not False:
+        raise RuntimeError(f"gate is not from a clean identified commit for {mode}: {path}")
+    metrics = payload.get("metrics", {})
+    if metrics.get("cache_hit_valid") is not True:
+        raise RuntimeError(f"gate cache-hit metric is invalid for {mode}: {path}")
+    if metrics.get("cache_eligible_tokens") in (None, 0):
+        raise RuntimeError(f"gate has no cache-hit denominator for {mode}: {path}")
+    for field in ("avg_ttft_cold_ms", "avg_ttft_warm_ms"):
+        if not metrics.get(field) or float(metrics[field]) <= 0:
+            raise RuntimeError(f"gate has no measured {field} for {mode}: {path}")
+    if mode == "saver-offload":
+        gate = payload.get("functional_evidence_gate", {})
+        if gate.get("passed") is not True:
+            raise RuntimeError(f"SAVER physical gate did not pass: {path}")
+        tier_latency = payload.get("saver", {}).get("tier_latency_us", {})
+        for event in ("ssd_load_complete", "cpu_to_gpu_complete"):
+            if tier_latency.get(event, {}).get("count", 0) <= 0:
+                raise RuntimeError(
+                    f"SAVER gate lacks {event} latency samples: {path}"
+                )
+    elif mode == "lmcache-cpu":
+        lmcache = payload.get("lmcache", {})
+        if (
+            metrics.get("cache_hit_metric_source")
+            != "lmcache_physical_retrieved_tokens"
+            or int(metrics.get("cache_hit_tokens", 0) or 0) <= 0
+            or float(lmcache.get("retrieve_count", 0) or 0) <= 0
+        ):
+            raise RuntimeError(f"LMCache gate lacks physical retrieve evidence: {path}")
+    elif mode == "apc" and int(metrics.get("api_cache_hit_tokens", 0) or 0) <= 0:
+        raise RuntimeError(f"APC gate lacks physical cached-token evidence: {path}")
+    return {
+        "path": str(path),
+        "run_id": payload.get("config", {}).get("run_id"),
+        "commit": commit,
+        "dirty": dirty,
+        "exact_match": True,
+        "comparison_signature": {
+            key: payload.get("config", {}).get(key)
+            for key in (
+                "workload",
+                "context_len",
+                "output_len",
+                "gpu_util",
+                "workload_gpu_blocks",
+                "capacity_fillers",
+            )
+        },
+        "kv_cache_hit": {
+            "rate": metrics.get("cache_hit_rate"),
+            "tokens": metrics.get("cache_hit_tokens"),
+            "eligible_tokens": metrics.get("cache_eligible_tokens"),
+            "source": metrics.get("cache_hit_metric_source"),
+            "valid": metrics.get("cache_hit_valid"),
+            "unavailable_reason": "",
+            "api": {
+                "rate": metrics.get("api_cache_hit_rate"),
+                "tokens": metrics.get("api_cache_hit_tokens"),
+            },
+            "external": {
+                "rate": metrics.get("external_cache_hit_rate"),
+                "tokens": metrics.get("external_cache_hit_tokens"),
+            },
+        },
+        "access_latency": {
+            "cold_ttft_ms": metrics.get("avg_ttft_cold_ms"),
+            "recovery_ttft_ms": metrics.get("avg_ttft_warm_ms"),
+            "cold_e2e_ms": metrics.get("avg_e2e_cold_ms"),
+            "recovery_e2e_ms": metrics.get("avg_e2e_warm_ms"),
+            "by_phase": metrics.get("latency_by_phase", {}),
+            "tier_latency_us": payload.get("saver", {}).get(
+                "tier_latency_us", {}
+            ),
+            "lmcache_retrieve_mean_latency_us": payload.get("lmcache", {}).get(
+                "retrieve_mean_latency_us"
+            ),
+            "lmcache_retrieve_to_gpu_mean_latency_us": payload.get(
+                "lmcache", {}
+            ).get("retrieve_to_gpu_mean_latency_us"),
+        },
+    }
+
+
+def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
+    config = _load_config(args.config)
+    return SimpleNamespace(
+        _cfg=config,
+        model=args.model,
+        model_path=args.model_path,
+        served_model_name=args.served_model_name,
+        port=port,
+        max_model_len=max(
+            args.max_model_len,
+            args.context_len + args.output_len + args.context_margin,
+        ),
+        gpu_memory_utilization=args.gpu_memory_utilization,
+        max_num_seqs=args.max_num_seqs,
+        connector_mode=mode,
+        lmcache_cpu_gb=args.cpu_gb,
+        saver_ssd_gb=args.ssd_gb,
+        saver_ssd_root=str(run_dir / "ssd") if mode == "saver-offload" else None,
+        saver_model_fingerprint=None,
+        saver_ssd_fault_mode="none",
+        wsl=args.wsl,
+        enable_prefix_caching=mode == "apc",
+        compression=False,
+        compression_config="none",
+        ablation=None,
+        enable_mlt=False,
+        mlt_mode=args.mlt_mode,
+        kv_cache_dtype=args.kv_cache_dtype,
+        workload="serving_goodput",
+        require_offload_roundtrip=False,
+        require_mlt_roundtrip=False,
+        output_dir=str(run_dir),
+    )
+
+
+def _find_saved_result(run_dir: Path) -> Path:
+    candidates = sorted(run_dir.glob("*.json"))
+    exact = run_dir / "vllm-result.json"
+    if exact.is_file():
+        return exact
+    candidates = [path for path in candidates if path.name != "point_result.json"]
+    if len(candidates) != 1:
+        raise RuntimeError(f"cannot identify vLLM result in {run_dir}")
+    return candidates[0]
+
+
+def _scrape_lmcache_metrics_sync(port_start: int) -> dict[str, Any]:
+    snapshots: list[dict[str, Any]] = []
+    failures: list[str] = []
+    for port in (port_start, port_start + 1):
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/metrics", timeout=5
+            ) as response:
+                snapshot = _parse_lmcache_prometheus(
+                    response.read().decode("utf-8", errors="replace")
+                )
+            if snapshot.get("available"):
+                snapshot["port"] = port
+                snapshots.append(snapshot)
+            else:
+                failures.append(f"port {port}: {snapshot.get('reason', 'unavailable')}")
+        except Exception as exc:
+            failures.append(f"port {port}: {type(exc).__name__}: {exc}")
+    return _combine_lmcache_snapshots(snapshots, failures)
+
+
+def _build_vllm_bench_command(
+    args: argparse.Namespace,
+    *,
+    mode: str,
+    offered_rps: float,
+    attempt: int,
+    port: int,
+    run_dir: Path,
+    vllm_cli: str,
+) -> list[str]:
+    """Build one deterministic, fixed-length online-serving probe."""
+    return [
+        vllm_cli,
+        "bench",
+        "serve",
+        "--backend",
+        "openai",
+        "--base-url",
+        f"http://127.0.0.1:{port}",
+        "--endpoint",
+        "/v1/completions",
+        "--model",
+        args.served_model_name,
+        "--tokenizer",
+        args.model_path,
+        "--dataset-name",
+        "prefix_repetition",
+        "--prefix-repetition-num-prefixes",
+        str(args.num_prefixes),
+        "--prefix-repetition-prefix-len",
+        str(args.context_len - args.suffix_len),
+        "--prefix-repetition-suffix-len",
+        str(args.suffix_len),
+        "--prefix-repetition-output-len",
+        str(args.output_len),
+        "--num-prompts",
+        str(args.num_prompts),
+        "--num-warmups",
+        str(args.num_warmups),
+        "--request-rate",
+        str(offered_rps),
+        "--burstiness",
+        "1.0",
+        "--max-concurrency",
+        str(args.max_concurrency),
+        "--seed",
+        str(args.seed),
+        "--temperature",
+        "0",
+        "--ignore-eos",
+        "--goodput",
+        f"ttft:{args.ttft_slo_ms}",
+        f"e2el:{args.e2e_slo_ms}",
+        "--percentile-metrics",
+        "ttft,e2el",
+        "--metric-percentiles",
+        "50,95,99",
+        "--save-result",
+        "--save-detailed",
+        "--result-dir",
+        str(run_dir),
+        "--result-filename",
+        "vllm-result.json",
+        "--metadata",
+        f"connector_mode={mode}",
+        f"offered_rps={offered_rps}",
+        f"attempt={attempt}",
+    ]
+
+
+def _run_goodput_point(
+    args: argparse.Namespace,
+    mode: str,
+    offered_rps: float,
+    attempt: int,
+    run_dir: Path,
+    port: int,
+) -> dict[str, Any]:
+    run_dir.mkdir(parents=True, exist_ok=False)
+    server_args = _server_args(args, mode, run_dir, port)
+    server = None
+    command: list[str] = []
+    started = time.monotonic()
+    try:
+        server = _start_server(server_args)
+        lmcache_before = (
+            _scrape_lmcache_metrics_sync(port + 1000)
+            if mode == "lmcache-cpu" else {}
+        )
+        vllm_cli = shutil.which("vllm")
+        if not vllm_cli:
+            raise RuntimeError("vllm CLI not found in the active environment")
+        command = _build_vllm_bench_command(
+            args,
+            mode=mode,
+            offered_rps=offered_rps,
+            attempt=attempt,
+            port=port,
+            run_dir=run_dir,
+            vllm_cli=vllm_cli,
+        )
+        command_path = run_dir / "command.json"
+        _atomic_json(command_path, {"argv": command, "offered_rps": offered_rps})
+        process = subprocess.run(
+            command,
+            cwd=REPO,
+            text=True,
+            capture_output=True,
+            timeout=args.point_timeout_s,
+        )
+        (run_dir / "stdout.log").write_text(process.stdout, encoding="utf-8")
+        (run_dir / "stderr.log").write_text(process.stderr, encoding="utf-8")
+        if process.returncode != 0:
+            raise RuntimeError(f"vllm bench serve exited {process.returncode}")
+        raw = json.loads(_find_saved_result(run_dir).read_text(encoding="utf-8"))
+        time.sleep(args.settle_seconds)
+        saver = _collect_saver_internals(
+            server_args._metrics_path, server_args._metrics_run_id
+        )
+        lmcache = (
+            _delta_lmcache_metrics(
+                lmcache_before, _scrape_lmcache_metrics_sync(port + 1000)
+            )
+            if mode == "lmcache-cpu" else {}
+        )
+        completed = int(raw.get("completed", 0) or 0)
+        failed = int(raw.get("failed", args.num_prompts - completed) or 0)
+        throughput = float(raw.get("request_throughput", 0.0) or 0.0)
+        goodput = float(raw.get("request_goodput", 0.0) or 0.0)
+        slo_fraction = goodput / max(throughput, 1e-12)
+        keeps_up = throughput >= offered_rps * args.min_achieved_fraction
+        physical = True
+        physical_reason = ""
+        if mode == "saver-offload":
+            physical = (
+                int(saver.get("external_hit_tokens", 0) or 0) > 0
+                and int(saver.get("promote_count", 0) or 0) > 0
+                and int(saver.get("demote_count", 0) or 0) > 0
+            )
+            if not physical:
+                physical_reason = "SAVER point did not exercise physical SSD recovery"
+        elif mode == "lmcache-cpu":
+            physical = (
+                lmcache.get("available") is True
+                and int(lmcache.get("hit_tokens", 0) or 0) > 0
+                and float(lmcache.get("retrieve_count", 0) or 0) > 0
+            )
+            if not physical:
+                physical_reason = "LMCache point did not exercise physical retrieval"
+        passed = (
+            completed == args.num_prompts
+            and failed == 0
+            and slo_fraction >= args.slo_success_fraction
+            and keeps_up
+            and physical
+        )
+        reasons = []
+        if completed != args.num_prompts or failed:
+            reasons.append(f"completed={completed}, failed={failed}")
+        if slo_fraction < args.slo_success_fraction:
+            reasons.append(f"SLO fraction={slo_fraction:.4f}")
+        if not keeps_up:
+            reasons.append(f"achieved/offered={throughput / offered_rps:.4f}")
+        if physical_reason:
+            reasons.append(physical_reason)
+        result = {
+            "schema_version": "saver.serving-goodput.v1",
+            "mode": mode,
+            "offered_rps": offered_rps,
+            "attempt": attempt,
+            "passed": passed,
+            "reason": "; ".join(reasons),
+            "slo_success_fraction": slo_fraction,
+            "keeps_up": keeps_up,
+            "raw": raw,
+            "saver": saver,
+            "lmcache": lmcache,
+            "run_id": server_args._metrics_run_id,
+            "git_commit": server_args._git_commit,
+            "git_dirty": server_args._git_dirty,
+            "elapsed_s": time.monotonic() - started,
+        }
+        _atomic_json(run_dir / "point_result.json", result)
+        return result
+    except Exception as exc:
+        result = {
+            "schema_version": "saver.serving-goodput.v1",
+            "mode": mode,
+            "offered_rps": offered_rps,
+            "attempt": attempt,
+            "passed": False,
+            "reason": f"{type(exc).__name__}: {exc}",
+            "command": command,
+            "elapsed_s": time.monotonic() - started,
+        }
+        _atomic_json(run_dir / "point_result.json", result)
+        return result
+    finally:
+        if server is not None:
+            _terminate_owned_server(server)
+
+
+def _median_for_rate(
+    points: list[dict[str, Any]], rate: float, field: str
+) -> float | None:
+    values = [
+        float(point.get("raw", {}).get(field))
+        for point in points
+        if point.get("passed")
+        and abs(float(point.get("offered_rps", -1)) - rate) < 1e-6
+        and point.get("raw", {}).get(field) is not None
+    ]
+    return statistics.median(values) if values else None
+
+
+def run_throughput(args: argparse.Namespace, modes: list[str], root: Path) -> dict:
+    mode_summaries: dict[str, Any] = {}
+    all_points: dict[str, list[dict[str, Any]]] = {}
+    point_index = 0
+    for mode in modes:
+        points: list[dict[str, Any]] = []
+
+        def probe(rate: float, attempt: int) -> tuple[bool, str]:
+            nonlocal point_index
+            point_index += 1
+            run_dir = root / mode / f"p{point_index:03d}-rps{rate:.6f}-a{attempt}"
+            point = _run_goodput_point(
+                args,
+                mode,
+                rate,
+                attempt,
+                run_dir,
+                args.port_base + point_index,
+            )
+            points.append(point)
+            return bool(point.get("passed")), str(point.get("reason", ""))
+
+        boundary = search_sustainable_rate(
+            probe,
+            start_rps=args.start_rps,
+            max_rps=args.max_rps,
+            relative_precision=args.rate_precision,
+            confirmations=args.throughput_confirmations,
+        )
+        all_points[mode] = points
+        rate = boundary.max_passing
+        mode_summaries[mode] = {
+            "search": boundary.to_dict(),
+            "max_sustainable_rps": rate,
+            "request_goodput_rps": (
+                _median_for_rate(points, rate, "request_goodput")
+                if rate is not None else None
+            ),
+            "output_throughput_tok_s": (
+                _median_for_rate(points, rate, "output_throughput")
+                if rate is not None else None
+            ),
+            "total_token_throughput_tok_s": (
+                _median_for_rate(points, rate, "total_token_throughput")
+                if rate is not None else None
+            ),
+        }
+        _atomic_json(root / "throughput-progress.json", {
+            "modes": mode_summaries,
+            "points": all_points,
+        })
+
+    for mode, summary in mode_summaries.items():
+        summary["primary_throughput_metric"] = "request_goodput_rps"
+        summary["improvement_vs"] = {}
+        for baseline_mode, baseline in mode_summaries.items():
+            if baseline_mode == mode:
+                continue
+            summary["improvement_vs"][baseline_mode] = {
+                "request_goodput": relative_improvement(
+                    summary.get("request_goodput_rps"),
+                    baseline.get("request_goodput_rps"),
+                ),
+                "max_sustainable_rps": relative_improvement(
+                    summary.get("max_sustainable_rps"),
+                    baseline.get("max_sustainable_rps"),
+                ),
+                "output_token_throughput": relative_improvement(
+                    summary.get("output_throughput_tok_s"),
+                    baseline.get("output_throughput_tok_s"),
+                ),
+                "total_token_throughput": relative_improvement(
+                    summary.get("total_token_throughput_tok_s"),
+                    baseline.get("total_token_throughput_tok_s"),
+                ),
+            }
+        summary["headline_baseline"] = args.throughput_baseline
+        summary["headline_improvement"] = summary["improvement_vs"].get(
+            args.throughput_baseline
+        )
+    return {"modes": mode_summaries, "points": all_points}
+
+
+def _read_working_set_tokens(run_dir: Path) -> int | None:
+    path = run_dir / "request_samples.jsonl"
+    if not path.is_file():
+        return None
+    samples = [json.loads(line) for line in path.read_text().splitlines() if line]
+    cold = [sample for sample in samples if sample.get("metric_role") == "cold"]
+    pressure = [sample for sample in samples if sample.get("metric_role") == "pressure"]
+    if not cold:
+        return None
+    return int(cold[0].get("prompt_tokens", 0)) + sum(
+        int(sample.get("prompt_tokens", 0)) for sample in pressure
+    )
+
+
+def _run_capacity_point(
+    args: argparse.Namespace,
+    mode: str,
+    fillers: int,
+    attempt: int,
+    run_dir: Path,
+    port: int,
+) -> dict[str, Any]:
+    run_dir.mkdir(parents=True, exist_ok=False)
+    command = [
+        sys.executable,
+        "src/runtime/saver_bench.py",
+        "--config",
+        args.config,
+        "--model",
+        args.model,
+        "--model-path",
+        args.model_path,
+        "--served-model-name",
+        args.served_model_name,
+        "--connector-mode",
+        mode,
+        "--workload",
+        "prefix_reuse",
+        "--context-len",
+        str(args.context_len),
+        "--output-len",
+        str(args.output_len),
+        "--max-model-len",
+        str(max(args.max_model_len, args.context_len + args.output_len + args.context_margin)),
+        "--gpu-memory-utilization",
+        str(args.gpu_memory_utilization),
+        "--max-num-seqs",
+        str(args.max_num_seqs),
+        "--lmcache-cpu-gb",
+        str(args.cpu_gb),
+        "--saver-ssd-gb",
+        str(args.ssd_gb),
+        "--capacity-fillers",
+        str(fillers),
+        "--mlt-mode",
+        args.mlt_mode,
+        "--port",
+        str(port),
+        "--seed",
+        str(args.seed),
+        "--output-dir",
+        str(run_dir),
+    ]
+    if args.kv_cache_dtype:
+        command.extend(["--kv-cache-dtype", args.kv_cache_dtype])
+    if args.wsl:
+        command.append("--wsl")
+    started = time.monotonic()
+    process = subprocess.run(
+        command,
+        cwd=REPO,
+        text=True,
+        capture_output=True,
+        timeout=args.point_timeout_s,
+    )
+    (run_dir / "stdout.log").write_text(process.stdout, encoding="utf-8")
+    (run_dir / "stderr.log").write_text(process.stderr, encoding="utf-8")
+    result_path = run_dir / "single_result.json"
+    payload = json.loads(result_path.read_text()) if result_path.is_file() else {}
+    exact = payload.get("validation", {}).get("exact_match") is True
+    errors = int(payload.get("phase", {}).get("num_errors", 1) or 0)
+    recovery_cached = int(
+        payload.get("validation", {}).get("recovery_cached_tokens", 0) or 0
+    )
+    external = int(
+        payload.get("metrics", {}).get("external_cache_hit_tokens", 0) or 0
+    )
+    physical_reuse = (
+        recovery_cached > 0 if mode == "apc" else external > 0
+    )
+    passed = process.returncode == 0 and exact and errors == 0 and physical_reuse
+    reason = ""
+    if not passed:
+        reason = (
+            f"exit={process.returncode}, exact={exact}, errors={errors}, "
+            f"recovery_cached={recovery_cached}, external={external}"
+        )
+    point = {
+        "schema_version": "saver.effective-context.v1",
+        "mode": mode,
+        "fillers": fillers,
+        "attempt": attempt,
+        "passed": passed,
+        "reason": reason,
+        "working_set_tokens": _read_working_set_tokens(run_dir),
+        "recovery_cached_tokens": recovery_cached,
+        "external_hit_tokens": external,
+        "git_commit": payload.get("config", {}).get("metrics_git_commit"),
+        "git_dirty": payload.get("config", {}).get("metrics_git_dirty"),
+        "elapsed_s": time.monotonic() - started,
+        "command": command,
+    }
+    _atomic_json(run_dir / "capacity_point.json", point)
+    return point
+
+
+def run_capacity(args: argparse.Namespace, modes: list[str], root: Path) -> dict:
+    requested_modes = list(modes)
+    modes = [
+        mode for mode in modes
+        if mode in {"saver-offload", "lmcache-cpu", "apc"}
+    ]
+    unavailable = {
+        mode: "native mode has no KV reuse capacity"
+        for mode in requested_modes
+        if mode not in modes
+    }
+    if args.capacity_baseline not in modes:
+        raise RuntimeError("capacity baseline must be one of the non-native modes")
+    summaries: dict[str, Any] = {}
+    all_points: dict[str, list[dict[str, Any]]] = {}
+    point_index = 0
+    for mode in modes:
+        points: list[dict[str, Any]] = []
+
+        def probe(fillers: int, attempt: int) -> tuple[bool, str]:
+            nonlocal point_index
+            point_index += 1
+            run_dir = root / mode / f"p{point_index:03d}-fill{fillers}-a{attempt}"
+            point = _run_capacity_point(
+                args, mode, fillers, attempt, run_dir, args.port_base + point_index
+            )
+            points.append(point)
+            return bool(point.get("passed")), str(point.get("reason", ""))
+
+        boundary = search_integer_boundary(
+            probe,
+            start=args.start_fillers,
+            maximum=args.max_fillers,
+            resolution=args.filler_resolution,
+            confirmations=args.capacity_confirmations,
+        )
+        max_fillers = boundary.max_passing
+        matching = [
+            point for point in points
+            if point.get("passed") and point.get("fillers") == max_fillers
+            and point.get("working_set_tokens") is not None
+        ]
+        working_set = (
+            int(statistics.median(point["working_set_tokens"] for point in matching))
+            if matching else None
+        )
+        summaries[mode] = {
+            "search": boundary.to_dict(),
+            "max_reusable_fillers": max_fillers,
+            "effective_context_tokens": working_set,
+        }
+        all_points[mode] = points
+        _atomic_json(root / "capacity-progress.json", {
+            "modes": summaries,
+            "points": all_points,
+        })
+
+    baseline_tokens = summaries[args.capacity_baseline]["effective_context_tokens"]
+    for summary in summaries.values():
+        tokens = summary.get("effective_context_tokens")
+        summary["context_extension_factor"] = (
+            tokens / baseline_tokens
+            if tokens is not None and baseline_tokens and baseline_tokens > 0
+            else None
+        )
+        summary["semantic_scope"] = "reusable_completed-prefix_kv_working_set"
+        summary["active_request_context_extension_factor"] = None
+        summary["active_request_context_note"] = (
+            "external prefix caching does not extend vLLM's active request max_model_len"
+        )
+    return {"modes": summaries, "unavailable": unavailable, "points": all_points}
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--phase", choices=["throughput", "capacity", "all"], default="all")
+    parser.add_argument("--config", default="configs/benchmark.yaml")
+    parser.add_argument("--model", default="Qwen/Qwen3-4B")
+    parser.add_argument("--model-path", required=True)
+    parser.add_argument("--served-model-name", default="qwen3-4b")
+    parser.add_argument("--output-root", required=True)
+    parser.add_argument("--modes", default="saver-offload,lmcache-cpu,apc,native")
+    parser.add_argument("--gate-result", action="append", default=[])
+    parser.add_argument("--diagnostic", action="store_true")
+    parser.add_argument("--context-len", type=int, default=2048)
+    parser.add_argument("--suffix-len", type=int, default=128)
+    parser.add_argument("--output-len", type=int, default=32)
+    parser.add_argument("--max-model-len", type=int, default=4096)
+    parser.add_argument("--context-margin", type=int, default=256)
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.40)
+    parser.add_argument("--max-num-seqs", type=int, default=16)
+    parser.add_argument("--max-concurrency", type=int, default=16)
+    parser.add_argument("--cpu-gb", type=float, default=0.25)
+    parser.add_argument("--ssd-gb", type=float, default=4.0)
+    parser.add_argument("--mlt-mode", choices=["off", "auto", "on"], default="auto")
+    parser.add_argument("--kv-cache-dtype", default=None)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--wsl", action="store_true")
+    parser.add_argument("--port-base", type=int, default=19100)
+    parser.add_argument("--point-timeout-s", type=int, default=900)
+    parser.add_argument("--settle-seconds", type=float, default=2.0)
+    parser.add_argument("--num-prompts", type=int, default=64)
+    parser.add_argument("--num-warmups", type=int, default=4)
+    parser.add_argument("--num-prefixes", type=int, default=16)
+    parser.add_argument("--ttft-slo-ms", type=float, default=1000.0)
+    parser.add_argument("--e2e-slo-ms", type=float, default=5000.0)
+    parser.add_argument("--slo-success-fraction", type=float, default=0.99)
+    parser.add_argument("--min-achieved-fraction", type=float, default=0.90)
+    parser.add_argument("--start-rps", type=float, default=1.0)
+    parser.add_argument("--max-rps", type=float, default=16.0)
+    parser.add_argument("--rate-precision", type=float, default=0.10)
+    parser.add_argument("--throughput-confirmations", type=int, default=2)
+    parser.add_argument("--throughput-baseline", default="native")
+    parser.add_argument("--start-fillers", type=int, default=1)
+    parser.add_argument("--max-fillers", type=int, default=256)
+    parser.add_argument("--filler-resolution", type=int, default=1)
+    parser.add_argument("--capacity-confirmations", type=int, default=3)
+    parser.add_argument("--capacity-baseline", default="apc")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = _parse_args()
+    if args.context_len <= args.suffix_len:
+        raise SystemExit("--context-len must exceed --suffix-len")
+    modes = _parse_modes(args.modes)
+    if args.throughput_baseline not in modes:
+        raise SystemExit("throughput baseline must be included in --modes")
+    root = Path(args.output_root).expanduser().resolve()
+    if root.exists() and any(root.iterdir()):
+        raise SystemExit(f"output root must be empty: {root}")
+    root.mkdir(parents=True, exist_ok=True)
+
+    gates: dict[str, Any] = {}
+    if not args.diagnostic:
+        gate_map = _load_gate_map(args.gate_result)
+        missing = [mode for mode in modes if mode not in gate_map]
+        if missing:
+            raise SystemExit(f"formal run requires --gate-result for: {missing}")
+        gates = {mode: _validate_gate(mode, gate_map[mode]) for mode in modes}
+        signatures = {
+            json.dumps(gate["comparison_signature"], sort_keys=True)
+            for gate in gates.values()
+        }
+        if len(signatures) != 1:
+            raise SystemExit(
+                "formal gate results must use the same workload, context, output, "
+                "GPU pressure, and filler budget"
+            )
+        commits = {gate["commit"] for gate in gates.values()}
+        if len(commits) != 1:
+            raise SystemExit("formal gate results must come from the same clean commit")
+
+    report: dict[str, Any] = {
+        "schema_version": "saver.competition-metrics.v1",
+        "method": {
+            "throughput": "Poisson request-rate search under TTFT/E2E SLO",
+            "effective_context": (
+                "maximum physically reusable KV working-set tokens at fixed "
+                "per-request context, exponential bracket plus binary search"
+            ),
+        },
+        "gates": gates,
+        "config": vars(args),
+    }
+    if args.phase in {"throughput", "all"}:
+        report["throughput"] = run_throughput(args, modes, root / "throughput")
+    if args.phase in {"capacity", "all"}:
+        report["effective_context"] = run_capacity(
+            args, modes, root / "effective-context"
+        )
+    _atomic_json(root / "competition_metrics.json", report)
+
+
+if __name__ == "__main__":
+    main()

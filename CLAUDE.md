@@ -48,7 +48,10 @@
 - legacy `SAVERConnectorV2` 只能使用文档规定的单进程模式。新主路径使用 vLLM shared offload region，但 multiprocess、多 GPU、TP/PP、多 group 在明确矩阵通过前都属于未验证。
 - SAVER external hit 与 vLLM APC/internal `cached_tokens` 必须分开，二者不能互相作为证据。
 - 策略层只通过 `docs/policy-contract.md` 定义的 `PolicySignals` / `SAVERDecision` 请求动作，不直接修改 payload、索引、ref count 或异步任务状态。观测不到的信号使用 `None`，不得用伪造的 0 参与决策或结论。
-- 命中率必须使用物理 token counter，不能从 TTFT 反推。只有经过最大上下文 sweep 验证后才能报告 context-extension ratio。
+- 命中率必须使用物理 token counter，不能从 TTFT 反推。只有经过专用有效工作集边界实验验证后才能报告 context-extension ratio。
+- “平均访问延迟”必须同时保留用户可见的分阶段 TTFT/E2E，以及GPU→CPU、CPU→SSD、SSD→CPU、CPU→GPU成功任务的count/mean/p50/p95/p99；无样本写`N/A`，不能写成0。
+- 单配置只报告绝对吞吐，未绑定同配置基线时`throughput_ratio`必须为`N/A`。正式吞吐增幅使用固定prompt trace、Poisson到达和显式TTFT/E2E SLO，搜索满足零错误、正确性门禁和尾延迟约束的最大可持续goodput；SAVER测点还必须有物理外部恢复。
+- 有效上下文扩展指固定单请求长度和资源预算下可被再次物理命中的最大KV工作集token数，GPU-only基线为vLLM APC。禁止用逐级增加单请求`max_model_len`直到OOM代替；使用指数扩张建立区间、二分定位边界，并只在最终边界重复确认。
 - 恢复正确性必须和相同缓存边界的GPU驻留reference比较，并证明reference真实命中APC；冷态完整prefill与缓存完整块后重算开放tail的输出差异只能作为数值路径诊断，不能单独归因于payload损坏。
 - GPU copy 快路径必须保留 fallback 和正确性验证。无法证明精确恢复的快速传输不是命中路径。
 

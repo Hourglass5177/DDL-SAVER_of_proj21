@@ -3,9 +3,9 @@
 Monitors the four required proj21 evaluation dimensions:
 
 1. **KV 缓存命中率** — ``external_cached_tokens / total_prompt_tokens``
-2. **平均访问延迟** — TTFT for externally-cached prefix vs. cold prefill
-3. **有效上下文长度扩展倍数** — enabled tokens / GPU-only max tokens
-4. **吞吐率提升幅度** — tokens/s with SAVER vs. without SAVER
+2. **平均访问延迟** — phase TTFT/E2E plus tier transfer distributions
+3. **有效上下文长度扩展倍数** — reusable working set / GPU-only APC
+4. **吞吐率提升幅度** — SLO-constrained goodput vs. a paired baseline
 
 Usage (benchmark harness)::
 
@@ -21,7 +21,7 @@ import json
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from statistics import mean, median
+from statistics import mean
 from typing import Any
 
 
@@ -35,6 +35,8 @@ class RequestSample:
     ttft_s: float = 0.0       # time-to-first-token
     e2el_s: float = 0.0        # end-to-end latency
     is_warm: bool = False      # whether this request could benefit from cache
+    phase: str = ""
+    metric_role: str = "pressure"
 
 
 @dataclass
@@ -42,16 +44,25 @@ class MetricsReport:
     """Aggregated competition metrics covering all 5 scoring dimensions."""
 
     # ── 1. KV cache hit rate (0.0 – 1.0) ──
-    cache_hit_rate: float = 0.0
-    cache_hit_rate_warm: float = 0.0  # warm-requests only
+    cache_hit_rate: float | None = None
+    cache_hit_rate_warm: float | None = None  # warm-requests only
     cache_hit_metric_source: str = "api_cached_tokens"
+    cache_hit_tokens: int = 0
+    cache_eligible_tokens: int = 0
+    cache_hit_valid: bool = False
+    cache_hit_invalid_reason: str = "no measured prompt tokens"
+    api_cache_hit_tokens: int = 0
+    api_cache_hit_rate: float | None = None
+    external_cache_hit_tokens: int = 0
+    external_cache_hit_rate: float | None = None
 
     # ── 2. Average access latency (ms) ──
-    avg_ttft_cold_ms: float = 0.0      # cold-prefill TTFT
-    avg_ttft_warm_ms: float = 0.0      # externally-cached TTFT
-    avg_ttft_ratio: float = 1.0        # warm / cold (lower = better)
-    avg_e2e_cold_ms: float = 0.0
-    avg_e2e_warm_ms: float = 0.0
+    avg_ttft_cold_ms: float | None = None      # cold-prefill TTFT
+    avg_ttft_warm_ms: float | None = None      # externally-cached TTFT
+    avg_ttft_ratio: float | None = None        # warm / cold (lower = better)
+    avg_e2e_cold_ms: float | None = None
+    avg_e2e_warm_ms: float | None = None
+    latency_by_phase: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     # ── 3. Effective context length extension ──
     context_extension_factor: float | None = None
@@ -62,7 +73,10 @@ class MetricsReport:
     total_completion_tokens: int = 0
     total_elapsed_s: float = 0.0
     throughput_tok_s: float = 0.0
-    throughput_ratio: float = 1.0      # with_saver / baseline
+    output_throughput_tok_s: float = 0.0
+    request_throughput_rps: float = 0.0
+    throughput_ratio: float | None = None  # with_saver / paired baseline
+    throughput_measurement_scope: str = "workload_wall_clock"
 
     # ── 5. System overhead (competition 20% weight) ──
     cpu_rss_idle_mb: float = 0.0       # idle CPU RSS before benchmark
@@ -84,7 +98,8 @@ class MetricsReport:
     saver_promote_count: int = 0
     saver_admission_accepts: int = 0
     saver_admission_rejects: int = 0
-    saver_load_avg_latency_us: float = 0.0
+    saver_load_avg_latency_us: float | None = None
+    saver_tier_latency_us: dict[str, dict[str, Any]] = field(default_factory=dict)
     pt_files_added: int = 0
     payload_mb_added: float = 0.0
 
@@ -108,6 +123,16 @@ class SAVERMetricsCollector:
         self.baseline_throughput_tok_s = baseline_throughput_tok_s
         self.max_gpu_tokens = max_gpu_tokens
         self._start_ns = time.monotonic_ns()
+        self._stop_ns: int | None = None
+
+    def start_measurement(self) -> None:
+        """Start the workload-only throughput window."""
+        self._start_ns = time.monotonic_ns()
+        self._stop_ns = None
+
+    def stop_measurement(self) -> None:
+        """Stop the workload-only throughput window."""
+        self._stop_ns = time.monotonic_ns()
 
     def record_request(
         self,
@@ -118,6 +143,8 @@ class SAVERMetricsCollector:
         ttft_s: float,
         e2el_s: float,
         is_warm: bool = False,
+        phase: str = "",
+        metric_role: str = "pressure",
     ) -> None:
         """Record a single-request metric snapshot."""
         self.samples.append(RequestSample(
@@ -128,7 +155,40 @@ class SAVERMetricsCollector:
             ttft_s=ttft_s,
             e2el_s=e2el_s,
             is_warm=is_warm,
+            phase=phase,
+            metric_role=metric_role,
         ))
+
+    @staticmethod
+    def _distribution(values: list[float]) -> dict[str, float | int | None]:
+        if not values:
+            return {
+                "count": 0,
+                "mean": None,
+                "p50": None,
+                "p95": None,
+                "p99": None,
+                "max": None,
+            }
+        ordered = sorted(values)
+
+        def percentile(q: float) -> float:
+            if len(ordered) == 1:
+                return ordered[0]
+            position = (len(ordered) - 1) * q
+            lower = int(position)
+            upper = min(lower + 1, len(ordered) - 1)
+            fraction = position - lower
+            return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
+
+        return {
+            "count": len(ordered),
+            "mean": mean(ordered),
+            "p50": percentile(0.50),
+            "p95": percentile(0.95),
+            "p99": percentile(0.99),
+            "max": ordered[-1],
+        }
 
     def compute(self) -> MetricsReport:
         """Aggregate all collected samples into a competition report."""
@@ -137,40 +197,74 @@ class SAVERMetricsCollector:
         if not self.samples:
             return report
 
-        warm = [s for s in self.samples if s.is_warm]
-        cold = [s for s in self.samples if not s.is_warm]
+        warm = [s for s in self.samples if s.metric_role == "recovery"]
+        cold = [s for s in self.samples if s.metric_role == "cold"]
         report.num_warm_requests = len(warm)
 
         # 1. Cache hit rate. Only physical token counters are accepted here;
         # latency differences are outcomes, not proof of a cache hit.
         total_prompt = sum(s.prompt_tokens for s in self.samples)
         total_cached = sum(s.cached_tokens for s in self.samples)
-        report.cache_hit_rate = total_cached / max(1, total_prompt)
+        report.cache_hit_tokens = total_cached
+        report.cache_eligible_tokens = total_prompt
+        report.cache_hit_valid = total_prompt > 0
+        report.cache_hit_invalid_reason = (
+            "" if total_prompt > 0 else "no measured prompt tokens"
+        )
+        report.cache_hit_rate = (
+            total_cached / total_prompt if total_prompt > 0 else None
+        )
+        report.api_cache_hit_tokens = total_cached
+        report.api_cache_hit_rate = report.cache_hit_rate
         if warm:
             warm_prompt = sum(s.prompt_tokens for s in warm)
             warm_cached = sum(s.cached_tokens for s in warm)
-            report.cache_hit_rate_warm = warm_cached / max(1, warm_prompt)
+            report.cache_hit_rate_warm = (
+                warm_cached / warm_prompt if warm_prompt > 0 else None
+            )
 
         # 2. Average access latency
         if cold:
             report.avg_ttft_cold_ms = mean(s.ttft_s for s in cold) * 1000.0
         if warm:
             report.avg_ttft_warm_ms = mean(s.ttft_s for s in warm) * 1000.0
-        if report.avg_ttft_cold_ms > 0:
-            report.avg_ttft_ratio = report.avg_ttft_warm_ms / max(1, report.avg_ttft_cold_ms)
+        if (
+            report.avg_ttft_cold_ms is not None
+            and report.avg_ttft_cold_ms > 0
+            and report.avg_ttft_warm_ms is not None
+        ):
+            report.avg_ttft_ratio = (
+                report.avg_ttft_warm_ms / report.avg_ttft_cold_ms
+            )
+        for phase in sorted({sample.phase for sample in self.samples if sample.phase}):
+            phase_samples = [sample for sample in self.samples if sample.phase == phase]
+            report.latency_by_phase[phase] = {
+                "metric_role": phase_samples[0].metric_role,
+                "ttft_ms": self._distribution(
+                    [sample.ttft_s * 1000.0 for sample in phase_samples]
+                ),
+                "e2e_ms": self._distribution(
+                    [sample.e2el_s * 1000.0 for sample in phase_samples]
+                ),
+            }
 
         # 3. Context extension is intentionally not inferred from aggregate
-        # workload tokens. It is populated only by the dedicated OOM-boundary
-        # expansion sweep, which compares validated maximum contexts.
+        # workload tokens. The dedicated orchestrator searches a physically
+        # reusable working-set boundary at a fixed per-request context length.
 
         # 4. Throughput
         report.total_prompt_tokens = total_prompt
         report.total_warm_prompt_tokens = sum(s.prompt_tokens for s in warm)
         report.total_completion_tokens = sum(s.completion_tokens for s in self.samples)
-        elapsed_s = (time.monotonic_ns() - self._start_ns) / 1e9
+        stop_ns = self._stop_ns or time.monotonic_ns()
+        elapsed_s = (stop_ns - self._start_ns) / 1e9
         report.total_elapsed_s = max(elapsed_s, 0.001)
         total_tok = report.total_prompt_tokens + report.total_completion_tokens
         report.throughput_tok_s = total_tok / report.total_elapsed_s
+        report.output_throughput_tok_s = (
+            report.total_completion_tokens / report.total_elapsed_s
+        )
+        report.request_throughput_rps = len(self.samples) / report.total_elapsed_s
 
         if self.baseline_throughput_tok_s > 0:
             report.throughput_ratio = report.throughput_tok_s / self.baseline_throughput_tok_s
@@ -189,23 +283,65 @@ class SAVERMetricsCollector:
             report = self.compute()
         path = self.output_dir / "metrics_report.json"
         data: dict[str, Any] = {
-            "schema_version": "saver.metrics.v2",
+            "schema_version": "saver.metrics.v3",
             "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             # Performance (30%)
-            "cache_hit_rate": round(report.cache_hit_rate, 4),
-            "cache_hit_rate_warm": round(report.cache_hit_rate_warm, 4),
-            "avg_ttft_cold_ms": round(report.avg_ttft_cold_ms, 2),
-            "avg_ttft_warm_ms": round(report.avg_ttft_warm_ms, 2),
-            "avg_ttft_ratio": round(report.avg_ttft_ratio, 4),
-            "avg_e2e_cold_ms": round(report.avg_e2e_cold_ms, 2),
-            "avg_e2e_warm_ms": round(report.avg_e2e_warm_ms, 2),
+            "cache_hit_rate": (
+                round(report.cache_hit_rate, 4)
+                if report.cache_hit_rate is not None else None
+            ),
+            "cache_hit_rate_warm": (
+                round(report.cache_hit_rate_warm, 4)
+                if report.cache_hit_rate_warm is not None else None
+            ),
+            "cache_hit_tokens": report.cache_hit_tokens,
+            "cache_eligible_tokens": report.cache_eligible_tokens,
+            "cache_hit_valid": report.cache_hit_valid,
+            "cache_hit_invalid_reason": report.cache_hit_invalid_reason,
+            "api_cache_hit_tokens": report.api_cache_hit_tokens,
+            "api_cache_hit_rate": (
+                round(report.api_cache_hit_rate, 4)
+                if report.api_cache_hit_rate is not None else None
+            ),
+            "external_cache_hit_tokens": report.external_cache_hit_tokens,
+            "external_cache_hit_rate": (
+                round(report.external_cache_hit_rate, 4)
+                if report.external_cache_hit_rate is not None else None
+            ),
+            "avg_ttft_cold_ms": (
+                round(report.avg_ttft_cold_ms, 2)
+                if report.avg_ttft_cold_ms is not None else None
+            ),
+            "avg_ttft_warm_ms": (
+                round(report.avg_ttft_warm_ms, 2)
+                if report.avg_ttft_warm_ms is not None else None
+            ),
+            "avg_ttft_ratio": (
+                round(report.avg_ttft_ratio, 4)
+                if report.avg_ttft_ratio is not None else None
+            ),
+            "avg_e2e_cold_ms": (
+                round(report.avg_e2e_cold_ms, 2)
+                if report.avg_e2e_cold_ms is not None else None
+            ),
+            "avg_e2e_warm_ms": (
+                round(report.avg_e2e_warm_ms, 2)
+                if report.avg_e2e_warm_ms is not None else None
+            ),
             "cache_hit_metric_source": report.cache_hit_metric_source,
+            "latency_by_phase": report.latency_by_phase,
             "context_extension_factor": (
                 round(report.context_extension_factor, 2)
                 if report.context_extension_factor is not None else None
             ),
             "throughput_tok_s": round(report.throughput_tok_s, 2),
-            "throughput_ratio": round(report.throughput_ratio, 4),
+            "output_throughput_tok_s": round(report.output_throughput_tok_s, 2),
+            "request_throughput_rps": round(report.request_throughput_rps, 4),
+            "throughput_ratio": (
+                round(report.throughput_ratio, 4)
+                if report.throughput_ratio is not None else None
+            ),
+            "throughput_measurement_scope": report.throughput_measurement_scope,
             # System overhead (20%)
             "cpu_rss_idle_mb": round(report.cpu_rss_idle_mb, 1),
             "cpu_rss_peak_mb": round(report.cpu_rss_peak_mb, 1),
@@ -225,7 +361,11 @@ class SAVERMetricsCollector:
             "saver_promote_count": report.saver_promote_count,
             "saver_admission_accepts": report.saver_admission_accepts,
             "saver_admission_rejects": report.saver_admission_rejects,
-            "saver_load_avg_latency_us": round(report.saver_load_avg_latency_us, 1),
+            "saver_load_avg_latency_us": (
+                round(report.saver_load_avg_latency_us, 1)
+                if report.saver_load_avg_latency_us is not None else None
+            ),
+            "saver_tier_latency_us": report.saver_tier_latency_us,
             "pt_files_added": report.pt_files_added,
             "payload_mb_added": round(report.payload_mb_added, 2),
             # Metadata
@@ -254,5 +394,7 @@ class SAVERMetricsCollector:
                     "ttft_s": round(s.ttft_s, 4),
                     "e2el_s": round(s.e2el_s, 4),
                     "is_warm": s.is_warm,
+                    "phase": s.phase,
+                    "metric_role": s.metric_role,
                 }, ensure_ascii=False) + "\n")
         return path

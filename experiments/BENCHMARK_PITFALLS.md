@@ -616,3 +616,37 @@ clean原生Linux的`mlt-mode=auto`运行记录了`effective=mlt`、202个MLT D2H
 14. 主路径三级运行添加`--require-offload-roundtrip`；MLT双向运行添加`--require-mlt-roundtrip`，不能用promote、exact或effective engine单项代替
 15. 长输出恢复用GPU驻留`reference`作等价正确性基准，并检查`reference_cached_tokens>0`
 16. 跨connector矩阵显式传相同`--workload-gpu-blocks`，先核对各run请求数一致
+17. 单run的`throughput_ratio`应为N/A；正式增幅来自Poisson RPS+SLO边界的配对结果
+18. 平均访问延迟必须有phase TTFT/E2E和tier latency样本数；没有样本不能写0
+19. 有效上下文扩展搜索固定请求长度和物理复用工作集，以APC为GPU-only基线
+
+---
+
+## BUG 29: 四项核心指标字段存在但口径不闭环（2026-07-15）
+
+### 症状
+
+- 真实SSD恢复发生时`load_avg_latency_us=0`。
+- reference请求耗时进入吞吐分母，但token没有进入分子。
+- 没有配对基线的单run把`throughput_ratio`写成`1.0`。
+- 旧context sweep逐个尝试长`max_model_len`，倍数只打印到终端，而且测到的是
+  vLLM活跃请求GPU容量，不是三级系统保留的可复用KV工作集。
+- SAVER run级external token直接除以warm请求token并截断到1，可能掩盖事件归属错配。
+
+### 修复
+
+- 请求增加phase/metric-role；cold、GPU reference、pressure、recovery分别聚合，所有
+  实际请求一致进入workload吞吐窗口。
+- SAVER命中率保存source、物理分子、分母和validity；无法请求归属时warm-only为N/A，
+  分子超过分母直接判无效。
+- 四段迁移成功事件写入latency并聚合count/mean/p50/p95/p99/max，无样本为N/A。
+- 单run增加request/output/total-token绝对吞吐，未绑定基线时ratio为N/A。
+- 新编排器使用vLLM官方serving benchmark、Poisson到达、TTFT/E2E SLO和RPS二分搜索
+  最大goodput；有效上下文改为固定请求长度下的物理可复用工作集，以APC为基线，
+  使用指数建区间和二分定位。
+
+### 教训
+
+指标字段不等于指标证据。容量、吞吐和延迟必须先定义被测对象及失败条件，再选择
+搜索算法；逐点线性扫描既浪费GPU时间，也容易把配置上限、重算或缺失遥测误写成
+系统能力。

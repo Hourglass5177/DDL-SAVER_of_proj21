@@ -185,6 +185,27 @@ def test_server_command_uses_load_path_and_served_name():
     assert "--enable-prefix-caching" not in cmd
 
 
+def test_lmcache_command_enables_run_scoped_internal_metrics_ports():
+    cmd = _build_server_cmd(
+        model="Qwen/Qwen3-4B",
+        model_path="/models/qwen3-4b",
+        served_model_name="qwen-local",
+        port=18910,
+        max_model_len=1536,
+        gpu_util=0.65,
+        max_num_seqs=4,
+        connector_mode="lmcache-cpu",
+        lmcache_cpu_gb=1.5,
+        wsl=False,
+    )
+    config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
+    extra = config["kv_connector_extra_config"]
+
+    assert extra["lmcache.internal_api_server_enabled"] is True
+    assert extra["lmcache.internal_api_server_host"] == "127.0.0.1"
+    assert extra["lmcache.internal_api_server_port_start"] == 19910
+
+
 def test_mlt_requires_explicit_opt_in():
     cmd = _build_server_cmd(
         model="Qwen/Qwen3-4B",

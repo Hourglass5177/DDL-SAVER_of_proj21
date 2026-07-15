@@ -19,7 +19,7 @@ saver-offload 的 no_ghost_ftrl / no_admission 消融。正式矩阵必须先通
     --phase functional_gate    # 仅功能门禁
     --phase calibration         # 仅校准
     --phase matrix              # 仅正式矩阵
-    --phase expansion           # 仅上下文扩展
+    --phase expansion           # 已退役，会明确拒绝并指向新入口
     --phase all                 # 全部（默认）
 """
 
@@ -687,57 +687,12 @@ async def run_calibration(args: argparse.Namespace):
 
 
 async def run_expansion_sweep(args: argparse.Namespace):
-    """运行上下文扩展 sweep：四种模式，每个边界至少 3 次重复。"""
-    output_root = Path(args.output_root) / "expansion"
-    model_path = args.model_path
-    if args.workload_gpu_blocks is None:
-        raise RuntimeError(
-            "上下文扩展对照必须传 --workload-gpu-blocks，保证各模式压力一致"
-        )
-
-    modes = ["saver-offload", "lmcache-cpu", "apc", "native"]
-    context_lens = [1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384]
-    gpu = P_MID
-    out = OUT_SHORT
-
-    results = {}
-    for mode in modes:
-        print(f"\n[expansion] {mode}:")
-        max_ok = 0
-        for clen in context_lens:
-            ok_count = 0
-            for seed in SEEDS:
-                run_dir = output_root / f"{mode}_ctx{clen}_seed{seed}"
-                print(f"  ctx={clen} seed={seed} ...", end=" ", flush=True)
-                r = _run_single(args, mode, clen, gpu, out, "multi_round",
-                                seed, None, run_dir, model_path)
-                exact = r.get("validation", {}).get("exact_match")
-                ok = r.get("status") == "ok" and exact
-                print(f"{'OK' if ok else 'FAIL'}")
-
-                if ok:
-                    ok_count += 1
-
-            results[f"{mode}|{clen}"] = {
-                "mode": mode, "context_len": clen,
-                "ok_count": ok_count, "total": len(SEEDS),
-            }
-
-            if ok_count == 0:
-                break  # 更高 ctx 也会失败
-            if ok_count > 0:
-                max_ok = clen
-
-        print(f"[expansion] {mode}: max_ok_ctx={max_ok}")
-
-    # 保存结果
-    sweep_json = output_root / "expansion_results.json"
-    sweep_json.write_text(json.dumps({
-        "commit": _get_commit(),
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "gpu_util": gpu,
-        "results": results,
-    }, indent=2))
+    """Reject the retired single-request OOM sweep."""
+    raise RuntimeError(
+        "旧expansion阶段已退役。请使用"
+        "experiments/run_competition_metrics.py --phase capacity；"
+        "新方法固定单请求长度并搜索物理可复用KV工作集。"
+    )
 
 
 async def run_functional_gate(args: argparse.Namespace) -> bool:
@@ -821,6 +776,12 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.phase == "expansion":
+        raise SystemExit(
+            "旧expansion阶段已退役。请使用"
+            "experiments/run_competition_metrics.py --phase capacity。"
+        )
+
     if not Path(args.model_path).exists():
         print(f"ERROR: model path not found: {args.model_path}")
         sys.exit(1)
@@ -835,7 +796,7 @@ def main():
             await run_calibration(args)
         if args.phase in ("matrix", "all"):
             await run_matrix(args)
-        if args.phase in ("expansion", "all"):
+        if args.phase == "expansion":
             await run_expansion_sweep(args)
 
     asyncio.run(_run())

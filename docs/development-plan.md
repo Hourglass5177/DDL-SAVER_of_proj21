@@ -37,10 +37,11 @@
 
 ### P4：Benchmark和复现
 
-- `saver_bench.py`支持smoke、matrix、final-matrix、compression-matrix和expansion-sweep，模型ID、实际加载路径和served model name可分别配置。
+- `saver_bench.py`支持smoke、matrix、final-matrix和compression-matrix，模型ID、实际加载路径和served model name可分别配置。旧`expansion-sweep`已退役。
 - 单配置和smoke支持通过`--output-dir`落盘`single_result.json`、指标报告和请求样本，避免只依赖终端输出。
 - Workload覆盖prefix_reuse、tier_stress、multi_round、prefix_fork、recency_trap、hot_prefix_then_noise等场景。
-- 正式对比模式聚焦saver-v2、lmcache-cpu和native。vLLMAPC只作为vLLM内部机制背景，不纳入最终正式对比。
+- 四项核心指标由`experiments/run_competition_metrics.py`统一编排；吞吐使用Poisson到达和TTFT/E2E SLO约束的最大goodput，有效上下文使用固定请求长度的物理可复用工作集边界。
+- 正式对比模式覆盖主`saver-offload`、LMCache CPU、vLLM APC和无APC native；APC同时是GPU-only工作集基线。
 - `experiments/BENCHMARK_PITFALLS.md`记录AutoDL、vLLM、MLT、catalog、Ghost+FTRL和benchmark矩阵中的关键问题。
 
 ## 当前材料任务

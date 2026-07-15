@@ -481,7 +481,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 active_keys=frozenset(),
                 reservation=0,
                 direction="store",
-                start_ns=time.time_ns(),
+                start_ns=time.monotonic_ns(),
             )
             if self._coordinator is not None:
                 self._coordinator.update_ssd_stats(self.stats())
@@ -522,7 +522,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     active_keys=frozenset(),
                     reservation=0,
                     direction="store",
-                    start_ns=time.time_ns(),
+                    start_ns=time.monotonic_ns(),
                 )
                 if self._coordinator is not None:
                     self._coordinator.update_ssd_stats(self.stats())
@@ -544,7 +544,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 active_keys=frozenset(key_texts),
                 reservation=estimate,
                 direction="store",
-                start_ns=time.time_ns(),
+                start_ns=time.monotonic_ns(),
             )
             if self._coordinator is not None:
                 self._coordinator.update_ssd_stats(self.stats())
@@ -652,7 +652,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     active_keys=frozenset(),
                     reservation=0,
                     direction="load",
-                    start_ns=time.time_ns(),
+                    start_ns=time.monotonic_ns(),
                 )
                 if self._coordinator is not None:
                     self._coordinator.update_ssd_stats(self.stats())
@@ -666,7 +666,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 active_keys=frozenset(key_texts),
                 reservation=0,
                 direction="load",
-                start_ns=time.time_ns(),
+                start_ns=time.monotonic_ns(),
             )
             if self._coordinator is not None:
                 self._coordinator.update_ssd_stats(self.stats())
@@ -751,6 +751,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 )
                 del self._jobs[job_id]
                 finished.append(JobResult(job_id=job_id, success=outcome.success))
+                latency_s = (
+                    time.monotonic_ns() - pending.start_ns
+                ) / 1_000_000_000.0
                 if self._coordinator is not None:
                     completed = set(outcome.completed_keys) | set(
                         outcome.skipped_existing_keys
@@ -770,7 +773,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         )
                     self._coordinator.record_ssd_latency(
                         pending.direction,
-                        (time.time_ns() - pending.start_ns) / 1_000.0,
+                        latency_s * 1_000_000.0,
                     )
                     self._coordinator.update_ssd_stats(self.stats())
                 self._metrics.record(
@@ -789,6 +792,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     failure_code=outcome.failure_code,
                     failed_key=outcome.failed_key,
                     quarantined=outcome.quarantined,
+                    latency_s=latency_s,
                 )
         return finished
 
