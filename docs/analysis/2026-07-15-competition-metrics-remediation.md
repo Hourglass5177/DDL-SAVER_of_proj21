@@ -67,8 +67,11 @@ native、APC和LMCache各基线的配对比例，同时保留output/total-token�
 - `saver_bench.py --capacity-fillers`：固定请求长度的工作集probe；旧
   `--expansion-sweep`明确拒绝执行，防止继续生成错误结论。
 
-正式模式要求四个gate结果的workload、context、output、GPU利用率、统一block预算和
-filler预算完全一致。`--diagnostic`只调试编排，不可进入比赛材料。
+正式模式要求四个gate结果来自同一clean commit和逻辑模型，并分别证明对应物理
+能力。功能资格压力允许不同，且其性能不可横向比较；正式测点由单一编排器统一资源、
+trace和SLO。native命令显式传`--no-enable-prefix-caching`，防止vLLM版本默认值把
+APC混入零复用基线；native gate若观察到APC token会失败。`--diagnostic`只调试编排，
+不可进入比赛材料。
 
 ## 4. 本地验证与限制
 
@@ -83,7 +86,7 @@ filler预算完全一致。`--diagnostic`只调试编排，不可进入比赛材
   只有APC命中、没有LMCache retrieve的结果。
 
 WSL smoke只验证schema和功能路径，不是goodput、tier latency或容量边界的正式结论。
-原生Linux仍需以clean commit重跑四模式同配置门禁，再运行少量边界搜索。
+原生Linux仍需以clean commit重跑四模式功能资格门禁，再运行少量边界搜索。
 
 当前仍不能成立的结论：SAVER吞吐提升百分比、有效上下文扩展倍数、LMCache在压力
 workload下的物理外部命中率及多模型/多GPU结果。SLO值必须在正式测试前由团队按比赛场景固定，不能看到

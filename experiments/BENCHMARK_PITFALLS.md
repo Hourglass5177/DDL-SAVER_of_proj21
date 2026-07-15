@@ -650,3 +650,15 @@ clean原生Linux的`mlt-mode=auto`运行记录了`effective=mlt`、202个MLT D2H
 指标字段不等于指标证据。容量、吞吐和延迟必须先定义被测对象及失败条件，再选择
 搜索算法；逐点线性扫描既浪费GPU时间，也容易把配置上限、重算或缺失遥测误写成
 系统能力。
+
+## BUG 27: 功能资格配置与正式公平配置混用（2026-07-15）
+
+`tier_stress`在0.25 GiB LMCache CPU池中出现真实store，但单个2048-token KV前缀已
+接近或超过池容量，目标在recovery前被淘汰，因此只有APC token而没有physical
+retrieve。同时vLLM 0.23的native进程在未传正向开关时仍可能启用APC，旧runner把
+“没有传`--enable-prefix-caching`”误当成关闭。
+
+修复后native显式传`--no-enable-prefix-caching`且门禁要求APC token为0。四模式gate
+只证明各自功能资格，允许使用定点的tier压力和容量，不能比较gate性能；正式point
+仍由同一编排器统一模型、资源预算、trace、到达率和SLO。LMCache分配失败日志不能
+通过把APC命中改名为外部命中绕过，应提高资格池容量或改用能保留目标的定点workload。

@@ -111,14 +111,28 @@ def _validate_gate(mode: str, path: Path) -> dict[str, Any]:
             raise RuntimeError(f"LMCache gate lacks physical retrieve evidence: {path}")
     elif mode == "apc" and int(metrics.get("api_cache_hit_tokens", 0) or 0) <= 0:
         raise RuntimeError(f"APC gate lacks physical cached-token evidence: {path}")
+    elif (
+        mode == "native"
+        and int(metrics.get("api_cache_hit_tokens", 0) or 0) != 0
+    ):
+        raise RuntimeError(f"native gate unexpectedly exercised APC: {path}")
+    config = payload.get("config", {})
     return {
         "path": str(path),
         "run_id": payload.get("config", {}).get("run_id"),
         "commit": commit,
         "dirty": dirty,
         "exact_match": True,
-        "comparison_signature": {
-            key: payload.get("config", {}).get(key)
+        "model_identity": {
+            key: config.get(key)
+            for key in ("model", "model_path", "served_model_name")
+        },
+        # Qualification workloads may need mode-specific pressure: for
+        # example, SAVER must reach SSD while LMCache CPU must retain a
+        # recoverable prefix. Formal comparisons are made by this orchestrator
+        # with one shared args object, not by comparing gate timings.
+        "qualification_config": {
+            key: config.get(key)
             for key in (
                 "workload",
                 "context_len",
@@ -126,6 +140,10 @@ def _validate_gate(mode: str, path: Path) -> dict[str, Any]:
                 "gpu_util",
                 "workload_gpu_blocks",
                 "capacity_fillers",
+                "max_model_len",
+                "max_num_seqs",
+                "lmcache_cpu_gb",
+                "saver_ssd_gb",
             )
         },
         "kv_cache_hit": {
@@ -784,18 +802,16 @@ def main() -> None:
         if missing:
             raise SystemExit(f"formal run requires --gate-result for: {missing}")
         gates = {mode: _validate_gate(mode, gate_map[mode]) for mode in modes}
-        signatures = {
-            json.dumps(gate["comparison_signature"], sort_keys=True)
-            for gate in gates.values()
-        }
-        if len(signatures) != 1:
-            raise SystemExit(
-                "formal gate results must use the same workload, context, output, "
-                "GPU pressure, and filler budget"
-            )
         commits = {gate["commit"] for gate in gates.values()}
         if len(commits) != 1:
             raise SystemExit("formal gate results must come from the same clean commit")
+        logical_models = {
+            gate["model_identity"].get("model") for gate in gates.values()
+        }
+        if logical_models != {args.model}:
+            raise SystemExit(
+                "formal gates must qualify the requested logical model on one clean commit"
+            )
 
     report: dict[str, Any] = {
         "schema_version": "saver.competition-metrics.v1",

@@ -166,9 +166,11 @@ retrieve latency，但vLLM主`/metrics`不会自动汇聚。runner通过LMCache�
 
 ### 正式编排器
 
-先为四个模式各准备相同workload、context、output、GPU压力和filler预算的clean功能
-结果。SAVER结果还必须通过`functional_evidence_gate`并包含SSD load和CPU→GPU延迟
-样本。随后运行：
+先为四个模式各准备当前clean commit的功能资格结果。资格workload和tier容量允许按
+系统语义定点校准：SAVER必须通过`functional_evidence_gate`并包含SSD load和
+CPU→GPU延迟，LMCache必须有physical retrieve，APC必须有cached token，native必须
+显式关闭APC且cached token为0。资格结果的延迟和吞吐不能相互比较；正式公平性由
+下述编排器对所有模式统一模型、GPU预算、CPU预算、trace、到达率和SLO保证。随后运行：
 
 ```bash
 python experiments/run_competition_metrics.py \
@@ -190,7 +192,7 @@ Poisson到达发送请求，使用显式TTFT/E2E SLO，先指数扩大RPS再二�
 重复三次。正式报告在`competition_metrics.json`中同时保存门禁命中率/访问延迟、
 最大可持续RPS及增幅、最大有效工作集token及扩展倍数和所有point工件。
 
-`--diagnostic`只用于调试编排器，会跳过同配置功能结果要求，不能产生正式结论。
+`--diagnostic`只用于调试编排器，会跳过功能资格结果要求，不能产生正式结论。
 
 冷层容量也必须按当次工作集校准。2026-07-15的Qwen3-4B长输出门禁中，1 GiB SSD
 在约1.14 GB写入后淘汰目标并使恢复门禁失败，2 GiB在相同参数下完成三级恢复；这

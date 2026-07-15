@@ -713,6 +713,9 @@ def _build_server_cmd(
         return cmd
     elif connector_mode == "native":
         # Pure vLLM without APC or an external connector.
+        # vLLM releases may default APC on, so absence of the positive flag is
+        # not a stable no-cache baseline contract.
+        cmd.extend(["--no-enable-prefix-caching"])
         return cmd
     else:
         raise ValueError(f"Unknown connector_mode: {connector_mode}")
@@ -1788,6 +1791,10 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "context_len": args.context_len,
             "gpu_util": args.gpu_memory_utilization,
             "output_len": args.output_len,
+            "max_model_len": args.max_model_len,
+            "max_num_seqs": args.max_num_seqs,
+            "lmcache_cpu_gb": args.lmcache_cpu_gb,
+            "saver_ssd_gb": getattr(args, "saver_ssd_gb", None),
             "connector_mode": args.connector_mode,
             "workload": wl_type,
             "num_fillers": _total_fillers,

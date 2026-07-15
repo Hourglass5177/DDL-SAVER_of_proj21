@@ -183,6 +183,7 @@ def test_server_command_uses_load_path_and_served_name():
     assert cmd[cmd.index("--model") + 1] == "/models/qwen3-4b"
     assert cmd[cmd.index("--served-model-name") + 1] == "qwen-local"
     assert "--enable-prefix-caching" not in cmd
+    assert "--no-enable-prefix-caching" in cmd
 
 
 def test_lmcache_command_enables_run_scoped_internal_metrics_ports():

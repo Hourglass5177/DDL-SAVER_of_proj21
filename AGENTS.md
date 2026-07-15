@@ -47,6 +47,7 @@
 - vLLM canonical KV tensor 的 `torch.int8` 可只是底层字节页视图，不等于 FP8/int8 量化。MLT 必须从 `AttentionSpec` 读取逻辑 dtype、量化模式、page geometry 和布局后再建立零拷贝逻辑视图；没有量化配置证据不得把 storage dtype 写成 FP8 结论。
 - legacy `SAVERConnectorV2` 只能使用文档规定的单进程模式。新主路径使用 vLLM shared offload region，但 multiprocess、多 GPU、TP/PP、多 group 在明确矩阵通过前都属于未验证。
 - SAVER external hit 与 vLLM APC/internal `cached_tokens` 必须分开，二者不能互相作为证据。
+- `native`零复用基线必须显式关闭vLLM prefix caching，不能依赖版本默认值；观察到APC token的native运行判为无效。
 - 策略层只通过 `docs/policy-contract.md` 定义的 `PolicySignals` / `SAVERDecision` 请求动作，不直接修改 payload、索引、ref count 或异步任务状态。观测不到的信号使用 `None`，不得用伪造的 0 参与决策或结论。
 - 命中率必须使用物理 token counter，不能从 TTFT 反推。只有经过专用有效工作集边界实验验证后才能报告 context-extension ratio。
 - “平均访问延迟”必须同时保留用户可见的分阶段 TTFT/E2E，以及GPU→CPU、CPU→SSD、SSD→CPU、CPU→GPU成功任务的count/mean/p50/p95/p99；无样本写`N/A`，不能写成0。
@@ -58,6 +59,7 @@
 ## 4. 证据与 benchmark 规则
 
 - 每个结论都要记录环境、commit、模型、connector mode、workload、关键参数、重复次数、原始工件位置和已知限制。
+- 功能资格门禁可以按不同存储层的语义使用定点压力和容量，但其性能不得横向比较；正式性能对照必须由同一编排器统一模型、资源预算、trace、到达率和SLO。
 - 先报告绝对指标：cold/warm TTFT、吞吐、正确性、external hit block/token、上下文能力、CPU RSS、GPU 增量、SSD I/O、启动时间。比例不能掩盖更差的绝对值。
 - 按上下文长度和压力档位分层，不得只依赖总体均值。
 - 跨connector对照必须复用完全相同的请求集合和压力计划。根据各服务自己的`num_gpu_blocks`分别生成filler会使结果不可比；应先校准并显式传同一个`--workload-gpu-blocks`。

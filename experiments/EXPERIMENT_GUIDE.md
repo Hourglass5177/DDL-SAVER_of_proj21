@@ -117,7 +117,7 @@ python src/runtime/saver_bench.py [options]
 | 参数 | 说明 |
 |------|------|
 | `--wsl` | WSL2环境适配（自动检测） |
-| `--enable-prefix-caching` | 启用vLLM APC（apc/native模式用） |
+| `--enable-prefix-caching` | 显式启用vLLM APC；`apc`模式自动启用，`native`模式自动显式关闭 |
 | `--mlt-mode auto|on|off` | 新路径MLT策略：默认能力门禁、强制要求、明确关闭 |
 | `--enable-mlt` | 兼容别名；新路径等价于`--mlt-mode on` |
 
@@ -284,7 +284,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
    最终边界重复确认。单run的`throughput_ratio=N/A`是正确行为。
 5. 有效上下文固定单请求长度，按唯一filler数量搜索仍可物理复用的最大KV工作集；
    以APC GPU-only工作集为1.0x。探索点单次，边界三次，不逐级拉长单请求直到OOM。
-6. 正式编排器要求已有门禁且校验配置签名；`--diagnostic`结果不可进比赛图表。
+6. 正式编排器要求各模式都有当前clean commit的功能资格门禁；资格压力可因存储层语义不同而不同，不能比较其性能。正式point由编排器统一资源、trace和SLO；`--diagnostic`结果不可进比赛图表。
 
 ### 5.2 Workload设计原则
 

@@ -1,8 +1,10 @@
+import json
+
 import pytest
 from argparse import Namespace
 from pathlib import Path
 
-from experiments.run_competition_metrics import _build_vllm_bench_command
+from experiments.run_competition_metrics import _build_vllm_bench_command, _validate_gate
 from src.runtime.competition_metrics import (
     relative_improvement,
     search_integer_boundary,
@@ -86,3 +88,51 @@ def test_vllm_command_fixes_trace_arrivals_and_generation(tmp_path):
     assert command[command.index("--temperature") + 1] == "0"
     assert "--ignore-eos" in command
     assert command[command.index("--metric-percentiles") + 1] == "50,95,99"
+
+
+def _gate_payload(mode: str, *, api_tokens: int = 0) -> dict:
+    payload = {
+        "config": {
+            "connector_mode": mode,
+            "metrics_git_commit": "abc123",
+            "metrics_git_dirty": False,
+            "model": "Qwen/Qwen3-4B",
+            "model_path": "/models/qwen",
+            "served_model_name": "qwen3-4b",
+            "workload": "prefix_reuse",
+            "context_len": 2048,
+            "output_len": 16,
+            "gpu_util": 0.4,
+            "lmcache_cpu_gb": 4.0,
+        },
+        "phase": {"num_errors": 0},
+        "validation": {"exact_match": True},
+        "metrics": {
+            "cache_hit_valid": True,
+            "cache_eligible_tokens": 2048,
+            "cache_hit_metric_source": "api_cached_tokens",
+            "cache_hit_tokens": api_tokens,
+            "api_cache_hit_tokens": api_tokens,
+            "avg_ttft_cold_ms": 100.0,
+            "avg_ttft_warm_ms": 50.0,
+        },
+    }
+    return payload
+
+
+def test_native_gate_rejects_implicit_apc_hit(tmp_path):
+    path = tmp_path / "native.json"
+    path.write_text(json.dumps(_gate_payload("native", api_tokens=128)))
+
+    with pytest.raises(RuntimeError, match="unexpectedly exercised APC"):
+        _validate_gate("native", path)
+
+
+def test_gate_preserves_mode_specific_qualification_config(tmp_path):
+    path = tmp_path / "native.json"
+    path.write_text(json.dumps(_gate_payload("native")))
+
+    gate = _validate_gate("native", path)
+
+    assert gate["model_identity"]["model"] == "Qwen/Qwen3-4B"
+    assert gate["qualification_config"]["lmcache_cpu_gb"] == 4.0
