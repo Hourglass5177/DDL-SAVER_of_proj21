@@ -318,6 +318,25 @@ def _build_vllm_bench_command(
     ]
 
 
+def _cleanup_point_ssd(run_dir: Path, *, retain: bool) -> None:
+    """Remove reproducible KV payloads after preserving point evidence."""
+    ssd_root = run_dir / "ssd"
+    marker = {
+        "path": str(ssd_root),
+        "existed": ssd_root.exists(),
+        "retained": bool(retain),
+        "removed": False,
+        "error": "",
+    }
+    if ssd_root.exists() and not retain:
+        try:
+            shutil.rmtree(ssd_root)
+            marker["removed"] = True
+        except OSError as exc:
+            marker["error"] = f"{type(exc).__name__}: {exc}"
+    _atomic_json(run_dir / "ssd_payload_cleanup.json", marker)
+
+
 def _run_goodput_point(
     args: argparse.Namespace,
     mode: str,
@@ -453,8 +472,12 @@ def _run_goodput_point(
         _atomic_json(run_dir / "point_result.json", result)
         return result
     finally:
-        if server is not None:
-            _terminate_owned_server(server)
+        try:
+            if server is not None:
+                _terminate_owned_server(server)
+        finally:
+            if mode == "saver-offload":
+                _cleanup_point_ssd(run_dir, retain=args.retain_point_ssd)
 
 
 def _median_for_rate(
@@ -770,6 +793,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--port-base", type=int, default=19100)
     parser.add_argument("--point-timeout-s", type=int, default=900)
     parser.add_argument("--settle-seconds", type=float, default=2.0)
+    parser.add_argument(
+        "--retain-point-ssd",
+        action="store_true",
+        help="retain multi-GiB SAVER SSD payloads after each goodput point",
+    )
     parser.add_argument("--num-prompts", type=int, default=64)
     parser.add_argument("--num-warmups", type=int, default=4)
     parser.add_argument("--num-prefixes", type=int, default=16)

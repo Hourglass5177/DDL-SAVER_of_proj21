@@ -4,7 +4,11 @@ import pytest
 from argparse import Namespace
 from pathlib import Path
 
-from experiments.run_competition_metrics import _build_vllm_bench_command, _validate_gate
+from experiments.run_competition_metrics import (
+    _build_vllm_bench_command,
+    _cleanup_point_ssd,
+    _validate_gate,
+)
 from src.runtime.competition_metrics import (
     relative_improvement,
     search_integer_boundary,
@@ -88,6 +92,22 @@ def test_vllm_command_fixes_trace_arrivals_and_generation(tmp_path):
     assert command[command.index("--temperature") + 1] == "0"
     assert "--ignore-eos" in command
     assert command[command.index("--metric-percentiles") + 1] == "50,95,99"
+
+
+def test_point_ssd_cleanup_preserves_marker_and_structured_results(tmp_path):
+    ssd = tmp_path / "ssd" / "namespace"
+    ssd.mkdir(parents=True)
+    (ssd / "payload.bin").write_bytes(b"payload")
+    result = tmp_path / "point_result.json"
+    result.write_text("{}", encoding="utf-8")
+
+    _cleanup_point_ssd(tmp_path, retain=False)
+
+    assert not (tmp_path / "ssd").exists()
+    assert result.is_file()
+    marker = json.loads((tmp_path / "ssd_payload_cleanup.json").read_text())
+    assert marker["removed"] is True
+    assert marker["retained"] is False
 
 
 def _gate_payload(mode: str, *, api_tokens: int = 0) -> dict:
