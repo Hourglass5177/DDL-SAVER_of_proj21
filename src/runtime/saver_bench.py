@@ -1285,8 +1285,10 @@ def _delta_lmcache_metrics(before: dict, after: dict) -> dict[str, Any]:
         "available": True,
         "source": "lmcache_prometheus_delta",
         "selected_port": after.get("selected_port"),
+        "available_ports": after.get("available_ports", []),
         "other_available_ports": after.get("other_available_ports", []),
         "partial_failures": after.get("partial_failures", []),
+        "field_ports": after.get("field_ports", {}),
     }
     for field in fields:
         result[field] = max(
@@ -1305,20 +1307,36 @@ def _delta_lmcache_metrics(before: dict, after: dict) -> dict[str, Any]:
 def _combine_lmcache_snapshots(
     snapshots: list[dict[str, Any]], failures: list[str]
 ) -> dict[str, Any]:
-    """Select one registry snapshot; scheduler/worker may share a process."""
+    """Merge role registries without double-counting shared collectors."""
     if not snapshots:
         return {"available": False, "reason": "; ".join(failures)}
-    selected = max(snapshots, key=lambda snapshot: int(snapshot["port"]))
+    fields = (
+        "requested_tokens",
+        "hit_tokens",
+        "vllm_hit_tokens",
+        "prompt_tokens",
+        "retrieve_count",
+        "retrieve_time_s",
+        "retrieve_to_gpu_count",
+        "retrieve_to_gpu_time_s",
+    )
+    ports = sorted(int(snapshot["port"]) for snapshot in snapshots)
     combined: dict[str, Any] = {
-        **selected,
-        "source": "lmcache_worker_internal_api_prometheus",
-        "selected_port": selected["port"],
-        "other_available_ports": [
-            snapshot["port"] for snapshot in snapshots if snapshot is not selected
-        ],
+        "available": True,
+        "source": "lmcache_role_registry_max_prometheus",
+        "selected_port": None,
+        "available_ports": ports,
+        "other_available_ports": ports,
         "partial_failures": failures,
+        "field_ports": {},
     }
-    combined.pop("port", None)
+    for field in fields:
+        selected = max(
+            snapshots,
+            key=lambda snapshot: float(snapshot.get(field, 0.0) or 0.0),
+        )
+        combined[field] = float(selected.get(field, 0.0) or 0.0)
+        combined["field_ports"][field] = int(selected["port"])
     return combined
 
 

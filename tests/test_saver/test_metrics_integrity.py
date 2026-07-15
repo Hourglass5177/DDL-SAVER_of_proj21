@@ -200,15 +200,28 @@ lmcache:time_to_retrieve_sum{worker=\"0\"} 0.05
     assert merged.cache_hit_valid is True
 
 
-def test_lmcache_shared_registry_ports_are_not_double_counted():
-    scheduler = {"available": True, "port": 19910, "hit_tokens": 64.0}
-    worker = {"available": True, "port": 19911, "hit_tokens": 64.0}
+def test_lmcache_role_registries_use_fieldwise_max_without_double_counting():
+    scheduler = {
+        "available": True,
+        "port": 19910,
+        "hit_tokens": 64.0,
+        "retrieve_count": 0.0,
+    }
+    worker = {
+        "available": True,
+        "port": 19911,
+        "hit_tokens": 0.0,
+        "retrieve_count": 2.0,
+    }
 
     combined = _combine_lmcache_snapshots([scheduler, worker], [])
 
-    assert combined["selected_port"] == 19911
-    assert combined["other_available_ports"] == [19910]
+    assert combined["selected_port"] is None
+    assert combined["available_ports"] == [19910, 19911]
     assert combined["hit_tokens"] == 64.0
+    assert combined["retrieve_count"] == 2.0
+    assert combined["field_ports"]["hit_tokens"] == 19910
+    assert combined["field_ports"]["retrieve_count"] == 19911
 
 
 def test_system_metrics_cover_current_process_tree():

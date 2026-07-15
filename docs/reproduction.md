@@ -158,8 +158,9 @@ context-extension；HTTP 400或启动容量检查失败必须归为配置/活跃
 
 当前固定的LMCache版本在worker内部Prometheus registry暴露物理`num_hit_tokens`和
 retrieve latency，但vLLM主`/metrics`不会自动汇聚。runner通过LMCache公开配置启用
-仅监听`127.0.0.1`的内部只读metrics API，单卡优先选择worker registry并取workload
-前后差值，scheduler端口只作fallback，不能把共享registry的两个端口相加；lookup token
+仅监听`127.0.0.1`的内部只读metrics API。scheduler和worker可能共享collector，也可能
+分别更新lookup/retrieve字段，因此runner对每个累计字段取两端口最大值后计算workload
+前后差值，绝不把两个端口相加；lookup token
 和vLLM APC token分别保留，不能冒充物理retrieve。正式LMCache
 门禁要求physical hit和retrieve count均非零；可用计数器测得的0%与接口不可用N/A
 是两种不同结果。

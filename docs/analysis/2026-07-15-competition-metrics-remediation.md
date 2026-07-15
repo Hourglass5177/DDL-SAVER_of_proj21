@@ -61,8 +61,9 @@ native、APC和LMCache各基线的配对比例，同时保留output/total-token�
 - `src/runtime/competition_metrics.py`：可测试的指数建区间、二分和边界确认算法。
 - `experiments/run_competition_metrics.py`：正式门禁校验、vLLM Poisson goodput搜索、
   有效工作集搜索、配对增幅和结构化工件。
-- LMCache 0.4.7通过公开内部metrics API采集worker Prometheus前后差值，scheduler端口
-  只作fallback，避免同进程共享registry重复计数；物理retrieve token、APC token和
+- LMCache 0.4.7通过公开内部metrics API采集Prometheus前后差值；scheduler/worker
+  registry按字段取累计最大值而不相加，既避免共享collector重复计数，也保留角色分工
+  的lookup/retrieve字段；物理retrieve token、APC token和
   lookup token分账，容量搜索不再默认排除LMCache。
 - `saver_bench.py --capacity-fillers`：固定请求长度的工作集probe；旧
   `--expansion-sweep`明确拒绝执行，防止继续生成错误结论。
