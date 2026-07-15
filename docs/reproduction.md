@@ -148,7 +148,7 @@ context-extension；HTTP 400或启动容量检查失败必须归为配置/活跃
 |---|---|---|
 | KV缓存命中率 | 物理命中token / 本次测量prompt token；SAVER只取成功CPU→GPU token | TTFT反推、分子大于分母、请求错误、来源不明 |
 | 平均访问延迟 | cold/recovery TTFT与E2E；四级迁移成功batch的mean/p50/p95/p99 | 无样本写0、混入pressure请求、只报策略EWMA |
-| 有效上下文扩展 | 固定单请求长度下最大可物理复用KV工作集token / APC同口径上限 | 单请求OOM sweep、重算冒充命中、未确认边界 |
+| 有效上下文扩展 | 固定单请求长度下整个循环工作集均可物理复用的最大token / APC同口径上限 | 单请求OOM sweep、只恢复一个热点、重算冒充命中、未确认或右删失边界 |
 | 吞吐率提升 | SLO约束下SAVER最大可持续goodput相对配对基线的增幅 | 单次绝对tok/s、不同trace、错误请求、无物理恢复 |
 
 单配置`throughput_ratio`和`context_extension_factor`正常情况下为`null`。前者只有
@@ -190,8 +190,12 @@ python experiments/run_competition_metrics.py \
 
 吞吐阶段调用当前环境的官方`vllm bench serve`：固定prefix-repetition trace，以
 Poisson到达发送请求，使用显式TTFT/E2E SLO，先指数扩大RPS再二分搜索，最终边界
-重复两次。容量阶段固定单请求长度，对SAVER、LMCache和APC搜索唯一filler数量；探索点只跑一次，最终边界
-重复三次。正式报告在`competition_metrics.json`中同时保存门禁命中率/访问延迟、
+重复两次。容量阶段使用`working_set_reuse`固定单请求长度，对同一组唯一前缀执行冷填充、
+预热回放和测量回放；每个测量回放请求都必须达到`--capacity-hit-fraction`（默认95%）
+的API physical cached-token覆盖率，全部输出逐一exact，且SAVER/LMCache另存external来源
+证据。探索点只跑一次，最终边界重复三次。若搜索上限仍通过，结果只能作为容量下界，
+`effective_context_tokens`和扩展倍数保持N/A，不能把`--max-fillers`当作真实上限。
+正式报告在`competition_metrics.json`中同时保存门禁命中率/访问延迟、
 最大可持续RPS及增幅、最大有效工作集token及扩展倍数和所有point工件。
 
 `--diagnostic`只用于调试编排器，会跳过功能资格结果要求，不能产生正式结论。
@@ -210,6 +214,7 @@ deferred请求数和物理命中，不能把反复搬运或runner超时当作吞
 | workload | 说明 |
 |----------|------|
 | prefix_reuse | 基础正确性（warmup→GPU reference→fill→recovery） |
+| working_set_reuse | 容量边界（唯一前缀集合冷填充→预热回放→全量测量回放） |
 | tier_stress | 三级全链路（warmup→GPU reference→三级压力→recovery） |
 | multi_round | GPU reference后进行5轮学习（Ghost+FTRL累积反馈） |
 | prefix_fork | 分叉模式（保护共享前缀） |

@@ -585,9 +585,41 @@ def _read_working_set_tokens(run_dir: Path) -> int | None:
     pressure = [sample for sample in samples if sample.get("metric_role") == "pressure"]
     if not cold:
         return None
-    return int(cold[0].get("prompt_tokens", 0)) + sum(
+    return sum(int(sample.get("prompt_tokens", 0)) for sample in cold) + sum(
         int(sample.get("prompt_tokens", 0)) for sample in pressure
     )
+
+
+def _read_capacity_recovery_coverage(run_dir: Path) -> dict[str, Any]:
+    path = run_dir / "request_samples.jsonl"
+    if not path.is_file():
+        return {
+            "request_count": 0,
+            "prompt_tokens": 0,
+            "cached_tokens": 0,
+            "mean_fraction": None,
+            "min_fraction": None,
+        }
+    samples = [json.loads(line) for line in path.read_text().splitlines() if line]
+    recovery = [
+        sample for sample in samples if sample.get("metric_role") == "recovery"
+    ]
+    fractions = [
+        int(sample.get("cached_tokens", 0) or 0)
+        / max(1, int(sample.get("prompt_tokens", 0) or 0))
+        for sample in recovery
+    ]
+    return {
+        "request_count": len(recovery),
+        "prompt_tokens": sum(
+            int(sample.get("prompt_tokens", 0) or 0) for sample in recovery
+        ),
+        "cached_tokens": sum(
+            int(sample.get("cached_tokens", 0) or 0) for sample in recovery
+        ),
+        "mean_fraction": statistics.mean(fractions) if fractions else None,
+        "min_fraction": min(fractions) if fractions else None,
+    }
 
 
 def _capacity_reuse_source(recovery_cached: int, external: int) -> str | None:
@@ -620,7 +652,7 @@ def _build_capacity_command(
         "--connector-mode",
         mode,
         "--workload",
-        "prefix_reuse",
+        "working_set_reuse",
         "--context-len",
         str(args.context_len),
         "--output-len",
@@ -683,6 +715,7 @@ def _run_capacity_point(
         recovery_cached = int(
             payload.get("validation", {}).get("recovery_cached_tokens", 0) or 0
         )
+        recovery_coverage = _read_capacity_recovery_coverage(run_dir)
         external = int(
             payload.get("metrics", {}).get("external_cache_hit_tokens", 0) or 0
         )
@@ -690,13 +723,21 @@ def _run_capacity_point(
         demote_count = int(saver.get("demote_count", 0) or 0)
         promote_count = int(saver.get("promote_count", 0) or 0)
         reuse_source = _capacity_reuse_source(recovery_cached, external)
-        physical_reuse = reuse_source is not None
+        min_recovery_fraction = recovery_coverage.get("min_fraction")
+        physical_reuse = (
+            reuse_source is not None
+            and recovery_coverage.get("request_count") == fillers
+            and min_recovery_fraction is not None
+            and float(min_recovery_fraction) >= args.capacity_hit_fraction
+        )
         passed = process.returncode == 0 and exact and errors == 0 and physical_reuse
         reason = ""
         if not passed:
             reason = (
                 f"exit={process.returncode}, exact={exact}, errors={errors}, "
-                f"recovery_cached={recovery_cached}, external={external}"
+                f"recovery_cached={recovery_cached}, external={external}, "
+                f"recovery_requests={recovery_coverage.get('request_count')}/{fillers}, "
+                f"min_hit_fraction={min_recovery_fraction}"
             )
         point = {
             "schema_version": "saver.effective-context.v1",
@@ -709,6 +750,8 @@ def _run_capacity_point(
             "recovery_cached_tokens": recovery_cached,
             "external_hit_tokens": external,
             "physical_reuse_source": reuse_source,
+            "recovery_coverage": recovery_coverage,
+            "required_min_hit_fraction": args.capacity_hit_fraction,
             "saver_demote_count": demote_count,
             "saver_promote_count": promote_count,
             "saver_reuse_tier": (
@@ -782,10 +825,16 @@ def run_capacity(args: argparse.Namespace, modes: list[str], root: Path) -> dict
             int(statistics.median(point["working_set_tokens"] for point in matching))
             if matching else None
         )
+        boundary_censored = (
+            boundary.max_passing is not None and boundary.first_failing is None
+        )
         summaries[mode] = {
             "search": boundary.to_dict(),
-            "max_reusable_fillers": max_fillers,
-            "effective_context_tokens": working_set,
+            "boundary_censored": boundary_censored,
+            "max_reusable_fillers": None if boundary_censored else max_fillers,
+            "effective_context_tokens": None if boundary_censored else working_set,
+            "reusable_fillers_lower_bound": max_fillers,
+            "effective_context_tokens_lower_bound": working_set,
             "boundary_physical_reuse_sources": sorted({
                 str(point["physical_reuse_source"])
                 for point in matching
@@ -877,6 +926,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--max-fillers", type=int, default=256)
     parser.add_argument("--filler-resolution", type=int, default=1)
     parser.add_argument("--capacity-confirmations", type=int, default=3)
+    parser.add_argument("--capacity-hit-fraction", type=float, default=0.95)
     parser.add_argument("--capacity-baseline", default="apc")
     return parser.parse_args()
 
@@ -885,8 +935,10 @@ def main() -> None:
     args = _parse_args()
     if args.context_len <= args.suffix_len:
         raise SystemExit("--context-len must exceed --suffix-len")
+    if not 0 < args.capacity_hit_fraction <= 1:
+        raise SystemExit("--capacity-hit-fraction must be in (0, 1]")
     modes = _parse_modes(args.modes)
-    if args.throughput_baseline not in modes:
+    if args.phase in {"throughput", "all"} and args.throughput_baseline not in modes:
         raise SystemExit("throughput baseline must be included in --modes")
     root = Path(args.output_root).expanduser().resolve()
     if root.exists() and any(root.iterdir()):

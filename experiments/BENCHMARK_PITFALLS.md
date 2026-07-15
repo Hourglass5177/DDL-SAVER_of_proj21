@@ -651,6 +651,27 @@ clean原生Linux的`mlt-mode=auto`运行记录了`effective=mlt`、202个MLT D2H
 搜索算法；逐点线性扫描既浪费GPU时间，也容易把配置上限、重算或缺失遥测误写成
 系统能力。
 
+## BUG 30: 用单热点保留距离冒充工作集容量（2026-07-15）
+
+### 症状
+
+旧容量搜索先写入一个target，再用大量唯一filler施压，最后只验证target能否恢复。
+策略可以保护这一个热点，同时淘汰绝大多数filler；把全部filler token计入“可复用
+工作集”会系统性高估容量。若人为`max-fillers`仍通过，旧摘要还会把搜索上限写成最大值。
+
+### 修复
+
+- `working_set_reuse`对同一组唯一前缀执行冷填充、预热回放和全量测量回放；
+- 每个测量回放请求分别检查physical cached-token覆盖率，任何一个低于固定阈值即失败；
+- reference/recovery输出按前缀逐一exact，不能只比较最后一个请求；
+- SAVER/LMCache保留external token和SSD事件作为层级来源证据；
+- 没有找到失败点时标记right-censored，只报告容量下界，扩展倍数为N/A。
+
+### 教训
+
+缓存“仍能找回一个被保护对象”和“能复用整个工作集”是不同命题。容量基准必须让
+判定覆盖工作集中的每个对象，并明确处理搜索上限截断。
+
 ## BUG 27: 功能资格配置与正式公平配置混用（2026-07-15）
 
 `tier_stress`在0.25 GiB LMCache CPU池中出现真实store，但单个2048-token KV前缀已

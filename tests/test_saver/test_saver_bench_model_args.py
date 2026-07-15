@@ -25,6 +25,7 @@ from src.integration.vllm.saver_workload import (
     build_multi_round_workload,
     build_prefix_reuse_workload,
     build_tier_stress_workload,
+    build_working_set_reuse_workload,
 )
 
 
@@ -78,6 +79,72 @@ def test_workload_validation_records_both_cached_boundaries(monkeypatch):
     assert result["validation"]["reference_cached_tokens"] == 128
     assert result["validation"]["recovery_cached_tokens"] == 128
     assert result["validation"]["cold_matches_reference"] is False
+
+
+def test_working_set_validation_checks_every_replayed_prefix(monkeypatch):
+    workload = SAVERWorkload(
+        name="working-set-reuse",
+        target_prompt="a",
+        phases=[
+            WorkloadPhase("capacity_warmup", ["a", "b"], [0, 0]),
+            WorkloadPhase("reference", ["a", "b"], [1, 1]),
+            WorkloadPhase(
+                "capacity_recovery", ["a", "b"], [1, 1], validate_output=True
+            ),
+        ],
+    )
+    responses = iter(
+        [
+            ("cold-a", 0),
+            ("cold-b", 0),
+            ("answer-a", 120),
+            ("answer-b", 120),
+            ("answer-a", 120),
+            ("wrong-b", 120),
+        ]
+    )
+
+    async def fake_send_request(*_args, **_kwargs):
+        output, cached = next(responses)
+        return {
+            "success": True,
+            "output_text": output,
+            "cached_tokens": cached,
+            "prompt_tokens": 128,
+            "output_tokens": 16,
+            "ttft_s": 0.01,
+            "e2el_s": 0.02,
+        }
+
+    class Metrics:
+        def record_request(self, **_kwargs):
+            return None
+
+    monkeypatch.setattr(saver_bench, "_send_request", fake_send_request)
+    result = asyncio.run(
+        _run_workload_phases(None, "http://unused", workload, "model", 16, Metrics())
+    )
+
+    assert result["validation"]["exact_match"] is False
+    assert result["validation"]["exact_match_count"] == 1
+    assert result["validation"]["mismatch_indices"] == [1]
+    assert result["validation"]["recovery_cached_tokens"] == 240
+
+
+def test_working_set_workload_replays_the_complete_prefix_set():
+    workload = build_working_set_reuse_workload(
+        context_tokens=256, num_prefixes=3, seed=41
+    )
+
+    assert workload.name == "working-set-reuse"
+    assert [phase.name for phase in workload.phases] == [
+        "capacity_warmup",
+        "reference",
+        "capacity_recovery",
+    ]
+    assert workload.phases[0].prompts == workload.phases[1].prompts
+    assert workload.phases[1].prompts == workload.phases[2].prompts
+    assert len(set(workload.phases[0].prompts)) == 3
 
 
 def test_default_benchmark_config_uses_primary_offload_path():

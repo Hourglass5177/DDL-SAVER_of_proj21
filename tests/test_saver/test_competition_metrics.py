@@ -9,6 +9,7 @@ from experiments.run_competition_metrics import (
     _build_vllm_bench_command,
     _capacity_reuse_source,
     _cleanup_point_ssd,
+    _read_capacity_recovery_coverage,
     _validate_gate,
 )
 from src.runtime.competition_metrics import (
@@ -145,6 +146,25 @@ def test_capacity_reuse_is_monotonic_across_gpu_and_external_tiers():
     assert _capacity_reuse_source(recovery_cached=0, external=128) == "external"
     assert _capacity_reuse_source(recovery_cached=128, external=128) == "external"
     assert _capacity_reuse_source(recovery_cached=0, external=0) is None
+
+
+def test_capacity_coverage_uses_every_recovery_request(tmp_path):
+    samples = [
+        {"metric_role": "cold", "prompt_tokens": 100, "cached_tokens": 0},
+        {"metric_role": "recovery", "prompt_tokens": 100, "cached_tokens": 96},
+        {"metric_role": "recovery", "prompt_tokens": 200, "cached_tokens": 180},
+    ]
+    (tmp_path / "request_samples.jsonl").write_text(
+        "".join(json.dumps(sample) + "\n" for sample in samples), encoding="utf-8"
+    )
+
+    coverage = _read_capacity_recovery_coverage(tmp_path)
+
+    assert coverage["request_count"] == 2
+    assert coverage["cached_tokens"] == 276
+    assert coverage["prompt_tokens"] == 300
+    assert coverage["mean_fraction"] == pytest.approx(0.93)
+    assert coverage["min_fraction"] == pytest.approx(0.90)
 
 
 def _gate_payload(mode: str, *, api_tokens: int = 0) -> dict:

@@ -1560,6 +1560,10 @@ async def _run_workload_phases(
     reference_cached_tokens = 0
     recovery_output = ""
     recovery_cached_tokens = 0
+    capacity_reference_outputs: list[str] = []
+    capacity_recovery_outputs: list[str] = []
+    capacity_recovery_cached_tokens = 0
+    capacity_recovery_prompt_tokens = 0
     all_results: list[dict] = []
 
     for phase_idx, phase in enumerate(workload.phases):
@@ -1603,9 +1607,15 @@ async def _run_workload_phases(
                     reference_output = r["output_text"]
                     reference_phase = phase.name
                     reference_cached_tokens = int(actual_cached or 0)
+                    if workload.name == "working-set-reuse":
+                        capacity_reference_outputs.append(r["output_text"])
                 if phase.validate_output:
                     recovery_output = r["output_text"]
                     recovery_cached_tokens = int(actual_cached or 0)
+                    if workload.name == "working-set-reuse":
+                        capacity_recovery_outputs.append(r["output_text"])
+                        capacity_recovery_cached_tokens += int(actual_cached or 0)
+                        capacity_recovery_prompt_tokens += int(r["prompt_tokens"] or 0)
             else:
                 err_msg = r.get("error", "unknown")
                 # Log first few errors for diagnosis
@@ -1625,7 +1635,36 @@ async def _run_workload_phases(
     print(flush=True)  # newline after per-request dots
     # Validate output correctness
     validation = {}
-    if reference_output and recovery_output:
+    if workload.name == "working-set-reuse":
+        pair_count = min(
+            len(capacity_reference_outputs), len(capacity_recovery_outputs)
+        )
+        mismatches = [
+            index
+            for index in range(pair_count)
+            if capacity_reference_outputs[index] != capacity_recovery_outputs[index]
+        ]
+        expected_count = sum(
+            len(phase.prompts) for phase in workload.phases if phase.validate_output
+        )
+        exact = (
+            pair_count == len(capacity_reference_outputs)
+            == len(capacity_recovery_outputs)
+            == expected_count
+            and pair_count > 0
+            and not mismatches
+        )
+        validation = {
+            "match": exact,
+            "exact_match": exact,
+            "reference_count": len(capacity_reference_outputs),
+            "recovery_count": len(capacity_recovery_outputs),
+            "exact_match_count": pair_count - len(mismatches),
+            "mismatch_indices": mismatches[:16],
+            "recovery_cached_tokens": capacity_recovery_cached_tokens,
+            "recovery_prompt_tokens": capacity_recovery_prompt_tokens,
+        }
+    elif reference_output and recovery_output:
         validation = _validate_output(
             warmup_output=reference_output,
             recovery_output=recovery_output,
@@ -1719,6 +1758,21 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             context_len=args.context_len,
             num_hot_rounds=3,
             num_noise=6,
+            seed=args.seed,
+        )
+
+    elif wl_type == 'working_set_reuse':
+        from src.integration.vllm.saver_workload import (
+            build_working_set_reuse_workload,
+        )
+        explicit_prefixes = getattr(args, "capacity_fillers", None)
+        if explicit_prefixes is None or int(explicit_prefixes) <= 0:
+            raise ValueError(
+                "working_set_reuse requires a positive --capacity-fillers"
+            )
+        workload = build_working_set_reuse_workload(
+            context_tokens=args.context_len,
+            num_prefixes=int(explicit_prefixes),
             seed=args.seed,
         )
 
@@ -2724,7 +2778,7 @@ def _parse_args():
     p.add_argument("--tag", type=str, default="")
     p.add_argument("--output-dir", type=str, default="")
     p.add_argument("--workload", type=str, default=None,
-                   choices=["prefix_reuse", "tier_stress", "prefix_bomb", "anchor_loop",
+                   choices=["prefix_reuse", "working_set_reuse", "tier_stress", "prefix_bomb", "anchor_loop",
                             "multi_round", "prefix_fork", "recency_trap", "hot_prefix_then_noise"])
     p.add_argument("--ablation", choices=_ABLATION_MODES, default=None,
                    help="Disable one implemented component for an ablation run")

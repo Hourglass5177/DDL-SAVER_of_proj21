@@ -494,6 +494,45 @@ def build_prefix_reuse_workload(
 # W2: tier_stress — GPU → CPU → SSD full migration chain
 # ═══════════════════════════════════════════════════════════════════════
 
+def build_working_set_reuse_workload(
+    *,
+    context_tokens: int = 2048,
+    num_prefixes: int = 1,
+    seed: int = 42,
+) -> SAVERWorkload:
+    """Build a cyclic working-set probe that validates every unique prefix."""
+    if num_prefixes <= 0:
+        raise ValueError("num_prefixes must be positive")
+    prompts = [
+        _unique_filler(context_tokens, seed=seed + 10_000 + index)
+        for index in range(num_prefixes)
+    ]
+    return SAVERWorkload(
+        name="working-set-reuse",
+        phases=[
+            WorkloadPhase(
+                name="capacity_warmup",
+                prompts=prompts,
+                expected_cache_hits=[0] * num_prefixes,
+            ),
+            WorkloadPhase(
+                name="reference",
+                prompts=prompts,
+                expected_cache_hits=[1] * num_prefixes,
+                min_delay_s=0.5,
+            ),
+            WorkloadPhase(
+                name="capacity_recovery",
+                prompts=prompts,
+                expected_cache_hits=[1] * num_prefixes,
+                min_delay_s=0.5,
+                validate_output=True,
+            ),
+        ],
+        target_prompt=prompts[0],
+    )
+
+
 def build_tier_stress_workload(
     *,
     gpu_util: float = 0.45,

@@ -273,17 +273,19 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
 正式入口为`experiments/run_competition_metrics.py`，不要再运行旧
 `saver_bench.py --expansion-sweep`。
 
-1. 四模式先用同一workload、context、output、GPU压力和filler预算生成clean
-   `single_result.json`；SAVER必须通过完整物理三级门禁。
+1. 四模式先按各自缓存语义生成当前clean commit的资格`single_result.json`；资格配置
+   只证明功能，不能比较性能。SAVER必须通过完整物理三级门禁。
 2. KV命中率读取明确source的物理token分子和prompt-token分母。SAVER的run级事件
    不强行归属到单个warm请求，因此warm-only字段可以为N/A。
 3. 平均访问延迟同时检查cold/recovery TTFT/E2E和四段tier latency分布；count=0时
    mean/p50/p95/p99必须为N/A。
 4. 吞吐使用`vllm bench serve`的prefix-repetition固定trace、Poisson到达和显式
    TTFT/E2E SLO。指数扩大RPS建立成功/失败区间，再二分定位最大可持续goodput；
-   最终边界重复确认。单run的`throughput_ratio=N/A`是正确行为。
-5. 有效上下文固定单请求长度，按唯一filler数量搜索仍可物理复用的最大KV工作集；
-   以APC GPU-only工作集为1.0x。探索点单次，边界三次，不逐级拉长单请求直到OOM。
+5. 有效上下文使用`working_set_reuse`循环回放整个唯一前缀集合。容量点要求每个恢复
+   请求的physical cached-token覆盖率达到固定阈值且逐请求输出exact；只验证一个热点
+   前缀的保留距离不算工作集容量。固定单请求长度，按唯一前缀数量指数建区间并二分，
+   以APC GPU-only工作集为1.0x；探索点单次、边界三次。搜索上限仍通过时只能报告
+   下界，不能计算扩展倍数，也不逐级拉长单请求直到OOM。
 6. 正式编排器要求各模式都有当前clean commit的功能资格门禁；资格压力可因存储层语义不同而不同，不能比较其性能。正式point由编排器统一资源、trace和SLO；`--diagnostic`结果不可进比赛图表。
 
 ### 5.2 Workload设计原则
