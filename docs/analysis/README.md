@@ -4,6 +4,8 @@
 
 | 文件 | 用途 | 状态 |
 |---|---|---|
+| `2026-07-15-native-metrics-calibration.md` | 四模式资格、固定SLO校准和并发promotion活锁修复 | 当前原生校准证据；正式边界待续 |
+| `2026-07-15-competition-metrics-remediation.md` | 四项比赛指标定义、采集和边界搜索方法 | 当前指标合同 |
 | `2026-07-15-recovery-benchmark-audit.md` | 恢复正确性基准、跨模式公平性和旧pre-LJX结论复核 | 当前benchmark方法审计，原生定向门禁已通过 |
 | `2026-07-13-system-audit.md` | 当前完整系统审计、问题编号、整改方案和验收矩阵 | 主审计报告 |
 | `2026-07-14-native-p0-clean-rerun.md` | clean原生Linux三级链路、持久化/corruption与MLT事件复核 | 历史run及Codex纠偏 |

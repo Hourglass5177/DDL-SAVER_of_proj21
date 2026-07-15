@@ -41,6 +41,12 @@ run-scoped process-sharded JSONL metrics
 
 读取先把同一promotion job的全部block解码、校验并暂存；任一block失败时不修改CPU目标。全部校验成功后才写入CPU共享区。LRU容量按实际文件字节计算，活跃或受保护key不能被删除；重启时清理半写临时文件、删除失效索引并校验孤儿文件。
 
+vLLM要求一个外部prefix的全部block同时在CPU primary ready后才会提交GPU load。当多个
+请求的promotion总工作集超过CPU池时，直接并发promotion可能互相驱逐并活锁。SAVER
+使用单请求promotion owner串行组装SSD前缀；竞争请求保留已有CPU命中，其余部分按
+cache miss重算。owner长期没有ready块进展时同样fail-open重算。两类fallback有独立
+事件且不计external hit，避免用无限`deferred`换取虚假命中率。
+
 namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑、vLLM/LMCache版本、prefix hash算法、Python hash seed身份和SSD持久化模式。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。显式`--saver-ssd-root`表示跨服务restart模式，runner在server进程启动前固定`PYTHONHASHSEED`；没有稳定seed的随机Python hash只能用于run-scoped目录，不能复用旧索引。
 
 ## MLT与fallback

@@ -43,6 +43,7 @@
 - catalog、payload store、tier ledger、movement state 和 telemetry 必须一致。修改任一组件前先定义所有权和失败行为。
 - 主数据路径是 `saver-offload` / `SAVEROffloadingSpec`。新增 CPU、SSD、MLT、namespace 或 tier 生命周期能力只能进入该路径。`SAVERConnectorV2` 仅作为 `saver-v2-legacy` 正确性回归及未迁移实验，不得继续形成第二套主数据面。
 - SSD 以完整逻辑 offload block 发布和恢复。保持 namespace 隔离、checksum、write/fsync/rename/index 顺序、staged all-or-nothing load、有界容量和 restart reconciliation。
+- vLLM tiering要求命中prefix的全部block同时在CPU primary ready。并发promotion总工作集超过CPU池时必须串行组装或有界fail-open重算，禁止无限`deferred`、promotion thrash或把fallback计为external hit。
 - MLT 默认是 capability-gated `auto`。`on` 的资格检查或 CUDA guard roundtrip 失败必须明确启动失败；fallback 必须记录 effective engine，绝不能报告为 MLT。WSL safe-copy 不是原生 Linux MLT 证据。
 - vLLM canonical KV tensor 的 `torch.int8` 可只是底层字节页视图，不等于 FP8/int8 量化。MLT 必须从 `AttentionSpec` 读取逻辑 dtype、量化模式、page geometry 和布局后再建立零拷贝逻辑视图；没有量化配置证据不得把 storage dtype 写成 FP8 结论。
 - legacy `SAVERConnectorV2` 只能使用文档规定的单进程模式。新主路径使用 vLLM shared offload region，但 multiprocess、多 GPU、TP/PP、多 group 在明确矩阵通过前都属于未验证。

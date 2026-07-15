@@ -200,6 +200,11 @@ Poisson到达发送请求，使用显式TTFT/E2E SLO，先指数扩大RPS再二�
 在约1.14 GB写入后淘汰目标并使恢复门禁失败，2 GiB在相同参数下完成三级恢复；这
 只是该次配置的上下界证据，不是可硬编码到其他模型或设备的容量表。
 
+并发恢复还必须检查CPU primary容量。若多个请求待恢复prefix的总block数超过CPU池，
+vLLM tiering可能在完整prefix ready前反复promotion/eviction。当前SAVER以单owner组装
+SSD prefix，竞争请求或长期无进展owner会fail-open重算；报告应同时保存fallback事件、
+deferred请求数和物理命中，不能把反复搬运或runner超时当作吞吐测点。
+
 ## Workload类型
 
 | workload | 说明 |

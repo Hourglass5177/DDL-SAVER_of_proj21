@@ -1,7 +1,7 @@
 # 四项比赛核心指标整改报告
 
 日期：2026-07-15
-状态：本地实现与单元回归完成，原生Linux正式数值待测
+状态：原生功能资格与校准完成，正式goodput/有效工作集边界因云端中断待续
 
 ## 1. 问题结论
 
@@ -76,7 +76,7 @@ APC混入零复用基线；native gate若观察到APC token会失败。`--diagno
 
 ## 4. 本地验证与限制
 
-- `python -m pytest tests/test_saver -q`：`259 passed`。
+- 当前commit `4785494`本地与原生Linux均为`263 passed`。
 - WSL Qwen3-1.7B `saver-offload --smoke`：5/5请求成功、`exact_match=true`；API
   cached token为256，SAVER external token为0，两者没有混账；四个请求phase均有延迟
   分布，SSD load和CPU→GPU没有成功样本时保持N/A；单run吞吐ratio和context factor为
@@ -87,7 +87,9 @@ APC混入零复用基线；native gate若观察到APC token会失败。`--diagno
   只有APC命中、没有LMCache retrieve的结果。
 
 WSL smoke只验证schema和功能路径，不是goodput、tier latency或容量边界的正式结论。
-原生Linux仍需以clean commit重跑四模式功能资格门禁，再运行少量边界搜索。
+原生Linux已在`edde41d`完成四模式功能资格；校准发现并在`4785494`修复并发SSD
+promotion活锁。由于源码commit变化，正式报告前仍需在`4785494`重签四模式资格，
+再续跑边界搜索。详见`docs/analysis/2026-07-15-native-metrics-calibration.md`。
 
 当前仍不能成立的结论：SAVER吞吐提升百分比、有效上下文扩展倍数、LMCache在压力
 workload下的物理外部命中率及多模型/多GPU结果。SLO值必须在正式测试前由团队按比赛场景固定，不能看到

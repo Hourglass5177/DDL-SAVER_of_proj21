@@ -21,6 +21,7 @@
 | `013-native-offload-and-mlt.md` | 原生offload主路径 | 通过OffloadingSpec go/no-go，完成完整块SSD、MLT门禁和干净WSL三级证据 |
 | `014-policy-data-contract.md` | 策略数据合同 | 统一真实信号、动作、Ghost反馈和策略遥测边界 |
 | `015-competition-metrics-contract.md` | 四项核心指标 | 物理命中、分层延迟、有效工作集与SLO goodput合同 |
+| `016-native-metrics-calibration.md` | 原生指标校准 | 四模式资格、三级资源校准和并发promotion活锁修复 |
 
 ## 使用约定
 
