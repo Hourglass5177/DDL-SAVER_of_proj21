@@ -4,6 +4,7 @@ import numpy as np
 
 from src.integration.vllm.offloading.manager import (
     SAVERPrimaryTierOffloadingManager,
+    SAVERTieringOffloadingManager,
 )
 from src.integration.vllm.offloading.policy import (
     SAVERAdvisoryCachePolicy,
@@ -14,6 +15,7 @@ from src.saver.storage.base import Tier
 from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.tiering.manager import CPUPrimaryTierOffloadingManager
+from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 
 
 def _key(value: int) -> bytes:
@@ -158,6 +160,94 @@ def test_primary_touch_only_trains_ready_resident_blocks(monkeypatch):
     assert coordinator.snapshot(ready_key).access_count == 1
     assert inflight_key not in coordinator._states
     assert missing_key not in coordinator._states
+
+
+class _LookupMetrics:
+    def __init__(self):
+        self.events = []
+
+    def record(self, event, **fields):
+        self.events.append((event, fields))
+
+
+class _LookupCoordinator:
+    def observe_lookup(self, *_args):
+        pass
+
+
+def _lookup_manager(primary, *, timeout_ns=30_000_000_000):
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager.primary_tier = primary
+    manager._coordinator = _LookupCoordinator()
+    manager._saver_metrics = _LookupMetrics()
+    manager._saver_hash_block_size = 16
+    manager._promotion_stall_timeout_ns = timeout_ns
+    manager._promotion_owner = None
+    manager._promotion_started_ns = 0
+    manager._promotion_last_progress_ns = 0
+    manager._promotion_max_ready = 0
+    manager._promotion_ready_this_step = 0
+    manager._promotion_bypass = set()
+    manager._contention_reported = set()
+    return manager
+
+
+def test_tiering_serializes_promotions_and_fails_open_for_contenders(monkeypatch):
+    parent_calls = []
+    monkeypatch.setattr(
+        TieringOffloadingManager,
+        "lookup",
+        lambda _self, _key, context: parent_calls.append(context.req_id) or None,
+    )
+    monkeypatch.setattr(
+        TieringOffloadingManager,
+        "_maybe_process_finished_jobs",
+        lambda _self: None,
+    )
+    monkeypatch.setattr(
+        TieringOffloadingManager,
+        "on_request_finished",
+        lambda _self, _context: None,
+    )
+    primary = SimpleNamespace(lookup=lambda *_args: False)
+    manager = _lookup_manager(primary)
+
+    assert manager.lookup(_key(21), ReqContext("owner")) is None
+    assert manager._promotion_owner == "owner"
+    assert manager.lookup(_key(22), ReqContext("contender")) is False
+    assert parent_calls == ["owner"]
+    assert [event for event, _ in manager._saver_metrics.events].count(
+        "promotion_contention_fallback"
+    ) == 1
+
+    manager.on_request_finished(ReqContext("owner"))
+    assert manager._promotion_owner is None
+    assert manager.lookup(_key(22), ReqContext("contender")) is None
+    assert manager._promotion_owner == "contender"
+
+
+def test_tiering_promotion_stall_falls_back_to_recomputation(monkeypatch):
+    parent_calls = []
+    monkeypatch.setattr(
+        TieringOffloadingManager,
+        "lookup",
+        lambda _self, _key, context: parent_calls.append(context.req_id) or None,
+    )
+    ticks = iter((10, 20))
+    monkeypatch.setattr(
+        "src.integration.vllm.offloading.manager.time.monotonic_ns",
+        lambda: next(ticks),
+    )
+    manager = _lookup_manager(SimpleNamespace(), timeout_ns=5)
+
+    assert manager.lookup(_key(23), ReqContext("stalled")) is None
+    assert manager.lookup(_key(23), ReqContext("stalled")) is False
+    assert "stalled" in manager._promotion_bypass
+    assert parent_calls == ["stalled", "stalled"]
+    assert any(
+        event == "promotion_stall_fallback"
+        for event, _ in manager._saver_metrics.events
+    )
 
 
 def test_eviction_ghost_hit_updates_the_scoring_weights():

@@ -44,6 +44,7 @@ _ALLOWED_EXTRA_CONFIG = {
     "ssd_read_threads",
     "ssd_write_threads",
     "ssd_max_pending_jobs",
+    "promotion_stall_timeout_s",
     "metrics_dir",
     "metrics_run_id",
     "policy_mode",
@@ -111,6 +112,11 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.policy_mode = str(self.extra_config.get("policy_mode", "saver")).lower()
         if self.policy_mode not in {"saver", "lru", "arc"}:
             raise ValueError("policy_mode must be saver, lru, or arc")
+        self.promotion_stall_timeout_s = float(
+            self.extra_config.get("promotion_stall_timeout_s", 30.0)
+        )
+        if self.promotion_stall_timeout_s <= 0:
+            raise ValueError("promotion_stall_timeout_s must be positive")
 
     def _namespace(self) -> dict[str, object]:
         model = self.vllm_config.model_config
@@ -228,6 +234,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             metrics_dir=metrics_dir,
             metrics_run_id=metrics_run_id,
             hash_block_size=self.hash_block_size,
+            promotion_stall_timeout_s=self.promotion_stall_timeout_s,
             coordinator=coordinator,
         )
         logger.info(
