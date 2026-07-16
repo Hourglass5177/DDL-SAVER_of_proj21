@@ -507,28 +507,35 @@ def build_working_set_reuse_workload(
         _unique_filler(context_tokens, seed=seed + 10_000 + index)
         for index in range(num_prefixes)
     ]
+    phases: list[WorkloadPhase] = []
+    for index, prompt in enumerate(prompts):
+        phases.extend(
+            [
+                WorkloadPhase(
+                    name=f"capacity_warmup_{index}",
+                    prompts=[prompt],
+                    expected_cache_hits=[0],
+                ),
+                WorkloadPhase(
+                    name=f"reference_{index}",
+                    prompts=[prompt],
+                    expected_cache_hits=[1],
+                    min_delay_s=0.1,
+                ),
+            ]
+        )
+    phases.append(
+        WorkloadPhase(
+            name="capacity_recovery",
+            prompts=prompts,
+            expected_cache_hits=[1] * num_prefixes,
+            min_delay_s=0.5,
+            validate_output=True,
+        )
+    )
     return SAVERWorkload(
         name="working-set-reuse",
-        phases=[
-            WorkloadPhase(
-                name="capacity_warmup",
-                prompts=prompts,
-                expected_cache_hits=[0] * num_prefixes,
-            ),
-            WorkloadPhase(
-                name="reference",
-                prompts=prompts,
-                expected_cache_hits=[1] * num_prefixes,
-                min_delay_s=0.5,
-            ),
-            WorkloadPhase(
-                name="capacity_recovery",
-                prompts=prompts,
-                expected_cache_hits=[1] * num_prefixes,
-                min_delay_s=0.5,
-                validate_output=True,
-            ),
-        ],
+        phases=phases,
         target_prompt=prompts[0],
     )
 

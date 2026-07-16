@@ -281,8 +281,9 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
    mean/p50/p95/p99必须为N/A。
 4. 吞吐使用`vllm bench serve`的prefix-repetition固定trace、Poisson到达和显式
    TTFT/E2E SLO。指数扩大RPS建立成功/失败区间，再二分定位最大可持续goodput；
-5. 有效上下文使用`working_set_reuse`循环回放整个唯一前缀集合。容量点要求每个恢复
-   请求的physical cached-token覆盖率达到固定阈值且逐请求输出exact；只验证一个热点
+5. 有效上下文使用`working_set_reuse`循环回放整个唯一前缀集合。每个前缀先cold后
+   立即生成GPU APC reference，再统一恢复整个工作集；reference/recovery的cached-token
+   边界必须逐请求相等。容量点要求每个恢复请求的physical cached-token覆盖率达到固定阈值且逐请求输出exact；只验证一个热点
    前缀的保留距离不算工作集容量。固定单请求长度，按唯一前缀数量指数建区间并二分，
    以APC GPU-only工作集为1.0x；探索点单次、边界三次。搜索上限仍通过时只能报告
    下界，不能计算扩展倍数，也不逐级拉长单请求直到OOM。

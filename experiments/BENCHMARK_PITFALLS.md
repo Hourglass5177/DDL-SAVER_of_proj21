@@ -712,3 +712,25 @@ recovery后立即抓取会出现“日志已写need to load，结构化计数仍
 
 持久性等级是benchmark配置，不是隐藏实现细节。比较性能前必须固定并记录故障保证；
 跨服务正确性门禁和默认在线数据面可以共享格式与校验，但不能被迫承担相同同步频率。
+
+## BUG 32: 工作集reference与recovery缓存边界不一致（2026-07-16）
+
+### 症状
+
+`working_set_reuse`先cold填充全部前缀，再统一执行reference。工作集超过GPU容量时，
+后执行的reference已经混入重算或外部恢复：同一请求reference只有128至480个cached
+tokens，而recovery有1376至1728个。即使7/8输出一致，单个不同输出也不能在不同计算
+边界下归因为SSD payload错误。
+
+### 修复
+
+- 每个唯一前缀按`cold -> 紧邻GPU APC reference`生成参考输出，再统一循环recovery；
+- 记录每个reference/recovery的cached-token数，并要求逐请求边界相等且reference非零；
+- 输出不一致时保存索引、长度、哈希和公共前缀比例，不把原始文本复制进报告；
+- exact、物理覆盖、external来源和缓存边界四项同时通过才接受容量点。
+
+### 教训
+
+恢复正确性比较必须控制计算边界。相同prompt和temperature=0仍可能因完整prefill、
+GPU APC、外部KV恢复及开放tail重算的数值路径不同而产生输出差异；不同边界比较只能
+用于诊断，不能证明payload损坏或正确。

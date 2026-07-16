@@ -190,10 +190,11 @@ python experiments/run_competition_metrics.py \
 
 吞吐阶段调用当前环境的官方`vllm bench serve`：固定prefix-repetition trace，以
 Poisson到达发送请求，使用显式TTFT/E2E SLO，先指数扩大RPS再二分搜索，最终边界
-重复两次。容量阶段使用`working_set_reuse`固定单请求长度，对同一组唯一前缀执行冷填充、
-预热回放和测量回放；每个测量回放请求都必须达到`--capacity-hit-fraction`（默认95%）
-的API physical cached-token覆盖率，全部输出逐一exact，且SAVER/LMCache另存external来源
-证据。探索点只跑一次，最终边界重复三次。若搜索上限仍通过，结果只能作为容量下界，
+重复两次。容量阶段使用`working_set_reuse`固定单请求长度，对每个唯一前缀依次执行
+cold和紧邻的GPU APC reference，随后循环测量整个工作集；每个测量回放请求都必须达到
+`--capacity-hit-fraction`（默认95%）的API physical cached-token覆盖率，reference和
+recovery的cached-token边界必须逐请求相等，且全部输出逐一exact。SAVER/LMCache另存
+external来源证据。探索点只跑一次，最终边界重复三次。若搜索上限仍通过，结果只能作为容量下界，
 `effective_context_tokens`和扩展倍数保持N/A，不能把`--max-fillers`当作真实上限。
 正式报告在`competition_metrics.json`中同时保存门禁命中率/访问延迟、
 最大可持续RPS及增幅、最大有效工作集token及扩展倍数和所有point工件。

@@ -1568,6 +1568,8 @@ async def _run_workload_phases(
     recovery_cached_tokens = 0
     capacity_reference_outputs: list[str] = []
     capacity_recovery_outputs: list[str] = []
+    capacity_reference_cached_by_request: list[int] = []
+    capacity_recovery_cached_by_request: list[int] = []
     capacity_recovery_cached_tokens = 0
     capacity_recovery_prompt_tokens = 0
     all_results: list[dict] = []
@@ -1585,9 +1587,12 @@ async def _run_workload_phases(
             if r.get("success"):
                 is_warm = (phase.validate_output)
                 actual_cached = r.get("cached_tokens", 0)
+                is_reference = phase.name == "reference" or phase.name.startswith(
+                    "reference_"
+                )
                 metric_role = (
                     "recovery" if phase.validate_output
-                    else "gpu_reference" if phase.name == "reference"
+                    else "gpu_reference" if is_reference
                     else "cold" if phase_idx == 0
                     else "pressure"
                 )
@@ -1606,7 +1611,7 @@ async def _run_workload_phases(
                     cold_warmup_output = r["output_text"]
                     if not reference_output:
                         reference_output = cold_warmup_output
-                if phase.name == "reference":
+                if is_reference:
                     # Match external recovery against a GPU-resident APC replay.
                     # Comparing it with cold full-prefill can conflate harmless
                     # kernel partitioning differences with payload corruption.
@@ -1615,11 +1620,17 @@ async def _run_workload_phases(
                     reference_cached_tokens = int(actual_cached or 0)
                     if workload.name == "working-set-reuse":
                         capacity_reference_outputs.append(r["output_text"])
+                        capacity_reference_cached_by_request.append(
+                            int(actual_cached or 0)
+                        )
                 if phase.validate_output:
                     recovery_output = r["output_text"]
                     recovery_cached_tokens = int(actual_cached or 0)
                     if workload.name == "working-set-reuse":
                         capacity_recovery_outputs.append(r["output_text"])
+                        capacity_recovery_cached_by_request.append(
+                            int(actual_cached or 0)
+                        )
                         capacity_recovery_cached_tokens += int(actual_cached or 0)
                         capacity_recovery_prompt_tokens += int(r["prompt_tokens"] or 0)
             else:
@@ -1650,6 +1661,27 @@ async def _run_workload_phases(
             for index in range(pair_count)
             if capacity_reference_outputs[index] != capacity_recovery_outputs[index]
         ]
+        cache_boundary_mismatches = [
+            index
+            for index in range(pair_count)
+            if capacity_reference_cached_by_request[index]
+            != capacity_recovery_cached_by_request[index]
+        ]
+        reference_miss_indices = [
+            index
+            for index, cached in enumerate(capacity_reference_cached_by_request)
+            if cached <= 0
+        ]
+        mismatch_details = [
+            {
+                "index": index,
+                **_validate_output(
+                    warmup_output=capacity_reference_outputs[index],
+                    recovery_output=capacity_recovery_outputs[index],
+                ),
+            }
+            for index in mismatches[:16]
+        ]
         expected_count = sum(
             len(phase.prompts) for phase in workload.phases if phase.validate_output
         )
@@ -1659,6 +1691,8 @@ async def _run_workload_phases(
             == expected_count
             and pair_count > 0
             and not mismatches
+            and not cache_boundary_mismatches
+            and not reference_miss_indices
         )
         validation = {
             "match": exact,
@@ -1667,6 +1701,16 @@ async def _run_workload_phases(
             "recovery_count": len(capacity_recovery_outputs),
             "exact_match_count": pair_count - len(mismatches),
             "mismatch_indices": mismatches[:16],
+            "mismatch_details": mismatch_details,
+            "cache_boundary_match": not cache_boundary_mismatches,
+            "cache_boundary_mismatch_indices": cache_boundary_mismatches[:16],
+            "reference_miss_indices": reference_miss_indices[:16],
+            "reference_cached_tokens_by_request": (
+                capacity_reference_cached_by_request
+            ),
+            "recovery_cached_tokens_by_request": (
+                capacity_recovery_cached_by_request
+            ),
             "recovery_cached_tokens": capacity_recovery_cached_tokens,
             "recovery_prompt_tokens": capacity_recovery_prompt_tokens,
         }

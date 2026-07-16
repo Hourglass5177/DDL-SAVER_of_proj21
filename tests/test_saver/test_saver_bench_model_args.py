@@ -138,13 +138,56 @@ def test_working_set_workload_replays_the_complete_prefix_set():
 
     assert workload.name == "working-set-reuse"
     assert [phase.name for phase in workload.phases] == [
-        "capacity_warmup",
-        "reference",
+        "capacity_warmup_0",
+        "reference_0",
+        "capacity_warmup_1",
+        "reference_1",
+        "capacity_warmup_2",
+        "reference_2",
         "capacity_recovery",
     ]
-    assert workload.phases[0].prompts == workload.phases[1].prompts
-    assert workload.phases[1].prompts == workload.phases[2].prompts
-    assert len(set(workload.phases[0].prompts)) == 3
+    warmups = [phase.prompts[0] for phase in workload.phases[0:-1:2]]
+    references = [phase.prompts[0] for phase in workload.phases[1:-1:2]]
+    assert warmups == references == workload.phases[-1].prompts
+    assert len(set(warmups)) == 3
+
+
+def test_working_set_validation_requires_matching_cache_boundaries(monkeypatch):
+    workload = SAVERWorkload(
+        name="working-set-reuse",
+        target_prompt="a",
+        phases=[
+            WorkloadPhase("capacity_warmup_0", ["a"], [0]),
+            WorkloadPhase("reference_0", ["a"], [1]),
+            WorkloadPhase("capacity_recovery", ["a"], [1], validate_output=True),
+        ],
+    )
+    responses = iter([("cold", 0), ("answer", 112), ("answer", 128)])
+
+    async def fake_send_request(*_args, **_kwargs):
+        output, cached = next(responses)
+        return {
+            "success": True,
+            "output_text": output,
+            "cached_tokens": cached,
+            "prompt_tokens": 139,
+            "output_tokens": 16,
+            "ttft_s": 0.01,
+            "e2el_s": 0.02,
+        }
+
+    class Metrics:
+        def record_request(self, **_kwargs):
+            return None
+
+    monkeypatch.setattr(saver_bench, "_send_request", fake_send_request)
+    result = asyncio.run(
+        _run_workload_phases(None, "http://unused", workload, "model", 16, Metrics())
+    )
+
+    assert result["validation"]["exact_match"] is False
+    assert result["validation"]["cache_boundary_match"] is False
+    assert result["validation"]["cache_boundary_mismatch_indices"] == [0]
 
 
 def test_default_benchmark_config_uses_primary_offload_path():
