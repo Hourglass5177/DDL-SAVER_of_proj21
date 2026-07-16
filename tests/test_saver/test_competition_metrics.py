@@ -35,7 +35,7 @@ def test_integer_boundary_uses_exponential_then_binary_and_confirms_edge():
     assert result.first_failing == 14
     assert result.confirmed is True
     assert {1, 2, 4, 8, 16}.issubset({value for value, _ in calls})
-    assert sum(value == 13 for value, _ in calls) >= 3
+    assert sum(value == 13 for value, _ in calls) == 3
     assert len(calls) < 16
 
 
@@ -58,7 +58,23 @@ def test_integer_boundary_backs_off_when_edge_is_not_repeatable():
     assert result.first_failing == 13
     assert result.confirmed is True
     assert attempts[13] == 2
-    assert attempts[12] == 4
+    assert attempts[12] == 3
+
+
+def test_one_confirmation_does_not_repeat_passing_exploration_point():
+    calls = []
+
+    def probe(value, attempt):
+        calls.append((value, attempt))
+        return True, ""
+
+    result = search_integer_boundary(
+        probe, start=8, maximum=8, confirmations=1
+    )
+
+    assert result.confirmed is True
+    assert result.max_passing == 8
+    assert calls == [(8, 1)]
 
 
 def test_sustainable_rate_requires_confirmed_slo_boundary():
@@ -104,6 +120,25 @@ def test_sustainable_rate_backs_off_from_unstable_edge():
     assert result.max_passing < 5.0
     assert result.first_failing == 5.0
     assert attempts[5.0] == 2
+
+
+def test_one_rate_confirmation_does_not_repeat_passing_exploration_point():
+    calls = []
+
+    def probe(value, attempt):
+        calls.append((value, attempt))
+        return True, ""
+
+    result = search_sustainable_rate(
+        probe,
+        start_rps=1.0,
+        max_rps=1.0,
+        confirmations=1,
+    )
+
+    assert result.confirmed is True
+    assert result.max_passing == 1.0
+    assert calls == [(1.0, 1)]
 
 
 def test_relative_improvement_is_null_without_paired_baseline():

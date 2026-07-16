@@ -96,8 +96,10 @@ def search_integer_boundary(
     confirmed = False
     candidate_low = low
     while True:
-        confirmation_passes = 0
-        for attempt in range(1, confirmations + 1):
+        # The exploratory probe that selected candidate_low is already one
+        # valid observation. Confirm to the requested total, not N extra runs.
+        confirmation_passes = 1
+        for attempt in range(2, confirmations + 1):
             if run(candidate_low, attempt):
                 confirmation_passes += 1
             else:
@@ -183,8 +185,8 @@ def search_sustainable_rate(
     confirmed = False
     candidate_low = low
     while True:
-        confirmation_passes = 0
-        for attempt in range(1, confirmations + 1):
+        confirmation_passes = 1
+        for attempt in range(2, confirmations + 1):
             if run(candidate_low, attempt):
                 confirmation_passes += 1
             else:

@@ -149,7 +149,7 @@ GhostTracker记录真实逐出后的块，并把重访问反馈给分位置组�
 
 ```bash
 python -m pytest tests/test_saver -q
-# 2026-07-16，SSD事务/指标及工作集reference边界整改后的本地回归：283 passed。
+# 2026-07-16，SSD事务/指标、工作集reference及边界搜索整改后的本地回归：285 passed。
 ```
 
 测试覆盖：
