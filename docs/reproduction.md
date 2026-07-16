@@ -201,7 +201,7 @@ external来源证据。探索点只跑一次，最终边界重复三次。若搜
 
 `--diagnostic`只用于调试编排器，会跳过功能资格结果要求，不能产生正式结论。
 
-正式编排器默认使用`--saver-persistence-mode run`，把SAVER测点SSD root限定在该point目录，避免把逐文件强持久化成本静默混入默认数据面性能。只有专项测量跨服务持久化代价时才传`--saver-persistence-mode restart`；正式报告必须保留该配置。服务完全退出后删除可重建的
+正式编排器默认使用`--saver-persistence-mode run`，把整个server runtime和SAVER测点SSD root限定在该point目录，避免把逐文件强持久化成本静默混入默认数据面性能，也防止边界搜索向全局`tmp/saver_runtime`累计payload。只有专项测量跨服务持久化代价时才传`--saver-persistence-mode restart`；正式报告必须保留该配置。SAVER point启动前会校验所在文件系统至少能容纳配置的SSD容量和少量工件余量。服务完全退出后删除可重建的
 多GiB payload，并写入`ssd_payload_cleanup.json`；`single_result.json`、point摘要、
 raw metrics和日志继续保留。只有故障复盘确实需要payload时才显式传
 `--retain-point-ssd`，不能让边界搜索把云盘逐点填满。

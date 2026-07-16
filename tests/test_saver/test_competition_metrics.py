@@ -9,6 +9,7 @@ from experiments.run_competition_metrics import (
     _build_vllm_bench_command,
     _capacity_reuse_source,
     _cleanup_point_ssd,
+    _ensure_point_disk_budget,
     _read_capacity_recovery_coverage,
     _server_args,
     _validate_gate,
@@ -185,16 +186,34 @@ def test_point_ssd_cleanup_preserves_marker_and_structured_results(tmp_path):
     ssd = tmp_path / "ssd" / "namespace"
     ssd.mkdir(parents=True)
     (ssd / "payload.bin").write_bytes(b"payload")
+    runtime_ssd = tmp_path / "server-runtime" / "run-1" / "ssd" / "namespace"
+    runtime_ssd.mkdir(parents=True)
+    (runtime_ssd / "payload.bin").write_bytes(b"payload")
     result = tmp_path / "point_result.json"
     result.write_text("{}", encoding="utf-8")
 
     _cleanup_point_ssd(tmp_path, retain=False)
 
     assert not (tmp_path / "ssd").exists()
+    assert not (tmp_path / "server-runtime" / "run-1" / "ssd").exists()
     assert result.is_file()
     marker = json.loads((tmp_path / "ssd_payload_cleanup.json").read_text())
     assert marker["removed"] is True
     assert marker["retained"] is False
+    assert len(marker["paths"]) == 2
+
+
+def test_point_disk_budget_fails_before_configured_ssd_can_fill_disk(
+    tmp_path, monkeypatch
+):
+    usage = Namespace(total=100, used=90, free=10)
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.shutil.disk_usage",
+        lambda _path: usage,
+    )
+
+    with pytest.raises(OSError, match="configured SSD capacity"):
+        _ensure_point_disk_budget(tmp_path, 1.0)
 
 
 def _competition_args(**overrides):
@@ -229,6 +248,9 @@ def test_capacity_command_uses_run_scoped_ssd_by_default(tmp_path):
     )
 
     assert "--saver-ssd-root" not in command
+    assert command[command.index("--runtime-parent") + 1] == str(
+        tmp_path / "server-runtime"
+    )
     assert command[command.index("--capacity-fillers") + 1] == "8"
 
 
@@ -238,6 +260,7 @@ def test_throughput_server_uses_run_scoped_ssd_by_default(tmp_path):
     server = _server_args(args, "saver-offload", tmp_path, 19000)
 
     assert server.saver_ssd_root is None
+    assert server.runtime_parent == str(tmp_path / "server-runtime")
 
 
 def test_throughput_server_can_request_strict_restart_persistence(tmp_path):

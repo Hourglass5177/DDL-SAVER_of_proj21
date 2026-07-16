@@ -742,7 +742,11 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     served_model_name = _served_model_name(args)
     mp = _model_params(args.model, model_params_yaml, model_path=model_path)
     run_id = f"{time.time_ns()}-p{os.getpid()}-port{args.port}"
-    runtime_root = _REPO_ROOT / "tmp" / "saver_runtime" / run_id
+    runtime_parent = Path(
+        getattr(args, "runtime_parent", None)
+        or (_REPO_ROOT / "tmp" / "saver_runtime")
+    ).expanduser().resolve()
+    runtime_root = runtime_parent / run_id
     runtime_root.mkdir(parents=True, exist_ok=True)
     args._runtime_root = str(runtime_root)
     server_python_hash_seed = os.environ.get("PYTHONHASHSEED") or "0"
@@ -2812,6 +2816,11 @@ def _parse_args():
         help="SSD backing lifecycle; run defaults to deferred, restart to eager",
     )
     p.add_argument("--port", type=int, default=18910)
+    p.add_argument(
+        "--runtime-parent",
+        default=None,
+        help="Parent directory for this server's run-scoped runtime artifacts",
+    )
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--enable-prefix-caching", action="store_true")
     p.add_argument("--enable-mlt", action="store_true",

@@ -11,6 +11,7 @@ bracketing and binary search over unique filler requests.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import shutil
@@ -223,6 +224,7 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
         require_offload_roundtrip=False,
         require_mlt_roundtrip=False,
         output_dir=str(run_dir),
+        runtime_parent=str(run_dir / "server-runtime"),
     )
 
 
@@ -328,19 +330,39 @@ def _build_vllm_bench_command(
     ]
 
 
+def _point_ssd_roots(run_dir: Path) -> list[Path]:
+    candidates = [run_dir / "ssd"]
+    candidates.extend(sorted((run_dir / "server-runtime").glob("*/ssd")))
+    return list(dict.fromkeys(path.resolve() for path in candidates))
+
+
+def _ensure_point_disk_budget(run_dir: Path, ssd_gb: float) -> None:
+    required = int(float(ssd_gb) * 1024**3) + 64 * 1024**2
+    available = shutil.disk_usage(run_dir).free
+    if available < required:
+        raise OSError(
+            errno.ENOSPC,
+            "point filesystem lacks configured SSD capacity: "
+            f"required={required}, available={available}, path={run_dir}",
+        )
+
+
 def _cleanup_point_ssd(run_dir: Path, *, retain: bool) -> None:
     """Remove reproducible KV payloads after preserving point evidence."""
-    ssd_root = run_dir / "ssd"
+    roots = _point_ssd_roots(run_dir)
+    existing = [path for path in roots if path.exists()]
     marker = {
-        "path": str(ssd_root),
-        "existed": ssd_root.exists(),
+        "path": str(existing[0] if len(existing) == 1 else run_dir),
+        "paths": [str(path) for path in existing],
+        "existed": bool(existing),
         "retained": bool(retain),
         "removed": False,
         "error": "",
     }
-    if ssd_root.exists() and not retain:
+    if existing and not retain:
         try:
-            shutil.rmtree(ssd_root)
+            for path in existing:
+                shutil.rmtree(path)
             marker["removed"] = True
         except OSError as exc:
             marker["error"] = f"{type(exc).__name__}: {exc}"
@@ -361,6 +383,8 @@ def _run_goodput_point(
     command: list[str] = []
     started = time.monotonic()
     try:
+        if mode == "saver-offload":
+            _ensure_point_disk_budget(run_dir, args.ssd_gb)
         server = _start_server(server_args)
         lmcache_before = (
             _scrape_lmcache_metrics_sync(port + 1000)
@@ -687,6 +711,8 @@ def _build_capacity_command(
         str(args.seed),
         "--output-dir",
         str(run_dir),
+        "--runtime-parent",
+        str(run_dir / "server-runtime"),
     ]
     if mode == "saver-offload" and args.saver_persistence_mode == "restart":
         command.extend(["--saver-ssd-root", str(run_dir / "ssd")])
@@ -709,6 +735,8 @@ def _run_capacity_point(
     command = _build_capacity_command(args, mode, fillers, run_dir, port)
     started = time.monotonic()
     try:
+        if mode == "saver-offload":
+            _ensure_point_disk_budget(run_dir, args.ssd_gb)
         process = subprocess.run(
             command,
             cwd=REPO,

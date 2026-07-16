@@ -741,3 +741,24 @@ GPU APC、外部KV恢复及开放tail重算的数值路径不同而产生输出�
 实际启动四次服务，`confirmations=1`也执行两次。修复后探索阶段的成功观察计为第一次，
 只补足到请求的总次数；边界失败和回退逻辑不变。确认次数描述的是总独立运行数，不能
 在实现中解释为探索之外的额外次数。
+
+## BUG 34: run模式SSD未归属point且清理了错误路径（2026-07-16）
+
+### 症状
+
+吞吐编排器只在`restart`模式把SSD设为`<point>/ssd`。`run`模式沿用runner默认的
+全局`tmp/saver_runtime/<run_id>/ssd`，但point结束时仍只尝试删除`<point>/ssd`。
+结果JSON和清理标记看似正常，真实payload却跨point累计；容量搜索或吞吐搜索可耗尽
+云盘，并在写结果/manifest而不是SSD任务本身时才报`ENOSPC`。
+
+### 修复
+
+- runner增加`--runtime-parent`，正式编排器把每个server runtime固定到当前point下；
+- 清理同时发现显式restart root和point runtime内的run-scoped root，删除后记录全部真实路径；
+- SAVER point启动前按实际目标文件系统检查`ssd_gb`与工件余量，不足时在启动模型前失败；
+- server日志、环境、raw metrics和结果继续保留在point内，只有可重建payload被删除。
+
+### 教训
+
+run-scoped不仅是namespace语义，也必须是文件所有权语义。资源清理要针对实现最终解析的
+绝对路径，并由测试同时覆盖默认路径和显式路径，不能根据CLI是否传参猜测数据位置。
