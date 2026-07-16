@@ -25,6 +25,7 @@
 | `017-ssd-hotpath-and-benchmark-correction.md` | SSD热路径与benchmark修正 | 两种持久化语义、阶段遥测、工作集reference和固定负载诊断 |
 | `018-data-path-performance-remediation.md` | 数据路径性能整改 | promotion生命周期、恢复过载保护、runner资源治理和原生痛点定点复验 |
 | `019-native-cpu-fast-path.md` | MLT主机页快路径 | 窄C++ pack/unpack、有界staging池、严格三级门禁及2048/4096性能边界 |
+| `020-prefix-reservation-and-recompute-cost.md` | Prefix恢复与成本接入 | 完整prefix原子预留、有界多owner、同context真实重算成本及4096剩余瓶颈 |
 
 ## 使用约定
 

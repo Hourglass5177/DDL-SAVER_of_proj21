@@ -26,7 +26,7 @@
 
 > 2026-07-17 MLT主机页快路径：提交`87f7a07`和`81726c7`加入独立C++ pack/unpack、构建缓存、Python fallback、有界页锁定staging池和分阶段遥测。原生Linux微基准在1/8/32 blocks上分别获得pack 4.32/4.69/2.69倍、unpack 4.97/5.75/3.35倍；严格`mlt-mode=on`三级门禁18/18 exact且13项物理谓词全部通过。2048/2 RPS单点相对`c14f4f1`的吞吐提升约4.4%、goodput提升约12.4%，但SLO率仍仅87.5%；4096/2 RPS点因单owner并发promotion门禁未发生SSD提升，SLO率仅6.25%。因此快路径有效，但prefix容量预留和有界多owner已成为下一数据层P0，不能宣称短中或长上下文性能达标。详见`docs/analysis/2026-07-17-native-cpu-fast-path.md`。
 
-> 2026-07-17 prefix恢复状态机整改：当前工作树已把逐块即时promotion改为scheduler step末尾的完整prefix原子预留；多个owner同时受owner数、SSD read队列和联合CPU工作集预算约束，恢复完成块立即pin到GPU load取得正式引用。runner从真实cold TTFT生成请求级重算成本画像，策略按候选tokens与成功SSD load每block EWMA聚合比较。315项单测和Qwen3-1.7B WSL smoke通过；原生2048/4096定点完成前不得宣称性能短板已修复。
+> 2026-07-17 prefix恢复与成本接入：提交`a197db8`把逐块即时promotion改为scheduler step末尾的完整prefix原子预留；多个owner同时受owner数、SSD read队列和联合CPU工作集预算约束。提交`b1eaaa7`改用native/no-APC同context cold prefill生成正式重算画像，拒绝把短`tier_stress` target外推，并消除raw metrics同盘复制放大。本地319项单测通过，原生4096已出现119 blocks SSD promotion，但固定2 RPS仅1.299 RPS吞吐和6.25% SLO率；下一P0是request/prefix级store/backing准入和后台I/O预算，不能宣称性能短板已修复。详见`docs/analysis/2026-07-17-prefix-reservation-and-recompute-cost.md`。
 
 ## 1. 执行摘要
 
