@@ -157,6 +157,33 @@ def test_ssd_corruption_fails_closed_without_modifying_destination(
     tier.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("persistence_mode", "checksum_algorithm"),
+    [("run", "crc32"), ("restart", "blake2b-128")],
+)
+def test_ssd_checksum_matches_persistence_contract(
+    tmp_path, persistence_mode, checksum_algorithm
+):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    key = _key(19)
+    tier = _tier(tmp_path, rows, persistence_mode=persistence_mode)
+    tier.submit_store(_job(1, key, 0, False))
+    assert _wait(tier, 1).success
+
+    block_file = next((tmp_path / tier.namespace_id / "blocks").rglob("*.saver"))
+    header, payload = tier._decode_file(block_file, expected_key=None)
+
+    assert header["checksum_algorithm"] == checksum_algorithm
+    assert header["checksum"] == tier._checksum(payload)
+    assert (
+        json.loads((tmp_path / tier.namespace_id / "namespace.json").read_text())[
+            "ssd_checksum_algorithm"
+        ]
+        == checksum_algorithm
+    )
+    tier.shutdown()
+
+
 def test_ssd_capacity_evicts_oldest_complete_file(tmp_path):
     rows = np.arange(5 * 128, dtype=np.uint8).reshape(5, 128)
     probe = _tier(tmp_path, rows)

@@ -39,10 +39,10 @@ run-scoped process-sharded JSONL metrics
 
 `SAVERSSDSecondaryTier`以一个不可变文件保存一个完整逻辑block。两种持久性共享临时文件完整写入、原子`rename`和批量SQLite WAL索引提交，但保证不同：
 
-- `run`用于单服务、run-scoped的可重建冷层，不承诺进程/主机故障后的复用；省略逐文件`fdatasync`和目录`fsync`，使用批量索引事务降低热路径写放大。
-- `restart`用于跨服务复用和故障门禁；每个payload先`fdatasync`，同一批次按目录合并`fsync`，再批量提交索引，并要求稳定hash seed和完整namespace身份。
+- `run`用于单服务、run-scoped的可重建冷层，不承诺进程/主机故障后的复用；使用CRC32检测传输/介质偶发损坏，省略逐文件`fdatasync`和目录`fsync`，使用批量索引事务降低热路径写放大。
+- `restart`用于跨服务复用和故障门禁；使用BLAKE2b-128，每个payload先`fdatasync`，同一批次按目录合并`fsync`，再批量提交索引，并要求稳定hash seed和完整namespace身份。
 
-文件头记录schema、namespace、内容键、group、payload长度、checksum和effective codec。两种模式都保留完整块、checksum、原子可见性和staged load正确性；`run`降低的是故障持久性，不是数据校验或命中门禁。
+文件头记录schema、namespace、内容键、group、payload长度、checksum算法/值和effective codec，checksum算法也进入namespace身份。两种模式都保留完整块、checksum、原子可见性和staged load正确性；`run`降低的是故障持久性和密码学摘要强度，不是数据校验或命中门禁。算法或namespace不匹配必须拒绝，run payload不得作为restart复用证据。
 
 SSD执行器把load/store拆成完整块任务，读写worker按当前进程CPU affinity自动定容；读worker优先恢复、写worker优先降级，空闲时可以跨队列steal。store直接对被vLLM ref count保护的共享CPU行计算checksum并以`writev`写入，不再复制整块Python `bytes`；同一job的目录同步合并，最终只做一次SQLite事务。任务和待写字节仍有硬上限，不允许无界排队。
 

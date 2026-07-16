@@ -10,6 +10,7 @@ import sqlite3
 import struct
 import threading
 import time
+import zlib
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -219,10 +220,14 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         if self._persistence_mode not in {"run", "restart"}:
             raise ValueError("SSD persistence_mode must be run or restart")
         self._strict_durability = self._persistence_mode == "restart"
+        self._checksum_algorithm = (
+            "blake2b-128" if self._strict_durability else "crc32"
+        )
         self._coordinator = coordinator
         self._fault_injector = fault_injector or SSDFaultInjector()
         self._namespace = dict(namespace)
         self._namespace["ssd_schema"] = _SCHEMA_VERSION
+        self._namespace["ssd_checksum_algorithm"] = self._checksum_algorithm
         namespace_json = _canonical_json(self._namespace)
         self._namespace_id = hashlib.sha256(namespace_json).hexdigest()[:24]
         extra = getattr(offloading_spec, "extra_config", {})
@@ -312,7 +317,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             "group": group,
             "payload_size": self._block_size,
             "checksum": checksum,
-            "checksum_algorithm": "blake2b-128",
+            "checksum_algorithm": self._checksum_algorithm,
             "codec_requested": "none",
             "codec_effective": "none",
         }
@@ -447,7 +452,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             os.close(fd)
 
     def _encode_file(self, key: OffloadKey, payload: bytes) -> tuple[bytes, str]:
-        checksum = hashlib.blake2b(payload, digest_size=16).hexdigest()
+        checksum = self._checksum(payload)
         header = _canonical_json(self._header(key, checksum))
         if len(header) > _MAX_HEADER_BYTES:
             raise ValueError("SSD block header is unexpectedly large")
@@ -463,8 +468,13 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             raise ValueError("SSD block namespace mismatch")
         if int(header.get("payload_size", -1)) != self._block_size:
             raise ValueError("SSD block payload geometry mismatch")
-        if header.get("checksum_algorithm") != "blake2b-128":
+        if header.get("checksum_algorithm") != self._checksum_algorithm:
             raise ValueError("unsupported SSD checksum algorithm")
+
+    def _checksum(self, payload: bytes | bytearray | memoryview) -> str:
+        if self._checksum_algorithm == "crc32":
+            return f"{zlib.crc32(payload) & 0xFFFFFFFF:08x}"
+        return hashlib.blake2b(payload, digest_size=16).hexdigest()
 
     def _read_header(
         self, fd: int, *, expected_key: str | None
@@ -502,7 +512,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         self._validate_header(header, expected_key=expected_key)
         if len(payload) != self._block_size:
             raise ValueError("truncated SSD block payload")
-        checksum = hashlib.blake2b(payload, digest_size=16).hexdigest()
+        checksum = self._checksum(payload)
         if checksum != header.get("checksum"):
             raise ValueError("SSD block checksum mismatch")
         return header, payload
@@ -761,7 +771,14 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             new_key_texts = key_texts - existing
             estimate = sum(
                 _PREFIX.size
-                + len(_canonical_json(self._header(key, "0" * 32)))
+                + len(
+                    _canonical_json(
+                        self._header(
+                            key,
+                            "0" * (8 if self._checksum_algorithm == "crc32" else 32),
+                        )
+                    )
+                )
                 + self._block_size
                 for key in selected_keys
                 if _key_text(key) in new_key_texts
@@ -944,7 +961,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             offset = block_id * self._block_size
             payload = self._primary_bytes[offset : offset + self._block_size]
             encode_started = time.perf_counter_ns()
-            checksum = hashlib.blake2b(payload, digest_size=16).hexdigest()
+            checksum = self._checksum(payload)
             header = _canonical_json(self._header(key, checksum))
             if len(header) > _MAX_HEADER_BYTES:
                 raise ValueError("SSD block header is unexpectedly large")
@@ -1268,7 +1285,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             finally:
                 os.close(fd)
             checksum_started = time.perf_counter_ns()
-            checksum = hashlib.blake2b(target, digest_size=16).hexdigest()
+            checksum = self._checksum(target)
             if checksum != header.get("checksum"):
                 raise ValueError("SSD block checksum mismatch")
             timings_us["decode_checksum_us"] += (

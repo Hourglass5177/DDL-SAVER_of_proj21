@@ -208,6 +208,11 @@ raw metrics和日志继续保留。只有故障复盘确实需要payload时才�
 
 `saver_bench.py`的run-scoped路径默认同时使用`--saver-backing-mode deferred`和`--metrics-mode summary`，避免尚未面临CPU逐出的块立即写SSD，也避免逐块JSONL同步开销污染请求路径。显式`--saver-ssd-root`的跨服务门禁默认切换为`eager`和`diagnostic`。两项都可以显式覆盖，但正式报告必须保留实际值；`metrics-mode=off`没有物理事件，不能用于功能门禁或比赛指标。deferred并不保证高压测试少写：每个最终从CPU逐出且仍需复用的完整块都必须先物理发布到SSD。
 
+run-scoped SSD使用CRC32降低大块KV双向校验的CPU开销，restart模式继续使用
+BLAKE2b-128。两者的算法写入namespace和文件头，不能混用；两种模式的corruption
+门禁都必须验证损坏块被拒绝、目标CPU块不发生部分修改，不能因为run模式较快而跳过
+checksum或staged load。
+
 冷层容量也必须按当次工作集校准。2026-07-15的Qwen3-4B长输出门禁中，1 GiB SSD
 在约1.14 GB写入后淘汰目标并使恢复门禁失败，2 GiB在相同参数下完成三级恢复；这
 只是该次配置的上下界证据，不是可硬编码到其他模型或设备的容量表。
