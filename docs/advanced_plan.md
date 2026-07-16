@@ -22,6 +22,8 @@
 
 > 2026-07-16 SSD热路径复验：实现已区分run-scoped快速冷层与restart严格持久化，加入批量索引事务、访问时间缓冲、读写独立回压、待写字节上限和metrics v3阶段耗时；正式四指标编排器默认run模式，持久化/corruption门禁继续使用restart。两种模式均在clean原生Linux通过exact三级/MLT门禁，本地与云端为285项单测。修正工作集reference后，SAVER在12717 tokens定点上8/8 exact且物理覆盖率不低于0.9892，但该点是右删失下界。统一2 RPS诊断中SAVER仅1.391 RPS，LMCache-cpu为1.946 RPS，当前P0.5转为减少全量SSD backing、checksum/编码和队列长尾；详细证据见`docs/analysis/2026-07-16-ssd-hotpath-and-goodput.md`。
 
+> 2026-07-16 数据路径性能整改：提交`b9d0d2b`至`5dc417e`修复promotion组装引用、run-scoped校验成本、恢复竞争放大、point级SSD归属和shared mmap泄漏；最终树本地与原生Linux均为302项单测。相同2048 context、2 RPS诊断点上，SAVER由1.055提升至1.864 RPS，较最近LMCache-cpu的1.942 RPS低约4.0%，但goodput仍低约22%、SLO通过率仅81.25%。这只表示单点吞吐短板大幅收敛，不是正式性能胜出；下一步优先校准重算成本、设计prefix容量预留和有界多owner，完整矩阵继续暂缓。详见`docs/analysis/2026-07-16-data-path-performance-remediation.md`。
+
 ## 1. 执行摘要
 
 DDL-SAVER 当前已经具备以下可信能力：

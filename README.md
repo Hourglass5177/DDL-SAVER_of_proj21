@@ -149,7 +149,7 @@ GhostTracker记录真实逐出后的块，并把重访问反馈给分位置组�
 
 ```bash
 python -m pytest tests/test_saver -q
-# 2026-07-16，SSD事务/指标、工作集reference及边界搜索整改后的本地与原生Linux回归：285 passed。
+# 2026-07-16，数据路径性能整改最终保留树的本地与原生Linux回归：302 passed。
 ```
 
 测试覆盖：
@@ -195,6 +195,13 @@ python experiments/run_competition_metrics.py --help
 
 ### 6.3最终测试结果
 
+2026-07-16原生Linux定点诊断中，在同机、同trace、2048 context、Poisson 2 RPS下，
+SAVER从整改前的1.055 RPS提升至1.864 RPS，最近同配置LMCache-cpu为1.942 RPS；
+SAVER平均/p95 TTFT为616/1647 ms，goodput为1.515 RPS，仍低于LMCache-cpu的
+1.942 RPS。该结果为一次痛点诊断，不是正式重复矩阵：只能说明吞吐短板大幅收敛，
+不能宣称goodput、尾延迟或整体性能已经追平。配置、版本演进和原始工件见
+`docs/analysis/2026-07-16-data-path-performance-remediation.md`。
+
 历史测试数据来自一次AutoDL原生Ubuntu运行，实际硬件只能以对应原始工件中的环境记录为准，不作为后续实例的固定配置。该轮模型为Qwen/Qwen3-4B，软件栈为vLLM0.23.0和LMCache0.4.7；主矩阵采用`multi_round`workload、`gpu_memory_utilization=0.40`、`output_len=16`，覆盖1024到10240tokens上下文长度，比较`DDL-SAVER`、`LMCache-cpu`和`nativevLLM`三种模式。原始数据和分析结果保存在`experiments/final_result/`，核心汇总来自`experiments/final_result/final_report.json`和`experiments/final_result/final_analysis.json`。
 
 历史矩阵曾记录SAVER相对LMCache-cpu的冷TTFT和吞吐差异，以及经冷热TTFT推算的
@@ -202,7 +209,7 @@ estimated reuse。**2026-07-15审计已撤销这组性能、命中率和上下�
 实际执行了不同数量的请求，命中率不是物理计数，旧扩展扫描又受错误`max_model_len`
 限制。下表和图片只保留为历史问题记录，禁止进入决赛图表或结论。
 
-**证据边界（2026-07-13）**：`final_analysis.json`中该轮SAVER的`save_count`、`load_count`和`promote_count`均为0，原因是APC-first调度未触发SAVER外部load路径。因此历史性能数据只能表述为该端到端配置下的观测值，不能单独证明CPU/SSD回填、MLT H2D或SSD提升收益。当前 WSL 已验证 CPU 外部回填和同步 CPU→SSD→CPU→GPU 闭环，但正式引用性能、SSD、MLT 或扩展指标前仍必须在原生 Linux 对最终提交重跑功能门禁和正常矩阵。
+**证据边界（2026-07-13）**：`final_analysis.json`中该轮SAVER的`save_count`、`load_count`和`promote_count`均为0，原因是APC-first调度未触发SAVER外部load路径。因此历史性能数据只能表述为该端到端配置下的观测值，不能单独证明CPU/SSD回填、MLT H2D或SSD提升收益。当前主路径已在原生Linux通过CPU→SSD→CPU→GPU和MLT功能门禁，但正式引用性能、扩展或相对收益前，仍须在最终提交上运行统一重复矩阵。
 
 | 指标 | DDL-SAVER | LMCache-cpu | nativevLLM | 结论 |
 |------|-----------|-------------|------------|------|
