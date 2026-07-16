@@ -56,7 +56,10 @@ store在完整prefix ready前将其再次驱逐。只有正式`prepare_load`已�
 常规引用后才释放临时引用和owner，不等待请求decode结束；准备GPU load失败、请求结束、
 超时或shutdown也必须成对释放临时引用。竞争请求保留已有CPU命中，其余部分按cache
 miss重算。owner长期没有ready块进展时同样fail-open重算。两类fallback有独立事件且
-不计external hit，避免用无限`deferred`换取虚假命中率。
+不计external hit，避免用无限`deferred`换取虚假命中率。如果owner组装期间出现真实
+竞争，释放时按本次owner实际用时和竞争请求数设置有界自适应backoff；backoff期间保留
+已在CPU ready的命中，但新的SSD promotion fail-open重算。无竞争的低压力运行不触发
+该门禁，避免用固定设备或固定上下文阈值冒充成本模型。
 
 namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑、vLLM/LMCache版本、prefix hash算法、Python hash seed身份和SSD持久化模式。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。显式`--saver-ssd-root`表示跨服务restart模式，runner在server进程启动前固定`PYTHONHASHSEED`；没有稳定seed的随机Python hash只能用于run-scoped目录，不能复用旧索引。
 

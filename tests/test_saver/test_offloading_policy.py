@@ -222,6 +222,8 @@ def _lookup_manager(primary, *, timeout_ns=30_000_000_000):
     manager._promotion_pending_this_step = False
     manager._promotion_pins = {}
     manager._promotion_pin_contexts = {}
+    manager._promotion_contender_count = 0
+    manager._promotion_backoff_until_ns = 0
     manager._promotion_bypass = set()
     manager._contention_reported = set()
     manager._transfer_jobs = {}
@@ -287,6 +289,40 @@ def test_tiering_promotion_stall_falls_back_to_recomputation(monkeypatch):
         for event, _ in manager._saver_metrics.events
     )
     assert manager._promotion_owner is None
+
+
+def test_tiering_backs_off_new_ssd_promotions_after_contention(monkeypatch):
+    parent_calls = []
+    monkeypatch.setattr(
+        TieringOffloadingManager,
+        "lookup",
+        lambda _self, _key, context: parent_calls.append(context.req_id) or None,
+    )
+    monkeypatch.setattr(
+        TieringOffloadingManager,
+        "_maybe_process_finished_jobs",
+        lambda _self: None,
+    )
+    primary = SimpleNamespace(lookup=lambda *_args: False)
+    manager = _lookup_manager(primary, timeout_ns=1_000)
+
+    manager._promotion_owner = "owner"
+    manager._promotion_started_ns = 100
+    manager._promotion_contender_count = 2
+    manager._release_promotion_owner("gpu_load_prepared", now_ns=200)
+
+    assert manager._promotion_backoff_until_ns == 400
+    monkeypatch.setattr(
+        "src.integration.vllm.offloading.manager.time.monotonic_ns",
+        lambda: 250,
+    )
+    assert manager.lookup(_key(27), ReqContext("deferred")) is False
+    assert "deferred" in manager._promotion_bypass
+    assert parent_calls == []
+    assert any(
+        event == "promotion_backpressure_fallback"
+        for event, _ in manager._saver_metrics.events
+    )
 
 
 def test_tiering_pins_promoted_prefix_until_gpu_load_is_prepared(monkeypatch):

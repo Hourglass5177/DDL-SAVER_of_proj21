@@ -225,6 +225,11 @@ acquire/release、assembly pin/unpin、fallback事件、deferred请求数和物�
 promotion blocks显著多于CPU→GPU blocks，应先按组装抖动判定无效，不能把反复搬运或
 runner超时当作吞吐测点。
 
+promotion owner发生竞争后会按本次实际组装耗时和竞争数启动有界backoff。诊断报告应
+同时保留`promotion_backoff_armed`和`promotion_backpressure_fallback`；它们代表主动
+转为重算，不是external miss故障，也不得算作物理命中。比较性能时需同时报告物理恢复
+量，防止通过完全关闭冷层获得虚假的SAVER收益。
+
 ## Workload类型
 
 | workload | 说明 |

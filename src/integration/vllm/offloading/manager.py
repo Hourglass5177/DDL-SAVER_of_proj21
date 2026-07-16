@@ -194,6 +194,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_pending_this_step = False
         self._promotion_pins: dict[str, set[OffloadKey]] = {}
         self._promotion_pin_contexts: dict[str, ReqContext] = {}
+        self._promotion_contender_count = 0
+        self._promotion_backoff_until_ns = 0
         self._promotion_bypass: set[str] = set()
         self._contention_reported: set[str] = set()
         self._backing_mode = str(backing_mode).lower()
@@ -208,21 +210,17 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
     def _release_promotion_owner(self, reason: str, *, now_ns: int | None = None) -> None:
         if self._promotion_owner is None:
             return
-        elapsed_s = (
-            max(
-                0,
-                (time.monotonic_ns() if now_ns is None else now_ns)
-                - self._promotion_started_ns,
-            )
-            / 1e9
+        finished_ns = time.monotonic_ns() if now_ns is None else now_ns
+        elapsed_ns = (
+            max(0, finished_ns - self._promotion_started_ns)
             if self._promotion_started_ns
-            else 0.0
+            else 0
         )
         self._saver_metrics.record(
             "promotion_owner_released",
             success=True,
             reason=reason,
-            elapsed_s=elapsed_s,
+            elapsed_s=elapsed_ns / 1e9,
             max_ready_blocks=self._promotion_max_ready,
         )
         pinned = self._promotion_pins.pop(self._promotion_owner, set())
@@ -235,12 +233,31 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 reason=reason,
                 blocks=len(pinned),
             )
+        if (
+            self._promotion_contender_count > 0
+            and reason in {"gpu_load_prepared", "stall_fallback"}
+        ):
+            backoff_ns = min(
+                self._promotion_stall_timeout_ns,
+                elapsed_ns * min(4, self._promotion_contender_count),
+            )
+            self._promotion_backoff_until_ns = max(
+                self._promotion_backoff_until_ns,
+                finished_ns + backoff_ns,
+            )
+            self._saver_metrics.record(
+                "promotion_backoff_armed",
+                success=True,
+                contender_count=self._promotion_contender_count,
+                backoff_s=backoff_ns / 1e9,
+            )
         self._promotion_owner = None
         self._promotion_started_ns = 0
         self._promotion_last_progress_ns = 0
         self._promotion_max_ready = 0
         self._promotion_ready_this_step = 0
         self._promotion_pending_this_step = False
+        self._promotion_contender_count = 0
 
     def _pin_promotion_key(
         self,
@@ -260,6 +277,20 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         now_ns = time.monotonic_ns()
         if req_id in self._promotion_bypass:
             result: bool | None = False
+        elif (
+            self._promotion_owner is None
+            and now_ns < self._promotion_backoff_until_ns
+        ):
+            self._maybe_process_finished_jobs()
+            result = self.primary_tier.lookup(key, req_context)
+            if result is not True:
+                self._promotion_bypass.add(req_id)
+                result = False
+                self._saver_metrics.record(
+                    "promotion_backpressure_fallback",
+                    success=True,
+                    remaining_s=(self._promotion_backoff_until_ns - now_ns) / 1e9,
+                )
         elif self._promotion_owner not in {None, req_id}:
             # vLLM requires every block in a matched prefix to be resident in
             # the CPU primary tier at the same time. Concurrent SSD promotions
@@ -272,6 +303,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 result = False
                 if req_id not in self._contention_reported:
                     self._contention_reported.add(req_id)
+                    self._promotion_contender_count += 1
                     self._saver_metrics.record(
                         "promotion_contention_fallback",
                         success=True,
@@ -287,6 +319,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     self._promotion_max_ready = 0
                     self._promotion_ready_this_step = 0
                     self._promotion_pending_this_step = True
+                    self._promotion_contender_count = 0
                     self._saver_metrics.record(
                         "promotion_owner_acquired",
                         success=True,
