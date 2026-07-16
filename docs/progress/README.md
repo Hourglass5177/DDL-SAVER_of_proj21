@@ -22,6 +22,7 @@
 | `014-policy-data-contract.md` | 策略数据合同 | 统一真实信号、动作、Ghost反馈和策略遥测边界 |
 | `015-competition-metrics-contract.md` | 四项核心指标 | 物理命中、分层延迟、有效工作集与SLO goodput合同 |
 | `016-native-metrics-calibration.md` | 原生指标校准 | 四模式资格、三级资源校准和并发promotion活锁修复 |
+| `017-ssd-hotpath-and-benchmark-correction.md` | SSD热路径与benchmark修正 | 两种持久化语义、阶段遥测、工作集reference和固定负载诊断 |
 
 ## 使用约定
 

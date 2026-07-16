@@ -4,6 +4,7 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-16-ssd-hotpath-and-goodput.md](2026-07-16-ssd-hotpath-and-goodput.md) | SSD热路径整改、工作集边界修正和四模式固定负载短板 |
 | [2026-07-15-native-metrics-calibration.md](2026-07-15-native-metrics-calibration.md) | 原生四模式资格、负载校准、promotion活锁修复和断线续测点 |
 | [2026-07-15-competition-metrics-remediation.md](2026-07-15-competition-metrics-remediation.md) | 四项比赛核心指标合同、goodput与有效工作集搜索入口 |
 | [2026-07-15-recovery-benchmark-audit.md](2026-07-15-recovery-benchmark-audit.md) | 长输出恢复正确性、统一workload预算和旧性能/消融/扩展结论撤销 |

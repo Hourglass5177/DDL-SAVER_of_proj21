@@ -149,7 +149,7 @@ GhostTracker记录真实逐出后的块，并把重访问反馈给分位置组�
 
 ```bash
 python -m pytest tests/test_saver -q
-# 2026-07-16，SSD事务/指标、工作集reference及边界搜索整改后的本地回归：285 passed。
+# 2026-07-16，SSD事务/指标、工作集reference及边界搜索整改后的本地与原生Linux回归：285 passed。
 ```
 
 测试覆盖：
@@ -447,13 +447,14 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 
 ### 当前不足
 
-1. **SSD故障覆盖仍不完整**：clean原生Linux已通过跨服务复用、定点checksum corruption、ENOSPC、publish窗口错误和load取消门禁，但仍缺真实short-write、进程crash、queue saturation和NVMe长压证据。
-2. **进程拓扑待验收**：新主路径使用vLLM shared offload region，不再依赖legacy tensor单例；多进程、多GPU、TP/PP和多KV group仍缺正式矩阵。
-3. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。
-4. **多模型和硬件覆盖有限**：当前功能证据集中在Qwen与NVIDIA环境，未能证明通用平台支持。
-5. **策略消融未完成**：Ghost/FTRL、准入和强制驱逐已有开关，但缺少同条件原生Linux矩阵来量化组件贡献。
-6. **MLT环境与ABI差异**：MLT默认`auto`并要求能力门禁和启动自检；canonical二维`torch.int8`只是字节页，不等于FP8。WSL effective engine为`wsl-safe-copy`；clean原生Linux单卡BF16的`auto/on`已分别由双向物理事件通过，但性能、多布局和多拓扑不能外推。
-7. **跨服务持久化**：显式SSD root必须配合server启动前固定`PYTHONHASHSEED`和namespace身份。run2允许在复用旧key后继续持久化其他逻辑块；门禁按completed/skipped/evicted/rejected事件重放集合并核对索引与文件，corruption后还必须证明目标key缺席或已被有效重发布，不能用文件数、exact或quarantine单项代替。
+1. **短中上下文性能仍未达标**：统一2 RPS单次诊断中SAVER请求吞吐为1.391 RPS，LMCache-cpu为1.946 RPS。三级恢复真实发生，但全量SSD backing、checksum/编码和队列等待造成明显写放大与长尾；该结果用于定位，不是正式性能结论。详见`docs/analysis/2026-07-16-ssd-hotpath-and-goodput.md`。
+2. **SSD故障覆盖仍不完整**：clean原生Linux已通过跨服务复用、定点checksum corruption、ENOSPC、publish窗口错误和load取消门禁，但仍缺真实short-write、进程crash、queue saturation和NVMe长压证据。
+3. **进程拓扑待验收**：新主路径使用vLLM shared offload region，不再依赖legacy tensor单例；多进程、多GPU、TP/PP和多KV group仍缺正式矩阵。
+4. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。
+5. **多模型和硬件覆盖有限**：当前功能证据集中在Qwen与NVIDIA环境，未能证明通用平台支持。
+6. **策略消融未完成**：Ghost/FTRL、准入和强制驱逐已有开关，但缺少同条件原生Linux矩阵来量化组件贡献。
+7. **MLT环境与ABI差异**：MLT默认`auto`并要求能力门禁和启动自检；canonical二维`torch.int8`只是字节页，不等于FP8。WSL effective engine为`wsl-safe-copy`；clean原生Linux单卡BF16的`auto/on`已分别由双向物理事件通过，但性能、多布局和多拓扑不能外推。
+8. **跨服务持久化**：显式SSD root必须配合server启动前固定`PYTHONHASHSEED`和namespace身份。run2允许在复用旧key后继续持久化其他逻辑块；门禁按completed/skipped/evicted/rejected事件重放集合并核对索引与文件，corruption后还必须证明目标key缺席或已被有效重发布，不能用文件数、exact或quarantine单项代替。
 
 ### 可改进方向
 
