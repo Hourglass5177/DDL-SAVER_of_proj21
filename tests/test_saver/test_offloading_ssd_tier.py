@@ -1,5 +1,6 @@
 import errno
 import json
+import threading
 import time
 from types import SimpleNamespace
 
@@ -28,6 +29,10 @@ def _tier(
     capacity=64 * 1024,
     coordinator=None,
     fault_mode="none",
+    persistence_mode="restart",
+    max_pending_read_jobs=None,
+    max_pending_write_jobs=None,
+    max_pending_write_bytes=None,
 ):
     spec = SimpleNamespace(extra_config={})
     return SAVERSSDSecondaryTier(
@@ -38,6 +43,10 @@ def _tier(
         namespace=namespace or {"model": "unit", "layout": "canonical"},
         coordinator=coordinator,
         fault_injector=SSDFaultInjector(fault_mode),
+        persistence_mode=persistence_mode,
+        max_pending_read_jobs=max_pending_read_jobs,
+        max_pending_write_jobs=max_pending_write_jobs,
+        max_pending_write_bytes=max_pending_write_bytes,
     )
 
 
@@ -56,6 +65,16 @@ def _job(job_id, key, block_id, promotion):
         job_id=job_id,
         keys=[key],
         block_ids=np.array([block_id], dtype=np.int64),
+        is_promotion=promotion,
+        req_context=ReqContext(f"r{job_id}"),
+    )
+
+
+def _multi_job(job_id, keys, block_ids, promotion=False):
+    return JobMetadata(
+        job_id=job_id,
+        keys=list(keys),
+        block_ids=np.array(block_ids, dtype=np.int64),
         is_promotion=promotion,
         req_context=ReqContext(f"r{job_id}"),
     )
@@ -392,3 +411,196 @@ def test_injected_load_cancellation_preserves_destination(tmp_path):
     np.testing.assert_array_equal(rows[3], before)
     assert reader.lookup(key, ReqContext("still-valid")) is True
     reader.shutdown()
+
+
+def test_run_mode_skips_data_and_directory_sync(tmp_path, monkeypatch):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    tier = _tier(tmp_path, rows, persistence_mode="run")
+    calls = {"data": 0, "directory": 0}
+
+    def record_data_sync(_fd):
+        calls["data"] += 1
+
+    def record_directory_sync(_path):
+        calls["directory"] += 1
+
+    monkeypatch.setattr(
+        "src.integration.vllm.offloading.ssd_tier.os.fdatasync",
+        record_data_sync,
+    )
+    monkeypatch.setattr(tier, "_fsync_dir", record_directory_sync)
+
+    tier.submit_store(_job(41, _key(41), 0, False))
+
+    assert _wait(tier, 41).success
+    assert calls == {"data": 0, "directory": 0}
+    tier.shutdown()
+
+
+def test_restart_mode_syncs_batch_once_per_directory(tmp_path, monkeypatch):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    tier = _tier(tmp_path, rows, persistence_mode="restart")
+    calls = {"data": 0, "directory": 0}
+    real_data_sync = __import__("os").fdatasync
+    real_directory_sync = tier._fsync_dir
+
+    def record_data_sync(fd):
+        calls["data"] += 1
+        real_data_sync(fd)
+
+    def record_directory_sync(path):
+        calls["directory"] += 1
+        real_directory_sync(path)
+
+    monkeypatch.setattr(
+        "src.integration.vllm.offloading.ssd_tier.os.fdatasync",
+        record_data_sync,
+    )
+    monkeypatch.setattr(tier, "_fsync_dir", record_directory_sync)
+    key1 = b"\x44" * 16 + (0).to_bytes(4, "big")
+    key2 = b"\x44" * 15 + b"\x45" + (0).to_bytes(4, "big")
+
+    tier.submit_store(_multi_job(42, (key1, key2), (0, 1)))
+
+    assert _wait(tier, 42).success
+    assert calls == {"data": 2, "directory": 1}
+    tier.shutdown()
+
+
+def test_store_batch_uses_one_index_commit(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    tier = _tier(tmp_path, rows)
+    statements = []
+    tier._db.set_trace_callback(statements.append)
+
+    tier.submit_store(_multi_job(43, (_key(43), _key(44)), (0, 1)))
+
+    assert _wait(tier, 43).success
+    commits = [statement for statement in statements if statement == "COMMIT"]
+    assert len(commits) == 1
+    tier.shutdown()
+
+
+def test_lookup_access_is_buffered_until_flush(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(45)
+    tier = _tier(tmp_path, rows)
+    tier.submit_store(_job(44, key, 0, False))
+    assert _wait(tier, 44).success
+    key_text = next(iter(tier._db.execute("SELECT key FROM blocks")))[0]
+    before = tier._db.execute(
+        "SELECT last_access_ns FROM blocks WHERE key = ?", (key_text,)
+    ).fetchone()[0]
+
+    assert tier.lookup(key, ReqContext("touch")) is True
+    buffered = tier._pending_access_ns[key_text]
+    unchanged = tier._db.execute(
+        "SELECT last_access_ns FROM blocks WHERE key = ?", (key_text,)
+    ).fetchone()[0]
+    assert unchanged == before
+    with tier._lock:
+        tier._flush_accesses_locked()
+    flushed = tier._db.execute(
+        "SELECT last_access_ns FROM blocks WHERE key = ?", (key_text,)
+    ).fetchone()[0]
+    assert flushed == buffered
+    tier.shutdown()
+
+
+def test_write_backpressure_skips_backing_without_failing_parent(tmp_path, monkeypatch):
+    rows = np.arange(5 * 128, dtype=np.uint8).reshape(5, 128)
+    keys = (_key(46), _key(47))
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, ssd_enabled=True)
+    coordinator.observe_request(keys, "backpressure")
+    for key in keys:
+        assert coordinator.decide_store(key).backing_tier == Tier.SSD
+    tier = _tier(
+        tmp_path,
+        rows,
+        coordinator=coordinator,
+        max_pending_write_jobs=1,
+    )
+    started = threading.Event()
+    release = threading.Event()
+    real_store_job = tier._store_job
+
+    def blocked_store(*args, **kwargs):
+        started.set()
+        assert release.wait(3.0)
+        return real_store_job(*args, **kwargs)
+
+    monkeypatch.setattr(tier, "_store_job", blocked_store)
+    tier.submit_store(_job(45, keys[0], 0, False))
+    assert started.wait(1.0)
+    tier.submit_store(_job(46, keys[1], 1, False))
+
+    assert _wait(tier, 46).success
+    skipped = coordinator.snapshot(keys[1])
+    assert skipped.ssd_backing_state == "not_requested"
+    assert skipped.last_action == "ssd_store_skipped"
+    release.set()
+    assert _wait(tier, 45).success
+    assert tier.stats()["blocks"] == 1
+    tier.shutdown()
+
+    events = [
+        json.loads(line)
+        for path in (tmp_path / "metrics").glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    backpressure = [event for event in events if event["event"] == "ssd_store_backpressure"]
+    assert backpressure[-1]["reason"] == "pending_write_jobs"
+    completions = [event for event in events if event["event"] == "ssd_store_complete"]
+    skipped_completion = next(
+        event for event in completions if event["failure_code"] == "write_backpressure"
+    )
+    assert skipped_completion["success"] is True
+    assert skipped_completion["completed_blocks"] == 0
+    assert skipped_completion["resource_skipped_key_ids"]
+
+
+def test_write_backpressure_preserves_already_resident_duplicate(tmp_path, monkeypatch):
+    rows = np.arange(6 * 128, dtype=np.uint8).reshape(6, 128)
+    resident_key = _key(48)
+    blocker_key = _key(49)
+    skipped_key = _key(50)
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, ssd_enabled=True)
+    coordinator.observe_request(
+        (resident_key, blocker_key, skipped_key),
+        "duplicate-backpressure",
+    )
+    for key in (resident_key, blocker_key, skipped_key):
+        assert coordinator.decide_store(key).backing_tier == Tier.SSD
+    tier = _tier(
+        tmp_path,
+        rows,
+        coordinator=coordinator,
+        max_pending_write_jobs=1,
+    )
+    tier.submit_store(_job(47, resident_key, 0, False))
+    assert _wait(tier, 47).success
+
+    started = threading.Event()
+    release = threading.Event()
+    real_store_job = tier._store_job
+
+    def blocked_store(*args, **kwargs):
+        started.set()
+        assert release.wait(3.0)
+        return real_store_job(*args, **kwargs)
+
+    monkeypatch.setattr(tier, "_store_job", blocked_store)
+    tier.submit_store(_job(48, blocker_key, 1, False))
+    assert started.wait(1.0)
+    tier.submit_store(
+        _multi_job(49, (resident_key, skipped_key), (0, 2))
+    )
+
+    assert _wait(tier, 49).success
+    assert coordinator.snapshot(resident_key).ssd_resident is True
+    skipped = coordinator.snapshot(skipped_key)
+    assert skipped.ssd_resident is False
+    assert skipped.last_action == "ssd_store_skipped"
+    release.set()
+    assert _wait(tier, 48).success
+    tier.shutdown()

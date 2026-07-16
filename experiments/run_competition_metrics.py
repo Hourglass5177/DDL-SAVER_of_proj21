@@ -198,7 +198,11 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
         connector_mode=mode,
         lmcache_cpu_gb=args.cpu_gb,
         saver_ssd_gb=args.ssd_gb,
-        saver_ssd_root=str(run_dir / "ssd") if mode == "saver-offload" else None,
+        saver_ssd_root=(
+            str(run_dir / "ssd")
+            if mode == "saver-offload" and args.saver_persistence_mode == "restart"
+            else None
+        ),
         saver_model_fingerprint=None,
         saver_ssd_fault_mode="none",
         wsl=args.wsl,
@@ -678,7 +682,7 @@ def _build_capacity_command(
         "--output-dir",
         str(run_dir),
     ]
-    if mode == "saver-offload":
+    if mode == "saver-offload" and args.saver_persistence_mode == "restart":
         command.extend(["--saver-ssd-root", str(run_dir / "ssd")])
     if args.kv_cache_dtype:
         command.extend(["--kv-cache-dtype", args.kv_cache_dtype])
@@ -898,6 +902,15 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--max-concurrency", type=int, default=16)
     parser.add_argument("--cpu-gb", type=float, default=0.25)
     parser.add_argument("--ssd-gb", type=float, default=4.0)
+    parser.add_argument(
+        "--saver-persistence-mode",
+        choices=["run", "restart"],
+        default="run",
+        help=(
+            "run uses point-scoped fast durability; restart enables strict "
+            "cross-service persistence and is not the formal performance default"
+        ),
+    )
     parser.add_argument("--mlt-mode", choices=["off", "auto", "on"], default="auto")
     parser.add_argument("--kv-cache-dtype", default=None)
     parser.add_argument("--seed", type=int, default=42)

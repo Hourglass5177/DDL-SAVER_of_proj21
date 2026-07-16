@@ -37,7 +37,12 @@ run-scoped process-sharded JSONL metrics
 
 ### SSD
 
-`SAVERSSDSecondaryTier`以一个不可变文件保存一个完整逻辑block。写入顺序为：临时文件完整写入、`fdatasync`、原子`rename`、目录`fsync`、SQLite WAL索引提交。文件头记录schema、namespace、内容键、group、payload长度、checksum和effective codec。
+`SAVERSSDSecondaryTier`以一个不可变文件保存一个完整逻辑block。两种持久性共享临时文件完整写入、原子`rename`和批量SQLite WAL索引提交，但保证不同：
+
+- `run`用于单服务、run-scoped的可重建冷层，不承诺进程/主机故障后的复用；省略逐文件`fdatasync`和目录`fsync`，使用批量索引事务降低热路径写放大。
+- `restart`用于跨服务复用和故障门禁；每个payload先`fdatasync`，同一批次按目录合并`fsync`，再批量提交索引，并要求稳定hash seed和完整namespace身份。
+
+文件头记录schema、namespace、内容键、group、payload长度、checksum和effective codec。两种模式都保留完整块、checksum、原子可见性和staged load正确性；`run`降低的是故障持久性，不是数据校验或命中门禁。
 
 读取先把同一promotion job的全部block解码、校验并暂存；任一block失败时不修改CPU目标。全部校验成功后才写入CPU共享区。LRU容量按实际文件字节计算，活跃或受保护key不能被删除；重启时清理半写临时文件、删除失效索引并校验孤儿文件。
 
@@ -48,6 +53,8 @@ cache miss重算。owner长期没有ready块进展时同样fail-open重算。两
 事件且不计external hit，避免用无限`deferred`换取虚假命中率。
 
 namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑、vLLM/LMCache版本、prefix hash算法、Python hash seed身份和SSD持久化模式。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。显式`--saver-ssd-root`表示跨服务restart模式，runner在server进程启动前固定`PYTHONHASHSEED`；没有稳定seed的随机Python hash只能用于run-scoped目录，不能复用旧索引。
+
+读任务、写任务和待写字节分别设置上限。写侧超过上限时，不阻塞vLLM CPU父任务，而是将尚未存在的SSD backing记为`resource_skipped`并允许后续重算；已存在的重复key保持resident。该路径不是I/O失败，也不产生physical store或external hit。读取队列饱和则返回失败，由tiering生命周期fail-open重算。
 
 ## MLT与fallback
 
@@ -75,7 +82,7 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 
 ## 指标语义
 
-每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason、成功与失败block/token/bytes、admission、external lookup、SSD store/load、transfer latency以及策略feature/decision/feedback/weight/fallback。
+每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。metrics schema v3汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason、成功与失败block/token/bytes、admission、external lookup、SSD store/load、transfer latency以及策略feature/decision/feedback/weight/fallback。
 
 - `external_lookup_positive_count`：scheduler发现完整块已在CPU主层就绪的次数。
 - `external_hit_tokens`：CPU到GPU handler成功完成的物理token数；失败job不计入。
@@ -87,6 +94,7 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 - GPU→CPU、CPU→SSD、SSD→CPU和CPU→GPU成功任务分别记录batch latency，聚合
   count/mean/p50/p95/p99/max。没有样本保持`null`，策略侧`load_cost_us` EWMA不能
   替代比赛访问延迟。
+- SSD store进一步拆分queue wait、CPU snapshot、encode/checksum、write、data sync、rename/dir sync、index commit、eviction和worker总耗时；SSD load拆分queue wait、index lookup、read、decode/checksum、CPU commit和worker总耗时。每项保留count/mean/p50/p95/p99/max，便于区分队列、事务和介质瓶颈。
 - 单run只发布绝对request/output/total-token throughput。正式增幅由外部编排器在
   固定trace和SLO下配对计算；有效上下文扩展以固定请求长度的物理可复用工作集为
   对象，以GPU-only APC为基线，不使用单请求OOM边界。

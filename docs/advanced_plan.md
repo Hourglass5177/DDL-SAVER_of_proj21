@@ -20,6 +20,8 @@
 
 > 2026-07-14 策略合同更新：提交`60426bc`已把PolicyCoordinator接入primary/SSD/MLT生命周期，并在clean原生Linux完成`auto` strict三级闭环、84请求`multi_round`、712次Ghost/FTRL更新及ENOSPC/publish-window/cancel三种故障工件。数据合同已开放给ljx进行策略实现；shared并发工件、APC/recompute成本、多模型/拓扑、压缩和正式收益矩阵仍未完成。完整证据见`docs/analysis/2026-07-14-native-policy-and-fault-gates.md`。
 
+> 2026-07-16 SSD热路径整改：本地实现已区分run-scoped快速冷层与restart严格持久化，加入批量索引事务、访问时间缓冲、读写独立回压、待写字节上限和metrics v3阶段耗时；正式四指标编排器默认run模式，持久化/corruption门禁继续使用restart。282项本地单测通过，原生Linux功能与定点性能复验完成前不宣称收益。
+
 ## 1. 执行摘要
 
 DDL-SAVER 当前已经具备以下可信能力：

@@ -43,6 +43,8 @@
 - catalog、payload store、tier ledger、movement state 和 telemetry 必须一致。修改任一组件前先定义所有权和失败行为。
 - 主数据路径是 `saver-offload` / `SAVEROffloadingSpec`。新增 CPU、SSD、MLT、namespace 或 tier 生命周期能力只能进入该路径。`SAVERConnectorV2` 仅作为 `saver-v2-legacy` 正确性回归及未迁移实验，不得继续形成第二套主数据面。
 - SSD 以完整逻辑 offload block 发布和恢复。保持 namespace 隔离、checksum、write/fsync/rename/index 顺序、staged all-or-nothing load、有界容量和 restart reconciliation。
+- SSD明确区分`run`和`restart`持久性：`run`只保证当前服务内可用，允许批量提交和省略逐文件/目录强同步；`restart`必须保持data sync、rename、目录sync、索引提交和稳定hash身份。正式性能测点默认使用run-scoped目录，跨服务复用/corruption门禁必须使用restart，二者不能混为同一性能配置。
+- SSD读写队列和待写字节分别有界。写侧回压可以跳过可重算的SSD backing并让CPU父任务正常完成，但必须记录resource-skipped，且不得把该key标为SSD resident、physical store或external hit。
 - vLLM tiering要求命中prefix的全部block同时在CPU primary ready。并发promotion总工作集超过CPU池时必须串行组装或有界fail-open重算，禁止无限`deferred`、promotion thrash或把fallback计为external hit。
 - MLT 默认是 capability-gated `auto`。`on` 的资格检查或 CUDA guard roundtrip 失败必须明确启动失败；fallback 必须记录 effective engine，绝不能报告为 MLT。WSL safe-copy 不是原生 Linux MLT 证据。
 - vLLM canonical KV tensor 的 `torch.int8` 可只是底层字节页视图，不等于 FP8/int8 量化。MLT 必须从 `AttentionSpec` 读取逻辑 dtype、量化模式、page geometry 和布局后再建立零拷贝逻辑视图；没有量化配置证据不得把 storage dtype 写成 FP8 结论。
@@ -62,6 +64,7 @@
 
 - 每个结论都要记录环境、commit、模型、connector mode、workload、关键参数、重复次数、原始工件位置和已知限制。
 - 功能资格门禁可以按不同存储层的语义使用定点压力和容量，但其性能不得横向比较；正式性能对照必须由同一编排器统一模型、资源预算、trace、到达率和SLO。
+- 正式性能编排器必须显式记录SSD持久性模式；默认使用`run`，`restart`只用于持久性收益/代价专项或功能门禁，不能把强持久化结果静默当成默认数据面性能。
 - 先报告绝对指标：cold/warm TTFT、吞吐、正确性、external hit block/token、上下文能力、CPU RSS、GPU 增量、SSD I/O、启动时间。比例不能掩盖更差的绝对值。
 - 按上下文长度和压力档位分层，不得只依赖总体均值。
 - 跨connector对照必须复用完全相同的请求集合和压力计划。根据各服务自己的`num_gpu_blocks`分别生成filler会使结果不可比；应先校准并显式传同一个`--workload-gpu-blocks`。

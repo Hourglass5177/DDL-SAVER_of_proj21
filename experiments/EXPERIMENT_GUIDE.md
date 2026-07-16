@@ -287,6 +287,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
    以APC GPU-only工作集为1.0x；探索点单次、边界三次。搜索上限仍通过时只能报告
    下界，不能计算扩展倍数，也不逐级拉长单请求直到OOM。
 6. 正式编排器要求各模式都有当前clean commit的功能资格门禁；资格压力可因存储层语义不同而不同，不能比较其性能。正式point由编排器统一资源、trace和SLO；`--diagnostic`结果不可进比赛图表。
+7. 正式point默认使用run-scoped SSD：保留完整块、checksum和原子可见性，但不执行逐文件/目录强同步。跨服务复用、corruption和重启对账必须另用restart模式；两种结果不能混在同一性能分组。
 
 ### 5.2 Workload设计原则
 

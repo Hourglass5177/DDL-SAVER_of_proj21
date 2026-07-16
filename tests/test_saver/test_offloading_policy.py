@@ -74,6 +74,34 @@ def test_coordinator_tracks_position_sharing_completion_and_unavailable_signals(
     assert coordinator.snapshot(keys[1]).is_complete
 
 
+def test_coordinator_exposes_split_ssd_pressure_and_latency_signals():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, ssd_enabled=True)
+    key = _key(5)
+
+    coordinator.update_ssd_stats(
+        {
+            "used_bytes": 25,
+            "capacity_bytes": 100,
+            "pending_jobs": 3,
+            "pending_read_jobs": 1,
+            "pending_write_jobs": 2,
+            "pending_write_bytes": 4096,
+        }
+    )
+    coordinator.record_ssd_latency("store", 100.0)
+    coordinator.record_ssd_latency("store", 200.0)
+    coordinator.record_ssd_latency("load", 300.0)
+
+    signals = coordinator.snapshot(key)
+    assert signals.ssd_pressure == 0.25
+    assert signals.pending_ssd_jobs == 3
+    assert signals.pending_ssd_read_jobs == 1
+    assert signals.pending_ssd_write_jobs == 2
+    assert signals.pending_ssd_write_bytes == 4096
+    assert signals.ssd_store_cost_us == 120.0
+    assert signals.load_cost_us == 300.0
+
+
 def test_request_position_and_dependencies_continue_across_store_batches():
     coordinator = SAVERPolicyCoordinator(block_tokens=16)
     keys = [_key(11), _key(12), _key(13), _key(14)]

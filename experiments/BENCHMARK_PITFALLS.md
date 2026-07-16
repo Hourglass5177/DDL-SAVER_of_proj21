@@ -689,3 +689,26 @@ retrieve。同时vLLM 0.23的native进程在未传正向开关时仍可能启用
 此外，LMCache 0.4.7的`LMCacheStatsLogger`每10秒才把interval stats刷新到Prometheus。
 recovery后立即抓取会出现“日志已写need to load，结构化计数仍为0”的假阴性。runner
 必须等待下一次发布或超时保留0，不能手工从日志改写结果JSON。
+
+## BUG 31: 正式性能编排器误用跨重启强持久化模式（2026-07-16）
+
+### 症状
+
+正式吞吐和有效工作集point为SAVER显式传入固定`--saver-ssd-root`。runner据此进入
+`restart`模式，对每个payload执行`fdatasync`并同步目录。该成本适合跨服务持久性门禁，
+但不是单服务可重建冷层的默认性能语义，会把可靠性专项成本混入与APC/LMCache的主对照。
+
+### 修复
+
+- SSD数据层区分`run`和`restart`：两者都保留完整块、checksum、原子rename和staged load；
+  `run`省略逐文件/目录强同步，`restart`保持严格顺序和稳定hash身份。
+- 同一store job先准备完整文件，再按批次同步目录和提交SQLite索引；lookup访问时间缓冲，
+  不再每次命中单独提交事务。
+- 读任务、写任务和待写字节独立有界；写回压只跳过可重算backing，不误报失败、resident或命中。
+- metrics v3拆分queue、copy、checksum、write/read、sync、index和commit阶段。
+- `run_competition_metrics.py`默认`--saver-persistence-mode run`；只有显式restart才传固定root。
+
+### 教训
+
+持久性等级是benchmark配置，不是隐藏实现细节。比较性能前必须固定并记录故障保证；
+跨服务正确性门禁和默认在线数据面可以共享格式与校验，但不能被迫承担相同同步频率。

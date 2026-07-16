@@ -11,7 +11,7 @@ import struct
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Iterable
 
@@ -85,6 +85,8 @@ class _JobOutcome:
     completed_keys: tuple[str, ...] = ()
     skipped_existing_keys: tuple[str, ...] = ()
     policy_skipped_keys: tuple[str, ...] = ()
+    resource_skipped_keys: tuple[str, ...] = ()
+    timings_us: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -131,7 +133,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         namespace: dict[str, object],
         n_read_threads: int = 2,
         n_write_threads: int = 1,
-        max_pending_jobs: int = 64,
+        max_pending_jobs: int | None = None,
+        max_pending_read_jobs: int | None = None,
+        max_pending_write_jobs: int | None = None,
+        max_pending_write_bytes: int | None = None,
+        persistence_mode: str = "restart",
         coordinator: "SAVERPolicyCoordinator | None" = None,
         fault_injector: SSDFaultInjector | None = None,
     ) -> None:
@@ -146,7 +152,40 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         if capacity_bytes < self._block_size + _PREFIX.size:
             raise ValueError("SSD capacity cannot hold one complete logical block")
         self._capacity_bytes = int(capacity_bytes)
-        self._max_pending_jobs = max(1, int(max_pending_jobs))
+        read_threads = max(1, int(n_read_threads))
+        write_threads = max(1, int(n_write_threads))
+        legacy_limit = (
+            max(1, int(max_pending_jobs)) if max_pending_jobs is not None else None
+        )
+        self._max_pending_read_jobs = max(
+            1,
+            int(
+                max_pending_read_jobs
+                if max_pending_read_jobs is not None
+                else legacy_limit or 2 * read_threads
+            ),
+        )
+        self._max_pending_write_jobs = max(
+            1,
+            int(
+                max_pending_write_jobs
+                if max_pending_write_jobs is not None
+                else legacy_limit or 2 * write_threads
+            ),
+        )
+        default_pending_bytes = max(self._block_size, len(self._primary_bytes) // 2)
+        self._max_pending_write_bytes = max(
+            self._block_size,
+            int(
+                max_pending_write_bytes
+                if max_pending_write_bytes is not None
+                else default_pending_bytes
+            ),
+        )
+        self._persistence_mode = str(persistence_mode).lower()
+        if self._persistence_mode not in {"run", "restart"}:
+            raise ValueError("SSD persistence_mode must be run or restart")
+        self._strict_durability = self._persistence_mode == "restart"
         self._coordinator = coordinator
         self._fault_injector = fault_injector or SSDFaultInjector()
         self._namespace = dict(namespace)
@@ -172,7 +211,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             self._root / "index.sqlite3", check_same_thread=False, timeout=30.0
         )
         self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA synchronous=FULL")
+        self._db.execute(
+            f"PRAGMA synchronous={'FULL' if self._strict_durability else 'NORMAL'}"
+        )
         self._db.execute(
             """
             CREATE TABLE IF NOT EXISTS blocks (
@@ -188,13 +229,14 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         self._db.commit()
 
         self._active_keys: set[str] = set()
+        self._pending_access_ns: dict[str, int] = {}
         self._reserved_bytes = 0
         self._jobs: dict[int, _PendingJob] = {}
         self._reads = ThreadPoolExecutor(
-            max_workers=max(1, int(n_read_threads)), thread_name_prefix="saver-ssd-read"
+            max_workers=read_threads, thread_name_prefix="saver-ssd-read"
         )
         self._writes = ThreadPoolExecutor(
-            max_workers=max(1, int(n_write_threads)), thread_name_prefix="saver-ssd-write"
+            max_workers=write_threads, thread_name_prefix="saver-ssd-write"
         )
         self._reconcile()
         if self._coordinator is not None:
@@ -211,9 +253,10 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 raise ValueError("SSD namespace digest collision")
             return
         tmp = path.with_suffix(f".tmp.{os.getpid()}")
-        self._write_all(tmp, payload)
+        self._write_all(tmp, payload, sync_data=self._strict_durability)
         os.replace(tmp, path)
-        self._fsync_dir(path.parent)
+        if self._strict_durability:
+            self._fsync_dir(path.parent)
 
     def _relative_path(self, key: OffloadKey) -> Path:
         digest, group = _key_parts(key)
@@ -237,9 +280,17 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         }
 
     @staticmethod
-    def _write_all(path: Path, payload: bytes | memoryview) -> None:
+    def _write_all(
+        path: Path,
+        payload: bytes | memoryview,
+        *,
+        sync_data: bool = True,
+    ) -> tuple[float, float]:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        write_started = time.perf_counter_ns()
+        write_finished = write_started
+        sync_finished = write_started
         try:
             view = memoryview(payload)
             offset = 0
@@ -248,9 +299,16 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 if written <= 0:
                     raise OSError("short SSD write")
                 offset += written
-            os.fdatasync(fd)
+            write_finished = time.perf_counter_ns()
+            if sync_data:
+                os.fdatasync(fd)
+            sync_finished = time.perf_counter_ns()
         finally:
             os.close(fd)
+        return (
+            (write_finished - write_started) / 1_000.0,
+            (sync_finished - write_finished) / 1_000.0,
+        )
 
     @staticmethod
     def _fsync_dir(path: Path) -> None:
@@ -267,8 +325,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             raise ValueError("SSD block header is unexpectedly large")
         return _PREFIX.pack(_MAGIC, _SCHEMA_VERSION, len(header)) + header + payload, checksum
 
-    def _decode_file(self, path: Path, expected_key: str | None = None) -> tuple[dict, bytes]:
-        raw = path.read_bytes()
+    def _decode_bytes(
+        self, raw: bytes, expected_key: str | None = None
+    ) -> tuple[dict, bytes]:
         if len(raw) < _PREFIX.size:
             raise ValueError("truncated SSD block header")
         magic, version, header_len = _PREFIX.unpack_from(raw)
@@ -294,6 +353,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         if checksum != header.get("checksum"):
             raise ValueError("SSD block checksum mismatch")
         return header, payload
+
+    def _decode_file(self, path: Path, expected_key: str | None = None) -> tuple[dict, bytes]:
+        return self._decode_bytes(path.read_bytes(), expected_key=expected_key)
 
     @staticmethod
     def _failure_code(exc: BaseException) -> str:
@@ -371,22 +433,75 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         row = self._db.execute("SELECT COALESCE(SUM(file_size), 0) FROM blocks").fetchone()
         return int(row[0] if row else 0)
 
-    def _evict_for(self, required: int, protected: set[str]) -> bool:
+    def _record_access_locked(self, key_text: str, timestamp_ns: int) -> None:
+        self._pending_access_ns[key_text] = max(
+            int(timestamp_ns), self._pending_access_ns.get(key_text, 0)
+        )
+
+    def _flush_accesses_locked(self) -> None:
+        if not self._pending_access_ns:
+            return
+        updates = tuple(
+            (timestamp_ns, key_text)
+            for key_text, timestamp_ns in self._pending_access_ns.items()
+        )
+        self._db.executemany(
+            "UPDATE blocks SET last_access_ns = ? WHERE key = ?",
+            updates,
+        )
+        self._db.commit()
+        self._pending_access_ns.clear()
+
+    def _pending_job_count_locked(self, direction: str) -> int:
+        return sum(1 for pending in self._jobs.values() if pending.direction == direction)
+
+    def _evict_for(self, required: int, protected: set[str]) -> tuple[bool, float]:
+        started_ns = time.perf_counter_ns()
         with self._lock:
-            while self._used_bytes() + self._reserved_bytes + required > self._capacity_bytes:
-                exclusions = protected | self._active_keys
-                rows = self._db.execute(
-                    "SELECT key, relpath, file_size FROM blocks ORDER BY last_access_ns ASC"
-                ).fetchall()
-                victim = next((row for row in rows if row[0] not in exclusions), None)
-                if victim is None:
-                    return False
-                key, relpath, file_size = victim
+            shortage = (
+                self._used_bytes()
+                + self._reserved_bytes
+                + required
+                - self._capacity_bytes
+            )
+            if shortage <= 0:
+                self._reserved_bytes += required
+                return True, (time.perf_counter_ns() - started_ns) / 1_000.0
+
+            exclusions = protected | self._active_keys
+            rows = self._db.execute(
+                "SELECT key, relpath, file_size, last_access_ns FROM blocks"
+            ).fetchall()
+            rows.sort(
+                key=lambda row: self._pending_access_ns.get(row[0], int(row[3]))
+            )
+            victims: list[tuple[str, str, int]] = []
+            reclaimed = 0
+            for key, relpath, file_size, _last_access_ns in rows:
+                if key in exclusions:
+                    continue
+                victims.append((key, relpath, int(file_size)))
+                reclaimed += int(file_size)
+                if reclaimed >= shortage:
+                    break
+            if reclaimed < shortage:
+                return False, (time.perf_counter_ns() - started_ns) / 1_000.0
+
+            synced_dirs: set[Path] = set()
+            for key, relpath, _file_size in victims:
                 victim_path = self._absolute_path(relpath)
                 victim_path.unlink(missing_ok=True)
-                self._fsync_dir(victim_path.parent)
-                self._db.execute("DELETE FROM blocks WHERE key = ?", (key,))
-                self._db.commit()
+                synced_dirs.add(victim_path.parent)
+                self._pending_access_ns.pop(key, None)
+            if self._strict_durability:
+                for directory in synced_dirs:
+                    self._fsync_dir(directory)
+            self._db.executemany(
+                "DELETE FROM blocks WHERE key = ?",
+                ((key,) for key, _relpath, _file_size in victims),
+            )
+            self._db.commit()
+            for key, _relpath, file_size in victims:
                 if self._coordinator is not None:
                     self._coordinator.mark_ssd_absent_by_id(key)
                 self._metrics.record(
@@ -397,7 +512,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     bytes=int(file_size),
                 )
             self._reserved_bytes += required
-            return True
+            return True, (time.perf_counter_ns() - started_ns) / 1_000.0
 
     def lookup(self, key: OffloadKey, req_context: ReqContext | None = None) -> bool | None:
         key_text = _key_text(key)
@@ -425,11 +540,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 )
                 if not decision.admit:
                     return False
-            self._db.execute(
-                "UPDATE blocks SET last_access_ns = ? WHERE key = ?",
-                (time.time_ns(), key_text),
-            )
-            self._db.commit()
+            self._record_access_locked(key_text, time.time_ns())
             return True
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
@@ -438,11 +549,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
     def touch(self, keys: Iterable[OffloadKey], req_context: ReqContext) -> None:
         now = time.time_ns()
         with self._lock:
-            self._db.executemany(
-                "UPDATE blocks SET last_access_ns = ? WHERE key = ?",
-                ((now, _key_text(key)) for key in keys),
-            )
-            self._db.commit()
+            for key in keys:
+                self._record_access_locked(_key_text(key), now)
 
     def submit_store(self, job_metadata: JobMetadata) -> None:
         keys = list(job_metadata.keys)
@@ -490,22 +598,93 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             existing = {
                 row[0]
                 for row in self._db.execute(
-                    f"SELECT key FROM blocks WHERE key IN ({','.join('?' for _ in key_texts)})",
+                    "SELECT key, relpath, file_size FROM blocks "
+                    f"WHERE key IN ({','.join('?' for _ in key_texts)})",
                     tuple(key_texts),
                 )
+                if self._absolute_path(row[1]).is_file()
+                and self._absolute_path(row[1]).stat().st_size == int(row[2])
             } if key_texts else set()
+            new_key_texts = key_texts - existing
             estimate = sum(
                 _PREFIX.size
                 + len(_canonical_json(self._header(key, "0" * 32)))
                 + self._block_size
                 for key in selected_keys
-                if _key_text(key) not in existing
+                if _key_text(key) in new_key_texts
             )
-            failure_code = ""
-            if len(self._jobs) >= self._max_pending_jobs:
-                failure_code = "queue_full"
-            elif not self._evict_for(estimate, key_texts):
-                failure_code = "capacity_exhausted"
+            if not new_key_texts:
+                future = Future()
+                future.set_result(
+                    _JobOutcome(
+                        success=True,
+                        attempted_blocks=len(keys),
+                        skipped_existing_keys=tuple(sorted(existing)),
+                        policy_skipped_keys=skipped_key_texts,
+                    )
+                )
+                self._jobs[job_metadata.job_id] = _PendingJob(
+                    future=future,
+                    keys=key_map,
+                    active_keys=frozenset(),
+                    reservation=0,
+                    direction="store",
+                    start_ns=time.monotonic_ns(),
+                )
+                if self._coordinator is not None:
+                    self._coordinator.update_ssd_stats(self.stats())
+                return
+            pending_writes = self._pending_job_count_locked("store")
+            byte_budget_exceeded = (
+                self._reserved_bytes + estimate > self._max_pending_write_bytes
+                and pending_writes > 0
+            )
+            if (
+                pending_writes >= self._max_pending_write_jobs
+                or byte_budget_exceeded
+            ):
+                resource_skipped = tuple(sorted(new_key_texts))
+                future = Future()
+                future.set_result(
+                    _JobOutcome(
+                        success=True,
+                        attempted_blocks=len(keys),
+                        failure_code="write_backpressure",
+                        skipped_existing_keys=tuple(sorted(existing)),
+                        policy_skipped_keys=skipped_key_texts,
+                        resource_skipped_keys=resource_skipped,
+                    )
+                )
+                self._jobs[job_metadata.job_id] = _PendingJob(
+                    future=future,
+                    keys=key_map,
+                    active_keys=frozenset(),
+                    reservation=0,
+                    direction="store",
+                    start_ns=time.monotonic_ns(),
+                )
+                self._metrics.record(
+                    "ssd_store_backpressure",
+                    success=True,
+                    blocks=len(resource_skipped),
+                    bytes=estimate,
+                    reason=(
+                        "pending_write_jobs"
+                        if pending_writes >= self._max_pending_write_jobs
+                        else "pending_write_bytes"
+                    ),
+                )
+                if self._coordinator is not None:
+                    self._coordinator.update_ssd_stats(self.stats())
+                return
+            try:
+                capacity_available, evict_us = self._evict_for(estimate, key_texts)
+            except Exception as exc:
+                capacity_available = False
+                evict_us = 0.0
+                failure_code = self._failure_code(exc)
+            else:
+                failure_code = "" if capacity_available else "capacity_exhausted"
             if failure_code:
                 future: Future[_JobOutcome] = Future()
                 future.set_result(
@@ -513,7 +692,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         success=False,
                         attempted_blocks=len(keys),
                         failure_code=failure_code,
+                        skipped_existing_keys=tuple(sorted(existing)),
                         policy_skipped_keys=skipped_key_texts,
+                        timings_us={"evict_us": evict_us},
                     )
                 )
                 self._jobs[job_metadata.job_id] = _PendingJob(
@@ -536,6 +717,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             filtered_job,
             len(keys),
             skipped_key_texts,
+            time.monotonic_ns(),
+            evict_us,
         )
         with self._lock:
             self._jobs[job_metadata.job_id] = _PendingJob(
@@ -554,14 +737,30 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         job: JobMetadata,
         attempted_blocks: int | None = None,
         policy_skipped_keys: tuple[str, ...] = (),
+        enqueued_ns: int | None = None,
+        evict_us: float = 0.0,
     ) -> _JobOutcome:
+        worker_started_ns = time.monotonic_ns()
+        timings_us = {
+            "queue_wait_us": max(
+                0.0,
+                (worker_started_ns - (enqueued_ns or worker_started_ns)) / 1_000.0,
+            ),
+            "snapshot_copy_us": 0.0,
+            "encode_checksum_us": 0.0,
+            "write_us": 0.0,
+            "data_sync_us": 0.0,
+            "rename_dir_sync_us": 0.0,
+            "index_commit_us": 0.0,
+            "evict_us": float(evict_us),
+        }
         success = True
-        completed_blocks = 0
-        completed_bytes = 0
         failure_code = ""
         failed_key = ""
-        completed_keys: list[str] = []
         skipped_existing_keys: list[str] = []
+        prepared_rows: list[tuple[str, str, int, int, str, int]] = []
+        prepared_payload_bytes: dict[str, int] = {}
+        synced_dirs: set[Path] = set()
         for key, block_id in zip(job.keys, job.block_ids):
             key_text = _key_text(key)
             tmp: Path | None = None
@@ -573,9 +772,17 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 skipped_existing_keys.append(key_text)
                 continue
             try:
+                snapshot_started = time.perf_counter_ns()
                 offset = int(block_id) * self._block_size
                 payload = bytes(self._primary_bytes[offset : offset + self._block_size])
+                timings_us["snapshot_copy_us"] += (
+                    time.perf_counter_ns() - snapshot_started
+                ) / 1_000.0
+                encode_started = time.perf_counter_ns()
                 encoded, checksum = self._encode_file(key, payload)
+                timings_us["encode_checksum_us"] += (
+                    time.perf_counter_ns() - encode_started
+                ) / 1_000.0
                 relative = self._relative_path(key)
                 final = self._absolute_path(relative)
                 final.parent.mkdir(parents=True, exist_ok=True)
@@ -583,33 +790,31 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     final.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}"
                 )
                 self._fault_injector.trigger("enospc_before_write")
-                self._write_all(tmp, encoded)
-                os.replace(tmp, final)
-                self._fsync_dir(final.parent)
-                self._fault_injector.trigger("error_after_publish")
-                with self._lock:
-                    self._db.execute(
-                        "INSERT OR REPLACE INTO blocks VALUES (?, ?, ?, ?, ?, ?)",
-                        (
-                            key_text,
-                            str(relative),
-                            len(encoded),
-                            len(payload),
-                            checksum,
-                            time.time_ns(),
-                        ),
-                    )
-                    self._db.commit()
-                completed_blocks += 1
-                completed_bytes += len(payload)
-                completed_keys.append(key_text)
-                self._metrics.record(
-                    "ssd_store_published",
-                    success=True,
-                    key_id=key_text,
-                    blocks=1,
-                    bytes=len(payload),
+                write_us, sync_us = self._write_all(
+                    tmp,
+                    encoded,
+                    sync_data=self._strict_durability,
                 )
+                timings_us["write_us"] += write_us
+                timings_us["data_sync_us"] += sync_us
+                rename_started = time.perf_counter_ns()
+                os.replace(tmp, final)
+                timings_us["rename_dir_sync_us"] += (
+                    time.perf_counter_ns() - rename_started
+                ) / 1_000.0
+                synced_dirs.add(final.parent)
+                self._fault_injector.trigger("error_after_publish")
+                prepared_rows.append(
+                    (
+                        key_text,
+                        str(relative),
+                        len(encoded),
+                        len(payload),
+                        checksum,
+                        time.time_ns(),
+                    )
+                )
+                prepared_payload_bytes[key_text] = len(payload)
             except Exception as exc:
                 success = False
                 failure_code = failure_code or self._failure_code(exc)
@@ -619,25 +824,64 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         tmp.unlink(missing_ok=True)
                 except OSError:
                     pass
+        if prepared_rows:
+            try:
+                sync_started = time.perf_counter_ns()
+                if self._strict_durability:
+                    for directory in synced_dirs:
+                        self._fsync_dir(directory)
+                timings_us["rename_dir_sync_us"] += (
+                    time.perf_counter_ns() - sync_started
+                ) / 1_000.0
+                commit_started = time.perf_counter_ns()
+                with self._lock:
+                    self._db.executemany(
+                        "INSERT OR REPLACE INTO blocks VALUES (?, ?, ?, ?, ?, ?)",
+                        prepared_rows,
+                    )
+                    self._db.commit()
+                timings_us["index_commit_us"] += (
+                    time.perf_counter_ns() - commit_started
+                ) / 1_000.0
+            except Exception as exc:
+                success = False
+                failure_code = failure_code or self._failure_code(exc)
+                failed_key = failed_key or prepared_rows[0][0]
+                prepared_rows.clear()
+
+        completed_keys = [row[0] for row in prepared_rows]
+        completed_bytes = sum(prepared_payload_bytes[key] for key in completed_keys)
+        for key_text in completed_keys:
+            self._metrics.record(
+                "ssd_store_published",
+                success=True,
+                key_id=key_text,
+                blocks=1,
+                bytes=prepared_payload_bytes[key_text],
+            )
+        timings_us["total_worker_us"] = (
+            time.monotonic_ns() - worker_started_ns
+        ) / 1_000.0
         return _JobOutcome(
             success=success,
             attempted_blocks=(
                 len(job.keys) if attempted_blocks is None else attempted_blocks
             ),
-            completed_blocks=completed_blocks,
+            completed_blocks=len(completed_keys),
             completed_bytes=completed_bytes,
             failure_code=failure_code,
             failed_key=failed_key,
             completed_keys=tuple(completed_keys),
             skipped_existing_keys=tuple(skipped_existing_keys),
             policy_skipped_keys=policy_skipped_keys,
+            timings_us=timings_us,
         )
 
     def submit_load(self, job_metadata: JobMetadata) -> None:
         key_map = {_key_text(key): key for key in job_metadata.keys}
         key_texts = set(key_map)
         with self._lock:
-            if len(self._jobs) >= self._max_pending_jobs:
+            if self._pending_job_count_locked("load") >= self._max_pending_read_jobs:
                 future: Future[_JobOutcome] = Future()
                 future.set_result(
                     _JobOutcome(
@@ -658,7 +902,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     self._coordinator.update_ssd_stats(self.stats())
                 return
             self._active_keys.update(key_texts)
-        future = self._reads.submit(self._load_job, job_metadata)
+        enqueued_ns = time.monotonic_ns()
+        future = self._reads.submit(self._load_job, job_metadata, enqueued_ns)
         with self._lock:
             self._jobs[job_metadata.job_id] = _PendingJob(
                 future=future,
@@ -671,25 +916,55 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             if self._coordinator is not None:
                 self._coordinator.update_ssd_stats(self.stats())
 
-    def _load_job(self, job: JobMetadata) -> _JobOutcome:
+    def _load_job(
+        self, job: JobMetadata, enqueued_ns: int | None = None
+    ) -> _JobOutcome:
+        worker_started_ns = time.monotonic_ns()
+        timings_us = {
+            "queue_wait_us": max(
+                0.0,
+                (worker_started_ns - (enqueued_ns or worker_started_ns)) / 1_000.0,
+            ),
+            "index_lookup_us": 0.0,
+            "read_us": 0.0,
+            "decode_checksum_us": 0.0,
+            "cpu_commit_us": 0.0,
+        }
         staged: list[tuple[int, bytes]] = []
         try:
             for key, block_id in zip(job.keys, job.block_ids):
                 key_text = _key_text(key)
+                lookup_started = time.perf_counter_ns()
                 with self._lock:
                     row = self._db.execute(
                         "SELECT relpath FROM blocks WHERE key = ?", (key_text,)
                     ).fetchone()
+                timings_us["index_lookup_us"] += (
+                    time.perf_counter_ns() - lookup_started
+                ) / 1_000.0
                 if row is None:
+                    timings_us["total_worker_us"] = (
+                        time.monotonic_ns() - worker_started_ns
+                    ) / 1_000.0
                     return _JobOutcome(
                         success=False,
                         attempted_blocks=len(job.keys),
                         failure_code="index_miss",
                         failed_key=key_text,
+                        timings_us=timings_us,
                     )
                 path = self._absolute_path(row[0])
                 try:
-                    _, payload = self._decode_file(path, expected_key=key_text)
+                    read_started = time.perf_counter_ns()
+                    raw = path.read_bytes()
+                    timings_us["read_us"] += (
+                        time.perf_counter_ns() - read_started
+                    ) / 1_000.0
+                    decode_started = time.perf_counter_ns()
+                    _, payload = self._decode_bytes(raw, expected_key=key_text)
+                    timings_us["decode_checksum_us"] += (
+                        time.perf_counter_ns() - decode_started
+                    ) / 1_000.0
                 except Exception as exc:
                     failure_code = self._failure_code(exc)
                     with self._lock:
@@ -705,30 +980,46 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         failure_code=failure_code,
                         quarantined=True,
                     )
+                    timings_us["total_worker_us"] = (
+                        time.monotonic_ns() - worker_started_ns
+                    ) / 1_000.0
                     return _JobOutcome(
                         success=False,
                         attempted_blocks=len(job.keys),
                         failure_code=failure_code,
                         failed_key=key_text,
                         quarantined=True,
+                        timings_us=timings_us,
                     )
                 staged.append((int(block_id), payload))
             self._fault_injector.trigger("cancel_before_load_commit")
+            commit_started = time.perf_counter_ns()
             for block_id, payload in staged:
                 offset = block_id * self._block_size
                 self._primary_bytes[offset : offset + self._block_size] = payload
+            timings_us["cpu_commit_us"] = (
+                time.perf_counter_ns() - commit_started
+            ) / 1_000.0
+            timings_us["total_worker_us"] = (
+                time.monotonic_ns() - worker_started_ns
+            ) / 1_000.0
             return _JobOutcome(
                 success=True,
                 attempted_blocks=len(job.keys),
                 completed_blocks=len(staged),
                 completed_bytes=sum(len(payload) for _, payload in staged),
                 completed_keys=tuple(_key_text(key) for key in job.keys),
+                timings_us=timings_us,
             )
         except Exception as exc:
+            timings_us["total_worker_us"] = (
+                time.monotonic_ns() - worker_started_ns
+            ) / 1_000.0
             return _JobOutcome(
                 success=False,
                 attempted_blocks=len(job.keys),
                 failure_code=self._failure_code(exc),
+                timings_us=timings_us,
             )
 
     def get_finished_jobs(self) -> Iterable[JobResult]:
@@ -758,10 +1049,21 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     completed = set(outcome.completed_keys) | set(
                         outcome.skipped_existing_keys
                     )
+                    skipped = set(outcome.policy_skipped_keys) | set(
+                        outcome.resource_skipped_keys
+                    )
+                    resource_skipped = set(outcome.resource_skipped_keys)
                     for key_id, key in pending.keys.items():
-                        if pending.direction == "store" and key_id not in set(
-                            outcome.policy_skipped_keys
+                        if (
+                            pending.direction == "store"
+                            and key_id in resource_skipped
                         ):
+                            self._coordinator.mark_ssd_skipped(
+                                key,
+                                reason=outcome.failure_code or "write_backpressure",
+                            )
+                            continue
+                        if pending.direction == "store" and key_id not in skipped:
                             self._coordinator.mark_ssd_result(
                                 key,
                                 success=key_id in completed,
@@ -789,16 +1091,21 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     completed_key_ids=list(outcome.completed_keys),
                     skipped_existing_key_ids=list(outcome.skipped_existing_keys),
                     policy_skipped_key_ids=list(outcome.policy_skipped_keys),
+                    resource_skipped_key_ids=list(outcome.resource_skipped_keys),
                     failure_code=outcome.failure_code,
                     failed_key=outcome.failed_key,
                     quarantined=outcome.quarantined,
                     latency_s=latency_s,
+                    durability=self._persistence_mode,
+                    **outcome.timings_us,
                 )
         return finished
 
     def stats(self) -> dict[str, int | str]:
         with self._lock:
             count = int(self._db.execute("SELECT COUNT(*) FROM blocks").fetchone()[0])
+            pending_reads = self._pending_job_count_locked("load")
+            pending_writes = self._pending_job_count_locked("store")
             return {
                 "namespace": self._namespace_id,
                 "blocks": count,
@@ -806,6 +1113,10 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 "capacity_bytes": self._capacity_bytes,
                 "reserved_bytes": self._reserved_bytes,
                 "pending_jobs": len(self._jobs),
+                "pending_read_jobs": pending_reads,
+                "pending_write_jobs": pending_writes,
+                "pending_write_bytes": self._reserved_bytes,
+                "persistence_mode": self._persistence_mode,
             }
 
     def shutdown(self) -> None:
@@ -813,5 +1124,5 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         self._writes.shutdown(wait=True, cancel_futures=False)
         list(self.get_finished_jobs())
         with self._lock:
-            self._db.commit()
+            self._flush_accesses_locked()
             self._db.close()

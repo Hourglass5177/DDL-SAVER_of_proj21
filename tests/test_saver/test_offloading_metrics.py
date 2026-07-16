@@ -109,6 +109,34 @@ def test_partial_ssd_job_reports_only_completed_payload(tmp_path):
     assert result["event_failures"]["ssd_store_complete"] == 1
 
 
+def test_ssd_phase_timings_and_durability_are_aggregated(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run-phases", "scheduler")
+    metrics.record(
+        "ssd_store_complete",
+        success=True,
+        completed_blocks=1,
+        completed_bytes=1024,
+        blocks=1,
+        bytes=1024,
+        latency_s=0.01,
+        durability="run",
+        queue_wait_us=10.0,
+        write_us=200.0,
+        data_sync_us=0.0,
+        index_commit_us=30.0,
+    )
+
+    result = aggregate_metrics(tmp_path, "run-phases")
+
+    assert result["metrics_schema_version"] == 3
+    assert result["ssd_durability_counts"] == {"run": 1}
+    store = result["ssd_phase_latency_us"]["ssd_store_complete"]
+    assert store["queue_wait_us"]["mean"] == 10.0
+    assert store["write_us"]["mean"] == 200.0
+    assert store["data_sync_us"]["mean"] == 0.0
+    assert result["ssd_phase_latency_us"]["ssd_load_complete"]["read_us"]["mean"] is None
+
+
 def test_legacy_failed_ssd_job_does_not_count_requested_bytes(tmp_path):
     metrics_path = tmp_path / "legacy.jsonl"
     metrics_path.write_text(

@@ -10,6 +10,7 @@ from experiments.run_competition_metrics import (
     _capacity_reuse_source,
     _cleanup_point_ssd,
     _read_capacity_recovery_coverage,
+    _server_args,
     _validate_gate,
 )
 from src.runtime.competition_metrics import (
@@ -161,25 +162,59 @@ def test_point_ssd_cleanup_preserves_marker_and_structured_results(tmp_path):
     assert marker["retained"] is False
 
 
-def test_capacity_command_scopes_saver_ssd_payload_to_point(tmp_path):
-    args = Namespace(
-        config="configs/benchmark.yaml",
-        model="Qwen/Qwen3-4B",
-        model_path="/models/qwen",
-        served_model_name="qwen3-4b",
-        context_len=2048,
-        output_len=32,
-        context_margin=256,
-        max_model_len=4096,
-        gpu_memory_utilization=0.4,
-        max_num_seqs=16,
-        cpu_gb=1.0,
-        ssd_gb=4.0,
-        mlt_mode="auto",
-        seed=42,
-        kv_cache_dtype=None,
-        wsl=False,
+def _competition_args(**overrides):
+    values = {
+        "config": "configs/benchmark.yaml",
+        "model": "Qwen/Qwen3-4B",
+        "model_path": "/models/qwen",
+        "served_model_name": "qwen3-4b",
+        "context_len": 2048,
+        "output_len": 32,
+        "context_margin": 256,
+        "max_model_len": 4096,
+        "gpu_memory_utilization": 0.4,
+        "max_num_seqs": 16,
+        "cpu_gb": 1.0,
+        "ssd_gb": 4.0,
+        "saver_persistence_mode": "run",
+        "mlt_mode": "auto",
+        "seed": 42,
+        "kv_cache_dtype": None,
+        "wsl": False,
+    }
+    values.update(overrides)
+    return Namespace(**values)
+
+
+def test_capacity_command_uses_run_scoped_ssd_by_default(tmp_path):
+    args = _competition_args()
+
+    command = _build_capacity_command(
+        args, "saver-offload", fillers=8, run_dir=tmp_path, port=19000
     )
+
+    assert "--saver-ssd-root" not in command
+    assert command[command.index("--capacity-fillers") + 1] == "8"
+
+
+def test_throughput_server_uses_run_scoped_ssd_by_default(tmp_path):
+    args = _competition_args()
+
+    server = _server_args(args, "saver-offload", tmp_path, 19000)
+
+    assert server.saver_ssd_root is None
+
+
+def test_throughput_server_can_request_strict_restart_persistence(tmp_path):
+    args = _competition_args(saver_persistence_mode="restart")
+
+    server = _server_args(args, "saver-offload", tmp_path, 19000)
+
+    assert server.saver_ssd_root == str(tmp_path / "ssd")
+
+
+def test_capacity_command_scopes_restart_ssd_payload_to_point(tmp_path):
+    args = _competition_args(saver_persistence_mode="restart")
 
     command = _build_capacity_command(
         args, "saver-offload", fillers=8, run_dir=tmp_path, port=19000

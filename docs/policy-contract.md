@@ -49,6 +49,10 @@ primary admission    CPU replacement     SSD backing/load gate
 | `cpu_pressure` | primary 已分配块数/总块数 | 可用 |
 | `ssd_pressure` | `(used + reserved) / capacity` | SSD启用时可用 |
 | `pending_ssd_jobs` | 当前 SSD tier 未回收异步任务数 | SSD启用时可用 |
+| `pending_ssd_read_jobs` | 当前未回收的SSD读取任务数 | SSD启用时可用 |
+| `pending_ssd_write_jobs` | 当前未回收的SSD写入任务数 | SSD启用时可用 |
+| `pending_ssd_write_bytes` | 已为异步写任务预留、尚未回收的payload估算字节 | SSD启用时可用 |
+| `ssd_store_cost_us` | SSD store job wall latency的EWMA | 首次store完成前不可用 |
 | `load_cost_us` | 成功或失败 SSD load job 的 EWMA wall latency | 首次load前不可用 |
 | `recompute_cost_us` | 同一 key 的可比重算成本 | 尚不可用 |
 | `apc_tokens` | vLLM APC 对同一请求的物理覆盖 tokens | 尚不可用 |
@@ -78,6 +82,7 @@ primary admission    CPU replacement     SSD backing/load gate
 4. load rejection 只把该 SSD payload 当作本次 miss，不删除仍有效的文件；checksum/geometry/namespace 失败才隔离或删除。
 5. 策略抛异常、返回错误 action 或非法驱逐集合时，store/load 安全接纳，CPU 驱逐确定性回退 LRU。fallback 必须记录原因。
 6. 数据层对策略只有“请求动作”的承诺，不保证请求一定成功。capacity、queue、I/O、checksum 和 copy 失败均以完成反馈和遥测返回。
+7. 写队列或待写字节达到资源上限时，数据层可把尚不存在的backing标为`ssd_store_skipped`并让CPU父任务成功；这表示本次没有请求SSD持久化，不是resident、失败store或命中。策略可用分离的read/write queue和store/load成本信号调整后续动作。
 
 ## 4. 在线反馈闭环
 
@@ -100,7 +105,7 @@ run-scoped JSONL 至少包含：
 - `policy_weight_update`：更新前后分组权重。
 - `policy_fallback`：异常或非法结果的回退原因。
 - `policy_feature_summary`：各信号的 available/nonzero/min/max/mean。
-- `ssd_store_complete`：包括 `policy_skipped_key_ids`，与 completed/skipped-existing 分开。
+- `ssd_store_complete`：包括 `policy_skipped_key_ids`和`resource_skipped_key_ids`，与completed/skipped-existing分开；同时记录durability和SSD阶段耗时。
 
 `single_result.json` 的 `saver` 段会汇总 decision、reason、backing tier、feedback、fallback、weight update 和 feature summary。策略功能门禁至少要求：
 

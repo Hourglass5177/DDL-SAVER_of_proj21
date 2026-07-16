@@ -11,6 +11,29 @@ from pathlib import Path
 from typing import Any
 
 
+_SSD_PHASE_FIELDS = {
+    "ssd_store_complete": (
+        "queue_wait_us",
+        "snapshot_copy_us",
+        "encode_checksum_us",
+        "write_us",
+        "data_sync_us",
+        "rename_dir_sync_us",
+        "index_commit_us",
+        "evict_us",
+        "total_worker_us",
+    ),
+    "ssd_load_complete": (
+        "queue_wait_us",
+        "index_lookup_us",
+        "read_us",
+        "decode_checksum_us",
+        "cpu_commit_us",
+        "total_worker_us",
+    ),
+}
+
+
 class OffloadMetrics:
     _locks_guard = threading.Lock()
     _path_locks: dict[Path, threading.Lock] = {}
@@ -33,7 +56,7 @@ class OffloadMetrics:
 
     def record(self, event: str, **fields: Any) -> None:
         payload = {
-            "schema_version": 2,
+            "schema_version": 3,
             "run_id": self.run_id,
             "role": self.role,
             "pid": os.getpid(),
@@ -75,6 +98,11 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     completed_block_counts: dict[str, int] = {}
     completed_byte_counts: dict[str, int] = {}
     latency_samples_us: dict[str, list[float]] = {}
+    ssd_phase_samples_us: dict[str, dict[str, list[float]]] = {
+        event: {field: [] for field in fields}
+        for event, fields in _SSD_PHASE_FIELDS.items()
+    }
+    durability_counts: dict[str, int] = {}
     failures: dict[str, int] = {}
     processes: set[tuple[str, int]] = set()
     mlt_requested = ""
@@ -95,6 +123,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     git_dirty = True
     model_id = ""
     server_port = 0
+    max_schema_version = 1
     root_path = Path(root)
     if not root_path.is_dir():
         return {}
@@ -120,6 +149,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 or 0
             )
             schema_version = int(event.get("schema_version", 1) or 1)
+            max_schema_version = max(max_schema_version, schema_version)
             completed_byte_counts[name] = completed_byte_counts.get(name, 0) + int(
                 event.get(
                     "completed_bytes",
@@ -160,6 +190,19 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                     transfer_engine_batches[direction][engine] = (
                         transfer_engine_batches[direction].get(engine, 0) + 1
                     )
+            if name in _SSD_PHASE_FIELDS:
+                durability = str(event.get("durability", "unknown") or "unknown")
+                durability_counts[durability] = durability_counts.get(durability, 0) + 1
+                for field in _SSD_PHASE_FIELDS[name]:
+                    value = event.get(field)
+                    if value is None:
+                        continue
+                    try:
+                        sample = float(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if sample >= 0:
+                        ssd_phase_samples_us[name][field].append(sample)
             processes.add((str(event.get("role", "")), int(event.get("pid", 0))))
             if name == "process_start":
                 git_commit = str(event.get("git_commit", "")) or git_commit
@@ -249,8 +292,15 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             "cpu_to_gpu_complete",
         )
     }
+    ssd_phase_latency_us = {
+        event: {
+            field: latency_distribution(samples)
+            for field, samples in fields.items()
+        }
+        for event, fields in ssd_phase_samples_us.items()
+    }
     return {
-        "metrics_schema_version": 2,
+        "metrics_schema_version": max_schema_version,
         "metrics_run_id": expected_run_id,
         "metrics_git_commit": git_commit,
         "metrics_git_dirty": git_dirty,
@@ -268,6 +318,8 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "transfer_engine_blocks": transfer_engine_blocks,
         "transfer_engine_batches": transfer_engine_batches,
         "tier_latency_us": tier_latency_us,
+        "ssd_phase_latency_us": ssd_phase_latency_us,
+        "ssd_durability_counts": durability_counts,
         "load_avg_latency_us": tier_latency_us["cpu_to_gpu_complete"]["mean"],
         "save_count": success_block_counts.get("gpu_to_cpu_complete", 0),
         "save_bytes": byte_counts.get("gpu_to_cpu_complete", 0),

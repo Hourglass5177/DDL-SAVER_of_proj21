@@ -44,6 +44,9 @@ _ALLOWED_EXTRA_CONFIG = {
     "ssd_read_threads",
     "ssd_write_threads",
     "ssd_max_pending_jobs",
+    "ssd_max_pending_read_jobs",
+    "ssd_max_pending_write_jobs",
+    "ssd_max_pending_write_bytes",
     "promotion_stall_timeout_s",
     "metrics_dir",
     "metrics_run_id",
@@ -218,9 +221,27 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                     namespace=self._namespace(),
                     n_read_threads=int(self.extra_config.get("ssd_read_threads", 2)),
                     n_write_threads=int(self.extra_config.get("ssd_write_threads", 1)),
-                    max_pending_jobs=int(
-                        self.extra_config.get("ssd_max_pending_jobs", 64)
+                    max_pending_jobs=(
+                        int(self.extra_config["ssd_max_pending_jobs"])
+                        if "ssd_max_pending_jobs" in self.extra_config
+                        else None
                     ),
+                    max_pending_read_jobs=(
+                        int(self.extra_config["ssd_max_pending_read_jobs"])
+                        if "ssd_max_pending_read_jobs" in self.extra_config
+                        else None
+                    ),
+                    max_pending_write_jobs=(
+                        int(self.extra_config["ssd_max_pending_write_jobs"])
+                        if "ssd_max_pending_write_jobs" in self.extra_config
+                        else None
+                    ),
+                    max_pending_write_bytes=(
+                        int(self.extra_config["ssd_max_pending_write_bytes"])
+                        if "ssd_max_pending_write_bytes" in self.extra_config
+                        else None
+                    ),
+                    persistence_mode=self.ssd_persistence_mode,
                     coordinator=coordinator,
                     fault_injector=SSDFaultInjector(
                         str(self.extra_config.get("ssd_fault_mode", "none"))

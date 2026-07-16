@@ -79,6 +79,10 @@ class SAVERPolicyCoordinator:
         self._cpu_pressure: float | None = None
         self._ssd_pressure: float | None = None
         self._pending_ssd_jobs: int | None = None
+        self._pending_ssd_read_jobs: int | None = None
+        self._pending_ssd_write_jobs: int | None = None
+        self._pending_ssd_write_bytes: int | None = None
+        self._ssd_store_cost_us: float | None = None
         self._ssd_load_cost_us: float | None = None
         self._finished_requests = 0
         self._feature_stats: dict[str, dict[str, float]] = {}
@@ -253,16 +257,23 @@ class SAVERPolicyCoordinator:
             else None
         )
         self._pending_ssd_jobs = int(stats.get("pending_jobs", 0) or 0)
+        self._pending_ssd_read_jobs = int(stats.get("pending_read_jobs", 0) or 0)
+        self._pending_ssd_write_jobs = int(stats.get("pending_write_jobs", 0) or 0)
+        self._pending_ssd_write_bytes = int(
+            stats.get("pending_write_bytes", 0) or 0
+        )
 
     def record_ssd_latency(self, direction: str, latency_us: float) -> None:
-        if direction != "load" or latency_us < 0:
+        if direction not in {"load", "store"} or latency_us < 0:
             return
-        if self._ssd_load_cost_us is None:
-            self._ssd_load_cost_us = float(latency_us)
+        attribute = (
+            "_ssd_load_cost_us" if direction == "load" else "_ssd_store_cost_us"
+        )
+        current = getattr(self, attribute)
+        if current is None:
+            setattr(self, attribute, float(latency_us))
         else:
-            self._ssd_load_cost_us = (
-                0.8 * self._ssd_load_cost_us + 0.2 * float(latency_us)
-            )
+            setattr(self, attribute, 0.8 * current + 0.2 * float(latency_us))
 
     def snapshot(self, key: OffloadKey, *, ref_count: int = 0) -> PolicySignals:
         state = self._state(key)
@@ -293,6 +304,10 @@ class SAVERPolicyCoordinator:
             cpu_pressure=self._cpu_pressure,
             ssd_pressure=self._ssd_pressure,
             pending_ssd_jobs=self._pending_ssd_jobs,
+            pending_ssd_read_jobs=self._pending_ssd_read_jobs,
+            pending_ssd_write_jobs=self._pending_ssd_write_jobs,
+            pending_ssd_write_bytes=self._pending_ssd_write_bytes,
+            ssd_store_cost_us=self._ssd_store_cost_us,
             load_cost_us=self._ssd_load_cost_us,
             last_action=state.last_action,
             last_action_success=state.last_action_success,
@@ -392,6 +407,20 @@ class SAVERPolicyCoordinator:
         state.ssd_backing_state = "resident" if success else "failed"
         state.last_action = "ssd_store"
         state.last_action_success = bool(success)
+
+    def mark_ssd_skipped(self, key: OffloadKey, *, reason: str) -> None:
+        state = self._state(key)
+        state.ssd_resident = False
+        state.ssd_backing_state = "not_requested"
+        state.last_action = "ssd_store_skipped"
+        state.last_action_success = True
+        self._record(
+            "policy_feedback",
+            key_id=self.key_text(key),
+            feedback="ssd_store_skipped",
+            success=True,
+            reason=reason,
+        )
 
     def observe_ssd_resident(self, key: OffloadKey) -> None:
         state = self._state(key)
@@ -522,6 +551,10 @@ class SAVERPolicyCoordinator:
             "cpu_pressure",
             "ssd_pressure",
             "pending_ssd_jobs",
+            "pending_ssd_read_jobs",
+            "pending_ssd_write_jobs",
+            "pending_ssd_write_bytes",
+            "ssd_store_cost_us",
             "recompute_cost_us",
             "load_cost_us",
             "apc_tokens",
@@ -558,6 +591,10 @@ class SAVERPolicyCoordinator:
                 "cpu_pressure",
                 "ssd_pressure",
                 "pending_ssd_jobs",
+                "pending_ssd_read_jobs",
+                "pending_ssd_write_jobs",
+                "pending_ssd_write_bytes",
+                "ssd_store_cost_us",
                 "recompute_cost_us",
                 "load_cost_us",
                 "apc_tokens",

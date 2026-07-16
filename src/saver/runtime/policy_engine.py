@@ -34,6 +34,10 @@ class PolicySignals:
     recompute_cost_us: float | None = None
     load_cost_us: float | None = None
     pending_ssd_jobs: int | None = None
+    pending_ssd_read_jobs: int | None = None
+    pending_ssd_write_jobs: int | None = None
+    pending_ssd_write_bytes: int | None = None
+    ssd_store_cost_us: float | None = None
     apc_tokens: int | None = None
     last_action: str = ""
     last_action_success: bool | None = None

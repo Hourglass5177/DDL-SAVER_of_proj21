@@ -149,7 +149,7 @@ GhostTracker记录真实逐出后的块，并把重访问反馈给分位置组�
 
 ```bash
 python -m pytest tests/test_saver -q
-# 2026-07-14，物理闭环/MLT硬门禁与持久化终态整改后的本地回归：214 passed。
+# 2026-07-16，SSD双持久性、批量事务、读写回压和metrics v3整改后的本地回归：282 passed。
 ```
 
 测试覆盖：
