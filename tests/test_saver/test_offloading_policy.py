@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from src.integration.vllm.offloading.manager import (
     SAVERPrimaryTierOffloadingManager,
@@ -219,7 +220,8 @@ def _lookup_manager(primary, *, timeout_ns=30_000_000_000):
     manager._promotion_max_ready = 0
     manager._promotion_ready_this_step = 0
     manager._promotion_pending_this_step = False
-    manager._promotion_had_pending = False
+    manager._promotion_pins = {}
+    manager._promotion_pin_contexts = {}
     manager._promotion_bypass = set()
     manager._contention_reported = set()
     manager._transfer_jobs = {}
@@ -287,7 +289,7 @@ def test_tiering_promotion_stall_falls_back_to_recomputation(monkeypatch):
     assert manager._promotion_owner is None
 
 
-def test_tiering_releases_owner_when_promoted_prefix_is_ready(monkeypatch):
+def test_tiering_pins_promoted_prefix_until_gpu_load_is_prepared(monkeypatch):
     results = iter((None, True))
     monkeypatch.setattr(
         TieringOffloadingManager,
@@ -299,7 +301,18 @@ def test_tiering_releases_owner_when_promoted_prefix_is_ready(monkeypatch):
         "on_schedule_end",
         lambda *_args, **_kwargs: None,
     )
-    manager = _lookup_manager(SimpleNamespace())
+    pinned = []
+    unpinned = []
+    primary = SimpleNamespace(
+        prepare_read=lambda keys, _context: pinned.extend(keys),
+        complete_read=lambda keys, _context: unpinned.extend(keys),
+    )
+    manager = _lookup_manager(primary)
+    monkeypatch.setattr(
+        TieringOffloadingManager,
+        "prepare_load",
+        lambda *_args, **_kwargs: "load-spec",
+    )
 
     assert manager.lookup(_key(24), ReqContext("owner")) is None
     manager.on_schedule_end()
@@ -308,13 +321,55 @@ def test_tiering_releases_owner_when_promoted_prefix_is_ready(monkeypatch):
     assert manager.lookup(_key(24), ReqContext("owner")) is True
     manager.on_schedule_end()
 
+    assert manager._promotion_owner == "owner"
+    assert pinned == [_key(24)]
+    assert unpinned == []
+    assert manager.prepare_load([_key(24)], ReqContext("owner")) == "load-spec"
     assert manager._promotion_owner is None
+    assert unpinned == [_key(24)]
     release = [
         fields
         for event, fields in manager._saver_metrics.events
         if event == "promotion_owner_released"
     ]
-    assert release[-1]["reason"] == "prefix_ready"
+    assert release[-1]["reason"] == "gpu_load_prepared"
+
+
+def test_tiering_releases_promotion_pins_when_gpu_load_prepare_fails(monkeypatch):
+    results = iter((None, True))
+    monkeypatch.setattr(
+        TieringOffloadingManager,
+        "lookup",
+        lambda *_args, **_kwargs: next(results),
+    )
+    pinned = []
+    unpinned = []
+    primary = SimpleNamespace(
+        prepare_read=lambda keys, _context: pinned.extend(keys),
+        complete_read=lambda keys, _context: unpinned.extend(keys),
+    )
+    manager = _lookup_manager(primary)
+    monkeypatch.setattr(
+        TieringOffloadingManager,
+        "prepare_load",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+
+    assert manager.lookup(_key(26), ReqContext("owner")) is None
+    assert manager.lookup(_key(26), ReqContext("owner")) is True
+
+    with pytest.raises(RuntimeError, match="boom"):
+        manager.prepare_load([_key(26)], ReqContext("owner"))
+
+    assert manager._promotion_owner is None
+    assert pinned == [_key(26)]
+    assert unpinned == [_key(26)]
+    release = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_owner_released"
+    ]
+    assert release[-1]["reason"] == "gpu_load_prepare_failed"
 
 
 def test_deferred_backing_blocks_eviction_until_ssd_is_resident():

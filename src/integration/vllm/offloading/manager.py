@@ -8,7 +8,12 @@ from collections.abc import Collection
 
 import numpy as np
 
-from vllm.v1.kv_offload.base import OffloadKey, PrepareStoreOutput, ReqContext
+from vllm.v1.kv_offload.base import (
+    LoadStoreSpec,
+    OffloadKey,
+    PrepareStoreOutput,
+    ReqContext,
+)
 from vllm.v1.kv_offload.tiering.base import JobMetadata
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
@@ -187,7 +192,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_max_ready = 0
         self._promotion_ready_this_step = 0
         self._promotion_pending_this_step = False
-        self._promotion_had_pending = False
+        self._promotion_pins: dict[str, set[OffloadKey]] = {}
+        self._promotion_pin_contexts: dict[str, ReqContext] = {}
         self._promotion_bypass: set[str] = set()
         self._contention_reported: set[str] = set()
         self._backing_mode = str(backing_mode).lower()
@@ -219,13 +225,34 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             elapsed_s=elapsed_s,
             max_ready_blocks=self._promotion_max_ready,
         )
+        pinned = self._promotion_pins.pop(self._promotion_owner, set())
+        context = self._promotion_pin_contexts.pop(self._promotion_owner, None)
+        if pinned and context is not None:
+            self.primary_tier.complete_read(pinned, context)
+            self._saver_metrics.record(
+                "promotion_assembly_unpinned",
+                success=True,
+                reason=reason,
+                blocks=len(pinned),
+            )
         self._promotion_owner = None
         self._promotion_started_ns = 0
         self._promotion_last_progress_ns = 0
         self._promotion_max_ready = 0
         self._promotion_ready_this_step = 0
         self._promotion_pending_this_step = False
-        self._promotion_had_pending = False
+
+    def _pin_promotion_key(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext,
+    ) -> None:
+        pins = self._promotion_pins.setdefault(req_context.req_id, set())
+        if key in pins:
+            return
+        self.primary_tier.prepare_read([key], req_context)
+        pins.add(key)
+        self._promotion_pin_contexts[req_context.req_id] = req_context
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
         self._coordinator.observe_lookup(key, req_context.req_id)
@@ -260,14 +287,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     self._promotion_max_ready = 0
                     self._promotion_ready_this_step = 0
                     self._promotion_pending_this_step = True
-                    self._promotion_had_pending = True
                     self._saver_metrics.record(
                         "promotion_owner_acquired",
                         success=True,
                     )
                 else:
                     self._promotion_pending_this_step = True
-                    self._promotion_had_pending = True
                 if (
                     self._promotion_owner == req_id
                     and now_ns - self._promotion_last_progress_ns
@@ -283,6 +308,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     )
                     self._release_promotion_owner("stall_fallback", now_ns=now_ns)
             elif result is True and self._promotion_owner == req_id:
+                self._pin_promotion_key(key, req_context)
                 self._promotion_ready_this_step += 1
         self._saver_metrics.record(
             "external_lookup",
@@ -299,23 +325,27 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             if self._promotion_ready_this_step > self._promotion_max_ready:
                 self._promotion_max_ready = self._promotion_ready_this_step
                 self._promotion_last_progress_ns = time.monotonic_ns()
-            owner = self._promotion_owner
-            inflight = any(
-                job.is_promotion and job.req_context.req_id == owner
-                for job in self._transfer_jobs.values()
-            )
-            if (
-                self._promotion_had_pending
-                and self._promotion_ready_this_step > 0
-                and not self._promotion_pending_this_step
-                and not inflight
-            ):
-                self._release_promotion_owner("prefix_ready")
-            else:
-                self._promotion_ready_this_step = 0
-                self._promotion_pending_this_step = False
+            self._promotion_ready_this_step = 0
+            self._promotion_pending_this_step = False
         self._submit_deferred_backing()
         self._coordinator.advance_step()
+
+    def prepare_load(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+    ) -> LoadStoreSpec:
+        try:
+            spec = super().prepare_load(keys, req_context)
+        except Exception:
+            if self._promotion_owner == req_context.req_id:
+                self._release_promotion_owner("gpu_load_prepare_failed")
+            raise
+        if self._promotion_owner == req_context.req_id:
+            # prepare_load has acquired the normal GPU-transfer references, so
+            # the temporary prefix-assembly pins can now be released safely.
+            self._release_promotion_owner("gpu_load_prepared")
+        return spec
 
     def complete_store(
         self,
@@ -395,5 +425,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             self._release_promotion_owner("request_finished")
 
     def shutdown(self) -> None:
+        if self._promotion_owner is not None:
+            self._release_promotion_owner("shutdown")
         self._coordinator.emit_feature_summary()
         super().shutdown()

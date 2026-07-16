@@ -50,9 +50,13 @@ SSD执行器把load/store拆成完整块任务，读写worker按当前进程CPU 
 
 vLLM要求一个外部prefix的全部block同时在CPU primary ready后才会提交GPU load。当多个
 请求的promotion总工作集超过CPU池时，直接并发promotion可能互相驱逐并活锁。SAVER
-使用单请求promotion owner串行组装SSD前缀；一个prefix已完整ready且没有promotion任务后立即释放owner，不等待请求decode结束。竞争请求保留已有CPU命中，其余部分按
-cache miss重算。owner长期没有ready块进展时同样fail-open重算。两类fallback有独立
-事件且不计external hit，避免用无限`deferred`换取虚假命中率。
+使用单请求promotion owner串行组装SSD前缀；组装期间，每个已恢复的CPU block都通过
+vLLM `prepare_read`/`complete_read`生命周期持有临时引用，避免后续promotion或GPU→CPU
+store在完整prefix ready前将其再次驱逐。只有正式`prepare_load`已经为CPU→GPU传输取得
+常规引用后才释放临时引用和owner，不等待请求decode结束；准备GPU load失败、请求结束、
+超时或shutdown也必须成对释放临时引用。竞争请求保留已有CPU命中，其余部分按cache
+miss重算。owner长期没有ready块进展时同样fail-open重算。两类fallback有独立事件且
+不计external hit，避免用无限`deferred`换取虚假命中率。
 
 namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑、vLLM/LMCache版本、prefix hash算法、Python hash seed身份和SSD持久化模式。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。显式`--saver-ssd-root`表示跨服务restart模式，runner在server进程启动前固定`PYTHONHASHSEED`；没有稳定seed的随机Python hash只能用于run-scoped目录，不能复用旧索引。
 

@@ -214,8 +214,11 @@ raw metrics和日志继续保留。只有故障复盘确实需要payload时才�
 
 并发恢复还必须检查CPU primary容量。若多个请求待恢复prefix的总block数超过CPU池，
 vLLM tiering可能在完整prefix ready前反复promotion/eviction。当前SAVER以单owner组装
-SSD prefix，竞争请求或长期无进展owner会fail-open重算；报告应同时保存fallback事件、
-deferred请求数和物理命中，不能把反复搬运或runner超时当作吞吐测点。
+SSD prefix，并以vLLM primary read引用临时pin住已经恢复的块，直到`prepare_load`取得
+CPU→GPU常规引用；竞争请求或长期无进展owner会fail-open重算。报告应同时保存owner
+acquire/release、assembly pin/unpin、fallback事件、deferred请求数和物理命中；若SSD
+promotion blocks显著多于CPU→GPU blocks，应先按组装抖动判定无效，不能把反复搬运或
+runner超时当作吞吐测点。
 
 ## Workload类型
 
