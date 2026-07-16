@@ -1430,7 +1430,7 @@ def _merge_all_metrics(
     # records the number of tokens served.  This directly measures the value
     # of the three-tier storage system.
     ext_hit = saver_int.get("external_hit_tokens", 0)
-    if saver_int.get("metrics_schema_version") == 2:
+    if int(saver_int.get("metrics_schema_version", 0) or 0) >= 2:
         report.cache_hit_metric_source = "saver_external_hit_tokens"
         report.cache_hit_tokens = int(ext_hit)
         report.external_cache_hit_tokens = int(ext_hit)
@@ -1491,6 +1491,12 @@ def _merge_all_metrics(
             )
 
     report.saver_tier_latency_us = saver_int.get("tier_latency_us", {})
+    report.saver_ssd_phase_latency_us = saver_int.get(
+        "ssd_phase_latency_us", {}
+    )
+    report.saver_ssd_durability_counts = saver_int.get(
+        "ssd_durability_counts", {}
+    )
 
     report.pt_files_added = payload.get("pt_files", 0) - pre_payload_files
     report.payload_mb_added = payload.get("payload_mb", 0) - pre_payload_mb
@@ -1946,6 +1952,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         },
         # ── SAVER internals — innovation (15%) ──
         "saver": {
+            "metrics_schema_version": saver_int.get("metrics_schema_version", 0),
             "mlt_requested": saver_int.get("mlt_requested", ""),
             "mlt_effective": saver_int.get("mlt_effective", ""),
             "mlt_fallback_reasons": saver_int.get("mlt_fallback_reasons", {}),
@@ -1969,6 +1976,8 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "admission_rejects": report.saver_admission_rejects,
             "load_avg_latency_us": report.saver_load_avg_latency_us,
             "tier_latency_us": report.saver_tier_latency_us,
+            "ssd_phase_latency_us": report.saver_ssd_phase_latency_us,
+            "ssd_durability_counts": report.saver_ssd_durability_counts,
             "policy_decisions": saver_int.get("policy_decisions", {}),
             "policy_reasons": saver_int.get("policy_reasons", {}),
             "policy_backing_tiers": saver_int.get("policy_backing_tiers", {}),

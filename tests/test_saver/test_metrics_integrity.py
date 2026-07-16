@@ -119,9 +119,13 @@ def test_external_hit_rate_rejects_bad_denominator_and_warm_attribution(tmp_path
     )
     report = collector.compute()
     saver = {
-        "metrics_schema_version": 2,
+        "metrics_schema_version": 3,
         "external_hit_tokens": 32,
         "tier_latency_us": {"cpu_to_gpu_complete": {"mean": 100.0}},
+        "ssd_phase_latency_us": {
+            "ssd_store_complete": {"write_us": {"mean": 50.0}}
+        },
+        "ssd_durability_counts": {"run": 2},
     }
 
     merged = _merge_all_metrics(
@@ -136,6 +140,8 @@ def test_external_hit_rate_rejects_bad_denominator_and_warm_attribution(tmp_path
     assert merged.cache_hit_valid is False
     assert "exceeds" in merged.cache_hit_invalid_reason
     assert merged.saver_tier_latency_us == saver["tier_latency_us"]
+    assert merged.saver_ssd_phase_latency_us == saver["ssd_phase_latency_us"]
+    assert merged.saver_ssd_durability_counts == saver["ssd_durability_counts"]
 
 
 def test_lmcache_hit_rate_is_unavailable_without_physical_counter(tmp_path):

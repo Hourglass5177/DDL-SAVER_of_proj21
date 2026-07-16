@@ -171,6 +171,12 @@ def _validate_gate(mode: str, path: Path) -> dict[str, Any]:
             "tier_latency_us": payload.get("saver", {}).get(
                 "tier_latency_us", {}
             ),
+            "ssd_phase_latency_us": payload.get("saver", {}).get(
+                "ssd_phase_latency_us", {}
+            ),
+            "ssd_durability_counts": payload.get("saver", {}).get(
+                "ssd_durability_counts", {}
+            ),
             "lmcache_retrieve_mean_latency_us": payload.get("lmcache", {}).get(
                 "retrieve_mean_latency_us"
             ),

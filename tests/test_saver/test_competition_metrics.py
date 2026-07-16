@@ -276,6 +276,12 @@ def _gate_payload(mode: str, *, api_tokens: int = 0) -> dict:
             "avg_ttft_cold_ms": 100.0,
             "avg_ttft_warm_ms": 50.0,
         },
+        "saver": {
+            "ssd_phase_latency_us": {
+                "ssd_load_complete": {"read_us": {"mean": 42.0}}
+            },
+            "ssd_durability_counts": {"restart": 1},
+        },
     }
     return payload
 
@@ -296,3 +302,6 @@ def test_gate_preserves_mode_specific_qualification_config(tmp_path):
 
     assert gate["model_identity"]["model"] == "Qwen/Qwen3-4B"
     assert gate["qualification_config"]["lmcache_cpu_gb"] == 4.0
+    load_phase = gate["access_latency"]["ssd_phase_latency_us"]
+    assert load_phase["ssd_load_complete"]["read_us"]["mean"] == 42.0
+    assert gate["access_latency"]["ssd_durability_counts"] == {"restart": 1}

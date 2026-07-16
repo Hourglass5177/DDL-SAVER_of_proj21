@@ -100,6 +100,10 @@ class MetricsReport:
     saver_admission_rejects: int = 0
     saver_load_avg_latency_us: float | None = None
     saver_tier_latency_us: dict[str, dict[str, Any]] = field(default_factory=dict)
+    saver_ssd_phase_latency_us: dict[str, dict[str, Any]] = field(
+        default_factory=dict
+    )
+    saver_ssd_durability_counts: dict[str, int] = field(default_factory=dict)
     pt_files_added: int = 0
     payload_mb_added: float = 0.0
 
@@ -366,6 +370,8 @@ class SAVERMetricsCollector:
                 if report.saver_load_avg_latency_us is not None else None
             ),
             "saver_tier_latency_us": report.saver_tier_latency_us,
+            "saver_ssd_phase_latency_us": report.saver_ssd_phase_latency_us,
+            "saver_ssd_durability_counts": report.saver_ssd_durability_counts,
             "pt_files_added": report.pt_files_added,
             "payload_mb_added": round(report.payload_mb_added, 2),
             # Metadata
