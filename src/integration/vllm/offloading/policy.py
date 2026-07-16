@@ -252,6 +252,9 @@ class SAVERPolicyCoordinator:
     def advance_step(self) -> None:
         self._step += 1
 
+    def active_request_count(self) -> int:
+        return len(self._request_keys)
+
     def update_cpu_pressure(self, pressure: float) -> None:
         self._cpu_pressure = min(1.0, max(0.0, float(pressure)))
 

@@ -230,6 +230,10 @@ promotion owner发生竞争后会按本次实际组装耗时和竞争数启动�
 转为重算，不是external miss故障，也不得算作物理命中。比较性能时需同时报告物理恢复
 量，防止通过完全关闭冷层获得虚假的SAVER收益。
 
+当前单owner门禁在活跃请求数大于1时不会新启SSD promotion，但不屏蔽CPU ready命中。
+正式并发测点必须报告`promotion_backpressure_fallback`的reason分布和物理external-hit
+tokens；若只剩重算且物理恢复为0，该点只能说明fail-open基线，不能证明三级缓存收益。
+
 ## Workload类型
 
 | workload | 说明 |

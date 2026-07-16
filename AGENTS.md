@@ -45,7 +45,7 @@
 - SSD 以完整逻辑 offload block 发布和恢复。保持 namespace 隔离、checksum、write/fsync/rename/index 顺序、staged all-or-nothing load、有界容量和 restart reconciliation。
 - SSD明确区分`run`和`restart`持久性：`run`只保证当前服务内可用，允许CRC32、批量提交和省略逐文件/目录强同步；`restart`使用BLAKE2b-128并保持data sync、rename、目录sync、索引提交和稳定hash身份。checksum算法必须进入namespace和文件头。正式性能测点默认使用run-scoped目录，跨服务复用/corruption门禁必须使用restart，二者不能混为同一性能配置。
 - SSD读写队列和待写字节分别有界。写侧回压可以跳过可重算的SSD backing并让CPU父任务正常完成，但必须记录resource-skipped，且不得把该key标为SSD resident、physical store或external hit。
-- vLLM tiering要求命中prefix的全部block同时在CPU primary ready。并发promotion总工作集超过CPU池时必须串行组装或有界fail-open重算；组装期间已恢复块必须通过vLLM read/load生命周期成对持有引用，直到GPU load取得常规引用。竞争后的恢复backoff必须基于本次观测耗时/竞争数，保留CPU ready命中并单独记录fail-open。禁止直接改ref count、无限`deferred`、promotion thrash或把fallback计为external hit。
+- vLLM tiering要求命中prefix的全部block同时在CPU primary ready。并发promotion总工作集超过CPU池时必须串行组装或有界fail-open重算；组装期间已恢复块必须通过vLLM read/load生命周期成对持有引用，直到GPU load取得常规引用。竞争后的恢复backoff必须基于本次观测耗时/竞争数，保留CPU ready命中并单独记录fail-open。当前单owner在多活跃请求时不得新启SSD promotion；放宽前必须实现prefix容量预留并通过并发矩阵。禁止直接改ref count、无限`deferred`、promotion thrash或把fallback计为external hit。
 - MLT 默认是 capability-gated `auto`。`on` 的资格检查或 CUDA guard roundtrip 失败必须明确启动失败；fallback 必须记录 effective engine，绝不能报告为 MLT。WSL safe-copy 不是原生 Linux MLT 证据。
 - vLLM canonical KV tensor 的 `torch.int8` 可只是底层字节页视图，不等于 FP8/int8 量化。MLT 必须从 `AttentionSpec` 读取逻辑 dtype、量化模式、page geometry 和布局后再建立零拷贝逻辑视图；没有量化配置证据不得把 storage dtype 写成 FP8 结论。
 - legacy `SAVERConnectorV2` 只能使用文档规定的单进程模式。新主路径使用 vLLM shared offload region，但 multiprocess、多 GPU、TP/PP、多 group 在明确矩阵通过前都属于未验证。

@@ -279,17 +279,30 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             result: bool | None = False
         elif (
             self._promotion_owner is None
-            and now_ns < self._promotion_backoff_until_ns
+            and (
+                now_ns < self._promotion_backoff_until_ns
+                or self._coordinator.active_request_count() > 1
+            )
         ):
             self._maybe_process_finished_jobs()
             result = self.primary_tier.lookup(key, req_context)
             if result is not True:
                 self._promotion_bypass.add(req_id)
                 result = False
+                reason = (
+                    "contention_backoff"
+                    if now_ns < self._promotion_backoff_until_ns
+                    else "concurrent_requests"
+                )
                 self._saver_metrics.record(
                     "promotion_backpressure_fallback",
                     success=True,
-                    remaining_s=(self._promotion_backoff_until_ns - now_ns) / 1e9,
+                    reason=reason,
+                    active_requests=self._coordinator.active_request_count(),
+                    remaining_s=max(
+                        0.0,
+                        (self._promotion_backoff_until_ns - now_ns) / 1e9,
+                    ),
                 )
         elif self._promotion_owner not in {None, req_id}:
             # vLLM requires every block in a matched prefix to be resident in

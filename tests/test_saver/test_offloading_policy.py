@@ -200,11 +200,17 @@ class _LookupMetrics:
 
 
 class _LookupCoordinator:
+    def __init__(self):
+        self.active_count = 1
+
     def observe_lookup(self, *_args):
         pass
 
     def advance_step(self):
         pass
+
+    def active_request_count(self):
+        return self.active_count
 
 
 def _lookup_manager(primary, *, timeout_ns=30_000_000_000):
@@ -323,6 +329,39 @@ def test_tiering_backs_off_new_ssd_promotions_after_contention(monkeypatch):
         event == "promotion_backpressure_fallback"
         for event, _ in manager._saver_metrics.events
     )
+
+
+def test_tiering_preserves_cpu_hits_but_skips_ssd_promotion_under_concurrency(
+    monkeypatch,
+):
+    parent_calls = []
+    ready_key = _key(28)
+    primary = SimpleNamespace(
+        lookup=lambda key, _context: key == ready_key,
+    )
+    manager = _lookup_manager(primary)
+    manager._coordinator.active_count = 2
+    monkeypatch.setattr(
+        TieringOffloadingManager,
+        "lookup",
+        lambda _self, _key, context: parent_calls.append(context.req_id) or None,
+    )
+    monkeypatch.setattr(
+        TieringOffloadingManager,
+        "_maybe_process_finished_jobs",
+        lambda _self: None,
+    )
+
+    assert manager.lookup(ready_key, ReqContext("cpu-hit")) is True
+    assert manager.lookup(_key(29), ReqContext("ssd-miss")) is False
+    assert parent_calls == []
+    fallback = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_backpressure_fallback"
+    ]
+    assert fallback[-1]["reason"] == "concurrent_requests"
+    assert fallback[-1]["active_requests"] == 2
 
 
 def test_tiering_pins_promoted_prefix_until_gpu_load_is_prepared(monkeypatch):

@@ -61,6 +61,11 @@ miss重算。owner长期没有ready块进展时同样fail-open重算。两类fal
 已在CPU ready的命中，但新的SSD promotion fail-open重算。无竞争的低压力运行不触发
 该门禁，避免用固定设备或固定上下文阈值冒充成本模型。
 
+当前单owner实现只在scheduler观测到不超过一个活跃请求时新启SSD promotion。存在并发
+请求时仍返回CPU ready块，但SSD miss按独立backpressure事件转为重算，避免在已有GPU
+队列积压时串行组装整段prefix。该限制是P0过载保护，不代表多请求恢复能力的最终上限；
+只有实现按prefix工作集预留CPU容量的多owner协议并通过并发矩阵后才能放宽。
+
 namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑、vLLM/LMCache版本、prefix hash算法、Python hash seed身份和SSD持久化模式。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。显式`--saver-ssd-root`表示跨服务restart模式，runner在server进程启动前固定`PYTHONHASHSEED`；没有稳定seed的随机Python hash只能用于run-scoped目录，不能复用旧索引。
 
 读任务、写任务和待写字节分别设置上限。写侧超过上限时，不阻塞vLLM CPU父任务，而是将尚未存在的SSD backing记为`resource_skipped`并允许后续重算；已存在的重复key保持resident。该路径不是I/O失败，也不产生physical store或external hit。读取队列饱和则返回失败，由tiering生命周期fail-open重算。
