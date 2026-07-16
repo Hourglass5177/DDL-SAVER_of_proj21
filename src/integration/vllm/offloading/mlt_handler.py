@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -24,6 +25,101 @@ logger = logging.getLogger(__name__)
 from .metrics import OffloadMetrics
 
 
+@dataclass(frozen=True)
+class _StagingLease:
+    tensor: torch.Tensor
+    pooled: bool
+    pool_hit: bool
+    acquire_us: float
+
+
+class _PinnedStagingPool:
+    """Exact-shape pinned buffers returned only after CUDA completion."""
+
+    def __init__(
+        self,
+        *,
+        num_layers: int,
+        block_size: int,
+        flat_dim: int,
+        dtype: torch.dtype,
+        max_bytes: int,
+    ) -> None:
+        if max_bytes < 0:
+            raise ValueError("MLT staging pool bytes cannot be negative")
+        self.num_layers = int(num_layers)
+        self.block_size = int(block_size)
+        self.flat_dim = int(flat_dim)
+        self.dtype = dtype
+        self.max_bytes = int(max_bytes)
+        self._allocated_bytes = 0
+        self._free: dict[int, list[torch.Tensor]] = {}
+        self._lock = threading.Lock()
+
+    def _shape(self, num_blocks: int) -> tuple[int, int, int, int]:
+        return (
+            2,
+            self.num_layers,
+            int(num_blocks) * self.block_size,
+            self.flat_dim,
+        )
+
+    def acquire(self, num_blocks: int) -> _StagingLease:
+        started = time.perf_counter_ns()
+        with self._lock:
+            available = self._free.get(int(num_blocks), [])
+            if available:
+                tensor = available.pop()
+                return _StagingLease(
+                    tensor=tensor,
+                    pooled=True,
+                    pool_hit=True,
+                    acquire_us=(time.perf_counter_ns() - started) / 1_000.0,
+                )
+            shape = self._shape(num_blocks)
+            requested_bytes = 1
+            for size in shape:
+                requested_bytes *= size
+            requested_bytes *= self.dtype.itemsize
+            pooled = self._allocated_bytes + requested_bytes <= self.max_bytes
+            if pooled:
+                self._allocated_bytes += requested_bytes
+        try:
+            tensor = torch.empty(
+                shape,
+                dtype=self.dtype,
+                device="cpu",
+                pin_memory=True,
+            )
+        except Exception:
+            if pooled:
+                with self._lock:
+                    self._allocated_bytes -= requested_bytes
+            raise
+        return _StagingLease(
+            tensor=tensor,
+            pooled=pooled,
+            pool_hit=False,
+            acquire_us=(time.perf_counter_ns() - started) / 1_000.0,
+        )
+
+    def release(self, lease: _StagingLease) -> None:
+        if not lease.pooled:
+            return
+        with self._lock:
+            self._free.setdefault(
+                lease.tensor.shape[2] // self.block_size, []
+            ).append(lease.tensor)
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "max_bytes": self.max_bytes,
+                "allocated_bytes": self._allocated_bytes,
+                "free_buffers": sum(len(buffers) for buffers in self._free.values()),
+            }
+
+
 @dataclass
 class _Pending:
     job_id: int
@@ -32,6 +128,9 @@ class _Pending:
     cpu_blocks: list[int]
     start_ns: int
     buffers: tuple[torch.Tensor, ...]
+    staging_lease: _StagingLease
+    phases_us: dict[str, float]
+    host_page_engine: str
     completed: bool = False
     success: bool = False
 
@@ -100,6 +199,8 @@ class _MLTContext:
             )
         ]
         self.block_size, self.flat_dim = self._geometry(self.gpu_layers[0])
+        self.num_heads = int(logical_specs[0].num_kv_heads)
+        self.head_size = int(logical_specs[0].head_size)
         for layer, page_size in zip(self.gpu_layers, self.page_sizes):
             block_size, flat_dim = self._geometry(layer)
             if (block_size, flat_dim) != (self.block_size, self.flat_dim):
@@ -110,6 +211,47 @@ class _MLTContext:
 
         self.device = self.gpu_layers[0].device
         self.stream = torch.cuda.Stream(device=self.device)
+        native_mode = str(spec.extra_config.get("native_cpu_ops", "auto")).lower()
+        if native_mode not in {"auto", "on", "off"}:
+            raise ValueError("native_cpu_ops must be auto, on, or off")
+        self._native_cpu_ops_mode = native_mode
+        self._native_cpu_ops = None
+        if native_mode != "off":
+            from src.saver.dataplane.native_cpu_ops import (
+                NativeCpuOpsError,
+                NativeCpuPageOps,
+            )
+
+            try:
+                self._native_cpu_ops = NativeCpuPageOps(
+                    self.cpu_layers,
+                    page_sizes=self.page_sizes,
+                    block_size=self.block_size,
+                    num_heads=self.num_heads,
+                    head_size=self.head_size,
+                    dtype=self.dtype,
+                    layout=self.layout,
+                    mode=native_mode,
+                )
+            except NativeCpuOpsError:
+                if native_mode == "on":
+                    raise
+                logger.warning(
+                    "SAVER native CPU page ops unavailable; using Python pack/unpack",
+                    exc_info=True,
+                )
+        self.host_page_engine = (
+            "native-cpp" if self._native_cpu_ops is not None else "python"
+        )
+        self.staging_pool = _PinnedStagingPool(
+            num_layers=len(self.gpu_layers),
+            block_size=self.block_size,
+            flat_dim=self.flat_dim,
+            dtype=self.dtype,
+            max_bytes=int(
+                spec.extra_config.get("mlt_staging_pool_bytes", 64 * 1024 * 1024)
+            ),
+        )
 
     def _logical_view(
         self, canonical: Any, layer_spec: AttentionSpec, ref: Any
@@ -160,7 +302,31 @@ class _MLTContext:
             pin_memory=True,
         )
 
-    def gather_cpu(self, staging: torch.Tensor, cpu_blocks: list[int]) -> None:
+    def acquire_staging(self, num_blocks: int) -> _StagingLease:
+        return self.staging_pool.acquire(num_blocks)
+
+    def release_staging(self, lease: _StagingLease) -> None:
+        self.staging_pool.release(lease)
+
+    def _disable_native_after_error(self) -> None:
+        if self._native_cpu_ops_mode == "on":
+            raise RuntimeError("strict native CPU page operation failed")
+        logger.exception(
+            "SAVER native CPU page operation failed; disabling it for this worker"
+        )
+        self._native_cpu_ops = None
+        self.host_page_engine = "python"
+
+    def gather_cpu(
+        self, staging: torch.Tensor, cpu_blocks: list[int]
+    ) -> tuple[str, float]:
+        started = time.perf_counter_ns()
+        if self._native_cpu_ops is not None:
+            try:
+                self._native_cpu_ops.pack(staging, cpu_blocks)
+                return "native-cpp", (time.perf_counter_ns() - started) / 1_000.0
+            except Exception:
+                self._disable_native_after_error()
         for block_offset, cpu_id in enumerate(cpu_blocks):
             start = block_offset * self.block_size
             end = start + self.block_size
@@ -172,8 +338,18 @@ class _MLTContext:
                 staging[:, layer_idx, start:end].copy_(
                     raw.reshape(2, self.block_size, self.flat_dim)
                 )
+        return "python", (time.perf_counter_ns() - started) / 1_000.0
 
-    def scatter_cpu(self, staging: torch.Tensor, cpu_blocks: list[int]) -> None:
+    def scatter_cpu(
+        self, staging: torch.Tensor, cpu_blocks: list[int]
+    ) -> tuple[str, float]:
+        started = time.perf_counter_ns()
+        if self._native_cpu_ops is not None:
+            try:
+                self._native_cpu_ops.unpack(staging, cpu_blocks)
+                return "native-cpp", (time.perf_counter_ns() - started) / 1_000.0
+            except Exception:
+                self._disable_native_after_error()
         for block_offset, cpu_id in enumerate(cpu_blocks):
             start = block_offset * self.block_size
             end = start + self.block_size
@@ -189,6 +365,7 @@ class _MLTContext:
                 cpu[cpu_id, : self.page_sizes[layer_idx]].view(self.dtype).copy_(
                     target.contiguous().view(-1)
                 )
+        return "python", (time.perf_counter_ns() - started) / 1_000.0
 
     def launch(
         self,
@@ -197,7 +374,7 @@ class _MLTContext:
         *,
         gpu_to_cpu: bool,
         gpu_layers: list[torch.Tensor] | None = None,
-    ) -> tuple[torch.cuda.Event, tuple[torch.Tensor, ...]]:
+    ) -> tuple[torch.cuda.Event, tuple[torch.Tensor, ...], float, float]:
         import lmcache.c_ops as lmc_ops
         from lmcache.utils import EngineType
         from lmcache.v1.gpu_connector.utils import (
@@ -228,6 +405,7 @@ class _MLTContext:
         if not staging.is_contiguous() or not staging.is_pinned():
             raise ValueError("MLT staging buffer must be contiguous pinned memory")
 
+        mapping_started = time.perf_counter_ns()
         kv_ptrs = torch.tensor(
             [tensor.data_ptr() for tensor in normalized],
             dtype=torch.int64,
@@ -237,10 +415,12 @@ class _MLTContext:
         offsets = torch.arange(self.block_size, dtype=torch.int64)
         slot_cpu = (block_tensor[:, None] * self.block_size + offsets).reshape(-1)
         slot_mapping = slot_cpu.to(self.device, non_blocking=True)
+        mapping_prepare_us = (time.perf_counter_ns() - mapping_started) / 1_000.0
 
         current = torch.cuda.current_stream(self.device)
         if gpu_to_cpu:
             self.stream.wait_stream(current)
+        submit_started = time.perf_counter_ns()
         with torch.cuda.stream(self.stream):
             lmc_ops.multi_layer_kv_transfer(
                 staging,
@@ -261,7 +441,13 @@ class _MLTContext:
             done.record(self.stream)
         if not gpu_to_cpu:
             current.wait_event(done)
-        return done, (staging, kv_ptrs, slot_mapping, block_tensor, offsets)
+        submit_us = (time.perf_counter_ns() - submit_started) / 1_000.0
+        return (
+            done,
+            (staging, kv_ptrs, slot_mapping, block_tensor, offsets),
+            mapping_prepare_us,
+            submit_us,
+        )
 
     def self_test(self) -> None:
         scratch: list[torch.Tensor] = []
@@ -276,9 +462,13 @@ class _MLTContext:
             scratch.append(tensor)
         guards = [tensor[2].clone() for tensor in scratch]
         staging = self.allocate_staging(1)
-        event, _ = self.launch(staging, [0], gpu_to_cpu=True, gpu_layers=scratch)
+        event, _, _, _ = self.launch(
+            staging, [0], gpu_to_cpu=True, gpu_layers=scratch
+        )
         event.synchronize()
-        event, _ = self.launch(staging, [1], gpu_to_cpu=False, gpu_layers=scratch)
+        event, _, _, _ = self.launch(
+            staging, [1], gpu_to_cpu=False, gpu_layers=scratch
+        )
         event.synchronize()
         for source, guard in zip(scratch, guards):
             if not torch.equal(source[0], source[1]):
@@ -313,18 +503,42 @@ class _MLTHandler(OffloadingHandler):
         cpu_blocks = [int(value) for value in cpu_spec.block_ids]
         if len(gpu_blocks) != len(cpu_blocks) or not gpu_blocks:
             return False
-        staging = self.context.allocate_staging(len(gpu_blocks))
+        lease = self.context.acquire_staging(len(gpu_blocks))
+        staging = lease.tensor
+        phases_us = {
+            "staging_acquire_us": lease.acquire_us,
+            "host_pack_us": 0.0,
+            "mapping_prepare_us": 0.0,
+            "kernel_submit_us": 0.0,
+            "host_unpack_us": 0.0,
+        }
+        host_page_engine = self.context.host_page_engine
         try:
             if not self.gpu_to_cpu:
-                self.context.gather_cpu(staging, cpu_blocks)
-            event, buffers = self.context.launch(
+                host_page_engine, phases_us["host_pack_us"] = (
+                    self.context.gather_cpu(staging, cpu_blocks)
+                )
+            event, buffers, mapping_prepare_us, submit_us = self.context.launch(
                 staging, gpu_blocks, gpu_to_cpu=self.gpu_to_cpu
             )
+            phases_us["mapping_prepare_us"] = mapping_prepare_us
+            phases_us["kernel_submit_us"] = submit_us
         except Exception:
+            self.context.release_staging(lease)
             logger.exception("MLT transfer submission failed")
             return False
         self._pending.append(
-            _Pending(job_id, event, staging, cpu_blocks, time.monotonic_ns(), buffers)
+            _Pending(
+                job_id,
+                event,
+                staging,
+                cpu_blocks,
+                time.monotonic_ns(),
+                buffers,
+                lease,
+                phases_us,
+                host_page_engine,
+            )
         )
         return True
 
@@ -339,7 +553,12 @@ class _MLTHandler(OffloadingHandler):
                 elif not pending.event.query():
                     return None
                 if self.gpu_to_cpu:
-                    self.context.scatter_cpu(pending.staging, pending.cpu_blocks)
+                    (
+                        pending.host_page_engine,
+                        pending.phases_us["host_unpack_us"],
+                    ) = self.context.scatter_cpu(
+                        pending.staging, pending.cpu_blocks
+                    )
                 pending.success = True
             except Exception:
                 logger.exception("MLT transfer completion failed")
@@ -348,15 +567,21 @@ class _MLTHandler(OffloadingHandler):
         self._pending.popleft()
         elapsed = (time.monotonic_ns() - pending.start_ns) / 1e9
         transfer_bytes = pending.staging.numel() * pending.staging.element_size()
-        self._metrics.record(
-            "gpu_to_cpu_complete" if self.gpu_to_cpu else "cpu_to_gpu_complete",
-            success=pending.success,
-            bytes=transfer_bytes,
-            blocks=len(pending.cpu_blocks),
-            tokens=len(pending.cpu_blocks) * self.context.block_size,
-            engine="mlt",
-            latency_s=elapsed,
-        )
+        try:
+            self._metrics.record(
+                "gpu_to_cpu_complete" if self.gpu_to_cpu else "cpu_to_gpu_complete",
+                success=pending.success,
+                bytes=transfer_bytes,
+                blocks=len(pending.cpu_blocks),
+                tokens=len(pending.cpu_blocks) * self.context.block_size,
+                engine="mlt",
+                host_page_engine=pending.host_page_engine,
+                staging_pool_hit=pending.staging_lease.pool_hit,
+                **pending.phases_us,
+                latency_s=elapsed,
+            )
+        finally:
+            self.context.release_staging(pending.staging_lease)
         return TransferResult(
             job_id=pending.job_id,
             success=pending.success,
@@ -381,7 +606,12 @@ class _MLTHandler(OffloadingHandler):
             try:
                 pending.event.synchronize()
                 if self.gpu_to_cpu:
-                    self.context.scatter_cpu(pending.staging, pending.cpu_blocks)
+                    (
+                        pending.host_page_engine,
+                        pending.phases_us["host_unpack_us"],
+                    ) = self.context.scatter_cpu(
+                        pending.staging, pending.cpu_blocks
+                    )
                 pending.success = True
             except Exception:
                 logger.exception("MLT transfer wait failed")
@@ -618,8 +848,15 @@ def maybe_wrap_with_mlt(
             layout=context.layout,
             quant_mode=context.quant_mode,
             block_size=context.block_size,
+            host_page_engine=context.host_page_engine,
+            staging_pool_max_bytes=context.staging_pool.max_bytes,
         )
-        logger.info("SAVER MLT startup self-test passed; enabling H2D and D2H")
+        logger.info(
+            "SAVER MLT startup self-test passed; enabling H2D and D2H "
+            "(host_page_engine=%s, staging_pool_bytes=%d)",
+            context.host_page_engine,
+            context.staging_pool.max_bytes,
+        )
         return SimpleNamespace(
             gpu_to_cpu_handler=_MLTHandler(context, gpu_to_cpu=True, metrics=metrics),
             cpu_to_gpu_handler=_MLTHandler(context, gpu_to_cpu=False, metrics=metrics),

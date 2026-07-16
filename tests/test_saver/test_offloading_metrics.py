@@ -12,7 +12,9 @@ def test_aggregate_metrics_is_run_scoped_and_counts_success_only(tmp_path, monke
     current = OffloadMetrics(str(tmp_path), "run-current", "worker-r0")
     current.record(
         "cpu_to_gpu_complete", success=True, blocks=2, tokens=32, bytes=4096,
-        engine="mlt", latency_s=0.002,
+        engine="mlt", latency_s=0.002, staging_acquire_us=25.0,
+        host_pack_us=70.0, mapping_prepare_us=15.0, kernel_submit_us=20.0,
+        host_unpack_us=0.0,
     )
     current.record(
         "cpu_to_gpu_complete", success=False, blocks=3, tokens=48, bytes=6144
@@ -74,6 +76,12 @@ def test_aggregate_metrics_is_run_scoped_and_counts_success_only(tmp_path, monke
         "max": 2000.0,
     }
     assert result["tier_latency_us"]["ssd_load_complete"]["mean"] is None
+    assert result["transfer_phase_latency_us"]["cpu_to_gpu_complete"][
+        "host_pack_us"
+    ]["mean"] == 70.0
+    assert result["transfer_phase_latency_us"]["gpu_to_cpu_complete"][
+        "host_unpack_us"
+    ]["mean"] is None
 
 
 def test_aggregate_metrics_ignores_invalid_and_wrong_run_lines(tmp_path):

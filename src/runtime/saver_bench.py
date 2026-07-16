@@ -628,6 +628,8 @@ def _build_server_cmd(
     runtime_root: str = "",
     enable_mlt: bool = False,
     mlt_mode: str = "auto",
+    native_cpu_ops: str = "auto",
+    mlt_staging_pool_mb: float = 64.0,
     saver_ssd_gb: float | None = None,
     saver_ssd_root: str | None = None,
     saver_model_fingerprint: str | None = None,
@@ -710,6 +712,8 @@ def _build_server_cmd(
                 "ssd_persistence_mode": "restart" if saver_ssd_root else "run",
                 "ssd_backing_mode": effective_backing_mode,
                 "mlt_mode": effective_mlt_mode,
+                "native_cpu_ops": native_cpu_ops,
+                "mlt_staging_pool_bytes": int(mlt_staging_pool_mb * 1024 ** 2),
                 "eviction_policy": "lru",
                 "policy_mode": "lru" if ablation == "no_ghost_ftrl" else "saver",
                 "admission_enabled": ablation != "no_admission",
@@ -870,6 +874,10 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         runtime_root=str(runtime_root),
         enable_mlt=bool(getattr(args, "enable_mlt", False)),
         mlt_mode=str(getattr(args, "mlt_mode", "auto")),
+        native_cpu_ops=str(getattr(args, "native_cpu_ops", "auto")),
+        mlt_staging_pool_mb=float(
+            getattr(args, "mlt_staging_pool_mb", 64.0)
+        ),
         saver_ssd_gb=getattr(args, "saver_ssd_gb", None),
         saver_ssd_root=getattr(args, "saver_ssd_root", None),
         saver_model_fingerprint=getattr(args, "saver_model_fingerprint", None),
@@ -945,6 +953,10 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         "workload": getattr(args, "workload", None),
         "enable_mlt": bool(getattr(args, "enable_mlt", False)),
         "mlt_mode": str(getattr(args, "mlt_mode", "auto")),
+        "native_cpu_ops": str(getattr(args, "native_cpu_ops", "auto")),
+        "mlt_staging_pool_mb": float(
+            getattr(args, "mlt_staging_pool_mb", 64.0)
+        ),
         "require_offload_roundtrip": bool(
             getattr(args, "require_offload_roundtrip", False)
         ),
@@ -2927,6 +2939,18 @@ def _parse_args():
                    help="Opt in to native MLT H2D+D2H after correctness qualification")
     p.add_argument("--mlt-mode", choices=["auto", "on", "off"], default="auto",
                    help="MLT transfer policy for saver-offload (default: auto)")
+    p.add_argument(
+        "--native-cpu-ops",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="C++ host page pack/unpack policy for MLT (default: auto)",
+    )
+    p.add_argument(
+        "--mlt-staging-pool-mb",
+        type=float,
+        default=64.0,
+        help="Bounded reusable pinned staging memory for MLT",
+    )
     p.add_argument("--kv-cache-dtype", default=None,
                    help="vLLM KV cache dtype (auto/bfloat16/float16/fp8); default follows vLLM auto")
     p.add_argument(

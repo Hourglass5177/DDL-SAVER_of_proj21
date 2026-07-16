@@ -238,6 +238,17 @@ class TestMLTinVLLMContext:
         assert qualification["effective"] == "mlt"
         assert qualification["storage_dtype"] == "torch.int8"
         assert qualification["logical_dtype"] == "torch.float16"
+        assert qualification["host_page_engine"] == "native-cpp"
+        assert qualification["staging_pool_max_bytes"] == 64 * 1024 * 1024
+        transfers = [
+            event
+            for event in events
+            if event["event"] in {"gpu_to_cpu_complete", "cpu_to_gpu_complete"}
+        ]
+        assert len(transfers) == 2
+        assert all(event["host_page_engine"] == "native-cpp" for event in transfers)
+        assert all(event["staging_acquire_us"] >= 0 for event in transfers)
+        assert transfers[1]["staging_pool_hit"] is True
 
         wrapped.gpu_to_cpu_handler.shutdown()
         wrapped.cpu_to_gpu_handler.shutdown()

@@ -41,6 +41,8 @@ _ALLOWED_EXTRA_CONFIG = {
     "offload_prompt_only",
     "block_size",
     "mlt_mode",
+    "native_cpu_ops",
+    "mlt_staging_pool_bytes",
     "ssd_read_threads",
     "ssd_write_threads",
     "ssd_max_pending_jobs",

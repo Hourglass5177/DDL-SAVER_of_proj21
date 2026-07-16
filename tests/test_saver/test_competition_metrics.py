@@ -232,6 +232,8 @@ def _competition_args(**overrides):
         "ssd_gb": 4.0,
         "saver_persistence_mode": "run",
         "mlt_mode": "auto",
+        "native_cpu_ops": "auto",
+        "mlt_staging_pool_mb": 64.0,
         "seed": 42,
         "kv_cache_dtype": None,
         "wsl": False,

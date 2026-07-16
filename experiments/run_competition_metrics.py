@@ -219,6 +219,8 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
         ablation=None,
         enable_mlt=False,
         mlt_mode=args.mlt_mode,
+        native_cpu_ops=args.native_cpu_ops,
+        mlt_staging_pool_mb=args.mlt_staging_pool_mb,
         kv_cache_dtype=args.kv_cache_dtype,
         workload="serving_goodput",
         require_offload_roundtrip=False,
@@ -705,6 +707,10 @@ def _build_capacity_command(
         str(fillers),
         "--mlt-mode",
         args.mlt_mode,
+        "--native-cpu-ops",
+        args.native_cpu_ops,
+        "--mlt-staging-pool-mb",
+        str(args.mlt_staging_pool_mb),
         "--port",
         str(port),
         "--seed",
@@ -946,6 +952,10 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--mlt-mode", choices=["off", "auto", "on"], default="auto")
+    parser.add_argument(
+        "--native-cpu-ops", choices=["off", "auto", "on"], default="auto"
+    )
+    parser.add_argument("--mlt-staging-pool-mb", type=float, default=64.0)
     parser.add_argument("--kv-cache-dtype", default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--wsl", action="store_true")

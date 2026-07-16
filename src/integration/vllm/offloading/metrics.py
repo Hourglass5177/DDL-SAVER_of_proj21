@@ -34,6 +34,14 @@ _SSD_PHASE_FIELDS = {
     ),
 }
 
+_TRANSFER_PHASE_FIELDS = (
+    "staging_acquire_us",
+    "host_pack_us",
+    "mapping_prepare_us",
+    "kernel_submit_us",
+    "host_unpack_us",
+)
+
 
 class OffloadMetrics:
     _locks_guard = threading.Lock()
@@ -174,6 +182,10 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         event: {field: [] for field in fields}
         for event, fields in _SSD_PHASE_FIELDS.items()
     }
+    transfer_phase_samples_us: dict[str, dict[str, list[float]]] = {
+        event: {field: [] for field in _TRANSFER_PHASE_FIELDS}
+        for event in ("gpu_to_cpu_complete", "cpu_to_gpu_complete")
+    }
     durability_counts: dict[str, int] = {}
     failures: dict[str, int] = {}
     processes: set[tuple[str, int]] = set()
@@ -275,6 +287,17 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                         continue
                     if sample >= 0:
                         ssd_phase_samples_us[name][field].append(sample)
+            if name in transfer_phase_samples_us and event.get("success") is True:
+                for field in _TRANSFER_PHASE_FIELDS:
+                    value = event.get(field)
+                    if value is None:
+                        continue
+                    try:
+                        sample = float(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if sample >= 0:
+                        transfer_phase_samples_us[name][field].append(sample)
             processes.add((str(event.get("role", "")), int(event.get("pid", 0))))
             if name == "process_start":
                 git_commit = str(event.get("git_commit", "")) or git_commit
@@ -371,6 +394,13 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         }
         for event, fields in ssd_phase_samples_us.items()
     }
+    transfer_phase_latency_us = {
+        event: {
+            field: latency_distribution(samples)
+            for field, samples in fields.items()
+        }
+        for event, fields in transfer_phase_samples_us.items()
+    }
     return {
         "metrics_schema_version": max_schema_version,
         "metrics_run_id": expected_run_id,
@@ -391,6 +421,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "transfer_engine_batches": transfer_engine_batches,
         "tier_latency_us": tier_latency_us,
         "ssd_phase_latency_us": ssd_phase_latency_us,
+        "transfer_phase_latency_us": transfer_phase_latency_us,
         "ssd_durability_counts": durability_counts,
         "load_avg_latency_us": tier_latency_us["cpu_to_gpu_complete"]["mean"],
         "save_count": success_block_counts.get("gpu_to_cpu_complete", 0),

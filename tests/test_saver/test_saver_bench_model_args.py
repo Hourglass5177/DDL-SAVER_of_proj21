@@ -425,6 +425,8 @@ def test_offload_mode_uses_out_of_tree_spec_and_auto_mlt(tmp_path):
     assert config["kv_connector"] == "OffloadingConnector"
     assert extra["spec_name"] == "SAVEROffloadingSpec"
     assert extra["mlt_mode"] == "auto"
+    assert extra["native_cpu_ops"] == "auto"
+    assert extra["mlt_staging_pool_bytes"] == 64 * 1024 * 1024
     assert extra["cpu_bytes_to_use"] == 256 * 1024 * 1024
     assert extra["ssd_bytes_to_use"] == 512 * 1024 * 1024
     assert extra["policy_mode"] == "saver"
