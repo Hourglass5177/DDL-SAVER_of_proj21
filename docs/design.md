@@ -65,9 +65,6 @@ miss重算。owner长期没有ready块进展时同样fail-open重算。两类fal
 请求时仍返回CPU ready块，但SSD miss按独立backpressure事件转为重算，避免在已有GPU
 队列积压时串行组装整段prefix。该限制是P0过载保护，不代表多请求恢复能力的最终上限；
 只有实现按prefix工作集预留CPU容量的多owner协议并通过并发矩阵后才能放宽。
-owner组装尚未ready时若出现首个同样需要SSD的竞争请求，当前owner也立即转为重算，
-已pin块成对释放并进入backoff；已经提交的异步读按vLLM任务生命周期安全收尾，但不再
-阻塞请求等待整段prefix。该抢占必须记录`promotion_owner_preempted`，不能算物理命中。
 
 namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑、vLLM/LMCache版本、prefix hash算法、Python hash seed身份和SSD持久化模式。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。显式`--saver-ssd-root`表示跨服务restart模式，runner在server进程启动前固定`PYTHONHASHSEED`；没有稳定seed的随机Python hash只能用于run-scoped目录，不能复用旧索引。
 

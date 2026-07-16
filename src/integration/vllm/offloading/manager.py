@@ -235,12 +235,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             )
         if (
             self._promotion_contender_count > 0
-            and reason
-            in {
-                "gpu_load_prepared",
-                "stall_fallback",
-                "concurrency_preempted",
-            }
+            and reason in {"gpu_load_prepared", "stall_fallback"}
         ):
             backoff_ns = min(
                 self._promotion_stall_timeout_ns,
@@ -327,18 +322,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         success=True,
                         reason="promotion_owner_active",
                     )
-                    owner = self._promotion_owner
-                    if owner is not None:
-                        self._promotion_bypass.add(owner)
-                        self._saver_metrics.record(
-                            "promotion_owner_preempted",
-                            success=True,
-                            reason="concurrent_ssd_miss",
-                        )
-                        self._release_promotion_owner(
-                            "concurrency_preempted",
-                            now_ns=now_ns,
-                        )
         else:
             result = super().lookup(key, req_context)
             if result is None:

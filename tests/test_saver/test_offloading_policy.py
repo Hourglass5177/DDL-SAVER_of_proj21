@@ -261,8 +261,6 @@ def test_tiering_serializes_promotions_and_fails_open_for_contenders(monkeypatch
     assert manager.lookup(_key(21), ReqContext("owner")) is None
     assert manager._promotion_owner == "owner"
     assert manager.lookup(_key(22), ReqContext("contender")) is False
-    assert manager._promotion_owner is None
-    assert "owner" in manager._promotion_bypass
     assert parent_calls == ["owner"]
     assert [event for event, _ in manager._saver_metrics.events].count(
         "promotion_contention_fallback"
@@ -297,42 +295,6 @@ def test_tiering_promotion_stall_falls_back_to_recomputation(monkeypatch):
         for event, _ in manager._saver_metrics.events
     )
     assert manager._promotion_owner is None
-
-
-def test_tiering_preemption_releases_completed_assembly_pins(monkeypatch):
-    parent_results = iter((None, True))
-    pinned = []
-    unpinned = []
-    primary = SimpleNamespace(
-        lookup=lambda *_args: False,
-        prepare_read=lambda keys, _context: pinned.extend(keys),
-        complete_read=lambda keys, _context: unpinned.extend(keys),
-    )
-    manager = _lookup_manager(primary)
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "lookup",
-        lambda *_args, **_kwargs: next(parent_results),
-    )
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "_maybe_process_finished_jobs",
-        lambda _self: None,
-    )
-
-    owner_key = _key(30)
-    assert manager.lookup(owner_key, ReqContext("owner")) is None
-    assert manager.lookup(owner_key, ReqContext("owner")) is True
-    assert pinned == [owner_key]
-
-    assert manager.lookup(_key(31), ReqContext("contender")) is False
-    assert manager._promotion_owner is None
-    assert "owner" in manager._promotion_bypass
-    assert unpinned == [owner_key]
-    assert any(
-        event == "promotion_owner_preempted"
-        for event, _ in manager._saver_metrics.events
-    )
 
 
 def test_tiering_backs_off_new_ssd_promotions_after_contention(monkeypatch):

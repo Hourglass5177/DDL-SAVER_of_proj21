@@ -238,8 +238,6 @@ promotion owner发生竞争后会按本次实际组装耗时和竞争数启动�
 当前单owner门禁在活跃请求数大于1时不会新启SSD promotion，但不屏蔽CPU ready命中。
 正式并发测点必须报告`promotion_backpressure_fallback`的reason分布和物理external-hit
 tokens；若只剩重算且物理恢复为0，该点只能说明fail-open基线，不能证明三级缓存收益。
-owner受到并发SSD miss抢占时还必须报告`promotion_owner_preempted`、pin/unpin是否成对
-以及剩余异步job是否正常完成；不得通过丢弃任务状态或直接清零ref count缩短尾延迟。
 
 ## Workload类型
 
