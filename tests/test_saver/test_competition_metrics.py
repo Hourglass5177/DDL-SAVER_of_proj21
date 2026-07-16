@@ -6,9 +6,11 @@ from pathlib import Path
 
 from experiments.run_competition_metrics import (
     _build_capacity_command,
+    _build_recompute_calibration_command,
     _build_vllm_bench_command,
     _capacity_reuse_source,
     _cleanup_point_ssd,
+    _derive_recompute_profile,
     _ensure_point_disk_budget,
     _read_capacity_recovery_coverage,
     _server_args,
@@ -225,6 +227,66 @@ def test_vllm_command_injects_measured_recompute_profile_only_for_saver(tmp_path
     body = json.loads(saver[saver.index("--extra-body") + 1])
     assert body["kv_transfer_params"]["saver_recompute_cost_us"] == 123_000.0
     assert "--extra-body" not in native
+
+
+def test_recompute_calibration_command_is_same_context_sequential_native(tmp_path):
+    args = Namespace(
+        served_model_name="model",
+        model_path="/model",
+        context_len=4096,
+        suffix_len=128,
+        output_len=32,
+        recompute_calibration_samples=5,
+        recompute_calibration_rps=0.5,
+        seed=42,
+        ttft_slo_ms=1000.0,
+        e2e_slo_ms=5000.0,
+    )
+
+    command = _build_recompute_calibration_command(
+        args, port=19000, run_dir=tmp_path, vllm_cli="vllm"
+    )
+
+    assert command[command.index("--prefix-repetition-prefix-len") + 1] == "3968"
+    assert command[command.index("--prefix-repetition-suffix-len") + 1] == "128"
+    assert command[command.index("--num-prompts") + 1] == "5"
+    assert command[command.index("--num-warmups") + 1] == "0"
+    assert command[command.index("--max-concurrency") + 1] == "1"
+    assert command[command.index("--request-rate") + 1] == "0.5"
+    assert command[command.index("--prefix-repetition-output-len") + 1] == "1"
+    assert "--extra-body" not in command
+
+
+def test_recompute_profile_uses_native_same_context_median():
+    profile, evidence = _derive_recompute_profile(
+        {
+            "completed": 5,
+            "failed": 0,
+            "input_lens": [4096, 4096, 4097, 4096, 4096],
+            "ttfts": [0.4, 0.5, 0.45, 0.55, 0.6],
+        },
+        target_tokens=3968,
+        expected_samples=5,
+    )
+
+    assert profile["saver_recompute_tokens"] == 4096
+    assert profile["saver_recompute_source"] == "native_no_apc_same_context_median"
+    assert profile["saver_recompute_cost_us"] == pytest.approx(500_000.0)
+    assert evidence["sample_count"] == 5
+
+
+def test_recompute_profile_rejects_short_gate_like_prompts():
+    with pytest.raises(RuntimeError, match="shorter than the reusable prefix"):
+        _derive_recompute_profile(
+            {
+                "completed": 3,
+                "failed": 0,
+                "input_lens": [139, 139, 139],
+                "ttfts": [0.1, 0.1, 0.1],
+            },
+            target_tokens=3968,
+            expected_samples=3,
+        )
 
 
 def test_point_ssd_cleanup_preserves_marker_and_structured_results(tmp_path):

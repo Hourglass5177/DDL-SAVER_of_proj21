@@ -235,10 +235,17 @@ pinned和reserve limit block数。若SSD promotion显著多于CPU→GPU blocks�
 仍应按组装抖动/纯重算测点判为无效，不能把runner完成冒充三级收益。
 
 `saver_bench.py`会从首阶段`cached_tokens=0`的真实cold请求计算TTFT/token中位数，并通过
-`kv_transfer_params`把`cost_us + token_count + source`传给后续请求。正式goodput只复用同
-commit、同model、同context资格门禁写出的该画像；诊断可显式传既有实测值。scheduler按
-实际候选prefix tokens缩放recompute成本，SSD load成本只采成功job并归一为每物理block
-EWMA，再在请求级聚合比较。缺画像或首次成功load前保持`None`并按正确性优先，不得填0。
+`kv_transfer_params`把`cost_us + token_count + source`传给同一功能workload的后续请求；
+该画像只服务本次门禁，不能因为命令行`context_len`相同就外推。`tier_stress`的target可能
+远短于压力filler，例如4096配置实际只有139-token target，绝不能把它当成4096重算成本。
+
+正式goodput由`run_competition_metrics.py`先启动隔离的`native`服务，显式关闭APC，使用与
+正式trace相同的prefix/suffix长度，以单并发、低到达率顺序执行默认5个cold prefill；只有
+全部完成、实际input tokens覆盖待复用prefix且commit/dirty满足正式门禁时，才取TTFT/token
+中位数并生成`native_no_apc_same_context_median`画像。最少样本数为3；诊断可显式传既有
+实测值，但正式运行拒绝手填成本。scheduler按实际候选prefix tokens缩放recompute成本，
+SSD load成本只采成功job并归一为每物理block EWMA，再在请求级聚合比较。缺画像或首次
+成功load前保持`None`并按正确性优先，不得填0。
 
 ## Workload类型
 

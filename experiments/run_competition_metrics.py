@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import math
 import os
 import shutil
 import statistics
@@ -346,6 +347,172 @@ def _build_vllm_bench_command(
             ]
         )
     return command
+
+
+def _derive_recompute_profile(
+    raw: dict[str, Any],
+    *,
+    target_tokens: int,
+    expected_samples: int,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Derive a scoped cold-prefill profile from sequential native requests."""
+    completed = int(raw.get("completed", 0) or 0)
+    failed = int(raw.get("failed", expected_samples - completed) or 0)
+    input_lens = [int(value) for value in raw.get("input_lens", [])]
+    ttfts = [float(value) for value in raw.get("ttfts", [])]
+    if completed != expected_samples or failed != 0:
+        raise RuntimeError(
+            "recompute calibration did not complete cleanly: "
+            f"completed={completed}, failed={failed}, expected={expected_samples}"
+        )
+    if len(input_lens) != expected_samples or len(ttfts) != expected_samples:
+        raise RuntimeError(
+            "recompute calibration lacks per-request input length or TTFT samples"
+        )
+    if any(tokens < target_tokens for tokens in input_lens):
+        raise RuntimeError(
+            "recompute calibration prompt is shorter than the reusable prefix: "
+            f"minimum={min(input_lens)}, target={target_tokens}"
+        )
+    if any(not math.isfinite(ttft) or ttft <= 0.0 for ttft in ttfts):
+        raise RuntimeError("recompute calibration contains invalid TTFT samples")
+
+    per_token_us = [
+        ttft_s * 1_000_000.0 / tokens
+        for tokens, ttft_s in zip(input_lens, ttfts, strict=True)
+    ]
+    profile_tokens = int(statistics.median(input_lens))
+    profile_cost_us = statistics.median(per_token_us) * profile_tokens
+    profile = {
+        "saver_recompute_cost_us": profile_cost_us,
+        "saver_recompute_tokens": profile_tokens,
+        "saver_recompute_source": "native_no_apc_same_context_median",
+    }
+    evidence = {
+        "target_reusable_prefix_tokens": target_tokens,
+        "sample_count": expected_samples,
+        "input_tokens": input_lens,
+        "ttft_us": [ttft * 1_000_000.0 for ttft in ttfts],
+        "per_token_us": per_token_us,
+        "median_input_tokens": profile_tokens,
+        "median_ttft_us": statistics.median(ttfts) * 1_000_000.0,
+    }
+    return profile, evidence
+
+
+def _build_recompute_calibration_command(
+    args: argparse.Namespace,
+    *,
+    port: int,
+    run_dir: Path,
+    vllm_cli: str,
+) -> list[str]:
+    """Build a low-load native/no-APC trace matching the formal context."""
+    calibration_args = SimpleNamespace(**vars(args))
+    calibration_args.num_prefixes = args.recompute_calibration_samples
+    calibration_args.num_prompts = args.recompute_calibration_samples
+    calibration_args.num_warmups = 0
+    calibration_args.max_concurrency = 1
+    calibration_args.output_len = 1
+    calibration_args._saver_recompute_profile = None
+    return _build_vllm_bench_command(
+        calibration_args,
+        mode="native",
+        offered_rps=args.recompute_calibration_rps,
+        attempt=0,
+        port=port,
+        run_dir=run_dir,
+        vllm_cli=vllm_cli,
+    )
+
+
+def _run_recompute_calibration(
+    args: argparse.Namespace,
+    root: Path,
+    *,
+    expected_commit: str | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Measure cold-prefill cost once on an isolated native/no-APC server."""
+    run_dir = root / "recompute-calibration"
+    run_dir.mkdir(parents=True, exist_ok=False)
+    port = args.port_base
+    server_args = _server_args(args, "native", run_dir, port)
+    server = None
+    command: list[str] = []
+    started = time.monotonic()
+    try:
+        server = _start_server(server_args)
+        if expected_commit is not None and (
+            server_args._git_commit != expected_commit
+            or server_args._git_dirty is not False
+        ):
+            raise RuntimeError(
+                "formal recompute calibration must use the qualified clean commit: "
+                f"expected={expected_commit}, actual={server_args._git_commit}, "
+                f"dirty={server_args._git_dirty}"
+            )
+        vllm_cli = shutil.which("vllm")
+        if not vllm_cli:
+            raise RuntimeError("vllm CLI not found in the active environment")
+        command = _build_recompute_calibration_command(
+            args,
+            port=port,
+            run_dir=run_dir,
+            vllm_cli=vllm_cli,
+        )
+        _atomic_json(run_dir / "command.json", {"argv": command})
+        process = subprocess.run(
+            command,
+            cwd=REPO,
+            text=True,
+            capture_output=True,
+            timeout=args.point_timeout_s,
+        )
+        (run_dir / "stdout.log").write_text(process.stdout, encoding="utf-8")
+        (run_dir / "stderr.log").write_text(process.stderr, encoding="utf-8")
+        if process.returncode != 0:
+            raise RuntimeError(
+                f"native recompute calibration exited {process.returncode}"
+            )
+        raw = json.loads(_find_saved_result(run_dir).read_text(encoding="utf-8"))
+        target_tokens = args.context_len - args.suffix_len
+        profile, samples = _derive_recompute_profile(
+            raw,
+            target_tokens=target_tokens,
+            expected_samples=args.recompute_calibration_samples,
+        )
+        evidence = {
+            "schema_version": "saver.recompute-calibration.v1",
+            "status": "passed",
+            "method": "sequential native requests with prefix caching disabled",
+            "connector_mode": "native",
+            "prefix_caching": False,
+            "context_len": args.context_len,
+            "suffix_len": args.suffix_len,
+            "output_len": 1,
+            "request_rate": args.recompute_calibration_rps,
+            "max_concurrency": 1,
+            "git_commit": server_args._git_commit,
+            "git_dirty": server_args._git_dirty,
+            "profile": profile,
+            "samples": samples,
+            "elapsed_s": time.monotonic() - started,
+        }
+        _atomic_json(run_dir / "recompute_calibration.json", evidence)
+        return profile, evidence
+    except Exception as exc:
+        evidence = {
+            "schema_version": "saver.recompute-calibration.v1",
+            "status": "failed",
+            "reason": f"{type(exc).__name__}: {exc}",
+            "command": command,
+            "elapsed_s": time.monotonic() - started,
+        }
+        _atomic_json(run_dir / "recompute_calibration.json", evidence)
+        raise
+    finally:
+        if server is not None:
+            _terminate_owned_server(server)
 
 
 def _point_ssd_roots(run_dir: Path) -> list[Path]:
@@ -990,6 +1157,8 @@ def _parse_args() -> argparse.Namespace:
         help="Measured cold TTFT for --recompute-cost-tokens (diagnostic only)",
     )
     parser.add_argument("--recompute-cost-tokens", type=int, default=None)
+    parser.add_argument("--recompute-calibration-samples", type=int, default=5)
+    parser.add_argument("--recompute-calibration-rps", type=float, default=0.5)
     parser.add_argument("--kv-cache-dtype", default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--wsl", action="store_true")
@@ -1038,9 +1207,13 @@ def main() -> None:
         )
     if args.recompute_cost_us is not None and not args.diagnostic:
         raise SystemExit(
-            "formal runs derive recompute cost from the qualified gate; "
-            "explicit calibration is diagnostic-only"
+            "formal runs calibrate recompute cost automatically on a native "
+            "same-context trace; explicit calibration is diagnostic-only"
         )
+    if args.recompute_calibration_samples < 3:
+        raise SystemExit("--recompute-calibration-samples must be at least 3")
+    if args.recompute_calibration_rps <= 0:
+        raise SystemExit("--recompute-calibration-rps must be positive")
     modes = _parse_modes(args.modes)
     if args.phase in {"throughput", "all"} and args.throughput_baseline not in modes:
         raise SystemExit("throughput baseline must be included in --modes")
@@ -1076,19 +1249,18 @@ def main() -> None:
             "saver_recompute_tokens": int(args.recompute_cost_tokens),
             "saver_recompute_source": "explicit_measured_cold_ttft",
         }
-    elif "saver-offload" in gates:
-        saver_gate = gates["saver-offload"]
-        qualified_context = saver_gate["qualification_config"].get("context_len")
-        candidate = saver_gate.get("recompute_profile")
-        if qualified_context == args.context_len and candidate:
-            cost = candidate.get("saver_recompute_cost_us")
-            tokens = candidate.get("saver_recompute_tokens")
-            if cost and tokens:
-                recompute_profile = {
-                    "saver_recompute_cost_us": float(cost),
-                    "saver_recompute_tokens": int(tokens),
-                    "saver_recompute_source": "qualified_gate_cold_ttft",
-                }
+    recompute_calibration = None
+    if (
+        args.phase in {"throughput", "all"}
+        and "saver-offload" in modes
+        and recompute_profile is None
+    ):
+        expected_commit = next(iter({gate["commit"] for gate in gates.values()}), None)
+        recompute_profile, recompute_calibration = _run_recompute_calibration(
+            args,
+            root,
+            expected_commit=expected_commit,
+        )
     args._saver_recompute_profile = recompute_profile
 
     report: dict[str, Any] = {
@@ -1102,6 +1274,7 @@ def main() -> None:
         },
         "gates": gates,
         "recompute_profile": recompute_profile,
+        "recompute_calibration": recompute_calibration,
         "config": vars(args),
     }
     if args.phase in {"throughput", "all"}:

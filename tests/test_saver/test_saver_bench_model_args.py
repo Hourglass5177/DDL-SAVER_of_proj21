@@ -659,6 +659,25 @@ def test_failed_run_artifact_includes_raw_metrics_and_portable_manifest(tmp_path
     assert "raw_metrics/run.scheduler.p1.jsonl" in entries
 
 
+def test_finalize_moves_large_metrics_within_same_filesystem(tmp_path):
+    runtime = tmp_path / "runtime-move"
+    metrics = runtime / "metrics"
+    metrics.mkdir(parents=True)
+    (metrics / "events.jsonl").write_text("event\n", encoding="utf-8")
+    args = SimpleNamespace(
+        output_dir=str(tmp_path / "artifacts-move"),
+        model="Qwen/Qwen3-1.7B",
+        context_len=1024,
+        gpu_memory_utilization=0.65,
+        _runtime_root=str(runtime),
+    )
+
+    manifest = _finalize_run_artifacts(args, status="passed")
+
+    assert not metrics.exists()
+    assert (manifest.parent / "raw_metrics" / "events.jsonl").is_file()
+
+
 def test_single_result_default_path_is_model_and_config_specific():
     args = SimpleNamespace(
         output_dir="",

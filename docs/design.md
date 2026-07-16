@@ -64,6 +64,12 @@ fail-open重算，暂时无owner/CPU/I/O额度时等待，超过`promotion_stall
 `deferred`换取虚假命中率。默认owner上限为2、CPU预留比例为1.0；它们是能力上限而非
 固定并发承诺，实际能否并行仍由本次prefix几何和SSD队列决定。
 
+load准入比较的是请求级完整prefix成本。客户端通过`kv_transfer_params`提供经测量的
+`cost_us + token_count + source`，scheduler只按本次可物理恢复tokens缩放；SSD侧仅用成功
+load job更新每block EWMA，再按本次缺失物理block数聚合。正式吞吐的重算画像来自独立
+native/no-APC、同model/context、单并发低负载cold prefill中位数，不能复用压力门禁中可能
+远短于`context_len`的target。成本未知时保留`None`并fail-open正确性路径，不伪造0。
+
 namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑、vLLM/LMCache版本、prefix hash算法、Python hash seed身份和SSD持久化模式。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。显式`--saver-ssd-root`表示跨服务restart模式，runner在server进程启动前固定`PYTHONHASHSEED`；没有稳定seed的随机Python hash只能用于run-scoped目录，不能复用旧索引。
 
 读任务、写任务和待写字节分别设置上限。写侧超过上限时，不阻塞vLLM CPU父任务，而是将尚未存在的SSD backing记为`resource_skipped`并允许后续重算；已存在的重复key保持resident。该路径不是I/O失败，也不产生physical store或external hit。读取队列饱和则返回失败，由tiering生命周期fail-open重算。

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import hashlib
 import json
 import os
@@ -2356,7 +2357,25 @@ def _finalize_run_artifacts(
         if metrics_source.is_dir():
             if metrics_target.exists():
                 shutil.rmtree(metrics_target)
-            shutil.copytree(metrics_source, metrics_target)
+            if metrics_source.stat().st_dev == output_dir.stat().st_dev:
+                # Runtime metrics may be multi-GiB when tier pressure is high.
+                # Moving within one filesystem avoids doubling disk use during
+                # finalization while preserving the portable artifact layout.
+                os.replace(metrics_source, metrics_target)
+            else:
+                metrics_bytes = sum(
+                    path.stat().st_size
+                    for path in metrics_source.rglob("*")
+                    if path.is_file()
+                )
+                available = shutil.disk_usage(output_dir).free
+                if available < metrics_bytes:
+                    raise OSError(
+                        errno.ENOSPC,
+                        "insufficient space to publish raw metrics across "
+                        f"filesystems: required={metrics_bytes}, available={available}",
+                    )
+                shutil.copytree(metrics_source, metrics_target)
     run_status = {
         "schema_version": 1,
         "status": status,
