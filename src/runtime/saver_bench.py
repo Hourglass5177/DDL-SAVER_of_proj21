@@ -538,6 +538,8 @@ def _build_server_cmd(
     saver_ssd_root: str | None = None,
     saver_model_fingerprint: str | None = None,
     saver_ssd_fault_mode: str = "none",
+    saver_backing_mode: str | None = None,
+    metrics_mode: str | None = None,
     kv_cache_dtype: str | None = None,
 ) -> list[str]:
     """Build vLLM server command with SAVER or baseline connector.
@@ -598,6 +600,9 @@ def _build_server_cmd(
             effective_mlt_mode = "on" if enable_mlt else mlt_mode
             if ablation == "no_mlt":
                 effective_mlt_mode = "off"
+            effective_backing_mode = saver_backing_mode or (
+                "eager" if saver_ssd_root or ablation == "no_ghost_ftrl" else "deferred"
+            )
             extra_cfg = {
                 "spec_name": "SAVEROffloadingSpec",
                 "spec_module_path": "src.integration.vllm.offloading.spec",
@@ -609,12 +614,16 @@ def _build_server_cmd(
                 ),
                 "ssd_root": str(Path(saver_ssd_root) if saver_ssd_root else root / "ssd"),
                 "ssd_persistence_mode": "restart" if saver_ssd_root else "run",
+                "ssd_backing_mode": effective_backing_mode,
                 "mlt_mode": effective_mlt_mode,
                 "eviction_policy": "lru",
                 "policy_mode": "lru" if ablation == "no_ghost_ftrl" else "saver",
                 "admission_enabled": ablation != "no_admission",
                 "metrics_dir": str(root / "metrics"),
                 "metrics_run_id": root.name,
+                "metrics_mode": metrics_mode or (
+                    "diagnostic" if saver_ssd_root else "summary"
+                ),
                 "ssd_fault_mode": saver_ssd_fault_mode,
             }
             if saver_model_fingerprint:
@@ -767,6 +776,8 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         saver_ssd_root=getattr(args, "saver_ssd_root", None),
         saver_model_fingerprint=getattr(args, "saver_model_fingerprint", None),
         saver_ssd_fault_mode=getattr(args, "saver_ssd_fault_mode", "none"),
+        saver_backing_mode=getattr(args, "saver_backing_mode", None),
+        metrics_mode=getattr(args, "metrics_mode", None),
         kv_cache_dtype=getattr(args, "kv_cache_dtype", None),
     )
     print(f"[bench] Model: id={args.model} load={model_path} served={served_model_name}", flush=True)
@@ -2794,6 +2805,12 @@ def _parse_args():
         default="none",
         help="One-shot saver-offload SSD fault for correctness gates only",
     )
+    p.add_argument(
+        "--saver-backing-mode",
+        choices=["eager", "deferred"],
+        default=None,
+        help="SSD backing lifecycle; run defaults to deferred, restart to eager",
+    )
     p.add_argument("--port", type=int, default=18910)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--enable-prefix-caching", action="store_true")
@@ -2803,6 +2820,12 @@ def _parse_args():
                    help="MLT transfer policy for saver-offload (default: auto)")
     p.add_argument("--kv-cache-dtype", default=None,
                    help="vLLM KV cache dtype (auto/bfloat16/float16/fp8); default follows vLLM auto")
+    p.add_argument(
+        "--metrics-mode",
+        choices=["off", "summary", "diagnostic"],
+        default=None,
+        help="SAVER telemetry detail; run defaults to summary, restart to diagnostic",
+    )
     p.add_argument("--require-offload-roundtrip", action="store_true",
                    help="Fail unless GPU->CPU->SSD->CPU->GPU recovery is physically observed")
     p.add_argument("--require-mlt-roundtrip", action="store_true",

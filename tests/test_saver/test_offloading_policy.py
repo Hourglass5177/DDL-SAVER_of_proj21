@@ -202,6 +202,9 @@ class _LookupCoordinator:
     def observe_lookup(self, *_args):
         pass
 
+    def advance_step(self):
+        pass
+
 
 def _lookup_manager(primary, *, timeout_ns=30_000_000_000):
     manager = object.__new__(SAVERTieringOffloadingManager)
@@ -215,8 +218,13 @@ def _lookup_manager(primary, *, timeout_ns=30_000_000_000):
     manager._promotion_last_progress_ns = 0
     manager._promotion_max_ready = 0
     manager._promotion_ready_this_step = 0
+    manager._promotion_pending_this_step = False
+    manager._promotion_had_pending = False
     manager._promotion_bypass = set()
     manager._contention_reported = set()
+    manager._transfer_jobs = {}
+    manager.secondary_tiers = []
+    manager._backing_mode = "eager"
     return manager
 
 
@@ -276,6 +284,116 @@ def test_tiering_promotion_stall_falls_back_to_recomputation(monkeypatch):
         event == "promotion_stall_fallback"
         for event, _ in manager._saver_metrics.events
     )
+    assert manager._promotion_owner is None
+
+
+def test_tiering_releases_owner_when_promoted_prefix_is_ready(monkeypatch):
+    results = iter((None, True))
+    monkeypatch.setattr(
+        TieringOffloadingManager,
+        "lookup",
+        lambda *_args, **_kwargs: next(results),
+    )
+    monkeypatch.setattr(
+        TieringOffloadingManager,
+        "on_schedule_end",
+        lambda *_args, **_kwargs: None,
+    )
+    manager = _lookup_manager(SimpleNamespace())
+
+    assert manager.lookup(_key(24), ReqContext("owner")) is None
+    manager.on_schedule_end()
+    assert manager._promotion_owner == "owner"
+
+    assert manager.lookup(_key(24), ReqContext("owner")) is True
+    manager.on_schedule_end()
+
+    assert manager._promotion_owner is None
+    release = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_owner_released"
+    ]
+    assert release[-1]["reason"] == "prefix_ready"
+
+
+def test_deferred_backing_blocks_eviction_until_ssd_is_resident():
+    metrics = _LookupMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        backing_mode="deferred",
+        metrics=metrics,
+    )
+    policy = SAVERAdvisoryCachePolicy(cache_capacity=1, coordinator=coordinator)
+    key = _key(25)
+    block = BlockStatus(0)
+    block.ref_cnt = 0
+    coordinator.observe_request([key], "r1")
+    assert coordinator.decide_store(key).backing_tier == Tier.SSD
+    policy.insert(key, block)
+
+    assert policy.evict(1, protected=set()) is None
+    assert coordinator.urgent_backing_keys() == (key,)
+    assert policy.get(key) is block
+
+    coordinator.mark_ssd_pending(key)
+    coordinator.mark_ssd_result(key, success=True)
+    victims = policy.evict(1, protected=set())
+    assert victims == [(key, block)]
+
+
+def test_deferred_backing_failure_limit_fails_open_to_recomputation():
+    metrics = _LookupMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        backing_mode="deferred",
+        backing_retry_limit=2,
+        metrics=metrics,
+    )
+    policy = SAVERAdvisoryCachePolicy(cache_capacity=1, coordinator=coordinator)
+    key = _key(26)
+    block = BlockStatus(0)
+    block.ref_cnt = 0
+    coordinator.observe_request([key], "r1")
+    coordinator.decide_store(key)
+    policy.insert(key, block)
+
+    coordinator.mark_ssd_skipped(key, reason="queue_full")
+    coordinator.mark_ssd_skipped(key, reason="queue_full")
+
+    assert policy.evict(1, protected=set()) == [(key, block)]
+    assert any(event == "backing_failopen_drop" for event, _ in metrics.events)
+
+
+def test_deferred_backing_reserve_counts_only_cpu_resident_blocks():
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    resident = _key(27)
+    inflight = _key(28)
+    evicted = _key(29)
+    for key in (resident, inflight, evicted):
+        coordinator.mark_cpu_resident(key, True)
+    coordinator.mark_ssd_result(resident, success=True)
+    coordinator.mark_ssd_pending(inflight)
+    coordinator.mark_ssd_result(evicted, success=True)
+    coordinator.mark_cpu_resident(evicted, False)
+
+    assert coordinator.backing_reserve_counts() == (1, 1)
+
+
+def test_primary_backing_reserve_covers_latest_store_batch():
+    manager = object.__new__(SAVERPrimaryTierOffloadingManager)
+    manager._num_blocks = 100
+    manager._recent_store_blocks = 3
+    assert manager.backing_reserve_target(0.05) == 5
+
+    manager._recent_store_blocks = 12
+    assert manager.backing_reserve_target(0.05) == 12
 
 
 def test_eviction_ghost_hit_updates_the_scoring_weights():

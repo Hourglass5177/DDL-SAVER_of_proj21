@@ -563,6 +563,7 @@ def wrap_native_with_metrics(
         str(spec.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")),
         str(spec.extra_config.get("metrics_run_id", "unscoped")),
         f"worker-r{torch.accelerator.current_device_index()}",
+        mode=str(spec.extra_config.get("metrics_mode", "diagnostic")),
     )
     metrics.record(
         "mlt_qualification",
@@ -602,6 +603,7 @@ def maybe_wrap_with_mlt(
             str(spec.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")),
             str(spec.extra_config.get("metrics_run_id", "unscoped")),
             f"worker-r{torch.accelerator.current_device_index()}",
+            mode=str(spec.extra_config.get("metrics_mode", "diagnostic")),
         )
         if is_wsl:
             raise ValueError("MLT auto mode is disabled on WSL")

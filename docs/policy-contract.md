@@ -77,12 +77,13 @@ primary admission    CPU replacement     SSD backing/load gate
 行为规则：
 
 1. store decision 对同一 `OffloadKey` 有界 sticky，避免同一完整块在多次回调中改变 backing 承诺。
-2. 内置策略对已接纳块显式设置 `backing_tier=SSD`，保留 demote-before-drop 所需的预先持久副本。
+2. 内置策略对已接纳块显式设置 `backing_tier=SSD`。数据层可按配置eager发布，也可在CPU水位、滚动储备或真实逐出压力出现时deferred发布；未完成backing的块不得被当成SSD resident或先逐出后补写。
 3. 策略明确返回 `backing_tier=None` 时，SSD tier 不写文件，但仍以成功的父任务结束，确保 vLLM 正确释放 CPU ref count。
 4. load rejection 只把该 SSD payload 当作本次 miss，不删除仍有效的文件；checksum/geometry/namespace 失败才隔离或删除。
 5. 策略抛异常、返回错误 action 或非法驱逐集合时，store/load 安全接纳，CPU 驱逐确定性回退 LRU。fallback 必须记录原因。
 6. 数据层对策略只有“请求动作”的承诺，不保证请求一定成功。capacity、queue、I/O、checksum 和 copy 失败均以完成反馈和遥测返回。
 7. 写队列或待写字节达到资源上限时，数据层可把尚不存在的backing标为`ssd_store_skipped`并让CPU父任务成功；这表示本次没有请求SSD持久化，不是resident、失败store或命中。策略可用分离的read/write queue和store/load成本信号调整后续动作。
+8. deferred模式中，replacement发现安全候选不足时必须原子返回`None`并登记urgent backing，不得部分逐出。达到有界重试上限后可以丢弃未备份块并转为重算，但必须记录`backing_failopen_drop`。
 
 ## 4. 在线反馈闭环
 

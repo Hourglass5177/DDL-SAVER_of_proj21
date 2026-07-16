@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import threading
@@ -37,15 +38,30 @@ _SSD_PHASE_FIELDS = {
 class OffloadMetrics:
     _locks_guard = threading.Lock()
     _path_locks: dict[Path, threading.Lock] = {}
+    _sinks: dict[Path, "_MetricsSink"] = {}
 
-    def __init__(self, root: str, run_id: str, role: str) -> None:
+    def __init__(
+        self,
+        root: str,
+        run_id: str,
+        role: str,
+        *,
+        mode: str = "diagnostic",
+    ) -> None:
         self.run_id = run_id or "unscoped"
         self.role = role
+        self.mode = str(mode).lower()
+        if self.mode not in {"off", "summary", "diagnostic"}:
+            raise ValueError("metrics mode must be off, summary, or diagnostic")
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / f"{self.run_id}.{role}.p{os.getpid()}.jsonl"
         with self._locks_guard:
             self._lock = self._path_locks.setdefault(self.path, threading.Lock())
+            self._sink = self._sinks.get(self.path)
+            if self._sink is None:
+                self._sink = _MetricsSink(self.path, self._lock)
+                self._sinks[self.path] = self._sink
         self.record(
             "process_start",
             git_commit=os.environ.get("SAVER_GIT_COMMIT", ""),
@@ -55,6 +71,12 @@ class OffloadMetrics:
         )
 
     def record(self, event: str, **fields: Any) -> None:
+        if self.mode == "off":
+            return
+        if self.mode == "summary" and event == "ssd_store_published":
+            # ssd_store_complete carries the same exact completed key set and
+            # physical bytes without one synchronous event per block.
+            return
         payload = {
             "schema_version": 3,
             "run_id": self.run_id,
@@ -65,21 +87,71 @@ class OffloadMetrics:
             **fields,
         }
         line = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
+        self._sink.append(line.encode("utf-8"))
+        if self.mode == "diagnostic":
+            self._sink.flush()
+
+    def flush(self) -> None:
+        self._sink.flush()
+
+
+class _MetricsSink:
+    """Process-local buffered append sink shared by metrics producers."""
+
+    _FLUSH_BYTES = 256 * 1024
+    _FLUSH_INTERVAL_NS = 100_000_000
+
+    def __init__(self, path: Path, lock: threading.Lock) -> None:
+        self.path = path
+        self._lock = lock
+        self._fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        self._buffer = bytearray()
+        self._last_flush_ns = 0
+
+    def append(self, payload: bytes) -> None:
         with self._lock:
-            fd = os.open(self.path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-            try:
-                payload = line.encode("utf-8")
-                offset = 0
-                while offset < len(payload):
-                    written = os.write(fd, payload[offset:])
-                    if written <= 0:
-                        raise OSError("short metrics write")
-                    offset += written
-            finally:
-                os.close(fd)
+            self._buffer.extend(payload)
+            now_ns = time.monotonic_ns()
+            if (
+                len(self._buffer) >= self._FLUSH_BYTES
+                or now_ns - self._last_flush_ns >= self._FLUSH_INTERVAL_NS
+            ):
+                self._flush_locked()
+
+    def flush(self) -> None:
+        with self._lock:
+            self._flush_locked()
+
+    def _flush_locked(self) -> None:
+        if not self._buffer:
+            return
+        view = memoryview(self._buffer)
+        offset = 0
+        while offset < len(view):
+            written = os.write(self._fd, view[offset:])
+            if written <= 0:
+                raise OSError("short metrics write")
+            offset += written
+        view.release()
+        self._buffer.clear()
+        self._last_flush_ns = time.monotonic_ns()
+
+
+def _flush_metric_sinks() -> None:
+    with OffloadMetrics._locks_guard:
+        sinks = tuple(OffloadMetrics._sinks.values())
+    for sink in sinks:
+        try:
+            sink.flush()
+        except OSError:
+            pass
+
+
+atexit.register(_flush_metric_sinks)
 
 
 def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
+    _flush_metric_sinks()
     counts: dict[str, int] = {}
     byte_counts: dict[str, int] = {}
     token_counts: dict[str, int] = {}

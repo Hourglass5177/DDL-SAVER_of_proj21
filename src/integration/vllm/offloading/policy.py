@@ -38,6 +38,7 @@ class _SignalState:
     cpu_resident: bool = False
     ssd_resident: bool = False
     ssd_backing_state: str = "unavailable"
+    ssd_backing_attempts: int = 0
     last_action: str = ""
     last_action_success: bool | None = None
 
@@ -51,12 +52,18 @@ class SAVERPolicyCoordinator:
         block_tokens: int,
         metrics: Any | None = None,
         ssd_enabled: bool = False,
+        backing_mode: str = "eager",
+        backing_retry_limit: int = 2,
         max_entries: int = 64_000,
         engine: SAVERPolicyEngine | None = None,
     ) -> None:
         self.block_tokens = max(1, int(block_tokens))
         self.metrics = metrics
         self.ssd_enabled = bool(ssd_enabled)
+        self.backing_mode = str(backing_mode).lower()
+        if self.backing_mode not in {"eager", "deferred"}:
+            raise ValueError("backing_mode must be eager or deferred")
+        self.backing_retry_limit = max(1, int(backing_retry_limit))
         self.max_entries = max(1, int(max_entries))
         admission = SAVERAdmissionPolicy(
             min_store_tokens=self.block_tokens,
@@ -75,6 +82,7 @@ class SAVERPolicyCoordinator:
         self._ready_accesses: dict[str, set[OffloadKey]] = {}
         self._store_decisions: OrderedDict[OffloadKey, SAVERDecision] = OrderedDict()
         self._eviction_meta: dict[OffloadKey, dict[str, Any]] = {}
+        self._urgent_backing: OrderedDict[OffloadKey, None] = OrderedDict()
         self._step = 0
         self._cpu_pressure: float | None = None
         self._ssd_pressure: float | None = None
@@ -395,8 +403,68 @@ class SAVERPolicyCoordinator:
         decision = self._store_decisions.get(key)
         return decision is None or decision.backing_tier == Tier.SSD
 
+    def should_schedule_backing(self, key: OffloadKey) -> bool:
+        state = self._states.get(key)
+        return bool(
+            self.should_persist(key)
+            and state is not None
+            and state.cpu_resident
+            and not state.ssd_resident
+            and state.ssd_backing_state not in {"inflight", "resident"}
+            and state.ssd_backing_attempts < self.backing_retry_limit
+        )
+
+    def can_evict_without_backing(self, key: OffloadKey) -> bool:
+        if self.backing_mode != "deferred" or not self.ssd_enabled:
+            return True
+        state = self._state(key)
+        if state.ssd_resident or not self.should_persist(key):
+            return True
+        return state.ssd_backing_attempts >= self.backing_retry_limit
+
+    def request_urgent_backing(self, keys: Iterable[OffloadKey]) -> None:
+        for key in keys:
+            if self.should_schedule_backing(key):
+                self._urgent_backing[key] = None
+                self._urgent_backing.move_to_end(key)
+                self._record(
+                    "ssd_backing_requested",
+                    key_id=self.key_text(key),
+                    reason="eviction_pressure",
+                )
+
+    def urgent_backing_keys(self) -> tuple[OffloadKey, ...]:
+        stale = [
+            key
+            for key in self._urgent_backing
+            if not self.should_schedule_backing(key)
+        ]
+        for key in stale:
+            self._urgent_backing.pop(key, None)
+        return tuple(self._urgent_backing)
+
+    def backing_reserve_counts(self) -> tuple[int, int]:
+        """Return CPU-resident backed and in-flight block counts."""
+        resident = 0
+        inflight = 0
+        for state in self._states.values():
+            if not state.cpu_resident:
+                continue
+            resident += int(state.ssd_resident)
+            inflight += int(
+                not state.ssd_resident
+                and state.ssd_backing_state == "inflight"
+            )
+        return resident, inflight
+
+    def consume_urgent_backing(self, keys: Iterable[OffloadKey]) -> None:
+        for key in keys:
+            self._urgent_backing.pop(key, None)
+
     def mark_cpu_resident(self, key: OffloadKey, resident: bool) -> None:
         self._state(key).cpu_resident = bool(resident)
+        if not resident:
+            self._urgent_backing.pop(key, None)
 
     def mark_ssd_pending(self, key: OffloadKey) -> None:
         self._state(key).ssd_backing_state = "inflight"
@@ -405,13 +473,18 @@ class SAVERPolicyCoordinator:
         state = self._state(key)
         state.ssd_resident = bool(success)
         state.ssd_backing_state = "resident" if success else "failed"
+        if success:
+            state.ssd_backing_attempts = 0
+        else:
+            state.ssd_backing_attempts += 1
         state.last_action = "ssd_store"
         state.last_action_success = bool(success)
 
     def mark_ssd_skipped(self, key: OffloadKey, *, reason: str) -> None:
         state = self._state(key)
         state.ssd_resident = False
-        state.ssd_backing_state = "not_requested"
+        state.ssd_backing_state = "failed"
+        state.ssd_backing_attempts += 1
         state.last_action = "ssd_store_skipped"
         state.last_action_success = True
         self._record(
@@ -444,6 +517,7 @@ class SAVERPolicyCoordinator:
         state.ssd_resident = False
         if state.ssd_backing_state == "resident":
             state.ssd_backing_state = "evicted"
+            state.ssd_backing_attempts = 0
 
     def mark_ssd_absent_by_id(self, key_id: str) -> None:
         key = self._keys_by_text.get(key_id)
@@ -490,6 +564,17 @@ class SAVERPolicyCoordinator:
         state.cpu_resident = False
         state.last_action = "evict"
         state.last_action_success = True
+        if (
+            self.backing_mode == "deferred"
+            and self.should_persist(key)
+            and not state.ssd_resident
+        ):
+            self._record(
+                "backing_failopen_drop",
+                key_id=self.key_text(key),
+                success=True,
+                attempts=state.ssd_backing_attempts,
+            )
         self._record(
             "policy_feedback",
             key_id=self.key_text(key),
@@ -508,6 +593,7 @@ class SAVERPolicyCoordinator:
         self._ready_accesses.clear()
         self._store_decisions.clear()
         self._eviction_meta.clear()
+        self._urgent_backing.clear()
         self._feature_stats.clear()
         self.eviction_engine.ghosts.clear()
 
@@ -688,6 +774,21 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         ]
         if len(candidates) < n:
             return None
+        if self.coordinator.backing_mode == "deferred":
+            safe = [
+                candidate
+                for candidate in candidates
+                if self.coordinator.can_evict_without_backing(candidate[0])
+            ]
+            if len(safe) < n:
+                safe_keys = {key for key, _block in safe}
+                needed = n - len(safe)
+                unbacked = [
+                    key for key, _block in candidates if key not in safe_keys
+                ][:needed]
+                self.coordinator.request_urgent_backing(unbacked)
+                return None
+            candidates = safe
         selected = self.coordinator.rank_eviction_candidates(candidates, n)
         if not selected:
             selected = [key for key, _ in candidates[:n]]

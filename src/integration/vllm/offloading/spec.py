@@ -47,9 +47,16 @@ _ALLOWED_EXTRA_CONFIG = {
     "ssd_max_pending_read_jobs",
     "ssd_max_pending_write_jobs",
     "ssd_max_pending_write_bytes",
+    "ssd_backing_mode",
+    "ssd_backing_high_watermark",
+    "ssd_backing_low_watermark",
+    "ssd_backing_reserve_ratio",
+    "ssd_backing_step_bytes",
+    "ssd_backing_retry_limit",
     "promotion_stall_timeout_s",
     "metrics_dir",
     "metrics_run_id",
+    "metrics_mode",
     "policy_mode",
     "admission_enabled",
     "model_fingerprint",
@@ -120,6 +127,41 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         )
         if self.promotion_stall_timeout_s <= 0:
             raise ValueError("promotion_stall_timeout_s must be positive")
+        self.ssd_backing_mode = str(
+            self.extra_config.get("ssd_backing_mode", "deferred")
+        ).lower()
+        if self.ssd_backing_mode not in {"eager", "deferred"}:
+            raise ValueError("ssd_backing_mode must be eager or deferred")
+        self.ssd_backing_high_watermark = float(
+            self.extra_config.get("ssd_backing_high_watermark", 0.80)
+        )
+        self.ssd_backing_low_watermark = float(
+            self.extra_config.get("ssd_backing_low_watermark", 0.70)
+        )
+        if not (
+            0.0
+            <= self.ssd_backing_low_watermark
+            < self.ssd_backing_high_watermark
+            <= 1.0
+        ):
+            raise ValueError("SSD backing watermarks must satisfy 0 <= low < high <= 1")
+        self.ssd_backing_reserve_ratio = float(
+            self.extra_config.get("ssd_backing_reserve_ratio", 0.05)
+        )
+        if not 0.0 < self.ssd_backing_reserve_ratio <= 1.0:
+            raise ValueError("ssd_backing_reserve_ratio must satisfy 0 < ratio <= 1")
+        cpu_capacity_bytes = self.num_blocks * self.kv_bytes_per_offloaded_block
+        default_step_bytes = min(64 * 1024**2, max(1, cpu_capacity_bytes // 10))
+        self.ssd_backing_step_bytes = int(
+            self.extra_config.get("ssd_backing_step_bytes", default_step_bytes)
+        )
+        self.ssd_backing_retry_limit = int(
+            self.extra_config.get("ssd_backing_retry_limit", 2)
+        )
+        if self.ssd_backing_step_bytes <= 0 or self.ssd_backing_retry_limit <= 0:
+            raise ValueError("SSD backing step bytes and retry limit must be positive")
+        if self.ssd_backing_mode == "deferred" and self.policy_mode != "saver":
+            raise ValueError("deferred SSD backing currently requires policy_mode=saver")
 
     def _namespace(self) -> dict[str, object]:
         model = self.vllm_config.model_config
@@ -193,11 +235,19 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             self.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")
         )
         metrics_run_id = str(self.extra_config.get("metrics_run_id", "unscoped"))
-        policy_metrics = OffloadMetrics(metrics_dir, metrics_run_id, "scheduler")
+        metrics_mode = str(self.extra_config.get("metrics_mode", "diagnostic"))
+        policy_metrics = OffloadMetrics(
+            metrics_dir,
+            metrics_run_id,
+            "scheduler",
+            mode=metrics_mode,
+        )
         coordinator = SAVERPolicyCoordinator(
             block_tokens=self.hash_block_size,
             metrics=policy_metrics,
             ssd_enabled=bool(self.ssd_bytes),
+            backing_mode=self.ssd_backing_mode,
+            backing_retry_limit=self.ssd_backing_retry_limit,
         )
         primary = SAVERPrimaryTierOffloadingManager(
             num_blocks=self.num_blocks,
@@ -208,6 +258,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             admission_enabled=bool(self.extra_config.get("admission_enabled", True)),
             metrics_dir=metrics_dir,
             metrics_run_id=metrics_run_id,
+            metrics_mode=metrics_mode,
             coordinator=coordinator,
         )
         secondary = []
@@ -219,8 +270,8 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                     root_dir=self.ssd_root,
                     capacity_bytes=self.ssd_bytes,
                     namespace=self._namespace(),
-                    n_read_threads=int(self.extra_config.get("ssd_read_threads", 2)),
-                    n_write_threads=int(self.extra_config.get("ssd_write_threads", 1)),
+                    n_read_threads=int(self.extra_config.get("ssd_read_threads", 0)),
+                    n_write_threads=int(self.extra_config.get("ssd_write_threads", 0)),
                     max_pending_jobs=(
                         int(self.extra_config["ssd_max_pending_jobs"])
                         if "ssd_max_pending_jobs" in self.extra_config
@@ -254,8 +305,15 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             enable_events=enable_events,
             metrics_dir=metrics_dir,
             metrics_run_id=metrics_run_id,
+            metrics_mode=metrics_mode,
             hash_block_size=self.hash_block_size,
             promotion_stall_timeout_s=self.promotion_stall_timeout_s,
+            backing_mode=self.ssd_backing_mode,
+            backing_high_watermark=self.ssd_backing_high_watermark,
+            backing_low_watermark=self.ssd_backing_low_watermark,
+            backing_reserve_ratio=self.ssd_backing_reserve_ratio,
+            backing_step_bytes=self.ssd_backing_step_bytes,
+            backing_block_bytes=self.kv_bytes_per_offloaded_block,
             coordinator=coordinator,
         )
         logger.info(

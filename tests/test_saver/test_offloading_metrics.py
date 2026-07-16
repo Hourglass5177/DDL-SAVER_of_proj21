@@ -180,3 +180,41 @@ def test_metrics_writer_retries_partial_writes(tmp_path, monkeypatch):
         "process_start",
         "policy_feedback",
     ]
+
+
+def test_summary_metrics_skip_redundant_per_block_publication(tmp_path):
+    metrics = OffloadMetrics(
+        str(tmp_path), "summary", "scheduler", mode="summary"
+    )
+    metrics.record(
+        "ssd_store_published",
+        success=True,
+        key_id="block-1",
+        blocks=1,
+        bytes=1024,
+    )
+    metrics.record(
+        "ssd_store_complete",
+        success=True,
+        completed_blocks=1,
+        completed_bytes=1024,
+        blocks=1,
+        bytes=1024,
+    )
+
+    result = aggregate_metrics(tmp_path, "summary")
+
+    assert result["demote_count"] == 1
+    events = [
+        json.loads(line)["event"]
+        for line in metrics.path.read_text(encoding="utf-8").splitlines()
+    ]
+    assert events == ["process_start", "ssd_store_complete"]
+
+
+def test_off_metrics_do_not_publish_evidence(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "disabled", "scheduler", mode="off")
+    metrics.record("cpu_to_gpu_complete", success=True, blocks=1, tokens=16)
+    metrics.flush()
+
+    assert metrics.path.read_bytes() == b""

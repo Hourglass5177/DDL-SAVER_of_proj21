@@ -403,6 +403,8 @@ def test_offload_mode_uses_out_of_tree_spec_and_auto_mlt(tmp_path):
     assert extra["policy_mode"] == "saver"
     assert extra["ssd_root"] == str(tmp_path / "persistent-ssd")
     assert extra["ssd_persistence_mode"] == "restart"
+    assert extra["ssd_backing_mode"] == "eager"
+    assert extra["metrics_mode"] == "diagnostic"
     assert extra["model_fingerprint"] == "weights-v1"
     assert extra["ssd_fault_mode"] == "error_after_publish"
 
@@ -424,7 +426,10 @@ def test_offload_run_scoped_ssd_and_kv_dtype_forwarding(tmp_path):
     )
 
     config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
-    assert config["kv_connector_extra_config"]["ssd_persistence_mode"] == "run"
+    extra = config["kv_connector_extra_config"]
+    assert extra["ssd_persistence_mode"] == "run"
+    assert extra["ssd_backing_mode"] == "deferred"
+    assert extra["metrics_mode"] == "summary"
     assert cmd[cmd.index("--kv-cache-dtype") + 1] == "bfloat16"
 
 

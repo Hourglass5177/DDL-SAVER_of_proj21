@@ -5,6 +5,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from src.integration.vllm.offloading.ssd_tier import (
     SAVERSSDSecondaryTier,
@@ -115,10 +116,13 @@ def test_ssd_namespace_mismatch_is_a_miss(tmp_path):
     second.shutdown()
 
 
-def test_ssd_corruption_fails_closed_without_modifying_destination(tmp_path):
+@pytest.mark.parametrize("persistence_mode", ["run", "restart"])
+def test_ssd_corruption_fails_closed_without_modifying_destination(
+    tmp_path, persistence_mode
+):
     rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
     key = _key(9)
-    tier = _tier(tmp_path, rows)
+    tier = _tier(tmp_path, rows, persistence_mode=persistence_mode)
     tier.submit_store(_job(1, key, 0, False))
     assert _wait(tier, 1).success
     block_file = next((tmp_path / tier.namespace_id / "blocks").rglob("*.saver"))
@@ -279,7 +283,7 @@ def test_enospc_store_does_not_publish_index_or_file(tmp_path, monkeypatch):
     def fail_write(*_args, **_kwargs):
         raise OSError(errno.ENOSPC, "no space left")
 
-    monkeypatch.setattr(tier, "_write_all", fail_write)
+    monkeypatch.setattr(tier, "_writev_all", fail_write)
     tier.submit_store(_job(1, key, 0, False))
     assert not _wait(tier, 1).success
     assert tier.lookup(key, ReqContext("missing")) is False
@@ -522,21 +526,21 @@ def test_write_backpressure_skips_backing_without_failing_parent(tmp_path, monke
     )
     started = threading.Event()
     release = threading.Event()
-    real_store_job = tier._store_job
+    real_store_block = tier._store_block
 
     def blocked_store(*args, **kwargs):
         started.set()
         assert release.wait(3.0)
-        return real_store_job(*args, **kwargs)
+        return real_store_block(*args, **kwargs)
 
-    monkeypatch.setattr(tier, "_store_job", blocked_store)
+    monkeypatch.setattr(tier, "_store_block", blocked_store)
     tier.submit_store(_job(45, keys[0], 0, False))
     assert started.wait(1.0)
     tier.submit_store(_job(46, keys[1], 1, False))
 
     assert _wait(tier, 46).success
     skipped = coordinator.snapshot(keys[1])
-    assert skipped.ssd_backing_state == "not_requested"
+    assert skipped.ssd_backing_state == "failed"
     assert skipped.last_action == "ssd_store_skipped"
     release.set()
     assert _wait(tier, 45).success
@@ -582,14 +586,14 @@ def test_write_backpressure_preserves_already_resident_duplicate(tmp_path, monke
 
     started = threading.Event()
     release = threading.Event()
-    real_store_job = tier._store_job
+    real_store_block = tier._store_block
 
     def blocked_store(*args, **kwargs):
         started.set()
         assert release.wait(3.0)
-        return real_store_job(*args, **kwargs)
+        return real_store_block(*args, **kwargs)
 
-    monkeypatch.setattr(tier, "_store_job", blocked_store)
+    monkeypatch.setattr(tier, "_store_block", blocked_store)
     tier.submit_store(_job(48, blocker_key, 1, False))
     assert started.wait(1.0)
     tier.submit_store(

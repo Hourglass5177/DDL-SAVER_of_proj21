@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import math
 import time
 from collections.abc import Collection
 
+import numpy as np
+
 from vllm.v1.kv_offload.base import OffloadKey, PrepareStoreOutput, ReqContext
+from vllm.v1.kv_offload.tiering.base import JobMetadata
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
@@ -26,6 +30,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         admission_enabled: bool,
         metrics_dir: str,
         metrics_run_id: str,
+        metrics_mode: str,
         coordinator: SAVERPolicyCoordinator,
         **kwargs,
     ) -> None:
@@ -34,7 +39,12 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._policy_mode = policy_mode
         self._admission_enabled = admission_enabled
         self._coordinator = coordinator
-        self._metrics = OffloadMetrics(metrics_dir, metrics_run_id, "scheduler")
+        self._metrics = OffloadMetrics(
+            metrics_dir,
+            metrics_run_id,
+            "scheduler",
+            mode=metrics_mode,
+        )
         if policy_mode == "saver":
             self._policy = SAVERAdvisoryCachePolicy(
                 cache_capacity=self._num_blocks,
@@ -46,6 +56,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 
             self._policy = ARCCachePolicy(cache_capacity=self._num_blocks)
+        self._recent_store_blocks = 0
 
     def prepare_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -79,6 +90,9 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 if decision.admit:
                     filtered.append(key)
             key_list = filtered
+        new_blocks = sum(self._policy.get(key) is None for key in key_list)
+        if new_blocks:
+            self._recent_store_blocks = new_blocks
         return super().prepare_store(key_list, req_context)
 
     def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
@@ -99,6 +113,41 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         if not isinstance(self._policy, SAVERAdvisoryCachePolicy):
             self._coordinator.reset()
 
+    def cpu_pressure(self) -> float:
+        return 1.0 - self._get_num_free_blocks() / max(1, self._num_blocks)
+
+    def backing_reserve_target(self, ratio: float) -> int:
+        proportional = max(1, math.ceil(self._num_blocks * ratio))
+        return max(proportional, self._recent_store_blocks)
+
+    def deferred_backing_candidates(
+        self,
+        *,
+        max_blocks: int,
+        urgent: Collection[OffloadKey],
+    ) -> list[OffloadKey]:
+        if not isinstance(self._policy, SAVERAdvisoryCachePolicy):
+            return []
+        ordered = [*urgent, *self._policy.blocks]
+        selected: list[OffloadKey] = []
+        seen: set[OffloadKey] = set()
+        for key in ordered:
+            if key in seen:
+                continue
+            seen.add(key)
+            block = self._policy.get(key)
+            if (
+                block is None
+                or not block.is_ready
+                or block.ref_cnt != 0
+                or not self._coordinator.should_schedule_backing(key)
+            ):
+                continue
+            selected.append(key)
+            if len(selected) >= max_blocks:
+                break
+        return selected
+
 
 class SAVERTieringOffloadingManager(TieringOffloadingManager):
     """Adds run-scoped lookup evidence without changing tiering semantics."""
@@ -108,13 +157,25 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         *args,
         metrics_dir: str,
         metrics_run_id: str,
+        metrics_mode: str,
         hash_block_size: int,
         promotion_stall_timeout_s: float,
+        backing_mode: str,
+        backing_high_watermark: float,
+        backing_low_watermark: float,
+        backing_reserve_ratio: float,
+        backing_step_bytes: int,
+        backing_block_bytes: int,
         coordinator: SAVERPolicyCoordinator,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
-        self._saver_metrics = OffloadMetrics(metrics_dir, metrics_run_id, "scheduler")
+        self._saver_metrics = OffloadMetrics(
+            metrics_dir,
+            metrics_run_id,
+            "scheduler",
+            mode=metrics_mode,
+        )
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
         self._promotion_stall_timeout_ns = max(
@@ -125,8 +186,46 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_last_progress_ns = 0
         self._promotion_max_ready = 0
         self._promotion_ready_this_step = 0
+        self._promotion_pending_this_step = False
+        self._promotion_had_pending = False
         self._promotion_bypass: set[str] = set()
         self._contention_reported: set[str] = set()
+        self._backing_mode = str(backing_mode).lower()
+        self._backing_high_watermark = float(backing_high_watermark)
+        self._backing_low_watermark = float(backing_low_watermark)
+        self._backing_reserve_ratio = float(backing_reserve_ratio)
+        self._backing_step_bytes = max(1, int(backing_step_bytes))
+        self._backing_block_bytes = max(1, int(backing_block_bytes))
+        self._backing_pressure_active = False
+        self._backing_context = ReqContext("__saver_deferred_backing__")
+
+    def _release_promotion_owner(self, reason: str, *, now_ns: int | None = None) -> None:
+        if self._promotion_owner is None:
+            return
+        elapsed_s = (
+            max(
+                0,
+                (time.monotonic_ns() if now_ns is None else now_ns)
+                - self._promotion_started_ns,
+            )
+            / 1e9
+            if self._promotion_started_ns
+            else 0.0
+        )
+        self._saver_metrics.record(
+            "promotion_owner_released",
+            success=True,
+            reason=reason,
+            elapsed_s=elapsed_s,
+            max_ready_blocks=self._promotion_max_ready,
+        )
+        self._promotion_owner = None
+        self._promotion_started_ns = 0
+        self._promotion_last_progress_ns = 0
+        self._promotion_max_ready = 0
+        self._promotion_ready_this_step = 0
+        self._promotion_pending_this_step = False
+        self._promotion_had_pending = False
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
         self._coordinator.observe_lookup(key, req_context.req_id)
@@ -160,12 +259,18 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     self._promotion_last_progress_ns = now_ns
                     self._promotion_max_ready = 0
                     self._promotion_ready_this_step = 0
+                    self._promotion_pending_this_step = True
+                    self._promotion_had_pending = True
                     self._saver_metrics.record(
                         "promotion_owner_acquired",
                         success=True,
                     )
-                elif (
-                    now_ns - self._promotion_last_progress_ns
+                else:
+                    self._promotion_pending_this_step = True
+                    self._promotion_had_pending = True
+                if (
+                    self._promotion_owner == req_id
+                    and now_ns - self._promotion_last_progress_ns
                     >= self._promotion_stall_timeout_ns
                 ):
                     self._promotion_bypass.add(req_id)
@@ -176,6 +281,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         elapsed_s=(now_ns - self._promotion_started_ns) / 1e9,
                         max_ready_blocks=self._promotion_max_ready,
                     )
+                    self._release_promotion_owner("stall_fallback", now_ns=now_ns)
             elif result is True and self._promotion_owner == req_id:
                 self._promotion_ready_this_step += 1
         self._saver_metrics.record(
@@ -193,8 +299,92 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             if self._promotion_ready_this_step > self._promotion_max_ready:
                 self._promotion_max_ready = self._promotion_ready_this_step
                 self._promotion_last_progress_ns = time.monotonic_ns()
-            self._promotion_ready_this_step = 0
+            owner = self._promotion_owner
+            inflight = any(
+                job.is_promotion and job.req_context.req_id == owner
+                for job in self._transfer_jobs.values()
+            )
+            if (
+                self._promotion_had_pending
+                and self._promotion_ready_this_step > 0
+                and not self._promotion_pending_this_step
+                and not inflight
+            ):
+                self._release_promotion_owner("prefix_ready")
+            else:
+                self._promotion_ready_this_step = 0
+                self._promotion_pending_this_step = False
+        self._submit_deferred_backing()
         self._coordinator.advance_step()
+
+    def complete_store(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        success: bool = True,
+    ) -> None:
+        if self._backing_mode == "eager" or not self.secondary_tiers:
+            super().complete_store(keys, req_context, success)
+            return
+        self.primary_tier.complete_store(keys, req_context, success)
+
+    def _submit_deferred_backing(self) -> None:
+        if self._backing_mode != "deferred" or not self.secondary_tiers:
+            return
+        if not isinstance(self.primary_tier, SAVERPrimaryTierOffloadingManager):
+            return
+        pressure = self.primary_tier.cpu_pressure()
+        if pressure >= self._backing_high_watermark:
+            self._backing_pressure_active = True
+        elif pressure <= self._backing_low_watermark:
+            self._backing_pressure_active = False
+        urgent = self._coordinator.urgent_backing_keys()
+        resident, inflight = self._coordinator.backing_reserve_counts()
+        target = self.primary_tier.backing_reserve_target(
+            self._backing_reserve_ratio
+        )
+        reserve_needed = max(0, target - resident - inflight)
+        if not urgent and (
+            not self._backing_pressure_active or reserve_needed == 0
+        ):
+            return
+        step_limit = max(1, self._backing_step_bytes // self._backing_block_bytes)
+        max_blocks = min(step_limit, max(len(urgent), reserve_needed))
+        keys = self.primary_tier.deferred_backing_candidates(
+            max_blocks=max_blocks,
+            urgent=urgent,
+        )
+        if not keys:
+            return
+        submitted: list[OffloadKey] = []
+        for tier in self.secondary_tiers:
+            primary_spec = self.primary_tier.prepare_read(
+                keys,
+                self._backing_context,
+            )
+            job_id = self._next_job_id()
+            metadata = JobMetadata(
+                job_id=job_id,
+                keys=keys,
+                block_ids=np.asarray(primary_spec.block_ids, dtype=np.int64),
+                is_promotion=False,
+                req_context=self._backing_context,
+            )
+            self._transfer_jobs[job_id] = metadata
+            tier.submit_store(metadata)
+            submitted.extend(keys)
+        self._coordinator.consume_urgent_backing(submitted)
+        self._saver_metrics.record(
+            "ssd_backing_submitted",
+            success=True,
+            blocks=len(submitted),
+            bytes=len(submitted) * self._backing_block_bytes,
+            reason="urgent" if urgent else "high_watermark",
+            cpu_pressure=pressure,
+            reserve_resident_blocks=resident,
+            reserve_inflight_blocks=inflight,
+            reserve_target_blocks=target,
+        )
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         req_id = req_context.req_id
@@ -202,11 +392,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_bypass.discard(req_id)
         self._contention_reported.discard(req_id)
         if self._promotion_owner == req_id:
-            self._promotion_owner = None
-            self._promotion_started_ns = 0
-            self._promotion_last_progress_ns = 0
-            self._promotion_max_ready = 0
-            self._promotion_ready_this_step = 0
+            self._release_promotion_owner("request_finished")
 
     def shutdown(self) -> None:
         self._coordinator.emit_feature_summary()

@@ -206,6 +206,8 @@ external来源证据。探索点只跑一次，最终边界重复三次。若搜
 raw metrics和日志继续保留。只有故障复盘确实需要payload时才显式传
 `--retain-point-ssd`，不能让边界搜索把云盘逐点填满。
 
+`saver_bench.py`的run-scoped路径默认同时使用`--saver-backing-mode deferred`和`--metrics-mode summary`，避免尚未面临CPU逐出的块立即写SSD，也避免逐块JSONL同步开销污染请求路径。显式`--saver-ssd-root`的跨服务门禁默认切换为`eager`和`diagnostic`。两项都可以显式覆盖，但正式报告必须保留实际值；`metrics-mode=off`没有物理事件，不能用于功能门禁或比赛指标。deferred并不保证高压测试少写：每个最终从CPU逐出且仍需复用的完整块都必须先物理发布到SSD。
+
 冷层容量也必须按当次工作集校准。2026-07-15的Qwen3-4B长输出门禁中，1 GiB SSD
 在约1.14 GB写入后淘汰目标并使恢复门禁失败，2 GiB在相同参数下完成三级恢复；这
 只是该次配置的上下界证据，不是可硬编码到其他模型或设备的容量表。
@@ -234,12 +236,13 @@ deferred请求数和物理命中，不能把反复搬运或runner超时当作吞
 - **AutoDL 网络限制**：`AutoTokenizer.from_pretrained`必须加`local_files_only=True`，否则可能因访问huggingface.co阻塞。`saver_workload.py`已加本地优先、超时和fallback。
 - **HF_ENDPOINT**：`_start_server` 已自动设置 `HF_ENDPOINT=https://hf-mirror.com`（国内镜像），server 子进程可正常访问。
 - **进程清理**：runner 只终止自己登记的PID/创建时间/进程组，不再全局扫描`vllm.entrypoints`或`/dev/nvidia*`。启动失败时先检查`tmp/saver_owned_servers.json`和端口，不要在共享机器直接`fuser -k /dev/nvidia*`。
-- **run隔离**：每次服务使用独立runtime目录、metrics路径和`run_id`；metrics以临时文件+`os.replace`发布，benchmark拒绝读取其他run的数据。
+- **run隔离**：每次服务使用独立runtime目录、metrics路径和`run_id`；进程分片JSONL只追加本run事件，汇总器拒绝读取其他run的数据，最终结果和manifest仍原子发布。
 - **LMCache 验证**：LMCache 0.4.7 在 CUDA 13.0 + driver 580 上 **完全正常**。`lmcache-cpu` smoke (22/22) + multi_round (106/106) 均通过。
 - **主路径**：`saver-offload`使用vLLM canonical `SharedOffloadRegion`和SAVER完整块SSD后端。`saver-v2-legacy`只用于历史回归或尚未迁移的压缩实验。
 - **MLT策略**：新路径默认`--mlt-mode auto`，只有布局/拓扑/锁页内存门禁和真实CUDA启动自检全部通过才启用双向MLT；`on`要求必须启用，`off`明确使用native handler。WSL的`auto`使用`wsl-safe-copy`。`--enable-mlt`是兼容别名，等价于`on`。
 - **MLT canonical ABI**：vLLM canonical tensor的二维`torch.int8`是字节页，不是FP8证据。逻辑dtype、量化模式和page geometry取自`AttentionSpec`；当前真实量化、padding、非对称KV和复杂拓扑会fail-fast。
 - **SSD持久目录**：默认每个run隔离并使用`run`模式，不保证服务重启复用。跨服务复用时显式传`--saver-ssd-root`进入严格`restart`模式，runner会在server启动前固定`PYTHONHASHSEED`并把seed/hash算法写入namespace；外部自定义启动也必须满足这一点。可变本地权重目录同时传`--saver-model-fingerprint`。
+- **SSD调度**：run-scoped默认deferred backing；跨服务root默认eager backing。读写线程数默认按进程CPU affinity自动定容，不能把某台机器的线程数硬编码成通用最优值。`--metrics-mode summary|diagnostic|off`分别用于常规测量、故障审计和非证据型局部诊断。
 - **工件**：单配置无论成功或启动/运行失败，都应在`--output-dir`得到`run_status.json`、command、environment、server log、raw metrics和`MANIFEST.sha256`。失败后先保存该目录再修改或重试。
 
 ## 跨服务持久化与定点corruption门禁

@@ -90,7 +90,7 @@ src/saver/
 
 ### 3.2数据面
 
-CPU主层使用vLLM `SharedOffloadRegion`的canonical完整block表示；SSD次层以不可变完整block文件、checksum、SQLite WAL索引和原子发布实现持久化。load在全部SSD block校验成功后才写CPU目标，再通过MLT或安全fallback回填GPU。详细事务和失败行为见`docs/design.md`。
+CPU主层使用vLLM `SharedOffloadRegion`的canonical完整block表示；SSD次层以不可变完整block文件、checksum、SQLite WAL索引和原子发布实现持久化。run-scoped路径按CPU压力延迟backing，跨服务路径保持eager持久化；SSD按完整块并行读写，但load始终在同一job全部校验成功后才提交CPU目标，再通过MLT或安全fallback回填GPU。详细事务和失败行为见`docs/design.md`。
 
 ### 3.3策略面
 
