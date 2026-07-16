@@ -185,6 +185,7 @@ def _validate_gate(mode: str, path: Path) -> dict[str, Any]:
                 "lmcache", {}
             ).get("retrieve_to_gpu_mean_latency_us"),
         },
+        "recompute_profile": payload.get("phase", {}).get("recompute_profile"),
     }
 
 
@@ -221,6 +222,8 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
         mlt_mode=args.mlt_mode,
         native_cpu_ops=args.native_cpu_ops,
         mlt_staging_pool_mb=args.mlt_staging_pool_mb,
+        promotion_max_owners=getattr(args, "promotion_max_owners", 2),
+        promotion_reserve_ratio=getattr(args, "promotion_reserve_ratio", 1.0),
         kv_cache_dtype=args.kv_cache_dtype,
         workload="serving_goodput",
         require_offload_roundtrip=False,
@@ -273,7 +276,7 @@ def _build_vllm_bench_command(
     vllm_cli: str,
 ) -> list[str]:
     """Build one deterministic, fixed-length online-serving probe."""
-    return [
+    command = [
         vllm_cli,
         "bench",
         "serve",
@@ -330,6 +333,19 @@ def _build_vllm_bench_command(
         f"offered_rps={offered_rps}",
         f"attempt={attempt}",
     ]
+    profile = getattr(args, "_saver_recompute_profile", None)
+    if mode == "saver-offload" and profile:
+        command.extend(
+            [
+                "--extra-body",
+                json.dumps(
+                    {"kv_transfer_params": profile},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ),
+            ]
+        )
+    return command
 
 
 def _point_ssd_roots(run_dir: Path) -> list[Path]:
@@ -491,6 +507,11 @@ def _run_goodput_point(
             "git_commit": server_args._git_commit,
             "git_dirty": server_args._git_dirty,
             "elapsed_s": time.monotonic() - started,
+            "recompute_profile": (
+                getattr(args, "_saver_recompute_profile", None)
+                if mode == "saver-offload"
+                else None
+            ),
         }
         _atomic_json(run_dir / "point_result.json", result)
         return result
@@ -711,6 +732,10 @@ def _build_capacity_command(
         args.native_cpu_ops,
         "--mlt-staging-pool-mb",
         str(args.mlt_staging_pool_mb),
+        "--promotion-max-owners",
+        str(getattr(args, "promotion_max_owners", 2)),
+        "--promotion-reserve-ratio",
+        str(getattr(args, "promotion_reserve_ratio", 1.0)),
         "--port",
         str(port),
         "--seed",
@@ -956,6 +981,15 @@ def _parse_args() -> argparse.Namespace:
         "--native-cpu-ops", choices=["off", "auto", "on"], default="auto"
     )
     parser.add_argument("--mlt-staging-pool-mb", type=float, default=64.0)
+    parser.add_argument("--promotion-max-owners", type=int, default=2)
+    parser.add_argument("--promotion-reserve-ratio", type=float, default=1.0)
+    parser.add_argument(
+        "--recompute-cost-us",
+        type=float,
+        default=None,
+        help="Measured cold TTFT for --recompute-cost-tokens (diagnostic only)",
+    )
+    parser.add_argument("--recompute-cost-tokens", type=int, default=None)
     parser.add_argument("--kv-cache-dtype", default=None)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--wsl", action="store_true")
@@ -994,6 +1028,19 @@ def main() -> None:
         raise SystemExit("--context-len must exceed --suffix-len")
     if not 0 < args.capacity_hit_fraction <= 1:
         raise SystemExit("--capacity-hit-fraction must be in (0, 1]")
+    if args.promotion_max_owners <= 0:
+        raise SystemExit("--promotion-max-owners must be positive")
+    if not 0 < args.promotion_reserve_ratio <= 1:
+        raise SystemExit("--promotion-reserve-ratio must be in (0, 1]")
+    if (args.recompute_cost_us is None) != (args.recompute_cost_tokens is None):
+        raise SystemExit(
+            "--recompute-cost-us and --recompute-cost-tokens must be provided together"
+        )
+    if args.recompute_cost_us is not None and not args.diagnostic:
+        raise SystemExit(
+            "formal runs derive recompute cost from the qualified gate; "
+            "explicit calibration is diagnostic-only"
+        )
     modes = _parse_modes(args.modes)
     if args.phase in {"throughput", "all"} and args.throughput_baseline not in modes:
         raise SystemExit("throughput baseline must be included in --modes")
@@ -1020,6 +1067,30 @@ def main() -> None:
                 "formal gates must qualify the requested logical model on one clean commit"
             )
 
+    recompute_profile = None
+    if args.recompute_cost_us is not None:
+        if args.recompute_cost_us <= 0 or args.recompute_cost_tokens <= 0:
+            raise SystemExit("explicit recompute calibration must be positive")
+        recompute_profile = {
+            "saver_recompute_cost_us": float(args.recompute_cost_us),
+            "saver_recompute_tokens": int(args.recompute_cost_tokens),
+            "saver_recompute_source": "explicit_measured_cold_ttft",
+        }
+    elif "saver-offload" in gates:
+        saver_gate = gates["saver-offload"]
+        qualified_context = saver_gate["qualification_config"].get("context_len")
+        candidate = saver_gate.get("recompute_profile")
+        if qualified_context == args.context_len and candidate:
+            cost = candidate.get("saver_recompute_cost_us")
+            tokens = candidate.get("saver_recompute_tokens")
+            if cost and tokens:
+                recompute_profile = {
+                    "saver_recompute_cost_us": float(cost),
+                    "saver_recompute_tokens": int(tokens),
+                    "saver_recompute_source": "qualified_gate_cold_ttft",
+                }
+    args._saver_recompute_profile = recompute_profile
+
     report: dict[str, Any] = {
         "schema_version": "saver.competition-metrics.v1",
         "method": {
@@ -1030,6 +1101,7 @@ def main() -> None:
             ),
         },
         "gates": gates,
+        "recompute_profile": recompute_profile,
         "config": vars(args),
     }
     if args.phase in {"throughput", "all"}:

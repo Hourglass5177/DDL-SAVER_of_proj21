@@ -223,21 +223,22 @@ checksum或staged load。
 只是该次配置的上下界证据，不是可硬编码到其他模型或设备的容量表。
 
 并发恢复还必须检查CPU primary容量。若多个请求待恢复prefix的总block数超过CPU池，
-vLLM tiering可能在完整prefix ready前反复promotion/eviction。当前SAVER以单owner组装
-SSD prefix，并以vLLM primary read引用临时pin住已经恢复的块，直到`prepare_load`取得
-CPU→GPU常规引用；竞争请求或长期无进展owner会fail-open重算。报告应同时保存owner
-acquire/release、assembly pin/unpin、fallback事件、deferred请求数和物理命中；若SSD
-promotion blocks显著多于CPU→GPU blocks，应先按组装抖动判定无效，不能把反复搬运或
-runner超时当作吞吐测点。
+vLLM tiering可能在完整prefix ready前反复promotion/eviction。当前SAVER在scheduler step
+末尾对完整prefix做原子CPU预留：已有ready块先临时pin，全部SSD缺失块一次批量分配，任一
+容量条件不满足都不启动部分SSD读取。多个owner只有在owner数、SSD read job和活跃prefix
+联合CPU block并集三项预算同时满足时才可并行；长期等不到额度或进展时fail-open重算。
 
-promotion owner发生竞争后会按本次实际组装耗时和竞争数启动有界backoff。诊断报告应
-同时保留`promotion_backoff_armed`和`promotion_backpressure_fallback`；它们代表主动
-转为重算，不是external miss故障，也不得算作物理命中。比较性能时需同时报告物理恢复
-量，防止通过完全关闭冷层获得虚假的SAVER收益。
+相关配置为`--promotion-max-owners`和`--promotion-reserve-ratio`，默认分别为2和1.0。
+报告应保存`promotion_plan_reserved/released`、`promotion_assembly_unpinned`、
+`promotion_reservation_wait`和`promotion_fallback`原因分布，并核对每个计划的prefix、missing、
+pinned和reserve limit block数。若SSD promotion显著多于CPU→GPU blocks，或物理恢复为0，
+仍应按组装抖动/纯重算测点判为无效，不能把runner完成冒充三级收益。
 
-当前单owner门禁在活跃请求数大于1时不会新启SSD promotion，但不屏蔽CPU ready命中。
-正式并发测点必须报告`promotion_backpressure_fallback`的reason分布和物理external-hit
-tokens；若只剩重算且物理恢复为0，该点只能说明fail-open基线，不能证明三级缓存收益。
+`saver_bench.py`会从首阶段`cached_tokens=0`的真实cold请求计算TTFT/token中位数，并通过
+`kv_transfer_params`把`cost_us + token_count + source`传给后续请求。正式goodput只复用同
+commit、同model、同context资格门禁写出的该画像；诊断可显式传既有实测值。scheduler按
+实际候选prefix tokens缩放recompute成本，SSD load成本只采成功job并归一为每物理block
+EWMA，再在请求级聚合比较。缺画像或首次成功load前保持`None`并按正确性优先，不得填0。
 
 ## Workload类型
 

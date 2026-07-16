@@ -31,6 +31,7 @@ import os
 import re
 import signal
 import shutil
+import statistics
 import subprocess
 import sys
 import time
@@ -635,6 +636,8 @@ def _build_server_cmd(
     saver_model_fingerprint: str | None = None,
     saver_ssd_fault_mode: str = "none",
     saver_backing_mode: str | None = None,
+    promotion_max_owners: int = 2,
+    promotion_reserve_ratio: float = 1.0,
     metrics_mode: str | None = None,
     kv_cache_dtype: str | None = None,
 ) -> list[str]:
@@ -711,6 +714,8 @@ def _build_server_cmd(
                 "ssd_root": str(Path(saver_ssd_root) if saver_ssd_root else root / "ssd"),
                 "ssd_persistence_mode": "restart" if saver_ssd_root else "run",
                 "ssd_backing_mode": effective_backing_mode,
+                "promotion_max_owners": int(promotion_max_owners),
+                "promotion_reserve_ratio": float(promotion_reserve_ratio),
                 "mlt_mode": effective_mlt_mode,
                 "native_cpu_ops": native_cpu_ops,
                 "mlt_staging_pool_bytes": int(mlt_staging_pool_mb * 1024 ** 2),
@@ -883,6 +888,10 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         saver_model_fingerprint=getattr(args, "saver_model_fingerprint", None),
         saver_ssd_fault_mode=getattr(args, "saver_ssd_fault_mode", "none"),
         saver_backing_mode=getattr(args, "saver_backing_mode", None),
+        promotion_max_owners=int(getattr(args, "promotion_max_owners", 2)),
+        promotion_reserve_ratio=float(
+            getattr(args, "promotion_reserve_ratio", 1.0)
+        ),
         metrics_mode=getattr(args, "metrics_mode", None),
         kv_cache_dtype=getattr(args, "kv_cache_dtype", None),
     )
@@ -1095,12 +1104,15 @@ async def _send_request(
     prompt: str,
     max_tokens: int,
     model: str,
+    kv_transfer_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload = {
         "model": model, "prompt": prompt,
         "max_tokens": max_tokens, "temperature": 0,
         "stream": True, "stream_options": {"include_usage": True},
     }
+    if kv_transfer_params:
+        payload["kv_transfer_params"] = dict(kv_transfer_params)
     ttft = 0.0; e2el = 0.0; tokens: list[str] = []
     cached = 0; ptoks = 0; completion_tokens = 0
     t_start = time.perf_counter()
@@ -1685,6 +1697,7 @@ async def _run_workload_phases(
     model: str,
     max_tokens: int,
     metrics: SAVERMetricsCollector,
+    enable_recompute_profile: bool = False,
 ) -> dict[str, Any]:
     """Run all phases of a workload, collecting metrics and validating output."""
     cold_warmup_output = ""
@@ -1700,6 +1713,8 @@ async def _run_workload_phases(
     capacity_recovery_cached_tokens = 0
     capacity_recovery_prompt_tokens = 0
     all_results: list[dict] = []
+    cold_cost_per_token_samples: list[float] = []
+    recompute_profile: dict[str, Any] | None = None
 
     for phase_idx, phase in enumerate(workload.phases):
         if phase.min_delay_s > 0:
@@ -1709,11 +1724,37 @@ async def _run_workload_phases(
             if req_idx % 3 == 0:  # heartbeat: prevent sandbox idle-kill
                 print(".", end="", flush=True)
             rid = f"{phase.name}-{req_idx}"
-            r = await _send_request(session, base_url, prompt, max_tokens, model)
+            r = await _send_request(
+                session,
+                base_url,
+                prompt,
+                max_tokens,
+                model,
+                kv_transfer_params=recompute_profile,
+            )
 
             if r.get("success"):
                 is_warm = (phase.validate_output)
                 actual_cached = r.get("cached_tokens", 0)
+                if (
+                    enable_recompute_profile
+                    and phase_idx == 0
+                    and int(actual_cached or 0) == 0
+                    and int(r.get("prompt_tokens", 0) or 0) > 0
+                    and float(r.get("ttft_s", 0.0) or 0.0) > 0.0
+                ):
+                    prompt_tokens = int(r["prompt_tokens"])
+                    cold_cost_per_token_samples.append(
+                        float(r["ttft_s"]) * 1_000_000.0 / prompt_tokens
+                    )
+                    per_token_us = statistics.median(
+                        cold_cost_per_token_samples
+                    )
+                    recompute_profile = {
+                        "saver_recompute_cost_us": per_token_us * prompt_tokens,
+                        "saver_recompute_tokens": prompt_tokens,
+                        "saver_recompute_source": "saver_bench_cold_ttft_median",
+                    }
                 is_reference = phase.name == "reference" or phase.name.startswith(
                     "reference_"
                 )
@@ -1870,6 +1911,8 @@ async def _run_workload_phases(
         "warmup_output": cold_warmup_output[:200],
         "reference_output": reference_output[:200],
         "recovery_output": recovery_output[:200],
+        "recompute_profile": recompute_profile,
+        "recompute_calibration_samples": len(cold_cost_per_token_samples),
     }
 
 
@@ -2010,6 +2053,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             phase_result = await _run_workload_phases(
                 session, f"http://127.0.0.1:{args.port}",
                 workload, served_model, args.output_len, metrics,
+                enable_recompute_profile=args.connector_mode == "saver-offload",
             )
             if args.connector_mode == "lmcache-cpu":
                 lmcache_after = await _wait_for_lmcache_metrics(
@@ -2926,6 +2970,18 @@ def _parse_args():
         choices=["eager", "deferred"],
         default=None,
         help="SSD backing lifecycle; run defaults to deferred, restart to eager",
+    )
+    p.add_argument(
+        "--promotion-max-owners",
+        type=int,
+        default=2,
+        help="Maximum concurrent request-level SSD prefix assemblies",
+    )
+    p.add_argument(
+        "--promotion-reserve-ratio",
+        type=float,
+        default=1.0,
+        help="Maximum fraction of CPU primary blocks reserved by active prefixes",
     )
     p.add_argument("--port", type=int, default=18910)
     p.add_argument(

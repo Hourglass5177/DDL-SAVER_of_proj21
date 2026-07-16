@@ -1,3 +1,4 @@
+from collections import OrderedDict, defaultdict
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,9 +15,10 @@ from src.integration.vllm.offloading.policy import (
 from src.saver.runtime.policy_engine import SAVERDecision, SAVERPolicyEngine
 from src.saver.storage.base import Tier
 from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
-from vllm.v1.kv_offload.base import ReqContext
+from vllm.v1.kv_offload.base import PrepareStoreOutput, ReqContext
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.tiering.base import JobResult
 from vllm.v1.kv_offload.tiering.manager import CPUPrimaryTierOffloadingManager
-from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 
 
 def _key(value: int) -> bytes:
@@ -101,6 +103,50 @@ def test_coordinator_exposes_split_ssd_pressure_and_latency_signals():
     assert signals.pending_ssd_write_bytes == 4096
     assert signals.ssd_store_cost_us == 120.0
     assert signals.load_cost_us == 300.0
+
+
+def test_measured_recompute_profile_is_scaled_and_compared_with_load_cost():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, ssd_enabled=True)
+    key = _key(6)
+    coordinator.record_ssd_latency("load", 200.0, blocks=1)
+    coordinator.observe_recompute_profile(
+        "cheap",
+        {
+            "saver_recompute_cost_us": 1_000.0,
+            "saver_recompute_tokens": 100,
+            "saver_recompute_source": "measured-cold-ttft",
+        },
+    )
+    coordinator.observe_recompute_profile(
+        "expensive",
+        {
+            "saver_recompute_cost_us": 5_000.0,
+            "saver_recompute_tokens": 100,
+            "saver_recompute_source": "measured-cold-ttft",
+        },
+    )
+
+    assert coordinator.estimate_recompute_cost_us("cheap", 16) == pytest.approx(160)
+    assert coordinator.estimate_load_cost_us(2) == pytest.approx(400)
+    assert not coordinator.decide_load(
+        key, saved_tokens=16, req_id="cheap"
+    ).admit
+    assert coordinator.decide_load(
+        key, saved_tokens=16, req_id="expensive"
+    ).admit
+
+
+def test_invalid_recompute_profile_stays_unavailable():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16)
+    coordinator.observe_recompute_profile(
+        "invalid",
+        {
+            "saver_recompute_cost_us": float("nan"),
+            "saver_recompute_tokens": 0,
+        },
+    )
+
+    assert coordinator.estimate_recompute_cost_us("invalid", 16) is None
 
 
 def test_request_position_and_dependencies_continue_across_store_batches():
@@ -200,251 +246,273 @@ class _LookupMetrics:
 
 
 class _LookupCoordinator:
-    def __init__(self):
-        self.active_count = 1
-
     def observe_lookup(self, *_args):
+        pass
+
+    def observe_recompute_profile(self, *_args):
         pass
 
     def advance_step(self):
         pass
 
-    def active_request_count(self):
-        return self.active_count
+    def decide_load(self, *_args, **_kwargs):
+        return SAVERDecision("load", True, Tier.GPU, 1.0, "accepted")
+
+    def estimate_recompute_cost_us(self, *_args):
+        return None
+
+    def estimate_load_cost_us(self, *_args):
+        return None
+
+    def emit_feature_summary(self):
+        pass
 
 
-def _lookup_manager(primary, *, timeout_ns=30_000_000_000):
+class _PrefixPrimary:
+    def __init__(self, capacity=8, ready=()):
+        self.capacity_blocks = capacity
+        self.state = {key: True for key in ready}
+        self.prepare_write_calls = []
+        self.pin_counts = defaultdict(int)
+        self.fail_reservation = False
+        self.fail_gpu_prepare = False
+
+    def lookup(self, key, _context):
+        return self.state.get(key, False)
+
+    def prepare_read(self, keys, _context):
+        for key in keys:
+            assert self.state.get(key) is True
+            self.pin_counts[key] += 1
+        return CPULoadStoreSpec(list(range(len(keys))))
+
+    def complete_read(self, keys, _context):
+        for key in keys:
+            assert self.pin_counts[key] > 0
+            self.pin_counts[key] -= 1
+
+    complete_load = complete_read
+
+    def prepare_write(self, keys, _context):
+        key_list = list(keys)
+        self.prepare_write_calls.append(key_list)
+        if self.fail_reservation:
+            return None
+        for key in key_list:
+            self.state[key] = None
+        return PrepareStoreOutput(
+            keys_to_store=key_list,
+            store_spec=CPULoadStoreSpec(list(range(100, 100 + len(key_list)))),
+            evicted_keys=[],
+        )
+
+    def complete_write(self, keys, _context, success=True):
+        for key in keys:
+            if success:
+                self.state[key] = True
+            else:
+                self.state.pop(key, None)
+
+    def prepare_load(self, keys, context):
+        if self.fail_gpu_prepare:
+            raise RuntimeError("boom")
+        return self.prepare_read(keys, context)
+
+    def on_request_finished(self, _context):
+        pass
+
+    def shutdown(self):
+        pass
+
+
+class _PrefixTier:
+    tier_type = "fake-ssd"
+
+    def __init__(self, resident=(), max_pending=2):
+        self.resident = set(resident)
+        self.max_pending = max_pending
+        self.jobs = []
+        self.finished = []
+
+    def lookup(self, key, _context):
+        return key in self.resident
+
+    def submit_load(self, metadata):
+        self.jobs.append(metadata)
+
+    def get_finished_jobs(self):
+        jobs, self.finished = self.finished, []
+        return jobs
+
+    def finish(self, index=0, success=True):
+        self.finished.append(JobResult(self.jobs[index].job_id, success))
+
+    def stats(self):
+        return {
+            "pending_read_jobs": len(self.jobs) - len(self.finished),
+            "max_pending_read_jobs": self.max_pending,
+        }
+
+    def on_schedule_end(self):
+        pass
+
+    def on_request_finished(self, _context):
+        pass
+
+    def shutdown(self):
+        pass
+
+
+def _lookup_manager(
+    primary,
+    tier=None,
+    *,
+    timeout_ns=30_000_000_000,
+    max_owners=2,
+    reserve_ratio=1.0,
+):
     manager = object.__new__(SAVERTieringOffloadingManager)
     manager.primary_tier = primary
     manager._coordinator = _LookupCoordinator()
     manager._saver_metrics = _LookupMetrics()
     manager._saver_hash_block_size = 16
     manager._promotion_stall_timeout_ns = timeout_ns
-    manager._promotion_owner = None
-    manager._promotion_started_ns = 0
-    manager._promotion_last_progress_ns = 0
-    manager._promotion_max_ready = 0
-    manager._promotion_ready_this_step = 0
-    manager._promotion_pending_this_step = False
-    manager._promotion_pins = {}
-    manager._promotion_pin_contexts = {}
-    manager._promotion_contender_count = 0
-    manager._promotion_backoff_until_ns = 0
+    manager._promotion_max_owners = max_owners
+    manager._promotion_reserve_ratio = reserve_ratio
+    manager._promotion_plans = {}
+    manager._promotion_scans = {}
+    manager._promotion_queue = OrderedDict()
+    manager._promotion_wait_started_ns = {}
     manager._promotion_bypass = set()
-    manager._contention_reported = set()
     manager._transfer_jobs = {}
-    manager.secondary_tiers = []
+    manager.secondary_tiers = [tier] if tier is not None else []
+    manager._job_id_counter = 0
+    manager._pending_load_submissions = {}
+    manager._processed_jobs_this_step = False
+    manager._request_level_tiers = defaultdict(set)
+    manager.events = None
     manager._backing_mode = "eager"
     return manager
 
 
-def test_tiering_serializes_promotions_and_fails_open_for_contenders(monkeypatch):
-    parent_calls = []
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "lookup",
-        lambda _self, _key, context: parent_calls.append(context.req_id) or None,
-    )
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "_maybe_process_finished_jobs",
-        lambda _self: None,
-    )
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "on_request_finished",
-        lambda _self, _context: None,
-    )
-    primary = SimpleNamespace(lookup=lambda *_args: False)
-    manager = _lookup_manager(primary)
+def test_tiering_reserves_complete_prefix_once_and_pins_until_gpu_prepare():
+    ready, cold_a, cold_b = _key(21), _key(22), _key(23)
+    context = ReqContext("r1")
+    primary = _PrefixPrimary(capacity=4, ready=[ready])
+    tier = _PrefixTier([cold_a, cold_b])
+    manager = _lookup_manager(primary, tier)
 
-    assert manager.lookup(_key(21), ReqContext("owner")) is None
-    assert manager._promotion_owner == "owner"
-    assert manager.lookup(_key(22), ReqContext("contender")) is False
-    assert parent_calls == ["owner"]
-    assert [event for event, _ in manager._saver_metrics.events].count(
-        "promotion_contention_fallback"
-    ) == 1
+    assert manager.lookup(ready, context) is True
+    assert manager.lookup(cold_a, context) is None
+    assert manager.lookup(cold_b, context) is None
+    manager.on_schedule_end()
 
-    manager.on_request_finished(ReqContext("owner"))
-    assert manager._promotion_owner is None
-    assert manager.lookup(_key(22), ReqContext("contender")) is None
-    assert manager._promotion_owner == "contender"
+    assert primary.prepare_write_calls == [[cold_a, cold_b]]
+    assert tier.jobs[0].keys == [cold_a, cold_b]
+    assert primary.pin_counts[ready] == 1
+    assert set(manager._promotion_plans) == {"r1"}
+
+    tier.finish()
+    manager._processed_jobs_this_step = False
+    assert manager.lookup(cold_a, context) is True
+    assert primary.pin_counts[cold_a] == 1
+    assert primary.pin_counts[cold_b] == 1
+
+    manager.prepare_load([ready, cold_a, cold_b], context)
+    assert manager._promotion_plans == {}
+    assert all(primary.pin_counts[key] == 1 for key in (ready, cold_a, cold_b))
+    manager.complete_load([ready, cold_a, cold_b], context)
+    assert all(primary.pin_counts[key] == 0 for key in (ready, cold_a, cold_b))
 
 
-def test_tiering_promotion_stall_falls_back_to_recomputation(monkeypatch):
-    parent_calls = []
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "lookup",
-        lambda _self, _key, context: parent_calls.append(context.req_id) or None,
-    )
-    ticks = iter((10, 20))
+def test_tiering_rejects_prefix_larger_than_cpu_reservation_without_partial_write():
+    keys = [_key(24), _key(25), _key(26)]
+    context = ReqContext("too-large")
+    primary = _PrefixPrimary(capacity=2)
+    tier = _PrefixTier(keys)
+    manager = _lookup_manager(primary, tier)
+
+    assert all(manager.lookup(key, context) is None for key in keys)
+    manager.on_schedule_end()
+
+    assert "too-large" in manager._promotion_bypass
+    assert primary.prepare_write_calls == []
+    assert tier.jobs == []
+
+
+def test_tiering_allows_bounded_multi_owner_when_combined_prefix_fits():
+    keys = [_key(27), _key(28), _key(29)]
+    primary = _PrefixPrimary(capacity=3)
+    tier = _PrefixTier(keys, max_pending=3)
+    manager = _lookup_manager(primary, tier, max_owners=2)
+
+    for index, key in enumerate(keys):
+        assert manager.lookup(key, ReqContext(f"r{index}")) is None
+    manager.on_schedule_end()
+
+    assert set(manager._promotion_plans) == {"r0", "r1"}
+    assert [job.req_context.req_id for job in tier.jobs] == ["r0", "r1"]
+    assert "r2" in manager._promotion_queue
+
+
+def test_tiering_rolls_back_ready_pins_when_atomic_allocation_waits():
+    ready, cold = _key(30), _key(31)
+    context = ReqContext("retry")
+    primary = _PrefixPrimary(capacity=2, ready=[ready])
+    primary.fail_reservation = True
+    tier = _PrefixTier([cold])
+    manager = _lookup_manager(primary, tier)
+
+    assert manager.lookup(ready, context) is True
+    assert manager.lookup(cold, context) is None
+    manager.on_schedule_end()
+
+    assert primary.pin_counts[ready] == 0
+    assert manager._promotion_plans == {}
+    assert "retry" in manager._promotion_queue
+    assert tier.jobs == []
+
+
+def test_tiering_wait_timeout_fails_open_to_recomputation(monkeypatch):
+    cold = _key(32)
+    primary = _PrefixPrimary(capacity=1)
+    primary.fail_reservation = True
+    tier = _PrefixTier([cold])
+    manager = _lookup_manager(primary, tier, timeout_ns=5)
+    ticks = iter((10, 10, 12, 20, 20, 20))
     monkeypatch.setattr(
         "src.integration.vllm.offloading.manager.time.monotonic_ns",
         lambda: next(ticks),
     )
-    manager = _lookup_manager(SimpleNamespace(), timeout_ns=5)
 
-    assert manager.lookup(_key(23), ReqContext("stalled")) is None
-    assert manager.lookup(_key(23), ReqContext("stalled")) is False
+    assert manager.lookup(cold, ReqContext("stalled")) is None
+    manager.on_schedule_end()
+    manager._processed_jobs_this_step = False
+    assert manager.lookup(cold, ReqContext("stalled")) is None
+    manager.on_schedule_end()
     assert "stalled" in manager._promotion_bypass
-    assert parent_calls == ["stalled", "stalled"]
-    assert any(
-        event == "promotion_stall_fallback"
-        for event, _ in manager._saver_metrics.events
-    )
-    assert manager._promotion_owner is None
 
 
-def test_tiering_backs_off_new_ssd_promotions_after_contention(monkeypatch):
-    parent_calls = []
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "lookup",
-        lambda _self, _key, context: parent_calls.append(context.req_id) or None,
-    )
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "_maybe_process_finished_jobs",
-        lambda _self: None,
-    )
-    primary = SimpleNamespace(lookup=lambda *_args: False)
-    manager = _lookup_manager(primary, timeout_ns=1_000)
-
-    manager._promotion_owner = "owner"
-    manager._promotion_started_ns = 100
-    manager._promotion_contender_count = 2
-    manager._release_promotion_owner("gpu_load_prepared", now_ns=200)
-
-    assert manager._promotion_backoff_until_ns == 400
-    monkeypatch.setattr(
-        "src.integration.vllm.offloading.manager.time.monotonic_ns",
-        lambda: 250,
-    )
-    assert manager.lookup(_key(27), ReqContext("deferred")) is False
-    assert "deferred" in manager._promotion_bypass
-    assert parent_calls == []
-    assert any(
-        event == "promotion_backpressure_fallback"
-        for event, _ in manager._saver_metrics.events
-    )
-
-
-def test_tiering_preserves_cpu_hits_but_skips_ssd_promotion_under_concurrency(
-    monkeypatch,
-):
-    parent_calls = []
-    ready_key = _key(28)
-    primary = SimpleNamespace(
-        lookup=lambda key, _context: key == ready_key,
-    )
-    manager = _lookup_manager(primary)
-    manager._coordinator.active_count = 2
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "lookup",
-        lambda _self, _key, context: parent_calls.append(context.req_id) or None,
-    )
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "_maybe_process_finished_jobs",
-        lambda _self: None,
-    )
-
-    assert manager.lookup(ready_key, ReqContext("cpu-hit")) is True
-    assert manager.lookup(_key(29), ReqContext("ssd-miss")) is False
-    assert parent_calls == []
-    fallback = [
-        fields
-        for event, fields in manager._saver_metrics.events
-        if event == "promotion_backpressure_fallback"
-    ]
-    assert fallback[-1]["reason"] == "concurrent_requests"
-    assert fallback[-1]["active_requests"] == 2
-
-
-def test_tiering_pins_promoted_prefix_until_gpu_load_is_prepared(monkeypatch):
-    results = iter((None, True))
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "lookup",
-        lambda *_args, **_kwargs: next(results),
-    )
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "on_schedule_end",
-        lambda *_args, **_kwargs: None,
-    )
-    pinned = []
-    unpinned = []
-    primary = SimpleNamespace(
-        prepare_read=lambda keys, _context: pinned.extend(keys),
-        complete_read=lambda keys, _context: unpinned.extend(keys),
-    )
-    manager = _lookup_manager(primary)
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "prepare_load",
-        lambda *_args, **_kwargs: "load-spec",
-    )
-
-    assert manager.lookup(_key(24), ReqContext("owner")) is None
+def test_tiering_releases_assembly_pins_when_gpu_prepare_fails():
+    ready, cold = _key(33), _key(34)
+    context = ReqContext("gpu-fail")
+    primary = _PrefixPrimary(capacity=2, ready=[ready])
+    tier = _PrefixTier([cold])
+    manager = _lookup_manager(primary, tier)
+    manager.lookup(ready, context)
+    manager.lookup(cold, context)
     manager.on_schedule_end()
-    assert manager._promotion_owner == "owner"
-
-    assert manager.lookup(_key(24), ReqContext("owner")) is True
-    manager.on_schedule_end()
-
-    assert manager._promotion_owner == "owner"
-    assert pinned == [_key(24)]
-    assert unpinned == []
-    assert manager.prepare_load([_key(24)], ReqContext("owner")) == "load-spec"
-    assert manager._promotion_owner is None
-    assert unpinned == [_key(24)]
-    release = [
-        fields
-        for event, fields in manager._saver_metrics.events
-        if event == "promotion_owner_released"
-    ]
-    assert release[-1]["reason"] == "gpu_load_prepared"
-
-
-def test_tiering_releases_promotion_pins_when_gpu_load_prepare_fails(monkeypatch):
-    results = iter((None, True))
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "lookup",
-        lambda *_args, **_kwargs: next(results),
-    )
-    pinned = []
-    unpinned = []
-    primary = SimpleNamespace(
-        prepare_read=lambda keys, _context: pinned.extend(keys),
-        complete_read=lambda keys, _context: unpinned.extend(keys),
-    )
-    manager = _lookup_manager(primary)
-    monkeypatch.setattr(
-        TieringOffloadingManager,
-        "prepare_load",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("boom")),
-    )
-
-    assert manager.lookup(_key(26), ReqContext("owner")) is None
-    assert manager.lookup(_key(26), ReqContext("owner")) is True
+    tier.finish()
+    manager._processed_jobs_this_step = False
+    manager.lookup(cold, context)
+    primary.fail_gpu_prepare = True
 
     with pytest.raises(RuntimeError, match="boom"):
-        manager.prepare_load([_key(26)], ReqContext("owner"))
+        manager.prepare_load([ready, cold], context)
 
-    assert manager._promotion_owner is None
-    assert pinned == [_key(26)]
-    assert unpinned == [_key(26)]
-    release = [
-        fields
-        for event, fields in manager._saver_metrics.events
-        if event == "promotion_owner_released"
-    ]
-    assert release[-1]["reason"] == "gpu_load_prepare_failed"
+    assert manager._promotion_plans == {}
+    assert primary.pin_counts[ready] == 0
+    assert primary.pin_counts[cold] == 0
 
 
 def test_deferred_backing_blocks_eviction_until_ssd_is_resident():

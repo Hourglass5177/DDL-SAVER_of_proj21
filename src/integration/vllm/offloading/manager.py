@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Collection
+from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
@@ -14,6 +17,7 @@ from vllm.v1.kv_offload.base import (
     PrepareStoreOutput,
     ReqContext,
 )
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.tiering.base import JobMetadata
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
@@ -22,6 +26,26 @@ from vllm.v1.kv_offload.tiering.manager import (
 
 from .policy import SAVERAdvisoryCachePolicy, SAVERPolicyCoordinator
 from .metrics import OffloadMetrics
+
+
+@dataclass
+class _PromotionScan:
+    req_context: ReqContext
+    keys: list[OffloadKey] = field(default_factory=list)
+    ready_keys: set[OffloadKey] = field(default_factory=set)
+    missing_by_tier: dict[Any, list[OffloadKey]] = field(default_factory=dict)
+    waiting: bool = False
+
+
+@dataclass
+class _PromotionPlan:
+    req_context: ReqContext
+    prefix_keys: set[OffloadKey]
+    pinned_keys: set[OffloadKey]
+    pending_keys: set[OffloadKey]
+    started_ns: int
+    last_progress_ns: int
+    max_ready_blocks: int = 0
 
 
 class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
@@ -125,6 +149,30 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         proportional = max(1, math.ceil(self._num_blocks * ratio))
         return max(proportional, self._recent_store_blocks)
 
+    @property
+    def capacity_blocks(self) -> int:
+        return self._num_blocks
+
+    def reserve_promotion(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+    ) -> PrepareStoreOutput | None:
+        """Atomically allocate a complete promotion working set.
+
+        Promotion is a restore operation, not a new-cache admission decision.
+        Calling the upstream primary implementation directly preserves its
+        all-or-nothing eviction/allocation contract without re-running SAVER's
+        store-admission policy on data already accepted into SSD.
+        """
+        cpu_pressure = 1.0 - self._get_num_free_blocks() / max(1, self._num_blocks)
+        self._coordinator.update_cpu_pressure(cpu_pressure)
+        return CPUPrimaryTierOffloadingManager.prepare_store(
+            self,
+            keys,
+            req_context,
+        )
+
     def deferred_backing_candidates(
         self,
         *,
@@ -155,7 +203,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
 
 
 class SAVERTieringOffloadingManager(TieringOffloadingManager):
-    """Adds run-scoped lookup evidence without changing tiering semantics."""
+    """Request-level prefix assembly over vLLM's supported tiering boundary."""
 
     def __init__(
         self,
@@ -165,6 +213,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         metrics_mode: str,
         hash_block_size: int,
         promotion_stall_timeout_s: float,
+        promotion_max_owners: int,
+        promotion_reserve_ratio: float,
         backing_mode: str,
         backing_high_watermark: float,
         backing_low_watermark: float,
@@ -186,18 +236,15 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_stall_timeout_ns = max(
             1, int(float(promotion_stall_timeout_s) * 1_000_000_000)
         )
-        self._promotion_owner: str | None = None
-        self._promotion_started_ns = 0
-        self._promotion_last_progress_ns = 0
-        self._promotion_max_ready = 0
-        self._promotion_ready_this_step = 0
-        self._promotion_pending_this_step = False
-        self._promotion_pins: dict[str, set[OffloadKey]] = {}
-        self._promotion_pin_contexts: dict[str, ReqContext] = {}
-        self._promotion_contender_count = 0
-        self._promotion_backoff_until_ns = 0
+        self._promotion_max_owners = max(1, int(promotion_max_owners))
+        self._promotion_reserve_ratio = float(promotion_reserve_ratio)
+        if not 0.0 < self._promotion_reserve_ratio <= 1.0:
+            raise ValueError("promotion_reserve_ratio must satisfy 0 < ratio <= 1")
+        self._promotion_plans: dict[str, _PromotionPlan] = {}
+        self._promotion_scans: dict[str, _PromotionScan] = {}
+        self._promotion_queue: OrderedDict[str, None] = OrderedDict()
+        self._promotion_wait_started_ns: dict[str, int] = {}
         self._promotion_bypass: set[str] = set()
-        self._contention_reported: set[str] = set()
         self._backing_mode = str(backing_mode).lower()
         self._backing_high_watermark = float(backing_high_watermark)
         self._backing_low_watermark = float(backing_low_watermark)
@@ -207,155 +254,176 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_pressure_active = False
         self._backing_context = ReqContext("__saver_deferred_backing__")
 
-    def _release_promotion_owner(self, reason: str, *, now_ns: int | None = None) -> None:
-        if self._promotion_owner is None:
+    def _release_promotion_plan(
+        self,
+        req_id: str,
+        reason: str,
+        *,
+        now_ns: int | None = None,
+    ) -> None:
+        plan = self._promotion_plans.pop(req_id, None)
+        if plan is None:
             return
         finished_ns = time.monotonic_ns() if now_ns is None else now_ns
-        elapsed_ns = (
-            max(0, finished_ns - self._promotion_started_ns)
-            if self._promotion_started_ns
-            else 0
-        )
+        elapsed_ns = max(0, finished_ns - plan.started_ns)
         self._saver_metrics.record(
-            "promotion_owner_released",
+            "promotion_plan_released",
             success=True,
             reason=reason,
             elapsed_s=elapsed_ns / 1e9,
-            max_ready_blocks=self._promotion_max_ready,
+            max_ready_blocks=plan.max_ready_blocks,
+            prefix_blocks=len(plan.prefix_keys),
+            active_owners=len(self._promotion_plans),
         )
-        pinned = self._promotion_pins.pop(self._promotion_owner, set())
-        context = self._promotion_pin_contexts.pop(self._promotion_owner, None)
-        if pinned and context is not None:
-            self.primary_tier.complete_read(pinned, context)
+        if plan.pinned_keys:
+            self.primary_tier.complete_read(plan.pinned_keys, plan.req_context)
             self._saver_metrics.record(
                 "promotion_assembly_unpinned",
                 success=True,
                 reason=reason,
-                blocks=len(pinned),
+                blocks=len(plan.pinned_keys),
             )
-        if (
-            self._promotion_contender_count > 0
-            and reason in {"gpu_load_prepared", "stall_fallback"}
-        ):
-            backoff_ns = min(
-                self._promotion_stall_timeout_ns,
-                elapsed_ns * min(4, self._promotion_contender_count),
-            )
-            self._promotion_backoff_until_ns = max(
-                self._promotion_backoff_until_ns,
-                finished_ns + backoff_ns,
-            )
-            self._saver_metrics.record(
-                "promotion_backoff_armed",
-                success=True,
-                contender_count=self._promotion_contender_count,
-                backoff_s=backoff_ns / 1e9,
-            )
-        self._promotion_owner = None
-        self._promotion_started_ns = 0
-        self._promotion_last_progress_ns = 0
-        self._promotion_max_ready = 0
-        self._promotion_ready_this_step = 0
-        self._promotion_pending_this_step = False
-        self._promotion_contender_count = 0
 
-    def _pin_promotion_key(
-        self,
-        key: OffloadKey,
-        req_context: ReqContext,
-    ) -> None:
-        pins = self._promotion_pins.setdefault(req_context.req_id, set())
-        if key in pins:
-            return
-        self.primary_tier.prepare_read([key], req_context)
-        pins.add(key)
-        self._promotion_pin_contexts[req_context.req_id] = req_context
+    def _mark_promotion_bypass(self, req_id: str, reason: str) -> None:
+        self._promotion_bypass.add(req_id)
+        self._promotion_queue.pop(req_id, None)
+        self._promotion_wait_started_ns.pop(req_id, None)
+        self._promotion_scans.pop(req_id, None)
+        self._saver_metrics.record(
+            "promotion_fallback",
+            success=True,
+            reason=reason,
+            active_owners=len(self._promotion_plans),
+        )
+
+    def _scan_for(self, req_context: ReqContext) -> _PromotionScan:
+        req_id = req_context.req_id
+        scan = self._promotion_scans.get(req_id)
+        if scan is None:
+            scan = _PromotionScan(req_context=req_context)
+            self._promotion_scans[req_id] = scan
+        return scan
+
+    def _queue_scan(self, req_context: ReqContext) -> _PromotionScan:
+        req_id = req_context.req_id
+        scan = self._scan_for(req_context)
+        self._promotion_queue.setdefault(req_id, None)
+        self._promotion_wait_started_ns.setdefault(req_id, time.monotonic_ns())
+        return scan
+
+    @staticmethod
+    def _append_scan_key(scan: _PromotionScan, key: OffloadKey) -> None:
+        if key not in scan.keys:
+            scan.keys.append(key)
+
+    def _process_finished_jobs(self) -> None:
+        """Finalize promotions and pin restored blocks before they can evict."""
+        for tier_index, tier in enumerate(self.secondary_tiers):
+            for completed_job in tier.get_finished_jobs():
+                job_id = completed_job.job_id
+                metadata = self._transfer_jobs.pop(job_id, None)
+                assert metadata is not None, (
+                    f"Finished job_id {job_id} from tier #{tier_index} "
+                    f"({tier.tier_type}) not in _transfer_jobs"
+                )
+                if not metadata.is_promotion:
+                    self.primary_tier.complete_read(
+                        metadata.keys,
+                        metadata.req_context,
+                    )
+                    continue
+                self.primary_tier.complete_write(
+                    metadata.keys,
+                    metadata.req_context,
+                    completed_job.success,
+                )
+                req_id = metadata.req_context.req_id
+                plan = self._promotion_plans.get(req_id)
+                if plan is None:
+                    continue
+                if not completed_job.success:
+                    self._release_promotion_plan(req_id, "ssd_load_failed")
+                    self._mark_promotion_bypass(req_id, "ssd_load_failed")
+                    continue
+                ready = [
+                    key
+                    for key in metadata.keys
+                    if self.primary_tier.lookup(key, metadata.req_context) is True
+                ]
+                if len(ready) != len(metadata.keys):
+                    self._release_promotion_plan(req_id, "incomplete_ssd_load")
+                    self._mark_promotion_bypass(req_id, "incomplete_ssd_load")
+                    continue
+                new_pins = [key for key in ready if key not in plan.pinned_keys]
+                if new_pins:
+                    self.primary_tier.prepare_read(new_pins, metadata.req_context)
+                    plan.pinned_keys.update(new_pins)
+                plan.pending_keys.difference_update(ready)
+                plan.last_progress_ns = time.monotonic_ns()
+                plan.max_ready_blocks = max(
+                    plan.max_ready_blocks,
+                    len(plan.pinned_keys),
+                )
+                self._saver_metrics.record(
+                    "promotion_job_completed",
+                    success=True,
+                    blocks=len(ready),
+                    pending_blocks=len(plan.pending_keys),
+                )
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
         self._coordinator.observe_lookup(key, req_context.req_id)
         req_id = req_context.req_id
         now_ns = time.monotonic_ns()
+        self._maybe_process_finished_jobs()
         if req_id in self._promotion_bypass:
             result: bool | None = False
-        elif (
-            self._promotion_owner is None
-            and (
-                now_ns < self._promotion_backoff_until_ns
-                or self._coordinator.active_request_count() > 1
-            )
-        ):
-            self._maybe_process_finished_jobs()
-            result = self.primary_tier.lookup(key, req_context)
-            if result is not True:
-                self._promotion_bypass.add(req_id)
-                result = False
-                reason = (
-                    "contention_backoff"
-                    if now_ns < self._promotion_backoff_until_ns
-                    else "concurrent_requests"
-                )
-                self._saver_metrics.record(
-                    "promotion_backpressure_fallback",
-                    success=True,
-                    reason=reason,
-                    active_requests=self._coordinator.active_request_count(),
-                    remaining_s=max(
-                        0.0,
-                        (self._promotion_backoff_until_ns - now_ns) / 1e9,
-                    ),
-                )
-        elif self._promotion_owner not in {None, req_id}:
-            # vLLM requires every block in a matched prefix to be resident in
-            # the CPU primary tier at the same time. Concurrent SSD promotions
-            # can otherwise evict one another forever when their combined
-            # working set exceeds that tier. Preserve any existing CPU hit,
-            # but fail open to recomputation before starting another promotion.
-            self._maybe_process_finished_jobs()
-            result = self.primary_tier.lookup(key, req_context)
-            if result is not True:
-                result = False
-                if req_id not in self._contention_reported:
-                    self._contention_reported.add(req_id)
-                    self._promotion_contender_count += 1
-                    self._saver_metrics.record(
-                        "promotion_contention_fallback",
-                        success=True,
-                        reason="promotion_owner_active",
-                    )
         else:
-            result = super().lookup(key, req_context)
-            if result is None:
-                if self._promotion_owner is None:
-                    self._promotion_owner = req_id
-                    self._promotion_started_ns = now_ns
-                    self._promotion_last_progress_ns = now_ns
-                    self._promotion_max_ready = 0
-                    self._promotion_ready_this_step = 0
-                    self._promotion_pending_this_step = True
-                    self._promotion_contender_count = 0
-                    self._saver_metrics.record(
-                        "promotion_owner_acquired",
-                        success=True,
-                    )
-                else:
-                    self._promotion_pending_this_step = True
+            plan = self._promotion_plans.get(req_id)
+            result = self.primary_tier.lookup(key, req_context)
+            if plan is not None and key in plan.prefix_keys:
                 if (
-                    self._promotion_owner == req_id
-                    and now_ns - self._promotion_last_progress_ns
+                    result is not True
+                    and now_ns - plan.last_progress_ns
                     >= self._promotion_stall_timeout_ns
                 ):
-                    self._promotion_bypass.add(req_id)
+                    self._release_promotion_plan(req_id, "stall_fallback", now_ns=now_ns)
+                    self._mark_promotion_bypass(req_id, "stall_fallback")
                     result = False
-                    self._saver_metrics.record(
-                        "promotion_stall_fallback",
-                        success=True,
-                        elapsed_s=(now_ns - self._promotion_started_ns) / 1e9,
-                        max_ready_blocks=self._promotion_max_ready,
-                    )
-                    self._release_promotion_owner("stall_fallback", now_ns=now_ns)
-            elif result is True and self._promotion_owner == req_id:
-                self._pin_promotion_key(key, req_context)
-                self._promotion_ready_this_step += 1
+                elif result is False:
+                    self._release_promotion_plan(req_id, "reserved_block_lost")
+                    self._mark_promotion_bypass(req_id, "reserved_block_lost")
+            elif result is True:
+                scan = self._scan_for(req_context)
+                self._append_scan_key(scan, key)
+                scan.ready_keys.add(key)
+            elif result is None:
+                scan = self._queue_scan(req_context)
+                self._append_scan_key(scan, key)
+                scan.waiting = True
+            else:
+                any_none = False
+                found_tier = None
+                for tier in self.secondary_tiers:
+                    lookup_for_plan = getattr(tier, "lookup_for_plan", tier.lookup)
+                    tier_result = lookup_for_plan(key, req_context)
+                    if tier_result is True:
+                        found_tier = tier
+                        break
+                    if tier_result is None:
+                        any_none = True
+                if found_tier is not None:
+                    scan = self._queue_scan(req_context)
+                    self._append_scan_key(scan, key)
+                    scan.missing_by_tier.setdefault(found_tier, []).append(key)
+                    result = None
+                elif any_none:
+                    scan = self._queue_scan(req_context)
+                    self._append_scan_key(scan, key)
+                    scan.waiting = True
+                    result = None
+                else:
+                    result = False
         self._saver_metrics.record(
             "external_lookup",
             ready=result is True,
@@ -365,16 +433,194 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         return result
 
+    def _reserved_prefix_keys(self) -> set[OffloadKey]:
+        return {
+            key
+            for plan in self._promotion_plans.values()
+            for key in plan.prefix_keys
+        }
+
+    def _tier_read_slot_available(self, tier: Any) -> bool:
+        stats = tier.stats() if hasattr(tier, "stats") else {}
+        pending = int(stats.get("pending_read_jobs", 0) or 0)
+        maximum = int(stats.get("max_pending_read_jobs", self._promotion_max_owners))
+        return pending < max(1, maximum)
+
+    def _reserve_scan(self, scan: _PromotionScan, now_ns: int) -> bool:
+        req_id = scan.req_context.req_id
+        existing = self._promotion_plans.get(req_id)
+        prefix_keys = set(scan.keys)
+        missing_by_tier = {
+            tier: list(dict.fromkeys(keys))
+            for tier, keys in scan.missing_by_tier.items()
+            if keys
+        }
+        missing_keys = list(
+            dict.fromkeys(
+                key for keys in missing_by_tier.values() for key in keys
+            )
+        )
+        if not missing_keys or scan.waiting:
+            return False
+
+        capacity = getattr(self.primary_tier, "capacity_blocks", 0)
+        reserve_limit = max(1, int(capacity * self._promotion_reserve_ratio))
+        combined = self._reserved_prefix_keys() | prefix_keys
+        if existing is not None:
+            combined |= existing.prefix_keys
+        if len(prefix_keys | (existing.prefix_keys if existing else set())) > reserve_limit:
+            self._mark_promotion_bypass(req_id, "prefix_exceeds_cpu_reserve")
+            return True
+        if existing is None and len(self._promotion_plans) >= self._promotion_max_owners:
+            return False
+        if len(combined) > reserve_limit:
+            return False
+        if any(not self._tier_read_slot_available(tier) for tier in missing_by_tier):
+            return False
+
+        saved_tokens = (
+            len({bytes(key[:-4]) for key in missing_keys})
+            * self._saver_hash_block_size
+        )
+        decision = self._coordinator.decide_load(
+            missing_keys[0],
+            saved_tokens=saved_tokens,
+            req_id=req_id,
+        )
+        if not decision.admit:
+            self._mark_promotion_bypass(req_id, f"policy_{decision.reason}")
+            return True
+
+        already_pinned = existing.pinned_keys if existing is not None else set()
+        ready_keys = [
+            key
+            for key in scan.ready_keys
+            if key not in already_pinned
+            and self.primary_tier.lookup(key, scan.req_context) is True
+        ]
+        if ready_keys:
+            self.primary_tier.prepare_read(ready_keys, scan.req_context)
+        reserve = (
+            self.primary_tier.reserve_promotion(missing_keys, scan.req_context)
+            if isinstance(self.primary_tier, SAVERPrimaryTierOffloadingManager)
+            else self.primary_tier.prepare_write(missing_keys, scan.req_context)
+        )
+        if reserve is None:
+            if ready_keys:
+                self.primary_tier.complete_read(ready_keys, scan.req_context)
+            self._saver_metrics.record(
+                "promotion_reservation_wait",
+                success=True,
+                reason="cpu_allocation_unavailable",
+                prefix_blocks=len(prefix_keys),
+                missing_blocks=len(missing_keys),
+            )
+            return False
+
+        allocated = list(reserve.keys_to_store)
+        if set(allocated) != set(missing_keys):
+            if allocated:
+                self.primary_tier.complete_write(
+                    allocated,
+                    scan.req_context,
+                    False,
+                )
+            if ready_keys:
+                self.primary_tier.complete_read(ready_keys, scan.req_context)
+            self._mark_promotion_bypass(req_id, "reservation_contract_mismatch")
+            return True
+        assert isinstance(reserve.store_spec, CPULoadStoreSpec)
+        block_ids = dict(zip(allocated, reserve.store_spec.block_ids))
+
+        if existing is None:
+            plan = _PromotionPlan(
+                req_context=scan.req_context,
+                prefix_keys=set(prefix_keys),
+                pinned_keys=set(ready_keys),
+                pending_keys=set(missing_keys),
+                started_ns=now_ns,
+                last_progress_ns=now_ns,
+                max_ready_blocks=len(ready_keys),
+            )
+            self._promotion_plans[req_id] = plan
+        else:
+            plan = existing
+            plan.prefix_keys.update(prefix_keys)
+            plan.pinned_keys.update(ready_keys)
+            plan.pending_keys.update(missing_keys)
+
+        for tier, tier_keys in missing_by_tier.items():
+            job_id = self._next_job_id()
+            metadata = JobMetadata(
+                job_id=job_id,
+                keys=tier_keys,
+                block_ids=np.asarray(
+                    [block_ids[key] for key in tier_keys],
+                    dtype=np.int64,
+                ),
+                is_promotion=True,
+                req_context=scan.req_context,
+            )
+            self._transfer_jobs[job_id] = metadata
+            tier.submit_load(metadata)
+
+        self._promotion_queue.pop(req_id, None)
+        self._promotion_wait_started_ns.pop(req_id, None)
+        self._saver_metrics.record(
+            "promotion_plan_reserved",
+            success=True,
+            prefix_blocks=len(plan.prefix_keys),
+            missing_blocks=len(missing_keys),
+            pinned_blocks=len(plan.pinned_keys),
+            active_owners=len(self._promotion_plans),
+            reserve_limit_blocks=reserve_limit,
+            recompute_cost_us=self._coordinator.estimate_recompute_cost_us(
+                req_id, saved_tokens
+            ),
+            load_cost_us=self._coordinator.estimate_load_cost_us(len(missing_keys)),
+        )
+        return True
+
+    def _finalize_promotion_scans(self) -> None:
+        now_ns = time.monotonic_ns()
+        for req_id, plan in list(self._promotion_plans.items()):
+            if now_ns - plan.last_progress_ns >= self._promotion_stall_timeout_ns:
+                self._release_promotion_plan(
+                    req_id,
+                    "owner_stall_fallback",
+                    now_ns=now_ns,
+                )
+                self._mark_promotion_bypass(req_id, "owner_stall_fallback")
+        for req_id in list(self._promotion_queue):
+            scan = self._promotion_scans.get(req_id)
+            if scan is None:
+                continue
+            started_ns = self._promotion_wait_started_ns.get(req_id, now_ns)
+            if now_ns - started_ns >= self._promotion_stall_timeout_ns:
+                if req_id in self._promotion_plans:
+                    self._release_promotion_plan(req_id, "queue_stall_fallback")
+                self._mark_promotion_bypass(req_id, "queue_stall_fallback")
+                continue
+            if self._reserve_scan(scan, now_ns):
+                self._promotion_scans.pop(req_id, None)
+        self._promotion_scans.clear()
+
     def on_schedule_end(self) -> None:
-        super().on_schedule_end()
-        if self._promotion_owner is not None:
-            if self._promotion_ready_this_step > self._promotion_max_ready:
-                self._promotion_max_ready = self._promotion_ready_this_step
-                self._promotion_last_progress_ns = time.monotonic_ns()
-            self._promotion_ready_this_step = 0
-            self._promotion_pending_this_step = False
+        self._maybe_process_finished_jobs()
+        self._finalize_promotion_scans()
+        self._processed_jobs_this_step = False
+        self._flush_pending_promotions()
+        for tier in self.secondary_tiers:
+            tier.on_schedule_end()
         self._submit_deferred_backing()
         self._coordinator.advance_step()
+
+    def on_new_request(self, req_context: ReqContext):
+        self._coordinator.observe_recompute_profile(
+            req_context.req_id,
+            req_context.kv_transfer_params,
+        )
+        return super().on_new_request(req_context)
 
     def prepare_load(
         self,
@@ -384,13 +630,16 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         try:
             spec = super().prepare_load(keys, req_context)
         except Exception:
-            if self._promotion_owner == req_context.req_id:
-                self._release_promotion_owner("gpu_load_prepare_failed")
+            if req_context.req_id in self._promotion_plans:
+                self._release_promotion_plan(
+                    req_context.req_id,
+                    "gpu_load_prepare_failed",
+                )
             raise
-        if self._promotion_owner == req_context.req_id:
+        if req_context.req_id in self._promotion_plans:
             # prepare_load has acquired the normal GPU-transfer references, so
             # the temporary prefix-assembly pins can now be released safely.
-            self._release_promotion_owner("gpu_load_prepared")
+            self._release_promotion_plan(req_context.req_id, "gpu_load_prepared")
         return spec
 
     def complete_store(
@@ -466,12 +715,14 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         req_id = req_context.req_id
         super().on_request_finished(req_context)
         self._promotion_bypass.discard(req_id)
-        self._contention_reported.discard(req_id)
-        if self._promotion_owner == req_id:
-            self._release_promotion_owner("request_finished")
+        self._promotion_queue.pop(req_id, None)
+        self._promotion_wait_started_ns.pop(req_id, None)
+        self._promotion_scans.pop(req_id, None)
+        if req_id in self._promotion_plans:
+            self._release_promotion_plan(req_id, "request_finished")
 
     def shutdown(self) -> None:
-        if self._promotion_owner is not None:
-            self._release_promotion_owner("shutdown")
+        for req_id in list(self._promotion_plans):
+            self._release_promotion_plan(req_id, "shutdown")
         self._coordinator.emit_feature_summary()
         super().shutdown()

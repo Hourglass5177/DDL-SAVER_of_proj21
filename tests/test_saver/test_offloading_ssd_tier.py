@@ -404,6 +404,7 @@ def test_policy_can_reject_ssd_load_without_deleting_valid_payload(tmp_path):
     reader = _tier(tmp_path, rows, coordinator=coordinator)
 
     assert reader.namespace_id == namespace_id
+    assert reader.lookup_for_plan(key, ReqContext("planned")) is True
     assert reader.lookup(key, ReqContext("rejected")) is False
     assert reader.stats()["blocks"] == 1
     assert coordinator.snapshot(key).ssd_resident

@@ -182,6 +182,51 @@ def test_vllm_command_fixes_trace_arrivals_and_generation(tmp_path):
     assert command[command.index("--metric-percentiles") + 1] == "50,95,99"
 
 
+def test_vllm_command_injects_measured_recompute_profile_only_for_saver(tmp_path):
+    args = Namespace(
+        served_model_name="model",
+        model_path="/model",
+        num_prefixes=8,
+        context_len=2048,
+        suffix_len=128,
+        output_len=32,
+        num_prompts=64,
+        num_warmups=4,
+        max_concurrency=16,
+        seed=42,
+        ttft_slo_ms=1000.0,
+        e2e_slo_ms=5000.0,
+        _saver_recompute_profile={
+            "saver_recompute_cost_us": 123_000.0,
+            "saver_recompute_tokens": 2048,
+            "saver_recompute_source": "qualified_gate_cold_ttft",
+        },
+    )
+
+    saver = _build_vllm_bench_command(
+        args,
+        mode="saver-offload",
+        offered_rps=2.0,
+        attempt=1,
+        port=19000,
+        run_dir=Path(tmp_path),
+        vllm_cli="vllm",
+    )
+    native = _build_vllm_bench_command(
+        args,
+        mode="native",
+        offered_rps=2.0,
+        attempt=1,
+        port=19001,
+        run_dir=Path(tmp_path),
+        vllm_cli="vllm",
+    )
+
+    body = json.loads(saver[saver.index("--extra-body") + 1])
+    assert body["kv_transfer_params"]["saver_recompute_cost_us"] == 123_000.0
+    assert "--extra-body" not in native
+
+
 def test_point_ssd_cleanup_preserves_marker_and_structured_results(tmp_path):
     ssd = tmp_path / "ssd" / "namespace"
     ssd.mkdir(parents=True)
@@ -234,6 +279,8 @@ def _competition_args(**overrides):
         "mlt_mode": "auto",
         "native_cpu_ops": "auto",
         "mlt_staging_pool_mb": 64.0,
+        "promotion_max_owners": 2,
+        "promotion_reserve_ratio": 1.0,
         "seed": 42,
         "kv_cache_dtype": None,
         "wsl": False,

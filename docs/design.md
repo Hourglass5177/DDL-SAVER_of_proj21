@@ -50,21 +50,19 @@ SSD执行器把load/store拆成完整块任务，读写worker按当前进程CPU 
 
 vLLM要求一个外部prefix的全部block同时在CPU primary ready后才会提交GPU load。当多个
 请求的promotion总工作集超过CPU池时，直接并发promotion可能互相驱逐并活锁。SAVER
-使用单请求promotion owner串行组装SSD前缀；组装期间，每个已恢复的CPU block都通过
-vLLM `prepare_read`/`complete_read`生命周期持有临时引用，避免后续promotion或GPU→CPU
-store在完整prefix ready前将其再次驱逐。只有正式`prepare_load`已经为CPU→GPU传输取得
-常规引用后才释放临时引用和owner，不等待请求decode结束；准备GPU load失败、请求结束、
-超时或shutdown也必须成对释放临时引用。竞争请求保留已有CPU命中，其余部分按cache
-miss重算。owner长期没有ready块进展时同样fail-open重算。两类fallback有独立事件且
-不计external hit，避免用无限`deferred`换取虚假命中率。如果owner组装期间出现真实
-竞争，释放时按本次owner实际用时和竞争请求数设置有界自适应backoff；backoff期间保留
-已在CPU ready的命中，但新的SSD promotion fail-open重算。无竞争的低压力运行不触发
-该门禁，避免用固定设备或固定上下文阈值冒充成本模型。
+在一次scheduler lookup step内先收集一个请求从起点到首个真实miss之间的完整prefix，
+不再逐块边查边分配。step结束时先用`prepare_read`临时pin住已在CPU ready的块，再用
+primary的批量`prepare_store`一次性为全部SSD缺失块分配空间；候选不足时该调用不做部分
+逐出，已加的临时引用也立即回滚。SSD job成功后在完成回调内立刻pin住新恢复块，直到正式
+`prepare_load`已经取得CPU→GPU常规引用；准备失败、请求结束、超时和shutdown均成对释放。
 
-当前单owner实现只在scheduler观测到不超过一个活跃请求时新启SSD promotion。存在并发
-请求时仍返回CPU ready块，但SSD miss按独立backpressure事件转为重算，避免在已有GPU
-队列积压时串行组装整段prefix。该限制是P0过载保护，不代表多请求恢复能力的最终上限；
-只有实现按prefix工作集预留CPU容量的多owner协议并通过并发矩阵后才能放宽。
+promotion允许多个请求owner，但同时受三层硬预算约束：`promotion_max_owners`、SSD实际
+`max_pending_read_jobs`以及所有活跃prefix物理block并集不超过CPU primary的
+`promotion_reserve_ratio`。等待请求使用FIFO有界队列；单prefix本身超过预算时立即
+fail-open重算，暂时无owner/CPU/I/O额度时等待，超过`promotion_stall_timeout_s`后重算。
+共享的在飞block只等待原owner完成，不重复读取。fallback不计external hit，也不会用无限
+`deferred`换取虚假命中率。默认owner上限为2、CPU预留比例为1.0；它们是能力上限而非
+固定并发承诺，实际能否并行仍由本次prefix几何和SSD队列决定。
 
 namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑、vLLM/LMCache版本、prefix hash算法、Python hash seed身份和SSD持久化模式。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。显式`--saver-ssd-root`表示跨服务restart模式，runner在server进程启动前固定`PYTHONHASHSEED`；没有稳定seed的随机Python hash只能用于run-scoped目录，不能复用旧索引。
 
@@ -96,7 +94,7 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 - replacement policy必须遵守vLLM ref count和protected key，候选不足时返回`None`，不得部分逐出。
 - store decision同时表达CPU admission和可选SSD backing；load decision只控制本次promotion。策略不能直接改payload、索引、ref count或任务完成状态。
 - `policy_mode=saver`接入Ghost/乘法权重ranking；只有物理逐出才登记ghost，之后真实ready才产生反馈。异常或选择结果非法时确定性回退LRU。
-- 八维position/dependency/access/recency/shared/ref/complete均已有scheduler真实来源；`complete`不再是死特征。APC覆盖和同key重算成本仍不可用，必须保持`None`。策略收益尚未验收，当前三级链路正确性不依赖策略收益结论。
+- 八维position/dependency/access/recency/shared/ref/complete均已有scheduler真实来源；`complete`不再是死特征。请求可携带同context冷态TTFT实测成本，scheduler按物理可复用tokens缩放后与成功SSD load的每block EWMA比较；画像缺失或无成功load样本时对应字段保持`None`。APC同请求覆盖仍不可用。策略收益尚未验收，当前三级链路正确性不依赖策略收益结论。
 
 ## 指标语义
 

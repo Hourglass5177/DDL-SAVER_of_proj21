@@ -108,6 +108,52 @@ def test_workload_validation_records_both_cached_boundaries(monkeypatch):
     assert result["validation"]["cold_matches_reference"] is False
 
 
+def test_workload_passes_measured_cold_ttft_to_later_saver_requests(monkeypatch):
+    workload = SAVERWorkload(
+        name="recompute-calibration",
+        target_prompt="target",
+        phases=[
+            WorkloadPhase("warmup", ["target"], [0]),
+            WorkloadPhase("recovery", ["target"], [1], validate_output=True),
+        ],
+    )
+    received = []
+
+    async def fake_send_request(*_args, **kwargs):
+        received.append(kwargs.get("kv_transfer_params"))
+        return {
+            "success": True,
+            "output_text": "answer",
+            "cached_tokens": 0 if len(received) == 1 else 96,
+            "prompt_tokens": 100,
+            "output_tokens": 8,
+            "ttft_s": 0.02,
+            "e2el_s": 0.03,
+        }
+
+    class Metrics:
+        def record_request(self, **_kwargs):
+            return None
+
+    monkeypatch.setattr(saver_bench, "_send_request", fake_send_request)
+    result = asyncio.run(
+        _run_workload_phases(
+            None,
+            "http://unused",
+            workload,
+            "model",
+            8,
+            Metrics(),
+            enable_recompute_profile=True,
+        )
+    )
+
+    assert received[0] is None
+    assert received[1]["saver_recompute_cost_us"] == pytest.approx(20_000.0)
+    assert received[1]["saver_recompute_tokens"] == 100
+    assert result["recompute_calibration_samples"] == 1
+
+
 def test_working_set_validation_checks_every_replayed_prefix(monkeypatch):
     workload = SAVERWorkload(
         name="working-set-reuse",

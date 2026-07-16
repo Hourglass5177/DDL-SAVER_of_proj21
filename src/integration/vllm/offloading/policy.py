@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable
@@ -41,6 +42,13 @@ class _SignalState:
     ssd_backing_attempts: int = 0
     last_action: str = ""
     last_action_success: bool | None = None
+
+
+@dataclass(frozen=True)
+class _RecomputeProfile:
+    total_cost_us: float
+    token_count: int
+    source: str
 
 
 class SAVERPolicyCoordinator:
@@ -92,6 +100,7 @@ class SAVERPolicyCoordinator:
         self._pending_ssd_write_bytes: int | None = None
         self._ssd_store_cost_us: float | None = None
         self._ssd_load_cost_us: float | None = None
+        self._recompute_profiles: dict[str, _RecomputeProfile] = {}
         self._finished_requests = 0
         self._feature_stats: dict[str, dict[str, float]] = {}
 
@@ -146,6 +155,71 @@ class SAVERPolicyCoordinator:
 
     def observe_lookup(self, key: OffloadKey, req_id: str) -> None:
         self._observe_request_order([key], req_id, self.block_tokens)
+
+    def observe_recompute_profile(
+        self,
+        req_id: str,
+        params: dict[str, Any] | None,
+    ) -> None:
+        """Accept a measured cold-prefill cost carried by the request.
+
+        The benchmark/client owns calibration. The scheduler only accepts a
+        finite positive duration paired with the token count measured by the
+        same cold request, then scales it to the physically reusable prefix.
+        """
+        if req_id in self._recompute_profiles or not params:
+            return
+        raw_cost = params.get("saver_recompute_cost_us")
+        raw_tokens = params.get("saver_recompute_tokens")
+        if raw_cost is None and raw_tokens is None:
+            return
+        valid_cost = (
+            isinstance(raw_cost, (int, float))
+            and not isinstance(raw_cost, bool)
+            and math.isfinite(float(raw_cost))
+            and float(raw_cost) > 0.0
+        )
+        valid_tokens = (
+            isinstance(raw_tokens, int)
+            and not isinstance(raw_tokens, bool)
+            and raw_tokens > 0
+        )
+        if not valid_cost or not valid_tokens:
+            self._record(
+                "recompute_profile_rejected",
+                success=False,
+                request_id=req_id,
+                reason="invalid_cost_or_token_count",
+            )
+            return
+        source = str(params.get("saver_recompute_source") or "request")[:96]
+        profile = _RecomputeProfile(float(raw_cost), int(raw_tokens), source)
+        self._recompute_profiles[req_id] = profile
+        self._record(
+            "recompute_profile_observed",
+            success=True,
+            request_id=req_id,
+            total_cost_us=profile.total_cost_us,
+            token_count=profile.token_count,
+            source=profile.source,
+        )
+
+    def estimate_recompute_cost_us(
+        self,
+        req_id: str,
+        saved_tokens: int,
+    ) -> float | None:
+        profile = self._recompute_profiles.get(req_id)
+        if profile is None or saved_tokens <= 0:
+            return None
+        return profile.total_cost_us * min(saved_tokens, profile.token_count) / max(
+            1, profile.token_count
+        )
+
+    def estimate_load_cost_us(self, block_count: int) -> float | None:
+        if self._ssd_load_cost_us is None or block_count <= 0:
+            return None
+        return self._ssd_load_cost_us * block_count
 
     def _observe_request_order(
         self,
@@ -242,6 +316,7 @@ class SAVERPolicyCoordinator:
         self._lookup_order.pop(req_id, None)
         self._request_positions.pop(req_id, None)
         self._ready_accesses.pop(req_id, None)
+        self._recompute_profiles.pop(req_id, None)
         for key in finished_keys:
             if key in self._states:
                 self.snapshot(key)
@@ -274,19 +349,33 @@ class SAVERPolicyCoordinator:
             stats.get("pending_write_bytes", 0) or 0
         )
 
-    def record_ssd_latency(self, direction: str, latency_us: float) -> None:
+    def record_ssd_latency(
+        self,
+        direction: str,
+        latency_us: float,
+        *,
+        blocks: int = 1,
+    ) -> None:
         if direction not in {"load", "store"} or latency_us < 0:
             return
+        per_block_us = float(latency_us) / max(1, int(blocks))
         attribute = (
             "_ssd_load_cost_us" if direction == "load" else "_ssd_store_cost_us"
         )
         current = getattr(self, attribute)
         if current is None:
-            setattr(self, attribute, float(latency_us))
+            setattr(self, attribute, per_block_us)
         else:
-            setattr(self, attribute, 0.8 * current + 0.2 * float(latency_us))
+            setattr(self, attribute, 0.8 * current + 0.2 * per_block_us)
 
-    def snapshot(self, key: OffloadKey, *, ref_count: int = 0) -> PolicySignals:
+    def snapshot(
+        self,
+        key: OffloadKey,
+        *,
+        ref_count: int = 0,
+        recompute_cost_us: float | None = None,
+        load_cost_us: float | None = None,
+    ) -> PolicySignals:
         state = self._state(key)
         active_dependencies = [
             len(self._lookup_order.get(req_id, ())) - position - 1
@@ -319,7 +408,10 @@ class SAVERPolicyCoordinator:
             pending_ssd_write_jobs=self._pending_ssd_write_jobs,
             pending_ssd_write_bytes=self._pending_ssd_write_bytes,
             ssd_store_cost_us=self._ssd_store_cost_us,
-            load_cost_us=self._ssd_load_cost_us,
+            recompute_cost_us=recompute_cost_us,
+            load_cost_us=(
+                self._ssd_load_cost_us if load_cost_us is None else load_cost_us
+            ),
             last_action=state.last_action,
             last_action_success=state.last_action_success,
         )
@@ -377,8 +469,23 @@ class SAVERPolicyCoordinator:
         self._record_decision(key, decision, signals)
         return decision
 
-    def decide_load(self, key: OffloadKey, *, saved_tokens: int) -> SAVERDecision:
-        signals = self.snapshot(key)
+    def decide_load(
+        self,
+        key: OffloadKey,
+        *,
+        saved_tokens: int,
+        req_id: str | None = None,
+    ) -> SAVERDecision:
+        block_count = max(1, math.ceil(saved_tokens / self.block_tokens))
+        signals = self.snapshot(
+            key,
+            recompute_cost_us=(
+                self.estimate_recompute_cost_us(req_id, saved_tokens)
+                if req_id is not None
+                else None
+            ),
+            load_cost_us=self.estimate_load_cost_us(block_count),
+        )
         try:
             decision = self.engine.decide_load(signals, saved_tokens=saved_tokens)
             if decision.action != "load":
@@ -597,6 +704,7 @@ class SAVERPolicyCoordinator:
         self._store_decisions.clear()
         self._eviction_meta.clear()
         self._urgent_backing.clear()
+        self._recompute_profiles.clear()
         self._feature_stats.clear()
         self.eviction_engine.ghosts.clear()
 
@@ -701,6 +809,8 @@ class SAVERPolicyCoordinator:
             ),
             score=decision.score,
             reason=decision.reason,
+            recompute_cost_us=signals.recompute_cost_us,
+            load_cost_us=signals.load_cost_us,
             unavailable_fields=unavailable,
         )
 

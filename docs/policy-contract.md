@@ -53,12 +53,12 @@ primary admission    CPU replacement     SSD backing/load gate
 | `pending_ssd_write_jobs` | 当前未回收的SSD写入任务数 | SSD启用时可用 |
 | `pending_ssd_write_bytes` | 已为异步写任务预留、尚未回收的payload估算字节 | SSD启用时可用 |
 | `ssd_store_cost_us` | SSD store job wall latency的EWMA | 首次store完成前不可用 |
-| `load_cost_us` | 成功或失败 SSD load job 的 EWMA wall latency | 首次load前不可用 |
-| `recompute_cost_us` | 同一 key 的可比重算成本 | 尚不可用 |
+| `load_cost_us` | 成功SSD load job按完成block归一后的EWMA，在请求级按候选物理block数聚合 | 首次成功load前不可用 |
+| `recompute_cost_us` | 同model/context的cold TTFT实测画像，按本次物理可复用tokens缩放 | 请求未携带有效画像时不可用 |
 | `apc_tokens` | vLLM APC 对同一请求的物理覆盖 tokens | 尚不可用 |
 | `last_action` / `last_action_success` | 最近 store/load/evict/SSD store 动作及完成状态 | 可用 |
 
-策略必须显式处理 `None`。当前 load gate 在 APC 和成本不可用时保持正确性优先，允许已校验的外部块恢复；不得把未知重算成本当成 0 后错误拒绝全部 SSD load。
+策略必须显式处理 `None`。当前 load gate 在 APC 和成本不可用时保持正确性优先，允许已校验的外部块恢复；不得把未知重算成本当成 0 后错误拒绝全部 SSD load。重算画像通过请求`kv_transfer_params`携带`saver_recompute_cost_us`、`saver_recompute_tokens`和`saver_recompute_source`；duration和tokens必须有限且为正，正式benchmark只接受同context资格门禁的cold样本。SSD catalog逐块探测不做成本准入，完整prefix收集后才以聚合成本决策一次，避免固定margin被逐块重复放大。
 
 ## 3. 决策合同
 
@@ -101,7 +101,7 @@ primary admission    CPU replacement     SSD backing/load gate
 
 run-scoped JSONL 至少包含：
 
-- `policy_decision`：action、accepted、target/backing tier、reason、不可用字段。
+- `policy_decision`：action、accepted、target/backing tier、reason、`recompute_cost_us`、`load_cost_us`和不可用字段。
 - `policy_feedback`：access、reuse、ghost hit、eviction 和 load result。
 - `policy_weight_update`：更新前后分组权重。
 - `policy_fallback`：异常或非法结果的回退原因。

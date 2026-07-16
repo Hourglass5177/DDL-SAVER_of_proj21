@@ -454,7 +454,7 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 
 ### 当前不足
 
-1. **性能仍未达标**：C++主机页快路径使2048 context、2 RPS单点的SAVER请求吞吐达到1.946 RPS、goodput达到1.703 RPS，较改造前分别提高约4.4%和12.4%，但SLO通过率仍只有87.5%，p95 TTFT为1884 ms。4096 context同压力下单owner并发门禁阻止了SSD promotion，SLO率降至6.25%。这些是定位用单次诊断，不是正式性能结论；prefix容量预留和有界多owner是下一数据层P0。详见`docs/analysis/2026-07-17-native-cpu-fast-path.md`。
+1. **性能仍未达标**：历史C++主机页快路径点在2048 context、2 RPS下达到1.946 RPS请求吞吐、1.703 RPS goodput和87.5% SLO率；4096点因当时单owner并发门禁无SSD promotion而仅6.25% SLO率。当前实现已改为完整prefix原子CPU预留、联合容量/SSD队列约束的有界多owner，并接入真实cold TTFT重算成本，但目前只有315项单测和WSL正确性smoke，尚未形成当前提交的原生2048/4096性能结论。历史数值只用于定位，详见`docs/analysis/2026-07-17-native-cpu-fast-path.md`。
 2. **SSD故障覆盖仍不完整**：clean原生Linux已通过跨服务复用、定点checksum corruption、ENOSPC、publish窗口错误和load取消门禁，但仍缺真实short-write、进程crash、queue saturation和NVMe长压证据。
 3. **进程拓扑待验收**：新主路径使用vLLM shared offload region，不再依赖legacy tensor单例；多进程、多GPU、TP/PP和多KV group仍缺正式矩阵。
 4. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。

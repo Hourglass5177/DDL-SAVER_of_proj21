@@ -677,7 +677,13 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             self._reserved_bytes += required
             return True, (time.perf_counter_ns() - started_ns) / 1_000.0
 
-    def lookup(self, key: OffloadKey, req_context: ReqContext | None = None) -> bool | None:
+    def _lookup(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext | None,
+        *,
+        apply_policy: bool,
+    ) -> bool | None:
         key_text = _key_text(key)
         with self._lock:
             row = self._db.execute(
@@ -697,14 +703,33 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             if self._coordinator is not None:
                 self._coordinator.observe_ssd_resident(key)
                 self._coordinator.update_ssd_stats(self.stats())
-                decision = self._coordinator.decide_load(
-                    key,
-                    saved_tokens=self._coordinator.block_tokens,
-                )
-                if not decision.admit:
-                    return False
+                if apply_policy:
+                    decision = self._coordinator.decide_load(
+                        key,
+                        saved_tokens=self._coordinator.block_tokens,
+                        req_id=(
+                            req_context.req_id if req_context is not None else None
+                        ),
+                    )
+                    if not decision.admit:
+                        return False
             self._record_access_locked(key_text, time.time_ns())
             return True
+
+    def lookup(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext | None = None,
+    ) -> bool | None:
+        return self._lookup(key, req_context, apply_policy=True)
+
+    def lookup_for_plan(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext | None = None,
+    ) -> bool | None:
+        """Check physical residency; request-level admission happens in manager."""
+        return self._lookup(key, req_context, apply_policy=False)
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         return RequestOffloadingContext()
@@ -1459,10 +1484,12 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                             pending.keys.values(),
                             success=outcome.success,
                         )
-                    self._coordinator.record_ssd_latency(
-                        pending.direction,
-                        latency_s * 1_000_000.0,
-                    )
+                    if outcome.success and outcome.completed_blocks > 0:
+                        self._coordinator.record_ssd_latency(
+                            pending.direction,
+                            latency_s * 1_000_000.0,
+                            blocks=outcome.completed_blocks,
+                        )
                     self._coordinator.update_ssd_stats(self.stats())
                 self._metrics.record(
                     f"ssd_{pending.direction}_complete",
@@ -1501,6 +1528,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 "reserved_bytes": self._reserved_bytes,
                 "pending_jobs": len(self._jobs),
                 "pending_read_jobs": pending_reads,
+                "max_pending_read_jobs": self._max_pending_read_jobs,
                 "pending_write_jobs": pending_writes,
                 "pending_write_bytes": self._reserved_bytes,
                 "queued_read_blocks": queued_reads,

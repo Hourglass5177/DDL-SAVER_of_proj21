@@ -56,6 +56,8 @@ _ALLOWED_EXTRA_CONFIG = {
     "ssd_backing_step_bytes",
     "ssd_backing_retry_limit",
     "promotion_stall_timeout_s",
+    "promotion_max_owners",
+    "promotion_reserve_ratio",
     "metrics_dir",
     "metrics_run_id",
     "metrics_mode",
@@ -129,6 +131,18 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         )
         if self.promotion_stall_timeout_s <= 0:
             raise ValueError("promotion_stall_timeout_s must be positive")
+        self.promotion_max_owners = int(
+            self.extra_config.get("promotion_max_owners", 2)
+        )
+        self.promotion_reserve_ratio = float(
+            self.extra_config.get("promotion_reserve_ratio", 1.0)
+        )
+        if self.promotion_max_owners <= 0:
+            raise ValueError("promotion_max_owners must be positive")
+        if not 0.0 < self.promotion_reserve_ratio <= 1.0:
+            raise ValueError(
+                "promotion_reserve_ratio must satisfy 0 < ratio <= 1"
+            )
         self.ssd_backing_mode = str(
             self.extra_config.get("ssd_backing_mode", "deferred")
         ).lower()
@@ -310,6 +324,8 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             metrics_mode=metrics_mode,
             hash_block_size=self.hash_block_size,
             promotion_stall_timeout_s=self.promotion_stall_timeout_s,
+            promotion_max_owners=self.promotion_max_owners,
+            promotion_reserve_ratio=self.promotion_reserve_ratio,
             backing_mode=self.ssd_backing_mode,
             backing_high_watermark=self.ssd_backing_high_watermark,
             backing_low_watermark=self.ssd_backing_low_watermark,
