@@ -5,7 +5,7 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-当前代码能力、已关闭问题和 AutoDL 留项以[决赛高级计划](docs/advanced_plan.md)、[系统审计](docs/analysis/2026-07-13-system-audit.md)、[clean P0 原生复验](docs/analysis/2026-07-14-native-p0-clean-rerun.md)、[MLT auto双向硬门禁](docs/analysis/2026-07-14-native-auto-strict-gate.md)和[原生策略/故障门禁](docs/analysis/2026-07-14-native-policy-and-fault-gates.md)为准。commit `60426bc` 的clean原生工件确认了`auto`双向MLT三级闭环、`multi_round` Ghost/FTRL真实反馈，以及ENOSPC、发布窗口错误和load取消的定点故障语义；这些仍不构成性能收益、多模型或多拓扑证据。
+当前代码能力、已关闭问题和原生Linux留项以[决赛高级计划](docs/advanced_plan.md)、[系统审计](docs/analysis/2026-07-13-system-audit.md)、[原生策略/故障门禁](docs/analysis/2026-07-14-native-policy-and-fault-gates.md)、[数据路径性能整改](docs/analysis/2026-07-16-data-path-performance-remediation.md)和[MLT主机页快路径](docs/analysis/2026-07-17-native-cpu-fast-path.md)为准。三级、MLT和故障门禁已有真实物理证据，但这些仍不构成正式性能收益、多模型或多拓扑证据。
 
 **队伍名：** MustSaveDDL，华中科技大学
 
@@ -29,7 +29,7 @@ DDL-SAVER围绕这个要求实现了四个核心能力：
 - 透明集成：使用vLLM内置`OffloadingConnector`加载out-of-tree `SAVEROffloadingSpec`，不修改vLLM源码。
 - 三级存储：在GPU显存、CPU页锁定内存和SSD之间跟踪、迁移和回填KVblock。
 - 策略引擎：使用8维可解释特征、Ghost队列和FTRL**在线学习**决定准入、保护、驱逐和降级。
-- 数据面优化：复用vLLM canonical shared offload region，并以能力门禁接入LMCache-derived MLT；不满足门禁时使用可观测的安全fallback。
+- 数据面优化：复用vLLM canonical shared offload region，以能力门禁接入LMCache-derived MLT，并用独立C++主机页pack/unpack与有界staging池降低Python热循环开销；不满足门禁时使用可观测的安全fallback。
 
 当前主线是`src/integration/vllm/offloading/`中的`SAVEROffloadingSpec`，runner模式为`saver-offload`。它复用vLLM公开的canonical CPU offload和tiering生命周期，自研完整块SSD后端、命名空间、准入/替换适配和run-scoped telemetry，并以LMCache的`multi_layer_kv_transfer`作为门禁优化。旧`SAVERConnectorV2`保留为`saver-v2-legacy`历史兼容和压缩实验路径，不再承接新的数据面功能。
 
@@ -90,7 +90,7 @@ src/saver/
 
 ### 3.2数据面
 
-CPU主层使用vLLM `SharedOffloadRegion`的canonical完整block表示；SSD次层以不可变完整block文件、checksum、SQLite WAL索引和原子发布实现持久化。run-scoped路径按CPU压力延迟backing，跨服务路径保持eager持久化；SSD按完整块并行读写，但load始终在同一job全部校验成功后才提交CPU目标，再通过MLT或安全fallback回填GPU。详细事务和失败行为见`docs/design.md`。
+CPU主层使用vLLM `SharedOffloadRegion`的canonical完整block表示；SSD次层以不可变完整block文件、checksum、SQLite WAL索引和原子发布实现持久化。run-scoped路径按CPU压力延迟backing，跨服务路径保持eager持久化；SSD按完整块并行读写，但load始终在同一job全部校验成功后才提交CPU目标，再通过MLT或安全fallback回填GPU。MLT主机侧重排可由不依赖PyTorch C++ ABI的窄C++共享库执行，状态机、SSD和CUDA生命周期仍由原实现管理。详细事务和失败行为见`docs/design.md`。
 
 ### 3.3策略面
 
@@ -149,7 +149,7 @@ GhostTracker记录真实逐出后的块，并把重访问反馈给分位置组�
 
 ```bash
 python -m pytest tests/test_saver -q
-# 2026-07-16，数据路径性能整改最终保留树的本地与原生Linux回归：302 passed。
+# 2026-07-17，MLT主机页快路径最终树的本地与原生Linux回归：311 passed。
 ```
 
 测试覆盖：
@@ -298,7 +298,7 @@ TTFT/E2E SLO，搜索最大可持续goodput；有效上下文采用固定单请�
 | `src/saver/runtime/` | catalog、movement、admission和policy control plane |
 | `src/saver/engine/` | coordinator和Ghost+FTRL eviction engine |
 | `src/saver/scoring/` | 8维评分特征、GhostTracker、FTRLLearner |
-| `src/saver/dataplane/` | CPU memory store、GPUcopy adapter、LMCache-derived MLT适配 |
+| `src/saver/dataplane/` | CPU memory store、GPUcopy adapter、LMCache-derived MLT适配及可选C++主机页快路径 |
 | `src/saver/storage/` | GPU/CPU/SSDtier和TieredStorageManager |
 | `src/saver/compression/` | KVCache量化压缩实现和质量工具 |
 | `src/saver/telemetry/` | SAVERMetrics指标采集 |
@@ -312,7 +312,6 @@ TTFT/E2E SLO，搜索最大可持续goodput；有效上下文采用固定单请�
 | `docs/references/` | 参考论文和资料 |
 | `third_party/` | 第三方逐文件清单和许可证副本，不存放未审查源码镜像 |
 | `docs/repository-layout.md` | 活跃代码、文档、归档和生成物的维护边界 |
-| `AGENTS.md`、`CLAUDE.md` | 面向协作开发的长期规则和受保护架构边界 |
 | `handoff/` | 已提交的高频交接记录，供队友和编码代理共同使用 |
 | `archive/legacy/` | 早期模拟器、旧策略、旧脚本和历史文档归档 |
 
@@ -320,6 +319,7 @@ TTFT/E2E SLO，搜索最大可持续goodput；有效上下文采用固定单请�
 
 - 本地模型、数据集、临时benchmark结果、`tmp/`、缓存目录和`.pt`权重文件。
 - 本地个人工具配置、凭据、临时运行文件和未清洗的大型原始输出。
+- 各执行环境本地维护的`AGENTS.md`和`CLAUDE.md`；二者由`.gitignore`排除，云端需要更新时通过SSH直接维护。
 
 ## 10.复现入口
 
@@ -446,7 +446,7 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 | 透明集成 | 基于vLLM KVConnectorBase_V1，零源码修改，与现有vLLM生态兼容 |
 | 可解释策略 | 8维可解释评分→Ghost追踪→FTRL在线学习，每个驱逐决策可追溯 |
 | 三级控制面 | 实现GPU、CPU、SSD的目录、迁移和驱逐路径；SSD压力、故障和恢复验证仍是当前重点 |
-| 数据面优化 | packed KV_2LTD布局、multi_layer_kv_transfer、C++批量cudaMemcpyAsync |
+| 数据面优化 | canonical shared region、multi_layer_kv_transfer、窄C++主机页pack/unpack、有界页锁定staging池和安全fallback |
 | KVCache压缩 | 提供KIVI与per-tensor量化实现；压缩比、正确性和性能需在当前提交上重新验证 |
 | 对抗workload | 提供prefix分叉、recency陷阱和一次性噪声等工作负载，用于后续策略消融而非预设收益结论 |
 
@@ -454,7 +454,7 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 
 ### 当前不足
 
-1. **短中上下文性能仍未达标**：统一2 RPS单次诊断中SAVER请求吞吐为1.391 RPS，LMCache-cpu为1.946 RPS。三级恢复真实发生，但全量SSD backing、checksum/编码和队列等待造成明显写放大与长尾；该结果用于定位，不是正式性能结论。详见`docs/analysis/2026-07-16-ssd-hotpath-and-goodput.md`。
+1. **性能仍未达标**：C++主机页快路径使2048 context、2 RPS单点的SAVER请求吞吐达到1.946 RPS、goodput达到1.703 RPS，较改造前分别提高约4.4%和12.4%，但SLO通过率仍只有87.5%，p95 TTFT为1884 ms。4096 context同压力下单owner并发门禁阻止了SSD promotion，SLO率降至6.25%。这些是定位用单次诊断，不是正式性能结论；prefix容量预留和有界多owner是下一数据层P0。详见`docs/analysis/2026-07-17-native-cpu-fast-path.md`。
 2. **SSD故障覆盖仍不完整**：clean原生Linux已通过跨服务复用、定点checksum corruption、ENOSPC、publish窗口错误和load取消门禁，但仍缺真实short-write、进程crash、queue saturation和NVMe长压证据。
 3. **进程拓扑待验收**：新主路径使用vLLM shared offload region，不再依赖legacy tensor单例；多进程、多GPU、TP/PP和多KV group仍缺正式矩阵。
 4. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。

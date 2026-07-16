@@ -25,6 +25,10 @@ tmp/
 .codex/
 .claude/
 
+# Local-only agent instructions (maintained directly on each machine)
+/AGENTS.md
+/CLAUDE.md
+
 # IDE and operating system files
 .idea/
 .vscode/

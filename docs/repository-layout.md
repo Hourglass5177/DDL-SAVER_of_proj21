@@ -7,7 +7,6 @@
 | 路径 | 用途 |
 |---|---|
 | `README.md` | 面向提交的项目概览、证据边界和复现入口 |
-| `AGENTS.md`、`CLAUDE.md` | 内容一致的长期协作规则和受保护架构边界 |
 | `handoff/` | 已提交的高频运行交接，规范见`handoff/README.md` |
 | `requirements*.txt`、`pytest.ini` | 开发与推理依赖、测试配置 |
 | `third_party/` | 第三方版本/文件/用途/增量清单和许可证副本；不放未经审查的上游源码镜像 |
@@ -16,7 +15,7 @@
 
 | 路径 | 用途 |
 |---|---|
-| `src/saver/` | SAVER数据面、runtime/control plane、engine、scoring、compression、storage、telemetry和实验性plugin边界 |
+| `src/saver/` | SAVER数据面、runtime/control plane、engine、scoring、compression、storage、telemetry和实验性plugin边界；`dataplane/cpu_page_ops.cpp`是可选的窄C++主机页快路径 |
 | `src/integration/vllm/offloading/` | 当前主路径：SAVER OffloadingSpec、CPU/SSD tier、MLT handler、策略适配和指标 |
 | `src/integration/vllm/`其余文件 | legacy Connector、workload构造和兼容工具；新增数据面功能不得继续分叉到legacy路径 |
 | `src/runtime/` | 维护中的benchmark和运行入口；`saver_bench.py`是主要复现runner，以`_`开头的文件是维护/研究辅助入口 |
@@ -41,5 +40,7 @@
 ## 生成物与私有材料
 
 不得提交模型权重、数据集、凭据、个人编辑器配置、大型原始日志、缓存或未整理结果。生成的benchmark输出放在`.gitignore`规定的忽略位置；只有比赛记录确需的小型表格、图片和摘要才提交，并注明来源命令、commit和证据局限。
+
+`AGENTS.md`和`CLAUDE.md`是各执行环境本地维护且内容一致的代理规范，根目录`.gitignore`明确排除这两项。仓库、handoff和提交不得携带其副本；云端需要更新时由负责人通过SSH直接修改，而不是通过Git分发。
 
 认为文件冗余时，先搜索引用，判断它是活跃入口还是历史证据，并在handoff或progress中记录删除原因。不要仅为目录观感重新组织路径。

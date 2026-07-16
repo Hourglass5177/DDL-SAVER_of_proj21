@@ -4,6 +4,7 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-17-native-cpu-fast-path.md](2026-07-17-native-cpu-fast-path.md) | MLT主机页C++快路径、原生严格门禁及2048/4096聚焦诊断 |
 | [2026-07-16-data-path-performance-remediation.md](2026-07-16-data-path-performance-remediation.md) | promotion组装、SSD恢复过载保护、shared mmap治理和原生定点性能整改 |
 | [2026-07-16-ssd-hotpath-and-goodput.md](2026-07-16-ssd-hotpath-and-goodput.md) | SSD热路径整改、工作集边界修正和四模式固定负载短板 |
 | [2026-07-15-native-metrics-calibration.md](2026-07-15-native-metrics-calibration.md) | 原生四模式资格、负载校准、promotion活锁修复和断线续测点 |

@@ -85,6 +85,8 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 
 启动自检使用独立scratch KV tensor执行D2H/H2D roundtrip，并检查目标和guard block。运行时每个异步job持有staging、kernel参数和CUDA event直到完成；H2D consumer等待transfer event，D2H在生产stream之后提交。几何、布局、逻辑dtype、量化模式、边界、完整token数或copy结果不符均fail closed。
 
+资格化的MLT主机页重排可使用`src/saver/dataplane/cpu_page_ops.cpp`窄C++快路径。它只负责canonical CPU字节页与连续MLT staging之间的同步pack/unpack，不接管状态机、SSD事务、CUDA kernel或vLLM生命周期。共享库使用稳定C ABI按源码和ABI摘要编译到用户缓存，不依赖PyTorch C++ ABI；`auto`编译/加载失败时回退Python，`on`明确失败，`off`强制Python。staging采用按精确shape复用的有界页锁定池，只有对应CUDA event完成后才可归还，容量不足时允许一次性分配而不破坏正确性。遥测分别记录staging获取、host pack/unpack、mapping准备和kernel提交时间；这些host阶段不能冒充GPU kernel完成时延。
+
 旧LMCache-derived helper也遵守相同底线：不再静默替换block size，不截断仍在飞行的buffer引用，显式区分NHD/HND，并在MLT保存失败时回退到per-layer完整保存。
 
 ## 调度与策略

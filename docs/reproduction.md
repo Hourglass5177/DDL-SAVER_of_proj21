@@ -263,6 +263,14 @@ tokens；若只剩重算且物理恢复为0，该点只能说明fail-open基线�
 - **主路径**：`saver-offload`使用vLLM canonical `SharedOffloadRegion`和SAVER完整块SSD后端。`saver-v2-legacy`只用于历史回归或尚未迁移的压缩实验。
 - **MLT策略**：新路径默认`--mlt-mode auto`，只有布局/拓扑/锁页内存门禁和真实CUDA启动自检全部通过才启用双向MLT；`on`要求必须启用，`off`明确使用native handler。WSL的`auto`使用`wsl-safe-copy`。`--enable-mlt`是兼容别名，等价于`on`。
 - **MLT canonical ABI**：vLLM canonical tensor的二维`torch.int8`是字节页，不是FP8证据。逻辑dtype、量化模式和page geometry取自`AttentionSpec`；当前真实量化、padding、非对称KV和复杂拓扑会fail-fast。
+- **MLT主机页快路径**：`--native-cpu-ops auto|on|off`控制C++ pack/unpack，默认`auto`；`--mlt-staging-pool-mb`控制有界页锁定staging池，默认64 MiB。正式功能门禁可用`on`证明没有回退，通用运行应保留`auto`。预构建和独立微基准如下；微基准只比较host pack/unpack，不能直接推导服务吞吐收益。
+
+```bash
+python scripts/build_native_cpu_ops.py
+python experiments/bench_native_cpu_ops.py \
+  --layers 36 --dtype bfloat16 --layout HND \
+  --blocks 1,8,32 --pin-memory --output tmp/native-cpu-ops.json
+```
 - **SSD持久目录**：默认每个run隔离并使用`run`模式，不保证服务重启复用。跨服务复用时显式传`--saver-ssd-root`进入严格`restart`模式，runner会在server启动前固定`PYTHONHASHSEED`并把seed/hash算法写入namespace；外部自定义启动也必须满足这一点。可变本地权重目录同时传`--saver-model-fingerprint`。
 - **SSD调度**：run-scoped默认deferred backing；跨服务root默认eager backing。读写线程数默认按进程CPU affinity自动定容，不能把某台机器的线程数硬编码成通用最优值。`--metrics-mode summary|diagnostic|off`分别用于常规测量、故障审计和非证据型局部诊断。
 - **工件**：单配置无论成功或启动/运行失败，都应在`--output-dir`得到`run_status.json`、command、environment、server log、raw metrics和`MANIFEST.sha256`。失败后先保存该目录再修改或重试。

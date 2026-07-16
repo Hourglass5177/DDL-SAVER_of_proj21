@@ -24,6 +24,8 @@
 
 > 2026-07-16 数据路径性能整改：提交`b9d0d2b`至`5dc417e`修复promotion组装引用、run-scoped校验成本、恢复竞争放大、point级SSD归属和shared mmap泄漏；最终树本地与原生Linux均为302项单测。相同2048 context、2 RPS诊断点上，SAVER由1.055提升至1.864 RPS，较最近LMCache-cpu的1.942 RPS低约4.0%，但goodput仍低约22%、SLO通过率仅81.25%。这只表示单点吞吐短板大幅收敛，不是正式性能胜出；下一步优先校准重算成本、设计prefix容量预留和有界多owner，完整矩阵继续暂缓。详见`docs/analysis/2026-07-16-data-path-performance-remediation.md`。
 
+> 2026-07-17 MLT主机页快路径：提交`87f7a07`和`81726c7`加入独立C++ pack/unpack、构建缓存、Python fallback、有界页锁定staging池和分阶段遥测。原生Linux微基准在1/8/32 blocks上分别获得pack 4.32/4.69/2.69倍、unpack 4.97/5.75/3.35倍；严格`mlt-mode=on`三级门禁18/18 exact且13项物理谓词全部通过。2048/2 RPS单点相对`c14f4f1`的吞吐提升约4.4%、goodput提升约12.4%，但SLO率仍仅87.5%；4096/2 RPS点因单owner并发promotion门禁未发生SSD提升，SLO率仅6.25%。因此快路径有效，但prefix容量预留和有界多owner已成为下一数据层P0，不能宣称短中或长上下文性能达标。详见`docs/analysis/2026-07-17-native-cpu-fast-path.md`。
+
 ## 1. 执行摘要
 
 DDL-SAVER 当前已经具备以下可信能力：
@@ -55,7 +57,7 @@ DDL-SAVER 当前已经具备以下可信能力：
 
 ### 2.1 审计范围
 
-- 协作和比赛约束：`AGENTS.md`、`CLAUDE.md`、`docs/contest/比赛摘要.md`。
+- 协作和比赛约束：各执行环境本地维护且由Git忽略的`AGENTS.md`、`CLAUDE.md`，以及仓库内`docs/contest/比赛摘要.md`。
 - 架构和复现：`README.md`、`docs/design.md`、`docs/reproduction.md`、`docs/repository-layout.md`。
 - vLLM 集成：`src/integration/vllm/`。
 - SAVER 主线：`src/saver/engine/`、`runtime/`、`storage/`、`dataplane/`、`scoring/`、`compression/`、`telemetry/`。
@@ -496,7 +498,7 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 5. 去除重复结果副本，原始大日志使用外部 artifact 路径和 manifest，不在 Git 中反复复制。
 6. README 只保留当前可信结论和复现入口；详细审计和计划链接本文件。
 7. 每阶段稳定成果压缩到 `docs/progress/`，执行细节写入 `handoff/gzy/`。
-8. `AGENTS.md` 和 `CLAUDE.md` 只维护长期原则；不要写具体当前通过数量或短期命令结果。
+8. `AGENTS.md`和`CLAUDE.md`只在各执行环境本地维护长期原则，由Git忽略且不得上传；云端版本通过SSH直接维护。不要写具体当前通过数量或短期命令结果。
 
 ## 15. 分阶段实施计划
 
@@ -506,7 +508,7 @@ SSD payload 应增加 checksum 和 schema version；命中查询只使用可信�
 |---|---|---|---|
 | A 数据正确性 | 单卡主路径完成，扩展矩阵待验 | OffloadingSpec go、canonical CPU owner、stable hash identity、MLT canonical ABI、clean原生单卡BF16 auto/on MLT、copy fail-closed、checksum | 多拓扑/模型复验 |
 | B 三级闭环 | clean单卡原生与WSL通过 | 原子完整块SSD、三运行跨服务复用/定点corruption、自愈对账、40/40 exact recovery、原生ENOSPC/publish-window/cancel定点故障工件 | 真实short-write/crash/queue saturation和长压 |
-| C 基线与证据 | 指标合同完成，性能待优化 | native/APC分离、动态压力、run-scoped JSONL、metrics schema 3阶段耗时、四项指标编排器、工作集reference边界修正、根manifest | SAVER短中上下文达到相对LMCache-cpu 5%不劣于；随后正式RPS/容量边界 |
+| C 基线与证据 | 指标合同完成，性能仍未达标 | native/APC分离、动态压力、run-scoped JSONL、metrics schema 3阶段耗时、四项指标编排器、工作集reference边界修正、根manifest、C++主机页快路径与staging池 | prefix容量预留和有界多owner；短中上下文goodput/尾延迟门槛；随后正式RPS/容量边界 |
 | D 策略/压缩/多模型 | 策略接口与原生反馈闭环完成，收益工作未开始 | 统一PolicyCoordinator、真实position/access/dependency/complete/ref和tier信号、store/load/backing真实动作；原生multi_round完成712次Ghost/FTRL更新 | 并发shared工件、APC/recompute成本、ljx策略优化、sql压缩、多模型和MLT能力矩阵 |
 | E 正式实验 | 暂缓 | 单次固定2 RPS诊断已定位全量SSD预写与校验/队列长尾 | 性能门槛通过后再做重复矩阵和消融 |
 | F 交付 | 未开始冻结 | 文档证据边界已更新 | 三人共同复核最终材料 |
