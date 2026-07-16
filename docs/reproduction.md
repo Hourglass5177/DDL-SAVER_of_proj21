@@ -206,6 +206,11 @@ external来源证据。探索点只跑一次，最终边界重复三次。若搜
 raw metrics和日志继续保留。只有故障复盘确实需要payload时才显式传
 `--retain-point-ssd`，不能让边界搜索把云盘逐点填满。
 
+vLLM shared offload region还会在`/dev/shm`创建多GiB mmap。runner终止服务前从该
+进程树打开文件和本run `server.log`的`Created mmap file`记录提取精确路径，进程组
+退出后仅删除这些新建对象，并在server runtime写`shared_mmap_cleanup.json`。禁止用
+通配符清空`/dev/shm`；marker缺失、存在errors或free space持续下降时不得继续矩阵。
+
 `saver_bench.py`的run-scoped路径默认同时使用`--saver-backing-mode deferred`和`--metrics-mode summary`，避免尚未面临CPU逐出的块立即写SSD，也避免逐块JSONL同步开销污染请求路径。显式`--saver-ssd-root`的跨服务门禁默认切换为`eager`和`diagnostic`。两项都可以显式覆盖，但正式报告必须保留实际值；`metrics-mode=off`没有物理事件，不能用于功能门禁或比赛指标。deferred并不保证高压测试少写：每个最终从CPU逐出且仍需复用的完整块都必须先物理发布到SSD。
 
 run-scoped SSD使用CRC32降低大块KV双向校验的CPU开销，restart模式继续使用

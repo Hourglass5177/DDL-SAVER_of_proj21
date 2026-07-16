@@ -38,6 +38,33 @@ def test_baseline_run_uses_runner_git_identity_without_connector_metrics():
     ) == ("abc123", False)
 
 
+def test_runner_cleans_only_run_owned_shared_offload_mmap(tmp_path, monkeypatch):
+    monkeypatch.setattr(saver_bench, "_SHM_ROOT", tmp_path)
+    existing = tmp_path / "vllm_offload_existing.mmap"
+    owned = tmp_path / "vllm_offload_owned.mmap"
+    existing.write_bytes(b"existing")
+    owned.write_bytes(b"owned")
+    log = tmp_path / "server.log"
+    log.write_text(f"Created mmap file {owned}\n", encoding="utf-8")
+    process = SimpleNamespace(
+        pid=2**30,
+        _saver_shm_before={existing},
+        _saver_server_log_path=str(log),
+    )
+
+    paths = saver_bench._owned_offload_mmaps(process)
+    assert paths == {owned}
+
+    marker = tmp_path / "cleanup.json"
+    saver_bench._cleanup_owned_offload_mmaps(paths, marker)
+
+    assert existing.read_bytes() == b"existing"
+    assert not owned.exists()
+    payload = json.loads(marker.read_text(encoding="utf-8"))
+    assert payload["removed"] == [str(owned)]
+    assert payload["errors"] == []
+
+
 def test_workload_validation_records_both_cached_boundaries(monkeypatch):
     workload = SAVERWorkload(
         name="reference-test",

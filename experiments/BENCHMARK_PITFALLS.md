@@ -762,3 +762,24 @@ GPU APC、外部KV恢复及开放tail重算的数值路径不同而产生输出�
 
 run-scoped不仅是namespace语义，也必须是文件所有权语义。资源清理要针对实现最终解析的
 绝对路径，并由测试同时覆盖默认路径和显式路径，不能根据CLI是否传参猜测数据位置。
+
+## BUG 35: vLLM shared offload mmap跨服务泄漏（2026-07-16）
+
+### 症状
+
+runner通过SIGTERM结束vLLM时，scheduler/worker不保证执行`SharedOffloadRegion.cleanup()`。
+每次SAVER服务会在`/dev/shm`遗留数百MiB至数GiB的`vllm_offload_*.mmap`；连续矩阵最终
+填满tmpfs，下一次启动在`madvise(MADV_POPULATE_WRITE)`报`EFAULT/Bad address`。GPU显存
+仍全空，容易被误判为随机CUDA或新代码回归。
+
+### 修复
+
+- server启动前记录已有mmap集合，并把server log和清理marker绑定到runner-owned进程；
+- 终止前只收集该进程树当前打开的offload mmap，同时解析本run日志中明确`Created`的路径；
+- 进程组完全退出后删除“本run新建且能精确归属”的路径，写入`shared_mmap_cleanup.json`；
+- registry恢复清理同样只处理登记进程树正在打开的路径，不全局匹配进程名或共享内存。
+
+### 教训
+
+服务退出不等于外部资源已经回收。GPU进程、SSD payload、共享mmap和指标文件必须各自有
+run-scoped所有权与清理证据；没有精确归属时宁可停止并报告，也不能全局删除共享主机资源。

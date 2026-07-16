@@ -43,6 +43,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 _OWNED_SERVER_REGISTRY = _REPO_ROOT / "tmp" / "saver_owned_servers.json"
+_SHM_ROOT = Path("/dev/shm")
+_OFFLOAD_MMAP_PREFIX = "vllm_offload_"
 
 _ABLATION_MODES = (
     "no_ghost_ftrl",
@@ -279,8 +281,77 @@ def _unregister_owned_server(pid: int) -> None:
     _save_owned_servers([e for e in _load_owned_servers() if e.get("pid") != pid])
 
 
+def _owned_offload_mmaps(proc: subprocess.Popen) -> set[Path]:
+    """Find only shared mmap files attributable to one runner-owned server."""
+    import psutil
+
+    paths: set[Path] = set()
+    try:
+        processes = [psutil.Process(proc.pid)]
+        processes.extend(processes[0].children(recursive=True))
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        processes = []
+    for process in processes:
+        try:
+            open_files = process.open_files()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+        for item in open_files:
+            path = Path(item.path)
+            if (
+                path.parent == _SHM_ROOT
+                and path.name.startswith(_OFFLOAD_MMAP_PREFIX)
+                and path.suffix == ".mmap"
+            ):
+                paths.add(path)
+
+    log_path = getattr(proc, "_saver_server_log_path", None)
+    if log_path:
+        try:
+            text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        for match in re.finditer(r"Created mmap file (\S+)", text):
+            path = Path(match.group(1))
+            if (
+                path.parent == _SHM_ROOT
+                and path.name.startswith(_OFFLOAD_MMAP_PREFIX)
+                and path.suffix == ".mmap"
+            ):
+                paths.add(path)
+
+    before = {
+        Path(path) for path in getattr(proc, "_saver_shm_before", set())
+    }
+    return {path for path in paths if path not in before}
+
+
+def _cleanup_owned_offload_mmaps(
+    paths: set[Path], marker_path: str | Path | None = None
+) -> None:
+    marker = {"paths": [], "removed": [], "errors": []}
+    for path in sorted(paths):
+        marker["paths"].append(str(path))
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            marker["errors"].append(f"{path}: {type(exc).__name__}: {exc}")
+        else:
+            marker["removed"].append(str(path))
+    if marker_path is not None:
+        destination = Path(marker_path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_suffix(destination.suffix + ".tmp")
+        temporary.write_text(
+            json.dumps(marker, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(temporary, destination)
+
+
 def _terminate_owned_server(proc: subprocess.Popen, timeout_s: float = 15.0) -> None:
     """Stop one runner-owned process group and remove its registry entry."""
+    mmap_paths = _owned_offload_mmaps(proc)
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -297,6 +368,10 @@ def _terminate_owned_server(proc: subprocess.Popen, timeout_s: float = 15.0) -> 
         except (subprocess.TimeoutExpired, ProcessLookupError):
             pass
     finally:
+        _cleanup_owned_offload_mmaps(
+            mmap_paths,
+            getattr(proc, "_saver_mmap_cleanup_marker", None),
+        )
         _unregister_owned_server(proc.pid)
 
 
@@ -329,6 +404,24 @@ def _cleanup_gpu() -> None:
                 for marker in ("vllm.entrypoints", "src.runtime._vllm_serve_wsl")
             ):
                 continue
+            mmap_paths: set[Path] = set()
+            try:
+                owned_processes = [process, *process.children(recursive=True)]
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                owned_processes = [process]
+            for owned in owned_processes:
+                try:
+                    open_files = owned.open_files()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+                for item in open_files:
+                    path = Path(item.path)
+                    if (
+                        path.parent == _SHM_ROOT
+                        and path.name.startswith(_OFFLOAD_MMAP_PREFIX)
+                        and path.suffix == ".mmap"
+                    ):
+                        mmap_paths.add(path)
             process_group = os.getpgid(pid)
             os.killpg(process_group, signal.SIGTERM)
             try:
@@ -340,6 +433,7 @@ def _cleanup_gpu() -> None:
                 os.killpg(process_group, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+            _cleanup_owned_offload_mmaps(mmap_paths)
             killed = True
         except Exception:
             pass
@@ -861,10 +955,16 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     server_log_path = runtime_root / "server.log"
     server_log_file = server_log_path.open("w", encoding="utf-8", buffering=1)
+    shm_before = set(_SHM_ROOT.glob(f"{_OFFLOAD_MMAP_PREFIX}*.mmap"))
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, env=env, cwd=str(_REPO_ROOT),
         start_new_session=True,  # process group for clean teardown (process-group)
+    )
+    proc._saver_shm_before = shm_before
+    proc._saver_server_log_path = str(server_log_path)
+    proc._saver_mmap_cleanup_marker = str(
+        runtime_root / "shared_mmap_cleanup.json"
     )
     _register_owned_server(proc)
     t0 = time.perf_counter()

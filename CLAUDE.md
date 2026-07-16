@@ -105,6 +105,7 @@ WSL 启动与正确性 smoke（不单独证明三级恢复）：
 三级恢复使用能制造真实压力的 workload，并添加 `--require-offload-roundtrip`；MLT 双向恢复改用 `--require-mlt-roundtrip`。门禁失败必须保留失败工件，不能以 `exact_match` 或 `promote_count` 单项代替。
 
 只能终止由本 runner 记录且 PID、创建时间和仓库所有权一致的 benchmark 进程组。默认禁止全局按进程名或整个 GPU 设备清理。无法完成的验证必须记录原因，不能伪装成通过。
+vLLM shared offload mmap必须由runner按进程树打开文件和本run日志精确归属，服务退出后写`shared_mmap_cleanup.json`。禁止通配符清空`/dev/shm`；无法归属的对象不得删除。
 
 ## 7. 文档与交接
 
