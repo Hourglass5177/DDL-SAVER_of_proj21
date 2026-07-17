@@ -190,6 +190,29 @@ def _validate_gate(mode: str, path: Path) -> dict[str, Any]:
     }
 
 
+def _saver_physical_reuse_evidence(saver: dict[str, Any]) -> dict[str, Any]:
+    """Classify external reuse without requiring every point to reach SSD."""
+    saved_blocks = int(saver.get("save_count", 0) or 0)
+    external_tokens = int(saver.get("external_hit_tokens", 0) or 0)
+    demote_count = int(saver.get("demote_count", 0) or 0)
+    promote_count = int(saver.get("promote_count", 0) or 0)
+    physical_reuse = external_tokens > 0 and (
+        saved_blocks > 0 or promote_count > 0
+    )
+    ssd_roundtrip = demote_count > 0 and promote_count > 0
+    return {
+        "passed": physical_reuse,
+        "saved_blocks": saved_blocks,
+        "external_hit_tokens": external_tokens,
+        "demote_count": demote_count,
+        "promote_count": promote_count,
+        "reuse_tier": (
+            "ssd" if promote_count > 0 else "cpu" if physical_reuse else None
+        ),
+        "ssd_roundtrip_exercised": ssd_roundtrip,
+    }
+
+
 def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
     config = _load_config(args.config)
     return SimpleNamespace(
@@ -638,14 +661,14 @@ def _run_goodput_point(
         keeps_up = throughput >= offered_rps * args.min_achieved_fraction
         physical = True
         physical_reason = ""
+        saver_reuse = {}
         if mode == "saver-offload":
-            physical = (
-                int(saver.get("external_hit_tokens", 0) or 0) > 0
-                and int(saver.get("promote_count", 0) or 0) > 0
-                and int(saver.get("demote_count", 0) or 0) > 0
-            )
+            saver_reuse = _saver_physical_reuse_evidence(saver)
+            physical = bool(saver_reuse["passed"])
             if not physical:
-                physical_reason = "SAVER point did not exercise physical SSD recovery"
+                physical_reason = (
+                    "SAVER point did not exercise physical external recovery"
+                )
         elif mode == "lmcache-cpu":
             physical = (
                 lmcache.get("available") is True
@@ -681,6 +704,7 @@ def _run_goodput_point(
             "keeps_up": keeps_up,
             "raw": raw,
             "saver": saver,
+            "saver_physical_reuse": saver_reuse,
             "lmcache": lmcache,
             "run_id": server_args._metrics_run_id,
             "git_commit": server_args._git_commit,

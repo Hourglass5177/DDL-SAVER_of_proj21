@@ -14,6 +14,7 @@ from experiments.run_competition_metrics import (
     _ensure_point_disk_budget,
     _read_capacity_recovery_coverage,
     _server_args,
+    _saver_physical_reuse_evidence,
     _validate_gate,
 )
 from src.runtime.competition_metrics import (
@@ -148,6 +149,65 @@ def test_relative_improvement_is_null_without_paired_baseline():
     assert relative_improvement(12.0, 10.0) == pytest.approx(0.2)
     assert relative_improvement(12.0, 0.0) is None
     assert relative_improvement(None, 10.0) is None
+
+
+def test_saver_goodput_accepts_physical_cpu_reuse_without_ssd_roundtrip():
+    evidence = _saver_physical_reuse_evidence(
+        {
+            "save_count": 40,
+            "external_hit_tokens": 2048,
+            "demote_count": 0,
+            "promote_count": 0,
+        }
+    )
+
+    assert evidence["passed"] is True
+    assert evidence["reuse_tier"] == "cpu"
+    assert evidence["ssd_roundtrip_exercised"] is False
+
+
+def test_saver_goodput_classifies_complete_ssd_roundtrip():
+    evidence = _saver_physical_reuse_evidence(
+        {
+            "save_count": 40,
+            "external_hit_tokens": 2048,
+            "demote_count": 20,
+            "promote_count": 4,
+        }
+    )
+
+    assert evidence["passed"] is True
+    assert evidence["reuse_tier"] == "ssd"
+    assert evidence["ssd_roundtrip_exercised"] is True
+
+
+def test_saver_goodput_accepts_restart_reuse_without_same_run_save():
+    evidence = _saver_physical_reuse_evidence(
+        {
+            "save_count": 0,
+            "external_hit_tokens": 2048,
+            "demote_count": 0,
+            "promote_count": 4,
+        }
+    )
+
+    assert evidence["passed"] is True
+    assert evidence["reuse_tier"] == "ssd"
+    assert evidence["ssd_roundtrip_exercised"] is False
+
+
+@pytest.mark.parametrize(
+    "saver",
+    [
+        {"save_count": 0, "external_hit_tokens": 2048, "promote_count": 0},
+        {"save_count": 40, "external_hit_tokens": 0},
+    ],
+)
+def test_saver_goodput_rejects_metadata_only_or_unproduced_hits(saver):
+    evidence = _saver_physical_reuse_evidence(saver)
+
+    assert evidence["passed"] is False
+    assert evidence["reuse_tier"] is None
 
 
 def test_vllm_command_fixes_trace_arrivals_and_generation(tmp_path):

@@ -4,6 +4,7 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-17-data-production-budget.md](2026-07-17-data-production-budget.md) | 请求级store/backing准入、sticky有界升级、后台I/O预算和原生定点证据 |
 | [2026-07-17-prefix-reservation-and-recompute-cost.md](2026-07-17-prefix-reservation-and-recompute-cost.md) | Prefix原子CPU预留、有界多owner、同context重算成本和4096原生诊断 |
 | [2026-07-17-native-cpu-fast-path.md](2026-07-17-native-cpu-fast-path.md) | MLT主机页C++快路径、原生严格门禁及2048/4096聚焦诊断 |
 | [2026-07-16-data-path-performance-remediation.md](2026-07-16-data-path-performance-remediation.md) | promotion组装、SSD恢复过载保护、shared mmap治理和原生定点性能整改 |

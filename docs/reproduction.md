@@ -190,7 +190,14 @@ python experiments/run_competition_metrics.py \
 
 吞吐阶段调用当前环境的官方`vllm bench serve`：固定prefix-repetition trace，以
 Poisson到达发送请求，使用显式TTFT/E2E SLO，先指数扩大RPS再二分搜索，最终边界
-重复两次。容量阶段使用`working_set_reuse`固定单请求长度，对每个唯一前缀依次执行
+重复两次。SAVER性能点必须出现physical external-hit token，并同时存在本轮真实GPU→CPU
+保存或SSD promotion；restart专项允许复用上一服务已发布的payload，不强制本轮重复保存。
+`point_result.json.saver_physical_reuse`进一步记录`reuse_tier`和
+`ssd_roundtrip_exercised`。adaptive准入在CPU足以容纳有价值工作集时可以不触发SSD，
+这种点只证明CPU外部复用性能，不能写成三级性能；严格三级资格仍由独立
+`functional_evidence_gate`证明。若要比较三级goodput，必须另设CPU容量确实不足且
+demote/promote均非零的同trace、同资源测点，不能强迫每个中等上下文点为制造SSD事件
+承担不必要I/O。容量阶段使用`working_set_reuse`固定单请求长度，对每个唯一前缀依次执行
 cold和紧邻的GPU APC reference，随后循环测量整个工作集；每个测量回放请求都必须达到
 `--capacity-hit-fraction`（默认95%）的API physical cached-token覆盖率，reference和
 recovery的cached-token边界必须逐请求相等，且全部输出逐一exact。SAVER/LMCache另存
