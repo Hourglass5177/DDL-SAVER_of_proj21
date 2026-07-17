@@ -72,7 +72,8 @@ native/no-APC、同model/context、单并发低负载cold prefill中位数，不
 
 store与backing分两级准入。run性能路径默认`store_admission_mode=adaptive`：第一次只把
 逻辑prefix前16个完整block接纳到CPU，避免一次性长prefix在尚无复用证据时制造全量D2H；
-同一内容被第二个请求观察后，原拒绝决策才可单调升级为CPU接纳。KV group只影响物理
+每增加一个真实owner只把可接纳边界再扩展16个逻辑block，原拒绝决策只有进入本次有界
+窗口后才可单调升级为CPU接纳，不能由第二个请求一次解锁整个prefix。KV group只影响物理
 payload数，不重复占用逻辑position或probation token预算。SSD backing还必须满足更强条件：
 存在真实CPU reuse，或请求级预计重算收益大于本次全部物理block的store、未来load和margin。
 成本未知且没有物理reuse时保持`backing_tier=None`。三级链路、restart和corruption资格配置

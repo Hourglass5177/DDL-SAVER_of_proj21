@@ -144,7 +144,7 @@ def test_store_admission_rejects_low_reuse_at_hot_cpu_watermark():
 
 
 def test_store_admission_bounds_first_request_prefix_production():
-    policy = SAVERAdmissionPolicy(first_request_token_budget=256)
+    policy = SAVERAdmissionPolicy(store_tokens_per_observation=256)
 
     first = policy.decide_store(
         AdmissionSignals(
@@ -167,11 +167,50 @@ def test_store_admission_bounds_first_request_prefix_production():
             request_seen_count=2,
         )
     )
+    repeated_tail = policy.decide_store(
+        AdmissionSignals(
+            token_start=512,
+            token_count=16,
+            request_seen_count=2,
+        )
+    )
+    third_owner = policy.decide_store(
+        AdmissionSignals(
+            token_start=512,
+            token_count=16,
+            request_seen_count=3,
+        )
+    )
 
     assert first.admit
     assert not tail.admit
     assert tail.reason == "first_request_probation_limit"
     assert repeated.admit
+    assert not repeated_tail.admit
+    assert repeated_tail.reason == "prefix_observation_budget"
+    assert third_owner.admit
+
+
+def test_adaptive_store_does_not_use_cpu_pressure_as_implicit_ssd_admission():
+    policy = SAVERAdmissionPolicy(
+        min_ssd_saved_tokens=16,
+        pressure_demote_store=False,
+        min_reuse_probability=0.25,
+    )
+
+    decision = policy.decide_store(
+        AdmissionSignals(
+            token_count=16,
+            saved_tokens=16,
+            cpu_pressure=0.95,
+            ssd_pressure=0.1,
+            request_seen_count=2,
+            reuse_probability=0.16,
+        )
+    )
+
+    assert not decision.admit
+    assert decision.reason == "cpu_hot_low_reuse"
 
 
 def test_backing_admission_requires_repeat_and_positive_cost_margin():

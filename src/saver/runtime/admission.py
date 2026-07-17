@@ -44,18 +44,27 @@ class SAVERAdmissionPolicy:
     min_reuse_probability: float = 0.15
     load_margin_us: float = 100.0
     first_request_token_budget: int | None = None
+    store_tokens_per_observation: int | None = None
+    pressure_demote_store: bool = True
 
     def decide_store(self, signals: AdmissionSignals) -> AdmissionDecision:
         cpu_pressure = signals.cpu_pressure or 0.0
         if signals.token_count < self.min_store_tokens:
             return AdmissionDecision(False, None, "too_few_tokens")
-        if (
-            self.first_request_token_budget is not None
-            and signals.request_seen_count <= 1
-            and signals.token_start >= self.first_request_token_budget
-        ):
-            return AdmissionDecision(False, None, "first_request_probation_limit")
-        if cpu_pressure >= self.ssd_demote_ratio:
+        per_observation = (
+            self.store_tokens_per_observation or self.first_request_token_budget
+        )
+        if per_observation is not None:
+            store_limit = per_observation * max(1, signals.request_seen_count)
+            if signals.token_start >= store_limit:
+                return AdmissionDecision(
+                    False,
+                    None,
+                    "first_request_probation_limit"
+                    if signals.request_seen_count <= 1
+                    else "prefix_observation_budget",
+                )
+        if cpu_pressure >= self.ssd_demote_ratio and self.pressure_demote_store:
             if self._ssd_allowed(signals):
                 return AdmissionDecision(True, Tier.SSD, "cpu_pressure_demote")
             return AdmissionDecision(False, None, "cpu_pressure_no_ssd_budget")

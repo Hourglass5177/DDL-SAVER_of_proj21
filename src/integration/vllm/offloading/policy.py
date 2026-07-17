@@ -93,11 +93,12 @@ class SAVERPolicyCoordinator:
         admission = SAVERAdmissionPolicy(
             min_store_tokens=self.block_tokens,
             min_ssd_saved_tokens=self.block_tokens,
-            first_request_token_budget=(
+            store_tokens_per_observation=(
                 self.store_probation_tokens
                 if self.store_admission_mode == "adaptive"
                 else None
             ),
+            pressure_demote_store=self.store_admission_mode != "adaptive",
         )
         self.engine = engine or SAVERPolicyEngine(admission)
         self.eviction_engine = SAVEREvictionEngine(
