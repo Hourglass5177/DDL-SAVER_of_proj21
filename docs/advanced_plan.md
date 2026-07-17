@@ -28,7 +28,7 @@
 
 > 2026-07-17 prefix恢复与成本接入：提交`a197db8`把逐块即时promotion改为scheduler step末尾的完整prefix原子预留；多个owner同时受owner数、SSD read队列和联合CPU工作集预算约束。提交`b1eaaa7`改用native/no-APC同context cold prefill生成正式重算画像，拒绝把短`tier_stress` target外推，并消除raw metrics同盘复制放大。本地319项单测通过，原生4096已出现119 blocks SSD promotion，但固定2 RPS仅1.299 RPS吞吐和6.25% SLO率；下一P0是request/prefix级store/backing准入和后台I/O预算，不能宣称性能短板已修复。详见`docs/analysis/2026-07-17-prefix-reservation-and-recompute-cost.md`。
 
-> 2026-07-17 数据生产预算整改：提交`8dee815`至`d57d70d`把CPU store与SSD backing拆成请求/prefix级两级准入，加入canonical内容sticky有界升级、真实store/load/recompute成本比较、前台读优先和后台D2H/SSD write预算。原生严格`all`门禁18/18 exact且MLT双向三级谓词通过；adaptive 4096固定2 RPS诊断相对整改前吞吐提高约30%、goodput约4.2倍、D2H字节减少约94%，但SLO率仍只有约20%，不能宣称4096达标。2048单点达到1.925 RPS和100% SLO率，因CPU足够而未发生SSD恢复，只能作为CPU外部复用诊断。详见`docs/analysis/2026-07-17-data-production-budget.md`。
+> 2026-07-17 数据生产预算整改：提交`8dee815`至`8ae796e`把CPU store与SSD backing拆成请求/prefix级两级准入，加入canonical内容sticky有界升级、真实store/load/recompute成本比较、前台读优先和后台D2H/SSD write预算。原生严格`all`门禁18/18 exact且MLT双向三级谓词通过；adaptive 4096固定2 RPS诊断相对整改前吞吐提高约30%、goodput约4.2倍、D2H字节减少约94%，但SLO率仍只有约20%，不能宣称4096达标。最终clean commit的2048单点达到1.946 RPS和100% SLO率，因CPU足够而未发生SSD恢复，只能作为CPU外部复用诊断。详见`docs/analysis/2026-07-17-data-production-budget.md`。
 
 ## 1. 执行摘要
 

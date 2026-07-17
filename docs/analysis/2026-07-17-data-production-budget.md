@@ -11,13 +11,14 @@ CPU store与SSD backing两级准入、canonical内容sticky有界升级，以及
 - GPU→CPU保存由11116 blocks / 26.23 GB降至660 blocks / 1.56 GB，字节减少约94%；
 - mean/p95 TTFT由8504/12063 ms降至3093/6818 ms；
 - 4096仍未满足既定TTFT/E2E SLO和2 RPS到达率，不能宣称长上下文性能问题解决；
-- 2048诊断为1.925 RPS、100% SLO率，和最近同配置历史LMCache-cpu 1.942 RPS相差约
-  0.9%，但二者不是同一最终commit的重复配对结果，只能说明短板已接近而非正式不劣结论。
+- 最终clean commit的2048诊断为1.946 RPS、100% SLO率，和最近同配置历史LMCache-cpu
+  1.942 RPS接近，但二者不是同一最终commit的重复配对结果，只能说明短板已接近而非正式
+  不劣结论。
 
 严格功能配置和性能配置已明确分离。`store_admission_mode=all`继续证明真实
 GPU→CPU→SSD→CPU→GPU和MLT双向恢复；`adaptive`允许CPU足以承载有价值prefix时避免
-无收益SSD I/O。后者仍须有真实GPU→CPU保存和physical external-hit token，但不能在没有
-demote/promote时写成三级性能。
+无收益SSD I/O。后者仍须有physical external-hit token及本轮GPU→CPU保存或真实SSD
+promotion，但不能在没有demote/promote时写成完整三级往返性能。
 
 ## 阅读与审计范围
 
@@ -101,6 +102,7 @@ run性能默认`adaptive`；显式restart/eager以及
 ### 本地与WSL
 
 - 最终代码本地：`python -m pytest tests/test_saver -q`，335 passed；
+- 最终clean commit云端编排器聚焦测试：27 passed；
 - WSL Qwen3-1.7B smoke：5/5 exact、零错误；adaptive接纳40、首请求窗口拒绝69；
 - WSL safe-copy只证明回归，不作为原生三级或MLT性能证据。
 
@@ -133,10 +135,11 @@ vLLM 0.23.0和Qwen3-4B固定本地revision。`tier_stress`使用2048 context、0
 
 ### 原生2048诊断
 
-`8dee815`的2048同类点完成64/64、零错误，吞吐和goodput均为1.925 RPS，SLO率100%，
-mean/p95 TTFT为264/462 ms；有2943次GPU→CPU保存和14672 physical external-hit tokens，
-但promote为0。它是有效CPU外部复用性能点，不是三级性能点。旧编排器只因没有SSD
-promotion把它判失败，现已修正口径；仍需最终commit同机配对重复后才能形成正式结论。
+最终clean `8ae796e`的2048点完成64/64、零错误，吞吐和goodput均为1.946 RPS，SLO率
+100%，mean/p95 TTFT为219/314 ms，mean/p95 E2E为1124/1396 ms；有663次GPU→CPU保存、
+1.56 GB D2H和14592 physical external-hit tokens，demote/promote均为0。编排器将其正确标为
+`reuse_tier=cpu`、`ssd_roundtrip_exercised=false`并通过性能点门禁。它是有效CPU外部复用
+性能点，不是三级性能点；仍需最终commit的LMCache-cpu配对重复后才能形成正式不劣结论。
 
 ## 当前边界与下一步
 
@@ -144,7 +147,7 @@ promotion把它判失败，现已修正口径；仍需最终commit同机配对�
 问题。当前状态：
 
 1. 数据层接口、失败语义和严格三级正确性稳定，可继续支撑策略层开发；
-2. 2048单点已接近历史LMCache-cpu，但需同commit配对重复确认；
+2. 最终2048 SAVER单点已接近历史LMCache-cpu，但需同commit配对重复确认；
 3. 4096虽然显著改善，仍受CPU external工作集、prefill/传输竞争和尾延迟约束；
 4. adaptive性能点可能合理停留在CPU层；三级容量收益和三级goodput必须另设CPU不足的测点；
 5. 下一轮只跑两个高信息量实验：最终commit 2048配对重复，以及4096的256/384重复确认；
@@ -155,6 +158,8 @@ promotion把它判失败，现已修正口径；仍需最终commit同机配对�
 
 原生工件ID为`admission-e6b1cda/function`、`admission-e6b1cda/ctx4096`、
 `admission-d57d70d/ctx4096-p384`、`admission-d57d70d/ctx4096-p512`和
-`admission-8dee815/ctx2048`。目录只保留日志、结构化结果和manifest；可重建SSD payload已由
+`admission-8dee815/ctx2048`，最终2048复验为`admission-8ae796e/ctx2048`。后者manifest
+共15项，SHA256为`a3c6c45bdbacb2e318013285a1fcfccb6f59ff46696f45471bf20d5b29a10602`。
+目录只保留日志、结构化结果和manifest；可重建SSD payload已由
 runner按point归属清理。每个工件的`command.json`/point command、`environment.json`、
 raw metrics和结果JSON共同定义实际运行，本文不把本次设备型号硬编码为未来配置。
