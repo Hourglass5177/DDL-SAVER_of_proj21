@@ -442,6 +442,10 @@ def _build_vllm_bench_command(
                 "custom",
                 "--dataset-path",
                 str(trace_path),
+                # vLLM defaults custom-output-len to 256, which would override
+                # the versioned trace's per-request output_tokens contract.
+                "--custom-output-len",
+                "-1",
                 "--disable-shuffle",
                 "--skip-chat-template",
                 "--no-oversample",

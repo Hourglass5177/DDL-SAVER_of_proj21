@@ -284,6 +284,7 @@ def test_vllm_command_replays_one_custom_trace_without_shuffle(tmp_path):
 
     assert command[command.index("--dataset-name") + 1] == "custom"
     assert command[command.index("--dataset-path") + 1] == str(trace_path)
+    assert command[command.index("--custom-output-len") + 1] == "-1"
     assert "--disable-shuffle" in command
     assert "--skip-chat-template" in command
     assert "--no-oversample" in command
