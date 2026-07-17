@@ -1,0 +1,44 @@
+# 在线自适应Benchmark与系统开销合同
+
+## 阶段目标
+
+本阶段把决赛性能评估从单一临时`prefix_repetition`升级为可审核、可冻结、可分阶段的在线
+trace，并将比赛20%系统开销与goodput放到同一测量窗口。数据面、SSD事务、命中定义和
+vLLM生命周期没有改变。
+
+## 已完成
+
+1. `adaptive_trace.py`定义版本化JSONL：RAG、对话、Agent、代码扫描、多租户、mixed，
+   每个请求含cold_start/learn/shift/adapt、tenant/session/prefix group、arrival offset、
+   tokenizer实测长度、同prompt语义观测组和reuse ground truth。manifest记录commit、seed、
+   tokenizer、sampling、来源/许可证和SHA256。
+2. 正式goodput统一回放custom dataset，关闭显式warmup；原生no-APC重算校准仍使用独立
+   冷前缀，避免复用trace污染画像。
+3. 每个point把vLLM detailed result绑定到trace，要求相同prompt输出digest一致；边界结果
+   再与指定baseline逐请求比较。该项是用户可见语义guardrail，不替代同缓存边界GPU
+   reference功能门禁。请求错误、缺数组或缺观测组都不能通过。
+4. 正式窗口采集CPU core-seconds、raw/配额归一利用率、p50/p95、RSS、GPU进程显存、
+   NVML可用时的进程SM利用率、process I/O、启动时间和采样器自身duty。资源不可用时
+   正式point失败；请求结束后的遥测settle不计入请求性能或资源窗口。
+5. 汇总phase延迟/SLO、shift恢复滞后、旧热点回归和可归属策略事件。物理miss与recompute
+   token无法逐请求归属时明确N/A。
+6. SSD store/load完成key按timestamp建立本窗口backing复用血缘；结果标记右删失，不能
+   当作长期最终价值。最终结果同时给收益、成本和Pareto关系，不合成单一排名。
+7. 默认按独立seed打乱mode顺序；支持预生成locked trace，避免开发过程反复改变测试集。
+
+## 验证与证据边界
+
+本地WSL执行`python -m pytest tests/test_saver -q`，结果`357 passed`。随后用本地Qwen
+tokenizer生成64请求mixed trace，当前vLLM 0.23 custom dataset加载器成功按顺序读取，
+request ID为`current-0..63`，输出长度均为8，实测prompt均为512 tokens。过程中发现
+custom loader缺`pandas`会直接失败，已补入requirements。上述结果不证明vLLM服务回放、
+原生NVML采样、三级性能或在线策略收益。最新原生Linux验证前，历史结论仍按README处理。
+本地WSL短smoke还因所选ModelScope目录只有tokenizer、没有模型权重而在vLLM加载阶段失败，
+未进入SAVER路径；失败工件为`tmp/adaptive-wsl-smoke/`，不能据此判断本轮服务级行为。
+
+## 下一步
+
+先在clean commit上运行一个8至16请求的mixed diagnostic，检查vLLM 0.23 custom参数、数组
+对齐、x-request-id策略归因和资源采样；通过后只跑一个2048与一个4096的四模式定点，不启动
+完整矩阵。若P0门禁全部通过，再冻结各单场景trace并安排三个mode-order seed。压缩、多模型、
+多GPU和完整消融继续后置。

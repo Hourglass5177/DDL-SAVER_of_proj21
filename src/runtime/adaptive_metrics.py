@@ -1,0 +1,539 @@
+"""Analysis helpers for adaptive trace benchmark results."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import statistics
+from pathlib import Path
+from typing import Any
+
+
+def _percentile(values: list[float], fraction: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * fraction
+    lower = int(position)
+    upper = min(len(ordered) - 1, lower + 1)
+    weight = position - lower
+    return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
+
+
+def _latency_summary_ms(values_s: list[float]) -> dict[str, Any]:
+    values_ms = [value * 1000.0 for value in values_s]
+    return {
+        "count": len(values_ms),
+        "mean": statistics.mean(values_ms) if values_ms else None,
+        "p50": _percentile(values_ms, 0.50),
+        "p95": _percentile(values_ms, 0.95),
+        "p99": _percentile(values_ms, 0.99),
+    }
+
+
+def _analyze_trace_outputs(
+    raw: dict[str, Any],
+    requests: list[dict[str, Any]],
+    *,
+    ttft_slo_ms: float,
+    e2e_slo_ms: float,
+) -> dict[str, Any]:
+    """Bind detailed vLLM results to immutable trace request identities."""
+    fields = {
+        "input_lens": raw.get("input_lens", []),
+        "output_lens": raw.get("output_lens", []),
+        "ttfts": raw.get("ttfts", []),
+        "itls": raw.get("itls", []),
+        "start_times": raw.get("start_times", []),
+        "generated_texts": raw.get("generated_texts", []),
+        "errors": raw.get("errors", []),
+    }
+    missing = [name for name, values in fields.items() if len(values) != len(requests)]
+    if missing:
+        raise RuntimeError(
+            "detailed benchmark result does not align with trace: "
+            + ", ".join(f"{name}={len(fields[name])}" for name in missing)
+        )
+
+    rows: list[dict[str, Any]] = []
+    phase_rows: dict[str, list[dict[str, Any]]] = {}
+    reference_outputs: dict[str, str] = {}
+    validation_pairs = 0
+    validation_mismatches: list[str] = []
+    error_request_ids: list[str] = []
+    input_length_mismatches: list[str] = []
+    output_length_mismatches: list[str] = []
+    request_output_sha256: dict[str, str] = {}
+    for index, request in enumerate(requests):
+        error = str(fields["errors"][index] or "")
+        output = str(fields["generated_texts"][index] or "")
+        output_digest = hashlib.sha256(output.encode("utf-8")).hexdigest()
+        ttft_s = float(fields["ttfts"][index] or 0.0)
+        itls = [float(value) for value in (fields["itls"][index] or [])]
+        e2e_s = ttft_s + sum(itls)
+        succeeded = not error
+        slo_ok = (
+            succeeded
+            and ttft_s * 1000.0 <= ttft_slo_ms
+            and e2e_s * 1000.0 <= e2e_slo_ms
+        )
+        row = {
+            "request_id": request["request_id"],
+            "scenario": request["scenario"],
+            "phase": request["phase"],
+            "prefix_group": request["prefix_group"],
+            "expected_reuse_class": request["expected_reuse_class"],
+            "input_tokens": int(fields["input_lens"][index]),
+            "output_tokens": int(fields["output_lens"][index]),
+            "ttft_s": ttft_s,
+            "e2e_s": e2e_s,
+            "start_time": float(fields["start_times"][index] or 0.0),
+            "succeeded": succeeded,
+            "slo_ok": slo_ok,
+            "output_sha256": output_digest,
+            "error": error,
+        }
+        rows.append(row)
+        phase_rows.setdefault(request["phase"], []).append(row)
+        request_output_sha256[request["request_id"]] = output_digest
+        if error:
+            error_request_ids.append(str(request["request_id"]))
+        if int(fields["input_lens"][index]) != int(request["prompt_tokens"]):
+            input_length_mismatches.append(str(request["request_id"]))
+        if int(fields["output_lens"][index]) != int(request["output_tokens"]):
+            output_length_mismatches.append(str(request["request_id"]))
+
+        group = str(request["validation_group"])
+        if request["validation_role"] == "first_observation":
+            reference_outputs[group] = output_digest
+        else:
+            validation_pairs += 1
+            if reference_outputs.get(group) != output_digest:
+                validation_mismatches.append(str(request["request_id"]))
+
+    phase_summary: dict[str, Any] = {}
+    for phase, samples in phase_rows.items():
+        successful = [sample for sample in samples if sample["succeeded"]]
+        phase_summary[phase] = {
+            "request_count": len(samples),
+            "completed": len(successful),
+            "slo_success_count": sum(sample["slo_ok"] for sample in samples),
+            "slo_success_fraction": sum(sample["slo_ok"] for sample in samples)
+            / len(samples),
+            "ttft_ms": _latency_summary_ms(
+                [sample["ttft_s"] for sample in successful]
+            ),
+            "e2e_ms": _latency_summary_ms(
+                [sample["e2e_s"] for sample in successful]
+            ),
+        }
+
+    shift_index = next(
+        (index for index, row in enumerate(rows) if row["phase"] == "shift"), None
+    )
+    recovery_index: int | None = None
+    consecutive = 0
+    required_consecutive = min(3, len(rows))
+    if shift_index is not None:
+        for index in range(shift_index, len(rows)):
+            consecutive = consecutive + 1 if rows[index]["slo_ok"] else 0
+            if consecutive >= required_consecutive:
+                recovery_index = index - required_consecutive + 1
+                break
+    adaptation: dict[str, Any] = {
+        "definition": "first three consecutive requests meeting TTFT/E2E SLO after shift",
+        "slo_recovery_lag_requests": (
+            recovery_index - shift_index
+            if shift_index is not None and recovery_index is not None
+            else None
+        ),
+        "slo_recovery_lag_ms": (
+            (rows[recovery_index]["start_time"] - rows[shift_index]["start_time"])
+            * 1000.0
+            if shift_index is not None and recovery_index is not None
+            else None
+        ),
+        "transition_excess_misses": None,
+        "transition_excess_misses_unavailable_reason": (
+            "vLLM connector telemetry does not attribute physical misses per request"
+        ),
+    }
+    if shift_index is not None:
+        transition_end = recovery_index if recovery_index is not None else len(rows)
+        transition_rows = rows[shift_index:transition_end]
+        pre_shift_groups = {row["prefix_group"] for row in rows[:shift_index]}
+        cyclic_returns = [
+            row
+            for row in rows[shift_index:]
+            if row["prefix_group"] in pre_shift_groups
+        ]
+        adaptation.update(
+            {
+                "transition_request_count": len(transition_rows),
+                "transition_slo_failures": sum(
+                    not row["slo_ok"] for row in transition_rows
+                ),
+                "cyclic_return_request_count": len(cyclic_returns),
+                "cyclic_return_slo_success_fraction": (
+                    sum(row["slo_ok"] for row in cyclic_returns)
+                    / len(cyclic_returns)
+                    if cyclic_returns
+                    else None
+                ),
+                "transition_recompute_tokens": None,
+                "transition_recompute_tokens_unavailable_reason": (
+                    "per-request recompute token attribution is not exposed"
+                ),
+            }
+        )
+    return {
+        "scope": (
+            "deterministic same-prompt semantic consistency; functional gate remains "
+            "the payload-recovery correctness authority"
+        ),
+        "passed": bool(
+            validation_pairs > 0
+            and not validation_mismatches
+            and not error_request_ids
+            and not input_length_mismatches
+            and not output_length_mismatches
+        ),
+        "error_request_count": len(error_request_ids),
+        "error_request_ids": error_request_ids,
+        "validation_pair_count": validation_pairs,
+        "validation_mismatch_count": len(validation_mismatches),
+        "validation_mismatch_request_ids": validation_mismatches,
+        "input_length_mismatch_count": len(input_length_mismatches),
+        "input_length_mismatch_request_ids": input_length_mismatches,
+        "output_length_mismatch_count": len(output_length_mismatches),
+        "output_length_mismatch_request_ids": output_length_mismatches,
+        "request_output_sha256": request_output_sha256,
+        "phase_summary": phase_summary,
+        "adaptation": adaptation,
+    }
+
+
+def _system_overhead(
+    resource: dict[str, Any], saver: dict[str, Any], completed: int
+) -> dict[str, Any]:
+    saver_metrics_available = bool(saver)
+    save_bytes = int(saver.get("save_bytes", 0) or 0)
+    load_bytes = int(saver.get("load_bytes", 0) or 0)
+    demote_bytes = int(saver.get("demote_bytes", 0) or 0)
+    promote_bytes = int(saver.get("promote_bytes", 0) or 0)
+    movement_bytes = save_bytes + load_bytes + demote_bytes + promote_bytes
+    denominator = max(1, completed)
+    process_read_bytes = int(
+        resource.get(
+            "process_read_delta_bytes", resource.get("process_read_bytes", 0)
+        )
+        or 0
+    )
+    process_write_bytes = int(
+        resource.get(
+            "process_write_delta_bytes", resource.get("process_write_bytes", 0)
+        )
+        or 0
+    )
+    resource_valid = resource.get("valid") is True
+    return {
+        "resource_sample_valid": resource_valid,
+        "resource_unavailable_reasons": resource.get("invalid_reasons", []),
+        "cpu_core_seconds_per_request": (
+            float(resource.get("cpu_core_seconds", 0) or 0) / denominator
+            if resource_valid
+            else None
+        ),
+        "process_read_bytes_per_request": (
+            process_read_bytes / denominator if resource_valid else None
+        ),
+        "process_write_bytes_per_request": (
+            process_write_bytes / denominator if resource_valid else None
+        ),
+        "saver_movement_metrics_available": saver_metrics_available,
+        "physical_movement_bytes": movement_bytes if saver_metrics_available else None,
+        "physical_movement_bytes_per_request": (
+            movement_bytes / denominator if saver_metrics_available else None
+        ),
+        "useful_restore_bytes": load_bytes if saver_metrics_available else None,
+        "movement_amplification_per_restore_byte": (
+            movement_bytes / load_bytes
+            if saver_metrics_available and load_bytes > 0
+            else None
+        ),
+        "ssd_write_bytes": demote_bytes if saver_metrics_available else None,
+        "ssd_read_bytes": promote_bytes if saver_metrics_available else None,
+        "observed_ssd_read_write_ratio": (
+            promote_bytes / demote_bytes if demote_bytes > 0 else None
+        ),
+        "observed_ssd_read_write_ratio_note": (
+            "run-window reads divided by writes; not a key-lineage backing utility metric"
+        ),
+        "observed_window_backing_utility": saver.get(
+            "observed_window_backing_utility"
+        ),
+    }
+
+
+def _policy_events_by_phase(
+    metrics_root: str,
+    run_id: str,
+    requests: list[dict[str, Any]],
+    request_prefix: str,
+) -> dict[str, Any]:
+    """Attribute request-scoped raw policy events to trace phases when possible."""
+    root = Path(metrics_root)
+    by_phase: dict[str, dict[str, Any]] = {}
+    assigned = 0
+    unassigned = 0
+    policy_events = 0
+    telemetry_bytes = 0
+    if not root.is_dir():
+        return {
+            "available": False,
+            "reason": "run-scoped metrics directory is unavailable",
+            "assigned_event_count": 0,
+            "unassigned_event_count": 0,
+            "telemetry_bytes": 0,
+            "by_phase": {},
+        }
+    for path in root.glob(f"{run_id}.*.jsonl"):
+        telemetry_bytes += path.stat().st_size
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            event_name = str(event.get("event") or "")
+            if not (
+                event_name.startswith("policy_")
+                or event_name
+                in {
+                    "backing_admission",
+                    "recompute_profile_observed",
+                    "recompute_profile_rejected",
+                    "sticky_store_upgrade",
+                }
+            ):
+                continue
+            policy_events += 1
+            request_id = str(event.get("request_id") or "")
+            index: int | None = None
+            if request_id.startswith(request_prefix):
+                suffix = request_id[len(request_prefix) :]
+                if suffix.isdigit():
+                    index = int(suffix)
+            if index is None or index >= len(requests):
+                unassigned += 1
+                continue
+            assigned += 1
+            phase = str(requests[index]["phase"])
+            summary = by_phase.setdefault(
+                phase,
+                {
+                    "event_counts": {},
+                    "reason_counts": {},
+                    "action_counts": {},
+                    "accepted": 0,
+                    "rejected": 0,
+                },
+            )
+            summary["event_counts"][event_name] = (
+                summary["event_counts"].get(event_name, 0) + 1
+            )
+            reason = str(event.get("reason") or "")
+            if reason:
+                summary["reason_counts"][reason] = (
+                    summary["reason_counts"].get(reason, 0) + 1
+                )
+            action = str(event.get("action") or "")
+            if action:
+                summary["action_counts"][action] = (
+                    summary["action_counts"].get(action, 0) + 1
+                )
+            if event.get("accepted") is True:
+                summary["accepted"] += 1
+            elif event.get("accepted") is False:
+                summary["rejected"] += 1
+    return {
+        "available": policy_events > 0,
+        "reason": "" if policy_events > 0 else "no policy telemetry events were observed",
+        "assigned_event_count": assigned,
+        "unassigned_event_count": unassigned,
+        "telemetry_bytes": telemetry_bytes,
+        "unassigned_note": (
+            "events without a stable request_id remain aggregate-only" if unassigned else ""
+        ),
+        "by_phase": by_phase,
+    }
+
+
+def _boundary_points(
+    points: list[dict[str, Any]], rate: float | None
+) -> list[dict[str, Any]]:
+    if rate is None:
+        return []
+    return [
+        point
+        for point in points
+        if point.get("passed")
+        and abs(float(point.get("offered_rps", -1)) - rate) < 1e-6
+    ]
+
+
+def _median_point_fields(
+    points: list[dict[str, Any]], section: str, fields: tuple[str, ...]
+) -> dict[str, Any]:
+    summary: dict[str, Any] = {}
+    for field in fields:
+        values = [
+            float(point.get(section, {}).get(field))
+            for point in points
+            if isinstance(point.get(section, {}).get(field), (int, float))
+            and not isinstance(point.get(section, {}).get(field), bool)
+        ]
+        summary[field] = statistics.median(values) if values else None
+    summary["point_count"] = len(points)
+    return summary
+
+
+def _cross_mode_output_equivalence(
+    mode_summaries: dict[str, Any],
+    all_points: dict[str, list[dict[str, Any]]],
+    baseline_mode: str,
+) -> dict[str, Any]:
+    baseline_rate = mode_summaries.get(baseline_mode, {}).get("max_sustainable_rps")
+    baseline_points = _boundary_points(all_points.get(baseline_mode, []), baseline_rate)
+    if not baseline_points:
+        return {
+            "available": False,
+            "reason": f"baseline {baseline_mode} has no passing boundary point",
+            "baseline_mode": baseline_mode,
+            "modes": {},
+        }
+    baseline_outputs = baseline_points[-1].get("trace", {}).get(
+        "request_output_sha256", {}
+    )
+    baseline_ids = set(baseline_outputs)
+    result: dict[str, Any] = {
+        "available": bool(baseline_outputs),
+        "reason": "" if baseline_outputs else "baseline lacks detailed output digests",
+        "baseline_mode": baseline_mode,
+        "modes": {},
+    }
+    for mode, summary in mode_summaries.items():
+        points = _boundary_points(
+            all_points.get(mode, []), summary.get("max_sustainable_rps")
+        )
+        outputs = (
+            points[-1].get("trace", {}).get("request_output_sha256", {})
+            if points
+            else {}
+        )
+        common = sorted(set(baseline_outputs) & set(outputs))
+        missing = sorted(baseline_ids - set(outputs))
+        extra = sorted(set(outputs) - baseline_ids)
+        mismatches = [
+            request_id
+            for request_id in common
+            if baseline_outputs[request_id] != outputs[request_id]
+        ]
+        result["modes"][mode] = {
+            "available": bool(common),
+            "compared_requests": len(common),
+            "mismatch_count": len(mismatches),
+            "mismatch_request_ids": mismatches,
+            "missing_request_count": len(missing),
+            "missing_request_ids": missing,
+            "extra_request_count": len(extra),
+            "extra_request_ids": extra,
+            "passed": (
+                bool(baseline_ids)
+                and set(outputs) == baseline_ids
+                and not mismatches
+            ),
+        }
+    return result
+
+
+def _pareto_relations(mode_summaries: dict[str, Any]) -> dict[str, Any]:
+    """Classify throughput/overhead tradeoffs without inventing one total score."""
+    fields = {
+        "benefit": ("request_goodput_rps", "max_sustainable_rps"),
+        "cost": (
+            "cpu_core_seconds_per_request",
+            "process_read_bytes_per_request",
+            "process_write_bytes_per_request",
+            "cpu_rss_delta_mb",
+            "gpu_mem_delta_mb",
+        ),
+    }
+    relations: dict[str, Any] = {}
+    for mode, candidate in mode_summaries.items():
+        relations[mode] = {}
+        for baseline_mode, baseline in mode_summaries.items():
+            if mode == baseline_mode:
+                continue
+            candidate_values = {
+                "request_goodput_rps": candidate.get("request_goodput_rps"),
+                "max_sustainable_rps": candidate.get("max_sustainable_rps"),
+                **candidate.get("system_overhead_at_boundary", {}),
+                **candidate.get("resource_at_boundary", {}),
+            }
+            baseline_values = {
+                "request_goodput_rps": baseline.get("request_goodput_rps"),
+                "max_sustainable_rps": baseline.get("max_sustainable_rps"),
+                **baseline.get("system_overhead_at_boundary", {}),
+                **baseline.get("resource_at_boundary", {}),
+            }
+            required = fields["benefit"] + fields["cost"]
+            if any(
+                not isinstance(candidate_values.get(field), (int, float))
+                or isinstance(candidate_values.get(field), bool)
+                or not isinstance(baseline_values.get(field), (int, float))
+                or isinstance(baseline_values.get(field), bool)
+                for field in required
+            ):
+                relation = "N/A"
+            else:
+                benefits_not_worse = all(
+                    candidate_values[field] >= baseline_values[field]
+                    for field in fields["benefit"]
+                )
+                costs_not_worse = all(
+                    candidate_values[field] <= baseline_values[field]
+                    for field in fields["cost"]
+                )
+                candidate_strict = any(
+                    candidate_values[field] > baseline_values[field]
+                    for field in fields["benefit"]
+                ) or any(
+                    candidate_values[field] < baseline_values[field]
+                    for field in fields["cost"]
+                )
+                baseline_benefits_not_worse = all(
+                    baseline_values[field] >= candidate_values[field]
+                    for field in fields["benefit"]
+                )
+                baseline_costs_not_worse = all(
+                    baseline_values[field] <= candidate_values[field]
+                    for field in fields["cost"]
+                )
+                all_equal = all(
+                    candidate_values[field] == baseline_values[field]
+                    for field in required
+                )
+                if all_equal:
+                    relation = "equivalent"
+                elif benefits_not_worse and costs_not_worse and candidate_strict:
+                    relation = "dominates"
+                elif baseline_benefits_not_worse and baseline_costs_not_worse:
+                    relation = "dominated"
+                else:
+                    relation = "tradeoff"
+            relations[mode][baseline_mode] = {
+                "relation": relation,
+                "benefit_fields": list(fields["benefit"]),
+                "cost_fields": list(fields["cost"]),
+            }
+    return relations

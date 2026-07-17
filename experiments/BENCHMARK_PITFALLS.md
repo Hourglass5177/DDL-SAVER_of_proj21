@@ -783,3 +783,31 @@ runner通过SIGTERM结束vLLM时，scheduler/worker不保证执行`SharedOffload
 
 服务退出不等于外部资源已经回收。GPU进程、SSD payload、共享mmap和指标文件必须各自有
 run-scoped所有权与清理证据；没有精确归属时宁可停止并报告，也不能全局删除共享主机资源。
+
+## BUG 36: 同seed临时负载与异窗口资源不能证明公平在线适应（2026-07-17）
+
+### 症状
+
+正式goodput曾让每个connector各自按相同seed生成`prefix_repetition`。这只能说明生成参数
+相同，仓库和结果中没有逐请求内容、phase、session、arrival contract或SHA256。资源开销
+又来自另一个串行功能workload，不能与并发goodput拼成同一性能点；point也没有逐请求输出
+配对，错误恢复可能进入吞吐聚合。
+
+### 修复
+
+- 用本地tokenizer一次物化custom JSONL和manifest，记录场景、phase、身份、token分布、
+  内容来源、sampling和SHA256，所有mode固定顺序回放同一文件；
+- 正式point零显式warmup，同时保存vLLM detailed arrays并按trace request ID绑定；
+- 相同prompt的首次/重复观测输出digest必须一致，最终边界还与指定baseline逐请求对账；
+- workload窗口内启动进程树采样，记录CPU core-seconds、配额归一利用率、RSS、GPU显存、
+  可用时的NVML进程utilization、process I/O和采样器自身duty；缺采样时正式point失败；
+- 最后一个请求完成即封口性能/资源窗口，LMCache等遥测发布settle在窗口外执行；
+- SSD完成事件按timestamp和精确key建立本窗口backing复用血缘，并显式标记右删失；
+- 按cold_start/learn/shift/adapt汇总延迟、SLO恢复和可归属策略事件，不能逐请求观测的
+  physical miss/recompute token保持N/A。
+
+### 教训
+
+seed不是trace身份，功能workload的资源也不是性能workload的开销。在线系统必须把请求、
+到达、阶段、输出、物理事件和资源放在同一证据窗口；采不到的字段宁可N/A，不能用TTFT或
+另一次运行补齐。

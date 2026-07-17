@@ -184,13 +184,25 @@ python experiments/run_competition_metrics.py \
   --gate-result lmcache-cpu=/path/lmcache/single_result.json \
   --gate-result apc=/path/apc/single_result.json \
   --gate-result native=/path/native/single_result.json \
+  --workload-scenario mixed \
   --context-len 2048 --output-len 32 \
   --ttft-slo-ms 1000 --e2e-slo-ms 5000
 ```
 
-吞吐阶段调用当前环境的官方`vllm bench serve`：固定prefix-repetition trace，以
-Poisson到达发送请求，使用显式TTFT/E2E SLO，先指数扩大RPS再二分搜索，最终边界
-重复两次。SAVER性能点必须出现physical external-hit token，并同时存在本轮真实GPU→CPU
+吞吐阶段先用本地tokenizer物化版本化JSONL trace和manifest，再让当前环境的官方
+`vllm bench serve`以custom dataset、固定顺序、零显式warmup回放。默认`mixed`覆盖RAG、
+多轮对话、Agent工具调用、代码扫描和多租户；也可分别传`rag`、`conversation`、`agent`、
+`code_scan`或`multi_tenant`。每个请求记录phase、session、tenant、prefix group、实测token、
+正确性组和归一化Poisson arrival offset。全部模式必须使用同一trace SHA256；正式final trace
+可先用`experiments/generate_adaptive_trace.py`生成，再通过`--trace-path`锁定。
+vLLM 0.23的custom dataset加载器依赖`pandas`；应安装当前`requirements.txt`，启动前用
+小trace做加载检查，不能等模型服务启动后才把缺依赖误判为数据面故障。
+
+正式point使用显式TTFT/E2E SLO，先指数扩大RPS再二分搜索，最终边界重复两次。每个point
+必须具有完整detailed result、同prompt输出digest配对、同窗口进程树资源采样；任一缺失均
+失败。最后一个请求完成后立即封口性能和资源窗口，LMCache等为发布遥测而等待的settle在
+窗口外执行。跨模式还会按request ID与配对baseline比较输出digest。SAVER性能点必须出现physical
+external-hit token，并同时存在本轮真实GPU→CPU
 保存或SSD promotion；restart专项允许复用上一服务已发布的payload，不强制本轮重复保存。
 `point_result.json.saver_physical_reuse`进一步记录`reuse_tier`和
 `ssd_roundtrip_exercised`。adaptive准入在CPU足以容纳有价值工作集时可以不触发SSD，
@@ -205,6 +217,17 @@ external来源证据。探索点只跑一次，最终边界重复三次。若搜
 `effective_context_tokens`和扩展倍数保持N/A，不能把`--max-fillers`当作真实上限。
 正式报告在`competition_metrics.json`中同时保存门禁命中率/访问延迟、
 最大可持续RPS及增幅、最大有效工作集token及扩展倍数和所有point工件。
+
+资源开销与workload使用相同计时窗口。CPU报告core-seconds、raw/配额归一利用率、
+p50/p95、饱和比例和RSS；GPU报告进程树显存及NVML可用时的进程级SM utilization；同时
+保留process I/O、采样器自身duty、每请求成本、四段物理迁移量和窗口内SSD backing key
+复用率。无法采集写`N/A`。backing复用率在workload结束时右删失，只表示“本窗口写后又读”，
+不能解释为长期价值。结果按cold_start/learn/shift/adapt分阶段，报告shift后的SLO恢复滞后；
+当前connector不能逐请求区分physical external miss/recompute token，因此对应字段保持`N/A`。
+
+默认按`--mode-order-seed`确定性打乱模式执行顺序。至少使用三个不同order seed重复最终场景；
+不能靠调整trace内容、connector顺序或只选某个场景制造有利对照。报告只给收益/成本向量和
+Pareto关系，不产生单一总冠军分数。
 
 `--diagnostic`只用于调试编排器，会跳过功能资格结果要求，不能产生正式结论。
 

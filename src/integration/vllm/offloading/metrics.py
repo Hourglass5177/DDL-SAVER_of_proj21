@@ -207,6 +207,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     backing_admission_reasons: dict[str, int] = {}
     sticky_store_upgrades: dict[str, int] = {}
     backing_deferred_reasons: dict[str, int] = {}
+    ssd_key_events: list[tuple[int, str, tuple[str, ...], int]] = []
     git_commit = ""
     git_dirty = True
     model_id = ""
@@ -247,6 +248,20 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 )
                 or 0
             )
+            if name in {"ssd_store_complete", "ssd_load_complete"}:
+                completed_keys = tuple(
+                    str(key) for key in (event.get("completed_key_ids") or [])
+                )
+                completed_bytes = int(event.get("completed_bytes", 0) or 0)
+                if completed_keys and completed_bytes > 0:
+                    ssd_key_events.append(
+                        (
+                            int(event.get("timestamp_ns", 0) or 0),
+                            name,
+                            completed_keys,
+                            completed_bytes,
+                        )
+                    )
             latency_s = event.get("latency_s")
             if event.get("success") is True and latency_s is not None:
                 try:
@@ -422,6 +437,37 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         }
         for event, fields in transfer_phase_samples_us.items()
     }
+    stored_key_bytes: dict[str, int] = {}
+    reused_written_keys: set[str] = set()
+    for _, event_name, keys, completed_bytes in sorted(ssd_key_events):
+        bytes_per_key = completed_bytes // max(1, len(keys))
+        if event_name == "ssd_store_complete":
+            for key in keys:
+                stored_key_bytes[key] = bytes_per_key
+        else:
+            reused_written_keys.update(key for key in keys if key in stored_key_bytes)
+    stored_bytes_with_later_load = sum(
+        stored_key_bytes[key] for key in reused_written_keys
+    )
+    stored_bytes_with_keys = sum(stored_key_bytes.values())
+    backing_utility = {
+        "available": bool(stored_key_bytes),
+        "written_keys": len(stored_key_bytes),
+        "written_bytes": stored_bytes_with_keys,
+        "later_loaded_keys": len(reused_written_keys),
+        "later_loaded_bytes": stored_bytes_with_later_load,
+        "key_fraction": (
+            len(reused_written_keys) / len(stored_key_bytes)
+            if stored_key_bytes
+            else None
+        ),
+        "byte_fraction": (
+            stored_bytes_with_later_load / stored_bytes_with_keys
+            if stored_bytes_with_keys > 0
+            else None
+        ),
+        "censoring": "right-censored-at-workload-end",
+    }
     return {
         "metrics_schema_version": max_schema_version,
         "metrics_run_id": expected_run_id,
@@ -475,6 +521,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "backing_admission_reasons": backing_admission_reasons,
         "sticky_store_upgrades": sticky_store_upgrades,
         "backing_deferred_reasons": backing_deferred_reasons,
+        "observed_window_backing_utility": backing_utility,
         "ghost_hits": {"policy": policy_feedback.get("ghost_hit", 0)},
         "ghost_total": policy_feedback.get("ghost_hit", 0),
         "ftrl_updates": policy_weight_updates,

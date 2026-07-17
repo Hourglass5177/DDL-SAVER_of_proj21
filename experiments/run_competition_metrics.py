@@ -15,6 +15,7 @@ import errno
 import json
 import math
 import os
+import random
 import shutil
 import statistics
 import subprocess
@@ -29,12 +30,29 @@ REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
+from src.runtime.adaptive_metrics import (
+    _analyze_trace_outputs,
+    _boundary_points,
+    _cross_mode_output_equivalence,
+    _median_point_fields,
+    _pareto_relations,
+    _policy_events_by_phase,
+    _system_overhead,
+)
+from src.runtime.adaptive_trace import (
+    SCENARIOS,
+    build_manifest,
+    generate_trace,
+    load_trace,
+    write_trace_bundle,
+)
 from src.runtime.competition_metrics import (
     relative_improvement,
     search_integer_boundary,
     search_sustainable_rate,
 )
 from src.runtime.saver_bench import (
+    _SystemMetricsSampler,
     _combine_lmcache_snapshots,
     _collect_saver_internals,
     _delta_lmcache_metrics,
@@ -44,6 +62,7 @@ from src.runtime.saver_bench import (
     _terminate_owned_server,
 )
 
+
 def _atomic_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -51,6 +70,69 @@ def _atomic_json(path: Path, payload: Any) -> None:
         json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     os.replace(temporary, path)
+
+
+def _git_commit() -> str:
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=REPO,
+        text=True,
+        capture_output=True,
+        check=False,
+    ).stdout.strip()
+
+
+def _prepare_trace(args: argparse.Namespace, root: Path) -> tuple[Path, dict[str, Any]]:
+    """Load or materialize the immutable request content used by every mode."""
+    if args.trace_path:
+        trace_path = Path(args.trace_path).expanduser().resolve()
+        requests, manifest = load_trace(trace_path)
+        if len(requests) != args.num_prompts:
+            raise RuntimeError(
+                f"trace has {len(requests)} requests, expected {args.num_prompts}"
+            )
+        incompatible = [
+            str(request.get("request_id"))
+            for request in requests
+            if int(request.get("prompt_tokens", -1)) != args.context_len
+            or int(request.get("prefix_tokens", -1))
+            != args.context_len - args.suffix_len
+            or int(request.get("output_tokens", -1)) != args.output_len
+        ]
+        if incompatible:
+            raise RuntimeError(
+                "trace request lengths do not match the formal configuration: "
+                + ", ".join(incompatible[:5])
+            )
+        return trace_path, manifest
+
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(
+        args.model_path, trust_remote_code=True, local_files_only=True
+    )
+    # Arrival offsets describe the normalized unit-rate schedule. vLLM rescales
+    # this same seeded Gamma vector to every offered rate during boundary search.
+    requests = generate_trace(
+        tokenizer,
+        scenario=args.workload_scenario,
+        request_count=args.num_prompts,
+        context_len=args.context_len,
+        suffix_len=args.suffix_len,
+        output_len=args.output_len,
+        request_rate=1.0,
+        seed=args.seed,
+    )
+    manifest = build_manifest(
+        requests,
+        tokenizer=tokenizer,
+        workload_scenario=args.workload_scenario,
+        request_rate=1.0,
+        seed=args.seed,
+        generator_commit=_git_commit(),
+    )
+    trace_path, _ = write_trace_bundle(root / "trace", requests, manifest)
+    return trace_path, manifest
 
 
 def _parse_modes(raw: str) -> list[str]:
@@ -301,6 +383,11 @@ def _scrape_lmcache_metrics_sync(port_start: int) -> dict[str, Any]:
     return _combine_lmcache_snapshots(snapshots, failures)
 
 
+def _trace_request_prefix(args: argparse.Namespace) -> str:
+    manifest = getattr(args, "_trace_manifest", {}) or {}
+    return f"trace-{str(manifest.get('trace_sha256', 'unknown'))[:12]}-"
+
+
 def _build_vllm_bench_command(
     args: argparse.Namespace,
     *,
@@ -312,6 +399,8 @@ def _build_vllm_bench_command(
     vllm_cli: str,
 ) -> list[str]:
     """Build one deterministic, fixed-length online-serving probe."""
+    trace_path = getattr(args, "_trace_path", None)
+    trace_manifest = getattr(args, "_trace_manifest", {}) or {}
     command = [
         vllm_cli,
         "bench",
@@ -326,49 +415,73 @@ def _build_vllm_bench_command(
         args.served_model_name,
         "--tokenizer",
         args.model_path,
-        "--dataset-name",
-        "prefix_repetition",
-        "--prefix-repetition-num-prefixes",
-        str(args.num_prefixes),
-        "--prefix-repetition-prefix-len",
-        str(args.context_len - args.suffix_len),
-        "--prefix-repetition-suffix-len",
-        str(args.suffix_len),
-        "--prefix-repetition-output-len",
-        str(args.output_len),
-        "--num-prompts",
-        str(args.num_prompts),
-        "--num-warmups",
-        str(args.num_warmups),
-        "--request-rate",
-        str(offered_rps),
-        "--burstiness",
-        "1.0",
-        "--max-concurrency",
-        str(args.max_concurrency),
-        "--seed",
-        str(args.seed),
-        "--temperature",
-        "0",
-        "--ignore-eos",
-        "--goodput",
-        f"ttft:{args.ttft_slo_ms}",
-        f"e2el:{args.e2e_slo_ms}",
-        "--percentile-metrics",
-        "ttft,e2el",
-        "--metric-percentiles",
-        "50,95,99",
-        "--save-result",
-        "--save-detailed",
-        "--result-dir",
-        str(run_dir),
-        "--result-filename",
-        "vllm-result.json",
-        "--metadata",
-        f"connector_mode={mode}",
-        f"offered_rps={offered_rps}",
-        f"attempt={attempt}",
     ]
+    if trace_path:
+        command.extend(
+            [
+                "--dataset-name",
+                "custom",
+                "--dataset-path",
+                str(trace_path),
+                "--disable-shuffle",
+                "--skip-chat-template",
+                "--no-oversample",
+                "--request-id-prefix",
+                _trace_request_prefix(args),
+            ]
+        )
+    else:
+        command.extend(
+            [
+                "--dataset-name",
+                "prefix_repetition",
+                "--prefix-repetition-num-prefixes",
+                str(args.num_prefixes),
+                "--prefix-repetition-prefix-len",
+                str(args.context_len - args.suffix_len),
+                "--prefix-repetition-suffix-len",
+                str(args.suffix_len),
+                "--prefix-repetition-output-len",
+                str(args.output_len),
+            ]
+        )
+    command.extend(
+        [
+            "--num-prompts",
+            str(args.num_prompts),
+            "--num-warmups",
+            str(args.num_warmups),
+            "--request-rate",
+            str(offered_rps),
+            "--burstiness",
+            "1.0",
+            "--max-concurrency",
+            str(args.max_concurrency),
+            "--seed",
+            str(args.seed),
+            "--temperature",
+            "0",
+            "--ignore-eos",
+            "--goodput",
+            f"ttft:{args.ttft_slo_ms}",
+            f"e2el:{args.e2e_slo_ms}",
+            "--percentile-metrics",
+            "ttft,e2el",
+            "--metric-percentiles",
+            "50,95,99",
+            "--save-result",
+            "--save-detailed",
+            "--result-dir",
+            str(run_dir),
+            "--result-filename",
+            "vllm-result.json",
+            "--metadata",
+            f"connector_mode={mode}",
+            f"offered_rps={offered_rps}",
+            f"attempt={attempt}",
+            f"trace_sha256={trace_manifest.get('trace_sha256', 'calibration')}",
+        ]
+    )
     profile = getattr(args, "_saver_recompute_profile", None)
     if mode == "saver-offload" and profile:
         command.extend(
@@ -450,6 +563,8 @@ def _build_recompute_calibration_command(
     calibration_args.max_concurrency = 1
     calibration_args.output_len = 1
     calibration_args._saver_recompute_profile = None
+    calibration_args._trace_path = None
+    calibration_args._trace_manifest = None
     return _build_vllm_bench_command(
         calibration_args,
         mode="native",
@@ -600,12 +715,16 @@ def _run_goodput_point(
     run_dir.mkdir(parents=True, exist_ok=False)
     server_args = _server_args(args, mode, run_dir, port)
     server = None
+    resource_sampler: _SystemMetricsSampler | None = None
+    resource: dict[str, Any] = {}
     command: list[str] = []
     started = time.monotonic()
+    startup_s: float | None = None
     try:
         if mode == "saver-offload":
             _ensure_point_disk_budget(run_dir, args.ssd_gb)
         server = _start_server(server_args)
+        startup_s = time.monotonic() - started
         lmcache_before = (
             _scrape_lmcache_metrics_sync(port + 1000)
             if mode == "lmcache-cpu" else {}
@@ -624,6 +743,10 @@ def _run_goodput_point(
         )
         command_path = run_dir / "command.json"
         _atomic_json(command_path, {"argv": command, "offered_rps": offered_rps})
+        resource_sampler = _SystemMetricsSampler(
+            server.pid, interval_s=args.resource_sample_interval_s
+        )
+        resource_sampler.start()
         process = subprocess.run(
             command,
             cwd=REPO,
@@ -631,11 +754,20 @@ def _run_goodput_point(
             capture_output=True,
             timeout=args.point_timeout_s,
         )
+        resource = resource_sampler.stop()
+        resource_sampler = None
+        resource["startup_s"] = startup_s
         (run_dir / "stdout.log").write_text(process.stdout, encoding="utf-8")
         (run_dir / "stderr.log").write_text(process.stderr, encoding="utf-8")
         if process.returncode != 0:
             raise RuntimeError(f"vllm bench serve exited {process.returncode}")
         raw = json.loads(_find_saved_result(run_dir).read_text(encoding="utf-8"))
+        trace_analysis = _analyze_trace_outputs(
+            raw,
+            getattr(args, "_trace_requests", []),
+            ttft_slo_ms=args.ttft_slo_ms,
+            e2e_slo_ms=args.e2e_slo_ms,
+        )
         # LMCache 0.4.7 publishes request stats on a 10-second logger tick.
         # Other modes do not pay this telemetry-only delay.
         settle_seconds = (
@@ -646,6 +778,22 @@ def _run_goodput_point(
         time.sleep(settle_seconds)
         saver = _collect_saver_internals(
             server_args._metrics_path, server_args._metrics_run_id
+        )
+        policy_phase = (
+            _policy_events_by_phase(
+                server_args._metrics_path,
+                server_args._metrics_run_id,
+                getattr(args, "_trace_requests", []),
+                _trace_request_prefix(args),
+            )
+            if mode == "saver-offload"
+            else {
+                "available": False,
+                "reason": "policy telemetry only applies to saver-offload",
+                "assigned_event_count": 0,
+                "unassigned_event_count": 0,
+                "by_phase": {},
+            }
         )
         lmcache = (
             _delta_lmcache_metrics(
@@ -659,6 +807,7 @@ def _run_goodput_point(
         goodput = float(raw.get("request_goodput", 0.0) or 0.0)
         slo_fraction = goodput / max(throughput, 1e-12)
         keeps_up = throughput >= offered_rps * args.min_achieved_fraction
+        resource_valid = resource.get("valid") is True
         physical = True
         physical_reason = ""
         saver_reuse = {}
@@ -683,6 +832,8 @@ def _run_goodput_point(
             and slo_fraction >= args.slo_success_fraction
             and keeps_up
             and physical
+            and trace_analysis["passed"]
+            and (resource_valid or getattr(args, "diagnostic", False))
         )
         reasons = []
         if completed != args.num_prompts or failed:
@@ -693,8 +844,20 @@ def _run_goodput_point(
             reasons.append(f"achieved/offered={throughput / offered_rps:.4f}")
         if physical_reason:
             reasons.append(physical_reason)
+        if not trace_analysis["passed"]:
+            reasons.append(
+                "trace output validation failed: "
+                f"pairs={trace_analysis['validation_pair_count']}, "
+                f"mismatches={trace_analysis['validation_mismatch_count']}, "
+                f"input_length_mismatches="
+                f"{trace_analysis['input_length_mismatch_count']}, "
+                f"output_length_mismatches="
+                f"{trace_analysis['output_length_mismatch_count']}"
+            )
+        if not resource_valid and not getattr(args, "diagnostic", False):
+            reasons.append("formal point lacks valid process-tree resource samples")
         result = {
-            "schema_version": "saver.serving-goodput.v1",
+            "schema_version": "saver.serving-goodput.v2",
             "mode": mode,
             "offered_rps": offered_rps,
             "attempt": attempt,
@@ -706,6 +869,14 @@ def _run_goodput_point(
             "saver": saver,
             "saver_physical_reuse": saver_reuse,
             "lmcache": lmcache,
+            "trace": {
+                "path": str(getattr(args, "_trace_path", "")),
+                "sha256": getattr(args, "_trace_manifest", {}).get("trace_sha256"),
+                **trace_analysis,
+                "policy_events_by_phase": policy_phase,
+            },
+            "resource": resource,
+            "system_overhead": _system_overhead(resource, saver, completed),
             "run_id": server_args._metrics_run_id,
             "git_commit": server_args._git_commit,
             "git_dirty": server_args._git_dirty,
@@ -719,14 +890,19 @@ def _run_goodput_point(
         _atomic_json(run_dir / "point_result.json", result)
         return result
     except Exception as exc:
+        if resource_sampler is not None:
+            resource = resource_sampler.stop()
+            resource_sampler = None
+            resource["startup_s"] = startup_s
         result = {
-            "schema_version": "saver.serving-goodput.v1",
+            "schema_version": "saver.serving-goodput.v2",
             "mode": mode,
             "offered_rps": offered_rps,
             "attempt": attempt,
             "passed": False,
             "reason": f"{type(exc).__name__}: {exc}",
             "command": command,
+            "resource": resource,
             "elapsed_s": time.monotonic() - started,
         }
         _atomic_json(run_dir / "point_result.json", result)
@@ -800,6 +976,53 @@ def run_throughput(args: argparse.Namespace, modes: list[str], root: Path) -> di
                 if rate is not None else None
             ),
         }
+        boundary_points = _boundary_points(points, rate)
+        mode_summaries[mode]["resource_at_boundary"] = _median_point_fields(
+            boundary_points,
+            "resource",
+            (
+                "cpu_core_seconds",
+                "cpu_pct",
+                "cpu_pct_p50",
+                "cpu_pct_p95",
+                "cpu_pct_normalized",
+                "cpu_saturation_fraction",
+                "cpu_rss_idle_mb",
+                "cpu_rss_peak_mb",
+                "cpu_rss_delta_mb",
+                "gpu_mem_idle_mb",
+                "gpu_mem_peak_mb",
+                "gpu_mem_delta_mb",
+                "gpu_sm_util_pct_mean",
+                "gpu_sm_util_pct_p50",
+                "gpu_sm_util_pct_p95",
+                "process_read_delta_bytes",
+                "process_write_delta_bytes",
+                "startup_s",
+                "sampler_collection_time_s",
+                "sampler_collection_p95_ms",
+                "sampler_duty_fraction",
+            ),
+        )
+        mode_summaries[mode]["system_overhead_at_boundary"] = _median_point_fields(
+            boundary_points,
+            "system_overhead",
+            (
+                "cpu_core_seconds_per_request",
+                "process_read_bytes_per_request",
+                "process_write_bytes_per_request",
+                "physical_movement_bytes_per_request",
+                "movement_amplification_per_restore_byte",
+                "observed_ssd_read_write_ratio",
+            ),
+        )
+        representative = boundary_points[-1] if boundary_points else {}
+        mode_summaries[mode]["phase_summary_at_boundary"] = representative.get(
+            "trace", {}
+        ).get("phase_summary", {})
+        mode_summaries[mode]["adaptation_at_boundary"] = representative.get(
+            "trace", {}
+        ).get("adaptation", {})
         _atomic_json(root / "throughput-progress.json", {
             "modes": mode_summaries,
             "points": all_points,
@@ -833,7 +1056,20 @@ def run_throughput(args: argparse.Namespace, modes: list[str], root: Path) -> di
         summary["headline_improvement"] = summary["improvement_vs"].get(
             args.throughput_baseline
         )
-    return {"modes": mode_summaries, "points": all_points}
+    output_equivalence = _cross_mode_output_equivalence(
+        mode_summaries, all_points, args.throughput_baseline
+    )
+    for mode, summary in mode_summaries.items():
+        correctness = output_equivalence.get("modes", {}).get(mode, {})
+        summary["cross_mode_output_equivalence"] = correctness
+        summary["evidence_valid"] = correctness.get("passed") is True
+        summary["headline_improvement_valid"] = summary["evidence_valid"]
+    return {
+        "modes": mode_summaries,
+        "points": all_points,
+        "cross_mode_output_equivalence": output_equivalence,
+        "pareto_relations": _pareto_relations(mode_summaries),
+    }
 
 
 def _read_working_set_tokens(run_dir: Path) -> int | None:
@@ -1005,6 +1241,7 @@ def _run_capacity_point(
             payload.get("metrics", {}).get("external_cache_hit_tokens", 0) or 0
         )
         saver = payload.get("saver", {})
+        resource = payload.get("system", {})
         demote_count = int(saver.get("demote_count", 0) or 0)
         promote_count = int(saver.get("promote_count", 0) or 0)
         reuse_source = _capacity_reuse_source(recovery_cached, external)
@@ -1015,17 +1252,25 @@ def _run_capacity_point(
             and min_recovery_fraction is not None
             and float(min_recovery_fraction) >= args.capacity_hit_fraction
         )
-        passed = process.returncode == 0 and exact and errors == 0 and physical_reuse
+        resource_valid = resource.get("valid") is True
+        passed = (
+            process.returncode == 0
+            and exact
+            and errors == 0
+            and physical_reuse
+            and (resource_valid or getattr(args, "diagnostic", False))
+        )
         reason = ""
         if not passed:
             reason = (
                 f"exit={process.returncode}, exact={exact}, errors={errors}, "
                 f"recovery_cached={recovery_cached}, external={external}, "
                 f"recovery_requests={recovery_coverage.get('request_count')}/{fillers}, "
-                f"min_hit_fraction={min_recovery_fraction}"
+                f"min_hit_fraction={min_recovery_fraction}, "
+                f"resource_valid={resource_valid}"
             )
         point = {
-            "schema_version": "saver.effective-context.v1",
+            "schema_version": "saver.effective-context.v2",
             "mode": mode,
             "fillers": fillers,
             "attempt": attempt,
@@ -1042,6 +1287,12 @@ def _run_capacity_point(
             "saver_reuse_tier": (
                 "ssd" if promote_count > 0 else "cpu" if external > 0 else None
             ),
+            "resource": resource,
+            "system_overhead": _system_overhead(
+                resource,
+                saver,
+                int(payload.get("phase", {}).get("num_success", 0) or 0),
+            ),
             "git_commit": payload.get("config", {}).get("metrics_git_commit"),
             "git_dirty": payload.get("config", {}).get("metrics_git_dirty"),
             "elapsed_s": time.monotonic() - started,
@@ -1049,7 +1300,7 @@ def _run_capacity_point(
         }
     except Exception as exc:
         point = {
-            "schema_version": "saver.effective-context.v1",
+            "schema_version": "saver.effective-context.v2",
             "mode": mode,
             "fillers": fillers,
             "attempt": attempt,
@@ -1138,6 +1389,29 @@ def run_capacity(args: argparse.Namespace, modes: list[str], root: Path) -> dict
                     for point in matching
                 ))
                 if matching and mode == "saver-offload" else None
+            ),
+            "resource_at_boundary": _median_point_fields(
+                matching,
+                "resource",
+                (
+                    "cpu_core_seconds",
+                    "cpu_pct_mean",
+                    "cpu_pct_p50",
+                    "cpu_pct_p95",
+                    "cpu_pct_normalized",
+                    "cpu_saturation_fraction",
+                    "cpu_rss_delta_mb",
+                    "gpu_mem_delta_mb",
+                    "gpu_sm_util_pct_mean",
+                    "gpu_sm_util_pct_p50",
+                    "gpu_sm_util_pct_p95",
+                    "process_read_bytes",
+                    "process_write_bytes",
+                    "server_startup_s",
+                    "sampler_collection_time_s",
+                    "sampler_collection_p95_ms",
+                    "sampler_duty_fraction",
+                ),
             ),
         }
         all_points[mode] = points
@@ -1228,8 +1502,22 @@ def _parse_args() -> argparse.Namespace:
         help="retain multi-GiB SAVER SSD payloads after each benchmark point",
     )
     parser.add_argument("--num-prompts", type=int, default=64)
-    parser.add_argument("--num-warmups", type=int, default=4)
+    parser.add_argument(
+        "--num-warmups",
+        type=int,
+        default=0,
+        help="explicit client warmups; formal online-adaptation runs default to zero",
+    )
     parser.add_argument("--num-prefixes", type=int, default=16)
+    parser.add_argument("--trace-path", default=None)
+    parser.add_argument(
+        "--workload-scenario", choices=SCENARIOS, default="mixed"
+    )
+    parser.add_argument(
+        "--mode-order-policy", choices=["seeded", "given"], default="seeded"
+    )
+    parser.add_argument("--mode-order-seed", type=int, default=20260717)
+    parser.add_argument("--resource-sample-interval-s", type=float, default=0.5)
     parser.add_argument("--ttft-slo-ms", type=float, default=1000.0)
     parser.add_argument("--e2e-slo-ms", type=float, default=5000.0)
     parser.add_argument("--slo-success-fraction", type=float, default=0.99)
@@ -1280,13 +1568,35 @@ def main() -> None:
         raise SystemExit("--recompute-calibration-samples must be at least 3")
     if args.recompute_calibration_rps <= 0:
         raise SystemExit("--recompute-calibration-rps must be positive")
+    if args.resource_sample_interval_s <= 0:
+        raise SystemExit("--resource-sample-interval-s must be positive")
+    if not args.diagnostic and args.num_warmups != 0:
+        raise SystemExit("formal online-adaptation runs require --num-warmups 0")
     modes = _parse_modes(args.modes)
+    if args.mode_order_policy == "seeded":
+        random.Random(args.mode_order_seed).shuffle(modes)
+    args._mode_execution_order = list(modes)
     if args.phase in {"throughput", "all"} and args.throughput_baseline not in modes:
         raise SystemExit("throughput baseline must be included in --modes")
     root = Path(args.output_root).expanduser().resolve()
     if root.exists() and any(root.iterdir()):
         raise SystemExit(f"output root must be empty: {root}")
     root.mkdir(parents=True, exist_ok=True)
+
+    trace_path: Path | None = None
+    trace_manifest: dict[str, Any] | None = None
+    if args.phase in {"throughput", "all"}:
+        trace_path, trace_manifest = _prepare_trace(args, root)
+        trace_requests, verified_manifest = load_trace(trace_path)
+        if verified_manifest.get("trace_sha256") != trace_manifest.get("trace_sha256"):
+            raise SystemExit("trace manifest changed after materialization")
+        args._trace_path = str(trace_path)
+        args._trace_manifest = trace_manifest
+        args._trace_requests = trace_requests
+    else:
+        args._trace_path = None
+        args._trace_manifest = None
+        args._trace_requests = []
 
     gates: dict[str, Any] = {}
     if not args.diagnostic:
@@ -1330,18 +1640,27 @@ def main() -> None:
     args._saver_recompute_profile = recompute_profile
 
     report: dict[str, Any] = {
-        "schema_version": "saver.competition-metrics.v1",
+        "schema_version": "saver.competition-metrics.v2",
         "method": {
             "throughput": "Poisson request-rate search under TTFT/E2E SLO",
             "effective_context": (
                 "maximum physically reusable KV working-set tokens at fixed "
                 "per-request context, exponential bracket plus binary search"
             ),
+            "mode_execution_order": list(modes),
+            "mode_order_policy": args.mode_order_policy,
+            "mode_order_seed": args.mode_order_seed,
         },
         "gates": gates,
         "recompute_profile": recompute_profile,
         "recompute_calibration": recompute_calibration,
-        "config": vars(args),
+        "trace": {
+            "path": str(trace_path) if trace_path else None,
+            "manifest": trace_manifest,
+        },
+        "config": {
+            key: value for key, value in vars(args).items() if not key.startswith("_")
+        },
     }
     if args.phase in {"throughput", "all"}:
         report["throughput"] = run_throughput(args, modes, root / "throughput")
@@ -1349,6 +1668,19 @@ def main() -> None:
         report["effective_context"] = run_capacity(
             args, modes, root / "effective-context"
         )
+    throughput_modes = report.get("throughput", {}).get("modes", {})
+    report["evidence_status"] = {
+        "formal": not args.diagnostic,
+        "trace_verified": bool(trace_manifest),
+        "throughput_modes_valid": (
+            all(summary.get("evidence_valid") is True for summary in throughput_modes.values())
+            if throughput_modes
+            else None
+        ),
+        "note": (
+            "native Linux execution is still required before making performance claims"
+        ),
+    }
     _atomic_json(root / "competition_metrics.json", report)
 
 

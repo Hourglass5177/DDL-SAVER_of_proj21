@@ -1242,47 +1242,128 @@ def _collect_system_metrics(server_pid: int = 0) -> dict:
         info["process_read_bytes"] = io_read
         info["process_write_bytes"] = io_write
         info["sampled_process_count"] = len(process_pids)
+        try:
+            affinity_cores = len(proc.cpu_affinity())
+        except (AttributeError, psutil.AccessDenied):
+            affinity_cores = len(os.sched_getaffinity(proc.pid))
+        quota_cores: float | None = None
+        cpu_max = Path("/sys/fs/cgroup/cpu.max")
+        if cpu_max.is_file():
+            quota, period = cpu_max.read_text(encoding="utf-8").split()[:2]
+            if quota != "max" and float(period) > 0:
+                quota_cores = float(quota) / float(period)
+        info["cpu_capacity_cores"] = round(
+            min(float(affinity_cores), quota_cores)
+            if quota_cores is not None
+            else float(affinity_cores),
+            3,
+        )
     except Exception:
         info["cpu_rss_mb"] = 0
         info["cpu_time_s"] = 0.0
         info["process_read_bytes"] = 0
         info["process_write_bytes"] = 0
         info["sampled_process_count"] = 0
+        info["cpu_capacity_cores"] = float(os.cpu_count() or 1)
 
-    # GPU memory attributed to the same server process tree.
+    # Prefer NVML so the sampler does not launch nvidia-smi every interval.
     info["gpu_allocated_mb"] = 0.0
+    info["gpu_metric_source"] = "unavailable"
+    info["gpu_sm_util_pct"] = None
+    info["gpu_util_metric_source"] = "unavailable"
+    nvml_available = False
     try:
-        nvidia_smi = shutil.which("nvidia-smi") or "/usr/lib/wsl/lib/nvidia-smi"
-        result = subprocess.run(
-            [
-                nvidia_smi,
-                "--query-compute-apps=pid,used_memory",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        gpu_mb = 0.0
-        matched_process = False
-        for line in result.stdout.splitlines():
-            fields = [field.strip() for field in line.split(",")]
-            if len(fields) != 2:
-                continue
+        import pynvml
+
+        pynvml.nvmlInit()
+        nvml_available = True
+        memory_by_device_pid: dict[tuple[int, int], int] = {}
+        sm_util = 0.0
+        matched_samples = 0
+        since_us = int((time.time() - 2.0) * 1_000_000)
+        for device_index in range(pynvml.nvmlDeviceGetCount()):
+            handle = pynvml.nvmlDeviceGetHandleByIndex(device_index)
+            for getter_name in (
+                "nvmlDeviceGetComputeRunningProcesses",
+                "nvmlDeviceGetGraphicsRunningProcesses",
+            ):
+                getter = getattr(pynvml, getter_name, None)
+                if getter is None:
+                    continue
+                try:
+                    running = getter(handle)
+                except Exception:
+                    continue
+                for process in running:
+                    pid = int(process.pid)
+                    used = int(getattr(process, "usedGpuMemory", 0) or 0)
+                    if pid in process_pids and 0 <= used < 2**60:
+                        memory_by_device_pid[(device_index, pid)] = used
             try:
-                if int(fields[0]) in process_pids:
-                    gpu_mb += float(fields[1])
-                    matched_process = True
-            except ValueError:
-                continue
-        info["gpu_allocated_mb"] = round(gpu_mb, 1)
-        info["gpu_metric_source"] = (
-            "nvidia-smi-process-tree"
-            if matched_process else "unavailable-no-matched-process"
+                samples = pynvml.nvmlDeviceGetProcessUtilization(handle, since_us)
+            except Exception:
+                samples = []
+            latest_by_pid: dict[int, Any] = {}
+            for sample in samples:
+                if int(sample.pid) in process_pids:
+                    previous = latest_by_pid.get(int(sample.pid))
+                    if previous is None or sample.timeStamp > previous.timeStamp:
+                        latest_by_pid[int(sample.pid)] = sample
+            sm_util += sum(float(sample.smUtil) for sample in latest_by_pid.values())
+            matched_samples += len(latest_by_pid)
+        info["gpu_allocated_mb"] = round(
+            sum(memory_by_device_pid.values()) / (1024 * 1024), 1
         )
+        info["gpu_metric_source"] = (
+            "nvml-process-tree"
+            if memory_by_device_pid
+            else "unavailable-no-matched-process"
+        )
+        if matched_samples:
+            info["gpu_sm_util_pct"] = sm_util
+            info["gpu_util_metric_source"] = "nvml-process-tree"
+        else:
+            info["gpu_util_metric_source"] = "unavailable-no-process-sample"
+        pynvml.nvmlShutdown()
     except Exception:
-        info["gpu_metric_source"] = "unavailable"
+        try:
+            pynvml.nvmlShutdown()
+        except Exception:
+            pass
+    if not nvml_available:
+        try:
+            nvidia_smi = shutil.which("nvidia-smi") or "/usr/lib/wsl/lib/nvidia-smi"
+            result = subprocess.run(
+                [
+                    nvidia_smi,
+                    "--query-compute-apps=pid,used_memory",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            gpu_mb = 0.0
+            matched_process = False
+            for line in result.stdout.splitlines():
+                fields = [field.strip() for field in line.split(",")]
+                if len(fields) != 2:
+                    continue
+                try:
+                    if int(fields[0]) in process_pids:
+                        gpu_mb += float(fields[1])
+                        matched_process = True
+                except ValueError:
+                    continue
+            info["gpu_allocated_mb"] = round(gpu_mb, 1)
+            info["gpu_metric_source"] = (
+                "nvidia-smi-process-tree"
+                if matched_process
+                else "unavailable-no-matched-process"
+            )
+        except Exception:
+            pass
     return info
 
 
@@ -1300,15 +1381,22 @@ class _SystemMetricsSampler:
     def start(self) -> None:
         self._thread.start()
 
+    def _sample(self) -> tuple[float, dict[str, Any]]:
+        started = time.monotonic()
+        metrics = _collect_system_metrics(self.server_pid)
+        finished = time.monotonic()
+        metrics["collector_duration_s"] = finished - started
+        return finished, metrics
+
     def _run(self) -> None:
         while not self._stop.is_set():
-            self.samples.append((time.monotonic(), _collect_system_metrics(self.server_pid)))
+            self.samples.append(self._sample())
             self._stop.wait(self.interval_s)
 
     def stop(self) -> dict[str, Any]:
         self._stop.set()
         self._thread.join(timeout=self.interval_s + 6)
-        self.samples.append((time.monotonic(), _collect_system_metrics(self.server_pid)))
+        self.samples.append(self._sample())
         if not self.samples:
             return {}
         first_t, first = self.samples[0]
@@ -1320,9 +1408,78 @@ class _SystemMetricsSampler:
         result["gpu_mem_peak_mb"] = max(
             sample.get("gpu_allocated_mb", 0) for _, sample in self.samples
         )
+        result["cpu_rss_idle_mb"] = float(first.get("cpu_rss_mb", 0) or 0)
+        result["cpu_rss_delta_mb"] = max(
+            0.0, result["cpu_rss_peak_mb"] - result["cpu_rss_idle_mb"]
+        )
+        result["gpu_mem_idle_mb"] = float(first.get("gpu_allocated_mb", 0) or 0)
+        result["gpu_mem_delta_mb"] = max(
+            0.0, result["gpu_mem_peak_mb"] - result["gpu_mem_idle_mb"]
+        )
         elapsed = max(1e-6, last_t - first_t)
         cpu_delta = max(0.0, last.get("cpu_time_s", 0) - first.get("cpu_time_s", 0))
+        result["sample_window_s"] = elapsed
+        result["cpu_core_seconds"] = cpu_delta
         result["cpu_pct"] = round(cpu_delta / elapsed * 100.0, 1)
+        interval_cpu_pct: list[float] = []
+        for (before_t, before), (after_t, after) in zip(
+            self.samples, self.samples[1:], strict=False
+        ):
+            interval = after_t - before_t
+            if interval <= 0:
+                continue
+            interval_cpu_pct.append(
+                max(
+                    0.0,
+                    float(after.get("cpu_time_s", 0) or 0)
+                    - float(before.get("cpu_time_s", 0) or 0),
+                )
+                / interval
+                * 100.0
+            )
+        sorted_cpu = sorted(interval_cpu_pct)
+
+        def percentile(values: list[float], fraction: float) -> float | None:
+            if not values:
+                return None
+            position = (len(values) - 1) * fraction
+            lower = int(position)
+            upper = min(len(values) - 1, lower + 1)
+            weight = position - lower
+            return values[lower] * (1.0 - weight) + values[upper] * weight
+
+        result["cpu_pct_p50"] = percentile(sorted_cpu, 0.50)
+        result["cpu_pct_p95"] = percentile(sorted_cpu, 0.95)
+        capacity = max(
+            1e-6,
+            min(
+                float(sample.get("cpu_capacity_cores", 1) or 1)
+                for _, sample in self.samples
+            ),
+        )
+        result["cpu_capacity_cores"] = capacity
+        result["cpu_pct_normalized"] = round(result["cpu_pct"] / capacity, 2)
+        result["cpu_saturation_fraction"] = (
+            sum(value / capacity >= 90.0 for value in interval_cpu_pct)
+            / len(interval_cpu_pct)
+            if interval_cpu_pct
+            else None
+        )
+        gpu_util = [
+            float(sample["gpu_sm_util_pct"])
+            for _, sample in self.samples
+            if isinstance(sample.get("gpu_sm_util_pct"), (int, float))
+        ]
+        sorted_gpu_util = sorted(gpu_util)
+        result["gpu_sm_util_pct_mean"] = (
+            statistics.mean(gpu_util) if gpu_util else None
+        )
+        result["gpu_sm_util_pct_p50"] = percentile(sorted_gpu_util, 0.50)
+        result["gpu_sm_util_pct_p95"] = percentile(sorted_gpu_util, 0.95)
+        result["gpu_util_valid_sample_count"] = len(gpu_util)
+        result["gpu_util_metric_source"] = (
+            "nvml-process-tree" if gpu_util else "unavailable"
+        )
         result["process_read_delta_bytes"] = max(
             0, last.get("process_read_bytes", 0) - first.get("process_read_bytes", 0)
         )
@@ -1330,6 +1487,40 @@ class _SystemMetricsSampler:
             0, last.get("process_write_bytes", 0) - first.get("process_write_bytes", 0)
         )
         result["sample_count"] = len(self.samples)
+        collector_durations = [
+            float(sample.get("collector_duration_s", 0) or 0)
+            for _, sample in self.samples
+        ]
+        result["sampler_collection_time_s"] = sum(collector_durations)
+        result["sampler_collection_p95_ms"] = (
+            percentile(sorted(collector_durations), 0.95) * 1000.0
+            if collector_durations
+            else None
+        )
+        result["sampler_duty_fraction"] = min(
+            1.0, sum(collector_durations) / elapsed
+        )
+        process_tree_valid = bool(
+            len(self.samples) >= 2
+            and any(
+                int(sample.get("sampled_process_count", 0) or 0) > 0
+                for _, sample in self.samples
+            )
+        )
+        gpu_memory_valid = any(
+            sample.get("gpu_metric_source")
+            in {"nvml-process-tree", "nvidia-smi-process-tree"}
+            for _, sample in self.samples
+        )
+        invalid_reasons: list[str] = []
+        if not process_tree_valid:
+            invalid_reasons.append("owned process tree was not sampled")
+        if not gpu_memory_valid:
+            invalid_reasons.append("owned GPU process memory was not attributed")
+        result["process_tree_valid"] = process_tree_valid
+        result["gpu_memory_valid"] = gpu_memory_valid
+        result["invalid_reasons"] = invalid_reasons
+        result["valid"] = process_tree_valid and gpu_memory_valid
         return result
 
 
@@ -2079,10 +2270,12 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     pre_payload_files = pre_payload["pt_files"]
     pre_payload_mb = pre_payload["payload_mb"]
     pre_sys = _collect_system_metrics(server_pid=getattr(args, '_server_pid', 0))
-    system_sampler = _SystemMetricsSampler(getattr(args, '_server_pid', 0))
+    system_sampler: _SystemMetricsSampler | None = _SystemMetricsSampler(
+        getattr(args, '_server_pid', 0)
+    )
     system_sampler.start()
-    t_start = time.perf_counter()
-
+    post_sys: dict[str, Any] = {}
+    measurement_active = False
     timeout = aiohttp.ClientTimeout(total=600, connect=10, sock_read=300)
     lmcache_before: dict[str, Any] = {}
     lmcache_after: dict[str, Any] = {}
@@ -2093,18 +2286,25 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
                     session, args.port + 1000
                 )
             metrics.start_measurement()
+            measurement_active = True
             phase_result = await _run_workload_phases(
                 session, f"http://127.0.0.1:{args.port}",
                 workload, served_model, args.output_len, metrics,
                 enable_recompute_profile=args.connector_mode == "saver-offload",
             )
+            metrics.stop_measurement()
+            measurement_active = False
+            post_sys = system_sampler.stop()
+            system_sampler = None
             if args.connector_mode == "lmcache-cpu":
                 lmcache_after = await _wait_for_lmcache_metrics(
                     session, args.port + 1000, lmcache_before
                 )
     finally:
-        metrics.stop_measurement()
-        post_sys = system_sampler.stop()
+        if measurement_active:
+            metrics.stop_measurement()
+        if system_sampler is not None:
+            post_sys = system_sampler.stop()
 
     # Post-benchmark metrics — all 5 competition dimensions
     post_payload = _collect_payload_metrics()
@@ -2113,8 +2313,6 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         getattr(args, "_metrics_run_id", ""),
     )
     lmcache_int = _delta_lmcache_metrics(lmcache_before, lmcache_after)
-    elapsed = time.perf_counter() - t_start
-
     report = metrics.compute()
     report = _merge_all_metrics(
         report, pre_sys, post_sys, saver_int, post_payload,
@@ -2208,11 +2406,35 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "cpu_rss_peak_mb": report.cpu_rss_peak_mb,
             "cpu_rss_delta_mb": max(0, report.cpu_rss_peak_mb - report.cpu_rss_idle_mb),
             "cpu_pct_mean": report.cpu_pct_mean,
+            "cpu_pct_p50": post_sys.get("cpu_pct_p50"),
+            "cpu_pct_p95": post_sys.get("cpu_pct_p95"),
+            "cpu_pct_normalized": post_sys.get("cpu_pct_normalized"),
+            "cpu_capacity_cores": post_sys.get("cpu_capacity_cores"),
+            "cpu_saturation_fraction": post_sys.get("cpu_saturation_fraction"),
+            "cpu_core_seconds": post_sys.get("cpu_core_seconds"),
             "gpu_mem_idle_mb": report.gpu_mem_idle_mb,
             "gpu_mem_peak_mb": report.gpu_mem_peak_mb,
             "gpu_mem_delta_mb": report.gpu_mem_delta_mb,
             "gpu_metric_source": post_sys.get("gpu_metric_source", "unavailable"),
+            "gpu_sm_util_pct_mean": post_sys.get("gpu_sm_util_pct_mean"),
+            "gpu_sm_util_pct_p50": post_sys.get("gpu_sm_util_pct_p50"),
+            "gpu_sm_util_pct_p95": post_sys.get("gpu_sm_util_pct_p95"),
+            "gpu_util_valid_sample_count": post_sys.get(
+                "gpu_util_valid_sample_count", 0
+            ),
+            "gpu_util_metric_source": post_sys.get(
+                "gpu_util_metric_source", "unavailable"
+            ),
             "sample_count": post_sys.get("sample_count", 0),
+            "sample_window_s": post_sys.get("sample_window_s"),
+            "sampler_collection_time_s": post_sys.get(
+                "sampler_collection_time_s"
+            ),
+            "sampler_collection_p95_ms": post_sys.get(
+                "sampler_collection_p95_ms"
+            ),
+            "sampler_duty_fraction": post_sys.get("sampler_duty_fraction"),
+            "valid": post_sys.get("valid", False),
             "process_read_bytes": post_sys.get("process_read_delta_bytes", 0),
             "process_write_bytes": post_sys.get("process_write_delta_bytes", 0),
             "ssd_read_bytes": report.ssd_read_bytes,
@@ -2230,7 +2452,9 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "transfer_engine_blocks": saver_int.get("transfer_engine_blocks", {}),
             "transfer_engine_batches": saver_int.get("transfer_engine_batches", {}),
             "save_count": saver_int.get("save_count", 0),
+            "save_bytes": saver_int.get("save_bytes", 0),
             "load_count": saver_int.get("load_count", 0),
+            "load_bytes": saver_int.get("load_bytes", 0),
             "load_hit_count": saver_int.get("load_hit_count", 0),
             "external_hit_tokens": saver_int.get("external_hit_tokens", 0),
             "external_lookup_count": saver_int.get("external_lookup_count", 0),
@@ -2242,7 +2466,9 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "eviction_count": report.saver_eviction_count,
             "forced_eviction_count": report.saver_forced_eviction_count,
             "demote_count": report.saver_demote_count,
+            "demote_bytes": saver_int.get("demote_bytes", 0),
             "promote_count": report.saver_promote_count,
+            "promote_bytes": saver_int.get("promote_bytes", 0),
             "admission_accepts": report.saver_admission_accepts,
             "admission_rejects": report.saver_admission_rejects,
             "load_avg_latency_us": report.saver_load_avg_latency_us,
@@ -2270,6 +2496,9 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             ),
             "backing_deferred_reasons": saver_int.get(
                 "backing_deferred_reasons", {}
+            ),
+            "observed_window_backing_utility": saver_int.get(
+                "observed_window_backing_utility", {}
             ),
         },
         "lmcache": lmcache_int,

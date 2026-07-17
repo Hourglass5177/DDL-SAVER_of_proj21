@@ -51,6 +51,7 @@ datasets/
 # Experiment traces and large result files
 experiments/traces/*
 !experiments/traces/.gitkeep
+!experiments/traces/README.md
 experiments/results/*
 !experiments/results/.gitkeep
 *.trace

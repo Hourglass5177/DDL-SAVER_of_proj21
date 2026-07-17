@@ -1,5 +1,6 @@
 import json
 import os
+import time
 
 import pytest
 
@@ -8,6 +9,7 @@ from src.runtime.saver_bench import (
     _combine_lmcache_snapshots,
     _collect_saver_internals,
     _collect_system_metrics,
+    _SystemMetricsSampler,
     _delta_lmcache_metrics,
     _merge_all_metrics,
     _parse_lmcache_prometheus,
@@ -237,3 +239,40 @@ def test_system_metrics_cover_current_process_tree():
     assert metrics["sampled_process_count"] >= 1
     assert metrics["process_read_bytes"] >= 0
     assert metrics["process_write_bytes"] >= 0
+    assert metrics["cpu_capacity_cores"] > 0
+
+
+def test_system_metrics_sampler_reports_distribution_and_normalized_cpu(monkeypatch):
+    counter = {"value": 0}
+
+    def sample(_pid):
+        counter["value"] += 1
+        value = counter["value"]
+        return {
+            "cpu_rss_mb": 100 + value,
+            "cpu_time_s": value * 0.01,
+            "process_read_bytes": value * 100,
+            "process_write_bytes": value * 50,
+            "sampled_process_count": 2,
+            "cpu_capacity_cores": 2.0,
+            "gpu_allocated_mb": 200 + value,
+            "gpu_metric_source": "nvml-process-tree",
+        }
+
+    monkeypatch.setattr("src.runtime.saver_bench._collect_system_metrics", sample)
+    sampler = _SystemMetricsSampler(os.getpid(), interval_s=0.002)
+    sampler.start()
+    time.sleep(0.012)
+    result = sampler.stop()
+
+    assert result["valid"] is True
+    assert result["sample_count"] >= 3
+    assert result["cpu_core_seconds"] > 0
+    assert result["cpu_pct_p50"] is not None
+    assert result["cpu_pct_p95"] is not None
+    assert result["cpu_capacity_cores"] == 2.0
+    assert result["cpu_pct_normalized"] >= 0
+    assert result["cpu_rss_delta_mb"] > 0
+    assert result["gpu_mem_delta_mb"] > 0
+    assert result["sampler_collection_time_s"] >= 0
+    assert 0 <= result["sampler_duty_fraction"] <= 1

@@ -1,10 +1,11 @@
-import json
-
-import pytest
 from argparse import Namespace
+import json
 from pathlib import Path
 
+import pytest
+
 from experiments.run_competition_metrics import (
+    _analyze_trace_outputs,
     _build_capacity_command,
     _build_recompute_calibration_command,
     _build_vllm_bench_command,
@@ -15,7 +16,13 @@ from experiments.run_competition_metrics import (
     _read_capacity_recovery_coverage,
     _server_args,
     _saver_physical_reuse_evidence,
+    _system_overhead,
     _validate_gate,
+)
+from src.runtime.adaptive_metrics import (
+    _cross_mode_output_equivalence,
+    _pareto_relations,
+    _policy_events_by_phase,
 )
 from src.runtime.competition_metrics import (
     relative_improvement,
@@ -242,6 +249,257 @@ def test_vllm_command_fixes_trace_arrivals_and_generation(tmp_path):
     assert command[command.index("--temperature") + 1] == "0"
     assert "--ignore-eos" in command
     assert command[command.index("--metric-percentiles") + 1] == "50,95,99"
+
+
+def test_vllm_command_replays_one_custom_trace_without_shuffle(tmp_path):
+    trace_path = tmp_path / "requests.jsonl"
+    trace_path.write_text('{"prompt":"x","output_tokens":1}\n')
+    args = Namespace(
+        served_model_name="model",
+        model_path="/model",
+        context_len=2048,
+        suffix_len=128,
+        output_len=32,
+        num_prompts=1,
+        num_warmups=0,
+        max_concurrency=16,
+        seed=42,
+        ttft_slo_ms=1000.0,
+        e2e_slo_ms=5000.0,
+        _trace_path=str(trace_path),
+        _trace_manifest={"trace_sha256": "a" * 64},
+    )
+
+    command = _build_vllm_bench_command(
+        args,
+        mode="apc",
+        offered_rps=2.0,
+        attempt=1,
+        port=19000,
+        run_dir=tmp_path,
+        vllm_cli="vllm",
+    )
+
+    assert command[command.index("--dataset-name") + 1] == "custom"
+    assert command[command.index("--dataset-path") + 1] == str(trace_path)
+    assert "--disable-shuffle" in command
+    assert "--skip-chat-template" in command
+    assert "--no-oversample" in command
+    assert "--prefix-repetition-prefix-len" not in command
+    assert command[command.index("--request-id-prefix") + 1] == (
+        "trace-aaaaaaaaaaaa-"
+    )
+
+
+def _trace_result_fixture(outputs=("same", "same", "other", "other")):
+    requests = [
+        {
+            "request_id": f"trace-{index:05d}",
+            "scenario": "rag",
+            "phase": ("cold_start", "learn", "shift", "adapt")[index],
+            "prefix_group": "rag-a" if index < 2 else "rag-c",
+            "expected_reuse_class": "cold" if index in {0, 2} else "shared_prefix",
+            "validation_group": "g1" if index < 2 else "g2",
+            "validation_role": (
+                "first_observation" if index in {0, 2} else "repeat_observation"
+            ),
+            "prompt_tokens": 128,
+            "output_tokens": 4,
+        }
+        for index in range(4)
+    ]
+    raw = {
+        "input_lens": [128] * 4,
+        "output_lens": [4] * 4,
+        "ttfts": [0.1, 0.2, 0.3, 0.4],
+        "itls": [[0.01, 0.01, 0.01]] * 4,
+        "start_times": [1.0, 2.0, 3.0, 4.0],
+        "generated_texts": list(outputs),
+        "errors": [""] * 4,
+    }
+    return raw, requests
+
+
+def test_trace_output_analysis_enforces_pairs_and_reports_phases():
+    raw, requests = _trace_result_fixture()
+
+    result = _analyze_trace_outputs(
+        raw, requests, ttft_slo_ms=1000.0, e2e_slo_ms=2000.0
+    )
+
+    assert result["passed"] is True
+    assert result["validation_pair_count"] == 2
+    assert result["validation_mismatch_count"] == 0
+    assert set(result["phase_summary"]) == {
+        "cold_start",
+        "learn",
+        "shift",
+        "adapt",
+    }
+    assert result["phase_summary"]["shift"]["ttft_ms"]["p95"] == 300.0
+
+
+def test_trace_output_analysis_rejects_wrong_recovered_output():
+    raw, requests = _trace_result_fixture(outputs=("same", "wrong", "other", "other"))
+
+    result = _analyze_trace_outputs(
+        raw, requests, ttft_slo_ms=1000.0, e2e_slo_ms=2000.0
+    )
+
+    assert result["passed"] is False
+    assert result["validation_mismatch_request_ids"] == ["trace-00001"]
+
+
+def test_trace_output_analysis_rejects_token_length_drift():
+    raw, requests = _trace_result_fixture()
+    raw["input_lens"][1] = 127
+    raw["output_lens"][2] = 3
+
+    result = _analyze_trace_outputs(
+        raw, requests, ttft_slo_ms=1000.0, e2e_slo_ms=2000.0
+    )
+
+    assert result["passed"] is False
+    assert result["input_length_mismatch_request_ids"] == ["trace-00001"]
+    assert result["output_length_mismatch_request_ids"] == ["trace-00002"]
+
+
+def test_system_overhead_preserves_n_a_for_non_saver_movement():
+    result = _system_overhead(
+        {
+            "valid": True,
+            "cpu_core_seconds": 4.0,
+            "process_read_delta_bytes": 200,
+            "process_write_delta_bytes": 100,
+        },
+        {},
+        4,
+    )
+
+    assert result["cpu_core_seconds_per_request"] == 1.0
+    assert result["process_read_bytes_per_request"] == 50.0
+    assert result["physical_movement_bytes"] is None
+    assert result["movement_amplification_per_restore_byte"] is None
+
+
+def test_system_overhead_reports_saver_movement_amplification():
+    result = _system_overhead(
+        {"valid": True, "cpu_core_seconds": 2.0},
+        {
+            "save_bytes": 100,
+            "load_bytes": 50,
+            "demote_bytes": 80,
+            "promote_bytes": 40,
+        },
+        2,
+    )
+
+    assert result["physical_movement_bytes"] == 270
+    assert result["physical_movement_bytes_per_request"] == 135
+    assert result["movement_amplification_per_restore_byte"] == 5.4
+
+
+def test_system_overhead_preserves_n_a_when_resource_sample_is_invalid():
+    result = _system_overhead(
+        {
+            "valid": False,
+            "invalid_reasons": ["GPU attribution unavailable"],
+            "cpu_core_seconds": 0,
+            "process_read_delta_bytes": 0,
+        },
+        {},
+        4,
+    )
+
+    assert result["cpu_core_seconds_per_request"] is None
+    assert result["process_read_bytes_per_request"] is None
+    assert result["resource_unavailable_reasons"] == [
+        "GPU attribution unavailable"
+    ]
+
+
+def _boundary_point(outputs):
+    return {
+        "passed": True,
+        "offered_rps": 2.0,
+        "trace": {"request_output_sha256": outputs},
+    }
+
+
+def test_cross_mode_output_equivalence_requires_identical_request_sets():
+    summaries = {
+        "native": {"max_sustainable_rps": 2.0},
+        "saver-offload": {"max_sustainable_rps": 2.0},
+    }
+    points = {
+        "native": [_boundary_point({"r0": "a", "r1": "b"})],
+        "saver-offload": [_boundary_point({"r0": "a"})],
+    }
+
+    result = _cross_mode_output_equivalence(summaries, points, "native")
+
+    saver = result["modes"]["saver-offload"]
+    assert saver["passed"] is False
+    assert saver["missing_request_ids"] == ["r1"]
+
+
+def test_pareto_relations_distinguishes_equal_and_dominated_modes():
+    common = {
+        "request_goodput_rps": 2.0,
+        "max_sustainable_rps": 2.0,
+        "system_overhead_at_boundary": {
+            "cpu_core_seconds_per_request": 1.0,
+            "process_read_bytes_per_request": 10.0,
+            "process_write_bytes_per_request": 10.0,
+        },
+        "resource_at_boundary": {
+            "cpu_rss_delta_mb": 100.0,
+            "gpu_mem_delta_mb": 20.0,
+        },
+    }
+    worse = {
+        **common,
+        "request_goodput_rps": 1.0,
+        "max_sustainable_rps": 1.0,
+    }
+
+    result = _pareto_relations({"baseline": common, "equal": common, "worse": worse})
+
+    assert result["equal"]["baseline"]["relation"] == "equivalent"
+    assert result["worse"]["baseline"]["relation"] == "dominated"
+
+
+def test_policy_events_are_attributed_only_with_stable_trace_request_ids(tmp_path):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    events = [
+        {
+            "run_id": "run",
+            "event": "backing_admission",
+            "request_id": "trace-hash-1",
+            "reason": "cost-aware",
+            "accepted": True,
+        },
+        {
+            "run_id": "run",
+            "event": "policy_decision",
+            "request_id": "legacy-request",
+            "action": "store",
+        },
+    ]
+    metrics_path.write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+    requests = [{"phase": "cold_start"}, {"phase": "shift"}]
+
+    result = _policy_events_by_phase(
+        str(tmp_path), "run", requests, "trace-hash-"
+    )
+
+    assert result["available"] is True
+    assert result["assigned_event_count"] == 1
+    assert result["unassigned_event_count"] == 1
+    assert result["by_phase"]["shift"]["accepted"] == 1
+    assert result["by_phase"]["shift"]["reason_counts"] == {"cost-aware": 1}
 
 
 def test_vllm_command_injects_measured_recompute_profile_only_for_saver(tmp_path):

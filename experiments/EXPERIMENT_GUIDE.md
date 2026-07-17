@@ -279,8 +279,10 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
    不强行归属到单个warm请求，因此warm-only字段可以为N/A。
 3. 平均访问延迟同时检查cold/recovery TTFT/E2E和四段tier latency分布；count=0时
    mean/p50/p95/p99必须为N/A。
-4. 吞吐使用`vllm bench serve`的prefix-repetition固定trace、Poisson到达和显式
-   TTFT/E2E SLO。指数扩大RPS建立成功/失败区间，再二分定位最大可持续goodput；
+4. 吞吐先物化带SHA256 manifest的custom JSONL trace，再由`vllm bench serve`固定顺序、
+   零warmup、Poisson到达回放。默认mixed包含RAG、对话、Agent、代码扫描和多租户，
+   同prompt输出digest与同窗口资源采样都是point硬门禁。指数扩大RPS建立成功/失败区间，
+   再二分定位最大可持续goodput；
 5. 有效上下文使用`working_set_reuse`循环回放整个唯一前缀集合。每个前缀先cold后
    立即生成GPU APC reference，再统一恢复整个工作集；reference/recovery的cached-token
    边界必须逐请求相等。容量点要求每个恢复请求的physical cached-token覆盖率达到固定阈值且逐请求输出exact；只验证一个热点
@@ -289,11 +291,16 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
    下界，不能计算扩展倍数，也不逐级拉长单请求直到OOM。
 6. 正式编排器要求各模式都有当前clean commit的功能资格门禁；资格压力可因存储层语义不同而不同，不能比较其性能。正式point由编排器统一资源、trace和SLO；`--diagnostic`结果不可进比赛图表。
 7. 正式point默认使用run-scoped SSD：保留完整块、checksum和原子可见性，但不执行逐文件/目录强同步。跨服务复用、corruption和重启对账必须另用restart模式；两种结果不能混在同一性能分组。
+8. CPU记录core-seconds、配额归一利用率、RSS和p50/p95，GPU显存按进程树归属，SM
+   utilization优先使用NVML进程样本；process I/O、采样器duty、迁移放大和窗口backing
+   有效性同时保存。采样不可用为N/A，不能以0通过正式point。
+9. online trace按cold_start/learn/shift/adapt输出phase延迟、SLO恢复滞后和可归属策略事件。
+   物理miss/recompute无法逐请求归属时明确N/A，不能从TTFT反推。
 
 ### 5.2 Workload设计原则
 
 1. **可控压力**：filler计数基于实际GPU/CPU容量计算，确保每级溢出
-2. **确定性**：使用固定seed保证可复现
+2. **确定性**：先生成一次trace并固定manifest SHA256；相同seed只是生成条件，不能代替工件一致性
 3. **对抗性**：prefix_fork（共享前缀分叉→噪声→恢复）、recency_trap（热块→长噪声→重访）、hot_prefix_then_noise（热前缀→一次性噪声→恢复）设计专门的对抗模式测试驱逐策略
 4. **多轮累积**：multi_round重复fill+recover以累积ghost反馈
 5. **真实感文本**：15段手写技术段落（~200词/段），覆盖KV Cache、GPU、vLLM、分布式、ML等领域，比机械重复更接近真实场景
@@ -306,6 +313,7 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
 3. 输出长度应该短（16，放大预填充差异）和长（128，模拟真实解码）
 4. 必须包含外部基线（lmcache-cpu, apc, native）
 5. 单个配置间必须终止本runner登记的服务进程组；禁止默认全局清理同机GPU任务
+6. 正式模式顺序按独立order seed打乱或轮换；最终场景至少三个seed，保留全部失败/N/A
 
 ## 六、开发环境(WSL2) vs 正式验证环境(AutoDL) 差异
 

@@ -149,7 +149,7 @@ GhostTracker记录真实逐出后的块，并把重访问反馈给分位置组�
 
 ```bash
 python -m pytest tests/test_saver -q
-# 2026-07-17，MLT主机页快路径最终树的本地与原生Linux回归：311 passed。
+# 2026-07-17，本地WSL单元回归：357 passed；原生Linux性能仍需按最新trace合同复验。
 ```
 
 测试覆盖：
@@ -190,6 +190,11 @@ python src/runtime/saver_bench.py --final-matrix
 # 四项比赛核心指标：物理命中、访问延迟、有效工作集扩展、SLO约束goodput增幅
 python experiments/run_competition_metrics.py --help
 ```
+
+正式goodput不再临时生成prefix-repetition请求。runner先用本地tokenizer物化带manifest和
+SHA256的RAG/对话/Agent/代码扫描/多租户trace，全部connector固定回放，并把逐请求输出
+digest、phase指标、CPU/RSS/GPU/进程I/O与SLO边界共同作为证据。该编排器代码已通过本地
+单元回归；截至当前提交尚无最新原生Linux结果，不据此宣称性能提升。
 
 上述 smoke 只检查启动和输出正确性。主 `saver-offload` 的真实三级恢复必须使用能触发驱逐的 workload，并添加 `--require-offload-roundtrip`；MLT 双向恢复使用 `--require-mlt-roundtrip`。`SAVER_LOAD_VERIFY=1` 本身不会强制主路径恢复。
 

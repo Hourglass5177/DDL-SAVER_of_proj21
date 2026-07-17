@@ -16,3 +16,5 @@
 
 vllm==0.23.0
 lmcache==0.4.7
+# Required by vLLM 0.23 custom JSONL benchmark datasets.
+pandas>=2.2,<3

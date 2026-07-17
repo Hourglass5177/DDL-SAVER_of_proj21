@@ -101,6 +101,40 @@ def test_aggregate_metrics_is_run_scoped_and_counts_success_only(tmp_path, monke
     ]["mean"] is None
 
 
+def test_aggregate_metrics_tracks_right_censored_backing_utility(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "utility", "worker-r0")
+    metrics.record(
+        "ssd_store_complete",
+        success=True,
+        blocks=2,
+        bytes=200,
+        completed_blocks=2,
+        completed_bytes=200,
+        completed_key_ids=["a", "b"],
+    )
+    metrics.record(
+        "ssd_load_complete",
+        success=True,
+        blocks=2,
+        bytes=200,
+        completed_blocks=2,
+        completed_bytes=200,
+        completed_key_ids=["b", "restart-only"],
+    )
+
+    result = aggregate_metrics(tmp_path, "utility")
+    utility = result["observed_window_backing_utility"]
+
+    assert utility["available"] is True
+    assert utility["written_keys"] == 2
+    assert utility["later_loaded_keys"] == 1
+    assert utility["key_fraction"] == 0.5
+    assert utility["written_bytes"] == 200
+    assert utility["later_loaded_bytes"] == 100
+    assert utility["byte_fraction"] == 0.5
+    assert utility["censoring"] == "right-censored-at-workload-end"
+
+
 def test_aggregate_metrics_ignores_invalid_and_wrong_run_lines(tmp_path):
     path = tmp_path / "run-a.scheduler.p1.jsonl"
     path.write_text(

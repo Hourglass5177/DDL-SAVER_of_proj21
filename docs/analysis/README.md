@@ -4,6 +4,7 @@
 
 | 文件 | 用途 | 状态 |
 |---|---|---|
+| `2026-07-17-adaptive-workload-benchmark-audit.md` | 在线自适应真实负载、正式benchmark、公平性和系统开销整改 | 当前benchmark与测试集改造合同 |
 | `2026-07-16-ssd-hotpath-and-goodput.md` | SSD事务阶段耗时、工作集reference修正和固定负载短板 | 当前性能诊断与下一优化入口 |
 | `2026-07-15-native-metrics-calibration.md` | 四模式资格、固定SLO校准和并发promotion活锁修复 | 当前原生校准证据；正式边界待续 |
 | `2026-07-15-competition-metrics-remediation.md` | 四项比赛指标定义、采集和边界搜索方法 | 当前指标合同 |
