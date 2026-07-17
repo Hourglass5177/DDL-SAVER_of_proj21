@@ -1,6 +1,7 @@
 from argparse import Namespace
 import json
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -18,6 +19,7 @@ from experiments.run_competition_metrics import (
     _saver_physical_reuse_evidence,
     _system_overhead,
     _validate_gate,
+    _vllm_cli_command,
 )
 from src.runtime.adaptive_metrics import (
     _cross_mode_output_equivalence,
@@ -573,6 +575,69 @@ def test_recompute_calibration_command_is_same_context_sequential_native(tmp_pat
     assert command[command.index("--request-rate") + 1] == "0.5"
     assert command[command.index("--prefix-repetition-output-len") + 1] == "1"
     assert "--extra-body" not in command
+
+
+def test_vllm_cli_command_falls_back_to_active_interpreter_cli(monkeypatch):
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.shutil.which", lambda _: None
+    )
+    monkeypatch.setattr(Path, "is_file", lambda _: True)
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.os.access", lambda *_: True
+    )
+
+    assert _vllm_cli_command() == [str(Path(sys.executable).with_name("vllm"))]
+
+
+def test_vllm_cli_command_falls_back_to_module_entry(monkeypatch):
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.shutil.which", lambda _: None
+    )
+    monkeypatch.setattr(Path, "is_file", lambda _: True)
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.os.access", lambda *_: False
+    )
+
+    assert _vllm_cli_command() == [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.cli.main",
+    ]
+
+
+def test_vllm_bench_command_preserves_multi_argument_cli_prefix(tmp_path):
+    args = Namespace(
+        served_model_name="model",
+        model_path="/model",
+        num_prefixes=1,
+        context_len=2048,
+        suffix_len=128,
+        output_len=1,
+        num_prompts=1,
+        num_warmups=0,
+        max_concurrency=1,
+        seed=42,
+        ttft_slo_ms=1000.0,
+        e2e_slo_ms=5000.0,
+    )
+
+    command = _build_vllm_bench_command(
+        args,
+        mode="native",
+        offered_rps=1.0,
+        attempt=0,
+        port=19000,
+        run_dir=tmp_path,
+        vllm_cli=[sys.executable, "-m", "vllm.entrypoints.cli.main"],
+    )
+
+    assert command[:5] == [
+        sys.executable,
+        "-m",
+        "vllm.entrypoints.cli.main",
+        "bench",
+        "serve",
+    ]
 
 
 def test_recompute_profile_uses_native_same_context_median():

@@ -388,6 +388,24 @@ def _trace_request_prefix(args: argparse.Namespace) -> str:
     return f"trace-{str(manifest.get('trace_sha256', 'unknown'))[:12]}-"
 
 
+def _vllm_cli_command() -> list[str]:
+    """Return a directly-executable vLLM CLI command prefix.
+
+    Conda environments can expose the installed ``vllm`` module without
+    placing its console-script wrapper on ``PATH``.  Prefer the wrapper beside
+    the active interpreter before falling back to the package's verified
+    ``vllm.entrypoints.cli.main`` module entry point.  Both fallbacks preserve
+    the environment selected by the runner.
+    """
+    vllm_cli = shutil.which("vllm")
+    if vllm_cli:
+        return [vllm_cli]
+    interpreter_cli = Path(sys.executable).with_name("vllm")
+    if interpreter_cli.is_file() and os.access(interpreter_cli, os.X_OK):
+        return [str(interpreter_cli)]
+    return [sys.executable, "-m", "vllm.entrypoints.cli.main"]
+
+
 def _build_vllm_bench_command(
     args: argparse.Namespace,
     *,
@@ -396,13 +414,14 @@ def _build_vllm_bench_command(
     attempt: int,
     port: int,
     run_dir: Path,
-    vllm_cli: str,
+    vllm_cli: str | list[str],
 ) -> list[str]:
     """Build one deterministic, fixed-length online-serving probe."""
     trace_path = getattr(args, "_trace_path", None)
     trace_manifest = getattr(args, "_trace_manifest", {}) or {}
+    cli_prefix = [vllm_cli] if isinstance(vllm_cli, str) else list(vllm_cli)
     command = [
-        vllm_cli,
+        *cli_prefix,
         "bench",
         "serve",
         "--backend",
@@ -553,7 +572,7 @@ def _build_recompute_calibration_command(
     *,
     port: int,
     run_dir: Path,
-    vllm_cli: str,
+    vllm_cli: str | list[str],
 ) -> list[str]:
     """Build a low-load native/no-APC trace matching the formal context."""
     calibration_args = SimpleNamespace(**vars(args))
@@ -601,14 +620,11 @@ def _run_recompute_calibration(
                 f"expected={expected_commit}, actual={server_args._git_commit}, "
                 f"dirty={server_args._git_dirty}"
             )
-        vllm_cli = shutil.which("vllm")
-        if not vllm_cli:
-            raise RuntimeError("vllm CLI not found in the active environment")
         command = _build_recompute_calibration_command(
             args,
             port=port,
             run_dir=run_dir,
-            vllm_cli=vllm_cli,
+            vllm_cli=_vllm_cli_command(),
         )
         _atomic_json(run_dir / "command.json", {"argv": command})
         process = subprocess.run(
@@ -729,9 +745,6 @@ def _run_goodput_point(
             _scrape_lmcache_metrics_sync(port + 1000)
             if mode == "lmcache-cpu" else {}
         )
-        vllm_cli = shutil.which("vllm")
-        if not vllm_cli:
-            raise RuntimeError("vllm CLI not found in the active environment")
         command = _build_vllm_bench_command(
             args,
             mode=mode,
@@ -739,7 +752,7 @@ def _run_goodput_point(
             attempt=attempt,
             port=port,
             run_dir=run_dir,
-            vllm_cli=vllm_cli,
+            vllm_cli=_vllm_cli_command(),
         )
         command_path = run_dir / "command.json"
         _atomic_json(command_path, {"argv": command, "offered_rps": offered_rps})
