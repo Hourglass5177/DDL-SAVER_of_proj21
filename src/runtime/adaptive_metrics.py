@@ -321,10 +321,17 @@ def _policy_events_by_phase(
             policy_events += 1
             request_id = str(event.get("request_id") or "")
             index: int | None = None
-            if request_id.startswith(request_prefix):
-                suffix = request_id[len(request_prefix) :]
-                if suffix.isdigit():
-                    index = int(suffix)
+            # vLLM's OpenAI server wraps --request-id-prefix with its own
+            # completion prefix and suffix (for example
+            # ``cmpl-trace-<hash>-7-0-<uuid>``).  The versioned trace marker
+            # remains unique; only its first following numeric component is
+            # the runner-owned trace index.
+            marker_offset = request_id.find(request_prefix)
+            if marker_offset >= 0 and request_id.count(request_prefix) == 1:
+                suffix = request_id[marker_offset + len(request_prefix) :]
+                index_text = suffix.split("-", 1)[0]
+                if index_text.isdigit():
+                    index = int(index_text)
             if index is None or index >= len(requests):
                 unassigned += 1
                 continue

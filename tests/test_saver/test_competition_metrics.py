@@ -507,6 +507,57 @@ def test_policy_events_are_attributed_only_with_stable_trace_request_ids(tmp_pat
     assert result["by_phase"]["shift"]["reason_counts"] == {"cost-aware": 1}
 
 
+def test_policy_events_accept_vllm_completion_envelope_around_trace_prefix(tmp_path):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "run_id": "run",
+                "event": "policy_decision",
+                "request_id": "cmpl-trace-hash-1-0-serveruuid",
+                "action": "store",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = _policy_events_by_phase(
+        str(tmp_path),
+        "run",
+        [{"phase": "cold_start"}, {"phase": "adapt"}],
+        "trace-hash-",
+    )
+
+    assert result["assigned_event_count"] == 1
+    assert result["request_scoped_action_event_count"] == 1
+    assert result["by_phase"]["adapt"]["event_counts"] == {"policy_decision": 1}
+
+
+def test_policy_events_reject_ambiguous_repeated_trace_marker(tmp_path):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "run_id": "run",
+                "event": "policy_decision",
+                "request_id": "cmpl-trace-hash-0-trace-hash-1-serveruuid",
+                "action": "store",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = _policy_events_by_phase(
+        str(tmp_path), "run", [{"phase": "learn"}], "trace-hash-"
+    )
+
+    assert result["assigned_event_count"] == 0
+    assert result["request_scoped_action_event_count"] == 0
+    assert result["unassigned_event_count"] == 1
+
+
 def test_policy_attribution_requires_one_stable_saver_event_for_a_trace():
     no_owner = {
         "available": True,
