@@ -55,6 +55,10 @@ _ALLOWED_EXTRA_CONFIG = {
     "ssd_backing_reserve_ratio",
     "ssd_backing_step_bytes",
     "ssd_backing_retry_limit",
+    "ssd_backing_max_active_requests",
+    "ssd_backing_max_inflight_jobs",
+    "store_admission_mode",
+    "store_probation_tokens",
     "promotion_stall_timeout_s",
     "promotion_max_owners",
     "promotion_reserve_ratio",
@@ -178,6 +182,32 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             raise ValueError("SSD backing step bytes and retry limit must be positive")
         if self.ssd_backing_mode == "deferred" and self.policy_mode != "saver":
             raise ValueError("deferred SSD backing currently requires policy_mode=saver")
+        default_admission_mode = (
+            "all"
+            if self.ssd_persistence_mode == "restart"
+            or self.ssd_backing_mode == "eager"
+            else "adaptive"
+        )
+        self.store_admission_mode = str(
+            self.extra_config.get("store_admission_mode", default_admission_mode)
+        ).lower()
+        if self.store_admission_mode not in {"adaptive", "all"}:
+            raise ValueError("store_admission_mode must be adaptive or all")
+        self.store_probation_tokens = int(
+            self.extra_config.get("store_probation_tokens", self.hash_block_size * 16)
+        )
+        self.ssd_backing_max_active_requests = int(
+            self.extra_config.get("ssd_backing_max_active_requests", 0)
+        )
+        self.ssd_backing_max_inflight_jobs = int(
+            self.extra_config.get("ssd_backing_max_inflight_jobs", 1)
+        )
+        if self.store_probation_tokens <= 0:
+            raise ValueError("store_probation_tokens must be positive")
+        if self.ssd_backing_max_active_requests < 0:
+            raise ValueError("ssd_backing_max_active_requests cannot be negative")
+        if self.ssd_backing_max_inflight_jobs <= 0:
+            raise ValueError("ssd_backing_max_inflight_jobs must be positive")
 
     def _namespace(self) -> dict[str, object]:
         model = self.vllm_config.model_config
@@ -264,6 +294,8 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             ssd_enabled=bool(self.ssd_bytes),
             backing_mode=self.ssd_backing_mode,
             backing_retry_limit=self.ssd_backing_retry_limit,
+            store_admission_mode=self.store_admission_mode,
+            store_probation_tokens=self.store_probation_tokens,
         )
         primary = SAVERPrimaryTierOffloadingManager(
             num_blocks=self.num_blocks,
@@ -315,6 +347,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
                     ),
                 )
             )
+            coordinator.update_ssd_stats(secondary[-1].stats())
         self._manager = SAVERTieringOffloadingManager(
             primary_tier=primary,
             secondary_tiers=secondary,
@@ -332,13 +365,17 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             backing_reserve_ratio=self.ssd_backing_reserve_ratio,
             backing_step_bytes=self.ssd_backing_step_bytes,
             backing_block_bytes=self.kv_bytes_per_offloaded_block,
+            backing_max_active_requests=self.ssd_backing_max_active_requests,
+            backing_max_inflight_jobs=self.ssd_backing_max_inflight_jobs,
             coordinator=coordinator,
         )
         logger.info(
-            "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, mlt_mode=%s",
+            "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, "
+            "mlt_mode=%s, store_admission=%s",
             self.num_blocks,
             self.ssd_bytes,
             self.mlt_mode,
+            self.store_admission_mode,
         )
         return self._manager
 

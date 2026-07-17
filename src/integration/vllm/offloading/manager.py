@@ -98,13 +98,17 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         )
         cpu_pressure = 1.0 - self._get_num_free_blocks() / max(1, self._num_blocks)
         self._coordinator.update_cpu_pressure(cpu_pressure)
+        decisions = self._coordinator.decide_store_prefix(
+            key_list,
+            req_id=req_context.req_id,
+        )
         if self._admission_enabled:
             filtered: list[OffloadKey] = []
             for key in key_list:
                 if self._policy.get(key) is not None:
                     filtered.append(key)
                     continue
-                decision = self._coordinator.decide_store(key)
+                decision = decisions[key]
                 self._metrics.record(
                     "admission",
                     accepted=decision.admit,
@@ -119,9 +123,12 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 if decision.admit:
                     filtered.append(key)
             key_list = filtered
-        new_blocks = sum(self._policy.get(key) is None for key in key_list)
-        if new_blocks:
-            self._recent_store_blocks = new_blocks
+        self._recent_store_blocks = sum(
+            self._policy.get(key) is None
+            and decisions.get(key) is not None
+            and decisions[key].backing_tier is not None
+            for key in key_list
+        )
         return super().prepare_store(key_list, req_context)
 
     def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
@@ -132,6 +139,10 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             if block is not None and block.is_ready:
                 ready_keys.append(key)
         self._coordinator.touch(ready_keys, req_context.req_id)
+        self._coordinator.upgrade_backing_for_reuse(
+            ready_keys,
+            req_context.req_id,
+        )
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._coordinator.finish_request(req_context.req_id)
@@ -221,6 +232,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         backing_reserve_ratio: float,
         backing_step_bytes: int,
         backing_block_bytes: int,
+        backing_max_active_requests: int,
+        backing_max_inflight_jobs: int,
         coordinator: SAVERPolicyCoordinator,
         **kwargs,
     ) -> None:
@@ -251,8 +264,13 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_reserve_ratio = float(backing_reserve_ratio)
         self._backing_step_bytes = max(1, int(backing_step_bytes))
         self._backing_block_bytes = max(1, int(backing_block_bytes))
+        self._backing_max_active_requests = max(
+            0, int(backing_max_active_requests)
+        )
+        self._backing_max_inflight_jobs = max(1, int(backing_max_inflight_jobs))
         self._backing_pressure_active = False
         self._backing_context = ReqContext("__saver_deferred_backing__")
+        self._backing_defer_reason: str | None = None
 
     def _release_promotion_plan(
         self,
@@ -486,6 +504,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             missing_keys[0],
             saved_tokens=saved_tokens,
             req_id=req_id,
+            physical_blocks=len(missing_keys),
         )
         if not decision.admit:
             self._mark_promotion_bypass(req_id, f"policy_{decision.reason}")
@@ -658,6 +677,32 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             return
         if not isinstance(self.primary_tier, SAVERPrimaryTierOffloadingManager):
             return
+        tier_stats = [
+            tier.stats() if hasattr(tier, "stats") else {}
+            for tier in self.secondary_tiers
+        ]
+        for stats in tier_stats:
+            self._coordinator.update_ssd_stats(stats)
+        pending_reads = sum(
+            int(stats.get("pending_read_jobs", 0) or 0) for stats in tier_stats
+        )
+        pending_writes = sum(
+            int(stats.get("pending_write_jobs", 0) or 0) for stats in tier_stats
+        )
+        if self._promotion_plans or pending_reads:
+            self._record_backing_deferred(
+                "foreground_read_priority",
+                pending_reads=pending_reads,
+                active_promotions=len(self._promotion_plans),
+            )
+            return
+        if pending_writes >= self._backing_max_inflight_jobs:
+            self._record_backing_deferred(
+                "write_job_budget",
+                pending_writes=pending_writes,
+                limit=self._backing_max_inflight_jobs,
+            )
+            return
         pressure = self.primary_tier.cpu_pressure()
         if pressure >= self._backing_high_watermark:
             self._backing_pressure_active = True
@@ -672,6 +717,14 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         if not urgent and (
             not self._backing_pressure_active or reserve_needed == 0
         ):
+            return
+        active_requests = self._coordinator.active_request_count()
+        if not urgent and active_requests > self._backing_max_active_requests:
+            self._record_backing_deferred(
+                "foreground_request_budget",
+                active_requests=active_requests,
+                limit=self._backing_max_active_requests,
+            )
             return
         step_limit = max(1, self._backing_step_bytes // self._backing_block_bytes)
         max_blocks = min(step_limit, max(len(urgent), reserve_needed))
@@ -699,6 +752,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             tier.submit_store(metadata)
             submitted.extend(keys)
         self._coordinator.consume_urgent_backing(submitted)
+        self._backing_defer_reason = None
         self._saver_metrics.record(
             "ssd_backing_submitted",
             success=True,
@@ -709,6 +763,19 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             reserve_resident_blocks=resident,
             reserve_inflight_blocks=inflight,
             reserve_target_blocks=target,
+            active_requests=active_requests,
+            pending_write_jobs=pending_writes,
+        )
+
+    def _record_backing_deferred(self, reason: str, **fields: Any) -> None:
+        if self._backing_defer_reason == reason:
+            return
+        self._backing_defer_reason = reason
+        self._saver_metrics.record(
+            "ssd_backing_deferred",
+            success=True,
+            reason=reason,
+            **fields,
         )
 
     def on_request_finished(self, req_context: ReqContext) -> None:

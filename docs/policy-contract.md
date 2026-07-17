@@ -33,10 +33,11 @@ primary admission    CPU replacement     SSD backing/load gate
 | 字段 | 来源与语义 | 当前状态 |
 |---|---|---|
 | `key` | canonical content hash + KV group，不是物理槽位 | 可用 |
-| `token_start` | 请求内 canonical block 顺序乘 block tokens；首次确定后不被后续请求覆盖 | 可用 |
+| `token_start` | 请求内 canonical内容顺序乘block tokens；同内容的多个KV group共享位置 | 可用 |
 | `token_count` | OffloadingSpec 的完整 hash block token 数 | 可用 |
 | `access_count` | 块真实 ready/touch 后的访问次数；lookup miss 不计 | 可用 |
 | `reuse_count` | 同一内容在已有访问后再次真实 ready/touch | 可用 |
+| `request_seen_count` | 当前活跃owner与已完成owner之和，不按KV group重复计数 | 可用 |
 | `recency_steps` | 当前 scheduler 步减最后真实访问步 | 可用 |
 | `is_complete` | 至少一个拥有者完成且当前无活跃请求 | 可用 |
 | `active_request_count` | 当前引用该逻辑 key 的请求数 | 可用 |
@@ -66,7 +67,7 @@ primary admission    CPU replacement     SSD backing/load gate
 
 | 字段 | 语义 |
 |---|---|
-| `action` | 当前仅允许 `store` 或 `load`；CPU 驱逐由候选排序接口处理 |
+| `action` | 对外为`store`或`load`；策略引擎内部可用`backing`表达SSD副本准入；CPU驱逐由候选排序接口处理 |
 | `admit` | 是否允许该动作进入数据生命周期 |
 | `target_tier` | 动作完成后的直接目标；primary store 为 CPU，load 为 GPU |
 | `backing_tier` | primary store 后是否请求 SSD 物理副本；`None` 表示明确不发布 |
@@ -76,14 +77,15 @@ primary admission    CPU replacement     SSD backing/load gate
 
 行为规则：
 
-1. store decision 对同一 `OffloadKey` 有界 sticky，避免同一完整块在多次回调中改变 backing 承诺。
-2. 内置策略对已接纳块显式设置 `backing_tier=SSD`。数据层可按配置eager发布，也可在CPU水位、滚动储备或真实逐出压力出现时deferred发布；未完成backing的块不得被当成SSD resident或先逐出后补写。
+1. store decision按canonical内容在全部KV group间原子共享。sticky只允许“拒绝→CPU”和“CPU→SSD backing”两次单调升级，不允许降级或随回调抖动。
+2. `store_admission_mode=adaptive`时，首个请求只接纳prefix前16个完整逻辑block；第二个真实owner可把其余块升级到CPU。SSD backing只有在真实CPU reuse，或聚合store+load成本低于同prefix重算成本时才升级。`all`用于三级链路/restart资格配置，所有正常接纳块维持原有backing语义。
 3. 策略明确返回 `backing_tier=None` 时，SSD tier 不写文件，但仍以成功的父任务结束，确保 vLLM 正确释放 CPU ref count。
 4. load rejection 只把该 SSD payload 当作本次 miss，不删除仍有效的文件；checksum/geometry/namespace 失败才隔离或删除。
 5. 策略抛异常、返回错误 action 或非法驱逐集合时，store/load 安全接纳，CPU 驱逐确定性回退 LRU。fallback 必须记录原因。
 6. 数据层对策略只有“请求动作”的承诺，不保证请求一定成功。capacity、queue、I/O、checksum 和 copy 失败均以完成反馈和遥测返回。
 7. 写队列或待写字节达到资源上限时，数据层可把尚不存在的backing标为`ssd_store_skipped`并让CPU父任务成功；这表示本次没有请求SSD持久化，不是resident、失败store或命中。策略可用分离的read/write queue和store/load成本信号调整后续动作。
 8. deferred模式中，replacement发现安全候选不足时必须原子返回`None`并登记urgent backing，不得部分逐出。达到有界重试上限后可以丢弃未备份块并转为重算，但必须记录`backing_failopen_drop`。
+9. background backing服从前台读优先、最大在飞写job和最大活跃前台请求预算。存在promotion或SSD read时不得启动新写；非urgent写超预算只延后，不修改resident或命中状态。
 
 ## 4. 在线反馈闭环
 
@@ -106,6 +108,8 @@ run-scoped JSONL 至少包含：
 - `policy_weight_update`：更新前后分组权重。
 - `policy_fallback`：异常或非法结果的回退原因。
 - `policy_feature_summary`：各信号的 available/nonzero/min/max/mean。
+- `backing_admission` / `sticky_store_upgrade`：请求级物理成本、升级原因和有界次数。
+- `ssd_backing_deferred`：`foreground_read_priority`、`write_job_budget`或`foreground_request_budget`。
 - `ssd_store_complete`：包括 `policy_skipped_key_ids`和`resource_skipped_key_ids`，与completed/skipped-existing分开；同时记录durability和SSD阶段耗时。
 
 `single_result.json` 的 `saver` 段会汇总 decision、reason、backing tier、feedback、fallback、weight update 和 feature summary。策略功能门禁至少要求：

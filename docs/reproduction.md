@@ -211,7 +211,7 @@ vLLM shared offload region还会在`/dev/shm`创建多GiB mmap。runner终止服
 退出后仅删除这些新建对象，并在server runtime写`shared_mmap_cleanup.json`。禁止用
 通配符清空`/dev/shm`；marker缺失、存在errors或free space持续下降时不得继续矩阵。
 
-`saver_bench.py`的run-scoped路径默认同时使用`--saver-backing-mode deferred`和`--metrics-mode summary`，避免尚未面临CPU逐出的块立即写SSD，也避免逐块JSONL同步开销污染请求路径。显式`--saver-ssd-root`的跨服务门禁默认切换为`eager`和`diagnostic`。两项都可以显式覆盖，但正式报告必须保留实际值；`metrics-mode=off`没有物理事件，不能用于功能门禁或比赛指标。deferred并不保证高压测试少写：每个最终从CPU逐出且仍需复用的完整块都必须先物理发布到SSD。
+`saver_bench.py`的run-scoped路径默认使用`--saver-backing-mode deferred`、`--saver-store-admission-mode adaptive`和`--metrics-mode summary`。adaptive首轮只接纳16个逻辑block的probation窗口，第二个真实owner才允许把其余块升级到CPU；SSD backing还需要真实CPU reuse或正的请求级成本收益。可用`--saver-store-probation-tokens`覆盖窗口，用`--saver-backing-max-active-requests`和`--saver-backing-max-inflight-jobs`控制后台预算。显式`--saver-ssd-root`默认切换为`eager/all/diagnostic`；`--require-offload-roundtrip`或`--require-mlt-roundtrip`也强制`all`，确保功能门禁不会因少写而失真。正式报告必须保留实际模式和预算；`metrics-mode=off`没有物理事件，不能用于功能门禁或比赛指标。
 
 run-scoped SSD使用CRC32降低大块KV双向校验的CPU开销，restart模式继续使用
 BLAKE2b-128。两者的算法写入namespace和文件头，不能混用；两种模式的corruption
@@ -244,8 +244,9 @@ pinned和reserve limit block数。若SSD promotion显著多于CPU→GPU blocks�
 全部完成、实际input tokens覆盖待复用prefix且commit/dirty满足正式门禁时，才取TTFT/token
 中位数并生成`native_no_apc_same_context_median`画像。最少样本数为3；诊断可显式传既有
 实测值，但正式运行拒绝手填成本。scheduler按实际候选prefix tokens缩放recompute成本，
-SSD load成本只采成功job并归一为每物理block EWMA，再在请求级聚合比较。缺画像或首次
-成功load前保持`None`并按正确性优先，不得填0。
+SSD store/load成本只采成功job并归一为每物理block EWMA，再按本次全部KV group物理块
+数在请求级聚合比较。缺画像或首次成功I/O前保持`None`；成本未知只允许已有真实CPU reuse
+的有界backing探索，不得填0或因第二次lookup就全量写SSD。
 
 ## Workload类型
 

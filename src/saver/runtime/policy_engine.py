@@ -18,6 +18,7 @@ class PolicySignals:
     token_count: int = 0
     access_count: int = 0
     reuse_count: int = 0
+    request_seen_count: int = 0
     recency_steps: int = 0
     is_complete: bool = False
     active_request_count: int = 0
@@ -94,6 +95,21 @@ class SAVERPolicyEngine:
             admission.reason,
         )
 
+    def decide_backing(
+        self, signals: PolicySignals, *, saved_tokens: int
+    ) -> SAVERDecision:
+        reuse_probability = self.predict_reuse(signals)
+        admission = self.admission.decide_backing(
+            self._to_admission(signals, reuse_probability, saved_tokens=saved_tokens)
+        )
+        return SAVERDecision(
+            "backing",
+            admission.admit,
+            admission.target_tier,
+            self._weighted_margin("demote_ssd", "drop", signals),
+            admission.reason,
+        )
+
     def rank_eviction_candidates(self, candidates: Iterable[PolicySignals]) -> list[PolicySignals]:
         return sorted(candidates, key=self.eviction_score, reverse=True)
 
@@ -163,11 +179,15 @@ class SAVERPolicyEngine:
     ) -> AdmissionSignals:
         tokens = saved_tokens if saved_tokens is not None else signals.token_count
         return AdmissionSignals(
+            token_start=signals.token_start,
             token_count=signals.token_count,
             saved_tokens=tokens,
+            request_seen_count=signals.request_seen_count,
+            reuse_count=signals.reuse_count,
             reuse_probability=reuse_probability,
             recompute_cost_us=signals.recompute_cost_us,
             load_cost_us=signals.load_cost_us,
+            ssd_store_cost_us=signals.ssd_store_cost_us,
             cpu_pressure=signals.cpu_pressure,
             gpu_pressure=signals.gpu_pressure,
             ssd_pressure=signals.ssd_pressure,

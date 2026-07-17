@@ -70,9 +70,17 @@ load job更新每block EWMA，再按本次缺失物理block数聚合。正式吞
 native/no-APC、同model/context、单并发低负载cold prefill中位数，不能复用压力门禁中可能
 远短于`context_len`的target。成本未知时保留`None`并fail-open正确性路径，不伪造0。
 
+store与backing分两级准入。run性能路径默认`store_admission_mode=adaptive`：第一次只把
+逻辑prefix前16个完整block接纳到CPU，避免一次性长prefix在尚无复用证据时制造全量D2H；
+同一内容被第二个请求观察后，原拒绝决策才可单调升级为CPU接纳。KV group只影响物理
+payload数，不重复占用逻辑position或probation token预算。SSD backing还必须满足更强条件：
+存在真实CPU reuse，或请求级预计重算收益大于本次全部物理block的store、未来load和margin。
+成本未知且没有物理reuse时保持`backing_tier=None`。三级链路、restart和corruption资格配置
+使用`store_admission_mode=all`，不能用自适应少写规避功能门禁。
+
 namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑、vLLM/LMCache版本、prefix hash算法、Python hash seed身份和SSD持久化模式。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。显式`--saver-ssd-root`表示跨服务restart模式，runner在server进程启动前固定`PYTHONHASHSEED`；没有稳定seed的随机Python hash只能用于run-scoped目录，不能复用旧索引。
 
-读任务、写任务和待写字节分别设置上限。写侧超过上限时，不阻塞vLLM CPU父任务，而是将尚未存在的SSD backing记为`resource_skipped`并允许后续重算；已存在的重复key保持resident。该路径不是I/O失败，也不产生physical store或external hit。读取队列饱和则返回失败，由tiering生命周期fail-open重算。
+读任务、写任务和待写字节分别设置上限。写侧超过上限时，不阻塞vLLM CPU父任务，而是将尚未存在的SSD backing记为`resource_skipped`并允许后续重算；已存在的重复key保持resident。该路径不是I/O失败，也不产生physical store或external hit。读取队列饱和则返回失败，由tiering生命周期fail-open重算。deferred manager额外限制同时在飞的background backing job；只要存在promotion/SSD read就不启动新写，非urgent写还必须等待活跃前台请求数落入预算。urgent backing可以解开CPU逐出，但仍服从读优先和在飞写上限。
 
 普通run默认使用deferred backing：GPU→CPU成功后先让完整块在CPU可用，CPU超过高水位时只维持“已落SSD且可安全逐出”的滚动储备；储备下限取CPU块数5%与最近store批次的较大值。真正需要逐出未备份块时，replacement先请求urgent backing并原子返回deferred，绝不先丢数据；连续两次资源失败后才fail-open丢弃并允许以后重算。显式跨服务SSD root和corruption门禁默认使用eager backing，保证服务停止前已发布完整持久副本。`tier_stress`持续制造CPU逐出时，大部分被接纳块最终仍应写SSD；deferred减少的是尚未面临逐出的驻留块写放大，不会回避三级链路。
 
@@ -96,15 +104,15 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 ## 调度与策略
 
 - primary、tiering和SSD tier共享一个scheduler侧`SAVERPolicyCoordinator`；策略接口和字段语义见`docs/policy-contract.md`。
-- admission对同一`OffloadKey`使用有界sticky decision，避免每层/每次回调重新决策；已存在块不重复拒绝。
+- admission按canonical内容而非物理KV group使用有界sticky decision；最多只允许“拒绝→CPU”和“CPU→SSD backing”两次单调升级，已接纳或已backing的块不降级。
 - replacement policy必须遵守vLLM ref count和protected key，候选不足时返回`None`，不得部分逐出。
 - store decision同时表达CPU admission和可选SSD backing；load decision只控制本次promotion。策略不能直接改payload、索引、ref count或任务完成状态。
 - `policy_mode=saver`接入Ghost/乘法权重ranking；只有物理逐出才登记ghost，之后真实ready才产生反馈。异常或选择结果非法时确定性回退LRU。
-- 八维position/dependency/access/recency/shared/ref/complete均已有scheduler真实来源；`complete`不再是死特征。请求可携带同context冷态TTFT实测成本，scheduler按物理可复用tokens缩放后与成功SSD load的每block EWMA比较；画像缺失或无成功load样本时对应字段保持`None`。APC同请求覆盖仍不可用。策略收益尚未验收，当前三级链路正确性不依赖策略收益结论。
+- 八维position/dependency/access/recency/shared/ref/complete均已有scheduler真实来源；`request_seen_count`来自真实活跃/已完成owner，`complete`不再是死特征。请求可携带同context冷态TTFT实测成本，scheduler按物理可复用tokens缩放后与成功SSD store/load的每物理block EWMA比较；画像缺失或无成功I/O样本时对应字段保持`None`。APC同请求覆盖仍不可用。策略收益尚未验收，当前三级链路正确性不依赖策略收益结论。
 
 ## 指标语义
 
-每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。metrics schema v3汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason、成功与失败block/token/bytes、admission、external lookup、SSD store/load、transfer latency以及策略feature/decision/feedback/weight/fallback。遥测使用进程内共享长期开启的append fd和有界缓冲；`summary`省略可由job完成事件精确重建的逐块publish事件，`diagnostic`逐事件刷新，`off`只允许非证据型局部性能诊断。
+每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。metrics schema v3汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason、成功与失败block/token/bytes、admission、external lookup、SSD store/load、transfer latency以及策略feature/decision/feedback/weight/fallback。store/backing准入、sticky升级和background defer原因分别汇总，不能从最终文件数反推。遥测使用进程内共享长期开启的append fd和有界缓冲；`summary`省略可由job完成事件精确重建的逐块publish事件，`diagnostic`逐事件刷新，`off`只允许非证据型局部性能诊断。
 
 - `external_lookup_positive_count`：scheduler发现完整块已在CPU主层就绪的次数。
 - `external_hit_tokens`：CPU到GPU handler成功完成的物理token数；失败job不计入。

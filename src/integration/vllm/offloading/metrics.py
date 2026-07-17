@@ -203,6 +203,10 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     policy_weight_updates = 0
     policy_feature_summary: dict[str, Any] = {}
     policy_feature_timestamp = -1
+    backing_admissions = {"accepted": 0, "rejected": 0}
+    backing_admission_reasons: dict[str, int] = {}
+    sticky_store_upgrades: dict[str, int] = {}
+    backing_deferred_reasons: dict[str, int] = {}
     git_commit = ""
     git_dirty = True
     model_id = ""
@@ -348,6 +352,23 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 if timestamp >= policy_feature_timestamp:
                     policy_feature_timestamp = timestamp
                     policy_feature_summary = dict(event.get("features", {}) or {})
+            elif name == "backing_admission":
+                outcome = "accepted" if event.get("accepted") is True else "rejected"
+                backing_admissions[outcome] += 1
+                reason = str(event.get("reason", "unknown"))
+                backing_admission_reasons[reason] = (
+                    backing_admission_reasons.get(reason, 0) + 1
+                )
+            elif name == "sticky_store_upgrade":
+                reason = str(event.get("reason", "unknown"))
+                sticky_store_upgrades[reason] = (
+                    sticky_store_upgrades.get(reason, 0) + 1
+                )
+            elif name == "ssd_backing_deferred":
+                reason = str(event.get("reason", "unknown"))
+                backing_deferred_reasons[reason] = (
+                    backing_deferred_reasons.get(reason, 0) + 1
+                )
     def latency_distribution(values: list[float]) -> dict[str, float | int | None]:
         if not values:
             return {
@@ -450,6 +471,10 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "policy_fallbacks": policy_fallbacks,
         "policy_weight_updates": policy_weight_updates,
         "policy_feature_summary": policy_feature_summary,
+        "backing_admissions": backing_admissions,
+        "backing_admission_reasons": backing_admission_reasons,
+        "sticky_store_upgrades": sticky_store_upgrades,
+        "backing_deferred_reasons": backing_deferred_reasons,
         "ghost_hits": {"policy": policy_feedback.get("ghost_hit", 0)},
         "ghost_total": policy_feedback.get("ghost_hit", 0),
         "ftrl_updates": policy_weight_updates,

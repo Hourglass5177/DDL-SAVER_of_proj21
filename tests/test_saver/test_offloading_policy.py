@@ -25,6 +25,10 @@ def _key(value: int) -> bytes:
     return bytes([value]) * 16 + (0).to_bytes(4, "big")
 
 
+def _group_key(value: int, group: int) -> bytes:
+    return bytes([value]) * 16 + group.to_bytes(4, "big")
+
+
 def test_advisory_policy_never_evicts_referenced_or_protected_blocks():
     policy = SAVERAdvisoryCachePolicy(cache_capacity=4)
     keys = [_key(i) for i in range(4)]
@@ -168,6 +172,113 @@ def test_request_position_and_dependencies_continue_across_store_batches():
         1,
         0,
     ]
+
+
+def test_request_positions_are_logical_across_kv_groups():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16)
+    first = [_group_key(41, 0), _group_key(41, 1)]
+    second = [_group_key(42, 0), _group_key(42, 1)]
+
+    coordinator.observe_request([*first, *second], "r1")
+
+    assert [coordinator.snapshot(key).token_start for key in first] == [0, 0]
+    assert [coordinator.snapshot(key).token_start for key in second] == [16, 16]
+    coordinator.finish_request("r1")
+    assert [coordinator.snapshot(key).dependent_count for key in first] == [1, 1]
+
+
+def test_adaptive_store_is_group_atomic_and_sticky_upgrades_are_bounded():
+    metrics = _LookupMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        store_admission_mode="adaptive",
+        store_probation_tokens=16,
+        metrics=metrics,
+    )
+    coordinator.update_ssd_stats(
+        {"capacity_bytes": 1024, "used_bytes": 0, "pending_jobs": 0}
+    )
+    first = [_group_key(43, 0), _group_key(43, 1)]
+    tail = [_group_key(44, 0), _group_key(44, 1)]
+
+    coordinator.observe_request([*first, *tail], "r1")
+    initial = coordinator.decide_store_prefix([*first, *tail], req_id="r1")
+    assert all(initial[key].admit for key in first)
+    assert all(initial[key].backing_tier is None for key in first)
+    assert all(not initial[key].admit for key in tail)
+    coordinator.touch(first, "r1")
+    coordinator.finish_request("r1")
+
+    coordinator.observe_request([*first, *tail], "r2")
+    repeated = coordinator.decide_store_prefix([*first, *tail], req_id="r2")
+    coordinator.touch(first, "r2")
+    coordinator.upgrade_backing_for_reuse(first, "r2")
+
+    assert all(repeated[key].admit for key in [*first, *tail])
+    assert all(
+        coordinator.decide_store(key).backing_tier == Tier.SSD for key in first
+    )
+    assert all(
+        coordinator.decide_store(key).backing_tier is None for key in tail
+    )
+    accepted_backing = [
+        fields
+        for event, fields in metrics.events
+        if event == "backing_admission" and fields["accepted"]
+    ]
+    assert accepted_backing[-1]["physical_blocks"] == 2
+    records = list(coordinator._store_decisions.values())
+    assert max(record.upgrade_count for record in records) <= 2
+    assert any(event == "sticky_store_upgrade" for event, _ in metrics.events)
+
+
+def test_adaptive_backing_rejects_prefix_when_store_and_load_cost_more():
+    metrics = _LookupMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        store_admission_mode="adaptive",
+        metrics=metrics,
+    )
+    key = _key(45)
+    coordinator.update_ssd_stats(
+        {"capacity_bytes": 1024, "used_bytes": 0, "pending_jobs": 0}
+    )
+    coordinator.record_ssd_latency("store", 200)
+    coordinator.record_ssd_latency("load", 200)
+    coordinator.observe_request([key], "r1")
+    assert coordinator.decide_store_prefix([key], req_id="r1")[key].admit
+    coordinator.finish_request("r1")
+    coordinator.observe_recompute_profile(
+        "r2",
+        {"saver_recompute_cost_us": 250, "saver_recompute_tokens": 16},
+    )
+    coordinator.observe_request([key], "r2")
+
+    decision = coordinator.decide_store_prefix([key], req_id="r2")[key]
+
+    assert decision.admit
+    assert decision.backing_tier is None
+    backing = [fields for event, fields in metrics.events if event == "backing_admission"]
+    assert backing[-1]["reason"] == "backing_not_cheaper"
+
+
+def test_load_cost_uses_physical_kv_group_block_count():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, ssd_enabled=True)
+    key = _key(46)
+    coordinator.record_ssd_latency("load", 100)
+    coordinator.observe_recompute_profile(
+        "r1",
+        {"saver_recompute_cost_us": 300, "saver_recompute_tokens": 16},
+    )
+
+    assert coordinator.decide_load(
+        key, saved_tokens=16, req_id="r1", physical_blocks=1
+    ).admit
+    assert not coordinator.decide_load(
+        key, saved_tokens=16, req_id="r1", physical_blocks=2
+    ).admit
 
 
 def test_request_finish_samples_nonzero_complete_feature():
@@ -592,6 +703,59 @@ def test_primary_backing_reserve_covers_latest_store_batch():
 
     manager._recent_store_blocks = 12
     assert manager.backing_reserve_target(0.05) == 12
+
+
+@pytest.mark.parametrize(
+    ("stats", "active_requests", "has_promotion", "expected_reason"),
+    [
+        ({"pending_read_jobs": 1, "pending_write_jobs": 0}, 0, False,
+         "foreground_read_priority"),
+        ({"pending_read_jobs": 0, "pending_write_jobs": 1}, 0, False,
+         "write_job_budget"),
+        ({"pending_read_jobs": 0, "pending_write_jobs": 0}, 1, False,
+         "foreground_request_budget"),
+        ({"pending_read_jobs": 0, "pending_write_jobs": 0}, 0, True,
+         "foreground_read_priority"),
+    ],
+)
+def test_deferred_backing_yields_to_foreground_and_inflight_budgets(
+    stats,
+    active_requests,
+    has_promotion,
+    expected_reason,
+):
+    metrics = _LookupMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    if active_requests:
+        coordinator.observe_request([_key(47)], "active")
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager._backing_mode = "deferred"
+    manager.secondary_tiers = [SimpleNamespace(stats=lambda: stats)]
+    primary = object.__new__(SAVERPrimaryTierOffloadingManager)
+    primary._num_blocks = 2
+    primary._get_num_free_blocks = lambda: 0
+    primary._recent_store_blocks = 1
+    manager.primary_tier = primary
+    manager._coordinator = coordinator
+    manager._saver_metrics = metrics
+    manager._promotion_plans = {"p": object()} if has_promotion else {}
+    manager._backing_max_active_requests = 0
+    manager._backing_max_inflight_jobs = 1
+    manager._backing_defer_reason = None
+    manager._backing_high_watermark = 0.8
+    manager._backing_low_watermark = 0.7
+    manager._backing_pressure_active = False
+    manager._backing_reserve_ratio = 0.05
+
+    manager._submit_deferred_backing()
+
+    deferred = [fields for event, fields in metrics.events
+                if event == "ssd_backing_deferred"]
+    assert deferred[-1]["reason"] == expected_reason
 
 
 def test_eviction_ghost_hit_updates_the_scoring_weights():

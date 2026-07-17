@@ -31,6 +31,15 @@ def test_aggregate_metrics_is_run_scoped_and_counts_success_only(tmp_path, monke
     current.record("policy_feedback", feedback="reuse", success=True)
     current.record("policy_weight_update", old_weights={}, new_weights={})
     current.record(
+        "backing_admission", accepted=False, reason="backing_not_cheaper"
+    )
+    current.record(
+        "sticky_store_upgrade", reason="repeat_request_cpu_admission"
+    )
+    current.record(
+        "ssd_backing_deferred", reason="foreground_request_budget"
+    )
+    current.record(
         "policy_feature_summary",
         features={"complete": {"available": 2, "nonzero": 1}},
     )
@@ -59,6 +68,14 @@ def test_aggregate_metrics_is_run_scoped_and_counts_success_only(tmp_path, monke
     }
     assert result["policy_feedback"] == {"reuse": 1}
     assert result["policy_weight_updates"] == 1
+    assert result["backing_admissions"] == {"accepted": 0, "rejected": 1}
+    assert result["backing_admission_reasons"] == {"backing_not_cheaper": 1}
+    assert result["sticky_store_upgrades"] == {
+        "repeat_request_cpu_admission": 1
+    }
+    assert result["backing_deferred_reasons"] == {
+        "foreground_request_budget": 1
+    }
     assert result["policy_feature_summary"]["complete"]["nonzero"] == 1
     assert result["metrics_git_commit"] == "abc123"
     assert result["metrics_git_dirty"] is False

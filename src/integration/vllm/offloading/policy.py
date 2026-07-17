@@ -51,6 +51,14 @@ class _RecomputeProfile:
     source: str
 
 
+@dataclass
+class _StickyStoreDecision:
+    decision: SAVERDecision
+    request_seen_count: int
+    reuse_count: int
+    upgrade_count: int = 0
+
+
 class SAVERPolicyCoordinator:
     """Single scheduler-side owner of signals, decisions and feedback."""
 
@@ -62,6 +70,8 @@ class SAVERPolicyCoordinator:
         ssd_enabled: bool = False,
         backing_mode: str = "eager",
         backing_retry_limit: int = 2,
+        store_admission_mode: str = "all",
+        store_probation_tokens: int | None = None,
         max_entries: int = 64_000,
         engine: SAVERPolicyEngine | None = None,
     ) -> None:
@@ -72,10 +82,22 @@ class SAVERPolicyCoordinator:
         if self.backing_mode not in {"eager", "deferred"}:
             raise ValueError("backing_mode must be eager or deferred")
         self.backing_retry_limit = max(1, int(backing_retry_limit))
+        self.store_admission_mode = str(store_admission_mode).lower()
+        if self.store_admission_mode not in {"adaptive", "all"}:
+            raise ValueError("store_admission_mode must be adaptive or all")
+        self.store_probation_tokens = max(
+            self.block_tokens,
+            int(store_probation_tokens or self.block_tokens * 16),
+        )
         self.max_entries = max(1, int(max_entries))
         admission = SAVERAdmissionPolicy(
             min_store_tokens=self.block_tokens,
             min_ssd_saved_tokens=self.block_tokens,
+            first_request_token_budget=(
+                self.store_probation_tokens
+                if self.store_admission_mode == "adaptive"
+                else None
+            ),
         )
         self.engine = engine or SAVERPolicyEngine(admission)
         self.eviction_engine = SAVEREvictionEngine(
@@ -84,11 +106,12 @@ class SAVERPolicyCoordinator:
         )
         self._states: OrderedDict[OffloadKey, _SignalState] = OrderedDict()
         self._keys_by_text: dict[str, OffloadKey] = {}
+        self._keys_by_content: dict[bytes, set[OffloadKey]] = {}
         self._request_keys: dict[str, set[OffloadKey]] = {}
-        self._lookup_order: dict[str, list[OffloadKey]] = {}
-        self._request_positions: dict[str, dict[OffloadKey, int]] = {}
+        self._lookup_order: dict[str, list[bytes]] = {}
+        self._request_positions: dict[str, dict[bytes, int]] = {}
         self._ready_accesses: dict[str, set[OffloadKey]] = {}
-        self._store_decisions: OrderedDict[OffloadKey, SAVERDecision] = OrderedDict()
+        self._store_decisions: OrderedDict[bytes, _StickyStoreDecision] = OrderedDict()
         self._eviction_meta: dict[OffloadKey, dict[str, Any]] = {}
         self._urgent_backing: OrderedDict[OffloadKey, None] = OrderedDict()
         self._step = 0
@@ -111,6 +134,10 @@ class SAVERPolicyCoordinator:
             f"g{int(get_offload_group_idx(key))}"
         )
 
+    @staticmethod
+    def content_id(key: OffloadKey) -> bytes:
+        return bytes(get_offload_block_hash(key))
+
     def _state(self, key: OffloadKey) -> _SignalState:
         state = self._states.get(key)
         if state is None:
@@ -121,6 +148,7 @@ class SAVERPolicyCoordinator:
             )
             self._states[key] = state
             self._keys_by_text[self.key_text(key)] = key
+            self._keys_by_content.setdefault(self.content_id(key), set()).add(key)
             self._trim_states(protected=key)
         else:
             self._states.move_to_end(key)
@@ -142,7 +170,13 @@ class SAVERPolicyCoordinator:
                 break
             self._states.pop(victim, None)
             self._keys_by_text.pop(self.key_text(victim), None)
-            self._store_decisions.pop(victim, None)
+            content_id = self.content_id(victim)
+            content_keys = self._keys_by_content.get(content_id)
+            if content_keys is not None:
+                content_keys.discard(victim)
+            if not content_keys:
+                self._keys_by_content.pop(content_id, None)
+                self._store_decisions.pop(content_id, None)
 
     def observe_request(
         self,
@@ -221,6 +255,11 @@ class SAVERPolicyCoordinator:
             return None
         return self._ssd_load_cost_us * block_count
 
+    def estimate_store_cost_us(self, block_count: int) -> float | None:
+        if self._ssd_store_cost_us is None or block_count <= 0:
+            return None
+        return self._ssd_store_cost_us * block_count
+
     def _observe_request_order(
         self,
         keys: Iterable[OffloadKey],
@@ -231,11 +270,12 @@ class SAVERPolicyCoordinator:
         positions = self._request_positions.setdefault(req_id, {})
         request_keys = self._request_keys.setdefault(req_id, set())
         for key in keys:
-            position = positions.get(key)
+            content_id = self.content_id(key)
+            position = positions.get(content_id)
             if position is None:
                 position = len(order)
-                order.append(key)
-                positions[key] = position
+                order.append(content_id)
+                positions[content_id] = position
             state = self._state(key)
             if not state.position_known:
                 state.token_start = position * block_tokens
@@ -392,6 +432,7 @@ class SAVERPolicyCoordinator:
             token_count=state.token_count,
             access_count=state.access_count,
             reuse_count=state.reuse_count,
+            request_seen_count=state.finished_owners + len(state.active_requests),
             recency_steps=max(0, self._step - state.last_access_step),
             is_complete=state.finished_owners > 0 and not state.active_requests,
             active_request_count=len(state.active_requests),
@@ -418,12 +459,12 @@ class SAVERPolicyCoordinator:
         self._accumulate(signals)
         return signals
 
-    def decide_store(self, key: OffloadKey) -> SAVERDecision:
-        existing = self._store_decisions.get(key)
-        if existing is not None:
-            self._store_decisions.move_to_end(key)
-            return existing
-        signals = self.snapshot(key)
+    def _evaluate_store(
+        self,
+        key: OffloadKey,
+        signals: PolicySignals | None = None,
+    ) -> tuple[SAVERDecision, PolicySignals]:
+        signals = signals or self.snapshot(key)
         try:
             decision = self.engine.decide_store(signals)
             if decision.action != "store":
@@ -457,17 +498,191 @@ class SAVERPolicyCoordinator:
             self._record("policy_fallback", action="store", reason=type(exc).__name__)
         if not self.ssd_enabled and decision.backing_tier is not None:
             decision = replace(decision, backing_tier=None)
-        state = self._state(key)
-        state.last_action = "store"
-        state.last_action_success = None
-        state.ssd_backing_state = (
-            "requested" if decision.backing_tier == Tier.SSD else "not_requested"
+        if self.store_admission_mode == "adaptive" and decision.admit:
+            decision = replace(decision, target_tier=Tier.CPU, backing_tier=None)
+        return decision, signals
+
+    def _upgrade_store_record(
+        self,
+        content_id: bytes,
+        record: _StickyStoreDecision,
+        decision: SAVERDecision,
+        *,
+        reason: str,
+    ) -> None:
+        if record.upgrade_count >= 2:
+            return
+        previous = record.decision
+        record.decision = decision
+        record.upgrade_count += 1
+        self._record(
+            "sticky_store_upgrade",
+            content_id=content_id.hex(),
+            reason=reason,
+            upgrade_count=record.upgrade_count,
+            previous_admit=previous.admit,
+            previous_backing=(
+                previous.backing_tier.name if previous.backing_tier else "none"
+            ),
+            admit=decision.admit,
+            backing=(decision.backing_tier.name if decision.backing_tier else "none"),
         )
-        self._store_decisions[key] = decision
-        if len(self._store_decisions) > self.max_entries:
+
+    def decide_store_prefix(
+        self,
+        keys: Iterable[OffloadKey],
+        *,
+        req_id: str | None = None,
+        backing_only: bool = False,
+    ) -> dict[OffloadKey, SAVERDecision]:
+        groups: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
+        for key in keys:
+            groups.setdefault(self.content_id(key), []).append(key)
+        records: dict[bytes, _StickyStoreDecision] = {}
+        evidence_by_content: dict[bytes, tuple[int, int]] = {}
+        for content_id, group_keys in groups.items():
+            representative = group_keys[0]
+            state = self._state(representative)
+            request_seen_count = state.finished_owners + len(state.active_requests)
+            reuse_count = state.reuse_count
+            record = self._store_decisions.get(content_id)
+            if record is None:
+                if backing_only:
+                    continue
+                current_signals = self.snapshot(representative)
+                decision, current_signals = self._evaluate_store(
+                    representative, current_signals
+                )
+                record = _StickyStoreDecision(
+                    decision,
+                    request_seen_count,
+                    reuse_count,
+                )
+                self._store_decisions[content_id] = record
+                self._record_decision(representative, decision, current_signals)
+            elif (
+                not backing_only
+                and not record.decision.admit
+                and record.upgrade_count < 2
+                and request_seen_count > record.request_seen_count
+            ):
+                current_signals = self.snapshot(representative)
+                candidate, current_signals = self._evaluate_store(
+                    representative, current_signals
+                )
+                if candidate.admit:
+                    self._upgrade_store_record(
+                        content_id,
+                        record,
+                        replace(candidate, backing_tier=None),
+                        reason="repeat_request_cpu_admission",
+                    )
+            self._store_decisions.move_to_end(content_id)
+            records[content_id] = record
+            evidence_by_content[content_id] = (request_seen_count, reuse_count)
+
+        if self.store_admission_mode == "adaptive" and self.ssd_enabled:
+            candidates = [
+                content_id
+                for content_id, record in records.items()
+                if record.decision.admit
+                and record.decision.backing_tier is None
+                and record.upgrade_count < 2
+                and evidence_by_content[content_id][0] >= 2
+                and (
+                    evidence_by_content[content_id][0] > record.request_seen_count
+                    or evidence_by_content[content_id][1] > record.reuse_count
+                )
+            ]
+            if candidates:
+                saved_tokens = len(candidates) * self.block_tokens
+                physical_blocks = sum(
+                    len(self._keys_by_content.get(content_id, groups[content_id]))
+                    for content_id in candidates
+                )
+                representative_id = candidates[0]
+                representative = groups[representative_id][0]
+                aggregate = replace(
+                    self.snapshot(representative),
+                    token_count=saved_tokens,
+                    request_seen_count=min(
+                        evidence_by_content[item][0] for item in candidates
+                    ),
+                    reuse_count=max(
+                        evidence_by_content[item][1] for item in candidates
+                    ),
+                    recompute_cost_us=(
+                        self.estimate_recompute_cost_us(req_id, saved_tokens)
+                        if req_id is not None
+                        else None
+                    ),
+                    load_cost_us=self.estimate_load_cost_us(physical_blocks),
+                    ssd_store_cost_us=self.estimate_store_cost_us(physical_blocks),
+                )
+                backing = self.engine.decide_backing(
+                    aggregate,
+                    saved_tokens=saved_tokens,
+                )
+                self._record(
+                    "backing_admission",
+                    accepted=backing.admit,
+                    reason=backing.reason,
+                    logical_blocks=len(candidates),
+                    physical_blocks=physical_blocks,
+                    saved_tokens=saved_tokens,
+                    request_id=req_id,
+                    recompute_cost_us=aggregate.recompute_cost_us,
+                    load_cost_us=aggregate.load_cost_us,
+                    store_cost_us=aggregate.ssd_store_cost_us,
+                )
+                for content_id in candidates:
+                    record = records[content_id]
+                    if backing.admit and backing.target_tier == Tier.SSD:
+                        self._upgrade_store_record(
+                            content_id,
+                            record,
+                            replace(
+                                record.decision,
+                                backing_tier=Tier.SSD,
+                                metadata={
+                                    **record.decision.metadata,
+                                    "backing_reason": backing.reason,
+                                },
+                            ),
+                            reason=backing.reason,
+                        )
+
+        for content_id, record in records.items():
+            request_seen_count, reuse_count = evidence_by_content[content_id]
+            record.request_seen_count = max(
+                record.request_seen_count, request_seen_count
+            )
+            record.reuse_count = max(record.reuse_count, reuse_count)
+            for key in self._keys_by_content.get(content_id, groups[content_id]):
+                state = self._state(key)
+                state.last_action = "store"
+                state.last_action_success = None
+                state.ssd_backing_state = (
+                    "requested"
+                    if record.decision.backing_tier == Tier.SSD
+                    else "not_requested"
+                )
+        while len(self._store_decisions) > self.max_entries:
             self._store_decisions.popitem(last=False)
-        self._record_decision(key, decision, signals)
-        return decision
+        return {
+            key: records[content_id].decision
+            for content_id, group_keys in groups.items()
+            if content_id in records
+            for key in group_keys
+        }
+
+    def decide_store(self, key: OffloadKey) -> SAVERDecision:
+        return self.decide_store_prefix([key])[key]
+
+    def upgrade_backing_for_reuse(
+        self, keys: Iterable[OffloadKey], req_id: str
+    ) -> None:
+        self.decide_store_prefix(keys, req_id=req_id, backing_only=True)
 
     def decide_load(
         self,
@@ -475,8 +690,14 @@ class SAVERPolicyCoordinator:
         *,
         saved_tokens: int,
         req_id: str | None = None,
+        physical_blocks: int | None = None,
     ) -> SAVERDecision:
-        block_count = max(1, math.ceil(saved_tokens / self.block_tokens))
+        block_count = max(
+            1,
+            int(physical_blocks)
+            if physical_blocks is not None
+            else math.ceil(saved_tokens / self.block_tokens),
+        )
         signals = self.snapshot(
             key,
             recompute_cost_us=(
@@ -510,8 +731,10 @@ class SAVERPolicyCoordinator:
         return decision
 
     def should_persist(self, key: OffloadKey) -> bool:
-        decision = self._store_decisions.get(key)
-        return decision is None or decision.backing_tier == Tier.SSD
+        record = self._store_decisions.get(self.content_id(key))
+        if record is None:
+            return self.store_admission_mode == "all"
+        return record.decision.backing_tier == Tier.SSD
 
     def should_schedule_backing(self, key: OffloadKey) -> bool:
         state = self._states.get(key)
@@ -697,6 +920,7 @@ class SAVERPolicyCoordinator:
         self.emit_feature_summary()
         self._states.clear()
         self._keys_by_text.clear()
+        self._keys_by_content.clear()
         self._request_keys.clear()
         self._lookup_order.clear()
         self._request_positions.clear()
@@ -737,6 +961,7 @@ class SAVERPolicyCoordinator:
             "token_count",
             "access_count",
             "reuse_count",
+            "request_seen_count",
             "recency_steps",
             "is_complete",
             "active_request_count",

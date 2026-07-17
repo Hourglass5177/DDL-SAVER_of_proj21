@@ -637,6 +637,10 @@ def _build_server_cmd(
     saver_model_fingerprint: str | None = None,
     saver_ssd_fault_mode: str = "none",
     saver_backing_mode: str | None = None,
+    saver_store_admission_mode: str | None = None,
+    saver_store_probation_tokens: int | None = None,
+    saver_backing_max_active_requests: int = 0,
+    saver_backing_max_inflight_jobs: int = 1,
     promotion_max_owners: int = 2,
     promotion_reserve_ratio: float = 1.0,
     metrics_mode: str | None = None,
@@ -703,6 +707,9 @@ def _build_server_cmd(
             effective_backing_mode = saver_backing_mode or (
                 "eager" if saver_ssd_root or ablation == "no_ghost_ftrl" else "deferred"
             )
+            effective_store_admission_mode = saver_store_admission_mode or (
+                "all" if saver_ssd_root or ablation == "no_admission" else "adaptive"
+            )
             extra_cfg = {
                 "spec_name": "SAVEROffloadingSpec",
                 "spec_module_path": "src.integration.vllm.offloading.spec",
@@ -715,6 +722,13 @@ def _build_server_cmd(
                 "ssd_root": str(Path(saver_ssd_root) if saver_ssd_root else root / "ssd"),
                 "ssd_persistence_mode": "restart" if saver_ssd_root else "run",
                 "ssd_backing_mode": effective_backing_mode,
+                "store_admission_mode": effective_store_admission_mode,
+                "ssd_backing_max_active_requests": int(
+                    saver_backing_max_active_requests
+                ),
+                "ssd_backing_max_inflight_jobs": int(
+                    saver_backing_max_inflight_jobs
+                ),
                 "promotion_max_owners": int(promotion_max_owners),
                 "promotion_reserve_ratio": float(promotion_reserve_ratio),
                 "mlt_mode": effective_mlt_mode,
@@ -732,6 +746,10 @@ def _build_server_cmd(
             }
             if saver_model_fingerprint:
                 extra_cfg["model_fingerprint"] = saver_model_fingerprint
+            if saver_store_probation_tokens is not None:
+                extra_cfg["store_probation_tokens"] = int(
+                    saver_store_probation_tokens
+                )
         else:
             is_v2 = connector_mode in ("saver-v2", "saver-v2-legacy")
             connector_name = "SAVERConnectorV2" if is_v2 else "SAVERConnector"
@@ -860,6 +878,14 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         model=str(args.model),
         server_python_hash_seed=server_python_hash_seed,
     )
+    effective_store_admission_mode = (
+        "all"
+        if bool(
+            getattr(args, "require_offload_roundtrip", False)
+            or getattr(args, "require_mlt_roundtrip", False)
+        )
+        else getattr(args, "saver_store_admission_mode", None)
+    )
     cmd = _build_server_cmd(
         model=args.model,
         model_path=model_path,
@@ -889,12 +915,28 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         saver_model_fingerprint=getattr(args, "saver_model_fingerprint", None),
         saver_ssd_fault_mode=getattr(args, "saver_ssd_fault_mode", "none"),
         saver_backing_mode=getattr(args, "saver_backing_mode", None),
+        saver_store_admission_mode=effective_store_admission_mode,
+        saver_store_probation_tokens=getattr(
+            args, "saver_store_probation_tokens", None
+        ),
+        saver_backing_max_active_requests=int(
+            getattr(args, "saver_backing_max_active_requests", 0)
+        ),
+        saver_backing_max_inflight_jobs=int(
+            getattr(args, "saver_backing_max_inflight_jobs", 1)
+        ),
         promotion_max_owners=int(getattr(args, "promotion_max_owners", 2)),
         promotion_reserve_ratio=float(
             getattr(args, "promotion_reserve_ratio", 1.0)
         ),
         metrics_mode=getattr(args, "metrics_mode", None),
         kv_cache_dtype=getattr(args, "kv_cache_dtype", None),
+    )
+    args._saver_store_admission_mode = effective_store_admission_mode or (
+        "all"
+        if getattr(args, "saver_ssd_root", None)
+        or getattr(args, "ablation", None) == "no_admission"
+        else "adaptive"
     )
     print(f"[bench] Model: id={args.model} load={model_path} served={served_model_name}", flush=True)
     env = os.environ.copy()
@@ -2113,6 +2155,19 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "max_num_seqs": args.max_num_seqs,
             "lmcache_cpu_gb": args.lmcache_cpu_gb,
             "saver_ssd_gb": getattr(args, "saver_ssd_gb", None),
+            "saver_store_admission_mode": getattr(
+                args, "_saver_store_admission_mode", None
+            ),
+            "saver_store_probation_tokens": getattr(
+                args, "saver_store_probation_tokens", None
+            ),
+            "saver_store_probation_default_blocks": 16,
+            "saver_backing_max_active_requests": getattr(
+                args, "saver_backing_max_active_requests", 0
+            ),
+            "saver_backing_max_inflight_jobs": getattr(
+                args, "saver_backing_max_inflight_jobs", 1
+            ),
             "connector_mode": args.connector_mode,
             "workload": wl_type,
             "num_fillers": _total_fillers,
@@ -2205,6 +2260,16 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "policy_weight_updates": saver_int.get("policy_weight_updates", 0),
             "policy_feature_summary": saver_int.get(
                 "policy_feature_summary", {}
+            ),
+            "backing_admissions": saver_int.get("backing_admissions", {}),
+            "backing_admission_reasons": saver_int.get(
+                "backing_admission_reasons", {}
+            ),
+            "sticky_store_upgrades": saver_int.get(
+                "sticky_store_upgrades", {}
+            ),
+            "backing_deferred_reasons": saver_int.get(
+                "backing_deferred_reasons", {}
             ),
         },
         "lmcache": lmcache_int,
@@ -2989,6 +3054,30 @@ def _parse_args():
         choices=["eager", "deferred"],
         default=None,
         help="SSD backing lifecycle; run defaults to deferred, restart to eager",
+    )
+    p.add_argument(
+        "--saver-store-admission-mode",
+        choices=["adaptive", "all"],
+        default=None,
+        help="Store/backing admission: adaptive for performance, all for qualification",
+    )
+    p.add_argument(
+        "--saver-store-probation-tokens",
+        type=int,
+        default=None,
+        help="First-observation logical prefix tokens admitted to CPU",
+    )
+    p.add_argument(
+        "--saver-backing-max-active-requests",
+        type=int,
+        default=0,
+        help="Maximum foreground requests while non-urgent SSD backing may start",
+    )
+    p.add_argument(
+        "--saver-backing-max-inflight-jobs",
+        type=int,
+        default=1,
+        help="Maximum in-flight background SSD backing jobs",
     )
     p.add_argument(
         "--promotion-max-owners",

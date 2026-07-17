@@ -9,11 +9,15 @@ from src.saver.storage.base import Tier
 
 @dataclass(frozen=True)
 class AdmissionSignals:
+    token_start: int = 0
     token_count: int = 0
     saved_tokens: int = 0
+    request_seen_count: int = 0
+    reuse_count: int = 0
     reuse_probability: float = 0.0
     recompute_cost_us: float | None = None
     load_cost_us: float | None = None
+    ssd_store_cost_us: float | None = None
     cpu_pressure: float | None = None
     gpu_pressure: float | None = None
     ssd_pressure: float | None = None
@@ -39,11 +43,18 @@ class SAVERAdmissionPolicy:
     max_pending_ssd_jobs: int = 4
     min_reuse_probability: float = 0.15
     load_margin_us: float = 100.0
+    first_request_token_budget: int | None = None
 
     def decide_store(self, signals: AdmissionSignals) -> AdmissionDecision:
         cpu_pressure = signals.cpu_pressure or 0.0
         if signals.token_count < self.min_store_tokens:
             return AdmissionDecision(False, None, "too_few_tokens")
+        if (
+            self.first_request_token_budget is not None
+            and signals.request_seen_count <= 1
+            and signals.token_start >= self.first_request_token_budget
+        ):
+            return AdmissionDecision(False, None, "first_request_probation_limit")
         if cpu_pressure >= self.ssd_demote_ratio:
             if self._ssd_allowed(signals):
                 return AdmissionDecision(True, Tier.SSD, "cpu_pressure_demote")
@@ -54,6 +65,34 @@ class SAVERAdmissionPolicy:
         ):
             return AdmissionDecision(False, None, "cpu_hot_low_reuse")
         return AdmissionDecision(True, Tier.CPU, "cpu_hot_admit")
+
+    def decide_backing(self, signals: AdmissionSignals) -> AdmissionDecision:
+        """Admit an SSD copy only when reuse can repay its production cost."""
+        if signals.saved_tokens < self.min_ssd_saved_tokens:
+            return AdmissionDecision(False, None, "backing_too_few_tokens")
+        if signals.request_seen_count < 2:
+            return AdmissionDecision(False, None, "backing_no_repeat_evidence")
+        if not self._ssd_allowed(signals):
+            return AdmissionDecision(False, None, "backing_no_ssd_budget")
+        costs = (
+            signals.ssd_store_cost_us,
+            signals.load_cost_us,
+            signals.recompute_cost_us,
+        )
+        if all(cost is not None for cost in costs):
+            store_cost, load_cost, recompute_cost = costs
+            assert store_cost is not None
+            assert load_cost is not None
+            assert recompute_cost is not None
+            if store_cost + load_cost + self.load_margin_us >= recompute_cost:
+                return AdmissionDecision(False, None, "backing_not_cheaper")
+            return AdmissionDecision(True, Tier.SSD, "backing_cost_beneficial")
+        if (
+            signals.reuse_count > 0
+            and signals.reuse_probability >= self.min_reuse_probability
+        ):
+            return AdmissionDecision(True, Tier.SSD, "backing_reuse_evidence")
+        return AdmissionDecision(False, None, "backing_cost_unavailable")
 
     def decide_load(self, signals: AdmissionSignals) -> AdmissionDecision:
         if signals.saved_tokens <= 0:

@@ -143,6 +143,84 @@ def test_store_admission_rejects_low_reuse_at_hot_cpu_watermark():
     assert decision.reason == "cpu_hot_low_reuse"
 
 
+def test_store_admission_bounds_first_request_prefix_production():
+    policy = SAVERAdmissionPolicy(first_request_token_budget=256)
+
+    first = policy.decide_store(
+        AdmissionSignals(
+            token_start=240,
+            token_count=16,
+            request_seen_count=1,
+        )
+    )
+    tail = policy.decide_store(
+        AdmissionSignals(
+            token_start=256,
+            token_count=16,
+            request_seen_count=1,
+        )
+    )
+    repeated = policy.decide_store(
+        AdmissionSignals(
+            token_start=256,
+            token_count=16,
+            request_seen_count=2,
+        )
+    )
+
+    assert first.admit
+    assert not tail.admit
+    assert tail.reason == "first_request_probation_limit"
+    assert repeated.admit
+
+
+def test_backing_admission_requires_repeat_and_positive_cost_margin():
+    policy = SAVERAdmissionPolicy(min_ssd_saved_tokens=16)
+    base = dict(
+        saved_tokens=256,
+        reuse_probability=0.5,
+        ssd_pressure=0.1,
+        pending_ssd_jobs=0,
+    )
+
+    assert not policy.decide_backing(
+        AdmissionSignals(**base, request_seen_count=1)
+    ).admit
+    expensive = policy.decide_backing(
+        AdmissionSignals(
+            **base,
+            request_seen_count=2,
+            ssd_store_cost_us=400,
+            load_cost_us=400,
+            recompute_cost_us=500,
+        )
+    )
+    beneficial = policy.decide_backing(
+        AdmissionSignals(
+            **base,
+            request_seen_count=2,
+            ssd_store_cost_us=100,
+            load_cost_us=100,
+            recompute_cost_us=500,
+        )
+    )
+
+    assert not expensive.admit
+    assert expensive.reason == "backing_not_cheaper"
+    assert beneficial.admit
+    assert beneficial.reason == "backing_cost_beneficial"
+    unmeasured = policy.decide_backing(
+        AdmissionSignals(**base, request_seen_count=2, reuse_count=0)
+    )
+    reused = policy.decide_backing(
+        AdmissionSignals(**base, request_seen_count=2, reuse_count=1)
+    )
+    assert not unmeasured.admit
+    assert unmeasured.reason == "backing_cost_unavailable"
+    assert reused.admit
+    assert reused.reason == "backing_reuse_evidence"
+
+
 def test_policy_feedback_changes_online_weights():
     engine = SAVERPolicyEngine()
     before = engine.weights()["drop"]
