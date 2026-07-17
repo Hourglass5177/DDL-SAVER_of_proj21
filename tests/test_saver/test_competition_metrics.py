@@ -341,6 +341,10 @@ def _competition_args(**overrides):
         "mlt_mode": "auto",
         "native_cpu_ops": "auto",
         "mlt_staging_pool_mb": 64.0,
+        "saver_store_admission_mode": "adaptive",
+        "saver_store_probation_tokens": 384,
+        "saver_backing_max_active_requests": 0,
+        "saver_backing_max_inflight_jobs": 1,
         "promotion_max_owners": 2,
         "promotion_reserve_ratio": 1.0,
         "seed": 42,
@@ -363,6 +367,8 @@ def test_capacity_command_uses_run_scoped_ssd_by_default(tmp_path):
         tmp_path / "server-runtime"
     )
     assert command[command.index("--capacity-fillers") + 1] == "8"
+    assert command[command.index("--saver-store-admission-mode") + 1] == "adaptive"
+    assert command[command.index("--saver-store-probation-tokens") + 1] == "384"
 
 
 def test_throughput_server_uses_run_scoped_ssd_by_default(tmp_path):
@@ -372,6 +378,8 @@ def test_throughput_server_uses_run_scoped_ssd_by_default(tmp_path):
 
     assert server.saver_ssd_root is None
     assert server.runtime_parent == str(tmp_path / "server-runtime")
+    assert server.saver_store_admission_mode == "adaptive"
+    assert server.saver_store_probation_tokens == 384
 
 
 def test_throughput_server_can_request_strict_restart_persistence(tmp_path):

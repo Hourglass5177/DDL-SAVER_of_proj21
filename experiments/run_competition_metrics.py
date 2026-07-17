@@ -223,6 +223,18 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
         mlt_mode=args.mlt_mode,
         native_cpu_ops=args.native_cpu_ops,
         mlt_staging_pool_mb=args.mlt_staging_pool_mb,
+        saver_store_admission_mode=getattr(
+            args, "saver_store_admission_mode", "adaptive"
+        ),
+        saver_store_probation_tokens=getattr(
+            args, "saver_store_probation_tokens", None
+        ),
+        saver_backing_max_active_requests=getattr(
+            args, "saver_backing_max_active_requests", 0
+        ),
+        saver_backing_max_inflight_jobs=getattr(
+            args, "saver_backing_max_inflight_jobs", 1
+        ),
         promotion_max_owners=getattr(args, "promotion_max_owners", 2),
         promotion_reserve_ratio=getattr(args, "promotion_reserve_ratio", 1.0),
         kv_cache_dtype=args.kv_cache_dtype,
@@ -899,6 +911,12 @@ def _build_capacity_command(
         args.native_cpu_ops,
         "--mlt-staging-pool-mb",
         str(args.mlt_staging_pool_mb),
+        "--saver-store-admission-mode",
+        str(getattr(args, "saver_store_admission_mode", "adaptive")),
+        "--saver-backing-max-active-requests",
+        str(getattr(args, "saver_backing_max_active_requests", 0)),
+        "--saver-backing-max-inflight-jobs",
+        str(getattr(args, "saver_backing_max_inflight_jobs", 1)),
         "--promotion-max-owners",
         str(getattr(args, "promotion_max_owners", 2)),
         "--promotion-reserve-ratio",
@@ -916,6 +934,13 @@ def _build_capacity_command(
         command.extend(["--saver-ssd-root", str(run_dir / "ssd")])
     if args.kv_cache_dtype:
         command.extend(["--kv-cache-dtype", args.kv_cache_dtype])
+    if getattr(args, "saver_store_probation_tokens", None) is not None:
+        command.extend(
+            [
+                "--saver-store-probation-tokens",
+                str(args.saver_store_probation_tokens),
+            ]
+        )
     if args.wsl:
         command.append("--wsl")
     return command
@@ -1148,6 +1173,14 @@ def _parse_args() -> argparse.Namespace:
         "--native-cpu-ops", choices=["off", "auto", "on"], default="auto"
     )
     parser.add_argument("--mlt-staging-pool-mb", type=float, default=64.0)
+    parser.add_argument(
+        "--saver-store-admission-mode",
+        choices=["adaptive", "all"],
+        default="adaptive",
+    )
+    parser.add_argument("--saver-store-probation-tokens", type=int, default=None)
+    parser.add_argument("--saver-backing-max-active-requests", type=int, default=0)
+    parser.add_argument("--saver-backing-max-inflight-jobs", type=int, default=1)
     parser.add_argument("--promotion-max-owners", type=int, default=2)
     parser.add_argument("--promotion-reserve-ratio", type=float, default=1.0)
     parser.add_argument(
@@ -1199,6 +1232,15 @@ def main() -> None:
         raise SystemExit("--capacity-hit-fraction must be in (0, 1]")
     if args.promotion_max_owners <= 0:
         raise SystemExit("--promotion-max-owners must be positive")
+    if (
+        args.saver_store_probation_tokens is not None
+        and args.saver_store_probation_tokens <= 0
+    ):
+        raise SystemExit("--saver-store-probation-tokens must be positive")
+    if args.saver_backing_max_active_requests < 0:
+        raise SystemExit("--saver-backing-max-active-requests cannot be negative")
+    if args.saver_backing_max_inflight_jobs <= 0:
+        raise SystemExit("--saver-backing-max-inflight-jobs must be positive")
     if not 0 < args.promotion_reserve_ratio <= 1:
         raise SystemExit("--promotion-reserve-ratio must be in (0, 1]")
     if (args.recompute_cost_us is None) != (args.recompute_cost_tokens is None):
