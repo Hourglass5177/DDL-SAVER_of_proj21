@@ -112,6 +112,8 @@ run-scoped JSONL 至少包含：
 - `ssd_backing_deferred`：`foreground_read_priority`、`write_job_budget`或`foreground_request_budget`。
 - `ssd_store_complete`：包括 `policy_skipped_key_ids`和`resource_skipped_key_ids`，与completed/skipped-existing分开；同时记录durability和SSD阶段耗时。
 
+同步由 `ReqContext` 触发的 decision、access/reuse/ghost-hit、weight update、store fallback、load fallback、`backing_admission` 和 `sticky_store_upgrade` 必须原样记录非空 `request_id`。该字段只用于把稳定 trace request 关联到 phase；不得用 key、时间或“最近请求”推断。异步 SSD 完成/跳过/load result、eviction、urgent backing、feature summary 和 reset 没有唯一请求 owner，必须省略 `request_id` 并保持 aggregate-only；`unassigned_event_count` 因此不等同于失败。
+
 `single_result.json` 的 `saver` 段会汇总 decision、reason、backing tier、feedback、fallback、weight update 和 feature summary。策略功能门禁至少要求：
 
 ```bash

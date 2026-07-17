@@ -285,6 +285,7 @@ def _policy_events_by_phase(
     root = Path(metrics_root)
     by_phase: dict[str, dict[str, Any]] = {}
     assigned = 0
+    request_scoped_action_events = 0
     unassigned = 0
     policy_events = 0
     telemetry_bytes = 0
@@ -293,6 +294,7 @@ def _policy_events_by_phase(
             "available": False,
             "reason": "run-scoped metrics directory is unavailable",
             "assigned_event_count": 0,
+            "request_scoped_action_event_count": 0,
             "unassigned_event_count": 0,
             "telemetry_bytes": 0,
             "by_phase": {},
@@ -327,6 +329,15 @@ def _policy_events_by_phase(
                 unassigned += 1
                 continue
             assigned += 1
+            if event_name in {
+                "policy_decision",
+                "policy_feedback",
+                "policy_weight_update",
+                "policy_fallback",
+                "backing_admission",
+                "sticky_store_upgrade",
+            }:
+                request_scoped_action_events += 1
             phase = str(requests[index]["phase"])
             summary = by_phase.setdefault(
                 phase,
@@ -359,6 +370,7 @@ def _policy_events_by_phase(
         "available": policy_events > 0,
         "reason": "" if policy_events > 0 else "no policy telemetry events were observed",
         "assigned_event_count": assigned,
+        "request_scoped_action_event_count": request_scoped_action_events,
         "unassigned_event_count": unassigned,
         "telemetry_bytes": telemetry_bytes,
         "unassigned_note": (

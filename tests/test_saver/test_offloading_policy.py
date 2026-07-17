@@ -228,9 +228,65 @@ def test_adaptive_store_is_group_atomic_and_sticky_upgrades_are_bounded():
         if event == "backing_admission" and fields["accepted"]
     ]
     assert accepted_backing[-1]["physical_blocks"] == 2
+    assert accepted_backing[-1]["request_id"] == "r2"
     records = list(coordinator._store_decisions.values())
     assert max(record.upgrade_count for record in records) <= 2
-    assert any(event == "sticky_store_upgrade" for event, _ in metrics.events)
+    sticky_upgrades = [
+        fields for event, fields in metrics.events if event == "sticky_store_upgrade"
+    ]
+    assert sticky_upgrades
+    assert all(fields["request_id"] == "r2" for fields in sticky_upgrades)
+
+
+def test_policy_telemetry_only_attributes_synchronous_request_events():
+    metrics = _LookupMetrics()
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, metrics=metrics)
+    key = _key(45)
+
+    coordinator.observe_request([key], "trace-r1")
+    coordinator.decide_store_prefix([key], req_id="trace-r1")
+    coordinator.touch([key], "trace-r1")
+    coordinator.decide_load(key, saved_tokens=16, req_id="trace-r1")
+    coordinator.mark_ssd_skipped(key, reason="queue_full")
+    coordinator.mark_load_result([key], success=True)
+    coordinator.record_eviction(key)
+
+    synchronous = [
+        fields
+        for event, fields in metrics.events
+        if event == "policy_decision"
+        or (event == "policy_feedback" and fields["feedback"] == "access")
+    ]
+    assert synchronous
+    assert all(fields["request_id"] == "trace-r1" for fields in synchronous)
+
+    aggregate_only = [
+        fields
+        for event, fields in metrics.events
+        if event == "policy_feedback"
+        and fields["feedback"] in {"ssd_store_skipped", "load_result", "eviction"}
+    ]
+    assert aggregate_only
+    assert all("request_id" not in fields for fields in aggregate_only)
+
+
+def test_policy_fallbacks_keep_the_synchronous_request_id(monkeypatch):
+    metrics = _LookupMetrics()
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, metrics=metrics)
+    key = _key(46)
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(coordinator.engine, "decide_store", fail)
+    coordinator.decide_store_prefix([key], req_id="trace-r1")
+    monkeypatch.setattr(coordinator.engine, "decide_load", fail)
+    coordinator.decide_load(key, saved_tokens=16, req_id="trace-r2")
+
+    fallbacks = [
+        fields for event, fields in metrics.events if event == "policy_fallback"
+    ]
+    assert [fields["request_id"] for fields in fallbacks] == ["trace-r1", "trace-r2"]
 
 
 def test_adaptive_backing_rejects_prefix_when_store_and_load_cost_more():
@@ -759,7 +815,8 @@ def test_deferred_backing_yields_to_foreground_and_inflight_budgets(
 
 
 def test_eviction_ghost_hit_updates_the_scoring_weights():
-    coordinator = SAVERPolicyCoordinator(block_tokens=16)
+    metrics = _LookupMetrics()
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, metrics=metrics)
     policy = SAVERAdvisoryCachePolicy(cache_capacity=1, coordinator=coordinator)
     key = _key(5)
     block = BlockStatus(0)
@@ -776,6 +833,16 @@ def test_eviction_ghost_hit_updates_the_scoring_weights():
     assert not np.array_equal(before, after)
     assert sum(coordinator.eviction_engine.ghosts.get_ghost_counts().values()) > 0
     assert coordinator.snapshot(key).reuse_count == 1
+    ghost_feedback = [
+        fields
+        for event, fields in metrics.events
+        if event == "policy_feedback" and fields["feedback"] == "ghost_hit"
+    ]
+    weight_updates = [
+        fields for event, fields in metrics.events if event == "policy_weight_update"
+    ]
+    assert ghost_feedback[-1]["request_id"] == "r2"
+    assert weight_updates[-1]["request_id"] == "r2"
 
 
 def test_eviction_recency_uses_scheduler_step_clock():

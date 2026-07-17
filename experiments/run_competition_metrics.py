@@ -295,6 +295,26 @@ def _saver_physical_reuse_evidence(saver: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _policy_attribution_evidence(
+    mode: str,
+    policy_events: dict[str, Any],
+    trace_requests: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Require request attribution only where a versioned SAVER trace exists."""
+    if mode != "saver-offload":
+        return {"passed": True, "reason": "not applicable"}
+    if not trace_requests:
+        return {"passed": True, "reason": "no versioned trace to attribute"}
+    if policy_events.get("available") is not True:
+        return {"passed": False, "reason": "SAVER policy telemetry is unavailable"}
+    if int(policy_events.get("request_scoped_action_event_count", 0) or 0) <= 0:
+        return {
+            "passed": False,
+            "reason": "SAVER policy telemetry has no request-attributed action events",
+        }
+    return {"passed": True, "reason": ""}
+
+
 def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
     config = _load_config(args.config)
     return SimpleNamespace(
@@ -808,9 +828,15 @@ def _run_goodput_point(
                 "available": False,
                 "reason": "policy telemetry only applies to saver-offload",
                 "assigned_event_count": 0,
+                "request_scoped_action_event_count": 0,
                 "unassigned_event_count": 0,
                 "by_phase": {},
             }
+        )
+        policy_attribution = _policy_attribution_evidence(
+            mode,
+            policy_phase,
+            getattr(args, "_trace_requests", []),
         )
         lmcache = (
             _delta_lmcache_metrics(
@@ -850,6 +876,7 @@ def _run_goodput_point(
             and keeps_up
             and physical
             and trace_analysis["passed"]
+            and policy_attribution["passed"]
             and (resource_valid or getattr(args, "diagnostic", False))
         )
         reasons = []
@@ -871,6 +898,8 @@ def _run_goodput_point(
                 f"output_length_mismatches="
                 f"{trace_analysis['output_length_mismatch_count']}"
             )
+        if not policy_attribution["passed"]:
+            reasons.append(policy_attribution["reason"])
         if not resource_valid and not getattr(args, "diagnostic", False):
             reasons.append("formal point lacks valid process-tree resource samples")
         result = {
@@ -891,6 +920,7 @@ def _run_goodput_point(
                 "sha256": getattr(args, "_trace_manifest", {}).get("trace_sha256"),
                 **trace_analysis,
                 "policy_events_by_phase": policy_phase,
+                "policy_attribution": policy_attribution,
             },
             "resource": resource,
             "system_overhead": _system_overhead(resource, saver, completed),

@@ -292,7 +292,9 @@ class SAVERPolicyCoordinator:
             return
         ready.add(key)
         state = self._state(key)
-        self._record_access(key, state, reused=state.access_count > 0)
+        self._record_access(
+            key, state, reused=state.access_count > 0, request_id=req_id
+        )
 
     def touch(self, keys: Iterable[OffloadKey], req_id: str | None = None) -> None:
         self._step += 1
@@ -303,10 +305,17 @@ class SAVERPolicyCoordinator:
                     continue
                 ready.add(key)
             state = self._state(key)
-            self._record_access(key, state, reused=state.access_count > 0)
+            self._record_access(
+                key, state, reused=state.access_count > 0, request_id=req_id
+            )
 
     def _record_access(
-        self, key: OffloadKey, state: _SignalState, *, reused: bool
+        self,
+        key: OffloadKey,
+        state: _SignalState,
+        *,
+        reused: bool,
+        request_id: str | None = None,
     ) -> None:
         might_be_ghost = key in self.eviction_engine.ghosts.evicted_registry
         before = self._weight_snapshot() if might_be_ghost else None
@@ -321,23 +330,27 @@ class SAVERPolicyCoordinator:
             ghost_hit=ghost_hit,
         )
         after = self._weight_snapshot() if ghost_hit else None
-        self._record(
-            "policy_feedback",
-            key_id=self.key_text(key),
-            feedback=(
+        feedback_fields: dict[str, Any] = {
+            "key_id": self.key_text(key),
+            "feedback": (
                 "ghost_hit"
                 if ghost_hit
                 else ("reuse" if effective_reuse else "access")
             ),
-            success=True,
-        )
+            "success": True,
+        }
+        if request_id:
+            feedback_fields["request_id"] = request_id
+        self._record("policy_feedback", **feedback_fields)
         if ghost_hit and before != after:
-            self._record(
-                "policy_weight_update",
-                key_id=self.key_text(key),
-                old_weights=before,
-                new_weights=after,
-            )
+            weight_fields: dict[str, Any] = {
+                "key_id": self.key_text(key),
+                "old_weights": before,
+                "new_weights": after,
+            }
+            if request_id:
+                weight_fields["request_id"] = request_id
+            self._record("policy_weight_update", **weight_fields)
 
     def finish_request(self, req_id: str) -> None:
         request_length = len(self._lookup_order.get(req_id, ()))
@@ -464,6 +477,8 @@ class SAVERPolicyCoordinator:
         self,
         key: OffloadKey,
         signals: PolicySignals | None = None,
+        *,
+        request_id: str | None = None,
     ) -> tuple[SAVERDecision, PolicySignals]:
         signals = signals or self.snapshot(key)
         try:
@@ -496,7 +511,13 @@ class SAVERPolicyCoordinator:
                 metadata={"fallback_reason": type(exc).__name__},
                 backing_tier=Tier.SSD if self.ssd_enabled else None,
             )
-            self._record("policy_fallback", action="store", reason=type(exc).__name__)
+            fields: dict[str, Any] = {
+                "action": "store",
+                "reason": type(exc).__name__,
+            }
+            if request_id:
+                fields["request_id"] = request_id
+            self._record("policy_fallback", **fields)
         if not self.ssd_enabled and decision.backing_tier is not None:
             decision = replace(decision, backing_tier=None)
         if self.store_admission_mode == "adaptive" and decision.admit:
@@ -510,24 +531,27 @@ class SAVERPolicyCoordinator:
         decision: SAVERDecision,
         *,
         reason: str,
+        request_id: str | None = None,
     ) -> None:
         if record.upgrade_count >= 2:
             return
         previous = record.decision
         record.decision = decision
         record.upgrade_count += 1
-        self._record(
-            "sticky_store_upgrade",
-            content_id=content_id.hex(),
-            reason=reason,
-            upgrade_count=record.upgrade_count,
-            previous_admit=previous.admit,
-            previous_backing=(
+        fields: dict[str, Any] = {
+            "content_id": content_id.hex(),
+            "reason": reason,
+            "upgrade_count": record.upgrade_count,
+            "previous_admit": previous.admit,
+            "previous_backing": (
                 previous.backing_tier.name if previous.backing_tier else "none"
             ),
-            admit=decision.admit,
-            backing=(decision.backing_tier.name if decision.backing_tier else "none"),
-        )
+            "admit": decision.admit,
+            "backing": (decision.backing_tier.name if decision.backing_tier else "none"),
+        }
+        if request_id:
+            fields["request_id"] = request_id
+        self._record("sticky_store_upgrade", **fields)
 
     def decide_store_prefix(
         self,
@@ -552,7 +576,7 @@ class SAVERPolicyCoordinator:
                     continue
                 current_signals = self.snapshot(representative)
                 decision, current_signals = self._evaluate_store(
-                    representative, current_signals
+                    representative, current_signals, request_id=req_id
                 )
                 record = _StickyStoreDecision(
                     decision,
@@ -560,7 +584,9 @@ class SAVERPolicyCoordinator:
                     reuse_count,
                 )
                 self._store_decisions[content_id] = record
-                self._record_decision(representative, decision, current_signals)
+                self._record_decision(
+                    representative, decision, current_signals, request_id=req_id
+                )
             elif (
                 not backing_only
                 and not record.decision.admit
@@ -569,7 +595,7 @@ class SAVERPolicyCoordinator:
             ):
                 current_signals = self.snapshot(representative)
                 candidate, current_signals = self._evaluate_store(
-                    representative, current_signals
+                    representative, current_signals, request_id=req_id
                 )
                 if candidate.admit:
                     self._upgrade_store_record(
@@ -577,6 +603,7 @@ class SAVERPolicyCoordinator:
                         record,
                         replace(candidate, backing_tier=None),
                         reason="repeat_request_cpu_admission",
+                        request_id=req_id,
                     )
             self._store_decisions.move_to_end(content_id)
             records[content_id] = record
@@ -624,18 +651,19 @@ class SAVERPolicyCoordinator:
                     aggregate,
                     saved_tokens=saved_tokens,
                 )
-                self._record(
-                    "backing_admission",
-                    accepted=backing.admit,
-                    reason=backing.reason,
-                    logical_blocks=len(candidates),
-                    physical_blocks=physical_blocks,
-                    saved_tokens=saved_tokens,
-                    request_id=req_id,
-                    recompute_cost_us=aggregate.recompute_cost_us,
-                    load_cost_us=aggregate.load_cost_us,
-                    store_cost_us=aggregate.ssd_store_cost_us,
-                )
+                backing_fields: dict[str, Any] = {
+                    "accepted": backing.admit,
+                    "reason": backing.reason,
+                    "logical_blocks": len(candidates),
+                    "physical_blocks": physical_blocks,
+                    "saved_tokens": saved_tokens,
+                    "recompute_cost_us": aggregate.recompute_cost_us,
+                    "load_cost_us": aggregate.load_cost_us,
+                    "store_cost_us": aggregate.ssd_store_cost_us,
+                }
+                if req_id:
+                    backing_fields["request_id"] = req_id
+                self._record("backing_admission", **backing_fields)
                 for content_id in candidates:
                     record = records[content_id]
                     if backing.admit and backing.target_tier == Tier.SSD:
@@ -651,6 +679,7 @@ class SAVERPolicyCoordinator:
                                 },
                             ),
                             reason=backing.reason,
+                            request_id=req_id,
                         )
 
         for content_id, record in records.items():
@@ -724,11 +753,17 @@ class SAVERPolicyCoordinator:
                 "safe_fallback",
                 metadata={"fallback_reason": type(exc).__name__},
             )
-            self._record("policy_fallback", action="load", reason=type(exc).__name__)
+            fields: dict[str, Any] = {
+                "action": "load",
+                "reason": type(exc).__name__,
+            }
+            if req_id:
+                fields["request_id"] = req_id
+            self._record("policy_fallback", **fields)
         state = self._state(key)
         state.last_action = "load"
         state.last_action_success = None
-        self._record_decision(key, decision, signals)
+        self._record_decision(key, decision, signals, request_id=req_id)
         return decision
 
     def should_persist(self, key: OffloadKey) -> bool:
@@ -1006,7 +1041,12 @@ class SAVERPolicyCoordinator:
             stats["sum"] += number
 
     def _record_decision(
-        self, key: OffloadKey, decision: SAVERDecision, signals: PolicySignals
+        self,
+        key: OffloadKey,
+        decision: SAVERDecision,
+        signals: PolicySignals,
+        *,
+        request_id: str | None = None,
     ) -> None:
         unavailable = [
             name
@@ -1024,21 +1064,23 @@ class SAVERPolicyCoordinator:
             )
             if getattr(signals, name) is None
         ]
-        self._record(
-            "policy_decision",
-            key_id=self.key_text(key),
-            action=decision.action,
-            accepted=decision.admit,
-            target_tier=(decision.target_tier.name if decision.target_tier else "none"),
-            backing_tier=(
+        fields: dict[str, Any] = {
+            "key_id": self.key_text(key),
+            "action": decision.action,
+            "accepted": decision.admit,
+            "target_tier": (decision.target_tier.name if decision.target_tier else "none"),
+            "backing_tier": (
                 decision.backing_tier.name if decision.backing_tier else "none"
             ),
-            score=decision.score,
-            reason=decision.reason,
-            recompute_cost_us=signals.recompute_cost_us,
-            load_cost_us=signals.load_cost_us,
-            unavailable_fields=unavailable,
-        )
+            "score": decision.score,
+            "reason": decision.reason,
+            "recompute_cost_us": signals.recompute_cost_us,
+            "load_cost_us": signals.load_cost_us,
+            "unavailable_fields": unavailable,
+        }
+        if request_id:
+            fields["request_id"] = request_id
+        self._record("policy_decision", **fields)
 
     def _record(self, event: str, **fields: Any) -> None:
         if self.metrics is not None:

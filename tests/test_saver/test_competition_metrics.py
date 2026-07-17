@@ -14,6 +14,7 @@ from experiments.run_competition_metrics import (
     _cleanup_point_ssd,
     _derive_recompute_profile,
     _ensure_point_disk_budget,
+    _policy_attribution_evidence,
     _read_capacity_recovery_coverage,
     _server_args,
     _saver_physical_reuse_evidence,
@@ -500,9 +501,54 @@ def test_policy_events_are_attributed_only_with_stable_trace_request_ids(tmp_pat
 
     assert result["available"] is True
     assert result["assigned_event_count"] == 1
+    assert result["request_scoped_action_event_count"] == 1
     assert result["unassigned_event_count"] == 1
     assert result["by_phase"]["shift"]["accepted"] == 1
     assert result["by_phase"]["shift"]["reason_counts"] == {"cost-aware": 1}
+
+
+def test_policy_attribution_requires_one_stable_saver_event_for_a_trace():
+    no_owner = {
+        "available": True,
+        "assigned_event_count": 0,
+        "request_scoped_action_event_count": 0,
+        "unassigned_event_count": 4,
+    }
+    attributed = {
+        **no_owner,
+        "assigned_event_count": 1,
+        "request_scoped_action_event_count": 1,
+    }
+    trace = [{"phase": "learn"}]
+
+    assert not _policy_attribution_evidence(
+        "saver-offload", no_owner, trace
+    )["passed"]
+    assert _policy_attribution_evidence("saver-offload", attributed, trace)["passed"]
+    assert _policy_attribution_evidence("native", no_owner, trace)["passed"]
+    assert _policy_attribution_evidence("saver-offload", no_owner, [])["passed"]
+
+
+def test_recompute_profile_event_cannot_satisfy_policy_action_attribution(tmp_path):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "run_id": "run",
+                "event": "recompute_profile_observed",
+                "request_id": "trace-hash-0",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    result = _policy_events_by_phase(
+        str(tmp_path), "run", [{"phase": "learn"}], "trace-hash-"
+    )
+
+    assert result["assigned_event_count"] == 1
+    assert result["request_scoped_action_event_count"] == 0
+    assert not _policy_attribution_evidence("saver-offload", result, [{"phase": "learn"}])["passed"]
 
 
 def test_vllm_command_injects_measured_recompute_profile_only_for_saver(tmp_path):
