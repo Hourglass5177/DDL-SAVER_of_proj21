@@ -363,6 +363,11 @@ def _policy_events_by_phase(
                 unassigned += 1
                 continue
             assigned += 1
+            event_weight = (
+                max(1, int(event.get("decision_count", 1) or 1))
+                if event_name == "policy_decision"
+                else 1
+            )
             if event_name in {
                 "policy_decision",
                 "policy_feedback",
@@ -371,7 +376,7 @@ def _policy_events_by_phase(
                 "backing_admission",
                 "sticky_store_upgrade",
             }:
-                request_scoped_action_events += 1
+                request_scoped_action_events += event_weight
             phase = str(requests[index]["phase"])
             summary = by_phase.setdefault(
                 phase,
@@ -384,22 +389,22 @@ def _policy_events_by_phase(
                 },
             )
             summary["event_counts"][event_name] = (
-                summary["event_counts"].get(event_name, 0) + 1
+                summary["event_counts"].get(event_name, 0) + event_weight
             )
             reason = str(event.get("reason") or "")
             if reason:
                 summary["reason_counts"][reason] = (
-                    summary["reason_counts"].get(reason, 0) + 1
+                    summary["reason_counts"].get(reason, 0) + event_weight
                 )
             action = str(event.get("action") or "")
             if action:
                 summary["action_counts"][action] = (
-                    summary["action_counts"].get(action, 0) + 1
+                    summary["action_counts"].get(action, 0) + event_weight
                 )
             if event.get("accepted") is True:
-                summary["accepted"] += 1
+                summary["accepted"] += event_weight
             elif event.get("accepted") is False:
-                summary["rejected"] += 1
+                summary["rejected"] += event_weight
     return {
         "available": policy_events > 0,
         "reason": "" if policy_events > 0 else "no policy telemetry events were observed",

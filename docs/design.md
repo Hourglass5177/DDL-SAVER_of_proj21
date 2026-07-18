@@ -79,6 +79,11 @@ payload数，不重复占用逻辑position或probation token预算。SSD backing
 成本未知且没有物理reuse时保持`backing_tier=None`。三级链路、restart和corruption资格配置
 使用`store_admission_mode=all`，不能用自适应少写规避功能门禁。
 
+adaptive内置引擎对超出本owner窗口的tail是由`token_start`和`request_seen_count`完全决定的
+拒绝。该区间不再逐块构造完整feature和写重复JSON，而是返回相同的逐key sticky decision，
+同时发布一个带`decision_count`、逻辑/物理block数和token范围的批量`policy_decision`。聚合器
+按`decision_count`恢复逻辑计数；自定义策略引擎不走此快路径，防止绕过队友的新决策逻辑。
+
 namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑、vLLM/LMCache版本、prefix hash算法、Python hash seed身份和SSD持久化模式。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。显式`--saver-ssd-root`表示跨服务restart模式，runner在server进程启动前固定`PYTHONHASHSEED`；没有稳定seed的随机Python hash只能用于run-scoped目录，不能复用旧索引。
 
 读任务、写任务和待写字节分别设置上限。写侧超过上限时，不阻塞vLLM CPU父任务，而是将尚未存在的SSD backing记为`resource_skipped`并允许后续重算；已存在的重复key保持resident。该路径不是I/O失败，也不产生physical store或external hit。读取队列饱和则返回失败，由tiering生命周期fail-open重算。deferred manager额外限制同时在飞的background backing job；只要存在promotion/SSD read就不启动新写，非urgent写还必须等待活跃前台请求数落入预算。urgent backing可以解开CPU逐出，但仍服从读优先和在飞写上限。
@@ -124,7 +129,9 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
   arrival delay，不包含启动、环境采集或报告写入。
 - GPU→CPU、CPU→SSD、SSD→CPU和CPU→GPU成功任务分别记录batch latency，聚合
   count/mean/p50/p95/p99/max。没有样本保持`null`，策略侧`load_cost_us` EWMA不能
-  替代比赛访问延迟。
+  替代比赛访问延迟。MLT GPU↔CPU任务的总延迟从handler接受任务时开始，包含staging获取、
+  映射准备、kernel提交、完成等待和必要的host gather/scatter；分段字段仅用于定位，不能与
+  一个从中途开始计时的“总延迟”混用。
 - SSD store进一步拆分queue wait、CPU snapshot、encode/checksum、write、data sync、rename/dir sync、index commit、eviction和worker总耗时；SSD load拆分queue wait、index lookup、read、decode/checksum、CPU commit和worker总耗时。每项保留count/mean/p50/p95/p99/max，便于区分队列、事务和介质瓶颈。
 - 单run只发布绝对request/output/total-token throughput。正式增幅由外部编排器在
   固定trace和SLO下配对计算；有效上下文扩展以固定请求长度的物理可复用工作集为

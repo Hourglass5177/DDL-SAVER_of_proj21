@@ -293,6 +293,10 @@ vLLM shared offload region还会在`/dev/shm`创建多GiB mmap。runner终止服
 
 `saver_bench.py`的run-scoped路径默认使用`--saver-backing-mode deferred`、`--saver-store-admission-mode adaptive`和`--metrics-mode summary`。adaptive首轮只接纳16个逻辑block的probation窗口，之后每增加一个真实owner只扩展一个等长窗口；SSD backing还需要真实CPU reuse或正的请求级成本收益。可用`--saver-store-probation-tokens`覆盖每个owner的增长窗口，用`--saver-backing-max-active-requests`和`--saver-backing-max-inflight-jobs`控制后台预算。显式`--saver-ssd-root`默认切换为`eager/all/diagnostic`；`--require-offload-roundtrip`或`--require-mlt-roundtrip`也强制`all`，确保功能门禁不会因少写而失真。正式报告必须保留实际模式和预算；`metrics-mode=off`没有物理事件，不能用于功能门禁或比赛指标。
 
+长prefix中由probation位置预算确定的重复拒绝会压缩为带`decision_count`的批量
+`policy_decision`和`admission`事件。检查策略动作、接受/拒绝数和phase统计时使用聚合后的逻辑
+计数；评估telemetry开销时同时报告原始事件行数/字节数，不能混淆两种口径。
+
 run-scoped SSD使用CRC32降低大块KV双向校验的CPU开销，restart模式继续使用
 BLAKE2b-128。两者的算法写入namespace和文件头，不能混用；两种模式的corruption
 门禁都必须验证损坏块被拒绝、目标CPU块不发生部分修改，不能因为run模式较快而跳过

@@ -100,6 +100,7 @@ class SAVERPolicyCoordinator:
             ),
             pressure_demote_store=self.store_admission_mode != "adaptive",
         )
+        self._uses_default_engine = engine is None
         self.engine = engine or SAVERPolicyEngine(admission)
         self.eviction_engine = SAVEREvictionEngine(
             exploration_rate=0.0,
@@ -524,6 +525,54 @@ class SAVERPolicyCoordinator:
             decision = replace(decision, target_tier=Tier.CPU, backing_tier=None)
         return decision, signals
 
+    def _fast_budget_rejection(
+        self,
+        key: OffloadKey,
+        state: _SignalState,
+        request_seen_count: int,
+    ) -> tuple[SAVERDecision, int] | None:
+        """Skip full feature construction when the prefix budget is decisive."""
+        if self.store_admission_mode != "adaptive" or not self._uses_default_engine:
+            return None
+        store_limit = self.store_probation_tokens * max(1, request_seen_count)
+        if not state.position_known or state.token_start < store_limit:
+            return None
+        signals = PolicySignals(
+            key=self.key_text(key),
+            reuse_count=state.reuse_count,
+            recency_steps=max(0, self._step - state.last_access_step),
+            shared_prefix_degree=max(0, len(state.active_requests) - 1),
+        )
+        return (
+            SAVERDecision(
+                "store",
+                False,
+                None,
+                self.engine.predict_reuse(signals),
+                (
+                    "first_request_probation_limit"
+                    if request_seen_count <= 1
+                    else "prefix_observation_budget"
+                ),
+            ),
+            store_limit,
+        )
+
+    def _fast_store_unavailable_fields(self) -> list[str]:
+        values = {
+            "cpu_pressure": self._cpu_pressure,
+            "ssd_pressure": self._ssd_pressure,
+            "pending_ssd_jobs": self._pending_ssd_jobs,
+            "pending_ssd_read_jobs": self._pending_ssd_read_jobs,
+            "pending_ssd_write_jobs": self._pending_ssd_write_jobs,
+            "pending_ssd_write_bytes": self._pending_ssd_write_bytes,
+            "ssd_store_cost_us": self._ssd_store_cost_us,
+            "recompute_cost_us": None,
+            "load_cost_us": self._ssd_load_cost_us,
+            "apc_tokens": None,
+        }
+        return [name for name, value in values.items() if value is None]
+
     def _upgrade_store_record(
         self,
         content_id: bytes,
@@ -565,6 +614,7 @@ class SAVERPolicyCoordinator:
             groups.setdefault(self.content_id(key), []).append(key)
         records: dict[bytes, _StickyStoreDecision] = {}
         evidence_by_content: dict[bytes, tuple[int, int]] = {}
+        fast_rejection_batches: dict[tuple[str, int], dict[str, int]] = {}
         for content_id, group_keys in groups.items():
             representative = group_keys[0]
             state = self._state(representative)
@@ -574,19 +624,46 @@ class SAVERPolicyCoordinator:
             if record is None:
                 if backing_only:
                     continue
-                current_signals = self.snapshot(representative)
-                decision, current_signals = self._evaluate_store(
-                    representative, current_signals, request_id=req_id
+                fast_rejection = self._fast_budget_rejection(
+                    representative,
+                    state,
+                    request_seen_count,
                 )
+                if fast_rejection is None:
+                    current_signals = self.snapshot(representative)
+                    decision, current_signals = self._evaluate_store(
+                        representative, current_signals, request_id=req_id
+                    )
+                else:
+                    decision, store_limit = fast_rejection
                 record = _StickyStoreDecision(
                     decision,
                     request_seen_count,
                     reuse_count,
                 )
                 self._store_decisions[content_id] = record
-                self._record_decision(
-                    representative, decision, current_signals, request_id=req_id
-                )
+                if fast_rejection is None:
+                    self._record_decision(
+                        representative, decision, current_signals, request_id=req_id
+                    )
+                else:
+                    batch = fast_rejection_batches.setdefault(
+                        (decision.reason, store_limit),
+                        {
+                            "logical_blocks": 0,
+                            "physical_blocks": 0,
+                            "token_start_min": state.token_start,
+                            "token_start_max": state.token_start,
+                        },
+                    )
+                    batch["logical_blocks"] += 1
+                    batch["physical_blocks"] += len(group_keys)
+                    batch["token_start_min"] = min(
+                        batch["token_start_min"], state.token_start
+                    )
+                    batch["token_start_max"] = max(
+                        batch["token_start_max"], state.token_start
+                    )
             elif (
                 not backing_only
                 and not record.decision.admit
@@ -608,6 +685,29 @@ class SAVERPolicyCoordinator:
             self._store_decisions.move_to_end(content_id)
             records[content_id] = record
             evidence_by_content[content_id] = (request_seen_count, reuse_count)
+
+        for (reason, store_limit), batch in fast_rejection_batches.items():
+            fields: dict[str, Any] = {
+                "action": "store",
+                "accepted": False,
+                "target_tier": "none",
+                "backing_tier": "none",
+                "score": None,
+                "reason": reason,
+                "recompute_cost_us": None,
+                "load_cost_us": self._ssd_load_cost_us,
+                "unavailable_fields": self._fast_store_unavailable_fields(),
+                "decision_count": batch["logical_blocks"],
+                "logical_blocks": batch["logical_blocks"],
+                "physical_blocks": batch["physical_blocks"],
+                "token_start_min": batch["token_start_min"],
+                "token_start_max": batch["token_start_max"],
+                "store_limit_tokens": store_limit,
+                "batched": True,
+            }
+            if req_id:
+                fields["request_id"] = req_id
+            self._record("policy_decision", **fields)
 
         if self.store_admission_mode == "adaptive" and self.ssd_enabled:
             candidates = [

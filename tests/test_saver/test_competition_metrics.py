@@ -748,6 +748,38 @@ def test_policy_events_are_attributed_only_with_stable_trace_request_ids(tmp_pat
     assert result["by_phase"]["shift"]["reason_counts"] == {"cost-aware": 1}
 
 
+def test_policy_phase_summary_expands_batched_decision_counts(tmp_path):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "run_id": "run",
+                "event": "policy_decision",
+                "request_id": "trace-hash-0",
+                "action": "store",
+                "accepted": False,
+                "reason": "first_request_probation_limit",
+                "decision_count": 31,
+                "batched": True,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = _policy_events_by_phase(
+        str(tmp_path), "run", [{"phase": "cold_start"}], "trace-hash-"
+    )
+
+    assert result["assigned_event_count"] == 1
+    assert result["request_scoped_action_event_count"] == 31
+    phase = result["by_phase"]["cold_start"]
+    assert phase["event_counts"] == {"policy_decision": 31}
+    assert phase["reason_counts"] == {"first_request_probation_limit": 31}
+    assert phase["action_counts"] == {"store": 31}
+    assert phase["rejected"] == 31
+
+
 def test_policy_events_accept_vllm_completion_envelope_around_trace_prefix(tmp_path):
     metrics_path = tmp_path / "run.worker.p1.jsonl"
     metrics_path.write_text(

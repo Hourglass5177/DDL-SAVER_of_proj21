@@ -105,6 +105,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         original_blocks = len(key_list)
         logical_content_blocks = len({bytes(key[:-4]) for key in key_list})
         existing_cpu_blocks: int | None = None
+        admission_batches: dict[tuple[bool, str, str, str], int] = {}
         if self._admission_enabled:
             filtered: list[OffloadKey] = []
             existing_cpu_blocks = 0
@@ -114,20 +115,36 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                     filtered.append(key)
                     continue
                 decision = decisions[key]
-                self._metrics.record(
-                    "admission",
-                    accepted=decision.admit,
-                    reason=decision.reason,
-                    target_tier=(
-                        decision.target_tier.name if decision.target_tier else "none"
-                    ),
-                    backing_tier=(
-                        decision.backing_tier.name if decision.backing_tier else "none"
-                    ),
+                target_tier = (
+                    decision.target_tier.name if decision.target_tier else "none"
                 )
+                backing_tier = (
+                    decision.backing_tier.name if decision.backing_tier else "none"
+                )
+                batch_key = (
+                    decision.admit,
+                    decision.reason,
+                    target_tier,
+                    backing_tier,
+                )
+                admission_batches[batch_key] = admission_batches.get(batch_key, 0) + 1
                 if decision.admit:
                     filtered.append(key)
             key_list = filtered
+        for (accepted, reason, target_tier, backing_tier), count in (
+            admission_batches.items()
+        ):
+            self._metrics.record(
+                "admission",
+                request_id=req_context.req_id,
+                accepted=accepted,
+                reason=reason,
+                target_tier=target_tier,
+                backing_tier=backing_tier,
+                decision_count=count,
+                blocks=count,
+                batched=count > 1,
+            )
         requested_backing_blocks = sum(
             decisions[key].backing_tier is not None for key in key_list
         )

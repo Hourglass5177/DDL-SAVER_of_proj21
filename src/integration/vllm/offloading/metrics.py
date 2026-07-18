@@ -354,11 +354,13 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 if reason:
                     fallback_reasons[reason] = fallback_reasons.get(reason, 0) + 1
             elif name == "admission":
+                decision_count = max(1, int(event.get("decision_count", 1) or 1))
                 if event.get("accepted") is True:
-                    admission_accepts += 1
+                    admission_accepts += decision_count
                 elif event.get("accepted") is False:
-                    admission_rejects += 1
+                    admission_rejects += decision_count
             elif name == "policy_decision":
+                decision_count = max(1, int(event.get("decision_count", 1) or 1))
                 action = str(event.get("action", "unknown"))
                 outcome = (
                     "accepted" if event.get("accepted") is True else "rejected"
@@ -366,17 +368,20 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 action_counts = policy_decisions.setdefault(
                     action, {"accepted": 0, "rejected": 0}
                 )
-                action_counts[outcome] += 1
+                action_counts[outcome] += decision_count
                 reason = str(event.get("reason", "unknown"))
-                policy_reasons[reason] = policy_reasons.get(reason, 0) + 1
+                policy_reasons[reason] = (
+                    policy_reasons.get(reason, 0) + decision_count
+                )
                 backing = str(event.get("backing_tier", "none"))
                 policy_backing_tiers[backing] = (
-                    policy_backing_tiers.get(backing, 0) + 1
+                    policy_backing_tiers.get(backing, 0) + decision_count
                 )
                 for field in event.get("unavailable_fields", []) or []:
                     field_name = str(field)
                     policy_unavailable_fields[field_name] = (
-                        policy_unavailable_fields.get(field_name, 0) + 1
+                        policy_unavailable_fields.get(field_name, 0)
+                        + decision_count
                     )
             elif name == "policy_feedback":
                 feedback = str(event.get("feedback", "unknown"))

@@ -8,6 +8,8 @@ This reproduces the exact conditions under which the kernel hangs:
 
 from __future__ import annotations
 
+from collections import deque
+
 import pytest
 import torch
 from types import SimpleNamespace
@@ -16,6 +18,54 @@ from src.saver.dataplane.lmcache_derived.gpu_connector import (
     load_contiguous_to_gpu,
     save_gpu_to_contiguous,
 )
+
+
+def test_mlt_task_latency_starts_before_staging_and_mapping(monkeypatch):
+    """Total transfer latency must include all handler-side preparation."""
+    from src.integration.vllm.offloading.mlt_handler import (
+        _MLTHandler,
+        _StagingLease,
+    )
+    from vllm.v1.kv_offload.base import GPULoadStoreSpec
+    from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+
+    clock = {"ns": 10}
+
+    class _Context:
+        host_page_engine = "test"
+
+        def acquire_staging(self, _blocks):
+            # Simulate an expensive allocation/mapping interval after the task
+            # has been accepted by the handler.
+            clock["ns"] = 50_010
+            return _StagingLease(
+                tensor=object(), pooled=False, pool_hit=False, acquire_us=50.0
+            )
+
+        def launch(self, _staging, _gpu_blocks, *, gpu_to_cpu):
+            assert gpu_to_cpu is True
+            clock["ns"] = 150_010
+            return object(), (), 100.0, 10.0
+
+        def release_staging(self, _lease):
+            raise AssertionError("release is not expected before completion")
+
+    monkeypatch.setattr(
+        "src.integration.vllm.offloading.mlt_handler.time.monotonic_ns",
+        lambda: clock["ns"],
+    )
+    handler = _MLTHandler(
+        _Context(),
+        gpu_to_cpu=True,
+        metrics=SimpleNamespace(record=lambda *_args, **_kwargs: None),
+    )
+    assert isinstance(handler._pending, deque)
+
+    gpu = GPULoadStoreSpec([0], [1], [0])
+    cpu = CPULoadStoreSpec([0])
+    assert handler.transfer_async(1, (gpu, cpu))
+
+    assert handler._pending[0].start_ns == 10
 
 
 @pytest.fixture

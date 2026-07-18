@@ -276,6 +276,39 @@ def test_aggregate_metrics_keeps_scheduler_and_async_attribution_separate(tmp_pa
     }
 
 
+def test_aggregate_metrics_expands_batched_admission_and_policy_counts(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run-batched", "scheduler")
+    metrics.record(
+        "admission",
+        accepted=False,
+        decision_count=31,
+        blocks=31,
+        reason="first_request_probation_limit",
+    )
+    metrics.record(
+        "policy_decision",
+        action="store",
+        accepted=False,
+        backing_tier="none",
+        reason="first_request_probation_limit",
+        unavailable_fields=["recompute_cost_us"],
+        decision_count=31,
+        logical_blocks=31,
+        batched=True,
+    )
+
+    result = aggregate_metrics(tmp_path, "run-batched")
+
+    assert result["event_counts"]["admission"] == 1
+    assert result["event_counts"]["policy_decision"] == 1
+    assert result["admission_rejects"] == 31
+    assert result["policy_decisions"] == {
+        "store": {"accepted": 0, "rejected": 31}
+    }
+    assert result["policy_reasons"] == {"first_request_probation_limit": 31}
+    assert result["policy_unavailable_fields"] == {"recompute_cost_us": 31}
+
+
 def test_legacy_failed_ssd_job_does_not_count_requested_bytes(tmp_path):
     metrics_path = tmp_path / "legacy.jsonl"
     metrics_path.write_text(

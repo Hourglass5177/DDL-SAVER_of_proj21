@@ -41,3 +41,10 @@ origin和完整块SSD回归。完整`tests/test_saver`仍应在提交后运行�
    matrix或goodput搜索。
 3. 先用`promotion_timeline`、SSD phase、D2H/H2D phase、store/backing和资源窗口决定瓶颈，
    再提出最小的调度或准入改动。没有物理恢复、正确性和资源归属证据时不宣称性能改善。
+
+## 后续测量更正（2026-07-19）
+
+首个原生4096定点显示旧MLT事件的`latency_s`从CUDA launch之后才开始，而
+`mapping_prepare_us`早于该起点，造成总延迟小于分段映射时间的错误口径。已将总计时前移到
+handler接受任务时；这是指标正确性修复，不改变传输、准入或SSD行为。该修复后的原生定点需
+重新采样，旧点只能用于定位相对分段，不能引用旧GPU↔CPU总延迟。

@@ -488,6 +488,10 @@ class _MLTHandler(OffloadingHandler):
     def transfer_async(self, job_id: int, spec: TransferSpec) -> bool:
         if len(self._pending) >= self._max_pending:
             return False
+        # Task latency starts when the handler accepts work, rather than after
+        # staging and CUDA mapping preparation.  The phase fields below remain
+        # diagnostic detail, while latency_s is the user-visible task cost.
+        started_ns = time.monotonic_ns()
         src, dst = spec
         gpu_spec = src if self.gpu_to_cpu else dst
         cpu_spec = dst if self.gpu_to_cpu else src
@@ -533,7 +537,7 @@ class _MLTHandler(OffloadingHandler):
                 event,
                 staging,
                 cpu_blocks,
-                time.monotonic_ns(),
+                started_ns,
                 buffers,
                 lease,
                 phases_us,

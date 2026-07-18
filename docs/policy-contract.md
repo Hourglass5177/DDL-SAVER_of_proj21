@@ -103,7 +103,7 @@ primary admission    CPU replacement     SSD backing/load gate
 
 run-scoped JSONL 至少包含：
 
-- `policy_decision`：action、accepted、target/backing tier、reason、`recompute_cost_us`、`load_cost_us`和不可用字段。
+- `policy_decision`：action、accepted、target/backing tier、reason、`recompute_cost_us`、`load_cost_us`和不可用字段。内置adaptive引擎可将同一请求中由prefix预算确定的连续拒绝压缩为一条事件；此时必须写`batched=true`、`decision_count`、逻辑/物理block数及token范围，汇总和phase归属按`decision_count`展开。原始JSON行数不等于逻辑决策数。自定义策略不得被该快路径绕过。
 - `policy_feedback`：access、reuse、ghost hit、eviction 和 load result。
 - `policy_weight_update`：更新前后分组权重。
 - `policy_fallback`：异常或非法结果的回退原因。

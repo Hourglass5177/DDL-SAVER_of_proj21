@@ -236,6 +236,41 @@ def test_adaptive_store_is_group_atomic_and_sticky_upgrades_are_bounded():
     ]
     assert sticky_upgrades
     assert all(fields["request_id"] == "r2" for fields in sticky_upgrades)
+    first_request_decisions = [
+        fields
+        for event, fields in metrics.events
+        if event == "policy_decision" and fields.get("request_id") == "r1"
+    ]
+    assert len(first_request_decisions) == 2
+    batched = next(fields for fields in first_request_decisions if fields.get("batched"))
+    assert batched["reason"] == "first_request_probation_limit"
+    assert batched["decision_count"] == 1
+    assert batched["physical_blocks"] == 2
+
+
+def test_adaptive_prefix_budget_does_not_bypass_a_custom_store_engine():
+    class _CustomEngine:
+        def __init__(self):
+            self.calls = 0
+
+        def decide_store(self, _signals):
+            self.calls += 1
+            return SAVERDecision("store", True, Tier.CPU, 1.0, "custom")
+
+    engine = _CustomEngine()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        store_admission_mode="adaptive",
+        store_probation_tokens=16,
+        engine=engine,
+    )
+    keys = [_key(90), _key(91)]
+    coordinator.observe_request(keys, "custom-r1")
+
+    decisions = coordinator.decide_store_prefix(keys, req_id="custom-r1")
+
+    assert engine.calls == 2
+    assert all(decisions[key].admit for key in keys)
 
 
 def test_policy_telemetry_only_attributes_synchronous_request_events():
