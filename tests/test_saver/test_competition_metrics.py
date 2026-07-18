@@ -201,6 +201,26 @@ def test_formal_main_rejects_vllm_cpu_offload_before_trace_requirements(
         main()
 
 
+def test_formal_main_rejects_disable_chunked_prefill_before_trace_requirements(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_competition_metrics.py",
+            "--model-path",
+            "/model",
+            "--output-root",
+            str(tmp_path / "result"),
+            "--disable-chunked-prefill",
+        ],
+    )
+
+    with pytest.raises(SystemExit, match="--disable-chunked-prefill is diagnostic-only"):
+        main()
+
+
 def test_saver_goodput_accepts_physical_cpu_reuse_without_ssd_roundtrip():
     evidence = _saver_physical_reuse_evidence(
         {
@@ -1023,6 +1043,18 @@ def test_throughput_server_uses_run_scoped_ssd_by_default(tmp_path):
     assert server.runtime_parent == str(tmp_path / "server-runtime")
     assert server.saver_store_admission_mode == "adaptive"
     assert server.saver_store_probation_tokens == 384
+    assert server.disable_chunked_prefill is False
+
+
+def test_throughput_server_forwards_diagnostic_chunked_prefill_override(tmp_path):
+    server = _server_args(
+        _competition_args(disable_chunked_prefill=True),
+        "saver-offload",
+        tmp_path,
+        19000,
+    )
+
+    assert server.disable_chunked_prefill is True
 
 
 def test_throughput_server_can_request_strict_restart_persistence(tmp_path):

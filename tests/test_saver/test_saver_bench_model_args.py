@@ -369,6 +369,27 @@ def test_server_command_uses_load_path_and_served_name():
     assert "--no-enable-prefix-caching" in cmd
 
 
+def test_server_command_disables_chunked_prefill_only_when_requested():
+    common = dict(
+        model="Qwen/Qwen3-4B",
+        model_path="/models/qwen3-4b",
+        served_model_name="qwen-local",
+        port=18910,
+        max_model_len=1536,
+        gpu_util=0.65,
+        max_num_seqs=4,
+        connector_mode="native",
+        lmcache_cpu_gb=1.5,
+        wsl=False,
+    )
+
+    default = _build_server_cmd(**common)
+    diagnostic = _build_server_cmd(**common, disable_chunked_prefill=True)
+
+    assert "--no-enable-chunked-prefill" not in default
+    assert "--no-enable-chunked-prefill" in diagnostic
+
+
 def test_lmcache_command_enables_run_scoped_internal_metrics_ports():
     cmd = _build_server_cmd(
         model="Qwen/Qwen3-4B",

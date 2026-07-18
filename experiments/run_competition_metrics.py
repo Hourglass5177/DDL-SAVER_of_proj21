@@ -383,6 +383,9 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
         enable_mlt=False,
         mlt_mode=args.mlt_mode,
         native_cpu_ops=args.native_cpu_ops,
+        disable_chunked_prefill=bool(
+            getattr(args, "disable_chunked_prefill", False)
+        ),
         mlt_staging_pool_mb=args.mlt_staging_pool_mb,
         saver_store_admission_mode=getattr(
             args, "saver_store_admission_mode", "adaptive"
@@ -1530,6 +1533,14 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--modes", default="saver-offload,lmcache-cpu,apc,native")
     parser.add_argument("--gate-result", action="append", default=[])
     parser.add_argument("--diagnostic", action="store_true")
+    parser.add_argument(
+        "--disable-chunked-prefill",
+        action="store_true",
+        help=(
+            "diagnostic only: pass --no-enable-chunked-prefill to the "
+            "vLLM server"
+        ),
+    )
     parser.add_argument("--context-len", type=int, default=2048)
     parser.add_argument("--suffix-len", type=int, default=128)
     parser.add_argument("--output-len", type=int, default=32)
@@ -1621,6 +1632,11 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
+    if args.disable_chunked_prefill and not args.diagnostic:
+        raise SystemExit(
+            "--disable-chunked-prefill is diagnostic-only; formal runs must "
+            "keep the default vLLM chunked-prefill setting"
+        )
     if args.context_len <= args.suffix_len:
         raise SystemExit("--context-len must exceed --suffix-len")
     if not 0 < args.capacity_hit_fraction <= 1:

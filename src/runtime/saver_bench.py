@@ -631,6 +631,7 @@ def _build_server_cmd(
     enable_mlt: bool = False,
     mlt_mode: str = "auto",
     native_cpu_ops: str = "auto",
+    disable_chunked_prefill: bool = False,
     mlt_staging_pool_mb: float = 64.0,
     saver_ssd_gb: float | None = None,
     saver_ssd_root: str | None = None,
@@ -683,6 +684,8 @@ def _build_server_cmd(
     if kv_cache_dtype:
         cmd.extend(["--kv-cache-dtype", kv_cache_dtype])
     cmd.extend(["--max-num-seqs", str(max_num_seqs)])
+    if disable_chunked_prefill:
+        cmd.append("--no-enable-chunked-prefill")
 
     if connector_mode in ("saver", "saver-v2", "saver-v2-legacy", "saver-offload"):
         # Enable prefix caching for cached_tokens tracking in API responses.
@@ -907,6 +910,9 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         enable_mlt=bool(getattr(args, "enable_mlt", False)),
         mlt_mode=str(getattr(args, "mlt_mode", "auto")),
         native_cpu_ops=str(getattr(args, "native_cpu_ops", "auto")),
+        disable_chunked_prefill=bool(
+            getattr(args, "disable_chunked_prefill", False)
+        ),
         mlt_staging_pool_mb=float(
             getattr(args, "mlt_staging_pool_mb", 64.0)
         ),
