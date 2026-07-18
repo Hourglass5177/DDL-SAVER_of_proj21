@@ -635,6 +635,7 @@ def _build_server_cmd(
     native_cpu_ops: str = "auto",
     disable_chunked_prefill: bool = False,
     enable_request_id_headers: bool = False,
+    diagnostic_attention_backend: str | None = None,
     mlt_staging_pool_mb: float = 64.0,
     saver_ssd_gb: float | None = None,
     saver_ssd_root: str | None = None,
@@ -691,6 +692,8 @@ def _build_server_cmd(
         cmd.append("--no-enable-chunked-prefill")
     if enable_request_id_headers:
         cmd.append("--enable-request-id-headers")
+    if diagnostic_attention_backend:
+        cmd.extend(["--attention-backend", diagnostic_attention_backend])
 
     if connector_mode in ("saver", "saver-v2", "saver-v2-legacy", "saver-offload"):
         # Enable prefix caching for cached_tokens tracking in API responses.
@@ -920,6 +923,11 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         ),
         enable_request_id_headers=bool(
             getattr(args, "trace_pair_diagnostic", False)
+        ),
+        diagnostic_attention_backend=(
+            str(getattr(args, "diagnostic_attention_backend", "") or "")
+            if bool(getattr(args, "trace_pair_diagnostic", False))
+            else None
         ),
         mlt_staging_pool_mb=float(
             getattr(args, "mlt_staging_pool_mb", 64.0)
@@ -3798,6 +3806,15 @@ def _parse_args():
             "with --trace-pair-diagnostic"
         ),
     )
+    p.add_argument(
+        "--diagnostic-attention-backend",
+        choices=["TRITON_ATTN"],
+        default=None,
+        help=(
+            "Trace-pair diagnostic only: pass the named vLLM attention backend; "
+            "never used by formal or normal benchmark runs"
+        ),
+    )
     args = p.parse_args()
 
     # Load config (fail loudly if missing)
@@ -3835,14 +3852,21 @@ def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
     supplied_options = (
         getattr(args, "diagnostic_trace_path", None) is not None
         or getattr(args, "diagnostic_request_ids", None) is not None
+        or getattr(args, "diagnostic_attention_backend", None) is not None
     )
     if not enabled:
         if supplied_options:
             raise SystemExit(
-                "--diagnostic-trace-path/--diagnostic-request-ids require "
+                "--diagnostic-trace-path/--diagnostic-request-ids/"
+                "--diagnostic-attention-backend require "
                 "--trace-pair-diagnostic"
             )
         return False
+    attention_backend = getattr(args, "diagnostic_attention_backend", None)
+    if attention_backend not in {None, "TRITON_ATTN"}:
+        raise SystemExit(
+            "--diagnostic-attention-backend supports only TRITON_ATTN"
+        )
     if not getattr(args, "diagnostic_trace_path", None):
         raise SystemExit(
             "--trace-pair-diagnostic requires --diagnostic-trace-path"

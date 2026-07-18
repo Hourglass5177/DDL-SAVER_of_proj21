@@ -80,6 +80,9 @@ python src/runtime/saver_bench.py --trace-pair-diagnostic \
 
 该入口不是吞吐或性能 benchmark，不能代替`functional_evidence_gate`，也不能据此将
 APC 现象归因于 SAVER payload；应以相同 pair 的`native`独立服务作为对照。
+只有在架构审查后定位 attention backend 时，才可在两种 connector 的同一 pair 命令都追加
+`--diagnostic-attention-backend TRITON_ATTN`，并从`server.log`确认实际 backend。它仅用于
+区分数值执行路径，不能设为默认或报告为修复/性能收益。
 
 2026-07-13 证据更正：旧 `audit-remediation-wsl-verified` 工件虽然报告 `--model Qwen/Qwen3-1.7B`，但 WSL wrapper 当时没有收到显式 `--model` 参数，EngineCore 实际加载默认 Qwen3-0.6B。其“1.7B、18/18”标签失效，不得继续作为模型级证据引用。
 

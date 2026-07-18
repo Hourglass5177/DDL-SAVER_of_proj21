@@ -68,6 +68,7 @@ def _diagnostic_args(**overrides):
         "trace_pair_diagnostic": True,
         "diagnostic_trace_path": "trace.jsonl",
         "diagnostic_request_ids": ["first-a", "repeat-a", "first-b", "repeat-b"],
+        "diagnostic_attention_backend": None,
         "connector_mode": "apc",
         "output_dir": "tmp/run",
         "smoke": False,
@@ -99,7 +100,24 @@ def test_trace_pair_diagnostic_rejects_non_diagnostic_and_benchmark_args(tmp_pat
             _diagnostic_args(connector_mode="saver-offload")
         )
     with pytest.raises(SystemExit, match="cannot be combined"):
-        saver_bench._validate_trace_pair_diagnostic_args(_diagnostic_args(matrix=True))
+        saver_bench._validate_trace_pair_diagnostic_args(
+            _diagnostic_args(
+                matrix=True, diagnostic_attention_backend="TRITON_ATTN"
+            )
+        )
+    with pytest.raises(SystemExit, match="require --trace-pair-diagnostic"):
+        saver_bench._validate_trace_pair_diagnostic_args(
+            _diagnostic_args(
+                trace_pair_diagnostic=False,
+                diagnostic_trace_path=None,
+                diagnostic_request_ids=None,
+                diagnostic_attention_backend="TRITON_ATTN",
+            )
+        )
+    with pytest.raises(SystemExit, match="only TRITON_ATTN"):
+        saver_bench._validate_trace_pair_diagnostic_args(
+            _diagnostic_args(diagnostic_attention_backend="FLASH_ATTN")
+        )
     occupied = tmp_path / "occupied"
     occupied.mkdir()
     (occupied / "existing-result.json").write_text("{}", encoding="utf-8")
