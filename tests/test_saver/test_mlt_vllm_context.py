@@ -264,6 +264,9 @@ class TestMLTinVLLMContext:
         gpu_source = GPULoadStoreSpec([0], [1], [0])
         cpu_block = CPULoadStoreSpec([0])
         assert wrapped.gpu_to_cpu_handler.transfer_async(1, (gpu_source, cpu_block))
+        block_ids_host = wrapped.gpu_to_cpu_handler._pending[0].buffers[-2]
+        assert block_ids_host.device.type == "cpu"
+        assert block_ids_host.is_pinned()
         wrapped.gpu_to_cpu_handler.wait({1})
         assert wrapped.gpu_to_cpu_handler.get_finished()[0].success
         context = wrapped.gpu_to_cpu_handler.context

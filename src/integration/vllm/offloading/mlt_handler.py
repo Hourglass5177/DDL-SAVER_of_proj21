@@ -434,6 +434,12 @@ class _MLTContext:
         current = torch.cuda.current_stream(self.device)
         if gpu_to_cpu:
             self.stream.wait_stream(current)
+        block_ids_host = torch.tensor(
+            gpu_blocks,
+            dtype=torch.int64,
+            device="cpu",
+            pin_memory=True,
+        )
         with torch.cuda.stream(self.stream):
             kv_ptrs = self._cached_kv_ptrs if cache_static_geometry else None
             if kv_ptrs is None:
@@ -444,10 +450,9 @@ class _MLTContext:
                 )
                 if cache_static_geometry:
                     self._cached_kv_ptrs = kv_ptrs
-            block_tensor = torch.tensor(
-                gpu_blocks,
-                dtype=torch.int64,
-                device=self.device,
+            block_tensor = block_ids_host.to(
+                self.device,
+                non_blocking=True,
             )
             slot_mapping = (
                 block_tensor[:, None] * self.block_size + self._slot_offsets
@@ -478,7 +483,14 @@ class _MLTContext:
         submit_us = (time.perf_counter_ns() - submit_started) / 1_000.0
         return (
             done,
-            (staging, kv_ptrs, slot_mapping, block_tensor, self._slot_offsets),
+            (
+                staging,
+                kv_ptrs,
+                slot_mapping,
+                block_tensor,
+                block_ids_host,
+                self._slot_offsets,
+            ),
             mapping_prepare_us,
             submit_us,
         )
