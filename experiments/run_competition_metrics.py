@@ -162,11 +162,20 @@ def _validate_trace_contract(
         )
 
 
-def _parse_modes(raw: str) -> list[str]:
+def _parse_modes(raw: str, *, diagnostic: bool) -> list[str]:
     modes = [part.strip() for part in raw.split(",") if part.strip()]
-    allowed = {"saver-offload", "lmcache-cpu", "apc", "native"}
+    formal_modes = {"saver-offload", "lmcache-cpu", "apc", "native"}
+    diagnostic_only_modes = {"vllm-cpu-offload"}
+    allowed = formal_modes | (diagnostic_only_modes if diagnostic else set())
     invalid = sorted(set(modes) - allowed)
     if invalid or not modes:
+        if not diagnostic:
+            diagnostic_only = sorted(set(modes) & diagnostic_only_modes)
+            if diagnostic_only:
+                raise ValueError(
+                    "diagnostic-only modes require --diagnostic: "
+                    + ", ".join(diagnostic_only)
+                )
         raise ValueError(f"invalid modes: {invalid or modes}")
     return modes
 
@@ -1646,6 +1655,7 @@ def main() -> None:
         raise SystemExit("--resource-sample-interval-s must be positive")
     if not args.diagnostic and args.num_warmups != 0:
         raise SystemExit("formal online-adaptation runs require --num-warmups 0")
+    modes = _parse_modes(args.modes, diagnostic=args.diagnostic)
     if (
         not args.diagnostic
         and args.workload_scenario == "mixed"
@@ -1655,7 +1665,6 @@ def main() -> None:
             "formal mixed runs require a pre-materialized --trace-path; "
             "generate and review the locked 80-request JSONL/manifest first"
         )
-    modes = _parse_modes(args.modes)
     if args.mode_order_policy == "seeded":
         random.Random(args.mode_order_seed).shuffle(modes)
     args._mode_execution_order = list(modes)

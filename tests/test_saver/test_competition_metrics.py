@@ -15,6 +15,7 @@ from experiments.run_competition_metrics import (
     _cleanup_point_ssd,
     _derive_recompute_profile,
     _ensure_point_disk_budget,
+    _parse_modes,
     _policy_attribution_evidence,
     _read_capacity_recovery_coverage,
     _server_args,
@@ -168,6 +169,36 @@ def test_relative_improvement_is_null_without_paired_baseline():
     assert relative_improvement(12.0, 10.0) == pytest.approx(0.2)
     assert relative_improvement(12.0, 0.0) is None
     assert relative_improvement(None, 10.0) is None
+
+
+def test_vllm_cpu_offload_mode_is_diagnostic_only():
+    assert _parse_modes(
+        "saver-offload,vllm-cpu-offload", diagnostic=True
+    ) == ["saver-offload", "vllm-cpu-offload"]
+
+    with pytest.raises(ValueError, match="diagnostic-only modes require --diagnostic"):
+        _parse_modes("vllm-cpu-offload", diagnostic=False)
+
+
+def test_formal_main_rejects_vllm_cpu_offload_before_trace_requirements(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_competition_metrics.py",
+            "--model-path",
+            "/model",
+            "--output-root",
+            str(tmp_path / "result"),
+            "--modes",
+            "vllm-cpu-offload",
+        ],
+    )
+
+    with pytest.raises(ValueError, match="diagnostic-only modes require --diagnostic"):
+        main()
 
 
 def test_saver_goodput_accepts_physical_cpu_reuse_without_ssd_roundtrip():
