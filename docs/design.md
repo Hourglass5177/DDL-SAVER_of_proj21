@@ -132,6 +132,9 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
   替代比赛访问延迟。MLT GPU↔CPU任务的总延迟从handler接受任务时开始，包含staging获取、
   映射准备、kernel提交、完成等待和必要的host gather/scatter；分段字段仅用于定位，不能与
   一个从中途开始计时的“总延迟”混用。
+- MLT静态KV layer geometry、device `kv_ptrs`和block内slot offset在worker context内复用；
+  每个job只把本次GPU block ID放到transfer stream，并在设备侧展开slot mapping。映射tensor
+  与CUDA event一起由pending job持有到完成，资格失败仍按`auto/on`合同fallback或拒绝启动。
 - SSD store进一步拆分queue wait、CPU snapshot、encode/checksum、write、data sync、rename/dir sync、index commit、eviction和worker总耗时；SSD load拆分queue wait、index lookup、read、decode/checksum、CPU commit和worker总耗时。每项保留count/mean/p50/p95/p99/max，便于区分队列、事务和介质瓶颈。
 - 单run只发布绝对request/output/total-token throughput。正式增幅由外部编排器在
   固定trace和SLO下配对计算；有效上下文扩展以固定请求长度的物理可复用工作集为

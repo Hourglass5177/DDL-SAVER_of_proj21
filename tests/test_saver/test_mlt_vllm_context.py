@@ -266,6 +266,10 @@ class TestMLTinVLLMContext:
         assert wrapped.gpu_to_cpu_handler.transfer_async(1, (gpu_source, cpu_block))
         wrapped.gpu_to_cpu_handler.wait({1})
         assert wrapped.gpu_to_cpu_handler.get_finished()[0].success
+        context = wrapped.gpu_to_cpu_handler.context
+        assert context._slot_offsets.device.type == "cuda"
+        assert context._cached_kv_ptrs is not None
+        cached_pointer = context._cached_kv_ptrs.data_ptr()
 
         for layer in backing_layers:
             layer[1].zero_()
@@ -273,6 +277,7 @@ class TestMLTinVLLMContext:
         assert wrapped.cpu_to_gpu_handler.transfer_async(2, (cpu_block, gpu_target))
         wrapped.cpu_to_gpu_handler.wait({2})
         assert wrapped.cpu_to_gpu_handler.get_finished()[0].success
+        assert context._cached_kv_ptrs.data_ptr() == cached_pointer
         assert all(
             torch.equal(reference, layer[1])
             for reference, layer in zip(expected, backing_layers)

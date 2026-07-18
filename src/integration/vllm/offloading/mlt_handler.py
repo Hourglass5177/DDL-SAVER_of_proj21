@@ -211,6 +211,17 @@ class _MLTContext:
 
         self.device = self.gpu_layers[0].device
         self.stream = torch.cuda.Stream(device=self.device)
+        self._slot_offsets = torch.arange(
+            self.block_size,
+            dtype=torch.int64,
+            device=self.device,
+        )
+        self.stream.wait_stream(torch.cuda.current_stream(self.device))
+        self._cached_kv_format: Any | None = None
+        self._cached_normalized: list[torch.Tensor] | None = None
+        self._cached_num_gpu_blocks: int | None = None
+        self._cached_head_size: int | None = None
+        self._cached_kv_ptrs: torch.Tensor | None = None
         native_mode = str(spec.extra_config.get("native_cpu_ops", "auto")).lower()
         if native_mode not in {"auto", "on", "off"}:
             raise ValueError("native_cpu_ops must be auto, on, or off")
@@ -384,42 +395,65 @@ class _MLTContext:
             normalize_kv_and_discover_format,
         )
 
-        layers = gpu_layers or self.gpu_layers
-        kv_format, normalized = normalize_kv_and_discover_format(
-            layers,
-            EngineType.VLLM,
-            layout_hints={"kv_layout": self.layout},
-        )
-        normalized = list(normalized)
-        real_block_size = int(get_block_size(normalized, kv_format))
-        if real_block_size != self.block_size:
-            raise ValueError(
-                f"MLT block size mismatch: expected {self.block_size}, got {real_block_size}"
+        cache_static_geometry = gpu_layers is None
+        if cache_static_geometry and self._cached_normalized is not None:
+            kv_format = self._cached_kv_format
+            normalized = self._cached_normalized
+            num_gpu_blocks = int(self._cached_num_gpu_blocks or 0)
+            head_size = int(self._cached_head_size or 0)
+        else:
+            layers = gpu_layers or self.gpu_layers
+            kv_format, discovered = normalize_kv_and_discover_format(
+                layers,
+                EngineType.VLLM,
+                layout_hints={"kv_layout": self.layout},
             )
+            normalized = list(discovered)
+            real_block_size = int(get_block_size(normalized, kv_format))
+            if real_block_size != self.block_size:
+                raise ValueError(
+                    "MLT block size mismatch: "
+                    f"expected {self.block_size}, got {real_block_size}"
+                )
+            num_gpu_blocks = int(get_num_blocks(normalized, kv_format))
+            head_size = int(get_head_size(normalized, kv_format))
+            if cache_static_geometry:
+                self._cached_kv_format = kv_format
+                self._cached_normalized = normalized
+                self._cached_num_gpu_blocks = num_gpu_blocks
+                self._cached_head_size = head_size
         num_tokens = len(gpu_blocks) * self.block_size
         if staging.shape[2] != num_tokens:
             raise ValueError("MLT staging token count mismatch")
-        num_gpu_blocks = int(get_num_blocks(normalized, kv_format))
         if any(block < 0 or block >= num_gpu_blocks for block in gpu_blocks):
             raise ValueError("MLT GPU block id is out of range")
         if not staging.is_contiguous() or not staging.is_pinned():
             raise ValueError("MLT staging buffer must be contiguous pinned memory")
 
         mapping_started = time.perf_counter_ns()
-        kv_ptrs = torch.tensor(
-            [tensor.data_ptr() for tensor in normalized],
-            dtype=torch.int64,
-            device=self.device,
-        )
-        block_tensor = torch.tensor(gpu_blocks, dtype=torch.int64)
-        offsets = torch.arange(self.block_size, dtype=torch.int64)
-        slot_cpu = (block_tensor[:, None] * self.block_size + offsets).reshape(-1)
-        slot_mapping = slot_cpu.to(self.device, non_blocking=True)
-        mapping_prepare_us = (time.perf_counter_ns() - mapping_started) / 1_000.0
-
         current = torch.cuda.current_stream(self.device)
         if gpu_to_cpu:
             self.stream.wait_stream(current)
+        with torch.cuda.stream(self.stream):
+            kv_ptrs = self._cached_kv_ptrs if cache_static_geometry else None
+            if kv_ptrs is None:
+                kv_ptrs = torch.tensor(
+                    [tensor.data_ptr() for tensor in normalized],
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+                if cache_static_geometry:
+                    self._cached_kv_ptrs = kv_ptrs
+            block_tensor = torch.tensor(
+                gpu_blocks,
+                dtype=torch.int64,
+                device=self.device,
+            )
+            slot_mapping = (
+                block_tensor[:, None] * self.block_size + self._slot_offsets
+            ).reshape(-1)
+        mapping_prepare_us = (time.perf_counter_ns() - mapping_started) / 1_000.0
+
         submit_started = time.perf_counter_ns()
         with torch.cuda.stream(self.stream):
             lmc_ops.multi_layer_kv_transfer(
@@ -435,7 +469,7 @@ class _MLTContext:
                 ),
                 kv_format,
                 block_size=self.block_size,
-                head_size=int(get_head_size(normalized, kv_format)),
+                head_size=head_size,
             )
             done = torch.cuda.Event()
             done.record(self.stream)
@@ -444,7 +478,7 @@ class _MLTContext:
         submit_us = (time.perf_counter_ns() - submit_started) / 1_000.0
         return (
             done,
-            (staging, kv_ptrs, slot_mapping, block_tensor, offsets),
+            (staging, kv_ptrs, slot_mapping, block_tensor, self._slot_offsets),
             mapping_prepare_us,
             submit_us,
         )

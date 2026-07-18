@@ -39,6 +39,9 @@ cold请求校准真实重算成本，再只运行`saver-offload`一个点。trac
   admission也按结果批量记录。metrics和phase汇总按`decision_count`恢复原逻辑计数。
 - 自定义policy engine明确禁用该快路径；KV group物理计数、逐key返回、backing和SSD行为不变。
 - MLT任务总计时从handler接受任务开始，包含staging和mapping准备；不改变传输执行。
+- 同trace复验确认正确总计时后，GPU→CPU/H2D平均总延迟为106/51 ms，其中slot mapping准备
+  约77/26 ms。后续修复缓存静态KV geometry/`kv_ptrs`/slot offset，并把本job block ID和
+  slot mapping改为transfer stream上的设备侧生成；pending仍持有全部临时tensor直到event完成。
 
 ## 验证与下一步
 
