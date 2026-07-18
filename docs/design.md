@@ -113,7 +113,7 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 
 ## 指标语义
 
-每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。metrics schema v3汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason、成功与失败block/token/bytes、admission、external lookup、SSD store/load、transfer latency以及策略feature/decision/feedback/weight/fallback。store/backing准入、sticky升级和background defer原因分别汇总，不能从最终文件数反推。遥测使用进程内共享长期开启的append fd和有界缓冲；`summary`省略可由job完成事件精确重建的逐块publish事件，`diagnostic`逐事件刷新，`off`只允许非证据型局部性能诊断。
+每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。metrics schema v4汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason、成功与失败block/token/bytes、admission、external lookup、SSD store/load、transfer latency以及策略feature/decision/feedback/weight/fallback。它还记录每个store prefix的CPU/SSD准入汇总、promotion进入队列/预留/等待/释放/回退的原因和耗时，以及background backing提交或延后的原因。SSD异步job只标记`foreground_store`、`deferred_backing`、`promotion_load`等origin，绝不按时间、key或“最近请求”反推HTTP请求归属；请求ID只出现在scheduler同步决策和完整prefix组装生命周期事件中。store/backing准入、sticky升级和background defer原因分别汇总，不能从最终文件数反推。遥测使用进程内共享长期开启的append fd和有界缓冲；`summary`省略可由job完成事件精确重建的逐块publish事件，`diagnostic`逐事件刷新，`off`只允许非证据型局部性能诊断。
 
 - `external_lookup_positive_count`：scheduler发现完整块已在CPU主层就绪的次数。
 - `external_hit_tokens`：CPU到GPU handler成功完成的物理token数；失败job不计入。

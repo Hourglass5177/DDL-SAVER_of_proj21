@@ -300,6 +300,8 @@ def test_ssd_events_identify_exact_completed_load_and_store_keys(tmp_path):
     assert published["key_id"] == store["completed_key_ids"][0]
     assert load["completed_key_ids"] == load["attempted_key_ids"]
     assert load["skipped_existing_key_ids"] == []
+    assert store["origin"] == "foreground_store"
+    assert load["origin"] == "promotion_load"
 
 
 def test_enospc_store_does_not_publish_index_or_file(tmp_path, monkeypatch):

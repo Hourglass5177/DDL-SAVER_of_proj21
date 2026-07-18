@@ -309,9 +309,11 @@ vLLM tiering可能在完整prefix ready前反复promotion/eviction。当前SAVER
 联合CPU block并集三项预算同时满足时才可并行；长期等不到额度或进展时fail-open重算。
 
 相关配置为`--promotion-max-owners`和`--promotion-reserve-ratio`，默认分别为2和1.0。
-报告应保存`promotion_plan_reserved/released`、`promotion_assembly_unpinned`、
-`promotion_reservation_wait`和`promotion_fallback`原因分布，并核对每个计划的prefix、missing、
-pinned和reserve limit block数。若SSD promotion显著多于CPU→GPU blocks，或物理恢复为0，
+报告应保存`store_prefix_admission`、`promotion_queue_entered`、`promotion_plan_reserved/released`、
+`promotion_assembly_unpinned`、`promotion_reservation_wait`和`promotion_fallback`原因分布，并核对每个计划的request ID、prefix、missing、
+pinned、owner/CPU reserve limit和queue/plan耗时。`ssd_store_complete`/`ssd_load_complete`只用
+`origin`区分前台store、deferred backing与promotion load，不能把异步完成强行归到HTTP请求。
+若SSD promotion显著多于CPU→GPU blocks，或物理恢复为0，
 仍应按组装抖动/纯重算测点判为无效，不能把runner完成冒充三级收益。
 
 `saver_bench.py`会从首阶段`cached_tokens=0`的真实cold请求计算TTFT/token中位数，并通过

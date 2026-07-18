@@ -99,6 +99,9 @@ class _PendingJob:
     reservation: int
     direction: str
     start_ns: int
+    # Deliberately excludes HTTP request identity: SSD completion is
+    # asynchronous, and the scheduler cannot safely attribute it to a request.
+    origin: str = "unknown"
 
 
 @dataclass(frozen=True)
@@ -734,6 +737,14 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         return RequestOffloadingContext()
 
+    @staticmethod
+    def _job_origin(job_metadata: JobMetadata, direction: str) -> str:
+        if direction == "load":
+            return "promotion_load" if job_metadata.is_promotion else "secondary_load"
+        if job_metadata.req_context.req_id == "__saver_deferred_backing__":
+            return "deferred_backing"
+        return "foreground_store"
+
     def touch(self, keys: Iterable[OffloadKey], req_context: ReqContext) -> None:
         now = time.time_ns()
         with self._lock:
@@ -741,6 +752,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 self._record_access_locked(_key_text(key), now)
 
     def submit_store(self, job_metadata: JobMetadata) -> None:
+        origin = self._job_origin(job_metadata, "store")
         keys = list(job_metadata.keys)
         selected_indexes = [
             index
@@ -778,6 +790,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 reservation=0,
                 direction="store",
                 start_ns=time.monotonic_ns(),
+                origin=origin,
             )
             if self._coordinator is not None:
                 self._coordinator.update_ssd_stats(self.stats())
@@ -825,6 +838,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     reservation=0,
                     direction="store",
                     start_ns=time.monotonic_ns(),
+                    origin=origin,
                 )
                 if self._coordinator is not None:
                     self._coordinator.update_ssd_stats(self.stats())
@@ -857,10 +871,12 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     reservation=0,
                     direction="store",
                     start_ns=time.monotonic_ns(),
+                    origin=origin,
                 )
                 self._metrics.record(
                     "ssd_store_backpressure",
                     success=True,
+                    origin=origin,
                     blocks=len(resource_skipped),
                     bytes=estimate,
                     reason=(
@@ -899,6 +915,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     reservation=0,
                     direction="store",
                     start_ns=time.monotonic_ns(),
+                    origin=origin,
                 )
                 if self._coordinator is not None:
                     self._coordinator.update_ssd_stats(self.stats())
@@ -947,6 +964,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 reservation=estimate,
                 direction="store",
                 start_ns=time.monotonic_ns(),
+                origin=origin,
             )
             if self._coordinator is not None:
                 self._coordinator.update_ssd_stats(self.stats())
@@ -1148,6 +1166,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         )
 
     def submit_load(self, job_metadata: JobMetadata) -> None:
+        origin = self._job_origin(job_metadata, "load")
         key_map = {_key_text(key): key for key in job_metadata.keys}
         key_texts = set(key_map)
         index_started_ns = time.perf_counter_ns()
@@ -1168,6 +1187,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     reservation=0,
                     direction="load",
                     start_ns=time.monotonic_ns(),
+                    origin=origin,
                 )
                 if self._coordinator is not None:
                     self._coordinator.update_ssd_stats(self.stats())
@@ -1204,6 +1224,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     reservation=0,
                     direction="load",
                     start_ns=time.monotonic_ns(),
+                    origin=origin,
                 )
                 if self._coordinator is not None:
                     self._coordinator.update_ssd_stats(self.stats())
@@ -1264,6 +1285,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 reservation=0,
                 direction="load",
                 start_ns=time.monotonic_ns(),
+                origin=origin,
             )
             if self._coordinator is not None:
                 self._coordinator.update_ssd_stats(self.stats())
@@ -1510,6 +1532,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     quarantined=outcome.quarantined,
                     latency_s=latency_s,
                     durability=self._persistence_mode,
+                    origin=pending.origin,
                     **outcome.timings_us,
                 )
         return finished

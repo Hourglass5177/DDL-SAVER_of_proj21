@@ -578,6 +578,14 @@ def test_tiering_reserves_complete_prefix_once_and_pins_until_gpu_prepare():
     assert tier.jobs[0].keys == [cold_a, cold_b]
     assert primary.pin_counts[ready] == 1
     assert set(manager._promotion_plans) == {"r1"}
+    reserved = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_plan_reserved"
+    ]
+    assert reserved[-1]["request_id"] == "r1"
+    assert reserved[-1]["cpu_capacity_blocks"] == 4
+    assert reserved[-1]["queue_wait_us"] >= 0.0
 
     tier.finish()
     manager._processed_jobs_this_step = False
@@ -620,6 +628,14 @@ def test_tiering_allows_bounded_multi_owner_when_combined_prefix_fits():
     assert set(manager._promotion_plans) == {"r0", "r1"}
     assert [job.req_context.req_id for job in tier.jobs] == ["r0", "r1"]
     assert "r2" in manager._promotion_queue
+    waits = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_reservation_wait"
+    ]
+    assert waits[-1]["request_id"] == "r2"
+    assert waits[-1]["reason"] == "owner_limit"
+    assert waits[-1]["owner_limit"] == 2
 
 
 def test_tiering_rolls_back_ready_pins_when_atomic_allocation_waits():

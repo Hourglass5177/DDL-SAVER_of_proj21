@@ -187,13 +187,93 @@ def test_ssd_phase_timings_and_durability_are_aggregated(tmp_path):
 
     result = aggregate_metrics(tmp_path, "run-phases")
 
-    assert result["metrics_schema_version"] == 3
+    assert result["metrics_schema_version"] == 4
     assert result["ssd_durability_counts"] == {"run": 1}
     store = result["ssd_phase_latency_us"]["ssd_store_complete"]
     assert store["queue_wait_us"]["mean"] == 10.0
     assert store["write_us"]["mean"] == 200.0
     assert store["data_sync_us"]["mean"] == 0.0
     assert result["ssd_phase_latency_us"]["ssd_load_complete"]["read_us"]["mean"] is None
+
+
+def test_aggregate_metrics_keeps_scheduler_and_async_attribution_separate(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run-timeline", "scheduler")
+    metrics.record(
+        "store_prefix_admission",
+        success=True,
+        request_id="r1",
+        admission_enabled=True,
+        logical_content_blocks=2,
+        physical_blocks=4,
+        existing_cpu_blocks=1,
+        admitted_blocks=3,
+        rejected_blocks=1,
+        requested_backing_blocks=2,
+    )
+    metrics.record(
+        "promotion_reservation_wait",
+        success=True,
+        request_id="r1",
+        reason="cpu_reserve_limit",
+        queue_wait_us=100.0,
+    )
+    metrics.record(
+        "promotion_plan_reserved",
+        success=True,
+        request_id="r1",
+        queue_wait_us=250.0,
+    )
+    metrics.record(
+        "promotion_plan_released",
+        success=True,
+        request_id="r1",
+        reason="gpu_load_prepared",
+        plan_elapsed_us=300.0,
+    )
+    metrics.record(
+        "ssd_backing_submitted",
+        success=True,
+        blocks=2,
+        bytes=4096,
+        reason="high_watermark",
+    )
+    metrics.record(
+        "ssd_store_complete",
+        success=True,
+        blocks=2,
+        bytes=4096,
+        completed_blocks=2,
+        completed_bytes=4096,
+        origin="deferred_backing",
+    )
+
+    result = aggregate_metrics(tmp_path, "run-timeline")
+
+    assert result["store_prefix_admission"] == {
+        "available": True,
+        "events": 1,
+        "physical_blocks": 4,
+        "logical_content_blocks": 2,
+        "existing_cpu_blocks": 1,
+        "admitted_blocks": 3,
+        "rejected_blocks": 1,
+        "requested_backing_blocks": 2,
+    }
+    timeline = result["promotion_timeline"]
+    assert timeline["wait_reasons"] == {"cpu_reserve_limit": 1}
+    assert timeline["reserved_count"] == 1
+    assert timeline["queue_wait_us"]["count"] == 2
+    assert timeline["plan_elapsed_us"]["mean"] == 300.0
+    assert result["backing_execution"] == {
+        "submitted_reasons": {"high_watermark": 1},
+        "submitted_blocks": 2,
+        "submitted_bytes": 4096,
+        "deferred_reasons": {},
+    }
+    assert result["ssd_job_origins"] == {
+        "ssd_store_complete": {"deferred_backing": 1},
+        "ssd_load_complete": {},
+    }
 
 
 def test_legacy_failed_ssd_job_does_not_count_requested_bytes(tmp_path):

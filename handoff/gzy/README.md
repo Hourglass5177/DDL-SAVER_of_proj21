@@ -4,6 +4,7 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-18-data-path-telemetry-v4.md](2026-07-18-data-path-telemetry-v4.md) | schema v4请求级准入/promotion与异步SSD来源遥测，供4096定点诊断使用 |
 | [2026-07-18-digest-boundary-correction.md](2026-07-18-digest-boundary-correction.md) | 跨缓存边界摘要误判更正、正式goodput合同修复与同边界APC复验任务 |
 | [2026-07-18-apc-trace-pair-diagnostic.md](2026-07-18-apc-trace-pair-diagnostic.md) | APC/native cross-boundary摘要诊断历史证据；不是payload或性能结论 |
 | [2026-07-18-native-adaptive-diagnostic-remediation.md](2026-07-18-native-adaptive-diagnostic-remediation.md) | 原生adaptive诊断runner修复、2048/4096定点限制与后续门禁 |

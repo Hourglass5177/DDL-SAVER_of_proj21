@@ -86,7 +86,7 @@ class OffloadMetrics:
             # physical bytes without one synchronous event per block.
             return
         payload = {
-            "schema_version": 3,
+            "schema_version": 4,
             "run_id": self.run_id,
             "role": self.role,
             "pid": os.getpid(),
@@ -207,6 +207,27 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     backing_admission_reasons: dict[str, int] = {}
     sticky_store_upgrades: dict[str, int] = {}
     backing_deferred_reasons: dict[str, int] = {}
+    backing_submitted_reasons: dict[str, int] = {}
+    backing_submitted_blocks = 0
+    backing_submitted_bytes = 0
+    store_prefix_events = 0
+    store_prefix_blocks = 0
+    store_logical_content_blocks = 0
+    store_existing_cpu_blocks = 0
+    store_existing_cpu_available = 0
+    store_admitted_blocks = 0
+    store_rejected_blocks = 0
+    store_requested_backing_blocks = 0
+    promotion_wait_reasons: dict[str, int] = {}
+    promotion_fallback_reasons: dict[str, int] = {}
+    promotion_reserved_count = 0
+    promotion_released_reasons: dict[str, int] = {}
+    promotion_queue_wait_samples_us: list[float] = []
+    promotion_plan_elapsed_samples_us: list[float] = []
+    ssd_job_origins: dict[str, dict[str, int]] = {
+        "ssd_store_complete": {},
+        "ssd_load_complete": {},
+    }
     ssd_key_events: list[tuple[int, str, tuple[str, ...], int]] = []
     git_commit = ""
     git_dirty = True
@@ -249,6 +270,9 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 or 0
             )
             if name in {"ssd_store_complete", "ssd_load_complete"}:
+                origin = str(event.get("origin", "unknown") or "unknown")
+                origins = ssd_job_origins[name]
+                origins[origin] = origins.get(origin, 0) + 1
                 completed_keys = tuple(
                     str(key) for key in (event.get("completed_key_ids") or [])
                 )
@@ -384,6 +408,57 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 backing_deferred_reasons[reason] = (
                     backing_deferred_reasons.get(reason, 0) + 1
                 )
+            elif name == "ssd_backing_submitted":
+                reason = str(event.get("reason", "unknown"))
+                backing_submitted_reasons[reason] = (
+                    backing_submitted_reasons.get(reason, 0) + 1
+                )
+                backing_submitted_blocks += int(event.get("blocks", 0) or 0)
+                backing_submitted_bytes += int(event.get("bytes", 0) or 0)
+            elif name == "store_prefix_admission":
+                store_prefix_events += 1
+                store_prefix_blocks += int(event.get("physical_blocks", 0) or 0)
+                store_logical_content_blocks += int(
+                    event.get("logical_content_blocks", 0) or 0
+                )
+                existing = event.get("existing_cpu_blocks")
+                if existing is not None:
+                    store_existing_cpu_available += 1
+                    store_existing_cpu_blocks += int(existing or 0)
+                store_admitted_blocks += int(event.get("admitted_blocks", 0) or 0)
+                store_rejected_blocks += int(event.get("rejected_blocks", 0) or 0)
+                store_requested_backing_blocks += int(
+                    event.get("requested_backing_blocks", 0) or 0
+                )
+            elif name == "promotion_reservation_wait":
+                reason = str(event.get("reason", "unknown"))
+                promotion_wait_reasons[reason] = (
+                    promotion_wait_reasons.get(reason, 0) + 1
+                )
+                value = event.get("queue_wait_us")
+                if value is not None:
+                    promotion_queue_wait_samples_us.append(float(value))
+            elif name == "promotion_plan_reserved":
+                promotion_reserved_count += 1
+                value = event.get("queue_wait_us")
+                if value is not None:
+                    promotion_queue_wait_samples_us.append(float(value))
+            elif name == "promotion_fallback":
+                reason = str(event.get("reason", "unknown"))
+                promotion_fallback_reasons[reason] = (
+                    promotion_fallback_reasons.get(reason, 0) + 1
+                )
+                value = event.get("queue_wait_us")
+                if value is not None:
+                    promotion_queue_wait_samples_us.append(float(value))
+            elif name == "promotion_plan_released":
+                reason = str(event.get("reason", "unknown"))
+                promotion_released_reasons[reason] = (
+                    promotion_released_reasons.get(reason, 0) + 1
+                )
+                value = event.get("plan_elapsed_us")
+                if value is not None:
+                    promotion_plan_elapsed_samples_us.append(float(value))
     def latency_distribution(values: list[float]) -> dict[str, float | int | None]:
         if not values:
             return {
@@ -468,6 +543,48 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         ),
         "censoring": "right-censored-at-workload-end",
     }
+    store_prefix_admission = {
+        "available": bool(store_prefix_events),
+        "events": store_prefix_events,
+        "physical_blocks": (
+            store_prefix_blocks if store_prefix_events else None
+        ),
+        "logical_content_blocks": (
+            store_logical_content_blocks if store_prefix_events else None
+        ),
+        "existing_cpu_blocks": (
+            store_existing_cpu_blocks if store_existing_cpu_available else None
+        ),
+        "admitted_blocks": store_admitted_blocks if store_prefix_events else None,
+        "rejected_blocks": store_rejected_blocks if store_prefix_events else None,
+        "requested_backing_blocks": (
+            store_requested_backing_blocks if store_prefix_events else None
+        ),
+    }
+    promotion_timeline = {
+        "available": bool(
+            promotion_wait_reasons
+            or promotion_reserved_count
+            or promotion_fallback_reasons
+            or promotion_released_reasons
+        ),
+        "wait_reasons": promotion_wait_reasons,
+        "reserved_count": promotion_reserved_count,
+        "fallback_reasons": promotion_fallback_reasons,
+        "released_reasons": promotion_released_reasons,
+        "queue_wait_us": latency_distribution(promotion_queue_wait_samples_us),
+        "plan_elapsed_us": latency_distribution(promotion_plan_elapsed_samples_us),
+    }
+    backing_execution = {
+        "submitted_reasons": backing_submitted_reasons,
+        "submitted_blocks": (
+            backing_submitted_blocks if backing_submitted_reasons else None
+        ),
+        "submitted_bytes": (
+            backing_submitted_bytes if backing_submitted_reasons else None
+        ),
+        "deferred_reasons": backing_deferred_reasons,
+    }
     return {
         "metrics_schema_version": max_schema_version,
         "metrics_run_id": expected_run_id,
@@ -521,6 +638,10 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "backing_admission_reasons": backing_admission_reasons,
         "sticky_store_upgrades": sticky_store_upgrades,
         "backing_deferred_reasons": backing_deferred_reasons,
+        "store_prefix_admission": store_prefix_admission,
+        "promotion_timeline": promotion_timeline,
+        "backing_execution": backing_execution,
+        "ssd_job_origins": ssd_job_origins,
         "observed_window_backing_utility": backing_utility,
         "ghost_hits": {"policy": policy_feedback.get("ghost_hit", 0)},
         "ghost_total": policy_feedback.get("ghost_hit", 0),
