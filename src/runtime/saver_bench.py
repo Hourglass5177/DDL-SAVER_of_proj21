@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import errno
 import hashlib
 import json
@@ -69,6 +70,7 @@ from src.integration.vllm.saver_workload import (
     build_hot_prefix_then_noise_workload as _build_hot_prefix_then_noise_workload,
 )
 from src.integration.vllm.metrics import SAVERMetricsCollector
+from src.runtime.adaptive_trace import load_trace
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -632,6 +634,7 @@ def _build_server_cmd(
     mlt_mode: str = "auto",
     native_cpu_ops: str = "auto",
     disable_chunked_prefill: bool = False,
+    enable_request_id_headers: bool = False,
     mlt_staging_pool_mb: float = 64.0,
     saver_ssd_gb: float | None = None,
     saver_ssd_root: str | None = None,
@@ -686,6 +689,8 @@ def _build_server_cmd(
     cmd.extend(["--max-num-seqs", str(max_num_seqs)])
     if disable_chunked_prefill:
         cmd.append("--no-enable-chunked-prefill")
+    if enable_request_id_headers:
+        cmd.append("--enable-request-id-headers")
 
     if connector_mode in ("saver", "saver-v2", "saver-v2-legacy", "saver-offload"):
         # Enable prefix caching for cached_tokens tracking in API responses.
@@ -913,6 +918,9 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         disable_chunked_prefill=bool(
             getattr(args, "disable_chunked_prefill", False)
         ),
+        enable_request_id_headers=bool(
+            getattr(args, "trace_pair_diagnostic", False)
+        ),
         mlt_staging_pool_mb=float(
             getattr(args, "mlt_staging_pool_mb", 64.0)
         ),
@@ -1020,6 +1028,9 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         ),
         "require_mlt_roundtrip": bool(
             getattr(args, "require_mlt_roundtrip", False)
+        ),
+        "trace_pair_diagnostic": bool(
+            getattr(args, "trace_pair_diagnostic", False)
         ),
         "ablation": getattr(args, "ablation", None),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1209,6 +1220,363 @@ async def _send_request(
         "output_tokens_estimated": completion_estimated,
         "prompt_tokens": ptoks,
         "cached_tokens": cached,
+    }
+
+
+async def _send_trace_pair_diagnostic_request(
+    session: aiohttp.ClientSession,
+    base_url: str,
+    *,
+    source_request_id: str,
+    prompt: str,
+    max_tokens: int,
+    model: str,
+) -> dict[str, Any]:
+    """Send one reproducible trace-pair diagnostic request.
+
+    This intentionally does not share the normal benchmark request path: the
+    diagnostic must retain its stable HTTP request ID and the complete SSE
+    response for later byte-level review.  It records no benchmark metrics.
+    """
+    payload = {
+        "model": model,
+        "prompt": prompt,
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "ignore_eos": True,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    headers = {"x-request-id": source_request_id}
+    raw_sse_bytes: list[bytes] = []
+    tokens: list[str] = []
+    cached_tokens = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    response_request_id: str | None = None
+    done_seen = False
+    sse_parse_errors: list[str] = []
+    try:
+        async with session.post(
+            f"{base_url}/v1/completions", json=payload, headers=headers
+        ) as response:
+            response_request_id = response.headers.get("x-request-id")
+            if response.status != 200:
+                error_body = await response.read()
+                return {
+                    "success": False,
+                    "source_request_id": source_request_id,
+                    "request_payload": payload,
+                    "request_headers": headers,
+                    "response_status": response.status,
+                    "response_request_id": response_request_id,
+                    **_trace_pair_sse_evidence(error_body),
+                    "output_text": None,
+                    "output_sha256": None,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cached_tokens": 0,
+                    "error": f"HTTP {response.status}",
+                }
+            async for raw_line in response.content:
+                raw_sse_bytes.append(raw_line)
+                line = raw_line.decode("utf-8", errors="replace")
+                stripped = line.strip()
+                if not stripped.startswith("data:"):
+                    continue
+                data = stripped[5:].lstrip()
+                if data == "[DONE]":
+                    done_seen = True
+                    continue
+                try:
+                    chunk = json.loads(data)
+                except json.JSONDecodeError as exc:
+                    sse_parse_errors.append(
+                        f"invalid SSE JSON: {exc.msg}"
+                    )
+                    continue
+                choices = chunk.get("choices", [])
+                if choices:
+                    text = choices[0].get("text", "")
+                    if text:
+                        tokens.append(text)
+                usage = chunk.get("usage")
+                if usage:
+                    prompt_tokens = max(
+                        prompt_tokens, int(usage.get("prompt_tokens", 0) or 0)
+                    )
+                    completion_tokens = max(
+                        completion_tokens,
+                        int(usage.get("completion_tokens", 0) or 0),
+                    )
+                    details = usage.get("prompt_tokens_details")
+                    if details:
+                        cached_tokens = max(
+                            cached_tokens,
+                            int(details.get("cached_tokens", 0) or 0),
+                        )
+    except Exception as exc:
+        raw_payload = b"".join(raw_sse_bytes)
+        return {
+            "success": False,
+            "source_request_id": source_request_id,
+            "request_payload": payload,
+            "request_headers": headers,
+            "response_status": None,
+            "response_request_id": None,
+            **_trace_pair_sse_evidence(raw_payload),
+            "output_text": None,
+            "output_sha256": None,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+    raw_payload = b"".join(raw_sse_bytes)
+    output_text = "".join(tokens)
+    if not done_seen:
+        sse_parse_errors.append("missing SSE [DONE] frame")
+    if sse_parse_errors:
+        return {
+            "success": False,
+            "source_request_id": source_request_id,
+            "request_payload": payload,
+            "request_headers": headers,
+            "response_status": 200,
+            "response_request_id": response_request_id,
+            **_trace_pair_sse_evidence(raw_payload),
+            "output_text": output_text,
+            "output_sha256": hashlib.sha256(
+                output_text.encode("utf-8")
+            ).hexdigest(),
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "cached_tokens": cached_tokens,
+            "sse_parse_errors": sse_parse_errors,
+            "error": "; ".join(sse_parse_errors),
+        }
+    return {
+        "success": True,
+        "source_request_id": source_request_id,
+        "request_payload": payload,
+        "request_headers": headers,
+        "response_status": 200,
+        "response_request_id": response_request_id,
+        **_trace_pair_sse_evidence(raw_payload),
+        "output_text": output_text,
+        "output_sha256": hashlib.sha256(output_text.encode("utf-8")).hexdigest(),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "cached_tokens": cached_tokens,
+        "sse_parse_errors": [],
+        "error": None,
+    }
+
+
+def _trace_pair_sse_evidence(raw_payload: bytes) -> dict[str, str]:
+    """Preserve raw SSE bytes as reviewable text plus lossless evidence."""
+    return {
+        "raw_sse": raw_payload.decode("utf-8", errors="replace"),
+        "raw_sse_bytes_sha256": hashlib.sha256(raw_payload).hexdigest(),
+        "raw_sse_bytes_base64": base64.b64encode(raw_payload).decode("ascii"),
+    }
+
+
+def _load_trace_pair_diagnostic_rows(
+    trace_path: str,
+    request_ids: list[str] | tuple[str, ...],
+) -> tuple[list[dict[str, Any]], dict[str, Any], Path]:
+    """Load two ordered exact-validation pairs from a versioned trace bundle."""
+    selected_ids = [str(request_id) for request_id in request_ids]
+    if len(selected_ids) != 4:
+        raise ValueError("trace-pair diagnostic requires exactly four request IDs")
+    if len(set(selected_ids)) != len(selected_ids):
+        raise ValueError("trace-pair diagnostic request IDs must be unique")
+    resolved_path = Path(trace_path).expanduser().resolve()
+    requests, manifest = load_trace(resolved_path)
+    by_id = {str(request["request_id"]): request for request in requests}
+    missing = [request_id for request_id in selected_ids if request_id not in by_id]
+    if missing:
+        raise ValueError(
+            "trace-pair diagnostic request IDs missing from trace: "
+            + ", ".join(missing)
+        )
+    selected = [by_id[request_id] for request_id in selected_ids]
+    for pair_index in range(0, 4, 2):
+        first, repeat = selected[pair_index : pair_index + 2]
+        pair_number = pair_index // 2 + 1
+        if str(first.get("prompt", "")) != str(repeat.get("prompt", "")):
+            raise ValueError(
+                f"trace-pair diagnostic pair {pair_number} prompts are not byte-identical"
+            )
+        if not first.get("prompt"):
+            raise ValueError(f"trace-pair diagnostic pair {pair_number} has an empty prompt")
+        if int(first.get("output_tokens", 0) or 0) <= 0 or int(
+            repeat.get("output_tokens", 0) or 0
+        ) <= 0:
+            raise ValueError(
+                f"trace-pair diagnostic pair {pair_number} has invalid output_tokens"
+            )
+        if int(first["output_tokens"]) != int(repeat["output_tokens"]):
+            raise ValueError(
+                f"trace-pair diagnostic pair {pair_number} has different output_tokens"
+            )
+        if first.get("validation_group") != repeat.get("validation_group"):
+            raise ValueError(
+                f"trace-pair diagnostic pair {pair_number} has different validation groups"
+            )
+        if (
+            first.get("validation_role") != "first_observation"
+            or repeat.get("validation_role") != "repeat_observation"
+        ):
+            raise ValueError(
+                f"trace-pair diagnostic pair {pair_number} is not an ordered exact pair"
+            )
+    return selected, manifest, resolved_path
+
+
+def _validate_trace_pair_diagnostic_results(
+    records: list[dict[str, Any]], connector_mode: str
+) -> dict[str, Any]:
+    """Apply strict pair equality and cache-boundary gates without metrics."""
+    if len(records) != 4:
+        raise ValueError("trace-pair diagnostic must contain exactly four responses")
+    pairs: list[dict[str, Any]] = []
+    errors = [
+        str(record.get("source_request_id", ""))
+        for record in records
+        if not record.get("success")
+    ]
+    response_request_id_mismatches = [
+        str(record.get("source_request_id", ""))
+        for record in records
+        if not record.get("source_request_id")
+        or not record.get("response_request_id")
+        or record.get("response_request_id")
+        != record.get("source_request_id")
+    ]
+    prompt_length_mismatches = [
+        str(record.get("source_request_id", ""))
+        for record in records
+        if not record.get("success")
+        or int(record.get("expected_prompt_tokens", 0) or 0) <= 0
+        or int(record.get("prompt_tokens", -1) or -1)
+        != int(record.get("expected_prompt_tokens", -1) or -1)
+    ]
+    output_length_mismatches = [
+        str(record.get("source_request_id", ""))
+        for record in records
+        if not record.get("success")
+        or int(record.get("expected_output_tokens", 0) or 0) <= 0
+        or int(record.get("completion_tokens", -1) or -1)
+        != int(record.get("expected_output_tokens", -1) or -1)
+    ]
+    for pair_index in range(0, 4, 2):
+        first, repeat = records[pair_index : pair_index + 2]
+        exact = bool(first.get("success")) and bool(repeat.get("success")) and (
+            first.get("output_text") == repeat.get("output_text")
+        )
+        pairs.append(
+            {
+                "pair_index": pair_index // 2,
+                "first_request_id": first.get("source_request_id"),
+                "repeat_request_id": repeat.get("source_request_id"),
+                "strict_output_match": exact,
+                "first_output_sha256": first.get("output_sha256"),
+                "repeat_output_sha256": repeat.get("output_sha256"),
+                "first_cached_tokens": int(first.get("cached_tokens", 0) or 0),
+                "repeat_cached_tokens": int(repeat.get("cached_tokens", 0) or 0),
+            }
+        )
+    repeat_cached = [
+        int(records[index].get("cached_tokens", 0) or 0) for index in (1, 3)
+    ]
+    if connector_mode == "apc":
+        cache_predicates = {
+            "apc_first_cached_tokens=0": all(
+                int(records[index].get("cached_tokens", 0) or 0) == 0
+                for index in (0, 2)
+            ),
+            "apc_repeat_cached_tokens>0": all(value > 0 for value in repeat_cached),
+        }
+    elif connector_mode == "native":
+        cache_predicates = {
+            "native_cached_tokens=0": all(
+                int(record.get("cached_tokens", 0) or 0) == 0
+                for record in records
+            )
+        }
+    else:
+        raise ValueError("trace-pair diagnostic supports only connector modes apc/native")
+    predicates = {
+        "request_errors=0": not errors,
+        "response_request_id_match": not response_request_id_mismatches,
+        "prompt_lengths_match": not prompt_length_mismatches,
+        "output_lengths_match": not output_length_mismatches,
+        "two_pairs_strict_output_match": all(
+            pair["strict_output_match"] for pair in pairs
+        ),
+        **cache_predicates,
+    }
+    failed = [name for name, passed in predicates.items() if not passed]
+    return {
+        "exact_match": not failed,
+        "pairs": pairs,
+        "repeat_cached_tokens": repeat_cached,
+        "request_error_ids": errors,
+        "response_request_id_mismatch_ids": response_request_id_mismatches,
+        "prompt_length_mismatch_ids": prompt_length_mismatches,
+        "output_length_mismatch_ids": output_length_mismatches,
+        "predicates": predicates,
+        "failed_predicates": failed,
+    }
+
+
+async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
+    """Replay two trace validation pairs serially for APC/native diagnosis only."""
+    prepared = getattr(args, "_trace_pair_diagnostic_input", None)
+    if prepared is None:
+        prepared = _load_trace_pair_diagnostic_rows(
+            args.diagnostic_trace_path, args.diagnostic_request_ids
+        )
+    selected, manifest, trace_path = prepared
+    served_model = _served_model_name(args)
+    timeout = aiohttp.ClientTimeout(total=600, connect=10, sock_read=300)
+    records: list[dict[str, Any]] = []
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for order, request in enumerate(selected):
+            record = await _send_trace_pair_diagnostic_request(
+                session,
+                f"http://127.0.0.1:{args.port}",
+                source_request_id=str(request["request_id"]),
+                prompt=str(request["prompt"]),
+                max_tokens=int(request["output_tokens"]),
+                model=served_model,
+            )
+            record["request_order"] = order
+            record["source_prompt_sha256"] = hashlib.sha256(
+                str(request["prompt"]).encode("utf-8")
+            ).hexdigest()
+            record["expected_output_tokens"] = int(request["output_tokens"])
+            record["expected_prompt_tokens"] = int(request["prompt_tokens"])
+            records.append(record)
+    validation = _validate_trace_pair_diagnostic_results(
+        records, args.connector_mode
+    )
+    return {
+        "schema_version": 1,
+        "diagnostic_only": True,
+        "performance_metrics": None,
+        "connector_mode": args.connector_mode,
+        "run_id": getattr(args, "_metrics_run_id", ""),
+        "trace": {
+            "path": str(trace_path),
+            "trace_sha256": manifest.get("trace_sha256"),
+            "request_ids": list(args.diagnostic_request_ids),
+        },
+        "requests": records,
+        "validation": validation,
     }
 
 
@@ -2552,6 +2920,21 @@ def _write_single_result(args: argparse.Namespace, result: dict[str, Any]) -> Pa
     return result_path
 
 
+def _write_trace_pair_diagnostic_result(
+    args: argparse.Namespace, result: dict[str, Any]
+) -> Path:
+    """Atomically write the non-performance trace-pair diagnostic artifact."""
+    output_dir = _single_result_dir(args)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    result_path = output_dir / "trace_pair_diagnostic.json"
+    temporary_path = result_path.with_suffix(result_path.suffix + ".tmp")
+    temporary_path.write_text(
+        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    os.replace(temporary_path, result_path)
+    return result_path
+
+
 def _validate_functional_evidence(
     args: argparse.Namespace, result: dict[str, Any]
 ) -> None:
@@ -3391,6 +3774,30 @@ def _parse_args():
     p.add_argument("--ablation", choices=_ABLATION_MODES, default=None,
                    help="Disable one implemented component for an ablation run")
     p.add_argument("--cpu-pressure", action="store_true")
+    p.add_argument(
+        "--trace-pair-diagnostic",
+        action="store_true",
+        help=(
+            "Replay exactly two ordered trace validation pairs for APC/native "
+            "correctness diagnosis only; never a performance benchmark"
+        ),
+    )
+    p.add_argument(
+        "--diagnostic-trace-path",
+        type=str,
+        default=None,
+        help="Versioned trace JSONL used only with --trace-pair-diagnostic",
+    )
+    p.add_argument(
+        "--diagnostic-request-ids",
+        nargs=4,
+        metavar="REQUEST_ID",
+        default=None,
+        help=(
+            "Four request IDs ordered as first/repeat, first/repeat; used only "
+            "with --trace-pair-diagnostic"
+        ),
+    )
     args = p.parse_args()
 
     # Load config (fail loudly if missing)
@@ -3422,8 +3829,108 @@ def _apply_if_none(args, attr: str, value):
         setattr(args, attr, value)
 
 
+def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
+    """Reject accidental use of the pair replay as a formal/matrix benchmark."""
+    enabled = bool(getattr(args, "trace_pair_diagnostic", False))
+    supplied_options = (
+        getattr(args, "diagnostic_trace_path", None) is not None
+        or getattr(args, "diagnostic_request_ids", None) is not None
+    )
+    if not enabled:
+        if supplied_options:
+            raise SystemExit(
+                "--diagnostic-trace-path/--diagnostic-request-ids require "
+                "--trace-pair-diagnostic"
+            )
+        return False
+    if not getattr(args, "diagnostic_trace_path", None):
+        raise SystemExit(
+            "--trace-pair-diagnostic requires --diagnostic-trace-path"
+        )
+    if not getattr(args, "diagnostic_request_ids", None):
+        raise SystemExit(
+            "--trace-pair-diagnostic requires --diagnostic-request-ids"
+        )
+    if getattr(args, "connector_mode", None) not in {"apc", "native"}:
+        raise SystemExit(
+            "--trace-pair-diagnostic supports only --connector-mode apc or native"
+        )
+    if not str(getattr(args, "output_dir", "") or "").strip():
+        raise SystemExit(
+            "--trace-pair-diagnostic requires an explicit run-scoped --output-dir"
+        )
+    output_dir = Path(str(args.output_dir)).expanduser()
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise SystemExit(
+            "--trace-pair-diagnostic requires an empty --output-dir to avoid "
+            "overwriting benchmark artifacts"
+        )
+    prohibited = (
+        "smoke",
+        "matrix",
+        "final_matrix",
+        "compression_matrix",
+        "expansion_sweep",
+        "require_offload_roundtrip",
+        "require_mlt_roundtrip",
+    )
+    enabled_prohibited = [
+        flag for flag in prohibited if bool(getattr(args, flag, False))
+    ]
+    if enabled_prohibited:
+        raise SystemExit(
+            "--trace-pair-diagnostic cannot be combined with benchmark/formal "
+            "execution flags: " + ", ".join(enabled_prohibited)
+        )
+    return True
+
+
 def main():
     args = _parse_args()
+    trace_pair_diagnostic = _validate_trace_pair_diagnostic_args(args)
+    if trace_pair_diagnostic:
+        # The trace preflight stays inside this try/finalize lifecycle: invalid
+        # input cannot start vLLM, but still leaves a failed run artifact.
+        proc: subprocess.Popen | None = None
+        result_path: Path | None = None
+        try:
+            args._trace_pair_diagnostic_input = _load_trace_pair_diagnostic_rows(
+                args.diagnostic_trace_path, args.diagnostic_request_ids
+            )
+            if not args.wsl:
+                try:
+                    import platform
+                    if "microsoft" in platform.uname().release.lower():
+                        args.wsl = True
+                except Exception:
+                    pass
+            proc = _start_server(args)
+            result = asyncio.run(_run_trace_pair_diagnostic(args))
+            result_path = _write_trace_pair_diagnostic_result(args, result)
+            validation = result.get("validation", {})
+            if validation.get("exact_match") is not True:
+                failed = validation.get("failed_predicates", [])
+                raise RuntimeError(
+                    "trace-pair diagnostic failed: " + ", ".join(failed)
+                )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            print(f"[bench] Result: {result_path}", flush=True)
+        except BaseException as exc:
+            if proc is not None:
+                _terminate_owned_server(proc)
+                proc = None
+            manifest_path = _finalize_run_artifacts(
+                args, status="failed", error=exc
+            )
+            print(f"[bench] Failure manifest: {manifest_path}", flush=True)
+            raise
+        finally:
+            if proc is not None:
+                _terminate_owned_server(proc)
+        if result_path is not None:
+            manifest_path = _finalize_run_artifacts(args, status="passed")
+            print(f"[bench] Manifest: {manifest_path}", flush=True)
+        return
 
     evidence_gate = bool(
         args.require_offload_roundtrip or args.require_mlt_roundtrip
@@ -3481,7 +3988,7 @@ def main():
         asyncio.run(_run_context_expansion_sweep(args))
         return
 
-    # Single config run
+    # Normal single-config run.
     proc: subprocess.Popen | None = None
     result_path: Path | None = None
     try:

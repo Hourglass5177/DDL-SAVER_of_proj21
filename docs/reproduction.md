@@ -61,6 +61,26 @@ reference真实命中GPU APC；结果还记录`recovery_cached_tokens`，用于�
 诊断基线是外部恢复还是冷态重算。诊断vLLM共享生命周期时使用
 `--connector-mode vllm-cpu-offload`，它不是竞品性能基线。
 
+当锁定 trace 的同 prompt 严格 digest 在 APC 或原生 CPU offload 路径失败时，可用
+`--trace-pair-diagnostic`做最小归因。它只允许`apc`或`native`，只重放两个按
+`first/repeat`顺序给出的 exact pair；服务会回显并核对`x-request-id`，同时保存原始
+SSE bytes、prompt/output SHA256、输入/输出 token 数和 APC cache 边界。输出目录必须是
+新的空 run-scoped 目录，任一门禁失败也会保留`run_status.json`和`MANIFEST.sha256`：
+
+```bash
+python src/runtime/saver_bench.py --trace-pair-diagnostic \
+  --connector-mode apc --model Qwen/Qwen3-4B \
+  --model-path /actual/model/snapshot --served-model-name qwen3-4b \
+  --diagnostic-trace-path tmp/formal-mixed-80/requests.jsonl \
+  --diagnostic-request-ids trace-00020 trace-00021 trace-00052 trace-00053 \
+  --context-len 2048 --output-len 32 --max-model-len 2336 \
+  --gpu-memory-utilization 0.4 --max-num-seqs 1 --port 19821 \
+  --output-dir tmp/apc-trace-pair-$(date +%Y%m%d-%H%M%S)
+```
+
+该入口不是吞吐或性能 benchmark，不能代替`functional_evidence_gate`，也不能据此将
+APC 现象归因于 SAVER payload；应以相同 pair 的`native`独立服务作为对照。
+
 2026-07-13 证据更正：旧 `audit-remediation-wsl-verified` 工件虽然报告 `--model Qwen/Qwen3-1.7B`，但 WSL wrapper 当时没有收到显式 `--model` 参数，EngineCore 实际加载默认 Qwen3-0.6B。其“1.7B、18/18”标签失效，不得继续作为模型级证据引用。
 
 修复runner并切换到原生OffloadingSpec主路径后，提交`a6ed2eb`的干净WSL三级压力位于`tmp/saver-offload-tier-a6ed2eb/`。实际加载Qwen3-1.7B，40/40请求、`exact_match=true`、429个完整block GPU→CPU并CPU→SSD、8个block SSD→CPU并CPU→GPU、128个external hit tokens；SSD读14,680,064 bytes、写787,218,432 bytes，`metrics_git_dirty=false`。WSL effective transfer engine为`wsl-safe-copy`，不是MLT性能证据；该结果只作为开发功能门禁，正式结果必须在原生Linux重跑。
