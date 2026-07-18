@@ -25,6 +25,11 @@ vLLM生命周期没有改变。
 6. SSD store/load完成key按timestamp建立本窗口backing复用血缘；结果标记右删失，不能
    当作长期最终价值。最终结果同时给收益、成本和Pareto关系，不合成单一排名。
 7. 默认按独立seed打乱mode顺序；支持预生成locked trace，避免开发过程反复改变测试集。
+8. 正式`mixed` trace合同已收紧为显式80条（5场景×4阶段×4角色），并在manifest写入逐cell
+   coverage：每cell同时有exact pair和same-prefix different-tail；`learn`重复A、`shift`切至B、
+   `adapt`重复B并受控回归A，多租户所有兼容identity保持tenant隔离。非诊断runner拒绝coverage
+   不足、manifest不一致或未预先锁定的mixed trace；行级prefix SHA与manifest去重prefix catalog
+   还会复核prompt真实以同一prefix开始。这是本地合同实现，不是服务或性能证据。
 
 ## 验证与证据边界
 

@@ -44,6 +44,7 @@ from src.runtime.adaptive_trace import (
     build_manifest,
     generate_trace,
     load_trace,
+    validate_formal_mixed_trace,
     write_trace_bundle,
 )
 from src.runtime.competition_metrics import (
@@ -133,6 +134,32 @@ def _prepare_trace(args: argparse.Namespace, root: Path) -> tuple[Path, dict[str
     )
     trace_path, _ = write_trace_bundle(root / "trace", requests, manifest)
     return trace_path, manifest
+
+
+def _validate_trace_contract(
+    args: argparse.Namespace,
+    requests: list[dict[str, Any]],
+    manifest: dict[str, Any],
+) -> None:
+    """Enforce the workload contract before a formal benchmark can start."""
+    if manifest.get("workload_scenario") != args.workload_scenario:
+        raise RuntimeError(
+            "trace workload scenario does not match --workload-scenario: "
+            f"{manifest.get('workload_scenario')!r} != {args.workload_scenario!r}"
+        )
+    if args.diagnostic or args.workload_scenario != "mixed":
+        return
+    coverage = validate_formal_mixed_trace(
+        requests,
+        prefix_catalog=manifest.get("prefix_catalog"),
+        require_prefix_catalog=True,
+    )
+    recorded_coverage = manifest.get("coverage")
+    if recorded_coverage != coverage:
+        raise RuntimeError(
+            "formal mixed trace manifest is missing or disagrees with the "
+            "validated composition coverage"
+        )
 
 
 def _parse_modes(raw: str) -> list[str]:
@@ -1548,7 +1575,7 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="retain multi-GiB SAVER SSD payloads after each benchmark point",
     )
-    parser.add_argument("--num-prompts", type=int, default=64)
+    parser.add_argument("--num-prompts", type=int, default=80)
     parser.add_argument(
         "--num-warmups",
         type=int,
@@ -1619,6 +1646,15 @@ def main() -> None:
         raise SystemExit("--resource-sample-interval-s must be positive")
     if not args.diagnostic and args.num_warmups != 0:
         raise SystemExit("formal online-adaptation runs require --num-warmups 0")
+    if (
+        not args.diagnostic
+        and args.workload_scenario == "mixed"
+        and not args.trace_path
+    ):
+        raise SystemExit(
+            "formal mixed runs require a pre-materialized --trace-path; "
+            "generate and review the locked 80-request JSONL/manifest first"
+        )
     modes = _parse_modes(args.modes)
     if args.mode_order_policy == "seeded":
         random.Random(args.mode_order_seed).shuffle(modes)
@@ -1637,6 +1673,10 @@ def main() -> None:
         trace_requests, verified_manifest = load_trace(trace_path)
         if verified_manifest.get("trace_sha256") != trace_manifest.get("trace_sha256"):
             raise SystemExit("trace manifest changed after materialization")
+        try:
+            _validate_trace_contract(args, trace_requests, verified_manifest)
+        except (RuntimeError, ValueError) as exc:
+            raise SystemExit(str(exc)) from exc
         args._trace_path = str(trace_path)
         args._trace_manifest = trace_manifest
         args._trace_requests = trace_requests

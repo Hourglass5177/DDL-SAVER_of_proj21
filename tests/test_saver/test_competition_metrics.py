@@ -1,4 +1,5 @@
 from argparse import Namespace
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -20,7 +21,15 @@ from experiments.run_competition_metrics import (
     _saver_physical_reuse_evidence,
     _system_overhead,
     _validate_gate,
+    _validate_trace_contract,
     _vllm_cli_command,
+    main,
+)
+from src.runtime.adaptive_trace import (
+    FORMAL_MIXED_REQUEST_COUNT,
+    build_manifest,
+    generate_trace,
+    load_trace,
 )
 from src.runtime.adaptive_metrics import (
     _cross_mode_output_equivalence,
@@ -293,6 +302,128 @@ def test_vllm_command_replays_one_custom_trace_without_shuffle(tmp_path):
     assert command[command.index("--request-id-prefix") + 1] == (
         "trace-aaaaaaaaaaaa-"
     )
+
+
+class _CharacterTokenizer:
+    name_or_path = "test-character-tokenizer"
+    vocab_size = 256
+
+    def encode(self, text, *, add_special_tokens=False):
+        del add_special_tokens
+        return [ord(character) for character in text]
+
+
+def _formal_trace_contract_fixture():
+    tokenizer = _CharacterTokenizer()
+    requests = generate_trace(
+        tokenizer,
+        scenario="mixed",
+        request_count=FORMAL_MIXED_REQUEST_COUNT,
+        context_len=256,
+        suffix_len=32,
+        output_len=8,
+        request_rate=1.0,
+        seed=42,
+    )
+    manifest = build_manifest(
+        requests,
+        tokenizer=tokenizer,
+        workload_scenario="mixed",
+        request_rate=1.0,
+        seed=42,
+        generator_commit="abc123",
+    )
+    return [request.to_dict() for request in requests], manifest
+
+
+def test_formal_mixed_runner_requires_verified_manifest_coverage():
+    requests, manifest = _formal_trace_contract_fixture()
+    args = Namespace(workload_scenario="mixed", diagnostic=False)
+
+    _validate_trace_contract(args, requests, manifest)
+    manifest["coverage"] = {"formal_mixed": True}
+    with pytest.raises(RuntimeError, match="coverage"):
+        _validate_trace_contract(args, requests, manifest)
+
+
+def test_formal_mixed_runner_verifies_cataloged_prompt_prefixes():
+    requests, manifest = _formal_trace_contract_fixture()
+    shared_tail = next(
+        request for request in requests if request["workload_role"] == "shared_tail"
+    )
+    shared_tail["prompt"] = "tampered shared-tail prompt"
+
+    with pytest.raises(ValueError, match="does not begin with cataloged prefix"):
+        _validate_trace_contract(
+            Namespace(workload_scenario="mixed", diagnostic=False),
+            requests,
+            manifest,
+        )
+
+    requests, manifest = _formal_trace_contract_fixture()
+    manifest.pop("prefix_catalog")
+    with pytest.raises(ValueError, match="lacks a prefix catalog"):
+        _validate_trace_contract(
+            Namespace(workload_scenario="mixed", diagnostic=False),
+            requests,
+            manifest,
+        )
+
+    requests, manifest = _formal_trace_contract_fixture()
+    manifest["prefix_catalog"] = []
+    with pytest.raises(ValueError, match="prefix catalog must be a JSON object"):
+        _validate_trace_contract(
+            Namespace(workload_scenario="mixed", diagnostic=False),
+            requests,
+            manifest,
+        )
+
+
+def test_legacy_trace_without_workload_role_stays_diagnostic_only(tmp_path):
+    requests, manifest = _formal_trace_contract_fixture()
+    requests[0].pop("workload_role")
+    payload = b"".join(
+        (
+            json.dumps(request, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        for request in requests
+    )
+    trace_path = tmp_path / "requests.jsonl"
+    manifest_path = tmp_path / "manifest.json"
+    trace_path.write_bytes(payload)
+    manifest["trace_sha256"] = hashlib.sha256(payload).hexdigest()
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    loaded, loaded_manifest = load_trace(trace_path, manifest_path)
+    assert "workload_role" not in loaded[0]
+    _validate_trace_contract(
+        Namespace(workload_scenario="mixed", diagnostic=True),
+        loaded,
+        loaded_manifest,
+    )
+    with pytest.raises(ValueError, match="lacks required fields: workload_role"):
+        _validate_trace_contract(
+            Namespace(workload_scenario="mixed", diagnostic=False),
+            loaded,
+            loaded_manifest,
+        )
+
+
+def test_formal_mixed_runner_requires_prematerialized_trace(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_competition_metrics.py",
+            "--model-path",
+            "/model",
+            "--output-root",
+            str(tmp_path / "result"),
+        ],
+    )
+
+    with pytest.raises(SystemExit, match="pre-materialized --trace-path"):
+        main()
 
 
 def _trace_result_fixture(outputs=("same", "same", "other", "other")):

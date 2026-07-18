@@ -172,7 +172,20 @@ workload后最多轮询12秒，正式LMCache point至少等待11秒；立即抓�
 系统语义定点校准：SAVER必须通过`functional_evidence_gate`并包含SSD load和
 CPU→GPU延迟，LMCache必须有physical retrieve，APC必须有cached token，native必须
 显式关闭APC且cached token为0。资格结果的延迟和吞吐不能相互比较；正式公平性由
-下述编排器对所有模式统一模型、GPU预算、CPU预算、trace、到达率和SLO保证。随后运行：
+下述编排器对所有模式统一模型、GPU预算、CPU预算、trace、到达率和SLO保证。先在目标
+原生Linux环境冻结并审阅正式mixed trace：
+
+```bash
+python experiments/generate_adaptive_trace.py \
+  --model-path /actual/model/snapshot \
+  --output-dir tmp/formal-mixed-80 \
+  --scenario mixed --num-prompts 80 \
+  --context-len 2048 --suffix-len 128 --output-len 32 --seed 42
+```
+
+确认`manifest.json`的`coverage.formal_mixed=true`、每个phase/scenario cell均为四条且SHA256
+已记录后，再运行；同时应保留manifest的去重`prefix_catalog`，正式runner会以行级
+`prefix_sha256`和catalog原文复核共享prefix，而非信任可篡改的group标签：
 
 ```bash
 python experiments/run_competition_metrics.py \
@@ -185,6 +198,7 @@ python experiments/run_competition_metrics.py \
   --gate-result apc=/path/apc/single_result.json \
   --gate-result native=/path/native/single_result.json \
   --workload-scenario mixed \
+  --trace-path tmp/formal-mixed-80/requests.jsonl --num-prompts 80 \
   --context-len 2048 --output-len 32 \
   --ttft-slo-ms 1000 --e2e-slo-ms 5000
 ```
@@ -194,7 +208,11 @@ python experiments/run_competition_metrics.py \
 多轮对话、Agent工具调用、代码扫描和多租户；也可分别传`rag`、`conversation`、`agent`、
 `code_scan`或`multi_tenant`。每个请求记录phase、session、tenant、prefix group、实测token、
 正确性组和归一化Poisson arrival offset。全部模式必须使用同一trace SHA256；正式final trace
-可先用`experiments/generate_adaptive_trace.py`生成，再通过`--trace-path`锁定。
+固定为80条（5场景×4阶段×4角色）：每个cell都有首次主请求、同prompt重放、同prefix不同tail和
+phase控制请求；`learn`重复A、`shift`引入B、`adapt`重复B并受控回归A。多租户的配对、共享
+prefix和A回归均保持tenant隔离。正式mixed必须预先用`experiments/generate_adaptive_trace.py`
+生成并以`--trace-path`锁定；runner拒绝未验证的coverage、缺manifest或非80条trace。8至16条
+mixed只允许`--diagnostic`，仅用于loader、数组、资源和策略关联，不产生goodput或性能结论。
 vLLM 0.23的custom dataset加载器依赖`pandas`；应安装当前`requirements.txt`，启动前用
 小trace做加载检查，不能等模型服务启动后才把缺依赖误判为数据面故障。
 
