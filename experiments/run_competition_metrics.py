@@ -32,6 +32,7 @@ if str(REPO) not in sys.path:
 
 from src.runtime.adaptive_metrics import (
     _analyze_trace_outputs,
+    _apply_cross_mode_output_diagnostics,
     _boundary_points,
     _cross_mode_output_equivalence,
     _median_point_fields,
@@ -914,7 +915,7 @@ def _run_goodput_point(
             and slo_fraction >= args.slo_success_fraction
             and keeps_up
             and physical
-            and trace_analysis["passed"]
+            and trace_analysis["integrity_passed"]
             and policy_attribution["passed"]
             and (resource_valid or getattr(args, "diagnostic", False))
         )
@@ -927,11 +928,10 @@ def _run_goodput_point(
             reasons.append(f"achieved/offered={throughput / offered_rps:.4f}")
         if physical_reason:
             reasons.append(physical_reason)
-        if not trace_analysis["passed"]:
+        if not trace_analysis["integrity_passed"]:
             reasons.append(
-                "trace output validation failed: "
+                "trace integrity validation failed: "
                 f"pairs={trace_analysis['validation_pair_count']}, "
-                f"mismatches={trace_analysis['validation_mismatch_count']}, "
                 f"input_length_mismatches="
                 f"{trace_analysis['input_length_mismatch_count']}, "
                 f"output_length_mismatches="
@@ -1145,11 +1145,7 @@ def run_throughput(args: argparse.Namespace, modes: list[str], root: Path) -> di
     output_equivalence = _cross_mode_output_equivalence(
         mode_summaries, all_points, args.throughput_baseline
     )
-    for mode, summary in mode_summaries.items():
-        correctness = output_equivalence.get("modes", {}).get(mode, {})
-        summary["cross_mode_output_equivalence"] = correctness
-        summary["evidence_valid"] = correctness.get("passed") is True
-        summary["headline_improvement_valid"] = summary["evidence_valid"]
+    _apply_cross_mode_output_diagnostics(mode_summaries, output_equivalence)
     return {
         "modes": mode_summaries,
         "points": all_points,

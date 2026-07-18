@@ -14,9 +14,10 @@ vLLM生命周期没有改变。
    tokenizer、sampling、来源/许可证和SHA256。
 2. 正式goodput统一回放custom dataset，关闭显式warmup；原生no-APC重算校准仍使用独立
    冷前缀，避免复用trace污染画像。
-3. 每个point把vLLM detailed result绑定到trace，要求相同prompt输出digest一致；边界结果
-   再与指定baseline逐请求比较。该项是用户可见语义guardrail，不替代同缓存边界GPU
-   reference功能门禁。请求错误、缺数组或缺观测组都不能通过。
+3. 每个point把vLLM detailed result绑定到trace，要求请求错误为零、数组与长度完整；同缓存
+   边界的输出digest严格一致。cold完整prefill与cached/open-tail、或不同RPS/动态batch的
+   跨模式digest差异保留为数值路径诊断，不自动否决性能点，也不替代同缓存边界GPU reference
+   功能门禁。请求错误、缺数组或缺观测组都不能通过。
 4. 正式窗口采集CPU core-seconds、raw/配额归一利用率、p50/p95、RSS、GPU进程显存、
    NVML可用时的进程SM利用率、process I/O、启动时间和采样器自身duty。资源不可用时
    正式point失败；请求结束后的遥测settle不计入请求性能或资源窗口。

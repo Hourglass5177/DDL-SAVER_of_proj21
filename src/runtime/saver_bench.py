@@ -1445,11 +1445,19 @@ def _load_trace_pair_diagnostic_rows(
 
 
 def _validate_trace_pair_diagnostic_results(
-    records: list[dict[str, Any]], connector_mode: str
+    records: list[dict[str, Any]],
+    connector_mode: str,
+    diagnostic_mode: str = "cross-boundary",
 ) -> dict[str, Any]:
-    """Apply strict pair equality and cache-boundary gates without metrics."""
-    if len(records) != 4:
-        raise ValueError("trace-pair diagnostic must contain exactly four responses")
+    """Validate an isolated cache-boundary diagnostic without performance claims."""
+    if diagnostic_mode not in {"cross-boundary", "same-boundary"}:
+        raise ValueError("unsupported trace-pair diagnostic mode")
+    expected_records = 4 if diagnostic_mode == "cross-boundary" else 6
+    if len(records) != expected_records:
+        raise ValueError(
+            "trace-pair diagnostic must contain exactly "
+            f"{expected_records} responses for {diagnostic_mode} mode"
+        )
     pairs: list[dict[str, Any]] = []
     errors = [
         str(record.get("source_request_id", ""))
@@ -1480,56 +1488,142 @@ def _validate_trace_pair_diagnostic_results(
         or int(record.get("completion_tokens", -1) or -1)
         != int(record.get("expected_output_tokens", -1) or -1)
     ]
-    for pair_index in range(0, 4, 2):
-        first, repeat = records[pair_index : pair_index + 2]
-        exact = bool(first.get("success")) and bool(repeat.get("success")) and (
-            first.get("output_text") == repeat.get("output_text")
-        )
-        pairs.append(
-            {
-                "pair_index": pair_index // 2,
-                "first_request_id": first.get("source_request_id"),
-                "repeat_request_id": repeat.get("source_request_id"),
-                "strict_output_match": exact,
-                "first_output_sha256": first.get("output_sha256"),
-                "repeat_output_sha256": repeat.get("output_sha256"),
-                "first_cached_tokens": int(first.get("cached_tokens", 0) or 0),
-                "repeat_cached_tokens": int(repeat.get("cached_tokens", 0) or 0),
-            }
-        )
-    repeat_cached = [
-        int(records[index].get("cached_tokens", 0) or 0) for index in (1, 3)
-    ]
-    if connector_mode == "apc":
-        cache_predicates = {
-            "apc_first_cached_tokens=0": all(
-                int(records[index].get("cached_tokens", 0) or 0) == 0
-                for index in (0, 2)
-            ),
-            "apc_repeat_cached_tokens>0": all(value > 0 for value in repeat_cached),
-        }
-    elif connector_mode == "native":
-        cache_predicates = {
-            "native_cached_tokens=0": all(
-                int(record.get("cached_tokens", 0) or 0) == 0
-                for record in records
+    if diagnostic_mode == "cross-boundary":
+        for pair_index in range(0, 4, 2):
+            first, repeat = records[pair_index : pair_index + 2]
+            exact = bool(first.get("success")) and bool(repeat.get("success")) and (
+                first.get("output_text") == repeat.get("output_text")
             )
+            pairs.append(
+                {
+                    "pair_index": pair_index // 2,
+                    "first_request_id": first.get("source_request_id"),
+                    "repeat_request_id": repeat.get("source_request_id"),
+                    "strict_output_match": exact,
+                    "first_output_sha256": first.get("output_sha256"),
+                    "repeat_output_sha256": repeat.get("output_sha256"),
+                    "first_cached_tokens": int(first.get("cached_tokens", 0) or 0),
+                    "repeat_cached_tokens": int(repeat.get("cached_tokens", 0) or 0),
+                }
+            )
+        repeat_cached = [
+            int(records[index].get("cached_tokens", 0) or 0) for index in (1, 3)
+        ]
+        if connector_mode == "apc":
+            cache_predicates = {
+                "apc_first_cached_tokens=0": all(
+                    int(records[index].get("cached_tokens", 0) or 0) == 0
+                    for index in (0, 2)
+                ),
+                "apc_repeat_cached_tokens>0": all(value > 0 for value in repeat_cached),
+            }
+        elif connector_mode == "native":
+            cache_predicates = {
+                "native_cached_tokens=0": all(
+                    int(record.get("cached_tokens", 0) or 0) == 0
+                    for record in records
+                )
+            }
+        else:
+            raise ValueError(
+                "trace-pair diagnostic supports only connector modes apc/native"
+            )
+        output_predicate = "two_pairs_strict_output_match"
+        output_passed = all(pair["strict_output_match"] for pair in pairs)
+        same_boundary = {
+            "available": False,
+            "passed": None,
+            "authority": "not_applicable",
+            "reason": (
+                "cross-boundary mode compares full prefill with cached open-tail "
+                "execution and cannot validate payload correctness"
+            ),
         }
     else:
-        raise ValueError("trace-pair diagnostic supports only connector modes apc/native")
+        for triple_index in range(0, 6, 3):
+            primer, reference, candidate = records[triple_index : triple_index + 3]
+            exact = (
+                bool(reference.get("success"))
+                and bool(candidate.get("success"))
+                and reference.get("output_text") == candidate.get("output_text")
+            )
+            pairs.append(
+                {
+                    "pair_index": triple_index // 3,
+                    "primer_request_id": primer.get("source_request_id"),
+                    "reference_request_id": reference.get("source_request_id"),
+                    "candidate_request_id": candidate.get("source_request_id"),
+                    "strict_output_match": exact,
+                    "primer_cached_tokens": int(primer.get("cached_tokens", 0) or 0),
+                    "reference_cached_tokens": int(
+                        reference.get("cached_tokens", 0) or 0
+                    ),
+                    "candidate_cached_tokens": int(
+                        candidate.get("cached_tokens", 0) or 0
+                    ),
+                    "reference_output_sha256": reference.get("output_sha256"),
+                    "candidate_output_sha256": candidate.get("output_sha256"),
+                }
+            )
+        repeat_cached = [
+            int(records[index].get("cached_tokens", 0) or 0)
+            for index in (1, 2, 4, 5)
+        ]
+        if connector_mode == "apc":
+            cache_predicates = {
+                "apc_primers_cached_tokens=0": all(
+                    int(records[index].get("cached_tokens", 0) or 0) == 0
+                    for index in (0, 3)
+                ),
+                "apc_reference_candidate_cached_tokens>0": all(
+                    value > 0 for value in repeat_cached
+                ),
+                "apc_reference_candidate_boundary_equal": all(
+                    pair["reference_cached_tokens"]
+                    == pair["candidate_cached_tokens"]
+                    for pair in pairs
+                ),
+            }
+        elif connector_mode == "native":
+            cache_predicates = {
+                "native_cached_tokens=0": all(
+                    int(record.get("cached_tokens", 0) or 0) == 0
+                    for record in records
+                )
+            }
+        else:
+            raise ValueError(
+                "trace-pair diagnostic supports only connector modes apc/native"
+            )
+        output_predicate = "two_same_boundary_pairs_strict_output_match"
+        output_passed = all(pair["strict_output_match"] for pair in pairs)
+        same_boundary = {
+            "available": True,
+            "passed": None,
+            "authority": "apc_same_boundary_diagnostic",
+            "reason": "reference and candidate reuse the same logical cached boundary",
+        }
     predicates = {
         "request_errors=0": not errors,
         "response_request_id_match": not response_request_id_mismatches,
         "prompt_lengths_match": not prompt_length_mismatches,
         "output_lengths_match": not output_length_mismatches,
-        "two_pairs_strict_output_match": all(
-            pair["strict_output_match"] for pair in pairs
-        ),
+        output_predicate: output_passed,
         **cache_predicates,
     }
     failed = [name for name, passed in predicates.items() if not passed]
+    if same_boundary["available"]:
+        same_boundary["passed"] = not failed
     return {
+        # ``exact_match`` is retained for historical diagnostic artifacts.  It is
+        # only authoritative for an explicit same-boundary run.
         "exact_match": not failed,
+        "diagnostic_mode": diagnostic_mode,
+        "diagnostic_only": True,
+        "authoritative_payload_correctness": diagnostic_mode == "same-boundary",
+        "performance_eligibility": None,
+        "diagnostic_passed": not failed,
+        "same_boundary_correctness": same_boundary,
         "pairs": pairs,
         "repeat_cached_tokens": repeat_cached,
         "request_error_ids": errors,
@@ -1552,17 +1646,50 @@ async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]
     served_model = _served_model_name(args)
     timeout = aiohttp.ClientTimeout(total=600, connect=10, sock_read=300)
     records: list[dict[str, Any]] = []
+    diagnostic_mode = getattr(args, "trace_pair_diagnostic_mode", "cross-boundary")
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        for order, request in enumerate(selected):
+        replays: list[tuple[dict[str, Any], str, str]] = []
+        if diagnostic_mode == "cross-boundary":
+            replays = [
+                (request, str(request["request_id"]), "observation")
+                for request in selected
+            ]
+        elif diagnostic_mode == "same-boundary":
+            for pair_index in range(0, len(selected), 2):
+                primer, replay = selected[pair_index : pair_index + 2]
+                replays.extend(
+                    [
+                        (
+                            primer,
+                            f"{primer['request_id']}:primer",
+                            "primer",
+                        ),
+                        (
+                            replay,
+                            f"{replay['request_id']}:reference",
+                            "reference",
+                        ),
+                        (
+                            replay,
+                            f"{replay['request_id']}:candidate",
+                            "candidate",
+                        ),
+                    ]
+                )
+        else:
+            raise ValueError("unsupported trace-pair diagnostic mode")
+        for order, (request, request_id, role) in enumerate(replays):
             record = await _send_trace_pair_diagnostic_request(
                 session,
                 f"http://127.0.0.1:{args.port}",
-                source_request_id=str(request["request_id"]),
+                source_request_id=request_id,
                 prompt=str(request["prompt"]),
                 max_tokens=int(request["output_tokens"]),
                 model=served_model,
             )
             record["request_order"] = order
+            record["source_trace_request_id"] = str(request["request_id"])
+            record["diagnostic_role"] = role
             record["source_prompt_sha256"] = hashlib.sha256(
                 str(request["prompt"]).encode("utf-8")
             ).hexdigest()
@@ -1570,13 +1697,16 @@ async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]
             record["expected_prompt_tokens"] = int(request["prompt_tokens"])
             records.append(record)
     validation = _validate_trace_pair_diagnostic_results(
-        records, args.connector_mode
+        records,
+        args.connector_mode,
+        getattr(args, "trace_pair_diagnostic_mode", "cross-boundary"),
     )
     return {
         "schema_version": 1,
         "diagnostic_only": True,
         "performance_metrics": None,
         "connector_mode": args.connector_mode,
+        "diagnostic_mode": diagnostic_mode,
         "run_id": getattr(args, "_metrics_run_id", ""),
         "trace": {
             "path": str(trace_path),
@@ -3786,8 +3916,17 @@ def _parse_args():
         "--trace-pair-diagnostic",
         action="store_true",
         help=(
-            "Replay exactly two ordered trace validation pairs for APC/native "
-            "correctness diagnosis only; never a performance benchmark"
+            "Replay two ordered trace validation pairs for APC/native numerical "
+            "or same-boundary diagnosis only; never a performance benchmark"
+        ),
+    )
+    p.add_argument(
+        "--trace-pair-diagnostic-mode",
+        choices=["cross-boundary", "same-boundary"],
+        default="cross-boundary",
+        help=(
+            "cross-boundary compares cold prefill with cached reuse as a numerical "
+            "diagnostic; same-boundary replays primer/reference/candidate triples"
         ),
     )
     p.add_argument(
@@ -3802,8 +3941,8 @@ def _parse_args():
         metavar="REQUEST_ID",
         default=None,
         help=(
-            "Four request IDs ordered as first/repeat, first/repeat; used only "
-            "with --trace-pair-diagnostic"
+            "Four request IDs ordered as first/repeat, first/repeat; same-boundary "
+            "mode derives primer/reference/candidate replays from each pair"
         ),
     )
     p.add_argument(
@@ -3849,10 +3988,12 @@ def _apply_if_none(args, attr: str, value):
 def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
     """Reject accidental use of the pair replay as a formal/matrix benchmark."""
     enabled = bool(getattr(args, "trace_pair_diagnostic", False))
+    diagnostic_mode = getattr(args, "trace_pair_diagnostic_mode", "cross-boundary")
     supplied_options = (
         getattr(args, "diagnostic_trace_path", None) is not None
         or getattr(args, "diagnostic_request_ids", None) is not None
         or getattr(args, "diagnostic_attention_backend", None) is not None
+        or diagnostic_mode != "cross-boundary"
     )
     if not enabled:
         if supplied_options:
@@ -3863,6 +4004,10 @@ def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
             )
         return False
     attention_backend = getattr(args, "diagnostic_attention_backend", None)
+    if diagnostic_mode not in {"cross-boundary", "same-boundary"}:
+        raise SystemExit(
+            "--trace-pair-diagnostic-mode must be cross-boundary or same-boundary"
+        )
     if attention_backend not in {None, "TRITON_ATTN"}:
         raise SystemExit(
             "--diagnostic-attention-backend supports only TRITON_ATTN"

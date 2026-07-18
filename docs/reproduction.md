@@ -61,11 +61,13 @@ reference真实命中GPU APC；结果还记录`recovery_cached_tokens`，用于�
 诊断基线是外部恢复还是冷态重算。诊断vLLM共享生命周期时使用
 `--connector-mode vllm-cpu-offload`，它不是竞品性能基线。
 
-当锁定 trace 的同 prompt 严格 digest 在 APC 或原生 CPU offload 路径失败时，可用
-`--trace-pair-diagnostic`做最小归因。它只允许`apc`或`native`，只重放两个按
-`first/repeat`顺序给出的 exact pair；服务会回显并核对`x-request-id`，同时保存原始
-SSE bytes、prompt/output SHA256、输入/输出 token 数和 APC cache 边界。输出目录必须是
-新的空 run-scoped 目录，任一门禁失败也会保留`run_status.json`和`MANIFEST.sha256`：
+当锁定 trace 的同 prompt 摘要在 APC 或原生 CPU offload 路径出现差异时，可用
+`--trace-pair-diagnostic`做最小归因。默认`cross-boundary`模式重放两个按
+`first/repeat`顺序给出的 exact pair；它比较完整 cold prefill 与 APC 命中后重算开放 tail，
+只能报告数值路径敏感性，不能判定 payload、APC 或 SAVER 正确性。服务会回显并核对
+`x-request-id`，同时保存原始 SSE bytes、prompt/output SHA256、输入/输出 token 数和
+APC cache 边界。输出目录必须是新的空 run-scoped 目录，诊断发现差异时也会保留
+`run_status.json`和`MANIFEST.sha256`：
 
 ```bash
 python src/runtime/saver_bench.py --trace-pair-diagnostic \
@@ -79,7 +81,11 @@ python src/runtime/saver_bench.py --trace-pair-diagnostic \
 ```
 
 该入口不是吞吐或性能 benchmark，不能代替`functional_evidence_gate`，也不能据此将
-APC 现象归因于 SAVER payload；应以相同 pair 的`native`独立服务作为对照。
+APC 现象归因于 SAVER payload；应以相同 pair 的`native`独立服务作为对照。只有
+`--trace-pair-diagnostic-mode same-boundary`的`primer -> reference -> candidate`三段重放，
+且 reference/candidate 具有相同的正 APC cache 边界并严格输出一致时，才构成 APC
+同边界正确性诊断。SAVER 的权威功能正确性仍是 GPU APC reference 与 external recovery
+之间的同逻辑边界对照。
 只有在架构审查后定位 attention backend 时，才可在两种 connector 的同一 pair 命令都追加
 `--diagnostic-attention-backend TRITON_ATTN`，并从`server.log`确认实际 backend。它仅用于
 区分数值执行路径，不能设为默认或报告为修复/性能收益。
@@ -240,9 +246,12 @@ vLLM 0.23的custom dataset加载器依赖`pandas`；应安装当前`requirements
 小trace做加载检查，不能等模型服务启动后才把缺依赖误判为数据面故障。
 
 正式point使用显式TTFT/E2E SLO，先指数扩大RPS再二分搜索，最终边界重复两次。每个point
-必须具有完整detailed result、同prompt输出digest配对、同窗口进程树资源采样；任一缺失均
-失败。最后一个请求完成后立即封口性能和资源窗口，LMCache等为发布遥测而等待的settle在
-窗口外执行。跨模式还会按request ID与配对baseline比较输出digest。SAVER性能点必须出现physical
+必须具有完整detailed result、锁定trace/request ID绑定、零请求错误、输入输出长度一致和
+同窗口进程树资源采样；任一缺失均失败。cold/full-prefill 与 cached/open-tail、以及不同
+RPS/动态batch的跨模式摘要差异只记录为`numerical_path_diagnostic`，不否决性能点；相同
+缓存边界的严格输出一致性继续由功能和容量门禁负责。最后一个请求完成后立即封口性能和资源窗口，
+LMCache等为发布遥测而等待的settle在窗口外执行。跨模式仍按request ID检查集合完整性并保留
+摘要差异。SAVER性能点必须出现physical
 external-hit token，并同时存在本轮真实GPU→CPU
 保存或SSD promotion；restart专项允许复用上一服务已发布的payload，不强制本轮重复保存。
 `point_result.json.saver_physical_reuse`进一步记录`reuse_tier`和

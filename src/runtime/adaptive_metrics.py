@@ -186,18 +186,45 @@ def _analyze_trace_outputs(
                 ),
             }
         )
+    integrity_passed = bool(
+        validation_pairs > 0
+        and not error_request_ids
+        and not input_length_mismatches
+        and not output_length_mismatches
+    )
+    numerical_path_diagnostic = {
+        "available": validation_pairs > 0,
+        "scope": (
+            "cold/full-prefill versus cache-hit/open-tail output comparison; "
+            "not a payload correctness oracle"
+        ),
+        "pair_count": validation_pairs,
+        "mismatch_count": len(validation_mismatches),
+        "mismatch_request_ids": validation_mismatches,
+        "strict_output_match": not validation_mismatches,
+        "classification": (
+            "observed" if validation_mismatches else "not_observed"
+        ),
+    }
     return {
         "scope": (
-            "deterministic same-prompt semantic consistency; functional gate remains "
-            "the payload-recovery correctness authority"
+            "trace/result integrity for serving goodput; payload recovery remains "
+            "authoritative only at an equivalent cache boundary"
         ),
-        "passed": bool(
-            validation_pairs > 0
-            and not validation_mismatches
-            and not error_request_ids
-            and not input_length_mismatches
-            and not output_length_mismatches
-        ),
+        # Keep ``passed`` as an integrity alias for existing result consumers.  A
+        # cold-to-cached digest mismatch is retained below as a diagnostic because
+        # the two requests need not execute the same numerical path.
+        "passed": integrity_passed,
+        "integrity_passed": integrity_passed,
+        "same_boundary_correctness": {
+            "available": False,
+            "passed": None,
+            "reason": (
+                "vllm bench detailed results do not expose a per-request cache "
+                "boundary; functional and capacity gates provide this evidence"
+            ),
+        },
+        "numerical_path_diagnostic": numerical_path_diagnostic,
         "error_request_count": len(error_request_ids),
         "error_request_ids": error_request_ids,
         "validation_pair_count": validation_pairs,
@@ -421,11 +448,18 @@ def _cross_mode_output_equivalence(
     all_points: dict[str, list[dict[str, Any]]],
     baseline_mode: str,
 ) -> dict[str, Any]:
+    """Report, but never validate, cross-mode output digest differences.
+
+    Each mode's sustainable boundary can use a different RPS and dynamic batching
+    pattern.  These output hashes are still valuable audit evidence, but cannot
+    establish equivalent-cache-boundary payload correctness.
+    """
     baseline_rate = mode_summaries.get(baseline_mode, {}).get("max_sustainable_rps")
     baseline_points = _boundary_points(all_points.get(baseline_mode, []), baseline_rate)
     if not baseline_points:
         return {
             "available": False,
+            "diagnostic_only": True,
             "reason": f"baseline {baseline_mode} has no passing boundary point",
             "baseline_mode": baseline_mode,
             "modes": {},
@@ -436,6 +470,11 @@ def _cross_mode_output_equivalence(
     baseline_ids = set(baseline_outputs)
     result: dict[str, Any] = {
         "available": bool(baseline_outputs),
+        "diagnostic_only": True,
+        "scope": (
+            "cross-mode boundary-point digest comparison; it does not validate "
+            "payload correctness or formal performance evidence"
+        ),
         "reason": "" if baseline_outputs else "baseline lacks detailed output digests",
         "baseline_mode": baseline_mode,
         "modes": {},
@@ -471,8 +510,37 @@ def _cross_mode_output_equivalence(
                 and set(outputs) == baseline_ids
                 and not mismatches
             ),
+            "comparison_complete": bool(baseline_ids)
+            and set(outputs) == baseline_ids,
+            "strict_output_match": not mismatches,
+            "classification": "observed" if mismatches else "not_observed",
         }
     return result
+
+
+def _apply_cross_mode_output_diagnostics(
+    mode_summaries: dict[str, Any], output_diagnostic: dict[str, Any]
+) -> None:
+    """Attach diagnostic hashes without treating numerical divergence as failure.
+
+    A formal throughput boundary remains comparable only when every mode returned
+    the locked request set. Its output digest may legitimately differ when its
+    rate or cache execution boundary differs from the baseline, so that signal is
+    retained as a warning rather than an evidence veto.
+    """
+    diagnostics = output_diagnostic.get("modes", {})
+    for mode, summary in mode_summaries.items():
+        diagnostic = diagnostics.get(mode, {})
+        summary["cross_mode_output_equivalence"] = diagnostic
+        summary["cross_mode_output_digest_diagnostic"] = {
+            **diagnostic,
+            "diagnostic_only": True,
+        }
+        summary["evidence_valid"] = bool(
+            summary.get("max_sustainable_rps") is not None
+            and diagnostic.get("comparison_complete") is True
+        )
+        summary["headline_improvement_valid"] = summary["evidence_valid"]
 
 
 def _pareto_relations(mode_summaries: dict[str, Any]) -> dict[str, Any]:

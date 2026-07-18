@@ -69,6 +69,7 @@ def _diagnostic_args(**overrides):
         "diagnostic_trace_path": "trace.jsonl",
         "diagnostic_request_ids": ["first-a", "repeat-a", "first-b", "repeat-b"],
         "diagnostic_attention_backend": None,
+        "trace_pair_diagnostic_mode": "cross-boundary",
         "connector_mode": "apc",
         "output_dir": "tmp/run",
         "smoke": False,
@@ -332,6 +333,10 @@ def test_trace_pair_diagnostic_compares_pairs_and_cache_boundaries():
 
     apc = saver_bench._validate_trace_pair_diagnostic_results(records, "apc")
     assert apc["exact_match"] is True
+    assert apc["diagnostic_only"] is True
+    assert apc["authoritative_payload_correctness"] is False
+    assert apc["performance_eligibility"] is None
+    assert apc["same_boundary_correctness"]["available"] is False
     assert apc["predicates"]["response_request_id_match"] is True
     assert apc["predicates"]["prompt_lengths_match"] is True
     assert apc["predicates"]["apc_first_cached_tokens=0"] is True
@@ -379,6 +384,66 @@ def test_trace_pair_diagnostic_compares_pairs_and_cache_boundaries():
     )
     assert first_cache_result["exact_match"] is False
     assert first_cache_result["predicates"]["apc_first_cached_tokens=0"] is False
+
+
+def test_trace_pair_same_boundary_requires_equal_cached_reference_and_candidate():
+    records = []
+    for label in ("a", "b"):
+        for role, cached_tokens, output in (
+            ("primer", 0, label),
+            ("reference", 8, label),
+            ("candidate", 8, label),
+        ):
+            records.append(
+                {
+                    "success": True,
+                    "source_request_id": f"{label}:{role}",
+                    "response_request_id": f"{label}:{role}",
+                    "output_text": output,
+                    "output_sha256": f"{label}-{role}",
+                    "cached_tokens": cached_tokens,
+                    "prompt_tokens": 2,
+                    "expected_prompt_tokens": 2,
+                    "completion_tokens": 3,
+                    "expected_output_tokens": 3,
+                }
+            )
+
+    result = saver_bench._validate_trace_pair_diagnostic_results(
+        records, "apc", "same-boundary"
+    )
+
+    assert result["exact_match"] is True
+    assert result["authoritative_payload_correctness"] is True
+    assert result["same_boundary_correctness"] == {
+        "available": True,
+        "passed": True,
+        "authority": "apc_same_boundary_diagnostic",
+        "reason": "reference and candidate reuse the same logical cached boundary",
+    }
+    assert result["predicates"]["apc_reference_candidate_boundary_equal"] is True
+
+    different_boundary = [*records]
+    different_boundary[2] = {**different_boundary[2], "cached_tokens": 4}
+    boundary_result = saver_bench._validate_trace_pair_diagnostic_results(
+        different_boundary, "apc", "same-boundary"
+    )
+    assert boundary_result["exact_match"] is False
+    assert boundary_result["same_boundary_correctness"]["passed"] is False
+    assert (
+        boundary_result["predicates"]["apc_reference_candidate_boundary_equal"]
+        is False
+    )
+
+    different_output = [*records]
+    different_output[5] = {**different_output[5], "output_text": "different"}
+    output_result = saver_bench._validate_trace_pair_diagnostic_results(
+        different_output, "apc", "same-boundary"
+    )
+    assert output_result["exact_match"] is False
+    assert "two_same_boundary_pairs_strict_output_match" in output_result[
+        "failed_predicates"
+    ]
 
 
 def test_trace_pair_diagnostic_persists_trace_token_expectations(

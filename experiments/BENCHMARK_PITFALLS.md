@@ -798,7 +798,8 @@ run-scoped所有权与清理证据；没有精确归属时宁可停止并报告�
 - 用本地tokenizer一次物化custom JSONL和manifest，记录场景、phase、身份、token分布、
   内容来源、sampling和SHA256，所有mode固定顺序回放同一文件；
 - 正式point零显式warmup，同时保存vLLM detailed arrays并按trace request ID绑定；
-- 相同prompt的首次/重复观测输出digest必须一致，最终边界还与指定baseline逐请求对账；
+- 相同缓存边界的reference/recovery输出digest必须一致；cold完整prefill与cached/open-tail、
+  或不同RPS跨模式的摘要差异只保留为数值路径诊断，最终边界仍逐请求核对请求集合；
 - workload窗口内启动进程树采样，记录CPU core-seconds、配额归一利用率、RSS、GPU显存、
   可用时的NVML进程utilization、process I/O和采样器自身duty；缺采样时正式point失败；
 - 最后一个请求完成即封口性能/资源窗口，LMCache等遥测发布settle在窗口外执行；
@@ -811,3 +812,26 @@ run-scoped所有权与清理证据；没有精确归属时宁可停止并报告�
 seed不是trace身份，功能workload的资源也不是性能workload的开销。在线系统必须把请求、
 到达、阶段、输出、物理事件和资源放在同一证据窗口；采不到的字段宁可N/A，不能用TTFT或
 另一次运行补齐。
+
+## BUG 37: 把跨缓存边界摘要差异当作 payload 或性能失败（2026-07-18）
+
+### 症状
+
+正式goodput曾将cold完整prefill的输出摘要与APC/外部恢复完整块后仅重算开放tail的摘要直接
+比较，并把不一致作为性能点失败；最终又比较不同connector各自最大RPS边界的摘要。两类比较
+都可能经过不同的kernel分段、cache边界或动态batch，不能证明payload错误。
+
+### 修复
+
+- 将formal point的硬门禁收敛为trace/request完整性、错误、token长度、SLO、物理命中、策略归属
+  和资源窗口；
+- 同缓存边界的GPU reference与external recovery继续严格比较，并保持功能/容量硬门禁；
+- cold/cached与跨模式摘要以`numerical_path_diagnostic`保存请求ID、SHA和差异，不影响性能
+  evidence validity；
+- APC同路径使用`primer -> reference -> candidate`，要求reference/candidate具有相同正缓存边界
+  且输出严格一致。
+
+### 教训
+
+摘要是审计证据，不天然是正确性判据。比较摘要前必须先证明两次请求共享同一逻辑缓存边界与
+数值执行条件；否则差异只能引导诊断，不能推断SAVER、APC或payload故障。

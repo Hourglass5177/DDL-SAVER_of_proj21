@@ -282,8 +282,10 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
 4. 吞吐先物化带SHA256 manifest的custom JSONL trace，再由`vllm bench serve`固定顺序、
    零warmup、Poisson到达回放。正式mixed固定80条（5场景×4阶段×4角色），每个cell都有
    exact pair、same-prefix different-tail和显式A/B shift-return；多租户配对和回归不得跨tenant。
-   非80条mixed只能`--diagnostic`，不得进入正式goodput。同prompt输出digest与同窗口资源采样
-   都是point硬门禁。指数扩大RPS建立成功/失败区间，
+   非80条mixed只能`--diagnostic`，不得进入正式goodput。请求错误、trace绑定、输入/输出长度和
+   同窗口资源采样都是point硬门禁；cold完整prefill与cached/open-tail、或不同RPS跨模式的
+   output digest差异只作数值路径诊断。同缓存边界reference/recovery的严格输出一致性仍是功能和
+   容量硬门禁。指数扩大RPS建立成功/失败区间，
    再二分定位最大可持续goodput；
 5. 有效上下文使用`working_set_reuse`循环回放整个唯一前缀集合。每个前缀先cold后
    立即生成GPU APC reference，再统一恢复整个工作集；reference/recovery的cached-token

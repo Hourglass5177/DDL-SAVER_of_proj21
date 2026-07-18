@@ -4,6 +4,10 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-18-digest-boundary-correction.md](2026-07-18-digest-boundary-correction.md) | 跨缓存边界摘要误判更正、正式goodput合同修复与同边界APC复验任务 |
+| [2026-07-18-apc-trace-pair-diagnostic.md](2026-07-18-apc-trace-pair-diagnostic.md) | APC/native cross-boundary摘要诊断历史证据；不是payload或性能结论 |
+| [2026-07-18-native-adaptive-diagnostic-remediation.md](2026-07-18-native-adaptive-diagnostic-remediation.md) | 原生adaptive诊断runner修复、2048/4096定点限制与后续门禁 |
+| [2026-07-18-formal-mixed-trace-contract.md](2026-07-18-formal-mixed-trace-contract.md) | 正式mixed-80锁定trace合同、请求身份与场景覆盖 |
 | [2026-07-17-adaptive-benchmark-remediation.md](2026-07-17-adaptive-benchmark-remediation.md) | 版本化在线trace、逐请求正确性、同窗口资源开销和原生P0留项 |
 | [2026-07-17-data-production-budget.md](2026-07-17-data-production-budget.md) | 请求级store/backing准入、sticky有界升级、后台I/O预算和原生定点证据 |
 | [2026-07-17-prefix-reservation-and-recompute-cost.md](2026-07-17-prefix-reservation-and-recompute-cost.md) | Prefix原子CPU预留、有界多owner、同context重算成本和4096原生诊断 |

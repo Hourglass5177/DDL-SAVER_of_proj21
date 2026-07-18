@@ -33,6 +33,7 @@ from src.runtime.adaptive_trace import (
     load_trace,
 )
 from src.runtime.adaptive_metrics import (
+    _apply_cross_mode_output_diagnostics,
     _cross_mode_output_equivalence,
     _pareto_relations,
     _policy_events_by_phase,
@@ -525,15 +526,21 @@ def test_trace_output_analysis_enforces_pairs_and_reports_phases():
     assert result["phase_summary"]["shift"]["ttft_ms"]["p95"] == 300.0
 
 
-def test_trace_output_analysis_rejects_wrong_recovered_output():
+def test_trace_output_analysis_reports_cross_boundary_digest_mismatch():
     raw, requests = _trace_result_fixture(outputs=("same", "wrong", "other", "other"))
 
     result = _analyze_trace_outputs(
         raw, requests, ttft_slo_ms=1000.0, e2e_slo_ms=2000.0
     )
 
-    assert result["passed"] is False
+    assert result["passed"] is True
+    assert result["integrity_passed"] is True
     assert result["validation_mismatch_request_ids"] == ["trace-00001"]
+    diagnostic = result["numerical_path_diagnostic"]
+    assert diagnostic["available"] is True
+    assert diagnostic["mismatch_request_ids"] == ["trace-00001"]
+    assert diagnostic["strict_output_match"] is False
+    assert diagnostic["classification"] == "observed"
 
 
 def test_trace_output_analysis_rejects_token_length_drift():
@@ -546,6 +553,7 @@ def test_trace_output_analysis_rejects_token_length_drift():
     )
 
     assert result["passed"] is False
+    assert result["integrity_passed"] is False
     assert result["input_length_mismatch_request_ids"] == ["trace-00001"]
     assert result["output_length_mismatch_request_ids"] == ["trace-00002"]
 
@@ -626,7 +634,58 @@ def test_cross_mode_output_equivalence_requires_identical_request_sets():
 
     saver = result["modes"]["saver-offload"]
     assert saver["passed"] is False
+    assert saver["comparison_complete"] is False
     assert saver["missing_request_ids"] == ["r1"]
+
+
+def test_cross_mode_digest_difference_is_diagnostic_when_request_sets_align():
+    summaries = {
+        "native": {"max_sustainable_rps": 2.0},
+        "saver-offload": {"max_sustainable_rps": 1.0},
+    }
+    points = {
+        "native": [_boundary_point({"r0": "a", "r1": "b"})],
+        "saver-offload": [
+            {
+                **_boundary_point({"r0": "a", "r1": "different"}),
+                "offered_rps": 1.0,
+            }
+        ],
+    }
+
+    result = _cross_mode_output_equivalence(summaries, points, "native")
+    saver = result["modes"]["saver-offload"]
+
+    assert result["diagnostic_only"] is True
+    assert saver["comparison_complete"] is True
+    assert saver["strict_output_match"] is False
+    assert saver["mismatch_request_ids"] == ["r1"]
+
+    _apply_cross_mode_output_diagnostics(summaries, result)
+
+    assert summaries["saver-offload"]["evidence_valid"] is True
+    assert summaries["saver-offload"]["headline_improvement_valid"] is True
+    assert (
+        summaries["saver-offload"]["cross_mode_output_digest_diagnostic"]
+        ["diagnostic_only"]
+        is True
+    )
+
+
+def test_cross_mode_missing_request_set_invalidates_headline_evidence():
+    summaries = {
+        "native": {"max_sustainable_rps": 2.0},
+        "saver-offload": {"max_sustainable_rps": 2.0},
+    }
+    points = {
+        "native": [_boundary_point({"r0": "a", "r1": "b"})],
+        "saver-offload": [_boundary_point({"r0": "a"})],
+    }
+
+    result = _cross_mode_output_equivalence(summaries, points, "native")
+    _apply_cross_mode_output_diagnostics(summaries, result)
+
+    assert summaries["saver-offload"]["evidence_valid"] is False
 
 
 def test_pareto_relations_distinguishes_equal_and_dominated_modes():
