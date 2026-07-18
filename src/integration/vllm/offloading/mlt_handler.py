@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import statistics
 import threading
 import time
 from collections import deque
@@ -21,6 +22,15 @@ from vllm.v1.kv_offload.worker.worker import (
 )
 
 logger = logging.getLogger(__name__)
+
+_MLT_AUTO_MAX_SLOWDOWN = 1.25
+
+
+def _mlt_performance_gate(mlt_us: float, native_us: float) -> tuple[bool, float]:
+    if mlt_us <= 0 or native_us <= 0:
+        raise ValueError("MLT performance timings must be positive")
+    ratio = float(mlt_us) / float(native_us)
+    return ratio <= _MLT_AUTO_MAX_SLOWDOWN, ratio
 
 from .metrics import OffloadMetrics
 
@@ -210,6 +220,7 @@ class _MLTContext:
                 raise ValueError("MLT canonical page size does not match raw layer")
 
         self.device = self.gpu_layers[0].device
+        self._native = native
         self.stream = torch.cuda.Stream(device=self.device)
         self._slot_offsets = torch.arange(
             self.block_size,
@@ -521,6 +532,120 @@ class _MLTContext:
                 raise RuntimeError("MLT startup self-test roundtrip mismatch")
             if not torch.equal(source[2], guard):
                 raise RuntimeError("MLT startup self-test modified a guard block")
+
+    @staticmethod
+    def _require_native_result(handler: Any, job_id: int) -> None:
+        handler.wait({job_id})
+        result = next(
+            (item for item in handler.get_finished() if item.job_id == job_id),
+            None,
+        )
+        if result is None or not result.success:
+            raise RuntimeError("native transfer benchmark failed")
+
+    def _benchmark_native_roundtrip(
+        self, gpu_blocks: list[int], cpu_blocks: list[int], iteration: int
+    ) -> float:
+        gpu_spec = GPULoadStoreSpec(
+            gpu_blocks,
+            [len(gpu_blocks)],
+            [0],
+        )
+        cpu_spec = CPULoadStoreSpec(cpu_blocks)
+        d2h_job = -10_000 - iteration * 2
+        h2d_job = d2h_job - 1
+        started = time.perf_counter_ns()
+        if not self._native.gpu_to_cpu_handler.transfer_async(
+            d2h_job, (gpu_spec, cpu_spec)
+        ):
+            raise RuntimeError("native D2H benchmark submission failed")
+        self._require_native_result(self._native.gpu_to_cpu_handler, d2h_job)
+        if not self._native.cpu_to_gpu_handler.transfer_async(
+            h2d_job, (cpu_spec, gpu_spec)
+        ):
+            raise RuntimeError("native H2D benchmark submission failed")
+        self._require_native_result(self._native.cpu_to_gpu_handler, h2d_job)
+        return (time.perf_counter_ns() - started) / 1_000.0
+
+    def _benchmark_mlt_roundtrip(
+        self, gpu_blocks: list[int], cpu_blocks: list[int]
+    ) -> float:
+        lease = self.acquire_staging(len(gpu_blocks))
+        started = time.perf_counter_ns()
+        try:
+            event, buffers, _, _ = self.launch(
+                lease.tensor,
+                gpu_blocks,
+                gpu_to_cpu=True,
+            )
+            event.synchronize()
+            self.scatter_cpu(lease.tensor, cpu_blocks)
+            self.gather_cpu(lease.tensor, cpu_blocks)
+            event, buffers, _, _ = self.launch(
+                lease.tensor,
+                gpu_blocks,
+                gpu_to_cpu=False,
+            )
+            event.synchronize()
+            del buffers
+            return (time.perf_counter_ns() - started) / 1_000.0
+        finally:
+            self.release_staging(lease)
+
+    def benchmark_against_native(self) -> dict[str, float | int | bool]:
+        """Compare startup roundtrip costs without publishing cache state."""
+
+        num_blocks = min(
+            4,
+            int(self.gpu_layers[0].shape[0]),
+            int(self.cpu_layers[0].shape[0]),
+        )
+        if num_blocks <= 0:
+            raise RuntimeError("MLT performance benchmark has no cache blocks")
+        gpu_blocks = list(range(num_blocks))
+        cpu_blocks = list(range(num_blocks))
+
+        # Warm both allocators and transfer implementations before measuring.
+        self._benchmark_mlt_roundtrip(gpu_blocks, cpu_blocks)
+        self._benchmark_native_roundtrip(gpu_blocks, cpu_blocks, 0)
+        mlt_samples: list[float] = []
+        native_samples: list[float] = []
+        for iteration in range(1, 4):
+            if iteration % 2:
+                native_samples.append(
+                    self._benchmark_native_roundtrip(
+                        gpu_blocks, cpu_blocks, iteration
+                    )
+                )
+                mlt_samples.append(
+                    self._benchmark_mlt_roundtrip(gpu_blocks, cpu_blocks)
+                )
+            else:
+                mlt_samples.append(
+                    self._benchmark_mlt_roundtrip(gpu_blocks, cpu_blocks)
+                )
+                native_samples.append(
+                    self._benchmark_native_roundtrip(
+                        gpu_blocks, cpu_blocks, iteration
+                    )
+                )
+        mlt_us = float(statistics.median(mlt_samples))
+        native_us = float(statistics.median(native_samples))
+        try:
+            accepted, ratio = _mlt_performance_gate(mlt_us, native_us)
+        except ValueError as exc:
+            raise RuntimeError(
+                "MLT performance benchmark returned invalid timing"
+            ) from exc
+        return {
+            "performance_benchmark_blocks": num_blocks,
+            "performance_benchmark_repeats": len(mlt_samples),
+            "mlt_roundtrip_us": mlt_us,
+            "native_roundtrip_us": native_us,
+            "mlt_native_ratio": ratio,
+            "performance_gate_max_slowdown": _MLT_AUTO_MAX_SLOWDOWN,
+            "performance_gate_passed": accepted,
+        }
 
 
 class _MLTHandler(OffloadingHandler):
@@ -837,7 +962,12 @@ class _TelemetryHandler(OffloadingHandler):
 
 
 def wrap_native_with_metrics(
-    *, native: Any, spec: Any, requested: str, reason: str = ""
+    *,
+    native: Any,
+    spec: Any,
+    requested: str,
+    reason: str = "",
+    qualification_details: dict[str, Any] | None = None,
 ) -> Any:
     metrics = OffloadMetrics(
         str(spec.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")),
@@ -850,6 +980,7 @@ def wrap_native_with_metrics(
         requested=requested,
         effective="native",
         reason=reason,
+        **(qualification_details or {}),
     )
     tokens = int(spec.gpu_block_size[0])
     return SimpleNamespace(
@@ -889,6 +1020,21 @@ def maybe_wrap_with_mlt(
             raise ValueError("MLT auto mode is disabled on WSL")
         context = _MLTContext(native, kv_caches, spec)
         context.self_test()
+        performance = context.benchmark_against_native()
+        if mode == "auto" and not performance["performance_gate_passed"]:
+            reason = (
+                "MLT auto performance gate rejected startup candidate: "
+                f"ratio={performance['mlt_native_ratio']:.3f} exceeds "
+                f"{performance['performance_gate_max_slowdown']:.3f}"
+            )
+            logger.warning("%s; using native batch transfer", reason)
+            return wrap_native_with_metrics(
+                native=native,
+                spec=spec,
+                requested=mode,
+                reason=reason,
+                qualification_details=performance,
+            )
         metrics.record(
             "mlt_qualification",
             requested=mode,
@@ -900,6 +1046,7 @@ def maybe_wrap_with_mlt(
             block_size=context.block_size,
             host_page_engine=context.host_page_engine,
             staging_pool_max_bytes=context.staging_pool.max_bytes,
+            **performance,
         )
         logger.info(
             "SAVER MLT startup self-test passed; enabling H2D and D2H "

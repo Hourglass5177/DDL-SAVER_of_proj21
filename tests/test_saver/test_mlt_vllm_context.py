@@ -68,6 +68,19 @@ def test_mlt_task_latency_starts_before_staging_and_mapping(monkeypatch):
     assert handler._pending[0].start_ns == 10
 
 
+def test_mlt_auto_performance_threshold_is_bounded():
+    from src.integration.vllm.offloading.mlt_handler import (
+        _MLT_AUTO_MAX_SLOWDOWN,
+        _mlt_performance_gate,
+    )
+
+    assert 1.0 <= _MLT_AUTO_MAX_SLOWDOWN <= 1.5
+    assert _mlt_performance_gate(1_200.0, 1_000.0) == (True, 1.2)
+    assert _mlt_performance_gate(1_500.0, 1_000.0) == (False, 1.5)
+    with pytest.raises(ValueError, match="must be positive"):
+        _mlt_performance_gate(0.0, 1_000.0)
+
+
 @pytest.fixture
 def real_vllm_kv_caches():
     """Mimic real vLLM V1 paged KV cache from Qwen3-1.7B (28 layers).
@@ -298,6 +311,11 @@ class TestMLTinVLLMContext:
         assert qualification["logical_dtype"] == "torch.float16"
         assert qualification["host_page_engine"] == "native-cpp"
         assert qualification["staging_pool_max_bytes"] == 64 * 1024 * 1024
+        assert qualification["performance_benchmark_blocks"] == 4
+        assert qualification["performance_benchmark_repeats"] == 3
+        assert qualification["mlt_roundtrip_us"] > 0
+        assert qualification["native_roundtrip_us"] > 0
+        assert qualification["mlt_native_ratio"] > 0
         transfers = [
             event
             for event in events
