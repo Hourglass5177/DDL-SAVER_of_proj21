@@ -356,7 +356,7 @@ SSD store/load成本只采成功job并归一为每物理block EWMA，再按本�
 - **run隔离**：每次服务使用独立runtime目录、metrics路径和`run_id`；进程分片JSONL只追加本run事件，汇总器拒绝读取其他run的数据，最终结果和manifest仍原子发布。
 - **LMCache 验证**：LMCache 0.4.7 在 CUDA 13.0 + driver 580 上 **完全正常**。`lmcache-cpu` smoke (22/22) + multi_round (106/106) 均通过。
 - **主路径**：`saver-offload`使用vLLM canonical `SharedOffloadRegion`和SAVER完整块SSD后端。`saver-v2-legacy`只用于历史回归或尚未迁移的压缩实验。
-- **MLT策略**：新路径默认`--mlt-mode auto`，只有布局/拓扑/锁页内存门禁和真实CUDA启动自检全部通过才启用双向MLT；`on`要求必须启用，`off`明确使用native handler。WSL的`auto`使用`wsl-safe-copy`。`--enable-mlt`是兼容别名，等价于`on`。
+- **MLT策略**：新路径默认`--mlt-mode auto`，只有布局/拓扑/锁页内存门禁、真实CUDA正确性自检和相对native roundtrip性能门禁全部通过才启用双向MLT；启动时使用最多4个block交替测量三次双向roundtrip中位数，MLT慢于native的1.25倍时记录`effective=native`和原因。`on`要求能力与自检成功但允许显式越过慢速阈值，`off`明确使用native handler。WSL的`auto`使用`wsl-safe-copy`。`--enable-mlt`是兼容别名，等价于`on`。
 - **MLT canonical ABI**：vLLM canonical tensor的二维`torch.int8`是字节页，不是FP8证据。逻辑dtype、量化模式和page geometry取自`AttentionSpec`；当前真实量化、padding、非对称KV和复杂拓扑会fail-fast。
 - **MLT主机页快路径**：`--native-cpu-ops auto|on|off`控制C++ pack/unpack，默认`auto`；`--mlt-staging-pool-mb`控制有界页锁定staging池，默认64 MiB。正式功能门禁可用`on`证明没有回退，通用运行应保留`auto`。预构建和独立微基准如下；微基准只比较host pack/unpack，不能直接推导服务吞吐收益。
 
@@ -390,6 +390,7 @@ python experiments/run_persistence_gate.py \
 
 - 新主路径不再依赖legacy connector的进程内tensor payload单例，但MLT当前只验收到`world_size=1`；多GPU/TP/PP会回退native handler，尚未做正式功能矩阵。
 - clean原生Linux单卡、单KV group、BF16逻辑布局中，`on`已观察到双向MLT和exact external recovery；旧`auto`只有MLT D2H而无CPU→GPU完成事件，不能列为通过。commit `c4316ec`随后使用`--require-mlt-roundtrip`重新确认`auto`双向MLT、128 external tokens和exact recovery；这些仍是单次功能证据，不是性能收益证据。
+- 性能门禁提交`8e4f354`的原生4096诊断中，启动门禁测得MLT/native roundtrip比值1.565，`auto`因此正确选择`effective=native`；同trace生产任务中，强制MLT的D2H/H2D约为111.7/26.2 ms，native约为2.7/1.7 ms。旧commit上的`auto effective=mlt`只保留为当时的功能证据，不能外推为当前默认引擎或性能收益；需要验证MLT功能时显式使用`on`和`--require-mlt-roundtrip`。
 - 外部offload不能绕过vLLM启动时至少容纳一个`max_model_len`请求的GPU KV容量检查，也不等于活跃请求attention级分页。
 - SSD文件和索引支持进程重启重建；clean原生三运行门禁已验证跨服务真实模型复用与定点corruption。提交`60426bc`又验证了ENOSPC、publish后index前错误和load commit前取消的单次故障语义。模型权重变更隔离、真实进程crash/short-write/queue saturation及原生NVMe长压仍待验证。
 - **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。

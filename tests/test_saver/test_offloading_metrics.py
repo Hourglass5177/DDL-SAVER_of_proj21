@@ -19,6 +19,19 @@ def test_aggregate_metrics_is_run_scoped_and_counts_success_only(tmp_path, monke
     current.record(
         "cpu_to_gpu_complete", success=False, blocks=3, tokens=48, bytes=6144
     )
+    current.record(
+        "mlt_qualification",
+        requested="auto",
+        effective="native",
+        reason="performance gate",
+        performance_benchmark_blocks=4,
+        performance_benchmark_repeats=3,
+        mlt_roundtrip_us=1565.0,
+        native_roundtrip_us=1000.0,
+        mlt_native_ratio=1.565,
+        performance_gate_max_slowdown=1.25,
+        performance_gate_passed=False,
+    )
     current.record("admission", accepted=True)
     current.record(
         "policy_decision",
@@ -81,6 +94,21 @@ def test_aggregate_metrics_is_run_scoped_and_counts_success_only(tmp_path, monke
     assert result["metrics_git_dirty"] is False
     assert result["metrics_model_id"] == "model/unit"
     assert result["metrics_server_port"] == 18910
+    assert result["mlt_requested"] == "auto"
+    assert result["mlt_effective"] == "native"
+    assert result["mlt_qualification"] == {
+        "requested": "auto",
+        "effective": "native",
+        "reason": "performance gate",
+        "performance_benchmark_blocks": 4,
+        "performance_benchmark_repeats": 3,
+        "mlt_roundtrip_us": 1565.0,
+        "native_roundtrip_us": 1000.0,
+        "mlt_native_ratio": 1.565,
+        "performance_gate_max_slowdown": 1.25,
+        "performance_gate_passed": False,
+    }
+    assert result["mlt_fallback_reasons"] == {"performance gate": 1}
     assert result["transfer_engine_blocks"]["cpu_to_gpu"] == {"mlt": 2}
     assert result["transfer_engine_batches"]["cpu_to_gpu"] == {"mlt": 1}
     assert result["load_avg_latency_us"] == 2000.0

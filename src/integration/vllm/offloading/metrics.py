@@ -191,6 +191,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     processes: set[tuple[str, int]] = set()
     mlt_requested = ""
     mlt_effective = ""
+    mlt_qualification: dict[str, Any] = {}
     fallback_reasons: dict[str, int] = {}
     admission_accepts = 0
     admission_rejects = 0
@@ -351,6 +352,29 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 mlt_requested = str(event.get("requested", ""))
                 mlt_effective = str(event.get("effective", ""))
                 reason = str(event.get("reason", ""))
+                mlt_qualification = {
+                    key: event[key]
+                    for key in (
+                        "requested",
+                        "effective",
+                        "reason",
+                        "storage_dtype",
+                        "logical_dtype",
+                        "layout",
+                        "quant_mode",
+                        "block_size",
+                        "host_page_engine",
+                        "staging_pool_max_bytes",
+                        "performance_benchmark_blocks",
+                        "performance_benchmark_repeats",
+                        "mlt_roundtrip_us",
+                        "native_roundtrip_us",
+                        "mlt_native_ratio",
+                        "performance_gate_max_slowdown",
+                        "performance_gate_passed",
+                    )
+                    if key in event
+                }
                 if reason:
                     fallback_reasons[reason] = fallback_reasons.get(reason, 0) + 1
             elif name == "admission":
@@ -605,6 +629,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "event_failures": failures,
         "mlt_requested": mlt_requested,
         "mlt_effective": mlt_effective,
+        "mlt_qualification": mlt_qualification,
         "mlt_fallback_reasons": fallback_reasons,
         "transfer_engine_blocks": transfer_engine_blocks,
         "transfer_engine_batches": transfer_engine_batches,

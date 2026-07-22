@@ -94,9 +94,9 @@ namespace至少包含模型ID、显式revision、解析后的HuggingFace commit�
 
 `--mlt-mode auto|on|off`控制新路径的双向MLT：
 
-- `auto`是默认值。只有单KV group、`block_size_factor=1`、单worker、标准五维同dtype布局、锁页连续staging和精确page geometry全部满足，并通过真实CUDA启动自检后，才同时启用H2D与D2H MLT。
-- `on`要求MLT门禁必须通过，否则服务启动失败，不允许静默降级。
-- `off`使用vLLM原生批量handler并保留同口径遥测。
+- `auto`是默认值。只有单KV group、`block_size_factor=1`、单worker、标准五维同dtype布局、锁页连续staging和精确page geometry全部满足，并通过真实CUDA正确性自检及相对性能门禁后，才同时启用H2D与D2H MLT。相对性能门禁在未发布任何缓存状态前，使用少量未分配block交替测量三次MLT与vLLM native双向roundtrip中位数；MLT超过native的1.25倍时明确记录`requested=auto/effective=native`及测量值，避免能力可用但生产性能显著更差。
+- `on`要求MLT能力、正确性自检和启动测量必须完成，否则服务启动失败；它忽略1.25倍慢速阈值并强制MLT，供严格功能门禁和专项优化使用，不代表默认性能选择。
+- `off`明确使用vLLM native handler并保留同口径传输遥测。
 - WSL的原生shared-mmap swap在本机出现过CUDA illegal address，因此`auto`明确使用同步canonical copy，effective engine记录为`wsl-safe-copy`。这不是原生Linux性能配置。
 
 vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。它是storage view，不代表逻辑KV采用FP8/int8量化。adapter必须从`AttentionSpec`取得逻辑dtype、`kv_quant_mode`、block/head geometry、padding和NHD/HND布局，再把完整字节页零拷贝解释成MLT需要的五维视图。当前只资格化单group、单worker、非量化、无padding且K/V对称的FP16/BF16/FP32 attention；真实量化或非标准page明确拒绝，不能猜测。
@@ -118,7 +118,7 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 
 ## 指标语义
 
-每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。metrics schema v4汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason、成功与失败block/token/bytes、admission、external lookup、SSD store/load、transfer latency以及策略feature/decision/feedback/weight/fallback。它还记录每个store prefix的CPU/SSD准入汇总、promotion进入队列/预留/等待/释放/回退的原因和耗时，以及background backing提交或延后的原因。SSD异步job只标记`foreground_store`、`deferred_backing`、`promotion_load`等origin，绝不按时间、key或“最近请求”反推HTTP请求归属；请求ID只出现在scheduler同步决策和完整prefix组装生命周期事件中。store/backing准入、sticky升级和background defer原因分别汇总，不能从最终文件数反推。遥测使用进程内共享长期开启的append fd和有界缓冲；`summary`省略可由job完成事件精确重建的逐块publish事件，`diagnostic`逐事件刷新，`off`只允许非证据型局部性能诊断。
+每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。metrics schema v4汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason及相对性能门禁明细、成功与失败block/token/bytes、admission、external lookup、SSD store/load、transfer latency以及策略feature/decision/feedback/weight/fallback。它还记录每个store prefix的CPU/SSD准入汇总、promotion进入队列/预留/等待/释放/回退的原因和耗时，以及background backing提交或延后的原因。SSD异步job只标记`foreground_store`、`deferred_backing`、`promotion_load`等origin，绝不按时间、key或“最近请求”反推HTTP请求归属；请求ID只出现在scheduler同步决策和完整prefix组装生命周期事件中。store/backing准入、sticky升级和background defer原因分别汇总，不能从最终文件数反推。遥测使用进程内共享长期开启的append fd和有界缓冲；`summary`省略可由job完成事件精确重建的逐块publish事件，`diagnostic`逐事件刷新，`off`只允许非证据型局部性能诊断。
 
 - `external_lookup_positive_count`：scheduler发现完整块已在CPU主层就绪的次数。
 - `external_hit_tokens`：CPU到GPU handler成功完成的物理token数；失败job不计入。
@@ -134,7 +134,8 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
   一个从中途开始计时的“总延迟”混用。
 - MLT静态KV layer geometry、device `kv_ptrs`和block内slot offset在worker context内复用；
   每个job只把本次GPU block ID放到transfer stream，并在设备侧展开slot mapping。映射tensor
-  与CUDA event一起由pending job持有到完成，资格失败仍按`auto/on`合同fallback或拒绝启动。
+  与CUDA event一起由pending job持有到完成；block ID先写入锁页host tensor再异步上传，避免
+  transfer stream等待计算流时同步阻塞提交线程。资格失败仍按`auto/on`合同fallback或拒绝启动。
 - SSD store进一步拆分queue wait、CPU snapshot、encode/checksum、write、data sync、rename/dir sync、index commit、eviction和worker总耗时；SSD load拆分queue wait、index lookup、read、decode/checksum、CPU commit和worker总耗时。每项保留count/mean/p50/p95/p99/max，便于区分队列、事务和介质瓶颈。
 - 单run只发布绝对request/output/total-token throughput。正式增幅由外部编排器在
   固定trace和SLO下配对计算；有效上下文扩展以固定请求长度的物理可复用工作集为
