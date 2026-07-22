@@ -45,6 +45,62 @@ cold请求校准真实重算成本，再只运行`saver-offload`一个点。trac
 
 ## 验证与下一步
 
-- 聚焦测试：policy/metrics/competition/MLT共`108 passed`；完整本地测试`395 passed in 15.48s`。
-- 仍需在新clean commit上复跑同一云端单点，比较原始telemetry字节、
-  SLO、TTFT、传输分段和逻辑决策计数。只允许以相同trace/config比较；单次改善仍不是正式收益。
+- 聚焦测试：policy/metrics/competition/MLT共`108 passed`；最终commit `19f684c`完整本地
+  测试为`396 passed in 11.66s`，clean原生Linux为`396 passed in 22.78s`。
+
+## 中断恢复后的定点复验
+
+全部点复用同一trace SHA、模型、4096/128/32 token、0.40 GPU预算、0.25 GiB CPU、
+4 GiB run-scoped SSD、16并发上限、1 RPS、1000/5000 ms SLO和单次确认。除P7外，
+所有SAVER点的逻辑动作与物理结果均保持：save/load为224/31 blocks、external hit为496
+tokens、SSD demote/promote为1/0。它们是CPU层复用诊断，不是三级性能点。
+
+| 点 | commit/变化 | throughput/goodput RPS | mean/p95 TTFT ms | SLO | 关键定位 |
+|---|---|---:|---:|---:|---|
+| P1 | `56abe48` telemetry v4 | 0.8936/0.6702 | 576.5/1268.9 | 75% | 原始策略遥测约3.2 MiB；旧MLT总时延口径失效 |
+| P2 | `779077a` tail批处理 | 0.8918/0.6688 | 577.1/1312.6 | 75% | 遥测降至424292 bytes，逻辑决策不变；MLT D2H/H2D为106.2/51.3 ms |
+| P3 | `8ed865d`设备侧mapping | 0.8901/0.6676 | 564.0/1284.8 | 75% | H2D mapping降至0.228 ms、总时延24.5 ms；D2H mapping仍78.8 ms |
+| P4 | `c5b6a31`锁页异步块索引 | 0.8945/0.6709 | 575.3/1277.5 | 75% | D2H/H2D mapping均约0.23 ms，但MLT总时延仍111.7/26.2 ms |
+| P5 | `c5b6a31`、`mlt-mode=off` | 0.8934/0.6700 | 555.6/1250.7 | 75% | native D2H/H2D仅2.7/1.7 ms，证明MLT实现是独立严重短板 |
+| P6 | `8e4f354`、`mlt-mode=auto` | 0.8910/0.6683 | 563.2/1286.2 | 75% | 启动比值1.565，明确`effective=native`；正确性与物理计数不变 |
+| P7 | `8e4f354`、native/no-APC | 0.8818/0.6613 | 543.8/1289.8 | 75% | 同一trace、同一phase出现相同SLO失败，隔离出基础排队因素 |
+
+P6与P7均16/16完成、零请求错误、trace integrity通过。cold_start/shift各100%满足SLO，
+learn/adapt各50%；失败请求恰好落在trace约5.80-6.02 s和15.37-16.00 s的密集到达簇。
+因此当前75%不是SAVER独有故障，也不能通过放宽门禁或修改trace“修好”。16请求、99%门槛
+事实上要求零失败；后续应使用锁定的正式长trace和RPS搜索比较最大可持续goodput。
+
+## 修复后的合同
+
+- `auto`除能力和CUDA正确性外，必须通过与vLLM native的4-block、三次交替roundtrip中位数
+  门禁；允许最大慢速比1.25。拒绝时记录requested/effective、ratio和原因。
+- `on`保留强制MLT用于功能门禁和专项优化；慢于native不能包装成生产收益。
+- block ID使用锁页host tensor异步上传，pending持有到event完成；D2H提交线程不再因pageable
+  upload等待计算流。该修复消除了约78 ms的伪mapping阻塞，但不改变实际kernel成本。
+- 本轮没有修改完整块、key、SSD事务、refcount、准入动作、external hit或benchmark SLO定义。
+- `19f684c`把MLT性能资格详情加入聚合结果。使用该提交只读重放P6原始JSONL，得到
+  `mlt_roundtrip_us=3982.673`、`native_roundtrip_us=2544.048`、ratio `1.5655`、阈值
+  `1.25`和`performance_gate_passed=false`；未修改原始工件或历史point result。
+
+## 工件与限制
+
+云端detached clean worktree及manifest：
+
+- P1：`/root/proj21-p1-56abe48/tmp/p1-4096-telemetry-run-20260719-56abe48/`，
+  manifest SHA256 `1fcd9a72463b9c2efc8dd54b4ea15e5aa9db4852e044d9fb9014cb67bcca6d10`。
+- P2：`/root/proj21-p2-779077a/tmp/p2-4096-telemetry-run-20260719-779077a/`，
+  manifest SHA256 `687f153f31006c236c9bfb19ad4d62006a1d814da944b74a70fe9fc771f3f9db`。
+- P3：`/root/proj21-p3-8ed865d/tmp/p3-4096-telemetry-run-20260719-8ed865d/`，
+  manifest SHA256 `938a5058a2c4e724b8bf35d31c58f819a47ac6bcd16402581bae2848eeb1d3a0`。
+- P4/P5：`/root/proj21-p4-c5b6a31/tmp/p4-4096-telemetry-run-20260719-c5b6a31/`与
+  `p5-4096-native-copy-run-20260719-c5b6a31/`，manifest SHA256分别为
+  `f935a960694ac498f73d825c0a831b1c958980947cf6720b89d073c9dab11d36`和
+  `87ae33d07d87a30752e366d778460c66d2cf23929c62234e280207705470b34b`。
+- P6/P7：`/root/proj21-p6-8e4f354/tmp/p6-4096-auto-gate-run-20260719-8e4f354/`与
+  `p7-4096-native-baseline-20260722-8e4f354/`，manifest SHA256分别为
+  `7a6fe5c936c7a9fa2dbc3290b6fc8876d0d1c3a5c3b807e4c087b444731c67d0`和
+  `0db747d5e7b416f9683e7001428788de2c2e8183f03aa751534797136cb0c1c9`。
+
+限制：全部性能数值均是16请求单次diagnostic，不能证明正式吞吐增幅、MLT收益或SAVER已
+不弱于基线；P6没有SSD promotion。下一步不再调这个短trace，先完成正式长trace的配对RPS
+边界；MLT kernel优化作为独立任务，验收标准是`on`保持exact且相对native门禁通过。

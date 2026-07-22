@@ -28,6 +28,7 @@
 | `020-prefix-reservation-and-recompute-cost.md` | Prefix恢复与成本接入 | 完整prefix原子预留、有界多owner、同context真实重算成本及4096剩余瓶颈 |
 | `021-data-production-budget.md` | 数据生产预算 | 请求级store/backing准入、sticky有界升级、后台I/O预算和原生定点整改 |
 | `022-adaptive-benchmark-and-system-overhead.md` | 自适应Benchmark | 版本化真实场景trace、逐请求正确性、同窗口资源和Pareto合同 |
+| `023-4096-hotpath-and-mlt-auto-gate.md` | 4096热路径与MLT门禁 | tail遥测批处理、异步mapping、MLT/native相对性能门禁与排队归因 |
 
 ## 使用约定
 
