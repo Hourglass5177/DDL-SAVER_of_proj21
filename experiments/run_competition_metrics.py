@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import json
 import math
 import os
@@ -33,6 +34,7 @@ if str(REPO) not in sys.path:
 from src.runtime.adaptive_metrics import (
     _analyze_trace_outputs,
     _apply_cross_mode_output_diagnostics,
+    _finalize_reuse_ledger,
     _boundary_points,
     _cross_mode_output_equivalence,
     _median_point_fields,
@@ -46,9 +48,11 @@ from src.runtime.adaptive_trace import (
     generate_trace,
     load_trace,
     validate_formal_mixed_trace,
+    verify_formal_v2_token_lcp,
     write_trace_bundle,
 )
 from src.runtime.competition_metrics import (
+    build_competition_scorecard,
     relative_improvement,
     search_integer_boundary,
     search_sustainable_rate,
@@ -86,10 +90,13 @@ def _git_commit() -> str:
 
 def _prepare_trace(args: argparse.Namespace, root: Path) -> tuple[Path, dict[str, Any]]:
     """Load or materialize the immutable request content used by every mode."""
+    args._trace_token_lcp_verification = None
     if args.trace_path:
         trace_path = Path(args.trace_path).expanduser().resolve()
         requests, manifest = load_trace(trace_path)
-        if len(requests) != args.num_prompts:
+        if args.num_prompts is None:
+            args.num_prompts = len(requests)
+        elif len(requests) != args.num_prompts:
             raise RuntimeError(
                 f"trace has {len(requests)} requests, expected {args.num_prompts}"
             )
@@ -97,8 +104,13 @@ def _prepare_trace(args: argparse.Namespace, root: Path) -> tuple[Path, dict[str
             str(request.get("request_id"))
             for request in requests
             if int(request.get("prompt_tokens", -1)) != args.context_len
+            or int(request.get("prefix_tokens", -1)) <= 0
             or int(request.get("prefix_tokens", -1))
-            != args.context_len - args.suffix_len
+            > args.context_len - args.suffix_len
+            or int(request.get("suffix_tokens", -1)) < args.suffix_len
+            or int(request.get("prefix_tokens", -1))
+            + int(request.get("suffix_tokens", -1))
+            != int(request.get("prompt_tokens", -1))
             or int(request.get("output_tokens", -1)) != args.output_len
         ]
         if incompatible:
@@ -106,7 +118,23 @@ def _prepare_trace(args: argparse.Namespace, root: Path) -> tuple[Path, dict[str
                 "trace request lengths do not match the formal configuration: "
                 + ", ".join(incompatible[:5])
             )
+        if manifest.get("trace_schema_version") == "saver.adaptive-trace.v2":
+            from transformers import AutoTokenizer
+
+            tokenizer = AutoTokenizer.from_pretrained(
+                args.model_path,
+                trust_remote_code=True,
+                local_files_only=True,
+            )
+            args._trace_token_lcp_verification = verify_formal_v2_token_lcp(
+                requests,
+                manifest,
+                tokenizer,
+            )
         return trace_path, manifest
+
+    if args.num_prompts is None:
+        args.num_prompts = 80
 
     from transformers import AutoTokenizer
 
@@ -161,6 +189,16 @@ def _validate_trace_contract(
             "formal mixed trace manifest is missing or disagrees with the "
             "validated composition coverage"
         )
+    if (
+        manifest.get("trace_schema_version") == "saver.adaptive-trace.v2"
+        and (
+            getattr(args, "_trace_token_lcp_verification", None) or {}
+        ).get("verified")
+        is not True
+    ):
+        raise RuntimeError(
+            "formal trace v2 lacks runtime tokenizer-backed token-LCP verification"
+        )
 
 
 def _parse_modes(raw: str, *, diagnostic: bool) -> list[str]:
@@ -191,6 +229,32 @@ def _load_gate_map(items: list[str]) -> dict[str, Path]:
     return result
 
 
+def _gate_counter(value: Any, *, field: str, positive: bool = False) -> int:
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not math.isfinite(float(value))
+        or not float(value).is_integer()
+    ):
+        raise RuntimeError(f"gate field {field} must be a finite integer")
+    result = int(value)
+    if result < (1 if positive else 0):
+        bound = "positive" if positive else "non-negative"
+        raise RuntimeError(f"gate field {field} must be {bound}")
+    return result
+
+
+def _gate_positive_float(value: Any, *, field: str) -> float:
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not math.isfinite(float(value))
+        or float(value) <= 0
+    ):
+        raise RuntimeError(f"gate has no finite positive {field}")
+    return float(value)
+
+
 def _validate_gate(mode: str, path: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if payload.get("config", {}).get("connector_mode") != mode:
@@ -206,40 +270,124 @@ def _validate_gate(mode: str, path: Path) -> dict[str, Any]:
     metrics = payload.get("metrics", {})
     if metrics.get("cache_hit_valid") is not True:
         raise RuntimeError(f"gate cache-hit metric is invalid for {mode}: {path}")
-    if metrics.get("cache_eligible_tokens") in (None, 0):
-        raise RuntimeError(f"gate has no cache-hit denominator for {mode}: {path}")
+    try:
+        hit_tokens = _gate_counter(
+            metrics.get("cache_hit_tokens"), field="cache_hit_tokens"
+        )
+        eligible_tokens = _gate_counter(
+            metrics.get("cache_eligible_tokens"),
+            field="cache_eligible_tokens",
+            positive=True,
+        )
+    except RuntimeError as exc:
+        raise RuntimeError(f"invalid cache-hit counters for {mode}: {path}: {exc}") from exc
+    if hit_tokens > eligible_tokens:
+        raise RuntimeError(f"gate cache-hit tokens exceed denominator for {mode}: {path}")
+    hit_rate = metrics.get("cache_hit_rate")
+    expected_rate = hit_tokens / eligible_tokens
+    if (
+        not isinstance(hit_rate, (int, float))
+        or isinstance(hit_rate, bool)
+        or not math.isfinite(float(hit_rate))
+        or not 0.0 <= float(hit_rate) <= 1.0
+        or abs(float(hit_rate) - expected_rate) > 1e-9
+    ):
+        raise RuntimeError(f"gate cache-hit ratio is internally inconsistent for {mode}: {path}")
     for field in ("avg_ttft_cold_ms", "avg_ttft_warm_ms"):
-        if not metrics.get(field) or float(metrics[field]) <= 0:
-            raise RuntimeError(f"gate has no measured {field} for {mode}: {path}")
+        try:
+            _gate_positive_float(metrics.get(field), field=field)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{exc} for {mode}: {path}") from exc
     if mode == "saver-offload":
         gate = payload.get("functional_evidence_gate", {})
         if gate.get("passed") is not True:
             raise RuntimeError(f"SAVER physical gate did not pass: {path}")
         tier_latency = payload.get("saver", {}).get("tier_latency_us", {})
         for event in ("ssd_load_complete", "cpu_to_gpu_complete"):
-            if tier_latency.get(event, {}).get("count", 0) <= 0:
-                raise RuntimeError(
-                    f"SAVER gate lacks {event} latency samples: {path}"
+            try:
+                _gate_counter(
+                    tier_latency.get(event, {}).get("count"),
+                    field=f"saver.tier_latency_us.{event}.count",
+                    positive=True,
                 )
+            except RuntimeError as exc:
+                raise RuntimeError(
+                    f"SAVER gate lacks {event} latency samples: {path}: {exc}"
+                ) from exc
+        saver_tokens = _gate_counter(
+            payload.get("saver", {}).get("external_hit_tokens"),
+            field="saver.external_hit_tokens",
+        )
+        external_tokens = _gate_counter(
+            metrics.get("external_cache_hit_tokens"),
+            field="metrics.external_cache_hit_tokens",
+        )
+        if (
+            metrics.get("cache_hit_metric_source")
+            != "saver_external_hit_tokens"
+            or hit_tokens != external_tokens
+            or hit_tokens != saver_tokens
+        ):
+            raise RuntimeError(f"SAVER gate cache-hit counters disagree: {path}")
     elif mode == "lmcache-cpu":
         lmcache = payload.get("lmcache", {})
+        external_tokens = _gate_counter(
+            metrics.get("external_cache_hit_tokens"),
+            field="metrics.external_cache_hit_tokens",
+        )
+        physical_tokens = _gate_counter(
+            lmcache.get("hit_tokens"), field="lmcache.hit_tokens"
+        )
+        retrieve_count = _gate_counter(
+            lmcache.get("retrieve_count"),
+            field="lmcache.retrieve_count",
+            positive=True,
+        )
         if (
             metrics.get("cache_hit_metric_source")
             != "lmcache_physical_retrieved_tokens"
-            or int(metrics.get("cache_hit_tokens", 0) or 0) <= 0
-            or float(lmcache.get("retrieve_count", 0) or 0) <= 0
+            or hit_tokens <= 0
+            or hit_tokens != external_tokens
+            or hit_tokens != physical_tokens
+            or retrieve_count <= 0
         ):
             raise RuntimeError(f"LMCache gate lacks physical retrieve evidence: {path}")
-    elif mode == "apc" and int(metrics.get("api_cache_hit_tokens", 0) or 0) <= 0:
-        raise RuntimeError(f"APC gate lacks physical cached-token evidence: {path}")
-    elif (
-        mode == "native"
-        and int(metrics.get("api_cache_hit_tokens", 0) or 0) != 0
-    ):
-        raise RuntimeError(f"native gate unexpectedly exercised APC: {path}")
+    elif mode == "apc":
+        api_tokens = _gate_counter(
+            metrics.get("api_cache_hit_tokens"),
+            field="metrics.api_cache_hit_tokens",
+        )
+        external_tokens = _gate_counter(
+            metrics.get("external_cache_hit_tokens"),
+            field="metrics.external_cache_hit_tokens",
+        )
+        if (
+            metrics.get("cache_hit_metric_source") != "api_cached_tokens"
+            or api_tokens <= 0
+            or hit_tokens != api_tokens
+            or external_tokens != 0
+        ):
+            raise RuntimeError(f"APC gate lacks consistent physical cached-token evidence: {path}")
+    elif mode == "native":
+        api_tokens = _gate_counter(
+            metrics.get("api_cache_hit_tokens"),
+            field="metrics.api_cache_hit_tokens",
+        )
+        external_tokens = _gate_counter(
+            metrics.get("external_cache_hit_tokens"),
+            field="metrics.external_cache_hit_tokens",
+        )
+        if (
+            metrics.get("cache_hit_metric_source") != "api_cached_tokens"
+            or api_tokens != 0
+            or external_tokens != 0
+            or hit_tokens != 0
+        ):
+            raise RuntimeError(f"native gate unexpectedly exercised APC: {path}")
     config = payload.get("config", {})
     return {
         "path": str(path),
+        "verified": True,
         "run_id": payload.get("config", {}).get("run_id"),
         "commit": commit,
         "dirty": dirty,
@@ -273,6 +421,7 @@ def _validate_gate(mode: str, path: Path) -> dict[str, Any]:
             "eligible_tokens": metrics.get("cache_eligible_tokens"),
             "source": metrics.get("cache_hit_metric_source"),
             "valid": metrics.get("cache_hit_valid"),
+            "verified": True,
             "unavailable_reason": "",
             "api": {
                 "rate": metrics.get("api_cache_hit_rate"),
@@ -315,6 +464,10 @@ def _saver_physical_reuse_evidence(saver: dict[str, Any]) -> dict[str, Any]:
     external_tokens = int(saver.get("external_hit_tokens", 0) or 0)
     demote_count = int(saver.get("demote_count", 0) or 0)
     promote_count = int(saver.get("promote_count", 0) or 0)
+    tier_chain = saver.get("observed_window_tier_chain", {})
+    ssd_gpu_completed = int(
+        tier_chain.get("ssd_to_gpu_completed_keys", 0) or 0
+    )
     physical_reuse = external_tokens > 0 and (
         saved_blocks > 0 or promote_count > 0
     )
@@ -325,8 +478,15 @@ def _saver_physical_reuse_evidence(saver: dict[str, Any]) -> dict[str, Any]:
         "external_hit_tokens": external_tokens,
         "demote_count": demote_count,
         "promote_count": promote_count,
+        "ssd_to_gpu_completed_keys": ssd_gpu_completed,
         "reuse_tier": (
-            "ssd" if promote_count > 0 else "cpu" if physical_reuse else None
+            "ssd"
+            if physical_reuse and ssd_gpu_completed > 0
+            else "cpu"
+            if physical_reuse and promote_count == 0
+            else "cpu_or_ssd_unattributed"
+            if physical_reuse
+            else None
         ),
         "ssd_roundtrip_exercised": ssd_roundtrip,
     }
@@ -350,6 +510,91 @@ def _policy_attribution_evidence(
             "reason": "SAVER policy telemetry has no request-attributed action events",
         }
     return {"passed": True, "reason": ""}
+
+
+def _exact_trace_replay_evidence(
+    raw: dict[str, Any],
+    manifest: dict[str, Any],
+    trace_requests: list[dict[str, Any]],
+    *,
+    expected_offered_rate: float | None = None,
+    max_dispatch_lag_ms: float = 250.0,
+) -> dict[str, Any]:
+    """Prove that a formal point replayed the immutable trace arrival plan."""
+    if not trace_requests:
+        return {
+            "passed": True,
+            "applicable": False,
+            "reason": "no versioned trace was requested",
+        }
+
+    expected_ids = [str(request["request_id"]) for request in trace_requests]
+    replay = raw.get("arrival_replay")
+    replay = replay if isinstance(replay, dict) else {}
+    scaled_offsets_sha = replay.get("scaled_offsets_sha256")
+    dispatch_lag = replay.get("max_dispatch_lag_ms")
+    try:
+        manifest_rate = float(manifest["arrival_process"]["request_rate"])
+        offered_rate = float(replay["offered_rate"])
+        reported_manifest_rate = float(replay["manifest_rate"])
+        reported_scale = float(replay["scale"])
+        expected_scale = manifest_rate / offered_rate
+        scaled_offsets = [
+            float(request["arrival_offset_ms"]) * expected_scale / 1000.0
+            for request in trace_requests
+        ]
+        offsets_payload = json.dumps(
+            scaled_offsets, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        expected_offsets_sha = hashlib.sha256(offsets_payload).hexdigest()
+        rate_fields_valid = bool(
+            manifest_rate > 0
+            and offered_rate > 0
+            and math.isfinite(manifest_rate)
+            and math.isfinite(offered_rate)
+            and (
+                expected_offered_rate is None
+                or math.isclose(offered_rate, float(expected_offered_rate))
+            )
+            and math.isclose(reported_manifest_rate, manifest_rate)
+            and math.isclose(reported_scale, expected_scale)
+        )
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        expected_offsets_sha = None
+        rate_fields_valid = False
+    checks = {
+        "schema": raw.get("schema_version") == "saver.exact-trace-replay.v1",
+        "trace_sha256": (
+            bool(manifest.get("trace_sha256"))
+            and replay.get("trace_sha256") == manifest.get("trace_sha256")
+        ),
+        "request_ids": raw.get("request_ids") == expected_ids,
+        "response_ids": raw.get("response_ids") == expected_ids,
+        "arrival_rate_and_scale": rate_fields_valid,
+        "scaled_offsets_sha256": (
+            expected_offsets_sha is not None
+            and scaled_offsets_sha == expected_offsets_sha
+        ),
+        "dispatch_lag": (
+            isinstance(dispatch_lag, (int, float))
+            and not isinstance(dispatch_lag, bool)
+            and math.isfinite(float(dispatch_lag))
+            and float(dispatch_lag) >= 0.0
+            and float(dispatch_lag) <= float(max_dispatch_lag_ms)
+        ),
+    }
+    failed = [name for name, valid in checks.items() if not valid]
+    return {
+        "passed": not failed,
+        "applicable": True,
+        "reason": "" if not failed else "invalid exact replay evidence: " + ", ".join(failed),
+        "checks": checks,
+        "trace_sha256": replay.get("trace_sha256"),
+        "scaled_offsets_sha256": scaled_offsets_sha,
+        "expected_scaled_offsets_sha256": expected_offsets_sha,
+        "max_dispatch_lag_ms": dispatch_lag,
+        "max_dispatch_lag_limit_ms": max_dispatch_lag_ms,
+    }
 
 
 def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
@@ -403,6 +648,7 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
         promotion_max_owners=getattr(args, "promotion_max_owners", 2),
         promotion_reserve_ratio=getattr(args, "promotion_reserve_ratio", 1.0),
         kv_cache_dtype=args.kv_cache_dtype,
+        enable_request_id_headers=bool(getattr(args, "_trace_path", None)),
         workload="serving_goodput",
         require_offload_roundtrip=False,
         require_mlt_roundtrip=False,
@@ -479,6 +725,33 @@ def _build_vllm_bench_command(
     """Build one deterministic, fixed-length online-serving probe."""
     trace_path = getattr(args, "_trace_path", None)
     trace_manifest = getattr(args, "_trace_manifest", {}) or {}
+    if trace_path:
+        trace_file = Path(trace_path)
+        return [
+            sys.executable,
+            str(REPO / "experiments" / "replay_adaptive_trace.py"),
+            "--base-url",
+            f"http://127.0.0.1:{port}",
+            "--model",
+            args.served_model_name,
+            "--trace-path",
+            str(trace_file),
+            "--manifest-path",
+            str(trace_file.with_name("manifest.json")),
+            "--request-rate",
+            str(offered_rps),
+            "--num-prompts",
+            str(args.num_prompts),
+            "--max-concurrency",
+            str(args.max_concurrency),
+            "--ttft-slo-ms",
+            str(args.ttft_slo_ms),
+            "--e2e-slo-ms",
+            str(args.e2e_slo_ms),
+            "--output",
+            str(run_dir / "vllm-result.json"),
+        ]
+
     cli_prefix = [vllm_cli] if isinstance(vllm_cli, str) else list(vllm_cli)
     command = [
         *cli_prefix,
@@ -495,39 +768,20 @@ def _build_vllm_bench_command(
         "--tokenizer",
         args.model_path,
     ]
-    if trace_path:
-        command.extend(
-            [
-                "--dataset-name",
-                "custom",
-                "--dataset-path",
-                str(trace_path),
-                # vLLM defaults custom-output-len to 256, which would override
-                # the versioned trace's per-request output_tokens contract.
-                "--custom-output-len",
-                "-1",
-                "--disable-shuffle",
-                "--skip-chat-template",
-                "--no-oversample",
-                "--request-id-prefix",
-                _trace_request_prefix(args),
-            ]
-        )
-    else:
-        command.extend(
-            [
-                "--dataset-name",
-                "prefix_repetition",
-                "--prefix-repetition-num-prefixes",
-                str(args.num_prefixes),
-                "--prefix-repetition-prefix-len",
-                str(args.context_len - args.suffix_len),
-                "--prefix-repetition-suffix-len",
-                str(args.suffix_len),
-                "--prefix-repetition-output-len",
-                str(args.output_len),
-            ]
-        )
+    command.extend(
+        [
+            "--dataset-name",
+            "prefix_repetition",
+            "--prefix-repetition-num-prefixes",
+            str(args.num_prefixes),
+            "--prefix-repetition-prefix-len",
+            str(args.context_len - args.suffix_len),
+            "--prefix-repetition-suffix-len",
+            str(args.suffix_len),
+            "--prefix-repetition-output-len",
+            str(args.output_len),
+        ]
+    )
     command.extend(
         [
             "--num-prompts",
@@ -845,6 +1099,15 @@ def _run_goodput_point(
             ttft_slo_ms=args.ttft_slo_ms,
             e2e_slo_ms=args.e2e_slo_ms,
         )
+        replay_evidence = _exact_trace_replay_evidence(
+            raw,
+            getattr(args, "_trace_manifest", {}),
+            getattr(args, "_trace_requests", []),
+            expected_offered_rate=offered_rps,
+            max_dispatch_lag_ms=float(
+                getattr(args, "max_dispatch_lag_ms", 250.0)
+            ),
+        )
         # LMCache 0.4.7 publishes request stats on a 10-second logger tick.
         # Other modes do not pay this telemetry-only delay.
         settle_seconds = (
@@ -884,6 +1147,12 @@ def _run_goodput_point(
             )
             if mode == "lmcache-cpu" else {}
         )
+        trace_analysis["reuse_ledger"] = _finalize_reuse_ledger(
+            trace_analysis["reuse_ledger"],
+            mode,
+            saver=saver,
+            lmcache=lmcache,
+        )
         completed = int(raw.get("completed", 0) or 0)
         failed = int(raw.get("failed", args.num_prompts - completed) or 0)
         throughput = float(raw.get("request_throughput", 0.0) or 0.0)
@@ -916,6 +1185,7 @@ def _run_goodput_point(
             and keeps_up
             and physical
             and trace_analysis["integrity_passed"]
+            and replay_evidence["passed"]
             and policy_attribution["passed"]
             and (resource_valid or getattr(args, "diagnostic", False))
         )
@@ -937,6 +1207,8 @@ def _run_goodput_point(
                 f"output_length_mismatches="
                 f"{trace_analysis['output_length_mismatch_count']}"
             )
+        if not replay_evidence["passed"]:
+            reasons.append(replay_evidence["reason"])
         if not policy_attribution["passed"]:
             reasons.append(policy_attribution["reason"])
         if not resource_valid and not getattr(args, "diagnostic", False):
@@ -958,6 +1230,7 @@ def _run_goodput_point(
                 "path": str(getattr(args, "_trace_path", "")),
                 "sha256": getattr(args, "_trace_manifest", {}).get("trace_sha256"),
                 **trace_analysis,
+                "arrival_replay_evidence": replay_evidence,
                 "policy_events_by_phase": policy_phase,
                 "policy_attribution": policy_attribution,
             },
@@ -1326,6 +1599,12 @@ def _run_capacity_point(
         resource = payload.get("system", {})
         demote_count = int(saver.get("demote_count", 0) or 0)
         promote_count = int(saver.get("promote_count", 0) or 0)
+        ssd_gpu_completed = int(
+            saver.get("observed_window_tier_chain", {}).get(
+                "ssd_to_gpu_completed_keys", 0
+            )
+            or 0
+        )
         reuse_source = _capacity_reuse_source(recovery_cached, external)
         min_recovery_fraction = recovery_coverage.get("min_fraction")
         physical_reuse = (
@@ -1366,8 +1645,15 @@ def _run_capacity_point(
             "required_min_hit_fraction": args.capacity_hit_fraction,
             "saver_demote_count": demote_count,
             "saver_promote_count": promote_count,
+            "saver_ssd_to_gpu_completed_keys": ssd_gpu_completed,
             "saver_reuse_tier": (
-                "ssd" if promote_count > 0 else "cpu" if external > 0 else None
+                "ssd"
+                if external > 0 and ssd_gpu_completed > 0
+                else "cpu"
+                if external > 0 and promote_count == 0
+                else "cpu_or_ssd_unattributed"
+                if external > 0
+                else None
             ),
             "resource": resource,
             "system_overhead": _system_overhead(
@@ -1591,7 +1877,12 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="retain multi-GiB SAVER SSD payloads after each benchmark point",
     )
-    parser.add_argument("--num-prompts", type=int, default=80)
+    parser.add_argument(
+        "--num-prompts",
+        type=int,
+        default=None,
+        help="defaults to the supplied trace length, or 80 without a trace",
+    )
     parser.add_argument(
         "--num-warmups",
         type=int,
@@ -1608,6 +1899,7 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--mode-order-seed", type=int, default=20260717)
     parser.add_argument("--resource-sample-interval-s", type=float, default=0.5)
+    parser.add_argument("--max-dispatch-lag-ms", type=float, default=250.0)
     parser.add_argument("--ttft-slo-ms", type=float, default=1000.0)
     parser.add_argument("--e2e-slo-ms", type=float, default=5000.0)
     parser.add_argument("--slo-success-fraction", type=float, default=0.99)
@@ -1635,6 +1927,8 @@ def main() -> None:
         )
     if args.context_len <= args.suffix_len:
         raise SystemExit("--context-len must exceed --suffix-len")
+    if args.num_prompts is not None and args.num_prompts <= 0:
+        raise SystemExit("--num-prompts must be positive")
     if not 0 < args.capacity_hit_fraction <= 1:
         raise SystemExit("--capacity-hit-fraction must be in (0, 1]")
     if args.promotion_max_owners <= 0:
@@ -1665,6 +1959,8 @@ def main() -> None:
         raise SystemExit("--recompute-calibration-rps must be positive")
     if args.resource_sample_interval_s <= 0:
         raise SystemExit("--resource-sample-interval-s must be positive")
+    if args.max_dispatch_lag_ms <= 0:
+        raise SystemExit("--max-dispatch-lag-ms must be positive")
     if not args.diagnostic and args.num_warmups != 0:
         raise SystemExit("formal online-adaptation runs require --num-warmups 0")
     modes = _parse_modes(args.modes, diagnostic=args.diagnostic)
@@ -1675,7 +1971,7 @@ def main() -> None:
     ):
         raise SystemExit(
             "formal mixed runs require a pre-materialized --trace-path; "
-            "generate and review the locked 80-request JSONL/manifest first"
+            "generate and review the versioned JSONL/manifest first"
         )
     if args.mode_order_policy == "seeded":
         random.Random(args.mode_order_seed).shuffle(modes)
@@ -1692,8 +1988,8 @@ def main() -> None:
     if args.phase in {"throughput", "all"}:
         trace_path, trace_manifest = _prepare_trace(args, root)
         trace_requests, verified_manifest = load_trace(trace_path)
-        if verified_manifest.get("trace_sha256") != trace_manifest.get("trace_sha256"):
-            raise SystemExit("trace manifest changed after materialization")
+        if verified_manifest != trace_manifest:
+            raise SystemExit("trace manifest changed after tokenizer verification")
         try:
             _validate_trace_contract(args, trace_requests, verified_manifest)
         except (RuntimeError, ValueError) as exc:
@@ -1702,6 +1998,8 @@ def main() -> None:
         args._trace_manifest = trace_manifest
         args._trace_requests = trace_requests
     else:
+        if args.num_prompts is None:
+            args.num_prompts = 80
         args._trace_path = None
         args._trace_manifest = None
         args._trace_requests = []
@@ -1765,6 +2063,9 @@ def main() -> None:
         "trace": {
             "path": str(trace_path) if trace_path else None,
             "manifest": trace_manifest,
+            "token_lcp_verification": getattr(
+                args, "_trace_token_lcp_verification", None
+            ),
         },
         "config": {
             key: value for key, value in vars(args).items() if not key.startswith("_")
@@ -1789,6 +2090,12 @@ def main() -> None:
             "native Linux execution is still required before making performance claims"
         ),
     }
+    report["scorecard"] = build_competition_scorecard(
+        report,
+        modes=modes,
+        throughput_baseline=args.throughput_baseline,
+        capacity_baseline=args.capacity_baseline,
+    )
     _atomic_json(root / "competition_metrics.json", report)
 
 

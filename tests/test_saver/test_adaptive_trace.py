@@ -5,16 +5,26 @@ import json
 import pytest
 
 from src.runtime.adaptive_trace import (
+    FORMAL_V2_PHASES,
+    FORMAL_V2_REQUEST_COUNT,
+    FORMAL_V2_ROLES,
+    FORMAL_V2_SCENARIOS,
     FORMAL_MIXED_REQUEST_COUNT,
     FORMAL_MIXED_ROLES,
     MIXED_SCENARIOS,
     PHASES,
     SCENARIOS,
+    TraceRequest,
     build_manifest,
+    _fit_suffix_to_prompt,
+    _reconcile_prefix_token_accounting,
+    formal_v2_coverage,
     formal_mixed_coverage,
     generate_trace,
     load_trace,
     validate_formal_mixed_trace,
+    validate_formal_v2_trace,
+    verify_formal_v2_token_lcp,
     write_trace_bundle,
 )
 
@@ -32,6 +42,73 @@ class CharacterTokenizer:
     ) -> str:
         del skip_special_tokens
         return "".join(chr(token_id) for token_id in token_ids)
+
+
+class BoundaryExpansionTokenizer(CharacterTokenizer):
+    def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+        tokens = super().encode(text, add_special_tokens=add_special_tokens)
+        if text.startswith("p") and "s" in text:
+            tokens.append(0)
+        return tokens
+
+
+class BoundaryMergeTokenizer(CharacterTokenizer):
+    def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]:
+        del add_special_tokens
+        tokens: list[int] = []
+        index = 0
+        while index < len(text):
+            pair = text[index : index + 2]
+            if pair in {"ps", "pt"}:
+                tokens.append(1000 if pair == "ps" else 1001)
+                index += 2
+            else:
+                tokens.append(ord(text[index]))
+                index += 1
+        return tokens
+
+
+def test_suffix_fitting_measures_the_combined_token_boundary():
+    suffix, prompt_tokens = _fit_suffix_to_prompt(
+        BoundaryExpansionTokenizer(),
+        "pppp",
+        "s",
+        10,
+    )
+
+    assert suffix == "sssss"
+    assert prompt_tokens == 10
+
+
+def test_prefix_accounting_caps_reported_tokens_at_group_prompt_lcp():
+    def request(request_id: str, prompt: str) -> TraceRequest:
+        return TraceRequest(
+            request_id=request_id,
+            scenario="rag",
+            phase="learn",
+            arrival_offset_ms=0.0,
+            tenant_id="shared",
+            session_id="shared-group",
+            turn_index=0,
+            prefix_group="group",
+            prefix_tokens=4,
+            suffix_tokens=1,
+            prompt_tokens=5,
+            output_tokens=1,
+            prompt=prompt,
+            expected_reuse_class="cold",
+            validation_group=request_id,
+            validation_role="first_observation",
+            prefix_sha256="digest",
+            prefix_text="pppp",
+        )
+
+    requests = [request("s", "pppps1"), request("t", "ppppt2")]
+
+    _reconcile_prefix_token_accounting(BoundaryMergeTokenizer(), requests)
+
+    assert [item.prefix_tokens for item in requests] == [3, 3]
+    assert [item.suffix_tokens for item in requests] == [2, 2]
 
 
 def _trace(scenario: str = "rag", seed: int = 42):
@@ -76,6 +153,33 @@ def _formal_mixed_trace(seed: int = 42):
         request_rate=2.0,
         seed=seed,
         generator_commit="abc123",
+    )
+    return requests, manifest
+
+
+def _formal_v2_trace(seed: int = 42, arrival_profile: str = "poisson"):
+    tokenizer = CharacterTokenizer()
+    requests = generate_trace(
+        tokenizer,
+        scenario="mixed",
+        request_count=FORMAL_V2_REQUEST_COUNT,
+        context_len=256,
+        suffix_len=32,
+        output_len=8,
+        request_rate=2.0,
+        seed=seed,
+        trace_version="v2",
+        arrival_profile=arrival_profile,
+    )
+    manifest = build_manifest(
+        requests,
+        tokenizer=tokenizer,
+        workload_scenario="mixed",
+        request_rate=2.0,
+        seed=seed,
+        generator_commit="abc123",
+        trace_version="v2",
+        arrival_profile=arrival_profile,
     )
     return requests, manifest
 
@@ -274,4 +378,212 @@ def test_trace_rejects_too_few_requests():
             output_len=8,
             request_rate=1.0,
             seed=42,
+        )
+
+
+def test_formal_v2_has_all_scenarios_phases_roles_and_manifest_identity():
+    first, first_manifest = _formal_v2_trace()
+    second, second_manifest = _formal_v2_trace()
+
+    assert len(first) == FORMAL_V2_REQUEST_COUNT == 480
+    assert [request.to_dict() for request in first] == [
+        request.to_dict() for request in second
+    ]
+    assert first_manifest["trace_sha256"] == second_manifest["trace_sha256"]
+    assert first_manifest["schema_version"] == "saver.adaptive-trace-manifest.v2"
+    assert first_manifest["trace_schema_version"] == "saver.adaptive-trace.v2"
+    assert first_manifest["arrival_profile"]["id"] == "poisson"
+    assert len(first_manifest["arrival_profile"]["offsets_sha256"]) == 64
+    assert first_manifest["content"]["adapter"] == "synthetic-engineering-v1"
+    coverage = first_manifest["coverage"]
+    assert coverage == validate_formal_v2_trace(
+        first,
+        prefix_catalog=first_manifest["prefix_catalog"],
+        require_prefix_catalog=True,
+    )
+    assert coverage == validate_formal_mixed_trace(
+        first,
+        prefix_catalog=first_manifest["prefix_catalog"],
+        require_prefix_catalog=True,
+    )
+    assert coverage["formal_mixed"] is True
+    assert coverage["exact_validation_pair_count"] == 30
+    assert coverage["singleton_validation_count"] == 420
+    assert coverage["cold_noise_singleton_count"] == 60
+
+    cells = {}
+    for request in first:
+        cells.setdefault((request.phase, request.scenario), []).append(request)
+    assert set(cells) == {
+        (phase, scenario)
+        for phase in FORMAL_V2_PHASES
+        for scenario in FORMAL_V2_SCENARIOS
+    }
+    for cell in cells.values():
+        assert [request.workload_role for request in cell] == list(FORMAL_V2_ROLES)
+
+
+def test_formal_v2_token_lcp_is_recomputed_with_runtime_tokenizer():
+    requests, manifest = _formal_v2_trace()
+
+    evidence = verify_formal_v2_token_lcp(
+        requests,
+        manifest,
+        CharacterTokenizer(),
+    )
+
+    assert evidence["verified"] is True
+    assert evidence["prefix_group_count"] == len(manifest["prefix_catalog"])
+
+    wrong_tokenizer = json.loads(json.dumps(manifest))
+    wrong_tokenizer["tokenizer"]["name_or_path"] = "different-tokenizer"
+    with pytest.raises(ValueError, match="tokenizer identity"):
+        verify_formal_v2_token_lcp(
+            requests,
+            wrong_tokenizer,
+            CharacterTokenizer(),
+        )
+
+    tampered = json.loads(json.dumps(manifest))
+    next(iter(tampered["prefix_catalog"].values()))[
+        "prompt_lcp_token_ids_sha256"
+    ] = "0" * 64
+    with pytest.raises(ValueError, match="disagrees with tokenizer"):
+        verify_formal_v2_token_lcp(
+            requests,
+            tampered,
+            CharacterTokenizer(),
+        )
+
+
+def test_formal_v2_encodes_shift_recall_and_multi_tenant_isolation():
+    requests, manifest = _formal_v2_trace()
+    coverage = manifest["coverage"]
+    for scenario in FORMAL_V2_SCENARIOS:
+        transition = coverage["prefix_reuse"]["transition_scenarios"][scenario]
+        groups = transition["primary_groups"]
+        assert transition["valid"] is True
+        assert groups["cold_start"] == groups["learn"] == groups["recall"]
+        assert groups["shift"] == groups["adapt"]
+        assert groups["cold_start"] != groups["shift"]
+
+    tenant_requests = [
+        request for request in requests if request.scenario == "multi_tenant"
+    ]
+    prefix_owners = {}
+    validation_owners = {}
+    for request in tenant_requests:
+        prefix_owners.setdefault(request.prefix_group, set()).add(request.tenant_id)
+        validation_owners.setdefault(request.validation_group, set()).add(
+            request.tenant_id
+        )
+    assert all(len(owners) == 1 for owners in prefix_owners.values())
+    assert all(len(owners) == 1 for owners in validation_owners.values())
+    assert coverage["multi_tenant"]["cross_tenant_prefix_groups"] == []
+    assert coverage["multi_tenant"]["cross_tenant_validation_groups"] == []
+
+
+@pytest.mark.parametrize("arrival_profile", ["low_pressure", "poisson", "high_burst"])
+def test_formal_v2_arrival_profiles_are_identified_and_round_trip(
+    tmp_path, arrival_profile
+):
+    requests, manifest = _formal_v2_trace(arrival_profile=arrival_profile)
+    trace_path, manifest_path = write_trace_bundle(tmp_path, requests, manifest)
+
+    loaded, loaded_manifest = load_trace(trace_path, manifest_path)
+    assert len(loaded) == FORMAL_V2_REQUEST_COUNT
+    assert loaded_manifest["arrival_profile"]["id"] == arrival_profile
+    assert loaded_manifest["coverage"]["formal_mixed"] is True
+
+
+def test_formal_v2_rejects_role_noise_tenant_and_catalog_mutations():
+    requests, manifest = _formal_v2_trace()
+
+    role_mutation = [request.to_dict() for request in requests]
+    role_mutation[0]["workload_role"] = "cold_noise_1"
+    with pytest.raises(ValueError, match="exactly one"):
+        validate_formal_v2_trace(role_mutation)
+
+    noise_mutation = [request.to_dict() for request in requests]
+    first_noise = next(
+        request for request in noise_mutation if request["workload_role"] == "cold_noise_1"
+    )
+    second_noise = next(
+        request for request in noise_mutation if request["workload_role"] == "cold_noise_2"
+    )
+    second_noise["prefix_group"] = first_noise["prefix_group"]
+    second_noise["prefix_sha256"] = first_noise["prefix_sha256"]
+    coverage = formal_v2_coverage(noise_mutation)
+    assert coverage["formal_mixed"] is False
+    assert any("not globally cold and unique" in error for error in coverage["errors"])
+
+    tenant_mutation = [request.to_dict() for request in requests]
+    tenant_row = next(
+        request
+        for request in tenant_mutation
+        if request["scenario"] == "multi_tenant"
+        and request["workload_role"] == "validation_repeat"
+    )
+    tenant_row["tenant_id"] = "tenant-crossed"
+    with pytest.raises(ValueError, match="cross tenants"):
+        validate_formal_v2_trace(tenant_mutation)
+
+    catalog = json.loads(json.dumps(manifest["prefix_catalog"]))
+    catalog.pop(next(iter(catalog)))
+    with pytest.raises(ValueError, match="prefix catalog lacks group"):
+        validate_formal_v2_trace(
+            requests, prefix_catalog=catalog, require_prefix_catalog=True
+        )
+
+    lcp_catalog = json.loads(json.dumps(manifest["prefix_catalog"]))
+    lcp_entry = next(iter(lcp_catalog.values()))
+    lcp_entry["prompt_lcp_tokens"] = lcp_entry["reported_prefix_tokens"] - 1
+    with pytest.raises(ValueError, match="token-LCP evidence mismatch"):
+        validate_formal_v2_trace(
+            requests,
+            prefix_catalog=lcp_catalog,
+            require_prefix_catalog=True,
+        )
+
+    reuse_mutation = [request.to_dict() for request in requests]
+    reuse_mutation[0]["expected_reuse_class"] = "shared_prefix"
+    with pytest.raises(ValueError, match="reuse classes disagree"):
+        validate_formal_v2_trace(reuse_mutation)
+
+
+def test_formal_v2_loader_rejects_arrival_identity_tampering(tmp_path):
+    requests, manifest = _formal_v2_trace()
+    trace_path, manifest_path = write_trace_bundle(tmp_path, requests, manifest)
+    tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+    tampered["arrival_profile"]["seed"] += 1
+    manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="arrival profile identity is invalid"):
+        load_trace(trace_path, manifest_path)
+
+
+def test_formal_v2_requires_exact_contract_size_and_mixed_scenario():
+    with pytest.raises(ValueError, match="must use the mixed"):
+        generate_trace(
+            CharacterTokenizer(),
+            scenario="rag",
+            request_count=FORMAL_V2_REQUEST_COUNT,
+            context_len=256,
+            suffix_len=32,
+            output_len=8,
+            request_rate=1.0,
+            seed=42,
+            trace_version="v2",
+        )
+    with pytest.raises(ValueError, match="requires 480 requests"):
+        generate_trace(
+            CharacterTokenizer(),
+            scenario="mixed",
+            request_count=80,
+            context_len=256,
+            suffix_len=32,
+            output_len=8,
+            request_rate=1.0,
+            seed=42,
+            trace_version="v2",
         )

@@ -201,20 +201,53 @@ workload后最多轮询12秒，正式LMCache point至少等待11秒；立即抓�
 系统语义定点校准：SAVER必须通过`functional_evidence_gate`并包含SSD load和
 CPU→GPU延迟，LMCache必须有physical retrieve，APC必须有cached token，native必须
 显式关闭APC且cached token为0。资格结果的延迟和吞吐不能相互比较；正式公平性由
-下述编排器对所有模式统一模型、GPU预算、CPU预算、trace、到达率和SLO保证。先在目标
-原生Linux环境冻结并审阅正式mixed trace：
+下述编排器对所有模式统一模型、GPU预算、CPU预算、trace、到达率和SLO保证。决赛正式
+长trace使用v2合同，先在目标原生Linux环境物化、冻结并审阅：
 
 ```bash
 python experiments/generate_adaptive_trace.py \
   --model-path /actual/model/snapshot \
-  --output-dir tmp/formal-mixed-80 \
-  --scenario mixed --num-prompts 80 \
-  --context-len 2048 --suffix-len 128 --output-len 32 --seed 42
+  --output-dir tmp/formal-adaptive-v2 \
+  --trace-version v2 \
+  --context-len 2048 --suffix-len 128 --output-len 32 \
+  --request-rate 2 --arrival-profile poisson --seed 42
 ```
 
-确认`manifest.json`的`coverage.formal_mixed=true`、每个phase/scenario cell均为四条且SHA256
-已记录后，再运行；同时应保留manifest的去重`prefix_catalog`，正式runner会以行级
-`prefix_sha256`和catalog原文复核共享prefix，而非信任可篡改的group标签：
+v2固定480条请求：6场景×5阶段×16角色。确认`manifest.json`使用v2 schema、
+`coverage.contract=formal-adaptive-v2`、每个cell角色完整、A→B→A回访、租户隔离、
+`arrival_profile`身份和offset SHA256均通过，再运行。manifest的去重`prefix_catalog`必须保留；
+正式runner以行级`prefix_sha256`和catalog原文复核共享prefix，而非信任可篡改的group标签：
+
+生成器实现版本6先把每条完整prompt拟合到目标token数，再对同一`prefix_group`的全部最终
+prompt token-ID求LCP。每组最终`prefix_tokens`取声明prefix上限与实际LCP长度的较小值，
+`suffix_tokens`补足到`prompt_tokens`。prefix catalog必须保存`reported_prefix_tokens`、
+`prompt_lcp_tokens`和`prompt_lcp_token_ids_sha256`；禁止分别tokenize prefix/suffix后直接相加，
+也不能只靠“prompt字符串以prefix文本开头”证明可共享token前缀。
+
+2026-07-22在WSL使用本地tokenizer完成过一次真实离线物化，命令为：
+
+```bash
+python experiments/generate_adaptive_trace.py \
+  --model-path Qwen/Qwen3-1.7B \
+  --output-dir tmp/formal-adaptive-v2-wsl-20260722 \
+  --trace-version v2 \
+  --context-len 4096 --suffix-len 128 --output-len 32 \
+  --request-rate 2 --arrival-profile high_burst --seed 42
+```
+
+以上命令在已经激活的`proj21-vllm`环境执行。工件为
+`tmp/formal-adaptive-v2-wsl-20260722/requests.jsonl`和同目录`manifest.json`：480请求，每条
+4096 prompt tokens，覆盖6场景×5阶段×16角色，`generator_version=6`，
+`coverage.contract=formal-adaptive-v2`，trace SHA256为
+`47c3ccd6aa224e4d34ae76d7ddb9dc766e4a42a000d78acdec19888259645a7d`，
+`arrival_profile.id=high_burst`，`arrival_profile.offsets_sha256`为
+`9c293126a9a0681ab164baac81052316488682ebcc2564f4d87804d04659d309`。
+其中280条的prefix/suffix为3968/128，200条为3967/129；共144个prefix group，8个边界敏感
+group报告3967。使用同一`--model-path`的runtime tokenizer复核结果为`verified=true`，实际
+group LCP最小3967、最大4096。
+这只证明离线内容、token边界、coverage和身份可物化，不是服务回放、原生Linux或性能证据。
+`low_pressure`、`poisson`和`high_burst`必须分别生成独立目录和manifest；一个manifest只绑定
+一个profile，不能把三种profile写成同一工件中的运行时选项。
 
 ```bash
 python experiments/run_competition_metrics.py \
@@ -227,26 +260,42 @@ python experiments/run_competition_metrics.py \
   --gate-result apc=/path/apc/single_result.json \
   --gate-result native=/path/native/single_result.json \
   --workload-scenario mixed \
-  --trace-path tmp/formal-mixed-80/requests.jsonl --num-prompts 80 \
+  --trace-path tmp/formal-adaptive-v2/requests.jsonl \
   --context-len 2048 --output-len 32 \
   --ttft-slo-ms 1000 --e2e-slo-ms 5000
 ```
 
-吞吐阶段先用本地tokenizer物化版本化JSONL trace和manifest，再让当前环境的官方
-`vllm bench serve`以custom dataset、固定顺序、零显式warmup回放。默认`mixed`覆盖RAG、
-多轮对话、Agent工具调用、代码扫描和多租户；也可分别传`rag`、`conversation`、`agent`、
-`code_scan`或`multi_tenant`。每个请求记录phase、session、tenant、prefix group、实测token、
-正确性组和归一化Poisson arrival offset。全部模式必须使用同一trace SHA256；正式final trace
-固定为80条（5场景×4阶段×4角色）：每个cell都有首次主请求、同prompt重放、同prefix不同tail和
-phase控制请求；`learn`重复A、`shift`引入B、`adapt`重复B并受控回归A。多租户的配对、共享
-prefix和A回归均保持tenant隔离。正式mixed必须预先用`experiments/generate_adaptive_trace.py`
-生成并以`--trace-path`锁定；runner拒绝未验证的coverage、缺manifest或非80条trace。8至16条
-mixed只允许`--diagnostic`，仅用于loader、数组、资源和策略关联，不产生goodput或性能结论。
-vLLM 0.23的custom dataset加载器依赖`pandas`；应安装当前`requirements.txt`，启动前用
-小trace做加载检查，不能等模型服务启动后才把缺依赖误判为数据面故障。
+提供`--trace-path`时，runner默认从实际JSONL行数推断`--num-prompts`；若仍显式传入，两者不等
+立即失败。没有外部trace时才使用兼容默认值80。这样v1/v2或以后冻结的新trace不会因遗留默认
+长度被静默截断，也不能通过只回放部分请求绕过coverage。
+
+正式v2入口还会用当次`--model-path`加载runtime tokenizer。tokenizer identity必须与manifest
+完全一致；随后重新核对全部prompt token数、每组token-ID LCP、reported prefix上限和catalog
+中的LCP长度/SHA，结果写入最终报告`token_lcp_verification`。只有`verified=true`才允许继续；
+`coverage.contract`等结构检查通过不能替代runtime tokenizer复核。复核后runner再次读取
+manifest并比较完整JSON对象；任何字段变化都停止，不能只凭trace SHA相同继续运行。
+
+吞吐阶段先用本地tokenizer物化版本化JSONL trace和manifest，再由
+`experiments/replay_adaptive_trace.py`按已物化arrival offset异步发送请求；RPS搜索只对完整
+offset序列做统一缩放，不重新采样到达过程。replayer通过`X-Request-Id`发送和核对请求身份，
+保存请求/响应ID、逐请求TTFT/E2E、输出、token usage、实际dispatch offset、scaled-offset
+SHA256和最大dispatch lag。正式point缺少`arrival_replay_evidence`、trace SHA、响应ID回显或
+offset身份时直接失败。官方`vllm bench serve`仍可用于无版本trace的兼容诊断，但不再承担
+正式v2精确回放。
+
+runner会根据manifest rate和本point实际offered RPS独立重算scale及完整offset SHA，并要求
+replayer报告的rate/scale/SHA完全一致；实际最大dispatch lag还必须不超过
+`--max-dispatch-lag-ms`。字段伪造、rate错配、SHA错配或lag越界均使point失败。
+
+v2覆盖RAG、多轮对话、Agent工具调用、代码扫描、多租户和冷热迁移，阶段为
+`cold_start/learn/shift/adapt/recall`；角色覆盖exact repeat、同prefix不同tail、热/温/竞争
+prefix、一次性冷噪声和控制请求。每个场景形成A→B→A，`recall`用于观察旧热集回访。
+`low_pressure`、`poisson`、`high_burst`三种arrival profile都是被manifest固定的独立正式
+负载，不可根据结果选择性只报告某一种。v1的80请求mixed继续用于历史兼容；8至16请求只允许
+`--diagnostic`，仅检查loader、数组、资源和策略关联，不产生goodput或性能结论。
 
 正式point使用显式TTFT/E2E SLO，先指数扩大RPS再二分搜索，最终边界重复两次。每个point
-必须具有完整detailed result、锁定trace/request ID绑定、零请求错误、输入输出长度一致和
+必须具有完整逐请求result、精确到达回放、锁定trace/request ID绑定、零请求错误、输入输出长度一致和
 同窗口进程树资源采样；任一缺失均失败。cold/full-prefill 与 cached/open-tail、以及不同
 RPS/动态batch的跨模式摘要差异只记录为`numerical_path_diagnostic`，不否决性能点；相同
 缓存边界的严格输出一致性继续由功能和容量门禁负责。最后一个请求完成后立即封口性能和资源窗口，
@@ -265,8 +314,32 @@ cold和紧邻的GPU APC reference，随后循环测量整个工作集；每个�
 recovery的cached-token边界必须逐请求相等，且全部输出逐一exact。SAVER/LMCache另存
 external来源证据。探索点只跑一次，最终边界重复三次。若搜索上限仍通过，结果只能作为容量下界，
 `effective_context_tokens`和扩展倍数保持N/A，不能把`--max-fillers`当作真实上限。
-正式报告在`competition_metrics.json`中同时保存门禁命中率/访问延迟、
-最大可持续RPS及增幅、最大有效工作集token及扩展倍数和所有point工件。
+正式报告在`competition_metrics.json`中同时保存原始门禁、全部point以及顶层`scorecard`。
+scorecard按四个mode直接给出`kv_cache_hit_rate`、`average_access_latency`、
+`effective_context_extension_factor`、`throughput_improvement`和`system_overhead`；每项都有
+`value/unit/source/valid/unavailable_reason`，不能让读者从原始JSON自行推算。缺少配对边界、
+物理counter或非右删失容量边界时值保持N/A，不能用0或历史结果补齐。
+
+KV物理命中counter还必须属于该mode的内置source白名单。未知字符串、用户提供的估算值、把
+APC cached tokens借给SAVER/LMCache，或多个确认point使用不一致来源时，scorecard必须拒绝并
+写N/A。qualification gate只有在runner完成校验并标记`verified=true`后才能作为无正式边界时
+的降级证据；source标签本身不是证据。
+
+导入qualification gate时还要逐mode对账统一字段与原始物理counter：SAVER的
+`cache_hit_tokens`必须等于`external_cache_hit_tokens`和SAVER聚合的`external_hit_tokens`；
+LMCache必须等于external counter和实际retrieved tokens；APC必须等于API cached tokens；
+native三者都必须为0。`cache_hit_rate`必须严格等于`cache_hit_tokens / cache_eligible_tokens`。
+全部counter必须是有限非负整数，eligible必须为正，hit不得超过eligible；rate和cold/warm
+TTFT必须是有限数，rate还必须位于`[0, 1]`。NaN、正负Inf、负数、非整数token、越界hit或
+任一token/rate不一致都拒绝整个gate。SAVER的`ssd_load_complete`和`cpu_to_gpu_complete`
+latency count、LMCache `retrieve_count`必须是正整数；APC的external hit counter必须为0。
+不能只因`cache_hit_valid=true`而接受。
+
+每个正式point还生成reuse ledger：逐请求记录expected reuse class和eligible input tokens。
+APC只有在响应返回与request ID严格对齐的`cached_tokens`数组时才能逐请求归属；SAVER和当前
+LMCache接口只提供run级物理token时，分子可以作为同trace聚合命中率，但
+`per_request_physical_attribution_available=false`。分子、分母、source或请求集合不兼容时
+整项判无效，不从TTFT反推。
 
 资源开销与workload使用相同计时窗口。CPU报告core-seconds、raw/配额归一利用率、
 p50/p95、饱和比例和RSS；GPU报告进程树显存及NVML可用时的进程级SM utilization；同时
@@ -297,20 +370,42 @@ vLLM shared offload region还会在`/dev/shm`创建多GiB mmap。runner终止服
 `policy_decision`和`admission`事件。检查策略动作、接受/拒绝数和phase统计时使用聚合后的逻辑
 计数；评估telemetry开销时同时报告原始事件行数/字节数，不能混淆两种口径。
 
-run-scoped SSD使用CRC32降低大块KV双向校验的CPU开销，restart模式继续使用
-BLAKE2b-128。两者的算法写入namespace和文件头，不能混用；两种模式的corruption
+run-scoped SSD使用预分配定长slot slab、内存catalog和CRC32降低逐block文件/索引事务及
+大块KV双向校验的CPU开销；restart模式继续使用独立不可变文件、SQLite索引和BLAKE2b-128。
+两者的算法和物理语义写入namespace，不能混用；两种模式的corruption
 门禁都必须验证损坏块被拒绝、目标CPU块不发生部分修改，不能因为run模式较快而跳过
 checksum或staged load。
+
+不要把store和load笼统写成同一种job原子性。run store只有全部条带成功后才发布该job的
+catalog；restart store按完整key独立原子发布，一个批次允许部分key失败，且
+`completed_key_ids`只能包含已经完成rename/index/catalog发布的key。run和restart load则都在
+job级staging中完成校验，任一key失败都不修改CPU目标。普通观测链可以保留部分store批次中
+已真实发布key的后续load/GPU complete因果，但严格功能资格要求SSD store/load failure count
+都为0，不能拿部分成功批次通过门禁。
+
+并发store门禁必须覆盖同一批次同时含existing、其他job的pending和new key：pending不得重复
+物理写，new仍应完成；背压只影响new，不能覆盖pending owner的inflight/resident终态。run还
+要注入staging分配失败并核对read bytes、job和active refs归零；在活动load期间移除catalog项
+时，slot必须retire到最后一个引用释放后才能复用。restart取消应保留仍有效payload且
+`quarantined=false`，真实checksum/身份故障才进入quarantine。
 
 冷层容量也必须按当次工作集校准。2026-07-15的Qwen3-4B长输出门禁中，1 GiB SSD
 在约1.14 GB写入后淘汰目标并使恢复门禁失败，2 GiB在相同参数下完成三级恢复；这
 只是该次配置的上下界证据，不是可硬编码到其他模型或设备的容量表。
 
 并发恢复还必须检查CPU primary容量。若多个请求待恢复prefix的总block数超过CPU池，
-vLLM tiering可能在完整prefix ready前反复promotion/eviction。当前SAVER在scheduler step
-末尾对完整prefix做原子CPU预留：已有ready块先临时pin，全部SSD缺失块一次批量分配，任一
-容量条件不满足都不启动部分SSD读取。多个owner只有在owner数、SSD read job和活跃prefix
-联合CPU block并集三项预算同时满足时才可并行；长期等不到额度或进展时fail-open重算。
+vLLM tiering可能在prefix ready前反复promotion/eviction。当前SAVER在scheduler step末尾对
+待恢复prefix做联合CPU预留：已有ready块先临时pin，SSD缺失块一次批量分配。相同key的并发
+请求加入同一promotion flight，不重复物理读取；请求取消只撤销自己的consumer，最后一个
+consumer离开才取消底层job，迟到完成不得重新发布。多个owner只有在owner数、SSD read job
+和活跃prefix联合CPU block并集三项预算同时满足时才可并行；长期等不到额度或进展时
+fail-open重算。单group、`block_size_factor=1`时，超出联合预留的长prefix可只恢复从起点
+开始的最大完整逻辑前缀并重算尾部；其他几何仍整请求fail-open。
+
+reserve前必须对完整选中prefix按`primary → active promotion flight → secondary tier`重新分类，
+不能继续使用scan早期快照。测试应覆盖同一step中前一owner使后一个请求的ready key被驱逐：
+该key必须重新进入secondary load。任何key重分类后为真miss时，整个请求以
+`source_missing_after_revalidation` fail-open，不能只恢复其余块。
 
 相关配置为`--promotion-max-owners`和`--promotion-reserve-ratio`，默认分别为2和1.0。
 报告应保存`store_prefix_admission`、`promotion_queue_entered`、`promotion_plan_reserved/released`、
@@ -319,6 +414,27 @@ pinned、owner/CPU reserve limit和queue/plan耗时。`ssd_store_complete`/`ssd_
 `origin`区分前台store、deferred backing与promotion load，不能把异步完成强行归到HTTP请求。
 若SSD promotion显著多于CPU→GPU blocks，或物理恢复为0，
 仍应按组装抖动/纯重算测点判为无效，不能把runner完成冒充三级收益。
+
+`--require-offload-roundtrip`还必须通过`ssd_gpu_load_completed_blocks>0`和
+`same_key_three_tier_roundtrip>0`。聚合器按timestamp排序完成事件，并以物理key求交：同run
+资格必须存在`ssd_store_complete → ssd_load_complete → promotion_gpu_load_completed`；跨重启
+复用至少要有`ssd_load_complete → promotion_gpu_load_completed`。`promotion_gpu_load_prepared`
+只用于诊断引用准备，不能替代成功`complete_load`。缺完成事件或same-key链路都不能宣称
+GPU→CPU→SSD→CPU→GPU因果闭环；性能/容量报告只能写
+`reuse_tier=cpu_or_ssd_unattributed`。
+
+严格门禁还要求`ssd_store_failures=0`和`ssd_load_failures=0`。普通键级血缘允许从失败批次的
+`completed_key_ids`中识别真实已发布key，但这只用于诊断/观测，不能降低功能资格的零失败要求。
+
+run duplicate门禁还应在另一个写job占满队列时重提已resident key：结果必须成功、列入
+`skipped_existing_key_ids`，且`failure_code`为空、`resource_skipped_key_ids`为空。若出现
+`write_backpressure`，说明无I/O的duplicate被错误耦合到无关队列状态。
+
+比较策略层时，`--ablation lru`必须显示`policy_mode=lru`。该模式与SAVER共享相同数据层、
+准入和deferred/urgent backing合同，但不运行Ghost/FTRL或详细feature训练；若LRU仍出现学习
+feedback、权重更新，或提前逐出未完成backing的块，该point不具备公平性。不能通过关闭SSD、
+改变CPU池或切换持久性模式来制造“纯LRU”优势。`policy_mode=arc`当前只能配eager backing；
+`arc + deferred`应在启动时明确失败，不能用于对照。
 
 `saver_bench.py`会从首阶段`cached_tokens=0`的真实cold请求计算TTFT/token中位数，并通过
 `kv_transfer_params`把`cost_us + token_count + source`传给同一功能workload的后续请求；

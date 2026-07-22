@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import statistics
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,265 @@ def _latency_summary_ms(values_s: list[float]) -> dict[str, Any]:
     }
 
 
+def _build_reuse_ledger(
+    raw: dict[str, Any], requests: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Bind cache-eligible tokens and optional vLLM APC counters to each request."""
+    input_lens = raw.get("input_lens", [])
+    errors = raw.get("errors", [])
+    cached_raw = raw.get("cached_tokens")
+    cached_array_available = isinstance(cached_raw, list)
+    cached_array_aligned = (
+        cached_array_available and len(cached_raw) == len(requests)
+    )
+    rows: list[dict[str, Any]] = []
+    invalid_reasons: list[str] = []
+    if len(input_lens) != len(requests):
+        invalid_reasons.append("input_lens does not align with the trace")
+    if len(errors) != len(requests):
+        invalid_reasons.append("errors does not align with the trace")
+    if cached_array_available and not cached_array_aligned:
+        invalid_reasons.append("cached_tokens array does not align with the trace")
+
+    api_total = 0
+    api_values_valid = cached_array_aligned
+    eligible_total = 0
+    for index, request in enumerate(requests):
+        eligible_tokens = (
+            int(input_lens[index]) if index < len(input_lens) else None
+        )
+        expected_reuse_class = str(request.get("expected_reuse_class") or "")
+        row = {
+            "request_id": str(request.get("request_id") or f"index-{index}"),
+            "expected_reuse_class": expected_reuse_class,
+            "eligible_tokens": eligible_tokens,
+            "apc_api_cached_tokens": None,
+            "apc_api_cached_tokens_valid": False,
+            "apc_api_cached_tokens_unavailable_reason": (
+                "vLLM detailed result does not contain an aligned cached_tokens array"
+            ),
+            "physical_hit_tokens": None,
+            "physical_hit_source": None,
+            "physical_hit_tokens_valid": False,
+            "physical_hit_tokens_unavailable_reason": (
+                "connector physical counter has not been bound to the ledger"
+            ),
+        }
+        if eligible_tokens is not None and eligible_tokens >= 0:
+            eligible_total += eligible_tokens
+        else:
+            api_values_valid = False
+            invalid_reasons.append(f"{row['request_id']} has invalid eligible_tokens")
+        if expected_reuse_class not in {"cold", "shared_prefix"}:
+            invalid_reasons.append(
+                f"{row['request_id']} has unsupported expected_reuse_class"
+            )
+        if cached_array_aligned:
+            value = cached_raw[index]
+            valid_value = (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and float(value).is_integer()
+                and int(value) >= 0
+                and eligible_tokens is not None
+                and int(value) <= eligible_tokens
+            )
+            if valid_value:
+                cached_tokens = int(value)
+                row.update(
+                    {
+                        "apc_api_cached_tokens": cached_tokens,
+                        "apc_api_cached_tokens_valid": True,
+                        "apc_api_cached_tokens_unavailable_reason": "",
+                    }
+                )
+                api_total += cached_tokens
+            else:
+                api_values_valid = False
+                row["apc_api_cached_tokens_unavailable_reason"] = (
+                    "cached_tokens is non-integral, negative, or exceeds eligible_tokens"
+                )
+                invalid_reasons.append(
+                    f"{row['request_id']} has an invalid cached_tokens value"
+                )
+        rows.append(row)
+
+    request_errors = [
+        rows[index]["request_id"]
+        for index, error in enumerate(errors[: len(rows)])
+        if str(error or "")
+    ]
+    if request_errors:
+        invalid_reasons.append("request errors are present")
+    api_valid = bool(
+        cached_array_aligned
+        and api_values_valid
+        and not request_errors
+        and eligible_total > 0
+    )
+    return {
+        "schema_version": "saver.reuse-ledger.v1",
+        "denominator_definition": "sum of measured per-request input tokens",
+        "rows": rows,
+        "aggregate": {
+            "request_count": len(rows),
+            "eligible_tokens": eligible_total if len(input_lens) == len(requests) else None,
+            "expected_reuse_class_counts": dict(
+                sorted(
+                    {
+                        reuse_class: sum(
+                            row["expected_reuse_class"] == reuse_class for row in rows
+                        )
+                        for reuse_class in {row["expected_reuse_class"] for row in rows}
+                    }.items()
+                )
+            ),
+            "apc_api_cached_tokens": api_total if api_valid else None,
+            "apc_api_cached_tokens_valid": api_valid,
+            "apc_api_cached_tokens_unavailable_reason": (
+                ""
+                if api_valid
+                else (
+                    "vLLM detailed result lacks a valid aligned cached_tokens array"
+                )
+            ),
+            "physical_hit_tokens": None,
+            "physical_hit_rate": None,
+            "physical_hit_source": None,
+            "physical_hit_tokens_valid": False,
+            "physical_hit_tokens_unavailable_reason": (
+                "connector physical counter has not been bound to the ledger"
+            ),
+            "per_request_physical_attribution_available": False,
+            "denominator_compatible": None,
+            "invalid_reasons": list(dict.fromkeys(invalid_reasons)),
+        },
+    }
+
+
+def _finalize_reuse_ledger(
+    ledger: dict[str, Any],
+    mode: str,
+    *,
+    saver: dict[str, Any] | None = None,
+    lmcache: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Attach a mode's physical hit counter without fabricating request ownership."""
+    result = deepcopy(ledger)
+    aggregate = result["aggregate"]
+    rows = result["rows"]
+    eligible = aggregate.get("eligible_tokens")
+    physical_tokens: int | None = None
+    source: str | None = None
+    unavailable_reason = ""
+    per_request = False
+
+    if mode == "apc":
+        if aggregate.get("apc_api_cached_tokens_valid") is True:
+            physical_tokens = int(aggregate["apc_api_cached_tokens"])
+            source = "vllm_detailed_cached_tokens_array"
+            per_request = True
+            for row in rows:
+                row.update(
+                    {
+                        "physical_hit_tokens": row["apc_api_cached_tokens"],
+                        "physical_hit_source": source,
+                        "physical_hit_tokens_valid": True,
+                        "physical_hit_tokens_unavailable_reason": "",
+                    }
+                )
+        else:
+            unavailable_reason = aggregate.get(
+                "apc_api_cached_tokens_unavailable_reason",
+                "vLLM APC cached-token array is unavailable",
+            )
+    elif mode == "native":
+        if aggregate.get("apc_api_cached_tokens_valid") is True:
+            api_tokens = int(aggregate["apc_api_cached_tokens"])
+            if api_tokens == 0:
+                physical_tokens = 0
+                source = "vllm_detailed_cached_tokens_array_native_no_apc"
+                per_request = True
+                for row in rows:
+                    row.update(
+                        {
+                            "physical_hit_tokens": 0,
+                            "physical_hit_source": source,
+                            "physical_hit_tokens_valid": True,
+                            "physical_hit_tokens_unavailable_reason": "",
+                        }
+                    )
+            else:
+                unavailable_reason = (
+                    "native no-cache mode unexpectedly reported APC cached tokens"
+                )
+        else:
+            unavailable_reason = (
+                "native detailed result lacks an aligned cached_tokens array"
+            )
+    elif mode == "saver-offload":
+        saver = saver or {}
+        if "external_hit_tokens" in saver:
+            physical_tokens = int(saver.get("external_hit_tokens", 0) or 0)
+            source = "saver_run_scoped_external_hit_tokens"
+            unavailable_reason = (
+                "SAVER physical tokens are aggregate-only and cannot be assigned "
+                "to individual trace requests"
+            )
+        else:
+            unavailable_reason = "SAVER run-scoped physical token counter is unavailable"
+    elif mode == "lmcache-cpu":
+        lmcache = lmcache or {}
+        if lmcache.get("available") is True and "hit_tokens" in lmcache:
+            physical_tokens = int(lmcache.get("hit_tokens", 0) or 0)
+            source = "lmcache_run_scoped_physical_hit_tokens"
+            unavailable_reason = (
+                "LMCache physical tokens are aggregate-only and cannot be assigned "
+                "to individual trace requests"
+            )
+        else:
+            unavailable_reason = str(
+                lmcache.get("reason")
+                or "LMCache run-scoped physical token counter is unavailable"
+            )
+    else:
+        unavailable_reason = f"physical hit semantics are undefined for mode {mode}"
+
+    denominator_compatible = bool(
+        isinstance(eligible, int)
+        and eligible > 0
+        and physical_tokens is not None
+        and 0 <= physical_tokens <= eligible
+    )
+    valid = bool(
+        denominator_compatible
+        and source
+        and not aggregate.get("invalid_reasons")
+    )
+    if physical_tokens is not None and not denominator_compatible:
+        unavailable_reason = (
+            "physical hit tokens are negative or exceed the measured eligible-token "
+            "denominator"
+        )
+    aggregate.update(
+        {
+            "physical_hit_tokens": physical_tokens if valid else None,
+            "physical_hit_rate": physical_tokens / eligible if valid else None,
+            "physical_hit_source": source if valid else None,
+            "physical_hit_tokens_valid": valid,
+            "physical_hit_tokens_unavailable_reason": (
+                "" if valid else unavailable_reason
+            ),
+            "per_request_physical_attribution_available": per_request and valid,
+            "per_request_physical_attribution_unavailable_reason": (
+                "" if per_request and valid else unavailable_reason
+            ),
+            "denominator_compatible": denominator_compatible,
+        }
+    )
+    return result
+
+
 def _analyze_trace_outputs(
     raw: dict[str, Any],
     requests: list[dict[str, Any]],
@@ -54,6 +314,18 @@ def _analyze_trace_outputs(
             "detailed benchmark result does not align with trace: "
             + ", ".join(f"{name}={len(fields[name])}" for name in missing)
         )
+
+    expected_request_ids = [str(request["request_id"]) for request in requests]
+    raw_request_ids = raw.get("request_ids")
+    raw_response_ids = raw.get("response_ids")
+    request_identity_available = isinstance(raw_request_ids, list)
+    request_identity_matches = (
+        request_identity_available and raw_request_ids == expected_request_ids
+    )
+    response_identity_available = isinstance(raw_response_ids, list)
+    response_identity_matches = (
+        response_identity_available and raw_response_ids == expected_request_ids
+    )
 
     rows: list[dict[str, Any]] = []
     phase_rows: dict[str, list[dict[str, Any]]] = {}
@@ -191,6 +463,8 @@ def _analyze_trace_outputs(
         and not error_request_ids
         and not input_length_mismatches
         and not output_length_mismatches
+        and (not request_identity_available or request_identity_matches)
+        and (not response_identity_available or response_identity_matches)
     )
     numerical_path_diagnostic = {
         "available": validation_pairs > 0,
@@ -206,6 +480,7 @@ def _analyze_trace_outputs(
             "observed" if validation_mismatches else "not_observed"
         ),
     }
+    successful_rows = [row for row in rows if row["succeeded"]]
     return {
         "scope": (
             "trace/result integrity for serving goodput; payload recovery remains "
@@ -234,7 +509,24 @@ def _analyze_trace_outputs(
         "input_length_mismatch_request_ids": input_length_mismatches,
         "output_length_mismatch_count": len(output_length_mismatches),
         "output_length_mismatch_request_ids": output_length_mismatches,
+        "request_identity": {
+            "available": request_identity_available,
+            "matches": request_identity_matches if request_identity_available else None,
+            "response_available": response_identity_available,
+            "response_matches": (
+                response_identity_matches if response_identity_available else None
+            ),
+        },
         "request_output_sha256": request_output_sha256,
+        "latency": {
+            "ttft_ms": _latency_summary_ms(
+                [row["ttft_s"] for row in successful_rows]
+            ),
+            "e2e_ms": _latency_summary_ms(
+                [row["e2e_s"] for row in successful_rows]
+            ),
+        },
+        "reuse_ledger": _build_reuse_ledger(raw, requests),
         "phase_summary": phase_summary,
         "adaptation": adaptation,
     }
@@ -326,6 +618,10 @@ def _policy_events_by_phase(
             "telemetry_bytes": 0,
             "by_phase": {},
         }
+    request_index = {
+        str(request.get("request_id") or ""): index
+        for index, request in enumerate(requests)
+    }
     for path in root.glob(f"{run_id}.*.jsonl"):
         telemetry_bytes += path.stat().st_size
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -347,7 +643,7 @@ def _policy_events_by_phase(
                 continue
             policy_events += 1
             request_id = str(event.get("request_id") or "")
-            index: int | None = None
+            index: int | None = request_index.get(request_id)
             # vLLM's OpenAI server wraps --request-id-prefix with its own
             # completion prefix and suffix (for example
             # ``cmpl-trace-<hash>-7-0-<uuid>``).  The versioned trace marker

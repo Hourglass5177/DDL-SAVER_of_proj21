@@ -37,16 +37,30 @@ run-scoped process-sharded JSONL metrics
 
 ### SSD
 
-`SAVERSSDSecondaryTier`以一个不可变文件保存一个完整逻辑block。两种持久性共享临时文件完整写入、原子`rename`和批量SQLite WAL索引提交，但保证不同：
+`SAVERSSDSecondaryTier`始终以完整逻辑block为发布和恢复单位，但`run`与`restart`使用不同的物理布局，不能只把二者理解为checksum强度不同：
 
-- `run`用于单服务、run-scoped的可重建冷层，不承诺进程/主机故障后的复用；使用CRC32检测传输/介质偶发损坏，省略逐文件`fdatasync`和目录`fsync`，使用批量索引事务降低热路径写放大。
+- `run`用于单服务、run-scoped的可重建冷层，不承诺进程/主机故障后的复用。启动时创建并截断一个按完整block定长分槽的预分配slab，slot header保存key、group、长度和CRC32，catalog只在本进程内发布；条带worker使用`pwritev/preadv`批量处理任务，避免每个block创建文件、rename和提交SQLite。服务结束后该slab可直接删除，不能跨重启复用。
 - `restart`用于跨服务复用和故障门禁；使用BLAKE2b-128，每个payload先`fdatasync`，同一批次按目录合并`fsync`，再批量提交索引，并要求稳定hash seed和完整namespace身份。
 
-文件头记录schema、namespace、内容键、group、payload长度、checksum算法/值和effective codec，checksum算法也进入namespace身份。两种模式都保留完整块、checksum、原子可见性和staged load正确性；`run`降低的是故障持久性和密码学摘要强度，不是数据校验或命中门禁。算法或namespace不匹配必须拒绝，run payload不得作为restart复用证据。
+restart文件头记录schema、namespace、内容键、group、payload长度、checksum算法/值和effective codec；run slot header记录足以拒绝错key、错group、截断和checksum不符的数据。checksum算法进入namespace身份。两种模式的load都保留完整块、checksum和job级staged all-or-nothing CPU commit；`run`降低的是故障持久性、独立文件事务和密码学摘要强度，不是数据校验或命中门禁。算法或namespace不匹配必须拒绝，run payload不得作为restart复用证据。
 
-SSD执行器把load/store拆成完整块任务，读写worker按当前进程CPU affinity自动定容；读worker优先恢复、写worker优先降级，空闲时可以跨队列steal。store直接对被vLLM ref count保护的共享CPU行计算checksum并以`writev`写入，不再复制整块Python `bytes`；同一job的目录同步合并，最终只做一次SQLite事务。任务和待写字节仍有硬上限，不允许无界排队。
+SSD执行器把load/store拆成有界任务，读写worker按当前进程CPU affinity自动定容；读worker优先恢复、写worker优先降级，空闲时可以跨队列steal。store直接对被vLLM ref count保护的共享CPU行计算checksum并写入，不复制整块Python `bytes`。run按一个job的全部条带完成后一次发布内存catalog，任一条带失败则该run job不发布并归还全部slot。restart按完整key独立执行临时文件、原子rename、目录同步和索引/catalog发布；一个批次可以部分成功，`completed_key_ids`只能包含已完成rename/index/catalog发布的key，不能把未发布key计入物理store。任务、读/写job、待读/写bytes均有硬上限；超过写预算只产生可审计的resource-skipped，不能无界排队。
 
-读取先把同一promotion job的全部block并行`pread`到一个job级staging区并分别校验；任一block失败时不修改CPU目标。全部校验成功后才一次性写入CPU共享区。`run`也遵守该规则，不能用降低持久性换取部分load可见。LRU容量按实际文件字节计算，活跃或受保护key不能被删除；重启时清理半写临时文件、删除失效索引并校验孤儿文件。
+并发store先把key严格分为`existing`、`pending`和`new`。restart和run都不重复写另一个job已经
+持有的pending key，但同一批次的new key仍可正常提交；完成事件分别发布
+`skipped_existing_key_ids`、`skipped_pending_key_ids`和`resource_skipped_key_ids`。run写背压
+只把本job的new key标为resource-skipped，绝不能把另一个job仍在写入的pending key改成失败。
+这种合流减少重复物理I/O，但pending key的最终resident状态仍由原owner job唯一发布。
+纯existing duplicate在分类后直接成功返回；即使无关写job已占满队列，也不能把它标成
+`write_backpressure`，因为该请求没有产生新的物理写或资源需求。
+
+读取先把同一promotion job的全部block按条带读入一个job级staging区并分别校验；任一block失败或收到取消时不修改CPU目标。全部条带校验成功且job仍有有效consumer后才一次性写入CPU共享区。取消区分排队任务、运行任务和已终态任务；运行中的系统调用可以自然结束，但迟到结果不得再次发布。LRU容量按实际slot/文件字节计算，活跃或受保护key不能被删除；restart启动时清理半写临时文件、删除失效索引并校验孤儿文件。
+
+staging分配本身也属于事务边界：`MemoryError`或尺寸溢出必须回滚read-byte预算、活动key引用
+和pending job状态。run catalog项被移除时，若仍有活动读引用，对应slot进入retired集合，直到
+最后一个引用释放后才可回到free list，防止slot复用造成ABA式错读。主动取消只产生
+`failure_code=canceled`，不把仍通过身份/checksum校验的restart payload当成corruption迁入
+quarantine；只有真实解码、身份或checksum失败才隔离数据。
 
 vLLM要求一个外部prefix的全部block同时在CPU primary ready后才会提交GPU load。当多个
 请求的promotion总工作集超过CPU池时，直接并发promotion可能互相驱逐并活锁。SAVER
@@ -60,9 +74,23 @@ promotion允许多个请求owner，但同时受三层硬预算约束：`promotio
 `max_pending_read_jobs`以及所有活跃prefix物理block并集不超过CPU primary的
 `promotion_reserve_ratio`。等待请求使用FIFO有界队列；单prefix本身超过预算时立即
 fail-open重算，暂时无owner/CPU/I/O额度时等待，超过`promotion_stall_timeout_s`后重算。
-共享的在飞block只等待原owner完成，不重复读取。fallback不计external hit，也不会用无限
+相同物理key同时只允许一个promotion flight。后到请求以consumer身份加入已有flight，按
+自己完整prefix所依赖的全部private/shared flight等待；任一consumer结束只撤销自身依赖，
+只有最后一个consumer离开才取消底层读取。flight成功后每个仍有效consumer分别取得自己的
+临时pin，迟到、失败或已取消完成不得发布为ready。fallback不计external hit，也不会用无限
 `deferred`换取虚假命中率。默认owner上限为2、CPU预留比例为1.0；它们是能力上限而非
-固定并发承诺，实际能否并行仍由本次prefix几何和SSD队列决定。
+固定并发承诺，实际能否并行仍由本次prefix几何、联合key集合和SSD队列决定。
+
+当单请求完整prefix本身超过CPU联合预留，而KV几何为单group且`block_size_factor=1`时，
+manager可以只选择从prefix起点开始、按完整逻辑block边界截断的最大可恢复前缀，尾部明确
+返回miss并由vLLM重算。该路径绝不恢复中间洞或半个KV group；其他几何继续fail-open整请求
+重算，直到有专门正确性矩阵证明部分恢复安全。
+
+promotion scan只是初步观测。真正占用CPU reserve前，manager必须按所选完整prefix顺序重新
+查询`primary ready`、已有active flight和secondary tier，并据此重建ready、dependency、
+pending和secondary-load集合。这样同一scheduler step内被前一owner驱逐的“旧ready”块会重新
+归入secondary，而不会在预留后形成前缀洞；若任一选中key在三处都不存在，则以
+`source_missing_after_revalidation`整请求fail-open重算，不能预留剩余子集或制造虚假命中。
 
 load准入比较的是请求级完整prefix成本。客户端通过`kv_transfer_params`提供经测量的
 `cost_us + token_count + source`，scheduler只按本次可物理恢复tokens缩放；SSD侧仅用成功
@@ -88,7 +116,7 @@ namespace至少包含模型ID、显式revision、解析后的HuggingFace commit�
 
 读任务、写任务和待写字节分别设置上限。写侧超过上限时，不阻塞vLLM CPU父任务，而是将尚未存在的SSD backing记为`resource_skipped`并允许后续重算；已存在的重复key保持resident。该路径不是I/O失败，也不产生physical store或external hit。读取队列饱和则返回失败，由tiering生命周期fail-open重算。deferred manager额外限制同时在飞的background backing job；只要存在promotion/SSD read就不启动新写，非urgent写还必须等待活跃前台请求数落入预算。urgent backing可以解开CPU逐出，但仍服从读优先和在飞写上限。
 
-普通run默认使用deferred backing：GPU→CPU成功后先让完整块在CPU可用，CPU超过高水位时只维持“已落SSD且可安全逐出”的滚动储备；储备下限取CPU块数5%与最近store批次的较大值。真正需要逐出未备份块时，replacement先请求urgent backing并原子返回deferred，绝不先丢数据；连续两次资源失败后才fail-open丢弃并允许以后重算。显式跨服务SSD root和corruption门禁默认使用eager backing，保证服务停止前已发布完整持久副本。`tier_stress`持续制造CPU逐出时，大部分被接纳块最终仍应写SSD；deferred减少的是尚未面临逐出的驻留块写放大，不会回避三级链路。
+普通run默认使用deferred backing：GPU→CPU成功后先让完整块在CPU可用，CPU超过高水位时只维持“已落SSD且可安全逐出”的滚动储备；储备目标结合CPU比例、已backed/inflight块和近期store burst的有界EWMA，burst贡献最多扩展到受限窗口并持续衰减，避免一次长请求永久抬高后台写目标。真正需要逐出未备份块时，replacement先请求urgent backing并原子返回deferred，绝不先丢数据；连续两次资源失败后才fail-open丢弃并允许以后重算。显式跨服务SSD root和corruption门禁默认使用eager backing，保证服务停止前已发布完整持久副本。`tier_stress`持续制造CPU逐出时，大部分被接纳块最终仍应写SSD；deferred减少的是尚未面临逐出的驻留块写放大，不会回避三级链路。
 
 ## MLT与fallback
 
@@ -114,6 +142,8 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 - replacement policy必须遵守vLLM ref count和protected key，候选不足时返回`None`，不得部分逐出。
 - store decision同时表达CPU admission和可选SSD backing；load decision只控制本次promotion。策略不能直接改payload、索引、ref count或任务完成状态。
 - `policy_mode=saver`接入Ghost/乘法权重ranking；只有物理逐出才登记ghost，之后真实ready才产生反馈。异常或选择结果非法时确定性回退LRU。
+- `policy_mode=lru`是同数据面的公平静态基线：仍执行相同CPU/SSD准入、deferred backing、urgent backing、load和失败合同，但不构造Ghost/FTRL、不训练权重、不累计详细策略feature，也不发学习feedback；淘汰严格使用vLLM维护的LRU候选顺序，未完成SSD backing的块仍不得提前逐出。不能让名义LRU暗中承担SAVER学习开销或绕开数据安全生命周期。
+- `policy_mode=arc`保留既有学习路径，但当前没有与deferred backing一致的ownership合同，因此配置组合`arc + deferred`在启动时明确拒绝；ARC只能配eager backing，不能静默降级或产生无owner的后台写。
 - 八维position/dependency/access/recency/shared/ref/complete均已有scheduler真实来源；`request_seen_count`来自真实活跃/已完成owner，`complete`不再是死特征。请求可携带同context冷态TTFT实测成本，scheduler按物理可复用tokens缩放后与成功SSD store/load的每物理block EWMA比较；画像缺失或无成功I/O样本时对应字段保持`None`。APC同请求覆盖仍不可用。策略收益尚未验收，当前三级链路正确性不依赖策略收益结论。
 
 ## 指标语义
@@ -140,6 +170,44 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 - 单run只发布绝对request/output/total-token throughput。正式增幅由外部编排器在
   固定trace和SLO下配对计算；有效上下文扩展以固定请求长度的物理可复用工作集为
   对象，以GPU-only APC为基线，不使用单请求OOM边界。
+- `competition_metrics.json.scorecard`直接按`native`、`apc`、`lmcache-cpu`和
+  `saver-offload`给出四项比赛指标及系统开销。每个值必须同时携带unit、source、valid和
+  unavailable_reason；KV命中来自同trace的reuse ledger，吞吐增幅只来自已确认goodput边界，
+  上下文倍数只来自非右删失容量边界。scorecard不生成综合总分，也不从原始字段猜值。
+- scorecard的物理命中分子还必须通过按mode固定的source白名单：SAVER只接受run-scoped或
+  SAVER external-hit token counter，LMCache只接受physical-retrieved token counter，APC/native
+  只接受逐请求API/detailed cached-token来源。来源未知、跨mode借用、同组point来源不一致或
+  gate未标记verified时整项为N/A，不能因数值范围看似合理而采信。
+- qualification gate中的整数counter和延迟必须是有限数；拒绝NaN、Inf、负数、非整数token、
+  `hit_tokens > eligible_tokens`以及与token比例不一致的rate。统一`cache_hit_tokens`还必须与
+  SAVER external、LMCache retrieved、APC API或native零命中的原始counter逐mode完全一致。
+  SAVER的SSD load/CPU→GPU latency count和LMCache retrieve count必须是正整数，APC的external
+  counter必须为0。
+- SSD权威因果事件是成功`complete_load`之后发布的`promotion_gpu_load_completed`，其中携带
+  实际完成的物理key；`promotion_gpu_load_prepared`只说明GPU load引用已准备，保留为诊断，
+  不能证明传输完成。跨重启SSD恢复至少要求按timestamp排序的同key
+  `ssd_load_complete → promotion_gpu_load_completed`；同run完整三级往返还要求同key
+  `ssd_store_complete → ssd_load_complete → promotion_gpu_load_completed`。因果未闭合时
+  `reuse_tier`必须为`cpu_or_ssd_unattributed`，不能仅凭总量相等推断SSD命中。
+- 普通观测窗口可以保留restart部分失败批次中已真实发布key的因果链，因为链路只消费
+  `completed_key_ids`；严格`functional_evidence_gate`除此之外还要求
+  `ssd_store_complete`和`ssd_load_complete`的failure count都为0，部分成功不能冒充资格通过。
+
+正式trace v2继续使用v2 schema，当前生成器实现版本为6。生成器先把每条完整prompt拟合到
+目标token数，再对同一`prefix_group`的全部最终prompt token-ID求最长公共前缀（LCP）；最终
+`prefix_tokens`取声明prefix上限与该LCP长度的较小值，`suffix_tokens`补足到完整prompt长度。
+catalog按group记录`reported_prefix_tokens`、`prompt_lcp_tokens`和
+`prompt_lcp_token_ids_sha256`。不能单独tokenize suffix后相加，也不能只用prefix文本开头检查
+代替token-ID LCP，因为BPE merge可能跨边界。
+每个manifest只冻结一个arrival profile及其`arrival_profile.offsets_sha256`；三种profile需要
+分别物化为三个独立bundle，不能在同一manifest中事后切换。
+
+正式competition入口必须用当次`--model-path`在本地重新加载tokenizer，先要求其identity与
+manifest tokenizer identity完全一致，再重新tokenize全部prompt、计算每组LCP并核对上述
+catalog字段。结果写入`token_lcp_verification`；只有`verified=true`才能进入正式运行。
+结构coverage和prefix文本检查不能替代这一步，tokenizer identity或任何LCP证据不一致都拒绝。
+verification后入口再次读取manifest并比较完整对象，而非只比较trace SHA，防止校验期间
+catalog、tokenizer或LCP字段变化后验证结果与实际回放工件脱钩。
 
 ## 已验证与未验证
 
@@ -148,6 +216,13 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 clean原生Linux证据已分别完成：`9471389`记录三运行跨服务持久化、首次新store前复用、定点corruption/quarantine和exact自愈；`e963aa2`记录`mlt-mode=auto`的双向MLT strict roundtrip。两者证明当时clean commit上的单卡Qwen3-4B功能，不证明正式性能、多拓扑或多模型。
 
 策略数据合同和单次SSD故障hook在232项单元测试通过。clean提交`60426bc`的原生`auto` strict运行完成双向MLT、三级物理闭环、128 external tokens和exact recovery；`multi_round`完成712次Ghost/FTRL更新，access/reuse/complete/recency等核心信号非零。ENOSPC、publish后index前错误和load commit前取消也已形成原生定点工件。仍未完成：并发shared信号、APC/recompute成本、真实crash/short-write/queue saturation/NVMe长压、多模型/非标准KV group、策略收益、冷层压缩、多GPU/TP/PP以及正式五维矩阵。完整证据边界见`docs/analysis/2026-07-14-native-policy-and-fault-gates.md`。
+
+2026-07-22工作树新增run slab、条带I/O、共享promotion flight、取消/迟到完成治理、受限
+部分前缀、backing储备平滑、公平LRU、正式trace v2、exact replay、reuse ledger和scorecard。
+当前共享工作树已完成本地完整单元回归、compileall和diff-check，并离线物化一份generator v6
+的high-burst正式trace bundle；尚未在本轮最终clean commit上运行原生Linux三级资格、故障
+矩阵或正式长trace服务矩阵。因此本文只描述实现合同和本地证据，不据此宣称吞吐、goodput、
+SLO、命中率、上下文扩展或系统开销已经改善。
 
 ## 第三方边界
 

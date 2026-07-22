@@ -256,6 +256,58 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
     --compression --compression-config aggressive --tag with-aggressive
 ```
 
+### 4.7 正式长trace准备（最终矩阵暂缓）
+
+数据层开发就绪门槛满足前，只物化和静态审查trace，不启动昂贵矩阵：
+
+```bash
+python experiments/generate_adaptive_trace.py \
+  --model-path /actual/model/snapshot \
+  --output-dir tmp/formal-adaptive-v2 \
+  --trace-version v2 \
+  --context-len 4096 --suffix-len 128 --output-len 32 \
+  --request-rate 2 --arrival-profile poisson --seed 42
+```
+
+必须核对480请求、6场景、5阶段、16角色、A→B→A、tenant隔离、prefix catalog、trace SHA和
+arrival offset SHA。生成器版本6对同group全部最终prompt token-ID求LCP，reported prefix取
+声明上限与LCP较小值，suffix补足到完整prompt；catalog必须含reported/LCP token数和LCP
+token-ID SHA。`low_pressure`、`poisson`、`high_burst`分别
+物化为独立目录和manifest；每个manifest只固定一个profile及其
+`arrival_profile.offsets_sha256`，不能在同一工件内事后切换。只有已知
+P0/P1数据层错误关闭、队列/内存/取消有界、聚焦原生资格通过后，才把锁定trace交给
+`run_competition_metrics.py`；不要用生成成功替代服务级exact replay或性能证据。
+
+当前已物化的WSL离线开发工件使用：
+
+```bash
+python experiments/generate_adaptive_trace.py \
+  --model-path Qwen/Qwen3-1.7B \
+  --output-dir tmp/formal-adaptive-v2-wsl-20260722 \
+  --trace-version v2 \
+  --context-len 4096 --suffix-len 128 --output-len 32 \
+  --request-rate 2 --arrival-profile high_burst --seed 42
+```
+
+该命令在已激活的`proj21-vllm`环境执行。`requests.jsonl`含480条且每条均为4096 prompt
+tokens，覆盖6场景×5阶段×16角色；280条prefix/suffix为3968/128，200条为3967/129。
+manifest含144个prefix group，其中8个边界敏感group报告3967；
+`coverage.contract=formal-adaptive-v2`，trace SHA为
+`47c3ccd6aa224e4d34ae76d7ddb9dc766e4a42a000d78acdec19888259645a7d`，
+`arrival_profile.id=high_burst`，`arrival_profile.offsets_sha256`为
+`9c293126a9a0681ab164baac81052316488682ebcc2564f4d87804d04659d309`。该工件只通过离线
+物化/静态校验，不代表正式服务回放、原生Linux或性能结论。
+
+正式competition入口会用当次`--model-path`重新加载tokenizer，要求其identity与manifest
+完全一致，再重新tokenize全部prompt并核对每组LCP长度/SHA和reported上限。上述工件的runtime
+复核为`token_lcp_verification.verified=true`，实际group LCP最小3967、最大4096。结构coverage
+通过不能替代这项运行时复核；复核后runner会再次读取并比较完整manifest对象，任一字段变化
+都拒绝，避免verification与实际回放工件脱钩。
+
+exact replay聚合器从manifest和point实际offered RPS独立重算scale及scaled-offset SHA，并以
+`--max-dispatch-lag-ms`限制最大调度迟到。rate/scale/SHA错配或lag越界都必须使point失败；
+不能只检查字段存在和非负。
+
 ## 五、测试原则
 
 ### 5.1 核心原则
@@ -276,17 +328,20 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
 1. 四模式先按各自缓存语义生成当前clean commit的资格`single_result.json`；资格配置
    只证明功能，不能比较性能。SAVER必须通过完整物理三级门禁。
 2. KV命中率读取明确source的物理token分子和prompt-token分母。SAVER的run级事件
-   不强行归属到单个warm请求，因此warm-only字段可以为N/A。
+   不强行归属到单个warm请求，因此warm-only字段可以为N/A。gate拒绝NaN/Inf、负数、非整数
+   token、`hit > eligible`、rate不一致及SAVER/LMCache/APC/native原始counter不一致；SAVER
+   latency count和LMCache retrieve count必须为正整数，APC external counter必须为0。
 3. 平均访问延迟同时检查cold/recovery TTFT/E2E和四段tier latency分布；count=0时
    mean/p50/p95/p99必须为N/A。
-4. 吞吐先物化带SHA256 manifest的custom JSONL trace，再由`vllm bench serve`固定顺序、
-   零warmup、Poisson到达回放。正式mixed固定80条（5场景×4阶段×4角色），每个cell都有
-   exact pair、same-prefix different-tail和显式A/B shift-return；多租户配对和回归不得跨tenant。
-   非80条mixed只能`--diagnostic`，不得进入正式goodput。请求错误、trace绑定、输入/输出长度和
-   同窗口资源采样都是point硬门禁；cold完整prefill与cached/open-tail、或不同RPS跨模式的
-   output digest差异只作数值路径诊断。同缓存边界reference/recovery的严格输出一致性仍是功能和
-   容量硬门禁。指数扩大RPS建立成功/失败区间，
-   再二分定位最大可持续goodput；
+4. 吞吐先物化带SHA256 manifest的JSONL trace，再由
+   `experiments/replay_adaptive_trace.py`按物化offset精确回放；RPS搜索只能整体缩放offset，
+   不能重新采样。决赛trace v2固定480条（6场景×5阶段×16角色），覆盖RAG、对话、Agent、
+   代码扫描、多租户、冷热迁移以及A→B→A回访，并分别冻结`low_pressure`、`poisson`、
+   `high_burst` arrival profile。请求/响应ID、trace SHA、scaled-offset SHA、dispatch lag、错误、
+   输入输出长度和同窗口资源都是point硬门禁。v1的80条mixed只作兼容；小trace只能
+   `--diagnostic`。cold完整prefill与cached/open-tail、或不同RPS跨模式的output digest差异只作
+   数值路径诊断；同缓存边界reference/recovery的严格一致性仍是功能和容量硬门禁。指数扩大
+   RPS建立成功/失败区间，再二分定位最大可持续goodput；
 5. 有效上下文使用`working_set_reuse`循环回放整个唯一前缀集合。每个前缀先cold后
    立即生成GPU APC reference，再统一恢复整个工作集；reference/recovery的cached-token
    边界必须逐请求相等。容量点要求每个恢复请求的physical cached-token覆盖率达到固定阈值且逐请求输出exact；只验证一个热点
@@ -298,13 +353,26 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
 8. CPU记录core-seconds、配额归一利用率、RSS和p50/p95，GPU显存按进程树归属，SM
    utilization优先使用NVML进程样本；process I/O、采样器duty、迁移放大和窗口backing
    有效性同时保存。采样不可用为N/A，不能以0通过正式point。
-9. online trace按cold_start/learn/shift/adapt输出phase延迟、SLO恢复滞后和可归属策略事件。
+9. online trace v2按cold_start/learn/shift/adapt/recall输出phase延迟、SLO恢复滞后和可归属策略事件。
    物理miss/recompute无法逐请求归属时明确N/A，不能从TTFT反推。
+10. 最终`competition_metrics.json.scorecard`必须直接列出四模式的KV物理命中率、平均访问
+    延迟、有效上下文扩展倍数、吞吐增幅和系统开销；每项带value/unit/source/valid/N/A原因。
+    每个point的reuse ledger要记录eligible tokens和counter来源；SAVER/LMCache只有run级物理
+    counter时不得伪造逐请求归属。
+11. `policy_mode=lru`与SAVER使用相同CPU/SSD、准入、backing和失败合同，但不得执行
+    Ghost/FTRL、权重更新或详细feature训练。出现学习事件的LRU结果判为不公平。
+12. 三级权威因果使用按timestamp排序、同物理key的`ssd_load_complete` →
+    `promotion_gpu_load_completed`；同run资格再要求此前有`ssd_store_complete`。
+    `promotion_gpu_load_prepared`只作诊断，缺completed链路时`reuse_tier`必须为
+    `cpu_or_ssd_unattributed`。
+13. run store按job的全部stripe完成后发布；restart store按完整key原子发布，批次允许部分失败，
+    `completed_key_ids`只含已真实发布key。两种load均为staged all-or-nothing。普通键级链可保留
+    部分批次的真实成功key，但严格功能门禁要求SSD store/load failure均为0。
 
 ### 5.2 Workload设计原则
 
 1. **可控压力**：filler计数基于实际GPU/CPU容量计算，确保每级溢出
-2. **确定性**：先生成一次trace并固定manifest SHA256；相同seed只是生成条件，不能代替工件一致性
+2. **确定性**：先生成一次trace并固定manifest、arrival profile和offset SHA256；相同seed只是生成条件，不能代替工件一致性
 3. **对抗性**：prefix_fork（共享前缀分叉→噪声→恢复）、recency_trap（热块→长噪声→重访）、hot_prefix_then_noise（热前缀→一次性噪声→恢复）设计专门的对抗模式测试驱逐策略
 4. **多轮累积**：multi_round重复fill+recover以累积ghost反馈
 5. **真实感文本**：15段手写技术段落（~200词/段），覆盖KV Cache、GPU、vLLM、分布式、ML等领域，比机械重复更接近真实场景

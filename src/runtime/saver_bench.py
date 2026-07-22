@@ -716,7 +716,7 @@ def _build_server_cmd(
             if ablation == "no_mlt":
                 effective_mlt_mode = "off"
             effective_backing_mode = saver_backing_mode or (
-                "eager" if saver_ssd_root or ablation == "no_ghost_ftrl" else "deferred"
+                "eager" if saver_ssd_root else "deferred"
             )
             effective_store_admission_mode = saver_store_admission_mode or (
                 "all" if saver_ssd_root or ablation == "no_admission" else "adaptive"
@@ -923,6 +923,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         ),
         enable_request_id_headers=bool(
             getattr(args, "trace_pair_diagnostic", False)
+            or getattr(args, "enable_request_id_headers", False)
         ),
         diagnostic_attention_backend=(
             str(getattr(args, "diagnostic_attention_backend", "") or "")
@@ -2981,6 +2982,19 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "demote_bytes": saver_int.get("demote_bytes", 0),
             "promote_count": report.saver_promote_count,
             "promote_bytes": saver_int.get("promote_bytes", 0),
+            "event_failures": saver_int.get("event_failures", {}),
+            "ssd_gpu_load_prepared_blocks": saver_int.get(
+                "ssd_gpu_load_prepared_blocks", 0
+            ),
+            "ssd_gpu_load_prepared_tokens": saver_int.get(
+                "ssd_gpu_load_prepared_tokens", 0
+            ),
+            "ssd_gpu_load_completed_blocks": saver_int.get(
+                "ssd_gpu_load_completed_blocks", 0
+            ),
+            "ssd_gpu_load_completed_tokens": saver_int.get(
+                "ssd_gpu_load_completed_tokens", 0
+            ),
             "admission_accepts": report.saver_admission_accepts,
             "admission_rejects": report.saver_admission_rejects,
             "load_avg_latency_us": report.saver_load_avg_latency_us,
@@ -3011,6 +3025,9 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             ),
             "observed_window_backing_utility": saver_int.get(
                 "observed_window_backing_utility", {}
+            ),
+            "observed_window_tier_chain": saver_int.get(
+                "observed_window_tier_chain", {}
             ),
         },
         "lmcache": lmcache_int,
@@ -3092,6 +3109,9 @@ def _validate_functional_evidence(
     validation = result.get("validation", {})
     saver = result.get("saver", {})
     system = result.get("system", {})
+    event_failures = saver.get("event_failures", {})
+    if not isinstance(event_failures, dict):
+        event_failures = {}
     predicates = {
         "request_errors=0": int(phase.get("num_errors", 0) or 0) == 0,
         "exact_match=true": validation.get("exact_match") is True,
@@ -3101,6 +3121,21 @@ def _validate_functional_evidence(
         "gpu_to_cpu_blocks>0": int(saver.get("save_count", 0) or 0) > 0,
         "ssd_demote_blocks>0": int(saver.get("demote_count", 0) or 0) > 0,
         "ssd_promote_blocks>0": int(saver.get("promote_count", 0) or 0) > 0,
+        "ssd_store_failures=0": int(
+            event_failures.get("ssd_store_complete", 0) or 0
+        ) == 0,
+        "ssd_load_failures=0": int(
+            event_failures.get("ssd_load_complete", 0) or 0
+        ) == 0,
+        "ssd_gpu_load_completed_blocks>0": int(
+            saver.get("ssd_gpu_load_completed_blocks", 0) or 0
+        ) > 0,
+        "same_key_three_tier_roundtrip>0": int(
+            saver.get("observed_window_tier_chain", {}).get(
+                "same_run_roundtrip_completed_keys", 0
+            )
+            or 0
+        ) > 0,
         "cpu_to_gpu_blocks>0": int(saver.get("load_count", 0) or 0) > 0,
         "external_hit_tokens>0": int(saver.get("external_hit_tokens", 0) or 0) > 0,
         "ssd_write_bytes>0": int(system.get("ssd_write_bytes", 0) or 0) > 0,
@@ -3112,15 +3147,27 @@ def _validate_functional_evidence(
             engine_blocks = {}
         d2h = engine_blocks.get("gpu_to_cpu", {})
         h2d = engine_blocks.get("cpu_to_gpu", {})
+        save_count = int(saver.get("save_count", 0) or 0)
+        load_count = int(saver.get("load_count", 0) or 0)
+        d2h_total = sum(
+            int(value or 0) for value in d2h.values()
+        ) if isinstance(d2h, dict) else 0
+        h2d_total = sum(
+            int(value or 0) for value in h2d.values()
+        ) if isinstance(h2d, dict) else 0
+        d2h_mlt = int(d2h.get("mlt", 0) or 0) if isinstance(d2h, dict) else 0
+        h2d_mlt = int(h2d.get("mlt", 0) or 0) if isinstance(h2d, dict) else 0
         predicates.update(
             {
                 "mlt_effective=mlt": saver.get("mlt_effective") == "mlt",
-                "mlt_gpu_to_cpu_blocks>0": int(
-                    d2h.get("mlt", 0) if isinstance(d2h, dict) else 0
-                ) > 0,
-                "mlt_cpu_to_gpu_blocks>0": int(
-                    h2d.get("mlt", 0) if isinstance(h2d, dict) else 0
-                ) > 0,
+                "mlt_gpu_to_cpu_blocks>0": d2h_mlt > 0,
+                "mlt_cpu_to_gpu_blocks>0": h2d_mlt > 0,
+                "mlt_gpu_to_cpu_all_successful_blocks": (
+                    save_count > 0 and d2h_mlt == save_count == d2h_total
+                ),
+                "mlt_cpu_to_gpu_all_successful_blocks": (
+                    load_count > 0 and h2d_mlt == load_count == h2d_total
+                ),
             }
         )
     failed = [name for name, passed in predicates.items() if not passed]

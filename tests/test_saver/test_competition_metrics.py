@@ -15,8 +15,10 @@ from experiments.run_competition_metrics import (
     _cleanup_point_ssd,
     _derive_recompute_profile,
     _ensure_point_disk_budget,
+    _exact_trace_replay_evidence,
     _parse_modes,
     _policy_attribution_evidence,
+    _prepare_trace,
     _read_capacity_recovery_coverage,
     _server_args,
     _saver_physical_reuse_evidence,
@@ -28,17 +30,21 @@ from experiments.run_competition_metrics import (
 )
 from src.runtime.adaptive_trace import (
     FORMAL_MIXED_REQUEST_COUNT,
+    FORMAL_V2_REQUEST_COUNT,
     build_manifest,
     generate_trace,
     load_trace,
 )
 from src.runtime.adaptive_metrics import (
     _apply_cross_mode_output_diagnostics,
+    _build_reuse_ledger,
     _cross_mode_output_equivalence,
+    _finalize_reuse_ledger,
     _pareto_relations,
     _policy_events_by_phase,
 )
 from src.runtime.competition_metrics import (
+    build_competition_scorecard,
     relative_improvement,
     search_integer_boundary,
     search_sustainable_rate,
@@ -172,10 +178,279 @@ def test_relative_improvement_is_null_without_paired_baseline():
     assert relative_improvement(None, 10.0) is None
 
 
+def test_reuse_ledger_binds_only_real_aligned_apc_arrays():
+    requests = [
+        {
+            "request_id": "r0",
+            "expected_reuse_class": "cold",
+        },
+        {
+            "request_id": "r1",
+            "expected_reuse_class": "shared_prefix",
+        },
+    ]
+    raw = {
+        "input_lens": [128, 128],
+        "errors": ["", ""],
+        "cached_tokens": [0, 96],
+    }
+
+    ledger = _finalize_reuse_ledger(
+        _build_reuse_ledger(raw, requests), "apc"
+    )
+
+    assert ledger["rows"][0]["eligible_tokens"] == 128
+    assert ledger["rows"][1]["expected_reuse_class"] == "shared_prefix"
+    assert ledger["rows"][1]["apc_api_cached_tokens"] == 96
+    assert ledger["rows"][1]["physical_hit_tokens"] == 96
+    aggregate = ledger["aggregate"]
+    assert aggregate["eligible_tokens"] == 256
+    assert aggregate["physical_hit_tokens"] == 96
+    assert aggregate["physical_hit_rate"] == pytest.approx(0.375)
+    assert aggregate["per_request_physical_attribution_available"] is True
+
+
+def test_reuse_ledger_does_not_invent_missing_apc_or_external_request_ownership():
+    requests = [
+        {"request_id": "r0", "expected_reuse_class": "shared_prefix"},
+        {"request_id": "r1", "expected_reuse_class": "shared_prefix"},
+    ]
+    base = _build_reuse_ledger(
+        {"input_lens": [100, 100], "errors": ["", ""]}, requests
+    )
+
+    apc = _finalize_reuse_ledger(base, "apc")
+    assert apc["aggregate"]["physical_hit_tokens_valid"] is False
+    assert apc["aggregate"]["physical_hit_rate"] is None
+    assert "cached_tokens" in apc["aggregate"][
+        "physical_hit_tokens_unavailable_reason"
+    ]
+
+    saver = _finalize_reuse_ledger(
+        base, "saver-offload", saver={"external_hit_tokens": 80}
+    )
+    assert saver["aggregate"]["physical_hit_tokens_valid"] is True
+    assert saver["aggregate"]["physical_hit_rate"] == pytest.approx(0.4)
+    assert saver["aggregate"]["per_request_physical_attribution_available"] is False
+    assert all(row["physical_hit_tokens"] is None for row in saver["rows"])
+
+
+def test_reuse_ledger_invalidates_incompatible_physical_denominator():
+    base = _build_reuse_ledger(
+        {"input_lens": [100], "errors": [""]},
+        [{"request_id": "r0", "expected_reuse_class": "shared_prefix"}],
+    )
+
+    ledger = _finalize_reuse_ledger(
+        base, "lmcache-cpu", lmcache={"available": True, "hit_tokens": 101}
+    )
+
+    assert ledger["aggregate"]["denominator_compatible"] is False
+    assert ledger["aggregate"]["physical_hit_tokens_valid"] is False
+    assert ledger["aggregate"]["physical_hit_tokens"] is None
+
+
 def test_vllm_cpu_offload_mode_is_diagnostic_only():
     assert _parse_modes(
         "saver-offload,vllm-cpu-offload", diagnostic=True
     ) == ["saver-offload", "vllm-cpu-offload"]
+
+
+def test_prepare_trace_infers_formal_request_count_from_manifest_bundle(
+    tmp_path, monkeypatch
+):
+    trace_path = tmp_path / "requests.jsonl"
+    trace_path.write_text("placeholder", encoding="utf-8")
+    requests = [
+        {
+            "request_id": f"r{index}",
+            "prompt_tokens": 2048,
+            "prefix_tokens": 1920,
+            "suffix_tokens": 128,
+            "output_tokens": 32,
+        }
+        for index in range(480)
+    ]
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.load_trace",
+        lambda _path: (requests, {"trace_sha256": "a" * 64}),
+    )
+    args = Namespace(
+        trace_path=str(trace_path),
+        num_prompts=None,
+        context_len=2048,
+        suffix_len=128,
+        output_len=32,
+    )
+
+    returned, _manifest = _prepare_trace(args, tmp_path / "out")
+
+    assert returned == trace_path.resolve()
+    assert args.num_prompts == 480
+
+
+def test_prepare_trace_accepts_conservative_bpe_boundary_prefix(
+    tmp_path, monkeypatch
+):
+    trace_path = tmp_path / "requests.jsonl"
+    trace_path.write_text("placeholder", encoding="utf-8")
+    requests = [
+        {
+            "request_id": "boundary",
+            "prompt_tokens": 2048,
+            "prefix_tokens": 1919,
+            "suffix_tokens": 129,
+            "output_tokens": 32,
+        }
+    ]
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.load_trace",
+        lambda _path: (requests, {"trace_sha256": "a" * 64}),
+    )
+    args = Namespace(
+        trace_path=str(trace_path),
+        num_prompts=None,
+        context_len=2048,
+        suffix_len=128,
+        output_len=32,
+    )
+
+    returned, _manifest = _prepare_trace(args, tmp_path / "out")
+
+    assert returned == trace_path.resolve()
+    assert args.num_prompts == 1
+
+
+def test_exact_trace_replay_evidence_binds_schema_manifest_and_ids():
+    trace = [
+        {"request_id": "r0", "arrival_offset_ms": 0.0},
+        {"request_id": "r1", "arrival_offset_ms": 500.0},
+    ]
+    manifest = {
+        "trace_sha256": "a" * 64,
+        "arrival_process": {"request_rate": 2.0},
+    }
+    offsets_sha = hashlib.sha256(b"[0.0,0.5]").hexdigest()
+    raw = {
+        "schema_version": "saver.exact-trace-replay.v1",
+        "request_ids": ["r0", "r1"],
+        "response_ids": ["r0", "r1"],
+        "arrival_replay": {
+            "trace_sha256": "a" * 64,
+            "manifest_rate": 2.0,
+            "offered_rate": 2.0,
+            "scale": 1.0,
+            "scaled_offsets_sha256": offsets_sha,
+            "max_dispatch_lag_ms": 1.25,
+        },
+    }
+
+    evidence = _exact_trace_replay_evidence(raw, manifest, trace)
+
+    assert evidence["passed"] is True
+    assert all(evidence["checks"].values())
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "failed_check"),
+    [
+        ("schema_version", "vllm-benchmark-result", "schema"),
+        ("response_ids", ["r1", "r0"], "response_ids"),
+    ],
+)
+def test_exact_trace_replay_evidence_rejects_substituted_results(
+    field, value, failed_check
+):
+    trace = [
+        {"request_id": "r0", "arrival_offset_ms": 0.0},
+        {"request_id": "r1", "arrival_offset_ms": 500.0},
+    ]
+    raw = {
+        "schema_version": "saver.exact-trace-replay.v1",
+        "request_ids": ["r0", "r1"],
+        "response_ids": ["r0", "r1"],
+        "arrival_replay": {
+            "trace_sha256": "a" * 64,
+            "manifest_rate": 2.0,
+            "offered_rate": 2.0,
+            "scale": 1.0,
+            "scaled_offsets_sha256": hashlib.sha256(b"[0.0,0.5]").hexdigest(),
+            "max_dispatch_lag_ms": 0.0,
+        },
+    }
+    raw[field] = value
+
+    evidence = _exact_trace_replay_evidence(
+        raw,
+        {
+            "trace_sha256": "a" * 64,
+            "arrival_process": {"request_rate": 2.0},
+        },
+        trace,
+    )
+
+    assert evidence["passed"] is False
+    assert evidence["checks"][failed_check] is False
+
+
+def test_exact_trace_replay_evidence_rejects_manifest_mismatch():
+    evidence = _exact_trace_replay_evidence(
+        {
+            "schema_version": "saver.exact-trace-replay.v1",
+            "request_ids": ["r0"],
+            "response_ids": ["r0"],
+            "arrival_replay": {
+                "trace_sha256": "b" * 64,
+                "manifest_rate": 2.0,
+                "offered_rate": 2.0,
+                "scale": 1.0,
+                "scaled_offsets_sha256": hashlib.sha256(b"[0.0]").hexdigest(),
+                "max_dispatch_lag_ms": 0.0,
+            },
+        },
+        {
+            "trace_sha256": "a" * 64,
+            "arrival_process": {"request_rate": 2.0},
+        },
+        [{"request_id": "r0", "arrival_offset_ms": 0.0}],
+    )
+
+    assert evidence["passed"] is False
+    assert evidence["checks"]["trace_sha256"] is False
+
+
+def test_exact_trace_replay_evidence_rejects_forged_offsets_and_late_dispatch():
+    trace = [{"request_id": "r0", "arrival_offset_ms": 0.0}]
+    manifest = {
+        "trace_sha256": "a" * 64,
+        "arrival_process": {"request_rate": 2.0},
+    }
+    raw = {
+        "schema_version": "saver.exact-trace-replay.v1",
+        "request_ids": ["r0"],
+        "response_ids": ["r0"],
+        "arrival_replay": {
+            "trace_sha256": "a" * 64,
+            "manifest_rate": 2.0,
+            "offered_rate": 2.0,
+            "scale": 1.0,
+            "scaled_offsets_sha256": "f" * 64,
+            "max_dispatch_lag_ms": 251.0,
+        },
+    }
+
+    evidence = _exact_trace_replay_evidence(
+        raw,
+        manifest,
+        trace,
+        expected_offered_rate=4.0,
+        max_dispatch_lag_ms=250.0,
+    )
+
+    assert evidence["passed"] is False
+    assert evidence["checks"]["arrival_rate_and_scale"] is False
+    assert evidence["checks"]["scaled_offsets_sha256"] is False
+    assert evidence["checks"]["dispatch_lag"] is False
 
     with pytest.raises(ValueError, match="diagnostic-only modes require --diagnostic"):
         _parse_modes("vllm-cpu-offload", diagnostic=False)
@@ -244,6 +519,7 @@ def test_saver_goodput_classifies_complete_ssd_roundtrip():
             "external_hit_tokens": 2048,
             "demote_count": 20,
             "promote_count": 4,
+            "observed_window_tier_chain": {"ssd_to_gpu_completed_keys": 4},
         }
     )
 
@@ -259,12 +535,29 @@ def test_saver_goodput_accepts_restart_reuse_without_same_run_save():
             "external_hit_tokens": 2048,
             "demote_count": 0,
             "promote_count": 4,
+            "observed_window_tier_chain": {"ssd_to_gpu_completed_keys": 4},
         }
     )
 
     assert evidence["passed"] is True
     assert evidence["reuse_tier"] == "ssd"
     assert evidence["ssd_roundtrip_exercised"] is False
+
+
+def test_saver_goodput_does_not_infer_ssd_tier_from_unrelated_counts():
+    evidence = _saver_physical_reuse_evidence(
+        {
+            "save_count": 40,
+            "external_hit_tokens": 2048,
+            "demote_count": 20,
+            "promote_count": 4,
+            "observed_window_tier_chain": {"ssd_to_gpu_completed_keys": 0},
+        }
+    )
+
+    assert evidence["passed"] is True
+    assert evidence["reuse_tier"] == "cpu_or_ssd_unattributed"
+    assert evidence["ssd_roundtrip_exercised"] is True
 
 
 @pytest.mark.parametrize(
@@ -318,6 +611,7 @@ def test_vllm_command_fixes_trace_arrivals_and_generation(tmp_path):
 def test_vllm_command_replays_one_custom_trace_without_shuffle(tmp_path):
     trace_path = tmp_path / "requests.jsonl"
     trace_path.write_text('{"prompt":"x","output_tokens":1}\n')
+    (tmp_path / "manifest.json").write_text("{}")
     args = Namespace(
         served_model_name="model",
         model_path="/model",
@@ -344,16 +638,15 @@ def test_vllm_command_replays_one_custom_trace_without_shuffle(tmp_path):
         vllm_cli="vllm",
     )
 
-    assert command[command.index("--dataset-name") + 1] == "custom"
-    assert command[command.index("--dataset-path") + 1] == str(trace_path)
-    assert command[command.index("--custom-output-len") + 1] == "-1"
-    assert "--disable-shuffle" in command
-    assert "--skip-chat-template" in command
-    assert "--no-oversample" in command
-    assert "--prefix-repetition-prefix-len" not in command
-    assert command[command.index("--request-id-prefix") + 1] == (
-        "trace-aaaaaaaaaaaa-"
+    assert command[1].endswith("experiments/replay_adaptive_trace.py")
+    assert command[command.index("--trace-path") + 1] == str(trace_path)
+    assert command[command.index("--manifest-path") + 1] == str(
+        tmp_path / "manifest.json"
     )
+    assert command[command.index("--output") + 1] == str(
+        tmp_path / "vllm-result.json"
+    )
+    assert "--prefix-repetition-prefix-len" not in command
 
 
 class _CharacterTokenizer:
@@ -388,6 +681,31 @@ def _formal_trace_contract_fixture():
     return [request.to_dict() for request in requests], manifest
 
 
+def _formal_v2_trace_contract_fixture():
+    tokenizer = _CharacterTokenizer()
+    requests = generate_trace(
+        tokenizer,
+        scenario="mixed",
+        request_count=FORMAL_V2_REQUEST_COUNT,
+        context_len=256,
+        suffix_len=32,
+        output_len=8,
+        request_rate=1.0,
+        seed=42,
+        trace_version="v2",
+    )
+    manifest = build_manifest(
+        requests,
+        tokenizer=tokenizer,
+        workload_scenario="mixed",
+        request_rate=1.0,
+        seed=42,
+        generator_commit="abc123",
+        trace_version="v2",
+    )
+    return [request.to_dict() for request in requests], manifest
+
+
 def test_formal_mixed_runner_requires_verified_manifest_coverage():
     requests, manifest = _formal_trace_contract_fixture()
     args = Namespace(workload_scenario="mixed", diagnostic=False)
@@ -396,6 +714,17 @@ def test_formal_mixed_runner_requires_verified_manifest_coverage():
     manifest["coverage"] = {"formal_mixed": True}
     with pytest.raises(RuntimeError, match="coverage"):
         _validate_trace_contract(args, requests, manifest)
+
+
+def test_formal_v2_runner_requires_runtime_token_lcp_verification():
+    requests, manifest = _formal_v2_trace_contract_fixture()
+    args = Namespace(workload_scenario="mixed", diagnostic=False)
+
+    with pytest.raises(RuntimeError, match="tokenizer-backed token-LCP"):
+        _validate_trace_contract(args, requests, manifest)
+
+    args._trace_token_lcp_verification = {"verified": True}
+    _validate_trace_contract(args, requests, manifest)
 
 
 def test_formal_mixed_runner_verifies_cataloged_prompt_prefixes():
@@ -610,6 +939,218 @@ def test_system_overhead_preserves_n_a_when_resource_sample_is_invalid():
     assert result["resource_unavailable_reasons"] == [
         "GPU attribution unavailable"
     ]
+
+
+def _scorecard_point(mode, *, rate, hit_tokens, eligible_tokens=1000):
+    tier_latency = {}
+    if mode == "saver-offload":
+        tier_latency = {
+            event: {
+                "count": 2,
+                "mean": mean,
+                "p50": mean,
+                "p95": mean * 1.2,
+                "p99": mean * 1.3,
+            }
+            for event, mean in (
+                ("gpu_to_cpu_complete", 100.0),
+                ("ssd_store_complete", 200.0),
+                ("ssd_load_complete", 300.0),
+                ("cpu_to_gpu_complete", 400.0),
+            )
+        }
+    return {
+        "passed": True,
+        "offered_rps": rate,
+        "trace": {
+            "latency": {
+                "ttft_ms": {"count": 10, "mean": 120.0, "p50": 100.0, "p95": 180.0, "p99": 190.0},
+                "e2e_ms": {"count": 10, "mean": 180.0, "p50": 160.0, "p95": 240.0, "p99": 250.0},
+            },
+            "reuse_ledger": {
+                "aggregate": {
+                    "eligible_tokens": eligible_tokens,
+                    "physical_hit_tokens": hit_tokens,
+                    "physical_hit_rate": hit_tokens / eligible_tokens,
+                    "physical_hit_source": {
+                        "saver-offload": "saver_run_scoped_external_hit_tokens",
+                        "lmcache-cpu": "lmcache_run_scoped_physical_hit_tokens",
+                        "apc": "vllm_detailed_cached_tokens_array",
+                        "native": "vllm_detailed_cached_tokens_array_native_no_apc",
+                    }[mode],
+                    "physical_hit_tokens_valid": True,
+                    "per_request_physical_attribution_available": mode in {"apc", "native"},
+                    "denominator_compatible": True,
+                }
+            },
+        },
+        "saver": {"tier_latency_us": tier_latency},
+        "resource": {
+            "valid": True,
+            "cpu_pct_normalized": 0.5,
+            "cpu_rss_delta_mb": 100.0,
+            "gpu_mem_delta_mb": 20.0,
+            "sampler_duty_fraction": 0.01,
+            "startup_s": 2.0,
+        },
+        "system_overhead": {
+            "cpu_core_seconds_per_request": 0.2,
+            "process_read_bytes_per_request": 10.0,
+            "process_write_bytes_per_request": 20.0,
+            "physical_movement_bytes_per_request": (
+                100.0 if mode == "saver-offload" else None
+            ),
+        },
+    }
+
+
+def _scorecard_report():
+    modes = ["saver-offload", "lmcache-cpu", "apc", "native"]
+    goodput = {
+        "saver-offload": 4.0,
+        "lmcache-cpu": 3.0,
+        "apc": 2.5,
+        "native": 2.0,
+    }
+    hit_tokens = {
+        "saver-offload": 600,
+        "lmcache-cpu": 500,
+        "apc": 400,
+        "native": 0,
+    }
+    return {
+        "gates": {},
+        "throughput": {
+            "modes": {
+                mode: {
+                    "max_sustainable_rps": goodput[mode],
+                    "request_goodput_rps": goodput[mode],
+                    "evidence_valid": True,
+                }
+                for mode in modes
+            },
+            "points": {
+                mode: [
+                    _scorecard_point(
+                        mode, rate=goodput[mode], hit_tokens=hit_tokens[mode]
+                    )
+                ]
+                for mode in modes
+            },
+        },
+        "effective_context": {
+            "modes": {
+                "saver-offload": {
+                    "boundary_censored": False,
+                    "effective_context_tokens": 20000,
+                    "effective_context_tokens_lower_bound": 20000,
+                    "context_extension_factor": 2.0,
+                    "semantic_scope": "reusable_completed-prefix_kv_working_set",
+                },
+                "lmcache-cpu": {
+                    "boundary_censored": False,
+                    "effective_context_tokens": 15000,
+                    "effective_context_tokens_lower_bound": 15000,
+                    "context_extension_factor": 1.5,
+                    "semantic_scope": "reusable_completed-prefix_kv_working_set",
+                },
+                "apc": {
+                    "boundary_censored": False,
+                    "effective_context_tokens": 10000,
+                    "effective_context_tokens_lower_bound": 10000,
+                    "context_extension_factor": 1.0,
+                    "semantic_scope": "reusable_completed-prefix_kv_working_set",
+                },
+            },
+            "unavailable": {"native": "native mode has no KV reuse capacity"},
+        },
+    }
+
+
+def test_scorecard_directly_reports_four_metrics_for_all_baselines():
+    scorecard = build_competition_scorecard(
+        _scorecard_report(),
+        modes=["saver-offload"],
+        throughput_baseline="native",
+        capacity_baseline="apc",
+    )
+
+    assert scorecard["mode_order"] == [
+        "saver-offload",
+        "lmcache-cpu",
+        "apc",
+        "native",
+    ]
+    saver = scorecard["modes"]["saver-offload"]
+    assert saver["kv_cache_hit_rate"]["value"] == pytest.approx(0.6)
+    assert saver["average_access_latency"]["value"] == 120.0
+    assert saver["effective_context_extension_factor"]["value"] == 2.0
+    assert saver["throughput_improvement"]["value"] == pytest.approx(100.0)
+    assert saver["system_overhead"]["valid"] is True
+    migration = saver["average_access_latency"]["details"]["migration_latency"]
+    assert migration["gpu_to_cpu"]["value"] == 100.0
+    assert migration["cpu_to_ssd"]["value"] == 200.0
+    assert migration["ssd_to_cpu"]["value"] == 300.0
+    assert migration["cpu_to_gpu"]["value"] == 400.0
+
+    native = scorecard["modes"]["native"]
+    assert native["kv_cache_hit_rate"]["value"] == 0.0
+    assert native["throughput_improvement"]["value"] == 0.0
+    assert native["effective_context_extension_factor"]["valid"] is False
+    assert native["effective_context_extension_factor"]["value"] is None
+    assert native["effective_context_extension_factor"]["unavailable_reason"]
+
+
+def test_scorecard_preserves_n_a_for_missing_or_inconsistent_evidence():
+    report = {
+        "gates": {
+            "apc": {
+                "kv_cache_hit": {
+                    "rate": 0.9,
+                    "tokens": 20,
+                    "eligible_tokens": 100,
+                    "source": "api_cached_tokens",
+                    "valid": True,
+                },
+                "access_latency": {},
+            }
+        }
+    }
+
+    scorecard = build_competition_scorecard(
+        report,
+        modes=["apc"],
+        throughput_baseline="native",
+        capacity_baseline="apc",
+    )
+
+    apc = scorecard["modes"]["apc"]
+    assert apc["kv_cache_hit_rate"]["valid"] is False
+    assert apc["kv_cache_hit_rate"]["value"] is None
+    assert apc["average_access_latency"]["value"] is None
+    assert apc["throughput_improvement"]["value"] is None
+    assert apc["system_overhead"]["value"] is None
+    for metric in apc.values():
+        assert {"value", "unit", "source", "valid", "unavailable_reason"} <= set(metric)
+
+
+def test_scorecard_rejects_untrusted_physical_counter_source():
+    report = _scorecard_report()
+    aggregate = report["throughput"]["points"]["saver-offload"][0]["trace"][
+        "reuse_ledger"
+    ]["aggregate"]
+    aggregate["physical_hit_source"] = "user_supplied_hit_estimate"
+
+    scorecard = build_competition_scorecard(
+        report,
+        modes=["saver-offload"],
+        throughput_baseline="native",
+        capacity_baseline="apc",
+    )
+
+    metric = scorecard["modes"]["saver-offload"]["kv_cache_hit_rate"]
+    assert metric["valid"] is False
+    assert metric["value"] is None
 
 
 def _boundary_point(outputs):
@@ -1216,6 +1757,8 @@ def _gate_payload(mode: str, *, api_tokens: int = 0) -> dict:
             "cache_hit_metric_source": "api_cached_tokens",
             "cache_hit_tokens": api_tokens,
             "api_cache_hit_tokens": api_tokens,
+            "external_cache_hit_tokens": 0,
+            "cache_hit_rate": api_tokens / 2048,
             "avg_ttft_cold_ms": 100.0,
             "avg_ttft_warm_ms": 50.0,
         },
@@ -1248,3 +1791,138 @@ def test_gate_preserves_mode_specific_qualification_config(tmp_path):
     load_phase = gate["access_latency"]["ssd_phase_latency_us"]
     assert load_phase["ssd_load_complete"]["read_us"]["mean"] == 42.0
     assert gate["access_latency"]["ssd_durability_counts"] == {"restart": 1}
+
+
+def test_apc_gate_rejects_disagreement_between_selected_and_api_counter(tmp_path):
+    payload = _gate_payload("apc", api_tokens=128)
+    payload["metrics"]["cache_hit_tokens"] = 64
+    payload["metrics"]["cache_hit_rate"] = 64 / 2048
+    path = tmp_path / "apc-inconsistent.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(RuntimeError, match="consistent physical cached-token"):
+        _validate_gate("apc", path)
+
+
+def test_apc_gate_rejects_external_counter_pollution(tmp_path):
+    payload = _gate_payload("apc", api_tokens=128)
+    payload["metrics"]["external_cache_hit_tokens"] = 1
+    path = tmp_path / "apc-external.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(RuntimeError, match="consistent physical cached-token"):
+        _validate_gate("apc", path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("cache_hit_rate", float("nan"), "ratio is internally inconsistent"),
+        ("avg_ttft_cold_ms", float("nan"), "finite positive"),
+        ("cache_hit_tokens", -1, "non-negative"),
+        ("cache_hit_tokens", 4096, "exceed denominator"),
+    ],
+)
+def test_gate_rejects_nonfinite_negative_and_out_of_range_metrics(
+    tmp_path, field, value, message
+):
+    payload = _gate_payload("native")
+    payload["metrics"][field] = value
+    path = tmp_path / f"invalid-{field}.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(RuntimeError, match=message):
+        _validate_gate("native", path)
+
+
+def test_saver_gate_rejects_disagreement_with_external_counter(tmp_path):
+    payload = _gate_payload("saver-offload")
+    payload["metrics"].update(
+        {
+            "cache_hit_metric_source": "saver_external_hit_tokens",
+            "cache_hit_tokens": 128,
+            "external_cache_hit_tokens": 128,
+            "cache_hit_rate": 128 / 2048,
+        }
+    )
+    payload["functional_evidence_gate"] = {"passed": True}
+    payload["saver"].update(
+        {
+            "external_hit_tokens": 64,
+            "tier_latency_us": {
+                "ssd_load_complete": {"count": 1},
+                "cpu_to_gpu_complete": {"count": 1},
+            },
+        }
+    )
+    path = tmp_path / "saver-inconsistent.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(RuntimeError, match="counters disagree"):
+        _validate_gate("saver-offload", path)
+
+
+@pytest.mark.parametrize("invalid_count", [float("nan"), 0.5])
+def test_saver_gate_rejects_non_integral_tier_latency_count(
+    tmp_path, invalid_count
+):
+    payload = _gate_payload("saver-offload")
+    payload["metrics"].update(
+        {
+            "cache_hit_metric_source": "saver_external_hit_tokens",
+            "cache_hit_tokens": 128,
+            "external_cache_hit_tokens": 128,
+            "cache_hit_rate": 128 / 2048,
+        }
+    )
+    payload["functional_evidence_gate"] = {"passed": True}
+    payload["saver"].update(
+        {
+            "external_hit_tokens": 128,
+            "tier_latency_us": {
+                "ssd_load_complete": {"count": invalid_count},
+                "cpu_to_gpu_complete": {"count": 1},
+            },
+        }
+    )
+    path = tmp_path / "saver-invalid-tier-count.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(RuntimeError, match="lacks ssd_load_complete"):
+        _validate_gate("saver-offload", path)
+
+
+def test_lmcache_gate_rejects_disagreement_with_physical_counter(tmp_path):
+    payload = _gate_payload("lmcache-cpu")
+    payload["metrics"].update(
+        {
+            "cache_hit_metric_source": "lmcache_physical_retrieved_tokens",
+            "cache_hit_tokens": 128,
+            "external_cache_hit_tokens": 128,
+            "cache_hit_rate": 128 / 2048,
+        }
+    )
+    payload["lmcache"] = {"hit_tokens": 64, "retrieve_count": 1}
+    path = tmp_path / "lmcache-inconsistent.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(RuntimeError, match="physical retrieve evidence"):
+        _validate_gate("lmcache-cpu", path)
+
+
+def test_lmcache_gate_rejects_fractional_retrieve_count(tmp_path):
+    payload = _gate_payload("lmcache-cpu")
+    payload["metrics"].update(
+        {
+            "cache_hit_metric_source": "lmcache_physical_retrieved_tokens",
+            "cache_hit_tokens": 128,
+            "external_cache_hit_tokens": 128,
+            "cache_hit_rate": 128 / 2048,
+        }
+    )
+    payload["lmcache"] = {"hit_tokens": 128, "retrieve_count": 0.5}
+    path = tmp_path / "lmcache-fractional-retrieve.json"
+    path.write_text(json.dumps(payload))
+
+    with pytest.raises(RuntimeError, match="finite integer"):
+        _validate_gate("lmcache-cpu", path)

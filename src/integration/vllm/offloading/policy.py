@@ -74,6 +74,7 @@ class SAVERPolicyCoordinator:
         store_probation_tokens: int | None = None,
         max_entries: int = 64_000,
         engine: SAVERPolicyEngine | None = None,
+        policy_mode: str = "saver",
     ) -> None:
         self.block_tokens = max(1, int(block_tokens))
         self.metrics = metrics
@@ -90,6 +91,10 @@ class SAVERPolicyCoordinator:
             int(store_probation_tokens or self.block_tokens * 16),
         )
         self.max_entries = max(1, int(max_entries))
+        self.policy_mode = str(policy_mode).lower()
+        if self.policy_mode not in {"saver", "lru", "arc"}:
+            raise ValueError("policy_mode must be saver, lru, or arc")
+        self.learning_enabled = self.policy_mode != "lru"
         admission = SAVERAdmissionPolicy(
             min_store_tokens=self.block_tokens,
             min_ssd_saved_tokens=self.block_tokens,
@@ -102,9 +107,13 @@ class SAVERPolicyCoordinator:
         )
         self._uses_default_engine = engine is None
         self.engine = engine or SAVERPolicyEngine(admission)
-        self.eviction_engine = SAVEREvictionEngine(
-            exploration_rate=0.0,
-            shared_state=False,
+        self.eviction_engine = (
+            SAVEREvictionEngine(
+                exploration_rate=0.0,
+                shared_state=False,
+            )
+            if self.learning_enabled
+            else None
         )
         self._states: OrderedDict[OffloadKey, _SignalState] = OrderedDict()
         self._keys_by_text: dict[str, OffloadKey] = {}
@@ -116,6 +125,8 @@ class SAVERPolicyCoordinator:
         self._store_decisions: OrderedDict[bytes, _StickyStoreDecision] = OrderedDict()
         self._eviction_meta: dict[OffloadKey, dict[str, Any]] = {}
         self._urgent_backing: OrderedDict[OffloadKey, None] = OrderedDict()
+        self._backed_cpu_keys: set[OffloadKey] = set()
+        self._inflight_cpu_backing_keys: set[OffloadKey] = set()
         self._step = 0
         self._cpu_pressure: float | None = None
         self._ssd_pressure: float | None = None
@@ -171,6 +182,8 @@ class SAVERPolicyCoordinator:
             if victim is None:
                 break
             self._states.pop(victim, None)
+            self._backed_cpu_keys.discard(victim)
+            self._inflight_cpu_backing_keys.discard(victim)
             self._keys_by_text.pop(self.key_text(victim), None)
             content_id = self.content_id(victim)
             content_keys = self._keys_by_content.get(content_id)
@@ -318,6 +331,12 @@ class SAVERPolicyCoordinator:
         reused: bool,
         request_id: str | None = None,
     ) -> None:
+        if not self.learning_enabled:
+            state.access_count += 1
+            state.last_access_step = self._step
+            state.reuse_count += int(reused)
+            return
+        assert self.eviction_engine is not None
         might_be_ghost = key in self.eviction_engine.ghosts.evicted_registry
         before = self._weight_snapshot() if might_be_ghost else None
         state.access_count += 1
@@ -372,11 +391,13 @@ class SAVERPolicyCoordinator:
         self._request_positions.pop(req_id, None)
         self._ready_accesses.pop(req_id, None)
         self._recompute_profiles.pop(req_id, None)
-        for key in finished_keys:
-            if key in self._states:
-                self.snapshot(key)
+        if self.learning_enabled:
+            for key in finished_keys:
+                if key in self._states:
+                    self.snapshot(key)
         self._finished_requests += 1
-        self.emit_feature_summary()
+        if self.learning_enabled:
+            self.emit_feature_summary()
         self._trim_states()
 
     def advance_step(self) -> None:
@@ -471,7 +492,8 @@ class SAVERPolicyCoordinator:
             last_action=state.last_action,
             last_action_success=state.last_action_success,
         )
-        self._accumulate(signals)
+        if self.learning_enabled:
+            self._accumulate(signals)
         return signals
 
     def _evaluate_store(
@@ -914,29 +936,35 @@ class SAVERPolicyCoordinator:
 
     def backing_reserve_counts(self) -> tuple[int, int]:
         """Return CPU-resident backed and in-flight block counts."""
-        resident = 0
-        inflight = 0
-        for state in self._states.values():
-            if not state.cpu_resident:
-                continue
-            resident += int(state.ssd_resident)
-            inflight += int(
-                not state.ssd_resident
-                and state.ssd_backing_state == "inflight"
-            )
-        return resident, inflight
+        return len(self._backed_cpu_keys), len(self._inflight_cpu_backing_keys)
+
+    def _refresh_backing_reserve_key(
+        self, key: OffloadKey, state: _SignalState
+    ) -> None:
+        self._backed_cpu_keys.discard(key)
+        self._inflight_cpu_backing_keys.discard(key)
+        if not state.cpu_resident:
+            return
+        if state.ssd_resident:
+            self._backed_cpu_keys.add(key)
+        elif state.ssd_backing_state == "inflight":
+            self._inflight_cpu_backing_keys.add(key)
 
     def consume_urgent_backing(self, keys: Iterable[OffloadKey]) -> None:
         for key in keys:
             self._urgent_backing.pop(key, None)
 
     def mark_cpu_resident(self, key: OffloadKey, resident: bool) -> None:
-        self._state(key).cpu_resident = bool(resident)
+        state = self._state(key)
+        state.cpu_resident = bool(resident)
+        self._refresh_backing_reserve_key(key, state)
         if not resident:
             self._urgent_backing.pop(key, None)
 
     def mark_ssd_pending(self, key: OffloadKey) -> None:
-        self._state(key).ssd_backing_state = "inflight"
+        state = self._state(key)
+        state.ssd_backing_state = "inflight"
+        self._refresh_backing_reserve_key(key, state)
 
     def mark_ssd_result(self, key: OffloadKey, *, success: bool) -> None:
         state = self._state(key)
@@ -948,6 +976,7 @@ class SAVERPolicyCoordinator:
             state.ssd_backing_attempts += 1
         state.last_action = "ssd_store"
         state.last_action_success = bool(success)
+        self._refresh_backing_reserve_key(key, state)
 
     def mark_ssd_skipped(self, key: OffloadKey, *, reason: str) -> None:
         state = self._state(key)
@@ -956,30 +985,34 @@ class SAVERPolicyCoordinator:
         state.ssd_backing_attempts += 1
         state.last_action = "ssd_store_skipped"
         state.last_action_success = True
-        self._record(
-            "policy_feedback",
-            key_id=self.key_text(key),
-            feedback="ssd_store_skipped",
-            success=True,
-            reason=reason,
-        )
+        self._refresh_backing_reserve_key(key, state)
+        if self.learning_enabled:
+            self._record(
+                "policy_feedback",
+                key_id=self.key_text(key),
+                feedback="ssd_store_skipped",
+                success=True,
+                reason=reason,
+            )
 
     def observe_ssd_resident(self, key: OffloadKey) -> None:
         state = self._state(key)
         state.ssd_resident = True
         state.ssd_backing_state = "resident"
+        self._refresh_backing_reserve_key(key, state)
 
     def mark_load_result(self, keys: Iterable[OffloadKey], *, success: bool) -> None:
         for key in keys:
             state = self._state(key)
             state.last_action = "load"
             state.last_action_success = bool(success)
-            self._record(
-                "policy_feedback",
-                key_id=self.key_text(key),
-                feedback="load_result",
-                success=bool(success),
-            )
+            if self.learning_enabled:
+                self._record(
+                    "policy_feedback",
+                    key_id=self.key_text(key),
+                    feedback="load_result",
+                    success=bool(success),
+                )
 
     def mark_ssd_absent(self, key: OffloadKey) -> None:
         state = self._state(key)
@@ -987,6 +1020,7 @@ class SAVERPolicyCoordinator:
         if state.ssd_backing_state == "resident":
             state.ssd_backing_state = "evicted"
             state.ssd_backing_attempts = 0
+        self._refresh_backing_reserve_key(key, state)
 
     def mark_ssd_absent_by_id(self, key_id: str) -> None:
         key = self._keys_by_text.get(key_id)
@@ -998,6 +1032,12 @@ class SAVERPolicyCoordinator:
         candidates: list[tuple[OffloadKey, BlockStatus]],
         n: int,
     ) -> list[OffloadKey]:
+        if self.policy_mode == "lru":
+            if n <= 0:
+                return []
+            if len(candidates) < n:
+                return []
+            return [key for key, _block in candidates[:n]]
         payload = []
         for key, block in candidates:
             self.snapshot(key, ref_count=block.ref_cnt)
@@ -1005,6 +1045,7 @@ class SAVERPolicyCoordinator:
             meta["ref_count"] = block.ref_cnt
             payload.append((key, meta))
         try:
+            assert self.eviction_engine is not None
             selected = self.eviction_engine.select_victims(
                 payload,
                 n,
@@ -1029,8 +1070,11 @@ class SAVERPolicyCoordinator:
     def record_eviction(self, key: OffloadKey) -> None:
         state = self._state(key)
         meta = self._eviction_meta.pop(key, self._meta(state))
-        self.eviction_engine.record_eviction(key, meta)
+        if self.learning_enabled:
+            assert self.eviction_engine is not None
+            self.eviction_engine.record_eviction(key, meta)
         state.cpu_resident = False
+        self._refresh_backing_reserve_key(key, state)
         state.last_action = "evict"
         state.last_action_success = True
         if (
@@ -1044,13 +1088,14 @@ class SAVERPolicyCoordinator:
                 success=True,
                 attempts=state.ssd_backing_attempts,
             )
-        self._record(
-            "policy_feedback",
-            key_id=self.key_text(key),
-            feedback="eviction",
-            success=True,
-            dimension_scores=meta.get("_saver_dim_scores", {}),
-        )
+        if self.learning_enabled:
+            self._record(
+                "policy_feedback",
+                key_id=self.key_text(key),
+                feedback="eviction",
+                success=True,
+                dimension_scores=meta.get("_saver_dim_scores", {}),
+            )
 
     def reset(self) -> None:
         self.emit_feature_summary()
@@ -1064,9 +1109,12 @@ class SAVERPolicyCoordinator:
         self._store_decisions.clear()
         self._eviction_meta.clear()
         self._urgent_backing.clear()
+        self._backed_cpu_keys.clear()
+        self._inflight_cpu_backing_keys.clear()
         self._recompute_profiles.clear()
         self._feature_stats.clear()
-        self.eviction_engine.ghosts.clear()
+        if self.eviction_engine is not None:
+            self.eviction_engine.ghosts.clear()
 
     def feature_summary(self) -> dict[str, dict[str, float]]:
         result = {}
@@ -1187,6 +1235,8 @@ class SAVERPolicyCoordinator:
             self.metrics.record(event, **fields)
 
     def _weight_snapshot(self) -> dict[str, list[float]]:
+        if self.eviction_engine is None:
+            return {}
         return {
             f"group_{index}": self.eviction_engine.ftrl.get_weights(index).tolist()
             for index in range(self.eviction_engine.ftrl.num_groups)
@@ -1248,11 +1298,14 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
     ) -> list[tuple[OffloadKey, BlockStatus]] | None:
         if n == 0:
             return []
-        candidates = [
-            (key, block)
-            for key, block in self.blocks.items()
-            if block.ref_cnt == 0 and key not in protected
-        ]
+        candidate_limit = max(64, 4 * n)
+        candidates: list[tuple[OffloadKey, BlockStatus]] = []
+        for key, block in self.blocks.items():
+            if block.ref_cnt != 0 or key in protected:
+                continue
+            candidates.append((key, block))
+            if len(candidates) >= candidate_limit:
+                break
         if len(candidates) < n:
             return None
         if self.coordinator.backing_mode == "deferred":

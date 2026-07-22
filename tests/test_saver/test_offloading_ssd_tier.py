@@ -1,5 +1,7 @@
 import errno
 import json
+import math
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -10,7 +12,9 @@ import pytest
 from src.integration.vllm.offloading.ssd_tier import (
     SAVERSSDSecondaryTier,
     SSDFaultInjector,
+    _key_text,
 )
+from src.integration.vllm.offloading.io_executor import CancelDisposition
 from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
 from src.saver.runtime.policy_engine import SAVERDecision, SAVERPolicyEngine
 from src.saver.storage.base import Tier
@@ -32,10 +36,14 @@ def _tier(
     fault_mode="none",
     persistence_mode="restart",
     max_pending_read_jobs=None,
+    max_pending_read_bytes=None,
     max_pending_write_jobs=None,
     max_pending_write_bytes=None,
 ):
-    spec = SimpleNamespace(extra_config={})
+    extra_config = {}
+    if max_pending_read_bytes is not None:
+        extra_config["ssd_max_pending_read_bytes"] = max_pending_read_bytes
+    spec = SimpleNamespace(extra_config=extra_config)
     return SAVERSSDSecondaryTier(
         spec,
         memoryview(array),
@@ -125,10 +133,20 @@ def test_ssd_corruption_fails_closed_without_modifying_destination(
     tier = _tier(tmp_path, rows, persistence_mode=persistence_mode)
     tier.submit_store(_job(1, key, 0, False))
     assert _wait(tier, 1).success
-    block_file = next((tmp_path / tier.namespace_id / "blocks").rglob("*.saver"))
-    raw = bytearray(block_file.read_bytes())
-    raw[-1] ^= 0xFF
-    block_file.write_bytes(raw)
+    if persistence_mode == "run":
+        entry = next(iter(tier._catalog.values()))
+        payload_offset = (
+            entry.slot_index * tier._run_slot_size + tier._run_slot_size - 1
+        )
+        original = os.pread(tier._run_slab_fd, 1, payload_offset)
+        os.pwrite(tier._run_slab_fd, bytes([original[0] ^ 0xFF]), payload_offset)
+    else:
+        block_file = next(
+            (tmp_path / tier.namespace_id / "blocks").rglob("*.saver")
+        )
+        raw = bytearray(block_file.read_bytes())
+        raw[-1] ^= 0xFF
+        block_file.write_bytes(raw)
 
     rows[3].fill(17)
     before = rows[3].copy()
@@ -144,8 +162,10 @@ def test_ssd_corruption_fails_closed_without_modifying_destination(
     ]
     rejected = [event for event in events if event["event"] == "ssd_load_rejected"]
     assert rejected[-1]["failure_code"] == "checksum_mismatch"
-    assert rejected[-1]["quarantined"] is True
-    assert list((tmp_path / tier.namespace_id / "quarantine").glob("*.bad"))
+    assert rejected[-1]["quarantined"] is (persistence_mode == "restart")
+    assert bool(
+        list((tmp_path / tier.namespace_id / "quarantine").glob("*.bad"))
+    ) is (persistence_mode == "restart")
     rows[0] = np.arange(96, dtype=np.uint8)
     expected = rows[0].copy()
     tier.submit_store(_job(3, key, 0, False))
@@ -155,6 +175,67 @@ def test_ssd_corruption_fails_closed_without_modifying_destination(
     assert _wait(tier, 4).success
     np.testing.assert_array_equal(rows[3], expected)
     tier.shutdown()
+
+
+def test_run_slab_corruption_reconciles_catalog_slot_and_backing_state(tmp_path):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    key = _key(60)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        backing_mode="deferred",
+        store_admission_mode="all",
+    )
+    coordinator.mark_cpu_resident(key, True)
+    tier = _tier(
+        tmp_path,
+        rows,
+        coordinator=coordinator,
+        capacity=200,
+        persistence_mode="run",
+    )
+    try:
+        assert tier._run_slot_count == 1
+        tier.submit_store(_job(5, key, 0, False))
+        assert _wait(tier, 5).success
+        original_slot = next(iter(tier._catalog.values())).slot_index
+        assert coordinator.snapshot(key).ssd_resident is True
+
+        payload_offset = (
+            original_slot * tier._run_slot_size + tier._run_slot_size - 1
+        )
+        original = os.pread(tier._run_slab_fd, 1, payload_offset)
+        os.pwrite(tier._run_slab_fd, bytes([original[0] ^ 0xFF]), payload_offset)
+        rows[3].fill(29)
+        before = rows[3].copy()
+
+        tier.submit_load(_job(6, key, 3, True))
+        assert not _wait(tier, 6).success
+
+        np.testing.assert_array_equal(rows[3], before)
+        assert tier.lookup(key, ReqContext("corrupt-miss")) is False
+        assert tier.stats()["blocks"] == 0
+        assert tier.stats()["used_bytes"] == 0
+        assert tier._run_free_slots == [original_slot]
+        state = coordinator.snapshot(key)
+        assert state.ssd_resident is False
+        assert state.ssd_backing_state == "evicted"
+        assert coordinator.should_schedule_backing(key)
+        coordinator.request_urgent_backing([key])
+        assert coordinator.urgent_backing_keys() == (key,)
+
+        rows[1] = np.arange(96, dtype=np.uint8)[::-1]
+        expected = rows[1].copy()
+        tier.submit_store(_job(7, key, 1, False))
+        assert _wait(tier, 7).success
+        assert next(iter(tier._catalog.values())).slot_index == original_slot
+        assert coordinator.snapshot(key).ssd_resident is True
+        rows[2].fill(0)
+        tier.submit_load(_job(8, key, 2, True))
+        assert _wait(tier, 8).success
+        np.testing.assert_array_equal(rows[2], expected)
+    finally:
+        tier.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -170,11 +251,17 @@ def test_ssd_checksum_matches_persistence_contract(
     tier.submit_store(_job(1, key, 0, False))
     assert _wait(tier, 1).success
 
-    block_file = next((tmp_path / tier.namespace_id / "blocks").rglob("*.saver"))
-    header, payload = tier._decode_file(block_file, expected_key=None)
-
-    assert header["checksum_algorithm"] == checksum_algorithm
-    assert header["checksum"] == tier._checksum(payload)
+    if persistence_mode == "run":
+        entry = next(iter(tier._catalog.values()))
+        assert entry.checksum == tier._checksum(rows[0])
+        assert tier.stats()["backend"] == "run-slab-v1"
+    else:
+        block_file = next(
+            (tmp_path / tier.namespace_id / "blocks").rglob("*.saver")
+        )
+        header, payload = tier._decode_file(block_file, expected_key=None)
+        assert header["checksum_algorithm"] == checksum_algorithm
+        assert header["checksum"] == tier._checksum(payload)
     assert (
         json.loads((tmp_path / tier.namespace_id / "namespace.json").read_text())[
             "ssd_checksum_algorithm"
@@ -271,6 +358,58 @@ def test_duplicate_store_does_not_report_physical_payload_bytes(tmp_path):
     assert events[-1]["attempted_key_ids"] == events[-1]["key_ids"]
     assert events[-1]["completed_key_ids"] == []
     assert events[-1]["skipped_existing_key_ids"] == events[-1]["key_ids"]
+
+
+def test_restart_overlapping_store_coalesces_pending_key_and_writes_new_key(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(6 * 128, dtype=np.uint8).reshape(6, 128)
+    pending_key = _key(73)
+    new_key = _key(74)
+    tier = _tier(tmp_path, rows, persistence_mode="restart")
+    started = threading.Event()
+    release = threading.Event()
+    physical_calls = []
+    real_store = tier._store_block
+
+    def blocked_first_store(key, *args):
+        physical_calls.append(key)
+        if key == pending_key:
+            started.set()
+            assert release.wait(3.0)
+        return real_store(key, *args)
+
+    monkeypatch.setattr(tier, "_store_block", blocked_first_store)
+    try:
+        tier.submit_store(_job(73, pending_key, 0, False))
+        assert started.wait(1.0)
+        tier.submit_store(_multi_job(74, (pending_key, new_key), (0, 1)))
+
+        assert _wait(tier, 74).success
+        assert physical_calls.count(pending_key) == 1
+        assert physical_calls.count(new_key) == 1
+        assert tier.lookup(new_key, ReqContext("new-key")) is True
+
+        release.set()
+        assert _wait(tier, 73).success
+        assert tier.lookup(pending_key, ReqContext("pending-key")) is True
+        assert tier._active_keys == set()
+        assert tier._active_key_refs == {}
+    finally:
+        release.set()
+        tier.shutdown()
+
+    events = [
+        json.loads(line)
+        for path in (tmp_path / "metrics").glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if '"event":"ssd_store_complete"' in line
+    ]
+    second = next(event for event in events if event["attempted_blocks"] == 2)
+    assert second["completed_blocks"] == 1
+    assert second["skipped_pending_key_ids"] == [
+        f"{pending_key[:-4].hex()}:g0"
+    ]
 
 
 def test_ssd_events_identify_exact_completed_load_and_store_keys(tmp_path):
@@ -446,6 +585,44 @@ def test_injected_load_cancellation_preserves_destination(tmp_path):
     assert reader.lookup(key, ReqContext("still-valid")) is True
     reader.shutdown()
 
+    rejected = [
+        json.loads(line)
+        for path in (tmp_path / "metrics").glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if '"event":"ssd_load_complete"' in line
+    ]
+    assert rejected[-1]["failure_code"] == "canceled"
+    assert rejected[-1]["quarantined"] is False
+
+
+def test_restart_worker_cancellation_is_not_reported_as_quarantine(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(31)
+    key_text = f"{key[:-4].hex()}:g0"
+    tier = _tier(tmp_path, rows, persistence_mode="restart")
+    tier.submit_store(_job(31, key, 0, False))
+    assert _wait(tier, 31).success
+    path = tier._absolute_path(tier._catalog[key_text].relpath)
+    canceled = threading.Event()
+    canceled.set()
+
+    outcome = tier._load_block(
+        key,
+        3,
+        path,
+        time.monotonic_ns(),
+        bytearray(128),
+        0,
+        canceled,
+    )
+
+    assert outcome.success is False
+    assert outcome.failure_code == "canceled"
+    assert outcome.quarantined is False
+    assert path.is_file()
+    assert tier.lookup(key, ReqContext("still-present")) is True
+    tier.shutdown()
+
 
 def test_run_mode_skips_data_and_directory_sync(tmp_path, monkeypatch):
     rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
@@ -469,6 +646,433 @@ def test_run_mode_skips_data_and_directory_sync(tmp_path, monkeypatch):
     assert _wait(tier, 41).success
     assert calls == {"data": 0, "directory": 0}
     tier.shutdown()
+
+
+def test_run_slab_roundtrips_multiple_blocks_with_bounded_stripes(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(7 * 128, dtype=np.uint8).reshape(7, 128)
+    keys = (_key(51), _key(52), _key(53))
+    source_ids = (0, 2, 4)
+    destination_ids = (6, 3, 1)
+    expected = [rows[index].copy() for index in source_ids]
+    tier = _tier(tmp_path, rows, persistence_mode="run")
+    tier._io_stripe_bytes = tier._run_slot_size
+    expected_stripes = math.ceil(
+        len(keys) * tier._run_slot_size / tier._io_stripe_bytes
+    )
+    submitted = []
+    real_submit_batch = tier._executor.submit_batch
+
+    def record_submit_batch(direction, calls, *, job_id=None):
+        submitted.append(
+            (
+                direction,
+                job_id,
+                len(calls),
+                [len(args[0]) for _function, args in calls],
+            )
+        )
+        return real_submit_batch(direction, calls, job_id=job_id)
+
+    monkeypatch.setattr(tier._executor, "submit_batch", record_submit_batch)
+    try:
+        tier.submit_store(_multi_job(51, keys, source_ids))
+        assert _wait(tier, 51).success
+        for block_id in destination_ids:
+            rows[block_id].fill(0)
+
+        tier.submit_load(_multi_job(52, keys, destination_ids, promotion=True))
+        assert _wait(tier, 52).success
+
+        assert submitted == [
+            ("store", 51, expected_stripes, [1, 1, 1]),
+            ("load", 52, expected_stripes, [1, 1, 1]),
+        ]
+        assert all(task_count <= len(keys) for _, _, task_count, _ in submitted)
+        for block_id, payload in zip(destination_ids, expected):
+            np.testing.assert_array_equal(rows[block_id], payload)
+        assert tier.stats()["backend"] == "run-slab-v1"
+    finally:
+        tier.shutdown()
+
+
+def test_run_slab_multistripe_store_and_load_fail_atomically(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(7 * 128, dtype=np.uint8).reshape(7, 128)
+    keys = (_key(62), _key(63), _key(64))
+    tier = _tier(tmp_path, rows, persistence_mode="run")
+    tier._io_stripe_bytes = tier._run_slot_size
+    real_store_stripe = tier._run_store_stripe
+
+    def fail_middle_store(assignments, enqueued_ns):
+        if assignments[0][0] == keys[1]:
+            raise OSError(errno.EIO, "injected stripe failure")
+        return real_store_stripe(assignments, enqueued_ns)
+
+    monkeypatch.setattr(tier, "_run_store_stripe", fail_middle_store)
+    try:
+        tier.submit_store(_multi_job(59, keys, (0, 1, 2)))
+        assert not _wait(tier, 59).success
+        assert tier.stats()["blocks"] == 0
+        assert tier.stats()["used_bytes"] == 0
+        assert len(tier._run_free_slots) == tier._run_slot_count
+
+        monkeypatch.setattr(tier, "_run_store_stripe", real_store_stripe)
+        tier.submit_store(_multi_job(60, keys, (0, 1, 2)))
+        assert _wait(tier, 60).success
+        assert tier.stats()["blocks"] == len(keys)
+
+        corrupt_entry = tier._catalog[f"{keys[1][:-4].hex()}:g0"]
+        payload_offset = (
+            corrupt_entry.slot_index * tier._run_slot_size
+            + tier._run_slot_size
+            - 1
+        )
+        original = os.pread(tier._run_slab_fd, 1, payload_offset)
+        os.pwrite(tier._run_slab_fd, bytes([original[0] ^ 0xFF]), payload_offset)
+        destination_ids = (3, 4, 5)
+        for block_id, fill in zip(destination_ids, (17, 29, 41)):
+            rows[block_id].fill(fill)
+        before = [rows[block_id].copy() for block_id in destination_ids]
+
+        tier.submit_load(_multi_job(61, keys, destination_ids, promotion=True))
+        assert not _wait(tier, 61).success
+        for block_id, payload in zip(destination_ids, before):
+            np.testing.assert_array_equal(rows[block_id], payload)
+    finally:
+        tier.shutdown()
+
+
+def test_run_slab_capacity_eviction_reuses_the_reclaimed_slot(tmp_path):
+    rows = np.arange(5 * 128, dtype=np.uint8).reshape(5, 128)
+    keys = (_key(54), _key(55), _key(56))
+    capacity = 2 * (rows.shape[1] + 60)
+    tier = _tier(tmp_path, rows, capacity=capacity, persistence_mode="run")
+    key_ids = [f"{key[:-4].hex()}:g0" for key in keys]
+    try:
+        tier.submit_store(_job(53, keys[0], 0, False))
+        assert _wait(tier, 53).success
+        first_slot = tier._catalog[key_ids[0]].slot_index
+
+        tier.submit_store(_job(54, keys[1], 1, False))
+        assert _wait(tier, 54).success
+        second_slot = tier._catalog[key_ids[1]].slot_index
+        assert first_slot != second_slot
+
+        tier.submit_store(_job(55, keys[2], 2, False))
+        assert _wait(tier, 55).success
+
+        assert tier.lookup(keys[0], ReqContext("evicted")) is False
+        assert tier.lookup(keys[1], ReqContext("retained")) is True
+        assert tier.lookup(keys[2], ReqContext("inserted")) is True
+        assert tier._catalog[key_ids[2]].slot_index == first_slot
+        assert len(tier._run_free_slots) == 0
+        assert tier.stats()["blocks"] == 2
+    finally:
+        tier.shutdown()
+
+
+def test_run_slab_store_failure_does_not_publish_or_leak_capacity(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    keys = (_key(57), _key(58))
+    tier = _tier(
+        tmp_path,
+        rows,
+        persistence_mode="run",
+        fault_mode="enospc_before_write",
+    )
+    try:
+        tier.submit_store(_multi_job(56, keys, (0, 1)))
+        result = _wait(tier, 56)
+
+        assert not result.success
+        assert all(tier.lookup(key, ReqContext("failed")) is False for key in keys)
+        assert tier._active_keys == set()
+        assert len(tier._run_free_slots) == tier._run_slot_count
+        assert tier.stats()["blocks"] == 0
+        assert tier.stats()["used_bytes"] == 0
+        assert tier.stats()["reserved_bytes"] == 0
+        assert tier.stats()["pending_jobs"] == 0
+    finally:
+        tier.shutdown()
+
+
+@pytest.mark.parametrize("persistence_mode", ["run", "restart"])
+def test_read_byte_budget_rejects_second_staging_working_set(
+    tmp_path, monkeypatch, persistence_mode
+):
+    rows = np.arange(6 * 128, dtype=np.uint8).reshape(6, 128)
+    keys = (_key(71), _key(72))
+    tier = _tier(
+        tmp_path,
+        rows,
+        persistence_mode=persistence_mode,
+        max_pending_read_bytes=128,
+    )
+    tier.submit_store(_multi_job(70, keys, (0, 1)))
+    assert _wait(tier, 70).success
+
+    started = threading.Event()
+    release = threading.Event()
+    target_name = (
+        "_run_load_stripe" if persistence_mode == "run" else "_load_block"
+    )
+    real_load = getattr(tier, target_name)
+
+    def blocked_load(*args, **kwargs):
+        started.set()
+        assert release.wait(3.0)
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(tier, target_name, blocked_load)
+    try:
+        tier.submit_load(_job(71, keys[0], 4, True))
+        assert started.wait(1.0)
+        assert tier.stats()["pending_read_bytes"] == 128
+
+        tier.submit_load(_job(72, keys[1], 5, True))
+        assert not _wait(tier, 72).success
+        assert tier.stats()["pending_read_bytes"] == 128
+
+        release.set()
+        assert _wait(tier, 71).success
+        assert tier.stats()["pending_read_bytes"] == 0
+    finally:
+        release.set()
+        tier.shutdown()
+
+
+@pytest.mark.parametrize("persistence_mode", ["run", "restart"])
+def test_staging_allocation_failure_releases_read_claims(
+    tmp_path, monkeypatch, persistence_mode
+):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(75)
+    tier = _tier(tmp_path, rows, persistence_mode=persistence_mode)
+    tier.submit_store(_job(75, key, 0, False))
+    assert _wait(tier, 75).success
+
+    def fail_allocation(_size):
+        raise MemoryError("injected staging allocation failure")
+
+    monkeypatch.setattr(tier, "_allocate_load_staging", fail_allocation)
+    try:
+        tier.submit_load(_job(76, key, 3, True))
+        assert not _wait(tier, 76).success
+        assert tier.stats()["pending_read_bytes"] == 0
+        assert tier.stats()["pending_read_jobs"] == 0
+        assert tier._active_keys == set()
+        assert tier._active_key_refs == {}
+    finally:
+        tier.shutdown()
+
+
+def test_run_corruption_retires_slot_until_last_active_reader_releases(tmp_path):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(76)
+    key_text = f"{key[:-4].hex()}:g0"
+    tier = _tier(tmp_path, rows, persistence_mode="run")
+    tier.submit_store(_job(77, key, 0, False))
+    assert _wait(tier, 77).success
+    slot = tier._catalog[key_text].slot_index
+
+    try:
+        with tier._lock:
+            tier._hold_active_keys_locked((key_text,))
+            tier._remove_catalog_key_locked(key_text)
+            assert tier._retired_run_slots == {key_text: slot}
+            assert slot not in tier._run_free_slots
+
+            tier._release_active_keys_locked((key_text,))
+            assert tier._retired_run_slots == {}
+            assert tier._run_free_slots.count(slot) == 1
+    finally:
+        tier.shutdown()
+
+
+def test_run_backpressure_does_not_mark_another_jobs_pending_key_failed(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(5 * 128, dtype=np.uint8).reshape(5, 128)
+    pending_key = _key(77)
+    new_key = _key(78)
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, ssd_enabled=True)
+    coordinator.observe_request((pending_key, new_key), "run-pending")
+    for key in (pending_key, new_key):
+        coordinator.mark_cpu_resident(key, True)
+        assert coordinator.decide_store(key).backing_tier == Tier.SSD
+    tier = _tier(
+        tmp_path,
+        rows,
+        persistence_mode="run",
+        coordinator=coordinator,
+        max_pending_write_jobs=1,
+    )
+    started = threading.Event()
+    release = threading.Event()
+    real_store = tier._run_store_stripe
+
+    def blocked_store(*args):
+        started.set()
+        assert release.wait(3.0)
+        return real_store(*args)
+
+    monkeypatch.setattr(tier, "_run_store_stripe", blocked_store)
+    try:
+        tier.submit_store(_job(78, pending_key, 0, False))
+        assert started.wait(1.0)
+        assert coordinator._state(pending_key).ssd_backing_state == "inflight"
+
+        tier.submit_store(_multi_job(79, (pending_key, new_key), (0, 1)))
+        assert _wait(tier, 79).success
+        assert coordinator._state(pending_key).ssd_backing_state == "inflight"
+        assert coordinator._state(new_key).ssd_backing_state == "failed"
+
+        release.set()
+        assert _wait(tier, 78).success
+        assert coordinator._state(pending_key).ssd_backing_state == "resident"
+    finally:
+        release.set()
+        tier.shutdown()
+
+
+def test_run_resident_duplicate_is_not_mislabeled_as_write_backpressure(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(5 * 128, dtype=np.uint8).reshape(5, 128)
+    resident_key, blocker_key = _key(83), _key(84)
+    tier = _tier(
+        tmp_path,
+        rows,
+        persistence_mode="run",
+        max_pending_write_jobs=1,
+    )
+    tier.submit_store(_job(83, resident_key, 0, False))
+    assert _wait(tier, 83).success
+    started = threading.Event()
+    release = threading.Event()
+    real_store = tier._run_store_stripe
+
+    def blocked_store(*args):
+        started.set()
+        assert release.wait(3.0)
+        return real_store(*args)
+
+    monkeypatch.setattr(tier, "_run_store_stripe", blocked_store)
+    try:
+        tier.submit_store(_job(84, blocker_key, 1, False))
+        assert started.wait(1.0)
+        tier.submit_store(_job(85, resident_key, 0, False))
+        assert _wait(tier, 85).success
+        tier._metrics.flush()
+        completions = [
+            json.loads(line)
+            for path in (tmp_path / "metrics").glob("*.jsonl")
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if json.loads(line).get("event") == "ssd_store_complete"
+        ]
+        duplicate = next(
+            event
+            for event in completions
+            if event.get("skipped_existing_key_ids")
+            == [_key_text(resident_key)]
+        )
+        assert duplicate["failure_code"] == ""
+        assert duplicate["resource_skipped_key_ids"] == []
+    finally:
+        release.set()
+        assert _wait(tier, 84).success
+        tier.shutdown()
+
+
+@pytest.mark.parametrize("failure_path", ["capacity", "submit_race"])
+def test_run_failed_new_write_preserves_another_owners_pending_duplicate(
+    tmp_path, monkeypatch, failure_path
+):
+    rows = np.arange(5 * 128, dtype=np.uint8).reshape(5, 128)
+    pending_key, new_key = _key(85), _key(86)
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, ssd_enabled=True)
+    coordinator.observe_request((pending_key, new_key), "run-failure-pending")
+    for key in (pending_key, new_key):
+        coordinator.mark_cpu_resident(key, True)
+        assert coordinator.decide_store(key).backing_tier == Tier.SSD
+    tier = _tier(
+        tmp_path,
+        rows,
+        persistence_mode="run",
+        coordinator=coordinator,
+    )
+    started = threading.Event()
+    release = threading.Event()
+    real_store = tier._run_store_stripe
+
+    def blocked_store(*args):
+        started.set()
+        assert release.wait(3.0)
+        return real_store(*args)
+
+    monkeypatch.setattr(tier, "_run_store_stripe", blocked_store)
+    try:
+        tier.submit_store(_job(86, pending_key, 0, False))
+        assert started.wait(1.0)
+        if failure_path == "capacity":
+            monkeypatch.setattr(tier, "_evict_for", lambda *_args: (False, 0.0))
+        else:
+            monkeypatch.setattr(
+                tier._executor,
+                "submit_batch",
+                lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                    RuntimeError("queue changed after can_submit")
+                ),
+            )
+
+        tier.submit_store(_multi_job(87, (pending_key, new_key), (0, 1)))
+        result = _wait(tier, 87)
+        assert result.success is (failure_path == "submit_race")
+        assert coordinator._state(pending_key).ssd_backing_state == "inflight"
+        assert coordinator._state(new_key).ssd_backing_state == "failed"
+    finally:
+        release.set()
+        assert _wait(tier, 86).success
+        tier.shutdown()
+
+
+def test_run_slab_canceling_queued_load_never_changes_cpu_destination(tmp_path):
+    rows = np.arange(5 * 128, dtype=np.uint8).reshape(5, 128)
+    key = _key(59)
+    tier = _tier(tmp_path, rows, persistence_mode="run")
+    tier.submit_store(_job(57, key, 0, False))
+    assert _wait(tier, 57).success
+
+    rows[4].fill(37)
+    before = rows[4].copy()
+    release = threading.Event()
+    started = [threading.Event(), threading.Event()]
+
+    def block(index):
+        started[index].set()
+        assert release.wait(2.0)
+
+    blockers = [
+        tier._executor.submit("load", block, 0),
+        tier._executor.submit("store", block, 1),
+    ]
+    try:
+        assert all(event.wait(1.0) for event in started)
+        tier.submit_load(_job(58, key, 4, True))
+
+        assert tier.cancel_load(58) is CancelDisposition.QUEUED_CANCELED
+        assert not _wait(tier, 58).success
+        np.testing.assert_array_equal(rows[4], before)
+        assert tier._active_keys == set()
+        assert tier.stats()["pending_read_jobs"] == 0
+    finally:
+        release.set()
+        for future in blockers:
+            future.result(timeout=1.0)
+        tier.shutdown()
 
 
 def test_restart_mode_syncs_batch_once_per_directory(tmp_path, monkeypatch):

@@ -11,12 +11,40 @@ seed、tokenizer身份、内容来源、分布摘要、composition coverage、�
 文本/sha256 catalog，以及JSONL SHA256。JSONL行保存对应`prefix_sha256`；正式runner会核对
 每条prompt确实以catalog中的原始prefix开头，不能只凭`prefix_group`元数据声称shared prefix。
 
-正式`mixed` trace固定为80条：5个场景 × `cold_start`/`learn`/`shift`/`adapt` × 4个
+旧版v1正式`mixed` trace固定为80条：5个场景 × `cold_start`/`learn`/`shift`/`adapt` × 4个
 显式角色（首次主请求、同prompt重放、同prefix不同tail、phase控制请求）。每一个cell必须
 同时有一组exact-output观测和一组真实shared-prefix观测；`shift`切换至B热集，`adapt`
 同时重放B并以控制请求回归A。多租户的A、B、配对和回归分别保留在各自tenant中，manifest
 不得出现跨tenant的prefix或validation group。该合同由`coverage.formal_mixed=true`和逐cell
 计数表示。
+
+决赛长trace使用`--trace-version v2`，固定为480条：RAG、多轮对话、Agent、代码扫描、
+多租户、冷热迁移6个场景 × `cold_start`/`learn`/`shift`/`adapt`/`recall` 5个阶段 ×
+16个显式角色。角色同时覆盖精确重放、同prefix不同tail、热/温prefix、竞争prefix、一次性
+冷噪声、阶段控制和旧热集回访。每个场景必须形成A→B→A的迁移与回访；多租户场景中所有
+prefix和validation group必须保持单一tenant owner。`coverage.contract=formal-adaptive-v2`
+记录逐cell角色、冷热prefix、回访转换和租户隔离的静态门禁结果。
+
+v2 manifest还固定arrival profile的名称、类型、request rate、burstiness、seed及完整offset
+序列SHA256。生成器提供`low_pressure`、`poisson`、`high_burst`三种确定性profile；跨模式
+比较必须复用同一份物化trace，不能只复用参数重新随机生成。初始v2只使用项目自有的可控
+合成内容。`TraceContentAdapter`是后续接入已审查公开语料的接口，生成器不会下载数据；外部
+语料接入前必须另行完成许可证、隐私、来源和可复现性审查。
+
+示例：
+
+```bash
+python experiments/generate_adaptive_trace.py \
+  --model-path /path/to/local-model \
+  --output-dir tmp/formal-trace-v2 \
+  --trace-version v2 \
+  --context-len 4096 \
+  --suffix-len 128 \
+  --output-len 32 \
+  --request-rate 2 \
+  --arrival-profile high_burst \
+  --seed 42
+```
 
 先在目标环境用本地模型tokenizer物化并审阅该trace，再通过`--trace-path`提供给正式
 `run_competition_metrics.py`；runner会拒绝缺失或不一致的coverage。8至16条或其他未满足

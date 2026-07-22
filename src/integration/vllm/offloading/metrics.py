@@ -230,6 +230,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "ssd_load_complete": {},
     }
     ssd_key_events: list[tuple[int, str, tuple[str, ...], int]] = []
+    promotion_gpu_key_events: list[tuple[int, tuple[str, ...]]] = []
     git_commit = ""
     git_dirty = True
     model_id = ""
@@ -247,7 +248,8 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             if event.get("run_id") != expected_run_id:
                 continue
             name = str(event.get("event", "unknown"))
-            counts[name] = counts.get(name, 0) + 1
+            event_count = max(1, int(event.get("event_count", 1) or 1))
+            counts[name] = counts.get(name, 0) + event_count
             size = int(event.get("bytes", 0) or 0)
             byte_counts[name] = byte_counts.get(name, 0) + size
             token_counts[name] = token_counts.get(name, 0) + int(event.get("tokens", 0) or 0)
@@ -286,6 +288,14 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                             completed_keys,
                             completed_bytes,
                         )
+                    )
+            elif name == "promotion_gpu_load_completed" and event.get("success") is True:
+                completed_keys = tuple(
+                    str(key) for key in (event.get("completed_key_ids") or [])
+                )
+                if completed_keys:
+                    promotion_gpu_key_events.append(
+                        (int(event.get("timestamp_ns", 0) or 0), completed_keys)
                     )
             latency_s = event.get("latency_s")
             if event.get("success") is True and latency_s is not None:
@@ -572,6 +582,39 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         ),
         "censoring": "right-censored-at-workload-end",
     }
+    tier_chain_events = [
+        (timestamp, event_name, keys)
+        for timestamp, event_name, keys, _completed_bytes in ssd_key_events
+    ] + [
+        (timestamp, "promotion_gpu_load_completed", keys)
+        for timestamp, keys in promotion_gpu_key_events
+    ]
+    stored_keys: set[str] = set()
+    loaded_keys: set[str] = set()
+    loaded_after_store_keys: set[str] = set()
+    ssd_to_gpu_completed_keys: set[str] = set()
+    same_run_roundtrip_completed_keys: set[str] = set()
+    for _timestamp, event_name, keys in sorted(tier_chain_events):
+        if event_name == "ssd_store_complete":
+            stored_keys.update(keys)
+        elif event_name == "ssd_load_complete":
+            loaded_keys.update(keys)
+            loaded_after_store_keys.update(key for key in keys if key in stored_keys)
+        else:
+            ssd_to_gpu_completed_keys.update(
+                key for key in keys if key in loaded_keys
+            )
+            same_run_roundtrip_completed_keys.update(
+                key for key in keys if key in loaded_after_store_keys
+            )
+    observed_tier_chain = {
+        "available": bool(promotion_gpu_key_events),
+        "ssd_to_gpu_completed_keys": len(ssd_to_gpu_completed_keys),
+        "same_run_roundtrip_completed_keys": len(
+            same_run_roundtrip_completed_keys
+        ),
+        "provenance": "timestamp-ordered physical-key intersection",
+    }
     store_prefix_admission = {
         "available": bool(store_prefix_events),
         "events": store_prefix_events,
@@ -654,6 +697,18 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "demote_bytes": completed_byte_counts.get("ssd_store_complete", 0),
         "promote_count": completed_block_counts.get("ssd_load_complete", 0),
         "promote_bytes": completed_byte_counts.get("ssd_load_complete", 0),
+        "ssd_gpu_load_prepared_blocks": success_block_counts.get(
+            "promotion_gpu_load_prepared", 0
+        ),
+        "ssd_gpu_load_prepared_tokens": success_token_counts.get(
+            "promotion_gpu_load_prepared", 0
+        ),
+        "ssd_gpu_load_completed_blocks": success_block_counts.get(
+            "promotion_gpu_load_completed", 0
+        ),
+        "ssd_gpu_load_completed_tokens": success_token_counts.get(
+            "promotion_gpu_load_completed", 0
+        ),
         "admission_accepts": admission_accepts,
         "admission_rejects": admission_rejects,
         "policy_decisions": policy_decisions,
@@ -673,6 +728,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "backing_execution": backing_execution,
         "ssd_job_origins": ssd_job_origins,
         "observed_window_backing_utility": backing_utility,
+        "observed_window_tier_chain": observed_tier_chain,
         "ghost_hits": {"policy": policy_feedback.get("ghost_hit", 0)},
         "ghost_total": policy_feedback.get("ghost_hit", 0),
         "ftrl_updates": policy_weight_updates,

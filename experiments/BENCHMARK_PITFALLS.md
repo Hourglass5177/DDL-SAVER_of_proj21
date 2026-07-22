@@ -835,3 +835,191 @@ seed不是trace身份，功能workload的资源也不是性能workload的开销�
 
 摘要是审计证据，不天然是正确性判据。比较摘要前必须先证明两次请求共享同一逻辑缓存边界与
 数值执行条件；否则差异只能引导诊断，不能推断SAVER、APC或payload故障。
+
+## BUG 38: 物化trace却没有精确回放物化到达过程（2026-07-22）
+
+### 症状
+
+旧正式入口虽然固定了JSONL请求顺序，但交给通用benchmark客户端后仍由客户端按RPS重新生成
+到达过程，且不能稳定证明HTTP响应与trace request ID一一对应。相同trace SHA不能证明各模式
+经历了相同burst、idle和phase边界，尤其会破坏在线适应与SLO恢复比较。
+
+### 修复
+
+- 新增`experiments/replay_adaptive_trace.py`，按manifest中的物化offset调度全部请求；
+- RPS搜索只对完整offset序列做统一比例缩放，不改变相对顺序和burst结构；
+- 用`X-Request-Id`同时约束请求头和响应头，保存request/response ID数组；
+- 结果记录trace SHA、scaled-offset SHA、实际dispatch offset和最大dispatch lag；
+- 正式point缺任一身份或回放证据时失败，不能退回“同seed等价”。
+
+聚合器还会从manifest rate和本point实际offered RPS独立重算scale及scaled-offset SHA，并用
+显式`--max-dispatch-lag-ms`拒绝迟到过大的point；只检查64位十六进制格式和非负数不足以形成
+正式公平性证据。
+
+### 教训
+
+固定请求内容不等于固定在线负载。正式在线系统对照必须同时冻结内容、身份、顺序、到达间隔
+和phase，服务端回显也必须进入门禁。
+
+## BUG 39: 重叠promotion重复读、取消后迟到发布（2026-07-22）
+
+### 症状
+
+多个并发请求共享部分SSD prefix时，按请求独立提交读取会重复占用SSD、CPU staging和primary
+预留。请求提前结束后，无法区分排队、运行和已终态job；迟到完成还可能写回已放弃的CPU目标，
+造成引用泄漏、错误ready状态或后续请求读到无owner结果。
+
+### 修复
+
+- 每个物理key最多属于一个活动promotion flight，重叠请求加入consumer集合；
+- 每个请求等待其全部private/shared flight，再取得自己的临时pin；
+- consumer结束只撤销自身，最后一个consumer离开才取消底层job；
+- executor按job追踪future并区分queued/running/terminal取消结果；
+- 失败、取消、超时、shutdown和迟到完成均成对释放slot、CPU预留、pin和flight ownership；
+- 联合prefix key集合、owner数和SSD read slot同时进入硬预算。
+
+### 教训
+
+合并I/O不能只做“相同key去重”。必须同时定义consumer所有权、取消传播、完成发布和引用释放，
+否则性能优化会变成状态机正确性错误。
+
+## BUG 40: run模式仍承担逐block文件与索引事务放大（2026-07-22）
+
+### 症状
+
+即使run模式关闭强`fsync`，逐block文件创建、header编码、rename、目录遍历和SQLite catalog
+维护仍会制造大量syscall与元数据开销。它不提供跨重启价值，却保留了restart布局的大部分
+固定成本，长prefix store/backing下会放大CPU和SSD压力。
+
+### 修复
+
+- run模式改用预分配定长slot slab和进程内catalog，服务启动截断、结束整体清理；
+- 按有界字节条带提交`pwritev/preadv`，减少task和元数据操作数量；
+- 所有store条带成功后才发布catalog，失败归还全部slot；
+- load继续job级staging、逐slot身份/checksum校验和all-or-nothing CPU commit；
+- restart仍保留独立不可变文件、BLAKE2b-128、原子rename、同步和SQLite索引，不削弱跨服务合同。
+
+### 教训
+
+性能持久性等级需要适合其生命周期的物理布局。不能通过删掉同步调用就假设逐文件事务成本
+已经消失，也不能为跑分快而把run语义偷换成无校验裸文件。
+
+## BUG 41: 名义LRU仍运行SAVER学习链路（2026-07-22）
+
+### 症状
+
+上游cache policy选择LRU后，scheduler coordinator仍可能构造Ghost/FTRL、逐访问feedback、
+权重快照和详细feature统计。淘汰结果虽然是LRU，CPU开销和遥测写放大却仍包含SAVER学习，
+使“同数据面LRU vs在线策略”消融不公平。
+
+### 修复
+
+`policy_mode=lru`保留相同CPU/SSD准入、backing、load和失败合同，但不构造Ghost/FTRL，不执行
+学习feedback、权重更新或详细feature累计；候选严格按vLLM维护的LRU顺序选择。SAVER和ARC
+原路径不变。
+
+### 教训
+
+策略消融既要控制决策结果，也要控制未使用机制的运行成本。看到`lru`标签不足以证明公平，
+还要检查学习事件为零、数据层配置相同且资源窗口完整。
+
+## BUG 42: 把GPU load准备或独立总量当成三级完成因果（2026-07-22）
+
+### 症状
+
+`promotion_gpu_load_prepared`只表示vLLM已取得GPU传输引用，后续传输仍可能失败；独立观察到
+SSD store、SSD load和CPU→GPU总量非零，也不能证明它们对应同一个物理KV block。将这些计数
+直接拼接会把重算、CPU命中或不同key的迁移误报为三级闭环。
+
+### 修复
+
+- `complete_load`成功后才发布`promotion_gpu_load_completed`及精确`completed_key_ids`；
+- 聚合器按timestamp排序事件并以物理key求交；
+- 跨重启SSD恢复要求同key `ssd_load_complete → promotion_gpu_load_completed`；
+- 同run完整往返要求同key `ssd_store_complete` → `ssd_load_complete` →
+  `promotion_gpu_load_completed`；
+- prepared只保留诊断价值，完成链未闭合时`reuse_tier=cpu_or_ssd_unattributed`。
+
+### 教训
+
+状态准备不是数据传输完成，三个方向的非零计数也不是因果链。三级证据必须同时满足事件语义、
+时间顺序和物理key身份。
+
+## BUG 43: gate接受非有限值或自相矛盾的命中指标（2026-07-22）
+
+### 症状
+
+只检查`cache_hit_valid=true`或字段存在，会让NaN/Inf、负数、非整数token、hit大于eligible、
+rate与token比例不一致，甚至SAVER/LMCache/APC/native的选定counter与原始物理counter不一致
+的工件进入scorecard。
+
+### 修复
+
+- counter必须是有限非负整数，eligible必须为正且hit不超过eligible；
+- rate必须有限、位于`[0, 1]`且严格等于`hit / eligible`；cold/warm TTFT必须有限且为正；
+- SAVER统一counter与external/SAVER external-hit对账；LMCache与physical retrieved对账；
+  APC与API cached tokens对账；native要求API、external和统一命中均为0；
+- SAVER的SSD load/CPU→GPU latency count和LMCache retrieve count必须是正整数，APC external
+  counter必须为0；
+- 任一检查失败时拒绝整个qualification gate，不以N/A掩盖无效输入继续跑正式矩阵。
+
+### 教训
+
+指标schema正确不代表数值可信。所有派生率都应从受信任原始counter重算，并在进入比较器前
+完成有限性、范围和跨字段一致性验证。
+
+## BUG 44: 字符串prefix或分段token数不能证明共享token前缀（2026-07-22）
+
+### 症状
+
+BPE tokenizer可能跨`prefix + suffix`拼接边界合并token。即使完整prompt长度精确，同一
+`prefix_group`中不同suffix也可能让最后一个prefix token不同；字符串都以相同prefix文本开头
+并不能证明它们共享同样长度的token-ID前缀。此外，把三种arrival profile描述成同一manifest
+的运行时选项，会失去offset身份和公平回放边界。
+上一份generator v5 bundle随后发现8个group把共享prefix高报1 token，因此已作废，不能继续
+引用其trace SHA或把它当作当前正式工件。
+
+### 修复
+
+- 生成器版本6对同group全部最终prompt token-ID求LCP，reported prefix取声明上限与LCP较小
+  值，suffix补足到完整prompt；
+- catalog记录`reported_prefix_tokens`、`prompt_lcp_tokens`和
+  `prompt_lcp_token_ids_sha256`；
+- 正式competition入口使用当次model-path tokenizer重新核对tokenizer identity、全部prompt、
+  group LCP和catalog证据，并发布`token_lcp_verification`；结构coverage不能替代运行时复核；
+- verification后再次读取manifest并比较完整对象，防止复核结果与后来变化的catalog/tokenizer/
+  LCP字段脱钩；
+- 每个manifest只固定一个profile及其`arrival_profile.offsets_sha256`，三种profile分别物化；
+- WSL离线工件`tmp/formal-adaptive-v2-wsl-20260722/requests.jsonl`已静态确认480请求全部为
+  4096 prompt tokens；280条prefix/suffix为3968/128，200条为3967/129，144个group中8个
+  边界敏感group报告3967。trace SHA为
+  `47c3ccd6aa224e4d34ae76d7ddb9dc766e4a42a000d78acdec19888259645a7d`；runtime复核
+  `verified=true`，实际group LCP最小3967、最大4096。
+
+### 教训
+
+正式trace的token预算属于完整prompt，不属于可独立相加的字符串片段；共享prefix长度属于
+同group最终prompt token-ID的LCP，而不是字符串prefix长度。arrival profile也属于工件身份，
+不能在回放时脱离manifest重新选择。
+
+## BUG 45: 把restart store批次和load事务写成相同原子粒度（2026-07-22）
+
+### 症状
+
+把“store/load均job级all-or-nothing”写成统一合同会掩盖真实语义：restart store的多个完整key
+由独立worker发布，批次可能部分成功；同时，若普通因果分析完全丢弃失败批次，也会遗漏其中
+已经rename/index/catalog发布并后来被真实恢复的key。
+
+### 修复
+
+- run store在一个job的全部stripe成功后发布catalog，失败归还全部slot；
+- restart store按完整key原子发布，批次允许部分失败，`completed_key_ids`只含已完成
+  rename/index/catalog发布的key；
+- run/restart load都先完成job级staging和全部校验，再all-or-nothing写CPU目标；
+- 普通键级血缘只消费`completed_key_ids`，可保留部分失败批次中的真实成功key；
+- 严格`functional_evidence_gate`额外要求SSD store/load failure count均为0，部分成功不能通过。
+
+### 教训
+
+“完整块原子”不等于“整个批次全成全败”。报告必须分别描述每个方向和持久性模式的发布点，
+并区分观测血缘允许的真实部分成功与资格门禁要求的零失败。

@@ -163,6 +163,137 @@ def test_aggregate_metrics_tracks_right_censored_backing_utility(tmp_path):
     assert utility["censoring"] == "right-censored-at-workload-end"
 
 
+def test_aggregate_metrics_tracks_ssd_promotion_prepared_for_gpu(tmp_path):
+    metrics = OffloadMetrics(tmp_path, "causal", "scheduler")
+    metrics.record(
+        "promotion_gpu_load_prepared",
+        success=True,
+        request_id="request-1",
+        blocks=2,
+        tokens=32,
+    )
+    metrics.flush()
+
+    result = aggregate_metrics(tmp_path, "causal")
+
+    assert result["ssd_gpu_load_prepared_blocks"] == 2
+    assert result["ssd_gpu_load_prepared_tokens"] == 32
+
+
+def test_aggregate_metrics_requires_ordered_key_chain_for_ssd_gpu_completion(
+    tmp_path
+):
+    metrics = OffloadMetrics(tmp_path, "chain", "scheduler")
+    metrics.record(
+        "ssd_store_complete",
+        success=True,
+        completed_blocks=2,
+        completed_bytes=200,
+        completed_key_ids=["roundtrip", "store-only"],
+    )
+    metrics.record(
+        "ssd_load_complete",
+        success=True,
+        completed_blocks=2,
+        completed_bytes=200,
+        completed_key_ids=["roundtrip", "restart-only"],
+    )
+    metrics.record(
+        "promotion_gpu_load_completed",
+        success=True,
+        blocks=2,
+        tokens=32,
+        completed_key_ids=["roundtrip", "restart-only"],
+    )
+    metrics.flush()
+
+    result = aggregate_metrics(tmp_path, "chain")
+
+    assert result["ssd_gpu_load_completed_blocks"] == 2
+    assert result["ssd_gpu_load_completed_tokens"] == 32
+    assert result["observed_window_tier_chain"] == {
+        "available": True,
+        "ssd_to_gpu_completed_keys": 2,
+        "same_run_roundtrip_completed_keys": 1,
+        "provenance": "timestamp-ordered physical-key intersection",
+    }
+
+
+def test_aggregate_metrics_does_not_infer_tier_chain_from_late_ssd_events(
+    tmp_path
+):
+    metrics = OffloadMetrics(tmp_path, "late-chain", "scheduler")
+    metrics.record(
+        "promotion_gpu_load_completed",
+        success=True,
+        blocks=1,
+        tokens=16,
+        completed_key_ids=["late"],
+    )
+    metrics.record(
+        "ssd_load_complete",
+        success=True,
+        completed_blocks=1,
+        completed_bytes=100,
+        completed_key_ids=["late"],
+    )
+    metrics.record(
+        "ssd_store_complete",
+        success=True,
+        completed_blocks=1,
+        completed_bytes=100,
+        completed_key_ids=["late"],
+    )
+    metrics.flush()
+
+    result = aggregate_metrics(tmp_path, "late-chain")
+
+    assert result["ssd_gpu_load_completed_blocks"] == 1
+    assert result["observed_window_tier_chain"] == {
+        "available": True,
+        "ssd_to_gpu_completed_keys": 0,
+        "same_run_roundtrip_completed_keys": 0,
+        "provenance": "timestamp-ordered physical-key intersection",
+    }
+
+
+def test_partial_store_keeps_published_key_chain_and_failure_counter(tmp_path):
+    metrics = OffloadMetrics(tmp_path, "partial-chain", "scheduler")
+    metrics.record(
+        "ssd_store_complete",
+        success=False,
+        completed_blocks=1,
+        completed_bytes=100,
+        completed_key_ids=["published"],
+        failure_code="enospc",
+    )
+    metrics.record(
+        "ssd_load_complete",
+        success=True,
+        completed_blocks=1,
+        completed_bytes=100,
+        completed_key_ids=["published"],
+    )
+    metrics.record(
+        "promotion_gpu_load_completed",
+        success=True,
+        blocks=1,
+        tokens=16,
+        completed_key_ids=["published"],
+    )
+    metrics.flush()
+
+    result = aggregate_metrics(tmp_path, "partial-chain")
+
+    assert result["event_failures"]["ssd_store_complete"] == 1
+    assert result["observed_window_tier_chain"] == {
+        "available": True,
+        "ssd_to_gpu_completed_keys": 1,
+        "same_run_roundtrip_completed_keys": 1,
+        "provenance": "timestamp-ordered physical-key intersection",
+    }
+
+
 def test_aggregate_metrics_ignores_invalid_and_wrong_run_lines(tmp_path):
     path = tmp_path / "run-a.scheduler.p1.jsonl"
     path.write_text(
@@ -335,6 +466,25 @@ def test_aggregate_metrics_expands_batched_admission_and_policy_counts(tmp_path)
     }
     assert result["policy_reasons"] == {"first_request_probation_limit": 31}
     assert result["policy_unavailable_fields"] == {"recompute_cost_us": 31}
+
+
+def test_aggregate_metrics_preserves_batched_lookup_denominator(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run-lookups", "scheduler")
+    metrics.record(
+        "external_lookup",
+        event_count=10,
+        ready=True,
+        pending=True,
+        blocks=3,
+        tokens=48,
+    )
+
+    result = aggregate_metrics(tmp_path, "run-lookups")
+
+    assert result["external_lookup_count"] == 10
+    assert result["external_ready_count"] == 3
+    assert result["external_lookup_positive_count"] == 3
+    assert result["external_ready_tokens"] == 48
 
 
 def test_legacy_failed_ssd_job_does_not_count_requested_bytes(tmp_path):

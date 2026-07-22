@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from src.integration.vllm.offloading.manager import (
+    _PromotionScan,
     SAVERPrimaryTierOffloadingManager,
     SAVERTieringOffloadingManager,
 )
@@ -446,6 +447,9 @@ class _LookupMetrics:
     def record(self, event, **fields):
         self.events.append((event, fields))
 
+    def flush(self):
+        pass
+
 
 class _LookupCoordinator:
     def observe_lookup(self, *_args):
@@ -535,6 +539,7 @@ class _PrefixTier:
         self.max_pending = max_pending
         self.jobs = []
         self.finished = []
+        self.canceled_jobs = []
 
     def lookup(self, key, _context):
         return key in self.resident
@@ -548,6 +553,9 @@ class _PrefixTier:
 
     def finish(self, index=0, success=True):
         self.finished.append(JobResult(self.jobs[index].job_id, success))
+
+    def cancel_load(self, job_id):
+        self.canceled_jobs.append(job_id)
 
     def stats(self):
         return {
@@ -581,11 +589,18 @@ def _lookup_manager(
     manager._promotion_stall_timeout_ns = timeout_ns
     manager._promotion_max_owners = max_owners
     manager._promotion_reserve_ratio = reserve_ratio
+    manager._promotion_partial_enabled = True
     manager._promotion_plans = {}
     manager._promotion_scans = {}
     manager._promotion_queue = OrderedDict()
     manager._promotion_wait_started_ns = {}
+    manager._promotion_wait_reasons = {}
     manager._promotion_bypass = set()
+    manager._promotion_cutoff_keys = {}
+    manager._promotion_reserved_refs = {}
+    manager._promotion_job_tokens = {}
+    manager._promotion_key_jobs = {}
+    manager._gpu_load_secondary_keys = {}
     manager._transfer_jobs = {}
     manager.secondary_tiers = [tier] if tier is not None else []
     manager._job_id_counter = 0
@@ -595,6 +610,31 @@ def _lookup_manager(
     manager.events = None
     manager._backing_mode = "eager"
     return manager
+
+
+def test_promotion_scan_deduplication_has_linear_equality_work():
+    class CountingKey:
+        comparisons = 0
+
+        def __init__(self, value):
+            self.value = value
+
+        def __hash__(self):
+            return self.value
+
+        def __eq__(self, other):
+            type(self).comparisons += 1
+            return isinstance(other, CountingKey) and self.value == other.value
+
+    scan = _PromotionScan(ReqContext("linear"))
+    count = 2048
+    for value in range(count):
+        SAVERTieringOffloadingManager._append_scan_key(scan, CountingKey(value))
+    for value in range(count):
+        SAVERTieringOffloadingManager._append_scan_key(scan, CountingKey(value))
+
+    assert len(scan.keys) == count
+    assert CountingKey.comparisons <= count * 2
 
 
 def test_tiering_reserves_complete_prefix_once_and_pins_until_gpu_prepare():
@@ -629,13 +669,43 @@ def test_tiering_reserves_complete_prefix_once_and_pins_until_gpu_prepare():
     assert primary.pin_counts[cold_b] == 1
 
     manager.prepare_load([ready, cold_a, cold_b], context)
+    prepared = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_gpu_load_prepared"
+    ]
+    assert prepared == [
+        {
+            "success": True,
+            "request_id": "r1",
+            "blocks": 2,
+            "tokens": 32,
+        }
+    ]
     assert manager._promotion_plans == {}
     assert all(primary.pin_counts[key] == 1 for key in (ready, cold_a, cold_b))
     manager.complete_load([ready, cold_a, cold_b], context)
+    completed = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_gpu_load_completed"
+    ]
+    assert completed == [
+        {
+            "success": True,
+            "request_id": "r1",
+            "blocks": 2,
+            "tokens": 32,
+            "completed_key_ids": [
+                f"{bytes([22]).hex() * 16}:g0",
+                f"{bytes([23]).hex() * 16}:g0",
+            ],
+        }
+    ]
     assert all(primary.pin_counts[key] == 0 for key in (ready, cold_a, cold_b))
 
 
-def test_tiering_rejects_prefix_larger_than_cpu_reservation_without_partial_write():
+def test_tiering_restores_largest_complete_prefix_with_recompute_tail():
     keys = [_key(24), _key(25), _key(26)]
     context = ReqContext("too-large")
     primary = _PrefixPrimary(capacity=2)
@@ -645,9 +715,433 @@ def test_tiering_rejects_prefix_larger_than_cpu_reservation_without_partial_writ
     assert all(manager.lookup(key, context) is None for key in keys)
     manager.on_schedule_end()
 
-    assert "too-large" in manager._promotion_bypass
+    assert "too-large" not in manager._promotion_bypass
+    assert primary.prepare_write_calls == [keys[:2]]
+    assert tier.jobs[0].keys == keys[:2]
+    assert manager.lookup(keys[2], context) is False
+    truncated = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_prefix_truncated"
+    ]
+    assert truncated[-1]["selected_blocks"] == 2
+    assert truncated[-1]["recompute_tail_blocks"] == 1
+
+
+def test_tiering_never_bridges_a_terminal_prefix_hole():
+    first, second, hole, after_hole = (
+        _key(24),
+        _key(25),
+        _key(26),
+        _key(27),
+    )
+    context = ReqContext("hole")
+    primary = _PrefixPrimary(capacity=4)
+    tier = _PrefixTier([first, second, after_hole])
+    manager = _lookup_manager(primary, tier)
+
+    assert manager.lookup(first, context) is None
+    assert manager.lookup(second, context) is None
+    assert manager.lookup(hole, context) is False
+    assert manager.lookup(after_hole, context) is False
+    manager.on_schedule_end()
+
+    assert primary.prepare_write_calls == [[first, second]]
+    assert tier.jobs[0].keys == [first, second]
+
+
+def test_tiering_rejects_mixed_secondary_tiers_without_partial_cpu_publish():
+    first, second = _key(28), _key(29)
+    context = ReqContext("multi-tier")
+    primary = _PrefixPrimary(capacity=2)
+    tier_a = _PrefixTier([first])
+    tier_b = _PrefixTier([second])
+    manager = _lookup_manager(primary, tier_a)
+    manager.secondary_tiers = [tier_a, tier_b]
+
+    assert manager.lookup(first, context) is None
+    assert manager.lookup(second, context) is None
+    manager.on_schedule_end()
+
+    assert primary.state == {}
+    assert tier_a.jobs == []
+    assert tier_b.jobs == []
+    assert "multi-tier" in manager._promotion_bypass
+
+
+def test_tiering_ignores_pending_tail_outside_selected_prefix():
+    first, second, pending_tail = _key(30), _key(31), _key(32)
+    context = ReqContext("pending-tail")
+    primary = _PrefixPrimary(capacity=2)
+    primary.state[pending_tail] = None
+    tier = _PrefixTier([first, second])
+    manager = _lookup_manager(primary, tier)
+
+    assert manager.lookup(first, context) is None
+    assert manager.lookup(second, context) is None
+    assert manager.lookup(pending_tail, context) is None
+    manager.on_schedule_end()
+
+    assert primary.prepare_write_calls == [[first, second]]
+    assert tier.jobs[0].keys == [first, second]
+    assert manager.lookup(pending_tail, context) is False
+
+
+def test_tiering_disables_partial_prefix_without_simple_geometry_capability():
+    keys = [_key(33), _key(34), _key(35)]
+    context = ReqContext("complex-geometry")
+    primary = _PrefixPrimary(capacity=2)
+    tier = _PrefixTier(keys)
+    manager = _lookup_manager(primary, tier)
+    manager._promotion_partial_enabled = False
+
+    assert all(manager.lookup(key, context) is None for key in keys)
+    manager.on_schedule_end()
+
     assert primary.prepare_write_calls == []
     assert tier.jobs == []
+    assert "complex-geometry" in manager._promotion_bypass
+
+
+def test_tiering_drops_late_promotion_completion_after_owner_release():
+    keys = [_key(24), _key(25)]
+    context = ReqContext("late-owner")
+    primary = _PrefixPrimary(capacity=2)
+    tier = _PrefixTier(keys)
+    manager = _lookup_manager(primary, tier)
+
+    assert all(manager.lookup(key, context) is None for key in keys)
+    manager.on_schedule_end()
+    assert all(primary.state[key] is None for key in keys)
+
+    manager._release_promotion_plan("late-owner", "request_finished")
+    tier.finish()
+    manager._process_finished_jobs()
+
+    assert all(key not in primary.state for key in keys)
+    assert manager._promotion_reserved_refs == {}
+    assert manager._promotion_job_tokens == {}
+    dropped = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_late_completion_dropped"
+    ]
+    assert dropped[-1]["reason"] == "request_finished"
+    assert dropped[-1]["job_success"] is True
+
+
+def test_released_promotion_owner_does_not_consume_the_owner_limit():
+    first, second = _key(36), _key(37)
+    primary = _PrefixPrimary(capacity=2)
+    tier = _PrefixTier([first, second], max_pending=2)
+    manager = _lookup_manager(primary, tier, max_owners=1)
+
+    assert manager.lookup(first, ReqContext("released")) is None
+    manager.on_schedule_end()
+    manager._release_promotion_plan("released", "request_finished")
+
+    assert "released" not in manager._promotion_plans
+    assert manager._active_promotion_owners() == 0
+    assert manager.lookup(second, ReqContext("replacement")) is None
+    manager.on_schedule_end()
+
+    assert "released" not in manager._promotion_plans
+    assert not manager._promotion_plans["replacement"].ownership_released
+    assert manager._active_promotion_owners() == 1
+    assert [job.req_context.req_id for job in tier.jobs] == [
+        "released",
+        "replacement",
+    ]
+
+
+def test_single_promotion_job_completion_refreshes_plan_progress(monkeypatch):
+    key = _key(38)
+    context = ReqContext("single-progress")
+    primary = _PrefixPrimary(capacity=1)
+    tier = _PrefixTier([key])
+    manager = _lookup_manager(primary, tier)
+
+    assert manager.lookup(key, context) is None
+    manager.on_schedule_end()
+    plan = manager._promotion_plans[context.req_id]
+    refreshed_ns = plan.last_progress_ns + 123
+    tier.finish()
+    monkeypatch.setattr(
+        "src.integration.vllm.offloading.manager.time.monotonic_ns",
+        lambda: refreshed_ns,
+    )
+
+    manager._process_finished_jobs()
+
+    assert plan.last_progress_ns == refreshed_ns
+    assert plan.pending_keys == set()
+    assert plan.job_ids == set()
+    completed = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_job_completed"
+    ]
+    assert completed[-1]["request_id"] == context.req_id
+
+
+@pytest.mark.parametrize(
+    "producer_outcome",
+    ["success", "producer_canceled", "load_failed"],
+)
+def test_same_step_requests_share_one_prefix_promotion_producer(producer_outcome):
+    key = _key(43)
+    producer = ReqContext("shared-producer")
+    consumer = ReqContext("shared-consumer")
+    primary = _PrefixPrimary(capacity=2)
+    tier = _PrefixTier([key], max_pending=2)
+    manager = _lookup_manager(primary, tier, max_owners=2)
+
+    assert manager.lookup(key, producer) is None
+    assert manager.lookup(key, consumer) is None
+    manager.on_schedule_end()
+
+    assert len(tier.jobs) == 1
+    assert primary.prepare_write_calls == [[key]]
+
+    if producer_outcome == "producer_canceled":
+        manager.on_request_finished(producer)
+        assert tier.canceled_jobs == []
+        tier.finish(success=True)
+        manager._processed_jobs_this_step = False
+        assert manager.lookup(key, consumer) is True
+        manager.prepare_load([key], consumer)
+        manager.complete_load([key], consumer)
+        manager.on_request_finished(consumer)
+    elif producer_outcome == "load_failed":
+        tier.finish(success=False)
+        manager._processed_jobs_this_step = False
+        assert manager.lookup(key, producer) is False
+        assert manager.lookup(key, consumer) is False
+        manager.on_request_finished(producer)
+        manager.on_request_finished(consumer)
+    else:
+        tier.finish(success=True)
+        manager._processed_jobs_this_step = False
+        assert manager.lookup(key, producer) is True
+        assert manager.lookup(key, consumer) is True
+        for context in (producer, consumer):
+            manager.prepare_load([key], context)
+            manager.complete_load([key], context)
+            manager.on_request_finished(context)
+
+    mismatch = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_fallback"
+        and fields.get("reason") == "reservation_contract_mismatch"
+    ]
+    assert mismatch == []
+    assert len(tier.jobs) == 1
+    assert manager._promotion_reserved_refs == {}
+    assert manager._promotion_job_tokens == {}
+    assert manager._transfer_jobs == {}
+    assert all(count == 0 for count in primary.pin_counts.values())
+
+
+def test_same_step_reservation_reclassifies_a_ready_key_evicted_by_prior_owner():
+    first_key, evicted_ready, second_cold = _key(80), _key(81), _key(82)
+
+    class EvictingPrimary(_PrefixPrimary):
+        def prepare_write(self, keys, context):
+            if not self.prepare_write_calls:
+                self.state.pop(evicted_ready, None)
+            return super().prepare_write(keys, context)
+
+    primary = EvictingPrimary(capacity=3, ready=[evicted_ready])
+    tier = _PrefixTier([first_key, evicted_ready, second_cold], max_pending=3)
+    manager = _lookup_manager(primary, tier, max_owners=2)
+    first = ReqContext("reserve-first")
+    second = ReqContext("reserve-second")
+
+    assert manager.lookup(first_key, first) is None
+    assert manager.lookup(evicted_ready, second) is True
+    assert manager.lookup(second_cold, second) is None
+    manager.on_schedule_end()
+
+    assert primary.prepare_write_calls == [[first_key], [evicted_ready, second_cold]]
+    assert [job.keys for job in tier.jobs] == [
+        [first_key],
+        [evicted_ready, second_cold],
+    ]
+    assert manager._promotion_plans[second.req_id].secondary_keys == {
+        evicted_ready,
+        second_cold,
+    }
+    assert second.req_id not in manager._promotion_bypass
+
+
+@pytest.mark.parametrize("completion_order", [(0, 1), (1, 0)])
+def test_partially_overlapping_prefix_waits_for_every_shared_flight(
+    completion_order,
+):
+    key_a, key_b, key_c = _key(65), _key(66), _key(67)
+    first = ReqContext("overlap-first")
+    second = ReqContext("overlap-second")
+    primary = _PrefixPrimary(capacity=3)
+    tier = _PrefixTier([key_a, key_b, key_c], max_pending=2)
+    manager = _lookup_manager(primary, tier, max_owners=2)
+
+    assert manager.lookup(key_a, first) is None
+    assert manager.lookup(key_b, first) is None
+    assert manager.lookup(key_b, second) is None
+    assert manager.lookup(key_c, second) is None
+    manager.on_schedule_end()
+
+    assert primary.prepare_write_calls == [[key_a, key_b], [key_c]]
+    assert [job.keys for job in tier.jobs] == [[key_a, key_b], [key_c]]
+
+    tier.finish(index=completion_order[0], success=True)
+    manager._process_finished_jobs()
+    assert manager.lookup(key_b, second) is None
+    assert manager.lookup(key_c, second) is None
+
+    tier.finish(index=completion_order[1], success=True)
+    manager._process_finished_jobs()
+    assert manager.lookup(key_a, first) is True
+    assert manager.lookup(key_b, first) is True
+    assert manager.lookup(key_b, second) is True
+    assert manager.lookup(key_c, second) is True
+
+    manager.prepare_load([key_a, key_b], first)
+    manager.complete_load([key_a, key_b], first)
+    manager.on_request_finished(first)
+    manager.prepare_load([key_b, key_c], second)
+    manager.complete_load([key_b, key_c], second)
+    manager.on_request_finished(second)
+
+    assert len(tier.jobs) == 2
+    assert manager._promotion_key_jobs == {}
+    assert manager._promotion_job_tokens == {}
+    assert manager._transfer_jobs == {}
+    assert manager._promotion_reserved_refs == {}
+    assert all(count == 0 for count in primary.pin_counts.values())
+
+
+def test_partial_overlap_fresh_flight_failure_only_fails_its_consumer():
+    key_a, key_b, key_c = _key(68), _key(69), _key(70)
+    first = ReqContext("overlap-success")
+    second = ReqContext("overlap-failure")
+    primary = _PrefixPrimary(capacity=3)
+    tier = _PrefixTier([key_a, key_b, key_c], max_pending=2)
+    manager = _lookup_manager(primary, tier, max_owners=2)
+
+    for key in (key_a, key_b):
+        assert manager.lookup(key, first) is None
+    for key in (key_b, key_c):
+        assert manager.lookup(key, second) is None
+    manager.on_schedule_end()
+
+    assert primary.prepare_write_calls == [[key_a, key_b], [key_c]]
+    assert [job.keys for job in tier.jobs] == [[key_a, key_b], [key_c]]
+
+    tier.finish(index=0, success=True)
+    manager._process_finished_jobs()
+    assert manager.lookup(key_b, second) is None
+    assert manager.lookup(key_c, second) is None
+
+    tier.finish(index=1, success=False)
+    manager._process_finished_jobs()
+    assert manager.lookup(key_a, first) is True
+    assert manager.lookup(key_b, first) is True
+    assert manager.lookup(key_b, second) is False
+    assert manager.lookup(key_c, second) is False
+
+    manager.prepare_load([key_a, key_b], first)
+    manager.complete_load([key_a, key_b], first)
+    manager.on_request_finished(first)
+    manager.on_request_finished(second)
+
+    mismatch = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_fallback"
+        and fields.get("reason") == "reservation_contract_mismatch"
+    ]
+    assert mismatch == []
+    assert len(tier.jobs) == 2
+    assert manager._promotion_key_jobs == {}
+    assert manager._promotion_job_tokens == {}
+    assert manager._transfer_jobs == {}
+    assert manager._promotion_reserved_refs == {}
+    assert all(count == 0 for count in primary.pin_counts.values())
+
+
+def test_promotion_submit_exception_rolls_back_every_reservation():
+    class RaisingTier(_PrefixTier):
+        def submit_load(self, metadata):
+            raise RuntimeError("submit failed")
+
+    key = _key(39)
+    context = ReqContext("submit-error")
+    primary = _PrefixPrimary(capacity=1)
+    tier = RaisingTier([key])
+    manager = _lookup_manager(primary, tier)
+
+    assert manager.lookup(key, context) is None
+    manager.on_schedule_end()
+
+    assert context.req_id in manager._promotion_bypass
+    assert context.req_id not in manager._promotion_plans
+    assert context.req_id not in manager._promotion_queue
+    assert context.req_id not in manager._promotion_scans
+    assert manager._transfer_jobs == {}
+    assert manager._promotion_job_tokens == {}
+    assert manager._promotion_key_jobs == {}
+    assert manager._promotion_reserved_refs == {}
+    assert key not in primary.state
+    assert primary.pin_counts[key] == 0
+
+
+def test_stale_ready_only_scan_is_removed_from_the_wait_queue():
+    key = _key(40)
+    context = ReqContext("stale-ready")
+    primary = _PrefixPrimary(capacity=1, ready=[key])
+    tier = _PrefixTier()
+    manager = _lookup_manager(primary, tier)
+    scan = manager._queue_scan(context)
+    manager._append_scan_key(scan, key)
+    scan.ready_keys.add(key)
+
+    manager.on_schedule_end()
+
+    assert context.req_id not in manager._promotion_queue
+    assert context.req_id not in manager._promotion_scans
+    assert context.req_id not in manager._promotion_wait_started_ns
+    assert context.req_id not in manager._promotion_wait_reasons
+
+
+def test_tiering_shutdown_clears_all_promotion_state_and_reservations():
+    active_key, queued_key = _key(41), _key(42)
+    primary = _PrefixPrimary(capacity=2)
+    tier = _PrefixTier([active_key, queued_key])
+    manager = _lookup_manager(primary, tier, max_owners=1)
+
+    assert manager.lookup(active_key, ReqContext("active")) is None
+    manager.on_schedule_end()
+    assert manager.lookup(queued_key, ReqContext("queued")) is None
+    manager._promotion_bypass.add("stale-bypass")
+    manager._promotion_cutoff_keys["stale-cutoff"] = {queued_key}
+
+    manager.shutdown()
+
+    assert manager._promotion_plans == {}
+    assert manager._promotion_scans == {}
+    assert manager._promotion_queue == OrderedDict()
+    assert manager._promotion_wait_started_ns == {}
+    assert manager._promotion_wait_reasons == {}
+    assert manager._promotion_bypass == set()
+    assert manager._promotion_cutoff_keys == {}
+    assert manager._promotion_job_tokens == {}
+    assert manager._promotion_key_jobs == {}
+    assert manager._promotion_reserved_refs == {}
+    assert manager._transfer_jobs == {}
+    assert all(value is not None for value in primary.state.values())
+    assert all(count == 0 for count in primary.pin_counts.values())
 
 
 def test_tiering_allows_bounded_multi_owner_when_combined_prefix_fits():
@@ -731,6 +1225,10 @@ def test_tiering_releases_assembly_pins_when_gpu_prepare_fails():
     assert manager._promotion_plans == {}
     assert primary.pin_counts[ready] == 0
     assert primary.pin_counts[cold] == 0
+    assert not any(
+        event in {"promotion_gpu_load_prepared", "promotion_gpu_load_completed"}
+        for event, _fields in manager._saver_metrics.events
+    )
 
 
 def test_deferred_backing_blocks_eviction_until_ssd_is_resident():
@@ -802,14 +1300,19 @@ def test_deferred_backing_reserve_counts_only_cpu_resident_blocks():
     assert coordinator.backing_reserve_counts() == (1, 1)
 
 
-def test_primary_backing_reserve_covers_latest_store_batch():
+def test_primary_backing_reserve_uses_bounded_decaying_burst_estimate():
     manager = object.__new__(SAVERPrimaryTierOffloadingManager)
     manager._num_blocks = 100
     manager._recent_store_blocks = 3
     assert manager.backing_reserve_target(0.05) == 5
 
     manager._recent_store_blocks = 12
-    assert manager.backing_reserve_target(0.05) == 12
+    manager._backing_burst_ewma = 6.0
+    assert manager.backing_reserve_target(0.05) == 6
+    assert manager._backing_burst_ewma == pytest.approx(5.25)
+
+    manager._backing_burst_ewma = 90.0
+    assert manager.backing_reserve_target(0.05) == 25
 
 
 @pytest.mark.parametrize(
@@ -865,6 +1368,77 @@ def test_deferred_backing_yields_to_foreground_and_inflight_budgets(
     assert deferred[-1]["reason"] == expected_reason
 
 
+@pytest.mark.parametrize("waiting_state", ["queue", "pending_scan"])
+def test_deferred_backing_yields_to_waiting_prefix_promotions(waiting_state):
+    key = _key(61)
+    metrics = _LookupMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        backing_mode="deferred",
+        store_admission_mode="all",
+    )
+    coordinator.observe_request([key], "foreground")
+    assert coordinator.decide_store(key).backing_tier == Tier.SSD
+    coordinator.mark_cpu_resident(key, True)
+    coordinator.request_urgent_backing([key])
+    assert coordinator.urgent_backing_keys() == (key,)
+
+    submitted = []
+    tier = SimpleNamespace(
+        stats=lambda: {"pending_read_jobs": 0, "pending_write_jobs": 0},
+        submit_store=submitted.append,
+    )
+    primary = object.__new__(SAVERPrimaryTierOffloadingManager)
+    primary.cpu_pressure = lambda: 1.0
+    primary.backing_reserve_target = lambda _ratio: 1
+    primary.deferred_backing_candidates = lambda **_kwargs: [key]
+    primary.prepare_read = lambda _keys, _context: CPULoadStoreSpec([0])
+
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager.primary_tier = primary
+    manager.secondary_tiers = [tier]
+    manager._coordinator = coordinator
+    manager._saver_metrics = metrics
+    manager._promotion_plans = {}
+    manager._promotion_queue = OrderedDict()
+    manager._promotion_scans = {}
+    context = ReqContext("waiting-promotion")
+    if waiting_state == "queue":
+        manager._promotion_queue[context.req_id] = None
+    else:
+        scan = _PromotionScan(context)
+        scan.keys.append(key)
+        scan.key_set.add(key)
+        scan.pending_keys.add(key)
+        manager._promotion_scans[context.req_id] = scan
+    manager._backing_mode = "deferred"
+    manager._backing_max_active_requests = 8
+    manager._backing_max_inflight_jobs = 1
+    manager._backing_defer_reason = None
+    manager._backing_high_watermark = 0.8
+    manager._backing_low_watermark = 0.7
+    manager._backing_pressure_active = False
+    manager._backing_reserve_ratio = 0.05
+    manager._backing_step_bytes = 128
+    manager._backing_block_bytes = 128
+    manager._backing_context = ReqContext("__backing__")
+    manager._job_id_counter = 0
+    manager._transfer_jobs = {}
+
+    manager._submit_deferred_backing()
+
+    assert submitted == []
+    assert manager._transfer_jobs == {}
+    assert coordinator.urgent_backing_keys() == (key,)
+    deferred = [
+        fields
+        for event, fields in metrics.events
+        if event == "ssd_backing_deferred"
+    ]
+    assert deferred[-1]["reason"] == "foreground_read_priority"
+
+
 def test_eviction_ghost_hit_updates_the_scoring_weights():
     metrics = _LookupMetrics()
     coordinator = SAVERPolicyCoordinator(block_tokens=16, metrics=metrics)
@@ -894,6 +1468,123 @@ def test_eviction_ghost_hit_updates_the_scoring_weights():
     ]
     assert ghost_feedback[-1]["request_id"] == "r2"
     assert weight_updates[-1]["request_id"] == "r2"
+
+
+def test_lru_coordinator_preserves_order_without_running_learning_path():
+    metrics = _LookupMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        metrics=metrics,
+        ssd_enabled=True,
+        policy_mode="lru",
+    )
+    first, second, third = (_key(21), _key(22), _key(23))
+    blocks = [BlockStatus(index) for index in range(3)]
+    for block in blocks:
+        block.ref_cnt = 0
+    weights_before = coordinator.engine.weights()
+
+    coordinator.observe_request([first, second, third], "r1")
+    coordinator.record_ready(first, "r1")
+    coordinator.finish_request("r1")
+    coordinator.observe_lookup(first, "r2")
+    coordinator.record_ready(first, "r2")
+    coordinator.finish_request("r2")
+    decision = coordinator.decide_store(first)
+    selected = coordinator.rank_eviction_candidates(
+        [(second, blocks[1]), (first, blocks[0]), (third, blocks[2])],
+        2,
+    )
+    coordinator.mark_ssd_skipped(first, reason="test")
+    coordinator.mark_load_result([first], success=True)
+    coordinator.record_eviction(second)
+
+    assert coordinator.eviction_engine is None
+    assert selected == [second, first]
+    assert coordinator.snapshot(first).reuse_count == 1
+    assert decision.admit
+    assert decision.target_tier == Tier.CPU
+    assert decision.backing_tier == Tier.SSD
+    assert coordinator.engine.weights() == weights_before
+    assert coordinator.feature_summary() == {}
+    learning_events = {
+        "policy_feedback",
+        "policy_weight_update",
+        "policy_feature_summary",
+    }
+    assert not any(event in learning_events for event, _fields in metrics.events)
+
+
+def test_lru_primary_uses_same_deferred_backing_lifecycle(
+    tmp_path, monkeypatch
+):
+    def fake_primary_init(self, *_args, **_kwargs):
+        self._num_blocks = 2
+
+    monkeypatch.setattr(
+        CPUPrimaryTierOffloadingManager,
+        "__init__",
+        fake_primary_init,
+    )
+    metrics = _LookupMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        metrics=metrics,
+        ssd_enabled=True,
+        backing_mode="deferred",
+        store_admission_mode="all",
+        policy_mode="lru",
+    )
+    manager = SAVERPrimaryTierOffloadingManager(
+        hash_block_size=16,
+        policy_mode="lru",
+        admission_enabled=True,
+        metrics_dir=str(tmp_path),
+        metrics_run_id="lru-primary",
+        metrics_mode="summary",
+        coordinator=coordinator,
+    )
+    first, second = _key(31), _key(32)
+    first_block, second_block = BlockStatus(0), BlockStatus(1)
+    first_block.ref_cnt = 0
+    second_block.ref_cnt = 0
+
+    assert isinstance(manager._policy, SAVERAdvisoryCachePolicy)
+    manager._policy.insert(first, first_block)
+    manager._policy.insert(second, second_block)
+    assert coordinator.snapshot(first).cpu_resident is True
+    assert coordinator.snapshot(second).cpu_resident is True
+
+    assert manager._policy.evict(1, protected=set()) is None
+    assert coordinator.urgent_backing_keys() == (first,)
+
+    coordinator.mark_ssd_result(first, success=True)
+    victims = manager._policy.evict(1, protected=set())
+    assert victims == [(first, first_block)]
+    assert coordinator.snapshot(first).cpu_resident is False
+    assert coordinator.snapshot(second).cpu_resident is True
+    assert coordinator.eviction_engine is None
+    assert not any(
+        event in {"policy_feedback", "policy_weight_update"}
+        for event, _fields in metrics.events
+    )
+
+
+@pytest.mark.parametrize("policy_mode", ["saver", "arc"])
+def test_non_lru_policy_modes_keep_existing_learning_path(policy_mode):
+    metrics = _LookupMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        metrics=metrics,
+        policy_mode=policy_mode,
+    )
+    key = _key(24)
+
+    coordinator.observe_lookup(key, "r1")
+    coordinator.record_ready(key, "r1")
+
+    assert coordinator.eviction_engine is not None
+    assert any(event == "policy_feedback" for event, _fields in metrics.events)
 
 
 def test_eviction_recency_uses_scheduler_step_clock():

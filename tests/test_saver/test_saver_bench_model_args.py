@@ -774,8 +774,15 @@ def _functional_result(*, external_tokens=128, h2d_engine="mlt"):
             "save_count": 8,
             "demote_count": 8,
             "promote_count": 2,
+            "ssd_gpu_load_prepared_blocks": 2,
+            "ssd_gpu_load_completed_blocks": 2,
             "load_count": 2 if external_tokens else 0,
             "external_hit_tokens": external_tokens,
+            "observed_window_backing_utility": {"later_loaded_keys": 2},
+            "observed_window_tier_chain": {
+                "ssd_to_gpu_completed_keys": 2,
+                "same_run_roundtrip_completed_keys": 2,
+            },
             "transfer_engine_blocks": {
                 "gpu_to_cpu": {"mlt": 8},
                 "cpu_to_gpu": {h2d_engine: 2},
@@ -798,6 +805,32 @@ def test_offload_evidence_gate_accepts_physical_roundtrip():
     assert result["functional_evidence_gate"]["passed"] is True
 
 
+@pytest.mark.parametrize(
+    ("event", "predicate"),
+    [
+        ("ssd_store_complete", "ssd_store_failures=0"),
+        ("ssd_load_complete", "ssd_load_failures=0"),
+    ],
+)
+def test_offload_evidence_gate_rejects_partial_ssd_job_failure(
+    event, predicate
+):
+    args = SimpleNamespace(
+        connector_mode="saver-offload",
+        require_offload_roundtrip=True,
+        require_mlt_roundtrip=False,
+    )
+    result = _functional_result()
+    result["saver"]["event_failures"] = {event: 1}
+
+    with pytest.raises(RuntimeError, match=predicate):
+        _validate_functional_evidence(args, result)
+
+    assert predicate in result["functional_evidence_gate"][
+        "failed_predicates"
+    ]
+
+
 def test_offload_evidence_gate_rejects_exact_recompute_without_gpu_restore():
     args = SimpleNamespace(
         connector_mode="saver-offload",
@@ -816,6 +849,36 @@ def test_offload_evidence_gate_rejects_exact_recompute_without_gpu_restore():
     ]
 
 
+@pytest.mark.parametrize(
+    ("field", "failed_predicate"),
+    [
+        ("ssd_gpu_load_completed_blocks", "ssd_gpu_load_completed_blocks>0"),
+        ("observed_window_tier_chain", "same_key_three_tier_roundtrip>0"),
+    ],
+)
+def test_offload_evidence_gate_rejects_unattributed_three_tier_counts(
+    field, failed_predicate
+):
+    args = SimpleNamespace(
+        connector_mode="saver-offload",
+        require_offload_roundtrip=True,
+        require_mlt_roundtrip=False,
+    )
+    result = _functional_result()
+    result["saver"][field] = (
+        {"ssd_to_gpu_completed_keys": 0, "same_run_roundtrip_completed_keys": 0}
+        if field == "observed_window_tier_chain"
+        else 0
+    )
+
+    with pytest.raises(RuntimeError, match=failed_predicate):
+        _validate_functional_evidence(args, result)
+
+    assert failed_predicate in result["functional_evidence_gate"][
+        "failed_predicates"
+    ]
+
+
 def test_mlt_evidence_gate_requires_both_transfer_directions():
     args = SimpleNamespace(
         connector_mode="saver-offload",
@@ -827,3 +890,24 @@ def test_mlt_evidence_gate_requires_both_transfer_directions():
         _validate_functional_evidence(
             args, _functional_result(h2d_engine="native")
         )
+
+
+@pytest.mark.parametrize("direction", ["gpu_to_cpu", "cpu_to_gpu"])
+def test_mlt_evidence_gate_rejects_mixed_transfer_engines(direction):
+    args = SimpleNamespace(
+        connector_mode="saver-offload",
+        require_offload_roundtrip=False,
+        require_mlt_roundtrip=True,
+    )
+    result = _functional_result()
+    expected = (
+        "mlt_gpu_to_cpu_all_successful_blocks"
+        if direction == "gpu_to_cpu"
+        else "mlt_cpu_to_gpu_all_successful_blocks"
+    )
+    result["saver"]["transfer_engine_blocks"][direction]["native"] = 1
+
+    with pytest.raises(RuntimeError, match=expected):
+        _validate_functional_evidence(args, result)
+
+    assert expected in result["functional_evidence_gate"]["failed_predicates"]

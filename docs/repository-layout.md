@@ -18,11 +18,11 @@
 | `src/saver/` | SAVER数据面、runtime/control plane、engine、scoring、compression、storage、telemetry和实验性plugin边界；`dataplane/cpu_page_ops.cpp`是可选的窄C++主机页快路径 |
 | `src/integration/vllm/offloading/` | 当前主路径：SAVER OffloadingSpec、CPU/SSD tier、MLT handler、策略适配和指标 |
 | `src/integration/vllm/`其余文件 | legacy Connector、workload构造和兼容工具；新增数据面功能不得继续分叉到legacy路径 |
-| `src/runtime/` | 维护中的benchmark和运行入口；`saver_bench.py`是主要复现runner，`adaptive_trace.py`/`adaptive_metrics.py`定义正式在线trace与结果合同 |
+| `src/runtime/` | 维护中的benchmark和运行入口；`saver_bench.py`是主要功能runner，`adaptive_trace.py`定义v1/v2正式在线trace，`adaptive_metrics.py`维护逐请求完整性/reuse ledger/phase分析，`competition_metrics.py`生成四模式直接scorecard |
 | `src/events/` | trace/observability预留事件schema；除非正式废弃该边界，否则保留 |
 | `tests/test_saver/` | 主线单元和聚焦集成回归测试 |
 | `configs/` | benchmark和消融配置 |
-| `experiments/` | 实验指南、已知坑位、正式指标/trace生成脚本和被忽略的run-scoped生成输出；`experiments/traces/README.md`说明trace工件合同 |
+| `experiments/` | 实验指南、已知坑位、正式指标/trace生成脚本和被忽略的run-scoped生成输出；`generate_adaptive_trace.py`物化trace，`replay_adaptive_trace.py`精确回放到达计划，`run_competition_metrics.py`编排资格/容量/goodput与scorecard；`experiments/traces/README.md`说明trace工件合同 |
 
 ## 文档与历史
 

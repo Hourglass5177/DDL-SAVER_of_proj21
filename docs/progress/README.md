@@ -29,6 +29,7 @@
 | `021-data-production-budget.md` | 数据生产预算 | 请求级store/backing准入、sticky有界升级、后台I/O预算和原生定点整改 |
 | `022-adaptive-benchmark-and-system-overhead.md` | 自适应Benchmark | 版本化真实场景trace、逐请求正确性、同窗口资源和Pareto合同 |
 | `023-4096-hotpath-and-mlt-auto-gate.md` | 4096热路径与MLT门禁 | tail遥测批处理、异步mapping、MLT/native相对性能门禁与排队归因 |
+| `024-data-layer-structural-optimization.md` | 数据层结构优化 | run slab/条带I/O、共享promotion flight、公平LRU、正式trace v2与直接scorecard |
 
 ## 使用约定
 

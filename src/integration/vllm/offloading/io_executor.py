@@ -6,10 +6,18 @@ import threading
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Callable, Literal
 
 
 Direction = Literal["load", "store"]
+
+
+class CancelDisposition(str, Enum):
+    NOT_FOUND = "not_found"
+    QUEUED_CANCELED = "queued_canceled"
+    RUNNING_MARKED = "running_marked"
+    ALREADY_TERMINAL = "already_terminal"
 
 
 @dataclass(frozen=True)
@@ -17,6 +25,7 @@ class _Task:
     future: Future[Any]
     function: Callable[..., Any]
     args: tuple[Any, ...]
+    job_id: int | None = None
 
 
 class DualPriorityBlockExecutor:
@@ -38,6 +47,7 @@ class DualPriorityBlockExecutor:
         self._load_queue: deque[_Task] = deque()
         self._store_queue: deque[_Task] = deque()
         self._max_queued_tasks = int(max_queued_tasks)
+        self._job_futures: dict[int, set[Future[Any]]] = {}
         self._closing = False
         self._threads: list[threading.Thread] = []
         for index in range(read_workers):
@@ -63,17 +73,32 @@ class DualPriorityBlockExecutor:
         self._threads.append(thread)
 
     def submit(
-        self, direction: Direction, function: Callable[..., Any], *args: Any
+        self,
+        direction: Direction,
+        function: Callable[..., Any],
+        *args: Any,
+        job_id: int | None = None,
     ) -> Future[Any]:
-        return self.submit_batch(direction, [(function, args)])[0]
+        return self.submit_batch(
+            direction,
+            [(function, args)],
+            job_id=job_id,
+        )[0]
 
     def submit_batch(
         self,
         direction: Direction,
         calls: list[tuple[Callable[..., Any], tuple[Any, ...]]],
+        *,
+        job_id: int | None = None,
     ) -> list[Future[Any]]:
         tasks = [
-            _Task(future=Future(), function=function, args=args)
+            _Task(
+                future=Future(),
+                function=function,
+                args=args,
+                job_id=job_id,
+            )
             for function, args in calls
         ]
         with self._condition:
@@ -83,8 +108,46 @@ class DualPriorityBlockExecutor:
                 raise RuntimeError("SSD block task queue is full")
             queue = self._load_queue if direction == "load" else self._store_queue
             queue.extend(tasks)
+            if job_id is not None:
+                futures = self._job_futures.setdefault(job_id, set())
+                futures.update(task.future for task in tasks)
+                for task in tasks:
+                    task.future.add_done_callback(
+                        lambda done, current=job_id: self._forget_future(
+                            current, done
+                        )
+                    )
             self._condition.notify_all()
         return [task.future for task in tasks]
+
+    def _forget_future(self, job_id: int, future: Future[Any]) -> None:
+        with self._condition:
+            futures = self._job_futures.get(job_id)
+            if futures is None:
+                return
+            futures.discard(future)
+            if not futures:
+                self._job_futures.pop(job_id, None)
+
+    def cancel(self, job_id: int) -> CancelDisposition:
+        """Cancel queued work and mark running work for terminal polling."""
+        with self._condition:
+            futures = tuple(self._job_futures.get(job_id, ()))
+            if not futures:
+                return CancelDisposition.NOT_FOUND
+            queued = [future for future in futures if not future.running()]
+            running = [future for future in futures if future.running()]
+            terminal = [future for future in futures if future.done()]
+            canceled = False
+            for future in queued:
+                canceled = future.cancel() or canceled
+            if canceled:
+                return CancelDisposition.QUEUED_CANCELED
+            if running:
+                return CancelDisposition.RUNNING_MARKED
+            if terminal:
+                return CancelDisposition.ALREADY_TERMINAL
+            return CancelDisposition.NOT_FOUND
 
     @property
     def queued_tasks(self) -> int:
@@ -93,6 +156,14 @@ class DualPriorityBlockExecutor:
     def queue_sizes(self) -> tuple[int, int]:
         with self._condition:
             return len(self._load_queue), len(self._store_queue)
+
+    def can_submit(self, task_count: int = 1) -> bool:
+        with self._condition:
+            return bool(
+                task_count >= 0
+                and not self._closing
+                and self.queued_tasks + task_count <= self._max_queued_tasks
+            )
 
     def _worker(self, prefer_load: bool) -> None:
         primary = self._load_queue if prefer_load else self._store_queue

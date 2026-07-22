@@ -4,6 +4,7 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-22-data-layer-structural-optimization.md](2026-07-22-data-layer-structural-optimization.md) | run slab、共享promotion flight/取消、部分prefix、公平LRU、trace v2和scorecard交接 |
 | [2026-07-19-4096-hotpath-remediation.md](2026-07-19-4096-hotpath-remediation.md) | 4096定点P1-P7、tail批处理、MLT异步mapping与auto相对性能门禁 |
 | [2026-07-18-data-path-telemetry-v4.md](2026-07-18-data-path-telemetry-v4.md) | schema v4请求级准入/promotion与异步SSD来源遥测，供4096定点诊断使用 |
 | [2026-07-18-digest-boundary-correction.md](2026-07-18-digest-boundary-correction.md) | 跨缓存边界摘要误判更正、正式goodput合同修复与同边界APC复验任务 |

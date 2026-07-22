@@ -47,8 +47,10 @@ _ALLOWED_EXTRA_CONFIG = {
     "ssd_write_threads",
     "ssd_max_pending_jobs",
     "ssd_max_pending_read_jobs",
+    "ssd_max_pending_read_bytes",
     "ssd_max_pending_write_jobs",
     "ssd_max_pending_write_bytes",
+    "ssd_io_stripe_bytes",
     "ssd_backing_mode",
     "ssd_backing_high_watermark",
     "ssd_backing_low_watermark",
@@ -180,8 +182,10 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         )
         if self.ssd_backing_step_bytes <= 0 or self.ssd_backing_retry_limit <= 0:
             raise ValueError("SSD backing step bytes and retry limit must be positive")
-        if self.ssd_backing_mode == "deferred" and self.policy_mode != "saver":
-            raise ValueError("deferred SSD backing currently requires policy_mode=saver")
+        if self.ssd_backing_mode == "deferred" and self.policy_mode == "arc":
+            raise ValueError(
+                "deferred SSD backing requires saver or lru policy ownership"
+            )
         default_admission_mode = (
             "all"
             if self.ssd_persistence_mode == "restart"
@@ -290,6 +294,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         )
         coordinator = SAVERPolicyCoordinator(
             block_tokens=self.hash_block_size,
+            policy_mode=self.policy_mode,
             metrics=policy_metrics,
             ssd_enabled=bool(self.ssd_bytes),
             backing_mode=self.ssd_backing_mode,
@@ -359,6 +364,10 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             promotion_stall_timeout_s=self.promotion_stall_timeout_s,
             promotion_max_owners=self.promotion_max_owners,
             promotion_reserve_ratio=self.promotion_reserve_ratio,
+            promotion_partial_enabled=(
+                len(self.kv_cache_config.kv_cache_groups) == 1
+                and self.block_size_factor == 1
+            ),
             backing_mode=self.ssd_backing_mode,
             backing_high_watermark=self.ssd_backing_high_watermark,
             backing_low_watermark=self.ssd_backing_low_watermark,
