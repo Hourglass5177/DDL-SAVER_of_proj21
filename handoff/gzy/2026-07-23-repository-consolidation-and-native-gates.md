@@ -1,5 +1,9 @@
 # 仓库收敛与原生门禁交接
 
+> 后续shared-flight/partial-prefix生产证据实现见
+> [2026-07-23-service-gate-evidence-producers.md](2026-07-23-service-gate-evidence-producers.md)；
+> 本文件保留`ad14a7a`检查点事实，不覆盖后续状态。
+
 ## Scope
 
 - 分支：`gzy`
@@ -73,16 +77,16 @@ MLT、restart、故障、并发、partial-prefix或性能证据。
 
 ## 未完成与风险
 
-- shared-flight生产workload尚未发布最终manager/staging零状态和同边界并发reference快照。
-- partial-prefix生产路径尚未发布逻辑block positions、首缺口和token-LCP快照。
+- 本检查点形成时shared-flight和partial-prefix生产证据尚未闭合；后续已由
+  `2026-07-23-service-gate-evidence-producers.md`完成本地实现与严格审计。
 - short-write、确定性queue saturation和crash-phase没有安全hook。
-- 因上述前置门禁仍有unsupported项，低压力v2 trace connectivity和云端原生阶段保持阻塞。
+- short-write、确定性queue saturation和真实crash仍为unsupported；云端原生最小门禁和
+  低压力v2 trace connectivity仍待clean提交后执行。
 - 正式goodput、容量边界、四项指标矩阵、策略/压缩/MLT收益和最终比赛结论继续冻结。
 
 ## 下一步
 
-1. 由Codex/architect评审并实现shared-flight与partial-prefix的只读生产证据，不改变vLLM
-   ref/protected、完整块或正命中语义。
-2. 聚焦回归后形成clean `gzy`提交，云端只运行单元、短smoke、tier roundtrip、restart、
+1. shared-flight与partial-prefix本地生产证据已在后续交接闭合。
+2. 形成clean `gzy`提交后，云端只运行单元、短smoke、tier roundtrip、restart、
    已支持expected-fault、shared和partial门禁。
 3. 前置门禁全部通过后只跑一个锁定v2低压力connectivity点；仍不运行最终性能矩阵。

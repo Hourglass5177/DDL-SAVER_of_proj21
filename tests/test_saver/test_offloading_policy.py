@@ -601,6 +601,7 @@ def _lookup_manager(
     manager._promotion_job_tokens = {}
     manager._promotion_key_jobs = {}
     manager._gpu_load_secondary_keys = {}
+    manager._gpu_load_secondary_positions = {}
     manager._transfer_jobs = {}
     manager.secondary_tiers = [tier] if tier is not None else []
     manager._job_id_counter = 0
@@ -700,6 +701,7 @@ def test_tiering_reserves_complete_prefix_once_and_pins_until_gpu_prepare():
                 f"{bytes([22]).hex() * 16}:g0",
                 f"{bytes([23]).hex() * 16}:g0",
             ],
+            "completed_logical_positions": [1, 2],
         }
     ]
     assert all(primary.pin_counts[key] == 0 for key in (ready, cold_a, cold_b))
@@ -726,6 +728,24 @@ def test_tiering_restores_largest_complete_prefix_with_recompute_tail():
     ]
     assert truncated[-1]["selected_blocks"] == 2
     assert truncated[-1]["recompute_tail_blocks"] == 1
+    assert truncated[-1]["evidence_contract"] == "saver.partial-prefix.v1"
+    assert truncated[-1]["position_source"] == "vllm_prefix_lookup_order"
+    assert truncated[-1]["selected_logical_positions"] == [0, 1]
+    assert truncated[-1]["first_recomputed_block_position"] == 2
+    assert truncated[-1]["requested_logical_blocks"] == 3
+    assert truncated[-1]["selected_logical_blocks"] == 2
+
+    tier.finish()
+    manager._processed_jobs_this_step = False
+    assert manager.lookup(keys[0], context) is True
+    manager.prepare_load(keys[:2], context)
+    manager.complete_load(keys[:2], context)
+    completed = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_gpu_load_completed"
+    ]
+    assert completed[-1]["completed_logical_positions"] == [0, 1]
 
 
 def test_tiering_never_bridges_a_terminal_prefix_hole():
@@ -941,6 +961,54 @@ def test_same_step_requests_share_one_prefix_promotion_producer(producer_outcome
     assert manager._promotion_job_tokens == {}
     assert manager._transfer_jobs == {}
     assert all(count == 0 for count in primary.pin_counts.values())
+
+
+def test_request_finished_snapshot_exposes_live_shared_flight_then_final_zero():
+    key = _key(44)
+    producer = ReqContext("snapshot-producer")
+    consumer = ReqContext("snapshot-consumer")
+    primary = _PrefixPrimary(capacity=2)
+    tier = _PrefixTier([key], max_pending=2)
+    manager = _lookup_manager(primary, tier, max_owners=2)
+
+    assert manager.lookup(key, producer) is None
+    assert manager.lookup(key, consumer) is None
+    manager.on_schedule_end()
+    manager.on_request_finished(producer)
+
+    snapshots = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_state_snapshot"
+    ]
+    assert snapshots[-1]["trigger"] == "request_finished"
+    assert snapshots[-1]["request_id"] == producer.req_id
+    assert snapshots[-1]["key_flights"] == 1
+    assert snapshots[-1]["job_tokens"] == 1
+    assert snapshots[-1]["staging_blocks"] == 1
+
+    tier.finish()
+    manager._processed_jobs_this_step = False
+    assert manager.lookup(key, consumer) is True
+    manager.prepare_load([key], consumer)
+    manager.complete_load([key], consumer)
+    manager.on_request_finished(consumer)
+
+    final = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_state_snapshot"
+        and fields["trigger"] == "request_finished"
+    ][-1]
+    for field in (
+        "active_plans",
+        "key_flights",
+        "job_tokens",
+        "deferred_requests",
+        "reserved_refs",
+        "staging_blocks",
+    ):
+        assert final[field] == 0
 
 
 def test_same_step_reservation_reclassifies_a_ready_key_evicted_by_prior_owner():

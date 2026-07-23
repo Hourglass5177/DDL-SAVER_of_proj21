@@ -512,7 +512,29 @@ python experiments/run_native_data_gates.py \
 
 runner会保留普通`--require-offload-roundtrip`，因此进程可按预期非零退出，但只允许相应`ssd_store_failures=0`或`ssd_load_failures=0`谓词失败；其余完整物理往返、exact、run identity和未受影响key必须成立。故障key还要证明未被发布为resident/store/external hit。不能只看到注入异常就写成门禁通过。
 
-`shared-flight`要求同边界并发请求、唯一物理读和最终promotion/staging状态工件；严格partial-prefix要求逻辑block位置、连续prefix和首个重算位置证据。当前公共服务没有产生这些字段时，脚本会明确返回`unsupported`，不能拿单元测试、总`external_hit_tokens`或API `cached_tokens`补齐。
+`shared-flight`要求同边界并发请求、唯一物理读和最后一个正常`request_finished`后的
+promotion/staging零状态；严格partial-prefix使用真实token-ID prompt，执行“一块primer、
+同边界GPU reference、三级压力、同full prompt恢复”，并要求manager lookup顺序位置与GPU
+实际完成位置一致。统一入口如下：
+
+```bash
+python experiments/run_native_data_gates.py \
+  --model Qwen/Qwen3-4B \
+  --model-path /actual/model/snapshot \
+  --output-root /root/proj21/tmp/native-shared-partial-$(date +%Y%m%d-%H%M%S) \
+  --gates shared-flight,partial-prefix \
+  --context-len 2048 --max-model-len 4608 \
+  --gpu-memory-utilization 0.40 --cpu-gb 0.25 --ssd-gb 4
+```
+
+内部`--service-gate-evidence`只能与`saver-offload`、diagnostic metrics、显式output目录和
+`--require-offload-roundtrip`组合，不是普通benchmark入口；两个专用workload脱离该标志
+会在启动前失败。客户端证据使用schema v2唯一请求账本，reference/recovery/primer只能由
+精确ID和phase回查。判定器会从请求ID回显、token-ID前缀摘要、prompt/output SHA、SSD
+job/key、flight消费者、GPU完成位置和正常生命周期终态重新计算；raw result还必须声明
+`diagnostic_only=true`、`performance_claim_eligible=false`。缺任一字段即失败，不能拿
+单元测试、总`external_hit_tokens`、手写snapshot或API `cached_tokens`补齐。SSD后台write
+引用单独报告，不会被误判为promotion read泄漏。
 
 全部数据门禁通过后，才允许对已评审的`low_pressure` v2 trace执行一个连通点：
 
@@ -549,7 +571,7 @@ python experiments/run_persistence_gate.py \
 - clean原生Linux单卡、单KV group、BF16逻辑布局中，`on`已观察到双向MLT和exact external recovery；旧`auto`只有MLT D2H而无CPU→GPU完成事件，不能列为通过。commit `c4316ec`随后使用`--require-mlt-roundtrip`重新确认`auto`双向MLT、128 external tokens和exact recovery；这些仍是单次功能证据，不是性能收益证据。
 - 性能门禁提交`8e4f354`的原生4096诊断中，启动门禁测得MLT/native roundtrip比值1.565，`auto`因此正确选择`effective=native`；同trace生产任务中，强制MLT的D2H/H2D约为111.7/26.2 ms，native约为2.7/1.7 ms。旧commit上的`auto effective=mlt`只保留为当时的功能证据，不能外推为当前默认引擎或性能收益；需要验证MLT功能时显式使用`on`和`--require-mlt-roundtrip`。
 - 外部offload不能绕过vLLM启动时至少容纳一个`max_model_len`请求的GPU KV容量检查，也不等于活跃请求attention级分页。
-- SSD文件和索引支持进程重启重建；历史clean原生三运行门禁已验证跨服务真实模型复用与定点corruption。提交`60426bc`验证了ENOSPC、publish后index前错误和load commit前取消的单次故障语义，但不等同于当前提交的服务级故障矩阵。模型权重变更隔离、重叠shared-flight、部分prefix、真实进程crash/short-write/queue saturation及原生NVMe长压仍待按`docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md`复验。
+- SSD文件和索引支持进程重启重建；历史clean原生三运行门禁已验证跨服务真实模型复用与定点corruption。提交`60426bc`验证了ENOSPC、publish后index前错误和load commit前取消的单次故障语义，但不等同于当前提交的服务级故障矩阵。模型权重变更隔离、当前提交的重叠shared-flight和部分prefix原生复验、真实进程crash/short-write/queue saturation及原生NVMe长压仍待按`docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md`执行。
 - **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。
 - **结果口径**：最终性能和上下文扩展数据必须有当前commit、环境、命令和原始输出目录。APC-first历史矩阵不能单独证明SAVER外部回填；当前风险和验证顺序见`docs/analysis/finals-readiness.md`。
 - **指标口径**：cache hit只取API/connector的物理token计数；没有物理计数时填N/A，不再用TTFT反推。单配置`context_extension_factor`为N/A；正式倍数只由固定单请求长度、物理复用门禁通过的工作集边界搜索计算，并以APC为GPU-only基线。该值不表示活跃请求`max_model_len`被扩展。WSL无法提供NVIDIA按进程显存时明确标为unavailable，不把0MB解释为真实峰值。

@@ -13,6 +13,7 @@ from experiments.run_native_data_gates import (
     _load_samples,
     _partial_prefix_command,
     _run,
+    _shared_flight_command,
     _unsupported,
 )
 
@@ -22,6 +23,7 @@ def _result(
     external_tokens=16,
     service_gate_evidence=None,
     expected_gate_failure=None,
+    reference_cached_tokens=64,
 ):
     predicates = {
         "request_errors=0": True,
@@ -44,6 +46,8 @@ def _result(
         predicates[expected_gate_failure] = False
         failed_predicates = [expected_gate_failure]
     return {
+        "diagnostic_only": True,
+        "performance_claim_eligible": False,
         "config": {
             "connector_mode": "saver-offload",
             "run_id": "run-1",
@@ -52,7 +56,10 @@ def _result(
             "metrics_git_dirty": False,
         },
         "phase": {"num_errors": 0},
-        "validation": {"exact_match": True, "reference_cached_tokens": 64},
+        "validation": {
+            "exact_match": True,
+            "reference_cached_tokens": reference_cached_tokens,
+        },
         "saver": {"external_hit_tokens": external_tokens},
         "functional_evidence_gate": {
             "requested": "offload-roundtrip",
@@ -93,6 +100,352 @@ def _roundtrip_events(key="unaffected"):
             timestamp_ns=30,
         ),
     ]
+
+
+def _request_identity(
+    request_id,
+    *,
+    phase,
+    cached_tokens,
+    prompt_tokens=53,
+    prompt_sha="same-prompt",
+    digest="same-output",
+    prompt_token_ids_sha=None,
+    prompt_token_count_exact=None,
+):
+    """客户端实际 HTTP 事实；位置/状态不能从这个对象伪造。"""
+    return {
+        "rid": request_id,
+        "request_id": request_id,
+        "response_request_id": request_id,
+        "match": True,
+        "request_id_match": True,
+        "phase": phase,
+        "success": True,
+        "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "prompt_sha256": prompt_sha,
+        "prompt_token_ids_sha256": prompt_token_ids_sha,
+        "prompt_token_count_exact": prompt_token_count_exact,
+        "output_tokens": 4,
+        "output_sha256": digest,
+    }
+
+
+def _partial_client_facts(*, recovery_id="partial_recovery-0", response_id=None):
+    prefix_digest = "primer-prompt"
+    identity = _request_identity(
+        recovery_id,
+        phase="partial_recovery",
+        cached_tokens=16,
+        prompt_token_ids_sha="same-prompt",
+        prompt_token_count_exact=53,
+    )
+    if response_id is not None:
+        identity["response_request_id"] = response_id
+        identity["match"] = False
+        identity["request_id_match"] = False
+    return {
+        "schema_version": 2,
+        "kind": "partial_prefix_client",
+        "diagnostic_only": True,
+        "request_identity": [
+            _request_identity(
+                "reference-0",
+                phase="reference",
+                cached_tokens=16,
+                prompt_token_ids_sha="same-prompt",
+                prompt_token_count_exact=53,
+            ),
+            _request_identity(
+                "primer-0",
+                phase="primer",
+                cached_tokens=0,
+                prompt_tokens=16,
+                prompt_sha="primer-prompt",
+                prompt_token_ids_sha=prefix_digest,
+                prompt_token_count_exact=16,
+            ),
+            identity,
+        ],
+        "reference_request_id": "reference-0",
+        "recovery_request_ids": [recovery_id],
+        "primer_request_id": "primer-0",
+        "same_boundary_exact": True,
+        "token_boundary": {
+            "block_tokens": 16,
+            "primer_token_count": 16,
+            "primer_token_ids_sha256": prefix_digest,
+            "reference_prefix_token_ids_sha256": prefix_digest,
+            "recovery_prefix_token_ids_sha256": [prefix_digest],
+        },
+    }
+
+
+def _partial_events(*, request_id="partial_recovery-0", include_gpu=True):
+    events = [
+        _event(
+            "promotion_prefix_truncated",
+            success=True,
+            request_id=request_id,
+            evidence_contract="saver.partial-prefix.v1",
+            block_tokens=16,
+            position_source="vllm_prefix_lookup_order",
+            requested_logical_blocks=3,
+            selected_logical_blocks=1,
+            recompute_full_blocks=2,
+            selected_logical_positions=[0],
+            first_recomputed_block_position=1,
+            selected_key_ids=["a"],
+            selected_blocks=1,
+            recompute_tail_blocks=2,
+            timestamp_ns=10,
+        ),
+        _event(
+            "ssd_load_complete",
+            success=True,
+            job_id=7,
+            completed_blocks=1,
+            completed_key_ids=["a"],
+            timestamp_ns=20,
+        ),
+        _event(
+            "promotion_job_completed",
+            success=True,
+            request_id=request_id,
+            job_id=7,
+            blocks=1,
+            timestamp_ns=21,
+        ),
+    ]
+    if include_gpu:
+        events.append(
+            _event(
+                "promotion_gpu_load_completed",
+                success=True,
+                request_id=request_id,
+                blocks=1,
+                tokens=16,
+                completed_key_ids=["a"],
+                completed_logical_positions=[0],
+                timestamp_ns=30,
+            )
+        )
+        events.append(
+            _event(
+                "promotion_state_snapshot",
+                trigger="request_finished",
+                request_id=request_id,
+                active_plans=0,
+                promotion_scans=0,
+                waiting_requests=0,
+                key_flights=0,
+                physical_flight_jobs=0,
+                job_tokens=0,
+                promotion_transfer_jobs=0,
+                deferred_requests=0,
+                reserved_ref_keys=0,
+                reserved_refs=0,
+                gpu_load_tracking_requests=0,
+                staging_blocks=0,
+                secondary_pending_read_jobs=0,
+                secondary_pending_read_bytes=0,
+                secondary_active_key_refs=0,
+                secondary_active_read_refs=0,
+                secondary_active_write_refs=0,
+                secondary_queued_read_blocks=0,
+                timestamp_ns=31,
+            )
+        )
+    return events
+
+
+def _shared_client_facts(*, response_ids=None):
+    response_ids = response_ids or ["recovery-1", "recovery-2"]
+    identities = [
+        _request_identity("reference-request", phase="reference", cached_tokens=64),
+        *[
+            _request_identity(
+                request_id,
+                phase="shared_recovery",
+                cached_tokens=64,
+            )
+            for request_id in ("recovery-1", "recovery-2")
+        ],
+    ]
+    for identity, response_id in zip(identities[1:], response_ids):
+        identity["response_request_id"] = response_id
+        identity["match"] = response_id == identity["request_id"]
+        identity["request_id_match"] = identity["match"]
+    return {
+        "schema_version": 2,
+        "kind": "shared_flight_client",
+        "diagnostic_only": True,
+        "request_identity": identities,
+        "reference_request_id": "reference-request",
+        "recovery_request_ids": ["recovery-1", "recovery-2"],
+        "reference_cached_tokens": 64,
+        "same_boundary_exact": True,
+        "concurrent_request_count": 2,
+        # 这些是客户端观察到的竞态结果；物理 join/read/GPU/state 仍必须
+        # 从 raw events 重算，不能靠 service snapshot 代替。
+        "competition_or_cancel_outcomes_valid": True,
+        "failed_competitor_external_hit_tokens": 0,
+        "cpu_ready_hits_preserved": True,
+    }
+
+
+def _partial_sample(**overrides):
+    sample = {
+        "rid": "partial_recovery-0",
+        "phase": "partial_recovery",
+        "prompt_tokens": 53,
+        "cached_tokens": 16,
+    }
+    sample.update(overrides)
+    return sample
+
+
+def _shared_events(*, duplicate_read=False, include_gpu=True, latest_state=True):
+    events = [
+        _event(
+            "promotion_waiter_joined",
+            request_id="recovery-2",
+            job_id=7,
+            overlap_blocks=2,
+            timestamp_ns=20,
+        ),
+        _event(
+            "ssd_load_complete",
+            job_id=7,
+            success=True,
+            completed_key_ids=["a", "b"],
+            completed_blocks=2,
+            timestamp_ns=30,
+        ),
+        _event(
+            "promotion_job_completed",
+            request_id="recovery-1",
+            job_id=7,
+            success=True,
+            blocks=2,
+            timestamp_ns=35,
+        ),
+        _event(
+            "promotion_job_completed",
+            request_id="recovery-2",
+            job_id=7,
+            success=True,
+            blocks=2,
+            timestamp_ns=36,
+        ),
+        _event(
+            "promotion_flight_completed",
+            job_id=7,
+            success=True,
+            consumer_count=2,
+            consumer_request_ids=["recovery-1", "recovery-2"],
+            completed_key_ids=["a", "b"],
+            timestamp_ns=40,
+        ),
+    ]
+    if duplicate_read:
+        events.insert(
+            2,
+            _event(
+                "ssd_load_complete",
+                job_id=7,
+                success=True,
+                completed_key_ids=["a", "b"],
+                completed_blocks=2,
+                timestamp_ns=31,
+            ),
+        )
+    if include_gpu:
+        events.extend(
+            [
+                _event(
+                    "promotion_gpu_load_completed",
+                    request_id="recovery-1",
+                    success=True,
+                    blocks=2,
+                    tokens=32,
+                    completed_key_ids=["a", "b"],
+                    completed_logical_positions=[0, 1],
+                    timestamp_ns=50,
+                ),
+                _event(
+                    "promotion_gpu_load_completed",
+                    request_id="recovery-2",
+                    success=True,
+                    blocks=2,
+                    tokens=32,
+                    completed_key_ids=["a", "b"],
+                    completed_logical_positions=[0, 1],
+                    timestamp_ns=51,
+                ),
+            ]
+        )
+    # 旧的中间 snapshot 不能覆盖最后一个 request_finished 后的真实状态。
+    events.append(
+        _event(
+            "promotion_state_snapshot",
+            trigger="request_finished",
+            request_id="recovery-1",
+            active_plans=1,
+            promotion_scans=1,
+            waiting_requests=0,
+            key_flights=1,
+            physical_flight_jobs=1,
+            job_tokens=1,
+            promotion_transfer_jobs=1,
+            deferred_requests=0,
+            reserved_ref_keys=1,
+            reserved_refs=2,
+            gpu_load_tracking_requests=1,
+            staging_blocks=2,
+            secondary_pending_read_jobs=1,
+            secondary_pending_read_bytes=128,
+            secondary_active_key_refs=2,
+            secondary_active_read_refs=2,
+            secondary_active_write_refs=0,
+            secondary_queued_read_blocks=2,
+            timestamp_ns=55,
+        )
+    )
+    if latest_state:
+        events.append(
+            _event(
+                "promotion_state_snapshot",
+                trigger="request_finished",
+                request_id="recovery-2",
+                active_plans=0,
+                promotion_scans=0,
+                waiting_requests=0,
+                key_flights=0,
+                physical_flight_jobs=0,
+                job_tokens=0,
+                promotion_transfer_jobs=0,
+                deferred_requests=0,
+                reserved_ref_keys=0,
+                reserved_refs=0,
+                gpu_load_tracking_requests=0,
+                staging_blocks=0,
+                secondary_pending_read_jobs=0,
+                secondary_pending_read_bytes=0,
+                secondary_active_key_refs=0,
+                secondary_active_read_refs=0,
+                secondary_active_write_refs=0,
+                secondary_queued_read_blocks=0,
+                transfer_jobs=0,
+                promotion_jobs=0,
+                ssd_pending_jobs=0,
+                ssd_queued_read_blocks=0,
+                ssd_pending_read_bytes=0,
+                timestamp_ns=60,
+            )
+        )
+    return events
 
 
 def _args():
@@ -442,165 +795,232 @@ def test_load_cancel_requires_zero_staged_publication():
     assert "load_cancel_staged_all_or_nothing" in judged["failed_checks"]
 
 
-def test_partial_prefix_contract_reconciles_geometry_and_three_token_ledgers():
-    events = [
-        _event(
-            "promotion_prefix_truncated",
-            success=True,
-            request_id="recovery-request",
-            selected_blocks=1,
-            recompute_tail_blocks=2,
-            timestamp_ns=10,
-        ),
-        _event(
-            "ssd_load_complete",
-            success=True,
-            job_id=7,
-            completed_blocks=1,
-            completed_key_ids=["a"],
-            timestamp_ns=11,
-        ),
-        _event(
-            "promotion_job_completed",
-            success=True,
-            request_id="recovery-request",
-            job_id=7,
-            timestamp_ns=11,
-        ),
-        _event(
-            "promotion_gpu_load_completed",
-            success=True,
-            request_id="recovery-request",
-            blocks=1,
-            tokens=16,
-            completed_key_ids=["a"],
-            timestamp_ns=12,
-        ),
-    ]
-    samples = [
-        {
-            "phase": "recovery",
-            "prompt_tokens": 53,
-            "cached_tokens": 16,
-        }
-    ]
+def test_partial_prefix_derives_positions_and_identity_from_raw_events():
+    events = _partial_events(request_id="partial_recovery-0")
+    samples = [_partial_sample()]
+    service = _partial_client_facts()
 
+    judged = _evaluate_partial_prefix(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=service,
+        ),
+        events,
+        samples,
+    )
+
+    assert judged["passed"] is True
+    evidence = judged["evidence"]
+    assert evidence["block_tokens"] == 16
+    assert evidence["recompute_tail_blocks"] == 2
+    assert evidence["selected_logical_positions"] == [0]
+    assert evidence["completed_logical_positions"] == [0]
+    assert evidence["first_recomputed_block_position"] == 1
+    assert evidence["request_id"] == "partial_recovery-0"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing-ledger", "duplicate-id", "wrong-phase", "detached-record"],
+)
+def test_partial_prefix_rejects_noncanonical_client_ledger(mutation):
+    service = _partial_client_facts()
+    if mutation == "missing-ledger":
+        service.pop("request_identity")
+    elif mutation == "duplicate-id":
+        service["request_identity"].append(dict(service["request_identity"][0]))
+    elif mutation == "wrong-phase":
+        service["request_identity"][-1]["phase"] = "pressure"
+    else:
+        service["reference"] = dict(service["request_identity"][0])
+
+    judged = _evaluate_partial_prefix(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=service,
+        ),
+        _partial_events(),
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert "client_request_identity_bound" in judged["failed_checks"]
+
+
+def test_partial_prefix_rejects_unrelated_primer_token_ids():
+    service = _partial_client_facts()
+    service["token_boundary"]["primer_token_ids_sha256"] = "unrelated"
+
+    judged = _evaluate_partial_prefix(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=service,
+        ),
+        _partial_events(),
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert "primer_is_selected_complete_prefix" in judged["failed_checks"]
+
+
+@pytest.mark.parametrize(
+    ("record_index", "phase"),
+    [
+        (0, "reference_spliced"),
+        (0, "reference_0"),
+        (-1, "pressure_recovery_shadow"),
+    ],
+)
+def test_partial_prefix_requires_exact_phase_names(record_index, phase):
+    service = _partial_client_facts()
+    service["request_identity"][record_index]["phase"] = phase
+
+    judged = _evaluate_partial_prefix(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=service,
+        ),
+        _partial_events(),
+        [_partial_sample(phase=phase) if record_index == -1 else _partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert "client_request_identity_bound" in judged["failed_checks"]
+
+
+def test_partial_prefix_rejects_inconsistent_token_prompt_digest():
+    service = _partial_client_facts()
+    service["request_identity"][1]["prompt_sha256"] = "spliced-primer"
+
+    judged = _evaluate_partial_prefix(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=service,
+        ),
+        _partial_events(),
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert "token_id_prompt_digests_self_consistent" in judged["failed_checks"]
+
+
+def test_partial_prefix_rejects_sample_from_different_request():
+    judged = _evaluate_partial_prefix(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=_partial_client_facts(),
+        ),
+        _partial_events(),
+        [_partial_sample(rid="other-request")],
+    )
+
+    assert judged["passed"] is False
+    assert "recovery_sample_matches_client" in judged["failed_checks"]
+
+
+def test_partial_prefix_rejects_client_response_request_id_mismatch():
+    judged = _evaluate_partial_prefix(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence={
+                "partial_prefix": _partial_client_facts(response_id="wrong-id")
+            },
+        ),
+        _partial_events(request_id="partial_recovery-0"),
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert any("request" in check and "ident" in check for check in judged["failed_checks"])
+
+
+def test_partial_prefix_accepts_vllm_completion_request_id_wrapper():
+    judged = _evaluate_partial_prefix(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=_partial_client_facts(),
+        ),
+        _partial_events(request_id="cmpl-partial_recovery-0"),
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is True
+
+
+def test_partial_prefix_rejects_candidate_without_actual_gpu_completion():
+    judged = _evaluate_partial_prefix(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence={"partial_prefix": _partial_client_facts()},
+        ),
+        _partial_events(request_id="partial_recovery-0", include_gpu=False),
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert "truncation_reached_gpu" in judged["failed_checks"]
+
+
+def test_partial_prefix_rejects_selected_position_without_matching_gpu_position():
+    events = _partial_events(request_id="partial_recovery-0")
+    events[0]["selected_logical_positions"] = [1]
+    service = {"partial_prefix": _partial_client_facts()}
+    judged = _evaluate_partial_prefix(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=service,
+        ),
+        events,
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert any("position" in check for check in judged["failed_checks"])
+
+
+def test_partial_prefix_does_not_accept_legacy_hand_written_position_snapshot():
+    events = _partial_events(request_id="partial_recovery-0")
+    # 删除真实位置字段，只留下过去由 runner 手填的 service snapshot。
+    events[0].pop("selected_logical_positions")
+    events[0].pop("first_recomputed_block_position")
+    next(
+        event
+        for event in events
+        if event.get("event") == "promotion_gpu_load_completed"
+    ).pop("completed_logical_positions")
     service = {
         "partial_prefix": {
             "token_lcp_tokens": 53,
             "restored_block_positions": [0],
             "first_recomputed_block_position": 1,
             "open_tail_tokens": 5,
+            **_partial_client_facts(),
         }
     }
     judged = _evaluate_partial_prefix(
-        _result(external_tokens=16, service_gate_evidence=service), events, samples
-    )
-
-    assert judged["passed"] is True
-    assert judged["evidence"]["block_tokens"] == 16
-    assert judged["evidence"]["recompute_tail_blocks"] == 2
-
-
-def test_partial_prefix_allows_unrelated_run_external_tokens_above_request_tokens():
-    events = [
-        _event(
-            "promotion_prefix_truncated",
-            success=True,
-            request_id="r",
-            selected_blocks=1,
-            recompute_tail_blocks=1,
-            timestamp_ns=1,
-        ),
-        _event(
-            "ssd_load_complete",
-            success=True,
-            job_id=8,
-            completed_blocks=1,
-            completed_key_ids=["a"],
-            timestamp_ns=2,
-        ),
-        _event(
-            "promotion_job_completed",
-            success=True,
-            request_id="r",
-            job_id=8,
-            timestamp_ns=2,
-        ),
-        _event(
-            "promotion_gpu_load_completed",
-            success=True,
-            request_id="r",
-            blocks=1,
-            tokens=16,
-            completed_key_ids=["a"],
-            timestamp_ns=3,
-        ),
-    ]
-
-    judged = _evaluate_partial_prefix(
         _result(
-            external_tokens=32,
-            service_gate_evidence={
-                "partial_prefix": {
-                    "token_lcp_tokens": 33,
-                    "restored_block_positions": [0],
-                    "first_recomputed_block_position": 1,
-                    "open_tail_tokens": 1,
-                }
-            },
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=service,
         ),
         events,
-        [{"phase": "recovery", "prompt_tokens": 33, "cached_tokens": 16}],
+        [_partial_sample()],
     )
 
-    assert judged["passed"] is True
-
-
-def test_partial_prefix_is_unsupported_without_logical_block_positions():
-    events = [
-        _event(
-            "promotion_prefix_truncated",
-            success=True,
-            request_id="r",
-            selected_blocks=1,
-            recompute_tail_blocks=1,
-            timestamp_ns=1,
-        ),
-        _event(
-            "ssd_load_complete",
-            success=True,
-            job_id=9,
-            completed_blocks=1,
-            completed_key_ids=["a"],
-            timestamp_ns=2,
-        ),
-        _event(
-            "promotion_job_completed",
-            success=True,
-            request_id="r",
-            job_id=9,
-            timestamp_ns=2,
-        ),
-        _event(
-            "promotion_gpu_load_completed",
-            success=True,
-            request_id="r",
-            blocks=1,
-            tokens=16,
-            completed_key_ids=["a"],
-            timestamp_ns=3,
-        ),
-    ]
-
-    judged = _evaluate_partial_prefix(
-        _result(),
-        events,
-        [{"phase": "recovery", "prompt_tokens": 33, "cached_tokens": 16}],
-    )
-
-    assert judged["status"] == "unsupported"
-    assert "logical block positions" in judged["unavailable_reason"]
+    assert judged["passed"] is False
+    assert judged["status"] in {"failed", "unsupported"}
 
 
 def test_partial_command_uses_bounded_reserve_with_ordinary_roundtrip_gate(
@@ -612,114 +1032,149 @@ def test_partial_command_uses_bounded_reserve_with_ordinary_roundtrip_gate(
 
     assert command[command.index("--promotion-reserve-ratio") + 1] == "0.001"
     assert "--require-offload-roundtrip" in command
+    assert command[command.index("--workload") + 1] == "partial_prefix"
+    assert "--service-gate-evidence" in command
+    assert command[command.index("--service-gate-block-tokens") + 1] == "16"
+
+
+def test_shared_flight_command_runs_public_concurrent_service_gate(tmp_path):
+    command = _shared_flight_command(
+        _args(), tmp_path / "artifacts", tmp_path / "ssd"
+    )
+
+    assert command[command.index("--workload") + 1] == "shared_flight"
+    assert "--service-gate-evidence" in command
+    assert command[command.index("--service-gate-block-tokens") + 1] == "16"
+    assert "--require-offload-roundtrip" in command
 
 
 def test_partial_prefix_rejects_ssd_read_after_gpu_completion():
-    service = {
-        "partial_prefix": {
-            "token_lcp_tokens": 33,
-            "restored_block_positions": [0],
-            "first_recomputed_block_position": 1,
-            "open_tail_tokens": 1,
-        }
-    }
-    events = [
-        _event(
-            "promotion_prefix_truncated",
-            success=True,
-            request_id="r",
-            selected_blocks=1,
-            recompute_tail_blocks=1,
-            timestamp_ns=10,
-        ),
-        _event(
-            "promotion_job_completed",
-            success=True,
-            request_id="r",
-            job_id=10,
-            timestamp_ns=15,
-        ),
-        _event(
-            "promotion_gpu_load_completed",
-            success=True,
-            request_id="r",
-            blocks=1,
-            tokens=16,
-            completed_key_ids=["a"],
-            timestamp_ns=20,
-        ),
-        _event(
-            "ssd_load_complete",
-            success=True,
-            job_id=10,
-            completed_blocks=1,
-            completed_key_ids=["a"],
-            timestamp_ns=30,
-        ),
-    ]
+    events = _partial_events(request_id="partial_recovery-0")
+    events[1]["timestamp_ns"] = 40
+    events[2]["timestamp_ns"] = 41
+    events[3]["timestamp_ns"] = 30
+    service = {"partial_prefix": _partial_client_facts()}
 
     judged = _evaluate_partial_prefix(
-        _result(service_gate_evidence=service),
+        _result(reference_cached_tokens=16, service_gate_evidence=service),
         events,
-        [{"phase": "recovery", "prompt_tokens": 33, "cached_tokens": 16}],
+        [_partial_sample()],
     )
 
     assert judged["passed"] is False
     assert "physical_ssd_load_precedes_gpu_completion" in judged["failed_checks"]
 
 
-def test_shared_flight_contract_requires_explicit_service_snapshot():
+def test_shared_flight_requires_client_facts_even_when_raw_events_exist():
     judged = _evaluate_shared_flight(_result(), [_event("server_started")])
 
     assert judged["status"] == "unsupported"
     assert "same-boundary" in judged["unavailable_reason"]
 
 
-def test_shared_flight_contract_accepts_coalesced_read_and_zero_final_state():
-    service = {
-        "shared_flight": {
-            "same_boundary_exact": True,
-            "reference_cached_tokens": 64,
-            "concurrent_request_count": 2,
-            "shared_key_ids": ["a", "b"],
-            "competition_or_cancel_outcomes_valid": True,
-            "failed_competitor_external_hit_tokens": 0,
-            "cpu_ready_hits_preserved": True,
-            "final_state": {
-                "active_plans": 0,
-                "key_flights": 0,
-                "job_tokens": 0,
-                "deferred_requests": 0,
-                "reserved_refs": 0,
-                "staging_blocks": 0,
-            },
-        }
-    }
-    events = [
-        _event("promotion_waiter_joined", job_id=7, timestamp_ns=20),
-        _event(
-            "promotion_flight_completed",
-            job_id=7,
-            success=True,
-            consumer_count=2,
-            completed_key_ids=["a", "b"],
-            timestamp_ns=40,
-        ),
-        _event(
-            "ssd_load_complete",
-            job_id=7,
-            success=True,
-            completed_key_ids=["a", "b"],
-            timestamp_ns=30,
-        ),
-    ]
-
+def test_shared_flight_derives_join_consumers_reads_gpu_completions_and_final_state():
+    service = _shared_client_facts()
     judged = _evaluate_shared_flight(
-        _result(service_gate_evidence=service), events
+        _result(reference_cached_tokens=32, service_gate_evidence=service),
+        _shared_events(),
     )
 
     assert judged["passed"] is True
-    assert judged["evidence"]["physical_key_read_counts"] == {"a": 1, "b": 1}
+    evidence = judged["evidence"]
+    assert evidence["shared_key_ids"] == ["a", "b"]
+    assert evidence["physical_key_read_counts"] == {"a": 1, "b": 1}
+    assert evidence["consumer_request_ids"] == ["recovery-1", "recovery-2"]
+    assert evidence["gpu_completed_request_ids"] == ["recovery-1", "recovery-2"]
+    assert evidence["final_state_request_id"] == "recovery-2"
+
+
+def test_shared_flight_rejects_missing_canonical_request_ledger():
+    service = _shared_client_facts()
+    service.pop("request_identity")
+
+    judged = _evaluate_shared_flight(
+        _result(reference_cached_tokens=32, service_gate_evidence=service),
+        _shared_events(),
+    )
+
+    assert judged["passed"] is False
+    assert "client_request_identity_bound" in judged["failed_checks"]
+
+
+@pytest.mark.parametrize(
+    ("record_index", "phase"),
+    [(0, "reference_spliced"), (1, "pressure_recovery_shadow")],
+)
+def test_shared_flight_requires_exact_phase_names(record_index, phase):
+    service = _shared_client_facts()
+    service["request_identity"][record_index]["phase"] = phase
+
+    judged = _evaluate_shared_flight(
+        _result(reference_cached_tokens=32, service_gate_evidence=service),
+        _shared_events(),
+    )
+
+    assert judged["passed"] is False
+    assert "client_request_identity_bound" in judged["failed_checks"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("diagnostic_only", False),
+        ("performance_claim_eligible", True),
+        ("diagnostic_only", None),
+        ("performance_claim_eligible", None),
+    ],
+)
+def test_service_gate_requires_top_level_performance_isolation(field, value):
+    result = _result(
+        reference_cached_tokens=32,
+        service_gate_evidence=_shared_client_facts(),
+    )
+    if value is None:
+        result.pop(field)
+    else:
+        result[field] = value
+
+    judged = _evaluate_shared_flight(result, _shared_events())
+
+    assert judged["passed"] is False
+    assert any(field.split("_")[0] in check for check in judged["failed_checks"])
+
+
+def test_shared_flight_ignores_unrelated_active_background_write():
+    events = _shared_events()
+    final_state = events[-1]
+    final_state["secondary_active_key_refs"] = 2
+    final_state["secondary_active_write_refs"] = 2
+    final_state["secondary_active_read_refs"] = 0
+
+    judged = _evaluate_shared_flight(
+        _result(
+            reference_cached_tokens=32,
+            service_gate_evidence=_shared_client_facts(),
+        ),
+        events,
+    )
+
+    assert judged["passed"] is True
+
+
+def test_shared_flight_rejects_active_promotion_read_reference():
+    events = _shared_events()
+    events[-1]["secondary_active_read_refs"] = 1
+
+    judged = _evaluate_shared_flight(
+        _result(
+            reference_cached_tokens=32,
+            service_gate_evidence=_shared_client_facts(),
+        ),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert "final_promotion_state_at_baseline" in judged["failed_checks"]
 
 
 @pytest.mark.parametrize(
@@ -729,35 +1184,20 @@ def test_shared_flight_contract_accepts_coalesced_read_and_zero_final_state():
 def test_shared_flight_rejects_missing_or_reverse_causality(
     join_ns, load_ns, flight_ns
 ):
-    service = {
-        "shared_flight": {
-            "same_boundary_exact": True,
-            "reference_cached_tokens": 64,
-            "concurrent_request_count": 2,
-            "shared_key_ids": ["a"],
-            "competition_or_cancel_outcomes_valid": True,
-            "failed_competitor_external_hit_tokens": 0,
-            "cpu_ready_hits_preserved": True,
-            "final_state": {
-                field: 0
-                for field in (
-                    "active_plans",
-                    "key_flights",
-                    "job_tokens",
-                    "deferred_requests",
-                    "reserved_refs",
-                    "staging_blocks",
-                )
-            },
-        }
-    }
+    service = {"shared_flight": _shared_client_facts()}
     events = [
-        _event("promotion_waiter_joined", job_id=7, timestamp_ns=join_ns),
+        _event(
+            "promotion_waiter_joined",
+            request_id="recovery-2",
+            job_id=7,
+            timestamp_ns=join_ns,
+        ),
         _event(
             "promotion_flight_completed",
             job_id=7,
             success=True,
             consumer_count=2,
+            consumer_request_ids=["recovery-1", "recovery-2"],
             completed_key_ids=["a"],
             timestamp_ns=flight_ns,
         ),
@@ -771,60 +1211,113 @@ def test_shared_flight_rejects_missing_or_reverse_causality(
     ]
 
     judged = _evaluate_shared_flight(
-        _result(service_gate_evidence=service), events
+        _result(reference_cached_tokens=32, service_gate_evidence=service), events
     )
 
     assert judged["passed"] is False
 
 
 def test_shared_flight_rejects_unrelated_physical_read_job():
-    service = {
-        "shared_flight": {
-            "same_boundary_exact": True,
-            "reference_cached_tokens": 64,
-            "concurrent_request_count": 2,
-            "shared_key_ids": ["a"],
-            "competition_or_cancel_outcomes_valid": True,
-            "failed_competitor_external_hit_tokens": 0,
-            "cpu_ready_hits_preserved": True,
-            "final_state": {
-                field: 0
-                for field in (
-                    "active_plans",
-                    "key_flights",
-                    "job_tokens",
-                    "deferred_requests",
-                    "reserved_refs",
-                    "staging_blocks",
-                )
-            },
-        }
-    }
-    events = [
-        _event("promotion_waiter_joined", job_id=7, timestamp_ns=20),
-        _event(
-            "promotion_flight_completed",
-            job_id=7,
-            success=True,
-            consumer_count=2,
-            completed_key_ids=["a"],
-            timestamp_ns=40,
-        ),
-        _event(
-            "ssd_load_complete",
-            job_id=99,
-            success=True,
-            completed_key_ids=["a"],
-            timestamp_ns=30,
-        ),
-    ]
+    service = {"shared_flight": _shared_client_facts()}
+    events = _shared_events()
+    events[1]["job_id"] = 99
 
     judged = _evaluate_shared_flight(
-        _result(service_gate_evidence=service), events
+        _result(reference_cached_tokens=32, service_gate_evidence=service), events
     )
 
     assert judged["passed"] is False
     assert "one_physical_read_per_shared_key" in judged["failed_checks"]
+
+
+def test_shared_flight_rejects_duplicate_physical_read_for_one_flight():
+    judged = _evaluate_shared_flight(
+        _result(
+            reference_cached_tokens=32,
+            service_gate_evidence={"shared_flight": _shared_client_facts()},
+        ),
+        _shared_events(duplicate_read=True),
+    )
+
+    assert judged["passed"] is False
+    assert "one_physical_read_per_shared_key" in judged["failed_checks"]
+
+
+def test_shared_flight_rejects_flight_without_two_actual_gpu_completions():
+    judged = _evaluate_shared_flight(
+        _result(
+            reference_cached_tokens=32,
+            service_gate_evidence={"shared_flight": _shared_client_facts()},
+        ),
+        _shared_events(include_gpu=False),
+    )
+
+    assert judged["passed"] is False
+    assert any("gpu" in check for check in judged["failed_checks"])
+
+
+def test_shared_flight_rejects_stale_zero_snapshot_when_latest_state_leaks():
+    events = _shared_events(latest_state=False)
+    events.append(
+        _event(
+            "promotion_state_snapshot",
+            trigger="request_finished",
+            request_id="recovery-2",
+            active_plans=1,
+            key_flights=1,
+            job_tokens=1,
+            deferred_requests=0,
+            reserved_refs=1,
+            staging_blocks=1,
+            timestamp_ns=60,
+        )
+    )
+    service = {"shared_flight": _shared_client_facts()}
+    # 旧实现把这个手写的 zero snapshot 当作证据；现在只能取最新 raw snapshot。
+    service["shared_flight"]["final_state"] = {
+        "active_plans": 0,
+        "key_flights": 0,
+        "job_tokens": 0,
+        "deferred_requests": 0,
+        "reserved_refs": 0,
+        "staging_blocks": 0,
+    }
+    judged = _evaluate_shared_flight(
+        _result(reference_cached_tokens=32, service_gate_evidence=service), events
+    )
+
+    assert judged["passed"] is False
+    assert any("state" in check for check in judged["failed_checks"])
+
+
+def test_shared_flight_rejects_client_request_id_mismatch():
+    service = {"shared_flight": _shared_client_facts(response_ids=["wrong-id", "recovery-2"])}
+    judged = _evaluate_shared_flight(
+        _result(reference_cached_tokens=32, service_gate_evidence=service),
+        _shared_events(),
+    )
+
+    assert judged["passed"] is False
+    assert any("request" in check and "ident" in check for check in judged["failed_checks"])
+
+
+def test_shared_flight_accepts_vllm_completion_request_id_wrapper():
+    events = _shared_events()
+    for event in events:
+        request_id = event.get("request_id")
+        if request_id in {"recovery-1", "recovery-2"}:
+            event["request_id"] = f"cmpl-{request_id}"
+        if event.get("event") == "promotion_flight_completed":
+            event["consumer_request_ids"] = [
+                "cmpl-recovery-1",
+                "cmpl-recovery-2",
+            ]
+    judged = _evaluate_shared_flight(
+        _result(service_gate_evidence=_shared_client_facts()),
+        events,
+    )
+
+    assert judged["passed"] is True
 
 
 def test_trace_connectivity_is_blocked_by_selected_failed_prerequisite(
@@ -839,7 +1332,7 @@ def test_trace_connectivity_is_blocked_by_selected_failed_prerequisite(
     connectivity_calls = []
     monkeypatch.setattr(
         "experiments.run_native_data_gates._execute_shared_flight",
-        lambda _args: _unsupported("shared-flight", "missing service evidence"),
+        lambda *_args: _unsupported("shared-flight", "missing service evidence"),
     )
     monkeypatch.setattr(
         "experiments.run_native_data_gates._execute_connectivity",

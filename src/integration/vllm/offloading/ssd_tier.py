@@ -2559,6 +2559,28 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             count = len(self._catalog)
             pending_reads = self._pending_job_count_locked("load")
             pending_writes = self._pending_job_count_locked("store")
+            active_read_refs = sum(
+                len(pending.active_keys)
+                for pending in self._jobs.values()
+                if pending.direction == "load"
+            )
+            active_write_refs = sum(
+                len(pending.active_keys)
+                for pending in self._jobs.values()
+                if pending.direction == "store"
+            )
+            active_read_keys = {
+                key
+                for pending in self._jobs.values()
+                if pending.direction == "load"
+                for key in pending.active_keys
+            }
+            active_write_keys = {
+                key
+                for pending in self._jobs.values()
+                if pending.direction == "store"
+                for key in pending.active_keys
+            }
             queued_reads, queued_writes = self._executor.queue_sizes()
             return {
                 "namespace": self._namespace_id,
@@ -2575,6 +2597,12 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 "pending_write_bytes": self._reserved_bytes,
                 "queued_read_blocks": queued_reads,
                 "queued_write_blocks": queued_writes,
+                "active_key_count": len(self._active_keys),
+                "active_key_ref_count": sum(self._active_key_refs.values()),
+                "active_read_key_count": len(active_read_keys),
+                "active_read_ref_count": active_read_refs,
+                "active_write_key_count": len(active_write_keys),
+                "active_write_ref_count": active_write_refs,
                 "persistence_mode": self._persistence_mode,
                 "backend": (
                     "run-slab-v1"

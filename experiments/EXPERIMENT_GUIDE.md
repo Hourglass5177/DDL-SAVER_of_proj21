@@ -224,7 +224,25 @@ python experiments/run_native_data_gates.py \
   --gpu-memory-utilization 0.40 --cpu-gb 0.25 --ssd-gb 4
 ```
 
-`short-write`、`queue-saturation`、`crash-reconciliation`没有安全hook时必须报告`unsupported/N/A`。`shared-flight`和严格partial-prefix只有在工件包含相应服务证据时才可通过；缺证据返回`unsupported`，不能用单元测试或APC `cached_tokens`代替。
+`short-write`、`queue-saturation`、`crash-reconciliation`没有安全hook时必须报告`unsupported/N/A`。`shared-flight`和严格partial-prefix由同一脚本通过诊断专用
+`--service-gate-evidence`入口生产：前者先创建两个同prompt请求再由barrier同时释放，后者
+使用一块token-ID primer建立同缓存边界。两项都必须具备schema v2唯一请求账本、精确phase、
+请求ID/digest客户端事实和manager原始物理事件；partial还要对账primer与reference/recovery
+前缀token摘要。缺证据直接失败，不能用单元测试、手写snapshot或APC `cached_tokens`代替。
+
+```bash
+python experiments/run_native_data_gates.py \
+  --model Qwen/Qwen3-4B \
+  --model-path /actual/model/snapshot \
+  --output-root tmp/native-concurrency-partial-$(date +%Y%m%d-%H%M%S) \
+  --gates shared-flight,partial-prefix \
+  --context-len 2048 --max-model-len 4608 \
+  --gpu-memory-utilization 0.40 --cpu-gb 0.25 --ssd-gb 4
+```
+
+这是功能资格诊断，raw result必须标记不可用于性能结论，正式容量加载器也会拒绝它。默认
+partial reserve ratio只允许一块完整prefix；修改该参数后，若primer、reference、recovery
+边界不再一致，门禁应失败。
 
 ### 4.5 第五步：锁定v2 trace低压力连通性
 

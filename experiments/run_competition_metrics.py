@@ -1774,6 +1774,14 @@ def _capacity_reuse_source(recovery_cached: int, external: int) -> str | None:
     return None
 
 
+def _performance_claim_eligible_single_result(payload: dict[str, Any]) -> bool:
+    """Reject diagnostic artifacts before formal capacity aggregation."""
+    return not (
+        payload.get("diagnostic_only") is True
+        or payload.get("performance_claim_eligible") is False
+    )
+
+
 def _build_capacity_command(
     args: argparse.Namespace,
     mode: str,
@@ -1878,6 +1886,7 @@ def _run_capacity_point(
         (run_dir / "stderr.log").write_text(process.stderr, encoding="utf-8")
         result_path = run_dir / "single_result.json"
         payload = json.loads(result_path.read_text()) if result_path.is_file() else {}
+        diagnostic_only = not _performance_claim_eligible_single_result(payload)
         exact = payload.get("validation", {}).get("exact_match") is True
         errors = int(payload.get("phase", {}).get("num_errors", 1) or 0)
         recovery_cached = int(
@@ -1913,6 +1922,7 @@ def _run_capacity_point(
         )
         passed = (
             process.returncode == 0
+            and not diagnostic_only
             and exact
             and errors == 0
             and physical_reuse
@@ -1926,6 +1936,7 @@ def _run_capacity_point(
                 f"recovery_cached={recovery_cached}, external={external}, "
                 f"recovery_requests={recovery_coverage.get('request_count')}/{fillers}, "
                 f"min_hit_fraction={min_recovery_fraction}, "
+                f"diagnostic_only={diagnostic_only}, "
                 f"resource_valid={resource_valid}, "
                 f"commit={commit_evidence['reason'] or 'valid'}"
             )
@@ -1936,6 +1947,7 @@ def _run_capacity_point(
             "attempt": attempt,
             "passed": passed,
             "reason": reason,
+            "diagnostic_only_artifact": diagnostic_only,
             "working_set_tokens": _read_working_set_tokens(run_dir),
             "recovery_cached_tokens": recovery_cached,
             "external_hit_tokens": external,

@@ -3,7 +3,7 @@
 日期：2026-07-22
 执行分支：`gzy`
 起始提交：`24bf6aff4de1c8adcbe4c3d8c2a70785fe3d275d`
-状态：本地整改完成；P0-P5已收口，P6因严格服务证据生产器缺口而冻结
+状态：P0-P5及严格服务证据生产器已完成；P6等待clean提交后的原生最小验证
 
 ## 1. 执行摘要
 
@@ -210,7 +210,7 @@ legacy 路径必须满足：
 
 ### P4：服务级最小门禁
 
-状态：本地编排、严格判定和回归测试已完成；原生执行待P6。shared-flight与严格partial-prefix所需的生产侧只读快照尚未实现，因此这两项必须报告`unsupported/N/A`，不能伪装通过。
+状态：本地生产器、严格判定和回归测试已完成；原生执行待P6。若运行工件缺少任一客户端或manager物理证据，仍必须失败或报告`unsupported/N/A`。
 
 #### P4.1 预期 SSD 故障门禁
 
@@ -232,6 +232,16 @@ legacy 路径必须满足：
 - 引用、in-flight、deferred 和 staging 在请求结束后归零或回到基线。
 - 竞争失败不计 external hit，CPU-ready 命中保留且不触发 thrash。
 
+实现约束：
+
+- `shared_flight`只通过`--service-gate-evidence`诊断入口运行，普通benchmark不启用。
+- warmup/reference/三级压力串行，最后两个完全相同prompt用不同`X-Request-Id`并发发送。
+- 两个恢复任务先创建再由barrier释放；客户端使用schema v2唯一请求账本记录精确phase、
+  请求ID回显、prompt/output SHA、token数和缓存边界；是否共享由
+  `waiter -> SSD load -> flight -> 每请求GPU complete`原始事件重建。
+- 最终零状态取最后一个正常`request_finished`快照，禁止使用shutdown清场或手写JSON。
+- promotion泄漏只检查SSD active read，后台write单独报告；raw result必须明确不可用于性能结论。
+
 #### P4.3 部分 prefix 门禁
 
 构造完整块 prefix + 开放 tail：
@@ -240,6 +250,19 @@ legacy 路径必须满足：
 - tail 和首个缺口之后全部重算。
 - token-ID LCP、block geometry、load token 和 external-hit token 三账一致。
 - 截断、tail、partial-hit 指标显式非零且不超过请求 token 数。
+
+实现约束：
+
+- 使用真实tokenizer生成token-ID prompt；primer固定为一个完整逻辑block，full prompt含
+  多个完整block和非零开放tail。
+- `primer -> full reference -> 三级压力 -> full recovery`保证reference与recovery处于同一
+  一块缓存边界；默认极小reserve ratio只触发manager的最小一块预留。
+- manager按vLLM prefix lookup顺序发布候选逻辑位置，并在GPU `complete_load`后单独发布
+  实际完成位置。判定器要求两者都为`[0]`、首个重算位置为1，且SSD/job/GPU因果闭合。
+- prompt SHA、token数、缓存token、输出SHA、逻辑位置、物理key和external token必须互相
+  对账；不能从TTFT或总命中数反推。
+- primer、reference和recovery使用同源显式block geometry，并对账token-ID前缀摘要；
+  reference/recovery/primer只能从唯一请求账本按精确ID和phase回查。
 
 #### P4.4 v2 trace 低压力连通性
 
@@ -252,7 +275,7 @@ legacy 路径必须满足：
 
 ### P5：本地验证与独立审计
 
-状态：已完成。完整回归、marker收集、compileall、三套CLI help、仓库卫生、diff检查和独立审计均执行；最终数字见`docs/progress/025-repository-consolidation-and-native-gates.md`。
+状态：已完成。仓库收敛检查点为561项；补齐服务证据生产器和独立审计修复后完整回归为605项，compileall、CLI help和diff检查均通过。独立审计结论记录在最新handoff。
 
 顺序固定：
 
@@ -267,7 +290,7 @@ legacy 路径必须满足：
 
 ### P6：云端原生最小验证
 
-状态：冻结。当前不能生成shared-flight最终状态快照和partial-prefix逻辑位置证据；按本计划的停止条件，不在缺口存在时运行后续connectivity或正式测试。已支持的expected-fault编排也应等本轮代码形成clean远端提交后再运行。
+状态：等待执行。生产证据缺口已在本地闭合；必须先形成clean远端提交，再在原生Linux按下列顺序做最小、高信息量验证。任一前置门禁失败时停止后续connectivity，保留工件并回到修复。
 
 只允许在 clean detached worktree 或干净 `gzy` 上按以下顺序运行：
 
@@ -344,7 +367,7 @@ legacy 路径必须满足：
 - [x] P1：清理确定无效内容并修复长期文档事实。
 - [x] P2：收敛正式、legacy、diagnostic 和 generated 入口。
 - [x] P3：增加测试分类并保持完整覆盖。
-- [x] P4：实现严格故障、并发、部分prefix和connectivity-only编排；对缺生产证据的场景明确返回unsupported。
+- [x] P4：实现严格故障、并发、部分prefix和connectivity-only编排，并补齐诊断专用生产器、请求身份、逻辑位置和正常生命周期终态快照。
 - [x] P5：完成聚焦、完整、静态和独立审计。
 - [ ] P6：在满足本地门槛后执行原生 Linux 最小验证。
 - [ ] P7：迁移压缩并退休 legacy 数据面。

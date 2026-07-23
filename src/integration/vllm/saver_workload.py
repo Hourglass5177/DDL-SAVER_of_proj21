@@ -20,17 +20,18 @@ from typing import Any
 class WorkloadPhase:
     """One phase of a multi-phase benchmark."""
     name: str                      # "warmup", "pressure", "recovery"
-    prompts: list[str]             # prompts for this phase
+    prompts: list[str | list[int]] # prompts for this phase
     expected_cache_hits: list[int]  # per-prompt expected cached_tokens (0 or >0)
     min_delay_s: float = 0.0       # delay before this phase
     validate_output: bool = False   # compare output with reference
+    concurrent: bool = False        # issue all phase prompts concurrently
 
 @dataclass
 class SAVERWorkload:
     """A complete SAVER benchmark workload with multiple phases."""
     name: str
     phases: list[WorkloadPhase]
-    target_prompt: str             # the prompt whose KV we want to recover
+    target_prompt: str | list[int] # the prompt whose KV we want to recover
     reference_output: str = ""     # expected output (from warmup phase)
 
 # ── Filler text (15 hand-crafted technical paragraphs, process-group) ──
@@ -383,6 +384,33 @@ def _tokens_for_text(text: str) -> int:
     return max(1, len(text) // 4)
 
 
+def _require_exact_token_ids(text: str) -> list[int]:
+    """Return tokenizer IDs for a diagnostic workload, or fail closed.
+
+    Most workload sizing deliberately has a character-count fallback because
+    its only purpose is pressure estimation.  A partial-prefix diagnostic is
+    different: its primer and full prompt must share an exact integer-token
+    boundary.  Do not silently replace that contract with a string/character
+    approximation when the served tokenizer is unavailable.
+    """
+    _tokens_for_text(text)  # Initializes the local-only tokenizer if possible.
+    tokenizer = _TOKENIZER
+    if not tokenizer or tokenizer is False:
+        raise RuntimeError(
+            "partial_prefix diagnostic requires the served model's local "
+            "tokenizer; exact token-ID prompts are unavailable"
+        )
+    try:
+        token_ids = tokenizer.encode(text, add_special_tokens=False)
+    except Exception as exc:
+        raise RuntimeError(
+            "partial_prefix diagnostic could not encode exact token IDs"
+        ) from exc
+    if not token_ids:
+        raise RuntimeError("partial_prefix diagnostic produced an empty prompt")
+    return [int(token_id) for token_id in token_ids]
+
+
 def _unique_filler(target_tokens: int, seed: int = 0) -> str:
     """Return filler text that is unique per call (avoids APC sharing)."""
     global _FILLER_COUNTERS
@@ -601,6 +629,133 @@ def build_tier_stress_workload(
                           validate_output=True),
         ],
         target_prompt=target,
+        reference_output="",
+    )
+
+
+def build_shared_flight_workload(
+    *,
+    gpu_util: float = 0.45,
+    context_len: int = 2048,
+    cpu_capacity_gb: float = 0.032,
+    model_id: str = "Qwen/Qwen3-1.7B",
+    seed: int = 42,
+    gpu_blocks: int | None = None,
+) -> SAVERWorkload:
+    """Build the diagnostic-only workload for one shared SSD promotion flight.
+
+    It deliberately reuses the exact warmup/reference/three-tier pressure
+    layout of :func:`build_tier_stress_workload`.  The only change is the
+    final phase: two *identical* target requests are issued concurrently.
+    The client runner can therefore prove request identity, equal prompt
+    boundary and output equality; manager-side ownership and physical I/O
+    remain separate evidence and are intentionally not claimed here.
+    """
+    base = build_tier_stress_workload(
+        gpu_util=gpu_util,
+        context_len=context_len,
+        cpu_capacity_gb=cpu_capacity_gb,
+        model_id=model_id,
+        seed=seed,
+        gpu_blocks=gpu_blocks,
+    )
+    recovery = base.phases[-1]
+    target = base.target_prompt
+    return SAVERWorkload(
+        name="shared-flight",
+        phases=[
+            *base.phases[:-1],
+            WorkloadPhase(
+                name="shared_recovery",
+                prompts=[target, target],
+                expected_cache_hits=[0, 0],
+                min_delay_s=recovery.min_delay_s,
+                validate_output=True,
+                concurrent=True,
+            ),
+        ],
+        target_prompt=target,
+        reference_output="",
+    )
+
+
+def build_partial_prefix_workload(
+    *,
+    gpu_util: float = 0.45,
+    context_len: int = 2048,
+    cpu_capacity_gb: float = 0.032,
+    model_id: str = "Qwen/Qwen3-1.7B",
+    seed: int = 42,
+    gpu_blocks: int | None = None,
+    block_size_tokens: int = 16,
+) -> SAVERWorkload:
+    """Build an exact-token partial-prefix diagnostic workload.
+
+    ``primer`` contains exactly the first ``K`` complete logical KV blocks of
+    ``full``.  ``full`` is an integer-token prompt with a non-empty open tail,
+    so the reference and recovery requests have the same cache boundary and
+    the latter must recompute a suffix.  This constructor fails rather than
+    using the normal character-count fallback when the local served tokenizer
+    is unavailable.
+    """
+    if block_size_tokens <= 0:
+        raise ValueError("block_size_tokens must be positive")
+
+    # Request more source text than necessary, then trim exact token IDs.  The
+    # full prompt must have at least two complete blocks plus an open tail so
+    # K is a strict prefix and the diagnostic cannot collapse into full reuse.
+    minimum_tokens = max(int(context_len), block_size_tokens * 3 + 1)
+    token_ids = _require_exact_token_ids(
+        _unique_filler(minimum_tokens * 2, seed=seed + 70_000)
+    )
+    if len(token_ids) < minimum_tokens:
+        raise RuntimeError(
+            "partial_prefix diagnostic source is shorter than the requested "
+            "exact-token context"
+        )
+    full_prompt = token_ids[:minimum_tokens]
+    if len(full_prompt) % block_size_tokens == 0:
+        full_prompt = full_prompt[:-1]
+    full_blocks = len(full_prompt) // block_size_tokens
+    if full_blocks < 2 or len(full_prompt) % block_size_tokens == 0:
+        raise RuntimeError(
+            "partial_prefix diagnostic requires two full blocks and a nonzero "
+            "open tail"
+        )
+    # The native gate forces the manager reserve limit to one logical block.
+    # Keeping the primer at that same boundary makes the APC reference and the
+    # truncated external recovery directly comparable.
+    prefix_blocks = 1
+    primer = full_prompt[: prefix_blocks * block_size_tokens]
+    if len(primer) != prefix_blocks * block_size_tokens:
+        raise RuntimeError("partial_prefix diagnostic primer lost block alignment")
+
+    pressure = build_tier_stress_workload(
+        gpu_util=gpu_util,
+        context_len=context_len,
+        cpu_capacity_gb=cpu_capacity_gb,
+        model_id=model_id,
+        seed=seed,
+        gpu_blocks=gpu_blocks,
+    )
+    # Retain tier_stress's pressure sizing and deterministic unique fillers,
+    # but replace the target sequence with the exact-ID primer/full boundary.
+    pressure_phases = pressure.phases
+    return SAVERWorkload(
+        name="partial-prefix",
+        phases=[
+            WorkloadPhase("primer", [primer], [0]),
+            WorkloadPhase("reference", [full_prompt], [1]),
+            *pressure_phases[2:-1],
+            WorkloadPhase(
+                "partial_recovery",
+                [full_prompt],
+                [0],
+                min_delay_s=pressure_phases[-1].min_delay_s,
+                validate_output=True,
+            ),
+        ],
+        target_prompt=full_prompt,
         reference_output="",
     )
 

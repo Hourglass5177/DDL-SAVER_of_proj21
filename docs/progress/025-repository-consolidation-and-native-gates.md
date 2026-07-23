@@ -1,5 +1,9 @@
 # 仓库收敛、证据加固与原生最小门禁
 
+> 本文件记录`ad14a7a`仓库收敛检查点。其后shared-flight/partial-prefix生产证据缺口已在
+> [026-service-gate-evidence-producers.md](026-service-gate-evidence-producers.md)本地闭合；
+> 原生Linux结论仍以最新交接和工件为准。
+
 ## 阶段目标
 
 本阶段不运行最终性能矩阵，而是收敛多轮开发留下的重复入口、生成工件、失效脚本和证据旁路，

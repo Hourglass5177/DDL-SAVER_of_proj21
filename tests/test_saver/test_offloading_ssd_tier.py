@@ -872,6 +872,8 @@ def test_read_byte_budget_rejects_second_staging_working_set(
         tier.submit_load(_job(71, keys[0], 4, True))
         assert started.wait(1.0)
         assert tier.stats()["pending_read_bytes"] == 128
+        assert tier.stats()["active_read_ref_count"] == 1
+        assert tier.stats()["active_write_ref_count"] == 0
 
         tier.submit_load(_job(72, keys[1], 5, True))
         assert not _wait(tier, 72).success
@@ -880,6 +882,7 @@ def test_read_byte_budget_rejects_second_staging_working_set(
         release.set()
         assert _wait(tier, 71).success
         assert tier.stats()["pending_read_bytes"] == 0
+        assert tier.stats()["active_read_ref_count"] == 0
     finally:
         release.set()
         tier.shutdown()
@@ -965,6 +968,8 @@ def test_run_backpressure_does_not_mark_another_jobs_pending_key_failed(
         tier.submit_store(_job(78, pending_key, 0, False))
         assert started.wait(1.0)
         assert coordinator._state(pending_key).ssd_backing_state == "inflight"
+        assert tier.stats()["active_read_ref_count"] == 0
+        assert tier.stats()["active_write_ref_count"] == 1
 
         tier.submit_store(_multi_job(79, (pending_key, new_key), (0, 1)))
         assert _wait(tier, 79).success
@@ -974,6 +979,7 @@ def test_run_backpressure_does_not_mark_another_jobs_pending_key_failed(
         release.set()
         assert _wait(tier, 78).success
         assert coordinator._state(pending_key).ssd_backing_state == "resident"
+        assert tier.stats()["active_write_ref_count"] == 0
     finally:
         release.set()
         tier.shutdown()

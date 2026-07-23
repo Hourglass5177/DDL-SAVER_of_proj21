@@ -48,6 +48,7 @@ class _PromotionPlan:
     pinned_keys: set[OffloadKey]
     pending_keys: set[OffloadKey]
     secondary_keys: set[OffloadKey]
+    logical_position_by_key: dict[OffloadKey, int]
     allocated_keys: tuple[OffloadKey, ...]
     started_ns: int
     last_progress_ns: int
@@ -341,6 +342,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_job_tokens: dict[int, _PromotionJobToken] = {}
         self._promotion_key_jobs: dict[OffloadKey, int] = {}
         self._gpu_load_secondary_keys: dict[str, set[OffloadKey]] = {}
+        self._gpu_load_secondary_positions: dict[
+            str, dict[OffloadKey, int]
+        ] = {}
         self._external_lookup_summary = {
             "lookups": 0,
             "ready_blocks": 0,
@@ -658,6 +662,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         _key_id(key) for key in metadata.keys
                     ) if publish else [],
                     consumer_count=len(consumers),
+                    consumer_request_ids=sorted(consumers),
                     physical_success=completed_job.success,
                     reason="" if publish else failure_reason,
                 )
@@ -801,6 +806,19 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 trailing.update(group_keys)
         return selected, trailing
 
+    @staticmethod
+    def _logical_position_by_key(
+        keys: Collection[OffloadKey],
+    ) -> dict[OffloadKey, int]:
+        """Map canonical KV-group keys to their vLLM prefix lookup position."""
+        positions: dict[OffloadKey, int] = {}
+        content_positions: dict[bytes, int] = {}
+        for key in keys:
+            content = bytes(key[:-4])
+            position = content_positions.setdefault(content, len(content_positions))
+            positions[key] = position
+        return positions
+
     def _reclassify_promotion_prefix(
         self,
         scan: _PromotionScan,
@@ -862,6 +880,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             # scheduler step would invalidate the prefix capacity guarantee.
             return True
         prefix_keys = set(scan.keys)
+        logical_position_by_key = self._logical_position_by_key(scan.keys)
         capacity = getattr(self.primary_tier, "capacity_blocks", 0)
         reserve_limit = max(1, int(capacity * self._promotion_reserve_ratio))
         if existing is None and len(prefix_keys) > reserve_limit:
@@ -886,13 +905,26 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 for tier, keys in scan.missing_by_tier.items()
                 if any(key in selected for key in keys)
             }
+            selected_positions = sorted(
+                {logical_position_by_key[key] for key in selected}
+            )
+            all_positions = set(logical_position_by_key.values())
             self._saver_metrics.record(
                 "promotion_prefix_truncated",
                 success=True,
+                evidence_contract="saver.partial-prefix.v1",
                 request_id=req_id,
                 selected_blocks=len(selected),
                 recompute_tail_blocks=len(trailing),
                 reserve_limit_blocks=reserve_limit,
+                block_tokens=self._saver_hash_block_size,
+                position_source="vllm_prefix_lookup_order",
+                requested_logical_blocks=len(all_positions),
+                selected_logical_blocks=len(selected_positions),
+                recompute_full_blocks=len(all_positions - set(selected_positions)),
+                selected_logical_positions=selected_positions,
+                first_recomputed_block_position=len(selected_positions),
+                selected_key_ids=sorted(_key_id(key) for key in selected),
             )
         (
             revalidated_ready,
@@ -1048,6 +1080,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             pinned_keys=set(ready_keys),
             pending_keys=set(load_keys),
             secondary_keys=set(load_keys),
+            logical_position_by_key={
+                key: logical_position_by_key[key] for key in prefix_keys
+            },
             allocated_keys=tuple(allocated),
             started_ns=now_ns,
             last_progress_ns=now_ns,
@@ -1173,6 +1208,78 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 self._promotion_scans.pop(req_id, None)
         self._promotion_scans.clear()
 
+    def _promotion_state_fields(self) -> dict[str, int]:
+        """Return a read-only snapshot of live promotion and SSD read state."""
+        promotion_transfers = {
+            key
+            for metadata in self._transfer_jobs.values()
+            if metadata.is_promotion
+            for key in metadata.keys
+        }
+        deferred = set(self._promotion_queue) | set(self._promotion_scans)
+        tier_stats = [
+            tier.stats() if hasattr(tier, "stats") else {}
+            for tier in self.secondary_tiers
+        ]
+        return {
+            "active_plans": len(self._promotion_plans),
+            "promotion_scans": len(self._promotion_scans),
+            "waiting_requests": len(self._promotion_queue),
+            "key_flights": len(self._promotion_key_jobs),
+            "physical_flight_jobs": len(self._promotion_job_tokens),
+            "job_tokens": len(self._promotion_job_tokens),
+            "promotion_transfer_jobs": sum(
+                metadata.is_promotion for metadata in self._transfer_jobs.values()
+            ),
+            "deferred_requests": len(deferred),
+            "reserved_ref_keys": len(self._promotion_reserved_refs),
+            "reserved_refs": sum(self._promotion_reserved_refs.values()),
+            "gpu_load_tracking_requests": len(self._gpu_load_secondary_keys),
+            # Staging is the manager-owned promotion transfer working set.
+            # Tier queue and active-key counters remain separate below.
+            "staging_blocks": len(promotion_transfers),
+            "secondary_pending_read_jobs": sum(
+                int(stats.get("pending_read_jobs", 0) or 0)
+                for stats in tier_stats
+            ),
+            "secondary_pending_read_bytes": sum(
+                int(stats.get("pending_read_bytes", 0) or 0)
+                for stats in tier_stats
+            ),
+            "secondary_active_key_refs": sum(
+                int(stats.get("active_key_ref_count", 0) or 0)
+                for stats in tier_stats
+            ),
+            "secondary_active_read_refs": sum(
+                int(stats.get("active_read_ref_count", 0) or 0)
+                for stats in tier_stats
+            ),
+            "secondary_active_write_refs": sum(
+                int(stats.get("active_write_ref_count", 0) or 0)
+                for stats in tier_stats
+            ),
+            "secondary_queued_read_blocks": sum(
+                int(stats.get("queued_read_blocks", 0) or 0)
+                for stats in tier_stats
+            ),
+        }
+
+    def _record_promotion_state_snapshot(
+        self,
+        *,
+        trigger: str,
+        request_id: str,
+    ) -> None:
+        if getattr(self._saver_metrics, "mode", "diagnostic") != "diagnostic":
+            return
+        self._saver_metrics.record(
+            "promotion_state_snapshot",
+            success=True,
+            trigger=trigger,
+            request_id=request_id,
+            **self._promotion_state_fields(),
+        )
+
     def on_schedule_end(self) -> None:
         self._maybe_process_finished_jobs()
         self._finalize_promotion_scans()
@@ -1212,6 +1319,16 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 self._gpu_load_secondary_keys.setdefault(
                     req_context.req_id, set()
                 ).update(prepared_secondary)
+                positions = self._gpu_load_secondary_positions.setdefault(
+                    req_context.req_id, {}
+                )
+                positions.update(
+                    {
+                        key: plan.logical_position_by_key[key]
+                        for key in prepared_secondary
+                        if key in plan.logical_position_by_key
+                    }
+                )
                 self._saver_metrics.record(
                     "promotion_gpu_load_prepared",
                     success=True,
@@ -1234,6 +1351,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         secondary_keys = self._gpu_load_secondary_keys.pop(
             req_context.req_id, set()
         )
+        secondary_positions = self._gpu_load_secondary_positions.pop(
+            req_context.req_id, {}
+        )
         completed = set(keys) & secondary_keys
         if completed:
             self._saver_metrics.record(
@@ -1244,7 +1364,18 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 tokens=len({bytes(key[:-4]) for key in completed})
                 * self._saver_hash_block_size,
                 completed_key_ids=sorted(_key_id(key) for key in completed),
+                completed_logical_positions=sorted(
+                    {
+                        secondary_positions[key]
+                        for key in completed
+                        if key in secondary_positions
+                    }
+                ),
             )
+        self._record_promotion_state_snapshot(
+            trigger="gpu_load_completed",
+            request_id=req_context.req_id,
+        )
 
     def complete_store(
         self,
@@ -1389,6 +1520,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_scans.pop(req_id, None)
         self._promotion_cutoff_keys.pop(req_id, None)
         self._gpu_load_secondary_keys.pop(req_id, None)
+        self._gpu_load_secondary_positions.pop(req_id, None)
+        self._record_promotion_state_snapshot(
+            trigger="request_finished",
+            request_id=req_id,
+        )
 
     def shutdown(self) -> None:
         for req_id in list(self._promotion_plans):
@@ -1430,6 +1566,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_job_tokens.clear()
         self._promotion_key_jobs.clear()
         self._gpu_load_secondary_keys.clear()
+        self._gpu_load_secondary_positions.clear()
         self._promotion_reserved_refs.clear()
         self._promotion_scans.clear()
         self._promotion_queue.clear()

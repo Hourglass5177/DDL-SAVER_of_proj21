@@ -197,7 +197,10 @@ def _causal_three_tier_roundtrip_keys(
 
 
 def _common_service_checks(
-    result: dict[str, Any], events: list[dict[str, Any]]
+    result: dict[str, Any],
+    events: list[dict[str, Any]],
+    *,
+    diagnostic_only_required: bool = False,
 ) -> dict[str, bool]:
     config = result.get("config", {})
     run_id = str(config.get("run_id", ""))
@@ -205,7 +208,7 @@ def _common_service_checks(
     event_run_ids = {
         str(event.get("run_id")) for event in events if event.get("run_id")
     }
-    return {
+    checks = {
         "connector_mode=saver-offload": (
             config.get("connector_mode") == "saver-offload"
         ),
@@ -221,6 +224,16 @@ def _common_service_checks(
         "raw_metrics_present": bool(events),
         "raw_metrics_run_scoped": bool(events and event_run_ids == {run_id}),
     }
+    if diagnostic_only_required:
+        checks.update(
+            {
+                "diagnostic_only=true": result.get("diagnostic_only") is True,
+                "performance_claim_eligible=false": (
+                    result.get("performance_claim_eligible") is False
+                ),
+            }
+        )
+    return checks
 
 
 def _judgement(
@@ -495,297 +508,652 @@ def _evaluate_expected_fault(
     )
 
 
+def _service_gate_client_facts(
+    result: dict[str, Any],
+    kind: str,
+) -> dict[str, Any]:
+    payload = result.get("service_gate_evidence", {})
+    if not isinstance(payload, dict):
+        return {}
+    nested = payload.get(kind)
+    if isinstance(nested, dict):
+        return nested
+    expected_kind = f"{kind}_client"
+    if payload.get("kind") == expected_kind:
+        return payload
+    return {}
+
+
+def _request_id_matches(manager_request_id: object, client_request_id: object) -> bool:
+    manager_id = str(manager_request_id or "")
+    client_id = str(client_request_id or "")
+    return bool(
+        client_id
+        and manager_id in {client_id, f"cmpl-{client_id}"}
+    )
+
+
+def _client_records(
+    service: dict[str, Any],
+) -> tuple[
+    dict[str, Any],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, Any],
+    bool,
+]:
+    records = service.get("request_identity", [])
+    if not isinstance(records, list) or not records:
+        return {}, [], [], {}, False
+    if any(not isinstance(item, dict) for item in records):
+        return {}, [], [], {}, False
+
+    by_request_id: dict[str, dict[str, Any]] = {}
+    valid = True
+    for item in records:
+        request_id = str(item.get("request_id", ""))
+        if (
+            not request_id
+            or request_id in by_request_id
+            or str(item.get("rid", "")) != request_id
+        ):
+            valid = False
+            continue
+        by_request_id[request_id] = item
+
+    reference_id = str(service.get("reference_request_id", ""))
+    raw_recovery_ids = service.get("recovery_request_ids", [])
+    recovery_ids = (
+        [str(item) for item in raw_recovery_ids]
+        if isinstance(raw_recovery_ids, list)
+        else []
+    )
+    primer_id = str(service.get("primer_request_id", ""))
+    if (
+        not reference_id
+        or not recovery_ids
+        or len(set(recovery_ids)) != len(recovery_ids)
+        or reference_id in recovery_ids
+    ):
+        valid = False
+
+    reference = by_request_id.get(reference_id, {})
+    recovery = [by_request_id.get(request_id, {}) for request_id in recovery_ids]
+    primer = by_request_id.get(primer_id, {}) if primer_id else {}
+    kind = str(service.get("kind", ""))
+    expected_phases = {
+        "partial_prefix_client": ("reference", "partial_recovery", "primer"),
+        "shared_flight_client": ("reference", "shared_recovery", None),
+    }.get(kind)
+    valid = bool(
+        valid
+        and expected_phases is not None
+        and len(by_request_id) == len(records)
+        and reference
+        and all(recovery)
+        and str(reference.get("phase", "")) == expected_phases[0]
+        and all(
+            str(item.get("phase", "")) == expected_phases[1]
+            for item in recovery
+        )
+        and (
+            (
+                expected_phases[2] is None
+                and not primer_id
+            )
+            or (
+                expected_phases[2] is not None
+                and bool(primer)
+                and str(primer.get("phase", "")) == expected_phases[2]
+            )
+        )
+        # Schema v2 has one canonical ledger. Detached copies would re-open
+        # the evidence-splicing ambiguity this contract removes.
+        and not any(key in service for key in ("reference", "recovery", "primer"))
+    )
+    return reference, recovery, records, primer, valid
+
+
+def _client_identity_valid(record: dict[str, Any]) -> bool:
+    request_id = str(record.get("request_id", ""))
+    response_id = str(record.get("response_request_id", ""))
+    declared = record.get("request_id_match", record.get("match"))
+    return bool(
+        record.get("success", True)
+        and request_id
+        and response_id == request_id
+        and declared is True
+    )
+
+
+def _client_same_boundary(
+    reference: dict[str, Any],
+    recovery: list[dict[str, Any]],
+) -> bool:
+    if not _client_identity_valid(reference) or not recovery:
+        return False
+    prompt_sha = str(reference.get("prompt_sha256", ""))
+    output_sha = str(reference.get("output_sha256", ""))
+    prompt_tokens = int(reference.get("prompt_tokens", 0) or 0)
+    cached_tokens = int(reference.get("cached_tokens", 0) or 0)
+    return bool(
+        prompt_sha
+        and output_sha
+        and prompt_tokens > 0
+        and cached_tokens > 0
+        and all(
+            _client_identity_valid(item)
+            and str(item.get("prompt_sha256", "")) == prompt_sha
+            and str(item.get("output_sha256", "")) == output_sha
+            and int(item.get("prompt_tokens", 0) or 0) == prompt_tokens
+            and int(item.get("cached_tokens", 0) or 0) == cached_tokens
+            for item in recovery
+        )
+    )
+
+
+def _latest_finished_state(
+    events: list[dict[str, Any]],
+    client_request_ids: set[str],
+    *,
+    after_ns: int,
+) -> dict[str, Any]:
+    snapshots = [
+        event
+        for event in events
+        if event.get("event") == "promotion_state_snapshot"
+        and event.get("trigger") == "request_finished"
+        and any(
+            _request_id_matches(event.get("request_id"), request_id)
+            for request_id in client_request_ids
+        )
+        and int(event.get("timestamp_ns", 0) or 0) >= after_ns
+    ]
+    return max(
+        snapshots,
+        key=lambda event: int(event.get("timestamp_ns", 0) or 0),
+        default={},
+    )
+
+
+def _state_is_zero(state: dict[str, Any]) -> bool:
+    return bool(state) and all(
+        int(state.get(field, -1)) == 0
+        for field in (
+            "active_plans",
+            "promotion_scans",
+            "waiting_requests",
+            "key_flights",
+            "physical_flight_jobs",
+            "job_tokens",
+            "promotion_transfer_jobs",
+            "deferred_requests",
+            "reserved_ref_keys",
+            "reserved_refs",
+            "gpu_load_tracking_requests",
+            "staging_blocks",
+            "secondary_pending_read_jobs",
+            "secondary_pending_read_bytes",
+            "secondary_active_read_refs",
+            "secondary_queued_read_blocks",
+        )
+    )
+
+
 def _evaluate_partial_prefix(
     result: dict[str, Any],
     events: list[dict[str, Any]],
     samples: list[dict[str, Any]],
 ) -> dict[str, Any]:
+    scope = "largest continuous complete prefix plus recomputed tail"
+    service = _service_gate_client_facts(result, "partial_prefix")
+    if not service:
+        return _unsupported(
+            scope,
+            "artifact lacks diagnostic same-boundary client request evidence",
+        )
+    reference, recoveries, _records, primer, canonical_records_valid = (
+        _client_records(service)
+    )
+    recovery_client = recoveries[-1] if len(recoveries) == 1 else {}
+    recovery_client_id = str(recovery_client.get("request_id", ""))
     truncations = [
         event
         for event in events
         if event.get("event") == "promotion_prefix_truncated"
         and event.get("success") is True
-        and int(event.get("selected_blocks", 0) or 0) > 0
-        and int(event.get("recompute_tail_blocks", 0) or 0) > 0
+        and _request_id_matches(event.get("request_id"), recovery_client_id)
     ]
-    matched: tuple[dict[str, Any], dict[str, Any]] | None = None
-    for truncation in reversed(truncations):
-        request_id = str(truncation.get("request_id", ""))
-        completions = [
-            event
-            for event in events
-            if event.get("event") == "promotion_gpu_load_completed"
-            and event.get("success") is True
-            and str(event.get("request_id", "")) == request_id
-            and int(event.get("timestamp_ns", 0) or 0)
-            >= int(truncation.get("timestamp_ns", 0) or 0)
-        ]
-        if completions:
-            matched = (truncation, completions[-1])
-            break
-    recovery_samples = [sample for sample in samples if sample.get("phase") == "recovery"]
-    truncation, completion = matched if matched else ({}, {})
-    request_id = str(truncation.get("request_id", ""))
-    recovery = recovery_samples[-1] if recovery_samples else {}
-    selected_blocks = int(truncation.get("selected_blocks", 0) or 0)
-    tail_blocks = int(truncation.get("recompute_tail_blocks", 0) or 0)
-    completed_blocks = int(completion.get("blocks", 0) or 0)
+    truncation = truncations[-1] if truncations else {}
+    manager_request_id = str(truncation.get("request_id", ""))
+    completions = [
+        event
+        for event in events
+        if event.get("event") == "promotion_gpu_load_completed"
+        and event.get("success") is True
+        and str(event.get("request_id", "")) == manager_request_id
+        and int(event.get("timestamp_ns", 0) or 0)
+        >= int(truncation.get("timestamp_ns", 0) or 0)
+    ]
+    completion = completions[-1] if completions else {}
+    block_tokens = int(truncation.get("block_tokens", 0) or 0)
+    selected_blocks = int(truncation.get("selected_logical_blocks", 0) or 0)
+    recompute_blocks = int(truncation.get("recompute_full_blocks", 0) or 0)
+    requested_blocks = int(truncation.get("requested_logical_blocks", 0) or 0)
+    selected_positions = [
+        int(value) for value in truncation.get("selected_logical_positions", [])
+    ]
+    completed_positions = [
+        int(value) for value in completion.get("completed_logical_positions", [])
+    ]
     completed_tokens = int(completion.get("tokens", 0) or 0)
-    completed_keys = set(_key_ids(completion, "completed_key_ids")) if completion else set()
-    block_tokens = (
-        completed_tokens // completed_blocks
-        if completed_blocks > 0 and completed_tokens % completed_blocks == 0
-        else 0
+    completed_keys = (
+        set(_key_ids(completion, "completed_key_ids")) if completion else set()
     )
-    recovery_cached = int(recovery.get("cached_tokens", 0) or 0)
-    recovery_prompt = int(recovery.get("prompt_tokens", 0) or 0)
-    external_tokens = int(result.get("saver", {}).get("external_hit_tokens", 0) or 0)
-    reference_cached = int(
-        result.get("validation", {}).get("reference_cached_tokens", 0) or 0
+    selected_keys = (
+        set(_key_ids(truncation, "selected_key_ids")) if truncation else set()
     )
-    request_job_events = [
+    job_events = [
         event
         for event in events
         if event.get("event") == "promotion_job_completed"
         and event.get("success") is True
-        and str(event.get("request_id", "")) == request_id
+        and str(event.get("request_id", "")) == manager_request_id
         and event.get("job_id") is not None
     ]
-    request_job_ids = {
-        int(event.get("job_id")) for event in request_job_events
-    }
-    successful_load_events = [
+    job_ids = {int(event["job_id"]) for event in job_events}
+    load_events = [
         event
         for event in events
         if event.get("event") == "ssd_load_complete"
         and event.get("success") is True
-        and int(event.get("completed_blocks", 0) or 0) > 0
         and event.get("job_id") is not None
-        and int(event.get("job_id")) in request_job_ids
+        and int(event["job_id"]) in job_ids
     ]
-    physical_load_keys = {
+    physical_keys = {
         key
-        for event in successful_load_events
+        for event in load_events
         for key in _key_ids(event, "completed_key_ids")
     }
-    completion_timestamp_ns = int(completion.get("timestamp_ns", 0) or 0)
-    physical_load_precedes_gpu = bool(successful_load_events) and all(
+    completion_ns = int(completion.get("timestamp_ns", 0) or 0)
+    causal_load = bool(load_events) and all(
         any(
-            int(job_event.get("job_id")) == int(load_event.get("job_id"))
-            and 0 < int(load_event.get("timestamp_ns", 0) or 0)
-            <= int(job_event.get("timestamp_ns", 0) or 0)
-            <= completion_timestamp_ns
-            for job_event in request_job_events
+            int(job.get("job_id")) == int(load.get("job_id"))
+            and 0 < int(load.get("timestamp_ns", 0) or 0)
+            <= int(job.get("timestamp_ns", 0) or 0)
+            <= completion_ns
+            for job in job_events
         )
-        for load_event in successful_load_events
+        for load in load_events
     )
-    accounted_full_tokens = (selected_blocks + tail_blocks) * block_tokens
-    observable_checks = _common_service_checks(result, events)
-    observable_checks.update(
+    token_boundary = service.get("token_boundary", {})
+    token_boundary = token_boundary if isinstance(token_boundary, dict) else {}
+    prompt_tokens = int(recovery_client.get("prompt_tokens", 0) or 0)
+    open_tail_tokens = prompt_tokens % block_tokens if block_tokens else 0
+    external_tokens = int(result.get("saver", {}).get("external_hit_tokens", 0) or 0)
+    recovery_samples = [
+        sample
+        for sample in samples
+        if (
+            str(sample.get("rid", "")) == str(recovery_client.get("rid", ""))
+            and str(sample.get("phase", ""))
+            == str(recovery_client.get("phase", ""))
+            and int(sample.get("prompt_tokens", 0) or 0)
+            == int(recovery_client.get("prompt_tokens", 0) or 0)
+            and int(sample.get("cached_tokens", 0) or 0)
+            == int(recovery_client.get("cached_tokens", 0) or 0)
+        )
+    ]
+    final_state = _latest_finished_state(
+        events,
+        {recovery_client_id},
+        after_ns=completion_ns,
+    )
+    expected_positions = list(range(selected_blocks))
+    checks = _common_service_checks(
+        result,
+        events,
+        diagnostic_only_required=True,
+    )
+    checks.update(
         {
-            "truncation_observed": bool(truncations),
-            "truncation_reached_gpu": matched is not None,
-            "recovery_sample_present": bool(recovery_samples),
-            "block_geometry_integral": block_tokens > 0,
-            "selected_blocks_match_gpu_completion": (
-                selected_blocks > 0 and selected_blocks == completed_blocks
+            "client_service_schema": (
+                service.get("schema_version") == 2
+                and service.get("kind") == "partial_prefix_client"
+                and service.get("diagnostic_only") is True
             ),
-            "completed_key_count_matches_blocks": (
-                bool(completed_keys) and len(completed_keys) == completed_blocks
+            "client_request_identity_bound": (
+                canonical_records_valid
+                and len(recoveries) == 1
+                and _client_identity_valid(reference)
+                and _client_identity_valid(recovery_client)
             ),
-            "request_promotion_jobs_identified": bool(request_job_ids),
+            "same_boundary_outputs_exact": (
+                service.get("same_boundary_exact") is True
+                and _client_same_boundary(reference, recoveries)
+            ),
+            "primer_is_selected_complete_prefix": (
+                _client_identity_valid(primer)
+                and int(primer.get("prompt_tokens", 0) or 0)
+                == selected_blocks * block_tokens
+                and int(primer.get("prompt_token_count_exact", 0) or 0)
+                == selected_blocks * block_tokens
+                and int(token_boundary.get("block_tokens", 0) or 0)
+                == block_tokens
+                and int(token_boundary.get("primer_token_count", 0) or 0)
+                == selected_blocks * block_tokens
+                and bool(token_boundary.get("primer_token_ids_sha256"))
+                and token_boundary.get("primer_token_ids_sha256")
+                == primer.get("prompt_token_ids_sha256")
+                == token_boundary.get("reference_prefix_token_ids_sha256")
+                and token_boundary.get("recovery_prefix_token_ids_sha256")
+                == [token_boundary.get("primer_token_ids_sha256")]
+            ),
+            "token_id_prompt_digests_self_consistent": all(
+                int(item.get("prompt_token_count_exact", 0) or 0) > 0
+                and item.get("prompt_token_ids_sha256")
+                == item.get("prompt_sha256")
+                for item in [primer, reference, recovery_client]
+            ),
+            "truncation_observed": bool(truncation),
+            "truncation_event_contract": (
+                truncation.get("evidence_contract") == "saver.partial-prefix.v1"
+                and truncation.get("position_source") == "vllm_prefix_lookup_order"
+            ),
+            "truncation_reached_gpu": bool(completion),
+            "selected_positions_contiguous_from_zero": (
+                selected_blocks > 0
+                and selected_positions == expected_positions
+            ),
+            "completed_positions_match_selected": (
+                completed_positions == expected_positions
+            ),
+            "first_recomputed_block_follows_prefix": int(
+                truncation.get("first_recomputed_block_position", -1)
+            )
+            == selected_blocks,
+            "logical_block_counts_consistent": (
+                requested_blocks == selected_blocks + recompute_blocks
+                and recompute_blocks > 0
+            ),
+            "selected_keys_reached_gpu": (
+                bool(selected_keys) and completed_keys == selected_keys
+            ),
+            "request_promotion_jobs_identified": bool(job_ids),
             "physical_ssd_load_bound_to_request_jobs": (
-                bool(successful_load_events) and physical_load_keys == completed_keys
+                bool(load_events) and physical_keys == completed_keys
             ),
-            "physical_ssd_load_precedes_gpu_completion": physical_load_precedes_gpu,
+            "physical_ssd_load_precedes_gpu_completion": causal_load,
             "request_scoped_physical_tokens_consistent": (
-                completed_tokens > 0 and selected_blocks * block_tokens == completed_tokens
+                block_tokens > 0
+                and completed_tokens == selected_blocks * block_tokens
             ),
+            "reference_and_recovery_cache_boundary_match": (
+                int(reference.get("cached_tokens", 0) or 0)
+                == int(recovery_client.get("cached_tokens", 0) or 0)
+                == completed_tokens
+            ),
+            "full_blocks_and_open_tail_accounted": (
+                block_tokens > 0
+                and prompt_tokens // block_tokens == requested_blocks
+                and open_tail_tokens > 0
+            ),
+            "recovery_sample_matches_client": len(recovery_samples) == 1,
             "run_external_tokens_cover_request_completion": (
                 completed_tokens > 0 and external_tokens >= completed_tokens
             ),
-            "gpu_reference_cached_tokens>0": reference_cached > 0,
-            "request_has_recompute_tail": recovery_prompt > completed_tokens > 0,
-            "full_blocks_and_open_tail_accounted": (
-                block_tokens > 0
-                and accounted_full_tokens <= recovery_prompt
-                and recovery_prompt < accounted_full_tokens + block_tokens
-            ),
+            "final_promotion_state_at_baseline": _state_is_zero(final_state),
         }
     )
-    observable = _judgement(
-        checks=observable_checks,
-        scope="largest continuous complete prefix plus recomputed tail",
+    return _judgement(
+        checks=checks,
+        scope=scope,
         evidence={
-            "request_id": truncation.get("request_id"),
+            "request_id": manager_request_id,
+            "client_request_id": recovery_client_id,
             "selected_blocks": selected_blocks,
-            "recompute_tail_blocks": tail_blocks,
+            "recompute_tail_blocks": recompute_blocks,
+            "requested_logical_blocks": requested_blocks,
             "block_tokens": block_tokens or None,
-            "completed_tokens": completed_tokens,
-            "recovery_api_cached_tokens_diagnostic_only": recovery_cached,
-            "reference_api_cached_tokens": reference_cached,
-            "recovery_prompt_tokens": recovery_prompt,
-            "external_hit_tokens": external_tokens,
-            "completed_key_ids": sorted(completed_keys),
-            "request_promotion_job_ids": sorted(request_job_ids),
-            "physical_load_key_ids": sorted(physical_load_keys),
-        },
-    )
-    if not observable["passed"]:
-        return observable
-
-    service = result.get("service_gate_evidence", {}).get("partial_prefix", {})
-    if not isinstance(service, dict) or not service:
-        return _unsupported(
-            "largest continuous complete prefix plus recomputed tail",
-            (
-                "raw service telemetry identifies truncation and request-scoped physical "
-                "completion but does not expose logical block positions; continuity from "
-                "block zero and the first recomputed gap cannot be independently proven"
+            "selected_logical_positions": selected_positions,
+            "completed_logical_positions": completed_positions,
+            "first_recomputed_block_position": truncation.get(
+                "first_recomputed_block_position"
             ),
-            observable_evidence=observable,
-            required_artifact_contract="service_gate_evidence.partial_prefix",
-        )
-
-    restored_positions = [int(value) for value in service.get("restored_block_positions", [])]
-    token_lcp_tokens = int(service.get("token_lcp_tokens", 0) or 0)
-    strict_checks = {
-        "token_lcp_matches_request": token_lcp_tokens == recovery_prompt,
-        "restored_positions_contiguous_from_zero": restored_positions
-        == list(range(selected_blocks)),
-        "first_recomputed_block_follows_prefix": int(
-            service.get("first_recomputed_block_position", -1)
-        )
-        == selected_blocks,
-        "full_prefix_block_geometry": (
-            block_tokens > 0
-            and token_lcp_tokens // block_tokens == selected_blocks + tail_blocks
-        ),
-        "open_tail_geometry": (
-            block_tokens > 0
-            and int(service.get("open_tail_tokens", -1))
-            == token_lcp_tokens % block_tokens
-        ),
-    }
-    strict = _judgement(
-        checks={**observable_checks, **strict_checks},
-        scope="largest continuous complete prefix plus recomputed tail",
-        evidence={
-            **observable["evidence"],
+            "open_tail_tokens": open_tail_tokens,
+            "completed_tokens": completed_tokens,
+            "completed_key_ids": sorted(completed_keys),
+            "physical_load_key_ids": sorted(physical_keys),
+            "request_promotion_job_ids": sorted(job_ids),
+            "final_state": final_state,
             "service_gate_evidence": service,
         },
     )
-    return strict
 
 
 def _evaluate_shared_flight(
     result: dict[str, Any], events: list[dict[str, Any]]
 ) -> dict[str, Any]:
-    service = result.get("service_gate_evidence", {}).get("shared_flight", {})
-    if not isinstance(service, dict) or not service:
+    scope = "overlapping shared promotion flight"
+    service = _service_gate_client_facts(result, "shared_flight")
+    if not service:
         return _unsupported(
-            "overlapping shared promotion flight",
-            "artifact lacks same-boundary concurrent-reference and final-state evidence",
+            scope,
+            "artifact lacks same-boundary concurrent client request evidence",
         )
+    reference, recovery, _records, _primer, canonical_records_valid = (
+        _client_records(service)
+    )
+    recovery_ids = {
+        str(item.get("request_id", ""))
+        for item in recovery
+        if str(item.get("request_id", ""))
+    }
     joins = [
         event
         for event in events
         if event.get("event") == "promotion_waiter_joined"
         and event.get("job_id") is not None
+        and any(
+            _request_id_matches(event.get("request_id"), request_id)
+            for request_id in recovery_ids
+        )
     ]
-    flight_jobs = {
-        int(event.get("job_id")): event
+    flights = {
+        int(event["job_id"]): event
         for event in events
         if event.get("event") == "promotion_flight_completed"
         and event.get("success") is True
         and event.get("job_id") is not None
         and int(event.get("consumer_count", 0) or 0) >= 2
     }
-    joined_job_ids = {int(event.get("job_id")) for event in joins}
-    candidate_job_ids = joined_job_ids & set(flight_jobs)
+    candidate_ids = {int(event["job_id"]) for event in joins} & set(flights)
     shared_job_ids = {
         job_id
-        for job_id in candidate_job_ids
-        if int(flight_jobs[job_id].get("timestamp_ns", 0) or 0) > 0
-        and any(
-            0 < int(event.get("timestamp_ns", 0) or 0)
-            < int(flight_jobs[job_id].get("timestamp_ns", 0) or 0)
-            for event in joins
-            if int(event.get("job_id")) == job_id
+        for job_id in candidate_ids
+        if any(
+            0 < int(join.get("timestamp_ns", 0) or 0)
+            < int(flights[job_id].get("timestamp_ns", 0) or 0)
+            for join in joins
+            if int(join["job_id"]) == job_id
         )
     }
-    shared_keys = {str(key) for key in service.get("shared_key_ids", [])}
-    flight_keys = {
+    shared_keys = {
         key
         for job_id in shared_job_ids
-        for key in _key_ids(flight_jobs[job_id], "completed_key_ids")
+        for key in _key_ids(flights[job_id], "completed_key_ids")
     }
-    physical_key_counts: dict[str, int] = {}
-    matching_load_events: list[dict[str, Any]] = []
+    consumer_manager_ids = {
+        str(request_id)
+        for job_id in shared_job_ids
+        for request_id in flights[job_id].get("consumer_request_ids", [])
+    }
+    consumer_ids_match = bool(consumer_manager_ids) and all(
+        any(_request_id_matches(manager_id, client_id) for manager_id in consumer_manager_ids)
+        for client_id in recovery_ids
+    ) and len(consumer_manager_ids) == len(recovery_ids)
+    physical_counts: dict[str, int] = {}
+    load_events: list[dict[str, Any]] = []
     for event in events:
         if (
             event.get("event") != "ssd_load_complete"
             or event.get("success") is not True
             or event.get("job_id") is None
-            or int(event.get("job_id")) not in shared_job_ids
+            or int(event["job_id"]) not in shared_job_ids
         ):
             continue
-        matching_load_events.append(event)
+        load_events.append(event)
         for key in _key_ids(event, "completed_key_ids"):
-            if key in shared_keys:
-                physical_key_counts[key] = physical_key_counts.get(key, 0) + 1
-    causal_load_order = bool(matching_load_events) and all(
+            physical_counts[key] = physical_counts.get(key, 0) + 1
+    causal_load = bool(load_events) and all(
         0 < int(event.get("timestamp_ns", 0) or 0)
-        <= int(flight_jobs[int(event.get("job_id"))].get("timestamp_ns", 0) or 0)
-        for event in matching_load_events
+        <= int(flights[int(event["job_id"])].get("timestamp_ns", 0) or 0)
+        for event in load_events
     )
-    final_state = service.get("final_state", {})
-    checks = _common_service_checks(result, events)
+    gpu_events = [
+        event
+        for event in events
+        if event.get("event") == "promotion_gpu_load_completed"
+        and event.get("success") is True
+        and any(
+            _request_id_matches(event.get("request_id"), request_id)
+            for request_id in recovery_ids
+        )
+    ]
+    gpu_by_client = {
+        client_id: [
+            event
+            for event in gpu_events
+            if _request_id_matches(event.get("request_id"), client_id)
+        ]
+        for client_id in recovery_ids
+    }
+    gpu_completed_ids = {
+        client_id
+        for client_id, request_events in gpu_by_client.items()
+        if any(
+            set(_key_ids(event, "completed_key_ids")) == shared_keys
+            for event in request_events
+        )
+    }
+    job_completion_events = [
+        event
+        for event in events
+        if event.get("event") == "promotion_job_completed"
+        and event.get("success") is True
+        and event.get("job_id") is not None
+        and int(event["job_id"]) in shared_job_ids
+        and any(
+            _request_id_matches(event.get("request_id"), request_id)
+            for request_id in recovery_ids
+        )
+    ]
+    job_completed_ids = {
+        client_id
+        for client_id in recovery_ids
+        if any(
+            _request_id_matches(event.get("request_id"), client_id)
+            for event in job_completion_events
+        )
+    }
+    job_completion_causal = bool(job_completion_events) and all(
+        any(
+            int(load.get("job_id")) == int(event.get("job_id"))
+            and int(load.get("timestamp_ns", 0) or 0)
+            <= int(event.get("timestamp_ns", 0) or 0)
+            <= int(flights[int(event["job_id"])].get("timestamp_ns", 0) or 0)
+            for load in load_events
+        )
+        for event in job_completion_events
+    )
+    last_gpu_ns = max(
+        (int(event.get("timestamp_ns", 0) or 0) for event in gpu_events),
+        default=0,
+    )
+    final_state = _latest_finished_state(
+        events,
+        recovery_ids,
+        after_ns=last_gpu_ns,
+    )
+    invalid_competition = [
+        event
+        for event in events
+        if event.get("event")
+        in {
+            "promotion_fallback",
+            "promotion_submit_failed",
+            "promotion_late_completion_dropped",
+        }
+        and any(
+            _request_id_matches(event.get("request_id"), request_id)
+            for request_id in recovery_ids
+        )
+    ]
+    checks = _common_service_checks(
+        result,
+        events,
+        diagnostic_only_required=True,
+    )
     checks.update(
         {
-            "same_boundary_outputs_exact": service.get("same_boundary_exact") is True,
-            "gpu_reference_was_resident": int(service.get("reference_cached_tokens", 0) or 0)
-            > 0,
-            "overlapping_requests>=2": int(service.get("concurrent_request_count", 0) or 0)
+            "client_service_schema": (
+                service.get("schema_version") == 2
+                and service.get("kind") == "shared_flight_client"
+                and service.get("diagnostic_only") is True
+            ),
+            "client_request_identity_bound": (
+                canonical_records_valid
+                and len(recovery) >= 2
+                and len(recovery_ids) == len(recovery)
+                and _client_identity_valid(reference)
+                and all(_client_identity_valid(item) for item in recovery)
+            ),
+            "same_boundary_outputs_exact": (
+                service.get("same_boundary_exact") is True
+                and _client_same_boundary(reference, recovery)
+            ),
+            "overlapping_requests>=2": int(
+                service.get("concurrent_request_count", 0) or 0
+            )
+            == len(recovery)
             >= 2,
             "waiter_joined_existing_flight": bool(shared_job_ids),
             "waiter_join_precedes_flight_completion": bool(shared_job_ids),
+            "flight_consumers_match_client_requests": consumer_ids_match,
+            "request_job_completions_match_consumers": (
+                job_completed_ids == recovery_ids
+            ),
+            "request_job_completion_causality": job_completion_causal,
             "shared_physical_keys_identified": bool(shared_keys),
-            "flight_keys_match_service_snapshot": (
-                bool(flight_keys) and flight_keys == shared_keys
-            ),
             "one_physical_read_per_shared_key": (
-                set(physical_key_counts) == shared_keys
-                and all(count == 1 for count in physical_key_counts.values())
+                set(physical_counts) == shared_keys
+                and all(count == 1 for count in physical_counts.values())
             ),
-            "physical_ssd_load_precedes_flight_completion": causal_load_order,
-            "competition_or_cancel_outcomes_valid": (
-                service.get("competition_or_cancel_outcomes_valid") is True
-                and int(service.get("failed_competitor_external_hit_tokens", -1)) == 0
-                and service.get("cpu_ready_hits_preserved") is True
+            "physical_ssd_load_precedes_flight_completion": causal_load,
+            "every_consumer_completed_same_keys_on_gpu": (
+                gpu_completed_ids == recovery_ids
             ),
-            "final_promotion_state_at_baseline": all(
-                int(final_state.get(field, -1)) == 0
-                for field in (
-                    "active_plans",
-                    "key_flights",
-                    "job_tokens",
-                    "deferred_requests",
-                    "reserved_refs",
-                    "staging_blocks",
-                )
-            ),
+            "competition_or_cancel_outcomes_valid": not invalid_competition,
+            "final_promotion_state_at_baseline": _state_is_zero(final_state),
         }
     )
     return _judgement(
         checks=checks,
-        scope="overlapping shared promotion flight",
+        scope=scope,
         evidence={
             "shared_job_ids": sorted(shared_job_ids),
             "shared_key_ids": sorted(shared_keys),
-            "flight_key_ids": sorted(flight_keys),
-            "physical_key_read_counts": dict(sorted(physical_key_counts.items())),
-            "candidate_job_ids": sorted(candidate_job_ids),
+            "physical_key_read_counts": dict(sorted(physical_counts.items())),
+            "candidate_job_ids": sorted(candidate_ids),
+            "consumer_request_ids": sorted(recovery_ids),
+            "consumer_manager_request_ids": sorted(consumer_manager_ids),
+            "gpu_completed_request_ids": sorted(gpu_completed_ids),
+            "job_completed_request_ids": sorted(job_completed_ids),
+            "final_state_request_id": final_state.get("request_id"),
+            "final_state": final_state,
+            "invalid_competition_events": [
+                event.get("event") for event in invalid_competition
+            ],
             "service_gate_evidence": service,
         },
     )
@@ -822,7 +1190,11 @@ def _evaluate_connectivity_report(report: dict[str, Any]) -> dict[str, Any]:
 
 
 def _base_saver_command(
-    args: argparse.Namespace, output_dir: Path, ssd_root: Path
+    args: argparse.Namespace,
+    output_dir: Path,
+    ssd_root: Path,
+    *,
+    workload: str = "tier_stress",
 ) -> list[str]:
     command = [
         sys.executable,
@@ -830,7 +1202,7 @@ def _base_saver_command(
         "--connector-mode",
         "saver-offload",
         "--workload",
-        "tier_stress",
+        workload,
         "--model",
         args.model,
         "--context-len",
@@ -891,9 +1263,42 @@ def _fault_command(
 def _partial_prefix_command(
     args: argparse.Namespace, output_dir: Path, ssd_root: Path
 ) -> list[str]:
-    command = _base_saver_command(args, output_dir, ssd_root)
+    command = _base_saver_command(
+        args,
+        output_dir,
+        ssd_root,
+        workload="partial_prefix",
+    )
     index = command.index("--promotion-reserve-ratio") + 1
     command[index] = str(args.partial_reserve_ratio)
+    command.extend(
+        [
+            "--service-gate-evidence",
+            "--service-gate-block-tokens",
+            "16",
+        ]
+    )
+    return command
+
+
+def _shared_flight_command(
+    args: argparse.Namespace,
+    output_dir: Path,
+    ssd_root: Path,
+) -> list[str]:
+    command = _base_saver_command(
+        args,
+        output_dir,
+        ssd_root,
+        workload="shared_flight",
+    )
+    command.extend(
+        [
+            "--service-gate-evidence",
+            "--service-gate-block-tokens",
+            "16",
+        ]
+    )
     return command
 
 
@@ -1058,21 +1463,26 @@ def _execute_partial_prefix(args: argparse.Namespace, gate_dir: Path) -> dict[st
     return judged
 
 
-def _execute_shared_flight(args: argparse.Namespace) -> dict[str, Any]:
-    if args.shared_flight_artifact is None:
-        return _unsupported(
-            "overlapping shared promotion flight",
-            (
-                "the current public service runners do not generate a concurrent "
-                "same-prefix recovery with GPU-resident same-boundary references and "
-                "a final promotion/staging state snapshot"
-            ),
-            required_artifact_contract="service_gate_evidence.shared_flight",
-        )
-    artifact = args.shared_flight_artifact.resolve()
-    return _evaluate_shared_flight(
-        _read_json(artifact / "single_result.json"), _load_events(artifact)
-    )
+def _execute_shared_flight(
+    args: argparse.Namespace,
+    gate_dir: Path,
+) -> dict[str, Any]:
+    artifacts = gate_dir / "artifacts"
+    command = _shared_flight_command(args, artifacts, gate_dir / "ssd")
+    process = _run_command(command, gate_dir, hash_seed=args.hash_seed)
+    if process.returncode != 0:
+        return {
+            "status": "failed",
+            "passed": False,
+            "scope": "overlapping shared promotion flight",
+            "reason": f"saver_bench exited {process.returncode}",
+            "command": command,
+            "performance_claim_eligible": False,
+        }
+    result = _read_json(artifacts / "single_result.json")
+    judged = _evaluate_shared_flight(result, _load_events(artifacts))
+    judged["command"] = command
+    return judged
 
 
 def _execute_connectivity(args: argparse.Namespace, gate_dir: Path) -> dict[str, Any]:
@@ -1115,7 +1525,6 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--served-model-name")
     parser.add_argument("--output-root", type=Path, required=True)
     parser.add_argument("--trace-path", type=Path)
-    parser.add_argument("--shared-flight-artifact", type=Path)
     parser.add_argument("--gates", default=",".join(GATES))
     parser.add_argument(
         "--fault-cases",
@@ -1132,7 +1541,15 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--ssd-gb", type=float, default=4.0)
     parser.add_argument("--workload-gpu-blocks", type=int)
     parser.add_argument("--promotion-max-owners", type=int, default=2)
-    parser.add_argument("--partial-reserve-ratio", type=float, default=0.001)
+    parser.add_argument(
+        "--partial-reserve-ratio",
+        type=float,
+        default=1e-9,
+        help=(
+            "CPU promotion reserve ratio for the one-block partial-prefix gate; "
+            "the default deliberately resolves to the manager minimum of one block"
+        ),
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--hash-seed", default="0")
     parser.add_argument("--port-base", type=int, default=18910)
@@ -1203,7 +1620,7 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
             elif gate == "partial-prefix":
                 results[gate] = _execute_partial_prefix(args, gate_dir)
             elif gate == "shared-flight":
-                results[gate] = _execute_shared_flight(args)
+                results[gate] = _execute_shared_flight(args, gate_dir)
             else:
                 results[gate] = _execute_connectivity(args, gate_dir)
         except Exception as exc:

@@ -65,6 +65,8 @@ from src.integration.vllm.saver_workload import (
     set_model_params,
     set_tokenizer_model,
     build_tier_stress_workload as _build_tier_stress_workload,
+    build_shared_flight_workload as _build_shared_flight_workload,
+    build_partial_prefix_workload as _build_partial_prefix_workload,
     build_prefix_bomb_workload as _build_prefix_bomb_workload,
     build_anchor_loop_workload as _build_anchor_loop_workload,
     build_multi_round_workload as _build_multi_round_workload,
@@ -631,6 +633,7 @@ def _build_server_cmd(
     promotion_reserve_ratio: float = 1.0,
     metrics_mode: str | None = None,
     kv_cache_dtype: str | None = None,
+    block_size: int | None = None,
 ) -> list[str]:
     """Build vLLM server command with SAVER or baseline connector.
 
@@ -666,6 +669,8 @@ def _build_server_cmd(
         ]
     if kv_cache_dtype:
         cmd.extend(["--kv-cache-dtype", kv_cache_dtype])
+    if block_size is not None:
+        cmd.extend(["--block-size", str(int(block_size))])
     cmd.extend(["--max-num-seqs", str(max_num_seqs)])
     if disable_chunked_prefill:
         cmd.append("--no-enable-chunked-prefill")
@@ -889,6 +894,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         enable_request_id_headers=bool(
             getattr(args, "trace_pair_diagnostic", False)
             or getattr(args, "enable_request_id_headers", False)
+            or getattr(args, "service_gate_evidence", False)
         ),
         diagnostic_attention_backend=(
             str(getattr(args, "diagnostic_attention_backend", "") or "")
@@ -919,6 +925,11 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         ),
         metrics_mode=getattr(args, "metrics_mode", None),
         kv_cache_dtype=getattr(args, "kv_cache_dtype", None),
+        block_size=(
+            int(getattr(args, "service_gate_block_tokens", 16))
+            if bool(getattr(args, "service_gate_evidence", False))
+            else None
+        ),
     )
     args._saver_store_admission_mode = effective_store_admission_mode or (
         "all"
@@ -1005,6 +1016,9 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         ),
         "trace_pair_diagnostic": bool(
             getattr(args, "trace_pair_diagnostic", False)
+        ),
+        "service_gate_evidence": bool(
+            getattr(args, "service_gate_evidence", False)
         ),
         "ablation": getattr(args, "ablation", None),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1135,10 +1149,11 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
 async def _send_request(
     session: aiohttp.ClientSession,
     base_url: str,
-    prompt: str,
+    prompt: str | list[int],
     max_tokens: int,
     model: str,
     kv_transfer_params: dict[str, Any] | None = None,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
     payload = {
         "model": model, "prompt": prompt,
@@ -1150,10 +1165,35 @@ async def _send_request(
     ttft = 0.0; e2el = 0.0; tokens: list[str] = []
     cached = 0; ptoks = 0; completion_tokens = 0
     t_start = time.perf_counter()
+    request_headers = {"x-request-id": request_id} if request_id else None
+    response_request_id: str | None = None
     try:
-        async with session.post(f"{base_url}/v1/completions", json=payload) as r:
+        async with session.post(
+            f"{base_url}/v1/completions", json=payload, headers=request_headers
+        ) as r:
+            response_request_id = r.headers.get("x-request-id")
             if r.status != 200:
-                return {"error": f"HTTP {r.status}"}
+                return {
+                    "success": False,
+                    "error": f"HTTP {r.status}",
+                    "request_id": request_id,
+                    "response_request_id": response_request_id,
+                    "request_id_match": (
+                        response_request_id == request_id
+                        if request_id is not None else None
+                    ),
+                }
+            if request_id is not None and response_request_id != request_id:
+                return {
+                    "success": False,
+                    "error": (
+                        "x-request-id response mismatch: "
+                        f"sent={request_id!r} received={response_request_id!r}"
+                    ),
+                    "request_id": request_id,
+                    "response_request_id": response_request_id,
+                    "request_id_match": False,
+                }
             async for line in r.content:
                 l = line.decode().strip()
                 if not l.startswith("data: "): continue
@@ -1178,7 +1218,15 @@ async def _send_request(
                 except json.JSONDecodeError: pass
         e2el = time.perf_counter() - t_start
     except Exception as e:
-        return {"error": str(e)}
+        return {
+            "success": False,
+            "error": str(e),
+            "request_id": request_id,
+            "response_request_id": response_request_id,
+            "request_id_match": (
+                response_request_id == request_id if request_id is not None else None
+            ),
+        }
     output_text = "".join(tokens)
     completion_estimated = completion_tokens <= 0 and bool(output_text)
     if completion_estimated:
@@ -1194,6 +1242,11 @@ async def _send_request(
         "output_tokens_estimated": completion_estimated,
         "prompt_tokens": ptoks,
         "cached_tokens": cached,
+        "request_id": request_id,
+        "response_request_id": response_request_id,
+        "request_id_match": (
+            response_request_id == request_id if request_id is not None else None
+        ),
     }
 
 
@@ -2410,6 +2463,8 @@ async def _run_workload_phases(
     max_tokens: int,
     metrics: SAVERMetricsCollector,
     enable_recompute_profile: bool = False,
+    service_gate_evidence: bool = False,
+    service_gate_block_tokens: int = 16,
 ) -> dict[str, Any]:
     """Run all phases of a workload, collecting metrics and validating output."""
     cold_warmup_output = ""
@@ -2432,18 +2487,67 @@ async def _run_workload_phases(
         if phase.min_delay_s > 0:
             await asyncio.sleep(phase.min_delay_s)
 
+        request_plan: list[tuple[int, str | list[int], str]] = []
         for req_idx, prompt in enumerate(phase.prompts):
             if req_idx % 3 == 0:  # heartbeat: prevent sandbox idle-kill
                 print(".", end="", flush=True)
             rid = f"{phase.name}-{req_idx}"
-            r = await _send_request(
-                session,
-                base_url,
-                prompt,
-                max_tokens,
-                model,
-                kv_transfer_params=recompute_profile,
-            )
+            request_plan.append((req_idx, prompt, rid))
+
+        if phase.concurrent:
+            # A diagnostic concurrent phase must create every client request
+            # before releasing any of them. Other workload phases retain the
+            # existing serial issuance semantics.
+            start_barrier = asyncio.Event()
+
+            async def _send_after_barrier(
+                prompt: str | list[int],
+                rid: str,
+            ) -> dict[str, Any]:
+                await start_barrier.wait()
+                return await _send_request(
+                    session,
+                    base_url,
+                    prompt,
+                    max_tokens,
+                    model,
+                    kv_transfer_params=recompute_profile,
+                    request_id=rid if service_gate_evidence else None,
+                )
+
+            tasks = [
+                asyncio.create_task(_send_after_barrier(prompt, rid))
+                for _req_idx, prompt, rid in request_plan
+            ]
+            await asyncio.sleep(0)
+            start_barrier.set()
+            responses = await asyncio.gather(*tasks, return_exceptions=True)
+        else:
+            responses = []
+            for _req_idx, prompt, rid in request_plan:
+                responses.append(
+                    await _send_request(
+                        session,
+                        base_url,
+                        prompt,
+                        max_tokens,
+                        model,
+                        kv_transfer_params=recompute_profile,
+                        request_id=rid if service_gate_evidence else None,
+                    )
+                )
+
+        for (req_idx, prompt, rid), response in zip(request_plan, responses):
+            if isinstance(response, BaseException):
+                r: dict[str, Any] = {
+                    "success": False,
+                    "error": f"{type(response).__name__}: {response}",
+                    "request_id": rid if service_gate_evidence else None,
+                    "response_request_id": None,
+                    "request_id_match": False if service_gate_evidence else None,
+                }
+            else:
+                r = response
 
             if r.get("success"):
                 is_warm = (phase.validate_output)
@@ -2527,6 +2631,20 @@ async def _run_workload_phases(
 
             r["rid"] = rid
             r["phase"] = phase.name
+            r["prompt_sha256"] = hashlib.sha256(
+                json.dumps(
+                    prompt,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            if isinstance(prompt, list):
+                r["prompt_token_count_exact"] = len(prompt)
+                r["prompt_token_ids_sha256"] = r["prompt_sha256"]
+            if r.get("success"):
+                r["output_sha256"] = hashlib.sha256(
+                    str(r.get("output_text", "")).encode("utf-8")
+                ).hexdigest()
             all_results.append(r)
 
     print(flush=True)  # newline after per-request dots
@@ -2612,6 +2730,138 @@ async def _run_workload_phases(
                 cold_warmup_output == reference_output
             )
 
+    client_service_gate_evidence: dict[str, Any] | None = None
+    if service_gate_evidence:
+        def _client_request_record(item: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "rid": item.get("rid"),
+                "phase": item.get("phase"),
+                "success": bool(item.get("success")),
+                "request_id": item.get("request_id"),
+                "response_request_id": item.get("response_request_id"),
+                "request_id_match": item.get("request_id_match"),
+                "prompt_sha256": item.get("prompt_sha256"),
+                "prompt_token_count_exact": item.get("prompt_token_count_exact"),
+                "prompt_token_ids_sha256": item.get("prompt_token_ids_sha256"),
+                "prompt_tokens": int(item.get("prompt_tokens", 0) or 0),
+                "cached_tokens": int(item.get("cached_tokens", 0) or 0),
+                "output_tokens": int(item.get("output_tokens", 0) or 0),
+                "output_sha256": item.get("output_sha256"),
+            }
+
+        references = [
+            item for item in all_results
+            if item.get("phase") == "reference"
+            or str(item.get("phase", "")).startswith("reference_")
+        ]
+        recovery_requests = [
+            item for item in all_results
+            if any(
+                phase.name == item.get("phase") and phase.validate_output
+                for phase in workload.phases
+            )
+        ]
+        reference = references[-1] if references else None
+        same_boundary_exact = bool(
+            reference
+            and reference.get("success")
+            and reference.get("request_id_match") is True
+            and recovery_requests
+            and all(
+                item.get("success")
+                and item.get("request_id_match") is True
+                and item.get("prompt_sha256") == reference.get("prompt_sha256")
+                and item.get("output_sha256") == reference.get("output_sha256")
+                for item in recovery_requests
+            )
+        )
+        client_service_gate_evidence = {
+            "schema_version": 2,
+            "diagnostic_only": True,
+            "kind": (
+                "shared_flight_client"
+                if workload.name == "shared-flight"
+                else "partial_prefix_client"
+                if workload.name == "partial-prefix"
+                else "same_boundary_client"
+            ),
+            "request_identity": [
+                _client_request_record(item) for item in all_results
+            ],
+            "reference_request_id": (
+                reference.get("request_id") if reference is not None else None
+            ),
+            "recovery_request_ids": [
+                item.get("request_id") for item in recovery_requests
+            ],
+            "reference_cached_tokens": int(
+                reference.get("cached_tokens", 0) if reference else 0
+            ),
+            "same_boundary_exact": same_boundary_exact,
+        }
+        if workload.name == "shared-flight":
+            client_service_gate_evidence["concurrent_request_count"] = len(
+                recovery_requests
+            )
+        if workload.name == "partial-prefix":
+            primer = next(
+                (item for item in all_results if item.get("phase") == "primer"),
+                None,
+            )
+            client_service_gate_evidence["primer_request_id"] = (
+                primer.get("request_id") if primer is not None else None
+            )
+            primer_prompt = next(
+                (
+                    phase.prompts[0]
+                    for phase in workload.phases
+                    if phase.name == "primer" and phase.prompts
+                ),
+                None,
+            )
+            reference_prompt = next(
+                (
+                    phase.prompts[0]
+                    for phase in workload.phases
+                    if phase.name == "reference" and phase.prompts
+                ),
+                None,
+            )
+            recovery_prompts = [
+                prompt
+                for phase in workload.phases
+                if phase.validate_output
+                for prompt in phase.prompts
+            ]
+
+            def _token_ids_digest(token_ids: list[int]) -> str:
+                return hashlib.sha256(
+                    json.dumps(
+                        token_ids,
+                        separators=(",", ":"),
+                    ).encode("utf-8")
+                ).hexdigest()
+
+            if (
+                isinstance(primer_prompt, list)
+                and isinstance(reference_prompt, list)
+                and recovery_prompts
+                and all(isinstance(prompt, list) for prompt in recovery_prompts)
+            ):
+                prefix_tokens = len(primer_prompt)
+                client_service_gate_evidence["token_boundary"] = {
+                    "block_tokens": int(service_gate_block_tokens),
+                    "primer_token_count": prefix_tokens,
+                    "primer_token_ids_sha256": _token_ids_digest(primer_prompt),
+                    "reference_prefix_token_ids_sha256": _token_ids_digest(
+                        reference_prompt[:prefix_tokens]
+                    ),
+                    "recovery_prefix_token_ids_sha256": [
+                        _token_ids_digest(prompt[:prefix_tokens])
+                        for prompt in recovery_prompts
+                    ],
+                }
+
     return {
         "num_requests": len(all_results),
         "num_success": sum(1 for r in all_results if r.get("success")),
@@ -2625,6 +2875,7 @@ async def _run_workload_phases(
         "recovery_output": recovery_output[:200],
         "recompute_profile": recompute_profile,
         "recompute_calibration_samples": len(cold_cost_per_token_samples),
+        "service_gate_evidence": client_service_gate_evidence,
     }
 
 
@@ -2647,6 +2898,27 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 0.032),
             seed=args.seed,
             gpu_blocks=getattr(args, "_num_gpu_blocks", None),
+        )
+    elif wl_type == 'shared_flight':
+        workload = _build_shared_flight_workload(
+            model_id=args.model,
+            gpu_util=args.gpu_memory_utilization,
+            context_len=args.context_len,
+            cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 0.032),
+            seed=args.seed,
+            gpu_blocks=getattr(args, "_num_gpu_blocks", None),
+        )
+    elif wl_type == 'partial_prefix':
+        workload = _build_partial_prefix_workload(
+            model_id=args.model,
+            gpu_util=args.gpu_memory_utilization,
+            context_len=args.context_len,
+            cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 0.032),
+            seed=args.seed,
+            gpu_blocks=getattr(args, "_num_gpu_blocks", None),
+            block_size_tokens=int(
+                getattr(args, "service_gate_block_tokens", 16)
+            ),
         )
     elif wl_type == 'prefix_bomb':
         workload = _build_prefix_bomb_workload(
@@ -2769,6 +3041,12 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
                 session, f"http://127.0.0.1:{args.port}",
                 workload, served_model, args.output_len, metrics,
                 enable_recompute_profile=args.connector_mode == "saver-offload",
+                service_gate_evidence=bool(
+                    getattr(args, "service_gate_evidence", False)
+                ),
+                service_gate_block_tokens=int(
+                    getattr(args, "service_gate_block_tokens", 16) or 16
+                ),
             )
             metrics.stop_measurement()
             measurement_active = False
@@ -2813,7 +3091,9 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         )
     )
     run_git_commit, run_git_dirty = _resolve_run_git_identity(saver_int, args)
+    claim_status = _single_result_claim_status(args)
     return {
+        **claim_status,
         "config": {
             "run_id": getattr(args, "_metrics_run_id", ""),
             "metrics_run_id": saver_int.get("metrics_run_id", ""),
@@ -2855,6 +3135,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "workload_gpu_blocks": getattr(args, "_num_gpu_blocks", None),
         },
         "phase": phase_result,
+        "service_gate_evidence": phase_result.get("service_gate_evidence"),
         # ── Performance (30%) ──
         "metrics": {
             "cache_hit_rate": report.cache_hit_rate,
@@ -3478,6 +3759,23 @@ def _parse_args():
         default=None,
         help="SAVER telemetry detail; run defaults to summary, restart to diagnostic",
     )
+    p.add_argument(
+        "--service-gate-evidence",
+        action="store_true",
+        help=(
+            "Diagnostic-only client request-identity evidence for shared-flight "
+            "or partial-prefix service gates; never a performance benchmark"
+        ),
+    )
+    p.add_argument(
+        "--service-gate-block-tokens",
+        type=int,
+        default=16,
+        help=(
+            "Explicit vLLM block size used only by --service-gate-evidence so "
+            "the token-ID primer and manager geometry are identical"
+        ),
+    )
     p.add_argument("--require-offload-roundtrip", action="store_true",
                    help="Fail unless GPU->CPU->SSD->CPU->GPU recovery is physically observed")
     p.add_argument("--require-mlt-roundtrip", action="store_true",
@@ -3494,7 +3792,7 @@ def _parse_args():
     )
     p.add_argument("--output-dir", type=str, default="")
     p.add_argument("--workload", type=str, default=None,
-                   choices=["prefix_reuse", "working_set_reuse", "tier_stress", "prefix_bomb", "anchor_loop",
+                   choices=["prefix_reuse", "working_set_reuse", "tier_stress", "shared_flight", "partial_prefix", "prefix_bomb", "anchor_loop",
                             "multi_round", "prefix_fork", "recency_trap", "hot_prefix_then_noise"])
     p.add_argument("--ablation", choices=_ABLATION_MODES, default=None,
                    help="Disable one implemented component for an ablation run")
@@ -3572,6 +3870,19 @@ def _apply_if_none(args, attr: str, value):
         setattr(args, attr, value)
 
 
+def _single_result_claim_status(args: argparse.Namespace) -> dict[str, Any]:
+    diagnostic_only = bool(getattr(args, "service_gate_evidence", False))
+    return {
+        "diagnostic_only": diagnostic_only,
+        "performance_claim_eligible": not diagnostic_only,
+        "performance_claim_ineligible_reason": (
+            "service-gate evidence workload is diagnostic-only"
+            if diagnostic_only
+            else None
+        ),
+    }
+
+
 def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
     """Reject accidental use of pair replay as a formal benchmark."""
     enabled = bool(getattr(args, "trace_pair_diagnostic", False))
@@ -3626,6 +3937,7 @@ def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
         "expansion_sweep",
         "require_offload_roundtrip",
         "require_mlt_roundtrip",
+        "service_gate_evidence",
     )
     enabled_prohibited = [
         flag for flag in prohibited if bool(getattr(args, flag, False))
@@ -3634,6 +3946,71 @@ def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
         raise SystemExit(
             "--trace-pair-diagnostic cannot be combined with benchmark/formal "
             "execution flags: " + ", ".join(enabled_prohibited)
+        )
+    return True
+
+
+def _validate_service_gate_evidence_args(args: argparse.Namespace) -> bool:
+    """Keep service-gate producers outside normal/formal benchmark modes."""
+    if not bool(getattr(args, "service_gate_evidence", False)):
+        if getattr(args, "workload", None) in {
+            "shared_flight",
+            "partial_prefix",
+        }:
+            raise SystemExit(
+                "--workload shared_flight/partial_prefix requires "
+                "--service-gate-evidence"
+            )
+        if int(getattr(args, "service_gate_block_tokens", 16) or 16) != 16:
+            raise SystemExit(
+                "--service-gate-block-tokens requires --service-gate-evidence"
+            )
+        return False
+    if getattr(args, "connector_mode", None) != "saver-offload":
+        raise SystemExit(
+            "--service-gate-evidence requires --connector-mode saver-offload"
+        )
+    if int(getattr(args, "service_gate_block_tokens", 16) or 16) <= 0:
+        raise SystemExit("--service-gate-block-tokens must be positive")
+    if getattr(args, "metrics_mode", None) != "diagnostic":
+        raise SystemExit(
+            "--service-gate-evidence requires --metrics-mode diagnostic"
+        )
+    if getattr(args, "workload", None) not in {
+        "shared_flight",
+        "partial_prefix",
+    }:
+        raise SystemExit(
+            "--service-gate-evidence requires --workload shared_flight, "
+            "or partial_prefix"
+        )
+    if not str(getattr(args, "output_dir", "") or "").strip():
+        raise SystemExit(
+            "--service-gate-evidence requires an explicit run-scoped --output-dir"
+        )
+    if not bool(getattr(args, "require_offload_roundtrip", False)):
+        raise SystemExit(
+            "--service-gate-evidence requires --require-offload-roundtrip"
+        )
+    if (
+        getattr(args, "workload", None) == "shared_flight"
+        and int(getattr(args, "max_num_seqs", 0) or 0) < 2
+    ):
+        raise SystemExit(
+            "--service-gate-evidence shared_flight requires --max-num-seqs >= 2"
+        )
+    prohibited = (
+        "smoke",
+        "expansion_sweep",
+        "trace_pair_diagnostic",
+    )
+    enabled_prohibited = [
+        flag for flag in prohibited if bool(getattr(args, flag, False))
+    ]
+    if enabled_prohibited:
+        raise SystemExit(
+            "--service-gate-evidence cannot be combined with: "
+            + ", ".join(enabled_prohibited)
         )
     return True
 
@@ -3685,6 +4062,8 @@ def main():
             manifest_path = _finalize_run_artifacts(args, status="passed")
             print(f"[bench] Manifest: {manifest_path}", flush=True)
         return
+
+    _validate_service_gate_evidence_args(args)
 
     evidence_gate = bool(
         args.require_offload_roundtrip or args.require_mlt_roundtrip

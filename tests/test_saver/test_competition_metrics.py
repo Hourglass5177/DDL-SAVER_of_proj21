@@ -18,6 +18,7 @@ from experiments.run_competition_metrics import (
     _exact_trace_replay_evidence,
     _parse_modes,
     _policy_attribution_evidence,
+    _performance_claim_eligible_single_result,
     _prepare_trace,
     _qualified_commit_evidence,
     _read_capacity_recovery_coverage,
@@ -69,6 +70,24 @@ def test_integer_boundary_uses_exponential_then_binary_and_confirms_edge():
     assert {1, 2, 4, 8, 16}.issubset({value for value, _ in calls})
     assert sum(value == 13 for value, _ in calls) == 3
     assert len(calls) < 16
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"diagnostic_only": True, "performance_claim_eligible": False},
+        {"diagnostic_only": True},
+        {"performance_claim_eligible": False},
+    ],
+)
+def test_formal_capacity_rejects_diagnostic_single_result(payload):
+    assert _performance_claim_eligible_single_result(payload) is False
+
+
+def test_formal_capacity_accepts_explicit_performance_result():
+    assert _performance_claim_eligible_single_result(
+        {"diagnostic_only": False, "performance_claim_eligible": True}
+    ) is True
 
 
 def test_integer_boundary_backs_off_when_edge_is_not_repeatable():

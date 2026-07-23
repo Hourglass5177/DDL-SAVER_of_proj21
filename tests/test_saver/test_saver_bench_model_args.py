@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import src.runtime.saver_bench as saver_bench
+import src.integration.vllm.saver_workload as saver_workload
 from src.runtime.saver_bench import (
     _build_server_cmd,
     _finalize_run_artifacts,
@@ -25,7 +26,9 @@ from src.integration.vllm.saver_workload import (
     SAVERWorkload,
     WorkloadPhase,
     build_multi_round_workload,
+    build_partial_prefix_workload,
     build_prefix_reuse_workload,
+    build_shared_flight_workload,
     build_tier_stress_workload,
     build_working_set_reuse_workload,
 )
@@ -154,6 +157,273 @@ def test_workload_passes_measured_cold_ttft_to_later_saver_requests(monkeypatch)
     assert received[1]["saver_recompute_cost_us"] == pytest.approx(20_000.0)
     assert received[1]["saver_recompute_tokens"] == 100
     assert result["recompute_calibration_samples"] == 1
+
+
+def test_service_gate_concurrent_phase_waits_for_both_requests_and_records_identity(
+    monkeypatch,
+):
+    workload = SAVERWorkload(
+        name="shared-flight",
+        target_prompt="target",
+        phases=[
+            WorkloadPhase("reference", ["target"], [1]),
+            WorkloadPhase(
+                "shared_recovery",
+                ["target", "target"],
+                [0, 0],
+                validate_output=True,
+                concurrent=True,
+            ),
+        ],
+    )
+    recovery_started: list[str] = []
+    both_recoveries_started = asyncio.Event()
+
+    async def fake_send_request(*_args, request_id=None, **_kwargs):
+        if request_id and request_id.startswith("shared_recovery"):
+            recovery_started.append(request_id)
+            if len(recovery_started) == 2:
+                both_recoveries_started.set()
+            await asyncio.wait_for(both_recoveries_started.wait(), timeout=0.2)
+        return {
+            "success": True,
+            "output_text": "same answer",
+            "cached_tokens": 32,
+            "prompt_tokens": 48,
+            "output_tokens": 8,
+            "ttft_s": 0.01,
+            "e2el_s": 0.02,
+            "request_id": request_id,
+            "response_request_id": request_id,
+            "request_id_match": request_id is not None,
+        }
+
+    class Metrics:
+        def record_request(self, **_kwargs):
+            return None
+
+    monkeypatch.setattr(saver_bench, "_send_request", fake_send_request)
+    result = asyncio.run(
+        _run_workload_phases(
+            None,
+            "http://unused",
+            workload,
+            "model",
+            8,
+            Metrics(),
+            service_gate_evidence=True,
+        )
+    )
+
+    evidence = result["service_gate_evidence"]
+    assert recovery_started == ["shared_recovery-0", "shared_recovery-1"]
+    assert result["validation"]["exact_match"] is True
+    assert evidence["same_boundary_exact"] is True
+    assert evidence["schema_version"] == 2
+    assert evidence["concurrent_request_count"] == 2
+    assert evidence["reference_cached_tokens"] == 32
+    assert evidence["reference_request_id"] == "reference-0"
+    assert evidence["recovery_request_ids"] == [
+        "shared_recovery-0",
+        "shared_recovery-1",
+    ]
+    assert "reference" not in evidence
+    assert "recovery" not in evidence
+    assert all(
+        item["request_id_match"] is True
+        for item in evidence["request_identity"]
+    )
+
+
+def test_send_request_rejects_mismatched_response_request_id():
+    class Response:
+        status = 200
+        headers = {"x-request-id": "wrong"}
+
+        def __init__(self):
+            self.content = self._lines()
+
+        async def _lines(self):
+            yield b"data: [DONE]\\n"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    class Session:
+        def post(self, *_args, **_kwargs):
+            return Response()
+
+    result = asyncio.run(
+        saver_bench._send_request(
+            Session(),
+            "http://unused",
+            "target",
+            8,
+            "model",
+            request_id="expected",
+        )
+    )
+
+    assert result["success"] is False
+    assert result["request_id"] == "expected"
+    assert result["response_request_id"] == "wrong"
+    assert result["request_id_match"] is False
+
+
+def test_service_gate_validation_is_diagnostic_saver_only():
+    args = SimpleNamespace(
+        service_gate_evidence=True,
+        connector_mode="saver-offload",
+        metrics_mode="diagnostic",
+        workload="shared_flight",
+        output_dir="/tmp/service-gate",
+        require_offload_roundtrip=True,
+        max_num_seqs=2,
+        smoke=False,
+        expansion_sweep=False,
+        trace_pair_diagnostic=False,
+    )
+
+    assert saver_bench._validate_service_gate_evidence_args(args) is True
+
+    args.metrics_mode = "summary"
+    with pytest.raises(SystemExit, match="--metrics-mode diagnostic"):
+        saver_bench._validate_service_gate_evidence_args(args)
+
+
+def test_service_gate_single_result_is_never_performance_eligible():
+    assert saver_bench._single_result_claim_status(
+        SimpleNamespace(service_gate_evidence=True)
+    ) == {
+        "diagnostic_only": True,
+        "performance_claim_eligible": False,
+        "performance_claim_ineligible_reason": (
+            "service-gate evidence workload is diagnostic-only"
+        ),
+    }
+    assert saver_bench._single_result_claim_status(
+        SimpleNamespace(service_gate_evidence=False)
+    )["performance_claim_eligible"] is True
+
+
+@pytest.mark.parametrize("workload", ["shared_flight", "partial_prefix"])
+def test_service_gate_workloads_cannot_enter_normal_measurement(workload):
+    args = SimpleNamespace(
+        service_gate_evidence=False,
+        service_gate_block_tokens=16,
+        workload=workload,
+    )
+
+    with pytest.raises(SystemExit, match="requires --service-gate-evidence"):
+        saver_bench._validate_service_gate_evidence_args(args)
+
+
+def test_partial_prefix_service_evidence_binds_exact_token_boundary(monkeypatch):
+    workload = SAVERWorkload(
+        name="partial-prefix",
+        target_prompt=[1, 2, 3, 4, 5],
+        phases=[
+            WorkloadPhase("primer", [[1, 2]], [0]),
+            WorkloadPhase("reference", [[1, 2, 3, 4, 5]], [1]),
+            WorkloadPhase(
+                "partial_recovery",
+                [[1, 2, 3, 4, 5]],
+                [1],
+                validate_output=True,
+            ),
+        ],
+    )
+
+    async def fake_send_request(*_args, prompt=None, request_id=None, **_kwargs):
+        # prompt is positional in the real call.
+        prompt_value = _args[2]
+        return {
+            "success": True,
+            "output_text": "same answer",
+            "cached_tokens": 0 if request_id == "primer-0" else 2,
+            "prompt_tokens": len(prompt_value),
+            "output_tokens": 2,
+            "ttft_s": 0.01,
+            "e2el_s": 0.02,
+            "request_id": request_id,
+            "response_request_id": request_id,
+            "request_id_match": True,
+        }
+
+    class Metrics:
+        def record_request(self, **_kwargs):
+            return None
+
+    monkeypatch.setattr(saver_bench, "_send_request", fake_send_request)
+    result = asyncio.run(
+        _run_workload_phases(
+            None,
+            "http://unused",
+            workload,
+            "model",
+            2,
+            Metrics(),
+            service_gate_evidence=True,
+            service_gate_block_tokens=2,
+        )
+    )
+
+    evidence = result["service_gate_evidence"]
+    boundary = evidence["token_boundary"]
+    assert evidence["primer_request_id"] == "primer-0"
+    assert boundary["block_tokens"] == 2
+    assert boundary["primer_token_count"] == 2
+    assert boundary["primer_token_ids_sha256"] == (
+        boundary["reference_prefix_token_ids_sha256"]
+    )
+    assert boundary["recovery_prefix_token_ids_sha256"] == [
+        boundary["primer_token_ids_sha256"]
+    ]
+
+
+def test_service_gate_server_uses_explicit_block_geometry():
+    command = _build_server_cmd(
+        model="Qwen/Qwen3-1.7B",
+        model_path="/models/qwen3-1.7b",
+        served_model_name="qwen-local",
+        port=18910,
+        max_model_len=1536,
+        gpu_util=0.65,
+        max_num_seqs=4,
+        connector_mode="saver-offload",
+        lmcache_cpu_gb=1.5,
+        wsl=False,
+        runtime_root="/tmp/service-gate",
+        block_size=16,
+    )
+
+    assert command[command.index("--block-size") + 1] == "16"
+
+
+def test_service_gate_rejects_normal_workload_or_missing_roundtrip():
+    args = SimpleNamespace(
+        service_gate_evidence=True,
+        connector_mode="saver-offload",
+        metrics_mode="diagnostic",
+        workload="tier_stress",
+        output_dir="/tmp/service-gate",
+        require_offload_roundtrip=True,
+        max_num_seqs=2,
+        smoke=False,
+        expansion_sweep=False,
+        trace_pair_diagnostic=False,
+    )
+
+    with pytest.raises(SystemExit, match="shared_flight"):
+        saver_bench._validate_service_gate_evidence_args(args)
+
+    args.workload = "partial_prefix"
+    args.require_offload_roundtrip = False
+    with pytest.raises(SystemExit, match="require-offload-roundtrip"):
+        saver_bench._validate_service_gate_evidence_args(args)
 
 
 def test_working_set_validation_checks_every_replayed_prefix(monkeypatch):
@@ -684,6 +954,58 @@ def test_tier_stress_has_gpu_resident_reference_before_pressure():
     assert workload.phases[1].prompts == workload.phases[0].prompts
     assert names.index("reference") < names.index("gpu_fill")
     assert names.index("reference") < names.index("recovery")
+
+
+def test_shared_flight_reuses_tier_pressure_and_only_final_phase_is_concurrent():
+    workload = build_shared_flight_workload(
+        model_id="Qwen/Qwen3-1.7B",
+        gpu_util=0.55,
+        context_len=1024,
+        cpu_capacity_gb=0.05,
+        seed=41,
+        gpu_blocks=256,
+    )
+
+    assert workload.name == "shared-flight"
+    assert [phase.name for phase in workload.phases[:-1]] == [
+        "warmup", "reference", "gpu_fill", "cpu_fill", "ssd_fill"
+    ]
+    recovery = workload.phases[-1]
+    assert recovery.name == "shared_recovery"
+    assert recovery.concurrent is True
+    assert recovery.validate_output is True
+    assert recovery.prompts == [workload.target_prompt, workload.target_prompt]
+
+
+def test_partial_prefix_uses_exact_token_ids_and_keeps_a_nonzero_tail(monkeypatch):
+    monkeypatch.setattr(
+        saver_workload,
+        "_require_exact_token_ids",
+        lambda _text: list(range(10_000)),
+    )
+    workload = build_partial_prefix_workload(
+        model_id="Qwen/Qwen3-1.7B",
+        gpu_util=0.55,
+        context_len=65,
+        cpu_capacity_gb=0.05,
+        seed=41,
+        gpu_blocks=256,
+    )
+
+    primer = workload.phases[0]
+    reference = workload.phases[1]
+    recovery = workload.phases[-1]
+    assert workload.name == "partial-prefix"
+    assert primer.name == "primer"
+    assert reference.name == "reference"
+    assert recovery.name == "partial_recovery"
+    assert isinstance(primer.prompts[0], list)
+    assert isinstance(reference.prompts[0], list)
+    assert reference.prompts[0] == recovery.prompts[0]
+    assert reference.prompts[0][:len(primer.prompts[0])] == primer.prompts[0]
+    assert len(primer.prompts[0]) % 16 == 0
+    assert len(reference.prompts[0]) % 16 != 0
+    assert len(primer.prompts[0]) < len(reference.prompts[0])
 
 
 @pytest.mark.parametrize(
