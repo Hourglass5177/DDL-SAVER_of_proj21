@@ -19,6 +19,10 @@ from experiments.run_native_data_gates import (
     _unsupported,
 )
 
+_PARTIAL_BYTES_PER_TOKEN = 147456
+_PARTIAL_BLOCK_TOKENS = 16
+_PARTIAL_BLOCK_BYTES = _PARTIAL_BYTES_PER_TOKEN * _PARTIAL_BLOCK_TOKENS
+
 
 def _result(
     *,
@@ -56,6 +60,8 @@ def _result(
             "metrics_run_id": "run-1",
             "metrics_git_commit": "abc123",
             "metrics_git_dirty": False,
+            "ablation": None,
+            "effective_policy_mode": "saver",
         },
         "phase": {"num_errors": 0},
         "validation": {
@@ -72,6 +78,38 @@ def _result(
         },
         "service_gate_evidence": service_gate_evidence or {},
     }
+
+
+def _partial_result(**kwargs):
+    """Construct the explicitly controlled-LRU partial service-gate fixture."""
+    result = _result(**kwargs)
+    block_tokens = _PARTIAL_BLOCK_TOKENS
+    context_len = 2048
+    reference_blocks = 127
+    reserved_blocks = 140
+    bytes_per_token = _PARTIAL_BYTES_PER_TOKEN
+    minimum_gib = (
+        reserved_blocks * block_tokens * bytes_per_token / 1024**3
+    )
+    effective_gib = max(0.25, minimum_gib)
+    result["config"].update(
+        {
+            "ablation": "no_ghost_ftrl",
+            "effective_policy_mode": "lru",
+            "context_len": context_len,
+            "lmcache_cpu_gb": effective_gib,
+            "service_gate_cpu_pool_requested_gib": 0.25,
+            "service_gate_cpu_pool_effective_gib": effective_gib,
+            "service_gate_cpu_pool_minimum_gib": minimum_gib,
+            "service_gate_cpu_pool_reference_blocks": reference_blocks,
+            "service_gate_cpu_pool_reserved_blocks": reserved_blocks,
+            "service_gate_cpu_pool_geometry_source": "local_huggingface_config",
+            "service_gate_cpu_pool_geometry_dtype": "bfloat16",
+            "service_gate_cpu_pool_geometry_bytes_per_token": bytes_per_token,
+            "service_gate_cpu_pool_geometry_block_tokens": block_tokens,
+        }
+    )
+    return result
 
 
 def _event(name, **fields):
@@ -212,6 +250,7 @@ def _partial_events(*, request_id="partial_recovery-0", include_gpu=True):
             success=True,
             job_id=7,
             completed_blocks=1,
+            completed_bytes=_PARTIAL_BLOCK_BYTES,
             completed_key_ids=["a"],
             timestamp_ns=20,
         ),
@@ -263,6 +302,35 @@ def _partial_events(*, request_id="partial_recovery-0", include_gpu=True):
                 timestamp_ns=31,
             )
         )
+    events.extend(
+        [
+            _event(
+                "ssd_store_published",
+                success=True,
+                key_id="a",
+                blocks=1,
+                bytes=_PARTIAL_BLOCK_BYTES,
+                timestamp_ns=5,
+            ),
+            _event(
+                "ssd_store_complete",
+                success=True,
+                job_id=3,
+                completed_blocks=1,
+                completed_bytes=_PARTIAL_BLOCK_BYTES,
+                completed_key_ids=["a"],
+                timestamp_ns=6,
+            ),
+            _event(
+                "promotion_flight_completed",
+                success=True,
+                job_id=7,
+                blocks=1,
+                completed_key_ids=["a"],
+                timestamp_ns=22,
+            ),
+        ]
+    )
     return events
 
 
@@ -1241,7 +1309,7 @@ def test_partial_prefix_derives_positions_and_identity_from_raw_events():
     service = _partial_client_facts()
 
     judged = _evaluate_partial_prefix(
-        _result(
+        _partial_result(
             external_tokens=16,
             reference_cached_tokens=16,
             service_gate_evidence=service,
@@ -1260,6 +1328,135 @@ def test_partial_prefix_derives_positions_and_identity_from_raw_events():
     assert evidence["request_id"] == "partial_recovery-0"
 
 
+def test_generic_gate_fixture_does_not_implicitly_claim_controlled_lru():
+    assert _result()["config"] == {
+        "connector_mode": "saver-offload",
+        "run_id": "run-1",
+        "metrics_run_id": "run-1",
+        "metrics_git_commit": "abc123",
+        "metrics_git_dirty": False,
+        "ablation": None,
+        "effective_policy_mode": "saver",
+    }
+    assert _partial_result()["config"]["effective_policy_mode"] == "lru"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing-field", "effective-below-minimum", "lmcache-mismatch", "bad-reserve"],
+)
+def test_partial_prefix_requires_recorded_cpu_budget_contract(mutation):
+    result = _partial_result(
+        external_tokens=16,
+        reference_cached_tokens=16,
+        service_gate_evidence=_partial_client_facts(),
+    )
+    config = result["config"]
+    if mutation == "missing-field":
+        config.pop("service_gate_cpu_pool_geometry_source")
+    elif mutation == "effective-below-minimum":
+        config["service_gate_cpu_pool_effective_gib"] = 0.01
+        config["lmcache_cpu_gb"] = 0.01
+    elif mutation == "lmcache-mismatch":
+        config["lmcache_cpu_gb"] += 0.1
+    else:
+        config["service_gate_cpu_pool_reserved_blocks"] = 127
+
+    judged = _evaluate_partial_prefix(
+        result, _partial_events(), [_partial_sample()]
+    )
+
+    assert judged["passed"] is False
+    assert (
+        "partial_cpu_pool_budget_fields_present"
+        if mutation == "missing-field"
+        else "partial_cpu_pool_budget_contract_valid"
+    ) in judged["failed_checks"]
+
+
+def test_partial_prefix_rejects_multiple_selected_keys_despite_matching_stages():
+    events = _partial_events()
+    truncation = events[0]
+    truncation["selected_key_ids"] = ["a", "b"]
+    load = next(event for event in events if event["event"] == "ssd_load_complete")
+    load.update(completed_key_ids=["a", "b"], completed_blocks=2)
+    gpu = next(
+        event for event in events if event["event"] == "promotion_gpu_load_completed"
+    )
+    gpu["completed_key_ids"] = ["a", "b"]
+    flight = next(
+        event
+        for event in events
+        if event["event"] == "promotion_flight_completed"
+    )
+    flight["completed_key_ids"] = ["a", "b"]
+    events.extend(
+        [
+            _event("ssd_store_published", success=True, key_id="b", blocks=1, timestamp_ns=5),
+            _event(
+                "ssd_store_complete",
+                success=True,
+                job_id=4,
+                completed_blocks=1,
+                completed_bytes=128,
+                completed_key_ids=["b"],
+                timestamp_ns=6,
+            ),
+        ]
+    )
+
+    judged = _evaluate_partial_prefix(
+        _partial_result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=_partial_client_facts(),
+        ),
+        events,
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert "unique_selected_block_key_contract" in judged["failed_checks"]
+
+
+def test_partial_prefix_rejects_job_and_flight_without_its_own_ssd_load():
+    events = _partial_events()
+    events.extend(
+        [
+            _event(
+                "promotion_job_completed",
+                success=True,
+                request_id="partial_recovery-0",
+                job_id=8,
+                blocks=1,
+                timestamp_ns=21,
+            ),
+            _event(
+                "promotion_flight_completed",
+                success=True,
+                job_id=8,
+                blocks=1,
+                completed_key_ids=["a"],
+                timestamp_ns=22,
+            ),
+        ]
+    )
+
+    judged = _evaluate_partial_prefix(
+        _partial_result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=_partial_client_facts(),
+        ),
+        events,
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert "one_physical_ssd_load_per_promotion_job" in judged["failed_checks"]
+    assert "unique_load_job_flight_binding" in judged["failed_checks"]
+
+
 @pytest.mark.parametrize(
     "mutation",
     ["missing-ledger", "duplicate-id", "wrong-phase", "detached-record"],
@@ -1276,7 +1473,7 @@ def test_partial_prefix_rejects_noncanonical_client_ledger(mutation):
         service["reference"] = dict(service["request_identity"][0])
 
     judged = _evaluate_partial_prefix(
-        _result(
+        _partial_result(
             external_tokens=16,
             reference_cached_tokens=16,
             service_gate_evidence=service,
@@ -1385,7 +1582,7 @@ def test_partial_prefix_rejects_client_response_request_id_mismatch():
 
 def test_partial_prefix_accepts_vllm_completion_request_id_wrapper():
     judged = _evaluate_partial_prefix(
-        _result(
+        _partial_result(
             external_tokens=16,
             reference_cached_tokens=16,
             service_gate_evidence=_partial_client_facts(),
@@ -1412,6 +1609,169 @@ def test_partial_prefix_rejects_candidate_without_actual_gpu_completion():
 
     assert judged["passed"] is False
     assert "truncation_reached_gpu" in judged["failed_checks"]
+
+
+def test_partial_prefix_requires_controlled_lru_eviction_profile():
+    result = _result(
+        external_tokens=16,
+        reference_cached_tokens=16,
+        service_gate_evidence=_partial_client_facts(),
+    )
+    result["config"]["ablation"] = None
+    result["config"]["effective_policy_mode"] = "saver"
+
+    judged = _evaluate_partial_prefix(
+        result,
+        _partial_events(),
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert "controlled_lru_eviction_profile" in judged["failed_checks"]
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing-publish", "missing-store", "store-after-load"],
+)
+def test_partial_prefix_requires_selected_key_store_before_load(mutation):
+    events = _partial_events()
+    if mutation == "missing-publish":
+        events = [
+            event
+            for event in events
+            if event.get("event") != "ssd_store_published"
+        ]
+    elif mutation == "missing-store":
+        events = [
+            event
+            for event in events
+            if event.get("event") != "ssd_store_complete"
+        ]
+    else:
+        next(
+            event
+            for event in events
+            if event.get("event") == "ssd_store_complete"
+        )["timestamp_ns"] = 21
+
+    judged = _evaluate_partial_prefix(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=_partial_client_facts(),
+        ),
+        events,
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert (
+        "selected_key_store_load_flight_gpu_causality"
+        in judged["failed_checks"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("event_name", "field", "value", "failed_check"),
+    [
+        (
+            "ssd_load_complete",
+            "completed_bytes",
+            0,
+            "physical_ssd_load_geometry_valid",
+        ),
+        (
+            "promotion_flight_completed",
+            "completed_key_ids",
+            ["other"],
+            "promotion_flight_geometry_valid",
+        ),
+        (
+            "promotion_gpu_load_completed",
+            "tokens",
+            0,
+            "gpu_completion_geometry_valid",
+        ),
+    ],
+)
+def test_partial_prefix_rejects_inconsistent_physical_stage_geometry(
+    event_name, field, value, failed_check
+):
+    events = _partial_events()
+    next(
+        event for event in events if event.get("event") == event_name
+    )[field] = value
+
+    judged = _evaluate_partial_prefix(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=_partial_client_facts(),
+        ),
+        events,
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert failed_check in judged["failed_checks"]
+
+
+@pytest.mark.parametrize(
+    ("event_name", "field"),
+    [
+        ("ssd_store_published", "bytes"),
+        ("ssd_store_complete", "completed_bytes"),
+        ("ssd_load_complete", "completed_bytes"),
+    ],
+)
+def test_partial_prefix_rejects_payload_bytes_that_disagree_with_geometry(
+    event_name, field
+):
+    events = _partial_events()
+    next(
+        event for event in events if event.get("event") == event_name
+    )[field] = _PARTIAL_BLOCK_BYTES - 1
+
+    judged = _evaluate_partial_prefix(
+        _partial_result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=_partial_client_facts(),
+        ),
+        events,
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert (
+        "selected_payload_bytes_match_recorded_geometry"
+        in judged["failed_checks"]
+    )
+
+
+def test_partial_prefix_rejects_missing_promotion_flight_completion():
+    events = [
+        event
+        for event in _partial_events()
+        if event.get("event") != "promotion_flight_completed"
+    ]
+
+    judged = _evaluate_partial_prefix(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=_partial_client_facts(),
+        ),
+        events,
+        [_partial_sample()],
+    )
+
+    assert judged["passed"] is False
+    assert (
+        "one_job_and_flight_completion_per_job"
+        in judged["failed_checks"]
+    )
 
 
 def test_partial_prefix_rejects_selected_position_without_matching_gpu_position():
@@ -1475,6 +1835,7 @@ def test_partial_command_uses_bounded_reserve_with_ordinary_roundtrip_gate(
     assert command[command.index("--promotion-reserve-ratio") + 1] == "0.001"
     assert "--require-offload-roundtrip" in command
     assert command[command.index("--workload") + 1] == "partial_prefix"
+    assert command[command.index("--ablation") + 1] == "no_ghost_ftrl"
     assert "--service-gate-evidence" in command
     assert command[command.index("--service-gate-block-tokens") + 1] == "16"
 
@@ -1504,7 +1865,10 @@ def test_partial_prefix_rejects_ssd_read_after_gpu_completion():
     )
 
     assert judged["passed"] is False
-    assert "physical_ssd_load_precedes_gpu_completion" in judged["failed_checks"]
+    assert (
+        "selected_key_store_load_flight_gpu_causality"
+        in judged["failed_checks"]
+    )
 
 
 def test_shared_flight_requires_client_facts_even_when_raw_events_exist():

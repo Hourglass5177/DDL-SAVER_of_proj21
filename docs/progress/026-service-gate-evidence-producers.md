@@ -43,14 +43,18 @@
 - 通过本地真实tokenizer构造token-ID prompt；tokenizer不可用时失败，不做字符估算。
 - primer固定为一个完整逻辑block；显式block size同时传给vLLM和workload，full prompt包含
   多个完整block和非零开放tail。
+- 固定受控`no_ghost_ftrl`/LRU驱逐profile，并按真实KV geometry只为该诊断补足完整reference
+  的CPU容量；结果记录requested/effective/minimum CPU预算与有效policy mode。
 - 顺序为`primer -> full reference -> 三级压力 -> full recovery`，reference与recovery都只从
   同一个完整block开始复用。
 - manager按vLLM prefix lookup顺序记录候选逻辑位置，在GPU `complete_load`成功后记录实际
   完成位置，并在请求结束后发布只读状态快照。
-- 判定器要求候选和完成位置均从0连续、首个重算位置紧随其后，并对账SSD job/key、
-  external tokens、prompt边界、API cached tokens和输出摘要。
+- 判定器要求同一selected key先SSD publication/complete，再沿SSD load→job→flight→GPU
+  完成；候选和完成位置均从0连续、首个重算位置紧随其后，并对账block/byte/token、SSD
+  job/key、external tokens、prompt边界、API cached tokens和输出摘要。
 - primer token-ID摘要必须等于reference/recovery对应前缀摘要；请求样本按
   `rid + phase + prompt_tokens + cached_tokens`绑定，phase只能取该workload的精确枚举。
+- 该资格只证明主数据面在受控LRU下的partial SSD恢复，不证明默认SAVER策略会驱逐热prefix。
 
 ## 不变量
 
@@ -69,13 +73,11 @@
 ```bash
 python -m pytest \
   tests/test_saver/test_native_data_gates.py \
-  tests/test_saver/test_saver_bench_model_args.py \
-  tests/test_saver/test_offloading_policy.py \
-  tests/test_saver/test_offloading_ssd_tier.py -q
-# 228 passed
+  tests/test_saver/test_saver_bench_model_args.py -q
+# 202 passed
 
 python -m pytest tests/test_saver -q
-# 605 passed
+# 695 passed
 
 python -m compileall -q \
   src/integration/vllm/offloading \
@@ -91,9 +93,9 @@ git diff --check
 
 测试覆盖请求账本缺失/重复/脱离、精确phase、token摘要错配、请求ID错配及vLLM `cmpl-`
 包装、候选位置未实际GPU完成、中间洞、逆因果、重复物理读、缺消费者GPU完成、旧零快照
-覆盖新泄漏、后台write与promotion read区分、顶层性能隔离声明以及普通benchmark误用入口。
-未参与实现的auditor用脱离账本、模糊phase、错误token摘要和反转性能资格字段构造反例；修复
-后三轮审计未发现P0/P1/P2，最终审计聚焦集合为320项。
+覆盖新泄漏、后台write与promotion read区分、顶层性能隔离声明、普通benchmark误用入口、
+phantom job、单block多key和错误物理bytes。未参与实现的auditor先发现Qwen3-4B旧geometry
+低估、job/load/key假阳性和payload bytes未对账；修复后最终复核未发现遗留P0/P1/P2。
 
 ## 证据边界与下一步
 

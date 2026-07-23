@@ -29,6 +29,7 @@ import base64
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -79,6 +80,133 @@ from src.integration.vllm.metrics import SAVERMetricsCollector
 from src.runtime.adaptive_trace import load_trace
 
 
+def _effective_policy_mode(
+    connector_mode: str | None, ablation: str | None
+) -> str | None:
+    """Return the policy mode owned by the primary SAVER offload path.
+
+    Other connectors do not implement this public SAVER policy contract, so
+    their result artifacts must not imply a SAVER or LRU policy mode.
+    """
+    if connector_mode != "saver-offload":
+        return None
+    return "lru" if ablation == "no_ghost_ftrl" else "saver"
+
+
+def _single_result_policy_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Build the policy fields persisted in ``single_result.config``."""
+    ablation = getattr(args, "ablation", None)
+    return {
+        "ablation": ablation,
+        "effective_policy_mode": _effective_policy_mode(
+            getattr(args, "connector_mode", None), ablation
+        ),
+    }
+
+
+def _configure_partial_prefix_cpu_pool(
+    args: argparse.Namespace, model_params: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Reserve CPU capacity for the exact partial-prefix service-gate source.
+
+    The gate first has to publish every complete block of its full reference
+    prompt.  Its ``context_len`` is therefore an input to a capacity contract,
+    not merely a pressure hint.  This adjustment is deliberately limited to
+    the diagnostic partial-prefix gate; normal, shared-flight, and performance
+    runs retain their requested CPU budget unchanged.
+    """
+    if not (
+        bool(getattr(args, "service_gate_evidence", False))
+        and getattr(args, "workload", None) == "partial_prefix"
+    ):
+        return None
+
+    geometry_source = model_params.get("geometry_source")
+    if geometry_source != "local_huggingface_config":
+        raise ValueError(
+            "partial-prefix service gate requires KV geometry parsed from "
+            "the served local HuggingFace config"
+        )
+    bytes_per_token = int(model_params.get("bytes_per_token", 0) or 0)
+    geometry_dtype = str(model_params.get("geometry_dtype", "") or "")
+    if bytes_per_token <= 0 or geometry_dtype not in {
+        "float16",
+        "bfloat16",
+        "float32",
+    }:
+        raise ValueError("partial-prefix service gate has invalid KV geometry")
+
+    block_tokens = int(getattr(args, "service_gate_block_tokens", 16) or 16)
+    if block_tokens <= 0:
+        raise ValueError("partial-prefix service gate needs a positive block size")
+    reference_tokens = max(
+        int(getattr(args, "context_len", 0) or 0), block_tokens * 3 + 1
+    )
+    # Keep the workload builder's non-empty tail rule exactly aligned here.
+    if reference_tokens % block_tokens == 0:
+        reference_tokens -= 1
+    reference_blocks = reference_tokens // block_tokens
+    if reference_blocks < 2:
+        raise ValueError("partial-prefix service gate needs two complete blocks")
+    reserved_blocks = max(
+        reference_blocks + 8, math.ceil(reference_blocks * 1.10)
+    )
+    minimum_gib = (
+        reserved_blocks
+        * block_tokens
+        * bytes_per_token
+        / 1024**3
+    )
+    previous_budget = getattr(args, "_partial_prefix_cpu_pool", None)
+    requested_gib = float(
+        previous_budget.get("requested_gib")
+        if isinstance(previous_budget, dict)
+        and previous_budget.get("requested_gib") is not None
+        else getattr(args, "lmcache_cpu_gb", 0.0) or 0.0
+    )
+    if not math.isfinite(requested_gib) or requested_gib < 0:
+        raise ValueError("partial-prefix service gate has invalid CPU budget")
+    effective_gib = max(requested_gib, minimum_gib)
+    args.lmcache_cpu_gb = effective_gib
+    budget = {
+        "requested_gib": requested_gib,
+        "effective_gib": effective_gib,
+        "minimum_gib": minimum_gib,
+        "reference_blocks": reference_blocks,
+        "reserved_blocks": reserved_blocks,
+        "geometry_source": geometry_source,
+        "geometry_dtype": geometry_dtype,
+        "geometry_bytes_per_token": bytes_per_token,
+        "geometry_block_tokens": block_tokens,
+    }
+    args._partial_prefix_cpu_pool = budget
+    return budget
+
+
+def _single_result_partial_prefix_cpu_config(
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Expose partial-prefix gate CPU budgeting without labeling other runs."""
+    budget = getattr(args, "_partial_prefix_cpu_pool", None)
+    if not isinstance(budget, dict):
+        budget = {}
+    return {
+        "service_gate_cpu_pool_requested_gib": budget.get("requested_gib"),
+        "service_gate_cpu_pool_effective_gib": budget.get("effective_gib"),
+        "service_gate_cpu_pool_minimum_gib": budget.get("minimum_gib"),
+        "service_gate_cpu_pool_reference_blocks": budget.get("reference_blocks"),
+        "service_gate_cpu_pool_reserved_blocks": budget.get("reserved_blocks"),
+        "service_gate_cpu_pool_geometry_source": budget.get("geometry_source"),
+        "service_gate_cpu_pool_geometry_dtype": budget.get("geometry_dtype"),
+        "service_gate_cpu_pool_geometry_bytes_per_token": budget.get(
+            "geometry_bytes_per_token"
+        ),
+        "service_gate_cpu_pool_geometry_block_tokens": budget.get(
+            "geometry_block_tokens"
+        ),
+    }
+
+
 # ═══════════════════════════════════════════════════════════════════
 # GPU / model parameter table (replaces hardcoded constants)
 # ═══════════════════════════════════════════════════════════════════
@@ -102,8 +230,8 @@ _MODEL_BYTES_PER_TOKEN: dict[str, dict[str, Any]] = {
         "model_mib": 8192,
         "num_layers": 36,
         "num_kv_heads": 8,   # GQA: 8 KV heads for 32 attn heads
-        "head_dim": 80,       # hidden_size=2560
-        "bytes_per_token": 36 * 8 * 80 * 2 * 2,   # 90 KB/tok
+        "head_dim": 128,      # Explicit Qwen3 attention head dimension
+        "bytes_per_token": 36 * 8 * 128 * 2 * 2,
     },
 }
 
@@ -173,16 +301,78 @@ def _infer_model_params_from_config(model_ref: str) -> dict[str, Any] | None:
         if head_dim is None:
             head_dim = int(getattr(cfg, "hidden_size")) // max(1, num_heads)
         head_dim = int(head_dim)
+        raw_dtype = str(getattr(cfg, "torch_dtype", "") or "")
+        kv_dtype = raw_dtype.removeprefix("torch.").lower()
+        kv_element_bytes = {
+            "float16": 2,
+            "bfloat16": 2,
+            "float32": 4,
+        }.get(kv_dtype, 2)
         model_mib = _sum_local_weight_mib(model_ref)
         return {
             "model_mib": model_mib,
             "num_layers": num_layers,
             "num_kv_heads": num_kv_heads,
             "head_dim": head_dim,
-            "bytes_per_token": num_layers * num_kv_heads * head_dim * 2 * 2,
+            "bytes_per_token": (
+                num_layers * num_kv_heads * head_dim * 2 * kv_element_bytes
+            ),
+            "kv_dtype": kv_dtype,
+            "kv_element_bytes": kv_element_bytes,
+            "geometry_source": "local_huggingface_config",
+            "geometry_dtype": kv_dtype,
+            "model_size_source": (
+                "local_weight_files" if model_mib > 0 else "unknown"
+            ),
         }
     except Exception:
         return None
+
+
+def _partial_prefix_service_kv_geometry(model_path: str) -> dict[str, Any]:
+    """Resolve the service-gate KV geometry from the actual served model.
+
+    A partial-prefix CPU-capacity gate cannot borrow a benchmark YAML estimate:
+    a stale head dimension would under-provision the primary tier and make a
+    later SSD failure look like a data-path result.  Only the local model
+    configuration supplied to vLLM is accepted here.
+    """
+    geometry = _infer_model_params_from_config(model_path)
+    if geometry is None:
+        raise ValueError(
+            "partial-prefix service gate cannot parse reliable KV geometry "
+            f"from served local model config: {model_path!r}"
+        )
+    try:
+        num_layers = int(geometry["num_layers"])
+        num_kv_heads = int(geometry["num_kv_heads"])
+        head_dim = int(geometry["head_dim"])
+        bytes_per_token = int(geometry["bytes_per_token"])
+        kv_dtype = str(geometry["kv_dtype"])
+        kv_element_bytes = int(geometry["kv_element_bytes"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(
+            "partial-prefix service gate received incomplete KV geometry "
+            "from the served local model config"
+        ) from exc
+    expected_bytes_per_token = (
+        num_layers * num_kv_heads * head_dim * 2 * kv_element_bytes
+    )
+    if min(num_layers, num_kv_heads, head_dim, bytes_per_token) <= 0 or (
+        bytes_per_token != expected_bytes_per_token
+    ) or (
+        (kv_dtype, kv_element_bytes)
+        not in {("float16", 2), ("bfloat16", 2), ("float32", 4)}
+    ):
+        raise ValueError(
+            "partial-prefix service gate received inconsistent KV geometry "
+            "from the served local model config"
+        )
+    return {
+        **geometry,
+        "geometry_source": "local_huggingface_config",
+        "geometry_dtype": kv_dtype,
+    }
 
 
 def _model_params(
@@ -190,31 +380,57 @@ def _model_params(
     yaml_model_params: dict | None = None,
     model_path: str | None = None,
 ) -> dict:
-    """Look up model parameters from YAML config first, then hardcoded table.
+    """Resolve model geometry, preferring the model actually served by vLLM.
 
     Canonicalises model_id to handle HF-format names ('Qwen/Qwen3-4B'),
     local paths, and HF cache snapshots ('...models--Qwen--Qwen3-4B/...').
+    YAML/static entries are fallback estimates only and must not override a
+    local model revision's explicit attention geometry.
     """
     candidates = _model_key_candidates(model_id, model_path)
+    configured: dict[str, Any] | None = None
+    configured_source = ""
     if yaml_model_params:
         for key, params in yaml_model_params.items():
             if _model_key_matches(str(key), candidates):
-                return params
-    for key, params in _MODEL_BYTES_PER_TOKEN.items():
-        if _model_key_matches(str(key), candidates):
-            return params
+                configured = dict(params)
+                configured_source = "benchmark_yaml"
+                break
+    if configured is None:
+        for key, params in _MODEL_BYTES_PER_TOKEN.items():
+            if _model_key_matches(str(key), candidates):
+                configured = dict(params)
+                configured_source = "builtin_fallback"
+                break
+
     for ref in (model_path, model_id):
         if ref:
             inferred = _infer_model_params_from_config(str(ref))
             if inferred:
                 if inferred.get("model_mib", 0) <= 0:
-                    print(
-                        f"[WARNING] inferred KV geometry for {model_id}, "
-                        "but model weight size is unknown; set model_params.model_mib "
-                        "for accurate capacity estimates.",
-                        file=sys.stderr,
+                    configured_model_mib = int(
+                        (configured or {}).get("model_mib", 0) or 0
                     )
+                    if configured_model_mib > 0:
+                        inferred["model_mib"] = configured_model_mib
+                        inferred["model_size_source"] = (
+                            f"{configured_source}_estimate"
+                        )
+                    else:
+                        print(
+                            f"[WARNING] inferred KV geometry for {model_id}, "
+                            "but model weight size is unknown; set "
+                            "model_params.model_mib for accurate capacity estimates.",
+                            file=sys.stderr,
+                        )
                 return inferred
+
+    if configured is not None:
+        configured.setdefault("geometry_source", configured_source)
+        configured.setdefault("geometry_dtype", "float16_or_bfloat16_assumed")
+        configured.setdefault("model_size_source", f"{configured_source}_estimate")
+        return configured
+
     raise ValueError(
         f"Unknown model geometry for {model_id!r}. Add an exact model_params "
         "entry to the benchmark config or provide a local HuggingFace model "
@@ -726,7 +942,9 @@ def _build_server_cmd(
                 "native_cpu_ops": native_cpu_ops,
                 "mlt_staging_pool_bytes": int(mlt_staging_pool_mb * 1024 ** 2),
                 "eviction_policy": "lru",
-                "policy_mode": "lru" if ablation == "no_ghost_ftrl" else "saver",
+                "policy_mode": _effective_policy_mode(
+                    connector_mode, ablation
+                ),
                 "admission_enabled": ablation != "no_admission",
                 "metrics_dir": str(root / "metrics"),
                 "metrics_run_id": root.name,
@@ -847,6 +1065,13 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     model_path = _resolve_model_path(args)
     served_model_name = _served_model_name(args)
     mp = _model_params(args.model, model_params_yaml, model_path=model_path)
+    if (
+        bool(getattr(args, "service_gate_evidence", False))
+        and getattr(args, "workload", None) == "partial_prefix"
+    ):
+        _configure_partial_prefix_cpu_pool(
+            args, _partial_prefix_service_kv_geometry(model_path)
+        )
     run_id = f"{time.time_ns()}-p{os.getpid()}-port{args.port}"
     runtime_parent = Path(
         getattr(args, "runtime_parent", None)
@@ -3175,6 +3400,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "max_model_len": args.max_model_len,
             "max_num_seqs": args.max_num_seqs,
             "lmcache_cpu_gb": args.lmcache_cpu_gb,
+            **_single_result_partial_prefix_cpu_config(args),
             "saver_ssd_gb": getattr(args, "saver_ssd_gb", None),
             "saver_store_admission_mode": getattr(
                 args, "_saver_store_admission_mode", None
@@ -3190,6 +3416,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
                 args, "saver_backing_max_inflight_jobs", 1
             ),
             "connector_mode": args.connector_mode,
+            **_single_result_policy_config(args),
             "compression_requested": False,
             "compression_preset": "none",
             "compression_effective": "none",
@@ -4126,6 +4353,16 @@ def _validate_service_gate_evidence_args(args: argparse.Namespace) -> bool:
     ):
         raise SystemExit(
             "--service-gate-evidence shared_flight requires --max-num-seqs >= 2"
+        )
+    ablation = getattr(args, "ablation", None)
+    if workload == "partial_prefix" and ablation != "no_ghost_ftrl":
+        raise SystemExit(
+            "--service-gate-evidence partial_prefix requires "
+            "--ablation no_ghost_ftrl"
+        )
+    if workload == "shared_flight" and ablation is not None:
+        raise SystemExit(
+            "--service-gate-evidence shared_flight requires no --ablation"
         )
     prohibited = (
         "smoke",

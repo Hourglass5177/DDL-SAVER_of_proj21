@@ -290,11 +290,117 @@ consumer为`shared_recovery-1`，canonical/reported/direct GPU token均为128，
 独立auditor依次发现并推动闭合了重复flight终态、GPU block/token对账和冗余计数源分裂
 三项P2；最终定向复核确认其余相关项无未闭合P0/P1/P2。
 
+## Shared-flight最终资格
+
+提交`da522197fd35c6f0005472aec83ca9c192c9c522`在原生Linux clean detached worktree只
+重跑一次shared-flight并通过。工件：
+
+```text
+/root/autodl-tmp/proj21-evidence/native-p6-shared-flight-da52219/
+```
+
+Manifest共509行，文件自身SHA256为
+`1f77928315e3a096f7318f05a187999fd0f184dddf37fff53e35374b172ac96c`。
+outer/gate status均为`passed`，全部检查为true，run为clean commit、零请求错误、exact：
+
+- 普通三级资格同时成立：demote=393、promote=8、physical external-hit tokens=128，
+  SSD write/read bytes分别为927203328/18874368；
+- 两个并发恢复请求加入同一个8-block job，每个shared key只有一次physical SSD read；
+- 两个consumer均完成同一job；`shared_recovery-0`完成唯一一次完整128-token H2D，
+  `shared_recovery-1`在恢复后结束并归类为GPU-resident reuse，不另算external hit；
+- canonical ledger、service兼容计数和GPU completion均为128 tokens，最终promotion/read/
+  staging状态为零；剩余95个active write refs属于普通后台backing，不是promotion泄漏；
+- runner清理记录位于该clean worktree的
+  `tmp/saver_runtime/1784828193661330437-p23305-port19320/shared_mmap_cleanup.json`，
+  只归属本run的一个mmap，`removed`包含该路径且`errors=[]`；运行后无残留服务进程。
+
+该结果证明当前单GPU、单模型、两个consumer的共享恢复功能资格，不是并发吞吐、容量或
+性能收益结论。
+
+## Partial-prefix首轮真实失败
+
+在相同`da52219` clean detached worktree只运行一次partial-prefix，工件：
+
+```text
+/root/autodl-tmp/proj21-evidence/native-p6-partial-prefix-da52219/
+```
+
+Manifest共502行，文件自身SHA256为
+`6ea76a8a78a1852569493f01b629595188fec9ddca0a88a6c800b7af43dab618`。
+请求层18/18成功且reference/recovery exact，但ordinary roundtrip资格正确失败：
+`ssd_promote_blocks=0`、`ssd_gpu_load_completed_blocks=0`、
+`same_key_three_tier_roundtrip=0`、`ssd_read_bytes=0`。
+
+原始事件证明这不是evaluator假阴性：
+
+- 16-token primer的canonical key为
+  `dc30c966ab75a6916af45b22299987e65a698276f02e359ea0661dbc52359100:g0`，
+  已以1 block/2359296 bytes完成SSD backing publication；
+- reference为2047 tokens并从该primer获得16 cached tokens；压力阶段发生481个
+  GPU→CPU block、481个SSD publication和368次CPU eviction；
+- 上述368次eviction从未选择primer key。recovery唯一正`external_lookup`直接返回
+  CPU primary ready=1 block/16 tokens，随后只有一次CPU→GPU完成；
+- 没有`ssd_load_complete`、SSD→CPU、promotion flight或SSD GPU completion事件，
+  `ssd_read_bytes=0`；因此exact只能证明CPU命中后的开放tail重算正确，不能证明partial
+  SSD恢复。
+
+根因是现有workload先以primer/reference两次访问目标，使在线策略合理保留这个热块；增加
+普通冷filler不会确定性地把它驱逐到SSD-only。进一步对账发现0.25 GiB CPU池也小于
+2047-token reference的完整KV工作集：reference新增126个suffix key虽被admission接受，但与
+481个SSD publication的key集合交集为0，未形成至少两个连续可扫描的secondary key。
+
+架构审查比较了受控LRU、定向CPU eviction hook和跨服务restart三种方案，选择风险最低的
+受控LRU：现有`no_ghost_ftrl`只把主`saver-offload`的policy mode切为LRU，不修改完整块、
+SSD事务、promotion、refcount或CPU/GPU copy。定向hook会触碰受保护生命周期，restart则需要
+双run证据且偏离同服务partial目标，均不用于本轮。
+
+当前本地修复：
+
+- partial命令显式加入`--ablation no_ghost_ftrl`；service-gate preflight锁定
+  partial=LRU、shared-flight=默认SAVER，禁止其他组合；
+- 云端实际加载Qwen3-4B配置经只读核对为36层、8个KV head、`head_dim=128`、BF16，即
+  147456 bytes/token和2359296 bytes/16-token block；仓库旧`head_dim=80`/
+  92160 bytes/token会把容量低估37.5%，现已修正fallback并让本地实际配置优先；
+- runner用实际served model配置计算完整reference blocks和小幅安全余量，只为partial
+  diagnostic把CPU池从请求的0.25 GiB提高到至少0.3076171875 GiB；single result记录
+  requested/effective/minimum、reference/reserved blocks、geometry来源/dtype、
+  ablation和effective policy mode；
+- evaluator要求同一selected key在恢复前完成SSD publication/complete，随后沿
+  SSD load→job→flight→GPU完成，并严格对账唯一job/load/flight、一次物理读、key、
+  block/token/position、完整块物理bytes、external counter和最终零状态；
+- CPU ready、全局SSD写入、exact、错key、重复/缺失flight或事后store均不能通过。
+
+独立auditor先后发现并推动闭合三个提交阻塞：旧YAML/static geometry绕过本地模型配置；
+额外job无自身SSD load或单block携带多个key仍可假通过；CPU预算虽自洽但publish/store/load
+物理bytes未与geometry对账。phantom job、1-block/2-key及三种错bytes反例现均fail closed。
+最终只读复核未发现遗留P0/P1/P2。
+
+本地最终验证：
+
+```text
+python -m pytest tests/test_saver/test_native_data_gates.py \
+  tests/test_saver/test_saver_bench_model_args.py -q
+# 202 passed
+
+python -m pytest tests/test_saver -q
+# 695 passed
+
+python -m compileall -q experiments/run_native_data_gates.py \
+  src/runtime/saver_bench.py
+git diff --check
+# 均通过
+```
+
+该方案只准备证明主数据面在受控LRU profile下的partial SSD恢复，不证明默认SAVER策略会驱逐
+该热prefix，也不构成性能结论。原失败门禁必须等本地全量回归和独立审计后才能再跑一次；
+不得放宽断言、手填position、把SSD backing等同load或无限增加filler。v2 trace继续冻结。
+
 ## 停止条件与下一步
 
 1. 实现和persistence已形成可回溯提交并推送`gzy`。
 2. expected-fault已在`4ac882f`通过，禁止重复运行。
-3. shared-flight本地回归和审计已完成；下一条唯一任务是提交、推送，然后在新commit的
-   clean detached worktree只重跑一次`shared-flight`；通过后才运行`partial-prefix`。
-4. 以上全部通过后只运行一次锁定v2 trace低压力connectivity。
-5. 任一原生门禁失败立即停止后续步骤、保留工件并回到根因修复；禁止转入最终性能测试。
+3. shared-flight已在`da52219`通过，禁止重复运行。
+4. partial-prefix首轮在`da52219`真实失败；受控LRU、动态CPU容量和严格物理血缘已本地实现，
+   当前唯一任务是完成全量回归/独立审计并形成新提交，再只重跑一次原失败门禁。
+5. partial-prefix通过后才运行一次锁定v2 trace低压力connectivity。
+6. 任一原生门禁失败立即停止后续步骤、保留工件并回到根因修复；禁止转入最终性能测试。

@@ -30,8 +30,8 @@ model_params:
     model_mib: 8192
     num_layers: 36
     num_kv_heads: 8
-    head_dim: 80
-    bytes_per_token: 92160    # 36×8×80×2×2
+    head_dim: 128
+    bytes_per_token: 147456   # 36×8×128×2×2
 
 # ── SAVER策略引擎参数（可覆盖默认值）──
 saver_params:

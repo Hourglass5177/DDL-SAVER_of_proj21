@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -889,12 +890,12 @@ def _evaluate_partial_prefix(
         int(value) for value in completion.get("completed_logical_positions", [])
     ]
     completed_tokens = int(completion.get("tokens", 0) or 0)
-    completed_keys = (
-        set(_key_ids(completion, "completed_key_ids")) if completion else set()
+    completed_key_ids = (
+        _key_ids(completion, "completed_key_ids") if completion else []
     )
-    selected_keys = (
-        set(_key_ids(truncation, "selected_key_ids")) if truncation else set()
-    )
+    completed_keys = set(completed_key_ids)
+    selected_key_ids = _key_ids(truncation, "selected_key_ids") if truncation else []
+    selected_keys = set(selected_key_ids)
     job_events = [
         event
         for event in events
@@ -912,26 +913,274 @@ def _evaluate_partial_prefix(
         and event.get("job_id") is not None
         and int(event["job_id"]) in job_ids
     ]
+    load_key_counts: dict[str, int] = {}
+    for event in load_events:
+        for key in _key_ids(event, "completed_key_ids"):
+            load_key_counts[key] = load_key_counts.get(key, 0) + 1
     physical_keys = {
         key
         for event in load_events
         for key in _key_ids(event, "completed_key_ids")
     }
+    store_events = [
+        event
+        for event in events
+        if event.get("event") == "ssd_store_complete"
+        and event.get("success") is True
+    ]
+    published_events = [
+        event
+        for event in events
+        if event.get("event") == "ssd_store_published"
+        and event.get("success") is True
+        and str(event.get("key_id", ""))
+    ]
+    flight_events = [
+        event
+        for event in events
+        if event.get("event") == "promotion_flight_completed"
+        and event.get("success") is True
+        and event.get("job_id") is not None
+        and int(event["job_id"]) in job_ids
+    ]
+    job_events_by_id = {
+        job_id: [
+            event for event in job_events if int(event["job_id"]) == job_id
+        ]
+        for job_id in job_ids
+    }
+    load_events_by_job = {
+        job_id: [
+            event for event in load_events if int(event["job_id"]) == job_id
+        ]
+        for job_id in job_ids
+    }
+    flight_events_by_job = {
+        job_id: [
+            event for event in flight_events if int(event["job_id"]) == job_id
+        ]
+        for job_id in job_ids
+    }
+    single_job_id = next(iter(job_ids)) if len(job_ids) == 1 else None
+    single_job = (
+        job_events_by_id[single_job_id][0]
+        if single_job_id is not None
+        and len(job_events_by_id[single_job_id]) == 1
+        else {}
+    )
+    single_load = (
+        load_events_by_job[single_job_id][0]
+        if single_job_id is not None
+        and len(load_events_by_job[single_job_id]) == 1
+        else {}
+    )
+    single_flight = (
+        flight_events_by_job[single_job_id][0]
+        if single_job_id is not None
+        and len(flight_events_by_job[single_job_id]) == 1
+        else {}
+    )
+    load_key_ids = _key_ids(single_load, "completed_key_ids")
+    flight_key_ids = _key_ids(single_flight, "completed_key_ids")
+    load_keys = set(load_key_ids)
+    flight_keys = set(flight_key_ids)
+    # promotion_job_completed has no key-id field in the vLLM adapter.  Once
+    # one load is bound to one job, that load is the job's auditable key set.
+    direct_job_keys = set(_key_ids(single_job, "completed_key_ids"))
+    job_keys = direct_job_keys or load_keys
+    job_key_source = (
+        "promotion_job_completed"
+        if direct_job_keys
+        else "unique_bound_ssd_load"
+    )
     completion_ns = int(completion.get("timestamp_ns", 0) or 0)
-    causal_load = bool(load_events) and all(
-        any(
-            int(job.get("job_id")) == int(load.get("job_id"))
-            and 0 < int(load.get("timestamp_ns", 0) or 0)
-            <= int(job.get("timestamp_ns", 0) or 0)
-            <= completion_ns
-            for job in job_events
+    selected_block_key_contract = (
+        selected_blocks == 1
+        and selected_positions == [0]
+        and len(selected_key_ids) == 1
+        and len(selected_keys) == 1
+    )
+    one_terminal_event_per_job = bool(job_ids) and all(
+        len(job_events_by_id[job_id]) == 1
+        and len(flight_events_by_job[job_id]) == 1
+        for job_id in job_ids
+    )
+    one_physical_load_per_job = bool(job_ids) and all(
+        len(load_events_by_job[job_id]) == 1 for job_id in job_ids
+    )
+    unique_load_job_flight_binding = (
+        len(job_ids) == 1
+        and one_terminal_event_per_job
+        and one_physical_load_per_job
+    )
+    load_geometry_valid = bool(single_load) and (
+        int(single_load.get("completed_blocks", 0) or 0) == selected_blocks
+        and int(single_load.get("completed_bytes", 0) or 0) > 0
+        and len(load_key_ids) == selected_blocks
+        and load_keys == selected_keys
+    )
+    job_geometry_valid = bool(single_job) and (
+        int(single_job.get("blocks", 0) or 0) == selected_blocks
+        and job_keys == selected_keys
+    )
+    flight_geometry_valid = bool(single_flight) and (
+        int(single_flight.get("blocks", 0) or 0) == selected_blocks
+        and len(flight_key_ids) == selected_blocks
+        and flight_keys == selected_keys
+    )
+    load_job_flight_causality = bool(
+        unique_load_job_flight_binding
+        and single_load
+        and single_job
+        and single_flight
+        and int(single_load.get("timestamp_ns", 0) or 0)
+        <= int(single_job.get("timestamp_ns", 0) or 0)
+        <= int(single_flight.get("timestamp_ns", 0) or 0)
+        <= completion_ns
+    )
+    selected_key = next(iter(selected_keys), "")
+    store_load_gpu_causality = bool(
+        selected_key
+        and load_job_flight_causality
+        and any(
+            str(published.get("key_id", "")) == selected_key
+            and int(published.get("timestamp_ns", 0) or 0) > 0
+            and int(published.get("timestamp_ns", 0) or 0)
+            <= int(store.get("timestamp_ns", 0) or 0)
+            <= int(truncation.get("timestamp_ns", 0) or 0)
+            <= int(single_load.get("timestamp_ns", 0) or 0)
+            and set(_key_ids(store, "completed_key_ids")) == selected_keys
+            and int(store.get("completed_blocks", 0) or 0) == selected_blocks
+            and int(store.get("completed_bytes", 0) or 0) > 0
+            for published in published_events
+            for store in store_events
         )
-        for load in load_events
     )
     token_boundary = service.get("token_boundary", {})
     token_boundary = token_boundary if isinstance(token_boundary, dict) else {}
     prompt_tokens = int(recovery_client.get("prompt_tokens", 0) or 0)
     open_tail_tokens = prompt_tokens % block_tokens if block_tokens else 0
+    config = result.get("config", {})
+    config = config if isinstance(config, dict) else {}
+    cpu_budget_fields = {
+        "requested_gib": config.get("service_gate_cpu_pool_requested_gib"),
+        "effective_gib": config.get("service_gate_cpu_pool_effective_gib"),
+        "minimum_gib": config.get("service_gate_cpu_pool_minimum_gib"),
+        "reference_blocks": config.get("service_gate_cpu_pool_reference_blocks"),
+        "reserved_blocks": config.get("service_gate_cpu_pool_reserved_blocks"),
+        "geometry_source": config.get("service_gate_cpu_pool_geometry_source"),
+        "geometry_dtype": config.get("service_gate_cpu_pool_geometry_dtype"),
+        "geometry_bytes_per_token": config.get(
+            "service_gate_cpu_pool_geometry_bytes_per_token"
+        ),
+        "geometry_block_tokens": config.get(
+            "service_gate_cpu_pool_geometry_block_tokens"
+        ),
+    }
+    numeric_budget_fields = (
+        "requested_gib",
+        "effective_gib",
+        "minimum_gib",
+        "reference_blocks",
+        "reserved_blocks",
+        "geometry_bytes_per_token",
+        "geometry_block_tokens",
+    )
+    integral_budget_fields = (
+        "reference_blocks",
+        "reserved_blocks",
+        "geometry_bytes_per_token",
+        "geometry_block_tokens",
+    )
+    cpu_budget_fields_present = (
+        all(
+            isinstance(cpu_budget_fields[name], (int, float))
+            and not isinstance(cpu_budget_fields[name], bool)
+            and math.isfinite(float(cpu_budget_fields[name]))
+            for name in numeric_budget_fields
+        )
+        and all(
+            float(cpu_budget_fields[name]).is_integer()
+            and int(cpu_budget_fields[name]) > 0
+            for name in integral_budget_fields
+        )
+        and cpu_budget_fields["geometry_source"] == "local_huggingface_config"
+        and cpu_budget_fields["geometry_dtype"]
+        in {"float16", "bfloat16", "float32"}
+        and isinstance(config.get("lmcache_cpu_gb"), (int, float))
+        and not isinstance(config.get("lmcache_cpu_gb"), bool)
+        and math.isfinite(float(config.get("lmcache_cpu_gb")))
+        and isinstance(config.get("context_len"), int)
+        and int(config.get("context_len")) > 0
+    )
+    cpu_budget_contract_valid = False
+    expected_selected_bytes = 0
+    if cpu_budget_fields_present and block_tokens > 0:
+        configured_context_tokens = max(
+            int(config["context_len"]), block_tokens * 3 + 1
+        )
+        if configured_context_tokens % block_tokens == 0:
+            configured_context_tokens -= 1
+        expected_reference_blocks = configured_context_tokens // block_tokens
+        expected_reserved_blocks = max(
+            expected_reference_blocks + 8,
+            math.ceil(expected_reference_blocks * 1.10),
+        )
+        expected_minimum_gib = (
+            expected_reserved_blocks
+            * block_tokens
+            * int(cpu_budget_fields["geometry_bytes_per_token"])
+            / 1024**3
+        )
+        requested_gib = float(cpu_budget_fields["requested_gib"])
+        effective_gib = float(cpu_budget_fields["effective_gib"])
+        minimum_gib = float(cpu_budget_fields["minimum_gib"])
+        cpu_budget_contract_valid = bool(
+            requested_gib >= 0
+            and effective_gib >= requested_gib
+            and effective_gib >= minimum_gib
+            and int(cpu_budget_fields["reference_blocks"])
+            == expected_reference_blocks
+            and int(cpu_budget_fields["reserved_blocks"])
+            == expected_reserved_blocks
+            and int(cpu_budget_fields["geometry_block_tokens"]) == block_tokens
+            and math.isclose(
+                minimum_gib, expected_minimum_gib, rel_tol=1e-9, abs_tol=1e-12
+            )
+            and math.isclose(
+                float(config["lmcache_cpu_gb"]),
+                effective_gib,
+                rel_tol=1e-9,
+                abs_tol=1e-12,
+            )
+        )
+        expected_selected_bytes = (
+            selected_blocks
+            * block_tokens
+            * int(cpu_budget_fields["geometry_bytes_per_token"])
+        )
+    selected_payload_bytes_match_geometry = bool(
+        cpu_budget_contract_valid
+        and expected_selected_bytes > 0
+        and int(single_load.get("completed_bytes", 0) or 0)
+        == expected_selected_bytes
+        and any(
+            str(published.get("key_id", "")) == selected_key
+            and int(published.get("blocks", 0) or 0) == selected_blocks
+            and int(published.get("bytes", 0) or 0) == expected_selected_bytes
+            and int(store.get("completed_blocks", 0) or 0) == selected_blocks
+            and int(store.get("completed_bytes", 0) or 0)
+            == expected_selected_bytes
+            and set(_key_ids(store, "completed_key_ids")) == selected_keys
+            and int(published.get("timestamp_ns", 0) or 0) > 0
+            and int(published.get("timestamp_ns", 0) or 0)
+            <= int(store.get("timestamp_ns", 0) or 0)
+            <= int(truncation.get("timestamp_ns", 0) or 0)
+            <= int(single_load.get("timestamp_ns", 0) or 0)
+            for published in published_events
+            for store in store_events
+        )
+    )
     external_tokens = int(result.get("saver", {}).get("external_hit_tokens", 0) or 0)
     recovery_samples = [
         sample
@@ -964,6 +1213,14 @@ def _evaluate_partial_prefix(
                 and service.get("kind") == "partial_prefix_client"
                 and service.get("diagnostic_only") is True
             ),
+            "controlled_lru_eviction_profile": (
+                config.get("ablation")
+                == "no_ghost_ftrl"
+                and config.get("effective_policy_mode")
+                == "lru"
+            ),
+            "partial_cpu_pool_budget_fields_present": cpu_budget_fields_present,
+            "partial_cpu_pool_budget_contract_valid": cpu_budget_contract_valid,
             "client_request_identity_bound": (
                 canonical_records_valid
                 and len(recoveries) == 1
@@ -1003,10 +1260,12 @@ def _evaluate_partial_prefix(
                 and truncation.get("position_source") == "vllm_prefix_lookup_order"
             ),
             "truncation_reached_gpu": bool(completion),
+            "one_gpu_completion_for_selected_prefix": len(completions) == 1,
             "selected_positions_contiguous_from_zero": (
                 selected_blocks > 0
                 and selected_positions == expected_positions
             ),
+            "unique_selected_block_key_contract": selected_block_key_contract,
             "completed_positions_match_selected": (
                 completed_positions == expected_positions
             ),
@@ -1021,11 +1280,46 @@ def _evaluate_partial_prefix(
             "selected_keys_reached_gpu": (
                 bool(selected_keys) and completed_keys == selected_keys
             ),
+            "selected_key_sets_match_load_job_flight_gpu": (
+                selected_block_key_contract
+                and len(completed_key_ids) == selected_blocks
+                and len(load_key_ids) == selected_blocks
+                and len(flight_key_ids) == selected_blocks
+                and completed_keys == selected_keys
+                and load_keys == selected_keys
+                and job_keys == selected_keys
+                and flight_keys == selected_keys
+            ),
+            "gpu_completion_geometry_valid": (
+                int(completion.get("blocks", 0) or 0) == selected_blocks
+                and int(completion.get("tokens", 0) or 0)
+                == selected_blocks * block_tokens
+            ),
             "request_promotion_jobs_identified": bool(job_ids),
+            "one_job_and_flight_completion_per_job": (
+                one_terminal_event_per_job
+            ),
+            "one_physical_ssd_load_per_promotion_job": (
+                one_physical_load_per_job
+            ),
+            "unique_load_job_flight_binding": unique_load_job_flight_binding,
+            "load_job_flight_causality": load_job_flight_causality,
+            "job_completion_geometry_valid": job_geometry_valid,
+            "promotion_flight_geometry_valid": flight_geometry_valid,
             "physical_ssd_load_bound_to_request_jobs": (
                 bool(load_events) and physical_keys == completed_keys
             ),
-            "physical_ssd_load_precedes_gpu_completion": causal_load,
+            "physical_ssd_load_geometry_valid": load_geometry_valid,
+            "selected_payload_bytes_match_recorded_geometry": (
+                selected_payload_bytes_match_geometry
+            ),
+            "one_physical_ssd_read_per_selected_key": (
+                set(load_key_counts) == selected_keys
+                and all(count == 1 for count in load_key_counts.values())
+            ),
+            "selected_key_store_load_flight_gpu_causality": (
+                store_load_gpu_causality
+            ),
             "request_scoped_physical_tokens_consistent": (
                 block_tokens > 0
                 and completed_tokens == selected_blocks * block_tokens
@@ -1065,8 +1359,17 @@ def _evaluate_partial_prefix(
             "open_tail_tokens": open_tail_tokens,
             "completed_tokens": completed_tokens,
             "completed_key_ids": sorted(completed_keys),
+            "selected_key_ids": sorted(selected_keys),
             "physical_load_key_ids": sorted(physical_keys),
+            "physical_load_key_counts": dict(sorted(load_key_counts.items())),
             "request_promotion_job_ids": sorted(job_ids),
+            "bound_job_key_ids": sorted(job_keys),
+            "bound_job_key_source": job_key_source,
+            "promotion_flight_job_ids": sorted(
+                int(event["job_id"]) for event in flight_events
+            ),
+            "partial_cpu_pool": cpu_budget_fields,
+            "expected_selected_payload_bytes": expected_selected_bytes or None,
             "final_state": final_state,
             "service_gate_evidence": service,
         },
@@ -1618,6 +1921,8 @@ def _partial_prefix_command(
     command[index] = str(args.partial_reserve_ratio)
     command.extend(
         [
+            "--ablation",
+            "no_ghost_ftrl",
             "--service-gate-evidence",
             "--service-gate-block-tokens",
             "16",

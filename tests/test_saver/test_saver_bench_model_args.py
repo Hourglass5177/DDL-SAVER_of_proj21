@@ -286,6 +286,7 @@ def test_service_gate_validation_is_diagnostic_saver_only():
         smoke=False,
         expansion_sweep=False,
         trace_pair_diagnostic=False,
+        ablation=None,
     )
 
     assert saver_bench._validate_service_gate_evidence_args(args) is True
@@ -293,6 +294,223 @@ def test_service_gate_validation_is_diagnostic_saver_only():
     args.metrics_mode = "summary"
     with pytest.raises(SystemExit, match="--metrics-mode diagnostic"):
         saver_bench._validate_service_gate_evidence_args(args)
+
+
+@pytest.mark.parametrize(
+    ("workload", "ablation"),
+    [
+        ("shared_flight", None),
+        ("partial_prefix", "no_ghost_ftrl"),
+    ],
+)
+def test_service_gate_requires_its_controlled_policy_mode(workload, ablation):
+    args = SimpleNamespace(
+        service_gate_evidence=True,
+        connector_mode="saver-offload",
+        metrics_mode="diagnostic",
+        workload=workload,
+        output_dir="/tmp/service-gate",
+        require_offload_roundtrip=True,
+        max_num_seqs=2,
+        smoke=False,
+        expansion_sweep=False,
+        trace_pair_diagnostic=False,
+        ablation=ablation,
+    )
+
+    assert saver_bench._validate_service_gate_evidence_args(args) is True
+
+
+@pytest.mark.parametrize(
+    ("workload", "ablation", "message"),
+    [
+        ("partial_prefix", None, "partial_prefix requires.*no_ghost_ftrl"),
+        ("partial_prefix", "no_admission", "partial_prefix requires.*no_ghost_ftrl"),
+        ("shared_flight", "no_ghost_ftrl", "shared_flight requires no --ablation"),
+    ],
+)
+def test_service_gate_rejects_an_uncontrolled_policy_mode(
+    workload, ablation, message
+):
+    args = SimpleNamespace(
+        service_gate_evidence=True,
+        connector_mode="saver-offload",
+        metrics_mode="diagnostic",
+        workload=workload,
+        output_dir="/tmp/service-gate",
+        require_offload_roundtrip=True,
+        max_num_seqs=2,
+        smoke=False,
+        expansion_sweep=False,
+        trace_pair_diagnostic=False,
+        ablation=ablation,
+    )
+
+    with pytest.raises(SystemExit, match=message):
+        saver_bench._validate_service_gate_evidence_args(args)
+
+
+@pytest.mark.parametrize(
+    ("connector_mode", "ablation", "expected"),
+    [
+        ("saver-offload", None, "saver"),
+        ("saver-offload", "no_ghost_ftrl", "lru"),
+        ("saver-v2-legacy", "no_ghost_ftrl", None),
+        ("lmcache-cpu", None, None),
+    ],
+)
+def test_effective_policy_mode_is_explicit_and_saver_offload_only(
+    connector_mode, ablation, expected
+):
+    assert saver_bench._effective_policy_mode(connector_mode, ablation) == expected
+
+
+def test_single_result_config_records_ablation_and_effective_policy_mode():
+    assert saver_bench._single_result_policy_config(
+        SimpleNamespace(connector_mode="saver-offload", ablation="no_ghost_ftrl")
+    ) == {
+        "ablation": "no_ghost_ftrl",
+        "effective_policy_mode": "lru",
+    }
+    assert saver_bench._single_result_policy_config(
+        SimpleNamespace(connector_mode="lmcache-cpu", ablation=None)
+    ) == {
+        "ablation": None,
+        "effective_policy_mode": None,
+    }
+
+
+def test_partial_prefix_service_gate_reserves_exact_reference_cpu_blocks():
+    args = SimpleNamespace(
+        service_gate_evidence=True,
+        workload="partial_prefix",
+        service_gate_block_tokens=16,
+        context_len=2048,
+        lmcache_cpu_gb=0.25,
+    )
+    # Qwen3-4B BF16 is 2.25 MiB per 16-token logical block.
+    bytes_per_token = 147456
+    geometry = {
+        "bytes_per_token": bytes_per_token,
+        "geometry_source": "local_huggingface_config",
+        "geometry_dtype": "bfloat16",
+    }
+
+    budget = saver_bench._configure_partial_prefix_cpu_pool(
+        args, geometry
+    )
+
+    assert budget is not None
+    assert budget["reference_blocks"] == 127
+    assert budget["reserved_blocks"] == 140
+    assert budget["requested_gib"] == 0.25
+    assert budget["minimum_gib"] > budget["requested_gib"]
+    assert args.lmcache_cpu_gb == budget["effective_gib"]
+    assert args._partial_prefix_cpu_pool == budget
+    assert saver_bench._single_result_partial_prefix_cpu_config(args) == {
+        "service_gate_cpu_pool_requested_gib": 0.25,
+        "service_gate_cpu_pool_effective_gib": budget["effective_gib"],
+        "service_gate_cpu_pool_minimum_gib": budget["minimum_gib"],
+        "service_gate_cpu_pool_reference_blocks": 127,
+        "service_gate_cpu_pool_reserved_blocks": 140,
+        "service_gate_cpu_pool_geometry_source": "local_huggingface_config",
+        "service_gate_cpu_pool_geometry_dtype": "bfloat16",
+        "service_gate_cpu_pool_geometry_bytes_per_token": bytes_per_token,
+        "service_gate_cpu_pool_geometry_block_tokens": 16,
+    }
+    # Repeated setup must preserve the CLI request, not relabel effective as it.
+    assert saver_bench._configure_partial_prefix_cpu_pool(args, geometry) == budget
+    assert args._partial_prefix_cpu_pool["requested_gib"] == 0.25
+
+
+def test_partial_prefix_service_geometry_ignores_stale_yaml_override(monkeypatch):
+    parsed = {
+        "model_mib": 0,
+        "num_layers": 40,
+        "num_kv_heads": 8,
+        "head_dim": 96,
+        "bytes_per_token": 40 * 8 * 96 * 2 * 2,
+        "kv_dtype": "bfloat16",
+        "kv_element_bytes": 2,
+    }
+    monkeypatch.setattr(
+        saver_bench, "_infer_model_params_from_config", lambda _path: parsed
+    )
+
+    geometry = saver_bench._partial_prefix_service_kv_geometry(
+        "/models/served-qwen"
+    )
+
+    assert geometry["geometry_source"] == "local_huggingface_config"
+    assert geometry["bytes_per_token"] == parsed["bytes_per_token"]
+    assert geometry["bytes_per_token"] != 36 * 8 * 80 * 2 * 2
+
+
+@pytest.mark.parametrize(
+    "parsed",
+    [
+        None,
+        {
+            "num_layers": 36,
+            "num_kv_heads": 8,
+            "head_dim": 80,
+            "bytes_per_token": 1,
+            "kv_dtype": "bfloat16",
+            "kv_element_bytes": 2,
+        },
+    ],
+)
+def test_partial_prefix_service_geometry_fails_closed_when_unreliable(
+    monkeypatch, parsed
+):
+    monkeypatch.setattr(
+        saver_bench, "_infer_model_params_from_config", lambda _path: parsed
+    )
+
+    with pytest.raises(ValueError, match="KV geometry"):
+        saver_bench._partial_prefix_service_kv_geometry("/models/missing")
+
+
+@pytest.mark.parametrize(
+    ("service_gate_evidence", "workload"),
+    [
+        (False, "partial_prefix"),
+        (True, "shared_flight"),
+        (False, "prefix_reuse"),
+    ],
+)
+def test_only_partial_prefix_service_gate_can_adjust_cpu_pool(
+    service_gate_evidence, workload
+):
+    args = SimpleNamespace(
+        service_gate_evidence=service_gate_evidence,
+        workload=workload,
+        service_gate_block_tokens=16,
+        context_len=2048,
+        lmcache_cpu_gb=0.25,
+    )
+
+    assert saver_bench._configure_partial_prefix_cpu_pool(
+        args,
+        {
+            "bytes_per_token": 1_000_000,
+            "geometry_source": "local_huggingface_config",
+            "geometry_dtype": "bfloat16",
+        },
+    ) is None
+    assert args.lmcache_cpu_gb == 0.25
+    assert not hasattr(args, "_partial_prefix_cpu_pool")
+    assert saver_bench._single_result_partial_prefix_cpu_config(args) == {
+        "service_gate_cpu_pool_requested_gib": None,
+        "service_gate_cpu_pool_effective_gib": None,
+        "service_gate_cpu_pool_minimum_gib": None,
+        "service_gate_cpu_pool_reference_blocks": None,
+        "service_gate_cpu_pool_reserved_blocks": None,
+        "service_gate_cpu_pool_geometry_source": None,
+        "service_gate_cpu_pool_geometry_dtype": None,
+        "service_gate_cpu_pool_geometry_bytes_per_token": None,
+        "service_gate_cpu_pool_geometry_block_tokens": None,
+    }
 
 
 def test_service_gate_single_result_is_never_performance_eligible():
@@ -508,12 +726,14 @@ def test_service_gate_rejects_normal_workload_or_missing_roundtrip():
         smoke=False,
         expansion_sweep=False,
         trace_pair_diagnostic=False,
+        ablation=None,
     )
 
     with pytest.raises(SystemExit, match="shared_flight"):
         saver_bench._validate_service_gate_evidence_args(args)
 
     args.workload = "partial_prefix"
+    args.ablation = "no_ghost_ftrl"
     args.require_offload_roundtrip = False
     with pytest.raises(SystemExit, match="require-offload-roundtrip"):
         saver_bench._validate_service_gate_evidence_args(args)
@@ -730,7 +950,49 @@ def test_model_params_match_hf_cache_snapshot_path():
     )
 
     assert params["model_mib"] == 8192
-    assert params["bytes_per_token"] == 92160
+    assert params["head_dim"] == 128
+    assert params["bytes_per_token"] == 147456
+    assert params["geometry_source"] == "builtin_fallback"
+
+
+def test_model_params_prefers_served_local_geometry_over_stale_yaml(monkeypatch):
+    local = {
+        "model_mib": 0,
+        "num_layers": 36,
+        "num_kv_heads": 8,
+        "head_dim": 128,
+        "bytes_per_token": 147456,
+        "kv_dtype": "bfloat16",
+        "kv_element_bytes": 2,
+        "geometry_source": "local_huggingface_config",
+        "geometry_dtype": "bfloat16",
+        "model_size_source": "unknown",
+    }
+    monkeypatch.setattr(
+        saver_bench,
+        "_infer_model_params_from_config",
+        lambda ref: local.copy() if ref == "/models/qwen3-4b" else None,
+    )
+
+    params = _model_params(
+        "Qwen/Qwen3-4B",
+        {
+            "Qwen/Qwen3-4B": {
+                "model_mib": 8192,
+                "num_layers": 36,
+                "num_kv_heads": 8,
+                "head_dim": 80,
+                "bytes_per_token": 92160,
+            }
+        },
+        model_path="/models/qwen3-4b",
+    )
+
+    assert params["head_dim"] == 128
+    assert params["bytes_per_token"] == 147456
+    assert params["geometry_source"] == "local_huggingface_config"
+    assert params["model_mib"] == 8192
+    assert params["model_size_source"] == "benchmark_yaml_estimate"
 
 
 def test_unknown_model_geometry_fails_instead_of_using_unrelated_fallback():

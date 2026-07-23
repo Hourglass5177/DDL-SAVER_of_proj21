@@ -1072,3 +1072,31 @@ load，但外层判定仍把全部manager事件过滤为空。修正ID后，旧�
 
 共享I/O的目标包含消除重复H2D。门禁应证明物理恢复和所有consumer都安全消费了结果，而不是
 强制每个consumer重复同一数据搬运；同时，跨层request identity必须解析真实的受约束wrapper。
+
+## BUG 48: 热primer与不足CPU池使partial门禁只命中CPU（2026-07-23）
+
+### 症状
+
+partial-prefix的请求全部exact，全局也有大量GPU→CPU和SSD write，但目标primer key从未被
+CPU eviction选择；recovery直接从CPU primary恢复16 tokens，`ssd_read/promote`均为0。
+同时，0.25 GiB CPU池小于2047-token reference的完整KV工作集，reference新增suffix虽被
+admission接受，却没有形成连续可恢复的SSD prefix。
+
+### 修复
+
+- partial数据面资格固定使用`no_ghost_ftrl`对应的受控LRU profile，避免把在线策略合理保留
+  热prefix误判为数据面不支持partial恢复；
+- runner从实际加载的本地模型配置读取KV geometry和dtype，优先级高于YAML/内置估算。该
+  环境的Qwen3-4B为36层、8个KV head、`head_dim=128`、BF16，即147456 bytes/token和
+  2359296 bytes/16-token block；旧`head_dim=80`速查值会把容量低估37.5%；
+- 只为该诊断把CPU池提高到可容纳完整reference并留小幅块余量，同时在结果中记录
+  requested/effective/minimum预算、geometry来源、dtype和bytes/token；
+- 外层门禁要求同一selected key完成
+  `SSD published/complete → SSD load → job → flight → GPU`，并检查块、字节、token、位置、
+  external counter和最终零状态；SSD publication/store/load的物理bytes必须等于记录的完整
+  块geometry。CPU ready命中、全局SSD写入或exact都不能代替。
+
+### 教训
+
+功能门禁必须先构造可达的物理前置条件。受控LRU只隔离数据面，不代表默认在线策略表现；
+容量应按真实KV geometry计算，不能用模型名速查表或全局迁移计数推断目标prefix已进入SSD。

@@ -258,12 +258,16 @@ legacy 路径必须满足：
   多个完整block和非零开放tail。
 - `primer -> full reference -> 三级压力 -> full recovery`保证reference与recovery处于同一
   一块缓存边界；默认极小reserve ratio只触发manager的最小一块预留。
+- 固定受控`no_ghost_ftrl`/LRU隔离数据面驱逐前置条件，并按真实模型KV geometry只为该诊断
+  补足完整reference CPU容量；显式记录requested/effective/minimum预算与有效policy mode。
 - manager按vLLM prefix lookup顺序发布候选逻辑位置，并在GPU `complete_load`后单独发布
-  实际完成位置。判定器要求两者都为`[0]`、首个重算位置为1，且SSD/job/GPU因果闭合。
+  实际完成位置。判定器要求两者都为`[0]`、首个重算位置为1，并让同一selected key完成
+  SSD publication/complete→load→job→flight→GPU因果闭合。
 - prompt SHA、token数、缓存token、输出SHA、逻辑位置、物理key和external token必须互相
   对账；不能从TTFT或总命中数反推。
 - primer、reference和recovery使用同源显式block geometry，并对账token-ID前缀摘要；
   reference/recovery/primer只能从唯一请求账本按精确ID和phase回查。
+- 通过不外推默认SAVER在线策略驱逐效果、适应性或性能收益。
 
 #### P4.4 v2 trace 低压力连通性
 
@@ -276,7 +280,10 @@ legacy 路径必须满足：
 
 ### P5：本地验证与独立审计
 
-状态：已完成。仓库收敛检查点为561项；补齐服务证据生产器和独立审计修复后完整回归为605项，compileall、CLI help和diff检查均通过。独立审计结论记录在最新handoff。
+状态：已完成。仓库收敛检查点为561项；补齐服务证据生产器后为605项；原生
+partial-prefix首轮失败推动受控LRU前置条件、真实模型geometry、完整物理血缘及反例收紧后，
+最新完整回归为695项，compileall、CLI help和diff检查均通过。独立审计结论记录在最新
+handoff。
 
 顺序固定：
 

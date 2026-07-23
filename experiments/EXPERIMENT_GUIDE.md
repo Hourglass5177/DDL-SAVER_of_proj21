@@ -127,7 +127,10 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-offload \
   --model-path /root/autodl-tmp/models/Qwen3-4B
 ```
 
-矩阵测试可在`configs/benchmark.yaml`中使用`model_path`或`model_paths`。非Qwen模型建议在`model_params`中补齐KV几何和`model_mib`，否则benchmark只会从本地HuggingFace配置做保守推断，GPU压力估算可能不准。
+矩阵测试可在`configs/benchmark.yaml`中使用`model_path`或`model_paths`。存在本地
+HuggingFace配置时，runner优先使用实际加载revision的KV几何；YAML/内置表只作缺少本地配置
+时的fallback，不能覆盖实际`head_dim`。`model_mib`可在无法统计本地权重文件时补充容量估计，
+但必须记录来源。几何未知时runner直接失败，不能静默借用其他模型参数。
 
 ### 3.4 Workload类型
 
@@ -232,6 +235,11 @@ python experiments/run_native_data_gates.py \
 shared-flight允许一次物理SSD read和至少一次完整CPU→GPU恢复服务多个consumer；未重复H2D的
 consumer必须有同job completion、同边界exact/cached证据并在恢复后正常结束，只归类为
 GPU-resident reuse，不得另计SAVER external transfer/hit。
+partial-prefix固定使用`--ablation no_ghost_ftrl`的受控LRU驱逐profile，并按实际模型KV
+geometry提升该诊断的CPU池，使完整reference先能被发布、随后可确定性形成SSD-only前缀。
+必须记录有效策略与requested/effective/minimum CPU预算，并证明同一selected key在恢复前已
+完成SSD publication/complete，之后沿SSD load→job→flight→GPU完成；这只隔离验证主数据面，
+不能作为默认SAVER策略的驱逐、适应性或性能证据。
 
 故障判定按方向区分事务粒度：restart store失败批次中已发布的`completed_key_ids`仍是有效
 物理完成子集，load失败批次则必须保持0 completed block/byte/key。`load-cancel`不能只跑一次

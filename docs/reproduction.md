@@ -157,7 +157,12 @@ model: Qwen/Qwen3-4B
 #   "Qwen/Qwen3-4B": /root/autodl-tmp/models/Qwen3-4B
 ```
 
-非Qwen模型建议同时在`model_params`里补充`model_mib`、`num_layers`、`num_kv_heads`、`head_dim`和`bytes_per_token`。如果本地目录含HuggingFace`config.json`，benchmark会尝试自动推断KV几何；无法确定几何时直接失败，不再套用Qwen3-0.6B参数生成看似正常的错误结果。若只能推断KV几何但无法确定权重大小，必须补充`model_mib`后再做容量或压力结论。
+本地目录含HuggingFace`config.json`时，benchmark优先使用实际加载revision的
+`num_hidden_layers`、`num_key_value_heads`、显式`head_dim`和dtype推导KV几何；
+`model_params`和内置表只是不具备本地配置时的估算fallback，不能覆盖实际模型结构。若本地
+权重文件大小不可得，可由`model_params.model_mib`补充权重估计，但几何仍以本地配置为准。
+无法确定几何时直接失败，不再套用其他模型参数生成看似正常的错误结果。容量型工件应记录
+几何和权重大小来源；只有估算值时不能据此形成正式容量结论。
 
 ## Qwen3-4B 压力调校
 
@@ -515,9 +520,15 @@ runner会保留普通`--require-offload-roundtrip`，因此进程可按预期非
 `shared-flight`要求同边界并发请求、唯一物理读、每个consumer完成同一flight，并至少有一个
 consumer在flight后把完整shared key集合真实恢复到GPU；其他consumer可复用刚恢复的GPU/APC
 块，但必须在该恢复后正常结束，且不得另算一次external transfer/hit。最后一个正常
-`request_finished`后promotion/staging必须归零。严格partial-prefix使用真实token-ID prompt，执行“一块primer、
-同边界GPU reference、三级压力、同full prompt恢复”，并要求manager lookup顺序位置与GPU
-实际完成位置一致。统一入口如下：
+`request_finished`后promotion/staging必须归零。严格partial-prefix使用真实token-ID prompt，
+执行“一块primer、同边界GPU reference、三级压力、同full prompt恢复”。为隔离数据面资格而
+不是依赖在线策略主动驱逐一个已复用热块，该门禁固定使用
+`--ablation no_ghost_ftrl`的受控LRU profile；runner按模型真实KV geometry只为该诊断补足可
+容纳完整reference的CPU池。结果必须显式记录requested/effective/minimum CPU GiB、
+`effective_policy_mode=lru`，并把同一selected key的SSD publication/complete→load→job→
+flight→GPU以及manager lookup位置与GPU完成位置逐项对账。通过只证明主`saver-offload`
+数据面在受控LRU下具备partial SSD恢复能力，不证明默认SAVER策略会驱逐该热prefix，也不是
+性能结论。统一入口如下：
 
 ```bash
 python experiments/run_native_data_gates.py \
