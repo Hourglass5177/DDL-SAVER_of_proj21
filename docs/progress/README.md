@@ -31,7 +31,7 @@
 | `023-4096-hotpath-and-mlt-auto-gate.md` | 4096热路径与MLT门禁 | tail遥测批处理、异步mapping、MLT/native相对性能门禁与排队归因 |
 | `024-data-layer-structural-optimization.md` | 数据层结构优化 | run slab/条带I/O、共享promotion flight、公平LRU、正式trace v2与直接scorecard |
 | `025-repository-consolidation-and-native-gates.md` | 仓库与门禁收敛 | 清理失效入口/工件、加固证据因果与工件身份、建立原生最小门禁 |
-| `026-service-gate-evidence-producers.md` | 服务级证据生产器 | 同边界shared-flight、部分prefix逻辑位置、正常生命周期零状态与严格门禁 |
+| `026-service-gate-evidence-producers.md` | 服务级证据生产器与P6验收 | 同边界shared-flight、部分prefix、锁定v2 trace连通性及原生证据边界 |
 
 ## 使用约定
 

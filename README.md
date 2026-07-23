@@ -5,7 +5,7 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-当前代码能力、证据边界和后续原生门禁以[仓库收敛与门禁计划](docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md)、[决赛高级计划](docs/advanced_plan.md)和[复现说明](docs/reproduction.md)为准。三级、MLT和故障门禁已有指定提交上的真实物理证据，但当前工作树尚未完成新一轮原生Linux资格；任何功能证据均不构成正式性能收益、多模型或多拓扑证据。
+当前代码能力、证据边界和后续原生门禁以[仓库收敛与门禁计划](docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md)、[决赛高级计划](docs/advanced_plan.md)和[复现说明](docs/reproduction.md)为准。提交`8c01b26`及其前置提交已完成新一轮原生Linux故障、并发恢复、部分prefix和锁定v2 trace最小资格；这些功能证据不构成正式性能收益、多模型或多拓扑证据，最终矩阵仍被冻结。
 
 **队伍名：** MustSaveDDL，华中科技大学
 
@@ -403,7 +403,7 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 
 ### 当前不足
 
-1. **性能尚无当前提交的结论**：正式矩阵、goodput与容量搜索仍被冻结，须先完成P1-P5本地整改以及原生Linux功能、故障、并发、partial-prefix和trace connectivity门禁。不能以历史定点或单元结果宣称性能达标。详见[仓库收敛与门禁计划](docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md)。
+1. **性能尚无当前提交的结论**：P0-P6本地整改和原生Linux最小资格已经完成，但唯一connectivity点不比较模式且SLO成功率仅0.94583，不能据此声称goodput、容量、策略收益或比赛四项指标达标。须先完成P7 codec/legacy收敛、P8测试就绪整改和结构性性能短板评审，正式矩阵、goodput与容量搜索继续冻结。详见[仓库收敛与门禁计划](docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md)。
 2. **SSD故障覆盖仍不完整**：clean原生Linux已通过跨服务复用、定点checksum corruption、ENOSPC、publish窗口错误和load取消门禁，但仍缺真实short-write、进程crash、queue saturation和NVMe长压证据。
 3. **进程拓扑待验收**：新主路径使用vLLM shared offload region，不再依赖legacy tensor单例；多进程、多GPU、TP/PP和多KV group仍缺正式矩阵。
 4. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。

@@ -97,16 +97,32 @@ git diff --check
 phantom job、单block多key和错误物理bytes。未参与实现的auditor先发现Qwen3-4B旧geometry
 低估、job/load/key假阳性和payload bytes未对账；修复后最终复核未发现遗留P0/P1/P2。
 
+## 原生Linux最小验收
+
+P6已在clean提交上按顺序闭合，详细命令、环境、工件和限制见
+[`handoff/gzy/2026-07-23-native-p6-minimal-gates.md`](../../handoff/gzy/2026-07-23-native-p6-minimal-gates.md)：
+
+1. 既有单元、短smoke、三级/restart资格保持通过；
+2. `4ac882f`的expected-fault通过，禁止重复运行；
+3. `da52219`的shared-flight通过，禁止重复运行；
+4. partial-prefix首轮真实失败，经受控LRU、动态CPU容量和严格物理血缘修复后在
+   `8c01b26`通过；
+5. 实际Qwen3-4B tokenizer的480请求`low_pressure` v2 trace通过静态合同和token-LCP复核；
+6. `8c01b26`上唯一一次connectivity完成480/480、零请求错误，全部严格证据检查通过并观察到
+   SSD物理复用；该点明确`performance_claim_eligible=false`。
+
+connectivity总体SLO成功率为0.94583，shift/recall分别为0.8125/0.91667；30组重复prompt中
+有1组冷完整prefill与缓存开放tail的output digest不同。serving结果无法证明两者处于同缓存
+边界，因此该差异只作为数值路径诊断保留，不能归因payload，也不能写成exact或性能通过。
+partial-prefix同边界reference/recovery已exact，但后续正式跨connector仍须使用统一baseline
+digest合同。
+
 ## 证据边界与下一步
 
-上述结果只证明本地代码合同，不证明原生Linux真实并发一定合并、partial-prefix一定完成
-物理恢复或当前提交性能达标。下一步必须在clean远端提交上只运行：
+P6只证明当前单GPU、单模型主数据面具备预期故障fail-open、shared flight、部分prefix和
+正式trace编排连通能力，不证明goodput、容量、默认策略收益或比赛四项指标达标。
+short-write、queue saturation和真实crash仍缺安全hook，保持`unsupported/N/A`。
 
-1. 单元、短smoke和既有三级/restart资格；
-2. 已支持的预期SSD故障；
-3. 一个shared-flight定点；
-4. 一个partial-prefix定点；
-5. 全部通过后，一个锁定v2低压力connectivity点。
-
-short-write、queue saturation和真实crash仍缺安全hook，保持`unsupported/N/A`。正式goodput、
-容量边界、完整矩阵和策略/压缩/MLT收益继续冻结。
+下一阶段进入P7 codec/legacy收敛与P8测试就绪整改；在SLO短板、跨connector digest合同、
+默认路径结构性性能和剩余失败语义完成评审前，正式goodput、容量边界、完整矩阵和
+策略/压缩/MLT收益继续冻结。

@@ -4,7 +4,7 @@
 
 | 条目 | 范围 |
 |---|---|
-| [2026-07-23-native-p6-minimal-gates.md](2026-07-23-native-p6-minimal-gates.md) | P6原生最小门禁、restart合同误判修复、当前停止点与唯一下一步 |
+| [2026-07-23-native-p6-minimal-gates.md](2026-07-23-native-p6-minimal-gates.md) | P6原生故障/并发/partial/trace最小资格、工件限制与P7/P8停止点 |
 | [2026-07-23-service-gate-evidence-producers.md](2026-07-23-service-gate-evidence-producers.md) | 同边界shared-flight、partial-prefix逻辑位置、正常请求终态和原生下一步 |
 | [2026-07-23-repository-consolidation-and-native-gates.md](2026-07-23-repository-consolidation-and-native-gates.md) | 仓库/入口收敛、证据因果加固、测试分类与原生最小门禁停止条件 |
 | [2026-07-22-data-layer-structural-optimization.md](2026-07-22-data-layer-structural-optimization.md) | run slab、共享promotion flight/取消、部分prefix、公平LRU、trace v2和scorecard交接 |

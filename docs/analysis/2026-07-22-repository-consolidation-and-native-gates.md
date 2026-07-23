@@ -3,7 +3,7 @@
 日期：2026-07-22
 执行分支：`gzy`
 起始提交：`24bf6aff4de1c8adcbe4c3d8c2a70785fe3d275d`
-状态：P0-P5及严格服务证据生产器已完成；P6等待clean提交后的原生最小验证
+状态：P0-P6已完成；P7 codec/legacy收敛和P8最终测试就绪评审待执行
 
 ## 1. 执行摘要
 
@@ -210,7 +210,8 @@ legacy 路径必须满足：
 
 ### P4：服务级最小门禁
 
-状态：本地生产器、严格判定和回归测试已完成；原生执行待P6。若运行工件缺少任一客户端或manager物理证据，仍必须失败或报告`unsupported/N/A`。
+状态：本地生产器、严格判定、回归测试和P6原生最小执行均已完成。后续运行若缺少任一
+客户端或manager物理证据，仍必须失败或报告`unsupported/N/A`。
 
 #### P4.1 预期 SSD 故障门禁
 
@@ -298,7 +299,9 @@ handoff。
 
 ### P6：云端原生最小验证
 
-状态：等待执行。生产证据缺口已在本地闭合；必须先形成clean远端提交，再在原生Linux按下列顺序做最小、高信息量验证。任一前置门禁失败时停止后续connectivity，保留工件并回到修复。
+状态：已完成。expected-fault、shared-flight、修复后的partial-prefix和唯一一次锁定v2
+低压力connectivity均在clean原生Linux环境通过。详细证据、工件和限制见
+[`handoff/gzy/2026-07-23-native-p6-minimal-gates.md`](../../handoff/gzy/2026-07-23-native-p6-minimal-gates.md)。
 
 只允许在 clean detached worktree 或干净 `gzy` 上按以下顺序运行：
 
@@ -312,6 +315,10 @@ handoff。
 8. 前述全部通过后，只运行一次锁定 v2 trace 的低压力 connectivity-only 点。
 
 禁止：最终矩阵、goodput RPS 搜索、context capacity 搜索、完整策略/压缩/MLT收益消融、多 profile 跑分。
+
+connectivity通过仅表示480请求trace、身份、token-LCP、arrival、资源和工件链路连通。
+该点SLO成功率为0.94583，且保留1组跨数值路径output digest差异；报告明确禁止性能资格，
+也不能替代同边界payload正确性或跨connector baseline digest门禁。
 
 每项门禁必须保存 commit、dirty、环境、完整 argv、结果、metric shards、日志、资源归属和 `MANIFEST.sha256`。同一失败在前提未变化时最多重试两次。
 
@@ -377,6 +384,6 @@ handoff。
 - [x] P3：增加测试分类并保持完整覆盖。
 - [x] P4：实现严格故障、并发、部分prefix和connectivity-only编排，并补齐诊断专用生产器、请求身份、逻辑位置和正常生命周期终态快照。
 - [x] P5：完成聚焦、完整、静态和独立审计。
-- [ ] P6：在满足本地门槛后执行原生 Linux 最小验证。
+- [x] P6：完成原生 Linux 预期故障、并发恢复、部分prefix和锁定trace最小验证。
 - [ ] P7：迁移压缩并退休 legacy 数据面。
 - [ ] P8：执行最终测试就绪评审。

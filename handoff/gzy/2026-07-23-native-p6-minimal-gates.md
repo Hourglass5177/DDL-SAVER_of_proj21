@@ -393,14 +393,100 @@ git diff --check
 
 该方案只准备证明主数据面在受控LRU profile下的partial SSD恢复，不证明默认SAVER策略会驱逐
 该热prefix，也不构成性能结论。原失败门禁必须等本地全量回归和独立审计后才能再跑一次；
-不得放宽断言、手填position、把SSD backing等同load或无限增加filler。v2 trace继续冻结。
+不得放宽断言、手填position、把SSD backing等同load或无限增加filler。在partial原生结果
+通过前，v2 trace保持冻结。
+
+## Partial-prefix最终资格
+
+提交`8c01b26c72303ba05ef3bd67fff0ba6c5260ce44`已推送并与远端`gzy`一致。在新建的
+`/root/proj21-p6-8c01b26` clean detached worktree只重跑一次原失败门禁并通过，工件：
+
+```text
+/root/autodl-tmp/proj21-evidence/native-p6-partial-prefix-8c01b26/
+```
+
+顶层和partial gate均为`passed`，全部checks为true；Manifest共440行，文件自身SHA256为
+`069e43f336c1b7270a910d6b01ec39cd67dd09440740cf79b012081dcc66928e`。
+
+- 18/18请求成功、零错误，reference/recovery输出exact；两者都报告16 cached tokens；
+- 工件为clean commit，run/metrics run ID均为
+  `1784830781153515341-p25991-port19340`；
+- 有效profile为`no_ghost_ftrl`/LRU；CPU池从请求的0.25 GiB按本地HF配置提高到
+  0.3076171875 GiB，127个reference blocks、140个reserved blocks、BF16、
+  147456 bytes/token和16 tokens/block均写入结果；
+- selected key为
+  `dc30c966ab75a6916af45b22299987e65a698276f02e359ea0661dbc52359100:g0`，
+  逻辑位置`[0]`；同一key按publication/store→唯一SSD load→job 5→flight 5→GPU完成，
+  物理read、store和load均精确对账2359296 bytes；
+- 完成1 block/16 tokens，首个重算位置为1，后续126个完整block和15-token开放tail重算；
+  run级demote/promote为419/1，physical external-hit tokens为16，SSD write/read bytes为
+  988545024/2359296；
+- 最后一个正常`request_finished`快照中promotion、flight、ref、staging和secondary
+  read/write状态全部为零；runner只删除本run归属的一个shared mmap，`errors=[]`；运行后
+  无残留benchmark服务，detached worktree保持clean。
+
+该证据证明单GPU、单模型、受控LRU前置条件下，主`saver-offload`可以只恢复从位置0开始的
+一个完整SSD prefix block，并正确重算其余完整块和开放tail。它不证明默认SAVER策略收益、
+吞吐、容量、并发性能或比赛指标。
+
+## 锁定v2 trace与connectivity
+
+在同一clean detached worktree和实际Qwen3-4B tokenizer上物化一次正式v2 trace：
+
+```text
+/root/autodl-tmp/proj21-evidence/trace-v2-low-pressure-qwen3-4b-8c01b26/
+```
+
+- generator commit为`8c01b26c72303ba05ef3bd67fff0ba6c5260ce44`；
+- `requests.jsonl`共480条，SHA256为
+  `b7fad1ee1d5989ce0394183b6a701fda6b3f5d9cdce64a22ddd3411c84b0314b`；
+  `manifest.json`的文件SHA256为
+  `a71a67cfe3ff42213e6f0f1e38c5879481cd1eef8e6896dc0e927df1d78ddd48`；
+- prompt统一2048 tokens、output统一32 tokens，prefix为1919至1920 tokens，suffix为
+  129至128 tokens；
+- 6场景各80条、5阶段各96条、16角色各30条，共30个cell和144个prefix group；
+- `low_pressure`固定1 RPS，offset为1000至480000 ms且间隔1000 ms；
+- composition、prefix catalog、tenant隔离和arrival manifest均通过；实际runtime tokenizer
+  重算144个group的token-LCP为1919至2048，申报1919至1920且`verified=true`；
+- 独立tester对只读副本复核无P0/P1/P2，相关合同测试`121 passed`。
+
+随后只运行一次`trace-connectivity`，没有搜索RPS、比较模式、重缩放offset或启动正式矩阵：
+
+```text
+/root/autodl-tmp/proj21-evidence/native-p6-connectivity-8c01b26/
+```
+
+顶层和内层connectivity均为`passed`；外层Manifest共20行，文件SHA256为
+`2a3478802ad2cc842deb3a3b020b4dab33ddd321786913e31c6fabdcdfc42d73`；
+内层Manifest共14行，文件SHA256为
+`7e14c9e6f812f554ed514ecd846b3af7adbb492d3b7b737531ea177671d88404`。
+两个manifest均通过`sha256sum -c --quiet`。
+
+- run ID为`1784831651399612401-p27395-port19420`，commit正确且dirty=false；
+- 480/480请求完成、failed=0，480个error slot全部为空；输入/输出长度、请求/响应ID、
+  prompt SHA和每请求output SHA均完整；
+- 原始offset按1 RPS原样回放，最大dispatch lag为2.393 ms；480.677秒窗口的实际请求吞吐为
+  0.99859 req/s；
+- 物理external hit为9072 tokens；demote/promote为348/547，234个key形成同run
+  SSD→GPU链，因此`actual_reuse_tier=ssd`；
+- 进程树资源证据有效：采样889次、窗口481.096秒、CPU core-seconds为434.29、
+  CPU峰值RSS为4107.6 MiB、GPU峰值显存为10146 MiB、进程写增量为993550336 bytes；
+- runner删除本run唯一shared mmap，`errors=[]`；运行后无残留服务/GPU进程，worktree仍clean。
+
+该点不是性能资格。总体SLO成功率只有0.94583，其中shift为0.8125、recall为0.91667；
+不得据此声称吞吐、goodput或适应性达标。30组相同prompt观测中`trace-00160/00161`有一组
+output digest不同；二者均零错误且长度正确，first/repeat TTFT分别为209.41/83.75 ms。
+工件将其分类为冷完整prefill与缓存开放tail的跨数值路径诊断；当前serving详细结果不暴露
+逐请求缓存边界，因此它不是payload正确性oracle，也不能静默写成exact。此前partial门禁的
+同边界reference/recovery已经exact；后续正式跨connector结果仍须按统一baseline digest合同
+复核，不能拿本次connectivity替代。
 
 ## 停止条件与下一步
 
 1. 实现和persistence已形成可回溯提交并推送`gzy`。
 2. expected-fault已在`4ac882f`通过，禁止重复运行。
 3. shared-flight已在`da52219`通过，禁止重复运行。
-4. partial-prefix首轮在`da52219`真实失败；受控LRU、动态CPU容量和严格物理血缘已本地实现，
-   当前唯一任务是完成全量回归/独立审计并形成新提交，再只重跑一次原失败门禁。
-5. partial-prefix通过后才运行一次锁定v2 trace低压力connectivity。
-6. 任一原生门禁失败立即停止后续步骤、保留工件并回到根因修复；禁止转入最终性能测试。
+4. partial-prefix首轮在`da52219`真实失败，修复后已在`8c01b26`通过，禁止重复运行。
+5. 锁定`low_pressure` v2 trace已物化、静态审查并完成唯一一次connectivity，禁止重复运行。
+6. P6原生最小资格已闭合，但性能就绪门槛尚未通过。下一阶段先做P7 codec/legacy收敛和
+   P8就绪整改，继续冻结最终矩阵、goodput、容量、策略/压缩/MLT收益测试。
