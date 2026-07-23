@@ -27,9 +27,9 @@
 | P1 确定性仓库清理 | 范围内完成 | 只清理后续确认的 legacy-only 内容 |
 | P2 模块边界 | 本轮完成 | AST 导入边界和 LMCache 决策记录已落地 |
 | P3 代码与测试治理 | 范围内完成 | native gate已安全拆分；高耦合trace/runner不作机械拆分 |
-| P4 故障语义 | 范围内完成 | short-write、queue saturation已落地；真实crash保持unsupported |
+| P4 故障语义 | 范围内完成 | short-write、queue saturation原生门禁通过；真实crash保持unsupported |
 | P5 本地回归 | 本轮完成 | 最终工作树667项通过，静态/边界/hygiene通过 |
-| P6 原生最小门禁 | 范围内基本完成 | 最终提交补一次 MLT 三模式资格 |
+| P6 原生最小门禁 | 范围内基本完成 | 最终提交的新增SSD故障通过；MLT三模式资格待校准后重跑 |
 | P7 codec 与 legacy 收敛 | 本轮完成 | identity codec和legacy整体退休已落地并通过总回归 |
 | P8 最终测试准入 | 未完成 | 形成书面 Go/No-Go，不直接开始最终矩阵 |
 
@@ -255,6 +255,8 @@ module boundaries / repository hygiene / compileall / diff-check: passed
 
 独立auditor发现的active request泄漏、namespace混写、边界方向、partial-write、codec严格性
 和旧指标残留均已修复。请求启动失败时，本次新增的active owner与recompute profile会共同
-回滚，而既有同ID状态保持；独立auditor已复验通过。C7的本地资格已完成，原生Linux最终
-候选资格仍待完成，因此C7尚未整体关闭，C8保持No-Go。当前状态和恢复顺序以
-`handoff/gzy/2026-07-24-repository-closeout.md`为准。
+回滚，而既有同ID状态保持；独立auditor已复验通过。C7的本地资格和新增SSD故障原生门禁
+已完成。MLT三模式首次运行因1 GiB SSD工作集没有发生读取/提升而未通过严格roundtrip；
+三次均exact但不能作为外部恢复证据。C7尚未整体关闭，C8保持No-Go。证据与恢复顺序见
+`docs/analysis/2026-07-24-native-closeout-qualification.md`和
+`handoff/gzy/2026-07-24-repository-closeout.md`。

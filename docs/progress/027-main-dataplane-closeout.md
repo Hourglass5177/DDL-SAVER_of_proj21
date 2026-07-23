@@ -52,6 +52,11 @@ git diff --check：passed
 测试数量下降来自已退休实现及其专属测试整体删除，不是为减少数量而删断言。活跃MLT、
 SSD、策略、runner、指标、故障合同和离线压缩算法仍进入默认完整回归。
 
+同一clean提交的原生Linux完整单测也为`667 passed`。新增故障门禁已通过：short-write
+证明部分写失败不发布且健康key仍完成三级链；queue-saturation证明86个受回压key只记为
+resource-skipped，CPU父任务、SSD读取和exact恢复继续。MLT三模式首次资格没有形成SSD
+读取/提升，仍待校准，不能写成通过。
+
 ## 尚未成立
 
 - 本阶段本地结果不证明当前候选的原生Linux三级恢复、MLT分类或性能收益。

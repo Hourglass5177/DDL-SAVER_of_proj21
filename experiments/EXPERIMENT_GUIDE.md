@@ -226,7 +226,7 @@ python experiments/run_native_data_gates.py \
   --gpu-memory-utilization 0.40 --cpu-gb 0.25 --ssd-gb 4
 ```
 
-`short-write`和`queue-saturation`使用service-safe诊断hook：前者先在run slot或restart临时文件产生正字节部分写，再证明失败清理且未产生resident/index；后者必须证明写回压被标记为resource-skipped、CPU父任务继续且读取仍可前进。两者在当前clean commit取得原生证据前只能写“本地合同已实现、原生待复验”。`crash-reconciliation`仍没有安全hook，必须报告`unsupported/N/A`。`shared-flight`和严格partial-prefix由同一脚本通过诊断专用
+`short-write`和`queue-saturation`使用service-safe诊断hook：前者先在run slot或restart临时文件产生正字节部分写，再证明失败清理且未产生resident/index；后者必须证明写回压被标记为resource-skipped、CPU父任务继续且读取仍可前进。两者已在`f5c3ea7`的clean原生Linux环境通过，工件和证据边界见`docs/analysis/2026-07-24-native-closeout-qualification.md`。`crash-reconciliation`仍没有安全hook，必须报告`unsupported/N/A`。`shared-flight`和严格partial-prefix由同一脚本通过诊断专用
 `--service-gate-evidence`入口生产：前者先创建两个同prompt请求再由barrier同时释放，后者
 使用一块token-ID primer建立同缓存边界。两项都必须具备schema v2唯一请求账本、精确phase、
 请求ID/digest客户端事实和manager原始物理事件；partial还要对账primer与reference/recovery

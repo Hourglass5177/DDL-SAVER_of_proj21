@@ -6,8 +6,8 @@
 - 起始提交：`e46527a`
 - 当前计划：
   `docs/analysis/2026-07-24-repository-closeout-execution-plan.md`
-- 状态：C0-C6范围内完成本地实现，C7本地资格收尾；最终性能矩阵、正式goodput、
-  容量边界和完整消融冻结
+- 状态：C0-C6范围内完成，C7本地资格及新增SSD故障原生门禁完成；MLT roundtrip
+  仍待一次校准复验。最终性能矩阵、正式goodput、容量边界和完整消融冻结
 
 ## 已确认事实
 
@@ -25,9 +25,10 @@
 
 ## 当前执行顺序
 
-1. 冻结候选并形成一次可评审提交。
-2. 在该clean提交安排一次原生Linux最小资格，不运行最终性能矩阵。
-3. 按原生结果更新C7，并由C8形成书面Go/No-Go。
+1. 只读检查现有MLT三模式工件的目标prefix保留和lookup事件，不重跑已经通过的门禁。
+2. 先用一个`off`点校准可形成SSD读取/提升的容量和同一工作集。
+3. `off`通过后才各重跑一次`auto/on`，完成当前提交的MLT分类。
+4. 按结果关闭或继续C7，再由C8形成书面Go/No-Go。
 
 ## 本轮已实施
 
@@ -73,6 +74,27 @@ git diff --check：passed
 独立auditor已经逐项复验本轮发现，并单独以`3 passed`确认最后的请求/profile事务回滚。
 其唯一设计前提是vLLM scheduler保持当前串行所有权；本轮没有引入跨线程调用路径。
 
+## 原生Linux最终候选进度
+
+- 提交：`f5c3ea7d773dd5bdf40cd13fa67dc63a7ecf389d`，detached clean worktree
+  `/root/proj21-closeout-f5c3ea7`。
+- 原生完整单测：`667 passed in 30.18s`。
+- `short-write`：passed，exact，488/1 demote/promote，16 external tokens；失败key先产生
+  正字节部分写但未发布。
+- `queue-saturation`：passed，exact，402/8 demote/promote，128 external tokens；
+  86个写backpressure被正确标为resource-skipped。
+- 故障工件：
+  `/root/autodl-tmp/proj21-evidence/native-closeout-f5c3ea7-faults-20260724/`。
+- MLT `off/auto/on`三次均exact且有SSD write，但都没有SSD read/promotion/external hit，
+  严格门禁失败。`auto`以MLT/native比值1.512正确回退native；`on`只有MLT D2H，无H2D。
+- MLT工件：
+  `/root/autodl-tmp/proj21-evidence/native-closeout-f5c3ea7-mlt-20260724/`。
+- 完整事实、manifest SHA和明日顺序见
+  `docs/analysis/2026-07-24-native-closeout-qualification.md`。
+
+云端原工作树`/root/proj21`仍保留10个未知未提交源码/测试修改，且开始时落后远端37个
+提交；本轮没有覆盖、stash、reset或删除。原生验证只在detached worktree进行。
+
 ## 工作流
 
 - 同一不变量的代码、测试和文档组成一个批次。
@@ -82,8 +104,8 @@ git diff --check：passed
 
 ## 当前限制
 
-- 尚未在本轮最终提交运行MLT `off/auto/on`统一资格。
-- short-write与queue-saturation尚未在本轮最终clean提交取得原生工件。
+- MLT `off/auto/on`已运行但未形成SSD读取/提升，不能关闭统一资格；明日先校准工作集。
+- short-write与queue-saturation已在本轮最终clean提交取得原生通过工件。
 - 真实crash phase/restart reconciliation没有安全hook，继续报告`unsupported/N/A`。
 - codec当前只有identity；离线压缩未被误接入在线服务。
 - 未开始最终性能矩阵。

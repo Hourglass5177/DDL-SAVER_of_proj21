@@ -217,7 +217,7 @@ connector阶段的排障历史，不能直接解释当前`SAVEROffloadingSpec`�
 - legacy warmTTFT放大：曾由重复`.cpu()`和重复保存引发；当前路径改用canonical shared region、prefix级准入和有界后台backing，仍须原生定点提优。
 - Ghost+FTRL反馈断链：已补真实owner/access/eviction来源和确定性LRU回退，但策略相对收益尚未验收。
 - MLT和CUDA stream风险：当前由能力、正确性和相对native启动性能三重门禁选择effective engine；fallback不能被报告为MLT收益。
-- restart与并发恢复：当前使用完整块事务、checksum、run/restart分离、prefix预留和shared flight；short-write与queue saturation已有service-safe诊断hook和本地回归，尚待原生复验；真实进程crash仍是缺口。
+- restart与并发恢复：当前使用完整块事务、checksum、run/restart分离、prefix预留和shared flight；short-write与queue saturation已在clean原生Linux通过service-safe门禁；真实进程crash仍是缺口。
 
 这些问题对应的工程记录见`experiments/BENCHMARK_PITFALLS.md`和`docs/progress/README.md`。
 
@@ -406,7 +406,7 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 ### 当前不足
 
 1. **性能尚无当前提交的结论**：P0-P6已有本地整改和历史原生Linux最小资格；本轮进一步完成codec合同、legacy数据面退休、队列与backing结构性整改，但这些尚未形成当前clean commit的原生性能证据。唯一历史connectivity点不比较模式且SLO成功率仅0.94583，不能据此声称goodput、容量、策略收益或比赛四项指标达标。正式矩阵、goodput与容量搜索继续冻结，先按[仓库收尾执行计划](docs/analysis/2026-07-24-repository-closeout-execution-plan.md)完成资格复验。
-2. **SSD故障覆盖仍不完整**：clean原生Linux历史证据已覆盖跨服务复用、定点checksum corruption、ENOSPC、publish窗口错误和load取消；short-write与queue saturation现已具备service-safe hook和本地回归，但仍缺当前clean commit的原生复验，真实进程crash和NVMe长压也未完成。
+2. **SSD故障覆盖仍不完整**：clean原生Linux证据已覆盖跨服务复用、定点checksum corruption、ENOSPC、publish窗口错误、load取消、partial short-write和queue saturation；真实进程crash和NVMe长压仍未完成。
 3. **进程拓扑待验收**：新主路径使用vLLM shared offload region，不再依赖legacy tensor单例；多进程、多GPU、TP/PP和多KV group仍缺正式矩阵。
 4. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。
 5. **多模型和硬件覆盖有限**：当前功能证据集中在Qwen与NVIDIA环境，未能证明通用平台支持。

@@ -591,8 +591,8 @@ python experiments/run_persistence_gate.py \
 - 外部offload不能绕过vLLM启动时至少容纳一个`max_model_len`请求的GPU KV容量检查，也不等于活跃请求attention级分页。
 - SSD文件和索引支持进程重启重建；clean原生三运行门禁已验证跨服务真实模型复用与定点
   corruption。后续clean提交还完成了已有安全故障hook、重叠shared-flight和受控LRU下
-  partial-prefix的服务级资格。short-write和queue saturation已实现service-safe hook并通过
-  本地回归，但仍待当前clean commit的原生复验；模型权重变更隔离、真实进程crash及原生
+  partial-prefix的服务级资格。short-write和queue saturation已在`f5c3ea7`的clean原生
+  Linux环境通过service-safe门禁；模型权重变更隔离、真实进程crash及原生
   NVMe长压仍待按
   `docs/analysis/2026-07-24-repository-closeout-execution-plan.md`执行。
 - **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。
