@@ -65,6 +65,7 @@ from src.integration.vllm.saver_workload import (
     set_model_params,
     set_tokenizer_model,
     build_tier_stress_workload as _build_tier_stress_workload,
+    build_load_cancel_recovery_workload as _build_load_cancel_recovery_workload,
     build_shared_flight_workload as _build_shared_flight_workload,
     build_partial_prefix_workload as _build_partial_prefix_workload,
     build_prefix_bomb_workload as _build_prefix_bomb_workload,
@@ -2730,6 +2731,61 @@ async def _run_workload_phases(
                 cold_warmup_output == reference_output
             )
 
+    if workload.name == "load-cancel-recovery":
+        # The normal validation payload represents the final recovery.  This
+        # diagnostic has two meaningful recoveries: the hook-affected
+        # fail-open response and a later physical retry.  Keep their evidence
+        # separate, and make a successful final retry insufficient to hide an
+        # incorrect first fail-open response.
+        reference = next(
+            (
+                item
+                for item in reversed(all_results)
+                if item.get("phase") == "reference" and item.get("success")
+            ),
+            None,
+        )
+        recovery_phase_validation: dict[str, dict[str, Any]] = {}
+        for phase in workload.phases:
+            if not phase.validate_output:
+                continue
+            records = [
+                item for item in all_results if item.get("phase") == phase.name
+            ]
+            same_prompt_boundary = bool(
+                reference
+                and len(records) == len(phase.prompts)
+                and all(
+                    item.get("prompt_sha256") == reference.get("prompt_sha256")
+                    for item in records
+                )
+            )
+            output_exact = bool(
+                reference
+                and records
+                and all(
+                    item.get("success")
+                    and item.get("output_sha256") == reference.get("output_sha256")
+                    for item in records
+                )
+            )
+            recovery_phase_validation[phase.name] = {
+                "expected_request_count": len(phase.prompts),
+                "observed_request_count": len(records),
+                "success_count": sum(bool(item.get("success")) for item in records),
+                "same_prompt_boundary": same_prompt_boundary,
+                "output_exact": output_exact,
+                "exact_match": same_prompt_boundary and output_exact,
+            }
+        all_recoveries_exact = bool(recovery_phase_validation) and all(
+            item["exact_match"] for item in recovery_phase_validation.values()
+        )
+        validation["recovery_phase_validation"] = recovery_phase_validation
+        validation["all_recovery_phases_exact"] = all_recoveries_exact
+        validation["exact_match"] = bool(validation.get("exact_match")) and (
+            all_recoveries_exact
+        )
+
     client_service_gate_evidence: dict[str, Any] | None = None
     if service_gate_evidence:
         def _client_request_record(item: dict[str, Any]) -> dict[str, Any]:
@@ -2892,6 +2948,15 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
     wl_type = getattr(args, "workload", "prefix_reuse")
     if wl_type == 'tier_stress':
         workload = _build_tier_stress_workload(
+            model_id=args.model,
+            gpu_util=args.gpu_memory_utilization,
+            context_len=args.context_len,
+            cpu_capacity_gb=getattr(args, 'lmcache_cpu_gb', 0.032),
+            seed=args.seed,
+            gpu_blocks=getattr(args, "_num_gpu_blocks", None),
+        )
+    elif wl_type == 'load_cancel_recovery':
+        workload = _build_load_cancel_recovery_workload(
             model_id=args.model,
             gpu_util=args.gpu_memory_utilization,
             context_len=args.context_len,
@@ -3793,7 +3858,7 @@ def _parse_args():
     p.add_argument("--output-dir", type=str, default="")
     p.add_argument("--workload", type=str, default=None,
                    choices=["prefix_reuse", "working_set_reuse", "tier_stress", "shared_flight", "partial_prefix", "prefix_bomb", "anchor_loop",
-                            "multi_round", "prefix_fork", "recency_trap", "hot_prefix_then_noise"])
+                            "multi_round", "prefix_fork", "recency_trap", "hot_prefix_then_noise", "load_cancel_recovery"])
     p.add_argument("--ablation", choices=_ABLATION_MODES, default=None,
                    help="Disable one implemented component for an ablation run")
     p.add_argument("--cpu-pressure", action="store_true")
@@ -3871,14 +3936,19 @@ def _apply_if_none(args, attr: str, value):
 
 
 def _single_result_claim_status(args: argparse.Namespace) -> dict[str, Any]:
-    diagnostic_only = bool(getattr(args, "service_gate_evidence", False))
+    reasons: list[str] = []
+    if bool(getattr(args, "service_gate_evidence", False)):
+        reasons.append("service-gate evidence workload is diagnostic-only")
+    if getattr(args, "workload", None) == "load_cancel_recovery":
+        reasons.append("load-cancel recovery workload is diagnostic-only")
+    if getattr(args, "saver_ssd_fault_mode", "none") != "none":
+        reasons.append("SSD fault-injection run is diagnostic-only")
+    diagnostic_only = bool(reasons)
     return {
         "diagnostic_only": diagnostic_only,
         "performance_claim_eligible": not diagnostic_only,
         "performance_claim_ineligible_reason": (
-            "service-gate evidence workload is diagnostic-only"
-            if diagnostic_only
-            else None
+            "; ".join(dict.fromkeys(reasons)) if diagnostic_only else None
         ),
     }
 
@@ -3952,6 +4022,64 @@ def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
 
 def _validate_service_gate_evidence_args(args: argparse.Namespace) -> bool:
     """Keep service-gate producers outside normal/formal benchmark modes."""
+    workload = getattr(args, "workload", None)
+    fault_mode = getattr(args, "saver_ssd_fault_mode", "none")
+    fault_diagnostic = fault_mode != "none"
+    load_cancel_diagnostic = workload == "load_cancel_recovery"
+    cancel_hook = fault_mode == "cancel_before_load_commit"
+    if load_cancel_diagnostic != cancel_hook:
+        raise SystemExit(
+            "--workload load_cancel_recovery and "
+            "--saver-ssd-fault-mode cancel_before_load_commit must be used together"
+        )
+    if fault_diagnostic:
+        if getattr(args, "connector_mode", None) != "saver-offload":
+            raise SystemExit(
+                "SSD fault injection requires --connector-mode saver-offload"
+            )
+        if getattr(args, "metrics_mode", None) != "diagnostic":
+            raise SystemExit(
+                "SSD fault injection requires --metrics-mode diagnostic"
+            )
+        if not str(getattr(args, "output_dir", "") or "").strip():
+            raise SystemExit(
+                "SSD fault injection requires an explicit "
+                "run-scoped --output-dir"
+            )
+        if not bool(getattr(args, "require_offload_roundtrip", False)):
+            raise SystemExit(
+                "SSD fault injection requires "
+                "--require-offload-roundtrip"
+            )
+        if bool(getattr(args, "service_gate_evidence", False)):
+            raise SystemExit(
+                "SSD fault injection cannot use --service-gate-evidence"
+            )
+        expected_workload = (
+            "load_cancel_recovery" if cancel_hook else "tier_stress"
+        )
+        if workload != expected_workload:
+            raise SystemExit(
+                f"SSD fault mode {fault_mode} requires "
+                f"--workload {expected_workload}"
+            )
+        prohibited = (
+            "smoke",
+            "expansion_sweep",
+            "trace_pair_diagnostic",
+            "cpu_pressure",
+            "require_mlt_roundtrip",
+        )
+        enabled_prohibited = [
+            flag for flag in prohibited if bool(getattr(args, flag, False))
+        ]
+        if getattr(args, "ablation", None) is not None:
+            enabled_prohibited.append("ablation")
+        if enabled_prohibited:
+            raise SystemExit(
+                "SSD fault injection cannot be combined with: "
+                + ", ".join(enabled_prohibited)
+            )
     if not bool(getattr(args, "service_gate_evidence", False)):
         if getattr(args, "workload", None) in {
             "shared_flight",
@@ -4017,6 +4145,7 @@ def _validate_service_gate_evidence_args(args: argparse.Namespace) -> bool:
 
 def main():
     args = _parse_args()
+    _validate_service_gate_evidence_args(args)
     trace_pair_diagnostic = _validate_trace_pair_diagnostic_args(args)
     if trace_pair_diagnostic:
         _prepare_single_result_dir(args)
@@ -4062,8 +4191,6 @@ def main():
             manifest_path = _finalize_run_artifacts(args, status="passed")
             print(f"[bench] Manifest: {manifest_path}", flush=True)
         return
-
-    _validate_service_gate_evidence_args(args)
 
     evidence_gate = bool(
         args.require_offload_roundtrip or args.require_mlt_roundtrip

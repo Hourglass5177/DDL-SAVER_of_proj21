@@ -4,6 +4,7 @@ import pytest
 
 from experiments.run_native_data_gates import (
     FAULT_CASES,
+    _causal_three_tier_roundtrip_keys,
     _evaluate_connectivity_report,
     _evaluate_expected_fault,
     _evaluate_partial_prefix,
@@ -59,6 +60,7 @@ def _result(
         "validation": {
             "exact_match": True,
             "reference_cached_tokens": reference_cached_tokens,
+            "all_recovery_phases_exact": True,
         },
         "saver": {"external_hit_tokens": external_tokens},
         "functional_evidence_gate": {
@@ -82,6 +84,7 @@ def _roundtrip_events(key="unaffected"):
             success=True,
             failure_code="",
             completed_blocks=1,
+            completed_bytes=128,
             completed_key_ids=[key],
             timestamp_ns=10,
         ),
@@ -90,12 +93,14 @@ def _roundtrip_events(key="unaffected"):
             success=True,
             failure_code="",
             completed_blocks=1,
+            completed_bytes=128,
             completed_key_ids=[key],
             timestamp_ns=20,
         ),
         _event(
             "promotion_gpu_load_completed",
             success=True,
+            blocks=1,
             completed_key_ids=[key],
             timestamp_ns=30,
         ),
@@ -482,6 +487,15 @@ def test_fault_command_uses_public_expected_fault_hook_and_roundtrip_gate(tmp_pa
     assert command[command.index("--metrics-mode") + 1] == "diagnostic"
 
 
+def test_load_cancel_command_uses_two_recovery_diagnostic_workload(tmp_path):
+    command = _fault_command(
+        _args(), "load-cancel", tmp_path / "artifacts", tmp_path / "ssd"
+    )
+
+    assert command[command.index("--workload") + 1] == "load_cancel_recovery"
+    assert "--require-offload-roundtrip" in command
+
+
 def test_missing_fault_hooks_are_explicitly_unsupported():
     assert FAULT_CASES["short-write"]["execution_supported"] is False
     assert FAULT_CASES["queue-saturation"]["hook"] is None
@@ -636,6 +650,431 @@ def test_expected_enospc_allows_partial_batch_and_judges_only_failed_keys():
     assert judged["passed"] is True
     assert judged["evidence"]["completed_key_ids"] == ["completed"]
     assert judged["evidence"]["failed_key_ids"] == ["failed"]
+
+
+def test_expected_store_fault_counts_completed_subset_without_successful_job():
+    events = [
+        _event(
+            "ssd_store_complete",
+            success=False,
+            failure_code="enospc",
+            attempted_key_ids=["completed", "failed"],
+            completed_key_ids=["completed"],
+            resource_skipped_key_ids=["failed"],
+            completed_blocks=1,
+            completed_bytes=128,
+            timestamp_ns=10,
+        ),
+        _event(
+            "ssd_load_complete",
+            success=True,
+            completed_blocks=1,
+            completed_bytes=128,
+            completed_key_ids=["completed"],
+            timestamp_ns=20,
+        ),
+        _event(
+            "promotion_gpu_load_completed",
+            success=True,
+            blocks=1,
+            tokens=16,
+            completed_key_ids=["completed"],
+            timestamp_ns=30,
+        ),
+    ]
+
+    judged = _evaluate_expected_fault(
+        "enospc",
+        _result(expected_gate_failure="ssd_store_failures=0"),
+        events,
+    )
+
+    assert judged["passed"] is True
+    assert judged["evidence"]["unaffected_roundtrip_key_ids"] == ["completed"]
+
+
+def test_failed_load_completed_keys_never_form_physical_chain():
+    events = [
+        _event(
+            "ssd_store_complete",
+            success=True,
+            completed_blocks=1,
+            completed_bytes=128,
+            completed_key_ids=["a"],
+            timestamp_ns=10,
+        ),
+        _event(
+            "ssd_load_complete",
+            job_id=1,
+            success=False,
+            completed_blocks=1,
+            completed_bytes=128,
+            completed_key_ids=["a"],
+            timestamp_ns=20,
+        ),
+        _event(
+            "promotion_gpu_load_completed",
+            success=True,
+            blocks=1,
+            tokens=16,
+            completed_key_ids=["a"],
+            timestamp_ns=30,
+        ),
+    ]
+
+    assert _causal_three_tier_roundtrip_keys(events) == set()
+
+
+def test_load_cancel_requires_post_fault_retry_of_canceled_key():
+    events = [
+        _event(
+            "ssd_store_complete",
+            success=True,
+            completed_blocks=1,
+            completed_bytes=128,
+            completed_key_ids=["a"],
+            timestamp_ns=5,
+        ),
+        _event(
+            "ssd_load_complete",
+            success=False,
+            failure_code="canceled",
+            attempted_key_ids=["a"],
+            completed_key_ids=[],
+            completed_blocks=0,
+            completed_bytes=0,
+            quarantined=False,
+            timestamp_ns=10,
+        ),
+        _event(
+            "ssd_load_complete",
+            job_id=2,
+            success=True,
+            completed_blocks=1,
+            completed_bytes=128,
+            completed_key_ids=["a"],
+            timestamp_ns=20,
+        ),
+        _event(
+            "promotion_flight_completed",
+            job_id=2,
+            success=True,
+            blocks=1,
+            completed_key_ids=["a"],
+            consumer_request_ids=["retry"],
+            timestamp_ns=25,
+        ),
+        _event(
+            "promotion_gpu_load_completed",
+            success=True,
+            request_id="retry",
+            blocks=1,
+            tokens=16,
+            completed_key_ids=["a"],
+            timestamp_ns=30,
+        ),
+    ]
+
+    judged = _evaluate_expected_fault(
+        "load-cancel",
+        _result(expected_gate_failure="ssd_load_failures=0"),
+        events,
+    )
+
+    assert judged["passed"] is True
+    assert judged["evidence"]["post_cancel_complete_retry"] is True
+
+
+def test_load_cancel_requires_complete_canceled_key_set_on_retry():
+    events = [
+        _event(
+            "ssd_load_complete",
+            job_id=1,
+            success=False,
+            failure_code="canceled",
+            attempted_key_ids=["a", "b"],
+            completed_key_ids=[],
+            completed_blocks=0,
+            completed_bytes=0,
+            quarantined=False,
+            timestamp_ns=10,
+        ),
+        _event(
+            "ssd_load_complete",
+            job_id=2,
+            success=True,
+            completed_blocks=1,
+            completed_bytes=128,
+            completed_key_ids=["a"],
+            timestamp_ns=20,
+        ),
+        _event(
+            "promotion_flight_completed",
+            job_id=2,
+            success=True,
+            blocks=1,
+            completed_key_ids=["a"],
+            consumer_request_ids=["retry"],
+            timestamp_ns=25,
+        ),
+        _event(
+            "promotion_gpu_load_completed",
+            success=True,
+            request_id="retry",
+            blocks=1,
+            tokens=16,
+            completed_key_ids=["a"],
+            timestamp_ns=30,
+        ),
+    ]
+
+    judged = _evaluate_expected_fault(
+        "load-cancel",
+        _result(expected_gate_failure="ssd_load_failures=0"),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert judged["evidence"]["post_cancel_complete_retry"] is False
+    assert (
+        "load_cancel_retried_complete_failed_set_to_gpu"
+        in judged["failed_checks"]
+    )
+
+
+def test_load_cancel_accepts_complete_multi_key_retry_as_one_staged_set():
+    events = [
+        _event(
+            "ssd_load_complete",
+            job_id=1,
+            success=False,
+            failure_code="canceled",
+            attempted_key_ids=["a", "b"],
+            completed_key_ids=[],
+            completed_blocks=0,
+            completed_bytes=0,
+            quarantined=False,
+            timestamp_ns=10,
+        ),
+        _event(
+            "ssd_load_complete",
+            job_id=2,
+            success=True,
+            completed_blocks=2,
+            completed_bytes=256,
+            completed_key_ids=["a", "b"],
+            timestamp_ns=20,
+        ),
+        _event(
+            "promotion_flight_completed",
+            job_id=2,
+            success=True,
+            blocks=2,
+            completed_key_ids=["a", "b"],
+            consumer_request_ids=["retry"],
+            timestamp_ns=25,
+        ),
+        _event(
+            "promotion_gpu_load_completed",
+            success=True,
+            request_id="retry",
+            blocks=2,
+            tokens=32,
+            completed_key_ids=["a", "b"],
+            timestamp_ns=30,
+        ),
+    ]
+
+    judged = _evaluate_expected_fault(
+        "load-cancel",
+        _result(expected_gate_failure="ssd_load_failures=0"),
+        events,
+    )
+
+    assert judged["passed"] is True
+    assert judged["evidence"]["post_fault_load_to_gpu_key_sets"] == [["a", "b"]]
+
+
+def test_load_cancel_rejects_same_keys_spliced_across_jobs():
+    events = [
+        _event(
+            "ssd_load_complete",
+            job_id=1,
+            success=False,
+            failure_code="canceled",
+            attempted_key_ids=["a"],
+            completed_key_ids=[],
+            completed_blocks=0,
+            completed_bytes=0,
+            quarantined=False,
+            timestamp_ns=10,
+        ),
+        _event(
+            "ssd_load_complete",
+            job_id=2,
+            success=True,
+            completed_blocks=1,
+            completed_bytes=128,
+            completed_key_ids=["a"],
+            timestamp_ns=20,
+        ),
+        _event(
+            "promotion_flight_completed",
+            job_id=3,
+            success=True,
+            blocks=1,
+            completed_key_ids=["a"],
+            consumer_request_ids=["retry"],
+            timestamp_ns=25,
+        ),
+        _event(
+            "promotion_gpu_load_completed",
+            success=True,
+            request_id="retry",
+            blocks=1,
+            tokens=16,
+            completed_key_ids=["a"],
+            timestamp_ns=30,
+        ),
+    ]
+
+    judged = _evaluate_expected_fault(
+        "load-cancel",
+        _result(expected_gate_failure="ssd_load_failures=0"),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert judged["evidence"]["post_cancel_complete_retry"] is False
+
+
+def test_load_cancel_rejects_only_pre_fault_physical_chain():
+    events = [
+        *_roundtrip_events("a"),
+        _event(
+            "ssd_load_complete",
+            success=False,
+            failure_code="canceled",
+            attempted_key_ids=["a"],
+            completed_key_ids=[],
+            completed_blocks=0,
+            completed_bytes=0,
+            quarantined=False,
+            timestamp_ns=40,
+        ),
+    ]
+
+    judged = _evaluate_expected_fault(
+        "load-cancel",
+        _result(expected_gate_failure="ssd_load_failures=0"),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert (
+        "load_cancel_retried_complete_failed_set_to_gpu"
+        in judged["failed_checks"]
+    )
+
+
+def test_load_cancel_requires_both_recovery_outputs_exact():
+    events = [
+        _event(
+            "ssd_store_complete",
+            success=True,
+            completed_blocks=1,
+            completed_bytes=128,
+            completed_key_ids=["a"],
+            timestamp_ns=5,
+        ),
+        _event(
+            "ssd_load_complete",
+            success=False,
+            failure_code="canceled",
+            attempted_key_ids=["a"],
+            completed_key_ids=[],
+            completed_blocks=0,
+            completed_bytes=0,
+            quarantined=False,
+            timestamp_ns=10,
+        ),
+        _event(
+            "ssd_load_complete",
+            success=True,
+            completed_blocks=1,
+            completed_bytes=128,
+            completed_key_ids=["a"],
+            timestamp_ns=20,
+        ),
+        _event(
+            "promotion_gpu_load_completed",
+            success=True,
+            blocks=1,
+            tokens=16,
+            completed_key_ids=["a"],
+            timestamp_ns=30,
+        ),
+    ]
+    result = _result(expected_gate_failure="ssd_load_failures=0")
+    result["validation"]["all_recovery_phases_exact"] = False
+
+    judged = _evaluate_expected_fault("load-cancel", result, events)
+
+    assert judged["passed"] is False
+    assert "load_cancel_recovery_outputs_exact" in judged["failed_checks"]
+
+
+def test_expected_fault_requires_one_shot_failure_event():
+    fault = _event(
+        "ssd_store_complete",
+        success=False,
+        failure_code="enospc",
+        attempted_key_ids=["failed"],
+        completed_key_ids=[],
+        resource_skipped_key_ids=["failed"],
+        completed_blocks=0,
+        completed_bytes=0,
+        timestamp_ns=5,
+    )
+    repeated = dict(fault, timestamp_ns=6)
+
+    judged = _evaluate_expected_fault(
+        "enospc",
+        _result(expected_gate_failure="ssd_store_failures=0"),
+        [fault, repeated, *_roundtrip_events()],
+    )
+
+    assert judged["passed"] is False
+    assert "one_shot_fault_event" in judged["failed_checks"]
+
+
+def test_store_fault_rejects_unaffected_chain_completed_before_fault():
+    events = [
+        *_roundtrip_events("unaffected"),
+        _event(
+            "ssd_store_complete",
+            success=False,
+            failure_code="enospc",
+            attempted_key_ids=["failed"],
+            completed_key_ids=[],
+            resource_skipped_key_ids=["failed"],
+            completed_blocks=0,
+            completed_bytes=0,
+            timestamp_ns=40,
+        ),
+    ]
+
+    judged = _evaluate_expected_fault(
+        "enospc",
+        _result(expected_gate_failure="ssd_store_failures=0"),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert (
+        "unaffected_same_run_three_tier_roundtrip"
+        in judged["failed_checks"]
+    )
 
 
 def test_expected_enospc_rejects_completed_key_as_resource_skipped():

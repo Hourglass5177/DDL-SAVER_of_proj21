@@ -26,6 +26,7 @@ from src.integration.vllm.saver_workload import (
     SAVERWorkload,
     WorkloadPhase,
     build_multi_round_workload,
+    build_load_cancel_recovery_workload,
     build_partial_prefix_workload,
     build_prefix_reuse_workload,
     build_shared_flight_workload,
@@ -307,6 +308,98 @@ def test_service_gate_single_result_is_never_performance_eligible():
     assert saver_bench._single_result_claim_status(
         SimpleNamespace(service_gate_evidence=False)
     )["performance_claim_eligible"] is True
+
+
+def _load_cancel_diagnostic_args(**overrides):
+    values = {
+        "service_gate_evidence": False,
+        "service_gate_block_tokens": 16,
+        "connector_mode": "saver-offload",
+        "metrics_mode": "diagnostic",
+        "workload": "load_cancel_recovery",
+        "saver_ssd_fault_mode": "cancel_before_load_commit",
+        "output_dir": "/tmp/load-cancel",
+        "require_offload_roundtrip": True,
+        "require_mlt_roundtrip": False,
+        "smoke": False,
+        "expansion_sweep": False,
+        "trace_pair_diagnostic": False,
+        "cpu_pressure": False,
+        "ablation": None,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_load_cancel_diagnostic_is_bounded_and_not_performance_eligible():
+    args = _load_cancel_diagnostic_args()
+
+    assert saver_bench._validate_service_gate_evidence_args(args) is False
+    claim = saver_bench._single_result_claim_status(args)
+    assert claim["diagnostic_only"] is True
+    assert claim["performance_claim_eligible"] is False
+    assert "load-cancel recovery" in claim["performance_claim_ineligible_reason"]
+    assert "fault-injection" in claim["performance_claim_ineligible_reason"]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"saver_ssd_fault_mode": "none"}, "must be used together"),
+        ({"workload": "tier_stress"}, "must be used together"),
+        ({"connector_mode": "native"}, "connector-mode saver-offload"),
+        ({"metrics_mode": "summary"}, "metrics-mode diagnostic"),
+        ({"output_dir": ""}, "run-scoped --output-dir"),
+        ({"require_offload_roundtrip": False}, "require-offload-roundtrip"),
+        ({"service_gate_evidence": True}, "cannot use --service-gate-evidence"),
+        ({"smoke": True}, "cannot be combined"),
+        ({"trace_pair_diagnostic": True}, "cannot be combined"),
+        ({"ablation": "no_policy"}, "cannot be combined"),
+    ],
+)
+def test_load_cancel_diagnostic_rejects_unqualified_combinations(
+    overrides, message
+):
+    with pytest.raises(SystemExit, match=message):
+        saver_bench._validate_service_gate_evidence_args(
+            _load_cancel_diagnostic_args(**overrides)
+        )
+
+
+def test_all_ssd_fault_injection_results_are_diagnostic_only():
+    claim = saver_bench._single_result_claim_status(
+        SimpleNamespace(
+            service_gate_evidence=False,
+            workload="tier_stress",
+            saver_ssd_fault_mode="enospc_before_write",
+        )
+    )
+
+    assert claim["diagnostic_only"] is True
+    assert claim["performance_claim_eligible"] is False
+    assert "fault-injection" in claim["performance_claim_ineligible_reason"]
+
+
+@pytest.mark.parametrize(
+    "fault_mode",
+    ["enospc_before_write", "error_after_publish"],
+)
+def test_store_fault_diagnostic_requires_the_qualified_tier_stress_gate(
+    fault_mode,
+):
+    args = _load_cancel_diagnostic_args(
+        workload="tier_stress",
+        saver_ssd_fault_mode=fault_mode,
+    )
+
+    assert saver_bench._validate_service_gate_evidence_args(args) is False
+    args.metrics_mode = "summary"
+    with pytest.raises(SystemExit, match="metrics-mode diagnostic"):
+        saver_bench._validate_service_gate_evidence_args(args)
+    args.metrics_mode = "diagnostic"
+    args.trace_pair_diagnostic = True
+    with pytest.raises(SystemExit, match="cannot be combined"):
+        saver_bench._validate_service_gate_evidence_args(args)
 
 
 @pytest.mark.parametrize("workload", ["shared_flight", "partial_prefix"])
@@ -954,6 +1047,92 @@ def test_tier_stress_has_gpu_resident_reference_before_pressure():
     assert workload.phases[1].prompts == workload.phases[0].prompts
     assert names.index("reference") < names.index("gpu_fill")
     assert names.index("reference") < names.index("recovery")
+
+
+def test_load_cancel_recovery_replays_bounded_pressure_and_exact_retries():
+    workload = build_load_cancel_recovery_workload(
+        model_id="Qwen/Qwen3-1.7B",
+        gpu_util=0.55,
+        context_len=1024,
+        cpu_capacity_gb=0.05,
+        seed=41,
+        gpu_blocks=256,
+    )
+
+    assert workload.name == "load-cancel-recovery"
+    assert [phase.name for phase in workload.phases] == [
+        "warmup",
+        "reference",
+        "cancel_gpu_fill",
+        "cancel_cpu_fill",
+        "cancel_ssd_fill",
+        "cancel_recovery",
+        "retry_gpu_fill",
+        "retry_cpu_fill",
+        "retry_ssd_fill",
+        "retry_recovery",
+    ]
+    assert workload.phases[1].prompts == workload.phases[0].prompts
+    cancel_recovery = workload.phases[5]
+    retry_recovery = workload.phases[-1]
+    assert cancel_recovery.prompts == retry_recovery.prompts == [workload.target_prompt]
+    assert cancel_recovery.validate_output is True
+    assert retry_recovery.validate_output is True
+    assert workload.phases[2].prompts == workload.phases[6].prompts
+    assert workload.phases[3].prompts == workload.phases[7].prompts
+    assert workload.phases[4].prompts == workload.phases[8].prompts
+
+
+def test_load_cancel_recovery_requires_both_fail_open_and_retry_outputs(monkeypatch):
+    workload = SAVERWorkload(
+        name="load-cancel-recovery",
+        target_prompt="target",
+        phases=[
+            WorkloadPhase("warmup", ["target"], [0]),
+            WorkloadPhase("reference", ["target"], [1]),
+            WorkloadPhase("cancel_recovery", ["target"], [0], validate_output=True),
+            WorkloadPhase("retry_recovery", ["target"], [0], validate_output=True),
+        ],
+    )
+    responses = iter(["cold", "reference", "wrong", "reference"])
+
+    async def fake_send_request(*_args, **_kwargs):
+        return {
+            "success": True,
+            "output_text": next(responses),
+            "cached_tokens": 0,
+            "prompt_tokens": 48,
+            "output_tokens": 8,
+            "ttft_s": 0.01,
+            "e2el_s": 0.02,
+        }
+
+    class Metrics:
+        def record_request(self, **_kwargs):
+            return None
+
+    monkeypatch.setattr(saver_bench, "_send_request", fake_send_request)
+    result = asyncio.run(
+        _run_workload_phases(None, "http://unused", workload, "model", 8, Metrics())
+    )
+
+    validation = result["validation"]
+    assert validation["exact_match"] is False
+    assert validation["all_recovery_phases_exact"] is False
+    assert validation["recovery_phase_validation"]["cancel_recovery"]["exact_match"] is False
+    assert validation["recovery_phase_validation"]["retry_recovery"]["exact_match"] is True
+
+
+def test_cli_accepts_load_cancel_recovery_workload(monkeypatch):
+    monkeypatch.setattr(
+        saver_bench.sys,
+        "argv",
+        ["saver_bench.py", "--workload", "load_cancel_recovery"],
+    )
+
+    args = saver_bench._parse_args()
+
+    assert args.workload == "load_cancel_recovery"
 
 
 def test_shared_flight_reuses_tier_pressure_and_only_final_phase_is_concurrent():

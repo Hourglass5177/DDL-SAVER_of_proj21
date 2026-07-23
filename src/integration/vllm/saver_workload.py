@@ -633,6 +633,85 @@ def build_tier_stress_workload(
     )
 
 
+def build_load_cancel_recovery_workload(
+    *,
+    gpu_util: float = 0.45,
+    context_len: int = 2048,
+    cpu_capacity_gb: float = 0.032,
+    model_id: str = "Qwen/Qwen3-1.7B",
+    seed: int = 42,
+    gpu_blocks: int | None = None,
+) -> SAVERWorkload:
+    """Build the one-shot SSD-load-cancel recovery diagnostic.
+
+    This is deliberately *not* the five-round ``multi_round`` workload.  It
+    has one stable target and replays one bounded tier-stress pressure
+    working set twice:
+
+    ``warmup -> reference -> initial pressure -> cancel recovery``
+    ``-> retry pressure -> retry recovery``.
+
+    A runner may arm ``cancel_before_load_commit`` once.  The first recovery
+    must then remain output-exact via fail-open recomputation.  Replaying the
+    same pressure working set evicts that recomputed target again without
+    growing SSD identity or making the diagnostic depend on spare capacity.
+    The final recovery is therefore a post-cancel retry, not a duplicate
+    request against the first GPU-resident fallback.
+    """
+    initial = build_tier_stress_workload(
+        gpu_util=gpu_util,
+        context_len=context_len,
+        cpu_capacity_gb=cpu_capacity_gb,
+        model_id=model_id,
+        seed=seed,
+        gpu_blocks=gpu_blocks,
+    )
+    target = initial.target_prompt
+
+    def _renamed_pressure(
+        source: SAVERWorkload,
+        prefix: str,
+    ) -> list[WorkloadPhase]:
+        return [
+            WorkloadPhase(
+                name=f"{prefix}_{phase.name}",
+                prompts=list(phase.prompts),
+                expected_cache_hits=list(phase.expected_cache_hits),
+                min_delay_s=phase.min_delay_s,
+                validate_output=False,
+                concurrent=phase.concurrent,
+            )
+            for phase in source.phases[2:-1]
+        ]
+
+    initial_recovery = initial.phases[-1]
+    return SAVERWorkload(
+        name="load-cancel-recovery",
+        phases=[
+            initial.phases[0],
+            initial.phases[1],
+            *_renamed_pressure(initial, "cancel"),
+            WorkloadPhase(
+                name="cancel_recovery",
+                prompts=[target],
+                expected_cache_hits=[0],
+                min_delay_s=initial_recovery.min_delay_s,
+                validate_output=True,
+            ),
+            *_renamed_pressure(initial, "retry"),
+            WorkloadPhase(
+                name="retry_recovery",
+                prompts=[target],
+                expected_cache_hits=[0],
+                min_delay_s=initial_recovery.min_delay_s,
+                validate_output=True,
+            ),
+        ],
+        target_prompt=target,
+        reference_output="",
+    )
+
+
 def build_shared_flight_workload(
     *,
     gpu_util: float = 0.45,

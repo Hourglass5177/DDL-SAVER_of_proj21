@@ -164,6 +164,8 @@ def _key_ids(event: dict[str, Any], field: str) -> tuple[str, ...]:
 
 def _causal_three_tier_roundtrip_keys(
     events: list[dict[str, Any]],
+    *,
+    not_before_ns: int = 0,
 ) -> set[str]:
     """Return keys with an observed store -> load -> GPU completion chain."""
     timestamps: dict[str, dict[str, list[int]]] = {}
@@ -174,12 +176,43 @@ def _causal_three_tier_roundtrip_keys(
     }
     for event in events:
         stage = stages.get(str(event.get("event", "")))
-        if stage is None or event.get("success") is not True:
+        if stage is None:
+            continue
+        keys = _key_ids(event, "completed_key_ids")
+        if stage == "store":
+            completed = int(event.get("completed_blocks", 0) or 0)
+            completed_bytes = int(event.get("completed_bytes", 0) or 0)
+            if not keys or completed != len(keys) or completed_bytes <= 0:
+                continue
+        elif stage == "load":
+            completed = int(event.get("completed_blocks", 0) or 0)
+            completed_bytes = int(event.get("completed_bytes", 0) or 0)
+            if (
+                event.get("success") is not True
+                or not keys
+                or completed != len(keys)
+                or completed_bytes <= 0
+            ):
+                continue
+        elif event.get("success") is not True or not keys:
+            continue
+        elif (
+            int(
+                event.get(
+                    "completed_blocks",
+                    event.get("blocks", 0),
+                )
+                or 0
+            )
+            != len(keys)
+        ):
             continue
         timestamp_ns = int(event.get("timestamp_ns", 0) or 0)
         if timestamp_ns <= 0:
             continue
-        for key in _key_ids(event, "completed_key_ids"):
+        if stage == "store" and timestamp_ns < not_before_ns:
+            continue
+        for key in keys:
             per_key = timestamps.setdefault(
                 key, {"store": [], "load": [], "gpu": []}
             )
@@ -194,6 +227,71 @@ def _causal_three_tier_roundtrip_keys(
         ):
             causal.add(key)
     return causal
+
+
+def _post_fault_load_to_gpu_key_sets(
+    events: list[dict[str, Any]],
+    fault_timestamp_ns: int,
+) -> set[frozenset[str]]:
+    """Return complete key sets loaded from SSD and then committed to GPU."""
+    loaded: dict[int, tuple[frozenset[str], int]] = {}
+    flights: list[tuple[frozenset[str], frozenset[str], int]] = []
+    completed: set[frozenset[str]] = set()
+    for event in sorted(events, key=lambda item: int(item.get("timestamp_ns", 0))):
+        timestamp_ns = int(event.get("timestamp_ns", 0) or 0)
+        if timestamp_ns <= fault_timestamp_ns:
+            continue
+        if (
+            event.get("event") == "ssd_load_complete"
+            and event.get("success") is True
+        ):
+            keys = _key_ids(event, "completed_key_ids")
+            job_id = event.get("job_id")
+            if (
+                keys
+                and job_id is not None
+                and int(event.get("completed_blocks", 0) or 0) == len(keys)
+                and int(event.get("completed_bytes", 0) or 0) > 0
+            ):
+                loaded[int(job_id)] = (frozenset(keys), timestamp_ns)
+        elif (
+            event.get("event") == "promotion_flight_completed"
+            and event.get("success") is True
+            and event.get("job_id") is not None
+        ):
+            job_id = int(event["job_id"])
+            keys = frozenset(_key_ids(event, "completed_key_ids"))
+            consumers = frozenset(
+                str(value) for value in event.get("consumer_request_ids", [])
+            )
+            load = loaded.get(job_id)
+            if (
+                keys
+                and consumers
+                and load is not None
+                and load[0] == keys
+                and load[1] <= timestamp_ns
+            ):
+                flights.append((keys, consumers, timestamp_ns))
+        elif (
+            event.get("event") == "promotion_gpu_load_completed"
+            and event.get("success") is True
+        ):
+            keys = _key_ids(event, "completed_key_ids")
+            completed_blocks = int(
+                event.get("completed_blocks", event.get("blocks", 0)) or 0
+            )
+            if not keys or completed_blocks != len(keys):
+                continue
+            key_set = frozenset(keys)
+            if any(
+                flight_keys == key_set
+                and str(event.get("request_id", "")) in consumers
+                and flight_ns <= timestamp_ns
+                for flight_keys, consumers, flight_ns in flights
+            ):
+                completed.add(key_set)
+    return completed
 
 
 def _common_service_checks(
@@ -322,6 +420,10 @@ def _evaluate_expected_fault(
             for key in event_failed
         )
     failed_keys = {key for key, _timestamp_ns in failed_attempts}
+    latest_fault_timestamp_ns = max(
+        (timestamp_ns for _key, timestamp_ns in failed_attempts),
+        default=0,
+    )
     publication_events = [
         event
         for event in events
@@ -385,8 +487,23 @@ def _evaluate_expected_fault(
         ):
             invalid_external_hits.add(key)
     unaffected_roundtrip_keys = (
-        _causal_three_tier_roundtrip_keys(events) - failed_keys
+        _causal_three_tier_roundtrip_keys(
+            events,
+            not_before_ns=latest_fault_timestamp_ns,
+        )
+        - failed_keys
     )
+    post_fault_load_to_gpu_key_sets = _post_fault_load_to_gpu_key_sets(
+        events, latest_fault_timestamp_ns
+    )
+    failed_key_set = frozenset(failed_keys)
+    complete_post_cancel_retry = (
+        bool(failed_key_set)
+        and failed_key_set in post_fault_load_to_gpu_key_sets
+    )
+    post_fault_load_to_gpu_keys = set().union(
+        *(set(key_set) for key_set in post_fault_load_to_gpu_key_sets)
+    ) if post_fault_load_to_gpu_key_sets else set()
     resource_skipped_keys = {
         key
         for event in fault_events
@@ -418,6 +535,7 @@ def _evaluate_expected_fault(
     checks.update(
         {
             "expected_fault_observed": bool(fault_events),
+            "one_shot_fault_event": len(fault_events) == 1,
             "aggregated_failure_code_observed": aggregated_failure_count > 0,
             "ordinary_roundtrip_gate_was_requested": (
                 functional_gate.get("requested") == "offload-roundtrip"
@@ -450,6 +568,13 @@ def _evaluate_expected_fault(
                     for event in fault_events
                 )
             ),
+            "load_cancel_recovery_outputs_exact": (
+                case != "load-cancel"
+                or result.get("validation", {}).get(
+                    "all_recovery_phases_exact"
+                )
+                is True
+            ),
             "fault_keys_not_reported_physical_store": (
                 direction != "store" or not invalid_publications
             ),
@@ -457,7 +582,10 @@ def _evaluate_expected_fault(
                 not invalid_external_hits
             ),
             "unaffected_same_run_three_tier_roundtrip": bool(
-                unaffected_roundtrip_keys
+                unaffected_roundtrip_keys or case == "load-cancel"
+            ),
+            "load_cancel_retried_complete_failed_set_to_gpu": (
+                case != "load-cancel" or complete_post_cancel_retry
             ),
             "gpu_reference_cached_tokens>0": int(
                 result.get("validation", {}).get("reference_cached_tokens", 0) or 0
@@ -498,6 +626,13 @@ def _evaluate_expected_fault(
             "fault_keys_gpu_completed_before_retry": sorted(invalid_external_hits),
             "fault_keys_recovered_after_retry": sorted(recovered_after_fault),
             "unaffected_roundtrip_key_ids": sorted(unaffected_roundtrip_keys),
+            "post_fault_load_to_gpu_key_ids": sorted(
+                post_fault_load_to_gpu_keys
+            ),
+            "post_fault_load_to_gpu_key_sets": sorted(
+                sorted(key_set) for key_set in post_fault_load_to_gpu_key_sets
+            ),
+            "post_cancel_complete_retry": complete_post_cancel_retry,
             "ordinary_roundtrip_gate_exit_semantics": (
                 "the public gate is deliberately requested and must reject the "
                 "expected SSD failure predicate; every other physical predicate "
@@ -1255,7 +1390,12 @@ def _base_saver_command(
 def _fault_command(
     args: argparse.Namespace, case: str, output_dir: Path, ssd_root: Path
 ) -> list[str]:
-    command = _base_saver_command(args, output_dir, ssd_root)
+    workload = (
+        "load_cancel_recovery" if case == "load-cancel" else "tier_stress"
+    )
+    command = _base_saver_command(
+        args, output_dir, ssd_root, workload=workload
+    )
     command.extend(["--saver-ssd-fault-mode", str(FAULT_CASES[case]["hook"])])
     return command
 

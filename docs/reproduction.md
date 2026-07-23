@@ -510,7 +510,7 @@ python experiments/run_native_data_gates.py \
   --gpu-memory-utilization 0.40 --cpu-gb 0.25 --ssd-gb 4
 ```
 
-runner会保留普通`--require-offload-roundtrip`，因此进程可按预期非零退出，但只允许相应`ssd_store_failures=0`或`ssd_load_failures=0`谓词失败；其余完整物理往返、exact、run identity和未受影响key必须成立。故障key还要证明未被发布为resident/store/external hit。不能只看到注入异常就写成门禁通过。
+runner会保留普通`--require-offload-roundtrip`，因此进程可按预期非零退出，但只允许相应`ssd_store_failures=0`或`ssd_load_failures=0`谓词失败；其余完整物理往返、exact和run identity必须成立。restart store批次允许部分成功，失败事件中已完成的`completed_key_ids`仍可构成故障发生后未受影响的物理链，真正failed/resource-skipped key不得冒充成功。load是staged all-or-nothing；`load-cancel`使用专用两轮压力，第一次取消后必须exact fail-open，第二轮重放同一有界压力工作集再次逐出同一target，并要求整组被取消key随后以同一job/consumer血缘和相同集合完成successful SSD load→GPU completion。故障key还要证明在合法重试前未被发布为resident/store/external hit。故障注入和该专用workload都强制标记为diagnostic-only，并禁止与smoke、trace-pair、消融或非专用workload组合；不能只看到注入异常、全局external token或最终一次exact就写成门禁通过或性能结论。
 
 `shared-flight`要求同边界并发请求、唯一物理读和最后一个正常`request_finished`后的
 promotion/staging零状态；严格partial-prefix使用真实token-ID prompt，执行“一块primer、

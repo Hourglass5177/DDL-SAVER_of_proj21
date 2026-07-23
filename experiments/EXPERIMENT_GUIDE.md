@@ -230,6 +230,14 @@ python experiments/run_native_data_gates.py \
 请求ID/digest客户端事实和manager原始物理事件；partial还要对账primer与reference/recovery
 前缀token摘要。缺证据直接失败，不能用单元测试、手写snapshot或APC `cached_tokens`代替。
 
+故障判定按方向区分事务粒度：restart store失败批次中已发布的`completed_key_ids`仍是有效
+物理完成子集，load失败批次则必须保持0 completed block/byte/key。`load-cancel`不能只跑一次
+recovery后因exact重算而通过；统一runner会重放同一有界pressure工作集，分别验证取消后的
+fail-open输出和再次逐出后的完整失败key集合SSD load→GPU retry，两次都必须与GPU reference
+同边界exact。retry证据必须由相同job ID的SSD load与promotion flight、flight consumer和GPU
+request串成完整血缘；store fault的未受影响链必须从fault时间点开始。所有故障注入结果均为
+diagnostic-only，不得进入性能结论。
+
 ```bash
 python experiments/run_native_data_gates.py \
   --model Qwen/Qwen3-4B \

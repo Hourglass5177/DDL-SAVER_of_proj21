@@ -1024,3 +1024,29 @@ BPE tokenizer可能跨`prefix + suffix`拼接边界合并token。即使完整pro
 
 “完整块原子”不等于“整个批次全成全败”。报告必须分别描述每个方向和持久性模式的发布点，
 并区分观测血缘允许的真实部分成功与资格门禁要求的零失败。
+
+## BUG 46: 预期故障门禁丢弃部分成功或没有故障后重试（2026-07-23）
+
+### 症状
+
+ENOSPC和publish窗口故障的restart store批次中，多个key已独立完成发布，只有一个key失败；
+若按整个job的`success=false`丢弃全部`completed_key_ids`，会误报没有未受影响三级链。另一边，
+普通`tier_stress`只有一次SSD恢复机会；load被one-shot取消后可以正确fail-open重算并保持
+exact，但没有第二次load，不能据此宣称取消后的SSD恢复仍有效。
+
+### 修复
+
+- store物理血缘按`completed_blocks == len(completed_key_ids)>0`消费已发布子集，即使批次整体
+  失败；failed/resource-skipped key仍严格排除；
+- load继续保持staged all-or-nothing，失败job的completed block/byte/key必须全部为0；
+- load-cancel改用两轮专用workload：首次压力触发取消并验证fail-open输出，第二轮重放同一
+  有界工作集再次逐出相同target，避免额外SSD身份/容量干扰，并验证完整失败key集合的
+  successful load→GPU completion；
+- 两次recovery分别与reference核对，最终retry成功不能掩盖第一次输出错误；one-shot hook也
+  必须只产生一个预期fault event；retry通过job/flight/consumer/request绑定，store故障的
+  未受影响链必须发生在fault之后；故障注入结果强制标记为diagnostic-only。
+
+### 教训
+
+故障测试既不能把真实部分成功抹掉，也不能把“安全重算”冒充“故障后恢复”。证据必须匹配事务
+粒度，并主动创造故障后的第二次物理机会。
