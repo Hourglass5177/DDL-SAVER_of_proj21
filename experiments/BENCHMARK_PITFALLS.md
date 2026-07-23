@@ -493,7 +493,7 @@ vLLM默认prefix hash使用Python `hash()`，没有在进程启动前固定`PYTH
 
 - runner对子进程固定稳定seed；显式SSD root标记`restart`模式。
 - namespace记录prefix hash算法、seed身份和持久化模式；直接启动restart模式但无稳定seed时fail-fast。
-- `run_persistence_gate.py`只在run1使用同服务完整`--require-offload-roundtrip`。run2允许纯读取复用且不要求本轮write/demote，但必须在第一笔新物理store前证明run1 key的SSD read→GPU load因果链；run3要求定点checksum拒绝、未损坏key继续物理恢复。三个阶段都按精确key事件核对最终索引和文件集合。
+- `run_persistence_gate.py`只在run1使用同服务完整`--require-offload-roundtrip`。run2允许纯读取复用且不要求本轮write/demote，但必须在第一笔新物理store前证明run1 key的SSD read→GPU load因果链；run3要求定点checksum拒绝、未损坏key继续物理恢复。损坏key若在拒绝后完成有效重发布，可以再次恢复；判定必须按rejection→publication/store→load→GPU的状态顺序，不能仅按key终身禁止。三个阶段都按精确key事件核对最终索引和文件集合。
 - 不要把run2合法的零新写入判成跨重启失败，也不要因为run2有aggregate promote/external token就跳过物理read bytes、同key时序、run identity和run1集合交集。
 
 ### 教训

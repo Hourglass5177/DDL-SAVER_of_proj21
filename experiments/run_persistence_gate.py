@@ -370,22 +370,58 @@ def _validate_corruption_recovery(
     if unrelated_rejections:
         raise AssertionError("run3 reported an unrelated SSD load rejection")
 
-    successful_load_keys = {
-        key
-        for event in _successful_loads(events)
-        for key in _completed_key_ids(event)
-    }
-    successful_gpu_keys = {
-        key
-        for event in events
-        if event.get("event") == "promotion_gpu_load_completed"
-        and event.get("success") is True
-        for key in _promotion_key_ids(event)
-    }
-    if corrupt_key in successful_load_keys or corrupt_key in successful_gpu_keys:
-        raise AssertionError(
-            "corrupt payload was reported as a successful SSD/GPU restore"
-        )
+    first_rejection_ns = min(
+        int(event.get("timestamp_ns", 0)) for event in rejected
+    )
+    latest_rejection_ns: int | None = None
+    publication_ns: int | None = None
+    republication_ns: int | None = None
+    valid_load_ns: int | None = None
+    restored_after_republication = False
+    for event in sorted(events, key=lambda item: int(item.get("timestamp_ns", 0))):
+        name = event.get("event")
+        timestamp_ns = int(event.get("timestamp_ns", 0))
+        if event in rejected:
+            latest_rejection_ns = timestamp_ns
+            publication_ns = None
+            republication_ns = None
+            valid_load_ns = None
+            restored_after_republication = False
+        elif (
+            name == "ssd_store_published"
+            and event.get("success") is True
+            and event.get("key_id") == corrupt_key
+            and latest_rejection_ns is not None
+            and timestamp_ns > latest_rejection_ns
+        ):
+            publication_ns = timestamp_ns
+        elif name == "ssd_store_complete" and event.get("success") is True:
+            if corrupt_key not in _completed_key_ids(event):
+                continue
+            if publication_ns is None or timestamp_ns < publication_ns:
+                raise AssertionError(
+                    "corrupt key completed store without post-rejection publication"
+                )
+            republication_ns = timestamp_ns
+        elif name == "ssd_load_complete" and event.get("success") is True:
+            if corrupt_key not in _completed_key_ids(event):
+                continue
+            if republication_ns is None or timestamp_ns < republication_ns:
+                raise AssertionError(
+                    "corrupt payload was reported as a successful SSD load"
+                )
+            valid_load_ns = timestamp_ns
+        elif (
+            name == "promotion_gpu_load_completed"
+            and event.get("success") is True
+        ):
+            if corrupt_key not in _promotion_key_ids(event):
+                continue
+            if valid_load_ns is None or timestamp_ns < valid_load_ns:
+                raise AssertionError(
+                    "corrupt payload was reported as a successful GPU restore"
+                )
+            restored_after_republication = True
 
     unaffected = set(persisted_keys) - {corrupt_key}
     chain = _physical_ssd_to_gpu_chain(
@@ -411,9 +447,10 @@ def _validate_corruption_recovery(
     return {
         "run_id": run_id,
         "commit": commit,
-        "rejected_timestamp_ns": min(
-            int(event.get("timestamp_ns", 0)) for event in rejected
-        ),
+        "first_rejected_timestamp_ns": first_rejection_ns,
+        "latest_rejected_timestamp_ns": latest_rejection_ns,
+        "target_republished": republication_ns is not None,
+        "target_restored_after_republication": restored_after_republication,
         "unaffected_reused_key_count": len(chain["completed_keys"]),
         "physical_read_bytes": system_read_bytes,
         "external_hit_tokens": external_hit_tokens,
@@ -743,23 +780,7 @@ def _execute(args: argparse.Namespace, report: dict[str, Any]) -> None:
         replacement = None
     else:
         replacement = _validate_saver_file(replacement_path, corrupt_key)
-        published_after_rejection = any(
-            event.get("event") == "ssd_store_published"
-            and event.get("success") is True
-            and event.get("key_id") == corrupt_key
-            and int(event.get("timestamp_ns", 0))
-            > int(corruption_evidence["rejected_timestamp_ns"])
-            for event in events3
-        )
-        completed_after_rejection = any(
-            event.get("event") == "ssd_store_complete"
-            and event.get("success") is True
-            and corrupt_key in _completed_key_ids(event)
-            and int(event.get("timestamp_ns", 0))
-            > int(corruption_evidence["rejected_timestamp_ns"])
-            for event in events3
-        )
-        if not published_after_rejection or not completed_after_rejection:
+        if corruption_evidence["target_republished"] is not True:
             raise AssertionError(
                 "corrupt key exists without a post-rejection physical republication"
             )

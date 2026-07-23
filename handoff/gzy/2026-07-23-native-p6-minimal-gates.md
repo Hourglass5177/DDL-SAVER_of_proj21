@@ -45,8 +45,9 @@ payload均已由run1发布。旧脚本仍给run2传`--require-offload-roundtrip`
 3. run2改用跨重启专用判定：run1 key、物理read bytes、SSD load→GPU load时序、
    external token、GPU完成块、首次新store前复用、run identity和事件/索引/文件对账。
    本轮demote/write允许为零。
-4. run3改用corruption专用判定：精确checksum rejection/quarantine、损坏key不得成功恢复、
-   未损坏key仍SSD→GPU、有效重发布或最终缺席，以及完整集合对账。
+4. run3改用corruption专用判定：精确checksum rejection/quarantine、损坏key只有在完成
+   新的publication/store后才允许再次恢复、未损坏key仍SSD→GPU、有效重发布或最终缺席，
+   以及完整集合对账。
 
 ## 本地修改与验证
 
@@ -71,7 +72,7 @@ python -m pytest \
 # 102 passed
 
 python -m pytest tests/test_saver -q
-# 613 passed
+# 615 passed
 
 python -m compileall -q \
   experiments/run_persistence_gate.py \
@@ -82,9 +83,38 @@ git diff --check
 ```
 
 这只是本地runner合同回归，不是原生跨重启通过证据。
-独立只读auditor未发现P0/P1/P2；残余风险是当前同key因果使用timestamp关联，依赖manager
-现有的单key单活跃promotion-flight不变量。未来放宽为同key多flight时，应为SSD/GPU事件补充
+独立只读auditor先发现并推动闭合了“后续rejection未使旧republication状态失效”的P1；
+最终复核未发现遗留P0/P1/P2。残余风险是当前同key因果使用timestamp关联，依赖manager现有
+的单key单活跃promotion-flight不变量。未来放宽为同key多flight时，应为SSD/GPU事件补充
 job/request correlation。
+
+## 原生反馈与第二轮修正
+
+`0b6845b`第一次重跑把output误放在30GB容器根盘，复制corruption snapshot时触发ENOSPC，
+没有生成完整report。这是工件路径错误，不是数据面结论。按既有清理授权删除可重建的
+`.saver`/`run-slab.bin`和旧显式SSD root，保留日志、JSON和`PAYLOADS_CLEANED.txt`；根盘恢复
+约8.3GB。后续所有大型工件必须直接写XFS `/root/autodl-tmp`。
+
+第二次在XFS运行，工件：
+
+```text
+/root/autodl-tmp/proj21-evidence/native-p6-persistence-0b6845b-r2/
+```
+
+该次证明run2专用合同通过：
+
+- run1 keys：1466；run1同key完整roundtrip keys：8；
+- run2在零新store下复用1466个run1 keys；
+- physical SSD read bytes：3477602304；
+- SSD→GPU completed blocks：1474；
+- external-hit tokens：23584；
+- run2 exact、clean commit和三账对账通过。
+
+run3真实事件为
+`checksum rejection/quarantine → 重算 → store_published/store_complete → 后续load/GPU`。
+旧增量把同key后续恢复终身禁止，因而误报；现已改为按最近一次rejection重置的状态机。
+只有重新完成publication/store后才允许load/GPU，最终indexed文件仍校验key、geometry和
+BLAKE2b-128。上述XFS工件有`MANIFEST.sha256`，但整体status为failed，只能作为诊断证据。
 
 ## 停止条件与下一步
 

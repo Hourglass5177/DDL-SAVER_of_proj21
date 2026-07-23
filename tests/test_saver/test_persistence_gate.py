@@ -336,6 +336,103 @@ def test_corruption_recovery_rejects_corrupt_key_as_successful_load():
         )
 
 
+def test_corruption_recovery_accepts_restore_after_valid_republication():
+    events = [
+        {
+            "event": "ssd_load_rejected",
+            "run_id": "run-3",
+            "timestamp_ns": 10,
+            "success": False,
+            "key_id": "bad",
+            "failure_code": "checksum_mismatch",
+            "quarantined": True,
+        },
+        {
+            "event": "ssd_store_published",
+            "run_id": "run-3",
+            "timestamp_ns": 20,
+            "success": True,
+            "key_id": "bad",
+        },
+        {
+            "event": "ssd_store_complete",
+            "run_id": "run-3",
+            "timestamp_ns": 30,
+            "success": True,
+            "completed_blocks": 1,
+            "completed_bytes": 128,
+            "completed_key_ids": ["bad"],
+            "skipped_existing_key_ids": [],
+        },
+        _load(40, "bad", run_id="run-3"),
+        _gpu_load(50, "bad", run_id="run-3"),
+        _load(60, "good", run_id="run-3"),
+        _gpu_load(70, "good", run_id="run-3"),
+    ]
+
+    evidence = _validate_corruption_recovery(
+        _stage_result(run_id="run-3", external_tokens=32, gpu_blocks=2),
+        events,
+        persisted_keys={"bad", "good"},
+        corrupt_key="bad",
+    )
+
+    assert evidence["target_republished"] is True
+    assert evidence["target_restored_after_republication"] is True
+
+
+def test_corruption_recovery_resets_republication_after_later_rejection():
+    events = [
+        {
+            "event": "ssd_load_rejected",
+            "run_id": "run-3",
+            "timestamp_ns": 10,
+            "success": False,
+            "key_id": "bad",
+            "failure_code": "checksum_mismatch",
+            "quarantined": True,
+        },
+        {
+            "event": "ssd_store_published",
+            "run_id": "run-3",
+            "timestamp_ns": 20,
+            "success": True,
+            "key_id": "bad",
+        },
+        {
+            "event": "ssd_store_complete",
+            "run_id": "run-3",
+            "timestamp_ns": 30,
+            "success": True,
+            "completed_blocks": 1,
+            "completed_bytes": 128,
+            "completed_key_ids": ["bad"],
+            "skipped_existing_key_ids": [],
+        },
+        {
+            "event": "ssd_load_rejected",
+            "run_id": "run-3",
+            "timestamp_ns": 40,
+            "success": False,
+            "key_id": "bad",
+            "failure_code": "checksum_mismatch",
+            "quarantined": True,
+        },
+        _load(50, "bad", run_id="run-3"),
+        _gpu_load(60, "bad", run_id="run-3"),
+        _load(70, "good", run_id="run-3"),
+        _gpu_load(80, "good", run_id="run-3"),
+    ]
+
+    with pytest.raises(AssertionError, match="successful SSD load"):
+        _validate_corruption_recovery(
+            _stage_result(run_id="run-3", external_tokens=32, gpu_blocks=2),
+            events,
+            persisted_keys={"bad", "good"},
+            corrupt_key="bad",
+        )
+
+
 def test_validate_saver_file_accepts_valid_republication(tmp_path):
     payload = b"replacement-payload"
     checksum = hashlib.blake2b(payload, digest_size=16).hexdigest()
