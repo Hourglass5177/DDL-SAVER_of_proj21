@@ -9,6 +9,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
+from src.runtime.artifacts import load_jsonl_objects
+
 
 def _percentile(values: list[float], fraction: float) -> float | None:
     if not values:
@@ -622,85 +624,95 @@ def _policy_events_by_phase(
         str(request.get("request_id") or ""): index
         for index, request in enumerate(requests)
     }
-    for path in root.glob(f"{run_id}.*.jsonl"):
-        telemetry_bytes += path.stat().st_size
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            event_name = str(event.get("event") or "")
-            if not (
-                event_name.startswith("policy_")
-                or event_name
-                in {
-                    "backing_admission",
-                    "recompute_profile_observed",
-                    "recompute_profile_rejected",
-                    "sticky_store_upgrade",
-                }
-            ):
-                continue
-            policy_events += 1
-            request_id = str(event.get("request_id") or "")
-            index: int | None = request_index.get(request_id)
-            # vLLM's OpenAI server wraps --request-id-prefix with its own
-            # completion prefix and suffix (for example
-            # ``cmpl-trace-<hash>-7-0-<uuid>``).  The versioned trace marker
-            # remains unique; only its first following numeric component is
-            # the runner-owned trace index.
-            marker_offset = request_id.find(request_prefix)
-            if marker_offset >= 0 and request_id.count(request_prefix) == 1:
-                suffix = request_id[marker_offset + len(request_prefix) :]
-                index_text = suffix.split("-", 1)[0]
-                if index_text.isdigit():
-                    index = int(index_text)
-            if index is None or index >= len(requests):
-                unassigned += 1
-                continue
-            assigned += 1
-            event_weight = (
-                max(1, int(event.get("decision_count", 1) or 1))
-                if event_name == "policy_decision"
-                else 1
-            )
-            if event_name in {
-                "policy_decision",
-                "policy_feedback",
-                "policy_weight_update",
-                "policy_fallback",
+    paths = sorted(root.glob(f"{run_id}.*.jsonl"))
+    telemetry_bytes = sum(path.stat().st_size for path in paths)
+    events, parse_errors = load_jsonl_objects(paths)
+    if parse_errors:
+        return {
+            "available": False,
+            "reason": (
+                "run-scoped policy metrics contain "
+                f"{len(parse_errors)} malformed JSONL records"
+            ),
+            "assigned_event_count": 0,
+            "request_scoped_action_event_count": 0,
+            "unassigned_event_count": 0,
+            "telemetry_bytes": telemetry_bytes,
+            "parse_error_count": len(parse_errors),
+            "parse_errors": parse_errors,
+            "by_phase": {},
+        }
+    for event in events:
+        event_name = str(event.get("event") or "")
+        if not (
+            event_name.startswith("policy_")
+            or event_name
+            in {
                 "backing_admission",
+                "recompute_profile_observed",
+                "recompute_profile_rejected",
                 "sticky_store_upgrade",
-            }:
-                request_scoped_action_events += event_weight
-            phase = str(requests[index]["phase"])
-            summary = by_phase.setdefault(
-                phase,
-                {
-                    "event_counts": {},
-                    "reason_counts": {},
-                    "action_counts": {},
-                    "accepted": 0,
-                    "rejected": 0,
-                },
+            }
+        ):
+            continue
+        policy_events += 1
+        request_id = str(event.get("request_id") or "")
+        index: int | None = request_index.get(request_id)
+        # vLLM's OpenAI server wraps --request-id-prefix with its own
+        # completion prefix and suffix. The trace marker remains unique; only
+        # its first following numeric component is runner-owned.
+        marker_offset = request_id.find(request_prefix)
+        if marker_offset >= 0 and request_id.count(request_prefix) == 1:
+            suffix = request_id[marker_offset + len(request_prefix) :]
+            index_text = suffix.split("-", 1)[0]
+            if index_text.isdigit():
+                index = int(index_text)
+        if index is None or index >= len(requests):
+            unassigned += 1
+            continue
+        assigned += 1
+        event_weight = (
+            max(1, int(event.get("decision_count", 1) or 1))
+            if event_name == "policy_decision"
+            else 1
+        )
+        if event_name in {
+            "policy_decision",
+            "policy_feedback",
+            "policy_weight_update",
+            "policy_fallback",
+            "backing_admission",
+            "sticky_store_upgrade",
+        }:
+            request_scoped_action_events += event_weight
+        phase = str(requests[index]["phase"])
+        summary = by_phase.setdefault(
+            phase,
+            {
+                "event_counts": {},
+                "reason_counts": {},
+                "action_counts": {},
+                "accepted": 0,
+                "rejected": 0,
+            },
+        )
+        summary["event_counts"][event_name] = (
+            summary["event_counts"].get(event_name, 0) + event_weight
+        )
+        reason = str(event.get("reason") or "")
+        if reason:
+            summary["reason_counts"][reason] = (
+                summary["reason_counts"].get(reason, 0) + event_weight
             )
-            summary["event_counts"][event_name] = (
-                summary["event_counts"].get(event_name, 0) + event_weight
+        action = str(event.get("action") or "")
+        if action:
+            summary["action_counts"][action] = (
+                summary["action_counts"].get(action, 0) + event_weight
             )
-            reason = str(event.get("reason") or "")
-            if reason:
-                summary["reason_counts"][reason] = (
-                    summary["reason_counts"].get(reason, 0) + event_weight
-                )
-            action = str(event.get("action") or "")
-            if action:
-                summary["action_counts"][action] = (
-                    summary["action_counts"].get(action, 0) + event_weight
-                )
-            if event.get("accepted") is True:
-                summary["accepted"] += event_weight
-            elif event.get("accepted") is False:
-                summary["rejected"] += event_weight
+        if event.get("accepted") is True:
+            summary["accepted"] += event_weight
+        elif event.get("accepted") is False:
+            summary["rejected"] += event_weight
     return {
         "available": policy_events > 0,
         "reason": "" if policy_events > 0 else "no policy telemetry events were observed",

@@ -12,7 +12,7 @@
 - MLT改为`auto|on|off`：`auto`经过布局、拓扑、锁页内存、精确geometry和CUDA启动roundtrip门禁；`on`失败即拒绝启动；WSL `auto`使用可观测的`wsl-safe-copy`。
 - legacy MLT不再静默修改block size或丢弃在飞行buffer；保存失败、pin分配失败、layout异常和不完整token数均回退到完整per-layer保存。
 - admission改为logical key级sticky decision；replacement遵守vLLM ref/protected规则；指标按run/role/PID分片，区分scheduler ready、CPU→GPU成功token和SSD成功block。
-- runner默认、主矩阵和context sweep切换到`saver-offload`；`saver-v2-legacy`仅保留兼容和未迁移压缩实验。
+- runner默认、主矩阵和context sweep切换到`saver-offload`；当时`saver-v2-legacy`仍保留兼容和未迁移压缩实验。
 - OOM预检不再假设外部prefix只占decode GPU空间；所有模式按完整活跃context+output计算GPU block下限，context extension只能来自成功且exact的实测边界。
 - runner新增`--require-offload-roundtrip`和`--require-mlt-roundtrip`硬门禁，只有GPU→CPU、SSD双向I/O、SSD→CPU、CPU→GPU、external token和exact全部满足才发布功能通过；MLT还要求两方向成功事件的effective engine均为`mlt`。
 - 三运行持久化门禁区分总复用和首次新store前复用，并验证corruption后目标key最终缺席或已被有效重发布。
@@ -42,3 +42,5 @@ clean原生Linux工件`tmp/native-p0-clean-20260714-200632/`进一步确认：of
 ## 阶段边界
 
 现有结果证明单卡、单KV group、Qwen、BF16主路径功能，不证明MLT或NVMe性能收益及正式系统开销。WSL按进程GPU显存采样仍不可用；`wsl-safe-copy`不是MLT性能结果。多进程/多GPU/多KV group、多模型、ENOSPC/short-write/cancel/crash长压、`auto`双向复验、策略收益和在线压缩仍待后续阶段。
+
+> 2026-07-22口径更新：旧服务级压缩入口会在配置或codec异常时静默回退未压缩存储，现已退休；`saver-v2-legacy`只保留历史正确性回归。量化与质量算法仍保留，后续只能在主SSD完整块codec边界重新接入。本文前文保留的是当时阶段事实，不是当前运行说明。

@@ -247,6 +247,21 @@ def test_saver_connector_v2_partial_payload_is_not_copied_or_counted(tmp_path):
     assert metrics["external_hit_tokens"] == 0
 
 
+def test_saver_connector_v2_rejects_retired_runtime_compression(tmp_path):
+    import pytest
+
+    from src.integration.vllm.connector_v2 import SAVERConnectorV2
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+    config = _cfg_with_extra(
+        tmp_path,
+        compression={"method": "per_tensor", "bits": 8},
+    )
+
+    with pytest.raises(RuntimeError, match="runtime compression is retired"):
+        SAVERConnectorV2(config, KVConnectorRole.WORKER)
+
+
 def test_async_persist_callbacks_serialize_control_plane_updates(tmp_path):
     import threading
     import time

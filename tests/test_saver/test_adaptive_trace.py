@@ -562,6 +562,17 @@ def test_formal_v2_loader_rejects_arrival_identity_tampering(tmp_path):
         load_trace(trace_path, manifest_path)
 
 
+def test_formal_v2_loader_rejects_arrival_process_tampering(tmp_path):
+    requests, manifest = _formal_v2_trace(arrival_profile="low_pressure")
+    trace_path, manifest_path = write_trace_bundle(tmp_path, requests, manifest)
+    tampered = json.loads(manifest_path.read_text(encoding="utf-8"))
+    tampered["arrival_process"]["request_rate"] = 999.0
+    manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="disagrees with arrival profile"):
+        load_trace(trace_path, manifest_path)
+
+
 def test_formal_v2_requires_exact_contract_size_and_mixed_scenario():
     with pytest.raises(ValueError, match="must use the mixed"):
         generate_trace(

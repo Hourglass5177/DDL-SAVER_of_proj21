@@ -73,9 +73,6 @@ def _diagnostic_args(**overrides):
         "connector_mode": "apc",
         "output_dir": "tmp/run",
         "smoke": False,
-        "matrix": False,
-        "final_matrix": False,
-        "compression_matrix": False,
         "expansion_sweep": False,
         "require_offload_roundtrip": False,
         "require_mlt_roundtrip": False,
@@ -103,7 +100,7 @@ def test_trace_pair_diagnostic_rejects_non_diagnostic_and_benchmark_args(tmp_pat
     with pytest.raises(SystemExit, match="cannot be combined"):
         saver_bench._validate_trace_pair_diagnostic_args(
             _diagnostic_args(
-                matrix=True, diagnostic_attention_backend="TRITON_ATTN"
+                smoke=True, diagnostic_attention_backend="TRITON_ATTN"
             )
         )
     with pytest.raises(SystemExit, match="require --trace-pair-diagnostic"):

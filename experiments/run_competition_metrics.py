@@ -42,6 +42,11 @@ from src.runtime.adaptive_metrics import (
     _policy_events_by_phase,
     _system_overhead,
 )
+from src.runtime.artifacts import (
+    load_jsonl_objects,
+    sha256_file,
+    write_sha256_manifest as _write_sha256_manifest,
+)
 from src.runtime.adaptive_trace import (
     SCENARIOS,
     build_manifest,
@@ -49,6 +54,7 @@ from src.runtime.adaptive_trace import (
     load_trace,
     validate_formal_mixed_trace,
     verify_formal_v2_token_lcp,
+    validate_v2_arrival_manifest,
     write_trace_bundle,
 )
 from src.runtime.competition_metrics import (
@@ -86,6 +92,49 @@ def _git_commit() -> str:
         capture_output=True,
         check=False,
     ).stdout.strip()
+
+
+def _qualified_commit_evidence(
+    args: argparse.Namespace,
+    *,
+    git_commit: Any,
+    git_dirty: Any,
+) -> dict[str, Any]:
+    """Bind every non-diagnostic point to its qualification commit."""
+    actual = str(git_commit or "")
+    expected = str(getattr(args, "_qualified_git_commit", None) or "")
+    diagnostic = bool(getattr(args, "diagnostic", False))
+    connectivity_only = bool(getattr(args, "connectivity_only", False))
+    required = not diagnostic
+    clean_identified = bool(actual) and git_dirty is False
+    matches = bool(expected) and actual == expected
+    passed = (
+        True
+        if not required
+        else clean_identified and (matches if not connectivity_only else True)
+    )
+    if passed:
+        reason = ""
+    elif not clean_identified:
+        reason = (
+            "point is not from a clean identified commit: "
+            f"actual={actual or 'missing'}, dirty={git_dirty}"
+        )
+    elif not expected and not connectivity_only:
+        reason = "formal point has no qualified commit binding"
+    else:
+        reason = (
+            "point commit differs from qualification: "
+            f"expected={expected}, actual={actual}, dirty={git_dirty}"
+        )
+    return {
+        "required": required,
+        "passed": passed,
+        "expected_commit": expected or None,
+        "actual_commit": actual or None,
+        "git_dirty": git_dirty,
+        "reason": reason,
+    }
 
 
 def _prepare_trace(args: argparse.Namespace, root: Path) -> tuple[Path, dict[str, Any]]:
@@ -489,6 +538,149 @@ def _saver_physical_reuse_evidence(saver: dict[str, Any]) -> dict[str, Any]:
             else None
         ),
         "ssd_roundtrip_exercised": ssd_roundtrip,
+    }
+
+
+def _observed_reuse_tier(mode: str, point: dict[str, Any]) -> str:
+    """Report observed reuse without turning connectivity into a hit gate."""
+    if mode == "saver-offload":
+        return str(
+            point.get("saver_physical_reuse", {}).get("reuse_tier")
+            or "none_observed"
+        )
+    if mode == "lmcache-cpu":
+        lmcache = point.get("lmcache", {})
+        if (
+            lmcache.get("available") is True
+            and int(lmcache.get("hit_tokens", 0) or 0) > 0
+        ):
+            return "cpu"
+        return "none_observed"
+    aggregate = (
+        point.get("trace", {})
+        .get("reuse_ledger", {})
+        .get("aggregate", {})
+    )
+    physical_tokens = aggregate.get("physical_hit_tokens")
+    if mode == "apc" and isinstance(physical_tokens, int) and physical_tokens > 0:
+        return "gpu_apc"
+    return "none_observed"
+
+
+def _connectivity_evidence(
+    args: argparse.Namespace,
+    mode: str,
+    point: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate one locked-v2 trace point without making a performance claim."""
+    requests = list(getattr(args, "_trace_requests", []) or [])
+    manifest = dict(getattr(args, "_trace_manifest", {}) or {})
+    trace = point.get("trace", {}) if isinstance(point.get("trace"), dict) else {}
+    request_ids = [str(request.get("request_id", "")) for request in requests]
+    runtime_prompt_sha256 = {
+        str(request.get("request_id", "")): hashlib.sha256(
+            str(request.get("prompt", "")).encode("utf-8")
+        ).hexdigest()
+        for request in requests
+    }
+    materialized_rows: list[dict[str, Any]] = []
+    materialized_trace_sha256: str | None = None
+    try:
+        trace_path = Path(str(getattr(args, "_trace_path")))
+        materialized_trace_sha256 = sha256_file(trace_path)
+        materialized_rows, parse_errors = load_jsonl_objects([trace_path])
+        if parse_errors:
+            raise ValueError("materialized trace contains malformed JSONL")
+    except (OSError, TypeError, ValueError):
+        materialized_rows = []
+        materialized_trace_sha256 = None
+    frozen_prompt_sha256 = {
+        str(request.get("request_id", "")): hashlib.sha256(
+            str(request.get("prompt", "")).encode("utf-8")
+        ).hexdigest()
+        for request in materialized_rows
+    }
+    output_sha256 = trace.get("request_output_sha256", {})
+    phase_summary = trace.get("phase_summary", {})
+    expected_phases = {str(request.get("phase", "")) for request in requests}
+    identity = trace.get("request_identity", {})
+    replay = trace.get("arrival_replay_evidence", {})
+    token_lcp = getattr(args, "_trace_token_lcp_verification", None) or {}
+    arrival_contract_consistent = True
+    try:
+        validate_v2_arrival_manifest(manifest)
+    except ValueError:
+        arrival_contract_consistent = False
+    checks = {
+        "point_core_passed": point.get("passed") is True,
+        "trace_schema_v2": (
+            manifest.get("trace_schema_version") == "saver.adaptive-trace.v2"
+        ),
+        "low_pressure_profile": (
+            manifest.get("arrival_profile", {}).get("id") == "low_pressure"
+        ),
+        "arrival_process_matches_profile": arrival_contract_consistent,
+        "token_lcp_verified": token_lcp.get("verified") is True,
+        "exact_arrival_replay": replay.get("passed") is True,
+        "request_identity": (
+            identity.get("available") is True
+            and identity.get("matches") is True
+            and identity.get("response_available") is True
+            and identity.get("response_matches") is True
+        ),
+        "materialized_trace_sha256": (
+            bool(materialized_trace_sha256)
+            and materialized_trace_sha256 == manifest.get("trace_sha256")
+        ),
+        "prompt_sha256_bound_to_materialized_rows": (
+            bool(request_ids)
+            and materialized_rows == requests
+            and set(frozen_prompt_sha256) == set(request_ids)
+            and runtime_prompt_sha256 == frozen_prompt_sha256
+            and all(len(value) == 64 for value in frozen_prompt_sha256.values())
+        ),
+        "output_sha256_complete": (
+            isinstance(output_sha256, dict)
+            and set(output_sha256) == set(request_ids)
+            and all(
+                isinstance(value, str) and len(value) == 64
+                for value in output_sha256.values()
+            )
+        ),
+        "phase_session_tenant_identity": (
+            bool(requests)
+            and all(
+                str(request.get(field, "")).strip()
+                for request in requests
+                for field in ("phase", "session_id", "tenant_id")
+            )
+            and set(phase_summary) == expected_phases
+            and sum(
+                int(summary.get("request_count", 0) or 0)
+                for summary in phase_summary.values()
+            )
+            == len(requests)
+        ),
+        "process_tree_resources": point.get("resource", {}).get("valid") is True,
+        "clean_identified_commit": (
+            bool(point.get("git_commit")) and point.get("git_dirty") is False
+        ),
+    }
+    failed = [name for name, passed in checks.items() if not passed]
+    return {
+        "schema_version": "saver.trace-connectivity-evidence.v1",
+        "passed": not failed,
+        "checks": checks,
+        "failed_checks": failed,
+        "reason": "" if not failed else "failed connectivity checks: " + ", ".join(failed),
+        "request_count": len(requests),
+        "request_prompt_sha256": frozen_prompt_sha256,
+        "request_prompt_sha256_source": (
+            "materialized JSONL rows bound by manifest trace_sha256"
+        ),
+        "request_output_sha256": output_sha256,
+        "actual_reuse_tier": _observed_reuse_tier(mode, point),
+        "performance_claim_eligible": False,
     }
 
 
@@ -1046,12 +1238,18 @@ def _run_goodput_point(
     run_dir: Path,
     port: int,
 ) -> dict[str, Any]:
+    connectivity_only = bool(getattr(args, "connectivity_only", False))
     run_dir.mkdir(parents=True, exist_ok=False)
     server_args = _server_args(args, mode, run_dir, port)
     server = None
     resource_sampler: _SystemMetricsSampler | None = None
     resource: dict[str, Any] = {}
     command: list[str] = []
+    commit_evidence: dict[str, Any] = {
+        "required": not bool(getattr(args, "diagnostic", False)),
+        "passed": False,
+        "reason": "server did not publish commit identity",
+    }
     started = time.monotonic()
     startup_s: float | None = None
     try:
@@ -1059,6 +1257,13 @@ def _run_goodput_point(
             _ensure_point_disk_budget(run_dir, args.ssd_gb)
         server = _start_server(server_args)
         startup_s = time.monotonic() - started
+        commit_evidence = _qualified_commit_evidence(
+            args,
+            git_commit=server_args._git_commit,
+            git_dirty=server_args._git_dirty,
+        )
+        if not commit_evidence["passed"]:
+            raise RuntimeError(commit_evidence["reason"])
         lmcache_before = (
             _scrape_lmcache_metrics_sync(port + 1000)
             if mode == "lmcache-cpu" else {}
@@ -1160,13 +1365,17 @@ def _run_goodput_point(
         slo_fraction = goodput / max(throughput, 1e-12)
         keeps_up = throughput >= offered_rps * args.min_achieved_fraction
         resource_valid = resource.get("valid") is True
+        metrics_parse_valid = (
+            mode != "saver-offload"
+            or int(saver.get("parse_error_count", 0) or 0) == 0
+        )
         physical = True
         physical_reason = ""
         saver_reuse = {}
         if mode == "saver-offload":
             saver_reuse = _saver_physical_reuse_evidence(saver)
             physical = bool(saver_reuse["passed"])
-            if not physical:
+            if not physical and not connectivity_only:
                 physical_reason = (
                     "SAVER point did not exercise physical external recovery"
                 )
@@ -1176,25 +1385,27 @@ def _run_goodput_point(
                 and int(lmcache.get("hit_tokens", 0) or 0) > 0
                 and float(lmcache.get("retrieve_count", 0) or 0) > 0
             )
-            if not physical:
+            if not physical and not connectivity_only:
                 physical_reason = "LMCache point did not exercise physical retrieval"
         passed = (
             completed == args.num_prompts
             and failed == 0
-            and slo_fraction >= args.slo_success_fraction
-            and keeps_up
-            and physical
+            and (connectivity_only or slo_fraction >= args.slo_success_fraction)
+            and (connectivity_only or keeps_up)
+            and (connectivity_only or physical)
             and trace_analysis["integrity_passed"]
             and replay_evidence["passed"]
-            and policy_attribution["passed"]
+            and metrics_parse_valid
+            and (connectivity_only or policy_attribution["passed"])
             and (resource_valid or getattr(args, "diagnostic", False))
+            and commit_evidence["passed"]
         )
         reasons = []
         if completed != args.num_prompts or failed:
             reasons.append(f"completed={completed}, failed={failed}")
-        if slo_fraction < args.slo_success_fraction:
+        if not connectivity_only and slo_fraction < args.slo_success_fraction:
             reasons.append(f"SLO fraction={slo_fraction:.4f}")
-        if not keeps_up:
+        if not connectivity_only and not keeps_up:
             reasons.append(f"achieved/offered={throughput / offered_rps:.4f}")
         if physical_reason:
             reasons.append(physical_reason)
@@ -1209,12 +1420,23 @@ def _run_goodput_point(
             )
         if not replay_evidence["passed"]:
             reasons.append(replay_evidence["reason"])
-        if not policy_attribution["passed"]:
+        if not metrics_parse_valid:
+            reasons.append(
+                "SAVER raw metrics contain malformed JSONL records: "
+                f"{int(saver.get('parse_error_count', 0) or 0)}"
+            )
+        if not connectivity_only and not policy_attribution["passed"]:
             reasons.append(policy_attribution["reason"])
         if not resource_valid and not getattr(args, "diagnostic", False):
             reasons.append("formal point lacks valid process-tree resource samples")
+        if not commit_evidence["passed"]:
+            reasons.append(commit_evidence["reason"])
         result = {
-            "schema_version": "saver.serving-goodput.v2",
+            "schema_version": (
+                "saver.trace-connectivity-point.v1"
+                if connectivity_only
+                else "saver.serving-goodput.v2"
+            ),
             "mode": mode,
             "offered_rps": offered_rps,
             "attempt": attempt,
@@ -1239,6 +1461,7 @@ def _run_goodput_point(
             "run_id": server_args._metrics_run_id,
             "git_commit": server_args._git_commit,
             "git_dirty": server_args._git_dirty,
+            "qualified_commit_evidence": commit_evidence,
             "elapsed_s": time.monotonic() - started,
             "recompute_profile": (
                 getattr(args, "_saver_recompute_profile", None)
@@ -1254,7 +1477,11 @@ def _run_goodput_point(
             resource_sampler = None
             resource["startup_s"] = startup_s
         result = {
-            "schema_version": "saver.serving-goodput.v2",
+            "schema_version": (
+                "saver.trace-connectivity-point.v1"
+                if connectivity_only
+                else "saver.serving-goodput.v2"
+            ),
             "mode": mode,
             "offered_rps": offered_rps,
             "attempt": attempt,
@@ -1262,6 +1489,9 @@ def _run_goodput_point(
             "reason": f"{type(exc).__name__}: {exc}",
             "command": command,
             "resource": resource,
+            "git_commit": getattr(server_args, "_git_commit", None),
+            "git_dirty": getattr(server_args, "_git_dirty", None),
+            "qualified_commit_evidence": commit_evidence,
             "elapsed_s": time.monotonic() - started,
         }
         _atomic_json(run_dir / "point_result.json", result)
@@ -1286,6 +1516,60 @@ def _median_for_rate(
         and point.get("raw", {}).get(field) is not None
     ]
     return statistics.median(values) if values else None
+
+
+def _manifest_request_rate(manifest: dict[str, Any]) -> float:
+    try:
+        rate = float(manifest["arrival_process"]["request_rate"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError(
+            "connectivity trace manifest has no valid arrival request rate"
+        ) from exc
+    if not math.isfinite(rate) or rate <= 0:
+        raise RuntimeError(
+            "connectivity trace manifest request rate must be finite and positive"
+        )
+    return rate
+
+
+def run_connectivity(
+    args: argparse.Namespace,
+    mode: str,
+    root: Path,
+) -> dict[str, Any]:
+    """Run exactly one point at the immutable trace's original arrival rate."""
+    offered_rps = _manifest_request_rate(getattr(args, "_trace_manifest", {}) or {})
+    run_dir = root / mode / "point"
+    point = _run_goodput_point(
+        args,
+        mode,
+        offered_rps,
+        1,
+        run_dir,
+        args.port_base,
+    )
+    evidence = _connectivity_evidence(args, mode, point)
+    point["connectivity_evidence"] = evidence
+    point["passed"] = evidence["passed"]
+    if not point.get("reason") and not evidence["passed"]:
+        point["reason"] = evidence["reason"]
+    _atomic_json(run_dir / "point_result.json", point)
+    return {
+        "schema_version": "saver.trace-connectivity-run.v1",
+        "passed": evidence["passed"],
+        "reason": evidence["reason"],
+        "mode": mode,
+        "point_count": 1,
+        "offered_rps": offered_rps,
+        "arrival_rate_source": "locked_trace_manifest",
+        "arrival_offsets_rescaled": False,
+        "search_performed": False,
+        "cross_mode_comparison_performed": False,
+        "performance_claim_eligible": False,
+        "actual_reuse_tier": evidence["actual_reuse_tier"],
+        "evidence": evidence,
+        "point": point,
+    }
 
 
 def run_throughput(args: argparse.Namespace, modes: list[str], root: Path) -> dict:
@@ -1431,7 +1715,11 @@ def _read_working_set_tokens(run_dir: Path) -> int | None:
     path = run_dir / "request_samples.jsonl"
     if not path.is_file():
         return None
-    samples = [json.loads(line) for line in path.read_text().splitlines() if line]
+    samples, parse_errors = load_jsonl_objects([path])
+    if parse_errors:
+        raise RuntimeError(
+            f"capacity request samples contain {len(parse_errors)} malformed records"
+        )
     cold = [sample for sample in samples if sample.get("metric_role") == "cold"]
     pressure = [sample for sample in samples if sample.get("metric_role") == "pressure"]
     if not cold:
@@ -1451,7 +1739,11 @@ def _read_capacity_recovery_coverage(run_dir: Path) -> dict[str, Any]:
             "mean_fraction": None,
             "min_fraction": None,
         }
-    samples = [json.loads(line) for line in path.read_text().splitlines() if line]
+    samples, parse_errors = load_jsonl_objects([path])
+    if parse_errors:
+        raise RuntimeError(
+            f"capacity request samples contain {len(parse_errors)} malformed records"
+        )
     recovery = [
         sample for sample in samples if sample.get("metric_role") == "recovery"
     ]
@@ -1614,12 +1906,18 @@ def _run_capacity_point(
             and float(min_recovery_fraction) >= args.capacity_hit_fraction
         )
         resource_valid = resource.get("valid") is True
+        commit_evidence = _qualified_commit_evidence(
+            args,
+            git_commit=payload.get("config", {}).get("metrics_git_commit"),
+            git_dirty=payload.get("config", {}).get("metrics_git_dirty"),
+        )
         passed = (
             process.returncode == 0
             and exact
             and errors == 0
             and physical_reuse
             and (resource_valid or getattr(args, "diagnostic", False))
+            and commit_evidence["passed"]
         )
         reason = ""
         if not passed:
@@ -1628,7 +1926,8 @@ def _run_capacity_point(
                 f"recovery_cached={recovery_cached}, external={external}, "
                 f"recovery_requests={recovery_coverage.get('request_count')}/{fillers}, "
                 f"min_hit_fraction={min_recovery_fraction}, "
-                f"resource_valid={resource_valid}"
+                f"resource_valid={resource_valid}, "
+                f"commit={commit_evidence['reason'] or 'valid'}"
             )
         point = {
             "schema_version": "saver.effective-context.v2",
@@ -1663,6 +1962,7 @@ def _run_capacity_point(
             ),
             "git_commit": payload.get("config", {}).get("metrics_git_commit"),
             "git_dirty": payload.get("config", {}).get("metrics_git_dirty"),
+            "qualified_commit_evidence": commit_evidence,
             "elapsed_s": time.monotonic() - started,
             "command": command,
         }
@@ -1816,6 +2116,15 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--gate-result", action="append", default=[])
     parser.add_argument("--diagnostic", action="store_true")
     parser.add_argument(
+        "--connectivity-only",
+        action="store_true",
+        help=(
+            "strict locked-v2 trace connectivity gate: run exactly one mode "
+            "and one point at the manifest arrival rate; no search, comparison, "
+            "capacity result, or performance claim"
+        ),
+    )
+    parser.add_argument(
         "--disable-chunked-prefill",
         action="store_true",
         help=(
@@ -1920,6 +2229,18 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
+    if args.connectivity_only and args.diagnostic:
+        raise SystemExit("--connectivity-only cannot be combined with --diagnostic")
+    if args.connectivity_only and args.phase != "throughput":
+        raise SystemExit("--connectivity-only requires --phase throughput")
+    if args.connectivity_only and not args.trace_path:
+        raise SystemExit("--connectivity-only requires a locked --trace-path")
+    if args.connectivity_only and args.workload_scenario != "mixed":
+        raise SystemExit("--connectivity-only requires --workload-scenario mixed")
+    if args.connectivity_only and args.gate_result:
+        raise SystemExit(
+            "--connectivity-only does not consume formal --gate-result artifacts"
+        )
     if args.disable_chunked_prefill and not args.diagnostic:
         raise SystemExit(
             "--disable-chunked-prefill is diagnostic-only; formal runs must "
@@ -1964,6 +2285,8 @@ def main() -> None:
     if not args.diagnostic and args.num_warmups != 0:
         raise SystemExit("formal online-adaptation runs require --num-warmups 0")
     modes = _parse_modes(args.modes, diagnostic=args.diagnostic)
+    if args.connectivity_only and len(modes) != 1:
+        raise SystemExit("--connectivity-only requires exactly one --modes entry")
     if (
         not args.diagnostic
         and args.workload_scenario == "mixed"
@@ -1976,7 +2299,11 @@ def main() -> None:
     if args.mode_order_policy == "seeded":
         random.Random(args.mode_order_seed).shuffle(modes)
     args._mode_execution_order = list(modes)
-    if args.phase in {"throughput", "all"} and args.throughput_baseline not in modes:
+    if (
+        not args.connectivity_only
+        and args.phase in {"throughput", "all"}
+        and args.throughput_baseline not in modes
+    ):
         raise SystemExit("throughput baseline must be included in --modes")
     root = Path(args.output_root).expanduser().resolve()
     if root.exists() and any(root.iterdir()):
@@ -1997,6 +2324,20 @@ def main() -> None:
         args._trace_path = str(trace_path)
         args._trace_manifest = trace_manifest
         args._trace_requests = trace_requests
+        if (
+            args.connectivity_only
+            and trace_manifest.get("trace_schema_version")
+            != "saver.adaptive-trace.v2"
+        ):
+            raise SystemExit("--connectivity-only requires a v2 trace manifest")
+        if (
+            args.connectivity_only
+            and trace_manifest.get("arrival_profile", {}).get("id")
+            != "low_pressure"
+        ):
+            raise SystemExit(
+                "--connectivity-only requires a locked low_pressure arrival profile"
+            )
     else:
         if args.num_prompts is None:
             args.num_prompts = 80
@@ -2005,7 +2346,8 @@ def main() -> None:
         args._trace_requests = []
 
     gates: dict[str, Any] = {}
-    if not args.diagnostic:
+    args._qualified_git_commit = None
+    if not args.diagnostic and not args.connectivity_only:
         gate_map = _load_gate_map(args.gate_result)
         missing = [mode for mode in modes if mode not in gate_map]
         if missing:
@@ -2014,6 +2356,7 @@ def main() -> None:
         commits = {gate["commit"] for gate in gates.values()}
         if len(commits) != 1:
             raise SystemExit("formal gate results must come from the same clean commit")
+        args._qualified_git_commit = next(iter(commits))
         logical_models = {
             gate["model_identity"].get("model") for gate in gates.values()
         }
@@ -2033,7 +2376,8 @@ def main() -> None:
         }
     recompute_calibration = None
     if (
-        args.phase in {"throughput", "all"}
+        not args.connectivity_only
+        and args.phase in {"throughput", "all"}
         and "saver-offload" in modes
         and recompute_profile is None
     ):
@@ -2044,6 +2388,47 @@ def main() -> None:
             expected_commit=expected_commit,
         )
     args._saver_recompute_profile = recompute_profile
+
+    if args.connectivity_only:
+        connectivity = run_connectivity(
+            args,
+            modes[0],
+            root / "connectivity",
+        )
+        report = {
+            "schema_version": "saver.trace-connectivity.v1",
+            "method": {
+                "kind": "locked-v2-trace-connectivity-only",
+                "point_count": 1,
+                "search_performed": False,
+                "cross_mode_comparison_performed": False,
+                "performance_claim_eligible": False,
+            },
+            "trace": {
+                "path": str(trace_path),
+                "manifest": trace_manifest,
+                "token_lcp_verification": getattr(
+                    args, "_trace_token_lcp_verification", None
+                ),
+            },
+            "config": {
+                key: value
+                for key, value in vars(args).items()
+                if not key.startswith("_")
+            },
+            "connectivity": connectivity,
+            "evidence_status": {
+                "formal_performance": False,
+                "connectivity_gate": True,
+                "passed": connectivity["passed"],
+                "native_linux_required": True,
+            },
+        }
+        _atomic_json(root / "competition_metrics.json", report)
+        _write_sha256_manifest(root)
+        if not connectivity["passed"]:
+            raise SystemExit(connectivity["reason"] or "connectivity gate failed")
+        return
 
     report: dict[str, Any] = {
         "schema_version": "saver.competition-metrics.v2",

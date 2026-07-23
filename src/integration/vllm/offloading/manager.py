@@ -654,6 +654,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     success=publish,
                     job_id=job_id,
                     blocks=len(metadata.keys),
+                    completed_key_ids=sorted(
+                        _key_id(key) for key in metadata.keys
+                    ) if publish else [],
                     consumer_count=len(consumers),
                     physical_success=completed_job.success,
                     reason="" if publish else failure_reason,

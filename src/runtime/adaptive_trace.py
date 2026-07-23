@@ -487,6 +487,44 @@ def _arrival_profile_identity(
     }
 
 
+def validate_v2_arrival_manifest(manifest: dict[str, Any]) -> None:
+    """Require replay labels to describe the same immutable v2 schedule."""
+    arrival_profile = manifest.get("arrival_profile")
+    arrival_process = manifest.get("arrival_process")
+    if not isinstance(arrival_profile, dict):
+        raise ValueError("formal trace v2 manifest lacks arrival profile identity")
+    if not isinstance(arrival_process, dict):
+        raise ValueError("formal trace v2 manifest lacks arrival process identity")
+    try:
+        profile_rate = float(arrival_profile["request_rate"])
+        process_rate = float(arrival_process["request_rate"])
+        profile_burstiness = float(arrival_profile["burstiness"])
+        process_burstiness = float(arrival_process["burstiness"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("formal trace v2 arrival process identity is invalid") from exc
+    if not all(
+        math.isfinite(value) and value > 0
+        for value in (
+            profile_rate,
+            process_rate,
+            profile_burstiness,
+            process_burstiness,
+        )
+    ):
+        raise ValueError("formal trace v2 arrival process values must be positive")
+    if (
+        str(arrival_process.get("type", ""))
+        != str(arrival_profile.get("type", ""))
+        or process_rate != profile_rate
+        or process_burstiness != profile_burstiness
+        or str(arrival_process.get("profile_id", ""))
+        != str(arrival_profile.get("id", ""))
+    ):
+        raise ValueError(
+            "formal trace v2 arrival process disagrees with arrival profile"
+        )
+
+
 def _tokenizer_identity(tokenizer: TokenizerLike) -> dict[str, Any]:
     return {
         "name_or_path": str(getattr(tokenizer, "name_or_path", "unknown")),
@@ -1905,8 +1943,8 @@ def load_trace(path: Path, manifest_path: Path | None = None) -> tuple[list[dict
     validate_trace(typed_requests)
     if manifest_schema == MANIFEST_SCHEMA_VERSION_V2:
         arrival_profile = manifest.get("arrival_profile")
-        if not isinstance(arrival_profile, dict):
-            raise ValueError("formal trace v2 manifest lacks arrival profile identity")
+        validate_v2_arrival_manifest(manifest)
+        assert isinstance(arrival_profile, dict)
         try:
             expected_arrival = _arrival_profile_identity(
                 typed_requests,

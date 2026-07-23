@@ -32,6 +32,9 @@ AI工具均作为开发辅助使用。只有在团队成员明确授权任务范
 | 文档和比赛材料 | 决定报告结构、最终对比口径和数据占位策略 | 辅助压缩历史进展、重写README、整理复现说明、AI使用披露和目录说明 | 人工校对比赛要求、第三方来源、结果边界和语言风格 |
 | 2026-07-13系统审计整改 | 要求先提交完整审计，再自动完成本地可修复项，AutoDL留项延后 | Codex类工具逐文件审计状态机、payload、SSD、在线学习和benchmark，补故障测试，执行WSL烟测并根据失败结果继续定位key与逻辑位置缺陷 | 首版审计单独提交；本地全量测试和真实Qwen烟测门禁；正式性能、PPT和最终披露留团队复核 |
 | 2026-07-14原生offload主路径 | 人工确定数据层优先、MLT不能因故障长期关闭，并要求全面修复 | Codex类工具审计vLLM 0.23 Offloading API，实现完整块SSD、MLT门禁/自检、sticky admission、物理指标和故障测试，并反复运行WSL三级压力 | 干净提交40/40 exact recovery；任何CUDA/指标异常均修复后重跑；原生性能、策略和压缩留团队/AutoDL复核 |
+| 2026-07-22数据面与仓库收敛 | 人工确定先完成数据层错误、结构性提优和服务级门禁，暂缓最终矩阵 | Codex主代理调度reader/tester/coder/architect审计主路径、legacy、测试、文档和原生门禁，形成执行计划并实施可复核的收敛 | 团队/Codex复核删除前置条件、受保护边界、完整单元回归和原生最小门禁；未运行的性能结论明确留空 |
+
+后续新增记录至少包含日期、使用工具/模型类别、人工任务、AI产出文件或提交、人工复核者、验证命令和未采信内容。阶段表只作公开摘要；含运行细节的证据进入`handoff/`或`docs/progress/`，不得记录凭证和隐藏推理。
 
 ## 典型AI辅助案例
 
@@ -61,7 +64,7 @@ AutoDL环境中曾出现网络阻塞、vLLM子进程残留、GPU显存僵尸进�
 
 ### 5. 文档整理和材料收敛
 
-AI辅助将大量阶段性记录压缩成当前README、`docs/progress/README.md`和`docs/reproduction.md`。团队人工决定最终文档口径：正式对比聚焦DDL-SAVER、LMCache-cpu和nativevLLM；vLLMAPC只作为背景机制，不作为最终正式基线；最终数据以队友清洗后的矩阵分析为准。
+AI辅助将大量阶段性记录压缩成当前README、`docs/progress/README.md`和`docs/reproduction.md`。团队人工决定最终文档口径：正式对比覆盖DDL-SAVER、LMCache-cpu、vLLM APC和无APC native。APC既是GPU-only前缀缓存基线，也是有效工作集扩展的分母；native是无复用吞吐基线。最终数据只能来自同一最终提交、同一物化trace和统一资源/SLO合同，不能沿用旧矩阵清洗值。
 
 ### 6. 2026-07-13审计与失败驱动修复交互摘要
 
@@ -77,7 +80,7 @@ AI辅助将大量阶段性记录压缩成当前README、`docs/progress/README.md
 
 - 赛题理解和系统目标：GPU-CPU-SSD三级异构KVCache管理。
 - 集成原则：不修改vLLM源码，通过Connector透明接入。
-- 架构路线：LMCache-derived数据面适配+SAVER自研控制面。
+- 架构路线：vLLM原生Offloading生命周期+SAVER自研策略/三级事务，并通过显式adapter复用LMCache-derived MLT与页锁定原语。
 - 策略核心：Ghost+FTRL、8维评分、准入门控、分级保护和低GPU确定性fallback。
 - 测试口径：真实Qwen+vLLM结果优先，单元测试只说明代码正确性，不单独代表系统收益。
 - 比赛材料：正式对比对象、数据呈现方式、第三方来源披露和最终报告语言。

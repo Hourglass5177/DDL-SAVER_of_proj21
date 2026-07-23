@@ -2,6 +2,8 @@
 
 > **后续证据更正**：本条WSL运行的逻辑标签与EngineCore实际模型未绑定，不得继续作为Qwen 1.7B模型级证据；当前更正和实际1.7B结果见`2026-07-13-data-first-remediation.md`。
 
+> **2026-07-22边界更正**：下文关于`src/saver/lmcache_plugin/`仍活跃的表述只反映当时状态。该未接入主路径的实验plugin现已删除；当前LMCache复用边界见`third_party/README.md`。
+
 ## Scope and Decisions
 
 - The repository now tracks collaboration policy and frequent handoff material. Long-lived policy belongs in `AGENTS.md` and `CLAUDE.md`; durable reports belong in `docs/`; active operational context belongs in `handoff/gzy/`.

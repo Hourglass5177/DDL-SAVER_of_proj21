@@ -6,10 +6,17 @@
 
 每个JSONL请求包含场景、阶段、arrival offset、tenant/session、prefix group、实测token数、
 同prompt语义观测组和vLLM custom dataset所需的`prompt`/`output_tokens`。该观测组不替代
-同缓存边界GPU reference恢复门禁。manifest固定schema、生成commit、
-seed、tokenizer身份、内容来源、分布摘要、composition coverage、按prefix group去重的prefix
-文本/sha256 catalog，以及JSONL SHA256。JSONL行保存对应`prefix_sha256`；正式runner会核对
-每条prompt确实以catalog中的原始prefix开头，不能只凭`prefix_group`元数据声称shared prefix。
+同缓存边界GPU reference恢复门禁。manifest固定schema、生成commit、seed、tokenizer身份、
+内容来源、分布摘要、composition coverage、按prefix group去重的prefix文本/sha256 catalog，以及
+JSONL SHA256。JSONL行保存对应`prefix_sha256`；正式runner会核对每条prompt确实以catalog中的
+原始prefix开头，不能只凭`prefix_group`元数据声称shared prefix。
+
+v2生成器先将完整prompt拟合到目标token数，再对同一group的最终prompt token ID计算LCP。
+每个catalog条目必须同时保存`reported_prefix_tokens`、`prompt_lcp_tokens`和
+`prompt_lcp_token_ids_sha256`；前者不得超过实际LCP，suffix必须补足完整prompt。运行
+`run_competition_metrics.py --trace-path ...`时，入口会重新加载目标模型tokenizer、核对tokenizer
+identity并重算所有group LCP，结果写入`token_lcp_verification`。该校验不是文本前缀或结构
+coverage检查的替代，任一不一致都拒绝正式运行。
 
 旧版v1正式`mixed` trace固定为80条：5个场景 × `cold_start`/`learn`/`shift`/`adapt` × 4个
 显式角色（首次主请求、同prompt重放、同prefix不同tail、phase控制请求）。每一个cell必须
@@ -50,6 +57,11 @@ python experiments/generate_adaptive_trace.py \
 `run_competition_metrics.py`；runner会拒绝缺失或不一致的coverage。8至16条或其他未满足
 此合同的mixed trace只能配合`--diagnostic`检查loader、数组、资源和事件关联，不能进入
 goodput或比赛结论。
+
+在数据层开发就绪前，v2 trace只允许以`connectivity-only`方式做一次低到达率连通性检查：
+固定已物化的JSONL/manifest和arrival offsets，验证request ID、prompt SHA、token-ID LCP、
+phase/session/tenant、输出digest、进程树资源与工件manifest。该检查不搜索RPS、不比较模式、
+不确认容量边界；即使发生外部恢复也只记录实际`reuse_tier`，不能作为三级性能或goodput证据。
 
 正式结果必须记录trace SHA256。跨模式SHA不一致、manifest校验失败或请求数不一致时，结果无效。
 生成器只使用本地tokenizer（`local_files_only=True`），不会在测试时静默下载模型或tokenizer。

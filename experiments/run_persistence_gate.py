@@ -19,6 +19,14 @@ from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from src.runtime.artifacts import (
+    load_jsonl_objects,
+    write_sha256_manifest as _write_manifest,
+)
+
 _SAVER_PREFIX = struct.Struct("<8sII")
 _SAVER_MAGIC = b"SVRKVSSD"
 _SAVER_SCHEMA_VERSION = 1
@@ -95,13 +103,14 @@ def _run(command: list[str], log_path: Path, hash_seed: str) -> None:
 
 
 def _events(run_dir: Path) -> list[dict[str, Any]]:
-    result: list[dict[str, Any]] = []
-    for path in sorted((run_dir / "raw_metrics").glob("*.jsonl")):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                result.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
+    result, parse_errors = load_jsonl_objects(
+        sorted((run_dir / "raw_metrics").glob("*.jsonl"))
+    )
+    if parse_errors:
+        raise RuntimeError(
+            "persistence raw metrics contain "
+            f"{len(parse_errors)} malformed records"
+        )
     return sorted(result, key=lambda event: int(event.get("timestamp_ns", 0)))
 
 
@@ -322,23 +331,6 @@ def _validate_saver_file(path: Path, expected_key: str) -> dict[str, Any]:
         "payload_bytes": len(payload),
         "checksum": checksum,
     }
-
-
-def _write_manifest(root: Path) -> Path:
-    manifest = root / "MANIFEST.sha256"
-    lines = []
-    for path in sorted(root.rglob("*")):
-        if path.is_file() and path != manifest:
-            digest = hashlib.sha256()
-            with path.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-            lines.append(
-                f"{digest.hexdigest()}  "
-                f"{path.relative_to(root).as_posix()}"
-            )
-    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return manifest
 
 
 def _parse_args() -> argparse.Namespace:

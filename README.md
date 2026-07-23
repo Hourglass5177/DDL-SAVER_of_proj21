@@ -5,7 +5,7 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-当前代码能力、已关闭问题和原生Linux留项以[决赛高级计划](docs/advanced_plan.md)、[系统审计](docs/analysis/2026-07-13-system-audit.md)、[原生策略/故障门禁](docs/analysis/2026-07-14-native-policy-and-fault-gates.md)、[数据路径性能整改](docs/analysis/2026-07-16-data-path-performance-remediation.md)和[MLT主机页快路径](docs/analysis/2026-07-17-native-cpu-fast-path.md)为准。三级、MLT和故障门禁已有真实物理证据，但这些仍不构成正式性能收益、多模型或多拓扑证据。
+当前代码能力、证据边界和后续原生门禁以[仓库收敛与门禁计划](docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md)、[决赛高级计划](docs/advanced_plan.md)和[复现说明](docs/reproduction.md)为准。三级、MLT和故障门禁已有指定提交上的真实物理证据，但当前工作树尚未完成新一轮原生Linux资格；任何功能证据均不构成正式性能收益、多模型或多拓扑证据。
 
 **队伍名：** MustSaveDDL，华中科技大学
 
@@ -18,7 +18,7 @@
 链接: https://pan.baidu.com/s/1458Wuj552X5El_OrmthtLw?pwd=j6yt 提取码: j6yt
 ```
 
-DDL-SAVER的目标是在不修改vLLM源码的前提下，为大模型推理过程中的KVCache构建GPU-CPU-SSD三级异构存储管理系统。系统通过可解释的SAVER策略引擎、Ghost+FTRL在线学习驱逐、准入门控、批量GPU传输和KVCache压缩，在显存受限场景下提升长上下文和共享前缀负载的可复用能力。
+DDL-SAVER的目标是在不修改vLLM源码的前提下，为大模型推理过程中的KVCache构建GPU-CPU-SSD三级异构存储管理系统。当前主路径通过可解释的SAVER策略接口、准入门控、完整块迁移和能力门禁的GPU传输，探索显存受限场景下长上下文与共享前缀负载的可复用能力；压缩算法仍在离线研发，但当前没有服务级压缩入口或收益结论。
 
 ## 1.目标描述与项目概述
 
@@ -28,32 +28,32 @@ DDL-SAVER围绕这个要求实现了四个核心能力：
 
 - 透明集成：使用vLLM内置`OffloadingConnector`加载out-of-tree `SAVEROffloadingSpec`，不修改vLLM源码。
 - 三级存储：在GPU显存、CPU页锁定内存和SSD之间跟踪、迁移和回填KVblock。
-- 策略引擎：使用8维可解释特征、Ghost队列和FTRL**在线学习**决定准入、保护、驱逐和降级。
-- 数据面优化：复用vLLM canonical shared offload region，以能力门禁接入LMCache-derived MLT，并用独立C++主机页pack/unpack与有界staging池降低Python热循环开销；不满足门禁时使用可观测的安全fallback。
+- 策略接口：通过`PolicySignals`/`SAVERDecision`请求准入、保护、驱逐和降级；策略收益尚未形成正式结论。
+- 数据面优化：复用vLLM canonical shared offload region，以能力门禁接入已安装LMCache提供的`multi_layer_kv_transfer`，并使用有界staging池与安全fallback。
 
-当前主线是`src/integration/vllm/offloading/`中的`SAVEROffloadingSpec`，runner模式为`saver-offload`。它复用vLLM公开的canonical CPU offload和tiering生命周期，自研完整块SSD后端、命名空间、准入/替换适配和run-scoped telemetry，并以LMCache的`multi_layer_kv_transfer`作为门禁优化。旧`SAVERConnectorV2`保留为`saver-v2-legacy`历史兼容和压缩实验路径，不再承接新的数据面功能。
+当前主线是`src/integration/vllm/offloading/`中的`SAVEROffloadingSpec`，runner模式为`saver-offload`。它复用vLLM公开的canonical CPU offload和tiering生命周期，自研完整块SSD后端、命名空间、准入/替换适配和run-scoped telemetry，并以LMCache的`multi_layer_kv_transfer`作为能力门禁优化。旧`SAVERConnectorV2`仅保留为显式`saver-v2-legacy`历史正确性回归，不再承接新的数据面功能；旧运行时压缩入口已经退休并明确拒绝配置。
 
 ## 2.赛题分析和相关资料调研
 
 赛题明确给出五个评价维度：性能提升、系统开销、通用性、创新性和工程质量。我们据此将系统目标拆成以下可验证问题：
 
-- 性能提升：在相同GPU和CPU预算下，比较SAVER、LMCache-cpu、vLLM APC和native vLLM。APC是有效上下文工作集的GPU-only基线，native是无复用吞吐基线。
-- 系统开销：记录CPU内存池、SSD迁移、GPU显存压力、迁移延迟和服务启动成本。
-- 通用性：覆盖不同上下文长度、GPU利用率、输出长度、workload类型和压缩预设。
-- 创新性：验证Ghost命中、FTRL更新、准入拒绝、分级保护和对抗workload中的策略行为。
-- 工程质量：保证单元测试、真实Qwen+vLLMsmoke、矩阵benchmark和复现文档可执行。
+- 性能提升：最终将在相同trace、资源和SLO下比较SAVER、LMCache-cpu、vLLM APC和native vLLM；APC是GPU-only工作集基线，native是无复用吞吐基线。当前最终矩阵仍冻结。
+- 系统开销：统一记录进程树CPU、RSS、GPU显存归属、SSD/进程I/O、分段迁移延迟、启动和采样开销；缺失值写`N/A`而不是0。
+- 通用性：先验收单卡Qwen主线，再按不同模型、KV geometry、GPU能力和拓扑逐级扩展；尚未运行的组合不算已支持。
+- 创新性：Ghost/FTRL、准入、保护和对抗workload已有实现与可观测合同，但相对LRU的稳定收益仍待数据门禁通过后验证。
+- 工程质量：以完整单元回归、真实vLLM最小门禁、run-scoped工件和一致文档为基础；不再维护会直接生成比赛结论的旧矩阵捷径。
 
 调研和对比对象包括：
 
 - LMCache：成熟的CPU/SSDoffload和GPU传输实现，是本项目主要工程基线，也是底层数据面改造的重要来源。
-- vLLMAPC：作为vLLM内部机制和设计背景理解，不纳入最终正式对比。APC只管理GPU内前缀缓存，和本项目的外部CPU/SSD回填目标不同。
+- vLLMAPC：既是vLLM内部GPU前缀缓存机制，也是正式GPU-only工作集容量基线；它不提供CPU/SSD外部层，因此速度、容量和资源开销必须分项解释，不能只比较单一TTFT。
 - SGLangHiRadixTree等前缀缓存系统：强调prefix共享结构，对本项目workload设计有参考价值。
 - KVCache压缩相关工作：支撑per_tensor、per_channel、per_token和KIVI风格量化实现。
 
 第三方边界说明：
 
 - vLLM遵循Apache-2.0，本项目只通过公开Connector接口集成。
-- LMCache遵循Apache-2.0，本项目在`src/saver/dataplane/lmcache_derived/`保留衍生适配边界，并在源码中标注来源。该部分属于底层数据面改造，不等同于直接使用原版LMCacheConnector。
+- LMCache遵循Apache-2.0；主路径在`src/integration/vllm/offloading/mlt_handler.py`调用已安装包的公开`multi_layer_kv_transfer`能力。legacy适配边界与逐文件来源说明见`third_party/README.md`，不等同于直接使用原版LMCacheConnector。
 - 项目源码按仓库`LICENSE`开源，文档和比赛材料按比赛要求遵循CC-BY-SA4.0口径整理。
 
 ## 3.系统框架设计
@@ -73,15 +73,16 @@ src/integration/vllm/offloading/
     gating: vLLM ref/protected rules + complete-block promotion + physical metrics
         |
         v
-src/saver/
-  runtime/catalog       统一KV对象状态机
-  runtime/policy_engine 准入和加载决策
-  engine/coordinator    驱逐、降级和保护协调
-  engine/eviction       Ghost+FTRL驱逐引擎
-  scoring/              8维特征、GhostTracker、FTRLLearner
-  dataplane/            CPU payload store、GPU copy adapter、MLT适配
-  compression/          KVCache量化压缩
-  telemetry/            运行指标采集
+src/saver/ shared-policy
+  runtime/policy_engine 准入和加载建议
+  engine/eviction       Ghost+FTRL候选评分
+  scoring/              可观测信号、GhostTracker、FTRLLearner
+
+legacy only
+  runtime/catalog、engine/coordinator、dataplane、storage
+
+offline algorithms
+  compression量化与质量评估（尚无服务入口）
 ```
 
 ### 3.1控制面
@@ -94,37 +95,33 @@ CPU主层使用vLLM `SharedOffloadRegion`的canonical完整block表示；SSD次�
 
 ### 3.3策略面
 
-现有SAVER驱逐评分保留8维候选接口：
+现有策略通过`PolicySignals`接收只读、可溯源的scheduler信号，并通过
+`SAVERDecision`请求CPU准入、SSD backing或promotion；它不能直接修改payload、索引、
+ref count或异步任务状态。信号包含canonical位置与大小、真实访问/复用、活跃和已完成
+owner、共享度与依赖范围、CPU/SSD驻留和压力、后台队列，以及有样本时的实测store、load、
+recompute成本。观测不到的字段保持`None`，不得伪装为0。
 
-| 维度 | 含义 |
-|------|------|
-| shared | 共享前缀和引用程度 |
-| complete | 请求是否结束 |
-| chain | 依赖链和prefix保护 |
-| recency | 最近访问间隔 |
-| frequency | 访问频率 |
-| cost | 重算代价 |
-| phase | prefix/body/decode阶段 |
-| size | KV块大小 |
-
-GhostTracker记录真实逐出后的块，并把重访问反馈给分位置组权重。当前`complete`是死特征，其他若干维度也缺少稳定动态来源；正式材料不得把维度数量本身写成已证明创新收益。该部分由ljx在数据门禁之后重构和消融。
+GhostTracker只记录真实逐出，并在同一canonical内容再次ready时产生反馈。`is_complete`、
+共享度、recency、访问次数和依赖范围已有真实来源，不再把`complete`描述成死特征；但
+APC同请求覆盖仍不可用，在线策略相对LRU的稳定收益也尚未验收。正式材料不得把特征数量
+本身写成创新收益。完整字段、来源和失败语义见`docs/policy-contract.md`，该部分由ljx在
+数据门禁之后继续优化和消融。
 
 ### 3.4压缩面
 
-压缩模块位于`src/saver/compression/`，但尚未接入新SSD主路径。`saver-offload`当前明确拒绝压缩配置，requested/effective codec均保持`none`，避免把legacy路径的静默fallback误写为冷层压缩。SSD在线压缩由sql后续实现并单独做质量与物理压缩比门禁。
+压缩模块位于`src/saver/compression/`，但尚未接入新SSD主路径。`saver-offload`和`saver-v2-legacy`都不提供运行时压缩入口，避免把旧路径的静默fallback误写为冷层压缩。SSD在线压缩由sql后续在主路径完整块codec边界实现，并单独做质量、物理压缩比、恢复和资源门禁。
 
 ## 4.开发计划
 
-项目开发按“先真实链路、再策略优化、最后矩阵评估”的顺序推进：
+当前按“数据层错误与结构性提优→服务级门禁→策略/压缩→兼容性→最终矩阵”的顺序推进：
 
-1. 环境和基线：跑通Qwen+vLLM、LMCache-cpu和nativevLLM基础smoke，建立可复现benchmark入口。
-2. Connector原型：实现vLLMConnector、BlockKey、payload store和基础命中回填路径。
-3. 三级存储：接入GPU/CPU/SSDtier、catalog、movement queue和CPU到SSD降级。
-4. v2数据面：引入进程内memory store、packed payload、PinMemoryAllocator和GPUcopy adapter。
-5. 策略闭环：完成GhostTracker、FTRLLearner、8维评分、分级保护和准入门控。
-6. 压缩接入：将量化压缩纳入save/load管线，提供多种preset和质量测试。
-7. Benchmark矩阵：构建8种workload、LMCache/native对比、消融开关、上下文扩展和压缩矩阵。
-8. 文档和材料：整理开发记录、踩坑记录、复现文档、AI使用披露和最终报告。
+1. 收敛唯一`saver-offload`主路径、legacy/diagnostic/generated边界和仓库入口。
+2. 闭合restart、故障、shared-flight并发、部分prefix、资源预算和物理指标证据。
+3. 用少量同配置定点继续消除TTFT、goodput、SLO和SSD写放大的结构性短板。
+4. 数据合同稳定后并行优化在线策略，并把压缩迁入主SSD完整块codec边界。
+5. 补多模型、GPU能力和拓扑fallback，再解冻四项指标、系统开销和适应性正式矩阵。
+
+详细完成条件、分工和停止规则见`docs/advanced_plan.md`。
 
 ## 5.比赛过程中的重要进展
 
@@ -137,7 +134,7 @@ GhostTracker记录真实逐出后的块，并把重访问反馈给分位置组�
 - 阶段五：引入packed payload和MLT/GPUcopy adapter，解决per-layer传输过多的问题。
 - 阶段六：修复catalog双账本、scheduler/worker实例隔离、Ghost+FTRL断链等控制面问题。
 - 阶段七：加入准入门控、分级保护、低GPU确定性LRU和压缩模块，提升稳定性和可解释性。
-- 阶段八：重构benchmark矩阵，覆盖多workload、LMCache/native基线、消融实验和上下文扩展。
+- 阶段八：重构benchmark和指标合同；旧矩阵结果随后因工作集、物理命中和资源证据不充分而撤销，当前统一入口为`run_competition_metrics.py`。
 
 关键问题和修复详见`experiments/BENCHMARK_PITFALLS.md`。该文档记录了从AutoDL网络、GPU僵尸进程、MLT兼容性、packed层序、catalog状态机到warmTTFT异常的完整排查过程。
 
@@ -149,8 +146,9 @@ GhostTracker记录真实逐出后的块，并把重访问反馈给分位置组�
 
 ```bash
 python -m pytest tests/test_saver -q
-# 2026-07-17，本地WSL单元回归：357 passed；原生Linux性能仍需按最新trace合同复验。
 ```
+
+测试数量和结果以当前提交的命令输出为准；单元测试不能替代原生Linux的三级恢复、持久化或性能证据。
 
 测试覆盖：
 
@@ -181,98 +179,43 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-offload \
   --model Qwen/Qwen3-4B \
   --model-path /root/autodl-tmp/models/Qwen3-4B
 
-# 核心矩阵
-python src/runtime/saver_bench.py --matrix --quick
-
-# 最终矩阵
-python src/runtime/saver_bench.py --final-matrix
-
-# 四项比赛核心指标：物理命中、访问延迟、有效工作集扩展、SLO约束goodput增幅
+# 四项比赛核心指标编排器（当前只用于审阅参数与工件合同）
 python experiments/run_competition_metrics.py --help
 ```
 
 正式goodput不再临时生成prefix-repetition请求。runner先用本地tokenizer物化带manifest和
 SHA256的RAG/对话/Agent/代码扫描/多租户trace，全部connector固定回放，并把逐请求输出
-digest、phase指标、CPU/RSS/GPU/进程I/O与SLO边界共同作为证据。该编排器代码已通过本地
-单元回归；截至当前提交尚无最新原生Linux结果，不据此宣称性能提升。
+digest、phase指标、CPU/RSS/GPU/进程I/O与SLO边界共同作为证据。当前阶段冻结最终矩阵、
+goodput与容量搜索；截至当前提交尚无新一轮原生Linux结果，不据此宣称性能提升。
 
 上述 smoke 只检查启动和输出正确性。主 `saver-offload` 的真实三级恢复必须使用能触发驱逐的 workload，并添加 `--require-offload-roundtrip`；MLT 双向恢复使用 `--require-mlt-roundtrip`。`SAVER_LOAD_VERIFY=1` 本身不会强制主路径恢复。
 
-### 6.3最终测试结果
+### 6.3 证据边界与最终测试状态
 
-2026-07-16原生Linux定点诊断中，在同机、同trace、2048 context、Poisson 2 RPS下，
-SAVER从整改前的1.055 RPS提升至1.864 RPS，最近同配置LMCache-cpu为1.942 RPS；
-SAVER平均/p95 TTFT为616/1647 ms，goodput为1.515 RPS，仍低于LMCache-cpu的
-1.942 RPS。该结果为一次痛点诊断，不是正式重复矩阵：只能说明吞吐短板大幅收敛，
-不能宣称goodput、尾延迟或整体性能已经追平。配置、版本演进和原始工件见
-`docs/analysis/2026-07-16-data-path-performance-remediation.md`。
+历史`experiments/final_result/`工件及其性能、命中率、上下文和压缩结论已撤销并移除：
+旧比较没有固定相同请求集合，命中率不是物理计数，且上下文扫描受错误`max_model_len`约束；
+其中APC-first运行也没有证明SAVER外部恢复。撤销原因、删除范围和重新开始正式测试的门槛
+保留在[仓库收敛与门禁计划](docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md)。
 
-历史测试数据来自一次AutoDL原生Ubuntu运行，实际硬件只能以对应原始工件中的环境记录为准，不作为后续实例的固定配置。该轮模型为Qwen/Qwen3-4B，软件栈为vLLM0.23.0和LMCache0.4.7；主矩阵采用`multi_round`workload、`gpu_memory_utilization=0.40`、`output_len=16`，覆盖1024到10240tokens上下文长度，比较`DDL-SAVER`、`LMCache-cpu`和`nativevLLM`三种模式。原始数据和分析结果保存在`experiments/final_result/`，核心汇总来自`experiments/final_result/final_report.json`和`experiments/final_result/final_analysis.json`。
+当前只保留有完整工件边界的功能事实：指定历史clean提交已完成单卡Qwen的完整块三级恢复、
+restart/corruption与MLT定点门禁；当前工作树仍须按同一合同重跑原生Linux资格。没有固定
+trace、配对baseline、物理外部恢复、正确性和资源归属的结果不得用于KV命中率、访问延迟、
+有效上下文扩展、goodput或系统开销结论。
 
-历史矩阵曾记录SAVER相对LMCache-cpu的冷TTFT和吞吐差异，以及经冷热TTFT推算的
-estimated reuse。**2026-07-15审计已撤销这组性能、命中率和上下文结论**：不同模式
-实际执行了不同数量的请求，命中率不是物理计数，旧扩展扫描又受错误`max_model_len`
-限制。下表和图片只保留为历史问题记录，禁止进入决赛图表或结论。
+## 7.历史问题与当前边界
 
-**证据边界（2026-07-13）**：`final_analysis.json`中该轮SAVER的`save_count`、`load_count`和`promote_count`均为0，原因是APC-first调度未触发SAVER外部load路径。因此历史性能数据只能表述为该端到端配置下的观测值，不能单独证明CPU/SSD回填、MLT H2D或SSD提升收益。当前主路径已在原生Linux通过CPU→SSD→CPU→GPU和MLT功能门禁，但正式引用性能、扩展或相对收益前，仍须在最终提交上运行统一重复矩阵。
-
-| 指标 | DDL-SAVER | LMCache-cpu | nativevLLM | 结论 |
-|------|-----------|-------------|------------|------|
-| 平均冷TTFT | 309ms | 362ms | 287ms | SAVER比LMCache优化14.6%，native基线因为不做KV缓存管理所以最低 |
-| 平均温TTFT | 66ms | 61ms | 57ms | SAVER温路径与其他基线稳定持平 |
-| 平均吞吐 | 4605tok/s | 4294tok/s | 4765tok/s | SAVER比LMCache高7.2% |
-| TTFT推算复用率（历史诊断） | 98% | 99% | — | 不是物理cache hit；不得作为正式命中率引用 |
-| 最大完成上下文 | 10240tokens | 10240tokens | 10240tokens | 12288tokens三者均受vLLM`max_model_len`整段GPU block分配限制而OOM，有待后续改良测试管线后重测 |
-| 正确性 | 全部exact_match=true | 全部exact_match=true | 全部exact_match=true | 未出现错误回填或输出漂移 |
-| 热路径文件payload | `.pt`增量0 | `.pt`增量0 | — | SAVER最终走内存packed payload路径，不依赖旧文件回退 |
-
-![Cold TTFT by context](experiments/final_result/figures/cold_ttft_by_context.png)
-
-![Throughput by context](experiments/final_result/figures/throughput_by_context.png)
-
-![Historical TTFT-estimated reuse rate](experiments/final_result/figures/cache_hit_rate_by_context.png)
-
-![SAVER gain over LMCache](experiments/final_result/figures/saver_gain_vs_lmcache.png)
-
-#### 压缩矩阵结果
-
-以下为修复4-bit位打包前的历史矩阵；压缩比和性能结论需在当前代码上重新验证后再作为正式材料引用。
-
-在80配置压缩矩阵中（5种压缩预设×多上下文×多round），全部配置在准确性未受到影响、TTFT波动幅度不大的情况下，提升了吞吐量。
-
-| 压缩预设 | 冷TTFT | 温TTFT | 吞吐 | 说明 |
-|----------|--------|--------|------|------|
-| none（无压缩） | 228ms | 75ms | 3477 tok/s | 基线 |
-| kivi（默认） | 224ms | 75ms | 3481 tok/s | KIVI非对称8-bit |
-| per_tensor | 225ms | 80ms | **3544 tok/s** | 最高吞吐 |
-| aggressive | 224ms | 79ms | 3534 tok/s | KIVI 4-bit+残差 |
-| fast | 225ms | 77ms | 3492 tok/s | per_tensor 4-bit |
-
-![Compression Analysis](experiments/final_result/figures/compression_analysis.png)
-
-压缩开销极小（冷TTFT ±4ms，吞吐变化 <2%），在几乎不损失性能的前提下实现2-4×存储压缩。
-
-当前正式方法不再逐级拉长单请求直到OOM。吞吐采用固定trace、Poisson到达和显式
-TTFT/E2E SLO，搜索最大可持续goodput；有效上下文采用固定单请求长度，循环回放整个
-唯一前缀工作集并逐请求验证物理命中覆盖率与正确性，搜索仍能
-物理复用的最大KV工作集token，并以APC GPU-only容量为基线。实现和完整口径见
-`docs/reproduction.md`。当前原生Linux单卡基线中，SAVER、LMCache和APC的稳定工作集
-均为11038 tokens（1.0x）；SAVER在固定SLO下尚无可报告的正goodput边界。完整证据和
-限制见`docs/analysis/2026-07-15-native-metrics-calibration.md`。
-
-## 7.遇到的主要问题和解决方法
-
-项目中最重要的问题不是单点bug，而是系统链路上的状态不一致。典型问题包括：
+项目中最重要的问题不是单点bug，而是系统链路上的状态不一致。以下前半部分是legacy
+connector阶段的排障历史，不能直接解释当前`SAVEROffloadingSpec`主路径；当前路径的事实
+以`docs/design.md`和最新analysis/progress为准。
 
 - AutoDL无代理导致HuggingFace访问阻塞：为客户端tokenizer设置`local_files_only=True`、`HF_ENDPOINT`和超时fallback。
 - vLLM子进程残留占用GPU：benchmark为自己启动的服务保存PID、创建时间和进程组，只清理登记对象；不再全局`pgrep/fuser`强杀同机任务。
-- catalog和payload store双账本：以`SAVERCatalog`作为控制面真相源，但命中前必须与payload store交叉验证。
-- scheduler/worker实例隔离：GhostTracker、FTRLLearner、catalog和payload store改为进程级共享状态。
-- packed payload层序错位：save和load统一使用`sorted(layer_names)`建立层索引。
-- warmTTFT异常放大：跳过已存储block的重复保存，避免warm recovery请求在前向过程中再次触发大量`.cpu()`同步。
-- Ghost+FTRL无反馈：修复驱逐候选过滤、catalog miss路径ghost检测和workload重访设计。
-- 低GPU压力下在线学习不稳定：加入分级保护和确定性LRU退化策略，先保证正确性。
-- MLT和CUDAstream风险：保留同步默认和多级fallback，防止未真实回填就返回正命中。
+- legacy catalog和payload store双账本：历史实现要求命中前交叉验证；当前主路径改由vLLM primary状态、SSD catalog和movement事件对账。
+- legacy scheduler/worker实例隔离与packed层序错位：曾通过进程级共享状态和稳定layer顺序修复；这些不是当前shared region的所有权模型。
+- legacy warmTTFT放大：曾由重复`.cpu()`和重复保存引发；当前路径改用canonical shared region、prefix级准入和有界后台backing，仍须原生定点提优。
+- Ghost+FTRL反馈断链：已补真实owner/access/eviction来源和确定性LRU回退，但策略相对收益尚未验收。
+- MLT和CUDA stream风险：当前由能力、正确性和相对native启动性能三重门禁选择effective engine；fallback不能被报告为MLT收益。
+- restart与并发恢复：当前使用完整块事务、checksum、run/restart分离、prefix预留和shared flight；short-write、crash、queue saturation及严格并发服务门禁仍是缺口。
 
 这些问题对应的工程记录见`experiments/BENCHMARK_PITFALLS.md`和`docs/progress/README.md`。
 
@@ -299,18 +242,19 @@ TTFT/E2E SLO，搜索最大可持续goodput；有效上下文采用固定单请�
 
 | 路径 | 说明 |
 |------|------|
-| `src/integration/vllm/` | vLLMConnector、scheduler patch、payload store、workload构造 |
-| `src/saver/runtime/` | catalog、movement、admission和policy control plane |
-| `src/saver/engine/` | coordinator和Ghost+FTRL eviction engine |
-| `src/saver/scoring/` | 8维评分特征、GhostTracker、FTRLLearner |
-| `src/saver/dataplane/` | CPU memory store、GPUcopy adapter、LMCache-derived MLT适配及可选C++主机页快路径 |
-| `src/saver/storage/` | GPU/CPU/SSDtier和TieredStorageManager |
-| `src/saver/compression/` | KVCache量化压缩实现和质量工具 |
+| `src/integration/vllm/offloading/` | 当前`SAVEROffloadingSpec`主路径、CPU/SSD tier、MLT handler和指标 |
+| `src/integration/vllm/`其余文件 | legacy Connector、workload构造和兼容工具；不新增主数据面能力 |
+| `src/saver/runtime/` | 主路径共享policy engine，以及冻结的legacy catalog/movement组件 |
+| `src/saver/engine/` | Ghost/FTRL eviction engine和legacy coordinator |
+| `src/saver/scoring/` | 可观测策略特征、GhostTracker、FTRLLearner |
+| `src/saver/dataplane/` | 主路径可选C++主机页快路径和LMCache-derived原语，以及legacy内存/GPUcopy组件 |
+| `src/saver/storage/` | legacy GPU/CPU/SSD存储实现；新增tier能力不得进入此处 |
+| `src/saver/compression/` | 尚未接入主SSD路径的KVCache量化算法和质量工具 |
 | `src/saver/telemetry/` | SAVERMetrics指标采集 |
-| `src/runtime/` | benchmark、分析脚本、GPU清理和WSL启动适配 |
+| `src/runtime/` | 维护中的benchmark、分析和WSL启动适配；`saver_bench.py`是主要功能runner |
 | `tests/test_saver/` | 当前主线单元测试 |
 | `configs/` | benchmark和消融配置 |
-| `experiments/` | 测试指南、踩坑记录和实验脚本 |
+| `experiments/` | 测试指南、trace/正式指标编排脚本，以及被忽略的run-scoped生成输出 |
 | `docs/contest/` | 比赛题目、评分标准和提交要求资料 |
 | `docs/progress/` | 压缩后的阶段性进展记录 |
 | `docs/analysis/` | 当前技术评估、风险和决赛准备优先级 |
@@ -335,7 +279,7 @@ TTFT/E2E SLO，搜索最大可持续goodput；有效上下文采用固定单请�
 | 环境 | 用途 | 依赖文件 |
 |------|------|----------|
 | 轻量开发/文档/单元测试 | 运行`tests/test_saver`中不依赖真实vLLM服务的测试，做配置解析和结果分析 | `requirements.txt` |
-| 真实推理/benchmark | 启动vLLM0.23.0、LMCache0.4.7和可配置HF模型，运行smoke、matrix和上下文扩展测试 | `requirements-inference.txt`+`requirements.txt` |
+| 真实推理/benchmark | 启动vLLM0.23.0、LMCache0.4.7和可配置HF模型，先运行smoke与原生数据门禁；就绪后才运行正式矩阵 | `requirements-inference.txt`+`requirements.txt` |
 
 已验证的主力环境：
 
@@ -343,7 +287,7 @@ TTFT/E2E SLO，搜索最大可持续goodput；有效上下文采用固定单请�
 - vLLM0.23.0
 - LMCache0.4.7
 - PyTorch2.11.0+CUDA13.0（由vLLM安装时自动选择）
-- 开发机：WSL2，RTX4060Laptop8GB
+- 开发环境：WSL2，仅用于规定参数下的smoke和回归；实际设备随执行环境记录
 - 正式测试机：AutoDL原生Linux动态实例；能力下限为RTX4090级别、24GiB显存和90GiB系统内存，实际型号与完整配置在每次运行时记录
 
 ### 10.2轻量依赖安装
@@ -440,26 +384,26 @@ python src/runtime/saver_bench.py --smoke \
 DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场景。典型应用包括：
 
 - **企业知识库问答**：用户上传大量文档，模型需要处理数万tokens的上下文，KVCache远超单GPU显存容量。DDL-SAVER探索通过CPU/SSD分级存储提升长上下文可复用能力，具体可支持上下文必须按当前模型、硬件和验证结果报告。
-- **多轮Agent对话**：智能体在工具调用过程中反复访问历史KVCache，不同工具路径产生不同的复用模式。SAVER的Ghost+FTRL在线学习能够从实际访问模式中学习哪些KVCache块值得保护。
-- **代码审查与长文档分析**：一次加载完整代码库或长PDF，多次查询不同段落。KVCache压缩和选择性恢复减少存储和传输开销。
-- **边缘设备推理**：单GPU笔记本或工作站需要最大化吞吐，DDL-SAVER的压缩和三级缓存帮助在有限硬件上服务更长的上下文。
+- **多轮Agent对话**：智能体在工具调用过程中反复访问历史KVCache，不同工具路径产生不同的复用模式；SAVER用这类trace验证Ghost/FTRL能否形成可归属反馈，收益仍待正式对照。
+- **代码审查与长文档分析**：一次加载完整代码库或长PDF并多次查询不同段落，适合验证选择性恢复；在线压缩接入主路径前不宣称压缩收益。
+- **显存受限的单GPU服务**：CPU/SSD层可能扩大可复用工作集，但是否改善上下文能力或goodput必须按具体硬件和资源开销报告，不能从功能闭环外推。
 
 主要优势：
 
 | 维度 | 说明 |
 |------|------|
-| 透明集成 | 基于vLLM KVConnectorBase_V1，零源码修改，与现有vLLM生态兼容 |
-| 可解释策略 | 8维可解释评分→Ghost追踪→FTRL在线学习，每个驱逐决策可追溯 |
+| 透明集成 | 基于vLLM公开OffloadingConnector/OffloadingSpec接口，零源码修改，与现有vLLM生态兼容 |
+| 可解释策略 | 真实`PolicySignals`→Ghost追踪→FTRL在线学习，决策、反馈和不可用信号可追溯；收益待验收 |
 | 三级控制面 | 实现GPU、CPU、SSD的目录、迁移和驱逐路径；SSD压力、故障和恢复验证仍是当前重点 |
 | 数据面优化 | canonical shared region、multi_layer_kv_transfer、窄C++主机页pack/unpack、有界页锁定staging池和安全fallback |
-| KVCache压缩 | 提供KIVI与per-tensor量化实现；压缩比、正确性和性能需在当前提交上重新验证 |
+| KVCache压缩 | 保留KIVI与per-tensor候选算法；尚未进入主SSD codec边界，不能作为当前数据面能力 |
 | 对抗workload | 提供prefix分叉、recency陷阱和一次性噪声等工作负载，用于后续策略消融而非预设收益结论 |
 
 ## 12.不足之处与可改进点
 
 ### 当前不足
 
-1. **性能仍未达标**：当前实现已改为完整prefix原子CPU预留、联合容量/SSD队列约束的有界多owner，并用native/no-APC同context cold prefill接入真实重算成本。本地319项单测通过，Qwen3-4B原生4096功能门禁完成真实三级恢复；但clean提交`b1eaaa7`的4096固定2 RPS诊断只有1.299 RPS吞吐、0.081 RPS goodput和6.25% SLO率。真实成本门禁拒绝了31次不如重算的SSD load，剩余短板已转为store/backing写放大与前后台I/O争用；不能宣称性能达标。详见`docs/analysis/2026-07-17-prefix-reservation-and-recompute-cost.md`。
+1. **性能尚无当前提交的结论**：正式矩阵、goodput与容量搜索仍被冻结，须先完成P1-P5本地整改以及原生Linux功能、故障、并发、partial-prefix和trace connectivity门禁。不能以历史定点或单元结果宣称性能达标。详见[仓库收敛与门禁计划](docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md)。
 2. **SSD故障覆盖仍不完整**：clean原生Linux已通过跨服务复用、定点checksum corruption、ENOSPC、publish窗口错误和load取消门禁，但仍缺真实short-write、进程crash、queue saturation和NVMe长压证据。
 3. **进程拓扑待验收**：新主路径使用vLLM shared offload region，不再依赖legacy tensor单例；多进程、多GPU、TP/PP和多KV group仍缺正式矩阵。
 4. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。

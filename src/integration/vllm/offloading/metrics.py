@@ -11,6 +11,8 @@ from statistics import mean
 from pathlib import Path
 from typing import Any
 
+from src.runtime.artifacts import load_jsonl_objects
+
 
 _SSD_PHASE_FIELDS = {
     "ssd_store_complete": (
@@ -188,6 +190,8 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     }
     durability_counts: dict[str, int] = {}
     failures: dict[str, int] = {}
+    failure_codes: dict[str, dict[str, int]] = {}
+    resource_skipped_key_counts: dict[str, int] = {}
     processes: set[tuple[str, int]] = set()
     mlt_requested = ""
     mlt_effective = ""
@@ -236,15 +240,14 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     model_id = ""
     server_port = 0
     max_schema_version = 1
+    parse_errors: list[dict[str, Any]] = []
     root_path = Path(root)
     if not root_path.is_dir():
         return {}
     for path in root_path.glob(f"{expected_run_id}.*.jsonl"):
-        for line in path.read_text(encoding="utf-8").splitlines():
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        path_events, path_errors = load_jsonl_objects([path])
+        parse_errors.extend(path_errors)
+        for event in path_events:
             if event.get("run_id") != expected_run_id:
                 continue
             name = str(event.get("event", "unknown"))
@@ -307,6 +310,9 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                     latency_samples_us.setdefault(name, []).append(latency_us)
             if event.get("success") is False:
                 failures[name] = failures.get(name, 0) + 1
+                failure_code = str(event.get("failure_code", "unknown") or "unknown")
+                codes = failure_codes.setdefault(name, {})
+                codes[failure_code] = codes.get(failure_code, 0) + 1
             elif event.get("success") is True:
                 success_counts[name] = success_counts.get(name, 0) + 1
                 success_block_counts[name] = success_block_counts.get(name, 0) + int(
@@ -328,6 +334,15 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                     transfer_engine_batches[direction][engine] = (
                         transfer_engine_batches[direction].get(engine, 0) + 1
                     )
+            resource_skipped_key_ids = event.get("resource_skipped_key_ids") or []
+            if (
+                isinstance(resource_skipped_key_ids, (list, tuple, set))
+                and resource_skipped_key_ids
+            ):
+                resource_skipped_key_counts[name] = (
+                    resource_skipped_key_counts.get(name, 0)
+                    + len({str(key) for key in resource_skipped_key_ids})
+                )
             if name in _SSD_PHASE_FIELDS:
                 durability = str(event.get("durability", "unknown") or "unknown")
                 durability_counts[durability] = durability_counts.get(durability, 0) + 1
@@ -665,11 +680,15 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "metrics_model_id": model_id,
         "metrics_server_port": server_port,
         "metrics_processes": [f"{role}:p{pid}" for role, pid in sorted(processes)],
+        "parse_error_count": len(parse_errors),
+        "parse_errors": parse_errors,
         "event_counts": counts,
         "event_bytes": byte_counts,
         "event_tokens": token_counts,
         "event_blocks": block_counts,
         "event_failures": failures,
+        "event_failure_codes": failure_codes,
+        "resource_skipped_key_counts": resource_skipped_key_counts,
         "mlt_requested": mlt_requested,
         "mlt_effective": mlt_effective,
         "mlt_qualification": mlt_qualification,

@@ -54,6 +54,7 @@ experiments/traces/*
 !experiments/traces/README.md
 experiments/results/*
 !experiments/results/.gitkeep
+experiments/final_result/
 *.trace
 *.jsonl
 *.csv

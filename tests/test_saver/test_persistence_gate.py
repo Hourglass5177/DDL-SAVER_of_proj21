@@ -6,6 +6,7 @@ import pytest
 
 from experiments.run_persistence_gate import (
     _completed_key_ids,
+    _events,
     _loaded_keys_before_first_store,
     _reconcile_persistence_events,
     _validate_saver_file,
@@ -31,6 +32,18 @@ def _published(timestamp, key):
         "success": True,
         "key_id": key,
     }
+
+
+def test_persistence_gate_rejects_malformed_metric_shard(tmp_path):
+    metrics = tmp_path / "raw_metrics"
+    metrics.mkdir()
+    (metrics / "run.worker.p1.jsonl").write_text(
+        '{"event":"ssd_store_complete","timestamp_ns":1}\n{truncated\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="malformed records"):
+        _events(tmp_path)
 
 
 def test_reconciliation_allows_restart_to_add_new_logical_keys():

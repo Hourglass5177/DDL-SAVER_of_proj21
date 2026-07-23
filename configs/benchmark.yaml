@@ -63,34 +63,6 @@ defaults:
 # 不保留按某一GPU推算的KV容量速查。模型权重、vLLM开销、GPU型号和驱动都会改变实际容量；
 # 正式运行必须以server启动日志/预检得到的num_gpu_blocks和maximum concurrency为准。
 
-# ── Phase B: 核心矩阵 ──
-# Qwen3-4B 高压主矩阵
-matrix:
-  models: ["Qwen/Qwen3-4B"]
-  workloads: ["multi_round"]
-  context_lens: [1024, 2048, 4096, 8192]
-  gpu_utils: [0.35, 0.40, 0.45, 0.50]
-  output_lens: [16, 64]
-  modes:
-    - saver-offload
-    - lmcache-cpu
-    - apc
-    - native
-
-# ── 决赛综合矩阵: 上下文扩展 + 全4指标 ──
-# gpu=0.40是候选高压点；若当次硬件下无法启动或压力不足，必须按预检结果调整并记录。
-# Native边界由当次成功且exact-match的sweep实测，不预设在哪个context OOM。
-final_matrix:
-  models: ["Qwen/Qwen3-4B"]
-  workloads: ["multi_round"]
-  context_lens: [1024, 2048, 4096, 6144, 8192, 10240, 12288, 14336, 16384]
-  gpu_utils: [0.40]
-  output_lens: [16]
-  modes:
-    - saver-offload
-    - lmcache-cpu
-    - native
-
-# 快速矩阵 (仅out=16)
-quick:
-  output_lens: [16]
+# 多连接器正式矩阵、goodput 和有效工作集容量由
+# experiments/run_competition_metrics.py 统一编排；这里仅保留单配置 runner
+# 的运行时默认值。正式入口解冻前不得以本文件添加另一套矩阵。

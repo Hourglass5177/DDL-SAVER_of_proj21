@@ -325,6 +325,29 @@ def test_partial_ssd_job_reports_only_completed_payload(tmp_path):
     assert result["demote_count"] == 2
     assert result["demote_bytes"] == 4096
     assert result["event_failures"]["ssd_store_complete"] == 1
+    assert result["event_failure_codes"] == {
+        "ssd_store_complete": {"enospc": 1}
+    }
+
+
+def test_resource_skipped_keys_are_preserved_for_fault_gates(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run-resource-skip", "scheduler")
+    metrics.record(
+        "ssd_store_complete",
+        success=False,
+        completed_blocks=1,
+        completed_bytes=1024,
+        completed_key_ids=["completed"],
+        resource_skipped_key_ids=["skipped-a", "skipped-b", "skipped-a"],
+        failure_code="resource_skipped",
+    )
+
+    result = aggregate_metrics(tmp_path, "run-resource-skip")
+
+    assert result["event_failure_codes"] == {
+        "ssd_store_complete": {"resource_skipped": 1}
+    }
+    assert result["resource_skipped_key_counts"] == {"ssd_store_complete": 2}
 
 
 def test_ssd_phase_timings_and_durability_are_aggregated(tmp_path):
@@ -568,3 +591,24 @@ def test_off_metrics_do_not_publish_evidence(tmp_path):
     metrics.flush()
 
     assert metrics.path.read_bytes() == b""
+
+
+def test_aggregate_metrics_reports_malformed_jsonl_records(tmp_path):
+    path = tmp_path / "run-malformed.scheduler.p1.jsonl"
+    path.write_text(
+        json.dumps(
+            {
+                "run_id": "run-malformed",
+                "event": "process_start",
+                "role": "scheduler",
+                "pid": 1,
+            }
+        )
+        + "\n{truncated\n",
+        encoding="utf-8",
+    )
+
+    result = aggregate_metrics(tmp_path, "run-malformed")
+
+    assert result["parse_error_count"] == 1
+    assert result["parse_errors"][0]["line"] == 2

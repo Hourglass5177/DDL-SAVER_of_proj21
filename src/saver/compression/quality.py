@@ -109,8 +109,8 @@ def safety_classify(
 ) -> str:
     """Classify compression safety based on cosine similarity.
 
-    Thresholds match the simulator in
-    ``experiments/run_compression_experiments.py``::
+    Thresholds are used by the focused codec microbenchmark in
+    ``experiments/bench_compression_speed.py``::
 
         SAFE     — avg(K_cos, V_cos) > 0.995
         MARGINAL — avg(K_cos, V_cos) > 0.95

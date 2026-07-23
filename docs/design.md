@@ -25,7 +25,7 @@ SAVEROffloadingSpec（仓库外加载）
 run-scoped process-sharded JSONL metrics
 ```
 
-主入口是`--connector-mode saver-offload`，实现位于`src/integration/vllm/offloading/`。旧`SAVERConnectorV2`保留为`saver-v2-legacy`兼容、历史回归和尚未迁移的压缩实验路径，不再作为新增数据面功能的默认落点。
+主入口是`--connector-mode saver-offload`，实现位于`src/integration/vllm/offloading/`。旧`SAVERConnectorV2`只保留为`saver-v2-legacy`兼容和历史回归，不再作为新增数据面功能的落点，也明确拒绝已经退休的运行时压缩配置。量化与质量算法保留在`src/saver/compression/`，但不是服务能力。
 
 ## 数据所有权
 
@@ -215,7 +215,9 @@ catalog、tokenizer或LCP字段变化后验证结果与实际回放工件脱钩�
 
 clean原生Linux证据已分别完成：`9471389`记录三运行跨服务持久化、首次新store前复用、定点corruption/quarantine和exact自愈；`e963aa2`记录`mlt-mode=auto`的双向MLT strict roundtrip。两者证明当时clean commit上的单卡Qwen3-4B功能，不证明正式性能、多拓扑或多模型。
 
-策略数据合同和单次SSD故障hook在232项单元测试通过。clean提交`60426bc`的原生`auto` strict运行完成双向MLT、三级物理闭环、128 external tokens和exact recovery；`multi_round`完成712次Ghost/FTRL更新，access/reuse/complete/recency等核心信号非零。ENOSPC、publish后index前错误和load commit前取消也已形成原生定点工件。仍未完成：并发shared信号、APC/recompute成本、真实crash/short-write/queue saturation/NVMe长压、多模型/非标准KV group、策略收益、冷层压缩、多GPU/TP/PP以及正式五维矩阵。完整证据边界见`docs/analysis/2026-07-14-native-policy-and-fault-gates.md`。
+历史clean提交`60426bc`的原生`auto` strict运行完成双向MLT、三级物理闭环、128 external tokens和exact recovery；`multi_round`完成712次Ghost/FTRL更新，access/reuse/complete/recency等核心信号非零。ENOSPC、publish后index前错误和load commit前取消也形成了当时提交上的定点工件。此处不固定随代码增长会过时的单元测试数量；当前测试命令和最新证据索引分别以`docs/reproduction.md`和`docs/analysis/README.md`为准。
+
+仍未完成的原生合同包括：服务级重叠shared-flight、真实crash/short-write/queue saturation、部分prefix、NVMe长压、多模型/非标准KV group、多GPU/TP/PP及正式性能矩阵。当前整改顺序和停止条件见`docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md`。
 
 2026-07-22工作树新增run slab、条带I/O、共享promotion flight、取消/迟到完成治理、受限
 部分前缀、backing储备平滑、公平LRU、正式trace v2、exact replay、reuse ledger和scorecard。

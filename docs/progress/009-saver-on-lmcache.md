@@ -1,5 +1,7 @@
 # 009 SAVER-on-LMCache 改造
 
+> 2026-07-22状态更正：本报告记录的是早期实验。`src/saver/lmcache_plugin/`与`configs/saver_lmcache.yaml`从未接入当前`SAVEROffloadingSpec`主路径，且形成独立catalog/FTRL/fallback状态，现已在仓库收敛中删除。当前LMCache复用边界见`third_party/README.md`，不得把本报告写成活跃能力。
+
 ## 覆盖范围
 
 2026-06-27：SAVER-on-LMCache全面改造（Phase 0-5）。

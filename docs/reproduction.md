@@ -28,8 +28,22 @@ python -c "import torch, vllm; print('torch', torch.__version__, 'cuda', torch.v
 ## 测试
 
 ```bash
+# 快速主路径：排除冻结legacy和需要原生MLT/CUDA工具链的模块
+python -m pytest tests/test_saver -q \
+  -m "not legacy and not native_toolchain and not gpu"
+
+# 完整单元回归（合并前权威集合）
 python -m pytest tests/test_saver -q
+
+# 原生工具链准备检查；GPU子集只在匹配的CUDA环境运行
+python -m pytest tests/test_saver -q -m "native_toolchain and not gpu"
+python -m pytest tests/test_saver -q -m gpu
 ```
+
+`legacy`只标注冻结connector/runtime/storage、GPU copy和离线压缩算法回归，不会从默认完整集合中跳过；
+`native_toolchain`标注可选C++/MLT工具链，`gpu`标注实际分配CUDA tensor的测试。分类采用
+`tests/conftest.py`中的显式路径表，新文件不会因名称相似被静默归类。若只运行快速集合，
+报告必须写明未覆盖legacy、native toolchain和GPU子集，不能宣称完整回归通过。
 
 策略层只能通过`docs/policy-contract.md`定义的接口请求store/load/backing/eviction。`multi_round`用于验证真实信号和在线反馈是否执行，不自动构成收益结论。原生功能运行后检查`single_result.json`的`saver.policy_decisions`、`policy_feedback`、`policy_weight_updates`和`policy_feature_summary`；未知信号应显示为unavailable，而不是伪造0。
 
@@ -115,8 +129,8 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-offload \
   --model Qwen/Qwen3-4B \
   --model-path /root/autodl-tmp/models/Qwen3-4B
 
-# v1对照
-python src/runtime/saver_bench.py --smoke --connector-mode saver --model Qwen/Qwen3-4B
+# legacy正确性对照（不是当前主数据面或正式性能基线）
+python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy --model Qwen/Qwen3-4B
 
 # LMCache基线
 python src/runtime/saver_bench.py --smoke --connector-mode lmcache-cpu --model Qwen/Qwen3-4B
@@ -125,14 +139,9 @@ python src/runtime/saver_bench.py --smoke --connector-mode lmcache-cpu --model Q
 python src/runtime/saver_bench.py --connector-mode vllm-cpu-offload \
   --workload tier_stress --output-len 128 --lmcache-cpu-gb 0.25
 
-# 高压矩阵
-python src/runtime/saver_bench.py --matrix
-
-# 快速矩阵 (仅out=16)
-python src/runtime/saver_bench.py --matrix --quick
-
 # 决赛诊断矩阵（不直接产生正式吞吐增幅）
-python src/runtime/saver_bench.py --final-matrix
+# 正式四项指标入口；最终矩阵在开发就绪评审通过前冻结
+python experiments/run_competition_metrics.py --help
 ```
 
 旧`--expansion-sweep`已退役：逐级增大单请求`max_model_len`主要测到vLLM活跃请求
@@ -471,7 +480,7 @@ SSD store/load成本只采成功job并归一为每物理block EWMA，再按本�
 - **进程清理**：runner 只终止自己登记的PID/创建时间/进程组，不再全局扫描`vllm.entrypoints`或`/dev/nvidia*`。启动失败时先检查`tmp/saver_owned_servers.json`和端口，不要在共享机器直接`fuser -k /dev/nvidia*`。
 - **run隔离**：每次服务使用独立runtime目录、metrics路径和`run_id`；进程分片JSONL只追加本run事件，汇总器拒绝读取其他run的数据，最终结果和manifest仍原子发布。
 - **LMCache 验证**：LMCache 0.4.7 在 CUDA 13.0 + driver 580 上 **完全正常**。`lmcache-cpu` smoke (22/22) + multi_round (106/106) 均通过。
-- **主路径**：`saver-offload`使用vLLM canonical `SharedOffloadRegion`和SAVER完整块SSD后端。`saver-v2-legacy`只用于历史回归或尚未迁移的压缩实验。
+- **主路径**：`saver-offload`使用vLLM canonical `SharedOffloadRegion`和SAVER完整块SSD后端。`saver-v2-legacy`只用于历史正确性回归；运行时压缩入口已退休。量化与质量算法模块保留，待以完整块主SSD codec接入并通过独立门禁后再定义服务级压缩实验。
 - **MLT策略**：新路径默认`--mlt-mode auto`，只有布局/拓扑/锁页内存门禁、真实CUDA正确性自检和相对native roundtrip性能门禁全部通过才启用双向MLT；启动时使用最多4个block交替测量三次双向roundtrip中位数，MLT慢于native的1.25倍时记录`effective=native`和原因。`on`要求能力与自检成功但允许显式越过慢速阈值，`off`明确使用native handler。WSL的`auto`使用`wsl-safe-copy`。`--enable-mlt`是兼容别名，等价于`on`。
 - **MLT canonical ABI**：vLLM canonical tensor的二维`torch.int8`是字节页，不是FP8证据。逻辑dtype、量化模式和page geometry取自`AttentionSpec`；当前真实量化、padding、非对称KV和复杂拓扑会fail-fast。
 - **MLT主机页快路径**：`--native-cpu-ops auto|on|off`控制C++ pack/unpack，默认`auto`；`--mlt-staging-pool-mb`控制有界页锁定staging池，默认64 MiB。正式功能门禁可用`on`证明没有回退，通用运行应保留`auto`。预构建和独立微基准如下；微基准只比较host pack/unpack，不能直接推导服务吞吐收益。
@@ -485,6 +494,38 @@ python experiments/bench_native_cpu_ops.py \
 - **SSD持久目录**：默认每个run隔离并使用`run`模式，不保证服务重启复用。跨服务复用时显式传`--saver-ssd-root`进入严格`restart`模式，runner会在server启动前固定`PYTHONHASHSEED`并把seed/hash算法写入namespace；外部自定义启动也必须满足这一点。可变本地权重目录同时传`--saver-model-fingerprint`。
 - **SSD调度**：run-scoped默认deferred backing；跨服务root默认eager backing。读写线程数默认按进程CPU affinity自动定容，不能把某台机器的线程数硬编码成通用最优值。`--metrics-mode summary|diagnostic|off`分别用于常规测量、故障审计和非证据型局部诊断。
 - **工件**：单配置无论成功或启动/运行失败，都应在`--output-dir`得到`run_status.json`、command、environment、server log、raw metrics和`MANIFEST.sha256`。失败后先保存该目录再修改或重试。
+
+## 原生Linux服务级最小门禁
+
+当前提交新增统一的`run_native_data_gates.py`，只编排故障、并发、部分prefix和锁定trace连通性，不生成吞吐、容量或比赛收益结论。先单独执行已经有安全hook的预期SSD故障：
+
+```bash
+python experiments/run_native_data_gates.py \
+  --model Qwen/Qwen3-4B \
+  --model-path /actual/model/snapshot \
+  --output-root /root/proj21/tmp/native-faults-$(date +%Y%m%d-%H%M%S) \
+  --gates expected-ssd-fault \
+  --fault-cases enospc,after-publish,load-cancel \
+  --context-len 2048 --max-model-len 4608 \
+  --gpu-memory-utilization 0.40 --cpu-gb 0.25 --ssd-gb 4
+```
+
+runner会保留普通`--require-offload-roundtrip`，因此进程可按预期非零退出，但只允许相应`ssd_store_failures=0`或`ssd_load_failures=0`谓词失败；其余完整物理往返、exact、run identity和未受影响key必须成立。故障key还要证明未被发布为resident/store/external hit。不能只看到注入异常就写成门禁通过。
+
+`shared-flight`要求同边界并发请求、唯一物理读和最终promotion/staging状态工件；严格partial-prefix要求逻辑block位置、连续prefix和首个重算位置证据。当前公共服务没有产生这些字段时，脚本会明确返回`unsupported`，不能拿单元测试、总`external_hit_tokens`或API `cached_tokens`补齐。
+
+全部数据门禁通过后，才允许对已评审的`low_pressure` v2 trace执行一个连通点：
+
+```bash
+python experiments/run_native_data_gates.py \
+  --model Qwen/Qwen3-4B \
+  --model-path /actual/model/snapshot \
+  --output-root /root/proj21/tmp/trace-connectivity-$(date +%Y%m%d-%H%M%S) \
+  --gates trace-connectivity \
+  --trace-path /reviewed/trace/requests.jsonl
+```
+
+该模式按manifest原始到达offset回放一次，验证trace SHA、token-LCP、request/response ID、prompt/output digest、phase/session/tenant、资源归属和clean commit。报告中的`actual_reuse_tier`允许为`none_observed`；这只说明编排链路连通，不是三级或性能证据。
 
 ## 跨服务持久化与定点corruption门禁
 
@@ -508,7 +549,7 @@ python experiments/run_persistence_gate.py \
 - clean原生Linux单卡、单KV group、BF16逻辑布局中，`on`已观察到双向MLT和exact external recovery；旧`auto`只有MLT D2H而无CPU→GPU完成事件，不能列为通过。commit `c4316ec`随后使用`--require-mlt-roundtrip`重新确认`auto`双向MLT、128 external tokens和exact recovery；这些仍是单次功能证据，不是性能收益证据。
 - 性能门禁提交`8e4f354`的原生4096诊断中，启动门禁测得MLT/native roundtrip比值1.565，`auto`因此正确选择`effective=native`；同trace生产任务中，强制MLT的D2H/H2D约为111.7/26.2 ms，native约为2.7/1.7 ms。旧commit上的`auto effective=mlt`只保留为当时的功能证据，不能外推为当前默认引擎或性能收益；需要验证MLT功能时显式使用`on`和`--require-mlt-roundtrip`。
 - 外部offload不能绕过vLLM启动时至少容纳一个`max_model_len`请求的GPU KV容量检查，也不等于活跃请求attention级分页。
-- SSD文件和索引支持进程重启重建；clean原生三运行门禁已验证跨服务真实模型复用与定点corruption。提交`60426bc`又验证了ENOSPC、publish后index前错误和load commit前取消的单次故障语义。模型权重变更隔离、真实进程crash/short-write/queue saturation及原生NVMe长压仍待验证。
+- SSD文件和索引支持进程重启重建；历史clean原生三运行门禁已验证跨服务真实模型复用与定点corruption。提交`60426bc`验证了ENOSPC、publish后index前错误和load commit前取消的单次故障语义，但不等同于当前提交的服务级故障矩阵。模型权重变更隔离、重叠shared-flight、部分prefix、真实进程crash/short-write/queue saturation及原生NVMe长压仍待按`docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md`复验。
 - **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。
 - **结果口径**：最终性能和上下文扩展数据必须有当前commit、环境、命令和原始输出目录。APC-first历史矩阵不能单独证明SAVER外部回填；当前风险和验证顺序见`docs/analysis/finals-readiness.md`。
 - **指标口径**：cache hit只取API/connector的物理token计数；没有物理计数时填N/A，不再用TTFT反推。单配置`context_extension_factor`为N/A；正式倍数只由固定单请求长度、物理复用门禁通过的工作集边界搜索计算，并以APC为GPU-only基线。该值不表示活跃请求`max_model_len`被扩展。WSL无法提供NVIDIA按进程显存时明确标为unavailable，不把0MB解释为真实峰值。

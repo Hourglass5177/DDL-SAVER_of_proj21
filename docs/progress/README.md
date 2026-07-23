@@ -30,10 +30,11 @@
 | `022-adaptive-benchmark-and-system-overhead.md` | 自适应Benchmark | 版本化真实场景trace、逐请求正确性、同窗口资源和Pareto合同 |
 | `023-4096-hotpath-and-mlt-auto-gate.md` | 4096热路径与MLT门禁 | tail遥测批处理、异步mapping、MLT/native相对性能门禁与排队归因 |
 | `024-data-layer-structural-optimization.md` | 数据层结构优化 | run slab/条带I/O、共享promotion flight、公平LRU、正式trace v2与直接scorecard |
+| `025-repository-consolidation-and-native-gates.md` | 仓库与门禁收敛 | 清理失效入口/工件、加固证据因果与工件身份、建立原生最小门禁 |
 
 ## 使用约定
 
 - 本目录记录已完成且可长期引用的阶段成果，不充当实时任务看板。
 - 当前分支、命令、验证结果、风险和下一步工作记录在已提交的`handoff/`，索引见`handoff/README.md`。
 - 主线代码入口为`SAVEROffloadingSpec`（`src/integration/vllm/offloading/`）和`src/runtime/saver_bench.py --connector-mode saver-offload`；旧V2为legacy。测试、运行方式和证据边界以`docs/reproduction.md`、`experiments/EXPERIMENT_GUIDE.md`和README为准。
-- 当前面向决赛的系统性风险和逐项整改状态见`docs/analysis/2026-07-13-system-audit.md`；简版准备清单见`docs/analysis/finals-readiness.md`。
+- 当前执行基线和原生停止条件见`docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md`；更早的系统审计和简版准备清单只作背景参考。

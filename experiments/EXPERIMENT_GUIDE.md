@@ -69,7 +69,7 @@ python src/runtime/saver_bench.py [options]
 | `--context-len` | int | — | 上下文长度（tokens） |
 | `--gpu-memory-utilization` / `--gpu` | float | — | GPU显存利用率 |
 | `--output-len` | int | — | 输出长度（tokens） |
-| `--connector-mode` | str | `saver-offload` | 连接器模式：`saver-offload`/`saver-v2-legacy`/`saver`/`lmcache-cpu`/`apc`/`native` |
+| `--connector-mode` | str | `saver-offload` | 连接器模式：`saver-offload`/`saver-v2-legacy`/`vllm-cpu-offload`/`lmcache-cpu`/`apc`/`native`；旧`saver`/`saver-v2`别名已移除 |
 | `--max-num-seqs` | int | — | 最大并发序列数 |
 | `--max-model-len` | int | — | 最大模型上下文长度 |
 | `--lmcache-cpu-gb` | float | `configs/benchmark.yaml` | CPU缓存池大小(GB)，当前基准配置为1.5GB |
@@ -84,10 +84,9 @@ python src/runtime/saver_bench.py [options]
 | 参数 | 说明 |
 |------|------|
 | `--smoke` | 快速smoke测试（ctx=1024, gpu=0.65, out=16） |
-| `--matrix` | 运行完整benchmark矩阵 |
-| `--quick` | 快速矩阵（仅out=16，约减半时间） |
-| `--tag <name>` | 本次运行标签（用于结果区分） |
-| `--output-dir <path>` | 结果工件目录；单配置会写`single_result.json`及指标样本，矩阵会写结果JSON。未指定时单配置按`experiments/results/<model>_<ctx>_<gpu>/`归档。 |
+| `--output-dir <path>` | 单配置结果工件目录，会写`single_result.json`及指标样本。未指定时按`experiments/results/<model>_<ctx>_<gpu>/`归档；每次需要独立证据时显式指定新的 run-scoped 目录。 |
+
+`saver_bench.py`只执行单配置功能、恢复和诊断运行。多连接器正式矩阵、四项指标、goodput 与有效工作集容量统一由`experiments/run_competition_metrics.py`编排；旧`--matrix`、`--final-matrix`、`--compression-matrix`、`--quick`和`--tag`入口已删除，避免两套口径和不可比的独立批量运行。
 
 #### Workload参数
 
@@ -96,12 +95,9 @@ python src/runtime/saver_bench.py [options]
 | `--workload` | `multi_round` | workload类型（见3.4节） |
 | `--cpu-pressure` | — | 启用CPU溢出压力（tier_stress用） |
 
-#### 压缩参数
+#### 压缩状态
 
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `--compression` | — | 启用KV cache压缩 |
-| `--compression-config` | `per_tensor` | 压缩预设：`per_tensor`/`kivi`/`aggressive`/`fast` |
+运行时压缩入口已退休：`saver_bench.py`不再提供`--compression`或`--compression-config`，也不接受将旧预设作为主路径或legacy回归的运行参数。`src/saver/compression/`仍保留量化与质量评估算法模块，供离线codec研发和聚焦微基准使用；待它以完整块、可校验的主SSD codec形式接入并通过质量、物理I/O与恢复门禁后，才重新设计正式运行入口与对照方法。
 
 #### 消融参数
 
@@ -148,24 +144,16 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-offload \
 
 三种对抗模式借鉴自参考设计。所有workload使用**15段手写技术filler**（KV Cache、GPU显存、vLLM、操作系统、分布式共识、数据库、机器学习、网络协议、NLP、编译器、安全加密、存储、编程语言、AI训练、硬件），配合**Qwen3 tokenizer精确计量token数**（精简式），fallback字符÷4估算。
 
-### 3.5 压缩预设（legacy实验）
+### 3.5 压缩算法模块（未接入运行时）
 
-新主路径尚未接入SSD冷层压缩，`saver-offload --compression`会明确失败。以下预设只用于`saver-v2-legacy`历史回归，不能作为当前主路径收益；sql完成新冷层codec门禁后再恢复正式压缩矩阵。
-
-| 预设 | 方法 | 精度 | 压缩比 | 说明 |
-|------|------|------|--------|------|
-| `kivi`（默认） | KIVI非对称 | 8-bit | ~2× | K=per_channel, V=per_token, 最佳质量 |
-| `per_tensor` | per_tensor | 8-bit | ~2× | 简单安全基线 |
-| `aggressive` | KIVI+残差 | 4-bit | ~4× | group_size=8, 保留8通道FP16 |
-| `fast` | per_tensor | 4-bit | ~4× | 极速，质量可接受 |
+运行时压缩入口已退休。`src/saver/compression/`保留KV量化、反量化和质量评估算法，不能把它们的离线结果或历史预设写成`SAVEROffloadingSpec`冷层收益，更不能通过旧命令行开关启用。未来接入主SSD codec时，必须以完整逻辑block为单位，补齐codec身份/版本、checksum、压缩比、质量、CPU成本和恢复正确性门禁，再由统一正式编排器生成对照。
 
 ### 3.6 连接器模式
 
 | 模式 | 说明 |
 |------|------|
 | `saver-offload` | 当前默认主路径：vLLM canonical CPU + SAVER完整块SSD/MLT/telemetry |
-| `saver-v2-legacy` | 旧V2兼容和压缩实验；不新增数据面功能 |
-| `saver` | SAVER v1（文件payload store基线） |
+| `saver-v2-legacy` | 旧V2兼容正确性回归；不新增数据面功能，也不提供运行时压缩入口 |
 | `vllm-cpu-offload` | vLLM原生OffloadingConnector+CPUOffloadingSpec诊断基线 |
 | `lmcache-cpu` | LMCache CPU offload（直接竞品基线） |
 | `apc` | vLLM内置前缀缓存（GPU内基线） |
@@ -186,9 +174,8 @@ SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py --smoke --connector-mode s
 SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py --smoke \
   --connector-mode saver-offload --wsl --model Qwen/Qwen3-1.7B
 
-# 检查: exact_match=true、load_count/load_hit_count/external_hit_tokens>0、
-# metrics_run_id匹配、错误数为0、pt_files_added=0。
-# SAVER_LOAD_VERIFY=1仅用于功能路径验证，不用于正常性能结论。
+# 检查: exact_match=true、metrics_run_id匹配、错误数为0、pt_files_added=0。
+# smoke不强制外部恢复，不能用load/promote或SAVER_LOAD_VERIFY单项宣称三级闭环。
 ```
 
 ### 4.2 第二步：单配压力验证
@@ -201,7 +188,8 @@ python src/runtime/saver_bench.py \
     --gpu-memory-utilization 0.40 \
     --output-len 128 \
     --connector-mode saver-offload \
-    --workload tier_stress
+    --workload tier_stress \
+    --require-offload-roundtrip
 
 # 检查: reference_cached_tokens>0、exact_match=true。仅在报告实际观测到demote/promote/ghost
 # 计数后，才能宣称三级链路或在线学习已被本次运行覆盖。
@@ -221,40 +209,41 @@ python src/runtime/saver_bench.py \
 # 当前只检查exact_match和物理tier事件。系统稳定前不运行或解释正式策略消融。
 ```
 
-### 4.4 第四步：快速矩阵
+### 4.4 第四步：服务级定点门禁
 
-先从同环境SAVER功能门禁的`single_result.json.config.num_gpu_blocks`取得统一预算。
-所有connector必须复用该值，否则filler数量和请求数不同，结果不可比较。
-
-```bash
-python src/runtime/saver_bench.py --matrix --quick --workload-gpu-blocks <blocks> \
-    --tag baseline-v1 --output-dir tmp/saver_bench/baseline
-
-# 对每个配置分别记录成功数、错误、绝对延迟、吞吐和外部命中遥测。
-```
-
-### 4.5 第五步：完整矩阵
+当前只运行有安全hook和明确证据合同的最小门禁。`run_native_data_gates.py`复用统一runner并写run-scoped报告；预期故障中的普通roundtrip门禁应只因被注入的失败谓词拒绝，其余物理谓词仍须通过。
 
 ```bash
-python src/runtime/saver_bench.py --matrix \
-    --tag full-v1 --output-dir tmp/saver_bench/full
+python experiments/run_native_data_gates.py \
+  --model Qwen/Qwen3-4B \
+  --model-path /actual/model/snapshot \
+  --output-root tmp/native-data-gates-$(date +%Y%m%d-%H%M%S) \
+  --gates expected-ssd-fault \
+  --fault-cases enospc,after-publish,load-cancel \
+  --context-len 2048 --max-model-len 4608 \
+  --gpu-memory-utilization 0.40 --cpu-gb 0.25 --ssd-gb 4
 ```
 
-### 4.6 第六步：压缩对比（暂缓）
+`short-write`、`queue-saturation`、`crash-reconciliation`没有安全hook时必须报告`unsupported/N/A`。`shared-flight`和严格partial-prefix只有在工件包含相应服务证据时才可通过；缺证据返回`unsupported`，不能用单元测试或APC `cached_tokens`代替。
+
+### 4.5 第五步：锁定v2 trace低压力连通性
+
+前述门禁通过后，只运行一个已评审、预先物化的`low_pressure` v2 trace点。它固定manifest到达率，不做RPS搜索、跨模式比较、容量结论或性能claim：
 
 ```bash
-# 无压缩基线
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
-    --tag no-compress
-
-# KIVI压缩
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
-    --compression --tag with-kivi
-
-# 激进4-bit
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy \
-    --compression --compression-config aggressive --tag with-aggressive
+python experiments/run_native_data_gates.py \
+  --model Qwen/Qwen3-4B \
+  --model-path /actual/model/snapshot \
+  --output-root tmp/trace-connectivity-$(date +%Y%m%d-%H%M%S) \
+  --gates trace-connectivity \
+  --trace-path /reviewed/trace/requests.jsonl
 ```
+
+快速矩阵、完整矩阵、正式goodput搜索和容量边界在开发就绪评审通过前全部冻结。解冻后必须先从同环境资格工件取得统一`workload_gpu_blocks`，全部connector复用同一trace和压力计划。
+
+### 4.6 第六步：压缩（运行时入口退休）
+
+当前没有可运行的服务级压缩对比命令。算法模块保留，但必须等待主SSD codec接入、完整块正确性与资源开销门禁完成后，才由统一编排器定义基线、工作负载和指标；不得恢复旧`legacy`压缩路径或用离线量化结果替代服务级证据。
 
 ### 4.7 正式长trace准备（最终矩阵暂缓）
 
@@ -467,13 +456,13 @@ python ... --port 18999
 ### 7.3 exact_match=false
 
 **原因**:
-1. 压缩参数过于激进（4-bit可能误差太大）
+1. 数据层恢复或数值路径错误
 2. 强制驱逐误删了warmup块（冷启动未训练时可能）
 
 **处理**:
-- 先确认无压缩情况下exact_match为true
-- 逐步增加压缩强度测试
-- 降低`--compression-config`从aggressive→kivi→per_tensor
+- 先在不含压缩的当前主路径复现并保留工件
+- 检查完整块、恢复边界和驱逐状态，而不是尝试已退休的压缩参数
+- 未来主SSD codec接入后，质量误差只能通过独立codec门禁诊断，不能掩盖服务恢复错误
 
 ### 7.4 第二个配置总是server_start_failed
 
@@ -507,29 +496,8 @@ python -m pip show vllm lmcache torch
 echo $PYTHONPATH
 ```
 
-## 八、测试矩阵默认值
+## 八、结果分析
 
-当前矩阵配置（`src/runtime/saver_bench.py`）:
+旧`saver_analyse.py`会把撤销矩阵、旧`saver-v2`别名、TTFT比值和缺失资源字段直接聚合为比赛结论，已删除。正式结果只能读取`run_competition_metrics.py`生成的统一scorecard和逐点工件；在开发就绪评审通过前，本节不提供最终矩阵命令。
 
-```python
-_MATRIX_MODELS = ["Qwen/Qwen3-4B"]
-_MATRIX_CONTEXT_LENS = [2048, 4096, 8192]
-_MATRIX_GPU_UTILS = [0.55, 0.65, 0.75]
-_MATRIX_OUTPUT_LENS = [16, 128]
-_MATRIX_MODES = ["saver-offload", "lmcache-cpu", "apc", "native"]
-# quick模式: 仅out=16
-```
-
-总共: 1×3×3×2×4 = 72配置，quick模式36配置。
-OOM守卫: ctx=8192 + gpu<0.65时跳过apc/native；KV cache不足200MiB时跳过。
-
-## 九、结果分析
-
-```bash
-# 分析矩阵结果
-python src/runtime/saver_analyse.py tmp/saver_bench/phase-a/matrix_results.json
-
-# 生成Markdown报告
-python src/runtime/saver_analyse.py tmp/saver_bench/phase-a/matrix_results.json \
-    --markdown docs/results/report.md
-```
+定点诊断只检查对应runner已经直接输出的绝对指标、正确性和物理事件，不再用独立脚本二次推算命中率、上下文扩展或吞吐增幅。

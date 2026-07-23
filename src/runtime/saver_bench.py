@@ -1,11 +1,11 @@
 """SAVERConnector dedicated benchmark.
 
-Evaluates SAVERConnector performance on the scenario it is designed for:
-external KV cache recovery after GPU eviction.
+Runs a single SAVERConnector configuration for focused correctness and
+diagnostic validation of external KV cache recovery after GPU eviction.
 
 Borrowed techniques:
-  - Budget-based GPU pressure, short-answer amplification,
-    output correctness validation, automated multi-row matrix
+  - Budget-based GPU pressure, short-answer amplification and output
+    correctness validation
   - Phase-based workloads, warmup→pressure→recovery pattern
 
 Usage::
@@ -17,8 +17,8 @@ Usage::
     python src/runtime/saver_bench.py --model Qwen/Qwen3-0.6B \\
         --context-len 2048 --gpu 0.25 --output-len 16
 
-    # Full matrix
-    python src/runtime/saver_bench.py --matrix
+    # Formal multi-connector metrics (when the development gate is open)
+    python experiments/run_competition_metrics.py --help
 """
 
 from __future__ import annotations
@@ -45,6 +45,9 @@ import aiohttp
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+
+from src.runtime.artifacts import write_sha256_manifest as _write_sha256_manifest
+
 _OWNED_SERVER_REGISTRY = _REPO_ROOT / "tmp" / "saver_owned_servers.json"
 _SHM_ROOT = Path("/dev/shm")
 _OFFLOAD_MMAP_PREFIX = "vllm_offload_"
@@ -446,26 +449,6 @@ def _cleanup_gpu() -> None:
         time.sleep(1)
 
 
-def _compression_config_for_preset(preset: str) -> dict:
-    """Return compression config dict for a named preset.
-
-    Presets:
-      default    — per_tensor 8-bit symmetric (safe, 2x compression)
-      kivi       — KIVI asymmetric 8-bit (best quality, ~2x compression)
-      aggressive — KIVI 4-bit with residual (high compression, ~4x)
-      fast       — per_tensor 4-bit symmetric (fastest, ~4x compression)
-    """
-    presets = {
-        "per_tensor": {"method": "per_tensor", "bits": 8, "symmetric": True},
-        "kivi": {"method": "kivi_asymmetric", "bits": 8, "symmetric": True,
-                 "group_size": 16},
-        "aggressive": {"method": "kivi_asymmetric", "bits": 4, "symmetric": True,
-                       "group_size": 8, "residual_channels": 8},
-        "fast": {"method": "per_tensor", "bits": 4, "symmetric": True},
-    }
-    return presets.get(preset, presets["per_tensor"])
-
-
 def _gpu_mib() -> int:
     """Auto-detect GPU memory size (MiB)."""
     try:
@@ -624,8 +607,6 @@ def _build_server_cmd(
     lmcache_cpu_gb: float,
     wsl: bool,
     enable_prefix_caching: bool = False,
-    enable_compression: bool = False,
-    compression_preset: str = "per_tensor",
     ablation: str = "",
     saver_params: dict = None,
     model_params: dict = None,
@@ -660,8 +641,6 @@ def _build_server_cmd(
     """
     load_model = model_path or model
     served = served_model_name
-    # Build compression config dict for the selected preset
-    cc = _compression_config_for_preset(compression_preset) if enable_compression else {}
 
     if wsl:
         cmd = [
@@ -695,18 +674,13 @@ def _build_server_cmd(
     if diagnostic_attention_backend:
         cmd.extend(["--attention-backend", diagnostic_attention_backend])
 
-    if connector_mode in ("saver", "saver-v2", "saver-v2-legacy", "saver-offload"):
+    if connector_mode in ("saver-v2-legacy", "saver-offload"):
         # Enable prefix caching for cached_tokens tracking in API responses.
         # Scheduler patch ensures SAVER connector is evaluated correctly.
         cmd.extend(["--enable-prefix-caching"])
         # SSD enabled by default — this is the full 3-tier system
         cpu_bytes = int(lmcache_cpu_gb * 1024 ** 3)
         if connector_mode == "saver-offload":
-            if cc:
-                raise ValueError(
-                    "saver-offload compression is not implemented; requested/effective "
-                    "codec must remain none until the cold-tier codec gate is complete"
-                )
             connector_name = "OffloadingConnector"
             connector_module = (
                 "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector"
@@ -762,13 +736,8 @@ def _build_server_cmd(
                     saver_store_probation_tokens
                 )
         else:
-            is_v2 = connector_mode in ("saver-v2", "saver-v2-legacy")
-            connector_name = "SAVERConnectorV2" if is_v2 else "SAVERConnector"
-            connector_module = (
-                "src.integration.vllm.connector_v2"
-                if is_v2
-                else "src.integration.vllm.connector"
-            )
+            connector_name = "SAVERConnectorV2"
+            connector_module = "src.integration.vllm.connector_v2"
             extra_cfg = {
                 "cpu_capacity_bytes": cpu_bytes,
                 "ssd_capacity_bytes": int(cpu_bytes * 2),
@@ -783,11 +752,9 @@ def _build_server_cmd(
                 })
         # MLT is explicit opt-in until the exact vLLM/LMCache/layout
         # combination passes native correctness gates.
-        if enable_mlt and not wsl and connector_mode in ("saver-v2", "saver-v2-legacy"):
+        if enable_mlt and not wsl and connector_mode == "saver-v2-legacy":
             extra_cfg["enable_multi_layer_transfer"] = True
             extra_cfg["enable_mlt_save"] = True
-        if cc and connector_mode != "saver-offload":
-            extra_cfg["compression"] = cc
         # Inject SAVER strategy engine parameters (all configurable, no hardcoding)
         if saver_params and connector_mode != "saver-offload":
             for k, v in saver_params.items():
@@ -909,8 +876,6 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         lmcache_cpu_gb=args.lmcache_cpu_gb,
         wsl=args.wsl,
         enable_prefix_caching=args.enable_prefix_caching,
-        enable_compression=getattr(args, 'compression', False),
-        compression_preset=getattr(args, 'compression_config', 'default'),
         ablation=getattr(args, 'ablation', ''),
         saver_params=saver_params,
         model_params=mp,
@@ -976,7 +941,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     # SAVER relies on class-level state sharing between scheduler and worker.
     # vLLM V1 normally runs them in separate processes, which breaks SAVER's
     # catalog and payload store. Single-process mode is REQUIRED on all platforms.
-    if args.connector_mode in ("saver", "saver-v2", "saver-v2-legacy"):
+    if args.connector_mode == "saver-v2-legacy":
         env["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     else:
         env.pop("VLLM_ENABLE_V1_MULTIPROCESSING", None)
@@ -1009,7 +974,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         env.setdefault("VLLM_HOST_IP", "127.0.0.1")
         env.setdefault("GLOO_SOCKET_IFNAME", "lo")
         env.setdefault("NCCL_SOCKET_IFNAME", "lo")
-    if args.connector_mode in ("saver-v2", "saver-v2-legacy"):
+    if args.connector_mode == "saver-v2-legacy":
         manifest_root = runtime_root / "manifest"
         shutil.rmtree(manifest_root, ignore_errors=True)
         env["SAVER_V2_MANIFEST_ROOT"] = str(manifest_root)
@@ -2880,6 +2845,9 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
                 args, "saver_backing_max_inflight_jobs", 1
             ),
             "connector_mode": args.connector_mode,
+            "compression_requested": False,
+            "compression_preset": "none",
+            "compression_effective": "none",
             "workload": wl_type,
             "num_fillers": _total_fillers,
             "capacity_fillers": getattr(args, "capacity_fillers", None),
@@ -2959,6 +2927,8 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
         # ── SAVER internals — innovation (15%) ──
         "saver": {
             "metrics_schema_version": saver_int.get("metrics_schema_version", 0),
+            "metrics_parse_error_count": saver_int.get("parse_error_count", 0),
+            "metrics_parse_errors": saver_int.get("parse_errors", []),
             "mlt_requested": saver_int.get("mlt_requested", ""),
             "mlt_effective": saver_int.get("mlt_effective", ""),
             "mlt_fallback_reasons": saver_int.get("mlt_fallback_reasons", {}),
@@ -3051,21 +3021,115 @@ def _resolve_run_git_identity(
 
 
 def _single_result_dir(args: argparse.Namespace) -> Path:
-    """Return the artifact directory for a one-configuration benchmark."""
+    """Return one immutable run-scoped artifact directory."""
+    prepared = str(getattr(args, "_artifact_output_dir", "") or "").strip()
+    if prepared:
+        return Path(prepared)
     configured = str(getattr(args, "output_dir", "") or "").strip()
     if configured:
-        return Path(configured)
-    return Path("experiments/results") / (
-        f"{_safe_model_slug(args.model)}_"
-        f"{args.context_len}_{args.gpu_memory_utilization}"
-    )
+        output_dir = Path(configured).expanduser()
+    else:
+        output_dir = Path("experiments/results") / (
+            f"{_safe_model_slug(args.model)}_"
+            f"{args.context_len}_{args.gpu_memory_utilization}_"
+            f"{time.time_ns()}-p{os.getpid()}"
+        )
+    args._artifact_output_dir = str(output_dir)
+    return output_dir
+
+
+def _prepare_single_result_dir(args: argparse.Namespace) -> Path:
+    """Atomically reserve an empty artifact directory for this runner."""
+    output_dir = _single_result_dir(args)
+    owner_path = output_dir / ".saver-artifact-owner.json"
+    owner_token = str(getattr(args, "_artifact_owner_token", "") or "")
+    if owner_path.is_file():
+        try:
+            existing = json.loads(owner_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(
+                f"artifact directory has an unreadable owner: {output_dir}"
+            ) from exc
+        if owner_token and existing.get("owner_token") == owner_token:
+            return output_dir
+        raise SystemExit(
+            "artifact directory is already owned by another run; "
+            f"refusing concurrent writes: {output_dir}"
+        )
+    if output_dir.exists() and any(output_dir.iterdir()):
+        raise SystemExit(
+            "single-config --output-dir must be empty; refusing to overwrite "
+            f"existing artifacts: {output_dir}"
+        )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if not owner_token:
+        owner_token = hashlib.sha256(
+            f"{os.getpid()}:{time.time_ns()}:{id(args)}".encode("ascii")
+        ).hexdigest()
+        args._artifact_owner_token = owner_token
+    owner_payload = {
+        "schema_version": 1,
+        "owner_token": owner_token,
+        "pid": os.getpid(),
+        "created_ns": time.time_ns(),
+    }
+    try:
+        descriptor = os.open(
+            owner_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+    except FileExistsError:
+        try:
+            existing = json.loads(owner_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(
+                f"artifact directory has an unreadable owner: {output_dir}"
+            ) from exc
+        if existing.get("owner_token") != owner_token:
+            raise SystemExit(
+                "artifact directory is already owned by another run; "
+                f"refusing concurrent writes: {output_dir}"
+            )
+        return output_dir
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(owner_payload, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        owner_path.unlink(missing_ok=True)
+        raise
+    foreign_entries = [path for path in output_dir.iterdir() if path != owner_path]
+    if foreign_entries:
+        owner_path.unlink(missing_ok=True)
+        rendered = ", ".join(path.name for path in foreign_entries[:8])
+        raise SystemExit(
+            "single-config --output-dir changed during reservation; refusing "
+            f"to overwrite artifacts in {output_dir}: {rendered}"
+        )
+    return output_dir
+
+
+def _require_artifact_owner(args: argparse.Namespace) -> Path:
+    """Claim lazily for helper callers and verify this run still owns the path."""
+    output_dir = _prepare_single_result_dir(args)
+    owner_path = output_dir / ".saver-artifact-owner.json"
+    try:
+        owner = json.loads(owner_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"artifact ownership is unavailable: {output_dir}") from exc
+    if owner.get("owner_token") != getattr(args, "_artifact_owner_token", None):
+        raise RuntimeError(f"artifact ownership changed during run: {output_dir}")
+    return output_dir
 
 
 def _write_single_result(args: argparse.Namespace, result: dict[str, Any]) -> Path:
     """Atomically persist a one-configuration result beside metric artifacts."""
-    output_dir = _single_result_dir(args)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = _require_artifact_owner(args)
     result_path = output_dir / "single_result.json"
+    if result_path.exists():
+        raise FileExistsError(f"refusing to overwrite existing result: {result_path}")
     temporary_path = result_path.with_suffix(result_path.suffix + ".tmp")
     temporary_path.write_text(
         json.dumps(result, ensure_ascii=False, indent=2),
@@ -3079,9 +3143,12 @@ def _write_trace_pair_diagnostic_result(
     args: argparse.Namespace, result: dict[str, Any]
 ) -> Path:
     """Atomically write the non-performance trace-pair diagnostic artifact."""
-    output_dir = _single_result_dir(args)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = _require_artifact_owner(args)
     result_path = output_dir / "trace_pair_diagnostic.json"
+    if result_path.exists():
+        raise FileExistsError(
+            f"refusing to overwrite existing diagnostic: {result_path}"
+        )
     temporary_path = result_path.with_suffix(result_path.suffix + ".tmp")
     temporary_path.write_text(
         json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -3113,6 +3180,9 @@ def _validate_functional_evidence(
     if not isinstance(event_failures, dict):
         event_failures = {}
     predicates = {
+        "metrics_parse_errors=0": int(
+            saver.get("metrics_parse_error_count", 0) or 0
+        ) == 0,
         "request_errors=0": int(phase.get("num_errors", 0) or 0) == 0,
         "exact_match=true": validation.get("exact_match") is True,
         "gpu_reference_cached_tokens>0": int(
@@ -3183,22 +3253,6 @@ def _validate_functional_evidence(
         )
 
 
-def _write_sha256_manifest(root: Path) -> Path:
-    """Write a deterministic checksum manifest for non-empty run artifacts."""
-    import hashlib
-    entries: list[str] = []
-    manifest_path = root / "MANIFEST.sha256"
-    for path in sorted(root.rglob("*")):
-        if not path.is_file() or path == manifest_path or path.stat().st_size == 0:
-            continue
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        entries.append(f"{digest}  {path.relative_to(root).as_posix()}")
-    temporary = manifest_path.with_suffix(".sha256.tmp")
-    temporary.write_text("\n".join(entries) + ("\n" if entries else ""), encoding="utf-8")
-    os.replace(temporary, manifest_path)
-    return manifest_path
-
-
 def _finalize_run_artifacts(
     args: argparse.Namespace,
     *,
@@ -3206,8 +3260,7 @@ def _finalize_run_artifacts(
     error: BaseException | None = None,
 ) -> Path:
     """Publish one portable artifact directory for successful or failed runs."""
-    output_dir = _single_result_dir(args)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = _require_artifact_owner(args)
     runtime_root_value = str(getattr(args, "_runtime_root", ""))
     runtime_root = Path(runtime_root_value) if runtime_root_value else None
     if runtime_root is not None and runtime_root.is_dir():
@@ -3224,7 +3277,10 @@ def _finalize_run_artifacts(
         metrics_target = output_dir / "raw_metrics"
         if metrics_source.is_dir():
             if metrics_target.exists():
-                shutil.rmtree(metrics_target)
+                raise FileExistsError(
+                    "refusing to replace existing raw metrics outside this "
+                    f"finalization: {metrics_target}"
+                )
             if metrics_source.stat().st_dev == output_dir.stat().st_dev:
                 # Runtime metrics may be multi-GiB when tier pressure is high.
                 # Moving within one filesystem avoids doubling disk use during
@@ -3253,312 +3309,16 @@ def _finalize_run_artifacts(
         "timestamp_ns": time.time_ns(),
     }
     status_tmp = output_dir / "run_status.json.tmp"
+    status_path = output_dir / "run_status.json"
+    if status_path.exists():
+        raise FileExistsError(
+            f"refusing to overwrite existing run status: {status_path}"
+        )
     status_tmp.write_text(
         json.dumps(run_status, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-    os.replace(status_tmp, output_dir / "run_status.json")
+    os.replace(status_tmp, status_path)
     return _write_sha256_manifest(output_dir)
-
-
-# ═══════════════════════════════════════════════════════════════════
-# Matrix runner
-# ═══════════════════════════════════════════════════════════════════
-
-
-async def _run_matrix(args: argparse.Namespace) -> None:
-    """Run the full benchmark matrix — ALL dimensions from config."""
-    import shutil
-
-    cfg = getattr(args, '_cfg', {})
-    mc = cfg.get("matrix", {})
-    qc = cfg.get("quick", {})
-    if not mc:
-        raise ValueError("Config missing 'matrix' section — cannot run matrix")
-
-    models = mc.get("models", [cfg.get("model")])
-    workloads = mc.get("workloads", [cfg.get("defaults", {}).get("workload", "prefix_reuse")])
-    context_lens = mc["context_lens"]
-    gpu_utils = mc["gpu_utils"]
-    output_lens = qc.get("output_lens") if getattr(args, 'quick', False) else mc.get("output_lens")
-    if not output_lens:
-        output_lens = mc["output_lens"]
-    modes = mc["modes"]
-
-    output_dir = getattr(args, 'output_dir', '') or ''
-    tag = getattr(args, 'tag', '') or ''
-    matrix_dir = Path(output_dir) if output_dir else Path("experiments/results")
-    matrix_dir.mkdir(parents=True, exist_ok=True)
-    results_path = matrix_dir / "matrix_results.json"
-    progress_path = matrix_dir / "matrix_progress.txt"
-
-    # Resume from previous run if exists
-    all_results: list[dict] = []
-    completed: set[str] = set()
-    if results_path.exists():
-        try:
-            all_results = json.loads(results_path.read_text())
-            for r in all_results:
-                c = r['config']
-                key = f"{r['config'].get('model','?')}|{c.get('workload','?')}|{c['context_len']}|{c['gpu_util']}|{c['output_len']}|{c['connector_mode']}"
-                completed.add(key)
-            print(f"[matrix] Resuming: {len(all_results)} rows already completed")
-        except Exception:
-            all_results = []
-
-    def _save():
-        # Atomic write: write to temp file, then rename — survives process kill mid-write
-        tmp_path = results_path.with_suffix(results_path.suffix + ".tmp")
-        tmp_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
-        os.replace(tmp_path, results_path)  # atomic on POSIX
-        sys.stdout.flush()
-
-    def _key(model, wl, clen, gpu_util, olen, mode):
-        return f"{model}|{wl}|{clen}|{gpu_util}|{olen}|{mode}"
-
-    total = 0; skipped = 0; errors = 0
-    expected_total = len(models) * len(workloads) * len(context_lens) * len(gpu_utils) * len(output_lens) * len(modes)
-    print(f"[matrix] {expected_total} configs: "
-          f"{len(workloads)}wl×{len(context_lens)}ctx×{len(gpu_utils)}gpu×{len(output_lens)}out×{len(modes)}mode",
-          flush=True)
-    # Clean GPU before starting matrix — previous runs may leave residue
-    _cleanup_gpu()
-
-    for model in models:
-        for wl in workloads:
-            for clen in context_lens:
-                for gpu_util in gpu_utils:
-                    for olen in output_lens:
-                        for mode in modes:
-                            total += 1
-                            k = _key(model, wl, clen, gpu_util, olen, mode)
-                            if k in completed:
-                                skipped += 1
-                                continue
-
-                            # ── Dynamic resource calculation (process-group) ──
-                            # Compute available KV blocks and adjust max_num_seqs
-                            # to avoid OOM instead of skipping configs.
-                            yaml_mp = cfg.get("model_params", {})
-                            model_path = _resolve_model_path(args, model)
-                            served_model = _served_model_name(args, model)
-                            mp = _model_params(model, yaml_mp, model_path=model_path)
-                            gpu_cache_mib = gpu_util * _gpu_mib()
-                            kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
-                            kv_cache_bytes = kv_cache_mib * 1024 * 1024
-                            available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
-                            # External reuse avoids prefill compute but the active
-                            # request still needs GPU slots for its restored prefix.
-                            # No connector mode may bypass this vLLM capacity bound.
-                            min_blocks = _required_active_gpu_blocks(clen, olen)
-                            if available_blocks < min_blocks:
-                                print(f"[matrix] SKIP ctx={clen} gpu={gpu_util} mode={mode} — "
-                                      f"need {min_blocks} blocks, have {available_blocks}")
-                                skipped += 1
-                                complete_key = _key(model, wl, clen, gpu_util, olen, mode)
-                                all_results.append({
-                                    "config": {"model": model, "workload": wl,
-                                               "model_path": model_path if model_path != model else "",
-                                               "served_model_name": served_model,
-                                               "context_len": clen, "gpu_util": gpu_util,
-                                               "output_len": olen, "connector_mode": mode,
-                                               "num_fillers": 0},
-                                    "phase": {"num_requests": 0, "num_success": 0, "num_errors": 0},
-                                    "validation": {"match": None, "exact_match": None},
-                                    "error": "skipped: insufficient KV blocks",
-                                    "skipped": "oom",
-                                })
-                                _save()
-                                continue
-
-                            row_args = argparse.Namespace(
-                                model=model, context_len=clen,
-                                model_path=model_path,
-                                served_model_name=served_model,
-                                gpu_memory_utilization=gpu_util, output_len=olen,
-                                connector_mode=mode,
-                                workload=wl,
-                                port=18910 + ((total * 3) % 40),
-                                # Tight max_model_len: only reserve what decode actually
-                                # needs (olen + 4 blocks headroom).  vLLM reserves
-                                # max_model_len blocks per request; over-reserving
-                                # starves concurrency → GPU never fills → no eviction.
-                                max_model_len=clen + olen + 64,
-                                max_num_seqs=args.max_num_seqs,
-                                lmcache_cpu_gb=args.lmcache_cpu_gb,
-                                wsl=args.wsl,
-                                enable_prefix_caching=(mode == "apc"),
-                                seed=args.seed,
-                                _cfg=cfg,  # pass YAML config for model_params/saver_params
-                            )
-                            # Clamp max_model_len to olen-aware margin
-                            row_args.max_model_len = max(row_args.max_model_len, clen + olen + 64)
-
-                            # Dynamic max_num_seqs: ensure enough concurrency to
-                            # actually fill the GPU and trigger vLLM eviction.
-                            #
-                            # Per-request estimate uses ctx_blocks + output
-                            # headroom (not max_model_len), because max_model_len
-                            # reserves blocks for the full decode window that
-                            # short-output workloads never use.  With out=16,
-                            # the request reaches ctx+16 tokens, not clen+512.
-                            #
-                            # Without GPU eviction, SAVER's save_kv_layer
-                            # never fires → catalog stays empty → coordinator
-                            # has nothing to evict → Ghost+FTRL starves.
-                            ctx_blocks = clen // 16
-                            max_model_blocks = row_args.max_model_len // 16
-                            # Realistic per-request block need for short outputs
-                            req_blocks = ctx_blocks + max(8, olen // 16 + 4)
-                            safe_seqs = max(1, available_blocks // max_model_blocks)
-                            fill_seqs = max(1, available_blocks // req_blocks)
-                            # Saturating concurrency: fill GPU ≥ 85 %
-                            # Ceiling division — round UP to actually fill the GPU
-                            saturate_seqs = max(1, int((0.85 * available_blocks + ctx_blocks - 1) / max(1, ctx_blocks)))
-                            target_seqs = min(saturate_seqs, fill_seqs)
-                            row_args.max_num_seqs = max(1, min(target_seqs, 24))
-
-                            print(f"\n{'='*60}")
-                            et = total - skipped
-                            import sys as _sys
-                            _sys.stderr.flush()
-                            print(f"\n{'='*60}")
-                            print(f"[matrix {et}] {wl} ctx={clen} gpu={gpu_util} "
-                                  f"out={olen} mode={mode}", flush=True)
-    
-                            proc = None
-                            try:
-                                proc = _start_server(row_args)
-                            except Exception as e:
-                                print(f"[matrix] SERVER FAILED: {e}")
-                                errors += 1
-                                all_results.append({
-                                    "config": {"model": model, "workload": wl,
-                                               "model_path": model_path if model_path != model else "",
-                                               "served_model_name": served_model,
-                                               "context_len": clen, "gpu_util": gpu_util,
-                                               "output_len": olen, "connector_mode": mode,
-                                               "num_fillers": 0},
-                                    "phase": {"num_requests": 0, "num_success": 0, "num_errors": 1},
-                                    "error": str(e)[:200], "skipped": "server_start_failed",
-                                })
-                                _save()
-                                # Aggressive GPU cleanup after server start failure
-                                _cleanup_gpu()
-                                time.sleep(5)
-                                continue
-
-                            try:
-                                # Scale timeout with output length: out=16 → 300s,
-                                # out=64 → 600s, out=128 → 900s.  Multi-round workload
-                                # with long decode creates many requests that need time.
-                                _timeout = max(300, olen * 8 + 120)
-                                result = await asyncio.wait_for(
-                                    _run_single_config(row_args), timeout=_timeout)
-                                # Inject tag if provided
-                                if tag:
-                                    result["tag"] = tag
-                                # Collect SAVER internals from server's dump file
-                                # (SAVERMetrics is per-process; the server writes
-                                # tmp/saver_metrics.json, we read it here)
-                                try:
-                                    result["saver_internal"] = _collect_saver_internals(
-                                        getattr(row_args, "_metrics_path", ""),
-                                        getattr(row_args, "_metrics_run_id", ""),
-                                    )
-                                except Exception:
-                                    pass
-                                all_results.append(result)
-                                _save()
-                                print(json.dumps({
-                                    "config": result["config"],
-                                    "ok": result["phase"]["num_errors"] == 0,
-                                    "exact_match": result["validation"].get("exact_match"),
-                                    "ttft_ratio": result["metrics"]["ttft_ratio"],
-                                    "cache_hit_warm": result["metrics"]["cache_hit_rate_warm"],
-                                }, ensure_ascii=False))
-                            except Exception as e:
-                                print(f"[matrix] RUNTIME ERROR: {e}")
-                                errors += 1
-                                all_results.append({
-                                    "config": {"model": model, "workload": wl,
-                                               "model_path": model_path if model_path != model else "",
-                                               "served_model_name": served_model,
-                                               "context_len": clen, "gpu_util": gpu_util,
-                                               "output_len": olen, "connector_mode": mode,
-                                               "num_fillers": 0},
-                                    "error": str(e)[:200], "skipped": "runtime_error",
-                                })
-                                _save()
-                            finally:
-                                if proc is not None:
-                                    # Process-group termination (process-group):
-                                    # SIGTERM entire group → wait 15s → SIGKILL if alive
-                                    try:
-                                        os.killpg(proc.pid, signal.SIGTERM)
-                                    except (ProcessLookupError, OSError):
-                                        try: proc.send_signal(signal.SIGTERM)
-                                        except ProcessLookupError: pass
-                                    try: proc.wait(timeout=15)
-                                    except (subprocess.TimeoutExpired, ProcessLookupError):
-                                        try:
-                                            os.killpg(proc.pid, signal.SIGKILL)
-                                        except (ProcessLookupError, OSError):
-                                            try: proc.kill()
-                                            except Exception: pass
-                                        try: proc.wait(timeout=10)
-                                        except Exception: pass
-                                if mode in ("saver", "saver-v2", "saver-v2-legacy"):
-                                    shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
-                                    shutil.rmtree("tmp/saver_ssd", ignore_errors=True)
-                                # Aggressive multi-round GPU cleanup
-                                _cleanup_gpu()
-                                time.sleep(5)
-
-    _save()
-    print(f"\n[matrix] DONE: {len(all_results)} rows "
-          f"({total} attempted, {skipped} skipped, {errors} errors)")
-    print(f"[matrix] Results: {results_path}")
-
-
-async def _run_final_matrix(args: argparse.Namespace) -> None:
-    """Run final competition matrix using `final_matrix` section of config.
-
-    Wider context range (up to 16384) to measure context extension factor.
-    Only 3 modes: saver-v2, lmcache-cpu, native.
-    Saves to ``experiments/results/final_matrix_results.json``.
-    """
-    import copy, shutil
-
-    cfg = getattr(args, '_cfg', {})
-    fm = cfg.get("final_matrix", {})
-    if not fm:
-        print("[final-matrix] ERROR: no 'final_matrix' section in config")
-        return
-
-    # Build a fake cfg with 'matrix' section from 'final_matrix'
-    fake_cfg = copy.deepcopy(cfg)
-    fake_cfg["matrix"] = fm
-    # Override 'quick' to match (out=16 only since we set that)
-    fake_cfg["quick"] = {"output_lens": fm.get("output_lens", [16])}
-
-    # Patch args to use the fake config
-    old_cfg = getattr(args, '_cfg', None)
-    args._cfg = fake_cfg
-
-    # Reuse _run_matrix with the patched config but save to final_matrix_results.json
-    output_dir = Path(getattr(args, 'output_dir', '') or 'experiments/results')
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    await _run_matrix(args)
-
-    # Rename result file
-    src = output_dir / "matrix_results.json"
-    dst = output_dir / "final_matrix_results.json"
-    if src.exists():
-        shutil.move(str(src), str(dst))
-    print(f"[final-matrix] Results: {dst}")
-
-    args._cfg = old_cfg
 
 
 async def _run_context_expansion_sweep(args: argparse.Namespace) -> None:
@@ -3568,214 +3328,6 @@ async def _run_context_expansion_sweep(args: argparse.Namespace) -> None:
         "请使用experiments/run_competition_metrics.py --phase capacity；"
         "新入口使用物理命中门禁、指数扩张和二分搜索。"
     )
-
-
-async def _run_compression_matrix(args: argparse.Namespace) -> None:
-    """Run compression comparison matrix — saver-v2 across all presets + baselines."""
-    import shutil
-
-    cfg = getattr(args, '_cfg', {})
-    mc = cfg.get("matrix", {})
-    qc = cfg.get("quick", {})
-
-    COMPRESSION_PRESETS = ["none", "kivi", "per_tensor", "aggressive", "fast"]
-
-    models = mc.get("models", [cfg.get("model")])
-    workloads = mc.get("workloads", [cfg.get("defaults", {}).get("workload", "multi_round")])
-    context_lens = mc["context_lens"]
-    gpu_utils = mc["gpu_utils"]
-    output_lens = qc.get("output_lens") if getattr(args, 'quick', False) else mc.get("output_lens")
-    if not output_lens:
-        output_lens = mc["output_lens"]
-
-    output_dir = getattr(args, 'output_dir', '') or ''
-    tag = getattr(args, 'tag', '') or ''
-    matrix_dir = Path(output_dir) if output_dir else Path("experiments/results")
-    matrix_dir.mkdir(parents=True, exist_ok=True)
-    results_path = matrix_dir / "compression_matrix_results.json"
-
-    all_results: list[dict] = []
-    completed: set[str] = set()
-    if results_path.exists():
-        try:
-            all_results = json.loads(results_path.read_text())
-            for r in all_results:
-                c = r['config']
-                key = f"{c.get('model','?')}|{c.get('workload','?')}|{c['context_len']}|{c['gpu_util']}|{c['output_len']}|{c.get('compression','?')}"
-                completed.add(key)
-            print(f"[compression-matrix] Resuming: {len(all_results)} rows already completed")
-        except Exception:
-            all_results = []
-
-    def _save():
-        tmp_path = results_path.with_suffix(results_path.suffix + ".tmp")
-        tmp_path.write_text(json.dumps(all_results, ensure_ascii=False, indent=2))
-        os.replace(tmp_path, results_path)
-        sys.stdout.flush()
-
-    def _key(model, wl, clen, gpu_util, olen, cpreset):
-        return f"{model}|{wl}|{clen}|{gpu_util}|{olen}|{cpreset}"
-
-    total = 0; skipped = 0; errors = 0
-    expected = len(models) * len(workloads) * len(context_lens) * len(gpu_utils) * len(output_lens) * len(COMPRESSION_PRESETS)
-    print(f"[compression-matrix] {expected} configs: "
-          f"{len(workloads)}wl×{len(context_lens)}ctx×{len(gpu_utils)}gpu×{len(output_lens)}out×{len(COMPRESSION_PRESETS)}compression",
-          flush=True)
-    _cleanup_gpu()
-
-    for model in models:
-        for wl in workloads:
-            for clen in context_lens:
-                for gpu_util in gpu_utils:
-                    for olen in output_lens:
-                        for cpreset in COMPRESSION_PRESETS:
-                            total += 1
-                            k = _key(model, wl, clen, gpu_util, olen, cpreset)
-                            if k in completed:
-                                skipped += 1
-                                continue
-
-                            yaml_mp = cfg.get("model_params", {})
-                            model_path = _resolve_model_path(args, model)
-                            served_model = _served_model_name(args, model)
-                            mp = _model_params(model, yaml_mp, model_path=model_path)
-                            gpu_cache_mib = gpu_util * _gpu_mib()
-                            kv_cache_mib = max(0, gpu_cache_mib - mp["model_mib"])
-                            kv_cache_bytes = kv_cache_mib * 1024 * 1024
-                            available_blocks = int(kv_cache_bytes / mp["bytes_per_token"]) // 16
-                            context_blocks = clen // 16
-
-                            # Compression matrix is SAVER-v2 only; warm requests use
-                            # CPU-loaded prefix → GPU only needs decode space.
-                            min_blocks = olen // 16 + 4
-                            if available_blocks < min_blocks:
-                                print(f"[compression-matrix] SKIP ctx={clen} gpu={gpu_util} — "
-                                      f"need {min_blocks} blocks, have {available_blocks}")
-                                skipped += 1
-                                all_results.append({
-                                    "config": {"model": model, "workload": wl,
-                                               "model_path": model_path if model_path != model else "",
-                                               "served_model_name": served_model,
-                                               "context_len": clen, "gpu_util": gpu_util,
-                                               "output_len": olen, "connector_mode": "saver-v2",
-                                               "compression": cpreset, "num_fillers": 0},
-                                    "error": "skipped: insufficient KV blocks", "skipped": "oom",
-                                })
-                                _save()
-                                continue
-
-                            enable_comp = (cpreset != "none")
-                            comp_cfg = cpreset if enable_comp else "kivi"
-
-                            row_args = argparse.Namespace(
-                                model=model, context_len=clen,
-                                model_path=model_path,
-                                served_model_name=served_model,
-                                gpu_memory_utilization=gpu_util, output_len=olen,
-                                connector_mode="saver-v2",
-                                workload=wl,
-                                port=18910 + ((total * 3) % 40),
-                                max_model_len=clen + olen + 64,
-                                max_num_seqs=args.max_num_seqs,
-                                lmcache_cpu_gb=args.lmcache_cpu_gb,
-                                wsl=args.wsl,
-                                enable_prefix_caching=False,
-                                seed=args.seed,
-                                compression=enable_comp,
-                                compression_config=comp_cfg,
-                                _cfg=cfg,
-                            )
-                            row_args.max_model_len = max(row_args.max_model_len, clen + olen + 64)
-
-                            ctx_blocks = clen // 16
-                            max_model_blocks = row_args.max_model_len // 16
-                            req_blocks = ctx_blocks + max(8, olen // 16 + 4)
-                            saturate_seqs = max(1, int((0.85 * available_blocks + ctx_blocks - 1) / max(1, ctx_blocks)))
-                            fill_seqs = max(1, available_blocks // req_blocks)
-                            target_seqs = min(saturate_seqs, fill_seqs)
-                            row_args.max_num_seqs = max(1, min(target_seqs, 24))
-
-                            print(f"\n[compression-matrix {total - skipped}] {wl} ctx={clen} gpu={gpu_util} "
-                                  f"out={olen} compression={cpreset}", flush=True)
-
-                            proc = None
-                            try:
-                                proc = _start_server(row_args)
-                            except Exception as e:
-                                print(f"[compression-matrix] SERVER FAILED: {e}")
-                                errors += 1
-                                all_results.append({
-                                    "config": {"model": model, "workload": wl,
-                                               "model_path": model_path if model_path != model else "",
-                                               "served_model_name": served_model,
-                                               "context_len": clen, "gpu_util": gpu_util,
-                                               "output_len": olen, "connector_mode": "saver-v2",
-                                               "compression": cpreset, "num_fillers": 0},
-                                    "error": str(e)[:200], "skipped": "server_start_failed",
-                                })
-                                _save()
-                                _cleanup_gpu()
-                                time.sleep(5)
-                                continue
-
-                            try:
-                                _timeout = max(300, olen * 8 + 120)
-                                result = await asyncio.wait_for(
-                                    _run_single_config(row_args), timeout=_timeout)
-                                # Inject compression preset into result config so analysers
-                                # can distinguish presets without reading server logs.
-                                result.setdefault("config", {})["compression"] = cpreset
-                                if tag:
-                                    result["tag"] = tag
-                                try:
-                                    result["saver_internal"] = _collect_saver_internals(
-                                        getattr(row_args, "_metrics_path", ""),
-                                        getattr(row_args, "_metrics_run_id", ""),
-                                    )
-                                except Exception:
-                                    pass
-                                all_results.append(result)
-                                _save()
-                                print(json.dumps({
-                                    "config": result["config"],
-                                    "ok": result["phase"]["num_errors"] == 0,
-                                    "exact_match": result["validation"].get("exact_match"),
-                                    "ttft_ratio": result["metrics"]["ttft_ratio"],
-                                    "cache_hit_warm": result["metrics"]["cache_hit_rate_warm"],
-                                }, ensure_ascii=False))
-                            except Exception as e:
-                                print(f"[compression-matrix] RUNTIME ERROR: {e}")
-                                errors += 1
-                                all_results.append({
-                                    "config": {"model": model, "workload": wl,
-                                               "model_path": model_path if model_path != model else "",
-                                               "served_model_name": served_model,
-                                               "context_len": clen, "gpu_util": gpu_util,
-                                               "output_len": olen, "connector_mode": "saver-v2",
-                                               "compression": cpreset, "num_fillers": 0},
-                                    "error": str(e)[:200], "skipped": "runtime_error",
-                                })
-                                _save()
-                            finally:
-                                if proc is not None:
-                                    try: os.killpg(proc.pid, signal.SIGTERM)
-                                    except Exception: pass
-                                    try: proc.wait(timeout=15)
-                                    except Exception:
-                                        try: os.killpg(proc.pid, signal.SIGKILL)
-                                        except Exception: pass
-                                        try: proc.wait(timeout=10)
-                                        except Exception: pass
-                                shutil.rmtree("tmp/saver_payload_store", ignore_errors=True)
-                                shutil.rmtree("tmp/saver_ssd", ignore_errors=True)
-                                _cleanup_gpu()
-                                time.sleep(5)
-
-    _save()
-    print(f"\n[compression-matrix] DONE: {len(all_results)} rows "
-          f"({total} attempted, {skipped} skipped, {errors} errors)")
-    print(f"[compression-matrix] Results: {results_path}")
-
 
 # ═══════════════════════════════════════════════════════════════════
 # CLI
@@ -3812,7 +3364,7 @@ def _parse_args():
     p.add_argument("--gpu-memory-utilization", "--gpu", type=float, default=None)
     p.add_argument("--output-len", type=int, default=None)
     p.add_argument("--connector-mode", default=None,
-                   choices=["saver", "saver-v2", "saver-v2-legacy", "saver-offload",
+                   choices=["saver-v2-legacy", "saver-offload",
                             "vllm-cpu-offload", "lmcache-cpu", "apc", "native"])
     p.add_argument("--max-num-seqs", type=int, default=None)
     p.add_argument("--max-model-len", type=int, default=None)
@@ -3932,11 +3484,6 @@ def _parse_args():
                    help="Fail unless the offload roundtrip uses MLT in both directions")
     p.add_argument("--wsl", action="store_true")
     p.add_argument("--smoke", action="store_true")
-    p.add_argument("--matrix", action="store_true")
-    p.add_argument("--final-matrix", action="store_true",
-                   help="Run final competition matrix (context expansion + 4 metrics)")
-    p.add_argument("--compression-matrix", action="store_true",
-                   help="Run compression comparison matrix (saver-v2 only, all presets)")
     p.add_argument(
         "--expansion-sweep",
         action="store_true",
@@ -3945,13 +3492,6 @@ def _parse_args():
             "experiments/run_competition_metrics.py --phase capacity"
         ),
     )
-    p.add_argument("--compression", action="store_true",
-                   help="Enable KV cache compression")
-    p.add_argument("--compression-config", type=str, default="per_tensor",
-                   choices=["per_tensor", "kivi", "aggressive", "fast"],
-                   help="Compression preset (default: per_tensor 8-bit symmetric, best throughput)")
-    p.add_argument("--quick", action="store_true")
-    p.add_argument("--tag", type=str, default="")
     p.add_argument("--output-dir", type=str, default="")
     p.add_argument("--workload", type=str, default=None,
                    choices=["prefix_reuse", "working_set_reuse", "tier_stress", "prefix_bomb", "anchor_loop",
@@ -4021,7 +3561,7 @@ def _parse_args():
     _apply_if_none(args, "max_num_seqs", d.get("max_num_seqs"))
     _apply_if_none(args, "seed", d.get("seed"))
 
-    # Stash full config for matrix use
+    # Keep the parsed config for model and runtime parameter resolution.
     args._cfg = cfg
     return args
 
@@ -4033,7 +3573,7 @@ def _apply_if_none(args, attr: str, value):
 
 
 def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
-    """Reject accidental use of the pair replay as a formal/matrix benchmark."""
+    """Reject accidental use of pair replay as a formal benchmark."""
     enabled = bool(getattr(args, "trace_pair_diagnostic", False))
     diagnostic_mode = getattr(args, "trace_pair_diagnostic_mode", "cross-boundary")
     supplied_options = (
@@ -4083,9 +3623,6 @@ def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
         )
     prohibited = (
         "smoke",
-        "matrix",
-        "final_matrix",
-        "compression_matrix",
         "expansion_sweep",
         "require_offload_roundtrip",
         "require_mlt_roundtrip",
@@ -4105,6 +3642,7 @@ def main():
     args = _parse_args()
     trace_pair_diagnostic = _validate_trace_pair_diagnostic_args(args)
     if trace_pair_diagnostic:
+        _prepare_single_result_dir(args)
         # The trace preflight stays inside this try/finalize lifecycle: invalid
         # input cannot start vLLM, but still leaves a failed run artifact.
         proc: subprocess.Popen | None = None
@@ -4153,9 +3691,6 @@ def main():
     )
     if evidence_gate and any(
         (
-            args.matrix,
-            args.final_matrix,
-            args.compression_matrix,
             args.expansion_sweep,
         )
     ):
@@ -4188,23 +3723,12 @@ def main():
         args.output_len = 16
         args.max_model_len = 1536
 
-    if args.matrix:
-        asyncio.run(_run_matrix(args))
-        return
-
-    if getattr(args, 'final_matrix', False):
-        asyncio.run(_run_final_matrix(args))
-        return
-
-    if args.compression_matrix:
-        asyncio.run(_run_compression_matrix(args))
-        return
-
     if getattr(args, 'expansion_sweep', False):
         asyncio.run(_run_context_expansion_sweep(args))
         return
 
     # Normal single-config run.
+    _prepare_single_result_dir(args)
     proc: subprocess.Popen | None = None
     result_path: Path | None = None
     try:

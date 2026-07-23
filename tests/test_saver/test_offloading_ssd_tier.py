@@ -800,6 +800,47 @@ def test_run_slab_store_failure_does_not_publish_or_leak_capacity(tmp_path):
 
 
 @pytest.mark.parametrize("persistence_mode", ["run", "restart"])
+def test_enospc_store_failure_records_resource_skipped_keys(
+    tmp_path, persistence_mode
+):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    keys = (_key(59), _key(60))
+    tier = _tier(
+        tmp_path,
+        rows,
+        persistence_mode=persistence_mode,
+        fault_mode="enospc_before_write",
+    )
+    key_ids = {f"{key[:-4].hex()}:g0" for key in keys}
+    try:
+        tier.submit_store(_multi_job(57, keys, (0, 1)))
+        result = _wait(tier, 57)
+        assert not result.success
+    finally:
+        tier.shutdown()
+
+    events = [
+        json.loads(line)
+        for path in (tmp_path / "metrics").glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if '"event":"ssd_store_complete"' in line
+    ]
+    assert events
+    assert events[-1]["job_id"] == 57
+    assert events[-1]["failure_code"] == "enospc"
+    assert set(events[-1]["attempted_key_ids"]) == key_ids
+    completed = set(events[-1]["completed_key_ids"])
+    resource_skipped = set(events[-1]["resource_skipped_key_ids"])
+    assert completed.isdisjoint(resource_skipped)
+    assert completed | resource_skipped == key_ids
+    if persistence_mode == "run":
+        assert completed == set()
+        assert resource_skipped == key_ids
+    else:
+        assert resource_skipped == {events[-1]["failed_key"]}
+
+
+@pytest.mark.parametrize("persistence_mode", ["run", "restart"])
 def test_read_byte_budget_rejects_second_staging_working_set(
     tmp_path, monkeypatch, persistence_mode
 ):

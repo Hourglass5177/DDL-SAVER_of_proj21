@@ -37,4 +37,5 @@ python -m pytest tests/test_saver -q
 
 ## 下一步
 
-严格执行[clean原生P0复验任务书](2026-07-14-native-p0-clean-rerun-prompt.md)：先把仓库内历史备份移到仓库外并确认clean，再完整运行三阶段持久化/corruption门禁，最后复验MLT auto/on。
+该轮任务已经执行，旧任务书按交接清理规范删除。结果、有效证据边界和后续限制见
+[clean原生P0复验报告](2026-07-14-native-p0-clean-rerun.md)。

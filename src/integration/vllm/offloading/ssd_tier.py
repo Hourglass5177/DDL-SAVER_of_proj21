@@ -1115,6 +1115,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             time.monotonic_ns() - enqueued_ns
         ) / 1_000.0
         completed_keys = tuple(key_text for key_text, _entry in entries)
+        resource_skipped_keys = (
+            tuple(sorted(_key_text(key) for key, _block_id, _slot in assignments))
+            if failure is not None and failure.failure_code == "enospc"
+            else ()
+        )
         return _JobOutcome(
             success=failure is None,
             attempted_blocks=attempted_blocks,
@@ -1125,6 +1130,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             skipped_existing_keys=skipped_existing_keys,
             skipped_pending_keys=skipped_pending_keys,
             policy_skipped_keys=policy_skipped_keys,
+            resource_skipped_keys=resource_skipped_keys,
             timings_us=timings_us,
         )
 
@@ -1669,9 +1675,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 else:
                     timings_us[field] += value
         prepared = [outcome for outcome in outcomes if outcome.row is not None]
+        prepared_key_ids = tuple(outcome.key_text for outcome in prepared)
         rows = [outcome.row for outcome in prepared if outcome.row is not None]
         success = not any(outcome.failure_code for outcome in outcomes)
         failure = next((outcome for outcome in outcomes if outcome.failure_code), None)
+        commit_failed = False
         if rows:
             try:
                 sync_started = time.perf_counter_ns()
@@ -1698,6 +1706,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 ) / 1_000.0
             except Exception as exc:
                 success = False
+                commit_failed = True
                 failure = _StoreBlockOutcome(
                     key_text=prepared[0].key_text,
                     failure_code=self._failure_code(exc),
@@ -1717,6 +1726,21 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         timings_us["total_worker_us"] = (
             time.monotonic_ns() - enqueued_ns
         ) / 1_000.0
+        resource_skipped_key_set = {
+            outcome.key_text
+            for outcome in outcomes
+            if outcome.key_text and outcome.failure_code == "enospc"
+        }
+        if (
+            commit_failed
+            and failure is not None
+            and failure.failure_code == "enospc"
+        ):
+            # The index transaction did not publish any prepared row, so every
+            # successfully written member of this batch must fail open as a
+            # resource skip. Worker-level ENOSPC remains key-local.
+            resource_skipped_key_set.update(prepared_key_ids)
+        resource_skipped_keys = tuple(sorted(resource_skipped_key_set))
         return _JobOutcome(
             success=success,
             attempted_blocks=attempted_blocks,
@@ -1737,6 +1761,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             ),
             skipped_pending_keys=skipped_pending_keys,
             policy_skipped_keys=policy_skipped_keys,
+            resource_skipped_keys=resource_skipped_keys,
             timings_us=timings_us,
         )
 
@@ -2505,6 +2530,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 self._coordinator.update_ssd_stats(self.stats())
             self._metrics.record(
                 f"ssd_{pending.direction}_complete",
+                job_id=job_id,
                 success=outcome.success,
                 attempted_blocks=outcome.attempted_blocks,
                 completed_blocks=outcome.completed_blocks,

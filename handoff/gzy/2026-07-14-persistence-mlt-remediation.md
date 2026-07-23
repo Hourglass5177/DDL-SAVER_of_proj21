@@ -62,4 +62,6 @@ SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
 3. cancel、进程crash、真实ENOSPC服务注入、多group/TP/PP、多模型仍未验证。
 4. 数据门禁未完成前不做策略、压缩、长上下文收益或正式消融。
 
-云端执行任务书：[原生复验提示词](2026-07-14-native-revalidation-prompt.md)
+该轮云端任务已完成，原任务书按交接清理规范删除；结果与更正见
+[原生复验报告](2026-07-14-native-revalidation.md)和
+[clean P0复验报告](2026-07-14-native-p0-clean-rerun.md)。

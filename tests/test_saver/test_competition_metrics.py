@@ -19,6 +19,7 @@ from experiments.run_competition_metrics import (
     _parse_modes,
     _policy_attribution_evidence,
     _prepare_trace,
+    _qualified_commit_evidence,
     _read_capacity_recovery_coverage,
     _server_args,
     _saver_physical_reuse_evidence,
@@ -176,6 +177,45 @@ def test_relative_improvement_is_null_without_paired_baseline():
     assert relative_improvement(12.0, 10.0) == pytest.approx(0.2)
     assert relative_improvement(12.0, 0.0) is None
     assert relative_improvement(None, 10.0) is None
+
+
+@pytest.mark.parametrize(
+    ("actual", "dirty", "passed"),
+    [
+        ("qualified", False, True),
+        ("other", False, False),
+        ("qualified", True, False),
+        ("", False, False),
+    ],
+)
+def test_formal_points_bind_to_qualified_clean_commit(actual, dirty, passed):
+    args = Namespace(
+        diagnostic=False,
+        connectivity_only=False,
+        _qualified_git_commit="qualified",
+    )
+
+    evidence = _qualified_commit_evidence(
+        args, git_commit=actual, git_dirty=dirty
+    )
+
+    assert evidence["passed"] is passed
+    assert evidence["expected_commit"] == "qualified"
+
+
+def test_formal_point_rejects_missing_qualification_binding():
+    args = Namespace(
+        diagnostic=False,
+        connectivity_only=False,
+        _qualified_git_commit=None,
+    )
+
+    evidence = _qualified_commit_evidence(
+        args, git_commit="actual", git_dirty=False
+    )
+
+    assert evidence["passed"] is False
+    assert "no qualified commit" in evidence["reason"]
 
 
 def test_reuse_ledger_binds_only_real_aligned_apc_arrays():
@@ -1372,6 +1412,32 @@ def test_policy_events_reject_ambiguous_repeated_trace_marker(tmp_path):
     assert result["unassigned_event_count"] == 1
 
 
+def test_policy_events_reject_malformed_jsonl_instead_of_partial_attribution(
+    tmp_path,
+):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "run_id": "run",
+                "event": "policy_decision",
+                "request_id": "trace-hash-0",
+                "action": "store",
+            }
+        )
+        + "\n{truncated\n",
+        encoding="utf-8",
+    )
+
+    result = _policy_events_by_phase(
+        str(tmp_path), "run", [{"phase": "learn"}], "trace-hash-"
+    )
+
+    assert result["available"] is False
+    assert result["parse_error_count"] == 1
+    assert result["assigned_event_count"] == 0
+
+
 def test_policy_attribution_requires_one_stable_saver_event_for_a_trace():
     no_owner = {
         "available": True,
@@ -1732,6 +1798,17 @@ def test_capacity_coverage_uses_every_recovery_request(tmp_path):
     assert coverage["prompt_tokens"] == 300
     assert coverage["mean_fraction"] == pytest.approx(0.93)
     assert coverage["min_fraction"] == pytest.approx(0.90)
+
+
+def test_capacity_coverage_rejects_malformed_request_samples(tmp_path):
+    (tmp_path / "request_samples.jsonl").write_text(
+        '{"metric_role":"recovery","prompt_tokens":100,"cached_tokens":96}\n'
+        "{truncated\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="malformed records"):
+        _read_capacity_recovery_coverage(tmp_path)
 
 
 def _gate_payload(mode: str, *, api_tokens: int = 0) -> dict:

@@ -39,16 +39,21 @@ class SAVERConnectorV2(SAVERConnector):
         if (hasattr(vllm_config, "kv_transfer_config")
                 and vllm_config.kv_transfer_config is not None):
             extra = vllm_config.kv_transfer_config.kv_connector_extra_config or {}
+        if "compression" in extra:
+            raise RuntimeError(
+                "legacy SAVERConnectorV2 runtime compression is retired; "
+                "compression must not be configured until a fail-closed "
+                "complete-block SSD codec is available on saver-offload"
+            )
         super().__init__(vllm_config, role, kv_cache_config)
         self._connector_version = "saver-v2"
 
         cpu_capacity_bytes = int(extra.get("cpu_capacity_bytes", 0) or 0)
         allocator = _create_pin_memory_allocator(cpu_capacity_bytes)
-        compression_config = _create_compression_config(extra)
         self._payload_store = CpuTensorPayloadStore(
             capacity_bytes=cpu_capacity_bytes,
             allocator=allocator,
-            compression_config=compression_config,
+            compression_config=None,
             enable_packed_payload=bool(extra.get("enable_packed_payload", True)),
         )
         manifest_root = str(extra.get(
@@ -616,26 +621,6 @@ def _detect_wsl() -> bool:
         return "microsoft" in platform.uname().release.lower()
     except Exception:
         return False
-
-
-def _create_compression_config(extra: dict) -> object | None:
-    """Create a CompressionConfig from kv_connector_extra_config, if present."""
-    cc = extra.get("compression")
-    if not cc or not isinstance(cc, dict):
-        return None
-    try:
-        from src.saver.compression.quantize import CompressionConfig
-        return CompressionConfig(
-            method=cc.get("method", "per_tensor"),
-            bits=int(cc.get("bits", 8)),
-            symmetric=bool(cc.get("symmetric", False)),
-            group_size=cc.get("group_size"),
-            clip_quantile=float(cc.get("clip_quantile", 0.0)),
-            seq_group_size=cc.get("seq_group_size"),
-            residual_channels=int(cc.get("residual_channels", 0)),
-        )
-    except Exception:
-        return None
 
 
 def _create_pin_memory_allocator(cpu_capacity_bytes: int) -> object | None:

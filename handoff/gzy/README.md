@@ -4,6 +4,7 @@
 
 | 条目 | 范围 |
 |---|---|
+| [2026-07-23-repository-consolidation-and-native-gates.md](2026-07-23-repository-consolidation-and-native-gates.md) | 仓库/入口收敛、证据因果加固、测试分类与原生最小门禁停止条件 |
 | [2026-07-22-data-layer-structural-optimization.md](2026-07-22-data-layer-structural-optimization.md) | run slab、共享promotion flight/取消、部分prefix、公平LRU、trace v2和scorecard交接 |
 | [2026-07-19-4096-hotpath-remediation.md](2026-07-19-4096-hotpath-remediation.md) | 4096定点P1-P7、tail批处理、MLT异步mapping与auto相对性能门禁 |
 | [2026-07-18-data-path-telemetry-v4.md](2026-07-18-data-path-telemetry-v4.md) | schema v4请求级准入/promotion与异步SSD来源遥测，供4096定点诊断使用 |
@@ -25,13 +26,10 @@
 | [../../docs/analysis/2026-07-14-native-auto-strict-gate.md](../../docs/analysis/2026-07-14-native-auto-strict-gate.md) | clean原生Linux `auto` MLT双向物理硬门禁报告 |
 | [2026-07-14-physical-evidence-gates.md](2026-07-14-physical-evidence-gates.md) | Codex事件复核纠偏、三级/MLT物理硬门禁和持久化终态验证 |
 | [2026-07-14-native-p0-clean-rerun.md](2026-07-14-native-p0-clean-rerun.md) | clean原生P0结果及Codex复核后的有效证据边界 |
-| [2026-07-14-native-p0-clean-rerun-prompt.md](2026-07-14-native-p0-clean-rerun-prompt.md) | 当前云端DeepSeek任务书：clean持久化/corruption与MLT P0复验 |
 | [2026-07-14-persistence-gate-repair.md](2026-07-14-persistence-gate-repair.md) | SSD精确key遥测、集合重放门禁和原生报告纠偏 |
-| [2026-07-14-native-revalidation-prompt.md](2026-07-14-native-revalidation-prompt.md) | 发给云端DeepSeek的原生持久化、定点corruption和MLT严格复验任务书 |
 | [2026-07-14-persistence-mlt-remediation.md](2026-07-14-persistence-mlt-remediation.md) | 稳定hash、canonical MLT、SSD失败遥测整改及WSL验证 |
 | [2026-07-14-autodl-native-offload.md](2026-07-14-autodl-native-offload.md) | 原生Linux旧证据复核；保留单服务三级闭环，撤回持久化/corruption/int8根因结论 |
 | [2026-07-14-native-offload-mlt.md](2026-07-14-native-offload-mlt.md) | 原生OffloadingSpec主路径、完整块SSD、MLT门禁和干净WSL三级证据 |
-| [2026-07-13-autodl-validation-prompt.md](2026-07-13-autodl-validation-prompt.md) | 发给云端DeepSeek Agent的完整数据门禁与报告提示词 |
 | [2026-07-13-data-first-remediation.md](2026-07-13-data-first-remediation.md) | 数据所有权、三级链路、benchmark证据和WSL连续门禁整改 |
 | [2026-07-13-autodl-baseline.md](2026-07-13-autodl-baseline.md) | AutoDL历史诊断；原摘要已更正，不得作为正式性能结论 |
 | [2026-07-13-dynamic-test-environment.md](2026-07-13-dynamic-test-environment.md) | 正式云环境能力下限、逐run环境采集和压力矩阵校准规范 |

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +11,7 @@ from src.runtime.saver_bench import (
     _finalize_run_artifacts,
     _load_config,
     _model_params,
+    _prepare_single_result_dir,
     _resolve_model_path,
     _required_active_gpu_blocks,
     _resolve_run_git_identity,
@@ -267,8 +269,33 @@ def test_default_benchmark_config_uses_primary_offload_path():
     config = _load_config("configs/benchmark.yaml")
 
     assert config["defaults"]["connector_mode"] == "saver-offload"
-    assert config["matrix"]["modes"][0] == "saver-offload"
-    assert config["final_matrix"]["modes"][0] == "saver-offload"
+    assert "matrix" not in config
+    assert "final_matrix" not in config
+    assert "quick" not in config
+
+
+@pytest.mark.parametrize(
+    "retired_flag",
+    [
+        "--matrix",
+        "--final-matrix",
+        "--compression-matrix",
+        "--quick",
+        "--tag",
+        "--compression",
+        "--compression-config",
+    ],
+)
+def test_runner_rejects_retired_batch_or_tag_flags(monkeypatch, retired_flag):
+    argv = ["saver_bench.py", retired_flag]
+    if retired_flag in {"--tag", "--compression-config"}:
+        argv.append("legacy")
+    monkeypatch.setattr(sys, "argv", argv)
+
+    with pytest.raises(SystemExit) as error:
+        saver_bench._parse_args()
+
+    assert error.value.code == 2
 
 
 def test_external_reuse_still_requires_full_active_gpu_context():
@@ -464,7 +491,7 @@ def test_mlt_requires_explicit_opt_in():
         max_model_len=1536,
         gpu_util=0.65,
         max_num_seqs=4,
-        connector_mode="saver-v2",
+        connector_mode="saver-v2-legacy",
         lmcache_cpu_gb=1.5,
         wsl=False,
     )
@@ -481,7 +508,7 @@ def test_mlt_requires_explicit_opt_in():
         max_model_len=1536,
         gpu_util=0.65,
         max_num_seqs=4,
-        connector_mode="saver-v2",
+        connector_mode="saver-v2-legacy",
         lmcache_cpu_gb=1.5,
         wsl=False,
         enable_mlt=True,
@@ -490,6 +517,22 @@ def test_mlt_requires_explicit_opt_in():
     extra = config["kv_connector_extra_config"]
     assert extra["enable_multi_layer_transfer"] is True
     assert extra["enable_mlt_save"] is True
+
+
+@pytest.mark.parametrize("legacy_alias", ["saver", "saver-v2"])
+def test_ambiguous_legacy_connector_aliases_are_not_public_cli(
+    monkeypatch, legacy_alias
+):
+    monkeypatch.setattr(
+        saver_bench.sys,
+        "argv",
+        ["saver_bench.py", "--connector-mode", legacy_alias],
+    )
+
+    with pytest.raises(SystemExit) as error:
+        saver_bench._parse_args()
+
+    assert error.value.code == 2
 
 
 def test_no_mlt_ablation_disables_both_transfer_directions():
@@ -501,7 +544,7 @@ def test_no_mlt_ablation_disables_both_transfer_directions():
         max_model_len=1536,
         gpu_util=0.65,
         max_num_seqs=4,
-        connector_mode="saver-v2",
+        connector_mode="saver-v2-legacy",
         lmcache_cpu_gb=1.5,
         wsl=False,
         ablation="no_mlt",
@@ -755,9 +798,109 @@ def test_single_result_default_path_is_model_and_config_specific():
         gpu_memory_utilization=0.65,
     )
 
-    assert _single_result_dir(args).as_posix() == (
-        "experiments/results/Qwen-Qwen3-1.7B_1024_0.65"
+    first = _single_result_dir(args)
+    second = _single_result_dir(args)
+    other = _single_result_dir(
+        SimpleNamespace(
+            output_dir="",
+            model="Qwen/Qwen3-1.7B",
+            context_len=1024,
+            gpu_memory_utilization=0.65,
+        )
     )
+
+    assert first.as_posix().startswith(
+        "experiments/results/Qwen-Qwen3-1.7B_1024_0.65_"
+    )
+    assert first == second
+    assert first != other
+
+
+def test_prepare_output_dir_rejects_existing_artifacts_without_modifying_them(
+    tmp_path,
+):
+    output_dir = tmp_path / "existing"
+    output_dir.mkdir()
+    sentinel = output_dir / "sentinel.jsonl"
+    sentinel.write_bytes(b"immutable\n")
+    args = SimpleNamespace(
+        output_dir=str(output_dir),
+        model="Qwen/Qwen3-1.7B",
+        context_len=1024,
+        gpu_memory_utilization=0.65,
+    )
+
+    with pytest.raises(SystemExit, match="refusing to overwrite"):
+        _prepare_single_result_dir(args)
+
+    assert sentinel.read_bytes() == b"immutable\n"
+
+
+def test_prepare_output_dir_has_single_atomic_owner(tmp_path):
+    import threading
+
+    output_dir = tmp_path / "contended"
+    barrier = threading.Barrier(3)
+    outcomes = []
+
+    def claim(owner):
+        args = SimpleNamespace(
+            output_dir=str(output_dir),
+            model="Qwen/Qwen3-1.7B",
+            context_len=1024,
+            gpu_memory_utilization=0.65,
+            _artifact_owner_token=owner,
+        )
+        barrier.wait()
+        try:
+            _prepare_single_result_dir(args)
+        except SystemExit:
+            outcomes.append("rejected")
+        else:
+            outcomes.append("accepted")
+
+    threads = [
+        threading.Thread(target=claim, args=("owner-a",)),
+        threading.Thread(target=claim, args=("owner-b",)),
+    ]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    for thread in threads:
+        thread.join(timeout=2)
+
+    assert outcomes.count("accepted") == 1
+    assert outcomes.count("rejected") == 1
+    owner = json.loads(
+        (output_dir / ".saver-artifact-owner.json").read_text(encoding="utf-8")
+    )
+    assert owner["owner_token"] in {"owner-a", "owner-b"}
+
+
+def test_finalize_refuses_to_replace_existing_raw_metrics(tmp_path):
+    runtime = tmp_path / "runtime-collision"
+    metrics = runtime / "metrics"
+    metrics.mkdir(parents=True)
+    (metrics / "new.jsonl").write_bytes(b"new\n")
+    output_dir = tmp_path / "artifacts-collision"
+    existing = output_dir / "raw_metrics"
+    sentinel = existing / "old.jsonl"
+    args = SimpleNamespace(
+        output_dir=str(output_dir),
+        model="Qwen/Qwen3-1.7B",
+        context_len=1024,
+        gpu_memory_utilization=0.65,
+        _runtime_root=str(runtime),
+    )
+    _prepare_single_result_dir(args)
+    existing.mkdir(parents=True)
+    sentinel.write_bytes(b"old\n")
+
+    with pytest.raises(FileExistsError, match="existing raw metrics"):
+        _finalize_run_artifacts(args, status="failed")
+
+    assert sentinel.read_bytes() == b"old\n"
+    assert (metrics / "new.jsonl").read_bytes() == b"new\n"
 
 
 def _functional_result(*, external_tokens=128, h2d_engine="mlt"):
