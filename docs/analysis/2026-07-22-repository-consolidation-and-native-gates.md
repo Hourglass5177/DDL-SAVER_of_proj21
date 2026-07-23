@@ -238,7 +238,8 @@ legacy 路径必须满足：
 - warmup/reference/三级压力串行，最后两个完全相同prompt用不同`X-Request-Id`并发发送。
 - 两个恢复任务先创建再由barrier释放；客户端使用schema v2唯一请求账本记录精确phase、
   请求ID回显、prompt/output SHA、token数和缓存边界；是否共享由
-  `waiter -> SSD load -> flight -> 每请求GPU complete`原始事件重建。
+  `waiter -> SSD load -> 每consumer request job -> flight -> 至少一次完整GPU restore`
+  原始事件重建。未重复H2D的consumer归类为GPU-resident reuse，不重复计算external hit。
 - 最终零状态取最后一个正常`request_finished`快照，禁止使用shutdown清场或手写JSON。
 - promotion泄漏只检查SSD active read，后台write单独报告；raw result必须明确不可用于性能结论。
 

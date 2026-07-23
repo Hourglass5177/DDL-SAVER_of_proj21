@@ -1050,3 +1050,25 @@ exact，但没有第二次load，不能据此宣称取消后的SSD恢复仍有�
 
 故障测试既不能把真实部分成功抹掉，也不能把“安全重算”冒充“故障后恢复”。证据必须匹配事务
 粒度，并主动创造故障后的第二次物理机会。
+
+## BUG 47: vLLM内部请求ID与共享GPU复用被误判为shared-flight失败（2026-07-23）
+
+### 症状
+
+原生事件已经出现两个consumer加入同一job、一个SSD load、两个job completion和一次完整GPU
+load，但外层判定仍把全部manager事件过滤为空。修正ID后，旧门禁又要求每个consumer重复一次
+`promotion_gpu_load_completed`，与相同prefix直接复用刚恢复GPU/APC块的行为冲突。
+
+### 修复
+
+- 只接受client原ID、`cmpl-{client}`或严格的
+  `cmpl-{client}-0-{8位hex}`完整匹配，禁止substring和前缀碰撞；
+- 每个flight consumer仍必须一一对应client并完成同一job，shared key每个只允许一次物理读；
+- flight完成后至少一个consumer必须把完整shared key集合恢复到GPU；未重复H2D的consumer
+  必须在该恢复后正常结束、同边界exact，单独归类为GPU-resident reuse；
+- GPU-resident reuse不增加SAVER external transfer/hit，最后状态仍必须归零。
+
+### 教训
+
+共享I/O的目标包含消除重复H2D。门禁应证明物理恢复和所有consumer都安全消费了结果，而不是
+强制每个consumer重复同一数据搬运；同时，跨层request identity必须解析真实的受约束wrapper。

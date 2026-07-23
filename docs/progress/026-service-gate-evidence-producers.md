@@ -32,8 +32,10 @@
 - 客户端以schema v2唯一`request_identity`账本保存请求/响应ID、精确phase、prompt SHA、
   prompt/cached/output token数和output SHA；reference/recovery只保存回查ID，不能拼接副本。
 - manager的flight完成事件保存完整消费者集合；判定器要求
-  `waiter -> SSD load -> request job -> flight -> 每请求GPU complete`因果闭合。
-- 物理SSD读取按唯一key只能发生一次；两个请求必须完成相同key集合。
+  `waiter -> SSD load -> 每consumer request job -> flight -> 至少一次完整GPU restore`
+  因果闭合。
+- 物理SSD读取按唯一key只能发生一次；未重复H2D的consumer只能归类为GPU-resident reuse，
+  不得另算一次external transfer/hit。
 - 最终零状态取最后一个正常`request_finished`快照，不使用shutdown清场。
 
 ### Partial prefix

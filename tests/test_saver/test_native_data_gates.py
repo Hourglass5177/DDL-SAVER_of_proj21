@@ -13,6 +13,7 @@ from experiments.run_native_data_gates import (
     _load_events,
     _load_samples,
     _partial_prefix_command,
+    _request_id_matches,
     _run,
     _shared_flight_command,
     _unsupported,
@@ -21,7 +22,7 @@ from experiments.run_native_data_gates import (
 
 def _result(
     *,
-    external_tokens=16,
+    external_tokens=64,
     service_gate_evidence=None,
     expected_gate_failure=None,
     reference_cached_tokens=64,
@@ -268,12 +269,12 @@ def _partial_events(*, request_id="partial_recovery-0", include_gpu=True):
 def _shared_client_facts(*, response_ids=None):
     response_ids = response_ids or ["recovery-1", "recovery-2"]
     identities = [
-        _request_identity("reference-request", phase="reference", cached_tokens=64),
+        _request_identity("reference-request", phase="reference", cached_tokens=32),
         *[
             _request_identity(
                 request_id,
                 phase="shared_recovery",
-                cached_tokens=64,
+                cached_tokens=32,
             )
             for request_id in ("recovery-1", "recovery-2")
         ],
@@ -289,7 +290,7 @@ def _shared_client_facts(*, response_ids=None):
         "request_identity": identities,
         "reference_request_id": "reference-request",
         "recovery_request_ids": ["recovery-1", "recovery-2"],
-        "reference_cached_tokens": 64,
+        "reference_cached_tokens": 32,
         "same_boundary_exact": True,
         "concurrent_request_count": 2,
         # 这些是客户端观察到的竞态结果；物理 join/read/GPU/state 仍必须
@@ -311,7 +312,13 @@ def _partial_sample(**overrides):
     return sample
 
 
-def _shared_events(*, duplicate_read=False, include_gpu=True, latest_state=True):
+def _shared_events(
+    *,
+    duplicate_read=False,
+    include_gpu=True,
+    gpu_consumers=("recovery-1", "recovery-2"),
+    latest_state=True,
+):
     events = [
         _event(
             "promotion_waiter_joined",
@@ -326,6 +333,7 @@ def _shared_events(*, duplicate_read=False, include_gpu=True, latest_state=True)
             success=True,
             completed_key_ids=["a", "b"],
             completed_blocks=2,
+            completed_bytes=256,
             timestamp_ns=30,
         ),
         _event(
@@ -348,6 +356,7 @@ def _shared_events(*, duplicate_read=False, include_gpu=True, latest_state=True)
             "promotion_flight_completed",
             job_id=7,
             success=True,
+            blocks=2,
             consumer_count=2,
             consumer_request_ids=["recovery-1", "recovery-2"],
             completed_key_ids=["a", "b"],
@@ -363,6 +372,7 @@ def _shared_events(*, duplicate_read=False, include_gpu=True, latest_state=True)
                 success=True,
                 completed_key_ids=["a", "b"],
                 completed_blocks=2,
+                completed_bytes=256,
                 timestamp_ns=31,
             ),
         )
@@ -371,24 +381,15 @@ def _shared_events(*, duplicate_read=False, include_gpu=True, latest_state=True)
             [
                 _event(
                     "promotion_gpu_load_completed",
-                    request_id="recovery-1",
+                    request_id=request_id,
                     success=True,
                     blocks=2,
                     tokens=32,
                     completed_key_ids=["a", "b"],
                     completed_logical_positions=[0, 1],
-                    timestamp_ns=50,
-                ),
-                _event(
-                    "promotion_gpu_load_completed",
-                    request_id="recovery-2",
-                    success=True,
-                    blocks=2,
-                    tokens=32,
-                    completed_key_ids=["a", "b"],
-                    completed_logical_positions=[0, 1],
-                    timestamp_ns=51,
-                ),
+                    timestamp_ns=50 + index,
+                )
+                for index, request_id in enumerate(gpu_consumers)
             ]
         )
     # 旧的中间 snapshot 不能覆盖最后一个 request_finished 后的真实状态。
@@ -1389,7 +1390,9 @@ def test_partial_prefix_accepts_vllm_completion_request_id_wrapper():
             reference_cached_tokens=16,
             service_gate_evidence=_partial_client_facts(),
         ),
-        _partial_events(request_id="cmpl-partial_recovery-0"),
+        _partial_events(
+            request_id="cmpl-partial_recovery-0-0-deadbeef"
+        ),
         [_partial_sample()],
     )
 
@@ -1523,7 +1526,11 @@ def test_shared_flight_derives_join_consumers_reads_gpu_completions_and_final_st
     assert evidence["shared_key_ids"] == ["a", "b"]
     assert evidence["physical_key_read_counts"] == {"a": 1, "b": 1}
     assert evidence["consumer_request_ids"] == ["recovery-1", "recovery-2"]
-    assert evidence["gpu_completed_request_ids"] == ["recovery-1", "recovery-2"]
+    assert evidence["direct_external_gpu_consumer_ids"] == [
+        "recovery-1",
+        "recovery-2",
+    ]
+    assert evidence["gpu_resident_reuse_consumer_ids"] == []
     assert evidence["final_state_request_id"] == "recovery-2"
 
 
@@ -1538,6 +1545,37 @@ def test_shared_flight_rejects_missing_canonical_request_ledger():
 
     assert judged["passed"] is False
     assert "client_request_identity_bound" in judged["failed_checks"]
+
+
+def test_shared_flight_rejects_reference_counter_outside_canonical_ledger():
+    service = _shared_client_facts()
+    service["reference_cached_tokens"] = 16
+    events = _shared_events(gpu_consumers=("recovery-1",))
+    gpu = next(
+        event
+        for event in events
+        if event.get("event") == "promotion_gpu_load_completed"
+    )
+    gpu["tokens"] = 16
+
+    judged = _evaluate_shared_flight(
+        _result(
+            external_tokens=16,
+            reference_cached_tokens=16,
+            service_gate_evidence=service,
+        ),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert (
+        "reference_cached_tokens_match_canonical_ledger"
+        in judged["failed_checks"]
+    )
+    assert (
+        "gpu_completion_counters_match_cache_boundary"
+        in judged["failed_checks"]
+    )
 
 
 @pytest.mark.parametrize(
@@ -1682,7 +1720,41 @@ def test_shared_flight_rejects_duplicate_physical_read_for_one_flight():
     assert "one_physical_read_per_shared_key" in judged["failed_checks"]
 
 
-def test_shared_flight_rejects_flight_without_two_actual_gpu_completions():
+@pytest.mark.parametrize("conflicting_consumer_count", [2, 1])
+def test_shared_flight_rejects_duplicate_successful_flight_completion(
+    conflicting_consumer_count,
+):
+    events = _shared_events()
+    flight = next(
+        event
+        for event in events
+        if event.get("event") == "promotion_flight_completed"
+    )
+    events.append(
+        {
+            **flight,
+            "consumer_count": conflicting_consumer_count,
+            "timestamp_ns": 41,
+        }
+    )
+
+    judged = _evaluate_shared_flight(
+        _result(
+            reference_cached_tokens=32,
+            service_gate_evidence={"shared_flight": _shared_client_facts()},
+        ),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert (
+        "one_successful_flight_completion_per_job"
+        in judged["failed_checks"]
+    )
+    assert judged["evidence"]["duplicate_shared_flight_job_ids"] == [7]
+
+
+def test_shared_flight_rejects_flight_without_any_actual_gpu_completion():
     judged = _evaluate_shared_flight(
         _result(
             reference_cached_tokens=32,
@@ -1693,6 +1765,300 @@ def test_shared_flight_rejects_flight_without_two_actual_gpu_completions():
 
     assert judged["passed"] is False
     assert any("gpu" in check for check in judged["failed_checks"])
+
+
+def test_shared_flight_rejects_gpu_completion_before_flight():
+    events = _shared_events(gpu_consumers=("recovery-1",))
+    gpu = next(
+        event
+        for event in events
+        if event.get("event") == "promotion_gpu_load_completed"
+    )
+    gpu["timestamp_ns"] = 39
+
+    judged = _evaluate_shared_flight(
+        _result(
+            reference_cached_tokens=32,
+            service_gate_evidence={"shared_flight": _shared_client_facts()},
+        ),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert "shared_keys_restored_to_gpu_after_flight" in judged["failed_checks"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("blocks", 0),
+        ("blocks", 1),
+        ("tokens", 0),
+        ("tokens", 16),
+    ],
+)
+def test_shared_flight_rejects_gpu_completion_counter_mismatch(field, value):
+    events = _shared_events(gpu_consumers=("recovery-1",))
+    gpu = next(
+        event
+        for event in events
+        if event.get("event") == "promotion_gpu_load_completed"
+    )
+    gpu[field] = value
+
+    judged = _evaluate_shared_flight(
+        _result(
+            reference_cached_tokens=32,
+            service_gate_evidence={"shared_flight": _shared_client_facts()},
+        ),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert (
+        "gpu_completion_counters_match_cache_boundary"
+        in judged["failed_checks"]
+    )
+
+
+def test_shared_flight_requires_external_tokens_to_cover_direct_gpu_restores():
+    judged = _evaluate_shared_flight(
+        _result(
+            external_tokens=63,
+            reference_cached_tokens=32,
+            service_gate_evidence={"shared_flight": _shared_client_facts()},
+        ),
+        _shared_events(),
+    )
+
+    assert judged["passed"] is False
+    assert (
+        "external_tokens_cover_direct_gpu_restores"
+        in judged["failed_checks"]
+    )
+
+
+def test_shared_flight_rejects_partial_direct_gpu_completion():
+    events = _shared_events()
+    first_gpu = next(
+        event
+        for event in events
+        if event.get("event") == "promotion_gpu_load_completed"
+        and event.get("request_id") == "recovery-1"
+    )
+    first_gpu["completed_key_ids"] = ["a"]
+    first_gpu["blocks"] = 1
+
+    judged = _evaluate_shared_flight(
+        _result(
+            reference_cached_tokens=32,
+            service_gate_evidence={"shared_flight": _shared_client_facts()},
+        ),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert (
+        "all_observed_gpu_completions_cover_exact_shared_keys_once"
+        in judged["failed_checks"]
+    )
+
+
+def test_shared_flight_requires_every_job_consumer_completion_pair():
+    events = _shared_events(gpu_consumers=("recovery-1",))
+    gpu = next(
+        event
+        for event in events
+        if event.get("event") == "promotion_gpu_load_completed"
+    )
+    gpu["completed_key_ids"] = ["a", "b", "c", "d"]
+    gpu["blocks"] = 4
+    events.extend(
+        [
+            _event(
+                "promotion_waiter_joined",
+                request_id="recovery-2",
+                job_id=8,
+                overlap_blocks=2,
+                timestamp_ns=21,
+            ),
+            _event(
+                "ssd_load_complete",
+                job_id=8,
+                success=True,
+                completed_key_ids=["c", "d"],
+                completed_blocks=2,
+                completed_bytes=256,
+                timestamp_ns=31,
+            ),
+            _event(
+                "promotion_job_completed",
+                request_id="recovery-1",
+                job_id=8,
+                success=True,
+                blocks=2,
+                timestamp_ns=36,
+            ),
+            _event(
+                "promotion_flight_completed",
+                job_id=8,
+                success=True,
+                blocks=2,
+                consumer_count=2,
+                consumer_request_ids=["recovery-1", "recovery-2"],
+                completed_key_ids=["c", "d"],
+                timestamp_ns=41,
+            ),
+        ]
+    )
+
+    judged = _evaluate_shared_flight(
+        _result(
+            reference_cached_tokens=32,
+            service_gate_evidence={"shared_flight": _shared_client_facts()},
+        ),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert "request_job_completion_matrix" in judged["failed_checks"]
+
+
+def test_shared_flight_rejects_unknown_or_duplicate_job_completion():
+    events = _shared_events(gpu_consumers=("recovery-1",))
+    events.append(
+        _event(
+            "promotion_job_completed",
+            request_id="unknown-consumer",
+            job_id=7,
+            success=True,
+            blocks=2,
+            timestamp_ns=37,
+        )
+    )
+
+    judged = _evaluate_shared_flight(
+        _result(
+            reference_cached_tokens=32,
+            service_gate_evidence={"shared_flight": _shared_client_facts()},
+        ),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert "request_job_completion_matrix" in judged["failed_checks"]
+
+
+def test_shared_flight_rejects_load_keys_swapped_between_jobs():
+    events = _shared_events(gpu_consumers=("recovery-1",))
+    first_load = next(
+        event
+        for event in events
+        if event.get("event") == "ssd_load_complete"
+        and event.get("job_id") == 7
+    )
+    first_load["completed_key_ids"] = ["c", "d"]
+    gpu = next(
+        event
+        for event in events
+        if event.get("event") == "promotion_gpu_load_completed"
+    )
+    gpu["completed_key_ids"] = ["a", "b", "c", "d"]
+    gpu["blocks"] = 4
+    events.extend(
+        [
+            _event(
+                "promotion_waiter_joined",
+                request_id="recovery-2",
+                job_id=8,
+                overlap_blocks=2,
+                timestamp_ns=21,
+            ),
+            _event(
+                "ssd_load_complete",
+                job_id=8,
+                success=True,
+                completed_key_ids=["a", "b"],
+                completed_blocks=2,
+                completed_bytes=256,
+                timestamp_ns=31,
+            ),
+            _event(
+                "promotion_job_completed",
+                request_id="recovery-1",
+                job_id=8,
+                success=True,
+                blocks=2,
+                timestamp_ns=36,
+            ),
+            _event(
+                "promotion_job_completed",
+                request_id="recovery-2",
+                job_id=8,
+                success=True,
+                blocks=2,
+                timestamp_ns=37,
+            ),
+            _event(
+                "promotion_flight_completed",
+                job_id=8,
+                success=True,
+                blocks=2,
+                consumer_count=2,
+                consumer_request_ids=["recovery-1", "recovery-2"],
+                completed_key_ids=["c", "d"],
+                timestamp_ns=41,
+            ),
+        ]
+    )
+
+    judged = _evaluate_shared_flight(
+        _result(
+            reference_cached_tokens=32,
+            service_gate_evidence={"shared_flight": _shared_client_facts()},
+        ),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert "load_matches_flight_per_job" in judged["failed_checks"]
+
+
+def test_shared_flight_accepts_one_direct_gpu_restore_and_one_resident_reuse():
+    judged = _evaluate_shared_flight(
+        _result(
+            reference_cached_tokens=32,
+            service_gate_evidence={"shared_flight": _shared_client_facts()},
+        ),
+        _shared_events(gpu_consumers=("recovery-1",)),
+    )
+
+    assert judged["passed"] is True
+    assert judged["evidence"]["direct_external_gpu_consumer_ids"] == [
+        "recovery-1"
+    ]
+    assert judged["evidence"]["gpu_resident_reuse_consumer_ids"] == [
+        "recovery-2"
+    ]
+
+
+def test_shared_flight_rejects_resident_reuse_finishing_before_gpu_restore():
+    events = _shared_events(gpu_consumers=("recovery-1",))
+    events[-1]["timestamp_ns"] = 45
+
+    judged = _evaluate_shared_flight(
+        _result(
+            reference_cached_tokens=32,
+            service_gate_evidence={"shared_flight": _shared_client_facts()},
+        ),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert (
+        "gpu_resident_reuse_consumers_finished_after_restore"
+        in judged["failed_checks"]
+    )
 
 
 def test_shared_flight_rejects_stale_zero_snapshot_when_latest_state_leaks():
@@ -1742,21 +2108,49 @@ def test_shared_flight_rejects_client_request_id_mismatch():
 
 def test_shared_flight_accepts_vllm_completion_request_id_wrapper():
     events = _shared_events()
+    wrappers = {
+        "recovery-1": "cmpl-recovery-1-0-deadbeef",
+        "recovery-2": "cmpl-recovery-2-0-acde1234",
+    }
     for event in events:
         request_id = event.get("request_id")
-        if request_id in {"recovery-1", "recovery-2"}:
-            event["request_id"] = f"cmpl-{request_id}"
+        if request_id in wrappers:
+            event["request_id"] = wrappers[request_id]
         if event.get("event") == "promotion_flight_completed":
-            event["consumer_request_ids"] = [
-                "cmpl-recovery-1",
-                "cmpl-recovery-2",
-            ]
+            event["consumer_request_ids"] = list(wrappers.values())
     judged = _evaluate_shared_flight(
         _result(service_gate_evidence=_shared_client_facts()),
         events,
     )
 
     assert judged["passed"] is True
+
+
+def test_request_id_matcher_accepts_bounded_vllm_suffix_only():
+    assert _request_id_matches(
+        "cmpl-shared_recovery-0-0-867f18cf",
+        "shared_recovery-0",
+    )
+    assert not _request_id_matches(
+        "cmpl-shared_recovery-01-0-867f18cf",
+        "shared_recovery-0",
+    )
+    assert not _request_id_matches(
+        "cmpl-shared_recovery-0-1-867f18cf",
+        "shared_recovery-0",
+    )
+    assert not _request_id_matches(
+        "cmpl-shared_recovery-0-0-867f18cf00",
+        "shared_recovery-0",
+    )
+    assert not _request_id_matches(
+        "cmpl-shared_recovery-0-arbitrary",
+        "shared_recovery-0",
+    )
+    assert not _request_id_matches(
+        "prefix-cmpl-shared_recovery-0-0-867f18cf",
+        "shared_recovery-0",
+    )
 
 
 def test_trace_connectivity_is_blocked_by_selected_failed_prerequisite(

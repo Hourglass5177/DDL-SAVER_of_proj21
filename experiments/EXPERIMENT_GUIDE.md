@@ -229,6 +229,9 @@ python experiments/run_native_data_gates.py \
 使用一块token-ID primer建立同缓存边界。两项都必须具备schema v2唯一请求账本、精确phase、
 请求ID/digest客户端事实和manager原始物理事件；partial还要对账primer与reference/recovery
 前缀token摘要。缺证据直接失败，不能用单元测试、手写snapshot或APC `cached_tokens`代替。
+shared-flight允许一次物理SSD read和至少一次完整CPU→GPU恢复服务多个consumer；未重复H2D的
+consumer必须有同job completion、同边界exact/cached证据并在恢复后正常结束，只归类为
+GPU-resident reuse，不得另计SAVER external transfer/hit。
 
 故障判定按方向区分事务粒度：restart store失败批次中已发布的`completed_key_ids`仍是有效
 物理完成子集，load失败批次则必须保持0 completed block/byte/key。`load-cancel`不能只跑一次

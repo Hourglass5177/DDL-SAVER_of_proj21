@@ -3,11 +3,12 @@
 ## Scope
 
 - 分支：`gzy`
-- 已推送起点：`1fb5de3984fcc0cba6ddf9460bd35303f0450e1e`
+- 已推送起点：`4ac882ffd54091fc05edf45dddefcf72dec472c0`
 - 结果提交：本文件所在提交
-- 当前状态：本地实现与审计完成，等待新提交上的原生persistence三阶段重跑
-- 云端clean worktree：`/root/proj21-p6-1fb5de3`
-- 云端会话工件：`tmp/native-p6-20260723-230127/`
+- 当前状态：shared-flight证据合同已完成本地实现、回归、真实工件离线重放和独立终审；
+  等待结果提交上的一次原生shared-flight重跑
+- 已有云端clean worktree：`/root/proj21-p6-4ac882f`
+- 当前canonical handoff：本文件；后续关键节点继续原地更新，不新建并行“当前状态”
 - 长期计划：`docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md`
 
 本轮只运行最小、高信息量的原生功能门禁。最终性能矩阵、goodput、容量边界、策略/压缩
@@ -199,10 +200,101 @@ git diff --check
 原生Linux one-shot故障后第二次物理恢复。下一次恢复上下文时必须从本节继续，禁止重跑已
 通过的P4、persistence或首轮失败故障实验。
 
+## Expected fault最终资格
+
+提交`4ac882ffd54091fc05edf45dddefcf72dec472c0`在原生Linux clean detached worktree
+只重跑三个安全hook并全部通过。工件：
+
+```text
+/root/autodl-tmp/proj21-evidence/native-p6-faults-4ac882f/
+```
+
+Manifest共2010行，文件自身SHA256为
+`21619a4123bfdba3d33660505eb36ce66d417536f72be7c2995eec4a1a6ff237`。
+三个case均为clean commit、零请求错误、exact、单一预期fault event和27/27检查：
+
+| case | failed keys | 故障后健康链 | demote/promote | external tokens | SSD write/read bytes |
+|---|---:|---:|---:|---:|---:|
+| ENOSPC | 1 | 4 | 488 / 4 | 64 | 1151336448 / 9437184 |
+| after-publish | 1 | 1 | 289 / 1 | 16 | 681836544 / 2359296 |
+| load-cancel | 8 | N/A | 1174 / 94 | 1504 | 2769813504 / 221773824 |
+
+load-cancel的8个失败key作为完整集合经同一job、promotion flight、consumer request和GPU
+completion重试成功，`post_cancel_complete_retry=true`；首次取消保持0 completed
+block/byte/key且两次recovery分别exact。该结果只证明已有hook的功能资格，不能作为性能、
+吞吐、容量或故障覆盖完备性结论。
+
+## Shared-flight首轮诊断
+
+`4ac882f`的首次原生shared-flight外层status为failed，工件：
+
+```text
+/root/autodl-tmp/proj21-evidence/native-p6-shared-flight-4ac882f/
+```
+
+Manifest共605行，文件自身SHA256为
+`c669317060bdc6260870b572f8154c3d96bd7c3a09790fd7e827a4bdb45cc892`。
+该run为clean、零请求错误、exact，普通三级roundtrip通过。raw事件实际证明两个请求同时进入
+队列：第一个创建8-block job，第二个以consumer加入同一job；随后只有一次8-block SSD load、
+两个`promotion_job_completed`、一个`consumer_count=2`的flight completion和一次完整
+8-block GPU load。两个client均为128 cached tokens且同边界exact，第二个在GPU恢复后正常结束。
+
+失败根因是外层evaluator的两项假阴性，不是已证实的数据面故障：
+
+1. 只识别`client`/`cmpl-client`，未识别实际
+   `cmpl-{client}-0-{8hex}`，有效manager事件被全部过滤；
+2. 强制每个consumer重复H2D；实际第二consumer可直接复用第一个刚恢复的GPU/APC block。
+
+本地修复严格解析request wrapper，并改为至少一个consumer完成flight后的完整GPU恢复；其余
+consumer仍须完成同job、同边界exact、在恢复后正常结束并归类为GPU-resident reuse，不另算
+external transfer/hit。首轮工件仍是failed诊断证据，修复后只能再重跑一次shared-flight，
+不得继续partial-prefix。
+
+## Shared-flight本地证据合同检查点
+
+当前结果提交进一步闭合了首次诊断暴露的判定合同：
+
+- 严格支持当前vLLM manager的`cmpl-{client}-0-{8hex}` wrapper，并保持一对一映射，拒绝
+  前缀碰撞或格式外后缀；
+- 每个shared job只允许一个successful flight终态；第二条successful事件即使
+  `consumer_count`冲突也不能被过滤或覆盖；
+- 每个job精确绑定一个完整SSD load、flight key集合和全部job×consumer完成矩阵，检查
+  load→job completion→flight→GPU的因果顺序；
+- 至少一个consumer必须以完整key集合真实恢复到GPU；未产生第二次H2D的consumer只可在该
+  恢复完成后结束，并明确归类为GPU-resident reuse，不能增加external transfer/hit；
+- GPU completion的key、block和token三账必须与canonical schema-v2 request ledger边界一致，
+  run级physical external tokens必须覆盖直接GPU恢复量；service顶层兼容计数不再是权威源，
+  且必须与ledger一致；
+- 重复、未知、部分或跨job拼接的完成事件，以及最终promotion状态泄漏，均不能通过。
+
+本地验证：
+
+```text
+python -m pytest tests/test_saver/test_native_data_gates.py -q
+# 83 passed
+
+python -m pytest tests/test_saver -q
+# 659 passed
+
+python -m compileall -q experiments/run_native_data_gates.py \
+  tests/test_saver/test_native_data_gates.py
+git diff --check
+# 均通过
+```
+
+已将首次原生工件的`single_result.json`和raw metrics复制到本地ignored临时目录并用新判定器
+离线重放，结果为`passed`：direct consumer为`shared_recovery-0`，GPU-resident reuse
+consumer为`shared_recovery-1`，canonical/reported/direct GPU token均为128，无失败检查。
+该离线结果证明判定器能解释原始事件，仍不替代结果提交上的原生重跑。
+
+独立auditor依次发现并推动闭合了重复flight终态、GPU block/token对账和冗余计数源分裂
+三项P2；最终定向复核确认其余相关项无未闭合P0/P1/P2。
+
 ## 停止条件与下一步
 
 1. 实现和persistence已形成可回溯提交并推送`gzy`。
-2. 下一条唯一任务是提交并在新clean commit只重跑`expected-ssd-fault`三个安全hook。
-3. fault通过后才依次运行一个`shared-flight`和一个`partial-prefix`。
+2. expected-fault已在`4ac882f`通过，禁止重复运行。
+3. shared-flight本地回归和审计已完成；下一条唯一任务是提交、推送，然后在新commit的
+   clean detached worktree只重跑一次`shared-flight`；通过后才运行`partial-prefix`。
 4. 以上全部通过后只运行一次锁定v2 trace低压力connectivity。
 5. 任一原生门禁失败立即停止后续步骤、保留工件并回到根因修复；禁止转入最终性能测试。

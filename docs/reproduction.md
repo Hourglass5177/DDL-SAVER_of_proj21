@@ -512,8 +512,10 @@ python experiments/run_native_data_gates.py \
 
 runner会保留普通`--require-offload-roundtrip`，因此进程可按预期非零退出，但只允许相应`ssd_store_failures=0`或`ssd_load_failures=0`谓词失败；其余完整物理往返、exact和run identity必须成立。restart store批次允许部分成功，失败事件中已完成的`completed_key_ids`仍可构成故障发生后未受影响的物理链，真正failed/resource-skipped key不得冒充成功。load是staged all-or-nothing；`load-cancel`使用专用两轮压力，第一次取消后必须exact fail-open，第二轮重放同一有界压力工作集再次逐出同一target，并要求整组被取消key随后以同一job/consumer血缘和相同集合完成successful SSD load→GPU completion。故障key还要证明在合法重试前未被发布为resident/store/external hit。故障注入和该专用workload都强制标记为diagnostic-only，并禁止与smoke、trace-pair、消融或非专用workload组合；不能只看到注入异常、全局external token或最终一次exact就写成门禁通过或性能结论。
 
-`shared-flight`要求同边界并发请求、唯一物理读和最后一个正常`request_finished`后的
-promotion/staging零状态；严格partial-prefix使用真实token-ID prompt，执行“一块primer、
+`shared-flight`要求同边界并发请求、唯一物理读、每个consumer完成同一flight，并至少有一个
+consumer在flight后把完整shared key集合真实恢复到GPU；其他consumer可复用刚恢复的GPU/APC
+块，但必须在该恢复后正常结束，且不得另算一次external transfer/hit。最后一个正常
+`request_finished`后promotion/staging必须归零。严格partial-prefix使用真实token-ID prompt，执行“一块primer、
 同边界GPU reference、三级压力、同full prompt恢复”，并要求manager lookup顺序位置与GPU
 实际完成位置一致。统一入口如下：
 

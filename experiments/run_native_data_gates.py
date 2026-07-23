@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import traceback
@@ -662,9 +663,15 @@ def _service_gate_client_facts(
 def _request_id_matches(manager_request_id: object, client_request_id: object) -> bool:
     manager_id = str(manager_request_id or "")
     client_id = str(client_request_id or "")
+    if not client_id:
+        return False
+    if manager_id in {client_id, f"cmpl-{client_id}"}:
+        return True
     return bool(
-        client_id
-        and manager_id in {client_id, f"cmpl-{client_id}"}
+        re.fullmatch(
+            rf"cmpl-{re.escape(client_id)}-0-[0-9a-fA-F]{{8}}",
+            manager_id,
+        )
     )
 
 
@@ -1094,13 +1101,28 @@ def _evaluate_shared_flight(
             for request_id in recovery_ids
         )
     ]
+    successful_flight_events_by_job: dict[int, list[dict[str, Any]]] = {}
+    for event in events:
+        if (
+            event.get("event") == "promotion_flight_completed"
+            and event.get("success") is True
+            and event.get("job_id") is not None
+        ):
+            successful_flight_events_by_job.setdefault(
+                int(event["job_id"]), []
+            ).append(event)
+    qualified_flight_events_by_job = {
+        job_id: [
+            event
+            for event in job_events
+            if int(event.get("consumer_count", 0) or 0) >= 2
+        ]
+        for job_id, job_events in successful_flight_events_by_job.items()
+    }
     flights = {
-        int(event["job_id"]): event
-        for event in events
-        if event.get("event") == "promotion_flight_completed"
-        and event.get("success") is True
-        and event.get("job_id") is not None
-        and int(event.get("consumer_count", 0) or 0) >= 2
+        job_id: job_events[0]
+        for job_id, job_events in qualified_flight_events_by_job.items()
+        if job_events
     }
     candidate_ids = {int(event["job_id"]) for event in joins} & set(flights)
     shared_job_ids = {
@@ -1113,20 +1135,71 @@ def _evaluate_shared_flight(
             if int(join["job_id"]) == job_id
         )
     }
+    duplicate_shared_flight_job_ids = {
+        job_id
+        for job_id in shared_job_ids
+        if len(successful_flight_events_by_job[job_id]) != 1
+    }
     shared_keys = {
         key
         for job_id in shared_job_ids
         for key in _key_ids(flights[job_id], "completed_key_ids")
     }
+    flight_key_sets = {
+        job_id: frozenset(
+            _key_ids(flights[job_id], "completed_key_ids")
+        )
+        for job_id in shared_job_ids
+    }
+    flight_key_geometry_valid = bool(flight_key_sets) and all(
+        key_set
+        and int(flights[job_id].get("blocks", 0) or 0) == len(key_set)
+        for job_id, key_set in flight_key_sets.items()
+    )
     consumer_manager_ids = {
         str(request_id)
         for job_id in shared_job_ids
         for request_id in flights[job_id].get("consumer_request_ids", [])
     }
-    consumer_ids_match = bool(consumer_manager_ids) and all(
-        any(_request_id_matches(manager_id, client_id) for manager_id in consumer_manager_ids)
-        for client_id in recovery_ids
-    ) and len(consumer_manager_ids) == len(recovery_ids)
+    consumer_ids_match = bool(consumer_manager_ids) and (
+        len(consumer_manager_ids) == len(recovery_ids)
+        and all(
+            sum(
+                _request_id_matches(manager_id, client_id)
+                for manager_id in consumer_manager_ids
+            )
+            == 1
+            for client_id in recovery_ids
+        )
+        and all(
+            sum(
+                _request_id_matches(manager_id, client_id)
+                for client_id in recovery_ids
+            )
+            == 1
+            for manager_id in consumer_manager_ids
+        )
+    )
+    flight_consumer_lists_valid = all(
+        (
+            isinstance(flights[job_id].get("consumer_request_ids"), list)
+            and len(flights[job_id].get("consumer_request_ids", []))
+            == int(flights[job_id].get("consumer_count", 0) or 0)
+            == len(recovery_ids)
+            and len(set(flights[job_id].get("consumer_request_ids", [])))
+            == len(recovery_ids)
+            and {
+                client_id
+                for manager_id in flights[job_id].get(
+                    "consumer_request_ids", []
+                )
+                for client_id in recovery_ids
+                if _request_id_matches(manager_id, client_id)
+            }
+            == recovery_ids
+        )
+        for job_id in shared_job_ids
+    )
     physical_counts: dict[str, int] = {}
     load_events: list[dict[str, Any]] = []
     for event in events:
@@ -1140,16 +1213,41 @@ def _evaluate_shared_flight(
         load_events.append(event)
         for key in _key_ids(event, "completed_key_ids"):
             physical_counts[key] = physical_counts.get(key, 0) + 1
+    load_events_by_job = {
+        job_id: [
+            event
+            for event in load_events
+            if int(event["job_id"]) == job_id
+        ]
+        for job_id in shared_job_ids
+    }
+    load_matches_flight_per_job = bool(load_events_by_job) and all(
+        len(job_loads) == 1
+        and frozenset(_key_ids(job_loads[0], "completed_key_ids"))
+        == flight_key_sets[job_id]
+        and int(job_loads[0].get("completed_blocks", 0) or 0)
+        == len(flight_key_sets[job_id])
+        and int(job_loads[0].get("completed_bytes", 0) or 0) > 0
+        for job_id, job_loads in load_events_by_job.items()
+    )
     causal_load = bool(load_events) and all(
         0 < int(event.get("timestamp_ns", 0) or 0)
         <= int(flights[int(event["job_id"])].get("timestamp_ns", 0) or 0)
         for event in load_events
+    )
+    last_flight_ns = max(
+        (
+            int(flights[job_id].get("timestamp_ns", 0) or 0)
+            for job_id in shared_job_ids
+        ),
+        default=0,
     )
     gpu_events = [
         event
         for event in events
         if event.get("event") == "promotion_gpu_load_completed"
         and event.get("success") is True
+        and int(event.get("timestamp_ns", 0) or 0) >= last_flight_ns > 0
         and any(
             _request_id_matches(event.get("request_id"), request_id)
             for request_id in recovery_ids
@@ -1163,14 +1261,38 @@ def _evaluate_shared_flight(
         ]
         for client_id in recovery_ids
     }
+    gpu_observed_ids = {
+        client_id
+        for client_id, request_events in gpu_by_client.items()
+        if request_events
+    }
     gpu_completed_ids = {
         client_id
         for client_id, request_events in gpu_by_client.items()
-        if any(
+        if len(request_events) == 1
+        and all(
             set(_key_ids(event, "completed_key_ids")) == shared_keys
             for event in request_events
         )
     }
+    expected_gpu_tokens = int(reference.get("cached_tokens", 0) or 0)
+    reported_reference_cached_tokens = int(
+        service.get("reference_cached_tokens", 0) or 0
+    )
+    direct_gpu_tokens = sum(
+        int(event.get("tokens", 0) or 0)
+        for client_id in gpu_completed_ids
+        for event in gpu_by_client[client_id]
+    )
+    gpu_completion_counters_valid = bool(gpu_completed_ids) and all(
+        int(event.get("blocks", 0) or 0) == len(shared_keys)
+        and int(event.get("tokens", 0) or 0) == expected_gpu_tokens > 0
+        for client_id in gpu_completed_ids
+        for event in gpu_by_client[client_id]
+    )
+    external_tokens_cover_direct_gpu = int(
+        result.get("saver", {}).get("external_hit_tokens", 0) or 0
+    ) >= direct_gpu_tokens > 0
     job_completion_events = [
         event
         for event in events
@@ -1178,19 +1300,33 @@ def _evaluate_shared_flight(
         and event.get("success") is True
         and event.get("job_id") is not None
         and int(event["job_id"]) in shared_job_ids
-        and any(
-            _request_id_matches(event.get("request_id"), request_id)
-            for request_id in recovery_ids
-        )
     ]
-    job_completed_ids = {
-        client_id
+    expected_job_consumer_pairs = {
+        (job_id, client_id)
+        for job_id in shared_job_ids
         for client_id in recovery_ids
-        if any(
-            _request_id_matches(event.get("request_id"), client_id)
+    }
+    job_completed_pairs = {
+        (int(event["job_id"]), client_id)
+        for event in job_completion_events
+        for client_id in recovery_ids
+        if _request_id_matches(event.get("request_id"), client_id)
+    }
+    job_completion_matrix_valid = (
+        bool(expected_job_consumer_pairs)
+        and job_completed_pairs == expected_job_consumer_pairs
+        and len(job_completion_events) == len(expected_job_consumer_pairs)
+        and all(
+            sum(
+                _request_id_matches(event.get("request_id"), client_id)
+                for client_id in recovery_ids
+            )
+            == 1
+            and int(event.get("blocks", 0) or 0)
+            == len(flight_key_sets[int(event["job_id"])])
             for event in job_completion_events
         )
-    }
+    )
     job_completion_causal = bool(job_completion_events) and all(
         any(
             int(load.get("job_id")) == int(event.get("job_id"))
@@ -1205,6 +1341,18 @@ def _evaluate_shared_flight(
         (int(event.get("timestamp_ns", 0) or 0) for event in gpu_events),
         default=0,
     )
+    gpu_resident_reuse_ids = recovery_ids - gpu_observed_ids
+    finished_after_gpu_ids = {
+        client_id
+        for client_id in recovery_ids
+        if any(
+            event.get("event") == "promotion_state_snapshot"
+            and event.get("trigger") == "request_finished"
+            and _request_id_matches(event.get("request_id"), client_id)
+            and int(event.get("timestamp_ns", 0) or 0) >= last_gpu_ns > 0
+            for event in events
+        )
+    }
     final_state = _latest_finished_state(
         events,
         recovery_ids,
@@ -1247,6 +1395,10 @@ def _evaluate_shared_flight(
                 service.get("same_boundary_exact") is True
                 and _client_same_boundary(reference, recovery)
             ),
+            "reference_cached_tokens_match_canonical_ledger": (
+                expected_gpu_tokens > 0
+                and reported_reference_cached_tokens == expected_gpu_tokens
+            ),
             "overlapping_requests>=2": int(
                 service.get("concurrent_request_count", 0) or 0
             )
@@ -1254,19 +1406,36 @@ def _evaluate_shared_flight(
             >= 2,
             "waiter_joined_existing_flight": bool(shared_job_ids),
             "waiter_join_precedes_flight_completion": bool(shared_job_ids),
-            "flight_consumers_match_client_requests": consumer_ids_match,
-            "request_job_completions_match_consumers": (
-                job_completed_ids == recovery_ids
+            "one_successful_flight_completion_per_job": (
+                not duplicate_shared_flight_job_ids
             ),
+            "flight_consumers_match_client_requests": consumer_ids_match,
+            "flight_consumer_lists_well_formed": flight_consumer_lists_valid,
+            "request_job_completion_matrix": job_completion_matrix_valid,
             "request_job_completion_causality": job_completion_causal,
             "shared_physical_keys_identified": bool(shared_keys),
+            "flight_key_geometry_valid": flight_key_geometry_valid,
+            "load_matches_flight_per_job": load_matches_flight_per_job,
             "one_physical_read_per_shared_key": (
                 set(physical_counts) == shared_keys
                 and all(count == 1 for count in physical_counts.values())
             ),
             "physical_ssd_load_precedes_flight_completion": causal_load,
-            "every_consumer_completed_same_keys_on_gpu": (
-                gpu_completed_ids == recovery_ids
+            "shared_keys_restored_to_gpu_after_flight": (
+                bool(gpu_completed_ids)
+                and gpu_completed_ids <= recovery_ids
+            ),
+            "all_observed_gpu_completions_cover_exact_shared_keys_once": (
+                gpu_observed_ids == gpu_completed_ids
+            ),
+            "gpu_completion_counters_match_cache_boundary": (
+                gpu_completion_counters_valid
+            ),
+            "external_tokens_cover_direct_gpu_restores": (
+                external_tokens_cover_direct_gpu
+            ),
+            "gpu_resident_reuse_consumers_finished_after_restore": (
+                gpu_resident_reuse_ids <= finished_after_gpu_ids
             ),
             "competition_or_cancel_outcomes_valid": not invalid_competition,
             "final_promotion_state_at_baseline": _state_is_zero(final_state),
@@ -1279,16 +1448,52 @@ def _evaluate_shared_flight(
             "shared_job_ids": sorted(shared_job_ids),
             "shared_key_ids": sorted(shared_keys),
             "physical_key_read_counts": dict(sorted(physical_counts.items())),
+            "flight_key_ids_by_job": {
+                str(job_id): sorted(key_set)
+                for job_id, key_set in sorted(flight_key_sets.items())
+            },
+            "load_key_ids_by_job": {
+                str(job_id): [
+                    sorted(_key_ids(event, "completed_key_ids"))
+                    for event in job_loads
+                ]
+                for job_id, job_loads in sorted(load_events_by_job.items())
+            },
             "candidate_job_ids": sorted(candidate_ids),
+            "duplicate_shared_flight_job_ids": sorted(
+                duplicate_shared_flight_job_ids
+            ),
             "consumer_request_ids": sorted(recovery_ids),
             "consumer_manager_request_ids": sorted(consumer_manager_ids),
-            "gpu_completed_request_ids": sorted(gpu_completed_ids),
-            "job_completed_request_ids": sorted(job_completed_ids),
+            "direct_external_gpu_consumer_ids": sorted(gpu_completed_ids),
+            "gpu_event_consumer_ids": sorted(gpu_observed_ids),
+            "gpu_resident_reuse_consumer_ids": sorted(gpu_resident_reuse_ids),
+            "finished_after_gpu_request_ids": sorted(finished_after_gpu_ids),
+            "expected_gpu_tokens_per_direct_consumer": (
+                expected_gpu_tokens or None
+            ),
+            "reported_reference_cached_tokens": (
+                reported_reference_cached_tokens or None
+            ),
+            "direct_gpu_tokens": direct_gpu_tokens,
+            "expected_job_consumer_pairs": [
+                [job_id, client_id]
+                for job_id, client_id in sorted(expected_job_consumer_pairs)
+            ],
+            "job_completed_pairs": [
+                [job_id, client_id]
+                for job_id, client_id in sorted(job_completed_pairs)
+            ],
             "final_state_request_id": final_state.get("request_id"),
             "final_state": final_state,
             "invalid_competition_events": [
                 event.get("event") for event in invalid_competition
             ],
+            "reuse_path_boundary": (
+                "direct_external_gpu consumers have physical SAVER GPU-load "
+                "evidence; gpu_resident_reuse consumers are not counted as "
+                "additional external transfers or physical hits"
+            ),
             "service_gate_evidence": service,
         },
     )
