@@ -565,14 +565,83 @@ def test_load_cancel_command_uses_two_recovery_diagnostic_workload(tmp_path):
     assert "--require-offload-roundtrip" in command
 
 
-def test_missing_fault_hooks_are_explicitly_unsupported():
-    assert FAULT_CASES["short-write"]["execution_supported"] is False
-    assert FAULT_CASES["queue-saturation"]["hook"] is None
+def test_new_service_safe_fault_hooks_are_registered():
+    assert FAULT_CASES["short-write"]["hook"] == "short_write_after_partial"
+    assert FAULT_CASES["short-write"]["execution_supported"] is True
+    assert FAULT_CASES["queue-saturation"]["hook"] == "queue_saturation"
+    assert FAULT_CASES["queue-saturation"]["execution_supported"] is True
+    assert FAULT_CASES["queue-saturation"]["expected_runner_nonzero"] is False
+
+
+def test_unsafe_crash_hook_remains_explicitly_unsupported():
+    assert FAULT_CASES["crash-reconciliation"]["execution_supported"] is False
     result = _unsupported("fault", "no safe hook")
 
     assert result["status"] == "unsupported"
     assert result["value"] is None
     assert result["unit"] == "N/A"
+
+
+def test_expected_short_write_rejects_publication_before_retry():
+    events = [
+        _event(
+            "ssd_store_complete",
+            success=False,
+            failure_code="short_write",
+            attempted_key_ids=["failed"],
+            completed_key_ids=[],
+            resource_skipped_key_ids=[],
+            completed_blocks=0,
+            timestamp_ns=5,
+        ),
+        _event(
+            "ssd_store_published",
+            success=True,
+            key_id="failed",
+            timestamp_ns=4,
+        ),
+        *_roundtrip_events(),
+    ]
+
+    judged = _evaluate_expected_fault(
+        "short-write",
+        _result(expected_gate_failure="ssd_store_failures=0"),
+        events,
+    )
+
+    assert judged["passed"] is False
+    assert "fault_keys_not_reported_physical_store" in judged["failed_checks"]
+
+
+def test_expected_queue_saturation_is_resource_skip_not_store_failure():
+    events = [
+        _event(
+            "ssd_store_complete",
+            success=True,
+            failure_code="write_backpressure",
+            attempted_key_ids=["skipped"],
+            completed_key_ids=[],
+            resource_skipped_key_ids=["skipped"],
+            completed_blocks=0,
+            timestamp_ns=5,
+        ),
+        *_roundtrip_events(),
+    ]
+
+    judged = _evaluate_expected_fault(
+        "queue-saturation",
+        _result(),
+        events,
+        {
+            "resource_skipped_key_counts": {
+                "ssd_store_complete": 1,
+            }
+        },
+    )
+
+    assert judged["passed"] is True
+    assert judged["checks"]["ordinary_gate_matches_expected_fault_semantics"] is True
+    assert judged["evidence"]["resource_skipped_key_ids"] == ["skipped"]
 
 
 def test_expected_enospc_requires_resource_skip_and_no_publication():

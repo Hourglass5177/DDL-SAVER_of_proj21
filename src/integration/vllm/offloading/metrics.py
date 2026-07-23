@@ -11,7 +11,7 @@ from statistics import mean
 from pathlib import Path
 from typing import Any
 
-from src.runtime.artifacts import load_jsonl_objects
+from src.saver.telemetry.jsonl import load_jsonl_objects
 
 
 _SSD_PHASE_FIELDS = {

@@ -25,7 +25,10 @@ SAVEROffloadingSpec（仓库外加载）
 run-scoped process-sharded JSONL metrics
 ```
 
-主入口是`--connector-mode saver-offload`，实现位于`src/integration/vllm/offloading/`。旧`SAVERConnectorV2`只保留为`saver-v2-legacy`兼容和历史回归，不再作为新增数据面功能的落点，也明确拒绝已经退休的运行时压缩配置。量化与质量算法保留在`src/saver/compression/`，但不是服务能力。
+唯一主入口是`--connector-mode saver-offload`，实现位于
+`src/integration/vllm/offloading/`。旧`SAVERConnector`/`SAVERConnectorV2`及其runtime、
+payload和storage数据面已从活跃源码退休，历史由Git与progress保留。量化与质量算法保留在
+`src/saver/compression/`，但不是在线服务能力。
 
 ## 数据所有权
 
@@ -42,9 +45,9 @@ run-scoped process-sharded JSONL metrics
 - `run`用于单服务、run-scoped的可重建冷层，不承诺进程/主机故障后的复用。启动时创建并截断一个按完整block定长分槽的预分配slab，slot header保存key、group、长度和CRC32，catalog只在本进程内发布；条带worker使用`pwritev/preadv`批量处理任务，避免每个block创建文件、rename和提交SQLite。服务结束后该slab可直接删除，不能跨重启复用。
 - `restart`用于跨服务复用和故障门禁；使用BLAKE2b-128，每个payload先`fdatasync`，同一批次按目录合并`fsync`，再批量提交索引，并要求稳定hash seed和完整namespace身份。
 
-restart文件头记录schema、namespace、内容键、group、payload长度、checksum算法/值和effective codec；run slot header记录足以拒绝错key、错group、截断和checksum不符的数据。checksum算法进入namespace身份。两种模式的load都保留完整块、checksum和job级staged all-or-nothing CPU commit；`run`降低的是故障持久性、独立文件事务和密码学摘要强度，不是数据校验或命中门禁。算法或namespace不匹配必须拒绝，run payload不得作为restart复用证据。
+restart文件头记录schema、namespace、内容键、group、payload长度、checksum算法/值和effective codec；run slot header记录足以拒绝错key、错group、截断和checksum不符的数据。checksum算法和codec身份进入namespace。namespace schema变化会安全失效可重算的旧root；identity-v0 decoder只供显式迁移或格式诊断，活跃tier不会把identity-v1新对象继续发布到缺少codec身份的v0 root。两种模式的load都保留完整块、checksum和job级staged all-or-nothing CPU commit；`run`降低的是故障持久性、独立文件事务和密码学摘要强度，不是数据校验或命中门禁。算法或namespace不匹配必须拒绝，run payload不得作为restart复用证据。
 
-SSD执行器把load/store拆成有界任务，读写worker按当前进程CPU affinity自动定容；读worker优先恢复、写worker优先降级，空闲时可以跨队列steal。store直接对被vLLM ref count保护的共享CPU行计算checksum并写入，不复制整块Python `bytes`。run按一个job的全部条带完成后一次发布内存catalog，任一条带失败则该run job不发布并归还全部slot。restart按完整key独立执行临时文件、原子rename、目录同步和索引/catalog发布；一个批次可以部分成功，`completed_key_ids`只能包含已完成rename/index/catalog发布的key，不能把未发布key计入物理store。任务、读/写job、待读/写bytes均有硬上限；超过写预算只产生可审计的resource-skipped，不能无界排队。
+SSD执行器把load/store拆成有界任务，worker按当前进程CPU affinity自动定容并共享全局load优先级；只要存在读取任务，任何worker都先服务恢复，但单个worker最多连续处理有界数量的load后必须给等待中的write一次机会，避免持续读流永久饿死紧急降级。store直接对被vLLM ref count保护的共享CPU行计算checksum并写入，不复制整块Python `bytes`。run按一个job的全部条带完成后一次发布内存catalog，任一条带失败则该run job不发布并归还全部slot。restart按完整key独立执行临时文件、原子rename、目录同步和索引/catalog发布；一个批次可以部分成功，`completed_key_ids`只能包含已完成rename/index/catalog发布的key，不能把未发布key计入物理store。任务、读/写job、待读/写bytes均有硬上限；超过写预算只产生可审计的resource-skipped，不能无界排队。
 
 并发store先把key严格分为`existing`、`pending`和`new`。restart和run都不重复写另一个job已经
 持有的pending key，但同一批次的new key仍可正常提交；完成事件分别发布
@@ -111,12 +114,15 @@ adaptive内置引擎对超出本owner窗口的tail是由`token_start`和`request
 拒绝。该区间不再逐块构造完整feature和写重复JSON，而是返回相同的逐key sticky decision，
 同时发布一个带`decision_count`、逻辑/物理block数和token范围的批量`policy_decision`。聚合器
 按`decision_count`恢复逻辑计数；自定义策略引擎不走此快路径，防止绕过队友的新决策逻辑。
+请求在尚未形成第一个完整block、因而还没有canonical key时就登记为活跃；结束或reset时
+必须对称清除，避免前台请求预算把真实压力误判为空闲。SSD成本学习使用worker实际执行时钟，
+submit到scheduler迟轮询的生命周期延迟只保留为用户可见指标，不能污染后续准入。
 
 namespace至少包含模型ID、显式revision、解析后的HuggingFace commit、模型配置摘要、可选权重指纹、tokenizer、RoPE、KV groups、dtype、block几何、并行拓扑、vLLM/LMCache版本、prefix hash算法、Python hash seed身份和SSD持久化模式。可变本地权重目录应使用`--saver-model-fingerprint`提供不可变身份。显式`--saver-ssd-root`表示跨服务restart模式，runner在server进程启动前固定`PYTHONHASHSEED`；没有稳定seed的随机Python hash只能用于run-scoped目录，不能复用旧索引。
 
-读任务、写任务和待写字节分别设置上限。写侧超过上限时，不阻塞vLLM CPU父任务，而是将尚未存在的SSD backing记为`resource_skipped`并允许后续重算；已存在的重复key保持resident。该路径不是I/O失败，也不产生physical store或external hit。读取队列饱和则返回失败，由tiering生命周期fail-open重算。deferred manager额外限制同时在飞的background backing job；只要存在promotion/SSD read就不启动新写，非urgent写还必须等待活跃前台请求数落入预算。urgent backing可以解开CPU逐出，但仍服从读优先和在飞写上限。
+读任务、写任务和待写字节分别设置上限。写侧超过上限时，不阻塞vLLM CPU父任务，而是将尚未存在的SSD backing记为`resource_skipped`并允许后续重算；已存在的重复key保持resident。该路径不是I/O失败，也不产生physical store或external hit。读取队列饱和则返回失败，由tiering生命周期fail-open重算。deferred manager额外限制同时在飞的background backing job；只要存在promotion/SSD read就不启动新写，非urgent写还必须等待活跃前台请求数落入预算。urgent backing可以解开CPU逐出，但仍服从全局读优先、有界公平和在飞写上限。
 
-普通run默认使用deferred backing：GPU→CPU成功后先让完整块在CPU可用，CPU超过高水位时只维持“已落SSD且可安全逐出”的滚动储备；储备目标结合CPU比例、已backed/inflight块和近期store burst的有界EWMA，burst贡献最多扩展到受限窗口并持续衰减，避免一次长请求永久抬高后台写目标。真正需要逐出未备份块时，replacement先请求urgent backing并原子返回deferred，绝不先丢数据；连续两次资源失败后才fail-open丢弃并允许以后重算。显式跨服务SSD root和corruption门禁默认使用eager backing，保证服务停止前已发布完整持久副本。`tier_stress`持续制造CPU逐出时，大部分被接纳块最终仍应写SSD；deferred减少的是尚未面临逐出的驻留块写放大，不会回避三级链路。
+普通run默认使用deferred backing：GPU→CPU成功后先让完整块在CPU可用，CPU超过高水位时只维持“已落SSD且可安全逐出”的滚动储备；储备目标结合CPU比例、已backed/inflight块和近期store burst的有界EWMA，并钳制到SSD物理容量。一次由低压跨越高水位只创建有限pressure episode信用；没有净储备增长时信用会耗尽并停止非紧急写，直到压力回落后才重置，避免持续高压形成无限写循环。候选按完整逻辑block及其全部预期KV group原子进入单步字节预算，缺group或整组超过硬上限时整体延后，不能写半组制造不可恢复状态。真正需要逐出未备份块时，replacement先请求urgent backing并原子返回deferred，绝不先丢数据；连续两次资源失败后才fail-open丢弃并允许以后重算。显式跨服务SSD root和corruption门禁默认使用eager backing，保证服务停止前已发布完整持久副本。`tier_stress`持续制造CPU逐出时，大部分被接纳块最终仍应写SSD；deferred减少的是尚未面临逐出的驻留块写放大，不会回避三级链路。
 
 ## MLT与fallback
 
@@ -217,17 +223,23 @@ clean原生Linux证据已分别完成：`9471389`记录三运行跨服务持久�
 
 历史clean提交`60426bc`的原生`auto` strict运行完成双向MLT、三级物理闭环、128 external tokens和exact recovery；`multi_round`完成712次Ghost/FTRL更新，access/reuse/complete/recency等核心信号非零。ENOSPC、publish后index前错误和load commit前取消也形成了当时提交上的定点工件。此处不固定随代码增长会过时的单元测试数量；当前测试命令和最新证据索引分别以`docs/reproduction.md`和`docs/analysis/README.md`为准。
 
-仍未完成的原生合同包括：服务级重叠shared-flight、真实crash/short-write/queue saturation、部分prefix、NVMe长压、多模型/非标准KV group、多GPU/TP/PP及正式性能矩阵。当前整改顺序和停止条件见`docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md`。
+当前clean原生证据已覆盖旧有预期故障hook、服务级重叠shared-flight、受控LRU下的部分prefix
+恢复和锁定v2 trace低压力连通性。本轮short-write与queue saturation hook已通过本地回归但
+尚未形成当前clean commit的原生证据；仍未完成的原生合同还包括真实crash、NVMe长压、
+多模型/非标准KV group、多GPU/TP/PP及正式性能矩阵。当前收尾顺序
+和停止条件见`docs/analysis/2026-07-24-repository-closeout-execution-plan.md`。
 
 2026-07-22工作树新增run slab、条带I/O、共享promotion flight、取消/迟到完成治理、受限
 部分前缀、backing储备平滑、公平LRU、正式trace v2、exact replay、reuse ledger和scorecard。
-当前共享工作树已完成本地完整单元回归、compileall和diff-check，并离线物化一份generator v6
-的high-burst正式trace bundle；尚未在本轮最终clean commit上运行原生Linux三级资格、故障
-矩阵或正式长trace服务矩阵。因此本文只描述实现合同和本地证据，不据此宣称吞吐、goodput、
-SLO、命中率、上下文扩展或系统开销已经改善。
+随后clean原生提交已完成三级、restart/corruption、已有安全故障hook、shared-flight、
+partial-prefix和一次低压力v2 trace连通性资格。该trace的SLO和阶段性退化仍未完成性能整改，
+且最终clean提交尚未统一重跑MLT三模式；因此这些结果仍不构成吞吐、goodput、命中率、
+上下文扩展或系统开销改善结论。
 
 ## 第三方边界
 
 - vLLM：Apache-2.0；使用built-in `OffloadingConnector`、公开`OffloadingSpec`和canonical KV offload API，未复制或修改vLLM源码。
 - LMCache：Apache-2.0；只调用已安装包的`multi_layer_kv_transfer`和布局工具，衍生适配文件保留来源说明。
+- LMCache能力采用选择性复用，SAVER保留策略、promotion、SSD事务和指标所有权；完整
+  make/buy/reuse决策见`docs/lmcache-integration-boundary.md`。
 - 逐文件归属、版本和许可证见`third_party/README.md`及`docs/references/README.md`。

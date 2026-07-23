@@ -4,11 +4,14 @@
 
 - 分支：`gzy`
 - 已推送起点：`4ac882ffd54091fc05edf45dddefcf72dec472c0`
-- 结果提交：本文件所在提交
-- 当前状态：shared-flight证据合同已完成本地实现、回归、真实工件离线重放和独立终审；
-  等待结果提交上的一次原生shared-flight重跑
+- 结果提交：`e46527a`文档收敛提交；P6最终功能证据分别位于`40e0695`、`4ac882f`、
+  `da52219`和`8c01b26`
+- 当前状态：P6范围内已完成。expected-fault、shared-flight、修复后的partial-prefix和
+  唯一一次锁定v2 trace低压力connectivity均已在clean原生Linux环境完成；本文件前半部分
+  保留失败诊断和修复过程，后半部分记录最终通过证据
 - 已有云端clean worktree：`/root/proj21-p6-4ac882f`
-- 当前canonical handoff：本文件；后续关键节点继续原地更新，不新建并行“当前状态”
+- 本文件是P6历史canonical handoff；2026-07-24之后的仓库收尾使用
+  `2026-07-24-repository-closeout.md`
 - 长期计划：`docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md`
 
 本轮只运行最小、高信息量的原生功能门禁。最终性能矩阵、goodput、容量边界、策略/压缩

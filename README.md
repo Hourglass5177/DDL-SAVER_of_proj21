@@ -5,7 +5,7 @@
 
 本项目面向2026年全国大学生计算机系统能力大赛操作系统设计赛OS功能挑战赛道`proj21`：面向AI推理负载的异构存储管理系统优化。
 
-当前代码能力、证据边界和后续原生门禁以[仓库收敛与门禁计划](docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md)、[决赛高级计划](docs/advanced_plan.md)和[复现说明](docs/reproduction.md)为准。提交`8c01b26`及其前置提交已完成新一轮原生Linux故障、并发恢复、部分prefix和锁定v2 trace最小资格；这些功能证据不构成正式性能收益、多模型或多拓扑证据，最终矩阵仍被冻结。
+当前代码能力、证据边界和后续原生门禁以[仓库收尾执行计划](docs/analysis/2026-07-24-repository-closeout-execution-plan.md)、[决赛高级计划](docs/advanced_plan.md)和[复现说明](docs/reproduction.md)为准。提交`8c01b26`及其前置提交已完成新一轮原生Linux故障、并发恢复、部分prefix和锁定v2 trace最小资格；这些功能证据不构成正式性能收益、多模型或多拓扑证据，最终矩阵仍被冻结。
 
 **队伍名：** MustSaveDDL，华中科技大学
 
@@ -31,7 +31,11 @@ DDL-SAVER围绕这个要求实现了四个核心能力：
 - 策略接口：通过`PolicySignals`/`SAVERDecision`请求准入、保护、驱逐和降级；策略收益尚未形成正式结论。
 - 数据面优化：复用vLLM canonical shared offload region，以能力门禁接入已安装LMCache提供的`multi_layer_kv_transfer`，并使用有界staging池与安全fallback。
 
-当前主线是`src/integration/vllm/offloading/`中的`SAVEROffloadingSpec`，runner模式为`saver-offload`。它复用vLLM公开的canonical CPU offload和tiering生命周期，自研完整块SSD后端、命名空间、准入/替换适配和run-scoped telemetry，并以LMCache的`multi_layer_kv_transfer`作为能力门禁优化。旧`SAVERConnectorV2`仅保留为显式`saver-v2-legacy`历史正确性回归，不再承接新的数据面功能；旧运行时压缩入口已经退休并明确拒绝配置。
+当前唯一主线是`src/integration/vllm/offloading/`中的`SAVEROffloadingSpec`，runner模式为
+`saver-offload`。它复用vLLM公开的canonical CPU offload和tiering生命周期，自研完整块SSD
+后端、命名空间、准入/替换适配和run-scoped telemetry，并以LMCache的
+`multi_layer_kv_transfer`作为能力门禁优化。旧`SAVERConnector`/`SAVERConnectorV2`数据面
+已从活跃源码和CLI退休；历史实现、测试结论与归属保留在Git和阶段报告中。
 
 ## 2.赛题分析和相关资料调研
 
@@ -53,7 +57,7 @@ DDL-SAVER围绕这个要求实现了四个核心能力：
 第三方边界说明：
 
 - vLLM遵循Apache-2.0，本项目只通过公开Connector接口集成。
-- LMCache遵循Apache-2.0；主路径在`src/integration/vllm/offloading/mlt_handler.py`调用已安装包的公开`multi_layer_kv_transfer`能力。legacy适配边界与逐文件来源说明见`third_party/README.md`，不等同于直接使用原版LMCacheConnector。
+- LMCache遵循Apache-2.0；主路径在`src/integration/vllm/offloading/mlt_handler.py`调用已安装包的公开`multi_layer_kv_transfer`能力。当前复用边界与已退休适配代码的历史来源说明见`docs/lmcache-integration-boundary.md`和`third_party/README.md`，不等同于直接使用原版LMCacheConnector。
 - 项目源码按仓库`LICENSE`开源，文档和比赛材料按比赛要求遵循CC-BY-SA4.0口径整理。
 
 ## 3.系统框架设计
@@ -78,16 +82,13 @@ src/saver/ shared-policy
   engine/eviction       Ghost+FTRL候选评分
   scoring/              可观测信号、GhostTracker、FTRLLearner
 
-legacy only
-  runtime/catalog、engine/coordinator、dataplane、storage
-
 offline algorithms
   compression量化与质量评估（尚无服务入口）
 ```
 
 ### 3.1控制面
 
-新主线复用vLLM scheduler拥有的`TieringOffloadingManager`和ref/protected规则。SAVER在该边界增加logical block级sticky admission和advisory replacement；策略只选择候选，不直接篡改共享区、SSD索引或vLLM block状态。旧catalog/coordinator继续服务legacy路径。
+主线复用vLLM scheduler拥有的`TieringOffloadingManager`和ref/protected规则。SAVER在该边界增加logical block级sticky admission和advisory replacement；策略只选择候选，不直接篡改共享区、SSD索引或vLLM block状态。
 
 ### 3.2数据面
 
@@ -109,7 +110,9 @@ APC同请求覆盖仍不可用，在线策略相对LRU的稳定收益也尚未�
 
 ### 3.4压缩面
 
-压缩模块位于`src/saver/compression/`，但尚未接入新SSD主路径。`saver-offload`和`saver-v2-legacy`都不提供运行时压缩入口，避免把旧路径的静默fallback误写为冷层压缩。SSD在线压缩由sql后续在主路径完整块codec边界实现，并单独做质量、物理压缩比、恢复和资源门禁。
+压缩模块位于`src/saver/compression/`，但尚未作为在线压缩算法接入SSD主路径。
+`saver-offload`当前只提供identity codec，避免把离线算法误写为冷层压缩收益。在线压缩由sql
+后续在主路径完整块codec边界实现，并单独做质量、物理压缩比、恢复和资源门禁。
 
 ## 4.开发计划
 
@@ -153,11 +156,10 @@ python -m pytest tests/test_saver -q
 测试覆盖：
 
 - block规划和内容hash key生成
-- CPU/SSD存储和payload序列化
-- Runtime catalog、movement和policy控制面
-- Memory payload store、packed payload和LRU
-- GPUcopy adapter和MLT roundtrip
-- Connector save/load、正命中语义和越界防护
+- 完整块CPU/SSD事务、codec、restart和corruption
+- prefix准入、promotion、shared-flight、部分恢复和策略合同
+- MLT/native能力、fallback和双向传输合同
+- OffloadingSpec save/load、正命中语义和越界防护
 - 压缩量化、反量化、误差和压缩比
 
 ### 6.2真实系统测试
@@ -215,7 +217,7 @@ connector阶段的排障历史，不能直接解释当前`SAVEROffloadingSpec`�
 - legacy warmTTFT放大：曾由重复`.cpu()`和重复保存引发；当前路径改用canonical shared region、prefix级准入和有界后台backing，仍须原生定点提优。
 - Ghost+FTRL反馈断链：已补真实owner/access/eviction来源和确定性LRU回退，但策略相对收益尚未验收。
 - MLT和CUDA stream风险：当前由能力、正确性和相对native启动性能三重门禁选择effective engine；fallback不能被报告为MLT收益。
-- restart与并发恢复：当前使用完整块事务、checksum、run/restart分离、prefix预留和shared flight；short-write、crash、queue saturation及严格并发服务门禁仍是缺口。
+- restart与并发恢复：当前使用完整块事务、checksum、run/restart分离、prefix预留和shared flight；short-write与queue saturation已有service-safe诊断hook和本地回归，尚待原生复验；真实进程crash仍是缺口。
 
 这些问题对应的工程记录见`experiments/BENCHMARK_PITFALLS.md`和`docs/progress/README.md`。
 
@@ -403,8 +405,8 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 
 ### 当前不足
 
-1. **性能尚无当前提交的结论**：P0-P6本地整改和原生Linux最小资格已经完成，但唯一connectivity点不比较模式且SLO成功率仅0.94583，不能据此声称goodput、容量、策略收益或比赛四项指标达标。须先完成P7 codec/legacy收敛、P8测试就绪整改和结构性性能短板评审，正式矩阵、goodput与容量搜索继续冻结。详见[仓库收敛与门禁计划](docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md)。
-2. **SSD故障覆盖仍不完整**：clean原生Linux已通过跨服务复用、定点checksum corruption、ENOSPC、publish窗口错误和load取消门禁，但仍缺真实short-write、进程crash、queue saturation和NVMe长压证据。
+1. **性能尚无当前提交的结论**：P0-P6已有本地整改和历史原生Linux最小资格；本轮进一步完成codec合同、legacy数据面退休、队列与backing结构性整改，但这些尚未形成当前clean commit的原生性能证据。唯一历史connectivity点不比较模式且SLO成功率仅0.94583，不能据此声称goodput、容量、策略收益或比赛四项指标达标。正式矩阵、goodput与容量搜索继续冻结，先按[仓库收尾执行计划](docs/analysis/2026-07-24-repository-closeout-execution-plan.md)完成资格复验。
+2. **SSD故障覆盖仍不完整**：clean原生Linux历史证据已覆盖跨服务复用、定点checksum corruption、ENOSPC、publish窗口错误和load取消；short-write与queue saturation现已具备service-safe hook和本地回归，但仍缺当前clean commit的原生复验，真实进程crash和NVMe长压也未完成。
 3. **进程拓扑待验收**：新主路径使用vLLM shared offload region，不再依赖legacy tensor单例；多进程、多GPU、TP/PP和多KV group仍缺正式矩阵。
 4. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。
 5. **多模型和硬件覆盖有限**：当前功能证据集中在Qwen与NVIDIA环境，未能证明通用平台支持。

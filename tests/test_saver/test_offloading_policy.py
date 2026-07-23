@@ -19,7 +19,10 @@ from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 from vllm.v1.kv_offload.base import PrepareStoreOutput, ReqContext
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.tiering.base import JobResult
-from vllm.v1.kv_offload.tiering.manager import CPUPrimaryTierOffloadingManager
+from vllm.v1.kv_offload.tiering.manager import (
+    CPUPrimaryTierOffloadingManager,
+    TieringOffloadingManager,
+)
 
 
 def _key(value: int) -> bytes:
@@ -247,6 +250,36 @@ def test_adaptive_store_is_group_atomic_and_sticky_upgrades_are_bounded():
     assert batched["reason"] == "first_request_probation_limit"
     assert batched["decision_count"] == 1
     assert batched["physical_blocks"] == 2
+
+
+def test_rejected_sticky_tail_skips_full_policy_evaluation_until_budget_expands(
+    monkeypatch,
+):
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        store_admission_mode="adaptive",
+        store_probation_tokens=16,
+    )
+    keys = [_key(71), _key(72), _key(73), _key(74)]
+    coordinator.observe_request(keys, "r1")
+    coordinator.decide_store_prefix(keys, req_id="r1")
+    coordinator.finish_request("r1")
+
+    calls = []
+    original = coordinator._evaluate_store
+
+    def counted(*args, **kwargs):
+        calls.append(args[0])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "_evaluate_store", counted)
+    coordinator.observe_request(keys, "r2")
+    decisions = coordinator.decide_store_prefix(keys, req_id="r2")
+
+    assert calls == [keys[1]]
+    assert decisions[keys[1]].admit is True
+    assert decisions[keys[2]].admit is False
+    assert decisions[keys[3]].admit is False
 
 
 def test_adaptive_prefix_budget_does_not_bypass_a_custom_store_engine():
@@ -1349,6 +1382,95 @@ def test_deferred_backing_failure_limit_fails_open_to_recomputation():
     assert any(event == "backing_failopen_drop" for event, _ in metrics.events)
 
 
+def test_foreground_request_is_counted_before_a_complete_block_exists():
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+
+    coordinator.begin_request("early-request")
+    assert coordinator.active_request_count() == 1
+
+    coordinator.observe_request([], "early-request")
+    assert coordinator.active_request_count() == 1
+
+    coordinator.finish_request("early-request")
+    assert coordinator.active_request_count() == 0
+
+
+@pytest.mark.parametrize("failure_site", ["profile", "super"])
+def test_new_request_failure_rolls_back_only_its_active_registration(
+    monkeypatch,
+    failure_site,
+):
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    coordinator.begin_request("existing")
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager._coordinator = coordinator
+
+    if failure_site == "profile":
+        def fail_profile(*_args, **_kwargs):
+            raise RuntimeError("profile failed")
+
+        monkeypatch.setattr(coordinator, "observe_recompute_profile", fail_profile)
+    else:
+        def fail_super(*_args, **_kwargs):
+            raise RuntimeError("super failed")
+
+        monkeypatch.setattr(
+            TieringOffloadingManager,
+            "on_new_request",
+            fail_super,
+        )
+
+    failed_context = ReqContext(
+        "failed-request",
+        {
+            "saver_recompute_cost_us": 12_000.0,
+            "saver_recompute_tokens": 128,
+        },
+    )
+    with pytest.raises(RuntimeError, match="failed"):
+        manager.on_new_request(failed_context)
+
+    assert coordinator.active_request_count() == 1
+    assert not coordinator.has_recompute_profile("failed-request")
+    coordinator.finish_request("existing")
+    assert coordinator.active_request_count() == 0
+
+
+def test_new_request_failure_preserves_preexisting_recompute_profile(monkeypatch):
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    coordinator.observe_recompute_profile(
+        "retry",
+        {
+            "saver_recompute_cost_us": 8_000.0,
+            "saver_recompute_tokens": 64,
+        },
+    )
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager._coordinator = coordinator
+
+    def fail_super(*_args, **_kwargs):
+        raise RuntimeError("super failed")
+
+    monkeypatch.setattr(TieringOffloadingManager, "on_new_request", fail_super)
+
+    with pytest.raises(RuntimeError, match="super failed"):
+        manager.on_new_request(ReqContext("retry"))
+
+    assert coordinator.has_recompute_profile("retry")
+
+
 def test_deferred_backing_reserve_counts_only_cpu_resident_blocks():
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
@@ -1383,6 +1505,118 @@ def test_primary_backing_reserve_uses_bounded_decaying_burst_estimate():
     assert manager.backing_reserve_target(0.05) == 25
 
 
+def test_deferred_backing_never_splits_one_logical_block_across_kv_groups():
+    metrics = _LookupMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        backing_mode="deferred",
+        store_admission_mode="all",
+        metrics=metrics,
+        expected_kv_groups=2,
+    )
+    keys = [_group_key(75, 0), _group_key(75, 1)]
+    coordinator.observe_request(keys, "group-owner")
+    decisions = coordinator.decide_store_prefix(keys, req_id="group-owner")
+    assert all(decisions[key].backing_tier == Tier.SSD for key in keys)
+    blocks = OrderedDict()
+    for index, key in enumerate(keys):
+        coordinator.mark_cpu_resident(key, True)
+        block = BlockStatus(index)
+        block.ref_cnt = 0
+        blocks[key] = block
+
+    manager = object.__new__(SAVERPrimaryTierOffloadingManager)
+    manager._coordinator = coordinator
+    manager._policy = SimpleNamespace(blocks=blocks, get=blocks.get)
+    manager._metrics = metrics
+
+    assert manager.deferred_backing_candidates(
+        max_blocks=1,
+        urgent=[],
+    ) == []
+    assert manager.deferred_backing_candidates(
+        max_blocks=2,
+        urgent=[],
+    ) == keys
+
+    blocks[keys[1]].ref_cnt = 1
+    assert manager.deferred_backing_candidates(
+        max_blocks=2,
+        urgent=[],
+    ) == []
+
+
+def test_nonurgent_backing_has_one_bounded_credit_per_pressure_episode():
+    first, second = _key(76), _key(77)
+    pressure = {"value": 1.0}
+    submitted = []
+    metrics = _LookupMetrics()
+    coordinator = SimpleNamespace(
+        update_ssd_stats=lambda _stats: None,
+        urgent_backing_keys=lambda: (),
+        backing_reserve_counts=lambda: (0, 0),
+        active_request_count=lambda: 0,
+        consume_urgent_backing=lambda _keys: None,
+    )
+    candidates = iter(([first], [second]))
+    primary = object.__new__(SAVERPrimaryTierOffloadingManager)
+    primary.cpu_pressure = lambda: pressure["value"]
+    primary.backing_reserve_target = lambda _ratio: 2
+    primary.deferred_backing_candidates = lambda **_kwargs: next(candidates)
+    primary.prepare_read = lambda _keys, _context: CPULoadStoreSpec([0])
+    tier = SimpleNamespace(
+        stats=lambda: {
+            "pending_read_jobs": 0,
+            "pending_write_jobs": 0,
+            "capacity_bytes": 1024,
+        },
+        submit_store=submitted.append,
+    )
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager.primary_tier = primary
+    manager.secondary_tiers = [tier]
+    manager._coordinator = coordinator
+    manager._saver_metrics = metrics
+    manager._promotion_plans = {}
+    manager._promotion_queue = OrderedDict()
+    manager._promotion_scans = {}
+    manager._backing_mode = "deferred"
+    manager._backing_max_active_requests = 0
+    manager._backing_max_inflight_jobs = 1
+    manager._backing_defer_reason = None
+    manager._backing_high_watermark = 0.8
+    manager._backing_low_watermark = 0.7
+    manager._backing_pressure_active = False
+    manager._backing_pressure_episode = 0
+    manager._backing_pressure_credit_blocks = 0
+    manager._backing_pressure_initial_deficit = 0
+    manager._backing_pressure_best_deficit = 0
+    manager._backing_reserve_ratio = 0.5
+    manager._backing_step_bytes = 128
+    manager._backing_block_bytes = 128
+    manager._backing_context = ReqContext("__backing__")
+    manager._job_id_counter = 0
+    manager._transfer_jobs = {}
+
+    manager._submit_deferred_backing()
+    manager._submit_deferred_backing()
+    assert len(submitted) == 1
+    assert any(
+        event == "ssd_backing_deferred"
+        and fields["reason"] == "ssd_reserve_no_net_gain"
+        for event, fields in metrics.events
+    )
+
+    pressure["value"] = 0.5
+    manager._submit_deferred_backing()
+    pressure["value"] = 1.0
+    manager._submit_deferred_backing()
+
+    assert len(submitted) == 2
+    assert manager._backing_pressure_episode == 2
+
+
 @pytest.mark.parametrize(
     ("stats", "active_requests", "has_promotion", "expected_reason"),
     [
@@ -1409,7 +1643,7 @@ def test_deferred_backing_yields_to_foreground_and_inflight_budgets(
         backing_mode="deferred",
     )
     if active_requests:
-        coordinator.observe_request([_key(47)], "active")
+        coordinator.begin_request("active-without-complete-block")
     manager = object.__new__(SAVERTieringOffloadingManager)
     manager._backing_mode = "deferred"
     manager.secondary_tiers = [SimpleNamespace(stats=lambda: stats)]

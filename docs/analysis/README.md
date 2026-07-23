@@ -6,7 +6,8 @@
 
 | 文件 | 用途 | 证据状态 |
 |---|---|---|
-| `2026-07-22-repository-consolidation-and-native-gates.md` | 仓库收敛、模块治理、服务级门禁和原生最小验证 | 当前唯一执行基线；生产器本地完成，原生P6待执行，最终性能矩阵冻结 |
+| `2026-07-24-repository-closeout-execution-plan.md` | 模块边界、职责拆分、codec、legacy、剩余故障和最终测试准入 | 当前收尾执行基线；执行中，最终性能矩阵冻结 |
+| `2026-07-22-repository-consolidation-and-native-gates.md` | 仓库收敛、测试分类、服务级门禁和原生最小验证 | P0/P1/P4/P5/P6范围内完成；P2/P3深度治理转入2026-07-24计划 |
 | `2026-07-17-adaptive-workload-benchmark-audit.md` | 正式在线trace、公平性、适应阶段和系统开销 | 当前benchmark/trace合同 |
 | `2026-07-17-data-production-budget.md` | 数据生产预算、最小高信息量测试和停止规则 | 当前云端资源纪律 |
 | `2026-07-17-prefix-reservation-and-recompute-cost.md` | prefix容量预留、有界多owner和真实重算成本 | 当前并发/准入设计依据 |

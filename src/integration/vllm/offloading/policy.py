@@ -72,6 +72,7 @@ class SAVERPolicyCoordinator:
         backing_retry_limit: int = 2,
         store_admission_mode: str = "all",
         store_probation_tokens: int | None = None,
+        expected_kv_groups: int = 1,
         max_entries: int = 64_000,
         engine: SAVERPolicyEngine | None = None,
         policy_mode: str = "saver",
@@ -90,6 +91,7 @@ class SAVERPolicyCoordinator:
             self.block_tokens,
             int(store_probation_tokens or self.block_tokens * 16),
         )
+        self.expected_kv_groups = max(1, int(expected_kv_groups))
         self.max_entries = max(1, int(max_entries))
         self.policy_mode = str(policy_mode).lower()
         if self.policy_mode not in {"saver", "lru", "arc"}:
@@ -119,6 +121,7 @@ class SAVERPolicyCoordinator:
         self._keys_by_text: dict[str, OffloadKey] = {}
         self._keys_by_content: dict[bytes, set[OffloadKey]] = {}
         self._request_keys: dict[str, set[OffloadKey]] = {}
+        self._active_request_ids: set[str] = set()
         self._lookup_order: dict[str, list[bytes]] = {}
         self._request_positions: dict[str, dict[bytes, int]] = {}
         self._ready_accesses: dict[str, set[OffloadKey]] = {}
@@ -199,11 +202,36 @@ class SAVERPolicyCoordinator:
         req_id: str,
         block_tokens: int | None = None,
     ) -> None:
+        self.begin_request(req_id)
         tokens = max(1, int(block_tokens or self.block_tokens))
         self._observe_request_order(keys, req_id, tokens)
 
     def observe_lookup(self, key: OffloadKey, req_id: str) -> None:
+        self.begin_request(req_id)
         self._observe_request_order([key], req_id, self.block_tokens)
+
+    def begin_request(self, req_id: str) -> bool:
+        """Account for ownership before a block exists and report creation."""
+        created = req_id not in self._active_request_ids
+        self._active_request_ids.add(req_id)
+        return created
+
+    def has_recompute_profile(self, req_id: str) -> bool:
+        """Return whether request startup inherited an existing cost profile."""
+        return req_id in self._recompute_profiles
+
+    def rollback_request_start(
+        self,
+        req_id: str,
+        *,
+        created: bool,
+        profile_existed: bool = True,
+    ) -> None:
+        """Undo an interrupted manager callback without removing prior state."""
+        if created:
+            self._active_request_ids.discard(req_id)
+        if not profile_existed:
+            self._recompute_profiles.pop(req_id, None)
 
     def observe_recompute_profile(
         self,
@@ -373,6 +401,7 @@ class SAVERPolicyCoordinator:
             self._record("policy_weight_update", **weight_fields)
 
     def finish_request(self, req_id: str) -> None:
+        self._active_request_ids.discard(req_id)
         request_length = len(self._lookup_order.get(req_id, ()))
         finished_keys = self._request_keys.pop(req_id, set())
         for key in finished_keys:
@@ -404,7 +433,7 @@ class SAVERPolicyCoordinator:
         self._step += 1
 
     def active_request_count(self) -> int:
-        return len(self._request_keys)
+        return len(self._active_request_ids)
 
     def update_cpu_pressure(self, pressure: float) -> None:
         self._cpu_pressure = min(1.0, max(0.0, float(pressure)))
@@ -692,18 +721,31 @@ class SAVERPolicyCoordinator:
                 and record.upgrade_count < 2
                 and request_seen_count > record.request_seen_count
             ):
-                current_signals = self.snapshot(representative)
-                candidate, current_signals = self._evaluate_store(
-                    representative, current_signals, request_id=req_id
+                expanded_budget_reject = (
+                    self.store_admission_mode == "adaptive"
+                    and self._uses_default_engine
+                    and record.decision.reason
+                    in {
+                        "first_request_probation_limit",
+                        "prefix_observation_budget",
+                    }
+                    and state.position_known
+                    and state.token_start
+                    >= self.store_probation_tokens * max(1, request_seen_count)
                 )
-                if candidate.admit:
-                    self._upgrade_store_record(
-                        content_id,
-                        record,
-                        replace(candidate, backing_tier=None),
-                        reason="repeat_request_cpu_admission",
-                        request_id=req_id,
+                if not expanded_budget_reject:
+                    current_signals = self.snapshot(representative)
+                    candidate, current_signals = self._evaluate_store(
+                        representative, current_signals, request_id=req_id
                     )
+                    if candidate.admit:
+                        self._upgrade_store_record(
+                            content_id,
+                            record,
+                            replace(candidate, backing_tier=None),
+                            reason="repeat_request_cpu_admission",
+                            request_id=req_id,
+                        )
             self._store_decisions.move_to_end(content_id)
             records[content_id] = record
             evidence_by_content[content_id] = (request_seen_count, reuse_count)
@@ -905,6 +947,32 @@ class SAVERPolicyCoordinator:
             and state.ssd_backing_attempts < self.backing_retry_limit
         )
 
+    def complete_content_keys(
+        self, key: OffloadKey
+    ) -> tuple[OffloadKey, ...] | None:
+        """Return the validated physical KV-group set for one logical block."""
+        keys = tuple(
+            sorted(
+                self._keys_by_content.get(self.content_id(key), {key}),
+                key=self.key_text,
+            )
+        )
+        groups = {int(get_offload_group_idx(item)) for item in keys}
+        if groups != set(range(self.expected_kv_groups)):
+            return None
+        return keys
+
+    def backing_is_satisfied(self, key: OffloadKey) -> bool:
+        """Return whether SSD already owns or is writing this physical key."""
+        state = self._states.get(key)
+        return bool(
+            state is not None
+            and (
+                state.ssd_resident
+                or state.ssd_backing_state in {"inflight", "resident"}
+            )
+        )
+
     def can_evict_without_backing(self, key: OffloadKey) -> bool:
         if self.backing_mode != "deferred" or not self.ssd_enabled:
             return True
@@ -1103,6 +1171,7 @@ class SAVERPolicyCoordinator:
         self._keys_by_text.clear()
         self._keys_by_content.clear()
         self._request_keys.clear()
+        self._active_request_ids.clear()
         self._lookup_order.clear()
         self._request_positions.clear()
         self._ready_accesses.clear()

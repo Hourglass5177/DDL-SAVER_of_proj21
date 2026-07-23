@@ -1,1 +1,1 @@
-"""SAVER data-plane adapters and derived backend components."""
+"""Narrow host-page helpers used by the active vLLM offloading data plane."""

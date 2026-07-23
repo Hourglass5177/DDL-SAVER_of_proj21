@@ -1,1 +1,1 @@
-"""SAVER engine — coordinator, migration, eviction, prefetch."""
+"""Shared SAVER policy engines that do not own payload movement."""

@@ -29,7 +29,13 @@ class _Task:
 
 
 class DualPriorityBlockExecutor:
-    """Two queues whose workers prefer one direction and steal from the other."""
+    """Bounded dual queue with global foreground-load priority.
+
+    The read/write counts size and name the shared worker pool for configuration
+    compatibility.  Every idle worker drains queued loads before starting
+    another background store, subject to a finite load burst.  Already running
+    stores are never interrupted.
+    """
 
     def __init__(
         self,
@@ -37,16 +43,21 @@ class DualPriorityBlockExecutor:
         read_workers: int,
         write_workers: int,
         max_queued_tasks: int,
+        max_load_burst: int = 16,
         name: str = "saver-ssd",
     ) -> None:
         if read_workers < 1 or write_workers < 1:
             raise ValueError("read_workers and write_workers must be positive")
         if max_queued_tasks < 1:
             raise ValueError("max_queued_tasks must be positive")
+        if max_load_burst < 1:
+            raise ValueError("max_load_burst must be positive")
         self._condition = threading.Condition()
         self._load_queue: deque[_Task] = deque()
         self._store_queue: deque[_Task] = deque()
         self._max_queued_tasks = int(max_queued_tasks)
+        self._max_load_burst = int(max_load_burst)
+        self._load_dispatch_streak = 0
         self._job_futures: dict[int, set[Future[Any]]] = {}
         self._closing = False
         self._threads: list[threading.Thread] = []
@@ -166,15 +177,30 @@ class DualPriorityBlockExecutor:
             )
 
     def _worker(self, prefer_load: bool) -> None:
-        primary = self._load_queue if prefer_load else self._store_queue
-        secondary = self._store_queue if prefer_load else self._load_queue
+        del prefer_load  # Worker roles size the pool; dequeue priority is global.
         while True:
             with self._condition:
-                while not primary and not secondary and not self._closing:
+                while (
+                    not self._load_queue
+                    and not self._store_queue
+                    and not self._closing
+                ):
                     self._condition.wait()
-                if not primary and not secondary and self._closing:
+                if (
+                    not self._load_queue
+                    and not self._store_queue
+                    and self._closing
+                ):
                     return
-                task = primary.popleft() if primary else secondary.popleft()
+                if self._load_queue and (
+                    not self._store_queue
+                    or self._load_dispatch_streak < self._max_load_burst
+                ):
+                    task = self._load_queue.popleft()
+                    self._load_dispatch_streak += 1
+                else:
+                    task = self._store_queue.popleft()
+                    self._load_dispatch_streak = 0
             if not task.future.set_running_or_notify_cancel():
                 continue
             try:

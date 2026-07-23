@@ -1,7 +1,7 @@
 """SAVER KV cache compression — PyTorch-native quantization and quality tools.
 
 Phase 1: Real-tensor cosine similarity validation (this module).
-Phase 2: Integration into CpuTensorPayloadStore / TieredStorageManager (future).
+Phase 2: Online integration through the active SSD whole-block codec (future).
 
 Note: The quantize module requires PyTorch.  The quality module and
 dataclass definitions can be imported without it.

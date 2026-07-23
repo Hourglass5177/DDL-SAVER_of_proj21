@@ -47,6 +47,92 @@ def test_executor_prioritizes_loads_and_read_workers_steal_stores():
     executor.shutdown()
 
 
+def test_write_worker_yields_to_queued_foreground_load():
+    executor = DualPriorityBlockExecutor(
+        read_workers=1,
+        write_workers=1,
+        max_queued_tasks=8,
+        name="test-ssd-global-read-priority",
+    )
+    read_blocked = threading.Event()
+    write_blocked = threading.Event()
+    release_read = threading.Event()
+    release_write = threading.Event()
+    order = []
+
+    def block_read():
+        read_blocked.set()
+        assert release_read.wait(2.0)
+
+    def block_write():
+        write_blocked.set()
+        assert release_write.wait(2.0)
+
+    running_read = executor.submit("load", block_read)
+    running_write = executor.submit("store", block_write)
+    assert read_blocked.wait(1.0)
+    assert write_blocked.wait(1.0)
+
+    queued_store = executor.submit("store", lambda: order.append("store"))
+    queued_load = executor.submit("load", lambda: order.append("load"))
+    release_write.set()
+
+    queued_load.result(timeout=1.0)
+    assert order[0] == "load"
+    queued_store.result(timeout=1.0)
+    assert order == ["load", "store"]
+
+    release_read.set()
+    running_read.result(timeout=1.0)
+    running_write.result(timeout=1.0)
+    executor.shutdown()
+
+
+def test_global_load_priority_has_a_bounded_write_starvation_limit():
+    executor = DualPriorityBlockExecutor(
+        read_workers=1,
+        write_workers=1,
+        max_queued_tasks=8,
+        max_load_burst=2,
+        name="test-ssd-bounded-read-burst",
+    )
+    read_blocked = threading.Event()
+    write_blocked = threading.Event()
+    release_read = threading.Event()
+    release_write = threading.Event()
+    order = []
+
+    def block_read():
+        read_blocked.set()
+        assert release_read.wait(2.0)
+
+    def block_write():
+        write_blocked.set()
+        assert release_write.wait(2.0)
+
+    running_read = executor.submit("load", block_read)
+    running_write = executor.submit("store", block_write)
+    assert read_blocked.wait(1.0)
+    assert write_blocked.wait(1.0)
+
+    loads = [
+        executor.submit("load", lambda index=index: order.append(f"load-{index}"))
+        for index in range(3)
+    ]
+    queued_store = executor.submit("store", lambda: order.append("store"))
+    release_write.set()
+
+    for future in loads:
+        future.result(timeout=1.0)
+    queued_store.result(timeout=1.0)
+    assert order[:3] == ["load-0", "load-1", "store"]
+
+    release_read.set()
+    running_read.result(timeout=1.0)
+    running_write.result(timeout=1.0)
+    executor.shutdown()
+
+
 def test_executor_rejects_oversized_batch_atomically():
     executor = DualPriorityBlockExecutor(
         read_workers=1,

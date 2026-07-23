@@ -7,6 +7,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Collection
 from dataclasses import dataclass, field
+from itertools import chain
 from typing import Any
 
 import numpy as np
@@ -113,6 +114,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             self._policy = ARCCachePolicy(cache_capacity=self._num_blocks)
         self._recent_store_blocks = 0
         self._backing_burst_ewma = 0.0
+        self._backing_group_defer_signature: tuple[str, int, int] | None = None
 
     def prepare_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -268,22 +270,77 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         urgent: Collection[OffloadKey],
     ) -> list[OffloadKey]:
         blocks = getattr(self._policy, "blocks", {})
-        ordered = [*urgent, *blocks]
-        selected: list[OffloadKey] = []
-        seen: set[OffloadKey] = set()
-        for key in ordered:
-            if key in seen:
+        groups: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
+        for key in chain(urgent, blocks):
+            content = bytes(key[:-4])
+            if content in groups:
                 continue
-            seen.add(key)
-            block = self._policy.get(key)
-            if (
-                block is None
-                or not block.is_ready
-                or block.ref_cnt != 0
-                or not self._coordinator.should_schedule_backing(key)
+            complete_keys = self._coordinator.complete_content_keys(key)
+            if complete_keys is None:
+                signature = (content.hex(), 0, max_blocks)
+                if signature != getattr(
+                    self, "_backing_group_defer_signature", None
+                ):
+                    self._metrics.record(
+                        "ssd_backing_group_deferred",
+                        success=True,
+                        reason="incomplete_kv_group_geometry",
+                        content_id=signature[0],
+                        expected_physical_blocks=(
+                            self._coordinator.expected_kv_groups
+                        ),
+                        step_budget_blocks=max_blocks,
+                    )
+                    self._backing_group_defer_signature = signature
+                continue
+            groups[content] = list(complete_keys)
+        selected: list[OffloadKey] = []
+        for group_keys in groups.values():
+            if not all(
+                self._coordinator.should_persist(key) for key in group_keys
             ):
                 continue
-            selected.append(key)
+            needed: list[OffloadKey] = []
+            blocked = False
+            for key in group_keys:
+                if self._coordinator.backing_is_satisfied(key):
+                    continue
+                block = self._policy.get(key)
+                if (
+                    block is None
+                    or not block.is_ready
+                    or block.ref_cnt != 0
+                    or not self._coordinator.should_schedule_backing(key)
+                ):
+                    blocked = True
+                    break
+                needed.append(key)
+            if blocked or not needed:
+                continue
+            if len(selected) + len(needed) > max_blocks:
+                signature = (
+                    self._coordinator.content_id(needed[0]).hex(),
+                    len(needed),
+                    max_blocks,
+                )
+                if signature != getattr(
+                    self, "_backing_group_defer_signature", None
+                ):
+                    self._metrics.record(
+                        "ssd_backing_group_deferred",
+                        success=True,
+                        reason="logical_group_exceeds_step_budget",
+                        content_id=signature[0],
+                        physical_blocks=signature[1],
+                        step_budget_blocks=signature[2],
+                    )
+                    self._backing_group_defer_signature = signature
+                continue
+            # A logical block may span several KV groups.  Keep the configured
+            # physical-byte bound hard and defer the whole group when it cannot
+            # fit; never publish only a subset as recoverable backing.
+            selected.extend(needed)
+            self._backing_group_defer_signature = None
             if len(selected) >= max_blocks:
                 break
         return selected
@@ -362,6 +419,10 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         self._backing_max_inflight_jobs = max(1, int(backing_max_inflight_jobs))
         self._backing_pressure_active = False
+        self._backing_pressure_episode = 0
+        self._backing_pressure_credit_blocks = 0
+        self._backing_pressure_initial_deficit = 0
+        self._backing_pressure_best_deficit = 0
         self._backing_context = ReqContext("__saver_deferred_backing__")
         self._backing_defer_reason: str | None = None
 
@@ -1292,11 +1353,23 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._coordinator.advance_step()
 
     def on_new_request(self, req_context: ReqContext):
-        self._coordinator.observe_recompute_profile(
-            req_context.req_id,
-            req_context.kv_transfer_params,
+        created = self._coordinator.begin_request(req_context.req_id)
+        profile_existed = self._coordinator.has_recompute_profile(
+            req_context.req_id
         )
-        return super().on_new_request(req_context)
+        try:
+            self._coordinator.observe_recompute_profile(
+                req_context.req_id,
+                req_context.kv_transfer_params,
+            )
+            return super().on_new_request(req_context)
+        except BaseException:
+            self._coordinator.rollback_request_start(
+                req_context.req_id,
+                created=created,
+                profile_existed=profile_existed,
+            )
+            raise
 
     def prepare_load(
         self,
@@ -1434,20 +1507,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             )
             return
         pressure = self.primary_tier.cpu_pressure()
-        if pressure >= self._backing_high_watermark:
-            self._backing_pressure_active = True
-        elif pressure <= self._backing_low_watermark:
-            self._backing_pressure_active = False
         urgent = self._coordinator.urgent_backing_keys()
-        resident, inflight = self._coordinator.backing_reserve_counts()
-        target = self.primary_tier.backing_reserve_target(
-            self._backing_reserve_ratio
-        )
-        reserve_needed = max(0, target - resident - inflight)
-        if not urgent and (
-            not self._backing_pressure_active or reserve_needed == 0
-        ):
-            return
         active_requests = self._coordinator.active_request_count()
         if not urgent and active_requests > self._backing_max_active_requests:
             self._record_backing_deferred(
@@ -1456,8 +1516,86 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 limit=self._backing_max_active_requests,
             )
             return
+        entered_pressure_episode = (
+            pressure >= self._backing_high_watermark
+            and not self._backing_pressure_active
+        )
+        if pressure >= self._backing_high_watermark:
+            self._backing_pressure_active = True
+        elif pressure <= self._backing_low_watermark:
+            self._backing_pressure_active = False
+            self._backing_pressure_credit_blocks = 0
+            self._backing_pressure_initial_deficit = 0
+            self._backing_pressure_best_deficit = 0
+        resident, inflight = self._coordinator.backing_reserve_counts()
+        target = self.primary_tier.backing_reserve_target(
+            self._backing_reserve_ratio
+        )
+        reported_ssd_capacity_blocks = sum(
+            max(
+                0,
+                int(stats.get("capacity_blocks", 0) or 0)
+                or (
+                    max(0, int(stats.get("capacity_bytes", 0) or 0))
+                    // self._backing_block_bytes
+                ),
+            )
+            for stats in tier_stats
+        )
+        ssd_capacity_blocks = reported_ssd_capacity_blocks or target
+        target = min(target, ssd_capacity_blocks)
+        reserve_needed = max(0, target - resident - inflight)
         step_limit = max(1, self._backing_step_bytes // self._backing_block_bytes)
-        max_blocks = min(step_limit, max(len(urgent), reserve_needed))
+        if entered_pressure_episode:
+            self._backing_pressure_episode += 1
+            self._backing_pressure_initial_deficit = reserve_needed
+            self._backing_pressure_best_deficit = reserve_needed
+            self._backing_pressure_credit_blocks = min(
+                reserve_needed,
+                ssd_capacity_blocks,
+                step_limit,
+            )
+            self._saver_metrics.record(
+                "ssd_backing_pressure_episode",
+                success=True,
+                episode=self._backing_pressure_episode,
+                credit_blocks=self._backing_pressure_credit_blocks,
+                reserve_needed_blocks=reserve_needed,
+                reserve_target_blocks=target,
+                ssd_capacity_blocks=ssd_capacity_blocks,
+            )
+        elif self._backing_pressure_active:
+            self._backing_pressure_best_deficit = min(
+                self._backing_pressure_best_deficit,
+                reserve_needed,
+            )
+        if not urgent and (
+            not self._backing_pressure_active or reserve_needed == 0
+        ):
+            return
+        if not urgent and self._backing_pressure_credit_blocks <= 0:
+            no_net_gain = (
+                reserve_needed > 0
+                and self._backing_pressure_best_deficit
+                >= self._backing_pressure_initial_deficit
+            )
+            self._record_backing_deferred(
+                (
+                    "ssd_reserve_no_net_gain"
+                    if no_net_gain
+                    else "pressure_episode_budget"
+                ),
+                episode=self._backing_pressure_episode,
+                reserve_needed_blocks=reserve_needed,
+                reserve_target_blocks=target,
+            )
+            return
+        max_blocks = min(
+            step_limit,
+            max(len(urgent), reserve_needed)
+            if urgent
+            else min(reserve_needed, self._backing_pressure_credit_blocks),
+        )
         keys = self.primary_tier.deferred_backing_candidates(
             max_blocks=max_blocks,
             urgent=urgent,
@@ -1482,6 +1620,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             tier.submit_store(metadata)
             submitted.extend(keys)
         self._coordinator.consume_urgent_backing(submitted)
+        if not urgent:
+            self._backing_pressure_credit_blocks = max(
+                0,
+                self._backing_pressure_credit_blocks - len(submitted),
+            )
         self._backing_defer_reason = None
         self._saver_metrics.record(
             "ssd_backing_submitted",
@@ -1495,6 +1638,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             reserve_target_blocks=target,
             active_requests=active_requests,
             pending_write_jobs=pending_writes,
+            pressure_episode=self._backing_pressure_episode,
+            pressure_credit_remaining_blocks=self._backing_pressure_credit_blocks,
         )
 
     def _record_backing_deferred(self, reason: str, **fields: Any) -> None:

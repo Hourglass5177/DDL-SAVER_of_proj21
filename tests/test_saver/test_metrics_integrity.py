@@ -131,7 +131,7 @@ def test_external_hit_rate_rejects_bad_denominator_and_warm_attribution(tmp_path
     }
 
     merged = _merge_all_metrics(
-        report, {}, {}, saver, {}, 0.0, num_success=1, num_errors=0
+        report, {}, {}, saver, 0.0, num_success=1, num_errors=0
     )
 
     assert merged.cache_hit_metric_source == "saver_external_hit_tokens"
@@ -154,7 +154,7 @@ def test_lmcache_hit_rate_is_unavailable_without_physical_counter(tmp_path):
     )
 
     merged = _merge_all_metrics(
-        collector.compute(), {}, {}, {}, {}, 0.0,
+        collector.compute(), {}, {}, {}, 0.0,
         num_success=1, num_errors=0, connector_mode="lmcache-cpu",
     )
 
@@ -198,7 +198,7 @@ lmcache:time_to_retrieve_sum{worker=\"0\"} 0.05
         is_warm=True, metric_role="recovery",
     )
     merged = _merge_all_metrics(
-        collector.compute(), {}, {}, {}, {}, 0.0,
+        collector.compute(), {}, {}, {}, 0.0,
         num_success=1, num_errors=0, connector_mode="lmcache-cpu",
         lmcache_int=delta,
     )

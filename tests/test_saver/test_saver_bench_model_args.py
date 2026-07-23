@@ -355,7 +355,6 @@ def test_service_gate_rejects_an_uncontrolled_policy_mode(
     [
         ("saver-offload", None, "saver"),
         ("saver-offload", "no_ghost_ftrl", "lru"),
-        ("saver-v2-legacy", "no_ghost_ftrl", None),
         ("lmcache-cpu", None, None),
     ],
 )
@@ -599,8 +598,34 @@ def test_all_ssd_fault_injection_results_are_diagnostic_only():
 
 
 @pytest.mark.parametrize(
+    "fault_mode", ["short_write_after_partial", "queue_saturation"]
+)
+def test_cli_accepts_new_service_safe_ssd_fault_modes(monkeypatch, fault_mode):
+    monkeypatch.setattr(
+        saver_bench.sys,
+        "argv",
+        [
+            "saver_bench.py",
+            "--config",
+            "configs/benchmark.yaml",
+            "--saver-ssd-fault-mode",
+            fault_mode,
+        ],
+    )
+
+    args = saver_bench._parse_args()
+
+    assert args.saver_ssd_fault_mode == fault_mode
+
+
+@pytest.mark.parametrize(
     "fault_mode",
-    ["enospc_before_write", "error_after_publish"],
+    [
+        "enospc_before_write",
+        "short_write_after_partial",
+        "error_after_publish",
+        "queue_saturation",
+    ],
 )
 def test_store_fault_diagnostic_requires_the_qualified_tier_stress_gate(
     fault_mode,
@@ -1107,44 +1132,7 @@ def test_lmcache_command_enables_run_scoped_internal_metrics_ports():
     assert extra["lmcache.internal_api_server_port_start"] == 19910
 
 
-def test_mlt_requires_explicit_opt_in():
-    cmd = _build_server_cmd(
-        model="Qwen/Qwen3-4B",
-        model_path=None,
-        served_model_name="qwen3-4b",
-        port=18910,
-        max_model_len=1536,
-        gpu_util=0.65,
-        max_num_seqs=4,
-        connector_mode="saver-v2-legacy",
-        lmcache_cpu_gb=1.5,
-        wsl=False,
-    )
-    config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
-    extra = config["kv_connector_extra_config"]
-    assert "enable_multi_layer_transfer" not in extra
-    assert "enable_mlt_save" not in extra
-
-    enabled = _build_server_cmd(
-        model="Qwen/Qwen3-4B",
-        model_path=None,
-        served_model_name="qwen3-4b",
-        port=18910,
-        max_model_len=1536,
-        gpu_util=0.65,
-        max_num_seqs=4,
-        connector_mode="saver-v2-legacy",
-        lmcache_cpu_gb=1.5,
-        wsl=False,
-        enable_mlt=True,
-    )
-    config = json.loads(enabled[enabled.index("--kv-transfer-config") + 1])
-    extra = config["kv_connector_extra_config"]
-    assert extra["enable_multi_layer_transfer"] is True
-    assert extra["enable_mlt_save"] is True
-
-
-@pytest.mark.parametrize("legacy_alias", ["saver", "saver-v2"])
+@pytest.mark.parametrize("legacy_alias", ["saver", "saver-v2", "saver-v2-legacy"])
 def test_ambiguous_legacy_connector_aliases_are_not_public_cli(
     monkeypatch, legacy_alias
 ):
@@ -1158,28 +1146,6 @@ def test_ambiguous_legacy_connector_aliases_are_not_public_cli(
         saver_bench._parse_args()
 
     assert error.value.code == 2
-
-
-def test_no_mlt_ablation_disables_both_transfer_directions():
-    cmd = _build_server_cmd(
-        model="Qwen/Qwen3-4B",
-        model_path=None,
-        served_model_name="qwen3-4b",
-        port=18910,
-        max_model_len=1536,
-        gpu_util=0.65,
-        max_num_seqs=4,
-        connector_mode="saver-v2-legacy",
-        lmcache_cpu_gb=1.5,
-        wsl=False,
-        ablation="no_mlt",
-    )
-
-    config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
-    extra = config["kv_connector_extra_config"]
-    assert extra["enable_multi_layer_transfer"] is False
-    assert extra["enable_mlt_save"] is False
-
 
 def test_offload_mode_uses_out_of_tree_spec_and_auto_mlt(tmp_path):
     cmd = _build_server_cmd(

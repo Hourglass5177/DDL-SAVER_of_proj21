@@ -556,7 +556,7 @@ clean原生Linux的`mlt-mode=auto`运行记录了`effective=mlt`、202个MLT D2H
 
 - `ssd_load_complete`只证明payload从SSD回到CPU shared region，不证明随后写入GPU KV cache。
 - 该run没有任何成功`cpu_to_gpu_complete`事件，`load_count=0`、`external_hit_tokens=0`；exact来自vLLM重算，而不是external recovery。
-- `SAVER_LOAD_VERIFY=1`的SAVER-first scheduler patch只适配legacy connector，主`SAVEROffloadingSpec`仍由vLLM原生offloading生命周期决定，因此环境变量本身不是恢复门禁。
+- 当时`SAVER_LOAD_VERIFY=1`的SAVER-first scheduler patch只适配旧connector，主`SAVEROffloadingSpec`仍由vLLM原生offloading生命周期决定，因此环境变量本身不是恢复门禁；该旧connector和patch现已从活跃源码退休。
 - telemetry现在按`gpu_to_cpu`/`cpu_to_gpu`和实际engine分别汇总成功batch/block。
 - runner新增`--require-offload-roundtrip`和`--require-mlt-roundtrip`：前者要求完整物理三级闭环，后者还要求D2H/H2D两方向均由MLT成功完成。失败结果仍落盘并以failed manifest结束。
 

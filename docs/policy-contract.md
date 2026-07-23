@@ -85,7 +85,9 @@ primary admission    CPU replacement     SSD backing/load gate
 6. 数据层对策略只有“请求动作”的承诺，不保证请求一定成功。capacity、queue、I/O、checksum 和 copy 失败均以完成反馈和遥测返回。
 7. 写队列或待写字节达到资源上限时，数据层可把尚不存在的backing标为`ssd_store_skipped`并让CPU父任务成功；这表示本次没有请求SSD持久化，不是resident、失败store或命中。策略可用分离的read/write queue和store/load成本信号调整后续动作。
 8. deferred模式中，replacement发现安全候选不足时必须原子返回`None`并登记urgent backing，不得部分逐出。达到有界重试上限后可以丢弃未备份块并转为重算，但必须记录`backing_failopen_drop`。
-9. background backing服从前台读优先、最大在飞写job和最大活跃前台请求预算。存在promotion或SSD read时不得启动新写；非urgent写超预算只延后，不修改resident或命中状态。
+9. background backing服从全局前台读优先、有界读突发、最大在飞写job和最大活跃前台请求预算。存在promotion或SSD read时不得启动新写；非urgent写超预算只延后，不修改resident或命中状态。请求在第一个完整block出现前就登记为活跃，避免keyless阶段绕过前台预算。
+10. deferred候选以一个逻辑block的全部预期KV group为原子执行单元；缺group或整组超过单步物理字节预算时整体延后，不能部分发布。非紧急写只在一次低压到高压的pressure episode内获得有界信用，目标钳制到SSD容量；没有净储备增长时信用耗尽并停止继续调度。
+11. SSD准入学习只使用worker实际执行的store/load耗时；submit到scheduler迟轮询的生命周期延迟保留为用户可见遥测，但不得反馈为物理I/O成本。
 
 ## 4. 在线反馈闭环
 
@@ -109,7 +111,7 @@ run-scoped JSONL 至少包含：
 - `policy_fallback`：异常或非法结果的回退原因。
 - `policy_feature_summary`：各信号的 available/nonzero/min/max/mean。
 - `backing_admission` / `sticky_store_upgrade`：请求级物理成本、升级原因和有界次数。
-- `ssd_backing_deferred`：`foreground_read_priority`、`write_job_budget`或`foreground_request_budget`。
+- `ssd_backing_deferred`：`foreground_read_priority`、`write_job_budget`、`foreground_request_budget`、`incomplete_kv_group`、`logical_group_byte_budget`或`pressure_episode_budget`。
 - `ssd_store_complete`：包括 `policy_skipped_key_ids`和`resource_skipped_key_ids`，与completed/skipped-existing分开；同时记录durability和SSD阶段耗时。
 
 同步由 `ReqContext` 触发的 decision、access/reuse/ghost-hit、weight update、store fallback、load fallback、`backing_admission` 和 `sticky_store_upgrade` 必须原样记录非空 `request_id`。该字段只用于把稳定 trace request 关联到 phase；不得用 key、时间或“最近请求”推断。异步 SSD 完成/跳过/load result、eviction、urgent backing、feature summary 和 reset 没有唯一请求 owner，必须省略 `request_id` 并保持 aggregate-only；`unassigned_event_count` 因此不等同于失败。

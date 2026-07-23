@@ -16,7 +16,12 @@
 
 当前未复制vLLM源码。主路径使用vLLM内置`OffloadingConnector`和公开out-of-tree `OffloadingSpec`、canonical shared offload region及tier manager接口集成。
 
-仓库包含最小LMCache-derived适配边界：`src/saver/dataplane/lmcache_derived/`调用已安装LMCache包提供的PinMemoryAllocator和`multi_layer_kv_transfer`能力，并在文件头和包说明中标注Apache-2.0来源。早期面向LMCache公共插件API的实验实现已在2026-07-22仓库收敛中删除：该实现未接入`SAVEROffloadingSpec`主路径，且另建catalog/FTRL/fallback状态，不能作为当前能力。历史设计和AI辅助记录仍由Git历史及`docs/progress/009-saver-on-lmcache.md`保留。逐文件来源、版本、用途、本队增量和许可证副本见`third_party/README.md`及`third_party/LMCache-LICENSE-Apache-2.0.txt`。
+活跃LMCache适配边界只有`src/integration/vllm/offloading/mlt_handler.py`：它调用已安装LMCache
+包提供的`multi_layer_kv_transfer`和布局工具，并由SAVER实现能力、正确性、相对native性能
+门禁和fallback。旧LMCache-derived connector、pinned payload store和公共插件实验已随legacy
+数据面退休，不能作为当前能力；历史设计和AI辅助记录仍由Git历史及
+`docs/progress/009-saver-on-lmcache.md`保留。逐文件来源、版本、用途、本队增量和许可证副本
+见`third_party/README.md`及`third_party/LMCache-LICENSE-Apache-2.0.txt`。
 
 ## 待调研项目
 
@@ -35,7 +40,9 @@
 - 关键优化：将小page聚合为可配置chunk，批量传输；逐层compute-I/O流水；排队期预取；独立数据移动进程；零拷贝和引用计数；动态offloading。
 - 对本队启发：不重写PagedAttention；先部署`vLLM + LMCache`基线，再通过vLLM动态Connector和独立策略层实现驱逐、加载/预取与压缩改进。
 - 重要边界：LMCache默认假设输入和输出token数量一致，依赖attention内部状态的token dropping并不适合直接在Connector层实现，应视为高风险方向。
-- 当前引入范围：论文调研、配置方式、接口设计参考和`multi_layer_kv_transfer`能力门禁；活跃LMCache-derived适配边界仅为`src/saver/dataplane/lmcache_derived/`。当前主线benchmark使用`SAVEROffloadingSpec`，不把legacy Connector或已删除实验plugin的历史结果混入主线结论。
+- 当前引入范围：论文调研、配置方式、接口设计参考和`multi_layer_kv_transfer`能力门禁；
+  活跃适配文件仅为`src/integration/vllm/offloading/mlt_handler.py`。当前主线benchmark使用
+  `SAVEROffloadingSpec`，不把已退休Connector或实验plugin的历史结果混入主线结论。
 
 ## 赛题参考文献
 

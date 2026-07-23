@@ -301,6 +301,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             backing_retry_limit=self.ssd_backing_retry_limit,
             store_admission_mode=self.store_admission_mode,
             store_probation_tokens=self.store_probation_tokens,
+            expected_kv_groups=len(self.kv_cache_config.kv_cache_groups),
         )
         primary = SAVERPrimaryTierOffloadingManager(
             num_blocks=self.num_blocks,

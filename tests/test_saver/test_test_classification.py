@@ -8,14 +8,14 @@ import pytest
 
 from conftest import (
     GPU_TEST_PATHS,
-    LEGACY_TEST_PATHS,
     NATIVE_TOOLCHAIN_TEST_PATHS,
+    OFFLINE_ALGORITHM_TEST_PATHS,
     markers_for_path,
 )
 
 
 _ALL_CLASSIFIED_PATHS = (
-    LEGACY_TEST_PATHS | NATIVE_TOOLCHAIN_TEST_PATHS | GPU_TEST_PATHS
+    OFFLINE_ALGORITHM_TEST_PATHS | NATIVE_TOOLCHAIN_TEST_PATHS | GPU_TEST_PATHS
 )
 
 
@@ -25,7 +25,7 @@ def test_registered_marker_names_are_available(pytestconfig):
         for line in pytestconfig.getini("markers")
         if ":" in line
     }
-    assert {"legacy", "native_toolchain", "gpu"} <= registered
+    assert {"offline_algorithm", "native_toolchain", "gpu"} <= registered
 
 
 def test_classification_paths_are_explicit_existing_files():
@@ -38,7 +38,10 @@ def test_classification_paths_are_explicit_existing_files():
 @pytest.mark.parametrize(
     ("path", "marker"),
     [
-        *[(path, "legacy") for path in sorted(LEGACY_TEST_PATHS)],
+        *[
+            (path, "offline_algorithm")
+            for path in sorted(OFFLINE_ALGORITHM_TEST_PATHS)
+        ],
         *[(path, "native_toolchain") for path in sorted(NATIVE_TOOLCHAIN_TEST_PATHS)],
         *[(path, "gpu") for path in sorted(GPU_TEST_PATHS)],
     ],
@@ -60,13 +63,9 @@ def test_mlt_cpu_safe_tests_are_not_marked_gpu():
     )
 
 
-def test_mixed_runtime_module_only_marks_frozen_control_plane_legacy():
+def test_shared_runtime_policy_is_not_an_offline_algorithm():
     path = "tests/test_saver/test_runtime_control_plane.py"
-    assert "legacy" in markers_for_path(
-        path,
-        nodeid=f"{path}::test_runtime_lookup_and_transition_lifecycle",
-    )
-    assert "legacy" not in markers_for_path(
+    assert "offline_algorithm" not in markers_for_path(
         path,
         nodeid=f"{path}::test_backing_admission_requires_repeat_and_positive_cost_margin",
     )

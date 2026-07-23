@@ -30,7 +30,7 @@ python -c "import torch, vllm; print('torch', torch.__version__, 'cuda', torch.v
 ```bash
 # 快速主路径：排除冻结legacy和需要原生MLT/CUDA工具链的模块
 python -m pytest tests/test_saver -q \
-  -m "not legacy and not native_toolchain and not gpu"
+  -m "not offline_algorithm and not native_toolchain and not gpu"
 
 # 完整单元回归（合并前权威集合）
 python -m pytest tests/test_saver -q
@@ -40,7 +40,7 @@ python -m pytest tests/test_saver -q -m "native_toolchain and not gpu"
 python -m pytest tests/test_saver -q -m gpu
 ```
 
-`legacy`只标注冻结connector/runtime/storage、GPU copy和离线压缩算法回归，不会从默认完整集合中跳过；
+`offline_algorithm`只标注尚未接入服务路径的离线压缩/质量算法，不会从默认完整集合中跳过；
 `native_toolchain`标注可选C++/MLT工具链，`gpu`标注实际分配CUDA tensor的测试。分类采用
 `tests/conftest.py`中的显式路径表，新文件不会因名称相似被静默归类。若只运行快速集合，
 报告必须写明未覆盖legacy、native toolchain和GPU子集，不能宣称完整回归通过。
@@ -63,7 +63,12 @@ export HF_ENDPOINT=https://hf-mirror.com
 python src/runtime/saver_bench.py --smoke --connector-mode saver-offload --model Qwen/Qwen3-4B
 ```
 
-`SAVER_LOAD_VERIFY=1`只会给legacy `SAVERConnector`安装SAVER-first调度补丁；主路径`SAVEROffloadingSpec`遵循vLLM原生offloading生命周期，不受该补丁强制。它可继续作为功能配置标签，但不能证明真实回填。主路径三级功能运行必须添加`--require-offload-roundtrip`，MLT双向功能运行必须添加`--require-mlt-roundtrip`；runner会在结果落盘后按GPU→CPU、SSD写读、SSD→CPU、CPU→GPU、external token和exact物理事件失败关门。正式性能矩阵不得使用这两个硬门禁替代重复实验和基线比较。
+旧`SAVER_LOAD_VERIFY=1`曾参与已经退休的legacy scheduler补丁；当前活跃代码不再安装该补丁。
+该变量只保留为历史命令兼容和功能配置标签，不能强制主`SAVEROffloadingSpec`发生回填，也
+不能证明真实命中。主路径三级功能运行必须添加`--require-offload-roundtrip`，MLT双向功能
+运行必须添加`--require-mlt-roundtrip`；runner会在结果落盘后按GPU→CPU、SSD写读、
+SSD→CPU、CPU→GPU、external token和exact物理事件失败关门。正式性能矩阵不得使用这两个
+硬门禁替代重复实验和基线比较。
 
 恢复正确性使用等价执行路径：`prefix_reuse`、`tier_stress`和`multi_round`
 会在冷态warmup后立即增加一次GPU驻留的`reference`重放，再施加压力并与
@@ -128,9 +133,6 @@ python src/runtime/saver_bench.py --smoke --connector-mode saver-offload \
 python src/runtime/saver_bench.py --smoke --connector-mode saver-offload \
   --model Qwen/Qwen3-4B \
   --model-path /root/autodl-tmp/models/Qwen3-4B
-
-# legacy正确性对照（不是当前主数据面或正式性能基线）
-python src/runtime/saver_bench.py --smoke --connector-mode saver-v2-legacy --model Qwen/Qwen3-4B
 
 # LMCache基线
 python src/runtime/saver_bench.py --smoke --connector-mode lmcache-cpu --model Qwen/Qwen3-4B
@@ -485,7 +487,9 @@ SSD store/load成本只采成功job并归一为每物理block EWMA，再按本�
 - **进程清理**：runner 只终止自己登记的PID/创建时间/进程组，不再全局扫描`vllm.entrypoints`或`/dev/nvidia*`。启动失败时先检查`tmp/saver_owned_servers.json`和端口，不要在共享机器直接`fuser -k /dev/nvidia*`。
 - **run隔离**：每次服务使用独立runtime目录、metrics路径和`run_id`；进程分片JSONL只追加本run事件，汇总器拒绝读取其他run的数据，最终结果和manifest仍原子发布。
 - **LMCache 验证**：LMCache 0.4.7 在 CUDA 13.0 + driver 580 上 **完全正常**。`lmcache-cpu` smoke (22/22) + multi_round (106/106) 均通过。
-- **主路径**：`saver-offload`使用vLLM canonical `SharedOffloadRegion`和SAVER完整块SSD后端。`saver-v2-legacy`只用于历史正确性回归；运行时压缩入口已退休。量化与质量算法模块保留，待以完整块主SSD codec接入并通过独立门禁后再定义服务级压缩实验。
+- **主路径**：`saver-offload`使用vLLM canonical `SharedOffloadRegion`和SAVER完整块SSD后端。
+  旧connector数据面和CLI已退休；量化与质量算法模块保留，待以完整块主SSD codec接入并
+  通过独立门禁后再定义服务级压缩实验。
 - **MLT策略**：新路径默认`--mlt-mode auto`，只有布局/拓扑/锁页内存门禁、真实CUDA正确性自检和相对native roundtrip性能门禁全部通过才启用双向MLT；启动时使用最多4个block交替测量三次双向roundtrip中位数，MLT慢于native的1.25倍时记录`effective=native`和原因。`on`要求能力与自检成功但允许显式越过慢速阈值，`off`明确使用native handler。WSL的`auto`使用`wsl-safe-copy`。`--enable-mlt`是兼容别名，等价于`on`。
 - **MLT canonical ABI**：vLLM canonical tensor的二维`torch.int8`是字节页，不是FP8证据。逻辑dtype、量化模式和page geometry取自`AttentionSpec`；当前真实量化、padding、非对称KV和复杂拓扑会fail-fast。
 - **MLT主机页快路径**：`--native-cpu-ops auto|on|off`控制C++ pack/unpack，默认`auto`；`--mlt-staging-pool-mb`控制有界页锁定staging池，默认64 MiB。正式功能门禁可用`on`证明没有回退，通用运行应保留`auto`。预构建和独立微基准如下；微基准只比较host pack/unpack，不能直接推导服务吞吐收益。
@@ -497,7 +501,7 @@ python experiments/bench_native_cpu_ops.py \
   --blocks 1,8,32 --pin-memory --output tmp/native-cpu-ops.json
 ```
 - **SSD持久目录**：默认每个run隔离并使用`run`模式，不保证服务重启复用。跨服务复用时显式传`--saver-ssd-root`进入严格`restart`模式，runner会在server启动前固定`PYTHONHASHSEED`并把seed/hash算法写入namespace；外部自定义启动也必须满足这一点。可变本地权重目录同时传`--saver-model-fingerprint`。
-- **SSD调度**：run-scoped默认deferred backing；跨服务root默认eager backing。读写线程数默认按进程CPU affinity自动定容，不能把某台机器的线程数硬编码成通用最优值。`--metrics-mode summary|diagnostic|off`分别用于常规测量、故障审计和非证据型局部诊断。
+- **SSD调度**：run-scoped默认deferred backing；跨服务root默认eager backing。线程数默认按进程CPU affinity自动定容；所有worker全局优先load，但连续load突发有界，避免write永久饥饿。非紧急backing受pressure episode信用、SSD容量、完整KV group单步字节预算及前台请求预算共同约束，不能把某台机器的线程数或压力阈值硬编码成通用最优值。`--metrics-mode summary|diagnostic|off`分别用于常规测量、故障审计和非证据型局部诊断。
 - **工件**：单配置无论成功或启动/运行失败，都应在`--output-dir`得到`run_status.json`、command、environment、server log、raw metrics和`MANIFEST.sha256`。失败后先保存该目录再修改或重试。
 
 ## 原生Linux服务级最小门禁
@@ -510,12 +514,12 @@ python experiments/run_native_data_gates.py \
   --model-path /actual/model/snapshot \
   --output-root /root/proj21/tmp/native-faults-$(date +%Y%m%d-%H%M%S) \
   --gates expected-ssd-fault \
-  --fault-cases enospc,after-publish,load-cancel \
+  --fault-cases enospc,after-publish,load-cancel,short-write,queue-saturation \
   --context-len 2048 --max-model-len 4608 \
   --gpu-memory-utilization 0.40 --cpu-gb 0.25 --ssd-gb 4
 ```
 
-runner会保留普通`--require-offload-roundtrip`，因此进程可按预期非零退出，但只允许相应`ssd_store_failures=0`或`ssd_load_failures=0`谓词失败；其余完整物理往返、exact和run identity必须成立。restart store批次允许部分成功，失败事件中已完成的`completed_key_ids`仍可构成故障发生后未受影响的物理链，真正failed/resource-skipped key不得冒充成功。load是staged all-or-nothing；`load-cancel`使用专用两轮压力，第一次取消后必须exact fail-open，第二轮重放同一有界压力工作集再次逐出同一target，并要求整组被取消key随后以同一job/consumer血缘和相同集合完成successful SSD load→GPU completion。故障key还要证明在合法重试前未被发布为resident/store/external hit。故障注入和该专用workload都强制标记为diagnostic-only，并禁止与smoke、trace-pair、消融或非专用workload组合；不能只看到注入异常、全局external token或最终一次exact就写成门禁通过或性能结论。
+runner会保留普通`--require-offload-roundtrip`。`enospc`、`after-publish`、`load-cancel`和`short-write`要求预期故障被观察，因此进程可按合同非零退出，但只允许相应故障谓词失败；其余完整物理往返、exact和run identity必须成立。`queue-saturation`验证的是可重算写在资源饱和时被`resource_skipped`且CPU父任务继续、读取仍可前进，因此其runner应零退出并通过普通物理门禁，不能把资源跳过伪装成I/O失败。restart store批次允许部分成功，失败事件中已完成的`completed_key_ids`仍可构成故障发生后未受影响的物理链，真正failed/resource-skipped key不得冒充成功。load是staged all-or-nothing；`load-cancel`使用专用两轮压力，第一次取消后必须exact fail-open，第二轮重放同一有界压力工作集再次逐出同一target，并要求整组被取消key随后以同一job/consumer血缘和相同集合完成successful SSD load→GPU completion。故障key还要证明在合法重试前未被发布为resident/store/external hit。故障注入和该专用workload都强制标记为diagnostic-only，并禁止与smoke、trace-pair、消融或非专用workload组合；不能只看到注入异常、全局external token或最终一次exact就写成门禁通过或性能结论。
 
 `shared-flight`要求同边界并发请求、唯一物理读、每个consumer完成同一flight，并至少有一个
 consumer在flight后把完整shared key集合真实恢复到GPU；其他consumer可复用刚恢复的GPU/APC
@@ -580,11 +584,17 @@ python experiments/run_persistence_gate.py \
 
 ## 已知限制
 
-- 新主路径不再依赖legacy connector的进程内tensor payload单例，但MLT当前只验收到`world_size=1`；多GPU/TP/PP会回退native handler，尚未做正式功能矩阵。
+- 主路径不依赖进程内tensor payload单例；MLT当前只验收到`world_size=1`，多GPU/TP/PP会
+  回退native handler，尚未做正式功能矩阵。
 - clean原生Linux单卡、单KV group、BF16逻辑布局中，`on`已观察到双向MLT和exact external recovery；旧`auto`只有MLT D2H而无CPU→GPU完成事件，不能列为通过。commit `c4316ec`随后使用`--require-mlt-roundtrip`重新确认`auto`双向MLT、128 external tokens和exact recovery；这些仍是单次功能证据，不是性能收益证据。
 - 性能门禁提交`8e4f354`的原生4096诊断中，启动门禁测得MLT/native roundtrip比值1.565，`auto`因此正确选择`effective=native`；同trace生产任务中，强制MLT的D2H/H2D约为111.7/26.2 ms，native约为2.7/1.7 ms。旧commit上的`auto effective=mlt`只保留为当时的功能证据，不能外推为当前默认引擎或性能收益；需要验证MLT功能时显式使用`on`和`--require-mlt-roundtrip`。
 - 外部offload不能绕过vLLM启动时至少容纳一个`max_model_len`请求的GPU KV容量检查，也不等于活跃请求attention级分页。
-- SSD文件和索引支持进程重启重建；历史clean原生三运行门禁已验证跨服务真实模型复用与定点corruption。提交`60426bc`验证了ENOSPC、publish后index前错误和load commit前取消的单次故障语义，但不等同于当前提交的服务级故障矩阵。模型权重变更隔离、当前提交的重叠shared-flight和部分prefix原生复验、真实进程crash/short-write/queue saturation及原生NVMe长压仍待按`docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md`执行。
+- SSD文件和索引支持进程重启重建；clean原生三运行门禁已验证跨服务真实模型复用与定点
+  corruption。后续clean提交还完成了已有安全故障hook、重叠shared-flight和受控LRU下
+  partial-prefix的服务级资格。short-write和queue saturation已实现service-safe hook并通过
+  本地回归，但仍待当前clean commit的原生复验；模型权重变更隔离、真实进程crash及原生
+  NVMe长压仍待按
+  `docs/analysis/2026-07-24-repository-closeout-execution-plan.md`执行。
 - **GPU 必须饱和才能触发驱逐**：`max_model_len` 设为 `clen+olen+64`（非 `+512`），`max_num_seqs` 动态计算（目标 GPU≥85%），filler 数量根据实际容量自适应。否则 vLLM 永不驱逐 → SAVER save 不触发 → catalog 空。
 - **结果口径**：最终性能和上下文扩展数据必须有当前commit、环境、命令和原始输出目录。APC-first历史矩阵不能单独证明SAVER外部回填；当前风险和验证顺序见`docs/analysis/finals-readiness.md`。
 - **指标口径**：cache hit只取API/connector的物理token计数；没有物理计数时填N/A，不再用TTFT反推。单配置`context_extension_factor`为N/A；正式倍数只由固定单请求长度、物理复用门禁通过的工作集边界搜索计算，并以APC为GPU-only基线。该值不表示活跃请求`max_model_len`被扩展。WSL无法提供NVIDIA按进程显存时明确标为unavailable，不把0MB解释为真实峰值。

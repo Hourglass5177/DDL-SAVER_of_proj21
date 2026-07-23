@@ -32,6 +32,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
 )
 
+from .codec import IdentityCodec, Payload
 from .metrics import OffloadMetrics
 from .io_executor import CancelDisposition, DualPriorityBlockExecutor
 
@@ -50,21 +51,39 @@ _RUN_SLAB_PREFIX = struct.Struct("<8sI32sIiII")
 _FAULT_MODES = {
     "none",
     "enospc_before_write",
+    "short_write_after_partial",
     "error_after_publish",
     "cancel_before_load_commit",
+    "queue_saturation",
 }
 
 
 class SSDFaultInjector:
     """One-shot phase fault used only by explicit correctness gates."""
 
-    def __init__(self, mode: str = "none") -> None:
+    _QUEUE_SATURATION_TIMEOUT_S = 2.0
+
+    def __init__(
+        self,
+        mode: str = "none",
+        *,
+        queue_saturation_timeout_s: float = _QUEUE_SATURATION_TIMEOUT_S,
+    ) -> None:
         normalized = str(mode).lower()
         if normalized not in _FAULT_MODES:
             raise ValueError(f"unknown SSD fault mode: {mode}")
+        if queue_saturation_timeout_s <= 0:
+            raise ValueError("queue saturation timeout must be positive")
         self.mode = normalized
         self._fired = False
         self._lock = threading.Lock()
+        # Queue saturation is deliberately an in-process, runner-configured
+        # diagnostic aid.  It never monkeypatches process-global I/O and has a
+        # hard timeout so a failed test cannot strand an SSD worker.
+        self._queue_saturation_timeout_s = float(queue_saturation_timeout_s)
+        self._queue_barrier_entered = threading.Event()
+        self._queue_barrier_released = threading.Event()
+        self._queue_barrier_claimed = False
 
     def trigger(self, phase: str) -> None:
         with self._lock:
@@ -76,6 +95,49 @@ class SSDFaultInjector:
         if phase == "cancel_before_load_commit":
             raise OSError(errno.ECANCELED, "injected SSD load cancellation")
         raise RuntimeError("injected SSD failure after payload publication")
+
+    @property
+    def queue_saturation_enabled(self) -> bool:
+        return self.mode == "queue_saturation"
+
+    def before_store_write(self) -> None:
+        """Run an optional store-write diagnostic without changing normal I/O."""
+        if self.queue_saturation_enabled:
+            self.hold_first_store_write()
+
+    def consume_partial_write(self) -> bool:
+        """Claim the one store that must fail after writing a positive prefix."""
+        with self._lock:
+            if self._fired or self.mode != "short_write_after_partial":
+                return False
+            self._fired = True
+            return True
+
+    def hold_first_store_write(self) -> None:
+        """Hold one store worker until backpressure or a bounded timeout.
+
+        The second store submission observes the intentionally occupied
+        pending-job slot and calls :meth:`release_queue_saturation`.  The
+        executor's global load priority lets queued reads use any worker not
+        already executing a store; running writes are not preempted.
+        """
+        with self._lock:
+            if not self.queue_saturation_enabled or self._queue_barrier_claimed:
+                return
+            self._queue_barrier_claimed = True
+        self._queue_barrier_entered.set()
+        self._queue_barrier_released.wait(self._queue_saturation_timeout_s)
+        # Make timeout terminal as well: no later submit can leave a stale
+        # blocked diagnostic barrier behind.
+        self._queue_barrier_released.set()
+
+    def release_queue_saturation(self) -> None:
+        if self.queue_saturation_enabled:
+            self._queue_barrier_released.set()
+
+    def wait_for_queue_saturation(self, timeout_s: float) -> bool:
+        """Testing-only observation point; never used on normal data paths."""
+        return self._queue_barrier_entered.wait(timeout_s)
 
 
 @dataclass(frozen=True)
@@ -206,6 +268,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         except (AttributeError, OSError):
             effective_cpus = os.cpu_count() or 1
         extra = getattr(offloading_spec, "extra_config", {})
+        self._fault_injector = fault_injector or SSDFaultInjector()
         read_threads = (
             int(n_read_threads)
             if int(n_read_threads) > 0
@@ -235,6 +298,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 else legacy_limit or 2 * write_threads
             ),
         )
+        if self._fault_injector.queue_saturation_enabled:
+            # The diagnostic barrier occupies exactly one store job.  Keeping
+            # this limit in the tier, rather than changing global executor
+            # behavior, makes the following store deterministically fail-open.
+            self._max_pending_write_jobs = 1
         requested_pending_write_bytes = max_pending_write_bytes
         self._max_pending_read_bytes = max(
             self._block_size,
@@ -254,16 +322,35 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             raise ValueError("SSD persistence_mode must be run or restart")
         self._strict_durability = self._persistence_mode == "restart"
         self._run_slab_enabled = not self._strict_durability
+        self._codec = IdentityCodec()
+        if self._run_slab_enabled and not (
+            self._codec.fixed_size and isinstance(self._codec, IdentityCodec)
+        ):
+            raise ValueError("SSD run slab only supports fixed-size identity codec")
         self._checksum_algorithm = (
             "blake2b-128" if self._strict_durability else "crc32"
         )
         self._coordinator = coordinator
-        self._fault_injector = fault_injector or SSDFaultInjector()
-        self._namespace = dict(namespace)
-        self._namespace["ssd_schema"] = _SCHEMA_VERSION
-        self._namespace["ssd_checksum_algorithm"] = self._checksum_algorithm
-        namespace_json = _canonical_json(self._namespace)
-        self._namespace_id = hashlib.sha256(namespace_json).hexdigest()[:24]
+        legacy_namespace = dict(namespace)
+        supplied_codec = legacy_namespace.pop("ssd_codec", None)
+        if supplied_codec not in (None, self._codec.namespace_identity):
+            raise ValueError("SSD namespace codec identity conflicts with runtime")
+        legacy_namespace["ssd_schema"] = _SCHEMA_VERSION
+        legacy_namespace["ssd_checksum_algorithm"] = self._checksum_algorithm
+        codec_namespace = dict(legacy_namespace)
+        codec_namespace["ssd_codec"] = self._codec.namespace_identity
+        legacy_namespace_json = _canonical_json(legacy_namespace)
+        codec_namespace_json = _canonical_json(codec_namespace)
+        self._legacy_namespace_id = hashlib.sha256(legacy_namespace_json).hexdigest()[:24]
+        codec_namespace_id = hashlib.sha256(codec_namespace_json).hexdigest()[:24]
+        root_base = Path(root_dir).expanduser().resolve()
+        # A namespace schema change intentionally invalidates recomputable old
+        # cache roots.  The decoder understands an identity-v0 header for an
+        # explicit migration tool, but the live tier never mixes new v1
+        # publications into a namespace that lacks codec identity.
+        self._namespace = codec_namespace
+        namespace_json = codec_namespace_json
+        self._namespace_id = codec_namespace_id
         if self._run_slab_enabled:
             record_bytes = _RUN_SLAB_PREFIX.size + self._block_size
         else:
@@ -273,6 +360,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 + len(_canonical_json(self._header(probe_key, "0" * 32)))
                 + self._block_size
             )
+        self._capacity_blocks = self._capacity_bytes // record_bytes
         # Account in physical queued bytes, including durable headers. The
         # default permits one primary-pool working set; explicit configuration
         # remains a hard limit and can intentionally reject a larger batch.
@@ -292,7 +380,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             mode=str(extra.get("metrics_mode", "diagnostic")),
         )
 
-        self._root = Path(root_dir).expanduser().resolve() / self._namespace_id
+        self._root = root_base / self._namespace_id
         self._blocks_dir = self._root / "blocks"
         self._quarantine_dir = self._root / "quarantine"
         self._blocks_dir.mkdir(parents=True, exist_ok=True)
@@ -384,9 +472,16 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
     def _absolute_path(self, relative: str | Path) -> Path:
         return self._blocks_dir / relative
 
-    def _header(self, key: OffloadKey, checksum: str) -> dict[str, object]:
+    def _header(
+        self,
+        key: OffloadKey,
+        checksum: str,
+        *,
+        encoded_size: int | None = None,
+    ) -> dict[str, object]:
         digest, group = _key_parts(key)
-        return {
+        physical_size = self._block_size if encoded_size is None else int(encoded_size)
+        header: dict[str, object] = {
             "schema": _SCHEMA_VERSION,
             "namespace": self._namespace_id,
             "block_hash": digest,
@@ -394,9 +489,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             "payload_size": self._block_size,
             "checksum": checksum,
             "checksum_algorithm": self._checksum_algorithm,
-            "codec_requested": "none",
-            "codec_effective": "none",
         }
+        header.update(self._codec.header_fields(encoded_size=physical_size))
+        return header
 
     @staticmethod
     def _write_all(
@@ -527,25 +622,41 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         finally:
             os.close(fd)
 
-    def _encode_file(self, key: OffloadKey, payload: bytes) -> tuple[bytes, str]:
-        checksum = self._checksum(payload)
-        header = _canonical_json(self._header(key, checksum))
+    def _encode_file(self, key: OffloadKey, payload: Payload) -> tuple[bytes, str]:
+        encoded = self._codec.encode(payload)
+        checksum = self._checksum(encoded)
+        header = _canonical_json(
+            self._header(key, checksum, encoded_size=len(encoded))
+        )
         if len(header) > _MAX_HEADER_BYTES:
             raise ValueError("SSD block header is unexpectedly large")
-        return _PREFIX.pack(_MAGIC, _SCHEMA_VERSION, len(header)) + header + payload, checksum
+        # This helper is only used by tests/capacity probes.  The store path
+        # below retains the original memoryview and writes it with writev.
+        return (
+            _PREFIX.pack(_MAGIC, _SCHEMA_VERSION, len(header))
+            + header
+            + bytes(encoded),
+            checksum,
+        )
 
     def _validate_header(
         self, header: dict[str, object], *, expected_key: str | None
-    ) -> None:
+    ) -> int:
         key_text = f"{header.get('block_hash')}:g{header.get('group')}"
         if expected_key is not None and key_text != expected_key:
             raise ValueError("SSD block key mismatch")
         if header.get("namespace") != self._namespace_id:
             raise ValueError("SSD block namespace mismatch")
-        if int(header.get("payload_size", -1)) != self._block_size:
+        payload_size = header.get("payload_size")
+        if (
+            isinstance(payload_size, bool)
+            or not isinstance(payload_size, int)
+            or payload_size != self._block_size
+        ):
             raise ValueError("SSD block payload geometry mismatch")
         if header.get("checksum_algorithm") != self._checksum_algorithm:
             raise ValueError("unsupported SSD checksum algorithm")
+        return self._codec.validate_header(header, logical_size=self._block_size)
 
     def _checksum(self, payload: bytes | bytearray | memoryview) -> str:
         if self._checksum_algorithm == "crc32":
@@ -554,7 +665,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
 
     def _read_header(
         self, fd: int, *, expected_key: str | None
-    ) -> tuple[dict[str, object], int]:
+    ) -> tuple[dict[str, object], int, int]:
         prefix = os.pread(fd, _PREFIX.size, 0)
         if len(prefix) != _PREFIX.size:
             raise ValueError("truncated SSD block header")
@@ -567,12 +678,12 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         if len(raw_header) != header_len:
             raise ValueError("truncated SSD block metadata")
         header = json.loads(raw_header)
-        self._validate_header(header, expected_key=expected_key)
-        return header, _PREFIX.size + header_len
+        encoded_size = self._validate_header(header, expected_key=expected_key)
+        return header, _PREFIX.size + header_len, encoded_size
 
     def _decode_bytes(
         self, raw: bytes, expected_key: str | None = None
-    ) -> tuple[dict, bytes]:
+    ) -> tuple[dict, Payload]:
         if len(raw) < _PREFIX.size:
             raise ValueError("truncated SSD block header")
         magic, version, header_len = _PREFIX.unpack_from(raw)
@@ -584,16 +695,19 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         if payload_offset > len(raw):
             raise ValueError("truncated SSD block metadata")
         header = json.loads(raw[_PREFIX.size:payload_offset])
-        payload = raw[payload_offset:]
-        self._validate_header(header, expected_key=expected_key)
-        if len(payload) != self._block_size:
+        encoded = raw[payload_offset:]
+        encoded_size = self._validate_header(header, expected_key=expected_key)
+        if len(encoded) != encoded_size:
             raise ValueError("truncated SSD block payload")
-        checksum = self._checksum(payload)
+        checksum = self._checksum(encoded)
         if checksum != header.get("checksum"):
             raise ValueError("SSD block checksum mismatch")
+        payload = self._codec.decode(encoded, logical_size=self._block_size)
         return header, payload
 
-    def _decode_file(self, path: Path, expected_key: str | None = None) -> tuple[dict, bytes]:
+    def _decode_file(
+        self, path: Path, expected_key: str | None = None
+    ) -> tuple[dict, Payload]:
         return self._decode_bytes(path.read_bytes(), expected_key=expected_key)
 
     @staticmethod
@@ -613,6 +727,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             ("namespace", "namespace_mismatch"),
             ("key mismatch", "key_mismatch"),
             ("geometry", "geometry_mismatch"),
+            ("codec", "codec_mismatch"),
             ("schema", "schema_mismatch"),
             ("short ssd write", "short_write"),
             ("injected ssd failure after payload publication", "after_publish"),
@@ -1008,8 +1123,18 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     time.perf_counter_ns() - encode_started
                 ) / 1_000.0
                 self._fault_injector.trigger("enospc_before_write")
+                self._fault_injector.before_store_write()
                 write_started = time.perf_counter_ns()
                 try:
+                    if self._fault_injector.consume_partial_write():
+                        written = os.pwrite(
+                            self._run_slab_fd,
+                            prefix[: max(1, len(prefix) // 2)],
+                            slot_index * self._run_slot_size,
+                        )
+                        if written <= 0:
+                            raise OSError("injected zero-byte short SSD write")
+                        raise OSError("injected partial short SSD write")
                     self._pwrite_header_payload(
                         self._run_slab_fd,
                         prefix,
@@ -1201,6 +1326,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 )
                 return
             if over_budget:
+                self._fault_injector.release_queue_saturation()
                 future: Future[_JobOutcome] = Future()
                 resource_skipped = tuple(
                     sorted(_key_text(key) for _index, key in new)
@@ -1289,6 +1415,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 ),
             )
         except RuntimeError:
+            self._fault_injector.release_queue_saturation()
             with self._lock:
                 for _key, _block_id, slot_index in assignments:
                     self._run_free_slots.append(slot_index)
@@ -1410,6 +1537,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 or byte_budget_exceeded
                 or not self._executor.can_submit(len(new_key_texts))
             ):
+                self._fault_injector.release_queue_saturation()
                 resource_skipped = tuple(sorted(new_key_texts))
                 future = Future()
                 future.set_result(
@@ -1501,6 +1629,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 "store", calls, job_id=job_metadata.job_id
             )
         except RuntimeError:
+            self._fault_injector.release_queue_saturation()
             block_futures = []
             future = Future()
             future.set_result(
@@ -1574,8 +1703,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             offset = block_id * self._block_size
             payload = self._primary_bytes[offset : offset + self._block_size]
             encode_started = time.perf_counter_ns()
-            checksum = self._checksum(payload)
-            header = _canonical_json(self._header(key, checksum))
+            encoded = self._codec.encode(payload)
+            checksum = self._checksum(encoded)
+            header = _canonical_json(
+                self._header(key, checksum, encoded_size=len(encoded))
+            )
             if len(header) > _MAX_HEADER_BYTES:
                 raise ValueError("SSD block header is unexpectedly large")
             prefix = _PREFIX.pack(_MAGIC, _SCHEMA_VERSION, len(header))
@@ -1589,9 +1721,14 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 final.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}"
             )
             self._fault_injector.trigger("enospc_before_write")
+            self._fault_injector.before_store_write()
+            if self._fault_injector.consume_partial_write():
+                partial = prefix[: max(1, len(prefix) // 2)]
+                self._write_all(tmp, partial, sync_data=False)
+                raise OSError("injected partial short SSD write")
             write_us, sync_us = self._writev_all(
                 tmp,
-                (prefix, header, payload),
+                (prefix, header, encoded),
                 sync_data=self._strict_durability,
             )
             timings_us["write_us"] = write_us
@@ -1602,7 +1739,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 time.perf_counter_ns() - rename_started
             ) / 1_000.0
             self._fault_injector.trigger("error_after_publish")
-            file_size = len(prefix) + len(header) + self._block_size
+            file_size = len(prefix) + len(header) + len(encoded)
             return _StoreBlockOutcome(
                 key_text=key_text,
                 row=(
@@ -2317,9 +2454,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             fd = os.open(path, os.O_RDONLY)
             try:
                 decode_started = time.perf_counter_ns()
-                header, payload_offset = self._read_header(
+                header, payload_offset, encoded_size = self._read_header(
                     fd, expected_key=key_text
                 )
+                if not self._codec.fixed_size or encoded_size != self._block_size:
+                    raise ValueError("SSD run object requires fixed-size identity codec")
                 timings_us["decode_checksum_us"] += (
                     time.perf_counter_ns() - decode_started
                 ) / 1_000.0
@@ -2336,6 +2475,12 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             checksum = self._checksum(target)
             if checksum != header.get("checksum"):
                 raise ValueError("SSD block checksum mismatch")
+            decoded = self._codec.decode(target, logical_size=self._block_size)
+            if decoded is not target:
+                # Identity returns the same staging view.  Keep this guarded
+                # branch for a future fixed-size codec, still before the
+                # all-or-nothing commit into the CPU primary region.
+                target[:] = decoded
             timings_us["decode_checksum_us"] += (
                 time.perf_counter_ns() - checksum_started
             ) / 1_000.0
@@ -2522,9 +2667,16 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         success=outcome.success,
                     )
                 if outcome.success and outcome.completed_blocks > 0:
+                    worker_latency_us = outcome.timings_us.get("total_worker_us")
+                    if (
+                        not isinstance(worker_latency_us, (int, float))
+                        or isinstance(worker_latency_us, bool)
+                        or worker_latency_us < 0
+                    ):
+                        worker_latency_us = latency_s * 1_000_000.0
                     self._coordinator.record_ssd_latency(
                         pending.direction,
-                        latency_s * 1_000_000.0,
+                        float(worker_latency_us),
                         blocks=outcome.completed_blocks,
                     )
                 self._coordinator.update_ssd_stats(self.stats())
@@ -2587,6 +2739,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 "blocks": count,
                 "used_bytes": self._used_bytes(),
                 "capacity_bytes": self._capacity_bytes,
+                "capacity_blocks": self._capacity_blocks,
                 "reserved_bytes": self._reserved_bytes,
                 "pending_jobs": len(self._jobs),
                 "pending_read_jobs": pending_reads,
@@ -2594,7 +2747,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 "pending_read_bytes": self._pending_read_bytes,
                 "max_pending_read_bytes": self._max_pending_read_bytes,
                 "pending_write_jobs": pending_writes,
+                "max_pending_write_jobs": self._max_pending_write_jobs,
                 "pending_write_bytes": self._reserved_bytes,
+                "max_pending_write_bytes": self._max_pending_write_bytes,
                 "queued_read_blocks": queued_reads,
                 "queued_write_blocks": queued_writes,
                 "active_key_count": len(self._active_keys),
@@ -2615,6 +2770,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             }
 
     def shutdown(self) -> None:
+        # A diagnostic queue barrier must never keep the executor alive during
+        # normal runner cleanup or an interrupted gate.
+        self._fault_injector.release_queue_saturation()
         self._executor.shutdown(wait=True)
         list(self.get_finished_jobs())
         with self._lock:

@@ -9,9 +9,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from src.integration.vllm.offloading.codec import IdentityCodec
 from src.integration.vllm.offloading.ssd_tier import (
     SAVERSSDSecondaryTier,
     SSDFaultInjector,
+    _MAGIC,
+    _PREFIX,
+    _SCHEMA_VERSION,
     _key_text,
 )
 from src.integration.vllm.offloading.io_executor import CancelDisposition
@@ -109,6 +113,38 @@ def test_ssd_whole_block_roundtrip_and_restart(tmp_path):
     assert _wait(restarted, 2).success
     np.testing.assert_array_equal(rows[2], expected)
     restarted.shutdown()
+
+
+def test_policy_cost_uses_worker_latency_not_scheduler_poll_delay(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(70)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        store_admission_mode="all",
+    )
+    coordinator.observe_request([key], "cost-owner")
+    coordinator.mark_cpu_resident(key, True)
+    tier = _tier(tmp_path, rows, coordinator=coordinator)
+    try:
+        tier.submit_store(_job(1, key, 1, False))
+        pending = tier._jobs[1]
+        outcome = pending.future.result(timeout=2.0)
+        expected_worker_us = float(outcome.timings_us["total_worker_us"])
+
+        monkeypatch.setattr(
+            "src.integration.vllm.offloading.ssd_tier.time.monotonic_ns",
+            lambda: pending.start_ns + 99_000_000_000,
+        )
+        assert list(tier.get_finished_jobs())[0].success
+
+        assert coordinator.snapshot(key).ssd_store_cost_us == pytest.approx(
+            expected_worker_us
+        )
+    finally:
+        tier.shutdown()
 
 
 def test_ssd_namespace_mismatch_is_a_miss(tmp_path):
@@ -269,6 +305,165 @@ def test_ssd_checksum_matches_persistence_contract(
         == checksum_algorithm
     )
     tier.shutdown()
+
+
+def test_restart_identity_codec_header_and_legacy_identity_header_are_readable(
+    tmp_path,
+):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    key = _key(20)
+    tier = _tier(tmp_path, rows, persistence_mode="restart")
+    try:
+        encoded, checksum = tier._encode_file(key, memoryview(rows[0]))
+        header, payload = tier._decode_bytes(encoded, expected_key=_key_text(key))
+        assert header["codec_requested"] == "identity"
+        assert header["codec_effective"] == "identity"
+        assert header["codec_version"] == 1
+        assert header["encoded_size"] == rows.shape[1]
+        np.testing.assert_array_equal(np.frombuffer(payload, dtype=np.uint8), rows[0])
+
+        legacy_header = dict(header)
+        legacy_header["codec_requested"] = "none"
+        legacy_header["codec_effective"] = "none"
+        legacy_header.pop("codec_version")
+        legacy_header.pop("encoded_size")
+        serialized = json.dumps(
+            legacy_header, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        legacy = (
+            _PREFIX.pack(_MAGIC, _SCHEMA_VERSION, len(serialized))
+            + serialized
+            + bytes(rows[0])
+        )
+        decoded_header, decoded_payload = tier._decode_bytes(
+            legacy, expected_key=_key_text(key)
+        )
+        assert decoded_header["codec_requested"] == "none"
+        assert tier._checksum(decoded_payload) == checksum
+    finally:
+        tier.shutdown()
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "unknown_codec",
+        "unknown_version",
+        "encoded_size_mismatch",
+        "noncanonical_payload_size",
+    ],
+)
+def test_restart_invalid_codec_header_fails_closed_without_cpu_commit(
+    tmp_path, mutation
+):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    key = _key(21)
+    tier = _tier(tmp_path, rows, persistence_mode="restart")
+    try:
+        tier.submit_store(_job(1, key, 0, False))
+        assert _wait(tier, 1).success
+        block_file = next(
+            (tmp_path / tier.namespace_id / "blocks").rglob("*.saver")
+        )
+        raw = block_file.read_bytes()
+        _magic, _version, header_size = _PREFIX.unpack_from(raw)
+        header_offset = _PREFIX.size
+        header_end = header_offset + header_size
+        header = json.loads(raw[header_offset:header_end])
+        if mutation == "unknown_codec":
+            header["codec_effective"] = "unknown"
+        elif mutation == "unknown_version":
+            header["codec_version"] = 2
+        elif mutation == "encoded_size_mismatch":
+            header["encoded_size"] = rows.shape[1] - 1
+        else:
+            header["payload_size"] = str(rows.shape[1])
+        serialized = json.dumps(
+            header, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        block_file.write_bytes(
+            _PREFIX.pack(_MAGIC, _SCHEMA_VERSION, len(serialized))
+            + serialized
+            + raw[header_end:]
+        )
+
+        rows[3].fill(37)
+        before = rows[3].copy()
+        tier.submit_load(_job(2, key, 3, True))
+        assert not _wait(tier, 2).success
+        np.testing.assert_array_equal(rows[3], before)
+        assert tier.lookup(key, ReqContext(f"invalid-codec-{mutation}")) is False
+    finally:
+        tier.shutdown()
+
+
+def test_restart_isolates_legacy_identity_namespace_and_writes_only_v1(
+    tmp_path,
+):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    expected = rows[0].copy()
+    key = _key(22)
+    first = _tier(tmp_path, rows, persistence_mode="restart")
+    first.submit_store(_job(1, key, 0, False))
+    assert _wait(first, 1).success
+    current_root = tmp_path / first.namespace_id
+    legacy_root = tmp_path / first._legacy_namespace_id
+    block_file = next((current_root / "blocks").rglob("*.saver"))
+    raw = block_file.read_bytes()
+    _magic, _version, header_size = _PREFIX.unpack_from(raw)
+    header_offset = _PREFIX.size
+    header_end = header_offset + header_size
+    header = json.loads(raw[header_offset:header_end])
+    header["namespace"] = first._legacy_namespace_id
+    header["codec_requested"] = "none"
+    header["codec_effective"] = "none"
+    header.pop("codec_version")
+    header.pop("encoded_size")
+    serialized = json.dumps(
+        header, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    block_file.write_bytes(
+        _PREFIX.pack(_MAGIC, _SCHEMA_VERSION, len(serialized))
+        + serialized
+        + raw[header_end:]
+    )
+    legacy_namespace = dict(first._namespace)
+    legacy_namespace.pop("ssd_codec")
+    first.shutdown()
+    current_root.rename(legacy_root)
+    (legacy_root / "namespace.json").write_text(
+        json.dumps(legacy_namespace, sort_keys=True, separators=(",", ":")),
+        encoding="utf-8",
+    )
+
+    restarted = _tier(tmp_path, rows, persistence_mode="restart")
+    try:
+        assert restarted.namespace_id != first._legacy_namespace_id
+        assert restarted.lookup(key, ReqContext("legacy-isolated")) is False
+        assert json.loads(
+            (tmp_path / restarted.namespace_id / "namespace.json").read_text()
+        )["ssd_codec"] == IdentityCodec().namespace_identity
+
+        new_key = _key(23)
+        rows[1] = expected
+        restarted.submit_store(_job(2, new_key, 1, False))
+        assert _wait(restarted, 2).success
+        assert restarted.lookup(new_key, ReqContext("v1-current")) is True
+        assert list(legacy_root.joinpath("blocks").rglob("*.saver"))
+        assert list(
+            (tmp_path / restarted.namespace_id / "blocks").rglob("*.saver")
+        )
+        current_namespace_id = restarted.namespace_id
+    finally:
+        restarted.shutdown()
+
+    again = _tier(tmp_path, rows, persistence_mode="restart")
+    try:
+        assert again.namespace_id == current_namespace_id
+        assert again.lookup(new_key, ReqContext("v1-restart")) is True
+        assert again.lookup(key, ReqContext("legacy-still-isolated")) is False
+    finally:
+        again.shutdown()
 
 
 def test_ssd_capacity_evicts_oldest_complete_file(tmp_path):
@@ -472,11 +667,174 @@ def test_write_all_retries_partial_os_writes(tmp_path, monkeypatch):
     assert target.read_bytes() == payload
 
 
+def test_writev_all_retries_partial_os_writes(tmp_path, monkeypatch):
+    target = tmp_path / "partial-writev.bin"
+    payloads = (b"header-", bytes(range(251)) * 4)
+    real_write = os.write
+
+    def partial_writev(fd, vectors):
+        raw = b"".join(bytes(vector) for vector in vectors)
+        return real_write(fd, raw[:7])
+
+    monkeypatch.setattr(
+        "src.integration.vllm.offloading.ssd_tier.os.writev", partial_writev
+    )
+    SAVERSSDSecondaryTier._writev_all(target, payloads, sync_data=False)
+    assert target.read_bytes() == b"".join(payloads)
+
+
+@pytest.mark.skipif(not hasattr(os, "pwritev"), reason="pwritev is unavailable")
+def test_run_slab_pwrite_retries_partial_os_writes(tmp_path, monkeypatch):
+    target = tmp_path / "partial-pwritev.bin"
+    fd = os.open(target, os.O_CREAT | os.O_RDWR, 0o600)
+    header = b"header-"
+    payload = memoryview(bytes(range(251)) * 2)
+    real_pwrite = os.pwrite
+
+    def partial_pwritev(actual_fd, vectors, offset):
+        raw = b"".join(bytes(vector) for vector in vectors)
+        return real_pwrite(actual_fd, raw[:5], offset)
+
+    monkeypatch.setattr(
+        "src.integration.vllm.offloading.ssd_tier.os.pwritev", partial_pwritev
+    )
+    try:
+        SAVERSSDSecondaryTier._pwrite_header_payload(fd, header, payload, 0)
+        assert os.pread(fd, len(header) + len(payload), 0) == header + payload
+    finally:
+        payload.release()
+        os.close(fd)
+
+
+def test_writev_all_rejects_zero_write(tmp_path, monkeypatch):
+    target = tmp_path / "zero-writev.bin"
+
+    def zero_writev(*_args, **_kwargs):
+        return 0
+
+    monkeypatch.setattr(
+        "src.integration.vllm.offloading.ssd_tier.os.writev", zero_writev
+    )
+    with pytest.raises(OSError, match="short SSD write"):
+        SAVERSSDSecondaryTier._writev_all(target, (b"payload",), sync_data=False)
+
+
 def test_short_write_failure_has_stable_reason_code():
     assert (
         SAVERSSDSecondaryTier._failure_code(OSError("short SSD write"))
         == "short_write"
     )
+
+
+@pytest.mark.parametrize("persistence_mode", ["run", "restart"])
+def test_injected_short_write_never_publishes_ssd_state_and_cpu_can_fail_open(
+    tmp_path, persistence_mode
+):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    key = _key(87)
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, ssd_enabled=True)
+    coordinator.mark_cpu_resident(key, True)
+    tier = _tier(
+        tmp_path,
+        rows,
+        coordinator=coordinator,
+        fault_mode="short_write_after_partial",
+        persistence_mode=persistence_mode,
+    )
+    try:
+        tier.submit_store(_job(87, key, 0, False))
+        assert not _wait(tier, 87).success
+        assert tier.lookup(key, ReqContext("short-write-miss")) is False
+        assert tier.stats()["blocks"] == 0
+        state = coordinator.snapshot(key)
+        assert state.cpu_resident is True
+        assert state.ssd_resident is False
+        assert state.ssd_backing_state == "failed"
+        if persistence_mode == "run":
+            assert len(tier._run_free_slots) == tier._run_slot_count
+            assert not tier._catalog
+        else:
+            assert not list((tmp_path / tier.namespace_id / "blocks").rglob("*.saver"))
+            assert not list((tmp_path / tier.namespace_id / "blocks").rglob("*.tmp.*"))
+            assert tier._db.execute("SELECT COUNT(*) FROM blocks").fetchone()[0] == 0
+    finally:
+        tier.shutdown()
+
+
+def test_diagnostic_queue_saturation_is_bounded_releases_and_preserves_read_priority(
+    tmp_path,
+):
+    rows = np.arange(6 * 128, dtype=np.uint8).reshape(6, 128)
+    readable_key, blocked_key, skipped_key = _key(88), _key(89), _key(90)
+    writer = _tier(tmp_path, rows, persistence_mode="restart")
+    try:
+        writer.submit_store(_job(88, readable_key, 0, False))
+        assert _wait(writer, 88).success
+    finally:
+        writer.shutdown()
+
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, ssd_enabled=True)
+    for key in (blocked_key, skipped_key):
+        coordinator.mark_cpu_resident(key, True)
+    tier = _tier(
+        tmp_path,
+        rows,
+        coordinator=coordinator,
+        fault_mode="queue_saturation",
+        persistence_mode="restart",
+    )
+    try:
+        assert tier.stats()["max_pending_write_jobs"] == 1
+        tier.submit_store(_job(89, blocked_key, 1, False))
+        assert tier._fault_injector.wait_for_queue_saturation(1.0)
+
+        rows[4].fill(0)
+        tier.submit_load(_job(90, readable_key, 4, True))
+        assert _wait(tier, 90).success
+        np.testing.assert_array_equal(rows[4], rows[0])
+
+        tier.submit_store(_job(91, skipped_key, 2, False))
+        assert _wait(tier, 91).success
+        assert tier.lookup(skipped_key, ReqContext("queue-skip")) is False
+        skipped_state = coordinator.snapshot(skipped_key)
+        assert skipped_state.cpu_resident is True
+        assert skipped_state.ssd_resident is False
+        assert skipped_state.last_action == "ssd_store_skipped"
+        assert _wait(tier, 89).success
+        assert tier.lookup(blocked_key, ReqContext("queue-published")) is True
+    finally:
+        tier.shutdown()
+
+    events = [
+        json.loads(line)
+        for path in (tmp_path / "metrics").glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    completion = next(
+        event
+        for event in events
+        if event.get("event") == "ssd_store_complete"
+        and event.get("job_id") == 91
+    )
+    assert completion["success"] is True
+    assert completion["failure_code"] == "write_backpressure"
+    assert completion["resource_skipped_key_ids"] == [_key_text(skipped_key)]
+
+
+def test_queue_saturation_shutdown_releases_blocked_writer(tmp_path):
+    rows = np.arange(3 * 128, dtype=np.uint8).reshape(3, 128)
+    tier = _tier(
+        tmp_path,
+        rows,
+        fault_mode="queue_saturation",
+        persistence_mode="run",
+    )
+    tier.submit_store(_job(92, _key(91), 0, False))
+    assert tier._fault_injector.wait_for_queue_saturation(1.0)
+    closer = threading.Thread(target=tier.shutdown)
+    closer.start()
+    closer.join(timeout=1.0)
+    assert not closer.is_alive()
 
 
 def test_shutdown_drains_pending_store_before_restart(tmp_path):

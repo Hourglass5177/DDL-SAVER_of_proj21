@@ -69,7 +69,7 @@ python src/runtime/saver_bench.py [options]
 | `--context-len` | int | — | 上下文长度（tokens） |
 | `--gpu-memory-utilization` / `--gpu` | float | — | GPU显存利用率 |
 | `--output-len` | int | — | 输出长度（tokens） |
-| `--connector-mode` | str | `saver-offload` | 连接器模式：`saver-offload`/`saver-v2-legacy`/`vllm-cpu-offload`/`lmcache-cpu`/`apc`/`native`；旧`saver`/`saver-v2`别名已移除 |
+| `--connector-mode` | str | `saver-offload` | 连接器模式：`saver-offload`/`vllm-cpu-offload`/`lmcache-cpu`/`apc`/`native`；全部旧SAVER connector别名已移除 |
 | `--max-num-seqs` | int | — | 最大并发序列数 |
 | `--max-model-len` | int | — | 最大模型上下文长度 |
 | `--lmcache-cpu-gb` | float | `configs/benchmark.yaml` | CPU缓存池大小(GB)，当前基准配置为1.5GB |
@@ -106,7 +106,7 @@ python src/runtime/saver_bench.py [options]
 | `--ablation no_ghost_ftrl` | 关闭Ghost记录和FTRL更新 |
 | `--ablation no_admission` | 将准入门控改为全部接受 |
 | `--ablation no_force_eviction` | 关闭周期性强制驱逐 |
-| `--ablation no_mlt` | 新路径等价于`--mlt-mode off`；legacy同时关闭H2D和D2H MLT |
+| `--ablation no_mlt` | 主路径等价于`--mlt-mode off`，明确使用vLLM native双向传输 |
 
 #### 环境参数
 
@@ -156,7 +156,6 @@ HuggingFace配置时，runner优先使用实际加载revision的KV几何；YAML/
 | 模式 | 说明 |
 |------|------|
 | `saver-offload` | 当前默认主路径：vLLM canonical CPU + SAVER完整块SSD/MLT/telemetry |
-| `saver-v2-legacy` | 旧V2兼容正确性回归；不新增数据面功能，也不提供运行时压缩入口 |
 | `vllm-cpu-offload` | vLLM原生OffloadingConnector+CPUOffloadingSpec诊断基线 |
 | `lmcache-cpu` | LMCache CPU offload（直接竞品基线） |
 | `apc` | vLLM内置前缀缓存（GPU内基线） |
@@ -177,7 +176,7 @@ SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py --smoke --connector-mode s
 SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py --smoke \
   --connector-mode saver-offload --wsl --model Qwen/Qwen3-1.7B
 
-# 检查: exact_match=true、metrics_run_id匹配、错误数为0、pt_files_added=0。
+# 检查: exact_match=true、metrics_run_id匹配、错误数为0，且SSD物理事件与connector模式一致。
 # smoke不强制外部恢复，不能用load/promote或SAVER_LOAD_VERIFY单项宣称三级闭环。
 ```
 
@@ -222,12 +221,12 @@ python experiments/run_native_data_gates.py \
   --model-path /actual/model/snapshot \
   --output-root tmp/native-data-gates-$(date +%Y%m%d-%H%M%S) \
   --gates expected-ssd-fault \
-  --fault-cases enospc,after-publish,load-cancel \
+  --fault-cases enospc,after-publish,load-cancel,short-write,queue-saturation \
   --context-len 2048 --max-model-len 4608 \
   --gpu-memory-utilization 0.40 --cpu-gb 0.25 --ssd-gb 4
 ```
 
-`short-write`、`queue-saturation`、`crash-reconciliation`没有安全hook时必须报告`unsupported/N/A`。`shared-flight`和严格partial-prefix由同一脚本通过诊断专用
+`short-write`和`queue-saturation`使用service-safe诊断hook：前者先在run slot或restart临时文件产生正字节部分写，再证明失败清理且未产生resident/index；后者必须证明写回压被标记为resource-skipped、CPU父任务继续且读取仍可前进。两者在当前clean commit取得原生证据前只能写“本地合同已实现、原生待复验”。`crash-reconciliation`仍没有安全hook，必须报告`unsupported/N/A`。`shared-flight`和严格partial-prefix由同一脚本通过诊断专用
 `--service-gate-evidence`入口生产：前者先创建两个同prompt请求再由barrier同时释放，后者
 使用一块token-ID primer建立同缓存边界。两项都必须具备schema v2唯一请求账本、精确phase、
 请求ID/digest客户端事实和manager原始物理事件；partial还要对账primer与reference/recovery
@@ -486,7 +485,7 @@ python ... --port 18999
 2. LMCache-CPU模式在multi_round/tier_stress下崩溃
 
 **处理**:
-- multi_layer_kv_transfer在WSL2上自动关闭H2D路径。不要手动打开；需要对照时使用原生Linux上的`--ablation no_mlt`，它同时关闭H2D和D2H。
+- WSL2不作为原生MLT证据，`auto`会按能力门禁选择`wsl-safe-copy`或native。不要强制把WSL结果写成MLT收益；需要双向native对照时在原生Linux使用`--mlt-mode off`或等价的`--ablation no_mlt`。
 - LMCache-CPU崩→改用prefix_reuse workload
 - 终止本runner登记的服务进程组；共享环境不得直接`fuser -k /dev/nvidia*`
 

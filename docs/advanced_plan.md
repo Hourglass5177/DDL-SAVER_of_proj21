@@ -47,7 +47,9 @@ vLLM OffloadingConnector
 
 ### 3.2 legacy边界
 
-`SAVERConnectorV2`只通过`saver-v2-legacy`服务历史正确性回归。它不得接收新的CPU、SSD、MLT、namespace、状态机和正式指标能力，并明确拒绝已经退休的运行时压缩配置。量化与质量算法可独立研发；服务级压缩只能在主SSD codec边界重新接入。旧数据面按剩余历史回归价值另行整体退休。
+旧`SAVERConnector`/`SAVERConnectorV2`、进程内payload、旧runtime和storage数据面已经从
+活跃源码与CLI整体退休。量化与质量算法继续独立研发；服务级压缩只能在主SSD codec边界
+接入。历史实现、归属和正确性结论只通过Git与阶段报告保存，不恢复第二套服务路径。
 
 ### 3.3 LMCache边界
 

@@ -1,4 +1,4 @@
-"""Competition metric collection for SAVERConnector.
+"""Connector-neutral request metrics used by the benchmark runner.
 
 Monitors the four required proj21 evaluation dimensions:
 
@@ -104,8 +104,6 @@ class MetricsReport:
         default_factory=dict
     )
     saver_ssd_durability_counts: dict[str, int] = field(default_factory=dict)
-    pt_files_added: int = 0
-    payload_mb_added: float = 0.0
 
     # ── Metadata ──
     num_requests: int = 0
@@ -372,8 +370,6 @@ class SAVERMetricsCollector:
             "saver_tier_latency_us": report.saver_tier_latency_us,
             "saver_ssd_phase_latency_us": report.saver_ssd_phase_latency_us,
             "saver_ssd_durability_counts": report.saver_ssd_durability_counts,
-            "pt_files_added": report.pt_files_added,
-            "payload_mb_added": round(report.payload_mb_added, 2),
             # Metadata
             "num_requests": report.num_requests,
             "num_warm_requests": report.num_warm_requests,
