@@ -1,14 +1,18 @@
 import hashlib
 import json
 import struct
+from types import SimpleNamespace
 
 import pytest
 
 from experiments.run_persistence_gate import (
+    _command,
     _completed_key_ids,
     _events,
     _loaded_keys_before_first_store,
     _reconcile_persistence_events,
+    _validate_corruption_recovery,
+    _validate_restart_reuse,
     _validate_saver_file,
 )
 
@@ -31,6 +35,54 @@ def _published(timestamp, key):
         "timestamp_ns": timestamp,
         "success": True,
         "key_id": key,
+    }
+
+
+def _stage_result(
+    *,
+    run_id="run-2",
+    read_bytes=128,
+    external_tokens=16,
+    gpu_blocks=1,
+):
+    return {
+        "config": {
+            "run_id": run_id,
+            "metrics_run_id": run_id,
+            "metrics_git_commit": "abc123",
+            "metrics_git_dirty": False,
+        },
+        "phase": {"num_errors": 0},
+        "validation": {"exact_match": True},
+        "system": {"ssd_read_bytes": read_bytes},
+        "saver": {
+            "external_hit_tokens": external_tokens,
+            "ssd_gpu_load_completed_blocks": gpu_blocks,
+        },
+    }
+
+
+def _load(timestamp, key, *, run_id="run-2", completed_bytes=128):
+    return {
+        "event": "ssd_load_complete",
+        "run_id": run_id,
+        "timestamp_ns": timestamp,
+        "success": True,
+        "completed_blocks": 1,
+        "completed_bytes": completed_bytes,
+        "completed_key_ids": [key],
+    }
+
+
+def _gpu_load(timestamp, key, *, run_id="run-2", tokens=16):
+    return {
+        "event": "promotion_gpu_load_completed",
+        "run_id": run_id,
+        "timestamp_ns": timestamp,
+        "success": True,
+        "blocks": 1,
+        "tokens": tokens,
+        "completed_key_ids": [key],
     }
 
 
@@ -138,6 +190,150 @@ def test_reused_key_count_is_bounded_by_first_physical_store():
         "a",
         "b",
     }
+
+
+def test_persistence_commands_only_require_same_run_roundtrip_for_populate(
+    tmp_path,
+):
+    args = SimpleNamespace(
+        model="Qwen/Qwen3-4B",
+        model_path=None,
+        served_model_name=None,
+        context_len=2048,
+        max_model_len=4608,
+        gpu_memory_utilization=0.4,
+        output_len=4,
+        cpu_gb=0.25,
+        ssd_gb=4.0,
+        seed=42,
+        port=18910,
+        wsl=False,
+    )
+
+    populate = _command(
+        args,
+        tmp_path / "run1",
+        tmp_path / "ssd",
+        require_roundtrip=True,
+    )
+    restart = _command(
+        args,
+        tmp_path / "run2",
+        tmp_path / "ssd",
+        require_roundtrip=False,
+    )
+
+    assert "--require-offload-roundtrip" in populate
+    assert "--require-offload-roundtrip" not in restart
+
+
+def test_restart_reuse_accepts_physical_load_without_current_store():
+    events = [_load(20, "a"), _gpu_load(30, "a")]
+
+    evidence = _validate_restart_reuse(
+        _stage_result(), events, persisted_keys={"a"}
+    )
+
+    assert evidence["reused_key_count"] == 1
+    assert evidence["physical_read_bytes"] == 128
+    assert evidence["first_store_timestamp_ns"] is None
+
+
+def test_restart_reuse_rejects_missing_physical_read_bytes():
+    events = [_load(20, "a", completed_bytes=0), _gpu_load(30, "a")]
+
+    with pytest.raises(AssertionError, match="physical completed bytes"):
+        _validate_restart_reuse(
+            _stage_result(read_bytes=0), events, persisted_keys={"a"}
+        )
+
+
+def test_restart_reuse_rejects_gpu_completion_before_ssd_load():
+    events = [_gpu_load(10, "a"), _load(20, "a")]
+
+    with pytest.raises(AssertionError, match="did not restore a run1 key"):
+        _validate_restart_reuse(
+            _stage_result(), events, persisted_keys={"a"}
+        )
+
+
+def test_restart_reuse_rejects_key_outside_run1_persisted_set():
+    events = [_load(20, "other"), _gpu_load(30, "other")]
+
+    with pytest.raises(AssertionError, match="did not restore a run1 key"):
+        _validate_restart_reuse(
+            _stage_result(), events, persisted_keys={"a"}
+        )
+
+
+def test_restart_reuse_rejects_load_after_first_new_publication():
+    events = [
+        {
+            "event": "ssd_store_published",
+            "run_id": "run-2",
+            "timestamp_ns": 10,
+            "success": True,
+            "key_id": "new",
+        },
+        _load(20, "a"),
+        _gpu_load(30, "a"),
+    ]
+
+    with pytest.raises(AssertionError, match="before this run's first store"):
+        _validate_restart_reuse(
+            _stage_result(), events, persisted_keys={"a"}
+        )
+
+
+def test_corruption_recovery_requires_unaffected_physical_restore():
+    events = [
+        {
+            "event": "ssd_load_rejected",
+            "run_id": "run-3",
+            "timestamp_ns": 10,
+            "success": False,
+            "key_id": "bad",
+            "failure_code": "checksum_mismatch",
+            "quarantined": True,
+        },
+        _load(20, "good", run_id="run-3"),
+        _gpu_load(30, "good", run_id="run-3"),
+    ]
+
+    evidence = _validate_corruption_recovery(
+        _stage_result(run_id="run-3"),
+        events,
+        persisted_keys={"bad", "good"},
+        corrupt_key="bad",
+    )
+
+    assert evidence["unaffected_reused_key_count"] == 1
+
+
+def test_corruption_recovery_rejects_corrupt_key_as_successful_load():
+    events = [
+        {
+            "event": "ssd_load_rejected",
+            "run_id": "run-3",
+            "timestamp_ns": 10,
+            "success": False,
+            "key_id": "bad",
+            "failure_code": "checksum_mismatch",
+            "quarantined": True,
+        },
+        _load(20, "bad", run_id="run-3"),
+        _gpu_load(30, "bad", run_id="run-3"),
+        _load(40, "good", run_id="run-3"),
+        _gpu_load(50, "good", run_id="run-3"),
+    ]
+
+    with pytest.raises(AssertionError, match="corrupt payload"):
+        _validate_corruption_recovery(
+            _stage_result(run_id="run-3", external_tokens=32, gpu_blocks=2),
+            events,
+            persisted_keys={"bad", "good"},
+            corrupt_key="bad",
+        )
 
 
 def test_validate_saver_file_accepts_valid_republication(tmp_path):

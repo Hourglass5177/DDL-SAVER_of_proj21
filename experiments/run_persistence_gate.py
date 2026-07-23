@@ -39,7 +39,13 @@ def _require_empty(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def _command(args: argparse.Namespace, output_dir: Path, ssd_root: Path) -> list[str]:
+def _command(
+    args: argparse.Namespace,
+    output_dir: Path,
+    ssd_root: Path,
+    *,
+    require_roundtrip: bool,
+) -> list[str]:
     command = [
         sys.executable,
         str(REPO_ROOT / "src/runtime/saver_bench.py"),
@@ -65,7 +71,6 @@ def _command(args: argparse.Namespace, output_dir: Path, ssd_root: Path) -> list
         str(ssd_root),
         "--mlt-mode",
         "off",
-        "--require-offload-roundtrip",
         "--seed",
         str(args.seed),
         "--port",
@@ -73,6 +78,8 @@ def _command(args: argparse.Namespace, output_dir: Path, ssd_root: Path) -> list
         "--output-dir",
         str(output_dir),
     ]
+    if require_roundtrip:
+        command.append("--require-offload-roundtrip")
     if args.model_path:
         command.extend(["--model-path", args.model_path])
     if args.served_model_name:
@@ -156,6 +163,261 @@ def _successful_loads(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         and event.get("success") is True
         and int(event.get("completed_blocks", 0) or 0) > 0
     ]
+
+
+def _promotion_key_ids(event: dict[str, Any]) -> tuple[str, ...]:
+    keys = _event_key_ids(event, "completed_key_ids")
+    completed = int(
+        event.get("completed_blocks", event.get("blocks", len(keys))) or 0
+    )
+    if len(keys) != completed:
+        raise AssertionError(
+            f"{event.get('event')}: completed key/count mismatch "
+            f"({len(keys)} != {completed})"
+        )
+    return keys
+
+
+def _physical_ssd_to_gpu_chain(
+    events: list[dict[str, Any]],
+    eligible_keys: set[str],
+    *,
+    require_store_before_load: bool,
+    require_load_before_first_store: bool,
+) -> dict[str, Any]:
+    first_publication_ns = min(
+        (
+            int(event.get("timestamp_ns", 0))
+            for event in events
+            if event.get("event") == "ssd_store_published"
+            and event.get("success") is True
+        ),
+        default=sys.maxsize,
+    )
+    stored_keys: set[str] = set()
+    loaded_at: dict[str, int] = {}
+    completed_keys: set[str] = set()
+    completed_tokens = 0
+    physical_read_bytes = 0
+
+    for event in sorted(events, key=lambda item: int(item.get("timestamp_ns", 0))):
+        name = event.get("event")
+        timestamp_ns = int(event.get("timestamp_ns", 0))
+        if name == "ssd_store_complete" and event.get("success") is True:
+            stored_keys.update(_completed_key_ids(event))
+        elif name == "ssd_load_complete" and event.get("success") is True:
+            keys = _completed_key_ids(event)
+            completed_bytes = int(event.get("completed_bytes", 0) or 0)
+            if keys and completed_bytes <= 0:
+                raise AssertionError(
+                    "successful SSD load did not report physical completed bytes"
+                )
+            physical_read_bytes += completed_bytes
+            for key in keys:
+                if key not in eligible_keys:
+                    continue
+                if require_store_before_load and key not in stored_keys:
+                    continue
+                if (
+                    require_load_before_first_store
+                    and timestamp_ns >= first_publication_ns
+                ):
+                    continue
+                loaded_at[key] = timestamp_ns
+        elif (
+            name == "promotion_gpu_load_completed"
+            and event.get("success") is True
+        ):
+            keys = _promotion_key_ids(event)
+            causal = {
+                key
+                for key in keys
+                if key in loaded_at and loaded_at[key] <= timestamp_ns
+            }
+            completed_keys.update(causal)
+            if keys and causal == set(keys):
+                completed_tokens += int(event.get("tokens", 0) or 0)
+
+    return {
+        "completed_keys": completed_keys,
+        "completed_tokens": completed_tokens,
+        "physical_read_bytes": physical_read_bytes,
+        "first_publication_timestamp_ns": (
+            None if first_publication_ns == sys.maxsize else first_publication_ns
+        ),
+    }
+
+
+def _assert_stage_identity(
+    result: dict[str, Any],
+    events: list[dict[str, Any]],
+    name: str,
+) -> tuple[str, str]:
+    config = result.get("config", {})
+    run_id = str(config.get("run_id", "") or "")
+    metrics_run_id = str(config.get("metrics_run_id", "") or "")
+    commit = str(config.get("metrics_git_commit", "") or "")
+    if not run_id or metrics_run_id != run_id:
+        raise AssertionError(f"{name}: benchmark/metrics run identity mismatch")
+    if not commit:
+        raise AssertionError(f"{name}: metrics Git commit is missing")
+    if config.get("metrics_git_dirty") is not False:
+        raise AssertionError(f"{name}: persistence evidence requires a clean commit")
+    event_run_ids = {str(event.get("run_id", "") or "") for event in events}
+    if event_run_ids != {run_id}:
+        raise AssertionError(
+            f"{name}: raw metric run IDs do not match the result run ID"
+        )
+    return run_id, commit
+
+
+def _assert_no_job_failures(
+    events: list[dict[str, Any]],
+    *,
+    allow_corrupt_key: str | None = None,
+) -> None:
+    for event in events:
+        name = event.get("event")
+        if name == "ssd_store_complete" and event.get("success") is False:
+            raise AssertionError("unexpected SSD store job failure")
+        if name != "ssd_load_complete" or event.get("success") is not False:
+            continue
+        if (
+            allow_corrupt_key
+            and event.get("failed_key") == allow_corrupt_key
+            and event.get("failure_code") == "checksum_mismatch"
+        ):
+            continue
+        raise AssertionError("unexpected SSD load job failure")
+
+
+def _validate_restart_reuse(
+    result: dict[str, Any],
+    events: list[dict[str, Any]],
+    persisted_keys: set[str],
+) -> dict[str, Any]:
+    _assert_exact(result, "run2")
+    run_id, commit = _assert_stage_identity(result, events, "run2")
+    _assert_no_job_failures(events)
+    chain = _physical_ssd_to_gpu_chain(
+        events,
+        persisted_keys,
+        require_store_before_load=False,
+        require_load_before_first_store=True,
+    )
+    completed_keys = set(chain["completed_keys"])
+    if not completed_keys:
+        raise AssertionError(
+            "run2 did not restore a run1 key from SSD into the GPU "
+            "before this run's first store"
+        )
+    system_read_bytes = int(
+        result.get("system", {}).get("ssd_read_bytes", 0) or 0
+    )
+    external_hit_tokens = int(
+        result.get("saver", {}).get("external_hit_tokens", 0) or 0
+    )
+    completed_blocks = int(
+        result.get("saver", {}).get("ssd_gpu_load_completed_blocks", 0) or 0
+    )
+    if int(chain["physical_read_bytes"]) <= 0 or system_read_bytes <= 0:
+        raise AssertionError("run2 reported no physical SSD read bytes")
+    if int(chain["completed_tokens"]) <= 0 or external_hit_tokens <= 0:
+        raise AssertionError("run2 reported no physical external hit tokens")
+    if external_hit_tokens < int(chain["completed_tokens"]):
+        raise AssertionError(
+            "run2 external hit tokens do not cover causal SSD-to-GPU completions"
+        )
+    if completed_blocks < len(completed_keys):
+        raise AssertionError(
+            "run2 aggregate GPU completion blocks do not cover causal keys"
+        )
+    return {
+        "run_id": run_id,
+        "commit": commit,
+        "reused_key_count": len(completed_keys),
+        "physical_read_bytes": system_read_bytes,
+        "external_hit_tokens": external_hit_tokens,
+        "gpu_completed_blocks": completed_blocks,
+        "first_store_timestamp_ns": chain["first_publication_timestamp_ns"],
+    }
+
+
+def _validate_corruption_recovery(
+    result: dict[str, Any],
+    events: list[dict[str, Any]],
+    persisted_keys: set[str],
+    corrupt_key: str,
+) -> dict[str, Any]:
+    _assert_exact(result, "run3")
+    run_id, commit = _assert_stage_identity(result, events, "run3")
+    _assert_no_job_failures(events, allow_corrupt_key=corrupt_key)
+    rejected = [
+        event
+        for event in events
+        if event.get("event") == "ssd_load_rejected"
+        and event.get("key_id") == corrupt_key
+        and event.get("failure_code") == "checksum_mismatch"
+        and event.get("quarantined") is True
+    ]
+    if not rejected:
+        raise AssertionError("target corruption was not rejected and quarantined")
+    unrelated_rejections = [
+        event
+        for event in events
+        if event.get("event") == "ssd_load_rejected" and event not in rejected
+    ]
+    if unrelated_rejections:
+        raise AssertionError("run3 reported an unrelated SSD load rejection")
+
+    successful_load_keys = {
+        key
+        for event in _successful_loads(events)
+        for key in _completed_key_ids(event)
+    }
+    successful_gpu_keys = {
+        key
+        for event in events
+        if event.get("event") == "promotion_gpu_load_completed"
+        and event.get("success") is True
+        for key in _promotion_key_ids(event)
+    }
+    if corrupt_key in successful_load_keys or corrupt_key in successful_gpu_keys:
+        raise AssertionError(
+            "corrupt payload was reported as a successful SSD/GPU restore"
+        )
+
+    unaffected = set(persisted_keys) - {corrupt_key}
+    chain = _physical_ssd_to_gpu_chain(
+        events,
+        unaffected,
+        require_store_before_load=False,
+        require_load_before_first_store=False,
+    )
+    if not chain["completed_keys"]:
+        raise AssertionError(
+            "run3 did not restore any unaffected persisted key into the GPU"
+        )
+    system_read_bytes = int(
+        result.get("system", {}).get("ssd_read_bytes", 0) or 0
+    )
+    external_hit_tokens = int(
+        result.get("saver", {}).get("external_hit_tokens", 0) or 0
+    )
+    if int(chain["physical_read_bytes"]) <= 0 or system_read_bytes <= 0:
+        raise AssertionError("run3 reported no physical SSD read bytes")
+    if int(chain["completed_tokens"]) <= 0 or external_hit_tokens <= 0:
+        raise AssertionError("run3 reported no unaffected physical external hit")
+    return {
+        "run_id": run_id,
+        "commit": commit,
+        "rejected_timestamp_ns": min(
+            int(event.get("timestamp_ns", 0)) for event in rejected
+        ),
+        "unaffected_reused_key_count": len(chain["completed_keys"]),
+        "physical_read_bytes": system_read_bytes,
+        "external_hit_tokens": external_hit_tokens,
+    }
 
 
 def _loaded_keys_before_first_store(
@@ -361,34 +623,57 @@ def _execute(args: argparse.Namespace, report: dict[str, Any]) -> None:
     run1 = args.output_root / "run1-populate"
     run2 = args.output_root / "run2-restart"
     run_corrupt = args.output_root / "run3-corrupt"
-    command = _command(args, run1, args.ssd_root)
+    command = _command(
+        args, run1, args.ssd_root, require_roundtrip=True
+    )
     commands.append(command)
     _run(command, args.output_root / "run1.runner.log", args.hash_seed)
     result1 = _result(run1)
     _assert_exact(result1, "run1")
+    events1 = _events(run1)
+    run1_id, run1_commit = _assert_stage_identity(result1, events1, "run1")
+    gate1 = result1.get("functional_evidence_gate", {})
+    if gate1.get("passed") is not True:
+        raise AssertionError("run1 did not pass the same-run offload roundtrip gate")
     _, run1_keys = _index(args.ssd_root)
     run1_file_count = _saver_files(args.ssd_root)
-    run1_loads = _successful_loads(_events(run1))
-    if not run1_loads:
-        raise AssertionError("run1 did not promote any SSD block")
-    target_keys = set(_completed_key_ids(run1_loads[-1]))
+    run1_chain = _physical_ssd_to_gpu_chain(
+        events1,
+        run1_keys,
+        require_store_before_load=True,
+        require_load_before_first_store=False,
+    )
+    target_keys = set(run1_chain["completed_keys"])
     if not target_keys:
-        raise AssertionError("run1 SSD load event did not record completed_key_ids")
+        raise AssertionError("run1 did not complete a same-key SSD-to-GPU roundtrip")
+    run1_reconciliation = _reconcile_persistence_events(
+        set(), events1, run1_keys, run1_file_count
+    )
     report.update(
         {
             "completed_stage": "run1-populate",
+            "run1_run_id": run1_id,
+            "git_commit": run1_commit,
             "run1_key_count": len(run1_keys),
             "run1_file_count": run1_file_count,
+            "run1_roundtrip_key_count": len(target_keys),
+            "run1_reconciliation": run1_reconciliation,
         }
     )
     shutil.copytree(args.ssd_root, corrupt_root)
 
-    command = _command(args, run2, args.ssd_root)
+    command = _command(
+        args, run2, args.ssd_root, require_roundtrip=False
+    )
     commands.append(command)
     _run(command, args.output_root / "run2.runner.log", args.hash_seed)
     result2 = _result(run2)
-    _assert_exact(result2, "run2")
     events2 = _events(run2)
+    restart_evidence = _validate_restart_reuse(result2, events2, run1_keys)
+    if restart_evidence["commit"] != run1_commit:
+        raise AssertionError("run2 Git commit differs from run1")
+    if restart_evidence["run_id"] == run1_id:
+        raise AssertionError("run2 reused the run1 metrics identity")
     loads2 = _successful_loads(events2)
     stores2 = [
         event
@@ -396,10 +681,6 @@ def _execute(args: argparse.Namespace, report: dict[str, Any]) -> None:
         if event.get("event") == "ssd_store_published"
         and event.get("success") is True
     ]
-    if not loads2:
-        raise AssertionError("run2 did not load a persisted SSD block")
-    if stores2 and int(loads2[0]["timestamp_ns"]) >= int(stores2[0]["timestamp_ns"]):
-        raise AssertionError("run2 SSD load did not precede this run's first store")
     loaded_keys2 = {key for event in loads2 for key in _completed_key_ids(event)}
     reused_keys2 = loaded_keys2 & run1_keys
     reused_before_first_store = (
@@ -416,17 +697,15 @@ def _execute(args: argparse.Namespace, report: dict[str, Any]) -> None:
     reconciliation = _reconcile_persistence_events(
         run1_keys, events2, run2_keys, run2_file_count
     )
-    if int(result2.get("saver", {}).get("external_hit_tokens", 0)) <= 0:
-        raise AssertionError("run2 reported no physical external hit tokens")
     report.update(
         {
             "completed_stage": "run2-restart",
             "run2_key_count": len(run2_keys),
             "run2_file_count": run2_file_count,
             "run2_first_load_timestamp_ns": int(loads2[0]["timestamp_ns"]),
-            "run2_first_store_timestamp_ns": (
-                int(stores2[0]["timestamp_ns"]) if stores2 else None
-            ),
+            "run2_first_store_timestamp_ns": restart_evidence[
+                "first_store_timestamp_ns"
+            ],
             "run2_reused_key_count": len(reused_keys2),
             "run2_reused_before_first_store_count": len(
                 reused_before_first_store
@@ -434,28 +713,27 @@ def _execute(args: argparse.Namespace, report: dict[str, Any]) -> None:
             "run2_external_hit_tokens": int(
                 result2.get("saver", {}).get("external_hit_tokens", 0)
             ),
+            "run2_restart_evidence": restart_evidence,
             "run2_reconciliation": reconciliation,
         }
     )
 
     corrupt_key = sorted(target_keys)[0]
     corrupted_path = _corrupt_key(corrupt_root, corrupt_key)
-    command = _command(args, run_corrupt, corrupt_root)
+    command = _command(
+        args, run_corrupt, corrupt_root, require_roundtrip=False
+    )
     commands.append(command)
     _run(command, args.output_root / "run3.runner.log", args.hash_seed)
     result3 = _result(run_corrupt)
-    _assert_exact(result3, "run3")
     events3 = _events(run_corrupt)
-    rejected = [
-        event
-        for event in events3
-        if event.get("event") == "ssd_load_rejected"
-        and event.get("key_id") == corrupt_key
-        and event.get("failure_code") == "checksum_mismatch"
-        and event.get("quarantined") is True
-    ]
-    if not rejected:
-        raise AssertionError("target corruption was not rejected and quarantined")
+    corruption_evidence = _validate_corruption_recovery(
+        result3, events3, run1_keys, corrupt_key
+    )
+    if corruption_evidence["commit"] != run1_commit:
+        raise AssertionError("run3 Git commit differs from run1")
+    if corruption_evidence["run_id"] in {run1_id, restart_evidence["run_id"]}:
+        raise AssertionError("run3 reused an earlier metrics identity")
     quarantine = list(corrupt_root.glob("*/quarantine/*.bad"))
     if not quarantine:
         raise AssertionError("corrupt SSD block was not preserved in quarantine")
@@ -465,7 +743,32 @@ def _execute(args: argparse.Namespace, report: dict[str, Any]) -> None:
         replacement = None
     else:
         replacement = _validate_saver_file(replacement_path, corrupt_key)
+        published_after_rejection = any(
+            event.get("event") == "ssd_store_published"
+            and event.get("success") is True
+            and event.get("key_id") == corrupt_key
+            and int(event.get("timestamp_ns", 0))
+            > int(corruption_evidence["rejected_timestamp_ns"])
+            for event in events3
+        )
+        completed_after_rejection = any(
+            event.get("event") == "ssd_store_complete"
+            and event.get("success") is True
+            and corrupt_key in _completed_key_ids(event)
+            and int(event.get("timestamp_ns", 0))
+            > int(corruption_evidence["rejected_timestamp_ns"])
+            for event in events3
+        )
+        if not published_after_rejection or not completed_after_rejection:
+            raise AssertionError(
+                "corrupt key exists without a post-rejection physical republication"
+            )
         corrupt_key_final_state = "republished_valid"
+    _, run3_keys = _index(corrupt_root)
+    run3_file_count = _saver_files(corrupt_root)
+    run3_reconciliation = _reconcile_persistence_events(
+        run1_keys, events3, run3_keys, run3_file_count
+    )
     report.update(
         {
             "status": "passed",
@@ -475,6 +778,8 @@ def _execute(args: argparse.Namespace, report: dict[str, Any]) -> None:
             "corrupt_key_final_state": corrupt_key_final_state,
             "corrupt_key_replacement": replacement,
             "quarantine_files": [str(path) for path in quarantine],
+            "run3_corruption_evidence": corruption_evidence,
+            "run3_reconciliation": run3_reconciliation,
             "exact_match": [
                 result1["validation"]["exact_match"],
                 result2["validation"]["exact_match"],

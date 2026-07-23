@@ -410,7 +410,7 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 5. **多模型和硬件覆盖有限**：当前功能证据集中在Qwen与NVIDIA环境，未能证明通用平台支持。
 6. **策略消融未完成**：Ghost/FTRL、准入和强制驱逐已有开关，但缺少同条件原生Linux矩阵来量化组件贡献。
 7. **MLT环境与ABI差异**：MLT默认`auto`并要求能力门禁和启动自检；canonical二维`torch.int8`只是字节页，不等于FP8。WSL effective engine为`wsl-safe-copy`；clean原生Linux单卡BF16的`auto/on`已分别由双向物理事件通过，但性能、多布局和多拓扑不能外推。
-8. **跨服务持久化**：显式SSD root必须配合server启动前固定`PYTHONHASHSEED`和namespace身份。run2允许在复用旧key后继续持久化其他逻辑块；门禁按completed/skipped/evicted/rejected事件重放集合并核对索引与文件，corruption后还必须证明目标key缺席或已被有效重发布，不能用文件数、exact或quarantine单项代替。
+8. **跨服务持久化**：显式SSD root必须配合server启动前固定`PYTHONHASHSEED`和namespace身份。populate要求同服务完整三级闭环；restart reuse允许零新写入，但必须证明run1 key的物理SSD read→GPU load；corruption还要证明目标被拒绝且未损坏key继续恢复。门禁按completed/skipped/evicted/rejected事件重放集合并核对索引与文件，不能用文件数、aggregate promote、exact或quarantine单项代替。
 
 ### 可改进方向
 

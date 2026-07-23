@@ -563,7 +563,7 @@ python experiments/run_persistence_gate.py \
   --gpu-memory-utilization 0.40 --cpu-gb 0.25 --ssd-gb 4
 ```
 
-脚本连续执行populate、restart reuse、targeted corruption三次服务，每次内部都启用`--require-offload-roundtrip`。通过要求包括：三次exact且完整物理闭环；run2至少一个run1 key在本轮第一笔新物理store前恢复，且总复用和external token非零；completed/skipped/evicted/rejected事件顺序重放后与最终索引和物理文件集合一致；run3破坏的key来自run1成功load事件，并产生`checksum_mismatch`和quarantine，最终要么从索引缺席，要么已重算并发布为key/geometry/checksum均有效的新文件。文件总数可以因首次持久化其他逻辑key而增长；只比较文件数、promote数量、quarantine或exact都不算通过。
+脚本连续执行populate、restart reuse、targeted corruption三次服务，但三阶段使用不同的物理合同。run1启用`--require-offload-roundtrip`，要求本服务内同一key完成store→SSD load→GPU load及完整GPU→CPU→SSD→CPU→GPU闭环。run2不要求重新写入已存在的payload；它必须证明至少一个run1 key在本轮第一笔新物理store前完成SSD read→GPU load，且物理read bytes、GPU完成块和external token均非零。run3要求精确目标产生`checksum_mismatch`和quarantine，损坏key不得被记为成功SSD/GPU恢复，同时至少一个未损坏run1 key仍完成SSD→GPU恢复。三阶段都要求零请求错误、exact、clean且互不相同的run identity和相同commit；completed/skipped/evicted/rejected事件按时间重放后必须与最终索引和物理文件集合一致。run3目标最终要么从索引缺席，要么在rejection后已重算并发布为key/geometry/checksum均有效的新文件。文件总数可以因首次持久化其他逻辑key而增长；只比较文件数、promote数量、quarantine或exact都不算通过。
 
 ## 已知限制
 
