@@ -461,6 +461,87 @@ def test_trace_pair_diagnostic_sends_request_id_and_records_sse_cache():
     assert len(result["output_sha256"]) == 64
 
 
+def test_trace_pair_diagnostic_interprets_missing_usage_details_as_zero_cached_tokens():
+    usage = json.dumps(
+        {
+            "usage": {
+                "prompt_tokens": 16,
+                "completion_tokens": 3,
+            }
+        }
+    )
+    session = _FakeSession(
+        _FakeResponse(
+            [
+                'data: {"choices":[{"text":"cold answer"}]}\n',
+                f"data: {usage}\n",
+                "data: [DONE]\n",
+            ]
+        )
+    )
+
+    result = asyncio.run(
+        saver_bench._send_trace_pair_diagnostic_request(
+            session,
+            "http://server",
+            source_request_id="primer",
+            prompt="cold prompt",
+            max_tokens=3,
+            model="model",
+        )
+    )
+
+    assert result["success"] is True
+    assert result["cached_tokens"] == 0
+    assert saver_bench._trace_pair_record_sse_is_exact(result) is True
+
+
+@pytest.mark.parametrize(
+    "details",
+    [
+        {},
+        [],
+        {"cached_tokens": "0"},
+        {"cached_tokens": -1},
+        {"cached_tokens": True},
+    ],
+)
+def test_trace_pair_diagnostic_rejects_present_invalid_usage_details(details):
+    usage = json.dumps(
+        {
+            "usage": {
+                "prompt_tokens": 16,
+                "completion_tokens": 3,
+                "prompt_tokens_details": details,
+            }
+        }
+    )
+    session = _FakeSession(
+        _FakeResponse(
+            [
+                'data: {"choices":[{"text":"answer"}]}\n',
+                f"data: {usage}\n",
+                "data: [DONE]\n",
+            ]
+        )
+    )
+
+    result = asyncio.run(
+        saver_bench._send_trace_pair_diagnostic_request(
+            session,
+            "http://server",
+            source_request_id="candidate",
+            prompt="same prompt",
+            max_tokens=3,
+            model="model",
+        )
+    )
+
+    assert result["success"] is False
+    assert result["sse_parse_errors"]
+    assert saver_bench._trace_pair_record_sse_is_exact(result) is False
+
+
 def test_trace_pair_diagnostic_rejects_incomplete_or_invalid_sse():
     missing_done = _FakeSession(
         _FakeResponse(['data: {"choices":[{"text":"partial"}]}\n'])

@@ -1637,10 +1637,17 @@ def _parse_trace_pair_sse_bytes(raw_payload: bytes) -> dict[str, Any]:
         usage = chunk["usage"]
         if not isinstance(usage, dict):
             raise ValueError("SSE usage must be an object")
-        details = usage.get("prompt_tokens_details")
         prompt_tokens = usage.get("prompt_tokens")
         completion_tokens = usage.get("completion_tokens")
-        cached_tokens = details.get("cached_tokens") if isinstance(details, dict) else None
+        if "prompt_tokens_details" not in usage:
+            # vLLM omits details for cold/full-prefill responses.  The sender
+            # has always interpreted that shape as a verified zero boundary.
+            cached_tokens = 0
+        else:
+            details = usage["prompt_tokens_details"]
+            if not isinstance(details, dict):
+                raise ValueError("SSE prompt_tokens_details must be an object")
+            cached_tokens = details.get("cached_tokens")
         if not (
             _is_strict_int(prompt_tokens)
             and _is_strict_int(completion_tokens)

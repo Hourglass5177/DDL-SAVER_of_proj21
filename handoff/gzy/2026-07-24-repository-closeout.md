@@ -416,3 +416,37 @@ primer/reference/candidate还绑定同一prompt、runtime token count和token-ID
 GPU-resident reference、SSD→GPU promotion、终止后shard静默和最终工件哈希未闭合前，
 producer只能记为“本地候选”，不能接入正式performance consumer；goodput、容量搜索、
 完整消融、最终矩阵、顺序平衡、多seed和SLO边界继续冻结。
+
+## 首次原生same-boundary probe失败
+
+`581a7b8`已推送，clean worktree为`/root/proj21-same-boundary-581a7b8`。原工作树保持
+`5a1727a`及全部未知修改。原生先复核专项测试62 passed，然后运行一次Qwen3-4B diagnostic；
+门禁失败后立即停止，没有增加probe、pair或seed。
+
+失败工件：`/root/same-boundary-probe-581a7b8`。run共24个请求；两组reference均成功并报告
+4096 prompt tokens、4080 cached tokens，但primer、每组首个pressure及candidate被strict
+SSE parser以`SSE usage counters must be nonnegative integers`拒绝。原始SSE证明vLLM对
+uncached请求省略整个`prompt_tokens_details`，既有sender本来将其解释为
+`cached_tokens=0`；strict parser与真实协议不一致。
+
+本次还错误使用`CPU=0.25 GB`，小于一个4096-token Qwen3-4B KV前缀。server log持续出现
+`cannot store blocks`，raw telemetry只有admission/lookup/snapshot而没有SSD publication或
+candidate promotion。因此该run既暴露runner协议缺口，也不满足物理资源前提；不是payload、
+promotion或性能结论。
+
+runner已终止owned server，SSH已关闭，无活动vLLM/SAVER进程。下一步只允许：
+
+1. strict parser在整个`prompt_tokens_details`缺失时严格记`cached_tokens=0`；字段存在时仍
+   要求dict及非负整数`cached_tokens`，并补真实帧正反例；
+2. 本地聚焦测试和独立审计通过后提交、推送；
+3. 使用至少可容纳一个完整4096-token KV前缀的CPU容量及有界SSD容量，重跑同一两个pair；
+4. 任一请求、物理publication/promotion、输出或工件合同失败再次停止。
+
+本地最小修复已经完成：整个details字段缺失时记0；字段存在但为空、非object或计数错型时
+仍fail-closed，负数和布尔值也有显式反例。trace-pair为68 passed，相关CLI为
+16 passed/90 deselected；`compileall`、
+module boundaries、repository hygiene和`git diff --check`通过。修复范围仅runner解析器和
+正反例，不触及SSD/codec/manager/policy。下一次原生run固定使用同一两个pair，并将资源纠正
+为`CPU=1.5 GB`、`SSD=4.0 GB`；不得通过增加pair、probe或seed掩盖失败。
+
+正式goodput、容量搜索、完整消融、最终矩阵、顺序平衡、多seed和SLO边界继续冻结。
