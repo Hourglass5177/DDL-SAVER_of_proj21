@@ -291,6 +291,13 @@ def _assert_no_job_failures(
         raise AssertionError("unexpected SSD load job failure")
 
 
+def _assert_no_load_rejections(
+    events: list[dict[str, Any]], name: str
+) -> None:
+    if any(event.get("event") == "ssd_load_rejected" for event in events):
+        raise AssertionError(f"{name}: SSD load rejection is not allowed")
+
+
 def _validate_restart_reuse(
     result: dict[str, Any],
     events: list[dict[str, Any]],
@@ -298,6 +305,7 @@ def _validate_restart_reuse(
 ) -> dict[str, Any]:
     _assert_exact(result, "run2")
     run_id, commit = _assert_stage_identity(result, events, "run2")
+    _assert_no_load_rejections(events, "run2")
     _assert_no_job_failures(events)
     chain = _physical_ssd_to_gpu_chain(
         events,
@@ -444,6 +452,11 @@ def _validate_corruption_recovery(
         raise AssertionError("run3 reported no physical SSD read bytes")
     if int(chain["completed_tokens"]) <= 0 or external_hit_tokens <= 0:
         raise AssertionError("run3 reported no unaffected physical external hit")
+    if external_hit_tokens < int(chain["completed_tokens"]):
+        raise AssertionError(
+            "run3 external hit tokens do not cover unaffected causal "
+            "SSD-to-GPU completions"
+        )
     return {
         "run_id": run_id,
         "commit": commit,
@@ -452,6 +465,7 @@ def _validate_corruption_recovery(
         "target_republished": republication_ns is not None,
         "target_restored_after_republication": restored_after_republication,
         "unaffected_reused_key_count": len(chain["completed_keys"]),
+        "unaffected_causal_tokens": int(chain["completed_tokens"]),
         "physical_read_bytes": system_read_bytes,
         "external_hit_tokens": external_hit_tokens,
     }
@@ -669,6 +683,7 @@ def _execute(args: argparse.Namespace, report: dict[str, Any]) -> None:
     _assert_exact(result1, "run1")
     events1 = _events(run1)
     run1_id, run1_commit = _assert_stage_identity(result1, events1, "run1")
+    _assert_no_load_rejections(events1, "run1")
     gate1 = result1.get("functional_evidence_gate", {})
     if gate1.get("passed") is not True:
         raise AssertionError("run1 did not pass the same-run offload roundtrip gate")

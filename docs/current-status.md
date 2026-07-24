@@ -1,8 +1,8 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-24，分支`gzy`；本文所在提交为当前动态状态点，本轮更新前本地HEAD与
-> `origin/gzy`均为`9c17d50`。代码与运行证据基线仍为`0aa8f6b`，场景trace v3本地代码
-> 候选为`15e6b3b`。本文是项目动态状态的唯一权威入口。
+> 最后核对：2026-07-24，分支`gzy`；本轮persistence gate修复前本地HEAD与`origin/gzy`
+> 均为`43df7d4`。代码与运行证据基线仍为`0aa8f6b`，场景trace v3本地代码候选为
+> `15e6b3b`。本文是项目动态状态的唯一权威入口。
 > 运行结论仍绑定各自代码提交和原始工件；后续纯文档提交不自动继承新的系统证据。
 
 ## 1. 阅读顺序与事实层级
@@ -120,17 +120,27 @@ promotion复验的关键事实：
 或采信工件；云端仍必须使用实际Qwen3-4B snapshot重新物化并验证tokenizer/LCP。实际KV
 geometry、CPU/SSD容量压力和online/LRU物理分叉尚未闭合，因此v3仍不是正式性能trace。
 
+### 3.5 Persistence gate本地补强
+
+- run1/run2现在在账本回放前拒绝任意`ssd_load_rejected`，不会再因rejected key随后从
+  ledger和最终index消失而错误接受restart点；
+- run3以未损坏key的`ssd_load_complete → promotion_gpu_load_completed`因果token总量作为
+  `external_hit_tokens`下界，并把该值写入证据；aggregate指标当前没有key级归属，因此这是
+  现有遥测可实现的最窄覆盖门禁，不能表述为逐token来源拆分；
+- `tests/test_saver/test_persistence_gate.py`为23 passed；SSD
+  restart/corruption/checksum/orphan/event/publication选择集为26 passed、32 deselected。
+  模块边界、repository hygiene、compileall、persistence gate CLI help和
+  `git diff --check`通过；最终独立auditor无阻断。v3候选已有的175项聚焦和740项全量没有
+  因切换窗口重复运行。
+
 ## 4. 未完成与已知风险
 
 ### P0：启动云端策略校准前必须闭合
 
-1. 先本地补强`run_persistence_gate.py`的fail-closed合同：run1/run2出现任何
-   `ssd_load_rejected`都必须失败；run3的`external_hit_tokens`必须覆盖未损坏key的
-   SSD→GPU causal tokens，不能由坏key重发布或无归属总量满足。
-2. 在当前SSD/codec候选提交上重跑restart/corruption三运行门禁，并完成事件、索引和文件
+1. 在当前SSD/codec候选提交上重跑restart/corruption三运行门禁，并完成事件、索引和文件
    账本对账（accounting reconciliation）。
-3. 把正式策略配对的资格条件提升为硬门禁：SLO、物理外部恢复、LRU零学习、请求级事件归属。
-4. 用云端Qwen3-4B tokenizer物化并复核v3，在实际KV geometry/容量下确认其能产生可归属的
+2. 把正式策略配对的资格条件提升为硬门禁：SLO、物理外部恢复、LRU零学习、请求级事件归属。
+3. 用云端Qwen3-4B tokenizer物化并复核v3，在实际KV geometry/容量下确认其能产生可归属的
    候选竞争；本地状态机完成不等于物理分叉已经成立。
 
 ### P1：正式跑分前必须闭合
@@ -153,14 +163,15 @@ geometry、CPU/SSD容量压力和online/LRU物理分叉尚未闭合，因此v3�
 
 ## 5. 当前唯一任务
 
-本地v3状态机和聚焦验证已完成。下一条唯一任务是先补上述persistence gate两个fail-closed
-断言及最小回归；随后在云端实际Qwen3-4B snapshot上物化并复核tokenizer/LCP/lineage/arrival
-身份，再补当前候选restart/corruption三运行、账本对账及受影响最小原生资格。资格闭合后
-只运行极少量online/LRU working-set校准。
+本地v3状态机、persistence gate两个fail-closed断言及指定最小回归已完成。下一条唯一任务是
+提交并推送当前候选，然后在云端基于该提交建立detached clean worktree，记录环境与模型身份，
+使用实际Qwen3-4B snapshot物化并复核tokenizer/LCP/lineage/arrival身份，再补当前候选
+restart/corruption三运行、账本对账及受影响最小原生资格。资格闭合后只运行极少量
+online/LRU working-set校准。
 
-本地与`origin/gzy`已同步到`9c17d50`。云端只做过只读盘点和`origin/gzy` fetch：原工作树
+本轮修复前本地与`origin/gzy`同步到`43df7d4`。云端只做过只读盘点和旧提交fetch：原工作树
 存在未知脏修改，禁止覆盖；Qwen3-4B snapshot和`proj21-vllm`环境存在，GPU为RTX 4090 24GB。
-尚未建立当前候选detached worktree，未启动模型服务、trace物化、三运行或策略校准。
+尚未建立修复后候选的detached worktree，未启动模型服务、trace物化、三运行或策略校准。
 
 校准只有在相同数据面下出现按scenario/state/probe归属、可解释的策略动作和物理结果差异时
 才继续。若仍只有权重更新而没有victim key或probe物理恢复差异，返回trace/策略设计，不增加
@@ -173,7 +184,7 @@ seed、不跑正式矩阵。
 
 立即停止当前实验并保留工件的条件：
 
-- 请求ID、trace SHA、arrival、输出正确性或配对合同失败；
+- 请求ID、trace SHA、arrival、tokenizer/LCP、输出正确性、资源或配对合同失败；
 - persistence gate的run identity/commit/dirty、物理因果链、fail-closed断言或
   ledger/index/file reconciliation任一失败；
 - 30秒promotion stall复发或资源/引用未释放；

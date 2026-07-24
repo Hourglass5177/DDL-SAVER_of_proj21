@@ -12,7 +12,8 @@
 - 状态：正式性能No-Go；最终矩阵、goodput、容量和完整消融冻结
 - 文档收敛提交：本文件所在提交；代码与运行证据基线仍为`0aa8f6b`及上列分层提交
 - 场景trace v3本地代码候选：`15e6b3b`；正式性能仍No-Go
-- 本轮交接前本地/远端HEAD：`9c17d50ed7d0361db2efe0c407077bc6c4e6c986`
+- 本轮persistence gate修复前本地/远端HEAD：
+  `43df7d46eb9ee692655bc3ade3170bc82656b0d1`
 
 ## 已完成且禁止重复
 
@@ -148,19 +149,56 @@ bundle；v3没有改写历史schema语义。
   restart/corruption三运行、原生资格或online/LRU校准。SSH控制连接已关闭。
 - 凭证只由主Agent通过进程级输入使用，不进入本文、源码、日志、remote URL或提交。
 
-## Persistence gate新增正确性缺口
+## Persistence gate正确性补强
 
-只读tester在当前候选上确认：
+本轮实现范围只修改`experiments/run_persistence_gate.py`和
+`tests/test_saver/test_persistence_gate.py`；另同步更新动态状态与本交接，未修改SSD/codec
+状态机：
 
-- `tests/test_saver/test_persistence_gate.py`最小回归20 passed；
-- SSD restart/corruption/checksum相关选择集26 passed；
-- 但`_validate_restart_reuse`只拒绝失败的store/load complete，没有拒绝run1/run2中的
-  `ssd_load_rejected`；账本回放还会删除rejected key，因此可能错误接受“有拒绝但最终账本
-  一致”的restart点；
-- run3要求未损坏key存在SSD→GPU因果链和aggregate external hit，却未验证
-  `external_hit_tokens >= unaffected causal tokens`，总量可能由坏key重发布或其他事件满足。
+- run1/run2在账本回放前拒绝任意`ssd_load_rejected`；run3仍保留目标checksum rejection、
+  quarantine和可选有效重发布的既有语义；
+- run3以未损坏key的权威SSD load→GPU completed因果token总量作为
+  `external_hit_tokens`下界，并把`unaffected_causal_tokens`写入报告；
+- aggregate external counter当前没有key级归属，因此该下界只能证明总量覆盖已闭合的未损坏
+  因果链，不能表述为aggregate token已逐key拆分。
 
-云端三运行前先补这两个fail-closed断言和正反例；不能依靠人工看日志替代runner合同。
+独立tester复核：
+
+```text
+python -m pytest tests/test_saver/test_persistence_gate.py -q
+23 passed in 0.03s
+
+python -m pytest tests/test_saver/test_offloading_ssd_tier.py -q \
+  -k 'restart or corruption or checksum or orphan or event or publication'
+26 passed, 32 deselected in 10.62s
+
+git diff --check
+passed
+```
+
+主Agent随后复核：
+
+```text
+python scripts/check_module_boundaries.py
+module boundaries: passed
+
+python scripts/check_repository_hygiene.py
+repository hygiene: passed
+
+python -m compileall -q src experiments scripts tests/test_saver
+passed
+
+python experiments/run_persistence_gate.py --help
+passed
+
+git diff --check
+passed
+```
+
+最终独立auditor审阅完整四文件diff后结论为无阻断；确认未修改SSD/codec状态机，并保留两项
+遥测限制：aggregate external token没有key级来源，load/promotion因果关系依赖timestamp和
+物理key交集而没有唯一flight/event ID。混合causal/non-causal key事件整体不计token，可能
+安全地产生假阴性，不会制造假阳性。没有重复运行`15e6b3b`已有的175项trace聚焦和740项全量。
 
 ## 本地Agent工作流检查点
 
@@ -174,10 +212,10 @@ bundle；v3没有改写历史schema语义。
 
 ## 当前唯一任务
 
-先补persistence gate两个fail-closed断言及正反例；聚焦验证通过后，在云端clean detached
-worktree使用Qwen3-4B snapshot物化v3并复核tokenizer/LCP/lineage/arrival身份。策略校准前，
-仍须在同一候选上补restart/corruption三运行、事件/索引/文件账本对账及受影响最小功能资格；
-资格未闭合则不启动策略校准。
+提交并推送已通过聚焦验证和独立审计的persistence gate候选；随后在云端基于新提交建立clean
+detached worktree，记录环境和模型身份，使用Qwen3-4B snapshot物化v3并复核
+tokenizer/LCP/lineage/arrival身份。策略校准前，仍须在同一候选上补restart/corruption三运行、
+事件/索引/文件账本对账及受影响最小功能资格；资格未闭合则不启动策略校准。
 
 校准必须同时满足：
 
@@ -191,8 +229,8 @@ worktree使用Qwen3-4B snapshot物化v3并复核tokenizer/LCP/lineage/arrival身
 
 ## 后续顺序
 
-1. 本地补persistence gate两个fail-closed断言、正反例和聚焦测试。
-2. 基于新提交建立云端clean detached worktree，使用Qwen3-4B物化并验证v3。
+1. 完成独立auditor、轻量静态检查、提交和推送。
+2. 基于新提交建立云端clean detached worktree，记录环境并使用Qwen3-4B物化、验证v3。
 3. 补restart/corruption三运行、账本对账及shared-flight/partial-prefix/MLT最小原生资格。
 4. 极少量online/LRU策略校准；无物理分叉就返回设计。
 5. 通过后做顺序平衡、多seed、SLO边界正式pair。
@@ -200,7 +238,9 @@ worktree使用Qwen3-4B snapshot物化v3并复核tokenizer/LCP/lineage/arrival身
 
 ## 停止条件
 
-- 请求身份、trace SHA、arrival、输出正确性或pair合同失败；
+- 请求身份、trace SHA、arrival、tokenizer/LCP、输出正确性、资源或pair合同失败；
+- persistence run identity/commit/dirty、物理因果链、fail-closed断言或
+  ledger/index/file reconciliation失败；
 - 30秒stall复发、引用/预留未释放或资源无界；
 - 两策略数据面或资源不一致；
 - LRU出现学习事件；

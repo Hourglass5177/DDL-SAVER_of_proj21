@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from experiments.run_persistence_gate import (
+    _assert_no_load_rejections,
     _command,
     _completed_key_ids,
     _events,
@@ -239,6 +240,40 @@ def test_restart_reuse_accepts_physical_load_without_current_store():
     assert evidence["first_store_timestamp_ns"] is None
 
 
+def test_populate_rejects_any_ssd_load_rejection():
+    with pytest.raises(AssertionError, match="run1: SSD load rejection"):
+        _assert_no_load_rejections(
+            [
+                {
+                    "event": "ssd_load_rejected",
+                    "timestamp_ns": 10,
+                    "success": False,
+                    "key_id": "rejected",
+                }
+            ],
+            "run1",
+        )
+
+
+def test_restart_reuse_rejects_any_ssd_load_rejection():
+    events = [
+        {
+            "event": "ssd_load_rejected",
+            "run_id": "run-2",
+            "timestamp_ns": 10,
+            "success": False,
+            "key_id": "rejected",
+        },
+        _load(20, "a"),
+        _gpu_load(30, "a"),
+    ]
+
+    with pytest.raises(AssertionError, match="run2: SSD load rejection"):
+        _validate_restart_reuse(
+            _stage_result(), events, persisted_keys={"a"}
+        )
+
+
 def test_restart_reuse_rejects_missing_physical_read_bytes():
     events = [_load(20, "a", completed_bytes=0), _gpu_load(30, "a")]
 
@@ -308,6 +343,41 @@ def test_corruption_recovery_requires_unaffected_physical_restore():
     )
 
     assert evidence["unaffected_reused_key_count"] == 1
+    assert evidence["unaffected_causal_tokens"] == 16
+
+
+def test_corruption_recovery_rejects_external_hits_below_unaffected_causal_tokens():
+    events = [
+        {
+            "event": "ssd_load_rejected",
+            "run_id": "run-3",
+            "timestamp_ns": 10,
+            "success": False,
+            "key_id": "bad",
+            "failure_code": "checksum_mismatch",
+            "quarantined": True,
+        },
+        {
+            "event": "ssd_store_published",
+            "run_id": "run-3",
+            "timestamp_ns": 20,
+            "success": True,
+            "key_id": "bad",
+        },
+        {**_store(30, completed=("bad",)), "run_id": "run-3"},
+        _load(40, "bad", run_id="run-3"),
+        _gpu_load(50, "bad", run_id="run-3"),
+        _load(60, "good", run_id="run-3"),
+        _gpu_load(70, "good", run_id="run-3", tokens=32),
+    ]
+
+    with pytest.raises(AssertionError, match="cover unaffected causal"):
+        _validate_corruption_recovery(
+            _stage_result(run_id="run-3", external_tokens=16, gpu_blocks=2),
+            events,
+            persisted_keys={"bad", "good"},
+            corrupt_key="bad",
+        )
 
 
 def test_corruption_recovery_rejects_corrupt_key_as_successful_load():
