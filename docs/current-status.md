@@ -75,7 +75,8 @@ Ghost追踪 + 在线乘法权重 / 确定性LRU
 | promotion约30秒固定等待修复 | `7b2dcd3`，含`a30b155` | 同一480请求trace通过，queue p95从约30秒降为1.198 ms |
 | 在线策略/LRU同数据面配对入口 | `c0c57ce` | 合同和连通性通过；两者物理结果相同，未证明在线策略收益 |
 | restart/corruption、shared-flight、partial-prefix、MLT合并资格 | `db87c70` | 同提交原生最小资格通过；真实crash-phase/orphan跨重启仍不支持 |
-| 正式point same-boundary fail-closed | `ec027e9` | runner合同与聚焦测试通过；权威per-request probe仍未实现 |
+| 正式point same-boundary fail-closed | `ec027e9` | runner合同与聚焦测试通过 |
+| per-request same-boundary probe本地候选 | `4f0d647` | 实现、62项专项、16项相关聚焦和独立审计通过；真实GPU运行未做 |
 
 promotion复验的关键事实：
 
@@ -222,6 +223,40 @@ goodput搜索。当前修复只收紧runner合同，不伪造新证据：
 - 该操作只移动分支引用，没有代码变化，因此没有重复运行132+8、175或740项测试，也没有
   启动云端实验。
 
+### 3.10 可审计same-boundary probe本地候选
+
+`4f0d647`新增独立的`saver-same-boundary` diagnostic producer，不接入正式goodput搜索，
+也不产生性能claim。每个选定trace pair按以下顺序串行执行：
+
+1. cold primer；
+2. 同prompt的GPU-resident reference；
+3. 内容按pair隔离、请求数和阶段等待均有界的tier-stress pressure；
+4. 同prompt的candidate。
+
+门禁从当前run的原始JSONL绑定candidate的
+`promotion_gpu_load_completed`，只接受受限request envelope，并要求成功事件的key、
+logical position和token geometry与完整cache block边界一致。primer/reference不得出现
+promotion。reference与candidate的原始SSE均须严格重解析，重建后的全文、usage、SHA和
+UTF-8长度必须一致；primer/reference/candidate还必须绑定同一prompt和真实runtime
+token-ID SHA。
+
+runner在启动服务前用本地真实tokenizer重算完整v2/v3 trace的token-LCP、eligible reuse和
+lineage；服务停止并等待后才读取稳定metrics，落盘前再次核对完整trace/manifest身份。每个
+`process_start`都必须字段完整、clean且commit/model与runner一致。首轮独立审计发现的block
+越界、伪造SSE、primer漂移、live metrics、manifest TOCTOU和不完整process identity六类
+false-accept路径已全部补反例并关闭。
+
+本地最终验证为：
+
+- `tests/test_saver/test_trace_pair_diagnostic.py`：62 passed；
+- `tests/test_saver/test_saver_bench_model_args.py -k 'trace_pair or service_gate'`：
+  16 passed、90 deselected；
+- `compileall`、module boundaries、repository hygiene和`git diff --check`通过；
+- 最终独立只读审计无代码级提交阻断。
+
+这些结果只证明producer合同和fail-closed实现，尚未证明真实Qwen3-4B服务中的GPU-resident
+reference、SSD→GPU promotion、进程停止后shard静默或最终工件对账。
+
 ## 4. 未完成与已知风险
 
 ### P0：本轮物理分叉校准阻断
@@ -254,13 +289,14 @@ goodput搜索。当前修复只收紧runner合同，不伪造新证据：
 
 ## 5. 当前唯一任务
 
-本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准及正式point
-的same-boundary fail-closed runner合同均已完成，`gzy`与`develop`也已同步。2026-07-24书面
-Go只解冻可审计的per-request same-boundary correctness probe；当前唯一任务是实现并聚焦
-验证该probe。probe必须显式建立primer、GPU-resident reference、可审计压力/驱逐和candidate
-物理promotion归属，且绑定request/key/position/token与输出payload；任一证据不可用或失败
-立即停止。未经新的书面范围确认，不启动顺序平衡、多seed、SLO边界、正式goodput、容量搜索、
-完整消融或跨connector矩阵。
+本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
+的same-boundary fail-closed runner合同及`4f0d647`本地probe候选均已完成。2026-07-24书面
+Go只解冻可审计的per-request same-boundary correctness probe；当前唯一任务是冻结并推送
+该候选，然后在clean原生worktree运行一次最小Qwen3-4B diagnostic。该run必须显式建立
+primer、GPU-resident reference、可审计压力/驱逐和candidate物理promotion归属，并绑定
+request/key/position/token、原始SSE和输出payload；任一证据不可用或失败立即停止。未经新的
+书面范围确认，不启动顺序平衡、多seed、SLO边界、正式goodput、容量搜索、完整消融或
+跨connector矩阵。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
 `/root/proj21-persistence-db87c70`。资格后数据盘约余1.4 GiB、root overlay约余6.1 GiB，

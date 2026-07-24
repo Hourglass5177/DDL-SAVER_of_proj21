@@ -383,3 +383,36 @@ promotion的同边界证据，绑定request/key/position/token、真实GPU恢复
 证据不可用、失败或归属不完整时立即停止，不以跨边界digest、跨run digest、专项功能资格或
 aggregate external token替代。正式goodput、容量搜索、完整消融、最终矩阵、顺序平衡、
 多seed和SLO边界仍冻结。
+
+## Same-boundary probe本地代码检查点
+
+代码检查点为`4f0d647`。新增`saver-same-boundary` diagnostic producer，每个pair执行
+primer、GPU-resident reference、有界且内容隔离的tier-stress pressure及candidate。门禁只
+接受当前run原始JSONL中归属candidate的成功`promotion_gpu_load_completed`，并核对受限
+request envelope、key、logical position、token和完整block边界；primer/reference不得出现
+promotion。
+
+payload证据由保存的原始SSE严格重解析，全文、usage、SHA和UTF-8长度必须与记录一致；
+primer/reference/candidate还绑定同一prompt、runtime token count和token-ID SHA。完整trace
+在server前用真实local tokenizer重算token-LCP、eligible reuse和v3 lineage；服务终止并等待
+后才读取metrics，最终落盘前再次核对trace/manifest完整身份。所有`process_start`必须字段
+完整、clean且commit/model一致。
+
+首轮auditor实际构造出六类false-accept：非完整block、伪造output但保留原SSE、primer漂移、
+活跃metrics TOCTOU、manifest TOCTOU和缺字段process identity。全部修复并补负例后，二审
+确认无剩余代码级提交阻断。最终本地验证：
+
+- `python -m pytest tests/test_saver/test_trace_pair_diagnostic.py -q`：
+  62 passed；
+- `python -m pytest tests/test_saver/test_saver_bench_model_args.py -q
+  -k 'trace_pair or service_gate'`：16 passed、90 deselected；
+- `compileall`、module boundaries、repository hygiene和`git diff --check`通过。
+
+本轮适当使用Spark完成机械符号盘点，结果由高能力reader复核；coder负责局部实现，tester
+独立复测，auditor完成两轮只读审计。未修改vLLM、SSD或codec状态机，未启动真实服务、GPU、
+云端或正式实验。
+
+当前唯一任务是推送该候选，并在clean原生worktree运行一次最小Qwen3-4B probe。真实
+GPU-resident reference、SSD→GPU promotion、终止后shard静默和最终工件哈希未闭合前，
+producer只能记为“本地候选”，不能接入正式performance consumer；goodput、容量搜索、
+完整消融、最终矩阵、顺序平衡、多seed和SLO边界继续冻结。

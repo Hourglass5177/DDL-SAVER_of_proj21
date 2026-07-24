@@ -265,8 +265,38 @@ phase恢复，而不是只报告Ghost hit。
 当前为No-Go。解冻最终矩阵前必须：
 
 - `db87c70`的单GPU最小功能资格、场景特有v3和一次可解释物理分叉校准已经完成，不重复；
-- 先补当前480 replay的per-request same-boundary payload correctness；`ec027e9`已保证该证据
-  不可用、失败或缺失时正式point立即停止；
+- `4f0d647`已实现per-request same-boundary diagnostic producer并通过本地聚焦测试和独立
+  审计；仍须在clean原生环境取得真实GPU-resident reference、SSD→GPU promotion及稳定原始
+  工件，证据不可用、失败或缺失时立即停止；
 - 通过后再完成顺序平衡、多seed和SLO边界策略配对；
 - 代表性定点没有未解释结构性退化；
 - 指标、资源、正确性和公平合同稳定。
+
+### 14.1 SAVER same-boundary diagnostic
+
+该入口只生成正确性证据，不是正式point，也不得用于吞吐或策略收益claim。命令模板：
+
+```bash
+python src/runtime/saver_bench.py \
+  --config <config.yaml> \
+  --connector-mode saver-offload \
+  --trace-pair-diagnostic \
+  --trace-pair-diagnostic-mode saver-same-boundary \
+  --diagnostic-trace-path <trace.jsonl> \
+  --diagnostic-request-ids <first-a> <repeat-a> <first-b> <repeat-b> \
+  --model <model-id> \
+  --model-path <local-snapshot> \
+  --saver-ssd-gb <positive-capacity> \
+  --output-dir <new-empty-run-directory>
+```
+
+运行要求：
+
+- 使用完整v2/v3 trace bundle；真实local tokenizer预检必须在server启动前通过；
+- 输出目录必须显式指定且为空，SSD容量必须为正；
+- runner强制eager backing、all admission和diagnostic metrics；
+- 请求结束后必须先终止并等待runner-owned server，再读取run-scoped raw JSONL；
+- 结果schema为`saver.same-boundary-correctness-probe.v1`，且
+  `performance_claim_eligible=false`；
+- 任一trace/manifest漂移、SSE重解析、process identity、cache block、promotion归属或
+  输出一致性检查失败，保留失败工件并停止。
