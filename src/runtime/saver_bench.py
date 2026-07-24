@@ -47,11 +47,16 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.runtime.artifacts import write_sha256_manifest as _write_sha256_manifest
+from src.runtime.artifacts import (
+    load_jsonl_objects,
+    sha256_file,
+    write_sha256_manifest as _write_sha256_manifest,
+)
 
 _OWNED_SERVER_REGISTRY = _REPO_ROOT / "tmp" / "saver_owned_servers.json"
 _SHM_ROOT = Path("/dev/shm")
 _OFFLOAD_MMAP_PREFIX = "vllm_offload_"
+_SAVER_SAME_BOUNDARY_MAX_PHASE_DELAY_S = 5.0
 
 _ABLATION_MODES = (
     "no_ghost_ftrl",
@@ -77,7 +82,8 @@ from src.integration.vllm.saver_workload import (
     build_hot_prefix_then_noise_workload as _build_hot_prefix_then_noise_workload,
 )
 from src.integration.vllm.metrics import SAVERMetricsCollector
-from src.runtime.adaptive_trace import load_trace
+from src.runtime.adaptive_metrics import _trace_request_match
+from src.runtime.adaptive_trace import load_trace, verify_formal_v2_token_lcp
 
 
 def _effective_policy_mode(
@@ -1129,7 +1135,14 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         kv_cache_dtype=getattr(args, "kv_cache_dtype", None),
         block_size=(
             int(getattr(args, "service_gate_block_tokens", 16))
-            if bool(getattr(args, "service_gate_evidence", False))
+            if (
+                bool(getattr(args, "service_gate_evidence", False))
+                or (
+                    bool(getattr(args, "trace_pair_diagnostic", False))
+                    and getattr(args, "trace_pair_diagnostic_mode", "cross-boundary")
+                    == "saver-same-boundary"
+                )
+            )
             else None
         ),
     )
@@ -1208,6 +1221,12 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         ),
         "trace_pair_diagnostic": bool(
             getattr(args, "trace_pair_diagnostic", False)
+        ),
+        "trace_pair_diagnostic_mode": getattr(
+            args, "trace_pair_diagnostic_mode", "cross-boundary"
+        ),
+        "saver_same_boundary_server_contract": getattr(
+            args, "_saver_same_boundary_server_contract", None
         ),
         "service_gate_evidence": bool(
             getattr(args, "service_gate_evidence", False)
@@ -1468,13 +1487,7 @@ async def _send_trace_pair_diagnostic_request(
     }
     headers = {"x-request-id": source_request_id}
     raw_sse_bytes: list[bytes] = []
-    tokens: list[str] = []
-    cached_tokens = 0
-    prompt_tokens = 0
-    completion_tokens = 0
     response_request_id: str | None = None
-    done_seen = False
-    sse_parse_errors: list[str] = []
     try:
         async with session.post(
             f"{base_url}/v1/completions", json=payload, headers=headers
@@ -1490,8 +1503,7 @@ async def _send_trace_pair_diagnostic_request(
                     "response_status": response.status,
                     "response_request_id": response_request_id,
                     **_trace_pair_sse_evidence(error_body),
-                    "output_text": None,
-                    "output_sha256": None,
+                    **_trace_pair_output_evidence(None),
                     "prompt_tokens": 0,
                     "completion_tokens": 0,
                     "cached_tokens": 0,
@@ -1499,41 +1511,6 @@ async def _send_trace_pair_diagnostic_request(
                 }
             async for raw_line in response.content:
                 raw_sse_bytes.append(raw_line)
-                line = raw_line.decode("utf-8", errors="replace")
-                stripped = line.strip()
-                if not stripped.startswith("data:"):
-                    continue
-                data = stripped[5:].lstrip()
-                if data == "[DONE]":
-                    done_seen = True
-                    continue
-                try:
-                    chunk = json.loads(data)
-                except json.JSONDecodeError as exc:
-                    sse_parse_errors.append(
-                        f"invalid SSE JSON: {exc.msg}"
-                    )
-                    continue
-                choices = chunk.get("choices", [])
-                if choices:
-                    text = choices[0].get("text", "")
-                    if text:
-                        tokens.append(text)
-                usage = chunk.get("usage")
-                if usage:
-                    prompt_tokens = max(
-                        prompt_tokens, int(usage.get("prompt_tokens", 0) or 0)
-                    )
-                    completion_tokens = max(
-                        completion_tokens,
-                        int(usage.get("completion_tokens", 0) or 0),
-                    )
-                    details = usage.get("prompt_tokens_details")
-                    if details:
-                        cached_tokens = max(
-                            cached_tokens,
-                            int(details.get("cached_tokens", 0) or 0),
-                        )
     except Exception as exc:
         raw_payload = b"".join(raw_sse_bytes)
         return {
@@ -1544,8 +1521,7 @@ async def _send_trace_pair_diagnostic_request(
             "response_status": None,
             "response_request_id": None,
             **_trace_pair_sse_evidence(raw_payload),
-            "output_text": None,
-            "output_sha256": None,
+            **_trace_pair_output_evidence(None),
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "cached_tokens": 0,
@@ -1553,10 +1529,9 @@ async def _send_trace_pair_diagnostic_request(
         }
 
     raw_payload = b"".join(raw_sse_bytes)
-    output_text = "".join(tokens)
-    if not done_seen:
-        sse_parse_errors.append("missing SSE [DONE] frame")
-    if sse_parse_errors:
+    try:
+        sse = _parse_trace_pair_sse_bytes(raw_payload)
+    except ValueError as exc:
         return {
             "success": False,
             "source_request_id": source_request_id,
@@ -1565,15 +1540,12 @@ async def _send_trace_pair_diagnostic_request(
             "response_status": 200,
             "response_request_id": response_request_id,
             **_trace_pair_sse_evidence(raw_payload),
-            "output_text": output_text,
-            "output_sha256": hashlib.sha256(
-                output_text.encode("utf-8")
-            ).hexdigest(),
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "cached_tokens": cached_tokens,
-            "sse_parse_errors": sse_parse_errors,
-            "error": "; ".join(sse_parse_errors),
+            **_trace_pair_output_evidence(None),
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "sse_parse_errors": [str(exc)],
+            "error": str(exc),
         }
     return {
         "success": True,
@@ -1583,22 +1555,110 @@ async def _send_trace_pair_diagnostic_request(
         "response_status": 200,
         "response_request_id": response_request_id,
         **_trace_pair_sse_evidence(raw_payload),
-        "output_text": output_text,
-        "output_sha256": hashlib.sha256(output_text.encode("utf-8")).hexdigest(),
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "cached_tokens": cached_tokens,
+        **_trace_pair_output_evidence(sse["output_text"]),
+        "prompt_tokens": sse["prompt_tokens"],
+        "completion_tokens": sse["completion_tokens"],
+        "cached_tokens": sse["cached_tokens"],
         "sse_parse_errors": [],
         "error": None,
     }
 
 
-def _trace_pair_sse_evidence(raw_payload: bytes) -> dict[str, str]:
+def _trace_pair_output_evidence(output_text: str | None) -> dict[str, Any]:
+    """Return byte-exact output evidence without treating text as transport data."""
+    if not isinstance(output_text, str):
+        return {
+            "output_text": output_text,
+            "output_sha256": None,
+            "output_utf8_bytes_length": None,
+        }
+    output_bytes = output_text.encode("utf-8")
+    return {
+        "output_text": output_text,
+        "output_sha256": hashlib.sha256(output_bytes).hexdigest(),
+        "output_utf8_bytes_length": len(output_bytes),
+    }
+
+
+def _trace_pair_sse_evidence(raw_payload: bytes) -> dict[str, Any]:
     """Preserve raw SSE bytes as reviewable text plus lossless evidence."""
     return {
         "raw_sse": raw_payload.decode("utf-8", errors="replace"),
         "raw_sse_bytes_sha256": hashlib.sha256(raw_payload).hexdigest(),
         "raw_sse_bytes_base64": base64.b64encode(raw_payload).decode("ascii"),
+        "raw_sse_bytes_length": len(raw_payload),
+    }
+
+
+def _parse_trace_pair_sse_bytes(raw_payload: bytes) -> dict[str, Any]:
+    """Strictly reconstruct one completion response from its raw SSE bytes."""
+    try:
+        text = raw_payload.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("invalid UTF-8 SSE payload") from exc
+
+    output_parts: list[str] = []
+    usage_values: tuple[int, int, int] | None = None
+    done_seen = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not line.startswith("data:"):
+            raise ValueError("invalid SSE frame without data payload")
+        data = line[5:].lstrip()
+        if not data:
+            raise ValueError("empty SSE data payload")
+        if done_seen:
+            raise ValueError("SSE data follows [DONE] frame")
+        if data == "[DONE]":
+            done_seen = True
+            continue
+        try:
+            chunk = json.loads(data)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid SSE JSON: {exc.msg}") from exc
+        if not isinstance(chunk, dict):
+            raise ValueError("SSE JSON frame must be an object")
+        choices = chunk.get("choices", [])
+        if not isinstance(choices, list):
+            raise ValueError("SSE choices must be a list")
+        for choice in choices:
+            if not isinstance(choice, dict):
+                raise ValueError("SSE choice must be an object")
+            choice_text = choice.get("text", "")
+            if not isinstance(choice_text, str):
+                raise ValueError("SSE choice text must be a string")
+            output_parts.append(choice_text)
+        if "usage" not in chunk:
+            continue
+        if usage_values is not None:
+            raise ValueError("duplicate SSE usage frame")
+        usage = chunk["usage"]
+        if not isinstance(usage, dict):
+            raise ValueError("SSE usage must be an object")
+        details = usage.get("prompt_tokens_details")
+        prompt_tokens = usage.get("prompt_tokens")
+        completion_tokens = usage.get("completion_tokens")
+        cached_tokens = details.get("cached_tokens") if isinstance(details, dict) else None
+        if not (
+            _is_strict_int(prompt_tokens)
+            and _is_strict_int(completion_tokens)
+            and _is_strict_int(cached_tokens)
+        ):
+            raise ValueError("SSE usage counters must be nonnegative integers")
+        usage_values = (prompt_tokens, completion_tokens, cached_tokens)
+    if not done_seen:
+        raise ValueError("missing SSE [DONE] frame")
+    if usage_values is None:
+        raise ValueError("missing SSE usage frame")
+    prompt_tokens, completion_tokens, cached_tokens = usage_values
+    return {
+        "text": text,
+        "output_text": "".join(output_parts),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "cached_tokens": cached_tokens,
     }
 
 
@@ -1653,6 +1713,184 @@ def _load_trace_pair_diagnostic_rows(
                 f"trace-pair diagnostic pair {pair_number} is not an ordered exact pair"
             )
     return selected, manifest, resolved_path
+
+
+def _load_local_trace_tokenizer(model_path: str) -> Any:
+    """Load the served tokenizer without permitting an implicit Hub download."""
+    try:
+        from transformers import AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError(
+            "saver-same-boundary requires transformers AutoTokenizer for "
+            "local-only trace verification"
+        ) from exc
+    try:
+        return AutoTokenizer.from_pretrained(model_path, local_files_only=True)
+    except Exception as exc:
+        raise RuntimeError(
+            "saver-same-boundary could not load the served tokenizer locally; "
+            "refusing to download tokenizer evidence"
+        ) from exc
+
+
+def _trace_prompt_token_evidence(
+    tokenizer: Any,
+    request: dict[str, Any],
+) -> dict[str, Any]:
+    """Bind one selected request to its exact served-tokenizer prompt IDs."""
+    request_id = str(request.get("request_id") or "")
+    prompt = request.get("prompt")
+    if not request_id or not isinstance(prompt, str) or not prompt:
+        raise ValueError("same-boundary selected trace request lacks stable prompt identity")
+    try:
+        token_ids = list(tokenizer.encode(prompt, add_special_tokens=False))
+    except Exception as exc:
+        raise RuntimeError(
+            "saver-same-boundary could not encode selected trace prompt"
+        ) from exc
+    if not token_ids or not all(
+        _is_strict_int(token_id) for token_id in token_ids
+    ):
+        raise ValueError(
+            "saver-same-boundary tokenizer returned invalid selected prompt token IDs"
+        )
+    expected_count = request.get("prompt_tokens")
+    if not _is_strict_int(expected_count, minimum=1) or expected_count != len(token_ids):
+        raise ValueError(
+            "saver-same-boundary selected prompt token count disagrees with "
+            f"runtime tokenizer: {request_id}"
+        )
+    return {
+        "request_id": request_id,
+        "token_count": len(token_ids),
+        "token_ids_sha256": hashlib.sha256(
+            json.dumps(token_ids, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
+def _saver_same_boundary_json_sha256(value: Any) -> str:
+    """Hash a JSON object deterministically for trace TOCTOU detection."""
+    return hashlib.sha256(
+        json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    ).hexdigest()
+
+
+def _saver_same_boundary_trace_file_identity(trace_path: Path) -> dict[str, Any]:
+    """Return exact on-disk identities for both files in a trace bundle."""
+    manifest_path = trace_path.with_name("manifest.json")
+
+    def _file_identity(path: Path) -> dict[str, Any]:
+        stat = path.stat()
+        return {
+            "path": str(path),
+            "bytes": stat.st_size,
+            "sha256": sha256_file(path),
+        }
+
+    try:
+        return {
+            "trace": _file_identity(trace_path),
+            "manifest": _file_identity(manifest_path),
+        }
+    except OSError as exc:
+        raise ValueError(
+            "saver-same-boundary could not fingerprint trace bundle files"
+        ) from exc
+
+
+def _saver_same_boundary_trace_snapshot(
+    trace_path: Path,
+    requests: list[dict[str, Any]],
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    """Capture file and parsed-object identities for one complete trace read."""
+    return {
+        "files": _saver_same_boundary_trace_file_identity(trace_path),
+        "request_count": len(requests),
+        "requests_sha256": _saver_same_boundary_json_sha256(requests),
+        "manifest_object_sha256": _saver_same_boundary_json_sha256(manifest),
+    }
+
+
+def _verify_saver_same_boundary_trace_stability(
+    args: argparse.Namespace,
+    trace_path: Path,
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+    """Reload and compare the complete trace bundle after server teardown."""
+    expected = getattr(args, "_saver_same_boundary_trace_preflight", None)
+    if not isinstance(expected, dict):
+        raise ValueError("saver-same-boundary trace preflight identity is missing")
+    before = _saver_same_boundary_trace_file_identity(trace_path)
+    requests, manifest = load_trace(trace_path)
+    after = _saver_same_boundary_trace_file_identity(trace_path)
+    if before != after:
+        raise ValueError("saver-same-boundary trace changed during final reload")
+    observed = {
+        "files": after,
+        "request_count": len(requests),
+        "requests_sha256": _saver_same_boundary_json_sha256(requests),
+        "manifest_object_sha256": _saver_same_boundary_json_sha256(manifest),
+    }
+    if observed != expected:
+        raise ValueError("saver-same-boundary trace changed after preflight")
+    return requests, manifest, observed
+
+
+def _preflight_saver_same_boundary_tokenizer(
+    args: argparse.Namespace,
+    prepared: tuple[list[dict[str, Any]], dict[str, Any], Path],
+) -> None:
+    """Verify the complete local trace before the SAVER probe starts serving."""
+    if getattr(args, "trace_pair_diagnostic_mode", "cross-boundary") != (
+        "saver-same-boundary"
+    ):
+        return
+    selected, manifest, trace_path = prepared
+    model_path = _resolve_model_path(args)
+    tokenizer = _load_local_trace_tokenizer(model_path)
+    # Reload the complete bundle: the selected four requests alone cannot prove
+    # formal LCP, reuse eligibility, or v3 lineage against all prior requests.
+    before = _saver_same_boundary_trace_file_identity(trace_path)
+    complete_requests, complete_manifest = load_trace(trace_path)
+    after = _saver_same_boundary_trace_file_identity(trace_path)
+    if before != after:
+        raise ValueError("saver-same-boundary trace changed during preflight reload")
+    if complete_manifest != manifest:
+        raise ValueError("saver-same-boundary trace manifest changed during preflight")
+    verification = verify_formal_v2_token_lcp(
+        complete_requests, complete_manifest, tokenizer
+    )
+    if (
+        verification.get("verified") is not True
+        or verification.get("source") != "runtime tokenizer recomputation"
+        or verification.get("tokenizer") != complete_manifest.get("tokenizer")
+    ):
+        raise ValueError("saver-same-boundary runtime tokenizer verification failed")
+    selected_evidence = [_trace_prompt_token_evidence(tokenizer, request) for request in selected]
+    for pair_index in range(0, len(selected_evidence), 2):
+        first, repeat = selected_evidence[pair_index : pair_index + 2]
+        if (
+            first["token_count"] != repeat["token_count"]
+            or first["token_ids_sha256"] != repeat["token_ids_sha256"]
+        ):
+            raise ValueError(
+                "saver-same-boundary selected exact pair token IDs disagree"
+            )
+    args._trace_token_lcp_verification = verification
+    args._saver_same_boundary_selected_prompt_tokens = {
+        item["request_id"]: item for item in selected_evidence
+    }
+    args._saver_same_boundary_trace_preflight = {
+        "files": after,
+        "request_count": len(complete_requests),
+        "requests_sha256": _saver_same_boundary_json_sha256(complete_requests),
+        "manifest_object_sha256": _saver_same_boundary_json_sha256(
+            complete_manifest
+        ),
+    }
 
 
 def _validate_trace_pair_diagnostic_results(
@@ -1846,8 +2084,968 @@ def _validate_trace_pair_diagnostic_results(
     }
 
 
+def _is_strict_int(value: Any, *, minimum: int = 0) -> bool:
+    """Accept integer telemetry only; ``bool`` is never a count."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= minimum
+
+
+def _is_positive_capacity(value: Any) -> bool:
+    """Return whether a configured capacity is a finite positive scalar."""
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+        and float(value) > 0
+    )
+
+
+def _saver_same_boundary_request_id(
+    pair_index: int,
+    role: str,
+    *,
+    pressure_index: int | None = None,
+) -> str:
+    """Build deterministic, run-local diagnostic request IDs.
+
+    IDs deliberately do not embed a user-controlled trace request ID.  The
+    trace identity is recorded separately, while this bounded format is safe
+    to require as an exact telemetry ownership key.
+    """
+    prefix = f"saver-same-boundary:p{pair_index:02d}"
+    if role == "pressure":
+        if pressure_index is None or pressure_index < 0:
+            raise ValueError("pressure request IDs require a nonnegative index")
+        return f"{prefix}:pressure:{pressure_index:04d}"
+    if role not in {"primer", "reference", "candidate"}:
+        raise ValueError(f"unsupported same-boundary diagnostic role: {role}")
+    return f"{prefix}:{role}"
+
+
+def _saver_same_boundary_request_id_resolution(
+    manager_request_id: Any,
+    request_ids: list[str],
+) -> tuple[str | None, str]:
+    """Resolve only the repository's bounded vLLM completion envelopes."""
+    if not isinstance(manager_request_id, str):
+        return None, "unmatched"
+    request_index = {request_id: index for index, request_id in enumerate(request_ids)}
+    index, resolution = _trace_request_match(manager_request_id, request_index)
+    if index is None:
+        return None, resolution
+    return request_ids[index], resolution
+
+
+def _read_saver_same_boundary_raw_metrics(args: argparse.Namespace) -> dict[str, Any]:
+    """Read only the current SAVER run's unaggregated telemetry shards.
+
+    The probe intentionally bypasses aggregate counters.  A shard bearing the
+    current run ID but containing another (or missing) run ID is evidence
+    contamination, not a record to be silently filtered away.
+    """
+    run_id = str(getattr(args, "_metrics_run_id", "") or "")
+    root_value = str(getattr(args, "_metrics_path", "") or "")
+    root = Path(root_value).expanduser() if root_value else None
+    paths = (
+        sorted(root.glob(f"{run_id}.*.jsonl"))
+        if root is not None and root.is_dir() and run_id
+        else []
+    )
+    events, parse_errors = load_jsonl_objects(paths)
+    file_entries: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            file_entries.append(
+                {
+                    "path": str(path),
+                    "sha256": sha256_file(path),
+                    "bytes": path.stat().st_size,
+                }
+            )
+        except OSError as exc:
+            parse_errors.append(
+                {
+                    "path": str(path),
+                    "line": None,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+    foreign_events = [
+        event for event in events if event.get("run_id") != run_id
+    ]
+    return {
+        "run_id": run_id,
+        "root": str(root) if root is not None else "",
+        "files": file_entries,
+        "events": [event for event in events if event.get("run_id") == run_id],
+        "parse_errors": parse_errors,
+        "foreign_events": foreign_events,
+        "foreign_run_ids": sorted(
+            {
+                str(event.get("run_id"))
+                if event.get("run_id") is not None
+                else "<missing>"
+                for event in foreign_events
+            }
+        ),
+    }
+
+
+def _trace_pair_record_output_is_exact(record: dict[str, Any]) -> bool:
+    output_text = record.get("output_text")
+    output_sha256 = record.get("output_sha256")
+    output_length = record.get("output_utf8_bytes_length")
+    if not isinstance(output_text, str) or not isinstance(output_sha256, str):
+        return False
+    output_bytes = output_text.encode("utf-8")
+    return (
+        _is_strict_int(output_length)
+        and output_length == len(output_bytes)
+        and output_sha256 == hashlib.sha256(output_bytes).hexdigest()
+    )
+
+
+def _trace_pair_record_sse_is_exact(record: dict[str, Any]) -> bool:
+    encoded = record.get("raw_sse_bytes_base64")
+    expected_sha256 = record.get("raw_sse_bytes_sha256")
+    expected_length = record.get("raw_sse_bytes_length")
+    if not isinstance(encoded, str) or not isinstance(expected_sha256, str):
+        return False
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        parsed = _parse_trace_pair_sse_bytes(raw)
+    except (ValueError, TypeError):
+        return False
+    return (
+        _is_strict_int(expected_length)
+        and expected_length == len(raw)
+        and expected_sha256 == hashlib.sha256(raw).hexdigest()
+        and record.get("raw_sse") == parsed["text"]
+        and record.get("sse_parse_errors") == []
+        and record.get("output_text") == parsed["output_text"]
+        and record.get("prompt_tokens") == parsed["prompt_tokens"]
+        and record.get("completion_tokens") == parsed["completion_tokens"]
+        and record.get("cached_tokens") == parsed["cached_tokens"]
+        and _trace_pair_record_output_is_exact(record)
+    )
+
+
+def _saver_same_boundary_promotion_fields_are_exact(
+    event: dict[str, Any],
+    *,
+    block_tokens: int,
+) -> bool:
+    """Verify one physical completion's key/position/token geometry."""
+    blocks = event.get("blocks")
+    tokens = event.get("tokens")
+    key_ids = event.get("completed_key_ids")
+    positions = event.get("completed_logical_positions")
+    if not (
+        _is_strict_int(blocks, minimum=1)
+        and _is_strict_int(tokens, minimum=1)
+        and isinstance(key_ids, list)
+        and isinstance(positions, list)
+        and key_ids
+        and positions
+        and all(isinstance(key_id, str) and key_id for key_id in key_ids)
+        and all(_is_strict_int(position, minimum=0) for position in positions)
+    ):
+        return False
+    if len(set(key_ids)) != len(key_ids) or len(set(positions)) != len(positions):
+        return False
+    return (
+        len(key_ids) == blocks
+        # A logical prefix position can have multiple canonical KV-group keys.
+        # ``blocks`` therefore counts keys, whereas tokens count unique logical
+        # positions, exactly as the manager emits this event.
+        and len(positions) <= blocks
+        # The manager serializes these positions in prefix-lookup order.
+        and positions == sorted(positions)
+        and tokens == len(positions) * block_tokens
+    )
+
+
+def _saver_same_boundary_promotion_positions_within_cached_boundary(
+    event: dict[str, Any],
+    *,
+    cached_tokens: Any,
+    block_tokens: int,
+) -> bool:
+    """Bind a completed promotion's logical positions to its response boundary.
+
+    ``_logical_position_by_key`` assigns the request's prefix lookup positions
+    continuously from zero.  A completion can omit lower positions that remain
+    GPU-resident, so it must not be required to cover the entire leading
+    prefix; every completed position must nevertheless fall inside the
+    candidate's cache-hit boundary.
+    """
+    positions = event.get("completed_logical_positions")
+    if not (
+        _is_strict_int(cached_tokens, minimum=1)
+        and _is_strict_int(block_tokens, minimum=1)
+        and isinstance(positions, list)
+        and positions
+        and all(_is_strict_int(position, minimum=0) for position in positions)
+    ):
+        return False
+    if cached_tokens % block_tokens != 0:
+        return False
+    cached_logical_blocks = cached_tokens // block_tokens
+    return all(position < cached_logical_blocks for position in positions)
+
+
+def _saver_same_boundary_cached_boundary_is_block_aligned(
+    record: dict[str, Any] | None,
+    *,
+    block_tokens: int,
+) -> bool:
+    """Require a positive cache boundary to describe complete KV blocks."""
+    return bool(record) and (
+        _is_strict_int(block_tokens, minimum=1)
+        and _is_strict_int(record.get("cached_tokens"), minimum=1)
+        and record.get("cached_tokens") % block_tokens == 0
+    )
+
+
+def _saver_same_boundary_run_identity(
+    events: list[dict[str, Any]],
+    *,
+    expected_model: str,
+    expected_git_commit: str,
+) -> tuple[dict[str, Any], dict[str, bool]]:
+    """Extract identity from process-start events without trusting a summary."""
+    starts = [event for event in events if event.get("event") == "process_start"]
+    commits = {
+        value
+        for event in starts
+        if isinstance((value := event.get("git_commit")), str) and value
+    }
+    dirty_values = {
+        value
+        for event in starts
+        if isinstance((value := event.get("git_dirty")), bool)
+    }
+    model_ids = {
+        value
+        for event in starts
+        if isinstance((value := event.get("model_id")), str) and value
+    }
+    identity = {
+        "process_start_event_count": len(starts),
+        "git_commit": next(iter(commits)) if len(commits) == 1 else None,
+        "git_dirty": next(iter(dirty_values)) if len(dirty_values) == 1 else None,
+        "model_id": next(iter(model_ids)) if len(model_ids) == 1 else None,
+        "observed_git_commits": sorted(commits),
+        "observed_git_dirty_values": sorted(dirty_values),
+        "observed_model_ids": sorted(model_ids),
+    }
+    every_start_complete = bool(starts) and all(
+        isinstance(event.get("git_commit"), str)
+        and bool(event.get("git_commit"))
+        and isinstance(event.get("git_dirty"), bool)
+        and isinstance(event.get("model_id"), str)
+        and bool(event.get("model_id"))
+        for event in starts
+    )
+    every_start_matches = every_start_complete and all(
+        event.get("git_commit") == expected_git_commit
+        and event.get("git_dirty") is False
+        and event.get("model_id") == expected_model
+        for event in starts
+    )
+    checks = {
+        "run_identity_process_start_present": bool(starts),
+        "run_identity_all_process_starts_complete": every_start_complete,
+        "run_identity_all_process_starts_match_runner": every_start_matches,
+        "run_identity_git_commit_unambiguous": len(commits) == 1,
+        "run_identity_git_dirty_unambiguous": len(dirty_values) == 1,
+        "run_identity_git_dirty=false": (
+            len(dirty_values) == 1 and next(iter(dirty_values)) is False
+        ),
+        "run_identity_git_commit_matches_runner": (
+            bool(expected_git_commit)
+            and len(commits) == 1
+            and next(iter(commits)) == expected_git_commit
+        ),
+        "run_identity_model_unambiguous": len(model_ids) == 1,
+        "run_identity_model_matches_requested": (
+            len(model_ids) == 1 and next(iter(model_ids)) == expected_model
+        ),
+    }
+    return identity, checks
+
+
+def _validate_saver_same_boundary_probe(
+    records: list[dict[str, Any]],
+    raw_metrics: dict[str, Any],
+    *,
+    expected_run_id: str,
+    expected_model: str,
+    expected_git_commit: str,
+    tokenizer_identity: Any,
+    runtime_tokenizer_verification: Any,
+    block_tokens: int,
+    server_contract: dict[str, Any],
+) -> dict[str, Any]:
+    """Fail-closed per-request SAVER same-boundary correctness oracle.
+
+    Physical completion is accepted only from the unaggregated current-run
+    event with the candidate's exact stable request ID.  Catalog, policy and
+    aggregate counters are deliberately absent from this validator.
+    """
+    checks: dict[str, bool] = {
+        "connector_mode=saver-offload": (
+            server_contract.get("connector_mode") == "saver-offload"
+        ),
+        "forced_eager_backing": server_contract.get("backing_mode") == "eager",
+        "forced_store_admission=all": (
+            server_contract.get("store_admission_mode") == "all"
+        ),
+        "forced_metrics_mode=diagnostic": (
+            server_contract.get("metrics_mode") == "diagnostic"
+        ),
+        "positive_ssd_capacity": _is_positive_capacity(
+            server_contract.get("ssd_capacity_gb")
+        ),
+        "trace_tokenizer_identity_available": (
+            isinstance(tokenizer_identity, dict) and bool(tokenizer_identity)
+        ),
+        "runtime_tokenizer_verified": (
+            isinstance(runtime_tokenizer_verification, dict)
+            and runtime_tokenizer_verification.get("verified") is True
+            and runtime_tokenizer_verification.get("source")
+            == "runtime tokenizer recomputation"
+            and runtime_tokenizer_verification.get("tokenizer") == tokenizer_identity
+        ),
+        "raw_metrics_run_id_matches": raw_metrics.get("run_id") == expected_run_id,
+        "raw_metrics_files_present": bool(raw_metrics.get("files")),
+        "raw_metrics_parse_errors=0": not raw_metrics.get("parse_errors"),
+        "raw_metrics_foreign_run_events=0": not raw_metrics.get("foreign_events"),
+        "promotion_events_assigned_to_known_requests": False,
+        "stable_request_ids_unique": False,
+        "request_order_contiguous": False,
+    }
+    events = raw_metrics.get("events")
+    if not isinstance(events, list):
+        events = []
+    identity, identity_checks = _saver_same_boundary_run_identity(
+        events,
+        expected_model=expected_model,
+        expected_git_commit=expected_git_commit,
+    )
+    checks.update(identity_checks)
+
+    request_ids = [record.get("source_request_id") for record in records]
+    checks["stable_request_ids_unique"] = (
+        bool(request_ids)
+        and all(isinstance(request_id, str) and request_id for request_id in request_ids)
+        and len(set(request_ids)) == len(request_ids)
+    )
+    order_values = [record.get("request_order") for record in records]
+    checks["request_order_contiguous"] = (
+        all(_is_strict_int(value) for value in order_values)
+        and sorted(order_values) == list(range(len(records)))
+    )
+    known_request_ids = {
+        request_id for request_id in request_ids if isinstance(request_id, str)
+    }
+    promotion_events = [
+        event
+        for event in events
+        if event.get("event") == "promotion_gpu_load_completed"
+    ]
+    promotion_assignments = [
+        (
+            event,
+            *_saver_same_boundary_request_id_resolution(
+                event.get("request_id"), sorted(known_request_ids)
+            ),
+        )
+        for event in promotion_events
+    ]
+    checks["promotion_events_assigned_to_known_requests"] = all(
+        request_id is not None
+        for _event, request_id, _resolution in promotion_assignments
+    )
+
+    pair_indices = sorted(
+        {
+            record.get("pair_index")
+            for record in records
+            if _is_strict_int(record.get("pair_index"))
+        }
+    )
+    checks["exactly_two_trace_pairs"] = pair_indices == [0, 1]
+    pairs: list[dict[str, Any]] = []
+    for pair_index in pair_indices:
+        pair_records = sorted(
+            [record for record in records if record.get("pair_index") == pair_index],
+            key=lambda record: record.get("request_order", -1),
+        )
+        primer_records = [
+            record for record in pair_records if record.get("diagnostic_role") == "primer"
+        ]
+        reference_records = [
+            record
+            for record in pair_records
+            if record.get("diagnostic_role") == "reference"
+        ]
+        candidate_records = [
+            record
+            for record in pair_records
+            if record.get("diagnostic_role") == "candidate"
+        ]
+        pressure_records = [
+            record
+            for record in pair_records
+            if record.get("diagnostic_role") == "pressure"
+        ]
+        primer = primer_records[0] if len(primer_records) == 1 else None
+        reference = reference_records[0] if len(reference_records) == 1 else None
+        candidate = candidate_records[0] if len(candidate_records) == 1 else None
+        prefix = f"pair-{pair_index}"
+
+        expected_roles = (
+            ["primer", "reference"]
+            + ["pressure"] * len(pressure_records)
+            + ["candidate"]
+        )
+        checks[f"{prefix}.ordered_primer_reference_pressure_candidate"] = (
+            len(pair_records) >= 4
+            and [record.get("diagnostic_role") for record in pair_records]
+            == expected_roles
+            and len(primer_records) == len(reference_records) == len(candidate_records) == 1
+        )
+        checks[f"{prefix}.pressure_nonempty"] = bool(pressure_records)
+        checks[f"{prefix}.pressure_all_success"] = bool(pressure_records) and all(
+            record.get("success") is True
+            and record.get("response_request_id") == record.get("source_request_id")
+            for record in pressure_records
+        )
+
+        stable_ids = True
+        for record in pair_records:
+            role = record.get("diagnostic_role")
+            if role == "pressure":
+                pressure_index = record.get("pressure_index")
+                stable_ids = stable_ids and _is_strict_int(pressure_index)
+                if stable_ids:
+                    stable_ids = (
+                        record.get("source_request_id")
+                        == _saver_same_boundary_request_id(
+                            pair_index, "pressure", pressure_index=pressure_index
+                        )
+                    )
+            elif role in {"primer", "reference", "candidate"}:
+                stable_ids = stable_ids and (
+                    record.get("source_request_id")
+                    == _saver_same_boundary_request_id(pair_index, role)
+                )
+            else:
+                stable_ids = False
+        checks[f"{prefix}.stable_request_ids"] = stable_ids
+
+        def _response_matches(record: dict[str, Any] | None) -> bool:
+            return bool(record) and (
+                record.get("response_request_id") == record.get("source_request_id")
+            )
+
+        checks[f"{prefix}.primer_success"] = bool(primer) and primer.get("success") is True
+        checks[f"{prefix}.primer_response_request_id_match"] = _response_matches(primer)
+        checks[f"{prefix}.primer_cached_tokens=0"] = bool(primer) and (
+            _is_strict_int(primer.get("cached_tokens"))
+            and primer.get("cached_tokens") == 0
+        )
+        checks[f"{prefix}.reference_success"] = (
+            bool(reference) and reference.get("success") is True
+        )
+        checks[f"{prefix}.reference_response_request_id_match"] = _response_matches(
+            reference
+        )
+        checks[f"{prefix}.reference_cached_tokens>0"] = bool(reference) and (
+            _is_strict_int(reference.get("cached_tokens"), minimum=1)
+        )
+        checks[f"{prefix}.reference_cached_boundary_block_aligned"] = (
+            _saver_same_boundary_cached_boundary_is_block_aligned(
+                reference, block_tokens=block_tokens
+            )
+        )
+        checks[f"{prefix}.reference_cached_boundary<=prompt_tokens"] = (
+            bool(reference)
+            and _is_strict_int(reference.get("cached_tokens"), minimum=1)
+            and _is_strict_int(reference.get("prompt_tokens"), minimum=1)
+            and reference.get("cached_tokens") <= reference.get("prompt_tokens")
+        )
+        checks[f"{prefix}.candidate_success"] = (
+            bool(candidate) and candidate.get("success") is True
+        )
+        checks[f"{prefix}.candidate_response_request_id_match"] = _response_matches(
+            candidate
+        )
+        checks[f"{prefix}.candidate_cached_tokens>0"] = bool(candidate) and (
+            _is_strict_int(candidate.get("cached_tokens"), minimum=1)
+        )
+        checks[f"{prefix}.candidate_cached_boundary_block_aligned"] = (
+            _saver_same_boundary_cached_boundary_is_block_aligned(
+                candidate, block_tokens=block_tokens
+            )
+        )
+        checks[f"{prefix}.candidate_cached_boundary<=prompt_tokens"] = (
+            bool(candidate)
+            and _is_strict_int(candidate.get("cached_tokens"), minimum=1)
+            and _is_strict_int(candidate.get("prompt_tokens"), minimum=1)
+            and candidate.get("cached_tokens") <= candidate.get("prompt_tokens")
+        )
+        checks[f"{prefix}.reference_candidate_cached_boundary_equal"] = (
+            bool(reference)
+            and bool(candidate)
+            and _is_strict_int(reference.get("cached_tokens"), minimum=1)
+            and _is_strict_int(candidate.get("cached_tokens"), minimum=1)
+            and reference.get("cached_tokens") == candidate.get("cached_tokens")
+        )
+
+        prompt_values = [
+            record.get("prompt_tokens")
+            for record in (reference, candidate)
+            if isinstance(record, dict)
+        ]
+        expected_prompt_values = [
+            record.get("expected_prompt_tokens")
+            for record in (reference, candidate)
+            if isinstance(record, dict)
+        ]
+        completion_values = [
+            record.get("completion_tokens")
+            for record in (reference, candidate)
+            if isinstance(record, dict)
+        ]
+        expected_output_values = [
+            record.get("expected_output_tokens")
+            for record in (reference, candidate)
+            if isinstance(record, dict)
+        ]
+        reference_prompt = (
+            reference.get("request_payload", {}).get("prompt")
+            if isinstance(reference, dict)
+            and isinstance(reference.get("request_payload"), dict)
+            else None
+        )
+        candidate_prompt = (
+            candidate.get("request_payload", {}).get("prompt")
+            if isinstance(candidate, dict)
+            and isinstance(candidate.get("request_payload"), dict)
+            else None
+        )
+        checks[f"{prefix}.reference_candidate_prompt_equal"] = (
+            isinstance(reference_prompt, str)
+            and reference_prompt
+            and reference_prompt == candidate_prompt
+            and bool(reference)
+            and bool(candidate)
+            and reference.get("source_prompt_sha256")
+            == candidate.get("source_prompt_sha256")
+        )
+        three_role_records = (primer, reference, candidate)
+        three_role_prompts = [
+            record.get("request_payload", {}).get("prompt")
+            if isinstance(record, dict)
+            and isinstance(record.get("request_payload"), dict)
+            else None
+            for record in three_role_records
+        ]
+        three_role_prompt_hashes = [
+            record.get("source_prompt_sha256")
+            if isinstance(record, dict)
+            else None
+            for record in three_role_records
+        ]
+        checks[f"{prefix}.primer_reference_candidate_prompt_exact"] = (
+            all(isinstance(prompt, str) and prompt for prompt in three_role_prompts)
+            and len(set(three_role_prompts)) == 1
+            and all(
+                isinstance(prompt_hash, str) and prompt_hash
+                for prompt_hash in three_role_prompt_hashes
+            )
+            and len(set(three_role_prompt_hashes)) == 1
+            and all(
+                prompt_hash == hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+                for prompt, prompt_hash in zip(
+                    three_role_prompts, three_role_prompt_hashes
+                )
+                if isinstance(prompt, str) and isinstance(prompt_hash, str)
+            )
+        )
+        reference_token_evidence = (
+            reference.get("source_prompt_token_evidence")
+            if isinstance(reference, dict)
+            else None
+        )
+        candidate_token_evidence = (
+            candidate.get("source_prompt_token_evidence")
+            if isinstance(candidate, dict)
+            else None
+        )
+        checks[f"{prefix}.reference_candidate_runtime_prompt_tokens_exact"] = (
+            isinstance(reference_token_evidence, dict)
+            and isinstance(candidate_token_evidence, dict)
+            and reference_token_evidence.get("request_id")
+            == reference.get("source_trace_request_id")
+            and candidate_token_evidence.get("request_id")
+            == candidate.get("source_trace_request_id")
+            and _is_strict_int(reference_token_evidence.get("token_count"), minimum=1)
+            and _is_strict_int(candidate_token_evidence.get("token_count"), minimum=1)
+            and isinstance(reference_token_evidence.get("token_ids_sha256"), str)
+            and isinstance(candidate_token_evidence.get("token_ids_sha256"), str)
+            and reference_token_evidence.get("token_count")
+            == candidate_token_evidence.get("token_count")
+            == reference.get("expected_prompt_tokens")
+            == candidate.get("expected_prompt_tokens")
+            and reference_token_evidence.get("token_ids_sha256")
+            == candidate_token_evidence.get("token_ids_sha256")
+        )
+        primer_token_evidence = (
+            primer.get("source_prompt_token_evidence")
+            if isinstance(primer, dict)
+            else None
+        )
+        three_role_token_evidence = (
+            primer_token_evidence,
+            reference_token_evidence,
+            candidate_token_evidence,
+        )
+        checks[f"{prefix}.primer_reference_candidate_runtime_prompt_tokens_exact"] = (
+            all(isinstance(evidence, dict) for evidence in three_role_token_evidence)
+            and all(
+                evidence.get("request_id") == record.get("source_trace_request_id")
+                for evidence, record in zip(three_role_token_evidence, three_role_records)
+                if isinstance(evidence, dict) and isinstance(record, dict)
+            )
+            and all(
+                _is_strict_int(evidence.get("token_count"), minimum=1)
+                and isinstance(evidence.get("token_ids_sha256"), str)
+                and evidence.get("token_ids_sha256")
+                for evidence in three_role_token_evidence
+                if isinstance(evidence, dict)
+            )
+            and len(
+                {
+                    evidence.get("token_count")
+                    for evidence in three_role_token_evidence
+                    if isinstance(evidence, dict)
+                }
+            )
+            == 1
+            and len(
+                {
+                    evidence.get("token_ids_sha256")
+                    for evidence in three_role_token_evidence
+                    if isinstance(evidence, dict)
+                }
+            )
+            == 1
+            and all(
+                evidence.get("token_count") == record.get("expected_prompt_tokens")
+                == record.get("prompt_tokens")
+                for evidence, record in zip(three_role_token_evidence, three_role_records)
+                if isinstance(evidence, dict) and isinstance(record, dict)
+            )
+        )
+        checks[f"{prefix}.input_lengths_exact"] = (
+            len(prompt_values) == 2
+            and len(expected_prompt_values) == 2
+            and all(_is_strict_int(value, minimum=1) for value in prompt_values)
+            and all(_is_strict_int(value, minimum=1) for value in expected_prompt_values)
+            and prompt_values == expected_prompt_values
+            and prompt_values[0] == prompt_values[1]
+        )
+        checks[f"{prefix}.output_token_lengths_exact"] = (
+            len(completion_values) == 2
+            and len(expected_output_values) == 2
+            and all(_is_strict_int(value, minimum=1) for value in completion_values)
+            and all(_is_strict_int(value, minimum=1) for value in expected_output_values)
+            and completion_values == expected_output_values
+            and completion_values[0] == completion_values[1]
+        )
+        checks[f"{prefix}.output_evidence_integrity"] = (
+            bool(reference)
+            and bool(candidate)
+            and _trace_pair_record_output_is_exact(reference)
+            and _trace_pair_record_output_is_exact(candidate)
+        )
+        checks[f"{prefix}.reference_candidate_output_text_equal"] = (
+            bool(reference)
+            and bool(candidate)
+            and reference.get("output_text") == candidate.get("output_text")
+        )
+        checks[f"{prefix}.reference_candidate_output_sha256_equal"] = (
+            bool(reference)
+            and bool(candidate)
+            and reference.get("output_sha256") == candidate.get("output_sha256")
+        )
+        checks[f"{prefix}.reference_candidate_output_utf8_length_equal"] = (
+            bool(reference)
+            and bool(candidate)
+            and reference.get("output_utf8_bytes_length")
+            == candidate.get("output_utf8_bytes_length")
+        )
+        checks[f"{prefix}.raw_sse_evidence_integrity"] = (
+            bool(reference)
+            and bool(candidate)
+            and _trace_pair_record_sse_is_exact(reference)
+            and _trace_pair_record_sse_is_exact(candidate)
+        )
+        checks[f"{prefix}.all_successful_raw_sse_evidence_integrity"] = all(
+            record.get("success") is not True
+            or _trace_pair_record_sse_is_exact(record)
+            for record in pair_records
+        )
+
+        candidate_id = candidate.get("source_request_id") if candidate else None
+        primer_id = primer.get("source_request_id") if primer else None
+        reference_id = reference.get("source_request_id") if reference else None
+        candidate_events = [
+            (event, resolution)
+            for event, assigned_request_id, resolution in promotion_assignments
+            if assigned_request_id == candidate_id
+        ]
+        primer_events = [
+            event
+            for event, assigned_request_id, _resolution in promotion_assignments
+            if assigned_request_id == primer_id
+        ]
+        reference_events = [
+            event
+            for event, assigned_request_id, _resolution in promotion_assignments
+            if assigned_request_id == reference_id
+        ]
+        checks[f"{prefix}.primer_promotion_events=0"] = not primer_events
+        checks[f"{prefix}.reference_promotion_events=0"] = not reference_events
+        checks[f"{prefix}.candidate_promotion_exactly_one"] = len(candidate_events) == 1
+        candidate_event = (
+            candidate_events[0][0] if len(candidate_events) == 1 else None
+        )
+        checks[f"{prefix}.candidate_promotion_success"] = (
+            bool(candidate_event) and candidate_event.get("success") is True
+        )
+        checks[f"{prefix}.candidate_promotion_request_id_resolved"] = (
+            bool(candidate_event)
+            and isinstance(candidate_event.get("request_id"), str)
+            and candidate_events[0][1]
+            in {"direct", "cmpl_exact", "cmpl_envelope"}
+        )
+        checks[f"{prefix}.candidate_promotion_geometry_exact"] = (
+            bool(candidate_event)
+            and _saver_same_boundary_promotion_fields_are_exact(
+                candidate_event, block_tokens=block_tokens
+            )
+        )
+        checks[f"{prefix}.candidate_promotion_positions_within_cached_boundary"] = (
+            bool(candidate)
+            and bool(candidate_event)
+            and _saver_same_boundary_promotion_positions_within_cached_boundary(
+                candidate_event,
+                cached_tokens=candidate.get("cached_tokens"),
+                block_tokens=block_tokens,
+            )
+        )
+        checks[f"{prefix}.candidate_promotion_tokens<=cached_boundary"] = (
+            bool(candidate)
+            and bool(candidate_event)
+            and _is_strict_int(candidate.get("cached_tokens"), minimum=1)
+            and _is_strict_int(candidate_event.get("tokens"), minimum=1)
+            and candidate_event.get("tokens") <= candidate.get("cached_tokens")
+        )
+        pairs.append(
+            {
+                "pair_index": pair_index,
+                "source_trace_request_ids": {
+                    "primer": primer.get("source_trace_request_id") if primer else None,
+                    "reference": (
+                        reference.get("source_trace_request_id") if reference else None
+                    ),
+                    "candidate": (
+                        candidate.get("source_trace_request_id") if candidate else None
+                    ),
+                },
+                "execution_order": [
+                    {
+                        "request_order": record.get("request_order"),
+                        "request_id": record.get("source_request_id"),
+                        "role": record.get("diagnostic_role"),
+                        "planned_delay_s": record.get("planned_delay_s"),
+                    }
+                    for record in pair_records
+                ],
+                "primer": primer,
+                "reference": reference,
+                "pressure": pressure_records,
+                "candidate": candidate,
+                "candidate_promotion_events": [
+                    event for event, _resolution in candidate_events
+                ],
+                "candidate_promotion_resolutions": [
+                    {
+                        "request_id": event.get("request_id"),
+                        "resolution": resolution,
+                    }
+                    for event, resolution in candidate_events
+                ],
+            }
+        )
+
+    available = all(
+        checks[name]
+        for name in (
+            "raw_metrics_run_id_matches",
+            "raw_metrics_files_present",
+            "raw_metrics_parse_errors=0",
+            "raw_metrics_foreign_run_events=0",
+            "run_identity_process_start_present",
+            "run_identity_all_process_starts_complete",
+            "run_identity_all_process_starts_match_runner",
+            "run_identity_git_commit_unambiguous",
+            "run_identity_git_dirty_unambiguous",
+            "run_identity_git_dirty=false",
+            "run_identity_git_commit_matches_runner",
+            "run_identity_model_unambiguous",
+            "run_identity_model_matches_requested",
+            "trace_tokenizer_identity_available",
+            "runtime_tokenizer_verified",
+        )
+    )
+    failed_checks = [name for name, passed in checks.items() if not passed]
+    return {
+        "available": available,
+        "passed": available and not failed_checks,
+        "checks": checks,
+        "failed_checks": failed_checks,
+        "pairs": pairs,
+        "raw_metrics": {
+            "root": raw_metrics.get("root"),
+            "files": raw_metrics.get("files", []),
+            "parse_errors": raw_metrics.get("parse_errors", []),
+            "foreign_run_ids": raw_metrics.get("foreign_run_ids", []),
+            "event_count": len(events),
+        },
+        "run_identity": identity,
+        "performance_claim_eligible": False,
+    }
+
+
+def _saver_same_boundary_pressure_contract(
+    args: argparse.Namespace,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Materialize the bounded tier-stress portion of one probe pair."""
+    workload = _build_tier_stress_workload(
+        model_id=str(args.model),
+        gpu_util=float(args.gpu_memory_utilization),
+        context_len=int(args.context_len),
+        cpu_capacity_gb=float(getattr(args, "lmcache_cpu_gb", 0.032)),
+        seed=int(args.seed),
+        gpu_blocks=getattr(args, "_num_gpu_blocks", None),
+    )
+    pressure: list[dict[str, Any]] = []
+    phase_contract: list[dict[str, Any]] = []
+    for phase in workload.phases[2:-1]:
+        prompts = list(phase.prompts)
+        if not prompts:
+            continue
+        phase_contract.append(
+            {
+                "name": phase.name,
+                "request_count": len(prompts),
+                "min_delay_s": phase.min_delay_s,
+                "prompt_sha256": [
+                    hashlib.sha256(str(prompt).encode("utf-8")).hexdigest()
+                    for prompt in prompts
+                ],
+            }
+        )
+        for prompt in prompts:
+            pressure.append(
+                {
+                    "phase": phase.name,
+                    "prompt": str(prompt),
+                    # WorkloadPhase.min_delay_s is applied before the phase,
+                    # not before every request in that phase.  The replay
+                    # builder retains this value and assigns it only to the
+                    # first request of the materialized phase below.
+                    "phase_min_delay_s": phase.min_delay_s,
+                }
+            )
+    if not pressure:
+        raise ValueError("saver-same-boundary tier_stress pressure is empty")
+    output_tokens = int(args.output_len)
+    if output_tokens <= 0:
+        raise ValueError("saver-same-boundary requires positive --output-len")
+    return pressure, {
+        "schema": "saver.same-boundary-tier-stress-pressure.v1",
+        "workload": workload.name,
+        "bounded": True,
+        "per_pair_request_count": len(pressure),
+        "pair_count": 2,
+        "total_pressure_request_count": len(pressure) * 2,
+        "context_len": int(args.context_len),
+        "gpu_util": float(args.gpu_memory_utilization),
+        "cpu_capacity_gb": float(getattr(args, "lmcache_cpu_gb", 0.032)),
+        "gpu_blocks": getattr(args, "_num_gpu_blocks", None),
+        "output_tokens": output_tokens,
+        "primer_planned_delay_s": workload.phases[0].min_delay_s,
+        "reference_planned_delay_s": workload.phases[1].min_delay_s,
+        "candidate_planned_delay_s": workload.phases[-1].min_delay_s,
+        "phases": phase_contract,
+    }
+
+
+def _saver_same_boundary_pair_pressure(
+    pressure: list[dict[str, Any]], pair_index: int
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Make each pair's finite pressure working set content-distinct."""
+    prefix = f"[SAVER same-boundary pressure pair {pair_index:02d}]\n"
+    materialized = [
+        {
+            "phase": item["phase"],
+            "prompt": prefix + str(item["prompt"]),
+            "phase_min_delay_s": item.get("phase_min_delay_s", 0.0),
+        }
+        for item in pressure
+    ]
+    return materialized, {
+        "pair_index": pair_index,
+        "prefix_sha256": hashlib.sha256(prefix.encode("utf-8")).hexdigest(),
+        "prompt_sha256": [
+            hashlib.sha256(item["prompt"].encode("utf-8")).hexdigest()
+            for item in materialized
+        ],
+        "phases": [item["phase"] for item in materialized],
+        "phase_min_delays_s": [
+            item["phase_min_delay_s"] for item in materialized
+        ],
+    }
+
+
+def _saver_same_boundary_planned_delay_s(replay_spec: dict[str, Any]) -> float:
+    """Return one bounded phase-boundary delay from a replay specification."""
+    planned_delay = replay_spec.get("planned_delay_s", 0.0)
+    if isinstance(planned_delay, bool):
+        raise ValueError("saver-same-boundary planned delay must be numeric")
+    try:
+        delay_s = float(planned_delay)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("saver-same-boundary planned delay must be numeric") from exc
+    if (
+        not math.isfinite(delay_s)
+        or delay_s < 0
+        or delay_s > _SAVER_SAME_BOUNDARY_MAX_PHASE_DELAY_S
+    ):
+        raise ValueError(
+            "saver-same-boundary planned delay must be within "
+            f"[0, {_SAVER_SAME_BOUNDARY_MAX_PHASE_DELAY_S}] seconds"
+        )
+    return delay_s
+
+
 async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]:
-    """Replay two trace validation pairs serially for APC/native diagnosis only."""
+    """Replay trace pairs serially; SAVER mode is a physical correctness probe."""
     prepared = getattr(args, "_trace_pair_diagnostic_input", None)
     if prepared is None:
         prepared = _load_trace_pair_diagnostic_rows(
@@ -1858,11 +3056,18 @@ async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]
     timeout = aiohttp.ClientTimeout(total=600, connect=10, sock_read=300)
     records: list[dict[str, Any]] = []
     diagnostic_mode = getattr(args, "trace_pair_diagnostic_mode", "cross-boundary")
+    pressure_contract: dict[str, Any] | None = None
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        replays: list[tuple[dict[str, Any], str, str]] = []
+        replays: list[dict[str, Any]] = []
         if diagnostic_mode == "cross-boundary":
             replays = [
-                (request, str(request["request_id"]), "observation")
+                {
+                    "request": request,
+                    "request_id": str(request["request_id"]),
+                    "role": "observation",
+                    "pair_index": None,
+                    "pressure_index": None,
+                }
                 for request in selected
             ]
         elif diagnostic_mode == "same-boundary":
@@ -1870,26 +3075,126 @@ async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]
                 primer, replay = selected[pair_index : pair_index + 2]
                 replays.extend(
                     [
-                        (
-                            primer,
-                            f"{primer['request_id']}:primer",
-                            "primer",
-                        ),
-                        (
-                            replay,
-                            f"{replay['request_id']}:reference",
-                            "reference",
-                        ),
-                        (
-                            replay,
-                            f"{replay['request_id']}:candidate",
-                            "candidate",
-                        ),
+                        {
+                            "request": primer,
+                            "request_id": f"{primer['request_id']}:primer",
+                            "role": "primer",
+                            "pair_index": pair_index // 2,
+                            "pressure_index": None,
+                        },
+                        {
+                            "request": replay,
+                            "request_id": f"{replay['request_id']}:reference",
+                            "role": "reference",
+                            "pair_index": pair_index // 2,
+                            "pressure_index": None,
+                        },
+                        {
+                            "request": replay,
+                            "request_id": f"{replay['request_id']}:candidate",
+                            "role": "candidate",
+                            "pair_index": pair_index // 2,
+                            "pressure_index": None,
+                        },
                     ]
+                )
+        elif diagnostic_mode == "saver-same-boundary":
+            pressure, pressure_contract = _saver_same_boundary_pressure_contract(args)
+            pressure_contract = {
+                **pressure_contract,
+                "pairs": [],
+            }
+            for pair_index in range(0, len(selected), 2):
+                primer, replay = selected[pair_index : pair_index + 2]
+                stable_pair_index = pair_index // 2
+                pair_pressure, pair_pressure_contract = _saver_same_boundary_pair_pressure(
+                    pressure, stable_pair_index
+                )
+                pressure_contract["pairs"].append(pair_pressure_contract)
+                replays.extend(
+                    [
+                        {
+                            "request": primer,
+                            "request_id": _saver_same_boundary_request_id(
+                                stable_pair_index, "primer"
+                            ),
+                            "role": "primer",
+                            "pair_index": stable_pair_index,
+                            "pressure_index": None,
+                            "planned_delay_s": pressure_contract.get(
+                                "primer_planned_delay_s", 0.0
+                            ),
+                        },
+                        {
+                            "request": replay,
+                            "request_id": _saver_same_boundary_request_id(
+                                stable_pair_index, "reference"
+                            ),
+                            "role": "reference",
+                            "pair_index": stable_pair_index,
+                            "pressure_index": None,
+                            "planned_delay_s": pressure_contract.get(
+                                "reference_planned_delay_s", 0.0
+                            ),
+                        },
+                    ]
+                )
+                previous_pressure_phase: str | None = None
+                for pressure_index, pressure_request in enumerate(pair_pressure):
+                    pressure_phase = str(pressure_request["phase"])
+                    phase_boundary = pressure_phase != previous_pressure_phase
+                    replays.append(
+                        {
+                            "request": {
+                                "request_id": None,
+                                "prompt": pressure_request["prompt"],
+                                "prompt_tokens": 0,
+                                "output_tokens": pressure_contract["output_tokens"],
+                            },
+                            "request_id": _saver_same_boundary_request_id(
+                                stable_pair_index,
+                                "pressure",
+                                pressure_index=pressure_index,
+                            ),
+                            "role": "pressure",
+                            "pair_index": stable_pair_index,
+                            "pressure_index": pressure_index,
+                            "pressure_phase": pressure_phase,
+                            "planned_delay_s": (
+                                pressure_request.get("phase_min_delay_s", 0.0)
+                                if phase_boundary
+                                else 0.0
+                            ),
+                        }
+                    )
+                    previous_pressure_phase = pressure_phase
+                replays.append(
+                    {
+                        "request": replay,
+                        "request_id": _saver_same_boundary_request_id(
+                            stable_pair_index, "candidate"
+                        ),
+                        "role": "candidate",
+                        "pair_index": stable_pair_index,
+                        "pressure_index": None,
+                        "planned_delay_s": pressure_contract.get(
+                            "candidate_planned_delay_s", 0.0
+                        ),
+                    }
                 )
         else:
             raise ValueError("unsupported trace-pair diagnostic mode")
-        for order, (request, request_id, role) in enumerate(replays):
+        for order, replay_spec in enumerate(replays):
+            request = replay_spec["request"]
+            request_id = replay_spec["request_id"]
+            role = replay_spec["role"]
+            planned_delay_s = (
+                _saver_same_boundary_planned_delay_s(replay_spec)
+                if diagnostic_mode == "saver-same-boundary"
+                else 0.0
+            )
+            if planned_delay_s > 0:
+                await asyncio.sleep(planned_delay_s)
             record = await _send_trace_pair_diagnostic_request(
                 session,
                 f"http://127.0.0.1:{args.port}",
@@ -1899,32 +3204,151 @@ async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]
                 model=served_model,
             )
             record["request_order"] = order
-            record["source_trace_request_id"] = str(request["request_id"])
+            record["source_trace_request_id"] = (
+                str(request["request_id"])
+                if request.get("request_id") is not None
+                else None
+            )
+            source_token_evidence = getattr(
+                args, "_saver_same_boundary_selected_prompt_tokens", {}
+            )
+            if record["source_trace_request_id"] is not None and isinstance(
+                source_token_evidence, dict
+            ):
+                record["source_prompt_token_evidence"] = source_token_evidence.get(
+                    record["source_trace_request_id"]
+                )
             record["diagnostic_role"] = role
+            record["pair_index"] = replay_spec["pair_index"]
+            record["pressure_index"] = replay_spec["pressure_index"]
+            if diagnostic_mode == "saver-same-boundary":
+                record["planned_delay_s"] = planned_delay_s
+            if "pressure_phase" in replay_spec:
+                record["pressure_phase"] = replay_spec["pressure_phase"]
             record["source_prompt_sha256"] = hashlib.sha256(
                 str(request["prompt"]).encode("utf-8")
             ).hexdigest()
             record["expected_output_tokens"] = int(request["output_tokens"])
-            record["expected_prompt_tokens"] = int(request["prompt_tokens"])
+            record["expected_prompt_tokens"] = int(request.get("prompt_tokens", 0))
             records.append(record)
-    validation = _validate_trace_pair_diagnostic_results(
-        records,
-        args.connector_mode,
-        getattr(args, "trace_pair_diagnostic_mode", "cross-boundary"),
+    if diagnostic_mode != "saver-same-boundary":
+        validation = _validate_trace_pair_diagnostic_results(
+            records,
+            args.connector_mode,
+            diagnostic_mode,
+        )
+        return {
+            "schema_version": 1,
+            "diagnostic_only": True,
+            "performance_metrics": None,
+            "connector_mode": args.connector_mode,
+            "diagnostic_mode": diagnostic_mode,
+            "run_id": getattr(args, "_metrics_run_id", ""),
+            "trace": {
+                "path": str(trace_path),
+                "trace_sha256": manifest.get("trace_sha256"),
+                "request_ids": list(args.diagnostic_request_ids),
+            },
+            "requests": records,
+            "validation": validation,
+        }
+
+    server_contract = dict(
+        getattr(args, "_saver_same_boundary_server_contract", {}) or {}
     )
     return {
-        "schema_version": 1,
+        "_saver_same_boundary_pending": True,
+        "records": records,
+        "server_contract": server_contract,
+        "pressure_contract": pressure_contract,
+        "trace_path": str(trace_path),
+        "initial_manifest": manifest,
+        "served_model": served_model,
+    }
+
+
+def _finalize_saver_same_boundary_diagnostic(
+    args: argparse.Namespace,
+    pending: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate a SAVER probe only after its owned server has fully stopped."""
+    if pending.get("_saver_same_boundary_pending") is not True:
+        raise ValueError("saver-same-boundary diagnostic finalizer requires pending replay")
+    records = pending.get("records")
+    server_contract = pending.get("server_contract")
+    trace_path_value = pending.get("trace_path")
+    initial_manifest = pending.get("initial_manifest")
+    if not (
+        isinstance(records, list)
+        and isinstance(server_contract, dict)
+        and isinstance(trace_path_value, str)
+        and isinstance(initial_manifest, dict)
+    ):
+        raise ValueError("saver-same-boundary pending replay is incomplete")
+    trace_path = Path(trace_path_value)
+    _complete_requests, final_manifest, trace_identity = (
+        _verify_saver_same_boundary_trace_stability(args, trace_path)
+    )
+    if final_manifest != initial_manifest:
+        raise ValueError("saver-same-boundary trace manifest changed before validation")
+
+    # This raw read intentionally follows server termination in ``main`` so
+    # worker shards have completed their final flush before enumeration/hash.
+    raw_metrics = _read_saver_same_boundary_raw_metrics(args)
+    runtime_tokenizer_verification = getattr(
+        args, "_trace_token_lcp_verification", None
+    )
+    same_boundary = _validate_saver_same_boundary_probe(
+        records,
+        raw_metrics,
+        expected_run_id=str(getattr(args, "_metrics_run_id", "") or ""),
+        expected_model=str(args.model),
+        expected_git_commit=str(getattr(args, "_git_commit", "") or ""),
+        tokenizer_identity=final_manifest.get("tokenizer"),
+        runtime_tokenizer_verification=runtime_tokenizer_verification,
+        block_tokens=int(server_contract.get("block_tokens", 0) or 0),
+        server_contract=server_contract,
+    )
+    validation = {
+        "exact_match": same_boundary["passed"],
         "diagnostic_only": True,
+        "same_boundary_correctness": same_boundary,
+    }
+    return {
+        "schema": "saver.same-boundary-correctness-probe.v1",
+        "diagnostic_only": True,
+        "performance_claim_eligible": False,
         "performance_metrics": None,
         "connector_mode": args.connector_mode,
-        "diagnostic_mode": diagnostic_mode,
+        "diagnostic_mode": "saver-same-boundary",
         "run_id": getattr(args, "_metrics_run_id", ""),
+        "available": same_boundary["available"],
+        "passed": same_boundary["passed"],
+        "checks": same_boundary["checks"],
+        "failed_checks": same_boundary["failed_checks"],
+        "pairs": same_boundary["pairs"],
+        "server_contract": server_contract,
+        "pressure_contract": pending.get("pressure_contract"),
+        "run_identity": same_boundary["run_identity"],
+        "model_identity": {
+            "requested_model": str(args.model),
+            "resolved_model_path": _resolve_model_path(args),
+            "served_model_name": pending.get("served_model"),
+            "trace_tokenizer": final_manifest.get("tokenizer"),
+        },
+        "runtime_tokenizer_verification": runtime_tokenizer_verification,
         "trace": {
             "path": str(trace_path),
-            "trace_sha256": manifest.get("trace_sha256"),
+            "trace_sha256": final_manifest.get("trace_sha256"),
+            "manifest_path": str(trace_path.with_name("manifest.json")),
             "request_ids": list(args.diagnostic_request_ids),
+            "selected_prompt_token_evidence": getattr(
+                args, "_saver_same_boundary_selected_prompt_tokens", None
+            ),
+            "preflight_identity": trace_identity,
         },
         "requests": records,
+        "raw_metrics": same_boundary["raw_metrics"],
         "validation": validation,
     }
 
@@ -4059,16 +5483,18 @@ def _parse_args():
         action="store_true",
         help=(
             "Replay two ordered trace validation pairs for APC/native numerical "
-            "or same-boundary diagnosis only; never a performance benchmark"
+            "diagnosis or the SAVER physical same-boundary probe only; never a "
+            "performance benchmark"
         ),
     )
     p.add_argument(
         "--trace-pair-diagnostic-mode",
-        choices=["cross-boundary", "same-boundary"],
+        choices=["cross-boundary", "same-boundary", "saver-same-boundary"],
         default="cross-boundary",
         help=(
             "cross-boundary compares cold prefill with cached reuse as a numerical "
-            "diagnostic; same-boundary replays primer/reference/candidate triples"
+            "diagnostic; same-boundary replays APC/native primer/reference/candidate "
+            "triples; saver-same-boundary proves per-request SSD promotion"
         ),
     )
     p.add_argument(
@@ -4084,7 +5510,7 @@ def _parse_args():
         default=None,
         help=(
             "Four request IDs ordered as first/repeat, first/repeat; same-boundary "
-            "mode derives primer/reference/candidate replays from each pair"
+            "modes derive primer/reference/candidate replays from each pair"
         ),
     )
     p.add_argument(
@@ -4164,9 +5590,14 @@ def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
             )
         return False
     attention_backend = getattr(args, "diagnostic_attention_backend", None)
-    if diagnostic_mode not in {"cross-boundary", "same-boundary"}:
+    if diagnostic_mode not in {
+        "cross-boundary",
+        "same-boundary",
+        "saver-same-boundary",
+    }:
         raise SystemExit(
-            "--trace-pair-diagnostic-mode must be cross-boundary or same-boundary"
+            "--trace-pair-diagnostic-mode must be cross-boundary, same-boundary, "
+            "or saver-same-boundary"
         )
     if attention_backend not in {None, "TRITON_ATTN"}:
         raise SystemExit(
@@ -4180,7 +5611,41 @@ def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
         raise SystemExit(
             "--trace-pair-diagnostic requires --diagnostic-request-ids"
         )
-    if getattr(args, "connector_mode", None) not in {"apc", "native"}:
+    if diagnostic_mode == "saver-same-boundary":
+        if getattr(args, "connector_mode", None) != "saver-offload":
+            raise SystemExit(
+                "--trace-pair-diagnostic-mode saver-same-boundary requires "
+                "--connector-mode saver-offload"
+            )
+        ssd_capacity = getattr(args, "saver_ssd_gb", None)
+        if not _is_positive_capacity(ssd_capacity):
+            raise SystemExit(
+                "saver-same-boundary requires a positive --saver-ssd-gb"
+            )
+        block_tokens = getattr(args, "service_gate_block_tokens", 16)
+        if not _is_strict_int(block_tokens, minimum=1):
+            raise SystemExit(
+                "saver-same-boundary requires a positive integer block size"
+            )
+        args._saver_same_boundary_server_contract = {
+            "connector_mode": "saver-offload",
+            "requested_backing_mode": getattr(args, "saver_backing_mode", None),
+            "requested_store_admission_mode": getattr(
+                args, "saver_store_admission_mode", None
+            ),
+            "requested_metrics_mode": getattr(args, "metrics_mode", None),
+            "backing_mode": "eager",
+            "store_admission_mode": "all",
+            "metrics_mode": "diagnostic",
+            "ssd_capacity_gb": ssd_capacity,
+            "block_tokens": block_tokens,
+        }
+        # This is a correctness probe, so do not leave its physical preconditions
+        # to config defaults or a caller-selected performance setting.
+        args.saver_backing_mode = "eager"
+        args.saver_store_admission_mode = "all"
+        args.metrics_mode = "diagnostic"
+    elif getattr(args, "connector_mode", None) not in {"apc", "native"}:
         raise SystemExit(
             "--trace-pair-diagnostic supports only --connector-mode apc or native"
         )
@@ -4370,6 +5835,9 @@ def main():
             args._trace_pair_diagnostic_input = _load_trace_pair_diagnostic_rows(
                 args.diagnostic_trace_path, args.diagnostic_request_ids
             )
+            _preflight_saver_same_boundary_tokenizer(
+                args, args._trace_pair_diagnostic_input
+            )
             if not args.wsl:
                 try:
                     import platform
@@ -4379,10 +5847,22 @@ def main():
                     pass
             proc = _start_server(args)
             result = asyncio.run(_run_trace_pair_diagnostic(args))
+            if (
+                getattr(args, "trace_pair_diagnostic_mode", "cross-boundary")
+                == "saver-same-boundary"
+            ):
+                _terminate_owned_server(proc)
+                proc = None
+                result = _finalize_saver_same_boundary_diagnostic(args, result)
             result_path = _write_trace_pair_diagnostic_result(args, result)
             validation = result.get("validation", {})
             if validation.get("exact_match") is not True:
-                failed = validation.get("failed_predicates", [])
+                same_boundary = validation.get("same_boundary_correctness")
+                failed = (
+                    same_boundary.get("failed_checks", [])
+                    if isinstance(same_boundary, dict)
+                    else validation.get("failed_predicates", [])
+                )
                 raise RuntimeError(
                     "trace-pair diagnostic failed: " + ", ".join(failed)
                 )

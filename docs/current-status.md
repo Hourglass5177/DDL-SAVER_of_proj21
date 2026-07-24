@@ -229,14 +229,15 @@ goodput搜索。当前修复只收紧runner合同，不伪造新证据：
 - 无。`db87c70`的persistence、shared-flight、partial-prefix、MLT和最小物理分叉校准均已
   闭合；这不表示本次480请求的权威payload correctness已闭合。
 
-### P1：书面Go前仍冻结
+### P1：same-boundary correctness probe开发
 
-1. 正式pair或性能点已经在runner层对per-request same-boundary payload correctness
-   fail closed；当前480 replay仍不能生成该权威证据，因此正式point会立即停止。本次跨数值
-   路径diagnostic不能替代该门禁；后续只有书面Go后才能实现和运行带可审计压力、GPU reference
-   及candidate物理promotion归属的独立probe。
-2. 固定顺序单次校准只证明可解释物理分叉；正式pair仍需书面Go后补顺序平衡、重复和SLO
-   边界，不能从本轮推断策略优劣。
+1. 2026-07-24已取得书面Go，但范围只限于实现并聚焦验证per-request same-boundary payload
+   correctness probe。当前目标是建立带primer、GPU-resident reference、可审计压力/驱逐及
+   candidate物理promotion归属的独立证据；证据不可用、失败或无法绑定
+   request/key/position/token时立即停止。当前480 replay仍不能生成该权威证据，既有跨数值
+   路径diagnostic不能替代该门禁。
+2. 固定顺序单次校准只证明可解释物理分叉；正式pair仍需本轮probe通过且再次确认范围后补
+   顺序平衡、重复和SLO边界，不能从本轮推断策略优劣。
 3. 对4096及更长上下文的尾延迟风险做定点归因，不能用单次连接性校准定论。
 4. ENOSPC、after-publish、load-cancel、short-write和queue saturation沿用现有安全hook；
    真实crash-phase及after-publish orphan的跨重启reconciliation补runner-owned hook或明确
@@ -254,9 +255,12 @@ goodput搜索。当前修复只收紧runner合同，不伪造新证据：
 ## 5. 当前唯一任务
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准及正式point
-的same-boundary fail-closed runner合同均已完成，`gzy`与`develop`也已同步。当前唯一任务是
-冻结证据并等待书面Go或明确的新开发任务；在此之前不实现/运行新的same-boundary云端probe，
-也不启动顺序平衡、多seed、SLO边界、正式goodput、容量搜索、完整消融或跨connector矩阵。
+的same-boundary fail-closed runner合同均已完成，`gzy`与`develop`也已同步。2026-07-24书面
+Go只解冻可审计的per-request same-boundary correctness probe；当前唯一任务是实现并聚焦
+验证该probe。probe必须显式建立primer、GPU-resident reference、可审计压力/驱逐和candidate
+物理promotion归属，且绑定request/key/position/token与输出payload；任一证据不可用或失败
+立即停止。未经新的书面范围确认，不启动顺序平衡、多seed、SLO边界、正式goodput、容量搜索、
+完整消融或跨connector矩阵。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
 `/root/proj21-persistence-db87c70`。资格后数据盘约余1.4 GiB、root overlay约余6.1 GiB，
@@ -267,8 +271,9 @@ shared/partial/MLT run-scoped目录；低压力trace和策略配对位于
 
 ## 6. 暂停项与停止条件
 
-在书面Go前，继续冻结最终跨connector矩阵、正式goodput边界、容量搜索、完整消融和比赛性能
-结论。开发阶段只做能定位根因、验证修复或确认设计分叉的最小高信息量测试。
+本轮书面Go只覆盖same-boundary correctness probe的实现与聚焦验证。最终跨connector矩阵、
+正式goodput边界、容量搜索、完整消融和比赛性能结论继续冻结；开发阶段只做能定位根因、
+验证本轮修复或阻止该正确性合同回归的最小高信息量测试。
 
 立即停止当前实验并保留工件的条件：
 

@@ -371,3 +371,15 @@ state cell的物理恢复分叉；正式point的same-boundary fail-closed runner
 - 没有可解释物理分叉。
 
 本交接不包含凭证和大日志，也不是性能结论。
+
+## 书面Go与same-boundary probe行动检查点
+
+2026-07-24用户书面Go只解冻可审计的per-request same-boundary correctness probe实现与聚焦
+验证。当前起点为`21c2246a91fafc1f56b243a487534118fa1327ec`，行动前`gzy`、
+`origin/gzy`、`develop`和`origin/develop`四引用一致，工作树干净。
+
+本轮唯一任务是建立并验证primer、GPU-resident reference、可审计压力/驱逐和candidate物理
+promotion的同边界证据，绑定request/key/position/token、真实GPU恢复与输出payload。probe
+证据不可用、失败或归属不完整时立即停止，不以跨边界digest、跨run digest、专项功能资格或
+aggregate external token替代。正式goodput、容量搜索、完整消融、最终矩阵、顺序平衡、
+多seed和SLO边界仍冻结。
