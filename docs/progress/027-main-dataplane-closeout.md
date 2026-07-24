@@ -73,7 +73,7 @@ learn/shift/recall TTFT p95达到约29/29/26秒。C8恢复No-Go，先修复该�
 原30秒参数只保留为active-I/O无进展watchdog。queue中间reason不再重复进入终态p95，
 reserve前/后的fallback分开统计。before-I/O fallback用正式临时read pin保留连续完整CPU
 前缀，消除淘汰窗口和O(n²)重扫。本地完整回归713项通过；该候选尚未取得原生复验，因此
-C8仍为No-Go。
+C8仍为No-Go。上述实现已在`a30b155`形成稳定检查点并推送`origin/gzy`。
 
 ## 尚未成立
 

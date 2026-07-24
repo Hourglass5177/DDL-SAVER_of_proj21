@@ -4,6 +4,7 @@
 
 - 分支：`gzy`
 - 起始提交：`e46527a`
+- promotion修复提交：`a30b155428d9459b7079d3c581e7cb80f4db13ae`
 - 当前计划：
   `docs/analysis/2026-07-24-repository-closeout-execution-plan.md`
 - 状态：C6短定点/C7功能资格闭合；promotion有界fail-open候选已完成本地实现和713项
@@ -222,6 +223,9 @@ fail-open。SSD load成本已有真实EWMA，却没有参与queue deadline，且
 - queue transition与每请求唯一终态延迟分离，并区分before/during I/O fallback。
 
 promotion policy聚焦87项、本地完整`tests/test_saver`713项通过；module boundary、repository
-hygiene、compileall和diff check通过。当前唯一任务是提交该稳定候选，然后只用同一失败
-trace做一次最小原生回归，要求30秒queue tail消失、正确性/物理external hit/引用与
-exact-arrival不退化。正式goodput、容量、四项指标矩阵、完整消融和比赛性能结论继续冻结。
+hygiene、compileall和diff check通过。实现提交`a30b155`已正常推送并核对
+`origin/gzy`一致，临时Git凭据文件已删除。
+
+当前唯一任务是基于`a30b155`只用同一失败trace做一次最小原生回归，要求30秒queue tail
+消失、正确性/物理external hit/引用与exact-arrival不退化。本阶段按用户要求到此收尾，
+尚未运行该云端复验；正式goodput、容量、四项指标矩阵、完整消融和比赛性能结论继续冻结。
