@@ -5,12 +5,23 @@
 
 ## 当前状态
 
-当前`--trace-version v2`具备身份、token-LCP、arrival、phase、tenant、逐请求digest、资源
-归属和结构coverage合同；它**只是结构/连通性候选，不是已冻结的决赛正式长trace**。
+`--trace-version v2`继续作为历史结构/连通性合同：480请求由6个场景标签 × 5个phase ×
+16个通用角色组成，六场景复用同一A→B→A模板。旧v2 schema、coverage和工件保持可加载，
+但不得写成最终适应性trace。
 
-现有480请求布局为6个场景标签 × 5个phase × 16个角色，但六类场景主要复用同一A→B→A
-角色模板。首次低压力online/LRU配对的物理迁移和命中完全相同，说明它尚不足以证明在线适应
-收益。现有工件SHA不得写成最终trace身份。
+`--trace-version v3`是当前场景特有开发候选，仍为480请求和固定外层顺序，但六场景使用不同
+状态机。逐请求新增scenario mechanism、state、reuse intent、prefix family/parent、session、
+tenant、interference/pressure epoch和arrival scale。生成器按family→parent→member真实构造
+token前缀；对话的turn-1→turn-2→turn-3是严格增长的token prefix链。
+
+v3还记录每条请求与此前同family内容的最大token-ID LCP、来源request ID和LCP SHA。该值是
+逻辑可复用上界，不预测物理命中或策略胜负。manifest保存family/parent lineage、场景状态机、
+working-set逻辑单位和分段arrival身份；loader绑定catalog文本/SHA/prompt并重算state与
+pressure合同，runner必须用实际tokenizer重算全部证据。六场景的状态拓扑先移除名称再比较
+group/family/parent/tenant/session等值关系，不能用标签改名冒充不同机制。
+
+当前v3只通过本地确定性/变异/loader聚焦测试。真实Qwen tokenizer、实际KV geometry、
+CPU/SSD容量比例和物理策略分叉尚待原生资格环境闭合，因此仍不是已冻结的正式性能trace。
 
 ## 必须保留的工件字段
 
@@ -32,29 +43,32 @@ manifest至少包含：
 runner必须重新加载目标模型tokenizer，复核tokenizer身份、prompt长度、prefix catalog和全部
 group LCP。字符串前缀、相同seed或相同参数不能替代工件身份。
 
-## 下一版场景合同
+## v3场景合同
 
 六类场景需要不同状态机：
 
 | 场景 | 必须表达 |
 |---|---|
-| RAG | 热点文档迁移、相似查询共享、一次性文档噪声 |
-| 多轮对话 | 会话内回访、会话隔离、旧轮次再激活 |
-| Agent | 工具分支、失败重试、共享系统前缀、分支回归 |
-| 代码扫描 | 仓库/目录层级局部性、跨文件依赖、扫描顺序变化 |
-| 多租户 | 租户隔离、热点干扰、公平性、冷热租户切换 |
-| 冷热迁移 | A→B→A、变速到达、容量压力、旧热集回访 |
+| RAG | 热点文档A/B迁移；相似文档共享family prefix；趋势文档和一次性噪声；旧文档回访 |
+| 多轮对话 | session内严格增长turn链；多session隔离/干扰；暂停会话和旧轮次再激活 |
+| Agent | 共享system prefix；search/deploy工具分支；失败重试；分支回归 |
+| 代码扫描 | repository→directory→file层级；跨文件依赖回访；扫描顺序和生成文件干扰 |
+| 多租户 | 公共platform parent与tenant-private member分离；热点切换、邻居burst和公平probe |
+| 冷热迁移 | A→B→A、phase分段arrival scale、冷扫描干扰和旧热集回访 |
 
-还必须同时提供低压力guardrail和受控working-set压力。压力不能靠极端小池、错误启动容量或
-无收益SSD I/O人为制造优势。
+`pressure_contract`只以唯一完整逻辑prefix为本地可复核单位，并明确
+`runtime_calibration_required=true`。实际压力必须在原生环境结合AttentionSpec、KV groups、
+adaptive probation和`--workload-gpu-blocks`校准；不能从manifest静态计数冒充实际容量比例。
+`low_pressure`不应用arrival shaping，作为到达guardrail；`poisson/high_burst`按v3分段scale
+物化且仍保持总平均request rate。不同profile各自生成独立bundle，不能事后切换。
 
 ## 生成和使用
 
 ```bash
 python experiments/generate_adaptive_trace.py \
   --model-path /path/to/local-model \
-  --output-dir tmp/adaptive-trace-v2 \
-  --trace-version v2 \
+  --output-dir tmp/scenario-adaptive-trace-v3 \
+  --trace-version v3 \
   --context-len 4096 \
   --suffix-len 128 \
   --output-len 32 \
@@ -63,15 +77,17 @@ python experiments/generate_adaptive_trace.py \
   --seed 42
 ```
 
-开发就绪前只允许`connectivity-only`或明确的diagnostic：
+当前仍只允许`connectivity-only`或明确的diagnostic：
 
 - 固定JSONL、manifest和arrival offsets；
 - 验证request ID、prompt SHA、LCP、phase/session/tenant、输出和资源；
 - 不搜索RPS、容量或总体胜负；
 - 不把发生的外部恢复写成正式goodput。
 
-正式策略配对前，少量校准必须观察到online/LRU可解释的动作及物理结果差异。仍只有权重差异
-时返回设计，不能通过增加seed或运行矩阵绕过。
+少量校准必须按scenario/state/reuse intent归属成功`promotion_gpu_load_completed`的
+key/position/`tokens`等权威物理事件；物理完成计数与policy action门禁分离。观察online/LRU
+victim或probe恢复key/token的非空对称差。仍只有权重差异时返回trace/策略
+设计，不能通过增加seed或运行矩阵绕过，也不能预设online一定更好。
 
 跨模式trace SHA、arrival SHA、请求数、tokenizer或coverage不一致时结果无效。生成器只使用
 本地tokenizer，不在测试中静默下载。

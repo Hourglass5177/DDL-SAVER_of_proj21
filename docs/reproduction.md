@@ -167,7 +167,8 @@ run-scoped目录。当前候选的同提交restart/corruption仍是待补资格�
 
 ## 4. Trace
 
-当前v2是结构/连通性候选，不是最终正式长trace。合同详见
+v2保留为历史结构/连通性候选；当前场景特有开发候选为v3。两者都不是最终正式性能trace。
+合同详见
 [`experiments/traces/README.md`](../experiments/traces/README.md)。
 
 生成示例：
@@ -175,8 +176,8 @@ run-scoped目录。当前候选的同提交restart/corruption仍是待补资格�
 ```bash
 python experiments/generate_adaptive_trace.py \
   --model-path /actual/model/snapshot \
-  --output-dir tmp/adaptive-trace-v2 \
-  --trace-version v2 \
+  --output-dir tmp/scenario-adaptive-trace-v3 \
+  --trace-version v3 \
   --context-len 4096 --suffix-len 128 --output-len 32 \
   --request-rate 2 --arrival-profile high_burst --seed 42
 ```
@@ -185,8 +186,10 @@ python experiments/generate_adaptive_trace.py \
 相同seed不能代替trace SHA。runner会重新tokenize全部prompt和group LCP；任何identity、
 SHA、coverage或请求数不一致即失败。
 
-开发就绪前只做低压力connectivity或小诊断，不搜索RPS/容量，不进入比赛图表。新版正式trace
-还必须为RAG、对话、Agent、代码扫描、多租户和冷热迁移实现不同的工程场景机制。
+v3会重算exact group、family/parent lineage和每条请求的eligible token-LCP来源，并验证分段
+arrival identity。生成必须使用当次运行相同的实际模型tokenizer；Git LFS指针、不同模型
+tokenizer或旧dirty工件不能替代。当前只做低压力connectivity或小诊断，不搜索RPS/容量，
+不进入比赛图表。
 
 ## 5. 在线策略/LRU配对
 
@@ -314,7 +317,8 @@ Git只提交代码、测试、简洁报告和handoff，不提交大日志。结�
 - ENOSPC、after-publish、load-cancel、short-write和queue saturation已有安全hook；真实
   crash-phase及after-publish orphan的跨重启reconciliation仍没有runner-owned hook。普通
   三运行中的事件/索引/文件账本对账只是accounting reconciliation，不能替代前述故障注入。
-- v2场景机制尚未达到正式适应性trace要求。
+- v2场景机制只保留历史兼容；v3本地状态机已实现，但Qwen3-4B真实tokenizer、实际KV
+  geometry/容量压力和物理策略分叉尚待原生闭合。
 - 在线策略尚未证明优于LRU，压缩尚未在线接入。
 - 最终性能、容量、四项指标和系统开销矩阵继续冻结。
 

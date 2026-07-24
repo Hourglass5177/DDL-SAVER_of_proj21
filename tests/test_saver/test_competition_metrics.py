@@ -34,6 +34,7 @@ from experiments.run_competition_metrics import (
 from src.runtime.adaptive_trace import (
     FORMAL_MIXED_REQUEST_COUNT,
     FORMAL_V2_REQUEST_COUNT,
+    FORMAL_V3_REQUEST_COUNT,
     build_manifest,
     generate_trace,
     load_trace,
@@ -798,6 +799,31 @@ def _formal_v2_trace_contract_fixture():
     return [request.to_dict() for request in requests], manifest
 
 
+def _formal_v3_trace_contract_fixture():
+    tokenizer = _CharacterTokenizer()
+    requests = generate_trace(
+        tokenizer,
+        scenario="mixed",
+        request_count=FORMAL_V3_REQUEST_COUNT,
+        context_len=256,
+        suffix_len=32,
+        output_len=8,
+        request_rate=1.0,
+        seed=42,
+        trace_version="v3",
+    )
+    manifest = build_manifest(
+        requests,
+        tokenizer=tokenizer,
+        workload_scenario="mixed",
+        request_rate=1.0,
+        seed=42,
+        generator_commit="abc123",
+        trace_version="v3",
+    )
+    return [request.to_dict() for request in requests], manifest
+
+
 def test_formal_mixed_runner_requires_verified_manifest_coverage():
     requests, manifest = _formal_trace_contract_fixture()
     args = Namespace(workload_scenario="mixed", diagnostic=False)
@@ -817,6 +843,68 @@ def test_formal_v2_runner_requires_runtime_token_lcp_verification():
 
     args._trace_token_lcp_verification = {"verified": True}
     _validate_trace_contract(args, requests, manifest)
+
+
+def test_formal_v3_runner_requires_runtime_lcp_and_lineage_verification():
+    requests, manifest = _formal_v3_trace_contract_fixture()
+    args = Namespace(workload_scenario="mixed", diagnostic=False)
+
+    with pytest.raises(RuntimeError, match="tokenizer-backed token-LCP"):
+        _validate_trace_contract(args, requests, manifest)
+
+    args._trace_token_lcp_verification = {
+        "verified": True,
+        "eligible_reuse_verified": True,
+        "prefix_lineage_verified": True,
+    }
+    _validate_trace_contract(args, requests, manifest)
+
+    rag_family = next(
+        request["prefix_family"]
+        for request in requests
+        if request["scenario"] == "rag"
+    )
+    manifest["prefix_lineage"]["families"][rag_family]["shared_prefix_tokens"] = 0
+    with pytest.raises(ValueError, match="lineage"):
+        _validate_trace_contract(args, requests, manifest)
+
+
+def test_formal_v3_loader_rejects_missing_state_machine_contract(tmp_path):
+    requests, manifest = _formal_v3_trace_contract_fixture()
+    payload = b"".join(
+        (
+            json.dumps(request, sort_keys=True, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        for request in requests
+    )
+    trace_path = tmp_path / "requests.jsonl"
+    manifest_path = tmp_path / "manifest.json"
+    trace_path.write_bytes(payload)
+    tampered = json.loads(json.dumps(manifest))
+    tampered.pop("state_machine")
+    manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="state[- ]machine"):
+        load_trace(trace_path, manifest_path)
+
+
+def test_formal_v3_runner_rejects_tampered_pressure_contract():
+    requests, manifest = _formal_v3_trace_contract_fixture()
+    manifest["pressure_contract"]["epochs"]["shift"]["pressure_class"] = (
+        "tampered-pressure"
+    )
+    args = Namespace(
+        workload_scenario="mixed",
+        diagnostic=False,
+        _trace_token_lcp_verification={
+            "verified": True,
+            "eligible_reuse_verified": True,
+            "prefix_lineage_verified": True,
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="coverage|pressure contract"):
+        _validate_trace_contract(args, requests, manifest)
 
 
 def test_formal_mixed_runner_verifies_cataloged_prompt_prefixes():
@@ -945,6 +1033,33 @@ def test_trace_output_analysis_enforces_pairs_and_reports_phases():
         "adapt",
     }
     assert result["phase_summary"]["shift"]["ttft_ms"]["p95"] == 300.0
+
+
+def test_trace_output_analysis_reports_v3_scenario_state_summary():
+    raw, requests = _trace_result_fixture()
+    for request in requests:
+        request.update(
+            {
+                "state_id": f"rag:{request['phase']}:state",
+                "scenario_mechanism": "hot_document_migration",
+                "mechanism_role": f"probe:{request['phase']}",
+                "prefix_family": "rag-corpus-a",
+                "reuse_intent": "recall_probe",
+                "eligible_reuse_tokens": 64,
+                "reuse_source_request_id": "trace-00000",
+                "reuse_lcp_token_ids_sha256": "a" * 64,
+            }
+        )
+
+    result = _analyze_trace_outputs(
+        raw, requests, ttft_slo_ms=1000.0, e2e_slo_ms=2000.0
+    )
+
+    key = "rag|rag:shift:state|recall_probe"
+    assert result["scenario_state_summary"][key]["request_count"] == 1
+    assert result["reuse_ledger"]["aggregate"][
+        "logical_reuse_eligible_tokens"
+    ] == 256
 
 
 def test_trace_output_analysis_reports_cross_boundary_digest_mismatch():
@@ -1381,6 +1496,133 @@ def test_policy_events_are_attributed_only_with_stable_trace_request_ids(tmp_pat
     assert result["resolution_counts"] == {"direct": 1, "unmatched": 1}
     assert result["by_phase"]["shift"]["accepted"] == 1
     assert result["by_phase"]["shift"]["reason_counts"] == {"cost-aware": 1}
+
+
+def test_policy_and_physical_events_are_attributed_to_v3_scenario_state(tmp_path):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    events = [
+        {
+            "run_id": "run",
+            "event": "policy_decision",
+            "request_id": "trace-v3-0",
+            "action": "load",
+            "accepted": True,
+        },
+        {
+            "run_id": "run",
+            "event": "promotion_gpu_load_completed",
+            "request_id": "trace-v3-0",
+            "completed_key_ids": ["key-0"],
+            "completed_logical_positions": [0],
+            "tokens": 128,
+            "success": True,
+        },
+    ]
+    metrics_path.write_text(
+        "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
+    )
+    requests = [
+        {
+            "request_id": "trace-v3-0",
+            "phase": "recall",
+            "scenario": "rag",
+            "state_id": "rag:recall:probe",
+            "reuse_intent": "recall_probe",
+        }
+    ]
+
+    result = _policy_events_by_phase(str(tmp_path), "run", requests)
+
+    key = "rag|rag:recall:probe|recall_probe"
+    assert result["assigned_event_count"] == 2
+    assert result["request_scoped_action_event_count"] == 1
+    assert result["by_scenario_state"][key]["event_counts"] == {
+        "policy_decision": 1,
+        "promotion_gpu_load_completed": 1,
+    }
+    assert result["by_scenario_state"][key]["promotion_completed_key_ids"] == [
+        "key-0"
+    ]
+    assert result["by_scenario_state"][key][
+        "promotion_completed_logical_positions"
+    ] == [0]
+    assert result["by_scenario_state"][key]["promotion_completed_tokens"] == 128
+
+
+def test_promotion_physical_event_cannot_satisfy_policy_attribution_gate(tmp_path):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "run_id": "run",
+                "event": "promotion_gpu_load_completed",
+                "request_id": "trace-v3-0",
+                "completed_key_ids": ["key-0"],
+                "completed_logical_positions": [0],
+                "tokens": 128,
+                "success": True,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    trace = [
+        {
+            "request_id": "trace-v3-0",
+            "phase": "recall",
+            "scenario": "rag",
+            "state_id": "rag:recall:probe",
+            "reuse_intent": "recall_probe",
+        }
+    ]
+
+    result = _policy_events_by_phase(str(tmp_path), "run", trace)
+    evidence = _policy_attribution_evidence("saver-offload", result, trace)
+
+    assert result["assigned_event_count"] == 1
+    assert result["request_scoped_action_event_count"] == 0
+    assert result["by_phase"]["recall"]["promotion_completed_tokens"] == 128
+    assert evidence["passed"] is False
+    assert evidence["reason"] in {
+        "SAVER policy telemetry is unavailable",
+        "SAVER policy telemetry has no request-attributed action events",
+    }
+
+
+def test_unconfirmed_promotion_events_do_not_create_physical_completion(tmp_path):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    metrics_path.write_text(
+        "".join(
+            json.dumps(event) + "\n"
+            for event in (
+                {
+                    "run_id": "run",
+                    "event": "promotion_gpu_load_completed",
+                    "request_id": "trace-v3-0",
+                    "completed_key_ids": ["failed-key"],
+                    "completed_logical_positions": [0],
+                    "tokens": 128,
+                    "success": False,
+                },
+                {
+                    "run_id": "run",
+                    "event": "promotion_gpu_load_completed",
+                    "request_id": "trace-v3-0",
+                    "completed_key_ids": ["unknown-key"],
+                    "completed_logical_positions": [1],
+                    "tokens": 256,
+                },
+            )
+        ),
+        encoding="utf-8",
+    )
+    trace = [{"request_id": "trace-v3-0", "phase": "recall"}]
+
+    result = _policy_events_by_phase(str(tmp_path), "run", trace)
+
+    assert result["available"] is False
+    assert result["request_scoped_action_event_count"] == 0
+    assert result["by_phase"] == {}
 
 
 def test_policy_phase_summary_expands_batched_decision_counts(tmp_path):

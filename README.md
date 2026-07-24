@@ -131,13 +131,13 @@ native是正确行为，不能报告为MLT。native handler fallback也不等于
 
 ## 6. Workload状态
 
-runner已支持带manifest、SHA256、tokenizer/LCP、arrival、phase、tenant、逐请求digest和
-资源归属的v2物化trace。现有480请求trace覆盖六个场景标签和五个适应阶段，但场景机制仍
-主要共享同构A→B→A布局，只能称为“v2结构/连通性候选”，不是已冻结的决赛正式长trace。
+runner保留带manifest、SHA256、tokenizer/LCP、arrival、phase、tenant、逐请求digest和资源
+归属的v2兼容合同；旧v2的480请求六场景仍共享同构A→B→A，只作历史连通性候选。
 
-下一版必须为RAG、多轮对话、Agent、代码扫描、多租户、冷热迁移分别实现真实且不同的复用、
-分叉、噪声和回访机制，并保留低压力guardrail。只有少量online/LRU校准出现可解释的物理
-选择差异后，才进入顺序平衡、多seed和SLO边界正式配对。
+当前本地v3候选把RAG、多轮对话、Agent、代码扫描、多租户和冷热迁移实现为六个不同状态机，
+并保存层级prefix lineage、逐请求逻辑eligible LCP来源、working-set epoch和分段arrival。
+场景/state级策略与物理promotion事件可归属。v3尚需在云端Qwen3-4B实际tokenizer和KV
+geometry上物化、资格化和做极少量working-set校准；没有可解释物理选择差异就返回设计。
 
 ## 7. 快速开始
 
@@ -188,7 +188,7 @@ smoke只证明启动和基本正确性。三级恢复必须使用压力workload�
 
 ## 8. 当前开发顺序
 
-1. 本地重构场景特有trace与受控working-set压力，并完成聚焦验证。
+1. 云端使用实际Qwen3-4B tokenizer物化并复核本地v3候选的LCP/lineage/arrival身份。
 2. 冻结候选，补restart/corruption三运行、事件/索引/文件账本对账及受影响最小原生资格。
 3. 极少量online/LRU校准；无物理分叉就返回设计。
 4. 校准通过后做顺序平衡、多seed、SLO边界正式策略配对。

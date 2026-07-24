@@ -16,12 +16,19 @@ TRACE_SCHEMA_VERSION = "saver.adaptive-trace.v1"
 MANIFEST_SCHEMA_VERSION = "saver.adaptive-trace-manifest.v1"
 TRACE_SCHEMA_VERSION_V2 = "saver.adaptive-trace.v2"
 MANIFEST_SCHEMA_VERSION_V2 = "saver.adaptive-trace-manifest.v2"
-SUPPORTED_TRACE_SCHEMA_VERSIONS = (TRACE_SCHEMA_VERSION, TRACE_SCHEMA_VERSION_V2)
+TRACE_SCHEMA_VERSION_V3 = "saver.adaptive-trace.v3"
+MANIFEST_SCHEMA_VERSION_V3 = "saver.adaptive-trace-manifest.v3"
+SUPPORTED_TRACE_SCHEMA_VERSIONS = (
+    TRACE_SCHEMA_VERSION,
+    TRACE_SCHEMA_VERSION_V2,
+    TRACE_SCHEMA_VERSION_V3,
+)
 SUPPORTED_MANIFEST_SCHEMA_VERSIONS = (
     MANIFEST_SCHEMA_VERSION,
     MANIFEST_SCHEMA_VERSION_V2,
+    MANIFEST_SCHEMA_VERSION_V3,
 )
-GENERATOR_VERSION = "6"
+GENERATOR_VERSION = "7"
 PHASES = ("cold_start", "learn", "shift", "adapt")
 SCENARIOS = ("rag", "conversation", "agent", "code_scan", "multi_tenant", "mixed")
 MIXED_SCENARIOS = SCENARIOS[:-1]
@@ -62,6 +69,18 @@ FORMAL_V2_ROLES = (
 FORMAL_V2_REQUEST_COUNT = (
     len(FORMAL_V2_PHASES) * len(FORMAL_V2_SCENARIOS) * len(FORMAL_V2_ROLES)
 )
+FORMAL_V3_PHASES = FORMAL_V2_PHASES
+FORMAL_V3_SCENARIOS = FORMAL_V2_SCENARIOS
+FORMAL_V3_ROLES = FORMAL_V2_ROLES
+FORMAL_V3_REQUEST_COUNT = FORMAL_V2_REQUEST_COUNT
+FORMAL_V3_MECHANISMS = {
+    "rag": "hot_document_migration_and_similar_query_reuse",
+    "conversation": "session_lineage_revisit_and_old_turn_reactivation",
+    "agent": "shared_system_prefix_tool_branch_retry_and_regression",
+    "code_scan": "repository_directory_locality_dependency_and_scan_reorder",
+    "multi_tenant": "tenant_private_hotset_interference_and_fair_recall",
+    "cold_hot_migration": "rate_shaped_working_set_a_to_b_to_a",
+}
 ARRIVAL_PROFILES = {
     "low_pressure": {"type": "fixed", "burstiness": 1.0},
     "poisson": {"type": "normalized-gamma", "burstiness": 1.0},
@@ -106,6 +125,20 @@ class TraceRequest:
     workload_role: str = "legacy"
     prefix_sha256: str = ""
     prefix_text: str = ""
+    scenario_mechanism: str = "legacy"
+    mechanism_role: str = "legacy"
+    prefix_family: str = ""
+    parent_prefix_group: str = ""
+    interference_class: str = "none"
+    pressure_class: str = "guardrail"
+    arrival_scale: float = 1.0
+    state_id: str = "legacy"
+    reuse_intent: str = "legacy"
+    sharing_scope: str = "private"
+    pressure_epoch: str = "legacy"
+    eligible_reuse_tokens: int = 0
+    reuse_source_request_id: str = ""
+    reuse_lcp_token_ids_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -113,6 +146,27 @@ class TraceRequest:
         # text out of every JSONL row avoids duplicating a full context window.
         payload.pop("prefix_text")
         return payload
+
+
+@dataclass(frozen=True)
+class _ScenarioLayoutEntry:
+    phase: str
+    scenario: str
+    prefix_group: str
+    tenant_id: str
+    session_id: str
+    workload_role: str
+    query_label: str
+    mechanism_role: str
+    prefix_family: str
+    parent_prefix_group: str
+    interference_class: str
+    pressure_class: str
+    arrival_scale: float = 1.0
+    state_id: str = ""
+    reuse_intent: str = ""
+    sharing_scope: str = "private"
+    pressure_epoch: str = ""
 
 
 _SCENARIO_TEXT = {
@@ -321,9 +375,10 @@ def verify_formal_v2_token_lcp(
     manifest: dict[str, Any],
     tokenizer: TokenizerLike,
 ) -> dict[str, Any]:
-    """Re-tokenize a formal trace and prove every reported shared prefix."""
-    if manifest.get("trace_schema_version") != TRACE_SCHEMA_VERSION_V2:
-        raise ValueError("token-LCP verification requires a formal v2 trace")
+    """Re-tokenize a formal v2/v3 trace and prove every reported shared prefix."""
+    trace_schema = manifest.get("trace_schema_version")
+    if trace_schema not in {TRACE_SCHEMA_VERSION_V2, TRACE_SCHEMA_VERSION_V3}:
+        raise ValueError("token-LCP verification requires a formal v2/v3 trace")
     tokenizer_identity = _tokenizer_identity(tokenizer)
     if manifest.get("tokenizer") != tokenizer_identity:
         raise ValueError(
@@ -357,6 +412,29 @@ def verify_formal_v2_token_lcp(
     reported_values: list[int] = []
     actual_values: list[int] = []
     for prefix_group, grouped in sorted(members.items()):
+        entry = catalog.get(prefix_group)
+        catalog_text = entry.get("text") if isinstance(entry, dict) else None
+        catalog_sha = entry.get("sha256") if isinstance(entry, dict) else None
+        if not isinstance(catalog_text, str) or not catalog_text:
+            raise ValueError(
+                f"formal trace prefix catalog has no text: {prefix_group}"
+            )
+        actual_catalog_sha = hashlib.sha256(
+            catalog_text.encode("utf-8")
+        ).hexdigest()
+        if catalog_sha != actual_catalog_sha:
+            raise ValueError(
+                f"formal trace prefix catalog checksum mismatch: {prefix_group}"
+            )
+        for request in grouped:
+            if (
+                str(_trace_field(request, "prefix_sha256")) != catalog_sha
+                or not str(_trace_field(request, "prompt")).startswith(catalog_text)
+            ):
+                raise ValueError(
+                    "formal trace prompt/catalog binding is invalid: "
+                    f"{_trace_field(request, 'request_id')}"
+                )
         lcp_tokens = _token_lcp(
             [
                 prompt_tokens_by_id[str(_trace_field(request, "request_id"))]
@@ -364,7 +442,6 @@ def verify_formal_v2_token_lcp(
             ]
         )
         reported = {_trace_field(request, "prefix_tokens") for request in grouped}
-        entry = catalog.get(prefix_group)
         if (
             len(reported) != 1
             or not isinstance(entry, dict)
@@ -391,9 +468,10 @@ def verify_formal_v2_token_lcp(
         reported_values.append(reported_tokens)
         actual_values.append(len(lcp_tokens))
         reduced_groups += reported_tokens < len(lcp_tokens)
-    return {
+    result = {
         "verified": True,
         "source": "runtime tokenizer recomputation",
+        "trace_schema_version": trace_schema,
         "tokenizer": tokenizer_identity,
         "prefix_group_count": len(members),
         "reported_prefix_tokens_min": min(reported_values),
@@ -402,6 +480,77 @@ def verify_formal_v2_token_lcp(
         "prompt_lcp_tokens_max": max(actual_values),
         "reported_below_prompt_lcp_groups": reduced_groups,
     }
+    if trace_schema == TRACE_SCHEMA_VERSION_V3:
+        previous: list[
+            tuple[TraceRequest | dict[str, Any], list[int]]
+        ] = []
+        for request in requests:
+            request_id = str(_trace_field(request, "request_id"))
+            current_tokens = prompt_tokens_by_id[request_id]
+            best_source = ""
+            best_lcp: list[int] = []
+            for candidate, candidate_tokens in previous:
+                if str(_trace_field(candidate, "prefix_family")) != str(
+                    _trace_field(request, "prefix_family")
+                ):
+                    continue
+                lcp = _token_lcp([candidate_tokens, current_tokens])
+                if len(lcp) > len(best_lcp):
+                    best_source = str(_trace_field(candidate, "request_id"))
+                    best_lcp = lcp
+            if (
+                _trace_field(request, "eligible_reuse_tokens") != len(best_lcp)
+                or str(_trace_field(request, "reuse_source_request_id"))
+                != best_source
+                or str(_trace_field(request, "reuse_lcp_token_ids_sha256"))
+                != (_token_ids_sha256(best_lcp) if best_lcp else "")
+            ):
+                raise ValueError(
+                    "formal trace eligible reuse evidence disagrees with tokenizer: "
+                    f"{request_id}"
+                )
+            previous.append((request, current_tokens))
+
+        lineage = manifest.get("prefix_lineage")
+        if not isinstance(lineage, dict):
+            raise ValueError("formal trace v3 manifest lacks prefix lineage")
+        for scope_name, field in (
+            ("families", "prefix_family"),
+            ("parents", "parent_prefix_group"),
+        ):
+            grouped: dict[str, set[str]] = defaultdict(set)
+            for request in requests:
+                grouped[str(_trace_field(request, field))].add(
+                    str(_trace_field(request, "prefix_group"))
+                )
+            recorded_scope = lineage.get(scope_name)
+            if not isinstance(recorded_scope, dict) or set(recorded_scope) != set(
+                grouped
+            ):
+                raise ValueError(
+                    f"formal trace v3 {scope_name} lineage disagrees with requests"
+                )
+            for identity, groups in grouped.items():
+                family_tokens = [
+                    _token_ids(tokenizer, str(catalog[group]["text"]))
+                    for group in sorted(groups)
+                ]
+                lcp_tokens = _token_lcp(family_tokens)
+                recorded = recorded_scope.get(identity)
+                if (
+                    not isinstance(recorded, dict)
+                    or recorded.get("prefix_groups") != sorted(groups)
+                    or recorded.get("shared_prefix_tokens") != len(lcp_tokens)
+                    or recorded.get("shared_prefix_token_ids_sha256")
+                    != _token_ids_sha256(lcp_tokens)
+                ):
+                    raise ValueError(
+                        "formal trace v3 lineage evidence disagrees with tokenizer: "
+                        f"{scope_name}/{identity}"
+                    )
+        result["eligible_reuse_verified"] = True
+        result["prefix_lineage_verified"] = True
+    return result
 
 
 def _phase_for_index(index: int, count: int) -> str:
@@ -432,6 +581,7 @@ def _arrival_offsets_ms(
     seed: int,
     *,
     profile_id: str = "poisson",
+    scales: list[float] | None = None,
 ) -> list[float]:
     if request_rate <= 0:
         raise ValueError("request_rate must be positive")
@@ -440,22 +590,45 @@ def _arrival_offsets_ms(
         raise ValueError(f"unsupported arrival profile: {profile_id}")
     if profile["type"] == "fixed":
         interval_ms = 1000.0 / request_rate
-        return [round((index + 1) * interval_ms, 6) for index in range(count)]
-    try:
-        import numpy as np
-    except ImportError as exc:  # pragma: no cover - runtime dependency of vLLM
-        raise RuntimeError("numpy is required to reproduce vLLM arrival schedules") from exc
-    rng = np.random.RandomState(seed)
-    burstiness = float(profile["burstiness"])
-    delays = rng.gamma(
-        shape=burstiness,
-        scale=1.0 / (request_rate * burstiness),
-        size=count,
-    )
-    offsets = delays.cumsum()
-    if offsets[-1] > 0:
-        offsets *= (count / request_rate) / offsets[-1]
-    return [round(float(value) * 1000.0, 6) for value in offsets]
+        delays_ms = [interval_ms] * count
+    else:
+        try:
+            import numpy as np
+        except ImportError as exc:  # pragma: no cover - runtime dependency of vLLM
+            raise RuntimeError(
+                "numpy is required to reproduce vLLM arrival schedules"
+            ) from exc
+        rng = np.random.RandomState(seed)
+        burstiness = float(profile["burstiness"])
+        delays_ms = [
+            float(value) * 1000.0
+            for value in rng.gamma(
+                shape=burstiness,
+                scale=1.0 / (request_rate * burstiness),
+                size=count,
+            )
+        ]
+    if scales is not None:
+        if len(scales) != count or any(
+            not math.isfinite(scale) or scale <= 0 for scale in scales
+        ):
+            raise ValueError("arrival scales must be finite, positive and complete")
+        if profile_id != "low_pressure":
+            delays_ms = [
+                delay_ms * scale
+                for delay_ms, scale in zip(delays_ms, scales, strict=True)
+            ]
+    total_ms = sum(delays_ms)
+    target_total_ms = count * 1000.0 / request_rate
+    if total_ms <= 0:
+        raise ValueError("arrival schedule has no positive duration")
+    factor = target_total_ms / total_ms
+    offsets: list[float] = []
+    elapsed_ms = 0.0
+    for delay_ms in delays_ms:
+        elapsed_ms += delay_ms * factor
+        offsets.append(round(elapsed_ms, 6))
+    return offsets
 
 
 def _arrival_profile_identity(
@@ -464,20 +637,32 @@ def _arrival_profile_identity(
     profile_id: str,
     request_rate: float,
     seed: int,
+    schedule_model: str = "uniform",
 ) -> dict[str, Any]:
     profile = ARRIVAL_PROFILES.get(profile_id)
     if profile is None:
         raise ValueError(f"unsupported arrival profile: {profile_id}")
     offsets = [request.arrival_offset_ms for request in requests]
+    if schedule_model not in {"uniform", "scenario-state-v1"}:
+        raise ValueError(f"unsupported arrival schedule model: {schedule_model}")
+    scales = (
+        [request.arrival_scale for request in requests]
+        if schedule_model == "scenario-state-v1"
+        else None
+    )
     expected = _arrival_offsets_ms(
-        len(requests), request_rate, seed, profile_id=profile_id
+        len(requests),
+        request_rate,
+        seed,
+        profile_id=profile_id,
+        scales=scales,
     )
     if offsets != expected:
         raise ValueError("trace arrival offsets do not match the declared arrival profile")
     offsets_payload = json.dumps(
         offsets, sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
-    return {
+    result = {
         "id": profile_id,
         "type": profile["type"],
         "request_rate": request_rate,
@@ -485,6 +670,47 @@ def _arrival_profile_identity(
         "seed": seed,
         "offsets_sha256": hashlib.sha256(offsets_payload).hexdigest(),
     }
+    if schedule_model != "uniform":
+        scale_payload = json.dumps(
+            scales, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        result.update(
+            {
+                "schedule_model": schedule_model,
+                "arrival_scales_sha256": hashlib.sha256(scale_payload).hexdigest(),
+                "shaping_applied": profile_id != "low_pressure",
+            }
+        )
+    return result
+
+
+def _arrival_segments(requests: list[TraceRequest]) -> list[dict[str, Any]]:
+    """Describe contiguous scenario/phase rate-shaping segments in request order."""
+    segments: list[dict[str, Any]] = []
+    for index, request in enumerate(requests):
+        identity = (
+            request.phase,
+            request.scenario,
+            request.pressure_epoch,
+            request.arrival_scale,
+        )
+        if segments and segments[-1]["identity"] == identity:
+            segments[-1]["end_index_exclusive"] = index + 1
+            continue
+        segments.append(
+            {
+                "identity": identity,
+                "phase": request.phase,
+                "scenario": request.scenario,
+                "pressure_epoch": request.pressure_epoch,
+                "arrival_scale": request.arrival_scale,
+                "start_index": index,
+                "end_index_exclusive": index + 1,
+            }
+        )
+    for segment in segments:
+        segment.pop("identity")
+    return segments
 
 
 def validate_v2_arrival_manifest(manifest: dict[str, Any]) -> None:
@@ -519,6 +745,8 @@ def validate_v2_arrival_manifest(manifest: dict[str, Any]) -> None:
         or process_burstiness != profile_burstiness
         or str(arrival_process.get("profile_id", ""))
         != str(arrival_profile.get("id", ""))
+        or str(arrival_process.get("schedule_model", "uniform"))
+        != str(arrival_profile.get("schedule_model", "uniform"))
     ):
         raise ValueError(
             "formal trace v2 arrival process disagrees with arrival profile"
@@ -736,6 +964,618 @@ def _formal_v2_layout() -> list[tuple[str, str, str, str, str, str]]:
     return layout
 
 
+def _v3_group_identity(
+    scenario: str,
+    label: str,
+) -> tuple[str, str, str, str, str]:
+    """Resolve content, owner and hierarchy identities for one v3 state."""
+    if scenario == "conversation":
+        session_label, state = label.split(":", 1)
+        session = f"conversation-{session_label}"
+        if state.startswith("turn-"):
+            turn = int(state.split("-", 1)[1])
+            parent = (
+                ""
+                if turn <= 1
+                else f"{session}-turn-{turn - 1}"
+            )
+        else:
+            parent = ""
+        return (
+            f"conversation-{session_label}-{state}",
+            "shared",
+            session,
+            session,
+            parent,
+        )
+    if scenario == "multi_tenant":
+        tenant_label, state = label.split(":", 1)
+        tenant = f"tenant-{tenant_label[1:]}"
+        return (
+            f"multi_tenant-{tenant}-{state}",
+            tenant,
+            f"{tenant}-session",
+            "multi_tenant-platform",
+            f"{tenant}-private",
+        )
+    if scenario == "rag":
+        document_label = (
+            "doc-a"
+            if label.startswith("doc-a")
+            else "doc-b"
+            if label.startswith("doc-b")
+            else label
+        )
+        family = (
+            "rag-retrieval-corpus"
+            if document_label in {"doc-a", "doc-b"}
+            else f"rag-{document_label}"
+        )
+        return (
+            f"rag-{label}",
+            "shared",
+            "rag-query-stream",
+            family,
+            f"rag-{document_label}-document",
+        )
+    if scenario == "agent":
+        parent_by_label = {
+            "system-baseline": "agent-system-root",
+            "plan-root": "agent-system-root",
+            "search-branch": "agent-plan-root",
+            "search-success": "agent-plan-root",
+            "search-failed": "agent-plan-root",
+            "search-failed-retry": "agent-search-failed",
+            "deploy-branch": "agent-plan-root",
+            "deploy-failed": "agent-plan-root",
+            "deploy-failed-retry": "agent-deploy-failed",
+        }
+        parent = parent_by_label.get(label, "agent-plan-root")
+        return (
+            f"agent-{label}",
+            "shared",
+            "agent-run-0",
+            "agent-shared-system",
+            parent,
+        )
+    if scenario == "code_scan":
+        directory = label.split("/", 1)[0]
+        return (
+            f"code_scan-{label.replace('/', '-')}",
+            "shared",
+            "repository-alpha-scan",
+            "code_scan-repository-alpha",
+            f"code_scan-repository-alpha-{directory}",
+        )
+    if scenario == "cold_hot_migration":
+        family_label = (
+            "set-a"
+            if label.startswith("set-a")
+            else "set-b"
+            if label.startswith("set-b")
+            else label
+        )
+        return (
+            f"cold_hot_migration-{label}",
+            "shared",
+            "migration-stream",
+            f"cold_hot_migration-{family_label}",
+            f"cold_hot_migration-{family_label}-working-set",
+        )
+    raise ValueError(f"unsupported formal v3 scenario: {scenario}")
+
+
+def _v3_phase_labels(scenario: str, phase: str) -> dict[str, str]:
+    """Return scenario-specific working-set states instead of one A/B template."""
+    states: dict[str, dict[str, tuple[str, str, str, str, str]]] = {
+        "rag": {
+            "primary": ("doc-a", "doc-a", "doc-b", "doc-b", "doc-a"),
+            "warm": (
+                "doc-a-neighbor",
+                "doc-a-neighbor",
+                "doc-a",
+                "doc-a",
+                "doc-b",
+            ),
+            "recall": ("cold-control", "doc-a", "doc-a", "doc-a", "doc-b"),
+            "competing": (
+                "trend-cold",
+                "trend-learn",
+                "doc-b-neighbor",
+                "trend-adapt",
+                "trend-recall",
+            ),
+            "control": (
+                "control-cold",
+                "control-learn",
+                "control-shift",
+                "control-adapt",
+                "control-recall",
+            ),
+        },
+        "conversation": {
+            "primary": (
+                "s0:turn-1",
+                "s0:turn-2",
+                "s1:turn-1",
+                "s1:turn-2",
+                "s0:turn-3",
+            ),
+            "warm": (
+                "s0:turn-2",
+                "s0:turn-3",
+                "s1:turn-2",
+                "s1:turn-3",
+                "s0:turn-2",
+            ),
+            "recall": (
+                "s2:cold-control",
+                "s0:turn-1",
+                "s0:turn-2",
+                "s0:turn-2",
+                "s1:turn-2",
+            ),
+            "competing": (
+                "s2:interrupt-cold",
+                "s2:interrupt-learn",
+                "s0:paused-session",
+                "s2:interrupt-adapt",
+                "s1:paused-session",
+            ),
+            "control": (
+                "s3:control-cold",
+                "s3:control-learn",
+                "s3:control-shift",
+                "s3:control-adapt",
+                "s3:control-recall",
+            ),
+        },
+        "agent": {
+            "primary": (
+                "plan-root",
+                "search-failed",
+                "deploy-branch",
+                "deploy-failed",
+                "plan-root",
+            ),
+            "warm": (
+                "system-baseline",
+                "search-failed-retry",
+                "plan-root",
+                "deploy-failed-retry",
+                "deploy-branch",
+            ),
+            "recall": (
+                "control-cold",
+                "plan-root",
+                "search-failed-retry",
+                "search-failed-retry",
+                "deploy-branch",
+            ),
+            "competing": (
+                "lookup-noise",
+                "test-output",
+                "search-branch",
+                "deploy-output",
+                "inspection-output",
+            ),
+            "control": (
+                "control-cold",
+                "control-learn",
+                "control-shift",
+                "control-adapt",
+                "control-recall",
+            ),
+        },
+        "code_scan": {
+            "primary": (
+                "core/scheduler",
+                "core/storage",
+                "tests/recovery",
+                "core/metrics",
+                "core/scheduler",
+            ),
+            "warm": (
+                "core/config",
+                "core/scheduler",
+                "tests/fixtures",
+                "core/storage",
+                "core/metrics",
+            ),
+            "recall": (
+                "docs/control-cold",
+                "core/scheduler",
+                "core/storage",
+                "core/scheduler",
+                "tests/recovery",
+            ),
+            "competing": (
+                "vendor/scan-cold",
+                "api/handlers",
+                "docs/generated",
+                "tests/bulk-scan",
+                "api/handlers",
+            ),
+            "control": (
+                "docs/control-cold",
+                "docs/control-learn",
+                "docs/control-shift",
+                "docs/control-adapt",
+                "docs/control-recall",
+            ),
+        },
+        "multi_tenant": {
+            "primary": (
+                "t0:hot-a",
+                "t0:hot-a",
+                "t1:hot-b",
+                "t1:hot-b",
+                "t0:hot-a",
+            ),
+            "warm": (
+                "t1:warm",
+                "t2:warm",
+                "t0:warm",
+                "t2:warm",
+                "t1:hot-b",
+            ),
+            "recall": (
+                "t2:cold-control",
+                "t0:hot-a",
+                "t0:hot-a",
+                "t0:hot-a",
+                "t1:hot-b",
+            ),
+            "competing": (
+                "t1:burst-cold",
+                "t2:burst-learn",
+                "t1:burst-shift",
+                "t0:burst-adapt",
+                "t2:burst-recall",
+            ),
+            "control": (
+                "t2:control-cold",
+                "t1:control-learn",
+                "t2:control-shift",
+                "t0:control-adapt",
+                "t2:control-recall",
+            ),
+        },
+        "cold_hot_migration": {
+            "primary": ("set-a", "set-a", "set-b", "set-b", "set-a"),
+            "warm": (
+                "set-a-neighbor",
+                "set-a-neighbor",
+                "set-a",
+                "set-a",
+                "set-b",
+            ),
+            "recall": ("cold-control", "set-a", "set-a", "set-a", "set-b"),
+            "competing": (
+                "scan-cold",
+                "scan-learn",
+                "set-b-neighbor",
+                "scan-adapt",
+                "scan-recall",
+            ),
+            "control": (
+                "control-cold",
+                "control-learn",
+                "control-shift",
+                "control-adapt",
+                "control-recall",
+            ),
+        },
+    }
+    phase_index = FORMAL_V3_PHASES.index(phase)
+    return {
+        category: labels[phase_index]
+        for category, labels in states[scenario].items()
+    }
+
+
+def _v3_mechanism_role(scenario: str, category: str, phase: str) -> str:
+    roles = {
+        "rag": {
+            "primary": "hot_document_query",
+            "warm": "similar_document_query",
+            "competing": "trending_document_interference",
+            "noise": "one_off_document_noise",
+            "control": "unrelated_document_control",
+            "recall": "displaced_document_recall",
+        },
+        "conversation": {
+            "primary": "active_session_turn",
+            "warm": "earlier_turn_revisit",
+            "competing": "other_session_interference",
+            "noise": "isolated_one_off_session",
+            "control": "session_isolation_control",
+            "recall": "old_turn_reactivation",
+        },
+        "agent": {
+            "primary": "active_tool_branch",
+            "warm": "sibling_tool_branch",
+            "competing": "tool_output_interference",
+            "noise": "one_off_tool_result",
+            "control": "independent_plan_control",
+            "recall": "branch_regression",
+        },
+        "code_scan": {
+            "primary": "active_file_scan",
+            "warm": "directory_locality",
+            "competing": "scan_order_interference",
+            "noise": "generated_file_noise",
+            "control": "independent_directory_control",
+            "recall": "cross_file_dependency_revisit",
+        },
+        "multi_tenant": {
+            "primary": "hot_tenant_request",
+            "warm": "fairness_probe",
+            "competing": "tenant_burst_interference",
+            "noise": "cold_tenant_one_off",
+            "control": "tenant_isolation_control",
+            "recall": "cold_tenant_reactivation",
+        },
+        "cold_hot_migration": {
+            "primary": "active_working_set",
+            "warm": "previous_working_set_probe",
+            "competing": "capacity_scan_interference",
+            "noise": "one_off_cold_scan",
+            "control": "migration_control",
+            "recall": "old_hot_set_recall",
+        },
+    }
+    return f"{roles[scenario][category]}:{phase}"
+
+
+def _formal_v3_layout() -> list[_ScenarioLayoutEntry]:
+    """Build six independent scenario state machines with one fixed outer shape."""
+    layout: list[_ScenarioLayoutEntry] = []
+    role_categories = {
+        **{role: "primary" for role in FORMAL_V3_ROLES[:8]},
+        **{role: "warm" for role in FORMAL_V3_ROLES[8:10]},
+        **{role: "competing" for role in FORMAL_V3_ROLES[10:12]},
+        **{role: "noise" for role in FORMAL_V3_ROLES[12:14]},
+        "phase_control": "control",
+        "recall_probe": "recall",
+    }
+    phase_pressure = {
+        "cold_start": "guardrail",
+        "learn": "evidence_building",
+        "shift": "working_set_pressure",
+        "adapt": "working_set_pressure",
+        "recall": "migration_recall",
+    }
+    migration_arrival_scale = {
+        "cold_start": 1.60,
+        "learn": 0.90,
+        "shift": 0.35,
+        "adapt": 0.55,
+        "recall": 1.10,
+    }
+    for phase in FORMAL_V3_PHASES:
+        for scenario in FORMAL_V3_SCENARIOS:
+            labels = _v3_phase_labels(scenario, phase)
+            for role in FORMAL_V3_ROLES:
+                category = role_categories[role]
+                if category == "noise":
+                    if scenario == "conversation":
+                        label = f"s-noise-{phase}-{role}:one-off"
+                    elif scenario == "multi_tenant":
+                        label = f"t{0 if role.endswith('1') else 2}:noise-{phase}-{role}"
+                    else:
+                        label = f"noise-{phase}-{role}"
+                else:
+                    label = labels[category]
+                group, tenant, session, family, parent = _v3_group_identity(
+                    scenario, label
+                )
+                query_label = (
+                    f"exact-{phase}-{scenario}"
+                    if role in {"validation_first", "validation_repeat"}
+                    else f"{role}-{phase}-{scenario}"
+                )
+                reuse_intent = (
+                    "seed"
+                    if role == "validation_first"
+                    else "exact_repeat"
+                    if role == "validation_repeat"
+                    else "variant"
+                    if role.startswith("shared_tail")
+                    else "hot_repeat"
+                    if role.startswith("hot_reuse")
+                    else "warm_interference"
+                    if category == "warm"
+                    else "competing_interference"
+                    if category == "competing"
+                    else "noise"
+                    if category == "noise"
+                    else "control"
+                    if category == "control"
+                    else "seed_control"
+                    if phase == "cold_start"
+                    else "recall_probe"
+                )
+                layout.append(
+                    _ScenarioLayoutEntry(
+                        phase=phase,
+                        scenario=scenario,
+                        prefix_group=group,
+                        tenant_id=tenant,
+                        session_id=session,
+                        workload_role=role,
+                        query_label=query_label,
+                        mechanism_role=_v3_mechanism_role(
+                            scenario, category, phase
+                        ),
+                        prefix_family=family,
+                        parent_prefix_group=parent,
+                        interference_class=category,
+                        pressure_class=phase_pressure[phase],
+                        arrival_scale=(
+                            migration_arrival_scale[phase]
+                            if scenario == "cold_hot_migration"
+                            else 1.0
+                        ),
+                        state_id=f"{scenario}:{phase}:{category}:{label}",
+                        reuse_intent=reuse_intent,
+                        sharing_scope=(
+                            "public_parent_private_member"
+                            if scenario == "multi_tenant"
+                            else "session_private"
+                            if scenario == "conversation"
+                            else "content_shared"
+                        ),
+                        pressure_epoch=f"{phase}:epoch",
+                    )
+                )
+    if len(layout) != FORMAL_V3_REQUEST_COUNT:
+        raise AssertionError("formal v3 trace layout has an invalid request count")
+    return layout
+
+
+def _fit_hierarchical_prefix(
+    tokenizer: TokenizerLike,
+    adapter: TraceContentAdapter,
+    entry: _ScenarioLayoutEntry,
+    target_tokens: int,
+) -> tuple[str, int]:
+    """Materialize shared family and parent prefixes before exact member content."""
+    if entry.scenario == "conversation" and "-turn-" in entry.prefix_group:
+        turn = int(entry.prefix_group.rsplit("-turn-", 1)[1])
+        root_target = max(1, int(target_tokens * 0.30))
+        text, token_count = _fit_text(
+            tokenizer,
+            adapter.prefix_seed(entry.scenario, f"session-root {entry.prefix_family}"),
+            root_target,
+        )
+        turn_targets = {
+            1: max(root_target + 1, int(target_tokens * 0.46)),
+            2: max(root_target + 2, int(target_tokens * 0.70)),
+            3: target_tokens,
+        }
+        for turn_index in range(1, min(turn, 3) + 1):
+            layer_target = turn_targets[turn_index]
+            tail, token_count = _fit_suffix_to_prompt(
+                tokenizer,
+                text,
+                adapter.prefix_seed(
+                    entry.scenario,
+                    f"session-turn {entry.prefix_family} turn-{turn_index}",
+                ),
+                layer_target,
+            )
+            text += tail
+        return text, token_count
+    if entry.scenario == "agent":
+        family_target = max(1, int(target_tokens * 0.30))
+        plan_target = max(family_target + 1, int(target_tokens * 0.46))
+        branch_target = max(plan_target + 1, int(target_tokens * 0.70))
+        family_text, _ = _fit_text(
+            tokenizer,
+            adapter.prefix_seed(
+                entry.scenario, f"shared-family {entry.prefix_family}"
+            ),
+            family_target,
+        )
+
+        def extend(base: str, group: str, limit: int) -> tuple[str, int]:
+            tail, count = _fit_suffix_to_prompt(
+                tokenizer,
+                base,
+                adapter.prefix_seed(entry.scenario, f"exact-member {group}"),
+                limit,
+            )
+            return base + tail, count
+
+        plan_text, plan_tokens = extend(family_text, "agent-plan-root", plan_target)
+        if entry.prefix_group in {"agent-system-baseline", "agent-plan-root"}:
+            if entry.prefix_group == "agent-plan-root":
+                return plan_text, plan_tokens
+            return extend(
+                family_text,
+                entry.prefix_group,
+                plan_target,
+            )
+        failed_parent_by_retry = {
+            "agent-search-failed-retry": "agent-search-failed",
+            "agent-deploy-failed-retry": "agent-deploy-failed",
+        }
+        failed_parent = failed_parent_by_retry.get(entry.prefix_group)
+        if failed_parent is not None:
+            failed_text, failed_tokens = extend(
+                plan_text,
+                failed_parent,
+                branch_target,
+            )
+            if failed_tokens != branch_target:
+                raise ValueError("unable to fit agent failure prefix exactly")
+            return extend(failed_text, entry.prefix_group, target_tokens)
+        return extend(
+            plan_text,
+            entry.prefix_group,
+            branch_target,
+        )
+    family_target = max(1, int(target_tokens * 0.35))
+    parent_target = max(family_target + 1, int(target_tokens * 0.68))
+    family_seed = adapter.prefix_seed(
+        entry.scenario, f"shared-family {entry.prefix_family}"
+    )
+    family_text, _ = _fit_text(tokenizer, family_seed, family_target)
+    parent_seed = adapter.prefix_seed(
+        entry.scenario, f"parent-scope {entry.parent_prefix_group}"
+    )
+    parent_tail, parent_tokens = _fit_suffix_to_prompt(
+        tokenizer,
+        family_text,
+        parent_seed,
+        parent_target,
+    )
+    parent_text = family_text + parent_tail
+    member_seed = adapter.prefix_seed(
+        entry.scenario, f"exact-member {entry.prefix_group}"
+    )
+    member_tail, prompt_tokens = _fit_suffix_to_prompt(
+        tokenizer,
+        parent_text,
+        member_seed,
+        target_tokens,
+    )
+    if parent_tokens != parent_target or prompt_tokens != target_tokens:
+        raise ValueError("unable to fit formal v3 hierarchical prefix exactly")
+    return parent_text + member_tail, prompt_tokens
+
+
+def _annotate_v3_eligible_reuse(
+    tokenizer: TokenizerLike,
+    requests: list[TraceRequest],
+) -> None:
+    """Bind each row to the best earlier token-prefix source without predicting hits."""
+    previous: list[tuple[TraceRequest, list[int]]] = []
+    for request in requests:
+        current_tokens = _token_ids(tokenizer, request.prompt)
+        best_source: TraceRequest | None = None
+        best_lcp: list[int] = []
+        for candidate, candidate_tokens in previous:
+            if candidate.prefix_family != request.prefix_family:
+                continue
+            lcp = _token_lcp([candidate_tokens, current_tokens])
+            if len(lcp) > len(best_lcp):
+                best_source = candidate
+                best_lcp = lcp
+        request.eligible_reuse_tokens = len(best_lcp)
+        request.reuse_source_request_id = (
+            best_source.request_id if best_source is not None and best_lcp else ""
+        )
+        request.reuse_lcp_token_ids_sha256 = (
+            _token_ids_sha256(best_lcp) if best_lcp else ""
+        )
+        request.expected_reuse_class = (
+            "shared_prefix" if best_lcp else "cold"
+        )
+        previous.append((request, current_tokens))
+
+
 def generate_trace(
     tokenizer: TokenizerLike,
     *,
@@ -751,7 +1591,7 @@ def generate_trace(
     content_adapter: TraceContentAdapter | None = None,
 ) -> list[TraceRequest]:
     """Generate one deterministic, phase-labelled request trace."""
-    if trace_version not in {"v1", "v2"}:
+    if trace_version not in {"v1", "v2", "v3"}:
         raise ValueError(f"unsupported trace version: {trace_version}")
     supported_scenarios = set(SCENARIOS) | {"cold_hot_migration"}
     if scenario not in supported_scenarios:
@@ -763,7 +1603,20 @@ def generate_trace(
             f"formal trace v2 requires {FORMAL_V2_REQUEST_COUNT} requests, "
             f"got {request_count}"
         )
-    minimum_phases = FORMAL_V2_PHASES if trace_version == "v2" else PHASES
+    if trace_version == "v3" and scenario != "mixed":
+        raise ValueError("scenario-specific trace v3 must use the mixed workload scenario")
+    if trace_version == "v3" and request_count != FORMAL_V3_REQUEST_COUNT:
+        raise ValueError(
+            f"scenario-specific trace v3 requires {FORMAL_V3_REQUEST_COUNT} requests, "
+            f"got {request_count}"
+        )
+    minimum_phases = (
+        FORMAL_V3_PHASES
+        if trace_version == "v3"
+        else FORMAL_V2_PHASES
+        if trace_version == "v2"
+        else PHASES
+    )
     if request_count < len(minimum_phases) * 2:
         raise ValueError("request_count must provide at least two requests per phase")
     if not 0 < suffix_len < context_len:
@@ -772,7 +1625,11 @@ def generate_trace(
         raise ValueError("output_len must be positive")
 
     adapter = content_adapter or SyntheticEngineeringContentAdapter()
-    if trace_version == "v2":
+    if trace_version == "v3":
+        layout: list[
+            _ScenarioLayoutEntry | tuple[str, str, str, str, str, str]
+        ] = _formal_v3_layout()
+    elif trace_version == "v2":
         layout = _formal_v2_layout()
     elif scenario == "mixed" and request_count == FORMAL_MIXED_REQUEST_COUNT:
         layout = _formal_mixed_layout()
@@ -803,31 +1660,62 @@ def generate_trace(
         raise AssertionError("trace layout length does not match request_count")
 
     prefix_target = context_len - suffix_len
+    arrival_scales = (
+        [entry.arrival_scale for entry in layout if isinstance(entry, _ScenarioLayoutEntry)]
+        if trace_version == "v3"
+        else None
+    )
     offsets = _arrival_offsets_ms(
-        request_count, request_rate, seed, profile_id=arrival_profile
+        request_count,
+        request_rate,
+        seed,
+        profile_id=arrival_profile,
+        scales=arrival_scales,
     )
     prefix_cache: dict[tuple[str, str], tuple[str, int]] = {}
     seen_groups: Counter[str] = Counter()
+    seen_sessions: Counter[str] = Counter()
     requests: list[TraceRequest] = []
 
-    for index, (
-        phase,
-        actual_scenario,
-        group,
-        tenant,
-        workload_role,
-        query_label,
-    ) in enumerate(layout):
+    for index, layout_entry in enumerate(layout):
+        if isinstance(layout_entry, _ScenarioLayoutEntry):
+            phase = layout_entry.phase
+            actual_scenario = layout_entry.scenario
+            group = layout_entry.prefix_group
+            tenant = layout_entry.tenant_id
+            session = layout_entry.session_id
+            workload_role = layout_entry.workload_role
+            query_label = layout_entry.query_label
+        else:
+            (
+                phase,
+                actual_scenario,
+                group,
+                tenant,
+                workload_role,
+                query_label,
+            ) = layout_entry
+            session = f"{tenant}-{group}"
         prefix_key = (actual_scenario, group)
         if prefix_key not in prefix_cache:
-            source = adapter.prefix_seed(actual_scenario, group)
-            prefix_cache[prefix_key] = _fit_text(tokenizer, source, prefix_target)
+            if isinstance(layout_entry, _ScenarioLayoutEntry):
+                prefix_cache[prefix_key] = _fit_hierarchical_prefix(
+                    tokenizer,
+                    adapter,
+                    layout_entry,
+                    prefix_target,
+                )
+            else:
+                source = adapter.prefix_seed(actual_scenario, group)
+                prefix_cache[prefix_key] = _fit_text(
+                    tokenizer, source, prefix_target
+                )
         prefix, prefix_tokens = prefix_cache[prefix_key]
 
         # Repeating two query tails per prefix creates exact-output validation
         # pairs while retaining shared-prefix reuse across different tails.
         suffix_seed = adapter.query_seed(actual_scenario, query_label)
-        if trace_version == "v2":
+        if trace_version in {"v2", "v3"}:
             # Put the discriminator before scenario prose so short suffixes
             # cannot collapse distinct workload roles into accidental repeats.
             suffix_seed = f"{query_label}. {suffix_seed}"
@@ -848,8 +1736,8 @@ def generate_trace(
         # the suffix alone can differ at the prefix boundary for BPE models.
         suffix_tokens = prompt_tokens - prefix_tokens
         seen_groups[group] += 1
+        seen_sessions[session] += 1
         digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
-        session = f"{tenant}-{group}"
         requests.append(
             TraceRequest(
                 request_id=f"trace-{index:05d}",
@@ -858,7 +1746,11 @@ def generate_trace(
                 arrival_offset_ms=offsets[index],
                 tenant_id=tenant,
                 session_id=session,
-                turn_index=seen_groups[group] - 1,
+                turn_index=(
+                    seen_sessions[session] - 1
+                    if trace_version == "v3"
+                    else seen_groups[group] - 1
+                ),
                 prefix_group=group,
                 prefix_tokens=prefix_tokens,
                 suffix_tokens=suffix_tokens,
@@ -873,10 +1765,67 @@ def generate_trace(
                 workload_role=workload_role,
                 prefix_sha256=hashlib.sha256(prefix.encode("utf-8")).hexdigest(),
                 prefix_text=prefix,
+                scenario_mechanism=(
+                    FORMAL_V3_MECHANISMS[actual_scenario]
+                    if trace_version == "v3"
+                    else "legacy"
+                ),
+                mechanism_role=(
+                    layout_entry.mechanism_role
+                    if isinstance(layout_entry, _ScenarioLayoutEntry)
+                    else "legacy"
+                ),
+                prefix_family=(
+                    layout_entry.prefix_family
+                    if isinstance(layout_entry, _ScenarioLayoutEntry)
+                    else ""
+                ),
+                parent_prefix_group=(
+                    layout_entry.parent_prefix_group
+                    if isinstance(layout_entry, _ScenarioLayoutEntry)
+                    else ""
+                ),
+                interference_class=(
+                    layout_entry.interference_class
+                    if isinstance(layout_entry, _ScenarioLayoutEntry)
+                    else "none"
+                ),
+                pressure_class=(
+                    layout_entry.pressure_class
+                    if isinstance(layout_entry, _ScenarioLayoutEntry)
+                    else "guardrail"
+                ),
+                arrival_scale=(
+                    layout_entry.arrival_scale
+                    if isinstance(layout_entry, _ScenarioLayoutEntry)
+                    else 1.0
+                ),
+                state_id=(
+                    layout_entry.state_id
+                    if isinstance(layout_entry, _ScenarioLayoutEntry)
+                    else "legacy"
+                ),
+                reuse_intent=(
+                    layout_entry.reuse_intent
+                    if isinstance(layout_entry, _ScenarioLayoutEntry)
+                    else "legacy"
+                ),
+                sharing_scope=(
+                    layout_entry.sharing_scope
+                    if isinstance(layout_entry, _ScenarioLayoutEntry)
+                    else "private"
+                ),
+                pressure_epoch=(
+                    layout_entry.pressure_epoch
+                    if isinstance(layout_entry, _ScenarioLayoutEntry)
+                    else "legacy"
+                ),
             )
         )
 
     _reconcile_prefix_token_accounting(tokenizer, requests)
+    if trace_version == "v3":
+        _annotate_v3_eligible_reuse(tokenizer, requests)
     validation_seen: Counter[str] = Counter()
     for request in requests:
         validation_seen[request.validation_group] += 1
@@ -1668,13 +2617,639 @@ def validate_formal_v2_trace(
     return coverage
 
 
+def formal_v3_coverage(
+    requests: list[TraceRequest] | list[dict[str, Any]],
+    *,
+    prefix_catalog: dict[str, Any] | None = None,
+    prefix_lineage: dict[str, Any] | None = None,
+    require_catalogs: bool = False,
+) -> dict[str, Any]:
+    """Validate the scenario-specific state machines without predicting policy wins."""
+    errors: list[str] = []
+    required_fields = (
+        "request_id",
+        "phase",
+        "scenario",
+        "workload_role",
+        "tenant_id",
+        "session_id",
+        "turn_index",
+        "prefix_group",
+        "validation_group",
+        "validation_role",
+        "prompt",
+        "prefix_sha256",
+        "prefix_tokens",
+        "suffix_tokens",
+        "prompt_tokens",
+        "expected_reuse_class",
+        "scenario_mechanism",
+        "mechanism_role",
+        "prefix_family",
+        "parent_prefix_group",
+        "interference_class",
+        "pressure_class",
+        "arrival_scale",
+        "state_id",
+        "reuse_intent",
+        "sharing_scope",
+        "pressure_epoch",
+        "eligible_reuse_tokens",
+        "reuse_source_request_id",
+        "reuse_lcp_token_ids_sha256",
+    )
+    if len(requests) != FORMAL_V3_REQUEST_COUNT:
+        errors.append(
+            f"scenario-specific trace v3 requires {FORMAL_V3_REQUEST_COUNT} "
+            f"requests, got {len(requests)}"
+        )
+    coverable: list[TraceRequest | dict[str, Any]] = []
+    for index, request in enumerate(requests):
+        missing = [
+            field for field in required_fields if not _trace_has_field(request, field)
+        ]
+        if missing:
+            errors.append(
+                f"formal v3 request index-{index} lacks required fields: "
+                + ", ".join(missing)
+            )
+        else:
+            coverable.append(request)
+
+    expected_layout = {
+        (entry.phase, entry.scenario, entry.workload_role): entry
+        for entry in _formal_v3_layout()
+    }
+    cells: dict[tuple[str, str], list[TraceRequest | dict[str, Any]]] = defaultdict(list)
+    prefix_members: dict[str, list[TraceRequest | dict[str, Any]]] = defaultdict(list)
+    prefix_hashes: dict[str, set[str]] = defaultdict(set)
+    validation_members: dict[str, list[TraceRequest | dict[str, Any]]] = defaultdict(list)
+    family_members: dict[str, list[TraceRequest | dict[str, Any]]] = defaultdict(list)
+    parent_members: dict[str, list[TraceRequest | dict[str, Any]]] = defaultdict(list)
+    request_positions: dict[str, int] = {}
+    request_by_id: dict[str, TraceRequest | dict[str, Any]] = {}
+    first_group_positions: dict[str, int] = {}
+    scenario_primary_groups: dict[str, list[str]] = defaultdict(list)
+    mechanism_counts: Counter[str] = Counter()
+    pressure_epoch_counts: Counter[str] = Counter()
+    for index, request in enumerate(coverable):
+        request_id = str(_trace_field(request, "request_id"))
+        phase = str(_trace_field(request, "phase"))
+        scenario = str(_trace_field(request, "scenario"))
+        role = str(_trace_field(request, "workload_role"))
+        prefix_group = str(_trace_field(request, "prefix_group"))
+        prefix_family = str(_trace_field(request, "prefix_family"))
+        parent = str(_trace_field(request, "parent_prefix_group"))
+        expected = expected_layout.get((phase, scenario, role))
+        request_positions[request_id] = index
+        request_by_id[request_id] = request
+        first_group_positions.setdefault(prefix_group, index)
+        cells[(phase, scenario)].append(request)
+        prefix_members[prefix_group].append(request)
+        prefix_hashes[prefix_group].add(str(_trace_field(request, "prefix_sha256")))
+        validation_members[str(_trace_field(request, "validation_group"))].append(
+            request
+        )
+        family_members[prefix_family].append(request)
+        parent_members[parent].append(request)
+        mechanism_counts[str(_trace_field(request, "scenario_mechanism"))] += 1
+        pressure_epoch_counts[str(_trace_field(request, "pressure_epoch"))] += 1
+        if expected is None:
+            errors.append(
+                f"unsupported formal v3 cell/role: {phase}/{scenario}/{role}"
+            )
+            continue
+        expected_metadata = {
+            "prefix_group": expected.prefix_group,
+            "tenant_id": expected.tenant_id,
+            "session_id": expected.session_id,
+            "mechanism_role": expected.mechanism_role,
+            "prefix_family": expected.prefix_family,
+            "parent_prefix_group": expected.parent_prefix_group,
+            "interference_class": expected.interference_class,
+            "pressure_class": expected.pressure_class,
+            "arrival_scale": expected.arrival_scale,
+            "state_id": expected.state_id,
+            "reuse_intent": expected.reuse_intent,
+            "sharing_scope": expected.sharing_scope,
+            "pressure_epoch": expected.pressure_epoch,
+        }
+        mismatches = [
+            field
+            for field, value in expected_metadata.items()
+            if _trace_field(request, field) != value
+        ]
+        if (
+            _trace_field(request, "scenario_mechanism")
+            != FORMAL_V3_MECHANISMS[scenario]
+        ):
+            mismatches.append("scenario_mechanism")
+        if mismatches:
+            errors.append(
+                f"{request_id} disagrees with the {scenario} state machine: "
+                + ", ".join(sorted(set(mismatches)))
+            )
+
+    exact_pair_count = 0
+    noise_singleton_count = 0
+    cell_summaries: dict[str, dict[str, Any]] = {}
+    for phase in FORMAL_V3_PHASES:
+        for scenario in FORMAL_V3_SCENARIOS:
+            cell = cells.get((phase, scenario), [])
+            label = f"{phase}/{scenario}"
+            by_role = {
+                str(_trace_field(request, "workload_role")): request
+                for request in cell
+            }
+            missing_roles = sorted(set(FORMAL_V3_ROLES) - set(by_role))
+            extra_roles = sorted(set(by_role) - set(FORMAL_V3_ROLES))
+            if len(cell) != len(FORMAL_V3_ROLES) or missing_roles or extra_roles:
+                errors.append(
+                    f"{label} has invalid role coverage: "
+                    f"missing={missing_roles}, extra={extra_roles}"
+                )
+                continue
+            first = by_role["validation_first"]
+            repeat = by_role["validation_repeat"]
+            validation_group = str(_trace_field(first, "validation_group"))
+            pair_valid = (
+                _trace_field(first, "prompt") == _trace_field(repeat, "prompt")
+                and _trace_field(first, "prefix_group")
+                == _trace_field(repeat, "prefix_group")
+                and validation_group
+                == str(_trace_field(repeat, "validation_group"))
+                and len(validation_members[validation_group]) == 2
+                and _trace_field(first, "validation_role") == "first_observation"
+                and _trace_field(repeat, "validation_role") == "repeat_observation"
+            )
+            if pair_valid:
+                exact_pair_count += 1
+            else:
+                errors.append(f"{label} exact validation pair is invalid")
+            for role in ("cold_noise_1", "cold_noise_2"):
+                group = str(_trace_field(by_role[role], "prefix_group"))
+                if len(prefix_members[group]) == 1:
+                    noise_singleton_count += 1
+                else:
+                    errors.append(f"{label} {role} is not globally unique")
+            primary_group = str(_trace_field(first, "prefix_group"))
+            scenario_primary_groups[scenario].append(primary_group)
+            cell_summaries[label] = {
+                "request_count": len(cell),
+                "primary_prefix_group": primary_group,
+                "session_ids": sorted(
+                    {str(_trace_field(item, "session_id")) for item in cell}
+                ),
+                "tenant_ids": sorted(
+                    {str(_trace_field(item, "tenant_id")) for item in cell}
+                ),
+                "unique_prefix_groups": len(
+                    {str(_trace_field(item, "prefix_group")) for item in cell}
+                ),
+                "pressure_class": str(_trace_field(first, "pressure_class")),
+            }
+
+    inconsistent_groups = sorted(
+        group for group, hashes in prefix_hashes.items() if len(hashes) != 1
+    )
+    if inconsistent_groups:
+        errors.append(
+            "formal v3 prefix groups map to multiple hashes: "
+            + ", ".join(inconsistent_groups)
+        )
+
+    eligible_reuse_count = 0
+    partial_reuse_count = 0
+    probe_contracts: list[dict[str, Any]] = []
+    for request in coverable:
+        request_id = str(_trace_field(request, "request_id"))
+        eligible = _trace_field(request, "eligible_reuse_tokens")
+        source_id = str(_trace_field(request, "reuse_source_request_id"))
+        lcp_sha = str(_trace_field(request, "reuse_lcp_token_ids_sha256"))
+        if (
+            not isinstance(eligible, int)
+            or isinstance(eligible, bool)
+            or eligible < 0
+            or eligible > int(_trace_field(request, "prompt_tokens"))
+        ):
+            errors.append(f"{request_id} has invalid eligible_reuse_tokens")
+            continue
+        expected_class = "shared_prefix" if eligible > 0 else "cold"
+        if _trace_field(request, "expected_reuse_class") != expected_class:
+            errors.append(f"{request_id} has inconsistent expected_reuse_class")
+        if eligible > 0:
+            eligible_reuse_count += 1
+            source = request_by_id.get(source_id)
+            if (
+                source is None
+                or request_positions.get(source_id, len(coverable))
+                >= request_positions[request_id]
+                or (
+                    source is not None
+                    and _trace_field(source, "prefix_family")
+                    != _trace_field(request, "prefix_family")
+                )
+                or len(lcp_sha) != 64
+            ):
+                errors.append(f"{request_id} has an invalid prior reuse source")
+            if eligible < int(_trace_field(request, "prefix_tokens")):
+                partial_reuse_count += 1
+        elif source_id or lcp_sha:
+            errors.append(f"{request_id} declares a source for zero eligible reuse")
+        if _trace_field(request, "reuse_intent") == "recall_probe":
+            if eligible <= 0:
+                errors.append(f"{request_id} recall probe has no prior reuse source")
+            probe_contracts.append(
+                {
+                    "request_id": request_id,
+                    "scenario": str(_trace_field(request, "scenario")),
+                    "state_id": str(_trace_field(request, "state_id")),
+                    "prefix_group": str(_trace_field(request, "prefix_group")),
+                    "reuse_source_request_id": source_id,
+                    "eligible_reuse_tokens": eligible,
+                }
+            )
+
+    multi_groups = {
+        group: {
+            str(_trace_field(item, "tenant_id"))
+            for item in grouped
+            if _trace_field(item, "scenario") == "multi_tenant"
+        }
+        for group, grouped in prefix_members.items()
+    }
+    cross_tenant_prefix_groups = sorted(
+        group for group, tenants in multi_groups.items() if len(tenants) > 1
+    )
+    if cross_tenant_prefix_groups:
+        errors.append(
+            "multi-tenant private prefix groups cross tenants: "
+            + ", ".join(cross_tenant_prefix_groups)
+        )
+    cross_tenant_private_parents = sorted(
+        parent
+        for parent, grouped in parent_members.items()
+        if any(_trace_field(item, "scenario") == "multi_tenant" for item in grouped)
+        and len({str(_trace_field(item, "tenant_id")) for item in grouped}) > 1
+    )
+    if cross_tenant_private_parents:
+        errors.append(
+            "multi-tenant private parents cross tenants: "
+            + ", ".join(cross_tenant_private_parents)
+        )
+
+    if require_catalogs and not isinstance(prefix_catalog, dict):
+        errors.append("formal v3 manifest lacks a prefix catalog")
+    if require_catalogs and not isinstance(prefix_lineage, dict):
+        errors.append("formal v3 manifest lacks prefix lineage")
+    if isinstance(prefix_catalog, dict):
+        if set(prefix_catalog) != set(prefix_members):
+            errors.append("formal v3 prefix catalog groups disagree with requests")
+        for group, hashes in prefix_hashes.items():
+            entry = prefix_catalog.get(group)
+            if not isinstance(entry, dict):
+                errors.append(f"formal v3 prefix catalog mismatch: {group}")
+                continue
+            catalog_text = entry.get("text")
+            catalog_sha = entry.get("sha256")
+            if not isinstance(catalog_text, str) or not catalog_text:
+                errors.append(f"formal v3 prefix catalog has no text: {group}")
+                continue
+            actual_sha = hashlib.sha256(catalog_text.encode("utf-8")).hexdigest()
+            reported_tokens = entry.get("reported_prefix_tokens")
+            prompt_lcp_tokens = entry.get("prompt_lcp_tokens")
+            prompt_lcp_sha = entry.get("prompt_lcp_token_ids_sha256")
+            evidence_valid = (
+                catalog_sha == actual_sha
+                and hashes == {catalog_sha}
+                and isinstance(reported_tokens, int)
+                and not isinstance(reported_tokens, bool)
+                and reported_tokens > 0
+                and isinstance(prompt_lcp_tokens, int)
+                and not isinstance(prompt_lcp_tokens, bool)
+                and prompt_lcp_tokens >= reported_tokens
+                and isinstance(prompt_lcp_sha, str)
+                and len(prompt_lcp_sha) == 64
+                and {
+                    int(_trace_field(item, "prefix_tokens"))
+                    for item in prefix_members[group]
+                }
+                == {reported_tokens}
+            )
+            if not evidence_valid:
+                errors.append(f"formal v3 prefix catalog mismatch: {group}")
+                continue
+            for request in prefix_members[group]:
+                if not str(_trace_field(request, "prompt")).startswith(catalog_text):
+                    errors.append(
+                        "formal v3 prompt does not begin with cataloged prefix: "
+                        f"{_trace_field(request, 'request_id')}"
+                    )
+        for group, grouped in prefix_members.items():
+            parent_group = str(_trace_field(grouped[0], "parent_prefix_group"))
+            if parent_group == group:
+                errors.append(f"formal v3 prefix group is its own parent: {group}")
+                continue
+            if parent_group not in prefix_members:
+                continue
+            if first_group_positions[parent_group] >= first_group_positions[group]:
+                errors.append(
+                    "formal v3 parent prefix first appears after its child: "
+                    f"{parent_group} -> {group}"
+                )
+            parent_entry = prefix_catalog.get(parent_group)
+            child_entry = prefix_catalog.get(group)
+            if (
+                not isinstance(parent_entry, dict)
+                or not isinstance(child_entry, dict)
+                or not str(child_entry.get("text", "")).startswith(
+                    str(parent_entry.get("text", ""))
+                )
+                or int(child_entry.get("reported_prefix_tokens", 0))
+                <= int(parent_entry.get("reported_prefix_tokens", 0))
+            ):
+                errors.append(
+                    "formal v3 child prefix is not a strict parent extension: "
+                    f"{parent_group} -> {group}"
+                )
+        for request in coverable:
+            if _trace_field(request, "scenario") != "conversation":
+                continue
+            parent_group = str(_trace_field(request, "parent_prefix_group"))
+            parent_entry = prefix_catalog.get(parent_group)
+            child_entry = prefix_catalog.get(
+                str(_trace_field(request, "prefix_group"))
+            )
+            if parent_entry is None:
+                continue
+            if (
+                not isinstance(parent_entry, dict)
+                or not isinstance(child_entry, dict)
+                or not str(child_entry.get("text", "")).startswith(
+                    str(parent_entry.get("text", ""))
+                )
+                or int(child_entry.get("reported_prefix_tokens", 0))
+                <= int(parent_entry.get("reported_prefix_tokens", 0))
+            ):
+                errors.append(
+                    "conversation prefix lineage is not a strict parent extension: "
+                    f"{_trace_field(request, 'prefix_group')}"
+                )
+        for failed_group, retry_group in (
+            ("agent-search-failed", "agent-search-failed-retry"),
+            ("agent-deploy-failed", "agent-deploy-failed-retry"),
+        ):
+            if failed_group not in prefix_members or retry_group not in prefix_members:
+                errors.append(
+                    f"agent failure/retry lineage is incomplete: {failed_group}"
+                )
+                continue
+            if first_group_positions[failed_group] >= first_group_positions[retry_group]:
+                errors.append(
+                    f"agent retry precedes its failure: {failed_group} -> {retry_group}"
+                )
+    lineage_validated = False
+    if isinstance(prefix_lineage, dict):
+        lineage_validated = True
+        for scope_name, expected_members in (
+            ("families", family_members),
+            ("parents", parent_members),
+        ):
+            scope = prefix_lineage.get(scope_name)
+            if not isinstance(scope, dict) or set(scope) != set(expected_members):
+                errors.append(f"formal v3 {scope_name} lineage identities disagree")
+                continue
+            for identity, grouped in expected_members.items():
+                entry = scope.get(identity)
+                expected_groups = sorted(
+                    {str(_trace_field(item, "prefix_group")) for item in grouped}
+                )
+                if (
+                    not isinstance(entry, dict)
+                    or entry.get("prefix_groups") != expected_groups
+                    or not isinstance(entry.get("shared_prefix_tokens"), int)
+                    or entry.get("shared_prefix_tokens", 0) <= 0
+                    or len(str(entry.get("shared_prefix_token_ids_sha256", ""))) != 64
+                ):
+                    errors.append(
+                        f"formal v3 {scope_name} lineage mismatch: {identity}"
+                    )
+
+    working_set_epochs: dict[str, dict[str, Any]] = {}
+    for phase in FORMAL_V3_PHASES:
+        epoch_rows = [
+            request
+            for request in coverable
+            if _trace_field(request, "phase") == phase
+        ]
+        working_set_epochs[phase] = {
+            "request_count": len(epoch_rows),
+            "unique_full_prefix_units": len(
+                {str(_trace_field(item, "prefix_group")) for item in epoch_rows}
+            ),
+            "reused_full_prefix_units": sum(
+                1
+                for group in {
+                    str(_trace_field(item, "prefix_group")) for item in epoch_rows
+                }
+                if len(prefix_members[group]) > 1
+            ),
+            "pressure_class": (
+                str(_trace_field(epoch_rows[0], "pressure_class"))
+                if epoch_rows
+                else ""
+            ),
+        }
+
+    def normalized_topology(scenario: str) -> str:
+        rows = [
+            request
+            for request in coverable
+            if str(_trace_field(request, "scenario")) == scenario
+        ]
+
+        def identities(field: str) -> dict[str, int]:
+            result: dict[str, int] = {}
+            for row in rows:
+                value = str(_trace_field(row, field))
+                result.setdefault(value, len(result))
+            return result
+
+        groups = identities("prefix_group")
+        families = identities("prefix_family")
+        parents = identities("parent_prefix_group")
+        tenants = identities("tenant_id")
+        sessions = identities("session_id")
+        encoded = []
+        for row in rows:
+            group = str(_trace_field(row, "prefix_group"))
+            parent = str(_trace_field(row, "parent_prefix_group"))
+            encoded.append(
+                (
+                    str(_trace_field(row, "phase")),
+                    str(_trace_field(row, "workload_role")),
+                    groups[group],
+                    families[str(_trace_field(row, "prefix_family"))],
+                    (
+                        "member",
+                        groups[parent],
+                    )
+                    if parent in groups
+                    else ("external", parents[parent]),
+                    tenants[str(_trace_field(row, "tenant_id"))],
+                    sessions[str(_trace_field(row, "session_id"))],
+                    str(_trace_field(row, "interference_class")),
+                    str(_trace_field(row, "reuse_intent")),
+                    str(_trace_field(row, "sharing_scope")),
+                )
+            )
+        return hashlib.sha256(
+            json.dumps(encoded, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+
+    topology_signatures = {
+        scenario: normalized_topology(scenario)
+        for scenario in FORMAL_V3_SCENARIOS
+    }
+    if len(set(topology_signatures.values())) != len(FORMAL_V3_SCENARIOS):
+        errors.append(
+            "formal v3 scenarios contain label-only isomorphic state machines"
+        )
+    migration_scales = {
+        float(_trace_field(request, "arrival_scale"))
+        for request in coverable
+        if _trace_field(request, "scenario") == "cold_hot_migration"
+    }
+    non_migration_scales = {
+        float(_trace_field(request, "arrival_scale"))
+        for request in coverable
+        if _trace_field(request, "scenario") != "cold_hot_migration"
+    }
+    if len(migration_scales) <= 1 or non_migration_scales != {1.0}:
+        errors.append("formal v3 migration arrival-pressure mechanism is not distinct")
+
+    return {
+        "contract": "scenario-adaptive-v3",
+        "scenario_specific": not errors,
+        "expected_request_count": FORMAL_V3_REQUEST_COUNT,
+        "request_count": len(requests),
+        "scenario_mechanisms": dict(FORMAL_V3_MECHANISMS),
+        "phase_scenario_cells": cell_summaries,
+        "scenario_primary_signatures": dict(
+            sorted(scenario_primary_groups.items())
+        ),
+        "scenario_topology_sha256": dict(sorted(topology_signatures.items())),
+        "exact_validation_pair_count": exact_pair_count,
+        "cold_noise_singleton_count": noise_singleton_count,
+        "eligible_reuse_request_count": eligible_reuse_count,
+        "partial_reuse_request_count": partial_reuse_count,
+        "probe_contracts": probe_contracts,
+        "working_set_contract": {
+            "unit": "unique_full_logical_prefix_before_runtime_geometry",
+            "epochs": working_set_epochs,
+            "runtime_calibration_required": True,
+            "actual_capacity_claim_eligible": False,
+        },
+        "mechanism_counts": dict(sorted(mechanism_counts.items())),
+        "pressure_epoch_counts": dict(sorted(pressure_epoch_counts.items())),
+        "multi_tenant": {
+            "cross_tenant_private_prefix_groups": cross_tenant_prefix_groups,
+            "cross_tenant_private_parents": cross_tenant_private_parents,
+            "public_family": "multi_tenant-platform",
+        },
+        "prefix_lineage_validated": lineage_validated,
+        "prefix_catalog_sha256": (
+            hashlib.sha256(
+                json.dumps(
+                    prefix_catalog,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            if isinstance(prefix_catalog, dict)
+            else ""
+        ),
+        "prefix_lineage_sha256": (
+            hashlib.sha256(
+                json.dumps(
+                    prefix_lineage,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest()
+            if isinstance(prefix_lineage, dict)
+            else ""
+        ),
+        "errors": errors,
+    }
+
+
+def validate_formal_v3_trace(
+    requests: list[TraceRequest] | list[dict[str, Any]],
+    *,
+    prefix_catalog: dict[str, Any] | None = None,
+    prefix_lineage: dict[str, Any] | None = None,
+    require_catalogs: bool = False,
+) -> dict[str, Any]:
+    coverage = formal_v3_coverage(
+        requests,
+        prefix_catalog=prefix_catalog,
+        prefix_lineage=prefix_lineage,
+        require_catalogs=require_catalogs,
+    )
+    if not coverage["scenario_specific"]:
+        raise ValueError(
+            "scenario-specific trace v3 coverage failed: "
+            + "; ".join(coverage["errors"])
+        )
+    return coverage
+
+
+def formal_v3_state_machine_contract() -> dict[str, Any]:
+    """Return the canonical manifest identity for the v3 state-machine layout."""
+    return {
+        "phases": list(FORMAL_V3_PHASES),
+        "scenario_mechanisms": dict(FORMAL_V3_MECHANISMS),
+        "ordering": "phase-major, scenario-major, role-major",
+    }
+
+
+def validate_formal_v3_manifest_contract(
+    manifest: dict[str, Any],
+    coverage: dict[str, Any],
+) -> None:
+    """Fail closed when derived v3 manifest claims disagree with trace rows."""
+    if manifest.get("state_machine") != formal_v3_state_machine_contract():
+        raise ValueError(
+            "formal trace v3 state machine manifest contract disagrees with requests"
+        )
+    if manifest.get("pressure_contract") != coverage.get("working_set_contract"):
+        raise ValueError(
+            "formal trace v3 pressure contract disagrees with validated working set"
+        )
+
+
 def validate_formal_mixed_trace(
     requests: list[TraceRequest] | list[dict[str, Any]],
     *,
     prefix_catalog: dict[str, Any] | None = None,
+    prefix_lineage: dict[str, Any] | None = None,
     require_prefix_catalog: bool = False,
+    trace_schema_version: str | None = None,
 ) -> dict[str, Any]:
     """Raise when a mixed trace is not eligible for a formal benchmark run."""
+    looks_like_v3 = any(
+        _trace_has_field(request, "scenario_mechanism")
+        and _trace_field(request, "scenario_mechanism") != "legacy"
+        for request in requests
+    )
+    if trace_schema_version == TRACE_SCHEMA_VERSION_V3 or looks_like_v3:
+        return validate_formal_v3_trace(
+            requests,
+            prefix_catalog=prefix_catalog,
+            prefix_lineage=prefix_lineage,
+            require_catalogs=require_prefix_catalog,
+        )
     if len(requests) == FORMAL_V2_REQUEST_COUNT or any(
         _trace_has_field(request, "phase")
         and _trace_field(request, "phase") == "recall"
@@ -1794,6 +3369,44 @@ def _build_prefix_catalog(
     return dict(sorted(catalog.items()))
 
 
+def _build_prefix_lineage_catalog(
+    requests: list[TraceRequest],
+    tokenizer: TokenizerLike,
+) -> dict[str, Any]:
+    """Record token-LCP evidence for v3 family and parent sharing scopes."""
+    family_members: dict[str, list[TraceRequest]] = defaultdict(list)
+    parent_members: dict[str, list[TraceRequest]] = defaultdict(list)
+    for request in requests:
+        family_members[request.prefix_family].append(request)
+        parent_members[request.parent_prefix_group].append(request)
+
+    def summarize(
+        members: dict[str, list[TraceRequest]],
+    ) -> dict[str, dict[str, Any]]:
+        summaries: dict[str, dict[str, Any]] = {}
+        for identity, grouped in sorted(members.items()):
+            prefix_by_group: dict[str, str] = {}
+            for request in grouped:
+                prefix_by_group.setdefault(request.prefix_group, request.prefix_text)
+            token_sequences = [
+                _token_ids(tokenizer, text)
+                for text in prefix_by_group.values()
+            ]
+            lcp_tokens = _token_lcp(token_sequences)
+            summaries[identity] = {
+                "prefix_groups": sorted(prefix_by_group),
+                "tenant_ids": sorted({request.tenant_id for request in grouped}),
+                "shared_prefix_tokens": len(lcp_tokens),
+                "shared_prefix_token_ids_sha256": _token_ids_sha256(lcp_tokens),
+            }
+        return summaries
+
+    return {
+        "families": summarize(family_members),
+        "parents": summarize(parent_members),
+    }
+
+
 def build_manifest(
     requests: list[TraceRequest],
     *,
@@ -1806,14 +3419,47 @@ def build_manifest(
     arrival_profile: str = "poisson",
     content_identity: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    if trace_version not in {"v1", "v2"}:
+    if trace_version not in {"v1", "v2", "v3"}:
         raise ValueError(f"unsupported trace version: {trace_version}")
     payload = trace_jsonl_bytes(requests)
     phase_counts = Counter(request.phase for request in requests)
     scenario_counts = Counter(request.scenario for request in requests)
     reuse_counts = Counter(request.expected_reuse_class for request in requests)
     prefix_catalog = _build_prefix_catalog(requests, tokenizer)
-    if trace_version == "v2":
+    prefix_lineage = (
+        _build_prefix_lineage_catalog(requests, tokenizer)
+        if trace_version == "v3"
+        else None
+    )
+    if trace_version == "v3":
+        if workload_scenario != "mixed":
+            raise ValueError(
+                "scenario-specific trace v3 manifest must use workload_scenario=mixed"
+            )
+        coverage = validate_formal_v3_trace(
+            requests,
+            prefix_catalog=prefix_catalog,
+            prefix_lineage=prefix_lineage,
+            require_catalogs=True,
+        )
+        schema_version = MANIFEST_SCHEMA_VERSION_V3
+        trace_schema_version = TRACE_SCHEMA_VERSION_V3
+        arrival_identity = _arrival_profile_identity(
+            requests,
+            profile_id=arrival_profile,
+            request_rate=request_rate,
+            seed=seed,
+            schedule_model="scenario-state-v1",
+        )
+        arrival_process = {
+            "type": arrival_identity["type"],
+            "request_rate": request_rate,
+            "burstiness": arrival_identity["burstiness"],
+            "profile_id": arrival_profile,
+            "schedule_model": "scenario-state-v1",
+        }
+        content = content_identity or SyntheticEngineeringContentAdapter().identity()
+    elif trace_version == "v2":
         if workload_scenario != "mixed":
             raise ValueError("formal trace v2 manifest must use workload_scenario=mixed")
         coverage = validate_formal_v2_trace(
@@ -1883,6 +3529,13 @@ def build_manifest(
         "content": content,
         "trace_sha256": hashlib.sha256(payload).hexdigest(),
     }
+    if prefix_lineage is not None:
+        manifest["prefix_lineage"] = prefix_lineage
+        manifest["state_machine"] = formal_v3_state_machine_contract()
+        manifest["pressure_contract"] = json.loads(
+            json.dumps(coverage["working_set_contract"])
+        )
+        manifest["arrival_segments"] = _arrival_segments(requests)
     if arrival_identity is not None:
         manifest["arrival_profile"] = arrival_identity
     return manifest
@@ -1928,6 +3581,7 @@ def load_trace(path: Path, manifest_path: Path | None = None) -> tuple[list[dict
     expected_schema_pair = {
         MANIFEST_SCHEMA_VERSION: TRACE_SCHEMA_VERSION,
         MANIFEST_SCHEMA_VERSION_V2: TRACE_SCHEMA_VERSION_V2,
+        MANIFEST_SCHEMA_VERSION_V3: TRACE_SCHEMA_VERSION_V3,
     }
     if expected_schema_pair[manifest_schema] != trace_schema:
         raise ValueError("adaptive trace manifest/request schema versions disagree")
@@ -1941,7 +3595,10 @@ def load_trace(path: Path, manifest_path: Path | None = None) -> tuple[list[dict
     except (TypeError, ValueError) as exc:
         raise ValueError(f"trace request schema is invalid: {exc}") from exc
     validate_trace(typed_requests)
-    if manifest_schema == MANIFEST_SCHEMA_VERSION_V2:
+    if manifest_schema in {
+        MANIFEST_SCHEMA_VERSION_V2,
+        MANIFEST_SCHEMA_VERSION_V3,
+    }:
         arrival_profile = manifest.get("arrival_profile")
         validate_v2_arrival_manifest(manifest)
         assert isinstance(arrival_profile, dict)
@@ -1951,6 +3608,11 @@ def load_trace(path: Path, manifest_path: Path | None = None) -> tuple[list[dict
                 profile_id=str(arrival_profile.get("id")),
                 request_rate=float(arrival_profile.get("request_rate")),
                 seed=int(arrival_profile.get("seed")),
+                schedule_model=(
+                    str(arrival_profile.get("schedule_model", "uniform"))
+                    if manifest_schema == MANIFEST_SCHEMA_VERSION_V3
+                    else "uniform"
+                ),
             )
         except (TypeError, ValueError) as exc:
             raise ValueError(
@@ -1958,11 +3620,32 @@ def load_trace(path: Path, manifest_path: Path | None = None) -> tuple[list[dict
             ) from exc
         if arrival_profile != expected_arrival:
             raise ValueError("formal trace v2 arrival profile identity is invalid")
-        coverage = validate_formal_v2_trace(
-            typed_requests,
-            prefix_catalog=manifest.get("prefix_catalog"),
-            require_prefix_catalog=True,
+        coverage = (
+            validate_formal_v3_trace(
+                typed_requests,
+                prefix_catalog=manifest.get("prefix_catalog"),
+                prefix_lineage=manifest.get("prefix_lineage"),
+                require_catalogs=True,
+            )
+            if manifest_schema == MANIFEST_SCHEMA_VERSION_V3
+            else validate_formal_v2_trace(
+                typed_requests,
+                prefix_catalog=manifest.get("prefix_catalog"),
+                require_prefix_catalog=True,
+            )
         )
+        if (
+            manifest_schema == MANIFEST_SCHEMA_VERSION_V3
+            and manifest.get("arrival_segments") != _arrival_segments(typed_requests)
+        ):
+            raise ValueError("formal trace v3 arrival segments disagree with requests")
+        if manifest_schema == MANIFEST_SCHEMA_VERSION_V3:
+            validate_formal_v3_manifest_contract(manifest, coverage)
         if manifest.get("coverage") != coverage:
-            raise ValueError("formal trace v2 coverage disagrees with its manifest")
+            raise ValueError("formal trace coverage disagrees with its manifest")
     return requests, manifest
+
+
+# Generic names for new callers; legacy aliases remain import-compatible.
+verify_formal_token_lcp = verify_formal_v2_token_lcp
+validate_versioned_arrival_manifest = validate_v2_arrival_manifest

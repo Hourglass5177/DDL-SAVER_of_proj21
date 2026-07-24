@@ -206,18 +206,24 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
   `completed_key_ids`；严格`functional_evidence_gate`除此之外还要求
   `ssd_store_complete`和`ssd_load_complete`的failure count都为0，部分成功不能冒充资格通过。
 
-trace v2结构/连通性候选继续使用v2 schema，当前生成器实现版本为6。生成器先把每条完整prompt拟合到
-目标token数，再对同一`prefix_group`的全部最终prompt token-ID求最长公共前缀（LCP）；最终
-`prefix_tokens`取声明prefix上限与该LCP长度的较小值，`suffix_tokens`补足到完整prompt长度。
-catalog按group记录`reported_prefix_tokens`、`prompt_lcp_tokens`和
-`prompt_lcp_token_ids_sha256`。不能单独tokenize suffix后相加，也不能只用prefix文本开头检查
-代替token-ID LCP，因为BPE merge可能跨边界。
+trace v2结构/连通性候选继续使用v2 schema且保持旧工件兼容。当前生成器实现版本为7，并新增
+场景特有v3 schema。v3外层仍固定为6场景 × 5 phase × 16角色，但RAG、对话、Agent、代码扫描、
+多租户和冷热迁移分别使用独立状态机；逐请求保存state、reuse intent、family/parent、
+session/tenant、interference/pressure和arrival scale。
+
+生成器先按family→parent→member构造真实层级token prefix，再把完整prompt拟合到目标token数。
+对话turn-1→turn-2→turn-3是严格增长链。每个完整`prefix_group`继续保存
+`reported_prefix_tokens`、`prompt_lcp_tokens`和`prompt_lcp_token_ids_sha256`；v3额外保存每条
+请求与此前同family请求的最大token-ID LCP、来源request ID和SHA，以及family/parent lineage。
+这些是逻辑可复用上界，不是物理命中预测。不能单独tokenize suffix后相加，也不能只用prefix
+文本开头检查代替token-ID LCP，因为BPE merge可能跨边界。
 每个manifest只冻结一个arrival profile及其`arrival_profile.offsets_sha256`；三种profile需要
 分别物化为三个独立bundle，不能在同一manifest中事后切换。
 
 competition入口必须用当次`--model-path`在本地重新加载tokenizer，先要求其identity与
 manifest tokenizer identity完全一致，再重新tokenize全部prompt、计算每组LCP并核对上述
-catalog字段。结果写入`token_lcp_verification`；只有`verified=true`才能进入正式运行。
+catalog字段。v3还必须重算eligible reuse来源和prefix lineage。结果写入
+`token_lcp_verification`；只有基础、eligible reuse和lineage均verified才能进入运行。
 结构coverage和prefix文本检查不能替代这一步，tokenizer identity或任何LCP证据不一致都拒绝。
 verification后入口再次读取manifest并比较完整对象，而非只比较trace SHA，防止校验期间
 catalog、tokenizer或LCP字段变化后验证结果与实际回放工件脱钩。
@@ -236,7 +242,8 @@ catalog、tokenizer或LCP字段变化后验证结果与实际回放工件脱钩�
   当前最终候选仍需最小合并资格，不能写成全部功能已经同提交闭合。
 
 当前没有正式性能、有效上下文扩展、吞吐增幅、在线压缩、多模型、多KV group或多GPU/TP/PP
-结论。现有v2只具备结构、身份和连通性合同；六类场景机制仍需重构。
+结论。v2只具备历史结构/身份/连通性合同；v3已实现六类不同的本地状态机和聚焦合同，但真实
+Qwen3-4B tokenizer、实际KV geometry/容量压力及online/LRU物理分叉仍需原生环境闭合。
 
 ## 第三方边界
 

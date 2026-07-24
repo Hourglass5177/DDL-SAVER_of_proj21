@@ -16,6 +16,7 @@ from src.runtime.adaptive_trace import (  # noqa: E402
     ARRIVAL_PROFILES,
     FORMAL_V2_REQUEST_COUNT,
     FORMAL_V2_SCENARIOS,
+    FORMAL_V3_REQUEST_COUNT,
     SCENARIOS,
     SyntheticEngineeringContentAdapter,
     build_manifest,
@@ -28,7 +29,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-path", required=True)
     parser.add_argument("--output-dir", required=True)
-    parser.add_argument("--trace-version", choices=("v1", "v2"), default="v1")
+    parser.add_argument("--trace-version", choices=("v1", "v2", "v3"), default="v1")
     parser.add_argument(
         "--scenario",
         choices=tuple(dict.fromkeys((*SCENARIOS, *FORMAL_V2_SCENARIOS))),
@@ -44,10 +45,18 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    scenario = args.scenario or ("mixed" if args.trace_version == "v2" else "rag")
+    scenario = args.scenario or (
+        "mixed" if args.trace_version in {"v2", "v3"} else "rag"
+    )
     request_count = args.num_prompts
     if request_count is None:
-        request_count = FORMAL_V2_REQUEST_COUNT if args.trace_version == "v2" else 64
+        request_count = (
+            FORMAL_V3_REQUEST_COUNT
+            if args.trace_version == "v3"
+            else FORMAL_V2_REQUEST_COUNT
+            if args.trace_version == "v2"
+            else 64
+        )
 
     from transformers import AutoTokenizer
 

@@ -184,8 +184,10 @@ online开销略高，不能形成收益结论。
 
 回放只整体缩放offset，不重新采样。保存请求/响应ID、实际dispatch offset和最大lag。
 
-现有v2六个场景主要使用同一A→B→A角色布局，只是结构/连通性候选。下一版必须实现场景特有
-状态机。仍只有策略权重差异而无物理分叉时停止，不增加seed。
+v2六个场景主要使用同一A→B→A角色布局，只保留为结构/连通性候选。v3已加入场景特有状态机、
+层级prefix、eligible token-LCP来源和分段arrival，但本地字段不能自动证明真实容量压力。
+必须用实际tokenizer/KV geometry重算，并按scenario/state/probe归属权威物理完成事件。仍只有
+策略权重差异而无victim或probe恢复分叉时停止，不增加seed。
 
 ## 12. 指标和Scorecard
 

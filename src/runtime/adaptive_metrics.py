@@ -63,10 +63,20 @@ def _build_reuse_ledger(
             int(input_lens[index]) if index < len(input_lens) else None
         )
         expected_reuse_class = str(request.get("expected_reuse_class") or "")
+        logical_reuse_eligible_tokens = int(
+            request.get("eligible_reuse_tokens", 0) or 0
+        )
         row = {
             "request_id": str(request.get("request_id") or f"index-{index}"),
             "expected_reuse_class": expected_reuse_class,
             "eligible_tokens": eligible_tokens,
+            "logical_reuse_eligible_tokens": logical_reuse_eligible_tokens,
+            "logical_reuse_source_request_id": str(
+                request.get("reuse_source_request_id") or ""
+            ),
+            "logical_reuse_lcp_token_ids_sha256": str(
+                request.get("reuse_lcp_token_ids_sha256") or ""
+            ),
             "apc_api_cached_tokens": None,
             "apc_api_cached_tokens_valid": False,
             "apc_api_cached_tokens_unavailable_reason": (
@@ -87,6 +97,16 @@ def _build_reuse_ledger(
         if expected_reuse_class not in {"cold", "shared_prefix"}:
             invalid_reasons.append(
                 f"{row['request_id']} has unsupported expected_reuse_class"
+            )
+        if (
+            logical_reuse_eligible_tokens < 0
+            or (
+                eligible_tokens is not None
+                and logical_reuse_eligible_tokens > eligible_tokens
+            )
+        ):
+            invalid_reasons.append(
+                f"{row['request_id']} has invalid logical reuse eligibility"
             )
         if cached_array_aligned:
             value = cached_raw[index]
@@ -147,6 +167,9 @@ def _build_reuse_ledger(
                         for reuse_class in {row["expected_reuse_class"] for row in rows}
                     }.items()
                 )
+            ),
+            "logical_reuse_eligible_tokens": sum(
+                row["logical_reuse_eligible_tokens"] for row in rows
             ),
             "apc_api_cached_tokens": api_total if api_valid else None,
             "apc_api_cached_tokens_valid": api_valid,
@@ -332,6 +355,7 @@ def _analyze_trace_outputs(
 
     rows: list[dict[str, Any]] = []
     phase_rows: dict[str, list[dict[str, Any]]] = {}
+    scenario_state_rows: dict[str, list[dict[str, Any]]] = {}
     reference_outputs: dict[str, str] = {}
     validation_pairs = 0
     validation_mismatches: list[str] = []
@@ -358,6 +382,14 @@ def _analyze_trace_outputs(
             "phase": request["phase"],
             "prefix_group": request["prefix_group"],
             "expected_reuse_class": request["expected_reuse_class"],
+            "state_id": request.get("state_id", request["phase"]),
+            "scenario_mechanism": request.get("scenario_mechanism", "legacy"),
+            "mechanism_role": request.get("mechanism_role", "legacy"),
+            "prefix_family": request.get("prefix_family", ""),
+            "reuse_intent": request.get("reuse_intent", "legacy"),
+            "eligible_reuse_tokens": int(
+                request.get("eligible_reuse_tokens", 0) or 0
+            ),
             "input_tokens": int(fields["input_lens"][index]),
             "output_tokens": int(fields["output_lens"][index]),
             "ttft_s": ttft_s,
@@ -370,6 +402,14 @@ def _analyze_trace_outputs(
         }
         rows.append(row)
         phase_rows.setdefault(request["phase"], []).append(row)
+        scenario_state_key = "|".join(
+            (
+                str(row["scenario"]),
+                str(row["state_id"]),
+                str(row["reuse_intent"]),
+            )
+        )
+        scenario_state_rows.setdefault(scenario_state_key, []).append(row)
         request_output_sha256[request["request_id"]] = output_digest
         if error:
             error_request_ids.append(str(request["request_id"]))
@@ -387,9 +427,9 @@ def _analyze_trace_outputs(
                 validation_mismatches.append(str(request["request_id"]))
 
     phase_summary: dict[str, Any] = {}
-    for phase, samples in phase_rows.items():
+    def summarize_samples(samples: list[dict[str, Any]]) -> dict[str, Any]:
         successful = [sample for sample in samples if sample["succeeded"]]
-        phase_summary[phase] = {
+        return {
             "request_count": len(samples),
             "completed": len(successful),
             "slo_success_count": sum(sample["slo_ok"] for sample in samples),
@@ -402,6 +442,12 @@ def _analyze_trace_outputs(
                 [sample["e2e_s"] for sample in successful]
             ),
         }
+    for phase, samples in phase_rows.items():
+        phase_summary[phase] = summarize_samples(samples)
+    scenario_state_summary = {
+        key: summarize_samples(samples)
+        for key, samples in scenario_state_rows.items()
+    }
 
     shift_index = next(
         (index for index, row in enumerate(rows) if row["phase"] == "shift"), None
@@ -531,6 +577,7 @@ def _analyze_trace_outputs(
         },
         "reuse_ledger": _build_reuse_ledger(raw, requests),
         "phase_summary": phase_summary,
+        "scenario_state_summary": scenario_state_summary,
         "adaptation": adaptation,
     }
 
@@ -633,8 +680,10 @@ def _policy_events_by_phase(
     """Attribute request-scoped raw policy events to trace phases when possible."""
     root = Path(metrics_root)
     by_phase: dict[str, dict[str, Any]] = {}
+    by_scenario_state: dict[str, dict[str, Any]] = {}
     assigned = 0
     request_scoped_action_events = 0
+    physical_completion_events = 0
     unassigned = 0
     policy_events = 0
     foreign_run_events = 0
@@ -646,11 +695,13 @@ def _policy_events_by_phase(
             "reason": "run-scoped metrics directory is unavailable",
             "assigned_event_count": 0,
             "request_scoped_action_event_count": 0,
+            "physical_completion_event_count": 0,
             "unassigned_event_count": 0,
             "foreign_run_event_count": 0,
             "resolution_counts": {},
             "telemetry_bytes": 0,
             "by_phase": {},
+            "by_scenario_state": {},
         }
     request_index: dict[str, int] = {}
     duplicate_request_ids: set[str] = set()
@@ -671,6 +722,7 @@ def _policy_events_by_phase(
             "reason": "trace request IDs must be non-empty and globally unique",
             "assigned_event_count": 0,
             "request_scoped_action_event_count": 0,
+            "physical_completion_event_count": 0,
             "unassigned_event_count": 0,
             "foreign_run_event_count": 0,
             "resolution_counts": {},
@@ -678,6 +730,7 @@ def _policy_events_by_phase(
             "duplicate_request_ids": sorted(duplicate_request_ids),
             "telemetry_bytes": 0,
             "by_phase": {},
+            "by_scenario_state": {},
         }
     paths = sorted(root.glob(f"{run_id}.*.jsonl"))
     telemetry_bytes = sum(path.stat().st_size for path in paths)
@@ -691,6 +744,7 @@ def _policy_events_by_phase(
             ),
             "assigned_event_count": 0,
             "request_scoped_action_event_count": 0,
+            "physical_completion_event_count": 0,
             "unassigned_event_count": 0,
             "foreign_run_event_count": 0,
             "resolution_counts": {},
@@ -698,6 +752,7 @@ def _policy_events_by_phase(
             "parse_error_count": len(parse_errors),
             "parse_errors": parse_errors,
             "by_phase": {},
+            "by_scenario_state": {},
         }
     for event in events:
         if str(event.get("run_id") or "") != run_id:
@@ -712,10 +767,20 @@ def _policy_events_by_phase(
                 "recompute_profile_observed",
                 "recompute_profile_rejected",
                 "sticky_store_upgrade",
+                "promotion_gpu_load_completed",
             }
         ):
             continue
-        policy_events += 1
+        if (
+            event_name == "promotion_gpu_load_completed"
+            and event.get("success") is not True
+        ):
+            continue
+        is_physical_completion = event_name == "promotion_gpu_load_completed"
+        if is_physical_completion:
+            physical_completion_events += 1
+        else:
+            policy_events += 1
         request_id = str(event.get("request_id") or "")
         index, resolution = _trace_request_match(request_id, request_index)
         resolution_counts[resolution] = resolution_counts.get(resolution, 0) + 1
@@ -737,39 +802,82 @@ def _policy_events_by_phase(
             "sticky_store_upgrade",
         }:
             request_scoped_action_events += event_weight
-        phase = str(requests[index]["phase"])
-        summary = by_phase.setdefault(
-            phase,
-            {
-                "event_counts": {},
-                "reason_counts": {},
-                "action_counts": {},
-                "accepted": 0,
-                "rejected": 0,
-            },
-        )
-        summary["event_counts"][event_name] = (
-            summary["event_counts"].get(event_name, 0) + event_weight
-        )
-        reason = str(event.get("reason") or "")
-        if reason:
-            summary["reason_counts"][reason] = (
-                summary["reason_counts"].get(reason, 0) + event_weight
+        request = requests[index]
+        phase = str(request["phase"])
+        state_key = "|".join(
+            (
+                str(request.get("scenario") or ""),
+                str(request.get("state_id") or phase),
+                str(request.get("reuse_intent") or "legacy"),
             )
-        action = str(event.get("action") or "")
-        if action:
-            summary["action_counts"][action] = (
-                summary["action_counts"].get(action, 0) + event_weight
+        )
+
+        def update_summary(
+            target: dict[str, dict[str, Any]],
+            key: str,
+        ) -> None:
+            summary = target.setdefault(
+                key,
+                {
+                    "event_counts": {},
+                    "reason_counts": {},
+                    "action_counts": {},
+                    "accepted": 0,
+                    "rejected": 0,
+                    "promotion_completed_key_ids": [],
+                    "promotion_completed_logical_positions": [],
+                    "promotion_completed_tokens": 0,
+                },
             )
-        if event.get("accepted") is True:
-            summary["accepted"] += event_weight
-        elif event.get("accepted") is False:
-            summary["rejected"] += event_weight
+            summary["event_counts"][event_name] = (
+                summary["event_counts"].get(event_name, 0) + event_weight
+            )
+            reason = str(event.get("reason") or "")
+            if reason:
+                summary["reason_counts"][reason] = (
+                    summary["reason_counts"].get(reason, 0) + event_weight
+                )
+            action = str(event.get("action") or "")
+            if action:
+                summary["action_counts"][action] = (
+                    summary["action_counts"].get(action, 0) + event_weight
+                )
+            if event.get("accepted") is True:
+                summary["accepted"] += event_weight
+            elif event.get("accepted") is False:
+                summary["rejected"] += event_weight
+            if event_name == "promotion_gpu_load_completed":
+                for key_id in event.get("completed_key_ids") or []:
+                    key_text = str(key_id)
+                    if key_text not in summary["promotion_completed_key_ids"]:
+                        summary["promotion_completed_key_ids"].append(key_text)
+                for position in event.get("completed_logical_positions") or []:
+                    if (
+                        isinstance(position, int)
+                        and not isinstance(position, bool)
+                        and position
+                        not in summary["promotion_completed_logical_positions"]
+                    ):
+                        summary["promotion_completed_logical_positions"].append(
+                            position
+                        )
+                completed_tokens = event.get("tokens", 0)
+                if (
+                    isinstance(completed_tokens, (int, float))
+                    and not isinstance(completed_tokens, bool)
+                    and float(completed_tokens).is_integer()
+                    and completed_tokens >= 0
+                ):
+                    summary["promotion_completed_tokens"] += int(completed_tokens)
+
+        update_summary(by_phase, phase)
+        update_summary(by_scenario_state, state_key)
     return {
         "available": policy_events > 0,
         "reason": "" if policy_events > 0 else "no policy telemetry events were observed",
         "assigned_event_count": assigned,
         "request_scoped_action_event_count": request_scoped_action_events,
+        "physical_completion_event_count": physical_completion_events,
         "unassigned_event_count": unassigned,
         "foreign_run_event_count": foreign_run_events,
         "resolution_counts": resolution_counts,
@@ -778,6 +886,7 @@ def _policy_events_by_phase(
             "events without a stable request_id remain aggregate-only" if unassigned else ""
         ),
         "by_phase": by_phase,
+        "by_scenario_state": by_scenario_state,
     }
 
 

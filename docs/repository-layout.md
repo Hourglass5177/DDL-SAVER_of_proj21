@@ -40,7 +40,7 @@
 | `src/saver/telemetry/` | `main` | JSONL与通用采集工具 |
 | `src/runtime/saver_bench.py` | `main` | 主要功能runner |
 | `src/runtime/saver_ssd_gate.py` | `main` | SSD资格编排 |
-| `src/runtime/adaptive_trace.py` | `main` | trace生成合同；当前v2是连通性候选 |
+| `src/runtime/adaptive_trace.py` | `main` | v1/v2兼容及场景特有v3 trace、lineage与arrival合同 |
 | `src/runtime/adaptive_metrics.py` | `main` | 逐请求、phase、物理reuse和资源分析 |
 | `src/runtime/competition_metrics.py` | `main` | 四项指标scorecard |
 

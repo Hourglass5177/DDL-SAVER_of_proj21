@@ -1,6 +1,7 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-24，分支`gzy`，代码与运行证据基线`0aa8f6b`。本文是项目动态状态的唯一权威入口。
+> 最后核对：2026-07-24，分支`gzy`，代码与运行证据基线`0aa8f6b`；场景trace v3本地候选
+> 位于本文所在提交。本文是项目动态状态的唯一权威入口。
 > 运行结论仍绑定各自代码提交和原始工件；后续纯文档提交不自动继承新的系统证据。
 
 ## 1. 阅读顺序与事实层级
@@ -93,8 +94,30 @@ promotion复验的关键事实：
 - goodput基本相同，在线策略的CPU与迁移开销略高。
 
 因此只能说明学习链真实活动、配对runner可用。不能说明在线策略优于LRU，也不能把权重变化
-当成物理收益。当前v2六类场景仍主要共享同构A→B→A骨架，是连通性候选，不是冻结的正式
-适应性benchmark。
+当成物理收益。v2六类场景仍主要共享同构A→B→A骨架，只保留为兼容的连通性候选。
+
+### 3.4 场景trace v3本地候选
+
+当前工作树新增v3而不改写v2历史语义：
+
+- 480请求外层保持6场景 × 5 phase × 16角色，六场景改为不同状态机；
+- RAG建模热点/相似文档/一次性噪声，conversation使用严格增长turn链，Agent使用共享system
+  prefix和工具分支/失败重试，代码扫描使用repository/directory/file层级，多租户分离公共
+  platform parent和tenant-private member，冷热迁移使用A→B→A和分段arrival scale；
+- 每条请求保存state、reuse intent、family/parent、session/tenant、interference/pressure，
+  以及与此前同family内容的最大token-ID LCP、来源request ID和SHA；
+- manifest保存prefix lineage、状态机、逻辑working-set单位和arrival segments；loader与
+  runner重算catalog/SHA/prompt、state machine、pressure contract和去标签拓扑身份；
+- scenario/state汇总把成功`promotion_gpu_load_completed`的真实`tokens`作为物理完成证据，
+  与策略action计数分离，纯promotion事件不能通过策略归属门禁；
+- 独立审计发现的catalog绑定、conversation因果顺序、Agent自父/重试链、RAG与冷热迁移
+  标签同构及promotion字段/门禁问题均已补回归；相关6个测试文件为175 passed，随后完整
+  `python -m pytest tests/test_saver -q`为740 passed，模块边界、repository hygiene、
+  compileall、相关CLI help、Markdown相对链接和`git diff --check`通过。
+
+上述只证明本地合同。一次Qwen3-1.7B tokenizer尝试因本地文件是Git LFS指针而失败，没有生成
+或采信工件；云端仍必须使用实际Qwen3-4B snapshot重新物化并验证tokenizer/LCP。实际KV
+geometry、CPU/SSD容量压力和online/LRU物理分叉尚未闭合，因此v3仍不是正式性能trace。
 
 ## 4. 未完成与已知风险
 
@@ -103,11 +126,12 @@ promotion复验的关键事实：
 1. 在当前SSD/codec候选提交上重跑restart/corruption三运行门禁，并完成事件、索引和文件
    账本对账（accounting reconciliation）。
 2. 把正式策略配对的资格条件提升为硬门禁：SLO、物理外部恢复、LRU零学习、请求级事件归属。
-3. 设计能让在线策略和LRU产生可解释物理分叉的开发trace；当前低压力同构trace信息不足。
+3. 用云端Qwen3-4B tokenizer物化并复核v3，在实际KV geometry/容量下确认其能产生可归属的
+   候选竞争；本地状态机完成不等于物理分叉已经成立。
 
 ### P1：正式跑分前必须闭合
 
-1. 用场景特有机制重构RAG、多轮对话、Agent、代码扫描、多租户和冷热迁移trace。
+1. 冻结通过真实Qwen3-4B tokenizer、prefix lineage和arrival身份检查的v3物化bundle。
 2. 少量校准working-set压力，确认策略动作、物理淘汰/恢复和重算成本确实分叉。
 3. 对4096及更长上下文的尾延迟风险做定点归因，不能用单次16请求diagnostic定论。
 4. ENOSPC、after-publish、load-cancel、short-write和queue saturation沿用现有安全hook；
@@ -125,18 +149,13 @@ promotion复验的关键事实：
 
 ## 5. 当前唯一任务
 
-先在本地完成“场景特有开发trace + 受控working-set压力”的设计、实现和聚焦验证。随后补齐
-当前候选P0原生功能资格，再运行极少量在线策略/LRU校准点。六类场景至少应分别表达：
+本地v3状态机和聚焦验证已完成，下一条唯一任务是在云端实际Qwen3-4B snapshot上先物化并
+复核tokenizer/LCP/lineage/arrival身份，再补当前候选restart/corruption三运行、事件/索引/
+文件账本对账及受影响最小原生资格。资格闭合后只运行极少量online/LRU working-set校准。
 
-- RAG：热点文档迁移、相似查询共享与一次性噪声；
-- 多轮对话：会话内回访、会话间隔离和旧轮次再激活；
-- Agent：工具分支、失败重试、共享系统前缀和分支回归；
-- 代码扫描：仓库/目录层级局部性、跨文件依赖和扫描顺序变化；
-- 多租户：租户隔离、热点干扰、公平性和冷热租户切换；
-- 冷热迁移：显式A→B→A、变速到达、容量压力和旧热集回访。
-
-校准只有在相同数据面下出现可归属、可解释的策略动作和物理结果差异时才继续。若仍只有
-权重更新而没有物理差异，返回trace/策略设计，不增加seed、不跑正式矩阵。
+校准只有在相同数据面下出现按scenario/state/probe归属、可解释的策略动作和物理结果差异时
+才继续。若仍只有权重更新而没有victim key或probe物理恢复差异，返回trace/策略设计，不增加
+seed、不跑正式矩阵。
 
 ## 6. 暂停项与停止条件
 

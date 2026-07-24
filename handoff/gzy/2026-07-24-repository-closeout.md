@@ -11,6 +11,7 @@
 - 动态状态：[`docs/current-status.md`](../../docs/current-status.md)
 - 状态：正式性能No-Go；最终矩阵、goodput、容量和完整消融冻结
 - 文档收敛提交：本文件所在提交；代码与运行证据基线仍为`0aa8f6b`及上列分层提交
+- 场景trace v3本地候选：本文件所在提交；正式性能仍No-Go
 
 ## 已完成且禁止重复
 
@@ -54,7 +55,9 @@ git diff --check：passed
 - ENOSPC、after-publish、load-cancel、short-write和queue saturation已有安全hook；真实
   crash-phase及after-publish orphan的跨重启reconciliation缺runner-owned hook，报告
   `unsupported/N/A`。
-- 当前v2 trace身份、LCP、arrival和资源合同可用，但六场景主要共享A→B→A结构。
+- v2 trace身份、LCP、arrival和资源合同可用，但六场景共享A→B→A，只保留历史兼容。
+- 当前工作树新增v3六场景状态机、层级prefix/eligible LCP证据、分段arrival和
+  scenario/state级策略/物理promotion归属；本地合同完成不等于云端物理分叉。
 - 首次online/LRU低压力配对只有学习事件差异，没有物理选择或收益差异。
 - 没有正式性能、上下文扩展、吞吐增幅、在线压缩、多模型或多拓扑结论。
 
@@ -73,14 +76,67 @@ manifest文件SHA256：
 [`docs/analysis/2026-07-24-native-closeout-qualification.md`](../../docs/analysis/2026-07-24-native-closeout-qualification.md)。
 云端原工作树曾存在未知脏修改；历史原生运行使用detached clean worktree，禁止覆盖原工作树。
 
+## 场景trace v3本地检查点
+
+实现范围：
+
+- `src/runtime/adaptive_trace.py`：v1/v2兼容不变，新增v3 schema和generator v7；
+- 六场景分别建模文档迁移、严格增长会话turn、工具分支/重试、repository目录层级、
+  public-parent/private-member多租户以及分段到达的冷热迁移；
+- 逐请求保存state、reuse intent、family/parent、session/tenant、pressure/arrival，以及与
+  此前同family内容的最大token-ID LCP、来源request ID和SHA；
+- manifest保存prefix lineage、state machine、working-set逻辑单位和arrival segments；
+- `adaptive_metrics.py`新增scenario/state/reuse intent汇总；成功
+  `promotion_gpu_load_completed`按真实`tokens`计入独立物理完成归属，不再冒充策略action。
+- 独立审计的六项阻断已修复：catalog文本/SHA/prompt绑定、state/pressure fail-closed、
+  conversation父先子后、Agent failed→retry严格扩展、去标签拓扑去同构以及promotion
+  物理/策略门禁分离。
+
+验证：
+
+```text
+python -m pytest \
+  tests/test_saver/test_adaptive_trace.py \
+  tests/test_saver/test_competition_metrics.py \
+  tests/test_saver/test_competition_connectivity.py \
+  tests/test_saver/test_exact_trace_replay.py \
+  tests/test_saver/test_trace_replay_dispatch.py \
+  tests/test_saver/test_trace_pair_diagnostic.py -q
+175 passed
+
+python -m pytest tests/test_saver -q
+740 passed
+
+python scripts/check_module_boundaries.py
+module boundaries: passed
+
+python scripts/check_repository_hygiene.py
+repository hygiene: passed
+
+python -m compileall -q src experiments scripts tests/test_saver
+passed
+
+generate_adaptive_trace.py / run_competition_metrics.py --help
+passed
+
+Markdown相对链接：118 files，81 links，0 broken
+git diff --check：passed
+```
+
+兼容性定点复核继续成功加载现有480请求v2 bundle（trace SHA
+`47c3ccd6aa224e4d34ae76d7ddb9dc766e4a42a000d78acdec19888259645a7d`）及两份80请求v1
+bundle；v3没有改写历史schema语义。
+
+本地尝试用Qwen3-1.7B缓存只加载tokenizer物化4096-token v3时，发现`tokenizer.json`为Git LFS
+指针并由`AutoTokenizer(local_files_only=True)`拒绝；没有生成或采信bundle。该模型不是云端
+资格模型，后续必须使用云端实际Qwen3-4B snapshot。
+
 ## 当前唯一任务
 
-重构开发trace，为RAG、多轮对话、Agent、代码扫描、多租户和冷热迁移分别实现真实且不同的
-复用、干扰、分叉和回访机制；加入受控working-set压力，但保留低压力guardrail。随后只运行
-极少量online/LRU校准点。
-
-本地完成trace实现与静态/聚焦验证后，云端校准前先在同一最终候选上补restart/corruption
-三运行、事件/索引/文件账本对账及受影响最小功能资格；资格未闭合则不启动策略校准。
+先完成本地全量/静态验证和独立审计，形成候选提交；然后在云端Qwen3-4B snapshot上重新物化
+v3并复核tokenizer/LCP/lineage/arrival身份。策略校准前，仍须在同一最终候选上补
+restart/corruption三运行、事件/索引/文件账本对账及受影响最小功能资格；资格未闭合则不启动
+策略校准。
 
 校准必须同时满足：
 
@@ -94,8 +150,8 @@ manifest文件SHA256：
 
 ## 后续顺序
 
-1. 本地完成场景特有trace设计、实现和聚焦验证。
-2. 冻结候选，补restart/corruption三运行、事件/索引/文件账本对账及受影响最小原生资格。
+1. 完成本地全量/静态验证、审计并冻结v3候选提交。
+2. 云端Qwen3-4B物化v3，再补restart/corruption三运行、账本对账及最小原生资格。
 3. 极少量online/LRU策略校准；无物理分叉就返回设计。
 4. 通过后做顺序平衡、多seed、SLO边界正式pair。
 5. 书面Go/No-Go通过后解冻四项指标、系统开销、容量和跨connector矩阵。

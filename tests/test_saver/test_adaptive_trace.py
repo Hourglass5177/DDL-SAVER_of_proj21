@@ -9,6 +9,11 @@ from src.runtime.adaptive_trace import (
     FORMAL_V2_REQUEST_COUNT,
     FORMAL_V2_ROLES,
     FORMAL_V2_SCENARIOS,
+    FORMAL_V3_MECHANISMS,
+    FORMAL_V3_PHASES,
+    FORMAL_V3_REQUEST_COUNT,
+    FORMAL_V3_ROLES,
+    FORMAL_V3_SCENARIOS,
     FORMAL_MIXED_REQUEST_COUNT,
     FORMAL_MIXED_ROLES,
     MIXED_SCENARIOS,
@@ -19,11 +24,13 @@ from src.runtime.adaptive_trace import (
     _fit_suffix_to_prompt,
     _reconcile_prefix_token_accounting,
     formal_v2_coverage,
+    formal_v3_coverage,
     formal_mixed_coverage,
     generate_trace,
     load_trace,
     validate_formal_mixed_trace,
     validate_formal_v2_trace,
+    validate_formal_v3_trace,
     verify_formal_v2_token_lcp,
     write_trace_bundle,
 )
@@ -182,6 +189,33 @@ def _formal_v2_trace(seed: int = 42, arrival_profile: str = "poisson"):
         arrival_profile=arrival_profile,
     )
     return requests, manifest
+
+
+def _formal_v3_trace(seed: int = 42, arrival_profile: str = "poisson"):
+    tokenizer = CharacterTokenizer()
+    requests = generate_trace(
+        tokenizer,
+        scenario="mixed",
+        request_count=FORMAL_V3_REQUEST_COUNT,
+        context_len=256,
+        suffix_len=32,
+        output_len=8,
+        request_rate=2.0,
+        seed=seed,
+        trace_version="v3",
+        arrival_profile=arrival_profile,
+    )
+    manifest = build_manifest(
+        requests,
+        tokenizer=tokenizer,
+        workload_scenario="mixed",
+        request_rate=2.0,
+        seed=seed,
+        generator_commit="abc123",
+        trace_version="v3",
+        arrival_profile=arrival_profile,
+    )
+    return tokenizer, requests, manifest
 
 
 def test_trace_is_deterministic_and_covers_all_phases():
@@ -598,3 +632,425 @@ def test_formal_v2_requires_exact_contract_size_and_mixed_scenario():
             seed=42,
             trace_version="v2",
         )
+
+
+def _v3_cells(requests):
+    return {
+        (request.phase, request.scenario, request.workload_role): request
+        for request in requests
+    }
+
+
+def test_formal_v3_generate_build_write_load_and_runtime_lcp_round_trip(tmp_path):
+    tokenizer, requests, manifest = _formal_v3_trace()
+
+    assert len(requests) == FORMAL_V3_REQUEST_COUNT == 480
+    assert manifest["schema_version"] == "saver.adaptive-trace-manifest.v3"
+    assert manifest["trace_schema_version"] == "saver.adaptive-trace.v3"
+    assert manifest["coverage"] == validate_formal_v3_trace(
+        requests,
+        prefix_catalog=manifest["prefix_catalog"],
+        prefix_lineage=manifest["prefix_lineage"],
+        require_catalogs=True,
+    )
+    assert manifest["coverage"] == validate_formal_mixed_trace(
+        requests,
+        prefix_catalog=manifest["prefix_catalog"],
+        prefix_lineage=manifest["prefix_lineage"],
+        require_prefix_catalog=True,
+    )
+
+    trace_path, manifest_path = write_trace_bundle(tmp_path, requests, manifest)
+    loaded, loaded_manifest = load_trace(trace_path, manifest_path)
+
+    assert loaded == [request.to_dict() for request in requests]
+    assert loaded_manifest == manifest
+    evidence = verify_formal_v2_token_lcp(loaded, loaded_manifest, tokenizer)
+    assert evidence["verified"] is True
+    assert evidence["trace_schema_version"] == "saver.adaptive-trace.v3"
+    assert evidence["eligible_reuse_verified"] is True
+    assert evidence["prefix_lineage_verified"] is True
+
+
+def test_formal_v3_six_scenarios_have_distinct_mechanisms_and_phase_states():
+    _, requests, manifest = _formal_v3_trace()
+    cells = _v3_cells(requests)
+    expected_primary_groups = {
+        "rag": (
+            "rag-doc-a",
+            "rag-doc-a",
+            "rag-doc-b",
+            "rag-doc-b",
+            "rag-doc-a",
+        ),
+        "conversation": (
+            "conversation-s0-turn-1",
+            "conversation-s0-turn-2",
+            "conversation-s1-turn-1",
+            "conversation-s1-turn-2",
+            "conversation-s0-turn-3",
+        ),
+        "agent": (
+            "agent-plan-root",
+            "agent-search-failed",
+            "agent-deploy-branch",
+            "agent-deploy-failed",
+            "agent-plan-root",
+        ),
+        "code_scan": (
+            "code_scan-core-scheduler",
+            "code_scan-core-storage",
+            "code_scan-tests-recovery",
+            "code_scan-core-metrics",
+            "code_scan-core-scheduler",
+        ),
+        "multi_tenant": (
+            "multi_tenant-tenant-0-hot-a",
+            "multi_tenant-tenant-0-hot-a",
+            "multi_tenant-tenant-1-hot-b",
+            "multi_tenant-tenant-1-hot-b",
+            "multi_tenant-tenant-0-hot-a",
+        ),
+        "cold_hot_migration": (
+            "cold_hot_migration-set-a",
+            "cold_hot_migration-set-a",
+            "cold_hot_migration-set-b",
+            "cold_hot_migration-set-b",
+            "cold_hot_migration-set-a",
+        ),
+    }
+
+    assert set(FORMAL_V3_SCENARIOS) == set(expected_primary_groups)
+    assert manifest["state_machine"]["scenario_mechanisms"] == FORMAL_V3_MECHANISMS
+    signatures = []
+    for scenario, expected_groups in expected_primary_groups.items():
+        scenario_rows = [request for request in requests if request.scenario == scenario]
+        assert {request.scenario_mechanism for request in scenario_rows} == {
+            FORMAL_V3_MECHANISMS[scenario]
+        }
+        assert {
+            request.workload_role for request in scenario_rows
+        } == set(FORMAL_V3_ROLES)
+        groups = tuple(
+            cells[(phase, scenario, "validation_first")].prefix_group
+            for phase in FORMAL_V3_PHASES
+        )
+        assert groups == expected_groups
+        signatures.append(groups)
+    assert len(set(signatures)) == len(FORMAL_V3_SCENARIOS)
+
+
+def test_formal_v3_rag_conversation_agent_and_code_scan_mechanisms():
+    _, requests, manifest = _formal_v3_trace()
+    cells = _v3_cells(requests)
+
+    rag_warm = cells[("learn", "rag", "warm_reuse_first")]
+    rag_noise = cells[("learn", "rag", "cold_noise_1")]
+    rag_recall = cells[("recall", "rag", "recall_probe")]
+    assert rag_warm.mechanism_role == "similar_document_query:learn"
+    assert rag_warm.prefix_family == "rag-retrieval-corpus"
+    assert rag_noise.mechanism_role == "one_off_document_noise:learn"
+    assert rag_noise.expected_reuse_class == "cold"
+    assert rag_recall.mechanism_role == "displaced_document_recall:recall"
+    assert rag_recall.prefix_group == "rag-doc-b"
+    assert rag_recall.reuse_source_request_id
+
+    conversation_rows = [
+        request for request in requests if request.scenario == "conversation"
+    ]
+    for session_id in {request.session_id for request in conversation_rows}:
+        turns = [
+            request.turn_index
+            for request in conversation_rows
+            if request.session_id == session_id
+        ]
+        assert turns == list(range(len(turns)))
+    old_turn = cells[("recall", "conversation", "recall_probe")]
+    assert old_turn.mechanism_role == "old_turn_reactivation:recall"
+    assert old_turn.prefix_group == "conversation-s1-turn-2"
+    assert old_turn.reuse_source_request_id
+    catalog = manifest["prefix_catalog"]
+    for session in ("s0", "s1"):
+        turn_1 = catalog[f"conversation-{session}-turn-1"]
+        turn_2 = catalog[f"conversation-{session}-turn-2"]
+        turn_3 = catalog[f"conversation-{session}-turn-3"]
+        assert turn_2["text"].startswith(turn_1["text"])
+        assert turn_3["text"].startswith(turn_2["text"])
+        assert (
+            turn_1["reported_prefix_tokens"]
+            < turn_2["reported_prefix_tokens"]
+            < turn_3["reported_prefix_tokens"]
+        )
+
+    agent_rows = [request for request in requests if request.scenario == "agent"]
+    assert {request.prefix_family for request in agent_rows} == {"agent-shared-system"}
+    assert {
+        request.parent_prefix_group for request in agent_rows
+    } >= {"agent-search-failed", "agent-deploy-failed"}
+    assert any("search-failed-retry" in request.state_id for request in agent_rows)
+    assert any("deploy-failed-retry" in request.state_id for request in agent_rows)
+    assert (
+        cells[("recall", "agent", "recall_probe")].mechanism_role
+        == "branch_regression:recall"
+    )
+
+    code_rows = [request for request in requests if request.scenario == "code_scan"]
+    assert {request.prefix_family for request in code_rows} == {
+        "code_scan-repository-alpha"
+    }
+    assert {
+        request.parent_prefix_group for request in code_rows
+    } >= {
+        "code_scan-repository-alpha-core",
+        "code_scan-repository-alpha-tests",
+        "code_scan-repository-alpha-api",
+    }
+    assert (
+        cells[("recall", "code_scan", "recall_probe")].mechanism_role
+        == "cross_file_dependency_revisit:recall"
+    )
+
+
+def test_formal_v3_multi_tenant_keeps_private_prefixes_isolated_and_family_public():
+    _, requests, manifest = _formal_v3_trace()
+    tenant_rows = [
+        request for request in requests if request.scenario == "multi_tenant"
+    ]
+    groups_to_tenants = {}
+    parents_to_tenants = {}
+    for request in tenant_rows:
+        groups_to_tenants.setdefault(request.prefix_group, set()).add(request.tenant_id)
+        parents_to_tenants.setdefault(request.parent_prefix_group, set()).add(
+            request.tenant_id
+        )
+        assert request.sharing_scope == "public_parent_private_member"
+        assert request.prefix_family == "multi_tenant-platform"
+    assert all(len(tenants) == 1 for tenants in groups_to_tenants.values())
+    assert all(len(tenants) == 1 for tenants in parents_to_tenants.values())
+    assert manifest["coverage"]["multi_tenant"] == {
+        "cross_tenant_private_prefix_groups": [],
+        "cross_tenant_private_parents": [],
+        "public_family": "multi_tenant-platform",
+    }
+    assert manifest["prefix_lineage"]["families"]["multi_tenant-platform"][
+        "prefix_groups"
+    ] == sorted(groups_to_tenants)
+
+
+def test_formal_v3_cold_hot_high_burst_is_shaped_but_low_pressure_is_not():
+    _, high_burst_requests, high_burst_manifest = _formal_v3_trace(
+        arrival_profile="high_burst"
+    )
+    _, low_pressure_requests, low_pressure_manifest = _formal_v3_trace(
+        arrival_profile="low_pressure"
+    )
+
+    assert high_burst_manifest["arrival_profile"]["schedule_model"] == (
+        "scenario-state-v1"
+    )
+    assert high_burst_manifest["arrival_profile"]["shaping_applied"] is True
+    assert low_pressure_manifest["arrival_profile"]["shaping_applied"] is False
+    migration_rows = [
+        request
+        for request in high_burst_requests
+        if request.scenario == "cold_hot_migration"
+    ]
+    assert {request.arrival_scale for request in migration_rows} == {
+        0.35,
+        0.55,
+        0.9,
+        1.1,
+        1.6,
+    }
+    assert all(
+        request.arrival_scale == 1.0
+        for request in high_burst_requests
+        if request.scenario != "cold_hot_migration"
+    )
+    assert [request.arrival_offset_ms for request in low_pressure_requests] == [
+        500.0 * (index + 1) for index in range(FORMAL_V3_REQUEST_COUNT)
+    ]
+
+
+def test_formal_v3_eligible_reuse_uses_an_earlier_same_family_source():
+    _, requests, manifest = _formal_v3_trace()
+    positions = {request.request_id: index for index, request in enumerate(requests)}
+    requests_by_id = {request.request_id: request for request in requests}
+
+    for request in requests:
+        if request.eligible_reuse_tokens == 0:
+            assert request.reuse_source_request_id == ""
+            assert request.reuse_lcp_token_ids_sha256 == ""
+            continue
+        source = requests_by_id[request.reuse_source_request_id]
+        assert positions[source.request_id] < positions[request.request_id]
+        assert source.prefix_family == request.prefix_family
+        assert len(request.reuse_lcp_token_ids_sha256) == 64
+
+    evidence = verify_formal_v2_token_lcp(requests, manifest, CharacterTokenizer())
+    assert evidence["eligible_reuse_verified"] is True
+
+
+def test_formal_v3_rejects_state_reuse_source_and_lineage_mutations():
+    _, requests, manifest = _formal_v3_trace()
+
+    state_mutation = [request.to_dict() for request in requests]
+    state_mutation[0]["state_id"] = "tampered-state"
+    with pytest.raises(ValueError, match="state machine"):
+        validate_formal_v3_trace(state_mutation)
+
+    source_mutation = [request.to_dict() for request in requests]
+    for index, request in enumerate(source_mutation):
+        if request["eligible_reuse_tokens"] <= 0:
+            continue
+        unrelated_source = next(
+            (
+                candidate["request_id"]
+                for candidate in source_mutation[:index]
+                if candidate["prefix_family"] != request["prefix_family"]
+            ),
+            None,
+        )
+        if unrelated_source is not None:
+            request["reuse_source_request_id"] = unrelated_source
+            break
+    else:  # pragma: no cover - the v3 contract requires cross-family history.
+        raise AssertionError("v3 trace has no reusable request with prior foreign family")
+    with pytest.raises(ValueError, match="reuse source"):
+        validate_formal_v3_trace(source_mutation)
+
+    lineage_mutation = json.loads(json.dumps(manifest["prefix_lineage"]))
+    rag_family = next(
+        request.prefix_family for request in requests if request.scenario == "rag"
+    )
+    lineage_mutation["families"][rag_family]["shared_prefix_tokens"] = 0
+    with pytest.raises(ValueError, match="lineage"):
+        validate_formal_v3_trace(
+            requests,
+            prefix_catalog=manifest["prefix_catalog"],
+            prefix_lineage=lineage_mutation,
+            require_catalogs=True,
+        )
+    coverage = formal_v3_coverage(
+        requests,
+        prefix_catalog=manifest["prefix_catalog"],
+        prefix_lineage=lineage_mutation,
+        require_catalogs=True,
+    )
+    assert coverage["scenario_specific"] is False
+
+
+def test_formal_v3_catalog_rejects_text_checksum_tampering():
+    _, requests, manifest = _formal_v3_trace()
+
+    text_mutation = json.loads(json.dumps(manifest["prefix_catalog"]))
+    text_mutation["rag-doc-a"]["text"] += " tampered catalog text"
+    with pytest.raises(ValueError, match="prefix catalog"):
+        validate_formal_v3_trace(
+            requests,
+            prefix_catalog=text_mutation,
+            prefix_lineage=manifest["prefix_lineage"],
+            require_catalogs=True,
+        )
+
+
+def test_formal_v3_catalog_rejects_request_sha_tampering():
+    _, requests, manifest = _formal_v3_trace()
+
+    sha_mutation = json.loads(json.dumps(manifest["prefix_catalog"]))
+    sha_mutation["rag-doc-a"]["sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="prefix catalog"):
+        validate_formal_v3_trace(
+            requests,
+            prefix_catalog=sha_mutation,
+            prefix_lineage=manifest["prefix_lineage"],
+            require_catalogs=True,
+        )
+
+
+def test_formal_v3_catalog_rejects_prompt_binding_tampering():
+    _, requests, manifest = _formal_v3_trace()
+
+    prompt_mutation = [request.to_dict() for request in requests]
+    for request in prompt_mutation:
+        if request["prefix_group"] == "rag-doc-a":
+            request["prompt"] = "tampered prompt " + request["prompt"]
+    with pytest.raises(ValueError, match="prompt.*cataloged prefix"):
+        validate_formal_v3_trace(
+            prompt_mutation,
+            prefix_catalog=manifest["prefix_catalog"],
+            prefix_lineage=manifest["prefix_lineage"],
+            require_catalogs=True,
+        )
+
+
+def test_formal_v3_conversation_parent_request_precedes_each_child():
+    _, requests, manifest = _formal_v3_trace()
+    rows = [request for request in requests if request.scenario == "conversation"]
+    first_index_by_group = {}
+    for index, request in enumerate(requests):
+        first_index_by_group.setdefault(request.prefix_group, index)
+
+    children = [request for request in rows if request.parent_prefix_group]
+    assert children
+    for child in children:
+        parent = child.parent_prefix_group
+        assert parent != child.prefix_group
+        assert parent in first_index_by_group
+        assert first_index_by_group[parent] < requests.index(child)
+        parent_entry = manifest["prefix_catalog"][parent]
+        child_entry = manifest["prefix_catalog"][child.prefix_group]
+        assert child_entry["text"].startswith(parent_entry["text"])
+        assert child_entry["reported_prefix_tokens"] > parent_entry[
+            "reported_prefix_tokens"
+        ]
+
+
+def test_formal_v3_agent_parent_and_failed_retry_chain_are_explicit():
+    _, requests, _ = _formal_v3_trace()
+    first_index_by_group = {}
+    for index, request in enumerate(requests):
+        first_index_by_group.setdefault(request.prefix_group, index)
+    agent_rows = [request for request in requests if request.scenario == "agent"]
+
+    assert all(
+        request.parent_prefix_group != request.prefix_group for request in agent_rows
+    )
+    retries = [request for request in agent_rows if "retry" in request.state_id]
+    assert retries
+    for retry in retries:
+        parent = retry.parent_prefix_group
+        assert "failed" in parent
+        assert parent in first_index_by_group
+        assert first_index_by_group[parent] < requests.index(retry)
+
+
+def test_formal_v3_rag_topology_hash_is_invariant_to_bijective_identity_renaming():
+    _, requests, _ = _formal_v3_trace()
+    baseline = formal_v3_coverage(requests)
+    renamed = [request.to_dict() for request in requests]
+    rag_rows = [request for request in renamed if request["scenario"] == "rag"]
+
+    for field in (
+        "prefix_group",
+        "prefix_family",
+        "parent_prefix_group",
+        "tenant_id",
+        "session_id",
+    ):
+        mapping = {
+            value: f"audit-rag-{field}-{index}"
+            for index, value in enumerate(sorted({row[field] for row in rag_rows}))
+        }
+        assert len(mapping) == len(set(mapping.values()))
+        for row in rag_rows:
+            row[field] = mapping[row[field]]
+
+    renamed_coverage = formal_v3_coverage(renamed)
+
+    assert renamed_coverage["scenario_topology_sha256"]["rag"] == baseline[
+        "scenario_topology_sha256"
+    ]["rag"]
+    assert any(
+        "state machine" in error for error in renamed_coverage["errors"]
+    )

@@ -85,10 +85,11 @@ job和终态归零。当前候选缺同提交合并资格时先补这些，不�
 
 ### 4.6 Trace连通性与策略校准
 
-当前v2只能作为结构/连通性候选。低压力connectivity固定trace/arrival，验证身份、LCP、
-正确性、资源和事件归属，不搜索RPS或容量。
+v2只作为历史结构/连通性候选。v3是当前场景特有开发候选；必须先用实际Qwen3-4B tokenizer
+物化并重算exact/family/parent LCP、eligible reuse来源和分段arrival，再做低压力connectivity。
+身份、正确性、资源和归属未闭合时不搜索RPS或容量。
 
-场景特有trace完成后，用相同SAVER数据面运行少量online/LRU校准：
+当前候选通过原生功能资格后，用相同SAVER数据面运行少量online/LRU校准：
 
 ```text
 --saver-policy-pair
@@ -115,8 +116,8 @@ connectivity `passed`不是正式资格；还要审计SLO、两点物理恢复�
 
 ### 5.2 正式场景
 
-下一版trace要分别表达RAG、多轮对话、Agent、代码扫描、多租户和冷热迁移的真实机制，
-而不是只换文本模板。具体合同见[`traces/README.md`](traces/README.md)。
+v3分别表达RAG文档、对话turn链、Agent工具分支、代码目录层级、多租户公私prefix和冷热迁移
+的不同机制，而不是只换文本模板。具体合同见[`traces/README.md`](traces/README.md)。
 
 ### 5.3 压力原则
 
@@ -190,7 +191,8 @@ reference，再验证recovery物理覆盖和同边界正确性。按prefix数量
 回放按物化offset，只允许整体缩放；不能重新采样。请求头/响应头ID、实际dispatch offset和
 最大lag进入硬门禁。
 
-现有v2 480请求工件只证明结构和连通性合同可物化，不能作为最终适应性或性能结论。
+现有v2 480请求工件只证明结构和连通性合同可物化。v3本地合同也不能替代真实tokenizer、
+runtime geometry、物理恢复和策略分叉证据。
 
 ## 9. SSD模式
 

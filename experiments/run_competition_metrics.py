@@ -49,12 +49,15 @@ from src.runtime.artifacts import (
 )
 from src.runtime.adaptive_trace import (
     SCENARIOS,
+    TRACE_SCHEMA_VERSION_V2,
+    TRACE_SCHEMA_VERSION_V3,
     build_manifest,
     generate_trace,
     load_trace,
     validate_formal_mixed_trace,
-    verify_formal_v2_token_lcp,
-    validate_v2_arrival_manifest,
+    validate_formal_v3_manifest_contract,
+    verify_formal_token_lcp,
+    validate_versioned_arrival_manifest,
     write_trace_bundle,
 )
 from src.runtime.competition_metrics import (
@@ -167,7 +170,10 @@ def _prepare_trace(args: argparse.Namespace, root: Path) -> tuple[Path, dict[str
                 "trace request lengths do not match the formal configuration: "
                 + ", ".join(incompatible[:5])
             )
-        if manifest.get("trace_schema_version") == "saver.adaptive-trace.v2":
+        if manifest.get("trace_schema_version") in {
+            TRACE_SCHEMA_VERSION_V2,
+            TRACE_SCHEMA_VERSION_V3,
+        }:
             from transformers import AutoTokenizer
 
             tokenizer = AutoTokenizer.from_pretrained(
@@ -175,7 +181,7 @@ def _prepare_trace(args: argparse.Namespace, root: Path) -> tuple[Path, dict[str
                 trust_remote_code=True,
                 local_files_only=True,
             )
-            args._trace_token_lcp_verification = verify_formal_v2_token_lcp(
+            args._trace_token_lcp_verification = verify_formal_token_lcp(
                 requests,
                 manifest,
                 tokenizer,
@@ -230,7 +236,9 @@ def _validate_trace_contract(
     coverage = validate_formal_mixed_trace(
         requests,
         prefix_catalog=manifest.get("prefix_catalog"),
+        prefix_lineage=manifest.get("prefix_lineage"),
         require_prefix_catalog=True,
+        trace_schema_version=str(manifest.get("trace_schema_version", "")),
     )
     recorded_coverage = manifest.get("coverage")
     if recorded_coverage != coverage:
@@ -238,15 +246,26 @@ def _validate_trace_contract(
             "formal mixed trace manifest is missing or disagrees with the "
             "validated composition coverage"
         )
+    if manifest.get("trace_schema_version") == TRACE_SCHEMA_VERSION_V3:
+        try:
+            validate_formal_v3_manifest_contract(manifest, coverage)
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+    token_lcp = getattr(args, "_trace_token_lcp_verification", None) or {}
+    trace_schema = manifest.get("trace_schema_version")
     if (
-        manifest.get("trace_schema_version") == "saver.adaptive-trace.v2"
-        and (
-            getattr(args, "_trace_token_lcp_verification", None) or {}
-        ).get("verified")
-        is not True
+        trace_schema in {TRACE_SCHEMA_VERSION_V2, TRACE_SCHEMA_VERSION_V3}
+        and token_lcp.get("verified") is not True
     ):
         raise RuntimeError(
-            "formal trace v2 lacks runtime tokenizer-backed token-LCP verification"
+            "formal trace lacks runtime tokenizer-backed token-LCP verification"
+        )
+    if trace_schema == TRACE_SCHEMA_VERSION_V3 and (
+        token_lcp.get("eligible_reuse_verified") is not True
+        or token_lcp.get("prefix_lineage_verified") is not True
+    ):
+        raise RuntimeError(
+            "formal trace v3 lacks runtime eligible-reuse or lineage verification"
         )
 
 
@@ -572,7 +591,7 @@ def _connectivity_evidence(
     mode: str,
     point: dict[str, Any],
 ) -> dict[str, Any]:
-    """Validate one locked-v2 trace point without making a performance claim."""
+    """Validate one locked versioned trace point without making a performance claim."""
     requests = list(getattr(args, "_trace_requests", []) or [])
     manifest = dict(getattr(args, "_trace_manifest", {}) or {})
     trace = point.get("trace", {}) if isinstance(point.get("trace"), dict) else {}
@@ -608,19 +627,27 @@ def _connectivity_evidence(
     token_lcp = getattr(args, "_trace_token_lcp_verification", None) or {}
     arrival_contract_consistent = True
     try:
-        validate_v2_arrival_manifest(manifest)
+        validate_versioned_arrival_manifest(manifest)
     except ValueError:
         arrival_contract_consistent = False
     checks = {
         "point_core_passed": point.get("passed") is True,
-        "trace_schema_v2": (
-            manifest.get("trace_schema_version") == "saver.adaptive-trace.v2"
+        "trace_schema_versioned": (
+            manifest.get("trace_schema_version")
+            in {TRACE_SCHEMA_VERSION_V2, TRACE_SCHEMA_VERSION_V3}
         ),
         "low_pressure_profile": (
             manifest.get("arrival_profile", {}).get("id") == "low_pressure"
         ),
         "arrival_process_matches_profile": arrival_contract_consistent,
         "token_lcp_verified": token_lcp.get("verified") is True,
+        "v3_extended_lcp_verified": (
+            manifest.get("trace_schema_version") != TRACE_SCHEMA_VERSION_V3
+            or (
+                token_lcp.get("eligible_reuse_verified") is True
+                and token_lcp.get("prefix_lineage_verified") is True
+            )
+        ),
         "exact_arrival_replay": replay.get("passed") is True,
         "request_identity": (
             identity.get("available") is True
@@ -1694,7 +1721,7 @@ def _run_saver_policy_pair_connectivity(
     args: argparse.Namespace,
     root: Path,
 ) -> dict[str, Any]:
-    """Run SAVER and its controlled LRU policy on one locked-v2 trace.
+    """Run SAVER and its controlled LRU policy on one locked versioned trace.
 
     This is intentionally a two-point connectivity gate, rather than a
     sustainable-rate search: both policies must replay the manifest's exact
@@ -2437,14 +2464,14 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "run SAVER online policy and controlled SAVER-LRU on the same "
-            "locked-v2 low_pressure trace as a non-performance connectivity pair"
+            "locked versioned low_pressure trace as a non-performance connectivity pair"
         ),
     )
     parser.add_argument(
         "--connectivity-only",
         action="store_true",
         help=(
-            "strict locked-v2 trace connectivity gate: run exactly one mode "
+            "strict locked versioned trace connectivity gate: run exactly one mode "
             "and one point at the manifest arrival rate; no search, comparison, "
             "capacity result, or performance claim"
         ),
@@ -2670,9 +2697,11 @@ def main() -> None:
         if (
             args.connectivity_only
             and trace_manifest.get("trace_schema_version")
-            != "saver.adaptive-trace.v2"
+            not in {TRACE_SCHEMA_VERSION_V2, TRACE_SCHEMA_VERSION_V3}
         ):
-            raise SystemExit("--connectivity-only requires a v2 trace manifest")
+            raise SystemExit(
+                "--connectivity-only requires a v2 or v3 trace manifest"
+            )
         if (
             args.connectivity_only
             and trace_manifest.get("arrival_profile", {}).get("id")
@@ -2750,9 +2779,9 @@ def main() -> None:
             ),
             "method": {
                 "kind": (
-                    "locked-v2-saver-policy-pair-connectivity-only"
+                    "locked-versioned-saver-policy-pair-connectivity-only"
                     if args.saver_policy_pair
-                    else "locked-v2-trace-connectivity-only"
+                    else "locked-versioned-trace-connectivity-only"
                 ),
                 "point_count": connectivity["point_count"],
                 "search_performed": False,

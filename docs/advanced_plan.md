@@ -62,7 +62,7 @@ GPU、CPU和SSD三级KVCache。决赛系统需要：
 
 gzy定义trace/benchmark；ljx审查策略场景；sql协助生成与统计。
 
-现有v2只是结构/连通性候选。新版为六类场景分别建模：
+v2只保留为结构/连通性候选。当前v3本地候选已为六类场景分别建模：
 
 - RAG热点文档、相似查询与一次性噪声；
 - 多轮会话回访、隔离与旧轮次再激活；
@@ -71,8 +71,10 @@ gzy定义trace/benchmark；ljx审查策略场景；sql协助生成与统计。
 - 多租户隔离、干扰、公平性与热点租户切换；
 - 冷热集合A→B→A、变速到达与旧热集回访。
 
-先做少量受控working-set校准。只有online和LRU产生可归属的物理选择差异且低压guardrail
-不过度退化，才进入顺序平衡、多seed和SLO边界正式配对。
+v3还保存token lineage、eligible reuse来源、pressure epoch和分段arrival。先在实际
+Qwen3-4B tokenizer/KV geometry上复核，再做少量受控working-set校准。只有online和LRU产生
+可按scenario/state/probe归属的物理选择差异且低压guardrail不过度退化，才进入顺序平衡、
+多seed和SLO边界正式配对。
 
 ### WP3 在线策略
 
@@ -127,8 +129,8 @@ native传输fallback只证明传输选择，不证明整个SAVER多拓扑支持�
 
 ### B. Trace与策略校准
 
-当前本地任务是构建场景特有开发trace。通过聚焦验证和阶段A云端资格后，少量校准直到出现
-合理物理分叉；失败就返回设计。
+场景特有v3本地实现和聚焦验证已完成。下一步先用云端Qwen3-4B物化并完成阶段A资格，再少量
+校准直到出现合理物理分叉；失败就返回设计。
 
 ### C. 策略/压缩开发
 
