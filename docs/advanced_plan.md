@@ -124,13 +124,15 @@ native传输fallback只证明传输选择，不证明整个SAVER多拓扑支持�
 
 ### A. 最终候选功能闭环
 
-实现侧已完成主要收敛；同提交持久化、故障、并发、partial和MLT最小合并资格仍须在云端
-策略校准前补齐。
+`db87c70`已在单GPU Qwen3-4B上闭合同提交persistence三运行/账本、shared-flight、
+partial-prefix和MLT off/auto/on最小合并资格。真实crash-phase/orphan跨重启、多KV group
+和多拓扑仍未资格化。
 
 ### B. Trace与策略校准
 
-场景特有v3本地实现和聚焦验证已完成。下一步先用云端Qwen3-4B物化并完成阶段A资格，再少量
-校准直到出现合理物理分叉；失败就返回设计。
+场景特有v3已用真实Qwen3-4B tokenizer/KV geometry物化并完成一次固定顺序校准，观察到
+可归属物理恢复分叉，但尚无策略收益结论。书面Go后先补per-request same-boundary payload
+correctness；通过后才进入顺序平衡、多seed和SLO边界。
 
 ### C. 策略/压缩开发
 

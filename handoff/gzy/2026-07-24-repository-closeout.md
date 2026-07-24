@@ -10,12 +10,16 @@
 - 策略配对runner与原生配对：`c0c57cecb258e56d646e275c235133315e4af5ac`
 - 动态状态：[`docs/current-status.md`](../../docs/current-status.md)
 - 状态：正式性能No-Go；最终矩阵、goodput、容量和完整消融冻结
-- 文档收敛提交：本文件所在提交；代码与运行证据基线仍为`0aa8f6b`及上列分层提交
+- 首次文档收敛提交：`0aa8f6b`；后续代码与运行证据由下列分层检查点分别绑定
 - 场景trace v3本地代码候选：`15e6b3b`；正式性能仍No-Go
 - 本轮persistence gate修复前本地/远端HEAD：
   `43df7d46eb9ee692655bc3ade3170bc82656b0d1`
 - 本轮same-boundary fail-closed修复前本地/远端HEAD：
   `923f6687aaa3a6fecb06fec57d59ddb0552f66df`
+- 当前代码检查点：`ec027e959da878b3bbb514e134671cdb71eb7f7d`
+- 当前文档检查点：本文件所在提交
+- 分支同步：本文件提交后`gzy`、`origin/gzy`、`develop`、`origin/develop`四个引用一致；
+  当前切回`gzy`且工作树干净
 
 ## 已完成且禁止重复
 
@@ -50,19 +54,18 @@ git diff --check：passed
 
 ## 当前真实限制
 
-- 原生证据按commit分散，不能写成当前最终候选已完成所有功能资格。
-- `f5c3ea7`对SSD/codec有较大变更，当前候选缺同提交restart/corruption三运行及
-  事件/索引/文件账本对账。
-- `a30b155`修改promotion生命周期，后续只有原失败长trace普通恢复复验；dedicated
-  shared-flight、partial-prefix和MLT strict尚未在最终候选合并闭环。
-- ENOSPC、after-publish、load-cancel、short-write和queue saturation已有安全hook；真实
-  crash-phase及after-publish orphan的跨重启reconciliation缺runner-owned hook，报告
-  `unsupported/N/A`。
-- v2 trace身份、LCP、arrival和资源合同可用，但六场景共享A→B→A，只保留历史兼容。
-- 当前工作树新增v3六场景状态机、层级prefix/eligible LCP证据、分段arrival和
-  scenario/state级策略/物理promotion归属；本地合同完成不等于云端物理分叉。
-- 首次online/LRU低压力配对只有学习事件差异，没有物理选择或收益差异。
-- 没有正式性能、上下文扩展、吞吐增幅、在线压缩、多模型或多拓扑结论。
+- `db87c70`已在同提交闭合Qwen3-4B v3物化、persistence三运行/账本、shared-flight、
+  partial-prefix和MLT off/auto/on最小原生资格；这些仍只是单GPU功能资格。
+- 真实crash-phase及after-publish orphan跨重启reconciliation缺runner-owned hook，继续
+  报告`unsupported/N/A`。
+- v2只保留历史兼容；v3已完成真实tokenizer与一次物理分叉校准，但尚不是顺序平衡、多seed、
+  SLO边界或正式性能trace。
+- 当前480 replay没有per-request same-boundary payload oracle；`ec027e9`只保证正式point
+  对该证据缺失/失败立即停止，没有伪造证据生产能力。
+- 一次固定顺序online/LRU校准出现6个state cell物理恢复分叉，其中5个为`recall_probe`，
+  但aggregate external token相同，不能证明online稳定优于LRU或有goodput收益。
+- eviction victim没有稳定request ID归属；4096+尾延迟仍需定点归因。
+- 没有正式四项指标、系统开销、容量、在线压缩、多模型或多拓扑结论。
 
 ## 原生工件
 
@@ -325,20 +328,34 @@ token归属的physical promotion candidate；证据不可用时正式runner现�
 一个probe”及broad-except/connectivity/diagnostic gate保留的集成回归。当前helper正反例、
 完整相关测试文件和只读调用链审计已确认现实现行为正确。
 
+## `ec027e9`分支同步检查点
+
+- 同步前`gzy`/`origin/gzy`为`ec027e9`，`develop`/`origin/develop`为`7b2dcd3`；
+- `git rev-list --left-right --count develop...gzy`为`0 9`，且
+  `git merge-base --is-ancestor develop gzy`成功，因此没有分叉或冲突；
+- 在`develop`执行`git merge --ff-only gzy`，只把分支指针快进到`ec027e9`，没有生成merge
+  commit或改写历史；
+- `origin/develop`推送成功，随后切回`gzy`；
+- 最终`develop`、`origin/develop`、`gzy`、`origin/gzy`均为
+  `ec027e959da878b3bbb514e134671cdb71eb7f7d`，当前工作树干净；
+- 合并没有产生新代码状态，故不重复132+8、175或740项测试，也没有启动云端实验。
+
 ## 当前唯一任务
 
 `db87c70`的v3物化、persistence三运行/账本、shared-flight、partial-prefix和MLT off/auto/on
 最小原生资格及一次固定顺序online/LRU校准已闭合，并观察到5个`recall_probe`加1个其他
 state cell的物理恢复分叉；正式point的same-boundary fail-closed runner合同也已补齐。
-当前唯一任务是完成本轮独立审计、提交和推送，然后冻结证据并等待书面Go或明确的新开发任务；
-未经Go不实现/运行新的same-boundary云端probe，也不运行顺序平衡、多seed、SLO边界、正式
-goodput、容量搜索、完整消融或跨connector矩阵。正式pair或性能点仍必须先取得per-request
-same-boundary payload correctness；证据不可用、失败或缺失会立即停止。
+`ec027e9`代码检查点已无冲突快进合并并推送到`develop`；本次文档提交后四个本地/远端
+分支引用继续同步为本文件所在提交，当前切回`gzy`且工作树干净。当前唯一任务是冻结证据并
+等待书面Go或明确的新开发任务；未经Go不实现/运行新的same-boundary云端probe，也不运行
+顺序平衡、多seed、SLO边界、正式goodput、容量搜索、完整消融或跨connector矩阵。正式pair
+或性能点仍必须先取得per-request same-boundary payload correctness；证据不可用、失败或
+缺失会立即停止。
 
 ## 后续顺序
 
-1. 维持No-Go，先完成本检查点的独立复核、文档提交和推送。
-2. 只有书面Go后，先补per-request same-boundary payload correctness，再运行顺序平衡、
+1. 维持No-Go并保留当前clean分支检查点，不重复现有资格或校准。
+2. 只有书面Go后，先实现并补per-request same-boundary payload correctness，再运行顺序平衡、
    多seed和SLO边界正式pair；前者不可用或失败立即停止。
 3. 新的书面Go/No-Go通过后，才解冻四项指标、系统开销、容量和跨connector矩阵。
 

@@ -170,8 +170,9 @@ vLLM要求命中prefix全部block同时在CPU primary ready。并发总工作集
 - 按vLLM LRU候选顺序驱逐；
 - 学习事件为0。
 
-online有权重更新只证明学习链活动。首次低压力配对online/LRU物理迁移、命中和goodput相同，
-online开销略高，不能形成收益结论。
+online有权重更新只证明学习链活动。`c0c57ce`首次低压力配对的物理结果相同；`db87c70`
+后续固定顺序v3校准虽出现可归属物理恢复分叉，但aggregate external token相同且没有
+same-boundary正式正确性、顺序平衡、多seed或SLO边界，仍不能形成收益结论。
 
 ## 11. Trace与Arrival
 
@@ -185,9 +186,10 @@ online开销略高，不能形成收益结论。
 回放只整体缩放offset，不重新采样。保存请求/响应ID、实际dispatch offset和最大lag。
 
 v2六个场景主要使用同一A→B→A角色布局，只保留为结构/连通性候选。v3已加入场景特有状态机、
-层级prefix、eligible token-LCP来源和分段arrival，但本地字段不能自动证明真实容量压力。
-必须用实际tokenizer/KV geometry重算，并按scenario/state/probe归属权威物理完成事件。仍只有
-策略权重差异而无victim或probe恢复分叉时停止，不增加seed。
+层级prefix、eligible token-LCP来源和分段arrival；`db87c70`已用实际tokenizer/KV geometry
+重算并观察到按scenario/state/probe归属的物理恢复分叉。该单次校准仍不能替代
+per-request same-boundary正确性、顺序平衡、多seed或SLO边界；只有权重差异而无物理分叉时
+仍应停止且不增加seed。
 
 ## 12. 指标和Scorecard
 

@@ -1,8 +1,9 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-24，分支`gzy`；本轮same-boundary fail-closed修复前本地HEAD与
-> `origin/gzy`均为`923f668`。代码与运行证据基线仍为`0aa8f6b`，场景trace v3本地代码候选为
-> `15e6b3b`。本文是项目动态状态的唯一权威入口。
+> 最后核对：2026-07-24，当前分支`gzy`、工作树干净；本文档检查点完成后，`gzy`、
+> `origin/gzy`、`develop`和`origin/develop`同步为本文所在提交。当前代码检查点为
+> `ec027e9`，原生合并资格绑定`db87c70`，场景trace v3代码候选起点为`15e6b3b`。
+> 本文是项目动态状态的唯一权威入口。
 > 运行结论仍绑定各自代码提交和原始工件；后续纯文档提交不自动继承新的系统证据。
 
 ## 1. 阅读顺序与事实层级
@@ -73,7 +74,8 @@ Ghost追踪 + 在线乘法权重 / 确定性LRU
 | short-write、queue saturation、native-copy三级恢复、MLT分类/严格功能 | `f5c3ea7` | 通过；`auto`在当次环境因MLT/native=1.527回退native，`on`严格双向功能通过 |
 | promotion约30秒固定等待修复 | `7b2dcd3`，含`a30b155` | 同一480请求trace通过，queue p95从约30秒降为1.198 ms |
 | 在线策略/LRU同数据面配对入口 | `c0c57ce` | 合同和连通性通过；两者物理结果相同，未证明在线策略收益 |
-| restart/corruption三运行门禁 | 较早提交 | 有历史证据，但`f5c3ea7`之后SSD/codec变化较大，当前候选尚缺同提交复验 |
+| restart/corruption、shared-flight、partial-prefix、MLT合并资格 | `db87c70` | 同提交原生最小资格通过；真实crash-phase/orphan跨重启仍不支持 |
+| 正式point same-boundary fail-closed | `ec027e9` | runner合同与聚焦测试通过；权威per-request probe仍未实现 |
 
 promotion复验的关键事实：
 
@@ -97,9 +99,9 @@ promotion复验的关键事实：
 因此只能说明学习链真实活动、配对runner可用。不能说明在线策略优于LRU，也不能把权重变化
 当成物理收益。v2六类场景仍主要共享同构A→B→A骨架，只保留为兼容的连通性候选。
 
-### 3.4 场景trace v3本地候选
+### 3.4 场景trace v3候选
 
-当前工作树新增v3而不改写v2历史语义：
+`15e6b3b`起新增v3而不改写v2历史语义：
 
 - 480请求外层保持6场景 × 5 phase × 16角色，六场景改为不同状态机；
 - RAG建模热点/相似文档/一次性噪声，conversation使用严格增长turn链，Agent使用共享system
@@ -116,10 +118,10 @@ promotion复验的关键事实：
   `python -m pytest tests/test_saver -q`为740 passed，模块边界、repository hygiene、
   compileall、相关CLI help、Markdown相对链接和`git diff --check`通过。
 
-上述只证明本地合同。一次Qwen3-1.7B tokenizer尝试因本地文件是Git LFS指针而失败，没有生成
-或采信工件；云端仍必须使用实际Qwen3-4B snapshot重新物化并验证tokenizer/LCP。实际KV
-geometry与CPU/SSD容量压力已在`db87c70`单GPU原生资格和一次固定顺序策略校准中得到开发期
-证据；这仍不是顺序平衡、多seed或SLO边界证据，因此v3仍不是正式性能trace。
+本地阶段只证明了合同；一次Qwen3-1.7B tokenizer尝试因本地文件是Git LFS指针而失败，没有
+生成或采信工件。随后`db87c70`已在云端用实际Qwen3-4B snapshot重新物化并验证
+tokenizer/LCP，实际KV geometry与CPU/SSD容量压力也已取得单GPU原生资格和一次固定顺序策略
+校准的开发期证据；这仍不是顺序平衡、多seed或SLO边界证据，因此v3仍不是正式性能trace。
 
 ### 3.5 Persistence gate本地补强
 
@@ -209,6 +211,17 @@ goodput搜索。当前修复只收紧runner合同，不伪造新证据：
 `tests/test_saver/test_trace_pair_diagnostic.py`为8 passed；新增same-boundary选择集为
 12 passed、120 deselected。没有重跑既有175项trace聚焦或740项全量测试。
 
+### 3.9 分支同步检查点
+
+- `gzy`上的`ec027e9`已推送；
+- `develop`原为`7b2dcd3`且是`gzy`的直接祖先，使用`git merge --ff-only gzy`无冲突快进，
+  没有生成额外merge commit；
+- `origin/develop`已推送到`ec027e9`，随后工作树切回`gzy`；
+- 随后的本次纯文档检查点也按相同顺序同步两个分支；最终四个引用以本文所在提交为准，
+  当前切回`gzy`且工作树干净；
+- 该操作只移动分支引用，没有代码变化，因此没有重复运行132+8、175或740项测试，也没有
+  启动云端实验。
+
 ## 4. 未完成与已知风险
 
 ### P0：本轮物理分叉校准阻断
@@ -241,10 +254,9 @@ goodput搜索。当前修复只收紧runner合同，不伪造新证据：
 ## 5. 当前唯一任务
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准及正式point
-的same-boundary fail-closed runner合同已完成。当前唯一任务是完成本次独立审计、提交和推送，
-随后冻结证据并等待书面Go或明确的新开发任务；在此之前不实现/运行新的same-boundary云端
-probe，也不启动顺序平衡、多seed、SLO边界、正式goodput、容量搜索、完整消融或跨connector
-矩阵。
+的same-boundary fail-closed runner合同均已完成，`gzy`与`develop`也已同步。当前唯一任务是
+冻结证据并等待书面Go或明确的新开发任务；在此之前不实现/运行新的same-boundary云端probe，
+也不启动顺序平衡、多seed、SLO边界、正式goodput、容量搜索、完整消融或跨connector矩阵。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
 `/root/proj21-persistence-db87c70`。资格后数据盘约余1.4 GiB、root overlay约余6.1 GiB，

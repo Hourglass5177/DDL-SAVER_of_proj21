@@ -65,8 +65,9 @@ Ghost追踪 + 在线乘法权重 / 确定性LRU
 称为“Ghost引导的负熵正则乘法权重更新”；历史类名和指标仍含`FTRL`，但不能据此夸大为已经
 证明的完整FTRL-Proximal收益。
 
-在线学习链在原生配对中真实活动，但当前online与LRU物理迁移和命中完全相同，尚未证明
-收益。下一步先改进场景特有trace和受控working-set压力。
+在线学习链在原生配对中真实活动。`db87c70`的一次固定顺序v3校准已观察到可按state/probe
+归属的物理恢复分叉，但aggregate external token相同，尚未证明online稳定优于LRU或有
+goodput收益。
 
 ### 传输与压缩
 
@@ -98,7 +99,8 @@ native是正确行为，不能报告为MLT。native handler fallback也不等于
 | short-write、queue saturation、native-copy三级恢复、MLT分类/严格功能 | `f5c3ea7` | 通过；`auto`当次因1.527倍慢而回退native |
 | promotion固定约30秒等待修复 | `7b2dcd3`，含`a30b155` | 480/480；queue p95 1.198 ms；物理三级恢复保留 |
 | online/LRU配对入口 | `c0c57ce` | 合同通过；物理结果相同，未证明在线收益 |
-| restart/corruption三运行 | 较早提交 | 历史有效；SSD/codec后续变更，当前候选需复验 |
+| v3、persistence、shared/partial与MLT合并资格 | `db87c70` | Qwen3-4B单GPU最小资格通过；一次策略校准有物理分叉但无收益结论 |
+| 正式point同边界正确性门禁 | `ec027e9` | 缺失、失败或错误证据立即停止；权威probe仍未实现 |
 
 本地和原生Linux在`c0c57ce`均为`720 passed`。测试计数只绑定该提交，单元测试不能证明真实
 三级恢复、持久性或性能收益。详细数字和工件见[当前状态](docs/current-status.md)及
@@ -134,10 +136,11 @@ native是正确行为，不能报告为MLT。native handler fallback也不等于
 runner保留带manifest、SHA256、tokenizer/LCP、arrival、phase、tenant、逐请求digest和资源
 归属的v2兼容合同；旧v2的480请求六场景仍共享同构A→B→A，只作历史连通性候选。
 
-当前本地v3候选把RAG、多轮对话、Agent、代码扫描、多租户和冷热迁移实现为六个不同状态机，
+当前v3候选把RAG、多轮对话、Agent、代码扫描、多租户和冷热迁移实现为六个不同状态机，
 并保存层级prefix lineage、逐请求逻辑eligible LCP来源、working-set epoch和分段arrival。
-场景/state级策略与物理promotion事件可归属。v3尚需在云端Qwen3-4B实际tokenizer和KV
-geometry上物化、资格化和做极少量working-set校准；没有可解释物理选择差异就返回设计。
+`db87c70`已用真实Qwen3-4B tokenizer/KV geometry完成物化、最小原生资格和一次低压力
+online/LRU校准，并观察到6个state cell物理恢复分叉。它仍不是正式性能trace：缺少
+per-request same-boundary payload oracle、顺序平衡、多seed和SLO边界证据。
 
 ## 7. 快速开始
 
@@ -188,13 +191,13 @@ smoke只证明启动和基本正确性。三级恢复必须使用压力workload�
 
 ## 8. 当前开发顺序
 
-1. 云端使用实际Qwen3-4B tokenizer物化并复核本地v3候选的LCP/lineage/arrival身份。
-2. 冻结候选，补restart/corruption三运行、事件/索引/文件账本对账及受影响最小原生资格。
-3. 极少量online/LRU校准；无物理分叉就返回设计。
-4. 校准通过后做顺序平衡、多seed、SLO边界正式策略配对。
-5. 通过书面Go/No-Go后解冻四项指标、系统开销、容量和跨connector矩阵。
-6. 再扩展在线压缩、多模型、GPU能力和拓扑。
-7. 三人共同完成可视化、PPT、视频、答辩、AI披露和第三方归属。
+1. 当前保持No-Go并冻结现有`ec027e9`代码与`db87c70`原生证据，不重复已完成资格。
+2. 只有书面Go后，先实现并验证per-request same-boundary payload correctness probe；不可用
+   或失败立即停止。
+3. 前述门禁通过后，才做顺序平衡、多seed和SLO边界正式策略配对。
+4. 新一轮书面Go/No-Go通过后，才解冻四项指标、系统开销、容量和跨connector矩阵。
+5. 再扩展在线压缩、多模型、GPU能力和拓扑。
+6. 三人共同完成可视化、PPT、视频、答辩、AI披露和第三方归属。
 
 详细分工和完成定义见[高级计划](docs/advanced_plan.md)。
 

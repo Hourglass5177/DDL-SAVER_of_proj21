@@ -20,8 +20,10 @@ working-set逻辑单位和分段arrival身份；loader绑定catalog文本/SHA/pr
 pressure合同，runner必须用实际tokenizer重算全部证据。六场景的状态拓扑先移除名称再比较
 group/family/parent/tenant/session等值关系，不能用标签改名冒充不同机制。
 
-当前v3只通过本地确定性/变异/loader聚焦测试。真实Qwen tokenizer、实际KV geometry、
-CPU/SSD容量比例和物理策略分叉尚待原生资格环境闭合，因此仍不是已冻结的正式性能trace。
+当前v3已通过本地确定性/变异/loader聚焦测试，并在`db87c70`使用真实Qwen3-4B tokenizer、
+实际KV geometry和固定资源完成单GPU最小资格及一次online/LRU物理分叉校准。它仍不是正式
+性能trace：当前480 replay缺per-request same-boundary payload oracle，也没有顺序平衡、
+多seed或SLO边界证据。
 
 ## 必须保留的工件字段
 

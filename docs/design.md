@@ -238,12 +238,15 @@ catalog、tokenizer或LCP字段变化后验证结果与实际回放工件脱钩�
   queue p95为1.198 ms，物理三级恢复保留。
 - `c0c57ce`：online/LRU同数据面配对入口和720项本地/原生测试；首次低压力配对物理结果
   相同，未证明在线策略收益。
-- 更早restart/corruption和其他故障结果只对当时提交有效。SSD/codec/promotion后续变化后，
-  当前最终候选仍需最小合并资格，不能写成全部功能已经同提交闭合。
+- `db87c70`：真实Qwen3-4B tokenizer物化v3，并在同提交闭合persistence三运行/账本、
+  shared-flight、partial-prefix和MLT off/auto/on最小原生资格；一次固定顺序校准出现
+  可归属物理恢复分叉，但不证明策略收益。
+- `ec027e9`：正式point对per-request same-boundary正确性证据fail closed；当前runner不会把
+  cross-boundary digest或专项资格冒充本次480请求的payload oracle。
 
 当前没有正式性能、有效上下文扩展、吞吐增幅、在线压缩、多模型、多KV group或多GPU/TP/PP
-结论。v2只具备历史结构/身份/连通性合同；v3已实现六类不同的本地状态机和聚焦合同，但真实
-Qwen3-4B tokenizer、实际KV geometry/容量压力及online/LRU物理分叉仍需原生环境闭合。
+结论。v2只具备历史结构/身份/连通性合同；v3已闭合单GPU原生最小资格和一次开发期物理分叉
+校准，但仍缺权威same-boundary probe、顺序平衡、多seed和SLO边界，不能升级为正式性能trace。
 
 ## 第三方边界
 

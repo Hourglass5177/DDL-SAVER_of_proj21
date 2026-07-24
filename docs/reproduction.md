@@ -146,7 +146,8 @@ D2H/H2D完成事件和相对性能测量。canonical二维`torch.int8`可能只�
 5. 对账事件、索引、文件和quarantine。
 
 跨服务复用前必须固定`PYTHONHASHSEED`并把hash身份写入namespace。随机Python hash只能用于
-run-scoped目录。当前候选的同提交restart/corruption仍是待补资格，不能引用更早工件代替。
+run-scoped目录。`db87c70`已完成同提交restart/corruption三运行及事件/index/文件对账；
+后续候选若改变相关状态机或runner合同，仍须重新取得同提交资格，不能引用更早工件代替。
 
 ### 3.6 故障、并发与partial
 
@@ -313,12 +314,14 @@ Git只提交代码、测试、简洁报告和handoff，不提交大日志。结�
 
 - 主路径当前资格主要是单GPU、单模型、单KV group。
 - `auto`是否选择MLT取决于当次能力和性能；最近资格环境选择native。
-- restart/corruption需要在最终候选重新合并资格。
+- `db87c70`已在当前SSD/codec/promotion语义上重新闭合restart/corruption三运行和最小合并
+  资格；这不覆盖真实crash-phase或多拓扑。
 - ENOSPC、after-publish、load-cancel、short-write和queue saturation已有安全hook；真实
   crash-phase及after-publish orphan的跨重启reconciliation仍没有runner-owned hook。普通
   三运行中的事件/索引/文件账本对账只是accounting reconciliation，不能替代前述故障注入。
-- v2场景机制只保留历史兼容；v3本地状态机已实现，但Qwen3-4B真实tokenizer、实际KV
-  geometry/容量压力和物理策略分叉尚待原生闭合。
+- v2场景机制只保留历史兼容；v3已用真实Qwen3-4B tokenizer/KV geometry完成单GPU最小
+  原生资格和一次物理分叉校准，但仍缺per-request same-boundary correctness、顺序平衡、
+  多seed和SLO边界。
 - 在线策略尚未证明优于LRU，压缩尚未在线接入。
 - 最终性能、容量、四项指标和系统开销矩阵继续冻结。
 
