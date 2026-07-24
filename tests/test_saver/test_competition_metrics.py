@@ -24,6 +24,7 @@ from experiments.run_competition_metrics import (
     _read_capacity_recovery_coverage,
     _server_args,
     _saver_physical_reuse_evidence,
+    _run_saver_policy_pair_connectivity,
     _system_overhead,
     _validate_gate,
     _validate_trace_contract,
@@ -1991,6 +1992,71 @@ def _competition_args(**overrides):
     return Namespace(**values)
 
 
+def _saver_policy_pair_args():
+    return _competition_args(
+        saver_policy_pair=True,
+        _trace_manifest={
+            "trace_sha256": "a" * 64,
+            "trace_schema_version": "saver.adaptive-trace.v2",
+            "arrival_profile": {
+                "id": "low_pressure",
+                "type": "fixed",
+                "request_rate": 0.5,
+            },
+            "arrival_process": {
+                "type": "fixed",
+                "request_rate": 0.5,
+                "burstiness": 1.0,
+                "profile_id": "low_pressure",
+            },
+        },
+        max_dispatch_lag_ms=250.0,
+        ttft_slo_ms=1000.0,
+        e2e_slo_ms=5000.0,
+        slo_success_fraction=0.99,
+        min_achieved_fraction=0.90,
+        suffix_len=128,
+        max_concurrency=16,
+        port_base=19100,
+    )
+
+
+def _pair_connectivity_fixture(
+    policy_args,
+    mode,
+    root,
+    *,
+    passed=True,
+    reason="",
+):
+    identity = {
+        "connector_mode": mode,
+        "policy_mode": policy_args._saver_policy_mode,
+        "ablation": policy_args._saver_policy_ablation,
+        "saver_policy_pair": True,
+        "pair_contract_sha256": policy_args._saver_policy_pair_contract_sha256,
+    }
+    command_path = root / mode / "point" / "command.json"
+    command_path.parent.mkdir(parents=True)
+    command_path.write_text(
+        json.dumps({"policy_identity": identity}), encoding="utf-8"
+    )
+    return {
+        "passed": passed,
+        "reason": reason,
+        "mode": mode,
+        "point_count": 1,
+        "offered_rps": 0.5,
+        "performance_claim_eligible": False,
+        "point": {
+            "passed": passed,
+            "git_commit": "abc123",
+            "git_dirty": False,
+            "policy_identity": identity,
+        },
+    }
+
+
 def test_capacity_command_uses_run_scoped_ssd_by_default(tmp_path):
     args = _competition_args()
 
@@ -2023,6 +2089,249 @@ def test_throughput_server_uses_run_scoped_ssd_by_default(tmp_path):
     assert server.promotion_queue_safety_factor == 2.0
     assert server.promotion_max_waiters == 64
     assert server.disable_chunked_prefill is False
+
+
+def test_throughput_server_forwards_controlled_lru_policy_ablation(tmp_path):
+    server = _server_args(
+        _competition_args(
+            _saver_policy_mode="lru",
+            _saver_policy_ablation="no_ghost_ftrl",
+        ),
+        "saver-offload",
+        tmp_path,
+        19000,
+    )
+
+    assert server.ablation == "no_ghost_ftrl"
+
+
+def test_saver_policy_pair_runs_only_policy_variants_on_one_contract(
+    monkeypatch, tmp_path
+):
+    args = _saver_policy_pair_args()
+    calls = []
+
+    def fake_run_connectivity(policy_args, mode, root):
+        calls.append((policy_args, mode, root))
+        return _pair_connectivity_fixture(policy_args, mode, root)
+
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.run_connectivity",
+        fake_run_connectivity,
+    )
+
+    result = _run_saver_policy_pair_connectivity(args, tmp_path / "connectivity")
+
+    assert result["passed"] is True
+    assert result["schema_version"] == "saver.saver-policy-pair-connectivity-run.v1"
+    assert result["performance_claim_eligible"] is False
+    assert result["cross_connector_comparison_performed"] is False
+    assert list(result["policies"]) == ["saver", "lru"]
+    assert [mode for _args, mode, _root in calls] == [
+        "saver-offload",
+        "saver-offload",
+    ]
+    assert [
+        call_args._saver_policy_ablation for call_args, _mode, _root in calls
+    ] == [None, "no_ghost_ftrl"]
+    assert [
+        call_args._saver_policy_mode for call_args, _mode, _root in calls
+    ] == ["saver", "lru"]
+    assert result["policies"]["saver"]["policy_identity"] == {
+        "connector_mode": "saver-offload",
+        "policy_mode": "saver",
+        "ablation": None,
+        "saver_policy_pair": True,
+        "pair_contract_sha256": result["policy_pair"]["shared_contract_sha256"],
+    }
+    assert result["policies"]["lru"]["policy_identity"]["policy_mode"] == "lru"
+    assert result["policies"]["lru"]["policy_identity"]["ablation"] == (
+        "no_ghost_ftrl"
+    )
+    assert result["policy_pair"]["pairing_checks"] == {
+        "exact_policy_variants": True,
+        "same_connector_mode": True,
+        "same_pair_contract": True,
+        "all_points_performance_claim_ineligible": True,
+        "same_clean_point_commit": True,
+        "point_policy_identity_matches_selector": True,
+        "command_policy_identity_matches_selector": True,
+        "policy_selector_only_difference": True,
+        "no_cross_connector_comparison": True,
+        "performance_claim_ineligible": True,
+    }
+    assert result["policy_pair"]["shared_contract"]["arrival"] == {
+        "offered_rps": 0.5,
+        "offsets_rescaled": False,
+        "max_dispatch_lag_ms": 250.0,
+    }
+    assert result["policy_pair"]["shared_contract"]["slo"] == {
+        "ttft_slo_ms": 1000.0,
+        "e2e_slo_ms": 5000.0,
+        "slo_success_fraction": 0.99,
+        "min_achieved_fraction": 0.90,
+    }
+    assert result["policy_pair"]["actual_commit_evidence"] == {
+        "common_git_commit": "abc123",
+        "by_policy": {
+            "saver": {"git_commit": "abc123", "git_dirty": False},
+            "lru": {"git_commit": "abc123", "git_dirty": False},
+        },
+    }
+
+
+def test_saver_policy_pair_preserves_lru_result_after_saver_point_failure(
+    monkeypatch, tmp_path
+):
+    args = _saver_policy_pair_args()
+    calls = []
+
+    def fake_run_connectivity(policy_args, mode, root):
+        calls.append(policy_args._saver_policy_mode)
+        if policy_args._saver_policy_mode == "saver":
+            return _pair_connectivity_fixture(
+                policy_args,
+                mode,
+                root,
+                passed=False,
+                reason="SAVER point failed",
+            )
+        return _pair_connectivity_fixture(policy_args, mode, root)
+
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.run_connectivity",
+        fake_run_connectivity,
+    )
+
+    result = _run_saver_policy_pair_connectivity(args, tmp_path / "connectivity")
+
+    assert calls == ["saver", "lru"]
+    assert result["passed"] is False
+    assert "saver: SAVER point failed" in result["reason"]
+    assert result["policies"]["saver"]["connectivity"]["passed"] is False
+    assert result["policies"]["lru"]["connectivity"]["passed"] is True
+    assert result["policies"]["lru"]["actual_point_evidence"][
+        "policy_identity"
+    ]["policy_mode"] == "lru"
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "message"),
+    [
+        (
+            [],
+            "--saver-policy-pair requires --connectivity-only",
+        ),
+        (
+            [
+                "--connectivity-only",
+                "--phase",
+                "throughput",
+                "--modes",
+                "native",
+            ],
+            "requires exactly --modes saver-offload",
+        ),
+        (
+            ["--connectivity-only", "--diagnostic", "--modes", "saver-offload"],
+            "--connectivity-only cannot be combined with --diagnostic",
+        ),
+    ],
+)
+def test_saver_policy_pair_rejects_any_nonpaired_benchmark_shape(
+    monkeypatch, tmp_path, extra_args, message
+):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_competition_metrics.py",
+            "--model-path",
+            "/model",
+            "--output-root",
+            str(tmp_path / "result"),
+            "--saver-policy-pair",
+            "--trace-path",
+            str(tmp_path / "locked-v2.jsonl"),
+            *extra_args,
+        ],
+    )
+
+    with pytest.raises(SystemExit, match=message):
+        main()
+
+
+def test_main_writes_a_nonperformance_saver_policy_pair_report(
+    monkeypatch, tmp_path
+):
+    trace_path = tmp_path / "locked-v2.jsonl"
+    trace_path.write_text("{}\n", encoding="utf-8")
+    manifest = {
+        "trace_schema_version": "saver.adaptive-trace.v2",
+        "arrival_profile": {"id": "low_pressure"},
+    }
+    requests = [{"request_id": "locked-0"}]
+    observed = {}
+
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics._prepare_trace",
+        lambda _args, _root: (trace_path, manifest),
+    )
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.load_trace",
+        lambda _path: (requests, manifest),
+    )
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics._validate_trace_contract",
+        lambda *_args: None,
+    )
+
+    def fake_pair(args, root):
+        observed["mode"] = args._mode_execution_order
+        observed["root"] = root
+        return {
+            "passed": True,
+            "reason": "",
+            "point_count": 2,
+            "performance_claim_eligible": False,
+            "policy_pair": {"kind": "same-saver-data-plane-policy-pair"},
+        }
+
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics._run_saver_policy_pair_connectivity",
+        fake_pair,
+    )
+    output_root = tmp_path / "result"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_competition_metrics.py",
+            "--model-path",
+            "/model",
+            "--output-root",
+            str(output_root),
+            "--phase",
+            "throughput",
+            "--connectivity-only",
+            "--saver-policy-pair",
+            "--modes",
+            "saver-offload",
+            "--trace-path",
+            str(trace_path),
+        ],
+    )
+
+    main()
+
+    report = json.loads((output_root / "competition_metrics.json").read_text())
+    assert observed["mode"] == ["saver-offload"]
+    assert observed["root"] == output_root / "connectivity"
+    assert report["schema_version"] == "saver.saver-policy-pair-connectivity.v1"
+    assert report["method"]["cross_connector_comparison_performed"] is False
+    assert report["method"]["performance_claim_eligible"] is False
+    assert report["evidence_status"]["performance_claim_eligible"] is False
+    assert report["policy_pair"] == {"kind": "same-saver-data-plane-policy-pair"}
 
 
 def test_throughput_server_forwards_diagnostic_chunked_prefill_override(tmp_path):

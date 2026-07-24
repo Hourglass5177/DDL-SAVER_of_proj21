@@ -822,7 +822,10 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
         enable_prefix_caching=mode == "apc",
         compression=False,
         compression_config="none",
-        ablation=None,
+        # The formal policy-pair runner selects the controlled LRU path via
+        # this existing SAVER ablation.  Other competition modes deliberately
+        # retain the normal online SAVER policy.
+        ablation=getattr(args, "_saver_policy_ablation", None),
         enable_mlt=False,
         mlt_mode=args.mlt_mode,
         native_cpu_ops=args.native_cpu_ops,
@@ -1246,6 +1249,7 @@ def _run_goodput_point(
     port: int,
 ) -> dict[str, Any]:
     connectivity_only = bool(getattr(args, "connectivity_only", False))
+    policy_identity = _saver_policy_identity(args, mode)
     run_dir.mkdir(parents=True, exist_ok=False)
     server_args = _server_args(args, mode, run_dir, port)
     server = None
@@ -1285,7 +1289,14 @@ def _run_goodput_point(
             vllm_cli=_vllm_cli_command(),
         )
         command_path = run_dir / "command.json"
-        _atomic_json(command_path, {"argv": command, "offered_rps": offered_rps})
+        _atomic_json(
+            command_path,
+            {
+                "argv": command,
+                "offered_rps": offered_rps,
+                "policy_identity": policy_identity,
+            },
+        )
         resource_sampler = _SystemMetricsSampler(
             server.pid, interval_s=args.resource_sample_interval_s
         )
@@ -1446,6 +1457,7 @@ def _run_goodput_point(
                 else "saver.serving-goodput.v2"
             ),
             "mode": mode,
+            "policy_identity": policy_identity,
             "offered_rps": offered_rps,
             "attempt": attempt,
             "passed": passed,
@@ -1491,6 +1503,7 @@ def _run_goodput_point(
                 else "saver.serving-goodput.v2"
             ),
             "mode": mode,
+            "policy_identity": policy_identity,
             "offered_rps": offered_rps,
             "attempt": attempt,
             "passed": False,
@@ -1540,6 +1553,283 @@ def _manifest_request_rate(manifest: dict[str, Any]) -> float:
     return rate
 
 
+_SAVER_POLICY_PAIR_VARIANTS: tuple[tuple[str, str | None], ...] = (
+    ("saver", None),
+    ("lru", "no_ghost_ftrl"),
+)
+
+
+def _saver_policy_identity(args: argparse.Namespace, mode: str) -> dict[str, Any]:
+    """Persist the exact SAVER policy selector used by a benchmark point."""
+    ablation = getattr(args, "_saver_policy_ablation", None)
+    if mode != "saver-offload":
+        return {
+            "connector_mode": mode,
+            "policy_mode": None,
+            "ablation": None,
+            "saver_policy_pair": False,
+        }
+    inferred_policy_mode = "lru" if ablation == "no_ghost_ftrl" else "saver"
+    requested_policy_mode = getattr(args, "_saver_policy_mode", None)
+    if (
+        requested_policy_mode is not None
+        and requested_policy_mode != inferred_policy_mode
+    ):
+        raise ValueError(
+            "SAVER policy identity disagrees with its ablation: "
+            f"policy_mode={requested_policy_mode!r}, ablation={ablation!r}"
+        )
+    return {
+        "connector_mode": mode,
+        "policy_mode": inferred_policy_mode,
+        "ablation": ablation,
+        "saver_policy_pair": bool(getattr(args, "saver_policy_pair", False)),
+        "pair_contract_sha256": getattr(
+            args, "_saver_policy_pair_contract_sha256", None
+        ),
+    }
+
+
+def _saver_policy_pair_contract(args: argparse.Namespace) -> dict[str, Any]:
+    """Freeze every non-policy condition shared by the two SAVER points."""
+    manifest = dict(getattr(args, "_trace_manifest", {}) or {})
+    return {
+        "connector_mode": "saver-offload",
+        "trace": {
+            "sha256": manifest.get("trace_sha256"),
+            "schema_version": manifest.get("trace_schema_version"),
+            "arrival_profile": manifest.get("arrival_profile"),
+            "arrival_process": manifest.get("arrival_process"),
+        },
+        "arrival": {
+            "offered_rps": _manifest_request_rate(manifest),
+            "offsets_rescaled": False,
+            "max_dispatch_lag_ms": args.max_dispatch_lag_ms,
+        },
+        "slo": {
+            "ttft_slo_ms": args.ttft_slo_ms,
+            "e2e_slo_ms": args.e2e_slo_ms,
+            "slo_success_fraction": args.slo_success_fraction,
+            "min_achieved_fraction": args.min_achieved_fraction,
+        },
+        "resources": {
+            "model": args.model,
+            "model_path": args.model_path,
+            "served_model_name": args.served_model_name,
+            "context_len": args.context_len,
+            "suffix_len": args.suffix_len,
+            "output_len": args.output_len,
+            "max_model_len": args.max_model_len,
+            "context_margin": args.context_margin,
+            "gpu_memory_utilization": args.gpu_memory_utilization,
+            "max_num_seqs": args.max_num_seqs,
+            "max_concurrency": args.max_concurrency,
+            "cpu_gb": args.cpu_gb,
+            "ssd_gb": args.ssd_gb,
+            "saver_persistence_mode": args.saver_persistence_mode,
+            "mlt_mode": args.mlt_mode,
+            "native_cpu_ops": args.native_cpu_ops,
+            "mlt_staging_pool_mb": args.mlt_staging_pool_mb,
+            "kv_cache_dtype": args.kv_cache_dtype,
+            "saver_store_admission_mode": args.saver_store_admission_mode,
+            "saver_store_probation_tokens": args.saver_store_probation_tokens,
+            "saver_backing_max_active_requests": (
+                args.saver_backing_max_active_requests
+            ),
+            "saver_backing_max_inflight_jobs": (
+                args.saver_backing_max_inflight_jobs
+            ),
+            "promotion_max_owners": args.promotion_max_owners,
+            "promotion_reserve_ratio": args.promotion_reserve_ratio,
+            "promotion_queue_hard_timeout_s": (
+                args.promotion_queue_hard_timeout_s
+            ),
+            "promotion_queue_safety_factor": (
+                args.promotion_queue_safety_factor
+            ),
+            "promotion_max_waiters": args.promotion_max_waiters,
+            "wsl": args.wsl,
+            "port_base": args.port_base,
+        },
+    }
+
+
+def _policy_pair_contract_sha256(contract: dict[str, Any]) -> str:
+    encoded = json.dumps(contract, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _policy_identity_matches(
+    actual: Any,
+    expected: dict[str, Any],
+) -> bool:
+    """Require a point artifact to retain the selected SAVER policy exactly."""
+    return isinstance(actual, dict) and all(
+        actual.get(field) == value for field, value in expected.items()
+    )
+
+
+def _read_point_command_policy_identity(root: Path) -> dict[str, Any]:
+    """Read the point command's persisted policy selector without raising."""
+    path = root / "saver-offload" / "point" / "command.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return {
+            "path": str(path),
+            "policy_identity": None,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    identity = payload.get("policy_identity") if isinstance(payload, dict) else None
+    return {
+        "path": str(path),
+        "policy_identity": identity if isinstance(identity, dict) else None,
+        "error": "" if isinstance(identity, dict) else "policy_identity is missing",
+    }
+
+
+def _run_saver_policy_pair_connectivity(
+    args: argparse.Namespace,
+    root: Path,
+) -> dict[str, Any]:
+    """Run SAVER and its controlled LRU policy on one locked-v2 trace.
+
+    This is intentionally a two-point connectivity gate, rather than a
+    sustainable-rate search: both policies must replay the manifest's exact
+    arrival plan, and this artifact makes no performance or cross-connector
+    claim.
+    """
+    contract = _saver_policy_pair_contract(args)
+    contract_sha256 = _policy_pair_contract_sha256(contract)
+    # Preserve the shared fingerprint on the base Namespace before copying it
+    # so the two variants differ only in the policy selector below.
+    args._saver_policy_pair_contract_sha256 = contract_sha256
+    policies: dict[str, Any] = {}
+    reasons: list[str] = []
+    variant_differences: dict[str, list[str]] = {}
+    for policy_mode, ablation in _SAVER_POLICY_PAIR_VARIANTS:
+        policy_args = argparse.Namespace(**vars(args))
+        policy_args._saver_policy_mode = policy_mode
+        policy_args._saver_policy_ablation = ablation
+        identity = _saver_policy_identity(policy_args, "saver-offload")
+        differences = sorted(
+            key
+            for key in set(vars(args)) | set(vars(policy_args))
+            if getattr(args, key, None) != getattr(policy_args, key, None)
+        )
+        variant_differences[policy_mode] = differences
+        connectivity = run_connectivity(
+            policy_args,
+            "saver-offload",
+            root / policy_mode,
+        )
+        point = connectivity.get("point")
+        point = point if isinstance(point, dict) else {}
+        command_evidence = _read_point_command_policy_identity(
+            root / policy_mode
+        )
+        policies[policy_mode] = {
+            "policy_identity": identity,
+            "pair_contract_sha256": contract_sha256,
+            "connectivity": connectivity,
+            "actual_point_evidence": {
+                "git_commit": point.get("git_commit"),
+                "git_dirty": point.get("git_dirty"),
+                "policy_identity": point.get("policy_identity"),
+                "command": command_evidence,
+            },
+        }
+        if connectivity.get("passed") is not True:
+            reasons.append(
+                f"{policy_mode}: {connectivity.get('reason') or 'connectivity failed'}"
+            )
+
+    expected_differences = {
+        "saver": ["_saver_policy_mode"],
+        "lru": ["_saver_policy_ablation", "_saver_policy_mode"],
+    }
+    actual_commits = {
+        policy_mode: {
+            "git_commit": entry["actual_point_evidence"]["git_commit"],
+            "git_dirty": entry["actual_point_evidence"]["git_dirty"],
+        }
+        for policy_mode, entry in policies.items()
+    }
+    clean_commits = [
+        record["git_commit"]
+        for record in actual_commits.values()
+        if isinstance(record["git_commit"], str)
+        and bool(record["git_commit"].strip())
+        and record["git_dirty"] is False
+    ]
+    common_commit = (
+        clean_commits[0]
+        if len(clean_commits) == len(_SAVER_POLICY_PAIR_VARIANTS)
+        and len(set(clean_commits)) == 1
+        else None
+    )
+    pairing_checks = {
+        "exact_policy_variants": list(policies) == ["saver", "lru"],
+        "same_connector_mode": all(
+            entry["policy_identity"]["connector_mode"] == "saver-offload"
+            for entry in policies.values()
+        ),
+        "same_pair_contract": all(
+            entry["pair_contract_sha256"] == contract_sha256
+            for entry in policies.values()
+        ),
+        "all_points_performance_claim_ineligible": all(
+            entry["connectivity"].get("performance_claim_eligible") is False
+            for entry in policies.values()
+        ),
+        "same_clean_point_commit": common_commit is not None,
+        "point_policy_identity_matches_selector": all(
+            _policy_identity_matches(
+                entry["actual_point_evidence"]["policy_identity"],
+                entry["policy_identity"],
+            )
+            for entry in policies.values()
+        ),
+        "command_policy_identity_matches_selector": all(
+            _policy_identity_matches(
+                entry["actual_point_evidence"]["command"]["policy_identity"],
+                entry["policy_identity"],
+            )
+            for entry in policies.values()
+        ),
+        "policy_selector_only_difference": (
+            variant_differences == expected_differences
+        ),
+        "no_cross_connector_comparison": True,
+        "performance_claim_ineligible": True,
+    }
+    failed_checks = [name for name, passed in pairing_checks.items() if not passed]
+    if failed_checks:
+        reasons.append("invalid policy-pair contract: " + ", ".join(failed_checks))
+    return {
+        "schema_version": "saver.saver-policy-pair-connectivity-run.v1",
+        "passed": not reasons,
+        "reason": "; ".join(reasons),
+        "point_count": len(policies),
+        "performance_claim_eligible": False,
+        "cross_connector_comparison_performed": False,
+        "policy_pair": {
+            "kind": "same-saver-data-plane-policy-pair",
+            "shared_contract": contract,
+            "shared_contract_sha256": contract_sha256,
+            "variant_differences": variant_differences,
+            "actual_commit_evidence": {
+                "common_git_commit": common_commit,
+                "by_policy": actual_commits,
+            },
+            "pairing_checks": pairing_checks,
+        },
+        "policies": policies,
+    }
+
+
 def run_connectivity(
     args: argparse.Namespace,
     mode: str,
@@ -1567,6 +1857,7 @@ def run_connectivity(
         "passed": evidence["passed"],
         "reason": evidence["reason"],
         "mode": mode,
+        "policy_identity": _saver_policy_identity(args, mode),
         "point_count": 1,
         "offered_rps": offered_rps,
         "arrival_rate_source": "locked_trace_manifest",
@@ -2142,6 +2433,14 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--gate-result", action="append", default=[])
     parser.add_argument("--diagnostic", action="store_true")
     parser.add_argument(
+        "--saver-policy-pair",
+        action="store_true",
+        help=(
+            "run SAVER online policy and controlled SAVER-LRU on the same "
+            "locked-v2 low_pressure trace as a non-performance connectivity pair"
+        ),
+    )
+    parser.add_argument(
         "--connectivity-only",
         action="store_true",
         help=(
@@ -2258,6 +2557,11 @@ def _parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = _parse_args()
+    if args.saver_policy_pair and not args.connectivity_only:
+        raise SystemExit(
+            "--saver-policy-pair requires --connectivity-only; it does not "
+            "run a rate search or make a performance claim"
+        )
     if args.connectivity_only and args.diagnostic:
         raise SystemExit("--connectivity-only cannot be combined with --diagnostic")
     if args.connectivity_only and args.phase != "throughput":
@@ -2320,6 +2624,10 @@ def main() -> None:
     if not args.diagnostic and args.num_warmups != 0:
         raise SystemExit("formal online-adaptation runs require --num-warmups 0")
     modes = _parse_modes(args.modes, diagnostic=args.diagnostic)
+    if args.saver_policy_pair and modes != ["saver-offload"]:
+        raise SystemExit(
+            "--saver-policy-pair requires exactly --modes saver-offload"
+        )
     if args.connectivity_only and len(modes) != 1:
         raise SystemExit("--connectivity-only requires exactly one --modes entry")
     if (
@@ -2425,18 +2733,31 @@ def main() -> None:
     args._saver_recompute_profile = recompute_profile
 
     if args.connectivity_only:
-        connectivity = run_connectivity(
-            args,
-            modes[0],
-            root / "connectivity",
+        connectivity = (
+            _run_saver_policy_pair_connectivity(args, root / "connectivity")
+            if args.saver_policy_pair
+            else run_connectivity(
+                args,
+                modes[0],
+                root / "connectivity",
+            )
         )
         report = {
-            "schema_version": "saver.trace-connectivity.v1",
+            "schema_version": (
+                "saver.saver-policy-pair-connectivity.v1"
+                if args.saver_policy_pair
+                else "saver.trace-connectivity.v1"
+            ),
             "method": {
-                "kind": "locked-v2-trace-connectivity-only",
-                "point_count": 1,
+                "kind": (
+                    "locked-v2-saver-policy-pair-connectivity-only"
+                    if args.saver_policy_pair
+                    else "locked-v2-trace-connectivity-only"
+                ),
+                "point_count": connectivity["point_count"],
                 "search_performed": False,
                 "cross_mode_comparison_performed": False,
+                "cross_connector_comparison_performed": False,
                 "performance_claim_eligible": False,
             },
             "trace": {
@@ -2452,10 +2773,14 @@ def main() -> None:
                 if not key.startswith("_")
             },
             "connectivity": connectivity,
+            "policy_pair": (
+                connectivity.get("policy_pair") if args.saver_policy_pair else None
+            ),
             "evidence_status": {
                 "formal_performance": False,
                 "connectivity_gate": True,
                 "passed": connectivity["passed"],
+                "performance_claim_eligible": False,
                 "native_linux_required": True,
             },
         }
