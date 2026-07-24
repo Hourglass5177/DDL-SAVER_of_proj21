@@ -118,7 +118,8 @@ promotion复验的关键事实：
 
 上述只证明本地合同。一次Qwen3-1.7B tokenizer尝试因本地文件是Git LFS指针而失败，没有生成
 或采信工件；云端仍必须使用实际Qwen3-4B snapshot重新物化并验证tokenizer/LCP。实际KV
-geometry、CPU/SSD容量压力和online/LRU物理分叉尚未闭合，因此v3仍不是正式性能trace。
+geometry与CPU/SSD容量压力已在`db87c70`单GPU原生资格和一次固定顺序策略校准中得到开发期
+证据；这仍不是顺序平衡、多seed或SLO边界证据，因此v3仍不是正式性能trace。
 
 ### 3.5 Persistence gate本地补强
 
@@ -133,21 +134,77 @@ geometry、CPU/SSD容量压力和online/LRU物理分叉尚未闭合，因此v3�
   `git diff --check`通过；最终独立auditor无阻断。v3候选已有的175项聚焦和740项全量没有
   因切换窗口重复运行。
 
+### 3.6 `db87c70`原生合并资格
+
+本地修复提交`db87c70`已推送，云端使用detached clean worktree
+`/root/proj21-persistence-db87c70`完成同提交最小合并资格：
+
+- Qwen3-4B实际snapshot与`Qwen2Tokenizer`物化v3 high-burst bundle：480请求，trace SHA
+  `90323fa7...`，arrival offsets SHA`8cf9a279...`；loader与运行时tokenizer重算确认
+  token-LCP、eligible reuse、family/parent lineage、状态机、pressure和arrival均通过；
+- restart/corruption三运行通过：run1/run2均无`ssd_load_rejected`；run2在首次store前恢复
+  1466个run1 key；run3只有目标checksum rejection和quarantine，93个未损坏causal key形成
+  1376 causal tokens，aggregate external hit为1504；三次均exact；
+- SQLite与`.saver`独立对账均为1466个唯一key/1466个文件，无missing或unindexed文件；
+  persistence gate的1509项MANIFEST SHA全部通过；
+- shared-flight通过：两个consumer共享一个flight，8个key各只物理读取一次，终态归零；
+- partial-prefix通过：127个请求逻辑块只恢复位置0的一个完整块、16 tokens，尾部重算且终态
+  归零；
+- MLT相同4 GiB资源下`off`完成native三级恢复，`auto`因实测比值1.469回退native且保留三级
+  恢复，`on`完成严格MLT双向三级恢复；三点均8个GPU completed blocks和128 external tokens。
+
+首次3 GiB MLT off定点因当前固定工作集发布1474块、目标被容量LRU淘汰而没有恢复，工件保留，
+不计为资格通过；按实际完整块字节计算后只重试一次4 GiB并通过。以上全部是功能资格，不是
+性能、goodput或容量结论。真实crash-phase和after-publish orphan跨重启仍为
+`unsupported/N/A`。
+
+### 3.7 v3最小online/LRU校准
+
+配对runner只接受`low_pressure` connectivity bundle，因此使用同一Qwen3-4B tokenizer、
+seed 42、480条场景内容和4096 token长度额外物化低压力arrival版本。其trace SHA为
+`30295e86...`、manifest SHA为`4dd8fe0c...`、arrival offsets SHA为`0838dce8...`；
+token-LCP、eligible reuse、prefix lineage、状态机和arrival合同通过，且除
+`arrival_offset_ms`外与已验证high-burst bundle逐请求相同。
+
+固定online→LRU、相同数据面和4 GiB SSD的唯一配对点通过开发期硬审计：
+
+- 两点均480/480、零请求错误、SLO fraction 1.0、exact arrival、资源有效，且为clean
+  `db87c70`；
+- online/LRU均有16064 aggregate external tokens和198个SSD→GPU completed keys；
+  可按`scenario|state|reuse_intent`归属的promotion分别为48/47个事件、11424/11088 tokens；
+- LRU的Ghost、FTRL和weight update均为0；online有898次更新，只证明学习链活动；
+- 300个state cell中6个物理恢复key/position/token集合不同，其中5个为明确
+  `recall_probe`；online/LRU的promotion block总量分别为714/693；
+- 两点I/O、事件和parse failure均为0，promotion reservation/release为48/48与47/47，
+  无duplicate terminal、30秒stall或遗留run slab。
+- 本次serving结果只证明identity、输入/输出长度和无请求错误；per-request
+  `same_boundary_correctness`不可用。两策略均在30个cold/full-prefill→cache/open-tail
+  diagnostic pair中的相同2个请求`trace-00033`、`trace-00337`出现digest差异，这按代码合同
+  不是payload correctness oracle；两个独立策略run另有20个跨run输出digest差异，也因没有
+  相同per-request cache/numerical boundary而只记为diagnostic。同提交的
+  shared/partial/MLT/persistence专项功能资格已有exact证据，但不能替代本次480请求的
+  per-request same-boundary证明。
+
+eviction victim事件仍没有稳定request ID，按scenario/state/probe的victim归属为`N/A`；
+本轮使用请求归属的`promotion_gpu_load_completed`物理分叉满足开发期校准停止判据。两点
+aggregate external token相同，固定顺序单次校准不能证明online更优、goodput收益或稳定性。
+审计位于`/root/proj21-policy-pair-v3-db87c70/calibration-audit.json`，SHA
+`42f85a53...`；输出边界附加审计SHA为`8c401f48...`，29项MANIFEST SHA全部通过。
+
 ## 4. 未完成与已知风险
 
-### P0：启动云端策略校准前必须闭合
+### P0：本轮物理分叉校准阻断
 
-1. 在当前SSD/codec候选提交上重跑restart/corruption三运行门禁，并完成事件、索引和文件
-   账本对账（accounting reconciliation）。
-2. 把正式策略配对的资格条件提升为硬门禁：SLO、物理外部恢复、LRU零学习、请求级事件归属。
-3. 用云端Qwen3-4B tokenizer物化并复核v3，在实际KV geometry/容量下确认其能产生可归属的
-   候选竞争；本地状态机完成不等于物理分叉已经成立。
+- 无。`db87c70`的persistence、shared-flight、partial-prefix、MLT和最小物理分叉校准均已
+  闭合；这不表示本次480请求的权威payload correctness已闭合。
 
-### P1：正式跑分前必须闭合
+### P1：书面Go前仍冻结
 
-1. 冻结通过真实Qwen3-4B tokenizer、prefix lineage和arrival身份检查的v3物化bundle。
-2. 少量校准working-set压力，确认策略动作、物理淘汰/恢复和重算成本确实分叉。
-3. 对4096及更长上下文的尾延迟风险做定点归因，不能用单次16请求diagnostic定论。
+1. 正式pair或性能点必须提供per-request same-boundary payload correctness；不可用或失败
+   立即停止。本次跨数值路径diagnostic不能替代该门禁。
+2. 固定顺序单次校准只证明可解释物理分叉；正式pair仍需书面Go后补顺序平衡、重复和SLO
+   边界，不能从本轮推断策略优劣。
+3. 对4096及更长上下文的尾延迟风险做定点归因，不能用单次连接性校准定论。
 4. ENOSPC、after-publish、load-cancel、short-write和queue saturation沿用现有安全hook；
    真实crash-phase及after-publish orphan的跨重启reconciliation补runner-owned hook或明确
    保留`unsupported/N/A`。
@@ -163,24 +220,21 @@ geometry、CPU/SSD容量压力和online/LRU物理分叉尚未闭合，因此v3�
 
 ## 5. 当前唯一任务
 
-本地v3状态机、persistence gate两个fail-closed断言及指定最小回归已完成。下一条唯一任务是
-提交并推送当前候选，然后在云端基于该提交建立detached clean worktree，记录环境与模型身份，
-使用实际Qwen3-4B snapshot物化并复核tokenizer/LCP/lineage/arrival身份，再补当前候选
-restart/corruption三运行、账本对账及受影响最小原生资格。资格闭合后只运行极少量
-online/LRU working-set校准。
+本地v3、persistence fail-closed修复、`db87c70`原生合并资格及最小online/LRU校准已完成。
+当前唯一任务是冻结本轮证据并等待书面Go或明确的新开发任务；在此之前不启动顺序平衡、
+多seed、SLO边界、正式goodput、容量搜索、完整消融或跨connector矩阵。
 
-本轮修复前本地与`origin/gzy`同步到`43df7d4`。云端只做过只读盘点和旧提交fetch：原工作树
-存在未知脏修改，禁止覆盖；Qwen3-4B snapshot和`proj21-vllm`环境存在，GPU为RTX 4090 24GB。
-尚未建立修复后候选的detached worktree，未启动模型服务、trace物化、三运行或策略校准。
-
-校准只有在相同数据面下出现按scenario/state/probe归属、可解释的策略动作和物理结果差异时
-才继续。若仍只有权重更新而没有victim key或probe物理恢复差异，返回trace/策略设计，不增加
-seed、不跑正式矩阵。
+云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
+`/root/proj21-persistence-db87c70`。资格后数据盘约余1.4 GiB、root overlay约余6.1 GiB，
+没有活动vLLM/SAVER进程。原生工件与汇总位于
+`/root/autodl-tmp/proj21-evidence/persistence-v3-db87c70-20260724-184259/`及root上的
+shared/partial/MLT run-scoped目录；低压力trace和策略配对位于
+`/root/proj21-v3-low-pressure-db87c70/`和`/root/proj21-policy-pair-v3-db87c70/`。
 
 ## 6. 暂停项与停止条件
 
-在P0/P1未闭合前，继续冻结最终跨connector矩阵、正式goodput边界、容量搜索、完整消融和
-比赛性能结论。开发阶段只做能定位根因、验证修复或确认设计分叉的最小高信息量测试。
+在书面Go前，继续冻结最终跨connector矩阵、正式goodput边界、容量搜索、完整消融和比赛性能
+结论。开发阶段只做能定位根因、验证修复或确认设计分叉的最小高信息量测试。
 
 立即停止当前实验并保留工件的条件：
 
