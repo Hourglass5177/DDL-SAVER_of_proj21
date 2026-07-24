@@ -1,7 +1,7 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-24，分支`gzy`，代码与运行证据基线`0aa8f6b`；场景trace v3本地候选
-> 位于本文所在提交。本文是项目动态状态的唯一权威入口。
+> 最后核对：2026-07-24，分支`gzy`，代码与运行证据基线`0aa8f6b`；场景trace v3本地代码
+> 候选为`15e6b3b`。本文是项目动态状态的唯一权威入口。
 > 运行结论仍绑定各自代码提交和原始工件；后续纯文档提交不自动继承新的系统证据。
 
 ## 1. 阅读顺序与事实层级
@@ -152,6 +152,10 @@ geometry、CPU/SSD容量压力和online/LRU物理分叉尚未闭合，因此v3�
 本地v3状态机和聚焦验证已完成，下一条唯一任务是在云端实际Qwen3-4B snapshot上先物化并
 复核tokenizer/LCP/lineage/arrival身份，再补当前候选restart/corruption三运行、事件/索引/
 文件账本对账及受影响最小原生资格。资格闭合后只运行极少量online/LRU working-set校准。
+
+本地`gzy`当前包含代码候选`15e6b3b`，但GitLab口令和云端SSH口令均未在当前环境可用；
+`origin/gzy`仍少该提交，云端运行尚未启动。恢复凭证后先推送并核对远端SHA，再建立云端
+detached clean worktree；不得覆盖云端原有脏工作树。
 
 校准只有在相同数据面下出现按scenario/state/probe归属、可解释的策略动作和物理结果差异时
 才继续。若仍只有权重更新而没有victim key或probe物理恢复差异，返回trace/策略设计，不增加

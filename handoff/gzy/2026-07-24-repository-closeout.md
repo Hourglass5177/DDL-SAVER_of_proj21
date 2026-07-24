@@ -11,7 +11,7 @@
 - 动态状态：[`docs/current-status.md`](../../docs/current-status.md)
 - 状态：正式性能No-Go；最终矩阵、goodput、容量和完整消融冻结
 - 文档收敛提交：本文件所在提交；代码与运行证据基线仍为`0aa8f6b`及上列分层提交
-- 场景trace v3本地候选：本文件所在提交；正式性能仍No-Go
+- 场景trace v3本地代码候选：`15e6b3b`；正式性能仍No-Go
 
 ## 已完成且禁止重复
 
@@ -130,6 +130,17 @@ bundle；v3没有改写历史schema语义。
 本地尝试用Qwen3-1.7B缓存只加载tokenizer物化4096-token v3时，发现`tokenizer.json`为Git LFS
 指针并由`AutoTokenizer(local_files_only=True)`拒绝；没有生成或采信bundle。该模型不是云端
 资格模型，后续必须使用云端实际Qwen3-4B snapshot。
+
+## 提交与外部访问检查点
+
+- 本地代码候选已提交为`15e6b3b`，提交前完整测试为740 passed，工作树随后只增加本节状态
+  文档。
+- `git push origin gzy`因当前GitLab口令不可用而失败；本地分支相对`origin/gzy`为ahead 1，
+  没有声称已推送。
+- `/tmp/proj21-git-askpass`、Git临时密码、云端SSH askpass/密码和控制socket均不存在；
+  `ssh -o BatchMode=yes`访问云端被拒绝。因此没有启动Qwen3-4B物化、原生资格或策略校准。
+- 恢复凭证后先推送并核对本地/远端SHA，再只在云端detached clean worktree运行；凭证不得
+  写入本文件、shell history或仓库。
 
 ## 当前唯一任务
 
