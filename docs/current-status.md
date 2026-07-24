@@ -303,6 +303,26 @@ raw JSONL无解析错误，run/commit/dirty/model及tokenizer身份检查通过�
 没有活动vLLM/SAVER进程。原云端脏树仍保持`5a1727a`及全部未知修改。不得把第一组局部通过
 外推为整个probe通过，也不得增加容量、pair或seed掩盖第二组失败。
 
+### 3.13 云端磁盘清理检查点
+
+停止后执行跨系统盘和数据盘的只读深度盘点，再只删除已确认可再生或已被新资格替代的
+payload：
+
+- `/root/.cache/uv`下载/构建缓存及本轮
+  `/root/saver-ssd-same-boundary-1b2af61` SSD scratch；
+- clean旧worktree`proj21-adaptive-diag-656c50e`内四个2026-07-18 run的
+  `runtime`/`server-runtime`目录，保留worktree和小型结果；
+- 已被`db87c70`资格替代的旧P6 fault、persistence、shared-flight和partial-prefix
+  evidence中的`ssd`/`corrupt-ssd` payload，保留JSON、日志、MANIFEST和artifacts。
+
+系统盘可用空间由2,315,239,424增至16,907,194,368 bytes（93%→48%），数据盘由
+1,469,247,488增至31,290,335,232 bytes（98%→42%）。旧P6 evidence因原始SSD payload被
+裁剪，不再视为自包含可回放工件；当前权威
+`persistence-v3-db87c70-20260724-184259`、`db87c70` shared/partial结果和
+`saver-persistence-db87c70`均未删除。Qwen3-4B snapshot、Python环境、两次same-boundary
+失败报告、最新clean worktree及原云端脏树也均保留；vLLM 0.23.0导入复核通过，无活动
+runner。
+
 ## 4. 未完成与已知风险
 
 ### P0：本轮物理分叉校准阻断
@@ -346,9 +366,9 @@ goodput、容量搜索、完整消融或跨connector矩阵。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
 `/root/proj21-same-boundary-1b2af61`。两次失败工件分别为
-`/root/same-boundary-probe-581a7b8`和`/root/same-boundary-probe-1b2af61`；第二次SSD目录
-为`/root/saver-ssd-same-boundary-1b2af61`。数据盘约余1.4 GiB、root overlay约余2.2 GiB，
-没有活动vLLM/SAVER进程。既有原生资格工件与汇总位于
+`/root/same-boundary-probe-581a7b8`和`/root/same-boundary-probe-1b2af61`；第二次可再生
+SSD scratch已在保留report后删除。数据盘约余29.1 GiB、root overlay约余15.7 GiB，没有
+活动vLLM/SAVER进程。既有原生资格工件与汇总位于
 `/root/autodl-tmp/proj21-evidence/persistence-v3-db87c70-20260724-184259/`及root上的
 shared/partial/MLT run-scoped目录；低压力trace和策略配对位于
 `/root/proj21-v3-low-pressure-db87c70/`和`/root/proj21-policy-pair-v3-db87c70/`。

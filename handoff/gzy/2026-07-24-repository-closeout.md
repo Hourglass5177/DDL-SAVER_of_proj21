@@ -484,3 +484,33 @@ runner已终止owned server，无活动vLLM/SAVER进程；root overlay约余2.2 
 1.4 GiB。按立即停止合同不重跑、不增加容量/pair/seed。若获得新的书面继续任务，只能先
 重做pair-isolated或budget-aware pressure合同，并要求candidate前显式证明目标已发布、已
 离开GPU且仍在SSD；否则仍为No-Go。
+
+## 云端磁盘深度清理
+
+门禁停止并固定report后，跨两个分区盘点到三类主要可再生占用：
+
+1. root上的uv下载/构建缓存约10.5 GB，以及本轮same-boundary SSD scratch约4.1 GB；
+2. clean旧worktree`/root/autodl-tmp/proj21-adaptive-diag-656c50e`内四个2026-07-18
+   run-scoped runtime/SSD目录约13.3 GB；
+3. 已被`db87c70`资格替代的P6 fault/persistence/shared/partial历史工件中的SSD payload
+   约16 GB。
+
+上述缓存和payload已删除；旧worktree代码、小型JSON/日志/MANIFEST/artifacts仍保留。被
+裁剪的旧P6 evidence不再视为自包含可回放工件，不得重新提升为权威证据。以下保护项确认
+未删除：
+
+- Qwen3-4B snapshot及`proj21-vllm`环境；
+- 原`/root/autodl-tmp/proj21`脏树（仍为`5a1727a`及相同未知修改）；
+- `/root/proj21-same-boundary-1b2af61`和两次same-boundary失败report；
+- `persistence-v3-db87c70-20260724-184259`、`db87c70` shared/partial结果及
+  `saver-persistence-db87c70`。
+
+清理前后可用字节：
+
+| 分区 | 清理前 | 清理后 | 使用率 |
+|---|---:|---:|---:|
+| root overlay | 2,315,239,424 | 16,907,194,368 | 93%→48% |
+| `/root/autodl-tmp` | 1,469,247,488 | 31,290,335,232 | 98%→42% |
+
+合计释放约44,413,042,688 bytes。清理后vLLM 0.23.0可正常import，最新clean worktree仍为
+detached clean `1b2af61`，无活动vLLM/SAVER/competition runner。
