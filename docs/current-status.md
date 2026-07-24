@@ -1,8 +1,9 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-24，当前分支`gzy`、工作树干净；本文档检查点完成后，`gzy`、
-> `origin/gzy`、`develop`和`origin/develop`同步为本文所在提交。当前代码检查点为
-> `ec027e9`，原生合并资格绑定`db87c70`，场景trace v3代码候选起点为`15e6b3b`。
+> 最后核对：2026-07-25，当前分支`gzy`、工作树干净；本轮开始时`gzy`和
+> `origin/gzy`均为`ab6c3dd`，`develop`和`origin/develop`均为`21c2246`，两组引用不再
+> 宣称同步。当前代码检查点为`ec027e9`，原生合并资格绑定`db87c70`，场景trace v3代码
+> 候选起点为`15e6b3b`。
 > 本文是项目动态状态的唯一权威入口。
 > 运行结论仍绑定各自代码提交和原始工件；后续纯文档提交不自动继承新的系统证据。
 
@@ -323,6 +324,14 @@ payload：
 失败报告、最新clean worktree及原云端脏树也均保留；vLLM 0.23.0导入复核通过，无活动
 runner。
 
+2026-07-25按交接记录再次只读复盘两块盘：root overlay约余16 GiB，数据盘约余30 GiB，
+仍无活动vLLM/SAVER/competition runner。盘点发现旧Qwen3-1.7B Hugging Face缓存约
+3.8 GiB；当前same-boundary及已解冻后续步骤固定使用Qwen3-4B，且无进程引用该旧
+snapshot，因此只删除精确目录
+`/root/autodl-tmp/proj21/.hf_cache/hub/models--Qwen--Qwen3-1.7B`。删除后数据盘约余
+33 GiB、使用率42%→35%。Qwen3-4B snapshot、Python环境、全部当前权威证据、clean
+worktree和原脏树均未改动；没有继续删除用途或证据身份不明确的目录。
+
 ## 4. 未完成与已知风险
 
 ### P0：本轮物理分叉校准阻断
@@ -345,6 +354,20 @@ runner。
    保留`unsupported/N/A`。
 5. 锁定指标合同、trace版本、环境采集和跨connector公平性后，进行Go/No-Go评审。
 
+2026-07-25继续任务的只读架构审计进一步确认：当前runner和公开
+`OffloadingConnector`只在candidate进入scheduler后得到待外部查找的keys；vLLM权威
+`num_computed_tokens`没有进入`ReqContext`或SAVER manager。现有SSD发布事件不能同时绑定
+源request与GPU本地边界，而完整`promotion_gpu_load_completed`发生在candidate恢复完成后。
+因此，按“HTTP candidate发送前即证明目标已发布、已离GPU且仍在SSD”的字面合同，当前实现
+能力为`blocked/unavailable`；pair isolation只能消除跨pair SSD预算污染，不能补出GPU前置
+观测。不得用candidate后的promotion、catalog、目录大小或aggregate counter替代该证明。
+
+若后续书面同意把门禁时点定义为“candidate已进入scheduler、但SSD load/GPU transfer尚未
+开始”，最小可行路径才是：diagnostic-only外部connector adapter转发直接GPU边界，
+SSD在同一锁临界区产生带generation的resident receipt并取得read lease，同时每pair使用
+独立server/run/SSD root。该路径需要受保护的adapter/manager/SSD只读观测改动和新的正反例
+审计，不能在当前字面合同下擅自实施。
+
 ### P2：最终矩阵及以后
 
 - 正式四项指标：KV物理命中率、平均访问延迟、有效上下文扩展、SLO约束最大goodput增幅。
@@ -358,11 +381,12 @@ runner。
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
 的same-boundary fail-closed runner合同及`4f0d647`本地probe候选均已完成。2026-07-24书面
 Go只解冻可审计的per-request same-boundary correctness probe；修正资源后的唯一原生
-diagnostic已因第二组没有SSD→GPU causal path而按合同停止。当前唯一任务是冻结失败证据并
-等待新的书面任务；若继续，只能先返回probe/trace的tier-pressure设计，使每个pair在同一
-资源边界内都能证明目标已发布、经压力离开GPU且仍在SSD，再允许candidate执行。未经新的
-书面范围确认，不修改状态机、不增加容量、pair或seed，也不启动顺序平衡、SLO边界、正式
-goodput、容量搜索、完整消融或跨connector矩阵。
+diagnostic已因第二组没有SSD→GPU causal path而按合同停止。2026-07-25按新任务继续后，
+只读审计证明pair-isolated runner仍无法在HTTP candidate发送前权威观测GPU absence，因此
+当前唯一任务停在合同选择：保持字面门禁则明确`blocked/unavailable`且不发送candidate；
+若书面把门禁点改为scheduler内、SSD load前，才实现diagnostic adapter、原子SSD receipt及
+pair isolation。获得该选择前不修改受保护状态机、不增加容量、pair或seed，也不启动新的
+云端probe、顺序平衡、SLO边界、正式goodput、容量搜索、完整消融或跨connector矩阵。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
 `/root/proj21-same-boundary-1b2af61`。两次失败工件分别为

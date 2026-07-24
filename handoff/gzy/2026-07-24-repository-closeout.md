@@ -18,8 +18,8 @@
   `923f6687aaa3a6fecb06fec57d59ddb0552f66df`
 - 当前代码检查点：`ec027e959da878b3bbb514e134671cdb71eb7f7d`
 - 当前文档检查点：本文件所在提交
-- 分支同步：本文件提交后`gzy`、`origin/gzy`、`develop`、`origin/develop`四个引用一致；
-  当前切回`gzy`且工作树干净
+- 2026-07-25本轮开始时`gzy`和`origin/gzy`均为`ab6c3dd`，`develop`和
+  `origin/develop`均为`21c2246`；旧“四引用同步”表述已失效，当前仍在`gzy`
 
 ## 已完成且禁止重复
 
@@ -514,3 +514,36 @@ runner已终止owned server，无活动vLLM/SAVER进程；root overlay约余2.2 
 
 合计释放约44,413,042,688 bytes。清理后vLLM 0.23.0可正常import，最新clean worktree仍为
 detached clean `1b2af61`，无活动vLLM/SAVER/competition runner。
+
+2026-07-25再次只读复盘：root overlay约余16 GiB，数据盘约余30 GiB，无活动runner。另确认
+旧Qwen3-1.7B Hugging Face缓存约3.8 GiB已被当前same-boundary的Qwen3-4B资格取代且无
+进程引用，因此删除精确目录
+`/root/autodl-tmp/proj21/.hf_cache/hub/models--Qwen--Qwen3-1.7B`；数据盘约余33 GiB，
+使用率42%→35%。Qwen3-4B、`proj21-vllm`环境、当前权威证据、所有工作树和失败report均
+保留。其余大目录要么是当前模型/环境，要么是仍被current-status引用的资格证据，未继续
+删除。
+
+## 2026-07-25继续任务的same-boundary前置合同阻断
+
+按用户要求先复核记录，再继续中断任务。机械盘点由Spark完成后经高能力reader复核，受保护
+架构由architect只读审计；三者结论一致：
+
+- 当前单server runner对两个pair重复按空SSD/单pair容量计算的完整tier pressure，且只做
+  prompt前缀隔离，没有SSD预算或生命周期隔离；这是第二pair
+  `cpu_pressure_no_ssd_budget`的直接原因；
+- pair isolation能消除该跨pair容量污染，但不能满足“HTTP candidate发送前证明GPU
+  absence”；vLLM权威`num_computed_tokens`未进入`ReqContext`/SAVER manager，现有
+  store/SSD事件也不能同时绑定request、target keys、GPU本地边界和当前SSD resident；
+- `promotion_gpu_load_completed`提供的request/key/position/token因果证据发生在candidate
+  GPU恢复后，不能升级为前置门禁；catalog、策略状态、目录大小和aggregate counter同样不
+  可接受。
+
+因此本轮按fail-closed停止，没有修改runner、manager、SSD/codec或vLLM，也没有运行新的
+本地测试或云端probe。当前需要新的书面合同选择：
+
+1. 保持“HTTP提交前”字面门禁：能力明确为`blocked/unavailable`，不发送candidate；
+2. 把门禁时点定义为“candidate进入scheduler后、SSD load/GPU transfer前”：再实现
+   diagnostic-only外部connector adapter、同锁带generation的SSD resident/read-lease
+   receipt及pair-isolated server/run/SSD root，并补严格正反例和独立审计。
+
+未经选择不得把第二条路径视为已授权，也不得重跑现有失败、增加SSD容量、pair或seed。
