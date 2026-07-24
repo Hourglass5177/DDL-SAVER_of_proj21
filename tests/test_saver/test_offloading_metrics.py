@@ -444,7 +444,11 @@ def test_aggregate_metrics_keeps_scheduler_and_async_attribution_separate(tmp_pa
     timeline = result["promotion_timeline"]
     assert timeline["wait_reasons"] == {"cpu_reserve_limit": 1}
     assert timeline["reserved_count"] == 1
-    assert timeline["queue_wait_us"]["count"] == 2
+    assert timeline["wait_transition_count"] == 1
+    assert timeline["terminal_wait_request_count"] == 1
+    assert timeline["duplicate_terminal_count"] == 0
+    assert timeline["queue_wait_us"]["count"] == 1
+    assert timeline["queue_wait_us"]["mean"] == 250.0
     assert timeline["plan_elapsed_us"]["mean"] == 300.0
     assert result["backing_execution"] == {
         "submitted_reasons": {"high_watermark": 1},
@@ -456,6 +460,77 @@ def test_aggregate_metrics_keeps_scheduler_and_async_attribution_separate(tmp_pa
         "ssd_store_complete": {"deferred_backing": 1},
         "ssd_load_complete": {},
     }
+
+
+def test_aggregate_metrics_counts_each_promotion_terminal_once(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run-terminal", "scheduler")
+    metrics.record(
+        "promotion_reservation_wait",
+        success=True,
+        request_id="r1",
+        reason="owner_limit",
+        queue_wait_us=20.0,
+    )
+    metrics.record(
+        "promotion_reservation_wait",
+        success=True,
+        request_id="r1",
+        reason="cpu_allocation_unavailable",
+        queue_wait_us=40.0,
+    )
+    metrics.record(
+        "promotion_fallback",
+        success=True,
+        request_id="r1",
+        reason="resource_wait_budget_exhausted",
+        fallback_stage="before_io",
+        queue_wait_us=80.0,
+    )
+    metrics.record(
+        "promotion_fallback",
+        success=True,
+        request_id="r1",
+        reason="late_duplicate",
+        fallback_stage="before_io",
+        queue_wait_us=120.0,
+    )
+
+    timeline = aggregate_metrics(tmp_path, "run-terminal")["promotion_timeline"]
+
+    assert timeline["wait_transition_count"] == 2
+    assert timeline["terminal_wait_request_count"] == 1
+    assert timeline["duplicate_terminal_count"] == 1
+    assert timeline["fallback_before_io"] == 2
+    assert timeline["fallback_during_io"] == 0
+    assert timeline["queue_wait_us"]["count"] == 1
+    assert timeline["queue_wait_us"]["mean"] == 80.0
+
+
+def test_aggregate_metrics_separates_queue_terminal_from_io_fallback(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run-io-fallback", "scheduler")
+    metrics.record(
+        "promotion_plan_reserved",
+        success=True,
+        request_id="r1",
+        queue_wait_us=25.0,
+    )
+    metrics.record(
+        "promotion_fallback",
+        success=True,
+        request_id="r1",
+        reason="owner_stall_fallback",
+        fallback_stage="during_io",
+        queue_wait_us=250.0,
+    )
+
+    timeline = aggregate_metrics(tmp_path, "run-io-fallback")["promotion_timeline"]
+
+    assert timeline["terminal_wait_request_count"] == 1
+    assert timeline["duplicate_terminal_count"] == 0
+    assert timeline["fallback_before_io"] == 0
+    assert timeline["fallback_during_io"] == 1
+    assert timeline["queue_wait_us"]["count"] == 1
+    assert timeline["queue_wait_us"]["mean"] == 25.0
 
 
 def test_aggregate_metrics_expands_batched_admission_and_policy_counts(tmp_path):

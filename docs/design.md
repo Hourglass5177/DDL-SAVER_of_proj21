@@ -76,13 +76,20 @@ primary的批量`prepare_store`一次性为全部SSD缺失块分配空间；候�
 promotion允许多个请求owner，但同时受三层硬预算约束：`promotion_max_owners`、SSD实际
 `max_pending_read_jobs`以及所有活跃prefix物理block并集不超过CPU primary的
 `promotion_reserve_ratio`。等待请求使用FIFO有界队列；单prefix本身超过预算时立即
-fail-open重算，暂时无owner/CPU/I/O额度时等待，超过`promotion_stall_timeout_s`后重算。
+fail-open重算。资源暂时不可用时，先比较本请求的真实重算成本、观测load成本、前置
+waiter和owner数量：成本缺失或预计等待不再优于重算时立即fail-open；否则等待时间取
+硬上限、重算收益余量和成本安全预算三者的最小值，且首次入队形成的绝对deadline不能被
+reason变化或重试延长。队列只允许队首竞争reservation，超过`promotion_max_waiters`的新
+请求立即重算。`promotion_queue_hard_timeout_s`只约束reserve前的资源等待；
+`promotion_stall_timeout_s`只保留为已reserve/已提交I/O后的无进展watchdog，二者不得
+混用。load策略决定在资源等待前按请求sticky一次，但预算耗尽始终允许单调退化为重算。
 相同物理key同时只允许一个promotion flight。后到请求以consumer身份加入已有flight，按
 自己完整prefix所依赖的全部private/shared flight等待；任一consumer结束只撤销自身依赖，
 只有最后一个consumer离开才取消底层读取。flight成功后每个仍有效consumer分别取得自己的
 临时pin，迟到、失败或已取消完成不得发布为ready。fallback不计external hit，也不会用无限
 `deferred`换取虚假命中率。默认owner上限为2、CPU预留比例为1.0；它们是能力上限而非
-固定并发承诺，实际能否并行仍由本次prefix几何、联合key集合和SSD队列决定。
+固定并发承诺；queue硬上限、安全因子和waiter上限默认分别为1秒、2.0和64。实际能否并行
+仍由本次prefix几何、联合key集合、成本收益和SSD队列决定。
 
 当单请求完整prefix本身超过CPU联合预留，而KV几何为单group且`block_size_factor=1`时，
 manager可以只选择从prefix起点开始、按完整逻辑block边界截断的最大可恢复前缀，尾部明确

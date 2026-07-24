@@ -1179,6 +1179,9 @@ def test_offload_mode_uses_out_of_tree_spec_and_auto_mlt(tmp_path):
     assert extra["ssd_persistence_mode"] == "restart"
     assert extra["ssd_backing_mode"] == "eager"
     assert extra["store_admission_mode"] == "all"
+    assert extra["promotion_queue_hard_timeout_s"] == 1.0
+    assert extra["promotion_queue_safety_factor"] == 2.0
+    assert extra["promotion_max_waiters"] == 64
     assert extra["metrics_mode"] == "diagnostic"
     assert extra["model_fingerprint"] == "weights-v1"
     assert extra["ssd_fault_mode"] == "error_after_publish"
@@ -1198,6 +1201,9 @@ def test_offload_run_scoped_ssd_and_kv_dtype_forwarding(tmp_path):
         wsl=False,
         runtime_root=str(tmp_path),
         kv_cache_dtype="bfloat16",
+        promotion_queue_hard_timeout_s=1.5,
+        promotion_queue_safety_factor=3.0,
+        promotion_max_waiters=32,
     )
 
     config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
@@ -1207,8 +1213,31 @@ def test_offload_run_scoped_ssd_and_kv_dtype_forwarding(tmp_path):
     assert extra["store_admission_mode"] == "adaptive"
     assert extra["ssd_backing_max_active_requests"] == 0
     assert extra["ssd_backing_max_inflight_jobs"] == 1
+    assert extra["promotion_queue_hard_timeout_s"] == 1.5
+    assert extra["promotion_queue_safety_factor"] == 3.0
+    assert extra["promotion_max_waiters"] == 32
     assert extra["metrics_mode"] == "summary"
     assert cmd[cmd.index("--kv-cache-dtype") + 1] == "bfloat16"
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("promotion_queue_hard_timeout_s", "--promotion-queue-hard-timeout-s"),
+        ("promotion_queue_safety_factor", "--promotion-queue-safety-factor"),
+        ("promotion_max_waiters", "--promotion-max-waiters"),
+    ],
+)
+def test_saver_bench_rejects_nonpositive_promotion_queue_controls(field, message):
+    args = SimpleNamespace(
+        promotion_queue_hard_timeout_s=1.0,
+        promotion_queue_safety_factor=2.0,
+        promotion_max_waiters=64,
+    )
+    setattr(args, field, 0)
+
+    with pytest.raises(SystemExit, match=message):
+        saver_bench._validate_promotion_queue_args(args)
 
 
 def test_offload_mlt_alias_forces_on_and_ablation_forces_off(tmp_path):

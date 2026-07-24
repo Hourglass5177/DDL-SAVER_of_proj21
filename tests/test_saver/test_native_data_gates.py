@@ -535,6 +535,9 @@ def _args():
         cpu_gb=0.25,
         ssd_gb=4.0,
         promotion_max_owners=2,
+        promotion_queue_hard_timeout_s=1.0,
+        promotion_queue_safety_factor=2.0,
+        promotion_max_waiters=64,
         workload_gpu_blocks=100,
         seed=42,
         port_base=18910,
@@ -554,6 +557,9 @@ def test_fault_command_uses_public_expected_fault_hook_and_roundtrip_gate(tmp_pa
     )
     assert "--require-offload-roundtrip" in command
     assert command[command.index("--metrics-mode") + 1] == "diagnostic"
+    assert command[command.index("--promotion-queue-hard-timeout-s") + 1] == "1.0"
+    assert command[command.index("--promotion-queue-safety-factor") + 1] == "2.0"
+    assert command[command.index("--promotion-max-waiters") + 1] == "64"
 
 
 def test_load_cancel_command_uses_two_recovery_diagnostic_workload(tmp_path):
@@ -563,6 +569,56 @@ def test_load_cancel_command_uses_two_recovery_diagnostic_workload(tmp_path):
 
     assert command[command.index("--workload") + 1] == "load_cancel_recovery"
     assert "--require-offload-roundtrip" in command
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("promotion_queue_hard_timeout_s", "--promotion-queue-hard-timeout-s"),
+        ("promotion_queue_safety_factor", "--promotion-queue-safety-factor"),
+        ("promotion_max_waiters", "--promotion-max-waiters"),
+    ],
+)
+def test_native_gate_runner_rejects_nonpositive_promotion_queue_controls(
+    tmp_path, field, message
+):
+    args = Namespace(
+        gates="trace-connectivity",
+        fault_cases="enospc",
+        partial_reserve_ratio=0.5,
+        output_root=tmp_path,
+        promotion_queue_hard_timeout_s=1.0,
+        promotion_queue_safety_factor=2.0,
+        promotion_max_waiters=64,
+    )
+    setattr(args, field, 0)
+
+    with pytest.raises(ValueError, match=message):
+        _run(args)
+
+
+def test_native_gate_report_records_promotion_queue_controls(monkeypatch, tmp_path):
+    args = Namespace(
+        gates="trace-connectivity",
+        fault_cases="enospc",
+        partial_reserve_ratio=0.5,
+        output_root=tmp_path,
+        promotion_queue_hard_timeout_s=1.5,
+        promotion_queue_safety_factor=3.0,
+        promotion_max_waiters=32,
+    )
+    monkeypatch.setattr(
+        "experiments.run_native_data_gates._execute_connectivity",
+        lambda *_args: {"status": "passed", "passed": True},
+    )
+
+    report = _run(args)
+
+    assert report["config"] == {
+        "promotion_queue_hard_timeout_s": 1.5,
+        "promotion_queue_safety_factor": 3.0,
+        "promotion_max_waiters": 32,
+    }
 
 
 def test_new_service_safe_fault_hooks_are_registered():

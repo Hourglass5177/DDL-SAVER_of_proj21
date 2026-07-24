@@ -423,10 +423,18 @@ reserve前必须对完整选中prefix按`primary → active promotion flight →
 该key必须重新进入secondary load。任何key重分类后为真miss时，整个请求以
 `source_missing_after_revalidation` fail-open，不能只恢复其余块。
 
-相关配置为`--promotion-max-owners`和`--promotion-reserve-ratio`，默认分别为2和1.0。
+相关配置为`--promotion-max-owners`、`--promotion-reserve-ratio`、
+`--promotion-queue-hard-timeout-s`、`--promotion-queue-safety-factor`和
+`--promotion-max-waiters`，默认分别为2、1.0、1.0秒、2.0和64。后三项queue控制必须
+显式进入runner命令、服务`extra_config`和结果config；不得用
+`promotion_stall_timeout_s`代替reserve前等待预算，后者只用于已reserve后的I/O无进展
+watchdog。
 报告应保存`store_prefix_admission`、`promotion_queue_entered`、`promotion_plan_reserved/released`、
 `promotion_assembly_unpinned`、`promotion_reservation_wait`和`promotion_fallback`原因分布，并核对每个计划的request ID、prefix、missing、
-pinned、owner/CPU reserve limit和queue/plan耗时。`ssd_store_complete`/`ssd_load_complete`只用
+pinned、owner/CPU reserve limit、成本估计、预算、queue位置和queue/plan耗时。wait reason
+transition只用于诊断；queue latency分布每个请求只能由首次`reserved`或reserve前
+`fallback`终态贡献一次，已reserve后的I/O fallback须单独统计，不能重复加权queue p95。
+`ssd_store_complete`/`ssd_load_complete`只用
 `origin`区分前台store、deferred backing与promotion load，不能把异步完成强行归到HTTP请求。
 若SSD promotion显著多于CPU→GPU blocks，或物理恢复为0，
 仍应按组装抖动/纯重算测点判为无效，不能把runner完成冒充三级收益。

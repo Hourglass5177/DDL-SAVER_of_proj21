@@ -62,6 +62,9 @@ _ALLOWED_EXTRA_CONFIG = {
     "store_admission_mode",
     "store_probation_tokens",
     "promotion_stall_timeout_s",
+    "promotion_queue_hard_timeout_s",
+    "promotion_queue_safety_factor",
+    "promotion_max_waiters",
     "promotion_max_owners",
     "promotion_reserve_ratio",
     "metrics_dir",
@@ -95,6 +98,24 @@ def _validate_persistence_config(
             "the vLLM process starts"
         )
     return normalized, python_hash_seed or "random-process"
+
+
+def _validate_promotion_queue_config(
+    hard_timeout_s: float,
+    safety_factor: float,
+    max_waiters: int,
+) -> tuple[float, float, int]:
+    """Validate the bounded fail-open queue separately from I/O watchdogs."""
+    hard_timeout_s = float(hard_timeout_s)
+    safety_factor = float(safety_factor)
+    max_waiters = int(max_waiters)
+    if hard_timeout_s <= 0.0:
+        raise ValueError("promotion_queue_hard_timeout_s must be positive")
+    if safety_factor <= 0.0:
+        raise ValueError("promotion_queue_safety_factor must be positive")
+    if max_waiters <= 0:
+        raise ValueError("promotion_max_waiters must be positive")
+    return hard_timeout_s, safety_factor, max_waiters
 
 
 class SAVEROffloadingSpec(CPUOffloadingSpec):
@@ -137,6 +158,15 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         )
         if self.promotion_stall_timeout_s <= 0:
             raise ValueError("promotion_stall_timeout_s must be positive")
+        (
+            self.promotion_queue_hard_timeout_s,
+            self.promotion_queue_safety_factor,
+            self.promotion_max_waiters,
+        ) = _validate_promotion_queue_config(
+            self.extra_config.get("promotion_queue_hard_timeout_s", 1.0),
+            self.extra_config.get("promotion_queue_safety_factor", 2.0),
+            self.extra_config.get("promotion_max_waiters", 64),
+        )
         self.promotion_max_owners = int(
             self.extra_config.get("promotion_max_owners", 2)
         )
@@ -363,6 +393,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             metrics_mode=metrics_mode,
             hash_block_size=self.hash_block_size,
             promotion_stall_timeout_s=self.promotion_stall_timeout_s,
+            promotion_queue_hard_timeout_s=self.promotion_queue_hard_timeout_s,
+            promotion_queue_safety_factor=self.promotion_queue_safety_factor,
+            promotion_max_waiters=self.promotion_max_waiters,
             promotion_max_owners=self.promotion_max_owners,
             promotion_reserve_ratio=self.promotion_reserve_ratio,
             promotion_partial_enabled=(

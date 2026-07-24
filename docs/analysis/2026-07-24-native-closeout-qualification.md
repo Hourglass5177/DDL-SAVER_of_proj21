@@ -15,8 +15,8 @@
    `off`完成native-copy同key三级roundtrip，`on`完成MLT双向同key三级roundtrip。
 4. `auto`测得MLT/native启动roundtrip比值`1.527`，高于`1.25`阈值，正确选择
    `effective=native`；其strict运行按定义不是MLT正例。
-5. C7功能资格已经关闭；当前候选缺少C6要求的2048/4096结构性性能定点，因此C8性能测试
-   准入仍为No-Go，最终矩阵保持冻结。
+5. C7功能资格已经关闭，C6短定点完成；后续v2低压确认暴露promotion固定30秒stall，
+   因此C8性能测试准入仍为No-Go，最终矩阵保持冻结。
 
 ## 2. 仓库与环境
 
@@ -169,9 +169,41 @@ manifest文件SHA256：
 以上均是单卡Qwen3-4B功能资格，不是正式性能、多模型、多拓扑或容量结论。原生运行严格
 绑定`f5c3ea7`；后续docs-only提交没有自动继承新的运行身份。
 
-## 7. C8书面Go/No-Go
+## 7. C6结构性定点与C8书面决策
 
-结论为**功能资格Go、性能测试准入No-Go**：
+提交`4b712c1`修复了正式trace策略事件归属：只接受外部request ID完全相等或锚定vLLM
+completion envelope，重复/空ID、二义性、跨run记录和malformed JSONL均fail-closed。
+原生2048点确认该修复生效，但也暴露锁定Poisson trace与`max_concurrency=1`不兼容：
+0.5 RPS下SAVER/native最大dispatch lag仍为1479/2167 ms。锁定trace最小间隔缩放到
+0.25 RPS也只有82.1 ms，而单请求E2E约1 s，因此没有继续盲目降速。
+
+代码复核确认replay先等待planned arrival再等待有界semaphore，dispatch lag包含客户端
+排队；精确回放门禁不要求单并发。补充聚焦回归后，以同一v1 trace、0.5 RPS、
+`max_concurrency=4`和不变的250 ms门禁各运行一个2048/4096 diagnostic：
+
+| context | mode | passed | dispatch lag | TTFT mean/p95 | E2E mean/p95 | throughput | physical external hit |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 2048 | SAVER | true | 3.02 ms | 174.7 / 239.8 ms | 1109 / 1249 ms | 0.4846 req/s | 80 CPU tokens |
+| 2048 | native | true | 3.39 ms | 174.3 / 227.5 ms | 1066 / 1208 ms | 0.4840 req/s | N/A |
+| 4096 | SAVER | true | 5.03 ms | 473.5 / 1038.9 ms | 1319 / 1921 ms | 0.4717 req/s | 608 CPU tokens |
+| 4096 | native | true | 3.27 ms | 457.1 / 937.0 ms | 1321 / 2046 ms | 0.4702 req/s | N/A |
+
+两点均为16/16完成，trace/request/response identity、输入输出长度、策略请求归属、资源采样
+和正确commit通过。2048基本持平；4096 TTFT mean约高3.6%，p95约高10.9%，但E2E和吞吐
+持平。该尾延迟是后续可信配对必须跟踪的风险；单次16请求、CPU-only恢复的diagnostic不足
+以判定结构性退化，也不要求在没有复现前返回数据面调参。
+
+两点完成后曾将C8更新为条件Go，只允许一次锁定v2 low-pressure connectivity。该点在
+当前提交上完成480/480请求并形成SSD三级链，但暴露了新的结构性阻塞：
+
+- 7264个physical external-hit tokens，SSD demote/promote为300/376，正确性和身份通过；
+- promotion实际SSD load p99约135 ms，CPU→GPU p99约10.9 ms；
+- promotion reservation queue p95却为30.004 s，13个请求等待约30 s后才
+  `queue_stall_fallback`；
+- learn/shift/recall TTFT p95约29.3/29.3/25.7 s，最大dispatch lag 8.34 s；
+- wait reason为`cpu_allocation_unavailable` 67次、`owner_limit` 29次。
+
+因此最终结论恢复为**功能资格Go、C8性能测试准入No-Go**：
 
 - 主数据面正确性、失败语义、资源边界、模块边界、codec和策略接口已通过本轮功能资格。
 - 当前默认`auto`不会启用已知慢于native的MLT；强制`on`只用于专项功能或优化实验。
@@ -179,9 +211,33 @@ manifest文件SHA256：
   只保留为资格/边界诊断，不能进入性能结论。
 - 真实crash/NVMe长压、多模型、多KV group、多GPU/TP/PP仍为明确未验证能力，不冒充基础
   单卡数据面阻塞项。
-- 当前候选尚未完成执行计划C6要求的2048与4096结构性定点，无法证明代表性负载没有
-  未解释的数量级退化，也无法据此确认正式性能测量已就绪。
+- C6的2048/4096短定点已经闭合，但v2长trace证明promotion竞争路径仍有固定30秒结构性
+  stall；必须先修复为基于实际观测成本和竞争数的有界fail-open。
+- 正式goodput、容量边界、四模式矩阵、消融和比赛性能结论继续冻结。
 
-下一步只能各运行一个高信息量2048/4096定点，记录绝对延迟、物理I/O、external hit和资源
-开销，并按同缓存边界解释退化。出现未解释结构性短板时回到源码整改；两点闭合并更新书面
-评审前，最终性能、goodput、容量和消融继续冻结。
+C6工件位于
+`/root/autodl-tmp/proj21-evidence/c6-structural-4b712c1-20260724/`，111个文件的manifest
+SHA256为`c63af55266f9c42a64e72ff06ca7d0c8174606456736235ff7148c0aae0ca59d`。
+失败v2工件位于
+`/root/autodl-tmp/proj21-evidence/c8-conditional-4b712c1-20260724/v2-connectivity/`；
+内层manifest SHA256为
+`5c2490bdcc37b990e6934ba5a40a86e99b96eda7a8efec1d4df8f01595f9187b`。它是状态机修复的
+回归输入，不是性能结论。
+
+## 8. Promotion修复候选
+
+当前候选没有把30秒常量简单调小，而是拆分了两种生命周期：
+
+- reserve前：稳定wait state、严格FIFO、真实重算/load成本与竞争波次共同决定不可续期的
+  绝对等待预算；缺成本、无收益、预算耗尽或waiter超限均立即fail-open；
+- reserve后：原`promotion_stall_timeout_s`仅作为active-I/O无进展硬watchdog，保持
+  shared-flight consumer、CPU slot和临时pin的既有释放顺序。
+
+load策略在同一请求的一次queue residence内只决定一次，避免scheduler重试污染在线策略
+事件；终态telemetry按请求去重，并区分reserve前与I/O阶段fallback。runner、正式编排器和
+原生门禁均显式透传并记录queue hard timeout、安全因子和waiter上限。before-I/O
+fail-open保留的连续完整CPU前缀使用正式临时read pin，避免`lookup → prepare_load`
+淘汰窗口，并将长prefix查找收敛为线性总成本。当前本地完整
+`tests/test_saver`为713项通过，module boundary、repository hygiene、compileall和
+`git diff --check`通过。以上只证明局部合同，尚未证明原生v2尾延迟已经消失；C8在最小
+原生复验前保持No-Go。

@@ -1114,6 +1114,12 @@ def _base_saver_command(
         str(args.promotion_max_owners),
         "--promotion-reserve-ratio",
         "1.0",
+        "--promotion-queue-hard-timeout-s",
+        str(getattr(args, "promotion_queue_hard_timeout_s", 1.0)),
+        "--promotion-queue-safety-factor",
+        str(getattr(args, "promotion_queue_safety_factor", 2.0)),
+        "--promotion-max-waiters",
+        str(getattr(args, "promotion_max_waiters", 64)),
         "--seed",
         str(args.seed),
         "--port",
@@ -1435,6 +1441,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--ssd-gb", type=float, default=4.0)
     parser.add_argument("--workload-gpu-blocks", type=int)
     parser.add_argument("--promotion-max-owners", type=int, default=2)
+    parser.add_argument("--promotion-queue-hard-timeout-s", type=float, default=1.0)
+    parser.add_argument("--promotion-queue-safety-factor", type=float, default=2.0)
+    parser.add_argument("--promotion-max-waiters", type=int, default=64)
     parser.add_argument(
         "--partial-reserve-ratio",
         type=float,
@@ -1460,6 +1469,12 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
     fault_cases = _parse_csv(args.fault_cases, set(FAULT_CASES), "fault cases")
     if not 0 < args.partial_reserve_ratio <= 1:
         raise ValueError("--partial-reserve-ratio must be in (0, 1]")
+    if float(getattr(args, "promotion_queue_hard_timeout_s", 1.0)) <= 0:
+        raise ValueError("--promotion-queue-hard-timeout-s must be positive")
+    if float(getattr(args, "promotion_queue_safety_factor", 2.0)) <= 0:
+        raise ValueError("--promotion-queue-safety-factor must be positive")
+    if int(getattr(args, "promotion_max_waiters", 64)) <= 0:
+        raise ValueError("--promotion-max-waiters must be positive")
     results: dict[str, Any] = {}
     for index, gate in enumerate(selected_gates):
         gate_dir = args.output_root / f"{index + 1:02d}-{gate}"
@@ -1536,6 +1551,17 @@ def _run(args: argparse.Namespace) -> dict[str, Any]:
         "schema_version": "saver.native-data-gates.v1",
         "status": overall,
         "passed": overall == "passed",
+        "config": {
+            "promotion_queue_hard_timeout_s": float(
+                getattr(args, "promotion_queue_hard_timeout_s", 1.0)
+            ),
+            "promotion_queue_safety_factor": float(
+                getattr(args, "promotion_queue_safety_factor", 2.0)
+            ),
+            "promotion_max_waiters": int(
+                getattr(args, "promotion_max_waiters", 64)
+            ),
+        },
         "selected_gates": selected_gates,
         "results": results,
         "evidence_boundary": (

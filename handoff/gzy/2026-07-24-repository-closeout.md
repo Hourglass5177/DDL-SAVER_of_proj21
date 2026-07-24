@@ -6,9 +6,9 @@
 - 起始提交：`e46527a`
 - 当前计划：
   `docs/analysis/2026-07-24-repository-closeout-execution-plan.md`
-- 状态：C7原生功能资格关闭；C6首次2048诊断暴露正式runner的请求归属缺陷，修复已完成
-  本地验证，等待原生Linux同点复验；4096尚未运行，C8性能测试准入No-Go。最终性能矩阵、
-  正式goodput、容量边界和完整消融尚未启动
+- 状态：C6短定点/C7功能资格闭合；promotion有界fail-open候选已完成本地实现和713项
+  回归，等待最小原生复验。C8保持No-Go，最终性能矩阵、正式goodput、容量边界和完整消融
+  冻结
 
 ## 已确认事实
 
@@ -47,14 +47,48 @@
 空/重复trace ID整段fail-closed，并单独统计direct/envelope/unmatched/ambiguous和跨run
 事件。该修改只修复证据归属，不改变策略决策或数据面。
 
-请求归属修复后，本地完整`tests/test_saver`为`678 passed`；compileall、模块边界、
-repository hygiene和`git diff --check`同时通过。这里的678是新代码工作树证据，原生Linux
-667项仍绑定`f5c3ea7`，二者不得混写。
+请求归属与replay调度回归补齐后，本地完整`tests/test_saver`为`679 passed`；compileall、
+模块边界、repository hygiene和`git diff --check`同时通过。这里的679是新工作树证据，
+原生Linux 667项仍绑定`f5c3ea7`，二者不得混写。
 
 首次诊断工件：
-`/root/autodl-tmp/proj21-evidence/c6-structural-f5c3ea7-20260724/ctx2048`。下一次只以
-0.25至0.5 RPS、`max_concurrency=1`和不变的250 ms门禁重跑同一2048 diagnostic；它仍不
-能冒充v2 connectivity或正式性能点。
+`/root/autodl-tmp/proj21-evidence/c6-structural-f5c3ea7-20260724/ctx2048`。随后先以
+0.5 RPS、`max_concurrency=1`和不变的250 ms门禁复验同一2048 diagnostic；它仍不能冒充
+v2 connectivity或正式性能点。
+
+提交`4b712c1`的0.5 RPS原生复验确认请求归属修复生效：268个事件归入四个phase，
+1739个加权策略动作可按请求归属，全部使用锚定vLLM completion envelope，跨run事件为0；
+SAVER有80个物理external-hit tokens。SAVER与native均为16/16完成、trace/request/response
+identity和长度完整，但最大dispatch lag分别为1479 ms与2167 ms，超过未放宽的250 ms
+门禁，因此两点都无效。
+
+这不是单纯继续降到0.25 RPS就能修复的问题。锁定trace在1 RPS下最小相邻到达间隔只有
+20.5 ms，缩放到0.25 RPS也只有82.1 ms；本轮单请求E2E p99分别约1046 ms和1159 ms。
+`max_concurrency=1`会在Poisson burst处形成客户端排队。为避免无信息重跑，已停止4096，
+只读代码复核确认replay先等待planned arrival、再等待并发semaphore，dispatch lag包含
+semaphore排队；精确回放门禁校验scaled offsets但不要求单并发。因此选用同一v1 trace、
+0.5 RPS和有界`max_concurrency=4`复验是合法diagnostic：它不改变trace内容或250 ms门禁，
+也不能冒充已锁定的v2 connectivity。无需为此重新物化trace。
+
+复验工件：
+`/root/autodl-tmp/proj21-evidence/c6-structural-4b712c1-20260724/`，manifest 37文件，
+SHA256 `7a1448727a5e1d38b667592e50b6ee072ae2863e97343afba8c9936a490686bf`。
+
+补充调度回归后，以同一v1 trace、0.5 RPS、`max_concurrency=4`和250 ms门禁完成有效的
+2048/4096 diagnostic：
+
+| context | mode | dispatch lag | TTFT mean/p95 | E2E mean/p95 | throughput | physical external hit |
+|---|---|---:|---:|---:|---:|---:|
+| 2048 | SAVER | 3.02 ms | 174.7 / 239.8 ms | 1109 / 1249 ms | 0.4846 | 80 CPU tokens |
+| 2048 | native | 3.39 ms | 174.3 / 227.5 ms | 1066 / 1208 ms | 0.4840 | N/A |
+| 4096 | SAVER | 5.03 ms | 473.5 / 1038.9 ms | 1319 / 1921 ms | 0.4717 | 608 CPU tokens |
+| 4096 | native | 3.27 ms | 457.1 / 937.0 ms | 1321 / 2046 ms | 0.4702 | N/A |
+
+全部点16/16完成，trace/request/response identity、长度、策略归属、资源采样和commit门禁
+通过。2048基本持平；4096 TTFT mean约高3.6%、p95约高10.9%，但E2E和吞吐持平。后者是
+必须在可信配对中跟踪的尾延迟风险，不是单次16请求diagnostic已经证明的结构性缺陷。
+C6工件加入有效点后共111个文件，最终manifest SHA256为
+`c63af55266f9c42a64e72ff06ca7d0c8174606456736235ff7148c0aae0ca59d`。
 
 ## 本轮已实施
 
@@ -155,9 +189,39 @@ git diff --check：passed
 
 ## 下一条任务
 
-当前唯一进行中任务是把请求归属修复提交到`gzy`，再以同一锁定v1 trace低压重跑2048
-diagnostic。必须保持`max_dispatch_lag_ms=250`、`max_concurrency=1`、两模式同一offered
-rate，并同时满足exact replay、请求/响应ID、策略动作归属、零解析错误和正确commit。若
-2048仍失败，保存新证据并停止；只有通过且无未解释结构性退化才运行4096。两点闭合并重新
-评审C8前，不得开始正式goodput、容量、四指标矩阵或消融，也不得把本轮诊断数字写入比赛
-性能结论。
+提交`4b712c1`上的锁定v2 low-pressure单模式connectivity已完成480/480、三级链和正确性，
+但因promotion queue固定30秒stall而未通过exact arrival：最大dispatch lag 8.34秒，
+learn/shift/recall TTFT p95约29.3/29.3/25.7秒。promotion实际SSD load和CPU→GPU p99仅
+约135/10.9 ms；96次reservation wait中67次为CPU allocation、29次为owner limit，13次
+在约30秒后`queue_stall_fallback`。
+
+失败工件：
+`/root/autodl-tmp/proj21-evidence/c8-conditional-4b712c1-20260724/v2-connectivity/`；
+内层manifest共14项并通过校验，SHA256为
+`5c2490bdcc37b990e6934ba5a40a86e99b96eda7a8efec1d4df8f01595f9187b`；包含driver日志
+和内层manifest的外层索引SHA256为
+`45b5bca2b6af3585ef03fdcf4fe4adb9b78868adf6463bed60ad2a7ff8036a93`。
+
+根因位于`promotion_stall_timeout_s`同时承担queue resource admission和active I/O
+watchdog。请求进入queue后，`lookup()`持续返回`None`，vLLM不会重算；owner limit、CPU
+reserve、SSD read slot或CPU allocation失败只在每个scheduler step重试，固定30秒后才
+fail-open。SSD load成本已有真实EWMA，却没有参与queue deadline，且reason变化共享同一
+盲等上限。
+
+当前候选已完成promotion竞争状态机修复：
+
+- reserve前queue使用稳定请求级wait state与严格FIFO，最大64 waiter；
+- 首次原子reservation仍会尝试；资源不可用后，缺少真实成本或预计等待不优于重算则立即
+  fail-open，否则deadline取1秒硬上限、重算收益余量和2倍预测等待的最小值；
+- reason变化、scheduler重试和策略sticky均不能延长绝对deadline；
+- load策略在同一次queue residence只记录一次；fallback仍只作用于本请求，不删除ready
+  payload、不破坏shared flight或临时/常规引用；
+- before-I/O fallback以单次`prepare_read`临时pin住首个缺口前的连续完整CPU前缀，
+  `prepare_load`取得常规引用后释放；长prefix lookup为线性总成本；
+- 原30秒stall参数只约束reserve后的active-I/O无进展；
+- queue transition与每请求唯一终态延迟分离，并区分before/during I/O fallback。
+
+promotion policy聚焦87项、本地完整`tests/test_saver`713项通过；module boundary、repository
+hygiene、compileall和diff check通过。当前唯一任务是提交该稳定候选，然后只用同一失败
+trace做一次最小原生回归，要求30秒queue tail消失、正确性/物理external hit/引用与
+exact-arrival不退化。正式goodput、容量、四项指标矩阵、完整消融和比赛性能结论继续冻结。

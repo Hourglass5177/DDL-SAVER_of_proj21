@@ -6,6 +6,8 @@ import pytest
 
 from src.integration.vllm.offloading.manager import (
     _PromotionScan,
+    _PromotionJobToken,
+    _PromotionWaitState,
     SAVERPrimaryTierOffloadingManager,
     SAVERTieringOffloadingManager,
 )
@@ -485,6 +487,15 @@ class _LookupMetrics:
 
 
 class _LookupCoordinator:
+    def __init__(
+        self,
+        *,
+        recompute_cost_us=100_000_000.0,
+        load_cost_us=100_000.0,
+    ):
+        self.recompute_cost_us = recompute_cost_us
+        self.load_cost_us = load_cost_us
+
     def observe_lookup(self, *_args):
         pass
 
@@ -498,10 +509,10 @@ class _LookupCoordinator:
         return SAVERDecision("load", True, Tier.GPU, 1.0, "accepted")
 
     def estimate_recompute_cost_us(self, *_args):
-        return None
+        return self.recompute_cost_us
 
-    def estimate_load_cost_us(self, *_args):
-        return None
+    def estimate_load_cost_us(self, _blocks):
+        return self.load_cost_us
 
     def emit_feature_summary(self):
         pass
@@ -512,18 +523,26 @@ class _PrefixPrimary:
         self.capacity_blocks = capacity
         self.state = {key: True for key in ready}
         self.prepare_write_calls = []
+        self.prepare_read_calls = []
         self.pin_counts = defaultdict(int)
+        self.lookup_calls = 0
         self.fail_reservation = False
+        self.fail_prepare_read_call = None
         self.fail_gpu_prepare = False
 
     def lookup(self, key, _context):
+        self.lookup_calls += 1
         return self.state.get(key, False)
 
     def prepare_read(self, keys, _context):
-        for key in keys:
+        key_list = list(keys)
+        self.prepare_read_calls.append(key_list)
+        if self.fail_prepare_read_call == len(self.prepare_read_calls):
+            raise RuntimeError("ready pin unavailable")
+        for key in key_list:
             assert self.state.get(key) is True
             self.pin_counts[key] += 1
-        return CPULoadStoreSpec(list(range(len(keys))))
+        return CPULoadStoreSpec(list(range(len(key_list))))
 
     def complete_read(self, keys, _context):
         for key in keys:
@@ -611,6 +630,9 @@ def _lookup_manager(
     tier=None,
     *,
     timeout_ns=30_000_000_000,
+    queue_timeout_ns=1_000_000_000,
+    queue_safety_factor=2.0,
+    max_waiters=64,
     max_owners=2,
     reserve_ratio=1.0,
 ):
@@ -620,14 +642,16 @@ def _lookup_manager(
     manager._saver_metrics = _LookupMetrics()
     manager._saver_hash_block_size = 16
     manager._promotion_stall_timeout_ns = timeout_ns
+    manager._promotion_queue_hard_timeout_ns = queue_timeout_ns
+    manager._promotion_queue_safety_factor = queue_safety_factor
+    manager._promotion_max_waiters = max_waiters
     manager._promotion_max_owners = max_owners
     manager._promotion_reserve_ratio = reserve_ratio
     manager._promotion_partial_enabled = True
     manager._promotion_plans = {}
     manager._promotion_scans = {}
     manager._promotion_queue = OrderedDict()
-    manager._promotion_wait_started_ns = {}
-    manager._promotion_wait_reasons = {}
+    manager._promotion_ready_fallbacks = {}
     manager._promotion_bypass = set()
     manager._promotion_cutoff_keys = {}
     manager._promotion_reserved_refs = {}
@@ -1196,6 +1220,78 @@ def test_promotion_submit_exception_rolls_back_every_reservation():
     assert manager._promotion_reserved_refs == {}
     assert key not in primary.state
     assert primary.pin_counts[key] == 0
+    reserved = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_plan_reserved" and fields["request_id"] == context.req_id
+    ]
+    fallback = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_fallback" and fields["request_id"] == context.req_id
+    ]
+    assert len(reserved) == 1
+    assert len(fallback) == 1
+    assert fallback[0]["reason"] == "ssd_load_submit_failed"
+    assert fallback[0]["fallback_stage"] == "during_io"
+    assert fallback[0]["queue_terminal_reason"] is None
+    event_names = [event for event, _fields in manager._saver_metrics.events]
+    assert event_names.index("promotion_plan_reserved") < event_names.index(
+        "promotion_fallback"
+    )
+
+
+def test_shared_flight_loss_keeps_the_single_reserved_queue_terminal():
+    class VanishingTokenDict(dict):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.get_calls = 0
+
+        def get(self, key, default=None):
+            self.get_calls += 1
+            if self.get_calls >= 2:
+                return default
+            return super().get(key, default)
+
+    key = _key(152)
+    context = ReqContext("shared-flight-lost")
+    primary = _PrefixPrimary(capacity=1)
+    primary.state[key] = None
+    tier = _PrefixTier([key])
+    manager = _lookup_manager(primary, tier)
+    job_id = 991
+    manager._promotion_key_jobs[key] = job_id
+    manager._promotion_job_tokens = VanishingTokenDict(
+        {
+            job_id: _PromotionJobToken(
+                req_id="producer",
+                keys=(key,),
+                tier=tier,
+                consumers={"producer"},
+            )
+        }
+    )
+
+    assert manager.lookup(key, context) is None
+    manager.on_schedule_end()
+
+    reserved = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_plan_reserved" and fields["request_id"] == context.req_id
+    ]
+    fallback = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_fallback" and fields["request_id"] == context.req_id
+    ]
+    assert len(reserved) == 1
+    assert len(fallback) == 1
+    assert fallback[0]["reason"] == "shared_flight_lost"
+    assert fallback[0]["fallback_stage"] == "during_io"
+    assert fallback[0]["queue_terminal_reason"] is None
+    assert context.req_id not in manager._promotion_queue
+    assert context.req_id not in manager._promotion_plans
 
 
 def test_stale_ready_only_scan_is_removed_from_the_wait_queue():
@@ -1212,8 +1308,6 @@ def test_stale_ready_only_scan_is_removed_from_the_wait_queue():
 
     assert context.req_id not in manager._promotion_queue
     assert context.req_id not in manager._promotion_scans
-    assert context.req_id not in manager._promotion_wait_started_ns
-    assert context.req_id not in manager._promotion_wait_reasons
 
 
 def test_tiering_shutdown_clears_all_promotion_state_and_reservations():
@@ -1233,8 +1327,7 @@ def test_tiering_shutdown_clears_all_promotion_state_and_reservations():
     assert manager._promotion_plans == {}
     assert manager._promotion_scans == {}
     assert manager._promotion_queue == OrderedDict()
-    assert manager._promotion_wait_started_ns == {}
-    assert manager._promotion_wait_reasons == {}
+    assert manager._promotion_ready_fallbacks == {}
     assert manager._promotion_bypass == set()
     assert manager._promotion_cutoff_keys == {}
     assert manager._promotion_job_tokens == {}
@@ -1286,12 +1379,12 @@ def test_tiering_rolls_back_ready_pins_when_atomic_allocation_waits():
     assert tier.jobs == []
 
 
-def test_tiering_wait_timeout_fails_open_to_recomputation(monkeypatch):
+def test_tiering_queue_hard_timeout_fails_open_to_recomputation(monkeypatch):
     cold = _key(32)
     primary = _PrefixPrimary(capacity=1)
     primary.fail_reservation = True
     tier = _PrefixTier([cold])
-    manager = _lookup_manager(primary, tier, timeout_ns=5)
+    manager = _lookup_manager(primary, tier, queue_timeout_ns=5)
     ticks = iter((10, 10, 12, 20, 20, 20))
     monkeypatch.setattr(
         "src.integration.vllm.offloading.manager.time.monotonic_ns",
@@ -1304,6 +1397,538 @@ def test_tiering_wait_timeout_fails_open_to_recomputation(monkeypatch):
     assert manager.lookup(cold, ReqContext("stalled")) is None
     manager.on_schedule_end()
     assert "stalled" in manager._promotion_bypass
+    fallbacks = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_fallback"
+    ]
+    assert fallbacks[-1]["reason"] == "resource_wait_budget_exhausted"
+
+
+def test_resource_wait_without_cost_or_cpu_allocation_fails_open_immediately():
+    cold = _key(130)
+    primary = _PrefixPrimary(capacity=1)
+    primary.fail_reservation = True
+    tier = _PrefixTier([cold])
+    manager = _lookup_manager(primary, tier)
+    manager._coordinator = _LookupCoordinator(
+        recompute_cost_us=None,
+        load_cost_us=100.0,
+    )
+    context = ReqContext("cost-unavailable")
+
+    assert manager.lookup(cold, context) is None
+    manager.on_schedule_end()
+
+    assert context.req_id in manager._promotion_bypass
+    assert context.req_id not in manager._promotion_queue
+    assert manager._promotion_plans == {}
+    assert primary.pin_counts[cold] == 0
+    fallback = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_fallback"
+    ][-1]
+    assert fallback["reason"] == "resource_wait_cost_unavailable"
+    assert fallback["queue_terminal_reason"] == "resource_wait_cost_unavailable"
+    assert fallback["fallback_stage"] == "before_io"
+
+
+def test_before_io_fallback_preserves_only_contiguous_ready_cpu_prefix():
+    ready_a, ready_b, cold, tail = (_key(value) for value in range(147, 151))
+    context = ReqContext("ready-prefix-fallback")
+    primary = _PrefixPrimary(capacity=3, ready=[ready_a, ready_b])
+    primary.fail_reservation = True
+    tier = _PrefixTier([cold])
+    manager = _lookup_manager(primary, tier)
+    manager._coordinator = _LookupCoordinator(
+        recompute_cost_us=None,
+        load_cost_us=100.0,
+    )
+
+    assert manager.lookup(ready_a, context) is True
+    assert manager.lookup(ready_b, context) is True
+    assert manager.lookup(cold, context) is None
+    assert manager.lookup(tail, context) is False
+    manager.on_schedule_end()
+
+    fallback_prefix = manager._promotion_ready_fallbacks[context.req_id]
+    assert fallback_prefix.keys == (ready_a, ready_b)
+    assert manager.lookup(ready_a, context) is True
+    assert manager.lookup(ready_b, context) is True
+    assert manager.lookup(cold, context) is False
+    assert manager.lookup(tail, context) is False
+    assert primary.pin_counts[ready_a] == 1
+    assert primary.pin_counts[ready_b] == 1
+    assert primary.state[ready_a] is True
+    assert primary.state[ready_b] is True
+    assert manager._promotion_plans == {}
+    fallback_lookup = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "external_lookup" and fields.get("fallback_cpu_ready")
+    ][-1]
+    assert fallback_lookup["ready"] is False
+    assert fallback_lookup["blocks"] == 0
+    assert fallback_lookup["tokens"] == 0
+
+    # Simulate a forced eviction despite the temporary pin. The observed miss
+    # latches the whole fallback closed rather than exposing a stale CPU hit.
+    primary.state.pop(ready_b)
+    assert manager.lookup(ready_b, context) is False
+    assert manager.lookup(ready_a, context) is False
+    assert manager._promotion_ready_fallbacks[context.req_id].invalidated
+    assert primary.pin_counts[ready_a] == 1
+    assert primary.pin_counts[ready_b] == 1
+
+    manager.on_request_finished(context)
+    assert context.req_id not in manager._promotion_ready_fallbacks
+    assert primary.pin_counts[ready_a] == 0
+    assert primary.pin_counts[ready_b] == 0
+
+
+def _trigger_before_io_ready_fallback(primary, tier, context, keys):
+    manager = _lookup_manager(primary, tier)
+    manager._coordinator = _LookupCoordinator(
+        recompute_cost_us=None,
+        load_cost_us=100.0,
+    )
+    for key in keys:
+        manager.lookup(key, context)
+    manager.on_schedule_end()
+    return manager
+
+
+def test_ready_prefix_fallback_lookup_is_linear_after_one_atomic_pin():
+    ready_keys = [_key(value) for value in range(1, 65)]
+    cold = _key(65)
+    context = ReqContext("ready-prefix-linear")
+    primary = _PrefixPrimary(capacity=65, ready=ready_keys)
+    primary.fail_reservation = True
+    manager = _trigger_before_io_ready_fallback(
+        primary,
+        _PrefixTier([cold]),
+        context,
+        [*ready_keys, cold],
+    )
+
+    fallback = manager._promotion_ready_fallbacks[context.req_id]
+    assert fallback.keys == tuple(ready_keys)
+    assert primary.prepare_read_calls[-1] == ready_keys
+    assert all(primary.pin_counts[key] == 1 for key in ready_keys)
+
+    prepare_calls = len(primary.prepare_read_calls)
+    primary.lookup_calls = 0
+    assert all(manager.lookup(key, context) is True for key in ready_keys)
+    assert primary.lookup_calls == len(ready_keys)
+    assert len(primary.prepare_read_calls) == prepare_calls
+
+    manager.on_request_finished(context)
+    assert all(primary.pin_counts[key] == 0 for key in ready_keys)
+
+
+def test_ready_prefix_fallback_keeps_multi_kv_groups_whole():
+    complete_g0, complete_g1 = _group_key(71, 0), _group_key(71, 1)
+    partial_g0, partial_g1 = _group_key(72, 0), _group_key(72, 1)
+    context = ReqContext("ready-prefix-multi-kv")
+    primary = _PrefixPrimary(
+        capacity=4,
+        ready=[complete_g0, complete_g1, partial_g0],
+    )
+    primary.fail_reservation = True
+    manager = _trigger_before_io_ready_fallback(
+        primary,
+        _PrefixTier([partial_g1]),
+        context,
+        [complete_g0, complete_g1, partial_g0, partial_g1],
+    )
+
+    fallback = manager._promotion_ready_fallbacks[context.req_id]
+    assert fallback.keys == (complete_g0, complete_g1)
+    assert manager.lookup(complete_g0, context) is True
+    assert manager.lookup(complete_g1, context) is True
+    assert manager.lookup(partial_g0, context) is False
+    assert primary.pin_counts[complete_g0] == 1
+    assert primary.pin_counts[complete_g1] == 1
+    assert primary.pin_counts[partial_g0] == 0
+
+    manager.on_request_finished(context)
+    assert primary.pin_counts[complete_g0] == 0
+    assert primary.pin_counts[complete_g1] == 0
+
+
+def test_ready_prefix_fallback_drops_whole_prefix_when_atomic_pin_fails():
+    ready, cold = _key(73), _key(74)
+    context = ReqContext("ready-prefix-pin-failed")
+    primary = _PrefixPrimary(capacity=2, ready=[ready])
+    primary.fail_reservation = True
+    # The first pin is the ordinary reservation attempt; make the fallback's
+    # single atomic pin acquisition fail instead.
+    primary.fail_prepare_read_call = 2
+    manager = _trigger_before_io_ready_fallback(
+        primary,
+        _PrefixTier([cold]),
+        context,
+        [ready, cold],
+    )
+
+    assert context.req_id not in manager._promotion_ready_fallbacks
+    assert primary.pin_counts[ready] == 0
+    assert manager.lookup(ready, context) is False
+
+
+def test_ready_prefix_fallback_releases_pins_after_gpu_prepare():
+    ready, cold = _key(75), _key(76)
+    context = ReqContext("ready-prefix-gpu-prepare")
+    primary = _PrefixPrimary(capacity=2, ready=[ready])
+    primary.fail_reservation = True
+    manager = _trigger_before_io_ready_fallback(
+        primary,
+        _PrefixTier([cold]),
+        context,
+        [ready, cold],
+    )
+
+    assert primary.pin_counts[ready] == 1
+    manager.prepare_load([ready], context)
+    assert context.req_id not in manager._promotion_ready_fallbacks
+    # The regular GPU-load reference remains until complete_load; only the
+    # temporary fallback pin was released by prepare_load.
+    assert primary.pin_counts[ready] == 1
+    manager.complete_load([ready], context)
+    assert primary.pin_counts[ready] == 0
+
+
+def test_ready_prefix_fallback_releases_pins_when_gpu_prepare_raises():
+    ready, cold = _key(77), _key(78)
+    context = ReqContext("ready-prefix-gpu-failed")
+    primary = _PrefixPrimary(capacity=2, ready=[ready])
+    primary.fail_reservation = True
+    manager = _trigger_before_io_ready_fallback(
+        primary,
+        _PrefixTier([cold]),
+        context,
+        [ready, cold],
+    )
+
+    primary.fail_gpu_prepare = True
+    with pytest.raises(RuntimeError, match="boom"):
+        manager.prepare_load([ready], context)
+
+    assert context.req_id not in manager._promotion_ready_fallbacks
+    assert primary.pin_counts[ready] == 0
+
+
+def test_ready_prefix_fallback_shutdown_releases_temporary_pins():
+    ready, cold = _key(79), _key(80)
+    context = ReqContext("ready-prefix-shutdown")
+    primary = _PrefixPrimary(capacity=2, ready=[ready])
+    primary.fail_reservation = True
+    manager = _trigger_before_io_ready_fallback(
+        primary,
+        _PrefixTier([cold]),
+        context,
+        [ready, cold],
+    )
+
+    assert primary.pin_counts[ready] == 1
+    manager.shutdown()
+    assert manager._promotion_ready_fallbacks == {}
+    assert primary.pin_counts[ready] == 0
+
+
+def test_owner_wait_not_beneficial_fails_open_instead_of_deferring():
+    first_key, second_key = _key(131), _key(132)
+    primary = _PrefixPrimary(capacity=2)
+    tier = _PrefixTier([first_key, second_key], max_pending=2)
+    manager = _lookup_manager(primary, tier, max_owners=1)
+    manager._coordinator = _LookupCoordinator(
+        recompute_cost_us=1_000.0,
+        load_cost_us=1_000.0,
+    )
+    first = ReqContext("owner-active")
+    second = ReqContext("owner-not-beneficial")
+
+    assert manager.lookup(first_key, first) is None
+    manager.on_schedule_end()
+    assert manager.lookup(second_key, second) is None
+    manager.on_schedule_end()
+
+    assert second.req_id in manager._promotion_bypass
+    assert second.req_id not in manager._promotion_queue
+    assert second.req_id not in manager._promotion_plans
+    assert primary.pin_counts[second_key] == 0
+    fallback = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_fallback" and fields["request_id"] == second.req_id
+    ][-1]
+    assert fallback["reason"] == "resource_wait_not_beneficial"
+    assert fallback["queue_position"] == 0
+    assert fallback["queue_attempt"] == 1
+    assert fallback["predicted_wait_us"] == 1_000.0
+
+
+def test_queue_retry_reuses_its_sticky_policy_load_decision():
+    class CountingLoadCoordinator(_LookupCoordinator):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def decide_load(self, *args, **kwargs):
+            self.calls += 1
+            return super().decide_load(*args, **kwargs)
+
+    cold = _key(142)
+    primary = _PrefixPrimary(capacity=1)
+    primary.fail_reservation = True
+    tier = _PrefixTier([cold])
+    manager = _lookup_manager(primary, tier)
+    coordinator = CountingLoadCoordinator()
+    manager._coordinator = coordinator
+    context = ReqContext("sticky-policy-retry")
+
+    assert manager.lookup(cold, context) is None
+    manager.on_schedule_end()
+    assert manager.lookup(cold, context) is None
+    manager.on_schedule_end()
+
+    assert coordinator.calls == 1
+    assert context.req_id in manager._promotion_queue
+    state = manager._promotion_queue[context.req_id]
+    assert state.policy_load_admit is True
+    assert state.policy_load_reason == "accepted"
+
+
+def test_policy_rejection_happens_before_owner_resource_wait():
+    class RejectingLoadCoordinator(_LookupCoordinator):
+        def decide_load(self, *_args, **kwargs):
+            if kwargs["req_id"] == "policy-first-owner":
+                return SAVERDecision("load", True, Tier.GPU, 1.0, "accepted")
+            return SAVERDecision("load", False, None, 0.0, "no_benefit")
+
+    first_key, rejected_key = _key(138), _key(139)
+    primary = _PrefixPrimary(capacity=2)
+    tier = _PrefixTier([first_key, rejected_key], max_pending=2)
+    manager = _lookup_manager(primary, tier, max_owners=1)
+    manager._coordinator = RejectingLoadCoordinator()
+    first = ReqContext("policy-first-owner")
+    rejected = ReqContext("policy-before-wait")
+
+    assert manager.lookup(first_key, first) is None
+    manager.on_schedule_end()
+    assert manager.lookup(rejected_key, rejected) is None
+    manager.on_schedule_end()
+
+    assert rejected.req_id in manager._promotion_bypass
+    assert rejected.req_id not in manager._promotion_queue
+    fallback = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_fallback" and fields["request_id"] == rejected.req_id
+    ][-1]
+    assert fallback["reason"] == "policy_no_benefit"
+    assert not any(
+        event == "promotion_reservation_wait" and fields["request_id"] == rejected.req_id
+        for event, fields in manager._saver_metrics.events
+    )
+
+
+def test_waiting_fifo_head_prevents_later_waiter_from_leapfrogging():
+    first_key, later_key = _key(140), _key(141)
+    primary = _PrefixPrimary(capacity=2)
+    primary.fail_reservation = True
+    tier = _PrefixTier([first_key, later_key])
+    manager = _lookup_manager(primary, tier)
+    first = ReqContext("fifo-head")
+    later = ReqContext("fifo-later")
+
+    assert manager.lookup(first_key, first) is None
+    assert manager.lookup(later_key, later) is None
+    manager.on_schedule_end()
+
+    waits = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_reservation_wait"
+    ]
+    assert [fields["request_id"] for fields in waits] == [
+        first.req_id,
+        later.req_id,
+    ]
+    assert list(manager._promotion_queue) == [first.req_id, later.req_id]
+    assert later.req_id not in manager._promotion_bypass
+    assert manager._promotion_queue[later.req_id].budget_ns is not None
+    assert primary.prepare_write_calls == [[first_key]]
+
+
+def test_fifo_successors_preflight_heterogeneous_waits_without_reservation():
+    class HeterogeneousCoordinator(_LookupCoordinator):
+        def estimate_recompute_cost_us(self, req_id, _saved_tokens):
+            return {
+                "fifo-head-budget": 100_000_000.0,
+                "fifo-low-benefit": 100.0,
+                "fifo-missing-cost": None,
+                "fifo-useful": 100_000_000.0,
+            }[req_id]
+
+        def estimate_load_cost_us(self, _blocks):
+            return 100.0
+
+    keys = [_key(value) for value in range(143, 147)]
+    primary = _PrefixPrimary(capacity=4)
+    primary.fail_reservation = True
+    tier = _PrefixTier(keys)
+    manager = _lookup_manager(primary, tier)
+    manager._coordinator = HeterogeneousCoordinator()
+    head = ReqContext("fifo-head-budget")
+    low_benefit = ReqContext("fifo-low-benefit")
+    missing_cost = ReqContext("fifo-missing-cost")
+    useful = ReqContext("fifo-useful")
+
+    for key, context in zip(keys, (head, low_benefit, missing_cost, useful)):
+        assert manager.lookup(key, context) is None
+    manager.on_schedule_end()
+
+    assert primary.prepare_write_calls == [[keys[0]]]
+    assert low_benefit.req_id in manager._promotion_bypass
+    assert missing_cost.req_id in manager._promotion_bypass
+    assert useful.req_id in manager._promotion_queue
+    assert manager._promotion_queue[useful.req_id].budget_ns is not None
+    assert manager._promotion_queue[useful.req_id].policy_load_admit is True
+    fallbacks = {
+        fields["request_id"]: fields["reason"]
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_fallback"
+    }
+    assert fallbacks[low_benefit.req_id] == "resource_wait_not_beneficial"
+    assert fallbacks[missing_cost.req_id] == "resource_wait_cost_unavailable"
+
+
+def test_owner_release_admits_a_fifo_waiter_before_its_cost_budget_expires():
+    first_key, second_key = _key(133), _key(134)
+    primary = _PrefixPrimary(capacity=2)
+    tier = _PrefixTier([first_key, second_key], max_pending=2)
+    manager = _lookup_manager(primary, tier, max_owners=1)
+    manager._coordinator = _LookupCoordinator(
+        recompute_cost_us=100_000_000.0,
+        load_cost_us=100_000.0,
+    )
+    first = ReqContext("owner-release-first")
+    second = ReqContext("owner-release-second")
+
+    assert manager.lookup(first_key, first) is None
+    manager.on_schedule_end()
+    assert manager.lookup(second_key, second) is None
+    manager.on_schedule_end()
+    assert second.req_id in manager._promotion_queue
+
+    tier.finish(index=0)
+    manager._process_finished_jobs()
+    manager.on_request_finished(first)
+    manager._processed_jobs_this_step = False
+    assert manager.lookup(second_key, second) is None
+    manager.on_schedule_end()
+
+    assert second.req_id in manager._promotion_plans
+    assert second.req_id not in manager._promotion_queue
+    reserved = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_plan_reserved" and fields["request_id"] == second.req_id
+    ][-1]
+    assert reserved["queue_attempt"] >= 1
+    assert reserved["queue_budget_us"] is not None
+    assert reserved["queue_terminal_reason"] is None
+
+
+def test_wait_deadline_does_not_extend_when_resource_reason_changes():
+    manager = _lookup_manager(_PrefixPrimary(), _PrefixTier())
+    manager._coordinator = _LookupCoordinator(
+        recompute_cost_us=10_000.0,
+        load_cost_us=10.0,
+    )
+    req_id = "stable-deadline"
+    manager._enter_promotion_wait(req_id, 100)
+
+    assert not manager._wait_for_promotion_resource(
+        req_id,
+        "owner_limit",
+        prefix_blocks=1,
+        missing_blocks=1,
+        reserve_limit_blocks=1,
+        reserved_union_blocks=1,
+        saved_tokens=16,
+        load_blocks=1,
+        now_ns=100,
+    )
+    first_deadline = manager._promotion_queue[req_id].deadline_ns
+    assert not manager._wait_for_promotion_resource(
+        req_id,
+        "ssd_read_slot",
+        prefix_blocks=1,
+        missing_blocks=1,
+        reserve_limit_blocks=1,
+        reserved_union_blocks=1,
+        saved_tokens=16,
+        load_blocks=1,
+        now_ns=101,
+    )
+    state = manager._promotion_queue[req_id]
+    assert state.deadline_ns == first_deadline
+    assert state.attempt == 2
+    assert state.reason == "ssd_read_slot"
+
+
+def test_waiter_limit_fails_open_without_creating_a_deferred_request():
+    first_key, rejected_key = _key(135), _key(136)
+    primary = _PrefixPrimary(capacity=2)
+    tier = _PrefixTier([first_key, rejected_key])
+    manager = _lookup_manager(primary, tier, max_waiters=1)
+    first = ReqContext("only-waiter")
+    rejected = ReqContext("waiter-limit")
+
+    assert manager.lookup(first_key, first) is None
+    assert manager.lookup(rejected_key, rejected) is False
+
+    assert list(manager._promotion_queue) == [first.req_id]
+    assert rejected.req_id in manager._promotion_bypass
+    assert rejected.req_id not in manager._promotion_scans
+    fallback = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_fallback" and fields["request_id"] == rejected.req_id
+    ][-1]
+    assert fallback["reason"] == "waiter_limit"
+    assert fallback["queue_terminal_reason"] == "waiter_limit"
+    assert fallback["queue_position"] == 1
+
+
+def test_active_io_stall_timeout_remains_separate_from_queue_budget(monkeypatch):
+    cold = _key(137)
+    primary = _PrefixPrimary(capacity=1)
+    tier = _PrefixTier([cold])
+    manager = _lookup_manager(primary, tier, timeout_ns=5, queue_timeout_ns=1_000_000)
+    context = ReqContext("active-io-stall")
+
+    assert manager.lookup(cold, context) is None
+    manager.on_schedule_end()
+    plan = manager._promotion_plans[context.req_id]
+    plan.last_progress_ns = 0
+    monkeypatch.setattr(
+        "src.integration.vllm.offloading.manager.time.monotonic_ns",
+        lambda: 10,
+    )
+    manager._finalize_promotion_scans()
+
+    assert context.req_id in manager._promotion_bypass
+    fallback = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_fallback" and fields["request_id"] == context.req_id
+    ][-1]
+    assert fallback["reason"] == "owner_stall_fallback"
+    assert fallback["fallback_stage"] == "during_io"
 
 
 def test_tiering_releases_assembly_pins_when_gpu_prepare_fails():
@@ -1707,7 +2332,10 @@ def test_deferred_backing_yields_to_waiting_prefix_promotions(waiting_state):
     manager._promotion_scans = {}
     context = ReqContext("waiting-promotion")
     if waiting_state == "queue":
-        manager._promotion_queue[context.req_id] = None
+        manager._promotion_queue[context.req_id] = _PromotionWaitState(
+            entered_ns=0,
+            deadline_ns=1,
+        )
     else:
         scan = _PromotionScan(context)
         scan.keys.append(key)

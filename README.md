@@ -405,7 +405,7 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 
 ### 当前不足
 
-1. **性能尚无当前提交的结论**：P0-P6已有本地整改，当前候选的单元、SSD故障、native-copy与强制MLT功能资格已经完成；但仍缺执行计划C6要求的2048/4096结构性性能定点。唯一历史connectivity点不比较模式且SLO成功率仅0.94583，不能据此声称goodput、容量、策略收益或比赛四项指标达标。正式矩阵、goodput与容量搜索继续冻结，先按[仓库收尾执行计划](docs/analysis/2026-07-24-repository-closeout-execution-plan.md)完成两个高信息量定点。
+1. **性能尚无正式结论**：P0-P7整改与功能资格已经完成；当前提交的2048/4096短diagnostic没有数量级退化，但锁定v2低压trace复验暴露promotion竞争路径固定等待约30秒才fail-open，learn/shift/recall尾延迟严重。当前候选已将reserve前等待改为成本/竞争感知的有界FIFO fail-open，并与active-I/O watchdog分离；它仍需最小原生回归确认。C8保持No-Go，现有connectivity不能证明goodput、容量、策略收益或比赛四项指标达标，正式矩阵、goodput、容量搜索和消融继续冻结。
 2. **SSD故障覆盖仍不完整**：clean原生Linux证据已覆盖跨服务复用、定点checksum corruption、ENOSPC、publish窗口错误、load取消、partial short-write和queue saturation；真实进程crash和NVMe长压仍未完成。
 3. **进程拓扑待验收**：新主路径使用vLLM shared offload region，不再依赖legacy tensor单例；多进程、多GPU、TP/PP和多KV group仍缺正式矩阵。
 4. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。

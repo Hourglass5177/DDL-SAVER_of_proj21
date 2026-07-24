@@ -556,6 +556,38 @@ def test_formal_main_rejects_disable_chunked_prefill_before_trace_requirements(
         main()
 
 
+@pytest.mark.parametrize(
+    ("flag", "value", "message"),
+    [
+        ("--promotion-queue-hard-timeout-s", "0", "must be positive"),
+        ("--promotion-queue-safety-factor", "0", "must be positive"),
+        ("--promotion-max-waiters", "0", "must be positive"),
+    ],
+)
+def test_main_rejects_nonpositive_promotion_queue_controls(
+    monkeypatch, tmp_path, flag, value, message
+):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_competition_metrics.py",
+            "--model-path",
+            "/model",
+            "--output-root",
+            str(tmp_path / "result"),
+            "--diagnostic",
+            "--modes",
+            "native",
+            flag,
+            value,
+        ],
+    )
+
+    with pytest.raises(SystemExit, match=message):
+        main()
+
+
 def test_saver_goodput_accepts_physical_cpu_reuse_without_ssd_roundtrip():
     evidence = _saver_physical_reuse_evidence(
         {
@@ -1948,6 +1980,9 @@ def _competition_args(**overrides):
         "saver_backing_max_inflight_jobs": 1,
         "promotion_max_owners": 2,
         "promotion_reserve_ratio": 1.0,
+        "promotion_queue_hard_timeout_s": 1.0,
+        "promotion_queue_safety_factor": 2.0,
+        "promotion_max_waiters": 64,
         "seed": 42,
         "kv_cache_dtype": None,
         "wsl": False,
@@ -1970,6 +2005,9 @@ def test_capacity_command_uses_run_scoped_ssd_by_default(tmp_path):
     assert command[command.index("--capacity-fillers") + 1] == "8"
     assert command[command.index("--saver-store-admission-mode") + 1] == "adaptive"
     assert command[command.index("--saver-store-probation-tokens") + 1] == "384"
+    assert command[command.index("--promotion-queue-hard-timeout-s") + 1] == "1.0"
+    assert command[command.index("--promotion-queue-safety-factor") + 1] == "2.0"
+    assert command[command.index("--promotion-max-waiters") + 1] == "64"
 
 
 def test_throughput_server_uses_run_scoped_ssd_by_default(tmp_path):
@@ -1981,6 +2019,9 @@ def test_throughput_server_uses_run_scoped_ssd_by_default(tmp_path):
     assert server.runtime_parent == str(tmp_path / "server-runtime")
     assert server.saver_store_admission_mode == "adaptive"
     assert server.saver_store_probation_tokens == 384
+    assert server.promotion_queue_hard_timeout_s == 1.0
+    assert server.promotion_queue_safety_factor == 2.0
+    assert server.promotion_max_waiters == 64
     assert server.disable_chunked_prefill is False
 
 

@@ -844,6 +844,13 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
         ),
         promotion_max_owners=getattr(args, "promotion_max_owners", 2),
         promotion_reserve_ratio=getattr(args, "promotion_reserve_ratio", 1.0),
+        promotion_queue_hard_timeout_s=getattr(
+            args, "promotion_queue_hard_timeout_s", 1.0
+        ),
+        promotion_queue_safety_factor=getattr(
+            args, "promotion_queue_safety_factor", 2.0
+        ),
+        promotion_max_waiters=getattr(args, "promotion_max_waiters", 64),
         kv_cache_dtype=args.kv_cache_dtype,
         enable_request_id_headers=bool(getattr(args, "_trace_path", None)),
         workload="serving_goodput",
@@ -1837,6 +1844,12 @@ def _build_capacity_command(
         str(getattr(args, "promotion_max_owners", 2)),
         "--promotion-reserve-ratio",
         str(getattr(args, "promotion_reserve_ratio", 1.0)),
+        "--promotion-queue-hard-timeout-s",
+        str(getattr(args, "promotion_queue_hard_timeout_s", 1.0)),
+        "--promotion-queue-safety-factor",
+        str(getattr(args, "promotion_queue_safety_factor", 2.0)),
+        "--promotion-max-waiters",
+        str(getattr(args, "promotion_max_waiters", 64)),
         "--port",
         str(port),
         "--seed",
@@ -2179,6 +2192,9 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--saver-backing-max-inflight-jobs", type=int, default=1)
     parser.add_argument("--promotion-max-owners", type=int, default=2)
     parser.add_argument("--promotion-reserve-ratio", type=float, default=1.0)
+    parser.add_argument("--promotion-queue-hard-timeout-s", type=float, default=1.0)
+    parser.add_argument("--promotion-queue-safety-factor", type=float, default=2.0)
+    parser.add_argument("--promotion-max-waiters", type=int, default=64)
     parser.add_argument(
         "--recompute-cost-us",
         type=float,
@@ -2278,6 +2294,12 @@ def main() -> None:
         raise SystemExit("--saver-backing-max-inflight-jobs must be positive")
     if not 0 < args.promotion_reserve_ratio <= 1:
         raise SystemExit("--promotion-reserve-ratio must be in (0, 1]")
+    if args.promotion_queue_hard_timeout_s <= 0:
+        raise SystemExit("--promotion-queue-hard-timeout-s must be positive")
+    if args.promotion_queue_safety_factor <= 0:
+        raise SystemExit("--promotion-queue-safety-factor must be positive")
+    if args.promotion_max_waiters <= 0:
+        raise SystemExit("--promotion-max-waiters must be positive")
     if (args.recompute_cost_us is None) != (args.recompute_cost_tokens is None):
         raise SystemExit(
             "--recompute-cost-us and --recompute-cost-tokens must be provided together"

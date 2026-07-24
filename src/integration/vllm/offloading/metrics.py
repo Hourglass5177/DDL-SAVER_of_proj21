@@ -227,6 +227,12 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     promotion_fallback_reasons: dict[str, int] = {}
     promotion_reserved_count = 0
     promotion_released_reasons: dict[str, int] = {}
+    promotion_wait_transition_count = 0
+    promotion_terminal_request_count = 0
+    promotion_duplicate_terminal_count = 0
+    promotion_fallback_before_io = 0
+    promotion_fallback_during_io = 0
+    promotion_terminal_request_ids: set[str] = set()
     promotion_queue_wait_samples_us: list[float] = []
     promotion_plan_elapsed_samples_us: list[float] = []
     ssd_job_origins: dict[str, dict[str, int]] = {
@@ -485,26 +491,52 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                     event.get("requested_backing_blocks", 0) or 0
                 )
             elif name == "promotion_reservation_wait":
+                promotion_wait_transition_count += 1
                 reason = str(event.get("reason", "unknown"))
                 promotion_wait_reasons[reason] = (
                     promotion_wait_reasons.get(reason, 0) + 1
                 )
-                value = event.get("queue_wait_us")
-                if value is not None:
-                    promotion_queue_wait_samples_us.append(float(value))
             elif name == "promotion_plan_reserved":
                 promotion_reserved_count += 1
-                value = event.get("queue_wait_us")
-                if value is not None:
-                    promotion_queue_wait_samples_us.append(float(value))
+                request_id = str(event.get("request_id", "")).strip()
+                if request_id and request_id in promotion_terminal_request_ids:
+                    promotion_duplicate_terminal_count += 1
+                else:
+                    if request_id:
+                        promotion_terminal_request_ids.add(request_id)
+                    promotion_terminal_request_count += 1
+                    value = event.get("queue_wait_us")
+                    if value is not None:
+                        promotion_queue_wait_samples_us.append(float(value))
             elif name == "promotion_fallback":
                 reason = str(event.get("reason", "unknown"))
                 promotion_fallback_reasons[reason] = (
                     promotion_fallback_reasons.get(reason, 0) + 1
                 )
-                value = event.get("queue_wait_us")
-                if value is not None:
-                    promotion_queue_wait_samples_us.append(float(value))
+                request_id = str(event.get("request_id", "")).strip()
+                fallback_stage = str(event.get("fallback_stage", "")).strip()
+                if not fallback_stage:
+                    # Historical events did not carry a stage. A preceding
+                    # reservation is enough to classify this as an I/O-phase
+                    # fallback without changing old raw artifacts.
+                    fallback_stage = (
+                        "during_io"
+                        if request_id and request_id in promotion_terminal_request_ids
+                        else "before_io"
+                    )
+                if fallback_stage == "during_io":
+                    promotion_fallback_during_io += 1
+                else:
+                    promotion_fallback_before_io += 1
+                    if request_id and request_id in promotion_terminal_request_ids:
+                        promotion_duplicate_terminal_count += 1
+                    else:
+                        if request_id:
+                            promotion_terminal_request_ids.add(request_id)
+                        promotion_terminal_request_count += 1
+                        value = event.get("queue_wait_us")
+                        if value is not None:
+                            promotion_queue_wait_samples_us.append(float(value))
             elif name == "promotion_plan_released":
                 reason = str(event.get("reason", "unknown"))
                 promotion_released_reasons[reason] = (
@@ -659,6 +691,11 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "reserved_count": promotion_reserved_count,
         "fallback_reasons": promotion_fallback_reasons,
         "released_reasons": promotion_released_reasons,
+        "wait_transition_count": promotion_wait_transition_count,
+        "terminal_wait_request_count": promotion_terminal_request_count,
+        "duplicate_terminal_count": promotion_duplicate_terminal_count,
+        "fallback_before_io": promotion_fallback_before_io,
+        "fallback_during_io": promotion_fallback_during_io,
         "queue_wait_us": latency_distribution(promotion_queue_wait_samples_us),
         "plan_elapsed_us": latency_distribution(promotion_plan_elapsed_samples_us),
     }

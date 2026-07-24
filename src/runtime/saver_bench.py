@@ -848,6 +848,9 @@ def _build_server_cmd(
     saver_backing_max_inflight_jobs: int = 1,
     promotion_max_owners: int = 2,
     promotion_reserve_ratio: float = 1.0,
+    promotion_queue_hard_timeout_s: float = 1.0,
+    promotion_queue_safety_factor: float = 2.0,
+    promotion_max_waiters: int = 64,
     metrics_mode: str | None = None,
     kv_cache_dtype: str | None = None,
     block_size: int | None = None,
@@ -937,6 +940,13 @@ def _build_server_cmd(
             ),
             "promotion_max_owners": int(promotion_max_owners),
             "promotion_reserve_ratio": float(promotion_reserve_ratio),
+            "promotion_queue_hard_timeout_s": float(
+                promotion_queue_hard_timeout_s
+            ),
+            "promotion_queue_safety_factor": float(
+                promotion_queue_safety_factor
+            ),
+            "promotion_max_waiters": int(promotion_max_waiters),
             "mlt_mode": effective_mlt_mode,
             "native_cpu_ops": native_cpu_ops,
             "mlt_staging_pool_bytes": int(mlt_staging_pool_mb * 1024 ** 2),
@@ -1108,6 +1118,13 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         promotion_reserve_ratio=float(
             getattr(args, "promotion_reserve_ratio", 1.0)
         ),
+        promotion_queue_hard_timeout_s=float(
+            getattr(args, "promotion_queue_hard_timeout_s", 1.0)
+        ),
+        promotion_queue_safety_factor=float(
+            getattr(args, "promotion_queue_safety_factor", 2.0)
+        ),
+        promotion_max_waiters=int(getattr(args, "promotion_max_waiters", 64)),
         metrics_mode=getattr(args, "metrics_mode", None),
         kv_cache_dtype=getattr(args, "kv_cache_dtype", None),
         block_size=(
@@ -3338,6 +3355,13 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "saver_backing_max_inflight_jobs": getattr(
                 args, "saver_backing_max_inflight_jobs", 1
             ),
+            "promotion_queue_hard_timeout_s": getattr(
+                args, "promotion_queue_hard_timeout_s", 1.0
+            ),
+            "promotion_queue_safety_factor": getattr(
+                args, "promotion_queue_safety_factor", 2.0
+            ),
+            "promotion_max_waiters": getattr(args, "promotion_max_waiters", 64),
             "connector_mode": args.connector_mode,
             **_single_result_policy_config(args),
             "compression_requested": False,
@@ -3942,6 +3966,24 @@ def _parse_args():
         default=1.0,
         help="Maximum fraction of CPU primary blocks reserved by active prefixes",
     )
+    p.add_argument(
+        "--promotion-queue-hard-timeout-s",
+        type=float,
+        default=1.0,
+        help="Bounded queue wait timeout before a promotion fails open",
+    )
+    p.add_argument(
+        "--promotion-queue-safety-factor",
+        type=float,
+        default=2.0,
+        help="Multiplier for the observed promotion queue wait budget",
+    )
+    p.add_argument(
+        "--promotion-max-waiters",
+        type=int,
+        default=64,
+        help="Maximum queued promotion waiters before fail-open",
+    )
     p.add_argument("--port", type=int, default=18910)
     p.add_argument(
         "--runtime-parent",
@@ -4170,6 +4212,16 @@ def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
     return True
 
 
+def _validate_promotion_queue_args(args: argparse.Namespace) -> None:
+    """Reject invalid bounded-promotion queue controls before serving starts."""
+    if float(getattr(args, "promotion_queue_hard_timeout_s", 1.0)) <= 0:
+        raise SystemExit("--promotion-queue-hard-timeout-s must be positive")
+    if float(getattr(args, "promotion_queue_safety_factor", 2.0)) <= 0:
+        raise SystemExit("--promotion-queue-safety-factor must be positive")
+    if int(getattr(args, "promotion_max_waiters", 64)) <= 0:
+        raise SystemExit("--promotion-max-waiters must be positive")
+
+
 def _validate_service_gate_evidence_args(args: argparse.Namespace) -> bool:
     """Keep service-gate producers outside normal/formal benchmark modes."""
     workload = getattr(args, "workload", None)
@@ -4305,6 +4357,7 @@ def _validate_service_gate_evidence_args(args: argparse.Namespace) -> bool:
 
 def main():
     args = _parse_args()
+    _validate_promotion_queue_args(args)
     _validate_service_gate_evidence_args(args)
     trace_pair_diagnostic = _validate_trace_pair_diagnostic_args(args)
     if trace_pair_diagnostic:

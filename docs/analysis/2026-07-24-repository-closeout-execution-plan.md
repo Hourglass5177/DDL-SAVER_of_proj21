@@ -3,7 +3,8 @@
 日期：2026-07-24
 执行分支：`gzy`
 起始提交：`e46527a`
-状态：C0-C5与C7范围内完成；C6当前候选定点待补，C8性能测试准入No-Go
+状态：C0-C7范围内完成；promotion有界fail-open候选已完成本地实现，等待最小原生复验；
+C8保持No-Go
 
 ## 1. 目标和范围
 
@@ -28,10 +29,10 @@
 | P2 模块边界 | 本轮完成 | AST 导入边界和 LMCache 决策记录已落地 |
 | P3 代码与测试治理 | 范围内完成 | native gate已安全拆分；高耦合trace/runner不作机械拆分 |
 | P4 故障语义 | 范围内完成 | short-write、queue saturation原生门禁通过；真实crash保持unsupported |
-| P5 本地回归 | 本轮完成 | 收尾候选667项通过；请求归属修复后678项通过，静态/边界/hygiene通过 |
+| P5 本地回归 | 本轮完成 | promotion候选713项通过，静态/边界/hygiene通过 |
 | P6 原生最小门禁 | 范围内完成 | 新增SSD故障、native-copy和强制MLT三级门禁通过；auto正确fallback |
 | P7 codec 与 legacy 收敛 | 本轮完成 | identity codec和legacy整体退休已落地并通过总回归 |
-| P8 最终测试准入 | No-Go | 先补当前候选2048/4096结构性定点，不启动最终矩阵 |
+| P8 最终测试准入 | No-Go | promotion候选需先通过最小原生stall复验 |
 
 起始提交工作树干净。上一轮独立复核记录的本地完整集合为 `695 passed`；该数字只描述对应
 提交，不作为后续提交自动继承的证据。
@@ -250,7 +251,7 @@ full local suite before auditor fixes: 654 passed
 auditor-fix focused batch: 363 passed
 request/profile rollback focused batch: 69 passed
 final local suite after auditor fixes: 667 passed
-trace request attribution fix: 678 passed
+trace request attribution and replay dispatch fixes: 679 passed
 module boundaries / repository hygiene / compileall / diff-check: passed
 ```
 
@@ -265,9 +266,31 @@ native-copy三级roundtrip，`on`在XFS SSD root完成MLT双向三级roundtrip�
 
 C7功能资格已经关闭。C6首次2048诊断已执行，但因dispatch lag超过250 ms和正式runner
 错误构造trace请求前缀而无效；后者已按外部trace ID与vLLM锚定completion包络完成
-fail-closed修复和本地聚焦验证。下一步只允许在不放宽250 ms门禁的前提下降低offered
-rate，重跑同一2048 diagnostic；通过后才运行4096。当前仍无法证明代表性场景没有未解释
-退化，因此C8书面结论保持“功能资格Go、性能测试准入No-Go”，最终矩阵、goodput、容量和
-消融继续冻结。证据、manifest和限制见
+fail-closed修复，并在提交`4b712c1`的原生2048点确认268个事件成功归入phase。该点的
+SAVER与native仍同时因dispatch lag无效：锁定Poisson trace的最小相邻间隔即使降到
+0.25 RPS也只有82.1 ms，而单请求E2E p99约为1.0至1.2 s，单并发客户端必然在burst处排队。
+代码复核确认replay先等待planned arrival再等待semaphore，dispatch lag会正确包含客户端
+排队；门禁校验scaled offsets但不要求单并发。已为该顺序补回归测试，并用同一v1 trace、
+0.5 RPS、有界client concurrency 4和不变的250 ms门禁完成2048与4096 diagnostic。两点
+均通过，2048基本持平；4096 TTFT mean约高3.6%、p95约高10.9%，但E2E和吞吐持平。它们
+不能冒充v2 connectivity或性能结论，尾延迟需在可信配对中跟踪，但当前没有未解释的
+数量级退化。
+
+短定点完成后曾将C8更新为条件Go，并只解冻一次当前提交的锁定v2 low-pressure
+connectivity。该点480/480正确且完成SSD三级链，但promotion reservation queue p95约
+30.004 s，13次等待约30秒后才fail-open；learn/shift/recall TTFT p95约29.3/29.3/25.7 s。
+SSD load与CPU→GPU p99仅约135/10.9 ms，证明瓶颈是CPU allocation/owner竞争等待，而不是
+物理I/O。C8因此恢复No-Go：先将竞争路径改为基于本次观测promotion成本与竞争数的有界
+fail-open，再做单点复验；最终matrix、goodput、容量、消融和比赛结论继续冻结。证据、
+manifest和限制见
 `docs/analysis/2026-07-24-native-closeout-qualification.md`和
 `handoff/gzy/2026-07-24-repository-closeout.md`。
+
+当前候选已完成该结构修复：reserve前队列保存稳定wait state，只有FIFO队首可以竞争；
+缺成本或预测等待不优于重算时立即fail-open，否则使用不可续期的绝对成本deadline，并以
+1秒硬上限和64 waiter限制兜底；策略load决定在一个queue residence内sticky一次。
+原30秒`promotion_stall_timeout_s`不再参与reserve前等待，只保留为active-I/O无进展
+watchdog。queue reason transition与每请求唯一终态延迟已拆分，reserve前/后的fallback也
+分开计数。ready-prefix fallback还通过正式`prepare_read`生命周期一次性pin住连续完整
+CPU前缀，GPU `prepare_load`取得常规引用后释放，消除了淘汰窗口和逐块前缀重扫。
+当前本地完整回归为713项，正式测试准入仍须等待同一失败场景的最小原生复验。

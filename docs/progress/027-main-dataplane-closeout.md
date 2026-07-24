@@ -60,8 +60,20 @@ MLT三模式首次1 GiB资格因目标key在recovery前被容量LRU淘汰而没�
 复核已经排除MLT、key、payload和promotion状态机共同失败。固定727个GPU blocks并改用
 2 GiB池后，`off`完成native-copy同key三级roundtrip；`on`在XFS SSD root完成MLT D2H/H2D
 同key三级roundtrip；`auto`因当前环境MLT/native启动比值1.527高于1.25阈值正确fallback。
-一次根盘`on`运行受物理ENOSPC污染，未计入通过。C7功能资格已关闭；因当前候选仍缺C6
-要求的2048/4096结构性性能定点，C8性能测试准入保持No-Go。
+一次根盘`on`运行受物理ENOSPC污染，未计入通过。C7功能资格已关闭。提交`4b712c1`修复
+正式trace策略请求归属后，2048/4096原生结构性diagnostic均在0.5 RPS、有界并发4和250 ms
+dispatch门禁下通过：2048 TTFT基本持平；4096 SAVER mean约高3.6%、p95约高10.9%，但E2E
+与吞吐持平且有608个物理CPU命中tokens。随后唯一解冻的v2低压确认完成480/480并形成SSD
+三级链，却暴露promotion reservation queue p95约30秒、13次固定30秒后才fail-open；
+learn/shift/recall TTFT p95达到约29/29/26秒。C8恢复No-Go，先修复该竞争状态机。
+
+当前候选已完成结构修复：promotion queue改为请求级稳定wait state和严格FIFO，等待预算
+同时受真实重算收益、观测load成本、竞争波次、1秒硬上限和64 waiter上限约束；缺成本或
+等待无收益时直接重算。load策略决定在本次queue residence内sticky，且不延长绝对deadline。
+原30秒参数只保留为active-I/O无进展watchdog。queue中间reason不再重复进入终态p95，
+reserve前/后的fallback分开统计。before-I/O fallback用正式临时read pin保留连续完整CPU
+前缀，消除淘汰窗口和O(n²)重扫。本地完整回归713项通过；该候选尚未取得原生复验，因此
+C8仍为No-Go。
 
 ## 尚未成立
 
@@ -69,7 +81,7 @@ MLT三模式首次1 GiB资格因目标key在recovery前被容量LRU淘汰而没�
 - 真实进程crash/reconciliation仍没有可安全归属的phase hook，保持`unsupported/N/A`。
 - 多模型、多KV group、多GPU/TP/PP和NVMe长压尚未资格化。
 - codec当前只有identity；在线压缩仍须在该合同上独立实现和验收。
-- 正式四指标、系统开销、goodput、容量与适应性结论必须等待C6定点闭合并重新评审C8。
+- 正式四指标、goodput、容量、适应性和比赛性能结论仍冻结；C8恢复No-Go。
 
 执行细节、审计发现和恢复顺序见
 `handoff/gzy/2026-07-24-repository-closeout.md`。
