@@ -12,6 +12,7 @@
 - 状态：正式性能No-Go；最终矩阵、goodput、容量和完整消融冻结
 - 文档收敛提交：本文件所在提交；代码与运行证据基线仍为`0aa8f6b`及上列分层提交
 - 场景trace v3本地代码候选：`15e6b3b`；正式性能仍No-Go
+- 本轮交接前本地/远端HEAD：`9c17d50ed7d0361db2efe0c407077bc6c4e6c986`
 
 ## 已完成且禁止重复
 
@@ -29,8 +30,7 @@
 6. 本地与原生Linux完整测试在`c0c57ce`均为`720 passed`。纯文档变化不重跑该全套。
 7. 文档已收敛为一个动态状态页、四份阶段报告、一份历史证据索引和一个canonical handoff；
    被吸收的27份progress、19份analysis和33份旧handoff已从活跃树删除，逐字内容仍在Git历史。
-8. 本地`AGENTS.md`/`CLAUDE.md`已恢复为完全一致内容并由`.gitignore`排除，SHA256均为
-   `ce0962ea93f4b26fa23549e0667af0a5bed00afecbdd7c7cfcde9e6425cf10a7`；不会进入提交。
+8. 本地`AGENTS.md`/`CLAUDE.md`保持完全一致并由`.gitignore`排除，不会进入提交。
 
 ## 文档整理验证
 
@@ -133,21 +133,51 @@ bundle；v3没有改写历史schema语义。
 
 ## 提交与外部访问检查点
 
-- 本地代码候选已提交为`15e6b3b`，提交前完整测试为740 passed，工作树随后只增加本节状态
-  文档。
-- `git push origin gzy`因当前GitLab口令不可用而失败；本地分支相对`origin/gzy`为ahead 1，
-  没有声称已推送。
-- `/tmp/proj21-git-askpass`、Git临时密码、云端SSH askpass/密码和控制socket均不存在；
-  `ssh -o BatchMode=yes`访问云端被拒绝。因此没有启动Qwen3-4B物化、原生资格或策略校准。
-- 恢复凭证后先推送并核对本地/远端SHA，再只在云端detached clean worktree运行；凭证不得
-  写入本文件、shell history或仓库。
+- 本地代码候选`15e6b3b`与文档检查点`9c17d50`均已推送；在本轮文档修改前，本地和
+  `refs/heads/gzy`精确相同且工作树干净。
+- 云端只读盘点确认RTX 4090 24GB、driver 595.58.03；`/root/autodl-tmp`约剩7.9GB，
+  root overlay约剩8.1GB。
+- 实际Qwen3-4B snapshot位于
+  `/root/autodl-tmp/proj21/.hf_cache/hub/models--Qwen--Qwen3-4B/snapshots/`
+  `1cfa9a7208912126459214e8b04321603b3df60c/`；Python环境为
+  `/root/miniconda3/envs/proj21-vllm`。
+- 云端原工作树`/root/autodl-tmp/proj21`在`5a1727a`且有未知源码/测试修改；只执行了
+  `origin/gzy` fetch，绝不能reset、clean、stash或覆盖。目标clean worktree
+  `/root/proj21-trace-v3-9c17d50`尚未创建。
+- 盘点时没有活动的vLLM、SAVER benchmark或原生门禁进程；没有启动Qwen3-4B trace物化、
+  restart/corruption三运行、原生资格或online/LRU校准。SSH控制连接已关闭。
+- 凭证只由主Agent通过进程级输入使用，不进入本文、源码、日志、remote URL或提交。
+
+## Persistence gate新增正确性缺口
+
+只读tester在当前候选上确认：
+
+- `tests/test_saver/test_persistence_gate.py`最小回归20 passed；
+- SSD restart/corruption/checksum相关选择集26 passed；
+- 但`_validate_restart_reuse`只拒绝失败的store/load complete，没有拒绝run1/run2中的
+  `ssd_load_rejected`；账本回放还会删除rejected key，因此可能错误接受“有拒绝但最终账本
+  一致”的restart点；
+- run3要求未损坏key存在SSD→GPU因果链和aggregate external hit，却未验证
+  `external_hit_tokens >= unaffected causal tokens`，总量可能由坏key重发布或其他事件满足。
+
+云端三运行前先补这两个fail-closed断言和正反例；不能依靠人工看日志替代runner合同。
+
+## 本地Agent工作流检查点
+
+- 个人级`~/.codex/agents/spark-helper.toml`已创建：`spark_helper`使用
+  `gpt-5.3-codex-spark/high`和`read-only`，仅处理简单、重复、低风险和大输出摘要。
+- Spark模型已用独立ephemeral CLI实测可用；新Codex进程成功按名称装载并调用
+  `spark_helper`。已运行主会话不能热刷新Agent类型，新对话应自动装载。
+- tester、coder、reader、architect和auditor均完成只读健康检查；配置分别使用
+  luna-high、terra-xhigh和sol-xhigh。子Agent继承父会话实时sandbox，任务仍须显式限制
+  写边界并由主Agent复核。
 
 ## 当前唯一任务
 
-先完成本地全量/静态验证和独立审计，形成候选提交；然后在云端Qwen3-4B snapshot上重新物化
-v3并复核tokenizer/LCP/lineage/arrival身份。策略校准前，仍须在同一最终候选上补
-restart/corruption三运行、事件/索引/文件账本对账及受影响最小功能资格；资格未闭合则不启动
-策略校准。
+先补persistence gate两个fail-closed断言及正反例；聚焦验证通过后，在云端clean detached
+worktree使用Qwen3-4B snapshot物化v3并复核tokenizer/LCP/lineage/arrival身份。策略校准前，
+仍须在同一候选上补restart/corruption三运行、事件/索引/文件账本对账及受影响最小功能资格；
+资格未闭合则不启动策略校准。
 
 校准必须同时满足：
 
@@ -161,11 +191,12 @@ restart/corruption三运行、事件/索引/文件账本对账及受影响最小
 
 ## 后续顺序
 
-1. 完成本地全量/静态验证、审计并冻结v3候选提交。
-2. 云端Qwen3-4B物化v3，再补restart/corruption三运行、账本对账及最小原生资格。
-3. 极少量online/LRU策略校准；无物理分叉就返回设计。
-4. 通过后做顺序平衡、多seed、SLO边界正式pair。
-5. 书面Go/No-Go通过后解冻四项指标、系统开销、容量和跨connector矩阵。
+1. 本地补persistence gate两个fail-closed断言、正反例和聚焦测试。
+2. 基于新提交建立云端clean detached worktree，使用Qwen3-4B物化并验证v3。
+3. 补restart/corruption三运行、账本对账及shared-flight/partial-prefix/MLT最小原生资格。
+4. 极少量online/LRU策略校准；无物理分叉就返回设计。
+5. 通过后做顺序平衡、多seed、SLO边界正式pair。
+6. 书面Go/No-Go通过后解冻四项指标、系统开销、容量和跨connector矩阵。
 
 ## 停止条件
 

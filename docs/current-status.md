@@ -1,6 +1,7 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-24，分支`gzy`，代码与运行证据基线`0aa8f6b`；场景trace v3本地代码
+> 最后核对：2026-07-24，分支`gzy`；本文所在提交为当前动态状态点，本轮更新前本地HEAD与
+> `origin/gzy`均为`9c17d50`。代码与运行证据基线仍为`0aa8f6b`，场景trace v3本地代码
 > 候选为`15e6b3b`。本文是项目动态状态的唯一权威入口。
 > 运行结论仍绑定各自代码提交和原始工件；后续纯文档提交不自动继承新的系统证据。
 
@@ -123,10 +124,13 @@ geometry、CPU/SSD容量压力和online/LRU物理分叉尚未闭合，因此v3�
 
 ### P0：启动云端策略校准前必须闭合
 
-1. 在当前SSD/codec候选提交上重跑restart/corruption三运行门禁，并完成事件、索引和文件
+1. 先本地补强`run_persistence_gate.py`的fail-closed合同：run1/run2出现任何
+   `ssd_load_rejected`都必须失败；run3的`external_hit_tokens`必须覆盖未损坏key的
+   SSD→GPU causal tokens，不能由坏key重发布或无归属总量满足。
+2. 在当前SSD/codec候选提交上重跑restart/corruption三运行门禁，并完成事件、索引和文件
    账本对账（accounting reconciliation）。
-2. 把正式策略配对的资格条件提升为硬门禁：SLO、物理外部恢复、LRU零学习、请求级事件归属。
-3. 用云端Qwen3-4B tokenizer物化并复核v3，在实际KV geometry/容量下确认其能产生可归属的
+3. 把正式策略配对的资格条件提升为硬门禁：SLO、物理外部恢复、LRU零学习、请求级事件归属。
+4. 用云端Qwen3-4B tokenizer物化并复核v3，在实际KV geometry/容量下确认其能产生可归属的
    候选竞争；本地状态机完成不等于物理分叉已经成立。
 
 ### P1：正式跑分前必须闭合
@@ -149,13 +153,14 @@ geometry、CPU/SSD容量压力和online/LRU物理分叉尚未闭合，因此v3�
 
 ## 5. 当前唯一任务
 
-本地v3状态机和聚焦验证已完成，下一条唯一任务是在云端实际Qwen3-4B snapshot上先物化并
-复核tokenizer/LCP/lineage/arrival身份，再补当前候选restart/corruption三运行、事件/索引/
-文件账本对账及受影响最小原生资格。资格闭合后只运行极少量online/LRU working-set校准。
+本地v3状态机和聚焦验证已完成。下一条唯一任务是先补上述persistence gate两个fail-closed
+断言及最小回归；随后在云端实际Qwen3-4B snapshot上物化并复核tokenizer/LCP/lineage/arrival
+身份，再补当前候选restart/corruption三运行、账本对账及受影响最小原生资格。资格闭合后
+只运行极少量online/LRU working-set校准。
 
-本地`gzy`当前包含代码候选`15e6b3b`，但GitLab口令和云端SSH口令均未在当前环境可用；
-`origin/gzy`仍少该提交，云端运行尚未启动。恢复凭证后先推送并核对远端SHA，再建立云端
-detached clean worktree；不得覆盖云端原有脏工作树。
+本地与`origin/gzy`已同步到`9c17d50`。云端只做过只读盘点和`origin/gzy` fetch：原工作树
+存在未知脏修改，禁止覆盖；Qwen3-4B snapshot和`proj21-vllm`环境存在，GPU为RTX 4090 24GB。
+尚未建立当前候选detached worktree，未启动模型服务、trace物化、三运行或策略校准。
 
 校准只有在相同数据面下出现按scenario/state/probe归属、可解释的策略动作和物理结果差异时
 才继续。若仍只有权重更新而没有victim key或probe物理恢复差异，返回trace/策略设计，不增加
@@ -169,6 +174,8 @@ seed、不跑正式矩阵。
 立即停止当前实验并保留工件的条件：
 
 - 请求ID、trace SHA、arrival、输出正确性或配对合同失败；
+- persistence gate的run identity/commit/dirty、物理因果链、fail-closed断言或
+  ledger/index/file reconciliation任一失败；
 - 30秒promotion stall复发或资源/引用未释放；
 - 两种策略的数据面、资源、trace或SLO不一致；
 - LRU出现Ghost/在线学习事件；
