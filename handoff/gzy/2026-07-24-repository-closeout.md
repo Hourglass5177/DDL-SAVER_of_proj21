@@ -5,11 +5,12 @@
 - 分支：`gzy`
 - 起始提交：`e46527a`
 - promotion修复提交：`a30b155428d9459b7079d3c581e7cb80f4db13ae`
+- 策略/LRU配对runner提交：`c0c57cecb258e56d646e275c235133315e4af5ac`
 - 当前计划：
   `docs/analysis/2026-07-24-repository-closeout-execution-plan.md`
-- 状态：C6短定点/C7功能资格闭合；promotion有界fail-open候选已完成本地实现和713项
-  回归，等待最小原生复验。C8保持No-Go，最终性能矩阵、正式goodput、容量边界和完整消融
-  冻结
+- 状态：C6短定点/C7功能资格闭合；promotion固定约30秒等待已完成同trace原生复验。
+  在线策略/LRU受控配对入口及首次低压力原生配对完成，但未观察到策略物理收益。正式性能
+  准入仍为No-Go，先改进场景特有trace与受控压力；最终矩阵、goodput、容量和完整消融冻结
 
 ## 已确认事实
 
@@ -24,6 +25,10 @@
    codec实现承担。旧connector/runtime/storage/payload数据面已整体退休。
 6. connectivity记录的总体SLO为0.94583、shift为0.8125、recall为0.91667；一组跨数值路径
    digest差异没有同缓存边界证明，不能归因SAVER payload。
+7. 同一锁定v2 trace的promotion复验为480/480、最大dispatch lag 2.392 ms、queue p95
+   1.198 ms，30秒固定等待不再出现。
+8. 同SAVER数据面的在线策略/LRU配对两点均通过，但物理迁移、命中和goodput基本相同；
+   在线策略有281次权重更新，不能据此宣称优于LRU。
 
 ## 已完成且禁止重复
 
@@ -180,52 +185,50 @@ git diff --check：passed
 
 ## 当前限制
 
-- 原生资格绑定代码提交`f5c3ea7`；当前及后续docs-only提交不自动产生新的运行身份。
+- C7基础资格绑定`f5c3ea7`，promotion复验绑定`7b2dcd3`，策略配对绑定`c0c57ce`；
+  当前及后续docs-only提交不自动继承或改变这些运行身份。
 - `auto`在当前环境正确fallback，不能宣称默认MLT或MLT性能收益；`on`只证明强制模式功能。
 - short-write与queue-saturation已在本轮最终clean提交取得原生通过工件。
 - 真实crash phase/restart reconciliation没有安全hook，继续报告`unsupported/N/A`。
 - codec当前只有identity；离线压缩未被误接入在线服务。
 - 未开始最终性能矩阵、goodput、容量边界或消融。
+- 当前v2六类场景仍主要共享同构A→B→A结构；它能证明学习链和恢复链活动，但低压力下不足以
+  让在线策略与LRU形成物理选择差异。
 - 本交接只记录执行状态，不是性能证据。
 
-## 下一条任务
+## 当前检查点与下一任务
 
-提交`4b712c1`上的锁定v2 low-pressure单模式connectivity已完成480/480、三级链和正确性，
-但因promotion queue固定30秒stall而未通过exact arrival：最大dispatch lag 8.34秒，
-learn/shift/recall TTFT p95约29.3/29.3/25.7秒。promotion实际SSD load和CPU→GPU p99仅
-约135/10.9 ms；96次reservation wait中67次为CPU allocation、29次为owner limit，13次
-在约30秒后`queue_stall_fallback`。
+### 已完成且禁止重复
 
-失败工件：
-`/root/autodl-tmp/proj21-evidence/c8-conditional-4b712c1-20260724/v2-connectivity/`；
-内层manifest共14项并通过校验，SHA256为
-`5c2490bdcc37b990e6934ba5a40a86e99b96eda7a8efec1d4df8f01595f9187b`；包含driver日志
-和内层manifest的外层索引SHA256为
-`45b5bca2b6af3585ef03fdcf4fe4adb9b78868adf6463bed60ad2a7ff8036a93`。
+- promotion原生复验提交`7b2dcd3`包含修复`a30b155`，沿用原失败trace、480请求、1 RPS、
+  最大并发16、2048上下文、CPU池0.25 GiB和SSD池4 GiB。480/480、零错误、exact arrival
+  通过，最大dispatch lag 2.392 ms；queue mean/p95/p99/max为
+  0.732/1.198/1.901/1.996 ms，demote/promote为342/561，external-hit为9680 tokens。
+- 57次plan reservation全部释放，reserve后I/O stall为0；3次缺成本的reserve前等待及时
+  fail-open。不能因切换窗口或对话压缩重复运行该同配置复验。
+- 配对runner提交`c0c57ce`本地和原生完整测试均为720 passed。原生在线策略/LRU两点均
+  480/480、零错误、SLO 1.0、相同clean commit与合同；pair合同SHA256为
+  `f635e61f6e15587bd9e80dc66384544c0e7b8db045baa3e360531c38d05cba08`。
+- 在线策略与LRU的demote/promote、external-hit、SSD→GPU completed均完全相同；在线策略
+  产生281次Ghost命中/权重更新，LRU为0。该点为非性能connectivity，不能宣称策略收益。
+- 文档固化后聚焦复核为219 passed；module boundaries、repository hygiene、CLI帮助和
+  `git diff --check`通过。这里只复用了已经通过的720项完整证据，没有因docs-only变更重复
+  运行完整集合。
 
-根因位于`promotion_stall_timeout_s`同时承担queue resource admission和active I/O
-watchdog。请求进入queue后，`lookup()`持续返回`None`，vLLM不会重算；owner limit、CPU
-reserve、SSD read slot或CPU allocation失败只在每个scheduler step重试，固定30秒后才
-fail-open。SSD load成本已有真实EWMA，却没有参与queue deadline，且reason变化共享同一
-盲等上限。
+### 工件
 
-当前候选已完成promotion竞争状态机修复：
+`/root/autodl-tmp/proj21-evidence/promotion-rerun-7b2dcd3-20260724-144316/`包含环境、
+原生完整测试、单模式复验和策略配对工件；外层`MANIFEST.sha256`共47项并通过校验，
+manifest文件SHA256为
+`3c8c7fb194ae88036de9a541614548f9fd14a98b2d06c5898f860359f57628a6`。
+完整分析见`docs/analysis/2026-07-24-promotion-native-and-policy-pair.md`。
 
-- reserve前queue使用稳定请求级wait state与严格FIFO，最大64 waiter；
-- 首次原子reservation仍会尝试；资源不可用后，缺少真实成本或预计等待不优于重算则立即
-  fail-open，否则deadline取1秒硬上限、重算收益余量和2倍预测等待的最小值；
-- reason变化、scheduler重试和策略sticky均不能延长绝对deadline；
-- load策略在同一次queue residence只记录一次；fallback仍只作用于本请求，不删除ready
-  payload、不破坏shared flight或临时/常规引用；
-- before-I/O fallback以单次`prepare_read`临时pin住首个缺口前的连续完整CPU前缀，
-  `prepare_load`取得常规引用后释放；长prefix lookup为线性总成本；
-- 原30秒stall参数只约束reserve后的active-I/O无进展；
-- queue transition与每请求唯一终态延迟分离，并区分before/during I/O fallback。
+### 当前唯一任务
 
-promotion policy聚焦87项、本地完整`tests/test_saver`713项通过；module boundary、repository
-hygiene、compileall和diff check通过。实现提交`a30b155`已正常推送并核对
-`origin/gzy`一致，临时Git凭据文件已删除。
+先重构开发trace，使RAG、多轮对话、Agent、代码扫描、多租户和冷热迁移具有各自可解释的
+复用与干扰机制，并用受控working-set压力让策略选择可能分叉。随后只运行少量在线策略/LRU
+校准点，要求出现可归属的策略动作和物理结果差异；不满足则返回设计，不能启动正式矩阵。
 
-当前唯一任务是基于`a30b155`只用同一失败trace做一次最小原生回归，要求30秒queue tail
-消失、正确性/物理external hit/引用与exact-arrival不退化。本阶段按用户要求到此收尾，
-尚未运行该云端复验；正式goodput、容量、四项指标矩阵、完整消融和比赛性能结论继续冻结。
+停止条件：出现请求身份/arrival/正确性失败、数据层30秒stall复发、两策略数据面合同不一致、
+LRU出现学习事件，或仍只有权重变化而没有可解释物理差异。正式goodput、容量、四项指标矩阵、
+完整消融和比赛性能结论继续冻结。

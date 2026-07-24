@@ -15,8 +15,8 @@
    `off`完成native-copy同key三级roundtrip，`on`完成MLT双向同key三级roundtrip。
 4. `auto`测得MLT/native启动roundtrip比值`1.527`，高于`1.25`阈值，正确选择
    `effective=native`；其strict运行按定义不是MLT正例。
-5. C7功能资格已经关闭，C6短定点完成；后续v2低压确认暴露promotion固定30秒stall，
-   因此C8性能测试准入仍为No-Go，最终矩阵保持冻结。
+5. C7功能资格和C6短定点已经关闭；后续暴露的promotion固定30秒stall也已通过同trace
+   原生复验闭合。正式性能准入仍因有效策略压力场景和正式重复配对未完成而保持No-Go。
 
 ## 2. 仓库与环境
 
@@ -239,5 +239,38 @@ load策略在同一请求的一次queue residence内只决定一次，避免sche
 fail-open保留的连续完整CPU前缀使用正式临时read pin，避免`lookup → prepare_load`
 淘汰窗口，并将长prefix查找收敛为线性总成本。当前本地完整
 `tests/test_saver`为713项通过，module boundary、repository hygiene、compileall和
-`git diff --check`通过。以上只证明局部合同，尚未证明原生v2尾延迟已经消失；C8在最小
-原生复验前保持No-Go。
+`git diff --check`通过。以上是结构修复形成时的历史状态：当时只证明局部合同，尚未证明
+原生v2尾延迟已经消失；后续最小原生复验结果见下一节。
+
+## 9. Promotion原生复验
+
+提交`7b2dcd3`包含`a30b155`的结构修复，并在同一锁定v2 low-pressure trace、相同资源和
+压力配置上完成原生Linux复验。结果为480/480请求、零错误、exact arrival通过，最大
+dispatch lag为2.392 ms；promotion queue mean/p95/p99/max为
+0.732/1.198/1.901/1.996 ms。物理demote/promote为342/561，external-hit为9680 tokens，
+SSD→GPU completed为8976 tokens，SSD load 605次且零错误。
+
+57次plan reservation全部释放，reserve后I/O stall fallback为0；3次reserve前
+`resource_wait_cost_unavailable`按合同及时fail-open。全部phase TTFT p95低于231 ms。
+因此旧同trace的约30.004秒queue p95和13次固定30秒fallback已消失，且不是通过关闭SSD、
+消除外部命中或放宽250 ms arrival门禁取得通过。
+
+原生复验将“promotion固定30秒等待”从C8阻塞项中关闭。该结论仍只覆盖当前单GPU、
+单模型和本次资源合同，不证明正式goodput、容量、多拓扑或策略收益。
+
+## 10. 在线策略/LRU受控配对
+
+提交`c0c57ce`新增`--saver-policy-pair`，在同一SAVER数据面上分别运行在线策略和
+`policy_mode=lru`。runner要求锁定v2 low-pressure trace、相同clean commit、相同资源、
+到达过程、SLO和除策略selector外一致的命令合同，并显式标记
+`performance_claim_eligible=false`。
+
+原生两点均为480/480、零错误、SLO成功率1.0、exact arrival和请求身份通过。两者
+demote/promote均为342/561，external-hit均为9680 tokens，SSD→GPU completed均为
+8976 tokens。在线策略产生281次Ghost命中和281次在线权重更新，LRU为0，证明学习链活动；
+但两者物理结果相同，goodput约0.999 req/s且没有策略收益。在线策略的CPU和迁移开销略高。
+
+因此当前结论是：配对执行与证据合同通过，但低压力同构trace没有制造可解释的淘汰选择
+分叉，不能支持“在线策略优于LRU”。C8的30秒错误已关闭，正式性能准入仍因有效策略压力
+场景和正式重复配对未完成而保持No-Go。完整工件、数值和下一步见
+`docs/analysis/2026-07-24-promotion-native-and-policy-pair.md`。

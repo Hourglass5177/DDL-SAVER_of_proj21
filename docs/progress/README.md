@@ -32,7 +32,7 @@
 | `024-data-layer-structural-optimization.md` | 数据层结构优化 | run slab/条带I/O、共享promotion flight、公平LRU、正式trace v2与直接scorecard |
 | `025-repository-consolidation-and-native-gates.md` | 仓库与门禁收敛 | 清理失效入口/工件、加固证据因果与工件身份、建立原生最小门禁 |
 | `026-service-gate-evidence-producers.md` | 服务级证据生产器与P6验收 | 同边界shared-flight、部分prefix、锁定v2 trace连通性及原生证据边界 |
-| `027-main-dataplane-closeout.md` | 主数据面收尾 | 退休旧数据面、固化codec/模块边界、补强有界I/O与故障合同 |
+| `027-main-dataplane-closeout.md` | 主数据面收尾 | 退休旧数据面、固化codec/模块边界、闭合promotion 30秒stall并建立策略/LRU配对合同 |
 
 ## 使用约定
 

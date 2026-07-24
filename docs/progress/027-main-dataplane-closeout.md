@@ -72,8 +72,22 @@ learn/shift/recall TTFT p95达到约29/29/26秒。C8恢复No-Go，先修复该�
 等待无收益时直接重算。load策略决定在本次queue residence内sticky，且不延长绝对deadline。
 原30秒参数只保留为active-I/O无进展watchdog。queue中间reason不再重复进入终态p95，
 reserve前/后的fallback分开统计。before-I/O fallback用正式临时read pin保留连续完整CPU
-前缀，消除淘汰窗口和O(n²)重扫。本地完整回归713项通过；该候选尚未取得原生复验，因此
-C8仍为No-Go。上述实现已在`a30b155`形成稳定检查点并推送`origin/gzy`。
+前缀，消除淘汰窗口和O(n²)重扫。修复提交形成时本地完整回归713项通过，尚未取得原生
+复验；上述实现已在`a30b155`形成稳定检查点并推送`origin/gzy`。
+
+随后在同一锁定v2 low-pressure trace、相同资源和压力配置上完成原生复验：480/480请求、
+零错误、exact arrival通过，最大dispatch lag降至2.392 ms；promotion queue
+mean/p95/p99/max为0.732/1.198/1.901/1.996 ms，物理demote/promote为342/561，
+external-hit为9680 tokens。57次plan reservation全部释放，reserve后I/O stall为0。
+因此旧固定约30秒等待的结构性缺陷已经在原复现场景闭合。
+
+提交`c0c57ce`进一步增加同SAVER数据面的在线策略/LRU受控配对入口。原生低压力配对两点
+均480/480、SLO成功率1.0、物理迁移和命中完全相同；在线策略产生281次Ghost命中与281次
+在线权重更新，LRU为0，但在线策略没有形成物理命中或goodput优势，且CPU/迁移开销略高。
+该运行明确为非性能connectivity，说明合同和学习链可用，也说明当前低压力同构trace不足以
+证明适应性优势。正式性能准入仍冻结，下一阶段先改进场景特有复用结构与受控压力，再做少量
+校准和正式配对。完整证据见
+`docs/analysis/2026-07-24-promotion-native-and-policy-pair.md`。
 
 ## 尚未成立
 
@@ -81,7 +95,8 @@ C8仍为No-Go。上述实现已在`a30b155`形成稳定检查点并推送`origin
 - 真实进程crash/reconciliation仍没有可安全归属的phase hook，保持`unsupported/N/A`。
 - 多模型、多KV group、多GPU/TP/PP和NVMe长压尚未资格化。
 - codec当前只有identity；在线压缩仍须在该合同上独立实现和验收。
-- 正式四指标、goodput、容量、适应性和比赛性能结论仍冻结；C8恢复No-Go。
+- 正式四指标、goodput、容量、适应性和比赛性能结论仍冻结；30秒阻塞已关闭，但有效策略
+  压力场景与正式配对尚未完成。
 
 执行细节、审计发现和恢复顺序见
 `handoff/gzy/2026-07-24-repository-closeout.md`。

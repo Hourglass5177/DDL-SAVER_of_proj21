@@ -310,6 +310,32 @@ prefix、一次性冷噪声和控制请求。每个场景形成A→B→A，`reca
 负载，不可根据结果选择性只报告某一种。v1的80请求mixed继续用于历史兼容；8至16请求只允许
 `--diagnostic`，仅检查loader、数组、资源和策略关联，不产生goodput或性能结论。
 
+在正式策略收益实验前，可以先运行同SAVER数据面的在线策略/LRU配对连通性门禁：
+
+```bash
+python experiments/run_competition_metrics.py \
+  --model Qwen/Qwen3-4B \
+  --model-path /actual/model/snapshot \
+  --served-model-name qwen3-4b \
+  --output-root tmp/saver-policy-pair-connectivity \
+  --phase throughput \
+  --connectivity-only \
+  --saver-policy-pair \
+  --modes saver-offload \
+  --trace-path /path/to/locked-v2-low-pressure/requests.jsonl \
+  --context-len 2048 --output-len 32 \
+  --num-warmups 0 \
+  --max-concurrency 16 --max-dispatch-lag-ms 250
+```
+
+该入口固定执行在线策略和`policy_mode=lru`两个隔离point，要求同一clean commit、trace、
+资源、arrival、SLO、SAVER数据面和除策略selector外一致的命令合同；到达率来自锁定trace
+manifest，不能用未定义的运行时参数覆盖。结果标记为`performance_claim_eligible=false`。
+本次原生工件中LRU的Ghost/在线权重更新事件为0且两点都观察到物理恢复，但当前connectivity
+入口不把这两项作为`passed`硬门禁；正式配对前必须由结果审计再次拒绝LRU学习事件和无物理
+恢复点。该入口不执行RPS边界搜索，不能用于吞吐增幅、策略收益或比赛图表。首点失败时第二点
+仍执行并保留工件，便于区分公共数据面失败和策略特有失败。
+
 正式point使用显式TTFT/E2E SLO，先指数扩大RPS再二分搜索，最终边界重复两次。每个point
 必须具有完整逐请求result、精确到达回放、锁定trace/request ID绑定、零请求错误、输入输出长度一致和
 同窗口进程树资源采样；任一缺失均失败。cold/full-prefill 与 cached/open-tail、以及不同

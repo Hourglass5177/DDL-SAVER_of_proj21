@@ -3,8 +3,8 @@
 日期：2026-07-24
 执行分支：`gzy`
 起始提交：`e46527a`
-状态：C0-C7范围内完成；promotion有界fail-open候选已完成本地实现，等待最小原生复验；
-C8保持No-Go
+状态：C0-C7范围内完成；promotion有界fail-open已通过同trace原生复验；策略/LRU配对合同
+已通过，正式性能仍等待有效策略压力场景和重复配对
 
 ## 1. 目标和范围
 
@@ -293,4 +293,28 @@ manifest和限制见
 watchdog。queue reason transition与每请求唯一终态延迟已拆分，reserve前/后的fallback也
 分开计数。ready-prefix fallback还通过正式`prepare_read`生命周期一次性pin住连续完整
 CPU前缀，GPU `prepare_load`取得常规引用后释放，消除了淘汰窗口和逐块前缀重扫。
-当前本地完整回归为713项，正式测试准入仍须等待同一失败场景的最小原生复验。
+结构修复形成时本地完整回归为713项；后续同一失败场景的最小原生复验结果见下一节。
+
+### 9.1 原生复验与配对收尾
+
+同一锁定v2 low-pressure trace的最小原生复验已经完成：480/480、零错误、exact arrival
+通过，最大dispatch lag 2.392 ms，promotion queue p95/p99/max为
+1.198/1.901/1.996 ms；demote/promote为342/561，physical external-hit为9680 tokens。
+57次plan reservation全部释放，reserve后I/O stall为0。固定约30秒等待问题已在原复现场景
+闭合，不再重复运行该点。
+
+提交`c0c57ce`建立了同SAVER数据面的在线策略/LRU配对入口，并在相同锁定trace上完成首次
+原生connectivity配对。两点都通过请求、arrival和clean commit门禁，本次观测的SLO成功率
+均为1.0且都有物理恢复；在线策略有281次在线权重更新，LRU为0，但两者物理迁移、命中和
+goodput基本相同。当前connectivity的`passed`不以SLO、物理恢复或LRU零学习事件为硬门禁，
+正式配对前仍须独立审计这些条件。该点明确不具备性能声明资格。
+
+因此本计划的仓库收尾与promotion错误闭环已经完成。后续任务转为：
+
+1. 重构开发trace的场景特有复用机制和受控working-set压力；
+2. 用少量定点确认策略动作会形成可解释的物理结果差异；
+3. 只有上述条件成立，才执行顺序平衡、多seed和SLO边界的正式策略/LRU配对；
+4. 跨connector最终矩阵、容量和完整消融在此之前继续冻结。
+
+详细证据见`docs/analysis/2026-07-24-promotion-native-and-policy-pair.md`，当前执行状态见
+`handoff/gzy/2026-07-24-repository-closeout.md`。

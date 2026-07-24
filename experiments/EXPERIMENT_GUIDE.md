@@ -333,6 +333,14 @@ exact replay聚合器从manifest和point实际offered RPS独立重算scale及sca
 `--max-dispatch-lag-ms`限制最大调度迟到。rate/scale/SHA错配或lag越界都必须使point失败；
 不能只检查字段存在和非负。
 
+在线策略/LRU首次配对先使用`--saver-policy-pair`连通性入口。它必须同时指定
+`--connectivity-only --phase throughput --modes saver-offload`和锁定v2 low-pressure
+trace；runner顺序运行在线策略与`policy_mode=lru`，冻结并核对commit、point/command策略
+身份、trace、资源、arrival和SLO合同。两点使用相同SAVER CPU/SSD数据面，只允许策略selector
+不同。结果固定为`performance_claim_eligible=false`，不能进入goodput、四项指标、消融或
+比赛图表。只有该门禁通过且开发trace已经制造可解释的策略动作与物理结果差异，才进入顺序
+平衡、多seed和RPS边界的正式配对；低压力下两者命中完全相同时不得靠重复运行制造结论。
+
 ## 五、测试原则
 
 ### 5.1 核心原则

@@ -6,8 +6,9 @@
 
 | 文件 | 用途 | 证据状态 |
 |---|---|---|
-| `2026-07-24-native-closeout-qualification.md` | 最终候选的本地/原生回归、新增SSD故障与MLT分类 | native-copy与强制MLT三级门禁通过；C7关闭；C8性能准入No-Go |
-| `2026-07-24-repository-closeout-execution-plan.md` | 模块边界、职责拆分、codec、legacy、剩余故障和最终测试准入 | promotion候选本地完成、待原生复验；C8 No-Go |
+| `2026-07-24-promotion-native-and-policy-pair.md` | 30秒promotion缺陷同trace原生复验、在线策略/LRU受控配对 | 缺陷闭合；配对合同通过；低压力下未证明策略收益 |
+| `2026-07-24-native-closeout-qualification.md` | 最终候选的本地/原生回归、新增SSD故障与MLT分类 | native-copy与强制MLT三级门禁通过；C7关闭；promotion阻塞已闭合 |
+| `2026-07-24-repository-closeout-execution-plan.md` | 模块边界、职责拆分、codec、legacy、剩余故障和最终测试准入 | promotion原生复验通过；正式性能仍待有效策略压力场景 |
 | `2026-07-22-repository-consolidation-and-native-gates.md` | 仓库收敛、测试分类、服务级门禁和原生最小验证 | P0/P1/P4/P5/P6范围内完成；P2/P3深度治理转入2026-07-24计划 |
 | `2026-07-17-adaptive-workload-benchmark-audit.md` | 正式在线trace、公平性、适应阶段和系统开销 | 当前benchmark/trace合同 |
 | `2026-07-17-data-production-budget.md` | 数据生产预算、最小高信息量测试和停止规则 | 当前云端资源纪律 |
