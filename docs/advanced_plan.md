@@ -1,224 +1,181 @@
-# DDL-SAVER 决赛阶段高级开发计划
+# DDL-SAVER 决赛阶段高级计划
 
-更新日期：2026-07-22
+更新日期：2026-07-24
 
-本文只维护决赛阶段的稳定目标、优先级、架构边界、分工和完成定义。当前执行细节见`handoff/gzy/`，已完成成果见`docs/progress/`，技术审计和证据边界见`docs/analysis/`。禁止把单次运行结果继续追加到本文。
-
-当前仓库收敛和最小原生门禁以[仓库收敛、数据面门禁与原生连通性整改计划](analysis/2026-07-22-repository-consolidation-and-native-gates.md)为唯一执行清单。系统达到开发就绪门槛前，最终性能矩阵、正式goodput、容量边界和完整消融继续冻结。
+本文只维护稳定目标、优先级、工作包、分工和完成定义。动态状态见
+[current-status.md](current-status.md)，当前执行事实见
+[`handoff/gzy/2026-07-24-repository-closeout.md`](../handoff/gzy/2026-07-24-repository-closeout.md)。
+禁止把单次运行数字持续追加到本文。
 
 ## 1. 总目标
 
-DDL-SAVER面向显存受限、长上下文、高压力和动态在线负载，在不修改vLLM源码的前提下实现GPU、CPU、SSD三级KVCache管理。决赛系统应同时满足：
+DDL-SAVER面向显存受限、长上下文、高压力和动态在线负载，在不修改vLLM源码的前提下管理
+GPU、CPU和SSD三级KVCache。决赛系统需要：
 
-1. 完备：完整块GPU→CPU→SSD→CPU→GPU闭环、正确恢复、持久性和故障语义闭合。
-2. 健壮：队列、内存、promotion和后台任务有界；失败可观测且能安全重算。
-3. 高效：低压力下不显著弱于合理基线，高压力和长上下文下放大外部容量与复用优势。
-4. 自适应：Ghost/FTRL和准入/驱逐/加载策略能在cold、learn、shift、adapt阶段形成可归属反馈，并优于确定性LRU基线。
-5. 可移植：当前先做好vLLM单卡主线，同时为多模型、不同GPU和其他推理引擎保留清晰adapter边界。
-6. 可评审：比赛四项指标、系统开销、正确性、资源和限制均能直接输出，不依赖人工从原始日志推算。
+1. **正确**：完整块闭环、真实GPU恢复、持久性、故障、并发和引用语义闭合。
+2. **有界**：队列、内存、owner、promotion、后台任务和SSD写放大均有硬预算。
+3. **高效**：低压力退化有限，高压力/长上下文/低显存下换取更大工作集、命中和goodput。
+4. **自适应**：在线策略在cold/learn/shift/adapt/recall形成可归属反馈，并在公平配对中
+   产生优于确定性LRU的可解释物理结果。
+5. **可移植**：先做好vLLM单卡主线，再扩展模型、GPU能力、拓扑和其他引擎adapter。
+6. **可评审**：四项指标、系统开销、正确性、资源和局限都能直接输出。
 
 ## 2. 固定优先级
 
-所有开发决策按以下顺序裁决：
+所有决策按以下顺序：
 
-1. **错误与数据层修复**：状态机、完整块、引用、并发、持久性、失败路径、指标真实性。
-2. **短板提高**：TTFT、goodput、SLO、CPU/SSD放大和默认路径结构性退化。
-3. **长板放大**：高压力、长上下文、低资源下的命中、容量、吞吐和在线适应优势。
-4. **功能增加**：在线压缩、多模型、多GPU、其他推理引擎、预取和产品功能。
+1. 错误与数据层正确性；
+2. 短板提高，避免明显弱于合理基线；
+3. 长板放大，证明高压、长上下文和低资源优势；
+4. 新功能，包括压缩、模型、拓扑和引擎兼容。
 
-不能为获得漂亮的局部速度数字关闭三级路径、削弱正确性门禁或改变比较工作集。也不能要求SAVER在每个单项上胜出：允许付出受控迁移和CPU/SSD开销，前提是换来可验证的命中、有效工作集、goodput或适应性收益，并在低压力下保持退化有界。
+允许付出受控迁移和CPU/SSD开销，前提是换来可验证的命中、有效工作集、goodput或适应收益，
+且低压力退化有界。禁止为速度关闭三级路径、削弱正确性或改变比较工作集。
 
-## 3. 当前架构边界
+## 3. 固定架构边界
 
-### 3.1 主数据路径
+- 唯一主路径：`OffloadingConnector -> SAVEROffloadingSpec -> SharedOffloadRegion ->
+  SAVERSSDSecondaryTier -> MLT/native handler`。
+- 旧connector、payload、catalog/movement和storage第二套数据面不恢复。
+- 策略只经`PolicySignals`/`SAVERDecision`行动，不碰payload、index、ref或flight状态。
+- 服务压缩只从主SSD完整块codec边界进入。
+- LMCache是基线和公开数据移动原语来源，不接管SAVER生命周期或策略。
+- GPU、CPU、SSD正命中、APC内部复用和策略反馈分别计数。
 
-唯一新增数据层能力落点是：
+## 4. 工作包
 
-```text
-vLLM OffloadingConnector
-  -> SAVEROffloadingSpec
-  -> SharedOffloadRegion
-  -> SAVERPrimaryTierOffloadingManager
-  -> SAVERSSDSecondaryTier
-  -> MLT/native handler
-```
+### WP1 数据面资格与结构性性能
 
-主路径使用`saver-offload`。它拥有完整块SSD事务、namespace/checksum、promotion、run/restart持久性、准入适配和run-scoped telemetry。
+负责人：gzy；架构和受保护边界由Codex/有经验评审者审核。
 
-### 3.2 legacy边界
+- 在最终候选提交闭合restart/corruption三运行、事件/索引/文件账本对账、受影响故障、
+  shared-flight、partial-prefix和off/auto/on最小门禁。真实crash-phase及after-publish
+  orphan的跨重启reconciliation在没有runner-owned hook时保持`unsupported/N/A`。
+- 继续检查prefix容量预留、有界owner、shared flight、取消、迟到完成和shutdown。
+- 校验真实重算成本、request/prefix级store/backing准入和sticky单调升级。
+- 控制promotion/read优先、SSD写job/bytes/活跃请求预算和resource-skipped。
+- 保持run快速布局与restart强持久布局分离。
+- MLT必须报告requested/effective、资格、guard和相对native门禁。
+- 只用高信息量定点定位TTFT、尾延迟、goodput、CPU和SSD放大的结构性短板。
 
-旧`SAVERConnector`/`SAVERConnectorV2`、进程内payload、旧runtime和storage数据面已经从
-活跃源码与CLI整体退休。量化与质量算法继续独立研发；服务级压缩只能在主SSD codec边界
-接入。历史实现、归属和正确性结论只通过Git与阶段报告保存，不恢复第二套服务路径。
+### WP2 Trace与在线适应
 
-### 3.3 LMCache边界
+gzy定义trace/benchmark；ljx审查策略场景；sql协助生成与统计。
 
-LMCache是工程基线和成熟数据移动原语来源。当前只在显式adapter中复用安装包的MLT、布局和页锁定能力，不复制LMCache生命周期，也不让LMCache内部策略替代`PolicySignals`/`SAVERDecision`和SAVER完整块事务。
+现有v2只是结构/连通性候选。新版为六类场景分别建模：
 
-### 3.4 策略合同
+- RAG热点文档、相似查询与一次性噪声；
+- 多轮会话回访、隔离与旧轮次再激活；
+- Agent工具分支、失败重试与分支回归；
+- 代码仓库层级局部性、依赖与扫描顺序变化；
+- 多租户隔离、干扰、公平性与热点租户切换；
+- 冷热集合A→B→A、变速到达与旧热集回访。
 
-策略层只能输出准入、保护、placement、驱逐和预取建议；不得直接修改payload、SSD索引、ref count、promotion flight或指标。不可观测信号使用`None`，不能伪造为0。
+先做少量受控working-set校准。只有online和LRU产生可归属的物理选择差异且低压guardrail
+不过度退化，才进入顺序平衡、多seed和SLO边界正式配对。
 
-## 4. 决赛核心工作包
+### WP3 在线策略
 
-### 4.1 数据面正确性与结构性性能
+负责人：ljx；gzy提供稳定合同并最终审计。
 
-负责人：gzy；Codex负责架构、受保护边界和最终审计。
+- 审计各信号来源、尺度、初值、监督和死维度。
+- 优化准入、驱逐、加载、placement和有证据的预取。
+- 建立相同数据面的确定性LRU、无学习和必要的局部消融。
+- 按phase记录动作、Ghost反馈、在线权重、物理命中/淘汰、重算和SLO恢复。
+- 观测不足时安全退化，不用调参掩盖数据传输短板。
 
-必须完成：
+算法公开表述为“Ghost引导的负熵正则乘法权重更新”；历史类名和counter可保留`FTRL`，
+但收益必须由公平实验而非名称证明。
 
-- 完整块CPU/SSD协议、namespace、checksum、staged load和restart reconciliation。
-- prefix容量预留、有界多owner、shared promotion flight、取消和迟到完成治理。
-- request/prefix级真实重算成本、store/backing准入和sticky单调升级。
-- promotion/read优先、后台SSD写job/字节/活跃请求预算及resource-skipped语义。
-- run-scoped快速冷层与restart严格持久层分离。
-- MLT capability、正确性和相对native性能门禁；默认选择实际更安全高效的engine。
-- GPU copy、CPU pack/unpack、SSD slab/批量I/O的fallback、边界检查和物理计数。
-- 故障、重启、并发、部分prefix和资源泄漏的服务级门禁。
+### WP4 四项指标与系统开销
 
-### 4.2 四项指标与系统开销
+gzy定义和实现合同；sql协助统计、可视化；三人共同采信。
 
-负责人：gzy定义合同；sql协助实验、统计和可视化；三人共同审核结论。
+全部connector直接输出：
 
-所有SAVER和baseline统一直接输出：
+- KV物理命中率及CPU/SSD/APC分层；
+- TTFT/E2E和四段迁移count/mean/p50/p95/p99；
+- 固定单请求长度下相对APC的有效唯一prefix工作集扩展；
+- 固定trace和TTFT/E2E SLO下最大可持续goodput及相对增幅；
+- CPU core-seconds/配额、RSS、GPU显存/利用率、进程I/O、SSD字节、启动和采样开销。
 
-- KV缓存命中率：物理命中tokens/eligible tokens，SAVER按CPU和SSD分层。
-- 平均访问延迟：TTFT/E2E和GPU→CPU、CPU→SSD、SSD→CPU、CPU→GPU的count/mean/p50/p95/p99。
-- 有效上下文扩展倍数：固定单请求长度和资源预算下，可循环物理复用的最大唯一前缀工作集，相对vLLM APC GPU-only边界。
-- 吞吐提升幅度：固定trace、Poisson到达和TTFT/E2E SLO下的最大可持续goodput，相对同配置baseline。
-- 系统开销：进程树CPU core-seconds/配额、RSS/额外内存、GPU显存归属、SSD/进程I/O、迁移延迟、启动时间和采样器开销。
+无样本为`N/A`。比例必须同时给绝对值、正确性、资源条件和统计不确定性。
 
-无物理计数或样本时写`N/A`及原因，不能写0。正式比例必须同时给出绝对值、置信区间、正确性和资源条件。
+### WP5 在线压缩
 
-### 4.3 在线策略
+负责人：sql；gzy/Codex审核codec和恢复边界。
 
-负责人：ljx；gzy提供稳定数据接口和最终审计。
+- 在主SSD完整块codec边界比较identity和候选压缩。
+- codec版本、量化元数据、checksum和模型身份进入header/namespace。
+- 同时报告压缩比、质量、encode/decode、CPU、SSD、TTFT和goodput。
+- 解码失败整块回退重算，绝不部分发布。
 
-工作包括：
+### WP6 兼容、实验与交付
 
-- 重新审计8维信号来源、尺度、初值、监督和死维度。
-- 优化驱逐、加载、准入、tier placement和有证据的预取。
-- 建立确定性LRU、无学习和无准入对照。
-- 在cold_start、learn、shift、adapt阶段记录可归属的Ghost/FTRL更新和SLO恢复时间。
-- 保证策略建议不破坏数据面状态机，并在观测不足时安全退化。
+- gzy：不同模型/KV geometry、GPU能力、多KV group、TP/PP/多GPU及其他引擎最小adapter。
+- sql：实验统计、图表和可视化。
+- 三人共同：最终设计、claim、PPT、视频、文档、AI披露、第三方归属和答辩。
 
-策略收益在数据面服务级门禁通过后验证，不能用策略调参掩盖数据传输短板。
+native传输fallback只证明传输选择，不证明整个SAVER多拓扑支持；所有组合必须单独资格化。
 
-### 4.4 在线压缩
+## 5. 阶段与准入
 
-负责人：sql；gzy/Codex审核完整块、namespace和恢复边界。
+### A. 最终候选功能闭环
 
-工作包括：
+实现侧已完成主要收敛；同提交持久化、故障、并发、partial和MLT最小合并资格仍须在云端
+策略校准前补齐。
 
-- 在主SSD完整逻辑块codec边界实现压缩，不继续扩展legacy connector。
-- 比较identity、低风险量化和候选稀疏/在线压缩方案。
-- checksum、codec版本、量化元数据和模型身份进入文件头/namespace。
-- 同时报告物理压缩比、质量、encode/decode、CPU、SSD、TTFT和goodput代价。
-- 解码失败或不兼容必须整块回退重算，不能部分发布。
+### B. Trace与策略校准
 
-### 4.5 正式trace与适应性负载
+当前本地任务是构建场景特有开发trace。通过聚焦验证和阶段A云端资格后，少量校准直到出现
+合理物理分叉；失败就返回设计。
 
-负责人：gzy定义合同；sql负责生成、统计和可视化；ljx负责策略场景合理性。
+### C. 策略/压缩开发
 
-正式trace覆盖：RAG、多轮对话、Agent工具调用、代码扫描、多租户、冷热迁移和概念漂移。每个bundle必须版本化物化JSONL与manifest，记录tokenizer、request/session/tenant/phase/prefix、到达offset、采样、来源和SHA256。
+稳定接口上并行开发；分别使用公平策略基线和质量/资源门禁。
 
-同一bundle由全部connector固定顺序回放。场景不能为SAVER定制胜负：既包含低压力稳定段，也包含高压力、长上下文、低资源、热点变化和租户竞争；结果按场景和phase分层，不用总体均值遮蔽退化。
+### D. 兼容性
 
-### 4.6 兼容与迁移
+先多模型和GPU能力，再多KV group/多GPU/TP/PP，最后其他引擎adapter。
 
-负责人：gzy。
+### E. 正式实验
 
-优先顺序：
+只有书面Go/No-Go通过后，才依次运行功能资格、四项指标、系统开销、适应性、消融和统计
+复验。图表只来自同一最终commit和可追溯工件。
 
-1. vLLM单GPU、不同模型和KV geometry。
-2. 不同GPU/驱动/逻辑dtype的能力检测和fallback。
-3. 多KV group、TP/PP和多GPU功能矩阵。
-4. 将策略、块身份和tier provider抽象为不绑定vLLM allocator ID的稳定接口。
-5. 对其他推理引擎做最小adapter可行性验证，而不是复制主数据面。
+### F. 交付
 
-### 4.7 工程与交付
+冻结代码/环境，完成复现、披露、材料和备份。
 
-负责人：三人共同完成。
+## 6. 分工
 
-- 收敛主路径、legacy、diagnostic、generated和historical目录。
-- 保留必要回归，不以减少测试数量为目标。
-- 更新README、design、reproduction、仓库布局、AI usage、第三方和引用。
-- 最终PPT、视频、前端、报告、答辩和公开claim由三人共同审核。
-
-## 5. 阶段路线
-
-### 阶段A：仓库与数据层收敛
-
-入口：当前。
-
-完成条件：
-
-- 唯一主数据路径和legacy边界清楚。
-- 失效脚本、生成结果和错误文档入口清理。
-- 故障、并发、部分prefix、restart和指标合同有聚焦测试。
-- 默认队列、内存、promotion和后台任务有界。
-
-### 阶段B：原生最小门禁
-
-先在原生Linux运行单元、smoke、off/auto/on三级roundtrip、restart/corruption、预期故障、shared-flight并发和部分prefix。全部通过后，只做一次锁定v2 trace低压力连通性，不搜索RPS或容量边界。
-
-### 阶段C：数据层定点提优
-
-用最少高信息量点分解GPU→CPU、CPU→SSD、SSD→CPU、CPU→GPU、scheduler wait、队列和资源成本。只有发现结构性瓶颈后才改代码；每次改动使用相同定点做前后对照。
-
-### 阶段D：策略与压缩
-
-数据接口稳定后并行推进在线策略和主路径冷层压缩，分别使用公平基线和质量/资源门禁，不互相混淆收益。
-
-### 阶段E：兼容性
-
-补多模型、GPU能力和拓扑功能矩阵。任何fallback必须记录effective path，不能把兼容运行写成优化生效。
-
-### 阶段F：正式实验
-
-达到开发就绪门槛后，依次运行功能资格、四项指标、系统开销、适应性场景、策略/压缩消融和统计复验。最终图表只能来自同一最终commit和可追溯工件。
-
-### 阶段G：交付
-
-冻结代码和环境，完成仓库整理、复现、AI披露、第三方归属、PPT、视频、前端、答辩和备份方案。
-
-## 6. 三人分工
-
-| 成员 | 主责 | 必须协作的边界 |
+| 成员 | 主责 | 边界 |
 |---|---|---|
-| gzy | 数据面、vLLM集成、指标合同、兼容迁移、架构和最终审计 | 为ljx/sql提供稳定接口；审核策略/压缩与状态机交界 |
-| ljx | 驱逐、加载、准入、预取、tier placement、Ghost/FTRL | 不直接修改payload/ref/index；与gzy核对信号和动作合同 |
-| sql | 冷层在线压缩、trace生成、实验统计和可视化 | 与gzy核对codec/指标；与ljx核对场景和策略事件 |
+| gzy | 数据面、vLLM、trace/benchmark、指标、兼容、架构和最终审计 | 为ljx/sql提供稳定接口 |
+| ljx | 准入、驱逐、加载、预取、placement和在线策略 | 不直接修改payload/ref/index |
+| sql | 在线压缩、实验统计与可视化 | 从codec接入并遵守指标合同 |
+| 三人共同 | 正式结论、PPT、视频、文档、答辩和披露 | 逐项核对证据 |
 
-最终设计、比赛claim、PPT、视频、AI披露和答辩材料由三人共同完成。
-
-## 7. 开发就绪与停止规则
+## 7. 最终测试Go/No-Go
 
 进入最终系统性测试前必须满足：
 
-- 已知P0/P1数据层错误闭合。
-- 主路径正常、失败、restart、并发和部分状态稳定。
-- CPU/GPU/SSD队列、内存、promotion和后台任务有界。
-- 代表性定点无未解释的结构性退化。
-- 默认配置不会选择已知显著慢于安全fallback的实现。
-- 四项指标、系统开销、trace和正确性合同稳定。
+- 已知P0/P1数据层错误闭合；
+- 最终候选的正常、restart、故障、并发、partial和传输资格稳定；
+- CPU/GPU/SSD队列、内存、promotion和后台任务有界；
+- 代表性定点无未解释结构性退化；
+- 默认配置不选择已知显著慢于fallback的实现；
+- trace场景确有不同机制，online/LRU校准出现可解释物理分叉；
+- 四项指标、资源、正确性和跨connector公平合同稳定。
 
-出现以下任一情况立即停止扩大测试：
-
-- exact、request identity、token-LCP、digest或物理命中证据失败。
-- 需要修改vLLM/LMCache安装源码才能继续。
-- 需要降低压力到目标三级/并发路径不再发生才能通过。
-- 资源归属、commit、dirty、环境或run identity缺失。
-- 默认路径仍有无界任务、promotion thrash、SSD写放大或SLO结构性退化。
+任一身份、arrival、正确性、物理命中、资源归属或pair合同失败即停止扩大测试。
 
 ## 8. 最终完成定义
 
-决赛系统完成必须同时具备：
-
-1. 当前最终commit上的原生三级正确性、持久性、故障和并发证据。
-2. 四项比赛核心指标和系统开销对SAVER及全部baseline的直接可读值。
-3. 多场景正式trace上的正确性、适应阶段、绝对指标和统计不确定性。
-4. 策略相对LRU的可归属收益，压缩的质量/容量/成本联合收益。
-5. 至少一个非默认模型以及能力受限环境的明确fallback证据。
-6. README、design、reproduction、AI usage、第三方、handoff和progress互相一致。
-7. 所有公开结论都能回溯到commit、环境、命令、原始工件和限制。
+1. 最终commit上的原生三级、持久化、故障、并发和传输证据。
+2. SAVER与全部baseline的四项指标和系统开销直接可读。
+3. 多场景trace的正确性、phase适应、绝对指标和不确定性。
+4. 在线策略相对LRU的可归属收益。
+5. 压缩的质量、容量和成本联合收益。
+6. 至少一个非默认模型及能力受限环境的明确fallback证据。
+7. 文档、代码、工件、AI披露和第三方归属一致。

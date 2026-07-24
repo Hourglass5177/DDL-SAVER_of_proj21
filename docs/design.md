@@ -155,7 +155,7 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 - replacement policy必须遵守vLLM ref count和protected key，候选不足时返回`None`，不得部分逐出。
 - store decision同时表达CPU admission和可选SSD backing；load decision只控制本次promotion。策略不能直接改payload、索引、ref count或任务完成状态。
 - `policy_mode=saver`接入Ghost/乘法权重ranking；只有物理逐出才登记ghost，之后真实ready才产生反馈。异常或选择结果非法时确定性回退LRU。
-- `policy_mode=lru`是同数据面的公平静态基线：仍执行相同CPU/SSD准入、deferred backing、urgent backing、load和失败合同，但不构造Ghost/FTRL、不训练权重、不累计详细策略feature，也不发学习feedback；淘汰严格使用vLLM维护的LRU候选顺序，未完成SSD backing的块仍不得提前逐出。不能让名义LRU暗中承担SAVER学习开销或绕开数据安全生命周期。
+- `policy_mode=lru`是同数据面的公平静态基线：仍执行相同CPU/SSD准入、deferred backing、urgent backing、load和失败合同，但不构造Ghost/在线权重、不训练权重、不累计详细策略feature，也不发学习feedback；淘汰严格使用vLLM维护的LRU候选顺序，未完成SSD backing的块仍不得提前逐出。不能让名义LRU暗中承担SAVER学习开销或绕开数据安全生命周期。
 - `policy_mode=arc`保留既有学习路径，但当前没有与deferred backing一致的ownership合同，因此配置组合`arc + deferred`在启动时明确拒绝；ARC只能配eager backing，不能静默降级或产生无owner的后台写。
 - 八维position/dependency/access/recency/shared/ref/complete均已有scheduler真实来源；`request_seen_count`来自真实活跃/已完成owner，`complete`不再是死特征。请求可携带同context冷态TTFT实测成本，scheduler按物理可复用tokens缩放后与成功SSD store/load的每物理block EWMA比较；画像缺失或无成功I/O样本时对应字段保持`None`。APC同请求覆盖仍不可用。策略收益尚未验收，当前三级链路正确性不依赖策略收益结论。
 
@@ -206,7 +206,7 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
   `completed_key_ids`；严格`functional_evidence_gate`除此之外还要求
   `ssd_store_complete`和`ssd_load_complete`的failure count都为0，部分成功不能冒充资格通过。
 
-正式trace v2继续使用v2 schema，当前生成器实现版本为6。生成器先把每条完整prompt拟合到
+trace v2结构/连通性候选继续使用v2 schema，当前生成器实现版本为6。生成器先把每条完整prompt拟合到
 目标token数，再对同一`prefix_group`的全部最终prompt token-ID求最长公共前缀（LCP）；最终
 `prefix_tokens`取声明prefix上限与该LCP长度的较小值，`suffix_tokens`补足到完整prompt长度。
 catalog按group记录`reported_prefix_tokens`、`prompt_lcp_tokens`和
@@ -215,35 +215,28 @@ catalog按group记录`reported_prefix_tokens`、`prompt_lcp_tokens`和
 每个manifest只冻结一个arrival profile及其`arrival_profile.offsets_sha256`；三种profile需要
 分别物化为三个独立bundle，不能在同一manifest中事后切换。
 
-正式competition入口必须用当次`--model-path`在本地重新加载tokenizer，先要求其identity与
+competition入口必须用当次`--model-path`在本地重新加载tokenizer，先要求其identity与
 manifest tokenizer identity完全一致，再重新tokenize全部prompt、计算每组LCP并核对上述
 catalog字段。结果写入`token_lcp_verification`；只有`verified=true`才能进入正式运行。
 结构coverage和prefix文本检查不能替代这一步，tokenizer identity或任何LCP证据不一致都拒绝。
 verification后入口再次读取manifest并比较完整对象，而非只比较trace SHA，防止校验期间
 catalog、tokenizer或LCP字段变化后验证结果与实际回放工件脱钩。
 
-## 已验证与未验证
+## 验证状态
 
-提交`a6ed2eb`在WSL、Qwen3-1.7B、`SAVER_LOAD_VERIFY=1`、`tier_stress`下完成40/40请求并`exact_match=true`；429个完整block保存并降级到SSD，8个block从SSD提升并回填GPU，外部恢复128 tokens，SSD读写均非零。工件为`tmp/saver-offload-tier-a6ed2eb/`，只作开发功能证据。
+动态状态统一见`docs/current-status.md`，本设计不维护滚动实验日志。当前证据必须按提交分层：
 
-clean原生Linux证据已分别完成：`9471389`记录三运行跨服务持久化、首次新store前复用、定点corruption/quarantine和exact自愈；`e963aa2`记录`mlt-mode=auto`的双向MLT strict roundtrip。两者证明当时clean commit上的单卡Qwen3-4B功能，不证明正式性能、多拓扑或多模型。
+- `f5c3ea7`：short-write、queue saturation、native-copy三级恢复、MLT分类和强制双向功能；
+  当次`auto`因MLT/native=1.527回退native。
+- `7b2dcd3`（含`a30b155`）：原失败480请求trace确认promotion固定约30秒等待已闭合，
+  queue p95为1.198 ms，物理三级恢复保留。
+- `c0c57ce`：online/LRU同数据面配对入口和720项本地/原生测试；首次低压力配对物理结果
+  相同，未证明在线策略收益。
+- 更早restart/corruption和其他故障结果只对当时提交有效。SSD/codec/promotion后续变化后，
+  当前最终候选仍需最小合并资格，不能写成全部功能已经同提交闭合。
 
-历史clean提交`60426bc`的原生`auto` strict运行完成双向MLT、三级物理闭环、128 external tokens和exact recovery；`multi_round`完成712次Ghost/FTRL更新，access/reuse/complete/recency等核心信号非零。ENOSPC、publish后index前错误和load commit前取消也形成了当时提交上的定点工件。此处不固定随代码增长会过时的单元测试数量；当前测试命令和最新证据索引分别以`docs/reproduction.md`和`docs/analysis/README.md`为准。
-
-当前clean原生证据已覆盖旧有预期故障hook、服务级重叠shared-flight、受控LRU下的部分prefix
-恢复和锁定v2 trace低压力连通性。候选`f5c3ea7`又完成short-write、queue saturation、
-native-copy三级roundtrip和强制MLT双向三级roundtrip；`auto`因当前环境实测MLT/native
-启动比值1.527高于1.25阈值而正确选择native。以上仍是单卡Qwen3-4B功能资格，不是性能
-收益。未完成的原生合同还包括真实crash、NVMe长压、多模型/非标准KV group、多GPU/TP/PP
-及正式性能矩阵。当前结论见
-`docs/analysis/2026-07-24-native-closeout-qualification.md`。
-
-2026-07-22工作树新增run slab、条带I/O、共享promotion flight、取消/迟到完成治理、受限
-部分前缀、backing储备平滑、公平LRU、正式trace v2、exact replay、reuse ledger和scorecard。
-随后clean原生提交已完成三级、restart/corruption、已有安全故障hook、shared-flight、
-partial-prefix和一次低压力v2 trace连通性资格。该trace的SLO和阶段性退化仍未完成性能整改，
-当前候选已完成MLT三模式分类，但此前connectivity结果和本次功能资格仍不构成吞吐、
-goodput、命中率、上下文扩展或系统开销改善结论。
+当前没有正式性能、有效上下文扩展、吞吐增幅、在线压缩、多模型、多KV group或多GPU/TP/PP
+结论。现有v2只具备结构、身份和连通性合同；六类场景机制仍需重构。
 
 ## 第三方边界
 

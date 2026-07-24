@@ -2,7 +2,8 @@
 
 日期：2026-06-24
 
-> 2026-06-25覆盖说明：本文主体是旧审计行动指南。当前最新行动以[034：SAVER-v2正确性与数据面修复计划](../../plan/034-saver-v2-correctness-dataplane-repair.md)为准。本轮修复路线是先保证SAVER-v2生命周期、catalog、payload store、SSD迁移和copy adapter正确，再把packed/multi-layer GPU transfer作为显式opt-in性能实验打开。不得再把DeepSeek后续20个提交中的C++/LMCache-derived路径误写成默认稳定路径。
+> 历史覆盖说明：本文主体是2026-06-24旧审计行动指南，涉及的SAVER-v2主线已经退休。
+> 当前事实统一以[`docs/current-status.md`](../../../../docs/current-status.md)为准。
 
 **状态覆盖说明**：本文记录2026-06-24早些时候的审计行动指南，部分内容已被后续三级存储重构推进覆盖。最新事实：测试数为428 passed；`src/saver/`自有三级存储系统和`SAVERConnector`文件载荷正命中/worker回填已经通过单元测试；当前最大缺口变为真实Qwen/vLLM端到端smoke和benchmark收益验证。接手时以`docs/handoff/current.md`和`docs/handoff/model-handoff.md`为准。
 

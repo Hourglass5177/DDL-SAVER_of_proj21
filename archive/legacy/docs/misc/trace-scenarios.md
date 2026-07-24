@@ -2,8 +2,11 @@
 
 ## 总览
 
-模拟器内置 **5 种标准 Trace 场景**，覆盖 LLM 推理中的主流访问模式。
+历史模拟器曾内置 **5 种标准 Trace 场景**，覆盖 LLM 推理中的典型访问模式。
 每种场景对应一个真实的生产环境用例，用于评测不同缓存策略的优劣。
+
+> 本文对应的`src/simulator/`、示例trace和CLI已经从活跃树退休，以下命令仅用于理解历史
+> 设计，不可在当前仓库直接执行。当前trace合同见`experiments/traces/README.md`。
 
 ```bash
 # 列出所有可用场景
@@ -319,7 +322,7 @@ python -m src.simulator.cli --trace-type agent_tool_call --eviction lru -v
 
 ## 参考
 
-- Trace I/O 实现: [src/simulator/workload/trace.py](../src/simulator/workload/trace.py)
-- Trace 场景生成器: [src/simulator/workload/traces.py](../src/simulator/workload/traces.py)
-- 示例 trace 文件: [examples/traces/](../examples/traces/)
+- 历史Trace I/O：`src/simulator/workload/trace.py`（已退休）
+- 历史场景生成器：`src/simulator/workload/traces.py`（已退休）
+- 历史示例目录：`examples/traces/`（已退休）
 - 场景图: [docs/trace-figures.md](trace-figures.md)

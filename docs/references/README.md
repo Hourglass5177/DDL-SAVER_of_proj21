@@ -20,7 +20,7 @@
 包提供的`multi_layer_kv_transfer`和布局工具，并由SAVER实现能力、正确性、相对native性能
 门禁和fallback。旧LMCache-derived connector、pinned payload store和公共插件实验已随legacy
 数据面退休，不能作为当前能力；历史设计和AI辅助记录仍由Git历史及
-`docs/progress/009-saver-on-lmcache.md`保留。逐文件来源、版本、用途、本队增量和许可证副本
+`docs/progress/001-foundation-and-legacy-evolution.md`保留。逐文件来源、版本、用途、本队增量和许可证副本
 见`third_party/README.md`及`third_party/LMCache-LICENSE-Apache-2.0.txt`。
 
 ## 待调研项目

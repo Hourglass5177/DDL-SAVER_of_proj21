@@ -10,7 +10,7 @@ vLLM scheduler lifecycle
                     |
                     v
 SAVERPolicyCoordinator（单 scheduler 所有者）
-  信号状态 + sticky store decision + Ghost/FTRL反馈 + 策略遥测
+  信号状态 + sticky store decision + Ghost/在线权重反馈 + 策略遥测
         |                 |                    |
         v                 v                    v
 primary admission    CPU replacement     SSD backing/load gate
