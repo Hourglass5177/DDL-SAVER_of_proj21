@@ -450,3 +450,37 @@ module boundaries、repository hygiene和`git diff --check`通过。修复范围
 为`CPU=1.5 GB`、`SSD=4.0 GB`；不得通过增加pair、probe或seed掩盖失败。
 
 正式goodput、容量搜索、完整消融、最终矩阵、顺序平衡、多seed和SLO边界继续冻结。
+
+## 修正资源后的same-boundary probe停止点
+
+SSE兼容修复提交`1b2af61`已推送。新clean worktree为
+`/root/proj21-same-boundary-1b2af61`，原脏树仍为`5a1727a`且全部未知修改原样保留。云端在
+正确工作目录复核trace-pair 68 passed；一次最小原生run只调整为`CPU=1.5 GB`、
+`SSD=4.0 GB`，继续使用原两个pair、Qwen3-4B、4096 context、32 output、MLT off和固定顺序。
+
+门禁结果为failed并已停止：
+
+- pair 0（RAG）完整通过：reference/candidate均4096 cached tokens；candidate恰有一次成功
+  promotion，165 blocks/2640 tokens，request/key/position/token和输出payload全部闭合；
+- pair 1（code-scan）reference为4080 cached tokens，但candidate为0，无promotion，输出与
+  cold primer相同而非reference相同；
+- pair 1 candidate telemetry出现`cpu_pressure_no_ssd_budget`；SSD目录约3.9 GiB，表明当前
+  串行两-pair pressure/容量合同不能保证第二组仍有SSD-resident目标；
+- raw JSONL无解析错误，run identity、clean commit、模型和tokenizer检查均通过；失败不是
+  SSE parser回归，也不能归结为payload恢复错误，因为第二组根本没有物理恢复。
+
+工件：`/root/same-boundary-probe-1b2af61`。`MANIFEST.sha256`九项均通过；SHA：
+
+- `trace_pair_diagnostic.json`：
+  `4b65f7446f62bf8251a3bdbd4604ed4f214fdfbd71bfa5620a1d0e395f17fd5c`
+- `MANIFEST.sha256`：
+  `0dea63dbe87bf7c578df6035ed26c8888ffe93ef77e4175f06c2aa8f94295c17`
+- `server.log`：
+  `022a8626f1375775ff774e67d3677e0e39decf9782e1e684f87e09df94981a9f`
+- `run_status.json`：
+  `281f4b2f946cb105dd94adb21d91dbd5d7ba8d90abea63e503d92ae714b978fd`
+
+runner已终止owned server，无活动vLLM/SAVER进程；root overlay约余2.2 GiB，数据盘约余
+1.4 GiB。按立即停止合同不重跑、不增加容量/pair/seed。若获得新的书面继续任务，只能先
+重做pair-isolated或budget-aware pressure合同，并要求candidate前显式证明目标已发布、已
+离开GPU且仍在SSD；否则仍为No-Go。

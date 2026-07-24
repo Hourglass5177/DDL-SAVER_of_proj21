@@ -283,6 +283,26 @@ reference、SSD→GPU promotion、进程停止后shard静默或最终工件对�
 68 passed、相关CLI 16 passed/90 deselected；`compileall`、module boundaries、repository
 hygiene和`git diff --check`通过。该修复不改变SSD、codec、manager或policy状态机。
 
+### 3.12 修正资源后的原生probe仍然失败
+
+SSE修复以`1b2af61`推送；云端在`/root/proj21-same-boundary-1b2af61`建立detached clean
+worktree，专项测试为68 passed。随后只使用原两组pair运行一次修正资源后的diagnostic：
+`CPU=1.5 GB`、`SSD=4.0 GB`、MLT off，其余模型、trace、上下文、输出长度和执行顺序不变。
+门禁失败后立即停止，没有重跑。
+
+第一组RAG pair完整通过：reference和candidate均为4096 cached tokens，candidate有且仅有
+一次成功的SSD→GPU promotion，事件精确归属165 blocks/2640 tokens，输出payload逐字节一致。
+第二组code-scan pair失败：reference为4080 cached tokens，candidate为0且无promotion，
+candidate输出退化为与cold primer一致而非reference一致。raw telemetry对第二组candidate
+记录`cpu_pressure_no_ssd_budget`；此时SSD目录约占3.9 GiB，说明当前串行两-pair
+pressure/容量合同没有为第二组保留可审计SSD目标，而不是形成了第二个正确性证据。
+
+失败工件位于`/root/same-boundary-probe-1b2af61`，`MANIFEST.sha256`九项全部校验通过；
+核心report SHA为`4b65f7446f62bf8251a3bdbd4604ed4f214fdfbd71bfa5620a1d0e395f17fd5c`。
+raw JSONL无解析错误，run/commit/dirty/model及tokenizer身份检查通过；runner已终止服务，
+没有活动vLLM/SAVER进程。原云端脏树仍保持`5a1727a`及全部未知修改。不得把第一组局部通过
+外推为整个probe通过，也不得增加容量、pair或seed掩盖第二组失败。
+
 ## 4. 未完成与已知风险
 
 ### P0：本轮物理分叉校准阻断
@@ -317,17 +337,17 @@ hygiene和`git diff --check`通过。该修复不改变SSD、codec、manager或p
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
 的same-boundary fail-closed runner合同及`4f0d647`本地probe候选均已完成。2026-07-24书面
-Go只解冻可审计的per-request same-boundary correctness probe；当前唯一任务是冻结并推送
-首次原生失败暴露的SSE协议修复，然后在新detached clean原生worktree使用`CPU=1.5 GB`、
-`SSD=4.0 GB`重跑同一两个pair的一次最小Qwen3-4B diagnostic。该run必须显式建立
-primer、GPU-resident reference、可审计压力/驱逐和candidate物理promotion归属，并绑定
-request/key/position/token、原始SSE和输出payload；任一证据不可用或失败立即停止。未经新的
-书面范围确认，不启动顺序平衡、多seed、SLO边界、正式goodput、容量搜索、完整消融或
-跨connector矩阵。
+Go只解冻可审计的per-request same-boundary correctness probe；修正资源后的唯一原生
+diagnostic已因第二组没有SSD→GPU causal path而按合同停止。当前唯一任务是冻结失败证据并
+等待新的书面任务；若继续，只能先返回probe/trace的tier-pressure设计，使每个pair在同一
+资源边界内都能证明目标已发布、经压力离开GPU且仍在SSD，再允许candidate执行。未经新的
+书面范围确认，不修改状态机、不增加容量、pair或seed，也不启动顺序平衡、SLO边界、正式
+goodput、容量搜索、完整消融或跨connector矩阵。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
-`/root/proj21-same-boundary-581a7b8`，首次失败工件为
-`/root/same-boundary-probe-581a7b8`。资格后数据盘约余1.4 GiB、root overlay约余6.1 GiB，
+`/root/proj21-same-boundary-1b2af61`。两次失败工件分别为
+`/root/same-boundary-probe-581a7b8`和`/root/same-boundary-probe-1b2af61`；第二次SSD目录
+为`/root/saver-ssd-same-boundary-1b2af61`。数据盘约余1.4 GiB、root overlay约余2.2 GiB，
 没有活动vLLM/SAVER进程。既有原生资格工件与汇总位于
 `/root/autodl-tmp/proj21-evidence/persistence-v3-db87c70-20260724-184259/`及root上的
 shared/partial/MLT run-scoped目录；低压力trace和策略配对位于
