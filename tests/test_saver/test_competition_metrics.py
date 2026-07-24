@@ -8,6 +8,7 @@ import pytest
 
 from experiments.run_competition_metrics import (
     _analyze_trace_outputs,
+    _abort_failed_formal_same_boundary_gate,
     _build_capacity_command,
     _build_recompute_calibration_command,
     _build_vllm_bench_command,
@@ -25,6 +26,7 @@ from experiments.run_competition_metrics import (
     _server_args,
     _saver_physical_reuse_evidence,
     _run_saver_policy_pair_connectivity,
+    _same_boundary_correctness_gate,
     _system_overhead,
     _validate_gate,
     _validate_trace_contract,
@@ -1092,6 +1094,115 @@ def test_trace_output_analysis_rejects_token_length_drift():
     assert result["integrity_passed"] is False
     assert result["input_length_mismatch_request_ids"] == ["trace-00001"]
     assert result["output_length_mismatch_request_ids"] == ["trace-00002"]
+
+
+@pytest.mark.parametrize(
+    ("same_boundary_correctness", "passed", "expected_reason"),
+    [
+        ({"available": True, "passed": True}, True, ""),
+        (
+            {"available": False, "passed": None},
+            False,
+            "same-boundary payload correctness evidence is unavailable",
+        ),
+        (
+            {"available": 1, "passed": True},
+            False,
+            "same-boundary payload correctness evidence is unavailable",
+        ),
+        (
+            {"available": True, "passed": False},
+            False,
+            "same-boundary payload correctness check failed",
+        ),
+        (
+            {"available": True, "passed": 1},
+            False,
+            "same-boundary payload correctness check failed",
+        ),
+        (
+            None,
+            False,
+            "same-boundary payload correctness evidence must be a dict",
+        ),
+    ],
+)
+def test_formal_same_boundary_correctness_gate_fails_closed(
+    same_boundary_correctness,
+    passed,
+    expected_reason,
+):
+    evidence = _same_boundary_correctness_gate(
+        same_boundary_correctness,
+        required=True,
+    )
+
+    assert evidence["required"] is True
+    assert evidence["passed"] is passed
+    assert evidence["reason"] == expected_reason
+    assert evidence["same_boundary_correctness"] is same_boundary_correctness
+
+
+def test_connectivity_same_boundary_correctness_gate_allows_unavailable_evidence():
+    same_boundary_correctness = {"available": False, "passed": None}
+
+    evidence = _same_boundary_correctness_gate(
+        same_boundary_correctness,
+        required=False,
+    )
+
+    assert evidence == {
+        "required": False,
+        "same_boundary_correctness": same_boundary_correctness,
+        "passed": True,
+        "reason": (
+            "same-boundary payload correctness is not required for "
+            "connectivity-only or diagnostic point"
+        ),
+    }
+
+
+def test_required_same_boundary_failure_aborts_throughput_search():
+    with pytest.raises(
+        RuntimeError,
+        match="required same-boundary payload correctness gate: unavailable",
+    ):
+        _abort_failed_formal_same_boundary_gate(
+            {"required": True, "passed": False, "reason": "unavailable"},
+            required=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("gate", "required"),
+    [
+        ({"required": True, "passed": True, "reason": ""}, True),
+        ({"required": False, "passed": False, "reason": "diagnostic"}, False),
+    ],
+)
+def test_passing_or_nonformal_same_boundary_gate_does_not_abort_throughput_search(
+    gate,
+    required,
+):
+    _abort_failed_formal_same_boundary_gate(gate, required=required)
+
+
+@pytest.mark.parametrize(
+    ("gate", "expected_reason"),
+    [
+        (None, "same-boundary correctness gate is missing from the point"),
+        (
+            {"required": False, "passed": True, "reason": ""},
+            "formal point did not mark same-boundary correctness as required",
+        ),
+    ],
+)
+def test_formal_throughput_aborts_when_same_boundary_gate_is_missing_or_nonrequired(
+    gate,
+    expected_reason,
+):
+    with pytest.raises(RuntimeError, match=expected_reason):
+        _abort_failed_formal_same_boundary_gate(gate, required=True)
 
 
 def test_system_overhead_preserves_n_a_for_non_saver_movement():

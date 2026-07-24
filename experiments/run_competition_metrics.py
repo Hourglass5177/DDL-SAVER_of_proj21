@@ -711,6 +711,68 @@ def _connectivity_evidence(
     }
 
 
+def _same_boundary_correctness_gate(
+    same_boundary_correctness: Any,
+    *,
+    required: bool,
+) -> dict[str, Any]:
+    """Fail closed unless a formal point has same-boundary correctness proof."""
+    evidence = {
+        "required": required,
+        "same_boundary_correctness": same_boundary_correctness,
+    }
+    if not required:
+        return {
+            **evidence,
+            "passed": True,
+            "reason": (
+                "same-boundary payload correctness is not required for "
+                "connectivity-only or diagnostic point"
+            ),
+        }
+    if not isinstance(same_boundary_correctness, dict):
+        return {
+            **evidence,
+            "passed": False,
+            "reason": "same-boundary payload correctness evidence must be a dict",
+        }
+    if same_boundary_correctness.get("available") is not True:
+        return {
+            **evidence,
+            "passed": False,
+            "reason": "same-boundary payload correctness evidence is unavailable",
+        }
+    if same_boundary_correctness.get("passed") is not True:
+        return {
+            **evidence,
+            "passed": False,
+            "reason": "same-boundary payload correctness check failed",
+        }
+    return {**evidence, "passed": True, "reason": ""}
+
+
+def _abort_failed_formal_same_boundary_gate(
+    gate: Any,
+    *,
+    required: bool,
+) -> None:
+    """Stop a rate search when required same-boundary proof is unavailable."""
+    if not required:
+        return
+    if not isinstance(gate, dict):
+        reason = "same-boundary correctness gate is missing from the point"
+    elif gate.get("required") is not True:
+        reason = "formal point did not mark same-boundary correctness as required"
+    elif gate.get("passed") is True:
+        return
+    else:
+        reason = str(gate.get("reason") or "same-boundary evidence failed")
+    raise RuntimeError(
+        "formal point failed required same-boundary payload correctness gate: "
+        f"{reason}"
+    )
+
+
 def _policy_attribution_evidence(
     mode: str,
     policy_events: dict[str, Any],
@@ -1276,6 +1338,12 @@ def _run_goodput_point(
     port: int,
 ) -> dict[str, Any]:
     connectivity_only = bool(getattr(args, "connectivity_only", False))
+    same_boundary_gate = _same_boundary_correctness_gate(
+        None,
+        required=(
+            not connectivity_only and not bool(getattr(args, "diagnostic", False))
+        ),
+    )
     policy_identity = _saver_policy_identity(args, mode)
     run_dir.mkdir(parents=True, exist_ok=False)
     server_args = _server_args(args, mode, run_dir, port)
@@ -1348,6 +1416,12 @@ def _run_goodput_point(
             getattr(args, "_trace_requests", []),
             ttft_slo_ms=args.ttft_slo_ms,
             e2e_slo_ms=args.e2e_slo_ms,
+        )
+        same_boundary_gate = _same_boundary_correctness_gate(
+            trace_analysis.get("same_boundary_correctness"),
+            required=(
+                not connectivity_only and not bool(getattr(args, "diagnostic", False))
+            ),
         )
         replay_evidence = _exact_trace_replay_evidence(
             raw,
@@ -1440,6 +1514,7 @@ def _run_goodput_point(
             and (connectivity_only or keeps_up)
             and (connectivity_only or physical)
             and trace_analysis["integrity_passed"]
+            and same_boundary_gate["passed"]
             and replay_evidence["passed"]
             and metrics_parse_valid
             and (connectivity_only or policy_attribution["passed"])
@@ -1464,6 +1539,8 @@ def _run_goodput_point(
                 f"output_length_mismatches="
                 f"{trace_analysis['output_length_mismatch_count']}"
             )
+        if not same_boundary_gate["passed"]:
+            reasons.append(same_boundary_gate["reason"])
         if not replay_evidence["passed"]:
             reasons.append(replay_evidence["reason"])
         if not metrics_parse_valid:
@@ -1509,6 +1586,7 @@ def _run_goodput_point(
             "git_commit": server_args._git_commit,
             "git_dirty": server_args._git_dirty,
             "qualified_commit_evidence": commit_evidence,
+            "same_boundary_correctness_gate": same_boundary_gate,
             "elapsed_s": time.monotonic() - started,
             "recompute_profile": (
                 getattr(args, "_saver_recompute_profile", None)
@@ -1540,6 +1618,7 @@ def _run_goodput_point(
             "git_commit": getattr(server_args, "_git_commit", None),
             "git_dirty": getattr(server_args, "_git_dirty", None),
             "qualified_commit_evidence": commit_evidence,
+            "same_boundary_correctness_gate": same_boundary_gate,
             "elapsed_s": time.monotonic() - started,
         }
         _atomic_json(run_dir / "point_result.json", result)
@@ -1918,6 +1997,10 @@ def run_throughput(args: argparse.Namespace, modes: list[str], root: Path) -> di
                 args.port_base + point_index,
             )
             points.append(point)
+            _abort_failed_formal_same_boundary_gate(
+                point.get("same_boundary_correctness_gate"),
+                required=not bool(getattr(args, "diagnostic", False)),
+            )
             return bool(point.get("passed")), str(point.get("reason", ""))
 
         boundary = search_sustainable_rate(

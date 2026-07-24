@@ -14,6 +14,8 @@
 - 场景trace v3本地代码候选：`15e6b3b`；正式性能仍No-Go
 - 本轮persistence gate修复前本地/远端HEAD：
   `43df7d46eb9ee692655bc3ade3170bc82656b0d1`
+- 本轮same-boundary fail-closed修复前本地/远端HEAD：
+  `923f6687aaa3a6fecb06fec57d59ddb0552f66df`
 
 ## 已完成且禁止重复
 
@@ -284,15 +286,54 @@ root overlay约余6.1 GiB。
 - tester、coder、reader、architect和auditor均完成只读健康检查；配置分别使用
   luna-high、terra-xhigh和sol-xhigh。子Agent继承父会话实时sandbox，任务仍须显式限制
   写边界并由主Agent复核。
+- 本轮实际使用`Spark`机械盘点same-boundary符号、数据流、测试和规则落点；高能力reader
+  独立复核正确性边界，coder实现局部门禁，tester复核测试。各环境本地忽略的
+  `AGENTS.md`/`CLAUDE.md`已同步写入原则：Spark优先承担机械搜索、大日志筛选、重复计数及
+  路径/SHA/JSON盘点，但保持只读、禁止云端/凭证/进程和高风险判断，结果必须由高能力Agent
+  复核。两文件完全一致、未跟踪且继续由`.gitignore`排除。
+
+## 正式point same-boundary fail-closed修复
+
+简单审计确认的重要边界是：普通480 replay的`same_boundary_correctness.available=false`
+属于正确的证据缺失表达，但此前正式`_run_goodput_point`的`passed`条件没有消费它，rate
+search可能把缺少权威payload correctness的point当作普通性能失败继续搜索。
+
+本轮只修改`experiments/run_competition_metrics.py`和
+`tests/test_saver/test_competition_metrics.py`：
+
+- 正式point要求evidence为字典，且`available is True`、`passed is True`；
+- unavailable、failed、malformed、缺失或错误标为非必需都会fail closed；point先保存
+  `same_boundary_correctness_gate`，随后立即中止rate search；
+- connectivity-only和显式diagnostic不要求该证据，但保留原始不可用结论且不能形成性能claim；
+- 没有把cold/full-prefill与cache/open-tail、跨run digest、专项资格或aggregate external
+  tokens冒充same-boundary oracle；没有修改vLLM、SSD或codec状态机。
+
+验证：
+
+```text
+coder选择集：10 passed, 120 deselected
+独立tester最终复核：test_competition_metrics.py 132 passed
+独立tester：test_trace_pair_diagnostic.py 8 passed
+主Agent补强缺失gate异常路径后：12 passed, 120 deselected
+git diff --check：passed
+```
+
+没有重复运行已有175项trace聚焦或740项全量测试。真正的SAVER same-boundary probe仍需在
+书面Go后显式建立primer、GPU-resident reference、可审计压力/驱逐和带request/key/position/
+token归属的physical promotion candidate；证据不可用时正式runner现在会直接停止。
+最终独立auditor无提交阻断；其唯一低风险建议是未来为完整编排补“失败point已落盘且只执行
+一个probe”及broad-except/connectivity/diagnostic gate保留的集成回归。当前helper正反例、
+完整相关测试文件和只读调用链审计已确认现实现行为正确。
 
 ## 当前唯一任务
 
 `db87c70`的v3物化、persistence三运行/账本、shared-flight、partial-prefix和MLT off/auto/on
 最小原生资格及一次固定顺序online/LRU校准已闭合，并观察到5个`recall_probe`加1个其他
-state cell的物理恢复分叉。当前唯一任务是冻结本轮证据并等待书面Go或明确的新开发任务；
-未经Go不运行顺序平衡、多seed、SLO边界、正式goodput、容量搜索、完整消融或跨connector矩阵。
-正式pair或性能点还必须先补per-request same-boundary payload correctness；证据不可用或失败
-立即停止。
+state cell的物理恢复分叉；正式point的same-boundary fail-closed runner合同也已补齐。
+当前唯一任务是完成本轮独立审计、提交和推送，然后冻结证据并等待书面Go或明确的新开发任务；
+未经Go不实现/运行新的same-boundary云端probe，也不运行顺序平衡、多seed、SLO边界、正式
+goodput、容量搜索、完整消融或跨connector矩阵。正式pair或性能点仍必须先取得per-request
+same-boundary payload correctness；证据不可用、失败或缺失会立即停止。
 
 ## 后续顺序
 

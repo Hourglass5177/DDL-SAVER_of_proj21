@@ -1,7 +1,7 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-24，分支`gzy`；本轮persistence gate修复前本地HEAD与`origin/gzy`
-> 均为`43df7d4`。代码与运行证据基线仍为`0aa8f6b`，场景trace v3本地代码候选为
+> 最后核对：2026-07-24，分支`gzy`；本轮same-boundary fail-closed修复前本地HEAD与
+> `origin/gzy`均为`923f668`。代码与运行证据基线仍为`0aa8f6b`，场景trace v3本地代码候选为
 > `15e6b3b`。本文是项目动态状态的唯一权威入口。
 > 运行结论仍绑定各自代码提交和原始工件；后续纯文档提交不自动继承新的系统证据。
 
@@ -191,6 +191,24 @@ aggregate external token相同，固定顺序单次校准不能证明online更�
 审计位于`/root/proj21-policy-pair-v3-db87c70/calibration-audit.json`，SHA
 `42f85a53...`；输出边界附加审计SHA为`8c401f48...`，29项MANIFEST SHA全部通过。
 
+### 3.8 正式point的same-boundary fail-closed门禁
+
+本地runner审计确认：`_analyze_trace_outputs`正确地把普通480请求的cold/full-prefill与
+cache/open-tail比较标记为`same_boundary_correctness.available=false`，但此前
+`_run_goodput_point`没有消费该字段，正式point可能在缺少权威payload oracle时继续进入
+goodput搜索。当前修复只收紧runner合同，不伪造新证据：
+
+- 正式point要求same-boundary evidence为字典，且`available is True`和`passed is True`；
+- evidence不可用、失败、缺失或错误地标记为非必需时，point先落盘，再立即中止rate search；
+- `connectivity-only`和显式`--diagnostic`仍允许该证据为不可用，但结果必须保留门禁对象和
+  原因，且不得形成性能claim；
+- cross-boundary digest、跨run digest、专项功能资格和aggregate external tokens都没有被
+  提升为本次480请求的same-boundary oracle；没有修改vLLM、SSD或codec状态机。
+
+独立tester在最终补强后验证`tests/test_saver/test_competition_metrics.py`为132 passed，
+`tests/test_saver/test_trace_pair_diagnostic.py`为8 passed；新增same-boundary选择集为
+12 passed、120 deselected。没有重跑既有175项trace聚焦或740项全量测试。
+
 ## 4. 未完成与已知风险
 
 ### P0：本轮物理分叉校准阻断
@@ -200,8 +218,10 @@ aggregate external token相同，固定顺序单次校准不能证明online更�
 
 ### P1：书面Go前仍冻结
 
-1. 正式pair或性能点必须提供per-request same-boundary payload correctness；不可用或失败
-   立即停止。本次跨数值路径diagnostic不能替代该门禁。
+1. 正式pair或性能点已经在runner层对per-request same-boundary payload correctness
+   fail closed；当前480 replay仍不能生成该权威证据，因此正式point会立即停止。本次跨数值
+   路径diagnostic不能替代该门禁；后续只有书面Go后才能实现和运行带可审计压力、GPU reference
+   及candidate物理promotion归属的独立probe。
 2. 固定顺序单次校准只证明可解释物理分叉；正式pair仍需书面Go后补顺序平衡、重复和SLO
    边界，不能从本轮推断策略优劣。
 3. 对4096及更长上下文的尾延迟风险做定点归因，不能用单次连接性校准定论。
@@ -220,9 +240,11 @@ aggregate external token相同，固定顺序单次校准不能证明online更�
 
 ## 5. 当前唯一任务
 
-本地v3、persistence fail-closed修复、`db87c70`原生合并资格及最小online/LRU校准已完成。
-当前唯一任务是冻结本轮证据并等待书面Go或明确的新开发任务；在此之前不启动顺序平衡、
-多seed、SLO边界、正式goodput、容量搜索、完整消融或跨connector矩阵。
+本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准及正式point
+的same-boundary fail-closed runner合同已完成。当前唯一任务是完成本次独立审计、提交和推送，
+随后冻结证据并等待书面Go或明确的新开发任务；在此之前不实现/运行新的same-boundary云端
+probe，也不启动顺序平衡、多seed、SLO边界、正式goodput、容量搜索、完整消融或跨connector
+矩阵。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
 `/root/proj21-persistence-db87c70`。资格后数据盘约余1.4 GiB、root overlay约余6.1 GiB，
