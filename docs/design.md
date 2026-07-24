@@ -224,17 +224,19 @@ clean原生Linux证据已分别完成：`9471389`记录三运行跨服务持久�
 历史clean提交`60426bc`的原生`auto` strict运行完成双向MLT、三级物理闭环、128 external tokens和exact recovery；`multi_round`完成712次Ghost/FTRL更新，access/reuse/complete/recency等核心信号非零。ENOSPC、publish后index前错误和load commit前取消也形成了当时提交上的定点工件。此处不固定随代码增长会过时的单元测试数量；当前测试命令和最新证据索引分别以`docs/reproduction.md`和`docs/analysis/README.md`为准。
 
 当前clean原生证据已覆盖旧有预期故障hook、服务级重叠shared-flight、受控LRU下的部分prefix
-恢复和锁定v2 trace低压力连通性。本轮short-write与queue saturation hook已通过本地回归但
-尚未形成当前clean commit的原生证据；仍未完成的原生合同还包括真实crash、NVMe长压、
-多模型/非标准KV group、多GPU/TP/PP及正式性能矩阵。当前收尾顺序
-和停止条件见`docs/analysis/2026-07-24-repository-closeout-execution-plan.md`。
+恢复和锁定v2 trace低压力连通性。候选`f5c3ea7`又完成short-write、queue saturation、
+native-copy三级roundtrip和强制MLT双向三级roundtrip；`auto`因当前环境实测MLT/native
+启动比值1.527高于1.25阈值而正确选择native。以上仍是单卡Qwen3-4B功能资格，不是性能
+收益。未完成的原生合同还包括真实crash、NVMe长压、多模型/非标准KV group、多GPU/TP/PP
+及正式性能矩阵。当前结论见
+`docs/analysis/2026-07-24-native-closeout-qualification.md`。
 
 2026-07-22工作树新增run slab、条带I/O、共享promotion flight、取消/迟到完成治理、受限
 部分前缀、backing储备平滑、公平LRU、正式trace v2、exact replay、reuse ledger和scorecard。
 随后clean原生提交已完成三级、restart/corruption、已有安全故障hook、shared-flight、
 partial-prefix和一次低压力v2 trace连通性资格。该trace的SLO和阶段性退化仍未完成性能整改，
-且最终clean提交尚未统一重跑MLT三模式；因此这些结果仍不构成吞吐、goodput、命中率、
-上下文扩展或系统开销改善结论。
+当前候选已完成MLT三模式分类，但此前connectivity结果和本次功能资格仍不构成吞吐、
+goodput、命中率、上下文扩展或系统开销改善结论。
 
 ## 第三方边界
 

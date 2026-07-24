@@ -39,4 +39,7 @@
 - 本目录记录已完成且可长期引用的阶段成果，不充当实时任务看板。
 - 当前分支、命令、验证结果、风险和下一步工作记录在已提交的`handoff/`，索引见`handoff/README.md`。
 - 主线代码入口为`SAVEROffloadingSpec`（`src/integration/vllm/offloading/`）和`src/runtime/saver_bench.py --connector-mode saver-offload`；旧Connector/runtime/storage/payload数据面已从活跃树退休。测试、运行方式和证据边界以`docs/reproduction.md`、`experiments/EXPERIMENT_GUIDE.md`和README为准。
-- 当前执行基线和原生停止条件见`docs/analysis/2026-07-24-repository-closeout-execution-plan.md`；更早的系统审计和简版准备清单只作背景参考。
+- 当前收尾结果、原生证据边界和后续停止条件见
+  `docs/analysis/2026-07-24-repository-closeout-execution-plan.md`与
+  `docs/analysis/2026-07-24-native-closeout-qualification.md`；更早的系统审计和简版准备
+  清单只作背景参考。

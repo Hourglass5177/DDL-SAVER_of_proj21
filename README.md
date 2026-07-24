@@ -405,13 +405,13 @@ DDL-SAVER面向在有限显存下运行长上下文大语言模型推理的场�
 
 ### 当前不足
 
-1. **性能尚无当前提交的结论**：P0-P6已有本地整改和历史原生Linux最小资格；本轮进一步完成codec合同、legacy数据面退休、队列与backing结构性整改，但这些尚未形成当前clean commit的原生性能证据。唯一历史connectivity点不比较模式且SLO成功率仅0.94583，不能据此声称goodput、容量、策略收益或比赛四项指标达标。正式矩阵、goodput与容量搜索继续冻结，先按[仓库收尾执行计划](docs/analysis/2026-07-24-repository-closeout-execution-plan.md)完成资格复验。
+1. **性能尚无当前提交的结论**：P0-P6已有本地整改，当前候选的单元、SSD故障、native-copy与强制MLT功能资格已经完成；但仍缺执行计划C6要求的2048/4096结构性性能定点。唯一历史connectivity点不比较模式且SLO成功率仅0.94583，不能据此声称goodput、容量、策略收益或比赛四项指标达标。正式矩阵、goodput与容量搜索继续冻结，先按[仓库收尾执行计划](docs/analysis/2026-07-24-repository-closeout-execution-plan.md)完成两个高信息量定点。
 2. **SSD故障覆盖仍不完整**：clean原生Linux证据已覆盖跨服务复用、定点checksum corruption、ENOSPC、publish窗口错误、load取消、partial short-write和queue saturation；真实进程crash和NVMe长压仍未完成。
 3. **进程拓扑待验收**：新主路径使用vLLM shared offload region，不再依赖legacy tensor单例；多进程、多GPU、TP/PP和多KV group仍缺正式矩阵。
 4. **状态与遥测一致性风险**：catalog、payload、movement和指标是独立状态面，需要继续覆盖部分写入、重复回调、并发和错误路径。
 5. **多模型和硬件覆盖有限**：当前功能证据集中在Qwen与NVIDIA环境，未能证明通用平台支持。
 6. **策略消融未完成**：Ghost/FTRL、准入和强制驱逐已有开关，但缺少同条件原生Linux矩阵来量化组件贡献。
-7. **MLT环境与ABI差异**：MLT默认`auto`并要求能力门禁和启动自检；canonical二维`torch.int8`只是字节页，不等于FP8。WSL effective engine为`wsl-safe-copy`；clean原生Linux单卡BF16的`auto/on`已分别由双向物理事件通过，但性能、多布局和多拓扑不能外推。
+7. **MLT环境与ABI差异**：MLT默认`auto`并要求能力门禁和启动自检；canonical二维`torch.int8`只是字节页，不等于FP8。WSL effective engine为`wsl-safe-copy`。历史clean提交曾取得`auto/on`双向物理事件；当前候选在同一原生Linux单卡BF16环境中，`on`完成双向三级roundtrip，而`auto`因MLT/native启动比值1.527高于1.25阈值正确回退native。功能资格不能外推为性能、多布局或多拓扑收益。
 8. **跨服务持久化**：显式SSD root必须配合server启动前固定`PYTHONHASHSEED`和namespace身份。populate要求同服务完整三级闭环；restart reuse允许零新写入，但必须证明run1 key的物理SSD read→GPU load；corruption还要证明目标被拒绝、未损坏key继续恢复，损坏key只有完成有效重发布后才能再次命中。门禁按completed/skipped/evicted/rejected事件重放集合并核对索引与文件，不能用文件数、aggregate promote、exact或quarantine单项代替。
 
 ### 可改进方向

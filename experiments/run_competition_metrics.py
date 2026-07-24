@@ -696,6 +696,11 @@ def _policy_attribution_evidence(
         return {"passed": True, "reason": "no versioned trace to attribute"}
     if policy_events.get("available") is not True:
         return {"passed": False, "reason": "SAVER policy telemetry is unavailable"}
+    if int(policy_events.get("foreign_run_event_count", 0) or 0) > 0:
+        return {
+            "passed": False,
+            "reason": "SAVER policy telemetry contains foreign-run records",
+        }
     if int(policy_events.get("request_scoped_action_event_count", 0) or 0) <= 0:
         return {
             "passed": False,
@@ -879,11 +884,6 @@ def _scrape_lmcache_metrics_sync(port_start: int) -> dict[str, Any]:
         except Exception as exc:
             failures.append(f"port {port}: {type(exc).__name__}: {exc}")
     return _combine_lmcache_snapshots(snapshots, failures)
-
-
-def _trace_request_prefix(args: argparse.Namespace) -> str:
-    manifest = getattr(args, "_trace_manifest", {}) or {}
-    return f"trace-{str(manifest.get('trace_sha256', 'unknown'))[:12]}-"
 
 
 def _vllm_cli_command() -> list[str]:
@@ -1329,7 +1329,6 @@ def _run_goodput_point(
                 server_args._metrics_path,
                 server_args._metrics_run_id,
                 getattr(args, "_trace_requests", []),
-                _trace_request_prefix(args),
             )
             if mode == "saver-offload"
             else {
@@ -1338,6 +1337,8 @@ def _run_goodput_point(
                 "assigned_event_count": 0,
                 "request_scoped_action_event_count": 0,
                 "unassigned_event_count": 0,
+                "foreign_run_event_count": 0,
+                "resolution_counts": {},
                 "by_phase": {},
             }
         )

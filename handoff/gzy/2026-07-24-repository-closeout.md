@@ -6,8 +6,9 @@
 - 起始提交：`e46527a`
 - 当前计划：
   `docs/analysis/2026-07-24-repository-closeout-execution-plan.md`
-- 状态：C0-C6范围内完成，C7本地资格及新增SSD故障原生门禁完成；MLT roundtrip
-  仍待一次校准复验。最终性能矩阵、正式goodput、容量边界和完整消融冻结
+- 状态：C7原生功能资格关闭；C6首次2048诊断暴露正式runner的请求归属缺陷，修复已完成
+  本地验证，等待原生Linux同点复验；4096尚未运行，C8性能测试准入No-Go。最终性能矩阵、
+  正式goodput、容量边界和完整消融尚未启动
 
 ## 已确认事实
 
@@ -23,12 +24,37 @@
 6. connectivity记录的总体SLO为0.94583、shift为0.8125、recall为0.91667；一组跨数值路径
    digest差异没有同缓存边界证明，不能归因SAVER payload。
 
-## 当前执行顺序
+## 已完成且禁止重复
 
-1. 只读检查现有MLT三模式工件的目标prefix保留和lookup事件，不重跑已经通过的门禁。
-2. 先用一个`off`点校准可形成SSD读取/提升的容量和同一工作集。
-3. `off`通过后才各重跑一次`auto/on`，完成当前提交的MLT分类。
-4. 按结果关闭或继续C7，再由C8形成书面Go/No-Go。
+1. 现有MLT工件已经完成目标key事件复核，不再重复根因调查。
+2. `off`校准点和`on` XFS严格点已经通过，不重跑。
+3. `auto`已经完成启动性能分类，比值1.527触发预期native fallback，不为取得strict通过而
+   放宽门禁或强迫默认启用MLT。
+4. 本地/原生667项、short-write和queue-saturation已有同候选证据，不重复执行。
+
+## 2048结构性诊断与runner修复
+
+首次2048诊断复用了既有16请求锁定v1 trace，trace SHA256为
+`b4f710b9577228d0fd56c3db7a494061c49922b72bd78cd9279fb993b3cd6b06`，仅运行
+`saver-offload`和显式关闭APC的`native`，没有启动4096或最终矩阵。两点均因客户端排队
+导致dispatch lag超过250 ms而被exact replay证据拒绝；SAVER还因策略动作事件无法按请求
+归属而失败。因此这次运行不构成性能结论。
+
+事件级复核发现trace外部ID为`trace-00000`，vLLM策略事件ID为
+`cmpl-trace-00000-0-<8位hex>`；旧聚合器错误地根据manifest SHA构造另一个前缀，导致真实
+事件全部落入aggregate-only。修复后的聚合器只接受外部ID完全相等、锚定
+`cmpl-<外部ID>`或锚定`cmpl-<外部ID>-0-<8位hex>`，拒绝子串、非规范后缀和二义性；
+空/重复trace ID整段fail-closed，并单独统计direct/envelope/unmatched/ambiguous和跨run
+事件。该修改只修复证据归属，不改变策略决策或数据面。
+
+请求归属修复后，本地完整`tests/test_saver`为`678 passed`；compileall、模块边界、
+repository hygiene和`git diff --check`同时通过。这里的678是新代码工作树证据，原生Linux
+667项仍绑定`f5c3ea7`，二者不得混写。
+
+首次诊断工件：
+`/root/autodl-tmp/proj21-evidence/c6-structural-f5c3ea7-20260724/ctx2048`。下一次只以
+0.25至0.5 RPS、`max_concurrency=1`和不变的250 ms门禁重跑同一2048 diagnostic；它仍不
+能冒充v2 connectivity或正式性能点。
 
 ## 本轮已实施
 
@@ -85,11 +111,26 @@ git diff --check：passed
   86个写backpressure被正确标为resource-skipped。
 - 故障工件：
   `/root/autodl-tmp/proj21-evidence/native-closeout-f5c3ea7-faults-20260724/`。
-- MLT `off/auto/on`三次均exact且有SSD write，但都没有SSD read/promotion/external hit，
-  严格门禁失败。`auto`以MLT/native比值1.512正确回退native；`on`只有MLT D2H，无H2D。
-- MLT工件：
+- MLT首次1 GiB三次均exact但没有SSD read/promotion/external hit。事件级复核确认每次
+  8个目标key都在recovery前被容量LRU淘汰；不是MLT、key、payload或promotion缺陷。
+- 2 GiB固定工作集`off`通过普通三级门禁：895/8 demote/promote、128 external tokens、
+  同key三级链8块。
+- `auto`以MLT/native比值1.527正确回退native。该strict run按定义失败，且988次store又
+  覆盖2 GiB目标；只作为默认engine分类，不作为MLT或三级正例。
+- 首次2 GiB `on`完成MLT双向恢复，但overlay被临时SSD payload填满，出现两批物理ENOSPC，
+  因此不计为通过。归档非payload工件并清理可再生SSD数据后，显式XFS root重跑通过全部
+  20个strict predicate：581/8 demote/promote、128 external tokens、同key三级链8块。
+- 首次MLT工件：
   `/root/autodl-tmp/proj21-evidence/native-closeout-f5c3ea7-mlt-20260724/`。
-- 完整事实、manifest SHA和明日顺序见
+- 校准工件：
+  `/root/autodl-tmp/proj21-evidence/native-closeout-f5c3ea7-mlt-calibrated-r2/`，
+  manifest 44文件，SHA256
+  `57a5a6d04fa3a01432f306b4da35598f079374ed6e28813a53fcc02c76a59a43`。
+- 原始runtime非payload归档：
+  `/root/autodl-tmp/proj21-evidence/native-closeout-f5c3ea7-mlt-runtime-metadata-20260724/`，
+  manifest 48文件，SHA256
+  `4b8cdd1286602fa4dff634dd7b15c7dcd8e455361adc679593285fc603002c57`。
+- 完整事实、manifest SHA和C8书面结论见
   `docs/analysis/2026-07-24-native-closeout-qualification.md`。
 
 云端原工作树`/root/proj21`仍保留10个未知未提交源码/测试修改，且开始时落后远端37个
@@ -104,9 +145,19 @@ git diff --check：passed
 
 ## 当前限制
 
-- MLT `off/auto/on`已运行但未形成SSD读取/提升，不能关闭统一资格；明日先校准工作集。
+- 原生资格绑定代码提交`f5c3ea7`；当前及后续docs-only提交不自动产生新的运行身份。
+- `auto`在当前环境正确fallback，不能宣称默认MLT或MLT性能收益；`on`只证明强制模式功能。
 - short-write与queue-saturation已在本轮最终clean提交取得原生通过工件。
 - 真实crash phase/restart reconciliation没有安全hook，继续报告`unsupported/N/A`。
 - codec当前只有identity；离线压缩未被误接入在线服务。
-- 未开始最终性能矩阵。
+- 未开始最终性能矩阵、goodput、容量边界或消融。
 - 本交接只记录执行状态，不是性能证据。
+
+## 下一条任务
+
+当前唯一进行中任务是把请求归属修复提交到`gzy`，再以同一锁定v1 trace低压重跑2048
+diagnostic。必须保持`max_dispatch_lag_ms=250`、`max_concurrency=1`、两模式同一offered
+rate，并同时满足exact replay、请求/响应ID、策略动作归属、零解析错误和正确commit。若
+2048仍失败，保存新证据并停止；只有通过且无未解释结构性退化才运行4096。两点闭合并重新
+评审C8前，不得开始正式goodput、容量、四指标矩阵或消融，也不得把本轮诊断数字写入比赛
+性能结论。

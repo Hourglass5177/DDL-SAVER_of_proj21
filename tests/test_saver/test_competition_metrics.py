@@ -1334,16 +1334,18 @@ def test_policy_events_are_attributed_only_with_stable_trace_request_ids(tmp_pat
     metrics_path.write_text(
         "".join(json.dumps(event) + "\n" for event in events), encoding="utf-8"
     )
-    requests = [{"phase": "cold_start"}, {"phase": "shift"}]
+    requests = [
+        {"request_id": "trace-hash-0", "phase": "cold_start"},
+        {"request_id": "trace-hash-1", "phase": "shift"},
+    ]
 
-    result = _policy_events_by_phase(
-        str(tmp_path), "run", requests, "trace-hash-"
-    )
+    result = _policy_events_by_phase(str(tmp_path), "run", requests)
 
     assert result["available"] is True
     assert result["assigned_event_count"] == 1
     assert result["request_scoped_action_event_count"] == 1
     assert result["unassigned_event_count"] == 1
+    assert result["resolution_counts"] == {"direct": 1, "unmatched": 1}
     assert result["by_phase"]["shift"]["accepted"] == 1
     assert result["by_phase"]["shift"]["reason_counts"] == {"cost-aware": 1}
 
@@ -1368,7 +1370,9 @@ def test_policy_phase_summary_expands_batched_decision_counts(tmp_path):
     )
 
     result = _policy_events_by_phase(
-        str(tmp_path), "run", [{"phase": "cold_start"}], "trace-hash-"
+        str(tmp_path),
+        "run",
+        [{"request_id": "trace-hash-0", "phase": "cold_start"}],
     )
 
     assert result["assigned_event_count"] == 1
@@ -1380,14 +1384,14 @@ def test_policy_phase_summary_expands_batched_decision_counts(tmp_path):
     assert phase["rejected"] == 31
 
 
-def test_policy_events_accept_vllm_completion_envelope_around_trace_prefix(tmp_path):
+def test_policy_events_accept_vllm_completion_envelope_around_client_id(tmp_path):
     metrics_path = tmp_path / "run.worker.p1.jsonl"
     metrics_path.write_text(
         json.dumps(
             {
                 "run_id": "run",
                 "event": "policy_decision",
-                "request_id": "cmpl-trace-hash-1-0-serveruuid",
+                "request_id": "cmpl-trace-00001-0-deadbeef",
                 "action": "store",
             }
         )
@@ -1398,13 +1402,108 @@ def test_policy_events_accept_vllm_completion_envelope_around_trace_prefix(tmp_p
     result = _policy_events_by_phase(
         str(tmp_path),
         "run",
-        [{"phase": "cold_start"}, {"phase": "adapt"}],
-        "trace-hash-",
+        [
+            {"request_id": "trace-00000", "phase": "cold_start"},
+            {"request_id": "trace-00001", "phase": "adapt"},
+        ],
     )
 
     assert result["assigned_event_count"] == 1
     assert result["request_scoped_action_event_count"] == 1
+    assert result["resolution_counts"] == {"cmpl_envelope": 1}
     assert result["by_phase"]["adapt"]["event_counts"] == {"policy_decision": 1}
+
+
+def test_policy_events_accept_exact_vllm_completion_prefix(tmp_path):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "run_id": "run",
+                "event": "policy_decision",
+                "request_id": "cmpl-trace-00001",
+                "action": "store",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = _policy_events_by_phase(
+        str(tmp_path),
+        "run",
+        [{"request_id": "trace-00001", "phase": "adapt"}],
+    )
+
+    assert result["assigned_event_count"] == 1
+    assert result["resolution_counts"] == {"cmpl_exact": 1}
+
+
+@pytest.mark.parametrize(
+    "request_id",
+    [
+        "cmpl-trace-10-0-deadbee",
+        "cmpl-trace-10-1-deadbeef",
+        "prefix-cmpl-trace-10-0-deadbeef",
+        "cmpl-trace-1-0-deadbeef-suffix",
+    ],
+)
+def test_policy_events_reject_noncanonical_vllm_envelopes(tmp_path, request_id):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "run_id": "run",
+                "event": "policy_decision",
+                "request_id": request_id,
+                "action": "store",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = _policy_events_by_phase(
+        str(tmp_path),
+        "run",
+        [
+            {"request_id": "trace-1", "phase": "learn"},
+            {"request_id": "trace-10", "phase": "adapt"},
+        ],
+    )
+
+    assert result["assigned_event_count"] == 0
+    assert result["unassigned_event_count"] == 1
+    assert result["resolution_counts"] == {"unmatched": 1}
+
+
+def test_policy_events_do_not_prefix_match_neighboring_trace_ids(tmp_path):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "run_id": "run",
+                "event": "policy_decision",
+                "request_id": "cmpl-trace-10-0-deadbeef",
+                "action": "store",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = _policy_events_by_phase(
+        str(tmp_path),
+        "run",
+        [
+            {"request_id": "trace-1", "phase": "learn"},
+            {"request_id": "trace-10", "phase": "adapt"},
+        ],
+    )
+
+    assert result["assigned_event_count"] == 1
+    assert result["by_phase"]["adapt"]["event_counts"] == {"policy_decision": 1}
+    assert "learn" not in result["by_phase"]
 
 
 def test_policy_events_reject_ambiguous_repeated_trace_marker(tmp_path):
@@ -1414,7 +1513,7 @@ def test_policy_events_reject_ambiguous_repeated_trace_marker(tmp_path):
             {
                 "run_id": "run",
                 "event": "policy_decision",
-                "request_id": "cmpl-trace-hash-0-trace-hash-1-serveruuid",
+                "request_id": "cmpl-trace-hash-0-trace-hash-1-0-deadbeef",
                 "action": "store",
             }
         )
@@ -1423,7 +1522,12 @@ def test_policy_events_reject_ambiguous_repeated_trace_marker(tmp_path):
     )
 
     result = _policy_events_by_phase(
-        str(tmp_path), "run", [{"phase": "learn"}], "trace-hash-"
+        str(tmp_path),
+        "run",
+        [
+            {"request_id": "trace-hash-0", "phase": "learn"},
+            {"request_id": "trace-hash-1", "phase": "adapt"},
+        ],
     )
 
     assert result["assigned_event_count"] == 0
@@ -1449,7 +1553,9 @@ def test_policy_events_reject_malformed_jsonl_instead_of_partial_attribution(
     )
 
     result = _policy_events_by_phase(
-        str(tmp_path), "run", [{"phase": "learn"}], "trace-hash-"
+        str(tmp_path),
+        "run",
+        [{"request_id": "trace-hash-0", "phase": "learn"}],
     )
 
     assert result["available"] is False
@@ -1493,12 +1599,127 @@ def test_recompute_profile_event_cannot_satisfy_policy_action_attribution(tmp_pa
         encoding="utf-8",
     )
     result = _policy_events_by_phase(
-        str(tmp_path), "run", [{"phase": "learn"}], "trace-hash-"
+        str(tmp_path),
+        "run",
+        [{"request_id": "trace-hash-0", "phase": "learn"}],
     )
 
     assert result["assigned_event_count"] == 1
     assert result["request_scoped_action_event_count"] == 0
     assert not _policy_attribution_evidence("saver-offload", result, [{"phase": "learn"}])["passed"]
+
+
+def test_policy_events_reject_ambiguous_vllm_envelope(tmp_path):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "run_id": "run",
+                "event": "policy_decision",
+                "request_id": "cmpl-trace-00000-0-deadbeef",
+                "action": "store",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    requests = [
+        {"request_id": "trace-00000", "phase": "cold_start"},
+        {"request_id": "trace-00000-0-deadbeef", "phase": "shift"},
+    ]
+
+    result = _policy_events_by_phase(str(tmp_path), "run", requests)
+
+    assert result["assigned_event_count"] == 0
+    assert result["request_scoped_action_event_count"] == 0
+    assert result["unassigned_event_count"] == 1
+
+
+def test_policy_events_ignore_cross_run_records_in_current_shard(tmp_path):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    metrics_path.write_text(
+        json.dumps(
+            {
+                "run_id": "other-run",
+                "event": "policy_decision",
+                "request_id": "trace-00000",
+                "action": "store",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = _policy_events_by_phase(
+        str(tmp_path),
+        "run",
+        [{"request_id": "trace-00000", "phase": "cold_start"}],
+    )
+
+    assert result["available"] is False
+    assert result["assigned_event_count"] == 0
+    assert result["request_scoped_action_event_count"] == 0
+    assert result["foreign_run_event_count"] == 1
+
+
+def test_policy_attribution_fails_closed_for_mixed_run_shard(tmp_path):
+    metrics_path = tmp_path / "run.worker.p1.jsonl"
+    metrics_path.write_text(
+        "".join(
+            json.dumps(event) + "\n"
+            for event in [
+                {
+                    "run_id": "run",
+                    "event": "policy_decision",
+                    "request_id": "trace-00000",
+                    "action": "store",
+                },
+                {
+                    "run_id": "other-run",
+                    "event": "policy_decision",
+                    "request_id": "trace-00000",
+                    "action": "store",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    requests = [{"request_id": "trace-00000", "phase": "learn"}]
+
+    result = _policy_events_by_phase(str(tmp_path), "run", requests)
+    evidence = _policy_attribution_evidence("saver-offload", result, requests)
+
+    assert result["available"] is True
+    assert result["request_scoped_action_event_count"] == 1
+    assert result["foreign_run_event_count"] == 1
+    assert evidence["passed"] is False
+    assert evidence["reason"] == "SAVER policy telemetry contains foreign-run records"
+
+
+@pytest.mark.parametrize(
+    ("requests", "invalid_count", "duplicate_ids"),
+    [
+        ([{"request_id": "", "phase": "learn"}], 1, []),
+        (
+            [
+                {"request_id": "trace-00000", "phase": "learn"},
+                {"request_id": "trace-00000", "phase": "adapt"},
+            ],
+            0,
+            ["trace-00000"],
+        ),
+    ],
+)
+def test_policy_events_fail_closed_for_invalid_trace_ids(
+    tmp_path, requests, invalid_count, duplicate_ids
+):
+    result = _policy_events_by_phase(str(tmp_path), "run", requests)
+
+    assert result["available"] is False
+    assert result["reason"] == "trace request IDs must be non-empty and globally unique"
+    assert result["invalid_request_id_count"] == invalid_count
+    assert result["duplicate_request_ids"] == duplicate_ids
+    assert result["assigned_event_count"] == 0
 
 
 def test_vllm_command_injects_measured_recompute_profile_only_for_saver(tmp_path):

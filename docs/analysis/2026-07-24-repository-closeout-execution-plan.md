@@ -3,7 +3,7 @@
 日期：2026-07-24
 执行分支：`gzy`
 起始提交：`e46527a`
-状态：执行中；最终性能矩阵、正式 goodput、容量边界和完整消融继续冻结
+状态：C0-C5与C7范围内完成；C6当前候选定点待补，C8性能测试准入No-Go
 
 ## 1. 目标和范围
 
@@ -28,10 +28,10 @@
 | P2 模块边界 | 本轮完成 | AST 导入边界和 LMCache 决策记录已落地 |
 | P3 代码与测试治理 | 范围内完成 | native gate已安全拆分；高耦合trace/runner不作机械拆分 |
 | P4 故障语义 | 范围内完成 | short-write、queue saturation原生门禁通过；真实crash保持unsupported |
-| P5 本地回归 | 本轮完成 | 最终工作树667项通过，静态/边界/hygiene通过 |
-| P6 原生最小门禁 | 范围内基本完成 | 最终提交的新增SSD故障通过；MLT三模式资格待校准后重跑 |
+| P5 本地回归 | 本轮完成 | 收尾候选667项通过；请求归属修复后678项通过，静态/边界/hygiene通过 |
+| P6 原生最小门禁 | 范围内完成 | 新增SSD故障、native-copy和强制MLT三级门禁通过；auto正确fallback |
 | P7 codec 与 legacy 收敛 | 本轮完成 | identity codec和legacy整体退休已落地并通过总回归 |
-| P8 最终测试准入 | 未完成 | 形成书面 Go/No-Go，不直接开始最终矩阵 |
+| P8 最终测试准入 | No-Go | 先补当前候选2048/4096结构性定点，不启动最终矩阵 |
 
 起始提交工作树干净。上一轮独立复核记录的本地完整集合为 `695 passed`；该数字只描述对应
 提交，不作为后续提交自动继承的证据。
@@ -250,13 +250,24 @@ full local suite before auditor fixes: 654 passed
 auditor-fix focused batch: 363 passed
 request/profile rollback focused batch: 69 passed
 final local suite after auditor fixes: 667 passed
+trace request attribution fix: 678 passed
 module boundaries / repository hygiene / compileall / diff-check: passed
 ```
 
 独立auditor发现的active request泄漏、namespace混写、边界方向、partial-write、codec严格性
 和旧指标残留均已修复。请求启动失败时，本次新增的active owner与recompute profile会共同
 回滚，而既有同ID状态保持；独立auditor已复验通过。C7的本地资格和新增SSD故障原生门禁
-已完成。MLT三模式首次运行因1 GiB SSD工作集没有发生读取/提升而未通过严格roundtrip；
-三次均exact但不能作为外部恢复证据。C7尚未整体关闭，C8保持No-Go。证据与恢复顺序见
+已完成。MLT三模式首次1 GiB运行的目标key均在recovery前被容量LRU淘汰；事件级证据已经
+排除MLT、key、payload和promotion状态机共同失败。2 GiB固定工作集复验中，`off`完成
+native-copy三级roundtrip，`on`在XFS SSD root完成MLT双向三级roundtrip，`auto`因启动性能
+比值1.527高于1.25阈值而正确fallback native。一次`on`根盘运行受云端overlay物理ENOSPC
+污染，保留为失败证据而未计入通过。
+
+C7功能资格已经关闭。C6首次2048诊断已执行，但因dispatch lag超过250 ms和正式runner
+错误构造trace请求前缀而无效；后者已按外部trace ID与vLLM锚定completion包络完成
+fail-closed修复和本地聚焦验证。下一步只允许在不放宽250 ms门禁的前提下降低offered
+rate，重跑同一2048 diagnostic；通过后才运行4096。当前仍无法证明代表性场景没有未解释
+退化，因此C8书面结论保持“功能资格Go、性能测试准入No-Go”，最终矩阵、goodput、容量和
+消融继续冻结。证据、manifest和限制见
 `docs/analysis/2026-07-24-native-closeout-qualification.md`和
 `handoff/gzy/2026-07-24-repository-closeout.md`。

@@ -54,16 +54,22 @@ SSD、策略、runner、指标、故障合同和离线压缩算法仍进入默�
 
 同一clean提交的原生Linux完整单测也为`667 passed`。新增故障门禁已通过：short-write
 证明部分写失败不发布且健康key仍完成三级链；queue-saturation证明86个受回压key只记为
-resource-skipped，CPU父任务、SSD读取和exact恢复继续。MLT三模式首次资格没有形成SSD
-读取/提升，仍待校准，不能写成通过。
+resource-skipped，CPU父任务、SSD读取和exact恢复继续。
+
+MLT三模式首次1 GiB资格因目标key在recovery前被容量LRU淘汰而没有形成读取/提升；事件
+复核已经排除MLT、key、payload和promotion状态机共同失败。固定727个GPU blocks并改用
+2 GiB池后，`off`完成native-copy同key三级roundtrip；`on`在XFS SSD root完成MLT D2H/H2D
+同key三级roundtrip；`auto`因当前环境MLT/native启动比值1.527高于1.25阈值正确fallback。
+一次根盘`on`运行受物理ENOSPC污染，未计入通过。C7功能资格已关闭；因当前候选仍缺C6
+要求的2048/4096结构性性能定点，C8性能测试准入保持No-Go。
 
 ## 尚未成立
 
-- 本阶段本地结果不证明当前候选的原生Linux三级恢复、MLT分类或性能收益。
+- 本阶段功能资格不证明当前候选的性能收益、goodput、容量或比赛四项指标。
 - 真实进程crash/reconciliation仍没有可安全归属的phase hook，保持`unsupported/N/A`。
 - 多模型、多KV group、多GPU/TP/PP和NVMe长压尚未资格化。
 - codec当前只有identity；在线压缩仍须在该合同上独立实现和验收。
-- 正式四指标、系统开销、goodput、容量与适应性结论必须等待Go/No-Go解冻。
+- 正式四指标、系统开销、goodput、容量与适应性结论必须等待C6定点闭合并重新评审C8。
 
 执行细节、审计发现和恢复顺序见
 `handoff/gzy/2026-07-24-repository-closeout.md`。

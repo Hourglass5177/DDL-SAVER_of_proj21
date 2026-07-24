@@ -11,11 +11,12 @@
 
 1. 本地与原生Linux完整单元回归均为`667 passed`。
 2. 原生`short-write`和`queue-saturation`服务级故障门禁通过。
-3. 本次MLT `off/auto/on`运行均完成请求且输出exact，但都没有形成SSD读取/提升，严格
-   roundtrip门禁因此失败；MLT最终候选资格仍未关闭。
-4. `auto`测得MLT/native启动roundtrip比值`1.512`，高于`1.25`阈值，正确选择
-   `effective=native`；`on`只证明本次D2H使用MLT，没有H2D证据。
-5. C8继续为No-Go，最终性能矩阵保持冻结。
+3. 事件复核确认首次1 GiB三模式失败来自目标key被容量LRU淘汰；2 GiB固定工作集下，
+   `off`完成native-copy同key三级roundtrip，`on`完成MLT双向同key三级roundtrip。
+4. `auto`测得MLT/native启动roundtrip比值`1.527`，高于`1.25`阈值，正确选择
+   `effective=native`；其strict运行按定义不是MLT正例。
+5. C7功能资格已经关闭；当前候选缺少C6要求的2048/4096结构性性能定点，因此C8性能测试
+   准入仍为No-Go，最终矩阵保持冻结。
 
 ## 2. 仓库与环境
 
@@ -81,11 +82,11 @@ manifest文件SHA256：
 
 ## 5. MLT三模式分类
 
-三次运行使用相同Qwen3-4B、context 2048、`max_model_len=4608`、GPU利用率0.40、
-CPU池0.25 GiB、BF16逻辑KV、eager/all/diagnostic。为控制剩余磁盘占用，本次SSD池临时
-设为1 GiB；`off`请求普通三级门禁，`auto/on`请求严格MLT双向门禁。
-每个run的精确argv、环境和服务身份保存在各自`command.json`、`environment.json`和
-`single_result.json.config`；外层退出码保存在`exit-codes.txt`。
+### 5.1 首次1 GiB运行及事件级根因
+
+首次三次运行使用相同Qwen3-4B、context 2048、`max_model_len=4608`、GPU利用率0.40、
+CPU池0.25 GiB、BF16逻辑KV、eager/all/diagnostic，SSD池临时设为1 GiB。`off`请求普通
+三级门禁，`auto/on`请求严格MLT双向门禁。
 
 | mode | effective | exact | demote/promote | external tokens | 结论 |
 |---|---|---:|---:|---:|---|
@@ -93,15 +94,16 @@ CPU池0.25 GiB、BF16逻辑KV、eager/all/diagnostic。为控制剩余磁盘占�
 | auto | native | true | 596 / 0 | 0 | 性能门禁比值1.512，正确回退；同时无SSD read/H2D |
 | on | mlt | true | 585 / 0 | 0 | D2H 585 blocks使用MLT，但无SSD read/H2D，严格门禁失败 |
 
-三次GPU reference均真实APC命中128 tokens，recovery输出与reference exact，但recovery的
-APC cached tokens为0；最终结果来自重算，不能记作SAVER external hit。三个run都记录非零
-SSD write和零SSD read。
+事件级复核已经确认根因，不再只是容量猜测：
 
-这一现象在`off/auto/on`三种传输模式共同出现，而同提交、2 GiB SSD的两个故障门禁可形成
-真实promotion，因此现有证据不足以把失败归因于MLT或payload错误。较可能的解释是1 GiB
-SSD与15个filler组成的工作集没有保留目标prefix，但尚未完成事件级确认，不能写成既定根因。
+- 每个Qwen3-4B BF16逻辑块的物理记录为2,359,356 bytes，1 GiB池只能容纳455块。
+- 三个run的成功store数分别为589、596、585，最终resident均为455。
+- 每个run的8个目标key都先成功发布，随后在recovery lookup前全部出现
+  `ssd_evict_complete`；恢复时8个key在CPU primary和SSD catalog都不存在。
+- 因此manager没有进入promotion reserve、SSD load或H2D，recovery通过重算获得exact输出。
+  这排除了MLT、key、namespace、payload和promotion状态机作为三次共同失败的根因。
 
-工件：
+首次工件继续保留为失败证据：
 
 ```text
 /root/autodl-tmp/proj21-evidence/native-closeout-f5c3ea7-mlt-20260724/
@@ -110,11 +112,76 @@ auto manifest：11行，SHA256 d5952d119a34a6ebc4cd732f9192030e5b53d445115eee1ef
 on manifest：11行，SHA256 950448211b1f3b65509b084b0cf2950f2d47b65c11f618de050c86c4fe369b0a
 ```
 
-## 6. 明日恢复顺序
+### 5.2 2 GiB校准复验
 
-1. 不重跑已通过的单元测试和两个故障case。
-2. 只读检查三次MLT工件中目标prefix的store、resident、eviction、lookup和SSD容量事件，
-   确认是容量覆盖、workload校准还是lookup状态问题。
-3. 修正前提后只运行一个`off`三级校准点；必须先取得SSD read/promotion/external hit。
-4. `off`通过后，才以完全相同工作集各运行一次`auto`和`on`完成分类。
-5. 根据结果关闭或继续C7；在C7完成和C8书面Go之前，不运行最终矩阵。
+复验固定`workload_gpu_blocks=727`和15个filler，只把SSD逻辑容量提高到2 GiB。结果如下：
+
+| run | effective | exact | demote/promote | external | 严格门禁 |
+|---|---|---:|---:|---:|---|
+| off | native | true | 895 / 8 | 128 tokens | offload roundtrip通过 |
+| auto | native | true | 988 / 0 | 0 | MLT strict失败，启动比值1.527触发正确fallback |
+| on（根盘） | mlt | true | 481 / 8 | 128 tokens | 两批store因物理ENOSPC失败，工件保留但不算通过 |
+| on（XFS重跑） | mlt | true | 581 / 8 | 128 tokens | MLT roundtrip全部predicate通过 |
+
+`off`的15个普通三级predicate全部通过：GPU reference真实APC命中、同key
+`ssd_store_complete -> ssd_load_complete -> promotion_gpu_load_completed`为8块、
+SSD读18,874,368 bytes、写2,111,569,920 bytes，零请求/事件失败且输出exact。
+
+`auto`测得MLT/native启动比值1.527，高于1.25阈值，因此按设计选择native。它不可能同时
+满足`mlt_effective=mlt`的strict predicate；本次2 GiB池还被988个store覆盖，故该run只用于
+确认默认fallback分类，不作为三级恢复资格。普通native三级恢复已经由完全相同工作集的
+`off`正例证明。
+
+第一次`on`已经完成MLT D2H/H2D和同key三级恢复，但云端30 GiB overlay被此前六个run的
+临时SSD payload占满，只剩88 KiB，导致两批store报告物理`ENOSPC`。这不是SAVER逻辑容量
+或MLT错误。保留metrics、command、environment和日志后，只清理可再生的临时SSD payload，
+并把SSD root显式放到仍有8.3 GiB可用空间的XFS工件盘重跑。
+
+XFS重跑的20个MLT strict predicate全部通过：`effective=mlt`，MLT D2H 581块、H2D 8块，
+同key三级链8块，SSD读18,874,368 bytes、写1,370,750,976 bytes，external hit 128 tokens，
+无event failure、commit/dirty/run identity一致且输出exact。
+
+校准工件：
+
+```text
+/root/autodl-tmp/proj21-evidence/native-closeout-f5c3ea7-mlt-calibrated-r2/
+MANIFEST.sha256：44个文件
+manifest文件SHA256：
+57a5a6d04fa3a01432f306b4da35598f079374ed6e28813a53fcc02c76a59a43
+
+/root/autodl-tmp/proj21-evidence/native-closeout-f5c3ea7-mlt-runtime-metadata-20260724/
+MANIFEST.sha256：48个文件
+manifest文件SHA256：
+4b8cdd1286602fa4dff634dd7b15c7dcd8e455361adc679593285fc603002c57
+```
+
+## 6. C7结论
+
+当前代码候选`f5c3ea7`的C7资格可以关闭：
+
+1. clean原生完整单测为667 passed。
+2. short-write与queue-saturation原生故障门禁通过。
+3. `mlt-mode=off`完成native-copy同key三级roundtrip。
+4. `mlt-mode=on`完成MLT双向同key三级roundtrip。
+5. `mlt-mode=auto`因当前环境实测显著慢于native而正确选择fallback；这证明默认安全选择，
+   不证明MLT性能收益。
+
+以上均是单卡Qwen3-4B功能资格，不是正式性能、多模型、多拓扑或容量结论。原生运行严格
+绑定`f5c3ea7`；后续docs-only提交没有自动继承新的运行身份。
+
+## 7. C8书面Go/No-Go
+
+结论为**功能资格Go、性能测试准入No-Go**：
+
+- 主数据面正确性、失败语义、资源边界、模块边界、codec和策略接口已通过本轮功能资格。
+- 当前默认`auto`不会启用已知慢于native的MLT；强制`on`只用于专项功能或优化实验。
+- 四项比赛指标与系统开销已有直接scorecard合同；历史connectivity点和跨数值路径digest
+  只保留为资格/边界诊断，不能进入性能结论。
+- 真实crash/NVMe长压、多模型、多KV group、多GPU/TP/PP仍为明确未验证能力，不冒充基础
+  单卡数据面阻塞项。
+- 当前候选尚未完成执行计划C6要求的2048与4096结构性定点，无法证明代表性负载没有
+  未解释的数量级退化，也无法据此确认正式性能测量已就绪。
+
+下一步只能各运行一个高信息量2048/4096定点，记录绝对延迟、物理I/O、external hit和资源
+开销，并按同缓存边界解释退化。出现未解释结构性短板时回到源码整改；两点闭合并更新书面
+评审前，最终性能、goodput、容量和消融继续冻结。

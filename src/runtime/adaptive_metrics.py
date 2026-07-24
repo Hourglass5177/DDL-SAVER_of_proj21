@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import statistics
 from copy import deepcopy
 from pathlib import Path
@@ -596,11 +597,38 @@ def _system_overhead(
     }
 
 
+def _trace_request_match(
+    request_id: str,
+    request_index: dict[str, int],
+) -> tuple[int | None, str]:
+    """Resolve only exact client IDs or vLLM's bounded completion envelope."""
+    matches: set[int] = set()
+    methods: set[str] = set()
+    direct = request_index.get(request_id)
+    if direct is not None:
+        matches.add(direct)
+        methods.add("direct")
+    if request_id.startswith("cmpl-"):
+        body = request_id[len("cmpl-") :]
+        wrapped = request_index.get(body)
+        if wrapped is not None:
+            matches.add(wrapped)
+            methods.add("cmpl_exact")
+        suffixed = re.fullmatch(r"(.+)-0-[0-9a-fA-F]{8}", body)
+        if suffixed is not None:
+            wrapped = request_index.get(suffixed.group(1))
+            if wrapped is not None:
+                matches.add(wrapped)
+                methods.add("cmpl_envelope")
+    if len(matches) != 1:
+        return None, "ambiguous" if matches else "unmatched"
+    return next(iter(matches)), next(iter(methods))
+
+
 def _policy_events_by_phase(
     metrics_root: str,
     run_id: str,
     requests: list[dict[str, Any]],
-    request_prefix: str,
 ) -> dict[str, Any]:
     """Attribute request-scoped raw policy events to trace phases when possible."""
     root = Path(metrics_root)
@@ -609,6 +637,8 @@ def _policy_events_by_phase(
     request_scoped_action_events = 0
     unassigned = 0
     policy_events = 0
+    foreign_run_events = 0
+    resolution_counts: dict[str, int] = {}
     telemetry_bytes = 0
     if not root.is_dir():
         return {
@@ -617,13 +647,38 @@ def _policy_events_by_phase(
             "assigned_event_count": 0,
             "request_scoped_action_event_count": 0,
             "unassigned_event_count": 0,
+            "foreign_run_event_count": 0,
+            "resolution_counts": {},
             "telemetry_bytes": 0,
             "by_phase": {},
         }
-    request_index = {
-        str(request.get("request_id") or ""): index
-        for index, request in enumerate(requests)
-    }
+    request_index: dict[str, int] = {}
+    duplicate_request_ids: set[str] = set()
+    for index, request in enumerate(requests):
+        request_id = str(request.get("request_id") or "")
+        if not request_id:
+            continue
+        if request_id in request_index:
+            duplicate_request_ids.add(request_id)
+        else:
+            request_index[request_id] = index
+    invalid_id_count = sum(
+        not str(request.get("request_id") or "") for request in requests
+    )
+    if invalid_id_count or duplicate_request_ids:
+        return {
+            "available": False,
+            "reason": "trace request IDs must be non-empty and globally unique",
+            "assigned_event_count": 0,
+            "request_scoped_action_event_count": 0,
+            "unassigned_event_count": 0,
+            "foreign_run_event_count": 0,
+            "resolution_counts": {},
+            "invalid_request_id_count": invalid_id_count,
+            "duplicate_request_ids": sorted(duplicate_request_ids),
+            "telemetry_bytes": 0,
+            "by_phase": {},
+        }
     paths = sorted(root.glob(f"{run_id}.*.jsonl"))
     telemetry_bytes = sum(path.stat().st_size for path in paths)
     events, parse_errors = load_jsonl_objects(paths)
@@ -637,12 +692,17 @@ def _policy_events_by_phase(
             "assigned_event_count": 0,
             "request_scoped_action_event_count": 0,
             "unassigned_event_count": 0,
+            "foreign_run_event_count": 0,
+            "resolution_counts": {},
             "telemetry_bytes": telemetry_bytes,
             "parse_error_count": len(parse_errors),
             "parse_errors": parse_errors,
             "by_phase": {},
         }
     for event in events:
+        if str(event.get("run_id") or "") != run_id:
+            foreign_run_events += 1
+            continue
         event_name = str(event.get("event") or "")
         if not (
             event_name.startswith("policy_")
@@ -657,17 +717,9 @@ def _policy_events_by_phase(
             continue
         policy_events += 1
         request_id = str(event.get("request_id") or "")
-        index: int | None = request_index.get(request_id)
-        # vLLM's OpenAI server wraps --request-id-prefix with its own
-        # completion prefix and suffix. The trace marker remains unique; only
-        # its first following numeric component is runner-owned.
-        marker_offset = request_id.find(request_prefix)
-        if marker_offset >= 0 and request_id.count(request_prefix) == 1:
-            suffix = request_id[marker_offset + len(request_prefix) :]
-            index_text = suffix.split("-", 1)[0]
-            if index_text.isdigit():
-                index = int(index_text)
-        if index is None or index >= len(requests):
+        index, resolution = _trace_request_match(request_id, request_index)
+        resolution_counts[resolution] = resolution_counts.get(resolution, 0) + 1
+        if index is None:
             unassigned += 1
             continue
         assigned += 1
@@ -719,6 +771,8 @@ def _policy_events_by_phase(
         "assigned_event_count": assigned,
         "request_scoped_action_event_count": request_scoped_action_events,
         "unassigned_event_count": unassigned,
+        "foreign_run_event_count": foreign_run_events,
+        "resolution_counts": resolution_counts,
         "telemetry_bytes": telemetry_bytes,
         "unassigned_note": (
             "events without a stable request_id remain aggregate-only" if unassigned else ""
