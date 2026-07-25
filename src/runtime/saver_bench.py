@@ -32,6 +32,7 @@ import json
 import math
 import os
 import re
+import secrets
 import signal
 import shutil
 import statistics
@@ -57,6 +58,22 @@ _OWNED_SERVER_REGISTRY = _REPO_ROOT / "tmp" / "saver_owned_servers.json"
 _SHM_ROOT = Path("/dev/shm")
 _OFFLOAD_MMAP_PREFIX = "vllm_offload_"
 _SAVER_SAME_BOUNDARY_MAX_PHASE_DELAY_S = 5.0
+_SAVER_SAME_BOUNDARY_CONNECTOR_NAME = "SaverSameBoundaryOffloadingConnector"
+_SAVER_SAME_BOUNDARY_CONNECTOR_MODULE = (
+    "src.integration.vllm.offloading.diagnostic_connector"
+)
+_SAVER_SAME_BOUNDARY_GATE_SCHEMA = "saver.same-boundary-preload.v1"
+_SAVER_SAME_BOUNDARY_GATE_EVENT_STAGES = (
+    ("diagnostic_adapter_attested",),
+    ("diagnostic_ssd_receipt_acquired",),
+    ("diagnostic_preload_gate_passed",),
+    (
+        "diagnostic_ssd_receipt_transferred",
+        "diagnostic_ssd_receipt_enqueued",
+    ),
+    ("ssd_load_complete",),
+    ("promotion_gpu_load_completed",),
+)
 
 _ABLATION_MODES = (
     "no_ghost_ftrl",
@@ -860,6 +877,7 @@ def _build_server_cmd(
     metrics_mode: str | None = None,
     kv_cache_dtype: str | None = None,
     block_size: int | None = None,
+    saver_same_boundary_diagnostic: dict[str, Any] | None = None,
 ) -> list[str]:
     """Build vLLM server command with SAVER or baseline connector.
 
@@ -911,10 +929,14 @@ def _build_server_cmd(
         cmd.extend(["--enable-prefix-caching"])
         # SSD enabled by default — this is the full 3-tier system
         cpu_bytes = int(lmcache_cpu_gb * 1024 ** 3)
-        connector_name = "OffloadingConnector"
-        connector_module = (
-            "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector"
-        )
+        if saver_same_boundary_diagnostic is None:
+            connector_name = "OffloadingConnector"
+            connector_module = (
+                "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector"
+            )
+        else:
+            connector_name = _SAVER_SAME_BOUNDARY_CONNECTOR_NAME
+            connector_module = _SAVER_SAME_BOUNDARY_CONNECTOR_MODULE
         root = Path(runtime_root or "tmp/saver_runtime/manual")
         effective_mlt_mode = "on" if enable_mlt else mlt_mode
         if ablation == "no_mlt":
@@ -974,6 +996,23 @@ def _build_server_cmd(
             extra_cfg["store_probation_tokens"] = int(
                 saver_store_probation_tokens
             )
+        if saver_same_boundary_diagnostic is not None:
+            required_diagnostic_fields = {
+                "diagnostic_gate_mode",
+                "diagnostic_probe_nonce",
+                "diagnostic_pair_nonce",
+                "diagnostic_pair_index",
+                "diagnostic_expected_gpu_local_tokens",
+            }
+            missing_diagnostic_fields = required_diagnostic_fields.difference(
+                saver_same_boundary_diagnostic
+            )
+            if missing_diagnostic_fields:
+                raise ValueError(
+                    "saver same-boundary diagnostic config missing: "
+                    + ", ".join(sorted(missing_diagnostic_fields))
+                )
+            extra_cfg.update(saver_same_boundary_diagnostic)
         kv_config = {
             "kv_connector": connector_name,
             "kv_connector_module_path": connector_module,
@@ -1144,6 +1183,9 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
                 )
             )
             else None
+        ),
+        saver_same_boundary_diagnostic=getattr(
+            args, "_saver_same_boundary_diagnostic_config", None
         ),
     )
     args._saver_store_admission_mode = effective_store_admission_mode or (
@@ -1469,6 +1511,7 @@ async def _send_trace_pair_diagnostic_request(
     prompt: str,
     max_tokens: int,
     model: str,
+    kv_transfer_params: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Send one reproducible trace-pair diagnostic request.
 
@@ -1485,6 +1528,10 @@ async def _send_trace_pair_diagnostic_request(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if kv_transfer_params is not None:
+        if not isinstance(kv_transfer_params, dict):
+            raise TypeError("diagnostic kv_transfer_params must be a dictionary")
+        payload["kv_transfer_params"] = dict(kv_transfer_params)
     headers = {"x-request-id": source_request_id}
     raw_sse_bytes: list[bytes] = []
     response_request_id: str | None = None
@@ -2128,6 +2175,53 @@ def _saver_same_boundary_request_id(
     return f"{prefix}:{role}"
 
 
+def _saver_same_boundary_pair_diagnostic_config(
+    args: argparse.Namespace,
+    pair_index: int,
+) -> dict[str, Any]:
+    """Build the server-only diagnostic contract for one isolated pair."""
+    if not _is_strict_int(pair_index, minimum=0):
+        raise ValueError("saver-same-boundary pair index must be nonnegative")
+    probe_nonce = getattr(args, "_saver_same_boundary_probe_nonce", None)
+    configured_pair_nonces = getattr(
+        args, "_saver_same_boundary_pair_nonces", None
+    )
+    pair_nonce = (
+        configured_pair_nonces.get(pair_index)
+        if isinstance(configured_pair_nonces, dict)
+        else getattr(args, "_saver_same_boundary_pair_nonce", None)
+    )
+    if not isinstance(probe_nonce, str) or not probe_nonce:
+        raise ValueError("saver-same-boundary probe nonce is unavailable")
+    if not isinstance(pair_nonce, str) or not pair_nonce:
+        raise ValueError("saver-same-boundary pair nonce is unavailable")
+    return {
+        "diagnostic_gate_mode": "same-boundary-v1",
+        "diagnostic_probe_nonce": probe_nonce,
+        "diagnostic_pair_nonce": pair_nonce,
+        "diagnostic_pair_index": pair_index,
+        "diagnostic_expected_gpu_local_tokens": 0,
+    }
+
+
+def _saver_same_boundary_candidate_gate_params(
+    args: argparse.Namespace,
+    pair_index: int,
+) -> dict[str, Any]:
+    """Return the candidate-only HTTP gate envelope consumed by the adapter."""
+    config = _saver_same_boundary_pair_diagnostic_config(args, pair_index)
+    return {
+        "saver_diagnostic_gate": {
+            "schema": _SAVER_SAME_BOUNDARY_GATE_SCHEMA,
+            "role": "candidate",
+            "probe_nonce": config["diagnostic_probe_nonce"],
+            "pair_nonce": config["diagnostic_pair_nonce"],
+            "pair_index": config["diagnostic_pair_index"],
+            "require_gpu_local_absent": True,
+        }
+    }
+
+
 def _saver_same_boundary_request_id_resolution(
     manager_request_id: Any,
     request_ids: list[str],
@@ -2313,6 +2407,313 @@ def _saver_same_boundary_cached_boundary_is_block_aligned(
     )
 
 
+def _saver_same_boundary_event_key_positions(
+    event: dict[str, Any],
+) -> tuple[tuple[str, int], ...] | None:
+    """Read only an explicit key-to-logical-position mapping.
+
+    Multiple canonical KV-group keys may share one logical position.  Separate
+    key and position lists therefore cannot prove which key was bound to which
+    position; the diagnostic contract emits ``key_position_pairs`` instead.
+    """
+    pairs = event.get("key_position_pairs")
+    if not isinstance(pairs, list) or not pairs:
+        return None
+    normalized: list[tuple[str, int]] = []
+    for pair in pairs:
+        if not isinstance(pair, dict):
+            return None
+        key_id = pair.get("key_id")
+        logical_position = pair.get("logical_position")
+        if not (
+            isinstance(key_id, str)
+            and key_id
+            and _is_strict_int(logical_position, minimum=0)
+        ):
+            return None
+        normalized.append((key_id, logical_position))
+    binding_keys = [key_id for key_id, _logical_position in normalized]
+    if (
+        len(set(normalized)) != len(normalized)
+        or len(set(binding_keys)) != len(binding_keys)
+    ):
+        return None
+    return tuple(normalized)
+
+
+def _saver_same_boundary_event_key_ids(event: dict[str, Any]) -> tuple[str, ...] | None:
+    """Read a nonempty, unique diagnostic key collection without inference."""
+    key_ids = event.get("key_ids", event.get("completed_key_ids"))
+    if not (
+        isinstance(key_ids, list)
+        and key_ids
+        and all(isinstance(key_id, str) and key_id for key_id in key_ids)
+        and len(set(key_ids)) == len(key_ids)
+    ):
+        return None
+    return tuple(key_ids)
+
+
+def _saver_same_boundary_diagnostic_chain(
+    events: list[dict[str, Any]],
+    *,
+    candidate_request_id: str | None,
+    expected_run_id: str,
+    gate_params: dict[str, Any],
+) -> dict[str, Any]:
+    """Validate the adapter-to-promotion chain for exactly one candidate.
+
+    The runner never infers ownership from time or a key alone.  Every stage
+    must carry the candidate request envelope, the current run and both fresh
+    nonces.  The adapter is responsible for emitting the same canonical
+    key/position binding at each stage.
+    """
+    if not isinstance(candidate_request_id, str) or not candidate_request_id:
+        return {"events": [], "checks": {"candidate_id_present": False}}
+    gate = gate_params.get("saver_diagnostic_gate")
+    if not isinstance(gate, dict):
+        return {"events": [], "checks": {"candidate_gate_present": False}}
+    request_ids = [candidate_request_id]
+
+    def _request_matches(event: dict[str, Any]) -> tuple[bool, str]:
+        resolved, resolution = _saver_same_boundary_request_id_resolution(
+            event.get("request_id"), request_ids
+        )
+        return resolved == candidate_request_id, resolution
+
+    def _one_request_stage(
+        event_names: tuple[str, ...],
+    ) -> tuple[dict[str, Any] | None, str | None, bool]:
+        matches = []
+        for event in events:
+            if event.get("event") not in event_names:
+                continue
+            matches_request, resolution = _request_matches(event)
+            if matches_request:
+                matches.append((event, resolution))
+        if len(matches) != 1:
+            return None, None, False
+        return matches[0][0], matches[0][1], True
+
+    adapter, adapter_resolution, adapter_once = _one_request_stage(
+        _SAVER_SAME_BOUNDARY_GATE_EVENT_STAGES[0]
+    )
+    receipt, receipt_resolution, receipt_once = _one_request_stage(
+        _SAVER_SAME_BOUNDARY_GATE_EVENT_STAGES[1]
+    )
+    gate_passed, gate_resolution, gate_once = _one_request_stage(
+        _SAVER_SAME_BOUNDARY_GATE_EVENT_STAGES[2]
+    )
+    transferred, transferred_resolution, transferred_once = _one_request_stage(
+        _SAVER_SAME_BOUNDARY_GATE_EVENT_STAGES[3]
+    )
+    promotion, promotion_resolution, promotion_once = _one_request_stage(
+        _SAVER_SAME_BOUNDARY_GATE_EVENT_STAGES[5]
+    )
+    transfer_job_id = transferred.get("job_id") if transferred else None
+    load_matches = [
+        event
+        for event in events
+        if event.get("event") == "ssd_load_complete"
+        and event.get("job_id") == transfer_job_id
+    ] if _is_strict_int(transfer_job_id, minimum=1) else []
+    ssd_load = load_matches[0] if len(load_matches) == 1 else None
+    # A failure terminal with the same run, candidate and nonce envelope
+    # contradicts this chain even if a complete success chain also exists.
+    conflicting_terminal_events: list[tuple[dict[str, Any], str]] = []
+    for event in events:
+        if (
+            event.get("event") != "diagnostic_preload_gate_failed"
+            or event.get("run_id") != expected_run_id
+        ):
+            continue
+        matches_request, resolution = _request_matches(event)
+        if (
+            matches_request
+            and event.get("probe_nonce") == gate.get("probe_nonce")
+            and event.get("pair_nonce") == gate.get("pair_nonce")
+            and event.get("pair_index") == gate.get("pair_index")
+        ):
+            conflicting_terminal_events.append((event, resolution))
+
+    stage_checks: dict[str, bool] = {
+        "adapter_attested_exactly_one": adapter_once,
+        "receipt_acquired_exactly_one": receipt_once,
+        "preload_gate_passed_exactly_one": gate_once,
+        "preload_gate_failed_exactly_zero": not conflicting_terminal_events,
+        "receipt_transferred_exactly_one": transferred_once,
+        "ssd_load_complete_linked_by_job_id_exactly_one": len(load_matches) == 1,
+        "promotion_completed_exactly_one": promotion_once,
+    }
+    selected_events = [
+        event
+        for event in (adapter, receipt, gate_passed, transferred, ssd_load, promotion)
+        if isinstance(event, dict)
+    ]
+    stage_checks["all_stages_present_once"] = len(selected_events) == 6
+    timestamps = [event.get("timestamp_ns") for event in selected_events]
+    stage_checks["timestamps_strictly_increasing"] = (
+        len(timestamps) == 6
+        and all(_is_strict_int(timestamp, minimum=1) for timestamp in timestamps)
+        and timestamps == sorted(timestamps)
+        and len(set(timestamps)) == len(timestamps)
+    )
+    request_stages = (adapter, receipt, gate_passed, transferred)
+    stage_checks["request_probe_pair_identity_exact"] = all(
+        isinstance(event, dict)
+        and event.get("run_id") == expected_run_id
+        and event.get("success") is True
+        and _request_matches(event)[0]
+        and event.get("probe_nonce") == gate.get("probe_nonce")
+        and event.get("pair_nonce") == gate.get("pair_nonce")
+        and event.get("pair_index") == gate.get("pair_index")
+        for event in request_stages
+    )
+    stage_checks["adapter_attests_gpu_local_absent"] = (
+        isinstance(adapter, dict)
+        and adapter.get("gpu_local_tokens") == 0
+        and adapter.get("require_gpu_local_absent") is True
+        and adapter.get("success") is True
+    )
+    stage_checks["preload_gate_gpu_local_tokens=0"] = (
+        isinstance(gate_passed, dict)
+        and gate_passed.get("gpu_local_tokens") == 0
+        and gate_passed.get("success") is True
+    )
+    stage_checks["ssd_load_run_identity_exact"] = (
+        isinstance(ssd_load, dict)
+        and ssd_load.get("run_id") == expected_run_id
+        and ssd_load.get("success") is True
+        and ssd_load.get("job_id") == transfer_job_id
+    )
+    stage_checks["promotion_request_identity_exact"] = (
+        isinstance(promotion, dict)
+        and promotion.get("run_id") == expected_run_id
+        and promotion.get("success") is True
+        and _request_matches(promotion)[0]
+    )
+    receipt_metadata = [
+        (event.get("receipt_id"), event.get("generation_digest"))
+        for event in (receipt, gate_passed, transferred)
+        if isinstance(event, dict)
+    ]
+    stage_checks["receipt_id_generation_digest_exact"] = (
+        len(receipt_metadata) == 3
+        and all(
+            isinstance(receipt_id, str)
+            and receipt_id
+            and isinstance(generation_digest, str)
+            and generation_digest
+            for receipt_id, generation_digest in receipt_metadata
+        )
+        and len(set(receipt_metadata)) == 1
+    )
+    receipt_keys = _saver_same_boundary_event_key_ids(receipt) if receipt else None
+    gate_keys = _saver_same_boundary_event_key_ids(gate_passed) if gate_passed else None
+    transferred_keys = (
+        _saver_same_boundary_event_key_ids(transferred) if transferred else None
+    )
+    load_keys = _saver_same_boundary_event_key_ids(ssd_load) if ssd_load else None
+    promotion_binding = (
+        _saver_same_boundary_event_key_positions(promotion) if promotion else None
+    )
+    gate_binding = (
+        _saver_same_boundary_event_key_positions(gate_passed)
+        if gate_passed else None
+    )
+    promotion_keys = (
+        _saver_same_boundary_event_key_ids(promotion) if promotion else None
+    )
+    receipt_generations = receipt.get("generations") if isinstance(receipt, dict) else None
+    stage_checks["receipt_read_lease_and_generations_exact"] = (
+        isinstance(receipt, dict)
+        and receipt.get("read_lease_acquired") is True
+        and receipt_keys is not None
+        and receipt.get("leased_key_count") == len(receipt_keys)
+        and isinstance(receipt_generations, list)
+        and len(receipt_generations) == len(receipt_keys)
+        and all(_is_strict_int(generation, minimum=1) for generation in receipt_generations)
+    )
+    stage_checks["receipt_transfer_lease_enqueued"] = (
+        isinstance(transferred, dict)
+        and transferred.get("lease_transferred") is True
+        and transferred.get("executor_enqueued") is True
+    )
+    stage_checks["receipt_gate_transfer_key_sets_exact"] = (
+        receipt_keys is not None
+        and gate_keys is not None
+        and transferred_keys is not None
+        and set(receipt_keys) == set(gate_keys) == set(transferred_keys)
+    )
+    stage_checks["transfer_load_key_sets_exact"] = (
+        transferred_keys is not None
+        and load_keys is not None
+        and set(transferred_keys) == set(load_keys)
+    )
+    gate_binding_keys = (
+        {key_id for key_id, _logical_position in gate_binding}
+        if gate_binding is not None
+        else set()
+    )
+    promotion_binding_keys = (
+        {key_id for key_id, _logical_position in promotion_binding}
+        if promotion_binding is not None
+        else set()
+    )
+    stage_checks["gate_binding_physical_key_set_exact"] = (
+        gate_binding is not None
+        and receipt_keys is not None
+        and gate_keys is not None
+        and transferred_keys is not None
+        and load_keys is not None
+        and len(gate_binding) == len(gate_keys)
+        and gate_binding_keys
+        == set(receipt_keys)
+        == set(gate_keys)
+        == set(transferred_keys)
+        == set(load_keys)
+    )
+    stage_checks["promotion_binding_physical_key_set_exact"] = (
+        promotion_binding is not None
+        and promotion_keys is not None
+        and receipt_keys is not None
+        and len(promotion_binding) == len(promotion_keys)
+        and promotion_binding_keys
+        == set(promotion_keys)
+        == set(receipt_keys)
+    )
+    stage_checks["gate_promotion_key_positions_exact"] = (
+        gate_binding is not None
+        and promotion_binding is not None
+        and set(gate_binding) == set(promotion_binding)
+    )
+    return {
+        "events": [
+            {
+                "event": event,
+                "resolution": resolution,
+            }
+            for event, resolution in (
+                (adapter, adapter_resolution),
+                (receipt, receipt_resolution),
+                (gate_passed, gate_resolution),
+                (transferred, transferred_resolution),
+                (ssd_load, "job_id"),
+                (promotion, promotion_resolution),
+            )
+            if isinstance(event, dict)
+        ],
+        "conflicting_terminal_events": [
+            {
+                "event": event,
+                "resolution": resolution,
+            }
+            for event, resolution in conflicting_terminal_events
+        ],
+        "checks": stage_checks,
+    }
+
+
 def _saver_same_boundary_run_identity(
     events: list[dict[str, Any]],
     *,
@@ -2392,6 +2793,7 @@ def _validate_saver_same_boundary_probe(
     runtime_tokenizer_verification: Any,
     block_tokens: int,
     server_contract: dict[str, Any],
+    expected_pair_indices: list[int] | tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed per-request SAVER same-boundary correctness oracle.
 
@@ -2399,9 +2801,30 @@ def _validate_saver_same_boundary_probe(
     event with the candidate's exact stable request ID.  Catalog, policy and
     aggregate counters are deliberately absent from this validator.
     """
+    if expected_pair_indices is None:
+        expected_pair_indices = [0, 1]
+    expected_pair_indices = list(expected_pair_indices)
+    if (
+        not expected_pair_indices
+        or len(set(expected_pair_indices)) != len(expected_pair_indices)
+        or not all(
+            _is_strict_int(pair_index, minimum=0)
+            for pair_index in expected_pair_indices
+        )
+    ):
+        raise ValueError("expected saver-same-boundary pair indices are invalid")
+    diagnostic_connector = server_contract.get("diagnostic_connector")
     checks: dict[str, bool] = {
         "connector_mode=saver-offload": (
             server_contract.get("connector_mode") == "saver-offload"
+        ),
+        "diagnostic_connector=saver-same-boundary": (
+            isinstance(diagnostic_connector, dict)
+            and diagnostic_connector.get("name")
+            == _SAVER_SAME_BOUNDARY_CONNECTOR_NAME
+            and diagnostic_connector.get("module")
+            == _SAVER_SAME_BOUNDARY_CONNECTOR_MODULE
+            and diagnostic_connector.get("gate_mode") == "same-boundary-v1"
         ),
         "forced_eager_backing": server_contract.get("backing_mode") == "eager",
         "forced_store_admission=all": (
@@ -2481,7 +2904,12 @@ def _validate_saver_same_boundary_probe(
             if _is_strict_int(record.get("pair_index"))
         }
     )
-    checks["exactly_two_trace_pairs"] = pair_indices == [0, 1]
+    pair_check_name = (
+        "exactly_two_trace_pairs"
+        if expected_pair_indices == [0, 1]
+        else "expected_trace_pair_indices"
+    )
+    checks[pair_check_name] = pair_indices == expected_pair_indices
     pairs: list[dict[str, Any]] = []
     for pair_index in pair_indices:
         pair_records = sorted(
@@ -2830,6 +3258,42 @@ def _validate_saver_same_boundary_probe(
         candidate_event = (
             candidate_events[0][0] if len(candidate_events) == 1 else None
         )
+        candidate_gate_params = (
+            candidate.get("request_payload", {}).get("kv_transfer_params")
+            if isinstance(candidate, dict)
+            and isinstance(candidate.get("request_payload"), dict)
+            else None
+        )
+        candidate_gates_by_pair = server_contract.get(
+            "candidate_gate_params_by_pair"
+        )
+        expected_candidate_gate = (
+            candidate_gates_by_pair.get(pair_index)
+            if isinstance(candidate_gates_by_pair, dict)
+            else server_contract.get("candidate_gate_params")
+        )
+        checks[f"{prefix}.candidate_gate_params_exact"] = (
+            isinstance(candidate_gate_params, dict)
+            and candidate_gate_params == expected_candidate_gate
+        )
+        checks[f"{prefix}.noncandidate_gate_params_absent"] = all(
+            isinstance(record.get("request_payload"), dict)
+            and "kv_transfer_params" not in record["request_payload"]
+            for record in pair_records
+            if record.get("diagnostic_role") != "candidate"
+        )
+        diagnostic_chain = _saver_same_boundary_diagnostic_chain(
+            events,
+            candidate_request_id=candidate_id,
+            expected_run_id=expected_run_id,
+            gate_params=(
+                expected_candidate_gate
+                if isinstance(expected_candidate_gate, dict)
+                else {}
+            ),
+        )
+        for name, passed in diagnostic_chain["checks"].items():
+            checks[f"{prefix}.diagnostic_chain.{name}"] = passed
         checks[f"{prefix}.candidate_promotion_success"] = (
             bool(candidate_event) and candidate_event.get("success") is True
         )
@@ -2896,12 +3360,15 @@ def _validate_saver_same_boundary_probe(
                     }
                     for event, resolution in candidate_events
                 ],
+                "diagnostic_chain": diagnostic_chain,
             }
         )
 
     available = all(
         checks[name]
         for name in (
+            "connector_mode=saver-offload",
+            "diagnostic_connector=saver-same-boundary",
             "raw_metrics_run_id_matches",
             "raw_metrics_files_present",
             "raw_metrics_parse_errors=0",
@@ -2917,6 +3384,7 @@ def _validate_saver_same_boundary_probe(
             "run_identity_model_matches_requested",
             "trace_tokenizer_identity_available",
             "runtime_tokenizer_verified",
+            pair_check_name,
         )
     )
     failed_checks = [name for name, passed in checks.items() if not passed]
@@ -3064,6 +3532,13 @@ async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]
     records: list[dict[str, Any]] = []
     diagnostic_mode = getattr(args, "trace_pair_diagnostic_mode", "cross-boundary")
     pressure_contract: dict[str, Any] | None = None
+    selected_pair_index = getattr(
+        args, "_saver_same_boundary_selected_pair_index", None
+    )
+    if diagnostic_mode != "saver-same-boundary" and selected_pair_index is not None:
+        raise ValueError("only saver-same-boundary can select one diagnostic pair")
+    if selected_pair_index is not None and selected_pair_index not in {0, 1}:
+        raise ValueError("saver-same-boundary selected pair index must be 0 or 1")
     async with aiohttp.ClientSession(timeout=timeout) as session:
         replays: list[dict[str, Any]] = []
         if diagnostic_mode == "cross-boundary":
@@ -3114,6 +3589,11 @@ async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]
             for pair_index in range(0, len(selected), 2):
                 primer, replay = selected[pair_index : pair_index + 2]
                 stable_pair_index = pair_index // 2
+                if (
+                    selected_pair_index is not None
+                    and stable_pair_index != selected_pair_index
+                ):
+                    continue
                 pair_pressure, pair_pressure_contract = _saver_same_boundary_pair_pressure(
                     pressure, stable_pair_index
                 )
@@ -3187,6 +3667,11 @@ async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]
                         "planned_delay_s": pressure_contract.get(
                             "candidate_planned_delay_s", 0.0
                         ),
+                        "kv_transfer_params": (
+                            _saver_same_boundary_candidate_gate_params(
+                                args, stable_pair_index
+                            )
+                        ),
                     }
                 )
         else:
@@ -3202,13 +3687,20 @@ async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]
             )
             if planned_delay_s > 0:
                 await asyncio.sleep(planned_delay_s)
+            request_kwargs: dict[str, Any] = {
+                "source_request_id": request_id,
+                "prompt": str(request["prompt"]),
+                "max_tokens": int(request["output_tokens"]),
+                "model": served_model,
+            }
+            if replay_spec.get("kv_transfer_params") is not None:
+                request_kwargs["kv_transfer_params"] = replay_spec[
+                    "kv_transfer_params"
+                ]
             record = await _send_trace_pair_diagnostic_request(
                 session,
                 f"http://127.0.0.1:{args.port}",
-                source_request_id=request_id,
-                prompt=str(request["prompt"]),
-                max_tokens=int(request["output_tokens"]),
-                model=served_model,
+                **request_kwargs,
             )
             record["request_order"] = order
             record["source_trace_request_id"] = (
@@ -3271,6 +3763,204 @@ async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]
         "trace_path": str(trace_path),
         "initial_manifest": manifest,
         "served_model": served_model,
+        "expected_pair_indices": (
+            [selected_pair_index]
+            if selected_pair_index is not None
+            else [0, 1]
+        ),
+        "pair_isolation": getattr(args, "_saver_same_boundary_pair_isolation", None),
+    }
+
+
+async def _run_saver_same_boundary_pair_isolated_diagnostic(
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Run, stop and validate each SAVER pair before the next pair can start."""
+    output_dir = _require_artifact_owner(args)
+    base_contract = dict(
+        getattr(args, "_saver_same_boundary_server_contract", {}) or {}
+    )
+    if not base_contract:
+        raise ValueError("saver-same-boundary server contract is unavailable")
+    original_runtime_parent = getattr(args, "runtime_parent", None)
+    original_selected_pair_index = getattr(
+        args, "_saver_same_boundary_selected_pair_index", None
+    )
+    pair_results: list[dict[str, Any]] = []
+    args._saver_same_boundary_probe_nonce = secrets.token_hex(16)
+    try:
+        for pair_index in (0, 1):
+            pair_root = output_dir / "pairs" / f"p{pair_index:02d}"
+            runtime_parent = pair_root / "runtime"
+            runtime_parent.mkdir(parents=True, exist_ok=False)
+            args.runtime_parent = str(runtime_parent)
+            args._saver_same_boundary_selected_pair_index = pair_index
+            args._saver_same_boundary_pair_nonce = secrets.token_hex(16)
+            args._saver_same_boundary_pair_nonces = {
+                pair_index: args._saver_same_boundary_pair_nonce
+            }
+            diagnostic_config = _saver_same_boundary_pair_diagnostic_config(
+                args, pair_index
+            )
+            candidate_gate_params = _saver_same_boundary_candidate_gate_params(
+                args, pair_index
+            )
+            args._saver_same_boundary_diagnostic_config = diagnostic_config
+            server_contract = {
+                **base_contract,
+                "diagnostic_connector": {
+                    "name": _SAVER_SAME_BOUNDARY_CONNECTOR_NAME,
+                    "module": _SAVER_SAME_BOUNDARY_CONNECTOR_MODULE,
+                    "gate_mode": diagnostic_config["diagnostic_gate_mode"],
+                },
+                "diagnostic_config": diagnostic_config,
+                "candidate_gate_params": candidate_gate_params,
+            }
+            args._saver_same_boundary_server_contract = server_contract
+            proc: subprocess.Popen | None = None
+            try:
+                proc = _start_server(args)
+                runtime_root = Path(str(args._runtime_root)).resolve()
+                pair_isolation = {
+                    "pair_index": pair_index,
+                    "server_pid": getattr(args, "_server_pid", None),
+                    "run_id": str(getattr(args, "_metrics_run_id", "") or ""),
+                    "runtime_root": str(runtime_root),
+                    "metrics_root": str(runtime_root / "metrics"),
+                    "ssd_root": str(runtime_root / "ssd"),
+                    "pair_root": str(pair_root.resolve()),
+                }
+                args._saver_same_boundary_pair_isolation = pair_isolation
+                pending = await _run_trace_pair_diagnostic(args)
+                _terminate_owned_server(proc)
+                proc = None
+                pair_result = _finalize_saver_same_boundary_diagnostic(args, pending)
+                pair_results.append(pair_result)
+            except BaseException as exc:
+                if proc is not None:
+                    _terminate_owned_server(proc)
+                    proc = None
+                pair_results.append(
+                    {
+                        "pair_index": pair_index,
+                        "available": False,
+                        "passed": False,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                        "pair_isolation": getattr(
+                            args, "_saver_same_boundary_pair_isolation", None
+                        ),
+                    }
+                )
+            if pair_results[-1].get("passed") is not True:
+                break
+    finally:
+        args.runtime_parent = original_runtime_parent
+        args._saver_same_boundary_selected_pair_index = original_selected_pair_index
+        # Pair runtime roots are already below the artifact root.  Keeping them
+        # in place preserves both raw shards instead of moving only the last
+        # pair's metrics during normal run finalization.
+        args._runtime_root = ""
+
+    completed_pair_indices = [
+        result.get("pair_index")
+        for result in pair_results
+        if _is_strict_int(result.get("pair_index"), minimum=0)
+    ]
+    isolation_records = [
+        result.get("pair_isolation")
+        for result in pair_results
+        if isinstance(result.get("pair_isolation"), dict)
+    ]
+    isolation_fields = ("run_id", "runtime_root", "metrics_root", "ssd_root")
+    isolation_checks = {
+        "two_pairs_completed": completed_pair_indices == [0, 1],
+        "pair_runs_independent": (
+            len(isolation_records) == 2
+            and all(
+                isinstance(record.get(field), str) and record.get(field)
+                for record in isolation_records
+                for field in isolation_fields
+            )
+            and all(
+                len({record[field] for record in isolation_records}) == 2
+                for field in isolation_fields
+            )
+        ),
+        "first_pair_failure_stops_second": (
+            not pair_results
+            or pair_results[0].get("passed") is True
+            or len(pair_results) == 1
+        ),
+    }
+    pair_checks = {
+        f"pair-{result.get('pair_index')}.passed": result.get("passed") is True
+        for result in pair_results
+        if _is_strict_int(result.get("pair_index"), minimum=0)
+    }
+    checks = {**isolation_checks, **pair_checks}
+    failed_checks = [name for name, passed in checks.items() if not passed]
+    passed = not failed_checks and len(pair_results) == 2
+    available = len(pair_results) == 2 and all(
+        result.get("available") is True for result in pair_results
+    )
+    return {
+        "schema": "saver.same-boundary-correctness-probe.v1",
+        "diagnostic_only": True,
+        "performance_claim_eligible": False,
+        "performance_metrics": None,
+        "connector_mode": args.connector_mode,
+        "diagnostic_mode": "saver-same-boundary",
+        "available": available,
+        "passed": passed,
+        "checks": checks,
+        "failed_checks": failed_checks,
+        "pair_runs": pair_results,
+        "pair_isolation": isolation_records,
+        "raw_metrics": [
+            {
+                "pair_index": result.get("pair_index"),
+                "raw_metrics": result.get("raw_metrics"),
+            }
+            for result in pair_results
+        ],
+        "server_contracts": [
+            {
+                "pair_index": result.get("pair_index"),
+                "server_contract": result.get("server_contract"),
+            }
+            for result in pair_results
+        ],
+        "trace": next(
+            (
+                result.get("trace")
+                for result in pair_results
+                if isinstance(result.get("trace"), dict)
+            ),
+            None,
+        ),
+        "pairs": [
+            pair
+            for result in pair_results
+            for pair in result.get("pairs", [])
+            if isinstance(pair, dict)
+        ],
+        "stopped_before_pair_index": (
+            1
+            if len(pair_results) == 1 and pair_results[0].get("passed") is not True
+            else None
+        ),
+        "probe_nonce": getattr(args, "_saver_same_boundary_probe_nonce", None),
+        "validation": {
+            "exact_match": passed,
+            "diagnostic_only": True,
+            "same_boundary_correctness": {
+                "available": available,
+                "passed": passed,
+                "checks": checks,
+                "failed_checks": failed_checks,
+            },
+        },
     }
 
 
@@ -3315,6 +4005,7 @@ def _finalize_saver_same_boundary_diagnostic(
         runtime_tokenizer_verification=runtime_tokenizer_verification,
         block_tokens=int(server_contract.get("block_tokens", 0) or 0),
         server_contract=server_contract,
+        expected_pair_indices=pending.get("expected_pair_indices"),
     )
     validation = {
         "exact_match": same_boundary["passed"],
@@ -3335,6 +4026,7 @@ def _finalize_saver_same_boundary_diagnostic(
         "failed_checks": same_boundary["failed_checks"],
         "pairs": same_boundary["pairs"],
         "server_contract": server_contract,
+        "pair_isolation": pending.get("pair_isolation"),
         "pressure_contract": pending.get("pressure_contract"),
         "run_identity": same_boundary["run_identity"],
         "model_identity": {
@@ -5629,6 +6321,11 @@ def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
             raise SystemExit(
                 "saver-same-boundary requires a positive --saver-ssd-gb"
             )
+        if getattr(args, "saver_ssd_root", None) is not None:
+            raise SystemExit(
+                "saver-same-boundary rejects persistent --saver-ssd-root; "
+                "each diagnostic pair owns a fresh run-scoped SSD root"
+            )
         block_tokens = getattr(args, "service_gate_block_tokens", 16)
         if not _is_strict_int(block_tokens, minimum=1):
             raise SystemExit(
@@ -5646,6 +6343,11 @@ def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
             "metrics_mode": "diagnostic",
             "ssd_capacity_gb": ssd_capacity,
             "block_tokens": block_tokens,
+            "diagnostic_connector": {
+                "name": _SAVER_SAME_BOUNDARY_CONNECTOR_NAME,
+                "module": _SAVER_SAME_BOUNDARY_CONNECTOR_MODULE,
+                "gate_mode": "same-boundary-v1",
+            },
         }
         # This is a correctness probe, so do not leave its physical preconditions
         # to config defaults or a caller-selected performance setting.
@@ -5852,15 +6554,16 @@ def main():
                         args.wsl = True
                 except Exception:
                     pass
-            proc = _start_server(args)
-            result = asyncio.run(_run_trace_pair_diagnostic(args))
             if (
                 getattr(args, "trace_pair_diagnostic_mode", "cross-boundary")
                 == "saver-same-boundary"
             ):
-                _terminate_owned_server(proc)
-                proc = None
-                result = _finalize_saver_same_boundary_diagnostic(args, result)
+                result = asyncio.run(
+                    _run_saver_same_boundary_pair_isolated_diagnostic(args)
+                )
+            else:
+                proc = _start_server(args)
+                result = asyncio.run(_run_trace_pair_diagnostic(args))
             result_path = _write_trace_pair_diagnostic_result(args, result)
             validation = result.get("validation", {})
             if validation.get("exact_match") is not True:

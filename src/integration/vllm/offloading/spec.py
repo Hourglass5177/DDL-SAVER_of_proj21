@@ -74,6 +74,11 @@ _ALLOWED_EXTRA_CONFIG = {
     "admission_enabled",
     "model_fingerprint",
     "ssd_fault_mode",
+    "diagnostic_gate_mode",
+    "diagnostic_probe_nonce",
+    "diagnostic_pair_nonce",
+    "diagnostic_pair_index",
+    "diagnostic_expected_gpu_local_tokens",
 }
 
 

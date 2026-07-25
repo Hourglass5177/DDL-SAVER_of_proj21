@@ -59,6 +59,20 @@ class _PromotionPlan:
     cancel_reason: str = ""
     ownership_released: bool = False
     job_failed: bool = False
+    diagnostic_receipts: dict[Any, Any] = field(default_factory=dict)
+
+
+@dataclass
+class _DiagnosticCandidateBinding:
+    request_id: str
+    schema: str
+    probe_nonce: str
+    pair_nonce: str
+    pair_index: int
+    gpu_local_tokens: int
+    require_gpu_local_absent: bool
+    bound_ns: int
+    failed_reason: str = ""
 
 
 @dataclass
@@ -456,6 +470,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._gpu_load_secondary_positions: dict[
             str, dict[OffloadKey, int]
         ] = {}
+        self._diagnostic_candidates: dict[
+            str, _DiagnosticCandidateBinding
+        ] = {}
         self._external_lookup_summary = {
             "lookups": 0,
             "ready_blocks": 0,
@@ -479,6 +496,130 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_pressure_best_deficit = 0
         self._backing_context = ReqContext("__saver_deferred_backing__")
         self._backing_defer_reason: str | None = None
+
+    def bind_diagnostic_candidate(
+        self,
+        *,
+        request_id: str,
+        schema: str,
+        probe_nonce: str,
+        pair_nonce: str,
+        pair_index: int,
+        gpu_local_tokens: int,
+        require_gpu_local_absent: bool,
+    ) -> None:
+        """Bind one request to the scheduler's authoritative local-token view."""
+        if (
+            not request_id
+            or schema != "saver.same-boundary-preload.v1"
+            or not probe_nonce
+            or not pair_nonce
+            or isinstance(pair_index, bool)
+            or not isinstance(pair_index, int)
+            or isinstance(gpu_local_tokens, bool)
+            or not isinstance(gpu_local_tokens, int)
+            or require_gpu_local_absent is not True
+        ):
+            raise ValueError("invalid same-boundary diagnostic binding")
+        candidate = _DiagnosticCandidateBinding(
+            request_id=request_id,
+            schema=schema,
+            probe_nonce=probe_nonce,
+            pair_nonce=pair_nonce,
+            pair_index=pair_index,
+            gpu_local_tokens=gpu_local_tokens,
+            require_gpu_local_absent=require_gpu_local_absent,
+            bound_ns=time.monotonic_ns(),
+        )
+        existing = self._diagnostic_candidates.get(request_id)
+        if existing is not None:
+            comparable = (
+                existing.request_id,
+                existing.schema,
+                existing.probe_nonce,
+                existing.pair_nonce,
+                existing.pair_index,
+                existing.gpu_local_tokens,
+                existing.require_gpu_local_absent,
+            )
+            incoming = (
+                candidate.request_id,
+                candidate.schema,
+                candidate.probe_nonce,
+                candidate.pair_nonce,
+                candidate.pair_index,
+                candidate.gpu_local_tokens,
+                candidate.require_gpu_local_absent,
+            )
+            if comparable != incoming or existing.failed_reason:
+                existing.failed_reason = "binding_conflict"
+                raise ValueError("conflicting diagnostic candidate binding")
+            return
+        if gpu_local_tokens != 0:
+            candidate.failed_reason = "gpu_local_tokens_present"
+        self._diagnostic_candidates[request_id] = candidate
+        self._saver_metrics.record(
+            "diagnostic_adapter_attested",
+            success=not candidate.failed_reason,
+            request_id=request_id,
+            evidence_contract=schema,
+            probe_nonce=probe_nonce,
+            pair_nonce=pair_nonce,
+            pair_index=pair_index,
+            gpu_local_tokens=gpu_local_tokens,
+            require_gpu_local_absent=True,
+            failure_code=candidate.failed_reason,
+        )
+        if candidate.failed_reason:
+            raise ValueError(candidate.failed_reason)
+
+    def reject_diagnostic_candidate(
+        self, *, request_id: str, reason: str
+    ) -> None:
+        if request_id:
+            existing = self._diagnostic_candidates.get(request_id)
+            if existing is not None:
+                existing.failed_reason = existing.failed_reason or reason
+            self._promotion_bypass.add(request_id)
+        self._saver_metrics.record(
+            "diagnostic_adapter_attested",
+            success=False,
+            request_id=request_id,
+            failure_code=reason,
+        )
+
+    def _fail_diagnostic_preload_gate(
+        self,
+        binding: _DiagnosticCandidateBinding,
+        reason: str,
+        *,
+        prefix_keys: Collection[OffloadKey] = (),
+    ) -> None:
+        binding.failed_reason = binding.failed_reason or reason
+        self._saver_metrics.record(
+            "diagnostic_preload_gate_failed",
+            success=False,
+            request_id=binding.request_id,
+            evidence_contract=binding.schema,
+            probe_nonce=binding.probe_nonce,
+            pair_nonce=binding.pair_nonce,
+            pair_index=binding.pair_index,
+            gpu_local_tokens=binding.gpu_local_tokens,
+            failure_code=reason,
+            key_ids=sorted(_key_id(key) for key in prefix_keys),
+        )
+        self._mark_promotion_bypass(
+            binding.request_id,
+            f"diagnostic_{reason}",
+        )
+
+    @staticmethod
+    def _release_diagnostic_receipt(
+        tier: Any, receipt: Any, reason: str
+    ) -> None:
+        release = getattr(tier, "release_diagnostic_resident_receipt", None)
+        if release is not None:
+            release(receipt, reason=reason)
 
     def _release_promotion_plan(
         self,
@@ -518,6 +659,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         if plan.ownership_released:
             return
         plan.ownership_released = True
+        for tier, receipt in tuple(plan.diagnostic_receipts.items()):
+            self._release_diagnostic_receipt(tier, receipt, reason)
+        plan.diagnostic_receipts.clear()
         self._release_reserved_keys(plan.prefix_keys)
         finished_ns = time.monotonic_ns() if now_ns is None else now_ns
         elapsed_ns = max(0, finished_ns - plan.started_ns)
@@ -1622,6 +1766,61 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 load_blocks=wait_load_blocks,
                 now_ns=now_ns,
             )
+        diagnostic_binding = self._diagnostic_candidates.get(req_id)
+        diagnostic_receipts: dict[Any, Any] = {}
+        if diagnostic_binding is not None:
+            if diagnostic_binding.failed_reason:
+                self._fail_diagnostic_preload_gate(
+                    diagnostic_binding,
+                    diagnostic_binding.failed_reason,
+                    prefix_keys=prefix_keys,
+                )
+                return True
+            if (
+                diagnostic_binding.gpu_local_tokens != 0
+                or revalidated_ready
+                or remaining_pending
+                or dependency_jobs
+                or len(missing_by_tier) != 1
+                or set(missing_keys) != prefix_keys
+            ):
+                self._fail_diagnostic_preload_gate(
+                    diagnostic_binding,
+                    "not_ssd_only_same_boundary",
+                    prefix_keys=prefix_keys,
+                )
+                return True
+            diagnostic_tier = next(iter(missing_by_tier))
+            acquire_receipt = getattr(
+                diagnostic_tier,
+                "acquire_diagnostic_resident_receipt",
+                None,
+            )
+            if acquire_receipt is None:
+                self._fail_diagnostic_preload_gate(
+                    diagnostic_binding,
+                    "tier_receipt_unsupported",
+                    prefix_keys=prefix_keys,
+                )
+                return True
+            ordered_prefix_keys = [
+                key for key in scan.keys if key in prefix_keys
+            ]
+            try:
+                diagnostic_receipts[diagnostic_tier] = acquire_receipt(
+                    ordered_prefix_keys,
+                    request_id=req_id,
+                    probe_nonce=diagnostic_binding.probe_nonce,
+                    pair_nonce=diagnostic_binding.pair_nonce,
+                    pair_index=diagnostic_binding.pair_index,
+                )
+            except Exception as exc:
+                self._fail_diagnostic_preload_gate(
+                    diagnostic_binding,
+                    f"receipt_{type(exc).__name__}",
+                    prefix_keys=prefix_keys,
+                )
+                return True
         ready_keys = [
             key
             for key in scan.ready_keys
@@ -1630,13 +1829,38 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         if ready_keys:
             self.primary_tier.prepare_read(ready_keys, scan.req_context)
         reserve = None
-        if missing_keys:
-            reserve = (
-                self.primary_tier.reserve_promotion(missing_keys, scan.req_context)
-                if isinstance(self.primary_tier, SAVERPrimaryTierOffloadingManager)
-                else self.primary_tier.prepare_write(missing_keys, scan.req_context)
+        try:
+            if missing_keys:
+                reserve = (
+                    self.primary_tier.reserve_promotion(
+                        missing_keys, scan.req_context
+                    )
+                    if isinstance(
+                        self.primary_tier,
+                        SAVERPrimaryTierOffloadingManager,
+                    )
+                    else self.primary_tier.prepare_write(
+                        missing_keys, scan.req_context
+                    )
+                )
+        except Exception as exc:
+            for tier, receipt in diagnostic_receipts.items():
+                self._release_diagnostic_receipt(
+                    tier, receipt, "cpu_allocation_failed"
+                )
+            if diagnostic_binding is None:
+                raise
+            self._fail_diagnostic_preload_gate(
+                diagnostic_binding,
+                f"cpu_allocation_{type(exc).__name__}",
+                prefix_keys=prefix_keys,
             )
+            return True
         if missing_keys and reserve is None:
+            for tier, receipt in diagnostic_receipts.items():
+                self._release_diagnostic_receipt(
+                    tier, receipt, "cpu_allocation_unavailable"
+                )
             if ready_keys:
                 self.primary_tier.complete_read(ready_keys, scan.req_context)
             return self._wait_for_promotion_resource(
@@ -1653,6 +1877,10 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
 
         allocated = list(reserve.keys_to_store) if reserve is not None else []
         if set(allocated) != set(missing_keys):
+            for tier, receipt in diagnostic_receipts.items():
+                self._release_diagnostic_receipt(
+                    tier, receipt, "reservation_contract_mismatch"
+                )
             if allocated:
                 self.primary_tier.complete_write(
                     allocated,
@@ -1682,6 +1910,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             started_ns=now_ns,
             last_progress_ns=now_ns,
             max_ready_blocks=len(ready_keys),
+            diagnostic_receipts=diagnostic_receipts,
         )
         self._promotion_plans[req_id] = plan
         self._hold_reserved_keys(plan.prefix_keys)
@@ -1707,6 +1936,39 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             cpu_capacity_blocks=capacity,
             **wait_fields,
         )
+        if diagnostic_binding is not None:
+            receipt = next(iter(plan.diagnostic_receipts.values()))
+            ordered_keys = [key for key in scan.keys if key in prefix_keys]
+            key_position_pairs = sorted(
+                (
+                    {
+                        "key_id": _key_id(key),
+                        "logical_position": logical_position_by_key[key],
+                    }
+                    for key in ordered_keys
+                ),
+                key=lambda item: (
+                    item["logical_position"],
+                    item["key_id"],
+                ),
+            )
+            self._saver_metrics.record(
+                "diagnostic_preload_gate_passed",
+                success=True,
+                request_id=req_id,
+                evidence_contract=diagnostic_binding.schema,
+                probe_nonce=diagnostic_binding.probe_nonce,
+                pair_nonce=diagnostic_binding.pair_nonce,
+                pair_index=diagnostic_binding.pair_index,
+                gpu_local_tokens=diagnostic_binding.gpu_local_tokens,
+                receipt_id=getattr(receipt, "receipt_id", ""),
+                generation_digest=getattr(receipt, "generation_digest", ""),
+                key_ids=[_key_id(key) for key in ordered_keys],
+                logical_positions=[
+                    logical_position_by_key[key] for key in ordered_keys
+                ],
+                key_position_pairs=key_position_pairs,
+            )
 
         for job_id, dependent_keys in dependency_jobs.items():
             token = self._promotion_job_tokens.get(job_id)
@@ -1751,7 +2013,20 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             plan.job_ids.add(job_id)
             self._hold_reserved_keys(token.keys)
             try:
-                tier.submit_load(metadata)
+                diagnostic_receipt = plan.diagnostic_receipts.get(tier)
+                if diagnostic_receipt is None:
+                    tier.submit_load(metadata)
+                else:
+                    submission = tier.submit_load_with_diagnostic_receipt(
+                        metadata,
+                        diagnostic_receipt,
+                    )
+                    plan.diagnostic_receipts.pop(tier, None)
+                    if not (
+                        getattr(submission, "lease_transferred", False)
+                        and getattr(submission, "executor_enqueued", False)
+                    ):
+                        raise RuntimeError("diagnostic SSD load was not enqueued")
             except Exception as exc:
                 self._transfer_jobs.pop(job_id, None)
                 self._promotion_job_tokens.pop(job_id, None)
@@ -1988,6 +2263,20 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         completed = set(keys) & secondary_keys
         if completed:
+            key_position_pairs = sorted(
+                (
+                    {
+                        "key_id": _key_id(key),
+                        "logical_position": secondary_positions[key],
+                    }
+                    for key in completed
+                    if key in secondary_positions
+                ),
+                key=lambda item: (
+                    item["logical_position"],
+                    item["key_id"],
+                ),
+            )
             self._saver_metrics.record(
                 "promotion_gpu_load_completed",
                 success=True,
@@ -2003,6 +2292,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         if key in secondary_positions
                     }
                 ),
+                key_position_pairs=key_position_pairs,
             )
         self._record_promotion_state_snapshot(
             trigger="gpu_load_completed",
@@ -2225,6 +2515,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_cutoff_keys.pop(req_id, None)
         self._gpu_load_secondary_keys.pop(req_id, None)
         self._gpu_load_secondary_positions.pop(req_id, None)
+        self._diagnostic_candidates.pop(req_id, None)
         self._record_promotion_state_snapshot(
             trigger="request_finished",
             request_id=req_id,
@@ -2235,6 +2526,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             self._release_ready_prefix_fallback(req_id, "shutdown")
         for req_id in list(self._promotion_plans):
             self._release_promotion_plan(req_id, "shutdown")
+        self._diagnostic_candidates.clear()
         # Secondary shutdown waits for its physical I/O. Only after that point
         # may unpublished CPU reservations be returned to the allocator.
         for tier in self.secondary_tiers:

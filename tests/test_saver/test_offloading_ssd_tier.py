@@ -11,6 +11,7 @@ import pytest
 
 from src.integration.vllm.offloading.codec import IdentityCodec
 from src.integration.vllm.offloading.ssd_tier import (
+    DiagnosticReceiptError,
     SAVERSSDSecondaryTier,
     SSDFaultInjector,
     _MAGIC,
@@ -113,6 +114,219 @@ def test_ssd_whole_block_roundtrip_and_restart(tmp_path):
     assert _wait(restarted, 2).success
     np.testing.assert_array_equal(rows[2], expected)
     restarted.shutdown()
+
+
+@pytest.mark.parametrize("persistence_mode", ["run", "restart"])
+def test_diagnostic_resident_receipt_transfers_same_lease_into_load(
+    tmp_path, persistence_mode
+):
+    rows = np.arange(4 * 128, dtype=np.uint8).reshape(4, 128)
+    expected = rows[0].copy()
+    key = _key(71)
+    tier = _tier(tmp_path, rows, persistence_mode=persistence_mode)
+    tier.submit_store(_job(1, key, 0, False))
+    assert _wait(tier, 1).success
+
+    receipt = tier.acquire_diagnostic_resident_receipt(
+        [key],
+        request_id="r2",
+        probe_nonce="probe",
+        pair_nonce="pair",
+        pair_index=1,
+    )
+    assert tier.stats()["diagnostic_receipt_count"] == 1
+    assert tier.stats()["active_key_ref_count"] == 1
+    rows[2].fill(0)
+
+    submission = tier.submit_load_with_diagnostic_receipt(
+        _job(2, key, 2, True),
+        receipt,
+    )
+
+    assert submission.lease_transferred
+    assert submission.executor_enqueued
+    assert tier.stats()["diagnostic_receipt_count"] == 0
+    assert tier.stats()["active_key_ref_count"] == 1
+    assert _wait(tier, 2).success
+    assert tier.stats()["active_key_ref_count"] == 0
+    np.testing.assert_array_equal(rows[2], expected)
+    tier.shutdown()
+
+    events = [
+        json.loads(line)
+        for path in (tmp_path / "metrics").glob("*.jsonl")
+        for line in path.read_text(encoding="utf-8").splitlines()
+    ]
+    acquired = [
+        event
+        for event in events
+        if event["event"] == "diagnostic_ssd_receipt_acquired"
+    ]
+    transferred = [
+        event
+        for event in events
+        if event["event"] == "diagnostic_ssd_receipt_transferred"
+    ]
+    assert acquired[-1]["receipt_id"] == receipt.receipt_id
+    assert acquired[-1]["read_lease_acquired"] is True
+    assert acquired[-1]["leased_key_count"] == 1
+    assert transferred[-1]["receipt_id"] == receipt.receipt_id
+    assert transferred[-1]["lease_transferred"] is True
+    assert transferred[-1]["executor_enqueued"] is True
+
+
+@pytest.mark.parametrize("persistence_mode", ["run", "restart"])
+def test_diagnostic_receipt_rejects_generation_change_without_load_or_leak(
+    tmp_path, persistence_mode
+):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    key = _key(72)
+    tier = _tier(tmp_path, rows, persistence_mode=persistence_mode)
+    tier.submit_store(_job(1, key, 0, False))
+    assert _wait(tier, 1).success
+    receipt = tier.acquire_diagnostic_resident_receipt(
+        [key],
+        request_id="r2",
+        probe_nonce="probe",
+        pair_nonce="pair",
+        pair_index=2,
+    )
+    with tier._lock:
+        tier._catalog[_key_text(key)].generation += 1
+    rows[2].fill(31)
+    before = rows[2].copy()
+
+    with pytest.raises(DiagnosticReceiptError, match="generation"):
+        tier.submit_load_with_diagnostic_receipt(
+            _job(2, key, 2, True),
+            receipt,
+        )
+
+    np.testing.assert_array_equal(rows[2], before)
+    assert tier.stats()["diagnostic_receipt_count"] == 0
+    assert tier.stats()["active_key_ref_count"] == 0
+    assert 2 not in tier._jobs
+    assert not tier.release_diagnostic_resident_receipt(
+        receipt, reason="duplicate-release"
+    )
+    tier.shutdown()
+
+
+@pytest.mark.parametrize("persistence_mode", ["run", "restart"])
+def test_diagnostic_queue_full_releases_consumed_receipt_immediately(
+    tmp_path, persistence_mode, monkeypatch
+):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    key = _key(75)
+    tier = _tier(tmp_path, rows, persistence_mode=persistence_mode)
+    tier.submit_store(_job(1, key, 0, False))
+    assert _wait(tier, 1).success
+    receipt = tier.acquire_diagnostic_resident_receipt(
+        [key],
+        request_id="r2",
+        probe_nonce="probe",
+        pair_nonce="pair",
+        pair_index=4,
+    )
+    rows[2].fill(37)
+    before = rows[2].copy()
+
+    def reject_batch(*_args, **_kwargs):
+        raise RuntimeError("queue full")
+
+    monkeypatch.setattr(tier._executor, "submit_batch", reject_batch)
+    submission = tier.submit_load_with_diagnostic_receipt(
+        _job(2, key, 2, True),
+        receipt,
+    )
+
+    assert not submission.lease_transferred
+    assert not submission.executor_enqueued
+    assert submission.failure_code == "queue_full"
+    np.testing.assert_array_equal(rows[2], before)
+    assert 2 not in tier._jobs
+    stats = tier.stats()
+    assert stats["diagnostic_receipt_count"] == 0
+    assert stats["active_key_ref_count"] == 0
+    assert stats["pending_read_bytes"] == 0
+    tier.shutdown()
+
+
+@pytest.mark.parametrize("persistence_mode", ["run", "restart"])
+@pytest.mark.parametrize("error_type", [MemoryError, ValueError])
+def test_diagnostic_submit_exception_rolls_back_pre_enqueue_ownership(
+    tmp_path, persistence_mode, error_type, monkeypatch
+):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    key = _key(76)
+    tier = _tier(tmp_path, rows, persistence_mode=persistence_mode)
+    tier.submit_store(_job(1, key, 0, False))
+    assert _wait(tier, 1).success
+    receipt = tier.acquire_diagnostic_resident_receipt(
+        [key],
+        request_id="r2",
+        probe_nonce="probe",
+        pair_nonce="pair",
+        pair_index=5,
+    )
+    rows[2].fill(41)
+    before = rows[2].copy()
+
+    def reject_batch(*_args, **_kwargs):
+        raise error_type("pre-enqueue failure")
+
+    monkeypatch.setattr(tier._executor, "submit_batch", reject_batch)
+    with pytest.raises(error_type, match="pre-enqueue failure"):
+        tier.submit_load_with_diagnostic_receipt(
+            _job(2, key, 2, True),
+            receipt,
+        )
+
+    np.testing.assert_array_equal(rows[2], before)
+    assert 2 not in tier._jobs
+    stats = tier.stats()
+    assert stats["diagnostic_receipt_count"] == 0
+    assert stats["active_key_ref_count"] == 0
+    assert stats["pending_read_jobs"] == 0
+    assert stats["pending_read_bytes"] == 0
+    assert stats["queued_read_blocks"] == 0
+    tier.shutdown()
+
+
+def test_diagnostic_receipt_acquisition_is_atomic_and_release_is_single_use(
+    tmp_path,
+):
+    rows = np.arange(4 * 64, dtype=np.uint8).reshape(4, 64)
+    key = _key(73)
+    missing = _key(74)
+    tier = _tier(tmp_path, rows)
+    tier.submit_store(_job(1, key, 0, False))
+    assert _wait(tier, 1).success
+
+    with pytest.raises(DiagnosticReceiptError, match="missing"):
+        tier.acquire_diagnostic_resident_receipt(
+            [key, missing],
+            request_id="atomic",
+            probe_nonce="probe",
+            pair_nonce="pair",
+            pair_index=3,
+        )
+    assert tier.stats()["active_key_ref_count"] == 0
+    receipt = tier.acquire_diagnostic_resident_receipt(
+        [key],
+        request_id="released",
+        probe_nonce="probe",
+        pair_nonce="pair",
+        pair_index=3,
+    )
+    assert tier.release_diagnostic_resident_receipt(
+        receipt, reason="test"
+    )
+    assert not tier.release_diagnostic_resident_receipt(
+        receipt, reason="duplicate"
+    )
+    assert tier.stats()["active_key_ref_count"] == 0
+    tier.shutdown()
 
 
 def test_policy_cost_uses_worker_latency_not_scheduler_poll_delay(

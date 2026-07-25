@@ -625,6 +625,54 @@ class _PrefixTier:
         pass
 
 
+class _DiagnosticPrefixTier(_PrefixTier):
+    def __init__(self, resident=(), max_pending=2, submit_error=None):
+        super().__init__(resident, max_pending)
+        self.receipts = []
+        self.outstanding_receipts = []
+        self.released_receipts = []
+        self.submit_error = submit_error
+
+    def acquire_diagnostic_resident_receipt(
+        self,
+        keys,
+        *,
+        request_id,
+        probe_nonce,
+        pair_nonce,
+        pair_index,
+    ):
+        receipt = SimpleNamespace(
+            receipt_id=f"receipt-{len(self.receipts) + 1}",
+            generation_digest="generation-digest",
+            keys=tuple(keys),
+            request_id=request_id,
+            probe_nonce=probe_nonce,
+            pair_nonce=pair_nonce,
+            pair_index=pair_index,
+        )
+        self.receipts.append(receipt)
+        self.outstanding_receipts.append(receipt)
+        return receipt
+
+    def release_diagnostic_resident_receipt(self, receipt, *, reason):
+        if receipt in self.outstanding_receipts:
+            self.outstanding_receipts.remove(receipt)
+        self.released_receipts.append((receipt, reason))
+        return True
+
+    def submit_load_with_diagnostic_receipt(self, metadata, receipt):
+        assert receipt is self.receipts[-1]
+        self.outstanding_receipts.remove(receipt)
+        if self.submit_error is not None:
+            raise self.submit_error("pre-enqueue failure")
+        self.jobs.append(metadata)
+        return SimpleNamespace(
+            lease_transferred=True,
+            executor_enqueued=True,
+        )
+
+
 def _lookup_manager(
     primary,
     tier=None,
@@ -659,6 +707,7 @@ def _lookup_manager(
     manager._promotion_key_jobs = {}
     manager._gpu_load_secondary_keys = {}
     manager._gpu_load_secondary_positions = {}
+    manager._diagnostic_candidates = {}
     manager._transfer_jobs = {}
     manager.secondary_tiers = [tier] if tier is not None else []
     manager._job_id_counter = 0
@@ -668,6 +717,112 @@ def _lookup_manager(
     manager.events = None
     manager._backing_mode = "eager"
     return manager
+
+
+def test_same_boundary_diagnostic_gate_attests_and_submits_ssd_only_prefix():
+    keys = [_key(17), _key(18)]
+    context = ReqContext("candidate")
+    primary = _PrefixPrimary(capacity=2)
+    tier = _DiagnosticPrefixTier(keys)
+    manager = _lookup_manager(primary, tier)
+    manager.bind_diagnostic_candidate(
+        request_id=context.req_id,
+        schema="saver.same-boundary-preload.v1",
+        probe_nonce="probe",
+        pair_nonce="pair",
+        pair_index=3,
+        gpu_local_tokens=0,
+        require_gpu_local_absent=True,
+    )
+
+    assert all(manager.lookup(key, context) is None for key in keys)
+    manager.on_schedule_end()
+
+    assert len(tier.receipts) == 1
+    assert tier.receipts[0].keys == tuple(keys)
+    assert len(tier.jobs) == 1
+    assert manager._promotion_plans["candidate"].diagnostic_receipts == {}
+    events = [event for event, _fields in manager._saver_metrics.events]
+    assert events.index("diagnostic_adapter_attested") < events.index(
+        "diagnostic_preload_gate_passed"
+    )
+    passed = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "diagnostic_preload_gate_passed"
+    )
+    assert passed["gpu_local_tokens"] == 0
+    assert passed["receipt_id"] == "receipt-1"
+    assert passed["logical_positions"] == [0, 1]
+    assert passed["key_position_pairs"] == [
+        {"key_id": f"{bytes([17]).hex() * 16}:g0", "logical_position": 0},
+        {"key_id": f"{bytes([18]).hex() * 16}:g0", "logical_position": 1},
+    ]
+
+
+def test_same_boundary_diagnostic_gate_rejects_local_gpu_tokens():
+    key = _key(19)
+    primary = _PrefixPrimary(capacity=1)
+    tier = _DiagnosticPrefixTier([key])
+    manager = _lookup_manager(primary, tier)
+
+    with pytest.raises(ValueError, match="gpu_local_tokens_present"):
+        manager.bind_diagnostic_candidate(
+            request_id="candidate-local",
+            schema="saver.same-boundary-preload.v1",
+            probe_nonce="probe",
+            pair_nonce="pair",
+            pair_index=4,
+            gpu_local_tokens=16,
+            require_gpu_local_absent=True,
+        )
+    manager.reject_diagnostic_candidate(
+        request_id="candidate-local",
+        reason="adapter_ValueError",
+    )
+
+    assert manager.lookup(key, ReqContext("candidate-local")) is False
+    assert tier.receipts == []
+    assert "candidate-local" in manager._promotion_bypass
+
+
+@pytest.mark.parametrize("error_type", [MemoryError, ValueError])
+def test_same_boundary_submit_exception_releases_all_manager_ownership(
+    error_type,
+):
+    key = _key(20)
+    context = ReqContext("candidate-submit-failure")
+    primary = _PrefixPrimary(capacity=1)
+    tier = _DiagnosticPrefixTier([key], submit_error=error_type)
+    manager = _lookup_manager(primary, tier)
+    manager.bind_diagnostic_candidate(
+        request_id=context.req_id,
+        schema="saver.same-boundary-preload.v1",
+        probe_nonce="probe",
+        pair_nonce="pair",
+        pair_index=6,
+        gpu_local_tokens=0,
+        require_gpu_local_absent=True,
+    )
+
+    assert manager.lookup(key, context) is None
+    manager.on_schedule_end()
+
+    assert key not in primary.state
+    assert manager._promotion_plans == {}
+    assert manager._transfer_jobs == {}
+    assert manager._promotion_job_tokens == {}
+    assert manager._promotion_key_jobs == {}
+    assert manager._promotion_reserved_refs == {}
+    assert tier.outstanding_receipts == []
+    assert tier.jobs == []
+    assert context.req_id in manager._promotion_bypass
+    failed = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_submit_failed"
+    ]
+    assert failed[-1]["error"] == error_type.__name__
 
 
 def test_promotion_scan_deduplication_has_linear_equality_work():
@@ -759,6 +914,16 @@ def test_tiering_reserves_complete_prefix_once_and_pins_until_gpu_prepare():
                 f"{bytes([23]).hex() * 16}:g0",
             ],
             "completed_logical_positions": [1, 2],
+            "key_position_pairs": [
+                {
+                    "key_id": f"{bytes([22]).hex() * 16}:g0",
+                    "logical_position": 1,
+                },
+                {
+                    "key_id": f"{bytes([23]).hex() * 16}:g0",
+                    "logical_position": 2,
+                },
+            ],
         }
     ]
     assert all(primary.pin_counts[key] == 0 for key in (ready, cold_a, cold_b))
@@ -1779,7 +1944,11 @@ def test_fifo_successors_preflight_heterogeneous_waits_without_reservation():
     primary = _PrefixPrimary(capacity=4)
     primary.fail_reservation = True
     tier = _PrefixTier(keys)
-    manager = _lookup_manager(primary, tier)
+    manager = _lookup_manager(
+        primary,
+        tier,
+        queue_safety_factor=1_000_000.0,
+    )
     manager._coordinator = HeterogeneousCoordinator()
     head = ReqContext("fifo-head-budget")
     low_benefit = ReqContext("fifo-low-benefit")

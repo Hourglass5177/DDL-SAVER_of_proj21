@@ -1187,6 +1187,39 @@ def test_offload_mode_uses_out_of_tree_spec_and_auto_mlt(tmp_path):
     assert extra["ssd_fault_mode"] == "error_after_publish"
 
 
+def test_same_boundary_diagnostic_server_uses_public_adapter_and_gate_config(tmp_path):
+    diagnostic_config = {
+        "diagnostic_gate_mode": "same-boundary-v1",
+        "diagnostic_probe_nonce": "probe-nonce",
+        "diagnostic_pair_nonce": "pair-nonce",
+        "diagnostic_pair_index": 0,
+        "diagnostic_expected_gpu_local_tokens": 0,
+    }
+    cmd = _build_server_cmd(
+        model="Qwen/Qwen3-1.7B",
+        model_path=None,
+        served_model_name="qwen3-1.7b",
+        port=18910,
+        max_model_len=1536,
+        gpu_util=0.65,
+        max_num_seqs=4,
+        connector_mode="saver-offload",
+        lmcache_cpu_gb=0.25,
+        wsl=False,
+        runtime_root=str(tmp_path),
+        saver_same_boundary_diagnostic=diagnostic_config,
+    )
+
+    config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
+    extra = config["kv_connector_extra_config"]
+    assert config["kv_connector"] == "SaverSameBoundaryOffloadingConnector"
+    assert config["kv_connector_module_path"] == (
+        "src.integration.vllm.offloading.diagnostic_connector"
+    )
+    assert {key: extra[key] for key in diagnostic_config} == diagnostic_config
+    assert extra["ssd_persistence_mode"] == "run"
+
+
 def test_offload_run_scoped_ssd_and_kv_dtype_forwarding(tmp_path):
     cmd = _build_server_cmd(
         model="Qwen/Qwen3-1.7B",

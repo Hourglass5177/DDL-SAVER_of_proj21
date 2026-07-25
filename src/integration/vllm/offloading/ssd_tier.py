@@ -208,6 +208,52 @@ class _CatalogEntry:
     checksum: str
     last_access_ns: int
     slot_index: int | None = None
+    # Process-local publication identity.  It is intentionally not persisted:
+    # restart reload itself is a new publication boundary.
+    generation: int = 0
+
+
+@dataclass(frozen=True)
+class _DiagnosticReceiptEntry:
+    key_id: str
+    generation: int
+    relpath: str
+    file_size: int
+    checksum: str
+    slot_index: int | None
+
+
+@dataclass(frozen=True)
+class DiagnosticResidentReceipt:
+    schema: str
+    receipt_id: str
+    request_id: str
+    probe_nonce: str
+    pair_nonce: str
+    pair_index: int
+    created_ns: int
+    entries: tuple[_DiagnosticReceiptEntry, ...]
+    generation_digest: str
+
+
+@dataclass(frozen=True)
+class DiagnosticLoadSubmission:
+    receipt_id: str
+    generation_digest: str
+    lease_transferred: bool
+    executor_enqueued: bool
+    failure_code: str = ""
+
+
+@dataclass(frozen=True)
+class _DiagnosticSubmitStatus:
+    lease_transferred: bool
+    executor_enqueued: bool
+    failure_code: str = ""
+
+
+class DiagnosticReceiptError(RuntimeError):
+    """Raised when an SSD residency receipt cannot be consumed atomically."""
 
 
 def _canonical_json(value: object) -> bytes:
@@ -411,6 +457,10 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
 
         self._active_keys: set[str] = set()
         self._active_key_refs: dict[str, int] = {}
+        self._next_catalog_generation = 0
+        self._next_diagnostic_receipt_id = 0
+        self._diagnostic_receipts: dict[str, DiagnosticResidentReceipt] = {}
+        self._diagnostic_receipt_by_request: dict[str, str] = {}
         self._pending_access_ns: dict[str, int] = {}
         self._catalog: OrderedDict[str, _CatalogEntry] = OrderedDict()
         self._used_bytes_cached = 0
@@ -799,19 +849,17 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             "SELECT key, relpath, file_size, payload_size, checksum, "
             "last_access_ns FROM blocks ORDER BY last_access_ns"
         )
-        self._catalog = OrderedDict(
-            (
-                str(key),
-                _CatalogEntry(
-                    relpath=str(relpath),
-                    file_size=int(file_size),
-                    payload_size=int(payload_size),
-                    checksum=str(checksum),
-                    last_access_ns=int(last_access_ns),
-                ),
+        catalog: OrderedDict[str, _CatalogEntry] = OrderedDict()
+        for key, relpath, file_size, payload_size, checksum, last_access_ns in rows:
+            catalog[str(key)] = _CatalogEntry(
+                relpath=str(relpath),
+                file_size=int(file_size),
+                payload_size=int(payload_size),
+                checksum=str(checksum),
+                last_access_ns=int(last_access_ns),
+                generation=self._new_catalog_generation_locked(),
             )
-            for key, relpath, file_size, payload_size, checksum, last_access_ns in rows
-        )
+        self._catalog = catalog
         self._used_bytes_cached = sum(
             entry.file_size for entry in self._catalog.values()
         )
@@ -831,9 +879,14 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 payload_size=int(payload_size),
                 checksum=str(checksum),
                 last_access_ns=int(last_access_ns),
+                generation=self._new_catalog_generation_locked(),
             )
             self._catalog[key] = entry
             self._used_bytes_cached += entry.file_size
+
+    def _new_catalog_generation_locked(self) -> int:
+        self._next_catalog_generation += 1
+        return self._next_catalog_generation
 
     def _remove_catalog_key_locked(self, key_text: str) -> _CatalogEntry | None:
         entry = self._catalog.pop(key_text, None)
@@ -902,6 +955,167 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 and retired_slot not in self._run_free_slots
             ):
                 self._run_free_slots.append(retired_slot)
+
+    def acquire_diagnostic_resident_receipt(
+        self,
+        keys: Iterable[OffloadKey],
+        *,
+        request_id: str,
+        probe_nonce: str,
+        pair_nonce: str,
+        pair_index: int,
+    ) -> DiagnosticResidentReceipt:
+        """Atomically attest current catalog generations and acquire their lease."""
+        key_list = list(keys)
+        key_ids = tuple(_key_text(key) for key in key_list)
+        if (
+            not key_ids
+            or len(set(key_ids)) != len(key_ids)
+            or not request_id
+            or not probe_nonce
+            or not pair_nonce
+            or isinstance(pair_index, bool)
+            or not isinstance(pair_index, int)
+        ):
+            raise DiagnosticReceiptError("invalid diagnostic receipt request")
+        with self._lock:
+            if request_id in self._diagnostic_receipt_by_request:
+                raise DiagnosticReceiptError(
+                    "request already owns a diagnostic receipt"
+                )
+            if len(self._diagnostic_receipts) >= self._max_pending_read_jobs:
+                raise DiagnosticReceiptError("diagnostic receipt limit exhausted")
+            missing = [key_id for key_id in key_ids if key_id not in self._catalog]
+            if missing:
+                raise DiagnosticReceiptError(
+                    f"diagnostic resident key missing: {missing[0]}"
+                )
+            entries = tuple(
+                _DiagnosticReceiptEntry(
+                    key_id=key_id,
+                    generation=self._catalog[key_id].generation,
+                    relpath=self._catalog[key_id].relpath,
+                    file_size=self._catalog[key_id].file_size,
+                    checksum=self._catalog[key_id].checksum,
+                    slot_index=self._catalog[key_id].slot_index,
+                )
+                for key_id in key_ids
+            )
+            generation_digest = hashlib.sha256(
+                _canonical_json(
+                    [
+                        {
+                            "key_id": entry.key_id,
+                            "generation": entry.generation,
+                            "relpath": entry.relpath,
+                            "file_size": entry.file_size,
+                            "checksum": entry.checksum,
+                            "slot_index": entry.slot_index,
+                        }
+                        for entry in entries
+                    ]
+                )
+            ).hexdigest()
+            self._next_diagnostic_receipt_id += 1
+            receipt = DiagnosticResidentReceipt(
+                schema="saver.same-boundary-preload.v1",
+                receipt_id=(
+                    f"{self._namespace_id}:r{self._next_diagnostic_receipt_id}"
+                ),
+                request_id=request_id,
+                probe_nonce=probe_nonce,
+                pair_nonce=pair_nonce,
+                pair_index=pair_index,
+                created_ns=time.monotonic_ns(),
+                entries=entries,
+                generation_digest=generation_digest,
+            )
+            self._hold_active_keys_locked(key_ids)
+            self._diagnostic_receipts[receipt.receipt_id] = receipt
+            self._diagnostic_receipt_by_request[request_id] = receipt.receipt_id
+        self._metrics.record(
+            "diagnostic_ssd_receipt_acquired",
+            success=True,
+            evidence_contract=receipt.schema,
+            request_id=request_id,
+            probe_nonce=probe_nonce,
+            pair_nonce=pair_nonce,
+            pair_index=pair_index,
+            receipt_id=receipt.receipt_id,
+            generation_digest=receipt.generation_digest,
+            read_lease_acquired=True,
+            leased_key_count=len(entries),
+            key_ids=list(key_ids),
+            generations=[entry.generation for entry in entries],
+        )
+        return receipt
+
+    def release_diagnostic_resident_receipt(
+        self,
+        receipt: DiagnosticResidentReceipt,
+        *,
+        reason: str,
+    ) -> bool:
+        with self._lock:
+            registered = self._diagnostic_receipts.get(receipt.receipt_id)
+            if registered != receipt:
+                return False
+            self._diagnostic_receipts.pop(receipt.receipt_id, None)
+            self._diagnostic_receipt_by_request.pop(receipt.request_id, None)
+            self._release_active_keys_locked(
+                entry.key_id for entry in receipt.entries
+            )
+        self._metrics.record(
+            "diagnostic_ssd_receipt_released",
+            success=True,
+            request_id=receipt.request_id,
+            probe_nonce=receipt.probe_nonce,
+            pair_nonce=receipt.pair_nonce,
+            pair_index=receipt.pair_index,
+            receipt_id=receipt.receipt_id,
+            generation_digest=receipt.generation_digest,
+            reason=reason,
+            key_ids=[entry.key_id for entry in receipt.entries],
+        )
+        return True
+
+    def _consume_diagnostic_receipt_locked(
+        self,
+        job_metadata: JobMetadata,
+        receipt: DiagnosticResidentReceipt,
+    ) -> tuple[str, ...]:
+        registered = self._diagnostic_receipts.get(receipt.receipt_id)
+        failure = ""
+        if registered != receipt:
+            raise DiagnosticReceiptError("unknown or already consumed receipt")
+        key_ids = tuple(_key_text(key) for key in job_metadata.keys)
+        if receipt.request_id != job_metadata.req_context.req_id:
+            failure = "request_mismatch"
+        elif key_ids != tuple(entry.key_id for entry in receipt.entries):
+            failure = "key_mismatch"
+        else:
+            for snapshot in receipt.entries:
+                current = self._catalog.get(snapshot.key_id)
+                if current is None:
+                    failure = "catalog_missing"
+                    break
+                if (
+                    current.generation != snapshot.generation
+                    or current.relpath != snapshot.relpath
+                    or current.file_size != snapshot.file_size
+                    or current.checksum != snapshot.checksum
+                    or current.slot_index != snapshot.slot_index
+                ):
+                    failure = "catalog_generation_changed"
+                    break
+        self._diagnostic_receipts.pop(receipt.receipt_id, None)
+        self._diagnostic_receipt_by_request.pop(receipt.request_id, None)
+        if failure:
+            self._release_active_keys_locked(
+                entry.key_id for entry in receipt.entries
+            )
+            raise DiagnosticReceiptError(failure)
+        return key_ids
 
     def _evict_for(self, required: int, protected: set[str]) -> tuple[bool, float]:
         started_ns = time.perf_counter_ns()
@@ -1223,6 +1437,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 self._fault_injector.trigger("error_after_publish")
                 with self._lock:
                     for key_text, entry in entries:
+                        entry.generation = self._new_catalog_generation_locked()
                         self._catalog[key_text] = entry
                         self._used_bytes_cached += entry.file_size
             except Exception as exc:
@@ -2105,18 +2320,29 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
     def _allocate_load_staging(size: int) -> bytearray:
         return bytearray(size)
 
-    def _submit_run_load(self, job_metadata: JobMetadata) -> None:
+    def _submit_run_load(
+        self,
+        job_metadata: JobMetadata,
+        diagnostic_receipt: DiagnosticResidentReceipt | None = None,
+    ) -> _DiagnosticSubmitStatus:
         origin = self._job_origin(job_metadata, "load")
         key_map = {_key_text(key): key for key in job_metadata.keys}
         key_texts = set(key_map)
         read_reservation = len(job_metadata.keys) * self._block_size
         index_started_ns = time.perf_counter_ns()
         with self._lock:
+            preclaimed = diagnostic_receipt is not None
+            if diagnostic_receipt is not None:
+                self._consume_diagnostic_receipt_locked(
+                    job_metadata, diagnostic_receipt
+                )
             if (
                 self._pending_job_count_locked("load") >= self._max_pending_read_jobs
                 or self._pending_read_bytes + read_reservation
                 > self._max_pending_read_bytes
             ):
+                if preclaimed:
+                    self._release_active_keys_locked(key_texts)
                 future: Future[_JobOutcome] = Future()
                 future.set_result(
                     _JobOutcome(
@@ -2134,9 +2360,15 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     start_ns=time.monotonic_ns(),
                     origin=origin,
                 )
-                return
+                return _DiagnosticSubmitStatus(
+                    lease_transferred=False,
+                    executor_enqueued=False,
+                    failure_code="read_budget_exhausted",
+                )
             missing = key_texts - self._catalog.keys()
             if missing:
+                if preclaimed:
+                    self._release_active_keys_locked(key_texts)
                 future = Future()
                 future.set_result(
                     _JobOutcome(
@@ -2161,7 +2393,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     start_ns=time.monotonic_ns(),
                     origin=origin,
                 )
-                return
+                return _DiagnosticSubmitStatus(
+                    lease_transferred=False,
+                    executor_enqueued=False,
+                    failure_code="index_miss",
+                )
             items = tuple(
                 (
                     key,
@@ -2172,7 +2408,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     job_metadata.keys, job_metadata.block_ids
                 )
             )
-            self._hold_active_keys_locked(key_texts)
+            if not preclaimed:
+                self._hold_active_keys_locked(key_texts)
             self._pending_read_bytes += read_reservation
         enqueued_ns = time.monotonic_ns()
         cancel_event = threading.Event()
@@ -2201,7 +2438,12 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     start_ns=time.monotonic_ns(),
                     origin=origin,
                 )
-            return
+            return _DiagnosticSubmitStatus(
+                lease_transferred=False,
+                executor_enqueued=False,
+                failure_code=self._failure_code(exc),
+            )
+        executor_enqueued = False
         try:
             stripes = self._stripe_assignments(items)
             completed = 0
@@ -2217,6 +2459,32 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             stripe_futures = self._executor.submit_batch(
                 "load", calls, job_id=job_metadata.job_id
             )
+            executor_enqueued = True
+        except Exception as exc:
+            if preclaimed:
+                with self._lock:
+                    self._release_active_keys_locked(key_texts)
+                    self._pending_read_bytes = max(
+                        0, self._pending_read_bytes - read_reservation
+                    )
+                if isinstance(exc, RuntimeError):
+                    return _DiagnosticSubmitStatus(
+                        lease_transferred=False,
+                        executor_enqueued=False,
+                        failure_code="queue_full",
+                    )
+                raise
+            if not isinstance(exc, RuntimeError):
+                raise
+            future = Future()
+            future.set_result(
+                _JobOutcome(
+                    success=False,
+                    attempted_blocks=len(job_metadata.keys),
+                    failure_code="queue_full",
+                )
+            )
+        else:
             future = self._combine_futures(
                 stripe_futures,
                 lambda results: self._finalize_run_load_stripes(
@@ -2226,15 +2494,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     enqueued_ns=enqueued_ns,
                     cancel_event=cancel_event,
                 ),
-            )
-        except RuntimeError:
-            future = Future()
-            future.set_result(
-                _JobOutcome(
-                    success=False,
-                    attempted_blocks=len(job_metadata.keys),
-                    failure_code="queue_full",
-                )
             )
         with self._lock:
             self._jobs[job_metadata.job_id] = _PendingJob(
@@ -2248,22 +2507,41 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 origin=origin,
                 cancel_event=cancel_event,
             )
+        return _DiagnosticSubmitStatus(
+            lease_transferred=True,
+            executor_enqueued=executor_enqueued,
+            failure_code="" if executor_enqueued else "queue_full",
+        )
 
     def submit_load(self, job_metadata: JobMetadata) -> None:
         if self._run_slab_enabled:
             self._submit_run_load(job_metadata)
             return
+        self._submit_restart_load(job_metadata)
+
+    def _submit_restart_load(
+        self,
+        job_metadata: JobMetadata,
+        diagnostic_receipt: DiagnosticResidentReceipt | None = None,
+    ) -> _DiagnosticSubmitStatus:
         origin = self._job_origin(job_metadata, "load")
         key_map = {_key_text(key): key for key in job_metadata.keys}
         key_texts = set(key_map)
         read_reservation = len(job_metadata.keys) * self._block_size
         index_started_ns = time.perf_counter_ns()
         with self._lock:
+            preclaimed = diagnostic_receipt is not None
+            if diagnostic_receipt is not None:
+                self._consume_diagnostic_receipt_locked(
+                    job_metadata, diagnostic_receipt
+                )
             if (
                 self._pending_job_count_locked("load") >= self._max_pending_read_jobs
                 or self._pending_read_bytes + read_reservation
                 > self._max_pending_read_bytes
             ):
+                if preclaimed:
+                    self._release_active_keys_locked(key_texts)
                 future: Future[_JobOutcome] = Future()
                 future.set_result(
                     _JobOutcome(
@@ -2283,7 +2561,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 )
                 if self._coordinator is not None:
                     self._coordinator.update_ssd_stats(self.stats())
-                return
+                return _DiagnosticSubmitStatus(
+                    lease_transferred=False,
+                    executor_enqueued=False,
+                    failure_code="read_budget_exhausted",
+                )
             rows = {
                 key_text: self._catalog[key_text].relpath
                 for key_text in key_texts
@@ -2291,6 +2573,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             }
             missing = key_texts - rows.keys()
             if missing:
+                if preclaimed:
+                    self._release_active_keys_locked(key_texts)
                 future = Future()
                 future.set_result(
                     _JobOutcome(
@@ -2317,14 +2601,20 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 )
                 if self._coordinator is not None:
                     self._coordinator.update_ssd_stats(self.stats())
-                return
-            self._hold_active_keys_locked(key_texts)
+                return _DiagnosticSubmitStatus(
+                    lease_transferred=False,
+                    executor_enqueued=False,
+                    failure_code="index_miss",
+                )
+            if not preclaimed:
+                self._hold_active_keys_locked(key_texts)
             self._pending_read_bytes += read_reservation
         enqueued_ns = time.monotonic_ns()
         index_lookup_us = (time.perf_counter_ns() - index_started_ns) / 1_000.0
         # A promotion is visible only as a complete logical prefix. Read into
         # one job-scoped staging area in every durability mode, then commit to
         # the primary slots only after every block passes validation.
+        executor_enqueued = False
         try:
             staging = self._allocate_load_staging(
                 len(job_metadata.keys) * self._block_size
@@ -2353,32 +2643,52 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     start_ns=time.monotonic_ns(),
                     origin=origin,
                 )
-            return
-        cancel_event = threading.Event()
-        calls = []
-        for index, (key, block_id) in enumerate(
-            zip(job_metadata.keys, job_metadata.block_ids)
-        ):
-            key_text = _key_text(key)
-            calls.append(
-                (
-                    self._load_block,
-                    (
-                        key,
-                        int(block_id),
-                        self._absolute_path(rows[key_text]),
-                        enqueued_ns,
-                        staging,
-                        index,
-                        cancel_event,
-                    ),
-                )
+            return _DiagnosticSubmitStatus(
+                lease_transferred=False,
+                executor_enqueued=False,
+                failure_code=self._failure_code(exc),
             )
+        cancel_event = threading.Event()
         try:
+            calls = []
+            for index, (key, block_id) in enumerate(
+                zip(job_metadata.keys, job_metadata.block_ids)
+            ):
+                key_text = _key_text(key)
+                calls.append(
+                    (
+                        self._load_block,
+                        (
+                            key,
+                            int(block_id),
+                            self._absolute_path(rows[key_text]),
+                            enqueued_ns,
+                            staging,
+                            index,
+                            cancel_event,
+                        ),
+                    )
+                )
             block_futures = self._executor.submit_batch(
                 "load", calls, job_id=job_metadata.job_id
             )
-        except RuntimeError:
+            executor_enqueued = True
+        except Exception as exc:
+            if preclaimed:
+                with self._lock:
+                    self._release_active_keys_locked(key_texts)
+                    self._pending_read_bytes = max(
+                        0, self._pending_read_bytes - read_reservation
+                    )
+                if isinstance(exc, RuntimeError):
+                    return _DiagnosticSubmitStatus(
+                        lease_transferred=False,
+                        executor_enqueued=False,
+                        failure_code="queue_full",
+                    )
+                raise
+            if not isinstance(exc, RuntimeError):
+                raise
             future = Future()
             future.set_result(
                 _JobOutcome(
@@ -2414,6 +2724,67 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             )
             if self._coordinator is not None:
                 self._coordinator.update_ssd_stats(self.stats())
+        return _DiagnosticSubmitStatus(
+            lease_transferred=True,
+            executor_enqueued=executor_enqueued,
+            failure_code="" if executor_enqueued else "queue_full",
+        )
+
+    def submit_load_with_diagnostic_receipt(
+        self,
+        job_metadata: JobMetadata,
+        receipt: DiagnosticResidentReceipt,
+    ) -> DiagnosticLoadSubmission:
+        """Consume a receipt and transfer its existing lease into one load."""
+        try:
+            status = (
+                self._submit_run_load(job_metadata, receipt)
+                if self._run_slab_enabled
+                else self._submit_restart_load(job_metadata, receipt)
+            )
+        except Exception as exc:
+            self._metrics.record(
+                "diagnostic_ssd_receipt_transferred",
+                success=False,
+                request_id=receipt.request_id,
+                probe_nonce=receipt.probe_nonce,
+                pair_nonce=receipt.pair_nonce,
+                pair_index=receipt.pair_index,
+                receipt_id=receipt.receipt_id,
+                generation_digest=receipt.generation_digest,
+                lease_transferred=False,
+                executor_enqueued=False,
+                failure_code=self._failure_code(exc),
+                key_ids=[entry.key_id for entry in receipt.entries],
+                job_id=job_metadata.job_id,
+            )
+            raise
+        submission = DiagnosticLoadSubmission(
+            receipt_id=receipt.receipt_id,
+            generation_digest=receipt.generation_digest,
+            lease_transferred=status.lease_transferred,
+            executor_enqueued=status.executor_enqueued,
+            failure_code=status.failure_code,
+        )
+        self._metrics.record(
+            "diagnostic_ssd_receipt_transferred",
+            success=(
+                submission.lease_transferred
+                and submission.executor_enqueued
+            ),
+            request_id=receipt.request_id,
+            probe_nonce=receipt.probe_nonce,
+            pair_nonce=receipt.pair_nonce,
+            pair_index=receipt.pair_index,
+            receipt_id=receipt.receipt_id,
+            generation_digest=receipt.generation_digest,
+            lease_transferred=submission.lease_transferred,
+            executor_enqueued=submission.executor_enqueued,
+            failure_code=submission.failure_code,
+            key_ids=[entry.key_id for entry in receipt.entries],
+            job_id=job_metadata.job_id,
+        )
+        return submission
 
     def cancel_load(self, job_id: int) -> CancelDisposition:
         """Cancel queued load blocks; running I/O remains terminally polled."""
@@ -2758,6 +3129,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 "active_read_ref_count": active_read_refs,
                 "active_write_key_count": len(active_write_keys),
                 "active_write_ref_count": active_write_refs,
+                "diagnostic_receipt_count": len(self._diagnostic_receipts),
+                "diagnostic_receipt_key_count": sum(
+                    len(receipt.entries)
+                    for receipt in self._diagnostic_receipts.values()
+                ),
                 "persistence_mode": self._persistence_mode,
                 "backend": (
                     "run-slab-v1"
@@ -2773,6 +3149,12 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         # A diagnostic queue barrier must never keep the executor alive during
         # normal runner cleanup or an interrupted gate.
         self._fault_injector.release_queue_saturation()
+        with self._lock:
+            diagnostic_receipts = tuple(self._diagnostic_receipts.values())
+        for receipt in diagnostic_receipts:
+            self.release_diagnostic_resident_receipt(
+                receipt, reason="shutdown"
+            )
         self._executor.shutdown(wait=True)
         list(self.get_finished_jobs())
         with self._lock:
