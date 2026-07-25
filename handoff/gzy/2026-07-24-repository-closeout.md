@@ -547,3 +547,75 @@ detached clean `1b2af61`，无活动vLLM/SAVER/competition runner。
    receipt及pair-isolated server/run/SSD root，并补严格正反例和独立审计。
 
 未经选择不得把第二条路径视为已授权，也不得重跑现有失败、增加SSD容量、pair或seed。
+
+## 2026-07-26 scheduler内前置门禁书面Go
+
+用户已明确允许把门禁时点定义为“candidate进入scheduler后、SSD load/GPU transfer尚未
+开始”，并继续实现、聚焦测试和独立审计。本次Go的唯一实现范围是：
+
+- diagnostic-only公开connector adapter取得vLLM直接GPU本地命中边界；
+- 将run/pair nonce、stable request ID、target key和logical position绑定到manager；
+- SSD在同一锁临界区验证当前catalog generation并取得read lease，门禁事件必须先于物理
+  SSD读取和GPU传输；
+- 两个pair分别使用独立server、run ID、metrics shards和run-scoped SSD root，最终合并为
+  一个不可形成性能claim的正确性报告；
+- 缺失、错型、nonce/key/position/generation不一致、GPU仍命中、SSD不resident、lease失败、
+  事件顺序错误或输出不一致全部fail closed。
+
+不修改vLLM源码，不增加容量、pair或seed；正式goodput、容量搜索、完整消融、最终矩阵、
+顺序平衡、多seed和SLO边界继续冻结。本轮实现前`gzy`/`origin/gzy`为`0f4cfa4`，
+`develop`/`origin/develop`为`21c2246`，工作树除本次两份状态文档外无未知修改。
+
+## 2026-07-26 本地前置门禁实现与独立审计闭合
+
+代码/测试检查点为`d0ec06d`（`feat(runtime): 增加 same-boundary 前置正确性门禁`）。
+该提交完成：
+
+1. 新增公开边界
+   `src.integration.vllm.offloading.diagnostic_connector.
+   SaverSameBoundaryOffloadingConnector`。只有candidate携带严格
+   `saver.same-boundary-preload.v1`合同时，才在上游lookup前把scheduler直接GPU-local
+   tokens绑定到SAVER manager；普通请求原样委托上游connector。
+2. Manager在SSD executor submit前要求GPU-local tokens为0、primary无ready/pending、
+   无shared flight且完整prefix只来自同一SSD tier；通过事件显式绑定request、nonce、
+   receipt、物理key和`key_position_pairs`。
+3. SSD catalog增加不持久化的进程内generation。resident receipt在同锁内快照
+   generation/locator/checksum/slot并取得现有active-key read lease，提交时单次复核并把
+   同一lease转交给真实load job；不改SQLite/file schema、codec或allocator身份。
+4. Diagnostic queue-full及pre-enqueue `MemoryError`/`ValueError`会即时释放receipt lease、
+   回退pending read bytes且不留下orphan job；manager同时释放CPU reservation、promotion
+   ref和transfer job。普通submit路径语义不变。
+5. 两个trace pair严格按`start → replay → stop → raw validate`分别运行，各自使用独立
+   server、run ID、runtime、metrics和run-scoped SSD root；pair 0失败不启动pair 1。
+6. Raw oracle按run/request envelope、probe/pair nonce、receipt/digest、物理key、
+   transfer job、logical position和严格事件顺序串联完整SSD→GPU链；伪造
+   `key_position_pairs`、错nonce/receipt/job、lease/enqueue失败以及同身份
+   `diagnostic_preload_gate_failed`冲突terminal均fail closed。
+
+稳定工作树验证：
+
+```text
+python -m pytest tests/test_saver/test_diagnostic_connector.py \
+  tests/test_saver/test_offloading_policy.py \
+  tests/test_saver/test_offloading_ssd_tier.py \
+  tests/test_saver/test_trace_pair_diagnostic.py \
+  tests/test_saver/test_saver_bench_model_args.py -q
+346 passed
+
+python scripts/check_module_boundaries.py
+module boundaries: passed
+python scripts/check_repository_hygiene.py
+repository hygiene: passed
+python -m compileall -q src experiments scripts tests/test_saver
+git diff --check
+```
+
+独立tester最初发现queue-full即时释放与key-position物理集合绑定缺口；独立auditor随后发现
+非`RuntimeError` pre-enqueue异常泄漏和冲突gate-failed raw false-accept。四项均已加入
+run/restart或raw伪造反例并闭合；auditor最终结论为无剩余代码级阻断。
+
+本地证据不能替代真实服务验证。尚未运行真实Qwen3-4B/GPU diagnostic，也未验证新adapter
+在原生服务中的GPU-local absence、真实SSD→GPU链和停服后raw shard；当前不得形成真实服务
+正确性或性能claim。提交/推送文档检查点后等待明确云端执行指令；若继续，只能从新tip建立
+clean detached worktree并运行一次两pair隔离的最小原生diagnostic。正式goodput、容量搜索、
+完整消融、最终矩阵、顺序平衡、多seed和SLO边界继续冻结。

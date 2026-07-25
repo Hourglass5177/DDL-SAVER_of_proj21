@@ -368,6 +368,32 @@ SSD在同一锁临界区产生带generation的resident receipt并取得read leas
 独立server/run/SSD root。该路径需要受保护的adapter/manager/SSD只读观测改动和新的正反例
 审计，不能在当前字面合同下擅自实施。
 
+2026-07-26用户已书面允许按上述scheduler内、SSD load/GPU transfer前的时点设置门禁，并
+继续局部实现、聚焦测试和独立审计。本次Go只覆盖diagnostic-only公开connector adapter、
+request/pair nonce与直接GPU本地边界绑定、SSD同锁resident/read-lease receipt、
+pair-isolated server/run/SSD root及其fail-closed正反例；不解冻正式goodput、容量搜索、
+完整消融、最终矩阵、顺序平衡、多seed或SLO边界。
+
+本地实现检查点为`d0ec06d`。该提交没有修改vLLM源码、codec或SSD持久化schema：
+
+- diagnostic-only公开adapter在上游offloading lookup前绑定scheduler直接传入的GPU-local
+  token边界；未标记请求保持上游路径；
+- manager只对携带严格schema/run-pair nonce的candidate启用SSD-only前置门禁，并在任何
+  SSD executor submit和GPU transfer前绑定request、receipt、物理key及logical position；
+- SSD在同锁临界区复核进程内catalog generation/locator/checksum/slot并取得现有active-key
+  read lease，receipt单次消费；queue-full、`MemoryError`、`ValueError`、取消和shutdown
+  均有显式释放反例；
+- 两个pair改为独立server、run ID、runtime/metrics和run-scoped SSD root；pair 0停服并
+  读取raw shard验证通过后才会启动pair 1；
+- raw oracle严格串联adapter、receipt、gate、transfer job、`ssd_load_complete`和
+  `promotion_gpu_load_completed`，并拒绝冲突gate-failed terminal及伪造key-position映射。
+
+稳定树组合聚焦回归为`346 passed`；module boundaries、repository hygiene、compileall和
+`git diff --check`通过。独立tester复核通过；独立auditor发现并推动闭合了非
+`RuntimeError` pre-enqueue lease/预算泄漏与冲突gate-failed raw false-accept，最终结论为
+无剩余代码级阻断。尚未运行真实Qwen3-4B/GPU diagnostic，因此不能宣称真实GPU-local
+absence、SSD→GPU因果链或服务正确性已通过，更不能形成性能结论。
+
 ### P2：最终矩阵及以后
 
 - 正式四项指标：KV物理命中率、平均访问延迟、有效上下文扩展、SLO约束最大goodput增幅。
@@ -382,11 +408,14 @@ SSD在同一锁临界区产生带generation的resident receipt并取得read leas
 的same-boundary fail-closed runner合同及`4f0d647`本地probe候选均已完成。2026-07-24书面
 Go只解冻可审计的per-request same-boundary correctness probe；修正资源后的唯一原生
 diagnostic已因第二组没有SSD→GPU causal path而按合同停止。2026-07-25按新任务继续后，
-只读审计证明pair-isolated runner仍无法在HTTP candidate发送前权威观测GPU absence，因此
-当前唯一任务停在合同选择：保持字面门禁则明确`blocked/unavailable`且不发送candidate；
-若书面把门禁点改为scheduler内、SSD load前，才实现diagnostic adapter、原子SSD receipt及
-pair isolation。获得该选择前不修改受保护状态机、不增加容量、pair或seed，也不启动新的
-云端probe、顺序平衡、SLO边界、正式goodput、容量搜索、完整消融或跨connector矩阵。
+只读审计证明pair-isolated runner仍无法在HTTP candidate发送前权威观测GPU absence。
+2026-07-26用户已把门禁点书面定义为scheduler内、SSD load/GPU transfer前；本地实现、
+346项组合聚焦回归、tester复核和auditor独立审计已在代码检查点`d0ec06d`闭合且不重做。
+当前唯一任务是在提交/推送文档检查点后等待明确的云端执行指令；若继续，下一步只能在该
+代码检查点之后的clean detached worktree上运行一次Qwen3-4B、两pair隔离的最小原生
+diagnostic。任一GPU边界、nonce、request/key/position、SSD generation/lease、事件时序、
+输出或资源合同无法闭合即停止，不增加容量、pair或seed，也不启动顺序平衡、SLO边界、
+正式goodput、容量搜索、完整消融或跨connector矩阵。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
 `/root/proj21-same-boundary-1b2af61`。两次失败工件分别为
