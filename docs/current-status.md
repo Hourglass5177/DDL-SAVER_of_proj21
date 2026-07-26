@@ -1,8 +1,9 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-25，当前分支`gzy`、工作树干净；本轮开始时`gzy`和
-> `origin/gzy`均为`ab6c3dd`，`develop`和`origin/develop`均为`21c2246`，两组引用不再
-> 宣称同步。当前代码检查点为`ec027e9`，原生合并资格绑定`db87c70`，场景trace v3代码
+> 最后核对：2026-07-26，本轮文档更新前当前分支`gzy`、工作树干净；`gzy`、
+> `origin/gzy`、`develop`和`origin/develop`均为
+> `d22b2a1551056c035ebdea86c00704e85e8ea52e`。same-boundary前置门禁代码检查点为
+> `d0ec06d`，本次原生停止点绑定`d22b2a1`；原生合并资格绑定`db87c70`，场景trace v3代码
 > 候选起点为`15e6b3b`。
 > 本文是项目动态状态的唯一权威入口。
 > 运行结论仍绑定各自代码提交和原始工件；后续纯文档提交不自动继承新的系统证据。
@@ -332,6 +333,61 @@ snapshot，因此只删除精确目录
 33 GiB、使用率42%→35%。Qwen3-4B snapshot、Python环境、全部当前权威证据、clean
 worktree和原脏树均未改动；没有继续删除用途或证据身份不明确的目录。
 
+### 3.14 `d22b2a1`原生same-boundary前置门禁停止点
+
+用户明确要求开始云端原生验证后，先在RTX 4090 24 GiB、driver 595.58.03、12 CPU
+cgroup、90 GiB memory cgroup、vLLM 0.23.0、LMCache 0.4.7和真实Qwen3-4B snapshot上完成
+只读盘点。原`/root/autodl-tmp/proj21`继续保持`5a1727a`及全部未知修改；本轮只新建
+detached clean worktree`/root/proj21-same-boundary-d22b2a1`。真实tokenizer重算继续确认
+480请求v3 low-pressure trace SHA`30295e86...`、manifest SHA`4dd8fe0c...`，两组RAG与
+code-scan exact pair均为4096 tokens；云端同提交组合聚焦回归为`346 passed`。
+
+随后只运行一次固定资源的原生diagnostic：Qwen3-4B、context 4096、output 32、
+CPU 1.5 GiB、每pair独立4 GiB run-mode SSD root、MLT off，且没有传入持久化
+`--saver-ssd-root`。pair 0按门禁失败后立即停止，pair 1从未启动，没有重跑或修改容量、
+pair、seed：
+
+- primer为0 cached tokens，GPU-resident reference为4096 cached tokens；candidate成功
+  返回32 tokens但cached tokens为0。三者输出SHA均为
+  `f56e56bdc962dcf505d3f326fc65aead692fae1910d986815f54465d3b14b294`，SSE重解析、
+  请求和输出长度检查通过，因此不是模型输出错误；
+- scheduler adapter在`1785043392251634830 ns`权威记录
+  `gpu_local_tokens=0`；manager随后在任何SSD load/GPU transfer前以
+  `not_ssd_only_same_boundary`拒绝。失败事件绑定完整256-key candidate prefix；
+- 这256个target key在门禁前都已出现成功`ssd_store_complete`，没有
+  resource/policy-skipped；从256条candidate lookup重建可见91个块仍为CPU primary ready，
+  其余165个落在SSD/missing侧。当前合并failure code没有直接拆出二者，也不能证明165个在
+  门禁时仍全部resident。当前pressure合同没有把完整目标prefix变成SSD-only，不得把
+  “曾发布SSD副本”误写成“当前只能从SSD恢复”；
+- 没有resident receipt、gate-passed、SSD load或GPU promotion事件，candidate按合同全量
+  重算。终态snapshot的owner、flight、job、reservation、secondary refs和pending read
+  bytes全部为0，共享mmap清理无错误，最终只读进程盘点也没有活动vLLM/SAVER进程；但server
+  shutdown日志记录一次强制终止剩余owned进程及一个由`resource_tracker`清理的semaphore
+  警告，因此只能确认SAVER内部状态无泄漏，不能声称OS级关机绝对无残留；
+- 顶层report另暴露一个fail-closed报告缺陷：真实
+  `_finalize_saver_same_boundary_diagnostic`结果没有顶层`pair_index`，但pair-isolated
+  orchestrator用该字段计算`two_pairs_completed`和逐pair检查。现有隔离测试的fake finalizer
+  人工补了该字段，未覆盖真实组合；这会遮蔽嵌套根因，并使未来两个pair都物理通过时仍无法
+  通过顶层汇总，但不会制造假阳性。顶层`run_status`还只保留隔离检查，把真实
+  `not_ssd_only_same_boundary`折叠为`two_pairs_completed, pair_runs_independent`，下次修复
+  必须同时保留结构化首个失败pair和内层failure code。
+
+失败工件保留在`/root/same-boundary-probe-d22b2a1`。`MANIFEST.sha256`的15项全部校验通过；
+核心SHA为：
+
+- `trace_pair_diagnostic.json`：
+  `6f70d18da25e7a3dfc1f05e2caa2ad10109d2810b50aa1a93727af91e3f6e1ef`
+- `MANIFEST.sha256`：
+  `afb4cbf02835d3c654da392c9b85ddbe19e51730e763860964e59ffbadf89269`
+- `run_status.json`：
+  `65f19e8db96ffe3935f920aa39613bcdafc7efe0375a4b0afb7998538302322b`
+
+本次只证明新adapter/manager门禁在真实服务中正确拒绝了不满足SSD-only前提的candidate；
+没有取得SSD→GPU same-boundary因果链，也没有性能结论。下一步不得直接重跑：先局部修复
+真实finalizer的`pair_index`合同和相应集成反例，再让pressure/遥测在不增加容量、pair或
+seed的前提下可审计地闭合“完整目标prefix已离开CPU但仍在SSD”。完成聚焦测试与独立审计后，
+仍需新的明确云端执行指令才能再运行。
+
 ## 4. 未完成与已知风险
 
 ### P0：本轮物理分叉校准阻断
@@ -411,17 +467,19 @@ diagnostic已因第二组没有SSD→GPU causal path而按合同停止。2026-07
 只读审计证明pair-isolated runner仍无法在HTTP candidate发送前权威观测GPU absence。
 2026-07-26用户已把门禁点书面定义为scheduler内、SSD load/GPU transfer前；本地实现、
 346项组合聚焦回归、tester复核和auditor独立审计已在代码检查点`d0ec06d`闭合且不重做。
-当前唯一任务是在提交/推送文档检查点后等待明确的云端执行指令；若继续，下一步只能在该
-代码检查点之后的clean detached worktree上运行一次Qwen3-4B、两pair隔离的最小原生
-diagnostic。任一GPU边界、nonce、request/key/position、SSD generation/lease、事件时序、
-输出或资源合同无法闭合即停止，不增加容量、pair或seed，也不启动顺序平衡、SLO边界、
-正式goodput、容量搜索、完整消融或跨connector矩阵。
+`d22b2a1`上的唯一一次原生diagnostic已经因pair 0不满足SSD-only前提而按合同停止；pair 1
+没有启动。当前唯一任务是冻结失败工件并等待明确的局部修复指令。若继续，第一步只能在本地
+修复真实finalizer的`pair_index`汇总合同，并重新设计/观测既定资源内的pressure，使candidate
+前完整目标prefix已离开CPU但仍在SSD；先做聚焦正反例和独立审计，未经新的明确云端执行指令
+不得重跑。仍不增加容量、pair或seed，也不启动顺序平衡、SLO边界、正式goodput、容量搜索、
+完整消融或跨connector矩阵。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
-`/root/proj21-same-boundary-1b2af61`。两次失败工件分别为
-`/root/same-boundary-probe-581a7b8`和`/root/same-boundary-probe-1b2af61`；第二次可再生
-SSD scratch已在保留report后删除。数据盘约余29.1 GiB、root overlay约余15.7 GiB，没有
-活动vLLM/SAVER进程。既有原生资格工件与汇总位于
+`/root/proj21-same-boundary-d22b2a1`。三次失败工件分别为
+`/root/same-boundary-probe-581a7b8`、`/root/same-boundary-probe-1b2af61`和
+`/root/same-boundary-probe-d22b2a1`；本次为保留完整MANIFEST而保留pair 0的run-mode slab。
+结束后数据盘约余33 GiB、root overlay约余12 GiB，没有活动vLLM/SAVER进程。既有原生资格
+工件与汇总位于
 `/root/autodl-tmp/proj21-evidence/persistence-v3-db87c70-20260724-184259/`及root上的
 shared/partial/MLT run-scoped目录；低压力trace和策略配对位于
 `/root/proj21-v3-low-pressure-db87c70/`和`/root/proj21-policy-pair-v3-db87c70/`。

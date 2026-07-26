@@ -619,3 +619,94 @@ run/restart或raw伪造反例并闭合；auditor最终结论为无剩余代码�
 正确性或性能claim。提交/推送文档检查点后等待明确云端执行指令；若继续，只能从新tip建立
 clean detached worktree并运行一次两pair隔离的最小原生diagnostic。正式goodput、容量搜索、
 完整消融、最终矩阵、顺序平衡、多seed和SLO边界继续冻结。
+
+## `d22b2a1`原生same-boundary门禁失败与停止
+
+用户于2026-07-26明确要求开始云端原生验证。本轮先确认本地
+`gzy`/`origin/gzy`/`develop`/`origin/develop`均为
+`d22b2a1551056c035ebdea86c00704e85e8ea52e`且工作树干净。云端原
+`/root/autodl-tmp/proj21`仍为`5a1727a`并保留全部未知修改；只fetch当前提交并新建
+detached clean worktree`/root/proj21-same-boundary-d22b2a1`，没有reset、clean、stash或
+覆盖原树。进程级Git credential cache在fetch后立即退出并删除。
+
+原生环境和输入身份：
+
+- RTX 4090 24 GiB，driver 595.58.03；CPU cgroup为12 cores，memory cgroup为90 GiB；
+- Python 3.12.13、PyTorch 2.11.0+cu130、vLLM 0.23.0、LMCache 0.4.7、
+  Transformers 5.12.1；
+- Qwen3-4B snapshot revision`1cfa9a7208912126459214e8b04321603b3df60c`，
+  runtime tokenizer为`Qwen2Tokenizer`；
+- v3 low-pressure trace为480请求，trace SHA
+  `30295e863a41ee63014524fcbd58296346f1fb5eed7da11e31636b7f79d60b45`，
+  manifest SHA
+  `4dd8fe0c3fe2970aee340df694c0d5c4bde465b1a926c5c7394cb3a479298978`；
+- 固定pair为RAG`trace-00000/trace-00001`和code-scan
+  `trace-00336/trace-00337`，两组prompt均由真实tokenizer复核为4096 tokens；
+- 云端同提交组合聚焦回归为`346 passed in 19.54s`，没有重复740项全量。
+
+唯一一次运行继续使用context 4096、output 32、CPU 1.5 GiB、SSD 4.0 GiB、MLT off和
+固定pair/seed。新runner拒绝持久`--saver-ssd-root`，因此本次每pair使用独立server、run ID、
+metrics和run-mode SSD root。pair 0失败后立即停止，pair 1没有启动，也没有通过加容量、
+pressure、pair或seed重跑。
+
+pair 0的原始事实：
+
+- primer/reference/candidate都成功返回32 output tokens；cached tokens分别为0/4096/0；
+  三者output SHA均为
+  `f56e56bdc962dcf505d3f326fc65aead692fae1910d986815f54465d3b14b294`，
+  SSE重解析、长度和输出一致性检查通过；
+- `1785043392251634830 ns`的`diagnostic_adapter_attested`成功绑定当前run、request、
+  probe/pair nonce并记录`gpu_local_tokens=0`；
+- `1785043392265185072 ns`的`diagnostic_preload_gate_failed`以
+  `failure_code=not_ssd_only_same_boundary`在SSD executor submit和GPU transfer前拒绝
+  candidate，绑定256个target key；
+- 门禁前这256个target key均已成功`ssd_store_complete`，没有resource/policy-skipped，
+  但从256条candidate lookup重建可见91个块仍为CPU primary ready，其余165个落在
+  SSD/missing侧；当前合并failure code没有直接拆出二者，也不能证明165个在门禁时仍全部
+  resident。当前pressure没有建立“完整prefix只在SSD”的物理前提；
+- 没有`diagnostic_ssd_receipt_acquired`、`diagnostic_preload_gate_passed`、
+  `ssd_load_complete`或`promotion_gpu_load_completed`，candidate为全量重算，不能形成
+  same-boundary SSD→GPU证据；
+- 后续同request scheduler callback因已有failed binding记录一次
+  `adapter_ValueError`，它发生在上述manager gate失败之后，不是第一根因；
+- request_finished终态snapshot中active plan/waiter/flight/transfer job/reserved ref、
+  secondary active ref和pending read bytes均为0；shared mmap精确删除且无错误；runner结束
+  后无活动vLLM/SAVER进程。server shutdown日志同时记录一次强制终止剩余owned进程及一个
+  由`resource_tracker`清理的semaphore警告，因此只能确认SAVER内部状态无泄漏，不能声称
+  OS级关机绝对无残留。
+
+报告还暴露一个独立的fail-closed缺陷：
+`_finalize_saver_same_boundary_diagnostic`真实返回值缺顶层`pair_index`，而
+`_run_saver_same_boundary_pair_isolated_diagnostic`按该字段计算完成pair和逐pair检查。现有
+隔离测试用fake finalizer人为返回`pair_index`，没有覆盖真实组合。因此本次顶层只显示
+`two_pairs_completed`和`pair_runs_independent`失败、nested pair index为`null`，真实
+`not_ssd_only_same_boundary`根因只能在嵌套检查和raw事件中看到；即使未来两个pair物理通过，
+当前顶层汇总仍会产生假阴性。该问题不会把失败误报为通过，但下次运行前必须修复并补真实
+finalizer→isolated orchestrator集成回归；`run_status`也必须保留结构化首个失败pair和内层
+failure code，不能继续只暴露隔离层检查。
+
+失败工件：
+
+```text
+/root/same-boundary-probe-d22b2a1/
+trace_pair_diagnostic.json SHA256:
+6f70d18da25e7a3dfc1f05e2caa2ad10109d2810b50aa1a93727af91e3f6e1ef
+MANIFEST.sha256 SHA256:
+afb4cbf02835d3c654da392c9b85ddbe19e51730e763860964e59ffbadf89269
+run_status.json SHA256:
+65f19e8db96ffe3935f920aa39613bcdafc7efe0375a4b0afb7998538302322b
+```
+
+`MANIFEST.sha256`共15项并已完整`sha256sum -c`通过。为保持失败工件自包含，pair 0的
+run-mode slab没有删除；结束时root overlay约余12 GiB、数据盘约余33 GiB。
+
+当前唯一任务是冻结该停止点并等待明确的局部修复指令。若继续，先在本地：
+
+1. 给真实finalizer结果补权威`pair_index`，增加不使用fake finalizer的组合正反例；
+2. 把`not_ssd_only_same_boundary`遥测拆分为CPU ready、pending、shared-flight、
+   secondary missing等可审计计数；
+3. 在不增加容量、pair或seed的前提下修正pressure/生命周期，使完整目标prefix在candidate
+   scheduler lookup前已离开CPU但仍完整resident于SSD。
+
+完成聚焦测试和独立审计后仍不得自动重跑云端。正式goodput、容量搜索、完整消融、最终矩阵、
+顺序平衡、多seed和SLO边界继续冻结。
