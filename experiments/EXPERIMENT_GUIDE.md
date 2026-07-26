@@ -265,9 +265,8 @@ phase恢复，而不是只报告Ghost hit。
 当前为No-Go。解冻最终矩阵前必须：
 
 - `db87c70`的单GPU最小功能资格、场景特有v3和一次可解释物理分叉校准已经完成，不重复；
-- `4f0d647`已实现per-request same-boundary diagnostic producer并通过本地聚焦测试和独立
-  审计；仍须在clean原生环境取得真实GPU-resident reference、SSD→GPU promotion及稳定原始
-  工件，证据不可用、失败或缺失时立即停止；
+- `c947811`已在clean原生环境闭合两个固定pair的GPU-resident reference、SSD→GPU promotion、
+  输出一致性及稳定原始工件；该资格不覆盖普通480 replay或性能；
 - 通过后再完成顺序平衡、多seed和SLO边界策略配对；
 - 代表性定点没有未解释结构性退化；
 - 指标、资源、正确性和公平合同稳定。

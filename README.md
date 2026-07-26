@@ -100,7 +100,8 @@ native是正确行为，不能报告为MLT。native handler fallback也不等于
 | promotion固定约30秒等待修复 | `7b2dcd3`，含`a30b155` | 480/480；queue p95 1.198 ms；物理三级恢复保留 |
 | online/LRU配对入口 | `c0c57ce` | 合同通过；物理结果相同，未证明在线收益 |
 | v3、persistence、shared/partial与MLT合并资格 | `db87c70` | Qwen3-4B单GPU最小资格通过；一次策略校准有物理分叉但无收益结论 |
-| 正式point同边界正确性门禁 | `ec027e9` | 缺失、失败或错误证据立即停止；权威probe仍未实现 |
+| 正式point同边界正确性门禁 | `ec027e9` | 缺失、失败或错误证据立即停止；producer随后在`c947811`闭合 |
+| per-request same-boundary正确性 | `c947811` | 两个固定pair的真实SSD→GPU链、逐请求归属和输出一致性通过；不是性能结论 |
 
 本地和原生Linux在`c0c57ce`均为`720 passed`。测试计数只绑定该提交，单元测试不能证明真实
 三级恢复、持久性或性能收益。详细数字和工件见[当前状态](docs/current-status.md)及
@@ -139,8 +140,9 @@ runner保留带manifest、SHA256、tokenizer/LCP、arrival、phase、tenant、�
 当前v3候选把RAG、多轮对话、Agent、代码扫描、多租户和冷热迁移实现为六个不同状态机，
 并保存层级prefix lineage、逐请求逻辑eligible LCP来源、working-set epoch和分段arrival。
 `db87c70`已用真实Qwen3-4B tokenizer/KV geometry完成物化、最小原生资格和一次低压力
-online/LRU校准，并观察到6个state cell物理恢复分叉。它仍不是正式性能trace：缺少
-per-request same-boundary payload oracle、顺序平衡、多seed和SLO边界证据。
+online/LRU校准，并观察到6个state cell物理恢复分叉。`c947811`另用两个固定pair闭合了
+per-request same-boundary正确性资格，但普通480 replay仍没有逐请求同边界oracle；
+顺序平衡、多seed和SLO边界也未完成，因此v3仍不是正式性能trace。
 
 ## 7. 快速开始
 
@@ -191,10 +193,9 @@ smoke只证明启动和基本正确性。三级恢复必须使用压力workload�
 
 ## 8. 当前开发顺序
 
-1. 当前保持No-Go并冻结现有`ec027e9`代码与`db87c70`原生证据，不重复已完成资格。
-2. 只有书面Go后，先实现并验证per-request same-boundary payload correctness probe；不可用
-   或失败立即停止。
-3. 前述门禁通过后，才做顺序平衡、多seed和SLO边界正式策略配对。
+1. 当前保持No-Go并冻结`c947811`原生same-boundary资格与`db87c70`合并资格，不重复。
+2. 只有新的书面Go后，才做最小固定资源性能/开销定点；正确性、身份或资源门禁失败立即停止。
+3. 定点有可解释物理收益后，才做顺序平衡、多seed和SLO边界正式策略配对。
 4. 新一轮书面Go/No-Go通过后，才解冻四项指标、系统开销、容量和跨connector矩阵。
 5. 再扩展在线压缩、多模型、GPU能力和拓扑。
 6. 三人共同完成可视化、PPT、视频、答辩、AI披露和第三方归属。

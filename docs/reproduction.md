@@ -320,8 +320,8 @@ Git只提交代码、测试、简洁报告和handoff，不提交大日志。结�
   crash-phase及after-publish orphan的跨重启reconciliation仍没有runner-owned hook。普通
   三运行中的事件/索引/文件账本对账只是accounting reconciliation，不能替代前述故障注入。
 - v2场景机制只保留历史兼容；v3已用真实Qwen3-4B tokenizer/KV geometry完成单GPU最小
-  原生资格和一次物理分叉校准，但仍缺per-request same-boundary correctness、顺序平衡、
-  多seed和SLO边界。
+  原生资格和一次物理分叉校准；`c947811`另闭合两个固定pair的per-request same-boundary
+  correctness。普通480 replay仍缺逐请求同边界oracle，也缺顺序平衡、多seed和SLO边界。
 - 在线策略尚未证明优于LRU，压缩尚未在线接入。
 - 最终性能、容量、四项指标和系统开销矩阵继续冻结。
 

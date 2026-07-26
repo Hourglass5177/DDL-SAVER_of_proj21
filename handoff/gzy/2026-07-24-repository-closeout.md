@@ -845,3 +845,37 @@ semaphore的警告；外层runner-owned clean和无残留可采信，但不得�
 
 同步完成不构成新的实验Go。当前唯一任务仍是冻结证据并等待用户新的明确任务；正式goodput、
 容量搜索、完整消融、最终矩阵、顺序平衡、多seed和SLO边界继续冻结。
+
+## 2026-07-26 赛题对齐与测试精简检查点
+
+用户要求以proj21赛题为唯一目标复盘项目、Codex开发方式和881项测试。行动前
+`gzy`、`origin/gzy`、`develop`、`origin/develop`均为`5576991`，工作树干净；本轮没有修改
+生产代码、云端工作树或实验工件。
+
+结论：
+
+- 项目没有偏离GPU/CPU/SSD三级KV管理、透明vLLM集成和自适应策略方向；
+- 数据正确性和工程质量证据强，但性能30%、系统开销20%、通用性20%仍缺正式比赛证据；
+- 当前只资格化Qwen3-4B、4096 tokens、单NVIDIA GPU、单KV group；8192+、多模型/硬件、
+  online优于LRU和默认快传输均未证明；
+- same-boundary之后继续扩大proof runner、失败枚举和动态文档的边际收益已经过低，应冻结；
+- 详细报告为
+  [`docs/analysis/2026-07-26-contest-alignment-and-test-audit.md`](../../docs/analysis/2026-07-26-contest-alignment-and-test-audit.md)。
+
+测试精简范围只涉及低风险样例和runner纯转发：
+
+```text
+原集合：881项
+新集合：786项（-95，-10.8%）
+受影响八文件：145 passed in 22.35s
+完整新集合：786 passed in 43.47s
+```
+
+未删除SSD事务、promotion/shared-flight/partial-prefix、persistence、native fault、
+same-boundary物理链或正式指标fail-closed核心测试。独立审计发现并纠正了精简过头的
+runner/检查器合同：以8项聚焦回归保留基线禁用APC、request ID、LMCache指标、
+service-gate隔离、策略标注、同盘工件移动及边界/hygiene规则族；没有生产代码变化。
+最终独立只读审计为`NO-BLOCK`，独立collect-only确认786项和受影响八文件145项。当前唯一
+任务恢复为
+冻结证据并等待新的书面性能Go。获得Go后先做固定trace/资源/SLO的最小4096/8192性能和系统
+开销定点；不直接启动正式goodput搜索、容量搜索、完整消融或最终矩阵。

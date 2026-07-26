@@ -243,10 +243,13 @@ catalog、tokenizer或LCP字段变化后验证结果与实际回放工件脱钩�
   可归属物理恢复分叉，但不证明策略收益。
 - `ec027e9`：正式point对per-request same-boundary正确性证据fail closed；当前runner不会把
   cross-boundary digest或专项资格冒充本次480请求的payload oracle。
+- `c947811`：两个固定pair在真实Qwen3-4B服务中闭合GPU-resident reference、
+  SSD-only receipt、SSD→GPU promotion和输出一致性；该资格不覆盖普通480 replay或性能。
 
 当前没有正式性能、有效上下文扩展、吞吐增幅、在线压缩、多模型、多KV group或多GPU/TP/PP
-结论。v2只具备历史结构/身份/连通性合同；v3已闭合单GPU原生最小资格和一次开发期物理分叉
-校准，但仍缺权威same-boundary probe、顺序平衡、多seed和SLO边界，不能升级为正式性能trace。
+结论。v2只具备历史结构/身份/连通性合同；v3已闭合单GPU最小资格、一次开发期物理分叉校准
+和两个固定pair的same-boundary正确性，但普通480 replay仍没有逐请求同边界oracle，也缺
+顺序平衡、多seed和SLO边界，不能升级为正式性能trace。
 
 ## 第三方边界
 

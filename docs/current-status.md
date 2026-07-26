@@ -585,6 +585,22 @@ SSD 4 GiB、MLT off。
 所在tip，推送`gzy`与`develop`并切回`gzy`核对四个引用一致。同步不解冻任何正式性能实验，
 当前唯一任务仍是冻结证据并等待新的明确任务。
 
+2026-07-26用户进一步要求严格重读赛题、系统审计项目与Codex开发方式，并精简明显低价值的
+单元测试。本轮没有修改生产代码或云端工件。审计结论是：透明三级数据面方向正确，工程质量
+和正确性证据较强；但赛题70%的性能、系统开销和通用性权重仍缺正式证据，继续扩张proof
+runner和失败枚举的边际收益已过低。详细结论见
+[赛题对齐与测试精简审计](analysis/2026-07-26-contest-alignment-and-test-audit.md)。
+
+测试精简不使用无法审计的“15%出错概率”，而按是否唯一保护比赛核心状态机、是否对应历史
+真实回归、是否只是重复样例/纯转发判断。SSD、promotion、shared-flight、partial-prefix、
+persistence、native fault、same-boundary和正式指标fail-closed核心测试保持不动；离线量化
+排列、FTRL/Ghost getter、marker元测试、边界脚本重复负例及benchmark旧CLI/纯转发被合并或
+删除。独立审计后又以表驱动方式恢复了基线禁用APC、request ID、LMCache指标、
+service-gate隔离、同盘工件移动和检查器规则族等唯一合同。主集合从881项降为786项；受影响
+八文件145 passed，完整新集合786 passed，最终独立只读审计为`NO-BLOCK`。当前唯一
+任务再次恢复为冻结证据并等待新的书面性能Go；获得Go后先做最小固定资源的4096/8192性能与
+系统开销定点，不直接启动完整矩阵。
+
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
 `/root/proj21-same-boundary-c947811`。本次正例工件为
 `/root/autodl-tmp/same-boundary-probe-c947811`；三次历史失败工件分别为
@@ -598,9 +614,9 @@ shared/partial/MLT run-scoped目录；低压力trace和策略配对位于
 
 ## 6. 暂停项与停止条件
 
-本轮书面Go只覆盖same-boundary correctness probe的实现与聚焦验证。最终跨connector矩阵、
-正式goodput边界、容量搜索、完整消融和比赛性能结论继续冻结；开发阶段只做能定位根因、
-验证本轮修复或阻止该正确性合同回归的最小高信息量测试。
+既有书面Go只覆盖same-boundary correctness probe，现已闭合。最终跨connector矩阵、正式
+goodput边界、容量搜索、完整消融和比赛性能结论继续冻结；新的性能/开销定点也需书面Go。
+开发阶段只做能定位根因、验证本轮修复或阻止核心合同回归的最小高信息量测试。
 
 立即停止当前实验并保留工件的条件：
 

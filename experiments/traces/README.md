@@ -21,9 +21,9 @@ pressure合同，runner必须用实际tokenizer重算全部证据。六场景的
 group/family/parent/tenant/session等值关系，不能用标签改名冒充不同机制。
 
 当前v3已通过本地确定性/变异/loader聚焦测试，并在`db87c70`使用真实Qwen3-4B tokenizer、
-实际KV geometry和固定资源完成单GPU最小资格及一次online/LRU物理分叉校准。它仍不是正式
-性能trace：当前480 replay缺per-request same-boundary payload oracle，也没有顺序平衡、
-多seed或SLO边界证据。
+实际KV geometry和固定资源完成单GPU最小资格及一次online/LRU物理分叉校准。`c947811`
+另以两个固定pair闭合same-boundary正确性，但当前480 replay本身仍缺逐请求同边界oracle，
+也没有顺序平衡、多seed或SLO边界证据，因此仍不是正式性能trace。
 
 ## 必须保留的工件字段
 

@@ -131,8 +131,9 @@ partial-prefix和MLT off/auto/on最小合并资格。真实crash-phase/orphan跨
 ### B. Trace与策略校准
 
 场景特有v3已用真实Qwen3-4B tokenizer/KV geometry物化并完成一次固定顺序校准，观察到
-可归属物理恢复分叉，但尚无策略收益结论。书面Go后先补per-request same-boundary payload
-correctness；通过后才进入顺序平衡、多seed和SLO边界。
+可归属物理恢复分叉，但尚无策略收益结论。`c947811`已用两个固定pair闭合per-request
+same-boundary payload correctness；新的书面Go后先做最小固定资源性能/开销定点，有可解释
+物理收益后才进入顺序平衡、多seed和SLO边界。
 
 ### C. 策略/压缩开发
 
@@ -165,6 +166,7 @@ correctness；通过后才进入顺序平衡、多seed和SLO边界。
 进入最终系统性测试前必须满足：
 
 - 已知P0/P1数据层错误闭合；
+- 两个固定pair的same-boundary正确性资格已闭合，普通正式point仍须逐点fail closed；
 - 最终候选的正常、restart、故障、并发、partial和传输资格稳定；
 - CPU/GPU/SSD队列、内存、promotion和后台任务有界；
 - 代表性定点无未解释结构性退化；

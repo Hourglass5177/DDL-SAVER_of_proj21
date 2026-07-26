@@ -13,14 +13,11 @@ import src.integration.vllm.saver_workload as saver_workload
 from src.runtime.saver_bench import (
     _build_server_cmd,
     _finalize_run_artifacts,
-    _load_config,
     _model_params,
     _prepare_single_result_dir,
-    _resolve_model_path,
     _required_active_gpu_blocks,
     _resolve_run_git_identity,
     _run_workload_phases,
-    _served_model_name,
     _single_result_dir,
     _validate_functional_evidence,
     _write_single_result,
@@ -559,35 +556,6 @@ def test_service_gate_rejects_an_uncontrolled_policy_mode(
         saver_bench._validate_service_gate_evidence_args(args)
 
 
-@pytest.mark.parametrize(
-    ("connector_mode", "ablation", "expected"),
-    [
-        ("saver-offload", None, "saver"),
-        ("saver-offload", "no_ghost_ftrl", "lru"),
-        ("lmcache-cpu", None, None),
-    ],
-)
-def test_effective_policy_mode_is_explicit_and_saver_offload_only(
-    connector_mode, ablation, expected
-):
-    assert saver_bench._effective_policy_mode(connector_mode, ablation) == expected
-
-
-def test_single_result_config_records_ablation_and_effective_policy_mode():
-    assert saver_bench._single_result_policy_config(
-        SimpleNamespace(connector_mode="saver-offload", ablation="no_ghost_ftrl")
-    ) == {
-        "ablation": "no_ghost_ftrl",
-        "effective_policy_mode": "lru",
-    }
-    assert saver_bench._single_result_policy_config(
-        SimpleNamespace(connector_mode="lmcache-cpu", ablation=None)
-    ) == {
-        "ablation": None,
-        "effective_policy_mode": None,
-    }
-
-
 def test_partial_prefix_service_gate_reserves_exact_reference_cpu_blocks():
     args = SimpleNamespace(
         service_gate_evidence=True,
@@ -792,41 +760,6 @@ def test_load_cancel_diagnostic_rejects_unqualified_combinations(
         )
 
 
-def test_all_ssd_fault_injection_results_are_diagnostic_only():
-    claim = saver_bench._single_result_claim_status(
-        SimpleNamespace(
-            service_gate_evidence=False,
-            workload="tier_stress",
-            saver_ssd_fault_mode="enospc_before_write",
-        )
-    )
-
-    assert claim["diagnostic_only"] is True
-    assert claim["performance_claim_eligible"] is False
-    assert "fault-injection" in claim["performance_claim_ineligible_reason"]
-
-
-@pytest.mark.parametrize(
-    "fault_mode", ["short_write_after_partial", "queue_saturation"]
-)
-def test_cli_accepts_new_service_safe_ssd_fault_modes(monkeypatch, fault_mode):
-    monkeypatch.setattr(
-        saver_bench.sys,
-        "argv",
-        [
-            "saver_bench.py",
-            "--config",
-            "configs/benchmark.yaml",
-            "--saver-ssd-fault-mode",
-            fault_mode,
-        ],
-    )
-
-    args = saver_bench._parse_args()
-
-    assert args.saver_ssd_fault_mode == fault_mode
-
-
 @pytest.mark.parametrize(
     "fault_mode",
     [
@@ -851,18 +784,6 @@ def test_store_fault_diagnostic_requires_the_qualified_tier_stress_gate(
     args.metrics_mode = "diagnostic"
     args.trace_pair_diagnostic = True
     with pytest.raises(SystemExit, match="cannot be combined"):
-        saver_bench._validate_service_gate_evidence_args(args)
-
-
-@pytest.mark.parametrize("workload", ["shared_flight", "partial_prefix"])
-def test_service_gate_workloads_cannot_enter_normal_measurement(workload):
-    args = SimpleNamespace(
-        service_gate_evidence=False,
-        service_gate_block_tokens=16,
-        workload=workload,
-    )
-
-    with pytest.raises(SystemExit, match="requires --service-gate-evidence"):
         saver_bench._validate_service_gate_evidence_args(args)
 
 
@@ -1082,39 +1003,6 @@ def test_working_set_validation_requires_matching_cache_boundaries(monkeypatch):
     assert result["validation"]["cache_boundary_mismatch_indices"] == [0]
 
 
-def test_default_benchmark_config_uses_primary_offload_path():
-    config = _load_config("configs/benchmark.yaml")
-
-    assert config["defaults"]["connector_mode"] == "saver-offload"
-    assert "matrix" not in config
-    assert "final_matrix" not in config
-    assert "quick" not in config
-
-
-@pytest.mark.parametrize(
-    "retired_flag",
-    [
-        "--matrix",
-        "--final-matrix",
-        "--compression-matrix",
-        "--quick",
-        "--tag",
-        "--compression",
-        "--compression-config",
-    ],
-)
-def test_runner_rejects_retired_batch_or_tag_flags(monkeypatch, retired_flag):
-    argv = ["saver_bench.py", retired_flag]
-    if retired_flag in {"--tag", "--compression-config"}:
-        argv.append("legacy")
-    monkeypatch.setattr(sys, "argv", argv)
-
-    with pytest.raises(SystemExit) as error:
-        saver_bench._parse_args()
-
-    assert error.value.code == 2
-
-
 def test_external_reuse_still_requires_full_active_gpu_context():
     assert _required_active_gpu_blocks(1024, 16) == 67
     assert _required_active_gpu_blocks(1025, 1) == 67
@@ -1141,52 +1029,6 @@ def test_pressure_workload_can_use_explicit_cross_mode_gpu_budget():
     assert [len(p.prompts) for p in workload_a.phases] == [
         len(p.prompts) for p in workload_b.phases
     ]
-
-
-def test_resolve_model_path_prefers_cli_path():
-    args = SimpleNamespace(
-        model="Meta/Llama-3-8B",
-        model_path="/models/llama3",
-        _cfg={"model": "Qwen/Qwen3-4B", "model_path": "/models/qwen"},
-    )
-
-    assert _resolve_model_path(args) == "/models/llama3"
-
-
-def test_resolve_model_path_supports_config_mapping():
-    args = SimpleNamespace(
-        model="Qwen/Qwen3-4B",
-        model_path=None,
-        _cfg={
-            "model": "Qwen/Qwen3-4B",
-            "model_paths": {"Qwen/Qwen3-4B": "/models/qwen3-4b"},
-        },
-    )
-
-    assert _resolve_model_path(args) == "/models/qwen3-4b"
-
-
-def test_served_model_name_defaults_to_safe_model_basename():
-    args = SimpleNamespace(
-        model="Qwen/Qwen3-4B",
-        model_path="/models/qwen3",
-        served_model_name=None,
-        _cfg={},
-    )
-
-    assert _served_model_name(args) == "qwen3-4b"
-
-
-def test_model_params_match_hf_cache_snapshot_path():
-    params = _model_params(
-        "Qwen/Qwen3-4B",
-        model_path="/cache/models--Qwen--Qwen3-4B/snapshots/abc123",
-    )
-
-    assert params["model_mib"] == 8192
-    assert params["head_dim"] == 128
-    assert params["bytes_per_token"] == 147456
-    assert params["geometry_source"] == "builtin_fallback"
 
 
 def test_model_params_prefers_served_local_geometry_over_stale_yaml(monkeypatch):
@@ -1233,128 +1075,6 @@ def test_unknown_model_geometry_fails_instead_of_using_unrelated_fallback():
     with pytest.raises(ValueError, match="Unknown model geometry"):
         _model_params("unknown/vendor-model-without-local-config")
 
-
-def test_server_command_uses_load_path_and_served_name():
-    cmd = _build_server_cmd(
-        model="Qwen/Qwen3-4B",
-        model_path="/models/qwen3-4b",
-        served_model_name="qwen-local",
-        port=18910,
-        max_model_len=1536,
-        gpu_util=0.65,
-        max_num_seqs=4,
-        connector_mode="native",
-        lmcache_cpu_gb=1.5,
-        wsl=False,
-    )
-
-    assert "--model" in cmd
-    assert cmd[cmd.index("--model") + 1] == "/models/qwen3-4b"
-    assert cmd[cmd.index("--served-model-name") + 1] == "qwen-local"
-    assert "--enable-prefix-caching" not in cmd
-    assert "--no-enable-prefix-caching" in cmd
-
-
-def test_server_command_disables_chunked_prefill_only_when_requested():
-    common = dict(
-        model="Qwen/Qwen3-4B",
-        model_path="/models/qwen3-4b",
-        served_model_name="qwen-local",
-        port=18910,
-        max_model_len=1536,
-        gpu_util=0.65,
-        max_num_seqs=4,
-        connector_mode="native",
-        lmcache_cpu_gb=1.5,
-        wsl=False,
-    )
-
-    default = _build_server_cmd(**common)
-    diagnostic = _build_server_cmd(**common, disable_chunked_prefill=True)
-
-    assert "--no-enable-chunked-prefill" not in default
-    assert "--no-enable-chunked-prefill" in diagnostic
-
-
-def test_server_command_enables_request_id_headers_only_for_diagnostic():
-    common = dict(
-        model="Qwen/Qwen3-4B",
-        model_path="/models/qwen3-4b",
-        served_model_name="qwen-local",
-        port=18910,
-        max_model_len=1536,
-        gpu_util=0.65,
-        max_num_seqs=4,
-        connector_mode="native",
-        lmcache_cpu_gb=1.5,
-        wsl=False,
-    )
-
-    normal = _build_server_cmd(**common)
-    diagnostic = _build_server_cmd(**common, enable_request_id_headers=True)
-
-    assert "--enable-request-id-headers" not in normal
-    assert "--enable-request-id-headers" in diagnostic
-
-
-def test_server_command_passes_attention_backend_only_when_requested():
-    common = dict(
-        model="Qwen/Qwen3-4B",
-        model_path="/models/qwen3-4b",
-        served_model_name="qwen-local",
-        port=18910,
-        max_model_len=1536,
-        gpu_util=0.65,
-        max_num_seqs=4,
-        connector_mode="native",
-        lmcache_cpu_gb=1.5,
-        wsl=False,
-    )
-
-    normal = _build_server_cmd(**common)
-    diagnostic = _build_server_cmd(
-        **common, diagnostic_attention_backend="TRITON_ATTN"
-    )
-
-    assert "--attention-backend" not in normal
-    assert diagnostic[diagnostic.index("--attention-backend") + 1] == "TRITON_ATTN"
-
-
-def test_lmcache_command_enables_run_scoped_internal_metrics_ports():
-    cmd = _build_server_cmd(
-        model="Qwen/Qwen3-4B",
-        model_path="/models/qwen3-4b",
-        served_model_name="qwen-local",
-        port=18910,
-        max_model_len=1536,
-        gpu_util=0.65,
-        max_num_seqs=4,
-        connector_mode="lmcache-cpu",
-        lmcache_cpu_gb=1.5,
-        wsl=False,
-    )
-    config = json.loads(cmd[cmd.index("--kv-transfer-config") + 1])
-    extra = config["kv_connector_extra_config"]
-
-    assert extra["lmcache.internal_api_server_enabled"] is True
-    assert extra["lmcache.internal_api_server_host"] == "127.0.0.1"
-    assert extra["lmcache.internal_api_server_port_start"] == 19910
-
-
-@pytest.mark.parametrize("legacy_alias", ["saver", "saver-v2", "saver-v2-legacy"])
-def test_ambiguous_legacy_connector_aliases_are_not_public_cli(
-    monkeypatch, legacy_alias
-):
-    monkeypatch.setattr(
-        saver_bench.sys,
-        "argv",
-        ["saver_bench.py", "--connector-mode", legacy_alias],
-    )
-
-    with pytest.raises(SystemExit) as error:
-        saver_bench._parse_args()
-
-    assert error.value.code == 2
 
 def test_offload_mode_uses_out_of_tree_spec_and_auto_mlt(tmp_path):
     cmd = _build_server_cmd(
@@ -1586,49 +1306,6 @@ def test_offload_run_scoped_ssd_and_kv_dtype_forwarding(tmp_path):
     assert cmd[cmd.index("--kv-cache-dtype") + 1] == "bfloat16"
 
 
-@pytest.mark.parametrize(
-    ("field", "message"),
-    [
-        ("promotion_queue_hard_timeout_s", "--promotion-queue-hard-timeout-s"),
-        ("promotion_queue_safety_factor", "--promotion-queue-safety-factor"),
-        ("promotion_max_waiters", "--promotion-max-waiters"),
-    ],
-)
-def test_saver_bench_rejects_nonpositive_promotion_queue_controls(field, message):
-    args = SimpleNamespace(
-        promotion_queue_hard_timeout_s=1.0,
-        promotion_queue_safety_factor=2.0,
-        promotion_max_waiters=64,
-    )
-    setattr(args, field, 0)
-
-    with pytest.raises(SystemExit, match=message):
-        saver_bench._validate_promotion_queue_args(args)
-
-
-def test_offload_mlt_alias_forces_on_and_ablation_forces_off(tmp_path):
-    common = dict(
-        model="Qwen/Qwen3-1.7B",
-        model_path=None,
-        served_model_name="qwen3-1.7b",
-        port=18910,
-        max_model_len=1536,
-        gpu_util=0.65,
-        max_num_seqs=4,
-        connector_mode="saver-offload",
-        lmcache_cpu_gb=0.25,
-        wsl=False,
-        runtime_root=str(tmp_path),
-    )
-    enabled = _build_server_cmd(**common, enable_mlt=True)
-    config = json.loads(enabled[enabled.index("--kv-transfer-config") + 1])
-    assert config["kv_connector_extra_config"]["mlt_mode"] == "on"
-
-    disabled = _build_server_cmd(**common, enable_mlt=True, ablation="no_mlt")
-    config = json.loads(disabled[disabled.index("--kv-transfer-config") + 1])
-    assert config["kv_connector_extra_config"]["mlt_mode"] == "off"
-
-
 def test_vllm_cpu_offload_baseline_uses_upstream_spec():
     cmd = _build_server_cmd(
         model="Qwen/Qwen3-1.7B",
@@ -1832,23 +1509,6 @@ def test_recovery_workloads_reference_gpu_replay_before_pressure(workload):
     assert names.index("reference") < next(
         i for i, phase in enumerate(workload.phases) if phase.validate_output
     )
-
-
-def test_wsl_server_command_passes_model_explicitly():
-    cmd = _build_server_cmd(
-        model="Qwen/Qwen3-1.7B",
-        model_path="/models/qwen3-1.7b",
-        served_model_name="qwen-local",
-        port=18910,
-        max_model_len=1536,
-        gpu_util=0.65,
-        max_num_seqs=4,
-        connector_mode="native",
-        lmcache_cpu_gb=1.5,
-        wsl=True,
-    )
-
-    assert cmd[cmd.index("--model") + 1] == "/models/qwen3-1.7b"
 
 
 def test_single_result_uses_explicit_output_dir_and_writes_json(tmp_path):
@@ -2402,51 +2062,6 @@ def test_cleanup_gpu_preserves_concurrent_same_pid_reregistration(
     assert json.loads(registry.read_text(encoding="utf-8")) == [new_entry]
 
 
-def test_finalize_moves_large_metrics_within_same_filesystem(tmp_path):
-    runtime = tmp_path / "runtime-move"
-    metrics = runtime / "metrics"
-    metrics.mkdir(parents=True)
-    (metrics / "events.jsonl").write_text("event\n", encoding="utf-8")
-    args = SimpleNamespace(
-        output_dir=str(tmp_path / "artifacts-move"),
-        model="Qwen/Qwen3-1.7B",
-        context_len=1024,
-        gpu_memory_utilization=0.65,
-        _runtime_root=str(runtime),
-    )
-
-    manifest = _finalize_run_artifacts(args, status="passed")
-
-    assert not metrics.exists()
-    assert (manifest.parent / "raw_metrics" / "events.jsonl").is_file()
-
-
-def test_single_result_default_path_is_model_and_config_specific():
-    args = SimpleNamespace(
-        output_dir="",
-        model="Qwen/Qwen3-1.7B",
-        context_len=1024,
-        gpu_memory_utilization=0.65,
-    )
-
-    first = _single_result_dir(args)
-    second = _single_result_dir(args)
-    other = _single_result_dir(
-        SimpleNamespace(
-            output_dir="",
-            model="Qwen/Qwen3-1.7B",
-            context_len=1024,
-            gpu_memory_utilization=0.65,
-        )
-    )
-
-    assert first.as_posix().startswith(
-        "experiments/results/Qwen-Qwen3-1.7B_1024_0.65_"
-    )
-    assert first == second
-    assert first != other
-
-
 def test_prepare_output_dir_rejects_existing_artifacts_without_modifying_them(
     tmp_path,
 ):
@@ -2685,3 +2300,82 @@ def test_mlt_evidence_gate_rejects_mixed_transfer_engines(direction):
         _validate_functional_evidence(args, result)
 
     assert expected in result["functional_evidence_gate"]["failed_predicates"]
+
+
+def test_server_commands_preserve_baseline_identity_and_lmcache_metrics_contracts():
+    common = dict(
+        model="Qwen/Qwen3-4B",
+        model_path="/models/qwen3-4b",
+        served_model_name="qwen-local",
+        port=18910,
+        max_model_len=1536,
+        gpu_util=0.65,
+        max_num_seqs=4,
+        lmcache_cpu_gb=1.5,
+        wsl=False,
+    )
+
+    native = _build_server_cmd(
+        **common,
+        connector_mode="native",
+        enable_request_id_headers=True,
+    )
+    assert "--no-enable-prefix-caching" in native
+    assert "--enable-request-id-headers" in native
+
+    lmcache = _build_server_cmd(**common, connector_mode="lmcache-cpu")
+    config = json.loads(lmcache[lmcache.index("--kv-transfer-config") + 1])
+    extra = config["kv_connector_extra_config"]
+    assert extra["lmcache.internal_api_server_enabled"] is True
+    assert extra["lmcache.internal_api_server_host"] == "127.0.0.1"
+    assert extra["lmcache.internal_api_server_port_start"] == 19910
+
+
+@pytest.mark.parametrize("workload", ["shared_flight", "partial_prefix"])
+def test_service_gate_workloads_require_explicit_diagnostic_flag(workload):
+    args = SimpleNamespace(
+        service_gate_evidence=False,
+        service_gate_block_tokens=16,
+        workload=workload,
+    )
+
+    with pytest.raises(SystemExit, match="requires --service-gate-evidence"):
+        saver_bench._validate_service_gate_evidence_args(args)
+
+
+def test_policy_mode_is_explicit_in_single_result_producer():
+    cases = [
+        ("saver-offload", None, "saver"),
+        ("saver-offload", "no_ghost_ftrl", "lru"),
+        ("lmcache-cpu", None, None),
+    ]
+    for connector_mode, ablation, expected in cases:
+        assert saver_bench._effective_policy_mode(connector_mode, ablation) == expected
+        assert saver_bench._single_result_policy_config(
+            SimpleNamespace(
+                connector_mode=connector_mode,
+                ablation=ablation,
+            )
+        ) == {
+            "ablation": ablation,
+            "effective_policy_mode": expected,
+        }
+
+
+def test_finalize_moves_large_metrics_within_same_filesystem(tmp_path):
+    runtime = tmp_path / "runtime-move"
+    metrics = runtime / "metrics"
+    metrics.mkdir(parents=True)
+    (metrics / "events.jsonl").write_text("event\n", encoding="utf-8")
+    args = SimpleNamespace(
+        output_dir=str(tmp_path / "artifacts-move"),
+        model="Qwen/Qwen3-1.7B",
+        context_len=1024,
+        gpu_memory_utilization=0.65,
+        _runtime_root=str(runtime),
+    )
+
+    manifest = _finalize_run_artifacts(args, status="passed")
+
+    assert not metrics.exists()
+    assert (manifest.parent / "raw_metrics" / "events.jsonl").is_file()

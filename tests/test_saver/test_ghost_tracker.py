@@ -1,174 +1,88 @@
-"""Unit tests for GhostTracker — eviction recording, ghost-hit detection, and FTRL feedback."""
+"""Focused regressions for ghost-hit tracking and FTRL feedback."""
 
-import pytest
-from src.saver.scoring.ghost_tracker import GhostTracker
 from src.saver.scoring.features import SAVER_DIMS
+from src.saver.scoring.ghost_tracker import GhostTracker
 
 
-class TestGhostTrackerInit:
-    def test_default_init(self):
-        gt = GhostTracker()
-        assert gt.max_registry == 512
-        assert gt.blame_top_k == 3
-        assert gt.total_evictions == 0
-        assert len(gt.evicted_registry) == 0
-        assert set(gt.ghosts.keys()) == set(SAVER_DIMS)
-        assert all(len(v) == 0 for v in gt.ghosts.values())
+def test_initialization_supports_defaults_and_custom_limits():
+    default = GhostTracker()
+    custom = GhostTracker(max_registry=100, blame_top_k=5)
 
-    def test_custom_params(self):
-        gt = GhostTracker(max_registry=100, blame_top_k=5)
-        assert gt.max_registry == 100
-        assert gt.blame_top_k == 5
+    assert (default.max_registry, default.blame_top_k, default.total_evictions) == (512, 3, 0)
+    assert set(default.ghosts) == set(SAVER_DIMS)
+    assert all(not entries for entries in default.ghosts.values())
+    assert (custom.max_registry, custom.blame_top_k) == (100, 5)
 
 
-class TestRecordEviction:
-    def test_record_with_dimension_scores_selects_top_k(self):
-        gt = GhostTracker(blame_top_k=3)
-        scores = {"shared": 0.1, "recency": 0.9, "cost": 0.5, "phase": 0.3,
-                  "complete": 0.0, "chain": 0.2, "frequency": 0.05, "size": 0.0}
-        gt.record_eviction("block_1", layer=0, token_start=0, dimension_scores=scores)
-        assert "block_1" in gt.evicted_registry
-        record = gt.evicted_registry["block_1"]
-        # top 3 by score: recency=0.9, cost=0.5, phase=0.3
-        assert record["blame_dims"] == ["recency", "cost", "phase"]
-        assert record["layer"] == 0
-        assert record["token_start"] == 0
-        assert gt.total_evictions == 1
+def test_scored_eviction_records_metadata_and_top_contributors():
+    tracker = GhostTracker(blame_top_k=3)
+    tracker.record_eviction(
+        "block", layer=2, token_start=2000,
+        dimension_scores={"shared": 0.1, "recency": 0.9, "cost": 0.5, "phase": 0.3},
+    )
 
-    def test_record_without_dimension_scores_defaults_to_recency(self):
-        gt = GhostTracker()
-        gt.record_eviction("block_2", layer=1, token_start=300)
-        record = gt.evicted_registry["block_2"]
-        assert record["blame_dims"] == ["recency"]
-        assert record["layer"] == 1
-
-    def test_record_with_fewer_dims_than_k(self):
-        gt = GhostTracker(blame_top_k=5)
-        scores = {"shared": 0.5, "recency": 0.8}
-        gt.record_eviction("block_3", dimension_scores=scores)
-        record = gt.evicted_registry["block_3"]
-        # fewer dims than k → pick all available, highest first
-        assert record["blame_dims"] == ["recency", "shared"]
-
-    def test_record_increments_total_evictions(self):
-        gt = GhostTracker()
-        for i in range(5):
-            gt.record_eviction(f"block_{i}")
-        assert gt.total_evictions == 5
+    record = tracker.evicted_registry["block"]
+    assert record["blame_dims"] == ["recency", "cost", "phase"]
+    assert (record["layer"], record["token_start"], tracker.total_evictions) == (2, 2000, 1)
 
 
-class TestRegistryOverflow:
-    def test_fifo_eviction_when_registry_full(self):
-        gt = GhostTracker(max_registry=3)
-        gt.record_eviction("a")
-        gt.record_eviction("b")
-        gt.record_eviction("c")
-        assert len(gt.evicted_registry) == 3
-        # 4th should evict oldest (FIFO)
-        gt.record_eviction("d")
-        assert len(gt.evicted_registry) == 3
-        assert "a" not in gt.evicted_registry  # oldest removed
-        assert "b" in gt.evicted_registry
-        assert "c" in gt.evicted_registry
-        assert "d" in gt.evicted_registry
+def test_unscored_eviction_uses_conservative_recency_default():
+    tracker = GhostTracker()
+    tracker.record_eviction("block")
+    assert tracker.evicted_registry["block"]["blame_dims"] == ["recency"]
 
 
-class TestCheckGhost:
-    def test_miss_returns_false(self):
-        gt = GhostTracker()
-        is_ghost, layer = gt.check_ghost("nonexistent")
-        assert is_ghost is False
-        assert layer == 0
-
-    def test_hit_returns_true_and_layer(self):
-        gt = GhostTracker()
-        scores = {"shared": 0.1, "recency": 0.9, "phase": 0.5}
-        gt.record_eviction("block_x", layer=2, token_start=2000, dimension_scores=scores)
-        is_ghost, layer = gt.check_ghost("block_x")
-        assert is_ghost is True
-        assert layer == 2
-
-    def test_hit_pop_once_second_call_misses(self):
-        gt = GhostTracker()
-        gt.record_eviction("block_y", dimension_scores={"recency": 0.7, "cost": 0.5})
-        # first access = hit
-        assert gt.check_ghost("block_y")[0] is True
-        # second access = miss (pop-once)
-        assert gt.check_ghost("block_y")[0] is False
-        assert "block_y" not in gt.evicted_registry
-
-    def test_hit_adds_to_ghost_sets_for_blame_dims_only(self):
-        gt = GhostTracker(blame_top_k=2)
-        scores = {"recency": 0.9, "cost": 0.8, "phase": 0.7, "shared": 0.1}
-        gt.record_eviction("block_z", dimension_scores=scores)
-        gt.check_ghost("block_z")
-        # only "recency" and "cost" should get ghost entries
-        assert "block_z" in gt.ghosts["recency"]
-        assert "block_z" in gt.ghosts["cost"]
-        assert "block_z" not in gt.ghosts["phase"]
-        assert "block_z" not in gt.ghosts["shared"]
-
-    def test_hit_without_dimension_scores_blames_recency(self):
-        gt = GhostTracker()
-        gt.record_eviction("block_w")
-        gt.check_ghost("block_w")
-        assert "block_w" in gt.ghosts["recency"]
-        assert "block_w" not in gt.ghosts["cost"]
+def test_registry_has_a_bounded_fifo_history():
+    tracker = GhostTracker(max_registry=3)
+    for block in ("a", "b", "c", "d"):
+        tracker.record_eviction(block)
+    assert list(tracker.evicted_registry) == ["b", "c", "d"]
 
 
-class TestGhostSetDecay:
-    def test_ghost_set_halved_when_exceeding_512(self):
-        gt = GhostTracker()
-        # Record and ghost-hit 600 unique blocks with recency-only blame
-        for i in range(600):
-            gt.record_eviction(f"block_{i}")
-            gt.check_ghost(f"block_{i}")
-        # recency should have triggered decay (halved from 600 → ~256 oldest removed)
-        assert len(gt.ghosts["recency"]) <= 512
+def test_unknown_block_is_not_a_ghost_hit():
+    assert GhostTracker().check_ghost("unknown") == (False, 0)
 
 
-class TestGetGhostCounts:
-    def test_returns_zero_for_all_dims_initially(self):
-        gt = GhostTracker()
-        counts = gt.get_ghost_counts()
-        assert set(counts.keys()) == set(SAVER_DIMS)
-        assert all(v == 0 for v in counts.values())
-
-    def test_reflects_actual_ghost_counts(self):
-        gt = GhostTracker()
-        for i in range(5):
-            gt.record_eviction(f"block_{i}")
-            gt.check_ghost(f"block_{i}")
-        counts = gt.get_ghost_counts()
-        assert counts["recency"] == 5
-
-    def test_pending_events_are_grouped_and_consumed_once(self):
-        gt = GhostTracker(blame_top_k=2)
-        gt.record_eviction(
-            "body-block",
-            layer=1,
-            dimension_scores={"recency": 0.9, "cost": 0.8, "phase": 0.1},
-        )
-        assert gt.check_ghost("body-block") == (True, 1)
-
-        pending = gt.consume_pending(1)
-        assert pending["recency"] == 1
-        assert pending["cost"] == 1
-        assert not any(gt.consume_pending(1).values())
-        assert not any(gt.consume_pending(0).values())
+def test_ghost_hit_returns_layer_and_is_consumed_once():
+    tracker = GhostTracker()
+    tracker.record_eviction("block", layer=1)
+    assert tracker.check_ghost("block") == (True, 1)
+    assert tracker.check_ghost("block") == (False, 0)
+    assert "block" not in tracker.evicted_registry
 
 
-class TestClear:
-    def test_clear_resets_all_state(self):
-        gt = GhostTracker()
-        gt.record_eviction("a")
-        gt.record_eviction("b")
-        gt.check_ghost("a")
-        assert gt.total_evictions == 2
-        assert len(gt.evicted_registry) > 0
-        assert len(gt.ghosts["recency"]) > 0
+def test_ghost_hit_selectively_blames_and_consumes_pending_once():
+    tracker = GhostTracker(blame_top_k=2)
+    tracker.record_eviction(
+        "body", layer=1,
+        dimension_scores={"recency": 0.9, "cost": 0.8, "phase": 0.1},
+    )
+    assert tracker.check_ghost("body") == (True, 1)
 
-        gt.clear()
-        assert gt.total_evictions == 0
-        assert len(gt.evicted_registry) == 0
-        assert all(len(v) == 0 for v in gt.ghosts.values())
+    counts = tracker.get_ghost_counts()
+    assert counts["recency"] == counts["cost"] == 1
+    assert counts["phase"] == 0
+    assert tracker.consume_pending(1)["recency"] == 1
+    assert tracker.consume_pending(1) == {dimension: 0 for dimension in SAVER_DIMS}
+
+
+def test_ghost_history_decays_when_it_exceeds_its_bound():
+    tracker = GhostTracker()
+    for index in range(600):
+        block = f"block-{index}"
+        tracker.record_eviction(block)
+        tracker.check_ghost(block)
+    assert len(tracker.ghosts["recency"]) <= 512
+
+
+def test_clear_resets_every_mutable_state():
+    tracker = GhostTracker()
+    tracker.record_eviction("a")
+    tracker.record_eviction("b")
+    tracker.check_ghost("a")
+    tracker.clear()
+
+    assert tracker.total_evictions == 0
+    assert not tracker.evicted_registry
+    assert all(not entries for entries in tracker.ghosts.values())
+    assert tracker.consume_pending(0) == {dimension: 0 for dimension in SAVER_DIMS}

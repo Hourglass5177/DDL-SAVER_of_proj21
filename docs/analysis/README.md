@@ -10,6 +10,7 @@
 | [原生收尾资格](2026-07-24-native-closeout-qualification.md) | `f5c3ea7`的故障、三级恢复和MLT分类 | 不覆盖后续promotion变更；不是性能收益 |
 | [promotion复验与策略配对](2026-07-24-promotion-native-and-policy-pair.md) | 30秒缺陷闭环及`c0c57ce`配对事实 | online/LRU物理结果相同，未证明策略收益 |
 | [仓库收尾执行记录](2026-07-24-repository-closeout-execution-plan.md) | P0-P8实施轨迹、模块和验证批次 | 已完成的执行记录，不是当前唯一计划 |
+| [赛题对齐与测试精简审计](2026-07-26-contest-alignment-and-test-audit.md) | 赛题权重、数据层缺口、开发反思和测试价值 | 不解冻正式性能；下一步仍需书面Go |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则
