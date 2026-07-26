@@ -267,6 +267,45 @@ geometric完整group、旧路径oversized失败、性能/非性能默认值、ru
 geometric性能路径，因此不重跑云端固定点。当前唯一任务是完成独立复审和提交；正式
 goodput、有效上下文扩展倍数、容量、8192、完整消融和最终矩阵仍冻结。
 
+## 1.6 2026-07-27 有效上下文与饱和吞吐诊断书面Go
+
+用户已确认：优化KV缓存的首要目标是扩展更大的有效上下文和提高吞吐，允许为真实收益付出
+部分TTFT。当前新Go只解冻以下顺序：
+
+1. 形成并提交[结构性数据路径修复报告](analysis/2026-07-27-structural-data-path-fix-report.md)；
+2. 只读审计现有effective-context、goodput和arrival replay调用链，先修复会导致假边界、
+   右删失误报或客户端dispatch排队的测量缺陷；
+3. 本地实现最小测量/数据路径修复并做聚焦验证；
+4. 只有身份、same-boundary、物理恢复、资源和arrival门禁完整时，才在clean原生环境运行
+   极少量固定诊断，以确定一个非右删失工作集边界和合法的饱和区间。
+
+本Go不授权正式goodput搜索、容量搜索、完整消融、最终矩阵、顺序平衡或多seed。上次4 RPS
+点因客户端dispatch lag破坏arrival合同，必须从runner/concurrency根因修复后重新建立独立
+诊断，不能重用其表面吞吐。TTFT可以退化，但若没有有效上下文、合法吞吐或真实物理命中收益，
+该退化仍视为纯开销。
+
+本地测量链修复现已形成候选：
+
+- exact replay升级为v2，在保留总dispatch-lag硬门禁的同时保存逐请求时钟链，并由consumer
+  复算deadline唤醒、client semaphore排队、取得semaphore后到HTTP开始三段分布及总lag；
+  v1、缺失/NaN/负值、长度/时序冲突和汇总篡改fail-closed；
+- working-set prefix改为真实tokenizer严格等长token ID，首个KV block内高熵去重；
+- `saver.capacity-boundary.v1`逐请求绑定request/run/prefix/role/token SHA，记录scheduler
+  GPU-local边界、CPU/SSD key逻辑位置及真实GPU complete；
+- runner从当前run原始事件逐请求对账GPU+external完整覆盖，SSD来源逐key要求
+  `ssd_load≤同request promotion≤capacity complete`，并与aggregate token和request集合
+  精确对账；parse/foreign/失败/未知事件和合法0值误判均已闭合；
+- 固定诊断与冻结中的正式capacity命令隔离，diagnostic artifact明确不能产生性能claim。
+
+当前事件只能证明“固定点完整覆盖”，不能把覆盖短缺归因为容量耗尽。要形成
+`capacity_exhausted`和有效上下文倍数，仍需权威的最终lookup终态、首个缺口、
+`all_tiers_source_absent`原因及reference物化/静默期证据。因此本轮短缺统一
+`invalid_measurement`且不具boundary资格。独立审计阻断并修复了正式working-set无nonce
+误入probe、arrival汇总不可复算和正式schema/threshold污染。最终聚焦runner/manager回归
+为32 passed，完整`tests/test_saver`核心集合为98 passed，module boundaries、repository
+hygiene、compileall、关键CLI help和`git diff --check`通过，独立审计`PASS / NO BLOCK`；
+尚未上云。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -859,12 +898,15 @@ repository hygiene、compileall、关键CLI与diff检查全部通过。真实vLL
 restart/crash/orphan、完整trace replay和正式指标矩阵仍属于原生集成资格，不伪装成单元测试。
 旧测试文件名在本文前文只表示历史提交证据，当前工作树不再存在，不得据此重跑。
 
-最新状态以§1.5为准：旧直接恢复候选继续`No-Go`且不恢复；新结构候选`e1345eb`已在
+最新状态以§1.5和§1.6为准：旧直接恢复候选继续`No-Go`且不恢复；新结构候选`e1345eb`已在
 4096/1 RPS证明真实external-hit tokens提升153.35%，并在2 RPS保持与rollback等价的实际
 完成吞吐，但尚未证明吞吐提升。4 RPS候选因dispatch-lag破坏arrival合同已经按条件停止，
 不得引用其表面吞吐。最终审计发现的非性能路径容量clamp边界已修复，集中36项和全部87项
-测试及静态门禁通过；当前唯一任务是完成独立复审和提交。正式goodput、有效上下文扩展
-倍数、容量、8192、完整消融、最终矩阵、顺序平衡和多seed仍冻结。
+测试及静态门禁通过，提交和推送已完成。用户随后按§1.6书面解冻有效上下文和饱和吞吐的
+最小诊断；当前本地测量/arrival候选、32项聚焦、98项完整核心回归和独立审计已经闭合，
+唯一任务是提交推送后在clean原生环境只运行一个固定working-set诊断。该点通过后才
+决定是否运行一个arrival v2固定压力点；覆盖短缺在缺少最终lookup原因时不能启动边界搜索。
+正式goodput搜索、容量搜索、8192矩阵、完整消融、最终矩阵、顺序平衡和多seed仍冻结。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；本轮性能clean worktree为
 `/root/proj21-structural-e1345eb`，更早same-boundary worktree为
@@ -881,10 +923,12 @@ shared/partial/MLT run-scoped目录；低压力trace和策略配对位于
 ## 6. 暂停项与停止条件
 
 same-boundary correctness probe已经闭合。新数据层候选`e1345eb`的4096/1 RPS命中收益和
-2 RPS吞吐等价证据已经闭合；4 RPS因arrival失败而停止。当前实验授权已经消费完毕，不再
-运行4096、8192或其他速率。最终跨connector矩阵、正式goodput边界、有效上下文扩展倍数、
-容量搜索、完整消融和比赛性能结论全部冻结；只允许完成本地边界修复、集中回归、独立审计
-和文档提交。
+2 RPS吞吐等价证据已经闭合；旧4 RPS点因arrival失败永久作废。arrival v2和逐请求capacity
+oracle本地候选已通过32项聚焦和98项完整核心测试及独立审计，但尚未取得原生事件形态
+资格。§1.6只
+新解冻测量链审计、
+局部修复和极少量有效上下文/饱和区间固定诊断；正式跨connector矩阵、正式goodput搜索、
+容量搜索、完整消融和比赛最终结论仍冻结。
 
 立即停止当前实验并保留工件的条件：
 
@@ -895,6 +939,7 @@ same-boundary correctness probe已经闭合。新数据层候选`e1345eb`的4096
 - 两种策略的数据面、资源、trace或SLO不一致；
 - LRU出现Ghost/在线学习事件；
 - 没有物理外部恢复却被写成SAVER性能点；
+- capacity覆盖短缺没有最终lookup终态和`all_tiers_source_absent`原因却被写成容量耗尽；
 - 仍只有策略权重差异，没有可解释的物理选择差异。
 
 ## 7. 分工

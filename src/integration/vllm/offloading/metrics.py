@@ -241,6 +241,10 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     }
     ssd_key_events: list[tuple[int, str, tuple[str, ...], int]] = []
     promotion_gpu_key_events: list[tuple[int, tuple[str, ...]]] = []
+    capacity_completed_request_ids: set[str] = set()
+    capacity_complete_tokens = 0
+    capacity_cpu_complete_tokens = 0
+    capacity_ssd_complete_tokens = 0
     git_commit = ""
     git_dirty = True
     model_id = ""
@@ -263,6 +267,22 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             byte_counts[name] = byte_counts.get(name, 0) + size
             token_counts[name] = token_counts.get(name, 0) + int(event.get("tokens", 0) or 0)
             block_counts[name] = block_counts.get(name, 0) + int(event.get("blocks", 0) or 0)
+            if (
+                name == "capacity_external_gpu_load_completed"
+                and event.get("success") is True
+            ):
+                request_id = str(event.get("request_id", "") or "")
+                if request_id:
+                    capacity_completed_request_ids.add(request_id)
+                capacity_complete_tokens += int(
+                    event.get("complete_tokens", 0) or 0
+                )
+                capacity_cpu_complete_tokens += int(
+                    event.get("cpu_complete_tokens", 0) or 0
+                )
+                capacity_ssd_complete_tokens += int(
+                    event.get("ssd_complete_tokens", 0) or 0
+                )
             completed_block_counts[name] = completed_block_counts.get(name, 0) + int(
                 event.get(
                     "completed_blocks",
@@ -767,6 +787,23 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "ssd_gpu_load_completed_tokens": success_token_counts.get(
             "promotion_gpu_load_completed", 0
         ),
+        "capacity_boundary": {
+            "completed_request_count": len(capacity_completed_request_ids),
+            "completed_request_ids": sorted(capacity_completed_request_ids),
+            "complete_tokens": capacity_complete_tokens,
+            "cpu_complete_tokens": capacity_cpu_complete_tokens,
+            "ssd_complete_tokens": capacity_ssd_complete_tokens,
+            "failure_count": failures.get(
+                "capacity_external_gpu_load_completed", 0
+            ),
+            "failure_codes": failure_codes.get(
+                "capacity_external_gpu_load_completed", {}
+            ),
+            "provenance": (
+                "per-request scheduler manager completion; aggregate only, "
+                "not a substitute for raw oracle validation"
+            ),
+        },
         "admission_accepts": admission_accepts,
         "admission_rejects": admission_rejects,
         "policy_decisions": policy_decisions,

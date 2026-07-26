@@ -1,0 +1,156 @@
+# 结构性数据路径修复报告
+
+## 1. 结论
+
+本轮没有继续优化已经证明端到端收益不足的“直接恢复到CPU primary”旧路线，而是定位并
+修复了真正限制物理复用供给的store frontier，同时压缩run-mode SSD恢复的系统调用链。
+原生Qwen3-4B固定点证明：当前结构候选显著增加了真实GPU完成的外部KV恢复，但尚未证明
+有效上下文扩展倍数或饱和吞吐提升。
+
+性能证据绑定`e1345eb9349c09e004327915f509313bb371bbc7`；最终本地边界收尾提交为
+`04a8ea43a447beb7091da81b25c2ec31e52e0158`。后者只隔离非性能路径并补测试，没有改变
+原生点使用的geometric性能路径。
+
+## 2. 根因
+
+旧性能路径的首个owner只接纳16个logical blocks。Qwen3-4B每块16 tokens，因此绝大多数
+promotion请求只能获得约256 tokens的可复用供给。此前针对SSD内部copy、worker和遥测的
+优化虽降低了SSD load阶段时延，却没有扩大可发布、可逐出和可恢复的前缀，端到端吞吐及
+TTFT没有得到核心收益。
+
+run-mode SSD恢复还按block分别读取header和payload，连续slot需要约`2N`次读取系统调用。
+这不是命中覆盖的主因，但会放大已被选中恢复块的固定I/O开销。
+
+## 3. 修复
+
+1. `run + adaptive + deferred`性能路径的首轮store frontier默认扩大到64 logical blocks；
+   后续owner按factor 4几何扩张。显式CLI设置继续优先。
+2. admission后的性能路径只保留从逻辑位置0开始、覆盖完整KV group的容量内前缀，避免把
+   不完整group或中间洞交给vLLM。
+3. run slab按物理slot排序，把连续slot的header/payload组成受`SC_IOV_MAX`限制的
+   `preadv`批次；restart布局和事务不变。
+4. 最终审计发现capacity clamp曾错误覆盖linear、restart/eager及关闭admission的路径；
+   收尾修复把它严格限制为`admission_enabled && frontier_mode == geometric`，其他路径
+   恢复上游oversized原子失败语义。
+
+未修改vLLM源码、SSD restart文件/SQLite schema、codec、checksum语义、GPU/CPU所有权或
+真实GPU完成才计external hit的合同。
+
+## 4. 验证
+
+### 4.1 4096 tokens、1 RPS固定点
+
+相对rollback `24d6f513b659d21000a8663f85f4146eb8670a05`：
+
+| 指标 | rollback | 结构候选 | 变化 |
+|---|---:|---:|---:|
+| external-hit tokens | 14784 | 37456 | +153.35% |
+| SSD→GPU完成key | 198 | 635 | +220.71% |
+| TTFT p50 | 161.791 ms | 见原始工件 | +1.82% |
+| TTFT p95 | 360.550 ms | 见原始工件 | +26.66% |
+| 固定点吞吐 | 0.997343 RPS | 0.997643 RPS | +0.03% |
+| CPU core-seconds | 471.58 | 488.04 | +3.49% |
+
+两点均受1 RPS arrival限制，因此吞吐差异没有解释力。该点只证明真实物理复用供给显著
+扩大。用户明确接受以部分TTFT换取有效上下文、吞吐和真实命中收益；TTFT回退不单独否决
+该候选，但必须透明报告。
+
+### 4.2 4096 tokens、2 RPS固定压力点
+
+rollback与候选均480/480、零失败、精确arrival通过，实际吞吐分别为
+1.9873/1.9861 RPS，候选变化-0.06%。候选external-hit tokens相对提高26.90%，但TTFT p95
+回退43.39%、SLO-goodput回退4.30%。该点证明两者都能跟上2 RPS输入，不能证明候选提高了
+饱和吞吐。
+
+### 4.3 无效4 RPS点
+
+单个候选点出现超过250 ms的dispatch lag，破坏精确arrival合同。其表面3.6627 RPS及全部
+派生指标均作废；按停止条件没有运行rollback对照、8192或更多速率。
+
+### 4.4 本地正确性收尾
+
+```text
+关键三文件：36 passed
+tests/test_saver：87 passed
+module boundaries：passed
+repository hygiene：passed
+compileall：passed
+git diff --check：passed
+独立只读审计：PASS
+```
+
+直接回归覆盖geometric完整KV-group、旧路径oversized语义、性能/非性能默认值、连续
+`preadv`、`SC_IOV_MAX`分批及cancel/checksum/short-read fail-closed和引用归零。
+
+## 5. 当前收益与限制
+
+已经证明：
+
+- store frontier是此前真实命中覆盖的主要供给瓶颈；
+- 当前候选显著扩大了真实SSD→GPU恢复覆盖；
+- run-slab向量读取降低SSD load尾延迟，值得保留；
+- 非性能路径没有被新capacity clamp误伤。
+
+尚未证明：
+
+- 固定资源下相对APC的有效唯一prefix工作集扩展倍数；
+- 在合法arrival、输出正确性和资源窗口下的饱和吞吐提升；
+- 正式SLO goodput增幅、容量边界、完整消融或最终跨connector矩阵。
+
+下一阶段只先建立这两个核心指标的可审计最小诊断。arrival、same-boundary、输出、物理恢复
+归属或资源合同失败立即停止；不得用无效4 RPS点、单个绝对吞吐或命中总量代替边界结论。
+
+## 6. 有效上下文与吞吐测量链修复
+
+在继续改数据路径前，审计发现原容量runner把两种不同指标混在一起：aggregate
+`external_cache_hit_tokens`用于选择“存在外部命中”，逐请求覆盖率却读取只代表GPU APC的
+API `cached_tokens`。合法的CPU/SSD恢复可能因此被错误判失败，其他请求的aggregate命中也
+可能填补当前请求缺口。旧working-set filler还按字符估算token长度，不能证明每个prefix
+严格等长。
+
+当前修复形成`saver.capacity-boundary.v1`固定诊断合同：
+
+1. 使用真实served tokenizer生成严格等长的token ID前缀；高熵nonce位于首个KV block，
+   不同prefix的首块LCP必须小于一个block；
+2. reference/recovery绑定稳定request ID、run nonce、prefix index、role、prompt token数
+   和token-ID SHA；客户端逐请求核对response ID、prompt/output SHA和实际token数；
+3. scheduler记录GPU-local token边界，prepare冻结CPU/SSD key、KV group与绝对逻辑位置，
+   complete只接受完整KV group和真实GPU完成；
+4. runner读取当前run的原始JSONL，逐请求证明GPU与CPU/SSD位置恰好覆盖完整prefix；SSD
+   来源还必须逐key满足`ssd_load_complete ≤ 同request promotion_gpu_load_completed ≤
+   capacity_external_gpu_load_completed`；
+5. raw parse/foreign/未知或失败capacity事件、身份冲突、位置洞、重复key、聚合token或
+   completed request归属不一致均fail-closed；合法的全GPU、零external点按0对账，不再被
+   缺省值逻辑误判。
+
+arrival replay同时升级为`saver.exact-trace-replay.v2`，保留总dispatch-lag硬门禁，并把
+deadline唤醒、客户端semaphore排队和semaphore取得后到HTTP开始三段分别报告。v2保存逐
+请求时钟链，消费者按request ID、物化offset和`start_times`复算三段分布及最大dispatch
+lag；旧v1、缺失/NaN/负值、长度错位、时序冲突、总lag或分段汇总篡改均fail-closed。这样
+下一个固定压力点可以区分服务端饱和与客户端并发上限，不能再复用无效4 RPS点。
+
+当前事件足以证明一个固定点“完整覆盖”，但不足以证明覆盖短缺由容量耗尽导致。策略拒绝、
+资源回退、等待超时和后台任务未排空都可能表现为GPU覆盖不足；部分外部prefix命中后尾部
+缺失又可能同时存在prepare/complete。因此本轮把所有短缺标为`invalid_measurement`，
+`boundary_eligible_failure=false`。正式有效上下文倍数仍需新增权威的逐请求最终lookup终态、
+首个缺口位置、`all_tiers_source_absent`原因和reference物化/静默期证据，本次固定诊断不会
+虚构容量边界或context factor。
+
+独立审计先后发现并阻断了正式working-set无nonce被新probe误伤、arrival汇总可与逐请求
+`start_times`矛盾，以及正式schema/threshold被fixed diagnostic覆盖三类问题；均已修复并
+补正反例。最终聚焦capacity/arrival runner与manager生命周期共32项通过，完整
+`tests/test_saver`核心集合98项通过，module boundaries、repository hygiene、compileall、
+两个关键CLI help和`git diff --check`通过；最终独立审计为`PASS / NO BLOCK`。正式
+goodput、容量搜索、完整消融和最终矩阵仍未运行。
+
+## 7. 后续优化边界
+
+只读审计曾提出“SSD staging→CPU primary→MLT pinned staging”双重host copy假设，但既有
+性能点显式使用MLT off，实际CPU→GPU路径是vLLM native handler，不执行MLT
+`gather_cpu/host_pack`。该假设与当前配置不符，不能据此恢复已经No-Go的direct-primary
+路线。
+
+下一步先在clean原生环境运行一个固定working-set诊断，验证新逐请求事件形态；任一门禁失败
+立即停止。通过后才可用arrival v2做一个固定饱和区间诊断，先确认瓶颈属于客户端排队、
+scheduler处理、SSD队列还是native CPU→GPU搬运，再选择结构优化。没有画像证据时不并行改
+executor、promotion状态机或GPU/CPU所有权。

@@ -78,6 +78,28 @@ class _DiagnosticCandidateBinding:
 
 
 @dataclass
+class _CapacityProbeBinding:
+    request_id: str
+    schema: str
+    run_nonce: str
+    prefix_index: int
+    capacity_role: str
+    prompt_tokens: int
+    prompt_token_ids_sha256: str
+    gpu_local_tokens: int
+    bound_ns: int
+    failed_reason: str = ""
+
+
+@dataclass
+class _CapacityPreparedLoad:
+    request_id: str
+    key_set: set[OffloadKey]
+    evidence_fields: dict[str, Any]
+    failure_code: str = ""
+
+
+@dataclass
 class _PromotionWaitState:
     """Immutable-deadline state for a request waiting to reserve promotion CPU.
 
@@ -551,6 +573,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._diagnostic_candidates: dict[
             str, _DiagnosticCandidateBinding
         ] = {}
+        self._capacity_probe_bindings: dict[
+            str, _CapacityProbeBinding
+        ] = {}
+        self._capacity_prepared_loads: dict[
+            str, _CapacityPreparedLoad
+        ] = {}
         self._external_lookup_summary = {
             "lookups": 0,
             "ready_blocks": 0,
@@ -757,6 +785,289 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             adapter_failure_code=reason,
             root_failure_code=root_failure_code,
             **attestation_fields,
+        )
+
+    @staticmethod
+    def _capacity_binding_fields(
+        binding: _CapacityProbeBinding,
+    ) -> dict[str, Any]:
+        return {
+            "request_id": binding.request_id,
+            "evidence_contract": binding.schema,
+            "run_nonce": binding.run_nonce,
+            "prefix_index": binding.prefix_index,
+            "capacity_role": binding.capacity_role,
+            "gpu_local_tokens": binding.gpu_local_tokens,
+            "prompt_tokens": binding.prompt_tokens,
+            "prompt_token_ids_sha256": binding.prompt_token_ids_sha256,
+        }
+
+    def bind_capacity_probe(
+        self,
+        *,
+        request_id: str,
+        schema: str,
+        run_nonce: str,
+        prefix_index: int,
+        capacity_role: str,
+        prompt_tokens: int,
+        prompt_token_ids_sha256: str,
+        gpu_local_tokens: int,
+    ) -> bool:
+        """Bind the first scheduler-local boundary for one capacity request."""
+        valid_digest = (
+            isinstance(prompt_token_ids_sha256, str)
+            and len(prompt_token_ids_sha256) == 64
+            and all(
+                character in "0123456789abcdef"
+                for character in prompt_token_ids_sha256
+            )
+        )
+        if (
+            not request_id
+            or schema != "saver.capacity-boundary.v1"
+            or not run_nonce
+            or isinstance(prefix_index, bool)
+            or not isinstance(prefix_index, int)
+            or prefix_index < 0
+            or capacity_role not in {"reference", "recovery"}
+            or isinstance(prompt_tokens, bool)
+            or not isinstance(prompt_tokens, int)
+            or prompt_tokens <= 0
+            or isinstance(gpu_local_tokens, bool)
+            or not isinstance(gpu_local_tokens, int)
+            or gpu_local_tokens < 0
+            or gpu_local_tokens > prompt_tokens
+            or gpu_local_tokens % self._saver_hash_block_size != 0
+            or not valid_digest
+        ):
+            raise ValueError("invalid capacity boundary binding")
+        candidate = _CapacityProbeBinding(
+            request_id=request_id,
+            schema=schema,
+            run_nonce=run_nonce,
+            prefix_index=prefix_index,
+            capacity_role=capacity_role,
+            prompt_tokens=prompt_tokens,
+            prompt_token_ids_sha256=prompt_token_ids_sha256,
+            gpu_local_tokens=gpu_local_tokens,
+            bound_ns=time.monotonic_ns(),
+        )
+        existing = self._capacity_probe_bindings.get(request_id)
+        if existing is not None:
+            comparable = (
+                existing.request_id,
+                existing.schema,
+                existing.run_nonce,
+                existing.prefix_index,
+                existing.capacity_role,
+                existing.prompt_tokens,
+                existing.prompt_token_ids_sha256,
+                existing.gpu_local_tokens,
+            )
+            incoming = (
+                candidate.request_id,
+                candidate.schema,
+                candidate.run_nonce,
+                candidate.prefix_index,
+                candidate.capacity_role,
+                candidate.prompt_tokens,
+                candidate.prompt_token_ids_sha256,
+                candidate.gpu_local_tokens,
+            )
+            if comparable == incoming:
+                return not existing.failed_reason
+            existing.failed_reason = existing.failed_reason or "binding_conflict"
+            self._promotion_bypass.add(request_id)
+            self._saver_metrics.record(
+                "capacity_scheduler_boundary_observed",
+                success=False,
+                failure_code="binding_conflict",
+                block_tokens=self._saver_hash_block_size,
+                **self._capacity_binding_fields(existing),
+            )
+            return False
+        self._capacity_probe_bindings[request_id] = candidate
+        self._saver_metrics.record(
+            "capacity_scheduler_boundary_observed",
+            success=True,
+            block_tokens=self._saver_hash_block_size,
+            **self._capacity_binding_fields(candidate),
+        )
+        return True
+
+    def reject_capacity_probe(
+        self,
+        *,
+        request_id: str,
+        reason: str,
+        trusted_contract: dict[str, object] | None = None,
+    ) -> None:
+        """Fail closed without trusting unauthenticated capacity identities."""
+        fields: dict[str, Any] = {}
+        failure_code = reason
+        if request_id:
+            existing = self._capacity_probe_bindings.get(request_id)
+            if existing is not None:
+                existing.failed_reason = existing.failed_reason or reason
+                failure_code = existing.failed_reason
+                fields = self._capacity_binding_fields(existing)
+            self._promotion_bypass.add(request_id)
+        if not fields and isinstance(trusted_contract, dict):
+            expected_fields = {
+                "schema",
+                "run_nonce",
+                "prefix_index",
+                "role",
+                "prompt_tokens",
+                "prompt_token_ids_sha256",
+            }
+            if (
+                set(trusted_contract) == expected_fields
+                and trusted_contract.get("schema")
+                == "saver.capacity-boundary.v1"
+            ):
+                fields = {
+                    "request_id": request_id,
+                    "evidence_contract": trusted_contract.get("schema"),
+                    "run_nonce": trusted_contract.get("run_nonce"),
+                    "prefix_index": trusted_contract.get("prefix_index"),
+                    "capacity_role": trusted_contract.get("role"),
+                    "prompt_tokens": trusted_contract.get("prompt_tokens"),
+                    "prompt_token_ids_sha256": trusted_contract.get(
+                        "prompt_token_ids_sha256"
+                    ),
+                }
+        self._saver_metrics.record(
+            "capacity_scheduler_boundary_observed",
+            success=False,
+            request_id=request_id,
+            failure_code=failure_code,
+            adapter_failure_code=reason,
+            block_tokens=self._saver_hash_block_size,
+            **{
+                key: value
+                for key, value in fields.items()
+                if key != "request_id"
+            },
+        )
+
+    def _capacity_load_evidence(
+        self,
+        binding: _CapacityProbeBinding,
+        keys: list[OffloadKey],
+    ) -> tuple[dict[str, Any], str]:
+        """Freeze absolute key positions and source before plan ownership ends."""
+        plan = self._promotion_plans.get(binding.request_id)
+        scan = self._promotion_scans.get(binding.request_id)
+        positions: dict[OffloadKey, int] = {}
+        if scan is not None:
+            positions.update(self._logical_position_by_key(scan.keys))
+        if plan is not None:
+            positions.update(plan.logical_position_by_key)
+        missing_positions = [key for key in keys if key not in positions]
+        expected_groups = int(self._coordinator.expected_kv_groups)
+        base_position = (
+            binding.gpu_local_tokens // self._saver_hash_block_size
+        )
+        secondary_keys = set(plan.secondary_keys) if plan is not None else set()
+        key_position_pairs: list[dict[str, Any]] = []
+        for key in keys:
+            if key not in positions:
+                continue
+            key_position_pairs.append(
+                {
+                    "key_id": _key_id(key),
+                    "group_index": int(get_offload_group_idx(key)),
+                    "logical_position": base_position + positions[key],
+                    "source": "ssd" if key in secondary_keys else "cpu",
+                }
+            )
+        key_position_pairs.sort(
+            key=lambda item: (
+                item["logical_position"],
+                item["group_index"],
+                item["key_id"],
+            )
+        )
+        failure_code = ""
+        if binding.failed_reason:
+            failure_code = binding.failed_reason
+        elif binding.capacity_role != "recovery":
+            failure_code = "external_load_on_reference"
+        elif missing_positions:
+            failure_code = "logical_position_unavailable"
+        elif len({item["key_id"] for item in key_position_pairs}) != len(keys):
+            failure_code = "duplicate_key_identity"
+        groups_by_position: dict[int, list[dict[str, Any]]] = {}
+        for item in key_position_pairs:
+            groups_by_position.setdefault(
+                int(item["logical_position"]), []
+            ).append(item)
+        expected_group_set = set(range(expected_groups))
+        complete_positions: list[int] = []
+        cpu_positions: list[int] = []
+        ssd_positions: list[int] = []
+        for position, items in sorted(groups_by_position.items()):
+            groups = [int(item["group_index"]) for item in items]
+            if (
+                len(groups) != expected_groups
+                or set(groups) != expected_group_set
+            ):
+                failure_code = failure_code or "incomplete_kv_group"
+                continue
+            complete_positions.append(position)
+            if any(item["source"] == "ssd" for item in items):
+                ssd_positions.append(position)
+            else:
+                cpu_positions.append(position)
+        expected_positions = list(
+            range(base_position, base_position + len(complete_positions))
+        )
+        if complete_positions != expected_positions:
+            failure_code = failure_code or "noncontiguous_logical_positions"
+        if (
+            complete_positions
+            and (complete_positions[-1] + 1) * self._saver_hash_block_size
+            > binding.prompt_tokens
+        ):
+            failure_code = failure_code or "position_exceeds_prompt"
+        evidence = {
+            **self._capacity_binding_fields(binding),
+            "block_tokens": self._saver_hash_block_size,
+            "expected_kv_groups": expected_groups,
+            "blocks": len(keys),
+            "tokens": len(complete_positions) * self._saver_hash_block_size,
+            "completed_key_ids": sorted(_key_id(key) for key in keys),
+            "key_position_pairs": key_position_pairs,
+            "complete_group_positions": complete_positions,
+            "cpu_complete_group_positions": cpu_positions,
+            "ssd_complete_group_positions": ssd_positions,
+            "complete_tokens": (
+                len(complete_positions) * self._saver_hash_block_size
+            ),
+            "cpu_complete_tokens": (
+                len(cpu_positions) * self._saver_hash_block_size
+            ),
+            "ssd_complete_tokens": (
+                len(ssd_positions) * self._saver_hash_block_size
+            ),
+        }
+        return evidence, failure_code
+
+    def _record_capacity_load_terminal(
+        self,
+        event: str,
+        prepared: _CapacityPreparedLoad,
+        *,
+        success: bool,
+        failure_code: str = "",
+    ) -> None:
+        self._saver_metrics.record(
+            event,
+            success=success,
+            failure_code=failure_code,
+            **prepared.evidence_fields,
         )
 
     def _diagnostic_residency_classification(
@@ -2493,6 +2804,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             "reserved_ref_keys": len(self._promotion_reserved_refs),
             "reserved_refs": sum(self._promotion_reserved_refs.values()),
             "gpu_load_tracking_requests": len(self._gpu_load_secondary_keys),
+            "capacity_probe_bindings": len(self._capacity_probe_bindings),
+            "capacity_prepared_loads": len(self._capacity_prepared_loads),
             # Staging is the manager-owned promotion transfer working set.
             # Tier queue and active-key counters remain separate below.
             "staging_blocks": len(promotion_transfers),
@@ -2573,6 +2886,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         keys: Collection[OffloadKey],
         req_context: ReqContext,
     ) -> LoadStoreSpec:
+        key_list = list(keys)
         diagnostic_binding = self._diagnostic_candidates.get(req_context.req_id)
         if (
             diagnostic_binding is not None
@@ -2589,7 +2903,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 "same-boundary diagnostic GPU load attempted before preload gate"
             )
         try:
-            spec = super().prepare_load(keys, req_context)
+            spec = super().prepare_load(key_list, req_context)
         except Exception:
             self._release_ready_prefix_fallback(
                 req_context.req_id,
@@ -2601,10 +2915,41 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     "gpu_load_prepare_failed",
                 )
             raise
+        capacity_binding = self._capacity_probe_bindings.get(
+            req_context.req_id
+        )
+        if capacity_binding is not None:
+            evidence, failure_code = self._capacity_load_evidence(
+                capacity_binding,
+                key_list,
+            )
+            existing_capacity_prepare = (
+                req_context.req_id in self._capacity_prepared_loads
+            )
+            if existing_capacity_prepare:
+                failure_code = failure_code or "duplicate_prepare_load"
+            prepared = _CapacityPreparedLoad(
+                request_id=req_context.req_id,
+                key_set=set(key_list),
+                evidence_fields=evidence,
+                failure_code=failure_code,
+            )
+            if failure_code:
+                capacity_binding.failed_reason = (
+                    capacity_binding.failed_reason or failure_code
+                )
+            if not existing_capacity_prepare:
+                self._capacity_prepared_loads[req_context.req_id] = prepared
+            self._record_capacity_load_terminal(
+                "capacity_external_gpu_load_prepared",
+                prepared,
+                success=not failure_code,
+                failure_code=failure_code,
+            )
         self._release_ready_prefix_fallback(req_context.req_id, "gpu_load_prepared")
         if req_context.req_id in self._promotion_plans:
             plan = self._promotion_plans[req_context.req_id]
-            prepared_secondary = set(keys) & plan.secondary_keys
+            prepared_secondary = set(key_list) & plan.secondary_keys
             if prepared_secondary:
                 self._gpu_load_secondary_keys.setdefault(
                     req_context.req_id, set()
@@ -2637,14 +2982,28 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         keys: Collection[OffloadKey],
         req_context: ReqContext,
     ) -> None:
-        super().complete_load(keys, req_context)
+        key_list = list(keys)
+        prepared_capacity = self._capacity_prepared_loads.pop(
+            req_context.req_id, None
+        )
+        try:
+            super().complete_load(key_list, req_context)
+        except BaseException as exc:
+            if prepared_capacity is not None:
+                self._record_capacity_load_terminal(
+                    "capacity_external_gpu_load_completed",
+                    prepared_capacity,
+                    success=False,
+                    failure_code=f"upstream_{type(exc).__name__}",
+                )
+            raise
         secondary_keys = self._gpu_load_secondary_keys.pop(
             req_context.req_id, set()
         )
         secondary_positions = self._gpu_load_secondary_positions.pop(
             req_context.req_id, {}
         )
-        completed = set(keys) & secondary_keys
+        completed = set(key_list) & secondary_keys
         if completed:
             key_position_pairs = sorted(
                 (
@@ -2677,6 +3036,61 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 ),
                 key_position_pairs=key_position_pairs,
             )
+        capacity_binding = self._capacity_probe_bindings.get(
+            req_context.req_id
+        )
+        if capacity_binding is not None:
+            if prepared_capacity is None:
+                missing = _CapacityPreparedLoad(
+                    request_id=req_context.req_id,
+                    key_set=set(),
+                    evidence_fields={
+                        **self._capacity_binding_fields(capacity_binding),
+                        "block_tokens": self._saver_hash_block_size,
+                        "expected_kv_groups": int(
+                            self._coordinator.expected_kv_groups
+                        ),
+                        "blocks": 0,
+                        "tokens": 0,
+                        "completed_key_ids": [],
+                        "key_position_pairs": [],
+                        "complete_group_positions": [],
+                        "cpu_complete_group_positions": [],
+                        "ssd_complete_group_positions": [],
+                        "complete_tokens": 0,
+                        "cpu_complete_tokens": 0,
+                        "ssd_complete_tokens": 0,
+                    },
+                    failure_code="missing_prepare_evidence",
+                )
+                capacity_binding.failed_reason = (
+                    capacity_binding.failed_reason or missing.failure_code
+                )
+                self._record_capacity_load_terminal(
+                    "capacity_external_gpu_load_completed",
+                    missing,
+                    success=False,
+                    failure_code=missing.failure_code,
+                )
+            else:
+                failure_code = (
+                    prepared_capacity.failure_code
+                    or capacity_binding.failed_reason
+                )
+                if set(key_list) != prepared_capacity.key_set:
+                    failure_code = (
+                        failure_code or "prepare_complete_key_mismatch"
+                    )
+                if failure_code:
+                    capacity_binding.failed_reason = (
+                        capacity_binding.failed_reason or failure_code
+                    )
+                self._record_capacity_load_terminal(
+                    "capacity_external_gpu_load_completed",
+                    prepared_capacity,
+                    success=not failure_code,
+                    failure_code=failure_code,
+                )
         self._record_promotion_state_snapshot(
             trigger="gpu_load_completed",
             request_id=req_context.req_id,
@@ -2887,6 +3301,20 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         req_id = req_context.req_id
+        abandoned_capacity_load = self._capacity_prepared_loads.pop(
+            req_id, None
+        )
+        if abandoned_capacity_load is not None:
+            failure_code = (
+                abandoned_capacity_load.failure_code
+                or "request_finished_before_gpu_load_complete"
+            )
+            self._record_capacity_load_terminal(
+                "capacity_external_gpu_load_completed",
+                abandoned_capacity_load,
+                success=False,
+                failure_code=failure_code,
+            )
         self._release_ready_prefix_fallback(req_id, "request_finished")
         if req_id in self._promotion_plans:
             self._release_promotion_plan(req_id, "request_finished")
@@ -2899,6 +3327,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._gpu_load_secondary_keys.pop(req_id, None)
         self._gpu_load_secondary_positions.pop(req_id, None)
         self._diagnostic_candidates.pop(req_id, None)
+        self._capacity_probe_bindings.pop(req_id, None)
         self._record_promotion_state_snapshot(
             trigger="request_finished",
             request_id=req_id,
@@ -2910,6 +3339,15 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         for req_id in list(self._promotion_plans):
             self._release_promotion_plan(req_id, "shutdown")
         self._diagnostic_candidates.clear()
+        for prepared in self._capacity_prepared_loads.values():
+            self._record_capacity_load_terminal(
+                "capacity_external_gpu_load_completed",
+                prepared,
+                success=False,
+                failure_code=prepared.failure_code or "shutdown_before_complete",
+            )
+        self._capacity_prepared_loads.clear()
+        self._capacity_probe_bindings.clear()
         # Secondary shutdown waits for its physical I/O. Only after that point
         # may unpublished CPU reservations be returned to the allocator.
         for tier in self.secondary_tiers:

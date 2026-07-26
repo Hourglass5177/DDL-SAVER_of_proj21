@@ -40,6 +40,8 @@ class _Metrics:
 
 
 class _Coordinator:
+    expected_kv_groups = 2
+
     def decide_load(self, *_args, **_kwargs):
         return SAVERDecision("load", True, Tier.GPU, 1, "accepted")
 
@@ -194,6 +196,8 @@ def _manager(primary, secondary, *, partial=True):
     manager._gpu_load_secondary_keys = {}
     manager._gpu_load_secondary_positions = {}
     manager._diagnostic_candidates = {}
+    manager._capacity_probe_bindings = {}
+    manager._capacity_prepared_loads = {}
     manager._transfer_jobs = {}
     manager._job_id_counter = 0
     manager._pending_load_submissions = {}
@@ -372,3 +376,123 @@ def test_same_key_shared_flight_submits_once_and_converges_for_all_consumers(suc
         assert key not in primary.state
     _assert_empty(manager)
     assert primary.pins[key] == 0
+
+
+def _patch_capacity_load_lifecycle(monkeypatch, manager):
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_load",
+        lambda _manager, _keys, _context: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda _manager, _keys, _context: None,
+    )
+    manager._release_promotion_plan = (
+        lambda req_id, _reason: manager._promotion_plans.pop(req_id, None)
+    )
+    manager._record_promotion_state_snapshot = lambda **_kwargs: None
+
+
+def test_capacity_completion_attributes_complete_cpu_and_ssd_kv_groups(
+    monkeypatch,
+):
+    logical = [
+        [_group_key(seed, group) for group in (0, 1)]
+        for seed in (40, 41)
+    ]
+    keys = [key for group in logical for key in group]
+    primary, tier = _Primary(8), _Secondary(keys)
+    manager = _manager(primary, tier)
+    _patch_capacity_load_lifecycle(monkeypatch, manager)
+    request_id = "capacity:run:p0:recovery"
+    assert manager.bind_capacity_probe(
+        request_id=request_id,
+        schema="saver.capacity-boundary.v1",
+        run_nonce="run",
+        prefix_index=0,
+        capacity_role="recovery",
+        prompt_tokens=48,
+        prompt_token_ids_sha256="a" * 64,
+        gpu_local_tokens=16,
+    )
+    manager._promotion_scans[request_id] = _scan(
+        request_id, keys, tier
+    )
+    manager._promotion_plans[request_id] = SimpleNamespace(
+        secondary_keys=set(logical[1]),
+        logical_position_by_key=manager._logical_position_by_key(keys),
+    )
+
+    context = ReqContext(request_id)
+    manager.prepare_load(keys, context)
+    manager.complete_load(list(reversed(keys)), context)
+
+    completed = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "capacity_external_gpu_load_completed"
+    )
+    assert completed["success"] is True
+    assert completed["complete_group_positions"] == [1, 2]
+    assert completed["cpu_complete_group_positions"] == [1]
+    assert completed["ssd_complete_group_positions"] == [2]
+    assert completed["complete_tokens"] == 32
+    assert completed["cpu_complete_tokens"] == 16
+    assert completed["ssd_complete_tokens"] == 16
+    assert {
+        (item["logical_position"], item["group_index"], item["source"])
+        for item in completed["key_position_pairs"]
+    } == {
+        (1, 0, "cpu"),
+        (1, 1, "cpu"),
+        (2, 0, "ssd"),
+        (2, 1, "ssd"),
+    }
+
+
+def test_capacity_completion_fails_closed_for_incomplete_group_or_conflict(
+    monkeypatch,
+):
+    key = _group_key(50, 0)
+    primary, tier = _Primary(8), _Secondary([key])
+    manager = _manager(primary, tier)
+    _patch_capacity_load_lifecycle(monkeypatch, manager)
+    request_id = "capacity:run:p1:recovery"
+    binding = dict(
+        request_id=request_id,
+        schema="saver.capacity-boundary.v1",
+        run_nonce="run",
+        prefix_index=1,
+        capacity_role="recovery",
+        prompt_tokens=16,
+        prompt_token_ids_sha256="b" * 64,
+        gpu_local_tokens=0,
+    )
+    assert manager.bind_capacity_probe(**binding)
+    assert manager.bind_capacity_probe(**binding)
+    manager._promotion_scans[request_id] = _scan(
+        request_id, [key], tier
+    )
+    context = ReqContext(request_id)
+    manager.prepare_load([key], context)
+    manager.complete_load([key], context)
+    completed = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "capacity_external_gpu_load_completed"
+    )
+    assert completed["success"] is False
+    assert completed["failure_code"] == "incomplete_kv_group"
+    assert completed["complete_tokens"] == 0
+
+    conflict = dict(binding, gpu_local_tokens=16)
+    assert manager.bind_capacity_probe(**conflict) is False
+    conflict_event = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "capacity_scheduler_boundary_observed"
+        and fields["success"] is False
+    ][-1]
+    assert conflict_event["failure_code"] == "binding_conflict"

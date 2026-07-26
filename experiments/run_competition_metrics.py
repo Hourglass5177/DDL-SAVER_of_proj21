@@ -80,6 +80,31 @@ from src.runtime.saver_bench import (
 )
 
 
+EXACT_TRACE_REPLAY_SCHEMA_VERSION = "saver.exact-trace-replay.v2"
+_ARRIVAL_TIMING_DISTRIBUTION_FIELDS = (
+    "count",
+    "mean",
+    "p50",
+    "p95",
+    "p99",
+    "max",
+)
+_ARRIVAL_TIMING_SEGMENTS = (
+    "deadline_wakeup_lag_ms",
+    "semaphore_client_queue_ms",
+    "semaphore_acquire_to_http_started_ms",
+)
+_ARRIVAL_TIMING_ROW_FIELDS = {
+    "request_id",
+    "scheduled_offset_s",
+    "deadline_wakeup_offset_s",
+    "semaphore_acquired_offset_s",
+    "dispatch_offset_s",
+    "http_started_offset_s",
+    *_ARRIVAL_TIMING_SEGMENTS,
+}
+
+
 def _atomic_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -821,6 +846,78 @@ def _exact_trace_replay_evidence(
     replay = replay if isinstance(replay, dict) else {}
     scaled_offsets_sha = replay.get("scaled_offsets_sha256")
     dispatch_lag = replay.get("max_dispatch_lag_ms")
+    raw_schema_version = raw.get("schema_version")
+
+    def valid_timing_distribution(value: Any) -> bool:
+        if not isinstance(value, dict):
+            return False
+        if set(value) != set(_ARRIVAL_TIMING_DISTRIBUTION_FIELDS):
+            return False
+        count = value.get("count")
+        if (
+            not isinstance(count, int)
+            or isinstance(count, bool)
+            or count != len(expected_ids)
+        ):
+            return False
+        try:
+            metrics = {
+                name: float(value[name])
+                for name in _ARRIVAL_TIMING_DISTRIBUTION_FIELDS
+                if name != "count"
+            }
+        except (KeyError, TypeError, ValueError):
+            return False
+        if any(not math.isfinite(metric) or metric < 0.0 for metric in metrics.values()):
+            return False
+        return bool(
+            metrics["p50"] <= metrics["p95"] <= metrics["p99"] <= metrics["max"]
+            and metrics["mean"] <= metrics["max"]
+        )
+
+    arrival_timing = {
+        segment: replay.get(segment) for segment in _ARRIVAL_TIMING_SEGMENTS
+    }
+    recomputed_arrival_timing: dict[str, dict[str, float | int]] = {}
+    recomputed_dispatch_lag_ms: float | None = None
+    per_request_timing_valid = False
+
+    def percentile(values: list[float], quantile: float) -> float:
+        ordered = sorted(values)
+        position = (len(ordered) - 1) * quantile
+        lower = int(position)
+        upper = min(len(ordered) - 1, lower + 1)
+        weight = position - lower
+        return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
+
+    def timing_distribution(values: list[float]) -> dict[str, float | int]:
+        return {
+            "count": len(values),
+            "mean": statistics.mean(values),
+            "p50": percentile(values, 0.50),
+            "p95": percentile(values, 0.95),
+            "p99": percentile(values, 0.99),
+            "max": max(values),
+        }
+
+    def distributions_match(
+        reported: Any,
+        recomputed: dict[str, float | int],
+    ) -> bool:
+        if not valid_timing_distribution(reported):
+            return False
+        return all(
+            reported[field] == recomputed[field]
+            if field == "count"
+            else math.isclose(
+                float(reported[field]),
+                float(recomputed[field]),
+                rel_tol=1e-9,
+                abs_tol=1e-6,
+            )
+            for field in _ARRIVAL_TIMING_DISTRIBUTION_FIELDS
+        )
+
     try:
         manifest_rate = float(manifest["arrival_process"]["request_rate"])
         offered_rate = float(replay["offered_rate"])
@@ -835,6 +932,98 @@ def _exact_trace_replay_evidence(
             scaled_offsets, sort_keys=True, separators=(",", ":")
         ).encode("utf-8")
         expected_offsets_sha = hashlib.sha256(offsets_payload).hexdigest()
+        timing_rows = replay["per_request_timing"]
+        start_times = raw["start_times"]
+        if (
+            not isinstance(timing_rows, list)
+            or len(timing_rows) != len(expected_ids)
+            or not isinstance(start_times, list)
+            or len(start_times) != len(expected_ids)
+        ):
+            raise ValueError("per-request arrival timing cardinality mismatch")
+        segment_values = {
+            segment: [] for segment in _ARRIVAL_TIMING_SEGMENTS
+        }
+        dispatch_lags: list[float] = []
+        for index, (row, expected_id, scheduled_offset) in enumerate(
+            zip(timing_rows, expected_ids, scaled_offsets)
+        ):
+            if not isinstance(row, dict) or set(row) != _ARRIVAL_TIMING_ROW_FIELDS:
+                raise ValueError("invalid per-request arrival timing row")
+            if row.get("request_id") != expected_id:
+                raise ValueError("per-request arrival timing identity mismatch")
+            numeric = {
+                field: float(row[field])
+                for field in _ARRIVAL_TIMING_ROW_FIELDS
+                if field != "request_id"
+            }
+            start_time = float(start_times[index])
+            if any(
+                not math.isfinite(value) or value < 0.0
+                for value in (*numeric.values(), start_time)
+            ):
+                raise ValueError("arrival timing contains invalid clock values")
+            scheduled = numeric["scheduled_offset_s"]
+            woke = numeric["deadline_wakeup_offset_s"]
+            acquired = numeric["semaphore_acquired_offset_s"]
+            dispatched = numeric["dispatch_offset_s"]
+            http_started = numeric["http_started_offset_s"]
+            if (
+                not math.isclose(
+                    scheduled, scheduled_offset, rel_tol=1e-9, abs_tol=1e-9
+                )
+                or not math.isclose(
+                    dispatched, start_time, rel_tol=1e-9, abs_tol=1e-9
+                )
+                or not (woke <= acquired <= dispatched <= http_started)
+            ):
+                raise ValueError("arrival timing order or offsets are inconsistent")
+            recomputed_segments = {
+                "deadline_wakeup_lag_ms": max(
+                    0.0, (woke - scheduled) * 1000.0
+                ),
+                "semaphore_client_queue_ms": (acquired - woke) * 1000.0,
+                "semaphore_acquire_to_http_started_ms": (
+                    http_started - acquired
+                )
+                * 1000.0,
+            }
+            if any(
+                not math.isclose(
+                    numeric[segment],
+                    value,
+                    rel_tol=1e-9,
+                    abs_tol=1e-6,
+                )
+                for segment, value in recomputed_segments.items()
+            ):
+                raise ValueError("arrival timing segments do not match clocks")
+            for segment, value in recomputed_segments.items():
+                segment_values[segment].append(value)
+            dispatch_lags.append(max(0.0, (dispatched - scheduled) * 1000.0))
+        recomputed_arrival_timing = {
+            segment: timing_distribution(values)
+            for segment, values in segment_values.items()
+        }
+        recomputed_dispatch_lag_ms = max(dispatch_lags)
+        per_request_timing_valid = bool(
+            all(
+                distributions_match(
+                    arrival_timing[segment],
+                    recomputed_arrival_timing[segment],
+                )
+                for segment in _ARRIVAL_TIMING_SEGMENTS
+            )
+            and isinstance(dispatch_lag, (int, float))
+            and not isinstance(dispatch_lag, bool)
+            and math.isfinite(float(dispatch_lag))
+            and math.isclose(
+                float(dispatch_lag),
+                recomputed_dispatch_lag_ms,
+                rel_tol=1e-9,
+                abs_tol=1e-6,
+            )
+        )
         rate_fields_valid = bool(
             manifest_rate > 0
             and offered_rate > 0
@@ -851,7 +1040,7 @@ def _exact_trace_replay_evidence(
         expected_offsets_sha = None
         rate_fields_valid = False
     checks = {
-        "schema": raw.get("schema_version") == "saver.exact-trace-replay.v1",
+        "schema_version": raw_schema_version == EXACT_TRACE_REPLAY_SCHEMA_VERSION,
         "trace_sha256": (
             bool(manifest.get("trace_sha256"))
             and replay.get("trace_sha256") == manifest.get("trace_sha256")
@@ -864,24 +1053,61 @@ def _exact_trace_replay_evidence(
             and scaled_offsets_sha == expected_offsets_sha
         ),
         "dispatch_lag": (
-            isinstance(dispatch_lag, (int, float))
-            and not isinstance(dispatch_lag, bool)
-            and math.isfinite(float(dispatch_lag))
-            and float(dispatch_lag) >= 0.0
-            and float(dispatch_lag) <= float(max_dispatch_lag_ms)
+            per_request_timing_valid
+            and recomputed_dispatch_lag_ms is not None
+            and recomputed_dispatch_lag_ms <= float(max_dispatch_lag_ms)
         ),
+        **{
+            segment: (
+                per_request_timing_valid
+                and segment in recomputed_arrival_timing
+            )
+            for segment in _ARRIVAL_TIMING_SEGMENTS
+        },
     }
     failed = [name for name, valid in checks.items() if not valid]
+    if raw_schema_version == "saver.exact-trace-replay.v1":
+        schema_reason = (
+            "legacy exact replay schema v1 is fail-closed; rerun with "
+            f"{EXACT_TRACE_REPLAY_SCHEMA_VERSION}"
+        )
+    elif raw_schema_version != EXACT_TRACE_REPLAY_SCHEMA_VERSION:
+        schema_reason = (
+            "unsupported exact replay schema "
+            f"{raw_schema_version!r}; required {EXACT_TRACE_REPLAY_SCHEMA_VERSION}"
+        )
+    else:
+        schema_reason = ""
     return {
         "passed": not failed,
         "applicable": True,
-        "reason": "" if not failed else "invalid exact replay evidence: " + ", ".join(failed),
+        "reason": (
+            ""
+            if not failed
+            else "; ".join(
+                value
+                for value in (
+                    schema_reason,
+                    "invalid exact replay evidence: " + ", ".join(failed),
+                )
+                if value
+            )
+        ),
         "checks": checks,
+        "schema_version": raw_schema_version,
+        "required_schema_version": EXACT_TRACE_REPLAY_SCHEMA_VERSION,
+        "legacy_schema_fail_closed": (
+            raw_schema_version == "saver.exact-trace-replay.v1"
+        ),
         "trace_sha256": replay.get("trace_sha256"),
         "scaled_offsets_sha256": scaled_offsets_sha,
         "expected_scaled_offsets_sha256": expected_offsets_sha,
         "max_dispatch_lag_ms": dispatch_lag,
         "max_dispatch_lag_limit_ms": max_dispatch_lag_ms,
+        "arrival_timing": arrival_timing,
+        "recomputed_arrival_timing": recomputed_arrival_timing,
+        "per_request_timing_valid": per_request_timing_valid,
+        "recomputed_max_dispatch_lag_ms": recomputed_dispatch_lag_ms,
     }
 
 
@@ -2197,12 +2423,59 @@ def _performance_claim_eligible_single_result(payload: dict[str, Any]) -> bool:
     )
 
 
+def _capacity_point_classification(
+    *,
+    process_returncode: int,
+    payload: dict[str, Any],
+    client_contract_passed: bool,
+    physical_coverage_passed: bool,
+    exact: bool,
+    errors: int,
+    resource_valid: bool,
+    commit_evidence_passed: bool,
+) -> str:
+    """Classify a fixed capacity diagnostic without inventing a boundary."""
+    capacity_evidence = payload.get("capacity_boundary_evidence", {})
+    evidence_classification = (
+        str(capacity_evidence.get("classification", "invalid_measurement"))
+        if isinstance(capacity_evidence, dict)
+        else "invalid_measurement"
+    )
+    common_gates = bool(
+        process_returncode == 0
+        and exact
+        and errors == 0
+        and client_contract_passed
+        and resource_valid
+        and commit_evidence_passed
+    )
+    if (
+        not common_gates
+        or not physical_coverage_passed
+        or evidence_classification != "pass"
+    ):
+        return "invalid_measurement"
+    return "pass"
+
+
+def _capacity_point_contract(
+    args: argparse.Namespace,
+    *,
+    capacity_boundary_diagnostic: bool,
+) -> tuple[str, float]:
+    if capacity_boundary_diagnostic:
+        return "saver.capacity-boundary.v1", 1.0
+    return "saver.effective-context.v2", float(args.capacity_hit_fraction)
+
+
 def _build_capacity_command(
     args: argparse.Namespace,
     mode: str,
     fillers: int,
     run_dir: Path,
     port: int,
+    *,
+    capacity_boundary_diagnostic: bool = False,
 ) -> list[str]:
     command = [
         sys.executable,
@@ -2266,6 +2539,12 @@ def _build_capacity_command(
         "--runtime-parent",
         str(run_dir / "server-runtime"),
     ]
+    if capacity_boundary_diagnostic:
+        if mode != "saver-offload":
+            raise ValueError(
+                "capacity-boundary diagnostic is only supported by saver-offload"
+            )
+        command.extend(["--capacity-boundary-diagnostic", "--metrics-mode", "diagnostic"])
     if mode == "saver-offload" and args.saver_persistence_mode == "restart":
         command.extend(["--saver-ssd-root", str(run_dir / "ssd")])
     if args.kv_cache_dtype:
@@ -2296,9 +2575,18 @@ def _run_capacity_point(
     attempt: int,
     run_dir: Path,
     port: int,
+    *,
+    capacity_boundary_diagnostic: bool = False,
 ) -> dict[str, Any]:
     run_dir.mkdir(parents=True, exist_ok=False)
-    command = _build_capacity_command(args, mode, fillers, run_dir, port)
+    command = _build_capacity_command(
+        args,
+        mode,
+        fillers,
+        run_dir,
+        port,
+        capacity_boundary_diagnostic=capacity_boundary_diagnostic,
+    )
     started = time.monotonic()
     try:
         if mode == "saver-offload":
@@ -2321,6 +2609,15 @@ def _run_capacity_point(
             payload.get("validation", {}).get("recovery_cached_tokens", 0) or 0
         )
         recovery_coverage = _read_capacity_recovery_coverage(run_dir)
+        capacity_evidence = payload.get("capacity_boundary_evidence", {})
+        if not isinstance(capacity_evidence, dict):
+            capacity_evidence = {}
+        client_contract_passed = (
+            capacity_evidence.get("client_contract_passed") is True
+        )
+        physical_coverage_passed = (
+            capacity_evidence.get("passed") is True
+        )
         external = int(
             payload.get("metrics", {}).get("external_cache_hit_tokens", 0) or 0
         )
@@ -2336,44 +2633,67 @@ def _run_capacity_point(
         )
         reuse_source = _capacity_reuse_source(recovery_cached, external)
         min_recovery_fraction = recovery_coverage.get("min_fraction")
-        physical_reuse = (
-            reuse_source is not None
-            and recovery_coverage.get("request_count") == fillers
-            and min_recovery_fraction is not None
-            and float(min_recovery_fraction) >= args.capacity_hit_fraction
-        )
         resource_valid = resource.get("valid") is True
         commit_evidence = _qualified_commit_evidence(
             args,
             git_commit=payload.get("config", {}).get("metrics_git_commit"),
             git_dirty=payload.get("config", {}).get("metrics_git_dirty"),
         )
-        passed = (
-            process.returncode == 0
-            and not diagnostic_only
-            and exact
-            and errors == 0
-            and physical_reuse
-            and (resource_valid or getattr(args, "diagnostic", False))
-            and commit_evidence["passed"]
-        )
+        if capacity_boundary_diagnostic:
+            classification = _capacity_point_classification(
+                process_returncode=process.returncode,
+                payload=payload,
+                client_contract_passed=client_contract_passed,
+                physical_coverage_passed=physical_coverage_passed,
+                exact=exact,
+                errors=errors,
+                resource_valid=resource_valid,
+                commit_evidence_passed=commit_evidence["passed"],
+            )
+            passed = classification == "pass"
+        else:
+            physical_reuse = (
+                reuse_source is not None
+                and recovery_coverage.get("request_count") == fillers
+                and min_recovery_fraction is not None
+                and float(min_recovery_fraction) >= args.capacity_hit_fraction
+            )
+            passed = bool(
+                process.returncode == 0
+                and not diagnostic_only
+                and exact
+                and errors == 0
+                and physical_reuse
+                and (resource_valid or getattr(args, "diagnostic", False))
+                and commit_evidence["passed"]
+            )
+            classification = "pass" if passed else "invalid_measurement"
         reason = ""
         if not passed:
             reason = (
                 f"exit={process.returncode}, exact={exact}, errors={errors}, "
-                f"recovery_cached={recovery_cached}, external={external}, "
+                f"classification={classification}, exact={exact}, errors={errors}, "
+                f"client_contract={client_contract_passed}, "
+                f"physical_coverage={physical_coverage_passed}, "
+                f"recovery_cached_diagnostic={recovery_cached}, external={external}, "
                 f"recovery_requests={recovery_coverage.get('request_count')}/{fillers}, "
-                f"min_hit_fraction={min_recovery_fraction}, "
+                f"min_hit_fraction_diagnostic={min_recovery_fraction}, "
                 f"diagnostic_only={diagnostic_only}, "
                 f"resource_valid={resource_valid}, "
                 f"commit={commit_evidence['reason'] or 'valid'}"
             )
+        point_schema, required_hit_fraction = _capacity_point_contract(
+            args,
+            capacity_boundary_diagnostic=capacity_boundary_diagnostic,
+        )
         point = {
-            "schema_version": "saver.effective-context.v2",
+            "schema_version": point_schema,
             "mode": mode,
             "fillers": fillers,
             "attempt": attempt,
             "passed": passed,
+            "classification": classification,
+            "boundary_eligible_failure": classification == "capacity_exhausted",
             "reason": reason,
             "diagnostic_only_artifact": diagnostic_only,
             "working_set_tokens": _read_working_set_tokens(run_dir),
@@ -2381,7 +2701,8 @@ def _run_capacity_point(
             "external_hit_tokens": external,
             "physical_reuse_source": reuse_source,
             "recovery_coverage": recovery_coverage,
-            "required_min_hit_fraction": args.capacity_hit_fraction,
+            "capacity_boundary_evidence": capacity_evidence,
+            "required_min_hit_fraction": required_hit_fraction,
             "saver_demote_count": demote_count,
             "saver_promote_count": promote_count,
             "saver_ssd_to_gpu_completed_keys": ssd_gpu_completed,
@@ -2407,12 +2728,18 @@ def _run_capacity_point(
             "command": command,
         }
     except Exception as exc:
+        point_schema, _required_hit_fraction = _capacity_point_contract(
+            args,
+            capacity_boundary_diagnostic=capacity_boundary_diagnostic,
+        )
         point = {
-            "schema_version": "saver.effective-context.v2",
+            "schema_version": point_schema,
             "mode": mode,
             "fillers": fillers,
             "attempt": attempt,
             "passed": False,
+            "classification": "invalid_measurement",
+            "boundary_eligible_failure": False,
             "reason": f"{type(exc).__name__}: {exc}",
             "elapsed_s": time.monotonic() - started,
             "command": command,
@@ -2423,7 +2750,57 @@ def _run_capacity_point(
     return point
 
 
+def _run_fixed_capacity_diagnostic(
+    args: argparse.Namespace,
+    modes: list[str],
+    root: Path,
+) -> dict:
+    if modes != ["saver-offload"]:
+        raise RuntimeError(
+            "capacity-boundary diagnostic requires exactly --modes saver-offload"
+        )
+    fillers = getattr(args, "capacity_diagnostic_fillers", None)
+    if fillers is None or int(fillers) <= 0:
+        raise RuntimeError(
+            "capacity-boundary diagnostic requires --capacity-diagnostic-fillers"
+        )
+    root.mkdir(parents=True, exist_ok=False)
+    point = _run_capacity_point(
+        args,
+        "saver-offload",
+        int(fillers),
+        1,
+        root / "saver-offload" / f"fixed-fill{int(fillers)}-a1",
+        args.port_base + 1,
+        capacity_boundary_diagnostic=True,
+    )
+    classification = str(point.get("classification", "invalid_measurement"))
+    return {
+        "schema_version": "saver.capacity-boundary.v1",
+        "diagnostic_only": True,
+        "performance_claim_eligible": False,
+        "search_performed": False,
+        "fixed_fillers": int(fillers),
+        "point": point,
+        "boundary_status": (
+            "fixed_point_pass" if classification == "pass" else classification
+        ),
+        "boundary_eligible_failure": False,
+        "effective_context_tokens": None,
+        "context_extension_factor": None,
+        "reason": (
+            "one fixed diagnostic point cannot establish an effective-context "
+            "boundary or a context-extension factor"
+        ),
+    }
+
+
 def run_capacity(args: argparse.Namespace, modes: list[str], root: Path) -> dict:
+    """Run an explicit fixed diagnostic, or retain the formal search path."""
+    fixed_fillers = getattr(args, "capacity_diagnostic_fillers", None)
+    if bool(getattr(args, "diagnostic", False)) and fixed_fillers is not None:
+        return _run_fixed_capacity_diagnostic(args, modes, root)
+
     requested_modes = list(modes)
     modes = [
         mode for mode in modes
@@ -2692,6 +3069,15 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--capacity-confirmations", type=int, default=3)
     parser.add_argument("--capacity-hit-fraction", type=float, default=0.95)
     parser.add_argument("--capacity-baseline", default="apc")
+    parser.add_argument(
+        "--capacity-diagnostic-fillers",
+        type=int,
+        default=None,
+        help=(
+            "one explicit working-set size for saver.capacity-boundary.v1; "
+            "does not run a search or produce a context factor"
+        ),
+    )
     return parser.parse_args()
 
 
@@ -2984,12 +3370,22 @@ def main() -> None:
             "native Linux execution is still required before making performance claims"
         ),
     }
-    report["scorecard"] = build_competition_scorecard(
-        report,
-        modes=modes,
-        throughput_baseline=args.throughput_baseline,
-        capacity_baseline=args.capacity_baseline,
-    )
+    if (
+        args.phase == "capacity"
+        and args.diagnostic
+        and args.capacity_diagnostic_fillers is not None
+    ):
+        report["scorecard"] = {
+            "available": False,
+            "reason": "fixed capacity diagnostic does not establish a boundary",
+        }
+    else:
+        report["scorecard"] = build_competition_scorecard(
+            report,
+            modes=modes,
+            throughput_baseline=args.throughput_baseline,
+            capacity_baseline=args.capacity_baseline,
+        )
     _atomic_json(root / "competition_metrics.json", report)
 
 

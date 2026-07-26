@@ -1167,3 +1167,63 @@ leading完整KV-group，其他路径继续把oversized输入交给上游并保�
 
 该修复只隔离非性能路径，未改变`e1345eb`原生点使用的geometric性能路径；不以换窗口或
 审计收尾为由重跑云端。下一步仅剩独立复审、提交和推送。
+
+## 2026-07-27 有效上下文/arrival测量链本地候选
+
+行动基线为`04a8ea43a447beb7091da81b25c2ec31e52e0158`，开始时
+`gzy == origin/gzy`且工作树clean。用户按`docs/current-status.md` §1.6只解冻测量链修复
+和极少量固定诊断；正式goodput、容量搜索、完整消融、最终矩阵、顺序平衡和多seed继续冻结。
+
+本地候选完成：
+
+1. exact trace replay schema升级为`saver.exact-trace-replay.v2`，保留总dispatch lag硬门禁，
+   新增逐请求时钟链并复算deadline wakeup、client semaphore queue和semaphore→HTTP
+   start三段分布及总lag；旧v1、缺失/NaN/负值、长度/时序冲突和汇总篡改fail-closed；
+2. working-set workload使用真实tokenizer精确token ID，保证每个prefix严格等长，并在首个
+   KV block内高熵去重；
+3. `saver.capacity-boundary.v1`通过专用diagnostic connector绑定稳定request ID、run nonce、
+   prefix/role、prompt token数和token SHA；manager记录scheduler GPU-local边界、prepare时
+   冻结CPU/SSD key与绝对逻辑位置、complete时只接受完整KV group；
+4. runner逐请求对账GPU+CPU/SSD逻辑位置完整覆盖；SSD来源逐key要求
+   `ssd_load_complete ≤ 同request promotion_gpu_load_completed ≤ capacity complete`，
+   并与aggregate token和completed request集合精确一致；
+5. raw parse/foreign/失败或未知capacity事件、身份/位置/键冲突和聚合噪声一律fail-closed；
+   全GPU零external是合法正例；
+6. 固定diagnostic参数没有泄漏到冻结中的正式capacity命令，artifact明确
+   `performance_claim_eligible=false`。
+
+架构复核确认：现有scheduler/prepared/completed三事件只能证明完整覆盖，不能把短缺判为
+`capacity_exhausted`。策略拒绝、资源回退、等待超时或未排空后台任务都可能产生相同形态；
+部分external prefix命中后尾缺又可能有prepare/complete。当前任何短缺只判
+`invalid_measurement`、`boundary_eligible_failure=false`。真正的容量边界还需逐请求最终
+lookup终态、external token数、首个缺口、明确`all_tiers_source_absent`、reference完整物化
+和恢复前静默期；若要声称物理容量因果，还需key级淘汰lineage。
+
+只读吞吐审计提出MLT双重host copy，但主Agent复核既有性能点为MLT off，CPU→GPU实际走
+vLLM native handler，不执行MLT `gather_cpu/host_pack`；该假设不能采信，也不恢复历史
+No-Go的direct-primary路线。
+
+当前已验证：
+
+```text
+python -m pytest -q \
+  tests/test_saver/test_core_metrics_and_runner.py \
+  tests/test_saver/test_core_manager_lifecycle.py
+32 passed
+
+python -m pytest -q tests/test_saver
+98 passed
+
+module boundaries: passed
+repository hygiene: passed
+compileall: passed
+关键CLI help: passed
+git diff --check: passed
+独立审计: PASS / NO BLOCK
+```
+
+独立审计曾阻断正式working-set无nonce误入probe、arrival汇总不可复算及正式schema/threshold
+污染，均已修复并补正反例。尚未上云，未运行capacity/search或新吞吐点。当前唯一任务是
+提交推送，以新commit建立clean原生worktree，只运行一个固定
+working-set diagnostic。该点任何身份、输出、资源、raw/aggregate或物理因果门禁失败立即
+停止；通过后才考虑一个arrival-v2固定压力诊断。

@@ -23,6 +23,9 @@ if str(REPO) not in sys.path:
 from src.runtime.adaptive_trace import load_trace  # noqa: E402
 
 
+EXACT_TRACE_REPLAY_SCHEMA_VERSION = "saver.exact-trace-replay.v2"
+
+
 def _percentile(values: list[float], quantile: float) -> float | None:
     if not values:
         return None
@@ -32,6 +35,28 @@ def _percentile(values: list[float], quantile: float) -> float | None:
     upper = min(len(ordered) - 1, lower + 1)
     weight = position - lower
     return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
+
+
+def _arrival_timing_distribution_ms(values: list[float]) -> dict[str, float | int]:
+    """Return the auditable distribution for one client-side arrival segment.
+
+    These values are recorded independently of response success: a failed HTTP
+    request can still explain an arrival-contract violation.  Rejecting an
+    invalid local clock value is preferable to silently converting it to zero.
+    """
+    if not values:
+        raise ValueError("arrival timing distribution requires at least one value")
+    normalized = [float(value) for value in values]
+    if any(not math.isfinite(value) or value < 0.0 for value in normalized):
+        raise ValueError("arrival timing values must be finite and non-negative")
+    return {
+        "count": len(normalized),
+        "mean": statistics.mean(normalized),
+        "p50": _percentile(normalized, 0.50),
+        "p95": _percentile(normalized, 0.95),
+        "p99": _percentile(normalized, 0.99),
+        "max": max(normalized),
+    }
 
 
 def _scaled_arrival_offsets(
@@ -60,6 +85,7 @@ async def _stream_completion(
     request: dict[str, Any],
 ) -> dict[str, Any]:
     started = time.monotonic()
+    http_started = started
     first_token_at: float | None = None
     token_times: list[float] = []
     text_parts: list[str] = []
@@ -75,6 +101,10 @@ async def _stream_completion(
         "stream_options": {"include_usage": True},
     }
     try:
+        # ``ClientSession.post`` starts the HTTP request while entering its
+        # async context.  Timestamp immediately before that transition so the
+        # caller can separate semaphore wait from client-side HTTP start.
+        http_started = time.monotonic()
         async with session.post(
             url,
             json=body,
@@ -120,6 +150,7 @@ async def _stream_completion(
             "success": False,
             "error": f"{type(exc).__name__}: {exc}",
             "started": started,
+            "http_started": http_started,
             "finished": time.monotonic(),
             "ttft": 0.0,
             "itls": [],
@@ -140,6 +171,7 @@ async def _stream_completion(
             "success": False,
             "error": "stream response lacks completion-token usage",
             "started": started,
+            "http_started": http_started,
             "finished": finished,
             "ttft": ttft,
             "itls": itls,
@@ -154,6 +186,7 @@ async def _stream_completion(
         "success": first_token_at is not None,
         "error": "" if first_token_at is not None else "empty streamed response",
         "started": started,
+        "http_started": http_started,
         "finished": finished,
         "ttft": ttft,
         "itls": itls,
@@ -191,16 +224,41 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             delay = deadline - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
-            async with semaphore:
+            woke_at = time.monotonic()
+            semaphore_queued_at = woke_at
+            await semaphore.acquire()
+            semaphore_acquired_at = time.monotonic()
+            try:
                 result = await _stream_completion(
                     session,
                     url=f"{args.base_url.rstrip('/')}/v1/completions",
                     model=args.model,
                     request=requests[index],
                 )
-                result["scheduled_offset_s"] = offsets_s[index]
-                result["dispatch_offset_s"] = result["started"] - run_started
-                results[index] = result
+            finally:
+                semaphore.release()
+            result["scheduled_offset_s"] = offsets_s[index]
+            result["deadline_wakeup_offset_s"] = woke_at - run_started
+            result["semaphore_acquired_offset_s"] = (
+                semaphore_acquired_at - run_started
+            )
+            result["dispatch_offset_s"] = result["started"] - run_started
+            result["http_started_offset_s"] = (
+                result["http_started"] - run_started
+            )
+            # Event-loop timers are allowed to wake slightly early.  The
+            # scheduling *lag* is zero in that case; the raw dispatch
+            # contract remains independently fail-closed below.
+            result["deadline_wakeup_lag_ms"] = max(
+                0.0, (woke_at - deadline) * 1000.0
+            )
+            result["semaphore_client_queue_ms"] = (
+                semaphore_acquired_at - semaphore_queued_at
+            ) * 1000.0
+            result["semaphore_acquire_to_http_started_ms"] = (
+                result["http_started"] - semaphore_acquired_at
+            ) * 1000.0
+            results[index] = result
 
         await asyncio.gather(*(dispatch(index) for index in range(len(requests))))
 
@@ -229,7 +287,7 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         if result["success"]
     )
     payload = {
-        "schema_version": "saver.exact-trace-replay.v1",
+        "schema_version": EXACT_TRACE_REPLAY_SCHEMA_VERSION,
         "completed": len(successful),
         "failed": len(requests) - len(successful),
         "request_throughput": len(successful) / elapsed_s,
@@ -259,12 +317,58 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             "offered_rate": args.request_rate,
             "scale": scale,
             "scaled_offsets_sha256": hashlib.sha256(offsets_payload).hexdigest(),
+            "per_request_timing": [
+                {
+                    "request_id": str(result["request_id"]),
+                    "scheduled_offset_s": float(result["scheduled_offset_s"]),
+                    "deadline_wakeup_offset_s": float(
+                        result["deadline_wakeup_offset_s"]
+                    ),
+                    "semaphore_acquired_offset_s": float(
+                        result["semaphore_acquired_offset_s"]
+                    ),
+                    "dispatch_offset_s": float(result["dispatch_offset_s"]),
+                    "http_started_offset_s": float(
+                        result["http_started_offset_s"]
+                    ),
+                    "deadline_wakeup_lag_ms": float(
+                        result["deadline_wakeup_lag_ms"]
+                    ),
+                    "semaphore_client_queue_ms": float(
+                        result["semaphore_client_queue_ms"]
+                    ),
+                    "semaphore_acquire_to_http_started_ms": float(
+                        result["semaphore_acquire_to_http_started_ms"]
+                    ),
+                }
+                for result in completed_results
+            ],
             "max_dispatch_lag_ms": max(
                 (
                     result["dispatch_offset_s"] - result["scheduled_offset_s"]
                 )
                 * 1000.0
                 for result in completed_results
+            ),
+            "deadline_wakeup_lag_ms": _arrival_timing_distribution_ms(
+                [
+                    float(result["deadline_wakeup_lag_ms"])
+                    for result in completed_results
+                ]
+            ),
+            "semaphore_client_queue_ms": _arrival_timing_distribution_ms(
+                [
+                    float(result["semaphore_client_queue_ms"])
+                    for result in completed_results
+                ]
+            ),
+            "semaphore_acquire_to_http_started_ms": (
+                _arrival_timing_distribution_ms(
+                    [
+                        float(result["semaphore_acquire_to_http_started_ms"])
+                        for result in completed_results
+                    ]
+                )
             ),
         },
         "ttft_ms": {

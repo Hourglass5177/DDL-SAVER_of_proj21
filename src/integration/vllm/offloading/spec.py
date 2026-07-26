@@ -81,6 +81,7 @@ _ALLOWED_EXTRA_CONFIG = {
     "diagnostic_pair_nonce",
     "diagnostic_pair_index",
     "diagnostic_expected_gpu_local_tokens",
+    "capacity_run_nonce",
 }
 
 
