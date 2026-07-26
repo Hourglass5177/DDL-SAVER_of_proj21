@@ -2586,7 +2586,7 @@ def _parse_args() -> argparse.Namespace:
             "cross-service persistence and is not the formal performance default"
         ),
     )
-    parser.add_argument("--mlt-mode", choices=["off", "auto", "on"], default="auto")
+    parser.add_argument("--mlt-mode", choices=["off", "auto", "on"], default="off")
     parser.add_argument(
         "--native-cpu-ops", choices=["off", "auto", "on"], default="auto"
     )

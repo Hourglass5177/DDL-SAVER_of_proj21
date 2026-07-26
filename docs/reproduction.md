@@ -125,6 +125,9 @@ APC `cached_tokens`、catalog命中或独立非零总量不能替代这些条件
 
 ### 3.4 MLT off/auto/on
 
+性能运行默认`--mlt-mode off`，使用vLLM native transfer；`auto/on`只在MLT专项资格或
+优化实验中显式指定。这样不会因为已知会回退的候选在每次服务启动时重复支付自测成本。
+
 相同单GPU、模型、GPU/CPU/SSD预算下依次运行：
 
 - `off`：native handler + `--require-offload-roundtrip`；

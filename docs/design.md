@@ -45,9 +45,9 @@ payload和storage数据面已从活跃源码退休，历史由Git与progress保�
 - `run`用于单服务、run-scoped的可重建冷层，不承诺进程/主机故障后的复用。启动时创建并截断一个按完整block定长分槽的预分配slab，slot header保存key、group、长度和CRC32，catalog只在本进程内发布；条带worker使用`pwritev/preadv`批量处理任务，避免每个block创建文件、rename和提交SQLite。服务结束后该slab可直接删除，不能跨重启复用。
 - `restart`用于跨服务复用和故障门禁；使用BLAKE2b-128，每个payload先`fdatasync`，同一批次按目录合并`fsync`，再批量提交索引，并要求稳定hash seed和完整namespace身份。
 
-restart文件头记录schema、namespace、内容键、group、payload长度、checksum算法/值和effective codec；run slot header记录足以拒绝错key、错group、截断和checksum不符的数据。checksum算法和codec身份进入namespace。namespace schema变化会安全失效可重算的旧root；identity-v0 decoder只供显式迁移或格式诊断，活跃tier不会把identity-v1新对象继续发布到缺少codec身份的v0 root。两种模式的load都保留完整块、checksum和job级staged all-or-nothing CPU commit；`run`降低的是故障持久性、独立文件事务和密码学摘要强度，不是数据校验或命中门禁。算法或namespace不匹配必须拒绝，run payload不得作为restart复用证据。
+restart文件头记录schema、namespace、内容键、group、payload长度、checksum算法/值和effective codec；run slot header记录足以拒绝错key、错group、截断和checksum不符的数据。checksum算法和codec身份进入namespace。namespace schema变化会安全失效可重算的旧root；identity-v0 decoder只供显式迁移或格式诊断，活跃tier不会把identity-v1新对象继续发布到缺少codec身份的v0 root。两种模式的load都保留完整块、checksum和job级all-or-nothing ready发布；restart使用独立staging后提交，run使用未ready的CPU预留row原位校验。`run`降低的是故障持久性、独立文件事务和密码学摘要强度，不是数据校验或命中门禁。算法或namespace不匹配必须拒绝，run payload不得作为restart复用证据。
 
-SSD执行器把load/store拆成有界任务，worker按当前进程CPU affinity自动定容并共享全局load优先级；只要存在读取任务，任何worker都先服务恢复，但单个worker最多连续处理有界数量的load后必须给等待中的write一次机会，避免持续读流永久饿死紧急降级。store直接对被vLLM ref count保护的共享CPU行计算checksum并写入，不复制整块Python `bytes`。run按一个job的全部条带完成后一次发布内存catalog，任一条带失败则该run job不发布并归还全部slot。restart按完整key独立执行临时文件、原子rename、目录同步和索引/catalog发布；一个批次可以部分成功，`completed_key_ids`只能包含已完成rename/index/catalog发布的key，不能把未发布key计入物理store。任务、读/写job、待读/写bytes均有硬上限；超过写预算只产生可审计的resource-skipped，不能无界排队。
+SSD执行器把load/store拆成有界任务，worker按当前进程CPU affinity自动定容。read worker为前台恢复保留；空闲超过短grace后可以协助store，但最多使用`read_workers-1`个，保证后台写不能占满全部读取能力。write worker在连续处理有界数量的load后必须给等待中的write一次机会，避免持续读流永久饿死紧急降级。store直接对被vLLM ref count保护的共享CPU行计算checksum并写入，不复制整块Python `bytes`。run按一个job的全部条带完成后一次发布内存catalog，任一条带失败则该run job不发布并归还全部slot。restart按完整key独立执行临时文件、原子rename、目录同步和索引/catalog发布；一个批次可以部分成功，`completed_key_ids`只能包含已完成rename/index/catalog发布的key，不能把未发布key计入物理store。任务、读/写job、待读/写bytes均有硬上限；超过写预算只产生可审计的resource-skipped，不能无界排队。
 
 并发store先把key严格分为`existing`、`pending`和`new`。restart和run都不重复写另一个job已经
 持有的pending key，但同一批次的new key仍可正常提交；完成事件分别发布
@@ -57,9 +57,17 @@ SSD执行器把load/store拆成有界任务，worker按当前进程CPU affinity�
 纯existing duplicate在分类后直接成功返回；即使无关写job已占满队列，也不能把它标成
 `write_backpressure`，因为该请求没有产生新的物理写或资源需求。
 
-读取先把同一promotion job的全部block按条带读入一个job级staging区并分别校验；任一block失败或收到取消时不修改CPU目标。全部条带校验成功且job仍有有效consumer后才一次性写入CPU共享区。取消区分排队任务、运行任务和已终态任务；运行中的系统调用可以自然结束，但迟到结果不得再次发布。LRU容量按实际slot/文件字节计算，活跃或受保护key不能被删除；restart启动时清理半写临时文件、删除失效索引并校验孤儿文件。
+`run`读取把vLLM已预留且`lookup=None`的CPU primary row作为原位staging：条带直接
+`preadv`到完整row并在同一view上校验header、key/group、geometry、short-read和CRC32，
+不再分配job级bytearray或执行第二次CPU copy。任一block失败或收到取消时，row可能含有
+不可见的部分字节，但manager必须以`complete_write(..., False)`回收；只有全部条带校验
+成功、最终取消/故障门禁通过且仍有有效consumer后才允许把整个job发布为ready。`restart`
+继续先读入独立job staging，失败时CPU目标字节保持不变，成功后一次性复制提交。取消区分
+排队任务、运行任务和已终态任务；运行中的系统调用可以自然结束，但迟到结果不得再次发布。
+LRU容量按实际slot/文件字节计算，活跃或受保护key不能被删除；restart启动时清理半写临时
+文件、删除失效索引并校验孤儿文件。
 
-staging分配本身也属于事务边界：`MemoryError`或尺寸溢出必须回滚read-byte预算、活动key引用
+restart staging分配本身也属于事务边界：`MemoryError`或尺寸溢出必须回滚read-byte预算、活动key引用
 和pending job状态。run catalog项被移除时，若仍有活动读引用，对应slot进入retired集合，直到
 最后一个引用释放后才可回到free list，防止slot复用造成ABA式错读。主动取消只产生
 `failure_code=canceled`，不把仍通过身份/checksum校验的restart payload当成corruption迁入
@@ -72,6 +80,10 @@ vLLM要求一个外部prefix的全部block同时在CPU primary ready后才会提
 primary的批量`prepare_store`一次性为全部SSD缺失块分配空间；候选不足时该调用不做部分
 逐出，已加的临时引用也立即回滚。SSD job成功后在完成回调内立刻pin住新恢复块，直到正式
 `prepare_load`已经取得CPU→GPU常规引用；准备失败、请求结束、超时和shutdown均成对释放。
+紧邻CPU reserve前的最终revalidation仍逐key保留`True/None/False`语义，但SSD catalog
+通过`lookup_many_for_plan`在一次锁持有中批量采样，并保留resident access及coordinator
+resident/absent反馈；不支持batch API的secondary仍逐key兼容。该probe不跨scheduler step
+缓存，也不能替代最终revalidation。
 
 promotion允许多个请求owner，但同时受三层硬预算约束：`promotion_max_owners`、SSD实际
 `max_pending_read_jobs`以及所有活跃prefix物理block并集不超过CPU primary的
@@ -135,7 +147,7 @@ namespace至少包含模型ID、显式revision、解析后的HuggingFace commit�
 
 `--mlt-mode auto|on|off`控制新路径的双向MLT：
 
-- `auto`是默认值。只有单KV group、`block_size_factor=1`、单worker、标准五维同dtype布局、锁页连续staging和精确page geometry全部满足，并通过真实CUDA正确性自检及相对性能门禁后，才同时启用H2D与D2H MLT。相对性能门禁在未发布任何缓存状态前，使用少量未分配block交替测量三次MLT与vLLM native双向roundtrip中位数；MLT超过native的1.25倍时明确记录`requested=auto/effective=native`及测量值，避免能力可用但生产性能显著更差。
+- `off`是性能运行默认值，直接使用vLLM native transfer，避免在已有原生证据显示MLT较慢时仍支付每次服务启动的MLT正确性/相对性能自测成本。`auto`保留为显式资格模式：只有单KV group、`block_size_factor=1`、单worker、标准五维同dtype布局、锁页连续staging和精确page geometry全部满足，并通过真实CUDA正确性自检及相对性能门禁后，才同时启用H2D与D2H MLT。相对性能门禁在未发布任何缓存状态前，使用少量未分配block交替测量三次MLT与vLLM native双向roundtrip中位数；MLT超过native的1.25倍时明确记录`requested=auto/effective=native`及测量值，避免能力可用但生产性能显著更差。
 - `on`要求MLT能力、正确性自检和启动测量必须完成，否则服务启动失败；它忽略1.25倍慢速阈值并强制MLT，供严格功能门禁和专项优化使用，不代表默认性能选择。
 - `off`明确使用vLLM native handler并保留同口径传输遥测。
 - WSL的原生shared-mmap swap在本机出现过CUDA illegal address，因此`auto`明确使用同步canonical copy，effective engine记录为`wsl-safe-copy`。这不是原生Linux性能配置。
@@ -161,7 +173,7 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 
 ## 指标语义
 
-每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。metrics schema v4汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason及相对性能门禁明细、成功与失败block/token/bytes、admission、external lookup、SSD store/load、transfer latency以及策略feature/decision/feedback/weight/fallback。它还记录每个store prefix的CPU/SSD准入汇总、promotion进入队列/预留/等待/释放/回退的原因和耗时，以及background backing提交或延后的原因。SSD异步job只标记`foreground_store`、`deferred_backing`、`promotion_load`等origin，绝不按时间、key或“最近请求”反推HTTP请求归属；请求ID只出现在scheduler同步决策和完整prefix组装生命周期事件中。store/backing准入、sticky升级和background defer原因分别汇总，不能从最终文件数反推。遥测使用进程内共享长期开启的append fd和有界缓冲；`summary`省略可由job完成事件精确重建的逐块publish事件，`diagnostic`逐事件刷新，`off`只允许非证据型局部性能诊断。
+每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。metrics schema v4汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason及相对性能门禁明细、成功与失败block/token/bytes、admission、external lookup、SSD store/load、transfer latency以及策略feature/decision/feedback/weight/fallback。它还记录每个store prefix的CPU/SSD准入汇总、promotion进入队列/预留/等待/释放/回退的原因和耗时，以及background backing提交或延后的原因。SSD异步job只标记`foreground_store`、`deferred_backing`、`promotion_load`等origin，绝不按时间、key或“最近请求”反推HTTP请求归属；请求ID只出现在scheduler同步决策和完整prefix组装生命周期事件中。store/backing准入、sticky升级和background defer原因分别汇总，不能从最终文件数反推。遥测使用进程内共享长期开启的append fd和有界缓冲；`summary`省略可由job完成事件精确重建的逐块publish事件，按action/reason/target汇总高频policy decision/feedback，并每64个完成请求刷新一次feature summary；`diagnostic`保留逐事件身份并逐事件刷新，`off`只允许非证据型局部性能诊断。
 
 - `external_lookup_positive_count`：scheduler发现完整块已在CPU主层就绪的次数。
 - `external_hit_tokens`：CPU到GPU handler成功完成的物理token数；失败job不计入。

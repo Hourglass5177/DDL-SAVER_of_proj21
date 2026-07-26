@@ -1,13 +1,10 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-26，本次原生运行前`gzy`与`origin/gzy`均为
-> `c94781155d1b260c507964c03e0d471eee292c00`；`develop`与`origin/develop`均为
-> `d22b2a1551056c035ebdea86c00704e85e8ea52e`。same-boundary前置门禁代码检查点为
-> `d0ec06d`，最终代码检查点为`2c50190`，本次原生正例绑定`c947811`；原生合并资格绑定
-> `db87c70`，场景trace v3代码
-> 候选起点为`15e6b3b`。
-> 2026-07-26原生正例文档检查点`fbec2f3`之后，用户明确要求补齐项目文档并把`gzy`
-> 快进合并到`develop`；本文所在tip即该同步检查点，完成后四个本地/远端分支引用应一致。
+> 最后核对：2026-07-26，本轮性能优化行动前`gzy`、`origin/gzy`、`develop`与
+> `origin/develop`均为`7922c4465e470a4c1e85f2f812bcd09f6c1e20d5`，工作树干净。
+> 当前生产代码检查点仍为`2c50190`；测试重建检查点为`2eb8d81`；本次原生
+> same-boundary正例绑定`c947811`，原生合并资格绑定`db87c70`，场景trace v3代码候选起点
+> 为`15e6b3b`。
 > 本文是项目动态状态的唯一权威入口。
 > 运行结论仍绑定各自代码提交和原始工件；后续纯文档提交不自动继承新的系统证据。
 
@@ -27,6 +24,63 @@
 
 事实冲突时按“当前代码与原始工件 > 本文 > 当前analysis报告 > progress > handoff >
 历史文档”处理。单元测试、WSL smoke和历史报告不能覆盖原生Linux的运行事实。
+
+## 1.1 2026-07-26 数据层性能优化书面Go
+
+用户已审阅并明确要求实施“性能优先的数据层整治计划”。本轮书面Go只解冻：
+
+1. 当前`vLLM 0.23.0`与官方`0.26.0`的隔离兼容性/API/固定点比较；
+2. `run`模式的promotion元数据热路径、SSD恢复、读写调度、准入和遥测局部优化；
+3. Qwen3-4B同trace、同资源、同arrival的4096/8192固定点画像与A/B；
+4. 与上述修改直接相关的聚焦测试、72项核心集合、静态门禁和最小原生功能资格。
+
+本轮采用“激进但有护栏”：无复用/低压力点的TTFT、E2E或固定负载吞吐退化不得超过5%；
+SSD真实复用点的p95 TTFT或固定负载吞吐至少一项改善15%，否则回退对应优化。正式
+goodput边界搜索、容量搜索、完整消融、最终跨connector矩阵、顺序平衡和多seed继续冻结。
+
+不得删除或采样namespace/key/geometry/checksum校验，不得在完整job校验完成前发布CPU
+ready，不得放宽真实GPU完成才计external hit、资源有界、取消/迟到完成和run/restart隔离。
+压缩、部分层/头恢复不在本轮范围。direct GPU-SSD只在CPU-primary主线未达目标且画像证明
+CPU为主要瓶颈时允许做隔离的public-API可行性研究；不得污染当前manager或修改vLLM源码。
+
+## 1.2 2026-07-26 本地性能候选完成检查点
+
+本轮以`7922c4465e470a4c1e85f2f812bcd09f6c1e20d5`为行动基线；当前工作树中的本地候选
+等待完成检查点提交，尚未形成原生Linux/GPU性能收益结论。已完成：
+
+- vLLM 0.23.0→0.26.0公开API审计确认不是小版本直升：`OffloadingSpec`配置、lookup
+  `bool/None`→`LookupResult`、worker、schedule-end、pending-work及secondary抽象均断裂。
+  因兼容迁移会变成本轮外的状态机重写，按受控升级门槛判定本轮`No-Go`，继续绑定0.23.0；
+- run-slab load直接读入vLLM已预留但未ready的CPU primary rows，在完整job的
+  header/key/group/geometry/short-read/CRC、取消和fault全部通过后才允许ready；删除
+  job-sized staging和第二次CPU copy。restart仍使用独立staging及原提交语义；
+- executor为foreground load保留read worker，空闲read只能在短grace后有限帮助store，
+  write worker仍按有界burst防止写饥饿；queued cancel会立即移出deque并恢复队列容量；
+- promotion最终revalidation仍在reserve前执行，但SSD residency以单锁
+  `lookup_many_for_plan`批量采样；多secondary只probe尚未在更高tier命中的key，不跨step缓存；
+- 性能默认MLT从`auto`改为`off`，直接使用已资格化的vLLM native transfer；`auto/on`继续
+  作为显式MLT资格模式；
+- `summary`按request/action/reason/target聚合高频policy decision/feedback，并保留
+  `request_id`及逻辑计数供phase/state展开；LRU同样每请求flush，`diagnostic`逐事件合同不变。
+
+独立审计过程中另外闭合了三类原有异常边界：run/restart pre-enqueue非`RuntimeError`会立即
+回滚active-key lease和read-byte预算；summary feedback聚合器及phase归属按`event_count`
+展开；LRU summary不再按唯一request ID线性积累。最终独立只读审计结论为`NO-BLOCK`。
+当前最新验证为：
+
+```text
+python -m pytest tests/test_saver -q
+90 passed
+
+module boundaries: passed
+repository hygiene: passed
+compileall、saver_bench --help、run_competition_metrics --help、git diff --check：passed
+```
+
+没有运行云端、Qwen3-4B固定点、正式goodput、容量搜索、完整消融或最终矩阵；因此不能声称
+TTFT/E2E/吞吐已有改善。完成文档、提交和推送后，当前唯一下一步是从新提交建立clean原生
+worktree，只跑书面Go内同trace/资源/arrival的4096/8192固定点A/B；先验证正确性和低压力
+退化不超过5%，再判断SSD复用点是否达到至少一项核心指标改善15%。
 
 ## 2. 当前架构
 
@@ -616,6 +670,11 @@ repository hygiene、compileall、关键CLI与diff检查全部通过。真实vLL
 restart/crash/orphan、完整trace replay和正式指标矩阵仍属于原生集成资格，不伪装成单元测试。
 旧测试文件名在本文前文只表示历史提交证据，当前工作树不再存在，不得据此重跑。
 
+最新状态以§1.1–1.2为准：用户已经给出数据层局部优化及4096/8192固定点书面Go，本地候选
+和90项核心集合已闭合。当前唯一任务是文档/提交/推送后，从新提交建立clean原生worktree
+执行最小固定A/B；不得恢复本节前文已经退休的“等待性能Go”状态，也不得越级启动正式
+goodput、容量搜索、完整消融、最终矩阵、顺序平衡或多seed。
+
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
 `/root/proj21-same-boundary-c947811`。本次正例工件为
 `/root/autodl-tmp/same-boundary-probe-c947811`；三次历史失败工件分别为
@@ -629,9 +688,10 @@ shared/partial/MLT run-scoped目录；低压力trace和策略配对位于
 
 ## 6. 暂停项与停止条件
 
-既有书面Go只覆盖same-boundary correctness probe，现已闭合。最终跨connector矩阵、正式
-goodput边界、容量搜索、完整消融和比赛性能结论继续冻结；新的性能/开销定点也需书面Go。
-开发阶段只做能定位根因、验证本轮修复或阻止核心合同回归的最小高信息量测试。
+same-boundary correctness probe已经闭合。本轮新书面Go只覆盖局部数据层实现及同trace/
+资源/arrival的4096/8192固定性能点；最终跨connector矩阵、正式goodput边界、容量搜索、
+完整消融和比赛性能结论继续冻结。开发阶段只做能定位根因、验证本轮修复或阻止核心合同
+回归的最小高信息量测试。
 
 立即停止当前实验并保留工件的条件：
 

@@ -440,7 +440,9 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                     )
             elif name == "policy_feedback":
                 feedback = str(event.get("feedback", "unknown"))
-                policy_feedback[feedback] = policy_feedback.get(feedback, 0) + 1
+                policy_feedback[feedback] = (
+                    policy_feedback.get(feedback, 0) + event_count
+                )
             elif name == "policy_fallback":
                 reason = str(event.get("reason", "unknown"))
                 policy_fallbacks[reason] = policy_fallbacks.get(reason, 0) + 1

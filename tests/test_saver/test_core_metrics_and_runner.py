@@ -9,6 +9,8 @@ import pytest
 
 import src.runtime.saver_bench as saver_bench
 from src.integration.vllm.offloading.metrics import OffloadMetrics, aggregate_metrics
+from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
+from src.runtime.adaptive_metrics import _policy_events_by_phase
 
 
 def test_metrics_keep_external_lookup_separate_from_physical_gpu_completion(tmp_path):
@@ -32,6 +34,77 @@ def test_metrics_count_only_successful_cpu_to_gpu_and_report_resource_skip_separ
     assert result["resource_skipped_key_counts"]["cpu_to_gpu_complete"] == 1
 
 
+def test_metrics_expand_batched_policy_decision_and_feedback_counts(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
+    metrics.record(
+        "policy_decision",
+        action="load",
+        accepted=True,
+        reason="accepted",
+        backing_tier="none",
+        decision_count=4,
+    )
+    metrics.record(
+        "policy_feedback",
+        feedback="reuse",
+        success=True,
+        event_count=3,
+    )
+    metrics.flush()
+    result = aggregate_metrics(tmp_path, "run")
+    assert result["policy_decisions"]["load"]["accepted"] == 4
+    assert result["policy_feedback"]["reuse"] == 3
+
+
+def test_summary_policy_events_keep_request_identity_for_phase_attribution(tmp_path):
+    metrics = OffloadMetrics(
+        str(tmp_path),
+        "run",
+        "scheduler",
+        mode="summary",
+    )
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, metrics=metrics)
+    for _ in range(2):
+        coordinator._record(
+            "policy_decision",
+            request_id="request-a",
+            action="load",
+            accepted=True,
+            target_tier="GPU",
+            backing_tier="none",
+            reason="accepted",
+            unavailable_fields=[],
+        )
+    for _ in range(3):
+        coordinator._record(
+            "policy_feedback",
+            request_id="request-a",
+            feedback="reuse",
+            success=True,
+        )
+    coordinator.flush_metric_summary()
+    metrics.flush()
+    result = _policy_events_by_phase(
+        str(tmp_path),
+        "run",
+        [
+            {
+                "request_id": "request-a",
+                "phase": "reuse",
+                "scenario": "rag",
+                "state_id": "hot",
+                "reuse_intent": "exact",
+            }
+        ],
+    )
+    assert result["assigned_event_count"] == 2
+    assert result["unassigned_event_count"] == 0
+    assert result["by_phase"]["reuse"]["event_counts"] == {
+        "policy_decision": 2,
+        "policy_feedback": 3,
+    }
+
+
 def test_metrics_ignore_other_run_and_require_current_run_identity(tmp_path):
     OffloadMetrics(str(tmp_path), "stale", "worker").record("cpu_to_gpu_complete", success=True, blocks=3, tokens=48)
     current = OffloadMetrics(str(tmp_path), "current", "worker")
@@ -51,6 +124,14 @@ def test_baseline_and_lmcache_server_commands_preserve_identity_and_metrics_cont
     extra = config["kv_connector_extra_config"]
     assert extra["lmcache.internal_api_server_enabled"] is True
     assert extra["lmcache.internal_api_server_host"] == "127.0.0.1"
+
+
+def test_saver_performance_default_uses_native_transfer_and_summary_metrics():
+    command = saver_bench._build_server_cmd(**_server_kwargs("saver-offload"))
+    config = json.loads(command[command.index("--kv-transfer-config") + 1])
+    extra = config["kv_connector_extra_config"]
+    assert extra["mlt_mode"] == "off"
+    assert extra["metrics_mode"] == "summary"
 
 
 @pytest.mark.parametrize("workload, enabled", [("shared_flight", False), ("partial_prefix", False), ("shared_flight", True)])

@@ -6,17 +6,17 @@
 
 ## 1. 当前阶段
 
-正式性能矩阵、goodput边界、容量搜索和完整消融仍冻结。当前证据已经收敛，默认不再启动
-新的测试或云端运行，等待`docs/current-status.md`书面Go或明确的新开发任务。开发期获得
-相应授权后，也只允许：
+正式性能矩阵、goodput边界、容量搜索和完整消融仍冻结。`docs/current-status.md`已对本轮
+数据层局部实现及同trace/资源/arrival的4096/8192固定点给出书面Go；这不解冻搜索或矩阵。
+开发期也只允许：
 
 1. 与最终候选变更直接相关的聚焦单元测试；
 2. 原生Linux最小功能资格；
 3. 能定位结构性问题的定点诊断；
 4. 场景特有trace开发后的少量online/LRU校准。
 
-这些是允许项而非当前待办。不要用大量矩阵代替根因分析。已有同commit、同环境、同配置
-证据不得因切换对话重复运行。
+当前待办仅为本地候选闭合后的4096/8192固定A/B；不要用大量矩阵代替根因分析。已有同
+commit、同环境、同配置证据不得因切换对话重复运行。
 
 ## 2. 模式与能力
 
@@ -75,6 +75,7 @@ smoke不能证明三级恢复。
 
 - `tier_stress + --require-offload-roundtrip`证明native-copy完整三级闭环。
 - 同配置运行MLT `off`、`auto`、`on`。
+- 普通性能点默认`off`；`auto/on`仅用于MLT专项资格，避免把启动自测计入生产默认链路。
 - `auto/on`需要双向证据时加`--require-mlt-roundtrip`。
 - 记录requested/effective、guard、D2H/H2D、fallback和物理因果key。
 

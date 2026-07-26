@@ -788,11 +788,18 @@ def _policy_events_by_phase(
             unassigned += 1
             continue
         assigned += 1
-        event_weight = (
-            max(1, int(event.get("decision_count", 1) or 1))
-            if event_name == "policy_decision"
-            else 1
-        )
+        if event_name == "policy_decision":
+            event_weight = max(
+                1,
+                int(event.get("decision_count", 1) or 1),
+            )
+        elif event_name == "policy_feedback":
+            event_weight = max(
+                1,
+                int(event.get("event_count", 1) or 1),
+            )
+        else:
+            event_weight = 1
         if event_name in {
             "policy_decision",
             "policy_feedback",

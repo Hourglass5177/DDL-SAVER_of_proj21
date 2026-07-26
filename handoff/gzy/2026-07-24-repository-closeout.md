@@ -924,3 +924,57 @@ terra-medium初稿27项；主Agent两轮退回正例、因果归属和状态机�
 同步边界，不修改生产代码或测试；提交后推送`gzy`，以`--ff-only`将`develop`快进到同一tip
 并推送，最后切回`gzy`核对本地/远端四个引用一致。此次同步不重复已经在相同代码和环境通过
 的72项测试，也不构成云端或正式性能Go。
+
+## 2026-07-26 数据层性能优化启动检查点
+
+用户在系统性审计后选择并要求实施性能优先整治方案。行动前
+`gzy`、`origin/gzy`、`develop`和`origin/develop`均为
+`7922c4465e470a4c1e85f2f812bcd09f6c1e20d5`，工作树干净；当前生产代码仍绑定
+`2c50190`，72项核心测试绑定`2eb8d81`。既有v3、persistence、promotion/shared-flight/
+partial、same-boundary原生正确性和MLT资格不重做。
+
+本轮唯一任务是降低CPU-primary公开connector主线的数据搬运、promotion控制、SSD读写争用、
+无效写回和遥测开销。用户选择：
+
+- 受控比较vLLM 0.23.0与0.26.0，只有公开API兼容、正确性通过、低压力退化不超过5%且
+  SSD复用指标改善至少5%才升级；
+- 主线保持CPU-primary，direct GPU-SSD仅在主线未达15%目标且画像证明CPU为主要瓶颈时进入
+  隔离research spike；
+- 无复用/低压力退化上限为5%，SSD真实复用点至少一项核心指标改善15%，否则回退。
+
+允许修改范围为`src/integration/vllm/offloading/`、必要的runner配置、少量核心测试以及
+动态状态/交接/稳定设计文档。禁止修改vLLM源码、在线压缩、部分层/头语义、restart文件/
+SQLite事务格式或恢复第二套数据面。namespace/key/checksum、完整块原子发布、vLLM CPU/GPU
+所有权、真实GPU完成计数和所有资源硬上限不得放宽。
+
+以上段落是行动启动时的历史事实，当时尚无代码、测试、原生运行或性能收益结论。
+
+## 2026-07-26 数据层性能本地候选完成检查点
+
+行动基线为`7922c4465e470a4c1e85f2f812bcd09f6c1e20d5`；当前本地候选等待提交，未上云。
+vLLM 0.26审计确认spec/config、lookup enum、worker和生命周期均为断裂式变化，本轮升级
+`No-Go`，保持0.23.0。已实现：
+
+- run-slab直接恢复到primary预留但unready rows，完整job校验和最终取消门禁后才ready；
+  restart继续独立staging；
+- foreground read worker保留、write有界公平、queued cancel立即释放队列容量；
+- reserve前SSD batch residency revalidation，保留三态、coordinator副作用和多tier短路；
+- MLT性能默认`off`，`auto/on`仍用于显式资格；
+- summary按request维度聚合policy decision/feedback并保持phase/state和总量可展开。
+
+独立审计推动修复了request ID丢失、feedback计数、LRU summary线性增长、run/restart
+pre-enqueue异常的active/read-budget泄漏和executor取消后假性queue-full。最新本地验证：
+
+```text
+python -m pytest tests/test_saver -q
+90 passed
+module boundaries、repository hygiene、compileall、两个关键CLI help、git diff --check：passed
+```
+
+最终独立只读审计结论为`NO-BLOCK`。
+
+未运行原生Linux/GPU或Qwen3-4B固定点，没有性能收益claim。提交并推送新候选后，当前唯一
+任务是从该提交建立detached clean worktree，只跑相同trace/资源/arrival的4096/8192固定
+A/B：正确性或资源合同失败立即停止；低压力退化超过5%回退对应改动；SSD真实复用点若没有
+至少一项核心指标改善15%，不进入direct GPU-SSD，也不扩大实验。正式goodput、容量搜索、
+完整消融、最终矩阵、顺序平衡和多seed继续冻结。
