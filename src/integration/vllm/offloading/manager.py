@@ -217,7 +217,11 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 if decision.admit:
                     filtered.append(key)
             key_list = filtered
-        if len(key_list) > self.capacity_blocks:
+        if (
+            self._admission_enabled
+            and self._coordinator.store_frontier_mode == "geometric"
+            and len(key_list) > self.capacity_blocks
+        ):
             # vLLM's primary manager rejects an oversized input atomically.
             # Apply that bound only after admission has retained CPU residents
             # and accepted new keys.  The selected contents form logical

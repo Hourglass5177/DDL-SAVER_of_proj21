@@ -10,6 +10,7 @@ import pytest
 from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.tiering.base import JobMetadata
 
+from src.integration.vllm.offloading import ssd_tier as ssd_tier_module
 from src.integration.vllm.offloading.ssd_tier import (
     SAVERSSDSecondaryTier,
     SSDFaultInjector,
@@ -22,6 +23,12 @@ def _key(seed: int, group: int = 0) -> bytes:
 
 def _job(job_id: int, key: bytes, row: int, *, load: bool = False) -> JobMetadata:
     return JobMetadata(job_id, [key], np.array([row]), load, ReqContext(f"r{job_id}"))
+
+
+def _multi_job(
+    job_id: int, keys: list[bytes], rows: list[int], *, load: bool = False
+) -> JobMetadata:
+    return JobMetadata(job_id, keys, np.array(rows), load, ReqContext(f"r{job_id}"))
 
 
 def _tier(tmp_path, rows, **kwargs) -> SAVERSSDSecondaryTier:
@@ -192,3 +199,114 @@ def test_multiblock_load_cancel_is_staged_all_or_nothing(tmp_path):
         assert reader.stats()["active_key_ref_count"] == 0
     finally:
         reader.shutdown()
+
+
+def test_run_load_uses_one_vectored_read_for_contiguous_slots(tmp_path, monkeypatch):
+    rows = np.arange(8 * 96, dtype=np.uint8).reshape(8, 96)
+    source = rows[:3].copy()
+    keys = [_key(60), _key(61), _key(62)]
+    tier = _tier(tmp_path, rows, persistence="run")
+    try:
+        tier.submit_store(_multi_job(1, keys, [0, 1, 2]))
+        assert _finished(tier, 1).success
+        rows[4:7].fill(0)
+        calls: list[int] = []
+        preadv = ssd_tier_module.os.preadv
+
+        def record_preadv(fd, vectors, offset):
+            calls.append(len(vectors))
+            return preadv(fd, vectors, offset)
+
+        monkeypatch.setattr(ssd_tier_module.os, "preadv", record_preadv)
+        tier.submit_load(_multi_job(2, [keys[2], keys[0], keys[1]], [4, 5, 6], load=True))
+        assert _finished(tier, 2).success
+        np.testing.assert_array_equal(rows[[4, 5, 6]], source[[2, 0, 1]])
+        assert calls == [6]
+    finally:
+        tier.shutdown()
+
+
+def test_run_load_cancel_short_read_and_checksum_fail_closed(tmp_path, monkeypatch):
+    for fault in ("cancel_before_load_commit", "checksum", "short_read"):
+        rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
+        keys = [_key(63), _key(64)]
+        tier = _tier(
+            tmp_path / fault,
+            rows,
+            persistence="run",
+            fault="cancel_before_load_commit"
+            if fault == "cancel_before_load_commit"
+            else "none",
+        )
+        try:
+            tier.submit_store(_multi_job(1, keys, [0, 1]))
+            assert _finished(tier, 1).success
+            before = rows[[4, 5]].copy()
+            if fault == "checksum":
+                entry = tier._catalog[ssd_tier_module._key_text(keys[0])]
+                assert entry.slot_index is not None
+                payload_offset = (
+                    entry.slot_index * tier._run_slot_size
+                    + ssd_tier_module._RUN_SLAB_PREFIX.size
+                )
+                payload_byte = ssd_tier_module.os.pread(
+                    tier._run_slab_fd, 1, payload_offset
+                )
+                assert len(payload_byte) == 1
+                assert ssd_tier_module.os.pwrite(
+                    tier._run_slab_fd,
+                    bytes([payload_byte[0] ^ 1]),
+                    payload_offset,
+                ) == 1
+            if fault == "short_read":
+                preadv = ssd_tier_module.os.preadv
+                read_count = 0
+
+                def short_preadv(fd, vectors, offset):
+                    nonlocal read_count
+                    read_count += 1
+                    if read_count > 1:
+                        return 0
+                    first = vectors[0][:8]
+                    try:
+                        return preadv(fd, [first], offset)
+                    finally:
+                        first.release()
+
+                monkeypatch.setattr(ssd_tier_module.os, "preadv", short_preadv)
+            tier.submit_load(_multi_job(2, keys, [4, 5], load=True))
+            result = _finished(tier, 2)
+            assert not result.success
+            if fault == "short_read":
+                assert read_count == 2
+            np.testing.assert_array_equal(rows[[4, 5]], before)
+            assert tier.stats()["active_key_ref_count"] == 0
+        finally:
+            tier.shutdown()
+
+
+def test_run_load_splits_contiguous_reads_at_iov_max(tmp_path, monkeypatch):
+    rows = np.arange(12 * 96, dtype=np.uint8).reshape(12, 96)
+    keys = [_key(70 + index) for index in range(5)]
+    tier = _tier(tmp_path, rows, persistence="run")
+    try:
+        tier.submit_store(_multi_job(1, keys, [0, 1, 2, 3, 4]))
+        assert _finished(tier, 1).success
+        preadv_calls: list[int] = []
+        preadv = ssd_tier_module.os.preadv
+        sysconf = ssd_tier_module.os.sysconf
+
+        def limit_iov(name):
+            return 4 if name == "SC_IOV_MAX" else sysconf(name)
+
+        def record_preadv(fd, vectors, offset):
+            preadv_calls.append(len(vectors))
+            return preadv(fd, vectors, offset)
+
+        monkeypatch.setattr(ssd_tier_module.os, "sysconf", limit_iov)
+        monkeypatch.setattr(ssd_tier_module.os, "preadv", record_preadv)
+        tier.submit_load(_multi_job(2, keys, [6, 7, 8, 9, 10], load=True))
+        assert _finished(tier, 2).success
+        assert preadv_calls == [4, 4, 2]
+    finally:
+        tier.shutdown()

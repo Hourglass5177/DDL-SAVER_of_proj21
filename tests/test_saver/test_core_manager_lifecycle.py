@@ -11,7 +11,9 @@ from vllm.v1.kv_offload.base import PrepareStoreOutput, ReqContext
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.tiering.base import JobResult
 
+import src.integration.vllm.offloading.manager as offloading_manager
 from src.integration.vllm.offloading.manager import (
+    SAVERPrimaryTierOffloadingManager,
     SAVERTieringOffloadingManager,
     _PromotionScan,
 )
@@ -46,6 +48,51 @@ class _Coordinator:
 
     def estimate_load_cost_us(self, *_args):
         return 100
+
+
+class _StoreCoordinator:
+    expected_kv_groups = 2
+
+    def __init__(self, frontier_mode: str):
+        self.store_frontier_mode = frontier_mode
+        self.store_frontier_growth_factor = (
+            4 if frontier_mode == "geometric" else 1
+        )
+
+    def observe_request(self, *_args):
+        return None
+
+    def content_id(self, key):
+        return bytes(key[:-4])
+
+    def update_cpu_pressure(self, _pressure):
+        return None
+
+    def decide_store_prefix(self, keys, **_kwargs):
+        return {
+            key: SAVERDecision("store", True, Tier.CPU, 1, "accepted")
+            for key in keys
+        }
+
+
+class _StorePolicy:
+    @staticmethod
+    def get(_key):
+        return None
+
+
+def _primary_store_manager(*, frontier_mode: str, admission_enabled: bool):
+    manager = object.__new__(SAVERPrimaryTierOffloadingManager)
+    manager._hash_block_size = 16
+    manager._admission_enabled = admission_enabled
+    manager._coordinator = _StoreCoordinator(frontier_mode)
+    manager._policy = _StorePolicy()
+    manager._metrics = _Metrics()
+    manager._num_blocks = 4
+    manager._get_num_free_blocks = lambda: 4
+    manager._recent_store_blocks = 0
+    manager._backing_burst_ewma = 0.0
+    return manager
 
 
 class _Primary:
@@ -230,6 +277,78 @@ def test_partial_prefix_truncates_at_complete_multigroup_logical_boundary():
     _assert_empty(manager)
     assert all(primary.pins[key] == 0 for key in selected)
     assert all(key not in primary.state for key in tail)
+
+
+def test_geometric_store_frontier_clamps_to_leading_complete_kv_groups(monkeypatch):
+    logical = [
+        [_group_key(seed, group) for group in (0, 1)]
+        for seed in (20, 21, 22)
+    ]
+    keys = [logical[index][group] for group in (0, 1) for index in range(3)]
+    manager = _primary_store_manager(
+        frontier_mode="geometric",
+        admission_enabled=True,
+    )
+
+    def upstream_prepare_store(primary, incoming, _context):
+        incoming = list(incoming)
+        if len(incoming) > primary.capacity_blocks:
+            raise RuntimeError("upstream oversized store input")
+        return incoming
+
+    monkeypatch.setattr(
+        offloading_manager.CPUPrimaryTierOffloadingManager,
+        "prepare_store",
+        upstream_prepare_store,
+    )
+
+    selected = manager.prepare_store(keys, ReqContext("geometric"))
+    assert selected == [logical[0][0], logical[1][0], logical[0][1], logical[1][1]]
+    clamp = next(
+        fields
+        for event, fields in manager._metrics.events
+        if event == "store_frontier_capacity_clamp"
+    )
+    assert clamp["selected_logical_blocks"] == 2
+    assert clamp["selected_physical_blocks"] == 4
+
+
+@pytest.mark.parametrize(
+    ("frontier_mode", "admission_enabled"),
+    [("linear", True), ("geometric", False)],
+)
+def test_non_geometric_or_admission_disabled_store_keeps_upstream_capacity_failure(
+    monkeypatch,
+    frontier_mode,
+    admission_enabled,
+):
+    logical = [
+        [_group_key(seed, group) for group in (0, 1)]
+        for seed in (30, 31, 32)
+    ]
+    keys = [logical[index][group] for group in (0, 1) for index in range(3)]
+    manager = _primary_store_manager(
+        frontier_mode=frontier_mode,
+        admission_enabled=admission_enabled,
+    )
+
+    def upstream_prepare_store(primary, incoming, _context):
+        if len(list(incoming)) > primary.capacity_blocks:
+            raise RuntimeError("upstream oversized store input")
+        raise AssertionError("expected the upstream oversized-input failure")
+
+    monkeypatch.setattr(
+        offloading_manager.CPUPrimaryTierOffloadingManager,
+        "prepare_store",
+        upstream_prepare_store,
+    )
+
+    with pytest.raises(RuntimeError, match="upstream oversized"):
+        manager.prepare_store(keys, ReqContext("legacy"))
+    assert not any(
+        event == "store_frontier_capacity_clamp"
+        for event, _fields in manager._metrics.events
+    )
 
 
 @pytest.mark.parametrize("success", [True, False])

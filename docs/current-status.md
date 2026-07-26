@@ -1,11 +1,11 @@
 # DDL-SAVER 当前状态
 
 > 最后核对：2026-07-27，本轮性能优化代码候选为
-> `5052004f2face83283472c79d6ee084009234c37`；其行动基线为
-> `7922c4465e470a4c1e85f2f812bcd09f6c1e20d5`。
-> 该候选已在4096固定A/B触发核心收益门槛并判定`No-Go`；选择性回退提交为
-> `24d6f513b659d21000a8663f85f4146eb8670a05`，其一次4096功能/安全确认已经通过并停止。
-> 8192运行未启动。下述候选提交只保留为可审计历史，不再是待晋级生产候选。
+> `e1345eb9349c09e004327915f509313bb371bbc7`；其原生对照为
+> `24d6f513b659d21000a8663f85f4146eb8670a05`。4096/1 RPS固定点已经通过并证明真实
+> external-hit tokens提升153.35%；2 RPS固定压力点双方均受arrival限制，未证明吞吐提升；
+> 4 RPS候选点因dispatch-lag破坏精确arrival合同而作废并立即停止，未运行对照或8192。
+> 更早的直接恢复候选`5052004f`仍为`No-Go`历史，不得与本轮候选混淆。
 > 上一生产代码检查点为`2c50190`；测试重建检查点为`2eb8d81`；本次原生
 > same-boundary正例绑定`c947811`，原生合并资格绑定`db87c70`，场景trace v3代码候选起点
 > 为`15e6b3b`。
@@ -41,6 +41,9 @@
 本轮采用“激进但有护栏”：无复用/低压力点的TTFT、E2E或固定负载吞吐退化不得超过5%；
 SSD真实复用点的p95 TTFT或固定负载吞吐至少一项改善15%，否则回退对应优化。正式
 goodput边界搜索、容量搜索、完整消融、最终跨connector矩阵、顺序平衡和多seed继续冻结。
+该门槛只约束§1.1的旧直接恢复候选；用户在§1.5之后明确把有效上下文、吞吐和真实命中率
+置于TTFT之前，并书面接受以部分TTFT换取真实KV供给，因此不得再用旧5%规则否决
+`e1345eb`。新候选仍须证明命中/上下文/吞吐至少一项实质收益，不能用该优先级掩盖纯开销。
 
 不得删除或采样namespace/key/geometry/checksum校验，不得在完整job校验完成前发布CPU
 ready，不得放宽真实GPU完成才计external hit、资源有界、取消/迟到完成和run/restart隔离。
@@ -217,8 +220,52 @@ tokens `14784→17040`（+15.26%），SSD→GPU key `198→253`，TTFT p50/p95�
 
 因此第二批候选把未显式配置时的性能路径首轮frontier从16提升到64 logical blocks
 （Qwen block 16时为1024 tokens），后续owner继续几何增长并受leading完整KV-group容量
-上限约束；restart、eager和非性能路径仍默认16 blocks，显式CLI继续覆盖。该批次尚未提交
-或运行原生点；`950506c`仅是可回溯的中间候选，不是最终性能结论。
+上限约束；restart、eager和非性能路径仍默认16 blocks，显式CLI继续覆盖。`950506c`
+仅是可回溯的中间候选，不是最终性能结论。
+
+第二版候选提交为`e1345eb9349c09e004327915f509313bb371bbc7`。同一4096/1 RPS点
+480/480完成、0失败且全部connectivity门禁通过；相对rollback：
+
+- external-hit tokens `14784→37456`（+153.35%）；
+- SSD→GPU完成key `198→635`（+220.71%）；
+- TTFT p50/p95回退1.82%/26.66%；
+- CPU core-seconds增加3.49%，峰值RSS基本不变；
+- 1 RPS实际吞吐差异+0.03%，仍只说明arrival-limited。
+
+该点保留手工1024上界探针97.17%的external-hit tokens，因此首轮64-block供给和向量读取
+组成当前锁定候选。用户明确接受以部分TTFT牺牲换取更大上下文供给和吞吐潜力；TTFT回退
+不单独否决候选，但没有命中/上下文/吞吐收益时不得用该原则掩盖纯开销。工件为
+`/root/autodl-tmp/proj21-structural-probes/candidate-e1345eb-4096/`，
+`competition_metrics.json` SHA256
+`74c0bed210ee7f0e4474bf5f155c9763a09ab550e73834a30587c191df3f0b23`。
+
+同一4096 trace的2 RPS固定压力配对使用共同冷重算标尺
+`300147.5427299738 us / 4096 tokens`。rollback与候选均480/480、0失败、精确arrival
+通过并跟上输入，实际吞吐分别为1.9873/1.9861 RPS（候选-0.06%）；因此该点没有证明吞吐
+提升，也没有证明吞吐伤害。候选external-hit tokens为16832，对照13264（+26.90%），
+SSD→GPU key为575对199；TTFT p95回退43.39%，SLO-goodput回退4.30%。工件及SHA：
+
+- rollback：
+  `/root/autodl-tmp/proj21-structural-probes/rollback-24d6f51-rps2/`，
+  `47b73b613732e7e53a2bdb4e0a9b1c1ca715cd9223a8514930856eb32502b72a`；
+- candidate：
+  `/root/autodl-tmp/proj21-structural-probes/candidate-e1345eb-rps2/`，
+  `3bf2519ebc49bc8c9a5b7ddc416a8c2cf9032ec8404d559d5a905a5f9f8ab9b2`。
+
+为避免把2 RPS的arrival上限误当容量，透明追加的单个4 RPS候选诊断虽480/480、0失败，
+但精确arrival replay因dispatch lag超过250 ms失败；表面3.6627 RPS吞吐和其他指标全部
+不得用于claim或配对。按立即停止条件，没有运行4 RPS rollback、8192或其他速率。作废
+工件仅用于审计：
+`/root/autodl-tmp/proj21-structural-probes/candidate-e1345eb-rps4/`，
+SHA256 `f93a96dc2509c6b4a1d176e6f92dc4c4304012595e2724699d56220283c3334a`。
+最终审计发现最初的leading完整KV-group容量clamp错误地覆盖了restart/eager/linear及关闭
+admission的旧路径；现已将clamp严格限制为启用admission的geometric性能路径，并补齐
+geometric完整group、旧路径oversized失败、性能/非性能默认值、run-slab向量读取、
+`IOV_MAX`分批以及cancel/checksum/short-read fail-closed正反例。集中验证为关键三文件
+36项、`tests/test_saver`全部87项通过，module boundary、repository hygiene、compileall和
+`git diff --check`全部通过。该收尾修复只恢复非性能路径旧语义，未改变已经原生验证的
+geometric性能路径，因此不重跑云端固定点。当前唯一任务是完成独立复审和提交；正式
+goodput、有效上下文扩展倍数、容量、8192、完整消融和最终矩阵仍冻结。
 
 ## 2. 当前架构
 
@@ -812,13 +859,15 @@ repository hygiene、compileall、关键CLI与diff检查全部通过。真实vLL
 restart/crash/orphan、完整trace replay和正式指标矩阵仍属于原生集成资格，不伪装成单元测试。
 旧测试文件名在本文前文只表示历史提交证据，当前工作树不再存在，不得据此重跑。
 
-最新状态以§1.5为准：4096固定A/B已证明旧候选没有达到核心收益门槛，选择性回退及其一次
-4096功能/安全确认已经完成，旧路线不恢复。当前唯一任务是完成新的结构性数据路径审计，
-批量形成候选后先用极少量固定性能诊断验证物理命中覆盖、可复用工作集或饱和吞吐；关键
-指标不成立就回退路线，成立后才一次性补完整核心回归。正式goodput边界搜索、容量搜索、
-完整消融、最终矩阵、顺序平衡和多seed仍冻结。
+最新状态以§1.5为准：旧直接恢复候选继续`No-Go`且不恢复；新结构候选`e1345eb`已在
+4096/1 RPS证明真实external-hit tokens提升153.35%，并在2 RPS保持与rollback等价的实际
+完成吞吐，但尚未证明吞吐提升。4 RPS候选因dispatch-lag破坏arrival合同已经按条件停止，
+不得引用其表面吞吐。最终审计发现的非性能路径容量clamp边界已修复，集中36项和全部87项
+测试及静态门禁通过；当前唯一任务是完成独立复审和提交。正式goodput、有效上下文扩展
+倍数、容量、8192、完整消融、最终矩阵、顺序平衡和多seed仍冻结。
 
-云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
+云端原工作树仍在`5a1727a`且有未知修改，未覆盖；本轮性能clean worktree为
+`/root/proj21-structural-e1345eb`，更早same-boundary worktree为
 `/root/proj21-same-boundary-c947811`。本次正例工件为
 `/root/autodl-tmp/same-boundary-probe-c947811`；三次历史失败工件分别为
 `/root/same-boundary-probe-581a7b8`、`/root/same-boundary-probe-1b2af61`和
@@ -831,9 +880,11 @@ shared/partial/MLT run-scoped目录；低压力trace和策略配对位于
 
 ## 6. 暂停项与停止条件
 
-same-boundary correctness probe已经闭合。数据层性能候选在4096核心收益门槛失败后已完成
-选择性回退及一次rollback确认，当前没有未消费的实验授权。4096重跑、8192固定点、最终
-跨connector矩阵、正式goodput边界、容量搜索、完整消融和比赛性能结论全部冻结。
+same-boundary correctness probe已经闭合。新数据层候选`e1345eb`的4096/1 RPS命中收益和
+2 RPS吞吐等价证据已经闭合；4 RPS因arrival失败而停止。当前实验授权已经消费完毕，不再
+运行4096、8192或其他速率。最终跨connector矩阵、正式goodput边界、有效上下文扩展倍数、
+容量搜索、完整消融和比赛性能结论全部冻结；只允许完成本地边界修复、集中回归、独立审计
+和文档提交。
 
 立即停止当前实验并保留工件的条件：
 

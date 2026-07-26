@@ -1113,3 +1113,57 @@ owner生效，明显没有兑现1024上界探针。因此第二批本地修改�
 `run + adaptive + deferred`性能路径时把首轮默认改为64 logical blocks（Qwen为1024
 tokens）；restart/eager/非性能路径仍为旧16 blocks，显式值覆盖。下一步提交第二批clean
 候选并只重跑同一4096点；未保留显著命中增幅就停止，不运行饱和点。
+
+## 2026-07-27 第二版候选原生固定点与停止检查点
+
+第二版提交并推送为`e1345eb9349c09e004327915f509313bb371bbc7`，云端clean detached
+worktree为`/root/proj21-structural-e1345eb`。4096/1 RPS固定点480/480、0失败，全部
+connectivity门禁通过；相对rollback，external-hit tokens `14784→37456`
+（+153.35%），SSD→GPU key `198→635`（+220.71%），TTFT p50/p95回退1.82%/26.66%，
+CPU core-seconds增加3.49%，RSS基本不变。用户明确接受以部分TTFT换取更大的上下文供给
+和吞吐潜力，因此该点按真实命中收益保留候选；但不把1 RPS写成吞吐收益。
+
+1 RPS候选工件：
+`/root/autodl-tmp/proj21-structural-probes/candidate-e1345eb-4096/`，
+SHA256 `74c0bed210ee7f0e4474bf5f155c9763a09ab550e73834a30587c191df3f0b23`。
+
+随后只做固定2 RPS配对，双方使用同一冷重算标尺
+`300147.5427299738 us / 4096 tokens`。rollback与候选均480/480、0失败、精确arrival
+通过并跟上输入；实际吞吐1.9873/1.9861 RPS，候选-0.06%，所以该点没有吞吐改善或伤害
+证据。候选external-hit tokens/SSD→GPU key为16832/575，对照13264/199；TTFT p95回退
+43.39%，SLO-goodput回退4.30%。工件：
+
+- rollback：
+  `/root/autodl-tmp/proj21-structural-probes/rollback-24d6f51-rps2/`，
+  SHA256 `47b73b613732e7e53a2bdb4e0a9b1c1ca715cd9223a8514930856eb32502b72a`；
+- candidate：
+  `/root/autodl-tmp/proj21-structural-probes/candidate-e1345eb-rps2/`，
+  SHA256 `3bf2519ebc49bc8c9a5b7ddc416a8c2cf9032ec8404d559d5a905a5f9f8ab9b2`。
+
+为确认2 RPS是否仍受arrival限制，透明追加单个4 RPS候选诊断。该点480/480、0失败，但
+dispatch lag超过250 ms，精确arrival replay门禁失败；表面3.6627 RPS及其他指标均作废。
+按停止条件未运行4 RPS rollback、8192或其他速率。作废工件：
+`/root/autodl-tmp/proj21-structural-probes/candidate-e1345eb-rps4/`，
+SHA256 `f93a96dc2509c6b4a1d176e6f92dc4c4304012595e2724699d56220283c3334a`。
+
+云端runner/vLLM/GPU进程已退出，SSD payload由runner清理，数据盘约余26 GiB，原脏工作树
+未触碰。当前唯一任务是本地集中回归、独立只读审计和文档提交；正式goodput、有效上下文
+扩展倍数、容量、8192、完整消融和最终矩阵继续冻结。
+
+独立审计随后指出：第一版capacity clamp无条件生效，会改变restart/eager/linear及关闭
+admission路径对oversized store的旧有原子失败语义。收尾修复把clamp严格限制为
+`admission_enabled && store_frontier_mode == geometric`；性能路径仍按已验证逻辑选择
+leading完整KV-group，其他路径继续把oversized输入交给上游并保持原失败行为。新增直接
+回归覆盖geometric完整group、两个旧路径负例、性能/非性能默认值，以及run-slab连续
+`preadv`、`IOV_MAX`分批、cancel/checksum/short-read fail-closed和引用归零。
+
+本地集中验证（同一工作树）：
+
+- `python -m pytest -q tests/test_saver/test_core_manager_lifecycle.py
+  tests/test_saver/test_core_metrics_and_runner.py tests/test_saver/test_core_ssd.py`：
+  `36 passed`；
+- `python -m pytest tests/test_saver -q`：`87 passed`；
+- module boundaries、repository hygiene、compileall及`git diff --check`全部通过。
+
+该修复只隔离非性能路径，未改变`e1345eb`原生点使用的geometric性能路径；不以换窗口或
+审计收尾为由重跑云端。下一步仅剩独立复审、提交和推送。

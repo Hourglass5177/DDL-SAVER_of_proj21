@@ -106,6 +106,48 @@ def test_baseline_and_lmcache_server_commands_preserve_identity_and_metrics_cont
     assert extra["lmcache.internal_api_server_host"] == "127.0.0.1"
 
 
+@pytest.mark.parametrize(
+    (
+        "persistence_mode",
+        "admission_mode",
+        "backing_mode",
+        "expected_blocks",
+        "expected_factor",
+    ),
+    [
+        ("run", "adaptive", "deferred", 64, 4),
+        ("restart", "adaptive", "eager", 16, 1),
+        ("run", "adaptive", "eager", 16, 1),
+        ("run", "all", "deferred", 16, 1),
+    ],
+)
+def test_store_frontier_defaults_are_performance_path_only(
+    persistence_mode,
+    admission_mode,
+    backing_mode,
+    expected_blocks,
+    expected_factor,
+):
+    probation = saver_bench._effective_store_probation_config(
+        None,
+        persistence_mode=persistence_mode,
+        store_admission_mode=admission_mode,
+        backing_mode=backing_mode,
+        block_tokens=16,
+    )
+    factor = saver_bench._effective_store_frontier_growth_factor(
+        None,
+        persistence_mode=persistence_mode,
+        store_admission_mode=admission_mode,
+        backing_mode=backing_mode,
+    )
+    assert probation["requested_tokens"] is None
+    assert probation["effective_blocks"] == expected_blocks
+    assert probation["effective_tokens"] == expected_blocks * 16
+    assert probation["default_blocks"] == expected_blocks
+    assert factor == expected_factor
+
+
 @pytest.mark.parametrize("workload, enabled", [("shared_flight", False), ("partial_prefix", False), ("shared_flight", True)])
 def test_service_gate_workloads_fail_closed_without_explicit_evidence(workload, enabled):
     args = SimpleNamespace(service_gate_evidence=enabled, service_gate_block_tokens=16, workload=workload,
