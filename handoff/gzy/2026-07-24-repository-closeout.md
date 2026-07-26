@@ -916,3 +916,11 @@ terra-medium初稿27项；主Agent两轮退回正例、因果归属和状态机�
 `BLOCK`后，补齐真实async pair-isolated停止、partial多KV-group截断和确定性executor同步；
 最终独立只读审计为`NO-BLOCK`。当前唯一任务恢复为冻结本地证据并等待用户后续指令；本次
 重建不构成云端或正式性能Go。
+
+## 2026-07-26 测试重建分支同步检查点
+
+用户要求推送`gzy`并合并到`develop`。同步前工作树干净，`gzy=2eb8d81`，
+`develop=origin/gzy=origin/develop=5576991`，且`develop`是`gzy`的祖先。本文所在tip仅记录
+同步边界，不修改生产代码或测试；提交后推送`gzy`，以`--ff-only`将`develop`快进到同一tip
+并推送，最后切回`gzy`核对本地/远端四个引用一致。此次同步不重复已经在相同代码和环境通过
+的72项测试，也不构成云端或正式性能Go。
