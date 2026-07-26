@@ -68,33 +68,33 @@ proj21：当前唯一主路径确实通过vLLM公开接口实现GPU、CPU、SSD�
 - 没有测量证据，不引入direct GPU-SSD、细粒度layer/head或新connector大改；
 - 动态文档只保留当前结论，详细事故留Git历史和本报告，不继续无限追加。
 
-## 测试套件精简
+## 测试套件重建
 
-原集合为29个文件、881项、约21216行。不能把历史通过率当作“出错概率”，也没有可审计的
-15%概率数据；本轮改用“是否唯一保护比赛核心状态机、是否曾对应真实回归、是否只是重复
-样例或纯转发”的标准。
+上一检查点把881项精简到786项，但用户明确否决该结果，并要求删除全部旧单元测试后由
+`gpt-5.6-terra/medium`从当前生产合同重写，硬上限为200项。因此旧29个文件、786个收集项和
+20250行源码已整体退役，只在Git历史保留；没有把旧测试机械改名或逐项搬入新文件。
 
-保留且未精简的核心：
+新套件为8个文件、72项、1248行，保留的核心合同是：
 
-- SSD run/restart、事务、checksum、容量、取消、ABA和故障；
-- promotion、shared-flight、partial-prefix、owner/reservation和fail-open；
-- persistence rejected-load与未损坏causal token门禁；
-- native fault/shared/partial资格；
-- same-boundary物理链、trace/tokenizer/identity和正式指标fail-closed。
+- SSD完整块事务、run/restart、namespace、checksum、容量、写故障、取消和多块staged load；
+- executor有界队列、load优先和取消，使用两个worker屏障重复30次，不依赖sleep竞态；
+- promotion真实`_reserve_scan`完整prefix、partial多KV-group截断、shared-flight成功/失败，
+  并验证owner、reservation、pin、job和transfer状态收敛；
+- persistence run1/run2任何rejected-load均fail-closed，run3只接受未损坏key的逐key
+  SSD→GPU causal tokens，同时保留正例和账本/index/file对账；
+- external lookup与真实物理external hit分离，resource-skipped不冒充命中；
+- PolicySignals/SAVERDecision、显式反馈、LRU禁学习和Ghost/FTRL最小更新链；
+- same-boundary完整raw事件正链、8类身份/顺序篡改、正式消费门禁及真实async
+  pair-isolated runner在pair 0失败后停止；
+- identity codec、runner基线、artifact SHA、module boundary和repository hygiene。
 
-删除或合并：
+terra-medium初稿只有27项；主Agent两轮退回弱断言和状态机缺口，独立auditor又两次给出
+`BLOCK`。补齐真实async runner、partial-prefix状态机和确定性executor后，最终独立审计为
+`NO-BLOCK`，主Agent执行`72 passed`及全部静态门禁。生产代码、实验runner和云端工件均未改。
 
-- 离线量化中重复的分布、质量阈值和配置排列，保留每种算法、4/8 bit、KIVI、
-  seq-group、residual、metadata和safety代表；
-- FTRL/Ghost初始化、getter、零值和重复边界样例；
-- pytest marker逐路径参数化；
-- module boundary、repository hygiene和promotion config的重复元测试；
-- benchmark runner中旧CLI、纯命令转发、默认路径和重复参数校验；基线禁用APC、request ID、
-  LMCache指标、service-gate隔离和同盘工件移动等唯一合同经独立审计后保留。
-
-精简后为786项，减少95项（10.8%），测试源码净减966行；受影响八文件聚焦为145 passed，
-完整新集合为786 passed，最终独立只读审计为`NO-BLOCK`。没有修改生产代码，也没有删除
-上述核心状态机测试。
+真实vLLM/GPU恢复、MLT/native CPU ops、跨进程restart/crash/orphan、完整trace replay和正式
+矩阵刻意留在原生集成资格，不以mock单测冒充。相对用户否决的786项，收集数减少714项
+（90.8%）；相对最初881项减少809项（91.8%）。
 
 ## 后续优先级
 

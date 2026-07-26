@@ -601,6 +601,21 @@ service-gate隔离、同盘工件移动和检查器规则族等唯一合同。�
 任务再次恢复为冻结证据并等待新的书面性能Go；获得Go后先做最小固定资源的4096/8192性能与
 系统开销定点，不直接启动完整矩阵。
 
+随后用户明确否决上述786项精简结果，要求删除全部旧单元测试，并指定由
+`gpt-5.6-terra/medium`从当前生产合同重新编写不超过200项的核心套件。旧29个测试文件、
+786个收集项和20250行测试源码已整体退役，只保留在Git历史；没有逐文件搬运。terra-medium
+新建8个核心文件、72个收集项、1248行，覆盖SSD完整块事务/restart/corruption/容量/取消、
+有界executor、真实promotion完整/partial/shared-flight状态收敛、persistence rejected-load
+与逐key因果token、物理external-hit指标、策略/LRU、same-boundary完整raw链和正式消费门禁、
+runner基线及仓库边界。
+
+主Agent两轮发现并退回了正例缺失、aggregate-noise弱反例和真实状态机未覆盖；独立auditor
+又两次以`BLOCK`要求补齐真实async pair-isolated停止控制、partial-prefix多KV-group截断和
+确定性executor同步。最终独立结论为`NO-BLOCK`，主Agent验证为`72 passed`，module boundary、
+repository hygiene、compileall、关键CLI与diff检查全部通过。真实vLLM/GPU、MLT、跨进程
+restart/crash/orphan、完整trace replay和正式指标矩阵仍属于原生集成资格，不伪装成单元测试。
+旧测试文件名在本文前文只表示历史提交证据，当前工作树不再存在，不得据此重跑。
+
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
 `/root/proj21-same-boundary-c947811`。本次正例工件为
 `/root/autodl-tmp/same-boundary-probe-c947811`；三次历史失败工件分别为

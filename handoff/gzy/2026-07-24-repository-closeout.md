@@ -879,3 +879,40 @@ service-gate隔离、策略标注、同盘工件移动及边界/hygiene规则族
 任务恢复为
 冻结证据并等待新的书面性能Go。获得Go后先做固定trace/资源/SLO的最小4096/8192性能和系统
 开销定点；不直接启动正式goodput搜索、容量搜索、完整消融或最终矩阵。
+
+## 2026-07-26 单元测试从零重建检查点
+
+用户明确否决786项精简结果，要求删除全部旧单元测试，并指定由
+`gpt-5.6-terra/medium`从生产合同重写且最终不得超过200项。行动基线为`d74f69b`，
+`gzy`相对`origin/gzy`ahead 1，工作树干净。
+
+实际变更只在`tests/test_saver/`及本检查点文档：
+
+- 删除旧29个测试文件、786个收集项、20250行测试源码，历史仍可由Git恢复；
+- terra-medium新建8个文件、72个收集项、1248行，没有机械搬运旧测试；
+- 未修改生产代码、实验runner、脚本、配置或云端工件。
+
+核心覆盖包括SSD完整块/restart/corruption/capacity/cancel、有界executor、真实promotion
+完整/partial/shared-flight状态机、persistence rejected-load与逐key causal token、物理
+external-hit、策略/LRU、same-boundary完整raw链及正式消费/真实pair-isolated停止控制、
+runner基线、artifact、boundary和hygiene。真实vLLM/GPU、MLT、跨进程crash/orphan、完整
+trace replay和正式矩阵继续由原生集成资格承担。
+
+验证：
+
+```text
+python -m pytest tests/test_saver -q
+72 passed in 7.31s
+
+python -m pytest tests/test_saver --collect-only -q
+72 tests collected
+
+module boundaries: passed
+repository hygiene: passed
+compileall、saver_bench --help、run_competition_metrics --help、git diff --check：passed
+```
+
+terra-medium初稿27项；主Agent两轮退回正例、因果归属和状态机缺口。独立auditor两次
+`BLOCK`后，补齐真实async pair-isolated停止、partial多KV-group截断和确定性executor同步；
+最终独立只读审计为`NO-BLOCK`。当前唯一任务恢复为冻结本地证据并等待用户后续指令；本次
+重建不构成云端或正式性能Go。
