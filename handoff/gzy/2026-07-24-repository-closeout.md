@@ -828,3 +828,20 @@ semaphore的警告；外层runner-owned clean和无残留可采信，但不得�
 不是性能结论，也不覆盖真实crash/after-publish orphan跨重启reconciliation。正式goodput、
 容量搜索、完整消融、最终矩阵、顺序平衡、多seed和SLO边界继续冻结。当前唯一任务是冻结
 证据并等待用户新的明确任务或书面Go。
+
+## 2026-07-26 分支同步检查点
+
+用户要求更新项目内文档并把`gzy`合并到`develop`。同步前工作树干净，
+`gzy == origin/gzy == fbec2f362f3d2d0cbc1ffcd07667704fca1189c7`，
+`develop == origin/develop == d22b2a1551056c035ebdea86c00704e85e8ea52e`；`develop`是
+`gzy`的祖先，因此只允许fast-forward，不创建额外merge commit，也不改写历史。
+
+本文所在tip只记录原生same-boundary正例、关停caveat、正式性能冻结边界和本次分支同步，
+没有代码或工件变化。提交后执行：
+
+1. 推送`gzy`文档tip；
+2. 将`develop`以`--ff-only`快进到同一tip并推送；
+3. 切回`gzy`，核对`gzy`、`origin/gzy`、`develop`与`origin/develop`完全一致且工作树干净。
+
+同步完成不构成新的实验Go。当前唯一任务仍是冻结证据并等待用户新的明确任务；正式goodput、
+容量搜索、完整消融、最终矩阵、顺序平衡、多seed和SLO边界继续冻结。
