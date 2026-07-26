@@ -767,5 +767,7 @@ git diff --check：passed
 
 本地代码检查点为`2c50190`。独立auditor最终结论为`NO-BLOCK`，没有剩余代码级安全性或
 正确性阻断。上述结果仍只是本地合同回归，不是新的Qwen3-4B原生正例。
-`d22b2a1`失败工件继续作为唯一原生事实；提交、推送和handoff闭合后，仍须用户新的明确云端
-执行指令才能从新tip建立clean detached worktree，运行一次两pair隔离的最小原生diagnostic。
+`d22b2a1`失败工件继续作为唯一原生事实。代码检查点`2c50190`与初版handoff检查点
+`a97f243`已推送；本文所在tip只闭合推送后状态。当前唯一任务是冻结本地证据并等待用户新的
+明确原生Linux/GPU执行指令；获得指令后才可从新tip建立clean detached worktree，运行一次
+两pair隔离的最小原生diagnostic。

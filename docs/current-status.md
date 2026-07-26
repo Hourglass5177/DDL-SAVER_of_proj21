@@ -545,10 +545,10 @@ diagnostic已因第二组没有SSD→GPU causal path而按合同停止。2026-07
 没有启动。用户随后明确要求全面检修。本地已修复真实finalizer、错误归因、确定性且
 SSD-budget-aware的pressure、gate-time完整prefix分类、receipt覆盖、重复callback和owned
 process-group关停、registry事务/身份和失败首因归属合同，并完成聚焦、相关组合、881项
-全量、静态门禁和独立`NO-BLOCK`审计。当前唯一任务是提交、推送和canonical handoff闭合；
-未经新的明确云端执行指令不得重跑原生
-diagnostic。仍不增加容量、pair或seed，也不启动顺序平衡、SLO边界、正式goodput、容量搜索、
-完整消融或跨connector矩阵。
+全量、静态门禁和独立`NO-BLOCK`审计。代码检查点`2c50190`与初版handoff检查点`a97f243`
+已推送；本文所在tip只做推送后的状态闭合。当前唯一任务是冻结本地证据并等待新的明确原生
+Linux/GPU执行指令；未经该指令不得重跑原生diagnostic。仍不增加容量、pair或seed，也不启动
+顺序平衡、SLO边界、正式goodput、容量搜索、完整消融或跨connector矩阵。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
 `/root/proj21-same-boundary-d22b2a1`。三次失败工件分别为
