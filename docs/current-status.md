@@ -203,8 +203,22 @@ arrival限制不能说明吞吐改善。工件为
 最终参数。当前本地候选把canonical owner的store frontier从旧线性增长改为run/adaptive/
 deferred路径的几何增长（默认factor 4，非性能路径保持旧线性语义），在admission后按
 primary容量保留leading完整KV-group；run slab读取则按连续slot用有界`preadv`把原2N次
-header/payload读取压成R次连续段读取。候选尚未完成原生A/B；下一步只验证它能否保持上述
-物理命中增幅，并在固定饱和点把命中供给转成吞吐，随后才决定是否加入负载下恢复截断。
+header/payload读取压成R次连续段读取。
+
+第一版clean候选`950506cc07d1259b0f51ffcafab3134c3705c257`已完成同一4096固定点：
+480/480完成、0失败，commit/dirty及connectivity门禁通过；相对rollback，external-hit
+tokens `14784→17040`（+15.26%），SSD→GPU key `198→253`，TTFT p50/p95分别回退
+3.23%/7.58%，1 RPS吞吐仍无解释力。SSD load p95从rollback的97.73 ms降到72.85 ms，
+说明连续slot `preadv`应保留；但只让owner 2以后的frontier几何扩张，明显没有兑现1024
+上界探针的供给收益。工件为
+`/root/autodl-tmp/proj21-structural-probes/candidate-950506c-4096/`，
+`competition_metrics.json` SHA256为
+`ecdfc9fabd194eccd9b157dc551a14c35ae8b8f613f8758accecc0f63cb680fd`。
+
+因此第二批候选把未显式配置时的性能路径首轮frontier从16提升到64 logical blocks
+（Qwen block 16时为1024 tokens），后续owner继续几何增长并受leading完整KV-group容量
+上限约束；restart、eager和非性能路径仍默认16 blocks，显式CLI继续覆盖。该批次尚未提交
+或运行原生点；`950506c`仅是可回溯的中间候选，不是最终性能结论。
 
 ## 2. 当前架构
 

@@ -234,8 +234,58 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         ).lower()
         if self.store_admission_mode not in {"adaptive", "all"}:
             raise ValueError("store_admission_mode must be adaptive or all")
-        self.store_probation_tokens = int(
-            self.extra_config.get("store_probation_tokens", self.hash_block_size * 16)
+        raw_store_probation_tokens = self.extra_config.get(
+            "store_probation_tokens"
+        )
+        if isinstance(raw_store_probation_tokens, bool):
+            raise ValueError("store_probation_tokens must be positive")
+        self.store_probation_requested_tokens = (
+            None
+            if raw_store_probation_tokens is None
+            else int(raw_store_probation_tokens)
+        )
+        if (
+            self.store_probation_requested_tokens is not None
+            and self.store_probation_requested_tokens <= 0
+        ):
+            raise ValueError("store_probation_tokens must be positive")
+        self.store_probation_default_blocks = (
+            64
+            if (
+                self.ssd_persistence_mode == "run"
+                and self.store_admission_mode == "adaptive"
+                and self.ssd_backing_mode == "deferred"
+            )
+            else 16
+        )
+        self.store_probation_default_tokens = (
+            self.hash_block_size * self.store_probation_default_blocks
+        )
+        resolved_store_probation_tokens = (
+            self.store_probation_default_tokens
+            if self.store_probation_requested_tokens is None
+            else self.store_probation_requested_tokens
+        )
+        self.store_probation_tokens = max(
+            self.hash_block_size,
+            resolved_store_probation_tokens,
+        )
+        self.store_probation_effective_tokens = self.store_probation_tokens
+        self.store_probation_requested_blocks = (
+            None
+            if self.store_probation_requested_tokens is None
+            else (
+                self.store_probation_requested_tokens + self.hash_block_size - 1
+            )
+            // self.hash_block_size
+        )
+        self.store_probation_effective_blocks = (
+            self.store_probation_tokens + self.hash_block_size - 1
+        ) // self.hash_block_size
+        self.store_probation_default_mode = (
+            "performance"
+            if self.store_probation_default_blocks == 64
+            else "legacy"
         )
         raw_frontier_growth_factor = self.extra_config.get(
             "store_frontier_growth_factor"
@@ -278,8 +328,6 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.ssd_backing_max_inflight_jobs = int(
             self.extra_config.get("ssd_backing_max_inflight_jobs", 1)
         )
-        if self.store_probation_tokens <= 0:
-            raise ValueError("store_probation_tokens must be positive")
         if self.ssd_backing_max_active_requests < 0:
             raise ValueError("ssd_backing_max_active_requests cannot be negative")
         if self.ssd_backing_max_inflight_jobs <= 0:
@@ -458,13 +506,25 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         logger.info(
             "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, "
             "mlt_mode=%s, store_admission=%s, store_frontier=%s, "
-            "store_growth_factor=%d",
+            "store_growth_factor=%d, store_probation_requested_tokens=%s, "
+            "store_probation_requested_blocks=%s, "
+            "store_probation_effective_tokens=%d, "
+            "store_probation_effective_blocks=%d, "
+            "store_probation_default_tokens=%d, "
+            "store_probation_default_blocks=%d, store_probation_default_mode=%s",
             self.num_blocks,
             self.ssd_bytes,
             self.mlt_mode,
             self.store_admission_mode,
             self.store_frontier_mode,
             self.store_frontier_growth_factor,
+            self.store_probation_requested_tokens,
+            self.store_probation_requested_blocks,
+            self.store_probation_effective_tokens,
+            self.store_probation_effective_blocks,
+            self.store_probation_default_tokens,
+            self.store_probation_default_blocks,
+            self.store_probation_default_mode,
         )
         return self._manager
 

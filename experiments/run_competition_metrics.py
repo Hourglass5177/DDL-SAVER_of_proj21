@@ -74,6 +74,7 @@ from src.runtime.saver_bench import (
     _load_config,
     _parse_lmcache_prometheus,
     _single_result_store_frontier_config,
+    _single_result_store_probation_config,
     _start_server,
     _terminate_owned_server,
 )
@@ -1742,7 +1743,7 @@ def _saver_policy_pair_contract(args: argparse.Namespace) -> dict[str, Any]:
             "mlt_staging_pool_mb": args.mlt_staging_pool_mb,
             "kv_cache_dtype": args.kv_cache_dtype,
             "saver_store_admission_mode": args.saver_store_admission_mode,
-            "saver_store_probation_tokens": args.saver_store_probation_tokens,
+            **_single_result_store_probation_config(args),
             **_single_result_store_frontier_config(args),
             "saver_backing_max_active_requests": (
                 args.saver_backing_max_active_requests
@@ -2608,7 +2609,15 @@ def _parse_args() -> argparse.Namespace:
         choices=["adaptive", "all"],
         default="adaptive",
     )
-    parser.add_argument("--saver-store-probation-tokens", type=int, default=None)
+    parser.add_argument(
+        "--saver-store-probation-tokens",
+        type=int,
+        default=None,
+        help=(
+            "Explicit first-owner frontier tokens; omitted uses 64 logical "
+            "blocks only for run+adaptive+deferred, otherwise 16"
+        ),
+    )
     parser.add_argument(
         "--saver-store-frontier-growth-factor",
         type=int,

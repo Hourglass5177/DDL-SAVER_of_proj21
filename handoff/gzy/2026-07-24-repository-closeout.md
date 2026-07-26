@@ -1091,3 +1091,25 @@ snapshot、4096 v3 trace SHA
 候选后建立clean云端worktree，只运行一次相同4096候选点和一个固定饱和吞吐诊断；若真实
 命中增幅没有保留、吞吐不改善或请求/资源/物理命中合同失败，停止并返回恢复前沿设计。
 候选达标后才一次性补核心正确性、安全回归和独立只读审计。
+
+第一版clean候选已提交并推送为
+`950506cc07d1259b0f51ffcafab3134c3705c257`，云端detached worktree
+`/root/proj21-structural-950506c`保持clean。相同4096固定点480/480完成、0失败且门禁
+通过；相对rollback：
+
+- external-hit tokens `14784→17040`（+15.26%）；
+- SSD→GPU key `198→253`；
+- TTFT p50/p95回退3.23%/7.58%；
+- SSD load p95 `97.73→72.85 ms`，连续slot `preadv`内部收益成立；
+- 1 RPS吞吐仍受arrival限制。
+
+工件：
+`/root/autodl-tmp/proj21-structural-probes/candidate-950506c-4096/`，
+`competition_metrics.json` SHA256
+`ecdfc9fabd194eccd9b157dc551a14c35ae8b8f613f8758accecc0f63cb680fd`。
+
+该中间候选证明向量读取应保留，但owner 1仍为旧256-token frontier，使几何增长只在后续
+owner生效，明显没有兑现1024上界探针。因此第二批本地修改仅在未显式配置且为
+`run + adaptive + deferred`性能路径时把首轮默认改为64 logical blocks（Qwen为1024
+tokens）；restart/eager/非性能路径仍为旧16 blocks，显式值覆盖。下一步提交第二批clean
+候选并只重跑同一4096点；未保留显著命中增幅就停止，不运行饱和点。

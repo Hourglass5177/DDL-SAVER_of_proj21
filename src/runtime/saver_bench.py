@@ -157,6 +157,101 @@ def _effective_store_frontier_growth_factor(
     )
 
 
+def _effective_store_probation_config(
+    requested_tokens: int | None,
+    *,
+    persistence_mode: str,
+    store_admission_mode: str,
+    backing_mode: str,
+    block_tokens: int,
+) -> dict[str, int | None | bool | str]:
+    """Resolve probation without confusing an omitted value with its default."""
+    block_tokens = int(block_tokens)
+    if block_tokens <= 0:
+        raise ValueError("saver store probation needs a positive block size")
+    performance_default = (
+        persistence_mode == "run"
+        and store_admission_mode == "adaptive"
+        and backing_mode == "deferred"
+    )
+    default_blocks = 64 if performance_default else 16
+    default_tokens = default_blocks * block_tokens
+    if requested_tokens is None:
+        effective_tokens = default_tokens
+        requested_blocks: int | None = None
+    else:
+        if isinstance(requested_tokens, bool) or int(requested_tokens) <= 0:
+            raise ValueError("saver_store_probation_tokens must be positive")
+        effective_tokens = int(requested_tokens)
+        requested_blocks = (
+            effective_tokens + block_tokens - 1
+        ) // block_tokens
+    effective_tokens = max(block_tokens, effective_tokens)
+    return {
+        "requested_tokens": requested_tokens,
+        "requested_blocks": requested_blocks,
+        "effective_tokens": effective_tokens,
+        "effective_blocks": (
+            effective_tokens + block_tokens - 1
+        ) // block_tokens,
+        "default_tokens": default_tokens,
+        "default_blocks": default_blocks,
+        "block_tokens": block_tokens,
+        "default_mode": "performance" if performance_default else "legacy",
+        "default_applied": requested_tokens is None,
+    }
+
+
+def _single_result_store_probation_config(
+    args: argparse.Namespace,
+) -> dict[str, int | None | bool | str]:
+    """Persist requested and resolved probation values independently."""
+    admission_mode = str(
+        getattr(args, "_saver_store_admission_mode", None)
+        or getattr(args, "saver_store_admission_mode", None)
+        or "adaptive"
+    ).lower()
+    backing_mode = str(
+        getattr(args, "saver_backing_mode", None)
+        or (
+            "eager"
+            if getattr(args, "saver_ssd_root", None)
+            else "deferred"
+        )
+    ).lower()
+    persistence_mode = (
+        "restart"
+        if (
+            getattr(args, "saver_ssd_root", None)
+            or getattr(args, "saver_persistence_mode", "run") == "restart"
+        )
+        else "run"
+    )
+    block_tokens = int(
+        getattr(args, "_saver_store_probation_block_tokens", None)
+        or 16
+    )
+    resolved = _effective_store_probation_config(
+        getattr(args, "saver_store_probation_tokens", None),
+        persistence_mode=persistence_mode,
+        store_admission_mode=admission_mode,
+        backing_mode=backing_mode,
+        block_tokens=block_tokens,
+    )
+    return {
+        "saver_store_probation_tokens": resolved["effective_tokens"],
+        "saver_store_probation_requested_tokens": resolved["requested_tokens"],
+        "saver_store_probation_requested_blocks": resolved["requested_blocks"],
+        "saver_store_probation_effective_tokens": resolved["effective_tokens"],
+        "saver_store_probation_effective_blocks": resolved["effective_blocks"],
+        "saver_store_probation_default_tokens": resolved["default_tokens"],
+        "saver_store_probation_default_blocks": resolved["default_blocks"],
+        "saver_store_probation_block_tokens": resolved["block_tokens"],
+        "saver_store_probation_default_mode": resolved["default_mode"],
+        "saver_store_probation_default_applied": resolved["default_applied"],
+    }
+
+
 def _single_result_store_frontier_config(args: argparse.Namespace) -> dict[str, Any]:
     """Persist the static counterpart of dynamic batch store limits."""
     admission_mode = str(
@@ -1625,6 +1720,18 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         )
         else getattr(args, "saver_store_admission_mode", None)
     )
+    args._saver_store_probation_block_tokens = (
+        int(getattr(args, "service_gate_block_tokens", 16))
+        if (
+            bool(getattr(args, "service_gate_evidence", False))
+            or (
+                bool(getattr(args, "trace_pair_diagnostic", False))
+                and getattr(args, "trace_pair_diagnostic_mode", "cross-boundary")
+                == "saver-same-boundary"
+            )
+        )
+        else 16
+    )
     cmd = _build_server_cmd(
         model=args.model,
         model_path=model_path,
@@ -1811,6 +1918,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
             getattr(args, "service_gate_evidence", False)
         ),
         "ablation": getattr(args, "ablation", None),
+        "saver_store_probation": _single_result_store_probation_config(args),
         "saver_store_frontier": _single_result_store_frontier_config(args),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     server_log_path = runtime_root / "server.log"
@@ -6371,10 +6479,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "saver_store_admission_mode": getattr(
                 args, "_saver_store_admission_mode", None
             ),
-            "saver_store_probation_tokens": getattr(
-                args, "saver_store_probation_tokens", None
-            ),
-            "saver_store_probation_default_blocks": 16,
+            **_single_result_store_probation_config(args),
             **_single_result_store_frontier_config(args),
             "saver_backing_max_active_requests": getattr(
                 args, "saver_backing_max_active_requests", 0
@@ -6970,7 +7075,10 @@ def _parse_args():
         "--saver-store-probation-tokens",
         type=int,
         default=None,
-        help="First-observation logical prefix tokens admitted to CPU",
+        help=(
+            "Explicit first-owner frontier tokens; omitted uses 64 logical "
+            "blocks only for run+adaptive+deferred, otherwise 16"
+        ),
     )
     p.add_argument(
         "--saver-store-frontier-growth-factor",
