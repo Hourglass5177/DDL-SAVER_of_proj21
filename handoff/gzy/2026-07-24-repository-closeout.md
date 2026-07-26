@@ -1023,3 +1023,31 @@ batched工件的`event_count` consumer兼容。42项聚焦、77项全套与colle
 boundaries、repository hygiene、compileall、两个关键CLI help和`git diff --check`均通过。
 当前唯一任务是提交推送后只执行一次同4096 trace的rollback确认；8192及所有搜索/矩阵继续
 冻结。
+
+## 2026-07-26 rollback原生确认完成检查点
+
+选择性回退提交为`24d6f513b659d21000a8663f85f4146eb8670a05`，已推送到`origin/gzy`。
+云端建立detached clean worktree`/root/proj21-rollback-24d6f51`；原生77项测试、
+module boundaries、repository hygiene和diff check通过后，只运行一次与前两点完全相同的
+4096 rollback connectivity点，没有启动8192。
+
+该点480/480完成、0失败，commit/dirty、trace/arrival、request/response、token-LCP、资源、
+SSD物理往返均通过，load/parse error为0。相对首个基线，TTFT p50/p95改善5.69%/0.94%，
+E2E p50/p95改善9.40%/6.84%，固定吞吐回退0.025%，没有触发低压力5%退化护栏。
+
+198个唯一SSD恢复key与基线集合完全相同，但逐请求/逐token归属没有完全复现：rollback为
+46个promotion请求、10016 promotion tokens、14784 external-hit tokens；基线为
+48/11424/16064，候选为46/10032/14784。rollback与基线另有24/480输出SHA不同；双方自身
+身份、长度和完整性通过。以上只能写为跨run调度/数值路径diagnostic，不能声称逐请求归属
+baseline-equivalent、不能把延迟变化归因于保留修复，也没有证据升级为payload损坏。
+
+rollback工件为
+`/root/autodl-tmp/proj21-perf-ab-3cb4e43/ctx4096/rollback-24d6f51/`，
+`competition_metrics.json` SHA256为
+`b3cee76b56d5ceee751af75fabd77c9c5529fb461e8f7ec9b09130b3dcd41440`。
+结束后runner/vLLM/GPU进程为0，SSD payload已清理，worktree clean，数据盘约余26 GiB，
+SSH控制连接已关闭；云端原脏工作树仍未触碰。
+
+独立审计结论为`NO-BLOCK`：rollback功能/安全确认通过并终止本轮，但不形成性能收益或
+逐请求物理归属等价claim。当前唯一任务是冻结证据并等待新的明确任务；不重跑4096、不运行
+8192，也不启动goodput、容量、消融或矩阵。

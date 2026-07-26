@@ -3,8 +3,9 @@
 > 最后核对：2026-07-26，本轮性能优化代码候选为
 > `5052004f2face83283472c79d6ee084009234c37`；其行动基线为
 > `7922c4465e470a4c1e85f2f812bcd09f6c1e20d5`。
-> 该候选已在4096固定A/B触发核心收益门槛并判定`No-Go`；8192运行未启动，当前进入
-> 选择性回退。下述候选提交只保留为可审计历史，不再是待晋级生产候选。
+> 该候选已在4096固定A/B触发核心收益门槛并判定`No-Go`；选择性回退提交为
+> `24d6f513b659d21000a8663f85f4146eb8670a05`，其一次4096功能/安全确认已经通过并停止。
+> 8192运行未启动。下述候选提交只保留为可审计历史，不再是待晋级生产候选。
 > 上一生产代码检查点为`2c50190`；测试重建检查点为`2eb8d81`；本次原生
 > same-boundary正例绑定`c947811`，原生合并资格绑定`db87c70`，场景trace v3代码候选起点
 > 为`15e6b3b`。
@@ -129,8 +130,43 @@ token-LCP、资源和SSD物理往返门禁通过；最大dispatch lag分别为2.
 逐事件策略producer和MLT `auto`默认；只保留queued cancel立即释放deque容量、
 run/restart任意pre-enqueue异常资源回滚，以及历史batched工件的`event_count` consumer
 兼容。本地42项聚焦、77项全套与collect-only、module boundaries、repository hygiene、
-compileall、两个关键CLI help和`git diff --check`均通过。当前唯一任务是提交推送后只执行
-一次同4096 trace的rollback确认；任何正确性、资源、物理恢复或覆盖差异立即停止。
+compileall、两个关键CLI help和`git diff --check`均通过。后续一次4096 rollback确认结果
+见下一节。
+
+## 1.4 2026-07-26 rollback原生确认与本轮停止
+
+回退提交`24d6f513b659d21000a8663f85f4146eb8670a05`已推送，并从clean detached
+worktree`/root/proj21-rollback-24d6f51`在同一Qwen3-4B、4096 trace、资源、arrival和
+显式MLT off配置下运行一次；没有重跑候选或启动8192。
+
+rollback点480/480完成、0失败，commit/dirty、request/response、trace/arrival、token-LCP、
+资源和SSD物理往返门禁全部通过，load/parse error为0。相对首个基线：
+
+| 指标 | 基线 | rollback | rollback相对变化 |
+|---|---:|---:|---:|
+| TTFT p50 | 171.557 ms | 161.791 ms | 改善5.69% |
+| TTFT p95 | 363.961 ms | 360.550 ms | 改善0.94% |
+| E2E p50 | 1020.254 ms | 924.329 ms | 改善9.40% |
+| E2E p95 | 1433.143 ms | 1335.076 ms | 改善6.84% |
+| 固定负载吞吐 | 0.997589 req/s | 0.997343 req/s | 回退0.025% |
+
+低压力5%退化护栏通过，且198个唯一SSD恢复key与基线集合完全相同。但逐请求/逐token归属
+没有复现首个基线：rollback为46个promotion请求、10016 promotion tokens和14784
+external-hit tokens，基线为48/11424/16064；rollback与候选也相差16 promotion tokens。
+这证明单次run的调度/恢复归属存在变化，不能声称baseline-equivalent attribution，也不能把
+本次延迟变化归因于保留的异常路径/consumer修复。现有物理key、门禁和自身输出完整性证据
+同样不支持把它升级为payload损坏。
+
+rollback与基线有24/480个输出SHA不同，只能保留为跨数值路径diagnostic，不是same-boundary
+正确性证明。权威工件为
+`/root/autodl-tmp/proj21-perf-ab-3cb4e43/ctx4096/rollback-24d6f51/`，
+`competition_metrics.json` SHA256为
+`b3cee76b56d5ceee751af75fabd77c9c5529fb461e8f7ec9b09130b3dcd41440`。
+runner/vLLM/GPU进程均已退出，SSD payload已清理，worktree clean，SSH控制连接已关闭。
+
+本轮到此停止：不重跑4096，不运行8192，不启动goodput、容量、消融或矩阵。当前唯一任务是
+冻结上述原始证据并等待用户新的明确任务；后续若优化，必须先形成新的隔离设计和书面Go，
+不能恢复`5052004f`候选或用增加run消除跨run差异。
 
 ## 2. 当前架构
 
@@ -654,8 +690,8 @@ foreign run、binding conflict和失败terminal均为0。该事实闭合本轮sa
 ## 5. 任务演进与当前唯一任务
 
 本节按时间保留历史任务变化；不得把中间段落中的“当前”覆盖后续状态。权威当前任务以
-§1.3和本节末段为准：提交推送选择性回退，并只执行一次4096 rollback确认；8192及所有
-搜索/矩阵冻结。
+§1.4和本节末段为准：冻结rollback原始证据并等待用户新的明确任务；8192及所有搜索/矩阵
+冻结。
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
 的same-boundary fail-closed runner合同及`4f0d647`本地probe候选均已完成。2026-07-24书面
@@ -724,12 +760,10 @@ repository hygiene、compileall、关键CLI与diff检查全部通过。真实vLL
 restart/crash/orphan、完整trace replay和正式指标矩阵仍属于原生集成资格，不伪装成单元测试。
 旧测试文件名在本文前文只表示历史提交证据，当前工作树不再存在，不得据此重跑。
 
-最新状态以§1.3为准：4096固定A/B已证明候选没有达到核心收益门槛，8192服务点未启动并
-重新冻结。选择性回退已完成42项聚焦、77项全套与collect-only、module boundaries、
-repository hygiene、compileall、两个关键CLI help和`git diff --check`。当前唯一任务是
-完成文档/提交/推送后，从回退提交建立clean原生worktree，只执行一次同4096 trace的
-rollback确认；不得恢复失败候选，也不得启动8192、正式goodput、容量搜索、完整消融、
-最终矩阵、顺序平衡或多seed。
+最新状态以§1.4为准：4096固定A/B已证明候选没有达到核心收益门槛，选择性回退及其一次
+4096功能/安全确认已经完成，8192服务点从未启动。当前唯一任务是冻结rollback原始证据并
+等待用户新的明确任务；不得恢复失败候选，也不得重跑4096或启动8192、正式goodput、
+容量搜索、完整消融、最终矩阵、顺序平衡或多seed。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
 `/root/proj21-same-boundary-c947811`。本次正例工件为
@@ -744,10 +778,9 @@ shared/partial/MLT run-scoped目录；低压力trace和策略配对位于
 
 ## 6. 暂停项与停止条件
 
-same-boundary correctness probe已经闭合。数据层性能候选在4096核心收益门槛失败后，
-当前实验授权只剩一次同trace/资源/arrival的4096 rollback确认；8192固定点、最终
-跨connector矩阵、正式goodput边界、容量搜索、完整消融和比赛性能结论全部冻结。开发阶段
-只做能定位根因、验证本轮回退或阻止核心合同回归的最小高信息量测试。
+same-boundary correctness probe已经闭合。数据层性能候选在4096核心收益门槛失败后已完成
+选择性回退及一次rollback确认，当前没有未消费的实验授权。4096重跑、8192固定点、最终
+跨connector矩阵、正式goodput边界、容量搜索、完整消融和比赛性能结论全部冻结。
 
 立即停止当前实验并保留工件的条件：
 
