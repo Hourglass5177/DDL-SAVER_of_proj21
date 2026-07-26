@@ -61,6 +61,8 @@ _ALLOWED_EXTRA_CONFIG = {
     "ssd_backing_max_inflight_jobs",
     "store_admission_mode",
     "store_probation_tokens",
+    "store_frontier_growth_factor",
+    "store_frontier_mode",
     "promotion_stall_timeout_s",
     "promotion_queue_hard_timeout_s",
     "promotion_queue_safety_factor",
@@ -235,6 +237,41 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.store_probation_tokens = int(
             self.extra_config.get("store_probation_tokens", self.hash_block_size * 16)
         )
+        raw_frontier_growth_factor = self.extra_config.get(
+            "store_frontier_growth_factor"
+        )
+        if raw_frontier_growth_factor is None:
+            raw_frontier_growth_factor = (
+                4
+                if (
+                    self.ssd_persistence_mode == "run"
+                    and self.store_admission_mode == "adaptive"
+                    and self.ssd_backing_mode == "deferred"
+                )
+                else 1
+            )
+        if isinstance(raw_frontier_growth_factor, bool):
+            raise ValueError("store_frontier_growth_factor must be positive")
+        self.store_frontier_growth_factor = int(raw_frontier_growth_factor)
+        if self.store_frontier_growth_factor <= 0:
+            raise ValueError("store_frontier_growth_factor must be positive")
+        self.store_frontier_mode = (
+            "all"
+            if self.store_admission_mode == "all"
+            else (
+                "linear"
+                if self.store_frontier_growth_factor == 1
+                else "geometric"
+            )
+        )
+        configured_frontier_mode = self.extra_config.get("store_frontier_mode")
+        if (
+            configured_frontier_mode is not None
+            and str(configured_frontier_mode).lower() != self.store_frontier_mode
+        ):
+            raise ValueError(
+                "store_frontier_mode disagrees with admission mode or growth factor"
+            )
         self.ssd_backing_max_active_requests = int(
             self.extra_config.get("ssd_backing_max_active_requests", 0)
         )
@@ -336,6 +373,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             backing_retry_limit=self.ssd_backing_retry_limit,
             store_admission_mode=self.store_admission_mode,
             store_probation_tokens=self.store_probation_tokens,
+            store_frontier_growth_factor=self.store_frontier_growth_factor,
             expected_kv_groups=len(self.kv_cache_config.kv_cache_groups),
         )
         primary = SAVERPrimaryTierOffloadingManager(
@@ -419,11 +457,14 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         )
         logger.info(
             "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, "
-            "mlt_mode=%s, store_admission=%s",
+            "mlt_mode=%s, store_admission=%s, store_frontier=%s, "
+            "store_growth_factor=%d",
             self.num_blocks,
             self.ssd_bytes,
             self.mlt_mode,
             self.store_admission_mode,
+            self.store_frontier_mode,
+            self.store_frontier_growth_factor,
         )
         return self._manager
 

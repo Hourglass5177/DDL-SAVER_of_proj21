@@ -256,6 +256,14 @@ class DiagnosticReceiptError(RuntimeError):
     """Raised when an SSD residency receipt cannot be consumed atomically."""
 
 
+class _PreadvShortReadError(ValueError):
+    """Records which vectored target encountered EOF during a slab read."""
+
+    def __init__(self, target_index: int) -> None:
+        super().__init__("truncated SSD block payload")
+        self.target_index = target_index
+
+
 def _canonical_json(value: object) -> bytes:
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
@@ -627,6 +635,53 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             if read <= 0:
                 raise ValueError("truncated SSD block payload")
             completed += read
+
+    @staticmethod
+    def _preadv_exact(fd: int, targets: list[memoryview], offset: int) -> None:
+        """Fill contiguous targets, retaining the target index on EOF.
+
+        The normal run-slab path supplies alternating header and payload views
+        for physically contiguous slots, so one ``preadv`` fills the whole
+        run.  Short reads are retried from the exact remaining iovec; EOF
+        remains a corruption failure rather than publishing a partial block.
+        """
+        if not targets:
+            return
+        if not hasattr(os, "preadv"):
+            completed = 0
+            for index, target in enumerate(targets):
+                try:
+                    SAVERSSDSecondaryTier._pread_exact(
+                        fd, target, offset + completed
+                    )
+                except ValueError as exc:
+                    if "truncated" in str(exc).lower():
+                        raise _PreadvShortReadError(index) from exc
+                    raise
+                completed += len(target)
+            return
+
+        completed = 0
+        target_index = 0
+        target_offset = 0
+        while target_index < len(targets):
+            first = targets[target_index][target_offset:]
+            try:
+                current = [first, *targets[target_index + 1 :]]
+                read = os.preadv(fd, current, offset + completed)
+            finally:
+                first.release()
+            if read <= 0:
+                raise _PreadvShortReadError(target_index)
+            completed += read
+            while target_index < len(targets):
+                remaining = len(targets[target_index]) - target_offset
+                if read < remaining:
+                    target_offset += read
+                    break
+                read -= remaining
+                target_index += 1
+                target_offset = 0
 
     @staticmethod
     def _combine_futures(
@@ -2119,9 +2174,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
 
     def _run_load_stripe(
         self,
-        items: tuple[tuple[OffloadKey, int, int], ...],
+        items: tuple[tuple[int, OffloadKey, int, int], ...],
         staging: bytearray,
-        staging_offset: int,
         enqueued_ns: int,
         cancel_event: threading.Event,
     ) -> _LoadBlockOutcome:
@@ -2139,65 +2193,118 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         failed_key = ""
         failure_code = ""
         try:
-            for index, (key, _block_id, slot_index) in enumerate(items):
-                if cancel_event.is_set():
-                    raise OSError(errno.ECANCELED, "SSD load canceled before read")
-                key_text = _key_text(key)
-                failed_key = key_text
-                read_started = time.perf_counter_ns()
-                raw_header = os.pread(
-                    self._run_slab_fd,
-                    _RUN_SLAB_PREFIX.size,
-                    slot_index * self._run_slot_size,
-                )
-                timings_us["read_us"] += (
-                    time.perf_counter_ns() - read_started
-                ) / 1_000.0
-                if len(raw_header) != _RUN_SLAB_PREFIX.size:
-                    raise ValueError("truncated SSD block header")
-                decode_started = time.perf_counter_ns()
-                (
-                    magic,
-                    version,
-                    digest_padded,
-                    digest_len,
-                    group,
-                    checksum,
-                    payload_size,
-                ) = _RUN_SLAB_PREFIX.unpack(raw_header)
-                digest = bytes(get_offload_block_hash(key))
-                if (
-                    magic != _RUN_SLAB_MAGIC
-                    or version != _SCHEMA_VERSION
-                    or digest_len != len(digest)
-                    or digest_padded[:digest_len] != digest
-                    or group != int(get_offload_group_idx(key))
-                    or payload_size != self._block_size
-                ):
-                    raise ValueError("SSD block key mismatch")
-                target = memoryview(staging)[
-                    (staging_offset + index) * self._block_size :
-                    (staging_offset + index + 1) * self._block_size
-                ]
+            # Staging remains in job order for the all-or-nothing CPU commit,
+            # while physical reads are ordered by slab slot.  Consecutive
+            # slots have no gaps between their header/payload records, so one
+            # preadv fills alternating header and staging buffers for a run.
+            # Bound each run by SC_IOV_MAX as well as physical adjacency.
+            max_slots_per_read = len(items)
+            if hasattr(os, "preadv"):
                 try:
-                    read_started = time.perf_counter_ns()
-                    self._pread_exact(
-                        self._run_slab_fd,
-                        target,
-                        slot_index * self._run_slot_size + _RUN_SLAB_PREFIX.size,
-                    )
-                    timings_us["read_us"] += (
-                        time.perf_counter_ns() - read_started
-                    ) / 1_000.0
+                    max_iov = max(2, int(os.sysconf("SC_IOV_MAX")))
+                except (AttributeError, OSError, ValueError):
+                    max_iov = 1024
+                max_slots_per_read = max(1, max_iov // 2)
+            # _submit_run_load globally orders these items by slot before
+            # stripe partitioning, preserving physical order within each task.
+            ordered_items = items
+            staging_view = memoryview(staging)
+            try:
+                run_start = 0
+                while run_start < len(ordered_items):
+                    run_end = run_start + 1
+                    while (
+                        run_end < len(ordered_items)
+                        and ordered_items[run_end][3]
+                        == ordered_items[run_end - 1][3] + 1
+                        and run_end - run_start < max_slots_per_read
+                    ):
+                        run_end += 1
+                    run = ordered_items[run_start:run_end]
                     if cancel_event.is_set():
-                        raise OSError(errno.ECANCELED, "SSD load canceled after read")
-                    if zlib.crc32(target) & 0xFFFFFFFF != checksum:
-                        raise ValueError("SSD block checksum mismatch")
-                finally:
-                    target.release()
-                timings_us["decode_checksum_us"] += (
-                    time.perf_counter_ns() - decode_started
-                ) / 1_000.0
+                        raise OSError(
+                            errno.ECANCELED, "SSD load canceled before read"
+                        )
+                    headers = [bytearray(_RUN_SLAB_PREFIX.size) for _ in run]
+                    vectors: list[memoryview] = []
+                    vector_keys: list[str] = []
+                    try:
+                        for header, (
+                            staging_index,
+                            key,
+                            _block_id,
+                            _slot_index,
+                        ) in zip(headers, run):
+                            key_text = _key_text(key)
+                            vectors.append(memoryview(header))
+                            vectors.append(
+                                staging_view[
+                                    staging_index * self._block_size :
+                                    (staging_index + 1) * self._block_size
+                                ]
+                            )
+                            vector_keys.extend((key_text, key_text))
+                        failed_key = vector_keys[0]
+                        read_started = time.perf_counter_ns()
+                        try:
+                            self._preadv_exact(
+                                self._run_slab_fd,
+                                vectors,
+                                run[0][3] * self._run_slot_size,
+                            )
+                        except _PreadvShortReadError as exc:
+                            failed_key = vector_keys[exc.target_index]
+                            raise
+                        timings_us["read_us"] += (
+                            time.perf_counter_ns() - read_started
+                        ) / 1_000.0
+                        if cancel_event.is_set():
+                            raise OSError(
+                                errno.ECANCELED, "SSD load canceled after read"
+                            )
+                        decode_started = time.perf_counter_ns()
+                        for run_index, (
+                            header,
+                            (_staging_index, key, _block_id, _slot_index),
+                        ) in enumerate(zip(headers, run)):
+                            key_text = _key_text(key)
+                            failed_key = key_text
+                            (
+                                magic,
+                                version,
+                                digest_padded,
+                                digest_len,
+                                group,
+                                checksum,
+                                payload_size,
+                            ) = _RUN_SLAB_PREFIX.unpack(header)
+                            digest = bytes(get_offload_block_hash(key))
+                            if (
+                                magic != _RUN_SLAB_MAGIC
+                                or version != _SCHEMA_VERSION
+                                or digest_len != len(digest)
+                                or digest_padded[:digest_len] != digest
+                                or group != int(get_offload_group_idx(key))
+                                or payload_size != self._block_size
+                            ):
+                                raise ValueError("SSD block key mismatch")
+                            if cancel_event.is_set():
+                                raise OSError(
+                                    errno.ECANCELED,
+                                    "SSD load canceled after read",
+                                )
+                            target = vectors[2 * run_index + 1]
+                            if zlib.crc32(target) & 0xFFFFFFFF != checksum:
+                                raise ValueError("SSD block checksum mismatch")
+                        timings_us["decode_checksum_us"] += (
+                            time.perf_counter_ns() - decode_started
+                        ) / 1_000.0
+                    finally:
+                        for vector in vectors:
+                            vector.release()
+                    run_start = run_end
+            finally:
+                staging_view.release()
         except Exception as exc:
             failure_code = self._failure_code(exc)
             if failed_key and failure_code not in {"canceled"}:
@@ -2448,17 +2555,24 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         job_active_keys = frozenset(key_texts)
         job_read_reservation = read_reservation
         try:
-            stripes = self._stripe_assignments(items)
-            completed = 0
+            read_items = tuple(
+                sorted(
+                    (
+                        (index, key, block_id, slot_index)
+                        for index, (key, block_id, slot_index) in enumerate(items)
+                    ),
+                    key=lambda item: item[3],
+                )
+            )
+            stripes = self._stripe_assignments(read_items)
             calls = []
             for stripe in stripes:
                 calls.append(
                     (
                         self._run_load_stripe,
-                        (stripe, staging, completed, enqueued_ns, cancel_event),
+                        (stripe, staging, enqueued_ns, cancel_event),
                     )
                 )
-                completed += len(stripe)
             stripe_futures = self._executor.submit_batch(
                 "load", calls, job_id=job_metadata.job_id
             )

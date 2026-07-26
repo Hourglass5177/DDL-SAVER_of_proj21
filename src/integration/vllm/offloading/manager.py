@@ -178,14 +178,18 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             req_context.req_id,
             self._hash_block_size,
         )
+        raw_blocks = len(key_list)
+        raw_groups: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
+        for key in key_list:
+            raw_groups.setdefault(self._coordinator.content_id(key), []).append(key)
         cpu_pressure = 1.0 - self._get_num_free_blocks() / max(1, self._num_blocks)
         self._coordinator.update_cpu_pressure(cpu_pressure)
         decisions = self._coordinator.decide_store_prefix(
             key_list,
             req_id=req_context.req_id,
         )
-        original_blocks = len(key_list)
-        logical_content_blocks = len({bytes(key[:-4]) for key in key_list})
+        original_blocks = raw_blocks
+        logical_content_blocks = len(raw_groups)
         existing_cpu_blocks: int | None = None
         admission_batches: dict[tuple[bool, str, str, str], int] = {}
         if self._admission_enabled:
@@ -213,6 +217,74 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 if decision.admit:
                     filtered.append(key)
             key_list = filtered
+        if len(key_list) > self.capacity_blocks:
+            # vLLM's primary manager rejects an oversized input atomically.
+            # Apply that bound only after admission has retained CPU residents
+            # and accepted new keys.  The selected contents form logical
+            # [0, K), and every retained content has a complete KV group.
+            admitted_by_content: dict[bytes, list[OffloadKey]] = {}
+            for key in key_list:
+                admitted_by_content.setdefault(
+                    self._coordinator.content_id(key), []
+                ).append(key)
+            admitted_groups = OrderedDict(
+                (content_id, admitted_by_content[content_id])
+                for content_id in raw_groups
+                if content_id in admitted_by_content
+            )
+            selected_contents: set[bytes] = set()
+            selected_blocks = 0
+            selection_closed = False
+            expected_groups = self._coordinator.expected_kv_groups
+            for content_id, group_keys in admitted_groups.items():
+                group_indices = {
+                    int(get_offload_group_idx(key)) for key in group_keys
+                }
+                complete_group = (
+                    len(group_keys) == expected_groups
+                    and group_indices == set(range(expected_groups))
+                )
+                if (
+                    selection_closed
+                    or not complete_group
+                    or selected_blocks + len(group_keys) > self.capacity_blocks
+                ):
+                    selection_closed = True
+                    continue
+                selected_contents.add(content_id)
+                selected_blocks += len(group_keys)
+            admitted_blocks = len(key_list)
+            key_list = [
+                key
+                for key in key_list
+                if self._coordinator.content_id(key) in selected_contents
+            ]
+            self._metrics.record(
+                "store_frontier_capacity_clamp",
+                success=True,
+                request_id=req_context.req_id,
+                reason=(
+                    "capacity_too_small"
+                    if not selected_contents
+                    else "primary_capacity_leading_complete_groups"
+                ),
+                capacity_blocks=self.capacity_blocks,
+                raw_logical_blocks=len(raw_groups),
+                raw_physical_blocks=raw_blocks,
+                admitted_before_clamp_logical_blocks=len(admitted_groups),
+                admitted_before_clamp_physical_blocks=admitted_blocks,
+                selected_logical_blocks=len(selected_contents),
+                selected_physical_blocks=len(key_list),
+                trailing_logical_blocks=(
+                    len(admitted_groups) - len(selected_contents)
+                ),
+                trailing_physical_blocks=admitted_blocks - len(key_list),
+                store_frontier_mode=self._coordinator.store_frontier_mode,
+                store_frontier_growth_factor=(
+                    self._coordinator.store_frontier_growth_factor
+                ),
+                batched=True,
+            )
         for (accepted, reason, target_tier, backing_tier), count in (
             admission_batches.items()
         ):

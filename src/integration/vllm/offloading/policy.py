@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable
@@ -15,7 +16,11 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.policies.base import BlockStatus, CachePolicy
 
 from src.saver.engine.eviction import SAVEREvictionEngine
-from src.saver.runtime.admission import SAVERAdmissionPolicy
+from src.saver.runtime.admission import (
+    AdmissionDecision,
+    AdmissionSignals,
+    SAVERAdmissionPolicy,
+)
 from src.saver.runtime.policy_engine import (
     PolicySignals,
     SAVERDecision,
@@ -59,6 +64,87 @@ class _StickyStoreDecision:
     upgrade_count: int = 0
 
 
+_MAX_STORE_FRONTIER_TOKENS = sys.maxsize
+
+
+def _store_frontier_limit_tokens(
+    base_tokens: int,
+    owner_count: int,
+    growth_factor: int,
+) -> int:
+    """Return a bounded canonical-owner store frontier.
+
+    ``growth_factor=1`` deliberately retains the former linear compatibility
+    rule.  Larger factors use ``base * factor ** (owner - 1)`` so the first
+    canonical owner gets the probation window itself.  Saturation avoids a
+    huge owner count turning a policy decision into an unbounded integer
+    allocation or an expensive exponentiation.
+    """
+    base = max(1, min(_MAX_STORE_FRONTIER_TOKENS, int(base_tokens)))
+    owners = max(1, int(owner_count))
+    factor = int(growth_factor)
+    if factor < 1:
+        raise ValueError("store_frontier_growth_factor must be positive")
+    if factor == 1:
+        if owners > _MAX_STORE_FRONTIER_TOKENS // base:
+            return _MAX_STORE_FRONTIER_TOKENS
+        return base * owners
+
+    # Saturating exponentiation by squaring keeps even corrupted or unusually
+    # large owner counts bounded without relying on floating-point estimates.
+    limit = base
+    multiplier = factor
+    exponent = owners - 1
+    while exponent:
+        if exponent & 1:
+            if limit > _MAX_STORE_FRONTIER_TOKENS // multiplier:
+                return _MAX_STORE_FRONTIER_TOKENS
+            limit *= multiplier
+        exponent >>= 1
+        if exponent:
+            if multiplier > _MAX_STORE_FRONTIER_TOKENS // multiplier:
+                multiplier = _MAX_STORE_FRONTIER_TOKENS
+            else:
+                multiplier *= multiplier
+    return limit
+
+
+class _CanonicalOwnerFrontierAdmissionPolicy(SAVERAdmissionPolicy):
+    """Default admission gate sharing the coordinator's frontier formula."""
+
+    def __init__(
+        self,
+        *,
+        store_probation_tokens: int | None,
+        store_frontier_growth_factor: int,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._store_probation_tokens = store_probation_tokens
+        self._store_frontier_growth_factor = store_frontier_growth_factor
+
+    def decide_store(self, signals: AdmissionSignals) -> AdmissionDecision:
+        if signals.token_count < self.min_store_tokens:
+            return super().decide_store(signals)
+        if self._store_probation_tokens is not None:
+            store_limit = _store_frontier_limit_tokens(
+                self._store_probation_tokens,
+                signals.request_seen_count,
+                self._store_frontier_growth_factor,
+            )
+            if signals.token_start >= store_limit:
+                return AdmissionDecision(
+                    False,
+                    None,
+                    (
+                        "first_request_probation_limit"
+                        if signals.request_seen_count <= 1
+                        else "prefix_observation_budget"
+                    ),
+                )
+        return super().decide_store(signals)
+
+
 class SAVERPolicyCoordinator:
     """Single scheduler-side owner of signals, decisions and feedback."""
 
@@ -72,6 +158,7 @@ class SAVERPolicyCoordinator:
         backing_retry_limit: int = 2,
         store_admission_mode: str = "all",
         store_probation_tokens: int | None = None,
+        store_frontier_growth_factor: int | None = None,
         expected_kv_groups: int = 1,
         max_entries: int = 64_000,
         engine: SAVERPolicyEngine | None = None,
@@ -91,20 +178,40 @@ class SAVERPolicyCoordinator:
             self.block_tokens,
             int(store_probation_tokens or self.block_tokens * 16),
         )
+        if store_frontier_growth_factor is None:
+            # Persistence is owned by the spec, which passes the run-path
+            # geometric default explicitly.  Keep direct coordinator callers
+            # on the established linear behavior when that context is absent.
+            store_frontier_growth_factor = 1
+        if isinstance(store_frontier_growth_factor, bool):
+            raise ValueError("store_frontier_growth_factor must be positive")
+        self.store_frontier_growth_factor = int(store_frontier_growth_factor)
+        if self.store_frontier_growth_factor < 1:
+            raise ValueError("store_frontier_growth_factor must be positive")
+        self.store_frontier_mode = (
+            "all"
+            if self.store_admission_mode == "all"
+            else (
+                "linear"
+                if self.store_frontier_growth_factor == 1
+                else "geometric"
+            )
+        )
         self.expected_kv_groups = max(1, int(expected_kv_groups))
         self.max_entries = max(1, int(max_entries))
         self.policy_mode = str(policy_mode).lower()
         if self.policy_mode not in {"saver", "lru", "arc"}:
             raise ValueError("policy_mode must be saver, lru, or arc")
         self.learning_enabled = self.policy_mode != "lru"
-        admission = SAVERAdmissionPolicy(
+        admission = _CanonicalOwnerFrontierAdmissionPolicy(
             min_store_tokens=self.block_tokens,
             min_ssd_saved_tokens=self.block_tokens,
-            store_tokens_per_observation=(
+            store_probation_tokens=(
                 self.store_probation_tokens
                 if self.store_admission_mode == "adaptive"
                 else None
             ),
+            store_frontier_growth_factor=self.store_frontier_growth_factor,
             pressure_demote_store=self.store_admission_mode != "adaptive",
         )
         self._uses_default_engine = engine is None
@@ -585,7 +692,7 @@ class SAVERPolicyCoordinator:
         """Skip full feature construction when the prefix budget is decisive."""
         if self.store_admission_mode != "adaptive" or not self._uses_default_engine:
             return None
-        store_limit = self.store_probation_tokens * max(1, request_seen_count)
+        store_limit = self._store_limit_tokens(request_seen_count)
         if not state.position_known or state.token_start < store_limit:
             return None
         signals = PolicySignals(
@@ -607,6 +714,14 @@ class SAVERPolicyCoordinator:
                 ),
             ),
             store_limit,
+        )
+
+    def _store_limit_tokens(self, request_seen_count: int) -> int:
+        """Use the same canonical-owner frontier as final admission."""
+        return _store_frontier_limit_tokens(
+            self.store_probation_tokens,
+            request_seen_count,
+            self.store_frontier_growth_factor,
         )
 
     def _fast_store_unavailable_fields(self) -> list[str]:
@@ -705,6 +820,8 @@ class SAVERPolicyCoordinator:
                             "physical_blocks": 0,
                             "token_start_min": state.token_start,
                             "token_start_max": state.token_start,
+                            "owner_count_min": request_seen_count,
+                            "owner_count_max": request_seen_count,
                         },
                     )
                     batch["logical_blocks"] += 1
@@ -714,6 +831,12 @@ class SAVERPolicyCoordinator:
                     )
                     batch["token_start_max"] = max(
                         batch["token_start_max"], state.token_start
+                    )
+                    batch["owner_count_min"] = min(
+                        batch["owner_count_min"], request_seen_count
+                    )
+                    batch["owner_count_max"] = max(
+                        batch["owner_count_max"], request_seen_count
                     )
             elif (
                 not backing_only
@@ -731,7 +854,7 @@ class SAVERPolicyCoordinator:
                     }
                     and state.position_known
                     and state.token_start
-                    >= self.store_probation_tokens * max(1, request_seen_count)
+                    >= self._store_limit_tokens(request_seen_count)
                 )
                 if not expanded_budget_reject:
                     current_signals = self.snapshot(representative)
@@ -766,7 +889,11 @@ class SAVERPolicyCoordinator:
                 "physical_blocks": batch["physical_blocks"],
                 "token_start_min": batch["token_start_min"],
                 "token_start_max": batch["token_start_max"],
+                "canonical_owner_count_min": batch["owner_count_min"],
+                "canonical_owner_count_max": batch["owner_count_max"],
                 "store_limit_tokens": store_limit,
+                "store_frontier_mode": self.store_frontier_mode,
+                "store_frontier_growth_factor": self.store_frontier_growth_factor,
                 "batched": True,
             }
             if req_id:

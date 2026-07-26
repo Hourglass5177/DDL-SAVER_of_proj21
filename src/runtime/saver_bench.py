@@ -119,6 +119,96 @@ def _effective_policy_mode(
     return "lru" if ablation == "no_ghost_ftrl" else "saver"
 
 
+def _store_frontier_mode(
+    store_admission_mode: str,
+    growth_factor: int,
+) -> str:
+    """Describe the configured store frontier without changing all-mode."""
+    if int(growth_factor) <= 0:
+        raise ValueError("saver_store_frontier_growth_factor must be positive")
+    mode = str(store_admission_mode).lower()
+    if mode == "all":
+        return "all"
+    if mode != "adaptive":
+        raise ValueError("store_admission_mode must be adaptive or all")
+    return "linear" if int(growth_factor) == 1 else "geometric"
+
+
+def _effective_store_frontier_growth_factor(
+    requested_growth_factor: int | None,
+    *,
+    persistence_mode: str,
+    store_admission_mode: str,
+    backing_mode: str,
+) -> int:
+    """Keep legacy admission outside the run/adaptive performance path."""
+    if requested_growth_factor is not None:
+        if int(requested_growth_factor) <= 0:
+            raise ValueError("saver_store_frontier_growth_factor must be positive")
+        return int(requested_growth_factor)
+    return (
+        4
+        if (
+            persistence_mode == "run"
+            and store_admission_mode == "adaptive"
+            and backing_mode == "deferred"
+        )
+        else 1
+    )
+
+
+def _single_result_store_frontier_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Persist the static counterpart of dynamic batch store limits."""
+    admission_mode = str(
+        getattr(args, "_saver_store_admission_mode", None)
+        or getattr(args, "saver_store_admission_mode", None)
+        or "adaptive"
+    ).lower()
+    backing_mode = str(
+        getattr(args, "saver_backing_mode", None)
+        or (
+            "eager"
+            if getattr(args, "saver_ssd_root", None)
+            else "deferred"
+        )
+    ).lower()
+    persistence_mode = (
+        "restart"
+        if (
+            getattr(args, "saver_ssd_root", None)
+            or getattr(args, "saver_persistence_mode", "run") == "restart"
+        )
+        else "run"
+    )
+    growth_factor = getattr(
+        args, "_saver_store_frontier_growth_factor", None
+    )
+    if growth_factor is None:
+        growth_factor = _effective_store_frontier_growth_factor(
+            getattr(args, "saver_store_frontier_growth_factor", None),
+            persistence_mode=persistence_mode,
+            store_admission_mode=admission_mode,
+            backing_mode=backing_mode,
+        )
+    growth_factor = int(growth_factor)
+    frontier_mode = _store_frontier_mode(admission_mode, growth_factor)
+    return {
+        "saver_store_frontier_mode": frontier_mode,
+        "saver_store_frontier_growth_factor": growth_factor,
+        "saver_store_frontier_store_limit_formula": (
+            "all"
+            if frontier_mode == "all"
+            else (
+                "store_probation_tokens * canonical_owner_count"
+                if frontier_mode == "linear"
+                else "store_probation_tokens * "
+                "store_frontier_growth_factor ** "
+                "(canonical_owner_count - 1)"
+            )
+        ),
+    }
+
+
 def _single_result_policy_config(args: argparse.Namespace) -> dict[str, Any]:
     """Build the policy fields persisted in ``single_result.config``."""
     ablation = getattr(args, "ablation", None)
@@ -1265,6 +1355,7 @@ def _build_server_cmd(
     saver_backing_mode: str | None = None,
     saver_store_admission_mode: str | None = None,
     saver_store_probation_tokens: int | None = None,
+    saver_store_frontier_growth_factor: int | None = None,
     saver_backing_max_active_requests: int = 0,
     saver_backing_max_inflight_jobs: int = 1,
     promotion_max_owners: int = 2,
@@ -1345,6 +1436,19 @@ def _build_server_cmd(
         effective_store_admission_mode = saver_store_admission_mode or (
             "all" if saver_ssd_root or ablation == "no_admission" else "adaptive"
         )
+        effective_persistence_mode = "restart" if saver_ssd_root else "run"
+        effective_store_frontier_growth_factor = (
+            _effective_store_frontier_growth_factor(
+                saver_store_frontier_growth_factor,
+                persistence_mode=effective_persistence_mode,
+                store_admission_mode=effective_store_admission_mode,
+                backing_mode=effective_backing_mode,
+            )
+        )
+        effective_store_frontier_mode = _store_frontier_mode(
+            effective_store_admission_mode,
+            effective_store_frontier_growth_factor,
+        )
         extra_cfg = {
             "spec_name": "SAVEROffloadingSpec",
             "spec_module_path": "src.integration.vllm.offloading.spec",
@@ -1358,6 +1462,10 @@ def _build_server_cmd(
             "ssd_persistence_mode": "restart" if saver_ssd_root else "run",
             "ssd_backing_mode": effective_backing_mode,
             "store_admission_mode": effective_store_admission_mode,
+            "store_frontier_mode": effective_store_frontier_mode,
+            "store_frontier_growth_factor": int(
+                effective_store_frontier_growth_factor
+            ),
             "ssd_backing_max_active_requests": int(
                 saver_backing_max_active_requests
             ),
@@ -1561,6 +1669,9 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         saver_store_probation_tokens=getattr(
             args, "saver_store_probation_tokens", None
         ),
+        saver_store_frontier_growth_factor=getattr(
+            args, "saver_store_frontier_growth_factor", None
+        ),
         saver_backing_max_active_requests=int(
             getattr(args, "saver_backing_max_active_requests", 0)
         ),
@@ -1601,6 +1712,24 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         if getattr(args, "saver_ssd_root", None)
         or getattr(args, "ablation", None) == "no_admission"
         else "adaptive"
+    )
+    effective_backing_mode = str(
+        getattr(args, "saver_backing_mode", None)
+        or ("eager" if getattr(args, "saver_ssd_root", None) else "deferred")
+    ).lower()
+    args._saver_store_frontier_growth_factor = (
+        _effective_store_frontier_growth_factor(
+            getattr(args, "saver_store_frontier_growth_factor", None),
+            persistence_mode=(
+                "restart" if getattr(args, "saver_ssd_root", None) else "run"
+            ),
+            store_admission_mode=args._saver_store_admission_mode,
+            backing_mode=effective_backing_mode,
+        )
+    )
+    args._saver_store_frontier_mode = _store_frontier_mode(
+        args._saver_store_admission_mode,
+        args._saver_store_frontier_growth_factor,
     )
     print(f"[bench] Model: id={args.model} load={model_path} served={served_model_name}", flush=True)
     env = os.environ.copy()
@@ -1682,6 +1811,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
             getattr(args, "service_gate_evidence", False)
         ),
         "ablation": getattr(args, "ablation", None),
+        "saver_store_frontier": _single_result_store_frontier_config(args),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
     server_log_path = runtime_root / "server.log"
     server_log_file = server_log_path.open("w", encoding="utf-8", buffering=1)
@@ -6245,6 +6375,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
                 args, "saver_store_probation_tokens", None
             ),
             "saver_store_probation_default_blocks": 16,
+            **_single_result_store_frontier_config(args),
             "saver_backing_max_active_requests": getattr(
                 args, "saver_backing_max_active_requests", 0
             ),
@@ -6842,6 +6973,15 @@ def _parse_args():
         help="First-observation logical prefix tokens admitted to CPU",
     )
     p.add_argument(
+        "--saver-store-frontier-growth-factor",
+        type=int,
+        default=None,
+        help=(
+            "Canonical-owner adaptive frontier growth; defaults to geometric "
+            "4 only for run+adaptive+deferred, otherwise legacy linear 1"
+        ),
+    )
+    p.add_argument(
         "--saver-backing-max-active-requests",
         type=int,
         default=0,
@@ -7319,6 +7459,13 @@ def _validate_service_gate_evidence_args(args: argparse.Namespace) -> bool:
 
 def main():
     args = _parse_args()
+    if (
+        args.saver_store_frontier_growth_factor is not None
+        and args.saver_store_frontier_growth_factor <= 0
+    ):
+        raise SystemExit(
+            "--saver-store-frontier-growth-factor must be positive"
+        )
     _validate_promotion_queue_args(args)
     _validate_service_gate_evidence_args(args)
     trace_pair_diagnostic = _validate_trace_pair_diagnostic_args(args)

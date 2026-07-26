@@ -1051,3 +1051,43 @@ SSH控制连接已关闭；云端原脏工作树仍未触碰。
 独立审计结论为`NO-BLOCK`：rollback功能/安全确认通过并终止本轮，但不形成性能收益或
 逐请求物理归属等价claim。当前唯一任务是冻结证据并等待新的明确任务；不重跑4096、不运行
 8192，也不启动goodput、容量、消融或矩阵。
+
+## 2026-07-27 结构性数据路径候选与供给上界检查点
+
+用户已书面解冻新的结构性数据路径审计和极少量固定性能诊断，并把指标优先级明确为：
+有效上下文扩展、吞吐和真实缓存命中率最高，平均访问延迟其次，系统资源消耗再次。正式
+goodput边界搜索、容量搜索、完整消融、最终矩阵、顺序平衡和多seed仍冻结。
+
+源码审计确认旧候选优化的是SSD load内部copy，却没有改变可恢复前缀供给。当前4096
+rollback中，promotion请求平均只恢复约238 token，几乎贴住旧256-token probation；
+因此新候选改为：
+
+1. canonical owner store frontier在`run + adaptive + deferred`路径按factor 4几何增长，
+   其他路径未显式覆盖时保留旧线性factor 1；
+2. admission后若仍超过CPU primary容量，只保留logical `[0,K)`的完整KV-group；
+3. run slab load按slot排序，把连续slot的header/payload组成有界`preadv`，系统调用由
+   每块2次降为每个连续段1次；restart文件路径和SSD/codec状态机不改。
+
+在提交候选前，先用旧稳定clean worktree
+`/root/proj21-rollback-24d6f51`运行了只改变
+`--saver-store-probation-tokens 1024`的供给上界探针。它与rollback使用同一Qwen3-4B
+snapshot、4096 v3 trace SHA
+`30295e863a41ee63014524fcbd58296346f1fb5eed7da11e31636b7f79d60b45`、
+1 RPS arrival、CPU 0.25 GiB、SSD 4 GiB、MLT off和480请求：
+
+- 480/480完成、0失败，门禁通过；
+- external-hit tokens `14784→38544`（+160.71%）；
+- SSD→GPU完成key `198→596`；
+- TTFT p50 `161.79→162.61 ms`（回退0.50%）；
+- TTFT p95 `360.55→457.50 ms`（回退26.89%）；
+- CPU core-seconds +4.72%，峰值RSS -2.11%；
+- 1 RPS受arrival限制，吞吐变化0.002%没有解释力。
+
+探针工件：
+`/root/autodl-tmp/proj21-structural-probes/probation1024-24d6f51/`，
+`competition_metrics.json` SHA256
+`7092378a27dde638c1110ddeedc0555492f5b4d3983199e5898d91c8f4199e31`。
+它只证明供给路线值得继续，不能作为最终收益或1024参数claim。当前唯一任务是固化本地
+候选后建立clean云端worktree，只运行一次相同4096候选点和一个固定饱和吞吐诊断；若真实
+命中增幅没有保留、吞吐不改善或请求/资源/物理命中合同失败，停止并返回恢复前沿设计。
+候选达标后才一次性补核心正确性、安全回归和独立只读审计。

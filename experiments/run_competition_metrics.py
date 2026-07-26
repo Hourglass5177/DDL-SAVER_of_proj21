@@ -73,6 +73,7 @@ from src.runtime.saver_bench import (
     _delta_lmcache_metrics,
     _load_config,
     _parse_lmcache_prometheus,
+    _single_result_store_frontier_config,
     _start_server,
     _terminate_owned_server,
 )
@@ -928,6 +929,9 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
         saver_store_probation_tokens=getattr(
             args, "saver_store_probation_tokens", None
         ),
+        saver_store_frontier_growth_factor=getattr(
+            args, "saver_store_frontier_growth_factor", None
+        ),
         saver_backing_max_active_requests=getattr(
             args, "saver_backing_max_active_requests", 0
         ),
@@ -1739,6 +1743,7 @@ def _saver_policy_pair_contract(args: argparse.Namespace) -> dict[str, Any]:
             "kv_cache_dtype": args.kv_cache_dtype,
             "saver_store_admission_mode": args.saver_store_admission_mode,
             "saver_store_probation_tokens": args.saver_store_probation_tokens,
+            **_single_result_store_frontier_config(args),
             "saver_backing_max_active_requests": (
                 args.saver_backing_max_active_requests
             ),
@@ -2271,6 +2276,13 @@ def _build_capacity_command(
                 str(args.saver_store_probation_tokens),
             ]
         )
+    if getattr(args, "saver_store_frontier_growth_factor", None) is not None:
+        command.extend(
+            [
+                "--saver-store-frontier-growth-factor",
+                str(args.saver_store_frontier_growth_factor),
+            ]
+        )
     if args.wsl:
         command.append("--wsl")
     return command
@@ -2597,6 +2609,15 @@ def _parse_args() -> argparse.Namespace:
         default="adaptive",
     )
     parser.add_argument("--saver-store-probation-tokens", type=int, default=None)
+    parser.add_argument(
+        "--saver-store-frontier-growth-factor",
+        type=int,
+        default=None,
+        help=(
+            "Canonical-owner adaptive frontier growth; defaults to geometric "
+            "4 only for run+adaptive+deferred, otherwise legacy linear 1"
+        ),
+    )
     parser.add_argument("--saver-backing-max-active-requests", type=int, default=0)
     parser.add_argument("--saver-backing-max-inflight-jobs", type=int, default=1)
     parser.add_argument("--promotion-max-owners", type=int, default=2)
@@ -2702,6 +2723,13 @@ def main() -> None:
         and args.saver_store_probation_tokens <= 0
     ):
         raise SystemExit("--saver-store-probation-tokens must be positive")
+    if (
+        args.saver_store_frontier_growth_factor is not None
+        and args.saver_store_frontier_growth_factor <= 0
+    ):
+        raise SystemExit(
+            "--saver-store-frontier-growth-factor must be positive"
+        )
     if args.saver_backing_max_active_requests < 0:
         raise SystemExit("--saver-backing-max-active-requests cannot be negative")
     if args.saver_backing_max_inflight_jobs <= 0:
