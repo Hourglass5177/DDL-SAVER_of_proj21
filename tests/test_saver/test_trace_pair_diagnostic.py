@@ -410,6 +410,7 @@ def test_trace_pair_diagnostic_rejects_non_diagnostic_and_benchmark_args(tmp_pat
     assert saver_probe.saver_store_admission_mode == "all"
     assert saver_probe.metrics_mode == "diagnostic"
     assert saver_probe._saver_same_boundary_server_contract["ssd_capacity_gb"] == 1.0
+    assert saver_probe._saver_same_boundary_server_contract["policy_mode"] == "lru"
     with pytest.raises(SystemExit, match="rejects persistent --saver-ssd-root"):
         saver_bench._validate_trace_pair_diagnostic_args(
             _diagnostic_args(
@@ -432,6 +433,24 @@ def test_trace_pair_diagnostic_rejects_non_diagnostic_and_benchmark_args(tmp_pat
                 trace_pair_diagnostic_mode="saver-same-boundary",
                 connector_mode="saver-offload",
                 saver_ssd_gb=0,
+            )
+        )
+    with pytest.raises(SystemExit, match="rejects --workload-gpu-blocks"):
+        saver_bench._validate_trace_pair_diagnostic_args(
+            _diagnostic_args(
+                trace_pair_diagnostic_mode="saver-same-boundary",
+                connector_mode="saver-offload",
+                saver_ssd_gb=1.0,
+                workload_gpu_blocks=1024,
+            )
+        )
+    with pytest.raises(SystemExit, match="rejects --ablation"):
+        saver_bench._validate_trace_pair_diagnostic_args(
+            _diagnostic_args(
+                trace_pair_diagnostic_mode="saver-same-boundary",
+                connector_mode="saver-offload",
+                saver_ssd_gb=1.0,
+                ablation="no_ghost_ftrl",
             )
         )
     occupied = tmp_path / "occupied"
@@ -944,7 +963,7 @@ def test_saver_same_boundary_probe_accepts_exact_current_run_evidence(tmp_path):
     result = _validate_same_boundary_probe(records, raw_metrics)
 
     assert result["available"] is True
-    assert result["passed"] is True
+    assert result["passed"] is True, result["failed_checks"]
     assert result["failed_checks"] == []
     assert result["performance_claim_eligible"] is False
     assert len(result["pairs"]) == 2
@@ -1216,6 +1235,48 @@ def test_saver_same_boundary_probe_rejects_conflicting_preload_gate_failure(tmp_
     assert check_name in result["failed_checks"]
 
 
+def test_saver_same_boundary_probe_rejects_candidate_binding_conflict(tmp_path):
+    records = _same_boundary_records()
+    events = _same_boundary_events(records)
+    candidate = next(
+        record
+        for record in records
+        if record["diagnostic_role"] == "candidate" and record["pair_index"] == 0
+    )
+    events.append(
+        {
+            "event": "diagnostic_candidate_binding_conflict",
+            "run_id": "probe-run",
+            "request_id": candidate["source_request_id"],
+            "success": False,
+            "failure_code": "binding_conflict",
+            "existing_identity": {
+                "probe_nonce": "probe-nonce",
+                "pair_nonce": "pair-nonce-0",
+                "pair_index": 0,
+            },
+            "incoming_identity": {
+                "probe_nonce": "probe-nonce",
+                "pair_nonce": "wrong-pair",
+                "pair_index": 0,
+            },
+            "timestamp_ns": 107,
+        }
+    )
+    args = _write_same_boundary_metrics(tmp_path, events)
+
+    result = _validate_same_boundary_probe(
+        records, saver_bench._read_saver_same_boundary_raw_metrics(args)
+    )
+
+    check_name = (
+        "pair-0.diagnostic_chain.candidate_binding_conflict_exactly_zero"
+    )
+    assert result["passed"] is False
+    assert result["checks"][check_name] is False
+    assert check_name in result["failed_checks"]
+
+
 @pytest.mark.parametrize(
     ("case", "event_name", "field", "value", "expected_check"),
     [
@@ -1276,8 +1337,11 @@ def test_saver_same_boundary_replay_orders_bounded_pressure_and_emits_schema(
     trace_path = _write_pair_trace(tmp_path / "trace")
     _, trace_manifest = saver_bench.load_trace(trace_path)
     records = _same_boundary_records()
+    pair_zero_records = [
+        record for record in records if record["pair_index"] == 0
+    ]
     metrics_args = _write_same_boundary_metrics(
-        tmp_path / "raw", _same_boundary_events(records)
+        tmp_path / "raw", _same_boundary_events(pair_zero_records)
     )
 
     async def fake_send(
@@ -1371,6 +1435,36 @@ def test_saver_same_boundary_replay_orders_bounded_pressure_and_emits_schema(
             },
         ),
     )
+    monkeypatch.setattr(
+        saver_bench,
+        "_saver_same_boundary_pair_pressure",
+        lambda pressure, pair_index, **_kwargs: (
+            [
+                {
+                    **item,
+                    "prompt": (
+                        f"[SAVER same-boundary pressure pair {pair_index:02d}]\n"
+                        + item["prompt"]
+                    ),
+                    "token_count": 16,
+                    "allocated_blocks": 2,
+                }
+                for item in pressure
+            ],
+            {
+                "pair_index": pair_index,
+                "prompt_sha256": [
+                    hashlib.sha256(
+                        (
+                            f"[SAVER same-boundary pressure pair {pair_index:02d}]\n"
+                            + item["prompt"]
+                        ).encode()
+                    ).hexdigest()
+                    for item in pressure
+                ],
+            },
+        ),
+    )
     sleep_calls: list[float] = []
 
     async def fake_sleep(delay_s: float) -> None:
@@ -1424,6 +1518,14 @@ def test_saver_same_boundary_replay_orders_bounded_pressure_and_emits_schema(
             _saver_same_boundary_pair_nonces={
                 pair_index: f"pair-nonce-{pair_index}" for pair_index in (0, 1)
             },
+            _saver_same_boundary_selected_pair_index=0,
+            _saver_same_boundary_pair_isolation={
+                "pair_index": 0,
+                "run_id": "probe-run",
+                "runtime_root": str(tmp_path / "runtime"),
+                "metrics_root": str(tmp_path / "raw"),
+                "ssd_root": str(tmp_path / "ssd"),
+            },
     )
 
     complete_requests, complete_manifest = saver_bench.load_trace(trace_path)
@@ -1433,11 +1535,23 @@ def test_saver_same_boundary_replay_orders_bounded_pressure_and_emits_schema(
         )
     )
     pending = asyncio.run(saver_bench._run_trace_pair_diagnostic(args))
+    with pytest.raises(ValueError, match="pair isolation identity"):
+        saver_bench._finalize_saver_same_boundary_diagnostic(
+            args,
+            {
+                **pending,
+                "pair_isolation": {
+                    **pending["pair_isolation"],
+                    "pair_index": 1,
+                },
+            },
+        )
     result = saver_bench._finalize_saver_same_boundary_diagnostic(args, pending)
 
     assert result["schema"] == "saver.same-boundary-correctness-probe.v1"
+    assert result["pair_index"] == 0
     assert result["performance_claim_eligible"] is False
-    assert result["passed"] is True
+    assert result["passed"] is True, result["failed_checks"]
     assert [item["role"] for item in result["pairs"][0]["execution_order"]] == [
         "primer",
         "reference",
@@ -1448,26 +1562,68 @@ def test_saver_same_boundary_replay_orders_bounded_pressure_and_emits_schema(
     assert [
         item["planned_delay_s"] for item in result["pairs"][0]["execution_order"]
     ] == [0.0, 0.0, 0.3, 0.2, 1.5]
-    assert [
-        item["planned_delay_s"] for item in result["pairs"][1]["execution_order"]
-    ] == [0.0, 0.0, 0.3, 0.2, 1.5]
-    assert sleep_calls == [0.3, 0.2, 1.5, 0.3, 0.2, 1.5]
+    assert sleep_calls == [0.3, 0.2, 1.5]
     assert all(
         0 < delay_s <= saver_bench._SAVER_SAME_BOUNDARY_MAX_PHASE_DELAY_S
         for delay_s in sleep_calls
     )
     first_pressure = result["pairs"][0]["pressure"]
-    second_pressure = result["pairs"][1]["pressure"]
-    assert [item["request_payload"]["prompt"] for item in first_pressure] != [
-        item["request_payload"]["prompt"] for item in second_pressure
-    ]
     assert result["pressure_contract"]["pairs"][0]["prompt_sha256"] == [
         item["source_prompt_sha256"] for item in first_pressure
     ]
-    assert result["pressure_contract"]["pairs"][1]["prompt_sha256"] == [
-        item["source_prompt_sha256"] for item in second_pressure
-    ]
     assert result["validation"]["same_boundary_correctness"]["passed"] is True
+
+
+def test_same_boundary_pressure_uses_shortest_exact_budgeted_prefix():
+    class Tokenizer:
+        @staticmethod
+        def encode(prompt, add_special_tokens=False):
+            assert add_special_tokens is False
+            return list(range(int(prompt.rsplit("#", 1)[1])))
+
+    pressure = [
+        {
+            "phase": "displacement",
+            "source_phase": "legacy",
+            "prompt": f"pressure-{index}#{count}",
+            "phase_min_delay_s": 0.0,
+        }
+        for index, count in enumerate((4, 4, 4, 4))
+    ]
+    contract = {
+        "block_tokens": 1,
+        "output_tokens": 0,
+        "gpu_capacity_blocks": 4,
+        "cpu_capacity_blocks": 3,
+        "ssd_capacity_blocks": 13,
+        "target_occupancy_blocks": 2,
+    }
+    selected, evidence = saver_bench._saver_same_boundary_pair_pressure(
+        pressure,
+        0,
+        args=SimpleNamespace(
+            _saver_same_boundary_tokenizer=Tokenizer()
+        ),
+        pressure_contract=contract,
+    )
+
+    assert len(selected) == 3
+    assert evidence["request_safety_blocks"] == 4
+    assert evidence["required_pressure_blocks"] == 11
+    assert evidence["pressure_blocks"] == 12
+    assert evidence["backed_blocks_upper_bound"] == 10
+    assert evidence["budget_passed"] is True
+    assert set(evidence["phases"]) == {"displacement"}
+
+    with pytest.raises(ValueError, match="preserve target in SSD"):
+        saver_bench._saver_same_boundary_pair_pressure(
+            pressure,
+            0,
+            args=SimpleNamespace(
+                _saver_same_boundary_tokenizer=Tokenizer()
+            ),
+            pressure_contract={**contract, "ssd_capacity_blocks": 12},
+        )
 
 
 @pytest.mark.parametrize(
@@ -1982,7 +2138,9 @@ def test_saver_same_boundary_preflight_failure_keeps_artifact_before_server_star
     assert status["status"] == "failed"
 
 
-def test_saver_same_boundary_pair_failure_stops_before_second_server(monkeypatch, tmp_path):
+def _run_same_boundary_isolated_first_failure(
+    monkeypatch, tmp_path, diagnostic_chain: dict
+) -> tuple[dict, list[str]]:
     order: list[str] = []
     args = SimpleNamespace(
         trace_pair_diagnostic_mode="saver-same-boundary",
@@ -2021,6 +2179,7 @@ def test_saver_same_boundary_pair_failure_stops_before_second_server(monkeypatch
 
     def fake_terminate(_proc):
         order.append("stop-0")
+        return {"clean": True}
 
     def fake_finalize(_args, pending):
         assert order == ["start-0", "run-0", "stop-0"]
@@ -2029,7 +2188,16 @@ def test_saver_same_boundary_pair_failure_stops_before_second_server(monkeypatch
             "pair_index": pending["expected_pair_indices"][0],
             "available": False,
             "passed": False,
-            "pairs": [],
+            "checks": {"pair-0.diagnostic_chain.preload_gate_failed": False},
+            "failed_checks": [
+                "pair-0.diagnostic_chain.preload_gate_failed"
+            ],
+            "pairs": [
+                {
+                    "pair_index": 0,
+                    "diagnostic_chain": diagnostic_chain,
+                }
+            ],
             "pair_isolation": _args._saver_same_boundary_pair_isolation,
         }
 
@@ -2042,13 +2210,147 @@ def test_saver_same_boundary_pair_failure_stops_before_second_server(monkeypatch
     result = asyncio.run(
         saver_bench._run_saver_same_boundary_pair_isolated_diagnostic(args)
     )
+    return result, order
+
+
+def test_saver_same_boundary_pair_failure_stops_before_second_server(monkeypatch, tmp_path):
+    result, order = _run_same_boundary_isolated_first_failure(
+        monkeypatch,
+        tmp_path,
+        {
+            "conflicting_terminal_events": [
+                {
+                    "event": {
+                        "failure_code": "not_ssd_only_same_boundary"
+                    }
+                }
+            ]
+        },
+    )
 
     assert order == ["start-0", "run-0", "stop-0", "read-0"]
     assert result["passed"] is False
     assert result["stopped_before_pair_index"] == 1
+    assert result["first_failed_pair"] == {
+        "pair_index": 0,
+        "failure_code": "not_ssd_only_same_boundary",
+        "failed_checks": [
+            "pair-0.diagnostic_chain.preload_gate_failed"
+        ],
+        "error_type": None,
+        "error": None,
+    }
     assert result["pair_runs"][0]["pair_isolation"]["ssd_root"].endswith(
         "run-0/ssd"
     )
+
+
+def _same_boundary_adapter_failure_chain(
+    failure_code: str,
+    *,
+    timestamp_ns: int = 101,
+    pair_nonce: str = "pair-nonce-0",
+    gate_failure_code: str | None = None,
+    gate_failure_timestamp_ns: int | None = None,
+) -> dict:
+    records = _same_boundary_records()
+    events = _same_boundary_events(records)
+    candidate = next(
+        record
+        for record in records
+        if record["diagnostic_role"] == "candidate" and record["pair_index"] == 0
+    )
+    adapter = next(
+        event
+        for event in events
+        if event.get("event") == "diagnostic_adapter_attested"
+        and event.get("pair_index") == 0
+    )
+    adapter.update(
+        success=False,
+        failure_code=failure_code,
+        evidence_contract="saver.same-boundary-preload.v1",
+        pair_nonce=pair_nonce,
+        timestamp_ns=timestamp_ns,
+    )
+    if gate_failure_code is not None:
+        events.append(
+            {
+                "event": "diagnostic_preload_gate_failed",
+                "run_id": "probe-run",
+                "request_id": candidate["source_request_id"],
+                "success": False,
+                "probe_nonce": "probe-nonce",
+                "pair_nonce": "pair-nonce-0",
+                "pair_index": 0,
+                "failure_code": gate_failure_code,
+                "timestamp_ns": gate_failure_timestamp_ns,
+            }
+        )
+    return saver_bench._saver_same_boundary_diagnostic_chain(
+        events,
+        candidate_request_id=candidate["source_request_id"],
+        expected_run_id="probe-run",
+        gate_params=_candidate_gate(0),
+    )
+
+
+@pytest.mark.parametrize(
+    "failure_code",
+    ["gpu_local_tokens_present", "adapter_ValueError"],
+)
+def test_same_boundary_first_failed_pair_preserves_adapter_failure_code(
+    monkeypatch, tmp_path, failure_code
+):
+    chain = _same_boundary_adapter_failure_chain(failure_code)
+
+    result, order = _run_same_boundary_isolated_first_failure(
+        monkeypatch, tmp_path, chain
+    )
+
+    assert chain["checks"]["adapter_attestation_failed_exactly_zero"] is False
+    assert chain["failed_terminal_events"][0]["event"]["failure_code"] == failure_code
+    assert result["first_failed_pair"]["failure_code"] == failure_code
+    assert "start-1" not in order
+    assert "run-1" not in order
+
+
+def test_same_boundary_first_failed_pair_ignores_adapter_failure_outside_envelope(
+    monkeypatch, tmp_path
+):
+    chain = _same_boundary_adapter_failure_chain(
+        "adapter_ValueError",
+        timestamp_ns=1,
+        pair_nonce="wrong-pair-nonce",
+        gate_failure_code="in-envelope-gate-failure",
+        gate_failure_timestamp_ns=107,
+    )
+
+    result, order = _run_same_boundary_isolated_first_failure(
+        monkeypatch, tmp_path, chain
+    )
+
+    assert chain["failed_adapter_attestations"] == []
+    assert result["first_failed_pair"]["failure_code"] == "in-envelope-gate-failure"
+    assert "start-1" not in order
+
+
+def test_same_boundary_first_failed_pair_uses_earliest_terminal_timestamp(
+    monkeypatch, tmp_path
+):
+    chain = _same_boundary_adapter_failure_chain(
+        "adapter_ValueError",
+        timestamp_ns=108,
+        gate_failure_code="earlier-gate-failure",
+        gate_failure_timestamp_ns=107,
+    )
+
+    result, order = _run_same_boundary_isolated_first_failure(
+        monkeypatch, tmp_path, chain
+    )
+
+    assert result["first_failed_pair"]["failure_code"] == "earlier-gate-failure"
+    assert "start-1" not in order
 
 
 def test_saver_same_boundary_pair_runs_are_isolated_after_each_raw_validation(

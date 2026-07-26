@@ -710,3 +710,62 @@ run-mode slab没有删除；结束时root overlay约余12 GiB、数据盘约余3
 
 完成聚焦测试和独立审计后仍不得自动重跑云端。正式goodput、容量搜索、完整消融、最终矩阵、
 顺序平衡、多seed和SLO边界继续冻结。
+
+## 2026-07-26 same-boundary本地根因修复
+
+用户随后要求全面检修、联网学习相关论文/工程实现并彻底修复本地问题。本轮修复起点为
+`ef16fc0562284862121242fd4e9a17314068a5aa`；`develop`与`origin/develop`仍为
+`d22b2a1551056c035ebdea86c00704e85e8ea52e`。本轮没有SSH或云端运行，没有修改云端
+`5a1727a`脏树或`d22b2a1`clean worktree，也没有运行正式goodput、容量搜索、完整消融、
+最终矩阵、顺序平衡、多seed或SLO边界。
+
+外部资料复核包括vLLM公开Offloading Connector/多层tiering设计、LMCache、IMPRESS、
+Mooncake、HiFC、KVDrive、Bidaw和Strata。可采纳的共同边界是：GPU-local、external
+lookup-ready、receipt/resident和真实transfer必须分开；异步分层搬运需要显式、可归属且有界
+的生命周期。没有把direct GPU-SSD或近似/部分KV方案移入当前CPU-primary公开connector架构。
+
+本地修复：
+
+1. `saver-same-boundary`是payload correctness probe而非策略收益测试，仅该模式强制
+   `policy_mode=lru`。runner使用真实tokenizer、服务端`_discovered_num_gpu_blocks`和解析后
+   KV geometry，按`P >= G + C + F`选择content-distinct displacement的最短请求前缀；
+   同时要求`T + C + 2F`保守SSD预算和实际selected backed upper bound均不超容量。该模式
+   拒绝`--workload-gpu-blocks`及`--ablation`，不增加容量、pair或seed。
+2. manager在任何wait/I/O前完成gate-time全prefix分类：GPU-local tokens、
+   `scan.terminated`/terminal key、CPU ready、pending、shared-flight、
+   `secondary_lookup_ready`和absent。只有单一secondary覆盖完整prefix且SSD receipt在同锁
+   临界区证明完整key/generation/locator/checksum/slot并取得read lease后才通过；
+   receipt覆盖不全立即释放并以`receipt_coverage_mismatch`失败。
+3. 相同终态scheduler callback幂等短路，不再进入上游lookup或制造
+   `adapter_ValueError`；身份漂移记录独立`diagnostic_candidate_binding_conflict`并保留首因。
+4. 真实finalizer要求单一pair index与pair isolation一致并返回顶层`pair_index`；orchestrator
+   和`run_status`保留首个失败pair、内层failure code、failed checks及pair runtime路径。
+5. runner关停验证整个owned process group，记录SIGTERM、SIGKILL升级、return code、
+   stdout drain join和group absent。强杀或未收敛会使pair失败并阻止pair 1；没有修改vLLM
+   multiprocessing、手工删除semaphore或通配符清`/dev/shm`。
+6. owned-server registry的register/unregister使用跨进程事务锁和唯一临时文件；cleanup在
+   锁内取snapshot、锁外严格验证/终止、再按exact identity事务删除。损坏JSON、非list、
+   权限失败、身份不明、信号失败、root leader消失但PGID仍存活都保留登记并fail closed。
+7. scheduler在preload gate前对CPU-ready/missing diagnostic lookup返回`None`，
+   `prepare_load`另有硬拒绝；只有完整reclassification、唯一secondary和receipt exact-key
+   覆盖后才允许load。失败adapter/gate/binding conflict按同一可信envelope和时间戳保留首因；
+   connector只在合同完整验证后传递identity，错误合同不能伪造归属。
+
+本轮使用Spark只做机械符号/路径/测试盘点，结果由reader/tester、architect及主Agent复核；
+局部manager/adapter实现交给coder，最终代码与证据交给auditor独立只读审计。当前验证：
+
+```text
+owned-server registry/cleanup专项：20 passed，110 deselected
+connector + trace diagnostic：87 passed
+五文件组合聚焦（含SSD tier）：385 passed
+python -m pytest tests/test_saver -q：881 passed
+module boundaries：passed
+repository hygiene：passed
+compileall：passed
+git diff --check：passed
+```
+
+独立auditor最终结论为`NO-BLOCK`，没有剩余代码级安全性或正确性阻断；准确修复commit在
+提交后补入本节。上述结果仍只是本地合同回归，不是新的Qwen3-4B原生正例。
+`d22b2a1`失败工件继续作为唯一原生事实；提交、推送和handoff闭合后，仍须用户新的明确云端
+执行指令才能从新tip建立clean detached worktree，运行一次两pair隔离的最小原生diagnostic。

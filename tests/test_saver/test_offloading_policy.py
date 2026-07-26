@@ -1,4 +1,5 @@
 from collections import OrderedDict, defaultdict
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -11,6 +12,7 @@ from src.integration.vllm.offloading.manager import (
     SAVERPrimaryTierOffloadingManager,
     SAVERTieringOffloadingManager,
 )
+from src.integration.vllm.offloading.metrics import OffloadMetrics
 from src.integration.vllm.offloading.policy import (
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
@@ -24,6 +26,9 @@ from vllm.v1.kv_offload.tiering.base import JobResult
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    OffloadingConnectorScheduler,
 )
 
 
@@ -626,12 +631,19 @@ class _PrefixTier:
 
 
 class _DiagnosticPrefixTier(_PrefixTier):
-    def __init__(self, resident=(), max_pending=2, submit_error=None):
+    def __init__(
+        self,
+        resident=(),
+        max_pending=2,
+        submit_error=None,
+        receipt_keys=None,
+    ):
         super().__init__(resident, max_pending)
         self.receipts = []
         self.outstanding_receipts = []
         self.released_receipts = []
         self.submit_error = submit_error
+        self.receipt_keys = receipt_keys
 
     def acquire_diagnostic_resident_receipt(
         self,
@@ -645,7 +657,7 @@ class _DiagnosticPrefixTier(_PrefixTier):
         receipt = SimpleNamespace(
             receipt_id=f"receipt-{len(self.receipts) + 1}",
             generation_digest="generation-digest",
-            keys=tuple(keys),
+            keys=tuple(keys if self.receipt_keys is None else self.receipt_keys),
             request_id=request_id,
             probe_nonce=probe_nonce,
             pair_nonce=pair_nonce,
@@ -742,6 +754,7 @@ def test_same_boundary_diagnostic_gate_attests_and_submits_ssd_only_prefix():
     assert tier.receipts[0].keys == tuple(keys)
     assert len(tier.jobs) == 1
     assert manager._promotion_plans["candidate"].diagnostic_receipts == {}
+    assert manager._diagnostic_candidates["candidate"].preload_gate_passed is True
     events = [event for event, _fields in manager._saver_metrics.events]
     assert events.index("diagnostic_adapter_attested") < events.index(
         "diagnostic_preload_gate_passed"
@@ -753,11 +766,438 @@ def test_same_boundary_diagnostic_gate_attests_and_submits_ssd_only_prefix():
     )
     assert passed["gpu_local_tokens"] == 0
     assert passed["receipt_id"] == "receipt-1"
+    assert passed["receipt_covered_blocks"] == 2
+    assert passed["receipt_covered_key_ids"] == [
+        f"{bytes([17]).hex() * 16}:g0",
+        f"{bytes([18]).hex() * 16}:g0",
+    ]
     assert passed["logical_positions"] == [0, 1]
     assert passed["key_position_pairs"] == [
         {"key_id": f"{bytes([17]).hex() * 16}:g0", "logical_position": 0},
         {"key_id": f"{bytes([18]).hex() * 16}:g0", "logical_position": 1},
     ]
+    assert passed["residency_classification"] == {
+        "prefix": {
+            "blocks": 2,
+            "key_ids": [
+                f"{bytes([17]).hex() * 16}:g0",
+                f"{bytes([18]).hex() * 16}:g0",
+            ],
+        },
+        "primary_ready": {"blocks": 0, "key_ids": []},
+        "pending": {"blocks": 0, "key_ids": []},
+        "shared_flight": {"blocks": 0, "key_ids": [], "job_ids": []},
+        "secondary_lookup_ready": [
+            {
+                "tier_index": 0,
+                "tier_type": "fake-ssd",
+                "blocks": 2,
+                "key_ids": [
+                    f"{bytes([17]).hex() * 16}:g0",
+                    f"{bytes([18]).hex() * 16}:g0",
+                ],
+            }
+        ],
+        "absent": {"blocks": 0, "key_ids": []},
+        "scan_terminated": False,
+        "terminal_key_ids": [],
+        "fully_ssd_only": True,
+    }
+    # Once the receipt-backed gate has passed and the SSD→CPU flight has
+    # completed, the ordinary public lookup/load path may expose the prefix.
+    tier.finish()
+    manager._processed_jobs_this_step = False
+    assert all(manager.lookup(key, context) is True for key in keys)
+    manager.prepare_load(keys, context)
+    manager.complete_load(keys, context)
+    assert all(primary.pin_counts[key] == 0 for key in keys)
+
+
+def test_same_boundary_gate_reports_complete_residency_partition_on_failure():
+    ready, pending, shared, resident, absent = [_key(value) for value in range(40, 45)]
+    context = ReqContext("candidate-residency-partition")
+    primary = _PrefixPrimary(capacity=5, ready=[ready])
+    primary.state[pending] = None
+    tier = _DiagnosticPrefixTier([shared, resident, absent])
+    manager = _lookup_manager(primary, tier)
+    manager._promotion_key_jobs[shared] = 41
+    manager._promotion_job_tokens[41] = _PromotionJobToken(
+        req_id="other-request",
+        keys=(shared,),
+        tier=tier,
+    )
+    assert manager.bind_diagnostic_candidate(
+        request_id=context.req_id,
+        schema="saver.same-boundary-preload.v1",
+        probe_nonce="probe",
+        pair_nonce="pair",
+        pair_index=4,
+        gpu_local_tokens=0,
+        require_gpu_local_absent=True,
+    )
+    assert [manager.lookup(key, context) for key in (ready, pending, shared, resident, absent)] == [
+        None,
+        None,
+        None,
+        None,
+        None,
+    ]
+    tier.resident.remove(absent)
+
+    manager.on_schedule_end()
+
+    failed = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "diagnostic_preload_gate_failed"
+    ]
+    assert len(failed) == 1
+    assert failed[0]["failure_code"] == "not_ssd_only_same_boundary"
+    assert failed[0]["residency_classification"] == {
+        "prefix": {
+            "blocks": 5,
+            "key_ids": [f"{bytes([value]).hex() * 16}:g0" for value in range(40, 45)],
+        },
+        "primary_ready": {
+            "blocks": 1,
+            "key_ids": [f"{bytes([40]).hex() * 16}:g0"],
+        },
+        "pending": {
+            "blocks": 1,
+            "key_ids": [f"{bytes([41]).hex() * 16}:g0"],
+        },
+        "shared_flight": {
+            "blocks": 1,
+            "key_ids": [f"{bytes([42]).hex() * 16}:g0"],
+            "job_ids": [41],
+        },
+        "secondary_lookup_ready": [
+            {
+                "tier_index": 0,
+                "tier_type": "fake-ssd",
+                "blocks": 1,
+                "key_ids": [f"{bytes([43]).hex() * 16}:g0"],
+            }
+        ],
+        "absent": {
+            "blocks": 1,
+            "key_ids": [f"{bytes([44]).hex() * 16}:g0"],
+        },
+        "scan_terminated": False,
+        "terminal_key_ids": [],
+        "fully_ssd_only": False,
+    }
+    assert tier.receipts == []
+    assert tier.jobs == []
+    assert context.req_id in manager._promotion_bypass
+
+
+def test_same_boundary_gate_rejects_terminated_scan_before_receipt():
+    ssd, missing = _key(47), _key(48)
+    context = ReqContext("candidate-terminated-scan")
+    primary = _PrefixPrimary(capacity=2)
+    tier = _DiagnosticPrefixTier([ssd])
+    manager = _lookup_manager(primary, tier)
+    assert manager.bind_diagnostic_candidate(
+        request_id=context.req_id,
+        schema="saver.same-boundary-preload.v1",
+        probe_nonce="probe",
+        pair_nonce="pair",
+        pair_index=7,
+        gpu_local_tokens=0,
+        require_gpu_local_absent=True,
+    )
+
+    assert manager.lookup(ssd, context) is None
+    assert manager.lookup(missing, context) is None
+    scan = manager._promotion_scans[context.req_id]
+    assert scan.keys == [ssd]
+    assert scan.terminated is True
+    assert scan.terminal_key == missing
+
+    manager.on_schedule_end()
+
+    failed = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "diagnostic_preload_gate_failed"
+    ]
+    assert len(failed) == 1
+    classification = failed[0]["residency_classification"]
+    assert classification["prefix"] == {
+        "blocks": 1,
+        "key_ids": [f"{bytes([47]).hex() * 16}:g0"],
+    }
+    assert classification["secondary_lookup_ready"][0]["key_ids"] == [
+        f"{bytes([47]).hex() * 16}:g0"
+    ]
+    assert classification["scan_terminated"] is True
+    assert classification["terminal_key_ids"] == [
+        f"{bytes([48]).hex() * 16}:g0"
+    ]
+    assert classification["fully_ssd_only"] is False
+    assert tier.receipts == []
+    assert tier.jobs == []
+
+
+def test_same_boundary_gate_records_initial_completely_missing_key():
+    missing = _key(49)
+    context = ReqContext("candidate-initially-missing")
+    manager = _lookup_manager(_PrefixPrimary(capacity=1))
+    assert manager.bind_diagnostic_candidate(
+        request_id=context.req_id,
+        schema="saver.same-boundary-preload.v1",
+        probe_nonce="probe",
+        pair_nonce="pair",
+        pair_index=8,
+        gpu_local_tokens=0,
+        require_gpu_local_absent=True,
+    )
+
+    assert manager.lookup(missing, context) is None
+    scan = manager._promotion_scans[context.req_id]
+    assert scan.keys == []
+    assert scan.terminated is True
+    assert scan.terminal_key == missing
+
+    manager.on_schedule_end()
+
+    failed = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "diagnostic_preload_gate_failed"
+    ]
+    assert len(failed) == 1
+    classification = failed[0]["residency_classification"]
+    assert classification["prefix"] == {"blocks": 0, "key_ids": []}
+    assert classification["secondary_lookup_ready"] == []
+    assert classification["scan_terminated"] is True
+    assert classification["terminal_key_ids"] == [
+        f"{bytes([49]).hex() * 16}:g0"
+    ]
+    assert classification["fully_ssd_only"] is False
+
+
+def test_same_boundary_gate_requires_receipt_coverage_before_passing():
+    first, second = _key(50), _key(51)
+    context = ReqContext("candidate-receipt-coverage")
+    primary = _PrefixPrimary(capacity=2)
+    tier = _DiagnosticPrefixTier(
+        [first, second],
+        receipt_keys=[first],
+    )
+    manager = _lookup_manager(primary, tier)
+    assert manager.bind_diagnostic_candidate(
+        request_id=context.req_id,
+        schema="saver.same-boundary-preload.v1",
+        probe_nonce="probe",
+        pair_nonce="pair",
+        pair_index=9,
+        gpu_local_tokens=0,
+        require_gpu_local_absent=True,
+    )
+
+    assert manager.lookup(first, context) is None
+    assert manager.lookup(second, context) is None
+    manager.on_schedule_end()
+
+    failed = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "diagnostic_preload_gate_failed"
+    ]
+    assert [fields["failure_code"] for fields in failed] == [
+        "receipt_coverage_mismatch"
+    ]
+    assert not [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "diagnostic_preload_gate_passed"
+    ]
+    assert primary.state == {}
+    assert tier.outstanding_receipts == []
+    assert tier.released_receipts[-1][1] == "receipt_coverage_mismatch"
+    assert tier.jobs == []
+
+
+def test_same_boundary_cpu_ready_defers_real_scheduler_path_until_gate_failure():
+    key = _key(52)
+    context = ReqContext("candidate-cpu-ready-deferred")
+    primary = _PrefixPrimary(capacity=1, ready=[key])
+    tier = _DiagnosticPrefixTier()
+    manager = _lookup_manager(primary, tier)
+    assert manager.bind_diagnostic_candidate(
+        request_id=context.req_id,
+        schema="saver.same-boundary-preload.v1",
+        probe_nonce="probe",
+        pair_nonce="pair",
+        pair_index=11,
+        gpu_local_tokens=0,
+        require_gpu_local_absent=True,
+    )
+    # Use vLLM's public scheduler implementation for the lookup phase.  Its
+    # None result is the only supported way to defer allocation/load until the
+    # manager's on_schedule_end gate has reached a terminal outcome.
+    scheduler = object.__new__(OffloadingConnectorScheduler)
+    scheduler.manager = manager
+
+    assert scheduler._maximal_prefix_lookup([key], context) is None
+    assert primary.prepare_read_calls == []
+    # update_state_after_alloc deliberately returns before touching scheduler
+    # state for zero external tokens; this is the real vLLM boundary invoked
+    # after the lookup result above.
+    scheduler.update_state_after_alloc(None, None, 0)
+    assert primary.prepare_read_calls == []
+    with pytest.raises(RuntimeError, match="before preload gate"):
+        manager.prepare_load([key], context)
+    assert primary.prepare_read_calls == []
+
+    manager.on_schedule_end()
+
+    failed = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "diagnostic_preload_gate_failed"
+    ]
+    assert [fields["failure_code"] for fields in failed] == [
+        "not_ssd_only_same_boundary"
+    ]
+    assert manager._diagnostic_candidates[context.req_id].preload_gate_passed is False
+    assert manager._diagnostic_candidates[context.req_id].failed_reason == (
+        "not_ssd_only_same_boundary"
+    )
+    assert scheduler._maximal_prefix_lookup([key], context) == 0
+    assert primary.prepare_read_calls == []
+    assert primary.prepare_write_calls == []
+    assert tier.receipts == []
+    assert tier.jobs == []
+    assert manager._promotion_plans == {}
+    assert manager._transfer_jobs == {}
+    external = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "external_lookup"
+    ]
+    assert not [fields for fields in external if fields["ready"] is True]
+    rejected = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "diagnostic_gpu_load_rejected"
+    ]
+    assert [fields["failure_code"] for fields in rejected] == [
+        "preload_gate_not_terminal"
+    ]
+
+
+def test_same_boundary_pre_gate_bypass_cannot_export_cpu_ready_fallback():
+    key = _key(53)
+    context = ReqContext("candidate-pre-gate-bypass")
+    primary = _PrefixPrimary(capacity=1, ready=[key])
+    manager = _lookup_manager(primary)
+    assert manager.bind_diagnostic_candidate(
+        request_id=context.req_id,
+        schema="saver.same-boundary-preload.v1",
+        probe_nonce="probe",
+        pair_nonce="pair",
+        pair_index=12,
+        gpu_local_tokens=0,
+        require_gpu_local_absent=True,
+    )
+
+    assert manager.lookup(key, context) is None
+    manager._mark_promotion_bypass(context.req_id, "waiter_limit")
+
+    assert context.req_id not in manager._promotion_ready_fallbacks
+    assert manager.lookup(key, context) is False
+    assert primary.prepare_read_calls == []
+
+
+def test_same_boundary_terminal_binding_replay_preserves_first_failure():
+    ready = _key(45)
+    context = ReqContext("candidate-terminal-replay")
+    primary = _PrefixPrimary(capacity=1, ready=[ready])
+    tier = _DiagnosticPrefixTier()
+    manager = _lookup_manager(primary, tier)
+    binding = {
+        "request_id": context.req_id,
+        "schema": "saver.same-boundary-preload.v1",
+        "probe_nonce": "probe",
+        "pair_nonce": "pair",
+        "pair_index": 5,
+        "gpu_local_tokens": 0,
+        "require_gpu_local_absent": True,
+    }
+
+    assert manager.bind_diagnostic_candidate(**binding)
+    assert manager.lookup(ready, context) is None
+    manager.on_schedule_end()
+
+    assert manager._diagnostic_candidates[context.req_id].failed_reason == (
+        "not_ssd_only_same_boundary"
+    )
+    assert manager.bind_diagnostic_candidate(**binding) is False
+    assert manager.bind_diagnostic_candidate(
+        **(binding | {"pair_nonce": "other"})
+    ) is False
+    assert manager._diagnostic_candidates[context.req_id].failed_reason == (
+        "not_ssd_only_same_boundary"
+    )
+    adapter_events = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "diagnostic_adapter_attested"
+    ]
+    assert len(adapter_events) == 1
+    conflicts = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "diagnostic_candidate_binding_conflict"
+    ]
+    assert len(conflicts) == 1
+    assert conflicts[0]["failure_code"] == "binding_conflict"
+    assert conflicts[0]["root_failure_code"] == "not_ssd_only_same_boundary"
+    assert conflicts[0]["existing_identity"]["pair_nonce"] == "pair"
+    assert conflicts[0]["incoming_identity"]["pair_nonce"] == "other"
+    assert tier.receipts == []
+    assert tier.jobs == []
+
+
+def test_same_boundary_binding_identity_drift_fails_closed_without_reattest():
+    manager = _lookup_manager(_PrefixPrimary(capacity=1))
+    binding = {
+        "request_id": "candidate-binding-conflict",
+        "schema": "saver.same-boundary-preload.v1",
+        "probe_nonce": "probe",
+        "pair_nonce": "pair",
+        "pair_index": 10,
+        "gpu_local_tokens": 0,
+        "require_gpu_local_absent": True,
+    }
+
+    assert manager.bind_diagnostic_candidate(**binding)
+    assert manager.bind_diagnostic_candidate(
+        **(binding | {"gpu_local_tokens": 16})
+    ) is False
+
+    assert manager._diagnostic_candidates[binding["request_id"]].failed_reason == (
+        "binding_conflict"
+    )
+    assert binding["request_id"] in manager._promotion_bypass
+    adapter_events = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "diagnostic_adapter_attested"
+    ]
+    assert len(adapter_events) == 1
+    conflicts = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "diagnostic_candidate_binding_conflict"
+    ]
+    assert len(conflicts) == 1
+    assert conflicts[0]["root_failure_code"] == "binding_conflict"
+    assert conflicts[0]["existing_identity"]["gpu_local_tokens"] == 0
+    assert conflicts[0]["incoming_identity"]["gpu_local_tokens"] == 16
 
 
 def test_same_boundary_diagnostic_gate_rejects_local_gpu_tokens():

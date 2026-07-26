@@ -26,7 +26,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import contextlib
 import errno
+import fcntl
 import hashlib
 import json
 import math
@@ -38,6 +40,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -494,40 +497,310 @@ def _served_model_name(args: argparse.Namespace, model_id: str | None = None) ->
     )
 
 
-def _load_owned_servers() -> list[dict[str, Any]]:
+def _owned_server_registry_lock_path() -> Path:
+    return _OWNED_SERVER_REGISTRY.with_suffix(
+        _OWNED_SERVER_REGISTRY.suffix + ".lock"
+    )
+
+
+@contextlib.contextmanager
+def _owned_server_registry_transaction():
+    """Serialize one cross-process registry read-modify-write transaction."""
+    lock_path = _owned_server_registry_lock_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _load_owned_servers_unlocked() -> list[dict[str, Any]]:
     try:
-        payload = json.loads(_OWNED_SERVER_REGISTRY.read_text(encoding="utf-8"))
-        return payload if isinstance(payload, list) else []
-    except Exception:
+        contents = _OWNED_SERVER_REGISTRY.read_text(encoding="utf-8")
+    except FileNotFoundError:
         return []
+    payload = json.loads(contents)
+    if not isinstance(payload, list):
+        raise ValueError("owned server registry must contain a JSON list")
+    if not all(isinstance(entry, dict) for entry in payload):
+        raise ValueError("owned server registry entries must be JSON objects")
+    return payload
+
+
+def _save_owned_servers_unlocked(entries: list[dict[str, Any]]) -> None:
+    """Atomically replace the registry while its transaction lock is held."""
+    _OWNED_SERVER_REGISTRY.parent.mkdir(parents=True, exist_ok=True)
+    descriptor: int | None = None
+    temporary: Path | None = None
+    try:
+        descriptor, temporary_name = tempfile.mkstemp(
+            prefix=f".{_OWNED_SERVER_REGISTRY.name}.",
+            suffix=".tmp",
+            dir=_OWNED_SERVER_REGISTRY.parent,
+        )
+        temporary = Path(temporary_name)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor = None
+            json.dump(entries, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, _OWNED_SERVER_REGISTRY)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _load_owned_servers() -> list[dict[str, Any]]:
+    with _owned_server_registry_transaction():
+        return _load_owned_servers_unlocked()
 
 
 def _save_owned_servers(entries: list[dict[str, Any]]) -> None:
-    _OWNED_SERVER_REGISTRY.parent.mkdir(parents=True, exist_ok=True)
-    temp = _OWNED_SERVER_REGISTRY.with_suffix(".json.tmp")
-    temp.write_text(json.dumps(entries, indent=2), encoding="utf-8")
-    os.replace(temp, _OWNED_SERVER_REGISTRY)
+    with _owned_server_registry_transaction():
+        _save_owned_servers_unlocked(entries)
 
 
-def _register_owned_server(proc: subprocess.Popen) -> None:
-    import psutil
+def _server_command_has_port(command: list[str], port: int) -> bool:
     try:
-        process = psutil.Process(proc.pid)
-        entries = [e for e in _load_owned_servers() if e.get("pid") != proc.pid]
-        entries.append({
-            "pid": proc.pid,
-            "create_time": process.create_time(),
-            "repo_root": str(_REPO_ROOT),
-            "owner_pid": os.getpid(),
-            "owner_create_time": psutil.Process(os.getpid()).create_time(),
-        })
-        _save_owned_servers(entries)
-    except Exception:
-        pass
+        index = command.index("--port")
+    except ValueError:
+        return False
+    return index + 1 < len(command) and command[index + 1] == str(int(port))
+
+
+def _register_owned_server(
+    proc: subprocess.Popen, *, port: int
+) -> dict[str, Any]:
+    """Persist the exact identity required before this runner may signal it."""
+    import psutil
+    process = psutil.Process(proc.pid)
+    command = process.cmdline()
+    process_group = os.getpgid(proc.pid)
+    if (
+        process_group != proc.pid
+        or not any(
+            marker in " ".join(command)
+            for marker in (
+                "vllm.entrypoints",
+                "src.runtime._vllm_serve_wsl",
+            )
+        )
+        or not _server_command_has_port(command, port)
+    ):
+        raise RuntimeError("runner-owned server identity is not signal-safe")
+    identity = {
+        "pid": proc.pid,
+        "create_time": process.create_time(),
+        "process_group": process_group,
+        "port": int(port),
+        "command_sha256": hashlib.sha256(
+            json.dumps(command, separators=(",", ":")).encode("utf-8")
+        ).hexdigest(),
+        "repo_root": str(_REPO_ROOT),
+        "owner_pid": os.getpid(),
+        "owner_create_time": psutil.Process(os.getpid()).create_time(),
+    }
+    with _owned_server_registry_transaction():
+        entries = [
+            entry
+            for entry in _load_owned_servers_unlocked()
+            if entry.get("pid") != proc.pid
+        ]
+        entries.append(identity)
+        _save_owned_servers_unlocked(entries)
+    proc._saver_owned_identity = dict(identity)
+    return identity
+
+
+def _parse_owned_server_entry(
+    entry: dict[str, Any],
+    *,
+    expected_pid: int | None = None,
+) -> dict[str, Any]:
+    """Parse the static fields that identify one owned process group."""
+    if not isinstance(entry, dict):
+        raise RuntimeError("owned server registry entry is not an object")
+    try:
+        pid = entry["pid"]
+        process_group = entry["process_group"]
+        port = entry["port"]
+        created_at = entry["create_time"]
+        owner_pid = entry["owner_pid"]
+        owner_created_at = entry["owner_create_time"]
+    except KeyError as exc:
+        raise RuntimeError("owned server registry entry is malformed") from exc
+    if (
+        not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or not isinstance(process_group, int)
+        or isinstance(process_group, bool)
+        or not isinstance(port, int)
+        or isinstance(port, bool)
+        or not isinstance(owner_pid, int)
+        or isinstance(owner_pid, bool)
+        or not isinstance(created_at, (int, float))
+        or isinstance(created_at, bool)
+        or not isinstance(owner_created_at, (int, float))
+        or isinstance(owner_created_at, bool)
+    ):
+        raise RuntimeError("owned server registry entry has invalid field types")
+    created_at = float(created_at)
+    owner_created_at = float(owner_created_at)
+    if (
+        pid <= 0
+        or owner_pid <= 0
+        or process_group != pid
+        or not 0 < port <= 65535
+        or not math.isfinite(created_at)
+        or not math.isfinite(owner_created_at)
+    ):
+        raise RuntimeError("owned server registry identity is invalid")
+    if expected_pid is not None and pid != expected_pid:
+        raise RuntimeError("owned server PID does not match local handle")
+    repo_root = entry.get("repo_root")
+    if not isinstance(repo_root, str) or not repo_root:
+        raise RuntimeError("owned server repository identity is missing")
+    if Path(repo_root).resolve() != _REPO_ROOT:
+        raise RuntimeError("owned server repository identity changed")
+    command_sha256 = entry.get("command_sha256")
+    if (
+        not isinstance(command_sha256, str)
+        or len(command_sha256) != 64
+        or any(character not in "0123456789abcdef" for character in command_sha256)
+    ):
+        raise RuntimeError("owned server command identity is missing")
+    return {
+        "pid": pid,
+        "process_group": process_group,
+        "port": port,
+        "created_at": created_at,
+        "owner_pid": owner_pid,
+        "owner_created_at": owner_created_at,
+        "command_sha256": command_sha256,
+    }
+
+
+def _validate_owned_server_entry(
+    entry: dict[str, Any],
+    *,
+    expected_pid: int | None = None,
+    require_current_owner: bool,
+    process: Any | None = None,
+) -> Any:
+    """Verify every live identity field required before signalling a registry PID."""
+    import psutil
+
+    identity = _parse_owned_server_entry(entry, expected_pid=expected_pid)
+    pid = identity["pid"]
+    process_group = identity["process_group"]
+    port = identity["port"]
+    created_at = identity["created_at"]
+    owner_pid = identity["owner_pid"]
+    owner_created_at = identity["owner_created_at"]
+    if require_current_owner:
+        if owner_pid != os.getpid():
+            raise RuntimeError("owned server belongs to a different runner")
+        owner = psutil.Process(owner_pid)
+        if abs(owner.create_time() - owner_created_at) > 0.01:
+            raise RuntimeError("owned server runner identity is stale")
+    live_process = process if process is not None else psutil.Process(pid)
+    if abs(live_process.create_time() - created_at) > 0.01:
+        raise RuntimeError("owned server PID identity is stale")
+    if os.getpgid(pid) != process_group:
+        raise RuntimeError("owned server process-group identity changed")
+    command = live_process.cmdline()
+    if not isinstance(command, list) or not all(
+        isinstance(argument, str) for argument in command
+    ):
+        raise RuntimeError("owned server command is malformed")
+    command_sha256 = hashlib.sha256(
+        json.dumps(command, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    if (
+        command_sha256 != identity["command_sha256"]
+        or not _server_command_has_port(command, port)
+        or not any(
+            marker in " ".join(command)
+            for marker in (
+                "vllm.entrypoints",
+                "src.runtime._vllm_serve_wsl",
+            )
+        )
+    ):
+        raise RuntimeError("owned server command identity changed")
+    return live_process
+
+
+def _validated_owned_server_identity(
+    proc: subprocess.Popen,
+) -> dict[str, Any]:
+    """Fail closed unless registry, live process and local handle all agree."""
+    attached = getattr(proc, "_saver_owned_identity", None)
+    if not isinstance(attached, dict):
+        raise RuntimeError("owned server handle has no registered identity")
+    entries = [
+        entry for entry in _load_owned_servers()
+        if entry.get("pid") == proc.pid
+    ]
+    if len(entries) != 1 or entries[0] != attached:
+        raise RuntimeError("owned server registry identity mismatch")
+    identity = entries[0]
+    _validate_owned_server_entry(
+        identity,
+        expected_pid=proc.pid,
+        require_current_owner=True,
+    )
+    return identity
+
+
+def _abort_fresh_unregistered_server(
+    proc: subprocess.Popen,
+    *,
+    expected_command: list[str],
+    timeout_s: float = 5.0,
+) -> None:
+    """Rollback only the just-created new-session process after registration fails."""
+    if (
+        proc.pid <= 0
+        or list(getattr(proc, "args", [])) != list(expected_command)
+        or proc.poll() is not None
+    ):
+        return
+    try:
+        process_group = os.getpgid(proc.pid)
+    except ProcessLookupError:
+        return
+    if process_group != proc.pid:
+        return
+    try:
+        os.killpg(process_group, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=max(0.1, timeout_s))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process_group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            pass
 
 
 def _unregister_owned_server(pid: int) -> None:
-    _save_owned_servers([e for e in _load_owned_servers() if e.get("pid") != pid])
+    with _owned_server_registry_transaction():
+        entries = [
+            entry
+            for entry in _load_owned_servers_unlocked()
+            if entry.get("pid") != pid
+        ]
+        _save_owned_servers_unlocked(entries)
 
 
 def _owned_offload_mmaps(proc: subprocess.Popen) -> set[Path]:
@@ -598,71 +871,181 @@ def _cleanup_owned_offload_mmaps(
         os.replace(temporary, destination)
 
 
-def _terminate_owned_server(proc: subprocess.Popen, timeout_s: float = 15.0) -> None:
-    """Stop one runner-owned process group and remove its registry entry."""
-    mmap_paths = _owned_offload_mmaps(proc)
+def _terminate_owned_server(
+    proc: subprocess.Popen, timeout_s: float = 15.0
+) -> dict[str, Any]:
+    """Stop one runner-owned process group and report bounded teardown evidence."""
+    started = time.monotonic()
+    sigterm_sent = False
+    forced_kill = False
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        identity = _validated_owned_server_identity(proc)
+    except Exception as exc:
+        return {
+            "schema": "saver.owned-process-group-shutdown.v1",
+            "available": False,
+            "sigterm_sent": False,
+            "forced_kill": False,
+            "group_absent": False,
+            "root_returncode": proc.poll(),
+            "stdout_drain_joined": False,
+            "elapsed_s": time.monotonic() - started,
+            "clean": False,
+            "failure_code": "ownership_identity_unverified",
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+    process_group = int(identity["process_group"])
+    mmap_paths = _owned_offload_mmaps(proc)
+
+    def group_alive() -> bool:
+        try:
+            os.killpg(process_group, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+
+    try:
+        os.killpg(process_group, signal.SIGTERM)
+        sigterm_sent = True
     except ProcessLookupError:
         pass
-    try:
-        proc.wait(timeout=timeout_s)
-    except (subprocess.TimeoutExpired, ProcessLookupError):
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    while group_alive() and time.monotonic() < deadline:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.wait(timeout=5)
+            proc.wait(timeout=min(0.1, max(0.01, deadline - time.monotonic())))
         except (subprocess.TimeoutExpired, ProcessLookupError):
             pass
-    finally:
-        _cleanup_owned_offload_mmaps(
-            mmap_paths,
-            getattr(proc, "_saver_mmap_cleanup_marker", None),
-        )
+        if group_alive():
+            time.sleep(0.02)
+    if group_alive():
+        forced_kill = True
+        try:
+            os.killpg(process_group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        kill_deadline = time.monotonic() + 5.0
+        while group_alive() and time.monotonic() < kill_deadline:
+            try:
+                proc.wait(
+                    timeout=min(
+                        0.1, max(0.01, kill_deadline - time.monotonic())
+                    )
+                )
+            except (subprocess.TimeoutExpired, ProcessLookupError):
+                pass
+            if group_alive():
+                time.sleep(0.02)
+    try:
+        proc.wait(timeout=0)
+    except (subprocess.TimeoutExpired, ProcessLookupError):
+        pass
+    drain_thread = getattr(proc, "_saver_stdout_drain_thread", None)
+    if drain_thread is not None:
+        drain_thread.join(timeout=2.0)
+    group_absent = not group_alive()
+    stdout_drain_joined = (
+        drain_thread is None or not bool(drain_thread.is_alive())
+    )
+    _cleanup_owned_offload_mmaps(
+        mmap_paths,
+        getattr(proc, "_saver_mmap_cleanup_marker", None),
+    )
+    if group_absent:
         _unregister_owned_server(proc.pid)
+    return {
+        "schema": "saver.owned-process-group-shutdown.v1",
+        "available": True,
+        "sigterm_sent": sigterm_sent,
+        "forced_kill": forced_kill,
+        "group_absent": group_absent,
+        "root_returncode": proc.poll(),
+        "stdout_drain_joined": stdout_drain_joined,
+        "elapsed_s": time.monotonic() - started,
+        "clean": group_absent and not forced_kill and stdout_drain_joined,
+    }
+
+
+def _owned_process_group_absent(process_group: int) -> bool:
+    """Return true only when the exact verified process group no longer exists."""
+    try:
+        os.killpg(process_group, 0)
+    except ProcessLookupError:
+        return True
+    return False
 
 
 def _cleanup_gpu() -> None:
     """Terminate only benchmark server process groups registered by this repo."""
     import psutil
+
+    # Do not hold the registry lock across process inspection/termination: a
+    # stuck foreign process must not block a newly launched runner from
+    # registering itself.  The final transaction removes only the exact
+    # snapshot identities handled here, so a concurrent PID reuse or new
+    # registration cannot be discarded by this cleanup pass.
+    with _owned_server_registry_transaction():
+        snapshot = _load_owned_servers_unlocked()
     killed = False
-    retained: list[dict[str, Any]] = []
-    for entry in _load_owned_servers():
+    removable: list[dict[str, Any]] = []
+    for entry in snapshot:
+        if not isinstance(entry, dict):
+            continue
         try:
-            owner_pid = int(entry.get("owner_pid", 0) or 0)
-            if owner_pid and owner_pid != os.getpid():
-                try:
-                    owner = psutil.Process(owner_pid)
-                    owner_started = float(entry.get("owner_create_time", 0) or 0)
-                    if abs(owner.create_time() - owner_started) <= 0.01:
-                        retained.append(entry)
-                        continue
-                except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
-                    pass
-            pid = int(entry["pid"])
-            process = psutil.Process(pid)
-            if abs(process.create_time() - float(entry["create_time"])) > 0.01:
-                continue
-            if Path(entry.get("repo_root", "")).resolve() != _REPO_ROOT:
-                continue
-            command = " ".join(process.cmdline())
-            if not any(
-                marker in command
-                for marker in ("vllm.entrypoints", "src.runtime._vllm_serve_wsl")
-            ):
-                continue
-            mmap_paths: set[Path] = set()
+            static_identity = _parse_owned_server_entry(entry)
+            owner_pid = static_identity["owner_pid"]
+            owner_started = static_identity["owner_created_at"]
             try:
-                owned_processes = [process, *process.children(recursive=True)]
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                owned_processes = [process]
-            for owned in owned_processes:
-                try:
-                    open_files = owned.open_files()
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                owner = psutil.Process(owner_pid)
+            except psutil.NoSuchProcess:
+                pass
+            except Exception:
+                # Ownership itself is not verifiable, so fail closed.
+                continue
+            else:
+                if abs(owner.create_time() - owner_started) <= 0.01:
+                    if owner_pid != os.getpid():
+                        # A live, exact foreign owner may still manage this
+                        # server; never interfere with it.
+                        continue
+                elif owner_pid == os.getpid():
+                    # This PID is our runner but its creation time does not
+                    # match the registration, so it may have been reused.
                     continue
+            pid = static_identity["pid"]
+            process = psutil.Process(pid)
+        except psutil.NoSuchProcess:
+            # A leader may leave children in its original process group.  Do
+            # not delete the ledger until the stored, statically validated
+            # group ID is also absent.
+            try:
+                if _owned_process_group_absent(
+                    static_identity["process_group"]
+                ):
+                    removable.append(entry)
+            except Exception:
+                pass
+            continue
+        except Exception:
+            continue
+        try:
+            process = _validate_owned_server_entry(
+                entry,
+                expected_pid=pid,
+                require_current_owner=False,
+                process=process,
+            )
+        except Exception:
+            # create-time, repo, process-group, digest, port and marker must
+            # all agree before cleanup is allowed to signal the group.
+            continue
+        try:
+            mmap_paths: set[Path] = set()
+            owned_processes = [process, *process.children(recursive=True)]
+            for owned in owned_processes:
+                open_files = owned.open_files()
                 for item in open_files:
                     path = Path(item.path)
                     if (
@@ -671,22 +1054,37 @@ def _cleanup_gpu() -> None:
                         and path.suffix == ".mmap"
                     ):
                         mmap_paths.add(path)
-            process_group = os.getpgid(pid)
+            process_group = int(entry["process_group"])
             os.killpg(process_group, signal.SIGTERM)
             try:
                 process.wait(timeout=10)
             except psutil.TimeoutExpired:
                 pass
-            try:
-                os.killpg(process_group, 0)
+            group_absent = _owned_process_group_absent(process_group)
+            if not group_absent:
                 os.killpg(process_group, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+                try:
+                    process.wait(timeout=5)
+                except psutil.TimeoutExpired:
+                    pass
+                group_absent = _owned_process_group_absent(process_group)
+            if not group_absent:
+                continue
             _cleanup_owned_offload_mmaps(mmap_paths)
             killed = True
+            removable.append(entry)
         except Exception:
-            pass
-    _save_owned_servers(retained)
+            # An uncertain signal, inspection, mmap cleanup or live process
+            # group must remain registered for a future verified cleanup.
+            continue
+    with _owned_server_registry_transaction():
+        current_entries = _load_owned_servers_unlocked()
+        remaining_entries = [
+            current
+            for current in current_entries
+            if not any(current == completed for completed in removable)
+        ]
+        _save_owned_servers_unlocked(remaining_entries)
     if killed:
         time.sleep(1)
 
@@ -1013,6 +1411,11 @@ def _build_server_cmd(
                     + ", ".join(sorted(missing_diagnostic_fields))
                 )
             extra_cfg.update(saver_same_boundary_diagnostic)
+            # This probe validates the physical data path, not SAVER's victim
+            # ranking benefit. A deterministic LRU selector makes displacement
+            # reproducible while retaining the same connector, tiers, receipts
+            # and transfer implementation.
+            extra_cfg["policy_mode"] = "lru"
         kv_config = {
             "kv_connector": connector_name,
             "kv_connector_module_path": connector_module,
@@ -1079,6 +1482,11 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     model_path = _resolve_model_path(args)
     served_model_name = _served_model_name(args)
     mp = _model_params(args.model, model_params_yaml, model_path=model_path)
+    # Trace diagnostics size pressure after startup, outside
+    # ``_run_single_config``. Publish the served-model geometry here so both
+    # entry paths use the same authoritative KV block size.
+    set_model_params(args.model, mp)
+    args._resolved_model_params = dict(mp)
     if (
         bool(getattr(args, "service_gate_evidence", False))
         and getattr(args, "workload", None) == "partial_prefix"
@@ -1288,7 +1696,12 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
     proc._saver_mmap_cleanup_marker = str(
         runtime_root / "shared_mmap_cleanup.json"
     )
-    _register_owned_server(proc)
+    try:
+        _register_owned_server(proc, port=args.port)
+    except BaseException:
+        _abort_fresh_unregistered_server(proc, expected_command=cmd)
+        server_log_file.close()
+        raise
     t0 = time.perf_counter()
     startup_detected = False
     server_log: list[str] = []
@@ -1352,6 +1765,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
             server_log_file.close()
     t = threading.Thread(target=_drain_stdout, daemon=True, name="srv-stdout-drain")
     t.start()
+    proc._saver_stdout_drain_thread = t
 
     # Wait for actual HTTP readiness (health check with retry)
     import urllib.request
@@ -1934,6 +2348,7 @@ def _preflight_saver_same_boundary_tokenizer(
                 "saver-same-boundary selected exact pair token IDs disagree"
             )
     args._trace_token_lcp_verification = verification
+    args._saver_same_boundary_tokenizer = tokenizer
     args._saver_same_boundary_selected_prompt_tokens = {
         item["request_id"]: item for item in selected_evidence
     }
@@ -2535,12 +2950,78 @@ def _saver_same_boundary_diagnostic_chain(
             and event.get("pair_index") == gate.get("pair_index")
         ):
             conflicting_terminal_events.append((event, resolution))
+    binding_conflict_events: list[tuple[dict[str, Any], str]] = []
+    for event in events:
+        if (
+            event.get("event") != "diagnostic_candidate_binding_conflict"
+            or event.get("run_id") != expected_run_id
+        ):
+            continue
+        matches_request, resolution = _request_matches(event)
+        existing_identity = event.get("existing_identity")
+        if (
+            matches_request
+            and isinstance(existing_identity, dict)
+            and existing_identity.get("probe_nonce") == gate.get("probe_nonce")
+            and existing_identity.get("pair_nonce") == gate.get("pair_nonce")
+            and existing_identity.get("pair_index") == gate.get("pair_index")
+        ):
+            binding_conflict_events.append((event, resolution))
+
+    failed_adapter_attestations: list[tuple[dict[str, Any], str]] = []
+    for event in events:
+        if (
+            event.get("event") != "diagnostic_adapter_attested"
+            or event.get("run_id") != expected_run_id
+        ):
+            continue
+        matches_request, resolution = _request_matches(event)
+        if (
+            matches_request
+            and event.get("success") is False
+            and event.get("evidence_contract") == gate.get("schema")
+            and event.get("probe_nonce") == gate.get("probe_nonce")
+            and event.get("pair_nonce") == gate.get("pair_nonce")
+            and event.get("pair_index") == gate.get("pair_index")
+            and event.get("require_gpu_local_absent") is True
+        ):
+            failed_adapter_attestations.append((event, resolution))
+
+    failed_terminal_events: list[dict[str, Any]] = []
+    for source, failures in (
+        ("adapter_attestation", failed_adapter_attestations),
+        ("preload_gate_failure", conflicting_terminal_events),
+        ("candidate_binding_conflict", binding_conflict_events),
+    ):
+        for ordinal, (event, resolution) in enumerate(failures):
+            timestamp = event.get("timestamp_ns")
+            failed_terminal_events.append(
+                {
+                    "event": event,
+                    "resolution": resolution,
+                    "source": source,
+                    "ordinal": ordinal,
+                    "timestamp_ns": timestamp,
+                }
+            )
+    failed_terminal_events.sort(
+        key=lambda item: (
+            0,
+            item["timestamp_ns"],
+            item["source"],
+            item["ordinal"],
+        )
+        if _is_strict_int(item["timestamp_ns"], minimum=1)
+        else (1, 0, item["source"], item["ordinal"])
+    )
 
     stage_checks: dict[str, bool] = {
         "adapter_attested_exactly_one": adapter_once,
+        "adapter_attestation_failed_exactly_zero": not failed_adapter_attestations,
         "receipt_acquired_exactly_one": receipt_once,
         "preload_gate_passed_exactly_one": gate_once,
         "preload_gate_failed_exactly_zero": not conflicting_terminal_events,
+        "candidate_binding_conflict_exactly_zero": not binding_conflict_events,
         "receipt_transferred_exactly_one": transferred_once,
         "ssd_load_complete_linked_by_job_id_exactly_one": len(load_matches) == 1,
         "promotion_completed_exactly_one": promotion_once,
@@ -2710,6 +3191,21 @@ def _saver_same_boundary_diagnostic_chain(
             }
             for event, resolution in conflicting_terminal_events
         ],
+        "binding_conflict_events": [
+            {
+                "event": event,
+                "resolution": resolution,
+            }
+            for event, resolution in binding_conflict_events
+        ],
+        "failed_adapter_attestations": [
+            {
+                "event": event,
+                "resolution": resolution,
+            }
+            for event, resolution in failed_adapter_attestations
+        ],
+        "failed_terminal_events": failed_terminal_events,
         "checks": stage_checks,
     }
 
@@ -3409,7 +3905,75 @@ def _validate_saver_same_boundary_probe(
 def _saver_same_boundary_pressure_contract(
     args: argparse.Namespace,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Materialize the bounded tier-stress portion of one probe pair."""
+    """Build a bounded, pair-local displacement pool and capacity contract."""
+    selected_pair_index = getattr(
+        args, "_saver_same_boundary_selected_pair_index", None
+    )
+    if selected_pair_index not in {0, 1}:
+        raise ValueError(
+            "saver-same-boundary pressure requires one selected pair"
+        )
+    gpu_blocks = getattr(args, "_discovered_num_gpu_blocks", None)
+    if not _is_strict_int(gpu_blocks, minimum=1):
+        raise ValueError(
+            "saver-same-boundary pressure requires discovered GPU blocks"
+        )
+    block_tokens = int(getattr(args, "service_gate_block_tokens", 16))
+    model_params = getattr(args, "_resolved_model_params", None)
+    if not isinstance(model_params, dict):
+        model_path = _resolve_model_path(args)
+        model_params = _model_params(
+            str(args.model),
+            getattr(args, "_cfg", {}).get("model_params", {}),
+            model_path=model_path,
+        )
+    bytes_per_token = int(model_params.get("bytes_per_token", 0) or 0)
+    if bytes_per_token <= 0:
+        raise ValueError("saver-same-boundary KV geometry is unavailable")
+    block_bytes = bytes_per_token * block_tokens
+    cpu_capacity_blocks = int(
+        float(getattr(args, "lmcache_cpu_gb", 0.0)) * 1024**3
+    ) // block_bytes
+    ssd_capacity_blocks = int(
+        float(getattr(args, "saver_ssd_gb", 0.0)) * 1024**3
+    ) // block_bytes
+    if min(cpu_capacity_blocks, ssd_capacity_blocks) <= 0:
+        raise ValueError(
+            "saver-same-boundary CPU/SSD block capacity is unavailable"
+        )
+    prepared = getattr(args, "_trace_pair_diagnostic_input", None)
+    selected = prepared[0] if isinstance(prepared, tuple) and prepared else None
+    replay_offset = selected_pair_index * 2 + 1
+    if not isinstance(selected, list) or replay_offset >= len(selected):
+        raise ValueError(
+            "saver-same-boundary selected trace pair is unavailable"
+        )
+    replay = selected[replay_offset]
+    token_evidence = getattr(
+        args, "_saver_same_boundary_selected_prompt_tokens", {}
+    )
+    evidence = (
+        token_evidence.get(str(replay.get("request_id")))
+        if isinstance(token_evidence, dict)
+        else None
+    )
+    target_tokens = (
+        evidence.get("token_count") if isinstance(evidence, dict) else None
+    )
+    if not _is_strict_int(target_tokens, minimum=1):
+        raise ValueError(
+            "saver-same-boundary target tokenizer evidence is unavailable"
+        )
+    target_output_tokens = replay.get("output_tokens")
+    if not _is_strict_int(target_output_tokens, minimum=1):
+        raise ValueError(
+            "saver-same-boundary target output geometry is unavailable"
+        )
+    target_prefix_blocks = int(target_tokens) // block_tokens
+    target_occupancy_blocks = math.ceil(
+        (int(target_tokens) + int(target_output_tokens)) / block_tokens
+    )
+
     workload = _build_tier_stress_workload(
         model_id=str(args.model),
         gpu_util=float(args.gpu_memory_utilization),
@@ -3419,32 +3983,20 @@ def _saver_same_boundary_pressure_contract(
         gpu_blocks=getattr(args, "_num_gpu_blocks", None),
     )
     pressure: list[dict[str, Any]] = []
-    phase_contract: list[dict[str, Any]] = []
     for phase in workload.phases[2:-1]:
         prompts = list(phase.prompts)
         if not prompts:
             continue
-        phase_contract.append(
-            {
-                "name": phase.name,
-                "request_count": len(prompts),
-                "min_delay_s": phase.min_delay_s,
-                "prompt_sha256": [
-                    hashlib.sha256(str(prompt).encode("utf-8")).hexdigest()
-                    for prompt in prompts
-                ],
-            }
-        )
         for prompt in prompts:
             pressure.append(
                 {
-                    "phase": phase.name,
+                    # Generic tier-stress phase names imply placement that this
+                    # correctness probe has not yet observed. Use one neutral
+                    # displacement phase and let the gate prove placement.
+                    "phase": "displacement",
+                    "source_phase": phase.name,
                     "prompt": str(prompt),
-                    # WorkloadPhase.min_delay_s is applied before the phase,
-                    # not before every request in that phase.  The replay
-                    # builder retains this value and assigns it only to the
-                    # first request of the materialized phase below.
-                    "phase_min_delay_s": phase.min_delay_s,
+                    "phase_min_delay_s": 0.0,
                 }
             )
     if not pressure:
@@ -3453,48 +4005,145 @@ def _saver_same_boundary_pressure_contract(
     if output_tokens <= 0:
         raise ValueError("saver-same-boundary requires positive --output-len")
     return pressure, {
-        "schema": "saver.same-boundary-tier-stress-pressure.v1",
-        "workload": workload.name,
+        "schema": "saver.same-boundary-displacement-pressure.v2",
+        "source_workload": workload.name,
         "bounded": True,
-        "per_pair_request_count": len(pressure),
-        "pair_count": 2,
-        "total_pressure_request_count": len(pressure) * 2,
+        "pool_request_count": len(pressure),
+        "pair_count": 1,
         "context_len": int(args.context_len),
         "gpu_util": float(args.gpu_memory_utilization),
         "cpu_capacity_gb": float(getattr(args, "lmcache_cpu_gb", 0.032)),
-        "gpu_blocks": getattr(args, "_num_gpu_blocks", None),
+        "ssd_capacity_gb": float(getattr(args, "saver_ssd_gb", 0.0)),
+        "block_tokens": block_tokens,
+        "block_bytes": block_bytes,
+        "geometry_bytes_per_token": bytes_per_token,
+        "geometry_source": model_params.get("geometry_source"),
+        "gpu_capacity_blocks": int(gpu_blocks),
+        "cpu_capacity_blocks": cpu_capacity_blocks,
+        "ssd_capacity_blocks": ssd_capacity_blocks,
+        "target_prefix_blocks": target_prefix_blocks,
+        "target_occupancy_blocks": target_occupancy_blocks,
         "output_tokens": output_tokens,
         "primer_planned_delay_s": workload.phases[0].min_delay_s,
         "reference_planned_delay_s": workload.phases[1].min_delay_s,
         "candidate_planned_delay_s": workload.phases[-1].min_delay_s,
-        "phases": phase_contract,
+        "policy_mode": "lru",
+        "placement_authority": "gate_time_reclassification_and_receipt",
     }
 
 
 def _saver_same_boundary_pair_pressure(
-    pressure: list[dict[str, Any]], pair_index: int
+    pressure: list[dict[str, Any]],
+    pair_index: int,
+    *,
+    args: argparse.Namespace,
+    pressure_contract: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Make each pair's finite pressure working set content-distinct."""
+    """Select the shortest exact-token pressure prefix within the SSD budget."""
     prefix = f"[SAVER same-boundary pressure pair {pair_index:02d}]\n"
-    materialized = [
-        {
-            "phase": item["phase"],
-            "prompt": prefix + str(item["prompt"]),
-            "phase_min_delay_s": item.get("phase_min_delay_s", 0.0),
-        }
-        for item in pressure
+    tokenizer = getattr(args, "_saver_same_boundary_tokenizer", None)
+    if tokenizer is None or tokenizer is False:
+        raise ValueError(
+            "saver-same-boundary pressure tokenizer is unavailable"
+        )
+    block_tokens = int(pressure_contract["block_tokens"])
+    output_tokens = int(pressure_contract["output_tokens"])
+    encoded_pool: list[dict[str, Any]] = []
+    for item in pressure:
+        prompt = prefix + str(item["prompt"])
+        try:
+            token_ids = list(tokenizer.encode(prompt, add_special_tokens=False))
+        except Exception as exc:
+            raise ValueError(
+                "saver-same-boundary could not tokenize displacement pressure"
+            ) from exc
+        if not token_ids:
+            raise ValueError(
+                "saver-same-boundary displacement prompt is empty"
+            )
+        allocated_blocks = math.ceil(
+            (len(token_ids) + output_tokens) / block_tokens
+        )
+        encoded_pool.append(
+            {
+                "phase": "displacement",
+                "source_phase": item.get("source_phase"),
+                "prompt": prompt,
+                "phase_min_delay_s": item.get("phase_min_delay_s", 0.0),
+                "token_count": len(token_ids),
+                "allocated_blocks": allocated_blocks,
+            }
+        )
+    if not encoded_pool:
+        raise ValueError("saver-same-boundary displacement pool is empty")
+    request_safety_blocks = max(
+        item["allocated_blocks"] for item in encoded_pool
+    )
+    required_pressure_blocks = (
+        int(pressure_contract["gpu_capacity_blocks"])
+        + int(pressure_contract["cpu_capacity_blocks"])
+        + request_safety_blocks
+    )
+    conservative_ssd_blocks = (
+        int(pressure_contract["target_occupancy_blocks"])
+        + int(pressure_contract["cpu_capacity_blocks"])
+        + 2 * request_safety_blocks
+    )
+    if conservative_ssd_blocks > int(pressure_contract["ssd_capacity_blocks"]):
+        raise ValueError(
+            "saver-same-boundary displacement cannot preserve target in SSD "
+            "within the requested capacity"
+        )
+    materialized: list[dict[str, Any]] = []
+    pressure_blocks = 0
+    for item in encoded_pool:
+        materialized.append(item)
+        pressure_blocks += int(item["allocated_blocks"])
+        if pressure_blocks >= required_pressure_blocks:
+            break
+    if pressure_blocks < required_pressure_blocks:
+        raise ValueError(
+            "saver-same-boundary displacement pool cannot cross GPU and CPU"
+        )
+    backed_blocks_upper_bound = (
+        int(pressure_contract["target_occupancy_blocks"])
+        + max(
+            0,
+            pressure_blocks - int(pressure_contract["gpu_capacity_blocks"]),
+        )
+    )
+    if backed_blocks_upper_bound > int(pressure_contract["ssd_capacity_blocks"]):
+        raise ValueError(
+            "saver-same-boundary selected displacement exceeds SSD capacity"
+        )
+    prompt_hashes = [
+        hashlib.sha256(item["prompt"].encode("utf-8")).hexdigest()
+        for item in materialized
     ]
+    if len(set(prompt_hashes)) != len(prompt_hashes):
+        raise ValueError(
+            "saver-same-boundary displacement prompts are not content-distinct"
+        )
     return materialized, {
         "pair_index": pair_index,
         "prefix_sha256": hashlib.sha256(prefix.encode("utf-8")).hexdigest(),
-        "prompt_sha256": [
-            hashlib.sha256(item["prompt"].encode("utf-8")).hexdigest()
-            for item in materialized
-        ],
+        "prompt_sha256": prompt_hashes,
         "phases": [item["phase"] for item in materialized],
+        "source_phases": [item.get("source_phase") for item in materialized],
         "phase_min_delays_s": [
             item["phase_min_delay_s"] for item in materialized
         ],
+        "request_count": len(materialized),
+        "token_counts": [item["token_count"] for item in materialized],
+        "allocated_blocks": [
+            item["allocated_blocks"] for item in materialized
+        ],
+        "pressure_blocks": pressure_blocks,
+        "required_pressure_blocks": required_pressure_blocks,
+        "request_safety_blocks": request_safety_blocks,
+        "backed_blocks_upper_bound": backed_blocks_upper_bound,
+        "ssd_capacity_blocks": int(pressure_contract["ssd_capacity_blocks"]),
+        "budget_passed": True,
     }
 
 
@@ -3595,9 +4244,16 @@ async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]
                 ):
                     continue
                 pair_pressure, pair_pressure_contract = _saver_same_boundary_pair_pressure(
-                    pressure, stable_pair_index
+                    pressure,
+                    stable_pair_index,
+                    args=args,
+                    pressure_contract=pressure_contract,
                 )
                 pressure_contract["pairs"].append(pair_pressure_contract)
+                pressure_contract["per_pair_request_count"] = len(pair_pressure)
+                pressure_contract["total_pressure_request_count"] = len(
+                    pair_pressure
+                )
                 replays.extend(
                     [
                         {
@@ -3635,7 +4291,7 @@ async def _run_trace_pair_diagnostic(args: argparse.Namespace) -> dict[str, Any]
                             "request": {
                                 "request_id": None,
                                 "prompt": pressure_request["prompt"],
-                                "prompt_tokens": 0,
+                                "prompt_tokens": pressure_request["token_count"],
                                 "output_tokens": pressure_contract["output_tokens"],
                             },
                             "request_id": _saver_same_boundary_request_id(
@@ -3799,6 +4455,7 @@ async def _run_saver_same_boundary_pair_isolated_diagnostic(
             args._saver_same_boundary_pair_nonces = {
                 pair_index: args._saver_same_boundary_pair_nonce
             }
+            args._saver_same_boundary_pair_isolation = None
             diagnostic_config = _saver_same_boundary_pair_diagnostic_config(
                 args, pair_index
             )
@@ -3832,13 +4489,63 @@ async def _run_saver_same_boundary_pair_isolated_diagnostic(
                 }
                 args._saver_same_boundary_pair_isolation = pair_isolation
                 pending = await _run_trace_pair_diagnostic(args)
-                _terminate_owned_server(proc)
+                shutdown = _terminate_owned_server(proc)
                 proc = None
+                if not isinstance(shutdown, dict):
+                    shutdown = {
+                        "schema": "saver.owned-process-group-shutdown.v1",
+                        "available": False,
+                        "clean": True,
+                    }
+                pair_isolation["shutdown"] = shutdown
                 pair_result = _finalize_saver_same_boundary_diagnostic(args, pending)
+                if pair_result.get("pair_index") != pair_index:
+                    raise ValueError(
+                        "saver-same-boundary finalizer returned a mismatched pair index"
+                    )
+                pair_result.setdefault("checks", {})[
+                    "owned_process_group_shutdown_clean"
+                ] = shutdown.get("clean") is True
+                if shutdown.get("clean") is not True:
+                    pair_result["passed"] = False
+                    pair_result["failed_checks"] = list(
+                        dict.fromkeys(
+                            [
+                                *pair_result.get("failed_checks", []),
+                                "owned_process_group_shutdown_clean",
+                            ]
+                        )
+                    )
+                    validation = pair_result.get("validation")
+                    if isinstance(validation, dict):
+                        validation["exact_match"] = False
+                        same_boundary = validation.get(
+                            "same_boundary_correctness"
+                        )
+                        if isinstance(same_boundary, dict):
+                            same_boundary["passed"] = False
+                            same_boundary["checks"][
+                                "owned_process_group_shutdown_clean"
+                            ] = False
+                            same_boundary["failed_checks"] = list(
+                                dict.fromkeys(
+                                    [
+                                        *same_boundary.get(
+                                            "failed_checks", []
+                                        ),
+                                        "owned_process_group_shutdown_clean",
+                                    ]
+                                )
+                            )
                 pair_results.append(pair_result)
             except BaseException as exc:
                 if proc is not None:
-                    _terminate_owned_server(proc)
+                    shutdown = _terminate_owned_server(proc)
+                    pair_isolation = getattr(
+                        args, "_saver_same_boundary_pair_isolation", None
+                    )
+                    if isinstance(pair_isolation, dict):
+                        pair_isolation["shutdown"] = shutdown
                     proc = None
                 pair_results.append(
                     {
@@ -3904,6 +4611,52 @@ async def _run_saver_same_boundary_pair_isolated_diagnostic(
     available = len(pair_results) == 2 and all(
         result.get("available") is True for result in pair_results
     )
+    first_failed_pair: dict[str, Any] | None = None
+    for pair_result in pair_results:
+        if pair_result.get("passed") is True:
+            continue
+        failure_code = pair_result.get("failure_code")
+        for pair in pair_result.get("pairs", []):
+            if not isinstance(pair, dict):
+                continue
+            chain = pair.get("diagnostic_chain")
+            terminal_failures = (
+                chain.get("failed_terminal_events", [])
+                if isinstance(chain, dict)
+                else []
+            )
+            if not terminal_failures and isinstance(chain, dict):
+                # Preserve compatibility with previously materialized local
+                # diagnostic artifacts while new runs emit one time-sorted
+                # terminal sequence.
+                terminal_failures = [
+                    *chain.get("conflicting_terminal_events", []),
+                    *chain.get("binding_conflict_events", []),
+                ]
+            if terminal_failures and isinstance(terminal_failures[0], dict):
+                event = terminal_failures[0].get("event")
+                code = event.get("failure_code") if isinstance(event, dict) else None
+                if isinstance(code, str) and code:
+                    failure_code = code
+                else:
+                    failure_code = None
+            if isinstance(failure_code, str) and failure_code:
+                break
+        if not isinstance(failure_code, str) or not failure_code:
+            failure_code = (
+                "owned_process_group_shutdown_unclean"
+                if "owned_process_group_shutdown_clean"
+                in pair_result.get("failed_checks", [])
+                else pair_result.get("error_type") or "validation_failed"
+            )
+        first_failed_pair = {
+            "pair_index": pair_result.get("pair_index"),
+            "failure_code": failure_code,
+            "failed_checks": list(pair_result.get("failed_checks", [])),
+            "error_type": pair_result.get("error_type"),
+            "error": pair_result.get("error"),
+        }
+        break
     return {
         "schema": "saver.same-boundary-correctness-probe.v1",
         "diagnostic_only": True,
@@ -3950,6 +4703,7 @@ async def _run_saver_same_boundary_pair_isolated_diagnostic(
             if len(pair_results) == 1 and pair_results[0].get("passed") is not True
             else None
         ),
+        "first_failed_pair": first_failed_pair,
         "probe_nonce": getattr(args, "_saver_same_boundary_probe_nonce", None),
         "validation": {
             "exact_match": passed,
@@ -3982,6 +4736,24 @@ def _finalize_saver_same_boundary_diagnostic(
         and isinstance(initial_manifest, dict)
     ):
         raise ValueError("saver-same-boundary pending replay is incomplete")
+    expected_pair_indices = pending.get("expected_pair_indices")
+    if not (
+        isinstance(expected_pair_indices, list)
+        and len(expected_pair_indices) == 1
+        and _is_strict_int(expected_pair_indices[0], minimum=0)
+    ):
+        raise ValueError(
+            "saver-same-boundary isolated finalizer requires one exact pair index"
+        )
+    pair_index = int(expected_pair_indices[0])
+    pair_isolation = pending.get("pair_isolation")
+    if not (
+        isinstance(pair_isolation, dict)
+        and pair_isolation.get("pair_index") == pair_index
+    ):
+        raise ValueError(
+            "saver-same-boundary pair isolation identity does not match pending replay"
+        )
     trace_path = Path(trace_path_value)
     _complete_requests, final_manifest, trace_identity = (
         _verify_saver_same_boundary_trace_stability(args, trace_path)
@@ -4019,6 +4791,7 @@ def _finalize_saver_same_boundary_diagnostic(
         "performance_metrics": None,
         "connector_mode": args.connector_mode,
         "diagnostic_mode": "saver-same-boundary",
+        "pair_index": pair_index,
         "run_id": getattr(args, "_metrics_run_id", ""),
         "available": same_boundary["available"],
         "passed": same_boundary["passed"],
@@ -4026,7 +4799,7 @@ def _finalize_saver_same_boundary_diagnostic(
         "failed_checks": same_boundary["failed_checks"],
         "pairs": same_boundary["pairs"],
         "server_contract": server_contract,
-        "pair_isolation": pending.get("pair_isolation"),
+        "pair_isolation": pair_isolation,
         "pressure_contract": pending.get("pressure_contract"),
         "run_identity": same_boundary["run_identity"],
         "model_identity": {
@@ -5949,6 +6722,9 @@ def _finalize_run_artifacts(
         "runtime_root": str(runtime_root) if runtime_root is not None else None,
         "timestamp_ns": time.time_ns(),
     }
+    diagnostic_status = getattr(args, "_trace_pair_diagnostic_status", None)
+    if isinstance(diagnostic_status, dict):
+        run_status["trace_pair_diagnostic"] = diagnostic_status
     status_tmp = output_dir / "run_status.json.tmp"
     status_path = output_dir / "run_status.json"
     if status_path.exists():
@@ -6326,6 +7102,16 @@ def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
                 "saver-same-boundary rejects persistent --saver-ssd-root; "
                 "each diagnostic pair owns a fresh run-scoped SSD root"
             )
+        if getattr(args, "workload_gpu_blocks", None) is not None:
+            raise SystemExit(
+                "saver-same-boundary rejects --workload-gpu-blocks; "
+                "correctness pressure uses the server-discovered GPU capacity"
+            )
+        if getattr(args, "ablation", None) not in {None, ""}:
+            raise SystemExit(
+                "saver-same-boundary rejects --ablation; the diagnostic owns "
+                "its deterministic LRU policy contract"
+            )
         block_tokens = getattr(args, "service_gate_block_tokens", 16)
         if not _is_strict_int(block_tokens, minimum=1):
             raise SystemExit(
@@ -6341,6 +7127,8 @@ def _validate_trace_pair_diagnostic_args(args: argparse.Namespace) -> bool:
             "backing_mode": "eager",
             "store_admission_mode": "all",
             "metrics_mode": "diagnostic",
+            "policy_mode": "lru",
+            "policy_mode_reason": "diagnostic_deterministic_displacement",
             "ssd_capacity_gb": ssd_capacity,
             "block_tokens": block_tokens,
             "diagnostic_connector": {
@@ -6564,6 +7352,18 @@ def main():
             else:
                 proc = _start_server(args)
                 result = asyncio.run(_run_trace_pair_diagnostic(args))
+            args._trace_pair_diagnostic_status = {
+                "schema": result.get("schema"),
+                "diagnostic_mode": result.get("diagnostic_mode"),
+                "available": result.get("available"),
+                "passed": result.get("passed"),
+                "failed_checks": list(result.get("failed_checks", [])),
+                "stopped_before_pair_index": result.get(
+                    "stopped_before_pair_index"
+                ),
+                "first_failed_pair": result.get("first_failed_pair"),
+                "pair_isolation": result.get("pair_isolation"),
+            }
             result_path = _write_trace_pair_diagnostic_result(args, result)
             validation = result.get("validation", {})
             if validation.get("exact_match") is not True:
@@ -6573,8 +7373,17 @@ def main():
                     if isinstance(same_boundary, dict)
                     else validation.get("failed_predicates", [])
                 )
+                first_failed_pair = result.get("first_failed_pair")
+                root_cause = ""
+                if isinstance(first_failed_pair, dict):
+                    root_cause = (
+                        f"pair={first_failed_pair.get('pair_index')}, "
+                        f"failure_code={first_failed_pair.get('failure_code')}; "
+                    )
                 raise RuntimeError(
-                    "trace-pair diagnostic failed: " + ", ".join(failed)
+                    "trace-pair diagnostic failed: "
+                    + root_cause
+                    + ", ".join(failed)
                 )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             print(f"[bench] Result: {result_path}", flush=True)

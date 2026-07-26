@@ -1,6 +1,9 @@
 import asyncio
 import json
+import multiprocessing
 import sys
+import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -33,6 +36,212 @@ from src.integration.vllm.saver_workload import (
     build_tier_stress_workload,
     build_working_set_reuse_workload,
 )
+
+
+def _concurrent_owned_server_register_worker(
+    registry_path: str,
+    start_event,
+    ready_queue,
+    result_queue,
+    *,
+    pid: int,
+    delay_s: float,
+) -> None:
+    """Exercise the public registration path from a separate process."""
+    original_registry = saver_bench._OWNED_SERVER_REGISTRY
+    original_getpgid = saver_bench.os.getpgid
+    original_save = saver_bench._save_owned_servers_unlocked
+    original_psutil = sys.modules.get("psutil")
+
+    class FakeProcess:
+        def __init__(self, process_id: int):
+            self.pid = process_id
+
+        def cmdline(self) -> list[str]:
+            return [
+                "python",
+                "-m",
+                "vllm.entrypoints",
+                "--port",
+                str(19000 + self.pid),
+            ]
+
+        def create_time(self) -> float:
+            return float(self.pid)
+
+    try:
+        saver_bench._OWNED_SERVER_REGISTRY = Path(registry_path)
+        saver_bench.os.getpgid = lambda process_id: int(process_id)
+        sys.modules["psutil"] = SimpleNamespace(Process=FakeProcess)
+
+        def delayed_save(entries):
+            time.sleep(delay_s)
+            return original_save(entries)
+
+        saver_bench._save_owned_servers_unlocked = delayed_save
+        ready_queue.put(("ready", pid))
+        if not start_event.wait(timeout=10):
+            raise RuntimeError("concurrent registration start timed out")
+        proc = SimpleNamespace(pid=pid)
+        saver_bench._register_owned_server(proc, port=19000 + pid)
+        result_queue.put(("ok", pid))
+    except BaseException as exc:
+        result_queue.put(("error", pid, type(exc).__name__, str(exc)))
+    finally:
+        saver_bench._OWNED_SERVER_REGISTRY = original_registry
+        saver_bench.os.getpgid = original_getpgid
+        saver_bench._save_owned_servers_unlocked = original_save
+        if original_psutil is None:
+            sys.modules.pop("psutil", None)
+        else:
+            sys.modules["psutil"] = original_psutil
+
+
+def _concurrent_owned_server_unregister_worker(
+    registry_path: str,
+    start_event,
+    ready_queue,
+    result_queue,
+    *,
+    pid: int,
+    delay_s: float,
+) -> None:
+    """Exercise the public unregister path from a separate process."""
+    original_registry = saver_bench._OWNED_SERVER_REGISTRY
+    original_save = saver_bench._save_owned_servers_unlocked
+    try:
+        saver_bench._OWNED_SERVER_REGISTRY = Path(registry_path)
+
+        def delayed_save(entries):
+            time.sleep(delay_s)
+            return original_save(entries)
+
+        saver_bench._save_owned_servers_unlocked = delayed_save
+        ready_queue.put(("ready", pid))
+        if not start_event.wait(timeout=10):
+            raise RuntimeError("concurrent unregistration start timed out")
+        saver_bench._unregister_owned_server(pid)
+        result_queue.put(("ok", pid))
+    except BaseException as exc:
+        result_queue.put(("error", pid, type(exc).__name__, str(exc)))
+    finally:
+        saver_bench._OWNED_SERVER_REGISTRY = original_registry
+        saver_bench._save_owned_servers_unlocked = original_save
+
+
+def _run_owned_server_registry_workers(
+    workers,
+    *,
+    start_event,
+    ready_queue,
+    result_queue,
+):
+    """Run spawned registry workers without leaking them when setup fails."""
+    try:
+        for worker in workers:
+            worker.start()
+        for _ in workers:
+            assert ready_queue.get(timeout=15)[0] == "ready"
+        start_event.set()
+        for worker in workers:
+            worker.join(timeout=20)
+            assert not worker.is_alive(), "owned-server registry worker did not finish"
+            assert worker.exitcode == 0
+        results = [result_queue.get(timeout=5) for _ in workers]
+        assert all(result[0] == "ok" for result in results), results
+    finally:
+        start_event.set()
+        for worker in workers:
+            if worker.pid is not None:
+                if worker.is_alive():
+                    worker.terminate()
+                worker.join(timeout=5)
+        for queue in (ready_queue, result_queue):
+            queue.close()
+            queue.join_thread()
+
+
+class _RegistryNoSuchProcess(Exception):
+    pass
+
+
+class _RegistryAccessDenied(Exception):
+    pass
+
+
+class _RegistryTimeoutExpired(Exception):
+    pass
+
+
+class _FakeRegistryProcess:
+    def __init__(self, *, pid: int, created_at: float, command: list[str]):
+        self.pid = pid
+        self._created_at = created_at
+        self._command = command
+
+    def create_time(self) -> float:
+        return self._created_at
+
+    def cmdline(self) -> list[str]:
+        return list(self._command)
+
+    def children(self, *, recursive: bool) -> list[object]:
+        assert recursive is True
+        return []
+
+    def open_files(self) -> list[object]:
+        return []
+
+    def wait(self, *, timeout: float) -> None:
+        del timeout
+
+
+def _owned_server_registry_entry(
+    *,
+    pid: int,
+    command_port: int = 19000,
+    stored_port: int = 19000,
+    process_group: int | None = None,
+    command_sha256: str | None = None,
+) -> tuple[dict, _FakeRegistryProcess]:
+    command = [
+        "python",
+        "-m",
+        "vllm.entrypoints",
+        "--port",
+        str(command_port),
+    ]
+    created_at = 1234.5
+    process = _FakeRegistryProcess(
+        pid=pid,
+        created_at=created_at,
+        command=command,
+    )
+    digest = saver_bench.hashlib.sha256(
+        json.dumps(command, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return (
+        {
+            "pid": pid,
+            "create_time": created_at,
+            "process_group": pid if process_group is None else process_group,
+            "port": stored_port,
+            "command_sha256": digest if command_sha256 is None else command_sha256,
+            "repo_root": str(saver_bench._REPO_ROOT),
+            "owner_pid": saver_bench.os.getpid(),
+            "owner_create_time": created_at,
+        },
+        process,
+    )
+
+
+def _fake_registry_psutil(process_lookup):
+    return SimpleNamespace(
+        Process=process_lookup,
+        NoSuchProcess=_RegistryNoSuchProcess,
+        AccessDenied=_RegistryAccessDenied,
+        TimeoutExpired=_RegistryTimeoutExpired,
+    )
 
 
 def test_baseline_run_uses_runner_git_identity_without_connector_metrics():
@@ -1218,6 +1427,130 @@ def test_same_boundary_diagnostic_server_uses_public_adapter_and_gate_config(tmp
     )
     assert {key: extra[key] for key in diagnostic_config} == diagnostic_config
     assert extra["ssd_persistence_mode"] == "run"
+    assert extra["policy_mode"] == "lru"
+
+
+def test_start_server_registers_resolved_model_geometry_before_pressure(
+    tmp_path, monkeypatch
+):
+    geometry = {
+        "bytes_per_token": 147456,
+        "model_mib": 7600,
+        "geometry_source": "test",
+    }
+    registered = []
+    monkeypatch.setattr(saver_bench, "_cleanup_gpu", lambda: None)
+    monkeypatch.setattr(
+        saver_bench, "_model_params", lambda *_args, **_kwargs: geometry
+    )
+    monkeypatch.setattr(
+        saver_bench,
+        "set_model_params",
+        lambda model, params: registered.append((model, dict(params))),
+    )
+    monkeypatch.setattr(
+        saver_bench, "_capture_environment", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        saver_bench, "_build_server_cmd", lambda **_kwargs: ["fake-server"]
+    )
+    monkeypatch.setattr(
+        saver_bench.subprocess,
+        "Popen",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError("stop-before-launch")
+        ),
+    )
+    args = SimpleNamespace(
+        model="Qwen/Qwen3-4B",
+        model_path="/models/qwen3-4b",
+        served_model_name="qwen3-4b",
+        port=18910,
+        max_model_len=4096,
+        gpu_memory_utilization=0.65,
+        max_num_seqs=1,
+        connector_mode="saver-offload",
+        lmcache_cpu_gb=1.5,
+        wsl=False,
+        enable_prefix_caching=True,
+        runtime_parent=str(tmp_path),
+        _cfg={},
+    )
+
+    with pytest.raises(RuntimeError, match="stop-before-launch"):
+        saver_bench._start_server(args)
+
+    assert registered == [("Qwen/Qwen3-4B", geometry)]
+    assert args._resolved_model_params == geometry
+
+
+def test_start_server_registration_failure_reaps_fresh_process_group(
+    tmp_path, monkeypatch
+):
+    command = [
+        sys.executable,
+        "-c",
+        "import time; time.sleep(60)",
+        "vllm.entrypoints",
+        "--port",
+        "18910",
+    ]
+    spawned = []
+    real_popen = saver_bench.subprocess.Popen
+    monkeypatch.setattr(saver_bench, "_cleanup_gpu", lambda: None)
+    monkeypatch.setattr(
+        saver_bench,
+        "_model_params",
+        lambda *_args, **_kwargs: {
+            "bytes_per_token": 147456,
+            "model_mib": 7600,
+        },
+    )
+    monkeypatch.setattr(saver_bench, "set_model_params", lambda *_args: None)
+    monkeypatch.setattr(
+        saver_bench, "_capture_environment", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        saver_bench, "_build_server_cmd", lambda **_kwargs: command
+    )
+
+    def launch(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(saver_bench.subprocess, "Popen", launch)
+    monkeypatch.setattr(
+        saver_bench,
+        "_register_owned_server",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OSError("registry unavailable")
+        ),
+    )
+    args = SimpleNamespace(
+        model="Qwen/Qwen3-4B",
+        model_path="/models/qwen3-4b",
+        served_model_name="qwen3-4b",
+        port=18910,
+        max_model_len=4096,
+        gpu_memory_utilization=0.65,
+        max_num_seqs=1,
+        connector_mode="saver-offload",
+        lmcache_cpu_gb=1.5,
+        wsl=False,
+        enable_prefix_caching=True,
+        runtime_parent=str(tmp_path),
+        _cfg={},
+    )
+
+    with pytest.raises(OSError, match="registry unavailable"):
+        saver_bench._start_server(args)
+
+    server_processes = [
+        proc for proc in spawned if list(proc.args) == command
+    ]
+    assert len(server_processes) == 1
+    assert server_processes[0].poll() is not None
 
 
 def test_offload_run_scoped_ssd_and_kv_dtype_forwarding(tmp_path):
@@ -1547,6 +1880,15 @@ def test_failed_run_artifact_includes_raw_metrics_and_portable_manifest(tmp_path
         context_len=1024,
         gpu_memory_utilization=0.65,
         _runtime_root=str(runtime),
+        _trace_pair_diagnostic_status={
+            "schema": "saver.same-boundary-correctness-probe.v1",
+            "diagnostic_mode": "saver-same-boundary",
+            "passed": False,
+            "first_failed_pair": {
+                "pair_index": 0,
+                "failure_code": "not_ssd_only_same_boundary",
+            },
+        },
     )
 
     manifest = _finalize_run_artifacts(
@@ -1556,10 +1898,508 @@ def test_failed_run_artifact_includes_raw_metrics_and_portable_manifest(tmp_path
     status = json.loads((manifest.parent / "run_status.json").read_text())
     assert status["status"] == "failed"
     assert status["error_type"] == "RuntimeError"
+    assert status["trace_pair_diagnostic"]["first_failed_pair"] == {
+        "pair_index": 0,
+        "failure_code": "not_ssd_only_same_boundary",
+    }
     assert (manifest.parent / "raw_metrics" / "run.scheduler.p1.jsonl").is_file()
     entries = manifest.read_text(encoding="utf-8")
     assert "server.log" in entries
     assert "raw_metrics/run.scheduler.p1.jsonl" in entries
+
+
+def test_owned_server_teardown_reports_clean_and_forced_process_groups(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        saver_bench,
+        "_OWNED_SERVER_REGISTRY",
+        tmp_path / "owned-servers.json",
+    )
+    unregistered = saver_bench.subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    rejected = saver_bench._terminate_owned_server(
+        unregistered, timeout_s=0.01
+    )
+    try:
+        assert rejected["failure_code"] == "ownership_identity_unverified"
+        assert rejected["sigterm_sent"] is False
+        assert unregistered.poll() is None
+    finally:
+        unregistered.terminate()
+        unregistered.wait(timeout=2)
+
+    clean_command = [
+        sys.executable,
+        "-c",
+        "import time; time.sleep(60)",
+        "vllm.entrypoints",
+        "--port",
+        "18910",
+    ]
+    clean_proc = saver_bench.subprocess.Popen(
+        clean_command,
+        start_new_session=True,
+    )
+    registered = saver_bench._register_owned_server(
+        clean_proc, port=18910
+    )
+    assert saver_bench._validated_owned_server_identity(clean_proc) == registered
+    clean = saver_bench._terminate_owned_server(clean_proc, timeout_s=1.0)
+
+    assert clean["group_absent"] is True
+    assert clean["forced_kill"] is False
+    assert clean["clean"] is True
+
+    stubborn_command = [
+        sys.executable,
+        "-c",
+        (
+            "import signal,time;"
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+            "print('ready', flush=True);"
+            "time.sleep(60)"
+        ),
+        "vllm.entrypoints",
+        "--port",
+        "18911",
+    ]
+    stubborn_proc = saver_bench.subprocess.Popen(
+        stubborn_command,
+        stdout=saver_bench.subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    assert stubborn_proc.stdout.readline().strip() == "ready"
+    saver_bench._register_owned_server(stubborn_proc, port=18911)
+    forced = saver_bench._terminate_owned_server(
+        stubborn_proc, timeout_s=0.05
+    )
+
+    assert forced["group_absent"] is True
+    assert forced["forced_kill"] is True
+    assert forced["clean"] is False
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="the runner's cross-process registry lock is Linux-only",
+)
+def test_owned_server_registry_concurrent_registrations_keep_both_entries(
+    tmp_path,
+):
+    registry = tmp_path / "owned-servers.json"
+    context = multiprocessing.get_context("spawn")
+    start_event = context.Event()
+    ready_queue = context.Queue()
+    result_queue = context.Queue()
+    workers = [
+        context.Process(
+            target=_concurrent_owned_server_register_worker,
+            args=(
+                str(registry),
+                start_event,
+                ready_queue,
+                result_queue,
+            ),
+            kwargs={"pid": pid, "delay_s": 0.2},
+        )
+        for pid in (31001, 31002)
+    ]
+    _run_owned_server_registry_workers(
+        workers,
+        start_event=start_event,
+        ready_queue=ready_queue,
+        result_queue=result_queue,
+    )
+
+    entries = json.loads(registry.read_text(encoding="utf-8"))
+    assert sorted(entry["pid"] for entry in entries) == [31001, 31002]
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="the runner's cross-process registry lock is Linux-only",
+)
+def test_owned_server_registry_unregister_keeps_concurrently_registered_entry(
+    tmp_path,
+):
+    registry = tmp_path / "owned-servers.json"
+    registry.write_text(
+        json.dumps(
+            [
+                {"pid": 32001, "generation": "remove-me"},
+                {"pid": 32002, "generation": "keep-me"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    context = multiprocessing.get_context("spawn")
+    start_event = context.Event()
+    ready_queue = context.Queue()
+    result_queue = context.Queue()
+    workers = [
+        context.Process(
+            target=_concurrent_owned_server_unregister_worker,
+            args=(
+                str(registry),
+                start_event,
+                ready_queue,
+                result_queue,
+            ),
+            kwargs={"pid": 32001, "delay_s": 0.2},
+        ),
+        context.Process(
+            target=_concurrent_owned_server_register_worker,
+            args=(
+                str(registry),
+                start_event,
+                ready_queue,
+                result_queue,
+            ),
+            kwargs={"pid": 32003, "delay_s": 0.2},
+        ),
+    ]
+    _run_owned_server_registry_workers(
+        workers,
+        start_event=start_event,
+        ready_queue=ready_queue,
+        result_queue=result_queue,
+    )
+
+    entries = json.loads(registry.read_text(encoding="utf-8"))
+    assert sorted(entry["pid"] for entry in entries) == [32002, 32003]
+
+
+def test_owned_server_registry_failed_atomic_write_removes_temporary(
+    tmp_path, monkeypatch
+):
+    registry = tmp_path / "owned-servers.json"
+    monkeypatch.setattr(saver_bench, "_OWNED_SERVER_REGISTRY", registry)
+    monkeypatch.setattr(
+        saver_bench.os,
+        "replace",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OSError("simulated registry replace failure")
+        ),
+    )
+
+    with pytest.raises(OSError, match="simulated registry replace failure"):
+        saver_bench._save_owned_servers([{"pid": 33001}])
+
+    assert not list(tmp_path.glob(f".{registry.name}.*.tmp"))
+    assert not registry.exists()
+
+
+def test_owned_server_registry_missing_file_is_an_empty_ledger(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        saver_bench, "_OWNED_SERVER_REGISTRY", tmp_path / "owned-servers.json"
+    )
+
+    assert saver_bench._load_owned_servers() == []
+
+
+@pytest.mark.parametrize(
+    "contents", ["{not-json", json.dumps({"pid": 1}), json.dumps([1])]
+)
+def test_owned_server_registry_corruption_fails_closed_without_overwrite(
+    tmp_path, monkeypatch, contents
+):
+    registry = tmp_path / "owned-servers.json"
+    registry.write_text(contents, encoding="utf-8")
+    original = registry.read_bytes()
+    killpg_calls = []
+    monkeypatch.setattr(saver_bench, "_OWNED_SERVER_REGISTRY", registry)
+    monkeypatch.setattr(
+        saver_bench.os,
+        "killpg",
+        lambda *args: killpg_calls.append(args),
+    )
+
+    with pytest.raises((json.JSONDecodeError, ValueError)):
+        saver_bench._cleanup_gpu()
+    with pytest.raises((json.JSONDecodeError, ValueError)):
+        saver_bench._unregister_owned_server(1)
+
+    assert registry.read_bytes() == original
+    assert killpg_calls == []
+
+
+@pytest.mark.parametrize(
+    "contents", ["{not-json", json.dumps({"pid": 1}), json.dumps([1])]
+)
+def test_owned_server_registry_corruption_refuses_registration_without_overwrite(
+    tmp_path, monkeypatch, contents
+):
+    registry = tmp_path / "owned-servers.json"
+    registry.write_text(contents, encoding="utf-8")
+    original = registry.read_bytes()
+    _entry, process = _owned_server_registry_entry(pid=33501)
+    monkeypatch.setattr(saver_bench, "_OWNED_SERVER_REGISTRY", registry)
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        _fake_registry_psutil(lambda process_id: process),
+    )
+    monkeypatch.setattr(saver_bench.os, "getpgid", lambda process_id: process_id)
+
+    with pytest.raises((json.JSONDecodeError, ValueError)):
+        saver_bench._register_owned_server(
+            SimpleNamespace(pid=33501), port=19000
+        )
+
+    assert registry.read_bytes() == original
+
+
+def test_owned_server_registry_read_permission_error_fails_closed(
+    tmp_path, monkeypatch
+):
+    registry = tmp_path / "owned-servers.json"
+    original = b"[]"
+    registry.write_bytes(original)
+    original_read_text = Path.read_text
+    killpg_calls = []
+    monkeypatch.setattr(saver_bench, "_OWNED_SERVER_REGISTRY", registry)
+
+    def deny_registry_read(path, *args, **kwargs):
+        if path == registry:
+            raise PermissionError("simulated registry read denial")
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", deny_registry_read)
+    monkeypatch.setattr(
+        saver_bench.os,
+        "killpg",
+        lambda *args: killpg_calls.append(args),
+    )
+
+    with pytest.raises(PermissionError, match="simulated registry read denial"):
+        saver_bench._cleanup_gpu()
+    with pytest.raises(PermissionError, match="simulated registry read denial"):
+        saver_bench._unregister_owned_server(1)
+
+    assert registry.read_bytes() == original
+    assert killpg_calls == []
+
+
+@pytest.mark.parametrize("fault", ["digest", "port", "process_group"])
+def test_cleanup_gpu_retains_unverified_identity_without_signalling(
+    tmp_path, monkeypatch, fault
+):
+    options = {
+        "command_sha256": "not-the-live-command" if fault == "digest" else None,
+        "command_port": 19001 if fault == "port" else 19000,
+        "process_group": 34002 if fault == "process_group" else None,
+    }
+    entry, process = _owned_server_registry_entry(pid=34001, **options)
+    registry = tmp_path / "owned-servers.json"
+    registry.write_text(json.dumps([entry]), encoding="utf-8")
+    killpg_calls = []
+    monkeypatch.setattr(saver_bench, "_OWNED_SERVER_REGISTRY", registry)
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        _fake_registry_psutil(lambda process_id: process),
+    )
+    monkeypatch.setattr(saver_bench.os, "getpgid", lambda _pid: 34001)
+    monkeypatch.setattr(
+        saver_bench.os,
+        "killpg",
+        lambda *args: killpg_calls.append(args),
+    )
+
+    saver_bench._cleanup_gpu()
+
+    assert json.loads(registry.read_text(encoding="utf-8")) == [entry]
+    assert killpg_calls == []
+
+
+def test_cleanup_gpu_retains_malformed_owner_without_signalling(
+    tmp_path, monkeypatch
+):
+    entry, process = _owned_server_registry_entry(pid=34501)
+    entry["owner_pid"] = 0
+    registry = tmp_path / "owned-servers.json"
+    registry.write_text(json.dumps([entry]), encoding="utf-8")
+    killpg_calls = []
+    monkeypatch.setattr(saver_bench, "_OWNED_SERVER_REGISTRY", registry)
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        _fake_registry_psutil(lambda process_id: process),
+    )
+    monkeypatch.setattr(saver_bench.os, "getpgid", lambda _pid: 34501)
+    monkeypatch.setattr(
+        saver_bench.os,
+        "killpg",
+        lambda *args: killpg_calls.append(args),
+    )
+
+    saver_bench._cleanup_gpu()
+
+    assert json.loads(registry.read_text(encoding="utf-8")) == [entry]
+    assert killpg_calls == []
+
+
+def test_cleanup_gpu_retains_missing_leader_with_live_process_group(
+    tmp_path, monkeypatch
+):
+    entry, _process = _owned_server_registry_entry(pid=35001)
+    registry = tmp_path / "owned-servers.json"
+    registry.write_text(json.dumps([entry]), encoding="utf-8")
+    killpg_calls = []
+    monkeypatch.setattr(saver_bench, "_OWNED_SERVER_REGISTRY", registry)
+
+    def missing_process(_pid):
+        raise _RegistryNoSuchProcess("gone")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        _fake_registry_psutil(missing_process),
+    )
+    monkeypatch.setattr(
+        saver_bench.os,
+        "killpg",
+        lambda *args: killpg_calls.append(args),
+    )
+
+    saver_bench._cleanup_gpu()
+
+    assert json.loads(registry.read_text(encoding="utf-8")) == [entry]
+    assert killpg_calls == [(35001, 0)]
+
+
+def test_cleanup_gpu_removes_missing_leader_only_after_group_is_absent(
+    tmp_path, monkeypatch
+):
+    entry, _process = _owned_server_registry_entry(pid=35501)
+    registry = tmp_path / "owned-servers.json"
+    registry.write_text(json.dumps([entry]), encoding="utf-8")
+    killpg_calls = []
+    monkeypatch.setattr(saver_bench, "_OWNED_SERVER_REGISTRY", registry)
+
+    def missing_process(_pid):
+        raise _RegistryNoSuchProcess("gone")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        _fake_registry_psutil(missing_process),
+    )
+
+    def absent_group(process_group, signal_number):
+        killpg_calls.append((process_group, signal_number))
+        assert signal_number == 0
+        raise ProcessLookupError()
+
+    monkeypatch.setattr(saver_bench.os, "killpg", absent_group)
+
+    saver_bench._cleanup_gpu()
+
+    assert json.loads(registry.read_text(encoding="utf-8")) == []
+    assert killpg_calls == [(35501, 0)]
+
+
+def test_cleanup_gpu_removes_only_verified_absent_process_group(
+    tmp_path, monkeypatch
+):
+    entry, process = _owned_server_registry_entry(pid=36001)
+    registry = tmp_path / "owned-servers.json"
+    registry.write_text(json.dumps([entry]), encoding="utf-8")
+    killpg_calls = []
+    monkeypatch.setattr(saver_bench, "_OWNED_SERVER_REGISTRY", registry)
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        _fake_registry_psutil(lambda process_id: process),
+    )
+    monkeypatch.setattr(saver_bench.os, "getpgid", lambda _pid: 36001)
+
+    def group_signal(process_group, signal_number):
+        killpg_calls.append((process_group, signal_number))
+        if signal_number == 0:
+            raise ProcessLookupError()
+
+    monkeypatch.setattr(saver_bench.os, "killpg", group_signal)
+    monkeypatch.setattr(
+        saver_bench,
+        "_cleanup_owned_offload_mmaps",
+        lambda *_args, **_kwargs: None,
+    )
+
+    saver_bench._cleanup_gpu()
+
+    assert json.loads(registry.read_text(encoding="utf-8")) == []
+    assert killpg_calls == [(36001, saver_bench.signal.SIGTERM), (36001, 0)]
+
+
+def test_cleanup_gpu_retains_verified_entry_when_process_group_stays_alive(
+    tmp_path, monkeypatch
+):
+    entry, process = _owned_server_registry_entry(pid=37001)
+    registry = tmp_path / "owned-servers.json"
+    registry.write_text(json.dumps([entry]), encoding="utf-8")
+    killpg_calls = []
+    monkeypatch.setattr(saver_bench, "_OWNED_SERVER_REGISTRY", registry)
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        _fake_registry_psutil(lambda process_id: process),
+    )
+    monkeypatch.setattr(saver_bench.os, "getpgid", lambda _pid: 37001)
+
+    def group_signal(process_group, signal_number):
+        killpg_calls.append((process_group, signal_number))
+        if signal_number == saver_bench.signal.SIGKILL:
+            raise PermissionError("simulated kill failure")
+
+    monkeypatch.setattr(saver_bench.os, "killpg", group_signal)
+
+    saver_bench._cleanup_gpu()
+
+    assert json.loads(registry.read_text(encoding="utf-8")) == [entry]
+    assert killpg_calls == [
+        (37001, saver_bench.signal.SIGTERM),
+        (37001, 0),
+        (37001, saver_bench.signal.SIGKILL),
+    ]
+
+
+def test_cleanup_gpu_preserves_concurrent_same_pid_reregistration(
+    tmp_path, monkeypatch
+):
+    old_entry, process = _owned_server_registry_entry(pid=38001)
+    new_entry = dict(old_entry, create_time=9876.5, command_sha256="a" * 64)
+    registry = tmp_path / "owned-servers.json"
+    registry.write_text(json.dumps([old_entry]), encoding="utf-8")
+    monkeypatch.setattr(saver_bench, "_OWNED_SERVER_REGISTRY", registry)
+    monkeypatch.setitem(
+        sys.modules,
+        "psutil",
+        _fake_registry_psutil(lambda process_id: process),
+    )
+    monkeypatch.setattr(saver_bench.os, "getpgid", lambda _pid: 38001)
+
+    def group_signal(_process_group, signal_number):
+        if signal_number == 0:
+            saver_bench._save_owned_servers([old_entry, new_entry])
+            raise ProcessLookupError()
+
+    monkeypatch.setattr(saver_bench.os, "killpg", group_signal)
+    monkeypatch.setattr(
+        saver_bench,
+        "_cleanup_owned_offload_mmaps",
+        lambda *_args, **_kwargs: None,
+    )
+
+    saver_bench._cleanup_gpu()
+
+    assert json.loads(registry.read_text(encoding="utf-8")) == [new_entry]
 
 
 def test_finalize_moves_large_metrics_within_same_filesystem(tmp_path):

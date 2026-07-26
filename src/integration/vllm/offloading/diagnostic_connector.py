@@ -131,14 +131,22 @@ class SaverSameBoundaryOffloadingConnector(OffloadingConnector):
         request_id = str(getattr(request, "request_id", ""))
         try:
             contract = self._candidate_contract(request)
-            if contract is None:
-                return super().get_num_new_matched_tokens(
-                    request, num_computed_tokens
-                )
+        except Exception as exc:
+            # The request-provided contract did not authenticate itself against
+            # this server.  It must not contribute probe/pair identity to a
+            # diagnostic failure event.
+            manager.reject_diagnostic_candidate(
+                request_id=request_id,
+                reason=f"adapter_{type(exc).__name__}",
+            )
+            return 0, False
+        if contract is None:
+            return super().get_num_new_matched_tokens(request, num_computed_tokens)
+        try:
             local_tokens = _strict_int(
                 num_computed_tokens, "num_computed_tokens"
             )
-            manager.bind_diagnostic_candidate(
+            binding_active = manager.bind_diagnostic_candidate(
                 request_id=request_id,
                 schema=str(contract["schema"]),
                 probe_nonce=str(contract["probe_nonce"]),
@@ -147,10 +155,18 @@ class SaverSameBoundaryOffloadingConnector(OffloadingConnector):
                 gpu_local_tokens=local_tokens,
                 require_gpu_local_absent=True,
             )
+            # The real manager returns ``False`` only for an identical replay
+            # of a request that already reached a terminal diagnostic failure.
+            # Keep test doubles returning ``None`` compatible with the normal
+            # upstream path, but never re-enter upstream lookup for terminal
+            # same-boundary evidence.
+            if binding_active is False:
+                return 0, False
         except Exception as exc:
             manager.reject_diagnostic_candidate(
                 request_id=request_id,
                 reason=f"adapter_{type(exc).__name__}",
+                trusted_contract=contract,
             )
             return 0, False
         return super().get_num_new_matched_tokens(request, num_computed_tokens)

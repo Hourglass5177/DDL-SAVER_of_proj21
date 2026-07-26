@@ -1,7 +1,7 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-26，本轮文档更新前当前分支`gzy`、工作树干净；`gzy`、
-> `origin/gzy`、`develop`和`origin/develop`均为
+> 最后核对：2026-07-26，本轮修复起点`gzy`与`origin/gzy`均为
+> `ef16fc0562284862121242fd4e9a17314068a5aa`；`develop`与`origin/develop`均为
 > `d22b2a1551056c035ebdea86c00704e85e8ea52e`。same-boundary前置门禁代码检查点为
 > `d0ec06d`，本次原生停止点绑定`d22b2a1`；原生合并资格绑定`db87c70`，场景trace v3代码
 > 候选起点为`15e6b3b`。
@@ -388,6 +388,79 @@ pair、seed：
 seed的前提下可审计地闭合“完整目标prefix已离开CPU但仍在SSD”。完成聚焦测试与独立审计后，
 仍需新的明确云端执行指令才能再运行。
 
+### 3.15 same-boundary原生失败后的本地根因修复
+
+2026-07-26用户要求全面检修并允许联网学习相关论文/工程实现。本轮以`ef16fc0`为起点，
+没有上云、没有运行正式goodput、容量搜索、完整消融或最终矩阵，也没有修改vLLM源码、
+SSD/codec/schema或allocator。reader、tester、architect和auditor承担只读定位与复核，
+coder实现局部manager/adapter修复；Spark只做机械符号、路径和测试盘点，结论由高能力
+Agent与主Agent复核。
+
+根因及修复如下：
+
+- 原生失败不是输出错误，而是generic tier-stress在`policy_mode=saver`下既不能保证target
+  被CPU逐出，又可能过量消耗SSD。diagnostic-only路径现在固定`policy_mode=lru`，使用真实
+  tokenizer、服务端实际发现的GPU blocks和已解析模型KV geometry，按`G + C + F`选择最短
+  content-distinct displacement前缀；再以`T + C + 2F`保守上界和实际selected backed
+  blocks复核SSD预算。该数学只构造前提，不能替代物理证明；该模式拒绝
+  `--workload-gpu-blocks`和`--ablation`；
+- manager在任何wait、receipt、CPU reservation或SSD load前，对完整prefix进行同次
+  gate-time分类：GPU-local tokens、`scan.terminated`、CPU ready、pending、shared-flight、
+  secondary lookup-ready和absent。只有完整prefix来自唯一secondary，且SSD receipt在同锁
+  临界区覆盖全部key并取得read lease后才允许gate pass；receipt前不再把lookup-ready误称为
+  resident；
+- 相同scheduler callback在终态后幂等返回，不再进入上游lookup或生成次生
+  `adapter_ValueError`；身份漂移以独立冲突事件fail closed，首个失败原因单调保留；
+- 真实finalizer现在要求单一`expected_pair_indices`与pair isolation身份一致，并返回顶层
+  `pair_index`；顶层结果和`run_status`保留首个失败pair、内层failure code、failed checks
+  及两个pair runtime身份；
+- owned server关停从“只等父进程”改为验证完整runner-owned process group，记录SIGTERM、
+  是否升级SIGKILL、return code、stdout drain join和group absent。需要SIGKILL、drain未收敛
+  或group仍存在时pair失败并停止下一pair；不手工删除Python semaphore、不通配符清
+  `/dev/shm`，也不把单独的`resource_tracker`警告冒充SAVER泄漏；
+- owned-server registry的register/unregister使用跨进程事务锁和唯一原子临时文件；
+  cleanup只在repo/owner/PID/create-time/PGID/command digest/精确port身份完整一致后发信号，
+  并按exact snapshot identity删除。leader退出不等于process group消失；损坏账本、权限失败、
+  身份不明、信号失败或group仍存活都保留登记并fail closed；
+- diagnostic gate通过前，CPU-ready或missing lookup返回`None`，`prepare_load`另有硬拒绝，
+  防止vLLM在`on_schedule_end`前记入external tokens或提交load。raw汇总只在可信
+  run/request/probe/pair envelope内把adapter、preload gate与binding conflict失败按
+  `timestamp_ns`排序，保留真正首因并停止pair 1；无效请求合同不能伪造归属。
+
+本地验证（提交后在canonical handoff绑定准确commit）：
+
+```text
+python -m pytest tests/test_saver/test_saver_bench_model_args.py -q \
+  -k 'owned_server_registry or cleanup_gpu'
+20 passed, 110 deselected
+
+python -m pytest tests/test_saver/test_diagnostic_connector.py \
+  tests/test_saver/test_trace_pair_diagnostic.py -q
+87 passed
+
+python -m pytest tests/test_saver/test_diagnostic_connector.py \
+  tests/test_saver/test_offloading_policy.py \
+  tests/test_saver/test_offloading_ssd_tier.py \
+  tests/test_saver/test_trace_pair_diagnostic.py \
+  tests/test_saver/test_saver_bench_model_args.py -q
+385 passed
+
+python -m pytest tests/test_saver -q
+881 passed
+
+python scripts/check_module_boundaries.py
+module boundaries: passed
+python scripts/check_repository_hygiene.py
+repository hygiene: passed
+python -m compileall -q src experiments scripts tests/test_saver
+git diff --check
+```
+
+独立auditor最终结论为`NO-BLOCK`，没有剩余代码级安全性或正确性阻断。这些仍只是本地
+代码/合同回归，不是新的Qwen3-4B原生正例。`d22b2a1`失败工件仍是当前唯一原生事实；
+修复提交与推送闭合后，仍需用户新的明确云端执行指令才能从新tip创建clean detached
+worktree，运行一次两pair隔离的最小原生diagnostic。
+
 ## 4. 未完成与已知风险
 
 ### P0：本轮物理分叉校准阻断
@@ -468,10 +541,12 @@ diagnostic已因第二组没有SSD→GPU causal path而按合同停止。2026-07
 2026-07-26用户已把门禁点书面定义为scheduler内、SSD load/GPU transfer前；本地实现、
 346项组合聚焦回归、tester复核和auditor独立审计已在代码检查点`d0ec06d`闭合且不重做。
 `d22b2a1`上的唯一一次原生diagnostic已经因pair 0不满足SSD-only前提而按合同停止；pair 1
-没有启动。当前唯一任务是冻结失败工件并等待明确的局部修复指令。若继续，第一步只能在本地
-修复真实finalizer的`pair_index`汇总合同，并重新设计/观测既定资源内的pressure，使candidate
-前完整目标prefix已离开CPU但仍在SSD；先做聚焦正反例和独立审计，未经新的明确云端执行指令
-不得重跑。仍不增加容量、pair或seed，也不启动顺序平衡、SLO边界、正式goodput、容量搜索、
+没有启动。用户随后明确要求全面检修。本地已修复真实finalizer、错误归因、确定性且
+SSD-budget-aware的pressure、gate-time完整prefix分类、receipt覆盖、重复callback和owned
+process-group关停、registry事务/身份和失败首因归属合同，并完成聚焦、相关组合、881项
+全量、静态门禁和独立`NO-BLOCK`审计。当前唯一任务是提交、推送和canonical handoff闭合；
+未经新的明确云端执行指令不得重跑原生
+diagnostic。仍不增加容量、pair或seed，也不启动顺序平衡、SLO边界、正式goodput、容量搜索、
 完整消融或跨connector矩阵。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
