@@ -456,8 +456,9 @@ python -m compileall -q src experiments scripts tests/test_saver
 git diff --check
 ```
 
-独立auditor最终结论为`NO-BLOCK`，没有剩余代码级安全性或正确性阻断。这些仍只是本地
-代码/合同回归，不是新的Qwen3-4B原生正例。`d22b2a1`失败工件仍是当前唯一原生事实；
+本地代码检查点为`2c50190`。独立auditor最终结论为`NO-BLOCK`，没有剩余代码级安全性或
+正确性阻断。这些仍只是本地代码/合同回归，不是新的Qwen3-4B原生正例。
+`d22b2a1`失败工件仍是当前唯一原生事实；
 修复提交与推送闭合后，仍需用户新的明确云端执行指令才能从新tip创建clean detached
 worktree，运行一次两pair隔离的最小原生diagnostic。
 

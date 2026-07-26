@@ -765,7 +765,7 @@ compileall：passed
 git diff --check：passed
 ```
 
-独立auditor最终结论为`NO-BLOCK`，没有剩余代码级安全性或正确性阻断；准确修复commit在
-提交后补入本节。上述结果仍只是本地合同回归，不是新的Qwen3-4B原生正例。
+本地代码检查点为`2c50190`。独立auditor最终结论为`NO-BLOCK`，没有剩余代码级安全性或
+正确性阻断。上述结果仍只是本地合同回归，不是新的Qwen3-4B原生正例。
 `d22b2a1`失败工件继续作为唯一原生事实；提交、推送和handoff闭合后，仍须用户新的明确云端
 执行指令才能从新tip建立clean detached worktree，运行一次两pair隔离的最小原生diagnostic。
