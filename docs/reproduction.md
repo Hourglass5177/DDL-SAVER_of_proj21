@@ -125,14 +125,14 @@ APC `cached_tokens`、catalog命中或独立非零总量不能替代这些条件
 
 ### 3.4 MLT off/auto/on
 
-性能运行默认`--mlt-mode off`，使用vLLM native transfer；`auto/on`只在MLT专项资格或
-优化实验中显式指定。这样不会因为已知会回退的候选在每次服务启动时重复支付自测成本。
-
 相同单GPU、模型、GPU/CPU/SSD预算下依次运行：
 
 - `off`：native handler + `--require-offload-roundtrip`；
 - `auto`：能力、正确性和相对native门禁，三级/双向目标使用`--require-mlt-roundtrip`；
 - `on`：严格MLT功能，资格不满足必须启动失败，不能fallback冒充MLT。
+
+固定性能诊断必须显式传`--mlt-mode off`，避免默认值变化污染A/B；专项资格仍按
+`off/auto/on`三种模式分别运行。
 
 记录requested/effective engine、fallback reason、逻辑dtype、quant mode、page geometry、
 D2H/H2D完成事件和相对性能测量。canonical二维`torch.int8`可能只是字节页视图，不是FP8

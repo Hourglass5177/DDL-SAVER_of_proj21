@@ -137,7 +137,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self._manager: OffloadingManager | None = None
         self._scheduler_mmap: SharedOffloadRegion | None = None
         self._worker_handlers: Any | None = None
-        self.mlt_mode = str(self.extra_config.get("mlt_mode", "off")).lower()
+        self.mlt_mode = str(self.extra_config.get("mlt_mode", "auto")).lower()
         if self.mlt_mode not in {"auto", "on", "off"}:
             raise ValueError("mlt_mode must be one of: auto, on, off")
         if self.num_blocks < 1:

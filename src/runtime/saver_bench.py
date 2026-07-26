@@ -1252,7 +1252,7 @@ def _build_server_cmd(
     model_params: dict = None,
     runtime_root: str = "",
     enable_mlt: bool = False,
-    mlt_mode: str = "off",
+    mlt_mode: str = "auto",
     native_cpu_ops: str = "auto",
     disable_chunked_prefill: bool = False,
     enable_request_id_headers: bool = False,
@@ -1534,7 +1534,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         model_params=mp,
         runtime_root=str(runtime_root),
         enable_mlt=bool(getattr(args, "enable_mlt", False)),
-        mlt_mode=str(getattr(args, "mlt_mode", "off")),
+        mlt_mode=str(getattr(args, "mlt_mode", "auto")),
         native_cpu_ops=str(getattr(args, "native_cpu_ops", "auto")),
         disable_chunked_prefill=bool(
             getattr(args, "disable_chunked_prefill", False)
@@ -1658,7 +1658,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         "connector_mode": args.connector_mode,
         "workload": getattr(args, "workload", None),
         "enable_mlt": bool(getattr(args, "enable_mlt", False)),
-        "mlt_mode": str(getattr(args, "mlt_mode", "off")),
+        "mlt_mode": str(getattr(args, "mlt_mode", "auto")),
         "native_cpu_ops": str(getattr(args, "native_cpu_ops", "auto")),
         "mlt_staging_pool_mb": float(
             getattr(args, "mlt_staging_pool_mb", 64.0)
@@ -6893,8 +6893,8 @@ def _parse_args():
     p.add_argument("--enable-prefix-caching", action="store_true")
     p.add_argument("--enable-mlt", action="store_true",
                    help="Opt in to native MLT H2D+D2H after correctness qualification")
-    p.add_argument("--mlt-mode", choices=["auto", "on", "off"], default="off",
-                   help="MLT transfer policy for saver-offload (default: off)")
+    p.add_argument("--mlt-mode", choices=["auto", "on", "off"], default="auto",
+                   help="MLT transfer policy for saver-offload (default: auto)")
     p.add_argument(
         "--native-cpu-ops",
         choices=["auto", "on", "off"],

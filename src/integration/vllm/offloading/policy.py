@@ -142,9 +142,6 @@ class SAVERPolicyCoordinator:
         self._recompute_profiles: dict[str, _RecomputeProfile] = {}
         self._finished_requests = 0
         self._feature_stats: dict[str, dict[str, float]] = {}
-        self._metric_summary: OrderedDict[
-            tuple[str, tuple[tuple[str, Any], ...]], dict[str, Any]
-        ] = OrderedDict()
 
     @staticmethod
     def key_text(key: OffloadKey) -> str:
@@ -428,13 +425,8 @@ class SAVERPolicyCoordinator:
                 if key in self._states:
                     self.snapshot(key)
         self._finished_requests += 1
-        self.flush_metric_summary()
         if self.learning_enabled:
-            if (
-                getattr(self.metrics, "mode", "diagnostic") != "summary"
-                or self._finished_requests % 64 == 0
-            ):
-                self.emit_feature_summary()
+            self.emit_feature_summary()
         self._trim_states()
 
     def advance_step(self) -> None:
@@ -1174,7 +1166,6 @@ class SAVERPolicyCoordinator:
             )
 
     def reset(self) -> None:
-        self.flush_metric_summary()
         self.emit_feature_summary()
         self._states.clear()
         self._keys_by_text.clear()
@@ -1216,20 +1207,6 @@ class SAVERPolicyCoordinator:
         summary = self.feature_summary()
         if summary:
             self._record("policy_feature_summary", features=summary)
-
-    def flush_metric_summary(self) -> None:
-        """Emit bounded per-request aggregates for high-rate policy events."""
-        if self.metrics is None or not self._metric_summary:
-            return
-        pending = tuple(self._metric_summary.values())
-        self._metric_summary.clear()
-        for fields in pending:
-            payload = dict(fields)
-            event = str(payload.pop("event"))
-            unavailable = payload.get("unavailable_fields")
-            if isinstance(unavailable, tuple):
-                payload["unavailable_fields"] = list(unavailable)
-            self.metrics.record(event, **payload)
 
     def _accumulate(self, signals: PolicySignals) -> None:
         fields = (
@@ -1323,66 +1300,8 @@ class SAVERPolicyCoordinator:
         self._record("policy_decision", **fields)
 
     def _record(self, event: str, **fields: Any) -> None:
-        if self.metrics is None:
-            return
-        if getattr(self.metrics, "mode", "diagnostic") != "summary":
+        if self.metrics is not None:
             self.metrics.record(event, **fields)
-            return
-        if event == "policy_decision":
-            dimensions = {
-                "action": str(fields.get("action", "")),
-                "accepted": bool(fields.get("accepted", False)),
-                "target_tier": str(fields.get("target_tier", "none")),
-                "backing_tier": str(fields.get("backing_tier", "none")),
-                "reason": str(fields.get("reason", "")),
-                "unavailable_fields": tuple(fields.get("unavailable_fields", ())),
-            }
-            request_id = str(fields.get("request_id", "") or "")
-            if request_id:
-                dimensions["request_id"] = request_id
-            count = max(1, int(fields.get("decision_count", 1) or 1))
-            key = (event, tuple(dimensions.items()))
-            bucket = self._metric_summary.setdefault(
-                key,
-                {
-                    "event": event,
-                    **dimensions,
-                    "decision_count": 0,
-                    "logical_blocks": 0,
-                    "physical_blocks": 0,
-                    "batched": True,
-                },
-            )
-            bucket["decision_count"] += count
-            bucket["logical_blocks"] += max(
-                0, int(fields.get("logical_blocks", 0) or 0)
-            )
-            bucket["physical_blocks"] += max(
-                0, int(fields.get("physical_blocks", 0) or 0)
-            )
-            return
-        if event == "policy_feedback":
-            dimensions = {
-                "feedback": str(fields.get("feedback", "")),
-                "success": bool(fields.get("success", False)),
-            }
-            request_id = str(fields.get("request_id", "") or "")
-            if request_id:
-                dimensions["request_id"] = request_id
-            count = max(1, int(fields.get("event_count", 1) or 1))
-            key = (event, tuple(dimensions.items()))
-            bucket = self._metric_summary.setdefault(
-                key,
-                {
-                    "event": event,
-                    **dimensions,
-                    "event_count": 0,
-                    "batched": True,
-                },
-            )
-            bucket["event_count"] += count
-            return
-        self.metrics.record(event, **fields)
 
     def _weight_snapshot(self) -> dict[str, list[float]]:
         if self.eviction_engine is None:

@@ -103,11 +103,8 @@ primary admission    CPU replacement     SSD backing/load gate
 
 ## 5. 遥测与验收
 
-run-scoped JSONL 至少包含。`diagnostic`保留下面列出的逐事件字段和同步request身份；
-性能默认`summary`允许按`request_id + action/reason/target/backing`合并高频
-`policy_decision`，按`request_id + feedback`合并高频`policy_feedback`，省略逐key
-`score/recompute/load cost`明细，但必须保留`decision_count/event_count`，使总量和
-phase/state归属可无损展开。只有`diagnostic`工件可用于逐key策略审计：
+run-scoped JSONL 至少包含。汇总consumer兼容可选的`event_count`并按其展开逻辑反馈数，
+以便审计历史batched工件；当前producer仍逐事件记录策略decision/feedback：
 
 - `policy_decision`：action、accepted、target/backing tier、reason、`recompute_cost_us`、`load_cost_us`和不可用字段。内置adaptive引擎可将同一请求中由prefix预算确定的连续拒绝压缩为一条事件；此时必须写`batched=true`、`decision_count`、逻辑/物理block数及token范围，汇总和phase归属按`decision_count`展开。原始JSON行数不等于逻辑决策数。自定义策略不得被该快路径绕过。
 - `policy_feedback`：access、reuse、ghost hit、eviction 和 load result。

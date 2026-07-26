@@ -12,12 +12,12 @@ from src.saver.storage.base import Tier
 from src.integration.vllm.offloading.manager import SAVERTieringOffloadingManager
 
 
-def test_executor_load_priority_is_deterministic_with_store_workers_occupied():
+def test_executor_load_priority_is_deterministic_with_both_workers_occupied():
     for iteration in range(30):
         release = [threading.Event(), threading.Event()]
         started = [threading.Event(), threading.Event()]
         executor = DualPriorityBlockExecutor(
-            read_workers=2, write_workers=1, max_queued_tasks=2
+            read_workers=1, write_workers=1, max_queued_tasks=2
         )
         try:
             load_started, release_load = threading.Event(), threading.Event()
@@ -32,18 +32,14 @@ def test_executor_load_priority_is_deterministic_with_store_workers_occupied():
                 for index in range(2)
             ]
             assert all(event.wait(1) for event in started), iteration
-
-            def store_after_foreground_load():
-                assert load_started.is_set()
-                return "store"
-
-            queued_store = executor.submit("store", store_after_foreground_load)
+            queued_store = executor.submit("store", lambda: "store")
             queued_load = executor.submit(
                 "load",
                 lambda: (load_started.set(), release_load.wait(), "load")[-1],
             )
             release[0].set()
             assert load_started.wait(1), iteration
+            assert not queued_store.running() and not queued_store.done(), iteration
             release_load.set()
             assert queued_load.result(1) == "load", iteration
             release[1].set()
@@ -62,7 +58,7 @@ def test_executor_queue_full_and_cancel_are_observed_while_workers_are_occupied(
     started = [threading.Event(), threading.Event()]
     observed = []
     executor = DualPriorityBlockExecutor(
-        read_workers=2, write_workers=1, max_queued_tasks=2
+        read_workers=1, write_workers=1, max_queued_tasks=2
     )
     try:
         blockers = [
@@ -133,203 +129,6 @@ def test_executor_queued_cancel_immediately_releases_foreground_capacity():
     finally:
         release[0].set()
         release[1].set()
-        executor.shutdown()
-
-
-def test_executor_single_read_worker_preserves_store_progress_during_shutdown():
-    release_store = threading.Event()
-    store_started = threading.Event()
-    executor = DualPriorityBlockExecutor(
-        read_workers=1,
-        write_workers=1,
-        max_queued_tasks=1,
-        read_idle_grace_s=0,
-    )
-
-    def blocking_store():
-        assert "-write-" in threading.current_thread().name
-        store_started.set()
-        release_store.wait()
-        return "blocking-store"
-
-    try:
-        blocking = executor.submit("store", blocking_store)
-        assert store_started.wait(1)
-        queued = executor.submit("store", lambda: "queued-store")
-        executor.shutdown(wait=False)
-        with pytest.raises(RuntimeError, match="shutting down"):
-            executor.submit("load", lambda: None)
-        release_store.set()
-        assert blocking.result(1) == "blocking-store"
-        assert queued.result(1) == "queued-store"
-        executor.shutdown()
-    finally:
-        release_store.set()
-        executor.shutdown()
-
-
-def test_executor_canceled_read_store_releases_its_reserved_helper_slot():
-    release_read_store = threading.Event()
-    release_write_store = threading.Event()
-    release_fresh_store = threading.Event()
-    read_store_started = threading.Event()
-    write_store_started = threading.Event()
-    fresh_store_started = threading.Event()
-    executor = DualPriorityBlockExecutor(
-        read_workers=2,
-        write_workers=1,
-        max_queued_tasks=2,
-        read_idle_grace_s=0,
-    )
-
-    def running_store():
-        if "-read-" in threading.current_thread().name:
-            read_store_started.set()
-            release_read_store.wait()
-            return "read-store"
-        write_store_started.set()
-        release_write_store.wait()
-        return "write-store"
-
-    def fresh_store():
-        assert "-read-" in threading.current_thread().name
-        fresh_store_started.set()
-        release_fresh_store.wait()
-        return "fresh-store"
-
-    try:
-        blockers = [executor.submit("store", running_store) for _ in range(2)]
-        assert read_store_started.wait(1)
-        assert write_store_started.wait(1)
-        canceled = executor.submit("store", lambda: pytest.fail("canceled store ran"), job_id=9)
-        assert executor.cancel(9) is CancelDisposition.QUEUED_CANCELED
-        assert canceled.cancelled()
-        release_read_store.set()
-        fresh = executor.submit("store", fresh_store)
-        assert fresh_store_started.wait(1)
-        release_fresh_store.set()
-        release_write_store.set()
-        assert fresh.result(1) == "fresh-store"
-        assert {blocker.result(1) for blocker in blockers} == {
-            "read-store",
-            "write-store",
-        }
-    finally:
-        release_read_store.set()
-        release_write_store.set()
-        release_fresh_store.set()
-        executor.shutdown()
-
-
-def test_executor_reserves_a_read_worker_when_stores_are_running_and_queued():
-    release_read_store = threading.Event()
-    release_write_store = threading.Event()
-    release_queued_store = threading.Event()
-    release_load = threading.Event()
-    read_store_started = threading.Event()
-    write_store_started = threading.Event()
-    queued_store_started = threading.Event()
-    load_started = threading.Event()
-    executor = DualPriorityBlockExecutor(
-        read_workers=2,
-        write_workers=1,
-        max_queued_tasks=2,
-        read_idle_grace_s=0,
-    )
-
-    def running_store():
-        if "-read-" in threading.current_thread().name:
-            read_store_started.set()
-            release_read_store.wait()
-            return "read-store"
-        write_store_started.set()
-        release_write_store.wait()
-        return "write-store"
-
-    try:
-        running_stores = [executor.submit("store", running_store) for _ in range(2)]
-        assert read_store_started.wait(1)
-        assert write_store_started.wait(1)
-        queued_store = executor.submit(
-            "store",
-            lambda: (
-                queued_store_started.set(),
-                release_queued_store.wait(),
-                "queued-store",
-            )[-1],
-        )
-        load = executor.submit(
-            "load",
-            lambda: (load_started.set(), release_load.wait(), "load")[-1],
-        )
-        assert load_started.wait(1)
-        assert not queued_store_started.is_set()
-        assert not queued_store.running() and not queued_store.done()
-        release_load.set()
-        assert load.result(1) == "load"
-        release_read_store.set()
-        release_write_store.set()
-        release_queued_store.set()
-        assert {store.result(1) for store in running_stores} == {
-            "read-store",
-            "write-store",
-        }
-        assert queued_store.result(1) == "queued-store"
-    finally:
-        release_read_store.set()
-        release_write_store.set()
-        release_queued_store.set()
-        release_load.set()
-        executor.shutdown()
-
-
-def test_executor_write_worker_eventually_runs_store_during_sustained_loads():
-    release_read_load = threading.Event()
-    release_write_load = threading.Event()
-    release_store = threading.Event()
-    read_load_started = threading.Event()
-    write_load_started = threading.Event()
-    store_started = threading.Event()
-    executor = DualPriorityBlockExecutor(
-        read_workers=1,
-        write_workers=1,
-        max_queued_tasks=4,
-        max_load_burst=2,
-    )
-
-    def occupied_load():
-        if "-read-" in threading.current_thread().name:
-            read_load_started.set()
-            release_read_load.wait()
-            return "read-load"
-        write_load_started.set()
-        release_write_load.wait()
-        return "write-load"
-
-    def store_after_burst():
-        assert "-write-" in threading.current_thread().name
-        store_started.set()
-        release_store.wait()
-        return "store"
-
-    try:
-        initial_loads = [executor.submit("load", occupied_load) for _ in range(2)]
-        assert read_load_started.wait(1)
-        assert write_load_started.wait(1)
-        store = executor.submit("store", store_after_burst)
-        queued_loads = [executor.submit("load", lambda: "load") for _ in range(3)]
-        release_write_load.set()
-        assert store_started.wait(1)
-        assert all(not load.done() for load in queued_loads)
-        release_store.set()
-        release_read_load.set()
-        assert {load.result(1) for load in initial_loads} == {"read-load", "write-load"}
-        assert store.result(1) == "store"
-        assert [load.result(1) for load in queued_loads] == ["load"] * 3
-    finally:
-        release_read_load.set()
-        release_write_load.set()
-        release_store.set()
         executor.shutdown()
 
 

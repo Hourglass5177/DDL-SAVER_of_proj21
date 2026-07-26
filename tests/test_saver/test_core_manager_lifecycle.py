@@ -121,28 +121,6 @@ class _Secondary:
         return {"pending_read_jobs": 0, "max_pending_read_jobs": 2}
 
 
-class _PlanStateSecondary(_Secondary):
-    def __init__(self, states):
-        super().__init__(key for key, state in states.items() if state is True)
-        self.states = states
-        self.plan_lookup_calls = []
-
-    def lookup_for_plan(self, key, _context):
-        self.plan_lookup_calls.append(key)
-        return self.states.get(key, False)
-
-
-class _BatchPlanStateSecondary(_PlanStateSecondary):
-    def __init__(self, states):
-        super().__init__(states)
-        self.batch_lookup_calls = []
-
-    def lookup_many_for_plan(self, keys, context):
-        keys = list(keys)
-        self.batch_lookup_calls.append((keys, context.req_id))
-        return {key: self.states.get(key, False) for key in keys}
-
-
 def _manager(primary, secondary, *, partial=True):
     manager = object.__new__(SAVERTieringOffloadingManager)
     manager.primary_tier = primary
@@ -272,48 +250,6 @@ def test_same_key_shared_flight_submits_once_and_converges_for_all_consumers(suc
         assert primary.state[key] is True
     else:
         assert {"producer", "consumer"} <= manager._promotion_bypass
-        assert primary.lookup(key, ReqContext("after-failed-load")) is False
+        assert key not in primary.state
     _assert_empty(manager)
     assert primary.pins[key] == 0
-
-
-@pytest.mark.parametrize("batch", [False, True])
-def test_final_promotion_revalidation_batches_when_available_and_preserves_states(batch):
-    keys = [_key(6), _key(7), _key(8)]
-    states = {keys[0]: True, keys[1]: None, keys[2]: False}
-    tier = (
-        _BatchPlanStateSecondary(states)
-        if batch
-        else _PlanStateSecondary(states)
-    )
-    manager = _manager(_Primary(3), tier)
-    ready, missing, dependencies, pending, absent = manager._reclassify_promotion_prefix(
-        _scan("revalidate", keys, tier), set(keys)
-    )
-    assert ready == set()
-    assert missing == {tier: [keys[0]]}
-    assert dependencies == {}
-    assert pending == {keys[1]}
-    assert absent == {keys[2]}
-    if batch:
-        assert tier.batch_lookup_calls == [(keys, "revalidate")]
-        assert tier.plan_lookup_calls == []
-    else:
-        assert tier.plan_lookup_calls == keys
-
-
-def test_batch_revalidation_skips_lower_tier_after_an_earlier_hit():
-    keys = [_key(9), _key(10)]
-    first = _BatchPlanStateSecondary({keys[0]: True, keys[1]: False})
-    second = _BatchPlanStateSecondary({keys[0]: True, keys[1]: True})
-    manager = _manager(_Primary(2), first)
-    manager.secondary_tiers = [first, second]
-    _ready, missing, _dependencies, _pending, _absent = (
-        manager._reclassify_promotion_prefix(
-            _scan("tier-order", keys, first),
-            set(keys),
-        )
-    )
-    assert missing == {first: [keys[0]], second: [keys[1]]}
-    assert first.batch_lookup_calls == [(keys, "tier-order")]
-    assert second.batch_lookup_calls == [([keys[1]], "tier-order")]

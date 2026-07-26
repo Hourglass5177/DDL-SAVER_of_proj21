@@ -104,71 +104,6 @@ def test_run_mode_is_ephemeral_across_restart_and_duplicate_store_is_idempotent(
         restarted.shutdown()
 
 
-def test_run_multiblock_loads_directly_to_primary_and_cancellation_stays_unpublished(
-    tmp_path, monkeypatch
-):
-    rows = np.arange(5 * 96, dtype=np.uint8).reshape(5, 96)
-    keys = [_key(34), _key(35)]
-    expected = rows[[0, 1]].copy()
-    tier = _tier(tmp_path, rows, persistence="run")
-    events = []
-    tier._metrics = SimpleNamespace(
-        record=lambda event, **fields: events.append((event, fields)),
-        flush=lambda: None,
-    )
-    try:
-        tier.submit_store(
-            JobMetadata(1, keys, np.array([0, 1]), False, ReqContext("store"))
-        )
-        assert _finished(tier, 1).success
-        rows[[3, 4]].fill(0)
-
-        def forbid_load_staging(_size):
-            raise AssertionError("run load must not allocate staging")
-
-        monkeypatch.setattr(tier, "_allocate_load_staging", forbid_load_staging)
-        tier.submit_load(
-            JobMetadata(2, keys, np.array([3, 4]), True, ReqContext("load"))
-        )
-        assert _finished(tier, 2).success
-        np.testing.assert_array_equal(rows[[3, 4]], expected)
-        load_event = next(
-            fields for event, fields in events if event == "ssd_load_complete"
-        )
-        assert load_event["cpu_commit_us"] == 0.0
-
-        tier._fault_injector = SSDFaultInjector("cancel_before_load_commit")
-        tier.submit_load(
-            JobMetadata(3, keys, np.array([3, 4]), True, ReqContext("cancel"))
-        )
-        assert not _finished(tier, 3).success
-        stats = tier.stats()
-        assert stats["pending_read_jobs"] == stats["active_key_ref_count"] == 0
-    finally:
-        tier.shutdown()
-
-
-def test_restart_load_staging_allocation_failure_is_not_a_direct_primary_load(
-    tmp_path, monkeypatch
-):
-    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
-    key, before = _key(36), rows[2].copy()
-    writer = _tier(tmp_path, rows)
-    writer.submit_store(_job(1, key, 0)); assert _finished(writer, 1).success; writer.shutdown()
-    reader = _tier(tmp_path, rows)
-    try:
-        def fail_staging(_size):
-            raise MemoryError("injected restart staging allocation failure")
-
-        monkeypatch.setattr(reader, "_allocate_load_staging", fail_staging)
-        reader.submit_load(_job(2, key, 2, load=True))
-        assert not _finished(reader, 2).success
-        np.testing.assert_array_equal(rows[2], before)
-        assert reader.stats()["active_key_ref_count"] == 0
-    finally:
-        reader.shutdown()
-
-
 @pytest.mark.parametrize(
     ("persistence", "error"),
     [
@@ -197,30 +132,6 @@ def test_load_submission_exception_releases_active_keys_and_read_budget(
         assert stats["pending_read_jobs"] == 0
         assert stats["pending_read_bytes"] == 0
         assert stats["active_key_ref_count"] == 0
-    finally:
-        tier.shutdown()
-
-
-def test_batch_plan_lookup_preserves_each_catalog_and_coordinator_effect(tmp_path):
-    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
-    keys = [_key(37), _key(38)]
-    tier = _tier(tmp_path, rows, persistence="run")
-    try:
-        tier.submit_store(
-            JobMetadata(1, keys, np.array([0, 1]), False, ReqContext("store"))
-        )
-        assert _finished(tier, 1).success
-        observed, absent = [], []
-        tier._coordinator = SimpleNamespace(
-            observe_ssd_resident=lambda key: observed.append(key),
-            mark_ssd_absent=lambda key: absent.append(key),
-        )
-        missing = _key(39)
-        result = tier.lookup_many_for_plan([keys[0], missing, keys[1]])
-        assert result == {keys[0]: True, missing: False, keys[1]: True}
-        assert observed == [keys[0], keys[1]]
-        assert absent == [missing]
-        assert set(tier._pending_access_ns) == set(tier._catalog)
     finally:
         tier.shutdown()
 

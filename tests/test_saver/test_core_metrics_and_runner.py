@@ -9,7 +9,6 @@ import pytest
 
 import src.runtime.saver_bench as saver_bench
 from src.integration.vllm.offloading.metrics import OffloadMetrics, aggregate_metrics
-from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
 from src.runtime.adaptive_metrics import _policy_events_by_phase
 
 
@@ -56,33 +55,15 @@ def test_metrics_expand_batched_policy_decision_and_feedback_counts(tmp_path):
     assert result["policy_feedback"]["reuse"] == 3
 
 
-def test_summary_policy_events_keep_request_identity_for_phase_attribution(tmp_path):
-    metrics = OffloadMetrics(
-        str(tmp_path),
-        "run",
-        "scheduler",
-        mode="summary",
+def test_adaptive_metrics_expand_policy_feedback_event_count(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
+    metrics.record(
+        "policy_feedback",
+        request_id="request-a",
+        feedback="reuse",
+        success=True,
+        event_count=3,
     )
-    coordinator = SAVERPolicyCoordinator(block_tokens=16, metrics=metrics)
-    for _ in range(2):
-        coordinator._record(
-            "policy_decision",
-            request_id="request-a",
-            action="load",
-            accepted=True,
-            target_tier="GPU",
-            backing_tier="none",
-            reason="accepted",
-            unavailable_fields=[],
-        )
-    for _ in range(3):
-        coordinator._record(
-            "policy_feedback",
-            request_id="request-a",
-            feedback="reuse",
-            success=True,
-        )
-    coordinator.flush_metric_summary()
     metrics.flush()
     result = _policy_events_by_phase(
         str(tmp_path),
@@ -97,10 +78,9 @@ def test_summary_policy_events_keep_request_identity_for_phase_attribution(tmp_p
             }
         ],
     )
-    assert result["assigned_event_count"] == 2
-    assert result["unassigned_event_count"] == 0
+    assert result["assigned_event_count"] == 1
+    assert result["request_scoped_action_event_count"] == 3
     assert result["by_phase"]["reuse"]["event_counts"] == {
-        "policy_decision": 2,
         "policy_feedback": 3,
     }
 
@@ -124,14 +104,6 @@ def test_baseline_and_lmcache_server_commands_preserve_identity_and_metrics_cont
     extra = config["kv_connector_extra_config"]
     assert extra["lmcache.internal_api_server_enabled"] is True
     assert extra["lmcache.internal_api_server_host"] == "127.0.0.1"
-
-
-def test_saver_performance_default_uses_native_transfer_and_summary_metrics():
-    command = saver_bench._build_server_cmd(**_server_kwargs("saver-offload"))
-    config = json.loads(command[command.index("--kv-transfer-config") + 1])
-    extra = config["kv_connector_extra_config"]
-    assert extra["mlt_mode"] == "off"
-    assert extra["metrics_mode"] == "summary"
 
 
 @pytest.mark.parametrize("workload, enabled", [("shared_flight", False), ("partial_prefix", False), ("shared_flight", True)])

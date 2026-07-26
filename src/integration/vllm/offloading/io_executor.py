@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import math
 import threading
-import time
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -33,13 +31,10 @@ class _Task:
 class DualPriorityBlockExecutor:
     """Bounded dual queue with global foreground-load priority.
 
-    Read workers are reserved for foreground loads.  Write workers help drain
-    loads, while read workers may help stores only after an idle grace period
-    and never consume every read slot.  This leaves at least one read worker
-    available when a load arrives behind running background stores.  A finite
-    global load burst lets queued stores make progress under sustained load.
-
-    Already running stores are never interrupted.
+    The read/write counts size and name the shared worker pool for configuration
+    compatibility.  Every idle worker drains queued loads before starting
+    another background store, subject to a finite load burst.  Already running
+    stores are never interrupted.
     """
 
     def __init__(
@@ -49,7 +44,6 @@ class DualPriorityBlockExecutor:
         write_workers: int,
         max_queued_tasks: int,
         max_load_burst: int = 16,
-        read_idle_grace_s: float = 0.01,
         name: str = "saver-ssd",
     ) -> None:
         if read_workers < 1 or write_workers < 1:
@@ -58,16 +52,11 @@ class DualPriorityBlockExecutor:
             raise ValueError("max_queued_tasks must be positive")
         if max_load_burst < 1:
             raise ValueError("max_load_burst must be positive")
-        if not math.isfinite(read_idle_grace_s) or read_idle_grace_s < 0:
-            raise ValueError("read_idle_grace_s must be a finite non-negative value")
         self._condition = threading.Condition()
         self._load_queue: deque[_Task] = deque()
         self._store_queue: deque[_Task] = deque()
         self._max_queued_tasks = int(max_queued_tasks)
         self._max_load_burst = int(max_load_burst)
-        self._read_idle_grace_s = float(read_idle_grace_s)
-        self._max_read_store_workers = max(read_workers - 1, 0)
-        self._read_store_workers = 0
         self._load_dispatch_streak = 0
         self._job_futures: dict[int, set[Future[Any]]] = {}
         self._closing = False
@@ -87,7 +76,7 @@ class DualPriorityBlockExecutor:
     ) -> None:
         thread = threading.Thread(
             target=self._worker,
-            args=(role, prefer_load),
+            args=(prefer_load,),
             name=f"{name}-{role}-{index}",
             daemon=True,
         )
@@ -194,54 +183,32 @@ class DualPriorityBlockExecutor:
                 and self.queued_tasks + task_count <= self._max_queued_tasks
             )
 
-    def _worker(self, role: str, prefer_load: bool) -> None:
-        del prefer_load  # Kept for worker creation compatibility and naming.
-        read_idle_since: float | None = None
+    def _worker(self, prefer_load: bool) -> None:
+        del prefer_load  # Worker roles size the pool; dequeue priority is global.
         while True:
-            is_read_store = False
             with self._condition:
-                while True:
-                    if self._load_queue:
-                        read_idle_since = None
-                        if (
-                            role == "read"
-                            or not self._store_queue
-                            or self._load_dispatch_streak < self._max_load_burst
-                        ):
-                            task = self._load_queue.popleft()
-                            self._load_dispatch_streak += 1
-                            break
-
-                    if role == "write" and self._store_queue:
-                        task = self._store_queue.popleft()
-                        self._load_dispatch_streak = 0
-                        break
-
-                    if role == "read" and self._store_queue:
-                        if read_idle_since is None:
-                            read_idle_since = time.monotonic()
-                        grace_remaining = self._read_idle_grace_s - (
-                            time.monotonic() - read_idle_since
-                        )
-                        if self._read_store_workers >= self._max_read_store_workers:
-                            self._condition.wait()
-                            continue
-                        if grace_remaining > 0:
-                            self._condition.wait(grace_remaining)
-                            continue
-                        task = self._store_queue.popleft()
-                        self._read_store_workers += 1
-                        self._load_dispatch_streak = 0
-                        is_read_store = True
-                        break
-
-                    if self._closing:
-                        return
-                    if role == "read" and read_idle_since is None:
-                        read_idle_since = time.monotonic()
+                while (
+                    not self._load_queue
+                    and not self._store_queue
+                    and not self._closing
+                ):
                     self._condition.wait()
+                if (
+                    not self._load_queue
+                    and not self._store_queue
+                    and self._closing
+                ):
+                    return
+                if self._load_queue and (
+                    not self._store_queue
+                    or self._load_dispatch_streak < self._max_load_burst
+                ):
+                    task = self._load_queue.popleft()
+                    self._load_dispatch_streak += 1
+                else:
+                    task = self._store_queue.popleft()
+                    self._load_dispatch_streak = 0
             if not task.future.set_running_or_notify_cancel():
-                self._finish_worker_task(read_store=is_read_store)
                 continue
             try:
                 result = task.function(*task.args)
@@ -249,14 +216,6 @@ class DualPriorityBlockExecutor:
                 task.future.set_exception(exc)
             else:
                 task.future.set_result(result)
-            finally:
-                self._finish_worker_task(read_store=is_read_store)
-
-    def _finish_worker_task(self, *, read_store: bool) -> None:
-        with self._condition:
-            if read_store:
-                self._read_store_workers -= 1
-            self._condition.notify_all()
 
     def shutdown(self, *, wait: bool = True) -> None:
         with self._condition:

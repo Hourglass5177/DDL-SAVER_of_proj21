@@ -1806,7 +1806,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         dependency_jobs: dict[int, list[OffloadKey]] = {}
         pending_keys: set[OffloadKey] = set()
         absent_keys: set[OffloadKey] = set()
-        keys_to_probe: list[OffloadKey] = []
         for key in scan.keys:
             if key not in prefix_keys:
                 continue
@@ -1826,40 +1825,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             if primary_state is None:
                 pending_keys.add(key)
                 continue
-            keys_to_probe.append(key)
-
-        tier_states: dict[Any, dict[OffloadKey, bool | None]] = {}
-        if keys_to_probe:
-            unresolved_keys = list(keys_to_probe)
-            for tier in self.secondary_tiers:
-                lookup_many_for_plan = getattr(tier, "lookup_many_for_plan", None)
-                if callable(lookup_many_for_plan):
-                    observed = lookup_many_for_plan(
-                        unresolved_keys,
-                        scan.req_context,
-                    )
-                    tier_states[tier] = {
-                        key: observed.get(key, False) for key in unresolved_keys
-                    }
-                else:
-                    lookup_for_plan = getattr(tier, "lookup_for_plan", tier.lookup)
-                    tier_states[tier] = {
-                        key: lookup_for_plan(key, scan.req_context)
-                        for key in unresolved_keys
-                    }
-                unresolved_keys = [
-                    key
-                    for key in unresolved_keys
-                    if tier_states[tier][key] is not True
-                ]
-                if not unresolved_keys:
-                    break
-
-        for key in keys_to_probe:
             found_tier = None
             any_pending = False
             for tier in self.secondary_tiers:
-                tier_state = tier_states.get(tier, {}).get(key, False)
+                lookup_for_plan = getattr(tier, "lookup_for_plan", tier.lookup)
+                tier_state = lookup_for_plan(key, scan.req_context)
                 if tier_state is True:
                     found_tier = tier
                     break
@@ -2909,7 +2879,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_bypass.clear()
         self._promotion_cutoff_keys.clear()
         self._flush_external_lookup_summary()
-        self._coordinator.flush_metric_summary()
         self._coordinator.emit_feature_summary()
         self.primary_tier.shutdown()
         self._saver_metrics.flush()

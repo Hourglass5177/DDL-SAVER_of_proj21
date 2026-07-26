@@ -979,3 +979,47 @@ module boundaries、repository hygiene、compileall、两个关键CLI help、git
 A/B：正确性或资源合同失败立即停止；低压力退化超过5%回退对应改动；SSD真实复用点若没有
 至少一项核心指标改善15%，不进入direct GPU-SSD，也不扩大实验。正式goodput、容量搜索、
 完整消融、最终矩阵、顺序平衡和多seed继续冻结。
+
+## 2026-07-26 4096固定A/B失败与回退检查点
+
+本地候选推送后，云端从clean detached worktree运行基线`7922c446`和候选文档tip
+`3cb4e436`。两点使用同一Qwen3-4B snapshot、v3低压力4096 trace
+`30295e863a41ee63014524fcbd58296346f1fb5eed7da11e31636b7f79d60b45`、
+1 RPS arrival、CPU 0.25 GiB、SSD 4 GiB、显式MLT off及相同并发/几何/SLO。两点均
+480/480完成、0失败，commit/dirty、trace/arrival/request/response/token-LCP、资源和
+SSD物理往返门禁通过。
+
+候选相对基线的TTFT p50改善0.10%、p95回退1.47%，E2E p50/p95回退2.29%/3.08%，固定
+吞吐只改善0.026%。SSD load mean/p95分别改善23.75%/37.35%，但这是内部阶段指标，不能
+替代书面Go指定的端到端p95 TTFT或固定吞吐至少改善15%。external-hit tokens从16064降到
+14784。按门槛判定候选`No-Go`，没有启动8192服务点、goodput搜索、容量搜索、完整消融或
+最终矩阵。
+
+进一步对账表明，两点promotion完成的唯一SSD key集合均为198且完全相同；恢复归属为48个
+请求对46个请求，7个请求的恢复块数不同，SSD promotion tokens为11424对10032。
+跨run有32/480个输出SHA不同，但与这7个请求无交集，且双方自身请求身份、输出长度和完整性
+通过；因此只记录为数值路径diagnostic，不宣称payload损坏，也不宣称same-boundary已由
+480 replay闭合。
+
+权威工件：
+
+- 基线：`/root/autodl-tmp/proj21-perf-ab-3cb4e43/ctx4096/base/`，
+  `competition_metrics.json` SHA256
+  `58a19b32aabf0ea7e75f155a0da7a2368ecbd22d81f5ad496f8f00df108b1962`；
+- 候选：`/root/autodl-tmp/proj21-perf-ab-3cb4e43/ctx4096/candidate/`，
+  `competition_metrics.json` SHA256
+  `4030f6505e47cfb7ef03427199afef2e01f82b53d911701d77b1ed5a0d9f3696`；
+- 已物化但未运行的8192 bundle：
+  `/root/autodl-tmp/proj21-perf-ab-3cb4e43/trace-8192/`，trace SHA
+  `a14bd4c01111c45f0c51a370072fe2dd70217ff184f4098fec3fabb2661e8b81`。
+
+云端runner/vLLM进程均已退出，两个worktree保持clean，SSD payload已由runner清理，
+`/root/autodl-tmp`约余26 GiB，SSH控制连接已关闭。云端原有脏工作树未触碰。
+
+选择性回退已完成且没有机械revert整个`5052004f`：正常路径恢复job staging、全worker
+全局load优先、逐key/逐tier revalidation、逐事件策略producer和MLT `auto`默认；只保留
+queued cancel立即释放deque容量、run/restart任意pre-enqueue异常资源回滚，以及历史
+batched工件的`event_count` consumer兼容。42项聚焦、77项全套与collect-only、module
+boundaries、repository hygiene、compileall、两个关键CLI help和`git diff --check`均通过。
+当前唯一任务是提交推送后只执行一次同4096 trace的rollback确认；8192及所有搜索/矩阵继续
+冻结。

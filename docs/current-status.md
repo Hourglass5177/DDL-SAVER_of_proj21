@@ -3,6 +3,8 @@
 > 最后核对：2026-07-26，本轮性能优化代码候选为
 > `5052004f2face83283472c79d6ee084009234c37`；其行动基线为
 > `7922c4465e470a4c1e85f2f812bcd09f6c1e20d5`。
+> 该候选已在4096固定A/B触发核心收益门槛并判定`No-Go`；8192运行未启动，当前进入
+> 选择性回退。下述候选提交只保留为可审计历史，不再是待晋级生产候选。
 > 上一生产代码检查点为`2c50190`；测试重建检查点为`2eb8d81`；本次原生
 > same-boundary正例绑定`c947811`，原生合并资格绑定`db87c70`，场景trace v3代码候选起点
 > 为`15e6b3b`。
@@ -78,10 +80,57 @@ repository hygiene: passed
 compileall、saver_bench --help、run_competition_metrics --help、git diff --check：passed
 ```
 
-没有运行云端、Qwen3-4B固定点、正式goodput、容量搜索、完整消融或最终矩阵；因此不能声称
-TTFT/E2E/吞吐已有改善。完成文档、提交和推送后，当前唯一下一步是从新提交建立clean原生
-worktree，只跑书面Go内同trace/资源/arrival的4096/8192固定点A/B；先验证正确性和低压力
-退化不超过5%，再判断SSD复用点是否达到至少一项核心指标改善15%。
+本节是固定A/B前的本地检查点；后续原生结论见下一节，不能用本节的“尚未运行”覆盖后来的
+原始工件。
+
+## 1.3 2026-07-26 4096固定A/B结论与选择性回退
+
+云端从两个clean detached worktree运行同一Qwen3-4B、同一v3低压力trace、同一资源和
+1 RPS arrival的4096固定点。基线绑定`7922c4465e470a4c1e85f2f812bcd09f6c1e20d5`，
+候选绑定文档检查点`3cb4e436b61ee533dc7101183505fd1eb60539dc`（代码为`5052004f`）。
+两点均为480/480完成、0失败、commit/dirty、trace SHA、arrival、request/response、
+token-LCP、资源和SSD物理往返门禁通过；最大dispatch lag分别为2.09/2.39 ms。
+
+| 指标 | 基线 | 候选 | 候选相对变化 |
+|---|---:|---:|---:|
+| TTFT p50 | 171.557 ms | 171.386 ms | 改善0.10% |
+| TTFT p95 | 363.961 ms | 369.316 ms | 回退1.47% |
+| E2E p50 | 1020.254 ms | 1043.621 ms | 回退2.29% |
+| E2E p95 | 1433.143 ms | 1477.274 ms | 回退3.08% |
+| 固定负载吞吐 | 0.997589 req/s | 0.997848 req/s | 改善0.026% |
+| SSD load mean | 35.159 ms | 26.808 ms | 改善23.75% |
+| SSD load p95 | 83.141 ms | 52.092 ms | 改善37.35% |
+| external-hit tokens | 16064 | 14784 | 下降7.97% |
+
+低压力退化小于5%的护栏通过，但书面Go要求的“SSD真实复用点p95 TTFT或固定负载吞吐
+至少改善15%”未通过。SSD内部load时延下降只作为定位信号，不能替代端到端核心指标。
+因此当前候选判定`No-Go`并立即阻断8192、正式goodput、容量搜索、完整消融和最终矩阵。
+
+物理对账显示两点完成恢复的唯一SSD key集合完全相同（198/198、交集198、双方独有0），
+但promotion归属为48个请求对46个请求，7个请求的恢复块数不同，SSD promotion tokens为
+11424对10032。跨run有32/480个输出文本SHA不同；它们与上述7个请求交集为0，双方自身的
+请求身份、输出长度和完整性均通过。该差异按现有合同只能标记为数值路径diagnostic，
+既不是已证实的payload损坏，也不能冒充same-boundary正确性证明。
+
+原始工件位于：
+
+- `/root/autodl-tmp/proj21-perf-ab-3cb4e43/ctx4096/base/`
+  （`competition_metrics.json` SHA256
+  `58a19b32aabf0ea7e75f155a0da7a2368ecbd22d81f5ad496f8f00df108b1962`）；
+- `/root/autodl-tmp/proj21-perf-ab-3cb4e43/ctx4096/candidate/`
+  （`competition_metrics.json` SHA256
+  `4030f6505e47cfb7ef03427199afef2e01f82b53d911701d77b1ed5a0d9f3696`）。
+
+8192 v3 bundle已在首个4096点前完成一次物化与真实tokenizer核验，trace SHA为
+`a14bd4c01111c45f0c51a370072fe2dd70217ff184f4098fec3fabb2661e8b81`；没有用它启动任何
+服务点。它只作为冻结工件保留，不构成继续运行授权。
+
+选择性回退已经恢复job staging、全worker全局load优先、逐key/逐tier revalidation、
+逐事件策略producer和MLT `auto`默认；只保留queued cancel立即释放deque容量、
+run/restart任意pre-enqueue异常资源回滚，以及历史batched工件的`event_count` consumer
+兼容。本地42项聚焦、77项全套与collect-only、module boundaries、repository hygiene、
+compileall、两个关键CLI help和`git diff --check`均通过。当前唯一任务是提交推送后只执行
+一次同4096 trace的rollback确认；任何正确性、资源、物理恢复或覆盖差异立即停止。
 
 ## 2. 当前架构
 
@@ -602,7 +651,11 @@ foreign run、binding conflict和失败terminal均为0。该事实闭合本轮sa
 - 在线压缩接入主SSD codec边界及正确性、质量、压缩比和资源收益。
 - 最终可视化、PPT、视频、答辩、AI使用和第三方归属三人共同审核。
 
-## 5. 当前唯一任务
+## 5. 任务演进与当前唯一任务
+
+本节按时间保留历史任务变化；不得把中间段落中的“当前”覆盖后续状态。权威当前任务以
+§1.3和本节末段为准：提交推送选择性回退，并只执行一次4096 rollback确认；8192及所有
+搜索/矩阵冻结。
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
 的same-boundary fail-closed runner合同及`4f0d647`本地probe候选均已完成。2026-07-24书面
@@ -671,10 +724,12 @@ repository hygiene、compileall、关键CLI与diff检查全部通过。真实vLL
 restart/crash/orphan、完整trace replay和正式指标矩阵仍属于原生集成资格，不伪装成单元测试。
 旧测试文件名在本文前文只表示历史提交证据，当前工作树不再存在，不得据此重跑。
 
-最新状态以§1.1–1.2为准：用户已经给出数据层局部优化及4096/8192固定点书面Go，本地候选
-和90项核心集合已闭合。当前唯一任务是文档/提交/推送后，从新提交建立clean原生worktree
-执行最小固定A/B；不得恢复本节前文已经退休的“等待性能Go”状态，也不得越级启动正式
-goodput、容量搜索、完整消融、最终矩阵、顺序平衡或多seed。
+最新状态以§1.3为准：4096固定A/B已证明候选没有达到核心收益门槛，8192服务点未启动并
+重新冻结。选择性回退已完成42项聚焦、77项全套与collect-only、module boundaries、
+repository hygiene、compileall、两个关键CLI help和`git diff --check`。当前唯一任务是
+完成文档/提交/推送后，从回退提交建立clean原生worktree，只执行一次同4096 trace的
+rollback确认；不得恢复失败候选，也不得启动8192、正式goodput、容量搜索、完整消融、
+最终矩阵、顺序平衡或多seed。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
 `/root/proj21-same-boundary-c947811`。本次正例工件为
@@ -689,10 +744,10 @@ shared/partial/MLT run-scoped目录；低压力trace和策略配对位于
 
 ## 6. 暂停项与停止条件
 
-same-boundary correctness probe已经闭合。本轮新书面Go只覆盖局部数据层实现及同trace/
-资源/arrival的4096/8192固定性能点；最终跨connector矩阵、正式goodput边界、容量搜索、
-完整消融和比赛性能结论继续冻结。开发阶段只做能定位根因、验证本轮修复或阻止核心合同
-回归的最小高信息量测试。
+same-boundary correctness probe已经闭合。数据层性能候选在4096核心收益门槛失败后，
+当前实验授权只剩一次同trace/资源/arrival的4096 rollback确认；8192固定点、最终
+跨connector矩阵、正式goodput边界、容量搜索、完整消融和比赛性能结论全部冻结。开发阶段
+只做能定位根因、验证本轮回退或阻止核心合同回归的最小高信息量测试。
 
 立即停止当前实验并保留工件的条件：
 

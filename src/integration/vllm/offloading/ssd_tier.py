@@ -1215,37 +1215,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         """Check physical residency; request-level admission happens in manager."""
         return self._lookup(key, req_context, apply_policy=False)
 
-    def lookup_many_for_plan(
-        self,
-        keys: Iterable[OffloadKey],
-        req_context: ReqContext | None = None,
-    ) -> dict[OffloadKey, bool | None]:
-        """Sample physical residency for one promotion revalidation atomically.
-
-        Promotion plans must still make their request-level admission decision
-        in the manager.  This is deliberately a physical catalog probe, but it
-        preserves the observable access and coordinator state transitions of
-        the equivalent per-key ``lookup_for_plan`` calls.
-        """
-        del req_context
-        key_list = list(keys)
-        now_ns = time.time_ns()
-        with self._lock:
-            result = {
-                key: _key_text(key) in self._catalog
-                for key in key_list
-            }
-            for key, resident in result.items():
-                if resident:
-                    self._record_access_locked(_key_text(key), now_ns)
-        if self._coordinator is not None:
-            for key, resident in result.items():
-                if resident:
-                    self._coordinator.observe_ssd_resident(key)
-                else:
-                    self._coordinator.mark_ssd_absent(key)
-        return result
-
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         return RequestOffloadingContext()
 
@@ -2151,6 +2120,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
     def _run_load_stripe(
         self,
         items: tuple[tuple[OffloadKey, int, int], ...],
+        staging: bytearray,
+        staging_offset: int,
         enqueued_ns: int,
         cancel_event: threading.Event,
     ) -> _LoadBlockOutcome:
@@ -2168,7 +2139,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         failed_key = ""
         failure_code = ""
         try:
-            for key, block_id, slot_index in items:
+            for index, (key, _block_id, slot_index) in enumerate(items):
                 if cancel_event.is_set():
                     raise OSError(errno.ECANCELED, "SSD load canceled before read")
                 key_text = _key_text(key)
@@ -2204,15 +2175,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     or payload_size != self._block_size
                 ):
                     raise ValueError("SSD block key mismatch")
-                # The promotion manager has already reserved this primary
-                # row as unready.  The run-slab identity format can therefore
-                # read directly into it, avoiding a job-sized staging buffer
-                # and a second staging-to-primary copy.  A failed job may
-                # leave this row dirty, but it is never published: the
-                # manager completes the reserved write with ``success=False``.
-                target_offset = block_id * self._block_size
-                target = self._primary_bytes[
-                    target_offset : target_offset + self._block_size
+                target = memoryview(staging)[
+                    (staging_offset + index) * self._block_size :
+                    (staging_offset + index + 1) * self._block_size
                 ]
                 try:
                     read_started = time.perf_counter_ns()
@@ -2268,6 +2233,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         results: list[Any],
         *,
         items: tuple[tuple[OffloadKey, int, int], ...],
+        staging: bytearray,
         enqueued_ns: int,
         cancel_event: threading.Event,
     ) -> _JobOutcome:
@@ -2303,15 +2269,27 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         if failure is None:
             try:
                 if cancel_event.is_set():
-                    raise OSError(
-                        errno.ECANCELED,
-                        "SSD load canceled before ready publication",
-                    )
-                # Direct run-slab reads have already filled the private,
-                # unready primary rows.  This remains the terminal readiness
-                # gate: cancellation/faults cannot turn those rows into a
-                # successful load result.
+                    raise OSError(errno.ECANCELED, "SSD load canceled before commit")
                 self._fault_injector.trigger("cancel_before_load_commit")
+                commit_started = time.perf_counter_ns()
+                staging_view = memoryview(staging)
+                try:
+                    for index, (_key, block_id, _slot_index) in enumerate(items):
+                        source = staging_view[
+                            index * self._block_size : (index + 1) * self._block_size
+                        ]
+                        try:
+                            offset = block_id * self._block_size
+                            self._primary_bytes[
+                                offset : offset + self._block_size
+                            ] = source
+                        finally:
+                            source.release()
+                finally:
+                    staging_view.release()
+                timings_us["cpu_commit_us"] = (
+                    time.perf_counter_ns() - commit_started
+                ) / 1_000.0
             except Exception as exc:
                 failure = _LoadBlockOutcome(
                     key_text="",
@@ -2435,25 +2413,58 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             self._pending_read_bytes += read_reservation
         enqueued_ns = time.monotonic_ns()
         cancel_event = threading.Event()
+        try:
+            staging = self._allocate_load_staging(len(items) * self._block_size)
+        except (MemoryError, OverflowError) as exc:
+            with self._lock:
+                self._release_active_keys_locked(key_texts)
+                self._pending_read_bytes = max(
+                    0, self._pending_read_bytes - read_reservation
+                )
+                future = Future()
+                future.set_result(
+                    _JobOutcome(
+                        success=False,
+                        attempted_blocks=len(items),
+                        failure_code=self._failure_code(exc),
+                    )
+                )
+                self._jobs[job_metadata.job_id] = _PendingJob(
+                    future=future,
+                    keys=key_map,
+                    active_keys=frozenset(),
+                    reservation=0,
+                    direction="load",
+                    start_ns=time.monotonic_ns(),
+                    origin=origin,
+                )
+            return _DiagnosticSubmitStatus(
+                lease_transferred=False,
+                executor_enqueued=False,
+                failure_code=self._failure_code(exc),
+            )
         executor_enqueued = False
+        submission_failure_code = ""
         job_active_keys = frozenset(key_texts)
         job_read_reservation = read_reservation
         try:
             stripes = self._stripe_assignments(items)
+            completed = 0
             calls = []
             for stripe in stripes:
                 calls.append(
                     (
                         self._run_load_stripe,
-                        (stripe, enqueued_ns, cancel_event),
+                        (stripe, staging, completed, enqueued_ns, cancel_event),
                     )
                 )
+                completed += len(stripe)
             stripe_futures = self._executor.submit_batch(
                 "load", calls, job_id=job_metadata.job_id
             )
             executor_enqueued = True
         except Exception as exc:
-            failure_code = (
+            submission_failure_code = (
                 "queue_full"
                 if isinstance(exc, RuntimeError)
                 else self._failure_code(exc)
@@ -2467,14 +2478,14 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 return _DiagnosticSubmitStatus(
                     lease_transferred=False,
                     executor_enqueued=False,
-                    failure_code=failure_code,
+                    failure_code=submission_failure_code,
                 )
             future = Future()
             future.set_result(
                 _JobOutcome(
                     success=False,
                     attempted_blocks=len(job_metadata.keys),
-                    failure_code=failure_code,
+                    failure_code=submission_failure_code,
                 )
             )
             job_active_keys = frozenset()
@@ -2485,6 +2496,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 lambda results: self._finalize_run_load_stripes(
                     results,
                     items=items,
+                    staging=staging,
                     enqueued_ns=enqueued_ns,
                     cancel_event=cancel_event,
                 ),
@@ -2504,7 +2516,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         return _DiagnosticSubmitStatus(
             lease_transferred=bool(job_active_keys),
             executor_enqueued=executor_enqueued,
-            failure_code="" if executor_enqueued else "queue_full",
+            failure_code=submission_failure_code,
         )
 
     def submit_load(self, job_metadata: JobMetadata) -> None:
@@ -2605,7 +2617,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             self._pending_read_bytes += read_reservation
         enqueued_ns = time.monotonic_ns()
         index_lookup_us = (time.perf_counter_ns() - index_started_ns) / 1_000.0
-        # Restart durability keeps a job-scoped staging area, then commits to
+        # A promotion is visible only as a complete logical prefix. Read into
+        # one job-scoped staging area in every durability mode, then commit to
         # the primary slots only after every block passes validation.
         executor_enqueued = False
         try:
@@ -2642,6 +2655,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 failure_code=self._failure_code(exc),
             )
         cancel_event = threading.Event()
+        submission_failure_code = ""
         job_active_keys = frozenset(key_texts)
         job_read_reservation = read_reservation
         try:
@@ -2669,7 +2683,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             )
             executor_enqueued = True
         except Exception as exc:
-            failure_code = (
+            submission_failure_code = (
                 "queue_full"
                 if isinstance(exc, RuntimeError)
                 else self._failure_code(exc)
@@ -2683,14 +2697,14 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 return _DiagnosticSubmitStatus(
                     lease_transferred=False,
                     executor_enqueued=False,
-                    failure_code=failure_code,
+                    failure_code=submission_failure_code,
                 )
             future = Future()
             future.set_result(
                 _JobOutcome(
                     success=False,
                     attempted_blocks=len(job_metadata.keys),
-                    failure_code=failure_code,
+                    failure_code=submission_failure_code,
                     timings_us={"index_lookup_us": index_lookup_us},
                 )
             )
@@ -2725,7 +2739,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         return _DiagnosticSubmitStatus(
             lease_transferred=bool(job_active_keys),
             executor_enqueued=executor_enqueued,
-            failure_code="" if executor_enqueued else "queue_full",
+            failure_code=submission_failure_code,
         )
 
     def submit_load_with_diagnostic_receipt(
