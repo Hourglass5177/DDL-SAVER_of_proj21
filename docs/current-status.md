@@ -1,9 +1,10 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-26，本轮修复起点`gzy`与`origin/gzy`均为
-> `ef16fc0562284862121242fd4e9a17314068a5aa`；`develop`与`origin/develop`均为
+> 最后核对：2026-07-26，本次原生运行前`gzy`与`origin/gzy`均为
+> `c94781155d1b260c507964c03e0d471eee292c00`；`develop`与`origin/develop`均为
 > `d22b2a1551056c035ebdea86c00704e85e8ea52e`。same-boundary前置门禁代码检查点为
-> `d0ec06d`，本次原生停止点绑定`d22b2a1`；原生合并资格绑定`db87c70`，场景trace v3代码
+> `d0ec06d`，最终代码检查点为`2c50190`，本次原生正例绑定`c947811`；原生合并资格绑定
+> `db87c70`，场景trace v3代码
 > 候选起点为`15e6b3b`。
 > 本文是项目动态状态的唯一权威入口。
 > 运行结论仍绑定各自代码提交和原始工件；后续纯文档提交不自动继承新的系统证据。
@@ -79,6 +80,7 @@ Ghost追踪 + 在线乘法权重 / 确定性LRU
 | restart/corruption、shared-flight、partial-prefix、MLT合并资格 | `db87c70` | 同提交原生最小资格通过；真实crash-phase/orphan跨重启仍不支持 |
 | 正式point same-boundary fail-closed | `ec027e9` | runner合同与聚焦测试通过 |
 | per-request same-boundary probe本地候选 | `4f0d647` | 实现、62项专项、16项相关聚焦和独立审计通过；真实GPU运行未做 |
+| per-request same-boundary原生正例 | `c947811` | 两个固定pair的真实Qwen3-4B SSD→GPU因果链、same-boundary输出和逐请求归属通过；仅为正确性资格 |
 
 promotion复验的关键事实：
 
@@ -458,9 +460,7 @@ git diff --check
 
 本地代码检查点为`2c50190`。独立auditor最终结论为`NO-BLOCK`，没有剩余代码级安全性或
 正确性阻断。这些仍只是本地代码/合同回归，不是新的Qwen3-4B原生正例。
-`d22b2a1`失败工件仍是当前唯一原生事实；
-修复提交与推送闭合后，仍需用户新的明确云端执行指令才能从新tip创建clean detached
-worktree，运行一次两pair隔离的最小原生diagnostic。
+`d22b2a1`失败工件保留为历史失败事实；后续`c947811`原生正例见本节下方和当前唯一任务。
 
 ## 4. 未完成与已知风险
 
@@ -470,6 +470,10 @@ worktree，运行一次两pair隔离的最小原生diagnostic。
   闭合；这不表示本次480请求的权威payload correctness已闭合。
 
 ### P1：same-boundary correctness probe开发
+
+状态：`c947811`的两个固定pair原生正确性资格已闭合。以下保留开发/失败脉络；仍未闭合的是
+性能、策略优劣、真实crash/orphan跨重启及OS级绝对零IPC残留。其中关停日志的vLLM内部
+force-kill与`resource_tracker`警告是已记录的低风险报告边界，不阻断本次正确性正例。
 
 1. 2026-07-24已取得书面Go，但范围只限于实现并聚焦验证per-request same-boundary payload
    correctness probe。当前目标是建立带primer、GPU-resident reference、可审计压力/驱逐及
@@ -524,6 +528,15 @@ pair-isolated server/run/SSD root及其fail-closed正反例；不解冻正式goo
 无剩余代码级阻断。尚未运行真实Qwen3-4B/GPU diagnostic，因此不能宣称真实GPU-local
 absence、SSD→GPU因果链或服务正确性已通过，更不能形成性能结论。
 
+2026-07-26用户明确要求原生测试后，在`c947811`的clean detached worktree只运行了一次
+Qwen3-4B两pair diagnostic，没有重试。两个pair均满足primer cached tokens为0、
+reference/candidate cached tokens为4096；reference与candidate输出逐pair一致。原始事件
+各自形成唯一且严格递增的adapter attestation、256-key SSD receipt、preload gate、
+receipt transfer、SSD load和4096-token GPU promotion链，key集合、`0..255`逻辑位置、
+generation、job、request、run及pair nonce完全一致。顶层24项链检查均通过，raw JSON解析、
+foreign run、binding conflict和失败terminal均为0。该事实闭合本轮same-boundary正确性资格，
+但不形成性能、crash/orphan或跨重启账本reconciliation结论。
+
 ### P2：最终矩阵及以后
 
 - 正式四项指标：KV物理命中率、平均访问延迟、有效上下文扩展、SLO约束最大goodput增幅。
@@ -546,15 +559,31 @@ diagnostic已因第二组没有SSD→GPU causal path而按合同停止。2026-07
 SSD-budget-aware的pressure、gate-time完整prefix分类、receipt覆盖、重复callback和owned
 process-group关停、registry事务/身份和失败首因归属合同，并完成聚焦、相关组合、881项
 全量、静态门禁和独立`NO-BLOCK`审计。代码检查点`2c50190`与初版handoff检查点`a97f243`
-已推送；本文所在tip只做推送后的状态闭合。当前唯一任务是冻结本地证据并等待新的明确原生
-Linux/GPU执行指令；未经该指令不得重跑原生diagnostic。仍不增加容量、pair或seed，也不启动
-顺序平衡、SLO边界、正式goodput、容量搜索、完整消融或跨connector矩阵。
+已推送；本文所在tip只做推送后的状态闭合。该阶段当时的唯一任务是冻结本地证据并等待新的
+明确原生Linux/GPU执行指令；仍不增加容量、pair或seed，也不启动顺序平衡、SLO边界、
+正式goodput、容量搜索、完整消融或跨connector矩阵。
+
+2026-07-26用户明确要求开始远端测试和诊断后，只解冻并完成了`c947811`上的一次Qwen3-4B
+pair-isolated same-boundary diagnostic，没有重试。云端旧`5a1727a`脏树保持不动；新建
+detached clean worktree`/root/proj21-same-boundary-c947811`。run前云端五文件组合为
+385 passed，trace与manifest SHA分别为`30295e...`和`4dd8fe...`，真实
+`Qwen2Tokenizer`复核四个固定请求均为4096 tokens。资源保持旧run的GPU 0.4、CPU 1.5 GiB、
+SSD 4 GiB、MLT off。
+
+两个固定pair的same-boundary输出、256-key/4096-token真实SSD→GPU物理因果链及逐请求归属
+全部通过；runner-owned shutdown为clean且结束后无活动vLLM/SAVER、GPU compute进程或
+`/dev/shm`残留。远端27项MANIFEST完整校验通过，独立tester/auditor对复制出的raw工件复核
+结论为`SAME-BOUNDARY EVIDENCE ACCEPTABLE / NO RAW-CHAIN BLOCKER`。两次server shutdown
+均有vLLM内部清理一个remaining process及Python `resource_tracker`回收一个semaphore的
+警告，因此只能称外层runner-owned clean，不能宣称vLLM内部绝对无强杀或无泄漏。当前唯一
+任务恢复为冻结本轮证据并等待用户新的明确任务；正式性能仍为No-Go。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；clean worktree为
-`/root/proj21-same-boundary-d22b2a1`。三次失败工件分别为
+`/root/proj21-same-boundary-c947811`。本次正例工件为
+`/root/autodl-tmp/same-boundary-probe-c947811`；三次历史失败工件分别为
 `/root/same-boundary-probe-581a7b8`、`/root/same-boundary-probe-1b2af61`和
-`/root/same-boundary-probe-d22b2a1`；本次为保留完整MANIFEST而保留pair 0的run-mode slab。
-结束后数据盘约余33 GiB、root overlay约余12 GiB，没有活动vLLM/SAVER进程。既有原生资格
+`/root/same-boundary-probe-d22b2a1`。结束后数据盘约余26 GiB、root overlay约余12 GiB，
+没有活动vLLM/SAVER进程。既有原生资格
 工件与汇总位于
 `/root/autodl-tmp/proj21-evidence/persistence-v3-db87c70-20260724-184259/`及root上的
 shared/partial/MLT run-scoped目录；低压力trace和策略配对位于

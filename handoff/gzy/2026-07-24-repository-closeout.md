@@ -771,3 +771,60 @@ git diff --check：passed
 `a97f243`已推送；本文所在tip只闭合推送后状态。当前唯一任务是冻结本地证据并等待用户新的
 明确原生Linux/GPU执行指令；获得指令后才可从新tip建立clean detached worktree，运行一次
 两pair隔离的最小原生diagnostic。
+
+## 2026-07-26 `c947811`原生diagnostic启动检查点
+
+用户已明确要求开始远端测试和诊断。本次只运行一次Qwen3-4B两pair隔离的same-boundary
+diagnostic；正式goodput、容量搜索、完整消融、最终矩阵、顺序平衡、多seed和SLO边界仍冻结。
+
+- 云端旧`/root/autodl-tmp/proj21`仍为`5a1727a`且有原未知修改，未reset、clean、stash或
+  覆盖；新建detached clean worktree`/root/proj21-same-boundary-c947811`；
+- GPU为RTX 4090 24 GiB、driver 595.58.03且run前空闲；root约余12 GiB、数据盘约余33 GiB，
+  工件改放`/root/autodl-tmp/same-boundary-probe-c947811`；
+- 云端新worktree五文件组合聚焦回归为385 passed；
+- trace/manifest SHA分别精确匹配`30295e863a41ee63014524fcbd58296346f1fb5eed7da11e31636b7f79d60b45`
+  和`4dd8fe0c3fe2970aee340df694c0d5c4bde465b1a926c5c7394cb3a479298978`；
+  真实`Qwen2Tokenizer`复核`trace-00000/00001/00336/00337`均为4096 tokens；
+- 固定资源沿用旧run：GPU utilization 0.4、context 4096、max model length 4608、
+  output 32、max seqs 4、CPU 1.5 GiB、SSD 4 GiB、MLT off、port 19561。
+
+本检查点之后只允许启动这一次run。pair 0失败不启动pair 1；任何trace/tokenizer/request、
+SSD-only receipt、真实SSD→GPU链、输出、资源、30秒stall或process-group shutdown门禁失败
+都保留工件并停止，不自动重试。
+
+## 2026-07-26 `c947811`原生same-boundary正例
+
+上述唯一一次run已完成且没有重试。工件位于
+`/root/autodl-tmp/same-boundary-probe-c947811`，顶层schema为
+`saver.same-boundary-correctness-probe.v1`，`available=true`、`passed=true`、
+`failed_checks=[]`，`run_status.status=passed`。
+
+- pair 0/1的run ID分别为
+  `1785056948744412554-p10491-port19561`和
+  `1785057002233930057-p10491-port19561`，server/runtime/metrics/SSD root相互隔离；
+- 两pair均为primer cached tokens 0、reference/candidate cached tokens 4096、
+  prompt 4096、completion 32；reference与candidate输出SHA逐pair一致；
+- 每pair的adapter attestation、receipt、preload gate、receipt transfer、
+  `ssd_load_complete`和`promotion_gpu_load_completed`各有唯一严格递增链；
+- receipt/gate/transfer/load/promotion覆盖的256个key完全相等，logical position为
+  `0..255`，完成256 blocks/4096 tokens；generation、job、request、run、pair nonce一致；
+- 两pair的24项链检查全部通过；raw JSON解析错误、foreign run、binding conflict、失败或
+  冲突terminal均为0；所有请求HTTP 200、SSE parse error为0；
+- 外层runner shutdown均为`forced_kill=false`、`group_absent=true`、
+  `root_returncode=0`、stdout drain joined和clean；结束后registry为`[]`，无活动
+  vLLM/SAVER或GPU compute进程，`/dev/shm`无残留；
+- 远端27项`MANIFEST.sha256`完整校验通过。MANIFEST、trace diagnostic和run status的SHA
+  分别为`971a8c9e0631499738a8890d79d63d9f86cde7207929dbbbed8be9396fb8ab27`、
+  `0b03e9a3ab3359e4273f1e01bbc755d8c3ad5ce054238e2bf866c5e516d2688f`和
+  `8484f8092d15f1e85ac9c226a0d5a3d210f800545c0c179bdbcab6c6bb4607be`。
+
+独立tester逐行复核raw JSONL，独立auditor最终结论为
+`SAME-BOUNDARY EVIDENCE ACCEPTABLE / NO RAW-CHAIN BLOCKER`。两次server shutdown日志均有
+vLLM内部`force killing remaining processes count=1`及Python `resource_tracker`回收一个
+semaphore的警告；外层runner-owned clean和无残留可采信，但不得声称vLLM内部绝对无强杀或
+无泄漏。独立tester的本地精简副本只含14个MANIFEST条目；完整27项校验由主Agent在远端完成。
+
+该正例只闭合两个固定pair的per-request same-boundary payload正确性与真实SSD→GPU因果链，
+不是性能结论，也不覆盖真实crash/after-publish orphan跨重启reconciliation。正式goodput、
+容量搜索、完整消融、最终矩阵、顺序平衡、多seed和SLO边界继续冻结。当前唯一任务是冻结
+证据并等待用户新的明确任务或书面Go。
