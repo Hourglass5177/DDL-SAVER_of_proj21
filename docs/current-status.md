@@ -304,7 +304,13 @@ goodput、有效上下文扩展倍数、容量、8192、完整消融和最终矩
 误入probe、arrival汇总不可复算和正式schema/threshold污染。最终聚焦runner/manager回归
 为32 passed，完整`tests/test_saver`核心集合为98 passed，module boundaries、repository
 hygiene、compileall、关键CLI help和`git diff --check`通过，独立审计`PASS / NO BLOCK`；
-尚未上云。
+随后首个原生fixed-fill8点绑定`978c124`并按门禁停止：client/output/resource/commit均
+通过，但vLLM manager事件的有界`cmpl-{client_id}-0-{8hex}` envelope被oracle当成foreign，
+16个scheduler事件均无法归属，point为`invalid_measurement`。没有external/demote/promote，
+也没有启动追加工作集或吞吐点。局部候选复用现有same-boundary唯一有界解析器归一capacity、
+promotion及aggregate request ID；unmatched/ambiguous继续fail-closed，32项聚焦和静态
+门禁通过。独立复审进一步要求全部promotion也预解析并阻断额外foreign/失败事件；修复后
+相关22项、静态门禁和独立审计`PASS / NO BLOCK`。
 
 ## 2. 当前架构
 
@@ -904,7 +910,8 @@ restart/crash/orphan、完整trace replay和正式指标矩阵仍属于原生集
 不得引用其表面吞吐。最终审计发现的非性能路径容量clamp边界已修复，集中36项和全部87项
 测试及静态门禁通过，提交和推送已完成。用户随后按§1.6书面解冻有效上下文和饱和吞吐的
 最小诊断；当前本地测量/arrival候选、32项聚焦、98项完整核心回归和独立审计已经闭合，
-唯一任务是提交推送后在clean原生环境只运行一个固定working-set诊断。该点通过后才
+唯一任务是提交推送原生ID envelope局部修复，并仅用相同fixed-fill8配置复验一次。该点
+通过后才
 决定是否运行一个arrival v2固定压力点；覆盖短缺在缺少最终lookup原因时不能启动边界搜索。
 正式goodput搜索、容量搜索、8192矩阵、完整消融、最终矩阵、顺序平衡和多seed仍冻结。
 

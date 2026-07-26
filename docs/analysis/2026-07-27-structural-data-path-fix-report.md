@@ -154,3 +154,20 @@ goodput、容量搜索、完整消融和最终矩阵仍未运行。
 立即停止。通过后才可用arrival v2做一个固定饱和区间诊断，先确认瓶颈属于客户端排队、
 scheduler处理、SSD队列还是native CPU→GPU搬运，再选择结构优化。没有画像证据时不并行改
 executor、promotion状态机或GPU/CPU所有权。
+
+首个原生fixed-fill8诊断绑定`978c12472cbfcc5ecc07cf51d93eae2ef243f2e1`，按门禁失败并
+停止：16/16请求的客户端ID、response ID、token/output、资源和commit/dirty均通过，但
+16个scheduler capacity事件全被标记为foreign，故point为`invalid_measurement`，没有启动
+追加工作集或吞吐点。原始事件确认vLLM manager使用既有有界completion envelope
+`cmpl-{stable_client_id}-0-{8hex}`，而oracle错误地只接受client ID逐字相等；同仓库
+same-boundary路径已通过唯一、有界正则解析该envelope。
+
+局部修复复用该解析器归一capacity/promotion事件和aggregate completed request ID，同时
+保留原manager ID与resolution计数；unmatched或ambiguous仍作为foreign fail-closed。独立
+复审补充要求本run全部promotion先解析，额外foreign/ambiguous或`success != true`同样阻断，
+SSD链只消费已唯一归属到同一稳定request ID的promotion；相关22项和静态门禁通过，独立
+审计`PASS / NO BLOCK`。原失败
+工件位于`/root/autodl-tmp/proj21-capacity-fixed-978c124-f8/`，
+`competition_metrics.json` SHA256为
+`375a54976dc5321601ba242991e3d9cc529b373cbec6a6b09df34f467f6f3017`。该工件没有external
+hit、demote或promote，只能证明ID适配缺口，不能提供SSD因果或容量证据。

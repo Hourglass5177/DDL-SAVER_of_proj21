@@ -560,6 +560,45 @@ def test_capacity_raw_oracle_accepts_full_gpu_and_ssd_causal_chain():
     assert ssd["raw_ssd_complete_tokens"] == 16
     assert all(item["ssd_chain_valid"] for item in ssd["per_request"])
 
+    enveloped_raw = copy.deepcopy(raw)
+    client_ids = {
+        record["request_id"] for record in client["client_records"]
+    }
+    for event in enveloped_raw["events"]:
+        if event.get("request_id") in client_ids:
+            event["request_id"] = f"cmpl-{event['request_id']}-0-deadbeef"
+    enveloped_aggregate = copy.deepcopy(aggregate)
+    enveloped_aggregate["capacity_boundary"]["completed_request_ids"] = [
+        f"cmpl-{request_id}-0-deadbeef"
+        for request_id in aggregate["capacity_boundary"]["completed_request_ids"]
+    ]
+    enveloped = saver_bench._validate_capacity_boundary_evidence(
+        client,
+        enveloped_raw,
+        enveloped_aggregate,
+    )
+    assert enveloped["passed"] is True
+    assert enveloped["foreign_capacity_event_count"] == 0
+    assert enveloped["request_id_resolution_counts"]["cmpl_envelope"] > 0
+
+    foreign_promotion_raw = copy.deepcopy(enveloped_raw)
+    foreign_promotion_raw["events"].append(
+        {
+            "event": "promotion_gpu_load_completed",
+            "success": True,
+            "timestamp_ns": 45,
+            "request_id": "cmpl-unrelated-request-0-deadbeef",
+            "completed_key_ids": ["ssd-key"],
+        }
+    )
+    foreign_promotion = saver_bench._validate_capacity_boundary_evidence(
+        client,
+        foreign_promotion_raw,
+        enveloped_aggregate,
+    )
+    assert foreign_promotion["passed"] is False
+    assert foreign_promotion["foreign_promotion_event_count"] == 1
+
 
 def test_capacity_raw_oracle_rejects_aggregate_noise_and_foreign_capacity_event():
     client, raw, aggregate = _capacity_raw_inputs(ssd_recovery=True)

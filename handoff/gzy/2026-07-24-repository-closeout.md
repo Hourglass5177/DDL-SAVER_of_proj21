@@ -1227,3 +1227,44 @@ git diff --check: passed
 提交推送，以新commit建立clean原生worktree，只运行一个固定
 working-set diagnostic。该点任何身份、输出、资源、raw/aggregate或物理因果门禁失败立即
 停止；通过后才考虑一个arrival-v2固定压力诊断。
+
+### 原生fixed-fill8首次失败与ID envelope修复
+
+本地候选提交并推送为`978c12472cbfcc5ecc07cf51d93eae2ef243f2e1`；云端从原脏工作树只
+执行fetch，建立detached clean worktree`/root/proj21-capacity-978c124`。环境为RTX 4090
+24 GiB、driver 595.58.03、12 CPU quota、vLLM 0.23.0、torch 2.11.0+cu130、
+transformers 5.12.1、Qwen3-4B snapshot
+`1cfa9a7208912126459214e8b04321603b3df60c`和`Qwen2Tokenizer`（151669）。原脏工作树
+`/root/autodl-tmp/proj21`仍在`5a1727a`且未知修改未触碰。clean worktree原生32项聚焦、
+module boundaries和repository hygiene通过。
+
+只运行一个8×4096-token、MLT off、0.25 GiB CPU、4 GiB SSD固定诊断。16/16请求的client/
+response ID、token/output、资源和commit/dirty通过，但逐请求capacity oracle失败：
+16个scheduler事件全部foreign，逐请求scheduler_valid均为false，point严格落为
+`invalid_measurement`。没有external hit、demote、promote或SSD→GPU完成；按停止条件未运行
+其他fillers或吞吐点。
+
+只读原始JSONL确认事件身份为
+`cmpl-saver-capacity:{run_nonce}:pXXXXXX:{role}-0-{8hex}`，客户端稳定ID为内部子串
+`saver-capacity:{run_nonce}:pXXXXXX:{role}`。根因是capacity oracle只做逐字相等，而已有
+same-boundary路径用`_trace_request_match`唯一接受direct、`cmpl_exact`或上述有界
+`cmpl_envelope`，不会做任意substring匹配。
+
+当前局部候选复用同一解析器归一capacity事件、request-bound promotion事件及aggregate
+completed request ID，保留manager原ID和resolution计数；unmatched/ambiguous继续作为
+foreign fail-closed。独立复审进一步要求本run全部promotion也预解析：额外foreign、
+ambiguous或`success != true`均阻断，SSD因果链只消费唯一归属到同一稳定request ID的
+promotion。新增`cmpl_envelope`完整SSD因果正例及“合法promotion旁混入foreign事件”反例；
+最终32项聚焦、相关22项、静态门禁通过，独立审计结论为`PASS / NO BLOCK`。原失败工件：
+
+- `/root/autodl-tmp/proj21-capacity-fixed-978c124-f8/`
+- `competition_metrics.json` SHA256
+  `375a54976dc5321601ba242991e3d9cc529b373cbec6a6b09df34f467f6f3017`
+- `capacity_point.json` SHA256
+  `16adc8947a2bc84f4c363600ab5fb8e59993dca3356ad7913b62ba609c9bef6b`
+- `single_result.json` SHA256
+  `811760d330987596921fc8d08508fb564f67e3e17ddb610519da4eb75b12dc28`
+
+当前唯一任务是提交推送，只用相同fixed-fill8配置复验一次；若仍有身份、raw/aggregate、
+输出、资源或物理因果失败，立即停止。由于该配置首次没有外部恢复，即使复验通过也只构成
+全GPU固定点事件资格，不是SSD因果、容量边界或context factor。

@@ -6497,13 +6497,68 @@ def _validate_capacity_boundary_evidence(
         and isinstance(record.get("request_id"), str)
         and record.get("request_id")
     }
-    capacity_events = [
+    known_id_list = sorted(known_ids)
+    raw_capacity_events = [
         event for event in events
         if str(event.get("event", "")).startswith("capacity_")
     ]
-    foreign_capacity_events = [
-        event for event in capacity_events
-        if str(event.get("request_id", "") or "") not in known_ids
+    capacity_events: list[dict[str, Any]] = []
+    foreign_capacity_events: list[dict[str, Any]] = []
+    request_id_resolution_counts: dict[str, int] = {}
+    for event in raw_capacity_events:
+        resolved_request_id, resolution = (
+            _saver_same_boundary_request_id_resolution(
+                event.get("request_id"),
+                known_id_list,
+            )
+        )
+        request_id_resolution_counts[resolution] = (
+            request_id_resolution_counts.get(resolution, 0) + 1
+        )
+        if resolved_request_id is None:
+            foreign_capacity_events.append(event)
+            continue
+        capacity_events.append(
+            {
+                **event,
+                "_manager_request_id": event.get("request_id"),
+                "_resolved_request_id": resolved_request_id,
+                "_request_id_resolution": resolution,
+            }
+        )
+    raw_promotion_events = [
+        event
+        for event in events
+        if event.get("event") == "promotion_gpu_load_completed"
+    ]
+    promotion_events: list[dict[str, Any]] = []
+    foreign_promotion_events: list[dict[str, Any]] = []
+    promotion_request_id_resolution_counts: dict[str, int] = {}
+    for event in raw_promotion_events:
+        resolved_request_id, resolution = (
+            _saver_same_boundary_request_id_resolution(
+                event.get("request_id"),
+                known_id_list,
+            )
+        )
+        promotion_request_id_resolution_counts[resolution] = (
+            promotion_request_id_resolution_counts.get(resolution, 0) + 1
+        )
+        if resolved_request_id is None:
+            foreign_promotion_events.append(event)
+            continue
+        promotion_events.append(
+            {
+                **event,
+                "_manager_request_id": event.get("request_id"),
+                "_resolved_request_id": resolved_request_id,
+                "_request_id_resolution": resolution,
+            }
+        )
+    failed_promotion_events = [
+        event
+        for event in raw_promotion_events
+        if event.get("success") is not True
     ]
     allowed_capacity_events = {
         "capacity_scheduler_boundary_observed",
@@ -6512,16 +6567,24 @@ def _validate_capacity_boundary_evidence(
     }
     unexpected_capacity_events = [
         event
-        for event in capacity_events
+        for event in raw_capacity_events
         if event.get("event") not in allowed_capacity_events
     ]
     failed_capacity_events = [
-        event for event in capacity_events if event.get("success") is not True
+        event
+        for event in raw_capacity_events
+        if event.get("success") is not True
     ]
     failure_codes = sorted(
         {
             str(event.get("failure_code", "unknown") or "unknown")
             for event in failed_capacity_events
+        }
+    )
+    promotion_failure_codes = sorted(
+        {
+            str(event.get("failure_code", "unknown") or "unknown")
+            for event in failed_promotion_events
         }
     )
 
@@ -6547,7 +6610,7 @@ def _validate_capacity_boundary_evidence(
     def event_identity(event: dict[str, Any], record: dict[str, Any]) -> bool:
         return bool(
             event.get("evidence_contract") == _SAVER_CAPACITY_BOUNDARY_SCHEMA
-            and event.get("request_id") == record.get("request_id")
+            and event.get("_resolved_request_id") == record.get("request_id")
             and event.get("run_nonce") == record.get("run_nonce")
             and event.get("prefix_index") == record.get("prefix_index")
             and event.get("capacity_role") == record.get("role")
@@ -6573,7 +6636,7 @@ def _validate_capacity_boundary_evidence(
         request_id = str(record.get("request_id", "") or "")
         request_events = [
             event for event in capacity_events
-            if event.get("request_id") == request_id
+            if event.get("_resolved_request_id") == request_id
         ]
         scheduler = [
             event for event in request_events
@@ -6744,10 +6807,9 @@ def _validate_capacity_boundary_evidence(
         ssd_chain_valid = True
         if ssd_keys:
             promotions = [
-                event for event in events
-                if event.get("event") == "promotion_gpu_load_completed"
-                and event.get("success") is True
-                and event.get("request_id") == request_id
+                event for event in promotion_events
+                if event.get("success") is True
+                and event.get("_resolved_request_id") == request_id
                 and event_key_ids(event) is not None
             ]
             ssd_loads = [
@@ -6804,11 +6866,30 @@ def _validate_capacity_boundary_evidence(
         if isinstance(aggregate_boundary, dict)
         else None
     )
+    aggregate_resolved_ids: list[str] | None = None
+    if (
+        isinstance(aggregate_completed_ids, list)
+        and all(
+            isinstance(request_id, str) and request_id
+            for request_id in aggregate_completed_ids
+        )
+    ):
+        aggregate_resolved_ids = []
+        for manager_request_id in aggregate_completed_ids:
+            resolved_request_id, _resolution = (
+                _saver_same_boundary_request_id_resolution(
+                    manager_request_id,
+                    known_id_list,
+                )
+            )
+            if resolved_request_id is None:
+                aggregate_resolved_ids = None
+                break
+            aggregate_resolved_ids.append(resolved_request_id)
     aggregate_id_set = (
-        set(aggregate_completed_ids)
-        if isinstance(aggregate_completed_ids, list)
-        and all(isinstance(request_id, str) and request_id for request_id in aggregate_completed_ids)
-        and len(set(aggregate_completed_ids)) == len(aggregate_completed_ids)
+        set(aggregate_resolved_ids)
+        if aggregate_resolved_ids is not None
+        and len(set(aggregate_resolved_ids)) == len(aggregate_resolved_ids)
         else None
     )
     expected_aggregate_ids = {
@@ -6835,8 +6916,10 @@ def _validate_capacity_boundary_evidence(
         and not raw_metrics.get("foreign_events")
         and invalid_raw_event_count == 0
         and not foreign_capacity_events
+        and not foreign_promotion_events
         and not unexpected_capacity_events
         and not failure_codes
+        and not promotion_failure_codes
         and record_identity_valid
         and len(per_request) == len(records)
         and bool(per_request)
@@ -6855,10 +6938,16 @@ def _validate_capacity_boundary_evidence(
             else "coverage shortfall lacks an authoritative terminal lookup reason"
         ),
         "failure_codes": failure_codes,
+        "promotion_failure_codes": promotion_failure_codes,
         "raw_metrics_parse_error_count": len(raw_metrics.get("parse_errors", [])),
         "raw_metrics_foreign_event_count": len(raw_metrics.get("foreign_events", [])),
         "invalid_raw_event_count": invalid_raw_event_count,
         "foreign_capacity_event_count": len(foreign_capacity_events),
+        "request_id_resolution_counts": request_id_resolution_counts,
+        "foreign_promotion_event_count": len(foreign_promotion_events),
+        "promotion_request_id_resolution_counts": (
+            promotion_request_id_resolution_counts
+        ),
         "unexpected_capacity_event_count": len(unexpected_capacity_events),
         "per_request": per_request,
         "raw_complete_tokens": raw_complete_tokens,
