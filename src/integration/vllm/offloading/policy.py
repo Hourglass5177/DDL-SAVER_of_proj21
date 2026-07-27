@@ -160,6 +160,7 @@ class SAVERPolicyCoordinator:
         store_probation_tokens: int | None = None,
         store_frontier_growth_factor: int | None = None,
         expected_kv_groups: int = 1,
+        diagnostic_force_ssd_backing: bool = False,
         max_entries: int = 64_000,
         engine: SAVERPolicyEngine | None = None,
         policy_mode: str = "saver",
@@ -174,6 +175,18 @@ class SAVERPolicyCoordinator:
         self.store_admission_mode = str(store_admission_mode).lower()
         if self.store_admission_mode not in {"adaptive", "all"}:
             raise ValueError("store_admission_mode must be adaptive or all")
+        if not isinstance(diagnostic_force_ssd_backing, bool):
+            raise ValueError("diagnostic_force_ssd_backing must be boolean")
+        self.diagnostic_force_ssd_backing = diagnostic_force_ssd_backing
+        if self.diagnostic_force_ssd_backing and not (
+            self.ssd_enabled
+            and self.backing_mode == "eager"
+            and self.store_admission_mode == "all"
+        ):
+            raise ValueError(
+                "diagnostic_force_ssd_backing requires SSD, eager backing, "
+                "and all admission"
+            )
         self.store_probation_tokens = max(
             self.block_tokens,
             int(store_probation_tokens or self.block_tokens * 16),
@@ -681,6 +694,28 @@ class SAVERPolicyCoordinator:
             decision = replace(decision, backing_tier=None)
         if self.store_admission_mode == "adaptive" and decision.admit:
             decision = replace(decision, target_tier=Tier.CPU, backing_tier=None)
+        if self.diagnostic_force_ssd_backing:
+            original_target = (
+                decision.target_tier.name if decision.target_tier is not None else None
+            )
+            original_backing = (
+                decision.backing_tier.name if decision.backing_tier is not None else None
+            )
+            decision = replace(
+                decision,
+                admit=True,
+                target_tier=Tier.CPU,
+                backing_tier=Tier.SSD,
+                reason="capacity_diagnostic_forced_ssd_backing",
+                metadata={
+                    **decision.metadata,
+                    "diagnostic_force_ssd_backing": True,
+                    "diagnostic_original_admit": decision.admit,
+                    "diagnostic_original_reason": decision.reason,
+                    "diagnostic_original_target_tier": original_target,
+                    "diagnostic_original_backing_tier": original_backing,
+                },
+            )
         return decision, signals
 
     def _fast_budget_rejection(

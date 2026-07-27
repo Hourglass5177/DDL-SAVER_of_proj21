@@ -82,6 +82,7 @@ _ALLOWED_EXTRA_CONFIG = {
     "diagnostic_pair_index",
     "diagnostic_expected_gpu_local_tokens",
     "capacity_run_nonce",
+    "diagnostic_force_ssd_backing",
 }
 
 
@@ -124,6 +125,38 @@ def _validate_promotion_queue_config(
     if max_waiters <= 0:
         raise ValueError("promotion_max_waiters must be positive")
     return hard_timeout_s, safety_factor, max_waiters
+
+
+def _validate_diagnostic_force_ssd_backing(
+    enabled: Any,
+    *,
+    diagnostic_gate_mode: Any,
+    persistence_mode: str,
+    backing_mode: str,
+    store_admission_mode: str,
+    metrics_mode: Any,
+    ssd_bytes: int,
+) -> bool:
+    """Allow forced backing only for the isolated capacity qualification path."""
+    if not isinstance(enabled, bool):
+        raise ValueError("diagnostic_force_ssd_backing must be boolean")
+    if not enabled:
+        return False
+    valid = (
+        diagnostic_gate_mode == "capacity-boundary-v1"
+        and persistence_mode == "run"
+        and backing_mode == "eager"
+        and store_admission_mode == "all"
+        and metrics_mode == "diagnostic"
+        and ssd_bytes > 0
+    )
+    if not valid:
+        raise ValueError(
+            "diagnostic_force_ssd_backing requires capacity-boundary-v1, "
+            "run persistence, eager backing, all admission, diagnostic "
+            "metrics, and positive SSD capacity"
+        )
+    return True
 
 
 class SAVEROffloadingSpec(CPUOffloadingSpec):
@@ -235,6 +268,15 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         ).lower()
         if self.store_admission_mode not in {"adaptive", "all"}:
             raise ValueError("store_admission_mode must be adaptive or all")
+        self.diagnostic_force_ssd_backing = _validate_diagnostic_force_ssd_backing(
+            self.extra_config.get("diagnostic_force_ssd_backing", False),
+            diagnostic_gate_mode=self.extra_config.get("diagnostic_gate_mode"),
+            persistence_mode=self.ssd_persistence_mode,
+            backing_mode=self.ssd_backing_mode,
+            store_admission_mode=self.store_admission_mode,
+            metrics_mode=str(self.extra_config.get("metrics_mode", "diagnostic")),
+            ssd_bytes=self.ssd_bytes,
+        )
         raw_store_probation_tokens = self.extra_config.get(
             "store_probation_tokens"
         )
@@ -424,6 +466,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             store_probation_tokens=self.store_probation_tokens,
             store_frontier_growth_factor=self.store_frontier_growth_factor,
             expected_kv_groups=len(self.kv_cache_config.kv_cache_groups),
+            diagnostic_force_ssd_backing=self.diagnostic_force_ssd_backing,
         )
         primary = SAVERPrimaryTierOffloadingManager(
             num_blocks=self.num_blocks,

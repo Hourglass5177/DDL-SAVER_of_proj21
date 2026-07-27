@@ -9,7 +9,11 @@ import pytest
 from scripts.check_module_boundaries import boundary_violations, imported_modules, repository_boundary_violations
 from scripts.check_repository_hygiene import hygiene_violations, tracked_paths
 from src.integration.vllm.offloading.codec import IdentityCodec
-from src.integration.vllm.offloading.spec import _validate_persistence_config, _validate_promotion_queue_config
+from src.integration.vllm.offloading.spec import (
+    _validate_diagnostic_force_ssd_backing,
+    _validate_persistence_config,
+    _validate_promotion_queue_config,
+)
 from src.runtime.artifacts import sha256_file, write_sha256_manifest
 
 
@@ -29,6 +33,42 @@ def test_restart_and_promotion_config_fail_closed_on_unsafe_values():
             _validate_persistence_config(*args)
     with pytest.raises(ValueError):
         _validate_promotion_queue_config(0, 1, 1)
+
+
+def test_forced_ssd_backing_is_limited_to_capacity_qualification():
+    valid = {
+        "diagnostic_gate_mode": "capacity-boundary-v1",
+        "persistence_mode": "run",
+        "backing_mode": "eager",
+        "store_admission_mode": "all",
+        "metrics_mode": "diagnostic",
+        "ssd_bytes": 1,
+    }
+    assert _validate_diagnostic_force_ssd_backing(True, **valid) is True
+    # When the flag is absent, regular restart/deferred operation retains its
+    # established contract instead of inheriting diagnostic restrictions.
+    assert _validate_diagnostic_force_ssd_backing(
+        False,
+        diagnostic_gate_mode=None,
+        persistence_mode="restart",
+        backing_mode="deferred",
+        store_admission_mode="adaptive",
+        metrics_mode="summary",
+        ssd_bytes=0,
+    ) is False
+    for field, value in (
+        ("diagnostic_gate_mode", "same-boundary-v1"),
+        ("persistence_mode", "restart"),
+        ("backing_mode", "deferred"),
+        ("store_admission_mode", "adaptive"),
+        ("metrics_mode", "summary"),
+        ("ssd_bytes", 0),
+    ):
+        invalid = {**valid, field: value}
+        with pytest.raises(ValueError, match="diagnostic_force_ssd_backing"):
+            _validate_diagnostic_force_ssd_backing(True, **invalid)
+    with pytest.raises(ValueError, match="boolean"):
+        _validate_diagnostic_force_ssd_backing("true", **valid)
 
 
 @pytest.mark.parametrize("header", [

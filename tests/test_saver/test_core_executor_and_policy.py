@@ -7,6 +7,7 @@ import threading
 import pytest
 
 from src.integration.vllm.offloading.io_executor import CancelDisposition, DualPriorityBlockExecutor
+from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
 from src.saver.runtime.policy_engine import PolicySignals, SAVERDecision, SAVERPolicyEngine
 from src.saver.storage.base import Tier
 from src.integration.vllm.offloading.manager import SAVERTieringOffloadingManager
@@ -150,6 +151,47 @@ def test_policy_feedback_changes_only_explicitly_observed_key():
     engine.record_feedback("hot", reused=True)
     assert engine.predict_reuse(PolicySignals(key="hot")) > cold
     assert engine.predict_reuse(PolicySignals(key="cold")) == cold
+
+
+def test_capacity_force_ssd_backing_is_explicit_and_auditable():
+    class CpuOnlyEngine:
+        @staticmethod
+        def decide_store(_signals):
+            return SAVERDecision(
+                "store", True, Tier.CPU, 0.25, "cpu_only_test"
+            )
+
+    key = b"k" * 32 + (0).to_bytes(4, "big")
+    normal = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        backing_mode="eager",
+        store_admission_mode="all",
+        engine=CpuOnlyEngine(),
+    ).decide_store(key)
+    assert normal.admit is True
+    assert normal.target_tier is Tier.CPU
+    assert normal.backing_tier is None
+
+    forced = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        backing_mode="eager",
+        store_admission_mode="all",
+        diagnostic_force_ssd_backing=True,
+        engine=CpuOnlyEngine(),
+    ).decide_store(key)
+    assert forced.admit is True
+    assert forced.target_tier is Tier.CPU
+    assert forced.backing_tier is Tier.SSD
+    assert forced.reason == "capacity_diagnostic_forced_ssd_backing"
+    assert forced.metadata == {
+        "diagnostic_force_ssd_backing": True,
+        "diagnostic_original_admit": True,
+        "diagnostic_original_reason": "cpu_only_test",
+        "diagnostic_original_target_tier": "CPU",
+        "diagnostic_original_backing_tier": None,
+    }
 
 
 def test_partial_prefix_reservation_keeps_kv_groups_atomic_and_tail_separate():

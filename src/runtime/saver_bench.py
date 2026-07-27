@@ -423,6 +423,105 @@ def _single_result_partial_prefix_cpu_config(
     }
 
 
+def _configure_capacity_boundary_cpu_pool(
+    args: argparse.Namespace, model_params: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Reserve the capacity probe's complete reference prefix plus headroom.
+
+    This diagnostic needs room to publish a complete reference prefix before
+    it can demonstrate an SSD-backed recovery.  It intentionally shares the
+    local-HuggingFace geometry requirement of the partial-prefix gate but does
+    not alter normal capacity, throughput, restart, or service-gate budgets.
+    """
+    if not bool(getattr(args, "capacity_boundary_diagnostic", False)):
+        return None
+
+    geometry_source = model_params.get("geometry_source")
+    if geometry_source != "local_huggingface_config":
+        raise ValueError(
+            "capacity-boundary diagnostic requires KV geometry parsed from "
+            "the served local HuggingFace config"
+        )
+    bytes_per_token = int(model_params.get("bytes_per_token", 0) or 0)
+    geometry_dtype = str(model_params.get("geometry_dtype", "") or "")
+    if bytes_per_token <= 0 or geometry_dtype not in {
+        "float16",
+        "bfloat16",
+        "float32",
+    }:
+        raise ValueError("capacity-boundary diagnostic has invalid KV geometry")
+
+    block_tokens = int(getattr(args, "service_gate_block_tokens", 16) or 16)
+    reference_tokens = int(getattr(args, "context_len", 0) or 0)
+    if block_tokens <= 0 or reference_tokens <= 0:
+        raise ValueError("capacity-boundary diagnostic needs positive geometry")
+    if reference_tokens % block_tokens:
+        raise ValueError(
+            "capacity-boundary diagnostic reference must contain complete KV blocks"
+        )
+    reference_blocks = reference_tokens // block_tokens
+    reserved_blocks = reference_blocks + max(
+        8, math.ceil(reference_blocks * 0.10)
+    )
+    minimum_gib = (
+        reserved_blocks * block_tokens * bytes_per_token / 1024**3
+    )
+    previous_budget = getattr(args, "_capacity_boundary_cpu_pool", None)
+    requested_gib = float(
+        previous_budget.get("requested_gib")
+        if isinstance(previous_budget, dict)
+        and previous_budget.get("requested_gib") is not None
+        else getattr(args, "lmcache_cpu_gb", 0.0) or 0.0
+    )
+    if not math.isfinite(requested_gib) or requested_gib < 0:
+        raise ValueError("capacity-boundary diagnostic has invalid CPU budget")
+    effective_gib = max(requested_gib, minimum_gib)
+    args.lmcache_cpu_gb = effective_gib
+    budget = {
+        "requested_gib": requested_gib,
+        "effective_gib": effective_gib,
+        "minimum_gib": minimum_gib,
+        "reference_blocks": reference_blocks,
+        "reserved_blocks": reserved_blocks,
+        "geometry_source": geometry_source,
+        "geometry_dtype": geometry_dtype,
+        "geometry_bytes_per_token": bytes_per_token,
+        "geometry_block_tokens": block_tokens,
+    }
+    args._capacity_boundary_cpu_pool = budget
+    return budget
+
+
+def _single_result_capacity_boundary_cpu_config(
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Expose capacity-probe CPU geometry without relabeling formal runs."""
+    budget = getattr(args, "_capacity_boundary_cpu_pool", None)
+    if not isinstance(budget, dict):
+        budget = {}
+    return {
+        "capacity_boundary_cpu_pool_requested_gib": budget.get("requested_gib"),
+        "capacity_boundary_cpu_pool_effective_gib": budget.get("effective_gib"),
+        "capacity_boundary_cpu_pool_minimum_gib": budget.get("minimum_gib"),
+        "capacity_boundary_cpu_pool_reference_blocks": budget.get(
+            "reference_blocks"
+        ),
+        "capacity_boundary_cpu_pool_reserved_blocks": budget.get(
+            "reserved_blocks"
+        ),
+        "capacity_boundary_cpu_pool_geometry_source": budget.get(
+            "geometry_source"
+        ),
+        "capacity_boundary_cpu_pool_geometry_dtype": budget.get("geometry_dtype"),
+        "capacity_boundary_cpu_pool_geometry_bytes_per_token": budget.get(
+            "geometry_bytes_per_token"
+        ),
+        "capacity_boundary_cpu_pool_geometry_block_tokens": budget.get(
+            "geometry_block_tokens"
+        ),
+    }
+
+
 # ═══════════════════════════════════════════════════════════════════
 # GPU / model parameter table (replaces hardcoded constants)
 # ═══════════════════════════════════════════════════════════════════
@@ -1651,6 +1750,10 @@ def _build_server_cmd(
             if not str(saver_capacity_boundary_diagnostic["capacity_run_nonce"]):
                 raise ValueError("SAVER capacity-boundary run nonce is missing")
             extra_cfg.update(saver_capacity_boundary_diagnostic)
+            # Qualification uses an eager complete CPU+SSD copy.  The spec
+            # independently validates this flag against the effective modes
+            # before it reaches the policy coordinator.
+            extra_cfg["diagnostic_force_ssd_backing"] = True
         kv_config = {
             "kv_connector": connector_name,
             "kv_connector_module_path": connector_module,
@@ -1729,6 +1832,19 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         _configure_partial_prefix_cpu_pool(
             args, _partial_prefix_service_kv_geometry(model_path)
         )
+    if bool(getattr(args, "capacity_boundary_diagnostic", False)):
+        capacity_budget = _configure_capacity_boundary_cpu_pool(
+            args, _partial_prefix_service_kv_geometry(model_path)
+        )
+        server_contract = getattr(
+            args, "_saver_capacity_boundary_server_contract", None
+        )
+        if not isinstance(capacity_budget, dict) or not isinstance(
+            server_contract, dict
+        ):
+            raise ValueError("capacity-boundary CPU/server contract is unavailable")
+        server_contract["cpu_pool"] = dict(capacity_budget)
+        server_contract["diagnostic_force_ssd_backing"] = True
     run_id = f"{time.time_ns()}-p{os.getpid()}-port{args.port}"
     runtime_parent = Path(
         getattr(args, "runtime_parent", None)
@@ -1951,6 +2067,9 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         ),
         "saver_same_boundary_server_contract": getattr(
             args, "_saver_same_boundary_server_contract", None
+        ),
+        "saver_capacity_boundary_server_contract": getattr(
+            args, "_saver_capacity_boundary_server_contract", None
         ),
         "service_gate_evidence": bool(
             getattr(args, "service_gate_evidence", False)
@@ -6560,6 +6679,26 @@ def _validate_capacity_boundary_evidence(
         for event in raw_promotion_events
         if event.get("success") is not True
     ]
+    # SSD workers normally do not have a scheduler request ID.  This is
+    # intentional: their asynchronous events are bound to the current raw
+    # telemetry run, then to the capacity probe by its nonce-derived physical
+    # key.  Promotion is the request-scoped final step of that chain.
+    raw_ssd_store_events: list[dict[str, Any]] = []
+    raw_ssd_load_events: list[dict[str, Any]] = []
+    failed_ssd_chain_events: list[dict[str, Any]] = []
+    for event in events:
+        if event.get("event") not in {
+            "ssd_store_complete",
+            "ssd_load_complete",
+            "ssd_load_rejected",
+        }:
+            continue
+        if event["event"] == "ssd_store_complete":
+            raw_ssd_store_events.append(event)
+        elif event["event"] == "ssd_load_complete":
+            raw_ssd_load_events.append(event)
+        if event.get("success") is not True:
+            failed_ssd_chain_events.append(event)
     allowed_capacity_events = {
         "capacity_scheduler_boundary_observed",
         "capacity_external_gpu_load_prepared",
@@ -6607,6 +6746,14 @@ def _validate_capacity_boundary_evidence(
         keys = set(value)
         return keys if len(keys) == len(value) else None
 
+    def event_relates_to_key(event: dict[str, Any], key: str) -> bool:
+        key_ids = event_key_ids(event)
+        return bool(
+            (key_ids is not None and key in key_ids)
+            or event.get("failed_key") == key
+            or event.get("key_id") == key
+        )
+
     def event_identity(event: dict[str, Any], record: dict[str, Any]) -> bool:
         return bool(
             event.get("evidence_contract") == _SAVER_CAPACITY_BOUNDARY_SCHEMA
@@ -6628,6 +6775,8 @@ def _validate_capacity_boundary_evidence(
         return value
 
     per_request: list[dict[str, Any]] = []
+    request_ssd_keys: dict[str, set[str]] = {}
+    capacity_completed_at: dict[str, int | None] = {}
     raw_complete_tokens = raw_cpu_tokens = raw_ssd_tokens = 0
     record_identity_valid = bool(records) and len(known_ids) == len(records)
     for record in records:
@@ -6804,43 +6953,10 @@ def _validate_capacity_boundary_evidence(
             and gpu_positions.isdisjoint(external_positions)
             and gpu_positions | external_positions == expected_positions
         )
-        ssd_chain_valid = True
-        if ssd_keys:
-            promotions = [
-                event for event in promotion_events
-                if event.get("success") is True
-                and event.get("_resolved_request_id") == request_id
-                and event_key_ids(event) is not None
-            ]
-            ssd_loads = [
-                event for event in events
-                if event.get("event") == "ssd_load_complete"
-                and event.get("success") is True
-                and event_key_ids(event) is not None
-            ]
-            completed_at = (
-                event_timestamp_ns(completed[0])
-                if len(completed) == 1
-                else None
-            )
-            ssd_chain_valid = bool(
-                promotions
-                and ssd_loads
-                and completed_at is not None
-                and all(
-                    any(
-                        key in (event_key_ids(load) or set())
-                        and key in (event_key_ids(promotion) or set())
-                        and (load_at := event_timestamp_ns(load)) is not None
-                        and (promotion_at := event_timestamp_ns(promotion))
-                        is not None
-                        and load_at <= promotion_at <= completed_at
-                        for load in ssd_loads
-                        for promotion in promotions
-                    )
-                    for key in ssd_keys
-                )
-            )
+        request_ssd_keys[request_id] = set(ssd_keys)
+        capacity_completed_at[request_id] = (
+            event_timestamp_ns(completed[0]) if len(completed) == 1 else None
+        )
         per_request.append(
             {
                 "request_id": request_id,
@@ -6849,17 +6965,95 @@ def _validate_capacity_boundary_evidence(
                 "scheduler_valid": scheduler_valid,
                 "external_event_valid": external_valid,
                 "coverage_valid": coverage_valid,
-                "ssd_chain_valid": ssd_chain_valid,
+                "ssd_chain_valid": True,
+                "ssd_chain_failures": [],
                 "gpu_local_tokens": gpu_local_tokens if gpu_valid else None,
                 "external_complete_tokens": external_tokens,
                 "cpu_complete_tokens": cpu_tokens,
                 "ssd_complete_tokens": ssd_tokens,
-                "passed": coverage_valid and ssd_chain_valid,
+                "passed": coverage_valid,
             }
         )
         raw_complete_tokens += external_tokens
         raw_cpu_tokens += cpu_tokens
         raw_ssd_tokens += ssd_tokens
+
+    # The authenticated capacity completion assigns each observed physical key
+    # to one probe request inside this run-scoped metrics stream.  This lets us
+    # bind worker events without inventing a request ID that asynchronous
+    # store/load workers never emit.  The nonce authenticates the probe
+    # contract; it does not alter content-derived physical keys.  If a key
+    # appears in two capacity requests, its worker events are ambiguous and the
+    # entire evidence point is invalid.
+    ssd_key_owners: dict[str, set[str]] = {}
+    for request_id, keys in request_ssd_keys.items():
+        for key in keys:
+            ssd_key_owners.setdefault(key, set()).add(request_id)
+    shared_ssd_keys = {
+        key for key, owners in ssd_key_owners.items() if len(owners) != 1
+    }
+    for item in per_request:
+        request_id = str(item["request_id"])
+        failures: list[str] = []
+        completed_at = capacity_completed_at.get(request_id)
+        for key in sorted(request_ssd_keys.get(request_id, set())):
+            if key in shared_ssd_keys:
+                failures.append(f"{key}:multiple_request_owners")
+                continue
+            # Failed SSD terminals are requestless in the real worker path.
+            # A failure for this exact physical key blocks the probe globally,
+            # even if a different request happened to issue the failed job.
+            if any(
+                event_relates_to_key(event, key)
+                for event in failed_ssd_chain_events
+            ):
+                failures.append(f"{key}:failed_ssd_event")
+                continue
+            stores = [
+                event
+                for event in raw_ssd_store_events
+                if event.get("success") is True
+                and event_relates_to_key(event, key)
+            ]
+            loads = [
+                event
+                for event in raw_ssd_load_events
+                if event.get("success") is True
+                and event_relates_to_key(event, key)
+            ]
+            promotions = [
+                event
+                for event in promotion_events
+                if event.get("success") is True
+                and event.get("_resolved_request_id") == request_id
+                and event_relates_to_key(event, key)
+            ]
+            # Do not stitch an arbitrary sequence from repeated publications
+            # or loads.  The diagnostic accepts exactly one strictly ordered
+            # (store, load, same-request promotion) chain inside the capacity
+            # completion window; zero is missing/late and more than one is
+            # ambiguous evidence.
+            chains = [
+                (store, load, promotion)
+                for store in stores
+                for load in loads
+                for promotion in promotions
+                if (
+                    (store_at := event_timestamp_ns(store)) is not None
+                    and (load_at := event_timestamp_ns(load)) is not None
+                    and (promotion_at := event_timestamp_ns(promotion))
+                    is not None
+                    and completed_at is not None
+                    and store_at < load_at < promotion_at <= completed_at
+                )
+            ]
+            if not chains:
+                failures.append(f"{key}:missing_or_late_causal_chain")
+            elif len(chains) != 1:
+                failures.append(f"{key}:ambiguous_causal_chain")
+        item["ssd_chain_failures"] = failures
+        item["ssd_chain_valid"] = not failures
+        item["passed"] = bool(item["coverage_valid"] and not failures)
     aggregate_boundary = aggregate.get("capacity_boundary", {})
     aggregate_completed_ids = (
         aggregate_boundary.get("completed_request_ids")
@@ -6920,6 +7114,7 @@ def _validate_capacity_boundary_evidence(
         and not unexpected_capacity_events
         and not failure_codes
         and not promotion_failure_codes
+        and not failed_ssd_chain_events
         and record_identity_valid
         and len(per_request) == len(records)
         and bool(per_request)
@@ -6939,6 +7134,7 @@ def _validate_capacity_boundary_evidence(
         ),
         "failure_codes": failure_codes,
         "promotion_failure_codes": promotion_failure_codes,
+        "ssd_chain_failure_event_count": len(failed_ssd_chain_events),
         "raw_metrics_parse_error_count": len(raw_metrics.get("parse_errors", [])),
         "raw_metrics_foreign_event_count": len(raw_metrics.get("foreign_events", [])),
         "invalid_raw_event_count": invalid_raw_event_count,
@@ -7208,11 +7404,17 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "lmcache_cpu_gb": args.lmcache_cpu_gb,
             **_single_result_partial_prefix_cpu_config(args),
             "saver_ssd_gb": getattr(args, "saver_ssd_gb", None),
+            "saver_backing_mode": getattr(args, "saver_backing_mode", None),
             "saver_store_admission_mode": getattr(
                 args, "_saver_store_admission_mode", None
             ),
+            "metrics_mode": getattr(args, "metrics_mode", None),
+            "saver_capacity_boundary_server_contract": getattr(
+                args, "_saver_capacity_boundary_server_contract", None
+            ),
             **_single_result_store_probation_config(args),
             **_single_result_store_frontier_config(args),
+            **_single_result_capacity_boundary_cpu_config(args),
             "saver_backing_max_active_requests": getattr(
                 args, "saver_backing_max_active_requests", 0
             ),
@@ -8358,6 +8560,30 @@ def _validate_capacity_boundary_diagnostic_args(args: argparse.Namespace) -> boo
         "diagnostic_gate_mode": "capacity-boundary-v1",
         "capacity_run_nonce": run_nonce,
     }
+    # Capacity-boundary is a physical qualification probe.  It must store the
+    # complete working set eagerly regardless of a caller's normal performance
+    # tuning.  Preserve both sides in a separate contract before mutating the
+    # runtime arguments, so its diagnostic artifact cannot be mistaken for an
+    # adaptive/deferred performance point.
+    args._saver_capacity_boundary_server_contract = {
+        "connector_mode": "saver-offload",
+        "requested_backing_mode": getattr(args, "saver_backing_mode", None),
+        "requested_store_admission_mode": getattr(
+            args, "saver_store_admission_mode", None
+        ),
+        "requested_metrics_mode": getattr(args, "metrics_mode", None),
+        "backing_mode": "eager",
+        "store_admission_mode": "all",
+        "metrics_mode": "diagnostic",
+        "diagnostic_connector": {
+            "name": _SAVER_CAPACITY_CONNECTOR_NAME,
+            "module": _SAVER_CAPACITY_CONNECTOR_MODULE,
+            "gate_mode": "capacity-boundary-v1",
+        },
+        "diagnostic_force_ssd_backing": True,
+    }
+    args.saver_backing_mode = "eager"
+    args.saver_store_admission_mode = "all"
     return True
 
 

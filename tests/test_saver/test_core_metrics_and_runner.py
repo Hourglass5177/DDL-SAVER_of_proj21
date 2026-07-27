@@ -491,6 +491,12 @@ def _capacity_raw_inputs(*, ssd_recovery):
     }
     events.extend(
         [
+            {
+                "event": "ssd_store_complete",
+                "success": True,
+                "timestamp_ns": 15,
+                "completed_key_ids": ["ssd-key"],
+            },
             _capacity_raw_event(
                 "capacity_scheduler_boundary_observed",
                 recovery_id,
@@ -600,6 +606,134 @@ def test_capacity_raw_oracle_accepts_full_gpu_and_ssd_causal_chain():
     assert foreign_promotion["foreign_promotion_event_count"] == 1
 
 
+def test_capacity_raw_oracle_rejects_cross_request_ssd_key_ownership():
+    client, raw, aggregate = _capacity_raw_inputs(ssd_recovery=True)
+    reference_id = client["client_records"][0]["request_id"]
+    recovery_id = client["client_records"][1]["request_id"]
+    bad_raw = copy.deepcopy(raw)
+    for event in bad_raw["events"]:
+        if (
+            event.get("event") == "capacity_scheduler_boundary_observed"
+            and event.get("request_id") == reference_id
+        ):
+            event["gpu_local_tokens"] = 16
+    recovery_external_events = [
+        event
+        for event in bad_raw["events"]
+        if event.get("event") in {
+            "capacity_external_gpu_load_prepared",
+            "capacity_external_gpu_load_completed",
+        }
+        and event.get("request_id") == recovery_id
+    ]
+    for event in recovery_external_events:
+        duplicate = copy.deepcopy(event)
+        duplicate["request_id"] = reference_id
+        duplicate["capacity_role"] = "reference"
+        duplicate["timestamp_ns"] -= 5
+        bad_raw["events"].append(duplicate)
+    bad_aggregate = copy.deepcopy(aggregate)
+    bad_aggregate["capacity_boundary"] = {
+        "completed_request_count": 2,
+        "completed_request_ids": [reference_id, recovery_id],
+        "complete_tokens": 32,
+        "cpu_complete_tokens": 0,
+        "ssd_complete_tokens": 32,
+    }
+    bad = saver_bench._validate_capacity_boundary_evidence(
+        client, bad_raw, bad_aggregate
+    )
+    assert bad["passed"] is False
+    recovery = next(
+        item for item in bad["per_request"] if item["request_id"] == recovery_id
+    )
+    assert recovery["ssd_chain_valid"] is False
+    assert recovery["ssd_chain_failures"] == ["ssd-key:multiple_request_owners"]
+
+
+def test_capacity_raw_oracle_rejects_missing_late_or_ambiguous_ssd_chain():
+    client, raw, aggregate = _capacity_raw_inputs(ssd_recovery=True)
+    missing_store_raw = copy.deepcopy(raw)
+    missing_store_raw["events"] = [
+        event
+        for event in missing_store_raw["events"]
+        if event.get("event") != "ssd_store_complete"
+    ]
+    missing_store = saver_bench._validate_capacity_boundary_evidence(
+        client, missing_store_raw, aggregate
+    )
+    assert missing_store["passed"] is False
+    recovery_id = client["client_records"][1]["request_id"]
+    recovery = next(
+        item
+        for item in missing_store["per_request"]
+        if item["request_id"] == recovery_id
+    )
+    assert recovery["ssd_chain_failures"] == [
+        "ssd-key:missing_or_late_causal_chain"
+    ]
+
+    late_store_raw = copy.deepcopy(raw)
+    for event in late_store_raw["events"]:
+        if event.get("event") == "ssd_store_complete":
+            event["timestamp_ns"] = 21
+            break
+    late_store = saver_bench._validate_capacity_boundary_evidence(
+        client, late_store_raw, aggregate
+    )
+    assert late_store["passed"] is False
+    late_recovery = next(
+        item
+        for item in late_store["per_request"]
+        if item["request_id"] == recovery_id
+    )
+    assert late_recovery["ssd_chain_failures"] == [
+        "ssd-key:missing_or_late_causal_chain"
+    ]
+
+    duplicate_raw = copy.deepcopy(raw)
+    duplicate_raw["events"].append(
+        {
+            "event": "ssd_store_complete",
+            "success": True,
+            "timestamp_ns": 16,
+            "completed_key_ids": ["ssd-key"],
+        }
+    )
+    duplicate = saver_bench._validate_capacity_boundary_evidence(
+        client, duplicate_raw, aggregate
+    )
+    assert duplicate["passed"] is False
+    recovery = next(
+        item for item in duplicate["per_request"] if item["request_id"] == recovery_id
+    )
+    assert recovery["ssd_chain_valid"] is False
+    assert recovery["ssd_chain_failures"] == ["ssd-key:ambiguous_causal_chain"]
+
+    rejected_raw = copy.deepcopy(raw)
+    rejected_raw["events"].append(
+        {
+            "event": "ssd_load_rejected",
+            "success": False,
+            "timestamp_ns": 25,
+            "key_id": "ssd-key",
+            "failure_code": "checksum_mismatch",
+        }
+    )
+    rejected = saver_bench._validate_capacity_boundary_evidence(
+        client, rejected_raw, aggregate
+    )
+    assert rejected["passed"] is False
+    rejected_recovery = next(
+        item
+        for item in rejected["per_request"]
+        if item["request_id"] == recovery_id
+    )
+    assert rejected_recovery["ssd_chain_failures"] == [
+        "ssd-key:failed_ssd_event"
+    ]
+
+
 def test_capacity_raw_oracle_rejects_aggregate_noise_and_foreign_capacity_event():
     client, raw, aggregate = _capacity_raw_inputs(ssd_recovery=True)
     noisy_aggregate = copy.deepcopy(aggregate)
@@ -673,6 +807,7 @@ def test_capacity_diagnostic_is_isolated_from_formal_command_and_gates():
         mlt_mode="off",
         native_cpu_ops="auto",
         mlt_staging_pool_mb=64,
+        saver_store_admission_mode="adaptive",
         promotion_queue_hard_timeout_s=1.0,
         promotion_queue_safety_factor=2.0,
         promotion_max_waiters=8,
@@ -694,8 +829,115 @@ def test_capacity_diagnostic_is_isolated_from_formal_command_and_gates():
     )
     assert "--capacity-boundary-diagnostic" not in formal
     assert "--metrics-mode" not in formal
+    assert "--saver-backing-mode" not in formal
+    assert formal[formal.index("--saver-store-admission-mode") + 1] == "adaptive"
     assert "--capacity-boundary-diagnostic" in diagnostic
     assert diagnostic[diagnostic.index("--metrics-mode") + 1] == "diagnostic"
+    assert "--saver-backing-mode" not in diagnostic
+    assert diagnostic[
+        diagnostic.index("--saver-store-admission-mode") + 1
+    ] == "adaptive"
+
+    diagnostic_args = SimpleNamespace(
+        capacity_boundary_diagnostic=True,
+        connector_mode="saver-offload",
+        workload="working_set_reuse",
+        capacity_fillers=2,
+        metrics_mode="diagnostic",
+        output_dir="/tmp/capacity-diagnostic",
+        service_gate_evidence=False,
+        trace_pair_diagnostic=False,
+        require_mlt_roundtrip=False,
+        expansion_sweep=False,
+        ablation=None,
+        saver_store_admission_mode="adaptive",
+    )
+    assert saver_bench._validate_capacity_boundary_diagnostic_args(
+        diagnostic_args
+    ) is True
+    assert diagnostic_args.saver_backing_mode == "eager"
+    assert diagnostic_args.saver_store_admission_mode == "all"
+    assert diagnostic_args._saver_capacity_boundary_server_contract == {
+        "connector_mode": "saver-offload",
+        "requested_backing_mode": None,
+        "requested_store_admission_mode": "adaptive",
+        "requested_metrics_mode": "diagnostic",
+        "backing_mode": "eager",
+        "store_admission_mode": "all",
+        "metrics_mode": "diagnostic",
+        "diagnostic_connector": {
+            "name": "SaverCapacityBoundaryOffloadingConnector",
+            "module": "src.integration.vllm.offloading.diagnostic_connector",
+            "gate_mode": "capacity-boundary-v1",
+        },
+        "diagnostic_force_ssd_backing": True,
+    }
+    requested_gib = 0.25
+    geometry_block_tokens = 16
+    geometry_bytes_per_token = 16
+    reference_blocks = 1
+    reserved_blocks = reference_blocks + max(8, (reference_blocks + 9) // 10)
+    minimum_gib = reserved_blocks * geometry_bytes_per_token * geometry_block_tokens / 1024**3
+    diagnostic_payload = {
+        "config": {
+            "capacity_boundary_diagnostic": True,
+            "connector_mode": "saver-offload",
+            "saver_backing_mode": "eager",
+            "saver_store_admission_mode": "all",
+            "metrics_mode": "diagnostic",
+            "capacity_boundary_cpu_pool_requested_gib": requested_gib,
+            "capacity_boundary_cpu_pool_effective_gib": requested_gib,
+            "capacity_boundary_cpu_pool_minimum_gib": minimum_gib,
+            "capacity_boundary_cpu_pool_reference_blocks": reference_blocks,
+            "capacity_boundary_cpu_pool_reserved_blocks": reserved_blocks,
+            "capacity_boundary_cpu_pool_geometry_source": "local_huggingface_config",
+            "capacity_boundary_cpu_pool_geometry_dtype": "float16",
+            "capacity_boundary_cpu_pool_geometry_bytes_per_token": geometry_bytes_per_token,
+            "capacity_boundary_cpu_pool_geometry_block_tokens": geometry_block_tokens,
+            "saver_capacity_boundary_server_contract": (
+                diagnostic_args._saver_capacity_boundary_server_contract
+            ),
+        },
+    }
+    diagnostic_payload["config"]["saver_capacity_boundary_server_contract"][
+        "cpu_pool"
+    ] = {
+        "requested_gib": requested_gib,
+        "effective_gib": requested_gib,
+        "minimum_gib": minimum_gib,
+        "reference_blocks": reference_blocks,
+        "reserved_blocks": reserved_blocks,
+        "geometry_source": "local_huggingface_config",
+        "geometry_dtype": "float16",
+        "geometry_bytes_per_token": geometry_bytes_per_token,
+        "geometry_block_tokens": geometry_block_tokens,
+    }
+    assert competition_metrics._capacity_boundary_server_contract(
+        diagnostic_payload
+    )["passed"] is True
+    malformed_payload = copy.deepcopy(diagnostic_payload)
+    malformed_payload["config"]["saver_backing_mode"] = "deferred"
+    assert competition_metrics._capacity_boundary_server_contract(
+        malformed_payload
+    )["passed"] is False
+    malformed_force_payload = copy.deepcopy(diagnostic_payload)
+    malformed_force_payload["config"]["saver_capacity_boundary_server_contract"][
+        "diagnostic_force_ssd_backing"
+    ] = False
+    assert competition_metrics._capacity_boundary_server_contract(
+        malformed_force_payload
+    )["passed"] is False
+    malformed_cpu_pool_payload = copy.deepcopy(diagnostic_payload)
+    malformed_cpu_pool_payload["config"][
+        "capacity_boundary_cpu_pool_reserved_blocks"
+    ] = reserved_blocks + 1
+    assert competition_metrics._capacity_boundary_server_contract(
+        malformed_cpu_pool_payload
+    )["passed"] is False
+    formal_args = SimpleNamespace(capacity_boundary_diagnostic=False)
+    assert saver_bench._validate_capacity_boundary_diagnostic_args(formal_args) is False
+    assert not hasattr(formal_args, "saver_backing_mode")
+    assert not hasattr(formal_args, "saver_store_admission_mode")
     assert competition_metrics._capacity_point_contract(
         args, capacity_boundary_diagnostic=False
     ) == ("saver.effective-context.v2", 0.95)
@@ -712,7 +954,19 @@ def test_capacity_diagnostic_is_isolated_from_formal_command_and_gates():
         errors=0,
         resource_valid=True,
         commit_evidence_passed=True,
+        server_contract_passed=True,
     ) == "pass"
+    assert competition_metrics._capacity_point_classification(
+        process_returncode=0,
+        payload={"capacity_boundary_evidence": {"classification": "pass"}},
+        client_contract_passed=True,
+        physical_coverage_passed=True,
+        exact=True,
+        errors=0,
+        resource_valid=True,
+        commit_evidence_passed=True,
+        server_contract_passed=False,
+    ) == "invalid_measurement"
     assert competition_metrics._capacity_point_classification(
         process_returncode=0,
         payload={
@@ -741,6 +995,52 @@ def test_capacity_diagnostic_is_isolated_from_formal_command_and_gates():
         resource_valid=True,
         commit_evidence_passed=True,
     ) == "invalid_measurement"
+
+
+def test_capacity_cpu_pool_auto_bump_is_local_to_capacity_diagnostic():
+    geometry = {
+        "geometry_source": "local_huggingface_config",
+        "geometry_dtype": "float16",
+        "bytes_per_token": 1024,
+    }
+    diagnostic = SimpleNamespace(
+        capacity_boundary_diagnostic=True,
+        context_len=160,
+        service_gate_block_tokens=16,
+        lmcache_cpu_gb=1e-12,
+    )
+    budget = saver_bench._configure_capacity_boundary_cpu_pool(
+        diagnostic, geometry
+    )
+    assert budget is not None
+    assert budget["requested_gib"] == 1e-12
+    assert budget["reference_blocks"] == 10
+    assert budget["reserved_blocks"] == 18
+    assert budget["effective_gib"] == budget["minimum_gib"]
+    assert diagnostic.lmcache_cpu_gb == budget["effective_gib"]
+    assert saver_bench._single_result_capacity_boundary_cpu_config(
+        diagnostic
+    )["capacity_boundary_cpu_pool_reference_blocks"] == 10
+
+    formal = SimpleNamespace(
+        capacity_boundary_diagnostic=False,
+        context_len=160,
+        service_gate_block_tokens=16,
+        lmcache_cpu_gb=0.25,
+    )
+    assert saver_bench._configure_capacity_boundary_cpu_pool(formal, geometry) is None
+    assert formal.lmcache_cpu_gb == 0.25
+    assert saver_bench._single_result_capacity_boundary_cpu_config(formal) == {
+        "capacity_boundary_cpu_pool_requested_gib": None,
+        "capacity_boundary_cpu_pool_effective_gib": None,
+        "capacity_boundary_cpu_pool_minimum_gib": None,
+        "capacity_boundary_cpu_pool_reference_blocks": None,
+        "capacity_boundary_cpu_pool_reserved_blocks": None,
+        "capacity_boundary_cpu_pool_geometry_source": None,
+        "capacity_boundary_cpu_pool_geometry_dtype": None,
+        "capacity_boundary_cpu_pool_geometry_bytes_per_token": None,
+        "capacity_boundary_cpu_pool_geometry_block_tokens": None,
+    }
 
 
 @pytest.mark.parametrize(

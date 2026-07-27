@@ -171,3 +171,73 @@ SSD链只消费已唯一归属到同一稳定request ID的promotion；相关22�
 `competition_metrics.json` SHA256为
 `375a54976dc5321601ba242991e3d9cc529b373cbec6a6b09df34f467f6f3017`。该工件没有external
 hit、demote或promote，只能证明ID适配缺口，不能提供SSD因果或容量证据。
+
+ID修复提交`3c177b2b2a3831a19e16c9020f2b1bc31588dbbc`上的同配置复验确认解析缺口已经
+闭合：16个capacity事件均通过唯一`cmpl_envelope`解析，foreign、parse、unexpected、
+capacity/promotion failure均为0，aggregate对账通过。但point仍严格为
+`invalid_measurement`：8个reference各有4080 GPU-local tokens，8个recovery的GPU-local、
+CPU和SSD恢复均为0。worker确有24次`gpu_to_cpu_complete`，scheduler的24次
+`backing_admission`却全部因`backing_cost_unavailable`拒绝，40次
+`store_prefix_admission`的`requested_backing_blocks=0`；没有SSD store、publish、load或
+promotion。
+
+因此第二次失败不是SSD容量不足、读取慢或事件漏记，而是资格诊断仍继承
+`adaptive + deferred`性能默认；fresh run没有store/load/recompute成本样本时不会建立SSD
+backing。修复边界只应让`capacity-boundary`诊断显式强制`all + eager`并记录caller请求值与
+实际值，正式capacity/throughput继续保持`adaptive + deferred`。生产admission、SSD、
+codec和promotion状态机不应为此修改。复验工件位于
+`/root/autodl-tmp/proj21-capacity-fixed-3c177b2-f8/`；三项SHA256依次为：
+
+- `competition_metrics.json`：
+  `695305270f7c83711da493e9f3b91fc90bd06dcb586581767dec8955e951d0eb`
+- `capacity_point.json`：
+  `1e2000c9b05fda29205b392fb5b6fd97c3741a9f63d3748c43292d6c72f674d6`
+- `single_result.json`：
+  `e5ca3f46cd970ef4064a80f0378b1100c26126513137f9d916509098f659b5d2`
+
+按门禁已停止，没有运行吞吐、更多fillers或搜索。当前先修复并本地验证上述诊断资格合同；
+在新的独立审计通过前不得再次上云。
+
+### 2026-07-27 暂停检查点
+
+本地未提交第一阶段候选已经完成并通过22项聚焦测试及静态门禁：capacity diagnostic保存
+caller requested配置后强制effective `eager + all + diagnostic`，single-result和point
+重新核验server contract；缺失或篡改合同均为`invalid_measurement`。正式capacity/
+throughput不执行该覆盖，restart的`ssd_root → eager`既有语义未改变。
+
+但进一步源码审计证明该候选尚不足以上云：
+
+- Qwen3-4B 4096-token KV约0.5625 GiB；请求的0.25 GiB CPU primary不能容纳一个完整
+  prefix。`all`不走geometric clamp，超限会被上游原子拒绝；
+- `all`只扩展store接纳范围，`eager`只控制提交时机，二者都不自动令
+  `backing_tier=SSD`；低压CPU store仍可能被`should_persist`过滤；
+- 当前SSD因果门禁还缺少同run的`ssd_store_complete`前置证据。
+
+因此未提交候选是“第一阶段合同骨架”，不是完整修复，不得提交、推送或复验。下一步只做：
+capacity诊断专属CPU geometry auto-bump、受严格组合约束的force-SSD backing，以及对实际
+SSD恢复key的`store → load → 同request promotion → capacity complete`逐key门禁。全局
+`all`、正式adaptive/deferred、restart、same-boundary和SSD/codec/promotion状态机保持
+不变。完整reference store manifest尚未实现；没有它时不得声称完整工作集均已backed。
+
+## 8. Capacity资格合同第二阶段本地闭合
+
+暂停后的局部实现补齐了三个阻断，但没有修改SSD/codec/promotion状态机：
+
+1. capacity诊断从本地HuggingFace config取得KV bytes/token与dtype，按完整reference
+   prefix加`max(8 blocks, 10%)`计算CPU primary最低容量并auto-bump；requested、
+   effective、minimum、reference/reserved blocks及geometry全部写入server contract和
+   single-result，point consumer独立复算。非capacity诊断不调整预算；
+2. 新增`diagnostic_force_ssd_backing`，spec只允许
+   `capacity-boundary-v1 + run + eager + all + diagnostic + SSD>0`。policy在该显式标志
+   下保留原decision审计字段并强制CPU primary加SSD backing；普通`all`、formal、
+   restart和same-boundary不继承；
+3. raw oracle不向异步`ssd_store_complete`/`ssd_load_complete`虚构request ID，而是在当前
+   run原始shard中以认证capacity completion的物理key绑定唯一恢复请求。每个实际SSD恢复key
+   只接受唯一严格`store < load < 同request promotion ≤ capacity complete`链；缺失、迟到、
+   重复、失败、load rejected、foreign promotion和跨请求key均fail-closed。
+
+coder和独立tester均执行
+`test_core_metrics_and_runner.py + test_core_contracts.py + test_core_executor_and_policy.py`，
+结果各为`46 passed`；tester另复核compileall与`git diff --check`通过。最终独立只读审计
+结论为`NO-BLOCK`。本结果不包含原生GPU/vLLM复验，也没有完整reference backing manifest；
+因此不能据此产生完整工作集backing、容量边界、有效上下文倍数、吞吐或性能收益结论。

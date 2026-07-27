@@ -292,8 +292,8 @@ goodput、有效上下文扩展倍数、容量、8192、完整消融和最终矩
 - working-set prefix改为真实tokenizer严格等长token ID，首个KV block内高熵去重；
 - `saver.capacity-boundary.v1`逐请求绑定request/run/prefix/role/token SHA，记录scheduler
   GPU-local边界、CPU/SSD key逻辑位置及真实GPU complete；
-- runner从当前run原始事件逐请求对账GPU+external完整覆盖，SSD来源逐key要求
-  `ssd_load≤同request promotion≤capacity complete`，并与aggregate token和request集合
+- runner从当前run原始事件逐请求对账GPU+external完整覆盖，SSD来源逐key要求唯一严格
+  `ssd_store < ssd_load < 同request promotion ≤ capacity complete`，并与aggregate token和request集合
   精确对账；parse/foreign/失败/未知事件和合法0值误判均已闭合；
 - 固定诊断与冻结中的正式capacity命令隔离，diagnostic artifact明确不能产生性能claim。
 
@@ -311,6 +311,41 @@ hygiene、compileall、关键CLI help和`git diff --check`通过，独立审计`
 promotion及aggregate request ID；unmatched/ambiguous继续fail-closed，32项聚焦和静态
 门禁通过。独立复审进一步要求全部promotion也预解析并阻断额外foreign/失败事件；修复后
 相关22项、静态门禁和独立审计`PASS / NO BLOCK`。
+
+该修复以`3c177b2`推送后只复验相同fixed-fill8一次。ID门禁已经闭合：16个事件全部唯一
+解析，foreign/parse/failure为0且aggregate一致；但物理覆盖仍失败。reference各有4080
+GPU-local tokens，recovery的GPU-local和external均为0。worker完成24次GPU→CPU，24次
+backing admission却全部因`backing_cost_unavailable`拒绝，故没有SSD store/load或
+promotion。根因是资格诊断误继承`adaptive + deferred`性能默认，而fresh run没有成本样本。
+按停止条件没有运行吞吐或更多fillers。当前唯一任务改为仅修复capacity-boundary诊断合同：
+强制`all + eager`、记录requested/effective并验证正式路径仍为`adaptive + deferred`；
+生产admission/SSD/codec/promotion状态机不改。局部审计闭合前不上云。
+
+2026-07-27暂停检查点：上述第一阶段本地未提交候选已完成requested/effective合同、point
+硬校验和22项聚焦/静态验证，但深层审计证明`all + eager`仍不足，故不得提交或上云。
+Qwen3-4B的4096-token KV约0.5625 GiB，0.25 GiB CPU primary会原子拒绝完整prefix；同时
+`all/eager`不自动赋予SSD backing，oracle也尚缺同run `ssd_store_complete`前置链。
+明天唯一任务是完成诊断专属CPU geometry auto-bump、严格限于
+`capacity-boundary-v1 + run + eager + all + diagnostic + SSD>0`的force-SSD backing，
+以及实际恢复key的`store→load→promotion→complete`逐key门禁。全局`all`和正式路径不改；
+完整reference store manifest尚未实现，不能声称完整工作集均已backed。
+
+2026-07-27继续工作已闭合上述本地任务。capacity诊断现在只接受本地HuggingFace配置解析的
+KV geometry，按一个完整reference prefix加`max(8 blocks, 10%)`头部空间计算最低CPU
+primary容量，并同时记录requested/effective/minimum、block和dtype证据；非capacity路径
+不调整CPU预算。`diagnostic_force_ssd_backing`由spec严格限制为
+`capacity-boundary-v1 + run + eager + all + diagnostic + SSD>0`，普通`all`、formal、
+restart和same-boundary保持原语义。异步SSD store/load事件不伪造request ID；runner在当前
+run原始事件内以认证capacity completion的物理key建立唯一恢复请求归属，并只接受唯一严格
+`store < load < 同request promotion ≤ capacity complete`链。缺失、迟到、重复、失败、
+load rejected、foreign promotion或跨请求key均fail-closed。
+
+coder与tester分别执行同一受影响的三个测试文件，均为`46 passed`；tester另确认compileall
+和`git diff --check`通过。最终独立只读审计为`NO-BLOCK`。这仍只是本地合同资格：尚未进行
+本候选原生复验，完整reference backing manifest也未实现，不能声称完整工作集已backed、
+容量边界、有效上下文倍数或性能收益。下一步只形成提交/推送检查点，再决定是否在clean原生
+worktree复验一次相同fixed-fill8；任一身份、输出、资源、server contract或逐key物理链
+失败立即停止。
 
 ## 2. 当前架构
 
@@ -910,9 +945,13 @@ restart/crash/orphan、完整trace replay和正式指标矩阵仍属于原生集
 不得引用其表面吞吐。最终审计发现的非性能路径容量clamp边界已修复，集中36项和全部87项
 测试及静态门禁通过，提交和推送已完成。用户随后按§1.6书面解冻有效上下文和饱和吞吐的
 最小诊断；当前本地测量/arrival候选、32项聚焦、98项完整核心回归和独立审计已经闭合，
-唯一任务是提交推送原生ID envelope局部修复，并仅用相同fixed-fill8配置复验一次。该点
-通过后才
-决定是否运行一个arrival v2固定压力点；覆盖短缺在缺少最终lookup原因时不能启动边界搜索。
+ID envelope修复已经推送并用相同fixed-fill8复验；身份门禁通过，但资格probe因误用
+`adaptive + deferred`导致所有SSD backing在无成本样本时被拒绝，物理覆盖失败并已停止。
+第一阶段`all + eager`合同骨架之后的CPU完整prefix容量、诊断force-SSD和store-first
+因果门禁已经本地闭合；三个受影响测试文件46项通过，tester复核及auditor
+`NO-BLOCK`。当前唯一任务是更新文档并形成提交/推送检查点；之后只允许判断是否用相同
+fixed-fill8做一次clean原生资格复验，不增加fillers、probe或seed。覆盖短缺在缺少
+最终lookup原因时不能启动边界搜索。
 正式goodput搜索、容量搜索、8192矩阵、完整消融、最终矩阵、顺序平衡和多seed仍冻结。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；本轮性能clean worktree为

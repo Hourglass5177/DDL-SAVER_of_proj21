@@ -1268,3 +1268,97 @@ promotion。新增`cmpl_envelope`完整SSD因果正例及“合法promotion旁�
 当前唯一任务是提交推送，只用相同fixed-fill8配置复验一次；若仍有身份、raw/aggregate、
 输出、资源或物理因果失败，立即停止。由于该配置首次没有外部恢复，即使复验通过也只构成
 全GPU固定点事件资格，不是SSD因果、容量边界或context factor。
+
+### 同配置复验与资格准入根因
+
+ID修复提交并推送为`3c177b2b2a3831a19e16c9020f2b1bc31588dbbc`。云端从原脏工作树仅
+fetch，建立detached clean worktree`/root/proj21-capacity-3c177b2`；原生32项聚焦、
+module boundaries、repository hygiene和clean status通过。只复验相同8×4096、
+MLT off、0.25 GiB CPU、4 GiB SSD点，没有改变fillers或启动其他实验。
+
+请求身份缺口已经闭合：16个capacity事件均唯一解析为`cmpl_envelope`，foreign、parse、
+unexpected、capacity/promotion failure均为0，aggregate对账通过。point仍按物理门禁落为
+`invalid_measurement`：8个reference各有4080 GPU-local tokens，8个recovery的GPU-local、
+CPU、SSD tokens均为0。worker有24次`gpu_to_cpu_complete`，但scheduler的24次
+`backing_admission`全部为`accepted=false, reason=backing_cost_unavailable`；
+40次`store_prefix_admission`的`requested_backing_blocks=0`，没有SSD store、publish、
+load或promotion。
+
+根因是capacity-boundary资格诊断沿用了`adaptive + deferred`性能默认；fresh run尚无
+store/load/recompute成本样本，故数据只短暂进入CPU而没有建立SSD backing。这不是SSD容量
+不足、load慢或事件漏记。按停止条件没有继续吞吐、更多fillers或搜索。复验工件：
+
+- `/root/autodl-tmp/proj21-capacity-fixed-3c177b2-f8/`
+- `competition_metrics.json` SHA256
+  `695305270f7c83711da493e9f3b91fc90bd06dcb586581767dec8955e951d0eb`
+- `capacity_point.json` SHA256
+  `1e2000c9b05fda29205b392fb5b6fd97c3741a9f63d3748c43292d6c72f674d6`
+- `single_result.json` SHA256
+  `e5ca3f46cd970ef4064a80f0378b1100c26126513137f9d916509098f659b5d2`
+
+当前唯一任务是只在capacity-boundary诊断内强制`all + eager`，同时把caller请求值和实际
+生效值写入工件，并用正反例证明正式capacity/throughput仍保持`adaptive + deferred`。
+生产admission、SSD、codec和promotion状态机不改；聚焦测试和独立审计闭合前不上云。
+
+### 2026-07-27 暂停与未提交工作树
+
+暂停时本地`gzy`、`origin/gzy`和HEAD均为
+`3c177b2b2a3831a19e16c9020f2b1bc31588dbbc`，工作树保留六个明确修改文件：
+
+- `experiments/run_competition_metrics.py`
+- `src/runtime/saver_bench.py`
+- `tests/test_saver/test_core_metrics_and_runner.py`
+- 本handoff、`docs/current-status.md`和修复报告
+
+第一阶段代码候选保存requested配置后强制capacity diagnostic effective
+`eager + all + diagnostic`，把server contract写入single-result，并在point聚合时重新
+fail-closed核验；正式capacity/throughput和restart自动eager语义保持不变。其局部验证为
+`test_core_metrics_and_runner.py` 22 passed，module boundaries、repository hygiene、
+compileall、两项CLI help和`git diff --check`通过，tester对这一合同层结论为`NO-BLOCK`。
+这些修改尚未提交或推送。
+
+架构/reader复核随后发现更深阻断，因此第一阶段候选不得单独提交或上云：
+
+- Qwen3-4B 4096-token KV约0.5625 GiB，原0.25 GiB CPU primary无法容纳完整prefix；
+  `all`模式不走geometric clamp，超限会被上游原子拒绝；
+- `all`不等于强制SSD backing，`eager`也只控制提交时机；正常CPU decision仍可能被
+  `should_persist`过滤；
+- 当前raw oracle只证明`load→promotion→complete`，尚未要求同run成功store先于load。
+
+下一步唯一实现边界已由architect确定：capacity诊断专属CPU geometry auto-bump并记录
+requested/effective/minimum；仅在
+`capacity-boundary-v1 + run + eager + all + diagnostic + SSD>0`组合启用
+`diagnostic_force_ssd_backing`；对实际SSD恢复key要求
+`ssd_store_complete < ssd_load_complete < 同request promotion ≤ capacity complete`。
+不改变全局`all`、formal adaptive/deferred、restart、same-boundary或底层有界队列。
+完整reference store manifest尚未实现，因此即使最小链通过也不能声称完整工作集全部
+backed。暂停后未继续测试、提交、推送或云端运行。
+
+### 2026-07-27 继续工作：本地资格合同闭合
+
+HEAD与`origin/gzy`仍为`3c177b2b2a3831a19e16c9020f2b1bc31588dbbc`；本轮在原六个明确
+修改文件上增加`spec.py`、`policy.py`及两项核心测试文件，未覆盖未知修改。已完成：
+
+- capacity诊断专属CPU geometry auto-bump：只信任本地HuggingFace config，最低容量覆盖
+  完整reference prefix加`max(8 blocks, 10%)`，requested/effective/minimum和geometry同时
+  写入server contract、single-result并由point consumer复算；
+- `diagnostic_force_ssd_backing`仅在
+  `capacity-boundary-v1 + run + eager + all + diagnostic + SSD>0`有效；普通`all`、
+  formal、restart和same-boundary保持不变，原decision写入审计metadata；
+- 异步SSD store/load继续不带request ID。oracle从当前run原始事件读取物理key，再用认证
+  capacity completion建立唯一恢复request归属；每key要求唯一严格
+  `store < load < 同request promotion ≤ capacity complete`。缺失、迟到、重复、失败、
+  load rejected、foreign promotion和跨请求key全部fail-closed。
+
+验证证据：
+
+- coder：三个受影响测试文件`46 passed`，module boundaries、repository hygiene、
+  compileall及`git diff --check`通过；
+- tester独立复跑同三个文件：`46 passed in 9.66s`，并复核compileall与diff检查；
+- auditor最终独立只读审计：`NO-BLOCK`。
+
+本候选尚未进行原生vLLM/GPU复验，完整reference backing manifest仍未实现，所以不能声称
+完整工作集均已backed、容量边界、有效上下文倍数或性能收益。当前唯一任务是形成提交/推送
+检查点；之后若继续，只复验一次相同fixed-fill8 clean原生点，任一身份、输出、资源、
+server contract或逐key物理因果失败立即停止。正式goodput、容量搜索、8192、完整消融和
+最终矩阵继续冻结。

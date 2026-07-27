@@ -67,6 +67,8 @@ from src.runtime.competition_metrics import (
     search_sustainable_rate,
 )
 from src.runtime.saver_bench import (
+    _SAVER_CAPACITY_CONNECTOR_MODULE,
+    _SAVER_CAPACITY_CONNECTOR_NAME,
     _SystemMetricsSampler,
     _combine_lmcache_snapshots,
     _collect_saver_internals,
@@ -2423,6 +2425,124 @@ def _performance_claim_eligible_single_result(payload: dict[str, Any]) -> bool:
     )
 
 
+def _capacity_boundary_server_contract(
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Fail closed unless a capacity diagnostic records its forced storage mode."""
+    config = payload.get("config")
+    if not isinstance(config, dict):
+        config = {}
+    contract = config.get("saver_capacity_boundary_server_contract")
+    if not isinstance(contract, dict):
+        contract = {}
+    diagnostic_connector = contract.get("diagnostic_connector")
+    cpu_pool = contract.get("cpu_pool")
+    if not isinstance(cpu_pool, dict):
+        cpu_pool = {}
+    try:
+        requested_gib = float(cpu_pool["requested_gib"])
+        effective_gib = float(cpu_pool["effective_gib"])
+        minimum_gib = float(cpu_pool["minimum_gib"])
+        reference_blocks = int(cpu_pool["reference_blocks"])
+        reserved_blocks = int(cpu_pool["reserved_blocks"])
+        bytes_per_token = int(cpu_pool["geometry_bytes_per_token"])
+        block_tokens = int(cpu_pool["geometry_block_tokens"])
+        expected_minimum_gib = (
+            reserved_blocks * block_tokens * bytes_per_token / 1024**3
+        )
+        cpu_pool_valid = bool(
+            all(math.isfinite(value) and value >= 0 for value in (
+                requested_gib,
+                effective_gib,
+                minimum_gib,
+            ))
+            and reference_blocks > 0
+            and reserved_blocks
+            == reference_blocks + max(8, math.ceil(reference_blocks * 0.10))
+            and bytes_per_token > 0
+            and block_tokens > 0
+            and cpu_pool.get("geometry_source") == "local_huggingface_config"
+            and cpu_pool.get("geometry_dtype") in {
+                "float16", "bfloat16", "float32"
+            }
+            and math.isclose(minimum_gib, expected_minimum_gib)
+            and math.isclose(effective_gib, max(requested_gib, minimum_gib))
+        )
+    except (KeyError, TypeError, ValueError):
+        cpu_pool_valid = False
+    config_cpu_pool_matches = bool(
+        cpu_pool_valid
+        and all(
+            config.get(f"capacity_boundary_cpu_pool_{config_name}")
+            == cpu_pool.get(pool_name)
+            for config_name, pool_name in (
+                ("requested_gib", "requested_gib"),
+                ("effective_gib", "effective_gib"),
+                ("minimum_gib", "minimum_gib"),
+                ("reference_blocks", "reference_blocks"),
+                ("reserved_blocks", "reserved_blocks"),
+                ("geometry_source", "geometry_source"),
+                ("geometry_dtype", "geometry_dtype"),
+                ("geometry_bytes_per_token", "geometry_bytes_per_token"),
+                ("geometry_block_tokens", "geometry_block_tokens"),
+            )
+        )
+    )
+    checks = {
+        "config_capacity_boundary_diagnostic=true": (
+            config.get("capacity_boundary_diagnostic") is True
+        ),
+        "config_connector_mode=saver-offload": (
+            config.get("connector_mode") == "saver-offload"
+        ),
+        "config_backing_mode=eager": config.get("saver_backing_mode") == "eager",
+        "config_store_admission_mode=all": (
+            config.get("saver_store_admission_mode") == "all"
+        ),
+        "config_metrics_mode=diagnostic": (
+            config.get("metrics_mode") == "diagnostic"
+        ),
+        "contract_connector_mode=saver-offload": (
+            contract.get("connector_mode") == "saver-offload"
+        ),
+        "contract_requested_backing_mode_recorded": (
+            "requested_backing_mode" in contract
+            and contract.get("requested_backing_mode") in {None, "eager", "deferred"}
+        ),
+        "contract_requested_store_admission_mode_recorded": (
+            "requested_store_admission_mode" in contract
+            and contract.get("requested_store_admission_mode") in {None, "adaptive", "all"}
+        ),
+        "contract_requested_metrics_mode=diagnostic": (
+            contract.get("requested_metrics_mode") == "diagnostic"
+        ),
+        "contract_backing_mode=eager": contract.get("backing_mode") == "eager",
+        "contract_store_admission_mode=all": (
+            contract.get("store_admission_mode") == "all"
+        ),
+        "contract_metrics_mode=diagnostic": (
+            contract.get("metrics_mode") == "diagnostic"
+        ),
+        "contract_diagnostic_force_ssd_backing=true": (
+            contract.get("diagnostic_force_ssd_backing") is True
+        ),
+        "contract_capacity_connector": (
+            isinstance(diagnostic_connector, dict)
+            and diagnostic_connector.get("name") == _SAVER_CAPACITY_CONNECTOR_NAME
+            and diagnostic_connector.get("module") == _SAVER_CAPACITY_CONNECTOR_MODULE
+            and diagnostic_connector.get("gate_mode") == "capacity-boundary-v1"
+        ),
+        "contract_capacity_cpu_pool": cpu_pool_valid,
+        "config_capacity_cpu_pool_matches_contract": config_cpu_pool_matches,
+    }
+    return {
+        "passed": all(checks.values()),
+        "checks": checks,
+        "server_contract": contract or None,
+        "cpu_pool": cpu_pool or None,
+    }
+
+
 def _capacity_point_classification(
     *,
     process_returncode: int,
@@ -2433,6 +2553,7 @@ def _capacity_point_classification(
     errors: int,
     resource_valid: bool,
     commit_evidence_passed: bool,
+    server_contract_passed: bool = False,
 ) -> str:
     """Classify a fixed capacity diagnostic without inventing a boundary."""
     capacity_evidence = payload.get("capacity_boundary_evidence", {})
@@ -2448,6 +2569,7 @@ def _capacity_point_classification(
         and client_contract_passed
         and resource_valid
         and commit_evidence_passed
+        and server_contract_passed
     )
     if (
         not common_gates
@@ -2615,6 +2737,11 @@ def _run_capacity_point(
         client_contract_passed = (
             capacity_evidence.get("client_contract_passed") is True
         )
+        server_contract_evidence = (
+            _capacity_boundary_server_contract(payload)
+            if capacity_boundary_diagnostic
+            else None
+        )
         physical_coverage_passed = (
             capacity_evidence.get("passed") is True
         )
@@ -2649,6 +2776,10 @@ def _run_capacity_point(
                 errors=errors,
                 resource_valid=resource_valid,
                 commit_evidence_passed=commit_evidence["passed"],
+                server_contract_passed=bool(
+                    server_contract_evidence
+                    and server_contract_evidence.get("passed") is True
+                ),
             )
             passed = classification == "pass"
         else:
@@ -2668,12 +2799,18 @@ def _run_capacity_point(
                 and commit_evidence["passed"]
             )
             classification = "pass" if passed else "invalid_measurement"
+        server_contract_reason = (
+            f"server_contract={server_contract_evidence.get('passed')}, "
+            if isinstance(server_contract_evidence, dict)
+            else ""
+        )
         reason = ""
         if not passed:
             reason = (
                 f"exit={process.returncode}, exact={exact}, errors={errors}, "
-                f"classification={classification}, exact={exact}, errors={errors}, "
+                f"classification={classification}, "
                 f"client_contract={client_contract_passed}, "
+                f"{server_contract_reason}"
                 f"physical_coverage={physical_coverage_passed}, "
                 f"recovery_cached_diagnostic={recovery_cached}, external={external}, "
                 f"recovery_requests={recovery_coverage.get('request_count')}/{fillers}, "
@@ -2727,6 +2864,8 @@ def _run_capacity_point(
             "elapsed_s": time.monotonic() - started,
             "command": command,
         }
+        if capacity_boundary_diagnostic:
+            point["capacity_boundary_server_contract"] = server_contract_evidence
     except Exception as exc:
         point_schema, _required_hit_fraction = _capacity_point_contract(
             args,
