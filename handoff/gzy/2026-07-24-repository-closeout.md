@@ -1704,3 +1704,59 @@ attempt/rate/mode；arrival、身份/输出、资源、clean commit、物理复�
 最终验证为相关文件49 passed、当前`tests/test_saver`全量134 passed、module boundaries、
 repository hygiene、compileall和diff-check通过；tester与auditor最终均`NO-BLOCK`。没有
 重跑云端点；runner分类修复不改变已经绑定`9602b30`的SAVER数据面或原始性能数值。
+
+### frontier 3.5 RPS固定A/B预锁定
+
+继续阶段的只读审计确认，现有事件无法精确重放base64→16后的动态CPU residency、重算、
+第二owner再接纳及后续SSD时序；不实现一个只能输出静态猜测的复杂counterfactual runner。
+改用现有CLI在同一clean`0e25171`直接运行真实A/B：
+
+- current：默认1024 tokens/64 blocks；
+- candidate：显式`--saver-store-probation-tokens 256`，factor 4不变；
+- 两点均为同一Qwen3-4B、4096-token/80-request trace、SHA
+  `a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`、固定
+  3.5 RPS、同资源、同arrival/SLO和`302689.10340964794 us / 4096 tokens`标尺；
+- current先行且必须measurement-valid，才允许candidate；每点一次、分离工件。
+
+candidate命中或SSD→GPU tokens低于current即No-Go；命中不降时还须raw/steady吞吐至少
+提高5%或SLO-goodput实质改善，并同步降低D2H/SSD写或movement amplification，才进入热路径
+实现。禁止新增rate、重跑2/3 RPS、native、搜索、8192、容量、seed、矩阵或消融。
+
+### frontier 3.5 RPS固定A/B结果
+
+两点已各运行一次，均绑定detached clean`0e25171`、同一Qwen3-4B snapshot、trace SHA
+`a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`、
+`302689.10340964794 us / 4096 tokens`标尺和相同资源/arrival/SLO。除output root、port及
+candidate显式probation=256外，配置逐字段一致。两点均80/80、0失败、0右删失，
+measurement/SLO/arrival/identity/output/resource/物理门禁通过。
+两点80项输出SHA完全一致且20组数值路径配对无差异；same-boundary在该diagnostic中
+`required=false/available=false`，所以本点不新增payload边界正确性claim。
+
+current→candidate的核心结果：
+
+- raw/steady throughput与goodput：
+  `3.461077→3.458252`（-0.0816%）/
+  `3.559156→3.556519` RPS（-0.0741%），SLO fraction均为1.0；
+- TTFT mean/p95/p99：
+  `360.843/624.823/747.812→349.935/595.521/678.268 ms`
+  （-3.02%/-4.69%/-9.30%）；
+- external-hit及SSD→GPU complete tokens：
+  `1040→1296`（+24.62%）；
+- save bytes `6,339,428,352→5,131,468,800`（-19.05%），SSD write
+  `568,590,336→530,841,600`（-6.64%），总物理移动
+  `7,365,722,112→6,044,516,352`（-17.94%），movement amplification
+  `48.0308×→31.6296×`（-34.15%）。
+
+成功completion blocks为65/81，而时间链去重后的different completed keys为64/48；
+前者是完成次数，后者是不同物理key集合，同一热key可重复恢复，口径不同，不是账本失败。
+candidate虽改善真实恢复、尾延迟和移动效率，但没有吞吐或SLO-goodput实质提升，严格按
+预锁定条件判定全压力256-token默认值修改`No-Go`，不进入代码实现或追加实验。
+
+current point/competition SHA256：
+`4d2cb9ec4e12c93bd45c1f9a47839909256bda67caba97f5c46b31e7ddb80296`/
+`09ad96f43d533e344b185fb973f4155cd1ebda84aef956487ab5cfd9d4706cac`；
+candidate：
+`0eb7bb9a1b9c4808d9b9c7807acd9b883d5b1ccfddad664e999094c180536bb5`/
+`92b295409487cd5efc421e04736cb3eb351e135168d91f49ed3ccd1fafef782d`。
+结束后clean worktree仍干净且无活动vLLM/SAVER进程；未知修改的云端原工作树未触碰。
+当前唯一任务恢复为冻结该No-Go证据并等待下一条结构候选的书面Go；正式搜索与矩阵继续冻结。

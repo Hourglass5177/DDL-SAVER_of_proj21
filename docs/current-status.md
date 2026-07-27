@@ -1,12 +1,12 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-27，最新原生证据绑定
-> `9602b3083526607ab314f43b20ed610f24c17f19`。6×4096 SSD资格通过；同一固定trace的
-> 3 RPS开发期诊断中，SAVER相对native raw吞吐提高1.43%，SLO-goodput提高30.88%，
-> 但仍是单次、未顺序平衡的固定点，不能冒充正式可持续边界或把全部收益归因于SSD层。
-> 当前本地只修改fixed-throughput测量分类：合法SLO饱和点继续完成配对，测量证据失败仍
-> 立即停止；正式search不变。更早的`5052004f`和`e1345eb`结论均为历史，不得覆盖当前
-> 代码与工件。上一生产代码检查点为`2c50190`；测试重建检查点为`2eb8d81`；本次原生
+> 最后核对：2026-07-27，最新数据面代码与原生固定A/B均绑定
+> `0e25171c4805ec93cae588f6c4f40a6c18206c87`。6×4096 SSD资格和既有3 RPS开发期诊断
+> 已完成且不重做；新3.5 RPS单次A/B中，256-token probation提高真实SSD→GPU token并
+> 降低物理移动，但没有提高吞吐或SLO-goodput，按预锁定门槛判定默认值修改`No-Go`。
+> 本轮没有修改热代码或默认值；正式search继续冻结。更早的`5052004f`和`e1345eb`结论
+> 均为历史，不得覆盖当前代码与工件。上一生产代码检查点为`2c50190`；测试重建检查点
+> 为`2eb8d81`；本次原生
 > same-boundary正例绑定`c947811`，原生合并资格绑定`db87c70`，场景trace v3代码候选起点
 > 为`15e6b3b`。
 > 本文是项目动态状态的唯一权威入口。
@@ -663,6 +663,83 @@ request/input/output/total-token throughput及request goodput必须完整、有�
 `git diff --check`通过；tester与auditor均为`NO-BLOCK`。没有为该runner修复重跑云端
 Qwen3-4B点，因为已有同commit/trace/config原始点且数据面未变。
 
+## 1.12 2026-07-27 frontier固定A/B书面Go
+
+用户继续要求全面修复和性能提高。reader与architect确认：现有3 RPS事件缺少候选执行后的
+逐content owner生命周期、CPU residency和重算/再接纳动态，补静态counterfactual不能精确
+预测物理SSD命中；本轮不为此增加复杂遥测或离线模拟器。
+
+下一步改为用现有CLI做一次真实固定A/B，不修改热代码或默认值。两个点均绑定clean
+`0e25171c4805ec93cae588f6c4f40a6c18206c87`、同一Qwen3-4B snapshot、同一已物化
+4096-token/80-request trace SHA
+`a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`、同一
+`302689.10340964794 us / 4096 tokens`重算标尺、3.5 RPS、CPU 0.25 GiB、SSD 4 GiB、
+MLT off及全部arrival/SLO/resource合同：
+
+1. current先运行：省略显式probation，effective为1024 tokens/64 blocks；
+2. current测量有效后才运行candidate：显式
+   `--saver-store-probation-tokens 256`，即16 blocks；factor 4保持，owner frontier为
+   `16→64→256…`；
+3. 每点一次、分离output root、不重跑2/3 RPS、不运行native、其他rate、搜索、8192、容量、
+   seed、顺序平衡、矩阵或消融。
+
+显式256是所有压力下的强筛选probe，不等于“仅高CPU压力缩窄”。current任一arrival、身份、
+输出、资源、commit/dirty或物理门禁失败立即停止，不运行candidate；candidate相同门禁失败
+立即停止并No-Go。candidate external-hit tokens或SSD→GPU complete tokens低于current即
+No-Go；命中不降时，还必须raw/steady throughput至少提高5%或SLO-goodput有实质改善，且
+GPU→CPU/SSD写量或movement amplification同步下降，才进入新的热路径设计。单次固定A/B
+不能产生正式可持续边界。
+
+## 1.13 frontier固定A/B结果与No-Go
+
+两个点均在detached clean worktree`/root/proj21-frontier-0e25171`完成一次；云端未知修改的
+`/root/autodl-tmp/proj21`保持不动。除output root、port及candidate显式
+`saver_store_probation_tokens=256`外，`competition_metrics.json.config`逐字段一致。
+两点均为80/80完成、0失败、0右删失，`measurement_valid=true`、
+`slo_sustainable=true`、SLO fraction 1.0；commit/dirty、trace SHA、arrival、
+request/response identity、输出完整性、资源和真实SSD物理复用门禁均通过。
+两点80项`request_output_sha256`完全一致，20组数值路径配对无差异；但工件明确把
+same-boundary correctness标为本diagnostic不要求且不可用，因此这里只能证明本点输出
+完整性，不能替代既有same-boundary payload资格。
+
+| 指标 | current 1024 tokens | candidate 256 tokens | candidate变化 |
+|---|---:|---:|---:|
+| raw request throughput/goodput | 3.461077 RPS | 3.458252 RPS | -0.0816% |
+| steady request throughput/goodput | 3.559156 RPS | 3.556519 RPS | -0.0741% |
+| TTFT mean / p95 / p99 | 360.843 / 624.823 / 747.812 ms | 349.935 / 595.521 / 678.268 ms | -3.02% / -4.69% / -9.30% |
+| external-hit / SSD→GPU complete tokens | 1040 / 1040 | 1296 / 1296 | +24.62% |
+| GPU→CPU save bytes | 6,339,428,352 | 5,131,468,800 | -19.05% |
+| SSD write bytes | 568,590,336 | 530,841,600 | -6.64% |
+| 总物理移动 | 7,365,722,112 | 6,044,516,352 | -17.94% |
+| movement amplification | 48.0308× | 31.6296× | -34.15% |
+| CPU core-seconds/request | 0.234000 | 0.225250 | -3.74% |
+
+`ssd_gpu_load_completed_blocks`是成功完成次数，current/candidate分别为65/81；
+`observed_window_tier_chain.ssd_to_gpu_completed_keys`是按时间链求交后的不同物理key集合，
+分别为64/48。同一key可为后续请求重复完成恢复，因此两者不是同一口径，不能用集合去重数
+否定完成token，也不构成账本不一致。candidate恢复次数增加但唯一key覆盖减少，说明收益
+更集中于少量热key；由于当前仍没有逐请求物理token归属，不把它扩写为命中率或有效上下文
+正式结论。
+
+工件：
+
+- current root：
+  `/root/autodl-tmp/proj21-frontier-fixed-0e25171-current-r3p5/`；
+  point/competition SHA256分别为
+  `4d2cb9ec4e12c93bd45c1f9a47839909256bda67caba97f5c46b31e7ddb80296`、
+  `09ad96f43d533e344b185fb973f4155cd1ebda84aef956487ab5cfd9d4706cac`；
+- candidate root：
+  `/root/autodl-tmp/proj21-frontier-fixed-0e25171-prob256-r3p5/`；
+  point/competition SHA256分别为
+  `0eb7bb9a1b9c4808d9b9c7807acd9b883d5b1ccfddad664e999094c180536bb5`、
+  `92b295409487cd5efc421e04736cb3eb351e135168d91f49ed3ccd1fafef782d`。
+
+candidate虽然改善尾延迟、真实恢复和移动效率，但raw/steady吞吐均微降，且两点
+SLO-goodput相同，没有满足§1.12预锁定的“吞吐至少提高5%或SLO-goodput实质改善”条件。
+因此该全压力256-token默认值候选判定`No-Go`，不进入热代码实现、不改默认值，也不追加
+rate、seed或搜索来追逐结论。该结果仍是单次开发期diagnostic，`performance_claim_eligible`
+为false，不能冒充正式可持续边界。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -1185,7 +1262,7 @@ foreign run、binding conflict和失败terminal均为0。该事实闭合本轮sa
 ## 5. 任务演进与当前唯一任务
 
 本节按时间保留历史任务变化；不得把中间段落中的“当前”覆盖后续状态。权威当前任务以
-§1.4和本节末段为准：冻结rollback原始证据并等待用户新的明确任务；8192及所有搜索/矩阵
+§1.13和本节末段为准：冻结最新固定A/B原始证据并等待新的书面Go；8192及所有搜索/矩阵
 冻结。
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
@@ -1273,8 +1350,17 @@ preflight、exact replay v3和固定RPS无搜索诊断；120项核心测试及�
 失败立即停止；成功才运行预锁定的极少量固定RPS点并依据端到端瓶颈选择结构优化。
 正式goodput搜索、容量搜索、8192矩阵、完整消融、最终矩阵、顺序平衡和多seed仍冻结。
 
-云端原工作树仍在`5a1727a`且有未知修改，未覆盖；本轮性能clean worktree为
-`/root/proj21-structural-e1345eb`，更早same-boundary worktree为
+2026-07-27最新任务已完成§1.12预锁定的3.5 RPS单次固定A/B。current与256-token
+candidate均为clean`0e25171`、同trace/资源/arrival/SLO，全部真实性门禁通过。candidate
+真实SSD→GPU token提高24.62%、物理移动下降17.94%、movement amplification下降34.15%，
+但raw/steady吞吐分别下降0.0816%/0.0741%，SLO-goodput没有变化，未达到进入热路径实现的
+预锁定收益门槛。当前唯一任务恢复为冻结工件和No-Go结论，等待用户针对下一条结构候选的
+书面Go；不修改默认probation，不增加rate/seed，不运行正式goodput、容量搜索、8192、完整
+消融、顺序平衡或最终矩阵。
+
+云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新固定A/B clean worktree为
+`/root/proj21-frontier-0e25171`，更早性能与same-boundary worktree分别为
+`/root/proj21-structural-e1345eb`和
 `/root/proj21-same-boundary-c947811`。本次正例工件为
 `/root/autodl-tmp/same-boundary-probe-c947811`；三次历史失败工件分别为
 `/root/same-boundary-probe-581a7b8`、`/root/same-boundary-probe-1b2af61`和
