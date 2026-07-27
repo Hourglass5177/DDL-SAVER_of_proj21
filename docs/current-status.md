@@ -466,6 +466,22 @@ scheduler requested集合定义完整物化目标，primary-selected只作诊断
 核心测试、全部静态门禁通过，独立auditor最终`PASS`。下一步只提交推送该局部修复，再用
 相同6×4096固定资格复验原失败命令一次；若仍失败立即停止，不运行吞吐。
 
+局部修复已提交推送为`be43a51aab540f23be3541f55fbfd506b944daa1`，云端新建detached
+clean worktree`/root/proj21-bench-be43a51`并通过53项受影响测试和静态门禁。相同6×4096
+固定资格只复验一次，旧oracle误判已消失：6个final manifest均成功记录256 requested keys，
+其中prefix 0 primary-selected 256，prefix 1–5各128。barrier等待30秒后仍只有1408/1536
+requested keys获得本run成功SSD completion；prefix 0–4覆盖256/256，prefix 5只覆盖
+128/256，缺失集合精确等于其未被primary接纳的后半128 keys。因此point继续
+`invalid_measurement`，未发送recovery、未运行吞吐。
+
+该结果把下一短板定位为capacity诊断CPU staging geometry/调度，而非oracle、SSD容量或异步
+等待长度：当前auto-bump为281 blocks（约0.617 GiB），只能容纳一个256-block store prefix
+加10%余量，不能在前一128-block SSD cascade仍持有CPU引用时接纳下一完整prefix。候选方向是
+仅在capacity诊断中把staging下限改为“完整store prefix + 明确的最大在途store批次”，或
+隔离materialize/reference的CPU驻留；不能降低1536-key门禁或把128-key partial当成功。
+相同物理失败已连续出现两次，按停止条件不再复验、不进入吞吐。当前唯一任务恢复为冻结
+工件并等待新的明确设计/实现指令；正式goodput/容量搜索/矩阵继续冻结。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：

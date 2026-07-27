@@ -358,3 +358,36 @@ APC/recovery仍使用255/4080，不把尾块计为命中。SSD/codec/promotion�
 run-mode SSD payload已清理，结束后无活动vLLM/SAVER进程；server仍有一个semaphore
 `resource_tracker`清理警告，单列为cleanup caveat。该工件不能产生容量、有效上下文或性能
 结论，修复独立审计闭合前不得复验。
+
+修复经独立auditor`PASS`后提交推送为
+`be43a51aab540f23be3541f55fbfd506b944daa1`。新的clean worktree
+`/root/proj21-bench-be43a51`先通过53项受影响测试及静态门禁，再只复验一次相同fixed-fill6。
+三层分账按设计生效，所有final manifest均成功；但barrier在30秒deadline仍保持fail-closed：
+
+- requested总目标为6×256=1536 keys，primary-selected为256+5×128=896；
+- 本run成功SSD completion为11×128=1408 keys；
+- prefix 0–4各自requested覆盖256/256；prefix 5为128/256，缺失128恰等于其未被primary
+  接纳的后半集合；
+- 没有recovery请求、external hit或吞吐点，point仍为`invalid_measurement`。
+
+这证明延长barrier无效：缺失key未提交SSD store，而不是terminal迟到。当前CPU auto-bump为
+281 blocks，即255 cacheable blocks加10%余量；materialize实际需要256 store blocks，且前一
+128-block cascade在途时下一请求需要至少384 staging blocks才能完整接纳。下一设计应只在
+capacity诊断内显式绑定“完整store prefix + 最大在途store批次”的CPU几何，或隔离
+materialize/reference驻留；不得降低requested覆盖合同。相同物理失败已出现两次，本阶段按
+停止条件不再复验，等待新的明确指令。
+
+复验工件：
+
+- `/root/autodl-tmp/proj21-capacity-fixed-be43a51-f6/`
+- `competition_metrics.json`：
+  `37153ae1d7e29610f4ed904ad0336872fba0346e2296af39b2f4d3e14b6f778e`
+- `capacity_point.json`：
+  `ec9ce8e7a0ab163f2c6a9031a0dc93fae4567f7304e9d3354b3f73715d4ee838`
+- `run_status.json`：
+  `e16b9d842b317ab7d14a510db89bc2d2324da60cf37fd45421f8e93d7b482b46`
+- scheduler raw JSONL：
+  `2f2dfad8755382a7bb51215d12fc9ccdd943096b352a909b29c612d7f21b361f`
+
+run-mode SSD payload已清理，结束后无活动vLLM/SAVER进程，数据盘约余25 GiB；一个semaphore
+`resource_tracker`警告继续单列为cleanup caveat。SSH控制连接已关闭。

@@ -1499,3 +1499,23 @@ terminal；没有任何recovery或吞吐点。
 
 失败工件与SHA见
 [`2026-07-27-structural-data-path-fix-report.md`](../../docs/analysis/2026-07-27-structural-data-path-fix-report.md#11-d32dd7d原生fixed-fill6失败与物化分账修复)。
+
+### `be43a51` fixed-fill6复验停止点
+
+三层物化分账修复已提交推送为`be43a51aab540f23be3541f55fbfd506b944daa1`；该代码检查点
+本地HEAD、`gzy`和`origin/gzy`曾核对一致且干净。云端新建
+`/root/proj21-bench-be43a51`，53项受影响测试和静态门禁通过。相同6×4096资格只复验一次，
+未运行搜索或吞吐。
+
+旧oracle问题已闭合：6个prefix均final requested=256；prefix 0 primary-selected=256，
+prefix 1–5各128。新barrier等待到deadline仍正确拒绝：总requested 1536，当前run成功SSD
+completion 1408；prefix 0–4各256/256，prefix 5仅128/256，缺失后半128从未提交成功store。
+没有recovery或external hit，point为`invalid_measurement`。run-mode SSD payload已清理，
+无活动vLLM/SAVER进程；一个semaphore `resource_tracker`警告单列，SSH已关闭。
+
+当前物理短板是capacity诊断CPU staging：auto-bump只有281 blocks，而完整materialize是256
+store blocks；前一128-block cascade仍持有引用时，下一完整prefix需要至少384 blocks。
+下一步只能先本地设计“完整store prefix + 最大在途store批次”的诊断专属几何，或隔离
+materialize/reference的CPU驻留，不得降低1536-key覆盖门禁。相同物理失败已连续两次，当前
+唯一任务是冻结工件并等待明确指令；不再复验、不运行吞吐，正式goodput/容量搜索/矩阵继续
+冻结。完整SHA见同一analysis报告。
