@@ -740,6 +740,35 @@ SLO-goodput相同，没有满足§1.12预锁定的“吞吐至少提高5%或SLO-
 rate、seed或搜索来追逐结论。该结果仍是单次开发期diagnostic，`performance_claim_eligible`
 为false，不能冒充正式可持续边界。
 
+## 1.14 8 RPS饱和固定A/B书面Go
+
+用户在压力条件化路线审计后明确要求继续。只读源码与既有2/3 RPS原始事件证明，
+`cpu_pressure>=0.8`在CPU 0.25 GiB几何中主要表示cache已填满，而非服务已接近吞吐饱和：
+store callback中分别有117/120和124/127处于高压，只有开头三次为
+`0、0.566、0.566`。因此暂不为“约97.5%回调仍等价于全局256”的条件分支增加热路径状态。
+
+本Go只解冻一个8.0 RPS固定A/B，用现有全局probation参数先回答“frontier缩窄在真正压力区
+能否转化为吞吐收益”。8 RPS由3.5 RPS current的GPU SM均值40.09%线性外推到约90%得到
+`3.5*0.90/0.4009≈7.86`后预锁定；它不是搜索结果。执行合同：
+
+1. 在同一新detached clean commit、同一Qwen3-4B snapshot、80-request/4096-token trace
+   SHA`a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`、
+   同一资源、arrival、SLO、MLT off及
+   `302689.10340964794 us / 4096 tokens`标尺下，current默认1024先运行一次；
+2. current只有在commit/dirty、trace、arrival、身份/输出、资源、raw测量和真实物理复用
+   门禁全部通过时，才允许运行显式256 candidate一次；current允许SLO不持续，因为本点
+   正在观测饱和，但`measurement_valid`必须为true；
+3. current若GPU仍明显未进入压力区且SLO fraction仍为1.0，本点判无信息并停止，不运行
+   candidate；不得改为7/7.5/更高rate补跑；
+4. candidate命中或SSD→GPU complete tokens下降、movement未降低至少10%、或raw/steady
+   throughput与SLO-goodput均未提高至少5%，整条frontier缩窄吞吐路线`No-Go`；
+5. 不修改默认值，不实现压力条件化，不运行其他rate、retry、native、seed、8192、容量、
+   正式goodput搜索、完整消融、顺序平衡或最终矩阵。
+
+只有全局256在该点同时满足真实性、吞吐/goodput、命中和movement门槛，才允许重新评估：
+直接采用更简单的全局256，或在出现明确低占用warm-set损失时实现request/content锁存的
+占用条件化候选。单次8 RPS仍是开发期diagnostic，不能声称正式最大可持续goodput。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -1357,6 +1386,10 @@ candidate均为clean`0e25171`、同trace/资源/arrival/SLO，全部真实性门
 预锁定收益门槛。当前唯一任务恢复为冻结工件和No-Go结论，等待用户针对下一条结构候选的
 书面Go；不修改默认probation，不增加rate/seed，不运行正式goodput、容量搜索、8192、完整
 消融、顺序平衡或最终矩阵。
+
+用户随后已按§1.14书面解冻唯一8 RPS固定A/B。当前唯一任务是先提交推送该实验合同，在新的
+detached clean worktree运行current一次；current真实性门禁通过且点具有饱和信息后，才运行
+candidate一次。任一停止条件触发即冻结工件，不换rate、不重跑、不进入热代码实现。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新固定A/B clean worktree为
 `/root/proj21-frontier-0e25171`，更早性能与same-boundary worktree分别为

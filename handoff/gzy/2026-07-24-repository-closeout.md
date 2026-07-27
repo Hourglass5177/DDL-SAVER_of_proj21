@@ -1760,3 +1760,21 @@ candidate：
 `92b295409487cd5efc421e04736cb3eb351e135168d91f49ed3ccd1fafef782d`。
 结束后clean worktree仍干净且无活动vLLM/SAVER进程；未知修改的云端原工作树未触碰。
 当前唯一任务恢复为冻结该No-Go证据并等待下一条结构候选的书面Go；正式搜索与矩阵继续冻结。
+
+### 压力条件化审计与8 RPS单点Go
+
+`develop`已fast-forward并推送到`dd09edc`，随后切回`gzy`；当时
+`gzy/origin-gzy/develop/origin-develop`四引用一致。只读审计发现，CPU 0.25 GiB下
+`cpu_pressure>=0.8`不是服务负载信号：既有2/3 RPS scheduler原始事件的store callback分别
+117/120和124/127处于高压，只有开头三次为`0、0.566、0.566`。简单条件化实际上只是保护
+首次warm填充，此后约97.5%仍使用256；暂不增加request/content锁存热路径。
+
+用户明确要求继续，只解冻一个8.0 RPS固定A/B。8 RPS由3.5 RPS current GPU SM 40.09%
+外推到约90%预锁定。新clean commit上保持同一Qwen3-4B、80-request trace SHA
+`a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`、资源、arrival、
+SLO和重算标尺：先跑默认1024 current一次；只有measurement、arrival、身份/输出、资源及
+物理门禁通过，且该点具有饱和信息，才跑显式256 candidate一次。
+
+不得换rate或重跑。candidate必须命中不降、movement至少下降10%，且raw/steady吞吐或
+SLO-goodput至少提高5%；否则整条frontier缩窄吞吐路线No-Go。正式goodput搜索、容量、
+8192、seed、顺序平衡、消融和最终矩阵继续冻结。
