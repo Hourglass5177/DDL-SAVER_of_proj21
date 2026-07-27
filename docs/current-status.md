@@ -549,6 +549,40 @@ force-kill和一个semaphore `resource_tracker`警告继续单列cleanup caveat�
 书面Go前不实现、不提交第二候选、不再上云。正式goodput、容量搜索、完整消融和最终矩阵
 继续冻结。
 
+## 1.11 2026-07-27 scheduler progress修复Go
+
+用户已明确要求继续全面修复和性能优化。本Go只解冻一个新的代码候选和一次原失败复验：
+
+1. capacity诊断可使用显式`progress`请求推进vLLM scheduler；该角色必须有稳定ID、run nonce、
+   prefix和attempt身份，并在lookup/store两侧保证零KV key、零external load、零promotion；
+2. progress循环同时受原30秒immutable deadline和显式最大attempt约束，一次只允许一个请求；
+   每次请求必须成功、身份匹配且不产生cache hit。禁止固定sleep、无限dummy或直接调用跨进程
+   manager私有方法；
+3. 每个prefix仍要求完整requested manifest和本run成功SSD terminal，recovery前总barrier及
+   store→load→promotion→GPU complete逐key因果门禁不变；
+4. 本地聚焦、完整核心、静态门禁和独立审计通过后，只在新clean commit复验一次相同
+   6×4096 fixed资格；失败立即停止，不重跑；
+5. 资格通过后才解冻预先锁定的极少量固定RPS基线/候选诊断。仍不允许RPS搜索、容量搜索、
+   多seed、顺序平衡、完整消融或最终矩阵。
+
+当前唯一任务是闭合progress零污染合同并完成本地候选。下一步由reader/architect复核后
+coder局部实现，tester和auditor独立复核。任何progress产生store/load/external、身份不一致、
+资源无界或原生store/recovery门禁失败均立即停止。
+
+本地候选现已闭合。`progress`固定为1-token prompt与14-token output，总长度15小于
+16-token KV block；capacity connector绑定后直接返回`(0, False)`，manager只允许空集合
+回调且逐请求记录唯一scheduler tick与complete，任何真实lookup/store/load均fail-closed。
+runner按`run nonce/prefix/attempt`生成稳定ID，在同一30秒不可续期deadline内串行执行且
+最多64次，逐次核验HTTP、request/response ID、权威usage、零cached token及唯一
+boundary/tick/complete事件。progress证据单列，不进入请求数、TTFT/E2E或吞吐样本。
+
+reader与architect分别复核调用链和设计；coder聚焦实现；tester最终验证58项聚焦、
+127项完整核心、module boundaries、repository hygiene、compileall与diff检查全部通过；
+auditor结论为`NO-BLOCK`。审计提到64次耗尽、整段deadline耗尽和完整混合因果链没有额外
+专门单测；这些是非阻断覆盖缺口，本轮不为低概率人工路径继续增加防御测试，唯一一次原生
+6×4096复验将直接验证真实链路。当前仍没有新的性能提升结论。下一步只允许提交推送并在
+新detached clean worktree运行该固定资格；任一progress或原物理门禁失败立即停止。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：

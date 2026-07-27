@@ -12,6 +12,7 @@ from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.tiering.base import JobResult
 
 import src.integration.vllm.offloading.manager as offloading_manager
+import src.integration.vllm.offloading.diagnostic_connector as diagnostic_connector
 from src.integration.vllm.offloading.manager import (
     SAVERPrimaryTierOffloadingManager,
     SAVERTieringOffloadingManager,
@@ -216,6 +217,51 @@ def _scan(request_id, keys, tier):
         key_set=set(keys),
         missing_by_tier={tier: list(keys)},
     )
+
+
+def test_capacity_progress_connector_bypasses_upstream_lookup(monkeypatch):
+    bound: list[dict] = []
+    manager = SimpleNamespace(
+        bind_capacity_probe=lambda **kwargs: bound.append(kwargs) or True,
+    )
+    connector = object.__new__(
+        diagnostic_connector.SaverCapacityBoundaryOffloadingConnector
+    )
+    connector.connector_scheduler = SimpleNamespace(manager=manager)
+    contract = {
+        "schema": "saver.capacity-boundary.v1",
+        "run_nonce": "run",
+        "prefix_index": 0,
+        "role": "progress",
+        "prompt_tokens": 1,
+        "prompt_token_ids_sha256": "a" * 64,
+    }
+    monkeypatch.setattr(
+        connector,
+        "_capacity_contract",
+        lambda _request: contract,
+    )
+    monkeypatch.setattr(
+        diagnostic_connector.OffloadingConnector,
+        "get_num_new_matched_tokens",
+        lambda *_args: pytest.fail("progress must not enter upstream lookup"),
+    )
+
+    assert connector.get_num_new_matched_tokens(
+        SimpleNamespace(request_id="capacity:run:p0:progress"), 0
+    ) == (0, False)
+    assert bound == [
+        {
+            "request_id": "capacity:run:p0:progress",
+            "schema": "saver.capacity-boundary.v1",
+            "run_nonce": "run",
+            "prefix_index": 0,
+            "capacity_role": "progress",
+            "prompt_tokens": 1,
+            "prompt_token_ids_sha256": "a" * 64,
+            "gpu_local_tokens": 0,
+        }
+    ]
 
 
 def _assert_empty(manager):
@@ -619,6 +665,100 @@ def test_capacity_materialize_manifest_keeps_requested_geometry_when_primary_def
     assert finalized["success"] is True
     assert finalized["requested_blocks"] == 256
     assert finalized["primary_selected_blocks"] == 128
+
+
+def test_capacity_progress_ticks_once_completes_and_rejects_data_paths(monkeypatch):
+    manager = _manager(_Primary(8), _Secondary([]))
+    request_id = "capacity:run:p0:progress"
+    context = ReqContext(request_id)
+    assert manager.bind_capacity_probe(
+        request_id=request_id,
+        schema="saver.capacity-boundary.v1",
+        run_nonce="run",
+        prefix_index=0,
+        capacity_role="progress",
+        prompt_tokens=1,
+        prompt_token_ids_sha256="f" * 64,
+        gpu_local_tokens=0,
+    )
+    manager._maybe_process_finished_jobs = lambda: None
+    manager._finalize_promotion_scans = lambda: None
+    manager._flush_pending_promotions = lambda: None
+    manager._submit_deferred_backing = lambda: None
+    manager._flush_external_lookup_summary = lambda: None
+    manager._coordinator.advance_step = lambda: None
+    manager.secondary_tiers[0].on_schedule_end = lambda: None
+    manager._record_promotion_state_snapshot = lambda **_kwargs: None
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "on_request_finished",
+        lambda *_args: None,
+    )
+    binding_events = list(manager._saver_metrics.events)
+
+    # Empty collection callbacks are harmless no-ops; none may enter a data
+    # path.  A lookup always carries one key and is therefore rejected below.
+    assert manager.prepare_store([], context) is None
+    assert manager.prepare_load([], context) is None
+    manager.complete_store([], context)
+    manager.complete_load([], context)
+    assert manager._saver_metrics.events == binding_events
+
+    manager.on_schedule_end()
+    manager.on_schedule_end()
+    ticks = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "capacity_progress_tick"
+    ]
+    assert len(ticks) == 1
+    assert ticks[0]["success"] is True
+
+    manager.on_request_finished(context)
+    complete = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "capacity_progress_complete"
+    ]
+    assert len(complete) == 1
+    assert complete[0]["success"] is True
+
+    assert manager.bind_capacity_probe(
+        request_id="capacity:run:p1:progress",
+        schema="saver.capacity-boundary.v1",
+        run_nonce="run",
+        prefix_index=1,
+        capacity_role="progress",
+        prompt_tokens=1,
+        prompt_token_ids_sha256="a" * 64,
+        gpu_local_tokens=0,
+    )
+    bad_context = ReqContext("capacity:run:p1:progress")
+    key = _key(99)
+    assert manager.lookup(key, bad_context) is False
+    with pytest.raises(RuntimeError, match="attempted to store"):
+        manager.prepare_store([key], bad_context)
+    with pytest.raises(RuntimeError, match="attempted GPU load"):
+        manager.prepare_load([key], bad_context)
+    with pytest.raises(RuntimeError, match="completed KV store"):
+        manager.complete_store([key], bad_context)
+    with pytest.raises(RuntimeError, match="completed GPU load"):
+        manager.complete_load([key], bad_context)
+    rejected_events = [
+        event for event, _fields in manager._saver_metrics.events
+        if event.startswith("capacity_progress_") and event.endswith("rejected")
+    ]
+    assert rejected_events == [
+        "capacity_progress_lookup_rejected",
+        "capacity_progress_store_rejected",
+        "capacity_progress_gpu_load_rejected",
+        "capacity_progress_store_rejected",
+        "capacity_progress_gpu_load_rejected",
+    ]
+    assert not any(
+        event.startswith("external_") or event.startswith("promotion_")
+        for event, _fields in manager._saver_metrics.events
+    )
 
 
 @pytest.mark.parametrize("conflict", [False, True])

@@ -89,6 +89,7 @@ class _CapacityProbeBinding:
     gpu_local_tokens: int
     bound_ns: int
     failed_reason: str = ""
+    progress_tick_recorded: bool = False
 
 
 @dataclass
@@ -841,7 +842,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             or isinstance(prefix_index, bool)
             or not isinstance(prefix_index, int)
             or prefix_index < 0
-            or capacity_role not in {"materialize", "reference", "recovery"}
+            or capacity_role
+            not in {"materialize", "reference", "recovery", "progress"}
             or isinstance(prompt_tokens, bool)
             or not isinstance(prompt_tokens, int)
             or prompt_tokens <= 0
@@ -853,6 +855,10 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             or (
                 capacity_role == "materialize"
                 and gpu_local_tokens != 0
+            )
+            or (
+                capacity_role == "progress"
+                and (prompt_tokens != 1 or gpu_local_tokens != 0)
             )
             or not valid_digest
         ):
@@ -1071,6 +1077,20 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         if not self._capacity_probe_bindings:
             return super().prepare_store(keys, req_context)
         binding = self._capacity_probe_bindings.get(req_context.req_id)
+        if binding is not None and binding.capacity_role == "progress":
+            if not list(keys):
+                return None
+            binding.failed_reason = (
+                binding.failed_reason or "progress_store_attempted"
+            )
+            self._saver_metrics.record(
+                "capacity_progress_store_rejected",
+                success=False,
+                failure_code=binding.failed_reason,
+                block_tokens=self._saver_hash_block_size,
+                **self._capacity_binding_fields(binding),
+            )
+            raise RuntimeError("capacity progress request attempted to store KV")
         if binding is None or binding.capacity_role != "materialize":
             return super().prepare_store(keys, req_context)
         key_list = list(keys)
@@ -2109,8 +2129,28 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 )
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
-        self._coordinator.observe_lookup(key, req_context.req_id)
         req_id = req_context.req_id
+        capacity_binding = self._capacity_probe_bindings.get(req_id)
+        if (
+            capacity_binding is not None
+            and capacity_binding.capacity_role == "progress"
+        ):
+            # A progress request is deliberately shorter than one cache block,
+            # so the connector must have ended lookup before this entry point.
+            # If vLLM ever calls us anyway, do not touch tiers, telemetry, or
+            # promotion state on its behalf.
+            capacity_binding.failed_reason = (
+                capacity_binding.failed_reason or "progress_lookup_attempted"
+            )
+            self._saver_metrics.record(
+                "capacity_progress_lookup_rejected",
+                success=False,
+                failure_code=capacity_binding.failed_reason,
+                block_tokens=self._saver_hash_block_size,
+                **self._capacity_binding_fields(capacity_binding),
+            )
+            return False
+        self._coordinator.observe_lookup(key, req_id)
         now_ns = time.monotonic_ns()
         self._maybe_process_finished_jobs()
         diagnostic_binding = self._diagnostic_candidates.get(req_id)
@@ -2992,6 +3032,19 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._submit_deferred_backing()
         self._flush_external_lookup_summary()
         self._coordinator.advance_step()
+        for binding in self._capacity_probe_bindings.values():
+            if (
+                binding.capacity_role == "progress"
+                and not binding.progress_tick_recorded
+            ):
+                binding.progress_tick_recorded = True
+                self._saver_metrics.record(
+                    "capacity_progress_tick",
+                    success=not binding.failed_reason,
+                    failure_code=binding.failed_reason,
+                    block_tokens=self._saver_hash_block_size,
+                    **self._capacity_binding_fields(binding),
+                )
 
     def on_new_request(self, req_context: ReqContext):
         created = self._coordinator.begin_request(req_context.req_id)
@@ -3018,6 +3071,26 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         req_context: ReqContext,
     ) -> LoadStoreSpec:
         key_list = list(keys)
+        capacity_binding = self._capacity_probe_bindings.get(
+            req_context.req_id
+        )
+        if (
+            capacity_binding is not None
+            and capacity_binding.capacity_role == "progress"
+        ):
+            if not key_list:
+                return None
+            capacity_binding.failed_reason = (
+                capacity_binding.failed_reason or "progress_gpu_load_attempted"
+            )
+            self._saver_metrics.record(
+                "capacity_progress_gpu_load_rejected",
+                success=False,
+                failure_code=capacity_binding.failed_reason,
+                block_tokens=self._saver_hash_block_size,
+                **self._capacity_binding_fields(capacity_binding),
+            )
+            raise RuntimeError("capacity progress request attempted GPU load")
         diagnostic_binding = self._diagnostic_candidates.get(req_context.req_id)
         if (
             diagnostic_binding is not None
@@ -3046,9 +3119,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     "gpu_load_prepare_failed",
                 )
             raise
-        capacity_binding = self._capacity_probe_bindings.get(
-            req_context.req_id
-        )
         if capacity_binding is not None:
             evidence, failure_code = self._capacity_load_evidence(
                 capacity_binding,
@@ -3114,6 +3184,26 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         req_context: ReqContext,
     ) -> None:
         key_list = list(keys)
+        capacity_binding = self._capacity_probe_bindings.get(
+            req_context.req_id
+        )
+        if (
+            capacity_binding is not None
+            and capacity_binding.capacity_role == "progress"
+        ):
+            if not key_list:
+                return
+            capacity_binding.failed_reason = (
+                capacity_binding.failed_reason or "progress_gpu_load_attempted"
+            )
+            self._saver_metrics.record(
+                "capacity_progress_gpu_load_rejected",
+                success=False,
+                failure_code=capacity_binding.failed_reason,
+                block_tokens=self._saver_hash_block_size,
+                **self._capacity_binding_fields(capacity_binding),
+            )
+            raise RuntimeError("capacity progress request completed GPU load")
         prepared_capacity = self._capacity_prepared_loads.pop(
             req_context.req_id, None
         )
@@ -3233,6 +3323,26 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         req_context: ReqContext,
         success: bool = True,
     ) -> None:
+        capacity_binding = self._capacity_probe_bindings.get(
+            req_context.req_id
+        )
+        if (
+            capacity_binding is not None
+            and capacity_binding.capacity_role == "progress"
+        ):
+            if not list(keys):
+                return
+            capacity_binding.failed_reason = (
+                capacity_binding.failed_reason or "progress_store_attempted"
+            )
+            self._saver_metrics.record(
+                "capacity_progress_store_rejected",
+                success=False,
+                failure_code=capacity_binding.failed_reason,
+                block_tokens=self._saver_hash_block_size,
+                **self._capacity_binding_fields(capacity_binding),
+            )
+            raise RuntimeError("capacity progress request completed KV store")
         if self._backing_mode == "eager" or not self.secondary_tiers:
             super().complete_store(keys, req_context, success)
             return
@@ -3433,6 +3543,19 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
     def on_request_finished(self, req_context: ReqContext) -> None:
         req_id = req_context.req_id
         capacity_binding = self._capacity_probe_bindings.get(req_id)
+        if capacity_binding is not None and capacity_binding.capacity_role == "progress":
+            if not capacity_binding.progress_tick_recorded:
+                capacity_binding.failed_reason = (
+                    capacity_binding.failed_reason
+                    or "progress_schedule_tick_not_observed"
+                )
+            self._saver_metrics.record(
+                "capacity_progress_complete",
+                success=not capacity_binding.failed_reason,
+                failure_code=capacity_binding.failed_reason,
+                block_tokens=self._saver_hash_block_size,
+                **self._capacity_binding_fields(capacity_binding),
+            )
         if (
             capacity_binding is not None
             and capacity_binding.capacity_role == "materialize"
@@ -3511,10 +3634,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._gpu_load_secondary_positions.pop(req_id, None)
         self._diagnostic_candidates.pop(req_id, None)
         self._capacity_probe_bindings.pop(req_id, None)
-        self._record_promotion_state_snapshot(
-            trigger="request_finished",
-            request_id=req_id,
-        )
+        if capacity_binding is None or capacity_binding.capacity_role != "progress":
+            self._record_promotion_state_snapshot(
+                trigger="request_finished",
+                request_id=req_id,
+            )
 
     def shutdown(self) -> None:
         for req_id in list(self._promotion_ready_fallbacks):

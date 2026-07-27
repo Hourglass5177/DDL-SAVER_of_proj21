@@ -44,7 +44,7 @@ _CAPACITY_CONTRACT_KEYS = {
     "prompt_tokens",
     "prompt_token_ids_sha256",
 }
-_CAPACITY_ROLES = {"materialize", "reference", "recovery"}
+_CAPACITY_ROLES = {"materialize", "reference", "recovery", "progress"}
 
 
 def _strict_int(value: object, field: str) -> int:
@@ -259,7 +259,7 @@ class SaverCapacityBoundaryOffloadingConnector(OffloadingConnector):
         role = _nonempty_string(contract.get("role"), "role")
         if role not in _CAPACITY_ROLES:
             raise ValueError(
-                "capacity role must be materialize, reference, or recovery"
+                "capacity role must be materialize, reference, recovery, or progress"
             )
         prompt_tokens = _strict_int(
             contract.get("prompt_tokens"), "prompt_tokens"
@@ -309,6 +309,11 @@ class SaverCapacityBoundaryOffloadingConnector(OffloadingConnector):
                 ),
             )
             if binding_active is False:
+                return 0, False
+            if contract["role"] == "progress":
+                # Progress is a deliberately sub-block request used only to
+                # drive scheduler-end work.  Never recurse into ordinary
+                # lookup for the progress request itself.
                 return 0, False
         except Exception as exc:
             manager.reject_capacity_probe(

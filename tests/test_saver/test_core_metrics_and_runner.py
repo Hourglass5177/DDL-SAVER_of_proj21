@@ -1711,7 +1711,9 @@ def test_capacity_materialization_drains_each_prefix_before_reference(
             "request_id_match": True,
         }
 
-    async def fake_store_barrier(_args, *, run_nonce, expected_prefix_count):
+    async def fake_store_barrier(
+        _args, *, run_nonce, expected_prefix_count, **_kwargs
+    ):
         assert run_nonce == "capacity-nonce"
         timeline.append(("barrier", expected_prefix_count))
         return {
@@ -1845,6 +1847,136 @@ def test_capacity_materialization_barrier_failure_blocks_reference(monkeypatch):
             )
         )
     assert sent_roles == ["materialize"]
+
+
+def test_capacity_store_barrier_progresses_with_bounded_stable_request(monkeypatch):
+    run_nonce = "capacity-nonce"
+    progress_prompt = [7]
+    progress_probe = {
+        "schema": saver_bench._SAVER_CAPACITY_BOUNDARY_SCHEMA,
+        "run_nonce": run_nonce,
+        "prefix_index": 0,
+        "role": "progress",
+        **saver_bench._capacity_prompt_token_evidence(progress_prompt),
+    }
+    sent: list[dict] = []
+
+    async def fake_send_request(*args, **kwargs):
+        sent.append({"prompt": args[2], **kwargs})
+        request_id = kwargs["request_id"]
+        return {
+            "success": True,
+            "http_status": 200,
+            "request_id": request_id,
+            "response_request_id": request_id,
+            "request_id_match": True,
+            "prompt_tokens": 1,
+            "output_tokens": 14,
+            "output_tokens_estimated": False,
+            "cached_tokens": 0,
+        }
+
+    progress_id = "saver-capacity:capacity-nonce:p000000:progress-a001"
+    identity = {
+        "success": True,
+        "evidence_contract": saver_bench._SAVER_CAPACITY_BOUNDARY_SCHEMA,
+        "request_id": progress_id,
+        "run_nonce": run_nonce,
+        "prefix_index": 0,
+        "capacity_role": "progress",
+        "prompt_tokens": 1,
+        "prompt_token_ids_sha256": progress_probe["prompt_token_ids_sha256"],
+    }
+    ready_raw = {
+        "events": [
+            {
+                "event": "capacity_store_manifest_published",
+                "success": True,
+                "failure_code": "",
+                "evidence_contract": saver_bench._SAVER_CAPACITY_BOUNDARY_SCHEMA,
+                "run_nonce": run_nonce,
+                "prefix_index": 0,
+                "capacity_role": "materialize",
+                "requested_key_ids": ["store-key"],
+                "selected_key_ids": ["store-key"],
+                "primary_selected_key_ids": ["store-key"],
+                "requested_blocks": 1,
+                "selected_blocks": 1,
+                "primary_selected_blocks": 1,
+            },
+            {
+                "event": "capacity_store_manifest_finalized",
+                "success": True,
+                "failure_code": "",
+                "evidence_contract": saver_bench._SAVER_CAPACITY_BOUNDARY_SCHEMA,
+                "run_nonce": run_nonce,
+                "prefix_index": 0,
+                "capacity_role": "materialize",
+                "requested_key_ids": ["store-key"],
+                "selected_key_ids": ["store-key"],
+                "primary_selected_key_ids": ["store-key"],
+                "requested_blocks": 1,
+                "selected_blocks": 1,
+                "primary_selected_blocks": 1,
+            },
+            {
+                "event": "ssd_store_complete",
+                "success": True,
+                "failure_code": "",
+                "completed_key_ids": ["store-key"],
+                "policy_skipped_key_ids": [],
+                "resource_skipped_key_ids": [],
+                "skipped_existing_key_ids": [],
+                "skipped_pending_key_ids": [],
+            },
+            *[
+                {"event": event, **identity}
+                for event in (
+                    "capacity_scheduler_boundary_observed",
+                    "capacity_progress_tick",
+                    "capacity_progress_complete",
+                )
+            ],
+        ],
+        "parse_errors": [],
+        "foreign_events": [],
+    }
+
+    monkeypatch.setattr(saver_bench, "_send_request", fake_send_request)
+    monkeypatch.setattr(
+        saver_bench,
+        "_read_capacity_store_barrier_raw_metrics",
+        lambda _args: ready_raw if sent else {
+            "events": [], "parse_errors": [], "foreign_events": []
+        },
+    )
+    status = asyncio.run(
+        saver_bench._wait_for_capacity_store_manifest(
+            SimpleNamespace(),
+            run_nonce=run_nonce,
+            expected_prefix_count=1,
+            progress={
+                "session": object(),
+                "base_url": "http://127.0.0.1:1",
+                "model": "model",
+                "prompt": progress_prompt,
+                "max_tokens": 14,
+                "capacity_probe": progress_probe,
+            },
+        )
+    )
+    assert sent == [
+        {
+            "prompt": progress_prompt,
+            "kv_transfer_params": {"saver_capacity_probe": progress_probe},
+            "request_id": progress_id,
+            "ignore_eos": True,
+        }
+    ]
+    assert status["ready"] is True
+    assert status["progress_required"] is True
+    assert status["progress_attempt_count"] == 1
+    assert status["progress_records"][0]["passed"] is True
 
 
 @pytest.mark.parametrize(

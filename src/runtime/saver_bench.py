@@ -2222,6 +2222,7 @@ async def _send_request(
     model: str,
     kv_transfer_params: dict[str, Any] | None = None,
     request_id: str | None = None,
+    ignore_eos: bool = False,
 ) -> dict[str, Any]:
     payload = {
         "model": model, "prompt": prompt,
@@ -2230,6 +2231,8 @@ async def _send_request(
     }
     if kv_transfer_params:
         payload["kv_transfer_params"] = dict(kv_transfer_params)
+    if ignore_eos:
+        payload["ignore_eos"] = True
     ttft = 0.0; e2el = 0.0; tokens: list[str] = []
     cached = 0; ptoks = 0; completion_tokens = 0
     t_start = time.perf_counter()
@@ -2244,6 +2247,7 @@ async def _send_request(
                 return {
                     "success": False,
                     "error": f"HTTP {r.status}",
+                    "http_status": r.status,
                     "request_id": request_id,
                     "response_request_id": response_request_id,
                     "request_id_match": (
@@ -2258,6 +2262,7 @@ async def _send_request(
                         "x-request-id response mismatch: "
                         f"sent={request_id!r} received={response_request_id!r}"
                     ),
+                    "http_status": r.status,
                     "request_id": request_id,
                     "response_request_id": response_request_id,
                     "request_id_match": False,
@@ -2289,6 +2294,7 @@ async def _send_request(
         return {
             "success": False,
             "error": str(e),
+            "http_status": None,
             "request_id": request_id,
             "response_request_id": response_request_id,
             "request_id_match": (
@@ -2303,6 +2309,7 @@ async def _send_request(
         completion_tokens = max(1, (len(output_text) + 3) // 4)
     return {
         "success": True,
+        "http_status": 200,
         "ttft_s": round(ttft, 4),
         "e2el_s": round(e2el, 4),
         "output_text": output_text,
@@ -3459,14 +3466,34 @@ async def _wait_for_capacity_store_manifest(
     expected_prefix_count: int,
     timeout_s: float = 30.0,
     poll_interval_s: float = 0.05,
+    progress: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Wait only for current-run, requested-key SSD store completion evidence."""
+    """Wait for current-run materialization, optionally driving scheduler work."""
     if timeout_s < 0.0 or poll_interval_s <= 0.0:
         raise ValueError("capacity store barrier timeout and poll interval are invalid")
+    if progress is not None:
+        prompt = progress.get("prompt")
+        probe = progress.get("capacity_probe")
+        if (
+            not isinstance(prompt, list)
+            or len(prompt) != 1
+            or any(isinstance(token, bool) or not isinstance(token, int) for token in prompt)
+            or not isinstance(probe, dict)
+            or probe.get("schema") != _SAVER_CAPACITY_BOUNDARY_SCHEMA
+            or probe.get("run_nonce") != run_nonce
+            or probe.get("prefix_index") != expected_prefix_count - 1
+            or probe.get("role") != "progress"
+            or probe.get("prompt_tokens") != 1
+            or progress.get("max_tokens") != 14
+        ):
+            raise ValueError("capacity progress request contract is invalid")
     deadline = time.monotonic() + timeout_s
+    progress_records: list[dict[str, Any]] = []
+    progress_required = False
     while True:
+        raw_metrics = _read_capacity_store_barrier_raw_metrics(args)
         status = _capacity_store_manifest_status(
-            _read_capacity_store_barrier_raw_metrics(args),
+            raw_metrics,
             run_nonce=run_nonce,
             expected_prefix_count=expected_prefix_count,
         )
@@ -3477,12 +3504,133 @@ async def _wait_for_capacity_store_manifest(
                 f"{fatal_reason}"
             )
         if status.get("ready") is True:
-            return status
+            return {
+                **status,
+                "progress_required": progress_required,
+                "progress_attempt_count": len(progress_records),
+                "progress_records": progress_records,
+            }
         if time.monotonic() >= deadline:
             raise TimeoutError(
                 "capacity materialization store barrier timed out: "
                 + json.dumps(status, sort_keys=True, separators=(",", ":"))
             )
+        if progress is not None:
+            progress_required = True
+            if len(progress_records) >= 64:
+                raise TimeoutError(
+                    "capacity materialization progress limit reached: "
+                    + json.dumps(status, sort_keys=True, separators=(",", ":"))
+                )
+            attempt = len(progress_records) + 1
+            request_id = (
+                f"saver-capacity:{run_nonce}:p{expected_prefix_count - 1:06d}:"
+                f"progress-a{attempt:03d}"
+            )
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0.0:
+                raise TimeoutError(
+                    "capacity materialization store barrier timed out before "
+                    "progress request"
+                )
+            try:
+                response = await asyncio.wait_for(
+                    _send_request(
+                        progress["session"],
+                        str(progress["base_url"]),
+                        progress["prompt"],
+                        14,
+                        str(progress["model"]),
+                        kv_transfer_params={
+                            "saver_capacity_probe": dict(
+                                progress["capacity_probe"]
+                            )
+                        },
+                        request_id=request_id,
+                        ignore_eos=True,
+                    ),
+                    timeout=remaining_s,
+                )
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(
+                    "capacity progress request exceeded store barrier deadline"
+                ) from exc
+            record = {
+                "attempt": attempt,
+                "schema": _SAVER_CAPACITY_BOUNDARY_SCHEMA,
+                "run_nonce": run_nonce,
+                "prefix_index": expected_prefix_count - 1,
+                "role": "progress",
+                "request_id": request_id,
+                "response_request_id": response.get("response_request_id"),
+                "request_id_match": response.get("request_id_match"),
+                "http_status": response.get("http_status"),
+                "success": bool(response.get("success")),
+                "prompt_tokens_expected": 1,
+                "prompt_tokens_actual": int(response.get("prompt_tokens", 0) or 0),
+                "completion_tokens_expected": 14,
+                "completion_tokens_actual": int(response.get("output_tokens", 0) or 0),
+                "api_cached_tokens": int(response.get("cached_tokens", 0) or 0),
+                "usage_authoritative": response.get("output_tokens_estimated") is False,
+                "prompt_token_ids_sha256": progress["capacity_probe"].get(
+                    "prompt_token_ids_sha256"
+                ),
+            }
+            progress_raw_metrics = _read_capacity_store_barrier_raw_metrics(args)
+            events = progress_raw_metrics.get("events", [])
+            matching_events: list[dict[str, Any]] = []
+            if isinstance(events, list):
+                for event in events:
+                    if not isinstance(event, dict):
+                        continue
+                    resolved_request_id, _resolution = (
+                        _saver_same_boundary_request_id_resolution(
+                            event.get("request_id"), [request_id]
+                        )
+                    )
+                    if resolved_request_id == request_id:
+                        matching_events.append(event)
+            expected_events = {
+                "capacity_scheduler_boundary_observed",
+                "capacity_progress_tick",
+                "capacity_progress_complete",
+            }
+            event_identity_valid = bool(matching_events) and all(
+                event.get("event") in expected_events
+                and event.get("success") is True
+                and event.get("evidence_contract")
+                == _SAVER_CAPACITY_BOUNDARY_SCHEMA
+                and event.get("run_nonce") == run_nonce
+                and event.get("prefix_index") == expected_prefix_count - 1
+                and event.get("capacity_role") == "progress"
+                and event.get("prompt_tokens") == 1
+                and event.get("prompt_token_ids_sha256")
+                == progress["capacity_probe"].get("prompt_token_ids_sha256")
+                for event in matching_events
+            ) and {
+                name: sum(event.get("event") == name for event in matching_events)
+                for name in expected_events
+            } == {name: 1 for name in expected_events}
+            record["event_identity_valid"] = event_identity_valid
+            record["passed"] = bool(
+                record["success"]
+                and record["http_status"] == 200
+                and record["request_id_match"] is True
+                and record["usage_authoritative"]
+                and record["prompt_tokens_actual"] == 1
+                and record["completion_tokens_actual"] == 14
+                and record["api_cached_tokens"] == 0
+                and event_identity_valid
+                and not progress_raw_metrics.get("parse_errors")
+                and not progress_raw_metrics.get("foreign_events")
+            )
+            progress_records.append(record)
+            if not record["passed"]:
+                raise RuntimeError(
+                    "capacity progress request failed: "
+                    + json.dumps(record, sort_keys=True, separators=(",", ":"))
+                )
+            continue
         await asyncio.sleep(min(poll_interval_s, max(0.0, deadline - time.monotonic())))
 
 
@@ -6383,6 +6531,7 @@ async def _run_workload_phases(
     capacity_recovery_prompt_tokens = 0
     capacity_store_barrier: dict[str, Any] | None = None
     capacity_store_barriers: list[dict[str, Any]] = []
+    capacity_progress_records: list[dict[str, Any]] = []
     all_results: list[dict] = []
     cold_cost_per_token_samples: list[float] = []
     recompute_profile: dict[str, Any] | None = None
@@ -6612,11 +6761,41 @@ async def _run_workload_phases(
                     "capacity materialization request failed before store barrier"
                 )
             prefix_index = int(suffix)
+            materialize_prompt = request_plan[0]["prompt"]
+            if (
+                not isinstance(materialize_prompt, list)
+                or not materialize_prompt
+                or isinstance(materialize_prompt[0], bool)
+                or not isinstance(materialize_prompt[0], int)
+            ):
+                raise ValueError("capacity materialization prompt is not tokenized")
+            progress_prompt = [materialize_prompt[0]]
+            progress_probe = {
+                "schema": _SAVER_CAPACITY_BOUNDARY_SCHEMA,
+                "run_nonce": capacity_run_nonce,
+                "prefix_index": prefix_index,
+                "role": "progress",
+                **_capacity_prompt_token_evidence(progress_prompt),
+            }
             status = await _wait_for_capacity_store_manifest(
                 capacity_metrics_args,
                 run_nonce=capacity_run_nonce,
                 expected_prefix_count=prefix_index + 1,
+                progress={
+                    "session": session,
+                    "base_url": base_url,
+                    "model": model,
+                    "prompt": progress_prompt,
+                    "max_tokens": 14,
+                    "capacity_probe": progress_probe,
+                },
             )
+            progress_records = status.get("progress_records", [])
+            if not isinstance(progress_records, list) or not all(
+                isinstance(record, dict) for record in progress_records
+            ):
+                raise RuntimeError("capacity progress evidence is malformed")
+            capacity_progress_records.extend(progress_records)
             capacity_store_barriers.append(
                 {
                     "phase": phase.name,
@@ -6781,17 +6960,30 @@ async def _run_workload_phases(
                 }
             )
         exact = bool(per_prefix) and all(item["passed"] for item in per_prefix)
+        progress_contract_passed = all(
+            record.get("passed") is True
+            and record.get("prompt_tokens_expected") == 1
+            and record.get("completion_tokens_expected") == 14
+            for record in capacity_progress_records
+        ) and all(
+            not barrier.get("progress_required", False)
+            or int(barrier.get("progress_attempt_count", 0) or 0) > 0
+            for barrier in capacity_store_barriers
+        )
+        client_records.extend(capacity_progress_records)
         validation = {
             "match": exact,
             "exact_match": exact,
             "schema": _SAVER_CAPACITY_BOUNDARY_SCHEMA,
-            "client_contract_passed": exact,
+            "client_contract_passed": exact and progress_contract_passed,
             "expected_prefix_count": expected_count,
             "observed_capacity_record_count": len(capacity_records),
             "per_prefix": per_prefix,
             "client_records": client_records,
             "materialization_store_barrier": capacity_store_barrier,
             "materialization_store_barriers": capacity_store_barriers,
+            "progress_records": capacity_progress_records,
+            "progress_contract_passed": progress_contract_passed,
             "recovery_cached_tokens_diagnostic": capacity_recovery_cached_tokens,
             "recovery_prompt_tokens": capacity_recovery_prompt_tokens,
         }
@@ -7187,6 +7379,11 @@ def _validate_capacity_boundary_evidence(
         "capacity_store_manifest_conflict",
         "capacity_external_gpu_load_prepared",
         "capacity_external_gpu_load_completed",
+        "capacity_progress_tick",
+        "capacity_progress_complete",
+        "capacity_progress_lookup_rejected",
+        "capacity_progress_store_rejected",
+        "capacity_progress_gpu_load_rejected",
     }
     unexpected_capacity_events = [
         event

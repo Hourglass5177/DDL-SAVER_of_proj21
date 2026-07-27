@@ -1565,3 +1565,29 @@ external hit或吞吐。该证据否定SSD cascade可在客户端完全静默时
 force-kill与semaphore warning单列cleanup caveat，SSH已关闭。当前只允许只读调用链追踪和
 下一设计评审；新的书面Go前不实现第二候选、不重跑、不进入固定RPS。正式goodput、容量
 搜索、完整消融和最终矩阵继续冻结。
+
+### 2026-07-27 scheduler progress本地候选
+
+用户已在`docs/current-status.md` §1.11书面解冻一个scheduler progress候选和一次原失败
+复验。reader确认旧runner在materialize结束后只读JSONL/sleep，不能触发vLLM后续
+scheduler step，因此GPU→CPU完成后的SSD submit/terminal poll被客户端静默barrier自锁；
+architect否决延长timeout、继续加CPU、裸health请求和私调manager，定案为总长度不足一个
+KV block的诊断专属progress角色。
+
+当前未提交候选只改capacity connector、tiering manager、runner和两份核心测试：
+
+- progress为1-token prompt、14-token output、`ignore_eos=true`，总长度15小于block 16；
+- connector完成run/prefix/token SHA绑定后直接`(0, False)`，自身不进入external lookup；
+- manager的scheduler end仍推进已有finished jobs/SSD工作，每个progress只记录一次tick和
+  一次complete；空集合回调无副作用，任何真实lookup/store/load均记录失败并拒绝；
+- runner在同一30秒immutable deadline内最多串行64次，稳定ID为
+  `saver-capacity:{nonce}:p{index:06d}:progress-a{attempt:03d}`，逐次核验HTTP 200、
+  request/response ID、权威1/14 usage、cached=0及唯一boundary/tick/complete身份；
+- progress只进入单列诊断证据，不进入`all_results`、请求数、TTFT/E2E或吞吐统计；原完整
+  requested SSD barrier及`store < load < same-request promotion ≤ GPU complete`门禁未改。
+
+本地最终证据：58项聚焦与127项完整核心通过；module boundaries、repository hygiene、
+compileall和`git diff --check`通过；tester与auditor均为`NO-BLOCK`。auditor指出64次耗尽、
+完整deadline耗尽及混合SSD因果链没有额外专门单测，判断为非阻断；本轮遵循性能优先，不再
+扩展防御测试。当前没有新原生或性能结论。下一步提交推送后只在新detached clean worktree
+运行一次相同6×4096资格；失败立即停止，成功才进入预锁定的极少量固定RPS诊断。
