@@ -527,6 +527,28 @@ capacity lifecycle全部通过，module boundaries、repository hygiene、compil
 clean worktree只运行一个相同6×4096固定资格；失败立即停止，成功才进入预锁定的极少量
 固定RPS诊断。
 
+## 1.10 `eced25b`原生资格失败关闭
+
+本地候选已提交推送为`eced25b9913b510cfbcada8c358c3e8982b06150`，本地HEAD、
+`gzy`和`origin/gzy`对齐且工作树干净。云端建立新的detached clean worktree
+`/root/proj21-capacity-eced25b`；原`5a1727a`脏工作树及未知修改未被reset、clean、stash
+或覆盖。原生8项故障聚焦及两项静态门禁通过，环境/模型/tokenizer身份另存preflight工件。
+
+只运行一个与上一轮相同的6×4096、CPU requested 0.25 GiB、SSD 4 GiB、MLT off固定资格。
+新CPU合同按设计为256个完整materialization blocks，第一prefix的两次128-block
+GPU→CPU均成功，final manifest为requested=selected=256；但runner随即在客户端原地等待
+逐prefix SSD barrier，30秒内`ssd_store_complete=0`，因此以TimeoutError fail-closed。
+没有发送reference/recovery，没有external hit、吞吐或性能点。
+
+这否定了“materialize后立即静默等待”的编排假设：SAVER的SSD cascade并非仅靠后台线程
+独立推进，至少还需要后续scheduler/connector进展回调。当前资格失败后已按门禁停止，未重跑
+且未进入固定RPS。远端无活动vLLM/SAVER进程，run-mode SSD payload已清理；vLLM内部
+force-kill和一个semaphore `resource_tracker`警告继续单列cleanup caveat，SSH已关闭。
+
+当前唯一任务恢复为只读追踪CPU完成到SSD任务提交的准确调用链并形成下一编排设计；在新的
+书面Go前不实现、不提交第二候选、不再上云。正式goodput、容量搜索、完整消融和最终矩阵
+继续冻结。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：

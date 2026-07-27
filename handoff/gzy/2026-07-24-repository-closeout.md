@@ -1548,3 +1548,20 @@ consumer同步记录`materialization_blocks`、`pool_blocks`和
 下一步提交推送，并在新detached clean worktree只运行一个相同6×4096资格。1536 requested
 store或任一recovery物理因果、身份、输出、资源门禁失败立即停止；成功才允许预锁定的
 极少量固定RPS诊断。正式goodput、容量搜索、完整消融和最终矩阵仍冻结。
+
+### `eced25b`原生逐prefix barrier失败
+
+capacity staging候选已提交推送为`eced25b9913b510cfbcada8c358c3e8982b06150`。云端新建
+`/root/proj21-capacity-eced25b` detached clean worktree，原`5a1727a`脏树及未知修改保持
+原样。原生8项故障聚焦和静态门禁通过，环境/模型/tokenizer身份记录在独立preflight工件。
+
+只运行一次相同6×4096 fixed资格。第一prefix完整得到256 requested/selected manifest，
+两次128-block GPU→CPU均成功；但runner在materialize后、reference前立即等待逐prefix
+barrier时，30秒内SSD completion保持0/256并TimeoutError。没有reference、recovery、
+external hit或吞吐。该证据否定SSD cascade可在客户端完全静默时独立推进的假设；需要追踪
+后续scheduler/connector进展点，不能延长timeout或继续加CPU。
+
+工件和SHA见analysis报告§13。run-mode payload已清理，远端无活动vLLM/SAVER进程；
+force-kill与semaphore warning单列cleanup caveat，SSH已关闭。当前只允许只读调用链追踪和
+下一设计评审；新的书面Go前不实现第二候选、不重跑、不进入固定RPS。正式goodput、容量
+搜索、完整消融和最终矩阵继续冻结。

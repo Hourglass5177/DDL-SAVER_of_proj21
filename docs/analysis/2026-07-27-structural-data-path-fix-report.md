@@ -423,3 +423,45 @@ SSD/codec/promotion/vLLM或正式性能路径。逐prefix barrier列表必须按
 和下一prefix置换，必须由一个新的clean 6×4096 fixed资格验证；在1536 requested SSD
 completion及6条store→load→promotion→GPU complete因果链全部成立前，不得进入固定RPS，
 更不得产生容量、有效上下文或性能claim。
+
+## 13. `eced25b`原生逐prefix barrier自锁
+
+`eced25b9913b510cfbcada8c358c3e8982b06150`提交推送后，云端建立
+`/root/proj21-capacity-eced25b` detached clean worktree。原生聚焦8项及module
+boundaries/repository hygiene通过；preflight绑定RTX 4090、driver 595.58.03、12 CPU
+quota、90 GiB memory cgroup、vLLM 0.23.0、torch 2.11.0+cu130和既有Qwen3-4B snapshot。
+
+相同fixed-fill6只运行一次并在第一个prefix停止：
+
+- scheduler boundary成功，两个materialization manifest分别累计128和256 requested/
+  selected keys，final manifest为256/256；
+- worker完成两次128-block、各2048-token GPU→CPU，合计4096 tokens；
+- 随后客户端在发送任何reference/下一prefix前等待逐prefix barrier；30秒内没有任何
+  `ssd_store_complete`，barrier报告completed 0/256并TimeoutError；
+- raw事件无parse error、foreign run、store failure或load rejected；整个run没有reference、
+  recovery、external hit或吞吐。
+
+这说明当前SSD backing cascade需要后续scheduler/connector进展点，不能在客户端停止发请求
+后仅靠后台时间推进。原“每个materialize后静默drain再reference”的架构假设被原生证据
+否定，不能通过延长timeout或增加CPU解决。资格已按门禁停止，没有重跑或固定RPS。
+
+工件：
+
+- root：`/root/autodl-tmp/proj21-capacity-fixed-eced25b-f6/`
+- preflight SHA：
+  `3f4b421f73da8e2a76f0c77d4f6a64a084ffcc1838f74fadcae0155bc027861e`
+- `competition_metrics.json`：
+  `82a00d8fa6d98b910a22991df3df4f153f7b3aaf7bdce80a361a28355bedc064`
+- `capacity_point.json`：
+  `884f164431270192196c813368eb89c25c4ef02b40643c860bb64e422470560a`
+- `run_status.json`：
+  `b3a43d7315272ae7272d15ee4360c3aa7e72ae355831352c1dcd529a7f5a5a70`
+- scheduler raw JSONL：
+  `4ccce25d9e9bfcd2c9bf0d944cffe5098d28f3b0d4f84c46478ee272e0266905`
+- worker raw JSONL：
+  `c78430b786aa252a6a1dd907d6595a6c6f22397989ca8edbcdad1bce97af0610`
+
+run-mode SSD payload已清理，远端没有活动runner；server shutdown仍记录vLLM内部force-kill
+和一个semaphore `resource_tracker`警告，不能据此归因为SAVER泄漏。下一步仅做只读调用链
+追踪，确认哪一种有界诊断progress事件能触发cascade且不污染reference/恢复归属；形成新的
+书面Go前不实现第二候选。
