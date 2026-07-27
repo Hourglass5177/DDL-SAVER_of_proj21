@@ -140,6 +140,10 @@ def test_exact_replay_records_three_arrival_timing_distributions(monkeypatch):
             "itls": [],
             "text": "ok",
             "output_tokens": 2,
+            "finish_reason": "length",
+            "stream_done": True,
+            "usage_authoritative": True,
+            "right_censored": False,
         }
 
     monkeypatch.setattr(replay_adaptive_trace, "load_trace", lambda *_: (requests, manifest))
@@ -161,7 +165,37 @@ def test_exact_replay_records_three_arrival_timing_distributions(monkeypatch):
             )
         )
     )
-    assert result["schema_version"] == "saver.exact-trace-replay.v2"
+    assert result["schema_version"] == "saver.exact-trace-replay.v3"
+    assert {
+        name: result[name]
+        for name in ("offered", "completed", "failed", "right_censored")
+    } == {
+        "offered": 2,
+        "completed": 2,
+        "failed": 0,
+        "right_censored": 0,
+    }
+    assert result["input_throughput"] > 0.0
+    assert result["output_throughput"] > 0.0
+    assert result["total_token_throughput"] > result["output_throughput"]
+    assert result["steady_state"]["warmup_requests_excluded"] == 1
+    assert result["steady_state"]["offered"] == 1
+    assert result["steady_state"]["completed"] == 1
+    tail_window = replay_adaptive_trace._throughput_window(
+        [
+            (
+                {"prompt_tokens": 8},
+                {"started": 10.0, "finished": 11.0, "success": True, "output_tokens": 2},
+            ),
+            (
+                {"prompt_tokens": 8},
+                {"started": 10.5, "finished": 13.0, "success": False, "right_censored": True, "output_tokens": 0},
+            ),
+        ]
+    )
+    assert tail_window["right_censored"] == 1
+    assert tail_window["failed"] == 0
+    assert tail_window["duration"] == pytest.approx(3.0)
     assert [
         row["request_id"]
         for row in result["arrival_replay"]["per_request_timing"]
@@ -170,16 +204,152 @@ def test_exact_replay_records_three_arrival_timing_distributions(monkeypatch):
         "deadline_wakeup_lag_ms",
         "semaphore_client_queue_ms",
         "semaphore_acquire_to_http_started_ms",
+        "dispatch_lag_ms",
     ):
         summary = result["arrival_replay"][name]
         assert summary["count"] == 2
         assert summary["max"] >= summary["p99"] >= summary["p95"] >= summary["p50"] >= 0.0
 
 
+class _SseContent:
+    def __init__(self, events):
+        self._events = events
+
+    async def iter_any(self):
+        for event in self._events:
+            yield event.encode("utf-8")
+
+
+class _SseResponse:
+    status = 200
+    headers = {"X-Request-Id": "request-a"}
+
+    def __init__(self, events):
+        self.content = _SseContent(events)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return False
+
+
+class _SseSession:
+    def __init__(self, events):
+        self._events = events
+
+    def post(self, *_args, **_kwargs):
+        return _SseResponse(self._events)
+
+
+def _sse_event(payload):
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+def _stream_request():
+    return {"request_id": "request-a", "prompt": "prompt", "output_tokens": 2}
+
+
+def test_exact_replay_requires_complete_sse_before_counting_success():
+    events = [
+        _sse_event({"id": "completion-a", "choices": [{"text": "ok", "finish_reason": None}]}),
+        _sse_event({"id": "completion-a", "choices": [{"text": "", "finish_reason": "length"}]}),
+        _sse_event({"id": "completion-a", "choices": [], "usage": {"completion_tokens": 2}}),
+        "data: [DONE]\n\n",
+    ]
+    result = asyncio.run(
+        replay_adaptive_trace._stream_completion(
+            _SseSession(events),
+            url="http://unused/v1/completions",
+            model="test-model",
+            request=_stream_request(),
+        )
+    )
+    assert result["success"] is True
+    assert result["stream_done"] is True
+    assert result["finish_reason"] == "length"
+    assert result["usage_authoritative"] is True
+    assert result["output_tokens"] == 2
+
+    class _TimeoutSession:
+        def post(self, *_args, **_kwargs):
+            raise asyncio.TimeoutError()
+
+    timeout = asyncio.run(
+        replay_adaptive_trace._stream_completion(
+            _TimeoutSession(),
+            url="http://unused/v1/completions",
+            model="test-model",
+            request=_stream_request(),
+        )
+    )
+    assert timeout["success"] is False
+    assert timeout["right_censored"] is True
+
+
+@pytest.mark.parametrize(
+    ("events", "expected_error"),
+    [
+        (
+            [
+                _sse_event({"choices": [{"text": "ok", "finish_reason": "length"}]}),
+                _sse_event({"choices": [], "usage": {"completion_tokens": 2}}),
+            ],
+            "terminal [DONE]",
+        ),
+        (
+            [
+                _sse_event({"choices": [{"text": "ok", "finish_reason": "abort"}]}),
+                _sse_event({"choices": [], "usage": {"completion_tokens": 2}}),
+                "data: [DONE]\n\n",
+            ],
+            "invalid finish_reason",
+        ),
+        (
+            [
+                _sse_event({"choices": [{"text": "ok", "finish_reason": "length"}]}),
+                "data: [DONE]\n\n",
+            ],
+            "authoritative completion-token usage",
+        ),
+        (
+            [
+                _sse_event({"choices": [{"text": "ok", "finish_reason": "length"}]}),
+                _sse_event({"choices": [], "usage": {"completion_tokens": 1}}),
+                "data: [DONE]\n\n",
+            ],
+            "does not match requested output",
+        ),
+    ],
+)
+def test_exact_replay_rejects_incomplete_or_non_authoritative_sse(
+    events,
+    expected_error,
+):
+    result = asyncio.run(
+        replay_adaptive_trace._stream_completion(
+            _SseSession(events),
+            url="http://unused/v1/completions",
+            model="test-model",
+            request=_stream_request(),
+        )
+    )
+    assert result["success"] is False
+    assert expected_error in result["error"]
+
+
 def _exact_replay_inputs():
     requests = [
-        {"request_id": "request-a", "arrival_offset_ms": 0.0},
-        {"request_id": "request-b", "arrival_offset_ms": 100.0},
+        {
+            "request_id": "request-a",
+            "arrival_offset_ms": 0.0,
+            "output_tokens": 2,
+        },
+        {
+            "request_id": "request-b",
+            "arrival_offset_ms": 100.0,
+            "output_tokens": 2,
+        },
     ]
     manifest = {
         "trace_sha256": "trace-sha",
@@ -226,9 +396,27 @@ def _exact_replay_inputs():
         )
     }
     raw = {
-        "schema_version": "saver.exact-trace-replay.v2",
+        "schema_version": "saver.exact-trace-replay.v3",
         "request_ids": [request["request_id"] for request in requests],
         "response_ids": [request["request_id"] for request in requests],
+        "offered": 2,
+        "completed": 2,
+        "failed": 0,
+        "right_censored": 0,
+        "output_lens": [2, 2],
+        "generated_texts": ["output-a", "output-b"],
+        "errors": ["", ""],
+        "completion_integrity": {
+            "success": [True, True],
+            "finish_reasons": ["length", "length"],
+            "stream_done": [True, True],
+            "usage_authoritative": [True, True],
+            "right_censored": [False, False],
+            "generated_text_sha256": [
+                hashlib.sha256(value.encode("utf-8")).hexdigest()
+                for value in ("output-a", "output-b")
+            ],
+        },
         "start_times": [0.003, 0.105],
         "arrival_replay": {
             "trace_sha256": "trace-sha",
@@ -252,8 +440,13 @@ def test_exact_replay_evidence_reports_valid_arrival_timing_unchanged():
         requests,
         expected_offered_rate=4.0,
         max_dispatch_lag_ms=250.0,
+        max_semaphore_queue_p95_ms=5.0,
+        max_semaphore_queue_p99_ms=5.0,
+        max_deadline_wakeup_p99_ms=5.0,
+        max_dispatch_lag_p99_ms=5.0,
     )
     assert evidence["passed"] is True
+    assert evidence["completion_integrity_valid"] is True
     assert evidence["per_request_timing_valid"] is True
     assert evidence["recomputed_max_dispatch_lag_ms"] == pytest.approx(5.0)
     assert evidence["arrival_timing"] == {
@@ -264,6 +457,9 @@ def test_exact_replay_evidence_reports_valid_arrival_timing_unchanged():
             "semaphore_acquire_to_http_started_ms",
         )
     }
+    strict = _exact_trace_replay_evidence(raw, manifest, requests)
+    assert strict["passed"] is False
+    assert strict["checks"]["semaphore_queue_p95"] is False
 
 
 def test_exact_replay_evidence_fails_closed_for_legacy_or_missing_timing():
@@ -273,6 +469,24 @@ def test_exact_replay_evidence_fails_closed_for_legacy_or_missing_timing():
     assert legacy["passed"] is False
     assert legacy["legacy_schema_fail_closed"] is True
     assert "legacy exact replay schema v1 is fail-closed" in legacy["reason"]
+
+    raw, manifest, requests = _exact_replay_inputs()
+    raw["schema_version"] = "saver.exact-trace-replay.v2"
+    assert _exact_trace_replay_evidence(
+        raw, manifest, requests
+    )["legacy_schema_fail_closed"] is True
+
+    raw, manifest, requests = _exact_replay_inputs()
+    raw["completion_integrity"]["stream_done"][1] = False
+    incomplete = _exact_trace_replay_evidence(raw, manifest, requests)
+    assert incomplete["passed"] is False
+    assert incomplete["checks"]["completion_integrity"] is False
+
+    raw, manifest, requests = _exact_replay_inputs()
+    raw["generated_texts"].pop()
+    assert _exact_trace_replay_evidence(
+        raw, manifest, requests
+    )["checks"]["completion_integrity"] is False
 
     raw, manifest, requests = _exact_replay_inputs()
     raw["arrival_replay"].pop("semaphore_client_queue_ms")
@@ -316,6 +530,237 @@ def test_exact_replay_evidence_fails_closed_for_legacy_or_missing_timing():
     assert _exact_trace_replay_evidence(
         raw, manifest, requests
     )["per_request_timing_valid"] is False
+
+
+def test_fixed_throughput_diagnostic_runs_only_locked_rates(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_point(args, mode, rate, attempt, run_dir, port):
+        calls.append((mode, rate, attempt, run_dir, port))
+        return {
+            "passed": True,
+            "offered_rps": rate,
+            "raw": {
+                "request_throughput": rate,
+                "input_throughput": rate * 8,
+                "output_throughput": rate * 2,
+                "total_token_throughput": rate * 10,
+                "request_goodput": rate,
+                "steady_state": {
+                    "request_throughput": rate * 0.9,
+                    "input_throughput": rate * 7.2,
+                    "output_throughput": rate * 1.8,
+                    "total_token_throughput": rate * 9,
+                    "request_goodput": rate * 0.9,
+                },
+            },
+        }
+
+    monkeypatch.setattr(competition_metrics, "_run_goodput_point", fake_point)
+    root = tmp_path / "fixed-throughput"
+    root.mkdir()
+    result = competition_metrics.run_throughput(
+        SimpleNamespace(
+            diagnostic=True,
+            _throughput_diagnostic_rates=[1.0, 2.0],
+            throughput_diagnostic_confirmations=1,
+            port_base=19000,
+        ),
+        ["native", "saver-offload"],
+        root,
+    )
+    assert result["search_performed"] is False
+    assert result["performance_claim_eligible"] is False
+    assert [(mode, rate) for mode, rate, *_ in calls] == [
+        ("native", 1.0),
+        ("native", 2.0),
+        ("saver-offload", 1.0),
+        ("saver-offload", 2.0),
+    ]
+    point = result["modes"]["saver-offload"]["fixed_points"][1]
+    assert point["total_token_throughput_tok_s"] == 20.0
+    assert point["steady_state"]["total_token_throughput_tok_s"] == 18.0
+
+    monkeypatch.setattr(
+        competition_metrics,
+        "_run_goodput_point",
+        lambda *_args, **_kwargs: {
+            "passed": False,
+            "reason": "arrival gate",
+        },
+    )
+    stopped_root = tmp_path / "stopped-throughput"
+    stopped_root.mkdir()
+    with pytest.raises(RuntimeError, match="stopped at the first failed gate"):
+        competition_metrics.run_throughput(
+            SimpleNamespace(
+                diagnostic=True,
+                _throughput_diagnostic_rates=[1.0, 2.0],
+                throughput_diagnostic_confirmations=1,
+                port_base=19000,
+            ),
+            ["native", "saver-offload"],
+            stopped_root,
+        )
+    assert competition_metrics._read_working_set_tokens(
+        tmp_path,
+        {
+            "config": {
+                "workload_contract": {
+                    "working_set_cacheable_tokens": 4080,
+                }
+            }
+        },
+    ) == 4080
+
+
+@pytest.mark.parametrize(
+    ("diagnostic", "phase"),
+    [(True, "all"), (False, "throughput")],
+)
+def test_fixed_throughput_cli_rejects_search_capable_modes(diagnostic, phase):
+    args = SimpleNamespace(
+        diagnostic=diagnostic,
+        phase=phase,
+        throughput_diagnostic_rates="1,2",
+    )
+    with pytest.raises(SystemExit, match="requires --diagnostic"):
+        competition_metrics._parse_throughput_diagnostic_rates(args)
+
+    args.diagnostic = True
+    args.phase = "throughput"
+    assert competition_metrics._parse_throughput_diagnostic_rates(args) == [
+        1.0,
+        2.0,
+    ]
+
+
+@pytest.mark.parametrize("connector_mode", ["native", "apc", "lmcache-cpu"])
+def test_working_set_ssd_fit_limit_is_saver_only(connector_mode):
+    args = SimpleNamespace(connector_mode=connector_mode, saver_ssd_gb=0.25)
+    assert saver_bench._working_set_ssd_capacity_bytes(args) is None
+
+    args.connector_mode = "saver-offload"
+    assert saver_bench._working_set_ssd_capacity_bytes(args) == int(
+        0.25 * 1024**3
+    )
+
+
+def _capacity_manifest(prefix_index, key, *, finalized=False):
+    return {
+        "event": (
+            "capacity_store_manifest_finalized"
+            if finalized
+            else "capacity_store_manifest_published"
+        ),
+        "success": True,
+        "failure_code": "",
+        "run_nonce": "nonce",
+        "evidence_contract": "saver.capacity-boundary.v1",
+        "capacity_role": "materialize",
+        "prefix_index": prefix_index,
+        "selected_key_ids": [key],
+        "selected_blocks": 1,
+    }
+
+
+def _ssd_store_event(*, completed=(), pending=(), policy=(), failure_code=""):
+    return {
+        "event": "ssd_store_complete",
+        "success": True,
+        "failure_code": failure_code,
+        "completed_key_ids": list(completed),
+        "policy_skipped_key_ids": list(policy),
+        "resource_skipped_key_ids": [],
+        "skipped_existing_key_ids": [],
+        "skipped_pending_key_ids": list(pending),
+    }
+
+
+def test_capacity_store_barrier_requires_manifest_store_coverage():
+    events = [
+        _capacity_manifest(0, "key-a"),
+        _capacity_manifest(1, "key-b"),
+        _capacity_manifest(0, "key-a", finalized=True),
+        _capacity_manifest(1, "key-b", finalized=True),
+        _ssd_store_event(completed=("key-a",), pending=("key-b",)),
+        _ssd_store_event(completed=("key-b",)),
+    ]
+    ready = saver_bench._capacity_store_manifest_status(
+        {"events": events, "parse_errors": [], "foreign_events": []},
+        run_nonce="nonce",
+        expected_prefix_count=2,
+    )
+    assert ready["ready"] is True
+    assert ready["completed_selected_key_count"] == 2
+
+    bad_cases = [
+        (
+            events[:-1],
+            2,
+            "",
+        ),
+        (
+            [*events, {"event": "ssd_load_rejected"}],
+            2,
+            "ssd_load_rejected",
+        ),
+        (
+            [
+                _capacity_manifest(0, "key-a"),
+                _capacity_manifest(0, "key-a", finalized=True),
+                _ssd_store_event(policy=("key-a",)),
+            ],
+            1,
+            "ssd_store_policy_skipped",
+        ),
+        (
+            [_capacity_manifest(2, "key-a")],
+            1,
+            "unexpected_capacity_store_manifest_prefix",
+        ),
+        (
+            [
+                _capacity_manifest(0, "key-a"),
+                _capacity_manifest(0, "key-a", finalized=True),
+                _ssd_store_event(
+                    completed=("key-a",),
+                    failure_code="short_write",
+                ),
+            ],
+            1,
+            "short_write",
+        ),
+    ]
+    for bad_events, expected_prefix_count, failure in bad_cases:
+        status = saver_bench._capacity_store_manifest_status(
+            {
+                "events": bad_events,
+                "parse_errors": [],
+                "foreign_events": [],
+            },
+            run_nonce="nonce",
+            expected_prefix_count=expected_prefix_count,
+        )
+        assert status["ready"] is False
+        assert status["fatal_reason"] == failure
+
+
+def test_capacity_store_barrier_ignores_only_unfinished_jsonl_tail(tmp_path):
+    run_id = "run"
+    path = tmp_path / f"{run_id}.scheduler.jsonl"
+    event = {"run_id": run_id, "event": "valid"}
+    path.write_bytes(
+        (json.dumps(event) + "\n").encode("utf-8") + b'{"run_id":"run"'
+    )
+    args = SimpleNamespace(_metrics_run_id=run_id, _metrics_path=str(tmp_path))
+    live = saver_bench._read_capacity_store_barrier_raw_metrics(args)
+    assert live["events"] == [event]
+    assert live["parse_errors"] == []
+
+    path.write_bytes(path.read_bytes() + b"} broken\n")
+    invalid = saver_bench._read_capacity_store_barrier_raw_metrics(args)
+    assert len(invalid["parse_errors"]) == 1
 
 
 def _server_kwargs(mode):
@@ -404,7 +849,7 @@ def _capacity_client_record(role, request_id):
         "prompt_token_ids_sha256": "prompt-sha",
         "prompt_sha256": "prompt-sha",
         "output_sha256": "output-sha",
-        "api_cached_tokens": 16,
+        "api_cached_tokens": 0 if role == "materialize" else 16,
     }
 
 
@@ -425,32 +870,71 @@ def _capacity_raw_event(name, request_id, role, timestamp_ns, **fields):
 
 
 def _capacity_raw_inputs(*, ssd_recovery):
+    materialize_id = "saver-capacity:capacity-nonce:p000000:materialize"
     reference_id = "saver-capacity:capacity-nonce:p000000:reference"
     recovery_id = "saver-capacity:capacity-nonce:p000000:recovery"
     records = [
+        _capacity_client_record("materialize", materialize_id),
         _capacity_client_record("reference", reference_id),
         _capacity_client_record("recovery", recovery_id),
     ]
+    materialized_key = "ssd-key" if ssd_recovery else "backing-key"
     events = [
+        _capacity_raw_event(
+            "capacity_scheduler_boundary_observed",
+            materialize_id,
+            "materialize",
+            1,
+            block_tokens=16,
+            gpu_local_tokens=0,
+        ),
+        _capacity_raw_event(
+            "capacity_store_manifest_published",
+            materialize_id,
+            "materialize",
+            2,
+            failure_code="",
+            requested_key_ids=[materialized_key],
+            selected_key_ids=[materialized_key],
+            selected_blocks=1,
+        ),
+        _capacity_raw_event(
+            "capacity_store_manifest_finalized",
+            materialize_id,
+            "materialize",
+            3,
+            failure_code="",
+            requested_key_ids=[materialized_key],
+            selected_key_ids=[materialized_key],
+            selected_blocks=1,
+        ),
         _capacity_raw_event(
             "capacity_scheduler_boundary_observed",
             reference_id,
             "reference",
             10,
             block_tokens=16,
-            gpu_local_tokens=32,
+            gpu_local_tokens=16,
         ),
     ]
     if not ssd_recovery:
-        events.append(
-            _capacity_raw_event(
+        events.extend(
+            [
+                {
+                    "event": "ssd_store_complete",
+                    "success": True,
+                    "timestamp_ns": 5,
+                    "completed_key_ids": [materialized_key],
+                },
+                _capacity_raw_event(
                 "capacity_scheduler_boundary_observed",
                 recovery_id,
                 "recovery",
                 11,
                 block_tokens=16,
-                gpu_local_tokens=32,
-            )
+                gpu_local_tokens=16,
+                ),
+            ]
         )
         aggregate = {
             "capacity_boundary": {
@@ -461,7 +945,11 @@ def _capacity_raw_inputs(*, ssd_recovery):
                 "ssd_complete_tokens": 0,
             }
         }
-        return {"client_contract_passed": True, "client_records": records}, {
+        return {
+            "client_contract_passed": True,
+            "client_records": records,
+            "materialization_store_barrier": {"ready": True},
+        }, {
             "events": events,
             "parse_errors": [],
             "foreign_events": [],
@@ -543,7 +1031,11 @@ def _capacity_raw_inputs(*, ssd_recovery):
             "ssd_complete_tokens": 16,
         }
     }
-    return {"client_contract_passed": True, "client_records": records}, {
+    return {
+        "client_contract_passed": True,
+        "client_records": records,
+        "materialization_store_barrier": {"ready": True},
+    }, {
         "events": events,
         "parse_errors": [],
         "foreign_events": [],
@@ -608,8 +1100,8 @@ def test_capacity_raw_oracle_accepts_full_gpu_and_ssd_causal_chain():
 
 def test_capacity_raw_oracle_rejects_cross_request_ssd_key_ownership():
     client, raw, aggregate = _capacity_raw_inputs(ssd_recovery=True)
-    reference_id = client["client_records"][0]["request_id"]
-    recovery_id = client["client_records"][1]["request_id"]
+    reference_id = client["client_records"][1]["request_id"]
+    recovery_id = client["client_records"][2]["request_id"]
     bad_raw = copy.deepcopy(raw)
     for event in bad_raw["events"]:
         if (
@@ -663,7 +1155,7 @@ def test_capacity_raw_oracle_rejects_missing_late_or_ambiguous_ssd_chain():
         client, missing_store_raw, aggregate
     )
     assert missing_store["passed"] is False
-    recovery_id = client["client_records"][1]["request_id"]
+    recovery_id = client["client_records"][2]["request_id"]
     recovery = next(
         item
         for item in missing_store["per_request"]
@@ -773,7 +1265,7 @@ def test_capacity_raw_oracle_rejects_aggregate_noise_and_foreign_capacity_event(
     failed_raw["events"].append(
         _capacity_raw_event(
             "capacity_external_gpu_load_completed",
-            client["client_records"][1]["request_id"],
+            client["client_records"][2]["request_id"],
             "recovery",
             60,
             success=False,
@@ -1014,13 +1506,13 @@ def test_capacity_cpu_pool_auto_bump_is_local_to_capacity_diagnostic():
     )
     assert budget is not None
     assert budget["requested_gib"] == 1e-12
-    assert budget["reference_blocks"] == 10
-    assert budget["reserved_blocks"] == 18
+    assert budget["reference_blocks"] == 9
+    assert budget["reserved_blocks"] == 17
     assert budget["effective_gib"] == budget["minimum_gib"]
     assert diagnostic.lmcache_cpu_gb == budget["effective_gib"]
     assert saver_bench._single_result_capacity_boundary_cpu_config(
         diagnostic
-    )["capacity_boundary_cpu_pool_reference_blocks"] == 10
+    )["capacity_boundary_cpu_pool_reference_blocks"] == 9
 
     formal = SimpleNamespace(
         capacity_boundary_diagnostic=False,

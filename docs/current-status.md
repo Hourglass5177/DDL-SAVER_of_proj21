@@ -390,6 +390,67 @@ runner删除了未设置retain的run-mode SSD目录；保留工件的哈希可�
 `resource_tracker`一个semaphore警告，按既有纪律单列cleanup caveat，不归因为SAVER泄漏。
 SSH已关闭。
 
+## 1.7 2026-07-27 benchmark-first结构优化实施Go
+
+用户已审阅并明确要求实施新的benchmark-first计划。本Go的目标优先级固定为：
+
+1. 最大可持续完成请求吞吐、output/total token吞吐及有效上下文扩展；
+2. 真实物理KV命中率；
+3. 平均访问延迟与TTFT/E2E分布；
+4. CPU、RSS、SSD I/O及其他资源；
+5. 工程、防御和兼容性。
+
+开发期允许把raw request/token throughput作为第一诊断指标，并允许以部分TTFT换取可解释的
+吞吐或有效上下文收益；正式比赛结论仍必须同时报告固定SLO下goodput，不能用raw吞吐替代。
+本Go首先只授权以下本地实现和有界原生诊断：
+
+- 修复exact replay把首token误计为完整请求、窗口混入首arrival/尾部排空、right-censor和
+  client semaphore排队伪影的测量缺陷；
+- 用真实Qwen3-4B tokenizer与AttentionSpec geometry物化2048/4096/8192专用性能工作负载，
+  显式使用2032/4080/8176可缓存边界并按KV bytes选择工作集；
+- 将完整输出oracle、request/response身份和详细物理账本移到计时外，把performance路径的
+  高频JSON、重复逐key复核和全表backing扫描作为画像后的优化候选；
+- 本地聚焦验证和独立审计通过后，只运行一次校准及预先锁定的少量相邻压力/工作集固定点。
+
+初始固定点必须满足：完整流结束、合法finish reason、权威usage和100%正确输出；semaphore
+queue p95不超过1 ms且p99不超过5 ms，deadline wakeup和总dispatch p99不超过5 ms；身份、
+物理恢复、资源和账本合同全部通过。任一失败均为`invalid_measurement`并立即停止。
+
+只有两个相邻且非arrival-limited的压力点均证明raw request或total token吞吐至少提升10%，
+或有效上下文边界至少提升一个几何档且不低于APC的1.25倍，同时SLO-goodput不低于基线
+95%，才允许继续相应结构路线。内部SSD时延、syscall数或命中供给改善而端到端吞吐不足5%
+时立即判`No-Go`。正式goodput/容量边界搜索、完整矩阵、顺序平衡、多seed和完整消融继续
+冻结，须在固定点闭合后获得新的书面Go。
+
+当前唯一任务是先闭合测量真实性与专用工作负载；在此之前不修改SSD/codec持久化状态机，
+不重跑已作废的4 RPS点，也不把`e1345eb`的命中收益重新包装成吞吐结论。
+
+本地实现已闭合，尚未形成原生性能结论：
+
+- exact replay升级为`saver.exact-trace-replay.v3`；逐请求只有唯一`[DONE]`、合法
+  finish reason、权威usage、精确输出token数和非空正文SHA全部一致才算完成；超时单独计入
+  right-censored。主吞吐窗口为首个实际dispatch到最后完成/失败/截尾，另报告去掉显式
+  warmup请求的steady-state req/input/output/total-token吞吐；
+- consumer从逐请求时钟复算client semaphore queue p95/p99、deadline wakeup p99和总
+  dispatch p99；固定RPS诊断只运行显式`--throughput-diagnostic-rates`，不调用搜索，首个
+  point门禁失败立即停止；
+- working-set使用真实tokenizer整数prompt和served-model KV bytes；2032/4080/8176可缓存
+  边界、工作集token数、最小payload与SSD可行性进入`workload_contract`，缺合同不再从原始
+  prompt长度虚构有效上下文；
+- capacity diagnostic为cold materialize请求认证稳定ID，manager只在该诊断请求上累计
+  primary实际selected keys并在结束时按可缓存block×KV-group发布final manifest。runner
+  仅在final manifest的每个key都有本run成功`ssd_store_complete`后发送recovery；reference
+  复用既有promotion bypass，只接受vLLM正常GPU APC边界，不引入生产逐key热路径判断。
+
+当前最终核心集合为`120 passed`，module boundaries、repository hygiene、compileall、
+两个关键CLI help和`git diff --check`全部通过。独立tester指出的cacheable off-by-one、
+working-set误报、right-censor和正文缺失四项已修复；独立auditor进一步发现并推动补齐
+SAVER专属SSD preflight调用层和`phase=all`越级拒绝的直接回归，最终总评为`PASS`。
+
+下一步只允许提交该本地测量检查点，并在clean原生环境先跑一个SSD可容纳的固定working-set
+资格。该资格失败立即停止；通过后才可跑预先锁定的极少量固定RPS点，仍不得启动正式搜索
+或矩阵。当前没有吞吐提升、有效上下文倍数或容量边界的原生新结论。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -982,7 +1043,7 @@ repository hygiene、compileall、关键CLI与diff检查全部通过。真实vLL
 restart/crash/orphan、完整trace replay和正式指标矩阵仍属于原生集成资格，不伪装成单元测试。
 旧测试文件名在本文前文只表示历史提交证据，当前工作树不再存在，不得据此重跑。
 
-最新状态以§1.5和§1.6为准：旧直接恢复候选继续`No-Go`且不恢复；新结构候选`e1345eb`已在
+最新状态以§1.7为准：旧直接恢复候选继续`No-Go`且不恢复；新结构候选`e1345eb`已在
 4096/1 RPS证明真实external-hit tokens提升153.35%，并在2 RPS保持与rollback等价的实际
 完成吞吐，但尚未证明吞吐提升。4 RPS候选因dispatch-lag破坏arrival合同已经按条件停止，
 不得引用其表面吞吐。最终审计发现的非性能路径容量clamp边界已修复，集中36项和全部87项
@@ -993,11 +1054,11 @@ ID envelope修复已经推送并用相同fixed-fill8复验；身份门禁通过�
 第一阶段`all + eager`合同骨架之后的CPU完整prefix容量、诊断force-SSD和store-first
 因果门禁已经本地闭合；三个受影响测试文件46项通过，tester复核及auditor
 `NO-BLOCK`，代码检查点`61d79c4`与文档closeout `2c8b697`均已推送。随后唯一一次
-fixed-fill8原生资格复验已按§1.6记录并失败关闭，没有重跑。当前唯一任务恢复为冻结失败
-证据并等待新的明确设计/实现指令；若继续，必须先本地设计expected-key store quiescence
-barrier、与vLLM正常4080 APC边界一致的reference合同，以及4 GiB无法容纳8×4096完整工作集
-的可行资格几何。三者未闭合前不得再次原生运行；覆盖短缺在缺少最终lookup原因时不能启动
-边界搜索。
+fixed-fill8原生资格复验已按§1.6记录并失败关闭，没有重跑。用户随后按§1.7授权并已本地闭合
+expected-key store barrier、vLLM正常4080 APC reference合同、真实KV geometry/SSD
+preflight、exact replay v3和固定RPS无搜索诊断；120项核心测试及独立审计通过。当前唯一
+任务是提交推送该测量检查点，再在clean原生环境运行一个SSD可容纳的固定working-set资格。
+失败立即停止；成功才运行预锁定的极少量固定RPS点并依据端到端瓶颈选择结构优化。
 正式goodput搜索、容量搜索、8192矩阵、完整消融、最终矩阵、顺序平衡和多seed仍冻结。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；本轮性能clean worktree为

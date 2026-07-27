@@ -104,6 +104,28 @@ v2只作为历史结构/连通性候选。v3是当前场景特有开发候选；
 
 connectivity `passed`不是正式资格；还要审计SLO、两点物理恢复、LRU零学习和物理结果分叉。
 
+### 4.7 Benchmark-first固定诊断
+
+测量链或结构候选开发期只运行显式固定点：
+
+```text
+--diagnostic
+--phase throughput
+--throughput-diagnostic-rates <rps1,rps2,...>
+--throughput-diagnostic-confirmations 1
+--mode-order-policy given
+```
+
+该入口固定`search_performed=false`，首个point门禁失败立即停止，不生成正式scorecard。
+原始工件同时报告全trace和steady-state的request/input/output/total-token吞吐；exact replay
+v3要求完整SSE、正文SHA、无right-censor及严格arrival分位门禁。
+
+有效上下文固定资格使用`working_set_reuse + --capacity-boundary-diagnostic`，工作集必须
+来自真实tokenizer与served-model geometry。block=16时2048/4096/8192 prompt的可缓存边界
+分别是2032/4080/8176；`workload_contract`缺失、最小KV payload超过SSD容量、final
+materialize manifest未被本run store terminal完整覆盖，均在recovery或结果claim前停止。
+固定资格不能产生容量边界或扩展倍数。
+
 ## 5. Workload
 
 ### 5.1 功能workload

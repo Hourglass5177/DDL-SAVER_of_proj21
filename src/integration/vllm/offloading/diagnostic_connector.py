@@ -44,7 +44,7 @@ _CAPACITY_CONTRACT_KEYS = {
     "prompt_tokens",
     "prompt_token_ids_sha256",
 }
-_CAPACITY_ROLES = {"reference", "recovery"}
+_CAPACITY_ROLES = {"materialize", "reference", "recovery"}
 
 
 def _strict_int(value: object, field: str) -> int:
@@ -258,7 +258,9 @@ class SaverCapacityBoundaryOffloadingConnector(OffloadingConnector):
             raise ValueError("prefix_index must be nonnegative")
         role = _nonempty_string(contract.get("role"), "role")
         if role not in _CAPACITY_ROLES:
-            raise ValueError("capacity role must be reference or recovery")
+            raise ValueError(
+                "capacity role must be materialize, reference, or recovery"
+            )
         prompt_tokens = _strict_int(
             contract.get("prompt_tokens"), "prompt_tokens"
         )

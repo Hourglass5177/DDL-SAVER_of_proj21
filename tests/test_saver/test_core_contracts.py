@@ -14,6 +14,7 @@ from src.integration.vllm.offloading.spec import (
     _validate_persistence_config,
     _validate_promotion_queue_config,
 )
+from src.integration.vllm import saver_workload
 from src.runtime.artifacts import sha256_file, write_sha256_manifest
 
 
@@ -69,6 +70,36 @@ def test_forced_ssd_backing_is_limited_to_capacity_qualification():
             _validate_diagnostic_force_ssd_backing(True, **invalid)
     with pytest.raises(ValueError, match="boolean"):
         _validate_diagnostic_force_ssd_backing("true", **valid)
+
+
+def test_working_set_uses_cacheable_geometry_and_rejects_impossible_ssd(
+    monkeypatch,
+):
+    def exact_ids(source):
+        base = 10_000 if "prefix=0]" in source else 20_000
+        return [base + index for index in range(8192)]
+
+    monkeypatch.setattr(saver_workload, "_require_exact_token_ids", exact_ids)
+    workload = saver_workload.build_working_set_reuse_workload(
+        context_tokens=4096,
+        num_prefixes=2,
+        bytes_per_token=147456,
+        geometry_source="local_huggingface_config",
+        geometry_dtype="bfloat16",
+        ssd_capacity_bytes=4 * 1024**3,
+    )
+    assert workload.contract["cacheable_tokens_per_prefix"] == 4080
+    assert workload.contract["working_set_cacheable_tokens"] == 8160
+    assert workload.contract["minimum_kv_payload_bytes"] == 2 * 4080 * 147456
+    assert workload.contract["ssd_minimum_payload_fits"] is True
+
+    with pytest.raises(ValueError, match="cannot fit configured SSD capacity"):
+        saver_workload.build_working_set_reuse_workload(
+            context_tokens=4096,
+            num_prefixes=8,
+            bytes_per_token=147456,
+            ssd_capacity_bytes=4 * 1024**3,
+        )
 
 
 @pytest.mark.parametrize("header", [

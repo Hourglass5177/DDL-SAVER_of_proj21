@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 @dataclass
@@ -34,6 +34,7 @@ class SAVERWorkload:
     phases: list[WorkloadPhase]
     target_prompt: str | list[int] # the prompt whose KV we want to recover
     reference_output: str = ""     # expected output (from warmup phase)
+    contract: dict[str, Any] = field(default_factory=dict)
 
 # ── Filler text (15 hand-crafted technical paragraphs, process-group) ──
 
@@ -529,6 +530,10 @@ def build_working_set_reuse_workload(
     num_prefixes: int = 1,
     seed: int = 42,
     block_size_tokens: int = 16,
+    bytes_per_token: int | None = None,
+    geometry_source: str | None = None,
+    geometry_dtype: str | None = None,
+    ssd_capacity_bytes: int | None = None,
 ) -> SAVERWorkload:
     """Build deterministic exact-token prefixes for the capacity diagnostic.
 
@@ -543,6 +548,35 @@ def build_working_set_reuse_workload(
         raise ValueError("num_prefixes must be positive")
     if block_size_tokens <= 0:
         raise ValueError("block_size_tokens must be positive")
+    if bytes_per_token is not None and bytes_per_token <= 0:
+        raise ValueError("bytes_per_token must be positive")
+    if ssd_capacity_bytes is not None and ssd_capacity_bytes <= 0:
+        raise ValueError("ssd_capacity_bytes must be positive")
+
+    # vLLM intentionally leaves the final prompt token uncached, then aligns
+    # the reusable prefix to a complete KV block.  Capacity evidence must use
+    # that physical boundary instead of treating context_tokens as cacheable.
+    cacheable_tokens = (
+        (context_tokens - 1) // block_size_tokens
+    ) * block_size_tokens
+    if cacheable_tokens <= 0:
+        raise ValueError("context_tokens has no cacheable complete KV block")
+    cacheable_blocks = cacheable_tokens // block_size_tokens
+    minimum_payload_bytes = (
+        None
+        if bytes_per_token is None
+        else num_prefixes * cacheable_tokens * bytes_per_token
+    )
+    if (
+        minimum_payload_bytes is not None
+        and ssd_capacity_bytes is not None
+        and minimum_payload_bytes > ssd_capacity_bytes
+    ):
+        raise ValueError(
+            "working-set KV payload cannot fit configured SSD capacity: "
+            f"minimum_payload_bytes={minimum_payload_bytes}, "
+            f"ssd_capacity_bytes={ssd_capacity_bytes}"
+        )
 
     def exact_prefix(index: int) -> list[int]:
         rng = random.Random(f"saver-capacity-v1:{seed}:{index}")
@@ -612,6 +646,29 @@ def build_working_set_reuse_workload(
         name="working-set-reuse",
         phases=phases,
         target_prompt=prompts[0],
+        contract={
+            "schema_version": "saver.working-set-geometry.v1",
+            "requested_context_tokens_per_prefix": context_tokens,
+            "cacheable_tokens_per_prefix": cacheable_tokens,
+            "cacheable_blocks_per_prefix": cacheable_blocks,
+            "block_tokens": block_size_tokens,
+            "num_prefixes": num_prefixes,
+            "working_set_cacheable_tokens": num_prefixes * cacheable_tokens,
+            "geometry_bytes_per_token": bytes_per_token,
+            "geometry_source": geometry_source,
+            "geometry_dtype": geometry_dtype,
+            "minimum_kv_payload_bytes": minimum_payload_bytes,
+            "ssd_capacity_bytes": ssd_capacity_bytes,
+            "ssd_minimum_payload_fits": (
+                None
+                if minimum_payload_bytes is None or ssd_capacity_bytes is None
+                else minimum_payload_bytes <= ssd_capacity_bytes
+            ),
+            "capacity_note": (
+                "minimum payload excludes record/index/filesystem overhead; "
+                "runtime manifest and store terminals remain authoritative"
+            ),
+        },
     )
 
 

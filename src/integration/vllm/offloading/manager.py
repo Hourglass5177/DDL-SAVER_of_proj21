@@ -99,6 +99,14 @@ class _CapacityPreparedLoad:
     failure_code: str = ""
 
 
+@dataclass(frozen=True)
+class _CapacityStoreManifest:
+    request_id: str
+    requested_key_ids: tuple[str, ...]
+    selected_key_ids: tuple[str, ...]
+    failure_code: str = ""
+
+
 @dataclass
 class _PromotionWaitState:
     """Immutable-deadline state for a request waiting to reserve promotion CPU.
@@ -579,6 +587,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._capacity_prepared_loads: dict[
             str, _CapacityPreparedLoad
         ] = {}
+        self._capacity_store_manifests: dict[
+            str, _CapacityStoreManifest
+        ] = {}
         self._external_lookup_summary = {
             "lookups": 0,
             "ready_blocks": 0,
@@ -830,7 +841,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             or isinstance(prefix_index, bool)
             or not isinstance(prefix_index, int)
             or prefix_index < 0
-            or capacity_role not in {"reference", "recovery"}
+            or capacity_role not in {"materialize", "reference", "recovery"}
             or isinstance(prompt_tokens, bool)
             or not isinstance(prompt_tokens, int)
             or prompt_tokens <= 0
@@ -839,6 +850,10 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             or gpu_local_tokens < 0
             or gpu_local_tokens > prompt_tokens
             or gpu_local_tokens % self._saver_hash_block_size != 0
+            or (
+                capacity_role == "materialize"
+                and gpu_local_tokens != 0
+            )
             or not valid_digest
         ):
             raise ValueError("invalid capacity boundary binding")
@@ -888,6 +903,10 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             )
             return False
         self._capacity_probe_bindings[request_id] = candidate
+        if capacity_role in {"materialize", "reference"}:
+            # Reuse the existing lookup fast-bypass instead of adding a
+            # capacity dictionary lookup to every production hot-path key.
+            self._promotion_bypass.add(request_id)
         self._saver_metrics.record(
             "capacity_scheduler_boundary_observed",
             success=True,
@@ -951,6 +970,101 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 if key != "request_id"
             },
         )
+
+    def _record_capacity_store_manifest(
+        self,
+        binding: _CapacityProbeBinding,
+        manifest: _CapacityStoreManifest,
+        *,
+        event: str = "capacity_store_manifest_published",
+    ) -> None:
+        self._saver_metrics.record(
+            event,
+            success=not manifest.failure_code,
+            failure_code=manifest.failure_code,
+            **self._capacity_binding_fields(binding),
+            requested_key_ids=list(manifest.requested_key_ids),
+            selected_key_ids=list(manifest.selected_key_ids),
+            selected_blocks=len(manifest.selected_key_ids),
+        )
+
+    def _publish_capacity_store_manifest(
+        self,
+        binding: _CapacityProbeBinding,
+        requested_keys: Collection[OffloadKey],
+        primary_result: PrepareStoreOutput | None,
+    ) -> None:
+        """Publish the cumulative primary selection for a materialize request."""
+        requested_key_ids = tuple(sorted(_key_id(key) for key in requested_keys))
+        selected_key_ids = (
+            tuple(sorted(_key_id(key) for key in primary_result.keys_to_store))
+            if primary_result is not None
+            else ()
+        )
+        existing = self._capacity_store_manifests.get(binding.request_id)
+        failure_code = ""
+        if primary_result is None:
+            failure_code = "primary_prepare_store_none"
+        elif not selected_key_ids:
+            # A later prepare_store call can legally add no new keys.  The
+            # first call, however, must establish a real SSD-backed set.
+            if existing is None:
+                failure_code = "primary_prepare_store_selected_no_keys"
+        elif len(set(requested_key_ids)) != len(requested_key_ids):
+            failure_code = "duplicate_requested_store_key"
+        elif len(set(selected_key_ids)) != len(selected_key_ids):
+            failure_code = "duplicate_selected_store_key"
+        elif not set(selected_key_ids).issubset(requested_key_ids):
+            failure_code = "selected_store_key_not_requested"
+        if failure_code:
+            conflict = _CapacityStoreManifest(
+                request_id=binding.request_id,
+                requested_key_ids=requested_key_ids,
+                selected_key_ids=selected_key_ids,
+                failure_code=failure_code,
+            )
+            binding.failed_reason = binding.failed_reason or failure_code
+            self._record_capacity_store_manifest(
+                binding,
+                conflict,
+                event="capacity_store_manifest_conflict",
+            )
+            return
+        cumulative_requested = tuple(
+            sorted(set(requested_key_ids) | set(existing.requested_key_ids))
+        ) if existing is not None else requested_key_ids
+        cumulative_selected = tuple(
+            sorted(set(selected_key_ids) | set(existing.selected_key_ids))
+        ) if existing is not None else selected_key_ids
+        if existing is not None and cumulative_selected == existing.selected_key_ids:
+            return
+        manifest = _CapacityStoreManifest(
+            request_id=binding.request_id,
+            requested_key_ids=cumulative_requested,
+            selected_key_ids=cumulative_selected,
+        )
+        self._capacity_store_manifests[binding.request_id] = manifest
+        self._record_capacity_store_manifest(binding, manifest)
+
+    def prepare_store(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+    ) -> PrepareStoreOutput | None:
+        """Publish actual materialization keys without changing store semantics."""
+        if not self._capacity_probe_bindings:
+            return super().prepare_store(keys, req_context)
+        binding = self._capacity_probe_bindings.get(req_context.req_id)
+        if binding is None or binding.capacity_role != "materialize":
+            return super().prepare_store(keys, req_context)
+        key_list = list(keys)
+        primary_result = super().prepare_store(key_list, req_context)
+        self._publish_capacity_store_manifest(
+            binding,
+            key_list,
+            primary_result,
+        )
+        return primary_result
 
     def _capacity_load_evidence(
         self,
@@ -2806,6 +2920,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             "gpu_load_tracking_requests": len(self._gpu_load_secondary_keys),
             "capacity_probe_bindings": len(self._capacity_probe_bindings),
             "capacity_prepared_loads": len(self._capacity_prepared_loads),
+            "capacity_store_manifests": len(self._capacity_store_manifests),
             # Staging is the manager-owned promotion transfer working set.
             # Tier queue and active-key counters remain separate below.
             "staging_blocks": len(promotion_transfers),
@@ -3301,6 +3416,58 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         req_id = req_context.req_id
+        capacity_binding = self._capacity_probe_bindings.get(req_id)
+        if (
+            capacity_binding is not None
+            and capacity_binding.capacity_role == "materialize"
+            and req_id not in self._capacity_store_manifests
+        ):
+            missing_manifest = _CapacityStoreManifest(
+                request_id=req_id,
+                requested_key_ids=(),
+                selected_key_ids=(),
+                failure_code="primary_prepare_store_not_observed",
+            )
+            self._capacity_store_manifests[req_id] = missing_manifest
+            capacity_binding.failed_reason = (
+                capacity_binding.failed_reason or missing_manifest.failure_code
+            )
+            self._record_capacity_store_manifest(
+                capacity_binding,
+                missing_manifest,
+            )
+        elif (
+            capacity_binding is not None
+            and capacity_binding.capacity_role == "materialize"
+        ):
+            manifest = self._capacity_store_manifests[req_id]
+            expected_groups = int(self._coordinator.expected_kv_groups)
+            expected_selected_keys = (
+                (capacity_binding.prompt_tokens - 1)
+                // self._saver_hash_block_size
+                * expected_groups
+            )
+            failure_code = ""
+            if (
+                expected_selected_keys <= 0
+                or len(manifest.selected_key_ids) != expected_selected_keys
+            ):
+                failure_code = "incomplete_store_manifest"
+            terminal = _CapacityStoreManifest(
+                request_id=manifest.request_id,
+                requested_key_ids=manifest.requested_key_ids,
+                selected_key_ids=manifest.selected_key_ids,
+                failure_code=failure_code,
+            )
+            if failure_code:
+                capacity_binding.failed_reason = (
+                    capacity_binding.failed_reason or failure_code
+                )
+            self._record_capacity_store_manifest(
+                capacity_binding,
+                terminal,
+                event="capacity_store_manifest_finalized",
+            )
         abandoned_capacity_load = self._capacity_prepared_loads.pop(
             req_id, None
         )
@@ -3339,6 +3506,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         for req_id in list(self._promotion_plans):
             self._release_promotion_plan(req_id, "shutdown")
         self._diagnostic_candidates.clear()
+        self._capacity_store_manifests.clear()
         for prepared in self._capacity_prepared_loads.values():
             self._record_capacity_load_terminal(
                 "capacity_external_gpu_load_completed",

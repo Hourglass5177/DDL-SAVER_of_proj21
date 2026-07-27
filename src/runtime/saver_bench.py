@@ -455,11 +455,14 @@ def _configure_capacity_boundary_cpu_pool(
     reference_tokens = int(getattr(args, "context_len", 0) or 0)
     if block_tokens <= 0 or reference_tokens <= 0:
         raise ValueError("capacity-boundary diagnostic needs positive geometry")
-    if reference_tokens % block_tokens:
+    cacheable_tokens = (
+        (reference_tokens - 1) // block_tokens
+    ) * block_tokens
+    if cacheable_tokens <= 0:
         raise ValueError(
-            "capacity-boundary diagnostic reference must contain complete KV blocks"
+            "capacity-boundary diagnostic reference has no cacheable KV block"
         )
-    reference_blocks = reference_tokens // block_tokens
+    reference_blocks = cacheable_tokens // block_tokens
     reserved_blocks = reference_blocks + max(
         8, math.ceil(reference_blocks * 0.10)
     )
@@ -3099,6 +3102,297 @@ def _read_saver_same_boundary_raw_metrics(args: argparse.Namespace) -> dict[str,
             }
         ),
     }
+
+
+def _read_capacity_store_barrier_raw_metrics(
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Read a growing current-run JSONL stream without accepting bad records.
+
+    Diagnostic metrics are flushed but a concurrent reader can still observe a
+    final write before its newline.  Ignore only that unfinished final line;
+    every newline-terminated malformed record remains fail-closed.
+    """
+    run_id = str(getattr(args, "_metrics_run_id", "") or "")
+    root_value = str(getattr(args, "_metrics_path", "") or "")
+    root = Path(root_value).expanduser() if root_value else None
+    paths = (
+        sorted(root.glob(f"{run_id}.*.jsonl"))
+        if root is not None and root.is_dir() and run_id
+        else []
+    )
+    events: list[dict[str, Any]] = []
+    parse_errors: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            parse_errors.append(
+                {"path": str(path), "line": None, "error": f"{type(exc).__name__}: {exc}"}
+            )
+            continue
+        lines = data.splitlines(keepends=True)
+        for line_number, raw_line in enumerate(lines, start=1):
+            if line_number == len(lines) and not raw_line.endswith(b"\n"):
+                continue
+            try:
+                payload = json.loads(raw_line.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                parse_errors.append(
+                    {"path": str(path), "line": line_number, "error": f"{type(exc).__name__}: {exc}"}
+                )
+                continue
+            if not isinstance(payload, dict):
+                parse_errors.append(
+                    {"path": str(path), "line": line_number, "error": "JSONL record is not an object"}
+                )
+            else:
+                events.append(payload)
+    foreign_events = [event for event in events if event.get("run_id") != run_id]
+    return {
+        "run_id": run_id,
+        "root": str(root) if root is not None else "",
+        "events": [event for event in events if event.get("run_id") == run_id],
+        "parse_errors": parse_errors,
+        "foreign_events": foreign_events,
+    }
+
+
+def _capacity_store_manifest_status(
+    raw_metrics: dict[str, Any],
+    *,
+    run_nonce: str,
+    expected_prefix_count: int,
+) -> dict[str, Any]:
+    """Classify materialization before a capacity recovery is allowed to start."""
+    if not isinstance(run_nonce, str) or not run_nonce:
+        raise ValueError("capacity store barrier requires a run nonce")
+    if not _is_strict_int(expected_prefix_count, minimum=1):
+        raise ValueError("capacity store barrier requires a positive prefix count")
+    events = raw_metrics.get("events")
+    if not isinstance(events, list):
+        return {"ready": False, "fatal_reason": "raw_events_unavailable"}
+    if raw_metrics.get("parse_errors"):
+        return {"ready": False, "fatal_reason": "raw_metrics_parse_error"}
+    if raw_metrics.get("foreign_events"):
+        return {"ready": False, "fatal_reason": "raw_metrics_foreign_event"}
+
+    manifests: dict[int, tuple[str, ...]] = {}
+    finalized_manifests: dict[int, tuple[str, ...]] = {}
+    completed_key_ids: set[str] = set()
+    policy_skipped_key_ids: set[str] = set()
+    resource_skipped_key_ids: set[str] = set()
+    skipped_existing_key_ids: set[str] = set()
+    skipped_pending_key_ids: set[str] = set()
+
+    def strict_key_ids(event: dict[str, Any], field: str) -> set[str]:
+        values = event.get(field)
+        if not isinstance(values, list) or any(
+            not isinstance(value, str) or not value for value in values
+        ):
+            raise ValueError(f"{event.get('event')} has invalid {field}")
+        return set(values)
+
+    try:
+        for event in events:
+            if not isinstance(event, dict):
+                return {"ready": False, "fatal_reason": "invalid_raw_event"}
+            name = event.get("event")
+            if name == "ssd_load_rejected":
+                return {"ready": False, "fatal_reason": "ssd_load_rejected"}
+            if name == "capacity_store_manifest_conflict":
+                return {
+                    "ready": False,
+                    "fatal_reason": "capacity_store_manifest_conflict",
+                }
+            if name in {
+                "capacity_store_manifest_published",
+                "capacity_store_manifest_finalized",
+            }:
+                if event.get("run_nonce") != run_nonce:
+                    return {
+                        "ready": False,
+                        "fatal_reason": "capacity_store_manifest_run_conflict",
+                    }
+                if event.get("success") is not True:
+                    return {
+                        "ready": False,
+                        "fatal_reason": str(
+                            event.get("failure_code")
+                            or "capacity_store_manifest_failed"
+                        ),
+                    }
+                prefix_index = event.get("prefix_index")
+                if (
+                    not _is_strict_int(prefix_index, minimum=0)
+                    or event.get("evidence_contract")
+                    != _SAVER_CAPACITY_BOUNDARY_SCHEMA
+                    or event.get("capacity_role") != "materialize"
+                ):
+                    return {
+                        "ready": False,
+                        "fatal_reason": "invalid_capacity_store_manifest",
+                    }
+                selected = strict_key_ids(event, "selected_key_ids")
+                selected_blocks = event.get("selected_blocks")
+                if not selected or selected_blocks != len(selected):
+                    return {
+                        "ready": False,
+                        "fatal_reason": "invalid_capacity_store_selection",
+                    }
+                prior = manifests.get(prefix_index)
+                selected_tuple = tuple(sorted(selected))
+                if prior is not None and not set(prior).issubset(selected):
+                    return {
+                        "ready": False,
+                        "fatal_reason": "conflicting_capacity_store_manifest",
+                    }
+                manifests[prefix_index] = selected_tuple
+                if name == "capacity_store_manifest_finalized":
+                    prior_final = finalized_manifests.get(prefix_index)
+                    if prior_final is not None and prior_final != selected_tuple:
+                        return {
+                            "ready": False,
+                            "fatal_reason": (
+                                "conflicting_capacity_store_manifest_final"
+                            ),
+                        }
+                    finalized_manifests[prefix_index] = selected_tuple
+            elif name == "capacity_scheduler_boundary_observed":
+                if (
+                    event.get("run_nonce") == run_nonce
+                    and event.get("capacity_role") == "materialize"
+                    and event.get("success") is not True
+                ):
+                    return {
+                        "ready": False,
+                        "fatal_reason": str(
+                            event.get("failure_code")
+                            or "materialize_scheduler_rejected"
+                        ),
+                    }
+            elif name == "ssd_store_complete":
+                if (
+                    event.get("success") is not True
+                    or bool(event.get("failure_code"))
+                ):
+                    return {
+                        "ready": False,
+                        "fatal_reason": str(
+                            event.get("failure_code") or "ssd_store_failed"
+                        ),
+                    }
+                completed_key_ids.update(
+                    strict_key_ids(event, "completed_key_ids")
+                )
+                policy_skipped_key_ids.update(
+                    strict_key_ids(event, "policy_skipped_key_ids")
+                )
+                resource_skipped_key_ids.update(
+                    strict_key_ids(event, "resource_skipped_key_ids")
+                )
+                skipped_existing_key_ids.update(
+                    strict_key_ids(event, "skipped_existing_key_ids")
+                )
+                skipped_pending_key_ids.update(
+                    strict_key_ids(event, "skipped_pending_key_ids")
+                )
+    except ValueError as exc:
+        return {"ready": False, "fatal_reason": str(exc)}
+
+    expected_indices = set(range(expected_prefix_count))
+    unexpected_indices = set(manifests) - expected_indices
+    if unexpected_indices:
+        return {
+            "ready": False,
+            "fatal_reason": "unexpected_capacity_store_manifest_prefix",
+            "unexpected_prefix_indices": sorted(unexpected_indices),
+        }
+    if set(manifests) != expected_indices:
+        return {
+            "ready": False,
+            "fatal_reason": "",
+            "missing_prefix_indices": sorted(expected_indices - set(manifests)),
+        }
+    if set(finalized_manifests) != expected_indices:
+        return {
+            "ready": False,
+            "fatal_reason": "",
+            "missing_finalized_prefix_indices": sorted(
+                expected_indices - set(finalized_manifests)
+            ),
+        }
+    if any(
+        manifests[index] != finalized_manifests[index]
+        for index in expected_indices
+    ):
+        return {
+            "ready": False,
+            "fatal_reason": "capacity_store_manifest_changed_after_final",
+        }
+    selected_key_ids = {
+        key_id for keys in manifests.values() for key_id in keys
+    }
+    for reason, skipped in (
+        ("ssd_store_policy_skipped", policy_skipped_key_ids),
+        ("ssd_store_resource_skipped", resource_skipped_key_ids),
+    ):
+        if selected_key_ids & skipped:
+            return {"ready": False, "fatal_reason": reason}
+    unresolved_existing = (
+        selected_key_ids & skipped_existing_key_ids
+    ) - completed_key_ids
+    if unresolved_existing:
+        return {
+            "ready": False,
+            "fatal_reason": "ssd_store_skipped_existing_without_completion",
+        }
+    # skipped_pending is not a terminal: keep waiting until a later complete
+    # covers the key or the barrier's immutable deadline expires.
+    missing_key_ids = sorted(selected_key_ids - completed_key_ids)
+    return {
+        "ready": not missing_key_ids,
+        "fatal_reason": "",
+        "missing_prefix_indices": [],
+        "missing_key_ids": missing_key_ids,
+        "manifest_prefix_count": len(manifests),
+        "manifest_selected_key_count": len(selected_key_ids),
+        "completed_selected_key_count": len(selected_key_ids) - len(missing_key_ids),
+    }
+
+
+async def _wait_for_capacity_store_manifest(
+    args: argparse.Namespace,
+    *,
+    run_nonce: str,
+    expected_prefix_count: int,
+    timeout_s: float = 30.0,
+    poll_interval_s: float = 0.05,
+) -> dict[str, Any]:
+    """Wait only for current-run, selected-key SSD store completion evidence."""
+    if timeout_s < 0.0 or poll_interval_s <= 0.0:
+        raise ValueError("capacity store barrier timeout and poll interval are invalid")
+    deadline = time.monotonic() + timeout_s
+    while True:
+        status = _capacity_store_manifest_status(
+            _read_capacity_store_barrier_raw_metrics(args),
+            run_nonce=run_nonce,
+            expected_prefix_count=expected_prefix_count,
+        )
+        fatal_reason = status.get("fatal_reason")
+        if isinstance(fatal_reason, str) and fatal_reason:
+            raise RuntimeError(
+                "capacity materialization store barrier failed: "
+                f"{fatal_reason}"
+            )
+        if status.get("ready") is True:
+            return status
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                "capacity materialization store barrier timed out: "
+                + json.dumps(status, sort_keys=True, separators=(",", ":"))
+            )
+        await asyncio.sleep(min(poll_interval_s, max(0.0, deadline - time.monotonic())))
 
 
 def _trace_pair_record_output_is_exact(record: dict[str, Any]) -> bool:
@@ -5944,7 +6238,12 @@ def _capacity_probe_for_request(
     """Build the sole accepted capacity transfer envelope for one request."""
     if workload.name != "working-set-reuse" or not run_nonce:
         return None
-    if phase.name.startswith("reference_"):
+    if phase.name.startswith("capacity_warmup_"):
+        suffix = phase.name.removeprefix("capacity_warmup_")
+        if not suffix.isdecimal() or request_index != 0:
+            raise ValueError("invalid capacity materialize phase identity")
+        prefix_index, role = int(suffix), "materialize"
+    elif phase.name.startswith("reference_"):
         suffix = phase.name.removeprefix("reference_")
         if not suffix.isdecimal() or request_index != 0:
             raise ValueError("invalid capacity reference phase identity")
@@ -5976,6 +6275,7 @@ async def _run_workload_phases(
     service_gate_evidence: bool = False,
     service_gate_block_tokens: int = 16,
     capacity_run_nonce: str | None = None,
+    capacity_metrics_args: argparse.Namespace | None = None,
 ) -> dict[str, Any]:
     """Run all phases of a workload, collecting metrics and validating output."""
     cold_warmup_output = ""
@@ -5990,6 +6290,7 @@ async def _run_workload_phases(
     capacity_recovery_cached_by_request: list[int] = []
     capacity_recovery_cached_tokens = 0
     capacity_recovery_prompt_tokens = 0
+    capacity_store_barrier: dict[str, Any] | None = None
     all_results: list[dict] = []
     cold_cost_per_token_samples: list[float] = []
     recompute_profile: dict[str, Any] | None = None
@@ -5997,6 +6298,16 @@ async def _run_workload_phases(
     for phase_idx, phase in enumerate(workload.phases):
         if phase.min_delay_s > 0:
             await asyncio.sleep(phase.min_delay_s)
+        if phase.name == "capacity_recovery" and capacity_run_nonce:
+            if capacity_metrics_args is None:
+                raise ValueError(
+                    "capacity recovery requires current-run metrics arguments"
+                )
+            capacity_store_barrier = await _wait_for_capacity_store_manifest(
+                capacity_metrics_args,
+                run_nonce=capacity_run_nonce,
+                expected_prefix_count=len(phase.prompts),
+            )
 
         request_plan: list[dict[str, Any]] = []
         for req_idx, prompt in enumerate(phase.prompts):
@@ -6207,14 +6518,20 @@ async def _run_workload_phases(
         for record in capacity_records:
             prefix_index = record.get("capacity_prefix_index")
             role = record.get("capacity_role")
-            if isinstance(prefix_index, int) and role in {"reference", "recovery"}:
+            if isinstance(prefix_index, int) and role in {
+                "materialize", "reference", "recovery"
+            }:
                 by_prefix_role.setdefault((prefix_index, role), []).append(record)
         prefix_indices = list(range(expected_count))
         per_prefix: list[dict[str, Any]] = []
         client_records: list[dict[str, Any]] = []
         for prefix_index in prefix_indices:
+            materializations = by_prefix_role.get(
+                (prefix_index, "materialize"), []
+            )
             references = by_prefix_role.get((prefix_index, "reference"), [])
             recoveries = by_prefix_role.get((prefix_index, "recovery"), [])
+            materialize = materializations[0] if len(materializations) == 1 else None
             reference = references[0] if len(references) == 1 else None
             recovery = recoveries[0] if len(recoveries) == 1 else None
 
@@ -6252,16 +6569,39 @@ async def _run_workload_phases(
                     ),
                 }
 
+            materialize_record = client_record(materialize, "materialize")
             reference_record = client_record(reference, "reference")
             recovery_record = client_record(recovery, "recovery")
-            client_records.extend((reference_record, recovery_record))
+            client_records.extend(
+                (materialize_record, reference_record, recovery_record)
+            )
+            materialize_valid = bool(
+                materialize
+                and materialize.get("success")
+                and materialize.get("request_id_match") is True
+                and materialize.get("capacity_probe", {}).get("run_nonce")
+                == capacity_run_nonce
+                and int(materialize.get("expected_prompt_tokens", 0) or 0)
+                == int(materialize.get("actual_prompt_tokens", -1) or -1)
+                and materialize.get("prompt_token_ids_sha256")
+                == materialize.get("prompt_sha256")
+                and int(materialize.get("cached_tokens", 0) or 0) == 0
+            )
             reference_valid = bool(
                 reference
                 and reference.get("success")
                 and reference.get("request_id_match") is True
                 and int(reference.get("expected_prompt_tokens", 0) or 0)
                 == int(reference.get("actual_prompt_tokens", -1) or -1)
-                and int(reference.get("cached_tokens", 0) or 0) > 0
+                and int(reference.get("cached_tokens", 0) or 0)
+                == (
+                    (
+                        int(reference.get("expected_prompt_tokens", 0) or 0)
+                        - 1
+                    )
+                    // int(service_gate_block_tokens)
+                    * int(service_gate_block_tokens)
+                )
             )
             recovery_valid = bool(
                 recovery
@@ -6271,8 +6611,13 @@ async def _run_workload_phases(
                 == int(recovery.get("actual_prompt_tokens", -1) or -1)
             )
             prompt_identity = bool(
-                reference_valid
+                materialize_valid
+                and reference_valid
                 and recovery_valid
+                and materialize.get("prompt_token_ids_sha256")
+                == reference.get("prompt_token_ids_sha256")
+                and materialize.get("prompt_sha256")
+                == reference.get("prompt_sha256")
                 and reference.get("prompt_token_ids_sha256")
                 == recovery.get("prompt_token_ids_sha256")
                 and reference.get("prompt_sha256") == recovery.get("prompt_sha256")
@@ -6284,8 +6629,13 @@ async def _run_workload_phases(
             per_prefix.append(
                 {
                     "prefix_index": prefix_index,
+                    "materialize_record_count": len(materializations),
                     "reference_record_count": len(references),
                     "recovery_record_count": len(recoveries),
+                    "materialize_gpu_local_tokens_zero": bool(
+                        materialize
+                        and int(materialize.get("cached_tokens", -1) or -1) == 0
+                    ),
                     "reference_api_cached_tokens_positive": (
                         bool(reference and int(reference.get("cached_tokens", 0) or 0) > 0)
                     ),
@@ -6294,11 +6644,18 @@ async def _run_workload_phases(
                         if recovery is not None
                         else None
                     ),
+                    "materialize_valid": materialize_valid,
                     "reference_valid": reference_valid,
                     "recovery_valid": recovery_valid,
                     "prompt_identity": prompt_identity,
                     "output_exact": output_exact,
-                    "passed": reference_valid and recovery_valid and prompt_identity and output_exact,
+                    "passed": (
+                        materialize_valid
+                        and reference_valid
+                        and recovery_valid
+                        and prompt_identity
+                        and output_exact
+                    ),
                 }
             )
         exact = bool(per_prefix) and all(item["passed"] for item in per_prefix)
@@ -6311,6 +6668,7 @@ async def _run_workload_phases(
             "observed_capacity_record_count": len(capacity_records),
             "per_prefix": per_prefix,
             "client_records": client_records,
+            "materialization_store_barrier": capacity_store_barrier,
             "recovery_cached_tokens_diagnostic": capacity_recovery_cached_tokens,
             "recovery_prompt_tokens": capacity_recovery_prompt_tokens,
         }
@@ -6701,6 +7059,9 @@ def _validate_capacity_boundary_evidence(
             failed_ssd_chain_events.append(event)
     allowed_capacity_events = {
         "capacity_scheduler_boundary_observed",
+        "capacity_store_manifest_published",
+        "capacity_store_manifest_finalized",
+        "capacity_store_manifest_conflict",
         "capacity_external_gpu_load_prepared",
         "capacity_external_gpu_load_completed",
     }
@@ -6778,10 +7139,14 @@ def _validate_capacity_boundary_evidence(
     request_ssd_keys: dict[str, set[str]] = {}
     capacity_completed_at: dict[str, int | None] = {}
     raw_complete_tokens = raw_cpu_tokens = raw_ssd_tokens = 0
-    record_identity_valid = bool(records) and len(known_ids) == len(records)
-    for record in records:
-        if not isinstance(record, dict):
-            continue
+    evidence_records = [
+        record
+        for record in records
+        if isinstance(record, dict)
+        and record.get("role") in {"reference", "recovery"}
+    ]
+    record_identity_valid = bool(evidence_records) and len(known_ids) == len(records)
+    for record in evidence_records:
         request_id = str(record.get("request_id", "") or "")
         request_events = [
             event for event in capacity_events
@@ -6808,15 +7173,25 @@ def _validate_capacity_boundary_evidence(
             scheduler[0].get("block_tokens") if scheduler_valid else None
         )
         prompt_tokens = record.get("prompt_tokens_expected")
+        cacheable_tokens = (
+            ((int(prompt_tokens) - 1) // int(block_tokens))
+            * int(block_tokens)
+            if isinstance(block_tokens, int)
+            and not isinstance(block_tokens, bool)
+            and block_tokens > 0
+            and isinstance(prompt_tokens, int)
+            and not isinstance(prompt_tokens, bool)
+            else 0
+        )
         geometry_valid = bool(
             isinstance(block_tokens, int)
             and not isinstance(block_tokens, bool)
             and block_tokens > 0
             and isinstance(prompt_tokens, int)
             and prompt_tokens > 0
-            and prompt_tokens % block_tokens == 0
+            and cacheable_tokens > 0
         )
-        full_tokens = int(prompt_tokens) if geometry_valid else 0
+        full_tokens = cacheable_tokens if geometry_valid else 0
         gpu_local_tokens = strict_int(
             scheduler[0].get("gpu_local_tokens") if scheduler_valid else None,
             minimum=0,
@@ -6947,11 +7322,19 @@ def _validate_capacity_boundary_evidence(
             if gpu_valid else set()
         )
         expected_positions = set(range(full_tokens // int(block_tokens))) if geometry_valid else set()
+        observed_positions = gpu_positions | external_positions
+        prompt_positions = (
+            set(range(int(prompt_tokens) // int(block_tokens)))
+            if geometry_valid
+            else set()
+        )
+        surplus_positions = observed_positions - expected_positions
         coverage_valid = bool(
             gpu_valid
             and external_valid
             and gpu_positions.isdisjoint(external_positions)
-            and gpu_positions | external_positions == expected_positions
+            and expected_positions.issubset(observed_positions)
+            and observed_positions.issubset(prompt_positions)
         )
         request_ssd_keys[request_id] = set(ssd_keys)
         capacity_completed_at[request_id] = (
@@ -6968,6 +7351,12 @@ def _validate_capacity_boundary_evidence(
                 "ssd_chain_valid": True,
                 "ssd_chain_failures": [],
                 "gpu_local_tokens": gpu_local_tokens if gpu_valid else None,
+                "cacheable_tokens": full_tokens if geometry_valid else None,
+                "surplus_complete_tokens": (
+                    len(surplus_positions) * int(block_tokens)
+                    if geometry_valid
+                    else None
+                ),
                 "external_complete_tokens": external_tokens,
                 "cpu_complete_tokens": cpu_tokens,
                 "ssd_complete_tokens": ssd_tokens,
@@ -7116,8 +7505,9 @@ def _validate_capacity_boundary_evidence(
         and not promotion_failure_codes
         and not failed_ssd_chain_events
         and record_identity_valid
-        and len(per_request) == len(records)
+        and len(per_request) == len(evidence_records)
         and bool(per_request)
+        and client_validation.get("materialization_store_barrier", {}).get("ready") is True
         and all(item["passed"] for item in per_request)
         and aggregate_reconciled
     )
@@ -7152,6 +7542,16 @@ def _validate_capacity_boundary_evidence(
         "aggregate_reconciled": aggregate_reconciled,
         "aggregate_capacity_boundary": aggregate_boundary,
     }
+
+
+def _working_set_ssd_capacity_bytes(args: argparse.Namespace) -> int | None:
+    """Return the SSD fit limit only for the SAVER connector."""
+    if getattr(args, "connector_mode", None) != "saver-offload":
+        return None
+    configured_ssd_gb = getattr(args, "saver_ssd_gb", None)
+    if configured_ssd_gb is None or float(configured_ssd_gb) <= 0.0:
+        return None
+    return int(float(configured_ssd_gb) * 1024**3)
 
 
 async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
@@ -7258,11 +7658,22 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(
                 "working_set_reuse requires a positive --capacity-fillers"
             )
+        workload_geometry = getattr(args, "_resolved_model_params", mp)
+        if not isinstance(workload_geometry, dict):
+            raise ValueError("working-set reuse requires resolved KV geometry")
+        bytes_per_token = int(workload_geometry.get("bytes_per_token", 0) or 0)
+        if bytes_per_token <= 0:
+            raise ValueError("working-set reuse KV bytes per token are unavailable")
+        ssd_capacity_bytes = _working_set_ssd_capacity_bytes(args)
         workload = build_working_set_reuse_workload(
             context_tokens=args.context_len,
             num_prefixes=int(explicit_prefixes),
             seed=args.seed,
             block_size_tokens=int(getattr(args, "service_gate_block_tokens", 16)),
+            bytes_per_token=bytes_per_token,
+            geometry_source=str(workload_geometry.get("geometry_source", "") or ""),
+            geometry_dtype=str(workload_geometry.get("geometry_dtype", "") or ""),
+            ssd_capacity_bytes=ssd_capacity_bytes,
         )
 
     else:  # prefix_reuse (default)
@@ -7329,6 +7740,11 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
                     getattr(args, "service_gate_block_tokens", 16) or 16
                 ),
                 capacity_run_nonce=getattr(args, "_capacity_run_nonce", None),
+                capacity_metrics_args=(
+                    args
+                    if bool(getattr(args, "capacity_boundary_diagnostic", False))
+                    else None
+                ),
             )
             metrics.stop_measurement()
             measurement_active = False
@@ -7434,6 +7850,7 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "compression_preset": "none",
             "compression_effective": "none",
             "workload": wl_type,
+            "workload_contract": dict(getattr(workload, "contract", {}) or {}),
             "num_fillers": _total_fillers,
             "capacity_fillers": getattr(args, "capacity_fillers", None),
             "capacity_boundary_diagnostic": bool(

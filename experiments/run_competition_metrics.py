@@ -82,7 +82,7 @@ from src.runtime.saver_bench import (
 )
 
 
-EXACT_TRACE_REPLAY_SCHEMA_VERSION = "saver.exact-trace-replay.v2"
+EXACT_TRACE_REPLAY_SCHEMA_VERSION = "saver.exact-trace-replay.v3"
 _ARRIVAL_TIMING_DISTRIBUTION_FIELDS = (
     "count",
     "mean",
@@ -834,6 +834,10 @@ def _exact_trace_replay_evidence(
     *,
     expected_offered_rate: float | None = None,
     max_dispatch_lag_ms: float = 250.0,
+    max_semaphore_queue_p95_ms: float = 1.0,
+    max_semaphore_queue_p99_ms: float = 5.0,
+    max_deadline_wakeup_p99_ms: float = 5.0,
+    max_dispatch_lag_p99_ms: float = 5.0,
 ) -> dict[str, Any]:
     """Prove that a formal point replayed the immutable trace arrival plan."""
     if not trace_requests:
@@ -881,8 +885,10 @@ def _exact_trace_replay_evidence(
         segment: replay.get(segment) for segment in _ARRIVAL_TIMING_SEGMENTS
     }
     recomputed_arrival_timing: dict[str, dict[str, float | int]] = {}
+    recomputed_dispatch_lag_timing: dict[str, float | int] | None = None
     recomputed_dispatch_lag_ms: float | None = None
     per_request_timing_valid = False
+    completion_integrity_valid = False
 
     def percentile(values: list[float], quantile: float) -> float:
         ordered = sorted(values)
@@ -1007,6 +1013,7 @@ def _exact_trace_replay_evidence(
             segment: timing_distribution(values)
             for segment, values in segment_values.items()
         }
+        recomputed_dispatch_lag_timing = timing_distribution(dispatch_lags)
         recomputed_dispatch_lag_ms = max(dispatch_lags)
         per_request_timing_valid = bool(
             all(
@@ -1041,6 +1048,78 @@ def _exact_trace_replay_evidence(
     except (KeyError, TypeError, ValueError, ZeroDivisionError):
         expected_offsets_sha = None
         rate_fields_valid = False
+
+    try:
+        completion_integrity = raw["completion_integrity"]
+        if not isinstance(completion_integrity, dict):
+            raise ValueError("completion integrity evidence must be an object")
+        boolean_fields = (
+            "success",
+            "stream_done",
+            "usage_authoritative",
+            "right_censored",
+        )
+        expected_output_lens = [
+            int(request["output_tokens"]) for request in trace_requests
+        ]
+        completion_integrity_valid = bool(
+            set(completion_integrity)
+            == {
+                "success",
+                "finish_reasons",
+                "stream_done",
+                "usage_authoritative",
+                "right_censored",
+                "generated_text_sha256",
+            }
+            and all(
+                isinstance(completion_integrity[field], list)
+                and len(completion_integrity[field]) == len(expected_ids)
+                for field in completion_integrity
+            )
+            and all(
+                all(isinstance(value, bool) for value in completion_integrity[field])
+                for field in boolean_fields
+            )
+            and all(
+                isinstance(reason, str)
+                for reason in completion_integrity["finish_reasons"]
+            )
+            and isinstance(raw.get("generated_texts"), list)
+            and len(raw["generated_texts"]) == len(expected_ids)
+            and all(
+                isinstance(value, str) and value
+                for value in raw["generated_texts"]
+            )
+            and all(
+                isinstance(digest, str) and len(digest) == 64
+                for digest in completion_integrity["generated_text_sha256"]
+            )
+            and completion_integrity["generated_text_sha256"]
+            == [
+                hashlib.sha256(value.encode("utf-8")).hexdigest()
+                for value in raw["generated_texts"]
+            ]
+            and completion_integrity["success"] == [True] * len(expected_ids)
+            and all(
+                reason in {"stop", "length"}
+                for reason in completion_integrity["finish_reasons"]
+            )
+            and completion_integrity["stream_done"]
+            == [True] * len(expected_ids)
+            and completion_integrity["usage_authoritative"]
+            == [True] * len(expected_ids)
+            and completion_integrity["right_censored"]
+            == [False] * len(expected_ids)
+            and raw.get("output_lens") == expected_output_lens
+            and raw.get("errors") == [""] * len(expected_ids)
+            and raw.get("offered") == len(expected_ids)
+            and raw.get("completed") == len(expected_ids)
+            and raw.get("failed") == 0
+            and raw.get("right_censored") == 0
+        )
+    except (KeyError, TypeError, ValueError):
+        completion_integrity_valid = False
     checks = {
         "schema_version": raw_schema_version == EXACT_TRACE_REPLAY_SCHEMA_VERSION,
         "trace_sha256": (
@@ -1049,6 +1128,7 @@ def _exact_trace_replay_evidence(
         ),
         "request_ids": raw.get("request_ids") == expected_ids,
         "response_ids": raw.get("response_ids") == expected_ids,
+        "completion_integrity": completion_integrity_valid,
         "arrival_rate_and_scale": rate_fields_valid,
         "scaled_offsets_sha256": (
             expected_offsets_sha is not None
@@ -1059,6 +1139,33 @@ def _exact_trace_replay_evidence(
             and recomputed_dispatch_lag_ms is not None
             and recomputed_dispatch_lag_ms <= float(max_dispatch_lag_ms)
         ),
+        "semaphore_queue_p95": (
+            per_request_timing_valid
+            and float(
+                recomputed_arrival_timing["semaphore_client_queue_ms"]["p95"]
+            )
+            <= float(max_semaphore_queue_p95_ms)
+        ),
+        "semaphore_queue_p99": (
+            per_request_timing_valid
+            and float(
+                recomputed_arrival_timing["semaphore_client_queue_ms"]["p99"]
+            )
+            <= float(max_semaphore_queue_p99_ms)
+        ),
+        "deadline_wakeup_p99": (
+            per_request_timing_valid
+            and float(
+                recomputed_arrival_timing["deadline_wakeup_lag_ms"]["p99"]
+            )
+            <= float(max_deadline_wakeup_p99_ms)
+        ),
+        "dispatch_lag_p99": (
+            per_request_timing_valid
+            and recomputed_dispatch_lag_timing is not None
+            and float(recomputed_dispatch_lag_timing["p99"])
+            <= float(max_dispatch_lag_p99_ms)
+        ),
         **{
             segment: (
                 per_request_timing_valid
@@ -1068,9 +1175,13 @@ def _exact_trace_replay_evidence(
         },
     }
     failed = [name for name, valid in checks.items() if not valid]
-    if raw_schema_version == "saver.exact-trace-replay.v1":
+    if raw_schema_version in {
+        "saver.exact-trace-replay.v1",
+        "saver.exact-trace-replay.v2",
+    }:
         schema_reason = (
-            "legacy exact replay schema v1 is fail-closed; rerun with "
+            f"legacy exact replay schema {raw_schema_version.rsplit('.', 1)[-1]} "
+            "is fail-closed; rerun with "
             f"{EXACT_TRACE_REPLAY_SCHEMA_VERSION}"
         )
     elif raw_schema_version != EXACT_TRACE_REPLAY_SCHEMA_VERSION:
@@ -1098,17 +1209,27 @@ def _exact_trace_replay_evidence(
         "checks": checks,
         "schema_version": raw_schema_version,
         "required_schema_version": EXACT_TRACE_REPLAY_SCHEMA_VERSION,
-        "legacy_schema_fail_closed": (
-            raw_schema_version == "saver.exact-trace-replay.v1"
-        ),
+        "legacy_schema_fail_closed": raw_schema_version
+        in {
+            "saver.exact-trace-replay.v1",
+            "saver.exact-trace-replay.v2",
+        },
         "trace_sha256": replay.get("trace_sha256"),
         "scaled_offsets_sha256": scaled_offsets_sha,
         "expected_scaled_offsets_sha256": expected_offsets_sha,
         "max_dispatch_lag_ms": dispatch_lag,
         "max_dispatch_lag_limit_ms": max_dispatch_lag_ms,
+        "dispatch_lag_timing": recomputed_dispatch_lag_timing,
+        "arrival_timing_limits_ms": {
+            "semaphore_client_queue_p95": max_semaphore_queue_p95_ms,
+            "semaphore_client_queue_p99": max_semaphore_queue_p99_ms,
+            "deadline_wakeup_lag_p99": max_deadline_wakeup_p99_ms,
+            "dispatch_lag_p99": max_dispatch_lag_p99_ms,
+        },
         "arrival_timing": arrival_timing,
         "recomputed_arrival_timing": recomputed_arrival_timing,
         "per_request_timing_valid": per_request_timing_valid,
+        "completion_integrity_valid": completion_integrity_valid,
         "recomputed_max_dispatch_lag_ms": recomputed_dispatch_lag_ms,
     }
 
@@ -1664,6 +1785,18 @@ def _run_goodput_point(
             max_dispatch_lag_ms=float(
                 getattr(args, "max_dispatch_lag_ms", 250.0)
             ),
+            max_semaphore_queue_p95_ms=float(
+                getattr(args, "max_semaphore_queue_p95_ms", 1.0)
+            ),
+            max_semaphore_queue_p99_ms=float(
+                getattr(args, "max_semaphore_queue_p99_ms", 5.0)
+            ),
+            max_deadline_wakeup_p99_ms=float(
+                getattr(args, "max_deadline_wakeup_p99_ms", 5.0)
+            ),
+            max_dispatch_lag_p99_ms=float(
+                getattr(args, "max_dispatch_lag_p99_ms", 5.0)
+            ),
         )
         # LMCache 0.4.7 publishes request stats on a 10-second logger tick.
         # Other modes do not pay this telemetry-only delay.
@@ -1799,6 +1932,10 @@ def _run_goodput_point(
             "attempt": attempt,
             "passed": passed,
             "reason": "; ".join(reasons),
+            "diagnostic_only": bool(getattr(args, "diagnostic", False)),
+            "performance_claim_eligible": (
+                passed and not bool(getattr(args, "diagnostic", False))
+            ),
             "slo_success_fraction": slo_fraction,
             "keeps_up": keeps_up,
             "raw": raw,
@@ -1846,6 +1983,8 @@ def _run_goodput_point(
             "attempt": attempt,
             "passed": False,
             "reason": f"{type(exc).__name__}: {exc}",
+            "diagnostic_only": bool(getattr(args, "diagnostic", False)),
+            "performance_claim_eligible": False,
             "command": command,
             "resource": resource,
             "git_commit": getattr(server_args, "_git_commit", None),
@@ -1944,6 +2083,18 @@ def _saver_policy_pair_contract(args: argparse.Namespace) -> dict[str, Any]:
             "offered_rps": _manifest_request_rate(manifest),
             "offsets_rescaled": False,
             "max_dispatch_lag_ms": args.max_dispatch_lag_ms,
+            "max_semaphore_queue_p95_ms": getattr(
+                args, "max_semaphore_queue_p95_ms", 1.0
+            ),
+            "max_semaphore_queue_p99_ms": getattr(
+                args, "max_semaphore_queue_p99_ms", 5.0
+            ),
+            "max_deadline_wakeup_p99_ms": getattr(
+                args, "max_deadline_wakeup_p99_ms", 5.0
+            ),
+            "max_dispatch_lag_p99_ms": getattr(
+                args, "max_dispatch_lag_p99_ms", 5.0
+            ),
         },
         "slo": {
             "ttft_slo_ms": args.ttft_slo_ms,
@@ -2212,6 +2363,10 @@ def run_connectivity(
 
 
 def run_throughput(args: argparse.Namespace, modes: list[str], root: Path) -> dict:
+    fixed_rates = getattr(args, "_throughput_diagnostic_rates", [])
+    if bool(getattr(args, "diagnostic", False)) and fixed_rates:
+        return _run_fixed_throughput_diagnostic(args, modes, root, fixed_rates)
+
     mode_summaries: dict[str, Any] = {}
     all_points: dict[str, list[dict[str, Any]]] = {}
     point_index = 0
@@ -2354,22 +2509,154 @@ def run_throughput(args: argparse.Namespace, modes: list[str], root: Path) -> di
     }
 
 
-def _read_working_set_tokens(run_dir: Path) -> int | None:
-    path = run_dir / "request_samples.jsonl"
-    if not path.is_file():
-        return None
-    samples, parse_errors = load_jsonl_objects([path])
-    if parse_errors:
-        raise RuntimeError(
-            f"capacity request samples contain {len(parse_errors)} malformed records"
+def _run_fixed_throughput_diagnostic(
+    args: argparse.Namespace,
+    modes: list[str],
+    root: Path,
+    rates: list[float],
+) -> dict[str, Any]:
+    """Run reviewed fixed rates without silently turning diagnostics into a search."""
+    points: dict[str, list[dict[str, Any]]] = {}
+    summaries: dict[str, Any] = {}
+    point_index = 0
+    confirmations = int(args.throughput_diagnostic_confirmations)
+    for mode in modes:
+        mode_points: list[dict[str, Any]] = []
+        fixed_points: list[dict[str, Any]] = []
+        for rate in rates:
+            rate_points: list[dict[str, Any]] = []
+            for attempt in range(1, confirmations + 1):
+                point_index += 1
+                run_dir = (
+                    root
+                    / mode
+                    / f"fixed-p{point_index:03d}-rps{rate:.6f}-a{attempt}"
+                )
+                point = _run_goodput_point(
+                    args,
+                    mode,
+                    rate,
+                    attempt,
+                    run_dir,
+                    args.port_base + point_index,
+                )
+                mode_points.append(point)
+                rate_points.append(point)
+                if point.get("passed") is not True:
+                    points[mode] = mode_points
+                    _atomic_json(
+                        root / "throughput-diagnostic-progress.json",
+                        {"modes": summaries, "points": points},
+                    )
+                    raise RuntimeError(
+                        "fixed throughput diagnostic stopped at the first "
+                        f"failed gate: mode={mode}, rate={rate}, "
+                        f"attempt={attempt}, reason={point.get('reason', '')}"
+                    )
+            passed = [point for point in rate_points if point.get("passed") is True]
+
+            def median_raw(field: str, *, steady: bool = False) -> float | None:
+                values = []
+                for point in passed:
+                    raw = point.get("raw", {})
+                    source = raw.get("steady_state", {}) if steady else raw
+                    value = source.get(field)
+                    if value is not None:
+                        values.append(float(value))
+                return statistics.median(values) if values else None
+
+            fixed_points.append(
+                {
+                    "offered_rps": rate,
+                    "attempts": len(rate_points),
+                    "passing_attempts": len(passed),
+                    "all_attempts_passed": len(passed) == len(rate_points),
+                    "request_throughput_rps": median_raw(
+                        "request_throughput"
+                    ),
+                    "input_throughput_tok_s": median_raw(
+                        "input_throughput"
+                    ),
+                    "output_throughput_tok_s": median_raw(
+                        "output_throughput"
+                    ),
+                    "total_token_throughput_tok_s": median_raw(
+                        "total_token_throughput"
+                    ),
+                    "request_goodput_rps": median_raw("request_goodput"),
+                    "steady_state": {
+                        "request_throughput_rps": median_raw(
+                            "request_throughput", steady=True
+                        ),
+                        "input_throughput_tok_s": median_raw(
+                            "input_throughput", steady=True
+                        ),
+                        "output_throughput_tok_s": median_raw(
+                            "output_throughput", steady=True
+                        ),
+                        "total_token_throughput_tok_s": median_raw(
+                            "total_token_throughput", steady=True
+                        ),
+                        "request_goodput_rps": median_raw(
+                            "request_goodput", steady=True
+                        ),
+                    },
+                }
+            )
+        points[mode] = mode_points
+        summaries[mode] = {
+            "fixed_points": fixed_points,
+            "all_points_passed": all(
+                point["all_attempts_passed"] for point in fixed_points
+            ),
+            "evidence_valid": all(
+                point["all_attempts_passed"] for point in fixed_points
+            ),
+            "max_sustainable_rps": None,
+            "headline_improvement": None,
+            "performance_claim_eligible": False,
+        }
+        _atomic_json(
+            root / "throughput-diagnostic-progress.json",
+            {"modes": summaries, "points": points},
         )
-    cold = [sample for sample in samples if sample.get("metric_role") == "cold"]
-    pressure = [sample for sample in samples if sample.get("metric_role") == "pressure"]
-    if not cold:
-        return None
-    return sum(int(sample.get("prompt_tokens", 0)) for sample in cold) + sum(
-        int(sample.get("prompt_tokens", 0)) for sample in pressure
+    return {
+        "schema_version": "saver.fixed-throughput-diagnostic.v1",
+        "diagnostic_only": True,
+        "search_performed": False,
+        "performance_claim_eligible": False,
+        "fixed_rates_rps": rates,
+        "confirmations": confirmations,
+        "modes": summaries,
+        "points": points,
+        "reason": (
+            "fixed diagnostic points calibrate measurement and candidate "
+            "direction; they do not establish maximum sustainable goodput"
+        ),
+    }
+
+
+def _read_working_set_tokens(
+    run_dir: Path,
+    payload: dict[str, Any] | None = None,
+) -> int | None:
+    contract = (
+        payload.get("config", {}).get("workload_contract", {})
+        if isinstance(payload, dict)
+        else {}
     )
+    if isinstance(contract, dict):
+        cacheable = contract.get("working_set_cacheable_tokens")
+        if (
+            isinstance(cacheable, int)
+            and not isinstance(cacheable, bool)
+            and cacheable > 0
+        ):
+            return cacheable
+    # Raw prompt lengths include vLLM's deliberately uncached final token.
+    # Without the served-geometry contract, returning a larger number would
+    # silently overstate effective reusable context.
+    return None
 
 
 def _read_capacity_recovery_coverage(run_dir: Path) -> dict[str, Any]:
@@ -2833,7 +3120,7 @@ def _run_capacity_point(
             "boundary_eligible_failure": classification == "capacity_exhausted",
             "reason": reason,
             "diagnostic_only_artifact": diagnostic_only,
-            "working_set_tokens": _read_working_set_tokens(run_dir),
+            "working_set_tokens": _read_working_set_tokens(run_dir, payload),
             "recovery_cached_tokens": recovery_cached,
             "external_hit_tokens": external,
             "physical_reuse_source": reuse_source,
@@ -3193,6 +3480,10 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--mode-order-seed", type=int, default=20260717)
     parser.add_argument("--resource-sample-interval-s", type=float, default=0.5)
     parser.add_argument("--max-dispatch-lag-ms", type=float, default=250.0)
+    parser.add_argument("--max-semaphore-queue-p95-ms", type=float, default=1.0)
+    parser.add_argument("--max-semaphore-queue-p99-ms", type=float, default=5.0)
+    parser.add_argument("--max-deadline-wakeup-p99-ms", type=float, default=5.0)
+    parser.add_argument("--max-dispatch-lag-p99-ms", type=float, default=5.0)
     parser.add_argument("--ttft-slo-ms", type=float, default=1000.0)
     parser.add_argument("--e2e-slo-ms", type=float, default=5000.0)
     parser.add_argument("--slo-success-fraction", type=float, default=0.99)
@@ -3201,6 +3492,20 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--max-rps", type=float, default=16.0)
     parser.add_argument("--rate-precision", type=float, default=0.10)
     parser.add_argument("--throughput-confirmations", type=int, default=2)
+    parser.add_argument(
+        "--throughput-diagnostic-rates",
+        default=None,
+        help=(
+            "diagnostic-only comma-separated locked RPS points; bypasses "
+            "the sustainable-rate search"
+        ),
+    )
+    parser.add_argument(
+        "--throughput-diagnostic-confirmations",
+        type=int,
+        default=1,
+        help="attempts per locked diagnostic RPS point",
+    )
     parser.add_argument("--throughput-baseline", default="native")
     parser.add_argument("--start-fillers", type=int, default=1)
     parser.add_argument("--max-fillers", type=int, default=256)
@@ -3218,6 +3523,35 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     return parser.parse_args()
+
+
+def _parse_throughput_diagnostic_rates(args) -> list[float]:
+    if args.throughput_diagnostic_rates is None:
+        return []
+    if not args.diagnostic or args.phase != "throughput":
+        raise SystemExit(
+            "--throughput-diagnostic-rates requires --diagnostic and "
+            "--phase throughput"
+        )
+    try:
+        rates = [
+            float(value.strip())
+            for value in args.throughput_diagnostic_rates.split(",")
+            if value.strip()
+        ]
+    except ValueError as exc:
+        raise SystemExit(
+            "--throughput-diagnostic-rates must contain numbers"
+        ) from exc
+    if (
+        not rates
+        or any(not math.isfinite(rate) or rate <= 0 for rate in rates)
+        or len(set(rates)) != len(rates)
+    ):
+        raise SystemExit(
+            "--throughput-diagnostic-rates must be unique positive numbers"
+        )
+    return sorted(rates)
 
 
 def main() -> None:
@@ -3293,8 +3627,26 @@ def main() -> None:
         raise SystemExit("--resource-sample-interval-s must be positive")
     if args.max_dispatch_lag_ms <= 0:
         raise SystemExit("--max-dispatch-lag-ms must be positive")
+    for name in (
+        "max_semaphore_queue_p95_ms",
+        "max_semaphore_queue_p99_ms",
+        "max_deadline_wakeup_p99_ms",
+        "max_dispatch_lag_p99_ms",
+    ):
+        if float(getattr(args, name)) <= 0:
+            raise SystemExit(f"--{name.replace('_', '-')} must be positive")
+    if args.max_semaphore_queue_p95_ms > args.max_semaphore_queue_p99_ms:
+        raise SystemExit(
+            "--max-semaphore-queue-p95-ms cannot exceed "
+            "--max-semaphore-queue-p99-ms"
+        )
     if not args.diagnostic and args.num_warmups != 0:
         raise SystemExit("formal online-adaptation runs require --num-warmups 0")
+    args._throughput_diagnostic_rates = _parse_throughput_diagnostic_rates(args)
+    if args.throughput_diagnostic_confirmations <= 0:
+        raise SystemExit(
+            "--throughput-diagnostic-confirmations must be positive"
+        )
     modes = _parse_modes(args.modes, diagnostic=args.diagnostic)
     if args.saver_policy_pair and modes != ["saver-offload"]:
         raise SystemExit(
@@ -3517,6 +3869,14 @@ def main() -> None:
         report["scorecard"] = {
             "available": False,
             "reason": "fixed capacity diagnostic does not establish a boundary",
+        }
+    elif args.diagnostic and args._throughput_diagnostic_rates:
+        report["scorecard"] = {
+            "available": False,
+            "reason": (
+                "fixed throughput diagnostics do not establish a sustainable "
+                "goodput boundary"
+            ),
         }
     else:
         report["scorecard"] = build_competition_scorecard(

@@ -23,7 +23,8 @@ if str(REPO) not in sys.path:
 from src.runtime.adaptive_trace import load_trace  # noqa: E402
 
 
-EXACT_TRACE_REPLAY_SCHEMA_VERSION = "saver.exact-trace-replay.v2"
+EXACT_TRACE_REPLAY_SCHEMA_VERSION = "saver.exact-trace-replay.v3"
+_VALID_COMPLETION_FINISH_REASONS = frozenset(("stop", "length"))
 
 
 def _percentile(values: list[float], quantile: float) -> float | None:
@@ -91,6 +92,12 @@ async def _stream_completion(
     text_parts: list[str] = []
     usage: dict[str, Any] = {}
     request_id = str(request["request_id"])
+    response_request_id = ""
+    completion_id = ""
+    stream_done = False
+    done_event_count = 0
+    saw_payload_after_done = False
+    finish_reasons: list[str] = []
     body = {
         "model": model,
         "prompt": request["prompt"],
@@ -111,38 +118,63 @@ async def _stream_completion(
             headers={"X-Request-Id": request_id},
         ) as response:
             response_request_id = response.headers.get("X-Request-Id", "")
-            completion_id = ""
             if response.status != 200:
                 detail = await response.text()
                 raise RuntimeError(f"HTTP {response.status}: {detail[:500]}")
             buffer = ""
+
+            def consume_event(event: str) -> None:
+                nonlocal completion_id
+                nonlocal done_event_count
+                nonlocal first_token_at
+                nonlocal saw_payload_after_done
+                nonlocal stream_done
+                for line in event.splitlines():
+                    if not line.startswith("data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if not payload:
+                        continue
+                    if payload == "[DONE]":
+                        done_event_count += 1
+                        stream_done = True
+                        continue
+                    if stream_done:
+                        saw_payload_after_done = True
+                    message = json.loads(payload)
+                    completion_id = str(message.get("id") or completion_id)
+                    if isinstance(message.get("usage"), dict):
+                        usage.clear()
+                        usage.update(message["usage"])
+                    choices = message.get("choices") or []
+                    if not choices:
+                        continue
+                    choice = choices[0]
+                    finish_reason = choice.get("finish_reason")
+                    if finish_reason is not None:
+                        finish_reasons.append(str(finish_reason))
+                    text = str(choice.get("text") or "")
+                    if text:
+                        now = time.monotonic()
+                        if first_token_at is None:
+                            first_token_at = now
+                        token_times.append(now)
+                        text_parts.append(text)
+
             async for raw in response.content.iter_any():
                 buffer += raw.decode("utf-8")
                 buffer = buffer.replace("\r\n", "\n")
                 while "\n\n" in buffer:
                     event, buffer = buffer.split("\n\n", 1)
-                    for line in event.splitlines():
-                        if not line.startswith("data:"):
-                            continue
-                        payload = line[5:].strip()
-                        if not payload or payload == "[DONE]":
-                            continue
-                        message = json.loads(payload)
-                        completion_id = str(message.get("id") or completion_id)
-                        if isinstance(message.get("usage"), dict):
-                            usage = dict(message["usage"])
-                        choices = message.get("choices") or []
-                        if not choices:
-                            continue
-                        text = str(choices[0].get("text") or "")
-                        if text:
-                            now = time.monotonic()
-                            if first_token_at is None:
-                                first_token_at = now
-                            token_times.append(now)
-                            text_parts.append(text)
+                    consume_event(event)
+            if buffer.strip():
+                consume_event(buffer)
             finished = time.monotonic()
     except Exception as exc:
+        right_censored = isinstance(
+            exc,
+            (asyncio.TimeoutError, TimeoutError),
+        )
         return {
             "request_id": request_id,
             "response_request_id": "",
@@ -156,6 +188,10 @@ async def _stream_completion(
             "itls": [],
             "text": "",
             "output_tokens": 0,
+            "finish_reason": "",
+            "stream_done": False,
+            "usage_authoritative": False,
+            "right_censored": right_censored,
         }
     ttft = (first_token_at - started) if first_token_at is not None else 0.0
     itls = [
@@ -163,28 +199,37 @@ async def _stream_completion(
         for previous, current in zip(token_times, token_times[1:])
     ]
     completion_tokens = usage.get("completion_tokens")
-    if completion_tokens is None:
-        return {
-            "request_id": request_id,
-            "response_request_id": response_request_id,
-            "completion_id": completion_id,
-            "success": False,
-            "error": "stream response lacks completion-token usage",
-            "started": started,
-            "http_started": http_started,
-            "finished": finished,
-            "ttft": ttft,
-            "itls": itls,
-            "text": "".join(text_parts),
-            "output_tokens": 0,
-        }
-    output_tokens = int(completion_tokens or 0)
+    usage_authoritative = (
+        isinstance(completion_tokens, int)
+        and not isinstance(completion_tokens, bool)
+        and completion_tokens >= 0
+    )
+    output_tokens = int(completion_tokens) if usage_authoritative else 0
+    expected_output_tokens = int(request["output_tokens"])
+    finish_reason = finish_reasons[-1] if finish_reasons else ""
+    error = ""
+    if done_event_count != 1 or not stream_done or saw_payload_after_done:
+        error = "stream response lacks one terminal [DONE] event"
+    elif (
+        len(finish_reasons) != 1
+        or finish_reason not in _VALID_COMPLETION_FINISH_REASONS
+    ):
+        error = f"stream response has invalid finish_reason {finish_reason!r}"
+    elif not usage_authoritative:
+        error = "stream response lacks authoritative completion-token usage"
+    elif output_tokens != expected_output_tokens:
+        error = (
+            "stream completion-token usage does not match requested output: "
+            f"{output_tokens} != {expected_output_tokens}"
+        )
+    elif first_token_at is None:
+        error = "empty streamed response"
     return {
         "request_id": request_id,
         "response_request_id": response_request_id,
         "completion_id": completion_id,
-        "success": first_token_at is not None,
-        "error": "" if first_token_at is not None else "empty streamed response",
+        "success": not error,
+        "error": error,
         "started": started,
         "http_started": http_started,
         "finished": finished,
@@ -192,11 +237,58 @@ async def _stream_completion(
         "itls": itls,
         "text": "".join(text_parts),
         "output_tokens": output_tokens,
+        "finish_reason": finish_reason,
+        "stream_done": stream_done,
+        "usage_authoritative": usage_authoritative,
+        "right_censored": False,
         "cached_tokens": (
             usage.get("prompt_tokens_details", {}).get("cached_tokens")
             if isinstance(usage.get("prompt_tokens_details"), dict)
             else None
         ),
+    }
+
+
+def _throughput_window(
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]],
+) -> dict[str, float | int]:
+    """Summarize a completed interval without hiding failed tail requests."""
+    if not pairs:
+        raise ValueError("throughput window requires at least one request")
+    started = min(float(result["started"]) for _, result in pairs)
+    finished = max(float(result["finished"]) for _, result in pairs)
+    duration = max(1e-9, finished - started)
+    right_censored = [
+        result for _, result in pairs if bool(result.get("right_censored", False))
+    ]
+    completed = [
+        result
+        for _, result in pairs
+        if result["success"] and not bool(result.get("right_censored", False))
+    ]
+    failed = [
+        result
+        for _, result in pairs
+        if not result["success"] and not bool(result.get("right_censored", False))
+    ]
+    if len(completed) + len(failed) + len(right_censored) != len(pairs):
+        raise RuntimeError("replay request outcomes are not a complete partition")
+    output_tokens = sum(int(result["output_tokens"]) for result in completed)
+    input_tokens = sum(
+        int(request["prompt_tokens"])
+        for request, result in pairs
+        if result["success"] and not bool(result.get("right_censored", False))
+    )
+    return {
+        "offered": len(pairs),
+        "completed": len(completed),
+        "failed": len(failed),
+        "right_censored": len(right_censored),
+        "duration": duration,
+        "request_throughput": len(completed) / duration,
+        "input_throughput": input_tokens / duration,
+        "output_throughput": output_tokens / duration,
+        "total_token_throughput": (input_tokens + output_tokens) / duration,
     }
 
 
@@ -265,9 +357,13 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     completed_results = [result for result in results if result is not None]
     if len(completed_results) != len(requests):
         raise RuntimeError("not every trace request produced a replay result")
-    finished_at = max(result["finished"] for result in completed_results)
-    elapsed_s = max(1e-9, finished_at - run_started)
-    successful = [result for result in completed_results if result["success"]]
+    pairs = list(zip(requests, completed_results, strict=True))
+    throughput = _throughput_window(pairs)
+    successful = [
+        result
+        for _, result in pairs
+        if result["success"] and not bool(result.get("right_censored", False))
+    ]
     ttfts = [float(result["ttft"]) for result in completed_results]
     e2es = [
         float(result["finished"] - result["started"])
@@ -280,21 +376,42 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         and ttft * 1000.0 <= args.ttft_slo_ms
         and e2e * 1000.0 <= args.e2e_slo_ms
     ]
-    output_tokens = sum(int(result["output_tokens"]) for result in successful)
-    input_tokens = sum(
-        int(request["prompt_tokens"])
-        for request, result in zip(requests, completed_results)
+    warmup_requests = int(getattr(args, "warmup_requests", 1))
+    if warmup_requests < 0 or warmup_requests >= len(pairs):
+        raise ValueError(
+            "--warmup-requests must be non-negative and smaller than the trace "
+            "request count"
+        )
+    steady_pairs = pairs[warmup_requests:]
+    steady_throughput = _throughput_window(steady_pairs)
+    steady_good = [
+        result
+        for _, result in steady_pairs
         if result["success"]
-    )
+        and not bool(result.get("right_censored", False))
+        and float(result["ttft"]) * 1000.0 <= args.ttft_slo_ms
+        and (float(result["finished"]) - float(result["started"])) * 1000.0
+        <= args.e2e_slo_ms
+    ]
     payload = {
         "schema_version": EXACT_TRACE_REPLAY_SCHEMA_VERSION,
-        "completed": len(successful),
-        "failed": len(requests) - len(successful),
-        "request_throughput": len(successful) / elapsed_s,
-        "request_goodput": len(good) / elapsed_s,
-        "output_throughput": output_tokens / elapsed_s,
-        "total_token_throughput": (input_tokens + output_tokens) / elapsed_s,
-        "duration": elapsed_s,
+        **throughput,
+        "request_goodput": len(good) / float(throughput["duration"]),
+        "steady_state": {
+            **steady_throughput,
+            "request_goodput": (
+                len(steady_good) / float(steady_throughput["duration"])
+            ),
+            "warmup_requests_excluded": warmup_requests,
+            "window_start_offset_s": (
+                min(float(result["started"]) for _, result in steady_pairs)
+                - run_started
+            ),
+            "window_finish_offset_s": (
+                max(float(result["finished"]) for _, result in steady_pairs)
+                - run_started
+            ),
+        },
         "input_lens": [int(request["prompt_tokens"]) for request in requests],
         "output_lens": [int(result["output_tokens"]) for result in completed_results],
         "ttfts": ttfts,
@@ -311,6 +428,31 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
         "completion_ids": [
             str(result["completion_id"]) for result in completed_results
         ],
+        "completion_integrity": {
+            "success": [
+                bool(result["success"]) for result in completed_results
+            ],
+            "finish_reasons": [
+                str(result.get("finish_reason", ""))
+                for result in completed_results
+            ],
+            "stream_done": [
+                bool(result.get("stream_done", False))
+                for result in completed_results
+            ],
+            "usage_authoritative": [
+                bool(result.get("usage_authoritative", False))
+                for result in completed_results
+            ],
+            "right_censored": [
+                bool(result.get("right_censored", False))
+                for result in completed_results
+            ],
+            "generated_text_sha256": [
+                hashlib.sha256(str(result["text"]).encode("utf-8")).hexdigest()
+                for result in completed_results
+            ],
+        },
         "arrival_replay": {
             "trace_sha256": manifest.get("trace_sha256"),
             "manifest_rate": manifest_rate,
@@ -344,11 +486,28 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
                 for result in completed_results
             ],
             "max_dispatch_lag_ms": max(
-                (
-                    result["dispatch_offset_s"] - result["scheduled_offset_s"]
+                max(
+                    0.0,
+                    (
+                        result["dispatch_offset_s"]
+                        - result["scheduled_offset_s"]
+                    )
+                    * 1000.0,
                 )
-                * 1000.0
                 for result in completed_results
+            ),
+            "dispatch_lag_ms": _arrival_timing_distribution_ms(
+                [
+                    max(
+                        0.0,
+                        (
+                            result["dispatch_offset_s"]
+                            - result["scheduled_offset_s"]
+                        )
+                        * 1000.0,
+                    )
+                    for result in completed_results
+                ]
             ),
             "deadline_wakeup_lag_ms": _arrival_timing_distribution_ms(
                 [
@@ -403,14 +562,26 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--e2e-slo-ms", type=float, required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--timeout-s", type=float, default=600.0)
+    parser.add_argument(
+        "--warmup-requests",
+        type=int,
+        default=1,
+        help=(
+            "exclude this many earliest trace requests only from steady-state "
+            "throughput; all requests remain in the primary outcome counts"
+        ),
+    )
     args = parser.parse_args()
     if (
         args.request_rate <= 0
         or args.num_prompts <= 0
         or args.max_concurrency <= 0
+        or args.warmup_requests < 0
         or not math.isfinite(args.request_rate)
     ):
         parser.error("rate, prompt count and concurrency must be positive")
+    if args.warmup_requests >= args.num_prompts:
+        parser.error("--warmup-requests must be smaller than --num-prompts")
     return args
 
 

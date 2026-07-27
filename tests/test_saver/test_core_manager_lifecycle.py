@@ -198,6 +198,7 @@ def _manager(primary, secondary, *, partial=True):
     manager._diagnostic_candidates = {}
     manager._capacity_probe_bindings = {}
     manager._capacity_prepared_loads = {}
+    manager._capacity_store_manifests = {}
     manager._transfer_jobs = {}
     manager._job_id_counter = 0
     manager._pending_load_submissions = {}
@@ -496,3 +497,110 @@ def test_capacity_completion_fails_closed_for_incomplete_group_or_conflict(
         and fields["success"] is False
     ][-1]
     assert conflict_event["failure_code"] == "binding_conflict"
+
+
+def _bind_capacity_materialize(manager, request_id="capacity:run:p0:materialize"):
+    assert manager.bind_capacity_probe(
+        request_id=request_id,
+        schema="saver.capacity-boundary.v1",
+        run_nonce="run",
+        prefix_index=0,
+        capacity_role="materialize",
+        prompt_tokens=32,
+        prompt_token_ids_sha256="c" * 64,
+        gpu_local_tokens=0,
+    )
+    return ReqContext(request_id)
+
+
+def test_capacity_materialize_manifest_uses_actual_primary_selected_keys(monkeypatch):
+    keys = [_key(61), _key(62)]
+    manager = _manager(_Primary(8), _Secondary(keys))
+    context = _bind_capacity_materialize(manager)
+    manager._coordinator.observe_lookup = lambda *_args: None
+    assert manager.lookup(keys[0], context) is False
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_store",
+        lambda *_args: SimpleNamespace(keys_to_store=keys),
+    )
+
+    manager.prepare_store(keys, context)
+
+    manifest = manager._capacity_store_manifests[context.req_id]
+    assert manifest.requested_key_ids == tuple(sorted(offloading_manager._key_id(key) for key in keys))
+    assert manifest.selected_key_ids == tuple(
+        sorted(offloading_manager._key_id(key) for key in keys)
+    )
+    event, fields = next(
+        item
+        for item in manager._saver_metrics.events
+        if item[0] == "capacity_store_manifest_published"
+    )
+    assert event == "capacity_store_manifest_published"
+    assert fields["success"] is True
+    assert fields["selected_key_ids"] == sorted(
+        offloading_manager._key_id(key) for key in keys
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "on_request_finished",
+        lambda *_args: None,
+    )
+    manager.on_request_finished(context)
+    finalized = [
+        item
+        for item in manager._saver_metrics.events
+        if item[0] == "capacity_store_manifest_finalized"
+    ][-1]
+    assert finalized[1]["success"] is True
+    with pytest.raises(ValueError, match="invalid capacity boundary binding"):
+        manager.bind_capacity_probe(
+            request_id="capacity:run:p1:materialize",
+            schema="saver.capacity-boundary.v1",
+            run_nonce="run",
+            prefix_index=1,
+            capacity_role="materialize",
+            prompt_tokens=32,
+            prompt_token_ids_sha256="d" * 64,
+            gpu_local_tokens=16,
+        )
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_capacity_materialize_manifest_is_idempotent_or_conflicts_closed(
+    monkeypatch,
+    conflict,
+):
+    keys = [_key(63), _key(64)]
+    manager = _manager(_Primary(8), _Secondary(keys))
+    context = _bind_capacity_materialize(manager)
+    results = iter(
+        [
+            SimpleNamespace(keys_to_store=[keys[0]]),
+            SimpleNamespace(keys_to_store=[keys[0]] if conflict else []),
+        ]
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_store",
+        lambda *_args: next(results),
+    )
+
+    manager.prepare_store(keys, context)
+    manager.prepare_store(keys if not conflict else [keys[1]], context)
+
+    events = [
+        item for item in manager._saver_metrics.events
+        if item[0].startswith("capacity_store_manifest")
+    ]
+    if conflict:
+        assert events[-1][0] == "capacity_store_manifest_conflict"
+        assert events[-1][1]["success"] is False
+        assert (
+            manager._capacity_probe_bindings[context.req_id].failed_reason
+            == "selected_store_key_not_requested"
+        )
+    else:
+        assert len(events) == 1
+        assert events[0][1]["success"] is True

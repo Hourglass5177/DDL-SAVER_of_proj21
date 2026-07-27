@@ -1429,3 +1429,48 @@ semaphore `resource_tracker`警告单列为cleanup caveat。SSH已关闭。
 expected-key store barrier、与vLLM 4080正常APC边界一致的reference合同，以及SSD可容纳的
 资格几何；三者未闭合前不得再次上云。正式goodput、容量搜索、8192、完整消融和最终矩阵
 继续冻结。
+
+### 2026-07-27 benchmark-first实施检查点
+
+用户已明确要求实施经赛题、源码和前沿工程审计后的benchmark-first计划。开始时
+`gzy`、`origin/gzy`与HEAD均为
+`82b132c2136d5dfd7c1d7c58f4b7b698a98b21fd`，工作树干净。已完成且不重做的事实仍是：
+`e1345eb`只证明命中供给增加，没有证明吞吐或有效上下文；旧4 RPS点因client dispatch
+lag永久作废；fixed-fill8因4080 reference语义、缺expected-key quiescence和4 GiB不足以
+容纳8×4096而是`invalid_measurement`。
+
+本轮唯一任务先收敛测量真实性和科学工作负载：
+
+- exact replay必须以完整SSE结束、合法finish reason、权威usage和完整输出为成功条件；
+- 吞吐分别报告完成req/s、input/output/total token/s及right-censored，计时窗口不得混入
+  首arrival等待或把尾部未完成请求丢弃；
+- client semaphore queue p95/p99、deadline wakeup及总dispatch p99使用1/5/5 ms硬门禁；
+- 2048/4096/8192工作集由真实tokenizer和AttentionSpec KV bytes生成，分别绑定
+  2032/4080/8176正常可缓存边界；
+- 详细output oracle和物理账本移到计时外，性能热路径只保留真实性与资源有界内核。
+
+聚焦实现和独立复核闭合前不上云。之后也只允许一次校准和预先锁定的少量固定点；正式
+goodput/容量搜索、完整矩阵、多seed、顺序平衡和完整消融继续冻结。结构优化的进入门槛为：
+两个相邻合法压力点raw request或total token吞吐均至少提升10%，或有效上下文至少提升一个
+几何档且不低于APC 1.25倍，同时SLO-goodput不得低于基线95%。内部I/O指标改善但端到端
+吞吐不足5%立即停止对应路线。
+
+### 2026-07-27 benchmark-first本地实现收口
+
+当前工作树在`82b132c`之上保留未提交实现，尚未推送、未上云。已完成：
+
+- exact replay v3的完整SSE/usage/正文SHA/right-censor和实际dispatch吞吐窗口；
+- 固定RPS诊断（无搜索、首失败停止）及严格arrival分位门禁；
+- 2032/4080/8176 cacheable geometry、KV byte/SSD preflight和fail-closed working-set汇总；
+- capacity materialize认证、增量/最终selected-key manifest、store-first barrier，以及
+  reference只使用正常GPU APC边界。
+
+最终核心集合为`120 passed`；module boundaries、repository hygiene、compileall、两个关键
+CLI help和`git diff --check`通过。tester推动修复4096/4080 off-by-one、有效上下文误用完整
+prompt、timeout误计failed和正文工件缺失。auditor又定位两个直接回归缺口：APC/LMCache不应
+继承SAVER SSD fit preflight，固定RPS不得配合`phase=all`越级进入容量搜索；实现和真实
+`lmcache-cpu`/非法CLI组合回归补齐后最终总评`PASS`。
+
+下一步更新commit/dirty后提交推送；随后clean原生环境先跑一个SSD可容纳的固定working-set
+资格。失败立即停止，成功才进入预锁定的少量固定RPS点。正式goodput/容量搜索、完整矩阵、
+顺序平衡、多seed和完整消融继续冻结。当前没有新的原生吞吐提升或有效上下文倍数结论。

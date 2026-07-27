@@ -292,3 +292,26 @@ SQLite/namespace/run-slab条目事后不可读；所以本run的文件账本为`
   `2aa456fc03436865ef76c61fec0633d16345dcfe1af182ddf5563032806e06b0`
 - request samples：
   `585fb239166871c70439dad9a8aa3e55d1713eda5e394a80740c2b909869fc3c`
+
+## 10. Benchmark-first本地测量链闭合
+
+针对§9失败，本地候选没有修改SSD/codec/promotion持久化状态机，而是先修复可证伪测量：
+
+1. exact replay v3以完整SSE终态、权威usage、正文SHA和完整outcome partition计数；吞吐
+   使用首个实际dispatch到最后终态窗口，另报告steady-state req/input/output/total token；
+   client semaphore、deadline和dispatch分位门禁由consumer按逐请求时钟重算。
+2. 新增固定RPS诊断入口，只消费显式rate列表、`search_performed=false`，首个门禁失败立即
+   停止，不能产生最大可持续goodput或scorecard。
+3. working-set contract统一采用
+   `floor((prompt_tokens-1)/block_tokens)*block_tokens`。Qwen3-4B的2048/4096/8192
+   分别报告2032/4080/8176；KV bytes、工作集token和SSD最低payload在发请求前核对，缺失
+   contract时有效上下文为`N/A`而非回退到完整prompt长度。
+4. capacity warmup新增认证materialize角色；primary的增量实际selection在请求结束时按
+   可缓存block×KV-group finalize。runner等待这些selected key的本run成功store terminal，
+   再允许recovery。reference使用vLLM正常GPU APC边界并阻断CPU/SSD尾块干扰。
+
+最终核心集合`120 passed`，module boundaries、repository hygiene、compileall、两个CLI
+help和diff检查通过。tester推动修复cacheable off-by-one、working-set误报、timeout误计和
+正文完整性；auditor推动补齐SAVER专属SSD preflight及固定RPS禁止`phase=all`越级的直接
+回归，最终总评`PASS`。以上仅是本地测量/资格候选，没有原生GPU证据、吞吐提升、有效上下文
+倍数或容量边界结论；正式搜索和矩阵仍冻结。
