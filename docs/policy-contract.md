@@ -78,7 +78,7 @@ primary admission    CPU replacement     SSD backing/load gate
 行为规则：
 
 1. store decision按canonical内容在全部KV group间原子共享。sticky只允许“拒绝→CPU”和“CPU→SSD backing”两次单调升级，不允许降级或随回调抖动。
-2. `store_admission_mode=adaptive`时，首个请求只接纳prefix前16个完整逻辑block；每增加一个真实owner只扩展下一个等长窗口，不能一次解锁整个prefix。SSD backing只有在真实CPU reuse，或聚合store+load成本低于同prefix重算成本时才升级。`all`用于三级链路/restart资格配置，所有正常接纳块维持原有backing语义。
+2. `run + adaptive + deferred`性能路径未显式配置时，首个请求接纳prefix前64个完整逻辑block，随后每增加一个真实owner按factor 4几何扩大frontier，并受leading完整KV-group容量clamp约束；restart、eager及其他非性能路径保持16-block、factor 1的旧线性默认，显式配置优先。原拒绝决策只能在进入当前有界frontier后单调升级，不能一次解锁整个prefix。SSD backing只有在真实CPU reuse，或聚合store+load成本低于同prefix重算成本时才升级。`all`用于三级链路/restart资格配置，所有正常接纳块维持原有backing语义。
 3. 策略明确返回 `backing_tier=None` 时，SSD tier 不写文件，但仍以成功的父任务结束，确保 vLLM 正确释放 CPU ref count。
 4. load rejection 只把该 SSD payload 当作本次 miss，不删除仍有效的文件；checksum/geometry/namespace 失败才隔离或删除。
 5. 策略抛异常、返回错误 action 或非法驱逐集合时，store/load 安全接纳，CPU 驱逐确定性回退 LRU。fallback 必须记录原因。

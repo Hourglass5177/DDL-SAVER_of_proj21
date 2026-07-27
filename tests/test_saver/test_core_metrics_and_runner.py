@@ -539,6 +539,8 @@ def test_fixed_throughput_diagnostic_runs_only_locked_rates(monkeypatch, tmp_pat
         calls.append((mode, rate, attempt, run_dir, port))
         return {
             "passed": True,
+            "measurement_valid": True,
+            "slo_sustainable": True,
             "offered_rps": rate,
             "raw": {
                 "request_throughput": rate,
@@ -581,17 +583,22 @@ def test_fixed_throughput_diagnostic_runs_only_locked_rates(monkeypatch, tmp_pat
     assert point["total_token_throughput_tok_s"] == 20.0
     assert point["steady_state"]["total_token_throughput_tok_s"] == 18.0
 
-    monkeypatch.setattr(
-        competition_metrics,
-        "_run_goodput_point",
-        lambda *_args, **_kwargs: {
+    invalid_calls = []
+
+    def invalid_measurement(*point_args, **_point_kwargs):
+        invalid_calls.append(point_args[2:4])
+        return {
             "passed": False,
-            "reason": "arrival gate",
-        },
+            "measurement_valid": False,
+            "measurement_reason": "arrival gate",
+        }
+
+    monkeypatch.setattr(
+        competition_metrics, "_run_goodput_point", invalid_measurement
     )
     stopped_root = tmp_path / "stopped-throughput"
     stopped_root.mkdir()
-    with pytest.raises(RuntimeError, match="stopped at the first failed gate"):
+    with pytest.raises(RuntimeError, match="stopped at invalid measurement"):
         competition_metrics.run_throughput(
             SimpleNamespace(
                 diagnostic=True,
@@ -602,6 +609,7 @@ def test_fixed_throughput_diagnostic_runs_only_locked_rates(monkeypatch, tmp_pat
             ["native", "saver-offload"],
             stopped_root,
         )
+    assert invalid_calls == [(1.0, 1)]
     assert competition_metrics._read_working_set_tokens(
         tmp_path,
         {
@@ -612,6 +620,276 @@ def test_fixed_throughput_diagnostic_runs_only_locked_rates(monkeypatch, tmp_pat
             }
         },
     ) == 4080
+
+
+def test_fixed_throughput_diagnostic_keeps_slo_saturated_measurement(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_point(_args, mode, rate, attempt, run_dir, port):
+        calls.append((mode, rate, attempt, run_dir, port))
+        saturated = rate == 2.0
+        return {
+            "passed": not saturated,
+            "measurement_valid": True,
+            "measurement_reason": "",
+            "slo_sustainable": not saturated,
+            "reason": "SLO fraction=0.9000" if saturated else "",
+            "raw": {
+                "request_throughput": rate,
+                "input_throughput": rate * 8,
+                "output_throughput": rate * 2,
+                "total_token_throughput": rate * 10,
+                "request_goodput": rate * (0.9 if saturated else 1.0),
+                "steady_state": {
+                    "request_throughput": rate * 0.9,
+                    "input_throughput": rate * 7.2,
+                    "output_throughput": rate * 1.8,
+                    "total_token_throughput": rate * 9,
+                    "request_goodput": rate * (0.81 if saturated else 0.9),
+                },
+            },
+        }
+
+    monkeypatch.setattr(competition_metrics, "_run_goodput_point", fake_point)
+    root = tmp_path / "slo-saturated-fixed-throughput"
+    root.mkdir()
+    result = competition_metrics.run_throughput(
+        SimpleNamespace(
+            diagnostic=True,
+            _throughput_diagnostic_rates=[1.0, 2.0],
+            throughput_diagnostic_confirmations=2,
+            port_base=19000,
+        ),
+        ["native"],
+        root,
+    )
+    assert [(rate, attempt) for _mode, rate, attempt, *_ in calls] == [
+        (1.0, 1),
+        (1.0, 2),
+        (2.0, 1),
+        (2.0, 2),
+    ]
+    summary = result["modes"]["native"]
+    assert summary["evidence_valid"] is True
+    assert summary["all_points_passed"] is False
+    saturated = summary["fixed_points"][1]
+    assert saturated["measurement_valid_attempts"] == 2
+    assert saturated["all_attempts_measurement_valid"] is True
+    assert saturated["slo_sustainable_attempts"] == 0
+    assert saturated["all_attempts_slo_sustainable"] is False
+    assert saturated["request_goodput_rps"] == pytest.approx(1.8)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "invalid_field"),
+    [
+        (
+            lambda raw: raw.pop("request_goodput"),
+            "raw.request_goodput",
+        ),
+        (
+            lambda raw: raw.__setitem__("output_throughput", float("nan")),
+            "raw.output_throughput",
+        ),
+        (
+            lambda raw: raw["steady_state"].__setitem__(
+                "input_throughput", float("inf")
+            ),
+            "raw.steady_state.input_throughput",
+        ),
+        (
+            lambda raw: raw.__setitem__("total_token_throughput", -1.0),
+            "raw.total_token_throughput",
+        ),
+    ],
+)
+def test_fixed_throughput_diagnostic_rejects_invalid_raw_metrics(
+    monkeypatch,
+    tmp_path,
+    mutate,
+    invalid_field,
+):
+    calls = []
+
+    def fake_point(_args, _mode, rate, attempt, _run_dir, _port):
+        calls.append((rate, attempt))
+        raw = {
+            "request_throughput": rate,
+            "input_throughput": rate * 8,
+            "output_throughput": rate * 2,
+            "total_token_throughput": rate * 10,
+            "request_goodput": rate,
+            "steady_state": {
+                "request_throughput": rate * 0.9,
+                "input_throughput": rate * 7.2,
+                "output_throughput": rate * 1.8,
+                "total_token_throughput": rate * 9,
+                "request_goodput": rate * 0.9,
+            },
+        }
+        mutate(raw)
+        return {
+            "passed": True,
+            "measurement_valid": True,
+            "measurement_reason": "",
+            "slo_sustainable": True,
+            "raw": raw,
+        }
+
+    monkeypatch.setattr(competition_metrics, "_run_goodput_point", fake_point)
+    root = tmp_path / f"invalid-{invalid_field.replace('.', '-')}"
+    root.mkdir()
+    with pytest.raises(RuntimeError, match="stopped at invalid measurement") as exc:
+        competition_metrics.run_throughput(
+            SimpleNamespace(
+                diagnostic=True,
+                _throughput_diagnostic_rates=[1.0, 2.0],
+                throughput_diagnostic_confirmations=2,
+                port_base=19000,
+            ),
+            ["native"],
+            root,
+        )
+    assert invalid_field in str(exc.value)
+    assert calls == [(1.0, 1)]
+
+
+@pytest.mark.parametrize(
+    ("mutate", "invalid_field"),
+    [
+        (
+            lambda raw: raw.__setitem__("request_throughput", float("nan")),
+            "raw.request_throughput",
+        ),
+        (
+            lambda raw: raw.pop("request_goodput"),
+            "raw.request_goodput",
+        ),
+    ],
+)
+def test_formal_goodput_point_fails_closed_on_invalid_raw_metrics(
+    monkeypatch,
+    tmp_path,
+    mutate,
+    invalid_field,
+):
+    raw = {
+        "completed": 1,
+        "failed": 0,
+        "request_throughput": 1.0,
+        "input_throughput": 8.0,
+        "output_throughput": 2.0,
+        "total_token_throughput": 10.0,
+        "request_goodput": 1.0,
+        "steady_state": {
+            "request_throughput": 0.9,
+            "input_throughput": 7.2,
+            "output_throughput": 1.8,
+            "total_token_throughput": 9.0,
+            "request_goodput": 0.9,
+        },
+    }
+    mutate(raw)
+    raw_path = tmp_path / "raw.json"
+    raw_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    class Sampler:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def start(self):
+            return None
+
+        def stop(self):
+            return {"valid": True}
+
+    server_args = SimpleNamespace(
+        _git_commit="qualified-commit",
+        _git_dirty=False,
+        _metrics_path="metrics",
+        _metrics_run_id="run",
+    )
+    monkeypatch.setattr(competition_metrics, "_server_args", lambda *_args: server_args)
+    monkeypatch.setattr(
+        competition_metrics, "_start_server", lambda _args: SimpleNamespace(pid=1)
+    )
+    monkeypatch.setattr(
+        competition_metrics,
+        "_qualified_commit_evidence",
+        lambda *_args, **_kwargs: {"passed": True, "reason": ""},
+    )
+    monkeypatch.setattr(
+        competition_metrics, "_build_vllm_bench_command", lambda *_args, **_kwargs: ["bench"]
+    )
+    monkeypatch.setattr(competition_metrics, "_SystemMetricsSampler", Sampler)
+    monkeypatch.setattr(
+        competition_metrics.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=0, stdout="", stderr=""
+        ),
+    )
+    monkeypatch.setattr(competition_metrics, "_find_saved_result", lambda _dir: raw_path)
+    monkeypatch.setattr(
+        competition_metrics,
+        "_analyze_trace_outputs",
+        lambda *_args, **_kwargs: {
+            "integrity_passed": True,
+            "same_boundary_correctness": {},
+            "reuse_ledger": {},
+        },
+    )
+    monkeypatch.setattr(
+        competition_metrics,
+        "_same_boundary_correctness_gate",
+        lambda *_args, **_kwargs: {"passed": True, "reason": ""},
+    )
+    monkeypatch.setattr(
+        competition_metrics,
+        "_exact_trace_replay_evidence",
+        lambda *_args, **_kwargs: {"passed": True, "reason": ""},
+    )
+    monkeypatch.setattr(competition_metrics.time, "sleep", lambda *_args: None)
+    monkeypatch.setattr(competition_metrics, "_collect_saver_internals", lambda *_args: {})
+    monkeypatch.setattr(
+        competition_metrics,
+        "_policy_attribution_evidence",
+        lambda *_args, **_kwargs: {"passed": True, "reason": ""},
+    )
+    monkeypatch.setattr(
+        competition_metrics, "_finalize_reuse_ledger", lambda ledger, *_args, **_kwargs: ledger
+    )
+    monkeypatch.setattr(competition_metrics, "_saver_policy_identity", lambda *_args: {})
+    monkeypatch.setattr(competition_metrics, "_system_overhead", lambda *_args: {})
+    monkeypatch.setattr(competition_metrics, "_terminate_owned_server", lambda _server: None)
+
+    result = competition_metrics._run_goodput_point(
+        SimpleNamespace(
+            diagnostic=False,
+            connectivity_only=False,
+            num_prompts=1,
+            resource_sample_interval_s=1.0,
+            point_timeout_s=1.0,
+            ttft_slo_ms=1000.0,
+            e2e_slo_ms=5000.0,
+            settle_seconds=0.0,
+            min_achieved_fraction=0.99,
+            slo_success_fraction=0.99,
+            _trace_requests=[],
+            _trace_manifest={},
+            _trace_path=None,
+        ),
+        "native",
+        1.0,
+        1,
+        tmp_path / "point",
+        19000,
+    )
+    assert result["passed"] is False
+    assert result["performance_claim_eligible"] is False
+    assert result["measurement_valid"] is False
+    assert invalid_field in result["reason"]
+    assert invalid_field in result["measurement_reason"]
 
 
 @pytest.mark.parametrize(

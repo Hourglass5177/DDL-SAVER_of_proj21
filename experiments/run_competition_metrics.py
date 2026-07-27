@@ -105,6 +105,41 @@ _ARRIVAL_TIMING_ROW_FIELDS = {
     "http_started_offset_s",
     *_ARRIVAL_TIMING_SEGMENTS,
 }
+_THROUGHPUT_MEASUREMENT_FIELDS = (
+    "request_throughput",
+    "input_throughput",
+    "output_throughput",
+    "total_token_throughput",
+    "request_goodput",
+)
+
+
+def _throughput_measurement_failures(raw: Any) -> list[str]:
+    """Return missing, non-finite, or negative throughput evidence fields."""
+    if not isinstance(raw, dict):
+        return ["raw"]
+
+    def invalid_fields(source: Any, prefix: str) -> list[str]:
+        if not isinstance(source, dict):
+            return [prefix.rstrip(".")]
+        failures = []
+        for field in _THROUGHPUT_MEASUREMENT_FIELDS:
+            value = source.get(field)
+            if (
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(float(value))
+                or float(value) < 0.0
+            ):
+                failures.append(f"{prefix}{field}")
+        return failures
+
+    failures = invalid_fields(raw, "raw.")
+    if "steady_state" in raw:
+        failures.extend(
+            invalid_fields(raw["steady_state"], "raw.steady_state.")
+        )
+    return failures
 
 
 def _atomic_json(path: Path, payload: Any) -> None:
@@ -1873,6 +1908,47 @@ def _run_goodput_point(
             )
             if not physical and not connectivity_only:
                 physical_reason = "LMCache point did not exercise physical retrieval"
+        clean_commit_identity = bool(server_args._git_commit) and (
+            server_args._git_dirty is False
+        )
+        throughput_measurement_failures = _throughput_measurement_failures(raw)
+        measurement_valid = (
+            completed == args.num_prompts
+            and failed == 0
+            and physical
+            and trace_analysis["integrity_passed"]
+            and replay_evidence["passed"]
+            and metrics_parse_valid
+            and policy_attribution["passed"]
+            and resource_valid
+            and clean_commit_identity
+            and not throughput_measurement_failures
+        )
+        measurement_reasons = []
+        if completed != args.num_prompts or failed:
+            measurement_reasons.append(f"completed={completed}, failed={failed}")
+        if physical_reason:
+            measurement_reasons.append(physical_reason)
+        if not trace_analysis["integrity_passed"]:
+            measurement_reasons.append("trace integrity validation failed")
+        if not replay_evidence["passed"]:
+            measurement_reasons.append(replay_evidence["reason"])
+        if not metrics_parse_valid:
+            measurement_reasons.append("SAVER raw metrics contain malformed JSONL")
+        if not policy_attribution["passed"]:
+            measurement_reasons.append(policy_attribution["reason"])
+        if not resource_valid:
+            measurement_reasons.append("point lacks valid process-tree resource samples")
+        if not clean_commit_identity:
+            measurement_reasons.append("point lacks clean identified commit evidence")
+        if throughput_measurement_failures:
+            measurement_reasons.append(
+                "invalid raw throughput metrics: "
+                + ", ".join(throughput_measurement_failures)
+            )
+        slo_sustainable = bool(
+            slo_fraction >= args.slo_success_fraction and keeps_up
+        )
         passed = (
             completed == args.num_prompts
             and failed == 0
@@ -1886,6 +1962,7 @@ def _run_goodput_point(
             and (connectivity_only or policy_attribution["passed"])
             and (resource_valid or getattr(args, "diagnostic", False))
             and commit_evidence["passed"]
+            and not throughput_measurement_failures
         )
         reasons = []
         if completed != args.num_prompts or failed:
@@ -1920,6 +1997,11 @@ def _run_goodput_point(
             reasons.append("formal point lacks valid process-tree resource samples")
         if not commit_evidence["passed"]:
             reasons.append(commit_evidence["reason"])
+        if throughput_measurement_failures:
+            reasons.append(
+                "invalid raw throughput metrics: "
+                + ", ".join(throughput_measurement_failures)
+            )
         result = {
             "schema_version": (
                 "saver.trace-connectivity-point.v1"
@@ -1936,6 +2018,9 @@ def _run_goodput_point(
             "performance_claim_eligible": (
                 passed and not bool(getattr(args, "diagnostic", False))
             ),
+            "measurement_valid": measurement_valid,
+            "measurement_reason": "; ".join(measurement_reasons),
+            "slo_sustainable": slo_sustainable,
             "slo_success_fraction": slo_fraction,
             "keeps_up": keeps_up,
             "raw": raw,
@@ -1982,6 +2067,9 @@ def _run_goodput_point(
             "offered_rps": offered_rps,
             "attempt": attempt,
             "passed": False,
+            "measurement_valid": False,
+            "measurement_reason": f"{type(exc).__name__}: {exc}",
+            "slo_sustainable": False,
             "reason": f"{type(exc).__name__}: {exc}",
             "diagnostic_only": bool(getattr(args, "diagnostic", False)),
             "performance_claim_eligible": False,
@@ -2542,35 +2630,104 @@ def _run_fixed_throughput_diagnostic(
                 )
                 mode_points.append(point)
                 rate_points.append(point)
-                if point.get("passed") is not True:
+                raw_failures = _throughput_measurement_failures(
+                    point.get("raw")
+                )
+                if point.get("measurement_valid") is True and raw_failures:
+                    prior_reason = str(point.get("measurement_reason") or "")
+                    point["measurement_valid"] = False
+                    point["measurement_reason"] = "; ".join(
+                        value
+                        for value in (
+                            prior_reason,
+                            "invalid raw throughput metrics: "
+                            + ", ".join(raw_failures),
+                        )
+                        if value
+                    )
+                if point.get("measurement_valid") is not True:
                     points[mode] = mode_points
                     _atomic_json(
                         root / "throughput-diagnostic-progress.json",
                         {"modes": summaries, "points": points},
                     )
                     raise RuntimeError(
-                        "fixed throughput diagnostic stopped at the first "
-                        f"failed gate: mode={mode}, rate={rate}, "
-                        f"attempt={attempt}, reason={point.get('reason', '')}"
+                        "fixed throughput diagnostic stopped at invalid "
+                        f"measurement: mode={mode}, rate={rate}, "
+                        f"attempt={attempt}, reason="
+                        f"{point.get('measurement_reason') or point.get('reason', '')}"
                     )
-            passed = [point for point in rate_points if point.get("passed") is True]
+            measured = [
+                point
+                for point in rate_points
+                if point.get("measurement_valid") is True
+            ]
+            sustainable = [
+                point
+                for point in measured
+                if point.get("slo_sustainable") is True
+            ]
 
             def median_raw(field: str, *, steady: bool = False) -> float | None:
+                if not measured:
+                    raise RuntimeError(
+                        "fixed throughput diagnostic has no valid measurements"
+                    )
+                if steady:
+                    steady_presence = [
+                        isinstance(point.get("raw"), dict)
+                        and "steady_state" in point["raw"]
+                        for point in measured
+                    ]
+                    if not any(steady_presence):
+                        return None
+                    if not all(steady_presence):
+                        raise RuntimeError(
+                            "fixed throughput diagnostic has inconsistent "
+                            "steady-state metrics"
+                        )
                 values = []
-                for point in passed:
+                for point in measured:
                     raw = point.get("raw", {})
+                    raw_failures = _throughput_measurement_failures(raw)
+                    if raw_failures:
+                        raise RuntimeError(
+                            "fixed throughput diagnostic aggregation found "
+                            "invalid raw throughput metrics: "
+                            + ", ".join(raw_failures)
+                        )
                     source = raw.get("steady_state", {}) if steady else raw
                     value = source.get(field)
-                    if value is not None:
-                        values.append(float(value))
-                return statistics.median(values) if values else None
+                    if (
+                        not isinstance(value, (int, float))
+                        or isinstance(value, bool)
+                        or not math.isfinite(float(value))
+                        or float(value) < 0.0
+                    ):
+                        source_name = "steady_state" if steady else "raw"
+                        raise RuntimeError(
+                            "fixed throughput diagnostic aggregation found "
+                            f"invalid {source_name}.{field}"
+                        )
+                    values.append(float(value))
+                return statistics.median(values)
 
             fixed_points.append(
                 {
                     "offered_rps": rate,
                     "attempts": len(rate_points),
-                    "passing_attempts": len(passed),
-                    "all_attempts_passed": len(passed) == len(rate_points),
+                    "measurement_valid_attempts": len(measured),
+                    "all_attempts_measurement_valid": (
+                        len(measured) == len(rate_points)
+                    ),
+                    "slo_sustainable_attempts": len(sustainable),
+                    "all_attempts_slo_sustainable": (
+                        len(sustainable) == len(rate_points)
+                    ),
+                    # Retain this historical field for readers that treated
+                    # it as the SLO result; evidence validity is separate.
+                    "passing_attempts": len(sustainable),
+                    "all_attempts_passed": len(sustainable) == len(rate_points),
                     "request_throughput_rps": median_raw(
                         "request_throughput"
                     ),
@@ -2610,7 +2767,8 @@ def _run_fixed_throughput_diagnostic(
                 point["all_attempts_passed"] for point in fixed_points
             ),
             "evidence_valid": all(
-                point["all_attempts_passed"] for point in fixed_points
+                point["all_attempts_measurement_valid"]
+                for point in fixed_points
             ),
             "max_sustainable_rps": None,
             "headline_improvement": None,

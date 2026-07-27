@@ -1,12 +1,12 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-27，本轮性能优化代码候选为
-> `e1345eb9349c09e004327915f509313bb371bbc7`；其原生对照为
-> `24d6f513b659d21000a8663f85f4146eb8670a05`。4096/1 RPS固定点已经通过并证明真实
-> external-hit tokens提升153.35%；2 RPS固定压力点双方均受arrival限制，未证明吞吐提升；
-> 4 RPS候选点因dispatch-lag破坏精确arrival合同而作废并立即停止，未运行对照或8192。
-> 更早的直接恢复候选`5052004f`仍为`No-Go`历史，不得与本轮候选混淆。
-> 上一生产代码检查点为`2c50190`；测试重建检查点为`2eb8d81`；本次原生
+> 最后核对：2026-07-27，最新原生证据绑定
+> `9602b3083526607ab314f43b20ed610f24c17f19`。6×4096 SSD资格通过；同一固定trace的
+> 3 RPS开发期诊断中，SAVER相对native raw吞吐提高1.43%，SLO-goodput提高30.88%，
+> 但仍是单次、未顺序平衡的固定点，不能冒充正式可持续边界或把全部收益归因于SSD层。
+> 当前本地只修改fixed-throughput测量分类：合法SLO饱和点继续完成配对，测量证据失败仍
+> 立即停止；正式search不变。更早的`5052004f`和`e1345eb`结论均为历史，不得覆盖当前
+> 代码与工件。上一生产代码检查点为`2c50190`；测试重建检查点为`2eb8d81`；本次原生
 > same-boundary正例绑定`c947811`，原生合并资格绑定`db87c70`，场景trace v3代码候选起点
 > 为`15e6b3b`。
 > 本文是项目动态状态的唯一权威入口。
@@ -582,6 +582,86 @@ auditor结论为`NO-BLOCK`。审计提到64次耗尽、整段deadline耗尽和�
 专门单测；这些是非阻断覆盖缺口，本轮不为低概率人工路径继续增加防御测试，唯一一次原生
 6×4096复验将直接验证真实链路。当前仍没有新的性能提升结论。下一步只允许提交推送并在
 新detached clean worktree运行该固定资格；任一progress或原物理门禁失败立即停止。
+
+代码和本地证据已提交推送为`9602b3083526607ab314f43b20ed610f24c17f19`，本地HEAD、
+`gzy`和`origin/gzy`对齐。云端新建`/root/proj21-capacity-9602b30` detached clean
+worktree；同commit的58项聚焦及静态门禁通过。唯一一次相同6×4096资格已经通过：
+6个prefix各只需1次progress，累计requested/completed SSD keys依次为
+256/512/768/1024/1280/1536且全部相等；6个recovery均为0 GPU-local、4096 SSD→GPU
+tokens，aggregate为24576 tokens、1536 demote/promote keys，逐key因果、request envelope、
+输出、资源和commit/dirty全部通过。point SHA为
+`90b92b80a8d3ae39b0294677b11f8f01c2a60efa5c1330f0b2240be1d94260f3`。
+这是资格证据，不是容量边界或性能提升。
+
+按本Go预先锁定下一步且不再自适应选择：只运行4096-token、80请求、相同资源和seed的
+`native,saver-offload`固定吞吐诊断，rates严格为`2.0,3.0 RPS`、每点一次、mode顺序given、
+baseline为native。2 RPS用于连接历史无饱和点，3 RPS用于取得首个更高但非旧无效4 RPS的
+压力画像；不运行4 RPS、8192、搜索或额外确认。任一点arrival、输出、SLO、资源或物理证据
+失败立即停止整个诊断。
+
+该命令按设计在`native@3 RPS`记录point后停止：2 RPS为80/80、1.9794 raw RPS、
+SLO fraction 1.0；3 RPS仍80/80、2.9317 raw RPS且arrival/输出/资源有效，但1秒TTFT
+SLO fraction仅0.775，故goodput为2.2721 RPS。没有运行任何SAVER点。该结果暴露了上述
+停止语义的测量缺陷：SLO不通过是合法的baseline饱和观测，不是数据无效；若因此阻止同trace、
+同rate候选，永远无法回答缓存是否跨过baseline SLO边界。
+
+基于用户“先改进测量、再优化”和持续全面性能优化的书面指令，本Go现只修正这一分类边界：
+允许补齐同一已物化trace SHA、相同资源和`2.0,3.0 RPS`的`saver-offload`配对点；native
+不重跑，recompute profile固定复用已通过的4096-token/302689.1034 us calibration。
+candidate的SLO通过/失败均作为结果记录；只有arrival、请求/响应、完整输出、资源、commit/
+dirty或真实物理复用证据失败才立即停止。仍禁止新增rate、seed、8192、搜索、容量或矩阵。
+
+同一trace与资源下的SAVER配对点已经补齐，二者均80/80、零失败、arrival/输出/资源和真实
+SSD物理复用通过。2 RPS为1.9823 raw RPS、SLO fraction 1.0；相对native的raw和steady
+吞吐仅提高0.15%左右，属于arrival-limited平坦区。3 RPS为2.9736 raw RPS、SLO fraction
+1.0、goodput 2.9736 RPS；相对native的raw吞吐提高1.43%，steady raw吞吐提高1.49%，
+raw/steady SLO-goodput分别提高30.88%/31.44%，TTFT p50/p95/p99分别下降
+42.93%/49.23%/46.80%。这证明候选在一个固定压力点上跨过了native的1秒TTFT SLO，
+但单次、未顺序平衡的诊断不能证明最大可持续goodput边界，也不能把全部收益归因于SSD数据层。
+
+两个SAVER点均有真实SSD因果证据：2/3 RPS的external hit分别为4880/3104 tokens，
+SSD→GPU完成分别为241/129 keys。与此同时，物理搬运放大分别为11.23×/16.26×；
+2 RPS约写1.253 GB、读0.720 GB，3 RPS约写0.722 GB、读0.458 GB。store policy存在大量
+`first_request_probation_limit`拒绝。`external_ready_tokens`只表示CPU primary lookup
+命中，不是SSD lookup-positive，不能与external hit直接相减推断SSD损失。当前性能短板已从
+“门禁无法运行”收敛为
+“有收益但SSD写入、GPU→CPU搬运和最终复用之间效率偏低”。
+
+当前唯一任务调整为两步且仍属于开发期：第一，修复fixed-throughput runner，把
+`measurement_valid`与`sustainable/SLO passed`分离，合法饱和点必须继续完成配对，而
+arrival、身份、输出、资源、commit/dirty或物理证据失败仍立即停止；正式goodput搜索语义
+不得改变。第二，只读审计上述11–16×搬运放大和GPU→CPU/SSD backing复用效用，只有找到不修改vLLM、
+不伪造命中且预计能改善raw吞吐/有效上下文/命中率的明确结构性切点，才实现一个候选并运行
+最小固定性能诊断。正式goodput搜索、容量搜索、8192、完整消融和最终矩阵继续冻结。
+
+只读源码和既有3 RPS原始JSONL对账已完成，不新增实验。2461个GPU→CPU blocks最终产生
+194个真实CPU→GPU blocks，其中129个来自SSD promotion、其余65个为CPU primary；
+`external_ready`的648 blocks只是lookup正命中，不能当成真实GPU恢复。当前
+movement amplification确实偏高，但不能仅凭aggregate删除某批store。
+
+对架构候选的离线反事实进一步给出No-Go证据：CPU压力≥0.8时，当前64-block首轮frontier中
+第16块之后共有1151个唯一接纳块；这些块后续有240个access、131个reuse、144个SSD backing，
+并贡献48/129=37.2%的实际SSD load。候选若把首owner base从64缩为16，第二owner会按factor 4
+重新扩到64；现有aggregate没有canonical-owner时序，无法判断这48个load会丢失、延迟还是
+被重新接纳。因此该工件不能证明缩窄安全，也不能证明必然损失，只能将候选保持No-Go等待
+时序重放或受控A/B。306个backing块中有29个在窗口内没有`reuse`反馈且后续0个
+被load，理论上可省约9.5% SSD写；但工件右删失且该上界太小，预计不足以带来5%端到端收益，
+当前也不值得引入新的cohort策略复杂度。
+
+因此本轮默认热数据面不再盲改。当前唯一任务收敛为：修完并独立审计fixed-throughput
+measurement合同，修正文档漂移，记录上述No-Go后提交推送。若继续下一轮结构候选，必须先
+书面锁定新的高压力SAVER-current/SAVER-candidate固定A/B及命中不降门槛；不能从本工件直接
+宣称减准入一定提高性能。
+
+measurement修复现已闭合：point分别发布`measurement_valid`与`slo_sustainable`；fixed
+diagnostic只在前者失败时停止，合法SLO饱和会继续后续attempt/rate/mode。full-window的
+request/input/output/total-token throughput及request goodput必须完整、有限、非负；
+声明steady-state后同样要求完整。非法raw同时令正式`passed`和
+`performance_claim_eligible`为false，不能进入goodput边界；fixed聚合再做独立校验。
+缺失、NaN、Inf、负数和正式point反例均已覆盖。最终相关文件49项、当前
+`tests/test_saver`全量134项、module boundaries、repository hygiene、compileall和
+`git diff --check`通过；tester与auditor均为`NO-BLOCK`。没有为该runner修复重跑云端
+Qwen3-4B点，因为已有同commit/trace/config原始点且数据面未变。
 
 ## 2. 当前架构
 

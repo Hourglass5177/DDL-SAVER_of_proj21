@@ -108,11 +108,12 @@ load job更新每block EWMA，再按本次缺失物理block数聚合。正式吞
 native/no-APC、同model/context、单并发低负载cold prefill中位数，不能复用压力门禁中可能
 远短于`context_len`的target。成本未知时保留`None`并fail-open正确性路径，不伪造0。
 
-store与backing分两级准入。run性能路径默认`store_admission_mode=adaptive`：第一次只把
-逻辑prefix前16个完整block接纳到CPU，避免一次性长prefix在尚无复用证据时制造全量D2H；
-每增加一个真实owner只把可接纳边界再扩展16个逻辑block，原拒绝决策只有进入本次有界
-窗口后才可单调升级为CPU接纳，不能由第二个请求一次解锁整个prefix。KV group只影响物理
-payload数，不重复占用逻辑position或probation token预算。SSD backing还必须满足更强条件：
+store与backing分两级准入。`run + adaptive + deferred`性能路径未显式配置时，第一次把
+逻辑prefix前64个完整block接纳到CPU，随后每增加一个真实owner按factor 4几何扩大frontier；
+容量clamp仍只保留leading完整KV group。restart、eager及其他非性能路径继续使用16-block、
+factor 1的旧线性语义；显式配置优先。原拒绝决策只有进入本次有界窗口后才可单调升级为CPU
+接纳，不能越过当前frontier一次解锁整个prefix。KV group只影响物理payload数，不重复占用
+逻辑position或probation token预算。SSD backing还必须满足更强条件：
 存在真实CPU reuse，或请求级预计重算收益大于本次全部物理block的store、未来load和margin。
 成本未知且没有物理reuse时保持`backing_tier=None`。三级链路、restart和corruption资格配置
 使用`store_admission_mode=all`，不能用自适应少写规避功能门禁。

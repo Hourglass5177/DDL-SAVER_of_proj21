@@ -1591,3 +1591,116 @@ compileall和`git diff --check`通过；tester与auditor均为`NO-BLOCK`。audit
 完整deadline耗尽及混合SSD因果链没有额外专门单测，判断为非阻断；本轮遵循性能优先，不再
 扩展防御测试。当前没有新原生或性能结论。下一步提交推送后只在新detached clean worktree
 运行一次相同6×4096资格；失败立即停止，成功才进入预锁定的极少量固定RPS诊断。
+
+### `9602b30` fixed-fill6资格通过
+
+本地候选已提交并推送为`9602b3083526607ab314f43b20ed610f24c17f19`；云端从origin
+fetch后建立`/root/proj21-capacity-9602b30` detached clean worktree，原`5a1727a`脏树
+未触碰。云端58项聚焦、module boundaries、repository hygiene、compileall和clean检查
+通过。只运行一次相同6×4096资格，point为`pass`：
+
+- 每个prefix只需一次1+14-token progress；6个progress身份、权威usage、cached=0及唯一
+  boundary/tick/complete全部通过；
+- 逐prefix累计requested/completed SSD key均相等：
+  `256/512/768/1024/1280/1536`；
+- 6个reference各为4080 GPU-local tokens；6个recovery各为0 GPU-local、4096 SSD→GPU
+  complete tokens，aggregate 24576 tokens与1536个demote/promote key精确对账；
+- 逐key唯一`store < load < same-request promotion ≤ capacity complete`、输出、资源、
+  request envelope及commit/dirty全部通过；无parse/foreign/rejected/failure事件。
+
+工件root为`/root/autodl-tmp/proj21-capacity-fixed-9602b30-f6/`；
+`competition_metrics.json` SHA为
+`a453907151311330a3bf3c76fff2c83f4bcbe57bb88981d4e8538ddf289910c3`，
+`capacity_point.json` SHA为
+`90b92b80a8d3ae39b0294677b11f8f01c2a60efa5c1330f0b2240be1d94260f3`，
+`single_result.json` SHA为
+`ab43349896185ab87a3d2b417a5fafed58ad234b7dbf14de53a3d9eaccda6c89`。
+server shutdown仍有vLLM内部force-kill和一个semaphore warning，单列cleanup caveat；
+无活动runner，run-mode payload已清理。该点只证明资格，不是容量边界或性能claim。
+
+下一步已在实验前锁定为4096-token、80请求、相同seed/资源、`native,saver-offload`、
+`2.0,3.0 RPS`、每点一次的fixed throughput diagnostic；2 RPS连接历史，3 RPS取得更高压力
+画像。任一点失败立即停止；不运行4 RPS、8192、搜索、额外确认、容量或矩阵。
+
+fixed diagnostic首先完成`native@2 RPS`：80/80、raw 1.9794 RPS、steady 2.0357 RPS、
+SLO fraction 1.0、TTFT p50/p95 326.3/774.6 ms，arrival v3全部通过。随后
+`native@3 RPS`仍80/80且arrival/输出/资源通过，raw 2.9317 RPS、steady 3.0135 RPS，
+但TTFT p50/p95为595.9/1331.0 ms，SLO fraction 0.775、goodput 2.2721 RPS，因此旧
+“首个point passed=false即停”语义在写出point后终止，没有运行SAVER。GPU利用率均值从
+44.9%升至66.0%、p95从91%到100%，CPU normalized仅4.65%到6.99%，说明这是有效的GPU/SLO
+压力观测，不是client arrival失真。
+
+当前书面边界只允许用同一已物化trace、同一2/3 RPS和已通过的
+`302689.10340964794 us / 4096 tokens` recompute profile补齐`saver-offload`配对；native
+不重跑。candidate SLO失败也可作为合法对比结果，arrival、身份、输出、资源、commit/dirty
+或物理复用失败仍立即停止。不新增rate、seed、8192、搜索、容量或矩阵。
+
+### `9602b30` fixed-throughput配对结果与下一瓶颈
+
+SAVER-only配对按同一已物化trace和recompute profile补齐：
+
+- 2 RPS为80/80、raw/steady 1.9823/2.0387 RPS、SLO fraction 1.0；
+  相对native raw/steady仅提高0.15%左右，TTFT p50回退0.64%，p95/p99改善
+  30.05%/15.56%，属于arrival-limited点；
+- 3 RPS为80/80、raw/steady 2.9736/3.0584 RPS、SLO fraction 1.0；
+  相对native raw/steady吞吐提高1.43%/1.49%，raw/steady SLO-goodput提高
+  30.88%/31.44%，TTFT p50/p95/p99改善42.93%/49.23%/46.80%；
+- 两点arrival、身份、输出、资源和真实SSD物理复用全部通过。2/3 RPS分别记录
+  4880/3104 external-hit tokens、241/129 SSD→GPU complete keys。
+
+native工件root为
+`/root/autodl-tmp/proj21-throughput-fixed-9602b30-r2-r3/`，trace SHA为
+`a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`；
+native 2/3 RPS point SHA分别为
+`cae85adff659e2336a4ce127051cd31f497860c14d4564a1b10768e2c54c2e9b`和
+`def36fff8965571635f062f2b112a88c574262832ddcf36ba65ff6bc5505db09`。
+SAVER工件root为
+`/root/autodl-tmp/proj21-throughput-fixed-9602b30-saver-r2-r3/`；
+SAVER 2/3 RPS point SHA分别为
+`f4e8bb5dd864c2edd1ece64105dff1c0f8a47a14a99fcd8a7a7d2a5af582bd2f`和
+`382f4cf51edf5766752c5c6d310a9929309ef154f80db25e5a6534ac9ca3c195`，
+competition artifact SHA为
+`ba16dbb396597a01090fb0ac359c93a2e50d9bf345beaac4448917f6365ae95b`。
+
+这是第一次在开发期固定压力点得到明显SLO-goodput正收益，但不是正式边界：只有一次、
+顺序未平衡，且native与SAVER因旧runner停止语义分属两个artifact；SAVER同时启用GPU APC，
+不能把全部差异单独归因于SSD层。
+
+物理画像同时暴露结构性低效。2 RPS写/读约1.253/0.720 GB、movement amplification
+11.23×；3 RPS写/读约0.722/0.458 GB、amplification 16.26×。store policy又有大量
+`first_request_probation_limit`拒绝。`external_ready_tokens`是CPU primary lookup正
+命中，不是SSD-ready，不能与external hit直接相减作为SSD损失。当前先
+修复fixed diagnostic的“测量有效性与SLO可持续性混淆”，使合法饱和baseline不再阻断后续
+候选；正式search逻辑保持不变。随后只读追踪GPU→CPU、SSD admission、ready lookup与实际
+promotion损失链，形成一个明确结构候选后才做最小性能验证。正式goodput/容量搜索、8192、
+完整消融和最终矩阵仍冻结。
+
+### fixed 3 RPS cohort复核与默认数据面No-Go
+
+直接复核既有3 RPS原始scheduler/worker JSONL，不新增run。2461个GPU→CPU blocks最终有
+194个真实CPU→GPU complete，其中129个有SSD promotion归属、65个来自CPU primary；
+648个`external_ready` blocks只是CPU lookup正命中，不能算真实恢复。
+
+压力≥0.8时，当前64-block首轮frontier中第16块之后共有1151个唯一接纳块；这些块后续
+240个access、131个reuse、144个backing，并贡献48/129=37.2%的实际SSD load。候选把首owner
+base缩到16后，第二owner会按factor 4重扩到64；现有aggregate没有owner时序，不能判断这48个
+load会丢失、延迟或被重新接纳。因此当前只能判定风险未排除、不能进入实现，不能把关联写成
+已证明的命中损失。306个backing块中29个在观测窗内只有
+access、没有reuse且0个后续load；即使全部可删，SSD写上界只降9.5%，同时受run结束右删失
+影响，不足以证明可带来5%端到端收益。architect据此对立即修改默认热数据面给出No-Go。
+
+另发现并修正文档漂移：真实性能默认是`run + adaptive + deferred`首轮64 logical blocks、
+factor 4几何frontier；16-block、factor 1线性是restart/eager及其他非性能旧默认。当前仅
+完成fixed-throughput measurement分类修复、合同文档同步和证据冻结；不新增rate或实验。
+
+### fixed-throughput measurement最终闭合
+
+runner现分别记录`measurement_valid`和`slo_sustainable`。合法SLO饱和点继续固定
+attempt/rate/mode；arrival、身份/输出、资源、clean commit、物理复用或raw吞吐字段失败
+立即停止。full raw的五个throughput/goodput字段必须完整、有限、非负；声明steady-state
+后同样检查。非法raw同时阻断正式`passed`和`performance_claim_eligible`，fixed median
+另有独立防线。
+
+最终验证为相关文件49 passed、当前`tests/test_saver`全量134 passed、module boundaries、
+repository hygiene、compileall和diff-check通过；tester与auditor最终均`NO-BLOCK`。没有
+重跑云端点；runner分类修复不改变已经绑定`9602b30`的SAVER数据面或原始性能数值。

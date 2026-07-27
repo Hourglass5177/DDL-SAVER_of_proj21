@@ -465,3 +465,82 @@ run-mode SSD payload已清理，远端没有活动runner；server shutdown仍记
 和一个semaphore `resource_tracker`警告，不能据此归因为SAVER泄漏。下一步仅做只读调用链
 追踪，确认哪一种有界诊断progress事件能触发cascade且不污染reference/恢复归属；形成新的
 书面Go前不实现第二候选。
+
+## 14. `9602b30`资格闭合与固定吞吐正收益
+
+`9602b30`用scheduler progress请求解除静默barrier自锁后，唯一一次6×4096原生资格通过：
+1536 requested keys全部取得本run成功SSD completion，6个recovery各有4096
+SSD→GPU tokens，逐key`store < load < same-request promotion ≤ complete`闭合。该结果
+只关闭原生资格，不是有效上下文容量边界。
+
+随后在同一4096-token、80-request、seed 42、2/3 RPS固定trace上取得开发期配对：
+
+| fixed point | native | SAVER | 变化 |
+|---|---:|---:|---:|
+| 2 RPS raw throughput | 1.9794 | 1.9823 | +0.15% |
+| 2 RPS SLO goodput | 1.9794 | 1.9823 | +0.15% |
+| 3 RPS raw throughput | 2.9317 | 2.9736 | +1.43% |
+| 3 RPS SLO goodput | 2.2721 | 2.9736 | +30.88% |
+| 3 RPS TTFT p95 | 1331.0 ms | 675.8 ms | -49.23% |
+
+2 RPS是arrival-limited平坦区；3 RPS的native GPU p95已达100%，SLO fraction仅0.775，
+而SAVER仍跟上arrival且SLO fraction为1.0。因此目前可以严格声称：SAVER在一个固定压力
+诊断点跨过native的1秒TTFT SLO，并显著提高该点goodput。不能声称最大可持续边界、稳定
+优于native或由SSD层单独产生全部收益，因为本次只有一次、没有顺序平衡，且SAVER还启用了
+GPU APC。
+
+## 15. 下一结构性短板：搬运放大而非“SSD完全无收益”
+
+SAVER点的真实SSD证据与低效同时存在：
+
+- 2 RPS：4880 external-hit tokens、241 SSD→GPU keys，写/读约1.253/0.720 GB，
+  movement amplification 11.23×；
+- 3 RPS：3104 external-hit tokens、129 SSD→GPU keys，写/读约0.722/0.458 GB，
+  movement amplification 16.26×；
+- external-ready tokens分别为11024/10368，但该指标是CPU primary lookup正命中，
+  不是SSD lookup-positive，不能与external hit直接相减推断SSD损失；
+- store policy accepted约1620次，同时约5056次因
+  `first_request_probation_limit`拒绝，GPU→CPU与SSD admission/实际复用之间存在明显损耗。
+
+这改变了优化问题：当前不是继续堆门禁，也不是证明SSD路径毫无价值，而是减少“为很少的
+最终命中搬运大量KV”的写放大和无效GPU→CPU/SSD工作。实施前必须先沿当前代码逐层区分：
+vLLM主生命周期必需的GPU→CPU offload、SAVER SSD backing写入、策略拒绝、CPU-ready
+lookup、SSD load flight与最终promotion；不能把不同层计数直接相减后误判成某个函数的浪费。
+
+测量工具也要先修：fixed-throughput point的`measurement_valid`必须独立于
+`sustainable/SLO passed`。合法的baseline饱和是有效结果，不能阻止同rate候选；正式
+goodput search继续用`sustainable`判边界。该修复只改变诊断编排和schema，不改变热数据面。
+
+### 15.1 既有3 RPS事件的cohort反事实
+
+不新增实验，直接复核原始scheduler/worker JSONL后得到：
+
+- 2461个GPU→CPU blocks对应194个真实CPU→GPU complete blocks；其中129个有
+  `promotion_gpu_load_completed`归属，故其余65个是CPU primary恢复；
+- 648个`external_ready` blocks仅表示CPU primary lookup正命中，不能替代真实GPU恢复；
+- CPU压力≥0.8的请求中，当前首轮64-block frontier在第16块之后接纳1151个唯一块；
+  后续240个有access、131个有reuse、144个取得SSD backing，48个真实从SSD load；
+- 这48个占本点全部129个SSD load的37.2%。但候选把首owner base缩到16后，第二owner会按
+  factor 4重新扩到64；当前aggregate没有canonical-owner时序，不能判断这些块会丢失、延迟
+  还是被重新接纳。因此这里只能证明风险未排除，不能声称候选必然删除这48个load；
+- 306个backing块中，277个有明确reuse反馈；其余29个只有access、没有reuse，且窗口内0个
+  被load。即使全部安全删除，SSD写上界也只减少9.5%，并受工作负载结束右删失影响。
+
+架构评审因此对立即修改默认数据面给出No-Go。候选一“高压首owner缩窄frontier”缺少
+canonical-owner时序反事实，命中风险尚未排除；候选二“按reuse cohort拆分backing升级”
+只有较小内部写上界，尚无5%端到端
+收益依据。本轮正确动作是保留已经证明3 RPS SLO-goodput正收益的数据面，只修测量合同和
+文档漂移，不为了显示代码量制造新的策略分支。
+
+### 15.2 fixed-throughput测量合同闭合
+
+最终实现将`measurement_valid`与`slo_sustainable`分开：合法饱和点继续固定配对，只有
+arrival、身份/输出、资源、clean commit、物理复用或raw吞吐证据无效才停止。raw的
+request/input/output/total-token throughput和request goodput必须完整、有限、非负；
+声明steady-state后同样完整校验。该门禁同时进入正式point的`passed`，因此非法raw不能
+成为正式边界或performance claim。fixed summary只对有效测量取median，并在聚合层再次
+fail-closed。
+
+参数化覆盖missing/NaN/Inf/negative及正式point反例；最终当前全量为134 passed，静态门禁
+通过，tester和auditor均为`NO-BLOCK`。该修改只修runner分类与证据，不改变SAVER热数据面，
+故不重复已有Qwen3-4B固定点。
