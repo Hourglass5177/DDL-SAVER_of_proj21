@@ -343,9 +343,9 @@ load rejected、foreign promotion或跨请求key均fail-closed。
 coder与tester分别执行同一受影响的三个测试文件，均为`46 passed`；tester另确认compileall
 和`git diff --check`通过。最终独立只读审计为`NO-BLOCK`。这仍只是本地合同资格：尚未进行
 本候选原生复验，完整reference backing manifest也未实现，不能声称完整工作集已backed、
-容量边界、有效上下文倍数或性能收益。代码与本地证据检查点为`61d79c4`；下一步先推送该
-检查点，再决定是否在clean原生worktree复验一次相同fixed-fill8。任一身份、输出、资源、
-server contract或逐key物理链失败立即停止。
+容量边界、有效上下文倍数或性能收益。代码与本地证据检查点为`61d79c4`，文档closeout为
+`2c8b697`，均已推送到`origin/gzy`。下一步只允许在clean原生worktree复验一次相同
+fixed-fill8。任一身份、输出、资源、server contract或逐key物理链失败立即停止。
 
 ## 2. 当前架构
 
@@ -949,8 +949,8 @@ ID envelope修复已经推送并用相同fixed-fill8复验；身份门禁通过�
 `adaptive + deferred`导致所有SSD backing在无成本样本时被拒绝，物理覆盖失败并已停止。
 第一阶段`all + eager`合同骨架之后的CPU完整prefix容量、诊断force-SSD和store-first
 因果门禁已经本地闭合；三个受影响测试文件46项通过，tester复核及auditor
-`NO-BLOCK`，代码检查点为`61d79c4`。当前唯一任务是推送检查点；之后只允许判断是否用
-相同fixed-fill8做一次clean原生资格复验，不增加fillers、probe或seed。覆盖短缺在缺少
+`NO-BLOCK`，代码检查点`61d79c4`与文档closeout `2c8b697`均已推送。当前唯一任务只允许
+用相同fixed-fill8做一次clean原生资格复验，不增加fillers、probe或seed。覆盖短缺在缺少
 最终lookup原因时不能启动边界搜索。
 正式goodput搜索、容量搜索、8192矩阵、完整消融、最终矩阵、顺序平衡和多seed仍冻结。
 

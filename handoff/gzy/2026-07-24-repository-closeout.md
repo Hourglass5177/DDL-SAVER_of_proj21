@@ -1367,3 +1367,9 @@ server contract或逐key物理因果失败立即停止。正式goodput、容量�
 `fix(experiments): 闭合容量诊断物理资格合同`）。提交前后的工作树只包含上述预期文件，
 没有混入未知修改；提交后的纯文档closeout只记录该检查点和推送状态。下一步先推送
 `gzy`，再按同一停止条件决定是否执行一次fixed-fill8原生资格复验。
+
+`61d79c4`及文档closeout `2c8b697`已经推送，`gzy`与`origin/gzy`对齐。当前唯一任务收敛为
+在新的detached clean原生worktree只复验一次相同fixed-fill8；不得增加fillers、probe、
+seed或转入吞吐/容量搜索。原生run开始前仍须记录commit/dirty、GPU、CPU/cgroup、RAM、
+SSD、依赖与模型/tokenizer身份；任一server contract、逐key
+`store < load < promotion ≤ complete`、身份、输出或资源门禁失败立即停止。
