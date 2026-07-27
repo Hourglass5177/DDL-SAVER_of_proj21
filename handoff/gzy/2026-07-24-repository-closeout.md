@@ -1778,3 +1778,39 @@ SLO和重算标尺：先跑默认1024 current一次；只有measurement、arriva
 不得换rate或重跑。candidate必须命中不降、movement至少下降10%，且raw/steady吞吐或
 SLO-goodput至少提高5%；否则整条frontier缩窄吞吐路线No-Go。正式goodput搜索、容量、
 8192、seed、顺序平衡、消融和最终矩阵继续冻结。
+
+### 8 RPS固定A/B结果
+
+新detached clean worktree`/root/proj21-frontier8-9b1b9bd`的13项最小preflight、module
+boundaries和hygiene通过。current/candidate在同一clean`9b1b9bd`各运行一次；配置只差
+output root、port和显式probation=256。两点均80/80、measurement/arrival/identity/output/
+resource/真实CPU→GPU物理复用门禁有效，GPU SM均值79.91%/80.68%，确实进入压力区。
+
+current→candidate：
+
+- raw/steady throughput`7.462074→7.359432`（-1.38%）/
+  `7.656067→7.546469 RPS`（-1.43%）；
+- raw/steady SLO-goodput`4.570520→3.955695`（-13.45%）/
+  `4.651787→4.012047 RPS`（-13.75%），SLO fraction`61.25%→53.75%`；
+- TTFT mean/p95/p99分别恶化10.47%/17.40%/9.93%；
+- external-hit tokens`128→528`，SSD→GPU complete`0→16`；
+- D2H save下降16.57%，总movement下降12.36%，amplification下降78.75%，但SSD write
+  增加25%；
+- SSD backing written/later-loaded keys由`128/27`变为`160/16`，utility
+  `21.09%→10%`；shift/adapt平均TTFT分别恶化21.16%/14.84%。
+
+current的128 external tokens对应1个真实CPU→GPU完成事件和8个load blocks，但来源为
+`cpu_or_ssd_unattributed`，不能归因SSD；candidate只有16 tokens具备明确SSD→GPU完成，
+其余512 tokens来源不可细分。SSD promotion在GPU恢复前多数因
+`resource_wait_cost_unavailable`回退，不是catalog伪命中。状态切换后的可复用覆盖变窄、
+SSD写效用下降及重算/等待只属于与现象一致的解释；utility在工作负载结束时右删失，且没有
+逐请求/逐phase物理来源或重算归因，不能写成已测机制。按预锁定门槛，frontier缩窄路线
+严格`No-Go`：默认1024保持，不实现占用条件化，不追加rate/seed/阈值。
+
+current point/competition SHA256：
+`47d6a816e90810eaff92722e09d70478d56dabe3d4618ba58909a3a8eff8a2f2`/
+`de730af05c247d29e4ef03f04642e0c63fedb4ea68a4a9d2e2f7aeba8359d686`；
+candidate：
+`d6ec8c2e8cd786475cf31f6c702488df5e01efb923fcd1f4df52e690a42a883b`/
+`89c0ea816d38244bdd54e95235fd2edfa271366874863fdb98f010e1cff68504`。
+结束后clean worktree无修改且无活动vLLM/SAVER进程；云端原脏工作树未触碰。

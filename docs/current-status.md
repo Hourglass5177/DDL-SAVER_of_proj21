@@ -1,11 +1,13 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-27，最新数据面代码与原生固定A/B均绑定
-> `0e25171c4805ec93cae588f6c4f40a6c18206c87`。6×4096 SSD资格和既有3 RPS开发期诊断
-> 已完成且不重做；新3.5 RPS单次A/B中，256-token probation提高真实SSD→GPU token并
-> 降低物理移动，但没有提高吞吐或SLO-goodput，按预锁定门槛判定默认值修改`No-Go`。
-> 本轮没有修改热代码或默认值；正式search继续冻结。更早的`5052004f`和`e1345eb`结论
-> 均为历史，不得覆盖当前代码与工件。上一生产代码检查点为`2c50190`；测试重建检查点
+> 最后核对：2026-07-27，最新数据面代码绑定
+> `0e25171c4805ec93cae588f6c4f40a6c18206c87`，最新8 RPS原生固定A/B绑定
+> `9b1b9bd77252310c679ed153130934d4cba3591c`。6×4096 SSD资格和既有3/3.5 RPS开发期诊断
+> 已完成且不重做；8 RPS压力点中，256-token probation虽提高external-hit tokens并降低
+> 物理移动，却使steady throughput下降1.43%、steady SLO-goodput下降13.75%，故整条
+> frontier缩窄路线严格`No-Go`。本轮没有修改热代码或默认值；正式search继续冻结。更早的
+> `5052004f`和`e1345eb`结论均为历史，不得覆盖当前代码与工件。上一生产代码检查点为
+> `2c50190`；测试重建检查点
 > 为`2eb8d81`；本次原生
 > same-boundary正例绑定`c947811`，原生合并资格绑定`db87c70`，场景trace v3代码候选起点
 > 为`15e6b3b`。
@@ -769,6 +771,58 @@ store callback中分别有117/120和124/127处于高压，只有开头三次为
 直接采用更简单的全局256，或在出现明确低占用warm-set损失时实现request/content锁存的
 占用条件化候选。单次8 RPS仍是开发期diagnostic，不能声称正式最大可持续goodput。
 
+## 1.15 8 RPS固定A/B结果与frontier路线No-Go
+
+两个点均在detached clean`9b1b9bd77252310c679ed153130934d4cba3591c`、同一trace、资源、
+arrival、SLO和重算标尺下各完成一次；配置除output root、port及candidate显式probation=256
+外逐字段一致。两点均80/80完成、0失败/请求右删失，`measurement_valid=true`，commit/dirty、
+trace/arrival、request/response、80项输出SHA、20组数值路径、资源及真实CPU→GPU物理复用
+门禁通过。两点均因SLO不持续而`passed=false`，这是本饱和诊断的有效观测，不是测量失败；
+same-boundary在本diagnostic仍为`required=false/available=false`，不新增payload正确性claim。
+
+| 指标 | current 1024 | candidate 256 | candidate变化 |
+|---|---:|---:|---:|
+| raw throughput | 7.462074 RPS | 7.359432 RPS | -1.38% |
+| steady throughput | 7.656067 RPS | 7.546469 RPS | -1.43% |
+| raw SLO-goodput | 4.570520 RPS | 3.955695 RPS | -13.45% |
+| steady SLO-goodput | 4.651787 RPS | 4.012047 RPS | -13.75% |
+| SLO fraction | 61.25% | 53.75% | -7.50百分点 |
+| TTFT mean / p95 / p99 | 874.064 / 1403.579 / 1536.988 ms | 965.607 / 1647.784 / 1689.682 ms | +10.47% / +17.40% / +9.93% |
+| external-hit tokens | 128 | 528 | +312.50% |
+| SSD→GPU complete tokens | 0 | 16 | +16 tokens |
+| GPU→CPU save bytes | 3,715,891,200 | 3,100,114,944 | -16.57% |
+| SSD write bytes | 301,989,888 | 377,487,360 | +25.00% |
+| 总物理移动 | 4,102,815,744 | 3,595,567,104 | -12.36% |
+| movement amplification | 217.375× | 46.1818× | -78.75% |
+
+current的128 external tokens对应1个真实CPU→GPU完成事件、8个load blocks，但
+`reuse_tier=cpu_or_ssd_unattributed`且SSD→GPU complete为0，不能细分其物理来源；这仍不是
+catalog计数。其SSD demote/load已发生，但15个terminal promotion中11个在GPU恢复前因
+`resource_wait_cost_unavailable`回退。candidate完成1 block/16 tokens的明确SSD→GPU恢复；
+其余512 external tokens没有SSD→GPU完成归属，不能宣称来自CPU或SSD。
+
+候选的负收益集中在状态变化后：cold/learn平均TTFT分别只回退2.52%/1.66%，shift/adapt却
+回退21.16%/14.84%。同时SSD written keys从128增至160，观测窗内later-loaded keys从27降至
+16，backing utility从21.09%降至10%。这些观测与状态切换后可复用覆盖变窄、SSD写效用
+下降的解释一致；但utility在工作负载结束时右删失，且没有逐请求/逐phase物理来源或重算
+token归因，不能把覆盖损失、CPU命中来源、重算或迁移等待写成已测机制。
+
+预锁定条件要求命中不降、movement至少下降10%，并且吞吐或SLO-goodput至少提高5%。
+candidate只满足前两项，核心吞吐与goodput反而下降，故全局frontier缩窄路线严格
+`No-Go`。不改默认1024，不实现占用条件化，不尝试其他rate/seed或新阈值；继续冻结正式
+goodput、容量、8192、顺序平衡、完整消融和最终矩阵。
+
+工件：
+
+- current root`/root/autodl-tmp/proj21-frontier8-fixed-9b1b9bd-current-r8/`，
+  point/competition SHA256：
+  `47d6a816e90810eaff92722e09d70478d56dabe3d4618ba58909a3a8eff8a2f2`/
+  `de730af05c247d29e4ef03f04642e0c63fedb4ea68a4a9d2e2f7aeba8359d686`；
+- candidate root`/root/autodl-tmp/proj21-frontier8-fixed-9b1b9bd-prob256-r8/`，
+  point/competition SHA256：
+  `d6ec8c2e8cd786475cf31f6c702488df5e01efb923fcd1f4df52e690a42a883b`/
+  `89c0ea816d38244bdd54e95235fd2edfa271366874863fdb98f010e1cff68504`。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -1291,7 +1345,7 @@ foreign run、binding conflict和失败terminal均为0。该事实闭合本轮sa
 ## 5. 任务演进与当前唯一任务
 
 本节按时间保留历史任务变化；不得把中间段落中的“当前”覆盖后续状态。权威当前任务以
-§1.13和本节末段为准：冻结最新固定A/B原始证据并等待新的书面Go；8192及所有搜索/矩阵
+§1.15和本节末段为准：冻结最新固定A/B原始证据并等待新的书面Go；8192及所有搜索/矩阵
 冻结。
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
@@ -1391,7 +1445,12 @@ candidate均为clean`0e25171`、同trace/资源/arrival/SLO，全部真实性门
 detached clean worktree运行current一次；current真实性门禁通过且点具有饱和信息后，才运行
 candidate一次。任一停止条件触发即冻结工件，不换rate、不重跑、不进入热代码实现。
 
-云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新固定A/B clean worktree为
+§1.15的8 RPS current/candidate现已各完成一次并严格判定frontier缩窄路线`No-Go`。当前
+唯一任务恢复为冻结原始工件、默认1024和本轮结论，完成独立审计与文档检查点；之后等待
+新的结构优化方向，不追加rate、阈值或条件分支。
+
+云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新8 RPS固定A/B clean worktree为
+`/root/proj21-frontier8-9b1b9bd`，上一3.5 RPS fixed A/B worktree为
 `/root/proj21-frontier-0e25171`，更早性能与same-boundary worktree分别为
 `/root/proj21-structural-e1345eb`和
 `/root/proj21-same-boundary-c947811`。本次正例工件为
