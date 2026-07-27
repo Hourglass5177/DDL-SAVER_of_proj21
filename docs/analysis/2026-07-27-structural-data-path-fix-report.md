@@ -306,12 +306,55 @@ SQLite/namespace/run-slab条目事后不可读；所以本run的文件账本为`
    `floor((prompt_tokens-1)/block_tokens)*block_tokens`。Qwen3-4B的2048/4096/8192
    分别报告2032/4080/8176；KV bytes、工作集token和SSD最低payload在发请求前核对，缺失
    contract时有效上下文为`N/A`而非回退到完整prompt长度。
-4. capacity warmup新增认证materialize角色；primary的增量实际selection在请求结束时按
-   可缓存block×KV-group finalize。runner等待这些selected key的本run成功store terminal，
-   再允许recovery。reference使用vLLM正常GPU APC边界并阻断CPU/SSD尾块干扰。
+4. capacity warmup新增认证materialize角色；scheduler requested和primary实际selection
+   分账累计。完整prompt store geometry与APC可复用geometry分离；runner等待完整requested
+   集合的本run成功store terminal，再允许recovery。reference使用vLLM正常GPU APC边界并
+   阻断CPU/SSD尾块干扰。
 
 最终核心集合`120 passed`，module boundaries、repository hygiene、compileall、两个CLI
 help和diff检查通过。tester推动修复cacheable off-by-one、working-set误报、timeout误计和
 正文完整性；auditor推动补齐SAVER专属SSD preflight及固定RPS禁止`phase=all`越级的直接
 回归，最终总评`PASS`。以上仅是本地测量/资格候选，没有原生GPU证据、吞吐提升、有效上下文
 倍数或容量边界结论；正式搜索和矩阵仍冻结。
+
+## 11. `d32dd7d`原生fixed-fill6失败与物化分账修复
+
+云端clean worktree`/root/proj21-bench-d32dd7d`绑定
+`d32dd7da623b9082781a2d06fb1e045f76a3779a`，环境和Qwen3-4B tokenizer身份已记录；同commit
+120项核心测试及静态门禁通过。只运行一次6×4096、CPU requested 0.25 GiB、SSD 4 GiB、
+MLT off的固定资格点。6×4080 cacheable KV约3.36 GiB，preflight通过；没有运行搜索或吞吐。
+
+point在recovery前以`incomplete_store_manifest`失败关闭。raw账本给出直接根因：
+
+- 4096-token materialize的scheduler store geometry为256 blocks，但vLLM APC/recovery
+  上限为`floor((4096-1)/16)=255` blocks即4080 tokens；旧finalizer错误要求selected数量
+  严格等于255，使完整256-key prefix 0也失败；
+- prefix 1–5第二个128-block批次在CPU背压时primary返回`None`，但prefix 1–4相同requested
+  key随后由reference路径获得本run成功SSD completion；不能把primary admission当SSD覆盖；
+- 停止时共有11×128=1408个成功SSD store keys，完整目标6×256=1536，恰缺prefix 5最后
+  128-key异步terminal。旧oracle在其完成前立即fatal，未发送任何recovery。
+
+局部修复把requested、primary-selected与SSD-completed三层分开：final按完整store geometry
+`floor(prompt_tokens/block_tokens)×KV groups`核对requested；primary `None`只保留诊断状态；
+barrier仅在当前run成功`ssd_store_complete.completed_key_ids`覆盖全部requested后放行。
+policy/resource skip、foreign/parse、非法或回退manifest继续fail-closed，pending继续等待。
+APC/recovery仍使用255/4080，不把尾块计为命中。SSD/codec/promotion状态机未改。当前两份
+受影响测试53项、完整核心集合122项、module boundaries、repository hygiene、compileall、
+两个CLI help和diff检查通过；独立auditor最终`PASS`。下一步只提交推送后复验一次相同
+6×4096固定资格，仍失败则立即停止，不运行吞吐。
+
+失败工件：
+
+- `/root/autodl-tmp/proj21-capacity-fixed-d32dd7d-f6/`
+- `competition_metrics.json`：
+  `4b097ac37f99bb34a8c3862ff7913803485bff67882d50aed281f764a76a14f3`
+- `capacity_point.json`：
+  `4db7cba867dd485c8f41d9132d2d85ea54d0799611212b3144e25653ed638421`
+- `run_status.json`：
+  `0c942cac07a071823e8d6a7070a61c13351276b474efd3ccf5fd17feecb34d8a`
+- scheduler raw JSONL：
+  `d8f99fb18209897a0d5f0bfe376a4ae80fbee8d7c001269ae5c646f57da1df38`
+
+run-mode SSD payload已清理，结束后无活动vLLM/SAVER进程；server仍有一个semaphore
+`resource_tracker`清理警告，单列为cleanup caveat。该工件不能产生容量、有效上下文或性能
+结论，修复独立审计闭合前不得复验。

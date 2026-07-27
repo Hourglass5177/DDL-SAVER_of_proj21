@@ -984,8 +984,15 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             failure_code=manifest.failure_code,
             **self._capacity_binding_fields(binding),
             requested_key_ids=list(manifest.requested_key_ids),
+            requested_blocks=len(manifest.requested_key_ids),
+            # ``selected_*`` is retained for older diagnostic readers.  The
+            # explicit primary name makes clear that it is a primary-tier
+            # admission observation, not the set the capacity barrier must
+            # later prove resident on SSD.
             selected_key_ids=list(manifest.selected_key_ids),
             selected_blocks=len(manifest.selected_key_ids),
+            primary_selected_key_ids=list(manifest.selected_key_ids),
+            primary_selected_blocks=len(manifest.selected_key_ids),
         )
 
     def _publish_capacity_store_manifest(
@@ -994,7 +1001,14 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         requested_keys: Collection[OffloadKey],
         primary_result: PrepareStoreOutput | None,
     ) -> None:
-        """Publish the cumulative primary selection for a materialize request."""
+        """Publish cumulative requested and primary-selected materialize keys.
+
+        ``prepare_store`` can legitimately defer primary admission by returning
+        ``None``.  That does not erase the request's materialization geometry:
+        retain the requested keys and let the runner's SSD-completion barrier
+        decide whether the run ever acquired real backing.  In contrast,
+        malformed or non-monotonic key identities remain fail-closed.
+        """
         requested_key_ids = tuple(sorted(_key_id(key) for key in requested_keys))
         selected_key_ids = (
             tuple(sorted(_key_id(key) for key in primary_result.keys_to_store))
@@ -1003,14 +1017,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         existing = self._capacity_store_manifests.get(binding.request_id)
         failure_code = ""
-        if primary_result is None:
-            failure_code = "primary_prepare_store_none"
-        elif not selected_key_ids:
-            # A later prepare_store call can legally add no new keys.  The
-            # first call, however, must establish a real SSD-backed set.
-            if existing is None:
-                failure_code = "primary_prepare_store_selected_no_keys"
-        elif len(set(requested_key_ids)) != len(requested_key_ids):
+        if len(set(requested_key_ids)) != len(requested_key_ids):
             failure_code = "duplicate_requested_store_key"
         elif len(set(selected_key_ids)) != len(selected_key_ids):
             failure_code = "duplicate_selected_store_key"
@@ -1030,13 +1037,22 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 event="capacity_store_manifest_conflict",
             )
             return
-        cumulative_requested = tuple(
-            sorted(set(requested_key_ids) | set(existing.requested_key_ids))
-        ) if existing is not None else requested_key_ids
-        cumulative_selected = tuple(
-            sorted(set(selected_key_ids) | set(existing.selected_key_ids))
-        ) if existing is not None else selected_key_ids
-        if existing is not None and cumulative_selected == existing.selected_key_ids:
+        cumulative_requested = (
+            tuple(sorted(set(requested_key_ids) | set(existing.requested_key_ids)))
+            if existing is not None
+            else requested_key_ids
+        )
+        cumulative_selected = (
+            tuple(sorted(set(selected_key_ids) | set(existing.selected_key_ids)))
+            if existing is not None
+            else selected_key_ids
+        )
+        # A later primary ``None``/empty selection cannot delete already
+        # observed IDs; the cumulative sets intentionally only grow.
+        if existing is not None and (
+            cumulative_requested == existing.requested_key_ids
+            and cumulative_selected == existing.selected_key_ids
+        ):
             return
         manifest = _CapacityStoreManifest(
             request_id=binding.request_id,
@@ -3442,17 +3458,17 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         ):
             manifest = self._capacity_store_manifests[req_id]
             expected_groups = int(self._coordinator.expected_kv_groups)
-            expected_selected_keys = (
-                (capacity_binding.prompt_tokens - 1)
+            expected_requested_keys = (
+                capacity_binding.prompt_tokens
                 // self._saver_hash_block_size
                 * expected_groups
             )
             failure_code = ""
             if (
-                expected_selected_keys <= 0
-                or len(manifest.selected_key_ids) != expected_selected_keys
+                expected_requested_keys <= 0
+                or len(manifest.requested_key_ids) != expected_requested_keys
             ):
-                failure_code = "incomplete_store_manifest"
+                failure_code = "incomplete_requested_store_manifest"
             terminal = _CapacityStoreManifest(
                 request_id=manifest.request_id,
                 requested_key_ids=manifest.requested_key_ids,

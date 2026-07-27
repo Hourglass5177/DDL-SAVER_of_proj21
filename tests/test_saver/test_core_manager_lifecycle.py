@@ -514,7 +514,9 @@ def _bind_capacity_materialize(manager, request_id="capacity:run:p0:materialize"
 
 
 def test_capacity_materialize_manifest_uses_actual_primary_selected_keys(monkeypatch):
-    keys = [_key(61), _key(62)]
+    # 32 tokens / 16-token block * two KV groups: materialization owns all
+    # full prompt blocks (4), unlike APC/recovery's 31-token cacheable edge.
+    keys = [_key(61), _key(62), _key(63), _key(64)]
     manager = _manager(_Primary(8), _Secondary(keys))
     context = _bind_capacity_materialize(manager)
     manager._coordinator.observe_lookup = lambda *_args: None
@@ -565,6 +567,58 @@ def test_capacity_materialize_manifest_uses_actual_primary_selected_keys(monkeyp
             prompt_token_ids_sha256="d" * 64,
             gpu_local_tokens=16,
         )
+
+
+def test_capacity_materialize_manifest_keeps_requested_geometry_when_primary_defers(
+    monkeypatch,
+):
+    # This is the real capacity geometry: 4096 / 16 * one KV group = 256
+    # requested materialization keys.  A deferred primary result is not a
+    # conflict and cannot shrink that target to the selected (empty) set.
+    keys = [_key(seed) for seed in range(256)]
+    manager = _manager(_Primary(256), _Secondary(keys))
+    manager._coordinator.expected_kv_groups = 1
+    assert manager.bind_capacity_probe(
+        request_id="capacity:run:p0:materialize-4096",
+        schema="saver.capacity-boundary.v1",
+        run_nonce="run",
+        prefix_index=0,
+        capacity_role="materialize",
+        prompt_tokens=4096,
+        prompt_token_ids_sha256="e" * 64,
+        gpu_local_tokens=0,
+    )
+    context = ReqContext("capacity:run:p0:materialize-4096")
+    primary_results = iter(
+        [SimpleNamespace(keys_to_store=keys[:128]), None]
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_store",
+        lambda *_args: next(primary_results),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "on_request_finished",
+        lambda *_args: None,
+    )
+
+    manager.prepare_store(keys[:128], context)
+    assert manager.prepare_store(keys[128:], context) is None
+    manifest = manager._capacity_store_manifests[context.req_id]
+    assert len(manifest.requested_key_ids) == 256
+    assert len(manifest.selected_key_ids) == 128
+    assert manager._capacity_probe_bindings[context.req_id].failed_reason == ""
+
+    manager.on_request_finished(context)
+    finalized = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "capacity_store_manifest_finalized"
+    ][-1]
+    assert finalized["success"] is True
+    assert finalized["requested_blocks"] == 256
+    assert finalized["primary_selected_blocks"] == 128
 
 
 @pytest.mark.parametrize("conflict", [False, True])

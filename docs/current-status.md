@@ -437,10 +437,10 @@ queue p95不超过1 ms且p99不超过5 ms，deadline wakeup和总dispatch p99不
 - working-set使用真实tokenizer整数prompt和served-model KV bytes；2032/4080/8176可缓存
   边界、工作集token数、最小payload与SSD可行性进入`workload_contract`，缺合同不再从原始
   prompt长度虚构有效上下文；
-- capacity diagnostic为cold materialize请求认证稳定ID，manager只在该诊断请求上累计
-  primary实际selected keys并在结束时按可缓存block×KV-group发布final manifest。runner
-  仅在final manifest的每个key都有本run成功`ssd_store_complete`后发送recovery；reference
-  复用既有promotion bypass，只接受vLLM正常GPU APC边界，不引入生产逐key热路径判断。
+- capacity diagnostic为cold materialize请求认证稳定ID，manager只在该诊断请求上分别累计
+  scheduler requested keys和primary实际selected keys。runner仅在final requested集合的每个
+  key都有本run成功`ssd_store_complete`后发送recovery；reference复用既有promotion bypass，
+  只接受vLLM正常GPU APC边界，不引入生产逐key热路径判断。
 
 当前最终核心集合为`120 passed`，module boundaries、repository hygiene、compileall、
 两个关键CLI help和`git diff --check`全部通过。独立tester指出的cacheable off-by-one、
@@ -450,6 +450,21 @@ SAVER专属SSD preflight调用层和`phase=all`越级拒绝的直接回归，最
 下一步只允许提交该本地测量检查点，并在clean原生环境先跑一个SSD可容纳的固定working-set
 资格。该资格失败立即停止；通过后才可跑预先锁定的极少量固定RPS点，仍不得启动正式搜索
 或矩阵。当前没有吞吐提升、有效上下文倍数或容量边界的原生新结论。
+
+`d32dd7d`推送后建立clean worktree`/root/proj21-bench-d32dd7d`，云端同commit 120项核心
+测试和静态门禁通过。随后只运行一个SSD可容纳的6×4096固定资格点，没有搜索。point在
+recovery前以`incomplete_store_manifest`失败关闭：4096-token materialize实际分两批暴露
+256个完整store blocks，而旧finalizer错误按APC的255-block/4080-token可复用边界验收；
+prefix 1–5第二批primary还会在CPU背压时返回`None`，旧合同又过早记录conflict。
+
+原始工件证明这不是可以忽略的半量store：已完成11×128个SSD store，目标为6×256，barrier
+停止时恰缺最后128个异步terminal，未发送任何recovery。修复候选因此把三层分账：
+scheduler requested集合定义完整物化目标，primary-selected只作诊断，当前run成功
+`ssd_store_complete.completed_key_ids`才是SSD覆盖权威；4096 store目标为256，APC/recovery
+边界仍为255/4080。primary `None`不再提前接受或拒绝，而由barrier等待完整requested覆盖，
+缺失到deadline仍失败。该修复不改SSD/codec/promotion状态机；53项受影响聚焦和122项完整
+核心测试、全部静态门禁通过，独立auditor最终`PASS`。下一步只提交推送该局部修复，再用
+相同6×4096固定资格复验原失败命令一次；若仍失败立即停止，不运行吞吐。
 
 ## 2. 当前架构
 

@@ -646,7 +646,16 @@ def test_working_set_ssd_fit_limit_is_saver_only(connector_mode):
     )
 
 
-def _capacity_manifest(prefix_index, key, *, finalized=False):
+def _capacity_manifest(
+    prefix_index,
+    key,
+    *,
+    finalized=False,
+    requested_key_ids=None,
+    selected_key_ids=None,
+):
+    requested = list([key] if requested_key_ids is None else requested_key_ids)
+    selected = list([key] if selected_key_ids is None else selected_key_ids)
     return {
         "event": (
             "capacity_store_manifest_finalized"
@@ -659,8 +668,12 @@ def _capacity_manifest(prefix_index, key, *, finalized=False):
         "evidence_contract": "saver.capacity-boundary.v1",
         "capacity_role": "materialize",
         "prefix_index": prefix_index,
-        "selected_key_ids": [key],
-        "selected_blocks": 1,
+        "requested_key_ids": requested,
+        "requested_blocks": len(requested),
+        "selected_key_ids": selected,
+        "selected_blocks": len(selected),
+        "primary_selected_key_ids": selected,
+        "primary_selected_blocks": len(selected),
     }
 
 
@@ -692,7 +705,81 @@ def test_capacity_store_barrier_requires_manifest_store_coverage():
         expected_prefix_count=2,
     )
     assert ready["ready"] is True
-    assert ready["completed_selected_key_count"] == 2
+    assert ready["completed_requested_key_count"] == 2
+
+
+def test_capacity_store_barrier_targets_full_requested_geometry_not_primary_selection():
+    # A primary admission may keep only one of the two requested keys.  It is
+    # not enough to see its 128/256-style selected half: recovery is released
+    # only after every requested key has a current-run SSD completion.
+    requested = ["key-a", "key-b"]
+    events = [
+        _capacity_manifest(
+            0,
+            "key-a",
+            requested_key_ids=requested,
+            selected_key_ids=["key-a"],
+        ),
+        _capacity_manifest(
+            0,
+            "key-a",
+            finalized=True,
+            requested_key_ids=requested,
+            selected_key_ids=["key-a"],
+        ),
+        _ssd_store_event(completed=("key-a",), pending=("key-b",)),
+    ]
+    waiting = saver_bench._capacity_store_manifest_status(
+        {"events": events, "parse_errors": [], "foreign_events": []},
+        run_nonce="nonce",
+        expected_prefix_count=1,
+    )
+    assert waiting["ready"] is False
+    assert waiting["missing_key_ids"] == ["key-b"]
+    assert waiting["manifest_requested_key_count"] == 2
+    assert waiting["manifest_selected_key_count"] == 1
+
+    completed = saver_bench._capacity_store_manifest_status(
+        {
+            "events": [*events, _ssd_store_event(completed=("key-b",))],
+            "parse_errors": [],
+            "foreign_events": [],
+        },
+        run_nonce="nonce",
+        expected_prefix_count=1,
+    )
+    assert completed["ready"] is True
+    assert completed["completed_requested_key_count"] == 2
+    assert completed["completed_selected_key_count"] == 1
+
+    policy_skipped = saver_bench._capacity_store_manifest_status(
+        {
+            "events": [*events, _ssd_store_event(policy=("key-b",))],
+            "parse_errors": [],
+            "foreign_events": [],
+        },
+        run_nonce="nonce",
+        expected_prefix_count=1,
+    )
+    assert policy_skipped == {
+        "ready": False,
+        "fatal_reason": "ssd_store_policy_skipped",
+    }
+
+    inconsistent_primary_count = copy.deepcopy(events)
+    inconsistent_primary_count[0]["primary_selected_blocks"] = 2
+    assert saver_bench._capacity_store_manifest_status(
+        {
+            "events": inconsistent_primary_count,
+            "parse_errors": [],
+            "foreign_events": [],
+        },
+        run_nonce="nonce",
+        expected_prefix_count=1,
+    ) == {
+        "ready": False,
+        "fatal_reason": "invalid_capacity_store_selection",
+    }
 
     bad_cases = [
         (

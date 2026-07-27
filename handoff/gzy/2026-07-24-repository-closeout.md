@@ -1462,8 +1462,8 @@ goodput/容量搜索、完整矩阵、多seed、顺序平衡和完整消融继�
 - exact replay v3的完整SSE/usage/正文SHA/right-censor和实际dispatch吞吐窗口；
 - 固定RPS诊断（无搜索、首失败停止）及严格arrival分位门禁；
 - 2032/4080/8176 cacheable geometry、KV byte/SSD preflight和fail-closed working-set汇总；
-- capacity materialize认证、增量/最终selected-key manifest、store-first barrier，以及
-  reference只使用正常GPU APC边界。
+- capacity materialize认证、requested/primary-selected分账manifest、store-first barrier，
+  以及reference只使用正常GPU APC边界。
 
 最终核心集合为`120 passed`；module boundaries、repository hygiene、compileall、两个关键
 CLI help和`git diff --check`通过。tester推动修复4096/4080 off-by-one、有效上下文误用完整
@@ -1474,3 +1474,28 @@ prompt、timeout误计failed和正文工件缺失。auditor又定位两个直接
 下一步更新commit/dirty后提交推送；随后clean原生环境先跑一个SSD可容纳的固定working-set
 资格。失败立即停止，成功才进入预锁定的少量固定RPS点。正式goodput/容量搜索、完整矩阵、
 顺序平衡、多seed和完整消融继续冻结。当前没有新的原生吞吐提升或有效上下文倍数结论。
+
+### `d32dd7d` fixed-fill6原生失败与局部修复
+
+本地检查点已提交推送为`d32dd7da623b9082781a2d06fb1e045f76a3779a`；HEAD、`gzy`和
+`origin/gzy`当时对齐且工作树干净。云端从origin fetch后建立detached clean worktree
+`/root/proj21-bench-d32dd7d`，没有触碰`5a1727a`脏原树。环境仍为RTX 4090 24 GiB、
+driver 595.58.03、12 CPU quota、90 GiB memory cgroup、vLLM 0.23.0、torch
+2.11.0+cu130及既有Qwen3-4B snapshot；同commit 120项核心测试和静态门禁通过。
+
+只运行一个6×4096、SSD 4 GiB固定capacity-boundary资格，没有搜索。它在recovery前因
+`incomplete_store_manifest`失败并停止：materialize store完整边界是256 blocks，旧代码却
+误用APC/recovery的255 blocks；prefix 1–5第二批primary `None`又被过早视为conflict。
+raw账本已有11×128成功SSD store，完整requested目标为6×256，停止时恰缺最后128-key异步
+terminal；没有任何recovery或吞吐点。
+
+当前未提交局部修复分别累计scheduler requested与primary-selected，final按
+`prompt_tokens//block×KV groups`验完整requested，barrier只用当前run SSD
+`completed_key_ids`覆盖requested全集后放行。primary `None`不会假阳性：未被后续成功store
+覆盖的key仍等待至超时失败。APC/recovery继续使用4080，SSD/codec/promotion状态机未改。
+两份受影响测试53项、完整核心集合122项及全部静态门禁通过，独立auditor最终`PASS`。下一步
+只提交推送后复验一次相同6×4096固定资格；若仍失败立即停止，不运行吞吐。正式goodput/
+容量搜索、完整矩阵、多seed和完整消融继续冻结。
+
+失败工件与SHA见
+[`2026-07-27-structural-data-path-fix-report.md`](../../docs/analysis/2026-07-27-structural-data-path-fix-report.md#11-d32dd7d原生fixed-fill6失败与物化分账修复)。

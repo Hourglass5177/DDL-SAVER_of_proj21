@@ -3177,21 +3177,35 @@ def _capacity_store_manifest_status(
     if raw_metrics.get("foreign_events"):
         return {"ready": False, "fatal_reason": "raw_metrics_foreign_event"}
 
-    manifests: dict[int, tuple[str, ...]] = {}
-    finalized_manifests: dict[int, tuple[str, ...]] = {}
+    # A primary-tier admission decision is only an observation.  Capacity
+    # recovery must wait for the complete materialization request geometry to
+    # reach SSD, so keep its requested and primary-selected sets separate.
+    requested_manifests: dict[int, tuple[str, ...]] = {}
+    selected_manifests: dict[int, tuple[str, ...]] = {}
+    finalized_requested_manifests: dict[int, tuple[str, ...]] = {}
+    finalized_selected_manifests: dict[int, tuple[str, ...]] = {}
     completed_key_ids: set[str] = set()
     policy_skipped_key_ids: set[str] = set()
     resource_skipped_key_ids: set[str] = set()
     skipped_existing_key_ids: set[str] = set()
     skipped_pending_key_ids: set[str] = set()
 
-    def strict_key_ids(event: dict[str, Any], field: str) -> set[str]:
+    def strict_key_ids(
+        event: dict[str, Any],
+        field: str,
+        *,
+        allow_empty: bool = False,
+    ) -> tuple[str, ...]:
         values = event.get(field)
         if not isinstance(values, list) or any(
             not isinstance(value, str) or not value for value in values
         ):
             raise ValueError(f"{event.get('event')} has invalid {field}")
-        return set(values)
+        if not allow_empty and not values:
+            raise ValueError(f"{event.get('event')} has empty {field}")
+        if len(set(values)) != len(values):
+            raise ValueError(f"{event.get('event')} has duplicate {field}")
+        return tuple(sorted(values))
 
     try:
         for event in events:
@@ -3233,31 +3247,74 @@ def _capacity_store_manifest_status(
                         "ready": False,
                         "fatal_reason": "invalid_capacity_store_manifest",
                     }
-                selected = strict_key_ids(event, "selected_key_ids")
+                requested = strict_key_ids(event, "requested_key_ids")
+                selected = strict_key_ids(
+                    event,
+                    "selected_key_ids",
+                    allow_empty=True,
+                )
+                primary_selected = strict_key_ids(
+                    event,
+                    "primary_selected_key_ids",
+                    allow_empty=True,
+                ) if "primary_selected_key_ids" in event else selected
+                requested_blocks = event.get("requested_blocks")
                 selected_blocks = event.get("selected_blocks")
-                if not selected or selected_blocks != len(selected):
+                primary_selected_blocks = event.get(
+                    "primary_selected_blocks",
+                    selected_blocks,
+                )
+                if (
+                    requested_blocks != len(requested)
+                    or selected_blocks != len(selected)
+                    or primary_selected_blocks != len(primary_selected)
+                    or tuple(primary_selected) != tuple(selected)
+                    or not set(selected).issubset(requested)
+                ):
                     return {
                         "ready": False,
                         "fatal_reason": "invalid_capacity_store_selection",
                     }
-                prior = manifests.get(prefix_index)
-                selected_tuple = tuple(sorted(selected))
-                if prior is not None and not set(prior).issubset(selected):
+                prior_requested = requested_manifests.get(prefix_index)
+                prior_selected = selected_manifests.get(prefix_index)
+                if (
+                    prior_requested is not None
+                    and not set(prior_requested).issubset(requested)
+                ) or (
+                    prior_selected is not None
+                    and not set(prior_selected).issubset(selected)
+                ):
                     return {
                         "ready": False,
                         "fatal_reason": "conflicting_capacity_store_manifest",
                     }
-                manifests[prefix_index] = selected_tuple
+                requested_manifests[prefix_index] = requested
+                selected_manifests[prefix_index] = selected
                 if name == "capacity_store_manifest_finalized":
-                    prior_final = finalized_manifests.get(prefix_index)
-                    if prior_final is not None and prior_final != selected_tuple:
+                    prior_final_requested = finalized_requested_manifests.get(
+                        prefix_index
+                    )
+                    prior_final_selected = finalized_selected_manifests.get(
+                        prefix_index
+                    )
+                    if (
+                        (
+                            prior_final_requested is not None
+                            and prior_final_requested != requested
+                        )
+                        or (
+                            prior_final_selected is not None
+                            and prior_final_selected != selected
+                        )
+                    ):
                         return {
                             "ready": False,
                             "fatal_reason": (
                                 "conflicting_capacity_store_manifest_final"
                             ),
                         }
-                    finalized_manifests[prefix_index] = selected_tuple
+                    finalized_requested_manifests[prefix_index] = requested
+                    finalized_selected_manifests[prefix_index] = selected
             elif name == "capacity_scheduler_boundary_observed":
                 if (
                     event.get("run_nonce") == run_nonce
@@ -3283,64 +3340,90 @@ def _capacity_store_manifest_status(
                         ),
                     }
                 completed_key_ids.update(
-                    strict_key_ids(event, "completed_key_ids")
+                    strict_key_ids(
+                        event,
+                        "completed_key_ids",
+                        allow_empty=True,
+                    )
                 )
                 policy_skipped_key_ids.update(
-                    strict_key_ids(event, "policy_skipped_key_ids")
+                    strict_key_ids(
+                        event,
+                        "policy_skipped_key_ids",
+                        allow_empty=True,
+                    )
                 )
                 resource_skipped_key_ids.update(
-                    strict_key_ids(event, "resource_skipped_key_ids")
+                    strict_key_ids(
+                        event,
+                        "resource_skipped_key_ids",
+                        allow_empty=True,
+                    )
                 )
                 skipped_existing_key_ids.update(
-                    strict_key_ids(event, "skipped_existing_key_ids")
+                    strict_key_ids(
+                        event,
+                        "skipped_existing_key_ids",
+                        allow_empty=True,
+                    )
                 )
                 skipped_pending_key_ids.update(
-                    strict_key_ids(event, "skipped_pending_key_ids")
+                    strict_key_ids(
+                        event,
+                        "skipped_pending_key_ids",
+                        allow_empty=True,
+                    )
                 )
     except ValueError as exc:
         return {"ready": False, "fatal_reason": str(exc)}
 
     expected_indices = set(range(expected_prefix_count))
-    unexpected_indices = set(manifests) - expected_indices
+    unexpected_indices = set(requested_manifests) - expected_indices
     if unexpected_indices:
         return {
             "ready": False,
             "fatal_reason": "unexpected_capacity_store_manifest_prefix",
             "unexpected_prefix_indices": sorted(unexpected_indices),
         }
-    if set(manifests) != expected_indices:
+    if set(requested_manifests) != expected_indices:
         return {
             "ready": False,
             "fatal_reason": "",
-            "missing_prefix_indices": sorted(expected_indices - set(manifests)),
+            "missing_prefix_indices": sorted(
+                expected_indices - set(requested_manifests)
+            ),
         }
-    if set(finalized_manifests) != expected_indices:
+    if set(finalized_requested_manifests) != expected_indices:
         return {
             "ready": False,
             "fatal_reason": "",
             "missing_finalized_prefix_indices": sorted(
-                expected_indices - set(finalized_manifests)
+                expected_indices - set(finalized_requested_manifests)
             ),
         }
     if any(
-        manifests[index] != finalized_manifests[index]
+        requested_manifests[index] != finalized_requested_manifests[index]
+        or selected_manifests[index] != finalized_selected_manifests[index]
         for index in expected_indices
     ):
         return {
             "ready": False,
             "fatal_reason": "capacity_store_manifest_changed_after_final",
         }
+    requested_key_ids = {
+        key_id for keys in requested_manifests.values() for key_id in keys
+    }
     selected_key_ids = {
-        key_id for keys in manifests.values() for key_id in keys
+        key_id for keys in selected_manifests.values() for key_id in keys
     }
     for reason, skipped in (
         ("ssd_store_policy_skipped", policy_skipped_key_ids),
         ("ssd_store_resource_skipped", resource_skipped_key_ids),
     ):
-        if selected_key_ids & skipped:
+        if requested_key_ids & skipped:
             return {"ready": False, "fatal_reason": reason}
     unresolved_existing = (
-        selected_key_ids & skipped_existing_key_ids
+        requested_key_ids & skipped_existing_key_ids
     ) - completed_key_ids
     if unresolved_existing:
         return {
@@ -3349,15 +3432,20 @@ def _capacity_store_manifest_status(
         }
     # skipped_pending is not a terminal: keep waiting until a later complete
     # covers the key or the barrier's immutable deadline expires.
-    missing_key_ids = sorted(selected_key_ids - completed_key_ids)
+    missing_key_ids = sorted(requested_key_ids - completed_key_ids)
     return {
         "ready": not missing_key_ids,
         "fatal_reason": "",
         "missing_prefix_indices": [],
         "missing_key_ids": missing_key_ids,
-        "manifest_prefix_count": len(manifests),
+        "manifest_prefix_count": len(requested_manifests),
+        "manifest_requested_key_count": len(requested_key_ids),
         "manifest_selected_key_count": len(selected_key_ids),
-        "completed_selected_key_count": len(selected_key_ids) - len(missing_key_ids),
+        "completed_requested_key_count": len(requested_key_ids)
+        - len(missing_key_ids),
+        "completed_selected_key_count": len(
+            selected_key_ids & completed_key_ids
+        ),
     }
 
 
@@ -3369,7 +3457,7 @@ async def _wait_for_capacity_store_manifest(
     timeout_s: float = 30.0,
     poll_interval_s: float = 0.05,
 ) -> dict[str, Any]:
-    """Wait only for current-run, selected-key SSD store completion evidence."""
+    """Wait only for current-run, requested-key SSD store completion evidence."""
     if timeout_s < 0.0 or poll_interval_s <= 0.0:
         raise ValueError("capacity store barrier timeout and poll interval are invalid")
     deadline = time.monotonic() + timeout_s
