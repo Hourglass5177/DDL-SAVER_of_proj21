@@ -241,3 +241,54 @@ coder和独立tester均执行
 结果各为`46 passed`；tester另复核compileall与`git diff --check`通过。最终独立只读审计
 结论为`NO-BLOCK`。本结果不包含原生GPU/vLLM复验，也没有完整reference backing manifest；
 因此不能据此产生完整工作集backing、容量边界、有效上下文倍数、吞吐或性能收益结论。
+
+## 9. 第二阶段原生fixed-fill8失败与新设计阻断
+
+`5f4e1bfa1931a949c26bf39b1aed5c6df03cfcb2`在新的detached clean worktree
+`/root/proj21-capacity-5f4e1bf`完成原生46项聚焦和静态门禁后，只运行一次与历史相同的
+8×4096 fixed诊断。新CPU/force/server合同全部生效并通过：requested 0.25 GiB自动提升为
+effective/minimum 0.61962890625 GiB，bfloat16 geometry为147456 B/token、256 reference
+blocks和282 reserved blocks，effective eager/all/diagnostic/force-SSD均可审计。
+
+本次首次取得真实逐key SSD恢复：recovery 2–7各4096 tokens，合计24576 SSD tokens，全部
+满足唯一严格`store < load < 同request promotion ≤ capacity complete`；另有reference 0
+从CPU恢复16 tokens，所以aggregate external为24592。oracle没有被aggregate噪声骗过：
+recovery 0/1各为0，point保持`invalid_measurement`和`physical_coverage=false`。
+
+原始事件进一步证明三个新的资格设计阻断：
+
+1. 发布顺序未闭合：18个store terminal中的最后三个晚于recovery 0 boundary，其中最后两个也晚于
+   recovery 1 boundary；首个SSD load更晚。workload只用固定0.5秒延迟，没有expected
+   working-set key的store terminal、index或文件静默屏障，只能证明恢复阶段与全局后台
+   发布重叠。晚事件也可能包含miss后的重新store；缺少逐key归属时，不能把前两个miss
+   确定归因于发布竞态或容量；
+2. 物理几何：当前identity记录下4096-token prefix payload约0.5625 GiB，8份约4.5 GiB；
+   4 GiB无法同时容纳。事件账本为2276 completed store blocks、1536 load blocks、456
+   evictions；SSD读写指标分别与store/load payload和一致。按key事件时间重放后的终态为
+   1820 records，以2,359,356 B/record计为4,294,027,920 B，低于4 GiB 939,376 B，证明
+   运行在SSD上限附近；但缺最终lookup reason/完整manifest时仍不能产生
+   `capacity_exhausted`；
+3. reference边界：上游vLLM对4096 tokens按`num_tokens-1`和16-token block对齐，正常
+   GPU-local上限为4080。reference 0的尾部16 tokens来自CPU并触发显式
+   `external_load_on_reference`；其余reference也只报告4080。必须先定义reference按正常
+   可缓存边界验收还是隔离外部层，不能为了通过而删除fail-closed断言。
+
+run-mode SSD payload按既有`retain=false`清理，导致`MANIFEST.sha256`中5个SSD
+SQLite/namespace/run-slab条目事后不可读；所以本run的文件账本为`N/A`。owned mmap清理文件
+记录1个mmap删除成功，远端无活动runner；vLLM内部force-kill与一个semaphore
+`resource_tracker`警告继续作为cleanup caveat。按停止条件未重跑、未调整fillers、未运行
+吞吐、容量搜索或其他实验。
+
+主要工件：
+
+- `/root/autodl-tmp/proj21-capacity-fixed-5f4e1bf-f8/`
+- `competition_metrics.json`：
+  `56e8cf85f3229f90b7e6946822c55d763c42f8d0605e7efc9b6a6972223054c1`
+- `capacity_point.json`：
+  `97bf5e456641e0ad6882da3d095578fa374ef78b1957fc709e5d4896d5b59ba0`
+- `single_result.json`：
+  `ca6d85f61969dd9e376304cae02677965938d3cf4623b77187d3f8c46a2e6e71`
+- scheduler raw JSONL：
+  `2aa456fc03436865ef76c61fec0633d16345dcfe1af182ddf5563032806e06b0`
+- request samples：
+  `585fb239166871c70439dad9a8aa3e55d1713eda5e394a80740c2b909869fc3c`

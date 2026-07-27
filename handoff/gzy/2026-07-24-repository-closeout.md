@@ -1373,3 +1373,59 @@ server contract或逐key物理因果失败立即停止。正式goodput、容量�
 seed或转入吞吐/容量搜索。原生run开始前仍须记录commit/dirty、GPU、CPU/cgroup、RAM、
 SSD、依赖与模型/tokenizer身份；任一server contract、逐key
 `store < load < promotion ≤ complete`、身份、输出或资源门禁失败立即停止。
+
+### `5f4e1bf`原生fixed-fill8失败关闭
+
+远端从GitLab fetch后建立新的detached clean worktree
+`/root/proj21-capacity-5f4e1bf`，没有触碰仍在`5a1727a`且有未知修改的原工作树。环境为
+RTX 4090 24 GiB、driver 595.58.03、12 CPU quota、90 GiB memory cgroup、vLLM 0.23.0、
+torch 2.11.0+cu130和既有Qwen3-4B snapshot。三个受影响测试文件原生`46 passed`，
+module boundaries、repository hygiene及clean status通过。
+
+只运行一次同8×4096、CPU requested 0.25 GiB、SSD 4 GiB、MLT off、seed 42 fixed点。
+server contract全部通过：CPU effective/minimum 0.61962890625 GiB，local HF bfloat16
+geometry 147456 B/token，256 reference/282 reserved blocks，effective
+eager/all/diagnostic/force-SSD。请求/响应身份、prompt/output SHA、资源和commit/dirty通过。
+
+point仍正确为`invalid_measurement`并立即停止：
+
+- recovery 0/1 external为0；recovery 2–7各4096 SSD tokens并通过唯一严格逐key
+  `store < load < 同request promotion ≤ capacity complete`；
+- reference 0另有CPU 16 tokens，故aggregate external
+  `24592 = 16 + 6×4096`，没有被误当8/8覆盖；
+- raw账本为18个成功store terminal、2276 completed blocks、5,369,757,696 B；6个成功
+  load、1536 blocks、3,623,878,656 B；456个成功eviction、1,075,866,336 B。
+  SSD读写指标分别与store/load completed payload和一致；按key事件重放终态为1820
+  records，即4,294,027,920 B，低于4 GiB 939,376 B；
+- recovery 0 boundary早于最后三个store terminal，recovery 1 boundary仍早于最后两个；
+  workload只有固定0.5秒等待，没有expected-key store quiescence。该事实只证明恢复与
+  全局后台发布重叠；晚事件可能包含miss后的重新store，缺少逐key归属时不能把前两个miss
+  确定归因于发布竞态或容量；
+- 8个4096-token Qwen3-4B prefix payload约4.5 GiB，4 GiB不能同时完整resident；
+- vLLM正常把4096 prompt的APC上限按`num_tokens-1`及16-token block对齐为4080。
+  reference 0尾部CPU 16触发现有`external_load_on_reference`；后续必须先明确reference
+  cacheable边界/隔离语义，不能直接删门禁。
+
+runner按`retain=false`删除run-mode SSD payload，导致manifest中的5个SQLite/namespace/
+run-slab条目事后不可读取；文件账本为`N/A`，不得声称完整reconciliation。owned shared
+mmap记录删除成功，远端无活动vLLM/SAVER进程；server log的vLLM内部force-kill和一个
+semaphore `resource_tracker`警告单列为cleanup caveat。SSH已关闭。
+
+工件与SHA：
+
+- `/root/autodl-tmp/proj21-capacity-fixed-5f4e1bf-f8/`
+- `competition_metrics.json`
+  `56e8cf85f3229f90b7e6946822c55d763c42f8d0605e7efc9b6a6972223054c1`
+- `capacity_point.json`
+  `97bf5e456641e0ad6882da3d095578fa374ef78b1957fc709e5d4896d5b59ba0`
+- `single_result.json`
+  `ca6d85f61969dd9e376304cae02677965938d3cf4623b77187d3f8c46a2e6e71`
+- scheduler raw JSONL
+  `2aa456fc03436865ef76c61fec0633d16345dcfe1af182ddf5563032806e06b0`
+- request samples
+  `585fb239166871c70439dad9a8aa3e55d1713eda5e394a80740c2b909869fc3c`
+
+当前唯一任务是冻结该失败证据并等待新的明确设计/实现指令。若继续，先本地闭合完整
+expected-key store barrier、与vLLM 4080正常APC边界一致的reference合同，以及SSD可容纳的
+资格几何；三者未闭合前不得再次上云。正式goodput、容量搜索、8192、完整消融和最终矩阵
+继续冻结。

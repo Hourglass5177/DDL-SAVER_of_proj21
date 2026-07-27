@@ -347,6 +347,49 @@ coder与tester分别执行同一受影响的三个测试文件，均为`46 passe
 `2c8b697`，均已推送到`origin/gzy`。下一步只允许在clean原生worktree复验一次相同
 fixed-fill8。任一身份、输出、资源、server contract或逐key物理链失败立即停止。
 
+2026-07-27原生fixed-fill8已严格只运行一次并按门禁停止。远端从GitLab fetch后建立
+detached clean worktree`/root/proj21-capacity-5f4e1bf`，绑定
+`5f4e1bfa1931a949c26bf39b1aed5c6df03cfcb2`；RTX 4090 24 GiB、driver 595.58.03、
+12 CPU quota、90 GiB memory cgroup、vLLM 0.23.0、torch 2.11.0+cu130和Qwen3-4B
+snapshot身份通过。原生三个受影响测试文件为`46 passed`，module boundaries、repository
+hygiene和clean worktree通过。
+
+同一8×4096、requested CPU 0.25 GiB、SSD 4 GiB、MLT off、seed 42单点正确启用新合同：
+server contract全部通过，CPU effective/minimum为`0.61962890625 GiB`，geometry为本地
+HuggingFace bfloat16、147456 B/token、256 reference blocks和282 reserved blocks；
+effective `eager + all + diagnostic + force-SSD`与caller requested值均有记录。输出、请求
+身份、prompt/output SHA和资源门禁通过。
+
+但point正确fail-closed为`invalid_measurement`，故没有继续任何实验：
+
+- aggregate `external_hit_tokens=24592`，逐请求拆分为reference 0的一块CPU 16 tokens，加
+  recovery 2–7各4096 SSD tokens；recovery 0和1均为0，物理覆盖不是8/8；
+- 6个实际SSD恢复各256 keys均有唯一严格
+  `store < load < 同request promotion ≤ capacity complete`，无foreign、rejected或失败
+  SSD事件；这只证明6条链，不能用aggregate替代缺失的两条；
+- raw账本为18个成功store terminal（2276 completed blocks、5,369,757,696 B）、6个成功
+  load（1536 blocks、3,623,878,656 B）和456个成功eviction（1,075,866,336 B）；
+  SSD读写指标分别与store/load completed payload字节和一致。按key事件时间重放后的终态为
+  1820 records，以每record 2,359,356 B计为4,294,027,920 B，低于4 GiB 939,376 B；
+- recovery 0到达时最后三个、recovery 1到达时最后两个store terminal尚未完成。当前
+  workload只有固定0.5秒等待，没有完整expected-key store quiescence/barrier，因此存在
+  未闭合的全局后台发布重叠；但缺少expected-key到store terminal归属，晚事件也可能包含
+  miss后的重新store，不能把recovery 0/1的miss确定归因于发布竞态或容量；
+- Qwen3-4B单个4096-token prefix payload约0.5625 GiB，8份约4.5 GiB，4 GiB SSD本就
+  无法同时完整resident。该事实解释容量压力，但当前缺最终lookup原因和完整manifest，
+  仍不得标记`capacity_exhausted`或形成context factor；
+- vLLM对4096-token请求正常将最大APC命中限制为`num_tokens-1`再按16对齐，即4080。
+  reference 0另从CPU恢复尾部16 tokens，被现有显式reference合同标为
+  `external_load_on_reference`；其他reference也只报告4080 GPU-local。后续设计必须明确
+  “GPU reference”是按vLLM可缓存边界还是要求隔离外部层，不能为过门禁直接放宽oracle。
+
+runner删除了未设置retain的run-mode SSD目录；保留工件的哈希可复核，但`MANIFEST.sha256`
+中5个已清理SQLite/namespace/run-slab条目无法事后读取，因此SQLite/文件账本为`N/A`，
+不能声称完整文件reconciliation。shared mmap cleanup记录1个owned mmap已删除且无错误，
+远端无活动vLLM/SAVER进程；server log仍有vLLM内部force-kill一个remaining process和
+`resource_tracker`一个semaphore警告，按既有纪律单列cleanup caveat，不归因为SAVER泄漏。
+SSH已关闭。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -949,9 +992,12 @@ ID envelope修复已经推送并用相同fixed-fill8复验；身份门禁通过�
 `adaptive + deferred`导致所有SSD backing在无成本样本时被拒绝，物理覆盖失败并已停止。
 第一阶段`all + eager`合同骨架之后的CPU完整prefix容量、诊断force-SSD和store-first
 因果门禁已经本地闭合；三个受影响测试文件46项通过，tester复核及auditor
-`NO-BLOCK`，代码检查点`61d79c4`与文档closeout `2c8b697`均已推送。当前唯一任务只允许
-用相同fixed-fill8做一次clean原生资格复验，不增加fillers、probe或seed。覆盖短缺在缺少
-最终lookup原因时不能启动边界搜索。
+`NO-BLOCK`，代码检查点`61d79c4`与文档closeout `2c8b697`均已推送。随后唯一一次
+fixed-fill8原生资格复验已按§1.6记录并失败关闭，没有重跑。当前唯一任务恢复为冻结失败
+证据并等待新的明确设计/实现指令；若继续，必须先本地设计expected-key store quiescence
+barrier、与vLLM正常4080 APC边界一致的reference合同，以及4 GiB无法容纳8×4096完整工作集
+的可行资格几何。三者未闭合前不得再次原生运行；覆盖短缺在缺少最终lookup原因时不能启动
+边界搜索。
 正式goodput搜索、容量搜索、8192矩阵、完整消融、最终矩阵、顺序平衡和多seed仍冻结。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；本轮性能clean worktree为
