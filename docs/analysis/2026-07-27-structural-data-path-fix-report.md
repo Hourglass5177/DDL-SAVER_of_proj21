@@ -391,3 +391,35 @@ materialize/reference驻留；不得降低requested覆盖合同。相同物理�
 
 run-mode SSD payload已清理，结束后无活动vLLM/SAVER进程，数据盘约余25 GiB；一个semaphore
 `resource_tracker`警告继续单列为cleanup caveat。SSH控制连接已关闭。
+
+## 12. capacity staging逐prefix隔离候选
+
+对`be43a51`的1408/1536失败继续只读复核后，确认128 blocks只是该次vLLM分块预填充的
+观测值，不是runner显式参数约束的最大在途store批次。直接把CPU pool改成384、512或640
+会把偶然批次固化成资源合同，既不能保证以后不再失败，也会过配资格资源。
+
+本地候选改为在编排层消除跨prefix在途状态：每个materialize请求结束后，runner等待该
+prefix及之前所有prefix的final requested keys全部取得当前run成功SSD store terminal，
+然后才发送对应reference和下一prefix；recovery前总barrier不变。于是CPU pool只需容纳
+一个完整materialization prefix，几何为
+`ceil(context_len / block_tokens)`，4096/16为256 blocks；APC reference/recovery仍是
+`floor((context_len - 1) / block_tokens)`即255 blocks/4080 tokens，两者不再混用。
+
+该改动只涉及capacity诊断runner、证据字段和competition consumer，没有修改
+SSD/codec/promotion/vLLM或正式性能路径。逐prefix barrier列表必须按0..N-1完整、顺序一致
+且全部ready，最终oracle还继续要求全工作集barrier和逐key物理恢复因果链，aggregate不能
+绕过。
+
+本地证据：
+
+- coder聚焦8项及受影响文件41项通过；
+- tester独立复核41项、14项contract、9项capacity lifecycle以及全部静态门禁通过；
+- 最终核心集合`124 passed in 6.82s`；
+- auditor额外5项聚焦负例通过，总评`PASS`并允许一次clean fixed-fill6原生资格。其两项
+  非阻断建议只增强手工篡改工件防护，没有未篡改真实run的假接受路径，按当前性能优先边界
+  不继续堆叠防御检查。
+
+当前仅能说明本地合同闭合。真实vLLM CPU allocator能否在单prefix pool上完成旧prefix释放
+和下一prefix置换，必须由一个新的clean 6×4096 fixed资格验证；在1536 requested SSD
+completion及6条store→load→promotion→GPU complete因果链全部成立前，不得进入固定RPS，
+更不得产生容量、有效上下文或性能claim。

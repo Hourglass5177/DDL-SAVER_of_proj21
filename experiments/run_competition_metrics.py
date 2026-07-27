@@ -2730,12 +2730,12 @@ def _capacity_boundary_server_contract(
         requested_gib = float(cpu_pool["requested_gib"])
         effective_gib = float(cpu_pool["effective_gib"])
         minimum_gib = float(cpu_pool["minimum_gib"])
-        reference_blocks = int(cpu_pool["reference_blocks"])
-        reserved_blocks = int(cpu_pool["reserved_blocks"])
+        materialization_blocks = int(cpu_pool["materialization_blocks"])
+        pool_blocks = int(cpu_pool["pool_blocks"])
         bytes_per_token = int(cpu_pool["geometry_bytes_per_token"])
         block_tokens = int(cpu_pool["geometry_block_tokens"])
         expected_minimum_gib = (
-            reserved_blocks * block_tokens * bytes_per_token / 1024**3
+            pool_blocks * block_tokens * bytes_per_token / 1024**3
         )
         cpu_pool_valid = bool(
             all(math.isfinite(value) and value >= 0 for value in (
@@ -2743,9 +2743,10 @@ def _capacity_boundary_server_contract(
                 effective_gib,
                 minimum_gib,
             ))
-            and reference_blocks > 0
-            and reserved_blocks
-            == reference_blocks + max(8, math.ceil(reference_blocks * 0.10))
+            and materialization_blocks > 0
+            and pool_blocks == materialization_blocks
+            and cpu_pool.get("drain_strategy")
+            == "per-prefix-ssd-store-manifest-v1"
             and bytes_per_token > 0
             and block_tokens > 0
             and cpu_pool.get("geometry_source") == "local_huggingface_config"
@@ -2766,8 +2767,9 @@ def _capacity_boundary_server_contract(
                 ("requested_gib", "requested_gib"),
                 ("effective_gib", "effective_gib"),
                 ("minimum_gib", "minimum_gib"),
-                ("reference_blocks", "reference_blocks"),
-                ("reserved_blocks", "reserved_blocks"),
+                ("materialization_blocks", "materialization_blocks"),
+                ("blocks", "pool_blocks"),
+                ("drain_strategy", "drain_strategy"),
                 ("geometry_source", "geometry_source"),
                 ("geometry_dtype", "geometry_dtype"),
                 ("geometry_bytes_per_token", "geometry_bytes_per_token"),

@@ -1034,8 +1034,16 @@ def _capacity_raw_inputs(*, ssd_recovery):
         }
         return {
             "client_contract_passed": True,
+            "expected_prefix_count": 1,
             "client_records": records,
             "materialization_store_barrier": {"ready": True},
+            "materialization_store_barriers": [
+                {
+                    "prefix_index": 0,
+                    "expected_prefix_count": 1,
+                    "ready": True,
+                }
+            ],
         }, {
             "events": events,
             "parse_errors": [],
@@ -1120,8 +1128,16 @@ def _capacity_raw_inputs(*, ssd_recovery):
     }
     return {
         "client_contract_passed": True,
+        "expected_prefix_count": 1,
         "client_records": records,
         "materialization_store_barrier": {"ready": True},
+        "materialization_store_barriers": [
+            {
+                "prefix_index": 0,
+                "expected_prefix_count": 1,
+                "ready": True,
+            }
+        ],
     }, {
         "events": events,
         "parse_errors": [],
@@ -1144,6 +1160,15 @@ def test_capacity_raw_oracle_accepts_full_gpu_and_ssd_causal_chain():
     assert ssd["passed"] is True
     assert ssd["raw_ssd_complete_tokens"] == 16
     assert all(item["ssd_chain_valid"] for item in ssd["per_request"])
+    assert ssd["per_prefix_store_barriers_valid"] is True
+
+    missing_per_prefix_barriers = copy.deepcopy(client)
+    missing_per_prefix_barriers.pop("materialization_store_barriers")
+    missing_barriers = saver_bench._validate_capacity_boundary_evidence(
+        missing_per_prefix_barriers, raw, aggregate
+    )
+    assert missing_barriers["passed"] is False
+    assert missing_barriers["per_prefix_store_barriers_valid"] is False
 
     enveloped_raw = copy.deepcopy(raw)
     client_ids = {
@@ -1454,9 +1479,9 @@ def test_capacity_diagnostic_is_isolated_from_formal_command_and_gates():
     requested_gib = 0.25
     geometry_block_tokens = 16
     geometry_bytes_per_token = 16
-    reference_blocks = 1
-    reserved_blocks = reference_blocks + max(8, (reference_blocks + 9) // 10)
-    minimum_gib = reserved_blocks * geometry_bytes_per_token * geometry_block_tokens / 1024**3
+    materialization_blocks = 1
+    pool_blocks = materialization_blocks
+    minimum_gib = pool_blocks * geometry_bytes_per_token * geometry_block_tokens / 1024**3
     diagnostic_payload = {
         "config": {
             "capacity_boundary_diagnostic": True,
@@ -1467,8 +1492,9 @@ def test_capacity_diagnostic_is_isolated_from_formal_command_and_gates():
             "capacity_boundary_cpu_pool_requested_gib": requested_gib,
             "capacity_boundary_cpu_pool_effective_gib": requested_gib,
             "capacity_boundary_cpu_pool_minimum_gib": minimum_gib,
-            "capacity_boundary_cpu_pool_reference_blocks": reference_blocks,
-            "capacity_boundary_cpu_pool_reserved_blocks": reserved_blocks,
+            "capacity_boundary_cpu_pool_materialization_blocks": materialization_blocks,
+            "capacity_boundary_cpu_pool_blocks": pool_blocks,
+            "capacity_boundary_cpu_pool_drain_strategy": "per-prefix-ssd-store-manifest-v1",
             "capacity_boundary_cpu_pool_geometry_source": "local_huggingface_config",
             "capacity_boundary_cpu_pool_geometry_dtype": "float16",
             "capacity_boundary_cpu_pool_geometry_bytes_per_token": geometry_bytes_per_token,
@@ -1484,8 +1510,9 @@ def test_capacity_diagnostic_is_isolated_from_formal_command_and_gates():
         "requested_gib": requested_gib,
         "effective_gib": requested_gib,
         "minimum_gib": minimum_gib,
-        "reference_blocks": reference_blocks,
-        "reserved_blocks": reserved_blocks,
+        "materialization_blocks": materialization_blocks,
+        "pool_blocks": pool_blocks,
+        "drain_strategy": "per-prefix-ssd-store-manifest-v1",
         "geometry_source": "local_huggingface_config",
         "geometry_dtype": "float16",
         "geometry_bytes_per_token": geometry_bytes_per_token,
@@ -1508,8 +1535,8 @@ def test_capacity_diagnostic_is_isolated_from_formal_command_and_gates():
     )["passed"] is False
     malformed_cpu_pool_payload = copy.deepcopy(diagnostic_payload)
     malformed_cpu_pool_payload["config"][
-        "capacity_boundary_cpu_pool_reserved_blocks"
-    ] = reserved_blocks + 1
+        "capacity_boundary_cpu_pool_blocks"
+    ] = pool_blocks + 1
     assert competition_metrics._capacity_boundary_server_contract(
         malformed_cpu_pool_payload
     )["passed"] is False
@@ -1593,13 +1620,14 @@ def test_capacity_cpu_pool_auto_bump_is_local_to_capacity_diagnostic():
     )
     assert budget is not None
     assert budget["requested_gib"] == 1e-12
-    assert budget["reference_blocks"] == 9
-    assert budget["reserved_blocks"] == 17
+    assert budget["materialization_blocks"] == 10
+    assert budget["pool_blocks"] == 10
+    assert budget["drain_strategy"] == "per-prefix-ssd-store-manifest-v1"
     assert budget["effective_gib"] == budget["minimum_gib"]
     assert diagnostic.lmcache_cpu_gb == budget["effective_gib"]
     assert saver_bench._single_result_capacity_boundary_cpu_config(
         diagnostic
-    )["capacity_boundary_cpu_pool_reference_blocks"] == 9
+    )["capacity_boundary_cpu_pool_materialization_blocks"] == 10
 
     formal = SimpleNamespace(
         capacity_boundary_diagnostic=False,
@@ -1613,13 +1641,210 @@ def test_capacity_cpu_pool_auto_bump_is_local_to_capacity_diagnostic():
         "capacity_boundary_cpu_pool_requested_gib": None,
         "capacity_boundary_cpu_pool_effective_gib": None,
         "capacity_boundary_cpu_pool_minimum_gib": None,
-        "capacity_boundary_cpu_pool_reference_blocks": None,
-        "capacity_boundary_cpu_pool_reserved_blocks": None,
+        "capacity_boundary_cpu_pool_materialization_blocks": None,
+        "capacity_boundary_cpu_pool_blocks": None,
+        "capacity_boundary_cpu_pool_drain_strategy": None,
         "capacity_boundary_cpu_pool_geometry_source": None,
         "capacity_boundary_cpu_pool_geometry_dtype": None,
         "capacity_boundary_cpu_pool_geometry_bytes_per_token": None,
         "capacity_boundary_cpu_pool_geometry_block_tokens": None,
     }
+
+
+def test_capacity_materialization_drains_each_prefix_before_reference(
+    monkeypatch,
+):
+    prompts = [[11] * 32, [12] * 32]
+    phases = [
+        SimpleNamespace(
+            name="capacity_warmup_0",
+            prompts=[prompts[0]],
+            validate_output=False,
+            min_delay_s=0.0,
+            concurrent=False,
+        ),
+        SimpleNamespace(
+            name="reference_0",
+            prompts=[prompts[0]],
+            validate_output=False,
+            min_delay_s=0.0,
+            concurrent=False,
+        ),
+        SimpleNamespace(
+            name="capacity_warmup_1",
+            prompts=[prompts[1]],
+            validate_output=False,
+            min_delay_s=0.0,
+            concurrent=False,
+        ),
+        SimpleNamespace(
+            name="reference_1",
+            prompts=[prompts[1]],
+            validate_output=False,
+            min_delay_s=0.0,
+            concurrent=False,
+        ),
+        SimpleNamespace(
+            name="capacity_recovery",
+            prompts=prompts,
+            validate_output=True,
+            min_delay_s=0.0,
+            concurrent=False,
+        ),
+    ]
+    timeline: list[tuple[str, str | int]] = []
+
+    async def fake_send_request(*_args, **kwargs):
+        request_id = str(kwargs["request_id"])
+        timeline.append(("send", request_id.rsplit(":", 1)[-1]))
+        role = request_id.rsplit(":", 1)[-1]
+        return {
+            "success": True,
+            "output_text": "same-output",
+            "prompt_tokens": 32,
+            "output_tokens": 1,
+            "cached_tokens": 16 if role == "reference" else 0,
+            "ttft_s": 0.1,
+            "e2el_s": 0.2,
+            "request_id": request_id,
+            "response_request_id": request_id,
+            "request_id_match": True,
+        }
+
+    async def fake_store_barrier(_args, *, run_nonce, expected_prefix_count):
+        assert run_nonce == "capacity-nonce"
+        timeline.append(("barrier", expected_prefix_count))
+        return {
+            "ready": True,
+            "manifest_prefix_count": expected_prefix_count,
+            "completed_requested_key_count": expected_prefix_count,
+        }
+
+    class Metrics:
+        def record_request(self, **_kwargs):
+            return None
+
+    monkeypatch.setattr(saver_bench, "_send_request", fake_send_request)
+    monkeypatch.setattr(
+        saver_bench, "_wait_for_capacity_store_manifest", fake_store_barrier
+    )
+    workload = SimpleNamespace(
+        name="working-set-reuse",
+        phases=phases,
+        target_prompt=prompts[0],
+    )
+    result = asyncio.run(
+        saver_bench._run_workload_phases(
+            None,
+            "http://127.0.0.1:1",
+            workload,
+            "model",
+            1,
+            Metrics(),
+            service_gate_block_tokens=16,
+            capacity_run_nonce="capacity-nonce",
+            capacity_metrics_args=SimpleNamespace(),
+        )
+    )
+    assert timeline == [
+        ("send", "materialize"),
+        ("barrier", 1),
+        ("send", "reference"),
+        ("send", "materialize"),
+        ("barrier", 2),
+        ("send", "reference"),
+        ("barrier", 2),
+        ("send", "recovery"),
+        ("send", "recovery"),
+    ]
+    validation = result["validation"]
+    assert validation["materialization_store_barrier"]["ready"] is True
+    assert validation["materialization_store_barriers"] == [
+        {
+            "phase": "capacity_warmup_0",
+            "prefix_index": 0,
+            "expected_prefix_count": 1,
+            "ready": True,
+            "manifest_prefix_count": 1,
+            "completed_requested_key_count": 1,
+        },
+        {
+            "phase": "capacity_warmup_1",
+            "prefix_index": 1,
+            "expected_prefix_count": 2,
+            "ready": True,
+            "manifest_prefix_count": 2,
+            "completed_requested_key_count": 2,
+        },
+    ]
+
+
+def test_capacity_materialization_barrier_failure_blocks_reference(monkeypatch):
+    prompt = [11] * 32
+    phases = [
+        SimpleNamespace(
+            name="capacity_warmup_0",
+            prompts=[prompt],
+            validate_output=False,
+            min_delay_s=0.0,
+            concurrent=False,
+        ),
+        SimpleNamespace(
+            name="reference_0",
+            prompts=[prompt],
+            validate_output=False,
+            min_delay_s=0.0,
+            concurrent=False,
+        ),
+    ]
+    sent_roles: list[str] = []
+
+    async def fake_send_request(*_args, **kwargs):
+        request_id = str(kwargs["request_id"])
+        sent_roles.append(request_id.rsplit(":", 1)[-1])
+        return {
+            "success": True,
+            "output_text": "same-output",
+            "prompt_tokens": 32,
+            "output_tokens": 1,
+            "cached_tokens": 0,
+            "ttft_s": 0.1,
+            "e2el_s": 0.2,
+            "request_id": request_id,
+            "response_request_id": request_id,
+            "request_id_match": True,
+        }
+
+    async def failing_store_barrier(*_args, **_kwargs):
+        raise RuntimeError("capacity materialization store barrier failed: short_write")
+
+    class Metrics:
+        def record_request(self, **_kwargs):
+            return None
+
+    monkeypatch.setattr(saver_bench, "_send_request", fake_send_request)
+    monkeypatch.setattr(
+        saver_bench, "_wait_for_capacity_store_manifest", failing_store_barrier
+    )
+    workload = SimpleNamespace(
+        name="working-set-reuse",
+        phases=phases,
+        target_prompt=prompt,
+    )
+    with pytest.raises(RuntimeError, match="short_write"):
+        asyncio.run(
+            saver_bench._run_workload_phases(
+                None,
+                "http://127.0.0.1:1",
+                workload,
+                "model",
+                1,
+                Metrics(),
+                capacity_run_nonce="capacity-nonce",
+                capacity_metrics_args=SimpleNamespace(),
+            )
+        )
+    assert sent_roles == ["materialize"]
 
 
 @pytest.mark.parametrize(

@@ -426,11 +426,13 @@ def _single_result_partial_prefix_cpu_config(
 def _configure_capacity_boundary_cpu_pool(
     args: argparse.Namespace, model_params: dict[str, Any]
 ) -> dict[str, Any] | None:
-    """Reserve the capacity probe's complete reference prefix plus headroom.
+    """Reserve exactly one complete materialization prefix for the probe.
 
-    This diagnostic needs room to publish a complete reference prefix before
-    it can demonstrate an SSD-backed recovery.  It intentionally shares the
-    local-HuggingFace geometry requirement of the partial-prefix gate but does
+    A capacity-boundary run drains every materialized prefix to SSD before it
+    can issue its reference replay or the next prefix.  Its CPU pool therefore
+    needs one complete request geometry, including the final non-APC token;
+    cacheable APC geometry plus speculative headroom can under-size the pool
+    and make the diagnostic's physical backing nondeterministic.  This does
     not alter normal capacity, throughput, restart, or service-gate budgets.
     """
     if not bool(getattr(args, "capacity_boundary_diagnostic", False)):
@@ -455,19 +457,16 @@ def _configure_capacity_boundary_cpu_pool(
     reference_tokens = int(getattr(args, "context_len", 0) or 0)
     if block_tokens <= 0 or reference_tokens <= 0:
         raise ValueError("capacity-boundary diagnostic needs positive geometry")
-    cacheable_tokens = (
-        (reference_tokens - 1) // block_tokens
-    ) * block_tokens
-    if cacheable_tokens <= 0:
-        raise ValueError(
-            "capacity-boundary diagnostic reference has no cacheable KV block"
-        )
-    reference_blocks = cacheable_tokens // block_tokens
-    reserved_blocks = reference_blocks + max(
-        8, math.ceil(reference_blocks * 0.10)
-    )
+    materialization_blocks = math.ceil(reference_tokens / block_tokens)
+    if materialization_blocks <= 0:
+        raise ValueError("capacity-boundary diagnostic has no materialization blocks")
+    # The per-prefix SSD-store barrier below removes the need to reserve a
+    # second request or an inferred scheduler batch.  Keep the declared pool
+    # geometry explicit: it is one complete materialization prefix, not an
+    # APC reference prefix plus an unbounded safety margin.
+    pool_blocks = materialization_blocks
     minimum_gib = (
-        reserved_blocks * block_tokens * bytes_per_token / 1024**3
+        pool_blocks * block_tokens * bytes_per_token / 1024**3
     )
     previous_budget = getattr(args, "_capacity_boundary_cpu_pool", None)
     requested_gib = float(
@@ -484,8 +483,9 @@ def _configure_capacity_boundary_cpu_pool(
         "requested_gib": requested_gib,
         "effective_gib": effective_gib,
         "minimum_gib": minimum_gib,
-        "reference_blocks": reference_blocks,
-        "reserved_blocks": reserved_blocks,
+        "materialization_blocks": materialization_blocks,
+        "pool_blocks": pool_blocks,
+        "drain_strategy": "per-prefix-ssd-store-manifest-v1",
         "geometry_source": geometry_source,
         "geometry_dtype": geometry_dtype,
         "geometry_bytes_per_token": bytes_per_token,
@@ -506,11 +506,14 @@ def _single_result_capacity_boundary_cpu_config(
         "capacity_boundary_cpu_pool_requested_gib": budget.get("requested_gib"),
         "capacity_boundary_cpu_pool_effective_gib": budget.get("effective_gib"),
         "capacity_boundary_cpu_pool_minimum_gib": budget.get("minimum_gib"),
-        "capacity_boundary_cpu_pool_reference_blocks": budget.get(
-            "reference_blocks"
+        "capacity_boundary_cpu_pool_materialization_blocks": budget.get(
+            "materialization_blocks"
         ),
-        "capacity_boundary_cpu_pool_reserved_blocks": budget.get(
-            "reserved_blocks"
+        "capacity_boundary_cpu_pool_blocks": budget.get(
+            "pool_blocks"
+        ),
+        "capacity_boundary_cpu_pool_drain_strategy": budget.get(
+            "drain_strategy"
         ),
         "capacity_boundary_cpu_pool_geometry_source": budget.get(
             "geometry_source"
@@ -6379,6 +6382,7 @@ async def _run_workload_phases(
     capacity_recovery_cached_tokens = 0
     capacity_recovery_prompt_tokens = 0
     capacity_store_barrier: dict[str, Any] | None = None
+    capacity_store_barriers: list[dict[str, Any]] = []
     all_results: list[dict] = []
     cold_cost_per_token_samples: list[float] = []
     recompute_profile: dict[str, Any] | None = None
@@ -6469,6 +6473,7 @@ async def _run_workload_phases(
                     )
                 )
 
+        phase_results: list[dict[str, Any]] = []
         for request, response in zip(request_plan, responses):
             req_idx = int(request["request_index"])
             prompt = request["prompt"]
@@ -6591,6 +6596,35 @@ async def _run_workload_phases(
                     str(r.get("output_text", "")).encode("utf-8")
                 ).hexdigest()
             all_results.append(r)
+
+            phase_results.append(r)
+
+        if phase.name.startswith("capacity_warmup_") and capacity_run_nonce:
+            if capacity_metrics_args is None:
+                raise ValueError(
+                    "capacity materialization requires current-run metrics arguments"
+                )
+            suffix = phase.name.removeprefix("capacity_warmup_")
+            if not suffix.isdecimal() or len(request_plan) != 1:
+                raise ValueError("invalid capacity materialize phase identity")
+            if len(phase_results) != 1 or not phase_results[0].get("success"):
+                raise RuntimeError(
+                    "capacity materialization request failed before store barrier"
+                )
+            prefix_index = int(suffix)
+            status = await _wait_for_capacity_store_manifest(
+                capacity_metrics_args,
+                run_nonce=capacity_run_nonce,
+                expected_prefix_count=prefix_index + 1,
+            )
+            capacity_store_barriers.append(
+                {
+                    "phase": phase.name,
+                    "prefix_index": prefix_index,
+                    "expected_prefix_count": prefix_index + 1,
+                    **status,
+                }
+            )
 
     print(flush=True)  # newline after per-request dots
     # Validate output correctness
@@ -6757,6 +6791,7 @@ async def _run_workload_phases(
             "per_prefix": per_prefix,
             "client_records": client_records,
             "materialization_store_barrier": capacity_store_barrier,
+            "materialization_store_barriers": capacity_store_barriers,
             "recovery_cached_tokens_diagnostic": capacity_recovery_cached_tokens,
             "recovery_prompt_tokens": capacity_recovery_prompt_tokens,
         }
@@ -7581,6 +7616,22 @@ def _validate_capacity_boundary_evidence(
         ) == len(expected_aggregate_ids)
         and aggregate_id_set == expected_aggregate_ids
     )
+    expected_prefix_count = client_validation.get("expected_prefix_count")
+    materialization_store_barriers = client_validation.get(
+        "materialization_store_barriers"
+    )
+    per_prefix_store_barriers_valid = bool(
+        _is_strict_int(expected_prefix_count, minimum=1)
+        and isinstance(materialization_store_barriers, list)
+        and len(materialization_store_barriers) == expected_prefix_count
+        and all(
+            isinstance(barrier, dict)
+            and barrier.get("prefix_index") == index
+            and barrier.get("expected_prefix_count") == index + 1
+            and barrier.get("ready") is True
+            for index, barrier in enumerate(materialization_store_barriers)
+        )
+    )
     passed = bool(
         client_validation.get("client_contract_passed") is True
         and not raw_metrics.get("parse_errors")
@@ -7596,6 +7647,7 @@ def _validate_capacity_boundary_evidence(
         and len(per_request) == len(evidence_records)
         and bool(per_request)
         and client_validation.get("materialization_store_barrier", {}).get("ready") is True
+        and per_prefix_store_barriers_valid
         and all(item["passed"] for item in per_request)
         and aggregate_reconciled
     )
@@ -7628,6 +7680,7 @@ def _validate_capacity_boundary_evidence(
         "raw_cpu_complete_tokens": raw_cpu_tokens,
         "raw_ssd_complete_tokens": raw_ssd_tokens,
         "aggregate_reconciled": aggregate_reconciled,
+        "per_prefix_store_barriers_valid": per_prefix_store_barriers_valid,
         "aggregate_capacity_boundary": aggregate_boundary,
     }
 

@@ -1519,3 +1519,32 @@ store blocks；前一128-block cascade仍持有引用时，下一完整prefix需
 materialize/reference的CPU驻留，不得降低1536-key覆盖门禁。相同物理失败已连续两次，当前
 唯一任务是冻结工件并等待明确指令；不再复验、不运行吞吐，正式goodput/容量搜索/矩阵继续
 冻结。完整SHA见同一analysis报告。
+
+### 2026-07-27 capacity staging本地候选
+
+用户书面Go已记录在`docs/current-status.md` §1.8。reader/architect复核否定了把本次
+128-block观测硬编码为in-flight上界：当前vLLM运行参数没有给出可审计最大store批次。
+候选采用逐prefix SSD drain，每个`capacity_warmup_i`之后等待累计到`i+1`个final requested
+manifest全部由当前run成功`ssd_store_complete`覆盖，再进入`reference_i`和下一prefix；
+recovery前全工作集barrier保留。任一请求失败、raw/foreign/conflict/rejected/store失败或
+timeout都会阻止后续请求。
+
+诊断专属CPU pool改为一个完整materialization prefix：
+`ceil(context_len / block_tokens)`；4096/16为256 blocks。旧255-block APC reference边界
+不再用于store geometry，也不再添加未绑定的10%/128-block经验余量。server contract与
+consumer同步记录`materialization_blocks`、`pool_blocks`和
+`per-prefix-ssd-store-manifest-v1`。正式性能CPU预算以及SSD/codec/promotion/vLLM均未改。
+
+本地验证：
+
+- coder：8项聚焦和受影响文件`41 passed`；
+- tester：`41 + 14 + 9`项独立相关回归，module boundaries、repository hygiene、
+  compileall和diff检查通过；
+- 完整核心：`124 passed in 6.82s`；
+- auditor：额外5项聚焦负例通过，总评`PASS`。两项低风险建议仅增强人工篡改工件防护，
+  当前真实producer和独立物理门禁无假接受路径，本轮不增加防御代码。
+
+当前工作树包含该未提交代码、测试和文档候选；尚未推送、未原生验证、没有性能结论。
+下一步提交推送，并在新detached clean worktree只运行一个相同6×4096资格。1536 requested
+store或任一recovery物理因果、身份、输出、资源门禁失败立即停止；成功才允许预锁定的
+极少量固定RPS诊断。正式goodput、容量搜索、完整消融和最终矩阵仍冻结。

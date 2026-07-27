@@ -482,6 +482,51 @@ requested keys获得本run成功SSD completion；prefix 0–4覆盖256/256，pre
 相同物理失败已连续出现两次，按停止条件不再复验、不进入吞吐。当前唯一任务恢复为冻结
 工件并等待新的明确设计/实现指令；正式goodput/容量搜索/矩阵继续冻结。
 
+## 1.8 2026-07-27 staging修复与性能优化续行Go
+
+用户明确要求全面修复、重新测试并尽最大努力提高性能。本Go解除上一停止点对本地设计与
+新的代码检查点的冻结，但不授权降低物理门禁，也不直接解冻正式搜索或最终矩阵。执行顺序
+固定为：
+
+1. 仅在capacity-boundary诊断中修复CPU staging geometry，使完整store prefix与有界在途
+   store批次可同时容纳；不得改变正式性能点CPU预算或SSD/codec/promotion状态机；
+2. 聚焦测试、完整核心回归和独立审计通过后，以新commit在clean原生worktree只运行一个
+   6×4096固定资格；1536 requested keys必须全部具有本run成功SSD store，随后每个recovery
+   必须闭合store→load→promotion→GPU complete；
+3. 资格通过后才运行预先锁定的少量固定RPS诊断，先测基线再测候选，不执行RPS搜索、容量
+   搜索、多seed、顺序平衡、完整消融或最终矩阵；
+4. 只有端到端raw request/total-token吞吐、有效上下文或SLO-goodput显示可解释瓶颈，才实现
+   一项结构性热路径优化；内部计数改善而端到端不足5%则停止该路线。
+
+当前唯一任务是闭合第一项CPU staging修复。下一步是reader/architect复核公式后由coder
+局部实现，tester和auditor独立复核。立即停止条件仍包括：requested或SSD completion不完整、
+任何身份/输出/资源/因果门禁失败、30秒stall、无真实GPU恢复、资源无界，或固定压力点不可
+复现。正式goodput、容量搜索、完整消融和最终矩阵继续冻结，须另行书面Go。
+
+## 1.9 2026-07-27 staging本地候选
+
+reader与architect复核证明，不能把本次观测到的128-block调度批次硬编码进CPU容量公式：
+未显式绑定的运行时批次不是可审计上界。当前本地候选改为逐prefix隔离：
+
+- 每个`capacity_warmup_i`成功返回后，runner必须等待该prefix的final requested manifest
+  全部获得当前run成功`ssd_store_complete`，之后才允许`reference_i`或下一prefix；
+- recovery前的全工作集barrier继续保留；任一客户端失败、manifest冲突、store失败/
+  rejected、非法事件或timeout均在reference前fail-closed；
+- capacity诊断CPU下限从APC的255-block/4080-token边界改为完整materialization
+  `ceil(context_len / block_tokens)`，4096-token点为256 blocks。逐prefix drain后不再添加
+  未被合同约束的10%或128-block经验余量；
+- 新几何和`per-prefix-ssd-store-manifest-v1`策略进入server contract、single-result和
+  competition consumer；正式性能CPU预算及SSD/codec/promotion/vLLM状态机均未修改。
+
+coder聚焦结果为8项通过及受影响文件41项通过；tester独立复核41项、14项contract和9项
+capacity lifecycle全部通过，module boundaries、repository hygiene、compileall及
+`git diff --check`通过。随后本批次唯一一次完整核心回归为`124 passed in 6.82s`。当前
+独立auditor额外5项负例通过并总评`PASS`；两项仅涉及人工篡改工件的低风险加固，不存在
+未篡改真实run的假接受路径，本轮不继续增加防御代码。候选仍未提交、未推送、未原生验证，
+不能声称1536-key闭合、有效上下文、吞吐或性能提升。下一步是提交推送，并在新的detached
+clean worktree只运行一个相同6×4096固定资格；失败立即停止，成功才进入预锁定的极少量
+固定RPS诊断。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
