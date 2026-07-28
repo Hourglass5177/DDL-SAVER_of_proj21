@@ -2017,3 +2017,38 @@ auditor：PASS / NO-BLOCK
   CPU 0.25 GiB、SSD 4 GiB、MLT off diagnostic。身份、arrival、输出、资源、逐key因果或
   引用收敛失败立即停止；若只有更早释放而没有resource-blocked、可归属GPU complete、
   吞吐或有效上下文改善，路线立即`No-Go`，不追加rate/seed/阈值。
+
+### 2026-07-28 local-prefix supersession云端调用错误与冻结
+
+- 代码候选`56ac237`、文档/运行tip
+  `d9a33b18a9715a398472edd4bf1acd10152c0eb7`已推送；云端clean detached worktree为
+  `/root/proj21-apc-d9a33b1`，旧脏树未触碰。
+- 唯一一次云端运行完成80/80、0失败，commit/dirty、模型/tokenizer、trace SHA
+  `a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`、
+  request/response、输出、arrival和资源窗口通过。
+- 该运行不能作为候选shadow：主Agent重建命令时漏传`--saver-promotion-shadow`。
+  `command.json`显示runner只有通用`--diagnostic`，server实际为
+  `metrics_mode=summary`；`promotion_shadow.required=false/decision=not_requested`。
+  因此funnel缺少逐flight字段和poll snapshot并以四类malformed事件
+  `valid=false`。顶层通用`measurement_valid=true`不能覆盖该专用门禁。
+- 这是调用参数遗漏而非runner缺陷。runner只在显式shadow开关下锁定trace/资源合同、
+  启用diagnostic metrics并要求funnel；通用`--diagnostic`不能自动改义。本轮不增加
+  防御性CLI分支，也不修改热路径。独立auditor复核后为`PASS / NO-BLOCK`。
+- summary raw观测到4 plans、3 SSD loads、4 job completes、3 flight completes；
+  `trace-00023`触发唯一一次`promotion_local_prefix_superseded`并提前release，其他3个
+  plan仍为`request_finished`。表面raw/steady吞吐约-0.06%、SLO-goodput约+2%、
+  TTFT约改善1%--1.4%、CPU core-seconds约下降4%，external-hit tokens仍为128且
+  可归属SSD→GPU complete为0；由于专用funnel无效，这些都不能作性能claim或配对结论。
+- 工件root：
+  `/root/autodl-tmp/proj21-apc-supersession-d9a33b1-r8/`。point/competition/command/
+  scheduler SHA256分别为
+  `a63c38ea08e3052677f6be4adc0ba1150a9a4f7644ae021b82243afaf1633c2d`、
+  `35463b5869fb809dffd4879a1da434c751690172a50def6c37eeeb7755ca3413`、
+  `6274c2e2eaa1224f3cef1a7e4112a7e96397d15b62407f002701495bf718603d`、
+  `a3cb424425aa02e05e96e8a0a20e46259644da1862f05036e3676a6f90b8d914`。
+- runner进程组已消失，point SSD payload和已知mmap已删除，worktree clean。server log
+  仍有上游force-kill remaining process和一个`resource_tracker` semaphore warning，
+  只记cleanup caveat，不声称OS级绝对零残留或SAVER泄漏。
+- 当前唯一任务：按单次运行停止条件冻结该`invalid/no-claim`工件和未取得原生性能资格的
+  `56ac237`候选；不得补跑、换rate/seed/阈值或进入正式goodput、容量、8192、顺序平衡、
+  完整消融及最终矩阵。等待新的明确数据层任务。
