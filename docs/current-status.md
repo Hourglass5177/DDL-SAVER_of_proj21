@@ -1168,7 +1168,8 @@ SLO-goodput分别下降0.060%/0.065%，SLO fraction同为0.60。TTFT mean/p50/p9
 但没有转化为吞吐、有效上下文、物理命中、resource-blocked或资源收益。不得追加第三次
 运行、rate/seed/阈值或继续微调该路线；代码保持可回溯候选，不据此宣称性能提升。当前唯一
 任务恢复为冻结有效No-Go工件，等待新的结构性数据层方向；正式goodput、容量、8192、
-顺序平衡、完整消融和最终矩阵继续冻结。
+顺序平衡、完整消融和最终矩阵继续冻结。独立tester工件复核为PASS，最终auditor为
+`PASS / NO-BLOCK`。
 
 权威工件root：
 `/root/autodl-tmp/proj21-apc-shadow-9d3dd59-r8/`。point/competition/command/scheduler

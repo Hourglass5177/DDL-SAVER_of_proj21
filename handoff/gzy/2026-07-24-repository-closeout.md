@@ -2082,7 +2082,7 @@ auditor：PASS / NO-BLOCK
   completion queue上界0.0020%，late CPU binding 0.7511%，其他两路线为0，最大仍低于5%。
 - 结论：`56ac237`机制正确触发但没有转化为吞吐、有效上下文、真实SSD命中、
   resource-blocked或资源收益，严格`No-Go`。不得第三次运行、增加rate/seed/阈值或继续
-  微调本路线。
+  微调本路线。独立tester工件复核为PASS，最终auditor为`PASS / NO-BLOCK`。
 - 工件root：
   `/root/autodl-tmp/proj21-apc-shadow-9d3dd59-r8/`。point/competition/command/scheduler
   SHA256分别为
