@@ -1987,3 +1987,33 @@ auditor：PASS / NO-BLOCK
 - 本检查点提交推送后当前唯一任务：冻结上述No-Go证据，等待新的明确任务。禁止重跑
   shadow、实现四个候选、新增rate/seed或进入正式goodput、容量、8192、顺序平衡、完整
   消融及最终矩阵。
+
+### 2026-07-28 GPU/APC local-prefix supersession候选
+
+- 行动起点为clean `gzy/origin-gzy=50aab30`；`develop/origin-develop=dd09edc`。用户明确
+  要求继续下一条结构优化，不再逐次询问许可；正式goodput、容量、8192、seed、顺序平衡、
+  完整消融和最终矩阵仍冻结。
+- 主Agent只读重消费
+  `/root/autodl-tmp/proj21-poll-shadow-7a468c4-r8/`的本地副本并复核vLLM 0.23.0
+  scheduler：4个plan均在CPU ready后仍存活，最终全部`request_finished`释放且GPU
+  prepared/completed为0。保守可归属的多余owner时间为1.220137秒，占
+  `2 × 10.314921 s`窗口的5.9144%；CPU block-slot机会只有0.788%，不得据此声称端点收益。
+- architect将判定收窄为：只支持runtime权威单KV group；只接受plan创建时full
+  `terminal_key`或partial cutoff/trailing作为after-prefix方向证据；且该key必须是本
+  scheduler step对plan的第一个lookup。未知key、多group和正常prefix→terminal保持旧路径。
+- coder只修改`src/integration/vllm/offloading/manager.py`与
+  `tests/test_saver/test_core_manager_lifecycle.py`。代码候选为
+  `56ac237`：命中上述判定时及时释放plan/当前shared consumer；最后consumer才取消flight；
+  superseded只在当前step生效，不使用永久bypass，下一step允许重试。
+- auditor首轮以`BLOCK`指出“unknown nonprefix→successor同step”会被第一版误判；最终代码
+  在任何lookup分类和早退前消费任意首次lookup，精确反例闭合后复审为
+  `PASS / NO-BLOCK`。tester只读复核为PASS。
+- 验证：完整manager lifecycle `30 passed`；supersession聚焦
+  `8 passed, 22 deselected`；核心collect-only `173 tests collected`；module boundaries、
+  repository hygiene、相关compileall与`git diff --check`通过。没有运行全套、云端服务或
+  性能实验。
+- 当前唯一任务：提交推送本文档检查点，在新detached clean worktree记录环境与单KV
+  geometry，只运行一次与上一shadow相同的Qwen3-4B、80请求、4096 tokens、8 RPS、
+  CPU 0.25 GiB、SSD 4 GiB、MLT off diagnostic。身份、arrival、输出、资源、逐key因果或
+  引用收敛失败立即停止；若只有更早释放而没有resource-blocked、可归属GPU complete、
+  吞吐或有效上下文改善，路线立即`No-Go`，不追加rate/seed/阈值。

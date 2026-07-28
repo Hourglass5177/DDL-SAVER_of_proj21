@@ -1,7 +1,8 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-28，最新数据面代码绑定`85e4f8f`，书面Go与原生复验绑定
-> `7a468c4`；唯一8 RPS `promotion_execution_funnel`复验已形成有效diagnostic并严格
+> 最后核对：2026-07-28，最新数据面代码候选绑定`56ac237`；此前书面Go与原生复验绑定
+> `7a468c4`，bounded request-ID consumer修复绑定`50aab30`。唯一8 RPS
+> `promotion_execution_funnel`复验已形成有效diagnostic并严格
 > 判定四条执行路线`No-Go`，不能形成SSD命中或性能提升结论。此前
 > 8 RPS原生固定A/B绑定`9b1b9bd77252310c679ed153130934d4cba3591c`。6×4096 SSD资格和
 > 既有3/3.5 RPS开发期诊断
@@ -1021,6 +1022,63 @@ compileall和diff-check通过，独立tester结论为PASS。当前唯一任务�
 No-Go证据并等待新的明确任务。正式goodput、容量、8192、顺序平衡、完整消融和最终矩阵
 继续冻结。
 
+## 1.19 2026-07-28 GPU/APC覆盖后的promotion及时取消候选
+
+用户在§1.18冻结后明确要求继续执行下一条数据面结构优化，并要求不再逐次询问许可。本次
+续行只解冻：只读重消费既有8 RPS工件、局部实现一个不改变在线策略的执行数据面候选、
+聚焦测试与独立审计，以及通过后在新clean detached worktree运行一次同配置
+diagnostic。它不解冻正式goodput、容量、8192、seed、顺序平衡、完整消融或最终矩阵。
+
+对§1.18不可变scheduler JSONL和当前vLLM 0.23.0公开offloading scheduler的联合复核发现：
+
+- 4个promotion plan中，3个物理flight都完成SSD校验和CPU publish；每个plan在CPU ready后
+  仍存活约0.37--0.85秒，最后全部以`request_finished`释放，GPU prepared/completed为0；
+- CPU publish后、request finish前只观测到非pending miss，没有任何plan prefix
+  `ready=true`。vLLM只会从当次GPU-local/APC边界之后开始connector lookup；plan存活、
+  未取消且planned key已经CPU ready时必返回true。因此这批请求开始运行却没有再次查询
+  planned key，说明并发GPU/APC已把local prefix推进到plan之后，而SAVER仍保留CPU pin、
+  owner和可能的flight consumer；
+- 依照紧邻`policy_feedback/touch`的保守归属，能够提前释放的owner时间为
+  `1.220137 s`，相对`2 owners × 10.314921 s`为5.9144%；按113个CPU block容量加权仅
+  0.788%。这只使该路线达到owner并发候选门槛，不是端到端性能提升证据。
+
+代码候选`56ac237`不修改FTRL/Ghost、`PolicySignals -> SAVERDecision`、SSD/codec或vLLM
+源码。它只在以下全部条件成立时释放当前promotion plan：
+
+1. runtime权威`expected_kv_groups == 1`；
+2. 本scheduler step对该plan的第一个lookup就是建plan时保存的明确after-prefix key；
+3. after-prefix证据只来自full scan的`terminal_key`或partial scan的cutoff/trailing key。
+
+任意未知nonprefix、任意多KV group，以及正常的planned-prefix→terminal/cutoff查询均保持
+旧路径。释放复用既有shared-flight consumer detach与last-consumer cancel；superseded状态
+只在当前scheduler step有效，不写入请求级永久bypass，下一step可因GPU allocation失败或
+APC变化重新扫描。新增事件`promotion_local_prefix_superseded`只记录真实触发，不计外部
+命中。
+
+独立auditor首次审计发现第一版只记录“是否见过prefix key”，使同step
+unknown-nonprefix→successor仍可能误取消并给出`BLOCK`。最终实现改为在任何lookup分类或
+早退前消费“是否见过任意key”，新增该精确反例后auditor复审为`PASS / NO-BLOCK`。当前
+本地验证：
+
+```text
+python -m pytest tests/test_saver/test_core_manager_lifecycle.py -q
+30 passed
+
+supersession聚焦：8 passed, 22 deselected
+核心集合collect-only：173 tests collected
+module boundaries、repository hygiene、相关compileall、git diff --check：passed
+tester：PASS
+auditor：PASS / NO-BLOCK
+```
+
+当前唯一任务是提交并推送本节文档检查点，在新的detached clean worktree记录commit/dirty、
+GPU/CPU/cgroup/RAM/SSD、依赖、模型/tokenizer与单KV geometry，然后只运行一次与§1.18相同
+Qwen3-4B、80请求、4096 tokens、8 RPS、CPU 0.25 GiB、SSD 4 GiB、MLT off diagnostic。
+成功必须转化为更少的无效plan/owner占用，并进一步体现为resource-blocked减少、更多
+可归属GPU complete，或吞吐/有效上下文实质改善；仅出现superseded事件或更早释放不能冒充
+性能提升。身份、arrival、输出、资源、逐key因果或引用收敛任一失败立即停止。若顶层指标
+没有改善，路线立即`No-Go`，不追加rate、seed或阈值。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -1654,6 +1712,14 @@ snapshot-only协议、身份、trace、arrival、输出、资源和cleanup runne
 最大保守上界为0.7512%，仍严格判定`No-Go`。本点没有可归属SSD→GPU完成，
 不得声明SSD命中或性能收益。当前唯一任务是冻结§1.18工件和结论，等待新的明确任务；
 不得重跑本点或实现四个候选。
+
+用户随后明确要求继续下一步。§1.19已经从不可变raw和当前调用链锁定新的数据层问题：
+GPU/APC在SSD flight期间或完成后覆盖selected prefix时，旧plan仍持有owner/pin直到
+request finish。单KV、明确terminal/cutoff、scheduler-step首lookup三重门控的及时取消
+候选已在`56ac237`完成；30项lifecycle、8项聚焦、静态门禁、tester与最终auditor
+`PASS / NO-BLOCK`。当前唯一任务改为提交推送文档检查点并只运行一次同配置8 RPS
+diagnostic；成功必须改善可归属GPU complete、吞吐/有效上下文或至少上游resource-blocked，
+否则立即`No-Go`。正式search与矩阵仍冻结。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新shadow clean worktree和工件为
 `/root/proj21-poll-shadow-7a468c4`与
