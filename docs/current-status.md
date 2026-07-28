@@ -1,7 +1,6 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-28，最新数据面代码绑定
-> `96e392822dba93737b613e9e391dd5998d6f828e`；最新8 RPS
+> 最后核对：2026-07-28，最新数据面代码绑定本文所在提交；上一云端8 RPS
 > `promotion_execution_funnel` shadow已按fail-closed合同停止，不能形成性能结论。此前
 > 8 RPS原生固定A/B绑定`9b1b9bd77252310c679ed153130934d4cba3591c`。6×4096 SSD资格和
 > 既有3/3.5 RPS开发期诊断
@@ -910,6 +909,51 @@ tokens不降，才可进入一次既有6x4096资格复核。
 正反例并独立审计。没有新的书面Go不得重跑shadow；不得把缺失摘要当0、放宽门禁、启动
 候选A/B、正式goodput、容量、8192、seed、完整消融或最终矩阵。
 
+## 1.17 2026-07-28 completion-poll生命周期本地修复
+
+上一shadow缺少poll summary的根因已经在本地代码层闭合。原实现只在
+`SAVERSSDSecondaryTier.shutdown()`最后写一次`ssd_completion_poll_summary`；外部SIGTERM
+触发vLLM abort/force-kill时，EngineCore可能未执行到tier shutdown和metrics flush。新实现
+没有改变SSD I/O、promotion、manager或在线策略行为：
+
+- 仅在`metrics_mode=diagnostic`时，`get_finished_jobs()`累计完成后于首次poll、距上次至少
+  250 ms或本轮回收terminal job时写同步flush的累计
+  `ssd_completion_poll_snapshot`；summary/off不采集新增poll时钟，也不发新事件；
+- snapshot与shutdown final summary共享tier-local `source_id`和严格递增`snapshot_seq`，
+  记录tier init到snapshot的单调时钟窗口、calls、examined/completed jobs和poll CPU；
+  metrics写出在SSD主锁外，并由独立emit lock保持序列和文件追加顺序；
+- consumer不再把多个累计快照求和，而是对唯一source验证序号、窗口和全部累计字段后只取
+  最新值。只有非final snapshot、final summary缺失时仍可形成合法观测；final紧随terminal
+  snapshot时允许累计counter相等；
+- 缺失保持`None`；畸形、失败、重复、倒退、零窗口、legacy与新协议混用或多个source均
+  fail-closed，completion potential和observation为`None`。当前locked shadow只有一个SSD
+  tier；未来若支持多tier，必须另定义跨source窗口合同，不能在本consumer中相加猜测。
+
+最终本地验证：
+
+```text
+python -m pytest \
+  tests/test_saver/test_core_ssd.py \
+  tests/test_saver/test_core_metrics_and_runner.py -q
+80 passed
+
+python -m pytest tests/test_saver --collect-only -q
+156 tests collected
+
+module boundaries、repository hygiene、相关compileall、git diff --check：passed
+```
+
+独立tester先完成受影响集合和静态检查；最终auditor实际重放并推动闭合三项阻断：
+shutdown terminal snapshot与final同counter的误拒绝、双source各3%被错误合成为6%候选，
+以及缺少“仅有停服前snapshot、没有final”的精确正例。最终结论为`PASS / NO-BLOCK`。
+
+当前没有重跑云端shadow，也没有新的吞吐、goodput、有效上下文或命中率结论。当前唯一任务
+恢复为冻结本地修复和既有失败工件，等待用户对“同一Qwen3-4B、同trace、同8 RPS、单次
+diagnostic shadow复验”给出新的明确书面Go。获得Go后只复验一次；摘要/窗口、身份、arrival、
+输出、资源或逐key物理链任一失败立即停止。通过且唯一保守上界达到5%后，才可按既有优先级
+选择一个执行数据面候选。正式goodput、容量、8192、seed、顺序平衡、完整消融和最终矩阵
+继续冻结。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -1538,8 +1582,9 @@ candidate一次。任一停止条件触发即冻结工件，不换rate、不重�
 
 2026-07-28在线策略执行数据面shadow实现已在`96e3928`闭合并推送；唯一云端8 RPS
 diagnostic因completion poll summary生命周期不可见而`decision=invalid`并fail-closed停止。
-用户随后要求暂停。恢复后的唯一任务是修复该diagnostic-only摘要在外部停服前的可见性，
-完成最小测试和独立审计；没有新的书面Go不得重跑shadow或进入任何结构候选。
+本地生命周期修复现已按§1.17完成80项受影响回归、156项collect-only、静态门禁和独立
+`PASS / NO-BLOCK`审计。当前唯一任务是冻结本地修复和既有失败工件，等待新的书面Go；
+未经Go不重跑shadow或进入任何结构候选。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新8 RPS固定A/B clean worktree为
 `/root/proj21-frontier8-9b1b9bd`，上一3.5 RPS fixed A/B worktree为

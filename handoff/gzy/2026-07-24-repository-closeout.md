@@ -1881,3 +1881,49 @@ candidate：
   可见性，使其在外部停服前可采信且不污染summary/正式热路径；补最小正反例与独立审计。
   门禁不得放宽，缺失不得按0处理；没有新书面Go不得重跑shadow，也不得启动候选A/B、
   goodput、容量、8192、seed、消融或最终矩阵。
+
+### 2026-07-28 completion-poll生命周期本地修复闭合
+
+- 行动起点为clean `gzy/origin-gzy=f7091bf9762776b59b55e8418d8bd4e996bcfb0f`；
+  `develop/origin-develop=dd09edc65b96f32c912a24ce4ecd0a157541c84e`，本轮没有合并授权。
+- reader确认唯一summary只在`SAVERSSDSecondaryTier.shutdown()`最后发出；正常scheduler
+  poll只累计counter。上一云端外部SIGTERM与vLLM abort/force-kill可在tier shutdown/flush
+  前结束EngineCore，因此工件缺summary。Spark只做机械符号/测试落点盘点，结论由reader和
+  主Agent复核；没有让轻量模型作架构或正确性判断。
+- 局部实现只修改SSD diagnostic telemetry、metrics consumer和两份核心测试：
+  首次poll、250 ms间隔或terminal回收写累计`ssd_completion_poll_snapshot`，shutdown保留
+  唯一final summary；summary/off不增加poll计时或事件。snapshot以tier-local
+  `source_id/snapshot_seq`串行写出，metrics I/O不持有SSD主锁。
+- consumer按唯一source只消费最新累计值。seq、monotonic窗口、calls、examined/completed、
+  poll CPU和elapsed必须完整且单调；仅有pre-shutdown snapshot而没有final合法。缺失保持
+  `None`；失败、畸形、重复、倒退、零窗口、legacy混用和多source全部fail-closed，潜力不再
+  暴露为可用数值。
+- auditor先后实际复现并推动闭合三个阻断：
+  1. shutdown回收terminal时非final snapshot与紧随其后的final counter可合法相同；
+  2. 两个source各3%不得相加/max-window形成假的6%候选，本次single-tier合同直接拒绝
+     多source并报告source IDs；
+  3. 单独nonfinal snapshot、final因外部停服缺失的原失败形态必须被consumer和shadow
+     selection正例直接保护。
+- 最终验证：
+
+```text
+python -m pytest \
+  tests/test_saver/test_core_ssd.py \
+  tests/test_saver/test_core_metrics_and_runner.py -q
+80 passed
+
+python -m pytest tests/test_saver --collect-only -q
+156 tests collected
+
+module boundaries、repository hygiene、相关compileall、git diff --check：passed
+auditor：PASS / NO-BLOCK
+```
+
+- 没有连接云端、没有重跑8 RPS shadow、没有选择或实现执行候选，也没有新增性能claim。
+  本节代码、测试与文档检查点为本文所在提交；本地提交后工作树clean，尚未推送，
+  `origin/gzy`仍为`f7091bf`，`develop/origin-develop`仍为`dd09edc`。
+  当前唯一任务是冻结本地修复和既有失败工件，等待用户对同一Qwen3-4B、trace SHA
+  `a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`、8 RPS、
+  单次diagnostic shadow复验给出新的明确书面Go。获得Go后仍只复验一次；任一摘要/窗口、
+  身份、arrival、输出、资源或逐key因果门禁失败立即停止。正式goodput、容量、8192、seed、
+  顺序平衡、完整消融和最终矩阵继续冻结。

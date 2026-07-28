@@ -492,6 +492,19 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         self._completion_poll_completed_jobs = 0
         self._completion_poll_cpu_ns = 0
         self._completion_poll_summary_emitted = False
+        # Completion-poll telemetry must survive an external server teardown.
+        # Keep a tier-local source/sequence so the aggregate consumer can use
+        # a pre-shutdown cumulative snapshot without summing it with the final
+        # shutdown summary.  This is diagnostic-only state: summary/off retain
+        # the existing no-poll-timing/no-event path.
+        self._completion_poll_source_id = (
+            f"ssd-tier-p{os.getpid()}-{id(self):x}"
+            if self._promotion_execution_funnel_enabled
+            else None
+        )
+        self._completion_poll_snapshot_seq = 0
+        self._completion_poll_last_snapshot_ns: int | None = None
+        self._completion_poll_emit_lock = threading.Lock()
         self._completion_poll_observation_started_ns = (
             time.monotonic_ns()
             if self._promotion_execution_funnel_enabled
@@ -3303,27 +3316,82 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 self._completion_poll_jobs_examined += jobs_examined
                 self._completion_poll_completed_jobs += len(terminal)
                 self._completion_poll_cpu_ns += scan_cpu_ns
+            self._emit_completion_poll_snapshot_if_due(
+                terminal_reclaimed=bool(terminal)
+            )
         return finished
+
+    def _completion_poll_snapshot_locked(
+        self, *, snapshot_ns: int, final: bool
+    ) -> dict[str, int | float | str | bool]:
+        """Build one cumulative poll observation while holding ``_lock``."""
+        observation_started_ns = self._completion_poll_observation_started_ns
+        source_id = self._completion_poll_source_id
+        if observation_started_ns is None or not source_id:
+            raise RuntimeError("diagnostic poll observation is not initialized")
+        self._completion_poll_snapshot_seq += 1
+        self._completion_poll_last_snapshot_ns = snapshot_ns
+        return {
+            "source_id": source_id,
+            "snapshot_seq": self._completion_poll_snapshot_seq,
+            "observation_started_monotonic_ns": observation_started_ns,
+            "snapshot_monotonic_ns": snapshot_ns,
+            "calls": self._completion_poll_calls,
+            "jobs_examined": self._completion_poll_jobs_examined,
+            "completed_jobs": self._completion_poll_completed_jobs,
+            "poll_cpu_us": self._completion_poll_cpu_ns / 1_000.0,
+            "observation_elapsed_us": (
+                snapshot_ns - observation_started_ns
+            )
+            / 1_000.0,
+            "final": final,
+        }
+
+    def _emit_completion_poll_snapshot_if_due(
+        self, *, terminal_reclaimed: bool
+    ) -> None:
+        """Persist a bounded diagnostic cumulative snapshot outside SSD lock."""
+        if not self._promotion_execution_funnel_enabled:
+            return
+        # Sequence assignment and record order share this lock.  Do not write
+        # telemetry while holding ``_lock``: metrics I/O must not extend the
+        # SSD state-machine critical section.
+        with self._completion_poll_emit_lock:
+            snapshot: dict[str, int | float | str | bool] | None = None
+            with self._lock:
+                if self._completion_poll_summary_emitted:
+                    return
+                snapshot_ns = time.monotonic_ns()
+                last_snapshot_ns = self._completion_poll_last_snapshot_ns
+                if (
+                    last_snapshot_ns is None
+                    or snapshot_ns - last_snapshot_ns >= 250_000_000
+                    or terminal_reclaimed
+                ):
+                    snapshot = self._completion_poll_snapshot_locked(
+                        snapshot_ns=snapshot_ns,
+                        final=False,
+                    )
+            if snapshot is not None:
+                self._metrics.record(
+                    "ssd_completion_poll_snapshot", success=True, **snapshot
+                )
 
     def _emit_completion_poll_summary(self) -> None:
         """Emit one bounded aggregate after the final scheduler poll."""
         if not self._promotion_execution_funnel_enabled:
             return
-        with self._lock:
-            if self._completion_poll_summary_emitted:
-                return
-            self._completion_poll_summary_emitted = True
-            summary = {
-                "calls": self._completion_poll_calls,
-                "jobs_examined": self._completion_poll_jobs_examined,
-                "completed_jobs": self._completion_poll_completed_jobs,
-                "poll_cpu_us": self._completion_poll_cpu_ns / 1_000.0,
-                "observation_elapsed_us": (
-                    time.monotonic_ns()
-                    - int(self._completion_poll_observation_started_ns)
+        # Serialize final-summary emission with normal snapshots, but keep the
+        # metrics write outside the main SSD lock for the same reason as above.
+        with self._completion_poll_emit_lock:
+            with self._lock:
+                if self._completion_poll_summary_emitted:
+                    return
+                self._completion_poll_summary_emitted = True
+                summary = self._completion_poll_snapshot_locked(
+                    snapshot_ns=time.monotonic_ns(),
+                    final=True,
                 )
-                / 1_000.0,
-            }
         self._metrics.record("ssd_completion_poll_summary", success=True, **summary)
 
     def stats(self) -> dict[str, int | str]:

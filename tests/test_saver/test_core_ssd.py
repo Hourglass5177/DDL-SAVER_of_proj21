@@ -12,6 +12,7 @@ from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.tiering.base import JobMetadata
 
 from src.integration.vllm.offloading import ssd_tier as ssd_tier_module
+from src.integration.vllm.offloading.metrics import aggregate_metrics
 from src.integration.vllm.offloading.ssd_tier import (
     SAVERSSDSecondaryTier,
     SSDFaultInjector,
@@ -223,6 +224,28 @@ def test_run_load_emits_monotonic_validation_and_cpu_commit_timestamps(tmp_path)
         assert isinstance(commit_started, int)
         assert isinstance(commit_completed, int)
         assert validation <= commit_started <= commit_completed
+        tier._metrics.flush()
+        pre_shutdown_events = [
+            json.loads(line)
+            for line in tier._metrics.path.read_text(encoding="utf-8").splitlines()
+        ]
+        snapshots = [
+            event
+            for event in pre_shutdown_events
+            if event.get("event") == "ssd_completion_poll_snapshot"
+        ]
+        assert snapshots
+        assert not any(
+            event.get("event") == "ssd_completion_poll_summary"
+            for event in pre_shutdown_events
+        )
+        assert {event["source_id"] for event in snapshots} == {
+            tier._completion_poll_source_id
+        }
+        assert all(event["final"] is False for event in snapshots)
+        assert [event["snapshot_seq"] for event in snapshots] == sorted(
+            event["snapshot_seq"] for event in snapshots
+        )
     finally:
         tier.shutdown()
     tier._metrics.flush()
@@ -240,6 +263,8 @@ def test_run_load_emits_monotonic_validation_and_cpu_commit_timestamps(tmp_path)
     assert summary["calls"] >= 1
     assert summary["jobs_examined"] >= summary["completed_jobs"]
     assert summary["poll_cpu_us"] >= 0.0
+    assert summary["final"] is True
+    assert summary["snapshot_seq"] > snapshots[-1]["snapshot_seq"]
 
 
 def test_summary_mode_omits_diagnostic_load_stages_and_poll_summary(tmp_path):
@@ -263,6 +288,44 @@ def test_summary_mode_omits_diagnostic_load_stages_and_poll_summary(tmp_path):
         for line in tier._metrics.path.read_text(encoding="utf-8").splitlines()
     }
     assert "ssd_completion_poll_summary" not in names
+    assert "ssd_completion_poll_snapshot" not in names
+
+
+def test_shutdown_terminal_snapshot_and_final_summary_share_valid_counters(tmp_path):
+    rows, key = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96), _key(9)
+    tier = _tier(tmp_path, rows, persistence="run")
+    tier.submit_store(_job(1, key, 0))
+    # Do not poll from the test: shutdown waits for the executor, reaps the
+    # terminal job, emits a non-final cumulative snapshot, then immediately
+    # emits the final summary with the same counters.
+    tier.shutdown()
+
+    events = [
+        json.loads(line)
+        for line in tier._metrics.path.read_text(encoding="utf-8").splitlines()
+    ]
+    snapshot = next(
+        event
+        for event in reversed(events)
+        if event.get("event") == "ssd_completion_poll_snapshot"
+    )
+    summary = next(
+        event
+        for event in reversed(events)
+        if event.get("event") == "ssd_completion_poll_summary"
+    )
+    assert summary["snapshot_seq"] == snapshot["snapshot_seq"] + 1
+    assert summary["calls"] == snapshot["calls"]
+    assert summary["completed_jobs"] == snapshot["completed_jobs"] == 1
+
+    funnel = aggregate_metrics(tmp_path / "metrics", "unscoped")[
+        "promotion_execution_funnel"
+    ]
+    assert funnel["valid"] is True
+    completion = funnel["opportunities"]["completion_queue"]
+    assert completion["summary_seen"] is True
+    assert completion["final_summary_seen"] is True
+    assert completion["completed_jobs"] == 1
 
 
 def test_multiblock_load_cancel_is_staged_all_or_nothing(tmp_path):

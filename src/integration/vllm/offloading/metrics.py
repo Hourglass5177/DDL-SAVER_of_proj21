@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import math
 import os
 import threading
 import time
@@ -58,6 +59,7 @@ _PROMOTION_EXECUTION_EVENTS = {
     "promotion_shadow_zero_increment_join",
     "promotion_resource_blocked",
     "promotion_producer_overlap",
+    "ssd_completion_poll_snapshot",
     "ssd_completion_poll_summary",
 }
 
@@ -91,12 +93,18 @@ def _promotion_execution_funnel(
     zero_increment_rows: list[dict[str, Any]] = []
     resource_rows: list[dict[str, Any]] = []
     producer_rows: list[dict[str, Any]] = []
-    poll_calls = 0
-    poll_jobs_examined = 0
-    poll_completed_jobs = 0
-    poll_cpu_us = 0.0
-    poll_observation_elapsed_us = 0.0
-    poll_summary_seen = False
+    # Preserve source-file append order for poll records.  The cumulative
+    # protocol must never infer sequence from wall-clock timestamps, which can
+    # be reordered across process telemetry files.
+    poll_events = [
+        event
+        for event in events
+        if str(event.get("event", "") or "")
+        in {
+            "ssd_completion_poll_snapshot",
+            "ssd_completion_poll_summary",
+        }
+    ]
 
     def interval_union_us(intervals: list[tuple[int, int]]) -> float:
         ordered = sorted(
@@ -337,26 +345,265 @@ def _promotion_execution_funnel(
             resource_rows.append(event)
         elif name == "promotion_producer_overlap":
             producer_rows.append(event)
-        elif name == "ssd_completion_poll_summary":
+    poll_calls = 0
+    poll_jobs_examined = 0
+    poll_completed_jobs = 0
+    poll_cpu_us = 0.0
+    poll_observation_elapsed_us = 0.0
+    poll_summary_seen: bool | None = None
+    poll_snapshot_count = 0
+    poll_final_summary_seen = False
+    poll_pre_shutdown_snapshot_seen = False
+    poll_protocol_invalid = False
+    poll_source_ids: list[str] = []
+
+    def strict_nonnegative_int(event: dict[str, Any], field: str) -> int | None:
+        value = event.get(field)
+        if (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and value >= 0
+        ):
+            return value
+        return None
+
+    def strict_nonnegative_number(
+        event: dict[str, Any], field: str
+    ) -> float | None:
+        value = event.get(field)
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+        ):
+            return None
+        numeric = float(value)
+        return numeric if math.isfinite(numeric) and numeric >= 0.0 else None
+
+    # A legacy shutdown summary predates source/sequence fields.  Accept one
+    # such complete record only when there are no new-style records; any mix
+    # or duplicate would make an aggregate ambiguous and is therefore invalid.
+    legacy_poll_events: list[dict[str, Any]] = []
+    new_poll_events: list[dict[str, Any]] = []
+    new_poll_fields = {
+        "source_id",
+        "snapshot_seq",
+        "observation_started_monotonic_ns",
+        "snapshot_monotonic_ns",
+        "final",
+    }
+    for event in poll_events:
+        name = str(event.get("event", "") or "")
+        if name == "ssd_completion_poll_summary" and not (
+            new_poll_fields & set(event)
+        ):
+            legacy_poll_events.append(event)
+        else:
+            new_poll_events.append(event)
+            if name == "ssd_completion_poll_snapshot":
+                poll_snapshot_count += 1
+
+    if legacy_poll_events and new_poll_events:
+        invalid_reasons.append("mixed legacy and sequenced completion poll records")
+        poll_protocol_invalid = True
+    elif len(legacy_poll_events) > 1:
+        invalid_reasons.append("duplicate legacy completion poll summary")
+        poll_protocol_invalid = True
+    elif legacy_poll_events:
+        legacy = legacy_poll_events[0]
+        calls = strict_nonnegative_int(legacy, "calls")
+        if calls is None:
+            calls = strict_nonnegative_int(legacy, "poll_calls")
+        examined = strict_nonnegative_int(legacy, "jobs_examined")
+        completed = strict_nonnegative_int(legacy, "completed_jobs")
+        cpu_us = strict_nonnegative_number(legacy, "poll_cpu_us")
+        observation_us = strict_nonnegative_number(
+            legacy, "observation_elapsed_us"
+        )
+        if (
+            legacy.get("success") is not True
+            or None in {calls, examined, completed, cpu_us, observation_us}
+            or calls <= 0
+            or observation_us <= 0.0
+            or examined < completed
+            or cpu_us > observation_us
+        ):
+            invalid_reasons.append("malformed legacy ssd_completion_poll_summary")
+            poll_protocol_invalid = True
+            poll_summary_seen = False
+        else:
             poll_summary_seen = True
-            calls = integer(event, "calls")
-            if calls is None:
-                calls = integer(event, "poll_calls")
-            examined = integer(event, "jobs_examined")
-            completed = integer(event, "completed_jobs")
-            cpu_us = number(event, "poll_cpu_us")
-            observation_us = number(event, "observation_elapsed_us")
-            if None in {calls, examined, completed, cpu_us, observation_us}:
-                invalid_reasons.append("malformed ssd_completion_poll_summary")
-                continue
-            poll_calls += int(calls)
-            poll_jobs_examined += int(examined)
-            poll_completed_jobs += int(completed)
-            poll_cpu_us += float(cpu_us)
-            poll_observation_elapsed_us = max(
-                poll_observation_elapsed_us,
-                float(observation_us),
+            poll_source_ids = ["legacy-unattributed"]
+            poll_final_summary_seen = True
+            poll_calls = int(calls)
+            poll_jobs_examined = int(examined)
+            poll_completed_jobs = int(completed)
+            poll_cpu_us = float(cpu_us)
+            poll_observation_elapsed_us = float(observation_us)
+    elif new_poll_events:
+        by_source: dict[str, list[dict[str, Any]]] = {}
+        source_input_sequences: dict[str, int] = {}
+        valid_new_snapshots = 0
+        for event in new_poll_events:
+            name = str(event.get("event", "") or "")
+            source_id = event.get("source_id")
+            sequence = strict_nonnegative_int(event, "snapshot_seq")
+            started_ns = strict_nonnegative_int(
+                event, "observation_started_monotonic_ns"
             )
+            snapshot_ns = strict_nonnegative_int(event, "snapshot_monotonic_ns")
+            calls = strict_nonnegative_int(event, "calls")
+            examined = strict_nonnegative_int(event, "jobs_examined")
+            completed = strict_nonnegative_int(event, "completed_jobs")
+            cpu_us = strict_nonnegative_number(event, "poll_cpu_us")
+            elapsed_us = strict_nonnegative_number(
+                event, "observation_elapsed_us"
+            )
+            final = event.get("final")
+            if (
+                not isinstance(source_id, str)
+                or not source_id
+                or sequence is None
+                or sequence <= 0
+                or started_ns is None
+                or started_ns <= 0
+                or snapshot_ns is None
+                or snapshot_ns <= started_ns
+                or None in {calls, examined, completed, cpu_us, elapsed_us}
+                or event.get("success") is not True
+                or calls <= 0
+                or elapsed_us <= 0.0
+                or examined < completed
+                or cpu_us > elapsed_us
+                or not isinstance(final, bool)
+                or (name == "ssd_completion_poll_snapshot" and final)
+                or (name == "ssd_completion_poll_summary" and not final)
+            ):
+                invalid_reasons.append("malformed sequenced completion poll snapshot")
+                poll_protocol_invalid = True
+                continue
+            expected_elapsed_us = (snapshot_ns - started_ns) / 1_000.0
+            if abs(float(elapsed_us) - expected_elapsed_us) > max(
+                1.0, expected_elapsed_us * 1e-6
+            ):
+                invalid_reasons.append(
+                    "completion poll elapsed disagrees with monotonic window"
+                )
+                poll_protocol_invalid = True
+                continue
+            normalized = {
+                "source_id": source_id,
+                "snapshot_seq": sequence,
+                "observation_started_monotonic_ns": started_ns,
+                "snapshot_monotonic_ns": snapshot_ns,
+                "calls": calls,
+                "jobs_examined": examined,
+                "completed_jobs": completed,
+                "poll_cpu_us": cpu_us,
+                "observation_elapsed_us": elapsed_us,
+                "final": final,
+            }
+            previous_input_sequence = source_input_sequences.get(source_id)
+            if (
+                previous_input_sequence is not None
+                and sequence <= previous_input_sequence
+            ):
+                invalid_reasons.append(
+                    f"duplicate or reversed completion poll sequence for {source_id}"
+                )
+                poll_protocol_invalid = True
+            source_input_sequences[source_id] = sequence
+            by_source.setdefault(source_id, []).append(normalized)
+
+        latest_by_source: dict[str, dict[str, Any]] = {}
+        for source_id, rows in by_source.items():
+            previous: dict[str, Any] | None = None
+            final_seen_for_source = False
+            for row in sorted(rows, key=lambda item: int(item["snapshot_seq"])):
+                if previous is not None:
+                    if row["snapshot_seq"] <= previous["snapshot_seq"]:
+                        invalid_reasons.append(
+                            f"duplicate or reversed completion poll sequence for {source_id}"
+                        )
+                        poll_protocol_invalid = True
+                        continue
+                    if (
+                        row["observation_started_monotonic_ns"]
+                        != previous["observation_started_monotonic_ns"]
+                        or row["snapshot_monotonic_ns"]
+                        <= previous["snapshot_monotonic_ns"]
+                        or row["calls"] < previous["calls"]
+                        or (
+                            not row["final"]
+                            and row["calls"] == previous["calls"]
+                        )
+                        or row["jobs_examined"] < previous["jobs_examined"]
+                        or row["completed_jobs"] < previous["completed_jobs"]
+                        or row["poll_cpu_us"] < previous["poll_cpu_us"]
+                        or row["observation_elapsed_us"]
+                        <= previous["observation_elapsed_us"]
+                    ):
+                        invalid_reasons.append(
+                            f"non-monotonic completion poll cumulative snapshot for {source_id}"
+                        )
+                        poll_protocol_invalid = True
+                        continue
+                    if final_seen_for_source:
+                        invalid_reasons.append(
+                            f"completion poll snapshot follows final summary for {source_id}"
+                        )
+                        poll_protocol_invalid = True
+                        continue
+                if row["final"]:
+                    if final_seen_for_source:
+                        invalid_reasons.append(
+                            f"duplicate completion poll final summary for {source_id}"
+                        )
+                        poll_protocol_invalid = True
+                        continue
+                    final_seen_for_source = True
+                previous = row
+                valid_new_snapshots += 1
+            if previous is not None:
+                latest_by_source[source_id] = previous
+
+        poll_source_ids = sorted(latest_by_source)
+        if len(latest_by_source) > 1:
+            invalid_reasons.append(
+                "multiple completion poll sources require an explicit "
+                "multi-tier observation contract"
+            )
+            poll_protocol_invalid = True
+        if valid_new_snapshots and not poll_protocol_invalid:
+            poll_summary_seen = True
+            for row in latest_by_source.values():
+                poll_calls += int(row["calls"])
+                poll_jobs_examined += int(row["jobs_examined"])
+                poll_completed_jobs += int(row["completed_jobs"])
+                poll_cpu_us += float(row["poll_cpu_us"])
+                poll_observation_elapsed_us = max(
+                    poll_observation_elapsed_us,
+                    float(row["observation_elapsed_us"]),
+                )
+            poll_final_summary_seen = any(
+                row["final"] for row in latest_by_source.values()
+            )
+            poll_pre_shutdown_snapshot_seen = any(
+                not row["final"]
+                for rows in by_source.values()
+                for row in rows
+            )
+        else:
+            poll_summary_seen = False
+
+    if poll_protocol_invalid:
+        poll_summary_seen = False
+        poll_calls = 0
+        poll_jobs_examined = 0
+        poll_completed_jobs = 0
+        poll_cpu_us = 0.0
+        poll_observation_elapsed_us = 0.0
+        poll_final_summary_seen = False
+        poll_pre_shutdown_snapshot_seen = False
 
     causal_keys: set[tuple[str, str, int, int]] = set()
     causal_tokens = 0
@@ -642,6 +889,11 @@ def _promotion_execution_funnel(
         },
         "completion_queue": {
             "summary_seen": poll_summary_seen,
+            "snapshot_count": poll_snapshot_count,
+            "source_count": len(poll_source_ids),
+            "source_ids": poll_source_ids,
+            "final_summary_seen": poll_final_summary_seen,
+            "pre_shutdown_snapshot_seen": poll_pre_shutdown_snapshot_seen,
             "poll_calls": poll_calls if poll_summary_seen else None,
             "jobs_examined": poll_jobs_examined if poll_summary_seen else None,
             "completed_jobs": poll_completed_jobs if poll_summary_seen else None,

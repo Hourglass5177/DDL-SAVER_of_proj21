@@ -19,6 +19,44 @@ from src.integration.vllm.offloading.metrics import OffloadMetrics, aggregate_me
 from src.runtime.adaptive_metrics import _policy_events_by_phase
 
 
+def _record_completion_poll(
+    metrics,
+    *,
+    event="ssd_completion_poll_snapshot",
+    source_id="tier-a",
+    snapshot_seq=1,
+    started_ns=1_000_000,
+    snapshot_ns=2_000_000,
+    calls=1,
+    jobs_examined=1,
+    completed_jobs=0,
+    poll_cpu_us=3.0,
+    observation_elapsed_us=None,
+    final=False,
+    timestamp_ns=1,
+    success=True,
+):
+    metrics.record(
+        event,
+        success=success,
+        source_id=source_id,
+        snapshot_seq=snapshot_seq,
+        observation_started_monotonic_ns=started_ns,
+        snapshot_monotonic_ns=snapshot_ns,
+        calls=calls,
+        jobs_examined=jobs_examined,
+        completed_jobs=completed_jobs,
+        poll_cpu_us=poll_cpu_us,
+        observation_elapsed_us=(
+            (snapshot_ns - started_ns) / 1_000.0
+            if observation_elapsed_us is None
+            else observation_elapsed_us
+        ),
+        final=final,
+        timestamp_ns=timestamp_ns,
+    )
+
+
 def test_metrics_keep_external_lookup_separate_from_physical_gpu_completion(tmp_path):
     metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
     metrics.record("external_lookup", ready=True, blocks=1, tokens=16)
@@ -99,6 +137,226 @@ def test_metrics_ignore_other_run_and_require_current_run_identity(tmp_path):
     assert aggregate_metrics(tmp_path, "current")["external_hit_tokens"] == 16
 
 
+def test_promotion_funnel_uses_latest_sequenced_poll_snapshot_without_summing(
+    tmp_path,
+):
+    metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
+    # Deliberately reverse wall-clock timestamps: source/sequence, not wall
+    # timestamp, defines the cumulative observation order.
+    _record_completion_poll(
+        metrics,
+        snapshot_seq=1,
+        calls=2,
+        jobs_examined=3,
+        completed_jobs=1,
+        poll_cpu_us=4.0,
+        timestamp_ns=20,
+    )
+    _record_completion_poll(
+        metrics,
+        event="ssd_completion_poll_summary",
+        snapshot_seq=2,
+        snapshot_ns=3_000_000,
+        calls=5,
+        jobs_examined=8,
+        completed_jobs=2,
+        poll_cpu_us=11.0,
+        final=True,
+        timestamp_ns=10,
+    )
+    metrics.flush()
+
+    completion_queue = aggregate_metrics(tmp_path, "run")[
+        "promotion_execution_funnel"
+    ]["opportunities"]["completion_queue"]
+    assert completion_queue == {
+        "summary_seen": True,
+        "snapshot_count": 1,
+        "source_count": 1,
+        "source_ids": ["tier-a"],
+        "final_summary_seen": True,
+        "pre_shutdown_snapshot_seen": True,
+        "poll_calls": 5,
+        "jobs_examined": 8,
+        "completed_jobs": 2,
+        "conservative_potential_us": 11.0,
+        "observation_elapsed_us": 2_000.0,
+    }
+
+
+def test_promotion_funnel_accepts_pre_shutdown_snapshot_without_final_summary(
+    tmp_path,
+):
+    metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
+    _record_completion_poll(
+        metrics,
+        poll_cpu_us=60_000.0,
+        snapshot_ns=1_001_000_000,
+        calls=4,
+        jobs_examined=7,
+        completed_jobs=2,
+    )
+    metrics.flush()
+
+    funnel = aggregate_metrics(tmp_path, "run")["promotion_execution_funnel"]
+    assert funnel["valid"] is True
+    completion = funnel["opportunities"]["completion_queue"]
+    assert completion["summary_seen"] is True
+    assert completion["source_count"] == 1
+    assert completion["final_summary_seen"] is False
+    assert completion["pre_shutdown_snapshot_seen"] is True
+    assert completion["poll_calls"] == 4
+    assert completion["conservative_potential_us"] == 60_000.0
+    assert completion["observation_elapsed_us"] == 1_000_000.0
+
+    shadow = competition_metrics._promotion_shadow_evidence(
+        {"promotion_execution_funnel": funnel},
+        {
+            "request_ids": ["request-a"],
+            "steady_state": {
+                "duration": 1.0,
+                "warmup_requests_excluded": 0,
+            },
+        },
+        None,
+        required=True,
+    )
+    assert shadow["passed"] is True
+    assert shadow["decision"] == "candidate"
+    assert shadow["selected_route"] == "completion_queue"
+
+
+def test_promotion_funnel_accepts_one_legacy_completion_poll_summary(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
+    metrics.record(
+        "ssd_completion_poll_summary",
+        success=True,
+        calls=3,
+        jobs_examined=4,
+        completed_jobs=1,
+        poll_cpu_us=7.0,
+        observation_elapsed_us=9.0,
+    )
+    metrics.flush()
+
+    completion_queue = aggregate_metrics(tmp_path, "run")[
+        "promotion_execution_funnel"
+    ]["opportunities"]["completion_queue"]
+    assert completion_queue["summary_seen"] is True
+    assert completion_queue["snapshot_count"] == 0
+    assert completion_queue["source_count"] == 1
+    assert completion_queue["source_ids"] == ["legacy-unattributed"]
+    assert completion_queue["final_summary_seen"] is True
+    assert completion_queue["pre_shutdown_snapshot_seen"] is False
+    assert completion_queue["poll_calls"] == 3
+
+
+@pytest.mark.parametrize(
+    ("records", "reason"),
+    [
+        (
+            [
+                {"snapshot_seq": 1},
+                {
+                    "event": "ssd_completion_poll_summary",
+                    "snapshot_seq": 1,
+                    "snapshot_ns": 3_000_000,
+                    "final": True,
+                },
+            ],
+            "duplicate or reversed completion poll sequence",
+        ),
+        (
+            [
+                {"snapshot_seq": 1, "calls": 2},
+                {
+                    "event": "ssd_completion_poll_summary",
+                    "snapshot_seq": 2,
+                    "snapshot_ns": 3_000_000,
+                    "calls": 1,
+                    "final": True,
+                },
+            ],
+            "non-monotonic completion poll cumulative snapshot",
+        ),
+        ([{"source_id": ""}], "malformed sequenced completion poll snapshot"),
+        ([{"success": False}], "malformed sequenced completion poll snapshot"),
+        (
+            [
+                {
+                    "observation_elapsed_us": 900.0,
+                }
+            ],
+            "completion poll elapsed disagrees with monotonic window",
+        ),
+    ],
+)
+def test_promotion_funnel_rejects_invalid_sequenced_completion_poll(
+    tmp_path, records, reason
+):
+    metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
+    for index, overrides in enumerate(records):
+        _record_completion_poll(
+            metrics,
+            timestamp_ns=index + 1,
+            **overrides,
+        )
+    metrics.flush()
+
+    funnel = aggregate_metrics(tmp_path, "run")["promotion_execution_funnel"]
+    assert funnel["valid"] is False
+    assert any(reason in item for item in funnel["invalid_reasons"])
+    completion_queue = funnel["opportunities"]["completion_queue"]
+    assert completion_queue["summary_seen"] is False
+    assert completion_queue["conservative_potential_us"] is None
+    assert completion_queue["observation_elapsed_us"] is None
+
+
+def test_promotion_funnel_rejects_multiple_poll_sources_in_single_tier_shadow(
+    tmp_path,
+):
+    metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
+    _record_completion_poll(
+        metrics,
+        source_id="tier-a",
+        poll_cpu_us=30_000.0,
+        snapshot_ns=1_001_000_000,
+    )
+    _record_completion_poll(
+        metrics,
+        source_id="tier-b",
+        poll_cpu_us=30_000.0,
+        snapshot_ns=1_001_000_000,
+    )
+    metrics.flush()
+
+    funnel = aggregate_metrics(tmp_path, "run")["promotion_execution_funnel"]
+    completion = funnel["opportunities"]["completion_queue"]
+    assert funnel["valid"] is False
+    assert any(
+        "multiple completion poll sources" in reason
+        for reason in funnel["invalid_reasons"]
+    )
+    assert completion["source_count"] == 2
+    assert completion["source_ids"] == ["tier-a", "tier-b"]
+    assert completion["summary_seen"] is False
+    assert completion["conservative_potential_us"] is None
+    shadow = competition_metrics._promotion_shadow_evidence(
+        {"promotion_execution_funnel": funnel},
+        {
+            "request_ids": ["request-a"],
+            "steady_state": {
+                "duration": 1.0,
+                "warmup_requests_excluded": 0,
+            },
+        },
+        None,
+        required=True,
+    )
+    assert shadow["decision"] == "invalid"
+    assert shadow["selected_route"] is None
+
+
 def test_promotion_funnel_counts_only_ordered_per_request_key_chain(tmp_path):
     metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
     source = {
@@ -172,6 +430,7 @@ def test_promotion_funnel_counts_only_ordered_per_request_key_chain(tmp_path):
     assert funnel["causal_gpu_completed_keys"] == 1
     assert funnel["causal_gpu_completed_tokens"] == 16
     assert funnel["aggregate_external_hit_excluded"] is True
+    assert funnel["opportunities"]["completion_queue"]["summary_seen"] is None
     assert result["external_hit_tokens"] == 16
 
     metrics.record(
