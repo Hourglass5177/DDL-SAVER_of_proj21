@@ -1,8 +1,10 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-27，最新数据面代码绑定
-> `0e25171c4805ec93cae588f6c4f40a6c18206c87`，最新8 RPS原生固定A/B绑定
-> `9b1b9bd77252310c679ed153130934d4cba3591c`。6×4096 SSD资格和既有3/3.5 RPS开发期诊断
+> 最后核对：2026-07-28，最新数据面代码绑定
+> `96e392822dba93737b613e9e391dd5998d6f828e`；最新8 RPS
+> `promotion_execution_funnel` shadow已按fail-closed合同停止，不能形成性能结论。此前
+> 8 RPS原生固定A/B绑定`9b1b9bd77252310c679ed153130934d4cba3591c`。6×4096 SSD资格和
+> 既有3/3.5 RPS开发期诊断
 > 已完成且不重做；8 RPS压力点中，256-token probation虽提高external-hit tokens并降低
 > 物理移动，却使steady throughput下降1.43%、steady SLO-goodput下降13.75%，故整条
 > frontier缩窄路线严格`No-Go`。本轮没有修改热代码或默认值；正式search继续冻结。更早的
@@ -876,6 +878,38 @@ tokens不降，才可进入一次既有6x4096资格复核。
 这些只证明shadow consumer和fail-closed合同闭合，不证明吞吐、有效上下文或命中率提高。
 最终独立auditor复审无阻断，允许提交、推送并执行唯一一次锁定8 RPS shadow。
 
+唯一一次云端shadow已经执行并按门禁停止：
+
+- 本地实现、92项聚焦回归和独立审计已提交、推送为
+  `96e392822dba93737b613e9e391dd5998d6f828e`；云端detached clean worktree为
+  `/root/proj21-shadow-96e3928`，原`/root/autodl-tmp/proj21`脏树未触碰。
+- Qwen3-4B、80请求、4096 tokens、8 RPS point绑定trace SHA
+  `a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`。commit/dirty、
+  exact arrival、request/response ID、80/80完成、输出完整性和资源窗口均通过。
+- 逐key漏斗观测到2个physical flights、2个SSD validation、2个CPU commit及1个GPU
+  prepare/complete；严格因果覆盖56 keys、896 tokens，并明确排除aggregate
+  `external_hit_tokens=1040`。
+- scheduler/worker JSONL缺少`ssd_completion_poll_summary`，completion observation
+  window因而无效，`completion_queue` headroom不可解析。结果严格为`decision=invalid`、
+  `measurement_valid=false`，实验立即停止；没有重跑、没有选择或实现候选，也没有吞吐、
+  goodput、命中率或性能提升claim。
+- summary当前只由`SSDTier.shutdown()`发出；server log显示vLLM收到SIGTERM后采用
+  abort/0s并内部force-kill一个remaining process，另有一个`resource_tracker` semaphore
+  warning。该时序与tier teardown/metrics flush未完成一致，但独立审计完成前只记为高可信
+  根因，不写成已证明的SAVER泄漏。
+- runner-owned process group已消失，已知mmap和point SSD payload已清理；这些证据不等于
+  OS级绝对零残留。工件root为`/root/autodl-tmp/proj21-shadow-96e3928-r8/`；point、
+  cleanup、scheduler metrics和server log SHA256分别为
+  `5a4abc9970b2ed17cfc736060ded811f74c8be10b66788a862dfaadead802519`、
+  `e6f1a2b6a3be50c4c903b7764973063b2621e1c6662821ff41dac124f816579c`、
+  `9508fb817e43480bf04cc0f050eb727819ece4e3a86df9f3ba31dbd6dcc488d4`和
+  `bbd16e458f01707c611706d946510daba72fe4f1de62436a849abc334aced426`。
+
+用户随后要求暂停。恢复后的唯一任务是局部修复diagnostic completion-poll累计摘要的
+生命周期可见性，使它在外部停服前产生可审计快照且不污染summary/正式热路径；补最小
+正反例并独立审计。没有新的书面Go不得重跑shadow；不得把缺失摘要当0、放宽门禁、启动
+候选A/B、正式goodput、容量、8192、seed、完整消融或最终矩阵。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -1501,6 +1535,11 @@ candidate一次。任一停止条件触发即冻结工件，不换rate、不重�
 §1.15的8 RPS current/candidate现已各完成一次并严格判定frontier缩窄路线`No-Go`。当前
 唯一任务恢复为冻结原始工件、默认1024和本轮结论，完成独立审计与文档检查点；之后等待
 新的结构优化方向，不追加rate、阈值或条件分支。
+
+2026-07-28在线策略执行数据面shadow实现已在`96e3928`闭合并推送；唯一云端8 RPS
+diagnostic因completion poll summary生命周期不可见而`decision=invalid`并fail-closed停止。
+用户随后要求暂停。恢复后的唯一任务是修复该diagnostic-only摘要在外部停服前的可见性，
+完成最小测试和独立审计；没有新的书面Go不得重跑shadow或进入任何结构候选。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新8 RPS固定A/B clean worktree为
 `/root/proj21-frontier8-9b1b9bd`，上一3.5 RPS fixed A/B worktree为

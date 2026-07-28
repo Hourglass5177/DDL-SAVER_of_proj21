@@ -1848,3 +1848,36 @@ candidate：
 - 尚未提交、推送或上云；尚无性能提升结论。下一步仅在最终auditor复审通过后提交推送并跑
   唯一一次8 RPS shadow。
 - 最终独立auditor复审无阻断：允许提交推送与单次locked shadow；仍不构成性能claim。
+
+### 2026-07-28 8 RPS promotion shadow fail-closed暂停点
+
+- funnel实现、92项聚焦回归、静态门禁和最终独立审计已提交推送：
+  `gzy/origin-gzy=96e392822dba93737b613e9e391dd5998d6f828e`；`develop`仍为
+  `dd09edc65b96f32c912a24ce4ecd0a157541c84e`，本轮未请求合并。
+- 云端新建detached clean worktree`/root/proj21-shadow-96e3928`；未知修改的
+  `/root/autodl-tmp/proj21`保持原样。模型为既有Qwen3-4B snapshot，trace SHA为
+  `a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`。
+- 唯一一次80-request/4096-token/8 RPS diagnostic完成80/80、0失败；commit/dirty、
+  request/response ID、exact arrival、输出完整性和资源门禁通过。真实逐key因果链为
+  2 flights→2 SSD validation→2 CPU commit→1 GPU prepare/complete，覆盖56 keys/896
+  tokens；aggregate external hit没有进入该口径。
+- 门禁失败原因为`ssd_completion_poll_summary`缺失、poll observation window无效、
+  `completion_queue` headroom unresolved。结果为`decision=invalid`、
+  `measurement_valid=false`、`performance_claim_eligible=false`；没有重跑、没有选择或
+  实现候选，不得引用本点声明性能收益。
+- 高可信根因为summary仅在`SSDTier.shutdown()`发出，而vLLM收到SIGTERM后采用abort/0s并
+  内部force-kill一个remaining process，tier teardown/metrics flush没有留下summary。
+  server log另有一个`resource_tracker` semaphore warning；这只是cleanup caveat，不能
+  单凭警告归因为SAVER泄漏。
+- runner-owned group已消失，point SSD payload与已知mmap已删除；不能据此声称OS级绝对
+  零残留。
+- 工件root：`/root/autodl-tmp/proj21-shadow-96e3928-r8/`。SHA256：
+  point `5a4abc9970b2ed17cfc736060ded811f74c8be10b66788a862dfaadead802519`；
+  cleanup `e6f1a2b6a3be50c4c903b7764973063b2621e1c6662821ff41dac124f816579c`；
+  scheduler metrics
+  `9508fb817e43480bf04cc0f050eb727819ece4e3a86df9f3ba31dbd6dcc488d4`；
+  server log `bbd16e458f01707c611706d946510daba72fe4f1de62436a849abc334aced426`。
+- 用户要求暂停。恢复后的唯一任务：只修diagnostic completion-poll累计摘要的生命周期
+  可见性，使其在外部停服前可采信且不污染summary/正式热路径；补最小正反例与独立审计。
+  门禁不得放宽，缺失不得按0处理；没有新书面Go不得重跑shadow，也不得启动候选A/B、
+  goodput、容量、8192、seed、消融或最终矩阵。
