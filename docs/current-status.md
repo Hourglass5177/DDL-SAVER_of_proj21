@@ -823,6 +823,59 @@ goodput、容量、8192、顺序平衡、完整消融和最终矩阵。
   `d6ec8c2e8cd786475cf31f6c702488df5e01efb923fcd1f4df52e690a42a883b`/
   `89c0ea816d38244bdd54e95235fd2edfa271366874863fdb98f010e1cff68504`。
 
+## 1.16 2026-07-28 在线策略执行数据面shadow书面Go
+
+用户确认现有在线学习仍是唯一驱逐、加载、准入和预取决策者；本轮不修改
+`PolicySignals -> SAVERDecision`、FTRL/Ghost学习、frontier或策略默认值。当前唯一任务是
+先补齐从已接纳load到真实GPU完成的逐request/key物理执行漏斗，再用一个既有8 RPS固定点
+判断执行数据面是否存在至少5%的端点优化上界。
+
+本Go只解冻：
+
+1. 在现有promotion plan、shared flight和SSD job上增加不改变行为的时间、consumer、
+   detach、staged/commit和GPU完成归属；
+2. consumer输出`promotion_execution_funnel.v1`，严格按
+   `run + request + job + key + generation`对账
+   `plan -> flight -> SSD validated -> CPU committed -> GPU prepared -> GPU completed`；
+3. 本地聚焦测试、tester与auditor闭合后，提交并在新detached clean worktree运行一次
+   Qwen3-4B、80请求、4096 token、8 RPS、CPU 0.25 GiB、SSD 4 GiB、MLT off的shadow；
+4. 分别计算zero-increment shared join、late CPU binding、producer supersession和
+   completion queue的保守非重叠上界。只有最大值不低于steady窗口的5%，才允许实现其中
+   唯一一个候选；差距小于1个百分点时按
+   `completion queue -> shared join -> producer supersession -> late bind`选择。
+
+aggregate external hit不进入SSD物理命中分子；只有同request/key的严格
+`ssd load -> CPU publish -> GPU prepare -> GPU complete`链可采信。`prepare_store`只表示
+producer尝试，只有`complete_store(success=True)`可作为CPU producer覆盖证据；当前公开接口
+没有异步per-key APC ready通知，本轮不以APC aggregate或请求结束推断可取消key。
+
+shadow任一身份、arrival、输出、资源、事件顺序、引用/预算收敛或工件合同失败立即停止。
+四条路线均低于5%时直接`No-Go`，不实现微优化、不增加rate/seed/阈值。正式goodput、容量
+搜索、8192、完整消融、顺序平衡、多seed和最终矩阵继续冻结。候选若被解冻，固定A/B仍须
+同commit、同trace和同资源，且steady吞吐至少提高5%或SLO-goodput提高10%、SSD到GPU因果
+tokens不降，才可进入一次既有6x4096资格复核。
+
+本地shadow骨架已实现但尚未产生性能结论：
+
+- 正式`summary`路径不采集新增阶段时钟、poll计时、source map或producer扫描；本轮字段只
+  在显式`--saver-promotion-shadow`强制的`diagnostic`模式启用；
+- GPU tokens只接受active consumer沿同`job/generation/key`通过
+  `submitted -> SSD validated -> CPU published -> GPU prepared -> GPU completed`的严格
+  递增链；坏key、伪request、重复prepare/complete及aggregate external hit均不能贡献；
+- shared上界只计source CPU publish之后仍残留的调度延迟；late bind只接受
+  `cpu_reserve_limit/cpu_allocation_unavailable`；producer按真实consumer归属且partial
+  flight不计；completion queue只计job snapshot与`future.done()`扫描；
+- request路线分子只覆盖replay steady request IDs；completion queue使用tier
+  `init -> shutdown`自身观测窗口，不再把全run分子除以steady分母；
+- runner硬绑定权威trace SHA
+  `a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`及既有
+  8 RPS资源合同。停服不clean立即失败；未证明进程组消失时保留SSD工件，禁止边运行边删除。
+
+本地最终聚焦复核为92项通过（manager 22、SSD 17、metrics/runner 53）；模块边界、仓库
+卫生、相关`compileall`和`git diff --check`通过。仓库当前共146项测试，仍低于200上限。
+这些只证明shadow consumer和fail-closed合同闭合，不证明吞吐、有效上下文或命中率提高。
+最终独立auditor复审无阻断，允许提交、推送并执行唯一一次锁定8 RPS shadow。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：

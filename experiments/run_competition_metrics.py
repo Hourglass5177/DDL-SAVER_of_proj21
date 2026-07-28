@@ -83,6 +83,9 @@ from src.runtime.saver_bench import (
 
 
 EXACT_TRACE_REPLAY_SCHEMA_VERSION = "saver.exact-trace-replay.v3"
+PROMOTION_SHADOW_TRACE_SHA256 = (
+    "a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582"
+)
 _ARRIVAL_TIMING_DISTRIBUTION_FIELDS = (
     "count",
     "mean",
@@ -621,6 +624,338 @@ def _saver_physical_reuse_evidence(saver: dict[str, Any]) -> dict[str, Any]:
             else None
         ),
         "ssd_roundtrip_exercised": ssd_roundtrip,
+    }
+
+
+def _promotion_shadow_evidence(
+    saver: dict[str, Any],
+    raw: dict[str, Any],
+    recompute_profile: dict[str, Any] | None,
+    *,
+    required: bool,
+) -> dict[str, Any]:
+    """Select at most one execution-data-plane route from audited headroom.
+
+    The four values are deliberately ceilings, not performance claims.  A
+    candidate is unlocked only when its observable ceiling reaches 5% of the
+    steady wall-clock window.  Missing attribution fails closed.
+    """
+
+    priority = (
+        "completion_queue",
+        "shared_zero_increment_join",
+        "producer_supersession",
+        "late_cpu_binding",
+    )
+    if not required:
+        return {
+            "schema_version": "saver.promotion-shadow-selection.v1",
+            "required": False,
+            "passed": True,
+            "reason": "",
+            "decision": "not_requested",
+            "selected_route": None,
+        }
+    funnel = saver.get("promotion_execution_funnel")
+    if not isinstance(funnel, dict):
+        return {
+            "schema_version": "saver.promotion-shadow-selection.v1",
+            "required": True,
+            "passed": False,
+            "reason": "promotion execution funnel is missing",
+            "decision": "invalid",
+            "selected_route": None,
+        }
+    reasons: list[str] = []
+    if funnel.get("available") is not True:
+        reasons.append("promotion execution funnel is unavailable")
+    if funnel.get("valid") is not True:
+        reasons.extend(
+            str(reason)
+            for reason in funnel.get("invalid_reasons", [])
+            if str(reason)
+        )
+    if funnel.get("aggregate_external_hit_excluded") is not True:
+        reasons.append("aggregate external hit was not explicitly excluded")
+    steady = raw.get("steady_state")
+    duration_s = (
+        steady.get("duration") if isinstance(steady, dict) else None
+    )
+    try:
+        duration_s = float(duration_s)
+    except (TypeError, ValueError):
+        duration_s = -1.0
+    if not math.isfinite(duration_s) or duration_s <= 0.0:
+        reasons.append("steady-state duration is missing or invalid")
+
+    opportunities = funnel.get("opportunities")
+    if not isinstance(opportunities, dict):
+        opportunities = {}
+        reasons.append("promotion opportunity summaries are missing")
+    potential_us: dict[str, float | None] = {}
+    for route in priority:
+        row = opportunities.get(route)
+        value = (
+            row.get("conservative_potential_us")
+            if isinstance(row, dict)
+            else None
+        )
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            numeric = -1.0
+        potential_us[route] = (
+            numeric if math.isfinite(numeric) and numeric >= 0.0 else None
+        )
+
+    request_ids = raw.get("request_ids")
+    warmup_excluded = (
+        steady.get("warmup_requests_excluded")
+        if isinstance(steady, dict)
+        else None
+    )
+    if (
+        not isinstance(request_ids, list)
+        or not all(isinstance(value, str) and value for value in request_ids)
+        or not isinstance(warmup_excluded, int)
+        or isinstance(warmup_excluded, bool)
+        or warmup_excluded < 0
+        or warmup_excluded >= len(request_ids)
+    ):
+        reasons.append("steady-state request identity boundary is invalid")
+        steady_request_ids: set[str] = set()
+    else:
+        steady_request_ids = set(request_ids[warmup_excluded:])
+
+    def union_us(intervals: list[tuple[int, int]]) -> float:
+        ordered = sorted(
+            (start, finish)
+            for start, finish in intervals
+            if start > 0 and finish > start
+        )
+        if not ordered:
+            return 0.0
+        total_ns = 0
+        active_start, active_finish = ordered[0]
+        for start, finish in ordered[1:]:
+            if start <= active_finish:
+                active_finish = max(active_finish, finish)
+                continue
+            total_ns += active_finish - active_start
+            active_start, active_finish = start, finish
+        total_ns += active_finish - active_start
+        return total_ns / 1_000.0
+
+    for route in ("shared_zero_increment_join", "producer_supersession"):
+        row = opportunities.get(route, {})
+        observations = (
+            row.get("interval_observations", [])
+            if isinstance(row, dict)
+            else None
+        )
+        unresolved = (
+            int(row.get("unresolved_event_count", 0) or 0)
+            if isinstance(row, dict)
+            else 1
+        )
+        if not isinstance(observations, list) or unresolved:
+            potential_us[route] = None
+            continue
+        intervals: list[tuple[int, int]] = []
+        valid = True
+        for observation in observations:
+            try:
+                start_ns = int(observation["start_timestamp_ns"])
+                finish_ns = int(observation["finish_timestamp_ns"])
+            except (KeyError, TypeError, ValueError):
+                valid = False
+                break
+            if route == "producer_supersession":
+                raw_beneficiaries = observation.get("beneficiary_request_ids")
+                if (
+                    not isinstance(raw_beneficiaries, list)
+                    or not raw_beneficiaries
+                    or not all(
+                        isinstance(value, str) and value
+                        for value in raw_beneficiaries
+                    )
+                ):
+                    valid = False
+                    break
+                belongs_to_steady = bool(
+                    set(raw_beneficiaries) & steady_request_ids
+                )
+            else:
+                request_id = str(observation.get("request_id", "") or "")
+                if not request_id:
+                    valid = False
+                    break
+                belongs_to_steady = request_id in steady_request_ids
+            if start_ns <= 0 or finish_ns <= start_ns:
+                valid = False
+                break
+            if belongs_to_steady:
+                intervals.append((start_ns, finish_ns))
+        potential_us[route] = union_us(intervals) if valid else None
+
+    late_row = opportunities.get("late_cpu_binding", {})
+    late_observations = (
+        late_row.get("observations", [])
+        if isinstance(late_row, dict)
+        else None
+    )
+    try:
+        profile_us = float(
+            (recompute_profile or {})["saver_recompute_cost_us"]
+        )
+        profile_tokens = int(
+            (recompute_profile or {})["saver_recompute_tokens"]
+        )
+    except (KeyError, TypeError, ValueError):
+        profile_us = -1.0
+        profile_tokens = 0
+    late_intervals: list[tuple[int, int]] = []
+    late_derivable = isinstance(late_observations, list)
+    if late_derivable:
+        for observation in late_observations:
+            if not isinstance(observation, dict):
+                late_derivable = False
+                break
+            request_id = str(observation.get("request_id", "") or "")
+            if not request_id:
+                late_derivable = False
+                break
+            if request_id not in steady_request_ids:
+                continue
+            recompute_us = observation.get("recompute_cost_us")
+            if recompute_us is None:
+                try:
+                    saved_tokens = int(observation["saved_tokens"])
+                except (KeyError, TypeError, ValueError):
+                    late_derivable = False
+                    break
+                if (
+                    saved_tokens <= 0
+                    or not math.isfinite(profile_us)
+                    or profile_us <= 0.0
+                    or profile_tokens <= 0
+                ):
+                    late_derivable = False
+                    break
+                recompute_ceiling_us = profile_us * saved_tokens / profile_tokens
+            else:
+                try:
+                    recompute_ceiling_us = float(recompute_us)
+                except (TypeError, ValueError):
+                    late_derivable = False
+                    break
+            load_us = observation.get("load_cost_us")
+            try:
+                load_floor_us = 0.0 if load_us is None else float(load_us)
+                event_ns = int(observation["timestamp_ns"])
+            except (KeyError, TypeError, ValueError):
+                late_derivable = False
+                break
+            if (
+                not math.isfinite(recompute_ceiling_us)
+                or recompute_ceiling_us < 0.0
+                or not math.isfinite(load_floor_us)
+                or load_floor_us < 0.0
+                or event_ns <= 0
+            ):
+                late_derivable = False
+                break
+            ceiling_us = max(0.0, recompute_ceiling_us - load_floor_us)
+            late_intervals.append(
+                (event_ns, event_ns + int(ceiling_us * 1_000.0))
+            )
+    potential_us["late_cpu_binding"] = (
+        union_us(late_intervals) if late_derivable else None
+    )
+
+    completion = opportunities.get("completion_queue", {})
+    if (
+        not isinstance(completion, dict)
+        or completion.get("summary_seen") is not True
+    ):
+        reasons.append("SSD completion polling summary is missing")
+    missing_routes = [
+        route for route, value in potential_us.items() if value is None
+    ]
+    if missing_routes:
+        reasons.append(
+            "unresolved promotion headroom: " + ", ".join(missing_routes)
+        )
+    completion_observation_us = (
+        completion.get("observation_elapsed_us")
+        if isinstance(completion, dict)
+        else None
+    )
+    try:
+        completion_observation_us = float(completion_observation_us)
+    except (TypeError, ValueError):
+        completion_observation_us = -1.0
+    if (
+        not math.isfinite(completion_observation_us)
+        or completion_observation_us <= 0.0
+    ):
+        reasons.append("completion polling observation window is invalid")
+    denominator_us = {
+        route: (
+            completion_observation_us
+            if route == "completion_queue"
+            else duration_s * 1_000_000.0
+        )
+        for route in priority
+    }
+    fractions = {
+        route: (
+            value / denominator_us[route]
+            if value is not None
+            and denominator_us[route] > 0.0
+            else None
+        )
+        for route, value in potential_us.items()
+    }
+    if reasons:
+        return {
+            "schema_version": "saver.promotion-shadow-selection.v1",
+            "required": True,
+            "passed": False,
+            "reason": "; ".join(sorted(set(reasons))),
+            "decision": "invalid",
+            "selected_route": None,
+            "steady_duration_s": duration_s if duration_s > 0.0 else None,
+            "potential_us": potential_us,
+            "route_denominator_us": denominator_us,
+            "headroom_fraction": fractions,
+        }
+
+    maximum = max(float(value) for value in fractions.values())
+    selected_route = next(
+        route
+        for route in priority
+        if float(fractions[route]) >= maximum - 0.01
+    )
+    decision = "candidate" if maximum >= 0.05 else "no_go"
+    return {
+        "schema_version": "saver.promotion-shadow-selection.v1",
+        "required": True,
+        "passed": True,
+        "reason": "",
+        "decision": decision,
+        "threshold_fraction": 0.05,
+        "tie_window_fraction": 0.01,
+        "tie_priority": list(priority),
+        "selected_route": selected_route if decision == "candidate" else None,
+        "maximum_headroom_fraction": maximum,
+        "steady_duration_s": duration_s,
+        "potential_us": potential_us,
+        "route_denominator_us": denominator_us,
+        "headroom_fraction": fractions,
+        "interpretation": (
+            "selection ceiling only; requires fixed A/B before any performance claim"
+        ),
     }
 
 
@@ -1332,6 +1667,12 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
             args, "promotion_queue_safety_factor", 2.0
         ),
         promotion_max_waiters=getattr(args, "promotion_max_waiters", 64),
+        metrics_mode=(
+            "diagnostic"
+            if mode == "saver-offload"
+            and bool(getattr(args, "saver_promotion_shadow", False))
+            else None
+        ),
         kv_cache_dtype=args.kv_cache_dtype,
         enable_request_id_headers=bool(getattr(args, "_trace_path", None)),
         workload="serving_goodput",
@@ -1696,7 +2037,12 @@ def _ensure_point_disk_budget(run_dir: Path, ssd_gb: float) -> None:
         )
 
 
-def _cleanup_point_ssd(run_dir: Path, *, retain: bool) -> None:
+def _cleanup_point_ssd(
+    run_dir: Path,
+    *,
+    retain: bool,
+    deferred_reason: str = "",
+) -> None:
     """Remove reproducible KV payloads after preserving point evidence."""
     roots = _point_ssd_roots(run_dir)
     existing = [path for path in roots if path.exists()]
@@ -1707,6 +2053,8 @@ def _cleanup_point_ssd(run_dir: Path, *, retain: bool) -> None:
         "retained": bool(retain),
         "removed": False,
         "error": "",
+        "cleanup_deferred": bool(deferred_reason),
+        "deferred_reason": deferred_reason,
     }
     if existing and not retain:
         try:
@@ -1745,6 +2093,7 @@ def _run_goodput_point(
         "passed": False,
         "reason": "server did not publish commit identity",
     }
+    shutdown_evidence: dict[str, Any] | None = None
     started = time.monotonic()
     startup_s: float | None = None
     try:
@@ -1841,8 +2190,34 @@ def _run_goodput_point(
             else args.settle_seconds
         )
         time.sleep(settle_seconds)
+        if (
+            server is not None
+            and mode == "saver-offload"
+            and bool(getattr(args, "saver_promotion_shadow", False))
+        ):
+            # The bounded poll summary is emitted when the tier closes.  The
+            # client and resource window are already complete, so stop the
+            # owned server before reading telemetry and let the normal finally
+            # block remain an idempotent fallback.
+            shutdown_evidence = _terminate_owned_server(server)
+            if shutdown_evidence.get("group_absent") is True:
+                server = None
+            if shutdown_evidence.get("clean") is not True:
+                raise RuntimeError(
+                    "shadow server shutdown did not converge cleanly: "
+                    + str(shutdown_evidence)
+                )
         saver = _collect_saver_internals(
             server_args._metrics_path, server_args._metrics_run_id
+        )
+        promotion_shadow = _promotion_shadow_evidence(
+            saver,
+            raw,
+            getattr(args, "_saver_recompute_profile", None),
+            required=(
+                mode == "saver-offload"
+                and bool(getattr(args, "saver_promotion_shadow", False))
+            ),
         )
         policy_phase = (
             _policy_events_by_phase(
@@ -1922,6 +2297,7 @@ def _run_goodput_point(
             and policy_attribution["passed"]
             and resource_valid
             and clean_commit_identity
+            and promotion_shadow["passed"]
             and not throughput_measurement_failures
         )
         measurement_reasons = []
@@ -1941,6 +2317,8 @@ def _run_goodput_point(
             measurement_reasons.append("point lacks valid process-tree resource samples")
         if not clean_commit_identity:
             measurement_reasons.append("point lacks clean identified commit evidence")
+        if not promotion_shadow["passed"]:
+            measurement_reasons.append(promotion_shadow["reason"])
         if throughput_measurement_failures:
             measurement_reasons.append(
                 "invalid raw throughput metrics: "
@@ -1962,6 +2340,7 @@ def _run_goodput_point(
             and (connectivity_only or policy_attribution["passed"])
             and (resource_valid or getattr(args, "diagnostic", False))
             and commit_evidence["passed"]
+            and promotion_shadow["passed"]
             and not throughput_measurement_failures
         )
         reasons = []
@@ -1997,6 +2376,8 @@ def _run_goodput_point(
             reasons.append("formal point lacks valid process-tree resource samples")
         if not commit_evidence["passed"]:
             reasons.append(commit_evidence["reason"])
+        if not promotion_shadow["passed"]:
+            reasons.append(promotion_shadow["reason"])
         if throughput_measurement_failures:
             reasons.append(
                 "invalid raw throughput metrics: "
@@ -2025,6 +2406,7 @@ def _run_goodput_point(
             "keeps_up": keeps_up,
             "raw": raw,
             "saver": saver,
+            "promotion_shadow": promotion_shadow,
             "saver_physical_reuse": saver_reuse,
             "lmcache": lmcache,
             "trace": {
@@ -2042,6 +2424,7 @@ def _run_goodput_point(
             "git_dirty": server_args._git_dirty,
             "qualified_commit_evidence": commit_evidence,
             "same_boundary_correctness_gate": same_boundary_gate,
+            "owned_server_shutdown": shutdown_evidence,
             "elapsed_s": time.monotonic() - started,
             "recompute_profile": (
                 getattr(args, "_saver_recompute_profile", None)
@@ -2079,6 +2462,7 @@ def _run_goodput_point(
             "git_dirty": getattr(server_args, "_git_dirty", None),
             "qualified_commit_evidence": commit_evidence,
             "same_boundary_correctness_gate": same_boundary_gate,
+            "owned_server_shutdown": shutdown_evidence,
             "elapsed_s": time.monotonic() - started,
         }
         _atomic_json(run_dir / "point_result.json", result)
@@ -2086,10 +2470,32 @@ def _run_goodput_point(
     finally:
         try:
             if server is not None:
-                _terminate_owned_server(server)
+                final_shutdown = _terminate_owned_server(server)
+                if not isinstance(final_shutdown, dict):
+                    final_shutdown = {
+                        "available": False,
+                        "clean": False,
+                        "group_absent": False,
+                        "failure_code": "shutdown_evidence_missing",
+                    }
+                if shutdown_evidence is None:
+                    shutdown_evidence = final_shutdown
+                if final_shutdown.get("group_absent") is True:
+                    server = None
         finally:
             if mode == "saver-offload":
-                _cleanup_point_ssd(run_dir, retain=args.retain_point_ssd)
+                # Never remove a live server's SQLite/run-slab files.  A
+                # failed ownership/teardown check preserves the payload for
+                # diagnosis and avoids inducing secondary I/O corruption.
+                _cleanup_point_ssd(
+                    run_dir,
+                    retain=bool(args.retain_point_ssd or server is not None),
+                    deferred_reason=(
+                        "owned_server_process_group_not_confirmed_absent"
+                        if server is not None
+                        else ""
+                    ),
+                )
 
 
 def _median_for_rate(
@@ -3519,6 +3925,14 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--gate-result", action="append", default=[])
     parser.add_argument("--diagnostic", action="store_true")
     parser.add_argument(
+        "--saver-promotion-shadow",
+        action="store_true",
+        help=(
+            "run the single locked 8 RPS SAVER promotion execution-funnel "
+            "diagnostic and select at most one structural data-plane route"
+        ),
+    )
+    parser.add_argument(
         "--saver-policy-pair",
         action="store_true",
         help=(
@@ -3808,6 +4222,51 @@ def main() -> None:
             "--throughput-diagnostic-confirmations must be positive"
         )
     modes = _parse_modes(args.modes, diagnostic=args.diagnostic)
+    if args.saver_promotion_shadow:
+        shadow_contract = {
+            "diagnostic": args.diagnostic is True,
+            "throughput_phase": args.phase == "throughput",
+            "saver_only": modes == ["saver-offload"],
+            "locked_trace": bool(args.trace_path),
+            "one_8rps_point": args._throughput_diagnostic_rates == [8.0],
+            "one_confirmation": args.throughput_diagnostic_confirmations == 1,
+            "context_4096": args.context_len == 4096,
+            "output_1": args.output_len == 1,
+            "max_model_len_8192": args.max_model_len == 8192,
+            "gpu_utilization_045": math.isclose(
+                args.gpu_memory_utilization, 0.45
+            ),
+            "max_num_seqs_4": args.max_num_seqs == 4,
+            "max_concurrency_16": args.max_concurrency == 16,
+            "cpu_025_gib": math.isclose(args.cpu_gb, 0.25),
+            "ssd_4_gib": math.isclose(args.ssd_gb, 4.0),
+            "run_persistence": args.saver_persistence_mode == "run",
+            "mlt_off": args.mlt_mode == "off",
+            "adaptive_store": args.saver_store_admission_mode == "adaptive",
+            "backing_0_1": (
+                args.saver_backing_max_active_requests == 0
+                and args.saver_backing_max_inflight_jobs == 1
+            ),
+            "promotion_2_1": (
+                args.promotion_max_owners == 2
+                and math.isclose(args.promotion_reserve_ratio, 1.0)
+            ),
+            "80_requests": args.num_prompts == 80,
+            "zero_warmups": args.num_warmups == 0,
+            "recompute_4096": (
+                args.recompute_cost_us is not None
+                and args.recompute_cost_us > 0.0
+                and args.recompute_cost_tokens == 4096
+            ),
+        }
+        failed_shadow_contract = [
+            name for name, passed in shadow_contract.items() if not passed
+        ]
+        if failed_shadow_contract:
+            raise SystemExit(
+                "--saver-promotion-shadow contract failed: "
+                + ", ".join(failed_shadow_contract)
+            )
     if args.saver_policy_pair and modes != ["saver-offload"]:
         raise SystemExit(
             "--saver-policy-pair requires exactly --modes saver-offload"
@@ -3844,6 +4303,18 @@ def main() -> None:
         trace_requests, verified_manifest = load_trace(trace_path)
         if verified_manifest != trace_manifest:
             raise SystemExit("trace manifest changed after tokenizer verification")
+        if (
+            args.saver_promotion_shadow
+            and (
+                verified_manifest.get("trace_sha256")
+                != PROMOTION_SHADOW_TRACE_SHA256
+                or sha256_file(trace_path) != PROMOTION_SHADOW_TRACE_SHA256
+            )
+        ):
+            raise SystemExit(
+                "--saver-promotion-shadow requires the reviewed 8 RPS "
+                f"trace SHA {PROMOTION_SHADOW_TRACE_SHA256}"
+            )
         try:
             _validate_trace_contract(args, trace_requests, verified_manifest)
         except (RuntimeError, ValueError) as exc:

@@ -194,8 +194,10 @@ def _manager(primary, secondary, *, partial=True):
     manager._promotion_reserved_refs = {}
     manager._promotion_job_tokens = {}
     manager._promotion_key_jobs = {}
+    manager._next_promotion_flight_generation = 0
     manager._gpu_load_secondary_keys = {}
     manager._gpu_load_secondary_positions = {}
+    manager._gpu_load_secondary_sources = {}
     manager._diagnostic_candidates = {}
     manager._capacity_probe_bindings = {}
     manager._capacity_prepared_loads = {}
@@ -278,10 +280,29 @@ def test_complete_prefix_uses_real_reserve_and_completion_then_releases_all_owne
     manager = _manager(primary, tier)
     assert manager._reserve_scan(_scan("owner", keys, tier), 10)
     assert len(tier.jobs) == 1
+    submitted = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_flight_submitted"
+    )
+    assert submitted["request_id"] == "owner"
+    assert submitted["job_id"] == tier.jobs[0].job_id
+    assert submitted["flight_generation"] == 1
+    assert submitted["key_ids"] == sorted(
+        offloading_manager._key_id(key) for key in keys
+    )
+    assert submitted["submitted_monotonic_ns"] > 0
     tier.finish(True)
     manager._process_finished_jobs()
     assert manager._promotion_key_jobs == {}
     assert all(primary.state[key] is True for key in keys)
+    completed = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_flight_completed"
+    )
+    assert completed["flight_generation"] == submitted["flight_generation"]
+    assert isinstance(completed["cpu_published_monotonic_ns"], int)
     manager._release_promotion_plan("owner", "gpu_load_prepared")
     _assert_empty(manager)
     assert all(primary.pins[key] == 0 for key in keys)
@@ -423,6 +444,170 @@ def test_same_key_shared_flight_submits_once_and_converges_for_all_consumers(suc
         assert key not in primary.state
     _assert_empty(manager)
     assert primary.pins[key] == 0
+
+
+def test_shared_flight_detach_preserves_remaining_consumer_and_attribution():
+    key = _key(6)
+    primary, tier = _Primary(2), _Secondary([key])
+    manager = _manager(primary, tier)
+    assert manager._reserve_scan(_scan("producer", [key], tier), 10)
+    assert manager._reserve_scan(_scan("consumer", [key], tier), 11)
+    job_id = tier.jobs[0].job_id
+    manager._release_promotion_plan("producer", "request_finished")
+    detached = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_consumer_detached"
+        and fields["request_id"] == "producer"
+    )
+    assert detached["job_id"] == job_id
+    assert detached["remaining_consumer_request_ids"] == ["consumer"]
+    assert detached["key_ids"] == [offloading_manager._key_id(key)]
+    assert detached["detached_monotonic_ns"] > 0
+    tier.finish(True)
+    manager._process_finished_jobs()
+    assert primary.state[key] is True
+    manager._release_promotion_plan("consumer", "gpu_load_prepared")
+    _assert_empty(manager)
+
+
+def test_gpu_promotion_events_keep_per_key_source_flight_binding(monkeypatch):
+    key = _key(7)
+    primary, tier = _Primary(2), _Secondary([key])
+    manager = _manager(primary, tier)
+    context = ReqContext("owner")
+    assert manager._reserve_scan(_scan("owner", [key], tier), 10)
+    tier.finish(True)
+    manager._process_finished_jobs()
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_load",
+        lambda *_args: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda *_args: None,
+    )
+    manager.prepare_load([key], context)
+    manager.complete_load([key], context)
+    submitted = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_flight_submitted"
+    )
+    prepared = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_gpu_load_prepared"
+    )
+    completed = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_gpu_load_completed"
+    )
+    expected = [
+        {
+            "key_id": offloading_manager._key_id(key),
+            "job_id": submitted["job_id"],
+            "flight_generation": submitted["flight_generation"],
+        }
+    ]
+    assert prepared["key_ids"] == [offloading_manager._key_id(key)]
+    assert prepared["key_source_flights"] == expected
+    assert completed["key_source_flights"] == expected
+
+
+def test_successful_cpu_producer_only_observes_active_flight_overlap():
+    key = _key(8)
+    primary, tier = _Primary(2), _Secondary([key])
+    manager = _manager(primary, tier)
+    manager._backing_mode = "deferred"
+    primary.complete_store = lambda *_args: None
+    assert manager._reserve_scan(_scan("consumer", [key], tier), 10)
+    manager.complete_store([key], ReqContext("producer"), success=True)
+    overlap = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_producer_overlap"
+    )
+    assert overlap["producer_request_id"] == "producer"
+    assert overlap["overlap_scope"] == "entire_flight"
+    assert overlap["consumer_request_ids"] == ["consumer"]
+    assert overlap["key_ids"] == [offloading_manager._key_id(key)]
+    assert overlap["flight_generation"] == 1
+    assert tier.canceled == []
+    manager._release_promotion_plan("consumer", "request_finished")
+    tier.finish(False)
+    manager._process_finished_jobs()
+    _assert_empty(manager)
+
+
+def test_all_consumers_detached_before_ssd_completion_drops_late_flight():
+    key = _key(9)
+    primary, tier = _Primary(2), _Secondary([key])
+    manager = _manager(primary, tier)
+    assert manager._reserve_scan(_scan("producer", [key], tier), 10)
+    assert manager._reserve_scan(_scan("consumer", [key], tier), 11)
+    manager._release_promotion_plan("producer", "request_finished")
+    manager._release_promotion_plan("consumer", "request_finished")
+    assert tier.canceled == [tier.jobs[0].job_id]
+    tier.finish(True)
+    manager._process_finished_jobs()
+    _assert_empty(manager)
+    assert key not in primary.state
+    event_names = [event for event, _fields in manager._saver_metrics.events]
+    assert "promotion_gpu_load_prepared" not in event_names
+    assert "promotion_gpu_load_completed" not in event_names
+
+
+def test_request_finished_after_cpu_publish_clears_flight_source_before_gpu_prepare(
+    monkeypatch,
+):
+    key = _key(10)
+    primary, tier = _Primary(2), _Secondary([key])
+    manager = _manager(primary, tier)
+    context = ReqContext("owner")
+    assert manager._reserve_scan(_scan("owner", [key], tier), 10)
+    tier.finish(True)
+    manager._process_finished_jobs()
+    plan = manager._promotion_plans[context.req_id]
+    assert plan.ready_source_jobs
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "on_request_finished",
+        lambda *_args: None,
+    )
+    manager.on_request_finished(context)
+    assert context.req_id not in manager._promotion_plans
+    assert manager._gpu_load_secondary_sources == {}
+    _assert_empty(manager)
+    event_names = [event for event, _fields in manager._saver_metrics.events]
+    assert "promotion_gpu_load_prepared" not in event_names
+    assert "promotion_gpu_load_completed" not in event_names
+
+
+def test_summary_mode_omits_new_resource_shadow_event_when_cost_is_unavailable():
+    manager = _manager(_Primary(2), _Secondary([]))
+    manager._saver_metrics.mode = "summary"
+    manager._promotion_execution_funnel_enabled = False
+    manager._coordinator.estimate_recompute_cost_us = lambda *_args: None
+    manager._coordinator.estimate_load_cost_us = lambda *_args: None
+    assert manager._wait_for_promotion_resource(
+        "summary-request",
+        "cpu_reserve_limit",
+        prefix_blocks=1,
+        missing_blocks=1,
+        reserve_limit_blocks=1,
+        reserved_union_blocks=2,
+        saved_tokens=16,
+        load_blocks=1,
+        now_ns=10,
+    )
+    names = [event for event, _fields in manager._saver_metrics.events]
+    assert "promotion_resource_blocked" not in names
+    assert "promotion_shadow_zero_increment_join" not in names
+    assert "promotion_flight_submitted" not in names
 
 
 def _patch_capacity_load_lifecycle(monkeypatch, manager):

@@ -44,6 +44,626 @@ _TRANSFER_PHASE_FIELDS = (
     "host_unpack_us",
 )
 
+_PROMOTION_EXECUTION_EVENTS = {
+    "promotion_plan_reserved",
+    "promotion_fallback",
+    "promotion_flight_submitted",
+    "promotion_waiter_joined",
+    "promotion_consumer_detached",
+    "ssd_load_complete",
+    "promotion_job_completed",
+    "promotion_flight_completed",
+    "promotion_gpu_load_prepared",
+    "promotion_gpu_load_completed",
+    "promotion_shadow_zero_increment_join",
+    "promotion_resource_blocked",
+    "promotion_producer_overlap",
+    "ssd_completion_poll_summary",
+}
+
+
+def _promotion_execution_funnel(
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Build a fail-closed request/key promotion chain.
+
+    Aggregate external-hit counters deliberately do not enter this consumer.
+    A key is causal only when its source flight has an ordered SSD validation,
+    CPU publication, request-scoped preparation, and GPU completion.
+    """
+
+    invalid_reasons: list[str] = []
+    submitted: dict[tuple[int, int], dict[str, Any]] = {}
+    active_consumers: dict[tuple[int, int], set[str]] = {}
+    ssd_completed: dict[int, dict[str, Any]] = {}
+    cpu_completed: dict[tuple[int, int], dict[str, Any]] = {}
+    request_cpu_keys: set[tuple[str, str, int, int]] = set()
+    prepared_keys: dict[tuple[str, str, int, int], int] = {}
+    stage_counts = {
+        "plans_reserved": 0,
+        "physical_flights": 0,
+        "ssd_validated_jobs": 0,
+        "cpu_committed_flights": 0,
+        "gpu_prepared_requests": 0,
+        "gpu_completed_requests": 0,
+        "consumer_detach_events": 0,
+    }
+    zero_increment_rows: list[dict[str, Any]] = []
+    resource_rows: list[dict[str, Any]] = []
+    producer_rows: list[dict[str, Any]] = []
+    poll_calls = 0
+    poll_jobs_examined = 0
+    poll_completed_jobs = 0
+    poll_cpu_us = 0.0
+    poll_observation_elapsed_us = 0.0
+    poll_summary_seen = False
+
+    def interval_union_us(intervals: list[tuple[int, int]]) -> float:
+        ordered = sorted(
+            (start, finish)
+            for start, finish in intervals
+            if start > 0 and finish > start
+        )
+        if not ordered:
+            return 0.0
+        total_ns = 0
+        active_start, active_finish = ordered[0]
+        for start, finish in ordered[1:]:
+            if start <= active_finish:
+                active_finish = max(active_finish, finish)
+                continue
+            total_ns += active_finish - active_start
+            active_start, active_finish = start, finish
+        total_ns += active_finish - active_start
+        return total_ns / 1_000.0
+
+    def strictly_increasing(values: tuple[int | None, ...]) -> bool:
+        return bool(
+            values
+            and all(value is not None for value in values)
+            and all(
+                int(left) < int(right)
+                for left, right in zip(values, values[1:])
+            )
+        )
+
+    def integer(event: dict[str, Any], field: str) -> int | None:
+        value = event.get(field)
+        if isinstance(value, bool):
+            return None
+        try:
+            numeric = int(value)
+        except (TypeError, ValueError):
+            return None
+        return numeric if numeric >= 0 else None
+
+    def number(event: dict[str, Any], field: str) -> float | None:
+        value = event.get(field)
+        if isinstance(value, bool):
+            return None
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return None
+        return numeric if numeric >= 0.0 else None
+
+    def key_ids(event: dict[str, Any], field: str) -> tuple[str, ...]:
+        values = event.get(field)
+        if not isinstance(values, (list, tuple)):
+            return ()
+        normalized = tuple(str(value) for value in values if str(value))
+        return normalized if len(normalized) == len(set(normalized)) else ()
+
+    def flight(event: dict[str, Any]) -> tuple[int, int] | None:
+        job_id = integer(event, "job_id")
+        generation = integer(event, "flight_generation")
+        if job_id is None or generation is None or generation <= 0:
+            return None
+        return job_id, generation
+
+    def timestamp(event: dict[str, Any]) -> int | None:
+        value = integer(event, "timestamp_ns")
+        return value if value is not None and value > 0 else None
+
+    def key_sources(event: dict[str, Any]) -> tuple[tuple[str, int, int], ...]:
+        rows = event.get("key_source_flights")
+        if not isinstance(rows, list):
+            return ()
+        parsed: list[tuple[str, int, int]] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                return ()
+            key_id = str(row.get("key_id", "") or "")
+            job_id = integer(row, "job_id")
+            generation = integer(row, "flight_generation")
+            if not key_id or job_id is None or generation is None or generation <= 0:
+                return ()
+            parsed.append((key_id, job_id, generation))
+        return tuple(parsed) if len(parsed) == len(set(parsed)) else ()
+
+    ordered_events = sorted(
+        events,
+        key=lambda event: int(event.get("timestamp_ns", 0) or 0),
+    )
+    for event in ordered_events:
+        name = str(event.get("event", "") or "")
+        if name == "promotion_plan_reserved":
+            stage_counts["plans_reserved"] += 1
+        elif name == "promotion_flight_submitted":
+            source = flight(event)
+            keys = key_ids(event, "key_ids")
+            request_id = str(event.get("request_id", "") or "")
+            raw_consumers = event.get("consumer_request_ids")
+            consumers = (
+                {
+                    str(value)
+                    for value in raw_consumers
+                    if str(value)
+                }
+                if isinstance(raw_consumers, list)
+                else set()
+            )
+            submitted_ns = integer(event, "submitted_monotonic_ns")
+            if (
+                source is None
+                or not keys
+                or not request_id
+                or request_id not in consumers
+                or timestamp(event) is None
+                or submitted_ns is None
+                or submitted_ns <= 0
+            ):
+                invalid_reasons.append("malformed promotion_flight_submitted")
+                continue
+            if source in submitted:
+                invalid_reasons.append(f"duplicate flight submission {source}")
+                continue
+            submitted[source] = event
+            active_consumers[source] = consumers
+            stage_counts["physical_flights"] += 1
+        elif name == "promotion_waiter_joined":
+            source = flight(event)
+            request_id = str(event.get("request_id", "") or "")
+            if (
+                source is None
+                or source not in submitted
+                or not request_id
+                or timestamp(event) is None
+            ):
+                invalid_reasons.append("malformed promotion_waiter_joined")
+                continue
+            active_consumers[source].add(request_id)
+        elif name == "ssd_load_complete" and event.get("success") is True:
+            job_id = integer(event, "job_id")
+            keys = key_ids(event, "completed_key_ids")
+            load_stages = tuple(
+                integer(event, field)
+                for field in (
+                    "validation_completed_monotonic_ns",
+                    "cpu_commit_started_monotonic_ns",
+                    "cpu_commit_completed_monotonic_ns",
+                )
+            )
+            if (
+                job_id is None
+                or not keys
+                or timestamp(event) is None
+                or any(value is None or value <= 0 for value in load_stages)
+                or not strictly_increasing(load_stages)
+            ):
+                invalid_reasons.append("malformed successful ssd_load_complete")
+                continue
+            if job_id in ssd_completed:
+                invalid_reasons.append(f"duplicate successful SSD completion {job_id}")
+                continue
+            ssd_completed[job_id] = event
+            stage_counts["ssd_validated_jobs"] += 1
+        elif name == "promotion_job_completed" and event.get("success") is True:
+            source = flight(event)
+            request_id = str(event.get("request_id", "") or "")
+            keys = key_ids(event, "key_ids")
+            if source is None or not request_id or not keys or timestamp(event) is None:
+                invalid_reasons.append("malformed promotion_job_completed")
+                continue
+            if request_id not in active_consumers.get(source, set()):
+                invalid_reasons.append(
+                    "promotion_job_completed request was never an active consumer "
+                    f"request={request_id},job={source[0]},generation={source[1]}"
+                )
+                continue
+            request_cpu_keys.update(
+                (request_id, key_id, source[0], source[1]) for key_id in keys
+            )
+        elif name == "promotion_flight_completed" and event.get("success") is True:
+            source = flight(event)
+            keys = key_ids(event, "completed_key_ids")
+            published_ns = integer(event, "cpu_published_monotonic_ns")
+            if (
+                source is None
+                or not keys
+                or timestamp(event) is None
+                or published_ns is None
+                or published_ns <= 0
+            ):
+                invalid_reasons.append("malformed successful promotion_flight_completed")
+                continue
+            if source in cpu_completed:
+                invalid_reasons.append(f"duplicate CPU flight completion {source}")
+                continue
+            cpu_completed[source] = event
+            stage_counts["cpu_committed_flights"] += 1
+        elif name == "promotion_gpu_load_prepared" and event.get("success") is True:
+            request_id = str(event.get("request_id", "") or "")
+            sources = key_sources(event)
+            if not request_id or not sources or timestamp(event) is None:
+                invalid_reasons.append("GPU prepare lacks per-key source attribution")
+                continue
+            prepared_ts = int(timestamp(event) or 0)
+            for key_id, job_id, generation in sources:
+                identity = (request_id, key_id, job_id, generation)
+                source = (job_id, generation)
+                if request_id not in active_consumers.get(source, set()):
+                    invalid_reasons.append(
+                        "GPU prepare request was not an active flight consumer "
+                        f"request={request_id},key={key_id},job={job_id},"
+                        f"generation={generation}"
+                    )
+                    continue
+                if identity in prepared_keys:
+                    invalid_reasons.append(
+                        "duplicate GPU prepare attribution "
+                        f"request={request_id},key={key_id},job={job_id},"
+                        f"generation={generation}"
+                    )
+                    continue
+                prepared_keys[identity] = prepared_ts
+            stage_counts["gpu_prepared_requests"] += 1
+        elif name == "promotion_consumer_detached":
+            stage_counts["consumer_detach_events"] += 1
+            source = flight(event)
+            request_id = str(event.get("request_id", "") or "")
+            if (
+                source is None
+                or source not in active_consumers
+                or not request_id
+                or request_id not in active_consumers[source]
+            ):
+                invalid_reasons.append("consumer detached without active flight")
+                continue
+            active_consumers[source].discard(request_id)
+        elif name == "promotion_shadow_zero_increment_join":
+            zero_increment_rows.append(event)
+        elif name == "promotion_resource_blocked":
+            resource_rows.append(event)
+        elif name == "promotion_producer_overlap":
+            producer_rows.append(event)
+        elif name == "ssd_completion_poll_summary":
+            poll_summary_seen = True
+            calls = integer(event, "calls")
+            if calls is None:
+                calls = integer(event, "poll_calls")
+            examined = integer(event, "jobs_examined")
+            completed = integer(event, "completed_jobs")
+            cpu_us = number(event, "poll_cpu_us")
+            observation_us = number(event, "observation_elapsed_us")
+            if None in {calls, examined, completed, cpu_us, observation_us}:
+                invalid_reasons.append("malformed ssd_completion_poll_summary")
+                continue
+            poll_calls += int(calls)
+            poll_jobs_examined += int(examined)
+            poll_completed_jobs += int(completed)
+            poll_cpu_us += float(cpu_us)
+            poll_observation_elapsed_us = max(
+                poll_observation_elapsed_us,
+                float(observation_us),
+            )
+
+    causal_keys: set[tuple[str, str, int, int]] = set()
+    causal_tokens = 0
+    completed_requests: set[str] = set()
+    for event in ordered_events:
+        if (
+            event.get("event") != "promotion_gpu_load_completed"
+            or event.get("success") is not True
+        ):
+            continue
+        request_id = str(event.get("request_id", "") or "")
+        sources = key_sources(event)
+        completed = key_ids(event, "completed_key_ids")
+        event_ts = timestamp(event)
+        if not request_id or not sources or not completed or event_ts is None:
+            invalid_reasons.append("GPU completion lacks per-key source attribution")
+            continue
+        source_keys = {key_id for key_id, _job, _generation in sources}
+        if source_keys != set(completed) or len(sources) != len(completed):
+            invalid_reasons.append(
+                f"GPU completion source/key mismatch for request {request_id}"
+            )
+            continue
+        event_causal: set[tuple[str, str, int, int]] = set()
+        for key_id, job_id, generation in sources:
+            identity = (request_id, key_id, job_id, generation)
+            source = (job_id, generation)
+            submitted_event = submitted.get(source)
+            ssd_event = ssd_completed.get(job_id)
+            cpu_event = cpu_completed.get(source)
+            prepared_ts = prepared_keys.get(identity)
+            submitted_keys = key_ids(submitted_event or {}, "key_ids")
+            ssd_keys = key_ids(ssd_event or {}, "completed_key_ids")
+            cpu_keys = key_ids(cpu_event or {}, "completed_key_ids")
+            if (
+                submitted_event is None
+                or ssd_event is None
+                or cpu_event is None
+                or identity not in request_cpu_keys
+                or prepared_ts is None
+                or key_id not in submitted_keys
+                or key_id not in ssd_keys
+                or key_id not in cpu_keys
+            ):
+                invalid_reasons.append(
+                    "incomplete physical promotion chain "
+                    f"request={request_id},key={key_id},job={job_id},"
+                    f"generation={generation}"
+                )
+                continue
+            times = (
+                timestamp(submitted_event),
+                timestamp(ssd_event),
+                timestamp(cpu_event),
+                prepared_ts,
+                event_ts,
+            )
+            if not strictly_increasing(times):
+                invalid_reasons.append(
+                    "out-of-order physical promotion chain "
+                    f"request={request_id},key={key_id},job={job_id},"
+                    f"generation={generation}"
+                )
+                continue
+            monotonic_times = (
+                integer(submitted_event, "submitted_monotonic_ns"),
+                integer(ssd_event, "validation_completed_monotonic_ns"),
+                integer(ssd_event, "cpu_commit_started_monotonic_ns"),
+                integer(ssd_event, "cpu_commit_completed_monotonic_ns"),
+                integer(cpu_event, "cpu_published_monotonic_ns"),
+            )
+            if not strictly_increasing(monotonic_times):
+                invalid_reasons.append(
+                    "out-of-order monotonic promotion stages "
+                    f"request={request_id},key={key_id},job={job_id},"
+                    f"generation={generation}"
+                )
+                continue
+            event_causal.add(identity)
+        if len(event_causal) == len(completed):
+            duplicates = event_causal & causal_keys
+            if duplicates:
+                invalid_reasons.append(
+                    f"duplicate GPU completion attribution for request {request_id}"
+                )
+                continue
+            tokens = integer(event, "tokens")
+            if tokens is None or tokens <= 0:
+                invalid_reasons.append(
+                    f"GPU completion lacks positive tokens for request {request_id}"
+                )
+                continue
+            causal_keys.update(event_causal)
+            causal_tokens += tokens
+            completed_requests.add(request_id)
+            stage_counts["gpu_completed_requests"] += 1
+
+    shared_join_intervals: list[tuple[int, int]] = []
+    shared_join_observations: list[dict[str, Any]] = []
+    shared_join_unresolved = 0
+    for event in zero_increment_rows:
+        event_ts = timestamp(event)
+        request_id = str(event.get("request_id", "") or "")
+        jobs = event.get("source_job_ids")
+        if (
+            event_ts is None
+            or not request_id
+            or not isinstance(jobs, list)
+            or not jobs
+        ):
+            shared_join_unresolved += 1
+            continue
+        source_publish_times: list[int] = []
+        for raw_job_id in jobs:
+            try:
+                job_id = int(raw_job_id)
+            except (TypeError, ValueError):
+                source_publish_times = []
+                break
+            matches = [
+                timestamp(row)
+                for (candidate_job, _generation), row in cpu_completed.items()
+                if candidate_job == job_id
+            ]
+            if not matches or any(value is None for value in matches):
+                source_publish_times = []
+                break
+            source_publish_times.append(
+                max(int(value) for value in matches if value is not None)
+            )
+        if not source_publish_times:
+            shared_join_unresolved += 1
+            continue
+        terminal_times = [
+            int(candidate_ts)
+            for candidate in ordered_events
+            if candidate.get("event")
+            in {
+                "promotion_waiter_joined",
+                "promotion_plan_reserved",
+                "promotion_fallback",
+            }
+            and str(candidate.get("request_id", "") or "") == request_id
+            and (candidate_ts := timestamp(candidate)) is not None
+            and candidate_ts > event_ts
+        ]
+        if not terminal_times:
+            shared_join_unresolved += 1
+            continue
+        # Joining a shared flight cannot remove its SSD read.  If the current
+        # request joined before CPU publication, an earlier join has no endpoint
+        # benefit.  Only delay that remains *after* every source flight has
+        # published is an eliminable shared-join ceiling.
+        publish_ts = max(source_publish_times)
+        terminal_ts = min(terminal_times)
+        if terminal_ts > publish_ts:
+            interval = (max(event_ts, publish_ts), terminal_ts)
+            shared_join_intervals.append(interval)
+            shared_join_observations.append(
+                {
+                    "request_id": request_id,
+                    "start_timestamp_ns": interval[0],
+                    "finish_timestamp_ns": interval[1],
+                }
+            )
+    shared_join_us = interval_union_us(shared_join_intervals)
+
+    late_bind_intervals: list[tuple[int, int]] = []
+    late_bind_unknown_cost = 0
+    late_bind_rows = [
+        event
+        for event in resource_rows
+        if str(event.get("reason", "") or "")
+        in {"cpu_reserve_limit", "cpu_allocation_unavailable"}
+    ]
+    for event in late_bind_rows:
+        recompute_us = number(event, "recompute_cost_us")
+        load_us = number(event, "load_cost_us")
+        event_ts = timestamp(event)
+        if recompute_us is None or load_us is None or event_ts is None:
+            late_bind_unknown_cost += 1
+            continue
+        benefit_us = max(0.0, recompute_us - load_us)
+        late_bind_intervals.append(
+            (event_ts, event_ts + int(benefit_us * 1_000.0))
+        )
+    late_bind_us = interval_union_us(late_bind_intervals)
+
+    producer_intervals: list[tuple[int, int]] = []
+    producer_interval_observations: list[dict[str, Any]] = []
+    producer_unresolved = 0
+    producer_partial_excluded = 0
+    earliest_producer_by_flight: dict[tuple[int, int], dict[str, Any]] = {}
+    for event in producer_rows:
+        observed_ts = timestamp(event)
+        job_id = integer(event, "job_id")
+        generation = integer(event, "flight_generation")
+        if observed_ts is None or job_id is None or generation is None:
+            producer_unresolved += 1
+            continue
+        if str(event.get("overlap_scope", "") or "") != "entire_flight":
+            producer_partial_excluded += 1
+            continue
+        source = (job_id, generation)
+        previous = earliest_producer_by_flight.get(source)
+        if previous is None or observed_ts < int(timestamp(previous) or observed_ts):
+            earliest_producer_by_flight[source] = event
+    for (job_id, generation), event in earliest_producer_by_flight.items():
+        observed_ts = int(timestamp(event) or 0)
+        completion = cpu_completed.get((job_id, generation))
+        completion_ts = timestamp(completion or {})
+        if completion_ts is None:
+            producer_unresolved += 1
+            continue
+        producer_intervals.append((observed_ts, completion_ts))
+        raw_beneficiaries = event.get("consumer_request_ids")
+        beneficiary_request_ids = (
+            sorted(
+                {
+                    str(value)
+                    for value in raw_beneficiaries
+                    if str(value)
+                }
+            )
+            if isinstance(raw_beneficiaries, list)
+            else []
+        )
+        if not beneficiary_request_ids:
+            producer_unresolved += 1
+            producer_intervals.pop()
+            continue
+        producer_interval_observations.append(
+            {
+                "beneficiary_request_ids": beneficiary_request_ids,
+                "start_timestamp_ns": observed_ts,
+                "finish_timestamp_ns": completion_ts,
+            }
+        )
+    producer_us = interval_union_us(producer_intervals)
+
+    opportunities = {
+        "shared_zero_increment_join": {
+            "event_count": len(zero_increment_rows),
+            "conservative_potential_us": (
+                shared_join_us if shared_join_unresolved == 0 else None
+            ),
+            "unresolved_event_count": shared_join_unresolved,
+            "interval_observations": shared_join_observations,
+        },
+        "late_cpu_binding": {
+            "event_count": len(late_bind_rows),
+            "conservative_potential_us": (
+                late_bind_us if late_bind_unknown_cost == 0 else None
+            ),
+            "unknown_cost_event_count": late_bind_unknown_cost,
+            "non_cpu_block_event_count_excluded": (
+                len(resource_rows) - len(late_bind_rows)
+            ),
+            "observations": [
+                {
+                    key: event.get(key)
+                    for key in (
+                        "request_id",
+                        "reason",
+                        "saved_tokens",
+                        "load_blocks",
+                        "recompute_cost_us",
+                        "load_cost_us",
+                        "timestamp_ns",
+                    )
+                }
+                for event in late_bind_rows
+            ],
+        },
+        "producer_supersession": {
+            "event_count": len(producer_rows),
+            "conservative_potential_us": (
+                producer_us if producer_unresolved == 0 else None
+            ),
+            "unresolved_event_count": producer_unresolved,
+            "partial_flight_event_count_excluded": producer_partial_excluded,
+            "interval_observations": producer_interval_observations,
+        },
+        "completion_queue": {
+            "summary_seen": poll_summary_seen,
+            "poll_calls": poll_calls if poll_summary_seen else None,
+            "jobs_examined": poll_jobs_examined if poll_summary_seen else None,
+            "completed_jobs": poll_completed_jobs if poll_summary_seen else None,
+            "conservative_potential_us": poll_cpu_us if poll_summary_seen else None,
+            "observation_elapsed_us": (
+                poll_observation_elapsed_us if poll_summary_seen else None
+            ),
+        },
+    }
+    return {
+        "schema_version": "saver.promotion-execution-funnel.v1",
+        "available": bool(events),
+        "valid": not invalid_reasons,
+        "invalid_reasons": sorted(set(invalid_reasons)),
+        "stages": stage_counts,
+        "causal_gpu_completed_requests": sorted(completed_requests),
+        "causal_gpu_completed_keys": len(causal_keys),
+        "causal_gpu_completed_tokens": causal_tokens,
+        "aggregate_external_hit_excluded": True,
+        "opportunities": opportunities,
+    }
+
 
 class OffloadMetrics:
     _locks_guard = threading.Lock()
@@ -251,6 +871,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     server_port = 0
     max_schema_version = 1
     parse_errors: list[dict[str, Any]] = []
+    promotion_execution_events: list[dict[str, Any]] = []
     root_path = Path(root)
     if not root_path.is_dir():
         return {}
@@ -261,6 +882,8 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             if event.get("run_id") != expected_run_id:
                 continue
             name = str(event.get("event", "unknown"))
+            if name in _PROMOTION_EXECUTION_EVENTS:
+                promotion_execution_events.append(event)
             event_count = max(1, int(event.get("event_count", 1) or 1))
             counts[name] = counts.get(name, 0) + event_count
             size = int(event.get("bytes", 0) or 0)
@@ -731,6 +1354,9 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         ),
         "deferred_reasons": backing_deferred_reasons,
     }
+    promotion_execution_funnel = _promotion_execution_funnel(
+        promotion_execution_events
+    )
     return {
         "metrics_schema_version": max_schema_version,
         "metrics_run_id": expected_run_id,
@@ -820,6 +1446,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "backing_deferred_reasons": backing_deferred_reasons,
         "store_prefix_admission": store_prefix_admission,
         "promotion_timeline": promotion_timeline,
+        "promotion_execution_funnel": promotion_execution_funnel,
         "backing_execution": backing_execution,
         "ssd_job_origins": ssd_job_origins,
         "observed_window_backing_utility": backing_utility,

@@ -61,6 +61,12 @@ class _PromotionPlan:
     ownership_released: bool = False
     job_failed: bool = False
     diagnostic_receipts: dict[Any, Any] = field(default_factory=dict)
+    # Source physical flights for CPU-ready keys.  This is transient
+    # scheduler-owned attribution only; it neither changes allocation nor
+    # makes a CPU-ready key an external GPU hit.
+    ready_source_jobs: dict[OffloadKey, tuple[int, int]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass
@@ -131,6 +137,10 @@ class _PromotionWaitState:
     terminal_reason: str | None = None
     policy_load_admit: bool | None = None
     policy_load_reason: str | None = None
+    # Shadow-only observations, kept per bounded waiter rather than as a
+    # process-wide key history.
+    last_resource_blocked_reason: str | None = None
+    shadow_zero_increment_recorded: bool = False
 
 
 @dataclass
@@ -153,6 +163,7 @@ class _PromotionJobToken:
     consumers: set[str] = field(default_factory=set)
     state: str = "running"
     cancel_reason: str = ""
+    flight_generation: int = 0
 
 
 def _key_id(key: OffloadKey) -> str:
@@ -541,6 +552,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             "scheduler",
             mode=metrics_mode,
         )
+        self._promotion_execution_funnel_enabled = (
+            self._saver_metrics.mode == "diagnostic"
+        )
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
         self._promotion_stall_timeout_ns = max(
@@ -575,9 +589,13 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_reserved_refs: dict[OffloadKey, int] = {}
         self._promotion_job_tokens: dict[int, _PromotionJobToken] = {}
         self._promotion_key_jobs: dict[OffloadKey, int] = {}
+        self._next_promotion_flight_generation = 0
         self._gpu_load_secondary_keys: dict[str, set[OffloadKey]] = {}
         self._gpu_load_secondary_positions: dict[
             str, dict[OffloadKey, int]
+        ] = {}
+        self._gpu_load_secondary_sources: dict[
+            str, dict[OffloadKey, tuple[int, int]]
         ] = {}
         self._diagnostic_candidates: dict[
             str, _DiagnosticCandidateBinding
@@ -1362,6 +1380,26 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             return None
         return sorted(key_ids)
 
+    def _next_flight_generation(self) -> int:
+        """Return a manager-local generation for one physical promotion flight.
+
+        Job IDs are already unique within the vLLM tier manager, but a separate
+        monotonically increasing generation makes the telemetry contract
+        explicit and remains valid if the upstream job-ID allocator changes.
+        It is diagnostic state only and must not participate in policy keys or
+        resource ownership.
+        """
+        generation = int(getattr(self, "_next_promotion_flight_generation", 0)) + 1
+        self._next_promotion_flight_generation = generation
+        return generation
+
+    def _execution_funnel_enabled(self) -> bool:
+        """Return whether diagnostic-only flight attribution is enabled."""
+        enabled = getattr(self, "_promotion_execution_funnel_enabled", None)
+        if enabled is not None:
+            return bool(enabled)
+        return getattr(self._saver_metrics, "mode", "diagnostic") == "diagnostic"
+
     def _release_promotion_plan(
         self,
         req_id: str,
@@ -1379,6 +1417,18 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             if token is None:
                 continue
             token.consumers.discard(req_id)
+            if self._execution_funnel_enabled():
+                self._saver_metrics.record(
+                    "promotion_consumer_detached",
+                    success=True,
+                    request_id=req_id,
+                    job_id=job_id,
+                    flight_generation=token.flight_generation,
+                    key_ids=sorted(_key_id(key) for key in token.keys),
+                    reason=reason,
+                    remaining_consumer_request_ids=sorted(token.consumers),
+                    detached_monotonic_ns=time.monotonic_ns(),
+                )
             if token.consumers or token.state != "running":
                 continue
             token.state = "canceled"
@@ -1678,6 +1728,30 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         state.recompute_cost_us = recompute_cost_us
         state.load_cost_us = load_cost_us
+        # Unlike promotion_reservation_wait, this records the resource
+        # obstacle even when the cost model is unavailable and we immediately
+        # fail open.  It is emitted once per waiter/reason transition so the
+        # shadow does not create an unbounded scheduler-hot-path log.
+        if (
+            self._execution_funnel_enabled()
+            and state.last_resource_blocked_reason != reason
+        ):
+            state.last_resource_blocked_reason = reason
+            self._saver_metrics.record(
+                "promotion_resource_blocked",
+                success=True,
+                request_id=req_id,
+                reason=reason,
+                prefix_blocks=prefix_blocks,
+                missing_blocks=missing_blocks,
+                reserve_limit_blocks=reserve_limit_blocks,
+                reserved_union_blocks=reserved_union_blocks,
+                saved_tokens=saved_tokens,
+                load_blocks=load_blocks,
+                recompute_cost_us=recompute_cost_us,
+                load_cost_us=load_cost_us,
+                blocked_monotonic_ns=now_ns,
+            )
         if recompute_cost_us is None or load_cost_us is None:
             self._mark_promotion_bypass(
                 req_id,
@@ -1901,6 +1975,44 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             reason = "ssd_read_slot"
         else:
             reason = "fifo_predecessor"
+        if self._execution_funnel_enabled():
+            incremental_reserved_blocks = len(
+                prefix_keys - self._promotion_reserved_refs.keys()
+            )
+            if (
+                dependency_jobs
+                and not missing_keys
+                and not remaining_pending
+                and not absent_keys
+                and incremental_reserved_blocks == 0
+                and not state.shadow_zero_increment_recorded
+            ):
+                # Strict FIFO still owns the reservation attempt.  Record only
+                # this conservative zero-increment case so a later structural
+                # candidate can be selected from observed opportunity, not from
+                # aggregate cache hits or a guessed queue benefit.
+                state.shadow_zero_increment_recorded = True
+                source_tokens = [
+                    self._promotion_job_tokens[job_id]
+                    for job_id in dependency_jobs
+                    if job_id in self._promotion_job_tokens
+                ]
+                self._saver_metrics.record(
+                    "promotion_shadow_zero_increment_join",
+                    success=True,
+                    request_id=req_id,
+                    fresh_physical_blocks=0,
+                    coalesced_blocks=len(dependency_keys),
+                    incremental_reserved_blocks=0,
+                    blocks=len(prefix_keys),
+                    tokens=saved_tokens,
+                    blocking_reason=reason,
+                    source_job_ids=sorted(dependency_jobs),
+                    source_flight_generations=sorted(
+                        token.flight_generation for token in source_tokens
+                    ),
+                    observed_monotonic_ns=now_ns,
+                )
         self._wait_for_promotion_resource(
             req_id,
             reason,
@@ -2060,6 +2172,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     publish,
                 )
                 ready: list[OffloadKey] = []
+                cpu_published_monotonic_ns: int | None = None
                 if publish:
                     ready = [
                         key
@@ -2072,6 +2185,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                             f"contract: job={job_id}, published={len(metadata.keys)}, "
                             f"ready={len(ready)}"
                         )
+                    if self._execution_funnel_enabled():
+                        cpu_published_monotonic_ns = time.monotonic_ns()
                 failure_reason = token.cancel_reason or "shared_flight_failed"
                 if not consumers:
                     self._saver_metrics.record(
@@ -2100,32 +2215,55 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     if plan_ready:
                         self.primary_tier.prepare_read(plan_ready, plan.req_context)
                         plan.pinned_keys.update(plan_ready)
+                        if self._execution_funnel_enabled():
+                            plan.ready_source_jobs.update(
+                                {
+                                    key: (job_id, token.flight_generation)
+                                    for key in plan_ready
+                                }
+                            )
                     plan.pending_keys.difference_update(plan_ready)
                     plan.max_ready_blocks = max(
                         plan.max_ready_blocks,
                         len(plan.pinned_keys),
                     )
+                    job_completed_fields: dict[str, Any] = {
+                        "request_id": req_id,
+                        "job_id": job_id,
+                        "blocks": len(plan_ready),
+                        "pending_blocks": len(plan.pending_keys),
+                        "shared_consumers": len(consumers),
+                    }
+                    if self._execution_funnel_enabled():
+                        job_completed_fields.update(
+                            flight_generation=token.flight_generation,
+                            key_ids=sorted(_key_id(key) for key in plan_ready),
+                        )
                     self._saver_metrics.record(
                         "promotion_job_completed",
                         success=True,
-                        request_id=req_id,
-                        job_id=job_id,
-                        blocks=len(plan_ready),
-                        pending_blocks=len(plan.pending_keys),
-                        shared_consumers=len(consumers),
+                        **job_completed_fields,
+                    )
+                flight_completed_fields: dict[str, Any] = {
+                    "job_id": job_id,
+                    "blocks": len(metadata.keys),
+                    "completed_key_ids": sorted(
+                        _key_id(key) for key in metadata.keys
+                    ) if publish else [],
+                    "consumer_count": len(consumers),
+                    "consumer_request_ids": sorted(consumers),
+                    "physical_success": completed_job.success,
+                    "reason": "" if publish else failure_reason,
+                }
+                if self._execution_funnel_enabled():
+                    flight_completed_fields.update(
+                        flight_generation=token.flight_generation,
+                        cpu_published_monotonic_ns=cpu_published_monotonic_ns,
                     )
                 self._saver_metrics.record(
                     "promotion_flight_completed",
                     success=publish,
-                    job_id=job_id,
-                    blocks=len(metadata.keys),
-                    completed_key_ids=sorted(
-                        _key_id(key) for key in metadata.keys
-                    ) if publish else [],
-                    consumer_count=len(consumers),
-                    consumer_request_ids=sorted(consumers),
-                    physical_success=completed_job.success,
-                    reason="" if publish else failure_reason,
+                    **flight_completed_fields,
                 )
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
@@ -2826,13 +2964,23 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 return True
             token.consumers.add(req_id)
             plan.job_ids.add(job_id)
+            waiter_joined_fields: dict[str, Any] = {
+                "request_id": req_id,
+                "job_id": job_id,
+                "overlap_blocks": len(dependent_keys),
+                "prefix_blocks": len(plan.prefix_keys),
+            }
+            if self._execution_funnel_enabled():
+                waiter_joined_fields.update(
+                    flight_generation=token.flight_generation,
+                    key_ids=sorted(_key_id(key) for key in token.keys),
+                    consumer_request_ids=sorted(token.consumers),
+                    joined_monotonic_ns=time.monotonic_ns(),
+                )
             self._saver_metrics.record(
                 "promotion_waiter_joined",
                 success=True,
-                request_id=req_id,
-                job_id=job_id,
-                overlap_blocks=len(dependent_keys),
-                prefix_blocks=len(plan.prefix_keys),
+                **waiter_joined_fields,
             )
 
         for tier, tier_keys in missing_by_tier.items():
@@ -2853,6 +3001,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 keys=tuple(tier_keys),
                 tier=tier,
                 consumers={req_id},
+                flight_generation=(
+                    self._next_flight_generation()
+                    if self._execution_funnel_enabled()
+                    else 0
+                ),
             )
             self._promotion_job_tokens[job_id] = token
             for key in tier_keys:
@@ -2863,6 +3016,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             self._hold_reserved_keys(token.keys)
             try:
                 diagnostic_receipt = plan.diagnostic_receipts.get(tier)
+                submitted_monotonic_ns = (
+                    time.monotonic_ns()
+                    if self._execution_funnel_enabled()
+                    else None
+                )
                 if diagnostic_receipt is None:
                     tier.submit_load(metadata)
                 else:
@@ -2876,6 +3034,18 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         and getattr(submission, "executor_enqueued", False)
                     ):
                         raise RuntimeError("diagnostic SSD load was not enqueued")
+                if self._execution_funnel_enabled():
+                    self._saver_metrics.record(
+                        "promotion_flight_submitted",
+                        success=True,
+                        request_id=req_id,
+                        job_id=job_id,
+                        flight_generation=token.flight_generation,
+                        key_ids=sorted(_key_id(key) for key in token.keys),
+                        fresh_physical_blocks=len(token.keys),
+                        consumer_request_ids=sorted(token.consumers),
+                        submitted_monotonic_ns=submitted_monotonic_ns,
+                    )
             except Exception as exc:
                 self._transfer_jobs.pop(job_id, None)
                 self._promotion_job_tokens.pop(job_id, None)
@@ -3165,13 +3335,66 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         if key in plan.logical_position_by_key
                     }
                 )
+                prepared_fields: dict[str, Any] = {
+                    "request_id": req_context.req_id,
+                    "blocks": len(prepared_secondary),
+                    "tokens": len(
+                        {bytes(key[:-4]) for key in prepared_secondary}
+                    ) * self._saver_hash_block_size,
+                }
+                if self._execution_funnel_enabled():
+                    source_map = self._gpu_load_secondary_sources.setdefault(
+                        req_context.req_id, {}
+                    )
+                    plan_sources = getattr(plan, "ready_source_jobs", {})
+                    source_map.update(
+                        {
+                            key: plan_sources[key]
+                            for key in prepared_secondary
+                            if key in plan_sources
+                        }
+                    )
+                    source_pairs = sorted(
+                        {
+                            source_map[key]
+                            for key in prepared_secondary
+                            if key in source_map
+                        }
+                    )
+                    prepared_fields.update(
+                        key_ids=sorted(
+                            _key_id(key) for key in prepared_secondary
+                        ),
+                        source_job_ids=[
+                            job_id for job_id, _generation in source_pairs
+                        ],
+                        source_flight_generations=[
+                            generation for _job_id, generation in source_pairs
+                        ],
+                        source_flights=[
+                            {
+                                "job_id": job_id,
+                                "flight_generation": generation,
+                            }
+                            for job_id, generation in source_pairs
+                        ],
+                        key_source_flights=sorted(
+                            (
+                                {
+                                    "key_id": _key_id(key),
+                                    "job_id": source_map[key][0],
+                                    "flight_generation": source_map[key][1],
+                                }
+                                for key in prepared_secondary
+                                if key in source_map
+                            ),
+                            key=lambda item: item["key_id"],
+                        ),
+                    )
                 self._saver_metrics.record(
                     "promotion_gpu_load_prepared",
                     success=True,
-                    request_id=req_context.req_id,
-                    blocks=len(prepared_secondary),
-                    tokens=len({bytes(key[:-4]) for key in prepared_secondary})
-                    * self._saver_hash_block_size,
+                    **prepared_fields,
                 )
             # prepare_load has acquired the normal GPU-transfer references, so
             # the temporary prefix-assembly pins can now be released safely.
@@ -3224,6 +3447,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         secondary_positions = self._gpu_load_secondary_positions.pop(
             req_context.req_id, {}
         )
+        secondary_sources = (
+            self._gpu_load_secondary_sources.pop(req_context.req_id, {})
+            if self._execution_funnel_enabled()
+            else {}
+        )
         completed = set(key_list) & secondary_keys
         if completed:
             key_position_pairs = sorted(
@@ -3240,22 +3468,60 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     item["key_id"],
                 ),
             )
-            self._saver_metrics.record(
-                "promotion_gpu_load_completed",
-                success=True,
-                request_id=req_context.req_id,
-                blocks=len(completed),
-                tokens=len({bytes(key[:-4]) for key in completed})
+            completed_fields: dict[str, Any] = {
+                "request_id": req_context.req_id,
+                "blocks": len(completed),
+                "tokens": len({bytes(key[:-4]) for key in completed})
                 * self._saver_hash_block_size,
-                completed_key_ids=sorted(_key_id(key) for key in completed),
-                completed_logical_positions=sorted(
+                "completed_key_ids": sorted(_key_id(key) for key in completed),
+                "completed_logical_positions": sorted(
                     {
                         secondary_positions[key]
                         for key in completed
                         if key in secondary_positions
                     }
                 ),
-                key_position_pairs=key_position_pairs,
+                "key_position_pairs": key_position_pairs,
+            }
+            if self._execution_funnel_enabled():
+                source_pairs = sorted(
+                    {
+                        secondary_sources[key]
+                        for key in completed
+                        if key in secondary_sources
+                    }
+                )
+                completed_fields.update(
+                    source_job_ids=[
+                        job_id for job_id, _generation in source_pairs
+                    ],
+                    source_flight_generations=[
+                        generation for _job_id, generation in source_pairs
+                    ],
+                    source_flights=[
+                        {
+                            "job_id": job_id,
+                            "flight_generation": generation,
+                        }
+                        for job_id, generation in source_pairs
+                    ],
+                    key_source_flights=sorted(
+                        (
+                            {
+                                "key_id": _key_id(key),
+                                "job_id": secondary_sources[key][0],
+                                "flight_generation": secondary_sources[key][1],
+                            }
+                            for key in completed
+                            if key in secondary_sources
+                        ),
+                        key=lambda item: item["key_id"],
+                    ),
+                )
+            self._saver_metrics.record(
+                "promotion_gpu_load_completed",
+                success=True,
+                **completed_fields,
             )
         capacity_binding = self._capacity_probe_bindings.get(
             req_context.req_id
@@ -3343,10 +3609,62 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 **self._capacity_binding_fields(capacity_binding),
             )
             raise RuntimeError("capacity progress request completed KV store")
-        if self._backing_mode == "eager" or not self.secondary_tiers:
-            super().complete_store(keys, req_context, success)
+        if not self._execution_funnel_enabled():
+            if self._backing_mode == "eager" or not self.secondary_tiers:
+                super().complete_store(keys, req_context, success)
+                return
+            self.primary_tier.complete_store(keys, req_context, success)
             return
-        self.primary_tier.complete_store(keys, req_context, success)
+        key_list = list(keys)
+        if self._backing_mode == "eager" or not self.secondary_tiers:
+            super().complete_store(key_list, req_context, success)
+            if success:
+                self._record_promotion_producer_overlap(key_list, req_context)
+            return
+        self.primary_tier.complete_store(key_list, req_context, success)
+        if success:
+            self._record_promotion_producer_overlap(key_list, req_context)
+
+    def _record_promotion_producer_overlap(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+    ) -> None:
+        """Observe CPU producers that overlap a running SSD flight.
+
+        This is deliberately post-``complete_store(success=True)`` and
+        observational.  ``prepare_store`` is merely an attempted producer;
+        neither it nor this event may cancel a flight or synthesize an
+        external hit.
+        """
+        if not self._execution_funnel_enabled():
+            return
+        produced = set(keys)
+        if not produced:
+            return
+        for job_id, token in tuple(self._promotion_job_tokens.items()):
+            if token.state != "running":
+                continue
+            overlap = produced & set(token.keys)
+            if not overlap:
+                continue
+            self._saver_metrics.record(
+                "promotion_producer_overlap",
+                success=True,
+                producer_request_id=req_context.req_id,
+                job_id=job_id,
+                flight_generation=token.flight_generation,
+                key_ids=sorted(_key_id(key) for key in overlap),
+                flight_key_ids=sorted(_key_id(key) for key in token.keys),
+                consumer_request_ids=sorted(token.consumers),
+                overlap_blocks=len(overlap),
+                overlap_scope=(
+                    "entire_flight"
+                    if len(overlap) == len(token.keys)
+                    else "partial_flight"
+                ),
+                observed_monotonic_ns=time.monotonic_ns(),
+            )
 
     def _submit_deferred_backing(self) -> None:
         if self._backing_mode != "deferred" or not self.secondary_tiers:
@@ -3632,6 +3950,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_cutoff_keys.pop(req_id, None)
         self._gpu_load_secondary_keys.pop(req_id, None)
         self._gpu_load_secondary_positions.pop(req_id, None)
+        self._gpu_load_secondary_sources.pop(req_id, None)
         self._diagnostic_candidates.pop(req_id, None)
         self._capacity_probe_bindings.pop(req_id, None)
         if capacity_binding is None or capacity_binding.capacity_role != "progress":
@@ -3694,6 +4013,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_key_jobs.clear()
         self._gpu_load_secondary_keys.clear()
         self._gpu_load_secondary_positions.clear()
+        self._gpu_load_secondary_sources.clear()
         self._promotion_reserved_refs.clear()
         self._promotion_scans.clear()
         self._promotion_queue.clear()

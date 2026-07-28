@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from types import SimpleNamespace
 
@@ -32,8 +33,11 @@ def _multi_job(
 
 
 def _tier(tmp_path, rows, **kwargs) -> SAVERSSDSecondaryTier:
+    extra_config = dict(kwargs.pop("extra_config", {}))
+    if "metrics_mode" in kwargs:
+        extra_config["metrics_mode"] = kwargs.pop("metrics_mode")
     return SAVERSSDSecondaryTier(
-        SimpleNamespace(extra_config={}), memoryview(rows), root_dir=str(tmp_path),
+        SimpleNamespace(extra_config=extra_config), memoryview(rows), root_dir=str(tmp_path),
         capacity_bytes=kwargs.pop("capacity", 16 * 1024),
         namespace=kwargs.pop("namespace", {"model": "unit", "layout": "canonical"}),
         persistence_mode=kwargs.pop("persistence", "restart"),
@@ -49,6 +53,20 @@ def _finished(tier, job_id: int):
                 return result
         time.sleep(.005)
     raise AssertionError(f"job {job_id} did not finish")
+
+
+def _load_completion_event(tier, job_id: int) -> dict:
+    tier._metrics.flush()
+    events = [
+        json.loads(line)
+        for line in tier._metrics.path.read_text(encoding="utf-8").splitlines()
+    ]
+    return next(
+        event
+        for event in reversed(events)
+        if event.get("event") == "ssd_load_complete"
+        and event.get("job_id") == job_id
+    )
 
 
 def test_restart_round_trip_restores_exact_whole_block(tmp_path):
@@ -178,10 +196,73 @@ def test_load_cancellation_leaves_destination_unmodified_and_no_active_lease(tmp
         reader.submit_load(_job(2, key, 2, load=True))
         result = _finished(reader, 2)
         assert not result.success
+        event = _load_completion_event(reader, 2)
+        assert isinstance(event["validation_completed_monotonic_ns"], int)
+        assert event["cpu_commit_started_monotonic_ns"] is None
+        assert event["cpu_commit_completed_monotonic_ns"] is None
         np.testing.assert_array_equal(rows[2], expected)
         assert reader.stats()["active_key_ref_count"] == 0
     finally:
         reader.shutdown()
+
+
+def test_run_load_emits_monotonic_validation_and_cpu_commit_timestamps(tmp_path):
+    rows, key = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96), _key(7)
+    tier = _tier(tmp_path, rows, persistence="run")
+    try:
+        tier.submit_store(_job(1, key, 0))
+        assert _finished(tier, 1).success
+        rows[2].fill(0)
+        tier.submit_load(_job(2, key, 2, load=True))
+        assert _finished(tier, 2).success
+        event = _load_completion_event(tier, 2)
+        validation = event["validation_completed_monotonic_ns"]
+        commit_started = event["cpu_commit_started_monotonic_ns"]
+        commit_completed = event["cpu_commit_completed_monotonic_ns"]
+        assert isinstance(validation, int)
+        assert isinstance(commit_started, int)
+        assert isinstance(commit_completed, int)
+        assert validation <= commit_started <= commit_completed
+    finally:
+        tier.shutdown()
+    tier._metrics.flush()
+    events = [
+        json.loads(line)
+        for line in tier._metrics.path.read_text(encoding="utf-8").splitlines()
+    ]
+    summaries = [
+        event
+        for event in events
+        if event.get("event") == "ssd_completion_poll_summary"
+    ]
+    assert len(summaries) == 1
+    summary = summaries[0]
+    assert summary["calls"] >= 1
+    assert summary["jobs_examined"] >= summary["completed_jobs"]
+    assert summary["poll_cpu_us"] >= 0.0
+
+
+def test_summary_mode_omits_diagnostic_load_stages_and_poll_summary(tmp_path):
+    rows, key = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96), _key(8)
+    tier = _tier(tmp_path, rows, persistence="run", metrics_mode="summary")
+    try:
+        tier.submit_store(_job(1, key, 0))
+        assert _finished(tier, 1).success
+        rows[2].fill(0)
+        tier.submit_load(_job(2, key, 2, load=True))
+        assert _finished(tier, 2).success
+        event = _load_completion_event(tier, 2)
+        assert "validation_completed_monotonic_ns" not in event
+        assert "cpu_commit_started_monotonic_ns" not in event
+        assert "cpu_commit_completed_monotonic_ns" not in event
+    finally:
+        tier.shutdown()
+    tier._metrics.flush()
+    names = {
+        json.loads(line)["event"]
+        for line in tier._metrics.path.read_text(encoding="utf-8").splitlines()
+    }
+    assert "ssd_completion_poll_summary" not in names
 
 
 def test_multiblock_load_cancel_is_staged_all_or_nothing(tmp_path):

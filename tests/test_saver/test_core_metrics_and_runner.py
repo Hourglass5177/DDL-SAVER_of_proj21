@@ -99,6 +99,315 @@ def test_metrics_ignore_other_run_and_require_current_run_identity(tmp_path):
     assert aggregate_metrics(tmp_path, "current")["external_hit_tokens"] == 16
 
 
+def test_promotion_funnel_counts_only_ordered_per_request_key_chain(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
+    source = {
+        "job_id": 7,
+        "flight_generation": 1,
+    }
+    key_source = {
+        "key_id": "key-a",
+        **source,
+    }
+    metrics.record(
+        "promotion_flight_submitted",
+        success=True,
+        request_id="request-a",
+        key_ids=["key-a"],
+        consumer_request_ids=["request-a"],
+        submitted_monotonic_ns=1,
+        **source,
+    )
+    metrics.record(
+        "ssd_load_complete",
+        success=True,
+        completed_key_ids=["key-a"],
+        completed_blocks=1,
+        validation_completed_monotonic_ns=2,
+        cpu_commit_started_monotonic_ns=3,
+        cpu_commit_completed_monotonic_ns=4,
+        **{"job_id": 7},
+    )
+    metrics.record(
+        "promotion_job_completed",
+        success=True,
+        request_id="request-a",
+        key_ids=["key-a"],
+        **source,
+    )
+    metrics.record(
+        "promotion_flight_completed",
+        success=True,
+        completed_key_ids=["key-a"],
+        cpu_published_monotonic_ns=5,
+        **source,
+    )
+    metrics.record(
+        "promotion_gpu_load_prepared",
+        success=True,
+        request_id="request-a",
+        key_ids=["key-a"],
+        key_source_flights=[key_source],
+    )
+    metrics.record(
+        "cpu_to_gpu_complete",
+        success=True,
+        blocks=1,
+        tokens=16,
+    )
+    metrics.record(
+        "promotion_gpu_load_completed",
+        success=True,
+        request_id="request-a",
+        completed_key_ids=["key-a"],
+        key_source_flights=[key_source],
+        blocks=1,
+        tokens=16,
+    )
+    metrics.flush()
+
+    result = aggregate_metrics(tmp_path, "run")
+    funnel = result["promotion_execution_funnel"]
+    assert funnel["valid"] is True
+    assert funnel["causal_gpu_completed_keys"] == 1
+    assert funnel["causal_gpu_completed_tokens"] == 16
+    assert funnel["aggregate_external_hit_excluded"] is True
+    assert result["external_hit_tokens"] == 16
+
+    metrics.record(
+        "promotion_job_completed",
+        success=True,
+        request_id="request-b",
+        key_ids=["key-a"],
+        **source,
+    )
+    fake_source = {"key_id": "key-a", **source}
+    metrics.record(
+        "promotion_gpu_load_prepared",
+        success=True,
+        request_id="request-b",
+        key_ids=["key-a"],
+        key_source_flights=[fake_source],
+    )
+    metrics.record(
+        "promotion_gpu_load_completed",
+        success=True,
+        request_id="request-b",
+        completed_key_ids=["key-a"],
+        key_source_flights=[fake_source],
+        blocks=1,
+        tokens=16,
+    )
+    metrics.flush()
+    rejected = aggregate_metrics(tmp_path, "run")["promotion_execution_funnel"]
+    assert rejected["valid"] is False
+    assert rejected["causal_gpu_completed_tokens"] == 16
+    assert any(
+        "never an active consumer" in reason
+        for reason in rejected["invalid_reasons"]
+    )
+
+
+def test_promotion_funnel_rejects_gpu_completion_with_mismatched_physical_key(
+    tmp_path,
+):
+    metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
+    source = {"job_id": 8, "flight_generation": 1}
+    key_source = {"key_id": "key-a", **source}
+    metrics.record(
+        "promotion_flight_submitted",
+        success=True,
+        request_id="request-a",
+        key_ids=["key-a"],
+        consumer_request_ids=["request-a"],
+        submitted_monotonic_ns=1,
+        **source,
+    )
+    metrics.record(
+        "ssd_load_complete",
+        success=True,
+        job_id=8,
+        completed_key_ids=["key-b"],
+        completed_blocks=1,
+        validation_completed_monotonic_ns=2,
+        cpu_commit_started_monotonic_ns=3,
+        cpu_commit_completed_monotonic_ns=4,
+    )
+    metrics.record(
+        "promotion_job_completed",
+        success=True,
+        request_id="request-a",
+        key_ids=["key-a"],
+        **source,
+    )
+    metrics.record(
+        "promotion_flight_completed",
+        success=True,
+        completed_key_ids=["key-a"],
+        cpu_published_monotonic_ns=5,
+        **source,
+    )
+    metrics.record(
+        "promotion_gpu_load_prepared",
+        success=True,
+        request_id="request-a",
+        key_ids=["key-a"],
+        key_source_flights=[key_source],
+    )
+    metrics.record(
+        "promotion_gpu_load_completed",
+        success=True,
+        request_id="request-a",
+        completed_key_ids=["key-a"],
+        key_source_flights=[key_source],
+        blocks=1,
+        tokens=16,
+    )
+    metrics.flush()
+
+    funnel = aggregate_metrics(tmp_path, "run")["promotion_execution_funnel"]
+    assert funnel["valid"] is False
+    assert funnel["causal_gpu_completed_tokens"] == 0
+    assert any(
+        "incomplete physical promotion chain" in reason
+        for reason in funnel["invalid_reasons"]
+    )
+
+
+def test_promotion_shadow_selects_tie_by_low_risk_priority_and_can_no_go():
+    opportunities = {
+        "completion_queue": {
+            "summary_seen": True,
+            "conservative_potential_us": 50_000.0,
+            "observation_elapsed_us": 1_000_000.0,
+        },
+        "shared_zero_increment_join": {
+            "conservative_potential_us": 55_000.0,
+            "unresolved_event_count": 0,
+            "interval_observations": [
+                {
+                    "request_id": "request-a",
+                    "start_timestamp_ns": 1_000_000,
+                    "finish_timestamp_ns": 56_000_000,
+                }
+            ],
+        },
+        "producer_supersession": {
+            "conservative_potential_us": 0.0,
+            "unresolved_event_count": 0,
+            "interval_observations": [],
+        },
+        "late_cpu_binding": {
+            "conservative_potential_us": 0.0,
+            "observations": [],
+        },
+    }
+    saver = {
+        "promotion_execution_funnel": {
+            "available": True,
+            "valid": True,
+            "invalid_reasons": [],
+            "aggregate_external_hit_excluded": True,
+            "opportunities": opportunities,
+        }
+    }
+    raw = {
+        "request_ids": ["request-a"],
+        "steady_state": {
+            "duration": 1.0,
+            "warmup_requests_excluded": 0,
+        },
+    }
+    selected = competition_metrics._promotion_shadow_evidence(
+        saver, raw, None, required=True
+    )
+    assert selected["passed"] is True
+    assert selected["decision"] == "candidate"
+    assert selected["selected_route"] == "completion_queue"
+
+    for row in opportunities.values():
+        if "conservative_potential_us" in row:
+            row["conservative_potential_us"] = 10_000.0
+    opportunities["shared_zero_increment_join"]["interval_observations"][0][
+        "finish_timestamp_ns"
+    ] = 11_000_000
+    no_go = competition_metrics._promotion_shadow_evidence(
+        saver, raw, None, required=True
+    )
+    assert no_go["passed"] is True
+    assert no_go["decision"] == "no_go"
+    assert no_go["selected_route"] is None
+
+    warmup_only = copy.deepcopy(saver)
+    warmup_interval = warmup_only["promotion_execution_funnel"][
+        "opportunities"
+    ]["shared_zero_increment_join"]["interval_observations"][0]
+    warmup_interval.update(
+        request_id="warmup",
+        start_timestamp_ns=1_000_000,
+        finish_timestamp_ns=101_000_000,
+    )
+    warmup_raw = {
+        "request_ids": ["warmup", "request-a"],
+        "steady_state": {
+            "duration": 1.0,
+            "warmup_requests_excluded": 1,
+        },
+    }
+    excluded = competition_metrics._promotion_shadow_evidence(
+        warmup_only, warmup_raw, None, required=True
+    )
+    assert excluded["passed"] is True
+    assert excluded["decision"] == "no_go"
+    assert excluded["headroom_fraction"]["shared_zero_increment_join"] == 0.0
+
+    producer_row = warmup_only["promotion_execution_funnel"][
+        "opportunities"
+    ]["producer_supersession"]
+    producer_row["interval_observations"] = [
+        {
+            "beneficiary_request_ids": ["warmup"],
+            "start_timestamp_ns": 1_000_000,
+            "finish_timestamp_ns": 101_000_000,
+        }
+    ]
+    warmup_beneficiary = competition_metrics._promotion_shadow_evidence(
+        warmup_only, warmup_raw, None, required=True
+    )
+    assert warmup_beneficiary["decision"] == "no_go"
+    producer_row["interval_observations"][0][
+        "beneficiary_request_ids"
+    ] = ["request-a"]
+    steady_beneficiary = competition_metrics._promotion_shadow_evidence(
+        warmup_only, warmup_raw, None, required=True
+    )
+    assert steady_beneficiary["decision"] == "candidate"
+    assert steady_beneficiary["selected_route"] == "producer_supersession"
+
+
+def test_point_ssd_cleanup_defers_while_owned_server_absence_is_unproven(
+    tmp_path,
+):
+    run_dir = tmp_path / "point"
+    ssd = run_dir / "ssd"
+    ssd.mkdir(parents=True)
+    (ssd / "live.sqlite").write_bytes(b"live")
+    competition_metrics._cleanup_point_ssd(
+        run_dir,
+        retain=True,
+        deferred_reason="owned_server_process_group_not_confirmed_absent",
+    )
+    marker = json.loads(
+        (run_dir / "ssd_payload_cleanup.json").read_text(encoding="utf-8")
+    )
+    assert ssd.is_dir()
+    assert marker["removed"] is False
+    assert marker["cleanup_deferred"] is True
+    assert marker["deferred_reason"] == (
+        "owned_server_process_group_not_confirmed_absent"
+    )
+
+
 def test_exact_replay_records_three_arrival_timing_distributions(monkeypatch):
     requests = [
         {

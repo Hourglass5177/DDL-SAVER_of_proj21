@@ -155,6 +155,10 @@ class _JobOutcome:
     policy_skipped_keys: tuple[str, ...] = ()
     resource_skipped_keys: tuple[str, ...] = ()
     timings_us: dict[str, float] = field(default_factory=dict)
+    # These timestamps are monotonic and only describe the SSD worker's
+    # all-or-nothing load stages.  Missing phases are represented as None at
+    # emission time, never as a fabricated zero timestamp.
+    stage_timestamps_ns: dict[str, int | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -433,6 +437,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             "scheduler",
             mode=str(extra.get("metrics_mode", "diagnostic")),
         )
+        self._promotion_execution_funnel_enabled = (
+            self._metrics.mode == "diagnostic"
+        )
 
         self._root = root_base / self._namespace_id
         self._blocks_dir = self._root / "blocks"
@@ -480,6 +487,16 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         self._reserved_bytes = 0
         self._pending_read_bytes = 0
         self._jobs: dict[int, _PendingJob] = {}
+        self._completion_poll_calls = 0
+        self._completion_poll_jobs_examined = 0
+        self._completion_poll_completed_jobs = 0
+        self._completion_poll_cpu_ns = 0
+        self._completion_poll_summary_emitted = False
+        self._completion_poll_observation_started_ns = (
+            time.monotonic_ns()
+            if self._promotion_execution_funnel_enabled
+            else None
+        )
         max_queued_tasks = max(
             64,
             len(primary_kv_view),
@@ -2373,12 +2390,20 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 else:
                     timings_us[field] = timings_us.get(field, 0.0) + value
         failure = next((outcome for outcome in outcomes if not outcome.success), None)
+        validation_completed_monotonic_ns: int | None = None
+        cpu_commit_started_monotonic_ns: int | None = None
+        cpu_commit_completed_monotonic_ns: int | None = None
+        capture_stages = self._promotion_execution_funnel_enabled
         if failure is None:
             try:
+                if capture_stages:
+                    validation_completed_monotonic_ns = time.monotonic_ns()
                 if cancel_event.is_set():
                     raise OSError(errno.ECANCELED, "SSD load canceled before commit")
                 self._fault_injector.trigger("cancel_before_load_commit")
                 commit_started = time.perf_counter_ns()
+                if capture_stages:
+                    cpu_commit_started_monotonic_ns = time.monotonic_ns()
                 staging_view = memoryview(staging)
                 try:
                     for index, (_key, block_id, _slot_index) in enumerate(items):
@@ -2397,6 +2422,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 timings_us["cpu_commit_us"] = (
                     time.perf_counter_ns() - commit_started
                 ) / 1_000.0
+                if capture_stages:
+                    cpu_commit_completed_monotonic_ns = time.monotonic_ns()
             except Exception as exc:
                 failure = _LoadBlockOutcome(
                     key_text="",
@@ -2413,6 +2440,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 failure_code=failure.failure_code,
                 failed_key=failure.key_text,
                 timings_us=timings_us,
+                stage_timestamps_ns={
+                    "validation_completed_monotonic_ns": validation_completed_monotonic_ns,
+                    "cpu_commit_started_monotonic_ns": cpu_commit_started_monotonic_ns,
+                    "cpu_commit_completed_monotonic_ns": cpu_commit_completed_monotonic_ns,
+                } if capture_stages else None,
             )
         return _JobOutcome(
             success=True,
@@ -2421,6 +2453,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             completed_bytes=len(items) * self._block_size,
             completed_keys=tuple(_key_text(key) for key, _block, _slot in items),
             timings_us=timings_us,
+            stage_timestamps_ns={
+                "validation_completed_monotonic_ns": validation_completed_monotonic_ns,
+                "cpu_commit_started_monotonic_ns": cpu_commit_started_monotonic_ns,
+                "cpu_commit_completed_monotonic_ns": cpu_commit_completed_monotonic_ns,
+            } if capture_stages else None,
         )
 
     @staticmethod
@@ -3054,8 +3091,14 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 else:
                     timings_us[field] += value
         failure = next((outcome for outcome in outcomes if not outcome.success), None)
+        validation_completed_monotonic_ns: int | None = None
+        cpu_commit_started_monotonic_ns: int | None = None
+        cpu_commit_completed_monotonic_ns: int | None = None
+        capture_stages = self._promotion_execution_funnel_enabled
         if failure is None:
             try:
+                if capture_stages:
+                    validation_completed_monotonic_ns = time.monotonic_ns()
                 if cancel_event.is_set():
                     raise OSError(
                         errno.ECANCELED,
@@ -3063,6 +3106,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     )
                 self._fault_injector.trigger("cancel_before_load_commit")
                 commit_started = time.perf_counter_ns()
+                if capture_stages:
+                    cpu_commit_started_monotonic_ns = time.monotonic_ns()
                 staging_view = memoryview(staging)
                 try:
                     for index, block_id in enumerate(job.block_ids):
@@ -3080,6 +3125,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 timings_us["cpu_commit_us"] = (
                     time.perf_counter_ns() - commit_started
                 ) / 1_000.0
+                if capture_stages:
+                    cpu_commit_completed_monotonic_ns = time.monotonic_ns()
             except Exception as exc:
                 failure = _LoadBlockOutcome(
                     key_text="",
@@ -3097,6 +3144,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 failed_key=failure.key_text,
                 quarantined=failure.quarantined,
                 timings_us=timings_us,
+                stage_timestamps_ns={
+                    "validation_completed_monotonic_ns": validation_completed_monotonic_ns,
+                    "cpu_commit_started_monotonic_ns": cpu_commit_started_monotonic_ns,
+                    "cpu_commit_completed_monotonic_ns": cpu_commit_completed_monotonic_ns,
+                } if capture_stages else None,
             )
         return _JobOutcome(
             success=True,
@@ -3105,14 +3157,34 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             completed_bytes=len(job.keys) * self._block_size,
             completed_keys=tuple(_key_text(key) for key in job.keys),
             timings_us=timings_us,
+            stage_timestamps_ns={
+                "validation_completed_monotonic_ns": validation_completed_monotonic_ns,
+                "cpu_commit_started_monotonic_ns": cpu_commit_started_monotonic_ns,
+                "cpu_commit_completed_monotonic_ns": cpu_commit_completed_monotonic_ns,
+            } if capture_stages else None,
         )
 
     def get_finished_jobs(self) -> Iterable[JobResult]:
+        capture_funnel = self._promotion_execution_funnel_enabled
+        scan_cpu_ns = 0
         finished: list[JobResult] = []
         terminal: list[tuple[int, _PendingJob]] = []
         with self._lock:
-            for job_id, pending in list(self._jobs.items()):
-                if not pending.future.done():
+            jobs_examined = len(self._jobs) if capture_funnel else 0
+            if capture_funnel:
+                list_started_ns = time.monotonic_ns()
+                job_items = list(self._jobs.items())
+                scan_cpu_ns += time.monotonic_ns() - list_started_ns
+            else:
+                job_items = list(self._jobs.items())
+            for job_id, pending in job_items:
+                if capture_funnel:
+                    check_started_ns = time.monotonic_ns()
+                    is_done = pending.future.done()
+                    scan_cpu_ns += time.monotonic_ns() - check_started_ns
+                else:
+                    is_done = pending.future.done()
+                if not is_done:
                     continue
                 self._release_active_keys_locked(pending.active_keys)
                 self._reserved_bytes = max(
@@ -3123,6 +3195,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 )
                 del self._jobs[job_id]
                 terminal.append((job_id, pending))
+        # Only snapshot creation and future.done checks are a possible
+        # completion-queue saving. Lock wait, terminal resource release,
+        # coordinator feedback and metrics writes are required work.
         for job_id, pending in terminal:
             try:
                 outcome = pending.future.result()
@@ -3200,8 +3275,56 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 durability=self._persistence_mode,
                 origin=pending.origin,
                 **outcome.timings_us,
+                **(
+                    {
+                        "validation_completed_monotonic_ns": (
+                            outcome.stage_timestamps_ns or {}
+                        ).get(
+                            "validation_completed_monotonic_ns"
+                        ),
+                        "cpu_commit_started_monotonic_ns": (
+                            outcome.stage_timestamps_ns or {}
+                        ).get(
+                            "cpu_commit_started_monotonic_ns"
+                        ),
+                        "cpu_commit_completed_monotonic_ns": (
+                            outcome.stage_timestamps_ns or {}
+                        ).get(
+                            "cpu_commit_completed_monotonic_ns"
+                        ),
+                    }
+                    if capture_funnel and pending.direction == "load"
+                    else {}
+                ),
             )
+        if capture_funnel:
+            with self._lock:
+                self._completion_poll_calls += 1
+                self._completion_poll_jobs_examined += jobs_examined
+                self._completion_poll_completed_jobs += len(terminal)
+                self._completion_poll_cpu_ns += scan_cpu_ns
         return finished
+
+    def _emit_completion_poll_summary(self) -> None:
+        """Emit one bounded aggregate after the final scheduler poll."""
+        if not self._promotion_execution_funnel_enabled:
+            return
+        with self._lock:
+            if self._completion_poll_summary_emitted:
+                return
+            self._completion_poll_summary_emitted = True
+            summary = {
+                "calls": self._completion_poll_calls,
+                "jobs_examined": self._completion_poll_jobs_examined,
+                "completed_jobs": self._completion_poll_completed_jobs,
+                "poll_cpu_us": self._completion_poll_cpu_ns / 1_000.0,
+                "observation_elapsed_us": (
+                    time.monotonic_ns()
+                    - int(self._completion_poll_observation_started_ns)
+                )
+                / 1_000.0,
+            }
+        self._metrics.record("ssd_completion_poll_summary", success=True, **summary)
 
     def stats(self) -> dict[str, int | str]:
         with self._lock:
@@ -3283,6 +3406,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             )
         self._executor.shutdown(wait=True)
         list(self.get_finished_jobs())
+        self._emit_completion_poll_summary()
         with self._lock:
             self._flush_accesses_locked()
             self._db.close()

@@ -1814,3 +1814,37 @@ candidate：
 `d6ec8c2e8cd786475cf31f6c702488df5e01efb923fcd1f4df52e690a42a883b`/
 `89c0ea816d38244bdd54e95235fd2edfa271366874863fdb98f010e1cff68504`。
 结束后clean worktree无修改且无活动vLLM/SAVER进程；云端原脏工作树未触碰。
+
+### 2026-07-28 在线策略执行数据面shadow检查点
+
+- 起点：`gzy/origin-gzy=9578f41`，工作树在写入本检查点前干净；`develop`仍为
+  `dd09edc`，本轮未请求合并。
+- 已完成且不重做：在线学习策略、既有promotion/shared-flight、8 RPS frontier No-Go、
+  same-boundary与persistence原生资格。
+- 当前唯一任务：只增加无行为变化的`promotion_execution_funnel.v1`，取得一次8 RPS
+  shadow，判断shared join、late bind、producer supersession或completion queue是否存在
+  至少5%的steady端点上界。
+- 策略边界：FTRL/Ghost及`PolicySignals -> SAVERDecision`保持唯一决策者；本轮不实现
+  admission、eviction、load或prefetch规则，也不修改frontier。
+- 下一步：局部实现漏斗及聚焦正反例，由tester复核、auditor只读审计；通过后提交推送，
+  在新detached clean worktree只运行一次同trace 8 RPS shadow。
+- 停止条件：身份/arrival/输出/资源/逐key因果或引用收敛失败；aggregate hit被误作SSD
+  命中；四条保守上界全部低于5%。触发后直接No-Go，不实现候选、不追加rate/seed/阈值。
+- 正式goodput、容量搜索、8192、完整消融、顺序平衡、多seed和最终矩阵继续冻结。
+
+本地实现检查点：
+
+- 已增加diagnostic-only逐request/key physical funnel；正式summary热路径不采集新增阶段
+  时钟、poll统计、source map或producer扫描。
+- independent tester最终复核manager 22、SSD 17、metrics/runner 53，共92项通过；
+  module boundaries、repository hygiene、compileall和diff check通过。
+- auditor在中途阻断并促成修复：伪consumer/坏key归属、shared把SSD时间误算收益、late
+  混入非CPU阻塞、poll混入锁等待/terminal工作、submit时钟倒置、停服失败仍清SSD、全run
+  分子对steady分母、未锁权威trace SHA、producer按producer而非consumer归属。
+- 最新consumer按steady request IDs过滤；producer的多个beneficiary只决定是否纳入，物理
+  interval仍只union一次；completion使用自身`init -> shutdown`观测分母。
+- 权威trace SHA固定为
+  `a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`。
+- 尚未提交、推送或上云；尚无性能提升结论。下一步仅在最终auditor复审通过后提交推送并跑
+  唯一一次8 RPS shadow。
+- 最终独立auditor复审无阻断：允许提交推送与单次locked shadow；仍不构成性能claim。
