@@ -954,6 +954,11 @@ diagnostic shadow复验”给出新的明确书面Go。获得Go后只复验一�
 选择一个执行数据面候选。正式goodput、容量、8192、seed、顺序平衡、完整消融和最终矩阵
 继续冻结。
 
+2026-07-28用户随后以“下一步”明确授权执行上述唯一单次复验。本Go只解冻：推送本地
+生命周期修复，在新detached clean worktree记录环境，并按相同Qwen3-4B、trace SHA、
+80请求、4096 tokens、8 RPS、CPU 0.25 GiB、SSD 4 GiB、MLT off配置运行一次diagnostic
+shadow。禁止自动重试、换rate、增加seed或进入正式实验；任一门禁失败立即停止并保留工件。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：

@@ -1927,3 +1927,7 @@ auditor：PASS / NO-BLOCK
   单次diagnostic shadow复验给出新的明确书面Go。获得Go后仍只复验一次；任一摘要/窗口、
   身份、arrival、输出、资源或逐key因果门禁失败立即停止。正式goodput、容量、8192、seed、
   顺序平衡、完整消融和最终矩阵继续冻结。
+
+- 2026-07-28用户随后以“下一步”给出上述单次复验Go。下一动作固定为推送本地检查点、
+  建立新detached clean worktree、记录环境，并只运行同一8 RPS shadow一次；不得自动重试、
+  换rate或扩展实验范围。
