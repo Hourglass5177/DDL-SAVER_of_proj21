@@ -67,6 +67,11 @@ class _PromotionPlan:
     ready_source_jobs: dict[OffloadKey, tuple[int, int]] = field(
         default_factory=dict
     )
+    # Explicit keys that were observed immediately after this selected prefix.
+    # They are the only safe evidence that a later scheduler step started
+    # beyond the plan because vLLM had already covered the prefix locally.
+    supersession_keys: set[OffloadKey] = field(default_factory=set)
+    any_lookup_seen_this_step: bool = False
 
 
 @dataclass
@@ -585,6 +590,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_queue: OrderedDict[str, _PromotionWaitState] = OrderedDict()
         self._promotion_ready_fallbacks: dict[str, _ReadyPrefixFallback] = {}
         self._promotion_bypass: set[str] = set()
+        self._promotion_local_prefix_superseded: set[str] = set()
         self._promotion_cutoff_keys: dict[str, set[OffloadKey]] = {}
         self._promotion_reserved_refs: dict[OffloadKey, int] = {}
         self._promotion_job_tokens: dict[int, _PromotionJobToken] = {}
@@ -2268,6 +2274,15 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
         req_id = req_context.req_id
+        plan = self._promotion_plans.get(req_id)
+        is_first_plan_lookup = (
+            plan is not None and not plan.any_lookup_seen_this_step
+        )
+        if plan is not None:
+            # Record every lookup, not only prefix lookups. A preceding
+            # unknown non-prefix key makes later local-prefix inference
+            # unsafe for this scheduler step.
+            plan.any_lookup_seen_this_step = True
         capacity_binding = self._capacity_probe_bindings.get(req_id)
         if (
             capacity_binding is not None
@@ -2297,7 +2312,45 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             and not diagnostic_binding.preload_gate_passed
         )
         fallback_cpu_ready = False
-        if req_id in self._promotion_ready_fallbacks:
+        plan = self._promotion_plans.get(req_id)
+        if req_id in self._promotion_local_prefix_superseded:
+            # A local-prefix supersession is deliberately step-scoped. The
+            # current scheduler step must keep returning a miss, but a later
+            # step may retry normal CPU/SSD discovery after GPU allocation or
+            # APC state changes.
+            result: bool | None = False
+        elif (
+            plan is not None
+            and is_first_plan_lookup
+            and int(getattr(self._coordinator, "expected_kv_groups", 0)) == 1
+            and key in plan.supersession_keys
+        ):
+            # The first lookup of this scheduler step is a known key directly
+            # after the reserved prefix. vLLM therefore advanced beyond the
+            # planned prefix locally, so retaining its temporary CPU pins and
+            # shared-flight consumer is no longer useful. _release_* detaches
+            # only this consumer and cancels the physical flight only when it
+            # was the final consumer.
+            self._release_promotion_plan(
+                req_id,
+                "local_gpu_prefix_superseded",
+                now_ns=now_ns,
+            )
+            self._promotion_cutoff_keys.pop(req_id, None)
+            self._promotion_local_prefix_superseded.add(req_id)
+            self._saver_metrics.record(
+                "promotion_local_prefix_superseded",
+                success=True,
+                request_id=req_id,
+                reason="local_gpu_prefix_superseded",
+                superseding_key_id=_key_id(key),
+                prefix_blocks=len(plan.prefix_keys),
+                supersession_key_ids=sorted(
+                    _key_id(item) for item in plan.supersession_keys
+                ),
+            )
+            result: bool | None = False
+        elif req_id in self._promotion_ready_fallbacks:
             result = self._lookup_ready_prefix_fallback(key, req_context)
             fallback_cpu_ready = result is True
         elif req_id in self._promotion_bypass:
@@ -2552,6 +2605,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             # scheduler step would invalidate the prefix capacity guarantee.
             return True
         prefix_keys = set(scan.keys)
+        supersession_keys: set[OffloadKey] = set()
         logical_position_by_key = self._logical_position_by_key(scan.keys)
         capacity = getattr(self.primary_tier, "capacity_blocks", 0)
         reserve_limit = max(1, int(capacity * self._promotion_reserve_ratio))
@@ -2570,6 +2624,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 return True
             prefix_keys = selected
             self._promotion_cutoff_keys[req_id] = trailing
+            supersession_keys.update(trailing)
             scan.ready_keys.intersection_update(selected)
             scan.pending_keys.intersection_update(selected)
             scan.missing_by_tier = {
@@ -2873,6 +2928,10 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         else:
             block_ids = {}
 
+        if scan.terminal_key is not None:
+            supersession_keys.add(scan.terminal_key)
+        supersession_keys.difference_update(prefix_keys)
+
         plan = _PromotionPlan(
             req_context=scan.req_context,
             prefix_keys=set(prefix_keys),
@@ -2887,6 +2946,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             last_progress_ns=now_ns,
             max_ready_blocks=len(ready_keys),
             diagnostic_receipts=diagnostic_receipts,
+            supersession_keys=supersession_keys,
         )
         self._promotion_plans[req_id] = plan
         self._hold_reserved_keys(plan.prefix_keys)
@@ -3215,6 +3275,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     block_tokens=self._saver_hash_block_size,
                     **self._capacity_binding_fields(binding),
                 )
+        for plan in self._promotion_plans.values():
+            plan.any_lookup_seen_this_step = False
+        self._promotion_local_prefix_superseded.clear()
 
     def on_new_request(self, req_context: ReqContext):
         created = self._coordinator.begin_request(req_context.req_id)
@@ -3944,6 +4007,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             self._release_promotion_plan(req_id, "request_finished")
         super().on_request_finished(req_context)
         self._promotion_bypass.discard(req_id)
+        self._promotion_local_prefix_superseded.discard(req_id)
         self._clear_promotion_wait(req_id)
         self._promotion_scans.pop(req_id, None)
         self._promotion_ready_fallbacks.pop(req_id, None)
@@ -4019,6 +4083,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_queue.clear()
         self._promotion_ready_fallbacks.clear()
         self._promotion_bypass.clear()
+        self._promotion_local_prefix_superseded.clear()
         self._promotion_cutoff_keys.clear()
         self._flush_external_lookup_summary()
         self._coordinator.emit_feature_summary()

@@ -190,6 +190,7 @@ def _manager(primary, secondary, *, partial=True):
     manager._promotion_queue = OrderedDict()
     manager._promotion_ready_fallbacks = {}
     manager._promotion_bypass = set()
+    manager._promotion_local_prefix_superseded = set()
     manager._promotion_cutoff_keys = {}
     manager._promotion_reserved_refs = {}
     manager._promotion_job_tokens = {}
@@ -272,6 +273,160 @@ def _assert_empty(manager):
     assert manager._promotion_job_tokens == {}
     assert manager._promotion_key_jobs == {}
     assert manager._transfer_jobs == {}
+
+
+def _supersession_plan(*, ready=False, partial=False, expected_kv_groups=1):
+    prefix = _key(101)
+    superseding = _key(102)
+    keys = [prefix, superseding] if partial else [prefix]
+    primary, tier = _Primary(1 if partial else 2), _Secondary(keys)
+    manager = _manager(primary, tier, partial=partial)
+    manager._coordinator.expected_kv_groups = expected_kv_groups
+    manager._coordinator.observe_lookup = lambda *_args: None
+    scan = _scan("owner", keys, tier)
+    if not partial:
+        scan.terminal_key = superseding
+    assert manager._reserve_scan(scan, 10)
+    if ready:
+        tier.finish(True)
+        manager._process_finished_jobs()
+    return manager, primary, tier, ReqContext("owner"), prefix, superseding
+
+
+def _end_scheduler_step(manager, tier):
+    manager._maybe_process_finished_jobs = lambda: None
+    manager._finalize_promotion_scans = lambda: None
+    manager._flush_pending_promotions = lambda: None
+    manager._submit_deferred_backing = lambda: None
+    manager._flush_external_lookup_summary = lambda: None
+    manager._coordinator.advance_step = lambda: None
+    tier.on_schedule_end = lambda: None
+    manager.on_schedule_end()
+
+
+@pytest.mark.parametrize(
+    ("ready", "partial"),
+    [(False, False), (True, False), (False, True)],
+)
+def test_single_group_local_prefix_supersession_releases_only_current_step_plan(
+    ready,
+    partial,
+):
+    manager, primary, tier, context, prefix, superseding = _supersession_plan(
+        ready=ready,
+        partial=partial,
+    )
+    job_id = tier.jobs[0].job_id
+
+    assert manager.lookup(superseding, context) is False
+    assert context.req_id not in manager._promotion_plans
+    assert context.req_id not in manager._promotion_bypass
+    assert context.req_id in manager._promotion_local_prefix_superseded
+    superseded = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "promotion_local_prefix_superseded"
+    )
+    assert superseded["reason"] == "local_gpu_prefix_superseded"
+    assert superseded["superseding_key_id"] == offloading_manager._key_id(
+        superseding
+    )
+    assert manager.lookup(prefix, context) is False
+    if ready:
+        assert tier.canceled == []
+        assert primary.state[prefix] is True
+        assert primary.pins[prefix] == 0
+        _assert_empty(manager)
+    else:
+        assert tier.canceled == [job_id]
+        tier.finish(True)
+        manager._process_finished_jobs()
+        _assert_empty(manager)
+
+    # A local supersession must not become an irreversible request bypass.
+    _end_scheduler_step(manager, tier)
+    assert context.req_id not in manager._promotion_local_prefix_superseded
+    assert manager.lookup(prefix, context) is (True if ready else None)
+    assert context.req_id not in manager._promotion_bypass
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unknown_then_supersession",
+        "multi_group",
+        "prefix_then_prepare",
+        "step_reset",
+    ],
+)
+def test_local_prefix_supersession_requires_explicit_single_group_step_evidence(
+    monkeypatch,
+    case,
+):
+    manager, primary, tier, context, prefix, superseding = _supersession_plan(
+        ready=True,
+        expected_kv_groups=2 if case == "multi_group" else 1,
+    )
+    plan = manager._promotion_plans[context.req_id]
+    unknown = _key(103)
+
+    if case == "unknown_then_supersession":
+        assert manager.lookup(unknown, context) is False
+        assert plan.any_lookup_seen_this_step is True
+        assert manager.lookup(superseding, context) is False
+    elif case == "multi_group":
+        assert manager.lookup(superseding, context) is False
+    else:
+        assert manager.lookup(prefix, context) is True
+        assert plan.any_lookup_seen_this_step is True
+        assert manager.lookup(superseding, context) is False
+
+    assert context.req_id in manager._promotion_plans
+    assert context.req_id not in manager._promotion_local_prefix_superseded
+    assert tier.canceled == []
+
+    if case == "prefix_then_prepare":
+        monkeypatch.setattr(
+            offloading_manager.TieringOffloadingManager,
+            "prepare_load",
+            lambda *_args: SimpleNamespace(),
+        )
+        manager.prepare_load([prefix], context)
+        _assert_empty(manager)
+        assert primary.pins[prefix] == 0
+        return
+
+    if case == "step_reset":
+        _end_scheduler_step(manager, tier)
+        assert plan.any_lookup_seen_this_step is False
+        assert manager.lookup(superseding, context) is False
+        assert context.req_id not in manager._promotion_plans
+        _assert_empty(manager)
+        return
+
+    manager._release_promotion_plan(context.req_id, "test_cleanup")
+    _assert_empty(manager)
+
+
+def test_local_prefix_supersession_detaches_one_shared_consumer_before_canceling():
+    manager, _primary, tier, owner_context, prefix, superseding = (
+        _supersession_plan(ready=False)
+    )
+    consumer_context = ReqContext("consumer")
+    assert manager._reserve_scan(_scan("consumer", [prefix], tier), 11)
+    job_id = tier.jobs[0].job_id
+
+    assert manager.lookup(superseding, owner_context) is False
+    token = manager._promotion_job_tokens[job_id]
+    assert token.consumers == {consumer_context.req_id}
+    assert owner_context.req_id not in manager._promotion_plans
+    assert consumer_context.req_id in manager._promotion_plans
+    assert tier.canceled == []
+
+    tier.finish(True)
+    manager._process_finished_jobs()
+    manager._release_promotion_plan(consumer_context.req_id, "test_cleanup")
+    _assert_empty(manager)
 
 
 def test_complete_prefix_uses_real_reserve_and_completion_then_releases_all_ownership():
