@@ -65,6 +65,41 @@ class _StickyStoreDecision:
 
 
 _MAX_STORE_FRONTIER_TOKENS = sys.maxsize
+_GHOST_CLOCK_MODES = frozenset({"scheduler", "local_access"})
+
+
+def _validate_ghost_clock_config(
+    ghost_clock_mode: Any,
+    *,
+    policy_mode: Any,
+    metrics_mode: Any,
+    ghost_clock_ab: Any,
+) -> str:
+    """Validate the isolated ghost-clock A/B selector.
+
+    ``local_access`` intentionally recreates the engine-local clock that
+    existed before scheduler-step propagation.  It is diagnostic-only and
+    needs an explicit runner acknowledgement so it cannot silently alter the
+    online policy path.
+    """
+    mode = str(ghost_clock_mode).lower()
+    if mode not in _GHOST_CLOCK_MODES:
+        raise ValueError("ghost_clock_mode must be scheduler or local_access")
+    if not isinstance(ghost_clock_ab, bool):
+        raise ValueError("ghost_clock_ab must be boolean")
+    if ghost_clock_ab and not (
+        str(policy_mode).lower() == "saver"
+        and str(metrics_mode).lower() == "diagnostic"
+    ):
+        raise ValueError(
+            "ghost_clock_ab requires policy_mode=saver and "
+            "metrics_mode=diagnostic"
+        )
+    if mode == "local_access" and not ghost_clock_ab:
+        raise ValueError(
+            "ghost_clock_mode=local_access requires ghost_clock_ab=true"
+        )
+    return mode
 
 
 def _store_frontier_limit_tokens(
@@ -164,6 +199,9 @@ class SAVERPolicyCoordinator:
         max_entries: int = 64_000,
         engine: SAVERPolicyEngine | None = None,
         policy_mode: str = "saver",
+        metrics_mode: str = "summary",
+        ghost_clock_mode: str = "scheduler",
+        ghost_clock_ab: bool = False,
     ) -> None:
         self.block_tokens = max(1, int(block_tokens))
         self.metrics = metrics
@@ -215,6 +253,14 @@ class SAVERPolicyCoordinator:
         self.policy_mode = str(policy_mode).lower()
         if self.policy_mode not in {"saver", "lru", "arc"}:
             raise ValueError("policy_mode must be saver, lru, or arc")
+        self.metrics_mode = str(metrics_mode).lower()
+        self.ghost_clock_mode = _validate_ghost_clock_config(
+            ghost_clock_mode,
+            policy_mode=self.policy_mode,
+            metrics_mode=self.metrics_mode,
+            ghost_clock_ab=ghost_clock_ab,
+        )
+        self.ghost_clock_ab = ghost_clock_ab
         self.learning_enabled = self.policy_mode != "lru"
         admission = _CanonicalOwnerFrontierAdmissionPolicy(
             min_store_tokens=self.block_tokens,
@@ -491,11 +537,14 @@ class SAVERPolicyCoordinator:
         before = self._weight_snapshot() if might_be_ghost else None
         state.access_count += 1
         state.last_access_step = self._step
-        ghost_hit = self.eviction_engine.on_access(
-            key,
-            self._meta(state),
-            current_step=self._step,
-        )
+        if self.ghost_clock_mode == "local_access":
+            ghost_hit = self.eviction_engine.on_access(key, self._meta(state))
+        else:
+            ghost_hit = self.eviction_engine.on_access(
+                key,
+                self._meta(state),
+                current_step=self._step,
+            )
         ghost_feedback_weight = (
             self.eviction_engine.ghosts.last_feedback_weight
             if ghost_hit
@@ -1345,7 +1394,14 @@ class SAVERPolicyCoordinator:
         meta = self._eviction_meta.pop(key, self._meta(state))
         if self.learning_enabled:
             assert self.eviction_engine is not None
-            self.eviction_engine.record_eviction(key, meta)
+            if self.ghost_clock_mode == "local_access":
+                self.eviction_engine.record_eviction(key, meta)
+            else:
+                self.eviction_engine.record_eviction(
+                    key,
+                    meta,
+                    observation_step=self._step,
+                )
         state.cpu_resident = False
         self._refresh_backing_reserve_key(key, state)
         state.last_action = "evict"

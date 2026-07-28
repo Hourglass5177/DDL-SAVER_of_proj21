@@ -359,19 +359,83 @@ def test_promotion_funnel_rejects_multiple_poll_sources_in_single_tier_shadow(
 
 def test_promotion_funnel_counts_only_ordered_per_request_key_chain(tmp_path):
     metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
+    worker_metrics = OffloadMetrics(str(tmp_path), "run", "worker-r0")
     source = {
         "job_id": 7,
         "flight_generation": 1,
     }
-    key_source = {
-        "key_id": "key-a",
-        **source,
+    ssd_keys = ["ssd-a:g0", "ssd-a:g1"]
+    all_keys = ["cpu-a:g0", "cpu-a:g1", *ssd_keys]
+    key_sources = [{"key_id": key_id, **source} for key_id in ssd_keys]
+    external_fields = {
+        "request_id": "request-a",
+        "blocks": 2,
+        "tokens": 32,
+        "logical_blocks": 2,
+        "logical_tokens": 32,
+        "physical_key_blocks": 4,
+        "physical_key_tokens": 64,
+        "block_tokens": 16,
+        "key_ids": all_keys,
+        "logical_positions": [0, 1],
+        "position_basis": "promotion_plan_prefix",
+        "expected_kv_groups": 2,
+        "logical_group_evidence": [
+            {"logical_position": 0, "key_count": 2, "group_indices": [0, 1]},
+            {"logical_position": 1, "key_count": 2, "group_indices": [0, 1]},
+        ],
+        "key_position_pairs": [
+            {"key_id": "cpu-a:g0", "logical_position": 0, "group_index": 0},
+            {"key_id": "cpu-a:g1", "logical_position": 0, "group_index": 1},
+            {"key_id": "ssd-a:g0", "logical_position": 1, "group_index": 0},
+            {"key_id": "ssd-a:g1", "logical_position": 1, "group_index": 1},
+        ],
+        "key_source_classes": [
+            {
+                "key_id": "cpu-a:g0",
+                "logical_position": 0,
+                "group_index": 0,
+                "source": "cpu_primary",
+            },
+            {
+                "key_id": "cpu-a:g1",
+                "logical_position": 0,
+                "group_index": 1,
+                "source": "cpu_primary",
+            },
+            {
+                "key_id": "ssd-a:g0",
+                "logical_position": 1,
+                "group_index": 0,
+                "source": "ssd_promotion",
+                **source,
+            },
+            {
+                "key_id": "ssd-a:g1",
+                "logical_position": 1,
+                "group_index": 1,
+                "source": "ssd_promotion",
+                **source,
+            },
+        ],
+        "cpu_primary_blocks": 1,
+        "cpu_primary_tokens": 16,
+        "cpu_primary_logical_blocks": 1,
+        "cpu_primary_logical_tokens": 16,
+        "cpu_primary_physical_key_blocks": 2,
+        "cpu_primary_physical_key_tokens": 32,
+        "ssd_promotion_blocks": 1,
+        "ssd_promotion_tokens": 16,
+        "ssd_promotion_logical_blocks": 1,
+        "ssd_promotion_logical_tokens": 16,
+        "ssd_promotion_physical_key_blocks": 2,
+        "ssd_promotion_physical_key_tokens": 32,
     }
     metrics.record(
         "promotion_flight_submitted",
         success=True,
         request_id="request-a",
-        key_ids=["key-a"],
+        key_ids=ssd_keys,
         consumer_request_ids=["request-a"],
         submitted_monotonic_ns=1,
         **source,
@@ -379,8 +443,8 @@ def test_promotion_funnel_counts_only_ordered_per_request_key_chain(tmp_path):
     metrics.record(
         "ssd_load_complete",
         success=True,
-        completed_key_ids=["key-a"],
-        completed_blocks=1,
+        completed_key_ids=ssd_keys,
+        completed_blocks=2,
         validation_completed_monotonic_ns=2,
         cpu_commit_started_monotonic_ns=3,
         cpu_commit_completed_monotonic_ns=4,
@@ -390,13 +454,13 @@ def test_promotion_funnel_counts_only_ordered_per_request_key_chain(tmp_path):
         "promotion_job_completed",
         success=True,
         request_id="request-a",
-        key_ids=["key-a"],
+        key_ids=ssd_keys,
         **source,
     )
     metrics.record(
         "promotion_flight_completed",
         success=True,
-        completed_key_ids=["key-a"],
+        completed_key_ids=ssd_keys,
         cpu_published_monotonic_ns=5,
         **source,
     )
@@ -404,65 +468,225 @@ def test_promotion_funnel_counts_only_ordered_per_request_key_chain(tmp_path):
         "promotion_gpu_load_prepared",
         success=True,
         request_id="request-a",
-        key_ids=["key-a"],
-        key_source_flights=[key_source],
+        key_ids=ssd_keys,
+        key_source_flights=key_sources,
     )
-    metrics.record(
+    metrics.record("external_gpu_load_prepared", success=True, **external_fields)
+    worker_metrics.record(
         "cpu_to_gpu_complete",
         success=True,
-        blocks=1,
-        tokens=16,
+        blocks=4,
+        tokens=64,
     )
+    metrics.record("external_gpu_load_completed", success=True, **external_fields)
     metrics.record(
         "promotion_gpu_load_completed",
         success=True,
         request_id="request-a",
-        completed_key_ids=["key-a"],
-        key_source_flights=[key_source],
-        blocks=1,
+        completed_key_ids=ssd_keys,
+        completed_logical_positions=[1],
+        key_position_pairs=[
+            {
+                "key_id": "ssd-a:g0",
+                "logical_position": 1,
+                "group_index": 0,
+            },
+            {
+                "key_id": "ssd-a:g1",
+                "logical_position": 1,
+                "group_index": 1,
+            },
+        ],
+        key_source_flights=key_sources,
+        blocks=2,
         tokens=16,
+        physical_key_blocks=2,
+        physical_key_tokens=32,
+        logical_blocks=1,
+        logical_tokens=16,
+        position_basis="promotion_plan_prefix",
     )
     metrics.flush()
+    worker_metrics.flush()
 
     result = aggregate_metrics(tmp_path, "run")
     funnel = result["promotion_execution_funnel"]
     assert funnel["valid"] is True
-    assert funnel["causal_gpu_completed_keys"] == 1
+    assert funnel["causal_gpu_completed_keys"] == 2
     assert funnel["causal_gpu_completed_tokens"] == 16
     assert funnel["aggregate_external_hit_excluded"] is True
     assert funnel["opportunities"]["completion_queue"]["summary_seen"] is None
-    assert result["external_hit_tokens"] == 16
+    assert result["external_hit_tokens"] == 64
+    attribution = funnel["external_gpu_source_attribution"]
+    assert attribution["valid"] is True
+    assert attribution["completed_blocks"] == 2
+    assert attribution["completed_tokens"] == 32
+    assert attribution["completed_physical_key_blocks"] == 4
+    assert attribution["completed_physical_key_tokens"] == 64
+    assert attribution["cpu_primary_blocks"] == 1
+    assert attribution["cpu_primary_physical_key_blocks"] == 2
+    assert attribution["cpu_primary_physical_key_tokens"] == 32
+    assert attribution["ssd_promotion_blocks"] == 1
+    assert attribution["ssd_promotion_physical_key_blocks"] == 2
+    assert attribution["ssd_promotion_physical_key_tokens"] == 32
+    assert attribution["worker_cpu_to_gpu_physical_key_blocks"] == 4
+    assert attribution["worker_cpu_to_gpu_physical_key_tokens"] == 64
+    assert attribution["promotion_gpu_load_completed_blocks"] == 1
+    assert attribution["promotion_gpu_load_completed_key_blocks"] == 2
+    assert attribution["promotion_gpu_load_completed_physical_key_blocks"] == 2
+    assert attribution["promotion_gpu_load_completed_physical_key_tokens"] == 32
+    assert attribution["position_scope"] == "full_prefix"
+    assert attribution["completed_request_signatures"] == [
+        {
+            "request_id": "request-a",
+            "position_basis": "promotion_plan_prefix",
+            "position_scope": "full_prefix",
+            "blocks": 2,
+            "tokens": 32,
+            "logical_blocks": 2,
+            "logical_tokens": 32,
+            "physical_key_blocks": 4,
+            "physical_key_tokens": 64,
+            "block_tokens": 16,
+            "expected_kv_groups": 2,
+            "key_sources": external_fields["key_source_classes"],
+        }
+    ]
+
+    cpu_metrics = OffloadMetrics(str(tmp_path), "cpu-only", "scheduler")
+    cpu_worker = OffloadMetrics(str(tmp_path), "cpu-only", "worker-r0")
+    cpu_only_fields = {
+        **external_fields,
+        "request_id": "cpu-only",
+        "blocks": 1,
+        "tokens": 16,
+        "logical_blocks": 1,
+        "logical_tokens": 16,
+        "physical_key_blocks": 2,
+        "physical_key_tokens": 32,
+        "key_ids": all_keys[:2],
+        "logical_positions": [0],
+        "position_basis": "prepare_key_order",
+        "logical_group_evidence": external_fields["logical_group_evidence"][:1],
+        "key_position_pairs": external_fields["key_position_pairs"][:2],
+        "key_source_classes": external_fields["key_source_classes"][:2],
+        "cpu_primary_blocks": 1,
+        "cpu_primary_tokens": 16,
+        "cpu_primary_logical_blocks": 1,
+        "cpu_primary_logical_tokens": 16,
+        "cpu_primary_physical_key_blocks": 2,
+        "cpu_primary_physical_key_tokens": 32,
+        "ssd_promotion_blocks": 0,
+        "ssd_promotion_tokens": 0,
+        "ssd_promotion_logical_blocks": 0,
+        "ssd_promotion_logical_tokens": 0,
+        "ssd_promotion_physical_key_blocks": 0,
+        "ssd_promotion_physical_key_tokens": 0,
+    }
+    cpu_metrics.record(
+        "external_gpu_load_prepared", success=True, **cpu_only_fields
+    )
+    cpu_worker.record("cpu_to_gpu_complete", success=True, blocks=2, tokens=32)
+    cpu_metrics.record(
+        "external_gpu_load_completed", success=True, **cpu_only_fields
+    )
+    cpu_metrics.flush()
+    cpu_worker.flush()
+    cpu_only = aggregate_metrics(tmp_path, "cpu-only")["promotion_execution_funnel"]
+    assert cpu_only["valid"] is True
+    assert cpu_only["external_gpu_source_attribution"]["position_scope"] == (
+        "load_batch_only"
+    )
+
+    suffix_mismatch_fields = copy.deepcopy(cpu_only_fields)
+    suffix_mismatch_fields["request_id"] = "suffix-mismatch"
+    suffix_mismatch_fields["key_ids"][0] = "cpu-a:g9"
+    suffix_mismatch_fields["key_position_pairs"][0]["key_id"] = "cpu-a:g9"
+    suffix_mismatch_fields["key_source_classes"][0]["key_id"] = "cpu-a:g9"
+    cpu_metrics.record(
+        "external_gpu_load_prepared", success=True, **suffix_mismatch_fields
+    )
+    cpu_metrics.record(
+        "external_gpu_load_completed", success=True, **suffix_mismatch_fields
+    )
+    cpu_metrics.flush()
+    suffix_rejected = aggregate_metrics(tmp_path, "cpu-only")[
+        "promotion_execution_funnel"
+    ]
+    assert suffix_rejected["valid"] is False
+    assert any(
+        "external GPU source attribution: key_id group suffix disagrees"
+        in reason
+        for reason in suffix_rejected["invalid_reasons"]
+    )
 
     metrics.record(
         "promotion_job_completed",
         success=True,
         request_id="request-b",
-        key_ids=["key-a"],
+        key_ids=["ssd-a:g0"],
         **source,
     )
-    fake_source = {"key_id": "key-a", **source}
+    fake_source = {"key_id": "ssd-a:g0", **source}
     metrics.record(
         "promotion_gpu_load_prepared",
         success=True,
         request_id="request-b",
-        key_ids=["key-a"],
+        key_ids=["ssd-a:g0"],
         key_source_flights=[fake_source],
     )
     metrics.record(
         "promotion_gpu_load_completed",
         success=True,
         request_id="request-b",
-        completed_key_ids=["key-a"],
+        completed_key_ids=["ssd-a:g0"],
+        completed_logical_positions=[1],
+        key_position_pairs=[
+            {
+                "key_id": "ssd-a:g0",
+                "logical_position": 1,
+                "group_index": 0,
+            }
+        ],
         key_source_flights=[fake_source],
         blocks=1,
         tokens=16,
+        physical_key_blocks=1,
+        physical_key_tokens=16,
+        logical_blocks=1,
+        logical_tokens=16,
+        position_basis="promotion_plan_prefix",
     )
+    metrics.record("external_gpu_load_prepared", success=True, **external_fields)
+    metrics.record(
+        "external_gpu_load_completed",
+        success=False,
+        request_id="request-missing",
+        failure_code="source_attribution_incomplete",
+    )
+    worker_metrics.record("cpu_to_gpu_complete", success=True, blocks=1, tokens=16)
     metrics.flush()
+    worker_metrics.flush()
     rejected = aggregate_metrics(tmp_path, "run")["promotion_execution_funnel"]
     assert rejected["valid"] is False
     assert rejected["causal_gpu_completed_tokens"] == 16
     assert any(
         "never an active consumer" in reason
+        for reason in rejected["invalid_reasons"]
+    )
+    assert any(
+        "external GPU source attribution: duplicate external_gpu_load_prepared"
+        in reason
+        for reason in rejected["invalid_reasons"]
+    )
+    assert any(
+        "external GPU source attribution: external_gpu_load_completed success=false"
+        in reason
+        for reason in rejected["invalid_reasons"]
+    )
+    assert any(
+        "external GPU source attribution: external GPU completion totals"
+        in reason
         for reason in rejected["invalid_reasons"]
     )
 

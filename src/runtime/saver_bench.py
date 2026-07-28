@@ -124,6 +124,41 @@ def _effective_policy_mode(
     return "lru" if ablation == "no_ghost_ftrl" else "saver"
 
 
+def _saver_ghost_clock_config(
+    *,
+    connector_mode: str | None,
+    ablation: str | None,
+    metrics_mode: str,
+    saver_ghost_clock_mode: str = "scheduler",
+    saver_ghost_clock_ab: bool = False,
+) -> dict[str, str | bool]:
+    """Validate and serialize the diagnostic-only ghost-clock selector."""
+    mode = str(saver_ghost_clock_mode).lower()
+    if mode not in {"scheduler", "local_access"}:
+        raise ValueError(
+            "saver_ghost_clock_mode must be scheduler or local_access"
+        )
+    if not isinstance(saver_ghost_clock_ab, bool):
+        raise ValueError("saver_ghost_clock_ab must be boolean")
+    if saver_ghost_clock_ab and not (
+        _effective_policy_mode(connector_mode, ablation) == "saver"
+        and str(metrics_mode).lower() == "diagnostic"
+    ):
+        raise ValueError(
+            "--saver-ghost-clock-ab requires policy_mode=saver and "
+            "metrics_mode=diagnostic"
+        )
+    if mode == "local_access" and not saver_ghost_clock_ab:
+        raise ValueError(
+            "saver_ghost_clock_mode=local_access requires "
+            "--saver-ghost-clock-ab"
+        )
+    return {
+        "ghost_clock_mode": mode,
+        "ghost_clock_ab": saver_ghost_clock_ab,
+    }
+
+
 def _store_frontier_mode(
     store_admission_mode: str,
     growth_factor: int,
@@ -312,11 +347,28 @@ def _single_result_store_frontier_config(args: argparse.Namespace) -> dict[str, 
 def _single_result_policy_config(args: argparse.Namespace) -> dict[str, Any]:
     """Build the policy fields persisted in ``single_result.config``."""
     ablation = getattr(args, "ablation", None)
+    ghost_clock = _saver_ghost_clock_config(
+        connector_mode=getattr(args, "connector_mode", None),
+        ablation=ablation,
+        metrics_mode=str(
+            getattr(args, "metrics_mode", None)
+            or (
+                "diagnostic"
+                if getattr(args, "saver_ssd_root", None)
+                else "summary"
+            )
+        ),
+        saver_ghost_clock_mode=getattr(
+            args, "saver_ghost_clock_mode", "scheduler"
+        ),
+        saver_ghost_clock_ab=getattr(args, "saver_ghost_clock_ab", False),
+    )
     return {
         "ablation": ablation,
         "effective_policy_mode": _effective_policy_mode(
             getattr(args, "connector_mode", None), ablation
         ),
+        **ghost_clock,
     }
 
 
@@ -1569,6 +1621,8 @@ def _build_server_cmd(
     promotion_queue_safety_factor: float = 2.0,
     promotion_max_waiters: int = 64,
     metrics_mode: str | None = None,
+    saver_ghost_clock_mode: str = "scheduler",
+    saver_ghost_clock_ab: bool = False,
     kv_cache_dtype: str | None = None,
     block_size: int | None = None,
     saver_same_boundary_diagnostic: dict[str, Any] | None = None,
@@ -1663,6 +1717,16 @@ def _build_server_cmd(
             effective_store_admission_mode,
             effective_store_frontier_growth_factor,
         )
+        effective_metrics_mode = metrics_mode or (
+            "diagnostic" if saver_ssd_root else "summary"
+        )
+        ghost_clock_config = _saver_ghost_clock_config(
+            connector_mode=connector_mode,
+            ablation=ablation,
+            metrics_mode=effective_metrics_mode,
+            saver_ghost_clock_mode=saver_ghost_clock_mode,
+            saver_ghost_clock_ab=saver_ghost_clock_ab,
+        )
         extra_cfg = {
             "spec_name": "SAVEROffloadingSpec",
             "spec_module_path": "src.integration.vllm.offloading.spec",
@@ -1705,9 +1769,8 @@ def _build_server_cmd(
             "admission_enabled": ablation != "no_admission",
             "metrics_dir": str(root / "metrics"),
             "metrics_run_id": root.name,
-            "metrics_mode": metrics_mode or (
-                "diagnostic" if saver_ssd_root else "summary"
-            ),
+            "metrics_mode": effective_metrics_mode,
+            **ghost_clock_config,
             "ssd_fault_mode": saver_ssd_fault_mode,
         }
         if saver_model_fingerprint:
@@ -1953,6 +2016,10 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         ),
         promotion_max_waiters=int(getattr(args, "promotion_max_waiters", 64)),
         metrics_mode=getattr(args, "metrics_mode", None),
+        saver_ghost_clock_mode=getattr(
+            args, "saver_ghost_clock_mode", "scheduler"
+        ),
+        saver_ghost_clock_ab=getattr(args, "saver_ghost_clock_ab", False),
         kv_cache_dtype=getattr(args, "kv_cache_dtype", None),
         block_size=(
             int(getattr(args, "service_gate_block_tokens", 16))
@@ -2081,6 +2148,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
             getattr(args, "service_gate_evidence", False)
         ),
         "ablation": getattr(args, "ablation", None),
+        "saver_ghost_clock": _single_result_policy_config(args),
         "saver_store_probation": _single_result_store_probation_config(args),
         "saver_store_frontier": _single_result_store_frontier_config(args),
     }, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -8870,6 +8938,20 @@ def _parse_args():
         help="SAVER telemetry detail; run defaults to summary, restart to diagnostic",
     )
     p.add_argument(
+        "--saver-ghost-clock-mode",
+        choices=["scheduler", "local_access"],
+        default="scheduler",
+        help=(
+            "Ghost feedback clock; local_access is a diagnostic A/B mode and "
+            "requires --metrics-mode diagnostic plus --saver-ghost-clock-ab"
+        ),
+    )
+    p.add_argument(
+        "--saver-ghost-clock-ab",
+        action="store_true",
+        help="Explicitly opt in to the diagnostic ghost-clock A/B experiment",
+    )
+    p.add_argument(
         "--service-gate-evidence",
         action="store_true",
         help=(
@@ -9344,6 +9426,16 @@ def _validate_capacity_boundary_diagnostic_args(args: argparse.Namespace) -> boo
 
 def main():
     args = _parse_args()
+    _saver_ghost_clock_config(
+        connector_mode=args.connector_mode,
+        ablation=args.ablation,
+        metrics_mode=(
+            args.metrics_mode
+            or ("diagnostic" if args.saver_ssd_root else "summary")
+        ),
+        saver_ghost_clock_mode=args.saver_ghost_clock_mode,
+        saver_ghost_clock_ab=args.saver_ghost_clock_ab,
+    )
     if (
         args.saver_store_frontier_growth_factor is not None
         and args.saver_store_frontier_growth_factor <= 0

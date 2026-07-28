@@ -1,16 +1,19 @@
 # DDL-SAVER 当前状态
 
 > 最后核对：2026-07-28。`origin/ljx-policy=732ab7f`已审计并以merge commit
-> `6e23d966e06875aad7009a76e4e6c59862a8189a`合入、推送`gzy`；本地43项聚焦、199项核心集合、
-> 静态门禁及独立tester/auditor均通过。该确切提交的唯一一次Qwen3-4B、480×4096、1 RPS
-> online/LRU connectivity已完成：两侧身份、trace、arrival、资源与LRU零学习门禁通过，
-> 且在`rag:learn:recall:doc-a`形成真实逐key物理分叉；但online只恢复104 keys/1664 tokens，
-> LRU恢复111 keys/1776 tokens，online的TTFT/E2E也更差，因此当前策略合并严格No-Go。
+> `6e23d966e06875aad7009a76e4e6c59862a8189a`合入、推送`gzy`；当前已推送文档tip为
+> `2239f2c30ac70277403fe193084b1bc980354d06`。本地43项聚焦、199项核心集合、静态门禁及
+> 独立tester/auditor均通过。该合并提交的唯一一次Qwen3-4B、480×4096、1 RPS
+> online/LRU connectivity已完成：两侧身份、trace、arrival、资源与LRU零学习门禁通过。
+> 两侧CPU→GPU总恢复均为111 blocks/1776 tokens；其中online的SSD promotion子集为
+> 104/1664，另有7个CPU-primary块，LRU的SSD子集为111/1776且没有CPU-primary块。
+> online的TTFT/E2E更差，因此当前策略合并仍严格No-Go，但不能再误写为online总恢复较少。
 > 两侧`promotion_execution_funnel`又都因缺逐key GPU source attribution及三类malformed
 > aggregate event而无效，故直接raw事件虽可定位恢复probe，正式物理因果门禁仍未闭合。
 > 本轮没有权威per-request same-boundary payload oracle，跨策略另有30个输出digest差异，
 > 不能声称输出等价或正式性能收益；按停止条件不重试、不调参、不增加rate/seed。
-> 队友历史`af97e2b`仍只是未绑定诊断，不能替代当前合并树证据。
+> 历史工件`af97e2b`的代码tree已核对为与`732ab7f`相同（仅handoff不同），可用于解释
+> 合并前策略行为，但不能替代后续合并树自身的性能资格。
 > 最新数据面候选仍绑定`56ac237`，正确promotion shadow补跑绑定`9d3dd59`并严格No-Go；
 > §1.18此前四条执行路线亦No-Go。6×4096 SSD资格、same-boundary正例`c947811`、原生合并
 > 资格`db87c70`和v3起点`15e6b3b`已完成且不重做。
@@ -1243,7 +1246,9 @@ zero-length loose Git object；其SHA和当前tree对应文件逐一匹配后用
   480/480完成、0失败、0删失、输入/输出长度与request/response identity门禁通过；
   arrival replay通过，online/LRU最大dispatch lag分别为2.395/2.871 ms，资源采样有效；
 - online产生296次FTRL、296次ghost和296次策略权重更新；LRU三项均为0，零学习门禁通过；
-- online的SSD→GPU完成104 keys/1664 tokens，LRU为111 keys/1776 tokens。差异恰为
+- online的CPU→GPU总恢复为111 blocks/1776 tokens，其中SSD→GPU子集为104 keys/
+  1664 tokens、CPU-primary为7 blocks/112 tokens；LRU总恢复与SSD子集均为
+  111/1776，CPU-primary为0。SSD子集差异恰为
   `trace-00111`的七个连续物理key，归属`rag:learn:recall:doc-a`/
   `recall_probe`。七个key均已在online物理store，但当次没有load/GPU complete；LRU则完成
   完整链。因此这是可解释的真实物理分叉，不是权重或aggregate counter伪分叉；
@@ -1253,7 +1258,8 @@ zero-length loose Git object；其SHA和当前tree对应文件逐一匹配后用
   `ssd_load_complete`。上述probe归属来自直接scheduler事件与request envelope的只读
   对账，不能替代正式funnel的逐key source合同；因此正式物理因果门禁按fail-closed未闭合；
 - online/LRU的aggregate external-hit tokens同为1776，不能用该总量掩盖online少112个
-  SSD→GPU physical-completed tokens。七个key后续在`trace-00386`产生衰减ghost反馈，
+  SSD→GPU physical-completed tokens，也不能把online另有的112个CPU-primary tokens
+  误写成SSD恢复。七个key后续在`trace-00386`产生衰减ghost反馈，
   但eviction事件仍没有稳定victim request ID，故只能稳定归属恢复probe，不能声称完整
   victim请求归因；
 - online的steady request throughput为0.999674 req/s，LRU为0.999490 req/s，二者受1 RPS
@@ -1273,11 +1279,85 @@ vLLM/SAVER；但两个server log均有vLLM内部force-kill一个remaining proces
 `resource_tracker` semaphore warning。只能声明runner自有生命周期及已知文件清理收敛，
 不能声明OS级绝对零残留，也不能在没有严格IPC归属时把上游警告归因为SAVER泄漏。
 
-结论：合并和执行链真实生效，但当前在线策略在唯一授权点比LRU少6.31%的物理SSD恢复，
-延迟更差且没有可解释吞吐提升；正式逐key source和same-boundary correctness又都不具备
-资格，故策略收益与正式门禁均为严格No-Go。当前唯一任务恢复为冻结该工件和No-Go证据，
-等待新的明确任务；正式goodput、有效上下文搜索、容量搜索、完整消融、最终矩阵及更多
-策略rate/seed/order尝试全部冻结。
+结论：合并和执行链真实生效，但当前在线策略在唯一授权点的SSD子集比LRU少7块，同时另有
+7块尚未逐key归属的CPU-primary恢复；旧schema不能证明两组key是一一替换。online延迟更差
+且没有可解释吞吐提升；正式逐key source和same-boundary correctness又都不具备资格，故
+策略收益与正式门禁均为严格No-Go。
+
+## 1.22 2026-07-28 历史34个CPU/非SSD命中对账与最小时钟A/B书面Go
+
+用户已明确要求对账`af97e2b`历史策略树与`6e23d96`合并树的两份原始scheduler/worker
+日志，找出历史online多出的34个CPU/非SSD命中在合并态的去向，并设计最小分层A/B。
+两份下载工件的`MANIFEST.sha256`均全部通过；历史
+`competition_metrics.json` SHA256为
+`0152591ffb8494a32ab74549d78266725a8dffe3f4cf212cb299df5b9c8d2511`，
+合并态为`ab2484c17c0f38dc7ee01095bbee8da8906fe1de16af39fcface40476d48fe6d`。
+
+34个worker CPU→GPU块只落在三个历史online请求：
+
+| trace请求 | scenario/state | 历史CPU→GPU | 合并态去向 |
+|---|---|---:|---|
+| `trace-00207` | `rag` / `rag:shift:recall:doc-a` | 2 blocks / 32 tokens | 该请求生命周期时间窗内有无request ID的24块ready+pending lookup及有request ID的before-I/O fallback，但worker没有CPU→GPU完成 |
+| `trace-00287` | `cold_hot_migration` / `cold_hot_migration:shift:recall:set-a` | 16 / 256 | 16个候选key都完成SSD store，但没有SSD load、promotion GPU complete或CPU→GPU完成 |
+| `trace-00479` | `cold_hot_migration` / `cold_hot_migration:recall:recall:set-b` | 16 / 256 | 16个候选key没有store/load/promotion或CPU→GPU完成，请求由重算完成 |
+
+旧scheduler事件没有给`external_lookup`写request ID，旧worker
+`cpu_to_gpu_complete`又只有timestamp/blocks/tokens，没有request、position或key。因此上表的
+request归属来自同一scheduler请求生命周期时间窗的唯一worker完成事件；`trace-00287`和
+`trace-00479`的16-key集合来自同请求`policy_feedback`并能与合并态lifecycle逐key核对，
+但不能冒充旧worker直接记录的物理key。`trace-00207`的两个确切物理key在旧schema下为
+`N/A`，禁止用候选位置推断替代直接证据。
+
+代码差异和事件重放把首要机制假设缩小到ghost时钟：合并审计把ghost eviction observation
+与recall age从engine-local access counter修正为scheduler step。历史287次ghost反馈的
+weight均值/中位数为`0.234/0.229`，合并态296次为`0.424/0.528`；后半程长prefix recall
+批次的累计权重约放大到旧值的三倍，随后`trace-00287`和`trace-00479`候选集合在回访前
+多出物理eviction。该证据支持“正确scheduler时钟放大同一长请求内逐key全局FTRL反馈，
+导致热集合过度惩罚”的可证伪假设，但单次历史/当前run仍可能受调度非确定性影响，尚不能
+作为最终因果结论。
+
+本节Go只解冻两个层次：
+
+1. 增加diagnostic-only的逐request/position/KV-group/key CPU→GPU source attribution，
+   将`cpu_primary`和带`job_id/flight_generation`的`ssd_promotion`与worker总量及promotion
+   子集精确闭合；任何缺失、重复、来源不一致或计数不闭合令整个点无效；
+2. 在同一新commit、trace、arrival、资源和共同recompute profile下只运行两个online点：
+   A保持默认`scheduler`时钟，B显式诊断`local_access`；除run ID、端口和隔离目录外只允许
+   时钟字段不同。A无效则不运行B，B无效立即停止。
+
+`local_access`只用于证明历史差异是否由时钟造成，不是拟合后直接发布的策略。若它恢复
+目标request/key/source签名却没有端点收益，结论只能是“机制解释成立、性能No-Go”，默认
+仍保持`scheduler`。若时钟假设成立，下一条结构候选应在正确scheduler时钟上按
+request/recall burst归一化ghost反馈，而不是恢复旧错误时钟。不得追加第三时钟、阈值、
+rate、seed或正式矩阵；正式goodput、有效上下文搜索、容量、完整消融和最终矩阵继续冻结。
+
+本地阶段性候选已闭合，尚未上云：
+
+- `external_gpu_load_prepared/completed`只在diagnostic funnel记录逐request、logical
+  position、完整KV-group、CPU/SSD来源和SSD flight；worker搬运使用physical-key
+  blocks/tokens，命中覆盖使用logical-position blocks/tokens，两套账不得互相推断；
+- metrics consumer严格核对`:gN/group_index`、完整KV-group、CPU/SSD双账、
+  worker physical总量及promotion request/key/job/generation/position；runner只信任同版本
+  strict consumer的`valid`结果，并补consumer无法知道的trace request envelope解析；
+- 专用`--saver-ghost-clock-pair`固定先跑`scheduler`再跑`local_access`，只允许
+  SAVER、diagnostic、connectivity-only、throughput phase、低压力1 RPS；A的
+  connectivity、measurement、完整funnel/source attribution、clean commit、point/command
+  identity、trace或recompute profile任一失败，B标记`not_run`；
+- 两点的victim scoring、recency和探索始终使用scheduler step；只切换成功eviction的ghost
+  observation和`on_access` recall age。新增双账/group/position/flight构造全部隔离在
+  diagnostic，summary/formal保持旧轻量事件形状，不增加默认promotion热路径开销。
+
+最终本地验证为三份受影响核心文件`132 passed`，全核心`199 tests collected`；
+module boundaries、repository hygiene、compileall、两个CLI help及`git diff --check`
+通过。独立tester复核两份原始工件各37/37 manifest通过并重放确认`34=2+16+16`；
+最终auditor在修复默认热路径提前构造和1 RPS未锁定两项BLOCK后给出
+`PASS / NO-BLOCK`。本阶段没有原生GPU结果，也没有新的命中率、TTFT/E2E或吞吐收益；
+不得把本地门禁通过写成性能提升。
+
+用户要求在本地阶段性提交后暂停。该提交不推送、不启动云端A/B。恢复工作时的唯一下一步是
+先核对本地提交、`origin/gzy`和clean状态，再决定是否推送，并且只运行本节锁定的
+1 RPS scheduler→local_access两个online diagnostic点；不得在恢复时追加rate、seed、
+第三时钟、阈值或正式矩阵。
 
 ## 2. 当前架构
 
@@ -1801,8 +1881,10 @@ foreign run、binding conflict和失败terminal均为0。该事实闭合本轮sa
 ## 5. 任务演进与当前唯一任务
 
 本节按时间保留历史任务变化；不得把中间段落中的“当前”覆盖后续状态。权威当前任务以
-§1.20和本节末段为准：完成`origin/ljx-policy`合并、本地终审与提交推送后，只运行一次
-锁定的online/LRU connectivity诊断；8192及所有正式搜索/矩阵继续冻结。
+§1.22和本节末段为准：逐request/key source attribution及专用ghost-clock A→B runner
+已经本地闭合；用户要求创建阶段性提交后暂停，不推送、不上云。恢复时先核对提交与工作树，
+再决定是否推送并只运行同提交、同trace、同arrival、同资源的
+`scheduler -> local_access`两个online diagnostic点；8192及所有正式搜索/矩阵继续冻结。
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
 的same-boundary fail-closed runner合同及`4f0d647`本地probe候选均已完成。2026-07-24书面
@@ -1937,6 +2019,15 @@ per-request same-boundary payload oracle不可用，跨策略有30个输出diges
 正式物理因果资格或输出等价。当前唯一任务恢复为冻结该工件和证据，等待新的明确任务；
 不得自动重试、调参、增加rate/seed、做顺序平衡、8192、正式goodput、容量搜索、完整消融
 或最终矩阵。
+
+§1.22已取代上述冻结状态。历史34块对账、逐request source attribution、物理/逻辑双账、
+只改变ghost observation/recall age的专用A→B编排、默认热路径隔离及1 RPS锁定均已在本地
+闭合；132项聚焦、199项收集、静态门禁、独立tester和最终auditor均通过。用户已要求创建
+本地阶段性提交后暂停，因此当前唯一任务是冻结该提交，不推送、不上云。恢复后先核对
+commit/origin/dirty，再决定是否推送并只运行两个锁定的1 RPS online diagnostic点。
+任一point的commit/dirty、trace/tokenizer/arrival/request/response、资源、完整promotion
+funnel或external source attribution失败立即停止；不得手工单跑B。正式goodput、有效上下文
+搜索、容量、8192、rate/seed/order、完整消融和最终矩阵继续冻结。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新有效No-Go clean worktree和工件为
 `/root/proj21-policy-6e23d96`与

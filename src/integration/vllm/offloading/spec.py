@@ -25,7 +25,7 @@ from .ssd_tier import SAVERSSDSecondaryTier, SSDFaultInjector
 from .manager import SAVERPrimaryTierOffloadingManager
 from .manager import SAVERTieringOffloadingManager
 from .metrics import OffloadMetrics
-from .policy import SAVERPolicyCoordinator
+from .policy import SAVERPolicyCoordinator, _validate_ghost_clock_config
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +73,8 @@ _ALLOWED_EXTRA_CONFIG = {
     "metrics_run_id",
     "metrics_mode",
     "policy_mode",
+    "ghost_clock_mode",
+    "ghost_clock_ab",
     "admission_enabled",
     "model_fingerprint",
     "ssd_fault_mode",
@@ -194,6 +196,16 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.policy_mode = str(self.extra_config.get("policy_mode", "saver")).lower()
         if self.policy_mode not in {"saver", "lru", "arc"}:
             raise ValueError("policy_mode must be saver, lru, or arc")
+        self.metrics_mode = str(
+            self.extra_config.get("metrics_mode", "diagnostic")
+        ).lower()
+        self.ghost_clock_mode = _validate_ghost_clock_config(
+            self.extra_config.get("ghost_clock_mode", "scheduler"),
+            policy_mode=self.policy_mode,
+            metrics_mode=self.metrics_mode,
+            ghost_clock_ab=self.extra_config.get("ghost_clock_ab", False),
+        )
+        self.ghost_clock_ab = self.extra_config.get("ghost_clock_ab", False)
         self.promotion_stall_timeout_s = float(
             self.extra_config.get("promotion_stall_timeout_s", 30.0)
         )
@@ -448,7 +460,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             self.extra_config.get("metrics_dir", "tmp/saver_offload_metrics")
         )
         metrics_run_id = str(self.extra_config.get("metrics_run_id", "unscoped"))
-        metrics_mode = str(self.extra_config.get("metrics_mode", "diagnostic"))
+        metrics_mode = self.metrics_mode
         policy_metrics = OffloadMetrics(
             metrics_dir,
             metrics_run_id,
@@ -467,6 +479,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             store_frontier_growth_factor=self.store_frontier_growth_factor,
             expected_kv_groups=len(self.kv_cache_config.kv_cache_groups),
             diagnostic_force_ssd_backing=self.diagnostic_force_ssd_backing,
+            metrics_mode=metrics_mode,
+            ghost_clock_mode=self.ghost_clock_mode,
+            ghost_clock_ab=self.ghost_clock_ab,
         )
         primary = SAVERPrimaryTierOffloadingManager(
             num_blocks=self.num_blocks,

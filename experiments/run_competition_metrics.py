@@ -1005,6 +1005,211 @@ def _promotion_shadow_evidence(
     }
 
 
+_GHOST_CLOCK_ATTRIBUTION_SCHEMA_VERSION = (
+    "saver.external-gpu-source-attribution.v1"
+)
+_GHOST_CLOCK_LOGICAL_COMPLETION_FIELDS = (
+    "completed_logical_blocks",
+    "completed_logical_tokens",
+)
+_GHOST_CLOCK_PHYSICAL_COMPLETION_FIELDS = (
+    "completed_physical_key_blocks",
+    "completed_physical_key_tokens",
+    "worker_cpu_to_gpu_physical_key_blocks",
+    "worker_cpu_to_gpu_physical_key_tokens",
+)
+_GHOST_CLOCK_SOURCE_TOTAL_FIELDS = (
+    "cpu_primary_logical_blocks",
+    "cpu_primary_logical_tokens",
+    "ssd_promotion_logical_blocks",
+    "ssd_promotion_logical_tokens",
+    "cpu_primary_physical_key_blocks",
+    "cpu_primary_physical_key_tokens",
+    "ssd_promotion_physical_key_blocks",
+    "ssd_promotion_physical_key_tokens",
+)
+
+
+def _ghost_clock_ab_evidence(
+    args: argparse.Namespace,
+    mode: str,
+    saver: Any,
+) -> dict[str, Any]:
+    """Require the metrics consumer's compact completed-load attribution."""
+    requested = mode == "saver-offload" and bool(
+        getattr(args, "saver_ghost_clock_ab", False)
+    )
+    clock_mode = str(
+        getattr(args, "saver_ghost_clock_mode", "scheduler")
+    ).lower()
+    saver_data = saver if isinstance(saver, dict) else {}
+    funnel = saver_data.get("promotion_execution_funnel")
+    funnel_data = funnel if isinstance(funnel, dict) else {}
+    attribution = funnel_data.get("external_gpu_source_attribution")
+    attribution_data = attribution if isinstance(attribution, dict) else {}
+    totals = {
+        field: attribution_data.get(field)
+        for field in (
+            *_GHOST_CLOCK_LOGICAL_COMPLETION_FIELDS,
+            *_GHOST_CLOCK_PHYSICAL_COMPLETION_FIELDS,
+            *_GHOST_CLOCK_SOURCE_TOTAL_FIELDS,
+        )
+    }
+    reasons: list[str] = []
+    resolved_request_ids: list[str] = []
+
+    def integer(value: Any, *, positive: bool) -> bool:
+        return (
+            isinstance(value, int)
+            and not isinstance(value, bool)
+            and (value > 0 if positive else value >= 0)
+        )
+
+    if requested:
+        if funnel_data.get("available") is not True:
+            reasons.append("ghost-clock A/B promotion_execution_funnel is unavailable")
+        if funnel_data.get("valid") is not True:
+            reasons.append("ghost-clock A/B promotion_execution_funnel is invalid")
+        if not isinstance(attribution, dict):
+            reasons.append("ghost-clock A/B external_gpu_source_attribution is missing")
+        else:
+            if (
+                attribution_data.get("schema_version")
+                != _GHOST_CLOCK_ATTRIBUTION_SCHEMA_VERSION
+            ):
+                reasons.append(
+                    "ghost-clock A/B external_gpu_source_attribution has an "
+                    "unsupported schema_version"
+                )
+            if attribution_data.get("available") is not True:
+                reasons.append(
+                    "ghost-clock A/B external_gpu_source_attribution is unavailable"
+                )
+            if attribution_data.get("valid") is not True:
+                reasons.append(
+                    "ghost-clock A/B external_gpu_source_attribution is invalid"
+                )
+            invalid_positive_fields = [
+                field
+                for field in (
+                    *_GHOST_CLOCK_LOGICAL_COMPLETION_FIELDS,
+                    *_GHOST_CLOCK_PHYSICAL_COMPLETION_FIELDS,
+                )
+                if not integer(attribution_data.get(field), positive=True)
+            ]
+            invalid_source_fields = [
+                field
+                for field in _GHOST_CLOCK_SOURCE_TOTAL_FIELDS
+                if not integer(attribution_data.get(field), positive=False)
+            ]
+            if invalid_positive_fields:
+                reasons.append(
+                    "ghost-clock A/B external_gpu_source_attribution requires "
+                    "positive completion fields: "
+                    + ", ".join(invalid_positive_fields)
+                )
+            if invalid_source_fields:
+                reasons.append(
+                    "ghost-clock A/B external_gpu_source_attribution requires "
+                    "non-negative source totals: "
+                    + ", ".join(invalid_source_fields)
+                )
+            if not invalid_positive_fields and (
+                totals["completed_physical_key_blocks"]
+                != totals["worker_cpu_to_gpu_physical_key_blocks"]
+                or totals["completed_physical_key_tokens"]
+                != totals["worker_cpu_to_gpu_physical_key_tokens"]
+            ):
+                reasons.append(
+                    "ghost-clock A/B external_gpu_source_attribution completion "
+                    "physical totals do not close worker CPU-to-GPU totals"
+                )
+            if not invalid_positive_fields and not invalid_source_fields:
+                for dimension in ("blocks", "tokens"):
+                    if (
+                        totals[f"cpu_primary_logical_{dimension}"]
+                        + totals[f"ssd_promotion_logical_{dimension}"]
+                        != totals[f"completed_logical_{dimension}"]
+                    ):
+                        reasons.append(
+                            "ghost-clock A/B external_gpu_source_attribution "
+                            f"logical {dimension} source totals do not close"
+                        )
+                    if (
+                        totals[f"cpu_primary_physical_key_{dimension}"]
+                        + totals[f"ssd_promotion_physical_key_{dimension}"]
+                        != totals[f"completed_physical_key_{dimension}"]
+                    ):
+                        reasons.append(
+                            "ghost-clock A/B external_gpu_source_attribution "
+                            f"physical {dimension} source totals do not close"
+                        )
+
+            signatures = attribution_data.get("completed_request_signatures")
+            requests = list(getattr(args, "_trace_requests", []) or [])
+            request_index = {
+                str(request.get("request_id", "")): index
+                for index, request in enumerate(requests)
+                if isinstance(request, dict)
+                and isinstance(request.get("request_id"), str)
+                and request["request_id"]
+            }
+            if not isinstance(signatures, list) or not signatures:
+                reasons.append(
+                    "ghost-clock A/B completed_request_signatures is missing or empty"
+                )
+            elif not request_index:
+                reasons.append("ghost-clock A/B trace request identities are unavailable")
+            else:
+                resolved_indices: set[int] = set()
+                for signature in signatures:
+                    request_id = (
+                        signature.get("request_id")
+                        if isinstance(signature, dict)
+                        else None
+                    )
+                    if not isinstance(request_id, str) or not request_id:
+                        reasons.append(
+                            "ghost-clock A/B completed request signature is malformed"
+                        )
+                        continue
+                    index, resolution = _trace_request_match(request_id, request_index)
+                    if index is None:
+                        reasons.append(
+                            "ghost-clock A/B completed request identity is "
+                            + resolution
+                        )
+                        continue
+                    if index in resolved_indices:
+                        reasons.append(
+                            "ghost-clock A/B completed request identity is duplicated"
+                        )
+                        continue
+                    resolved_indices.add(index)
+                    resolved_request_ids.append(request_id)
+    return {
+        "schema_version": "saver.ghost-clock-ab-evidence.v1",
+        "requested": requested,
+        "mode": clock_mode,
+        "connector_mode": mode,
+        "passed": not reasons,
+        "reason": "" if requested and not reasons else (
+            "; ".join(reasons) if reasons else "not requested"
+        ),
+        "promotion_execution_funnel": {
+            "available": funnel_data.get("available"),
+            "valid": funnel_data.get("valid"),
+        },
+        "external_gpu_source_attribution": {
+            "schema_version": attribution_data.get("schema_version"),
+            "available": attribution_data.get("available"),
+            "valid": attribution_data.get("valid"),
+            "resolved_request_ids": resolved_request_ids,
+        },
+        "attribution_totals": totals,
+    }
+
+
 def _observed_reuse_tier(mode: str, point: dict[str, Any]) -> str:
     """Report observed reuse without turning connectivity into a hit gate."""
     if mode == "saver-offload":
@@ -1716,9 +1921,16 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
         metrics_mode=(
             "diagnostic"
             if mode == "saver-offload"
-            and bool(getattr(args, "saver_promotion_shadow", False))
+            and (
+                bool(getattr(args, "saver_promotion_shadow", False))
+                or bool(getattr(args, "saver_ghost_clock_ab", False))
+            )
             else None
         ),
+        saver_ghost_clock_mode=getattr(
+            args, "saver_ghost_clock_mode", "scheduler"
+        ),
+        saver_ghost_clock_ab=getattr(args, "saver_ghost_clock_ab", False),
         kv_cache_dtype=args.kv_cache_dtype,
         enable_request_id_headers=bool(getattr(args, "_trace_path", None)),
         workload="serving_goodput",
@@ -1973,10 +2185,11 @@ def _needs_recompute_calibration(
 ) -> bool:
     """Return whether this run must measure a real cold-prefill profile.
 
-    A fixed online/LRU connectivity pair is itself a policy calibration: both
-    points need the same observed recompute cost so cost-aware decisions do
-    not silently collapse to the ``cost_unavailable`` compatibility path.
-    Other connectivity checks remain lightweight.
+    A fixed policy or ghost-clock connectivity pair is itself a policy
+    calibration: both points need the same observed recompute cost so
+    cost-aware decisions do not silently collapse to the
+    ``cost_unavailable`` compatibility path. Other connectivity checks remain
+    lightweight.
     """
     return (
         not profile_available
@@ -1985,6 +2198,7 @@ def _needs_recompute_calibration(
         and (
             not args.connectivity_only
             or bool(getattr(args, "saver_policy_pair", False))
+            or bool(getattr(args, "saver_ghost_clock_pair", False))
         )
     )
 
@@ -2177,6 +2391,7 @@ def _run_goodput_point(
         "reason": "server did not publish commit identity",
     }
     shutdown_evidence: dict[str, Any] | None = None
+    ghost_clock_ab_evidence = _ghost_clock_ab_evidence(args, mode, {})
     started = time.monotonic()
     startup_s: float | None = None
     try:
@@ -2293,6 +2508,7 @@ def _run_goodput_point(
         saver = _collect_saver_internals(
             server_args._metrics_path, server_args._metrics_run_id
         )
+        ghost_clock_ab_evidence = _ghost_clock_ab_evidence(args, mode, saver)
         promotion_shadow = _promotion_shadow_evidence(
             saver,
             raw,
@@ -2381,6 +2597,7 @@ def _run_goodput_point(
             and resource_valid
             and clean_commit_identity
             and promotion_shadow["passed"]
+            and ghost_clock_ab_evidence["passed"]
             and not throughput_measurement_failures
         )
         measurement_reasons = []
@@ -2402,6 +2619,8 @@ def _run_goodput_point(
             measurement_reasons.append("point lacks clean identified commit evidence")
         if not promotion_shadow["passed"]:
             measurement_reasons.append(promotion_shadow["reason"])
+        if not ghost_clock_ab_evidence["passed"]:
+            measurement_reasons.append(ghost_clock_ab_evidence["reason"])
         if throughput_measurement_failures:
             measurement_reasons.append(
                 "invalid raw throughput metrics: "
@@ -2424,6 +2643,7 @@ def _run_goodput_point(
             and (resource_valid or getattr(args, "diagnostic", False))
             and commit_evidence["passed"]
             and promotion_shadow["passed"]
+            and ghost_clock_ab_evidence["passed"]
             and not throughput_measurement_failures
         )
         reasons = []
@@ -2461,6 +2681,8 @@ def _run_goodput_point(
             reasons.append(commit_evidence["reason"])
         if not promotion_shadow["passed"]:
             reasons.append(promotion_shadow["reason"])
+        if not ghost_clock_ab_evidence["passed"]:
+            reasons.append(ghost_clock_ab_evidence["reason"])
         if throughput_measurement_failures:
             reasons.append(
                 "invalid raw throughput metrics: "
@@ -2490,6 +2712,7 @@ def _run_goodput_point(
             "raw": raw,
             "saver": saver,
             "promotion_shadow": promotion_shadow,
+            "ghost_clock_ab_evidence": ghost_clock_ab_evidence,
             "saver_physical_reuse": saver_reuse,
             "lmcache": lmcache,
             "trace": {
@@ -2545,6 +2768,7 @@ def _run_goodput_point(
             "git_dirty": getattr(server_args, "_git_dirty", None),
             "qualified_commit_evidence": commit_evidence,
             "same_boundary_correctness_gate": same_boundary_gate,
+            "ghost_clock_ab_evidence": ghost_clock_ab_evidence,
             "owned_server_shutdown": shutdown_evidence,
             "elapsed_s": time.monotonic() - started,
         }
@@ -2608,10 +2832,28 @@ def _manifest_request_rate(manifest: dict[str, Any]) -> float:
     return rate
 
 
+def _require_ghost_clock_pair_one_rps(manifest: dict[str, Any]) -> float:
+    """Fail closed unless the reviewed ghost-clock trace is locked to 1 RPS."""
+    try:
+        rate = _manifest_request_rate(manifest)
+    except RuntimeError as exc:
+        raise SystemExit(
+            "--saver-ghost-clock-pair requires a finite positive 1 RPS "
+            "trace manifest"
+        ) from exc
+    if not math.isclose(rate, 1.0):
+        raise SystemExit(
+            "--saver-ghost-clock-pair requires the locked trace arrival "
+            "rate to be 1 RPS"
+        )
+    return 1.0
+
+
 _SAVER_POLICY_PAIR_VARIANTS: tuple[tuple[str, str | None], ...] = (
     ("saver", None),
     ("lru", "no_ghost_ftrl"),
 )
+_SAVER_GHOST_CLOCK_PAIR_VARIANTS = ("scheduler", "local_access")
 
 
 def _saver_policy_identity(args: argparse.Namespace, mode: str) -> dict[str, Any]:
@@ -2622,9 +2864,37 @@ def _saver_policy_identity(args: argparse.Namespace, mode: str) -> dict[str, Any
             "connector_mode": mode,
             "policy_mode": None,
             "ablation": None,
+            "ghost_clock_mode": None,
+            "ghost_clock_ab": False,
             "saver_policy_pair": False,
         }
     inferred_policy_mode = "lru" if ablation == "no_ghost_ftrl" else "saver"
+    ghost_clock_mode = str(
+        getattr(args, "saver_ghost_clock_mode", "scheduler")
+    ).lower()
+    ghost_clock_ab = getattr(args, "saver_ghost_clock_ab", False)
+    ghost_clock_pair = bool(getattr(args, "saver_ghost_clock_pair", False))
+    if ghost_clock_mode not in {"scheduler", "local_access"}:
+        raise ValueError(
+            "saver_ghost_clock_mode must be scheduler or local_access"
+        )
+    if not isinstance(ghost_clock_ab, bool):
+        raise ValueError("saver_ghost_clock_ab must be boolean")
+    if ghost_clock_ab and not (
+        inferred_policy_mode == "saver"
+        and bool(getattr(args, "diagnostic", False))
+    ):
+        raise ValueError(
+            "ghost-clock A/B requires saver policy and --diagnostic"
+        )
+    if ghost_clock_mode == "local_access" and not ghost_clock_ab:
+        raise ValueError(
+            "local_access ghost clock requires --saver-ghost-clock-ab"
+        )
+    if ghost_clock_mode == "local_access" and not ghost_clock_pair:
+        raise ValueError(
+            "local_access ghost clock is reserved for --saver-ghost-clock-pair"
+        )
     requested_policy_mode = getattr(args, "_saver_policy_mode", None)
     if (
         requested_policy_mode is not None
@@ -2638,16 +2908,23 @@ def _saver_policy_identity(args: argparse.Namespace, mode: str) -> dict[str, Any
         "connector_mode": mode,
         "policy_mode": inferred_policy_mode,
         "ablation": ablation,
+        "ghost_clock_mode": ghost_clock_mode,
+        "ghost_clock_ab": ghost_clock_ab,
         "saver_policy_pair": bool(getattr(args, "saver_policy_pair", False)),
+        "saver_ghost_clock_pair": ghost_clock_pair,
         "pair_contract_sha256": getattr(
             args, "_saver_policy_pair_contract_sha256", None
-        ),
+        )
+        or getattr(args, "_saver_ghost_clock_pair_contract_sha256", None),
     }
 
 
 def _saver_policy_pair_contract(args: argparse.Namespace) -> dict[str, Any]:
     """Freeze every non-policy condition shared by the two SAVER points."""
     manifest = dict(getattr(args, "_trace_manifest", {}) or {})
+    offered_rps = _manifest_request_rate(manifest)
+    if bool(getattr(args, "saver_ghost_clock_pair", False)):
+        offered_rps = 1.0
     return {
         "connector_mode": "saver-offload",
         "trace": {
@@ -2657,7 +2934,7 @@ def _saver_policy_pair_contract(args: argparse.Namespace) -> dict[str, Any]:
             "arrival_process": manifest.get("arrival_process"),
         },
         "arrival": {
-            "offered_rps": _manifest_request_rate(manifest),
+            "offered_rps": offered_rps,
             "offsets_rescaled": False,
             "max_dispatch_lag_ms": args.max_dispatch_lag_ms,
             "max_semaphore_queue_p95_ms": getattr(
@@ -2719,6 +2996,7 @@ def _saver_policy_pair_contract(args: argparse.Namespace) -> dict[str, Any]:
             "wsl": args.wsl,
             "port_base": args.port_base,
         },
+        "recompute_profile": getattr(args, "_saver_recompute_profile", None),
     }
 
 
@@ -2895,6 +3173,238 @@ def _run_saver_policy_pair_connectivity(
             "pairing_checks": pairing_checks,
         },
         "policies": policies,
+    }
+
+
+def _run_saver_ghost_clock_pair_connectivity(
+    args: argparse.Namespace,
+    root: Path,
+) -> dict[str, Any]:
+    """Run the scheduler-clock control before the engine-local clock variant.
+
+    This diagnostic is intentionally ordered and fail-closed.  The local-clock
+    point is never started unless the scheduler-clock point has independently
+    established a complete, clean and identifiable connectivity artifact.
+    """
+    contract = _saver_policy_pair_contract(args)
+    contract_sha256 = _policy_pair_contract_sha256(contract)
+    args._saver_ghost_clock_pair_contract_sha256 = contract_sha256
+    clocks: dict[str, Any] = {}
+    reasons: list[str] = []
+
+    def run_clock(clock_mode: str) -> dict[str, Any]:
+        clock_args = argparse.Namespace(**vars(args))
+        clock_args.saver_ghost_clock_mode = clock_mode
+        clock_args.saver_ghost_clock_ab = True
+        identity = _saver_policy_identity(clock_args, "saver-offload")
+        connectivity = run_connectivity(
+            clock_args,
+            "saver-offload",
+            root / clock_mode,
+        )
+        point = connectivity.get("point")
+        point = point if isinstance(point, dict) else {}
+        command_evidence = _read_point_command_policy_identity(
+            root / clock_mode
+        )
+        return {
+            "policy_identity": identity,
+            "pair_contract_sha256": contract_sha256,
+            "connectivity": connectivity,
+            "actual_point_evidence": {
+                "git_commit": point.get("git_commit"),
+                "git_dirty": point.get("git_dirty"),
+                "policy_identity": point.get("policy_identity"),
+                "trace_sha256": (
+                    point.get("trace", {}).get("sha256")
+                    if isinstance(point.get("trace"), dict)
+                    else None
+                ),
+                "recompute_profile": point.get("recompute_profile"),
+                "measurement_valid": point.get("measurement_valid"),
+                "ghost_clock_ab_evidence": point.get(
+                    "ghost_clock_ab_evidence"
+                ),
+                "command": command_evidence,
+            },
+        }
+
+    scheduler = run_clock("scheduler")
+    clocks["scheduler"] = scheduler
+    scheduler_actual = scheduler["actual_point_evidence"]
+    scheduler_ghost_evidence = scheduler_actual["ghost_clock_ab_evidence"]
+    scheduler_gate_checks = {
+        "connectivity_passed": scheduler["connectivity"].get("passed") is True,
+        "measurement_valid": scheduler_actual["measurement_valid"] is True,
+        "ghost_clock_evidence": (
+            isinstance(scheduler_ghost_evidence, dict)
+            and scheduler_ghost_evidence.get("passed") is True
+        ),
+        "clean_point_commit": (
+            isinstance(scheduler_actual["git_commit"], str)
+            and bool(scheduler_actual["git_commit"].strip())
+            and scheduler_actual["git_dirty"] is False
+        ),
+        "point_policy_identity_matches_selector": _policy_identity_matches(
+            scheduler_actual["policy_identity"], scheduler["policy_identity"]
+        ),
+        "command_policy_identity_matches_selector": _policy_identity_matches(
+            scheduler_actual["command"]["policy_identity"],
+            scheduler["policy_identity"],
+        ),
+        "trace_matches_shared_contract": (
+            scheduler_actual["trace_sha256"] == contract["trace"]["sha256"]
+        ),
+        "recompute_matches_shared_contract": (
+            scheduler_actual["recompute_profile"] == contract["recompute_profile"]
+        ),
+    }
+    failed_scheduler_checks = [
+        name for name, passed in scheduler_gate_checks.items() if not passed
+    ]
+    if failed_scheduler_checks:
+        reason = "scheduler control gate failed: " + ", ".join(
+            failed_scheduler_checks
+        )
+        reasons.append(reason)
+        clocks["local_access"] = {
+            "status": "not_run",
+            "reason": reason,
+        }
+        return {
+            "schema_version": "saver.saver-ghost-clock-pair-connectivity-run.v1",
+            "passed": False,
+            "reason": "; ".join(reasons),
+            "point_count": 1,
+            "performance_claim_eligible": False,
+            "cross_connector_comparison_performed": False,
+            "ghost_clock_pair": {
+                "kind": "same-saver-ghost-clock-connectivity-pair",
+                "shared_contract": contract,
+                "shared_contract_sha256": contract_sha256,
+                "scheduler_gate_checks": scheduler_gate_checks,
+                "local_access": clocks["local_access"],
+            },
+            "clocks": clocks,
+        }
+
+    local_access = run_clock("local_access")
+    clocks["local_access"] = local_access
+    identities = {
+        clock_mode: entry["policy_identity"]
+        for clock_mode, entry in clocks.items()
+    }
+    identity_differences = sorted(
+        field
+        for field in set(identities["scheduler"]) | set(identities["local_access"])
+        if identities["scheduler"].get(field)
+        != identities["local_access"].get(field)
+    )
+    actual_commits = {
+        clock_mode: {
+            "git_commit": entry["actual_point_evidence"]["git_commit"],
+            "git_dirty": entry["actual_point_evidence"]["git_dirty"],
+        }
+        for clock_mode, entry in clocks.items()
+    }
+    clean_commits = [
+        record["git_commit"]
+        for record in actual_commits.values()
+        if isinstance(record["git_commit"], str)
+        and bool(record["git_commit"].strip())
+        and record["git_dirty"] is False
+    ]
+    common_commit = (
+        clean_commits[0]
+        if len(clean_commits) == len(_SAVER_GHOST_CLOCK_PAIR_VARIANTS)
+        and len(set(clean_commits)) == 1
+        else None
+    )
+    pairing_checks = {
+        "exact_clock_variants": list(clocks) == list(
+            _SAVER_GHOST_CLOCK_PAIR_VARIANTS
+        ),
+        "both_connectivity_passed": all(
+            entry["connectivity"].get("passed") is True
+            for entry in clocks.values()
+        ),
+        "both_measurements_valid": all(
+            entry["actual_point_evidence"]["measurement_valid"] is True
+            for entry in clocks.values()
+        ),
+        "both_ghost_evidence_passed": all(
+            isinstance(
+                entry["actual_point_evidence"]["ghost_clock_ab_evidence"], dict
+            )
+            and entry["actual_point_evidence"]["ghost_clock_ab_evidence"].get(
+                "passed"
+            )
+            is True
+            for entry in clocks.values()
+        ),
+        "same_clean_point_commit": common_commit is not None,
+        "same_trace_sha256": all(
+            entry["actual_point_evidence"]["trace_sha256"]
+            == contract["trace"]["sha256"]
+            for entry in clocks.values()
+        ),
+        "same_recompute_profile": all(
+            entry["actual_point_evidence"]["recompute_profile"]
+            == contract["recompute_profile"]
+            for entry in clocks.values()
+        ),
+        "same_pair_contract": all(
+            entry["pair_contract_sha256"] == contract_sha256
+            for entry in clocks.values()
+        ),
+        "point_policy_identity_matches_selector": all(
+            _policy_identity_matches(
+                entry["actual_point_evidence"]["policy_identity"],
+                entry["policy_identity"],
+            )
+            for entry in clocks.values()
+        ),
+        "command_policy_identity_matches_selector": all(
+            _policy_identity_matches(
+                entry["actual_point_evidence"]["command"]["policy_identity"],
+                entry["policy_identity"],
+            )
+            for entry in clocks.values()
+        ),
+        "clock_selector_only_difference": identity_differences
+        == ["ghost_clock_mode"],
+        "all_points_performance_claim_ineligible": all(
+            entry["connectivity"].get("performance_claim_eligible") is False
+            for entry in clocks.values()
+        ),
+        "no_cross_connector_comparison": True,
+        "performance_claim_ineligible": True,
+    }
+    failed_checks = [name for name, passed in pairing_checks.items() if not passed]
+    if failed_checks:
+        reasons.append(
+            "invalid ghost-clock pair contract: " + ", ".join(failed_checks)
+        )
+    return {
+        "schema_version": "saver.saver-ghost-clock-pair-connectivity-run.v1",
+        "passed": not reasons,
+        "reason": "; ".join(reasons),
+        "point_count": len(clocks),
+        "performance_claim_eligible": False,
+        "cross_connector_comparison_performed": False,
+        "ghost_clock_pair": {
+            "kind": "same-saver-ghost-clock-connectivity-pair",
+            "shared_contract": contract,
+            "shared_contract_sha256": contract_sha256,
+            "variant_differences": identity_differences,
+            "actual_commit_evidence": {
+                "common_git_commit": common_commit,
+                "by_clock": actual_commits,
+            },
+            "scheduler_gate_checks": scheduler_gate_checks,
+            "pairing_checks": pairing_checks,
+        },
+        "clocks": clocks,
     }
 
 
@@ -4008,6 +4518,31 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--gate-result", action="append", default=[])
     parser.add_argument("--diagnostic", action="store_true")
     parser.add_argument(
+        "--saver-ghost-clock-mode",
+        choices=["scheduler", "local_access"],
+        default="scheduler",
+        help=(
+            "Ghost feedback clock for an isolated diagnostic A/B; local_access "
+            "requires --diagnostic and --saver-ghost-clock-ab"
+        ),
+    )
+    parser.add_argument(
+        "--saver-ghost-clock-ab",
+        action="store_true",
+        help=(
+            "internal ghost-clock evidence selector; use "
+            "--saver-ghost-clock-pair for the diagnostic A/B"
+        ),
+    )
+    parser.add_argument(
+        "--saver-ghost-clock-pair",
+        action="store_true",
+        help=(
+            "run scheduler-clock control then engine-local-clock SAVER as an "
+            "ordered diagnostic connectivity-only pair"
+        ),
+    )
+    parser.add_argument(
         "--saver-promotion-shadow",
         action="store_true",
         help=(
@@ -4213,12 +4748,39 @@ def _parse_throughput_diagnostic_rates(args) -> list[float]:
 
 def main() -> None:
     args = _parse_args()
+    if args.saver_ghost_clock_ab:
+        raise SystemExit(
+            "--saver-ghost-clock-ab is internal; use "
+            "--saver-ghost-clock-pair"
+        )
+    if args.saver_ghost_clock_mode != "scheduler" and not args.saver_ghost_clock_pair:
+        raise SystemExit(
+            "--saver-ghost-clock-mode local_access is reserved for "
+            "--saver-ghost-clock-pair"
+        )
+    if args.saver_ghost_clock_pair and args.saver_ghost_clock_mode != "scheduler":
+        raise SystemExit(
+            "--saver-ghost-clock-pair fixes the control selector to scheduler"
+        )
+    if args.saver_ghost_clock_pair and args.saver_policy_pair:
+        raise SystemExit(
+            "--saver-ghost-clock-pair is incompatible with --saver-policy-pair"
+        )
+    if args.saver_ghost_clock_pair and not args.diagnostic:
+        raise SystemExit("--saver-ghost-clock-pair requires --diagnostic")
+    if args.saver_ghost_clock_pair and not args.connectivity_only:
+        raise SystemExit(
+            "--saver-ghost-clock-pair requires --connectivity-only; it does "
+            "not run a search or make a performance claim"
+        )
+    if args.saver_ghost_clock_pair and args.phase != "throughput":
+        raise SystemExit("--saver-ghost-clock-pair requires --phase throughput")
     if args.saver_policy_pair and not args.connectivity_only:
         raise SystemExit(
             "--saver-policy-pair requires --connectivity-only; it does not "
             "run a rate search or make a performance claim"
         )
-    if args.connectivity_only and args.diagnostic:
+    if args.connectivity_only and args.diagnostic and not args.saver_ghost_clock_pair:
         raise SystemExit("--connectivity-only cannot be combined with --diagnostic")
     if args.connectivity_only and args.phase != "throughput":
         raise SystemExit("--connectivity-only requires --phase throughput")
@@ -4305,6 +4867,10 @@ def main() -> None:
             "--throughput-diagnostic-confirmations must be positive"
         )
     modes = _parse_modes(args.modes, diagnostic=args.diagnostic)
+    if args.saver_ghost_clock_pair and modes != ["saver-offload"]:
+        raise SystemExit(
+            "--saver-ghost-clock-pair requires exactly --modes saver-offload"
+        )
     if args.saver_promotion_shadow:
         shadow_contract = {
             "diagnostic": args.diagnostic is True,
@@ -4386,6 +4952,8 @@ def main() -> None:
         trace_requests, verified_manifest = load_trace(trace_path)
         if verified_manifest != trace_manifest:
             raise SystemExit("trace manifest changed after tokenizer verification")
+        if args.saver_ghost_clock_pair:
+            _require_ghost_clock_pair_one_rps(verified_manifest)
         if (
             args.saver_promotion_shadow
             and (
@@ -4473,25 +5041,37 @@ def main() -> None:
 
     if args.connectivity_only:
         connectivity = (
-            _run_saver_policy_pair_connectivity(args, root / "connectivity")
-            if args.saver_policy_pair
-            else run_connectivity(
-                args,
-                modes[0],
-                root / "connectivity",
+            _run_saver_ghost_clock_pair_connectivity(args, root / "connectivity")
+            if args.saver_ghost_clock_pair
+            else (
+                _run_saver_policy_pair_connectivity(args, root / "connectivity")
+                if args.saver_policy_pair
+                else run_connectivity(
+                    args,
+                    modes[0],
+                    root / "connectivity",
+                )
             )
         )
         report = {
             "schema_version": (
-                "saver.saver-policy-pair-connectivity.v1"
-                if args.saver_policy_pair
-                else "saver.trace-connectivity.v1"
+                "saver.saver-ghost-clock-pair-connectivity.v1"
+                if args.saver_ghost_clock_pair
+                else (
+                    "saver.saver-policy-pair-connectivity.v1"
+                    if args.saver_policy_pair
+                    else "saver.trace-connectivity.v1"
+                )
             ),
             "method": {
                 "kind": (
-                    "locked-versioned-saver-policy-pair-connectivity-only"
-                    if args.saver_policy_pair
-                    else "locked-versioned-trace-connectivity-only"
+                    "locked-versioned-saver-ghost-clock-pair-connectivity-only"
+                    if args.saver_ghost_clock_pair
+                    else (
+                        "locked-versioned-saver-policy-pair-connectivity-only"
+                        if args.saver_policy_pair
+                        else "locked-versioned-trace-connectivity-only"
+                    )
                 ),
                 "point_count": connectivity["point_count"],
                 "search_performed": False,
@@ -4514,6 +5094,11 @@ def main() -> None:
             "connectivity": connectivity,
             "policy_pair": (
                 connectivity.get("policy_pair") if args.saver_policy_pair else None
+            ),
+            "ghost_clock_pair": (
+                connectivity.get("ghost_clock_pair")
+                if args.saver_ghost_clock_pair
+                else None
             ),
             "evidence_status": {
                 "formal_performance": False,

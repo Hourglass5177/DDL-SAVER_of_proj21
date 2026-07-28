@@ -111,6 +111,13 @@ class _CapacityPreparedLoad:
     failure_code: str = ""
 
 
+@dataclass
+class _ExternalGpuLoadAttribution:
+    source_by_key: dict[OffloadKey, dict[str, Any]]
+    logical_position_by_key: dict[OffloadKey, int]
+    position_basis: str
+
+
 @dataclass(frozen=True)
 class _CapacityStoreManifest:
     request_id: str
@@ -603,6 +610,10 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._gpu_load_secondary_sources: dict[
             str, dict[OffloadKey, tuple[int, int]]
         ] = {}
+        if self._promotion_execution_funnel_enabled:
+            self._external_gpu_load_attributions: dict[
+                str, _ExternalGpuLoadAttribution
+            ] = {}
         self._diagnostic_candidates: dict[
             str, _DiagnosticCandidateBinding
         ] = {}
@@ -1542,6 +1553,18 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             return
         fallback.pins_released = True
         self.primary_tier.complete_read(fallback.pinned_keys, fallback.req_context)
+        if self._execution_funnel_enabled():
+            self._saver_metrics.record(
+                "promotion_ready_fallback_unpinned",
+                success=True,
+                request_id=req_id,
+                reason=reason,
+                blocks=len(fallback.pinned_keys),
+                key_ids=sorted(
+                    _key_id(key) for key in fallback.pinned_keys
+                ),
+            )
+            return
         self._saver_metrics.record(
             "promotion_ready_fallback_unpinned",
             success=True,
@@ -2537,6 +2560,281 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             positions[key] = position
         return positions
 
+    def _external_gpu_load_groups(
+        self,
+        keys: Collection[OffloadKey],
+        logical_position_by_key: dict[OffloadKey, int] | None = None,
+    ) -> tuple[
+        dict[OffloadKey, int],
+        OrderedDict[int, list[OffloadKey]],
+        int | None,
+        list[dict[str, Any]],
+    ]:
+        """Group CPU-to-GPU keys into the GPU blocks vLLM actually transfers."""
+        key_list = list(keys)
+        if logical_position_by_key is not None and all(
+            key in logical_position_by_key for key in key_list
+        ):
+            positions = {
+                key: logical_position_by_key[key] for key in key_list
+            }
+        else:
+            positions = self._logical_position_by_key(key_list)
+        groups: OrderedDict[int, list[OffloadKey]] = OrderedDict()
+        for key in key_list:
+            groups.setdefault(positions[key], []).append(key)
+        expected_raw = getattr(self._coordinator, "expected_kv_groups", None)
+        expected_groups: int | None
+        if isinstance(expected_raw, bool):
+            expected_groups = None
+        else:
+            try:
+                expected_groups = int(expected_raw)
+            except (TypeError, ValueError):
+                expected_groups = None
+        if expected_groups is not None and expected_groups <= 0:
+            expected_groups = None
+        evidence = [
+            {
+                "logical_position": position,
+                "key_count": len(group_keys),
+                "group_indices": sorted(
+                    int(get_offload_group_idx(key)) for key in group_keys
+                ),
+            }
+            for position, group_keys in groups.items()
+        ]
+        return positions, groups, expected_groups, evidence
+
+    @staticmethod
+    def _complete_logical_positions(
+        groups: OrderedDict[int, list[OffloadKey]],
+        expected_groups: int | None,
+    ) -> list[int]:
+        if expected_groups is None:
+            return []
+        expected_indices = set(range(expected_groups))
+        return [
+            position
+            for position, group_keys in groups.items()
+            if len(group_keys) == expected_groups
+            and {
+                int(get_offload_group_idx(key)) for key in group_keys
+            }
+            == expected_indices
+        ]
+
+    def _external_gpu_load_fields(
+        self,
+        req_id: str,
+        keys: Collection[OffloadKey],
+        source_by_key: dict[OffloadKey, dict[str, Any]] | None = None,
+        logical_position_by_key: dict[OffloadKey, int] | None = None,
+        position_basis: str = "prepare_key_order",
+    ) -> dict[str, Any]:
+        """Build one CPU-to-GPU source-attribution batch for a lifecycle edge."""
+        key_list = list(keys)
+        positions, groups, expected_groups, group_evidence = (
+            self._external_gpu_load_groups(key_list, logical_position_by_key)
+        )
+        logical_positions = self._complete_logical_positions(
+            groups,
+            expected_groups,
+        )
+        physical_key_blocks = len(key_list)
+        logical_blocks = len(logical_positions)
+        fields: dict[str, Any] = {
+            "request_id": req_id,
+            # Retained compatibility aliases use complete logical GPU blocks;
+            # physical KV-group transfer units are explicit below.
+            "blocks": logical_blocks,
+            "tokens": logical_blocks
+            * self._saver_hash_block_size,
+            "block_tokens": self._saver_hash_block_size,
+            "physical_key_blocks": physical_key_blocks,
+            "physical_key_tokens": physical_key_blocks
+            * self._saver_hash_block_size,
+            "logical_blocks": logical_blocks,
+            "logical_tokens": logical_blocks
+            * self._saver_hash_block_size,
+            "key_ids": [_key_id(key) for key in key_list],
+            "logical_positions": logical_positions,
+            "position_basis": position_basis,
+            "expected_kv_groups": expected_groups,
+            "logical_group_evidence": group_evidence,
+            "key_position_pairs": [
+                {
+                    "key_id": _key_id(key),
+                    "group_index": int(get_offload_group_idx(key)),
+                    "logical_position": positions[key],
+                }
+                for key in key_list
+            ],
+        }
+        if source_by_key is None:
+            return fields
+        key_source_classes = [
+            {
+                "key_id": _key_id(key),
+                "group_index": int(get_offload_group_idx(key)),
+                "logical_position": positions[key],
+                **source_by_key[key],
+            }
+            for key in key_list
+        ]
+        cpu_primary_keys = [
+            key
+            for key in key_list
+            if source_by_key[key]["source"] == "cpu_primary"
+        ]
+        ssd_promotion_keys = [
+            key
+            for key in key_list
+            if source_by_key[key]["source"] == "ssd_promotion"
+        ]
+        cpu_primary_positions = [
+            position
+            for position, group_keys in groups.items()
+            if position in logical_positions
+            and source_by_key[group_keys[0]]["source"] == "cpu_primary"
+        ]
+        ssd_promotion_positions = [
+            position
+            for position, group_keys in groups.items()
+            if position in logical_positions
+            and source_by_key[group_keys[0]]["source"] == "ssd_promotion"
+        ]
+        fields.update(
+            key_source_classes=key_source_classes,
+            cpu_primary_physical_key_blocks=len(cpu_primary_keys),
+            cpu_primary_physical_key_tokens=len(cpu_primary_keys)
+            * self._saver_hash_block_size,
+            cpu_primary_logical_blocks=len(cpu_primary_positions),
+            cpu_primary_logical_tokens=len(cpu_primary_positions)
+            * self._saver_hash_block_size,
+            cpu_primary_blocks=len(cpu_primary_positions),
+            cpu_primary_tokens=len(cpu_primary_positions)
+            * self._saver_hash_block_size,
+            ssd_promotion_physical_key_blocks=len(ssd_promotion_keys),
+            ssd_promotion_physical_key_tokens=len(ssd_promotion_keys)
+            * self._saver_hash_block_size,
+            ssd_promotion_logical_blocks=len(ssd_promotion_positions),
+            ssd_promotion_logical_tokens=len(ssd_promotion_positions)
+            * self._saver_hash_block_size,
+            ssd_promotion_blocks=len(ssd_promotion_positions),
+            ssd_promotion_tokens=len(ssd_promotion_positions)
+            * self._saver_hash_block_size,
+        )
+        return fields
+
+    def _record_external_gpu_load(
+        self,
+        event: str,
+        req_id: str,
+        keys: Collection[OffloadKey],
+        source_by_key: dict[OffloadKey, dict[str, Any]],
+        logical_position_by_key: dict[OffloadKey, int] | None = None,
+        position_basis: str = "prepare_key_order",
+    ) -> bool:
+        """Record a diagnostic batch only when every completed key is sourced."""
+        key_list = list(keys)
+        missing_keys = []
+        for key in key_list:
+            source = source_by_key.get(key)
+            if source is None or source.get("source") not in {
+                "cpu_primary",
+                "ssd_promotion",
+            }:
+                missing_keys.append(key)
+                continue
+            if source["source"] == "ssd_promotion" and (
+                source.get("job_id") is None
+                or source.get("flight_generation") is None
+            ):
+                missing_keys.append(key)
+        if missing_keys:
+            self._saver_metrics.record(
+                event,
+                success=False,
+                failure_code="source_attribution_incomplete",
+                missing_source_key_ids=[_key_id(key) for key in missing_keys],
+                **self._external_gpu_load_fields(
+                    req_id,
+                    key_list,
+                    logical_position_by_key=logical_position_by_key,
+                    position_basis=position_basis,
+                ),
+            )
+            return False
+        _positions, groups, expected_groups, _group_evidence = (
+            self._external_gpu_load_groups(
+                key_list,
+                logical_position_by_key,
+            )
+        )
+        incomplete_positions: list[int] = []
+        inconsistent_source_positions: list[int] = []
+        expected_indices = (
+            set(range(expected_groups))
+            if expected_groups is not None
+            else None
+        )
+        for position, group_keys in groups.items():
+            group_indices = {
+                int(get_offload_group_idx(key)) for key in group_keys
+            }
+            if (
+                expected_indices is None
+                or len(group_keys) != expected_groups
+                or group_indices != expected_indices
+            ):
+                incomplete_positions.append(position)
+                continue
+            source_identities = {
+                (
+                    source_by_key[key]["source"],
+                    source_by_key[key].get("job_id"),
+                    source_by_key[key].get("flight_generation"),
+                )
+                for key in group_keys
+            }
+            if len(source_identities) != 1:
+                inconsistent_source_positions.append(position)
+        if incomplete_positions or inconsistent_source_positions:
+            failure_code = (
+                "kv_group_incomplete"
+                if incomplete_positions
+                else "source_attribution_inconsistent"
+            )
+            self._saver_metrics.record(
+                event,
+                success=False,
+                failure_code=failure_code,
+                incomplete_logical_positions=incomplete_positions,
+                inconsistent_source_logical_positions=(
+                    inconsistent_source_positions
+                ),
+                **self._external_gpu_load_fields(
+                    req_id,
+                    key_list,
+                    logical_position_by_key=logical_position_by_key,
+                    position_basis=position_basis,
+                ),
+            )
+            return False
+        self._saver_metrics.record(
+            event,
+            success=True,
+            **self._external_gpu_load_fields(
+                req_id,
+                key_list,
+                source_by_key,
+                logical_position_by_key,
+                position_basis,
+            ),
+        )
+        return True
+
     def _reclassify_promotion_prefix(
         self,
         scan: _PromotionScan,
@@ -3381,8 +3679,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 failure_code=failure_code,
             )
         self._release_ready_prefix_fallback(req_context.req_id, "gpu_load_prepared")
-        if req_context.req_id in self._promotion_plans:
-            plan = self._promotion_plans[req_context.req_id]
+        plan = self._promotion_plans.get(req_context.req_id)
+        if plan is not None:
             prepared_secondary = set(key_list) & plan.secondary_keys
             if prepared_secondary:
                 self._gpu_load_secondary_keys.setdefault(
@@ -3406,6 +3704,57 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     ) * self._saver_hash_block_size,
                 }
                 if self._execution_funnel_enabled():
+                    prepared_position_by_key = {
+                        key: plan.logical_position_by_key[key]
+                        for key in prepared_secondary
+                        if key in plan.logical_position_by_key
+                    }
+                    if len(prepared_position_by_key) == len(prepared_secondary):
+                        (
+                            _prepared_positions,
+                            prepared_groups,
+                            prepared_expected_groups,
+                            _prepared_group_evidence,
+                        ) = self._external_gpu_load_groups(
+                            prepared_secondary,
+                            prepared_position_by_key,
+                        )
+                        prepared_logical_blocks = len(
+                            self._complete_logical_positions(
+                                prepared_groups,
+                                prepared_expected_groups,
+                            )
+                        )
+                        prepared_position_basis = "promotion_plan_prefix"
+                    else:
+                        prepared_logical_blocks = 0
+                        prepared_position_basis = "unavailable"
+                    prepared_key_position_pairs = sorted(
+                        (
+                            {
+                                "key_id": _key_id(key),
+                                "group_index": int(get_offload_group_idx(key)),
+                                "logical_position": prepared_position_by_key[key],
+                            }
+                            for key in prepared_secondary
+                            if key in prepared_position_by_key
+                        ),
+                        key=lambda item: (
+                            item["logical_position"],
+                            item["group_index"],
+                            item["key_id"],
+                        ),
+                    )
+                    prepared_fields.update(
+                        physical_key_blocks=len(prepared_secondary),
+                        physical_key_tokens=len(prepared_secondary)
+                        * self._saver_hash_block_size,
+                        logical_blocks=prepared_logical_blocks,
+                        logical_tokens=prepared_logical_blocks
+                        * self._saver_hash_block_size,
+                        position_basis=prepared_position_basis,
+                        key_position_pairs=prepared_key_position_pairs,
+                    )
                     source_map = self._gpu_load_secondary_sources.setdefault(
                         req_context.req_id, {}
                     )
@@ -3459,6 +3808,58 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     success=True,
                     **prepared_fields,
                 )
+        if self._execution_funnel_enabled() and key_list:
+            secondary_sources = self._gpu_load_secondary_sources.get(
+                req_context.req_id, {}
+            )
+            secondary_positions = self._gpu_load_secondary_positions.get(
+                req_context.req_id, {}
+            )
+            plan_sources = (
+                {} if plan is None else getattr(plan, "ready_source_jobs", {})
+            )
+            plan_positions = (
+                {} if plan is None else plan.logical_position_by_key
+            )
+            source_by_key: dict[OffloadKey, dict[str, Any]] = {}
+            position_by_key: dict[OffloadKey, int] = {}
+            for key in key_list:
+                position = plan_positions.get(
+                    key, secondary_positions.get(key)
+                )
+                if position is not None:
+                    position_by_key[key] = position
+                if plan is None or key not in plan.secondary_keys:
+                    source_by_key[key] = {"source": "cpu_primary"}
+                    continue
+                source_flight = secondary_sources.get(key) or plan_sources.get(key)
+                if source_flight is not None:
+                    source_by_key[key] = {
+                        "source": "ssd_promotion",
+                        "job_id": source_flight[0],
+                        "flight_generation": source_flight[1],
+                    }
+            if len(position_by_key) == len(key_list):
+                position_basis = "promotion_plan_prefix"
+            else:
+                position_by_key = self._logical_position_by_key(key_list)
+                position_basis = "prepare_key_order"
+            if self._record_external_gpu_load(
+                "external_gpu_load_prepared",
+                req_context.req_id,
+                key_list,
+                source_by_key,
+                position_by_key,
+                position_basis,
+            ):
+                self._external_gpu_load_attributions[req_context.req_id] = (
+                    _ExternalGpuLoadAttribution(
+                        source_by_key=source_by_key,
+                        logical_position_by_key=position_by_key,
+                        position_basis=position_basis,
+                    )
+                )
+        if plan is not None:
             # prepare_load has acquired the normal GPU-transfer references, so
             # the temporary prefix-assembly pins can now be released safely.
             self._release_promotion_plan(req_context.req_id, "gpu_load_prepared")
@@ -3515,6 +3916,26 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             if self._execution_funnel_enabled()
             else {}
         )
+        if self._execution_funnel_enabled() and key_list:
+            attribution = self._external_gpu_load_attributions.pop(
+                req_context.req_id, None
+            )
+            self._record_external_gpu_load(
+                "external_gpu_load_completed",
+                req_context.req_id,
+                key_list,
+                {} if attribution is None else attribution.source_by_key,
+                (
+                    None
+                    if attribution is None
+                    else attribution.logical_position_by_key
+                ),
+                (
+                    "prepare_key_order"
+                    if attribution is None
+                    else attribution.position_basis
+                ),
+        )
         completed = set(key_list) & secondary_keys
         if completed:
             key_position_pairs = sorted(
@@ -3547,6 +3968,52 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 "key_position_pairs": key_position_pairs,
             }
             if self._execution_funnel_enabled():
+                if all(key in secondary_positions for key in completed):
+                    (
+                        _completed_positions,
+                        completed_groups,
+                        completed_expected_groups,
+                        _completed_group_evidence,
+                    ) = self._external_gpu_load_groups(
+                        completed,
+                        secondary_positions,
+                    )
+                    completed_logical_blocks = len(
+                        self._complete_logical_positions(
+                            completed_groups,
+                            completed_expected_groups,
+                        )
+                    )
+                    completed_position_basis = "promotion_plan_prefix"
+                else:
+                    completed_logical_blocks = 0
+                    completed_position_basis = "unavailable"
+                enriched_key_position_pairs = sorted(
+                    (
+                        {
+                            "key_id": _key_id(key),
+                            "group_index": int(get_offload_group_idx(key)),
+                            "logical_position": secondary_positions[key],
+                        }
+                        for key in completed
+                        if key in secondary_positions
+                    ),
+                    key=lambda item: (
+                        item["logical_position"],
+                        item["group_index"],
+                        item["key_id"],
+                    ),
+                )
+                completed_fields.update(
+                    physical_key_blocks=len(completed),
+                    physical_key_tokens=len(completed)
+                    * self._saver_hash_block_size,
+                    logical_blocks=completed_logical_blocks,
+                    logical_tokens=completed_logical_blocks
+                    * self._saver_hash_block_size,
+                    position_basis=completed_position_basis,
+                    key_position_pairs=enriched_key_position_pairs,
+                )
                 source_pairs = sorted(
                     {
                         secondary_sources[key]
@@ -4015,6 +4482,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._gpu_load_secondary_keys.pop(req_id, None)
         self._gpu_load_secondary_positions.pop(req_id, None)
         self._gpu_load_secondary_sources.pop(req_id, None)
+        if self._execution_funnel_enabled():
+            self._external_gpu_load_attributions.pop(req_id, None)
         self._diagnostic_candidates.pop(req_id, None)
         self._capacity_probe_bindings.pop(req_id, None)
         if capacity_binding is None or capacity_binding.capacity_role != "progress":
@@ -4078,6 +4547,8 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._gpu_load_secondary_keys.clear()
         self._gpu_load_secondary_positions.clear()
         self._gpu_load_secondary_sources.clear()
+        if self._execution_funnel_enabled():
+            self._external_gpu_load_attributions.clear()
         self._promotion_reserved_refs.clear()
         self._promotion_scans.clear()
         self._promotion_queue.clear()

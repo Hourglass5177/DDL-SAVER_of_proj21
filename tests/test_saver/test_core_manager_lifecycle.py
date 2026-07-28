@@ -199,6 +199,7 @@ def _manager(primary, secondary, *, partial=True):
     manager._gpu_load_secondary_keys = {}
     manager._gpu_load_secondary_positions = {}
     manager._gpu_load_secondary_sources = {}
+    manager._external_gpu_load_attributions = {}
     manager._diagnostic_candidates = {}
     manager._capacity_probe_bindings = {}
     manager._capacity_prepared_loads = {}
@@ -627,11 +628,15 @@ def test_shared_flight_detach_preserves_remaining_consumer_and_attribution():
 
 
 def test_gpu_promotion_events_keep_per_key_source_flight_binding(monkeypatch):
-    key = _key(7)
-    primary, tier = _Primary(2), _Secondary([key])
+    cpu_keys = [_group_key(7, group) for group in (0, 1)]
+    ssd_keys = [_group_key(8, group) for group in (0, 1)]
+    keys = [*cpu_keys, *ssd_keys]
+    load_keys = [*ssd_keys, *cpu_keys]
+    primary, tier = _Primary(4), _Secondary(ssd_keys)
+    primary.state.update({key: True for key in cpu_keys})
     manager = _manager(primary, tier)
     context = ReqContext("owner")
-    assert manager._reserve_scan(_scan("owner", [key], tier), 10)
+    assert manager._reserve_scan(_scan("owner", keys, tier), 10)
     tier.finish(True)
     manager._process_finished_jobs()
     monkeypatch.setattr(
@@ -644,8 +649,8 @@ def test_gpu_promotion_events_keep_per_key_source_flight_binding(monkeypatch):
         "complete_load",
         lambda *_args: None,
     )
-    manager.prepare_load([key], context)
-    manager.complete_load([key], context)
+    manager.prepare_load(load_keys, context)
+    manager.complete_load(load_keys, context)
     submitted = next(
         fields
         for event, fields in manager._saver_metrics.events
@@ -661,16 +666,204 @@ def test_gpu_promotion_events_keep_per_key_source_flight_binding(monkeypatch):
         for event, fields in manager._saver_metrics.events
         if event == "promotion_gpu_load_completed"
     )
+    external_prepared = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "external_gpu_load_prepared"
+    )
+    external_completed = next(
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "external_gpu_load_completed"
+    )
     expected = [
         {
             "key_id": offloading_manager._key_id(key),
             "job_id": submitted["job_id"],
             "flight_generation": submitted["flight_generation"],
         }
+        for key in ssd_keys
     ]
-    assert prepared["key_ids"] == [offloading_manager._key_id(key)]
+    assert prepared["key_ids"] == [
+        offloading_manager._key_id(key) for key in ssd_keys
+    ]
     assert prepared["key_source_flights"] == expected
     assert completed["key_source_flights"] == expected
+    expected_ssd_key_position_pairs = [
+        {
+            "key_id": offloading_manager._key_id(key),
+            "group_index": group,
+            "logical_position": 1,
+        }
+        for group, key in enumerate(ssd_keys)
+    ]
+    for event in (prepared, completed):
+        assert event["blocks"] == 2
+        assert event["tokens"] == 16
+        assert event["physical_key_blocks"] == 2
+        assert event["physical_key_tokens"] == 32
+        assert event["logical_blocks"] == 1
+        assert event["logical_tokens"] == 16
+        assert event["position_basis"] == "promotion_plan_prefix"
+        assert event["key_position_pairs"] == expected_ssd_key_position_pairs
+    expected_key_position_pairs = [
+        {
+            "key_id": offloading_manager._key_id(key),
+            "group_index": group,
+            "logical_position": position,
+        }
+        for position, group_keys in ((1, ssd_keys), (0, cpu_keys))
+        for group, key in enumerate(group_keys)
+    ]
+    expected_source_classes = [
+        {
+            **pair,
+            "source": "ssd_promotion",
+            "job_id": submitted["job_id"],
+            "flight_generation": submitted["flight_generation"],
+        }
+        for pair in expected_key_position_pairs[:2]
+    ] + [
+        {
+            **pair,
+            "source": "cpu_primary",
+        }
+        for pair in expected_key_position_pairs[2:]
+    ]
+    for event in (external_prepared, external_completed):
+        assert event["request_id"] == context.req_id
+        assert event["blocks"] == 2
+        assert event["tokens"] == 32
+        assert event["block_tokens"] == 16
+        assert event["physical_key_blocks"] == 4
+        assert event["physical_key_tokens"] == 64
+        assert event["logical_blocks"] == 2
+        assert event["logical_tokens"] == 32
+        assert event["key_ids"] == [
+            offloading_manager._key_id(key) for key in load_keys
+        ]
+        assert event["logical_positions"] == [1, 0]
+        assert event["position_basis"] == "promotion_plan_prefix"
+        assert event["expected_kv_groups"] == 2
+        assert event["logical_group_evidence"] == [
+            {
+                "logical_position": 1,
+                "key_count": 2,
+                "group_indices": [0, 1],
+            },
+            {
+                "logical_position": 0,
+                "key_count": 2,
+                "group_indices": [0, 1],
+            },
+        ]
+        assert event["key_position_pairs"] == expected_key_position_pairs
+        assert event["key_source_classes"] == expected_source_classes
+        assert event["cpu_primary_blocks"] == 1
+        assert event["cpu_primary_tokens"] == 16
+        assert event["cpu_primary_physical_key_blocks"] == 2
+        assert event["cpu_primary_physical_key_tokens"] == 32
+        assert event["cpu_primary_logical_blocks"] == 1
+        assert event["cpu_primary_logical_tokens"] == 16
+        assert event["ssd_promotion_blocks"] == 1
+        assert event["ssd_promotion_tokens"] == 16
+        assert event["ssd_promotion_physical_key_blocks"] == 2
+        assert event["ssd_promotion_physical_key_tokens"] == 32
+        assert event["ssd_promotion_logical_blocks"] == 1
+        assert event["ssd_promotion_logical_tokens"] == 16
+    manager.complete_load([cpu_keys[0]], context)
+    incomplete = [
+        fields
+        for event, fields in manager._saver_metrics.events
+        if event == "external_gpu_load_completed" and fields["success"] is False
+    ]
+    assert incomplete == [
+        {
+            "success": False,
+            "failure_code": "source_attribution_incomplete",
+            "missing_source_key_ids": [
+                offloading_manager._key_id(cpu_keys[0])
+            ],
+            "request_id": context.req_id,
+            "blocks": 0,
+            "tokens": 0,
+            "block_tokens": 16,
+            "physical_key_blocks": 1,
+            "physical_key_tokens": 16,
+            "logical_blocks": 0,
+            "logical_tokens": 0,
+            "key_ids": [offloading_manager._key_id(cpu_keys[0])],
+            "logical_positions": [],
+            "position_basis": "prepare_key_order",
+            "expected_kv_groups": 2,
+            "logical_group_evidence": [
+                {
+                    "logical_position": 0,
+                    "key_count": 1,
+                    "group_indices": [0],
+                }
+            ],
+            "key_position_pairs": [
+                {
+                    "key_id": offloading_manager._key_id(cpu_keys[0]),
+                    "group_index": 0,
+                    "logical_position": 0,
+                }
+            ],
+        }
+    ]
+    external_events = [
+        (event, fields)
+        for event, fields in manager._saver_metrics.events
+        if event.startswith("external_gpu_load_")
+    ]
+    manager._saver_metrics.mode = "summary"
+    manager.prepare_load(cpu_keys, ReqContext("summary"))
+    manager.complete_load(cpu_keys, ReqContext("summary"))
+    assert [
+        (event, fields)
+        for event, fields in manager._saver_metrics.events
+        if event.startswith("external_gpu_load_")
+    ] == external_events
+    assert manager._external_gpu_load_attributions == {}
+
+    summary_primary, summary_tier = _Primary(2), _Secondary(ssd_keys)
+    summary_manager = _manager(summary_primary, summary_tier)
+    summary_manager._saver_metrics.mode = "summary"
+    summary_context = ReqContext("summary-promotion")
+    assert summary_manager._reserve_scan(
+        _scan(summary_context.req_id, ssd_keys, summary_tier), 10
+    )
+    summary_tier.finish(True)
+    summary_manager._process_finished_jobs()
+    monkeypatch.setattr(
+        summary_manager,
+        "_external_gpu_load_groups",
+        lambda *_args: pytest.fail("summary must not enrich promotion telemetry"),
+    )
+    summary_manager.prepare_load(ssd_keys, summary_context)
+    summary_manager.complete_load(ssd_keys, summary_context)
+    summary_prepared = next(
+        fields
+        for event, fields in summary_manager._saver_metrics.events
+        if event == "promotion_gpu_load_prepared"
+    )
+    summary_completed = next(
+        fields
+        for event, fields in summary_manager._saver_metrics.events
+        if event == "promotion_gpu_load_completed"
+    )
+    assert set(summary_prepared) == {"success", "request_id", "blocks", "tokens"}
+    assert "physical_key_blocks" not in summary_completed
+    assert "logical_blocks" not in summary_completed
+    assert all(
+        "group_index" not in pair
+        for pair in summary_completed["key_position_pairs"]
+    )
+    assert not any(
+        event.startswith("external_gpu_load_")
+        for event, _fields in summary_manager._saver_metrics.events
+    )
 
 
 def test_successful_cpu_producer_only_observes_active_flight_overlap():

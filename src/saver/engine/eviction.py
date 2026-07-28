@@ -144,38 +144,41 @@ class SAVEREvictionEngine:
             else:
                 selected = [s[0] for s in scored[:n]]
 
-            # The selection belongs to the coordinator's scheduler step, not
-            # to this engine's local access counter.  Keep that step on the
-            # selected metadata so the later *successful* physical eviction
-            # can consume it.  Storing it on the candidate avoids a separate
-            # pending map: failed selections never become ghost observations.
-            selected_ids = set(selected)
-            for block_id, meta in candidates:
-                if block_id in selected_ids:
-                    meta["_saver_observation_step"] = effective_step
             return selected
 
-    def record_eviction(self, block_id: Any, metadata: dict | None = None) -> None:
-        """Commit one successful physical eviction to online learning state."""
+    def record_eviction(
+        self,
+        block_id: Any,
+        metadata: dict | None = None,
+        *,
+        observation_step: int | None = None,
+    ) -> None:
+        """Commit one successful physical eviction to online learning state.
+
+        ``observation_step`` is intentionally supplied only after physical
+        success.  Scheduler-clock callers pass their current step explicitly;
+        legacy and diagnostic local-clock callers retain the engine-local
+        fallback without coupling selection metadata to eviction feedback.
+        """
         meta = metadata or {}
         with self._counter_lock:
-            try:
-                observation_step = max(
-                    0,
-                    int(meta.get("_saver_observation_step", self._current_step)),
-                )
-            except (TypeError, ValueError, OverflowError):
-                # Direct callers from the pre-scheduler-step API remain
-                # compatible, and malformed optional metadata must not make a
-                # physical eviction fail.
-                observation_step = self._current_step
+            if observation_step is None:
+                effective_observation_step = self._current_step
+            else:
+                try:
+                    effective_observation_step = max(0, int(observation_step))
+                except (TypeError, ValueError, OverflowError):
+                    # Direct callers from the pre-scheduler-step API remain
+                    # compatible, and malformed optional clock input must not
+                    # make a successful physical eviction fail.
+                    effective_observation_step = self._current_step
             group = self.ftrl.get_group(meta.get("token_start", 0))
             self.ghosts.record_eviction(
                 block_id,
                 layer=group,
                 token_start=meta.get("token_start", 0),
                 dimension_scores=meta.get("_saver_dim_scores"),
-                observation_step=observation_step,
+                observation_step=effective_observation_step,
             )
             self.increment_eviction_counter()
 

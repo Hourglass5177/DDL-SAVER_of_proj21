@@ -2158,9 +2158,10 @@ Scope为策略层内部学习与实验编排，不修改payload、索引、ref c
   本次只有单一运行顺序、connectivity配置且未要求same-boundary payload reference，
   不构成收益、因果归因或正式benchmark claim。
 
-由于`af97e2b`的tree无法与远端`732ab7f`或后续gzy合并提交核对，上述测试数字、工件和
-No-Go不能自动外推为当前代码证据，也不能替代当前合并提交的原生复验。在此之前不得把
-aggregate external hit或旧run对比写成当前SSD收益。
+后续只读tree核对已确认`af97e2b`代码与远端`732ab7f`相同，差异仅为handoff文件；
+因此上述工件可作为合并前策略实现的历史行为证据，但仍不能自动外推为后续合并提交的
+性能资格，也不能替代当前合并提交的原生复验。不得把aggregate external hit或旧run对比
+写成当前SSD收益。
 
 ## 2026-07-28 ljx策略分支合并审计与当前Go
 
@@ -2230,7 +2231,9 @@ Git与恢复：
 - LRU为480完成/0失败/0删失，steady throughput `0.9994898795 req/s`，
   TTFT `199.0433/160.9664/353.6324/389.3464 ms`，
   E2E `1075.5562/1041.0739/1405.3642/1463.7602 ms`；FTRL/ghost/权重更新均为0。
-- online SSD→GPU完成104 keys/1664 tokens，LRU为111 keys/1776 tokens。七个差异key是
+- online CPU→GPU总恢复为111 blocks/1776 tokens，其中SSD→GPU为104 keys/1664 tokens、
+  CPU-primary为7 blocks/112 tokens；LRU总恢复和SSD→GPU均为111/1776且CPU-primary为0。
+  七个SSD差异key是
   `trace-00111`逻辑位置62--68，稳定归属
   `rag:learn:recall:doc-a`/`recall_probe`。online已store这些key但该probe没有load或GPU
   complete；LRU有完整链。online后续在`trace-00386`收到衰减ghost反馈，但eviction事件
@@ -2240,11 +2243,104 @@ Git与恢复：
   `promotion_flight_completed`和成功`ssd_load_complete`。直接scheduler事件与request
   envelope能够对账上述恢复probe，但不能替代正式funnel的逐key source合同；正式物理
   因果门禁按fail-closed未闭合。
-- aggregate external-hit tokens两侧同为1776，但online的SSD→GPU physical-completed tokens少112，
-  不能用aggregate总量声明等价。1 RPS下online约0.0184%的steady throughput差异受arrival
+- aggregate external-hit tokens两侧同为1776，但online的SSD→GPU physical-completed
+  tokens少112，并由另7个CPU-primary blocks抵消；不能用aggregate总量声明SSD等价，也
+  不能误写为online总恢复较少。1 RPS下online约0.0184%的steady throughput差异受arrival
   限制，不是收益；其TTFT/E2E各分位也更差。因此当前策略性能严格No-Go。
 
-正确性与清理caveat：
+## 2026-07-28 历史34个CPU/非SSD命中对账与ghost-clock最小A/B
+
+当前工作从已推送`HEAD=origin/gzy=2239f2c30ac70277403fe193084b1bc980354d06`
+开始；本节候选将在本文所在本地阶段性提交闭合但不推送，云端尚未运行。两份下载工件均完成
+`sha256sum -c MANIFEST.sha256`，历史/合并态`competition_metrics.json` SHA256分别为：
+
+- `0152591ffb8494a32ab74549d78266725a8dffe3f4cf212cb299df5b9c8d2511`；
+- `ab2484c17c0f38dc7ee01095bbee8da8906fe1de16af39fcface40476d48fe6d`。
+
+### 原始事件对账
+
+历史online worker共有4次成功`cpu_to_gpu_complete`，145 blocks/2320 tokens；合并态只有
+1次，111/1776。共同事件归属`trace-00111`，历史多出的34 blocks/544 tokens恰为：
+
+| trace | runtime request | state | old worker完成 | 合并态终态 |
+|---|---|---|---:|---|
+| `00207` | `cmpl-trace-00207-0-a096e573` | `rag:shift:recall:doc-a` | 2/32 | 生命周期时间窗内无request ID的24块ready+pending lookup、有request ID的before-I/O fallback，0 CPU→GPU |
+| `00287` | `cmpl-trace-00287-0-ba82ca1d` | `cold_hot_migration:shift:recall:set-a` | 16/256 | 16个候选key已store，0 load/promotion/CPU→GPU |
+| `00479` | `cmpl-trace-00479-0-bcd64d46` | `cold_hot_migration:recall:recall:set-b` | 16/256 | 候选key无store/load/promotion/CPU→GPU，完成靠重算 |
+
+三者均为`recall_probe`，reuse source依次为`trace-00111/00191/00272`。旧worker JSONL的
+全部426行都没有`request_id`或key字段；`external_lookup`也没有request ID。上述request
+归属来自worker timestamp落入唯一scheduler请求生命周期：
+`1785225088618557543/1785225168615429029/1785225360616154597`。因此旧schema能直接证明
+request+blocks+tokens，不能直接证明那34个物理key。
+
+`trace-00287`与`trace-00479`各自16个候选key来自旧请求的逐key`policy_feedback`，不是
+worker source字段。00287候选为：
+
+```text
+ba84688af55f, bfacfdd11538, 6d9a1de3fa06, 5c6067ea842f,
+d587bbcad031, b8c257c92ff4, 21c456f0f8c5, c949844531d4,
+42c275de9a1b, 711c10772203, 2b630ef5a5a4, 4d04ea2c9008,
+aeae8116c2c8, d4ad27899cf9, 18eeb1e8f091, 721dd4ed7922
+```
+
+00479候选为：
+
+```text
+30c60b356c87, 109c933e633a, 7c39e4ec2de5, 8391a8c3f808,
+56093e928ea3, 1ca2797f4a5d, 322de73727d4, 9594201b5674,
+024b519e08a0, 9d7cb8ea0435, e2b181747780, df04e1166d63,
+85ed1e307a46, b30f2d44fb5f, 49bc87f2a144, 4868d12c1757
+```
+
+完整key以原始JSONL为准；这里只保留无歧义的12位检索前缀。00207旧请求有51个reuse
+候选，合并态其中42个完成SSD→GPU、9个只store；旧worker所搬的确切2个key为`N/A`，
+不得把当前位置或候选集合推断冒充直接证据。
+
+### 机制假设与本地候选
+
+`732ab7f -> 6e23d96`的主要相关差异是把ghost observation/recall age从engine-local
+access counter切到scheduler step。旧287次ghost weight均值/中位数为`0.234/0.229`，
+合并态296次为`0.424/0.528`；后半程长prefix recall批次累计weight约放大三倍，随后
+00287/00479两组key在回访前多出eviction。该机制只是待同提交A/B证伪的首要假设。
+
+本地候选增加：
+
+1. diagnostic-only `external_gpu_load_prepared/completed`，逐request记录logical position、
+   完整KV-group key、`cpu_primary|ssd_promotion`及SSD job/generation；prepare/complete、
+   worker physical-key totals和promotion SSD子集必须双向闭合，logical-position命中量
+   独立记账；
+2. `position_basis=promotion_plan_prefix|prepare_key_order`；后者只能解释本次load batch，
+   不能冒充全prefix位置；
+3. 显式`ghost_clock_mode=scheduler|local_access`；默认scheduler不变，local只允许由
+   SAVER+diagnostic+connectivity-only的`--saver-ghost-clock-pair`作为第二点启动；
+4. runner固定A=`scheduler`→B=`local_access`，锁定throughput phase、低压力1 RPS和共同
+   recompute profile；强制整个promotion funnel及external attribution均
+   `available=true, valid=true`，A任一门禁失败则B为`not_run`；
+5. victim scoring、recency和探索两侧始终使用scheduler step，只有成功eviction的ghost
+   observation及`on_access` recall age切换；全部新增双账/group/position/flight构造只在
+   diagnostic执行，summary/formal保持旧轻量事件形状。
+
+主流程聚焦验证：
+
+```text
+manager lifecycle + metrics/runner + learning/runner：132 passed
+核心collect-only：199 tests collected
+module boundaries、repository hygiene、compileall、CLI help、git diff --check：passed
+```
+
+独立tester复核两份原始工件各37/37 manifest通过并确认旧worker的额外事件为
+`2+16+16=34`；最终auditor在修复summary热路径提前构造和pair未锁定1 RPS后给出
+`PASS / NO-BLOCK`。同版本`aggregate_metrics`是nested signature的strict producer，
+runner只补trace request envelope解析；没有在runner复制第二份完整schema parser。
+
+云端尚未运行。恢复后只允许同commit、同trace、1 RPS arrival、资源和共同recompute
+profile的两个online点：A=`scheduler`，A有效后才运行B=`local_access`。如果local只恢复
+历史签名但没有端点收益，结论为机制成立/性能No-Go且默认仍为scheduler；如果机制成立，
+下一条正式候选是在正确scheduler时钟上按request/recall burst归一化反馈。不得追加第三
+时钟、rate、seed、阈值或正式矩阵。
+
+以下仍是上一`6e23d96`配对点的历史正确性与清理caveat，不覆盖本节新任务：
 
 - 两侧各自的30组cold/full-prefill→cache-hit/open-tail诊断都在相同三个请求出现mismatch：
   `trace-00033/00241/00337`；该诊断合同不是payload correctness oracle。
@@ -2256,7 +2352,9 @@ Git与恢复：
   `resource_tracker` semaphore warning。只能声明runner生命周期与已知文件清理收敛，
   不能声明OS级绝对零残留，也不能在缺少IPC归属时归因为SAVER泄漏。
 
-当前唯一任务：冻结`6e23d96`及上述工件和No-Go结论，等待用户新的明确任务。策略收益、
-正式逐key物理因果门禁和same-boundary correctness均未取得资格。按单点停止合同不重试、
-不调参、不增加rate/seed、不做顺序平衡；正式goodput、有效上下文搜索、容量搜索、完整
-消融和最终矩阵继续冻结。
+上述本地BLOCK、聚焦测试、tester和最终auditor已经全部闭合。用户要求创建本地阶段性提交
+后暂停，因此当前唯一任务是冻结该提交：不推送、不上云。恢复时先核对本地提交、
+`origin/gzy`与dirty状态，再决定是否推送并只运行同提交/trace/arrival/资源/recompute
+profile的1 RPS scheduler→local_access两个online diagnostic点。任一身份、资源、
+promotion funnel或external source attribution失败立即停止，不得手工单跑B；正式goodput、
+有效上下文搜索、容量、8192、rate/seed/order、完整消融和最终矩阵继续冻结。

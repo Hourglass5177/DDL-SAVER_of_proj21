@@ -56,12 +56,794 @@ _PROMOTION_EXECUTION_EVENTS = {
     "promotion_flight_completed",
     "promotion_gpu_load_prepared",
     "promotion_gpu_load_completed",
+    "external_gpu_load_prepared",
+    "external_gpu_load_completed",
+    "cpu_to_gpu_complete",
     "promotion_shadow_zero_increment_join",
     "promotion_resource_blocked",
     "promotion_producer_overlap",
     "ssd_completion_poll_snapshot",
     "ssd_completion_poll_summary",
 }
+
+
+def _external_gpu_source_attribution(
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Validate diagnostic CPU-to-GPU source attribution without inference.
+
+    The scheduler records one prepared/completed pair for each request while
+    the worker records the physical CPU-to-GPU result.  This consumer accepts
+    neither aggregate counter substitution nor partial KV-group evidence:
+    every logical position must be represented by every expected KV group.
+    """
+
+    external_names = {
+        "external_gpu_load_prepared",
+        "external_gpu_load_completed",
+    }
+    external_events = [
+        event
+        for event in events
+        if str(event.get("event", "") or "") in external_names
+    ]
+    worker_events = [
+        event
+        for event in events
+        if str(event.get("event", "") or "") == "cpu_to_gpu_complete"
+        and str(event.get("role", "") or "").startswith("worker")
+    ]
+    promotion_events = [
+        event
+        for event in events
+        if str(event.get("event", "") or "")
+        == "promotion_gpu_load_completed"
+    ]
+    # Worker transfer telemetry is present outside diagnostic mode.  It only
+    # becomes an attribution input after a diagnostic scheduler lifecycle (or
+    # its SSD promotion completion) makes the attribution contract applicable.
+    available = bool(external_events or promotion_events)
+    unavailable = {
+        "schema_version": "saver.external-gpu-source-attribution.v1",
+        "available": False,
+        "valid": None,
+        "invalid_reasons": [],
+        "prepared_request_count": None,
+        "completed_request_count": None,
+        "request_ids": [],
+        "completed_request_signatures": [],
+        "position_bases": [],
+        "position_scope": None,
+        "completed_blocks": None,
+        "completed_tokens": None,
+        "completed_logical_blocks": None,
+        "completed_logical_tokens": None,
+        "completed_physical_key_blocks": None,
+        "completed_physical_key_tokens": None,
+        "cpu_primary_blocks": None,
+        "cpu_primary_tokens": None,
+        "cpu_primary_logical_blocks": None,
+        "cpu_primary_logical_tokens": None,
+        "cpu_primary_physical_key_blocks": None,
+        "cpu_primary_physical_key_tokens": None,
+        "ssd_promotion_blocks": None,
+        "ssd_promotion_tokens": None,
+        "ssd_promotion_logical_blocks": None,
+        "ssd_promotion_logical_tokens": None,
+        "ssd_promotion_physical_key_blocks": None,
+        "ssd_promotion_physical_key_tokens": None,
+        "worker_cpu_to_gpu_blocks": None,
+        "worker_cpu_to_gpu_tokens": None,
+        "worker_cpu_to_gpu_physical_key_blocks": None,
+        "worker_cpu_to_gpu_physical_key_tokens": None,
+        "promotion_gpu_load_completed_blocks": None,
+        "promotion_gpu_load_completed_tokens": None,
+        "promotion_gpu_load_completed_key_blocks": None,
+        "promotion_gpu_load_completed_logical_blocks": None,
+        "promotion_gpu_load_completed_logical_tokens": None,
+        "promotion_gpu_load_completed_physical_key_blocks": None,
+        "promotion_gpu_load_completed_physical_key_tokens": None,
+        "provenance": (
+            "request-scoped external GPU lifecycle plus worker and promotion "
+            "completion records"
+        ),
+    }
+    if not available:
+        return unavailable
+
+    invalid_reasons: list[str] = []
+
+    def strict_int(value: Any, *, positive: bool = False) -> int | None:
+        if not isinstance(value, int) or isinstance(value, bool):
+            return None
+        if value < 0 or (positive and value <= 0):
+            return None
+        return value
+
+    def strict_request_id(event: dict[str, Any]) -> str | None:
+        request_id = event.get("request_id")
+        return request_id if isinstance(request_id, str) and request_id else None
+
+    def strict_key_ids(event: dict[str, Any], field: str) -> tuple[str, ...] | None:
+        values = event.get(field)
+        if not isinstance(values, list):
+            return None
+        keys = tuple(values)
+        if (
+            not keys
+            or any(not isinstance(key, str) or not key for key in keys)
+            or len(keys) != len(set(keys))
+        ):
+            return None
+        return keys
+
+    def key_group_index(key_id: str) -> int | None:
+        prefix, marker, suffix = key_id.rpartition(":g")
+        if not prefix or not marker or not suffix.isascii() or not suffix.isdigit():
+            return None
+        return strict_int(int(suffix))
+
+    def strict_timestamp(event: dict[str, Any]) -> int | None:
+        return strict_int(event.get("timestamp_ns"), positive=True)
+
+    def source_record(
+        event: dict[str, Any],
+        name: str,
+    ) -> tuple[str, dict[str, Any]] | None:
+        request_id = strict_request_id(event)
+        timestamp_ns = strict_timestamp(event)
+        blocks = strict_int(event.get("blocks"), positive=True)
+        tokens = strict_int(event.get("tokens"), positive=True)
+        logical_blocks = strict_int(event.get("logical_blocks"), positive=True)
+        logical_tokens = strict_int(event.get("logical_tokens"), positive=True)
+        physical_key_blocks = strict_int(
+            event.get("physical_key_blocks"), positive=True
+        )
+        physical_key_tokens = strict_int(
+            event.get("physical_key_tokens"), positive=True
+        )
+        block_tokens = strict_int(event.get("block_tokens"), positive=True)
+        expected_groups = strict_int(
+            event.get("expected_kv_groups"), positive=True
+        )
+        position_basis = event.get("position_basis")
+        key_ids = strict_key_ids(event, "key_ids")
+        logical_positions = event.get("logical_positions")
+        group_evidence = event.get("logical_group_evidence")
+        key_pairs = event.get("key_position_pairs")
+        source_classes = event.get("key_source_classes")
+        subset_values = {
+            field: strict_int(event.get(field), positive=False)
+            for field in (
+                "cpu_primary_blocks",
+                "cpu_primary_tokens",
+                "cpu_primary_logical_blocks",
+                "cpu_primary_logical_tokens",
+                "cpu_primary_physical_key_blocks",
+                "cpu_primary_physical_key_tokens",
+                "ssd_promotion_blocks",
+                "ssd_promotion_tokens",
+                "ssd_promotion_logical_blocks",
+                "ssd_promotion_logical_tokens",
+                "ssd_promotion_physical_key_blocks",
+                "ssd_promotion_physical_key_tokens",
+            )
+        }
+        if (
+            request_id is None
+            or timestamp_ns is None
+            or blocks is None
+            or tokens is None
+            or logical_blocks is None
+            or logical_tokens is None
+            or physical_key_blocks is None
+            or physical_key_tokens is None
+            or block_tokens is None
+            or expected_groups is None
+            or position_basis
+            not in {"promotion_plan_prefix", "prepare_key_order"}
+            or key_ids is None
+            or not isinstance(logical_positions, list)
+            or not isinstance(group_evidence, list)
+            or not isinstance(key_pairs, list)
+            or not isinstance(source_classes, list)
+            or any(value is None for value in subset_values.values())
+        ):
+            invalid_reasons.append(f"malformed successful {name}")
+            return None
+        if (
+            blocks != logical_blocks
+            or tokens != logical_tokens
+            or tokens != logical_blocks * block_tokens
+            or physical_key_tokens != physical_key_blocks * block_tokens
+        ):
+            invalid_reasons.append(f"logical block/token count disagrees in successful {name}")
+            return None
+
+        positions = [strict_int(value) for value in logical_positions]
+        if None in positions or len(positions) != len(set(positions)):
+            invalid_reasons.append(f"malformed logical positions in successful {name}")
+            return None
+
+        pair_by_key: dict[str, tuple[int, int]] = {}
+        for row in key_pairs:
+            key_id = row.get("key_id") if isinstance(row, dict) else None
+            position = strict_int(row.get("logical_position")) if isinstance(row, dict) else None
+            group_index = strict_int(row.get("group_index")) if isinstance(row, dict) else None
+            if (
+                not isinstance(key_id, str)
+                or not key_id
+                or position is None
+                or group_index is None
+                or key_group_index(key_id) != group_index
+                or key_id in pair_by_key
+            ):
+                invalid_reasons.append(
+                    f"key_id group suffix disagrees in successful {name}"
+                )
+                return None
+            pair_by_key[key_id] = (position, group_index)
+
+        source_by_key: dict[str, tuple[int, int, str, int | None, int | None]] = {}
+        for row in source_classes:
+            key_id = row.get("key_id") if isinstance(row, dict) else None
+            position = strict_int(row.get("logical_position")) if isinstance(row, dict) else None
+            group_index = strict_int(row.get("group_index")) if isinstance(row, dict) else None
+            source = row.get("source") if isinstance(row, dict) else None
+            if (
+                not isinstance(key_id, str)
+                or not key_id
+                or position is None
+                or group_index is None
+                or key_group_index(key_id) != group_index
+                or source not in {"cpu_primary", "ssd_promotion"}
+                or key_id in source_by_key
+            ):
+                invalid_reasons.append(
+                    f"key_id group suffix disagrees in successful {name}"
+                )
+                return None
+            job_id: int | None = None
+            generation: int | None = None
+            if source == "ssd_promotion":
+                job_id = strict_int(row.get("job_id"))
+                generation = strict_int(row.get("flight_generation"), positive=True)
+                if job_id is None or generation is None:
+                    invalid_reasons.append(f"SSD source lacks flight attribution in successful {name}")
+                    return None
+            source_by_key[key_id] = (
+                position,
+                group_index,
+                source,
+                job_id,
+                generation,
+            )
+
+        key_set = set(key_ids)
+        if (
+            key_set != set(pair_by_key)
+            or key_set != set(source_by_key)
+            or len(key_pairs) != len(key_ids)
+            or len(source_classes) != len(key_ids)
+            or physical_key_blocks != len(key_ids)
+        ):
+            invalid_reasons.append(f"incomplete per-key source structure in successful {name}")
+            return None
+        if any(pair_by_key[key_id] != source_by_key[key_id][:2] for key_id in key_set):
+            invalid_reasons.append(f"key position/source structure disagrees in successful {name}")
+            return None
+
+        groups_by_position: dict[int, set[int]] = {}
+        source_flights_by_position: dict[
+            int, set[tuple[str, int | None, int | None]]
+        ] = {}
+        for position, group_index, source, job_id, generation in source_by_key.values():
+            groups_by_position.setdefault(position, set()).add(group_index)
+            source_flights_by_position.setdefault(position, set()).add(
+                (source, job_id, generation)
+            )
+        expected_group_indices = set(range(expected_groups))
+        if (
+            set(positions) != set(groups_by_position)
+            or len(groups_by_position) != blocks
+            or any(groups != expected_group_indices for groups in groups_by_position.values())
+            or any(len(sources) != 1 for sources in source_flights_by_position.values())
+        ):
+            invalid_reasons.append(f"incomplete or inconsistent KV-group source structure in successful {name}")
+            return None
+
+        evidence_by_position: dict[int, tuple[int, tuple[int, ...]]] = {}
+        for row in group_evidence:
+            position = strict_int(row.get("logical_position")) if isinstance(row, dict) else None
+            key_count = strict_int(row.get("key_count"), positive=True) if isinstance(row, dict) else None
+            raw_group_indices = row.get("group_indices") if isinstance(row, dict) else None
+            if (
+                position is None
+                or key_count is None
+                or not isinstance(raw_group_indices, list)
+                or position in evidence_by_position
+            ):
+                invalid_reasons.append(f"malformed successful {name}")
+                return None
+            group_indices = [strict_int(group_index) for group_index in raw_group_indices]
+            if None in group_indices or len(group_indices) != len(set(group_indices)):
+                invalid_reasons.append(f"malformed successful {name}")
+                return None
+            evidence_by_position[position] = (key_count, tuple(sorted(group_indices)))
+        if (
+            set(evidence_by_position) != set(groups_by_position)
+            or any(
+                evidence_by_position[position]
+                != (expected_groups, tuple(sorted(expected_group_indices)))
+                for position in groups_by_position
+            )
+        ):
+            invalid_reasons.append(f"logical KV-group evidence disagrees in successful {name}")
+            return None
+
+        cpu_positions = {
+            position
+            for position, sources in source_flights_by_position.items()
+            if next(iter(sources))[0] == "cpu_primary"
+        }
+        ssd_positions = set(groups_by_position) - cpu_positions
+        expected_subsets = {
+            "cpu_primary_blocks": len(cpu_positions),
+            "cpu_primary_tokens": len(cpu_positions) * block_tokens,
+            "cpu_primary_logical_blocks": len(cpu_positions),
+            "cpu_primary_logical_tokens": len(cpu_positions) * block_tokens,
+            "cpu_primary_physical_key_blocks": sum(
+                1
+                for _position, _group, source, _job, _generation
+                in source_by_key.values()
+                if source == "cpu_primary"
+            ),
+            "cpu_primary_physical_key_tokens": sum(
+                1
+                for _position, _group, source, _job, _generation
+                in source_by_key.values()
+                if source == "cpu_primary"
+            ) * block_tokens,
+            "ssd_promotion_blocks": len(ssd_positions),
+            "ssd_promotion_tokens": len(ssd_positions) * block_tokens,
+            "ssd_promotion_logical_blocks": len(ssd_positions),
+            "ssd_promotion_logical_tokens": len(ssd_positions) * block_tokens,
+            "ssd_promotion_physical_key_blocks": sum(
+                1
+                for _position, _group, source, _job, _generation
+                in source_by_key.values()
+                if source == "ssd_promotion"
+            ),
+            "ssd_promotion_physical_key_tokens": sum(
+                1
+                for _position, _group, source, _job, _generation
+                in source_by_key.values()
+                if source == "ssd_promotion"
+            ) * block_tokens,
+        }
+        if subset_values != expected_subsets:
+            invalid_reasons.append(f"source subset counters disagree in successful {name}")
+            return None
+        return request_id, {
+            "timestamp_ns": timestamp_ns,
+            "blocks": blocks,
+            "tokens": tokens,
+            "logical_blocks": logical_blocks,
+            "logical_tokens": logical_tokens,
+            "physical_key_blocks": physical_key_blocks,
+            "physical_key_tokens": physical_key_tokens,
+            "block_tokens": block_tokens,
+            "expected_kv_groups": expected_groups,
+            "position_basis": position_basis,
+            "rows": tuple(
+                sorted(
+                    (
+                        key_id,
+                        *source_by_key[key_id],
+                    )
+                    for key_id in key_set
+                )
+            ),
+            **subset_values,
+        }
+
+    rows_by_event: dict[str, dict[str, dict[str, Any]]] = {
+        "external_gpu_load_prepared": {},
+        "external_gpu_load_completed": {},
+    }
+    malformed_external_events = 0
+    for event in external_events:
+        name = str(event.get("event", "") or "")
+        request_id = strict_request_id(event)
+        if event.get("success") is not True:
+            invalid_reasons.append(f"{name} success=false or missing")
+            malformed_external_events += 1
+            continue
+        parsed = source_record(event, name)
+        if parsed is None:
+            malformed_external_events += 1
+            continue
+        request_id, row = parsed
+        if request_id in rows_by_event[name]:
+            invalid_reasons.append(f"duplicate {name} request {request_id}")
+            malformed_external_events += 1
+            continue
+        rows_by_event[name][request_id] = row
+
+    prepared_rows = rows_by_event["external_gpu_load_prepared"]
+    completed_rows = rows_by_event["external_gpu_load_completed"]
+    request_ids = set(prepared_rows) | set(completed_rows)
+    for request_id in sorted(request_ids):
+        prepared = prepared_rows.get(request_id)
+        completed = completed_rows.get(request_id)
+        if prepared is None or completed is None:
+            invalid_reasons.append(
+                f"missing external GPU prepare/completion request {request_id}"
+            )
+            continue
+        if prepared["timestamp_ns"] >= completed["timestamp_ns"]:
+            invalid_reasons.append(
+                f"external GPU prepare does not precede completion request {request_id}"
+            )
+        if {
+            key: value
+            for key, value in prepared.items()
+            if key != "timestamp_ns"
+        } != {
+            key: value
+            for key, value in completed.items()
+            if key != "timestamp_ns"
+        }:
+            invalid_reasons.append(
+                f"external GPU prepare/complete mismatch request {request_id}"
+            )
+
+    worker_blocks = 0
+    worker_tokens = 0
+    malformed_worker_events = 0
+    for event in worker_events:
+        if event.get("success") is not True:
+            invalid_reasons.append("worker cpu_to_gpu_complete success=false or missing")
+            malformed_worker_events += 1
+            continue
+        blocks = strict_int(event.get("blocks"), positive=True)
+        tokens = strict_int(event.get("tokens"), positive=True)
+        if blocks is None or tokens is None:
+            invalid_reasons.append("malformed successful worker cpu_to_gpu_complete")
+            malformed_worker_events += 1
+            continue
+        worker_blocks += blocks
+        worker_tokens += tokens
+
+    def promotion_record(
+        event: dict[str, Any],
+    ) -> tuple[dict[tuple[str, str, int, int], int], int, int, int, int] | None:
+        request_id = strict_request_id(event)
+        blocks = strict_int(event.get("blocks"), positive=True)
+        tokens = strict_int(event.get("tokens"), positive=True)
+        logical_blocks = strict_int(event.get("logical_blocks"), positive=True)
+        logical_tokens = strict_int(event.get("logical_tokens"), positive=True)
+        physical_key_blocks = strict_int(
+            event.get("physical_key_blocks"), positive=True
+        )
+        physical_key_tokens = strict_int(
+            event.get("physical_key_tokens"), positive=True
+        )
+        position_basis = event.get("position_basis")
+        keys = strict_key_ids(event, "completed_key_ids")
+        positions = event.get("completed_logical_positions")
+        pairs = event.get("key_position_pairs")
+        sources = event.get("key_source_flights")
+        if (
+            request_id is None
+            or blocks is None
+            or tokens is None
+            or logical_blocks is None
+            or logical_tokens is None
+            or physical_key_blocks is None
+            or physical_key_tokens is None
+            or position_basis != "promotion_plan_prefix"
+            or keys is None
+            or not isinstance(positions, list)
+            or not isinstance(pairs, list)
+            or not isinstance(sources, list)
+        ):
+            return None
+        if (
+            blocks != physical_key_blocks
+            or tokens != logical_tokens
+            or physical_key_blocks != len(keys)
+            or physical_key_tokens % physical_key_blocks
+        ):
+            return None
+        block_tokens = physical_key_tokens // physical_key_blocks
+        if block_tokens <= 0 or logical_tokens != logical_blocks * block_tokens:
+            return None
+        positions = [strict_int(value) for value in positions]
+        if (
+            None in positions
+            or not positions
+            or len(positions) != len(set(positions))
+            or logical_blocks != len(positions)
+        ):
+            return None
+        position_by_key: dict[str, int] = {}
+        for row in pairs:
+            key_id = row.get("key_id") if isinstance(row, dict) else None
+            position = (
+                strict_int(row.get("logical_position"))
+                if isinstance(row, dict)
+                else None
+            )
+            group_index = (
+                strict_int(row.get("group_index"))
+                if isinstance(row, dict)
+                else None
+            )
+            if (
+                not isinstance(key_id, str)
+                or not key_id
+                or position is None
+                or group_index is None
+                or key_group_index(key_id) != group_index
+                or key_id in position_by_key
+            ):
+                return None
+            position_by_key[key_id] = position
+        identities: set[tuple[str, str, int, int]] = set()
+        for row in sources:
+            key_id = row.get("key_id") if isinstance(row, dict) else None
+            job_id = strict_int(row.get("job_id")) if isinstance(row, dict) else None
+            generation = strict_int(row.get("flight_generation"), positive=True) if isinstance(row, dict) else None
+            if not isinstance(key_id, str) or not key_id or job_id is None or generation is None:
+                return None
+            identities.add((request_id, key_id, job_id, generation))
+        if (
+            len(position_by_key) != len(pairs)
+            or set(position_by_key) != set(keys)
+            or set(position_by_key.values()) != set(positions)
+            or len(identities) != len(sources)
+            or {identity[1] for identity in identities} != set(keys)
+        ):
+            return None
+        return (
+            {identity: position_by_key[identity[1]] for identity in identities},
+            logical_blocks,
+            logical_tokens,
+            physical_key_blocks,
+            physical_key_tokens,
+        )
+
+    promotion_position_by_identity: dict[tuple[str, str, int, int], int] = {}
+    promotion_logical_blocks = promotion_logical_tokens = 0
+    promotion_physical_key_blocks = promotion_physical_key_tokens = 0
+    malformed_promotion_events = 0
+    for event in promotion_events:
+        if event.get("success") is not True:
+            invalid_reasons.append("promotion_gpu_load_completed success=false or missing")
+            malformed_promotion_events += 1
+            continue
+        parsed = promotion_record(event)
+        if parsed is None:
+            invalid_reasons.append("malformed successful promotion_gpu_load_completed")
+            malformed_promotion_events += 1
+            continue
+        (
+            identities,
+            logical_blocks,
+            logical_tokens,
+            physical_key_blocks,
+            physical_key_tokens,
+        ) = parsed
+        if any(identity in promotion_position_by_identity for identity in identities):
+            invalid_reasons.append("duplicate promotion_gpu_load_completed source attribution")
+            malformed_promotion_events += 1
+            continue
+        promotion_position_by_identity.update(identities)
+        promotion_logical_blocks += logical_blocks
+        promotion_logical_tokens += logical_tokens
+        promotion_physical_key_blocks += physical_key_blocks
+        promotion_physical_key_tokens += physical_key_tokens
+
+    completed_logical_blocks = sum(
+        row["logical_blocks"] for row in completed_rows.values()
+    )
+    completed_logical_tokens = sum(
+        row["logical_tokens"] for row in completed_rows.values()
+    )
+    completed_physical_key_blocks = sum(
+        row["physical_key_blocks"] for row in completed_rows.values()
+    )
+    completed_physical_key_tokens = sum(
+        row["physical_key_tokens"] for row in completed_rows.values()
+    )
+    cpu_logical_blocks = sum(
+        row["cpu_primary_logical_blocks"] for row in completed_rows.values()
+    )
+    cpu_logical_tokens = sum(
+        row["cpu_primary_logical_tokens"] for row in completed_rows.values()
+    )
+    cpu_physical_key_blocks = sum(
+        row["cpu_primary_physical_key_blocks"] for row in completed_rows.values()
+    )
+    cpu_physical_key_tokens = sum(
+        row["cpu_primary_physical_key_tokens"] for row in completed_rows.values()
+    )
+    ssd_logical_blocks = sum(
+        row["ssd_promotion_logical_blocks"] for row in completed_rows.values()
+    )
+    ssd_logical_tokens = sum(
+        row["ssd_promotion_logical_tokens"] for row in completed_rows.values()
+    )
+    ssd_physical_key_blocks = sum(
+        row["ssd_promotion_physical_key_blocks"] for row in completed_rows.values()
+    )
+    ssd_physical_key_tokens = sum(
+        row["ssd_promotion_physical_key_tokens"] for row in completed_rows.values()
+    )
+    external_ssd_positions_by_identity = {
+        (request_id, key_id, int(job_id), int(generation)): position
+        for request_id, row in completed_rows.items()
+        for key_id, position, _group_index, source, job_id, generation in row["rows"]
+        if source == "ssd_promotion"
+    }
+    if (
+        completed_physical_key_blocks != worker_blocks
+        or completed_physical_key_tokens != worker_tokens
+    ):
+        invalid_reasons.append(
+            "external GPU completion totals do not close worker cpu_to_gpu_complete"
+        )
+    if (
+        cpu_logical_blocks + ssd_logical_blocks != completed_logical_blocks
+        or cpu_logical_tokens + ssd_logical_tokens != completed_logical_tokens
+        or (
+            cpu_physical_key_blocks + ssd_physical_key_blocks
+            != completed_physical_key_blocks
+        )
+        or (
+            cpu_physical_key_tokens + ssd_physical_key_tokens
+            != completed_physical_key_tokens
+        )
+    ):
+        invalid_reasons.append(
+            "external GPU source partitions do not close logical and physical totals"
+        )
+    if (
+        ssd_logical_blocks != promotion_logical_blocks
+        or ssd_logical_tokens != promotion_logical_tokens
+        or ssd_physical_key_blocks != promotion_physical_key_blocks
+        or ssd_physical_key_tokens != promotion_physical_key_tokens
+        or external_ssd_positions_by_identity != promotion_position_by_identity
+    ):
+        invalid_reasons.append(
+            "SSD external GPU attribution does not exactly close promotion_gpu_load_completed"
+        )
+
+    valid = not invalid_reasons
+    position_bases = sorted(
+        {row["position_basis"] for row in completed_rows.values()}
+    )
+    completed_request_signatures = []
+    for request_id, row in sorted(completed_rows.items()):
+        key_sources = []
+        for key_id, position, group_index, source, job_id, generation in row["rows"]:
+            key_source = {
+                "key_id": key_id,
+                "logical_position": position,
+                "group_index": group_index,
+                "source": source,
+            }
+            if source == "ssd_promotion":
+                key_source.update(
+                    job_id=job_id,
+                    flight_generation=generation,
+                )
+            key_sources.append(key_source)
+        completed_request_signatures.append(
+            {
+                "request_id": request_id,
+                "position_basis": row["position_basis"],
+                "position_scope": (
+                    "full_prefix"
+                    if row["position_basis"] == "promotion_plan_prefix"
+                    else "load_batch_only"
+                ),
+                "blocks": row["blocks"],
+                "tokens": row["tokens"],
+                "logical_blocks": row["logical_blocks"],
+                "logical_tokens": row["logical_tokens"],
+                "physical_key_blocks": row["physical_key_blocks"],
+                "physical_key_tokens": row["physical_key_tokens"],
+                "block_tokens": row["block_tokens"],
+                "expected_kv_groups": row["expected_kv_groups"],
+                "key_sources": key_sources,
+            }
+        )
+    return {
+        "schema_version": "saver.external-gpu-source-attribution.v1",
+        "available": True,
+        "valid": valid,
+        "invalid_reasons": sorted(set(invalid_reasons)),
+        "prepared_request_count": len(prepared_rows),
+        "completed_request_count": len(completed_rows),
+        "request_ids": sorted(request_ids),
+        "completed_request_signatures": completed_request_signatures,
+        "position_bases": position_bases if valid else None,
+        "position_scope": (
+            "full_prefix"
+            if valid and position_bases == ["promotion_plan_prefix"]
+            else "load_batch_only" if valid else None
+        ),
+        # Existing aliases remain logical-position counters; physical KV-group
+        # transfer units are explicit so neither view is inferred from the other.
+        "completed_blocks": completed_logical_blocks if valid else None,
+        "completed_tokens": completed_logical_tokens if valid else None,
+        "completed_logical_blocks": completed_logical_blocks if valid else None,
+        "completed_logical_tokens": completed_logical_tokens if valid else None,
+        "completed_physical_key_blocks": (
+            completed_physical_key_blocks if valid else None
+        ),
+        "completed_physical_key_tokens": (
+            completed_physical_key_tokens if valid else None
+        ),
+        "cpu_primary_blocks": cpu_logical_blocks if valid else None,
+        "cpu_primary_tokens": cpu_logical_tokens if valid else None,
+        "cpu_primary_logical_blocks": cpu_logical_blocks if valid else None,
+        "cpu_primary_logical_tokens": cpu_logical_tokens if valid else None,
+        "cpu_primary_physical_key_blocks": (
+            cpu_physical_key_blocks if valid else None
+        ),
+        "cpu_primary_physical_key_tokens": (
+            cpu_physical_key_tokens if valid else None
+        ),
+        "ssd_promotion_blocks": ssd_logical_blocks if valid else None,
+        "ssd_promotion_tokens": ssd_logical_tokens if valid else None,
+        "ssd_promotion_logical_blocks": ssd_logical_blocks if valid else None,
+        "ssd_promotion_logical_tokens": ssd_logical_tokens if valid else None,
+        "ssd_promotion_physical_key_blocks": (
+            ssd_physical_key_blocks if valid else None
+        ),
+        "ssd_promotion_physical_key_tokens": (
+            ssd_physical_key_tokens if valid else None
+        ),
+        "worker_cpu_to_gpu_blocks": worker_blocks if valid else None,
+        "worker_cpu_to_gpu_tokens": worker_tokens if valid else None,
+        "worker_cpu_to_gpu_physical_key_blocks": (
+            worker_blocks if valid else None
+        ),
+        "worker_cpu_to_gpu_physical_key_tokens": (
+            worker_tokens if valid else None
+        ),
+        "promotion_gpu_load_completed_blocks": (
+            promotion_logical_blocks if valid else None
+        ),
+        "promotion_gpu_load_completed_tokens": (
+            promotion_logical_tokens if valid else None
+        ),
+        "promotion_gpu_load_completed_key_blocks": (
+            promotion_physical_key_blocks if valid else None
+        ),
+        "promotion_gpu_load_completed_logical_blocks": (
+            promotion_logical_blocks if valid else None
+        ),
+        "promotion_gpu_load_completed_logical_tokens": (
+            promotion_logical_tokens if valid else None
+        ),
+        "promotion_gpu_load_completed_physical_key_blocks": (
+            promotion_physical_key_blocks if valid else None
+        ),
+        "promotion_gpu_load_completed_physical_key_tokens": (
+            promotion_physical_key_tokens if valid else None
+        ),
+        "provenance": (
+            "request-scoped external GPU lifecycle plus worker and promotion "
+            "completion records"
+        ),
+        "malformed_external_event_count": malformed_external_events,
+        "malformed_worker_event_count": malformed_worker_events,
+        "malformed_promotion_event_count": malformed_promotion_events,
+    }
 
 
 def _promotion_execution_funnel(
@@ -903,6 +1685,12 @@ def _promotion_execution_funnel(
             ),
         },
     }
+    external_gpu_source_attribution = _external_gpu_source_attribution(events)
+    if external_gpu_source_attribution["valid"] is False:
+        invalid_reasons.extend(
+            "external GPU source attribution: " + reason
+            for reason in external_gpu_source_attribution["invalid_reasons"]
+        )
     return {
         "schema_version": "saver.promotion-execution-funnel.v1",
         "available": bool(events),
@@ -913,6 +1701,7 @@ def _promotion_execution_funnel(
         "causal_gpu_completed_keys": len(causal_keys),
         "causal_gpu_completed_tokens": causal_tokens,
         "aggregate_external_hit_excluded": True,
+        "external_gpu_source_attribution": external_gpu_source_attribution,
         "opportunities": opportunities,
     }
 
