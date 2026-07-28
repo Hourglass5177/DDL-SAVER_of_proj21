@@ -41,6 +41,7 @@ from src.runtime.adaptive_metrics import (
     _pareto_relations,
     _policy_events_by_phase,
     _system_overhead,
+    _trace_request_match,
 )
 from src.runtime.artifacts import (
     load_jsonl_objects,
@@ -714,18 +715,53 @@ def _promotion_shadow_evidence(
         if isinstance(steady, dict)
         else None
     )
+    request_id_resolution = {
+        route: {
+            "direct": 0,
+            "cmpl_exact": 0,
+            "cmpl_envelope": 0,
+            "unmatched": 0,
+            "ambiguous": 0,
+            "invalid": 0,
+        }
+        for route in (
+            "shared_zero_increment_join",
+            "producer_supersession",
+            "late_cpu_binding",
+        )
+    }
     if (
         not isinstance(request_ids, list)
         or not all(isinstance(value, str) and value for value in request_ids)
+        or len(set(request_ids)) != len(request_ids)
         or not isinstance(warmup_excluded, int)
         or isinstance(warmup_excluded, bool)
         or warmup_excluded < 0
         or warmup_excluded >= len(request_ids)
     ):
         reasons.append("steady-state request identity boundary is invalid")
-        steady_request_ids: set[str] = set()
+        request_index: dict[str, int] = {}
+        steady_start_index = 0
     else:
-        steady_request_ids = set(request_ids[warmup_excluded:])
+        request_index = {
+            request_id: index for index, request_id in enumerate(request_ids)
+        }
+        steady_start_index = warmup_excluded
+
+    def resolve_steady_request(
+        request_id: Any, route: str
+    ) -> bool | None:
+        """Resolve exact/vLLM-envelope IDs without silently dropping events."""
+        if not isinstance(request_id, str) or not request_id:
+            request_id_resolution[route]["invalid"] += 1
+            reasons.append(f"{route} request identity is malformed")
+            return None
+        index, resolution = _trace_request_match(request_id, request_index)
+        request_id_resolution[route][resolution] += 1
+        if index is None:
+            reasons.append(f"{route} request identity is {resolution}")
+            return None
+        return index >= steady_start_index
 
     def union_us(intervals: list[tuple[int, int]]) -> float:
         ordered = sorted(
@@ -782,15 +818,21 @@ def _promotion_shadow_evidence(
                 ):
                     valid = False
                     break
-                belongs_to_steady = bool(
-                    set(raw_beneficiaries) & steady_request_ids
-                )
-            else:
-                request_id = str(observation.get("request_id", "") or "")
-                if not request_id:
+                beneficiary_memberships = [
+                    resolve_steady_request(value, route)
+                    for value in raw_beneficiaries
+                ]
+                if any(value is None for value in beneficiary_memberships):
                     valid = False
                     break
-                belongs_to_steady = request_id in steady_request_ids
+                belongs_to_steady = any(beneficiary_memberships)
+            else:
+                belongs_to_steady = resolve_steady_request(
+                    observation.get("request_id"), route
+                )
+                if belongs_to_steady is None:
+                    valid = False
+                    break
             if start_ns <= 0 or finish_ns <= start_ns:
                 valid = False
                 break
@@ -821,11 +863,13 @@ def _promotion_shadow_evidence(
             if not isinstance(observation, dict):
                 late_derivable = False
                 break
-            request_id = str(observation.get("request_id", "") or "")
-            if not request_id:
+            belongs_to_steady = resolve_steady_request(
+                observation.get("request_id"), "late_cpu_binding"
+            )
+            if belongs_to_steady is None:
                 late_derivable = False
                 break
-            if request_id not in steady_request_ids:
+            if not belongs_to_steady:
                 continue
             recompute_us = observation.get("recompute_cost_us")
             if recompute_us is None:
@@ -929,6 +973,7 @@ def _promotion_shadow_evidence(
             "potential_us": potential_us,
             "route_denominator_us": denominator_us,
             "headroom_fraction": fractions,
+            "request_id_resolution": request_id_resolution,
         }
 
     maximum = max(float(value) for value in fractions.values())
@@ -953,6 +998,7 @@ def _promotion_shadow_evidence(
         "potential_us": potential_us,
         "route_denominator_us": denominator_us,
         "headroom_fraction": fractions,
+        "request_id_resolution": request_id_resolution,
         "interpretation": (
             "selection ceiling only; requires fixed A/B before any performance claim"
         ),

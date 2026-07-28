@@ -1,7 +1,8 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-28，最新数据面代码绑定本文所在提交；上一云端8 RPS
-> `promotion_execution_funnel` shadow已按fail-closed合同停止，不能形成性能结论。此前
+> 最后核对：2026-07-28，最新数据面代码绑定`85e4f8f`，书面Go与原生复验绑定
+> `7a468c4`；唯一8 RPS `promotion_execution_funnel`复验已形成有效diagnostic并严格
+> 判定四条执行路线`No-Go`，不能形成SSD命中或性能提升结论。此前
 > 8 RPS原生固定A/B绑定`9b1b9bd77252310c679ed153130934d4cba3591c`。6×4096 SSD资格和
 > 既有3/3.5 RPS开发期诊断
 > 已完成且不重做；8 RPS压力点中，256-token probation虽提高external-hit tokens并降低
@@ -959,6 +960,67 @@ diagnostic shadow复验”给出新的明确书面Go。获得Go后只复验一�
 80请求、4096 tokens、8 RPS、CPU 0.25 GiB、SSD 4 GiB、MLT off配置运行一次diagnostic
 shadow。禁止自动重试、换rate、增加seed或进入正式实验；任一门禁失败立即停止并保留工件。
 
+## 1.18 2026-07-28 completion-poll shadow复验与结构路线No-Go
+
+上述唯一一次复验已经完成，没有重试或扩大范围。代码与Go检查点为
+`7a468c4e6caca11e5c1f0aff6b2de917f388ee8c`；云端使用detached clean worktree
+`/root/proj21-poll-shadow-7a468c4`，未知修改的`/root/autodl-tmp/proj21`没有触碰。运行前
+9项poll相关最小回归、module boundaries、repository hygiene及diff-check通过。Qwen3-4B
+snapshot、80-request/4096-token trace SHA
+`a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`、8 RPS、
+CPU 0.25 GiB、SSD 4 GiB、MLT off、重算标尺和其余锁定资源合同与上一点一致。
+
+本次结果严格为有效diagnostic、结构候选`No-Go`：
+
+- commit/dirty、模型、trace、request/response ID、80/80完成、0失败、输出完整性、exact
+  arrival及资源窗口通过；arrival dispatch p99为2.220 ms，远低于5 ms门槛；
+- 唯一SSD tier在外部停服前写出39个累计snapshot，source唯一、seq 1..39连续，最新累计
+  为98次poll、33次job检查、17次完成、298.591 us poll CPU和
+  12,337,142.705 us观测窗口。final summary仍因上游abort/0s停服缺失，但snapshot-only
+  合同有效，consumer只取最新累计值，没有重复求和；
+- `promotion_execution_funnel.v1`有效并排除aggregate external hit。阶段为
+  4 plans -> 3 flights -> 3 SSD validated -> 3 CPU committed -> 0 GPU prepared/
+  completed；本点没有可归属SSD→GPU正命中，因此不得宣称SSD命中收益。另有worker记录的
+  128 tokens真实CPU→GPU完成，但其来源为`cpu_or_ssd_unattributed`，没有进入SSD因果分子；
+- 原point consumer正确给出completion queue
+  `298.591 / 12,337,142.705 = 0.0000242026`，即约0.00242%，shared join和producer
+  supersession均为0；但它用exact字符串比较steady trace ID与vLLM的
+  `cmpl-{request_id}-0-{8hex}` envelope，错误地把7个late CPU binding事件静默过滤为0。
+  修复后复用权威bounded-ID resolver，对同一不可变raw离线重消费得到late潜力
+  77,485.98 us、`maximum_headroom_fraction=0.007512028216214339`（0.7512%），并记录
+  `request_id_resolution.late_cpu_binding.cmpl_envelope=7`。原point SHA仍绑定有缺陷的
+  自动consumer输出，纠正值绑定本文所在修复；四条路线的纠正最大上界仍远低于预锁定5%，因此
+  `measurement_valid=true`、`decision=no_go`和`selected_route=null`方向不变；
+- 本点SLO成功率仅0.60，raw/steady吞吐为7.4647/7.6588 RPS，因此整体
+  `passed=false`、`diagnostic_only=true`、`performance_claim_eligible=false`。这些数值
+  只证明点具有压力和shadow可测，不能作正式goodput或性能提升claim。
+
+runner-owned process group已消失，已知mmap和point SSD payload已删除，clean worktree无
+修改且没有活动vLLM/SAVER进程。vLLM日志仍记录内部force-kill一个remaining process和一个
+`resource_tracker` semaphore warning；按原生Linux合同只记cleanup caveat，不能声称
+OS级绝对零残留，也不能据此归因为SAVER泄漏。
+
+工件root为`/root/autodl-tmp/proj21-poll-shadow-7a468c4-r8/`。关键SHA256：point
+`4bceccff3e653ab32f2dd5d5d97feedb01829da8f91ef77a9c48c4cbe7e31a60`；
+competition metrics
+`3756c659d8be713089cde3885af5c74a222310faaedef8d9061531b190dd010a`；
+scheduler/worker metrics分别为
+`0bf14c0ae43c7c3caf9348ef795c06ed2ebd3110d5876aa5cbb83012fb68abf0`和
+`690f7aaacc98e15fbc876b230ec813bd02414f5eec0b720ebc294a59f3a0cd35`；
+server log
+`a113c578dc9c821495317096f73136742fff0deb57bd260a3a540a1611695830`。
+
+completion-poll生命周期修复已经取得原生正例。随后发现并修复shadow consumer的bounded
+request-ID归属缺陷；对不可变工件离线重消费即可纠正，不重跑云端。纠正后预锁定四条执行
+数据面路线仍全部低于5%；不得重跑本点、增加rate/seed、实现completion queue或其他三个
+候选。consumer纠正的promotion-shadow聚焦为10 passed，完整受影响runner文件为71 passed，
+当前核心集合165项且仍低于200上限；module boundaries、repository hygiene、相关
+compileall和diff-check通过，独立tester结论为PASS。当前唯一任务是在最终auditor复审通过
+后提交该consumer纠正与文档，然后冻结本轮No-Go证据。最终auditor已独立重消费不可变工件、
+复跑10项聚焦和静态门禁，结论为`PASS / NO-BLOCK`。本文提交推送后唯一任务为冻结本轮
+No-Go证据并等待新的明确任务。正式goodput、容量、8192、顺序平衡、完整消融和最终矩阵
+继续冻结。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -1481,7 +1543,7 @@ foreign run、binding conflict和失败terminal均为0。该事实闭合本轮sa
 ## 5. 任务演进与当前唯一任务
 
 本节按时间保留历史任务变化；不得把中间段落中的“当前”覆盖后续状态。权威当前任务以
-§1.15和本节末段为准：冻结最新固定A/B原始证据并等待新的书面Go；8192及所有搜索/矩阵
+§1.18和本节末段为准：冻结最新shadow原始证据并等待新的明确任务；8192及所有搜索/矩阵
 冻结。
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
@@ -1585,20 +1647,24 @@ candidate一次。任一停止条件触发即冻结工件，不换rate、不重�
 唯一任务恢复为冻结原始工件、默认1024和本轮结论，完成独立审计与文档检查点；之后等待
 新的结构优化方向，不追加rate、阈值或条件分支。
 
-2026-07-28在线策略执行数据面shadow实现已在`96e3928`闭合并推送；唯一云端8 RPS
-diagnostic因completion poll summary生命周期不可见而`decision=invalid`并fail-closed停止。
-本地生命周期修复现已按§1.17完成80项受影响回归、156项collect-only、静态门禁和独立
-`PASS / NO-BLOCK`审计。当前唯一任务是冻结本地修复和既有失败工件，等待新的书面Go；
-未经Go不重跑shadow或进入任何结构候选。
+2026-07-28在线策略执行数据面shadow实现已在`96e3928`闭合；completion-poll生命周期修复
+在`85e4f8f`完成本地回归与独立审计，并由`7a468c4`书面解冻唯一一次原生复验。复验的
+snapshot-only协议、身份、trace、arrival、输出、资源和cleanup runner门禁有效。原point
+把late路线错报为0的bounded request-ID consumer缺陷已经本地修复；不可变raw纠正重算的
+最大保守上界为0.7512%，仍严格判定`No-Go`。本点没有可归属SSD→GPU完成，
+不得声明SSD命中或性能收益。当前唯一任务是冻结§1.18工件和结论，等待新的明确任务；
+不得重跑本点或实现四个候选。
 
-云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新8 RPS固定A/B clean worktree为
+云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新shadow clean worktree和工件为
+`/root/proj21-poll-shadow-7a468c4`与
+`/root/autodl-tmp/proj21-poll-shadow-7a468c4-r8/`。8 RPS固定A/B clean worktree为
 `/root/proj21-frontier8-9b1b9bd`，上一3.5 RPS fixed A/B worktree为
 `/root/proj21-frontier-0e25171`，更早性能与same-boundary worktree分别为
 `/root/proj21-structural-e1345eb`和
 `/root/proj21-same-boundary-c947811`。本次正例工件为
 `/root/autodl-tmp/same-boundary-probe-c947811`；三次历史失败工件分别为
 `/root/same-boundary-probe-581a7b8`、`/root/same-boundary-probe-1b2af61`和
-`/root/same-boundary-probe-d22b2a1`。结束后数据盘约余26 GiB、root overlay约余12 GiB，
+`/root/same-boundary-probe-d22b2a1`。结束后数据盘约余24 GiB、root overlay约余12 GiB，
 没有活动vLLM/SAVER进程。既有原生资格
 工件与汇总位于
 `/root/autodl-tmp/proj21-evidence/persistence-v3-db87c70-20260724-184259/`及root上的

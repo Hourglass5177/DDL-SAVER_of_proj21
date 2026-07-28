@@ -644,6 +644,146 @@ def test_promotion_shadow_selects_tie_by_low_risk_priority_and_can_no_go():
     assert steady_beneficiary["selected_route"] == "producer_supersession"
 
 
+_SHADOW_REQUEST_ROUTES = (
+    "shared_zero_increment_join",
+    "producer_supersession",
+    "late_cpu_binding",
+)
+_SHADOW_RESOLUTION_KEYS = (
+    "direct", "cmpl_exact", "cmpl_envelope", "unmatched", "ambiguous", "invalid"
+)
+
+
+def _shadow_resolution(**counts):
+    return {key: counts.get(key, 0) for key in _SHADOW_RESOLUTION_KEYS}
+
+
+def _shadow_fixture(request_ids, *, warmup=1):
+    opportunities = {
+        "completion_queue": {
+            "summary_seen": True,
+            "conservative_potential_us": 0.0,
+            "observation_elapsed_us": 1_000_000.0,
+        },
+        **{
+            route: {
+                "conservative_potential_us": 0.0,
+                "unresolved_event_count": 0,
+                "interval_observations": [],
+            }
+            for route in _SHADOW_REQUEST_ROUTES[:2]
+        },
+        "late_cpu_binding": {"conservative_potential_us": 0.0, "observations": []},
+    }
+    saver = {"promotion_execution_funnel": {
+        "available": True, "valid": True, "invalid_reasons": [],
+        "aggregate_external_hit_excluded": True, "opportunities": opportunities,
+    }}
+    raw = {"request_ids": request_ids, "steady_state": {
+        "duration": 1.0, "warmup_requests_excluded": warmup,
+    }}
+    return opportunities, saver, raw
+
+
+def _shadow_observation(route, request_id, *, finish_ns=2_000_000):
+    if route == "producer_supersession":
+        return {"beneficiary_request_ids": request_id, "start_timestamp_ns": 1_000_000,
+                "finish_timestamp_ns": finish_ns}
+    if route == "late_cpu_binding":
+        return {"request_id": request_id, "recompute_cost_us": 1_000.0,
+                "load_cost_us": 0.0, "timestamp_ns": 1_000_000}
+    return {"request_id": request_id, "start_timestamp_ns": 1_000_000,
+            "finish_timestamp_ns": finish_ns}
+
+
+def _evaluate_shadow(saver, raw):
+    return competition_metrics._promotion_shadow_evidence(
+        saver, raw, None, required=True
+    )
+
+
+def test_promotion_shadow_resolves_exact_and_envelope_steady_request_ids():
+    opportunities, saver, raw = _shadow_fixture(
+        ["warmup", "trace-direct", "trace-envelope"]
+    )
+    opportunities["shared_zero_increment_join"]["interval_observations"] = [
+        _shadow_observation(
+            "shared_zero_increment_join", "trace-direct", finish_ns=61_000_000
+        )
+    ]
+    opportunities["producer_supersession"]["interval_observations"] = [
+        _shadow_observation("producer_supersession", ["cmpl-trace-envelope-0-a1b2c3d4"], finish_ns=21_000_000)
+    ]
+    opportunities["late_cpu_binding"]["observations"] = [
+        _shadow_observation(
+            "late_cpu_binding", "cmpl-trace-direct-0-a1b2c3d4"
+        ) | {"recompute_cost_us": 40_000.0}
+    ]
+    shadow = _evaluate_shadow(saver, raw)
+    assert shadow["passed"] is True
+    assert shadow["decision"] == "candidate"
+    assert shadow["selected_route"] == "shared_zero_increment_join"
+    assert shadow["potential_us"] == {
+        "completion_queue": 0.0, "shared_zero_increment_join": 60_000.0,
+        "producer_supersession": 20_000.0, "late_cpu_binding": 40_000.0,
+    }
+    assert shadow["request_id_resolution"] == {
+        "shared_zero_increment_join": _shadow_resolution(direct=1),
+        "producer_supersession": _shadow_resolution(cmpl_envelope=1),
+        "late_cpu_binding": _shadow_resolution(cmpl_envelope=1),
+    }
+
+
+@pytest.mark.parametrize(
+    ("route", "request_ids", "observed_id", "expected_resolution"),
+    [
+        *( (route, ["warmup", "trace-a"], "cmpl-unknown-0-a1b2c3d4", "unmatched")
+           for route in _SHADOW_REQUEST_ROUTES ),
+        *( (route, ["warmup", "trace-a", "cmpl-trace-a-0-a1b2c3d4"],
+            "cmpl-trace-a-0-a1b2c3d4", "ambiguous")
+           for route in _SHADOW_REQUEST_ROUTES ),
+    ],
+)
+def test_promotion_shadow_fails_closed_on_unresolved_request_identity(
+    route, request_ids, observed_id, expected_resolution
+):
+    opportunities, saver, raw = _shadow_fixture(request_ids)
+    field = "observations" if route == "late_cpu_binding" else "interval_observations"
+    observation_id = [observed_id] if route == "producer_supersession" else observed_id
+    opportunities[route][field] = [_shadow_observation(route, observation_id)]
+    shadow = _evaluate_shadow(saver, raw)
+    assert shadow["passed"] is False
+    assert shadow["decision"] == "invalid"
+    assert f"{route} request identity is {expected_resolution}" in shadow["reason"]
+    assert shadow["request_id_resolution"][route][expected_resolution] == 1
+
+
+def test_promotion_shadow_producer_counts_one_interval_for_mixed_beneficiaries():
+    opportunities, saver, raw = _shadow_fixture(["warmup", "trace-steady"])
+    opportunities["producer_supersession"]["interval_observations"] = [
+        _shadow_observation(
+            "producer_supersession",
+            ["warmup", "cmpl-trace-steady-0-a1b2c3d4"],
+            finish_ns=51_000_000,
+        )
+    ]
+    shadow = _evaluate_shadow(saver, raw)
+    assert shadow["passed"] is True
+    assert shadow["selected_route"] == "producer_supersession"
+    assert shadow["potential_us"]["producer_supersession"] == 50_000.0
+    assert shadow["request_id_resolution"]["producer_supersession"] == (
+        _shadow_resolution(direct=1, cmpl_envelope=1)
+    )
+
+
+def test_promotion_shadow_fails_closed_on_duplicate_raw_request_ids():
+    _opportunities, saver, raw = _shadow_fixture(["warmup", "trace-a", "trace-a"])
+    shadow = _evaluate_shadow(saver, raw)
+    assert shadow["passed"] is False
+    assert shadow["decision"] == "invalid"
+    assert "steady-state request identity boundary is invalid" in shadow["reason"]
+
+
 def test_point_ssd_cleanup_defers_while_owned_server_absence_is_unproven(
     tmp_path,
 ):

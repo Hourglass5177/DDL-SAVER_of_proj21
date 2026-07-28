@@ -1931,3 +1931,59 @@ auditor：PASS / NO-BLOCK
 - 2026-07-28用户随后以“下一步”给出上述单次复验Go。下一动作固定为推送本地检查点、
   建立新detached clean worktree、记录环境，并只运行同一8 RPS shadow一次；不得自动重试、
   换rate或扩展实验范围。
+
+### 2026-07-28 completion-poll原生复验与No-Go收尾
+
+- 本地修复与书面Go已提交推送：`gzy/origin-gzy`均为
+  `7a468c4e6caca11e5c1f0aff6b2de917f388ee8c`；`develop/origin-develop`仍为
+  `dd09edc65b96f32c912a24ce4ecd0a157541c84e`，本轮没有合并授权。
+- 云端新建detached clean worktree`/root/proj21-poll-shadow-7a468c4`，旧
+  `/root/autodl-tmp/proj21`脏树未触碰。9项poll专项、module boundaries、hygiene及
+  diff-check通过后，只运行一次锁定Qwen3-4B、80请求、4096 tokens、8 RPS、CPU 0.25 GiB、
+  SSD 4 GiB、MLT off shadow；没有重试、换rate或增加seed。
+- commit/dirty、模型、trace SHA
+  `a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`、80/80完成、
+  request/response、输出、exact arrival和资源窗口通过。
+- 39个`ssd_completion_poll_snapshot`来自唯一source，seq 1..39连续；最新累计98次poll、
+  33次job检查、17次完成、298.591 us poll CPU和12,337,142.705 us观测窗口。停服前
+  snapshot合法替代缺失的final summary，consumer只使用最新累计值。
+- funnel为4 plans -> 3 flights -> 3 SSD validated -> 3 CPU committed -> 0 GPU
+  prepared/completed，aggregate external hit明确排除。本点没有可归属SSD→GPU正命中；
+  worker另有128 tokens真实CPU→GPU完成，但来源不可细分，只能保留
+  `cpu_or_ssd_unattributed`，不得进入SSD因果分子或命中claim。
+- 原point正确给出completion queue
+  `298.591 / 12,337,142.705 = 2.4202605671326714e-05`（约0.00242%），shared join和
+  producer supersession均为0；但consumer用exact字符串比较trace ID和合法vLLM bounded
+  envelope，把7个steady late CPU binding事件静默过滤为0。最终auditor据原始工件阻断
+  收尾；runner随后复用`_trace_request_match`统一解析shared/producer/late，unmatched、
+  ambiguous、畸形和重复trace ID均fail-closed。
+- 不修改原工件的离线重消费把late潜力纠正为77,485.98 us、
+  `maximum_headroom_fraction=0.007512028216214339`（0.7512%），并记录
+  `request_id_resolution.late_cpu_binding.cmpl_envelope=7`；前三个1024-token事件贡献，
+  后四个16-token事件的load floor高于recompute ceiling，净贡献为0。
+  原point SHA绑定有缺陷的自动consumer输出，纠正值绑定本文所在修复。纠正后
+  `measurement_valid=true`、`decision=no_go`、`selected_route=null`方向不变；四路线最大
+  仍低于预锁定5%，全部冻结，不实现候选、不追加实验或重跑云端。
+- consumer纠正的聚焦shadow集合10 passed、完整受影响runner文件71 passed；当前核心集合
+  165项，仍低于200上限。module boundaries、repository hygiene、相关compileall和
+  diff-check通过；独立tester复核代码、不可变工件重消费与文档后给出PASS。最终auditor
+  再次独立重消费、复跑聚焦和静态门禁，结论为`PASS / NO-BLOCK`。
+- SLO fraction为0.60，raw/steady throughput为7.4647/7.6588 RPS；整体
+  `passed=false`、`diagnostic_only=true`、`performance_claim_eligible=false`，不得作
+  正式goodput或性能提升claim。
+- runner-owned group消失，mmap与point SSD payload已删除，无活动vLLM/SAVER进程，clean
+  worktree无修改。server log仍有vLLM内部force-kill一个remaining process及一个
+  `resource_tracker` semaphore warning；只记cleanup caveat，不声称OS级绝对零残留或
+  SAVER泄漏。
+- 工件root：`/root/autodl-tmp/proj21-poll-shadow-7a468c4-r8/`。SHA256：point
+  `4bceccff3e653ab32f2dd5d5d97feedb01829da8f91ef77a9c48c4cbe7e31a60`；
+  competition metrics
+  `3756c659d8be713089cde3885af5c74a222310faaedef8d9061531b190dd010a`；
+  scheduler/worker metrics
+  `0bf14c0ae43c7c3caf9348ef795c06ed2ebd3110d5876aa5cbb83012fb68abf0`/
+  `690f7aaacc98e15fbc876b230ec813bd02414f5eec0b720ebc294a59f3a0cd35`；
+  server log
+  `a113c578dc9c821495317096f73136742fff0deb57bd260a3a540a1611695830`。
+- 本检查点提交推送后当前唯一任务：冻结上述No-Go证据，等待新的明确任务。禁止重跑
+  shadow、实现四个候选、新增rate/seed或进入正式goodput、容量、8192、顺序平衡、完整
+  消融及最终矩阵。
