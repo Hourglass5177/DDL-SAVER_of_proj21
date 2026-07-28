@@ -1,11 +1,12 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-28，最新数据面代码候选绑定`56ac237`，云端运行tip为
-> `d9a33b1`；此前有效的promotion shadow原生复验绑定`7a468c4`，bounded request-ID
-> consumer修复绑定`50aab30`。§1.19唯一一次云端运行漏传
-> `--saver-promotion-shadow`，服务实际以`metrics_mode=summary`启动，因而不是有效的
-> execution-funnel候选复验；该运行已经失败关闭且不重跑，不能形成SSD命中或性能提升
-> 结论。§1.18有效diagnostic仍严格判定此前四条执行路线`No-Go`。此前
+> 最后核对：2026-07-28，最新数据面代码候选绑定`56ac237`，有效补跑tip为
+> `9d3dd59`；此前有效的promotion shadow原生复验绑定`7a468c4`，bounded request-ID
+> consumer修复绑定`50aab30`。用户授权的一次正确补跑已显式启用
+> `--saver-promotion-shadow`，专用funnel、身份、trace、arrival、输出、资源和cleanup
+> 门禁有效；候选只提前释放1个plan，没有增加SSD→GPU完成，raw/steady吞吐均约下降
+> 0.06%，因此严格`No-Go`。§1.19此前漏参的summary运行继续保留为无效工件，不能覆盖本次
+> 结论。§1.18有效diagnostic仍判定此前四条执行路线`No-Go`。此前
 > 8 RPS原生固定A/B绑定`9b1b9bd77252310c679ed153130934d4cba3591c`。6×4096 SSD资格和
 > 既有3/3.5 RPS开发期诊断
 > 已完成且不重做；8 RPS压力点中，256-token probation虽提高external-hit tokens并降低
@@ -1137,6 +1138,50 @@ tester对完整CLI合同给出PASS；本次若仍有shadow required、diagnostic
 身份、arrival、输出、资源、逐key因果或引用收敛失败，立即停止且不得第三次重跑。正式
 goodput、容量、8192、seed、顺序平衡、完整消融和最终矩阵继续冻结。
 
+该补跑已在clean detached worktree`/root/proj21-apc-shadow-9d3dd59`、
+`9d3dd5987a070cbc5939adf39f88477ebb97d546`完成。tester先只读复核完整CLI为PASS；实际
+`command.json`确认同时存在`--diagnostic`和`--saver-promotion-shadow`，server为
+`metrics_mode=diagnostic`。80/80完成、0失败/右删失，commit/dirty、Qwen3-4B
+模型/tokenizer、trace SHA、request/response、输出、arrival和资源窗口通过；最大dispatch
+lag为1.758 ms。专用shadow为`required=true/passed=true/decision=no_go`，funnel
+`valid=true`且没有invalid reason：
+
+- 4 plans -> 3 physical flights -> 3 SSD validated -> 3 CPU committed ->
+  0 GPU prepared/completed，可归属SSD→GPU token仍为0；
+- 40个completion-poll snapshots来自唯一source，97次poll、31次job检查、17次完成，
+  completion-queue上界约0.0020%；
+- late CPU binding保守上界为0.7511%，shared join和producer supersession均为0，四路线
+  最大值仍远低于预锁定5%；
+- `trace-00023`触发唯一一次`promotion_local_prefix_superseded`。其plan从reserve到release
+  的权威`plan_elapsed`约0.445秒，旧有效点同请求约0.914秒，局部缩短约0.469秒；其他3个plan仍以
+  `request_finished`释放。该局部释放没有改变plan/flight/CPU commit数量、7个late
+  allocation事件或GPU完成。
+
+与§1.18旧有效点相比，候选raw/steady吞吐
+`7.464736/7.658808 -> 7.460283/7.653805 RPS`，分别下降0.060%/0.065%；raw/steady
+SLO-goodput分别下降0.060%/0.065%，SLO fraction同为0.60。TTFT mean/p50/p95/p99分别回退
+1.66%/4.15%/2.05%/1.97%；CPU core-seconds增加0.93%，external-hit tokens同为128，
+可归属SSD→GPU token同为0。这是单次开发期diagnostic，不是正式goodput；但它足以回答本
+候选是否达到预锁定的结构收益门槛。
+
+因此`56ac237`的local-prefix supersession路线严格`No-Go`：机制真实触发且局部释放正确，
+但没有转化为吞吐、有效上下文、物理命中、resource-blocked或资源收益。不得追加第三次
+运行、rate/seed/阈值或继续微调该路线；代码保持可回溯候选，不据此宣称性能提升。当前唯一
+任务恢复为冻结有效No-Go工件，等待新的结构性数据层方向；正式goodput、容量、8192、
+顺序平衡、完整消融和最终矩阵继续冻结。
+
+权威工件root：
+`/root/autodl-tmp/proj21-apc-shadow-9d3dd59-r8/`。point/competition/command/scheduler
+SHA256分别为
+`80dbca475820f6aa2f716dd618f17f407e3b92fad1b59213f4fe8306e0917a31`、
+`09b4a599c9aa107cc319409773538cf9bb896a79ac82f002eff73f088c499245`、
+`2074966971df4608ced8160ca67b33a137571958edfd974bb2fb04220d085771`、
+`632d498ae9f954ff6c470774650439fb9de3a7a6886a4fef3185cb133d7fc1b1`。
+runner-owned shutdown为clean、未升级SIGKILL且进程组消失；point SSD payload和登记mmap
+均已删除，worktree clean且无活动GPU计算进程。server log仍出现vLLM内部force-kill一个
+remaining process及一个`resource_tracker` semaphore warning，只作为cleanup caveat，
+不能据此声称OS级绝对零残留或SAVER泄漏。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -1781,9 +1826,17 @@ shadow未被请求。按单次运行停止条件不重跑、不把表面约2% go
 runner来掩盖调用错误。当前唯一任务恢复为冻结该`invalid/no-claim`工件和未资格候选，
 等待新的明确数据层任务；正式search与矩阵仍冻结。
 
-云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新未资格candidate clean worktree和
-工件为`/root/proj21-apc-d9a33b1`与
-`/root/autodl-tmp/proj21-apc-supersession-d9a33b1-r8/`；上一有效shadow clean
+用户随后授权一次正确补跑。`9d3dd59`原生点的专用shadow/funnel全部有效，唯一
+supersession把一个plan局部缩短约0.469秒，但4 plans/3 flights/3 CPU commits/0 GPU
+complete及7个late allocation事件不变；raw/steady吞吐和goodput均约下降0.06%，TTFT与
+CPU也未改善，最大保守headroom仍仅0.7511%。因此本路线已形成有效`No-Go`，不得第三次
+运行或继续微调；当前唯一任务是冻结工件并等待新的结构性数据层方向。
+
+云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新有效No-Go clean worktree和工件为
+`/root/proj21-apc-shadow-9d3dd59`与
+`/root/autodl-tmp/proj21-apc-shadow-9d3dd59-r8/`；此前漏参工件为
+`/root/proj21-apc-d9a33b1`与
+`/root/autodl-tmp/proj21-apc-supersession-d9a33b1-r8/`；上一基线shadow clean
 worktree和工件为`/root/proj21-poll-shadow-7a468c4`与
 `/root/autodl-tmp/proj21-poll-shadow-7a468c4-r8/`。8 RPS固定A/B clean worktree为
 `/root/proj21-frontier8-9b1b9bd`，上一3.5 RPS fixed A/B worktree为

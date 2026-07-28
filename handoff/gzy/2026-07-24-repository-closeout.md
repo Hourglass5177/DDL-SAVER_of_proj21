@@ -2061,3 +2061,37 @@ auditor：PASS / NO-BLOCK
 - 任一专用shadow、diagnostic metrics、funnel、身份、arrival、输出、资源、逐key因果或
   引用收敛失败立即停止；不得第三次运行。正式goodput、容量、8192、seed、顺序平衡、
   完整消融和最终矩阵仍冻结。
+
+### 2026-07-28 正确shadow补跑与local-prefix路线No-Go
+
+- tester先只读复核完整CLI为PASS。新clean detached worktree
+  `/root/proj21-apc-shadow-9d3dd59`绑定
+  `9d3dd5987a070cbc5939adf39f88477ebb97d546`；旧云端脏树未触碰。
+- 实际command同时包含`--diagnostic --saver-promotion-shadow`，server
+  `metrics_mode=diagnostic`。80/80完成、0失败，commit/dirty、模型/tokenizer、trace SHA
+  `a006e90fe538e5830ad3b2f564164c8b4388373365b9abfc2ef5952a03b1f582`、
+  request/response、输出、arrival和资源门禁通过，最大dispatch lag 1.758 ms。
+- shadow为`required=true/passed=true/decision=no_go`；funnel
+  `valid=true/invalid_reasons=[]`。物理链仍是4 plans -> 3 flights -> 3 SSD validated ->
+  3 CPU committed -> 0 GPU prepared/completed；external-hit 128 tokens，可归属
+  SSD→GPU为0。
+- 唯一supersession为`trace-00023`，权威`plan_elapsed`从旧有效点约0.914秒缩为约0.445秒，
+  局部减少约0.469秒；其他3个plan仍`request_finished`。7个late allocation事件没有减少。
+- 相对§1.18旧有效点，raw/steady吞吐和SLO-goodput均下降约0.06%，SLO fraction仍0.60；
+  TTFT mean/p50/p95/p99回退1.66%/4.15%/2.05%/1.97%，CPU core-seconds增加0.93%。
+  completion queue上界0.0020%，late CPU binding 0.7511%，其他两路线为0，最大仍低于5%。
+- 结论：`56ac237`机制正确触发但没有转化为吞吐、有效上下文、真实SSD命中、
+  resource-blocked或资源收益，严格`No-Go`。不得第三次运行、增加rate/seed/阈值或继续
+  微调本路线。
+- 工件root：
+  `/root/autodl-tmp/proj21-apc-shadow-9d3dd59-r8/`。point/competition/command/scheduler
+  SHA256分别为
+  `80dbca475820f6aa2f716dd618f17f407e3b92fad1b59213f4fe8306e0917a31`、
+  `09b4a599c9aa107cc319409773538cf9bb896a79ac82f002eff73f088c499245`、
+  `2074966971df4608ced8160ca67b33a137571958edfd974bb2fb04220d085771`、
+  `632d498ae9f954ff6c470774650439fb9de3a7a6886a4fef3185cb133d7fc1b1`。
+- owned shutdown clean、未升级SIGKILL且进程组消失；point SSD payload和已知mmap已删除，
+  worktree clean，无活动GPU计算进程。vLLM内部force-kill及一个resource_tracker semaphore
+  warning只记cleanup caveat。
+- 当前唯一任务：冻结本轮有效No-Go证据，等待新的结构性数据层方向；正式goodput、容量、
+  8192、seed、顺序平衡、完整消融和最终矩阵继续冻结。
