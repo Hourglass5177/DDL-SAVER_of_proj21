@@ -2389,3 +2389,27 @@ promotion funnel或external source attribution失败立即停止，不得手工�
 commit/dirty、trace/tokenizer/arrival、资源、完整promotion funnel、external source
 attribution或双账任一失败，B必须`not_run`并停止。正式goodput、有效上下文搜索、容量、
 8192、顺序/rate/seed、完整消融和最终矩阵继续冻结。
+
+## 2026-07-29 ljx策略新路线审计与推送检查点
+
+主Agent复核当前策略链、480×4096 online/LRU原始证据，并以reader、Spark机械盘点和最终
+auditor交叉审计SIEVE、W-TinyLFU、LHD、LeCaR、CACHEUS与LRB。完整报告写入
+`docs/analysis/2026-07-29-ljx-policy-route-audit.md`并加入analysis索引。
+
+稳定结论：
+
+- 实际CPU victim路径是`SAVERAdvisoryCachePolicy -> SAVEREvictionEngine`；另一套
+  `SAVERPolicyEngine`负责store/load/backing，不得混为一套学习器；
+- online的104个SSD promotion加7个CPU-primary与LRU的111个SSD promotion在聚合
+  CPU→GPU恢复上同为111块/1776 tokens，不能把7块来源差异直接写成总恢复丢失；
+- completion特征可能过强，但旧日志没有完整候选与反事实排序，只允许`completion=0`
+  隔离消融；
+- 当前最优先路线是策略无关、连续prefix感知的访问流及离线回放保真度；在LRU/current
+  逐决策100%重现前，不实现production策略、不运行原生A/B；
+- 第一批基线应为LRU、ARC、当前SAVER、精确SIEVE和明确标注的Belady上界；
+  LHD改为按动作成本和连续prefix收益定义的value density；W-TinyLFU独立评估admission；
+  expert mixer等待互补regret证据。
+
+该检查点只提交并推送文档，不解冻云端、ghost-clock诊断、正式goodput、有效上下文搜索、
+容量、8192、rate/seed/order、完整消融或最终矩阵。推送完成后唯一任务是等待用户明确选择
+阶段0实现或其他任务。

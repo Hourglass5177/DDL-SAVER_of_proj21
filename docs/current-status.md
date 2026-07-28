@@ -2053,6 +2053,15 @@ per-request same-boundary payload oracle不可用，跨策略有30个输出diges
 funnel或external source attribution失败立即停止；不得手工单跑B。正式goodput、
 有效上下文搜索、容量、8192、rate/seed/order、完整消融和最终矩阵继续冻结。
 
+2026-07-29又完成ljx策略新路线的只读代码、工件和论文审计，详细结论见
+[ljx策略新路线审计](analysis/2026-07-29-ljx-policy-route-audit.md)。结论为有条件采纳：
+先建立策略无关、连续prefix感知且可逐决策重现LRU/current的离线访问流，再比较
+LRU、ARC、当前SAVER、精确SIEVE、Belady上界和LHD-inspired value density。
+W-TinyLFU因同时改变admission语义必须独立；completion=0只能作为隔离消融；
+expert mixer须等专家互补regret证据。该审计没有修改生产默认、没有运行云端或产生新性能
+证据，正式性能继续No-Go。提交推送本报告后，当前唯一任务恢复为等待明确实现任务；
+未经新Go不启动阶段0实现或原生A/B，既有ghost-clock诊断也不因本报告自动执行。
+
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新有效No-Go clean worktree和工件为
 `/root/proj21-policy-6e23d96`与
 `/root/autodl-tmp/proj21-policy-pair-6e23d96-r1/`；上一APC No-Go worktree和工件为
