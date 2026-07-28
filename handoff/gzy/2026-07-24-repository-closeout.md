@@ -2095,3 +2095,106 @@ auditor：PASS / NO-BLOCK
   warning只记cleanup caveat。
 - 当前唯一任务：冻结本轮有效No-Go证据，等待新的结构性数据层方向；正式goodput、容量、
   8192、seed、顺序平衡、完整消融和最终矩阵继续冻结。
+## 2026-07-28 ljx策略分支历史诊断（未绑定当前合并提交）
+
+Scope为策略层内部学习与实验编排，不修改payload、索引、ref count、异步movement状态或
+完整块协议。以下内容是队友分支留下的历史报告：目标分支为`ljx-policy`，起点
+`96e3928`；隔离验证提交为`a40e1058`，修复exact-trace profile注入后为`af97e2b`，
+两者均未推送，当前仓库也没有这两个commit object。云端原仓库`/root/proj21`及其未知
+修改未触碰，验证使用隔离的detached工作树。
+
+实现与契约：
+
+- `GhostTracker`只接收正的有限贡献，top-K按贡献归一化分配blame，并按观测步数以默认
+  64步半衰期衰减；一次物理ghost事件的总学习权重不超过1，物理事件计数不随分数权重膨胀。
+- `FTRLLearner`接收分数loss，并在每次更新时以默认1%向position group冷启动先验恢复，
+  避免旧ghost惩罚永久固化；数值路径增加最小权重和指数边界。
+- `PolicyEngine`按分数反馈记录有界content ghost历史；coordinator把
+  `ghost_feedback_weight`送入学习并发布telemetry。
+- policy-pair connectivity强制先做同上下文native/no-APC重算校准。fixed-trace replay
+  新增`--kv-transfer-params-json`，并把同一实际成本profile注入每个Online/LRU请求。
+- `docs/policy-contract.md`已同步归一化blame、衰减、先验恢复和实际成本profile要求。
+
+验证：
+
+- 云端聚焦runner/metrics：`81 passed`。
+- 云端最终完整命令：
+  `/root/miniconda3/envs/proj21-vllm/bin/python -m pytest tests/test_saver -q`，
+  结果`167 passed in 11.37s`。
+- 本地`compileall`、module boundaries、repository hygiene和`git diff --check`通过；
+  本地环境缺少numpy/torch，因此没有用本地pytest替代云端结果。
+
+固定trace工件：
+
+- trace：
+  `/root/proj21-v3-low-pressure-db87c70/requests.jsonl`，SHA256
+  `30295e863a41ee63014524fcbd58296346f1fb5eed7da11e31636b7f79d60b45`；
+  480请求、4096 tokens、1 RPS、seed 42。
+- 最终工件：
+  `/root/autodl-tmp/proj21-policy-pair-recall-af97e2b-r2`；control为
+  `/root/autodl-tmp/proj21-policy-pair-recall-af97e2b-control`。
+- `competition_metrics.json` SHA256：
+  `0152591ffb8494a32ab74549d78266725a8dffe3f4cf212cb299df5b9c8d2511`；
+  `sha256sum -c MANIFEST.sha256`通过。
+- 实测重算profile为`311078.974977 us / 4096 tokens`，来源
+  `native_no_apc_same_context_median`，5个样本。Online/LRU都记录480次
+  `recompute_profile_observed`，44次load决策均取得重算成本。
+
+结果与证据边界：
+
+- Online的287次ghost更新权重全部小于1：min `0.0865`、mean `0.2343`、
+  p50 `0.2293`、p95 `0.3898`、max `0.4343`，证明归一化与衰减进入真实路径。
+- 两点均480/480完成、零错误、measurement/arrival/SLO门禁通过。Online TTFT
+  mean/p95/p99为`213.710/371.150/415.227 ms`，LRU为
+  `196.594/351.425/388.577 ms`；recall阶段Online仍更差。
+- 同一个`learn/recall_probe`请求上，Online物理恢复101块/1616 tokens，LRU恢复
+  111块/1776 tokens；Online缺少连续逻辑位置62--71。Online相对LRU的SSD恢复token
+  少9.01%，而TTFT mean/p95/p99分别差8.71%/5.61%/6.86%。
+- 实际成本门禁已生效：Online load理由为2次`external_kv_beneficial`、41次
+  `load_not_cheaper`、1次`load_not_cheaper_after_outcome_penalty`；LRU为2次接受、
+  42次`load_not_cheaper`。
+- 因此该历史报告对其隔离树的结论是机制与profile plumbing完成、功能门禁通过，但策略
+  性能严格`No-Go`。
+  本次只有单一运行顺序、connectivity配置且未要求same-boundary payload reference，
+  不构成收益、因果归因或正式benchmark claim。
+
+由于`af97e2b`的tree无法与远端`732ab7f`或后续gzy合并提交核对，上述测试数字、工件和
+No-Go不能自动外推为当前代码证据，也不能替代当前合并提交的原生复验。在此之前不得把
+aggregate external hit或旧run对比写成当前SSD收益。
+
+## 2026-07-28 ljx策略分支合并审计与当前Go
+
+- 用户称目标分支为`ljx-legacy`，但远端不存在该ref；只读`ls-remote`确认同日最新策略
+  分支为`origin/ljx-policy=732ab7f449c0ffb8c777145562a7dbd8af39c64d`，提交说明为
+  `feat(policy): calibrate online learning costs`。它与行动起点
+  `gzy/origin-gzy=08a92d0f277b06bdd2d4f027ecfba81b8ac36710`的merge-base为
+  `96e392822dba93737b613e9e391dd5998d6f828e`；据此把`ljx-policy`作为用户所指策略分支。
+- 只读审计确认该提交没有修改payload、SSD格式/index/ref、promotion状态机或vLLM源码；
+  在线策略仍只经`PolicySignals -> SAVERDecision`行动。主要改动是ghost blame/年龄衰减、
+  FTRL先验恢复、有界key历史、实际store/load结果成本、SSD读写预算和fixed-trace重算成本
+  profile注入。
+- 合并前审计发现并局部闭合：
+  1. eviction年龄原先错误绑定engine access counter，现由选中victim携带真实scheduler
+     step，并只在物理eviction成功后发布ghost；
+  2. 零权重ghost原先仍完整更新全局动作权重，现零权重不学习、部分权重按比例学习；
+  3. 缺失的SSD读写pending/max原先会被伪造成0，现端到端保持`None`且backing
+     fail-closed，load不受写预算门禁；
+  4. 策略引擎已经构造的成本、confidence和outcome解释原先未进入生产事件，现作为
+     `policy_decision.metadata`发布，允许真实工件审计。
+- 合同同步明确：低样本使用保守先验；store按物理key、load按原子job统计结果；key历史
+  实际绑定content hash + KV group。没有修改这两类物理结果的统计单位，也没有改SSD、
+  codec或manager状态机。
+- 本地合并态聚焦验证：
+  `test_core_learning_and_runner.py + test_core_executor_and_policy.py = 43 passed`；
+  两文件分别收集31/12项，最终核心集合`199 passed`，符合不超过200项的项目约束；
+  module boundaries、repository hygiene、相关compileall与`git diff --check`通过；
+  独立tester为PASS，最终auditor在推动统一scheduler时钟与current-status权威路由闭合后
+  给出`PASS / NO-BLOCK`。
+- 当前唯一任务：完成剩余汇总门禁、独立tester/auditor复核，提交并推送确切合并commit；
+  然后只在新clean detached worktree用既有Qwen3-4B、480×4096、1 RPS低压力v3 trace和
+  共同实测recompute profile运行一次online/LRU connectivity诊断。该点不是正式goodput，
+  也没有per-request same-boundary payload oracle。
+- 停止条件：commit/dirty、trace/tokenizer/arrival/request/response/输出、资源、LRU零
+  学习或逐key物理归属任一失败；或者没有可解释online/LRU物理分叉，立即停止。不得自动
+  重试、调参、增加rate/seed、做顺序平衡、8192、正式goodput、容量搜索、完整消融或最终
+  矩阵。

@@ -22,6 +22,11 @@ class AdmissionSignals:
     gpu_pressure: float | None = None
     ssd_pressure: float | None = None
     pending_ssd_jobs: int | None = None
+    pending_ssd_read_jobs: int | None = None
+    pending_ssd_write_jobs: int | None = None
+    pending_ssd_write_bytes: int | None = None
+    max_pending_ssd_write_jobs: int | None = None
+    max_pending_ssd_write_bytes: int | None = None
     apc_tokens: int | None = None
 
 
@@ -46,6 +51,7 @@ class SAVERAdmissionPolicy:
     first_request_token_budget: int | None = None
     store_tokens_per_observation: int | None = None
     pressure_demote_store: bool = True
+    defer_backing_while_reads: bool = True
 
     def decide_store(self, signals: AdmissionSignals) -> AdmissionDecision:
         cpu_pressure = signals.cpu_pressure or 0.0
@@ -65,9 +71,14 @@ class SAVERAdmissionPolicy:
                     else "prefix_observation_budget",
                 )
         if cpu_pressure >= self.ssd_demote_ratio and self.pressure_demote_store:
-            if self._ssd_allowed(signals):
+            block_reason = self._ssd_block_reason(signals)
+            if block_reason is None:
                 return AdmissionDecision(True, Tier.SSD, "cpu_pressure_demote")
-            return AdmissionDecision(False, None, "cpu_pressure_no_ssd_budget")
+            return AdmissionDecision(
+                False,
+                None,
+                self._ssd_reason("cpu_pressure", block_reason),
+            )
         if (
             cpu_pressure >= self.cpu_hot_ratio
             and signals.reuse_probability < self.min_reuse_probability
@@ -81,8 +92,13 @@ class SAVERAdmissionPolicy:
             return AdmissionDecision(False, None, "backing_too_few_tokens")
         if signals.request_seen_count < 2:
             return AdmissionDecision(False, None, "backing_no_repeat_evidence")
-        if not self._ssd_allowed(signals):
-            return AdmissionDecision(False, None, "backing_no_ssd_budget")
+        block_reason = self._ssd_block_reason(signals)
+        if block_reason is not None:
+            return AdmissionDecision(
+                False,
+                None,
+                self._ssd_reason("backing", block_reason),
+            )
         costs = (
             signals.ssd_store_cost_us,
             signals.load_cost_us,
@@ -93,7 +109,7 @@ class SAVERAdmissionPolicy:
             assert store_cost is not None
             assert load_cost is not None
             assert recompute_cost is not None
-            if store_cost + load_cost + self.load_margin_us >= recompute_cost:
+            if self.backing_utility_us(signals) <= 0.0:
                 return AdmissionDecision(False, None, "backing_not_cheaper")
             return AdmissionDecision(True, Tier.SSD, "backing_cost_beneficial")
         if (
@@ -115,22 +131,93 @@ class SAVERAdmissionPolicy:
             signals.load_cost_us is not None
             and signals.recompute_cost_us is not None
         ):
-            if signals.load_cost_us + self.load_margin_us >= signals.recompute_cost_us:
+            if self.load_utility_us(signals) <= 0.0:
                 return AdmissionDecision(False, None, "load_not_cheaper")
         return AdmissionDecision(True, Tier.GPU, "external_kv_beneficial")
+
+    def load_utility_us(self, signals: AdmissionSignals) -> float | None:
+        if signals.load_cost_us is None or signals.recompute_cost_us is None:
+            return None
+        return (
+            signals.recompute_cost_us
+            - signals.load_cost_us
+            - self.load_margin_us
+        )
+
+    def backing_utility_us(self, signals: AdmissionSignals) -> float | None:
+        if (
+            signals.ssd_store_cost_us is None
+            or signals.load_cost_us is None
+            or signals.recompute_cost_us is None
+        ):
+            return None
+        future_savings = max(
+            0.0,
+            signals.recompute_cost_us - signals.load_cost_us,
+        )
+        return (
+            signals.reuse_probability * future_savings
+            - signals.ssd_store_cost_us
+            - self.load_margin_us
+        )
 
     def should_demote_to_ssd(self, signals: AdmissionSignals) -> bool:
         return (
             (signals.cpu_pressure or 0.0) >= self.ssd_demote_ratio
             and signals.saved_tokens >= self.min_ssd_saved_tokens
             and signals.reuse_probability >= self.min_reuse_probability
-            and self._ssd_allowed(signals)
+            and self._ssd_block_reason(signals) is None
         )
 
-    def _ssd_allowed(self, signals: AdmissionSignals) -> bool:
-        return (
-            (signals.pending_ssd_jobs or 0) < self.max_pending_ssd_jobs
-            and signals.ssd_pressure is not None
-            and signals.ssd_pressure < 0.95
-            and signals.saved_tokens >= self.min_ssd_saved_tokens
+    def _ssd_block_reason(self, signals: AdmissionSignals) -> str | None:
+        if signals.saved_tokens < self.min_ssd_saved_tokens:
+            return "saved_tokens"
+        if signals.ssd_pressure is None:
+            return "unavailable"
+        if signals.ssd_pressure >= 0.95:
+            return "pressure"
+        if self.defer_backing_while_reads:
+            if signals.pending_ssd_read_jobs is None:
+                return "unavailable"
+            if signals.pending_ssd_read_jobs > 0:
+                return "foreground_read_priority"
+
+        write_job_pair = (
+            signals.pending_ssd_write_jobs,
+            signals.max_pending_ssd_write_jobs,
         )
+        write_byte_pair = (
+            signals.pending_ssd_write_bytes,
+            signals.max_pending_ssd_write_bytes,
+        )
+        if (write_job_pair[0] is None) != (write_job_pair[1] is None):
+            return "unavailable"
+        if (write_byte_pair[0] is None) != (write_byte_pair[1] is None):
+            return "unavailable"
+        if (
+            write_job_pair[0] is not None
+            and write_job_pair[0] >= write_job_pair[1]
+        ):
+            return "write_job_budget"
+        if (
+            write_byte_pair[0] is not None
+            and write_byte_pair[0] >= write_byte_pair[1]
+        ):
+            return "write_byte_budget"
+        if write_job_pair == (None, None):
+            if signals.pending_ssd_jobs is None:
+                return "unavailable"
+            if signals.pending_ssd_jobs >= self.max_pending_ssd_jobs:
+                return "job_budget"
+        return None
+
+    @staticmethod
+    def _ssd_reason(prefix: str, block_reason: str) -> str:
+        specific = {
+            "foreground_read_priority",
+            "write_job_budget",
+            "write_byte_budget",
+        }
+        if block_reason in specific:
+            return f"{prefix}_{block_reason}"
+        return f"{prefix}_no_ssd_budget"

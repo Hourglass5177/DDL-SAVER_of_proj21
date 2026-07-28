@@ -53,6 +53,8 @@ primary admission    CPU replacement     SSD backing/load gate
 | `pending_ssd_read_jobs` | 当前未回收的SSD读取任务数 | SSD启用时可用 |
 | `pending_ssd_write_jobs` | 当前未回收的SSD写入任务数 | SSD启用时可用 |
 | `pending_ssd_write_bytes` | 已为异步写任务预留、尚未回收的payload估算字节 | SSD启用时可用 |
+| `max_pending_ssd_write_jobs` | SSD tier当次实例的物理在飞写job上限 | SSD启用且tier已汇报stats时可用 |
+| `max_pending_ssd_write_bytes` | SSD tier当次实例的物理待写字节上限 | SSD启用且tier已汇报stats时可用 |
 | `ssd_store_cost_us` | SSD store job wall latency的EWMA | 首次store完成前不可用 |
 | `load_cost_us` | 成功SSD load job按完成block归一后的EWMA，在请求级按候选物理block数聚合 | 首次成功load前不可用 |
 | `recompute_cost_us` | 同model/context的cold TTFT实测画像，按本次物理可复用tokens缩放 | 请求未携带有效画像时不可用 |
@@ -88,6 +90,8 @@ primary admission    CPU replacement     SSD backing/load gate
 9. background backing服从全局前台读优先、有界读突发、最大在飞写job和最大活跃前台请求预算。存在promotion或SSD read时不得启动新写；非urgent写超预算只延后，不修改resident或命中状态。请求在第一个完整block出现前就登记为活跃，避免keyless阶段绕过前台预算。
 10. deferred候选以一个逻辑block的全部预期KV group为原子执行单元；缺group或整组超过单步物理字节预算时整体延后，不能部分发布。非紧急写只在一次低压到高压的pressure episode内获得有界信用，目标钳制到SSD容量；没有净储备增长时信用耗尽并停止继续调度。
 11. SSD准入学习只使用worker实际执行的store/load耗时；submit到scheduler迟轮询的生命周期延迟保留为用户可见遥测，但不得反馈为物理I/O成本。
+12. backing/store写准入使用SSD tier实际汇报的读写job和待写字节预算。存在前台读时延后新backing，写job或字节达到物理上限时拒绝本次写建议；load不受写退避阻断，底层数据层仍负责最终并发和容量门禁。
+13. 已知成本下，load效用为`recompute-load-margin`；backing预期效用为`reuse_probability*(recompute-load)-store-margin`。效用不大于0时拒绝，成本缺失时保持既有正确性优先规则。
 
 ## 4. 在线反馈闭环
 
@@ -95,11 +99,39 @@ primary admission    CPU replacement     SSD backing/load gate
 
 1. CPU 实际逐出后记录 eviction 和当次八维贡献，不在“成为候选”时记录。
 2. 被逐出的 canonical key 后续真实 ready 时才算 ghost hit；普通 lookup miss 不训练。
-3. GhostTracker 只归因原驱逐贡献最高的维度；新增事件只消费一次。
+3. GhostTracker 只接收正的有限贡献，按原驱逐贡献最高的top-K维度归一化分配blame；
+   单个物理事件的总学习权重不超过1，新增事件只消费一次。
 4. Ghost 命中同时更新分位置组的乘法权重和轻量 action weights。
 5. SSD store/load 完成后回写 resident、failure 和 load latency；失败不得产生正命中。
+6. 策略引擎分别累计物理 store/load 的成功、失败和资源跳过。低于4个结果样本时以显式
+   保守先验和confidence调整已有观测成本，达到阈值后使用衰减失败率；成本缺失仍保持
+   `None`，不得因历史失败伪造为0或直接拒绝正确性优先的外部恢复。store样本以单个物理
+   key的发布结果为单位；load样本以数据层原子完成或整体失败的load job为单位，遥测必须
+   保留该单位差异，不能直接比较两者的原始样本数。
+7. 逐canonical物理key（content hash + KV group）的reuse/ghost历史使用有界LRU保存，
+   默认最多64000个key；cache reset清除key级历史，位置组权重和全局动作结果可继续服务
+   同一进程内的后续请求。模型或namespace隔离仍由上层生命周期保证，不能跨不兼容
+   namespace共享反馈。
+8. 动作可靠性使用有界衰减统计，低样本阶段以保守先验和显式confidence调整已观测成本；
+   reuse/ghost影响按scheduler recency半衰期衰减。累计原始计数只用于审计，不能替代当前
+   风险率。所有衰减参数和置信度必须进入决策metadata并保持确定性。
+9. ghost命中仍按物理key只消费一次，但学习损失必须按原驱逐决策中正的维度贡献归一，
+   使单次事件的总blame有界；从驱逐到recall的距离按显式半衰期衰减。分位置组权重每次
+   更新允许小幅回归冷启动先验，避免一次旧热点迁移造成永久惩罚。物理ghost事件计数与
+   供学习使用的分数权重必须分开记录。年龄衰减只约束对旧驱逐决策的blame；recall当下
+   已真实发生的reuse仍是新鲜正反馈。权重衰减为0时允许更新load/keep的reuse奖励，但不得
+   更新drop/demote或FTRL的旧驱逐惩罚。
 
 当前算法是 Ghost-guided、负熵正则的 multiplicative weights。除非后续给出与实现一致的目标函数和推导，比赛材料不应把它扩大表述为完整 FTRL-Proximal。
+
+生产适配器默认关闭随机探索。专门策略实验若显式启用探索，必须先经过cold-start观察，
+且只能在有界高分候选窗口内选择；实验应固定随机seed并单独记录身份。不得把无界随机
+淘汰接入默认服务，也不得用探索绕过ref count、protected key或SSD backing安全条件。
+
+固定trace的online/LRU策略配对即使运行在`connectivity-only`开发模式，也必须共享一次
+隔离的native/no-APC cold-prefill实测profile，或共享同一份显式、可追溯的实测profile。
+profile必须包含正的耗时、token数和来源；不得让一侧使用成本、另一侧落入
+`cost_unavailable`。普通非策略connectivity仍可不执行该额外校准。
 
 ## 5. 遥测与验收
 

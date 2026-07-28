@@ -5,6 +5,7 @@ Delegates scoring to src.saver.scoring, manages per-tier eviction decisions.
 
 from __future__ import annotations
 
+import random
 import threading
 from typing import Any
 
@@ -39,11 +40,23 @@ class SAVEREvictionEngine:
                  ftrl_num_groups: int = 3,
                  ghost_max_registry: int = 512,
                  ghost_blame_top_k: int = 3,
-                 shared_state: bool = True):
-        self.sample_size = sample_size
-        self.update_interval = update_interval
-        self.cold_start_steps = cold_start_steps
-        self.exploration_rate = exploration_rate
+                 ghost_feedback_half_life_steps: float = 64.0,
+                 ghost_min_feedback_weight: float = 0.01,
+                 shared_state: bool = True,
+                 random_seed: int | None = None):
+        if sample_size <= 0:
+            raise ValueError("sample_size must be positive")
+        if update_interval <= 0:
+            raise ValueError("update_interval must be positive")
+        if cold_start_steps < 0:
+            raise ValueError("cold_start_steps must be non-negative")
+        if not 0.0 <= exploration_rate <= 1.0:
+            raise ValueError("exploration_rate must be between zero and one")
+        self.sample_size = int(sample_size)
+        self.update_interval = int(update_interval)
+        self.cold_start_steps = int(cold_start_steps)
+        self.exploration_rate = float(exploration_rate)
+        self._random = random.Random(random_seed)
 
         # Share GhostTracker and FTRLLearner across all instances so
         # scheduler-recorded evictions are visible to worker ghost checks.
@@ -51,6 +64,8 @@ class SAVEREvictionEngine:
             self.ghosts = GhostTracker(
                 max_registry=ghost_max_registry,
                 blame_top_k=ghost_blame_top_k,
+                feedback_half_life_steps=ghost_feedback_half_life_steps,
+                min_feedback_weight=ghost_min_feedback_weight,
             )
             self.ftrl = FTRLLearner(num_groups=ftrl_num_groups, eta=ftrl_eta)
             self._counter_lock = threading.RLock()
@@ -59,6 +74,8 @@ class SAVEREvictionEngine:
                 SAVEREvictionEngine._shared_ghosts = GhostTracker(
                     max_registry=ghost_max_registry,
                     blame_top_k=ghost_blame_top_k,
+                    feedback_half_life_steps=ghost_feedback_half_life_steps,
+                    min_feedback_weight=ghost_min_feedback_weight,
                 )
             if SAVEREvictionEngine._shared_ftrl is None:
                 SAVEREvictionEngine._shared_ftrl = FTRLLearner(
@@ -104,40 +121,95 @@ class SAVEREvictionEngine:
             # Sort: higher score = more evictable
             scored.sort(key=lambda x: x[1], reverse=True)
 
-            # RLT exploration
-            import random
-            if (self.exploration_rate > 0 and len(scored) > 1
-                    and random.random() < self.exploration_rate):
-                selected = random.sample([s[0] for s in scored], min(n, len(scored)))
+            # Exploration is restricted to the best bounded candidate window,
+            # starts only after cold-start observation, and is reproducible
+            # when the caller supplies a seed.  The production adapter keeps
+            # exploration disabled unless a dedicated experiment opts in.
+            effective_step = (
+                self._current_step
+                if current_step is None
+                else max(0, int(current_step))
+            )
+            explore_pool = scored[: max(n, min(self.sample_size, len(scored)))]
+            if (
+                self.exploration_rate > 0
+                and effective_step >= self.cold_start_steps
+                and len(explore_pool) > 1
+                and self._random.random() < self.exploration_rate
+            ):
+                selected = self._random.sample(
+                    [item[0] for item in explore_pool],
+                    min(n, len(explore_pool)),
+                )
             else:
                 selected = [s[0] for s in scored[:n]]
 
+            # The selection belongs to the coordinator's scheduler step, not
+            # to this engine's local access counter.  Keep that step on the
+            # selected metadata so the later *successful* physical eviction
+            # can consume it.  Storing it on the candidate avoids a separate
+            # pending map: failed selections never become ghost observations.
+            selected_ids = set(selected)
+            for block_id, meta in candidates:
+                if block_id in selected_ids:
+                    meta["_saver_observation_step"] = effective_step
             return selected
 
     def record_eviction(self, block_id: Any, metadata: dict | None = None) -> None:
         """Commit one successful physical eviction to online learning state."""
         meta = metadata or {}
         with self._counter_lock:
+            try:
+                observation_step = max(
+                    0,
+                    int(meta.get("_saver_observation_step", self._current_step)),
+                )
+            except (TypeError, ValueError, OverflowError):
+                # Direct callers from the pre-scheduler-step API remain
+                # compatible, and malformed optional metadata must not make a
+                # physical eviction fail.
+                observation_step = self._current_step
             group = self.ftrl.get_group(meta.get("token_start", 0))
             self.ghosts.record_eviction(
                 block_id,
                 layer=group,
                 token_start=meta.get("token_start", 0),
                 dimension_scores=meta.get("_saver_dim_scores"),
+                observation_step=observation_step,
             )
             self.increment_eviction_counter()
 
-    def on_access(self, block_id: Any, metadata: dict = None) -> bool:
+    def on_access(
+        self,
+        block_id: Any,
+        metadata: dict = None,
+        *,
+        current_step: int | None = None,
+    ) -> bool:
         """Record block access — triggers ghost hit detection and FTRL update.
 
         When a ghost hit is detected (a previously-evicted block is
         re-accessed), the responsible dimensions are immediately penalised
         via FTRL weight update.  This closes the online learning loop:
         evict → ghost detect → weight update → better future evictions.
+
+        ``current_step`` is the coordinator scheduler clock.  Supplying it
+        keeps ghost age on the same clock as ``select_victims``; direct legacy
+        callers retain the local access-counter fallback.
         """
         with self._counter_lock:
             self._current_step += 1
-            is_ghost, layer = self.ghosts.check_ghost(block_id)
+            if current_step is None:
+                ghost_step = self._current_step
+            else:
+                try:
+                    ghost_step = max(0, int(current_step))
+                except (TypeError, ValueError, OverflowError):
+                    ghost_step = self._current_step
+            is_ghost, layer = self.ghosts.check_ghost(
+                block_id,
+                current_step=ghost_step,
+            )
             if not is_ghost:
                 return False
             event_counts = self.ghosts.consume_pending(layer)
@@ -150,7 +222,9 @@ class SAVEREvictionEngine:
             try:
                 from src.saver.telemetry.metrics_collector import SAVERMetrics
                 for dim, count in event_counts.items():
-                    for _ in range(count):
+                    # Metrics count physical ghost-hit events, while the
+                    # learner consumes a fractional, age-decayed blame weight.
+                    if count > 0.0:
                         SAVERMetrics.record_ghost_hit(dim)
                 if updated:
                     SAVERMetrics.record_ftrl_update()

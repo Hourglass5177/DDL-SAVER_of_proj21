@@ -1,22 +1,15 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-28，最新数据面代码候选绑定`56ac237`，有效补跑tip为
-> `9d3dd59`；此前有效的promotion shadow原生复验绑定`7a468c4`，bounded request-ID
-> consumer修复绑定`50aab30`。用户授权的一次正确补跑已显式启用
-> `--saver-promotion-shadow`，专用funnel、身份、trace、arrival、输出、资源和cleanup
-> 门禁有效；候选只提前释放1个plan，没有增加SSD→GPU完成，raw/steady吞吐均约下降
-> 0.06%，因此严格`No-Go`。§1.19此前漏参的summary运行继续保留为无效工件，不能覆盖本次
-> 结论。§1.18有效diagnostic仍判定此前四条执行路线`No-Go`。此前
-> 8 RPS原生固定A/B绑定`9b1b9bd77252310c679ed153130934d4cba3591c`。6×4096 SSD资格和
-> 既有3/3.5 RPS开发期诊断
-> 已完成且不重做；8 RPS压力点中，256-token probation虽提高external-hit tokens并降低
-> 物理移动，却使steady throughput下降1.43%、steady SLO-goodput下降13.75%，故整条
-> frontier缩窄路线严格`No-Go`。本轮没有修改热代码或默认值；正式search继续冻结。更早的
-> `5052004f`和`e1345eb`结论均为历史，不得覆盖当前代码与工件。上一生产代码检查点为
-> `2c50190`；测试重建检查点
-> 为`2eb8d81`；本次原生
-> same-boundary正例绑定`c947811`，原生合并资格绑定`db87c70`，场景trace v3代码候选起点
-> 为`15e6b3b`。
+> 最后核对：2026-07-28。用户已明确授权审计并合并队友策略层优化，再与当前数据层做一次
+> 真实online/LRU诊断。远端不存在用户口述的`ljx-legacy`；同日最新策略分支为
+> `origin/ljx-policy=732ab7f`，与行动起点`gzy/origin-gzy=08a92d0`的merge-base为
+> `96e3928`，故本轮只把该分支作为目标。合并审计已闭合scheduler/ghost计步、零权重
+> ghost动作学习、缺失SSD预算伪零和策略解释遥测四个问题，聚焦43项通过；当前仍在合并态，
+> 尚未提交、推送或产生当前树的云端性能证据。队友历史`af97e2b`提交未推送且当前无该
+> object，其167项测试和online弱于LRU的No-Go只能作为未绑定诊断，不能外推为当前合并树。
+> 最新数据面候选仍绑定`56ac237`，正确promotion shadow补跑绑定`9d3dd59`并严格No-Go；
+> §1.18此前四条执行路线亦No-Go。6×4096 SSD资格、same-boundary正例`c947811`、原生合并
+> 资格`db87c70`和v3起点`15e6b3b`已完成且不重做。
 > 本文是项目动态状态的唯一权威入口。
 > 运行结论仍绑定各自代码提交和原始工件；后续纯文档提交不自动继承新的系统证据。
 
@@ -1183,6 +1176,45 @@ runner-owned shutdown为clean、未升级SIGKILL且进程组消失；point SSD p
 remaining process及一个`resource_tracker` semaphore warning，只作为cleanup caveat，
 不能据此声称OS级绝对零残留或SAVER泄漏。
 
+## 1.20 2026-07-28 ljx在线策略合并与真实诊断Go
+
+用户明确要求详细审计队友策略改动、合并到`gzy`并与当前数据层做真实测试。远端只读盘点
+没有`ljx-legacy` ref；同日唯一最新策略分支为
+`origin/ljx-policy=732ab7f449c0ffb8c777145562a7dbd8af39c64d`，提交说明与用户描述相符。
+该分支从`96e3928`分出一个策略提交，当前`gzy=08a92d0`从同一基线包含11个数据层/诊断
+提交，因此本节书面Go只解冻：
+
+1. 审计并合并`origin/ljx-policy`，不改SSD/codec/manager状态机；
+2. 修复审计发现的局部策略语义缺口，做不超过200项测试约束内的聚焦及一次汇总验证；
+3. 提交推送后，从确切合并commit建立clean detached worktree；
+4. 用既有Qwen3-4B、480×4096、1 RPS低压力v3 trace运行一次online/LRU
+   connectivity诊断，两侧共享同一次native/no-APC实测recompute profile。
+
+审计确认策略分支没有越过`PolicySignals -> SAVERDecision`边界，也没有修改payload、
+索引、ref、promotion或vLLM源码。合并前已发现并修复四项问题：
+
+- ghost年龄由真实scheduler step而不是engine access counter起算，且只在物理eviction
+  成功后记录；
+- 衰减为0的ghost不再完整惩罚全局动作权重，部分反馈按0..1强度缩放；
+- SSD pending/max信号缺失时端到端保持`None`，backing按不可用处理；load不受写预算抑制；
+- 成本、confidence、衰减参数和outcome统计随`policy_decision.metadata`进入真实遥测。
+
+合同同时明确低样本保守先验、store按物理key而load按原子job的结果单位，以及key历史绑定
+content hash + KV group。当前合并态的learning/runner与executor/policy两文件共43项通过，
+最终核心集合199项全部通过；相关compileall和diff-check通过。独立tester为PASS，
+最终auditor为`PASS / NO-BLOCK`；提交推送和云端点仍待完成，因此当前不得声称策略收益。
+
+队友handoff记录的云端树`af97e2b`没有推送且当前仓库缺少该commit object，无法证明其tree
+等于`732ab7f`。相应167项测试、480×4096工件和online恢复token比LRU少9.01%的No-Go只保留
+为历史诊断，不能替代本节确切合并commit的验证。
+
+当前唯一任务：完成本地汇总门禁和独立复核，提交推送后只运行上述一次真实策略配对并审计
+物理分叉。任一commit/dirty、trace SHA、tokenizer、arrival、request/response、输出、
+资源、LRU零学习、成本profile或逐key物理归属失败立即停止；没有可解释物理分叉也立即
+停止。该点没有权威per-request same-boundary payload oracle，始终是development
+connectivity而非正式性能claim。不得自动重试、调参、增加rate/seed、做顺序平衡、8192、
+正式goodput、容量搜索、完整消融或最终矩阵。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -1705,8 +1737,8 @@ foreign run、binding conflict和失败terminal均为0。该事实闭合本轮sa
 ## 5. 任务演进与当前唯一任务
 
 本节按时间保留历史任务变化；不得把中间段落中的“当前”覆盖后续状态。权威当前任务以
-§1.18和本节末段为准：冻结最新shadow原始证据并等待新的明确任务；8192及所有搜索/矩阵
-冻结。
+§1.20和本节末段为准：完成`origin/ljx-policy`合并、本地终审与提交推送后，只运行一次
+锁定的online/LRU connectivity诊断；8192及所有正式搜索/矩阵继续冻结。
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
 的same-boundary fail-closed runner合同及`4f0d647`本地probe候选均已完成。2026-07-24书面
@@ -1832,6 +1864,15 @@ supersession把一个plan局部缩短约0.469秒，但4 plans/3 flights/3 CPU co
 complete及7个late allocation事件不变；raw/steady吞吐和goodput均约下降0.06%，TTFT与
 CPU也未改善，最大保守headroom仍仅0.7511%。因此本路线已形成有效`No-Go`，不得第三次
 运行或继续微调；当前唯一任务是冻结工件并等待新的结构性数据层方向。
+
+用户随后按§1.20明确授权合并队友在线策略优化并做一次真实诊断。当前唯一任务已更新为：
+闭合`origin/ljx-policy=732ab7f`合并的本地独立审计、提交和推送，然后在新clean detached
+worktree只运行一次既有Qwen3-4B、480×4096、1 RPS低压力v3 trace的online/LRU
+connectivity配对，两侧共享同一实测recompute profile。该点仍无权威per-request
+same-boundary payload oracle，只能作为开发期诊断。任一身份、trace、tokenizer、arrival、
+输出、资源、LRU零学习、成本profile或逐key物理归属失败，或者没有可解释物理分叉，立即
+停止；不得自动重试、调参、增加rate/seed、做顺序平衡、8192、正式goodput、容量搜索、
+完整消融或最终矩阵。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新有效No-Go clean worktree和工件为
 `/root/proj21-apc-shadow-9d3dd59`与
