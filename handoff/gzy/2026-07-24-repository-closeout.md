@@ -2198,3 +2198,65 @@ aggregate external hit或旧run对比写成当前SSD收益。
   学习或逐key物理归属任一失败；或者没有可解释online/LRU物理分叉，立即停止。不得自动
   重试、调参、增加rate/seed、做顺序平衡、8192、正式goodput、容量搜索、完整消融或最终
   矩阵。
+
+## 2026-07-28 ljx策略合并与确切提交原生No-Go
+
+Git与恢复：
+
+- 合并commit为`6e23d966e06875aad7009a76e4e6c59862a8189a`，parents为`08a92d0`和
+  `732ab7f`，已推送；`HEAD=origin/gzy=6e23d96`。
+- 系统中断后发现四个zero-length loose object。逐一验证其SHA和当前tree文件一致后从
+  工作树重建，空对象备份在`/tmp/proj21-git-object-repair.CdtsYI/`；恢复后完整fsck没有
+  missing/corrupt，工作树干净，仅有历史dangling对象。
+- 云端clean detached worktree为`/root/proj21-policy-6e23d96`；原脏工作树
+  `/root/autodl-tmp/proj21`仍在`5a1727a`且未被覆盖。云端43项聚焦通过。
+
+唯一授权原生点：
+
+- 工件：`/root/autodl-tmp/proj21-policy-pair-6e23d96-r1/`，总大小约46 MiB；
+  `sha256sum -c MANIFEST.sha256`全通过；`competition_metrics.json` SHA256为
+  `ab2484c17c0f38dc7ee01095bbee8da8906fe1de16af39fcface40476d48fe6d`。
+- Qwen3-4B snapshot
+  `1cfa9a7208912126459214e8b04321603b3df60c`；trace SHA
+  `30295e863a41ee63014524fcbd58296346f1fb5eed7da11e31636b7f79d60b45`；
+  480×4096、fixed 1 RPS、seed 42、CPU 0.25 GiB、SSD 4 GiB、MLT off。
+- 两侧共享实测`native_no_apc_same_context_median` profile：
+  `308708.131313324 us / 4096 tokens`。commit均为`6e23d96`、dirty false；
+  request/response identity、输入输出长度、arrival、资源、SLO和配对合同通过。
+- online为480完成/0失败/0删失，steady throughput `0.9996736765 req/s`，
+  TTFT mean/p50/p95/p99 `215.6834/184.0772/378.1645/403.5261 ms`，
+  E2E `1110.8639/1111.6801/1501.6842/1573.2758 ms`；FTRL/ghost/策略权重更新
+  均为296。
+- LRU为480完成/0失败/0删失，steady throughput `0.9994898795 req/s`，
+  TTFT `199.0433/160.9664/353.6324/389.3464 ms`，
+  E2E `1075.5562/1041.0739/1405.3642/1463.7602 ms`；FTRL/ghost/权重更新均为0。
+- online SSD→GPU完成104 keys/1664 tokens，LRU为111 keys/1776 tokens。七个差异key是
+  `trace-00111`逻辑位置62--68，稳定归属
+  `rag:learn:recall:doc-a`/`recall_probe`。online已store这些key但该probe没有load或GPU
+  complete；LRU有完整链。online后续在`trace-00386`收到衰减ghost反馈，但eviction事件
+  缺稳定request ID，故victim请求归属仍未闭合。
+- 两侧`promotion_execution_funnel.valid=false`，共同原因为GPU completion/prepare缺
+  per-key source attribution，以及malformed `promotion_job_completed`、成功
+  `promotion_flight_completed`和成功`ssd_load_complete`。直接scheduler事件与request
+  envelope能够对账上述恢复probe，但不能替代正式funnel的逐key source合同；正式物理
+  因果门禁按fail-closed未闭合。
+- aggregate external-hit tokens两侧同为1776，但online的SSD→GPU physical-completed tokens少112，
+  不能用aggregate总量声明等价。1 RPS下online约0.0184%的steady throughput差异受arrival
+  限制，不是收益；其TTFT/E2E各分位也更差。因此当前策略性能严格No-Go。
+
+正确性与清理caveat：
+
+- 两侧各自的30组cold/full-prefill→cache-hit/open-tail诊断都在相同三个请求出现mismatch：
+  `trace-00033/00241/00337`；该诊断合同不是payload correctness oracle。
+- online与LRU的480个request output digest另有30个不同。现有point没有per-request
+  same-boundary payload oracle；只能确认identity/长度/runner完整性，既不能判定KV
+  corruption，也不能声明两策略输出等价。
+- 两个point结束后无活动vLLM/SAVER，登记mmap和SSD payload均删除，worktree保持clean；
+  但两份server log都有vLLM内部force-kill一个remaining process和一个
+  `resource_tracker` semaphore warning。只能声明runner生命周期与已知文件清理收敛，
+  不能声明OS级绝对零残留，也不能在缺少IPC归属时归因为SAVER泄漏。
+
+当前唯一任务：冻结`6e23d96`及上述工件和No-Go结论，等待用户新的明确任务。策略收益、
+正式逐key物理因果门禁和same-boundary correctness均未取得资格。按单点停止合同不重试、
+不调参、不增加rate/seed、不做顺序平衡；正式goodput、有效上下文搜索、容量搜索、完整
+消融和最终矩阵继续冻结。
