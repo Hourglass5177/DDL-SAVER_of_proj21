@@ -1,6 +1,6 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-28，最新数据面代码候选绑定`56ac237`，文档/运行tip为
+> 最后核对：2026-07-28，最新数据面代码候选绑定`56ac237`，云端运行tip为
 > `d9a33b1`；此前有效的promotion shadow原生复验绑定`7a468c4`，bounded request-ID
 > consumer修复绑定`50aab30`。§1.19唯一一次云端运行漏传
 > `--saver-promotion-shadow`，服务实际以`metrics_mode=summary`启动，因而不是有效的

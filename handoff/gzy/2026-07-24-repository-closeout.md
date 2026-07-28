@@ -2020,7 +2020,7 @@ auditor：PASS / NO-BLOCK
 
 ### 2026-07-28 local-prefix supersession云端调用错误与冻结
 
-- 代码候选`56ac237`、文档/运行tip
+- 代码候选`56ac237`、云端运行tip
   `d9a33b18a9715a398472edd4bf1acd10152c0eb7`已推送；云端clean detached worktree为
   `/root/proj21-apc-d9a33b1`，旧脏树未触碰。
 - 唯一一次云端运行完成80/80、0失败，commit/dirty、模型/tokenizer、trace SHA
