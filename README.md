@@ -10,8 +10,10 @@ DDL-SAVER是2026年全国大学生计算机系统能力大赛操作系统设计�
 **成员：** 高致远、沈茜琳、李金轩
 
 当前代码能力、证据边界、唯一任务和停止条件统一以
-[当前状态](docs/current-status.md)为准。最新原生事实包括：30秒promotion阻塞已在原失败
-trace闭合；在线策略/LRU同数据面配对入口已通过，但当前低压力trace尚未证明在线策略收益。
+[当前状态](docs/current-status.md)为准。最新事实包括：30秒promotion阻塞已在原失败trace
+闭合；`ljx-policy`已合入并完成一次同数据面低压力online/LRU原生诊断，但online没有端点
+收益。当前本地`db4ba68`进一步闭合逐request/source物理归属、
+physical-key/logical-position双账和专用ghost-clock A/B runner；该A/B尚未上云，
 正式性能准入仍为No-Go。
 
 ## 1. 项目目标
@@ -102,6 +104,8 @@ native是正确行为，不能报告为MLT。native handler fallback也不等于
 | v3、persistence、shared/partial与MLT合并资格 | `db87c70` | Qwen3-4B单GPU最小资格通过；一次策略校准有物理分叉但无收益结论 |
 | 正式point同边界正确性门禁 | `ec027e9` | 缺失、失败或错误证据立即停止；producer随后在`c947811`闭合 |
 | per-request same-boundary正确性 | `c947811` | 两个固定pair的真实SSD→GPU链、逐请求归属和输出一致性通过；不是性能结论 |
+| 策略合并态低压力诊断 | `6e23d96` | online/LRU总恢复相同但来源构成不同，online端点更差；No-Go |
+| 逐request/source与ghost-clock合同 | `db4ba68` | 本地132项聚焦、199项收集及静态/独立审计通过；云端A/B未运行 |
 
 本地和原生Linux在`c0c57ce`均为`720 passed`。测试计数只绑定该提交，单元测试不能证明真实
 三级恢复、持久性或性能收益。详细数字和工件见[当前状态](docs/current-status.md)及
@@ -143,6 +147,12 @@ runner保留带manifest、SHA256、tokenizer/LCP、arrival、phase、tenant、�
 online/LRU校准，并观察到6个state cell物理恢复分叉。`c947811`另用两个固定pair闭合了
 per-request same-boundary正确性资格，但普通480 replay仍没有逐请求同边界oracle；
 顺序平衡、多seed和SLO边界也未完成，因此v3仍不是正式性能trace。
+
+`6e23d96`合并态的唯一原生1 RPS点显示online与LRU均完成111 blocks/1776 external
+tokens，但online由104个SSD promotion块和7个CPU-primary块组成，LRU则全部来自SSD；
+online延迟更差。`db4ba68`已在本地补齐diagnostic-only逐request/source事件、双账闭合和
+`scheduler -> local_access`专用A/B合同，用来验证历史34块差异的ghost时钟假设；它不是
+新策略，也不是性能结果。
 
 ## 7. 快速开始
 
@@ -193,12 +203,15 @@ smoke只证明启动和基本正确性。三级恢复必须使用压力workload�
 
 ## 8. 当前开发顺序
 
-1. 当前保持No-Go并冻结`c947811`原生same-boundary资格与`db87c70`合并资格，不重复。
-2. 只有新的书面Go后，才做最小固定资源性能/开销定点；正确性、身份或资源门禁失败立即停止。
-3. 定点有可解释物理收益后，才做顺序平衡、多seed和SLO边界正式策略配对。
-4. 新一轮书面Go/No-Go通过后，才解冻四项指标、系统开销、容量和跨connector矩阵。
-5. 再扩展在线压缩、多模型、GPU能力和拓扑。
-6. 三人共同完成可视化、PPT、视频、答辩、AI披露和第三方归属。
+1. 冻结`db4ba68`本地诊断合同、`c947811`原生same-boundary资格和`db87c70`合并资格，不重复。
+2. 当前只做文档与本地分支同步；云端ghost-clock A/B尚未运行。
+3. 若后续明确恢复该诊断，只允许同commit/trace/arrival/资源的1 RPS
+   `scheduler -> local_access`两个online点；A任一门禁失败则B不运行。
+4. 只有该机制出现可解释物理分叉且端点结果可用后，才另行评审下一条结构候选；不追加
+   第三时钟、rate、seed或阈值。
+5. 新一轮书面Go/No-Go通过后，才解冻四项指标、系统开销、容量和跨connector矩阵。
+6. 再扩展在线压缩、多模型、GPU能力和拓扑。
+7. 三人共同完成可视化、PPT、视频、答辩、AI披露和第三方归属。
 
 详细分工和完成定义见[高级计划](docs/advanced_plan.md)。
 
@@ -216,7 +229,7 @@ smoke只证明启动和基本正确性。三级恢复必须使用压力workload�
 | `experiments/` | 实验编排、指南、排障和物化trace入口 |
 | `tests/test_saver/` | 主线测试 |
 | `docs/current-status.md` | 唯一动态状态入口 |
-| `docs/progress/` | 四份稳定阶段报告 |
+| `docs/progress/` | 稳定阶段报告索引 |
 | `handoff/gzy/` | 唯一当前执行交接 |
 
 完整维护边界见[仓库目录说明](docs/repository-layout.md)。

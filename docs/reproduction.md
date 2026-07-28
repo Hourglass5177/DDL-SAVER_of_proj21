@@ -221,6 +221,22 @@ connectivity入口：
 第一次低压力配对的物理结果完全相同，不能宣称在线策略收益。仍只有权重变化时返回trace/
 策略设计，不增加seed或启动正式矩阵。
 
+ghost时钟机制只允许通过专用入口运行：
+
+```bash
+python experiments/run_competition_metrics.py \
+  --diagnostic --connectivity-only --phase throughput \
+  --modes saver-offload --saver-ghost-clock-pair \
+  <其余固定模型、trace、资源和输出参数>
+```
+
+runner固定A=`scheduler`，A全部通过后才运行B=`local_access`；两点均为online、
+低压力1 RPS，并共享commit、trace、arrival、资源和recompute profile。B只改变Ghost
+eviction observation及recall age，不改变victim scoring、recency或探索。A的身份、
+完整promotion funnel、逐request/source attribution或physical/logical双账任一失败，
+B必须为`not_run`。该pair始终`performance_claim_eligible=false`，不得单独运行B，也不得
+追加第三时钟、rate、seed或阈值。
+
 ## 6. 比赛四项指标
 
 统一入口：
@@ -325,6 +341,8 @@ Git只提交代码、测试、简洁报告和handoff，不提交大日志。结�
 - v2场景机制只保留历史兼容；v3已用真实Qwen3-4B tokenizer/KV geometry完成单GPU最小
   原生资格和一次物理分叉校准；`c947811`另闭合两个固定pair的per-request same-boundary
   correctness。普通480 replay仍缺逐请求同边界oracle，也缺顺序平衡、多seed和SLO边界。
+- `db4ba68`只在本地闭合逐request/source事件、双账和ghost-clock runner；云端A/B尚未运行，
+  因此没有新增物理分叉或性能结论。
 - 在线策略尚未证明优于LRU，压缩尚未在线接入。
 - 最终性能、容量、四项指标和系统开销矩阵继续冻结。
 

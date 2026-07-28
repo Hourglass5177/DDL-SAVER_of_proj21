@@ -6,9 +6,11 @@
 
 ## 1. 当前阶段
 
-正式性能矩阵、goodput边界、容量搜索和完整消融仍冻结。本轮数据层候选已在4096固定A/B
-触发核心收益门槛；选择性回退及一次同4096 trace的功能/安全确认已经完成并停止，8192
-从未启动。当前没有未消费的实验授权；获得新的书面Go后，开发期也只允许：
+正式性能矩阵、goodput边界、容量搜索和完整消融仍冻结。此前4096数据层候选和
+`ljx-policy`合并态低压力点均已形成各自No-Go，不得重跑或继续调阈值。本地`db4ba68`
+已闭合逐request/source归属、physical/logical双账和专用ghost-clock A/B runner，
+但云端A/B尚未运行、没有性能收益。当前只做文档与本地分支同步；以后获得新的明确授权时，
+开发期也只允许：
 
 1. 与最终候选变更直接相关的聚焦单元测试；
 2. 原生Linux最小功能资格；
@@ -322,3 +324,27 @@ python src/runtime/saver_bench.py \
   `performance_claim_eligible=false`；
 - 任一trace/manifest漂移、SSE重解析、process identity、cache block、promotion归属或
   输出一致性检查失败，保留失败工件并停止。
+
+### 14.2 Ghost-clock source-attribution pair
+
+该入口只验证历史34个CPU/非SSD恢复差异是否主要来自Ghost年龄时钟，不是新策略、正式point
+或吞吐测试：
+
+```bash
+python experiments/run_competition_metrics.py \
+  --diagnostic --connectivity-only --phase throughput \
+  --modes saver-offload --saver-ghost-clock-pair \
+  <固定模型、v3 trace、资源、recompute profile和输出参数>
+```
+
+- runner强制低压力1 RPS、A=`scheduler`后B=`local_access`；不能与
+  `--saver-policy-pair`同用，也不能单独启动B；
+- 除run ID、端口和隔离目录外，两点必须共享commit、trace/arrival、资源和recompute
+  profile；B只切换成功eviction observation和recall age；
+- A的clean commit、point/command identity、connectivity、完整promotion funnel、
+  `external_gpu_load_prepared/completed`逐request/source归属或physical/logical双账任一
+  无效，B必须记录`not_run`；
+- `prepared`不算GPU完成；缺失、重复、来源不一致、计数不闭合或malformed aggregate
+  event令整点无效；
+- 两点始终`performance_claim_eligible=false`。不得追加第三时钟、rate、seed、阈值、
+  8192或正式矩阵。

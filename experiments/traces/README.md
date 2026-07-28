@@ -86,6 +86,11 @@ python experiments/generate_adaptive_trace.py \
 - 不搜索RPS、容量或总体胜负；
 - 不把发生的外部恢复写成正式goodput。
 
+`db4ba68`的1 RPS ghost-clock pair只是复用同一v3 trace、manifest和arrival来证伪时钟机制；
+trace本身不预测CPU-primary/SSD-promotion来源。来源必须由run-scoped
+`external_gpu_load_prepared/completed`和physical-key/logical-position双账闭合，任一门禁
+失败则点无效。该本地runner尚未上云，不能据此增加新的trace性能结论。
+
 少量校准必须按scenario/state/reuse intent归属成功`promotion_gpu_load_completed`的
 key/position/`tokens`等权威物理事件；物理完成计数与policy action门禁分离。观察online/LRU
 victim或probe恢复key/token的非空对称差。仍只有权重差异时返回trace/策略

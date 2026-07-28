@@ -3,6 +3,12 @@
 ## Scope
 
 - 目标分支：`gzy`
+- 2026-07-29恢复基线：本地`gzy=db4ba688e39636b9e8b161c4376d980e37e15039`
+  且clean；`origin/gzy=2239f2c30ac70277403fe193084b1bc980354d06`；
+  本地及远端`develop=dd09edc65b96f32c912a24ce4ecd0a157541c84e`
+- 当前唯一任务：全面同步文档，提交后将本地`develop`以`--ff-only`推进到`gzy`，
+  再切回`gzy`；本轮不推送、不上云
+- 当前性能状态：严格No-Go；`db4ba68`只闭合本地诊断合同，ghost-clock云端A/B未运行
 - 本轮文档整理前HEAD：`0aa8f6bee705b2f534d232ab06a4a1d6a71fb141`
 - 数据面基础资格：`f5c3ea7d773dd5bdf40cd13fa67dc63a7ecf389d`
 - promotion修复：`a30b155428d9459b7079d3c581e7cb80f4db13ae`
@@ -2352,9 +2358,34 @@ profile的两个online点：A=`scheduler`，A有效后才运行B=`local_access`�
   `resource_tracker` semaphore warning。只能声明runner生命周期与已知文件清理收敛，
   不能声明OS级绝对零残留，也不能在缺少IPC归属时归因为SAVER泄漏。
 
-上述本地BLOCK、聚焦测试、tester和最终auditor已经全部闭合。用户要求创建本地阶段性提交
-后暂停，因此当前唯一任务是冻结该提交：不推送、不上云。恢复时先核对本地提交、
+上述本地BLOCK、聚焦测试、tester和最终auditor已经全部闭合。用户当时要求创建本地阶段性
+提交后暂停，因此该时间点的唯一任务是冻结提交：不推送、不上云。恢复时先核对本地提交、
 `origin/gzy`与dirty状态，再决定是否推送并只运行同提交/trace/arrival/资源/recompute
 profile的1 RPS scheduler→local_access两个online diagnostic点。任一身份、资源、
 promotion funnel或external source attribution失败立即停止，不得手工单跑B；正式goodput、
 有效上下文搜索、容量、8192、rate/seed/order、完整消融和最终矩阵继续冻结。
+
+## 2026-07-29 文档收口与本地分支同步
+
+恢复核对确认：
+
+- `HEAD(gzy)=db4ba688e39636b9e8b161c4376d980e37e15039`，工作树clean；
+- `origin/gzy=2239f2c30ac70277403fe193084b1bc980354d06`；
+- `develop=origin/develop=dd09edc65b96f32c912a24ce4ecd0a157541c84e`；
+- `db4ba68`已是实际本地提交，不再使用“待创建阶段性提交”的表述；
+- 没有活动云端run，本轮也不消费§1.22的原生A/B执行边界。
+
+本次文档同步覆盖动态状态、README、稳定设计/策略合同、复现/实验/排障/trace说明、
+高级计划、analysis索引、AI使用披露和本canonical handoff。历史报告中明确绑定旧提交的
+720/740/786等数字原样保留，不能替换成HEAD测试计数；当前`db4ba68`证据只允许写为
+132项受影响核心通过、199项完成收集、静态门禁和独立tester/auditor通过。
+
+文档提交后在本地执行`git switch develop && git merge --ff-only gzy && git switch gzy`。
+预期本地`gzy`与`develop`同指向本文所在提交且工作树clean；两个远端引用保持原值，因为
+用户本轮没有要求推送。该分支同步不产生新代码或运行证据，不重复单元测试或原生实验。
+
+完成后的唯一剩余技术路线仍是未运行的1 RPS
+`scheduler -> local_access`两个online diagnostic点，但只有后续明确任务才执行。A的
+commit/dirty、trace/tokenizer/arrival、资源、完整promotion funnel、external source
+attribution或双账任一失败，B必须`not_run`并停止。正式goodput、有效上下文搜索、容量、
+8192、顺序/rate/seed、完整消融和最终矩阵继续冻结。

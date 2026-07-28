@@ -148,6 +148,10 @@ same-boundary payload correctness；新的书面Go后先做最小固定资源性
 只有书面Go/No-Go通过后，才依次运行功能资格、四项指标、系统开销、适应性、消融和统计
 复验。图表只来自同一最终commit和可追溯工件。
 
+开发期ghost-clock或source-attribution配对只用于解释策略决定到物理执行之间的机制，
+不构成新驱逐/加载策略，也不具备性能claim资格。其精确提交、授权和下一步始终以
+`docs/current-status.md`为准，不在本计划维护滚动实验数字。
+
 ### F. 交付
 
 冻结代码/环境，完成复现、披露、材料和备份。

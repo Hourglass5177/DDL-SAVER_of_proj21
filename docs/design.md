@@ -156,6 +156,9 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 - replacement policy必须遵守vLLM ref count和protected key，候选不足时返回`None`，不得部分逐出。
 - store decision同时表达CPU admission和可选SSD backing；load decision只控制本次promotion。策略不能直接改payload、索引、ref count或任务完成状态。
 - `policy_mode=saver`接入Ghost/乘法权重ranking；只有物理逐出才登记ghost，之后真实ready才产生反馈。异常或选择结果非法时确定性回退LRU。
+- 生产Ghost年龄统一使用scheduler step。`local_access`只允许在专用diagnostic A/B中复现
+  旧engine-local counter，并且只改变成功eviction的observation和`on_access` recall age；
+  victim scoring、recency和探索仍使用scheduler step，不能把它发布为第二套生产策略。
 - `policy_mode=lru`是同数据面的公平静态基线：仍执行相同CPU/SSD准入、deferred backing、urgent backing、load和失败合同，但不构造Ghost/在线权重、不训练权重、不累计详细策略feature，也不发学习feedback；淘汰严格使用vLLM维护的LRU候选顺序，未完成SSD backing的块仍不得提前逐出。不能让名义LRU暗中承担SAVER学习开销或绕开数据安全生命周期。
 - `policy_mode=arc`保留既有学习路径，但当前没有与deferred backing一致的ownership合同，因此配置组合`arc + deferred`在启动时明确拒绝；ARC只能配eager backing，不能静默降级或产生无owner的后台写。
 - 八维position/dependency/access/recency/shared/ref/complete均已有scheduler真实来源；`request_seen_count`来自真实活跃/已完成owner，`complete`不再是死特征。请求可携带同context冷态TTFT实测成本，scheduler按物理可复用tokens缩放后与成功SSD store/load的每物理block EWMA比较；画像缺失或无成功I/O样本时对应字段保持`None`。APC同请求覆盖仍不可用。策略收益尚未验收，当前三级链路正确性不依赖策略收益结论。
@@ -163,6 +166,13 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
 ## 指标语义
 
 每个进程向`<run_id>.<role>.p<pid>.jsonl`追加事件。metrics schema v4汇总器只读取目标run ID，记录commit/dirty/model/port、MLT requested/effective/fallback reason及相对性能门禁明细、成功与失败block/token/bytes、admission、external lookup、SSD store/load、transfer latency以及策略feature/decision/feedback/weight/fallback。它还记录每个store prefix的CPU/SSD准入汇总、promotion进入队列/预留/等待/释放/回退的原因和耗时，以及background backing提交或延后的原因。SSD异步job只标记`foreground_store`、`deferred_backing`、`promotion_load`等origin，绝不按时间、key或“最近请求”反推HTTP请求归属；请求ID只出现在scheduler同步决策和完整prefix组装生命周期事件中。store/backing准入、sticky升级和background defer原因分别汇总，不能从最终文件数反推。遥测使用进程内共享长期开启的append fd和有界缓冲；`summary`省略可由job完成事件精确重建的逐块publish事件，`diagnostic`逐事件刷新，`off`只允许非证据型局部性能诊断。汇总consumer兼容可选的`event_count`并按其展开逻辑反馈数，以便读取历史batched工件；当前producer不合并逐请求策略事件。
+
+diagnostic模式额外发布`external_gpu_load_prepared/completed`，按request、logical position、
+完整KV group和`cpu_primary|ssd_promotion`来源归属；SSD来源还必须携带
+`job_id/flight_generation`。worker搬运和SSD子集使用physical-key blocks/tokens闭合，
+prefix coverage使用logical-position/group账闭合，两套账不能互相推断。缺失、重复、
+来源不一致、计数不闭合或malformed aggregate event都会令funnel无效；`prepared`不算完成，
+正式命中仍只采成功物理完成counter。
 
 - `external_lookup_positive_count`：scheduler发现完整块已在CPU主层就绪的次数。
 - `external_hit_tokens`：CPU到GPU handler成功完成的物理token数；失败job不计入。
@@ -246,6 +256,11 @@ catalog、tokenizer或LCP字段变化后验证结果与实际回放工件脱钩�
   cross-boundary digest或专项资格冒充本次480请求的payload oracle。
 - `c947811`：两个固定pair在真实Qwen3-4B服务中闭合GPU-resident reference、
   SSD-only receipt、SSD→GPU promotion和输出一致性；该资格不覆盖普通480 replay或性能。
+- `6e23d96`：`ljx-policy`合并态的唯一低压力原生点完成；online/LRU外部恢复总量同为
+  111 blocks/1776 tokens，但来源构成不同且online端点更差，策略性能No-Go。
+- `db4ba68`：本地闭合diagnostic-only逐request/source归属、physical-key与
+  logical-position双账，以及固定`scheduler -> local_access` ghost-clock A/B runner；
+  没有运行原生A/B，也没有性能结论。
 
 当前没有正式性能、有效上下文扩展、吞吐增幅、在线压缩、多模型、多KV group或多GPU/TP/PP
 结论。v2只具备历史结构/身份/连通性合同；v3已闭合单GPU最小资格、一次开发期物理分叉校准

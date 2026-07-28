@@ -1,9 +1,15 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-28。`origin/ljx-policy=732ab7f`已审计并以merge commit
+> 最后核对：2026-07-29。本轮文档同步开始前，本地`gzy`为
+> `db4ba688e39636b9e8b161c4376d980e37e15039`且工作树干净；当前工作树仅包含本轮13份文档修改。
+> `origin/gzy=2239f2c30ac70277403fe193084b1bc980354d06`，
+> 本地及远端`develop=dd09edc65b96f32c912a24ce4ecd0a157541c84e`。用户当前只授权
+> 全面同步文档并把本地`develop`快进到本次文档提交，随后切回`gzy`；未授权推送或云端运行。
+> `origin/ljx-policy=732ab7f`已审计并以merge commit
 > `6e23d966e06875aad7009a76e4e6c59862a8189a`合入、推送`gzy`；当前已推送文档tip为
-> `2239f2c30ac70277403fe193084b1bc980354d06`。本地43项聚焦、199项核心集合、静态门禁及
-> 独立tester/auditor均通过。该合并提交的唯一一次Qwen3-4B、480×4096、1 RPS
+> `2239f2c30ac70277403fe193084b1bc980354d06`。`db4ba68`本地受影响核心132项通过、
+> 核心集合199项完成收集，静态门禁及独立tester/auditor均通过。该合并提交的唯一一次
+> Qwen3-4B、480×4096、1 RPS
 > online/LRU connectivity已完成：两侧身份、trace、arrival、资源与LRU零学习门禁通过。
 > 两侧CPU→GPU总恢复均为111 blocks/1776 tokens；其中online的SSD promotion子集为
 > 104/1664，另有7个CPU-primary块，LRU的SSD子集为111/1776且没有CPU-primary块。
@@ -1359,6 +1365,23 @@ module boundaries、repository hygiene、compileall、两个CLI help及`git diff
 1 RPS scheduler→local_access两个online diagnostic点；不得在恢复时追加rate、seed、
 第三时钟、阈值或正式矩阵。
 
+## 1.23 2026-07-29 文档收口与本地分支同步
+
+§1.22候选已经提交为`db4ba688e39636b9e8b161c4376d980e37e15039`，提交后工作树干净。
+该提交只包含本地诊断合同、测试和证据收口；没有推送，也没有启动云端
+`scheduler -> local_access`配对，因此不能声称ghost时钟假设已经被原生A/B证实，更不能
+声称命中率、延迟、吞吐或有效上下文得到改善。
+
+本轮用户明确要求全面更新项目文档并将`develop`合并到与`gzy`一致。执行边界为：
+
+1. 按当前代码、原始工件和§1.22更新动态状态、稳定设计/策略/复现合同、实验指南、
+   trace说明、AI披露、progress索引和canonical handoff；
+2. 纯文档变更只运行链接、路径、CLI、repository hygiene和diff门禁，不重复已绑定
+   `db4ba68`的132项聚焦或任何原生实验；
+3. 文档提交后只在本地执行`git merge --ff-only gzy`推进`develop`，再切回`gzy`；
+   远端引用保持不变，除非用户另行明确要求推送；
+4. 正式性能仍为No-Go。文档和分支同步不消费、扩大或替代任何云端实验授权。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -1881,10 +1904,10 @@ foreign run、binding conflict和失败terminal均为0。该事实闭合本轮sa
 ## 5. 任务演进与当前唯一任务
 
 本节按时间保留历史任务变化；不得把中间段落中的“当前”覆盖后续状态。权威当前任务以
-§1.22和本节末段为准：逐request/key source attribution及专用ghost-clock A→B runner
-已经本地闭合；用户要求创建阶段性提交后暂停，不推送、不上云。恢复时先核对提交与工作树，
-再决定是否推送并只运行同提交、同trace、同arrival、同资源的
-`scheduler -> local_access`两个online diagnostic点；8192及所有正式搜索/矩阵继续冻结。
+§1.23和本节末段为准：逐request/key source attribution及专用ghost-clock A→B runner
+已经在`db4ba68`本地闭合；云端A/B未运行。当前唯一任务是全面同步文档、提交，并把本地
+`develop`快进到该文档提交后切回`gzy`。本轮不推送、不运行云端；8192及所有正式搜索/
+矩阵继续冻结。
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
 的same-boundary fail-closed runner合同及`4f0d647`本地probe候选均已完成。2026-07-24书面
@@ -2020,14 +2043,14 @@ per-request same-boundary payload oracle不可用，跨策略有30个输出diges
 不得自动重试、调参、增加rate/seed、做顺序平衡、8192、正式goodput、容量搜索、完整消融
 或最终矩阵。
 
-§1.22已取代上述冻结状态。历史34块对账、逐request source attribution、物理/逻辑双账、
-只改变ghost observation/recall age的专用A→B编排、默认热路径隔离及1 RPS锁定均已在本地
-闭合；132项聚焦、199项收集、静态门禁、独立tester和最终auditor均通过。用户已要求创建
-本地阶段性提交后暂停，因此当前唯一任务是冻结该提交，不推送、不上云。恢复后先核对
-commit/origin/dirty，再决定是否推送并只运行两个锁定的1 RPS online diagnostic点。
+§1.23已取代上述冻结状态。§1.22的历史34块对账、逐request source attribution、
+物理/逻辑双账、只改变ghost observation/recall age的专用A→B编排、默认热路径隔离及
+1 RPS锁定已提交为`db4ba68`；132项聚焦、199项收集、静态门禁、独立tester和最终auditor
+均通过。当前唯一任务是完成本轮文档提交，把本地`develop`快进到`gzy`后切回`gzy`；
+不推送、不上云。后续只有收到明确任务才运行两个锁定的1 RPS online diagnostic点。
 任一point的commit/dirty、trace/tokenizer/arrival/request/response、资源、完整promotion
-funnel或external source attribution失败立即停止；不得手工单跑B。正式goodput、有效上下文
-搜索、容量、8192、rate/seed/order、完整消融和最终矩阵继续冻结。
+funnel或external source attribution失败立即停止；不得手工单跑B。正式goodput、
+有效上下文搜索、容量、8192、rate/seed/order、完整消融和最终矩阵继续冻结。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新有效No-Go clean worktree和工件为
 `/root/proj21-policy-6e23d96`与

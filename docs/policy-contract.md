@@ -38,7 +38,7 @@ primary admission    CPU replacement     SSD backing/load gate
 | `access_count` | 块真实 ready/touch 后的访问次数；lookup miss 不计 | 可用 |
 | `reuse_count` | 同一内容在已有访问后再次真实 ready/touch | 可用 |
 | `request_seen_count` | 当前活跃owner与已完成owner之和，不按KV group重复计数 | 可用 |
-| `recency_steps` | 当前 scheduler 步减最后真实访问步 | 可用 |
+| `recency_steps` | 当前scheduler步减最后真实访问步；不使用engine-local access counter | 可用 |
 | `is_complete` | 至少一个拥有者完成且当前无活跃请求 | 可用 |
 | `active_request_count` | 当前引用该逻辑 key 的请求数 | 可用 |
 | `shared_prefix_degree` | `max(active_request_count - 1, 0)` | 可用 |
@@ -121,6 +121,9 @@ primary admission    CPU replacement     SSD backing/load gate
    供学习使用的分数权重必须分开记录。年龄衰减只约束对旧驱逐决策的blame；recall当下
    已真实发生的reuse仍是新鲜正反馈。权重衰减为0时允许更新load/keep的reuse奖励，但不得
    更新drop/demote或FTRL的旧驱逐惩罚。
+10. 生产Ghost年龄统一使用scheduler step。专用`local_access`诊断只切换成功eviction的
+    observation和`on_access` recall age；victim scoring、`recency_steps`和探索始终使用
+    scheduler step。该模式只用于同提交A/B证伪历史机制，不得作为新生产策略发布。
 
 当前算法是 Ghost-guided、负熵正则的 multiplicative weights。除非后续给出与实现一致的目标函数和推导，比赛材料不应把它扩大表述为完整 FTRL-Proximal。
 
@@ -146,6 +149,11 @@ run-scoped JSONL 至少包含。汇总consumer兼容可选的`event_count`并按
 - `backing_admission` / `sticky_store_upgrade`：请求级物理成本、升级原因和有界次数。
 - `ssd_backing_deferred`：`foreground_read_priority`、`write_job_budget`、`foreground_request_budget`、`incomplete_kv_group`、`logical_group_byte_budget`或`pressure_episode_budget`。
 - `ssd_store_complete`：包括 `policy_skipped_key_ids`和`resource_skipped_key_ids`，与completed/skipped-existing分开；同时记录durability和SSD阶段耗时。
+- diagnostic-only `external_gpu_load_prepared/completed`：逐request、logical position、
+  完整KV group和`cpu_primary|ssd_promotion`来源；SSD来源必须携带
+  `job_id/flight_generation`。physical-key账用于worker搬运/SSD子集和物理命中，
+  logical-position账只用于prefix coverage，二者不可互推。缺失、重复、来源不一致、
+  计数不闭合或malformed aggregate event令整点funnel无效；`prepared`不计GPU完成。
 
 同步由 `ReqContext` 触发的 decision、access/reuse/ghost-hit、weight update、store fallback、load fallback、`backing_admission` 和 `sticky_store_upgrade` 必须原样记录非空 `request_id`。该字段只用于把稳定 trace request 关联到 phase；不得用 key、时间或“最近请求”推断。异步 SSD 完成/跳过/load result、eviction、urgent backing、feature summary 和 reset 没有唯一请求 owner，必须省略 `request_id` 并保持 aggregate-only；`unassigned_event_count` 因此不等同于失败。
 

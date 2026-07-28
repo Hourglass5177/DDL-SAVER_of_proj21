@@ -35,6 +35,9 @@ AI工具均作为开发辅助使用。只有在团队成员明确授权任务范
 | 2026-07-22数据面与仓库收敛 | 人工确定先完成数据层错误、结构性提优和服务级门禁，暂缓最终矩阵 | Codex主代理调度reader/tester/coder/architect审计主路径、legacy、测试、文档和原生门禁，形成执行计划并实施可复核的收敛 | 团队/Codex复核删除前置条件、受保护边界、完整单元回归和原生最小门禁；未运行的性能结论明确留空 |
 | 2026-07-24主路径收尾 | 人工要求批量完成仓库简化、数据面补强和最终测试准入，不用频繁烟测驱动零碎修改 | Codex主代理调度architect/coder/tester/auditor完成依赖审计、runner职责拆分、identity codec、旧数据面退休和安全故障hook | 每批聚焦验证后统一回归；旧实现只在Git历史保留；最终性能矩阵继续由书面Go/No-Go门槛控制 |
 | 2026-07-24文档收敛 | 人工要求完整更新、压缩和删除过时文档，并为新对话建立可靠入口 | Codex调度reader、architect和独立auditor核对代码、Git与证据，建立`current-status`，压缩progress/analysis/handoff并重写实验指南 | 链接、模块边界、仓库卫生、CLI帮助和diff检查通过；纯文档变化不重复全量系统测试，旧原文由Git保留 |
+| 2026-07-26核心测试重建 | 人工否决旧测试精简结果，要求从生产合同重写不超过200项的核心集合 | Codex按人工指定使用Terra medium重建测试，再由主Agent和独立auditor补正缺失正例、真实异步停止、partial multi-KV-group和executor同步 | 最终核心集合保持低于200项；旧786项只留Git历史，测试计数按提交绑定，不冒充原生资格 |
+| 2026-07-26至28数据层性能诊断 | 人工把吞吐和有效上下文置于首位，要求先测量再做结构优化，并禁止频繁全量安全回归 | Codex调度reader/coder/tester/architect/auditor实现容量/吞吐诊断、force-SSD/store-first门禁、数据链候选和固定A/B，按预锁定阈值淘汰无收益路线 | 多条候选改善物理移动或命中但没有吞吐收益，均保留No-Go；没有用表面指标越级启动最终矩阵 |
+| 2026-07-28至29策略合并与原始事件对账 | 人工要求审计并合入`ljx-policy`、复核其原始结果，再追踪历史多出的34个CPU/非SSD块 | Codex审计策略合同和合并树，下载并对账两份scheduler/worker工件，补逐request/source双账和专用ghost-clock A/B runner；Spark只做机械只读文档漂移扫描 | 高能力reader/tester/auditor复核Spark与工件结论；`db4ba68`本地132项聚焦、199项收集及静态门禁通过，云端A/B未运行且无性能claim |
 
 后续新增记录至少包含日期、使用工具/模型类别、人工任务、AI产出文件或提交、人工复核者、验证命令和未采信内容。阶段表只作公开摘要；含运行细节的证据进入`handoff/`或`docs/progress/`，不得记录凭证和隐藏推理。
 

@@ -174,6 +174,11 @@ online有权重更新只证明学习链活动。`c0c57ce`首次低压力配对�
 后续固定顺序v3校准虽出现可归属物理恢复分叉，但aggregate external token相同且没有
 same-boundary正式正确性、顺序平衡、多seed或SLO边界，仍不能形成收益结论。
 
+`6e23d96`的历史online/LRU点还表明aggregate external总量相同可能掩盖来源构成不同：
+online为104个SSD promotion块加7个CPU-primary块，LRU为111个SSD块。不能从总量推断SSD
+等价。`db4ba68`的ghost-clock pair仅用于验证年龄时钟机制：A=`scheduler`失败时B不得运行；
+即便B恢复历史签名，只要端点没有收益，结论仍是“机制成立、性能No-Go”。
+
 ## 11. Trace与Arrival
 
 固定请求内容不等于固定在线负载。必须同时冻结：
@@ -254,6 +259,6 @@ SAVER牺牲部分I/O换容量并不自动合理：必须证明代价换来了命
 | MLT | storage dtype误判、layout、stream、guard、默认慢路径 |
 | Benchmark | matrix缩进、不同workload、错误命中率、OOM扩展、arrival未冻结 |
 | Trace | 字符prefix、LCP高报、请求ID envelope、同构场景 |
-| 指标 | prepared冒充completed、NaN/Inf、资源窗口拼接、N/A写0 |
+| 指标 | prepared冒充completed、source归属缺失、physical-key/logical-position双账混用、NaN/Inf、资源窗口拼接、N/A写0 |
 
 逐条旧描述和补丁存在Git历史；当前执行只使用本手册和最新代码。

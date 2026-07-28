@@ -3,6 +3,11 @@
 本目录保存仍需逐项审阅的详细分析和原生证据。动态结论先看
 [当前状态](../current-status.md)，稳定阶段概括看[progress](../progress/README.md)。
 
+2026-07-28至29的34块原始事件对账、逐request/source双账和ghost-clock本地候选仍属当前
+细粒度执行证据，统一见[当前状态](../current-status.md)及
+[canonical handoff](../../handoff/gzy/2026-07-24-repository-closeout.md)。云端A/B未运行，
+因此尚未形成新的稳定性能分析报告。
+
 ## 当前详细报告
 
 | 报告 | 作用 | 边界 |
