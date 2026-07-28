@@ -145,12 +145,69 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     assert engine.weights() == before
 
 
+def test_policy_coordinator_exposes_physical_ssd_write_budgets():
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+    )
+    coordinator.update_ssd_stats(
+        {
+            "capacity_bytes": 8192,
+            "used_bytes": 1024,
+            "reserved_bytes": 2048,
+            "pending_jobs": 3,
+            "pending_read_jobs": 1,
+            "pending_write_jobs": 2,
+            "pending_write_bytes": 2048,
+            "max_pending_write_jobs": 2,
+            "max_pending_write_bytes": 4096,
+        }
+    )
+    key = b"k" * 32 + (0).to_bytes(4, "big")
+    signals = coordinator.snapshot(key)
+    assert signals.pending_ssd_read_jobs == 1
+    assert signals.pending_ssd_write_jobs == 2
+    assert signals.pending_ssd_write_bytes == 2048
+    assert signals.max_pending_ssd_write_jobs == 2
+    assert signals.max_pending_ssd_write_bytes == 4096
+
+
 def test_policy_feedback_changes_only_explicitly_observed_key():
     engine = SAVERPolicyEngine()
     cold = engine.predict_reuse(PolicySignals(key="cold"))
     engine.record_feedback("hot", reused=True)
     assert engine.predict_reuse(PolicySignals(key="hot")) > cold
     assert engine.predict_reuse(PolicySignals(key="cold")) == cold
+
+
+def test_lru_coordinator_does_not_learn_from_physical_action_results():
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        policy_mode="lru",
+    )
+    key = b"k" * 32 + (0).to_bytes(4, "big")
+    before = coordinator.engine.weights()
+    coordinator.mark_load_result([key], success=False)
+    coordinator.mark_ssd_result(key, success=False)
+    coordinator.mark_ssd_skipped(key, reason="write_backpressure")
+    assert coordinator.engine.weights() == before
+    assert coordinator.engine.action_outcomes() == {
+        "load": {
+            "successes": 0,
+            "failures": 0,
+            "resource_skips": 0,
+            "samples": 0,
+            "adverse_rate": 0.0,
+        },
+        "store": {
+            "successes": 0,
+            "failures": 0,
+            "resource_skips": 0,
+            "samples": 0,
+            "adverse_rate": 0.0,
+        },
+    }
 
 
 def test_capacity_force_ssd_backing_is_explicit_and_auditable():

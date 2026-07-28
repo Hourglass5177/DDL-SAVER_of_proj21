@@ -257,6 +257,8 @@ class SAVERPolicyCoordinator:
         self._pending_ssd_read_jobs: int | None = None
         self._pending_ssd_write_jobs: int | None = None
         self._pending_ssd_write_bytes: int | None = None
+        self._max_pending_ssd_write_jobs: int | None = None
+        self._max_pending_ssd_write_bytes: int | None = None
         self._ssd_store_cost_us: float | None = None
         self._ssd_load_cost_us: float | None = None
         self._recompute_profiles: dict[str, _RecomputeProfile] = {}
@@ -490,12 +492,18 @@ class SAVERPolicyCoordinator:
         state.access_count += 1
         state.last_access_step = self._step
         ghost_hit = self.eviction_engine.on_access(key, self._meta(state))
+        ghost_feedback_weight = (
+            self.eviction_engine.ghosts.last_feedback_weight
+            if ghost_hit
+            else 0.0
+        )
         effective_reuse = reused or ghost_hit
         state.reuse_count += int(effective_reuse)
         self.engine.record_feedback(
             self.key_text(key),
             reused=effective_reuse,
             ghost_hit=ghost_hit,
+            ghost_feedback_weight=ghost_feedback_weight,
         )
         after = self._weight_snapshot() if ghost_hit else None
         feedback_fields: dict[str, Any] = {
@@ -506,6 +514,7 @@ class SAVERPolicyCoordinator:
                 else ("reuse" if effective_reuse else "access")
             ),
             "success": True,
+            "ghost_feedback_weight": ghost_feedback_weight,
         }
         if request_id:
             feedback_fields["request_id"] = request_id
@@ -573,6 +582,16 @@ class SAVERPolicyCoordinator:
         self._pending_ssd_write_bytes = int(
             stats.get("pending_write_bytes", 0) or 0
         )
+        self._max_pending_ssd_write_jobs = (
+            int(stats["max_pending_write_jobs"])
+            if stats.get("max_pending_write_jobs") is not None
+            else None
+        )
+        self._max_pending_ssd_write_bytes = (
+            int(stats["max_pending_write_bytes"])
+            if stats.get("max_pending_write_bytes") is not None
+            else None
+        )
 
     def record_ssd_latency(
         self,
@@ -633,6 +652,8 @@ class SAVERPolicyCoordinator:
             pending_ssd_read_jobs=self._pending_ssd_read_jobs,
             pending_ssd_write_jobs=self._pending_ssd_write_jobs,
             pending_ssd_write_bytes=self._pending_ssd_write_bytes,
+            max_pending_ssd_write_jobs=self._max_pending_ssd_write_jobs,
+            max_pending_ssd_write_bytes=self._max_pending_ssd_write_bytes,
             ssd_store_cost_us=self._ssd_store_cost_us,
             recompute_cost_us=recompute_cost_us,
             load_cost_us=(
@@ -767,6 +788,8 @@ class SAVERPolicyCoordinator:
             "pending_ssd_read_jobs": self._pending_ssd_read_jobs,
             "pending_ssd_write_jobs": self._pending_ssd_write_jobs,
             "pending_ssd_write_bytes": self._pending_ssd_write_bytes,
+            "max_pending_ssd_write_jobs": self._max_pending_ssd_write_jobs,
+            "max_pending_ssd_write_bytes": self._max_pending_ssd_write_bytes,
             "ssd_store_cost_us": self._ssd_store_cost_us,
             "recompute_cost_us": None,
             "load_cost_us": self._ssd_load_cost_us,
@@ -1206,6 +1229,10 @@ class SAVERPolicyCoordinator:
             state.ssd_backing_attempts += 1
         state.last_action = "ssd_store"
         state.last_action_success = bool(success)
+        if self.learning_enabled:
+            outcome_feedback = getattr(self.engine, "record_action_outcome", None)
+            if callable(outcome_feedback):
+                outcome_feedback("store", success=bool(success))
         self._refresh_backing_reserve_key(key, state)
 
     def mark_ssd_skipped(self, key: OffloadKey, *, reason: str) -> None:
@@ -1215,6 +1242,14 @@ class SAVERPolicyCoordinator:
         state.ssd_backing_attempts += 1
         state.last_action = "ssd_store_skipped"
         state.last_action_success = True
+        if self.learning_enabled:
+            outcome_feedback = getattr(self.engine, "record_action_outcome", None)
+            if callable(outcome_feedback):
+                outcome_feedback(
+                    "store",
+                    success=False,
+                    resource_skipped=True,
+                )
         self._refresh_backing_reserve_key(key, state)
         if self.learning_enabled:
             self._record(
@@ -1232,7 +1267,8 @@ class SAVERPolicyCoordinator:
         self._refresh_backing_reserve_key(key, state)
 
     def mark_load_result(self, keys: Iterable[OffloadKey], *, success: bool) -> None:
-        for key in keys:
+        key_list = list(keys)
+        for key in key_list:
             state = self._state(key)
             state.last_action = "load"
             state.last_action_success = bool(success)
@@ -1243,6 +1279,10 @@ class SAVERPolicyCoordinator:
                     feedback="load_result",
                     success=bool(success),
                 )
+        if key_list and self.learning_enabled:
+            outcome_feedback = getattr(self.engine, "record_action_outcome", None)
+            if callable(outcome_feedback):
+                outcome_feedback("load", success=bool(success))
 
     def mark_ssd_absent(self, key: OffloadKey) -> None:
         state = self._state(key)
@@ -1344,6 +1384,9 @@ class SAVERPolicyCoordinator:
         self._inflight_cpu_backing_keys.clear()
         self._recompute_profiles.clear()
         self._feature_stats.clear()
+        reset_key_history = getattr(self.engine, "reset_key_history", None)
+        if callable(reset_key_history):
+            reset_key_history()
         if self.eviction_engine is not None:
             self.eviction_engine.ghosts.clear()
 
@@ -1391,6 +1434,8 @@ class SAVERPolicyCoordinator:
             "pending_ssd_read_jobs",
             "pending_ssd_write_jobs",
             "pending_ssd_write_bytes",
+            "max_pending_ssd_write_jobs",
+            "max_pending_ssd_write_bytes",
             "ssd_store_cost_us",
             "recompute_cost_us",
             "load_cost_us",
@@ -1436,6 +1481,8 @@ class SAVERPolicyCoordinator:
                 "pending_ssd_read_jobs",
                 "pending_ssd_write_jobs",
                 "pending_ssd_write_bytes",
+                "max_pending_ssd_write_jobs",
+                "max_pending_ssd_write_bytes",
                 "ssd_store_cost_us",
                 "recompute_cost_us",
                 "load_cost_us",

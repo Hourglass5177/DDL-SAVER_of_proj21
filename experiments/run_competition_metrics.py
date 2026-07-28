@@ -25,7 +25,7 @@ import time
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Collection
 
 REPO = Path(__file__).resolve().parents[1]
 if str(REPO) not in sys.path:
@@ -1748,7 +1748,7 @@ def _build_vllm_bench_command(
     trace_manifest = getattr(args, "_trace_manifest", {}) or {}
     if trace_path:
         trace_file = Path(trace_path)
-        return [
+        command = [
             sys.executable,
             str(REPO / "experiments" / "replay_adaptive_trace.py"),
             "--base-url",
@@ -1772,6 +1772,19 @@ def _build_vllm_bench_command(
             "--output",
             str(run_dir / "vllm-result.json"),
         ]
+        profile = getattr(args, "_saver_recompute_profile", None)
+        if mode == "saver-offload" and profile:
+            command.extend(
+                [
+                    "--kv-transfer-params-json",
+                    json.dumps(
+                        profile,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ),
+                ]
+            )
+        return command
 
     cli_prefix = [vllm_cli] if isinstance(vllm_cli, str) else list(vllm_cli)
     command = [
@@ -1904,6 +1917,30 @@ def _derive_recompute_profile(
         "median_ttft_us": statistics.median(ttfts) * 1_000_000.0,
     }
     return profile, evidence
+
+
+def _needs_recompute_calibration(
+    args: argparse.Namespace,
+    modes: Collection[str],
+    *,
+    profile_available: bool,
+) -> bool:
+    """Return whether this run must measure a real cold-prefill profile.
+
+    A fixed online/LRU connectivity pair is itself a policy calibration: both
+    points need the same observed recompute cost so cost-aware decisions do
+    not silently collapse to the ``cost_unavailable`` compatibility path.
+    Other connectivity checks remain lightweight.
+    """
+    return (
+        not profile_available
+        and args.phase in {"throughput", "all"}
+        and "saver-offload" in modes
+        and (
+            not args.connectivity_only
+            or bool(getattr(args, "saver_policy_pair", False))
+        )
+    )
 
 
 def _build_recompute_calibration_command(
@@ -4375,11 +4412,10 @@ def main() -> None:
             "saver_recompute_source": "explicit_measured_cold_ttft",
         }
     recompute_calibration = None
-    if (
-        not args.connectivity_only
-        and args.phase in {"throughput", "all"}
-        and "saver-offload" in modes
-        and recompute_profile is None
+    if _needs_recompute_calibration(
+        args,
+        modes,
+        profile_available=recompute_profile is not None,
     ):
         expected_commit = next(iter({gate["commit"] for gate in gates.values()}), None)
         recompute_profile, recompute_calibration = _run_recompute_calibration(

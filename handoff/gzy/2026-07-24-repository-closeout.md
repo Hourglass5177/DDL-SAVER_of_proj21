@@ -1848,3 +1848,68 @@ candidate：
 - 尚未提交、推送或上云；尚无性能提升结论。下一步仅在最终auditor复审通过后提交推送并跑
   唯一一次8 RPS shadow。
 - 最终独立auditor复审无阻断：允许提交推送与单次locked shadow；仍不构成性能claim。
+
+## 2026-07-28 recall key学习惩罚、ghost/FTRL衰减与实际成本profile
+
+Scope为策略层内部学习与实验编排，不修改payload、索引、ref count、异步movement状态或
+完整块协议。本地目标分支为`ljx-policy`，起点`96e3928`，当前为保留既有P0修改的dirty
+工作树；未提交、未推送。云端原仓库`/root/proj21`及其未知修改未触碰，验证使用隔离的
+detached工作树。隔离验证提交为`a40e1058`，修复exact-trace profile注入后为
+`af97e2b`，两者均未推送。
+
+实现与契约：
+
+- `GhostTracker`只接收正的有限贡献，top-K按贡献归一化分配blame，并按观测步数以默认
+  64步半衰期衰减；一次物理ghost事件的总学习权重不超过1，物理事件计数不随分数权重膨胀。
+- `FTRLLearner`接收分数loss，并在每次更新时以默认1%向position group冷启动先验恢复，
+  避免旧ghost惩罚永久固化；数值路径增加最小权重和指数边界。
+- `PolicyEngine`按分数反馈记录有界content ghost历史；coordinator把
+  `ghost_feedback_weight`送入学习并发布telemetry。
+- policy-pair connectivity强制先做同上下文native/no-APC重算校准。fixed-trace replay
+  新增`--kv-transfer-params-json`，并把同一实际成本profile注入每个Online/LRU请求。
+- `docs/policy-contract.md`已同步归一化blame、衰减、先验恢复和实际成本profile要求。
+
+验证：
+
+- 云端聚焦runner/metrics：`81 passed`。
+- 云端最终完整命令：
+  `/root/miniconda3/envs/proj21-vllm/bin/python -m pytest tests/test_saver -q`，
+  结果`167 passed in 11.37s`。
+- 本地`compileall`、module boundaries、repository hygiene和`git diff --check`通过；
+  本地环境缺少numpy/torch，因此没有用本地pytest替代云端结果。
+
+固定trace工件：
+
+- trace：
+  `/root/proj21-v3-low-pressure-db87c70/requests.jsonl`，SHA256
+  `30295e863a41ee63014524fcbd58296346f1fb5eed7da11e31636b7f79d60b45`；
+  480请求、4096 tokens、1 RPS、seed 42。
+- 最终工件：
+  `/root/autodl-tmp/proj21-policy-pair-recall-af97e2b-r2`；control为
+  `/root/autodl-tmp/proj21-policy-pair-recall-af97e2b-control`。
+- `competition_metrics.json` SHA256：
+  `0152591ffb8494a32ab74549d78266725a8dffe3f4cf212cb299df5b9c8d2511`；
+  `sha256sum -c MANIFEST.sha256`通过。
+- 实测重算profile为`311078.974977 us / 4096 tokens`，来源
+  `native_no_apc_same_context_median`，5个样本。Online/LRU都记录480次
+  `recompute_profile_observed`，44次load决策均取得重算成本。
+
+结果与证据边界：
+
+- Online的287次ghost更新权重全部小于1：min `0.0865`、mean `0.2343`、
+  p50 `0.2293`、p95 `0.3898`、max `0.4343`，证明归一化与衰减进入真实路径。
+- 两点均480/480完成、零错误、measurement/arrival/SLO门禁通过。Online TTFT
+  mean/p95/p99为`213.710/371.150/415.227 ms`，LRU为
+  `196.594/351.425/388.577 ms`；recall阶段Online仍更差。
+- 同一个`learn/recall_probe`请求上，Online物理恢复101块/1616 tokens，LRU恢复
+  111块/1776 tokens；Online缺少连续逻辑位置62--71。Online相对LRU的SSD恢复token
+  少9.01%，而TTFT mean/p95/p99分别差8.71%/5.61%/6.86%。
+- 实际成本门禁已生效：Online load理由为2次`external_kv_beneficial`、41次
+  `load_not_cheaper`、1次`load_not_cheaper_after_outcome_penalty`；LRU为2次接受、
+  42次`load_not_cheaper`。
+- 因此本轮结论是机制与profile plumbing完成、功能门禁通过，但策略性能严格`No-Go`。
+  本次只有单一运行顺序、connectivity配置且未要求same-boundary payload reference，
+  不构成收益、因果归因或正式benchmark claim。
+
+当前下一步不是继续调参。若要推进收益，应先用同一trace做顺序平衡/多seed，并解释
+Online为何淘汰位置62--71；在此之前不得把aggregate external hit或旧run对比写成SSD收益。

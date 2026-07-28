@@ -107,6 +107,11 @@ async def _stream_completion(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    kv_transfer_params = request.get("kv_transfer_params")
+    if kv_transfer_params is not None:
+        if not isinstance(kv_transfer_params, dict):
+            raise TypeError("kv_transfer_params must be a dictionary")
+        body["kv_transfer_params"] = dict(kv_transfer_params)
     try:
         # ``ClientSession.post`` starts the HTTP request while entering its
         # async context.  Timestamp immediately before that transition so the
@@ -321,11 +326,18 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
             await semaphore.acquire()
             semaphore_acquired_at = time.monotonic()
             try:
+                request = requests[index]
+                kv_transfer_params = getattr(args, "kv_transfer_params", None)
+                if kv_transfer_params is not None:
+                    request = {
+                        **request,
+                        "kv_transfer_params": kv_transfer_params,
+                    }
                 result = await _stream_completion(
                     session,
                     url=f"{args.base_url.rstrip('/')}/v1/completions",
                     model=args.model,
-                    request=requests[index],
+                    request=request,
                 )
             finally:
                 semaphore.release()
@@ -561,6 +573,13 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--ttft-slo-ms", type=float, required=True)
     parser.add_argument("--e2e-slo-ms", type=float, required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument(
+        "--kv-transfer-params-json",
+        help=(
+            "JSON object copied into every request's kv_transfer_params; "
+            "used to share one measured policy cost profile across a trace"
+        ),
+    )
     parser.add_argument("--timeout-s", type=float, default=600.0)
     parser.add_argument(
         "--warmup-requests",
@@ -582,6 +601,15 @@ def _parse_args() -> argparse.Namespace:
         parser.error("rate, prompt count and concurrency must be positive")
     if args.warmup_requests >= args.num_prompts:
         parser.error("--warmup-requests must be smaller than --num-prompts")
+    args.kv_transfer_params = None
+    if args.kv_transfer_params_json is not None:
+        try:
+            value = json.loads(args.kv_transfer_params_json)
+        except json.JSONDecodeError as exc:
+            parser.error(f"--kv-transfer-params-json is invalid JSON: {exc}")
+        if not isinstance(value, dict):
+            parser.error("--kv-transfer-params-json must decode to an object")
+        args.kv_transfer_params = value
     return args
 
 
