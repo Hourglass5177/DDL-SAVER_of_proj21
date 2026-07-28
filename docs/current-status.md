@@ -1129,6 +1129,14 @@ scheduler metrics
 仍有vLLM内部force-kill一个remaining process和一个`resource_tracker` semaphore warning，
 只记录cleanup caveat，不据此声称OS级绝对零残留或SAVER泄漏。
 
+用户随后明确要求“继续测试”，构成对上述调用错误的一次性补跑书面Go。该Go只允许在新的
+clean detached worktree补上`--saver-promotion-shadow`，以§1.18锁定的同一Qwen3-4B、
+trace SHA、80请求、4096/1 tokens、8 RPS、CPU 0.25 GiB、SSD 4 GiB、MLT off、
+adaptive/deferred、promotion owner 2和同一recompute标尺运行一次。执行前必须由独立
+tester对完整CLI合同给出PASS；本次若仍有shadow required、diagnostic metrics、funnel、
+身份、arrival、输出、资源、逐key因果或引用收敛失败，立即停止且不得第三次重跑。正式
+goodput、容量、8192、seed、顺序平衡、完整消融和最终矩阵继续冻结。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：

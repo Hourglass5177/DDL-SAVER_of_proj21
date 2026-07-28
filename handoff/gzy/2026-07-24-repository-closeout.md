@@ -2052,3 +2052,12 @@ auditor：PASS / NO-BLOCK
 - 当前唯一任务：按单次运行停止条件冻结该`invalid/no-claim`工件和未取得原生性能资格的
   `56ac237`候选；不得补跑、换rate/seed/阈值或进入正式goodput、容量、8192、顺序平衡、
   完整消融及最终矩阵。等待新的明确数据层任务。
+
+### 2026-07-28 用户授权一次正确shadow补跑
+
+- 用户在收到调用错误说明后明确要求“继续测试”，解除“不得补跑”仅限一次。
+- 当前唯一任务：由tester先只读复核完整CLI，然后在新的clean detached worktree显式加入
+  `--saver-promotion-shadow`，只运行一次与`7a468c4`有效shadow相同的锁定8 RPS合同。
+- 任一专用shadow、diagnostic metrics、funnel、身份、arrival、输出、资源、逐key因果或
+  引用收敛失败立即停止；不得第三次运行。正式goodput、容量、8192、seed、顺序平衡、
+  完整消融和最终矩阵仍冻结。
