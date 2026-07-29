@@ -1,0 +1,578 @@
+"""CPU replacement replay over policy-independent logical access events."""
+
+from __future__ import annotations
+
+import math
+import time
+from collections import OrderedDict, defaultdict
+from dataclasses import dataclass, field
+from typing import Any, Mapping, Protocol, Sequence
+
+from .contracts import (
+    DECISION_TRACE_SCHEMA_VERSION,
+    ContractError,
+    sha256_json,
+    validate_access_event,
+    validate_decision_trace,
+    validate_oracle_label,
+)
+
+
+FULL_RESIDENT = "logical_full_resident"
+PRODUCTION_BOUNDED = "logical_production_bounded"
+REFERENCE_SNAPSHOT = "reference_snapshot"
+_LOGICAL_REPLAY_MODES = frozenset({FULL_RESIDENT, PRODUCTION_BOUNDED})
+
+
+class ReplayError(ContractError):
+    """Raised for a replay result that cannot be made faithful and safe."""
+
+
+@dataclass(frozen=True)
+class AccessEvent:
+    event_seq: int
+    request_id: str
+    arrival_offset_us: int
+    logical_content_id: str
+    token_start: int
+    token_count: int
+    expected_group_indices: tuple[int, ...]
+    logical_bytes: int
+    metadata: Mapping[str, Any]
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> "AccessEvent":
+        validate_access_event(row)
+        return cls(
+            event_seq=int(row["event_seq"]),
+            request_id=str(row["request_id"]),
+            arrival_offset_us=int(row["arrival_offset_us"]),
+            logical_content_id=str(row["logical_content_id"]),
+            token_start=int(row["token_start"]),
+            token_count=int(row["token_count"]),
+            expected_group_indices=tuple(int(value) for value in row["expected_group_indices"]),
+            logical_bytes=int(row["logical_bytes"]),
+            metadata=dict(row["metadata"]),
+        )
+
+    def policy_visible(self) -> "PolicyAccessEvent":
+        """Return the deliberately smaller online-policy input surface.
+
+        Scenario, state, session, tenant and prefix-lineage labels remain in
+        the artifact for analysis only; a policy cannot discover them through
+        this object.
+        """
+        return PolicyAccessEvent(
+            event_seq=self.event_seq,
+            arrival_offset_us=self.arrival_offset_us,
+            logical_content_id=self.logical_content_id,
+            token_start=self.token_start,
+            token_count=self.token_count,
+            expected_group_indices=self.expected_group_indices,
+            logical_bytes=self.logical_bytes,
+        )
+
+
+@dataclass(frozen=True)
+class PolicyAccessEvent:
+    """Safe event passed to policy adapters; it intentionally has no metadata."""
+
+    event_seq: int
+    arrival_offset_us: int
+    logical_content_id: str
+    token_start: int
+    token_count: int
+    expected_group_indices: tuple[int, ...]
+    logical_bytes: int
+
+
+@dataclass(frozen=True)
+class ResidentCandidate:
+    """A safe, complete logical cache unit visible to an eviction policy."""
+
+    logical_content_id: str
+    logical_bytes: int
+    token_count: int
+    expected_group_indices: tuple[int, ...]
+    last_access_event_seq: int
+    access_count: int
+
+
+@dataclass(frozen=True)
+class EvictionContext:
+    """Policy input.  It contains no physical source, refcount, or future data."""
+
+    decision_seq: int
+    event_seq: int
+    required_free_bytes: int
+    resident_set_hash: str
+    candidates: tuple[ResidentCandidate, ...]
+    candidate_window_truncated: bool
+
+
+@dataclass(frozen=True)
+class VictimDecision:
+    logical_content_ids: tuple[str, ...]
+    candidate_scores: Mapping[str, float | int | None] = field(default_factory=dict)
+    reason: str = ""
+    policy_state_digest: str | None = None
+
+
+@dataclass(frozen=True)
+class ReplayFeedback:
+    event_seq: int
+    action: str
+    success: bool
+    logical_content_ids: tuple[str, ...]
+    fallback_reason: str | None = None
+
+
+class EvictionPolicy(Protocol):
+    """The only normal policy surface supplied by the offline replay engine."""
+
+    policy_id: str
+    is_oracle_policy: bool
+
+    def on_access(self, event: PolicyAccessEvent) -> None: ...
+
+    def select_victims(self, context: EvictionContext) -> VictimDecision: ...
+
+    def on_feedback(self, feedback: ReplayFeedback) -> None: ...
+
+
+class _BasePolicy:
+    is_oracle_policy = False
+    fail_closed = False
+
+    def on_access(self, event: PolicyAccessEvent) -> None:
+        del event
+
+    def on_feedback(self, feedback: ReplayFeedback) -> None:
+        del feedback
+
+
+class LRUPolicy(_BasePolicy):
+    """Deterministic reference policy: candidate order is oldest to newest."""
+
+    policy_id = "lru-reference.v1"
+
+    def select_victims(self, context: EvictionContext) -> VictimDecision:
+        selected: list[str] = []
+        released = 0
+        for candidate in context.candidates:
+            selected.append(candidate.logical_content_id)
+            released += candidate.logical_bytes
+            if released >= context.required_free_bytes:
+                break
+        return VictimDecision(tuple(selected), reason="lru_oldest_first")
+
+
+class BeladyPolicy(_BasePolicy):
+    """Explicit oracle-only upper-bound policy.
+
+    It is never constructed by a normal policy adapter.  The caller must pass
+    validated sidecar rows and opt into ``allow_oracle_policy`` in replay.
+    """
+
+    policy_id = "belady-oracle.v1"
+    is_oracle_policy = True
+
+    def __init__(self, future_positions: Mapping[str, Sequence[int]]) -> None:
+        normalized: dict[str, tuple[int, ...]] = {}
+        for content_id, positions in future_positions.items():
+            values = tuple(int(position) for position in positions)
+            if values != tuple(sorted(set(values))):
+                raise ReplayError("Belady future positions must be sorted and unique")
+            normalized[str(content_id)] = values
+        self._future_positions = normalized
+
+    @classmethod
+    def from_oracle_rows(cls, rows: Sequence[Mapping[str, Any]]) -> "BeladyPolicy":
+        positions: dict[str, list[int]] = defaultdict(list)
+        for row in rows:
+            validate_oracle_label(row)
+            positions[str(row["logical_content_id"])].append(int(row["event_seq"]))
+        return cls(positions)
+
+    def _next_use_after(self, content_id: str, event_seq: int) -> int | None:
+        for position in self._future_positions.get(content_id, ()):  # small offline traces
+            if position > event_seq:
+                return position
+        return None
+
+    def select_victims(self, context: EvictionContext) -> VictimDecision:
+        ranked = sorted(
+            context.candidates,
+            key=lambda candidate: (
+                -(
+                    self._next_use_after(candidate.logical_content_id, context.event_seq)
+                    if self._next_use_after(candidate.logical_content_id, context.event_seq) is not None
+                    else math.inf
+                ),
+                candidate.logical_content_id,
+            ),
+        )
+        selected: list[str] = []
+        scores: dict[str, float | int | None] = {}
+        released = 0
+        for candidate in ranked:
+            next_use = self._next_use_after(candidate.logical_content_id, context.event_seq)
+            scores[candidate.logical_content_id] = next_use
+            selected.append(candidate.logical_content_id)
+            released += candidate.logical_bytes
+            if released >= context.required_free_bytes:
+                break
+        return VictimDecision(
+            tuple(selected),
+            candidate_scores=scores,
+            reason="belady_farthest_next_use",
+        )
+
+
+class CurrentSAVERSnapshotPolicy(_BasePolicy):
+    """Fail-closed adapter for a recorded native diagnostic decision trace.
+
+    Production SAVER cannot be replayed from logical demand alone: its resident
+    safety, backing state, protected/ref counts and scheduler clock are runtime
+    state.  This adapter therefore accepts only an exact snapshot contract and
+    rejects any mismatch instead of attempting to reconstruct that state.
+    """
+
+    policy_id = "current-saver-snapshot.v1"
+    fail_closed = True
+
+    def __init__(self, decisions: Sequence[Mapping[str, Any]]) -> None:
+        del decisions
+        raise ReplayError(
+            "current SAVER adapter is intentionally unavailable until a normalized native "
+            "reference snapshot includes resident/candidate, protected/ref, backing and "
+            "GPU-completion state; decision rows alone are insufficient"
+        )
+
+    def select_victims(self, context: EvictionContext) -> VictimDecision:
+        del context
+        raise ReplayError(
+            "current SAVER snapshot adapter requires a not-yet-frozen complete native snapshot"
+        )
+
+
+@dataclass(frozen=True)
+class ReplayConfig:
+    capacity_bytes: int
+    mode: str = FULL_RESIDENT
+    allow_oracle_policy: bool = False
+
+    def __post_init__(self) -> None:
+        if isinstance(self.capacity_bytes, bool) or int(self.capacity_bytes) <= 0:
+            raise ReplayError("capacity_bytes must be positive")
+        if self.mode not in _LOGICAL_REPLAY_MODES:
+            raise ReplayError(
+                "rolling logical replay supports logical_full_resident or "
+                "logical_production_bounded only"
+            )
+
+
+@dataclass
+class _ResidentBlock:
+    logical_content_id: str
+    logical_bytes: int
+    token_count: int
+    expected_group_indices: tuple[int, ...]
+    last_access_event_seq: int
+    access_count: int
+
+    def as_candidate(self) -> ResidentCandidate:
+        return ResidentCandidate(
+            logical_content_id=self.logical_content_id,
+            logical_bytes=self.logical_bytes,
+            token_count=self.token_count,
+            expected_group_indices=self.expected_group_indices,
+            last_access_event_seq=self.last_access_event_seq,
+            access_count=self.access_count,
+        )
+
+
+@dataclass(frozen=True)
+class ReplayResult:
+    decision_rows: tuple[dict[str, Any], ...]
+    summary: Mapping[str, int | str]
+
+
+def decision_semantic_sha256(
+    decision_rows: Sequence[Mapping[str, Any]],
+) -> str:
+    """Hash deterministic decision semantics while excluding wall-clock cost."""
+    validate_decision_trace(decision_rows)
+    return sha256_json(
+        [
+            {
+                key: value
+                for key, value in row.items()
+                if key != "decision_cpu_ns"
+            }
+            for row in decision_rows
+        ]
+    )
+
+
+def _resident_hash(resident: "OrderedDict[str, _ResidentBlock]") -> str:
+    return sha256_json(
+        [
+            {
+                "logical_content_id": block.logical_content_id,
+                "logical_bytes": block.logical_bytes,
+                "last_access_event_seq": block.last_access_event_seq,
+                "access_count": block.access_count,
+            }
+            for block in resident.values()
+        ]
+    )
+
+
+def _minimum_victim_count(candidates: Sequence[_ResidentBlock], required_free_bytes: int) -> int:
+    released = 0
+    for index, candidate in enumerate(candidates, start=1):
+        released += candidate.logical_bytes
+        if released >= required_free_bytes:
+            return index
+    raise ReplayError("safe logical resident set cannot satisfy required capacity")
+
+
+def _lru_fallback(candidates: Sequence[ResidentCandidate], required_free_bytes: int) -> tuple[str, ...]:
+    selected: list[str] = []
+    released = 0
+    for candidate in candidates:
+        selected.append(candidate.logical_content_id)
+        released += candidate.logical_bytes
+        if released >= required_free_bytes:
+            return tuple(selected)
+    raise ReplayError("LRU fallback cannot free required bytes")
+
+
+def _validated_selection(
+    decision: VictimDecision,
+    candidates: Sequence[ResidentCandidate],
+    required_free_bytes: int,
+) -> tuple[tuple[str, ...], str | None]:
+    candidate_by_id = {candidate.logical_content_id: candidate for candidate in candidates}
+    selected = tuple(decision.logical_content_ids)
+    valid = (
+        bool(selected)
+        and len(selected) == len(set(selected))
+        and all(content_id in candidate_by_id for content_id in selected)
+        and sum(candidate_by_id[content_id].logical_bytes for content_id in selected)
+        >= required_free_bytes
+    )
+    if valid:
+        return selected, None
+    return _lru_fallback(candidates, required_free_bytes), "invalid_or_insufficient_policy_selection"
+
+
+def replay_access_stream(
+    access_rows: Sequence[Mapping[str, Any]],
+    *,
+    policy: EvictionPolicy,
+    config: ReplayConfig,
+) -> ReplayResult:
+    """Run one logical CPU replacement counterfactual.
+
+    The replay intentionally has no concept of SSD, promotion source, payload,
+    active refs, physical slots, request finish timing or asynchronous state.
+    Runtime-fidelity validation belongs to ``CurrentSAVERSnapshotPolicy`` and
+    physical reconciliation, not to this counterfactual.
+    """
+    if policy.is_oracle_policy and not config.allow_oracle_policy:
+        raise ReplayError("oracle policies require allow_oracle_policy=True")
+    events = [AccessEvent.from_row(row) for row in access_rows]
+    for expected, event in enumerate(events):
+        if event.event_seq != expected:
+            raise ReplayError("access event_seq must be contiguous from zero")
+        if event.logical_bytes > config.capacity_bytes:
+            raise ReplayError(
+                f"event {event.event_seq} logical block exceeds CPU replay capacity"
+            )
+    resident: OrderedDict[str, _ResidentBlock] = OrderedDict()
+    used_bytes = 0
+    decision_rows: list[dict[str, Any]] = []
+    hits = 0
+    misses = 0
+    hit_tokens = 0
+    miss_tokens = 0
+    evicted_bytes = 0
+    decision_seq = 0
+    for event in events:
+        existing = resident.get(event.logical_content_id)
+        if existing is not None:
+            if (
+                existing.logical_bytes != event.logical_bytes
+                or existing.expected_group_indices != event.expected_group_indices
+                or existing.token_count != event.token_count
+            ):
+                raise ReplayError("one logical_content_id changes complete-group geometry")
+            existing.last_access_event_seq = event.event_seq
+            existing.access_count += 1
+            resident.move_to_end(event.logical_content_id)
+            hits += 1
+            hit_tokens += event.token_count
+            policy.on_access(event.policy_visible())
+            policy.on_feedback(
+                ReplayFeedback(event.event_seq, "hit", True, (event.logical_content_id,))
+            )
+            continue
+
+        misses += 1
+        miss_tokens += event.token_count
+        policy.on_access(event.policy_visible())
+        required_free_bytes = max(0, used_bytes + event.logical_bytes - config.capacity_bytes)
+        if required_free_bytes:
+            all_residents = list(resident.values())
+            required_count = _minimum_victim_count(all_residents, required_free_bytes)
+            if config.mode == FULL_RESIDENT:
+                window = all_residents
+                truncated = False
+            else:
+                group_counts = {len(block.expected_group_indices) for block in all_residents}
+                if len(group_counts) != 1:
+                    raise ReplayError(
+                        "production candidate-window replay requires one frozen KV-group count"
+                    )
+                group_count = next(iter(group_counts))
+                row_bytes = event.logical_bytes // len(event.expected_group_indices)
+                if row_bytes * len(event.expected_group_indices) != event.logical_bytes:
+                    raise ReplayError("logical block bytes are not divisible by frozen KV-group count")
+                physical_required = math.ceil(required_free_bytes / row_bytes)
+                physical_candidate_limit = max(64, 4 * physical_required)
+                logical_candidate_limit = physical_candidate_limit // group_count
+                if logical_candidate_limit <= 0:
+                    raise ReplayError("physical candidate window cannot contain one complete logical KV group")
+                window = all_residents[:logical_candidate_limit]
+                truncated = len(all_residents) > len(window)
+                if sum(block.logical_bytes for block in window) < required_free_bytes:
+                    raise ReplayError(
+                        "production physical-key candidate window cannot free required bytes; "
+                        "do not silently widen it in a fidelity replay"
+                    )
+            candidates = tuple(block.as_candidate() for block in window)
+            context = EvictionContext(
+                decision_seq=decision_seq,
+                event_seq=event.event_seq,
+                required_free_bytes=required_free_bytes,
+                resident_set_hash=_resident_hash(resident),
+                candidates=candidates,
+                candidate_window_truncated=truncated,
+            )
+            started_ns = time.perf_counter_ns()
+            try:
+                policy_decision = policy.select_victims(context)
+                if not isinstance(policy_decision, VictimDecision):
+                    raise ReplayError("policy did not return VictimDecision")
+                selected, fallback_reason = _validated_selection(
+                    policy_decision, candidates, required_free_bytes
+                )
+            except Exception as exc:
+                if bool(getattr(policy, "fail_closed", False)):
+                    raise ReplayError(
+                        f"fail-closed policy adapter cannot reproduce decision {decision_seq}: "
+                        f"{type(exc).__name__}"
+                    ) from exc
+                selected = _lru_fallback(candidates, required_free_bytes)
+                fallback_reason = f"policy_error:{type(exc).__name__}"
+                policy_decision = VictimDecision((), reason="")
+            decision_cpu_ns = time.perf_counter_ns() - started_ns
+            for content_id in selected:
+                block = resident.pop(content_id)
+                used_bytes -= block.logical_bytes
+                evicted_bytes += block.logical_bytes
+            row = {
+                "schema_version": DECISION_TRACE_SCHEMA_VERSION,
+                "decision_seq": decision_seq,
+                "event_seq": event.event_seq,
+                "policy_id": str(policy.policy_id),
+                "replay_mode": config.mode,
+                "required_free_bytes": required_free_bytes,
+                "resident_set_hash": context.resident_set_hash,
+                "eligible_candidate_count": len(all_residents),
+                "candidate_window_ids": [candidate.logical_content_id for candidate in candidates],
+                "candidate_rows": [
+                    {
+                        "logical_content_id": candidate.logical_content_id,
+                        "logical_bytes": candidate.logical_bytes,
+                        "token_count": candidate.token_count,
+                        "expected_group_indices": list(
+                            candidate.expected_group_indices
+                        ),
+                        "last_access_event_seq": candidate.last_access_event_seq,
+                        "access_count": candidate.access_count,
+                    }
+                    for candidate in candidates
+                ],
+                "candidate_window_hash": sha256_json(
+                    [candidate.logical_content_id for candidate in candidates]
+                ),
+                "candidate_window_truncated": truncated,
+                "selected_logical_ids": list(selected),
+                "candidate_scores": {
+                    str(key): value
+                    for key, value in dict(policy_decision.candidate_scores).items()
+                    if key in {candidate.logical_content_id for candidate in candidates}
+                },
+                "reason": str(policy_decision.reason),
+                "fallback_reason": fallback_reason,
+                "policy_state_digest": policy_decision.policy_state_digest,
+                "decision_cpu_ns": decision_cpu_ns,
+            }
+            decision_rows.append(row)
+            policy.on_feedback(
+                ReplayFeedback(
+                    event.event_seq,
+                    "evict",
+                    True,
+                    selected,
+                    fallback_reason=fallback_reason,
+                )
+            )
+            decision_seq += 1
+        resident[event.logical_content_id] = _ResidentBlock(
+            logical_content_id=event.logical_content_id,
+            logical_bytes=event.logical_bytes,
+            token_count=event.token_count,
+            expected_group_indices=event.expected_group_indices,
+            last_access_event_seq=event.event_seq,
+            access_count=1,
+        )
+        used_bytes += event.logical_bytes
+        policy.on_feedback(
+            ReplayFeedback(event.event_seq, "miss_insert", True, (event.logical_content_id,))
+        )
+    validate_decision_trace(decision_rows)
+    semantic_sha256 = decision_semantic_sha256(decision_rows)
+    return ReplayResult(
+        decision_rows=tuple(decision_rows),
+        summary={
+            "policy_id": str(policy.policy_id),
+            "replay_mode": config.mode,
+            "event_count": len(events),
+            "logical_hits": hits,
+            "logical_misses": misses,
+            "hit_tokens": hit_tokens,
+            "miss_tokens": miss_tokens,
+            "decision_count": len(decision_rows),
+            "decision_semantic_sha256": semantic_sha256,
+            "evicted_bytes": evicted_bytes,
+            "final_resident_bytes": used_bytes,
+        },
+    )
+
+
+def replay_reference_snapshot(
+    access_rows: Sequence[Mapping[str, Any]],
+    *,
+    recorded_decisions: Sequence[Mapping[str, Any]],
+    capacity_bytes: int,
+) -> ReplayResult:
+    """Reject unsafe current-SAVER reconstruction from logical demand alone."""
+    del access_rows, recorded_decisions, capacity_bytes
+    raise ReplayError(
+        "current SAVER reference replay requires native resident/candidate, protected/ref, "
+        "backing and GPU-completion snapshots; logical access replay intentionally fails closed"
+    )

@@ -9,8 +9,9 @@
 正式性能矩阵、goodput边界、容量搜索和完整消融仍冻结。此前4096数据层候选和
 `ljx-policy`合并态低压力点均已形成各自No-Go，不得重跑或继续调阈值。本地`db4ba68`
 已闭合逐request/source归属、physical/logical双账和专用ghost-clock A/B runner，
-但云端A/B尚未运行、没有性能收益。当前只做文档与本地分支同步；以后获得新的明确授权时，
-开发期也只允许：
+但云端A/B尚未运行、没有性能收益。当前书面Go只解冻本地策略Stage0：策略无关访问流、
+oracle隔离、CPU replacement回放、diagnostic victim快照、成本和物理source对账；不解冻
+新策略生产默认或云端A/B。开发期只允许：
 
 1. 与最终候选变更直接相关的聚焦单元测试；
 2. 原生Linux最小功能资格；
@@ -39,6 +40,7 @@ python experiments/run_native_data_gates.py --help
 python experiments/generate_adaptive_trace.py --help
 python experiments/replay_adaptive_trace.py --help
 python experiments/run_competition_metrics.py --help
+python -m experiments.policy_replay --help
 ```
 
 CLI以当前`--help`为准。不要从旧报告手抄已经删除的参数。
@@ -61,6 +63,35 @@ git diff --check
 ```
 
 小改动先跑聚焦测试，多个批次稳定后统一跑全套；不要每改一行跑一次全套。
+
+### 4.2.1 策略Stage0离线合同
+
+先准备经过人工核对的geometry JSON；它必须同时记录逻辑父链算法和native namespace/hash，
+不能把离线logical ID冒充vLLM `OffloadKey`。随后：
+
+```bash
+python -m experiments.policy_replay materialize \
+  --trace /path/trace.jsonl \
+  --trace-manifest /path/trace.manifest.json \
+  --model-path /path/model/snapshot \
+  --geometry-json /path/reviewed-geometry.json \
+  --output-dir /path/policy-replay
+
+python -m experiments.policy_replay replay \
+  --access /path/policy-replay/access-stream.jsonl \
+  --access-manifest /path/policy-replay/access-stream.manifest.json \
+  --capacity-bytes <bytes> \
+  --mode logical_full_resident \
+  --policy lru \
+  --output-dir /path/policy-replay/lru
+```
+
+Belady必须显式提供独立oracle文件；普通policy对象拿不到oracle或analysis metadata。
+`current-saver`目前故意fail closed，直到完整native reference snapshot合同闭合。物理对账
+只能使用`reconcile --raw-events`，它先复用现有raw source aggregator，再映射
+request/position/group；CLI不接受可手写绕过authority的normalized事件。任何
+跨run、dirty/commit/model身份、prepared-only、组不完整、source/flight冲突或unknown
+logical映射都会使门禁失败。
 
 ### 4.3 短smoke
 

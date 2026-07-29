@@ -18,6 +18,7 @@
 | [赛题对齐与测试精简审计](2026-07-26-contest-alignment-and-test-audit.md) | 赛题权重、数据层缺口、开发反思和测试价值 | 不解冻正式性能；下一步仍需书面Go |
 | [结构性数据路径修复报告](2026-07-27-structural-data-path-fix-report.md) | geometric store frontier、run-slab向量读取及原生固定点 | 已证明命中供给；尚未证明有效上下文倍数或饱和吞吐提升 |
 | [ljx策略新路线审计](2026-07-29-ljx-policy-route-audit.md) | SIEVE、TinyLFU、LHD、专家混合与离线回放的代码和论文审计 | 方向有条件采纳；生产与原生实验仍为No-Go |
+| [策略回放Stage 0实现](2026-07-29-policy-replay-stage0.md) | 策略无关访问流、oracle隔离、CPU回放、diagnostic decision及source对账 | 本地骨架已实现；current snapshot和原生资格未完成 |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则

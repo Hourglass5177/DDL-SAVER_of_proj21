@@ -53,6 +53,7 @@
 | `experiments/run_competition_metrics.py` | 四模式统一编排 |
 | `experiments/generate_adaptive_trace.py` | 物化trace |
 | `experiments/replay_adaptive_trace.py` | 精确arrival回放 |
+| `experiments/policy_replay/` | 策略无关逻辑访问流、oracle隔离、CPU replacement回放及物理source对账 |
 | `experiments/native_gates/` | 原生门禁公共解析与合同 |
 | `experiments/EXPERIMENT_GUIDE.md` | 实验顺序和命令 |
 | `experiments/BENCHMARK_PITFALLS.md` | 当前排障手册 |

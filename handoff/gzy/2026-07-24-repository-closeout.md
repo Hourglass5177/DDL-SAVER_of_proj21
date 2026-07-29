@@ -2413,3 +2413,88 @@ auditor交叉审计SIEVE、W-TinyLFU、LHD、LeCaR、CACHEUS与LRB。完整报�
 该检查点只提交并推送文档，不解冻云端、ghost-clock诊断、正式goodput、有效上下文搜索、
 容量、8192、rate/seed/order、完整消融或最终矩阵。推送完成后唯一任务是等待用户明确选择
 阶段0实现或其他任务。
+
+## 2026-07-29 策略回放Stage 0实现检查点
+
+### 起点与授权
+
+- 行动起点：`gzy=origin/gzy=200e45361158a6505f315b47032c90ff74b1c2cb`，工作树clean；
+- 本地`develop=358f48a`；
+- 用户明确要求实施与ljx协作的下一阶段计划；
+- 本轮只做本地Stage 0，不上云、不运行新策略原生A/B，也不解冻goodput、容量、完整消融
+  或最终矩阵。
+
+### 已完成且不重做
+
+1. 新增`experiments/policy_replay/`：
+   - 五类v1合同、canonical JSON/JSONL与SHA；
+   - formal v3/tokenizer/geometry核验；
+   - domain-separated parent-chain logical content ID，明确非native `OffloadKey`；
+   - 独立oracle sidecar，普通policy拿不到analysis metadata、request ID或未来字段；
+   - LRU、显式oracle-only Belady、full/bounded CPU replacement回放；
+   - current-SAVER逻辑重建fail closed；
+   - cost profile、只接受raw authority的native source规范化及物理对账CLI。
+2. `policy.py`新增diagnostic-only
+   `saver.native-eviction-decision.v1`：
+   - resident/candidate顺序与SHA；
+   - signals、proposed/selected、fallback、state SHA、decision CPU时间；
+   - `decision_id`连接成功`policy_eviction_applied`；SAVER另发学习feedback，LRU零学习；
+   - 同一run内cache reset不重置decision序号，reset前后的applied链保持唯一；
+   - finished owner最后request/position映射仅在diagnostic有界维护；
+   - summary模式不生成或维护大candidate诊断链。
+3. 物理source对账复用现有`_external_gpu_source_attribution`作为raw authority，再按
+   request/logical position/KV group映射离线logical key。GPU/APC/local demand可以没有
+   external事件；但一旦某logical block进入external prepared集合，全部group、source、
+   SSD job/generation和completed必须闭合；raw shard还必须是单一run且scheduler/worker
+   `process_start`的commit/model一致、工作树clean；SSD completed的flight generation
+   必须为正数。
+4. access validator把每行token count/alignment、KV groups和logical bytes强制绑定
+   manifest geometry；每个request的rows连续不回流、arrival恒定、token位置从0连续；
+   future字段递归拒绝，oracle标签由access逆序重算核对。
+
+详细报告：
+
+- `docs/policy-replay-contract.md`
+- `docs/analysis/2026-07-29-policy-replay-stage0.md`
+
+### 验证
+
+独立tester最终只读复核：
+
+```text
+python -m pytest \
+  tests/test_saver/test_core_learning_and_runner.py \
+  tests/test_saver/test_core_metrics_and_runner.py -q
+103 passed
+
+python -m pytest tests/test_saver --collect-only -q
+200 tests collected
+
+python -m pytest tests/test_saver -q
+200 passed
+
+compileall：passed
+module boundaries：passed
+repository hygiene：passed
+policy_replay CLI help：passed
+git diff --check：passed
+tester：NO-BLOCK
+auditor：NO-BLOCK
+```
+
+测试覆盖parent-chain、确定性、oracle泄漏、policy可见字段、geometry混合反例、LRU、
+current fail-closed、cost null、prepared-only、同块缺group、unknown logical mapping、
+raw source复用、native decision反馈闭合及summary隔离。当前测试总数已到用户规定上限200，
+后续新增覆盖必须合并进现有测试或等量删减。
+
+### 未完成与停止条件
+
+- 未用真实Qwen3-4B tokenizer和production geometry物化正式Stage 0工件；
+- 未采集完整native reference snapshot；
+- 未完成LRU/current逐decision 100%重现；
+- 未实现ARC/SIEVE/value-density，也没有任何原生或性能收益。
+
+最终auditor已完成独立只读审计并给出`NO-BLOCK`。当前唯一任务是提交并推送`gzy`；
+完成后等待下一次书面Go；没有
+reference snapshot、logical/native mapping、完整KV group或source closure时立即停止，
+不得开始策略原生A/B、goodput、容量、完整消融或最终矩阵。

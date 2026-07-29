@@ -1,11 +1,11 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-29。本轮文档同步开始前，本地`gzy`为
-> `db4ba688e39636b9e8b161c4376d980e37e15039`且工作树干净；本次提交前的工作树仅包含
-> 本轮13份文档修改。
-> `origin/gzy=2239f2c30ac70277403fe193084b1bc980354d06`，
-> 本地及远端`develop=dd09edc65b96f32c912a24ce4ecd0a157541c84e`。用户当前只授权
-> 全面同步文档并把本地`develop`快进到本次文档提交，随后切回`gzy`；未授权推送或云端运行。
+> 最后核对：2026-07-29。本轮行动起点为clean
+> `gzy=origin/gzy=200e45361158a6505f315b47032c90ff74b1c2cb`，
+> 本地`develop=358f48a`。用户已经书面授权实施下一阶段计划；本轮唯一任务是本地闭合
+> 策略Stage 0的策略无关访问流、oracle隔离、CPU replacement回放、diagnostic victim
+> telemetry、成本和物理source对账，完成聚焦测试、独立审计、文档、提交和推送。
+> 当前工作树只包含该任务的预期代码、测试和文档修改；未上云，也未运行原生A/B。
 > `origin/ljx-policy=732ab7f`已审计并以merge commit
 > `6e23d966e06875aad7009a76e4e6c59862a8189a`合入、推送`gzy`；当前已推送文档tip为
 > `2239f2c30ac70277403fe193084b1bc980354d06`。`db4ba68`本地受影响核心132项通过、
@@ -1383,6 +1383,36 @@ module boundaries、repository hygiene、compileall、两个CLI help及`git diff
    远端引用保持不变，除非用户另行明确要求推送；
 4. 正式性能仍为No-Go。文档和分支同步不消费、扩大或替代任何云端实验授权。
 
+## 1.24 2026-07-29 策略回放Stage 0书面Go与本地实现
+
+用户明确要求实施与ljx协作的下一阶段计划。本轮只解冻本地Stage 0，不解冻新策略生产默认、
+云端A/B、正式goodput、容量搜索、完整消融或最终矩阵。
+
+当前实现包括：
+
+- 五类v1合同、canonical JSON/SHA及递归future字段拒绝；
+- formal v3与真实tokenizer入口、带domain/version的token父链logical ID、reviewed geometry；
+- policy不可见analysis metadata/request ID，oracle sidecar只能由显式Belady读取；
+- LRU/Belady的full/bounded CPU replacement回放及不含实测时钟的semantic SHA；
+- 当前SAVER逻辑重建明确fail closed；
+- diagnostic-only `saver.native-eviction-decision.v1`，记录完整候选、signals、native选择、
+  fallback、state SHA和decision ID→成功`policy_eviction_applied`；SAVER另保留学习feedback，
+  LRU不产生学习事件；
+- 实测cost profile，以及复用既有raw source aggregator的
+  request/position/group→logical key规范化和prepared→completed对账。
+
+本轮没有修改SSD、codec、promotion状态机、payload、allocator、ref或生产策略默认值。
+summary模式不生成大candidate事件；finished victim的最后request/position绑定只在
+diagnostic维护。逻辑/native key、每行geometry、完整KV groups、prepared/completed时间、
+SSD job/generation和unknown映射均fail closed。
+
+详细边界见
+[策略回放合同](policy-replay-contract.md)和
+[Stage 0实现报告](analysis/2026-07-29-policy-replay-stage0.md)。
+当前尚未物化真实Qwen3-4B Stage 0工件、未取得完整native reference snapshot，也没有
+LRU/current逐decision重现或任何性能结论。下一步是完成本地独立审计、提交并推送`gzy`；
+之后等待单独书面Go再做一次原生snapshot资格，不能直接开始SIEVE/LHD或云端收益A/B。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -2061,6 +2091,14 @@ W-TinyLFU因同时改变admission语义必须独立；completion=0只能作为�
 expert mixer须等专家互补regret证据。该审计没有修改生产默认、没有运行云端或产生新性能
 证据，正式性能继续No-Go。提交推送本报告后，当前唯一任务恢复为等待明确实现任务；
 未经新Go不启动阶段0实现或原生A/B，既有ghost-clock诊断也不因本报告自动执行。
+
+用户随后已明确Go并要求实施阶段0。§1.24本地实现、两个受影响测试文件`103 passed`、
+最终全核心`200 passed`、compileall、module boundaries、repository hygiene和
+`git diff --check`均已通过独立tester复核，结论`NO-BLOCK`；最终独立只读auditor也已
+覆盖访问/oracle、回放、原生decision→applied和raw source/flight对账并给出
+`NO-BLOCK`。当前唯一任务是形成文档检查点、提交并推送`gzy`。完成后恢复为等待下一次
+书面Go；不得因
+Stage 0本地通过而直接上云、实现新生产策略或运行正式性能。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新有效No-Go clean worktree和工件为
 `/root/proj21-policy-6e23d96`与

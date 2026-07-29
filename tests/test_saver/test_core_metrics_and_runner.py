@@ -13,6 +13,11 @@ import pytest
 
 import experiments.replay_adaptive_trace as replay_adaptive_trace
 import experiments.run_competition_metrics as competition_metrics
+from experiments.policy_replay.artifacts import (
+    normalize_native_gpu_events,
+    reconcile_physical_sources,
+)
+from experiments.policy_replay.contracts import ACCESS_STREAM_SCHEMA_VERSION
 from experiments.run_competition_metrics import _exact_trace_replay_evidence
 import src.runtime.saver_bench as saver_bench
 from src.integration.vllm.offloading.metrics import OffloadMetrics, aggregate_metrics
@@ -357,7 +362,13 @@ def test_promotion_funnel_rejects_multiple_poll_sources_in_single_tier_shadow(
     assert shadow["selected_route"] is None
 
 
-def test_promotion_funnel_counts_only_ordered_per_request_key_chain(tmp_path):
+def test_promotion_funnel_counts_only_ordered_per_request_key_chain(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setenv("SAVER_GIT_COMMIT", "test-commit")
+    monkeypatch.setenv("SAVER_GIT_DIRTY", "0")
+    monkeypatch.setenv("SAVER_MODEL_ID", "tiny-model")
     metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
     worker_metrics = OffloadMetrics(str(tmp_path), "run", "worker-r0")
     source = {
@@ -552,6 +563,44 @@ def test_promotion_funnel_counts_only_ordered_per_request_key_chain(tmp_path):
             "key_sources": external_fields["key_source_classes"],
         }
     ]
+    access_rows = [
+        {
+            "schema_version": ACCESS_STREAM_SCHEMA_VERSION,
+            "event_seq": position,
+            "request_id": "request-a",
+            "arrival_offset_us": 0,
+            "logical_content_id": f"logical-{position}",
+            "token_start": position * 16,
+            "token_count": 16,
+            "expected_group_indices": [0, 1],
+            "logical_bytes": 32,
+            "access_kind": "request_logical_block",
+            "metadata": {},
+        }
+        for position in range(2)
+    ]
+    native_events = [
+        json.loads(line)
+        for path in sorted(tmp_path.glob("*.jsonl"))
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line
+    ]
+    normalized = normalize_native_gpu_events(
+        access_rows=access_rows,
+        native_events=native_events,
+    )
+    reconciliation = reconcile_physical_sources(
+        access_rows=access_rows,
+        normalized_gpu_events=normalized,
+    )
+    assert reconciliation["summary"]["valid"] is True
+    assert reconciliation["summary"]["completed_groups"] == 4
+    assert (
+        reconciliation["summary"][
+            "longest_completed_external_prefix_tokens"
+        ]
+        == 32
+    )
 
     cpu_metrics = OffloadMetrics(str(tmp_path), "cpu-only", "scheduler")
     cpu_worker = OffloadMetrics(str(tmp_path), "cpu-only", "worker-r0")

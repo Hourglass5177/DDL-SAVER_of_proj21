@@ -241,6 +241,7 @@ smoke只证明启动和基本正确性。三级恢复必须使用压力workload�
 - [复现说明](docs/reproduction.md)
 - [高级计划](docs/advanced_plan.md)
 - [实验指南](experiments/EXPERIMENT_GUIDE.md)
+- [策略回放v1合同](docs/policy-replay-contract.md)
 - [排障手册](experiments/BENCHMARK_PITFALLS.md)
 - [AI辅助披露](docs/ai-usage/README.md)
 - [第三方与参考资料](docs/references/README.md)

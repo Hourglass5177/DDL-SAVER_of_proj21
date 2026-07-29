@@ -187,3 +187,10 @@ ljx 或其他策略实现者应优先修改：
 - external hit、demote/promote等物理指标定义。
 
 新增信号时先定义来源、采样时机、请求/进程作用域、缺失语义和重启行为，再加入 `PolicySignals`。无法由当前主路径可靠观测的字段保持 `None`，不得从 TTFT 或物理 allocator slot 反推。
+
+## 7. 离线策略回放
+
+SIEVE、LHD-inspired value density等新replacement候选进入生产代码前，必须先遵守
+[策略回放v1合同](policy-replay-contract.md)。离线trace-domain logical content ID不得
+冒充vLLM原生OffloadKey；next-use、Belady、未来fanout和场景意图只能存在于oracle/分析
+侧车。reference snapshot只证明对同一候选快照的决策复现，不得作为跨策略滚动性能反事实。

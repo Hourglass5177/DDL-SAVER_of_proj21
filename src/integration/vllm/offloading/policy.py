@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import sys
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable
@@ -66,6 +69,7 @@ class _StickyStoreDecision:
 
 _MAX_STORE_FRONTIER_TOKENS = sys.maxsize
 _GHOST_CLOCK_MODES = frozenset({"scheduler", "local_access"})
+_NATIVE_EVICTION_DECISION_SCHEMA_VERSION = "saver.native-eviction-decision.v1"
 
 
 def _validate_ghost_clock_config(
@@ -293,6 +297,12 @@ class SAVERPolicyCoordinator:
         self._ready_accesses: dict[str, set[OffloadKey]] = {}
         self._store_decisions: OrderedDict[bytes, _StickyStoreDecision] = OrderedDict()
         self._eviction_meta: dict[OffloadKey, dict[str, Any]] = {}
+        self._eviction_decision_ids: dict[OffloadKey, str] = {}
+        self._diagnostic_last_request_bindings: dict[
+            OffloadKey, tuple[str, int]
+        ] = {}
+        self._pending_eviction_diagnostic: dict[str, Any] | None = None
+        self._eviction_decision_seq = 0
         self._urgent_backing: OrderedDict[OffloadKey, None] = OrderedDict()
         self._backed_cpu_keys: set[OffloadKey] = set()
         self._inflight_cpu_backing_keys: set[OffloadKey] = set()
@@ -353,6 +363,7 @@ class SAVERPolicyCoordinator:
             if victim is None:
                 break
             self._states.pop(victim, None)
+            self._diagnostic_last_request_bindings.pop(victim, None)
             self._backed_cpu_keys.discard(victim)
             self._inflight_cpu_backing_keys.discard(victim)
             self._keys_by_text.pop(self.key_text(victim), None)
@@ -493,6 +504,11 @@ class SAVERPolicyCoordinator:
                 state.position_known = True
             state.token_count = block_tokens
             state.request_positions.setdefault(req_id, position)
+            if self.metrics_mode == "diagnostic":
+                self._diagnostic_last_request_bindings[key] = (
+                    req_id,
+                    position,
+                )
             state.active_requests.add(req_id)
             request_keys.add(key)
 
@@ -1354,18 +1370,29 @@ class SAVERPolicyCoordinator:
         candidates: list[tuple[OffloadKey, BlockStatus]],
         n: int,
     ) -> list[OffloadKey]:
-        if self.policy_mode == "lru":
-            if n <= 0:
-                return []
-            if len(candidates) < n:
-                return []
-            return [key for key, _block in candidates[:n]]
+        self._pending_eviction_diagnostic = None
+        diagnostic = self.metrics_mode == "diagnostic"
+        started_ns = time.perf_counter_ns() if diagnostic else None
+        if n <= 0 or len(candidates) < n:
+            return []
         payload = []
-        for key, block in candidates:
-            self.snapshot(key, ref_count=block.ref_cnt)
-            meta = self._meta(self._state(key))
-            meta["ref_count"] = block.ref_cnt
-            payload.append((key, meta))
+        if self.policy_mode != "lru" or diagnostic:
+            for key, block in candidates:
+                self.snapshot(key, ref_count=block.ref_cnt)
+                meta = self._meta(self._state(key))
+                meta["ref_count"] = block.ref_cnt
+                payload.append((key, meta))
+        if self.policy_mode == "lru":
+            selected = [key for key, _block in candidates[:n]]
+            if diagnostic:
+                self._pending_eviction_diagnostic = {
+                    "payload": payload,
+                    "proposed": list(selected),
+                    "fallback_reason": None,
+                    "selection_cpu_ns": time.perf_counter_ns() - started_ns,
+                }
+            return selected
+        fallback_reason: str | None = None
         try:
             assert self.eviction_engine is not None
             selected = self.eviction_engine.select_victims(
@@ -1375,23 +1402,176 @@ class SAVERPolicyCoordinator:
                 current_step=self._step,
             )
         except Exception as exc:
-            self._record("policy_fallback", action="evict", reason=type(exc).__name__)
+            fallback_reason = type(exc).__name__
+            self._record("policy_fallback", action="evict", reason=fallback_reason)
+            if diagnostic:
+                self._pending_eviction_diagnostic = {
+                    "payload": payload,
+                    "proposed": [],
+                    "fallback_reason": fallback_reason,
+                    "selection_cpu_ns": time.perf_counter_ns() - started_ns,
+                }
             return []
         allowed = {key for key, _ in candidates}
         if len(selected) != n or len(set(selected)) != n or any(
             key not in allowed for key in selected
         ):
-            self._record("policy_fallback", action="evict", reason="invalid_candidates")
+            fallback_reason = "invalid_candidates"
+            self._record("policy_fallback", action="evict", reason=fallback_reason)
+            if diagnostic:
+                self._pending_eviction_diagnostic = {
+                    "payload": payload,
+                    "proposed": list(selected),
+                    "fallback_reason": fallback_reason,
+                    "selection_cpu_ns": time.perf_counter_ns() - started_ns,
+                }
             return []
         selected_set = set(selected)
         self._eviction_meta.update(
             {key: meta for key, meta in payload if key in selected_set}
         )
+        if diagnostic:
+            self._pending_eviction_diagnostic = {
+                "payload": payload,
+                "proposed": list(selected),
+                "fallback_reason": None,
+                "selection_cpu_ns": time.perf_counter_ns() - started_ns,
+            }
         return list(selected)
+
+    @staticmethod
+    def _ordered_key_digest(key_ids: list[str]) -> str:
+        encoded = json.dumps(
+            key_ids,
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def record_eviction_decision(
+        self,
+        *,
+        resident_keys: Iterable[OffloadKey],
+        candidates: list[tuple[OffloadKey, BlockStatus]],
+        selected: list[OffloadKey],
+        n: int,
+        candidate_limit: int,
+        candidate_window_truncated: bool,
+    ) -> None:
+        """Record one final diagnostic victim decision without changing policy state."""
+        if self.metrics_mode != "diagnostic":
+            self._pending_eviction_diagnostic = None
+            return
+        context = self._pending_eviction_diagnostic or {
+            "payload": [],
+            "proposed": [],
+            "fallback_reason": "missing_rank_context",
+            "selection_cpu_ns": None,
+        }
+        self._pending_eviction_diagnostic = None
+        resident_ids = [self.key_text(key) for key in resident_keys]
+        candidate_ids = [self.key_text(key) for key, _block in candidates]
+        selected_ids = [self.key_text(key) for key in selected]
+        proposed_ids = [self.key_text(key) for key in context["proposed"]]
+        fallback_reason = context["fallback_reason"]
+        fallback_applied = selected_ids != proposed_ids
+        if fallback_applied and fallback_reason is None:
+            fallback_reason = "empty_selection"
+        candidate_signals = []
+        for key, meta in context["payload"]:
+            dimensions = dict(meta.get("_saver_dim_scores", {}))
+            state = self._states.get(key)
+            last_request_binding = self._diagnostic_last_request_bindings.get(
+                key
+            )
+            candidate_signals.append(
+                {
+                    "key_id": self.key_text(key),
+                    "token_start": int(meta.get("token_start", 0)),
+                    "token_count": int(meta.get("token_count", self.block_tokens)),
+                    "last_access_step": int(meta.get("last_access_step", 0)),
+                    "access_count": int(meta.get("access_count", 0)),
+                    "ref_count": int(meta.get("ref_count", 0)),
+                    "shared_prefix_degree": int(
+                        meta.get("shared_prefix_degree", 0)
+                    ),
+                    "dependent_count": int(meta.get("dependent_count", 0)),
+                    "is_complete": bool(meta.get("is_complete", False)),
+                    "dimension_scores": dimensions,
+                    "score": (
+                        float(sum(dimensions.values())) if dimensions else None
+                    ),
+                    "request_positions": (
+                        {
+                            request_id: int(position)
+                            for request_id, position in sorted(
+                                state.request_positions.items()
+                            )
+                        }
+                        if state is not None
+                        else {}
+                    ),
+                    "active_request_ids": (
+                        sorted(state.active_requests) if state is not None else []
+                    ),
+                    "last_request_binding": (
+                        {
+                            "request_id": last_request_binding[0],
+                            "logical_position": last_request_binding[1],
+                        }
+                        if last_request_binding is not None
+                        else None
+                    ),
+                }
+            )
+        self._eviction_decision_seq += 1
+        decision_id = f"eviction-{self._eviction_decision_seq:08d}"
+        for key in selected:
+            self._eviction_decision_ids[key] = decision_id
+        weight_snapshot = self._weight_snapshot()
+        self._record(
+            "policy_eviction_decision",
+            decision_schema_version=_NATIVE_EVICTION_DECISION_SCHEMA_VERSION,
+            decision_id=decision_id,
+            policy_mode=self.policy_mode,
+            logical_step=self._step,
+            requested_victim_keys=int(n),
+            candidate_limit=int(candidate_limit),
+            candidate_window_truncated=bool(candidate_window_truncated),
+            resident_key_ids=resident_ids,
+            resident_order_sha256=self._ordered_key_digest(resident_ids),
+            candidate_key_ids=candidate_ids,
+            candidate_order_sha256=self._ordered_key_digest(candidate_ids),
+            candidate_signals=candidate_signals,
+            proposed_key_ids=proposed_ids,
+            selected_key_ids=selected_ids,
+            fallback_applied=fallback_applied,
+            fallback_reason=fallback_reason,
+            selection_cpu_ns=context["selection_cpu_ns"],
+            policy_state_sha256=hashlib.sha256(
+                json.dumps(
+                    weight_snapshot,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            ).hexdigest(),
+        )
 
     def record_eviction(self, key: OffloadKey) -> None:
         state = self._state(key)
         meta = self._eviction_meta.pop(key, self._meta(state))
+        decision_id = self._eviction_decision_ids.pop(key, None)
+        if self.metrics_mode == "diagnostic" and decision_id is not None:
+            self._record(
+                "policy_eviction_applied",
+                decision_schema_version=(
+                    _NATIVE_EVICTION_DECISION_SCHEMA_VERSION
+                ),
+                decision_id=decision_id,
+                policy_mode=self.policy_mode,
+                key_id=self.key_text(key),
+                success=True,
+            )
         if self.learning_enabled:
             assert self.eviction_engine is not None
             if self.ghost_clock_mode == "local_access":
@@ -1418,13 +1598,15 @@ class SAVERPolicyCoordinator:
                 attempts=state.ssd_backing_attempts,
             )
         if self.learning_enabled:
-            self._record(
-                "policy_feedback",
-                key_id=self.key_text(key),
-                feedback="eviction",
-                success=True,
-                dimension_scores=meta.get("_saver_dim_scores", {}),
-            )
+            feedback_fields = {
+                "key_id": self.key_text(key),
+                "feedback": "eviction",
+                "success": True,
+                "dimension_scores": meta.get("_saver_dim_scores", {}),
+            }
+            if decision_id is not None:
+                feedback_fields["decision_id"] = decision_id
+            self._record("policy_feedback", **feedback_fields)
 
     def reset(self) -> None:
         self.emit_feature_summary()
@@ -1438,6 +1620,9 @@ class SAVERPolicyCoordinator:
         self._ready_accesses.clear()
         self._store_decisions.clear()
         self._eviction_meta.clear()
+        self._eviction_decision_ids.clear()
+        self._diagnostic_last_request_bindings.clear()
+        self._pending_eviction_diagnostic = None
         self._urgent_backing.clear()
         self._backed_cpu_keys.clear()
         self._inflight_cpu_backing_keys.clear()
@@ -1637,13 +1822,17 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         if n == 0:
             return []
         candidate_limit = max(64, 4 * n)
+        diagnostic = self.coordinator.metrics_mode == "diagnostic"
         candidates: list[tuple[OffloadKey, BlockStatus]] = []
         for key, block in self.blocks.items():
             if block.ref_cnt != 0 or key in protected:
                 continue
             candidates.append((key, block))
-            if len(candidates) >= candidate_limit:
+            if len(candidates) >= candidate_limit + int(diagnostic):
                 break
+        candidate_window_truncated = len(candidates) > candidate_limit
+        if candidate_window_truncated:
+            candidates = candidates[:candidate_limit]
         if len(candidates) < n:
             return None
         if self.coordinator.backing_mode == "deferred":
@@ -1664,6 +1853,14 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         selected = self.coordinator.rank_eviction_candidates(candidates, n)
         if not selected:
             selected = [key for key, _ in candidates[:n]]
+        self.coordinator.record_eviction_decision(
+            resident_keys=self.blocks.keys(),
+            candidates=candidates,
+            selected=selected,
+            n=n,
+            candidate_limit=candidate_limit,
+            candidate_window_truncated=candidate_window_truncated,
+        )
         victims = [(key, self.blocks[key]) for key in selected]
         for key, _ in victims:
             del self.blocks[key]

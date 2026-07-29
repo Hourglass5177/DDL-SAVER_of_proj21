@@ -2,11 +2,38 @@
 
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import experiments.run_competition_metrics as competition_metrics
+from experiments.policy_replay.artifacts import (
+    build_cost_profile,
+    reconcile_physical_sources,
+)
+from experiments.policy_replay.__main__ import build_parser as build_policy_replay_parser
+from experiments.policy_replay.contracts import (
+    ContractError,
+    jsonl_bytes,
+    sha256_bytes,
+    validate_access_event,
+    validate_access_stream,
+    validate_decision_trace,
+    validate_oracle_sidecar,
+    validate_physical_reconciliation,
+)
+from experiments.policy_replay.materialize import (
+    build_access_stream,
+    build_oracle_sidecar,
+)
+from experiments.policy_replay.replay import (
+    LRUPolicy,
+    ReplayConfig,
+    ReplayError,
+    replay_access_stream,
+    replay_reference_snapshot,
+)
 
 from src.saver.engine.eviction import SAVEREvictionEngine
 from src.saver.runtime.admission import AdmissionSignals, SAVERAdmissionPolicy
@@ -27,6 +54,7 @@ from experiments.run_competition_metrics import (
 )
 from src.integration.vllm.offloading.manager import SAVERTieringOffloadingManager
 from src.integration.vllm.offloading.policy import (
+    SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
     _validate_ghost_clock_config,
 )
@@ -234,6 +262,460 @@ def test_physical_eviction_uses_scheduler_step_not_access_counter(monkeypatch):
     assert len(local_calls["record"]) == 1
     assert local_calls["record"][0]["kwargs"] == {}
     assert "_saver_observation_step" not in local_calls["record"][0]["metadata"]
+
+    class EventRecorder:
+        def __init__(self):
+            self.events = []
+
+        def record(self, event, **fields):
+            self.events.append({"event": event, **fields})
+
+    recorder = EventRecorder()
+    diagnostic = SAVERPolicyCoordinator(
+        block_tokens=16,
+        metrics=recorder,
+        metrics_mode="diagnostic",
+    )
+    diagnostic_policy = SAVERAdvisoryCachePolicy(2, diagnostic)
+    for key in keys:
+        diagnostic_policy.insert(key, SimpleNamespace(ref_cnt=0))
+    diagnostic_policy.observe_request(keys, 16, req_id="trace-request")
+    diagnostic.finish_request("trace-request")
+    victims = diagnostic_policy.evict(1, set())
+    assert victims is not None and len(victims) == 1
+    decision = next(
+        event
+        for event in recorder.events
+        if event["event"] == "policy_eviction_decision"
+    )
+    assert (
+        decision["decision_schema_version"]
+        == "saver.native-eviction-decision.v1"
+    )
+    assert decision["selected_key_ids"] == [diagnostic.key_text(victims[0][0])]
+    assert decision["candidate_signals"][0]["request_positions"] == {}
+    assert decision["candidate_signals"][0]["last_request_binding"] == {
+        "request_id": "trace-request",
+        "logical_position": 0,
+    }
+    feedback = next(
+        event
+        for event in recorder.events
+        if event["event"] == "policy_feedback"
+        and event.get("feedback") == "eviction"
+    )
+    assert feedback["decision_id"] == decision["decision_id"]
+    applied = next(
+        event
+        for event in recorder.events
+        if event["event"] == "policy_eviction_applied"
+    )
+    assert applied["decision_id"] == decision["decision_id"]
+    assert applied["key_id"] == decision["selected_key_ids"][0]
+    diagnostic_policy.clear()
+    for key in keys:
+        diagnostic_policy.insert(key, SimpleNamespace(ref_cnt=0))
+    assert diagnostic_policy.evict(1, set()) is not None
+    decision_ids = [
+        event["decision_id"]
+        for event in recorder.events
+        if event["event"] == "policy_eviction_decision"
+    ]
+    applied_ids = [
+        event["decision_id"]
+        for event in recorder.events
+        if event["event"] == "policy_eviction_applied"
+    ]
+    assert len(decision_ids) == 2
+    assert len(set(decision_ids)) == 2
+    assert applied_ids == decision_ids
+
+    lru_recorder = EventRecorder()
+    lru_policy = SAVERAdvisoryCachePolicy(
+        2,
+        SAVERPolicyCoordinator(
+            block_tokens=16,
+            metrics=lru_recorder,
+            metrics_mode="diagnostic",
+            policy_mode="lru",
+        ),
+    )
+    for key in keys:
+        lru_policy.insert(key, SimpleNamespace(ref_cnt=0))
+    assert lru_policy.evict(1, set()) is not None
+    lru_decision = next(
+        event
+        for event in lru_recorder.events
+        if event["event"] == "policy_eviction_decision"
+    )
+    lru_applied = next(
+        event
+        for event in lru_recorder.events
+        if event["event"] == "policy_eviction_applied"
+    )
+    assert lru_applied["decision_id"] == lru_decision["decision_id"]
+    assert not any(
+        event["event"] == "policy_feedback"
+        for event in lru_recorder.events
+    )
+
+    window_recorder = EventRecorder()
+    window_policy = SAVERAdvisoryCachePolicy(
+        65,
+        SAVERPolicyCoordinator(
+            block_tokens=16,
+            metrics=window_recorder,
+            metrics_mode="diagnostic",
+            policy_mode="lru",
+        ),
+    )
+    for index in range(65):
+        key = index.to_bytes(32, "big") + (0).to_bytes(4, "big")
+        window_policy.insert(key, SimpleNamespace(ref_cnt=0))
+    assert window_policy.evict(1, set()) is not None
+    window_decision = next(
+        event
+        for event in window_recorder.events
+        if event["event"] == "policy_eviction_decision"
+    )
+    assert len(window_decision["candidate_key_ids"]) == 64
+    assert window_decision["candidate_window_truncated"] is True
+
+    summary_recorder = EventRecorder()
+    summary_policy = SAVERAdvisoryCachePolicy(
+        2,
+        SAVERPolicyCoordinator(
+            block_tokens=16,
+            metrics=summary_recorder,
+            metrics_mode="summary",
+        ),
+    )
+    for key in keys:
+        summary_policy.insert(key, SimpleNamespace(ref_cnt=0))
+    assert summary_policy.evict(1, set()) is not None
+    assert not any(
+        event["event"] == "policy_eviction_decision"
+        for event in summary_recorder.events
+    )
+
+
+def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed():
+    class TinyTokenizer:
+        def encode(self, prompt, add_special_tokens=False):
+            assert add_special_tokens is False
+            return [int(value) for value in prompt.split()]
+
+    tokenizer_identity = {
+        "name_or_path": "tiny",
+        "class": "TinyTokenizer",
+        "vocab_size": 32,
+    }
+    requests = [
+        {
+            "request_id": "r1",
+            "prompt": "1 2 3 4",
+            "prompt_tokens": 4,
+            "arrival_offset_ms": 0.0,
+            "scenario": "rag",
+        },
+        {
+            "request_id": "r2",
+            "prompt": "1 2 3 4",
+            "prompt_tokens": 4,
+            "arrival_offset_ms": 1.0,
+            "scenario": "agent",
+        },
+        {
+            "request_id": "r3",
+            "prompt": "9 9 3 4",
+            "prompt_tokens": 4,
+            "arrival_offset_ms": 2.0,
+            "scenario": "code",
+        },
+    ]
+    trace_manifest = {
+        "trace_sha256": "a" * 64,
+        "trace_schema_version": "saver.adaptive-trace.v3",
+        "tokenizer": tokenizer_identity,
+    }
+    geometry = {
+        "model": "tiny-model",
+        "revision": "frozen",
+        "tokenizer": tokenizer_identity,
+        "logical_content_id_algorithm": (
+            "saver.policy-content-chain-sha256.v1"
+        ),
+        "native_hash_algorithm": "sha256",
+        "namespace_identity": "test-namespace",
+        "block_tokens": 2,
+        "kv_group_count": 2,
+        "row_bytes": 8,
+        "logical_block_bytes": 16,
+        "source": "unit-test-reviewed-geometry",
+    }
+    rows, manifest = build_access_stream(
+        requests,
+        trace_manifest,
+        tokenizer=TinyTokenizer(),
+        geometry_identity=geometry,
+    )
+    repeated_rows, repeated_manifest = build_access_stream(
+        requests,
+        trace_manifest,
+        tokenizer=TinyTokenizer(),
+        geometry_identity=geometry,
+    )
+    assert rows == repeated_rows
+    assert manifest == repeated_manifest
+    assert rows[0]["logical_content_id"] == rows[2]["logical_content_id"]
+    assert rows[1]["logical_content_id"] == rows[3]["logical_content_id"]
+    assert rows[1]["logical_content_id"] != rows[5]["logical_content_id"]
+
+    oracle_rows, oracle_manifest = build_oracle_sidecar(rows)
+    repeated_oracle = build_oracle_sidecar(rows)
+    assert (oracle_rows, oracle_manifest) == repeated_oracle
+    corrupted_oracle = [dict(row) for row in oracle_rows]
+    corrupted_oracle[0] = {
+        **corrupted_oracle[0],
+        "next_use_event_seq": 99,
+        "next_use_distance": 99,
+        "future_use_count": 777,
+    }
+    corrupted_oracle_manifest = {
+        **oracle_manifest,
+        "oracle_sha256": sha256_bytes(jsonl_bytes(corrupted_oracle)),
+    }
+    with pytest.raises(ContractError, match="future labels"):
+        validate_oracle_sidecar(
+            corrupted_oracle,
+            corrupted_oracle_manifest,
+            access_rows=rows,
+        )
+    leaked = dict(rows[0])
+    leaked["metadata"] = {"nested": {"next_use_distance": 1}}
+    with pytest.raises(ContractError, match="leaks oracle"):
+        validate_access_event(leaked)
+    wrong_geometry_rows = [dict(row) for row in rows]
+    wrong_geometry_rows[0] = {
+        **wrong_geometry_rows[0],
+        "logical_bytes": 8,
+    }
+    wrong_geometry_manifest = {
+        **manifest,
+        "access_stream_sha256": sha256_bytes(
+            jsonl_bytes(wrong_geometry_rows)
+        ),
+    }
+    with pytest.raises(ContractError, match="frozen geometry"):
+        validate_access_stream(
+            wrong_geometry_rows,
+            wrong_geometry_manifest,
+        )
+    malformed_accesses = []
+    duplicate_position = [dict(row) for row in rows]
+    duplicate_position[1] = {
+        **duplicate_position[1],
+        "token_start": 0,
+    }
+    malformed_accesses.append(
+        (duplicate_position, "token positions")
+    )
+    changed_arrival = [dict(row) for row in rows]
+    changed_arrival[1] = {
+        **changed_arrival[1],
+        "arrival_offset_us": 1,
+    }
+    malformed_accesses.append(
+        (changed_arrival, "arrival must be constant")
+    )
+    reflowed = [
+        dict(rows[index])
+        for index in (0, 2, 3, 1, 4, 5)
+    ]
+    for sequence, row in enumerate(reflowed):
+        row["event_seq"] = sequence
+    reflowed[3]["arrival_offset_us"] = 1_000
+    malformed_accesses.append(
+        (reflowed, "request rows must be contiguous")
+    )
+    for malformed_rows, message in malformed_accesses:
+        malformed_manifest = {
+            **manifest,
+            "access_stream_sha256": sha256_bytes(
+                jsonl_bytes(malformed_rows)
+            ),
+        }
+        with pytest.raises(ContractError, match=message):
+            validate_access_stream(
+                malformed_rows,
+                malformed_manifest,
+            )
+
+    class VisibilityPolicy(LRUPolicy):
+        def __init__(self):
+            self.visible_fields = []
+
+        def on_access(self, event):
+            self.visible_fields.append(set(vars(event)))
+
+    visibility_policy = VisibilityPolicy()
+    replay = replay_access_stream(
+        rows,
+        policy=visibility_policy,
+        config=ReplayConfig(capacity_bytes=32),
+    )
+    assert replay.summary["logical_hits"] == 2
+    assert replay.summary["decision_semantic_sha256"]
+    assert all(
+        "metadata" not in fields and "request_id" not in fields
+        for fields in visibility_policy.visible_fields
+    )
+    assert replay.decision_rows[0]["candidate_rows"]
+    malformed_decisions = []
+    no_victim = copy.deepcopy(list(replay.decision_rows))
+    no_victim[0]["selected_logical_ids"] = []
+    malformed_decisions.append((no_victim, "at least one victim"))
+    future_candidate = copy.deepcopy(list(replay.decision_rows))
+    future_candidate[0]["candidate_rows"][0][
+        "last_access_event_seq"
+    ] = future_candidate[0]["event_seq"] + 1
+    malformed_decisions.append(
+        (future_candidate, "after the decision")
+    )
+    mixed_policy = copy.deepcopy(list(replay.decision_rows))
+    mixed_policy[-1]["policy_id"] = "other-policy"
+    malformed_decisions.append(
+        (mixed_policy, "cannot mix")
+    )
+    for decision_rows, message in malformed_decisions:
+        with pytest.raises(ContractError, match=message):
+            validate_decision_trace(decision_rows)
+    with pytest.raises(ReplayError, match="requires native"):
+        replay_reference_snapshot(
+            rows,
+            recorded_decisions=replay.decision_rows,
+            capacity_bytes=32,
+        )
+
+    cost = build_cost_profile(
+        identity={
+            "commit": "test",
+            "model": "tiny",
+            "context": "4",
+            "resource": "cpu",
+        },
+        samples=[
+            {
+                "action": "recompute",
+                "duration_us": 10.0,
+                "unit": "physical_logical_block",
+            }
+        ],
+    )
+    assert cost["actions"]["recompute"]["p50_us"] == 10.0
+    assert cost["actions"]["ssd_load"]["p50_us"] is None
+
+    first = rows[0]
+    normalized_events = []
+    physical_identity = {
+        "run_id": "test-run",
+        "git_commit": "test-commit",
+        "git_dirty": False,
+        "model_id": "tiny-model",
+    }
+    for group_index in first["expected_group_indices"]:
+        for event, timestamp_ns in (
+            ("external_gpu_load_prepared", 10 + group_index),
+            ("external_gpu_load_completed", 20 + group_index),
+        ):
+            normalized_events.append(
+                {
+                    "event": event,
+                    "timestamp_ns": timestamp_ns,
+                    **physical_identity,
+                    "request_id": first["request_id"],
+                    "logical_content_id": first["logical_content_id"],
+                    "group_index": group_index,
+                    "source": "ssd_promotion",
+                    "job_id": 7,
+                    "flight_generation": 1,
+                    "physical_key": f"native-{group_index}",
+                }
+            )
+    reconciliation = reconcile_physical_sources(
+        access_rows=rows,
+        normalized_gpu_events=normalized_events,
+    )
+    assert reconciliation["summary"]["valid"] is True
+    assert reconciliation["summary"]["completed_groups"] == 2
+    assert (
+        reconciliation["summary"][
+            "longest_completed_external_prefix_tokens"
+        ]
+        == 2
+    )
+    forged_reconciliation = copy.deepcopy(reconciliation)
+    forged_reconciliation["records"][0].update(
+        prepared=False,
+        completed=False,
+        source=None,
+        physical_key=None,
+    )
+    with pytest.raises(ContractError, match="lifecycle identity"):
+        validate_physical_reconciliation(forged_reconciliation)
+    forged_generation = copy.deepcopy(reconciliation)
+    forged_generation["records"][0]["flight_generation"] = 0
+    with pytest.raises(ContractError, match="flight_generation"):
+        validate_physical_reconciliation(forged_generation)
+    incomplete = reconcile_physical_sources(
+        access_rows=rows,
+        normalized_gpu_events=[
+            event
+            for event in normalized_events
+            if event["event"] == "external_gpu_load_prepared"
+        ],
+    )
+    assert incomplete["summary"]["valid"] is False
+    assert incomplete["summary"]["completed_groups"] == 0
+    incomplete_group = reconcile_physical_sources(
+        access_rows=rows,
+        normalized_gpu_events=[
+            event
+            for event in normalized_events
+            if event["group_index"] == 0
+        ],
+    )
+    assert incomplete_group["summary"]["valid"] is False
+    assert incomplete_group["records"][0]["status"] == "incomplete_logical_group"
+    with pytest.raises(ContractError, match="map to the frozen access"):
+        reconcile_physical_sources(
+            access_rows=rows,
+            normalized_gpu_events=[
+                {**normalized_events[0], "logical_content_id": "unknown"}
+            ],
+        )
+    with pytest.raises(ContractError, match="clean git worktree"):
+        reconcile_physical_sources(
+            access_rows=rows,
+            normalized_gpu_events=[
+                {**event, "git_dirty": True}
+                for event in normalized_events
+            ],
+        )
+    with pytest.raises(SystemExit):
+        build_policy_replay_parser().parse_args(
+            [
+                "reconcile",
+                "--access",
+                "access.jsonl",
+                "--access-manifest",
+                "access.manifest.json",
+                "--events",
+                "handwritten.jsonl",
+                "--output",
+                "report.json",
+            ]
+        )
 
 
 def test_policy_history_is_bounded_resettable_and_not_double_counted():
