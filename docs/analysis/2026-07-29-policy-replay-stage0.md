@@ -111,9 +111,10 @@ oracle、构造序列的LRU/Belady差异、重复回放semantic SHA稳定，以�
 
 ## 5. 下一步
 
-1. 在本地提交冻结本轮合同与实现。
-2. 把schema和最小示例交给ljx，先只实现纯策略adapter。
-3. 后续取得单独书面Go后，才用真实Qwen3-4B物化一组Stage 0工件并采集一次
+实现和合同已以`72a82300d261d863349bc704e3f37a881b08670f`提交并推送`gzy`。后续：
+
+1. 把schema和最小示例交给ljx，先只实现纯策略adapter。
+2. 后续取得单独书面Go后，才用真实Qwen3-4B物化一组Stage 0工件并采集一次
    diagnostic reference snapshot。
-4. 只有LRU/current snapshot复现和physical reconciliation全部闭合，才进入
+3. 只有LRU/current snapshot复现和physical reconciliation全部闭合，才进入
    LRU/ARC/SIEVE/Belady离线比较；失败立即停在合同层。

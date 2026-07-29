@@ -2,10 +2,11 @@
 
 > 最后核对：2026-07-29。本轮行动起点为clean
 > `gzy=origin/gzy=200e45361158a6505f315b47032c90ff74b1c2cb`，
-> 本地`develop=358f48a`。用户已经书面授权实施下一阶段计划；本轮唯一任务是本地闭合
-> 策略Stage 0的策略无关访问流、oracle隔离、CPU replacement回放、diagnostic victim
-> telemetry、成本和物理source对账，完成聚焦测试、独立审计、文档、提交和推送。
-> 当前工作树只包含该任务的预期代码、测试和文档修改；未上云，也未运行原生A/B。
+> 本地`develop=358f48a`。用户书面授权的策略Stage 0已经闭合并以
+> `72a82300d261d863349bc704e3f37a881b08670f`提交、推送`gzy`：策略无关访问流、
+> oracle隔离、CPU replacement回放、diagnostic victim telemetry、成本和物理source
+> 对账均完成本地测试及独立审计。未上云，也未运行原生A/B。当前唯一任务恢复为冻结证据，
+> 等待下一次明确书面Go；不得自动物化Qwen工件、实现新生产策略或启动原生/正式性能实验。
 > `origin/ljx-policy=732ab7f`已审计并以merge commit
 > `6e23d966e06875aad7009a76e4e6c59862a8189a`合入、推送`gzy`；当前已推送文档tip为
 > `2239f2c30ac70277403fe193084b1bc980354d06`。`db4ba68`本地受影响核心132项通过、
@@ -2096,8 +2097,8 @@ expert mixer须等专家互补regret证据。该审计没有修改生产默认�
 最终全核心`200 passed`、compileall、module boundaries、repository hygiene和
 `git diff --check`均已通过独立tester复核，结论`NO-BLOCK`；最终独立只读auditor也已
 覆盖访问/oracle、回放、原生decision→applied和raw source/flight对账并给出
-`NO-BLOCK`。当前唯一任务是形成文档检查点、提交并推送`gzy`。完成后恢复为等待下一次
-书面Go；不得因
+`NO-BLOCK`。实现检查点已提交并推送为`72a8230`。当前唯一任务是等待下一次书面Go；
+不得因
 Stage 0本地通过而直接上云、实现新生产策略或运行正式性能。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新有效No-Go clean worktree和工件为

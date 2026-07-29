@@ -2498,3 +2498,16 @@ raw source复用、native decision反馈闭合及summary隔离。当前测试总
 完成后等待下一次书面Go；没有
 reference snapshot、logical/native mapping、完整KV group或source closure时立即停止，
 不得开始策略原生A/B、goodput、容量、完整消融或最终矩阵。
+
+### 提交与推送收口
+
+- Stage 0实现、合同、测试和阶段报告已提交为
+  `72a82300d261d863349bc704e3f37a881b08670f`；
+- 该提交已推送，核对时`HEAD=origin/gzy=72a8230`；
+- 首次无凭证推送在读取密码前失败且未改变远端；随后只使用一次性进程级内存credential
+  helper完成推送，并立即reject及退出helper，没有创建密码/askpass文件或修改长期配置；
+- 本状态收口不修改代码，不重复已经在同提交、环境和配置通过的200项测试。
+
+当前唯一任务恢复为冻结Stage 0证据并等待下一次明确书面Go。后续首步应是把schema和最小
+样例交给ljx实现纯策略adapter；只有获得新Go后才允许用真实Qwen3-4B物化Stage 0工件并
+采集一次diagnostic reference snapshot。reference重现或物理对账失败立即停止。
