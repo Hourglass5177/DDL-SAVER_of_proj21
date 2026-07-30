@@ -30,6 +30,7 @@ from .materialize import (
     load_oracle_artifact,
     materialize_v3_trace,
 )
+from .policies import create_policy
 from .replay import BeladyPolicy, LRUPolicy, ReplayConfig, ReplayError, replay_access_stream
 
 
@@ -62,11 +63,18 @@ def _materialize(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _replay(args: argparse.Namespace) -> dict[str, Any]:
-    access_rows, _ = load_access_artifact(args.access, args.access_manifest)
+    access_rows, access_manifest = load_access_artifact(
+        args.access,
+        args.access_manifest,
+    )
     if args.policy == "lru":
+        if args.cost_profile is not None:
+            raise ContractError("LRU replay does not accept --cost-profile")
         policy = LRUPolicy()
         allow_oracle = False
     elif args.policy == "belady":
+        if args.cost_profile is not None:
+            raise ContractError("Belady replay does not accept --cost-profile")
         if args.oracle is None or args.oracle_manifest is None:
             raise ContractError("Belady replay requires --oracle and --oracle-manifest")
         oracle_rows, _ = load_oracle_artifact(
@@ -74,6 +82,19 @@ def _replay(args: argparse.Namespace) -> dict[str, Any]:
         )
         policy = BeladyPolicy.from_oracle_rows(oracle_rows)
         allow_oracle = True
+    elif args.policy in {"sieve", "arc", "value-density"}:
+        cost_profile = (
+            load_json(args.cost_profile)
+            if args.cost_profile is not None
+            else None
+        )
+        expected_model = str(access_manifest["geometry"]["model"])
+        policy = create_policy(
+            args.policy,
+            cost_profile=cost_profile,
+            expected_model=expected_model,
+        )
+        allow_oracle = False
     else:
         raise ReplayError(
             "current SAVER has no safe logical-stream adapter: native resident/candidate, "
@@ -172,9 +193,27 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("logical_full_resident", "logical_production_bounded"),
         default="logical_full_resident",
     )
-    replay.add_argument("--policy", choices=("lru", "belady", "current-saver"), required=True)
+    replay.add_argument(
+        "--policy",
+        choices=(
+            "lru",
+            "belady",
+            "current-saver",
+            "sieve",
+            "arc",
+            "value-density",
+        ),
+        required=True,
+    )
     replay.add_argument("--oracle", type=_path)
     replay.add_argument("--oracle-manifest", type=_path)
+    replay.add_argument(
+        "--cost-profile",
+        type=_path,
+        help=(
+            "validated observed cost profile; accepted only by value-density"
+        ),
+    )
     replay.add_argument("--output-dir", required=True, type=_path)
     replay.set_defaults(handler=_replay)
 

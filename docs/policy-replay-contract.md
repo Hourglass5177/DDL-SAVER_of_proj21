@@ -202,6 +202,10 @@ v1只有在以下条件全部通过后才可交给新策略：
 source对账失败，立即停止，不实现生产策略、不运行原生收益A/B。
 
 当前本地实现已经具备schema、v3 materializer、LRU/Belady逻辑回放、成本聚合、raw事件
-规范化与物理对账，并新增diagnostic eviction事件；尚未物化真实Qwen3-4B工件，也未取得
-可用于`reference_snapshot`的完整原生快照。因此“LRU/current逐决策重现”和原生资格仍是
-后续门禁，不得写成已经通过。
+规范化与物理对账，并新增diagnostic eviction事件。策略侧另有纯离线SIEVE、
+byte-aware ARC和LHD-inspired value-density adapter；它们只消费本合同的policy-visible
+字段，不改变五类工件schema、resident生命周期或物理对账。
+
+当前尚未物化真实Qwen3-4B工件，也未取得可用于`reference_snapshot`的完整原生快照。
+因此这些adapter只能生成逻辑回放候选；“LRU/current逐决策重现”、跨策略正式比较和原生
+资格仍是后续门禁，不得写成已经通过。

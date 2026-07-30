@@ -86,6 +86,25 @@ python -m experiments.policy_replay replay \
   --output-dir /path/policy-replay/lru
 ```
 
+纯离线replacement adapter还可选择：
+
+```text
+sieve
+arc
+value-density
+```
+
+`sieve`实现命中只置visited bit、不移动对象的精确SIEVE语义；`arc`是按逻辑块字节计算
+容量和自适应目标的确定性byte-aware ARC；`value-density`是无未来标签的
+LHD-inspired候选。只有`value-density`接受可选`--cost-profile`，该文件必须先通过v1成本
+合同校验且model身份与access geometry一致。成本缺样本保持`null`，不能伪造为0。上述策略
+输出逐decision victim、候选score/rank、稳定reason、policy state digest和semantic SHA；
+离线logical hit不得写成物理命中、GPU恢复或性能收益。
+
+`lhd-inspired-value-density.v2`使用截至当前decision的历史访问频次和事件年龄做逆立方
+衰减，以便旧工作集在phase shift后退出；它不读取scenario、phase、reuse intent或未来
+标签。缺少成本profile时，成本score仍输出`null`，衰减频次只用于确定性的保守排序。
+
 Belady必须显式提供独立oracle文件；普通policy对象拿不到oracle或analysis metadata。
 `current-saver`目前故意fail closed，直到完整native reference snapshot合同闭合。物理对账
 只能使用`reconcile --raw-events`，它先复用现有raw source aggregator，再映射

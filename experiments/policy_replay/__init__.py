@@ -22,6 +22,12 @@ from .replay import (
     decision_semantic_sha256,
     replay_access_stream,
 )
+from .policies import (
+    ByteAwareARCPolicy,
+    SIEVEPolicy,
+    ValueDensityPolicy,
+    create_policy,
+)
 
 __all__ = [
     "ACCESS_STREAM_SCHEMA_VERSION",
@@ -30,9 +36,13 @@ __all__ = [
     "ORACLE_LABELS_SCHEMA_VERSION",
     "PHYSICAL_RECONCILIATION_SCHEMA_VERSION",
     "BeladyPolicy",
+    "ByteAwareARCPolicy",
     "ContractError",
     "LRUPolicy",
     "ReplayConfig",
+    "SIEVEPolicy",
+    "ValueDensityPolicy",
+    "create_policy",
     "decision_semantic_sha256",
     "materialize_v3_trace",
     "normalize_native_gpu_events",
