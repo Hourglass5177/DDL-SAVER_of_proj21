@@ -253,6 +253,8 @@ raw事件，分别执行`materialize-snapshot`与`reference-replay`并要求所�
 
 ## 7. 最终独立复核
 
+本地实现检查点为`b796456`；提交后尚未推送。
+
 - 独立tester：`NO-BLOCK`；
 - 最终独立auditor：`NO-BLOCK`；
 - `tests/test_saver`严格200项且`200 passed`；
