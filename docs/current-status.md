@@ -2,7 +2,7 @@
 
 > 最后核对：2026-07-31。本轮行动起点为clean
 > `gzy=origin/gzy=9ecc76ad1c76b9c318cd9222c9f6201950efb127`；Stage 1实现已提交为
-> `b796456`；当前本地`gzy`包含该检查点且尚未推送，`origin/gzy`仍为`9ecc76a`，工作树
+> `b796456`，状态检查点`3713b70`；两者均已推送到`origin/gzy`，本地与远端一致，工作树
 > 在最后核对时clean。本地
 > `develop=358f48a`、`origin/develop=dd09edc`。已新增连续prefix与
 > 净节省评估、固定alpha选择、heldout布局、修正后的SIEVE/ARC/value-density及
@@ -10,7 +10,7 @@
 > `103 passed`、全核心严格`200 passed`、module boundaries、repository hygiene、
 > compileall、CLI help及`git diff --check`均通过；独立审计结论以§1.25最终记录为准。
 > 本轮未上云、未物化正式Qwen工件、未改生产默认策略，也没有运行原生A/B或形成新性能
-> 结论。当前唯一任务是冻结Stage 1证据，等待用户明确决定是否推送或书面Go进入工件物化。
+> 结论。当前唯一任务是冻结Stage 1证据，等待用户书面Go进入工件物化。
 > goodput、容量搜索、完整消融和最终矩阵
 > 继续冻结。
 >
@@ -2183,8 +2183,7 @@ Stage 0本地通过而直接上云、实现新生产策略或运行正式性能�
 2026-07-31用户明确要求实施下一阶段改进计划。§1.25所列Stage 1合同、heldout、离线
 adapter、连续prefix/net评估和native snapshot/reference replay已提交为`b796456`，
 且主流程相关`103 passed`、全核心严格`200 passed`、静态门禁和独立tester/auditor通过。
-当前本地`gzy`包含该检查点且尚未推送，`origin/gzy`仍为`9ecc76a`；用户已授权本地提交，
-尚未授权推送或实验。
+实现检查点`b796456`和状态检查点`3713b70`均已推送到`origin/gzy`；用户尚未授权实验。
 当前唯一任务是冻结证据并等待明确指令；不上云、不物化Qwen工件、不实现新生产策略。
 即使后续解冻，也必须按calibration→heldout→native reference
 的顺序闭合门禁，不能从本地单元测试直接跳到原生A/B。

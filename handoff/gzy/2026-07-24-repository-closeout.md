@@ -2520,9 +2520,9 @@ reference snapshot、logical/native mapping、完整KV group或source closure时
 
 - 起点`HEAD=origin/gzy=9ecc76ad1c76b9c318cd9222c9f6201950efb127`且工作树clean；
 - 用户明确要求实施下一阶段计划，并要求区分gzy和ljx责任；
-- 本轮没有SSH、云端、正式Qwen物化、生产默认策略修改、原生A/B或推送；
-- 当前修改均为本轮本地实现，不是未知用户修改；实现已提交为`b796456`，本地`gzy`
-  包含该检查点且尚未推送，`origin/gzy`仍为`9ecc76a`。
+- 本轮没有SSH、云端、正式Qwen物化、生产默认策略修改或原生A/B；
+- 当前修改均为本轮本地实现，不是未知用户修改；实现检查点`b796456`和状态检查点
+  `3713b70`均已推送到`origin/gzy`。
 
 ### 实现
 
@@ -2581,7 +2581,7 @@ tester另完成canonical calibration seed42与policy-heldout-v1 seed20260731的4
   config/source/semantic SHA；不得改core replay、生产默认策略、SSD、payload、allocator、
   ref count或async状态。
 
-当前唯一任务是冻结Stage 1证据并等待明确指令。用户已授权本地提交，但尚未授权推送或
+当前唯一任务是冻结Stage 1证据并等待明确指令。实现和状态检查点已推送，用户尚未授权
 实验；不上云、不物化正式工件。若后续明确解冻，严格按canonical calibration→固定heldout→LRU/current
 先补native revision/content authority，再执行native snapshot 100%重现；全部通过后才
 讨论显式非默认production adapter和单固定点

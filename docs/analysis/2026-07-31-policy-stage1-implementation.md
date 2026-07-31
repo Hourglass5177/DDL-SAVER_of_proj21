@@ -253,7 +253,7 @@ raw事件，分别执行`materialize-snapshot`与`reference-replay`并要求所�
 
 ## 7. 最终独立复核
 
-本地实现检查点为`b796456`；提交后尚未推送。
+实现检查点`b796456`和状态检查点`3713b70`均已推送到`origin/gzy`。
 
 - 独立tester：`NO-BLOCK`；
 - 最终独立auditor：`NO-BLOCK`；

@@ -6,7 +6,7 @@ Stage 0已经提供策略隔离访问流、LRU/Belady/current-SAVER回放、raw 
 diagnostic decision链。本阶段继续闭合“如何公平评价新策略”和“如何证明离线回放等于原生
 决策”两条链，但没有运行正式Qwen实验，也没有改变生产默认策略。
 
-本地实现检查点为`b796456`；本地`gzy`包含该检查点，`origin/gzy`仍为`9ecc76a`，尚未推送。
+实现检查点`b796456`和状态检查点`3713b70`均已推送到`origin/gzy`。
 
 ljx首轮结果中LRU命中4090块，ARC 3853块，SIEVE与value-density都为751块。该结果足以
 拒绝当时实现直接进入生产，却不足以证明策略方向无效：旧评价只统计散点resident hit，
