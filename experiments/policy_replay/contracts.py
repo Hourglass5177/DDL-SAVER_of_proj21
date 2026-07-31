@@ -18,8 +18,18 @@ from typing import Any
 ACCESS_STREAM_SCHEMA_VERSION = "saver.policy-access-stream.v1"
 ORACLE_LABELS_SCHEMA_VERSION = "saver.policy-oracle-labels.v1"
 DECISION_TRACE_SCHEMA_VERSION = "saver.policy-decision-trace.v1"
-COST_PROFILE_SCHEMA_VERSION = "saver.policy-cost-profile.v1"
+COST_PROFILE_SCHEMA_VERSION_V1 = "saver.policy-cost-profile.v1"
+COST_PROFILE_SCHEMA_VERSION = "saver.policy-cost-profile.v2"
 PHYSICAL_RECONCILIATION_SCHEMA_VERSION = "saver.policy-physical-reconciliation.v1"
+POLICY_EVAL_RUN_SCHEMA_VERSION = "saver.policy-eval-run.v1"
+POLICY_EVALUATION_SCHEMA_VERSION = "saver.policy-evaluation.v1"
+POLICY_COMPARISON_SCHEMA_VERSION = "saver.policy-comparison.v1"
+POLICY_ALPHA_SELECTION_SCHEMA_VERSION = "saver.policy-alpha-selection.v1"
+NATIVE_REFERENCE_SNAPSHOT_SCHEMA_VERSION = "saver.native-reference-snapshot.v1"
+POLICY_HELDOUT_MODEL_ID = "Qwen/Qwen3-4B"
+POLICY_HELDOUT_MODEL_REVISION = (
+    "1cfa9a7208912126459214e8b04321603b3df60c"
+)
 
 
 class ContractError(ValueError):
@@ -123,6 +133,19 @@ def _require_number_or_none(value: Any, label: str) -> float | int | None:
     return value
 
 
+def _require_bool(value: Any, label: str) -> bool:
+    if not isinstance(value, bool):
+        raise ContractError(f"{label} must be boolean")
+    return value
+
+
+def _require_sha256(value: Any, label: str) -> str:
+    digest = _require_string(value, label)
+    if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
+        raise ContractError(f"{label} must be a lowercase SHA256")
+    return digest
+
+
 def _require_schema(value: Mapping[str, Any], expected: str, label: str) -> None:
     if value.get("schema_version") != expected:
         raise ContractError(f"{label} schema_version must be {expected}")
@@ -196,14 +219,88 @@ JSON_SCHEMAS: dict[str, dict[str, Any]] = {
         ],
         "additionalProperties": False,
     },
-    COST_PROFILE_SCHEMA_VERSION: {
+    COST_PROFILE_SCHEMA_VERSION_V1: {
         "type": "object",
         "required": ["schema_version", "identity", "actions"],
+        "additionalProperties": False,
+    },
+    COST_PROFILE_SCHEMA_VERSION: {
+        "type": "object",
+        "required": [
+            "schema_version",
+            "identity",
+            "samples_sha256",
+            "actions",
+        ],
         "additionalProperties": False,
     },
     PHYSICAL_RECONCILIATION_SCHEMA_VERSION: {
         "type": "object",
         "required": ["schema_version", "identity", "records", "summary"],
+        "additionalProperties": False,
+    },
+    POLICY_EVAL_RUN_SCHEMA_VERSION: {
+        "type": "object",
+        "required": [
+            "schema_version",
+            "run_id",
+            "trace_role",
+            "created_at_utc",
+            "argv",
+            "environment",
+            "repository",
+            "inputs",
+            "model",
+            "geometry",
+            "policy",
+            "capacity_bytes",
+            "replay_mode",
+            "timing",
+        ],
+        "additionalProperties": False,
+    },
+    POLICY_EVALUATION_SCHEMA_VERSION: {
+        "type": "object",
+        "required": [
+            "schema_version",
+            "identity",
+            "metrics",
+            "qualification",
+        ],
+        "additionalProperties": False,
+    },
+    POLICY_COMPARISON_SCHEMA_VERSION: {
+        "type": "object",
+        "required": [
+            "schema_version",
+            "identity",
+            "deltas",
+            "gates",
+            "warnings",
+        ],
+        "additionalProperties": False,
+    },
+    POLICY_ALPHA_SELECTION_SCHEMA_VERSION: {
+        "type": "object",
+        "required": [
+            "schema_version",
+            "identity",
+            "ranking",
+            "selected_alpha",
+            "selection_rule",
+        ],
+        "additionalProperties": False,
+    },
+    NATIVE_REFERENCE_SNAPSHOT_SCHEMA_VERSION: {
+        "type": "object",
+        "required": [
+            "schema_version",
+            "identity",
+            "decisions",
+            "ghost_event_stream",
+            "physical_reconciliation",
+            "authority",
+        ],
         "additionalProperties": False,
     },
 }
@@ -306,6 +403,26 @@ def validate_access_stream(rows: Sequence[Mapping[str, Any]], manifest: Mapping[
         trace_identity["arrival_identity_sha256"],
         "trace_identity arrival_identity_sha256",
     )
+    layout_variant = trace_identity.get("layout_variant", "canonical")
+    layout_contract_sha256 = trace_identity.get("layout_contract_sha256")
+    content_salt = trace_identity.get("content_salt")
+    if layout_variant not in {
+        "canonical",
+        "policy-heldout-v1",
+    }:
+        raise ContractError("trace_identity layout_variant is unsupported")
+    if layout_variant == "policy-heldout-v1":
+        _require_sha256(
+            layout_contract_sha256,
+            "trace_identity layout_contract_sha256",
+        )
+        if content_salt != "ddl-saver-policy-heldout-v1":
+            raise ContractError("held-out trace identity lacks its fixed content salt")
+    elif (
+        layout_contract_sha256 is not None
+        or content_salt is not None
+    ):
+        raise ContractError("canonical trace identity cannot carry held-out layout fields")
     geometry = _require_object(manifest["geometry"], "geometry")
     geometry_fields = {
         "model",
@@ -340,6 +457,16 @@ def validate_access_stream(rows: Sequence[Mapping[str, Any]], manifest: Mapping[
         raise ContractError("logical_block_bytes must equal row_bytes times kv_group_count")
     if geometry["tokenizer"] != trace_identity["tokenizer"]:
         raise ContractError("geometry tokenizer must equal frozen trace tokenizer")
+    if layout_variant == "policy-heldout-v1" and (
+        trace_identity["trace_schema_version"] != "saver.adaptive-trace.v3"
+        or trace_identity["request_count"] != 480
+        or geometry["model"] != POLICY_HELDOUT_MODEL_ID
+        or geometry["revision"] != POLICY_HELDOUT_MODEL_REVISION
+    ):
+        raise ContractError(
+            "policy held-out access identity requires frozen Qwen3-4B revision "
+            "and 480-request v3 trace"
+        )
     _require_int(manifest["event_count"], "access stream event_count", minimum=0)
     if int(manifest["event_count"]) != len(rows):
         raise ContractError("access stream event_count does not match rows")
@@ -416,6 +543,12 @@ def validate_access_stream(rows: Sequence[Mapping[str, Any]], manifest: Mapping[
     if len(request_order) != trace_identity["request_count"]:
         raise ContractError(
             "access stream request count differs from frozen trace identity"
+        )
+    if layout_variant == "policy-heldout-v1" and any(
+        token_count != 4096 for token_count in expected_token_start.values()
+    ):
+        raise ContractError(
+            "policy held-out requests must contain exactly 4096 prompt tokens"
         )
     if sha256_json(request_order) != trace_identity["request_order_sha256"]:
         raise ContractError("access stream request order SHA256 is invalid")
@@ -680,13 +813,28 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
 
 def validate_cost_profile(profile: Mapping[str, Any]) -> None:
     profile = _require_object(profile, "cost profile")
-    _require_schema(profile, COST_PROFILE_SCHEMA_VERSION, "cost profile")
+    schema_version = profile.get("schema_version")
+    if schema_version not in {
+        COST_PROFILE_SCHEMA_VERSION_V1,
+        COST_PROFILE_SCHEMA_VERSION,
+    }:
+        raise ContractError("cost profile has unsupported schema_version")
+    expected_fields = (
+        {"schema_version", "identity", "actions"}
+        if schema_version == COST_PROFILE_SCHEMA_VERSION_V1
+        else {"schema_version", "identity", "samples_sha256", "actions"}
+    )
     _assert_exact_keys(
         profile,
-        required={"schema_version", "identity", "actions"},
-        allowed={"schema_version", "identity", "actions"},
+        required=expected_fields,
+        allowed=expected_fields,
         label="cost profile",
     )
+    if schema_version == COST_PROFILE_SCHEMA_VERSION:
+        _require_sha256(
+            profile["samples_sha256"],
+            "cost profile samples_sha256",
+        )
     identity = _require_object(profile["identity"], "cost profile identity")
     for field in ("commit", "model", "context", "resource"):
         if field not in identity:
@@ -694,9 +842,13 @@ def validate_cost_profile(profile: Mapping[str, Any]) -> None:
         if identity[field] is None:
             raise ContractError(f"cost profile identity {field} must be observed")
     actions = _require_object(profile["actions"], "cost profile actions")
-    allowed_actions = {"recompute", "ssd_load", "ssd_store"}
+    allowed_actions = (
+        {"recompute", "ssd_load", "ssd_store"}
+        if schema_version == COST_PROFILE_SCHEMA_VERSION_V1
+        else {"recompute", "cpu_load", "ssd_load", "ssd_store"}
+    )
     if set(actions) != allowed_actions:
-        raise ContractError("cost profile actions must contain recompute, ssd_load, ssd_store")
+        raise ContractError("cost profile actions differ from its schema")
     for action, summary in actions.items():
         summary = _require_object(summary, f"cost profile {action}")
         if set(summary) != {"unit", "sample_count", "p50_us", "p95_us"}:
@@ -706,6 +858,14 @@ def validate_cost_profile(profile: Mapping[str, Any]) -> None:
         count = _require_int(summary["sample_count"], f"cost profile {action} sample_count", minimum=0)
         p50 = _require_number_or_none(summary["p50_us"], f"cost profile {action} p50_us")
         p95 = _require_number_or_none(summary["p95_us"], f"cost profile {action} p95_us")
+        if p50 is not None and float(p50) < 0:
+            raise ContractError(f"cost profile {action} p50_us must be non-negative")
+        if p95 is not None and float(p95) < 0:
+            raise ContractError(f"cost profile {action} p95_us must be non-negative")
+        if p50 is not None and p95 is not None and float(p95) < float(p50):
+            raise ContractError(
+                f"cost profile {action} p95_us must be at least p50_us"
+            )
         if any(
             isinstance(value, float) and not math.isfinite(value)
             for value in (p50, p95)
@@ -717,6 +877,852 @@ def validate_cost_profile(profile: Mapping[str, Any]) -> None:
             raise ContractError(f"cost profile {action} must use null quantiles with no samples")
         if count > 0 and (p50 is None or p95 is None):
             raise ContractError(f"cost profile {action} must report quantiles with samples")
+
+
+def validate_policy_eval_run(manifest: Mapping[str, Any]) -> None:
+    """Validate one replay invocation and every identity used to interpret it."""
+    manifest = _require_object(manifest, "policy eval run")
+    _require_schema(manifest, POLICY_EVAL_RUN_SCHEMA_VERSION, "policy eval run")
+    required = set(JSON_SCHEMAS[POLICY_EVAL_RUN_SCHEMA_VERSION]["required"])
+    _assert_exact_keys(
+        manifest,
+        required=required,
+        allowed=required,
+        label="policy eval run",
+    )
+    _require_string(manifest["run_id"], "policy eval run run_id")
+    if manifest["trace_role"] not in {"calibration", "heldout", "diagnostic"}:
+        raise ContractError("policy eval run trace_role is unsupported")
+    _require_string(manifest["created_at_utc"], "policy eval run created_at_utc")
+    argv = manifest["argv"]
+    if not isinstance(argv, list) or not all(isinstance(value, str) for value in argv):
+        raise ContractError("policy eval run argv must be a list of strings")
+    environment = _require_object(manifest["environment"], "policy eval run environment")
+    if set(environment) != {"python", "implementation", "platform"}:
+        raise ContractError("policy eval run environment has invalid fields")
+    for field in environment:
+        _require_string(environment[field], f"policy eval run environment {field}")
+    repository = _require_object(manifest["repository"], "policy eval run repository")
+    if set(repository) != {"commit", "dirty"}:
+        raise ContractError("policy eval run repository has invalid fields")
+    _require_string(repository["commit"], "policy eval run repository commit")
+    _require_bool(repository["dirty"], "policy eval run repository dirty")
+    inputs = _require_object(manifest["inputs"], "policy eval run inputs")
+    if set(inputs) != {
+        "access_stream_sha256",
+        "access_manifest_sha256",
+        "decision_trace_sha256",
+        "trace_sha256",
+        "layout_variant",
+        "layout_contract_sha256",
+        "oracle_sha256",
+        "cost_profile_sha256",
+    }:
+        raise ContractError("policy eval run inputs have invalid fields")
+    for field in ("access_stream_sha256", "access_manifest_sha256", "decision_trace_sha256"):
+        _require_sha256(inputs[field], f"policy eval run inputs {field}")
+    _require_sha256(inputs["trace_sha256"], "policy eval run inputs trace_sha256")
+    if inputs["layout_variant"] not in {"canonical", "policy-heldout-v1"}:
+        raise ContractError("policy eval run inputs layout_variant is unsupported")
+    if inputs["layout_contract_sha256"] is not None:
+        _require_sha256(
+            inputs["layout_contract_sha256"],
+            "policy eval run inputs layout_contract_sha256",
+        )
+    if manifest["trace_role"] == "heldout":
+        if (
+            inputs["layout_variant"] != "policy-heldout-v1"
+            or inputs["layout_contract_sha256"] is None
+        ):
+            raise ContractError("heldout run must bind policy-heldout-v1")
+    elif manifest["trace_role"] == "calibration" and (
+        inputs["layout_variant"] != "canonical"
+        or inputs["layout_contract_sha256"] is not None
+    ):
+        raise ContractError("calibration run must bind the canonical layout")
+    for field in ("oracle_sha256", "cost_profile_sha256"):
+        if inputs[field] is not None:
+            _require_sha256(inputs[field], f"policy eval run inputs {field}")
+    model = _require_object(manifest["model"], "policy eval run model")
+    if set(model) != {"id", "revision", "tokenizer"}:
+        raise ContractError("policy eval run model has invalid fields")
+    _require_string(model["id"], "policy eval run model id")
+    _require_string(model["revision"], "policy eval run model revision")
+    _require_object(model["tokenizer"], "policy eval run model tokenizer")
+    geometry = _require_object(manifest["geometry"], "policy eval run geometry")
+    for field in ("block_tokens", "kv_group_count", "row_bytes", "logical_block_bytes"):
+        _require_int(geometry.get(field), f"policy eval run geometry {field}", minimum=1)
+    if geometry["logical_block_bytes"] != geometry["row_bytes"] * geometry["kv_group_count"]:
+        raise ContractError("policy eval run geometry does not close logical block bytes")
+    policy = _require_object(manifest["policy"], "policy eval run policy")
+    if set(policy) != {"policy_id", "is_oracle", "adapter_source_sha256", "config"}:
+        raise ContractError("policy eval run policy has invalid fields")
+    _require_string(policy["policy_id"], "policy eval run policy id")
+    _require_bool(policy["is_oracle"], "policy eval run policy is_oracle")
+    _require_sha256(
+        policy["adapter_source_sha256"],
+        "policy eval run policy adapter_source_sha256",
+    )
+    _require_object(policy["config"], "policy eval run policy config")
+    _require_int(manifest["capacity_bytes"], "policy eval run capacity_bytes", minimum=1)
+    if manifest["replay_mode"] not in {
+        "logical_full_resident",
+        "logical_production_bounded",
+        "reference_snapshot",
+    }:
+        raise ContractError("policy eval run replay_mode is unsupported")
+    timing = _require_object(manifest["timing"], "policy eval run timing")
+    if set(timing) != {
+        "clock",
+        "replay_started_ns",
+        "replay_finished_ns",
+        "replay_elapsed_ns",
+    }:
+        raise ContractError("policy eval run timing has invalid fields")
+    if timing["clock"] != "perf_counter_ns":
+        raise ContractError("policy eval run timing clock must be perf_counter_ns")
+    started = _require_int(timing["replay_started_ns"], "policy eval run replay_started_ns")
+    finished = _require_int(timing["replay_finished_ns"], "policy eval run replay_finished_ns")
+    elapsed = _require_int(timing["replay_elapsed_ns"], "policy eval run replay_elapsed_ns")
+    if finished < started or elapsed != finished - started:
+        raise ContractError("policy eval run timing does not close")
+
+
+def _validate_policy_segment(segment: Any, label: str) -> None:
+    segment = _require_object(segment, label)
+    required = {
+        "request_count",
+        "eligible_prefix_tokens",
+        "ordinary_hit_tokens",
+        "continuous_prefix_hit_tokens",
+        "ordinary_hit_rate",
+        "continuous_prefix_hit_rate",
+    }
+    if set(segment) != required:
+        raise ContractError(f"{label} has invalid fields")
+    _require_int(segment["request_count"], f"{label} request_count")
+    denominator = _require_int(
+        segment["eligible_prefix_tokens"],
+        f"{label} eligible_prefix_tokens",
+    )
+    ordinary = _require_int(segment["ordinary_hit_tokens"], f"{label} ordinary_hit_tokens")
+    continuous = _require_int(
+        segment["continuous_prefix_hit_tokens"],
+        f"{label} continuous_prefix_hit_tokens",
+    )
+    if continuous > ordinary or ordinary > denominator:
+        raise ContractError(f"{label} hit tokens do not close against denominator")
+    for field, numerator in (
+        ("ordinary_hit_rate", ordinary),
+        ("continuous_prefix_hit_rate", continuous),
+    ):
+        value = _require_number_or_none(segment[field], f"{label} {field}")
+        expected = (numerator / denominator) if denominator else None
+        if value is None:
+            if expected is not None:
+                raise ContractError(f"{label} {field} is unexpectedly null")
+        elif not math.isfinite(float(value)) or expected is None or not math.isclose(
+            float(value), expected, rel_tol=1e-12, abs_tol=1e-12
+        ):
+            raise ContractError(f"{label} {field} is inconsistent")
+
+
+def validate_policy_evaluation(report: Mapping[str, Any]) -> None:
+    report = _require_object(report, "policy evaluation")
+    _require_schema(report, POLICY_EVALUATION_SCHEMA_VERSION, "policy evaluation")
+    required = set(JSON_SCHEMAS[POLICY_EVALUATION_SCHEMA_VERSION]["required"])
+    _assert_exact_keys(report, required=required, allowed=required, label="policy evaluation")
+    identity = _require_object(report["identity"], "policy evaluation identity")
+    expected_identity = {
+        "run_manifest_sha256",
+        "access_stream_sha256",
+        "decision_trace_sha256",
+        "decision_semantic_sha256",
+        "cost_profile_sha256",
+        "policy_id",
+        "trace_role",
+        "replay_mode",
+        "capacity_bytes",
+        "geometry_sha256",
+        "policy_config",
+    }
+    if set(identity) != expected_identity:
+        raise ContractError("policy evaluation identity has invalid fields")
+    for field in (
+        "run_manifest_sha256",
+        "access_stream_sha256",
+        "decision_trace_sha256",
+        "decision_semantic_sha256",
+        "geometry_sha256",
+    ):
+        _require_sha256(identity[field], f"policy evaluation identity {field}")
+    if identity["cost_profile_sha256"] is not None:
+        _require_sha256(
+            identity["cost_profile_sha256"],
+            "policy evaluation identity cost_profile_sha256",
+        )
+    for field in ("policy_id", "trace_role", "replay_mode"):
+        _require_string(identity[field], f"policy evaluation identity {field}")
+    _require_int(identity["capacity_bytes"], "policy evaluation identity capacity_bytes", minimum=1)
+    policy_config = _require_object(
+        identity["policy_config"],
+        "policy evaluation identity policy_config",
+    )
+    _assert_no_oracle_fields(policy_config, "policy evaluation identity policy_config")
+    metrics = _require_object(report["metrics"], "policy evaluation metrics")
+    if set(metrics) != {
+        "overall",
+        "by_phase",
+        "by_scenario",
+        "decision_cpu",
+        "fallback_count",
+        "truncated_decision_count",
+        "cost",
+    }:
+        raise ContractError("policy evaluation metrics have invalid fields")
+    _validate_policy_segment(metrics["overall"], "policy evaluation overall")
+    for dimension in ("by_phase", "by_scenario"):
+        segments = _require_object(metrics[dimension], f"policy evaluation {dimension}")
+        for name, segment in segments.items():
+            _require_string(name, f"policy evaluation {dimension} name")
+            _validate_policy_segment(segment, f"policy evaluation {dimension} {name}")
+    decision_cpu = _require_object(metrics["decision_cpu"], "policy evaluation decision_cpu")
+    if set(decision_cpu) != {"count", "sum_ns", "mean_ns", "p50_ns", "p95_ns", "p99_ns"}:
+        raise ContractError("policy evaluation decision_cpu has invalid fields")
+    count = _require_int(decision_cpu["count"], "policy evaluation decision_cpu count")
+    _require_int(decision_cpu["sum_ns"], "policy evaluation decision_cpu sum_ns")
+    for field in ("mean_ns", "p50_ns", "p95_ns", "p99_ns"):
+        value = _require_number_or_none(decision_cpu[field], f"policy evaluation decision_cpu {field}")
+        if (count == 0) != (value is None):
+            raise ContractError("policy evaluation decision quantiles must be null iff empty")
+        if value is not None and (not math.isfinite(float(value)) or value < 0):
+            raise ContractError("policy evaluation decision timing must be finite and non-negative")
+    _require_int(metrics["fallback_count"], "policy evaluation fallback_count")
+    _require_int(
+        metrics["truncated_decision_count"],
+        "policy evaluation truncated_decision_count",
+    )
+    cost = _require_object(metrics["cost"], "policy evaluation cost")
+    if set(cost) != {
+        "available",
+        "recompute_us_per_token",
+        "cpu_load_us_per_token",
+        "avoided_recompute_us",
+        "cpu_load_us",
+        "decision_cpu_us",
+        "net_prefix_saved_us",
+    }:
+        raise ContractError("policy evaluation cost has invalid fields")
+    available = _require_bool(cost["available"], "policy evaluation cost available")
+    for field in (
+        "recompute_us_per_token",
+        "cpu_load_us_per_token",
+        "avoided_recompute_us",
+        "cpu_load_us",
+        "net_prefix_saved_us",
+    ):
+        value = _require_number_or_none(cost[field], f"policy evaluation cost {field}")
+        if available != (value is not None):
+            raise ContractError("policy evaluation cost availability is inconsistent")
+    decision_cpu_us = _require_number_or_none(
+        cost["decision_cpu_us"],
+        "policy evaluation cost decision_cpu_us",
+    )
+    if (
+        decision_cpu_us is None
+        or decision_cpu_us < 0
+        or not math.isclose(
+            float(decision_cpu_us),
+            float(decision_cpu["sum_ns"]) / 1_000.0,
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        )
+    ):
+        raise ContractError("policy evaluation decision_cpu_us must be non-negative")
+    expected_mean = (
+        float(decision_cpu["sum_ns"]) / count if count else None
+    )
+    if (
+        (expected_mean is None) != (decision_cpu["mean_ns"] is None)
+        or expected_mean is not None
+        and not math.isclose(
+            float(decision_cpu["mean_ns"]),
+            expected_mean,
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        )
+    ):
+        raise ContractError("policy evaluation decision CPU mean does not close")
+    if available:
+        expected_avoided = (
+            float(cost["recompute_us_per_token"])
+            * metrics["overall"]["continuous_prefix_hit_tokens"]
+        )
+        expected_cpu_load = (
+            float(cost["cpu_load_us_per_token"])
+            * metrics["overall"]["continuous_prefix_hit_tokens"]
+        )
+        if not math.isclose(
+            float(cost["avoided_recompute_us"]),
+            expected_avoided,
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        ) or not math.isclose(
+            float(cost["cpu_load_us"]),
+            expected_cpu_load,
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        ) or not math.isclose(
+            float(cost["net_prefix_saved_us"]),
+            expected_avoided
+            - expected_cpu_load
+            - float(decision_cpu_us),
+            rel_tol=1e-12,
+            abs_tol=1e-12,
+        ):
+            raise ContractError("policy evaluation cost arithmetic does not close")
+    qualification = _require_object(report["qualification"], "policy evaluation qualification")
+    if set(qualification) != {
+        "oracle_policy",
+        "repository_clean",
+        "fallback_free",
+        "cost_available",
+        "semantic_stable",
+        "native_candidate_eligible",
+    }:
+        raise ContractError("policy evaluation qualification has invalid fields")
+    for field in qualification:
+        _require_bool(qualification[field], f"policy evaluation qualification {field}")
+    if qualification["fallback_free"] != (metrics["fallback_count"] == 0):
+        raise ContractError("policy evaluation fallback qualification is inconsistent")
+    if qualification["cost_available"] != available:
+        raise ContractError("policy evaluation cost qualification is inconsistent")
+    expected_eligible = (
+        not qualification["oracle_policy"]
+        and qualification["repository_clean"]
+        and qualification["fallback_free"]
+        and qualification["cost_available"]
+        and qualification["semantic_stable"]
+    )
+    if qualification["native_candidate_eligible"] != expected_eligible:
+        raise ContractError("policy evaluation native eligibility is inconsistent")
+
+
+def validate_policy_comparison(report: Mapping[str, Any]) -> None:
+    report = _require_object(report, "policy comparison")
+    _require_schema(report, POLICY_COMPARISON_SCHEMA_VERSION, "policy comparison")
+    required = set(JSON_SCHEMAS[POLICY_COMPARISON_SCHEMA_VERSION]["required"])
+    _assert_exact_keys(report, required=required, allowed=required, label="policy comparison")
+    identity = _require_object(report["identity"], "policy comparison identity")
+    if set(identity) != {
+        "baseline_evaluation_sha256",
+        "candidate_evaluation_sha256",
+        "bounded_belady_evaluation_sha256",
+    }:
+        raise ContractError("policy comparison identity has invalid fields")
+    for field in identity:
+        _require_sha256(identity[field], f"policy comparison identity {field}")
+    deltas = _require_object(report["deltas"], "policy comparison deltas")
+    if set(deltas) != {
+        "ordinary_hit_tokens_vs_lru",
+        "continuous_prefix_hit_tokens_vs_lru",
+        "continuous_prefix_hit_tokens_below_belady_ordinary_ceiling",
+        "decision_cpu_us_vs_lru",
+        "net_prefix_saved_us_vs_lru",
+    }:
+        raise ContractError("policy comparison deltas have invalid fields")
+    for field, value in deltas.items():
+        number = _require_number_or_none(value, f"policy comparison delta {field}")
+        if number is not None and not math.isfinite(float(number)):
+            raise ContractError("policy comparison deltas must be finite")
+    gates = _require_object(report["gates"], "policy comparison gates")
+    expected_gates = {
+        "identity_match",
+        "heldout_trace",
+        "primary_capacity_and_mode",
+        "candidate_non_oracle",
+        "repository_clean",
+        "fallback_free",
+        "semantic_stable",
+        "cost_available",
+        "continuous_prefix_above_lru",
+        "net_prefix_saved_above_lru",
+        "does_not_exceed_bounded_belady_ordinary_ceiling",
+        "native_ab_qualified",
+    }
+    if set(gates) != expected_gates:
+        raise ContractError("policy comparison gates have invalid fields")
+    for field in gates:
+        _require_bool(gates[field], f"policy comparison gate {field}")
+    expected_qualified = all(
+        gates[field] for field in expected_gates - {"native_ab_qualified"}
+    )
+    if gates["native_ab_qualified"] != expected_qualified:
+        raise ContractError("policy comparison native A/B qualification is inconsistent")
+    warnings = report["warnings"]
+    if not isinstance(warnings, list) or not all(isinstance(value, str) and value for value in warnings):
+        raise ContractError("policy comparison warnings must be non-empty strings")
+
+
+def validate_policy_alpha_selection(report: Mapping[str, Any]) -> None:
+    report = _require_object(report, "policy alpha selection")
+    _require_schema(
+        report,
+        POLICY_ALPHA_SELECTION_SCHEMA_VERSION,
+        "policy alpha selection",
+    )
+    required = set(JSON_SCHEMAS[POLICY_ALPHA_SELECTION_SCHEMA_VERSION]["required"])
+    _assert_exact_keys(
+        report,
+        required=required,
+        allowed=required,
+        label="policy alpha selection",
+    )
+    identity = _require_object(report["identity"], "policy alpha selection identity")
+    if set(identity) != {
+        "access_stream_sha256",
+        "replay_mode",
+        "capacity_bytes",
+        "geometry_sha256",
+        "evaluation_sha256_by_alpha",
+        "repository_commit",
+        "policy_id",
+        "adapter_source_sha256",
+        "selected_policy_config",
+        "selected_run_manifest_sha256",
+    }:
+        raise ContractError("policy alpha selection identity has invalid fields")
+    for field in (
+        "access_stream_sha256",
+        "geometry_sha256",
+        "adapter_source_sha256",
+        "selected_run_manifest_sha256",
+    ):
+        _require_sha256(identity[field], f"policy alpha selection identity {field}")
+    for field in ("repository_commit", "policy_id"):
+        _require_string(
+            identity[field],
+            f"policy alpha selection identity {field}",
+        )
+    _require_object(
+        identity["selected_policy_config"],
+        "policy alpha selection selected policy config",
+    )
+    if identity["replay_mode"] != "logical_production_bounded":
+        raise ContractError("policy alpha selection requires bounded replay")
+    _require_int(identity["capacity_bytes"], "policy alpha selection capacity_bytes", minimum=1)
+    evaluation_shas = _require_object(
+        identity["evaluation_sha256_by_alpha"],
+        "policy alpha selection evaluation SHA map",
+    )
+    if set(evaluation_shas) != {"1", "2", "3"}:
+        raise ContractError("policy alpha selection must bind alpha 1, 2, and 3")
+    for alpha, digest in evaluation_shas.items():
+        _require_sha256(digest, f"policy alpha selection alpha {alpha} SHA")
+    ranking = report["ranking"]
+    if not isinstance(ranking, list) or len(ranking) != 3:
+        raise ContractError("policy alpha selection ranking must contain three rows")
+    ranked_alphas: list[int] = []
+    for row in ranking:
+        row = _require_object(row, "policy alpha selection ranking row")
+        if set(row) != {
+            "alpha",
+            "net_prefix_saved_us",
+            "decision_cpu_p95_ns",
+            "evaluation_sha256",
+        }:
+            raise ContractError("policy alpha selection ranking row has invalid fields")
+        alpha = _require_int(row["alpha"], "policy alpha selection alpha", minimum=1)
+        if alpha not in {1, 2, 3}:
+            raise ContractError("policy alpha selection alpha is outside the frozen grid")
+        ranked_alphas.append(alpha)
+        for field in ("net_prefix_saved_us", "decision_cpu_p95_ns"):
+            value = _require_number_or_none(row[field], f"policy alpha selection {field}")
+            if value is None or not math.isfinite(float(value)):
+                raise ContractError("policy alpha selection metrics must be finite")
+        _require_sha256(
+            row["evaluation_sha256"],
+            "policy alpha selection evaluation SHA",
+        )
+        if row["evaluation_sha256"] != evaluation_shas[str(alpha)]:
+            raise ContractError(
+                "policy alpha selection ranking SHA differs from identity map"
+            )
+    if sorted(ranked_alphas) != [1, 2, 3]:
+        raise ContractError("policy alpha selection ranking does not cover the grid")
+    expected_ranking = sorted(
+        ranking,
+        key=lambda row: (
+            -float(row["net_prefix_saved_us"]),
+            float(row["decision_cpu_p95_ns"]),
+            int(row["alpha"]),
+        ),
+    )
+    if ranking != expected_ranking:
+        raise ContractError(
+            "policy alpha selection ranking does not follow the frozen rule"
+        )
+    selected_alpha = _require_int(
+        report["selected_alpha"],
+        "policy alpha selection selected_alpha",
+        minimum=1,
+    )
+    if selected_alpha != ranking[0]["alpha"]:
+        raise ContractError("policy alpha selection must select the first ranked alpha")
+    if identity["selected_policy_config"].get("alpha") != selected_alpha:
+        raise ContractError(
+            "policy alpha selection config does not bind the selected alpha"
+        )
+    if report["selection_rule"] != (
+        "max_net_prefix_saved_us_then_min_decision_cpu_p95_ns_then_min_alpha"
+    ):
+        raise ContractError("policy alpha selection rule is unsupported")
+
+
+def validate_native_reference_snapshot(snapshot: Mapping[str, Any]) -> None:
+    """Validate independent native decisions without admitting future outcomes."""
+    snapshot = _require_object(snapshot, "native reference snapshot")
+    _require_schema(
+        snapshot,
+        NATIVE_REFERENCE_SNAPSHOT_SCHEMA_VERSION,
+        "native reference snapshot",
+    )
+    required = set(JSON_SCHEMAS[NATIVE_REFERENCE_SNAPSHOT_SCHEMA_VERSION]["required"])
+    _assert_exact_keys(
+        snapshot,
+        required=required,
+        allowed=required,
+        label="native reference snapshot",
+    )
+    identity = _require_object(snapshot["identity"], "native reference snapshot identity")
+    if set(identity) != {
+        "run_id",
+        "git_commit",
+        "git_dirty",
+        "model",
+        "revision",
+        "geometry",
+        "capacity_blocks",
+        "access_stream_sha256",
+        "access_manifest_sha256",
+        "native_events_sha256",
+    }:
+        raise ContractError("native reference snapshot identity has invalid fields")
+    for field in ("run_id", "git_commit", "model", "revision"):
+        _require_string(identity[field], f"native reference snapshot identity {field}")
+    _require_bool(identity["git_dirty"], "native reference snapshot identity git_dirty")
+    _require_object(identity["geometry"], "native reference snapshot identity geometry")
+    _require_int(
+        identity["capacity_blocks"],
+        "native reference snapshot identity capacity_blocks",
+        minimum=1,
+    )
+    for field in (
+        "access_stream_sha256",
+        "access_manifest_sha256",
+        "native_events_sha256",
+    ):
+        _require_sha256(
+            identity[field],
+            f"native reference snapshot identity {field}",
+        )
+    authority = _require_object(
+        snapshot["authority"],
+        "native reference snapshot authority",
+    )
+    if set(authority) != {
+        "model_revision_closed",
+        "native_content_identity_closed",
+        "native_ab_eligible",
+        "missing_authorities",
+    }:
+        raise ContractError(
+            "native reference snapshot authority has invalid fields"
+        )
+    for field in (
+        "model_revision_closed",
+        "native_content_identity_closed",
+        "native_ab_eligible",
+    ):
+        _require_bool(
+            authority[field],
+            f"native reference snapshot authority {field}",
+        )
+    missing_authorities = authority["missing_authorities"]
+    if (
+        not isinstance(missing_authorities, list)
+        or not missing_authorities
+        or not all(
+            isinstance(value, str) and value
+            for value in missing_authorities
+        )
+        or authority["model_revision_closed"]
+        or authority["native_content_identity_closed"]
+        or authority["native_ab_eligible"]
+    ):
+        raise ContractError(
+            "native reference snapshot must remain diagnostic until "
+            "revision and native-content authorities are supplied"
+        )
+    decisions = snapshot["decisions"]
+    if not isinstance(decisions, list) or not decisions:
+        raise ContractError("native reference snapshot decisions must be a non-empty list")
+    seen_ids: set[str] = set()
+    last_seq = -1
+    for decision in decisions:
+        decision = _require_object(decision, "native reference decision")
+        expected_fields = {
+            "decision_id",
+            "decision_seq",
+            "step",
+            "policy_mode",
+            "required_free_blocks",
+            "candidate_window_truncated",
+            "resident_rows",
+            "candidate_key_ids",
+            "native_key_mapping",
+            "policy_state",
+            "proposed_key_ids",
+            "selected_key_ids",
+            "fallback_reason",
+            "state_digest",
+            "applied_key_ids",
+        }
+        if set(decision) != expected_fields:
+            raise ContractError("native reference decision has invalid fields")
+        decision_id = _require_string(decision["decision_id"], "native reference decision id")
+        if decision_id in seen_ids:
+            raise ContractError("native reference decision IDs must be unique")
+        seen_ids.add(decision_id)
+        sequence = _require_int(
+            decision["decision_seq"],
+            "native reference decision sequence",
+        )
+        if sequence != last_seq + 1:
+            raise ContractError("native reference decision sequence must be contiguous")
+        last_seq = sequence
+        _require_int(decision["step"], "native reference decision step")
+        _require_string(decision["policy_mode"], "native reference decision policy_mode")
+        _require_int(
+            decision["required_free_blocks"],
+            "native reference decision required_free_blocks",
+            minimum=1,
+        )
+        _require_bool(
+            decision["candidate_window_truncated"],
+            "native reference decision candidate_window_truncated",
+        )
+        resident_rows = decision["resident_rows"]
+        if not isinstance(resident_rows, list) or not resident_rows:
+            raise ContractError("native reference decision resident_rows must be non-empty")
+        resident_ids: list[str] = []
+        for resident in resident_rows:
+            resident = _require_object(resident, "native reference resident")
+            expected_resident_fields = {
+                "native_key_id",
+                "logical_content_id",
+                "request_positions",
+                "group_index",
+                "logical_position",
+                "logical_bytes",
+                "token_count",
+                "protected",
+                "ref_count",
+                "backing_tier",
+                "in_flight",
+                "eligible",
+                "filter_reasons",
+                "signals",
+            }
+            if set(resident) != expected_resident_fields:
+                raise ContractError("native reference resident has invalid fields")
+            native_key = _require_string(
+                resident["native_key_id"],
+                "native reference resident native_key_id",
+            )
+            resident_ids.append(native_key)
+            if resident["logical_content_id"] is not None:
+                _require_string(
+                    resident["logical_content_id"],
+                    "native reference resident logical_content_id",
+                )
+            positions = _require_object(
+                resident["request_positions"],
+                "native reference resident request_positions",
+            )
+            for request_id, position in positions.items():
+                _require_string(request_id, "native reference resident request id")
+                _require_int(position, "native reference resident request position")
+            for field in ("group_index", "logical_position", "logical_bytes", "token_count"):
+                if resident[field] is not None:
+                    _require_int(
+                        resident[field],
+                        f"native reference resident {field}",
+                    )
+            _require_bool(resident["protected"], "native reference resident protected")
+            _require_int(resident["ref_count"], "native reference resident ref_count")
+            if resident["backing_tier"] is not None:
+                _require_string(
+                    resident["backing_tier"],
+                    "native reference resident backing_tier",
+                )
+            _require_bool(resident["in_flight"], "native reference resident in_flight")
+            _require_bool(resident["eligible"], "native reference resident eligible")
+            reasons = resident["filter_reasons"]
+            if not isinstance(reasons, list) or not all(
+                isinstance(reason, str) and reason for reason in reasons
+            ):
+                raise ContractError("native reference resident filter_reasons are invalid")
+            if resident["eligible"] == bool(reasons):
+                raise ContractError("native reference resident eligibility and reasons disagree")
+            _require_object(resident["signals"], "native reference resident signals")
+        if len(resident_ids) != len(set(resident_ids)):
+            raise ContractError("native reference resident keys must be unique")
+        candidate_ids = decision["candidate_key_ids"]
+        native_mapping = decision["native_key_mapping"]
+        if not isinstance(native_mapping, list) or len(native_mapping) != len(resident_rows):
+            raise ContractError("native reference key mapping must cover every resident")
+        mapped_ids: list[str] = []
+        mapping_by_id: dict[str, Mapping[str, Any]] = {}
+        for mapping in native_mapping:
+            mapping = _require_object(mapping, "native reference key mapping")
+            if set(mapping) != {
+                "native_key_id",
+                "native_content_hash",
+                "group_index",
+                "request_positions",
+                "last_request_binding",
+                "logical_content_id",
+                "mapping_status",
+            }:
+                raise ContractError("native reference key mapping has invalid fields")
+            mapped_id = _require_string(
+                mapping["native_key_id"],
+                "native reference mapping native_key_id",
+            )
+            mapped_ids.append(mapped_id)
+            mapping_by_id[mapped_id] = mapping
+            _require_string(
+                mapping["native_content_hash"],
+                "native reference mapping native_content_hash",
+            )
+            _require_int(mapping["group_index"], "native reference mapping group_index")
+            _require_object(
+                mapping["request_positions"],
+                "native reference mapping request_positions",
+            )
+            if mapping["last_request_binding"] is not None:
+                binding = _require_object(
+                    mapping["last_request_binding"],
+                    "native reference mapping last_request_binding",
+                )
+                if set(binding) != {"request_id", "logical_position"}:
+                    raise ContractError("native reference last_request_binding has invalid fields")
+                _require_string(
+                    binding["request_id"],
+                    "native reference mapping request_id",
+                )
+                _require_int(
+                    binding["logical_position"],
+                    "native reference mapping logical_position",
+                )
+            _require_string(
+                mapping["logical_content_id"],
+                "native reference mapping logical_content_id",
+            )
+            if mapping["mapping_status"] != "resolved_from_access_stream":
+                raise ContractError("native reference mapping must be resolved from access stream")
+        if mapped_ids != resident_ids:
+            raise ContractError("native reference key mapping order differs from residents")
+        for resident in resident_rows:
+            mapping = mapping_by_id[resident["native_key_id"]]
+            if (
+                resident["group_index"] != mapping["group_index"]
+                or resident["logical_content_id"]
+                != mapping["logical_content_id"]
+                or dict(resident["request_positions"])
+                != dict(mapping["request_positions"])
+            ):
+                raise ContractError(
+                    "native reference resident differs from its access mapping authority"
+                )
+        proposed = decision["proposed_key_ids"]
+        selected = decision["selected_key_ids"]
+        applied = decision["applied_key_ids"]
+        for label, values in (
+            ("candidate", candidate_ids),
+            ("proposed", proposed),
+            ("selected", selected),
+            ("applied", applied),
+        ):
+            if not isinstance(values, list) or len(values) != len(set(values)) or not all(
+                isinstance(value, str) and value for value in values
+            ):
+                raise ContractError(f"native reference {label} keys are invalid")
+        eligible_ids = [
+            resident["native_key_id"]
+            for resident in resident_rows
+            if resident["eligible"]
+        ]
+        if candidate_ids != eligible_ids[: len(candidate_ids)]:
+            raise ContractError("native reference candidate window does not preserve eligible order")
+        if not set(proposed).issubset(candidate_ids) or not set(selected).issubset(candidate_ids):
+            raise ContractError("native reference selected/proposed key is outside candidates")
+        if len(selected) != decision["required_free_blocks"]:
+            raise ContractError(
+                "native reference selected count differs from required free blocks"
+            )
+        if decision["fallback_reason"] is None and proposed != selected:
+            raise ContractError(
+                "native reference fallback-free proposal differs from selection"
+            )
+        if applied != selected:
+            raise ContractError("native reference decision does not close selected→applied")
+        policy_state = _require_object(
+            decision["policy_state"],
+            "native reference decision policy_state",
+        )
+        if decision["fallback_reason"] is not None:
+            _require_string(
+                decision["fallback_reason"],
+                "native reference decision fallback_reason",
+            )
+        state_digest = _require_sha256(
+            decision["state_digest"],
+            "native reference decision state_digest",
+        )
+        expected_state_digest = sha256_bytes(
+            json.dumps(
+                dict(policy_state),
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        if state_digest != expected_state_digest:
+            raise ContractError("native reference decision state digest is invalid")
+    ghost_stream = _require_object(
+        snapshot["ghost_event_stream"],
+        "native reference snapshot ghost_event_stream",
+    )
+    if set(ghost_stream) != {"sha256", "event_count", "audited_separately"}:
+        raise ContractError("native reference ghost_event_stream has invalid fields")
+    _require_sha256(ghost_stream["sha256"], "native reference ghost_event_stream sha256")
+    _require_int(ghost_stream["event_count"], "native reference ghost_event_stream event_count")
+    if ghost_stream["audited_separately"] is not True:
+        raise ContractError("native reference ghost events must be audited separately")
+    physical = _require_object(
+        snapshot["physical_reconciliation"],
+        "native reference snapshot physical_reconciliation",
+    )
+    if set(physical) != {"sha256", "policy_input"}:
+        raise ContractError("native reference physical_reconciliation has invalid fields")
+    if physical["sha256"] is not None:
+        _require_sha256(
+            physical["sha256"],
+            "native reference physical_reconciliation sha256",
+        )
+    if physical["policy_input"] is not False:
+        raise ContractError("future physical completion cannot be policy input")
 
 
 def validate_physical_reconciliation(report: Mapping[str, Any]) -> None:

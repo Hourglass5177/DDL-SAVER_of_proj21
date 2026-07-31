@@ -25,6 +25,11 @@ group/family/parent/tenant/session等值关系，不能用标签改名冒充不�
 另以两个固定pair闭合same-boundary正确性，但当前480 replay本身仍缺逐请求同边界oracle，
 也没有顺序平衡、多seed或SLO边界证据，因此仍不是正式性能trace。
 
+策略回放另有冻结的`policy-heldout-v1`布局：它复用v3内容合同，但固定Qwen3-4B revision、
+480×4096、128 suffix、32 output、high-burst、2 RPS、seed `20260731`和独立content salt，
+并按phase轮换scenario外层顺序。该布局只在calibration冻结alpha和策略semantic SHA后使用；
+禁止根据heldout结果调参。默认canonical布局和既有v3工件保持不变。
+
 ## 必须保留的工件字段
 
 JSONL逐请求至少包含：
@@ -77,6 +82,17 @@ python experiments/generate_adaptive_trace.py \
   --request-rate 2 \
   --arrival-profile high_burst \
   --seed 42
+```
+
+正式策略heldout只允许以下冻结命令：
+
+```bash
+python experiments/generate_adaptive_trace.py \
+  --model-path /actual/Qwen3-4B/revision-1cfa9a7208912126459214e8b04321603b3df60c \
+  --output-dir tmp/policy-heldout-v1 \
+  --trace-version v3 --layout-variant policy-heldout-v1 \
+  --context-len 4096 --suffix-len 128 --output-len 32 \
+  --request-rate 2 --arrival-profile high_burst --seed 20260731
 ```
 
 当前仍只允许`connectivity-only`或明确的diagnostic：

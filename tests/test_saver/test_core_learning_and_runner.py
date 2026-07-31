@@ -17,20 +17,59 @@ from experiments.policy_replay.contracts import (
     ContractError,
     jsonl_bytes,
     sha256_bytes,
+    sha256_json,
     validate_access_event,
     validate_access_stream,
+    validate_cost_profile,
     validate_decision_trace,
+    validate_native_reference_snapshot,
     validate_oracle_sidecar,
     validate_physical_reconciliation,
+    validate_policy_comparison,
+    validate_policy_alpha_selection,
+    validate_policy_eval_run,
+    validate_policy_evaluation,
+    write_json,
+    write_jsonl,
+)
+from experiments.policy_replay.evaluation import (
+    _assert_run_reproduces_from_sources,
+    _compare_reconstructed_evaluations,
+    _select_reconstructed_prefix_density_alpha,
+    _validate_shared_alpha_authority,
+    _validate_heldout_preregistration,
+    analyze_policy_run,
+    build_policy_eval_run,
+    compare_policy_evaluations,
+    select_prefix_density_alpha,
 )
 from experiments.policy_replay.materialize import (
     build_access_stream,
     build_oracle_sidecar,
+    load_access_artifact,
+)
+from experiments.policy_replay.native_snapshot import (
+    build_native_reference_snapshot,
+    reproduce_native_reference_snapshot,
+)
+from experiments.policy_replay.policies import (
+    ByteAwareARCPolicy,
+    PrefixDensityPolicy,
+    SIEVEPolicy,
+    ValueDensityPolicy,
+    create_policy,
 )
 from experiments.policy_replay.replay import (
+    BeladyPolicy,
+    EvictionContext,
     LRUPolicy,
+    PolicyAccessEvent,
     ReplayConfig,
     ReplayError,
+    ReplayFeedback,
+    ResidentCandidate,
+    VictimDecision,
+    decision_semantic_sha256,
     replay_access_stream,
     replay_reference_snapshot,
 )
@@ -312,6 +351,338 @@ def test_physical_eviction_uses_scheduler_step_not_access_counter(monkeypatch):
     )
     assert applied["decision_id"] == decision["decision_id"]
     assert applied["key_id"] == decision["selected_key_ids"][0]
+    closed = next(
+        event
+        for event in recorder.events
+        if event["event"] == "policy_eviction_decision_closed"
+    )
+    assert closed["decision_id"] == decision["decision_id"]
+    assert closed["selected_key_ids"] == closed["applied_key_ids"]
+    assert decision["reference_snapshot_schema_version"] == (
+        "saver.native-reference-snapshot.v1"
+    )
+    assert decision["producer_invariant_failures"] == []
+    assert decision["future_gpu_or_ssd_completion_is_policy_input"] is False
+    assert decision["resident_rows"]
+    assert decision["native_key_mapping"]
+    assert decision["policy_state"]["ghost"][
+        "registry_required_for_current_decision"
+    ] is False
+    assert all(
+        set(row["signals"])
+        >= {
+            "key",
+            "token_start",
+            "token_count",
+            "access_count",
+            "ref_count",
+            "cpu_resident",
+            "ssd_resident",
+            "recompute_cost_us",
+            "load_cost_us",
+        }
+        for row in decision["resident_rows"]
+        if row["eligible"]
+    )
+
+    # The raw producer intentionally leaves model/revision/logical identity to
+    # authoritative joins.  Materialization closes those fields from the
+    # process envelope, geometry manifest, and exact request positions.
+    class NativeTokenizer:
+        def encode(self, prompt, add_special_tokens=False):
+            assert add_special_tokens is False
+            return [int(value) for value in prompt.split()]
+
+    native_tokenizer_identity = {
+        "name_or_path": "native-tiny",
+        "class": "NativeTokenizer",
+        "vocab_size": 64,
+    }
+    native_geometry = {
+        "model": "native-tiny-model",
+        "revision": "native-frozen",
+        "tokenizer": native_tokenizer_identity,
+        "logical_content_id_algorithm": (
+            "saver.policy-content-chain-sha256.v1"
+        ),
+        "native_hash_algorithm": "sha256",
+        "namespace_identity": "native-test",
+        "block_tokens": 16,
+        "kv_group_count": 1,
+        "row_bytes": 8,
+        "logical_block_bytes": 8,
+        "source": "unit-test-native-geometry",
+    }
+    native_access_rows, native_access_manifest = build_access_stream(
+        [
+            {
+                "request_id": "trace-request",
+                "prompt": " ".join(str(index) for index in range(32)),
+                "prompt_tokens": 32,
+                "arrival_offset_ms": 0.0,
+                "phase": "learn",
+                "scenario": "rag",
+            }
+        ],
+        {
+            "trace_sha256": "e" * 64,
+            "trace_schema_version": "saver.adaptive-trace.v3",
+            "tokenizer": native_tokenizer_identity,
+        },
+        tokenizer=NativeTokenizer(),
+        geometry_identity=native_geometry,
+    )
+    first_native_decision_events = copy.deepcopy(recorder.events)
+    raw_native_events = [
+        {
+            "schema_version": 4,
+            "run_id": "native-reference-test",
+            "role": "scheduler",
+            "pid": 1,
+            "timestamp_ns": 1,
+            "event": "process_start",
+            "git_commit": "native-test-commit",
+            "git_dirty": False,
+            "model_id": "native-tiny-model",
+        },
+        *[
+            {
+                "schema_version": 4,
+                "run_id": "native-reference-test",
+                "role": "scheduler",
+                "pid": 1,
+                "timestamp_ns": index + 2,
+                **event,
+            }
+            for index, event in enumerate(first_native_decision_events)
+        ],
+    ]
+    native_snapshot = build_native_reference_snapshot(
+        access_rows=native_access_rows,
+        access_manifest=native_access_manifest,
+        native_events=raw_native_events,
+        access_manifest_sha256=sha256_json(native_access_manifest),
+    )
+    validate_native_reference_snapshot(native_snapshot)
+    native_reproduction = reproduce_native_reference_snapshot(
+        native_snapshot,
+        access_rows=native_access_rows,
+        access_manifest=native_access_manifest,
+        native_events=raw_native_events,
+        access_manifest_sha256=sha256_json(native_access_manifest),
+    )
+    assert native_reproduction["valid"] is True
+    assert native_reproduction["match_rate"] == 1.0
+    assert native_reproduction["authority_qualified"] is False
+    assert native_snapshot["authority"]["native_ab_eligible"] is False
+    assert native_snapshot["physical_reconciliation"] == {
+        "sha256": None,
+        "policy_input": False,
+    }
+    native_physical_events = [
+        {
+            "event": event_name,
+            "timestamp_ns": timestamp,
+            "run_id": "native-reference-test",
+            "git_commit": "native-test-commit",
+            "git_dirty": False,
+            "model_id": "native-tiny-model",
+            "request_id": native_access_rows[0]["request_id"],
+            "logical_content_id": native_access_rows[0][
+                "logical_content_id"
+            ],
+            "group_index": 0,
+            "source": "cpu_primary",
+            "job_id": None,
+            "flight_generation": None,
+            "physical_key": "native-physical-0",
+        }
+        for event_name, timestamp in (
+            ("external_gpu_load_prepared", 100),
+            ("external_gpu_load_completed", 101),
+        )
+    ]
+    native_physical = reconcile_physical_sources(
+        access_rows=native_access_rows,
+        normalized_gpu_events=native_physical_events,
+    )
+    bound_native_snapshot = build_native_reference_snapshot(
+        access_rows=native_access_rows,
+        access_manifest=native_access_manifest,
+        native_events=raw_native_events,
+        access_manifest_sha256=sha256_json(native_access_manifest),
+        physical_reconciliation=native_physical,
+    )
+    assert reproduce_native_reference_snapshot(
+        bound_native_snapshot,
+        access_rows=native_access_rows,
+        access_manifest=native_access_manifest,
+        native_events=raw_native_events,
+        access_manifest_sha256=sha256_json(native_access_manifest),
+        physical_reconciliation=native_physical,
+    )["valid"]
+    wrong_physical = copy.deepcopy(native_physical)
+    wrong_physical["identity"]["run_id"] = "other-run"
+    with pytest.raises(ContractError, match="snapshot authority"):
+        build_native_reference_snapshot(
+            access_rows=native_access_rows,
+            access_manifest=native_access_manifest,
+            native_events=raw_native_events,
+            access_manifest_sha256=sha256_json(native_access_manifest),
+            physical_reconciliation=wrong_physical,
+        )
+    with pytest.raises(ContractError, match="physical reconciliation differs"):
+        reproduce_native_reference_snapshot(
+            bound_native_snapshot,
+            access_rows=native_access_rows,
+            access_manifest=native_access_manifest,
+            native_events=raw_native_events,
+            access_manifest_sha256=sha256_json(native_access_manifest),
+            physical_reconciliation=wrong_physical,
+        )
+
+    dirty_events = copy.deepcopy(raw_native_events)
+    dirty_events[0]["git_dirty"] = True
+    with pytest.raises(ContractError, match="clean commit"):
+        build_native_reference_snapshot(
+            access_rows=native_access_rows,
+            access_manifest=native_access_manifest,
+            native_events=dirty_events,
+            access_manifest_sha256=sha256_json(native_access_manifest),
+        )
+    cross_owner_events = copy.deepcopy(raw_native_events)
+    next(
+        event
+        for event in cross_owner_events
+        if event["event"] == "policy_eviction_applied"
+    )["pid"] = 2
+    with pytest.raises(ContractError, match="scheduler authority"):
+        build_native_reference_snapshot(
+            access_rows=native_access_rows,
+            access_manifest=native_access_manifest,
+            native_events=cross_owner_events,
+            access_manifest_sha256=sha256_json(native_access_manifest),
+        )
+    missing_mapping = copy.deepcopy(raw_native_events)
+    raw_decision = next(
+        event
+        for event in missing_mapping
+        if event["event"] == "policy_eviction_decision"
+    )
+    raw_decision["native_key_mapping"][0]["request_positions"] = {}
+    raw_decision["native_key_mapping"][0]["last_request_binding"] = None
+    with pytest.raises(ContractError, match="request/position authority"):
+        build_native_reference_snapshot(
+            access_rows=native_access_rows,
+            access_manifest=native_access_manifest,
+            native_events=missing_mapping,
+            access_manifest_sha256=sha256_json(native_access_manifest),
+        )
+    missing_applied = [
+        event
+        for event in copy.deepcopy(raw_native_events)
+        if event["event"] != "policy_eviction_applied"
+    ]
+    with pytest.raises(ContractError, match="per-key applied"):
+        build_native_reference_snapshot(
+            access_rows=native_access_rows,
+            access_manifest=native_access_manifest,
+            native_events=missing_applied,
+            access_manifest_sha256=sha256_json(native_access_manifest),
+        )
+    unknown_candidate = copy.deepcopy(raw_native_events)
+    unknown_candidate_decision = next(
+        event
+        for event in unknown_candidate
+        if event["event"] == "policy_eviction_decision"
+    )
+    unknown_candidate_decision["candidate_key_ids"][0] = "unknown-native-key"
+    with pytest.raises(ContractError, match="candidate window"):
+        build_native_reference_snapshot(
+            access_rows=native_access_rows,
+            access_manifest=native_access_manifest,
+            native_events=unknown_candidate,
+            access_manifest_sha256=sha256_json(native_access_manifest),
+        )
+    diagnostic_scan_only = copy.deepcopy(raw_native_events)
+    diagnostic_scan_decision = next(
+        event
+        for event in diagnostic_scan_only
+        if event["event"] == "policy_eviction_decision"
+    )
+    diagnostic_scan_decision["native_scan_window_truncated"] = not bool(
+        diagnostic_scan_decision["native_scan_window_truncated"]
+    )
+    build_native_reference_snapshot(
+        access_rows=native_access_rows,
+        access_manifest=native_access_manifest,
+        native_events=diagnostic_scan_only,
+        access_manifest_sha256=sha256_json(native_access_manifest),
+    )
+    invalid_final_window = copy.deepcopy(raw_native_events)
+    invalid_final_decision = next(
+        event
+        for event in invalid_final_window
+        if event["event"] == "policy_eviction_decision"
+    )
+    invalid_final_decision["candidate_window_truncated"] = not bool(
+        invalid_final_decision["candidate_window_truncated"]
+    )
+    with pytest.raises(ContractError, match="truncation evidence"):
+        build_native_reference_snapshot(
+            access_rows=native_access_rows,
+            access_manifest=native_access_manifest,
+            native_events=invalid_final_window,
+            access_manifest_sha256=sha256_json(native_access_manifest),
+        )
+    mismatched_resident = copy.deepcopy(raw_native_events)
+    mismatched_resident_decision = next(
+        event
+        for event in mismatched_resident
+        if event["event"] == "policy_eviction_decision"
+    )
+    mismatched_resident_decision["resident_rows"][0][
+        "request_positions"
+    ] = {"other-request": 0}
+    with pytest.raises(ContractError, match="mapping authority"):
+        build_native_reference_snapshot(
+            access_rows=native_access_rows,
+            access_manifest=native_access_manifest,
+            native_events=mismatched_resident,
+            access_manifest_sha256=sha256_json(native_access_manifest),
+        )
+    forged_snapshot = copy.deepcopy(native_snapshot)
+    forged_snapshot["identity"]["access_manifest_sha256"] = "f" * 64
+    with pytest.raises(ContractError, match="raw/access authority"):
+        reproduce_native_reference_snapshot(
+            forged_snapshot,
+            access_rows=native_access_rows,
+            access_manifest=native_access_manifest,
+            native_events=raw_native_events,
+            access_manifest_sha256=sha256_json(native_access_manifest),
+        )
+    invalid_snapshots = []
+    invalid_filter = copy.deepcopy(native_snapshot)
+    invalid_filter["decisions"][0]["resident_rows"][0].update(
+        eligible=False,
+        filter_reasons=[],
+    )
+    invalid_snapshots.append((invalid_filter, "eligibility"))
+    invalid_weight = copy.deepcopy(native_snapshot)
+    invalid_weight["decisions"][0]["policy_state"]["ftrl"]["weights"][
+        "group_0"
+    ][0] += 0.01
+    invalid_snapshots.append((invalid_weight, "state digest"))
+    invalid_applied = copy.deepcopy(native_snapshot)
+    invalid_applied["decisions"][0]["applied_key_ids"] = []
+    invalid_snapshots.append((invalid_applied, "selected→applied"))
+    invalid_future = copy.deepcopy(native_snapshot)
+    invalid_future["physical_reconciliation"]["policy_input"] = True
+    invalid_snapshots.append((invalid_future, "cannot be policy input"))
+    for invalid_snapshot, message in invalid_snapshots:
+        with pytest.raises(ContractError, match=message):
+            validate_native_reference_snapshot(invalid_snapshot)
+
     diagnostic_policy.clear()
     for key in keys:
         diagnostic_policy.insert(key, SimpleNamespace(ref_cnt=0))
@@ -399,7 +770,9 @@ def test_physical_eviction_uses_scheduler_step_not_access_counter(monkeypatch):
     )
 
 
-def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed():
+def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
+    tmp_path,
+):
     class TinyTokenizer:
         def encode(self, prompt, add_special_tokens=False):
             assert add_special_tokens is False
@@ -470,6 +843,25 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed():
     assert rows[0]["logical_content_id"] == rows[2]["logical_content_id"]
     assert rows[1]["logical_content_id"] == rows[3]["logical_content_id"]
     assert rows[1]["logical_content_id"] != rows[5]["logical_content_id"]
+    relabelled_heldout = copy.deepcopy(manifest)
+    relabelled_heldout["trace_identity"].update(
+        layout_variant="policy-heldout-v1",
+        layout_contract_sha256="f" * 64,
+        content_salt="ddl-saver-policy-heldout-v1",
+    )
+    with pytest.raises(ContractError, match="frozen Qwen3-4B revision"):
+        validate_access_stream(rows, relabelled_heldout)
+    canonical_access = tmp_path / "access.jsonl"
+    canonical_manifest = tmp_path / "access.manifest.json"
+    write_jsonl(canonical_access, rows)
+    write_json(canonical_manifest, manifest)
+    assert load_access_artifact(canonical_access, canonical_manifest) == (
+        rows,
+        manifest,
+    )
+    canonical_access.write_bytes(b" " + canonical_access.read_bytes())
+    with pytest.raises(ContractError, match="canonical JSONL"):
+        load_access_artifact(canonical_access, canonical_manifest)
 
     oracle_rows, oracle_manifest = build_oracle_sidecar(rows)
     repeated_oracle = build_oracle_sidecar(rows)
@@ -609,11 +1001,683 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed():
                 "action": "recompute",
                 "duration_us": 10.0,
                 "unit": "physical_logical_block",
-            }
+            },
+            {
+                "action": "cpu_load",
+                "duration_us": 2.0,
+                "unit": "physical_logical_block",
+            },
         ],
     )
     assert cost["actions"]["recompute"]["p50_us"] == 10.0
     assert cost["actions"]["ssd_load"]["p50_us"] is None
+    legacy_cost = copy.deepcopy(cost)
+    legacy_cost["schema_version"] = "saver.policy-cost-profile.v1"
+    legacy_cost.pop("samples_sha256")
+    legacy_cost["actions"].pop("cpu_load")
+    validate_cost_profile(legacy_cost)
+    invalid_cost = copy.deepcopy(cost)
+    invalid_cost["actions"]["recompute"]["p50_us"] = -1.0
+    with pytest.raises(ContractError, match="non-negative"):
+        validate_cost_profile(invalid_cost)
+    reversed_quantiles = copy.deepcopy(cost)
+    reversed_quantiles["actions"]["recompute"]["p95_us"] = 5.0
+    with pytest.raises(ContractError, match="at least p50"):
+        validate_cost_profile(reversed_quantiles)
+
+    # Replacement quality is measured by the gap-free prefix from token zero,
+    # not by isolated resident blocks after the first request miss.
+    prefix_requests = [
+        {
+            "request_id": "prefix-a",
+            "prompt": "1 2 3 4",
+            "prompt_tokens": 4,
+            "arrival_offset_ms": 0.0,
+            "phase": "learn",
+            "scenario": "rag",
+        },
+        {
+            "request_id": "interference",
+            "prompt": "5 6 7 8",
+            "prompt_tokens": 4,
+            "arrival_offset_ms": 1.0,
+            "phase": "learn",
+            "scenario": "rag",
+        },
+        {
+            "request_id": "prefix-recall",
+            "prompt": "1 2 3 4",
+            "prompt_tokens": 4,
+            "arrival_offset_ms": 2.0,
+            "phase": "recall",
+            "scenario": "rag",
+        },
+    ]
+    prefix_rows, prefix_manifest = build_access_stream(
+        prefix_requests,
+        trace_manifest,
+        tokenizer=TinyTokenizer(),
+        geometry_identity=geometry,
+    )
+
+    class SequencedVictimPolicy(LRUPolicy):
+        policy_id = "test-sequenced-victim.v1"
+
+        def select_victims(self, context):
+            index = 0 if context.decision_seq == 0 else -1
+            return VictimDecision(
+                (context.candidates[index].logical_content_id,),
+                reason="test_sequence",
+            )
+
+    isolated_replay = replay_access_stream(
+        prefix_rows,
+        policy=SequencedVictimPolicy(),
+        config=ReplayConfig(
+            capacity_bytes=48,
+            mode="logical_production_bounded",
+        ),
+    )
+    isolated_semantic_sha = decision_semantic_sha256(
+        isolated_replay.decision_rows
+    )
+    evaluation_cost_samples = [
+        {
+            "action": "recompute",
+            "duration_us": 10_000.0,
+            "unit": "physical_logical_block",
+        },
+        {
+            "action": "cpu_load",
+            "duration_us": 1_000.0,
+            "unit": "physical_logical_block",
+        },
+    ]
+    evaluation_cost = build_cost_profile(
+        identity={
+            "commit": "test-commit",
+            "model": "tiny-model",
+            "revision": "frozen",
+            "tokenizer": tokenizer_identity,
+            "geometry": geometry,
+            "context": "4",
+            "resource": "test-gpu",
+        },
+        samples=evaluation_cost_samples,
+    )
+    decision_sha = sha256_bytes(jsonl_bytes(isolated_replay.decision_rows))
+    evaluation_cost_sha = sha256_json(evaluation_cost)
+    evaluation_cost_samples_sha = sha256_bytes(
+        jsonl_bytes(evaluation_cost_samples)
+    )
+    run_manifest = build_policy_eval_run(
+        run_id="isolated-hit",
+        trace_role="calibration",
+        argv=["replay", "--policy", "test-sequenced-victim"],
+        repository_commit="test-commit",
+        repository_dirty=False,
+        access_manifest=prefix_manifest,
+        access_stream_sha256=prefix_manifest["access_stream_sha256"],
+        access_manifest_sha256=sha256_json(prefix_manifest),
+        decision_trace_sha256=decision_sha,
+        oracle_sha256=None,
+        cost_profile_sha256=evaluation_cost_sha,
+        policy_id="test-sequenced-victim.v1",
+        is_oracle=False,
+        adapter_source_sha256="b" * 64,
+        policy_config={
+            "expected_semantic_sha256": isolated_semantic_sha,
+        },
+        capacity_bytes=48,
+        replay_mode="logical_production_bounded",
+        replay_started_ns=10,
+        replay_finished_ns=20,
+    )
+    validate_policy_eval_run(run_manifest)
+    isolated_evaluation = analyze_policy_run(
+        access_rows=prefix_rows,
+        access_manifest=prefix_manifest,
+        decision_rows=isolated_replay.decision_rows,
+        run_manifest=run_manifest,
+        access_manifest_sha256=sha256_json(prefix_manifest),
+        decision_trace_sha256=decision_sha,
+        run_manifest_sha256=sha256_json(run_manifest),
+        cost_profile=evaluation_cost,
+        cost_profile_sha256=evaluation_cost_sha,
+        cost_samples=evaluation_cost_samples,
+        cost_samples_sha256=evaluation_cost_samples_sha,
+    )
+    validate_policy_evaluation(isolated_evaluation)
+    assert isolated_evaluation["metrics"]["overall"]["ordinary_hit_tokens"] == 2
+    assert (
+        isolated_evaluation["metrics"]["overall"][
+            "continuous_prefix_hit_tokens"
+        ]
+        == 0
+    )
+    assert isolated_evaluation["metrics"]["by_phase"]["recall"][
+        "ordinary_hit_tokens"
+    ] == 2
+    assert isolated_evaluation["metrics"]["cost"]["net_prefix_saved_us"] < 0
+    assert isolated_evaluation["qualification"]["native_candidate_eligible"]
+    forged_cost_profile = copy.deepcopy(evaluation_cost)
+    forged_cost_profile["actions"]["recompute"].update(
+        p50_us=20_000.0,
+        p95_us=20_000.0,
+    )
+    forged_cost_profile_sha = sha256_json(forged_cost_profile)
+    forged_cost_run = copy.deepcopy(run_manifest)
+    forged_cost_run["inputs"][
+        "cost_profile_sha256"
+    ] = forged_cost_profile_sha
+    with pytest.raises(ContractError, match="raw sample re-aggregation"):
+        analyze_policy_run(
+            access_rows=prefix_rows,
+            access_manifest=prefix_manifest,
+            decision_rows=isolated_replay.decision_rows,
+            run_manifest=forged_cost_run,
+            access_manifest_sha256=sha256_json(prefix_manifest),
+            decision_trace_sha256=decision_sha,
+            run_manifest_sha256=sha256_json(forged_cost_run),
+            cost_profile=forged_cost_profile,
+            cost_profile_sha256=forged_cost_profile_sha,
+            cost_samples=evaluation_cost_samples,
+            cost_samples_sha256=evaluation_cost_samples_sha,
+        )
+    forged_context_rows = copy.deepcopy(list(isolated_replay.decision_rows))
+    forged_context_rows[0]["resident_set_hash"] = "f" * 64
+    forged_context_sha = sha256_bytes(jsonl_bytes(forged_context_rows))
+    forged_context_run = copy.deepcopy(run_manifest)
+    forged_context_run["inputs"]["decision_trace_sha256"] = (
+        forged_context_sha
+    )
+    forged_context_run["policy"]["config"][
+        "expected_semantic_sha256"
+    ] = decision_semantic_sha256(forged_context_rows)
+    with pytest.raises(ContractError, match="candidate context"):
+        analyze_policy_run(
+            access_rows=prefix_rows,
+            access_manifest=prefix_manifest,
+            decision_rows=forged_context_rows,
+            run_manifest=forged_context_run,
+            access_manifest_sha256=sha256_json(prefix_manifest),
+            decision_trace_sha256=forged_context_sha,
+            run_manifest_sha256=sha256_json(forged_context_run),
+            cost_profile=evaluation_cost,
+            cost_profile_sha256=evaluation_cost_sha,
+            cost_samples=evaluation_cost_samples,
+            cost_samples_sha256=evaluation_cost_samples_sha,
+        )
+
+    # Adapter smoke stays table-driven inside this existing test so the frozen
+    # tests/test_saver collection remains exactly 200 items.
+    adapter_cost = {
+        **evaluation_cost,
+        "identity": {
+            **evaluation_cost["identity"],
+            "context": "4",
+        },
+    }
+    adapter_replays = {}
+    for policy_name in (
+        "sieve",
+        "arc",
+        "value-density-v2",
+        "prefix-density-v3",
+    ):
+        adapter = create_policy(
+            policy_name,
+            cost_profile=(
+                adapter_cost
+                if policy_name in {"value-density-v2", "prefix-density-v3"}
+                else None
+            ),
+            expected_model="tiny-model",
+            alpha=2,
+        )
+        first_adapter_replay = replay_access_stream(
+            prefix_rows,
+            policy=adapter,
+            config=ReplayConfig(
+                capacity_bytes=48,
+                mode="logical_production_bounded",
+            ),
+        )
+        repeated_adapter_replay = replay_access_stream(
+            prefix_rows,
+            policy=create_policy(
+                policy_name,
+                cost_profile=(
+                    adapter_cost
+                    if policy_name
+                    in {"value-density-v2", "prefix-density-v3"}
+                    else None
+                ),
+                expected_model="tiny-model",
+                alpha=2,
+            ),
+            config=ReplayConfig(
+                capacity_bytes=48,
+                mode="logical_production_bounded",
+            ),
+        )
+        assert decision_semantic_sha256(
+            first_adapter_replay.decision_rows
+        ) == decision_semantic_sha256(repeated_adapter_replay.decision_rows)
+        assert all(
+            row["fallback_reason"] is None
+            for row in first_adapter_replay.decision_rows
+        )
+        adapter_replays[policy_name] = first_adapter_replay
+    assert all(
+        score is not None
+        for row in adapter_replays["value-density-v2"].decision_rows
+        for score in row["candidate_scores"].values()
+    )
+    assert all(
+        score is not None
+        for row in adapter_replays["prefix-density-v3"].decision_rows
+        for score in row["candidate_scores"].values()
+    )
+
+    prefix_density = PrefixDensityPolicy(alpha=2)
+    prefix_parent = PolicyAccessEvent(
+        0, 0, "prefix-parent", 0, 2, (0,), 16
+    )
+    prefix_child = PolicyAccessEvent(
+        1, 0, "prefix-child", 2, 2, (0,), 16
+    )
+    for event in (prefix_parent, prefix_child):
+        prefix_density.on_access(event)
+        prefix_density.on_feedback(
+            ReplayFeedback(
+                event.event_seq,
+                "miss_insert",
+                True,
+                (event.logical_content_id,),
+            )
+        )
+    assert prefix_density._spans["prefix-parent"] == 4
+    child_candidate = ResidentCandidate(
+        "prefix-child", 16, 2, (0,), 1, 1
+    )
+    prefix_density.on_feedback(
+        ReplayFeedback(2, "evict", True, ("prefix-parent",))
+    )
+    assert prefix_density._is_orphan(child_candidate)
+    assert "prefix-child" in prefix_density._resident_children[
+        "prefix-parent"
+    ]
+    prefix_parent_recall = PolicyAccessEvent(
+        2, 1_000, "prefix-parent", 0, 2, (0,), 16
+    )
+    prefix_density.on_access(prefix_parent_recall)
+    prefix_density.on_feedback(
+        ReplayFeedback(2, "miss_insert", True, ("prefix-parent",))
+    )
+    assert not prefix_density._is_orphan(child_candidate)
+    assert prefix_density._spans["prefix-parent"] == 4
+
+    arc = ByteAwareARCPolicy()
+    arc_event = PolicyAccessEvent(0, 0, "arc-a", 0, 2, (0,), 16)
+    arc.on_access(arc_event)
+    arc.on_feedback(ReplayFeedback(0, "miss_insert", True, ("arc-a",)))
+    arc.on_access(PolicyAccessEvent(1, 1, "arc-b", 0, 2, (0,), 16))
+    arc.on_feedback(ReplayFeedback(1, "miss_insert", True, ("arc-b",)))
+    arc_before = (
+        tuple(arc._t1.items()),
+        tuple(arc._t2.items()),
+        tuple(arc._b1.items()),
+        tuple(arc._b2.items()),
+        arc._p_bytes,
+    )
+    arc.on_access(PolicyAccessEvent(2, 2, "arc-c", 0, 2, (0,), 16))
+    arc_context = EvictionContext(
+        decision_seq=0,
+        event_seq=2,
+        required_free_bytes=16,
+        resident_set_hash="resident",
+        candidates=(
+            ResidentCandidate("arc-a", 16, 2, (0,), 0, 1),
+            ResidentCandidate("arc-b", 16, 2, (0,), 1, 1),
+        ),
+        candidate_window_truncated=False,
+    )
+    arc.select_victims(arc_context)
+    assert (
+        tuple(arc._t1.items()),
+        tuple(arc._t2.items()),
+        tuple(arc._b1.items()),
+        tuple(arc._b2.items()),
+        arc._p_bytes,
+    ) == arc_before
+    arc.on_feedback(ReplayFeedback(2, "evict", False, ("arc-a",)))
+    assert arc._pending_projection is None and not arc._pending_access
+
+    sieve = SIEVEPolicy()
+    for sequence, content_id in enumerate(("outside", "inside-a", "inside-b")):
+        sieve.on_access(
+            PolicyAccessEvent(sequence, sequence, content_id, 0, 2, (0,), 16)
+        )
+        sieve.on_feedback(
+            ReplayFeedback(sequence, "miss_insert", True, (content_id,))
+        )
+    sieve._visited["outside"] = True
+    outside_before = sieve._visited["outside"]
+    bounded_sieve = sieve.select_victims(
+        EvictionContext(
+            decision_seq=0,
+            event_seq=4,
+            required_free_bytes=16,
+            resident_set_hash="resident",
+            candidates=(
+                ResidentCandidate("inside-a", 16, 2, (0,), 1, 1),
+                ResidentCandidate("inside-b", 16, 2, (0,), 2, 1),
+            ),
+            candidate_window_truncated=True,
+        )
+    )
+    sieve.on_feedback(
+        ReplayFeedback(
+            4,
+            "evict",
+            True,
+            bounded_sieve.logical_content_ids,
+        )
+    )
+    assert sieve._visited["outside"] is outside_before
+    assert "candidate_window_bounded" in bounded_sieve.reason
+
+    belady_rows, _ = build_oracle_sidecar(prefix_rows)
+    baseline_replay = replay_access_stream(
+        prefix_rows,
+        policy=LRUPolicy(),
+        config=ReplayConfig(
+            capacity_bytes=48,
+            mode="logical_production_bounded",
+        ),
+    )
+    belady_replay = replay_access_stream(
+        prefix_rows,
+        policy=BeladyPolicy.from_oracle_rows(belady_rows),
+        config=ReplayConfig(
+            capacity_bytes=48,
+            mode="logical_production_bounded",
+            allow_oracle_policy=True,
+        ),
+    )
+
+    def evaluation_for(
+        replayed,
+        *,
+        policy_id,
+        oracle,
+        alpha=None,
+        policy_config_extra=None,
+    ):
+        semantic_sha = decision_semantic_sha256(replayed.decision_rows)
+        replayed_sha = sha256_bytes(jsonl_bytes(replayed.decision_rows))
+        policy_config = {"expected_semantic_sha256": semantic_sha}
+        if alpha is not None:
+            policy_config["alpha"] = alpha
+        if policy_config_extra is not None:
+            policy_config.update(policy_config_extra)
+        candidate_run = build_policy_eval_run(
+            run_id=policy_id,
+            trace_role="calibration",
+            argv=["replay", "--policy", policy_id],
+            repository_commit="test-commit",
+            repository_dirty=False,
+            access_manifest=prefix_manifest,
+            access_stream_sha256=prefix_manifest["access_stream_sha256"],
+            access_manifest_sha256=sha256_json(prefix_manifest),
+            decision_trace_sha256=replayed_sha,
+            oracle_sha256=("c" * 64 if oracle else None),
+            cost_profile_sha256=evaluation_cost_sha,
+            policy_id=policy_id,
+            is_oracle=oracle,
+            adapter_source_sha256="d" * 64,
+            policy_config=policy_config,
+            capacity_bytes=48,
+            replay_mode="logical_production_bounded",
+            replay_started_ns=1,
+            replay_finished_ns=2,
+        )
+        evaluation = analyze_policy_run(
+            access_rows=prefix_rows,
+            access_manifest=prefix_manifest,
+            decision_rows=replayed.decision_rows,
+            run_manifest=candidate_run,
+            access_manifest_sha256=sha256_json(prefix_manifest),
+            decision_trace_sha256=replayed_sha,
+            run_manifest_sha256=sha256_json(candidate_run),
+            cost_profile=evaluation_cost,
+            cost_profile_sha256=evaluation_cost_sha,
+            cost_samples=evaluation_cost_samples,
+            cost_samples_sha256=evaluation_cost_samples_sha,
+        )
+        return evaluation, candidate_run
+
+    baseline_evaluation, baseline_run = evaluation_for(
+        baseline_replay,
+        policy_id="lru-reference.v1",
+        oracle=False,
+    )
+    belady_evaluation, belady_run = evaluation_for(
+        belady_replay,
+        policy_id="belady-oracle.v1",
+        oracle=True,
+    )
+    comparison = compare_policy_evaluations(
+        access_rows=prefix_rows,
+        access_manifest=prefix_manifest,
+        access_manifest_sha256=sha256_json(prefix_manifest),
+        cost_profile=evaluation_cost,
+        cost_profile_sha256=evaluation_cost_sha,
+        cost_samples=evaluation_cost_samples,
+        cost_samples_sha256=evaluation_cost_samples_sha,
+        baseline_decision_rows=baseline_replay.decision_rows,
+        baseline_decision_trace_sha256=sha256_bytes(
+            jsonl_bytes(baseline_replay.decision_rows)
+        ),
+        baseline_run_manifest=baseline_run,
+        baseline_run_manifest_sha256=sha256_json(baseline_run),
+        candidate_decision_rows=isolated_replay.decision_rows,
+        candidate_decision_trace_sha256=decision_sha,
+        candidate_run_manifest=run_manifest,
+        candidate_run_manifest_sha256=sha256_json(run_manifest),
+        bounded_belady_decision_rows=belady_replay.decision_rows,
+        bounded_belady_decision_trace_sha256=sha256_bytes(
+            jsonl_bytes(belady_replay.decision_rows)
+        ),
+        bounded_belady_run_manifest=belady_run,
+        bounded_belady_run_manifest_sha256=sha256_json(belady_run),
+    )
+    validate_policy_comparison(comparison)
+    assert not comparison["gates"]["continuous_prefix_above_lru"]
+    assert not comparison["gates"]["heldout_trace"]
+    assert not comparison["gates"]["primary_capacity_and_mode"]
+    assert not comparison["gates"]["native_ab_qualified"]
+
+    # Standard farthest-next-use Belady maximizes ordinary block hits, not its
+    # own gap-free prefix metric.  Its ordinary-hit total is nevertheless a
+    # valid ceiling because every continuous prefix hit is also an ordinary
+    # hit.  Preserve the counterexample shape where candidate continuous hits
+    # exceed Belady continuous hits but remain below Belady ordinary hits.
+    ceiling_baseline = copy.deepcopy(baseline_evaluation)
+    ceiling_candidate = copy.deepcopy(isolated_evaluation)
+    ceiling_belady = copy.deepcopy(belady_evaluation)
+
+    def set_ceiling_metrics(report, *, ordinary, continuous):
+        overall = report["metrics"]["overall"]
+        eligible = overall["eligible_prefix_tokens"]
+        overall.update(
+            ordinary_hit_tokens=ordinary,
+            continuous_prefix_hit_tokens=continuous,
+            ordinary_hit_rate=ordinary / eligible,
+            continuous_prefix_hit_rate=continuous / eligible,
+        )
+        cost = report["metrics"]["cost"]
+        avoided = continuous * cost["recompute_us_per_token"]
+        loaded = continuous * cost["cpu_load_us_per_token"]
+        cost["avoided_recompute_us"] = avoided
+        cost["cpu_load_us"] = loaded
+        cost["net_prefix_saved_us"] = (
+            avoided - loaded - cost["decision_cpu_us"]
+        )
+
+    set_ceiling_metrics(ceiling_baseline, ordinary=0, continuous=0)
+    set_ceiling_metrics(ceiling_candidate, ordinary=2, continuous=2)
+    set_ceiling_metrics(ceiling_belady, ordinary=3, continuous=1)
+    ceiling_comparison = _compare_reconstructed_evaluations(
+        baseline=ceiling_baseline,
+        candidate=ceiling_candidate,
+        bounded_belady=ceiling_belady,
+        baseline_sha256=sha256_json(ceiling_baseline),
+        candidate_sha256=sha256_json(ceiling_candidate),
+        bounded_belady_sha256=sha256_json(ceiling_belady),
+        identity_match=True,
+        heldout_source_verified=False,
+    )
+    assert ceiling_comparison["gates"][
+        "does_not_exceed_bounded_belady_ordinary_ceiling"
+    ]
+    assert ceiling_comparison["deltas"][
+        "continuous_prefix_hit_tokens_below_belady_ordinary_ceiling"
+    ] == 1
+
+    alpha_decisions = {}
+    alpha_evaluations = {}
+    alpha_runs = {}
+    for alpha, decision_cpu_ns in {1: 20, 2: 10, 3: 30}.items():
+        alpha_policy = PrefixDensityPolicy(
+            evaluation_cost,
+            expected_model="tiny-model",
+            alpha=alpha,
+        )
+        alpha_replay = replay_access_stream(
+            prefix_rows,
+            policy=alpha_policy,
+            config=ReplayConfig(
+                capacity_bytes=48,
+                mode="logical_production_bounded",
+            ),
+        )
+        alpha_rows = copy.deepcopy(list(alpha_replay.decision_rows))
+        for row in alpha_rows:
+            row["decision_cpu_ns"] = decision_cpu_ns
+        alpha_decisions[alpha] = alpha_rows
+        alpha_evaluations[alpha], alpha_runs[alpha] = evaluation_for(
+            SimpleNamespace(decision_rows=alpha_rows),
+            policy_id="lhd-inspired-prefix-density.v3",
+            oracle=False,
+            alpha=alpha,
+            policy_config_extra=dict(alpha_policy.policy_config),
+        )
+    with pytest.raises(ContractError, match="trace/tokenizer authority"):
+        select_prefix_density_alpha(
+            access_rows=prefix_rows,
+            access_manifest=prefix_manifest,
+            access_manifest_sha256=sha256_json(prefix_manifest),
+            cost_profile=evaluation_cost,
+            cost_profile_sha256=evaluation_cost_sha,
+            cost_samples=evaluation_cost_samples,
+            cost_samples_sha256=evaluation_cost_samples_sha,
+            decision_rows_by_alpha=alpha_decisions,
+            decision_trace_sha256_by_alpha={
+                alpha: sha256_bytes(jsonl_bytes(decisions))
+                for alpha, decisions in alpha_decisions.items()
+            },
+            run_manifests_by_alpha=alpha_runs,
+            run_manifest_sha256_by_alpha={
+                alpha: sha256_json(manifest)
+                for alpha, manifest in alpha_runs.items()
+            },
+        )
+    for alpha in (1, 2, 3):
+        _assert_run_reproduces_from_sources(
+            role="candidate",
+            access_rows=prefix_rows,
+            access_manifest=prefix_manifest,
+            decision_rows=alpha_decisions[alpha],
+            run_manifest=alpha_runs[alpha],
+            cost_profile=evaluation_cost,
+        )
+    _validate_shared_alpha_authority(
+        access_manifest=prefix_manifest,
+        access_manifest_sha256=sha256_json(prefix_manifest),
+        cost_profile_sha256=evaluation_cost_sha,
+        run_manifests_by_alpha=alpha_runs,
+    )
+    alpha_selection = _select_reconstructed_prefix_density_alpha(
+        evaluations_by_alpha=alpha_evaluations,
+        evaluation_sha256_by_alpha={
+            alpha: sha256_json(evaluation)
+            for alpha, evaluation in alpha_evaluations.items()
+        },
+        run_manifests_by_alpha=alpha_runs,
+        run_manifest_sha256_by_alpha={
+            alpha: sha256_json(manifest)
+            for alpha, manifest in alpha_runs.items()
+        },
+    )
+    validate_policy_alpha_selection(alpha_selection)
+    assert alpha_selection["selected_alpha"] == 2
+    assert [row["alpha"] for row in alpha_selection["ranking"]] == [2, 1, 3]
+    selected_alpha = int(alpha_selection["selected_alpha"])
+    selected_run = alpha_runs[selected_alpha]
+    heldout_candidate_run = copy.deepcopy(selected_run)
+    heldout_candidate_run["trace_role"] = "heldout"
+    _validate_heldout_preregistration(
+        alpha_selection=alpha_selection,
+        alpha_selection_sha256=sha256_json(alpha_selection),
+        calibration_winner_run_manifest=selected_run,
+        calibration_winner_run_manifest_sha256=sha256_json(selected_run),
+        candidate_run_manifest=heldout_candidate_run,
+    )
+    wrong_alpha_candidate = copy.deepcopy(heldout_candidate_run)
+    wrong_alpha_candidate["policy"]["config"]["alpha"] = 1
+    with pytest.raises(ContractError, match="calibration-frozen winner"):
+        _validate_heldout_preregistration(
+            alpha_selection=alpha_selection,
+            alpha_selection_sha256=sha256_json(alpha_selection),
+            calibration_winner_run_manifest=selected_run,
+            calibration_winner_run_manifest_sha256=sha256_json(selected_run),
+            candidate_run_manifest=wrong_alpha_candidate,
+        )
+    forged_victim_rows = copy.deepcopy(alpha_decisions[selected_alpha])
+    first_candidates = forged_victim_rows[0]["candidate_window_ids"]
+    if len(first_candidates) > 1:
+        forged_victim_rows[0]["selected_logical_ids"] = [
+            first_candidates[-1]
+        ]
+        with pytest.raises(ContractError, match="decision semantics"):
+            _assert_run_reproduces_from_sources(
+                role="candidate",
+                access_rows=prefix_rows,
+                access_manifest=prefix_manifest,
+                decision_rows=forged_victim_rows,
+                run_manifest=selected_run,
+                cost_profile=evaluation_cost,
+            )
+    dirty_alpha_evaluations = copy.deepcopy(alpha_evaluations)
+    dirty_alpha_evaluations[1]["qualification"].update(
+        repository_clean=False,
+        native_candidate_eligible=False,
+    )
+    with pytest.raises(ContractError, match="unqualified"):
+        _select_reconstructed_prefix_density_alpha(
+            evaluations_by_alpha=dirty_alpha_evaluations,
+            evaluation_sha256_by_alpha={
+                alpha: sha256_json(evaluation)
+                for alpha, evaluation in dirty_alpha_evaluations.items()
+            },
+            run_manifests_by_alpha=alpha_runs,
+            run_manifest_sha256_by_alpha={
+                alpha: sha256_json(manifest)
+                for alpha, manifest in alpha_runs.items()
+            },
+        )
 
     first = rows[0]
     normalized_events = []

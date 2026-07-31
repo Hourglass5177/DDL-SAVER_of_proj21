@@ -1,0 +1,1291 @@
+"""Deterministic offline-only replacement policies for policy replay.
+
+The adapters in this module consume only the public replay policy surface.
+They deliberately do not import the production offloading manager, SSD tier,
+payload code, reference counts, or oracle labels.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any
+
+from .contracts import sha256_json, validate_cost_profile
+from .replay import (
+    EvictionContext,
+    PolicyAccessEvent,
+    ReplayError,
+    ReplayFeedback,
+    ResidentCandidate,
+    VictimDecision,
+)
+
+
+def _state_digest(value: Mapping[str, Any]) -> str:
+    """Return a deterministic digest for policy-owned state."""
+
+    return sha256_json(dict(value))
+
+
+@dataclass(frozen=True)
+class _SIEVEProjection:
+    """A proposed SIEVE transition, committed only by successful feedback."""
+
+    selected: tuple[str, ...]
+    bounded: bool
+    queue: tuple[str, ...] | None = None
+    visited: Mapping[str, bool] | None = None
+    sizes: Mapping[str, int] | None = None
+    hand: int | None = None
+    visited_updates: Mapping[str, bool] | None = None
+
+
+class SIEVEPolicy:
+    """Exact SIEVE in full mode and window-local SIEVE in bounded mode.
+
+    Full replay follows FIFO queue/hand semantics exactly.  A truncated replay
+    cannot safely advance a global hand through residents the policy was not
+    given, so it evaluates only ``context.candidates`` in their frozen window
+    order.  It neither scans nor mutates state for residents outside that
+    window; the distinct reason code makes this fidelity boundary explicit.
+    """
+
+    policy_id = "sieve-exact.v1"
+    is_oracle_policy = False
+    fail_closed = False
+
+    def __init__(self) -> None:
+        self._queue: list[str] = []
+        self._visited: dict[str, bool] = {}
+        self._sizes: dict[str, int] = {}
+        self._hand = 0
+        self._pending_access: dict[str, PolicyAccessEvent] = {}
+        self._pending_projection: _SIEVEProjection | None = None
+        self.last_scan_steps = 0
+
+    @property
+    def policy_config(self) -> Mapping[str, bool | str]:
+        """Immutable adapter identity/configuration for replay manifests."""
+
+        return MappingProxyType({"mode": "full_exact_and_window_local_bounded"})
+
+    def on_access(self, event: PolicyAccessEvent) -> None:
+        content_id = event.logical_content_id
+        if content_id in self._visited:
+            # SIEVE's access rule is intentionally immediate: a hit sets its
+            # reference bit but does not change FIFO order.
+            self._visited[content_id] = True
+            return
+        self._pending_access[content_id] = event
+
+    @staticmethod
+    def _normalize_hand(queue: list[str], hand: int) -> int:
+        return 0 if not queue else hand % len(queue)
+
+    def _project_full(
+        self,
+        context: EvictionContext,
+    ) -> tuple[_SIEVEProjection, dict[str, int | None]]:
+        """Project exact global SIEVE state without committing it."""
+
+        queue = list(self._queue)
+        visited = dict(self._visited)
+        sizes = dict(self._sizes)
+        hand = self._normalize_hand(queue, self._hand)
+        candidate_by_id = {
+            candidate.logical_content_id: candidate for candidate in context.candidates
+        }
+        eligible = set(candidate_by_id)
+        selected: list[str] = []
+        released = 0
+        scan_steps = 0
+        scan_rank: dict[str, int | None] = {
+            candidate.logical_content_id: None for candidate in context.candidates
+        }
+
+        # Every resident can have its bit cleared once and can then be removed
+        # once.  A full candidate window must contain the complete policy
+        # resident state; a mismatch is safer as a replay failure than silently
+        # turning this into bounded semantics.
+        limit = max(1, len(queue) * 2)
+        while released < context.required_free_bytes and queue:
+            if scan_steps >= limit:
+                raise ReplayError("SIEVE full scan could not satisfy the resident set")
+            hand = self._normalize_hand(queue, hand)
+            content_id = queue[hand]
+            if content_id not in eligible:
+                raise ReplayError("SIEVE full candidate window misses policy resident")
+            scan_steps += 1
+            if visited.get(content_id, False):
+                visited[content_id] = False
+                hand = self._normalize_hand(queue, hand + 1)
+                continue
+            scan_rank[content_id] = scan_steps
+            selected.append(content_id)
+            released += candidate_by_id[content_id].logical_bytes
+            queue.pop(hand)
+            visited.pop(content_id, None)
+            sizes.pop(content_id, None)
+            hand = self._normalize_hand(queue, hand)
+
+        if released < context.required_free_bytes:
+            raise ReplayError("SIEVE candidates cannot release the required bytes")
+        self.last_scan_steps = scan_steps
+        return (
+            _SIEVEProjection(
+                selected=tuple(selected),
+                bounded=False,
+                queue=tuple(queue),
+                visited=visited,
+                sizes=sizes,
+                hand=hand,
+            ),
+            scan_rank,
+        )
+
+    def _project_bounded(
+        self,
+        context: EvictionContext,
+    ) -> tuple[_SIEVEProjection, dict[str, int | None]]:
+        """Project only the supplied candidate window.
+
+        Deliberately do not iterate ``self._queue`` here.  The replay engine
+        may have hidden residents after the safe candidate window, and even
+        reading across them to advance the global SIEVE hand would create an
+        unobservable, non-deployable decision dependency.
+        """
+
+        candidate_by_id = {
+            candidate.logical_content_id: candidate for candidate in context.candidates
+        }
+        window_ids = tuple(candidate_by_id)
+        visited_updates: dict[str, bool] = {}
+        selected: list[str] = []
+        released = 0
+        scan_steps = 0
+        scan_rank: dict[str, int | None] = {content_id: None for content_id in window_ids}
+
+        # One window pass clears visible reference bits; the second chooses the
+        # now-unvisited visible candidates.  Nothing outside ``window_ids`` is
+        # inspected or changed.
+        for content_id in window_ids:
+            scan_steps += 1
+            if self._visited.get(content_id, False):
+                visited_updates[content_id] = False
+                continue
+            scan_rank[content_id] = scan_steps
+            selected.append(content_id)
+            released += candidate_by_id[content_id].logical_bytes
+            if released >= context.required_free_bytes:
+                break
+        if released < context.required_free_bytes:
+            for content_id in window_ids:
+                if content_id in selected or content_id not in visited_updates:
+                    continue
+                scan_steps += 1
+                scan_rank[content_id] = scan_steps
+                selected.append(content_id)
+                released += candidate_by_id[content_id].logical_bytes
+                if released >= context.required_free_bytes:
+                    break
+
+        if released < context.required_free_bytes:
+            raise ReplayError("SIEVE bounded candidates cannot release the required bytes")
+        self.last_scan_steps = scan_steps
+        return (
+            _SIEVEProjection(
+                selected=tuple(selected),
+                bounded=True,
+                visited_updates=visited_updates,
+            ),
+            scan_rank,
+        )
+
+    def select_victims(self, context: EvictionContext) -> VictimDecision:
+        if context.candidate_window_truncated:
+            projection, scan_rank = self._project_bounded(context)
+            state = {
+                "mode": "candidate_window_bounded",
+                "selected": list(projection.selected),
+                "visited_updates": [
+                    [content_id, value]
+                    for content_id, value in (projection.visited_updates or {}).items()
+                ],
+            }
+            reason = "sieve_first_unvisited_candidate_window_bounded"
+        else:
+            projection, scan_rank = self._project_full(context)
+            assert projection.queue is not None
+            assert projection.sizes is not None
+            assert projection.visited is not None
+            assert projection.hand is not None
+            state = {
+                "hand": projection.hand,
+                "mode": "full_resident_exact",
+                "queue": [
+                    [content_id, projection.sizes[content_id]]
+                    for content_id in projection.queue
+                ],
+                "visited": [
+                    [content_id, bool(projection.visited.get(content_id, False))]
+                    for content_id in projection.queue
+                ],
+            }
+            reason = "sieve_first_unvisited"
+        self._pending_projection = projection
+        return VictimDecision(
+            projection.selected,
+            candidate_scores=scan_rank,
+            reason=reason,
+            policy_state_digest=_state_digest(state),
+        )
+
+    def _remove_actual_victims(self, content_ids: tuple[str, ...]) -> None:
+        victims = set(content_ids)
+        if not victims:
+            return
+        original_hand_id = (
+            self._queue[self._hand % len(self._queue)] if self._queue else None
+        )
+        self._queue = [content_id for content_id in self._queue if content_id not in victims]
+        for content_id in victims:
+            self._visited.pop(content_id, None)
+            self._sizes.pop(content_id, None)
+        if not self._queue:
+            self._hand = 0
+        elif original_hand_id in self._queue:
+            self._hand = self._queue.index(original_hand_id)
+        else:
+            self._hand %= len(self._queue)
+
+    def on_feedback(self, feedback: ReplayFeedback) -> None:
+        if not feedback.success:
+            # Failed feedback has no resident transition.  Clear all transient
+            # state so a failed miss/eviction cannot be replayed later.
+            self._pending_projection = None
+            self._pending_access.clear()
+            return
+        if feedback.action == "evict":
+            projection = self._pending_projection
+            exact_projection = (
+                projection is not None
+                and feedback.fallback_reason is None
+                and feedback.logical_content_ids == projection.selected
+            )
+            if exact_projection and not projection.bounded:
+                assert projection.queue is not None
+                assert projection.visited is not None
+                assert projection.sizes is not None
+                assert projection.hand is not None
+                self._queue = list(projection.queue)
+                self._visited = dict(projection.visited)
+                self._sizes = dict(projection.sizes)
+                self._hand = projection.hand
+            else:
+                self._remove_actual_victims(feedback.logical_content_ids)
+                if exact_projection:
+                    # A bounded projection may only commit the visible bit
+                    # clears.  The global hand remains unchanged.
+                    for content_id, visited in (projection.visited_updates or {}).items():
+                        if content_id in self._visited:
+                            self._visited[content_id] = visited
+            self._pending_projection = None
+            return
+        if feedback.action != "miss_insert":
+            return
+        for content_id in feedback.logical_content_ids:
+            event = self._pending_access.pop(content_id, None)
+            if event is None or content_id in self._visited:
+                continue
+            self._queue.append(content_id)
+            self._visited[content_id] = False
+            self._sizes[content_id] = event.logical_bytes
+        self._hand = self._normalize_hand(self._queue, self._hand)
+
+
+@dataclass(frozen=True)
+class _ARCEvictionProjection:
+    """The selection-time ARC transition awaiting successful feedback."""
+
+    selected: tuple[str, ...]
+    incoming_id: str | None
+    inferred_capacity_bytes: int | None
+    projected_p_bytes: int
+
+
+class ByteAwareARCPolicy:
+    """A deterministic byte-capacity ARC adaptation for logical KV blocks.
+
+    T1/T2 contain resident IDs in LRU-to-MRU order.  B1/B2 retain only ghost
+    metadata.  State changes caused by an eviction, hit, or insertion are
+    committed only by that action's successful feedback.
+    """
+
+    policy_id = "arc-byte-aware.v1"
+    is_oracle_policy = False
+    fail_closed = False
+
+    def __init__(self) -> None:
+        self._t1: OrderedDict[str, int] = OrderedDict()
+        self._t2: OrderedDict[str, int] = OrderedDict()
+        self._b1: OrderedDict[str, int] = OrderedDict()
+        self._b2: OrderedDict[str, int] = OrderedDict()
+        self._p_bytes = 0
+        self._capacity_bytes: int | None = None
+        self._pending_access: OrderedDict[str, PolicyAccessEvent] = OrderedDict()
+        self._pending_ghost_hit: dict[str, str] = {}
+        self._pending_projection: _ARCEvictionProjection | None = None
+        self._pending_insert_projection: dict[str, _ARCEvictionProjection] = {}
+
+    @property
+    def policy_config(self) -> Mapping[str, bool | str]:
+        """Immutable adapter identity/configuration for replay manifests."""
+
+        return MappingProxyType({"capacity_unit": "logical_bytes"})
+
+    @staticmethod
+    def _bytes(values: Mapping[str, int]) -> int:
+        return sum(values.values())
+
+    @staticmethod
+    def _move_to_mru(values: OrderedDict[str, int], content_id: str) -> None:
+        values.move_to_end(content_id)
+
+    def on_access(self, event: PolicyAccessEvent) -> None:
+        """Record an observed access without committing ARC list state."""
+
+        content_id = event.logical_content_id
+        self._pending_access.pop(content_id, None)
+        self._pending_access[content_id] = event
+        if content_id in self._t1 or content_id in self._t2:
+            return
+        if content_id in self._b1:
+            self._pending_ghost_hit[content_id] = "b1"
+        elif content_id in self._b2:
+            self._pending_ghost_hit[content_id] = "b2"
+
+    @staticmethod
+    def _preferred_list(
+        t1: Mapping[str, int],
+        *,
+        p_bytes: int,
+        incoming_from_b2: bool,
+    ) -> str:
+        t1_bytes = sum(t1.values())
+        if t1 and (t1_bytes > p_bytes or (incoming_from_b2 and t1_bytes == p_bytes)):
+            return "t1"
+        return "t2"
+
+    @staticmethod
+    def _first_eligible(values: Mapping[str, int], eligible: set[str]) -> str | None:
+        return next((content_id for content_id in values if content_id in eligible), None)
+
+    def _latest_pending_miss(self) -> tuple[str | None, PolicyAccessEvent | None]:
+        for content_id in reversed(self._pending_access):
+            if content_id not in self._t1 and content_id not in self._t2:
+                return content_id, self._pending_access[content_id]
+        return None, None
+
+    def _project_p_bytes(
+        self,
+        *,
+        incoming_id: str | None,
+        incoming: PolicyAccessEvent | None,
+        capacity_bytes: int | None,
+    ) -> int:
+        if incoming_id is None or incoming is None:
+            return self._p_bytes
+        ghost = self._pending_ghost_hit.get(incoming_id)
+        if ghost is None:
+            return self._p_bytes
+        b1_bytes = max(1, self._bytes(self._b1))
+        b2_bytes = max(1, self._bytes(self._b2))
+        if ghost == "b1":
+            delta = max(incoming.logical_bytes, incoming.logical_bytes * b2_bytes // b1_bytes)
+            upper = capacity_bytes if capacity_bytes is not None else self._p_bytes + delta
+            return min(upper, self._p_bytes + delta)
+        delta = max(incoming.logical_bytes, incoming.logical_bytes * b1_bytes // b2_bytes)
+        return max(0, self._p_bytes - delta)
+
+    def select_victims(self, context: EvictionContext) -> VictimDecision:
+        candidate_by_id = {
+            candidate.logical_content_id: candidate for candidate in context.candidates
+        }
+        eligible = set(candidate_by_id)
+        incoming_id, incoming = self._latest_pending_miss()
+        resident_bytes = self._bytes(self._t1) + self._bytes(self._t2)
+        inferred_capacity = self._capacity_bytes
+        if incoming is not None:
+            candidate_capacity = resident_bytes + incoming.logical_bytes - context.required_free_bytes
+            if candidate_capacity > 0:
+                inferred_capacity = candidate_capacity
+        projected_p = self._project_p_bytes(
+            incoming_id=incoming_id,
+            incoming=incoming,
+            capacity_bytes=inferred_capacity,
+        )
+
+        t1 = OrderedDict(self._t1)
+        t2 = OrderedDict(self._t2)
+        selected: list[str] = []
+        ranks: dict[str, int | None] = {
+            candidate.logical_content_id: None for candidate in context.candidates
+        }
+        released = 0
+        rank = 0
+        preferred_first: str | None = None
+        selected_from: list[str] = []
+        incoming_from_b2 = (
+            incoming_id is not None and self._pending_ghost_hit.get(incoming_id) == "b2"
+        )
+        while released < context.required_free_bytes:
+            preferred = self._preferred_list(
+                t1,
+                p_bytes=projected_p,
+                incoming_from_b2=incoming_from_b2,
+            )
+            if preferred_first is None:
+                preferred_first = preferred
+            primary = t1 if preferred == "t1" else t2
+            secondary = t2 if preferred == "t1" else t1
+            content_id = self._first_eligible(primary, eligible)
+            selected_list = preferred
+            if content_id is None:
+                content_id = self._first_eligible(secondary, eligible)
+                selected_list = "t2" if preferred == "t1" else "t1"
+            if content_id is None:
+                raise ReplayError("ARC candidates cannot release the required bytes")
+            rank += 1
+            ranks[content_id] = rank
+            selected.append(content_id)
+            selected_from.append(selected_list)
+            released += candidate_by_id[content_id].logical_bytes
+            eligible.remove(content_id)
+            t1.pop(content_id, None)
+            t2.pop(content_id, None)
+
+        projection = _ARCEvictionProjection(
+            selected=tuple(selected),
+            incoming_id=incoming_id,
+            inferred_capacity_bytes=inferred_capacity,
+            projected_p_bytes=projected_p,
+        )
+        self._pending_projection = projection
+        used_secondary = bool(
+            preferred_first is not None and selected_from and selected_from[0] != preferred_first
+        )
+        reason = f"arc_byte_aware_{preferred_first or 'candidate'}"
+        if used_secondary:
+            reason += "_candidate_window_fallback"
+        if context.candidate_window_truncated:
+            reason += "_bounded"
+        state = {
+            "b1": [list(item) for item in self._b1.items()],
+            "b2": [list(item) for item in self._b2.items()],
+            "capacity_bytes": inferred_capacity,
+            "p_bytes": projected_p,
+            "selected": selected,
+            "t1": [list(item) for item in t1.items()],
+            "t2": [list(item) for item in t2.items()],
+        }
+        return VictimDecision(
+            tuple(selected),
+            candidate_scores=ranks,
+            reason=reason,
+            policy_state_digest=_state_digest(state),
+        )
+
+    def _trim_ghosts(self) -> None:
+        if self._capacity_bytes is None:
+            return
+        while self._bytes(self._b1) + self._bytes(self._b2) > self._capacity_bytes:
+            if self._b2 and (not self._b1 or self._bytes(self._b2) > self._p_bytes):
+                self._b2.popitem(last=False)
+            elif self._b1:
+                self._b1.popitem(last=False)
+            else:
+                break
+
+    def _apply_actual_evictions(self, content_ids: tuple[str, ...]) -> None:
+        for content_id in content_ids:
+            if content_id in self._t1:
+                self._b1[content_id] = self._t1.pop(content_id)
+            elif content_id in self._t2:
+                self._b2[content_id] = self._t2.pop(content_id)
+
+    def _clear_pending(self) -> None:
+        self._pending_access.clear()
+        self._pending_ghost_hit.clear()
+        self._pending_projection = None
+        self._pending_insert_projection.clear()
+
+    def on_feedback(self, feedback: ReplayFeedback) -> None:
+        if not feedback.success:
+            # A failed action must not leave an access, ghost adaptation, or
+            # selection transition available for a later unrelated feedback.
+            self._clear_pending()
+            return
+        if feedback.action == "hit":
+            for content_id in feedback.logical_content_ids:
+                self._pending_access.pop(content_id, None)
+                self._pending_ghost_hit.pop(content_id, None)
+                if content_id in self._t1:
+                    size = self._t1.pop(content_id)
+                    self._t2[content_id] = size
+                elif content_id in self._t2:
+                    self._move_to_mru(self._t2, content_id)
+            return
+        if feedback.action == "evict":
+            projection = self._pending_projection
+            exact_projection = (
+                projection is not None
+                and feedback.fallback_reason is None
+                and feedback.logical_content_ids == projection.selected
+            )
+            if exact_projection and projection.inferred_capacity_bytes is not None:
+                self._capacity_bytes = projection.inferred_capacity_bytes
+            self._apply_actual_evictions(feedback.logical_content_ids)
+            self._trim_ghosts()
+            if exact_projection and projection.incoming_id is not None:
+                self._pending_insert_projection[projection.incoming_id] = projection
+            self._pending_projection = None
+            return
+        if feedback.action != "miss_insert":
+            return
+        for content_id in feedback.logical_content_ids:
+            event = self._pending_access.pop(content_id, None)
+            projection = self._pending_insert_projection.pop(content_id, None)
+            if event is None:
+                continue
+            # A ghost recall can succeed while spare capacity means no eviction
+            # was needed.  Its adaptive target still commits only now.
+            standalone_projected_p = (
+                self._project_p_bytes(
+                    incoming_id=content_id,
+                    incoming=event,
+                    capacity_bytes=self._capacity_bytes,
+                )
+                if projection is None
+                else None
+            )
+            ghost = self._pending_ghost_hit.pop(content_id, None)
+            if projection is not None:
+                if projection.inferred_capacity_bytes is not None:
+                    self._capacity_bytes = projection.inferred_capacity_bytes
+                self._p_bytes = projection.projected_p_bytes
+            elif ghost is not None:
+                assert standalone_projected_p is not None
+                self._p_bytes = standalone_projected_p
+            self._b1.pop(content_id, None)
+            self._b2.pop(content_id, None)
+            if ghost is None:
+                self._t1[content_id] = event.logical_bytes
+            else:
+                self._t2[content_id] = event.logical_bytes
+        self._trim_ghosts()
+
+
+class ValueDensityPolicy:
+    """Deterministic LHD-inspired value density without future labels."""
+
+    policy_id = "lhd-inspired-value-density.v2"
+    is_oracle_policy = False
+    fail_closed = False
+
+    def __init__(
+        self,
+        cost_profile: Mapping[str, Any] | None = None,
+        *,
+        expected_model: str | None = None,
+        max_history: int = 65_536,
+        frequency_decay_power: float = 3.0,
+    ) -> None:
+        if max_history <= 0:
+            raise ValueError("max_history must be positive")
+        if frequency_decay_power <= 0:
+            raise ValueError("frequency_decay_power must be positive")
+        self._max_history = int(max_history)
+        self._frequency_decay_power = float(frequency_decay_power)
+        self._history: OrderedDict[str, tuple[int, int]] = OrderedDict()
+        self._history_fingerprint = 0
+        self._cost_profile: dict[str, Any] | None = None
+        self._cost_profile_sha256: str | None = None
+        self._recompute_p50_us: float | None = None
+        if cost_profile is not None:
+            validate_cost_profile(cost_profile)
+            normalized = {
+                "schema_version": cost_profile["schema_version"],
+                "identity": dict(cost_profile["identity"]),
+                "actions": {
+                    action: dict(summary) for action, summary in cost_profile["actions"].items()
+                },
+            }
+            model = str(normalized["identity"]["model"])
+            if expected_model is not None and model != expected_model:
+                raise ReplayError("value-density cost profile model does not match access geometry")
+            self._cost_profile = normalized
+            self._cost_profile_sha256 = sha256_json(normalized)
+            value = normalized["actions"]["recompute"]["p50_us"]
+            self._recompute_p50_us = None if value is None else float(value)
+
+    @property
+    def policy_config(self) -> Mapping[str, bool | float | int | str | None]:
+        """Immutable value-density configuration for run identity manifests."""
+
+        return MappingProxyType(
+            {
+                "cost_available": self._recompute_p50_us is not None,
+                "cost_profile_sha256": self._cost_profile_sha256,
+                "frequency_decay_power": self._frequency_decay_power,
+                "max_history": self._max_history,
+                "policy_version": "v2",
+            }
+        )
+
+    @staticmethod
+    def _history_entry_fingerprint(content_id: str, count: int, last_event_seq: int) -> int:
+        return int(sha256_json([content_id, count, last_event_seq]), 16)
+
+    def on_access(self, event: PolicyAccessEvent) -> None:
+        content_id = event.logical_content_id
+        previous = self._history.pop(content_id, None)
+        if previous is None:
+            count = 0
+        else:
+            count, last_event_seq = previous
+            self._history_fingerprint ^= self._history_entry_fingerprint(
+                content_id, count, last_event_seq
+            )
+        current = (count + 1, event.event_seq)
+        self._history[content_id] = current
+        self._history_fingerprint ^= self._history_entry_fingerprint(
+            content_id, current[0], current[1]
+        )
+        while len(self._history) > self._max_history:
+            evicted_id, (evicted_count, evicted_last) = self._history.popitem(last=False)
+            self._history_fingerprint ^= self._history_entry_fingerprint(
+                evicted_id, evicted_count, evicted_last
+            )
+
+    def on_feedback(self, feedback: ReplayFeedback) -> None:
+        del feedback
+
+    def _decayed_frequency(
+        self,
+        candidate: ResidentCandidate,
+        *,
+        event_seq: int,
+    ) -> float:
+        count, last_event_seq = self._history.get(
+            candidate.logical_content_id,
+            (candidate.access_count, candidate.last_access_event_seq),
+        )
+        age = max(0, event_seq - last_event_seq)
+        return float(count) / ((age + 1.0) ** self._frequency_decay_power)
+
+    def _score(
+        self,
+        candidate: ResidentCandidate,
+        *,
+        event_seq: int,
+        decayed_frequency: float,
+        last_access_event_seq: int,
+    ) -> float | None:
+        if self._recompute_p50_us is None:
+            return None
+        age = max(1, event_seq - last_access_event_seq)
+        reuse_probability = decayed_frequency / (decayed_frequency + 1.0)
+        return reuse_probability * self._recompute_p50_us / (candidate.logical_bytes * float(age))
+
+    def select_victims(self, context: EvictionContext) -> VictimDecision:
+        observed_history = {
+            candidate.logical_content_id: self._history.get(
+                candidate.logical_content_id,
+                (candidate.access_count, candidate.last_access_event_seq),
+            )
+            for candidate in context.candidates
+        }
+        decayed_frequencies = {
+            candidate.logical_content_id: float(
+                observed_history[candidate.logical_content_id][0]
+            )
+            / (
+                (float(max(0, context.event_seq - observed_history[candidate.logical_content_id][1])) + 1.0)
+                ** self._frequency_decay_power
+            )
+            for candidate in context.candidates
+        }
+        if self._recompute_p50_us is None:
+            # A missing cost must remain visible in the reason.  The exposed
+            # values are the actual primary ordering key, not synthetic nulls.
+            scores: dict[str, float | None] = dict(decayed_frequencies)
+            ranked = sorted(
+                context.candidates,
+                key=lambda candidate: (
+                    float(scores[candidate.logical_content_id]),
+                    observed_history[candidate.logical_content_id][1],
+                    candidate.logical_content_id,
+                ),
+            )
+            reason = "value_density_cost_unavailable_decayed_frequency_recency"
+        else:
+            scores = {
+                candidate.logical_content_id: self._score(
+                    candidate,
+                    event_seq=context.event_seq,
+                    decayed_frequency=decayed_frequencies[candidate.logical_content_id],
+                    last_access_event_seq=observed_history[candidate.logical_content_id][1],
+                )
+                for candidate in context.candidates
+            }
+            ranked = sorted(
+                context.candidates,
+                key=lambda candidate: (
+                    float(scores[candidate.logical_content_id]),
+                    observed_history[candidate.logical_content_id][1],
+                    candidate.logical_content_id,
+                ),
+            )
+            reason = "value_density_lowest_first"
+        selected: list[str] = []
+        released = 0
+        for candidate in ranked:
+            selected.append(candidate.logical_content_id)
+            released += candidate.logical_bytes
+            if released >= context.required_free_bytes:
+                break
+        if released < context.required_free_bytes:
+            raise ReplayError("value-density candidates cannot release the required bytes")
+        state = {
+            "cost_profile_sha256": self._cost_profile_sha256,
+            "frequency_decay_power": self._frequency_decay_power,
+            "max_history": self._max_history,
+            "history_summary": {
+                "entry_count": len(self._history),
+                "fingerprint_xor_sha256": f"{self._history_fingerprint:064x}",
+                "oldest_content_id": next(iter(self._history), None),
+                "newest_content_id": next(reversed(self._history), None),
+            },
+            "selected": selected,
+        }
+        return VictimDecision(
+            tuple(selected),
+            candidate_scores=scores,
+            reason=reason + ("_bounded" if context.candidate_window_truncated else ""),
+            policy_state_digest=_state_digest(state),
+        )
+
+
+@dataclass(frozen=True)
+class _PrefixResident:
+    token_count: int
+    token_start: int
+    parent_id: str | None
+    requires_parent: bool
+
+
+class PrefixDensityPolicy:
+    """Bounded LHD-inspired prefix-density policy with no future labels.
+
+    The frozen policy event deliberately excludes request IDs and explicit
+    parent-chain edges.  Therefore this adapter learns a shadow predecessor
+    only when two consecutive observed events have the same arrival offset,
+    matching KV groups, and contiguous token positions.  A non-root resident
+    without a presently resident learned predecessor is an orphan and receives
+    eviction priority.  All resident, predecessor, and history metadata are
+    bounded; losing metadata conservatively turns a candidate into an orphan.
+    """
+
+    policy_id = "lhd-inspired-prefix-density.v3"
+    is_oracle_policy = False
+    fail_closed = False
+
+    def __init__(
+        self,
+        cost_profile: Mapping[str, Any] | None = None,
+        *,
+        expected_model: str | None = None,
+        max_history: int = 65_536,
+        alpha: float = 2.0,
+    ) -> None:
+        if max_history <= 0:
+            raise ValueError("max_history must be positive")
+        if alpha not in {1.0, 2.0, 3.0}:
+            raise ValueError("alpha must be one of 1, 2, or 3")
+        self._max_history = int(max_history)
+        self._alpha = int(alpha)
+        self._history: OrderedDict[str, tuple[int, int]] = OrderedDict()
+        self._history_fingerprint = 0
+        self._predecessors: OrderedDict[str, str] = OrderedDict()
+        self._resident: OrderedDict[str, _PrefixResident] = OrderedDict()
+        self._resident_children: dict[str, OrderedDict[str, None]] = {}
+        self._spans: dict[str, int] = {}
+        self._resident_fingerprint = 0
+        self._pending_access: OrderedDict[str, PolicyAccessEvent] = OrderedDict()
+        self._last_access: PolicyAccessEvent | None = None
+        self._cost_profile_sha256: str | None = None
+        self._recompute_p50_us: float | None = None
+        if cost_profile is not None:
+            validate_cost_profile(cost_profile)
+            normalized = {
+                "schema_version": cost_profile["schema_version"],
+                "identity": dict(cost_profile["identity"]),
+                "actions": {
+                    action: dict(summary) for action, summary in cost_profile["actions"].items()
+                },
+            }
+            model = str(normalized["identity"]["model"])
+            if expected_model is not None and model != expected_model:
+                raise ReplayError("prefix-density cost profile model does not match access geometry")
+            self._cost_profile_sha256 = sha256_json(normalized)
+            value = normalized["actions"]["recompute"]["p50_us"]
+            self._recompute_p50_us = None if value is None else float(value)
+
+    @property
+    def policy_config(self) -> Mapping[str, bool | float | int | str | None]:
+        """Immutable prefix-density configuration for run identity manifests."""
+
+        return MappingProxyType(
+            {
+                "alpha": self._alpha,
+                "cost_available": self._recompute_p50_us is not None,
+                "cost_profile_sha256": self._cost_profile_sha256,
+                "max_history": self._max_history,
+                "policy_version": "v3",
+            }
+        )
+
+    @staticmethod
+    def _history_entry_fingerprint(content_id: str, count: int, last_event_seq: int) -> int:
+        return int(sha256_json(["history", content_id, count, last_event_seq]), 16)
+
+    @staticmethod
+    def _resident_entry_fingerprint(
+        content_id: str,
+        resident: _PrefixResident,
+        span_tokens: int,
+    ) -> int:
+        return int(
+            sha256_json(
+                [
+                    "resident",
+                    content_id,
+                    resident.token_count,
+                    resident.token_start,
+                    resident.parent_id,
+                    resident.requires_parent,
+                    span_tokens,
+                ]
+            ),
+            16,
+        )
+
+    def _record_history(self, event: PolicyAccessEvent) -> None:
+        content_id = event.logical_content_id
+        previous = self._history.pop(content_id, None)
+        if previous is None:
+            count = 0
+        else:
+            count, last_event_seq = previous
+            self._history_fingerprint ^= self._history_entry_fingerprint(
+                content_id, count, last_event_seq
+            )
+        current = (count + 1, event.event_seq)
+        self._history[content_id] = current
+        self._history_fingerprint ^= self._history_entry_fingerprint(
+            content_id, current[0], current[1]
+        )
+        while len(self._history) > self._max_history:
+            evicted_id, (evicted_count, evicted_last) = self._history.popitem(last=False)
+            self._history_fingerprint ^= self._history_entry_fingerprint(
+                evicted_id, evicted_count, evicted_last
+            )
+
+    @staticmethod
+    def _is_confirmed_predecessor(
+        previous: PolicyAccessEvent | None,
+        event: PolicyAccessEvent,
+    ) -> bool:
+        return (
+            previous is not None
+            and previous.event_seq + 1 == event.event_seq
+            and previous.arrival_offset_us == event.arrival_offset_us
+            and previous.expected_group_indices == event.expected_group_indices
+            and previous.token_start + previous.token_count == event.token_start
+        )
+
+    def _learn_predecessor(self, event: PolicyAccessEvent) -> None:
+        previous = self._last_access
+        if not self._is_confirmed_predecessor(previous, event):
+            return
+        assert previous is not None
+        content_id = event.logical_content_id
+        parent_id = previous.logical_content_id
+        existing = self._predecessors.get(content_id)
+        if existing is not None and existing != parent_id:
+            # The compact policy interface cannot disambiguate this observation
+            # safely.  Retain the first confirmed edge rather than inventing a
+            # replacement parent from an ambiguous arrival bucket.
+            return
+        self._predecessors.pop(content_id, None)
+        self._predecessors[content_id] = parent_id
+        while len(self._predecessors) > self._max_history:
+            self._predecessors.popitem(last=False)
+
+    def on_access(self, event: PolicyAccessEvent) -> None:
+        self._record_history(event)
+        self._learn_predecessor(event)
+        self._pending_access.pop(event.logical_content_id, None)
+        self._pending_access[event.logical_content_id] = event
+        while len(self._pending_access) > self._max_history:
+            self._pending_access.popitem(last=False)
+        self._last_access = event
+
+    def _set_span(self, content_id: str, span_tokens: int) -> None:
+        resident = self._resident.get(content_id)
+        if resident is None:
+            return
+        previous = self._spans.get(content_id)
+        if previous == span_tokens:
+            return
+        if previous is not None:
+            self._resident_fingerprint ^= self._resident_entry_fingerprint(
+                content_id, resident, previous
+            )
+        self._spans[content_id] = span_tokens
+        self._resident_fingerprint ^= self._resident_entry_fingerprint(
+            content_id, resident, span_tokens
+        )
+
+    def _recompute_ancestor_spans(self, parent_id: str | None) -> None:
+        """Maintain longest continuous resident descendant spans off hot path."""
+
+        steps = 0
+        while parent_id is not None and parent_id in self._resident:
+            if steps >= self._max_history:
+                raise ReplayError("prefix-density shadow predecessor graph exceeded bound")
+            steps += 1
+            children = self._resident_children.get(parent_id, {})
+            descendant_span = max(
+                (self._spans.get(child_id, 0) for child_id in children),
+                default=0,
+            )
+            resident = self._resident[parent_id]
+            next_span = resident.token_count + descendant_span
+            previous_span = self._spans.get(parent_id)
+            self._set_span(parent_id, next_span)
+            if previous_span == next_span:
+                break
+            parent_id = resident.parent_id
+
+    def _remove_resident_metadata(self, content_id: str) -> None:
+        resident = self._resident.pop(content_id, None)
+        if resident is None:
+            return
+        span = self._spans.pop(content_id, None)
+        if span is not None:
+            self._resident_fingerprint ^= self._resident_entry_fingerprint(
+                content_id, resident, span
+            )
+        if resident.parent_id is not None:
+            children = self._resident_children.get(resident.parent_id)
+            if children is not None:
+                children.pop(content_id, None)
+                if not children:
+                    self._resident_children.pop(resident.parent_id, None)
+        # Descendants deliberately retain both their parent ID and the bounded
+        # reverse index.  While the parent is absent they are orphans; if it is
+        # reinserted, the same index restores its continuous descendant span
+        # without scanning all resident metadata.
+        self._recompute_ancestor_spans(resident.parent_id)
+
+    def _insert_resident_metadata(self, event: PolicyAccessEvent) -> None:
+        content_id = event.logical_content_id
+        if content_id in self._resident:
+            self._resident.move_to_end(content_id)
+            return
+        parent_id = self._predecessors.get(content_id)
+        resident = _PrefixResident(
+            token_count=event.token_count,
+            token_start=event.token_start,
+            parent_id=parent_id,
+            requires_parent=event.token_start > 0,
+        )
+        self._resident[content_id] = resident
+        self._spans[content_id] = resident.token_count
+        self._resident_fingerprint ^= self._resident_entry_fingerprint(
+            content_id, resident, resident.token_count
+        )
+        if parent_id is not None:
+            self._resident_children.setdefault(parent_id, OrderedDict())[content_id] = None
+        if parent_id is not None and parent_id in self._resident:
+            self._recompute_ancestor_spans(parent_id)
+        # Existing children may have survived an interval where this parent
+        # was absent.  Rebuild this node and its ancestors from the retained
+        # bounded reverse index.
+        if self._resident_children.get(content_id):
+            self._recompute_ancestor_spans(content_id)
+        while len(self._resident) > self._max_history:
+            self._remove_resident_metadata(next(iter(self._resident)))
+
+    def _candidate_history(self, candidate: ResidentCandidate) -> tuple[int, int]:
+        return self._history.get(candidate.logical_content_id, (0, candidate.last_access_event_seq))
+
+    def _is_orphan(self, candidate: ResidentCandidate) -> bool:
+        resident = self._resident.get(candidate.logical_content_id)
+        if resident is None:
+            return True
+        return resident.requires_parent and (
+            resident.parent_id is None or resident.parent_id not in self._resident
+        )
+
+    def _candidate_score(
+        self,
+        candidate: ResidentCandidate,
+        *,
+        event_seq: int,
+    ) -> tuple[float, int]:
+        historical_access_count, last_access_event_seq = self._candidate_history(candidate)
+        event_age = max(0, event_seq - last_access_event_seq)
+        span_tokens = self._spans.get(candidate.logical_content_id, candidate.token_count)
+        if self._recompute_p50_us is None:
+            recompute_us_per_token = 1.0
+        else:
+            recompute_us_per_token = self._recompute_p50_us / float(candidate.token_count)
+        score = (
+            float(historical_access_count)
+            / ((float(event_age) + 1.0) ** self._alpha)
+            * recompute_us_per_token
+            * float(span_tokens)
+            / float(candidate.logical_bytes)
+        )
+        return score, last_access_event_seq
+
+    def _state_projection(self, selected: list[str]) -> Mapping[str, Any]:
+        return {
+            "alpha": self._alpha,
+            "cost_profile_sha256": self._cost_profile_sha256,
+            "history": {
+                "entry_count": len(self._history),
+                "fingerprint_xor_sha256": f"{self._history_fingerprint:064x}",
+                "oldest_content_id": next(iter(self._history), None),
+                "newest_content_id": next(reversed(self._history), None),
+            },
+            "max_history": self._max_history,
+            "resident": {
+                "entry_count": len(self._resident),
+                "fingerprint_xor_sha256": f"{self._resident_fingerprint:064x}",
+                "oldest_content_id": next(iter(self._resident), None),
+                "newest_content_id": next(reversed(self._resident), None),
+            },
+            "selected": selected,
+        }
+
+    @staticmethod
+    def _median_rank(
+        ranks: list[tuple[int, float, int, str]],
+    ) -> tuple[int, float, int, str]:
+        """Return a deterministic median-of-medians pivot in linear time."""
+
+        if len(ranks) <= 5:
+            ordered = sorted(ranks)
+            return ordered[len(ordered) // 2]
+        medians = [
+            sorted(ranks[index : index + 5])[len(ranks[index : index + 5]) // 2]
+            for index in range(0, len(ranks), 5)
+        ]
+        return PrefixDensityPolicy._median_rank(medians)
+
+    @classmethod
+    def _rank_at_index(
+        cls,
+        scored: list[tuple[tuple[int, float, int, str], ResidentCandidate]],
+        index: int,
+    ) -> tuple[int, float, int, str]:
+        """Select the zero-based rank without sorting the candidate window."""
+
+        working = list(scored)
+        target_index = index
+        while True:
+            pivot = cls._median_rank([rank for rank, _candidate in working])
+            lower = [(rank, candidate) for rank, candidate in working if rank < pivot]
+            equal = [(rank, candidate) for rank, candidate in working if rank == pivot]
+            if target_index < len(lower):
+                working = lower
+                continue
+            if target_index < len(lower) + len(equal):
+                return pivot
+            target_index -= len(lower) + len(equal)
+            working = [(rank, candidate) for rank, candidate in working if rank > pivot]
+
+    @classmethod
+    def _weighted_rank_threshold(
+        cls,
+        scored: list[tuple[tuple[int, float, int, str], ResidentCandidate]],
+        required_free_bytes: int,
+    ) -> tuple[int, float, int, str]:
+        """Find the inclusive lowest-rank byte threshold in O(window)."""
+
+        working = list(scored)
+        remaining_bytes = required_free_bytes
+        while working:
+            pivot = cls._median_rank([rank for rank, _candidate in working])
+            lower = [(rank, candidate) for rank, candidate in working if rank < pivot]
+            equal = [(rank, candidate) for rank, candidate in working if rank == pivot]
+            lower_bytes = sum(candidate.logical_bytes for _rank, candidate in lower)
+            equal_bytes = sum(candidate.logical_bytes for _rank, candidate in equal)
+            if lower_bytes >= remaining_bytes:
+                working = lower
+                continue
+            if lower_bytes + equal_bytes >= remaining_bytes:
+                return pivot
+            remaining_bytes -= lower_bytes + equal_bytes
+            working = [(rank, candidate) for rank, candidate in working if rank > pivot]
+        raise ReplayError("prefix-density candidates cannot release the required bytes")
+
+    def select_victims(self, context: EvictionContext) -> VictimDecision:
+        """Choose lowest prefix-density victims without scanning shadow state.
+
+        Span aggregation is maintained on feedback, so this method evaluates
+        each candidate once.  Equal-size/single-victim selections use a linear
+        minimum scan; all other selections use a deterministic linear-time
+        weighted rank threshold rather than sorting the candidate window.
+        """
+
+        scored: list[tuple[tuple[int, float, int, str], ResidentCandidate]] = []
+        scores: dict[str, float] = {}
+        orphan_count = 0
+        for candidate in context.candidates:
+            score, last_access_event_seq = self._candidate_score(
+                candidate, event_seq=context.event_seq
+            )
+            scores[candidate.logical_content_id] = score
+            orphan = self._is_orphan(candidate)
+            orphan_count += int(orphan)
+            scored.append(
+                (
+                    (
+                        0 if orphan else 1,
+                        score,
+                        last_access_event_seq,
+                        candidate.logical_content_id,
+                    ),
+                    candidate,
+                )
+            )
+
+        if not scored:
+            raise ReplayError("prefix-density candidates cannot release the required bytes")
+        candidate_sizes = {candidate.logical_bytes for _rank, candidate in scored}
+        if len(candidate_sizes) == 1:
+            common_size = next(iter(candidate_sizes))
+            victim_count = (context.required_free_bytes + common_size - 1) // common_size
+            if victim_count == 1:
+                threshold, _candidate = min(scored, key=lambda item: item[0])
+            else:
+                threshold = self._rank_at_index(scored, victim_count - 1)
+        elif all(
+            candidate.logical_bytes >= context.required_free_bytes
+            for _rank, candidate in scored
+        ):
+            threshold, _candidate = min(scored, key=lambda item: item[0])
+        else:
+            threshold = self._weighted_rank_threshold(scored, context.required_free_bytes)
+        # Replacement applies this set atomically.  Retaining frozen candidate
+        # window order avoids adding a post-selection sort to the hot path.
+        selected = [
+            candidate.logical_content_id
+            for rank, candidate in scored
+            if rank <= threshold
+        ]
+        released = sum(
+            candidate.logical_bytes
+            for rank, candidate in scored
+            if rank <= threshold
+        )
+        if released < context.required_free_bytes:
+            raise ReplayError("prefix-density candidates cannot release the required bytes")
+        if self._recompute_p50_us is None:
+            reason = "prefix_density_cost_unavailable_unit_cost_development"
+        else:
+            reason = "prefix_density_lowest_first"
+        if orphan_count:
+            reason += "_orphan_priority"
+        if context.candidate_window_truncated:
+            reason += "_bounded"
+        return VictimDecision(
+            tuple(selected),
+            candidate_scores=scores,
+            reason=reason,
+            policy_state_digest=_state_digest(self._state_projection(selected)),
+        )
+
+    def on_feedback(self, feedback: ReplayFeedback) -> None:
+        if not feedback.success:
+            self._pending_access.clear()
+            return
+        if feedback.action == "evict":
+            for content_id in feedback.logical_content_ids:
+                self._remove_resident_metadata(content_id)
+                self._pending_access.pop(content_id, None)
+            return
+        if feedback.action == "hit":
+            for content_id in feedback.logical_content_ids:
+                self._pending_access.pop(content_id, None)
+                if content_id in self._resident:
+                    self._resident.move_to_end(content_id)
+            return
+        if feedback.action == "miss_insert":
+            for content_id in feedback.logical_content_ids:
+                event = self._pending_access.pop(content_id, None)
+                if event is not None:
+                    self._insert_resident_metadata(event)
+
+
+def create_policy(
+    policy_name: str,
+    *,
+    cost_profile: Mapping[str, Any] | None = None,
+    expected_model: str | None = None,
+    alpha: float = 2.0,
+) -> SIEVEPolicy | ByteAwareARCPolicy | ValueDensityPolicy | PrefixDensityPolicy:
+    """Construct one non-oracle offline policy by stable name."""
+
+    if policy_name in {"sieve", "sieve-exact.v1"}:
+        if cost_profile is not None:
+            raise ReplayError("SIEVE does not accept a cost profile")
+        return SIEVEPolicy()
+    if policy_name in {"arc", "arc-byte-aware.v1"}:
+        if cost_profile is not None:
+            raise ReplayError("ARC does not accept a cost profile")
+        return ByteAwareARCPolicy()
+    if policy_name in {
+        "value-density",
+        "value-density-v2",
+        "lhd-inspired-value-density.v2",
+    }:
+        return ValueDensityPolicy(cost_profile, expected_model=expected_model)
+    if policy_name in {
+        "prefix-density",
+        "prefix-density-v3",
+        "lhd-inspired-prefix-density",
+        "lhd-inspired-prefix-density.v3",
+    }:
+        return PrefixDensityPolicy(
+            cost_profile,
+            expected_model=expected_model,
+            alpha=alpha,
+        )
+    raise ReplayError(f"unsupported offline policy: {policy_name}")
+
+
+__all__ = [
+    "ByteAwareARCPolicy",
+    "PrefixDensityPolicy",
+    "SIEVEPolicy",
+    "ValueDensityPolicy",
+    "create_policy",
+]

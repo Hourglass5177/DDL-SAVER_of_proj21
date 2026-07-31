@@ -16,6 +16,19 @@ from src.integration.vllm.offloading.spec import (
 )
 from src.integration.vllm import saver_workload
 from src.runtime.artifacts import sha256_file, write_sha256_manifest
+from src.runtime.adaptive_trace import (
+    FORMAL_V3_PHASES,
+    FORMAL_V3_ROLES,
+    FORMAL_V3_SCENARIOS,
+    LAYOUT_VARIANT_POLICY_HELDOUT_V1,
+    POLICY_HELDOUT_CONTENT_SALT,
+    POLICY_HELDOUT_GENERATION,
+    POLICY_HELDOUT_SCENARIO_ROTATION_OFFSETS,
+    _SaltedTraceContentAdapter,
+    _formal_v3_layout,
+    _policy_heldout_v3_layout,
+    generate_trace,
+)
 
 
 def test_codec_is_zero_copy_but_rejects_wrong_geometry_and_unknown_identity():
@@ -141,3 +154,84 @@ def test_artifact_manifest_is_deterministic_and_detects_payload_change(tmp_path)
     payload.write_bytes(b"two")
     assert sha256_file(payload) not in initial
     assert write_sha256_manifest(tmp_path).read_text() != initial
+
+    canonical_layout = _formal_v3_layout()
+    heldout_layout = _policy_heldout_v3_layout()
+    assert len(canonical_layout) == len(heldout_layout) == 480
+    for phase in FORMAL_V3_PHASES:
+        phase_rows = [row for row in heldout_layout if row.phase == phase]
+        offset = POLICY_HELDOUT_SCENARIO_ROTATION_OFFSETS[phase]
+        expected_scenarios = (
+            FORMAL_V3_SCENARIOS[offset:] + FORMAL_V3_SCENARIOS[:offset]
+        )
+        assert [
+            phase_rows[index].scenario
+            for index in range(0, len(phase_rows), len(FORMAL_V3_ROLES))
+        ] == list(expected_scenarios)
+        for start in range(0, len(phase_rows), len(FORMAL_V3_ROLES)):
+            assert [
+                row.workload_role
+                for row in phase_rows[start : start + len(FORMAL_V3_ROLES)]
+            ] == list(FORMAL_V3_ROLES)
+
+    class BaseContent:
+        def identity(self):
+            return {"source": "test", "license": "project-authored"}
+
+        def prefix_seed(self, scenario, group):
+            return f"{scenario} {group}"
+
+        def query_seed(self, scenario, query):
+            return f"{scenario} {query}"
+
+    salted = _SaltedTraceContentAdapter(
+        BaseContent(),
+        POLICY_HELDOUT_CONTENT_SALT,
+    )
+    assert salted.identity()["content_salt"] == POLICY_HELDOUT_CONTENT_SALT
+    salted_prefix = salted.prefix_seed("rag", "a")
+    salted_query = salted.query_seed("rag", "q")
+    assert salted_prefix.startswith("rag a ")
+    assert salted_query.startswith("rag q ")
+    assert POLICY_HELDOUT_CONTENT_SALT not in salted_prefix
+    assert salted_prefix != salted.query_seed("rag", "b")
+
+    frozen = dict(POLICY_HELDOUT_GENERATION)
+    with pytest.raises(ValueError, match="frozen synthetic content adapter"):
+        generate_trace(
+            object(),
+            scenario="mixed",
+            request_count=frozen["request_count"],
+            context_len=frozen["context_len"],
+            suffix_len=frozen["suffix_len"],
+            output_len=frozen["output_len"],
+            request_rate=frozen["request_rate"],
+            seed=frozen["seed"],
+            trace_version="v3",
+            arrival_profile=frozen["arrival_profile"],
+            content_adapter=BaseContent(),
+            layout_variant=LAYOUT_VARIANT_POLICY_HELDOUT_V1,
+        )
+    for field, invalid in (
+        ("context_len", 2048),
+        ("suffix_len", 64),
+        ("output_len", 16),
+        ("arrival_profile", "poisson"),
+        ("request_rate", 1.0),
+        ("seed", 42),
+    ):
+        config = {**frozen, field: invalid}
+        with pytest.raises(ValueError, match="parameters are frozen"):
+            generate_trace(
+                object(),
+                scenario="mixed",
+                request_count=config["request_count"],
+                context_len=config["context_len"],
+                suffix_len=config["suffix_len"],
+                output_len=config["output_len"],
+                request_rate=config["request_rate"],
+                seed=config["seed"],
+                trace_version="v3",
+                arrival_profile=config["arrival_profile"],
+                layout_variant=LAYOUT_VARIANT_POLICY_HELDOUT_V1,
+            )

@@ -17,6 +17,8 @@ from src.runtime.adaptive_trace import (  # noqa: E402
     FORMAL_V2_REQUEST_COUNT,
     FORMAL_V2_SCENARIOS,
     FORMAL_V3_REQUEST_COUNT,
+    LAYOUT_VARIANT_CANONICAL,
+    LAYOUT_VARIANTS,
     SCENARIOS,
     SyntheticEngineeringContentAdapter,
     build_manifest,
@@ -30,6 +32,11 @@ def main() -> int:
     parser.add_argument("--model-path", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--trace-version", choices=("v1", "v2", "v3"), default="v1")
+    parser.add_argument(
+        "--layout-variant",
+        choices=LAYOUT_VARIANTS,
+        default=LAYOUT_VARIANT_CANONICAL,
+    )
     parser.add_argument(
         "--scenario",
         choices=tuple(dict.fromkeys((*SCENARIOS, *FORMAL_V2_SCENARIOS))),
@@ -76,6 +83,7 @@ def main() -> int:
         trace_version=args.trace_version,
         arrival_profile=args.arrival_profile,
         content_adapter=content_adapter,
+        layout_variant=args.layout_variant,
     )
     commit = subprocess.run(
         ["git", "rev-parse", "HEAD"],
@@ -94,6 +102,7 @@ def main() -> int:
         trace_version=args.trace_version,
         arrival_profile=args.arrival_profile,
         content_identity=content_adapter.identity(),
+        layout_variant=args.layout_variant,
     )
     trace_path, manifest_path = write_trace_bundle(
         Path(args.output_dir), requests, manifest

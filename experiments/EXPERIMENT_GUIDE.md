@@ -7,11 +7,10 @@
 ## 1. 当前阶段
 
 正式性能矩阵、goodput边界、容量搜索和完整消融仍冻结。此前4096数据层候选和
-`ljx-policy`合并态低压力点均已形成各自No-Go，不得重跑或继续调阈值。本地`db4ba68`
-已闭合逐request/source归属、physical/logical双账和专用ghost-clock A/B runner，
-但云端A/B尚未运行、没有性能收益。当前书面Go只解冻本地策略Stage0：策略无关访问流、
-oracle隔离、CPU replacement回放、diagnostic victim快照、成本和物理source对账；不解冻
-新策略生产默认或云端A/B。开发期只允许：
+旧online策略点均已形成各自No-Go，不得重跑或继续调阈值。当前只解冻策略Stage 0的本地
+改进链：固定heldout trace、离线adapter、连续prefix/net分析、bounded Belady比较和
+native reference snapshot工具。真实Qwen工件、云端原生snapshot及生产策略A/B只有本节
+门禁全部通过并收到单独云端Go后才执行。开发期只允许：
 
 1. 与最终候选变更直接相关的聚焦单元测试；
 2. 原生Linux最小功能资格；
@@ -80,18 +79,114 @@ python -m experiments.policy_replay materialize \
 python -m experiments.policy_replay replay \
   --access /path/policy-replay/access-stream.jsonl \
   --access-manifest /path/policy-replay/access-stream.manifest.json \
-  --capacity-bytes <bytes> \
-  --mode logical_full_resident \
+  --capacity-bytes 1073479680 \
+  --mode logical_production_bounded \
   --policy lru \
+  --cost-profile /path/cost-profile.json \
+  --run-id <unique-run-id> \
+  --trace-role calibration \
   --output-dir /path/policy-replay/lru
+
+python -m experiments.policy_replay analyze \
+  --access /path/policy-replay/access-stream.jsonl \
+  --access-manifest /path/policy-replay/access-stream.manifest.json \
+  --decision-trace /path/policy-replay/lru/decision-trace.jsonl \
+  --run-manifest /path/policy-replay/lru/run-manifest.json \
+  --cost-profile /path/cost-profile.json \
+  --cost-samples /path/cost-samples.jsonl \
+  --output /path/policy-replay/lru/evaluation.json
 ```
 
 Belady必须显式提供独立oracle文件；普通policy对象拿不到oracle或analysis metadata。
-`current-saver`目前故意fail closed，直到完整native reference snapshot合同闭合。物理对账
-只能使用`reconcile --raw-events`，它先复用现有raw source aggregator，再映射
+`current-saver`仍不能从logical stream滚动重建；原生重现只走
+`materialize-snapshot --raw-events`和`reference-replay`。物理对账只能使用
+`reconcile --raw-events`，它先复用现有raw source aggregator，再映射
 request/position/group；CLI不接受可手写绕过authority的normalized事件。任何
 跨run、dirty/commit/model身份、prepared-only、组不完整、source/flight冲突或unknown
 logical映射都会使门禁失败。
+
+固定校准顺序为LRU、bounded Belady、SIEVE、ARC、value-density v2及prefix-density v3的
+alpha `{1,2,3}`。alpha只用canonical calibration选择：
+
+```bash
+python -m experiments.policy_replay select-alpha \
+  --trace /path/calibration/requests.jsonl \
+  --trace-manifest /path/calibration/manifest.json \
+  --model-path /path/Qwen3-4B/snapshot \
+  --access /path/calibration/access-stream.jsonl \
+  --access-manifest /path/calibration/access-stream.manifest.json \
+  --cost-profile /path/cost-profile.json \
+  --cost-samples /path/cost-samples.jsonl \
+  --alpha-1-decision-trace /path/alpha-1/decision-trace.jsonl \
+  --alpha-1-run-manifest /path/alpha-1/run-manifest.json \
+  --alpha-2-decision-trace /path/alpha-2/decision-trace.jsonl \
+  --alpha-2-run-manifest /path/alpha-2/run-manifest.json \
+  --alpha-3-decision-trace /path/alpha-3/decision-trace.jsonl \
+  --alpha-3-run-manifest /path/alpha-3/run-manifest.json \
+  --output /path/alpha-selection.json
+```
+
+随后只在固定heldout运行预注册策略，不允许重新调参。三方门禁：
+
+```bash
+python -m experiments.policy_replay compare \
+  --trace /path/policy-heldout-v1/requests.jsonl \
+  --trace-manifest /path/policy-heldout-v1/manifest.json \
+  --model-path /path/Qwen3-4B/snapshot \
+  --access /path/heldout/access-stream.jsonl \
+  --access-manifest /path/heldout/access-stream.manifest.json \
+  --cost-profile /path/cost-profile.json \
+  --cost-samples /path/cost-samples.jsonl \
+  --alpha-selection /path/calibration/alpha-selection.json \
+  --calibration-winner-run-manifest /path/calibration/winner/run-manifest.json \
+  --baseline-decision-trace /path/heldout/lru/decision-trace.jsonl \
+  --baseline-run-manifest /path/heldout/lru/run-manifest.json \
+  --candidate-decision-trace /path/heldout/candidate/decision-trace.jsonl \
+  --candidate-run-manifest /path/heldout/candidate/run-manifest.json \
+  --bounded-belady-decision-trace /path/heldout/belady/decision-trace.jsonl \
+  --bounded-belady-run-manifest /path/heldout/belady/run-manifest.json \
+  --output /path/heldout/comparison.json
+```
+
+`native_ab_qualified=true`要求heldout角色、精确capacity/mode、clean identity、semantic
+稳定、fallback 0、重算与CPU→GPU load成本有效、连续prefix严格高于LRU、net严格为正且
+不超过bounded Belady
+普通命中上界。标准Belady自身的continuous-prefix并非该目标的上界；这里只使用其最大化
+普通block命中的结果，因为任意连续prefix命中必然是普通命中的子集。
+phase/scenario回退超过5%只生成warning，不绕过上述硬门禁。
+
+`compare`和`select-alpha`不会信任已有evaluation中的自报资格字段；它们必须从上游
+trace/manifest/model重新生成冻结heldout或calibration内容，再从共同
+access/cost以及每个策略的原始decision trace和run manifest重新运行分析。access、manifest
+和cost文件必须是canonical编码。cost-profile v2绑定raw samples SHA；analyze/compare/
+select-alpha会从JSONL样本重聚合并逐字核对profile。cost commit/model/context及可选
+revision/tokenizer/geometry必须与run一致。heldout还会用冻结tokenizer、固定Synthetic
+adapter及全部冻结参数重新
+生成上游trace，逐字比对后再物化access，并要求
+candidate与calibration冻结winner的commit、adapter source、完整config和alpha一致。
+“预注册发生在heldout运行之前”仍须由先前commit、签名或外部只读工件记录时间顺序；单个
+本地可编辑文件不能独立证明时间先后。
+
+固定heldout trace命令必须显式使用：
+
+```bash
+python experiments/generate_adaptive_trace.py \
+  --model-path /path/Qwen3-4B/snapshot \
+  --output-dir /path/policy-heldout-v1 \
+  --trace-version v3 \
+  --layout-variant policy-heldout-v1 \
+  --num-prompts 480 \
+  --context-len 4096 \
+  --suffix-len 128 \
+  --output-len 32 \
+  --arrival-profile high_burst \
+  --request-rate 2 \
+  --seed 20260731
+```
+
+对应geometry revision必须是
+`1cfa9a7208912126459214e8b04321603b3df60c`。任一参数、layout rotation或固定
+`ddl-saver-policy-heldout-v1` salt不一致时生成/加载都会拒绝。
 
 ### 4.3 短smoke
 

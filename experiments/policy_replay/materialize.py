@@ -10,7 +10,10 @@ from typing import Any, Mapping, Sequence
 from .contracts import (
     ACCESS_STREAM_SCHEMA_VERSION,
     ORACLE_LABELS_SCHEMA_VERSION,
+    POLICY_HELDOUT_MODEL_ID,
+    POLICY_HELDOUT_MODEL_REVISION,
     ContractError,
+    canonical_json_bytes,
     jsonl_bytes,
     load_json,
     sha256_bytes,
@@ -26,6 +29,15 @@ _TRACE_V3_SCHEMA = "saver.adaptive-trace.v3"
 _TRACE_V3_MANIFEST_SCHEMA = "saver.adaptive-trace-manifest.v3"
 _CONTENT_CHAIN_ALGORITHM = "saver.policy-content-chain-sha256.v1"
 _CONTENT_CHAIN_DOMAIN = b"DDL-SAVER:policy-logical-content-chain:v1\x00"
+_POLICY_CALIBRATION_GENERATION = {
+    "request_count": 480,
+    "context_len": 4096,
+    "suffix_len": 128,
+    "output_len": 32,
+    "arrival_profile": "high_burst",
+    "request_rate": 2.0,
+    "seed": 42,
+}
 
 
 @dataclass(frozen=True)
@@ -260,6 +272,17 @@ def build_access_stream(
             "request_count": len(requests),
             "request_order_sha256": sha256_json(request_order),
             "arrival_identity_sha256": sha256_json(arrival_identity),
+            "layout_variant": manifest.get("layout_variant", "canonical"),
+            "layout_contract_sha256": (
+                sha256_json(manifest["layout_contract"])
+                if "layout_contract" in manifest
+                else None
+            ),
+            "content_salt": (
+                manifest.get("content", {}).get("content_salt")
+                if isinstance(manifest.get("content"), Mapping)
+                else None
+            ),
         },
         "geometry": geometry,
         "event_count": len(rows),
@@ -361,12 +384,256 @@ def materialize_v3_trace(
 
 def load_access_artifact(access_path: Path, manifest_path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Load a trusted access stream after full local contract validation."""
-    from .contracts import load_jsonl
+    from .contracts import canonical_json_bytes, jsonl_bytes, load_jsonl
 
     rows = load_jsonl(access_path)
     manifest = load_json(manifest_path)
+    if access_path.read_bytes() != jsonl_bytes(rows):
+        raise ContractError("access stream artifact must use canonical JSONL encoding")
+    if manifest_path.read_bytes() != canonical_json_bytes(manifest):
+        raise ContractError("access manifest artifact must use canonical JSON encoding")
     validate_access_stream(rows, manifest)
     return rows, manifest
+
+
+def validate_policy_heldout_access_authority(
+    *,
+    access_rows: Sequence[Mapping[str, Any]],
+    access_manifest: Mapping[str, Any],
+    trace_requests: Sequence[Mapping[str, Any]],
+    trace_manifest: Mapping[str, Any],
+    trace_manifest_sha256: str,
+    model_path: Path,
+) -> None:
+    """Re-materialize and exactly match the frozen held-out access authority."""
+    try:
+        from src.runtime.adaptive_trace import (
+            LAYOUT_VARIANT_POLICY_HELDOUT_V1,
+            POLICY_HELDOUT_CONTENT_SALT,
+            POLICY_HELDOUT_GENERATION,
+            SyntheticEngineeringContentAdapter,
+            TraceRequest,
+            generate_trace,
+            trace_jsonl_bytes,
+            validate_v3_layout_variant_manifest,
+        )
+    except ImportError as exc:  # pragma: no cover - invalid invocation path
+        raise ContractError("policy replay must run from the repository root") from exc
+
+    if (
+        trace_manifest.get("schema_version") != _TRACE_V3_MANIFEST_SCHEMA
+        or trace_manifest.get("trace_schema_version") != _TRACE_V3_SCHEMA
+    ):
+        raise ContractError("policy held-out authority must be a formal v3 trace")
+    try:
+        typed_requests = [TraceRequest(**dict(request)) for request in trace_requests]
+        validate_v3_layout_variant_manifest(
+            dict(trace_manifest),
+            typed_requests,
+        )
+        trace_payload_sha256 = sha256_bytes(trace_jsonl_bytes(typed_requests))
+    except (TypeError, ValueError) as exc:
+        raise ContractError(f"policy held-out trace authority is invalid: {exc}") from exc
+    if (
+        trace_manifest.get("trace_sha256") != trace_payload_sha256
+        or access_manifest["trace_identity"]["trace_sha256"]
+        != trace_payload_sha256
+        or access_manifest.get("input_manifest_sha256")
+        != trace_manifest_sha256
+    ):
+        raise ContractError(
+            "policy held-out access does not bind the upstream trace/manifest authority"
+        )
+    if any(
+        request.prompt_tokens != 4096
+        or request.prefix_tokens != 4096 - 128
+        or request.suffix_tokens != 128
+        or request.output_tokens != 32
+        for request in typed_requests
+    ):
+        raise ContractError(
+            "policy held-out requests differ from frozen context/suffix/output"
+        )
+    expected_tokenizer = trace_manifest.get("tokenizer")
+    if not isinstance(expected_tokenizer, Mapping):
+        raise ContractError("policy held-out trace lacks tokenizer authority")
+    tokenizer = _load_matching_tokenizer(model_path, expected_tokenizer)
+    base_content = SyntheticEngineeringContentAdapter()
+    expected_content = {
+        **base_content.identity(),
+        "content_salt": POLICY_HELDOUT_CONTENT_SALT,
+    }
+    if trace_manifest.get("content") != expected_content:
+        raise ContractError(
+            "policy held-out content identity differs from the frozen adapter"
+        )
+    generation = POLICY_HELDOUT_GENERATION
+    expected_requests = generate_trace(
+        tokenizer,
+        scenario="mixed",
+        request_count=int(generation["request_count"]),
+        context_len=int(generation["context_len"]),
+        suffix_len=int(generation["suffix_len"]),
+        output_len=int(generation["output_len"]),
+        request_rate=float(generation["request_rate"]),
+        seed=int(generation["seed"]),
+        trace_version="v3",
+        arrival_profile=str(generation["arrival_profile"]),
+        content_adapter=base_content,
+        layout_variant=LAYOUT_VARIANT_POLICY_HELDOUT_V1,
+    )
+    if trace_jsonl_bytes(expected_requests) != trace_jsonl_bytes(
+        typed_requests
+    ):
+        raise ContractError(
+            "policy held-out trace differs from frozen content regeneration"
+        )
+    rebuilt_rows, rebuilt_manifest = build_access_stream(
+        trace_requests,
+        trace_manifest,
+        tokenizer=tokenizer,
+        geometry_identity=access_manifest["geometry"],
+    )
+    rebuilt_manifest["input_manifest_sha256"] = trace_manifest_sha256
+    validate_access_stream(rebuilt_rows, rebuilt_manifest)
+    if jsonl_bytes(rebuilt_rows) != jsonl_bytes(access_rows):
+        raise ContractError(
+            "policy held-out access differs from trace/tokenizer re-materialization"
+        )
+    if canonical_json_bytes(rebuilt_manifest) != canonical_json_bytes(
+        access_manifest
+    ):
+        raise ContractError(
+            "policy held-out manifest differs from trace/tokenizer re-materialization"
+        )
+
+
+def validate_policy_calibration_access_authority(
+    *,
+    access_rows: Sequence[Mapping[str, Any]],
+    access_manifest: Mapping[str, Any],
+    trace_requests: Sequence[Mapping[str, Any]],
+    trace_manifest: Mapping[str, Any],
+    trace_manifest_sha256: str,
+    model_path: Path,
+) -> None:
+    """Regenerate the frozen canonical calibration source and exact-match it."""
+    try:
+        from src.runtime.adaptive_trace import (
+            SyntheticEngineeringContentAdapter,
+            TraceRequest,
+            generate_trace,
+            trace_jsonl_bytes,
+            validate_v3_layout_variant_manifest,
+        )
+    except ImportError as exc:  # pragma: no cover - invalid invocation path
+        raise ContractError("policy replay must run from the repository root") from exc
+    if (
+        trace_manifest.get("schema_version") != _TRACE_V3_MANIFEST_SCHEMA
+        or trace_manifest.get("trace_schema_version") != _TRACE_V3_SCHEMA
+        or trace_manifest.get("layout_variant", "canonical") != "canonical"
+        or access_manifest.get("geometry", {}).get("model")
+        != POLICY_HELDOUT_MODEL_ID
+        or access_manifest.get("geometry", {}).get("revision")
+        != POLICY_HELDOUT_MODEL_REVISION
+    ):
+        raise ContractError(
+            "policy calibration authority must be the frozen Qwen3-4B "
+            "canonical formal v3 trace"
+        )
+    try:
+        typed_requests = [
+            TraceRequest(**dict(request)) for request in trace_requests
+        ]
+        validate_v3_layout_variant_manifest(
+            dict(trace_manifest),
+            typed_requests,
+        )
+        trace_payload_sha256 = sha256_bytes(
+            trace_jsonl_bytes(typed_requests)
+        )
+    except (TypeError, ValueError) as exc:
+        raise ContractError(
+            f"policy calibration trace authority is invalid: {exc}"
+        ) from exc
+    if (
+        trace_manifest.get("trace_sha256") != trace_payload_sha256
+        or access_manifest["trace_identity"]["trace_sha256"]
+        != trace_payload_sha256
+        or access_manifest.get("input_manifest_sha256")
+        != trace_manifest_sha256
+    ):
+        raise ContractError(
+            "policy calibration access does not bind the upstream authority"
+        )
+    frozen = _POLICY_CALIBRATION_GENERATION
+    if (
+        trace_manifest.get("seed") != frozen["seed"]
+        or trace_manifest.get("request_count") != frozen["request_count"]
+        or trace_manifest.get("content")
+        != SyntheticEngineeringContentAdapter().identity()
+        or any(
+            request.prompt_tokens != frozen["context_len"]
+            or request.prefix_tokens
+            != frozen["context_len"] - frozen["suffix_len"]
+            or request.suffix_tokens != frozen["suffix_len"]
+            or request.output_tokens != frozen["output_len"]
+            for request in typed_requests
+        )
+    ):
+        raise ContractError(
+            "policy calibration trace differs from frozen identity"
+        )
+    arrival_profile = trace_manifest.get("arrival_profile")
+    if (
+        not isinstance(arrival_profile, Mapping)
+        or arrival_profile.get("id") != frozen["arrival_profile"]
+        or float(arrival_profile.get("request_rate", -1.0))
+        != frozen["request_rate"]
+    ):
+        raise ContractError(
+            "policy calibration arrival profile differs from frozen identity"
+        )
+    expected_tokenizer = trace_manifest.get("tokenizer")
+    if not isinstance(expected_tokenizer, Mapping):
+        raise ContractError("policy calibration trace lacks tokenizer authority")
+    tokenizer = _load_matching_tokenizer(model_path, expected_tokenizer)
+    expected_requests = generate_trace(
+        tokenizer,
+        scenario="mixed",
+        request_count=int(frozen["request_count"]),
+        context_len=int(frozen["context_len"]),
+        suffix_len=int(frozen["suffix_len"]),
+        output_len=int(frozen["output_len"]),
+        request_rate=float(frozen["request_rate"]),
+        seed=int(frozen["seed"]),
+        trace_version="v3",
+        arrival_profile=str(frozen["arrival_profile"]),
+        content_adapter=SyntheticEngineeringContentAdapter(),
+        layout_variant="canonical",
+    )
+    if trace_jsonl_bytes(expected_requests) != trace_jsonl_bytes(
+        typed_requests
+    ):
+        raise ContractError(
+            "policy calibration trace differs from frozen content regeneration"
+        )
+    rebuilt_rows, rebuilt_manifest = build_access_stream(
+        trace_requests,
+        trace_manifest,
+        tokenizer=tokenizer,
+        geometry_identity=access_manifest["geometry"],
+    )
+    rebuilt_manifest["input_manifest_sha256"] = trace_manifest_sha256
+    validate_access_stream(rebuilt_rows, rebuilt_manifest)
+    if (
+        jsonl_bytes(rebuilt_rows) != jsonl_bytes(access_rows)
+        or canonical_json_bytes(rebuilt_manifest)
+        != canonical_json_bytes(access_manifest)
+    ):
+        raise ContractError(
+            "policy calibration access differs from trace/tokenizer re-materialization"
+        )
 
 
 def load_oracle_artifact(

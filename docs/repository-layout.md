@@ -53,12 +53,12 @@
 | `experiments/run_competition_metrics.py` | 四模式统一编排 |
 | `experiments/generate_adaptive_trace.py` | 物化trace |
 | `experiments/replay_adaptive_trace.py` | 精确arrival回放 |
-| `experiments/policy_replay/` | 策略无关逻辑访问流、oracle隔离、CPU replacement回放及物理source对账 |
+| `experiments/policy_replay/` | 策略访问流、离线adapter、连续prefix/net评估、native snapshot/reference replay及物理source对账 |
 | `experiments/native_gates/` | 原生门禁公共解析与合同 |
 | `experiments/EXPERIMENT_GUIDE.md` | 实验顺序和命令 |
 | `experiments/BENCHMARK_PITFALLS.md` | 当前排障手册 |
 | `tests/test_saver/` | 不超过200项的核心单元合同；真实GPU、跨进程和正式指标走实验/原生资格 |
-| `docs/progress/` | 四份稳定阶段报告 |
+| `docs/progress/` | 五份稳定阶段报告 |
 | `docs/analysis/` | 当前详细证据和历史证据索引 |
 | `archive/legacy/` | 早期归档，不参与活跃导入或默认测试 |
 

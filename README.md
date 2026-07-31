@@ -10,10 +10,9 @@ DDL-SAVER是2026年全国大学生计算机系统能力大赛操作系统设计�
 **成员：** 高致远、沈茜琳、李金轩
 
 当前代码能力、证据边界、唯一任务和停止条件统一以
-[当前状态](docs/current-status.md)为准。最新事实包括：30秒promotion阻塞已在原失败trace
-闭合；`ljx-policy`已合入并完成一次同数据面低压力online/LRU原生诊断，但online没有端点
-收益。当前本地`db4ba68`进一步闭合逐request/source物理归属、
-physical-key/logical-position双账和专用ghost-clock A/B runner；该A/B尚未上云，
+[当前状态](docs/current-status.md)为准。当前`gzy@9ecc76a`之上的未提交本地Stage 1实现
+已经闭合连续prefix/net评估、固定heldout、修正后的离线策略adapter及native reference
+snapshot/replay；全核心严格200项通过。正式Qwen工件、生产新策略和原生A/B均未运行，
 正式性能准入仍为No-Go。
 
 ## 1. 项目目标
@@ -106,9 +105,12 @@ native是正确行为，不能报告为MLT。native handler fallback也不等于
 | per-request same-boundary正确性 | `c947811` | 两个固定pair的真实SSD→GPU链、逐请求归属和输出一致性通过；不是性能结论 |
 | 策略合并态低压力诊断 | `6e23d96` | online/LRU总恢复相同但来源构成不同，online端点更差；No-Go |
 | 逐request/source与ghost-clock合同 | `db4ba68` | 本地132项聚焦、199项收集及静态/独立审计通过；云端A/B未运行 |
+| 策略回放Stage 0 | `72a8230` | 策略隔离访问流、CPU回放、raw source对账和decision→applied闭合 |
+| 策略回放Stage 1 | 当前未提交工作树 | 连续prefix/net、heldout、离线adapter及native snapshot已本地闭合；无性能结论 |
 
-本地和原生Linux在`c0c57ce`均为`720 passed`。测试计数只绑定该提交，单元测试不能证明真实
-三级恢复、持久性或性能收益。详细数字和工件见[当前状态](docs/current-status.md)及
+当前工作树`tests/test_saver`严格`200 passed`；历史`720 passed`只绑定`c0c57ce`。
+单元测试不能证明真实三级恢复、持久性或性能收益。详细数字和工件见
+[当前状态](docs/current-status.md)及
 [当前analysis](docs/analysis/README.md)。
 
 当前不能成立的结论：
@@ -242,6 +244,7 @@ smoke只证明启动和基本正确性。三级恢复必须使用压力workload�
 - [高级计划](docs/advanced_plan.md)
 - [实验指南](experiments/EXPERIMENT_GUIDE.md)
 - [策略回放v1合同](docs/policy-replay-contract.md)
+- [策略Stage 1分析](docs/analysis/2026-07-31-policy-stage1-implementation.md)
 - [排障手册](experiments/BENCHMARK_PITFALLS.md)
 - [AI辅助披露](docs/ai-usage/README.md)
 - [第三方与参考资料](docs/references/README.md)

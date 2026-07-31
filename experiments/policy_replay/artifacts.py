@@ -19,7 +19,7 @@ from .contracts import (
 )
 
 
-_COST_ACTIONS = ("recompute", "ssd_load", "ssd_store")
+_COST_ACTIONS = ("recompute", "cpu_load", "ssd_load", "ssd_store")
 _SOURCES = frozenset({"cpu_primary", "ssd_promotion"})
 _GPU_EVENTS = frozenset({"external_gpu_load_prepared", "external_gpu_load_completed"})
 
@@ -58,6 +58,7 @@ def build_cost_profile(
     profile = {
         "schema_version": COST_PROFILE_SCHEMA_VERSION,
         "identity": dict(identity),
+        "samples_sha256": sha256_bytes(jsonl_bytes(samples)),
         "actions": {
             action: {
                 "unit": "physical_logical_block",

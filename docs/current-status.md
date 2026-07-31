@@ -1,16 +1,20 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-29。本轮行动起点为clean
-> `gzy=origin/gzy=200e45361158a6505f315b47032c90ff74b1c2cb`，
-> 本地`develop=358f48a`。用户书面授权的策略Stage 0已经闭合并以
-> `72a82300d261d863349bc704e3f37a881b08670f`提交、推送`gzy`：策略无关访问流、
-> oracle隔离、CPU replacement回放、diagnostic victim telemetry、成本和物理source
-> 对账均完成本地测试及独立审计。未上云，也未运行原生A/B。当前唯一任务恢复为冻结证据，
-> 等待下一次明确书面Go；不得自动物化Qwen工件、实现新生产策略或启动原生/正式性能实验。
-> `origin/ljx-policy=732ab7f`已审计并以merge commit
-> `6e23d966e06875aad7009a76e4e6c59862a8189a`合入、推送`gzy`；当前已推送文档tip为
-> `2239f2c30ac70277403fe193084b1bc980354d06`。`db4ba68`本地受影响核心132项通过、
-> 核心集合199项完成收集，静态门禁及独立tester/auditor均通过。该合并提交的唯一一次
+> 最后核对：2026-07-31。本轮行动起点为clean
+> `gzy=origin/gzy=9ecc76ad1c76b9c318cd9222c9f6201950efb127`，
+> 本地`develop=358f48a`、`origin/develop=dd09edc`。用户已书面要求实施策略Stage 1
+> 下一阶段计划；当前工作树为未提交的本地实现，不是新的Git检查点。已新增连续prefix与
+> 净节省评估、固定alpha选择、heldout布局、修正后的SIEVE/ARC/value-density及
+> prefix-density adapter、完整native reference snapshot物化/重现合同和CLI。相关两文件
+> `103 passed`、全核心严格`200 passed`、module boundaries、repository hygiene、
+> compileall、CLI help及`git diff --check`均通过；独立审计结论以§1.25最终记录为准。
+> 本轮未上云、未物化正式Qwen工件、未改生产默认策略，也没有运行原生A/B或形成新性能
+> 结论。当前唯一任务是完成本地Stage 1代码/合同/文档和独立审计收口；完成后冻结工作树，
+> 等待用户明确决定是否提交、推送或进入工件物化。goodput、容量搜索、完整消融和最终矩阵
+> 继续冻结。
+>
+> 历史`origin/ljx-policy=732ab7f`曾以merge commit
+> `6e23d966e06875aad7009a76e4e6c59862a8189a`合入。该合并提交的唯一一次
 > Qwen3-4B、480×4096、1 RPS
 > online/LRU connectivity已完成：两侧身份、trace、arrival、资源与LRU零学习门禁通过。
 > 两侧CPU→GPU总恢复均为111 blocks/1776 tokens；其中online的SSD promotion子集为
@@ -37,7 +41,7 @@
 3. [策略合同](policy-contract.md)：数据层与策略层的唯一接口。
 4. [复现说明](reproduction.md)：安装、运行、门禁和工件要求。
 5. [高级计划](advanced_plan.md)：优先级、分工和最终完成定义。
-6. [当前阶段报告](progress/004-main-dataplane-closeout.md)：上阶段完整总结。
+6. [当前阶段报告](progress/005-policy-replay-stage1.md)：策略Stage 1本地实现总结。
 7. [当前交接](../handoff/gzy/2026-07-24-repository-closeout.md)：精确提交、工件和下一条任务。
 8. 需要排障时再读[实验指南](../experiments/EXPERIMENT_GUIDE.md)和
    [排障手册](../experiments/BENCHMARK_PITFALLS.md)。
@@ -1414,6 +1418,81 @@ SSD job/generation和unknown映射均fail closed。
 LRU/current逐decision重现或任何性能结论。下一步是完成本地独立审计、提交并推送`gzy`；
 之后等待单独书面Go再做一次原生snapshot资格，不能直接开始SIEVE/LHD或云端收益A/B。
 
+## 1.25 2026-07-31 策略Stage 1本地实现
+
+用户已明确要求实施此前冻结的下一阶段改进计划。本轮授权只覆盖本地代码、合同、测试和
+文档，不包含云端、正式Qwen物化、生产默认策略、原生A/B或正式性能实验。
+
+已完成：
+
+1. 新增`policy-eval-run/evaluation/comparison/alpha-selection`四类工件，绑定trace role、
+   layout、模型/geometry、capacity/mode、策略源码/config、cost和semantic SHA；
+2. 分离普通resident hit与从token 0开始的continuous usable prefix；cost profile升级为
+   v2并绑定raw samples SHA；资格路径重聚合逐字核对，净收益从avoided recompute中扣除
+   CPU→GPU load和decision CPU，旧v1只兼容读取、不具净收益资格；
+3. 固定`policy-heldout-v1`：Qwen3-4B指定revision、480×4096、128 suffix、32 output、
+   high-burst、2 RPS、seed 20260731、固定Synthetic adapter、salt与五个phase的scenario
+   轮换；任何参数或内容适配器漂移
+   fail closed，canonical默认布局保持不变；
+4. 实现`SIEVE exact`、事务式byte-aware ARC、可解释value-density v2及连续prefix-density
+   v3。v3只允许alpha 1/2/3，使用已观测access和成功feedback维护有界shadow，不读取
+   oracle/future/request ID；
+5. diagnostic producer补齐完整resident/candidate signals、current FTRL/RNG前态、
+   native position mapping、filter和selected→applied终态；snapshot materializer只接受
+   raw事件并要求唯一scheduler owner，reference replay独立重现LRU/current-SAVER；
+6. CLI补齐`analyze/compare/select-alpha/materialize-snapshot/reference-replay`；
+7. 新断言合并进现有测试函数，收集总数严格保持200。
+
+独立tester曾复现两项阻断并已关闭：一是可编辑evaluation自报clean/cost/semantic可绕过
+三方门禁；二是snapshot可脱离raw/access或缺逐key applied事件。当前`compare/select-alpha`
+强制从source artifacts重算；calibration先用冻结tokenizer/Synthetic adapter、480×4096、
+suffix128/output32、high-burst 2 RPS和seed42重生成逐字核对，heldout再用其独立冻结参数
+重生成原trace，
+再重新物化access逐字比对、重建每步
+resident/candidate context并重跑三方decision semantics；snapshot绑定access/raw SHA且
+reference replay重新物化逐字比对；逐key applied、terminal closure、
+resident/position-mapping和candidate/selected集合闭合。
+
+最终审计同时确认当前raw native链尚无runner/spec resolved revision/config/tokenizer及
+token-derived native content hash/namespace authority。相同request ID/position不能证明
+相同内容，因此snapshot明确固定`native_ab_eligible=false`，P4当前为`unsupported/N/A`；
+这不是已完成的正式native reference资格。可选physical reconciliation还必须与snapshot的
+access/run/commit/dirty/model一致，并在reference replay重新提供。
+
+当前本地验证：
+
+```text
+python -m pytest \
+  tests/test_saver/test_core_learning_and_runner.py \
+  tests/test_saver/test_core_metrics_and_runner.py -q
+103 passed
+
+python -m pytest tests/test_saver --collect-only -q
+200 tests collected
+
+python -m pytest tests/test_saver -q
+200 passed
+
+module boundaries、repository hygiene、compileall、policy_replay CLI help、
+git diff --check：passed
+
+最终独立tester：`NO-BLOCK`；最终独立auditor：`NO-BLOCK`。tester另用稳定测试tokenizer
+分别对canonical calibration（seed42）和policy-heldout-v1（seed20260731）执行
+480×4096双生成，均确认deterministic；伪造聚合cost p50但保留原raw samples会被
+`raw sample re-aggregation`拒绝。
+```
+
+该证据只证明本地合同和回归闭合，不证明ljx首轮策略结论，也不证明任何命中率、有效上下文、
+吞吐或延迟提升。详细实现、首轮结果解释、gzy/ljx分工及P2-P5门禁见
+[Stage 1分析](analysis/2026-07-31-policy-stage1-implementation.md)和
+[阶段报告](progress/005-policy-replay-stage1.md)。
+
+下一次允许的实验动作仍需用户明确Go。若解冻，顺序固定为canonical calibration选择alpha、
+一次heldout比较、补齐native revision/content authority后再做LRU/current原生snapshot
+100%重现，三者都通过后才讨论显式非默认
+production adapter和单固定点原生A/B。任一身份、cost、semantic、fallback、continuous
+prefix、Belady普通命中上界、native mapping/state digest或selected→applied门禁失败立即停止。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -1936,10 +2015,9 @@ foreign run、binding conflict和失败terminal均为0。该事实闭合本轮sa
 ## 5. 任务演进与当前唯一任务
 
 本节按时间保留历史任务变化；不得把中间段落中的“当前”覆盖后续状态。权威当前任务以
-§1.23和本节末段为准：逐request/key source attribution及专用ghost-clock A→B runner
-已经在`db4ba68`本地闭合；云端A/B未运行。当前唯一任务是全面同步文档、提交，并把本地
-`develop`快进到该文档提交后切回`gzy`。本轮不推送、不运行云端；8192及所有正式搜索/
-矩阵继续冻结。
+§1.25和本节末段为准：策略Stage 1本地实现已经完成主流程验证，正在做文档与独立审计
+收口。当前唯一任务是冻结该本地证据并等待用户明确决定是否创建Git检查点或进入正式工件
+物化；本轮不提交、不推送、不运行云端。8192及所有正式搜索/矩阵继续冻结。
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
 的same-boundary fail-closed runner合同及`4f0d647`本地probe候选均已完成。2026-07-24书面
@@ -2101,6 +2179,13 @@ expert mixer须等专家互补regret证据。该审计没有修改生产默认�
 不得因
 Stage 0本地通过而直接上云、实现新生产策略或运行正式性能。
 
+2026-07-31用户明确要求实施下一阶段改进计划。§1.25所列Stage 1合同、heldout、离线
+adapter、连续prefix/net评估和native snapshot/reference replay已经落入当前未提交工作树，
+且主流程相关`103 passed`、全核心严格`200 passed`和静态门禁通过。当前唯一任务是完成
+独立tester/auditor与文档收口后冻结；没有新的用户指令时不提交、不推送、不上云、不物化
+Qwen工件、不实现新生产策略。即使后续解冻，也必须按calibration→heldout→native reference
+的顺序闭合门禁，不能从本地单元测试直接跳到原生A/B。
+
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新有效No-Go clean worktree和工件为
 `/root/proj21-policy-6e23d96`与
 `/root/autodl-tmp/proj21-policy-pair-6e23d96-r1/`；上一APC No-Go worktree和工件为
@@ -2149,8 +2234,8 @@ oracle本地候选已通过32项聚焦和98项完整核心测试及独立审计�
 
 | 负责人 | 当前职责 |
 |---|---|
-| gzy | 数据面、vLLM集成、trace/benchmark与四项指标、兼容迁移、架构和最终审计 |
-| ljx | 准入、驱逐、加载、预取、tier placement和在线策略；遵守`policy-contract.md` |
+| gzy | policy replay核心合同/CLI/工件、heldout、native snapshot、数据面与vLLM集成、正式门禁和最终审计 |
+| ljx | 只迭代`experiments/policy_replay/policies.py`中的离线策略adapter；不得修改核心回放、生产默认策略或SSD/allocator/ref/async状态 |
 | sql | 在线压缩、实验统计与可视化；压缩只从主SSD codec边界接入 |
 | 三人共同 | 最终实验采信、PPT、视频、文档、答辩、AI披露和第三方归属 |
 
@@ -2159,5 +2244,7 @@ oracle本地候选已通过32项聚焦和98项完整核心测试及独立审计�
 - 当前原生资格：[2026-07-24-native-closeout-qualification.md](analysis/2026-07-24-native-closeout-qualification.md)
 - promotion与策略配对：[2026-07-24-promotion-native-and-policy-pair.md](analysis/2026-07-24-promotion-native-and-policy-pair.md)
 - 当前阶段总结：[004-main-dataplane-closeout.md](progress/004-main-dataplane-closeout.md)
+- 策略Stage 1总结：[005-policy-replay-stage1.md](progress/005-policy-replay-stage1.md)
+- 策略Stage 1详细实现：[2026-07-31-policy-stage1-implementation.md](analysis/2026-07-31-policy-stage1-implementation.md)
 - 历史证据状态：[historical-evidence-index.md](analysis/historical-evidence-index.md)
 - 当前执行交接：[2026-07-24-repository-closeout.md](../handoff/gzy/2026-07-24-repository-closeout.md)

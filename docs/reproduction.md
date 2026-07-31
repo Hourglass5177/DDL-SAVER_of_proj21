@@ -237,6 +237,27 @@ eviction observation及recall age，不改变victim scoring、recency或探索�
 B必须为`not_run`。该pair始终`performance_claim_eligible=false`，不得单独运行B，也不得
 追加第三时钟、rate、seed或阈值。
 
+### 5.1 策略Stage 1离线闭环
+
+Stage 1先在CPU逻辑访问流上评价策略，不启动vLLM：
+
+```bash
+python -m experiments.policy_replay replay --help
+python -m experiments.policy_replay analyze --help
+python -m experiments.policy_replay select-alpha --help
+python -m experiments.policy_replay compare --help
+python -m experiments.policy_replay materialize-snapshot --help
+python -m experiments.policy_replay reference-replay --help
+```
+
+正式顺序是canonical calibration选择alpha 1/2/3、固定heldout比较，再补齐native
+revision/content authority后做LRU/current原生snapshot逐decision重现。所有run必须绑定
+相同access/cost/model/geometry/capacity/mode，
+heldout禁止调参。普通hit只作诊断；主门禁使用从token 0开始的continuous usable prefix和
+扣除CPU→GPU load与decision CPU后的净节省。snapshot只接受raw native事件，不能用手写
+normalized事件；当前位置联结没有token-derived native hash证明，固定不具原生A/B资格。
+当前只完成本地代码和单元合同，尚未生成正式工件。
+
 ## 6. 比赛四项指标
 
 统一入口：

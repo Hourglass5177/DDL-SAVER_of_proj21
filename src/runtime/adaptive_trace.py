@@ -29,6 +29,22 @@ SUPPORTED_MANIFEST_SCHEMA_VERSIONS = (
     MANIFEST_SCHEMA_VERSION_V3,
 )
 GENERATOR_VERSION = "7"
+LAYOUT_VARIANT_CANONICAL = "canonical"
+LAYOUT_VARIANT_POLICY_HELDOUT_V1 = "policy-heldout-v1"
+LAYOUT_VARIANTS = (
+    LAYOUT_VARIANT_CANONICAL,
+    LAYOUT_VARIANT_POLICY_HELDOUT_V1,
+)
+POLICY_HELDOUT_CONTENT_SALT = "ddl-saver-policy-heldout-v1"
+POLICY_HELDOUT_GENERATION = {
+    "request_count": 480,
+    "context_len": 4096,
+    "suffix_len": 128,
+    "output_len": 32,
+    "arrival_profile": "high_burst",
+    "request_rate": 2.0,
+    "seed": 20260731,
+}
 PHASES = ("cold_start", "learn", "shift", "adapt")
 SCENARIOS = ("rag", "conversation", "agent", "code_scan", "multi_tenant", "mixed")
 MIXED_SCENARIOS = SCENARIOS[:-1]
@@ -80,6 +96,9 @@ FORMAL_V3_MECHANISMS = {
     "code_scan": "repository_directory_locality_dependency_and_scan_reorder",
     "multi_tenant": "tenant_private_hotset_interference_and_fair_recall",
     "cold_hot_migration": "rate_shaped_working_set_a_to_b_to_a",
+}
+POLICY_HELDOUT_SCENARIO_ROTATION_OFFSETS = {
+    phase: index + 1 for index, phase in enumerate(FORMAL_V3_PHASES)
 }
 ARRIVAL_PROFILES = {
     "low_pressure": {"type": "fixed", "burstiness": 1.0},
@@ -233,6 +252,67 @@ class SyntheticEngineeringContentAdapter:
 
     def query_seed(self, scenario: str, query: str) -> str:
         return _QUERY_TEXT[scenario].format(query=query)
+
+
+@dataclass(frozen=True)
+class _SaltedTraceContentAdapter:
+    """Isolate held-out content while preserving the base scenario semantics."""
+
+    base: TraceContentAdapter
+    content_salt: str
+
+    def identity(self) -> dict[str, str]:
+        identity = dict(self.base.identity())
+        declared_salt = identity.get("content_salt")
+        if declared_salt not in {None, self.content_salt}:
+            raise ValueError("trace content adapter declares a conflicting content salt")
+        identity["content_salt"] = self.content_salt
+        return identity
+
+    def prefix_seed(self, scenario: str, group: str) -> str:
+        return self._salt(self.base.prefix_seed(scenario, group))
+
+    def query_seed(self, scenario: str, query: str) -> str:
+        return self._salt(self.base.query_seed(scenario, query))
+
+    def _salt(self, seed: str) -> str:
+        # A literal common salt prefix would manufacture cross-scenario token
+        # reuse.  Domain-separate each seed instead, and append the digest so
+        # the original scenario-specific leading tokens remain authoritative.
+        digest = hashlib.sha256(
+            f"{self.content_salt}\0{seed}".encode("utf-8")
+        ).hexdigest()[:24]
+        return f"{seed} {digest}"
+
+
+def _validate_layout_variant(trace_version: str, layout_variant: str) -> None:
+    if layout_variant not in LAYOUT_VARIANTS:
+        raise ValueError(f"unsupported layout variant: {layout_variant}")
+    if (
+        layout_variant == LAYOUT_VARIANT_POLICY_HELDOUT_V1
+        and trace_version != "v3"
+    ):
+        raise ValueError("policy-heldout-v1 layout requires trace version v3")
+
+
+def _policy_heldout_layout_contract() -> dict[str, Any]:
+    """Return the immutable ordering and content identity for held-out v3 traces."""
+    scenario_order_by_phase = {
+        phase: list(
+            FORMAL_V3_SCENARIOS[offset:] + FORMAL_V3_SCENARIOS[:offset]
+        )
+        for phase, offset in POLICY_HELDOUT_SCENARIO_ROTATION_OFFSETS.items()
+    }
+    return {
+        "name": LAYOUT_VARIANT_POLICY_HELDOUT_V1,
+        "trace_version": "v3",
+        "content_salt": POLICY_HELDOUT_CONTENT_SALT,
+        "generation": dict(POLICY_HELDOUT_GENERATION),
+        "ordering": "phase-major, scenario-left-rotated, role-major",
+        "scenario_rotation_offsets": dict(POLICY_HELDOUT_SCENARIO_ROTATION_OFFSETS),
+        "scenario_order_by_phase": scenario_order_by_phase,
+        "roles": list(FORMAL_V3_ROLES),
+    }
 
 
 def _token_ids(tokenizer: TokenizerLike, text: str) -> list[int]:
@@ -1434,6 +1514,30 @@ def _formal_v3_layout() -> list[_ScenarioLayoutEntry]:
     return layout
 
 
+def _policy_heldout_v3_layout() -> list[_ScenarioLayoutEntry]:
+    """Rotate scenarios by phase without changing the role order inside a cell."""
+    canonical = _formal_v3_layout()
+    entries_by_cell: dict[tuple[str, str], list[_ScenarioLayoutEntry]] = defaultdict(
+        list
+    )
+    for entry in canonical:
+        entries_by_cell[(entry.phase, entry.scenario)].append(entry)
+
+    layout: list[_ScenarioLayoutEntry] = []
+    for phase, offset in POLICY_HELDOUT_SCENARIO_ROTATION_OFFSETS.items():
+        scenario_order = FORMAL_V3_SCENARIOS[offset:] + FORMAL_V3_SCENARIOS[:offset]
+        for scenario in scenario_order:
+            entries = entries_by_cell[(phase, scenario)]
+            if [entry.workload_role for entry in entries] != list(FORMAL_V3_ROLES):
+                raise AssertionError(
+                    "canonical v3 layout has an invalid scenario/phase role order"
+                )
+            layout.extend(entries)
+    if len(layout) != FORMAL_V3_REQUEST_COUNT:
+        raise AssertionError("policy held-out v3 trace layout has an invalid request count")
+    return layout
+
+
 def _fit_hierarchical_prefix(
     tokenizer: TokenizerLike,
     adapter: TraceContentAdapter,
@@ -1589,10 +1693,12 @@ def generate_trace(
     trace_version: str = "v1",
     arrival_profile: str = "poisson",
     content_adapter: TraceContentAdapter | None = None,
+    layout_variant: str = LAYOUT_VARIANT_CANONICAL,
 ) -> list[TraceRequest]:
     """Generate one deterministic, phase-labelled request trace."""
     if trace_version not in {"v1", "v2", "v3"}:
         raise ValueError(f"unsupported trace version: {trace_version}")
+    _validate_layout_variant(trace_version, layout_variant)
     supported_scenarios = set(SCENARIOS) | {"cold_hot_migration"}
     if scenario not in supported_scenarios:
         raise ValueError(f"unsupported scenario: {scenario}")
@@ -1623,12 +1729,37 @@ def generate_trace(
         raise ValueError("suffix_len must be positive and smaller than context_len")
     if output_len <= 0:
         raise ValueError("output_len must be positive")
+    if layout_variant == LAYOUT_VARIANT_POLICY_HELDOUT_V1:
+        actual_generation = {
+            "request_count": request_count,
+            "context_len": context_len,
+            "suffix_len": suffix_len,
+            "output_len": output_len,
+            "arrival_profile": arrival_profile,
+            "request_rate": float(request_rate),
+            "seed": seed,
+        }
+        if actual_generation != POLICY_HELDOUT_GENERATION:
+            raise ValueError(
+                "policy-heldout-v1 generation parameters are frozen: "
+                f"{POLICY_HELDOUT_GENERATION}"
+            )
 
     adapter = content_adapter or SyntheticEngineeringContentAdapter()
+    if layout_variant == LAYOUT_VARIANT_POLICY_HELDOUT_V1:
+        if type(adapter) is not SyntheticEngineeringContentAdapter:
+            raise ValueError(
+                "policy-heldout-v1 requires the frozen synthetic content adapter"
+            )
+        adapter = _SaltedTraceContentAdapter(adapter, POLICY_HELDOUT_CONTENT_SALT)
     if trace_version == "v3":
         layout: list[
             _ScenarioLayoutEntry | tuple[str, str, str, str, str, str]
-        ] = _formal_v3_layout()
+        ] = (
+            _policy_heldout_v3_layout()
+            if layout_variant == LAYOUT_VARIANT_POLICY_HELDOUT_V1
+            else _formal_v3_layout()
+        )
     elif trace_version == "v2":
         layout = _formal_v2_layout()
     elif scenario == "mixed" and request_count == FORMAL_MIXED_REQUEST_COUNT:
@@ -3229,6 +3360,62 @@ def validate_formal_v3_manifest_contract(
         )
 
 
+def validate_v3_layout_variant_manifest(
+    manifest: dict[str, Any],
+    requests: list[TraceRequest] | list[dict[str, Any]],
+) -> None:
+    """Bind a v3 bundle to either the historical or held-out row layout."""
+    layout_variant = manifest.get("layout_variant", LAYOUT_VARIANT_CANONICAL)
+    if layout_variant == LAYOUT_VARIANT_CANONICAL:
+        if "layout_contract" in manifest:
+            raise ValueError("canonical trace manifest must not declare a layout contract")
+        return
+    if layout_variant != LAYOUT_VARIANT_POLICY_HELDOUT_V1:
+        raise ValueError("formal trace v3 manifest has an unsupported layout variant")
+    if manifest.get("layout_contract") != _policy_heldout_layout_contract():
+        raise ValueError("policy held-out layout contract disagrees with its manifest")
+    if (
+        manifest.get("seed") != POLICY_HELDOUT_GENERATION["seed"]
+        or manifest.get("request_count")
+        != POLICY_HELDOUT_GENERATION["request_count"]
+        or manifest.get("prompt_tokens")
+        != {
+            "min": POLICY_HELDOUT_GENERATION["context_len"],
+            "max": POLICY_HELDOUT_GENERATION["context_len"],
+        }
+        or manifest.get("arrival_process", {}).get("profile_id")
+        != POLICY_HELDOUT_GENERATION["arrival_profile"]
+        or float(manifest.get("arrival_process", {}).get("request_rate", -1))
+        != POLICY_HELDOUT_GENERATION["request_rate"]
+        or any(
+            int(_trace_field(request, "output_tokens"))
+            != POLICY_HELDOUT_GENERATION["output_len"]
+            for request in requests
+        )
+    ):
+        raise ValueError("policy held-out trace disagrees with frozen generation parameters")
+    content = manifest.get("content")
+    if (
+        not isinstance(content, dict)
+        or content.get("content_salt") != POLICY_HELDOUT_CONTENT_SALT
+    ):
+        raise ValueError("policy held-out trace manifest lacks its fixed content salt")
+    expected_order = [
+        (entry.phase, entry.scenario, entry.workload_role)
+        for entry in _policy_heldout_v3_layout()
+    ]
+    actual_order = [
+        (
+            str(_trace_field(request, "phase")),
+            str(_trace_field(request, "scenario")),
+            str(_trace_field(request, "workload_role")),
+        )
+        for request in requests
+    ]
+    if actual_order != expected_order:
+        raise ValueError("policy held-out trace rows disagree with the layout contract")
+
+
 def validate_formal_mixed_trace(
     requests: list[TraceRequest] | list[dict[str, Any]],
     *,
@@ -3418,9 +3605,11 @@ def build_manifest(
     trace_version: str = "v1",
     arrival_profile: str = "poisson",
     content_identity: dict[str, str] | None = None,
+    layout_variant: str = LAYOUT_VARIANT_CANONICAL,
 ) -> dict[str, Any]:
     if trace_version not in {"v1", "v2", "v3"}:
         raise ValueError(f"unsupported trace version: {trace_version}")
+    _validate_layout_variant(trace_version, layout_variant)
     payload = trace_jsonl_bytes(requests)
     phase_counts = Counter(request.phase for request in requests)
     scenario_counts = Counter(request.scenario for request in requests)
@@ -3502,6 +3691,13 @@ def build_manifest(
             "source": "deterministic synthetic engineering scenarios",
             "license": "project-authored",
         }
+    if layout_variant == LAYOUT_VARIANT_POLICY_HELDOUT_V1:
+        content = dict(content)
+        if content != SyntheticEngineeringContentAdapter().identity():
+            raise ValueError(
+                "policy-heldout-v1 manifest requires the frozen content identity"
+            )
+        content["content_salt"] = POLICY_HELDOUT_CONTENT_SALT
     manifest = {
         "schema_version": schema_version,
         "trace_schema_version": trace_schema_version,
@@ -3538,6 +3734,10 @@ def build_manifest(
         manifest["arrival_segments"] = _arrival_segments(requests)
     if arrival_identity is not None:
         manifest["arrival_profile"] = arrival_identity
+    if layout_variant == LAYOUT_VARIANT_POLICY_HELDOUT_V1:
+        manifest["layout_variant"] = layout_variant
+        manifest["layout_contract"] = _policy_heldout_layout_contract()
+        validate_v3_layout_variant_manifest(manifest, requests)
     return manifest
 
 
@@ -3641,6 +3841,7 @@ def load_trace(path: Path, manifest_path: Path | None = None) -> tuple[list[dict
             raise ValueError("formal trace v3 arrival segments disagree with requests")
         if manifest_schema == MANIFEST_SCHEMA_VERSION_V3:
             validate_formal_v3_manifest_contract(manifest, coverage)
+            validate_v3_layout_variant_manifest(manifest, typed_requests)
         if manifest.get("coverage") != coverage:
             raise ValueError("formal trace coverage disagrees with its manifest")
     return requests, manifest

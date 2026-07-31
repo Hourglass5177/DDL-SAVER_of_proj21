@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from bisect import bisect_right
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, Sequence
@@ -195,18 +196,24 @@ class BeladyPolicy(_BasePolicy):
         return cls(positions)
 
     def _next_use_after(self, content_id: str, event_seq: int) -> int | None:
-        for position in self._future_positions.get(content_id, ()):  # small offline traces
-            if position > event_seq:
-                return position
-        return None
+        positions = self._future_positions.get(content_id, ())
+        index = bisect_right(positions, event_seq)
+        return positions[index] if index < len(positions) else None
 
     def select_victims(self, context: EvictionContext) -> VictimDecision:
+        next_uses = {
+            candidate.logical_content_id: self._next_use_after(
+                candidate.logical_content_id,
+                context.event_seq,
+            )
+            for candidate in context.candidates
+        }
         ranked = sorted(
             context.candidates,
             key=lambda candidate: (
                 -(
-                    self._next_use_after(candidate.logical_content_id, context.event_seq)
-                    if self._next_use_after(candidate.logical_content_id, context.event_seq) is not None
+                    next_uses[candidate.logical_content_id]
+                    if next_uses[candidate.logical_content_id] is not None
                     else math.inf
                 ),
                 candidate.logical_content_id,
@@ -216,7 +223,7 @@ class BeladyPolicy(_BasePolicy):
         scores: dict[str, float | int | None] = {}
         released = 0
         for candidate in ranked:
-            next_use = self._next_use_after(candidate.logical_content_id, context.event_seq)
+            next_use = next_uses[candidate.logical_content_id]
             scores[candidate.logical_content_id] = next_use
             selected.append(candidate.logical_content_id)
             released += candidate.logical_bytes
@@ -368,6 +375,62 @@ def _validated_selection(
     return _lru_fallback(candidates, required_free_bytes), "invalid_or_insufficient_policy_selection"
 
 
+def reconstruct_eviction_context(
+    resident: "OrderedDict[str, _ResidentBlock]",
+    *,
+    event: AccessEvent,
+    required_free_bytes: int,
+    replay_mode: str,
+    decision_seq: int,
+) -> tuple[EvictionContext, list[_ResidentBlock]]:
+    """Build the one canonical access-derived eviction context."""
+    all_residents = list(resident.values())
+    _minimum_victim_count(all_residents, required_free_bytes)
+    if replay_mode == FULL_RESIDENT:
+        window = all_residents
+        truncated = False
+    else:
+        group_counts = {
+            len(block.expected_group_indices) for block in all_residents
+        }
+        if len(group_counts) != 1:
+            raise ReplayError(
+                "production candidate-window replay requires one frozen KV-group count"
+            )
+        group_count = next(iter(group_counts))
+        row_bytes = event.logical_bytes // len(event.expected_group_indices)
+        if row_bytes * len(event.expected_group_indices) != event.logical_bytes:
+            raise ReplayError(
+                "logical block bytes are not divisible by frozen KV-group count"
+            )
+        physical_required = math.ceil(required_free_bytes / row_bytes)
+        physical_candidate_limit = max(64, 4 * physical_required)
+        logical_candidate_limit = physical_candidate_limit // group_count
+        if logical_candidate_limit <= 0:
+            raise ReplayError(
+                "physical candidate window cannot contain one complete logical KV group"
+            )
+        window = all_residents[:logical_candidate_limit]
+        truncated = len(all_residents) > len(window)
+        if sum(block.logical_bytes for block in window) < required_free_bytes:
+            raise ReplayError(
+                "production physical-key candidate window cannot free required bytes; "
+                "do not silently widen it in a fidelity replay"
+            )
+    candidates = tuple(block.as_candidate() for block in window)
+    return (
+        EvictionContext(
+            decision_seq=decision_seq,
+            event_seq=event.event_seq,
+            required_free_bytes=required_free_bytes,
+            resident_set_hash=_resident_hash(resident),
+            candidates=candidates,
+            candidate_window_truncated=truncated,
+        ),
+        all_residents,
+    )
+
+
 def replay_access_stream(
     access_rows: Sequence[Mapping[str, Any]],
     *,
@@ -425,42 +488,15 @@ def replay_access_stream(
         policy.on_access(event.policy_visible())
         required_free_bytes = max(0, used_bytes + event.logical_bytes - config.capacity_bytes)
         if required_free_bytes:
-            all_residents = list(resident.values())
-            required_count = _minimum_victim_count(all_residents, required_free_bytes)
-            if config.mode == FULL_RESIDENT:
-                window = all_residents
-                truncated = False
-            else:
-                group_counts = {len(block.expected_group_indices) for block in all_residents}
-                if len(group_counts) != 1:
-                    raise ReplayError(
-                        "production candidate-window replay requires one frozen KV-group count"
-                    )
-                group_count = next(iter(group_counts))
-                row_bytes = event.logical_bytes // len(event.expected_group_indices)
-                if row_bytes * len(event.expected_group_indices) != event.logical_bytes:
-                    raise ReplayError("logical block bytes are not divisible by frozen KV-group count")
-                physical_required = math.ceil(required_free_bytes / row_bytes)
-                physical_candidate_limit = max(64, 4 * physical_required)
-                logical_candidate_limit = physical_candidate_limit // group_count
-                if logical_candidate_limit <= 0:
-                    raise ReplayError("physical candidate window cannot contain one complete logical KV group")
-                window = all_residents[:logical_candidate_limit]
-                truncated = len(all_residents) > len(window)
-                if sum(block.logical_bytes for block in window) < required_free_bytes:
-                    raise ReplayError(
-                        "production physical-key candidate window cannot free required bytes; "
-                        "do not silently widen it in a fidelity replay"
-                    )
-            candidates = tuple(block.as_candidate() for block in window)
-            context = EvictionContext(
-                decision_seq=decision_seq,
-                event_seq=event.event_seq,
+            context, all_residents = reconstruct_eviction_context(
+                resident,
+                event=event,
                 required_free_bytes=required_free_bytes,
-                resident_set_hash=_resident_hash(resident),
-                candidates=candidates,
-                candidate_window_truncated=truncated,
+                replay_mode=config.mode,
+                decision_seq=decision_seq,
             )
+            candidates = context.candidates
+            truncated = context.candidate_window_truncated
             started_ns = time.perf_counter_ns()
             try:
                 policy_decision = policy.select_victims(context)

@@ -1,6 +1,6 @@
 # DDL-SAVER 决赛阶段高级计划
 
-更新日期：2026-07-24
+更新日期：2026-07-31
 
 本文只维护稳定目标、优先级、工作包、分工和完成定义。动态状态见
 [current-status.md](current-status.md)，当前执行事实见
@@ -80,11 +80,14 @@ Qwen3-4B tokenizer/KV geometry上复核，再做少量受控working-set校准。
 
 负责人：ljx；gzy提供稳定合同并最终审计。
 
-- 审计各信号来源、尺度、初值、监督和死维度。
-- 优化准入、驱逐、加载、placement和有证据的预取。
-- 建立相同数据面的确定性LRU、无学习和必要的局部消融。
-- 按phase记录动作、Ghost反馈、在线权重、物理命中/淘汰、重算和SLO恢复。
-- 观测不足时安全退化，不用调参掩盖数据传输短板。
+- gzy维护policy replay核心、合同、CLI、heldout、native snapshot和正式门禁；
+- ljx只在`experiments/policy_replay/policies.py`迭代SIEVE、ARC、value/prefix density等
+  离线adapter，不修改生产默认策略或SSD/payload/allocator/ref/async状态；
+- canonical calibration只在alpha 1/2/3中选一次；heldout禁止调参；
+- 只有candidate连续prefix和扣除CPU→GPU load后的净节省都严格优于LRU、不超过bounded
+  Belady普通命中上界，补齐revision/content authority且LRU/current native reference
+  逐decision 100%重现，才进入显式非默认production adapter；
+- 按phase/scenario记录连续prefix、动作、CPU成本和回退，不用散点hit掩盖prefix断裂。
 
 算法公开表述为“Ghost引导的负熵正则乘法权重更新”；历史类名和counter可保留`FTRL`，
 但收益必须由公平实验而非名称证明。
@@ -160,8 +163,8 @@ same-boundary payload correctness；新的书面Go后先做最小固定资源性
 
 | 成员 | 主责 | 边界 |
 |---|---|---|
-| gzy | 数据面、vLLM、trace/benchmark、指标、兼容、架构和最终审计 | 为ljx/sql提供稳定接口 |
-| ljx | 准入、驱逐、加载、预取、placement和在线策略 | 不直接修改payload/ref/index |
+| gzy | policy replay核心/工件、数据面、vLLM、trace/benchmark、指标、兼容、架构和最终审计 | 为ljx/sql提供稳定接口并拥有正式门禁 |
+| ljx | `policies.py`离线adapter算法及其说明、复杂度和semantic SHA | 不修改核心回放、生产默认策略或payload/ref/index/async |
 | sql | 在线压缩、实验统计与可视化 | 从codec接入并遵守指标合同 |
 | 三人共同 | 正式结论、PPT、视频、文档、答辩和披露 | 逐项核对证据 |
 

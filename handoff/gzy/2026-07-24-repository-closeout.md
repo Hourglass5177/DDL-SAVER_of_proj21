@@ -3,12 +3,14 @@
 ## Scope
 
 - 目标分支：`gzy`
-- 2026-07-29恢复基线：本地`gzy=db4ba688e39636b9e8b161c4376d980e37e15039`
-  且clean；`origin/gzy=2239f2c30ac70277403fe193084b1bc980354d06`；
-  本地及远端`develop=dd09edc65b96f32c912a24ce4ecd0a157541c84e`
-- 当前唯一任务：全面同步文档，提交后将本地`develop`以`--ff-only`推进到`gzy`，
-  再切回`gzy`；本轮不推送、不上云
-- 当前性能状态：严格No-Go；`db4ba68`只闭合本地诊断合同，ghost-clock云端A/B未运行
+- 2026-07-31行动基线：本地`gzy=origin/gzy=
+  9ecc76ad1c76b9c318cd9222c9f6201950efb127`且clean；
+  本地`develop=358f48a7a8491d576b3b39ddbd6b4721243edb7f`，
+  `origin/develop=dd09edc65b96f32c912a24ce4ecd0a157541c84e`
+- 当前工作树：Stage 1本地实现及文档修改，未提交；不得把它写成Git检查点
+- 当前唯一任务：完成独立审计并冻结Stage 1本地证据，等待用户明确决定是否提交、推送或
+  物化正式工件；本轮不推送、不上云
+- 当前性能状态：严格No-Go；Stage 1只闭合本地评价与reference replay合同
 - 本轮文档整理前HEAD：`0aa8f6bee705b2f534d232ab06a4a1d6a71fb141`
 - 数据面基础资格：`f5c3ea7d773dd5bdf40cd13fa67dc63a7ecf389d`
 - promotion修复：`a30b155428d9459b7079d3c581e7cb80f4db13ae`
@@ -2511,3 +2513,76 @@ reference snapshot、logical/native mapping、完整KV group或source closure时
 当前唯一任务恢复为冻结Stage 0证据并等待下一次明确书面Go。后续首步应是把schema和最小
 样例交给ljx实现纯策略adapter；只有获得新Go后才允许用真实Qwen3-4B物化Stage 0工件并
 采集一次diagnostic reference snapshot。reference重现或物理对账失败立即停止。
+
+## 2026-07-31 策略Stage 1本地实现检查点
+
+### 基线与边界
+
+- 起点`HEAD=origin/gzy=9ecc76ad1c76b9c318cd9222c9f6201950efb127`且工作树clean；
+- 用户明确要求实施下一阶段计划，并要求区分gzy和ljx责任；
+- 本轮没有SSH、云端、正式Qwen物化、生产默认策略修改、原生A/B、提交或推送；
+- 当前修改均为本轮本地实现，不是未知用户修改。
+
+### 实现
+
+1. `contracts.py/evaluation.py/__main__.py`新增run/evaluation/comparison/alpha工件、
+   continuous usable prefix、绑定raw samples并含CPU→GPU load成本的净节省、alpha选择
+   和硬门禁；
+2. `adaptive_trace.py/generate_adaptive_trace.py`新增固定`policy-heldout-v1`，canonical
+   默认行为不变；
+3. `policies.py`实现bounded-safe SIEVE、事务式ARC、可解释value-density v2和
+   prefix-density v3；alpha只允许1/2/3；
+4. production diagnostic producer补齐完整resident/signals/native mapping/filter、
+   FTRL/RNG前态、state digest及selected→applied闭环；
+5. `native_snapshot.py`只接受raw authority，做诊断position联结并独立重现LRU/current；
+6. 新覆盖合并进现有测试函数，收集数严格保持200。
+
+独立tester初审复现两项BLOCK：编辑evaluation自报qualification及混用不同cost SHA可以绕过
+比较；snapshot脱离raw/access且删去逐key applied仍可能重现。修复后`compare/select-alpha`
+只接收source-first artifacts并内部重算；snapshot绑定access/raw SHA，逐key applied的
+index/count/time、terminal closure及resident/mapping/candidate/selected集合强制闭合，
+reference replay从raw/access重建snapshot后逐字比对。后续审计又补齐heldout固定
+Synthetic adapter/tokenizer/参数的calibration与heldout trace重生成、access逐字重物化、
+access-derived
+candidate context、三方semantic重放、
+calibration winner绑定、alpha资格、physical reconciliation身份和scheduler owner。
+
+当前native raw缺resolved revision/config/tokenizer及token-derived native hash/namespace
+authority，故snapshot明确`native_ab_eligible=false`，P4为`unsupported/N/A`；不得把
+request-position联结写成正式内容身份闭合。
+
+详细设计、首轮ljx结果解释、P2-P5顺序和停止条件见：
+
+- [`docs/analysis/2026-07-31-policy-stage1-implementation.md`](../../docs/analysis/2026-07-31-policy-stage1-implementation.md)
+- [`docs/progress/005-policy-replay-stage1.md`](../../docs/progress/005-policy-replay-stage1.md)
+- [`docs/policy-replay-contract.md`](../../docs/policy-replay-contract.md)
+
+### 验证
+
+```text
+两个受影响测试文件：103 passed
+tests/test_saver --collect-only：严格200项
+tests/test_saver全集：200 passed
+module boundaries、repository hygiene、compileall、policy_replay CLI help、
+git diff --check：passed
+独立tester：NO-BLOCK
+最终独立auditor：NO-BLOCK
+```
+
+tester另完成canonical calibration seed42与policy-heldout-v1 seed20260731的480×4096
+双生成确定性复核，并确认伪造聚合cost p50会被raw samples重聚合拒绝。
+
+### 分工与下一步
+
+- gzy拥有replay核心、合同、CLI、工件、heldout、native producer/materializer、正式门禁、
+  production集成和最终审计；
+- ljx只拥有`experiments/policy_replay/policies.py`中的离线adapter算法及其算法说明、
+  config/source/semantic SHA；不得改core replay、生产默认策略、SSD、payload、allocator、
+  ref count或async状态。
+
+当前唯一任务是完成独立审计后冻结工作树。用户没有新指令时不提交、不推送、不上云、不
+物化正式工件。若后续明确解冻，严格按canonical calibration→固定heldout→LRU/current
+先补native revision/content authority，再执行native snapshot 100%重现；全部通过后才
+讨论显式非默认production adapter和单固定点
+原生A/B。任一身份、cost、semantic、fallback、continuous prefix、Belady普通命中上界、mapping、
+state digest或selected→applied失败立即停止。

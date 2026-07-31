@@ -8,7 +8,7 @@ import math
 import sys
 import time
 from collections import OrderedDict
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields as dataclass_fields, replace
 from typing import Any, Iterable
 
 from vllm.v1.kv_offload.base import (
@@ -28,6 +28,11 @@ from src.saver.runtime.policy_engine import (
     PolicySignals,
     SAVERDecision,
     SAVERPolicyEngine,
+)
+from src.saver.scoring.features import (
+    SAVER_DIMS,
+    TOKEN_BODY_BOUNDARY,
+    TOKEN_PREFIX_BOUNDARY,
 )
 from src.saver.storage.base import Tier
 
@@ -70,6 +75,7 @@ class _StickyStoreDecision:
 _MAX_STORE_FRONTIER_TOKENS = sys.maxsize
 _GHOST_CLOCK_MODES = frozenset({"scheduler", "local_access"})
 _NATIVE_EVICTION_DECISION_SCHEMA_VERSION = "saver.native-eviction-decision.v1"
+_NATIVE_REFERENCE_SNAPSHOT_SCHEMA_VERSION = "saver.native-reference-snapshot.v1"
 
 
 def _validate_ghost_clock_config(
@@ -1365,6 +1371,318 @@ class SAVERPolicyCoordinator:
         if key is not None:
             self.mark_ssd_absent(key)
 
+    @staticmethod
+    def _policy_signals_snapshot(signals: PolicySignals) -> dict[str, Any]:
+        """Return every policy input, preserving unavailable values as null."""
+        return {
+            definition.name: getattr(signals, definition.name)
+            for definition in dataclass_fields(PolicySignals)
+        }
+
+    def _diagnostic_policy_state_snapshot(
+        self,
+        *,
+        candidate_count: int,
+        requested_victims: int,
+    ) -> dict[str, Any]:
+        """Capture the pre-decision state needed to reproduce victim ranking.
+
+        Ghost registry entries are deliberately excluded. They cannot affect
+        the current selection after the FTRL weights have been captured; the
+        separately audited ghost event stream owns later learning transitions.
+        """
+        base: dict[str, Any] = {
+            "policy_mode": self.policy_mode,
+            "metrics_mode": self.metrics_mode,
+            "coordinator_step": int(self._step),
+            "selection_tier": Tier.CPU.name,
+            "candidate_order_tie_break": "stable_input_order",
+            "consistency_model": "scheduler_single_owner_serial",
+            "block_tokens": int(self.block_tokens),
+            "expected_kv_groups": int(self.expected_kv_groups),
+            "ssd_enabled": bool(self.ssd_enabled),
+            "backing_mode": self.backing_mode,
+            "backing_retry_limit": int(self.backing_retry_limit),
+            "ghost_clock_mode": self.ghost_clock_mode,
+            "learning_enabled": bool(self.learning_enabled),
+        }
+        engine = self.eviction_engine
+        if engine is None:
+            base.update(
+                {
+                    "eviction_engine": None,
+                    "ftrl": None,
+                    "ghost": {
+                        "registry_included": False,
+                        "registry_required_for_current_decision": False,
+                        "event_stream_audited_separately": True,
+                    },
+                    "rng": {
+                        "required": False,
+                        "state": None,
+                        "unavailable_reason": "lru_does_not_use_rng",
+                    },
+                }
+            )
+            return base
+
+        with engine._counter_lock:
+            exploration_ready = (
+                engine.exploration_rate > 0.0
+                and self._step >= engine.cold_start_steps
+                and candidate_count > 1
+            )
+            random_state = engine._random.getstate() if exploration_ready else None
+            if random_state is None:
+                if engine.exploration_rate <= 0.0:
+                    rng_reason = "exploration_disabled"
+                elif self._step < engine.cold_start_steps:
+                    rng_reason = "cold_start_not_reached"
+                else:
+                    rng_reason = "candidate_pool_has_at_most_one_key"
+                serialized_random_state = None
+            else:
+                rng_reason = None
+                serialized_random_state = {
+                    "version": int(random_state[0]),
+                    "internal_state": [
+                        int(value) for value in random_state[1]
+                    ],
+                    "gauss_next": random_state[2],
+                }
+            ghost = engine.ghosts
+            ftrl = engine.ftrl
+            base.update(
+                {
+                    "eviction_engine": {
+                        "sample_size": int(engine.sample_size),
+                        "update_interval": int(engine.update_interval),
+                        "cold_start_steps": int(engine.cold_start_steps),
+                        "exploration_rate": float(engine.exploration_rate),
+                        "requested_victims": int(requested_victims),
+                        "candidate_count": int(candidate_count),
+                        "eviction_counter": int(engine._eviction_counter),
+                        "engine_current_step": int(engine._current_step),
+                        "ftrl_updates_enabled": bool(
+                            engine._ftrl_updates_enabled
+                        ),
+                    },
+                    "ftrl": {
+                        "dimension_order": list(SAVER_DIMS),
+                        "group_boundaries": {
+                            "prefix_end": int(TOKEN_PREFIX_BOUNDARY),
+                            "body_end": int(TOKEN_BODY_BOUNDARY),
+                        },
+                        "num_groups": int(ftrl.num_groups),
+                        "eta": float(ftrl.eta),
+                        "uniform_prior": float(ftrl.uniform_prior),
+                        "min_weight": float(ftrl.min_weight),
+                        "prior_recovery_rate": float(
+                            ftrl.prior_recovery_rate
+                        ),
+                        "weights": {
+                            f"group_{index}": (
+                                ftrl.get_weights(index).tolist()
+                            )
+                            for index in range(ftrl.num_groups)
+                        },
+                    },
+                    "ghost": {
+                        "max_registry": int(ghost.max_registry),
+                        "blame_top_k": int(ghost.blame_top_k),
+                        "feedback_half_life_steps": float(
+                            ghost.feedback_half_life_steps
+                        ),
+                        "min_feedback_weight": float(
+                            ghost.min_feedback_weight
+                        ),
+                        "total_evictions": int(ghost.total_evictions),
+                        "last_feedback_weight": float(
+                            ghost.last_feedback_weight
+                        ),
+                        "registry_entry_count": len(
+                            ghost.evicted_registry
+                        ),
+                        "registry_included": False,
+                        "registry_required_for_current_decision": False,
+                        "event_stream_audited_separately": True,
+                    },
+                    "rng": {
+                        "required": bool(exploration_ready),
+                        "state": serialized_random_state,
+                        "unavailable_reason": rng_reason,
+                    },
+                }
+            )
+        return base
+
+    def _diagnostic_producer_context(
+        self,
+        *,
+        capacity_blocks: int,
+    ) -> dict[str, Any]:
+        run_id = getattr(self.metrics, "run_id", None)
+        role = getattr(self.metrics, "role", None)
+        return {
+            "run_id": (
+                str(run_id) if isinstance(run_id, str) and run_id else None
+            ),
+            "role": str(role) if isinstance(role, str) and role else None,
+            "git_commit": None,
+            "git_dirty": None,
+            "model": None,
+            "revision": None,
+            "geometry": {
+                "block_tokens": int(self.block_tokens),
+                "kv_group_count": int(self.expected_kv_groups),
+                "row_bytes": None,
+                "logical_block_bytes": None,
+            },
+            "capacity_blocks": int(capacity_blocks),
+            "event_envelope_source": "OffloadMetrics.record",
+            "required_event_envelope_fields": [
+                "schema_version",
+                "run_id",
+                "role",
+                "pid",
+                "timestamp_ns",
+                "event",
+            ],
+            "missing_authoritative_fields": [
+                "git_commit",
+                "git_dirty",
+                "model",
+                "revision",
+                "geometry.row_bytes",
+                "geometry.logical_block_bytes",
+                "resident.logical_content_id",
+                "resident.logical_bytes",
+            ],
+            "required_authoritative_joins": [
+                "process_start_and_runner_manifest",
+                "spec_namespace_geometry",
+                "trace_token_chain_to_native_key_mapping",
+            ],
+            "consumer_must_fail_closed_without_joins": True,
+            "future_gpu_or_ssd_completion_is_policy_input": False,
+        }
+
+    def _diagnostic_resident_rows(
+        self,
+        *,
+        resident_blocks: Iterable[tuple[OffloadKey, BlockStatus]],
+        protected: set[OffloadKey],
+        candidate_signals: dict[OffloadKey, dict[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        rows: list[dict[str, Any]] = []
+        native_mapping: list[dict[str, Any]] = []
+        for key, block in resident_blocks:
+            state = self._states.get(key)
+            ref_count = int(block.ref_cnt)
+            filter_reasons: list[str] = []
+            if ref_count != 0:
+                filter_reasons.append("ref_count_nonzero")
+            if key in protected:
+                filter_reasons.append("protected")
+
+            backing_tier: str | None = None
+            in_flight: bool | None = None
+            if state is None:
+                filter_reasons.append("signal_state_unavailable")
+            else:
+                persists_to_ssd = (
+                    self.ssd_enabled and self.should_persist(key)
+                )
+                if persists_to_ssd:
+                    backing_tier = Tier.SSD.name
+                in_flight = state.ssd_backing_state == "inflight"
+                if (
+                    not filter_reasons
+                    and self.backing_mode == "deferred"
+                    and not state.ssd_resident
+                    and persists_to_ssd
+                    and state.ssd_backing_attempts < self.backing_retry_limit
+                ):
+                    filter_reasons.append("ssd_backing_required")
+
+            request_positions = (
+                {
+                    request_id: int(position)
+                    for request_id, position in sorted(
+                        state.request_positions.items()
+                    )
+                }
+                if state is not None
+                else {}
+            )
+            last_request_binding = self._diagnostic_last_request_bindings.get(
+                key
+            )
+            unique_positions = set(request_positions.values())
+            if len(unique_positions) == 1:
+                logical_position = next(iter(unique_positions))
+            elif not request_positions and last_request_binding is not None:
+                logical_position = int(last_request_binding[1])
+            else:
+                logical_position = None
+            key_id = self.key_text(key)
+            signals_snapshot = candidate_signals.get(key)
+            if signals_snapshot is None:
+                signals_snapshot = {
+                    "snapshot_status": "not_ranked",
+                    "unavailable_reason": (
+                        "filtered_before_policy_signal_construction"
+                        if filter_reasons
+                        else "outside_bounded_candidate_window"
+                    ),
+                }
+            rows.append(
+                {
+                    "native_key_id": key_id,
+                    "logical_content_id": None,
+                    "request_positions": request_positions,
+                    "group_index": int(get_offload_group_idx(key)),
+                    "logical_position": logical_position,
+                    "logical_bytes": None,
+                    "token_count": (
+                        int(state.token_count) if state is not None else None
+                    ),
+                    "protected": key in protected,
+                    "ref_count": ref_count,
+                    "backing_tier": backing_tier,
+                    "in_flight": in_flight,
+                    "eligible": not filter_reasons,
+                    "filter_reasons": filter_reasons,
+                    "signals": signals_snapshot,
+                }
+            )
+            native_mapping.append(
+                {
+                    "native_key_id": key_id,
+                    "native_content_hash": self.content_id(key).hex(),
+                    "group_index": int(get_offload_group_idx(key)),
+                    "request_positions": request_positions,
+                    "last_request_binding": (
+                        {
+                            "request_id": last_request_binding[0],
+                            "logical_position": int(
+                                last_request_binding[1]
+                            ),
+                        }
+                        if last_request_binding is not None
+                        else None
+                    ),
+                    "logical_content_id": None,
+                    "mapping_status": (
+                        "requires_external_trace_token_chain_join"
+                        if request_positions
+                        or last_request_binding is not None
+                        else "unavailable_no_request_binding"
+                    ),
+                }
+            )
+        return rows, native_mapping
+
     def rank_eviction_candidates(
         self,
         candidates: list[tuple[OffloadKey, BlockStatus]],
@@ -1372,21 +1690,34 @@ class SAVERPolicyCoordinator:
     ) -> list[OffloadKey]:
         self._pending_eviction_diagnostic = None
         diagnostic = self.metrics_mode == "diagnostic"
-        started_ns = time.perf_counter_ns() if diagnostic else None
         if n <= 0 or len(candidates) < n:
             return []
+        policy_state = (
+            self._diagnostic_policy_state_snapshot(
+                candidate_count=len(candidates),
+                requested_victims=n,
+            )
+            if diagnostic
+            else None
+        )
+        started_ns = time.perf_counter_ns() if diagnostic else None
         payload = []
+        signals_by_key: dict[OffloadKey, PolicySignals] = {}
         if self.policy_mode != "lru" or diagnostic:
             for key, block in candidates:
-                self.snapshot(key, ref_count=block.ref_cnt)
+                signals = self.snapshot(key, ref_count=block.ref_cnt)
                 meta = self._meta(self._state(key))
                 meta["ref_count"] = block.ref_cnt
                 payload.append((key, meta))
+                if diagnostic:
+                    signals_by_key[key] = signals
         if self.policy_mode == "lru":
             selected = [key for key, _block in candidates[:n]]
             if diagnostic:
                 self._pending_eviction_diagnostic = {
                     "payload": payload,
+                    "signals": signals_by_key,
+                    "policy_state": policy_state,
                     "proposed": list(selected),
                     "fallback_reason": None,
                     "selection_cpu_ns": time.perf_counter_ns() - started_ns,
@@ -1407,6 +1738,8 @@ class SAVERPolicyCoordinator:
             if diagnostic:
                 self._pending_eviction_diagnostic = {
                     "payload": payload,
+                    "signals": signals_by_key,
+                    "policy_state": policy_state,
                     "proposed": [],
                     "fallback_reason": fallback_reason,
                     "selection_cpu_ns": time.perf_counter_ns() - started_ns,
@@ -1421,6 +1754,8 @@ class SAVERPolicyCoordinator:
             if diagnostic:
                 self._pending_eviction_diagnostic = {
                     "payload": payload,
+                    "signals": signals_by_key,
+                    "policy_state": policy_state,
                     "proposed": list(selected),
                     "fallback_reason": fallback_reason,
                     "selection_cpu_ns": time.perf_counter_ns() - started_ns,
@@ -1433,6 +1768,8 @@ class SAVERPolicyCoordinator:
         if diagnostic:
             self._pending_eviction_diagnostic = {
                 "payload": payload,
+                "signals": signals_by_key,
+                "policy_state": policy_state,
                 "proposed": list(selected),
                 "fallback_reason": None,
                 "selection_cpu_ns": time.perf_counter_ns() - started_ns,
@@ -1451,25 +1788,32 @@ class SAVERPolicyCoordinator:
     def record_eviction_decision(
         self,
         *,
-        resident_keys: Iterable[OffloadKey],
+        resident_blocks: Iterable[tuple[OffloadKey, BlockStatus]],
+        protected: set[OffloadKey],
         candidates: list[tuple[OffloadKey, BlockStatus]],
         selected: list[OffloadKey],
         n: int,
+        capacity_blocks: int,
         candidate_limit: int,
-        candidate_window_truncated: bool,
-    ) -> None:
+        native_scan_window_truncated: bool,
+    ) -> str | None:
         """Record one final diagnostic victim decision without changing policy state."""
         if self.metrics_mode != "diagnostic":
             self._pending_eviction_diagnostic = None
-            return
+            return None
         context = self._pending_eviction_diagnostic or {
             "payload": [],
+            "signals": {},
+            "policy_state": {
+                "snapshot_status": "unavailable",
+                "unavailable_reason": "missing_rank_context",
+            },
             "proposed": [],
             "fallback_reason": "missing_rank_context",
             "selection_cpu_ns": None,
         }
         self._pending_eviction_diagnostic = None
-        resident_ids = [self.key_text(key) for key in resident_keys]
+        resident_block_list = list(resident_blocks)
         candidate_ids = [self.key_text(key) for key, _block in candidates]
         selected_ids = [self.key_text(key) for key in selected]
         proposed_ids = [self.key_text(key) for key in context["proposed"]]
@@ -1477,6 +1821,49 @@ class SAVERPolicyCoordinator:
         fallback_applied = selected_ids != proposed_ids
         if fallback_applied and fallback_reason is None:
             fallback_reason = "empty_selection"
+        signals_by_key: dict[OffloadKey, PolicySignals] = context["signals"]
+        signal_snapshots = {
+            key: self._policy_signals_snapshot(signals)
+            for key, signals in signals_by_key.items()
+        }
+        resident_rows, native_key_mapping = self._diagnostic_resident_rows(
+            resident_blocks=resident_block_list,
+            protected=protected,
+            candidate_signals=signal_snapshots,
+        )
+        resident_ids = [
+            str(resident["native_key_id"]) for resident in resident_rows
+        ]
+        eligible_ids = [
+            str(resident["native_key_id"])
+            for resident in resident_rows
+            if resident["eligible"]
+        ]
+        candidate_window_truncated = len(eligible_ids) > len(candidate_ids)
+        producer_invariant_failures: list[str] = []
+        if candidate_ids != eligible_ids[: len(candidate_ids)]:
+            producer_invariant_failures.append(
+                "candidate_window_is_not_eligible_resident_prefix"
+            )
+        if any(key not in signal_snapshots for key, _block in candidates):
+            producer_invariant_failures.append(
+                "candidate_policy_signals_missing"
+            )
+        if any(
+            "signal_state_unavailable" in resident["filter_reasons"]
+            for resident in resident_rows
+        ):
+            producer_invariant_failures.append(
+                "resident_signal_state_unavailable"
+            )
+        if any(
+            mapping["mapping_status"]
+            == "unavailable_no_request_binding"
+            for mapping in native_key_mapping
+        ):
+            producer_invariant_failures.append(
+                "native_request_binding_unavailable"
+            )
         candidate_signals = []
         for key, meta in context["payload"]:
             dimensions = dict(meta.get("_saver_dim_scores", {}))
@@ -1484,9 +1871,17 @@ class SAVERPolicyCoordinator:
             last_request_binding = self._diagnostic_last_request_bindings.get(
                 key
             )
+            policy_signals = signal_snapshots.get(
+                key,
+                {
+                    "snapshot_status": "unavailable",
+                    "unavailable_reason": "missing_rank_context",
+                },
+            )
             candidate_signals.append(
                 {
                     "key_id": self.key_text(key),
+                    "policy_signals": policy_signals,
                     "token_start": int(meta.get("token_start", 0)),
                     "token_count": int(meta.get("token_count", self.block_tokens)),
                     "last_access_step": int(meta.get("last_access_step", 0)),
@@ -1525,39 +1920,105 @@ class SAVERPolicyCoordinator:
                 }
             )
         self._eviction_decision_seq += 1
-        decision_id = f"eviction-{self._eviction_decision_seq:08d}"
+        decision_ordinal = self._eviction_decision_seq
+        decision_id = f"eviction-{decision_ordinal:08d}"
         for key in selected:
             self._eviction_decision_ids[key] = decision_id
-        weight_snapshot = self._weight_snapshot()
+        policy_state = context["policy_state"]
+        state_digest = hashlib.sha256(
+            json.dumps(
+                policy_state,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
         self._record(
             "policy_eviction_decision",
             decision_schema_version=_NATIVE_EVICTION_DECISION_SCHEMA_VERSION,
+            reference_snapshot_schema_version=(
+                _NATIVE_REFERENCE_SNAPSHOT_SCHEMA_VERSION
+            ),
             decision_id=decision_id,
+            decision_seq=decision_ordinal - 1,
             policy_mode=self.policy_mode,
+            metrics_mode=self.metrics_mode,
+            backing_mode=self.backing_mode,
             logical_step=self._step,
+            step=self._step,
             requested_victim_keys=int(n),
+            required_free_blocks=int(n),
+            capacity_blocks=int(capacity_blocks),
             candidate_limit=int(candidate_limit),
+            candidate_window_mode="bounded_native_eligible_prefix",
             candidate_window_truncated=bool(candidate_window_truncated),
+            native_scan_window_truncated=bool(
+                native_scan_window_truncated
+            ),
+            eligible_candidate_count=len(eligible_ids),
             resident_key_ids=resident_ids,
             resident_order_sha256=self._ordered_key_digest(resident_ids),
+            resident_rows=resident_rows,
+            native_key_mapping=native_key_mapping,
             candidate_key_ids=candidate_ids,
             candidate_order_sha256=self._ordered_key_digest(candidate_ids),
             candidate_signals=candidate_signals,
+            policy_state=policy_state,
             proposed_key_ids=proposed_ids,
             selected_key_ids=selected_ids,
             fallback_applied=fallback_applied,
             fallback_reason=fallback_reason,
             selection_cpu_ns=context["selection_cpu_ns"],
-            policy_state_sha256=hashlib.sha256(
-                json.dumps(
-                    weight_snapshot,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            ).hexdigest(),
+            state_digest=state_digest,
+            policy_state_sha256=state_digest,
+            applied_key_ids=None,
+            application_status="pending",
+            producer_context=self._diagnostic_producer_context(
+                capacity_blocks=capacity_blocks
+            ),
+            producer_invariant_failures=producer_invariant_failures,
+            consumer_must_fail_closed=True,
+            future_gpu_or_ssd_completion_is_policy_input=False,
+        )
+        return decision_id
+
+    def record_eviction_decision_closed(
+        self,
+        *,
+        decision_id: str | None,
+        selected: list[OffloadKey],
+        applied: list[OffloadKey],
+    ) -> None:
+        """Emit the terminal selected→CPU-eviction closure for one decision."""
+        if self.metrics_mode != "diagnostic" or decision_id is None:
+            return
+        selected_ids = [self.key_text(key) for key in selected]
+        applied_ids = [self.key_text(key) for key in applied]
+        self._record(
+            "policy_eviction_decision_closed",
+            decision_schema_version=_NATIVE_EVICTION_DECISION_SCHEMA_VERSION,
+            reference_snapshot_schema_version=(
+                _NATIVE_REFERENCE_SNAPSHOT_SCHEMA_VERSION
+            ),
+            decision_id=decision_id,
+            policy_mode=self.policy_mode,
+            selected_key_ids=selected_ids,
+            applied_key_ids=applied_ids,
+            selected_order_sha256=self._ordered_key_digest(selected_ids),
+            applied_order_sha256=self._ordered_key_digest(applied_ids),
+            success=applied_ids == selected_ids,
+            application_status=(
+                "closed" if applied_ids == selected_ids else "mismatch"
+            ),
+            future_gpu_or_ssd_completion_is_policy_input=False,
         )
 
-    def record_eviction(self, key: OffloadKey) -> None:
+    def record_eviction(
+        self,
+        key: OffloadKey,
+        *,
+        applied_index: int | None = None,
+        applied_count: int | None = None,
+    ) -> None:
         state = self._state(key)
         meta = self._eviction_meta.pop(key, self._meta(state))
         decision_id = self._eviction_decision_ids.pop(key, None)
@@ -1570,7 +2031,10 @@ class SAVERPolicyCoordinator:
                 decision_id=decision_id,
                 policy_mode=self.policy_mode,
                 key_id=self.key_text(key),
+                applied_index=applied_index,
+                expected_applied_count=applied_count,
                 success=True,
+                future_gpu_or_ssd_completion_is_policy_input=False,
             )
         if self.learning_enabled:
             assert self.eviction_engine is not None
@@ -1853,18 +2317,31 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         selected = self.coordinator.rank_eviction_candidates(candidates, n)
         if not selected:
             selected = [key for key, _ in candidates[:n]]
-        self.coordinator.record_eviction_decision(
-            resident_keys=self.blocks.keys(),
+        decision_id = self.coordinator.record_eviction_decision(
+            resident_blocks=self.blocks.items(),
+            protected=protected,
             candidates=candidates,
             selected=selected,
             n=n,
+            capacity_blocks=self.cache_capacity,
             candidate_limit=candidate_limit,
-            candidate_window_truncated=candidate_window_truncated,
+            native_scan_window_truncated=candidate_window_truncated,
         )
         victims = [(key, self.blocks[key]) for key in selected]
-        for key, _ in victims:
+        applied: list[OffloadKey] = []
+        for applied_index, (key, _) in enumerate(victims):
             del self.blocks[key]
-            self.coordinator.record_eviction(key)
+            self.coordinator.record_eviction(
+                key,
+                applied_index=applied_index,
+                applied_count=len(victims),
+            )
+            applied.append(key)
+        self.coordinator.record_eviction_decision_closed(
+            decision_id=decision_id,
+            selected=selected,
+            applied=applied,
+        )
         return victims
 
     def clear(self) -> None:
