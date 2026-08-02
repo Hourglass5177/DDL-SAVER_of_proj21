@@ -1,16 +1,19 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-07-31。本轮行动起点为clean
-> `gzy=origin/gzy=9ecc76ad1c76b9c318cd9222c9f6201950efb127`；Stage 1实现已提交为
-> `b796456`，状态检查点`3713b70`；两者均已推送到`origin/gzy`，本地与远端一致，工作树
-> 在最后核对时clean。本地
+> 最后核对：2026-08-02。本轮行动起点为clean
+> `gzy=origin/gzy=e1034f09e6b3c43ef27e4c67616d5a31055d1431`；ARC-LRU有界窗口v2、
+> 事件级反馈事务和source-first窗口分析器已提交为`10abfc6`，本文是其后的状态收口。
+> `origin/gzy`仍为`e1034f0`，本轮尚未推送。本地
 > `develop=358f48a`、`origin/develop=dd09edc`。已新增连续prefix与
 > 净节省评估、固定alpha选择、heldout布局、修正后的SIEVE/ARC/value-density及
-> prefix-density adapter、完整native reference snapshot物化/重现合同和CLI。相关两文件
+> prefix-density adapter、完整native reference snapshot物化/重现合同和CLI；旧bounded ARC
+> 的窗口外状态越界已经用新稳定ID`arc-lru-window.v2`修复。相关两文件
 > `103 passed`、全核心严格`200 passed`、module boundaries、repository hygiene、
-> compileall、CLI help及`git diff --check`均通过；独立审计结论以§1.25最终记录为准。
+> compileall、CLI help及`git diff --check`均通过；独立architect、tester和design复审均为
+> `NO-BLOCK`，结论以§1.26最终记录为准。
 > 本轮未上云、未物化正式Qwen工件、未改生产默认策略，也没有运行原生A/B或形成新性能
-> 结论。当前唯一任务是冻结Stage 1证据，等待用户书面Go进入工件物化。
+> 结论。旧`e1034f0`窗口实验只保留历史诊断意义，不能作为v2成绩。当前唯一任务是冻结
+> 本地v2证据并等待用户书面Go；若解冻，先做canonical bounded v2两次确定性repeat。
 > goodput、容量搜索、完整消融和最终矩阵
 > 继续冻结。
 >
@@ -42,7 +45,7 @@
 3. [策略合同](policy-contract.md)：数据层与策略层的唯一接口。
 4. [复现说明](reproduction.md)：安装、运行、门禁和工件要求。
 5. [高级计划](advanced_plan.md)：优先级、分工和最终完成定义。
-6. [当前阶段报告](progress/005-policy-replay-stage1.md)：策略Stage 1本地实现总结。
+6. [当前阶段报告](progress/006-arc-lru-window-v2.md)：ARC-LRU有界窗口v2总结。
 7. [当前交接](../handoff/gzy/2026-07-24-repository-closeout.md)：精确提交、工件和下一条任务。
 8. 需要排障时再读[实验指南](../experiments/EXPERIMENT_GUIDE.md)和
    [排障手册](../experiments/BENCHMARK_PITFALLS.md)。
@@ -1494,6 +1497,42 @@ git diff --check：passed
 production adapter和单固定点原生A/B。任一身份、cost、semantic、fallback、continuous
 prefix、Belady普通命中上界、native mapping/state digest或selected→applied门禁失败立即停止。
 
+## 1.26 2026-08-02 ARC-LRU有界窗口v2
+
+用户明确要求由gzy接手并完整实施2026-08-01 ARC full/bounded审计报告中的改进。行动起点为
+`HEAD=origin/gzy=e1034f09e6b3c43ef27e4c67616d5a31055d1431`且工作树clean；本轮只修改
+本地离线回放、合同、测试和文档，没有SSH、云端、正式Qwen物化、生产默认策略或原生A/B。
+
+实现检查点`10abfc6`完成：
+
+1. 新增`arc-lru-window.v2`，`arc`短别名切换到v2；`arc-byte-aware.v1`保留历史
+   full/bounded语义用于旧工件复核；
+2. bounded选择只遍历`EvictionContext.candidates`，使用已提交`p`形成窗口T1/T2目标，
+   窗口外resident/ghost逐对象身份和B1/B2比例均不能改变当前victim或digest；incoming ghost
+   投影只在成功insert后成为下一决策状态；
+3. T1/T2/B1/B2字节、计数和fingerprint增量维护；选择扫描量为`O(window)`；full保留为
+   完整ARC诊断；
+4. eviction/insert/fallback事务绑定`event_seq`；迟到、重复、串线、partial、失败insert和
+   LRU fallback均按真实resident变化闭合，不错误学习ghost或提交暂态`p`；
+5. 新增两个window schema、validator和`compare-windows` CLI，从canonical access及逐行
+   decision trace重建resident、候选、普通命中和连续prefix，拒绝decision/evaluation篡改；
+   该跨mode报告固定没有成本和原生资格。
+
+验证：两个相关文件`103 passed`、严格收集`200`项、全集`200 passed`；module boundaries、
+repository hygiene、compileall、CLI help和`git diff --check`通过。独立architect确认有界
+复杂度、反馈事务、fallback和legacy兼容`NO-BLOCK`；独立tester复跑103项并核对200收集项，
+对source-first重算给出`NO-BLOCK`；独立design确认合同、CLI、schema和文档一致。
+
+详细证据见[ARC-LRU有界窗口v2实现与审计](analysis/2026-08-02-arc-lru-window-v2.md)及
+[阶段报告](progress/006-arc-lru-window-v2.md)。旧`e1034f0`的bounded/full数字对应旧语义，
+不能继承为v2性能结论。本轮没有重跑其数GB decision工件，也没有形成cost、heldout、native
+snapshot、吞吐、有效上下文、物理命中或延迟收益。
+
+当前唯一任务是冻结本地提交并等待明确指令。后续若书面解冻，只先在canonical calibration
+对bounded v2运行两次相同配置，要求fallback为0、语义SHA一致和source重算闭合，再加载同一
+cost profile比较LRU/Belady；通过后才允许固定heldout。隐藏状态影响victim、扫描量随完整
+resident/ghost增长、语义不稳定、身份/指标不闭合或旧数字被冒充为v2成绩时立即停止。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -2016,9 +2055,9 @@ foreign run、binding conflict和失败terminal均为0。该事实闭合本轮sa
 ## 5. 任务演进与当前唯一任务
 
 本节按时间保留历史任务变化；不得把中间段落中的“当前”覆盖后续状态。权威当前任务以
-§1.25和本节末段为准：策略Stage 1本地实现已经完成主流程验证，正在做文档与独立审计
-收口。当前唯一任务是冻结该本地证据并等待用户明确决定是否创建Git检查点或进入正式工件
-物化；本轮不提交、不推送、不运行云端。8192及所有正式搜索/矩阵继续冻结。
+§1.26和本节末段为准：ARC-LRU有界窗口v2、事件事务和source-first分析器已经完成本地
+验证、提交与独立审计。当前唯一任务是冻结本地证据并等待用户明确决定是否推送或解冻
+canonical v2确定性repeat；本轮不运行云端。8192及所有正式搜索/矩阵继续冻结。
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
 的same-boundary fail-closed runner合同及`4f0d647`本地probe候选均已完成。2026-07-24书面
@@ -2187,6 +2226,13 @@ adapter、连续prefix/net评估和native snapshot/reference replay已提交为`
 当前唯一任务是冻结证据并等待明确指令；不上云、不物化Qwen工件、不实现新生产策略。
 即使后续解冻，也必须按calibration→heldout→native reference
 的顺序闭合门禁，不能从本地单元测试直接跳到原生A/B。
+
+2026-08-02用户明确要求接手并实施ARC full/bounded审计改进。§1.26所列
+`arc-lru-window.v2`、反馈/fallback事务和source-first窗口工件已提交为`10abfc6`，全套
+200项与静态门禁通过，独立architect/tester/design均为`NO-BLOCK`。旧`e1034f0`窗口实验
+对应旧语义，不能作为v2成绩；本轮未上云或重跑数GB工件。当前唯一任务是冻结两个本地
+提交并等待明确推送或实验指令；若实验解冻，先做bounded v2两次相同配置的canonical
+repeat，fallback、semantic SHA或source重算任一失败立即停止，不能跳到heldout或原生A/B。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新有效No-Go clean worktree和工件为
 `/root/proj21-policy-6e23d96`与

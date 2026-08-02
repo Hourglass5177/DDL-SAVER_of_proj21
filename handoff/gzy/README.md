@@ -4,13 +4,13 @@
 
 - [2026-07-24 仓库收尾交接](2026-07-24-repository-closeout.md)
 
-文件名保留首次建立日期；正文已连续更新至2026-07-31，并包含Stage 0检查点、Stage 1
-未提交本地实现、验证、分工和停止条件。不得因文件名日期较早另建并行handoff。
+文件名保留首次建立日期；正文已连续更新至2026-08-02，并包含Stage 0、Stage 1和
+ARC-LRU有界窗口v2检查点、验证、分工和停止条件。不得因文件名日期较早另建并行handoff。
 
 恢复工作时先读：
 
 1. [`docs/current-status.md`](../../docs/current-status.md)
-2. [`docs/progress/005-policy-replay-stage1.md`](../../docs/progress/005-policy-replay-stage1.md)
+2. [`docs/progress/006-arc-lru-window-v2.md`](../../docs/progress/006-arc-lru-window-v2.md)
 3. 当前交接
 4. `git status --short --branch`、`git rev-parse HEAD`和实际工件
 

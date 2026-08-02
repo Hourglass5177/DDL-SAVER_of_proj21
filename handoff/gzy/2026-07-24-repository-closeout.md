@@ -3,14 +3,15 @@
 ## Scope
 
 - 目标分支：`gzy`
-- 2026-07-31行动基线：本地`gzy=origin/gzy=
-  9ecc76ad1c76b9c318cd9222c9f6201950efb127`且clean；
+- 2026-08-02行动基线：本地`gzy=origin/gzy=
+  e1034f09e6b3c43ef27e4c67616d5a31055d1431`且clean；
   本地`develop=358f48a7a8491d576b3b39ddbd6b4721243edb7f`，
   `origin/develop=dd09edc65b96f32c912a24ce4ecd0a157541c84e`
-- 当前工作树：Stage 1本地实现及文档修改，未提交；不得把它写成Git检查点
-- 当前唯一任务：完成独立审计并冻结Stage 1本地证据，等待用户明确决定是否提交、推送或
-  物化正式工件；本轮不推送、不上云
-- 当前性能状态：严格No-Go；Stage 1只闭合本地评价与reference replay合同
+- 当前本地检查点：ARC-LRU有界窗口v2实现`10abfc6`及本文所在状态提交；工作树clean，
+  `origin/gzy`仍为`e1034f0`
+- 当前唯一任务：冻结v2本地证据，等待用户明确决定是否推送或解冻canonical确定性repeat；
+  本轮不上云
+- 当前性能状态：严格No-Go；v2只闭合本地策略、事务和source-first窗口分析合同
 - 本轮文档整理前HEAD：`0aa8f6bee705b2f534d232ab06a4a1d6a71fb141`
 - 数据面基础资格：`f5c3ea7d773dd5bdf40cd13fa67dc63a7ecf389d`
 - promotion修复：`a30b155428d9459b7079d3c581e7cb80f4db13ae`
@@ -24,7 +25,7 @@
   `43df7d46eb9ee692655bc3ade3170bc82656b0d1`
 - 本轮same-boundary fail-closed修复前本地/远端HEAD：
   `923f6687aaa3a6fecb06fec57d59ddb0552f66df`
-- 当前代码检查点：`ec027e959da878b3bbb514e134671cdb71eb7f7d`
+- 当前代码检查点：`10abfc6`
 - 当前文档检查点：本文件所在提交
 - 2026-07-25本轮开始时`gzy`和`origin/gzy`均为`ab6c3dd`，`develop`和
   `origin/develop`均为`21c2246`；旧“四引用同步”表述已失效，当前仍在`gzy`
@@ -2587,3 +2588,46 @@ tester另完成canonical calibration seed42与policy-heldout-v1 seed20260731的4
 讨论显式非默认production adapter和单固定点
 原生A/B。任一身份、cost、semantic、fallback、continuous prefix、Belady普通命中上界、mapping、
 state digest或selected→applied失败立即停止。
+
+## 2026-08-02 ARC-LRU有界窗口v2检查点
+
+### 基线与边界
+
+- 起点`HEAD=origin/gzy=e1034f09e6b3c43ef27e4c67616d5a31055d1431`且工作树clean；
+- 用户明确要求主线接手2026-08-01窗口审计报告的全部代码改进；
+- 实现已提交为`10abfc6`，本交接收口位于其后；`origin/gzy`仍为`e1034f0`，尚未推送；
+- 本轮没有SSH、云端、正式Qwen物化、生产默认策略修改、原生A/B或性能claim。
+
+### 已完成且不重做
+
+1. `arc-lru-window.v2`的bounded路径只读取候选窗口和已提交`p`，窗口外resident/ghost身份、
+   顺序和B1/B2比例不改变当前victim；T/B字节、计数和fingerprint由反馈增量维护；
+2. full路径保留为全局ARC诊断；旧`arc-byte-aware.v1`保持历史full/bounded行为；
+3. projection、fallback和insert按`event_seq`闭合；错误、迟到、重复、partial、eviction成功后
+   insert失败及策略异常/非法选择的LRU fallback已有回归；
+4. 新增source-first `compare-windows`、两个schema和validator，访问流重建resident/命中，
+   decision trace逐行完整验证，run/evaluation/access/trace/layout/geometry/config/SHA闭合；
+5. 新覆盖合并进现有大测试，严格保持200项。
+
+验证证据：
+
+```text
+两个相关测试文件：103 passed
+tests/test_saver --collect-only：200 tests collected
+tests/test_saver全集：200 passed
+module boundaries、repository hygiene、compileall、compare-windows help、
+git diff --check：passed
+architect/tester/design：NO-BLOCK
+```
+
+### 当前任务和停止条件
+
+旧`e1034f0`的`bounded +5.7064 pp continuous prefix`对应合同不合规旧语义，只保留历史
+诊断，不能作为v2成绩。本轮没有重跑数GB工件；source-first工具的access沿用现有完整加载，
+两份大decision trace逐行处理。
+
+当前唯一任务是冻结本地证据并等待明确指令。后续书面Go后，先做canonical bounded v2两次
+确定性repeat，要求fallback为0、semantic SHA一致及source重算闭合；再加载同一cost profile
+比较LRU/Belady，通过后才进入固定heldout。生产adapter、native snapshot/A-B、goodput、容量、
+完整消融和最终矩阵继续冻结。隐藏状态影响当前victim、扫描量越过窗口上界、语义不稳定、
+source/身份/cost不闭合或继续引用旧数字时立即停止。
