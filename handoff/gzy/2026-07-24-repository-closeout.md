@@ -3,15 +3,15 @@
 ## Scope
 
 - 目标分支：`gzy`
-- 2026-08-02行动基线：本地`gzy=origin/gzy=
-  e1034f09e6b3c43ef27e4c67616d5a31055d1431`且clean；
+- 2026-08-03云端复验基线：本地`gzy=origin/gzy=
+  02831a5c4eb45b0588a2a0d785e651bfc40ad353`且clean；
   本地`develop=358f48a7a8491d576b3b39ddbd6b4721243edb7f`，
   `origin/develop=dd09edc65b96f32c912a24ce4ecd0a157541c84e`
-- 当前本地检查点：ARC-LRU有界窗口v2实现`10abfc6`及本文所在状态提交；工作树clean，
-  `origin/gzy`仍为`e1034f0`
-- 当前唯一任务：冻结v2本地证据，等待用户明确决定是否推送或解冻canonical确定性repeat；
-  本轮不上云
-- 当前性能状态：严格No-Go；v2只闭合本地策略、事务和source-first窗口分析合同
+- 当前代码检查点：ARC-LRU有界窗口v2实现`10abfc6`，状态、资格修复和README收口最终为
+  `02831a5`；四个提交均已推送，本文所在提交只收口云端证据
+- 当前唯一任务：冻结工件并等待明确新任务；下一实验先补raw cost samples和安全磁盘余量
+- 当前性能状态：严格No-Go；v2只闭合本地合同和两遍云端逻辑回放确定性，没有命中收益或
+  cost/native资格
 - 本轮文档整理前HEAD：`0aa8f6bee705b2f534d232ab06a4a1d6a71fb141`
 - 数据面基础资格：`f5c3ea7d773dd5bdf40cd13fa67dc63a7ecf389d`
 - promotion修复：`a30b155428d9459b7079d3c581e7cb80f4db13ae`
@@ -25,7 +25,7 @@
   `43df7d46eb9ee692655bc3ade3170bc82656b0d1`
 - 本轮same-boundary fail-closed修复前本地/远端HEAD：
   `923f6687aaa3a6fecb06fec57d59ddb0552f66df`
-- 当前代码检查点：`10abfc6`
+- 当前实验代码检查点：`02831a5`
 - 当前文档检查点：本文件所在提交
 - 2026-07-25本轮开始时`gzy`和`origin/gzy`均为`ab6c3dd`，`develop`和
   `origin/develop`均为`21c2246`；旧“四引用同步”表述已失效，当前仍在`gzy`
@@ -2595,8 +2595,10 @@ state digest或selected→applied失败立即停止。
 
 - 起点`HEAD=origin/gzy=e1034f09e6b3c43ef27e4c67616d5a31055d1431`且工作树clean；
 - 用户明确要求主线接手2026-08-01窗口审计报告的全部代码改进；
-- 实现已提交为`10abfc6`，本交接收口位于其后；`origin/gzy`仍为`e1034f0`，尚未推送；
-- 本轮没有SSH、云端、正式Qwen物化、生产默认策略修改、原生A/B或性能claim。
+- 实现提交为`10abfc6`，后续状态、资格修复和README收口为`937e9b7`、`bf8f9a4`、
+  `02831a5`，四个提交均已推送到`origin/gzy`；
+- 本小节记录本地实现阶段；当时没有SSH、云端、正式Qwen物化、生产默认策略修改、原生A/B
+  或性能claim。后续云端复验见下一小节。
 
 ### 已完成且不重做
 
@@ -2629,8 +2631,57 @@ architect/tester/design：NO-BLOCK
 诊断，不能作为v2成绩。本轮没有重跑数GB工件；source-first工具的access沿用现有完整加载，
 两份大decision trace逐行处理。
 
-当前唯一任务是冻结本地证据并等待明确指令。后续书面Go后，先做canonical bounded v2两次
-确定性repeat，要求fallback为0、semantic SHA一致及source重算闭合；再加载同一cost profile
-比较LRU/Belady，通过后才进入固定heldout。生产adapter、native snapshot/A-B、goodput、容量、
-完整消融和最终矩阵继续冻结。隐藏状态影响当前victim、扫描量越过窗口上界、语义不稳定、
-source/身份/cost不闭合或继续引用旧数字时立即停止。
+该实现小节结束时的下一任务曾是canonical bounded v2两次确定性repeat；该任务已由后续
+§2026-08-03完成。生产adapter、native snapshot/A-B、goodput、容量、完整消融和最终矩阵
+继续冻结。隐藏状态影响当前victim、扫描量越过窗口上界、语义不稳定、source/身份/cost
+不闭合或继续引用旧数字时立即停止。
+
+## 2026-08-03 ARC-LRU v2云端确定性复验
+
+### 身份与执行
+
+- 用户明确授权执行上一小节的预锁定下一步；
+- 运行worktree：`/root/proj21-arc-v2-02831a5`，detached clean
+  `02831a5c4eb45b0588a2a0d785e651bfc40ad353`；
+- access SHA `422ace7f2188d8f088d3f26430aa3b6a710361afba48461208a3034be25a688b`，
+  manifest SHA `330274b47f3b3773d4de05fd67f49b7dc350e50cc42f7a9fc1fda09f7dd6fba8`，
+  trace SHA `90323fa739063b975254ea33830633a7e187e190b2048ca21e14ae975ee6b978`；
+- 容量`1,073,479,680 bytes`，逻辑块`2,359,296 bytes`，455块；Qwen3-4B revision
+  `1cfa9a7208912126459214e8b04321603b3df60c`；
+- 策略`arc-lru-window.v2`，bounded production replay，calibration role，无oracle、无cost；
+- 云端Python `3.12.13`，12 CPU cores、约90 GB RAM、RTX 4090；本轮未启动GPU推理。
+
+运行前focused合同测试`1 passed`且access validator通过。两遍replay和两遍analyze均返回0、
+stderr为空；两份decision trace也分别通过validator。第2遍显式传入第1遍语义SHA作为
+expected，不进行静默重试或自适应调参。
+
+### 结果与复核
+
+两遍共同语义SHA：
+`ab6d3bed798261d15ae0c0eab545b6dbfd240281bf2939cfcdc6839b5fe45952`。
+两遍均为49,274次决策、fallback 0、普通命中`1,170,416 / 1,966,080 = 59.5304%`、连续
+前缀命中`1,169,344 / 1,966,080 = 59.4759%`；overall、五阶段和六场景source重算逐字
+一致。r1/r2 evaluation SHA分别为`a3042448...7c68`和`9ccfb7dd...c77e`。
+
+旧v1 bounded与v2有9,162次victim不同（18.59%），首次在第17,632次决策分叉，但两版
+overall/phase/scenario命中完全相同。因此没有命中收益。v2两遍离线选择区间总计时平均
+`5.616 s`，较旧v1单次`52.261 s`低`89.25%`；这是离线工具开销信号，不是原生vLLM
+TTFT/E2E或吞吐。
+
+该跨版本比较固定使用旧工件根
+`/root/autodl-tmp/arc-full-vs-bounded-calibration-e1034f0/`；旧bounded decision SHA为
+`2c02bc2bbc35b6668fa325e4cacad2bdf447202fee9a799fe87e207840fbb576`，evaluation SHA为
+`9de549caddc2d8d8d2ed06dd6619b8e1d18e6c3d7b1c062242469d6df69cd676`。
+
+完整报告：
+[`docs/analysis/2026-08-03-arc-lru-window-v2-cloud-repeat.md`](../../docs/analysis/2026-08-03-arc-lru-window-v2-cloud-repeat.md)。
+原始工件：`/root/autodl-tmp/arc-v2-bounded-calibration-02831a5/{r1,r2}/`。结束时没有活动
+`policy_replay`或vLLM进程，云盘约余3.9 GB；所有新旧工件均保留。
+
+### 当前唯一任务与停止条件
+
+本次文档、独立审计、提交和推送完成后，当前唯一任务恢复为冻结工件并等待明确新任务。
+下一实验先取得与当前commit/trace/geometry绑定的raw cost samples，并准备至少约20 GB
+安全余量，再比较LRU、v2 bounded、v2 full诊断和bounded Belady。没有cost profile、
+calibration仍无命中/净节省
+收益、identity/semantic/source任一不闭合时立即停止，不进入heldout、生产adapter或原生A/B。

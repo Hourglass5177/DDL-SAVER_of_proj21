@@ -1,21 +1,25 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-08-02。本轮行动起点为clean
-> `gzy=origin/gzy=e1034f09e6b3c43ef27e4c67616d5a31055d1431`；ARC-LRU有界窗口v2、
-> 事件级反馈事务和source-first窗口分析器已提交为`10abfc6`，本文是其后的状态收口。
-> `origin/gzy`仍为`e1034f0`，本轮尚未推送。本地
-> `develop=358f48a`、`origin/develop=dd09edc`。已新增连续prefix与
+> 最后核对：2026-08-03。ARC-LRU v2云端复验绑定clean
+> `02831a5c4eb45b0588a2a0d785e651bfc40ad353`；复验前本地
+> `gzy=origin/gzy=02831a5`。v2实现为`10abfc6`，后续状态、资格修复和README收口依次为
+> `937e9b7`、`bf8f9a4`和`02831a5`，四个提交均已推送。本地`develop=358f48a`、
+> `origin/develop=dd09edc`。已新增连续prefix与
 > 净节省评估、固定alpha选择、heldout布局、修正后的SIEVE/ARC/value-density及
 > prefix-density adapter、完整native reference snapshot物化/重现合同和CLI；旧bounded ARC
 > 的窗口外状态越界已经用新稳定ID`arc-lru-window.v2`修复。相关两文件
 > `103 passed`、全核心严格`200 passed`、module boundaries、repository hygiene、
 > compileall、CLI help及`git diff --check`均通过；独立architect、tester和design复审均为
 > `NO-BLOCK`，结论以§1.26最终记录为准。
-> 本轮未上云、未物化正式Qwen工件、未改生产默认策略，也没有运行原生A/B或形成新性能
-> 结论。旧`e1034f0`窗口实验只保留历史诊断意义，不能作为v2成绩。当前唯一任务是冻结
-> 本地v2证据并等待用户书面Go；若解冻，先做canonical bounded v2两次确定性repeat。
-> goodput、容量搜索、完整消融和最终矩阵
-> 继续冻结。
+> 用户已书面解冻并完成canonical bounded v2两次云端确定性repeat：两遍语义SHA逐字一致、
+> fallback为0，overall/五阶段/六场景source重算一致。普通命中率`59.5304%`、连续前缀
+> 命中率`59.4759%`，与旧v1 bounded完全相同，故没有命中收益；旧v1与v2仍有
+> `9,162 / 49,274`次victim不同。v2离线选择区间总计时相对旧v1单次下降约`89.25%`，
+> 但本轮无cost profile、native snapshot或vLLM原生A/B，不能声称GPU、吞吐、TTFT/E2E或
+> 有效上下文收益。本次证据收口提交推送后，当前唯一任务恢复为冻结工件并等待明确新任务；
+> 下一次实验必须
+> 先补raw cost samples和安全磁盘余量，再比较LRU/v2 bounded/v2 full诊断/Belady。
+> goodput、容量搜索、完整消融和最终矩阵继续冻结。
 >
 > 历史`origin/ljx-policy=732ab7f`曾以merge commit
 > `6e23d966e06875aad7009a76e4e6c59862a8189a`合入。该合并提交的唯一一次
@@ -1535,6 +1539,47 @@ snapshot、吞吐、有效上下文、物理命中或延迟收益。
 cost profile比较LRU/Belady；通过后才允许固定heldout。隐藏状态影响victim、扫描量随完整
 resident/ghost增长、语义不稳定、身份/指标不闭合或旧数字被冒充为v2成绩时立即停止。
 
+## 1.27 2026-08-03 ARC-LRU v2云端确定性复验
+
+用户明确要求执行§1.26预锁定下一步。先将`10abfc6`、`937e9b7`、`bf8f9a4`和`02831a5`
+推送到`origin/gzy`，再于云端新建detached clean worktree
+`/root/proj21-arc-v2-02831a5`。本地`AGENTS.md`和`CLAUDE.md`只作为ignore的执行规范同步到
+云端，二者SHA一致，未进入Git。
+
+固定访问流、容量和几何：
+
+- access SHA `422ace7f2188d8f088d3f26430aa3b6a710361afba48461208a3034be25a688b`；
+- access manifest SHA `330274b47f3b3773d4de05fd67f49b7dc350e50cc42f7a9fc1fda09f7dd6fba8`；
+- trace SHA `90323fa739063b975254ea33830633a7e187e190b2048ca21e14ae975ee6b978`；
+- Qwen3-4B revision `1cfa9a7208912126459214e8b04321603b3df60c`，16 token/block，
+  `2,359,296 bytes/block`；容量`1,073,479,680 bytes`即455块；
+- 策略`arc-lru-window.v2`，mode `logical_production_bounded`，trace role
+  `calibration`，无oracle、无cost profile。
+
+两遍运行都返回0、stderr为空、decision validator通过。第1遍语义SHA为
+`ab6d3bed798261d15ae0c0eab545b6dbfd240281bf2939cfcdc6839b5fe45952`；第2遍用该SHA作为
+expected硬约束并逐字复现。两遍fallback均为0，49,274次决策、普通命中`1,170,416`
+tokens（`59.5304%`）、连续前缀命中`1,169,344`tokens（`59.4759%`）完全一致；source-first
+overall、五阶段和六场景也逐字一致。
+
+旧`arc-byte-aware.v1` bounded与v2逐decision比较有`9,162 / 49,274`次selected victim不同，
+首次分叉在第17,632次决策，但两版overall/phase/scenario命中仍逐字相同。因此v2修正了
+内部ARC轨迹，却没有在本校准负载上形成命中收益。v2两次选择区间总计时平均`5.616 s`，
+旧v1单次为`52.261 s`，描述性下降`89.25%`；P95从`1,106.94 us`降至平均`131.24 us`。
+该数字只属于离线策略选择开销，不能外推为原生vLLM请求延迟或吞吐。
+
+详细身份、SHA、阶段/场景切片和方法见
+[ARC-LRU v2云端确定性复验](analysis/2026-08-03-arc-lru-window-v2-cloud-repeat.md)。原始工件位于
+`/root/autodl-tmp/arc-v2-bounded-calibration-02831a5/{r1,r2}/`。结束时没有活动
+`policy_replay`或vLLM进程；云盘约余`3.9 GB`，旧full决策工件单份约`9.4 GB`，因此按
+停止条件不删除工件、不强行续跑full/LRU/Belady。
+
+本节证据收口提交推送后，当前唯一任务恢复为冻结工件并等待明确新任务。下一实验动作必须
+先取得与当前commit/trace/geometry绑定的raw cost samples，并准备至少约`20 GB`安全余量，
+再按同一身份
+运行LRU、v2 bounded、v2 full诊断和bounded Belady。cost/semantic/source/identity任一不闭合，
+或calibration相对LRU仍无命中/净节省收益，即停止，不进入heldout或原生A/B。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -2057,9 +2102,10 @@ foreign run、binding conflict和失败terminal均为0。该事实闭合本轮sa
 ## 5. 任务演进与当前唯一任务
 
 本节按时间保留历史任务变化；不得把中间段落中的“当前”覆盖后续状态。权威当前任务以
-§1.26和本节末段为准：ARC-LRU有界窗口v2、事件事务和source-first分析器已经完成本地
-验证、提交与独立审计。当前唯一任务是冻结本地证据并等待用户明确决定是否推送或解冻
-canonical v2确定性repeat；本轮不运行云端。8192及所有正式搜索/矩阵继续冻结。
+§1.27和本节末段为准：ARC-LRU有界窗口v2、事件事务和source-first分析器已经完成本地
+验证、提交、独立审计和两遍云端确定性repeat。本次证据收口推送后，当前唯一任务恢复为
+冻结工件并等待明确新任务；下一实验先补cost profile和磁盘余量。8192及所有正式搜索/
+矩阵继续冻结。
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
 的same-boundary fail-closed runner合同及`4f0d647`本地probe候选均已完成。2026-07-24书面
@@ -2231,10 +2277,11 @@ adapter、连续prefix/net评估和native snapshot/reference replay已提交为`
 
 2026-08-02用户明确要求接手并实施ARC full/bounded审计改进。§1.26所列
 `arc-lru-window.v2`、反馈/fallback事务和source-first窗口工件已提交为`10abfc6`，全套
-200项与静态门禁通过，独立architect/tester/design均为`NO-BLOCK`。旧`e1034f0`窗口实验
-对应旧语义，不能作为v2成绩；本轮未上云或重跑数GB工件。当前唯一任务是冻结两个本地
-提交并等待明确推送或实验指令；若实验解冻，先做bounded v2两次相同配置的canonical
-repeat，fallback、semantic SHA或source重算任一失败立即停止，不能跳到heldout或原生A/B。
+200项与静态门禁通过，独立architect/tester/design均为`NO-BLOCK`。四个本地检查点最终
+收口至`02831a5`并已推送。2026-08-03按用户书面Go完成§1.27两遍canonical bounded v2
+repeat：semantic SHA一致、fallback为0且source重算闭合；命中与旧v1 bounded相同，无命中
+收益。本次证据收口推送后，当前唯一任务恢复为冻结工件并等待明确新任务。没有
+cost/native资格时不能跳到heldout或原生A/B。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新有效No-Go clean worktree和工件为
 `/root/proj21-policy-6e23d96`与
@@ -2296,5 +2343,7 @@ oracle本地候选已通过32项聚焦和98项完整核心测试及独立审计�
 - 当前阶段总结：[004-main-dataplane-closeout.md](progress/004-main-dataplane-closeout.md)
 - 策略Stage 1总结：[005-policy-replay-stage1.md](progress/005-policy-replay-stage1.md)
 - 策略Stage 1详细实现：[2026-07-31-policy-stage1-implementation.md](analysis/2026-07-31-policy-stage1-implementation.md)
+- ARC-LRU v2实现：[2026-08-02-arc-lru-window-v2.md](analysis/2026-08-02-arc-lru-window-v2.md)
+- ARC-LRU v2云端复验：[2026-08-03-arc-lru-window-v2-cloud-repeat.md](analysis/2026-08-03-arc-lru-window-v2-cloud-repeat.md)
 - 历史证据状态：[historical-evidence-index.md](analysis/historical-evidence-index.md)
 - 当前执行交接：[2026-07-24-repository-closeout.md](../handoff/gzy/2026-07-24-repository-closeout.md)

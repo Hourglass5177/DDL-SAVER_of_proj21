@@ -5,8 +5,9 @@
 
 2026-07-28至29的34块原始事件对账、逐request/source双账和ghost-clock本地候选仍属当前
 细粒度执行证据，统一见[当前状态](../current-status.md)及
-[canonical handoff](../../handoff/gzy/2026-07-24-repository-closeout.md)。云端A/B未运行，
-因此尚未形成新的稳定性能分析报告。
+[canonical handoff](../../handoff/gzy/2026-07-24-repository-closeout.md)。ARC-LRU v2已完成
+两遍云端逻辑回放确定性复验，但没有cost/native资格；vLLM原生A/B仍未运行，因此尚未形成
+新的正式性能分析报告。
 
 ## 当前详细报告
 
@@ -20,7 +21,8 @@
 | [ljx策略新路线审计](2026-07-29-ljx-policy-route-audit.md) | SIEVE、TinyLFU、LHD、专家混合与离线回放的代码和论文审计 | 方向有条件采纳；生产与原生实验仍为No-Go |
 | [策略回放Stage 0实现](2026-07-29-policy-replay-stage0.md) | 策略无关访问流、oracle隔离、CPU回放、diagnostic decision及source对账 | 本地骨架已实现；current snapshot和原生资格未完成 |
 | [策略Stage 1本地实现](2026-07-31-policy-stage1-implementation.md) | 首轮结果诊断、连续prefix/net评估、heldout、adapter与native snapshot | 本地合同已实现；正式Qwen工件和性能证据未完成 |
-| [ARC-LRU有界窗口v2](2026-08-02-arc-lru-window-v2.md) | 修复旧bounded ARC隐藏状态越界、反馈事务与窗口分析器 | 本地合同已闭合；旧窗口收益不能继承，尚未重跑正式工件 |
+| [ARC-LRU有界窗口v2](2026-08-02-arc-lru-window-v2.md) | 修复旧bounded ARC隐藏状态越界、反馈事务与窗口分析器 | 本地合同已闭合；旧窗口收益不能继承，云端v2证据见后条 |
+| [ARC-LRU v2云端确定性复验](2026-08-03-arc-lru-window-v2-cloud-repeat.md) | 两遍canonical bounded回放、source重算、旧v1逐decision和选择计时对账 | 语义稳定且fallback为0；命中无提升，无cost/native资格 |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则

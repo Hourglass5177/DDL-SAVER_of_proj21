@@ -21,13 +21,19 @@ module boundaries、repository hygiene、compileall、CLI help、git diff --chec
 独立architect/tester/design：NO-BLOCK
 ```
 
-没有运行云端、Qwen正式物化、cost比较、heldout、native snapshot或原生A/B。旧v1窗口实验
-数字不能作为v2成绩。详细证据见
-[实现与审计](../analysis/2026-08-02-arc-lru-window-v2.md)。
+2026-08-03在clean `02831a5`上完成canonical calibration的bounded v2两遍确定性回放：
+两遍`decision_semantic_sha256=ab6d3bed...45952`，fallback均为0，overall、五阶段和六场景
+source重算逐字一致。普通命中率`59.5304%`、连续前缀命中率`59.4759%`，与旧v1 bounded
+逐字相同，因此没有命中收益。旧v1与v2仍有`9,162 / 49,274`次victim不同；v2两次离线
+选择区间总计时平均`5.616 s`，较旧v1单次`52.261 s`低`89.25%`，但这不是原生vLLM性能。
+
+本轮没有cost profile、heldout、native snapshot或原生A/B。旧v1窗口收益不能作为v2成绩。
+详细证据见[实现与审计](../analysis/2026-08-02-arc-lru-window-v2.md)和
+[云端确定性复验](../analysis/2026-08-03-arc-lru-window-v2-cloud-repeat.md)。
 
 ## 下一步
 
-当前冻结本地证据。后续明确Go后，先在canonical calibration对v2 bounded做两次确定性
-repeat并要求fallback为0，再加载同一cost profile比较LRU和bounded Belady；通过后才进入
-固定heldout。任何隐藏状态越界、复杂度增长、语义不稳定、source对账或资格门禁失败立即
-停止，生产策略和原生A/B继续冻结。
+当前冻结两遍云端逻辑工件。下一步先补与当前身份绑定的raw cost samples和安全磁盘余量，
+再在同一commit/trace下比较LRU、v2 bounded、v2 full诊断和bounded Belady；通过后才进入
+固定heldout。任何隐藏状态越界、复杂度增长、语义不稳定、source/cost对账或资格门禁失败
+立即停止，生产策略和原生A/B继续冻结。
