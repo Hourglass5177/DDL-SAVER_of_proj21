@@ -10,10 +10,8 @@ DDL-SAVER是2026年全国大学生计算机系统能力大赛操作系统设计�
 **成员：** 高致远、沈茜琳、李金轩
 
 当前代码能力、证据边界、唯一任务和停止条件统一以
-[当前状态](docs/current-status.md)为准。当前`gzy@9ecc76a`之上的未提交本地Stage 1实现
-已经闭合连续prefix/net评估、固定heldout、修正后的离线策略adapter及native reference
-snapshot/replay；全核心严格200项通过。正式Qwen工件、生产新策略和原生A/B均未运行，
-正式性能准入仍为No-Go。
+[当前状态](docs/current-status.md)为准。README不内嵌commit、工作树、测试数字或当前任务，
+避免静态介绍覆盖后续代码与原始工件事实；正式性能准入也只按当前状态和对应证据判断。
 
 ## 1. 项目目标
 
