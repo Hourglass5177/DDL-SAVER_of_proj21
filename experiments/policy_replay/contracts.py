@@ -1562,9 +1562,12 @@ def validate_policy_window_comparison(report: Mapping[str, Any]) -> None:
     if (
         not qualification["same_authority"]
         or not qualification["cross_mode_diagnostic"]
+        or qualification["cost_available"]
         or qualification["native_claim_eligible"]
     ):
-        raise ContractError("cross-mode window comparison cannot qualify a native claim")
+        raise ContractError(
+            "cross-mode window comparison cannot qualify cost or a native claim"
+        )
     warnings = report["warnings"]
     if not isinstance(warnings, list) or not all(
         isinstance(value, str) and value for value in warnings

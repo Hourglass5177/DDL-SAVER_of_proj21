@@ -1522,6 +1522,8 @@ prefix、Belady普通命中上界、native mapping/state digest或selected→app
 repository hygiene、compileall、CLI help和`git diff --check`通过。独立architect确认有界
 复杂度、反馈事务、fallback和legacy兼容`NO-BLOCK`；独立tester复跑103项并核对200收集项，
 对source-first重算给出`NO-BLOCK`；独立design确认合同、CLI、schema和文档一致。
+最终独立auditor另发现window comparison的独立validator允许事后把`cost_available`改为true；
+当前已强制跨mode窗口诊断的成本资格恒为false并补篡改负例，该阻断已关闭。
 
 详细证据见[ARC-LRU有界窗口v2实现与审计](analysis/2026-08-02-arc-lru-window-v2.md)及
 [阶段报告](progress/006-arc-lru-window-v2.md)。旧`e1034f0`的bounded/full数字对应旧语义，

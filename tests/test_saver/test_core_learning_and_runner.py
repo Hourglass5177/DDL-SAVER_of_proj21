@@ -1988,6 +1988,10 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         "semantic_stable": True,
         "native_claim_eligible": False,
     }
+    forged_cost_qualification = copy.deepcopy(window_comparison)
+    forged_cost_qualification["qualification"]["cost_available"] = True
+    with pytest.raises(ContractError, match="cannot qualify cost"):
+        validate_policy_window_comparison(forged_cost_qualification)
     tampered_full_path = tmp_path / "tampered-full-lru-decisions.jsonl"
     tampered_full_rows = copy.deepcopy(list(full_baseline_replay.decision_rows))
     tampered_full_rows[0]["reason"] = "tampered"

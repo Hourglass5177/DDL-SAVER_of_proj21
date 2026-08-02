@@ -2620,6 +2620,9 @@ git diff --check：passed
 architect/tester/design：NO-BLOCK
 ```
 
+最终独立auditor发现并推动关闭一项claim gate：window comparison独立validator现强制
+`cost_available=false`，手工把无raw cost输入的诊断改成有成本资格会被拒绝。
+
 ### 当前任务和停止条件
 
 旧`e1034f0`的`bounded +5.7064 pp continuous prefix`对应合同不合规旧语义，只保留历史
