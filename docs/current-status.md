@@ -1,8 +1,9 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-08-03。ARC-LRU v2云端复验绑定clean
-> `02831a5c4eb45b0588a2a0d785e651bfc40ad353`；复验前本地
-> `gzy=origin/gzy=02831a5`。v2实现为`10abfc6`，后续状态、资格修复和README收口依次为
+> 最后核对：2026-08-03。本轮文档修改前本地
+> `gzy=origin/gzy=40964acb62c71fdaf5a24d2bc15e28bde5fd7722`且clean；云端实验绑定
+> detached clean `02831a5c4eb45b0588a2a0d785e651bfc40ad353`。v2实现为`10abfc6`，
+> 后续状态、资格修复和README收口依次为
 > `937e9b7`、`bf8f9a4`和`02831a5`，四个提交均已推送。本地`develop=358f48a`、
 > `origin/develop=dd09edc`。已新增连续prefix与
 > 净节省评估、固定alpha选择、heldout布局、修正后的SIEVE/ARC/value-density及
@@ -11,15 +12,18 @@
 > `103 passed`、全核心严格`200 passed`、module boundaries、repository hygiene、
 > compileall、CLI help及`git diff --check`均通过；独立architect、tester和design复审均为
 > `NO-BLOCK`，结论以§1.26最终记录为准。
-> 用户已书面解冻并完成canonical bounded v2两次云端确定性repeat：两遍语义SHA逐字一致、
-> fallback为0，overall/五阶段/六场景source重算一致。普通命中率`59.5304%`、连续前缀
-> 命中率`59.4759%`，与旧v1 bounded完全相同，故没有命中收益；旧v1与v2仍有
-> `9,162 / 49,274`次victim不同。v2离线选择区间总计时相对旧v1单次下降约`89.25%`，
-> 但本轮无cost profile、native snapshot或vLLM原生A/B，不能声称GPU、吞吐、TTFT/E2E或
-> 有效上下文收益。本次证据收口提交推送后，当前唯一任务恢复为冻结工件并等待明确新任务；
-> 下一次实验必须
-> 先补raw cost samples和安全磁盘余量，再比较LRU/v2 bounded/v2 full诊断/Belady。
-> goodput、容量搜索、完整消融和最终矩阵继续冻结。
+> 用户随后明确要求继续预锁定实验。本轮已取得与相同Qwen3-4B/geometry绑定的raw原生成本
+> 样本，并在同一访问流和455块容量下分别两遍运行LRU、v2 bounded、v2 full诊断和
+> bounded Belady。v2 bounded相对LRU普通/连续命中仅`+0.0871/+0.0326 pp`，选择区间
+> 累计多`4.8325 s`；估算净节省`66.9352 s`，低于LRU的`71.7281 s`共`6.682%`。
+> 因calibration净收益门禁失败，v2当前路线No-Go，不进入heldout或原生A/B。bounded相对
+> full连续命中高`5.7064 pp`且选择少约`59.000 s`；这只说明在本次prefix-chain跨模式诊断
+> 中bounded的命中和选择elapsed均优于full。bounded Belady相对v2的continuous观测差为
+> `+1.0734 pp`，不是硬上界；可证明的ordinary命中上界差为`22,240 tokens / 1.1312 pp`。
+> 本轮没有current-SAVER native snapshot、vLLM策略A/B、吞吐、TTFT/E2E或有效上下文收益。
+> 大decision trace在报告和SHA闭合后精确删除，云盘可用空间由约`28 GB`升至`41 GB`；
+> canonical access/oracle、原生成本raw、manifest、evaluation和窗口摘要均保留。当前唯一
+> 任务恢复为冻结证据并等待明确新任务；goodput、容量搜索、完整消融和最终矩阵继续冻结。
 >
 > 历史`origin/ljx-policy=732ab7f`曾以merge commit
 > `6e23d966e06875aad7009a76e4e6c59862a8189a`合入。该合并提交的唯一一次
@@ -1580,6 +1584,55 @@ overall、五阶段和六场景也逐字一致。
 运行LRU、v2 bounded、v2 full诊断和bounded Belady。cost/semantic/source/identity任一不闭合，
 或calibration相对LRU仍无命中/净节省收益，即停止，不进入heldout或原生A/B。
 
+## 1.28 2026-08-03 LRU、v2 bounded/full和Belady成本校准
+
+用户明确要求继续§1.27预锁定下一步。云端仍使用detached clean
+`/root/proj21-arc-v2-02831a5`，没有触碰原有脏工作树。先在同一RTX 4090、Qwen3-4B
+revision和4096-token低压力trace上取得真实动作事件；5个recompute、9个CPU load、2个
+SSD load和89个SSD store样本经来源清单绑定，成本profile SHA为
+`f24450220054d26ed7dc18da601a459efc969e278835ec5021b62959b655ecf3`。当前净节省公式只使用
+recompute P50、CPU load P50和策略选择区间elapsed；SSD样本不进入该公式，2个SSD load
+样本也不足以声明稳定SSD时延。
+
+四组共用§1.27的access/trace/geometry和`1,073,479,680 bytes`容量，各运行两遍并以第一遍
+语义SHA硬约束第二遍，fallback均为0，decision/run/evaluation validator与source重算闭合：
+
+| 策略 | 普通命中率 | 连续前缀命中率 | 选择累计elapsed | 估算净节省 |
+|---|---:|---:|---:|---:|
+| LRU bounded | 59.4434% | 59.4434% | 0.5256 s | 71.7281 s |
+| v2 bounded（64） | 59.5304% | 59.4759% | 5.3581 s | 66.9352 s |
+| v2 full（455，诊断） | 57.1257% | 53.7695% | 64.3578 s | 0.9994 s |
+| bounded Belady oracle | 60.6071% | 60.5493% | 2.6559 s | 70.9421 s |
+
+v2 bounded相对LRU仅多`1,712`个普通和`640`个连续命中tokens，选择累计elapsed却多
+`4.8325 s`，估算净节省少`4.7929 s`（`-6.682%`）。因此连续前缀门禁勉强为正，但
+`net_prefix_saved_above_lru`明确为false；按合同在calibration停止，不生成heldout、不运行
+原生A/B。这里的净节省是离线成本代理，不是原生GPU或请求性能结论。
+
+full/bounded source-first比较另使用相同diagnostic role的bounded副本闭合authority。两组从
+`event_seq=2657`分叉，48,746个共同决策中48,195个（98.87%）选择不同victim；bounded
+所有49,274次选择都截断为64候选，full所有52,229次选择都查看455块。bounded相对full
+普通/连续命中为`+2.4048/+5.7064 pp`，选择累计少约`59.000 s`，五阶段和六场景的连续
+命中均更高。窗口比较合同仍固定为跨模式诊断、无成本/原生claim资格。
+
+bounded Belady相对v2普通/连续命中观测差为`+1.0767/+1.0734 pp`；continuous差只作诊断，
+不是硬上界。合同可证明的是v2连续命中距离Belady普通命中上界还有
+`22,240 tokens / 1.1312 pp`。这说明64候选内仍有未来复用预测空间；Belady读取未来，
+不可部署，也不代表SAVER在线Ghost+FTRL。
+
+完整证据见
+[LRU、ARC-LRU v2与Belady校准对比](analysis/2026-08-03-policy-calibration-lru-arc-v2-belady.md)。
+云端工件根为`/root/autodl-tmp/arc-policy-calibration-02831a5/`。窗口报告SHA分别为
+`0c926113...a0b32`和`43c9ee43...c3bec`，对应validator通过。source报告和SHA闭合后删除
+五份可再生decision JSONL及临时成本trace，共约`13.97 GB`；保留canonical access/oracle、
+原生raw成本、cost profile、manifest、evaluation和窗口报告。工件根由约`14 GB`降至
+`46 MB`，数据盘可用空间由约`28 GB`升至`41 GB`，结束时无活动policy replay、vLLM或GPU
+计算进程。
+
+当前唯一任务恢复为冻结本轮证据并等待明确指令。当前v2 bounded不追加seed/rate、heldout
+或原生A/B；下一结构候选必须先在相同calibration上同时超过LRU的连续前缀命中和估算净节省。
+未经新的书面Go，不实现生产默认策略，不启动goodput、容量搜索、完整消融或最终矩阵。
+
 ## 2. 当前架构
 
 唯一主数据面是`saver-offload`：
@@ -2102,10 +2155,10 @@ foreign run、binding conflict和失败terminal均为0。该事实闭合本轮sa
 ## 5. 任务演进与当前唯一任务
 
 本节按时间保留历史任务变化；不得把中间段落中的“当前”覆盖后续状态。权威当前任务以
-§1.27和本节末段为准：ARC-LRU有界窗口v2、事件事务和source-first分析器已经完成本地
-验证、提交、独立审计和两遍云端确定性repeat。本次证据收口推送后，当前唯一任务恢复为
-冻结工件并等待明确新任务；下一实验先补cost profile和磁盘余量。8192及所有正式搜索/
-矩阵继续冻结。
+§1.28和本节末段为准：ARC-LRU有界窗口v2、事件事务和source-first分析器已经完成本地
+验证、两遍确定性repeat、raw cost profile及LRU/full/Belady校准比较。v2 bounded因估算
+净节省低于LRU `6.682%`在calibration停止；当前唯一任务恢复为冻结工件并等待明确新任务。
+heldout、原生A/B、8192及所有正式搜索/矩阵继续冻结。
 
 本地v3、persistence fail-closed修复、`db87c70`原生合并资格、最小online/LRU校准、正式point
 的same-boundary fail-closed runner合同及`4f0d647`本地probe候选均已完成。2026-07-24书面
@@ -2280,8 +2333,9 @@ adapter、连续prefix/net评估和native snapshot/reference replay已提交为`
 200项与静态门禁通过，独立architect/tester/design均为`NO-BLOCK`。四个本地检查点最终
 收口至`02831a5`并已推送。2026-08-03按用户书面Go完成§1.27两遍canonical bounded v2
 repeat：semantic SHA一致、fallback为0且source重算闭合；命中与旧v1 bounded相同，无命中
-收益。本次证据收口推送后，当前唯一任务恢复为冻结工件并等待明确新任务。没有
-cost/native资格时不能跳到heldout或原生A/B。
+收益。用户随后继续解冻§1.28成本校准：同一身份下LRU、v2 bounded/full和bounded Belady
+均两遍确定，v2 bounded命中微升但净节省低LRU `6.682%`，故calibration No-Go。当前唯一
+任务恢复为冻结证据并等待明确新任务；不能跳到heldout或原生A/B。
 
 云端原工作树仍在`5a1727a`且有未知修改，未覆盖；最新有效No-Go clean worktree和工件为
 `/root/proj21-policy-6e23d96`与

@@ -6,8 +6,8 @@
 2026-07-28至29的34块原始事件对账、逐request/source双账和ghost-clock本地候选仍属当前
 细粒度执行证据，统一见[当前状态](../current-status.md)及
 [canonical handoff](../../handoff/gzy/2026-07-24-repository-closeout.md)。ARC-LRU v2已完成
-两遍云端逻辑回放确定性复验，但没有cost/native资格；vLLM原生A/B仍未运行，因此尚未形成
-新的正式性能分析报告。
+两遍确定性复验及LRU/full/Belady成本校准对比；bounded命中略高于LRU但净节省低
+`6.682%`，已在calibration停止。vLLM原生A/B仍未运行。
 
 ## 当前详细报告
 
@@ -23,6 +23,7 @@
 | [策略Stage 1本地实现](2026-07-31-policy-stage1-implementation.md) | 首轮结果诊断、连续prefix/net评估、heldout、adapter与native snapshot | 本地合同已实现；正式Qwen工件和性能证据未完成 |
 | [ARC-LRU有界窗口v2](2026-08-02-arc-lru-window-v2.md) | 修复旧bounded ARC隐藏状态越界、反馈事务与窗口分析器 | 本地合同已闭合；旧窗口收益不能继承，云端v2证据见后条 |
 | [ARC-LRU v2云端确定性复验](2026-08-03-arc-lru-window-v2-cloud-repeat.md) | 两遍canonical bounded回放、source重算、旧v1逐decision和选择计时对账 | 语义稳定且fallback为0；命中无提升，无cost/native资格 |
+| [LRU、ARC-LRU v2与Belady校准对比](2026-08-03-policy-calibration-lru-arc-v2-belady.md) | 原生成本画像、四组两遍回放、full/bounded source-first消融及空间收口 | v2 bounded命中微升但净节省低于LRU；calibration No-Go |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则

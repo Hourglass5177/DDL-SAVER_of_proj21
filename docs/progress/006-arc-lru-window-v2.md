@@ -27,13 +27,22 @@ source重算逐字一致。普通命中率`59.5304%`、连续前缀命中率`59.
 逐字相同，因此没有命中收益。旧v1与v2仍有`9,162 / 49,274`次victim不同；v2两次离线
 选择区间总计时平均`5.616 s`，较旧v1单次`52.261 s`低`89.25%`，但这不是原生vLLM性能。
 
-本轮没有cost profile、heldout、native snapshot或原生A/B。旧v1窗口收益不能作为v2成绩。
-详细证据见[实现与审计](../analysis/2026-08-02-arc-lru-window-v2.md)和
-[云端确定性复验](../analysis/2026-08-03-arc-lru-window-v2-cloud-repeat.md)。
+随后在同一commit、访问流、容量和geometry下补齐原生动作成本画像，并分别两遍运行LRU、
+v2 bounded、v2 full诊断和bounded Belady。v2 bounded连续前缀命中相对LRU仅
+`+640 tokens`（`+0.0326 pp`），选择区间累计耗时却多`4.8325 s`；估算净节省
+`66.9352 s`，比LRU的`71.7281 s`低`6.682%`。因此calibration成本门禁No-Go，不进入
+heldout或原生A/B。
+
+v2 bounded相对full的连续前缀命中高`5.7064 pp`，且选择区间少约`59.000 s`；这只说明
+本次prefix-chain跨模式诊断中bounded的命中和选择elapsed均优于full。bounded Belady相对
+v2的continuous观测差为`+1.0734 pp`，不是硬上界；可证明的ordinary命中上界差为
+`22,240 tokens / 1.1312 pp`。详细证据见[实现与审计](../analysis/2026-08-02-arc-lru-window-v2.md)、
+[云端确定性复验](../analysis/2026-08-03-arc-lru-window-v2-cloud-repeat.md)和
+[四策略校准对比](../analysis/2026-08-03-policy-calibration-lru-arc-v2-belady.md)。
 
 ## 下一步
 
-当前冻结两遍云端逻辑工件。下一步先补与当前身份绑定的raw cost samples和安全磁盘余量，
-再在同一commit/trace下比较LRU、v2 bounded、v2 full诊断和bounded Belady；通过后才进入
-固定heldout。任何隐藏状态越界、复杂度增长、语义不稳定、source/cost对账或资格门禁失败
-立即停止，生产策略和原生A/B继续冻结。
+当前冻结校准证据，v2 bounded路线不追加heldout或原生A/B。若获得新的明确Go，下一结构
+候选应在64块LRU窗口内同时降低选择成本并提高连续前缀命中；必须先在同一calibration同时
+超过LRU的连续前缀命中和估算净节省，才允许进入固定heldout。生产策略、goodput、容量搜索、
+完整消融和最终矩阵继续冻结。
