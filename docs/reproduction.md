@@ -244,6 +244,7 @@ Stage 1先在CPU逻辑访问流上评价策略，不启动vLLM：
 ```bash
 python -m experiments.policy_replay replay --help
 python -m experiments.policy_replay analyze --help
+python -m experiments.policy_replay compare-windows --help
 python -m experiments.policy_replay select-alpha --help
 python -m experiments.policy_replay compare --help
 python -m experiments.policy_replay materialize-snapshot --help
@@ -251,8 +252,9 @@ python -m experiments.policy_replay reference-replay --help
 ```
 
 正式顺序是canonical calibration选择alpha 1/2/3、固定heldout比较，再补齐native
-revision/content authority后做LRU/current原生snapshot逐decision重现。所有run必须绑定
-相同access/cost/model/geometry/capacity/mode，
+revision/content authority后做LRU/current原生snapshot逐decision重现。所有正式资格run必须
+绑定相同access/cost/model/geometry/capacity/mode；`compare-windows`是明确标记且永不产生
+原生资格的跨mode窗口诊断例外，
 heldout禁止调参。普通hit只作诊断；主门禁使用从token 0开始的continuous usable prefix和
 扣除CPU→GPU load与decision CPU后的净节省。snapshot只接受raw native事件，不能用手写
 normalized事件；当前位置联结没有token-derived native hash证明，固定不具原生A/B资格。

@@ -20,6 +20,7 @@
 | [ljx策略新路线审计](2026-07-29-ljx-policy-route-audit.md) | SIEVE、TinyLFU、LHD、专家混合与离线回放的代码和论文审计 | 方向有条件采纳；生产与原生实验仍为No-Go |
 | [策略回放Stage 0实现](2026-07-29-policy-replay-stage0.md) | 策略无关访问流、oracle隔离、CPU回放、diagnostic decision及source对账 | 本地骨架已实现；current snapshot和原生资格未完成 |
 | [策略Stage 1本地实现](2026-07-31-policy-stage1-implementation.md) | 首轮结果诊断、连续prefix/net评估、heldout、adapter与native snapshot | 本地合同已实现；正式Qwen工件和性能证据未完成 |
+| [ARC-LRU有界窗口v2](2026-08-02-arc-lru-window-v2.md) | 修复旧bounded ARC隐藏状态越界、反馈事务与窗口分析器 | 本地合同已闭合；旧窗口收益不能继承，尚未重跑正式工件 |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则

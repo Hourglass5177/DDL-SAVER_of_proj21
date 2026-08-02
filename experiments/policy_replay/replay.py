@@ -106,6 +106,8 @@ class EvictionContext:
     decision_seq: int
     event_seq: int
     required_free_bytes: int
+    capacity_bytes: int
+    replay_mode: str
     resident_set_hash: str
     candidates: tuple[ResidentCandidate, ...]
     candidate_window_truncated: bool
@@ -380,6 +382,7 @@ def reconstruct_eviction_context(
     *,
     event: AccessEvent,
     required_free_bytes: int,
+    capacity_bytes: int,
     replay_mode: str,
     decision_seq: int,
 ) -> tuple[EvictionContext, list[_ResidentBlock]]:
@@ -423,6 +426,8 @@ def reconstruct_eviction_context(
             decision_seq=decision_seq,
             event_seq=event.event_seq,
             required_free_bytes=required_free_bytes,
+            capacity_bytes=capacity_bytes,
+            replay_mode=replay_mode,
             resident_set_hash=_resident_hash(resident),
             candidates=candidates,
             candidate_window_truncated=truncated,
@@ -492,6 +497,7 @@ def replay_access_stream(
                 resident,
                 event=event,
                 required_free_bytes=required_free_bytes,
+                capacity_bytes=config.capacity_bytes,
                 replay_mode=config.mode,
                 decision_seq=decision_seq,
             )

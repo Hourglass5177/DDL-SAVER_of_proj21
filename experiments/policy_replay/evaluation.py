@@ -266,6 +266,7 @@ def _reconstruct_hits(
                     resident,
                     event=event,
                     required_free_bytes=required_free,
+                    capacity_bytes=capacity_bytes,
                     replay_mode=replay_mode,
                     decision_seq=len(consumed_decisions),
                 )
@@ -692,6 +693,7 @@ def _assert_run_reproduces_from_sources(
             uses_cost = policy_id not in {
                 "sieve-exact.v1",
                 "arc-byte-aware.v1",
+                "arc-lru-window.v2",
             }
             policy = create_policy(
                 policy_id,

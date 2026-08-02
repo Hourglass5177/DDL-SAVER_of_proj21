@@ -97,6 +97,29 @@ python -m experiments.policy_replay analyze \
   --output /path/policy-replay/lru/evaluation.json
 ```
 
+ARC候选使用稳定ID`arc-lru-window.v2`（`--policy arc`只是该ID的短别名）。历史
+`arc-byte-aware.v1`保留原有full/bounded回放兼容性用于复核旧工件，但不得再作为新实验的
+bounded候选。需要解释
+同一策略的窗口影响时，先分别生成并分析full/bounded run，再流式生成只读诊断：
+
+```bash
+python -m experiments.policy_replay compare-windows \
+  --access /path/access-stream.jsonl \
+  --access-manifest /path/access-stream.manifest.json \
+  --bounded-decision-trace /path/arc-bounded/decision-trace.jsonl \
+  --bounded-run-manifest /path/arc-bounded/run-manifest.json \
+  --bounded-evaluation /path/arc-bounded/evaluation.json \
+  --full-decision-trace /path/arc-full/decision-trace.jsonl \
+  --full-run-manifest /path/arc-full/run-manifest.json \
+  --full-evaluation /path/arc-full/evaluation.json \
+  --output-dir /path/arc-window-diagnostic
+```
+
+该命令从access和decision原始工件重建两侧resident、普通命中和连续前缀命中，并校验模型、
+geometry、容量、commit、adapter source/config及文件SHA；evaluation汇总必须与重算完全一致。
+命令没有raw cost samples输入，因此成本资格固定为false；输出永远是跨mode诊断，不能把
+`native_claim_eligible=false`改成正式资格。
+
 Belady必须显式提供独立oracle文件；普通policy对象拿不到oracle或analysis metadata。
 `current-saver`仍不能从logical stream滚动重建；原生重现只走
 `materialize-snapshot --raw-events`和`reference-replay`。物理对账只能使用
@@ -105,7 +128,7 @@ request/position/group；CLI不接受可手写绕过authority的normalized事件
 跨run、dirty/commit/model身份、prepared-only、组不完整、source/flight冲突或unknown
 logical映射都会使门禁失败。
 
-固定校准顺序为LRU、bounded Belady、SIEVE、ARC、value-density v2及prefix-density v3的
+固定校准顺序为LRU、bounded Belady、SIEVE、ARC-LRU-window v2、value-density v2及prefix-density v3的
 alpha `{1,2,3}`。alpha只用canonical calibration选择：
 
 ```bash

@@ -22,6 +22,8 @@ expert mixer不在v1实现范围。
 | `saver.policy-eval-run.v1` | 一次回放的代码、trace、geometry、策略和成本身份 | 否；只作 provenance |
 | `saver.policy-evaluation.v1` | 普通命中、连续前缀、决策开销和净收益 | 否；只作事后分析 |
 | `saver.policy-comparison.v1` | candidate相对LRU与bounded Belady的门禁 | 否 |
+| `saver.policy-window-analysis.v1` | 同策略full/bounded决策逐事件流式对齐 | 否；只作跨mode诊断 |
+| `saver.policy-window-comparison.v1` | full/bounded命中、阶段和场景差值 | 否；不能产生正式资格 |
 | `saver.policy-alpha-selection.v1` | calibration上固定alpha网格的单次选择 | 否 |
 | `saver.native-reference-snapshot.v1` | 每个原生decision的独立完整快照 | 只供reference replay |
 
@@ -115,7 +117,7 @@ projection，失败feedback、异常或LRU fallback必须清除pending且不得�
 
 `EvictionContext`至少包含：
 
-- `decision_seq/logical_step`、mode和required bytes/count；
+- `decision_seq/logical_step`、明确`replay_mode`、完整容量和required bytes/count；
 - 决策前resident hash；
 - 按确定tie-break排序的候选；
 - 每候选logical key、bytes和当时可观测信号；
@@ -133,6 +135,11 @@ projection，失败feedback、异常或LRU fallback必须清除pending且不得�
 后才发`eviction_success`；后续同logical key真实access才可产生ghost recall。失败或
 resource-skipped不产生resident、命中或正反馈。
 
+回退LRU时策略只能同步真实resident变化：实际victim从shadow resident删除，新插入对象按
+冷T1处理；不得把回退victim写入ARC ghost、不得提交暂态`p`或把本次ghost recall当作成功
+学习。成功eviction后若后续insert失败，已经发生的resident删除保留，但暂态`p`和incoming
+学习不提交。
+
 ## 5. 回放模式
 
 同一access stream支持：
@@ -149,6 +156,26 @@ resource-skipped不产生resident、命中或正反馈。
    - 不把一侧运行的后续resident/source当成另一策略的滚动反事实。
 
 所有结果必须携带mode，禁止跨mode合并统计。
+
+`arc-byte-aware.v1`冻结为历史实现，并保留原有full/bounded回放语义以便复核既有工件；新实验
+不得再把它当作推荐bounded候选。稳定别名`arc`从v2起指向`arc-lru-window.v2`。新版在
+bounded模式中只单遍分类
+`EvictionContext.candidates`，按窗口LRU顺序形成T1/T2分区，并把成功反馈维护的ARC目标
+`p_bytes`按`window_bytes/capacity_bytes`投影为窗口目标。窗口外T1/T2对象的身份、顺序和
+人口分布不得改变同一窗口、同一`p/capacity`下的victim；B1/B2只以增量字节摘要计算本次
+incoming ghost待成功插入后提交的下一决策`p`，不得反向改变本次bounded victim。选择阶段
+时间和临时空间均为`O(window)`，完整T1/T2/B1/B2
+字节、计数和fingerprint只在反馈阶段增量维护；bounded state digest不得枚举或编码隐藏ID。
+full模式仍可执行完整ARC诊断，但不具可部署复杂度含义。
+
+`compare-windows`从canonical access stream重新构造两侧resident和命中，逐行完整校验并读取
+两份decision trace，同时核对run/evaluation/文件SHA，不把数GB decision轨迹整体载入内存。
+evaluation中的命中汇总必须与原始访问/决策重算结果逐字一致。输出`window-analysis.json`和
+`comparison-summary.json`；前者记录首次分叉、
+共有/独有决策、victim差异、窗口和reason分布，后者记录overall/phase/scenario命中差值。
+该命令不接收raw cost samples，因此固定`cost_available=false`、
+`cross_mode_diagnostic=true`和`native_claim_eligible=false`；即使命中更高且语义稳定，也不能
+替代同mode的LRU/Belady正式门禁。
 
 当前实现开放前两种滚动回放，并提供raw native telemetry到`reference_snapshot`的严格
 materializer及独立replay。没有clean process identity、reviewed geometry、

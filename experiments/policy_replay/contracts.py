@@ -24,6 +24,8 @@ PHYSICAL_RECONCILIATION_SCHEMA_VERSION = "saver.policy-physical-reconciliation.v
 POLICY_EVAL_RUN_SCHEMA_VERSION = "saver.policy-eval-run.v1"
 POLICY_EVALUATION_SCHEMA_VERSION = "saver.policy-evaluation.v1"
 POLICY_COMPARISON_SCHEMA_VERSION = "saver.policy-comparison.v1"
+POLICY_WINDOW_ANALYSIS_SCHEMA_VERSION = "saver.policy-window-analysis.v1"
+POLICY_WINDOW_COMPARISON_SCHEMA_VERSION = "saver.policy-window-comparison.v1"
 POLICY_ALPHA_SELECTION_SCHEMA_VERSION = "saver.policy-alpha-selection.v1"
 NATIVE_REFERENCE_SNAPSHOT_SCHEMA_VERSION = "saver.native-reference-snapshot.v1"
 POLICY_HELDOUT_MODEL_ID = "Qwen/Qwen3-4B"
@@ -276,6 +278,30 @@ JSON_SCHEMAS: dict[str, dict[str, Any]] = {
             "identity",
             "deltas",
             "gates",
+            "warnings",
+        ],
+        "additionalProperties": False,
+    },
+    POLICY_WINDOW_ANALYSIS_SCHEMA_VERSION: {
+        "type": "object",
+        "required": [
+            "schema_version",
+            "identity",
+            "decision_alignment",
+            "bounded",
+            "full",
+        ],
+        "additionalProperties": False,
+    },
+    POLICY_WINDOW_COMPARISON_SCHEMA_VERSION: {
+        "type": "object",
+        "required": [
+            "schema_version",
+            "identity",
+            "overall",
+            "by_phase",
+            "by_scenario",
+            "qualification",
             "warnings",
         ],
         "additionalProperties": False,
@@ -1262,6 +1288,288 @@ def validate_policy_comparison(report: Mapping[str, Any]) -> None:
     warnings = report["warnings"]
     if not isinstance(warnings, list) or not all(isinstance(value, str) and value for value in warnings):
         raise ContractError("policy comparison warnings must be non-empty strings")
+
+
+def _validate_window_mode_stats(value: Any, label: str) -> None:
+    value = _require_object(value, label)
+    expected = {
+        "decision_count",
+        "candidate_count_min",
+        "candidate_count_max",
+        "truncated_decision_count",
+        "fallback_count",
+        "reason_counts",
+    }
+    if set(value) != expected:
+        raise ContractError(f"{label} has invalid fields")
+    decision_count = _require_int(value["decision_count"], f"{label} decision_count")
+    for field in ("truncated_decision_count", "fallback_count"):
+        count = _require_int(value[field], f"{label} {field}")
+        if count > decision_count:
+            raise ContractError(f"{label} {field} exceeds decision_count")
+    minimum = value["candidate_count_min"]
+    maximum = value["candidate_count_max"]
+    if decision_count == 0:
+        if minimum is not None or maximum is not None:
+            raise ContractError(f"{label} empty candidate counts must be null")
+    else:
+        minimum = _require_int(minimum, f"{label} candidate_count_min", minimum=1)
+        maximum = _require_int(maximum, f"{label} candidate_count_max", minimum=1)
+        if minimum > maximum:
+            raise ContractError(f"{label} candidate count range is inverted")
+    reasons = _require_object(value["reason_counts"], f"{label} reason_counts")
+    reason_total = 0
+    for reason, count in reasons.items():
+        _require_string(reason, f"{label} reason")
+        reason_total += _require_int(count, f"{label} reason count", minimum=1)
+    if reason_total != decision_count:
+        raise ContractError(f"{label} reason counts do not close")
+
+
+def validate_policy_window_analysis(report: Mapping[str, Any]) -> None:
+    report = _require_object(report, "policy window analysis")
+    _require_schema(
+        report,
+        POLICY_WINDOW_ANALYSIS_SCHEMA_VERSION,
+        "policy window analysis",
+    )
+    required = set(JSON_SCHEMAS[POLICY_WINDOW_ANALYSIS_SCHEMA_VERSION]["required"])
+    _assert_exact_keys(
+        report,
+        required=required,
+        allowed=required,
+        label="policy window analysis",
+    )
+    identity = _require_object(report["identity"], "policy window analysis identity")
+    expected_identity = {
+        "access_stream_sha256",
+        "bounded_decision_trace_sha256",
+        "full_decision_trace_sha256",
+        "bounded_evaluation_sha256",
+        "full_evaluation_sha256",
+        "bounded_run_manifest_sha256",
+        "full_run_manifest_sha256",
+        "geometry_sha256",
+        "policy_id",
+        "repository_commit",
+        "capacity_bytes",
+        "bounded_mode",
+        "full_mode",
+    }
+    if set(identity) != expected_identity:
+        raise ContractError("policy window analysis identity has invalid fields")
+    for field in (
+        "access_stream_sha256",
+        "bounded_decision_trace_sha256",
+        "full_decision_trace_sha256",
+        "bounded_evaluation_sha256",
+        "full_evaluation_sha256",
+        "bounded_run_manifest_sha256",
+        "full_run_manifest_sha256",
+        "geometry_sha256",
+    ):
+        _require_sha256(identity[field], f"policy window analysis identity {field}")
+    for field in ("policy_id", "repository_commit"):
+        _require_string(identity[field], f"policy window analysis identity {field}")
+    _require_int(identity["capacity_bytes"], "policy window analysis capacity_bytes", minimum=1)
+    if identity["bounded_mode"] != "logical_production_bounded":
+        raise ContractError("policy window analysis bounded mode is invalid")
+    if identity["full_mode"] != "logical_full_resident":
+        raise ContractError("policy window analysis full mode is invalid")
+
+    alignment = _require_object(
+        report["decision_alignment"],
+        "policy window analysis decision alignment",
+    )
+    expected_alignment = {
+        "common_decision_events",
+        "same_victim_events",
+        "different_victim_events",
+        "bounded_only_events",
+        "full_only_events",
+        "first_divergence_event_seq",
+        "different_victim_rate",
+    }
+    if set(alignment) != expected_alignment:
+        raise ContractError("policy window analysis alignment has invalid fields")
+    for field in (
+        "common_decision_events",
+        "same_victim_events",
+        "different_victim_events",
+        "bounded_only_events",
+        "full_only_events",
+    ):
+        _require_int(alignment[field], f"policy window analysis {field}")
+    if alignment["common_decision_events"] != (
+        alignment["same_victim_events"] + alignment["different_victim_events"]
+    ):
+        raise ContractError("policy window analysis common decisions do not close")
+    first_divergence = alignment["first_divergence_event_seq"]
+    if first_divergence is not None:
+        _require_int(first_divergence, "policy window analysis first divergence")
+    rate = _require_number_or_none(
+        alignment["different_victim_rate"],
+        "policy window analysis different victim rate",
+    )
+    common = alignment["common_decision_events"]
+    expected_rate = (
+        alignment["different_victim_events"] / common if common else None
+    )
+    if (
+        (rate is None) != (expected_rate is None)
+        or rate is not None
+        and (
+            not math.isfinite(float(rate))
+            or not 0.0 <= float(rate) <= 1.0
+            or float(rate) != expected_rate
+        )
+    ):
+        raise ContractError("policy window analysis different victim rate is invalid")
+    has_divergence = bool(
+        alignment["different_victim_events"]
+        or alignment["bounded_only_events"]
+        or alignment["full_only_events"]
+    )
+    if (first_divergence is not None) != has_divergence:
+        raise ContractError("policy window analysis first divergence is inconsistent")
+    _validate_window_mode_stats(report["bounded"], "policy window analysis bounded")
+    _validate_window_mode_stats(report["full"], "policy window analysis full")
+    if report["bounded"]["decision_count"] != (
+        common + alignment["bounded_only_events"]
+    ) or report["full"]["decision_count"] != (
+        common + alignment["full_only_events"]
+    ):
+        raise ContractError("policy window analysis mode decision counts do not close")
+
+
+def _validate_window_metric_snapshot(value: Any, label: str) -> None:
+    value = _require_object(value, label)
+    expected = {
+        "eligible_prefix_tokens",
+        "ordinary_hit_tokens",
+        "ordinary_hit_rate",
+        "continuous_prefix_hit_tokens",
+        "continuous_prefix_hit_rate",
+    }
+    if set(value) != expected:
+        raise ContractError(f"{label} has invalid fields")
+    eligible = _require_int(value["eligible_prefix_tokens"], f"{label} eligible tokens")
+    token_values: dict[str, int] = {}
+    for field in ("ordinary_hit_tokens", "continuous_prefix_hit_tokens"):
+        tokens = _require_int(value[field], f"{label} {field}")
+        token_values[field] = tokens
+        if tokens > eligible:
+            raise ContractError(f"{label} {field} exceeds eligible tokens")
+    if token_values["continuous_prefix_hit_tokens"] > token_values["ordinary_hit_tokens"]:
+        raise ContractError(f"{label} continuous hits exceed ordinary hits")
+    rate_token_fields = {
+        "ordinary_hit_rate": "ordinary_hit_tokens",
+        "continuous_prefix_hit_rate": "continuous_prefix_hit_tokens",
+    }
+    for field, token_field in rate_token_fields.items():
+        rate = _require_number_or_none(value[field], f"{label} {field}")
+        expected_rate = token_values[token_field] / eligible if eligible else None
+        if (
+            (rate is None) != (expected_rate is None)
+            or rate is not None
+            and (
+                not math.isfinite(float(rate))
+                or not 0.0 <= float(rate) <= 1.0
+                or float(rate) != expected_rate
+            )
+        ):
+            raise ContractError(f"{label} {field} is invalid")
+
+
+def _validate_window_metric_comparison(value: Any, label: str) -> None:
+    value = _require_object(value, label)
+    if set(value) != {"bounded", "full", "deltas"}:
+        raise ContractError(f"{label} has invalid fields")
+    _validate_window_metric_snapshot(value["bounded"], f"{label} bounded")
+    _validate_window_metric_snapshot(value["full"], f"{label} full")
+    deltas = _require_object(value["deltas"], f"{label} deltas")
+    expected_deltas = {
+        "ordinary_hit_tokens",
+        "ordinary_hit_rate",
+        "continuous_prefix_hit_tokens",
+        "continuous_prefix_hit_rate",
+    }
+    if set(deltas) != expected_deltas:
+        raise ContractError(f"{label} deltas have invalid fields")
+    for field, number in deltas.items():
+        number = _require_number_or_none(number, f"{label} delta {field}")
+        expected = (
+            value["bounded"][field] - value["full"][field]
+            if value["bounded"][field] is not None
+            and value["full"][field] is not None
+            else None
+        )
+        if (
+            (number is None) != (expected is None)
+            or number is not None
+            and (not math.isfinite(float(number)) or number != expected)
+        ):
+            raise ContractError(f"{label} delta {field} is invalid")
+
+
+def validate_policy_window_comparison(report: Mapping[str, Any]) -> None:
+    report = _require_object(report, "policy window comparison")
+    _require_schema(
+        report,
+        POLICY_WINDOW_COMPARISON_SCHEMA_VERSION,
+        "policy window comparison",
+    )
+    required = set(JSON_SCHEMAS[POLICY_WINDOW_COMPARISON_SCHEMA_VERSION]["required"])
+    _assert_exact_keys(
+        report,
+        required=required,
+        allowed=required,
+        label="policy window comparison",
+    )
+    identity = _require_object(report["identity"], "policy window comparison identity")
+    if set(identity) != {
+        "window_analysis_sha256",
+        "bounded_evaluation_sha256",
+        "full_evaluation_sha256",
+    }:
+        raise ContractError("policy window comparison identity has invalid fields")
+    for field in identity:
+        _require_sha256(identity[field], f"policy window comparison identity {field}")
+    _validate_window_metric_comparison(report["overall"], "policy window comparison overall")
+    for dimension in ("by_phase", "by_scenario"):
+        segments = _require_object(report[dimension], f"policy window comparison {dimension}")
+        for name, comparison in segments.items():
+            _require_string(name, f"policy window comparison {dimension} name")
+            _validate_window_metric_comparison(
+                comparison,
+                f"policy window comparison {dimension}.{name}",
+            )
+    qualification = _require_object(
+        report["qualification"],
+        "policy window comparison qualification",
+    )
+    expected_qualification = {
+        "same_authority",
+        "cross_mode_diagnostic",
+        "cost_available",
+        "semantic_stable",
+        "native_claim_eligible",
+    }
+    if set(qualification) != expected_qualification:
+        raise ContractError("policy window comparison qualification has invalid fields")
+    for field in qualification:
+        _require_bool(qualification[field], f"policy window comparison {field}")
+    if (
+        not qualification["same_authority"]
+        or not qualification["cross_mode_diagnostic"]
+        or qualification["native_claim_eligible"]
+    ):
+        raise ContractError("cross-mode window comparison cannot qualify a native claim")
+    warnings = report["warnings"]
+    if not isinstance(warnings, list) or not all(
+        isinstance(value, str) and value for value in warnings
+    ):
+        raise ContractError("policy window comparison warnings must be strings")
 
 
 def validate_policy_alpha_selection(report: Mapping[str, Any]) -> None:

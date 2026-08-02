@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+from collections import OrderedDict
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -29,6 +31,8 @@ from experiments.policy_replay.contracts import (
     validate_policy_alpha_selection,
     validate_policy_eval_run,
     validate_policy_evaluation,
+    validate_policy_window_analysis,
+    validate_policy_window_comparison,
     write_json,
     write_jsonl,
 )
@@ -53,6 +57,7 @@ from experiments.policy_replay.native_snapshot import (
     reproduce_native_reference_snapshot,
 )
 from experiments.policy_replay.policies import (
+    ARCLRUWindowPolicy,
     ByteAwareARCPolicy,
     PrefixDensityPolicy,
     SIEVEPolicy,
@@ -73,6 +78,7 @@ from experiments.policy_replay.replay import (
     replay_access_stream,
     replay_reference_snapshot,
 )
+from experiments.policy_replay.window_analysis import build_policy_window_reports
 
 from src.saver.engine.eviction import SAVEREvictionEngine
 from src.saver.runtime.admission import AdmissionSignals, SAVERAdmissionPolicy
@@ -1336,6 +1342,8 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         decision_seq=0,
         event_seq=2,
         required_free_bytes=16,
+        capacity_bytes=32,
+        replay_mode="logical_full_resident",
         resident_set_hash="resident",
         candidates=(
             ResidentCandidate("arc-a", 16, 2, (0,), 0, 1),
@@ -1354,6 +1362,400 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     arc.on_feedback(ReplayFeedback(2, "evict", False, ("arc-a",)))
     assert arc._pending_projection is None and not arc._pending_access
 
+    assert create_policy("arc").policy_id == "arc-lru-window.v2"
+    assert create_policy("arc-lru-window.v2").policy_id == "arc-lru-window.v2"
+    assert create_policy("arc-byte-aware.v1").policy_id == "arc-byte-aware.v1"
+
+    def seed_arc_v2(*, hidden_id, hidden_hit):
+        policy = ARCLRUWindowPolicy()
+        for sequence, content_id in enumerate(("visible-t1", "visible-t2", hidden_id)):
+            policy.on_access(
+                PolicyAccessEvent(sequence, sequence, content_id, 0, 2, (0,), 16)
+            )
+            policy.on_feedback(
+                ReplayFeedback(sequence, "miss_insert", True, (content_id,))
+            )
+        policy.on_access(
+            PolicyAccessEvent(3, 3, "visible-t2", 0, 2, (0,), 16)
+        )
+        policy.on_feedback(ReplayFeedback(3, "hit", True, ("visible-t2",)))
+        if hidden_hit:
+            policy.on_access(PolicyAccessEvent(4, 4, hidden_id, 0, 2, (0,), 16))
+            policy.on_feedback(ReplayFeedback(4, "hit", True, (hidden_id,)))
+        policy._capacity_bytes = 48
+        policy._p_bytes = 16
+        policy.on_access(PolicyAccessEvent(5, 5, "incoming", 0, 2, (0,), 16))
+        return policy
+
+    window_context = EvictionContext(
+        decision_seq=0,
+        event_seq=5,
+        required_free_bytes=16,
+        capacity_bytes=48,
+        replay_mode="logical_production_bounded",
+        resident_set_hash="resident",
+        candidates=(
+            ResidentCandidate("visible-t1", 16, 2, (0,), 0, 1),
+            ResidentCandidate("visible-t2", 16, 2, (0,), 1, 2),
+        ),
+        candidate_window_truncated=True,
+    )
+    hidden_t1_arc = seed_arc_v2(hidden_id="hidden-t1", hidden_hit=False)
+    hidden_t2_arc = seed_arc_v2(hidden_id="hidden-t2", hidden_hit=True)
+    hidden_t1_decision = hidden_t1_arc.select_victims(window_context)
+    hidden_t2_decision = hidden_t2_arc.select_victims(window_context)
+    assert hidden_t1_decision.logical_content_ids == ("visible-t1",)
+    assert hidden_t2_decision.logical_content_ids == ("visible-t1",)
+    assert (
+        hidden_t1_decision.policy_state_digest
+        == hidden_t2_decision.policy_state_digest
+    )
+    assert hidden_t1_arc.last_scan_steps <= 2 * len(window_context.candidates)
+    assert hidden_t2_arc.last_scan_steps <= 2 * len(window_context.candidates)
+    hidden_t1_arc.on_feedback(
+        ReplayFeedback(5, "evict", False, hidden_t1_decision.logical_content_ids)
+    )
+    hidden_t2_arc.on_feedback(
+        ReplayFeedback(5, "evict", False, hidden_t2_decision.logical_content_ids)
+    )
+
+    class NoIterationOrderedDict(OrderedDict):
+        def __iter__(self):
+            raise AssertionError("bounded ARC iterated hidden resident state")
+
+        def __reversed__(self):
+            raise AssertionError("bounded ARC reversed hidden resident state")
+
+        def items(self):
+            raise AssertionError("bounded ARC enumerated hidden resident state")
+
+        def keys(self):
+            raise AssertionError("bounded ARC enumerated hidden resident state")
+
+        def values(self):
+            raise AssertionError("bounded ARC enumerated hidden resident state")
+
+    guarded_arc = seed_arc_v2(hidden_id="guarded-hidden", hidden_hit=False)
+    for name in guarded_arc._LIST_NAMES:
+        original = guarded_arc._values(name)
+        guarded = NoIterationOrderedDict()
+        for content_id, logical_bytes in OrderedDict.items(original):
+            OrderedDict.__setitem__(guarded, content_id, logical_bytes)
+        setattr(guarded_arc, f"_{name}", guarded)
+    guarded_decision = guarded_arc.select_victims(window_context)
+    assert guarded_decision.logical_content_ids == ("visible-t1",)
+    assert guarded_arc.last_scan_steps <= 2 * len(window_context.candidates)
+    guarded_arc.on_feedback(
+        ReplayFeedback(5, "evict", False, guarded_decision.logical_content_ids)
+    )
+
+    ghost_arc = ARCLRUWindowPolicy()
+    ghost_arc.on_access(PolicyAccessEvent(0, 0, "ghost-a", 0, 2, (0,), 16))
+    ghost_arc.on_feedback(ReplayFeedback(0, "miss_insert", True, ("ghost-a",)))
+    ghost_arc.on_access(PolicyAccessEvent(1, 1, "resident-b", 0, 2, (0,), 16))
+    one_candidate_context = EvictionContext(
+        decision_seq=0,
+        event_seq=1,
+        required_free_bytes=16,
+        capacity_bytes=16,
+        replay_mode="logical_production_bounded",
+        resident_set_hash="resident",
+        candidates=(ResidentCandidate("ghost-a", 16, 2, (0,), 0, 1),),
+        candidate_window_truncated=False,
+    )
+    first_ghost_decision = ghost_arc.select_victims(one_candidate_context)
+    ghost_arc.on_feedback(
+        ReplayFeedback(
+            1,
+            "evict",
+            True,
+            first_ghost_decision.logical_content_ids,
+        )
+    )
+    ghost_arc.on_feedback(ReplayFeedback(1, "miss_insert", True, ("resident-b",)))
+    assert tuple(ghost_arc._b1) == ("ghost-a",)
+    ghost_state_before_failed_recall = (
+        tuple(ghost_arc._t1.items()),
+        tuple(ghost_arc._t2.items()),
+        tuple(ghost_arc._b1.items()),
+        tuple(ghost_arc._b2.items()),
+        dict(ghost_arc._list_bytes),
+        ghost_arc._p_bytes,
+        ghost_arc._capacity_bytes,
+    )
+    ghost_arc.on_access(PolicyAccessEvent(2, 2, "ghost-a", 0, 2, (0,), 16))
+    ghost_arc.on_feedback(ReplayFeedback(2, "miss_insert", False, ("ghost-a",)))
+    assert (
+        tuple(ghost_arc._t1.items()),
+        tuple(ghost_arc._t2.items()),
+        tuple(ghost_arc._b1.items()),
+        tuple(ghost_arc._b2.items()),
+        dict(ghost_arc._list_bytes),
+        ghost_arc._p_bytes,
+        ghost_arc._capacity_bytes,
+    ) == ghost_state_before_failed_recall
+    assert not ghost_arc._pending_access and not ghost_arc._pending_ghost_hit
+
+    fallback_arc = ARCLRUWindowPolicy()
+    fallback_arc.on_access(PolicyAccessEvent(0, 0, "old", 0, 2, (0,), 16))
+    fallback_arc.on_feedback(ReplayFeedback(0, "miss_insert", True, ("old",)))
+    fallback_arc.on_access(PolicyAccessEvent(1, 1, "new", 0, 2, (0,), 16))
+    fallback_context = EvictionContext(
+        decision_seq=0,
+        event_seq=1,
+        required_free_bytes=16,
+        capacity_bytes=16,
+        replay_mode="logical_production_bounded",
+        resident_set_hash="resident",
+        candidates=(ResidentCandidate("old", 16, 2, (0,), 0, 1),),
+        candidate_window_truncated=False,
+    )
+    fallback_decision = fallback_arc.select_victims(fallback_context)
+    fallback_arc.on_feedback(
+        ReplayFeedback(
+            1,
+            "evict",
+            True,
+            fallback_decision.logical_content_ids,
+            fallback_reason="invalid_or_insufficient_policy_selection",
+        )
+    )
+    fallback_arc.on_feedback(ReplayFeedback(1, "miss_insert", True, ("new",)))
+    assert tuple(fallback_arc._t1) == ("new",)
+    assert not fallback_arc._t2 and not fallback_arc._b1 and not fallback_arc._b2
+    assert fallback_arc._p_bytes == 0
+    for name in fallback_arc._LIST_NAMES:
+        values = fallback_arc._values(name)
+        assert fallback_arc._list_bytes[name] == sum(
+            OrderedDict.values(values)
+        )
+
+    class RaisingARC(ARCLRUWindowPolicy):
+        def select_victims(self, context):
+            raise RuntimeError(f"synthetic policy failure at {context.event_seq}")
+
+    class InvalidARC(ARCLRUWindowPolicy):
+        def select_victims(self, context):
+            return VictimDecision((), reason="synthetic_invalid")
+
+    for fallback_policy in (RaisingARC(), InvalidARC()):
+        fallback_replay = replay_access_stream(
+            prefix_rows,
+            policy=fallback_policy,
+            config=ReplayConfig(
+                capacity_bytes=48,
+                mode="logical_production_bounded",
+            ),
+        )
+        assert fallback_replay.decision_rows
+        assert all(
+            row["fallback_reason"] is not None
+            for row in fallback_replay.decision_rows
+        )
+        assert not fallback_policy._b1 and not fallback_policy._b2
+        assert fallback_policy._p_bytes == 0
+
+    delayed_arc = ARCLRUWindowPolicy()
+    delayed_arc.on_access(PolicyAccessEvent(0, 0, "delayed-old", 0, 2, (0,), 16))
+    delayed_arc.on_feedback(
+        ReplayFeedback(0, "miss_insert", True, ("delayed-old",))
+    )
+    delayed_arc.on_access(PolicyAccessEvent(1, 1, "delayed-new", 0, 2, (0,), 16))
+    delayed_context = EvictionContext(
+        decision_seq=0,
+        event_seq=1,
+        required_free_bytes=16,
+        capacity_bytes=16,
+        replay_mode="logical_production_bounded",
+        resident_set_hash="resident",
+        candidates=(ResidentCandidate("delayed-old", 16, 2, (0,), 0, 1),),
+        candidate_window_truncated=False,
+    )
+    delayed_decision = delayed_arc.select_victims(delayed_context)
+    delayed_before = tuple(delayed_arc._t1.items())
+    delayed_arc.on_feedback(
+        ReplayFeedback(99, "evict", True, delayed_decision.logical_content_ids)
+    )
+    assert tuple(delayed_arc._t1.items()) == delayed_before
+    assert delayed_arc._pending_projection is not None
+    delayed_arc.on_feedback(
+        ReplayFeedback(1, "evict", True, delayed_decision.logical_content_ids)
+    )
+    after_exact_eviction = (
+        tuple(delayed_arc._t1.items()),
+        tuple(delayed_arc._b1.items()),
+        delayed_arc._p_bytes,
+    )
+    delayed_arc.on_feedback(
+        ReplayFeedback(1, "evict", True, delayed_decision.logical_content_ids)
+    )
+    assert (
+        tuple(delayed_arc._t1.items()),
+        tuple(delayed_arc._b1.items()),
+        delayed_arc._p_bytes,
+    ) == after_exact_eviction
+    delayed_arc.on_feedback(
+        ReplayFeedback(99, "miss_insert", True, ("delayed-new",))
+    )
+    assert "delayed-new" not in delayed_arc._t1
+    delayed_arc.on_feedback(
+        ReplayFeedback(1, "miss_insert", True, ("delayed-new",))
+    )
+    after_exact_insert = (
+        tuple(delayed_arc._t1.items()),
+        tuple(delayed_arc._b1.items()),
+        delayed_arc._p_bytes,
+    )
+    delayed_arc.on_feedback(
+        ReplayFeedback(1, "miss_insert", True, ("delayed-new",))
+    )
+    assert (
+        tuple(delayed_arc._t1.items()),
+        tuple(delayed_arc._b1.items()),
+        delayed_arc._p_bytes,
+    ) == after_exact_insert
+
+    failed_insert_arc = ARCLRUWindowPolicy()
+    failed_insert_arc._add("t1", "failed-old", 16)
+    failed_insert_arc._capacity_bytes = 16
+    failed_insert_arc.on_access(
+        PolicyAccessEvent(1, 1, "failed-new", 0, 2, (0,), 16)
+    )
+    failed_insert_context = EvictionContext(
+        decision_seq=0,
+        event_seq=1,
+        required_free_bytes=16,
+        capacity_bytes=16,
+        replay_mode="logical_production_bounded",
+        resident_set_hash="resident",
+        candidates=(ResidentCandidate("failed-old", 16, 2, (0,), 0, 1),),
+        candidate_window_truncated=False,
+    )
+    failed_insert_decision = failed_insert_arc.select_victims(
+        failed_insert_context
+    )
+    failed_insert_arc.on_feedback(
+        ReplayFeedback(
+            1,
+            "evict",
+            True,
+            failed_insert_decision.logical_content_ids,
+        )
+    )
+    failed_insert_state = (
+        tuple(failed_insert_arc._t1.items()),
+        tuple(failed_insert_arc._b1.items()),
+        failed_insert_arc._p_bytes,
+    )
+    failed_insert_arc.on_feedback(
+        ReplayFeedback(1, "miss_insert", False, ("failed-new",))
+    )
+    assert (
+        tuple(failed_insert_arc._t1.items()),
+        tuple(failed_insert_arc._b1.items()),
+        failed_insert_arc._p_bytes,
+    ) == failed_insert_state
+    assert "failed-new" not in failed_insert_arc._t1
+    assert not failed_insert_arc._pending_access
+
+    partial_arc = ARCLRUWindowPolicy()
+    for sequence, content_id in enumerate(("partial-a", "partial-b")):
+        partial_arc.on_access(
+            PolicyAccessEvent(sequence, sequence, content_id, 0, 2, (0,), 16)
+        )
+        partial_arc.on_feedback(
+            ReplayFeedback(sequence, "miss_insert", True, (content_id,))
+        )
+    partial_arc.on_access(
+        PolicyAccessEvent(2, 2, "partial-new", 0, 2, (0,), 32)
+    )
+    partial_context = EvictionContext(
+        decision_seq=0,
+        event_seq=2,
+        required_free_bytes=32,
+        capacity_bytes=32,
+        replay_mode="logical_production_bounded",
+        resident_set_hash="resident",
+        candidates=(
+            ResidentCandidate("partial-a", 16, 2, (0,), 0, 1),
+            ResidentCandidate("partial-b", 16, 2, (0,), 1, 1),
+        ),
+        candidate_window_truncated=False,
+    )
+    partial_decision = partial_arc.select_victims(partial_context)
+    partial_state = tuple(partial_arc._t1.items())
+    partial_arc.on_feedback(
+        ReplayFeedback(2, "evict", True, partial_decision.logical_content_ids[:1])
+    )
+    assert tuple(partial_arc._t1.items()) == partial_state
+    assert partial_arc._pending_projection is not None
+    partial_arc.on_feedback(
+        ReplayFeedback(2, "evict", False, partial_decision.logical_content_ids)
+    )
+    assert tuple(partial_arc._t1.items()) == partial_state
+    assert partial_arc._pending_projection is None
+
+    ghost_ratio_arcs = []
+    for extra_b2_bytes in (0, 32):
+        policy = ARCLRUWindowPolicy()
+        policy._add("t1", "ratio-t1", 16)
+        policy._add("t2", "ratio-t2", 16)
+        policy._add("b1", "ratio-recall", 16)
+        if extra_b2_bytes:
+            policy._add("b2", "hidden-ratio-history", extra_b2_bytes)
+        policy._capacity_bytes = 64
+        policy._p_bytes = 16
+        policy.on_access(
+            PolicyAccessEvent(10, 10, "ratio-recall", 0, 2, (0,), 16)
+        )
+        ghost_ratio_arcs.append(policy)
+    ratio_context = EvictionContext(
+        decision_seq=0,
+        event_seq=10,
+        required_free_bytes=16,
+        capacity_bytes=64,
+        replay_mode="logical_production_bounded",
+        resident_set_hash="resident",
+        candidates=(
+            ResidentCandidate("ratio-t1", 16, 2, (0,), 0, 1),
+            ResidentCandidate("ratio-t2", 16, 2, (0,), 1, 2),
+        ),
+        candidate_window_truncated=True,
+    )
+    ratio_decisions = [policy.select_victims(ratio_context) for policy in ghost_ratio_arcs]
+    assert ratio_decisions[0].logical_content_ids == ratio_decisions[1].logical_content_ids
+    assert ratio_decisions[0].policy_state_digest == ratio_decisions[1].policy_state_digest
+    for policy, decision in zip(ghost_ratio_arcs, ratio_decisions, strict=True):
+        policy.on_feedback(
+            ReplayFeedback(10, "evict", True, decision.logical_content_ids)
+        )
+        policy.on_feedback(
+            ReplayFeedback(10, "miss_insert", True, ("ratio-recall",))
+        )
+    assert ghost_ratio_arcs[0]._p_bytes != ghost_ratio_arcs[1]._p_bytes
+
+    legacy_bounded = ByteAwareARCPolicy()
+    legacy_bounded.on_access(PolicyAccessEvent(0, 0, "legacy", 0, 2, (0,), 16))
+    legacy_bounded.on_feedback(
+        ReplayFeedback(0, "miss_insert", True, ("legacy",))
+    )
+    legacy_bounded.on_access(
+        PolicyAccessEvent(1, 1, "legacy-incoming", 0, 2, (0,), 16)
+    )
+    legacy_bounded_decision = legacy_bounded.select_victims(
+        EvictionContext(
+            decision_seq=0,
+            event_seq=1,
+            required_free_bytes=16,
+            capacity_bytes=16,
+            replay_mode="logical_production_bounded",
+            resident_set_hash="resident",
+            candidates=(ResidentCandidate("legacy", 16, 2, (0,), 0, 1),),
+            candidate_window_truncated=False,
+        )
+    )
+    assert legacy_bounded_decision.logical_content_ids == ("legacy",)
+
     sieve = SIEVEPolicy()
     for sequence, content_id in enumerate(("outside", "inside-a", "inside-b")):
         sieve.on_access(
@@ -1369,6 +1771,8 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
             decision_seq=0,
             event_seq=4,
             required_free_bytes=16,
+            capacity_bytes=48,
+            replay_mode="logical_production_bounded",
             resident_set_hash="resident",
             candidates=(
                 ResidentCandidate("inside-a", 16, 2, (0,), 1, 1),
@@ -1406,6 +1810,61 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
             allow_oracle_policy=True,
         ),
     )
+    baseline_repeat = replay_access_stream(
+        prefix_rows,
+        policy=LRUPolicy(),
+        config=ReplayConfig(
+            capacity_bytes=48,
+            mode="logical_production_bounded",
+        ),
+    )
+    belady_repeat = replay_access_stream(
+        prefix_rows,
+        policy=BeladyPolicy.from_oracle_rows(belady_rows),
+        config=ReplayConfig(
+            capacity_bytes=48,
+            mode="logical_production_bounded",
+            allow_oracle_policy=True,
+        ),
+    )
+    assert decision_semantic_sha256(
+        baseline_replay.decision_rows
+    ) == decision_semantic_sha256(baseline_repeat.decision_rows)
+    assert decision_semantic_sha256(
+        belady_replay.decision_rows
+    ) == decision_semantic_sha256(belady_repeat.decision_rows)
+    timing_only_change = copy.deepcopy(list(baseline_replay.decision_rows))
+    timing_only_change[0]["decision_cpu_ns"] += 1
+    assert decision_semantic_sha256(
+        timing_only_change
+    ) == decision_semantic_sha256(baseline_replay.decision_rows)
+    assert all(
+        row["fallback_reason"] is None
+        for replayed in (baseline_replay, baseline_repeat, belady_replay, belady_repeat)
+        for row in replayed.decision_rows
+    )
+    full_baseline_replay = replay_access_stream(
+        prefix_rows,
+        policy=LRUPolicy(),
+        config=ReplayConfig(
+            capacity_bytes=48,
+            mode="logical_full_resident",
+        ),
+    )
+    full_arc_replay = replay_access_stream(
+        prefix_rows,
+        policy=ARCLRUWindowPolicy(),
+        config=ReplayConfig(capacity_bytes=48, mode="logical_full_resident"),
+    )
+    full_arc_repeat = replay_access_stream(
+        prefix_rows,
+        policy=ARCLRUWindowPolicy(),
+        config=ReplayConfig(capacity_bytes=48, mode="logical_full_resident"),
+    )
+    assert decision_semantic_sha256(
+        full_arc_replay.decision_rows
+    ) == decision_semantic_sha256(full_arc_repeat.decision_rows)
+    assert all(row["fallback_reason"] is None for row in full_arc_replay.decision_rows)
 
     def evaluation_for(
         replayed,
@@ -1415,6 +1874,10 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         alpha=None,
         policy_config_extra=None,
     ):
+        replay_mode = getattr(replayed, "summary", {}).get(
+            "replay_mode",
+            "logical_production_bounded",
+        )
         semantic_sha = decision_semantic_sha256(replayed.decision_rows)
         replayed_sha = sha256_bytes(jsonl_bytes(replayed.decision_rows))
         policy_config = {"expected_semantic_sha256": semantic_sha}
@@ -1423,7 +1886,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         if policy_config_extra is not None:
             policy_config.update(policy_config_extra)
         candidate_run = build_policy_eval_run(
-            run_id=policy_id,
+            run_id=f"{policy_id}-{replay_mode}",
             trace_role="calibration",
             argv=["replay", "--policy", policy_id],
             repository_commit="test-commit",
@@ -1439,7 +1902,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
             adapter_source_sha256="d" * 64,
             policy_config=policy_config,
             capacity_bytes=48,
-            replay_mode="logical_production_bounded",
+            replay_mode=replay_mode,
             replay_started_ns=1,
             replay_finished_ns=2,
         )
@@ -1468,6 +1931,124 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         policy_id="belady-oracle.v1",
         oracle=True,
     )
+    full_baseline_evaluation, full_baseline_run = evaluation_for(
+        full_baseline_replay,
+        policy_id="lru-reference.v1",
+        oracle=False,
+    )
+    arc_v2_evaluation, arc_v2_run = evaluation_for(
+        adapter_replays["arc"],
+        policy_id="arc-lru-window.v2",
+        oracle=False,
+        policy_config_extra=dict(create_policy("arc").policy_config),
+    )
+    _assert_run_reproduces_from_sources(
+        role="candidate",
+        access_rows=prefix_rows,
+        access_manifest=prefix_manifest,
+        decision_rows=adapter_replays["arc"].decision_rows,
+        run_manifest=arc_v2_run,
+        cost_profile=evaluation_cost,
+    )
+    assert arc_v2_evaluation["identity"]["policy_id"] == "arc-lru-window.v2"
+    prefix_access_path = tmp_path / "prefix-access.jsonl"
+    prefix_access_manifest_path = tmp_path / "prefix-access.manifest.json"
+    write_jsonl(prefix_access_path, prefix_rows)
+    write_json(prefix_access_manifest_path, prefix_manifest)
+    bounded_decision_path = tmp_path / "bounded-lru-decisions.jsonl"
+    bounded_run_path = tmp_path / "bounded-lru-run.json"
+    bounded_evaluation_path = tmp_path / "bounded-lru-evaluation.json"
+    full_decision_path = tmp_path / "full-lru-decisions.jsonl"
+    full_run_path = tmp_path / "full-lru-run.json"
+    full_evaluation_path = tmp_path / "full-lru-evaluation.json"
+    write_jsonl(bounded_decision_path, list(baseline_replay.decision_rows))
+    write_json(bounded_run_path, baseline_run)
+    write_json(bounded_evaluation_path, baseline_evaluation)
+    write_jsonl(full_decision_path, list(full_baseline_replay.decision_rows))
+    write_json(full_run_path, full_baseline_run)
+    write_json(full_evaluation_path, full_baseline_evaluation)
+    window_analysis, window_comparison = build_policy_window_reports(
+        access_stream=prefix_access_path,
+        access_manifest=prefix_access_manifest_path,
+        bounded_decision_trace=bounded_decision_path,
+        bounded_run_manifest=bounded_run_path,
+        bounded_evaluation=bounded_evaluation_path,
+        full_decision_trace=full_decision_path,
+        full_run_manifest=full_run_path,
+        full_evaluation=full_evaluation_path,
+    )
+    validate_policy_window_analysis(window_analysis)
+    validate_policy_window_comparison(window_comparison)
+    assert window_analysis["decision_alignment"]["first_divergence_event_seq"] is None
+    assert window_analysis["decision_alignment"]["different_victim_events"] == 0
+    assert window_comparison["qualification"] == {
+        "same_authority": True,
+        "cross_mode_diagnostic": True,
+        "cost_available": False,
+        "semantic_stable": True,
+        "native_claim_eligible": False,
+    }
+    tampered_full_path = tmp_path / "tampered-full-lru-decisions.jsonl"
+    tampered_full_rows = copy.deepcopy(list(full_baseline_replay.decision_rows))
+    tampered_full_rows[0]["reason"] = "tampered"
+    write_jsonl(tampered_full_path, tampered_full_rows)
+    with pytest.raises(ContractError, match="not bound to source artifacts"):
+        build_policy_window_reports(
+            access_stream=prefix_access_path,
+            access_manifest=prefix_access_manifest_path,
+            bounded_decision_trace=bounded_decision_path,
+            bounded_run_manifest=bounded_run_path,
+            bounded_evaluation=bounded_evaluation_path,
+            full_decision_trace=tampered_full_path,
+            full_run_manifest=full_run_path,
+            full_evaluation=full_evaluation_path,
+        )
+    forged_full_evaluation = copy.deepcopy(full_baseline_evaluation)
+    forged_full_evaluation["metrics"]["overall"]["ordinary_hit_tokens"] += 2
+    forged_full_evaluation["metrics"]["overall"]["ordinary_hit_rate"] = (
+        forged_full_evaluation["metrics"]["overall"]["ordinary_hit_tokens"]
+        / forged_full_evaluation["metrics"]["overall"]["eligible_prefix_tokens"]
+    )
+    forged_full_evaluation_path = tmp_path / "forged-full-lru-evaluation.json"
+    write_json(forged_full_evaluation_path, forged_full_evaluation)
+    with pytest.raises(ContractError, match="differs from source reconstruction"):
+        build_policy_window_reports(
+            access_stream=prefix_access_path,
+            access_manifest=prefix_access_manifest_path,
+            bounded_decision_trace=bounded_decision_path,
+            bounded_run_manifest=bounded_run_path,
+            bounded_evaluation=bounded_evaluation_path,
+            full_decision_trace=full_decision_path,
+            full_run_manifest=full_run_path,
+            full_evaluation=forged_full_evaluation_path,
+        )
+    parsed_window_compare = build_policy_replay_parser().parse_args(
+        [
+            "compare-windows",
+            "--access",
+            str(prefix_access_path),
+            "--access-manifest",
+            str(prefix_access_manifest_path),
+            "--bounded-decision-trace",
+            str(bounded_decision_path),
+            "--bounded-run-manifest",
+            str(bounded_run_path),
+            "--bounded-evaluation",
+            str(bounded_evaluation_path),
+            "--full-decision-trace",
+            str(full_decision_path),
+            "--full-run-manifest",
+            str(full_run_path),
+            "--full-evaluation",
+            str(full_evaluation_path),
+            "--output-dir",
+            str(tmp_path / "window-comparison"),
+        ]
+    )
+    assert parsed_window_compare.command == "compare-windows"
+    window_cli_result = parsed_window_compare.handler(parsed_window_compare)
+    assert Path(window_cli_result["window_analysis"]).is_file()
+    assert Path(window_cli_result["comparison_summary"]).is_file()
     comparison = compare_policy_evaluations(
         access_rows=prefix_rows,
         access_manifest=prefix_manifest,

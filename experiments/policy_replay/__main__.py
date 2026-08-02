@@ -30,6 +30,8 @@ from .contracts import (
     validate_policy_alpha_selection,
     validate_policy_eval_run,
     validate_policy_evaluation,
+    validate_policy_window_analysis,
+    validate_policy_window_comparison,
     write_json,
     write_jsonl,
 )
@@ -50,6 +52,7 @@ from .native_snapshot import (
     reproduce_native_reference_snapshot,
 )
 from .replay import BeladyPolicy, LRUPolicy, ReplayConfig, ReplayError, replay_access_stream
+from .window_analysis import write_policy_window_reports
 
 
 def _path(value: str) -> Path:
@@ -138,6 +141,9 @@ def _replay(args: argparse.Namespace) -> dict[str, Any]:
     elif args.policy in {
         "sieve",
         "arc",
+        "arc-lru-window",
+        "arc-lru-window.v2",
+        "arc-byte-aware.v1",
         "value-density",
         "value-density-v2",
         "prefix-density-v3",
@@ -147,7 +153,16 @@ def _replay(args: argparse.Namespace) -> dict[str, Any]:
         policy = create_policy(
             args.policy,
             cost_profile=(
-                None if args.policy in {"sieve", "arc"} else cost_profile
+                None
+                if args.policy
+                in {
+                    "sieve",
+                    "arc",
+                    "arc-lru-window",
+                    "arc-lru-window.v2",
+                    "arc-byte-aware.v1",
+                }
+                else cost_profile
             ),
             expected_model=str(access_manifest["geometry"]["model"]),
             alpha=args.alpha,
@@ -453,6 +468,20 @@ def _cost_profile(args: argparse.Namespace) -> dict[str, Any]:
     return {"cost_profile": str(args.output), "sha256": sha}
 
 
+def _compare_windows(args: argparse.Namespace) -> dict[str, Any]:
+    return write_policy_window_reports(
+        output_dir=args.output_dir,
+        access_stream=args.access,
+        access_manifest=args.access_manifest,
+        bounded_decision_trace=args.bounded_decision_trace,
+        bounded_run_manifest=args.bounded_run_manifest,
+        bounded_evaluation=args.bounded_evaluation,
+        full_decision_trace=args.full_decision_trace,
+        full_run_manifest=args.full_run_manifest,
+        full_evaluation=args.full_evaluation,
+    )
+
+
 def _reconcile(args: argparse.Namespace) -> dict[str, Any]:
     access_rows, _ = load_access_artifact(args.access, args.access_manifest)
     normalized_events = normalize_native_gpu_events(
@@ -491,6 +520,10 @@ def _validate(args: argparse.Namespace) -> dict[str, Any]:
         validate_policy_evaluation(load_json(args.input))
     elif args.kind == "comparison":
         validate_policy_comparison(load_json(args.input))
+    elif args.kind == "window-analysis":
+        validate_policy_window_analysis(load_json(args.input))
+    elif args.kind == "window-comparison":
+        validate_policy_window_comparison(load_json(args.input))
     elif args.kind == "alpha-selection":
         validate_policy_alpha_selection(load_json(args.input))
     elif args.kind == "snapshot":
@@ -536,6 +569,9 @@ def build_parser() -> argparse.ArgumentParser:
             "current-saver",
             "sieve",
             "arc",
+            "arc-lru-window",
+            "arc-lru-window.v2",
+            "arc-byte-aware.v1",
             "value-density",
             "value-density-v2",
             "prefix-density-v3",
@@ -595,6 +631,20 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("--bounded-belady-run-manifest", required=True, type=_path)
     compare.add_argument("--output", required=True, type=_path)
     compare.set_defaults(handler=_compare)
+
+    compare_windows = subparsers.add_parser(
+        "compare-windows",
+        help="stream and compare one policy's bounded/full replay artifacts",
+    )
+    _add_access_arguments(compare_windows)
+    compare_windows.add_argument("--bounded-decision-trace", required=True, type=_path)
+    compare_windows.add_argument("--bounded-run-manifest", required=True, type=_path)
+    compare_windows.add_argument("--bounded-evaluation", required=True, type=_path)
+    compare_windows.add_argument("--full-decision-trace", required=True, type=_path)
+    compare_windows.add_argument("--full-run-manifest", required=True, type=_path)
+    compare_windows.add_argument("--full-evaluation", required=True, type=_path)
+    compare_windows.add_argument("--output-dir", required=True, type=_path)
+    compare_windows.set_defaults(handler=_compare_windows)
 
     alpha = subparsers.add_parser(
         "select-alpha",
@@ -677,6 +727,8 @@ def build_parser() -> argparse.ArgumentParser:
             "run",
             "evaluation",
             "comparison",
+            "window-analysis",
+            "window-comparison",
             "alpha-selection",
             "snapshot",
         ),

@@ -11,6 +11,7 @@
 | [003 数据面提优与benchmark治理](003-data-path-performance-and-benchmark.md) | canonical数据面、prefix预留、I/O预算、trace与调度 | 当前结构性设计依据 |
 | [004 主数据面收敛与promotion闭环](004-main-dataplane-closeout.md) | legacy退休、原生资格、30秒修复、online/LRU配对 | 最新稳定阶段总结 |
 | [005 策略回放Stage 1](005-policy-replay-stage1.md) | 连续prefix/net评估、heldout、策略adapter及native reference | 最新本地实现总结；未形成性能收益 |
+| [006 ARC-LRU有界窗口v2](006-arc-lru-window-v2.md) | 合同合规ARC窗口策略、事件事务及source-first窗口分析 | 最新本地实现总结；旧窗口收益不能继承 |
 
 ## 使用规则
 

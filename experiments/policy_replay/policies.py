@@ -16,7 +16,9 @@ from typing import Any
 from .contracts import sha256_json, validate_cost_profile
 from .replay import (
     EvictionContext,
+    FULL_RESIDENT,
     PolicyAccessEvent,
+    PRODUCTION_BOUNDED,
     ReplayError,
     ReplayFeedback,
     ResidentCandidate,
@@ -310,6 +312,7 @@ class SIEVEPolicy:
 class _ARCEvictionProjection:
     """The selection-time ARC transition awaiting successful feedback."""
 
+    event_seq: int
     selected: tuple[str, ...]
     incoming_id: str | None
     inferred_capacity_bytes: int | None
@@ -468,6 +471,7 @@ class ByteAwareARCPolicy:
             t2.pop(content_id, None)
 
         projection = _ARCEvictionProjection(
+            event_seq=context.event_seq,
             selected=tuple(selected),
             incoming_id=incoming_id,
             inferred_capacity_bytes=inferred_capacity,
@@ -585,6 +589,563 @@ class ByteAwareARCPolicy:
                 self._t1[content_id] = event.logical_bytes
             else:
                 self._t2[content_id] = event.logical_bytes
+        self._trim_ghosts()
+
+
+class ARCLRUWindowPolicy:
+    """ARC-history target applied only inside the replay-provided LRU window.
+
+    The bounded hot path performs one classification pass over
+    ``EvictionContext.candidates`` and then consumes two window-local T1/T2
+    partitions.  It never iterates, copies, or serializes a resident or ghost
+    object outside that window.  Full mode remains an explicit diagnostic ARC
+    projection and is not the deployable complexity claim.
+    """
+
+    policy_id = "arc-lru-window.v2"
+    is_oracle_policy = False
+    fail_closed = False
+    _LIST_NAMES = ("t1", "t2", "b1", "b2")
+
+    def __init__(self) -> None:
+        self._t1: OrderedDict[str, int] = OrderedDict()
+        self._t2: OrderedDict[str, int] = OrderedDict()
+        self._b1: OrderedDict[str, int] = OrderedDict()
+        self._b2: OrderedDict[str, int] = OrderedDict()
+        self._list_bytes = {name: 0 for name in self._LIST_NAMES}
+        self._list_fingerprints = {name: 0 for name in self._LIST_NAMES}
+        self._p_bytes = 0
+        self._capacity_bytes: int | None = None
+        self._pending_access: OrderedDict[str, PolicyAccessEvent] = OrderedDict()
+        self._pending_ghost_hit: dict[str, str] = {}
+        self._pending_projection: _ARCEvictionProjection | None = None
+        self._pending_insert_projection: dict[str, _ARCEvictionProjection] = {}
+        self._fallback_insert_events: dict[str, int] = {}
+        self.last_scan_steps = 0
+
+    @property
+    def policy_config(self) -> Mapping[str, bool | str]:
+        """Immutable semantic identity recorded in every run manifest."""
+
+        return MappingProxyType(
+            {
+                "bounded_mode": "arc_target_lru_window",
+                "capacity_unit": "logical_bytes",
+                "full_mode": "byte_arc_global_diagnostic",
+                "transaction": "feedback_commit_v2",
+            }
+        )
+
+    def _values(self, name: str) -> OrderedDict[str, int]:
+        values = getattr(self, f"_{name}")
+        assert isinstance(values, OrderedDict)
+        return values
+
+    @staticmethod
+    def _entry_fingerprint(name: str, content_id: str, logical_bytes: int) -> int:
+        return int(sha256_json(["arc-lru-window.v2", name, content_id, logical_bytes]), 16)
+
+    def _add(self, name: str, content_id: str, logical_bytes: int) -> None:
+        values = self._values(name)
+        if content_id in values:
+            raise ReplayError(f"ARC v2 duplicate {name} entry: {content_id}")
+        values[content_id] = logical_bytes
+        self._list_bytes[name] += logical_bytes
+        self._list_fingerprints[name] ^= self._entry_fingerprint(
+            name, content_id, logical_bytes
+        )
+
+    def _pop(self, name: str, content_id: str) -> int | None:
+        values = self._values(name)
+        logical_bytes = values.pop(content_id, None)
+        if logical_bytes is None:
+            return None
+        self._list_bytes[name] -= logical_bytes
+        self._list_fingerprints[name] ^= self._entry_fingerprint(
+            name, content_id, logical_bytes
+        )
+        return logical_bytes
+
+    def _pop_oldest(self, name: str) -> tuple[str, int] | None:
+        values = self._values(name)
+        if not values:
+            return None
+        content_id = next(iter(values))
+        logical_bytes = self._pop(name, content_id)
+        assert logical_bytes is not None
+        return content_id, logical_bytes
+
+    def _move_to_mru(self, name: str, content_id: str) -> None:
+        values = self._values(name)
+        if content_id not in values:
+            return
+        values.move_to_end(content_id)
+
+    def _summary(self, name: str) -> Mapping[str, int | str | None]:
+        values = self._values(name)
+        return {
+            "bytes": self._list_bytes[name],
+            "count": len(values),
+            "fingerprint_xor_sha256": f"{self._list_fingerprints[name]:064x}",
+            "newest_content_id": next(reversed(values), None),
+            "oldest_content_id": next(iter(values), None),
+        }
+
+    def on_access(self, event: PolicyAccessEvent) -> None:
+        """Stage one observed access; committed ARC state changes await feedback."""
+
+        content_id = event.logical_content_id
+        self._pending_access.pop(content_id, None)
+        self._pending_access[content_id] = event
+        if content_id in self._t1 or content_id in self._t2:
+            return
+        if content_id in self._b1:
+            self._pending_ghost_hit[content_id] = "b1"
+        elif content_id in self._b2:
+            self._pending_ghost_hit[content_id] = "b2"
+
+    def _latest_pending_miss(self) -> tuple[str | None, PolicyAccessEvent | None]:
+        if not self._pending_access:
+            return None, None
+        content_id = next(reversed(self._pending_access))
+        if content_id in self._t1 or content_id in self._t2:
+            return None, None
+        return content_id, self._pending_access[content_id]
+
+    def _project_p_bytes(
+        self,
+        *,
+        incoming_id: str | None,
+        incoming: PolicyAccessEvent | None,
+        capacity_bytes: int,
+    ) -> int:
+        if incoming_id is None or incoming is None:
+            return self._p_bytes
+        ghost = self._pending_ghost_hit.get(incoming_id)
+        if ghost is None:
+            return self._p_bytes
+        b1_bytes = max(1, self._list_bytes["b1"])
+        b2_bytes = max(1, self._list_bytes["b2"])
+        if ghost == "b1":
+            delta = max(
+                incoming.logical_bytes,
+                incoming.logical_bytes * b2_bytes // b1_bytes,
+            )
+            return min(capacity_bytes, self._p_bytes + delta)
+        delta = max(
+            incoming.logical_bytes,
+            incoming.logical_bytes * b1_bytes // b2_bytes,
+        )
+        return max(0, self._p_bytes - delta)
+
+    @staticmethod
+    def _preferred_list(
+        t1_bytes: int,
+        *,
+        p_bytes: int,
+        incoming_from_b2: bool,
+    ) -> str:
+        if t1_bytes > p_bytes or (
+            t1_bytes > 0 and incoming_from_b2 and t1_bytes == p_bytes
+        ):
+            return "t1"
+        return "t2"
+
+    @staticmethod
+    def _next_partition_candidate(
+        partition: list[str],
+        index: int,
+    ) -> tuple[str | None, int]:
+        if index >= len(partition):
+            return None, index
+        return partition[index], index + 1
+
+    def _select_bounded(
+        self,
+        context: EvictionContext,
+        *,
+        incoming_id: str | None,
+        incoming: PolicyAccessEvent | None,
+        selection_p: int,
+        projected_p: int,
+    ) -> VictimDecision:
+        candidate_by_id: dict[str, ResidentCandidate] = {}
+        t1_candidates: list[str] = []
+        t2_candidates: list[str] = []
+        visible_t1_bytes = 0
+        window_bytes = 0
+        window_projection: list[list[str | int]] = []
+        for candidate in context.candidates:
+            content_id = candidate.logical_content_id
+            if content_id in candidate_by_id:
+                raise ReplayError("ARC v2 candidate window contains a duplicate ID")
+            candidate_by_id[content_id] = candidate
+            window_bytes += candidate.logical_bytes
+            if content_id in self._t1:
+                partition = "t1"
+                t1_candidates.append(content_id)
+                visible_t1_bytes += candidate.logical_bytes
+            elif content_id in self._t2:
+                partition = "t2"
+                t2_candidates.append(content_id)
+            else:
+                raise ReplayError("ARC v2 candidate is absent from resident shadow state")
+            window_projection.append([content_id, partition, candidate.logical_bytes])
+
+        if window_bytes <= 0 or context.capacity_bytes <= 0:
+            raise ReplayError("ARC v2 bounded window/capacity must be positive")
+        p_window = min(
+            window_bytes,
+            selection_p * window_bytes // context.capacity_bytes,
+        )
+        selected: list[str] = []
+        selected_from: list[str] = []
+        ranks: dict[str, int | None] = {
+            content_id: None for content_id in candidate_by_id
+        }
+        released = 0
+        rank = 0
+        t1_index = 0
+        t2_index = 0
+        preferred_first: str | None = None
+        remaining_t1_bytes = visible_t1_bytes
+        while released < context.required_free_bytes:
+            preferred = self._preferred_list(
+                remaining_t1_bytes,
+                p_bytes=p_window,
+                incoming_from_b2=False,
+            )
+            if preferred_first is None:
+                preferred_first = preferred
+            if preferred == "t1":
+                content_id, t1_index = self._next_partition_candidate(
+                    t1_candidates, t1_index
+                )
+                selected_partition = "t1"
+                if content_id is None:
+                    content_id, t2_index = self._next_partition_candidate(
+                        t2_candidates, t2_index
+                    )
+                    selected_partition = "t2"
+            else:
+                content_id, t2_index = self._next_partition_candidate(
+                    t2_candidates, t2_index
+                )
+                selected_partition = "t2"
+                if content_id is None:
+                    content_id, t1_index = self._next_partition_candidate(
+                        t1_candidates, t1_index
+                    )
+                    selected_partition = "t1"
+            if content_id is None:
+                raise ReplayError("ARC v2 candidates cannot release the required bytes")
+            candidate = candidate_by_id[content_id]
+            if selected_partition == "t1":
+                remaining_t1_bytes -= candidate.logical_bytes
+            rank += 1
+            ranks[content_id] = rank
+            selected.append(content_id)
+            selected_from.append(selected_partition)
+            released += candidate.logical_bytes
+
+        self.last_scan_steps = len(context.candidates) + len(selected)
+        projection = _ARCEvictionProjection(
+            event_seq=context.event_seq,
+            selected=tuple(selected),
+            incoming_id=incoming_id,
+            inferred_capacity_bytes=context.capacity_bytes,
+            projected_p_bytes=projected_p,
+        )
+        self._pending_projection = projection
+        switched_partition = bool(
+            preferred_first is not None
+            and selected_from
+            and selected_from[0] != preferred_first
+        )
+        reason = f"arc_lru_window_v2_{preferred_first or 'candidate'}"
+        if switched_partition:
+            reason += "_visible_partition_switch"
+        state = {
+            "capacity_bytes": context.capacity_bytes,
+            "mode": "arc_target_lru_window",
+            "p_bytes": selection_p,
+            "p_window_bytes": p_window,
+            "selected": selected,
+            "window": window_projection,
+        }
+        return VictimDecision(
+            tuple(selected),
+            candidate_scores=ranks,
+            reason=reason,
+            policy_state_digest=_state_digest(state),
+        )
+
+    def _select_full(
+        self,
+        context: EvictionContext,
+        *,
+        incoming_id: str | None,
+        incoming: PolicyAccessEvent | None,
+        projected_p: int,
+    ) -> VictimDecision:
+        candidate_by_id = {
+            candidate.logical_content_id: candidate for candidate in context.candidates
+        }
+        eligible = set(candidate_by_id)
+        t1 = OrderedDict(self._t1)
+        t2 = OrderedDict(self._t2)
+        selected: list[str] = []
+        selected_from: list[str] = []
+        ranks: dict[str, int | None] = {
+            content_id: None for content_id in candidate_by_id
+        }
+        released = 0
+        rank = 0
+        preferred_first: str | None = None
+        remaining_t1_bytes = self._list_bytes["t1"]
+        incoming_from_b2 = (
+            incoming_id is not None and self._pending_ghost_hit.get(incoming_id) == "b2"
+        )
+        while released < context.required_free_bytes:
+            preferred = self._preferred_list(
+                remaining_t1_bytes,
+                p_bytes=projected_p,
+                incoming_from_b2=incoming_from_b2,
+            )
+            if preferred_first is None:
+                preferred_first = preferred
+            primary = t1 if preferred == "t1" else t2
+            secondary = t2 if preferred == "t1" else t1
+            content_id = next((value for value in primary if value in eligible), None)
+            selected_partition = preferred
+            if content_id is None:
+                content_id = next(
+                    (value for value in secondary if value in eligible), None
+                )
+                selected_partition = "t2" if preferred == "t1" else "t1"
+            if content_id is None:
+                raise ReplayError("ARC v2 full candidates cannot release required bytes")
+            rank += 1
+            ranks[content_id] = rank
+            selected.append(content_id)
+            selected_from.append(selected_partition)
+            released += candidate_by_id[content_id].logical_bytes
+            if selected_partition == "t1":
+                remaining_t1_bytes -= candidate_by_id[content_id].logical_bytes
+            eligible.remove(content_id)
+            t1.pop(content_id, None)
+            t2.pop(content_id, None)
+
+        self.last_scan_steps = len(self._t1) + len(self._t2)
+        projection = _ARCEvictionProjection(
+            event_seq=context.event_seq,
+            selected=tuple(selected),
+            incoming_id=incoming_id,
+            inferred_capacity_bytes=context.capacity_bytes,
+            projected_p_bytes=projected_p,
+        )
+        self._pending_projection = projection
+        switched_partition = bool(
+            preferred_first is not None
+            and selected_from
+            and selected_from[0] != preferred_first
+        )
+        reason = f"arc_lru_window_v2_full_{preferred_first or 'candidate'}"
+        if switched_partition:
+            reason += "_partition_switch"
+        state = {
+            "b1": [list(item) for item in self._b1.items()],
+            "b2": [list(item) for item in self._b2.items()],
+            "capacity_bytes": context.capacity_bytes,
+            "mode": "byte_arc_global_diagnostic",
+            "p_bytes": projected_p,
+            "selected": selected,
+            "t1": [list(item) for item in t1.items()],
+            "t2": [list(item) for item in t2.items()],
+        }
+        return VictimDecision(
+            tuple(selected),
+            candidate_scores=ranks,
+            reason=reason,
+            policy_state_digest=_state_digest(state),
+        )
+
+    def select_victims(self, context: EvictionContext) -> VictimDecision:
+        if context.replay_mode not in {FULL_RESIDENT, PRODUCTION_BOUNDED}:
+            raise ReplayError(f"unsupported ARC v2 replay mode: {context.replay_mode}")
+        incoming_id, incoming = self._latest_pending_miss()
+        projected_p = self._project_p_bytes(
+            incoming_id=incoming_id,
+            incoming=incoming,
+            capacity_bytes=context.capacity_bytes,
+        )
+        if context.replay_mode == PRODUCTION_BOUNDED:
+            return self._select_bounded(
+                context,
+                incoming_id=incoming_id,
+                incoming=incoming,
+                selection_p=self._p_bytes,
+                projected_p=projected_p,
+            )
+        return self._select_full(
+            context,
+            incoming_id=incoming_id,
+            incoming=incoming,
+            projected_p=projected_p,
+        )
+
+    def _trim_ghosts(self) -> None:
+        if self._capacity_bytes is None:
+            return
+        while (
+            self._list_bytes["b1"] + self._list_bytes["b2"]
+            > self._capacity_bytes
+        ):
+            if self._b2 and (
+                not self._b1 or self._list_bytes["b2"] > self._p_bytes
+            ):
+                self._pop_oldest("b2")
+            elif self._b1:
+                self._pop_oldest("b1")
+            else:
+                break
+
+    def _apply_actual_evictions(
+        self,
+        content_ids: tuple[str, ...],
+        *,
+        learn_ghosts: bool,
+    ) -> None:
+        for content_id in content_ids:
+            logical_bytes = self._pop("t1", content_id)
+            ghost_name = "b1"
+            if logical_bytes is None:
+                logical_bytes = self._pop("t2", content_id)
+                ghost_name = "b2"
+            if logical_bytes is not None and learn_ghosts:
+                self._add(ghost_name, content_id, logical_bytes)
+
+    def _pending_miss_for_event(
+        self, event_seq: int
+    ) -> tuple[str | None, PolicyAccessEvent | None]:
+        for content_id in reversed(self._pending_access):
+            event = self._pending_access[content_id]
+            if event.event_seq != event_seq:
+                continue
+            if content_id not in self._t1 and content_id not in self._t2:
+                return content_id, event
+        return None, None
+
+    def _clear_pending_event(self, event_seq: int) -> None:
+        for content_id, event in tuple(self._pending_access.items()):
+            if event.event_seq != event_seq:
+                continue
+            self._pending_access.pop(content_id, None)
+            self._pending_ghost_hit.pop(content_id, None)
+            projection = self._pending_insert_projection.get(content_id)
+            if projection is not None and projection.event_seq == event_seq:
+                self._pending_insert_projection.pop(content_id, None)
+            if self._fallback_insert_events.get(content_id) == event_seq:
+                self._fallback_insert_events.pop(content_id, None)
+        if (
+            self._pending_projection is not None
+            and self._pending_projection.event_seq == event_seq
+        ):
+            self._pending_projection = None
+
+    def on_feedback(self, feedback: ReplayFeedback) -> None:
+        if not feedback.success:
+            self._clear_pending_event(feedback.event_seq)
+            return
+        if feedback.action == "hit":
+            for content_id in feedback.logical_content_ids:
+                event = self._pending_access.get(content_id)
+                if event is None or event.event_seq != feedback.event_seq:
+                    continue
+                self._pending_access.pop(content_id, None)
+                self._pending_ghost_hit.pop(content_id, None)
+                logical_bytes = self._pop("t1", content_id)
+                if logical_bytes is not None:
+                    self._add("t2", content_id, logical_bytes)
+                elif content_id in self._t2:
+                    self._move_to_mru("t2", content_id)
+            return
+        if feedback.action == "evict":
+            projection = self._pending_projection
+            exact_projection = (
+                projection is not None
+                and projection.event_seq == feedback.event_seq
+                and feedback.fallback_reason is None
+                and feedback.logical_content_ids == projection.selected
+            )
+            incoming_id, _ = self._pending_miss_for_event(feedback.event_seq)
+            fallback_projection = (
+                feedback.fallback_reason is not None and incoming_id is not None
+            )
+            if not exact_projection and not fallback_projection:
+                return
+            self._apply_actual_evictions(
+                feedback.logical_content_ids,
+                learn_ghosts=exact_projection,
+            )
+            if exact_projection:
+                assert projection is not None
+                if projection.inferred_capacity_bytes is not None:
+                    self._capacity_bytes = projection.inferred_capacity_bytes
+                if projection.incoming_id is not None:
+                    self._pending_insert_projection[projection.incoming_id] = projection
+            else:
+                assert incoming_id is not None
+                self._pending_ghost_hit.pop(incoming_id, None)
+                self._fallback_insert_events[incoming_id] = feedback.event_seq
+            if projection is not None and projection.event_seq == feedback.event_seq:
+                self._pending_projection = None
+            self._trim_ghosts()
+            return
+        if feedback.action != "miss_insert":
+            return
+        for content_id in feedback.logical_content_ids:
+            event = self._pending_access.get(content_id)
+            if event is None or event.event_seq != feedback.event_seq:
+                continue
+            projection = self._pending_insert_projection.get(content_id)
+            if projection is not None and projection.event_seq != feedback.event_seq:
+                continue
+            fallback_event = self._fallback_insert_events.get(content_id)
+            if fallback_event is not None and fallback_event != feedback.event_seq:
+                continue
+            self._pending_access.pop(content_id, None)
+            if projection is not None:
+                self._pending_insert_projection.pop(content_id, None)
+            fallback_insert = fallback_event == feedback.event_seq
+            if fallback_insert:
+                self._fallback_insert_events.pop(content_id, None)
+            standalone_projected_p = (
+                self._project_p_bytes(
+                    incoming_id=content_id,
+                    incoming=event,
+                    capacity_bytes=self._capacity_bytes,
+                )
+                if projection is None
+                and not fallback_insert
+                and self._capacity_bytes is not None
+                else None
+            )
+            ghost = None if fallback_insert else self._pending_ghost_hit.pop(content_id, None)
+            if fallback_insert:
+                self._pending_ghost_hit.pop(content_id, None)
+            if projection is not None:
+                if projection.inferred_capacity_bytes is not None:
+                    self._capacity_bytes = projection.inferred_capacity_bytes
+                self._p_bytes = projection.projected_p_bytes
+            elif ghost is not None and standalone_projected_p is not None:
+                self._p_bytes = standalone_projected_p
+            self._pop("b1", content_id)
+            self._pop("b2", content_id)
+            if ghost is None:
+                self._add("t1", content_id, event.logical_bytes)
+            else:
+                self._add("t2", content_id, event.logical_bytes)
         self._trim_ghosts()
 
 
@@ -1251,17 +1812,27 @@ def create_policy(
     cost_profile: Mapping[str, Any] | None = None,
     expected_model: str | None = None,
     alpha: float = 2.0,
-) -> SIEVEPolicy | ByteAwareARCPolicy | ValueDensityPolicy | PrefixDensityPolicy:
+) -> (
+    SIEVEPolicy
+    | ByteAwareARCPolicy
+    | ARCLRUWindowPolicy
+    | ValueDensityPolicy
+    | PrefixDensityPolicy
+):
     """Construct one non-oracle offline policy by stable name."""
 
     if policy_name in {"sieve", "sieve-exact.v1"}:
         if cost_profile is not None:
             raise ReplayError("SIEVE does not accept a cost profile")
         return SIEVEPolicy()
-    if policy_name in {"arc", "arc-byte-aware.v1"}:
+    if policy_name == "arc-byte-aware.v1":
         if cost_profile is not None:
-            raise ReplayError("ARC does not accept a cost profile")
+            raise ReplayError("legacy ARC does not accept a cost profile")
         return ByteAwareARCPolicy()
+    if policy_name in {"arc", "arc-lru-window", "arc-lru-window.v2"}:
+        if cost_profile is not None:
+            raise ReplayError("ARC LRU-window does not accept a cost profile")
+        return ARCLRUWindowPolicy()
     if policy_name in {
         "value-density",
         "value-density-v2",
@@ -1283,6 +1854,7 @@ def create_policy(
 
 
 __all__ = [
+    "ARCLRUWindowPolicy",
     "ByteAwareARCPolicy",
     "PrefixDensityPolicy",
     "SIEVEPolicy",
