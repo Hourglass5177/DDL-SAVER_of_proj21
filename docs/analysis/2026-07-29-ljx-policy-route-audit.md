@@ -1,5 +1,9 @@
 # ljx策略新路线审计报告
 
+> 历史提案与设计溯源。Stage 0/1及ARC-LRU v2已经后续实现，本文中的“当前路线/下一步”只
+> 代表2026-07-29检查点；现状以[当前状态](../current-status.md)和
+> [最新校准报告](2026-08-03-policy-calibration-lru-arc-v2-belady.md)为准。
+
 日期：2026-07-29
 审计范围：DDL-SAVER当前`gzy`代码、策略合同、480×4096 online/LRU原始证据，以及
 SIEVE、TinyLFU、LHD、LeCaR、CACHEUS、LRB等相关论文与实现思路。

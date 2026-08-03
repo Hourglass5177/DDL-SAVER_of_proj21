@@ -45,7 +45,6 @@
 
 - [原生收尾资格](2026-07-24-native-closeout-qualification.md)
 - [promotion复验与策略配对](2026-07-24-promotion-native-and-policy-pair.md)
-- [仓库收尾执行记录](2026-07-24-repository-closeout-execution-plan.md)
 
 ## 被删除报告的精确检索表
 
@@ -73,5 +72,6 @@
 | `docs/analysis/2026-07-17-prefix-reservation-and-recompute-cost.md` | `f79c5c1` | 设计依据；progress 003/policy contract |
 | `docs/analysis/2026-07-22-repository-consolidation-and-native-gates.md` | `f5c3ea7` | 被7月24日执行记录和progress 004取代 |
 | `docs/analysis/finals-readiness.md` | `a5ed5fa` | 过时风险摘要；current-status取代 |
+| `docs/analysis/2026-07-24-repository-closeout-execution-plan.md` | `2898224` | P0-P8执行记录已归档，最终性能准入仍为No-Go；progress 004、current-status和Git历史取代 |
 
 任何历史数字进入答辩或报告前，必须回到对应Git提交、原始工件、环境和命令重新审核。

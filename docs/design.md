@@ -241,31 +241,10 @@ catalog、tokenizer或LCP字段变化后验证结果与实际回放工件脱钩�
 
 ## 验证状态
 
-动态状态统一见`docs/current-status.md`，本设计不维护滚动实验日志。当前证据必须按提交分层：
-
-- `f5c3ea7`：short-write、queue saturation、native-copy三级恢复、MLT分类和强制双向功能；
-  当次`auto`因MLT/native=1.527回退native。
-- `7b2dcd3`（含`a30b155`）：原失败480请求trace确认promotion固定约30秒等待已闭合，
-  queue p95为1.198 ms，物理三级恢复保留。
-- `c0c57ce`：online/LRU同数据面配对入口和720项本地/原生测试；首次低压力配对物理结果
-  相同，未证明在线策略收益。
-- `db87c70`：真实Qwen3-4B tokenizer物化v3，并在同提交闭合persistence三运行/账本、
-  shared-flight、partial-prefix和MLT off/auto/on最小原生资格；一次固定顺序校准出现
-  可归属物理恢复分叉，但不证明策略收益。
-- `ec027e9`：正式point对per-request same-boundary正确性证据fail closed；当前runner不会把
-  cross-boundary digest或专项资格冒充本次480请求的payload oracle。
-- `c947811`：两个固定pair在真实Qwen3-4B服务中闭合GPU-resident reference、
-  SSD-only receipt、SSD→GPU promotion和输出一致性；该资格不覆盖普通480 replay或性能。
-- `6e23d96`：`ljx-policy`合并态的唯一低压力原生点完成；online/LRU外部恢复总量同为
-  111 blocks/1776 tokens，但来源构成不同且online端点更差，策略性能No-Go。
-- `db4ba68`：本地闭合diagnostic-only逐request/source归属、physical-key与
-  logical-position双账，以及固定`scheduler -> local_access` ghost-clock A/B runner；
-  没有运行原生A/B，也没有性能结论。
-
-当前没有正式性能、有效上下文扩展、吞吐增幅、在线压缩、多模型、多KV group或多GPU/TP/PP
-结论。v2只具备历史结构/身份/连通性合同；v3已闭合单GPU最小资格、一次开发期物理分叉校准
-和两个固定pair的same-boundary正确性，但普通480 replay仍没有逐请求同边界oracle，也缺
-顺序平衡、多seed和SLO边界，不能升级为正式性能trace。
+本设计只维护稳定架构，不维护滚动提交、测试数字和实验结果。当前能力、提交分层、最新策略
+校准、原始工件及No-Go边界统一见[当前状态](current-status.md)和
+[分析索引](analysis/README.md)。历史功能资格不能自动覆盖后续状态机改动；单元测试、逻辑
+回放和跨模式诊断也不能替代原生正确性或性能证据。
 
 ## 第三方边界
 

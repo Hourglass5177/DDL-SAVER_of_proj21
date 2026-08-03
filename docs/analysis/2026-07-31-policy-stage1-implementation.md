@@ -1,5 +1,9 @@
 # 2026-07-31 策略Stage 1本地实现与下一阶段门禁
 
+> 历史实现检查点。本文记录合同代码和当时缺口；后续已完成ARC-LRU v2及四策略calibration，
+> 但仍无heldout、完整current-SAVER snapshot或原生A/B。现状见
+> [当前状态](../current-status.md)。
+
 ## 1. 结论
 
 ljx首轮Qwen3-4B离线结果不能支持“新策略无效”的泛化结论，但足以否决当时三份实现直接进入
@@ -32,7 +36,8 @@ SIEVE与value-density完全相同的命中数不是“两个算法数学等价�
 
 - `saver.policy-eval-run.v1`：绑定run、trace role/layout、argv、环境、commit/dirty、
   access/decision/oracle/cost SHA、模型、geometry、策略源码/config、capacity/mode及计时；
-- `saver.policy-evaluation.v1`：普通命中、连续prefix、phase/scenario、decision CPU及成本；
+- `saver.policy-evaluation.v1`：普通命中、连续prefix、phase/scenario、策略选择区间墙钟
+  elapsed（历史字段`decision_cpu_ns`）及成本；
 - `saver.policy-comparison.v1`：candidate相对LRU和bounded Belady普通命中上界的硬门禁；
 - `saver.policy-alpha-selection.v1`：固定alpha网格选择；
 - `saver.native-reference-snapshot.v1`：每decision独立原生快照。

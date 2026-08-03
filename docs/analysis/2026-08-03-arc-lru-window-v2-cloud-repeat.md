@@ -1,5 +1,9 @@
 # ARC-LRU有界窗口v2云端确定性复验
 
+> 支撑性时间点报告。文末“下一步补cost/LRU/Belady”已由同日
+> [四策略成本校准](2026-08-03-policy-calibration-lru-arc-v2-belady.md)完成；当前结论以后者
+> 和[当前状态](../current-status.md)为准。
+
 ## 技术摘要
 
 `arc-lru-window.v2`在同一份canonical calibration访问流上完成两次独立bounded回放，

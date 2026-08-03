@@ -19,16 +19,16 @@ SIEVE/value-density又分别存在bounded窗口状态越界和不可解释score�
 
 - `saver.policy-eval-run.v1`绑定运行身份、trace role/layout、模型/geometry、capacity/mode、
   策略源码/config、输入工件SHA和dirty状态；
-- `saver.policy-evaluation.v1`同时报告普通hit、连续prefix、phase/scenario、decision CPU
-  及成本；
+- `saver.policy-evaluation.v1`同时报告普通hit、连续prefix、phase/scenario、策略选择区间
+  墙钟elapsed（历史字段`decision_cpu_ns`）及成本；
 - `saver.policy-comparison.v1`同时比较LRU和bounded Belady普通命中上界，拒绝身份漂移、oracle泄漏、
   fallback、semantic不稳定、成本缺失、连续prefix不增、净节省不正或超过oracle上界；
 - `saver.policy-alpha-selection.v1`只允许alpha 1/2/3，在calibration上按最大净节省、
-  最小CPU p95、最小alpha确定唯一配置。
+  最小选择elapsed p95、最小alpha确定唯一配置。
 
 连续prefix对每个request从`token_start=0`开始计数；第一个miss后，后续孤立resident block
 只属于普通hit，不再计入有效上下文。净节省为连续prefix避免的重算时间减CPU→GPU load
-和decision CPU，
+和策略选择区间墙钟elapsed，
 cost profile缺失或身份不匹配时为`N/A`。
 
 `compare/select-alpha`只接受source-first证据：上游trace/manifest/model、共同canonical

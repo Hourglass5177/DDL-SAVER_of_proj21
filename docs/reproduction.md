@@ -171,7 +171,8 @@ run-scoped目录。`db87c70`已完成同提交restart/corruption三运行及事�
 
 ## 4. Trace
 
-v2保留为历史结构/连通性候选；当前场景特有开发候选为v3。两者都不是最终正式性能trace。
+workload trace v2保留为历史结构/连通性候选；场景特有开发候选为trace v3。这里的版本号与
+`arc-lru-window.v2`策略ID无关。两者都不是最终正式性能trace。
 合同详见
 [`experiments/traces/README.md`](../experiments/traces/README.md)。
 
@@ -190,7 +191,7 @@ python experiments/generate_adaptive_trace.py \
 相同seed不能代替trace SHA。runner会重新tokenize全部prompt和group LCP；任何identity、
 SHA、coverage或请求数不一致即失败。
 
-v3会重算exact group、family/parent lineage和每条请求的eligible token-LCP来源，并验证分段
+trace v3会重算exact group、family/parent lineage和每条请求的eligible token-LCP来源，并验证分段
 arrival identity。生成必须使用当次运行相同的实际模型tokenizer；Git LFS指针、不同模型
 tokenizer或旧dirty工件不能替代。当前只做低压力connectivity或小诊断，不搜索RPS/容量，
 不进入比赛图表。
@@ -256,9 +257,13 @@ revision/content authority后做LRU/current原生snapshot逐decision重现。所
 绑定相同access/cost/model/geometry/capacity/mode；`compare-windows`是明确标记且永不产生
 原生资格的跨mode窗口诊断例外，
 heldout禁止调参。普通hit只作诊断；主门禁使用从token 0开始的continuous usable prefix和
-扣除CPU→GPU load与decision CPU后的净节省。snapshot只接受raw native事件，不能用手写
+扣除CPU→GPU load与策略选择区间墙钟elapsed后的净节省；对应工件历史字段名为
+`decision_cpu_ns`，并非进程CPU time。snapshot只接受raw native事件，不能用手写
 normalized事件；当前位置联结没有token-derived native hash证明，固定不具原生A/B资格。
-当前只完成本地代码和单元合同，尚未生成正式工件。
+当前已在clean `02831a5`和canonical calibration上生成成本画像并完成LRU、ARC-LRU v2
+bounded/full及bounded Belady逻辑工件；结果为v2净节省低于LRU、calibration No-Go。仍未
+生成heldout或完整current-SAVER native reference工件，也没有原生策略A/B。身份和SHA见
+[最新策略校准报告](analysis/2026-08-03-policy-calibration-lru-arc-v2-belady.md)。
 
 ## 6. 比赛四项指标
 
@@ -361,11 +366,11 @@ Git只提交代码、测试、简洁报告和handoff，不提交大日志。结�
 - ENOSPC、after-publish、load-cancel、short-write和queue saturation已有安全hook；真实
   crash-phase及after-publish orphan的跨重启reconciliation仍没有runner-owned hook。普通
   三运行中的事件/索引/文件账本对账只是accounting reconciliation，不能替代前述故障注入。
-- v2场景机制只保留历史兼容；v3已用真实Qwen3-4B tokenizer/KV geometry完成单GPU最小
+- trace v2场景机制只保留历史兼容；trace v3已用真实Qwen3-4B tokenizer/KV geometry完成单GPU最小
   原生资格和一次物理分叉校准；`c947811`另闭合两个固定pair的per-request same-boundary
   correctness。普通480 replay仍缺逐请求同边界oracle，也缺顺序平衡、多seed和SLO边界。
-- `db4ba68`只在本地闭合逐request/source事件、双账和ghost-clock runner；云端A/B尚未运行，
-  因此没有新增物理分叉或性能结论。
+- `db4ba68`的ghost-clock runner只保留为历史诊断合同；它没有云端A/B或性能结论，也不是
+  当前策略路线。
 - 在线策略尚未证明优于LRU，压缩尚未在线接入。
 - 最终性能、容量、四项指标和系统开销矩阵继续冻结。
 

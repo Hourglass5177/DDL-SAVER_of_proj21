@@ -10,8 +10,8 @@ DDL-SAVER是2026年全国大学生计算机系统能力大赛操作系统设计�
 **成员：** 高致远、沈茜琳、李金轩
 
 当前代码能力、证据边界、唯一任务和停止条件统一以
-[当前状态](docs/current-status.md)为准。README不内嵌commit、工作树、测试数字或当前任务，
-避免静态介绍覆盖后续代码与原始工件事实；正式性能准入也只按当前状态和对应证据判断。
+[当前状态](docs/current-status.md)为准。README不维护动态HEAD、dirty状态、测试数字或当前
+任务，避免静态介绍覆盖后续代码与原始工件事实；提交绑定的历史能力只作稳定证据导航。
 
 ## 1. 项目目标
 
@@ -64,9 +64,8 @@ Ghost追踪 + 在线乘法权重 / 确定性LRU
 称为“Ghost引导的负熵正则乘法权重更新”；历史类名和指标仍含`FTRL`，但不能据此夸大为已经
 证明的完整FTRL-Proximal收益。
 
-在线学习链在原生配对中真实活动。`db87c70`的一次固定顺序v3校准已观察到可按state/probe
-归属的物理恢复分叉，但aggregate external token相同，尚未证明online稳定优于LRU或有
-goodput收益。
+在线学习链已在原生配对中真实活动，但尚未证明online稳定优于LRU或有goodput收益。当前
+策略结论和停止条件见[当前状态](docs/current-status.md)。
 
 ### 传输与压缩
 
@@ -104,10 +103,10 @@ native是正确行为，不能报告为MLT。native handler fallback也不等于
 | 策略合并态低压力诊断 | `6e23d96` | online/LRU总恢复相同但来源构成不同，online端点更差；No-Go |
 | 逐request/source与ghost-clock合同 | `db4ba68` | 本地132项聚焦、199项收集及静态/独立审计通过；云端A/B未运行 |
 | 策略回放Stage 0 | `72a8230` | 策略隔离访问流、CPU回放、raw source对账和decision→applied闭合 |
-| 策略回放Stage 1 | 当前未提交工作树 | 连续prefix/net、heldout、离线adapter及native snapshot已本地闭合；无性能结论 |
+| 策略回放Stage 1 | `b796456` | 连续prefix/net、heldout、离线adapter及native snapshot/reference合同代码闭合；尚无完整current-SAVER snapshot工件 |
+| ARC-LRU v2与四策略校准 | `10abfc6`、实验代码`02831a5` | bounded命中微升但净节省低LRU 6.682%；calibration No-Go，无原生A/B |
 
-当前工作树`tests/test_saver`严格`200 passed`；历史`720 passed`只绑定`c0c57ce`。
-单元测试不能证明真实三级恢复、持久性或性能收益。详细数字和工件见
+单元测试不能证明真实三级恢复、持久性或性能收益。精确验证数字、提交和工件见
 [当前状态](docs/current-status.md)及
 [当前analysis](docs/analysis/README.md)。
 
@@ -141,18 +140,10 @@ native是正确行为，不能报告为MLT。native handler fallback也不等于
 runner保留带manifest、SHA256、tokenizer/LCP、arrival、phase、tenant、逐请求digest和资源
 归属的v2兼容合同；旧v2的480请求六场景仍共享同构A→B→A，只作历史连通性候选。
 
-当前v3候选把RAG、多轮对话、Agent、代码扫描、多租户和冷热迁移实现为六个不同状态机，
-并保存层级prefix lineage、逐请求逻辑eligible LCP来源、working-set epoch和分段arrival。
-`db87c70`已用真实Qwen3-4B tokenizer/KV geometry完成物化、最小原生资格和一次低压力
-online/LRU校准，并观察到6个state cell物理恢复分叉。`c947811`另用两个固定pair闭合了
-per-request same-boundary正确性资格，但普通480 replay仍没有逐请求同边界oracle；
-顺序平衡、多seed和SLO边界也未完成，因此v3仍不是正式性能trace。
-
-`6e23d96`合并态的唯一原生1 RPS点显示online与LRU均完成111 blocks/1776 external
-tokens，但online由104个SSD promotion块和7个CPU-primary块组成，LRU则全部来自SSD；
-online延迟更差。`db4ba68`已在本地补齐diagnostic-only逐request/source事件、双账闭合和
-`scheduler -> local_access`专用A/B合同，用来验证历史34块差异的ghost时钟假设；它不是
-新策略，也不是性能结果。
+trace v3把RAG、多轮对话、Agent、代码扫描、多租户和冷热迁移实现为六个不同状态机，并保存
+层级prefix lineage、逐请求逻辑eligible LCP来源、working-set epoch和分段arrival。它已用
+真实Qwen3-4B tokenizer/KV geometry完成物化和最小原生资格，但顺序平衡、多seed、SLO边界及
+正式性能资格尚未完成。历史trace和策略诊断只作为机制证据，不能冒充正式性能trace。
 
 ## 7. 快速开始
 
@@ -201,19 +192,12 @@ smoke只证明启动和基本正确性。三级恢复必须使用压力workload�
 `--require-offload-roundtrip`；MLT双向恢复使用`--require-mlt-roundtrip`。完整操作见
 [复现说明](docs/reproduction.md)。
 
-## 8. 当前开发顺序
+## 8. 开发顺序
 
-1. 冻结`db4ba68`本地诊断合同、`c947811`原生same-boundary资格和`db87c70`合并资格，不重复。
-2. 当前只做文档与本地分支同步；云端ghost-clock A/B尚未运行。
-3. 若后续明确恢复该诊断，只允许同commit/trace/arrival/资源的1 RPS
-   `scheduler -> local_access`两个online点；A任一门禁失败则B不运行。
-4. 只有该机制出现可解释物理分叉且端点结果可用后，才另行评审下一条结构候选；不追加
-   第三时钟、rate、seed或阈值。
-5. 新一轮书面Go/No-Go通过后，才解冻四项指标、系统开销、容量和跨connector矩阵。
-6. 再扩展在线压缩、多模型、GPU能力和拓扑。
-7. 三人共同完成可视化、PPT、视频、答辩、AI披露和第三方归属。
-
-详细分工和完成定义见[高级计划](docs/advanced_plan.md)。
+当前证据冻结，未经[当前状态](docs/current-status.md)记录的新书面Go不运行heldout、原生策略
+A/B、goodput、容量搜索、完整消融或最终矩阵。下一候选仍按
+`calibration -> heldout -> native reference -> 非默认原生A/B`逐级准入；稳定分工和完成定义见
+[高级计划](docs/advanced_plan.md)。
 
 ## 9. 仓库导航
 
@@ -242,7 +226,8 @@ smoke只证明启动和基本正确性。三级恢复必须使用压力workload�
 - [高级计划](docs/advanced_plan.md)
 - [实验指南](experiments/EXPERIMENT_GUIDE.md)
 - [策略回放v1合同](docs/policy-replay-contract.md)
-- [策略Stage 1分析](docs/analysis/2026-07-31-policy-stage1-implementation.md)
+- [分析与证据索引](docs/analysis/README.md)
+- [最新策略校准报告](docs/analysis/2026-08-03-policy-calibration-lru-arc-v2-belady.md)
 - [排障手册](experiments/BENCHMARK_PITFALLS.md)
 - [AI辅助披露](docs/ai-usage/README.md)
 - [第三方与参考资料](docs/references/README.md)

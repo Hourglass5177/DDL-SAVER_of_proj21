@@ -35,7 +35,8 @@ access/oracle工件manifest必须记录：
 - access/oracle文件SHA。
 
 所有JSON使用UTF-8、排序key和紧凑分隔符生成；JSONL每行以单个LF结尾。access、oracle和
-decision语义投影在相同输入和配置下必须一致。`decision_cpu_ns`是实测值，因此完整
+decision语义投影在相同输入和配置下必须一致。`decision_cpu_ns`是历史字段名，实际记录
+`perf_counter_ns`包围策略选择区间所得的墙钟elapsed，并非进程CPU time，因此完整
 decision文件SHA不承诺跨run相同；`decision_semantic_sha256`明确排除该时钟字段。未知数值
 为`null`，实际观测为零才写`0`。
 
@@ -129,7 +130,7 @@ projection，失败feedback、异常或LRU fallback必须清除pending且不得�
 - selected logical IDs；
 -稳定reason和可选有限score；
 - policy state digest；
-- decision CPU时间和算法特有有界开销。
+- 策略选择区间墙钟elapsed（历史字段`decision_cpu_ns`）和算法特有有界开销。
 
 非法、重复、数量不足、越界或异常结果确定性回退LRU并记录fallback。只有真实成功eviction
 后才发`eviction_success`；后续同logical key真实access才可产生ghost recall。失败或
@@ -198,12 +199,12 @@ access stream滚动重建或猜测当前SAVER。
 - avoided recompute us；
 - regret vs明确标注的bounded Belady普通命中上界；
 - victim逐key归属；
-- policy CPU ns/event、scan steps和metadata bytes/key。
+- 策略选择区间墙钟ns/event（历史字段`decision_cpu_ns`）、scan steps和metadata bytes/key。
 
 普通命中只作诊断。主指标按每个request从`token_start=0`开始计数，遇到第一个miss后，该
 request后续孤立resident block不再算连续可用prefix。报告overall、phase和scenario的
-`eligible_prefix_tokens`、普通命中tokens、连续prefix tokens及rate，并同时报告decision
-CPU sum/mean/p50/p95/p99、fallback、窗口截断和semantic SHA。
+`eligible_prefix_tokens`、普通命中tokens、连续prefix tokens及rate，并同时报告策略选择区间
+墙钟elapsed的sum/mean/p50/p95/p99、fallback、窗口截断和semantic SHA。
 
 存在与model/context匹配且由run manifest绑定的冷重算及CPU→GPU load cost profile时：
 
@@ -257,7 +258,8 @@ goodput或有效上下文扩展。物理指标只能来自原生`completed`事�
 - decision/logical step、请求释放的physical key数；
 - resident hash、native过滤候选顺序及真实窗口截断状态；
 - PolicySignals快照、selected victims、score/reason/fallback；
-- 成功`policy_eviction_applied`结果、state digest和decision CPU时间；LRU不产生学习feedback。
+- 成功`policy_eviction_applied`结果、state digest和策略选择区间墙钟elapsed；LRU不产生学习
+  feedback。
 
 当前producer的native单位是physical key。diagnostic decision现在同时记录：
 

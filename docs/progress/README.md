@@ -1,16 +1,16 @@
 # 阶段报告索引
 
 `docs/progress/`只保存适合队友、老师和评审阅读的稳定阶段结论。细粒度命令与工件进入唯一
-当前handoff，动态状态进入`docs/current-status.md`。2026-07-24已将27份碎片报告压缩为
-四份主题报告；逐字旧版仍可从Git历史读取。
+当前handoff，动态状态进入`docs/current-status.md`。2026-07-24先将27份碎片报告压缩为
+四份主题报告，后续新增Stage 1和ARC-LRU v2两份稳定阶段；逐字旧版仍可从Git历史读取。
 
 | 阶段 | 内容 | 当前作用 |
 |---|---|---|
 | [001 基础研究与旧主线演进](001-foundation-and-legacy-evolution.md) | 模拟器、旧connector、packed/MLT探索和错误教训 | 解释为什么退休第二套数据面 |
 | [002 策略、指标与原生校准](002-policy-metrics-and-native-calibration.md) | 策略合同、四项指标、资源与公平性合同 | 稳定方法论 |
 | [003 数据面提优与benchmark治理](003-data-path-performance-and-benchmark.md) | canonical数据面、prefix预留、I/O预算、trace与调度 | 当前结构性设计依据 |
-| [004 主数据面收敛与promotion闭环](004-main-dataplane-closeout.md) | legacy退休、原生资格、30秒修复、online/LRU配对 | 最新稳定阶段总结 |
-| [005 策略回放Stage 1](005-policy-replay-stage1.md) | 连续prefix/net评估、heldout、策略adapter及native reference | 最新本地实现总结；未形成性能收益 |
+| [004 主数据面收敛与promotion闭环](004-main-dataplane-closeout.md) | legacy退休、原生资格、30秒修复、online/LRU配对 | 主数据面稳定收口依据 |
+| [005 策略回放Stage 1](005-policy-replay-stage1.md) | 连续prefix/net评估、heldout、策略adapter及native reference | 策略回放Stage 1基础合同 |
 | [006 ARC-LRU有界窗口v2](006-arc-lru-window-v2.md) | 合同合规ARC窗口策略、事件事务及source-first窗口分析 | bounded命中微升但净节省低LRU 6.682%；calibration No-Go |
 
 ## 使用规则

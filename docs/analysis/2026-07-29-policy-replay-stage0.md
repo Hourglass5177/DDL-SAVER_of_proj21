@@ -1,5 +1,8 @@
 # 策略回放Stage 0实现报告
 
+> 历史实现检查点。Stage 1、ARC-LRU v2及四策略校准已在后续报告完成；本文末尾的缺口和
+> 下一步不得当作当前任务。现状见[当前状态](../current-status.md)。
+
 日期：2026-07-29
 
 ## 1. 结论
@@ -46,7 +49,8 @@ reuse-before-eviction和Belady信息只存在于oracle sidecar。
 - `saver.native-eviction-decision.v1`：scheduler diagnostic原生候选/选择事件。
 
 原生事件记录resident/candidate顺序和SHA、candidate signals、proposed/selected、
-fallback、policy state SHA、decision CPU时间，并用`decision_id`连接成功
+fallback、policy state SHA、策略选择区间墙钟elapsed（历史字段`decision_cpu_ns`），并用
+`decision_id`连接成功
 `policy_eviction_applied`。SAVER另外发学习feedback，LRU保持零学习事件。finished owner
 从活动映射移除后，diagnostic仍保留一个有界的最后
 request/position绑定，用于后续logical/native映射；summary模式不维护该表。同一run内

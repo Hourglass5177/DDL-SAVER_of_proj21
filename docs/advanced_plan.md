@@ -1,6 +1,6 @@
 # DDL-SAVER 决赛阶段高级计划
 
-更新日期：2026-07-31
+更新日期：2026-08-03
 
 本文只维护稳定目标、优先级、工作包、分工和完成定义。动态状态见
 [current-status.md](current-status.md)，当前执行事实见
@@ -62,7 +62,7 @@ GPU、CPU和SSD三级KVCache。决赛系统需要：
 
 gzy定义trace/benchmark；ljx审查策略场景；sql协助生成与统计。
 
-v2只保留为结构/连通性候选。当前v3本地候选已为六类场景分别建模：
+trace v2只保留为历史兼容和结构/连通性候选。trace v3已为六类场景分别建模：
 
 - RAG热点文档、相似查询与一次性噪声；
 - 多轮会话回访、隔离与旧轮次再激活；
@@ -71,17 +71,17 @@ v2只保留为结构/连通性候选。当前v3本地候选已为六类场景分
 - 多租户隔离、干扰、公平性与热点租户切换；
 - 冷热集合A→B→A、变速到达与旧热集回访。
 
-v3还保存token lineage、eligible reuse来源、pressure epoch和分段arrival。先在实际
-Qwen3-4B tokenizer/KV geometry上复核，再做少量受控working-set校准。只有online和LRU产生
-可按scenario/state/probe归属的物理选择差异且低压guardrail不过度退化，才进入顺序平衡、
-多seed和SLO边界正式配对。
+trace v3还保存token lineage、eligible reuse来源、pressure epoch和分段arrival，并已用实际
+Qwen3-4B tokenizer/KV geometry完成物化和最小资格；一次开发期策略校准也已完成。顺序平衡、
+多seed和SLO边界正式配对继续冻结。当前策略下一步遵循WP3的calibration门禁，不重复trace
+物化或恢复旧trace-first路线。
 
 ### WP3 在线策略
 
-负责人：ljx；gzy提供稳定合同并最终审计。
+负责人：gzy；ljx有时间时可在稳定接口内贡献离线adapter，最终合同和审计仍由gzy负责。
 
 - gzy维护policy replay核心、合同、CLI、heldout、native snapshot和正式门禁；
-- ljx只在`experiments/policy_replay/policies.py`迭代SIEVE、ARC、value/prefix density等
+- 策略贡献只在`experiments/policy_replay/policies.py`迭代SIEVE、ARC、value/prefix density等
   离线adapter，不修改生产默认策略或SSD/payload/allocator/ref/async状态；
 - canonical calibration只在alpha 1/2/3中选一次；heldout禁止调参；
 - 只有candidate连续prefix和扣除CPU→GPU load后的净节省都严格优于LRU、不超过bounded
@@ -133,10 +133,10 @@ partial-prefix和MLT off/auto/on最小合并资格。真实crash-phase/orphan跨
 
 ### B. Trace与策略校准
 
-场景特有v3已用真实Qwen3-4B tokenizer/KV geometry物化并完成一次固定顺序校准，观察到
-可归属物理恢复分叉，但尚无策略收益结论。`c947811`已用两个固定pair闭合per-request
-same-boundary payload correctness；新的书面Go后先做最小固定资源性能/开销定点，有可解释
-物理收益后才进入顺序平衡、多seed和SLO边界。
+trace v3已用真实Qwen3-4B tokenizer/KV geometry物化并完成最小资格；`c947811`另用两个
+固定pair闭合per-request same-boundary payload correctness。最新逻辑校准中ARC-LRU v2
+bounded命中微升但净节省低于LRU，已按门禁停止。新的书面Go只允许先开发64候选窗口内的
+低成本评分；calibration和heldout依次通过后，才进入native reference及非默认原生A/B。
 
 ### C. 策略/压缩开发
 
@@ -164,7 +164,7 @@ same-boundary payload correctness；新的书面Go后先做最小固定资源性
 | 成员 | 主责 | 边界 |
 |---|---|---|
 | gzy | policy replay核心/工件、数据面、vLLM、trace/benchmark、指标、兼容、架构和最终审计 | 为ljx/sql提供稳定接口并拥有正式门禁 |
-| ljx | `policies.py`离线adapter算法及其说明、复杂度和semantic SHA | 不修改核心回放、生产默认策略或payload/ref/index/async |
+| ljx | 有时间时贡献`policies.py`离线adapter、复杂度和semantic SHA | 不修改核心回放、生产默认策略或payload/ref/index/async；当前不作为阻塞依赖 |
 | sql | 在线压缩、实验统计与可视化 | 从codec接入并遵守指标合同 |
 | 三人共同 | 正式结论、PPT、视频、文档、答辩和披露 | 逐项核对证据 |
 

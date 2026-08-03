@@ -41,7 +41,7 @@ config为准。
 
 ## 4. Workload与容量
 
-### 常见错误
+### Workload常见错误
 
 - 用每种connector自己的GPU block数生成不同filler；
 - 通过vLLM启动容量失败制造“SSD压力”；
@@ -98,7 +98,7 @@ prefill与cached/open-tail可能走不同数值路径，digest差异只能作为
 - 两种load都做staged all-or-nothing CPU commit。
 - restart store批次可以部分成功，但严格资格要求store/load failure均为0。
 
-### 常见错误
+### SSD事务常见错误
 
 - 先发布resident再完成物理写；
 - short-write或回压仍计store/hit；

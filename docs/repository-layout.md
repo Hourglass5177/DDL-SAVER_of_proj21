@@ -58,7 +58,7 @@
 | `experiments/EXPERIMENT_GUIDE.md` | 实验顺序和命令 |
 | `experiments/BENCHMARK_PITFALLS.md` | 当前排障手册 |
 | `tests/test_saver/` | 不超过200项的核心单元合同；真实GPU、跨进程和正式指标走实验/原生资格 |
-| `docs/progress/` | 五份稳定阶段报告 |
+| `docs/progress/` | 稳定阶段报告索引（当前001至006） |
 | `docs/analysis/` | 当前详细证据和历史证据索引 |
 | `archive/legacy/` | 早期归档，不参与活跃导入或默认测试 |
 
