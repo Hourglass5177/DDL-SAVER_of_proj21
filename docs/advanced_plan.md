@@ -3,18 +3,17 @@
 更新日期：2026-08-03
 
 本文只维护稳定目标、优先级、工作包、分工和完成定义。动态状态见
-[current-status.md](current-status.md)，当前执行事实见
-[`handoff/gzy/2026-07-24-repository-closeout.md`](../handoff/gzy/2026-07-24-repository-closeout.md)。
-禁止把单次运行数字持续追加到本文。
+[current-status.md](current-status.md)；handoff只在长时间中断、云端连续run或里程碑时按需
+读取。禁止把单次运行数字持续追加到本文。
 
 ## 1. 总目标
 
 DDL-SAVER面向显存受限、长上下文、高压力和动态在线负载，在不修改vLLM源码的前提下管理
 GPU、CPU和SSD三级KVCache。决赛系统需要：
 
-1. **正确**：完整块闭环、真实GPU恢复、持久性、故障、并发和引用语义闭合。
-2. **有界**：队列、内存、owner、promotion、后台任务和SSD写放大均有硬预算。
-3. **高效**：低压力退化有限，高压力/长上下文/低显存下换取更大工作集、命中和goodput。
+1. **核心正确**：代表性输出正确、完整块真实恢复、公平A/B和关键引用语义闭合。
+2. **高效**：低压力退化有限，高压力/长上下文/低显存下换取更大工作集、命中和goodput。
+3. **有界**：队列、内存、owner、promotion、后台任务和SSD写放大均有硬预算。
 4. **自适应**：在线策略在cold/learn/shift/adapt/recall形成可归属反馈，并在公平配对中
    产生优于确定性LRU的可解释物理结果。
 5. **可移植**：先做好vLLM单卡主线，再扩展模型、GPU能力、拓扑和其他引擎adapter。
@@ -24,13 +23,16 @@ GPU、CPU和SSD三级KVCache。决赛系统需要：
 
 所有决策按以下顺序：
 
-1. 错误与数据层正确性；
-2. 短板提高，避免明显弱于合理基线；
-3. 长板放大，证明高压、长上下文和低资源优势；
-4. 新功能，包括压缩、模型、拓扑和引擎兼容。
+1. 核心正确性底线；
+2. 可测量的性能提升；
+3. 当前最大瓶颈；
+4. 比赛交付；
+5. 工程完整性、扩展兼容和长期维护。
 
-允许付出受控迁移和CPU/SSD开销，前提是换来可验证的命中、有效工作集、goodput或适应收益，
-且低压力退化有界。禁止为速度关闭三级路径、削弱正确性或改变比较工作集。
+学生比赛阶段不默认追求生产系统式的全故障矩阵。允许把与当前修改无关的restart、fault、
+concurrency、partial、MLT和拓扑资格延后到Candidate或Release；但不得关闭真实恢复、伪造命中、
+改变比较工作集或省略最低provenance。受控CPU/SSD开销必须换来可验证的命中、工作集、goodput
+或适应收益，且低压力guardrail有界。
 
 ## 3. 固定架构边界
 
@@ -125,6 +127,19 @@ native传输fallback只证明传输选择，不证明整个SAVER多拓扑支持�
 
 ## 5. 阶段与准入
 
+所有工作包共用三级工作流：
+
+- **Fast**：围绕一个瓶颈做单次固定点和最小正确性检查，未达到预设收益立即停止；
+- **Candidate**：重复同配置A/B，补guardrail及实际受影响状态机的聚焦门禁；
+- **Release**：最终候选、合并检查点或对外结论才跑全套本地检查、相关原生资格和独立审计。
+
+性能冲刺Go由`current-status`记录，覆盖其冻结固定点内的Fast迭代；heldout、goodput、容量搜索、
+完整消融和最终矩阵仍需单独Go。普通Fast迭代不更新handoff，不产生新的analysis或progress。
+
+多Agent只在并行收益明确时使用。只读、日志、测试和数值复核优先`Luna-max`，不再默认使用
+Spark；边界明确的实现型Coder优先`Sol-high`或更高强度。平台未暴露对应模型时由主Agent处理
+或明确记录回退，不静默选择更低能力模型。
+
 ### A. 最终候选功能闭环
 
 `db87c70`已在单GPU Qwen3-4B上闭合同提交persistence三运行/账本、shared-flight、
@@ -135,8 +150,9 @@ partial-prefix和MLT off/auto/on最小合并资格。真实crash-phase/orphan跨
 
 trace v3已用真实Qwen3-4B tokenizer/KV geometry物化并完成最小资格；`c947811`另用两个
 固定pair闭合per-request same-boundary payload correctness。最新逻辑校准中ARC-LRU v2
-bounded命中微升但净节省低于LRU，已按门禁停止。新的书面Go只允许先开发64候选窗口内的
-低成本评分；calibration和heldout依次通过后，才进入native reference及非默认原生A/B。
+bounded命中微升但净节省低于LRU，已按门禁停止。若`current-status`选择64候选窗口的新策略
+冲刺，稳定准入顺序是先在calibration验证低成本评分；通过后才进入heldout，再进入native
+reference及非默认原生A/B。本计划本身不授予Go。
 
 ### C. 策略/压缩开发
 
@@ -148,8 +164,9 @@ bounded命中微升但净节省低于LRU，已按门禁停止。新的书面Go�
 
 ### E. 正式实验
 
-只有书面Go/No-Go通过后，才依次运行功能资格、四项指标、系统开销、适应性、消融和统计
-复验。图表只来自同一最终commit和可追溯工件。
+四项指标、系统开销、heldout、goodput、容量、消融和统计复验按工作包分别取得专项书面Go，
+一个Release或性能冲刺Go不能自动解冻全部项目。最终候选先补其修改面相关功能资格；没有
+触及的工程状态机不为形式完整性自动重跑。图表只来自同一最终commit和可追溯Release工件。
 
 开发期ghost-clock或source-attribution配对只用于解释策略决定到物理执行之间的机制，
 不构成新驱逐/加载策略，也不具备性能claim资格。其精确提交、授权和下一步始终以
@@ -174,21 +191,22 @@ bounded命中微升但净节省低于LRU，已按门禁停止。新的书面Go�
 
 - 已知P0/P1数据层错误闭合；
 - 两个固定pair的same-boundary正确性资格已闭合，普通正式point仍须逐点fail closed；
-- 最终候选的正常、restart、故障、并发、partial和传输资格稳定；
+- 最终候选的正常路径以及实际触及的restart、故障、并发、partial或传输资格稳定；
 - CPU/GPU/SSD队列、内存、promotion和后台任务有界；
 - 代表性定点无未解释结构性退化；
 - 默认配置不选择已知显著慢于fallback的实现；
 - trace场景确有不同机制，online/LRU校准出现可解释物理分叉；
 - 四项指标、资源、正确性和跨connector公平合同稳定。
 
-任一身份、arrival、正确性、物理命中、资源归属或pair合同失败即停止扩大测试。
+任一身份、arrival、正确性、物理命中、资源归属或pair合同失败即停止扩大测试。未触及的
+生产级故障/拓扑矩阵不再作为进入比赛性能测试的普遍前置条件。
 
 ## 8. 最终完成定义
 
-1. 最终commit上的原生三级、持久化、故障、并发和传输证据。
+1. 最终commit上的代表性输出、真实GPU恢复、公平A/B，以及候选实际触及的数据面资格。
 2. SAVER与全部baseline的四项指标和系统开销直接可读。
 3. 多场景trace的正确性、phase适应、绝对指标和不确定性。
-4. 在线策略相对LRU的可归属收益。
-5. 压缩的质量、容量和成本联合收益。
-6. 至少一个非默认模型及能力受限环境的明确fallback证据。
-7. 文档、代码、工件、AI披露和第三方归属一致。
+4. 至少一项相对合理baseline可归属、可重复且足以支撑比赛展示的性能长板。
+5. 在线策略、压缩、多模型和多拓扑只在它们成为最终卖点时完成对应联合收益/资格，不再全部
+   作为交付阻塞项。
+6. 文档、代码、Release工件、AI披露和第三方归属一致。

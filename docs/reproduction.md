@@ -46,6 +46,28 @@ LMCache或驱动。依赖缺失时先记录，再做最小安装。
 
 ## 2. 本地验证
 
+验证按修改风险分级，不再把以下完整集合当作每次修改的前置动作。
+
+### Fast（默认）
+
+- 文档：目标链接/路径和`git diff --check`；改CLI、仓库布局或模块边界时补对应help、hygiene或
+  boundary检查；
+- policy replay/adapter：对应策略测试、validator或CLI help；
+- runner/trace/metrics：对应单测、CLI help及最小工件validator；
+- 数据面：受影响模块的聚焦测试和最小语法/导入检查。
+
+具体路径到验证升级的映射见[仓库目录说明](repository-layout.md#按修改面验证)。跨多个受保护
+模块或影响面无法可靠界定时，不猜测最小集合，直接升级Release。
+
+### Candidate
+
+固定点达到预设收益后，重复同配置A/B，并补受影响状态机的相关更广测试。源码修复要重跑原
+失败命令一次；restart、fault、concurrency、partial和MLT只在修改面涉及它们时执行。
+
+### Release
+
+最终候选、合并检查点或对外结论执行完整集合：
+
 ```bash
 python -m pytest tests/test_saver -q
 python scripts/check_module_boundaries.py
@@ -54,8 +76,8 @@ python -m compileall -q src experiments scripts tests/test_saver
 git diff --check
 ```
 
-完整测试数量随代码变化；报告必须写命令、提交和实际输出。测试通过只说明局部合同，不证明
-真实vLLM恢复、持久化或性能收益。
+完整测试数量随代码变化；报告必须写实际执行的命令和输出，不能把Fast检查写成Release资格。
+单元测试只说明局部合同，不证明真实vLLM恢复、持久化或性能收益。
 
 WSL smoke：
 
@@ -68,9 +90,12 @@ SAVER_LOAD_VERIFY=1 python src/runtime/saver_bench.py \
 
 WSL effective engine可能是`wsl-safe-copy`，不能作为原生MLT证据。
 
-## 3. 原生Linux强制顺序
+## 3. 原生Linux按修改面验证
 
-必须按顺序，正确性失败后不继续收益测试。
+首次进入新环境先完成3.1身份记录。普通Fast/Candidate性能迭代只运行能验证当前瓶颈的固定点；
+触及GPU/CPU恢复才执行三级和MLT，触及SSD格式/持久化才执行restart/corruption，触及owner、
+flight、reservation或取消才执行故障、并发和partial。Release阶段再把最终候选实际触及的
+资格串联。任何级别正确性失败后都不继续收益测试。
 
 ### 3.1 仓库与环境
 
@@ -166,8 +191,8 @@ run-scoped目录。`db87c70`已完成同提交restart/corruption三运行及事�
 - partial-prefix必须按真实KV geometry构造可达的SSD前置条件；
 - 没有runner-owned phase hook的真实crash/reconciliation写`unsupported/N/A`，不得伪造。
 
-代码变更后先跑最窄回归，再跑完整测试，最后只重跑受影响原失败命令。同一失败在前提不变时
-最多重跑两次。
+代码变更先跑最窄回归；Candidate再跑相关更广测试并重跑原失败命令；Release才跑完整测试。
+同一失败在前提不变时最多重跑两次。
 
 ## 4. Trace
 
@@ -333,22 +358,20 @@ count/mean/p50/p95/p99。策略EWMA不能替代迁移延迟。
 
 ## 9. 工件和证据
 
-每个run-scoped目录至少保存：
+工件按验证级别保留，默认入口是summary而不是raw日志：
 
-```text
-command/argv
-environment
-single_result或point result
-server/client日志
-metrics shards和汇总
-trace/manifest身份
-资源样本
-cleanup记录
-MANIFEST.sha256
-```
+- Fast：保存command/argv、核心环境、result/summary和trace/manifest身份；raw日志只在`tmp/`
+  短期保留，明显无收益的run登记摘要后即可清理。
+- Candidate：保留summary/evaluation、关键raw shard或其SHA、资源与正确性证据、cleanup和
+  manifest。
+- Release：保留完整raw日志/metrics、summary、资源、正确性、cleanup及`MANIFEST.sha256`，
+  形成不可变审计入口。
 
-Git只提交代码、测试、简洁报告和handoff，不提交大日志。结论必须写commit、环境、命令、
-模型、connector、workload、重复次数、工件位置和限制。
+每个性能方向长期只保留一个baseline、一个best candidate和一个仍需定位的last failure。
+其余可再生raw/decision trace只有在摘要、SHA、可重建来源和精确删除清单闭合后才删除。
+
+Git只提交代码、测试和会影响决策的简洁报告；普通Fast迭代不更新handoff。任何性能结论仍须
+写commit、环境、命令、模型、connector、workload、重复次数、工件位置和限制。
 
 ## 10. 进程与安全
 

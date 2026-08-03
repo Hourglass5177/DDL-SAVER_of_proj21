@@ -18,7 +18,7 @@
 |---|---|
 | `README.md` | 项目概览、证据边界和导航 |
 | `docs/current-status.md` | 唯一动态状态入口 |
-| `handoff/` | 唯一当前执行交接 |
+| `handoff/` | 长时间中断、云端连续run或里程碑检查点交接 |
 | `requirements*.txt`、`pytest.ini` | 依赖与测试配置 |
 | `third_party/` | 第三方边界、许可证和归属 |
 
@@ -62,6 +62,21 @@
 | `docs/analysis/` | 当前详细证据和历史证据索引 |
 | `archive/legacy/` | 早期归档，不参与活跃导入或默认测试 |
 
+## 按修改面验证
+
+| 修改范围 | Fast | Candidate/Release升级 |
+|---|---|---|
+| 文档 | 目标链接/路径、`git diff --check` | 改CLI/路径时补help或hygiene；发布时全局链接检查 |
+| `experiments/policy_replay/`、policy/scoring | 对应策略测试、validator/help | 同一calibration重复A/B；不自动跑SSD/MLT |
+| SSD格式、codec、持久化 | 对应SSD聚焦测试 | restart/corruption及相关fault |
+| promotion、owner、flight、reservation、cancel | 对应manager聚焦测试 | shared-flight、partial、cancel及最小原生资格 |
+| MLT/GPU transfer/geometry | 对应handler/geometry测试 | 三级与MLT相关模式，不自动跑策略矩阵 |
+| runner、trace、metrics | 对应CLI、trace/metrics validator | 固定点原始工件和公平性合同 |
+| 跨多个受保护模块或影响面无法界定 | 相关测试集合 | 直接升级Release完整检查及一次独立审计 |
+
+Fast是默认；只有固定点达到预设收益或影响面无法可靠界定才升级。完整检查命令是Release入口，
+不是每次修改的固定成本。
+
 ## 禁止事项
 
 - 不恢复旧`SAVERConnector`/`SAVERConnectorV2`或第二套catalog/payload/storage。
@@ -70,7 +85,7 @@
 - 不因测试多而批量删除覆盖；只删除与已退休实现绑定且无活跃合同的测试。
 - 新能力先确定所有权和失败语义，再选择模块。
 
-## 检查
+## Release检查
 
 ```bash
 python scripts/check_module_boundaries.py

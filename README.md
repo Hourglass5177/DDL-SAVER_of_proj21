@@ -194,10 +194,15 @@ smoke只证明启动和基本正确性。三级恢复必须使用压力workload�
 
 ## 8. 开发顺序
 
-当前证据冻结，未经[当前状态](docs/current-status.md)记录的新书面Go不运行heldout、原生策略
-A/B、goodput、容量搜索、完整消融或最终矩阵。下一候选仍按
-`calibration -> heldout -> native reference -> 非默认原生A/B`逐级准入；稳定分工和完成定义见
-[高级计划](docs/advanced_plan.md)。
+项目采用Fast/Candidate/Release三级工作流。日常Fast迭代只读取本地协作规范、动态状态和
+受影响模块，运行最小高信息量检查；固定点出现预设收益后才升级Candidate并重复A/B及补
+受影响状态机门禁；最终候选或对外结论才执行Release全套验证。工作流减少无关工程核验，
+不降低输出正确、真实GPU命中、公平A/B、最小provenance及操作安全五项底线。
+
+当前证据冻结，未经[当前状态](docs/current-status.md)记录的新性能冲刺Go不运行固定点；
+heldout、原生策略A/B、goodput、容量搜索、完整消融或最终矩阵仍需分别书面Go。下一策略候选
+仍按`calibration -> heldout -> native reference -> 非默认原生A/B`逐级准入；稳定分工和完成
+定义见[高级计划](docs/advanced_plan.md)。
 
 ## 9. 仓库导航
 
@@ -214,7 +219,7 @@ A/B、goodput、容量搜索、完整消融或最终矩阵。下一候选仍按
 | `tests/test_saver/` | 主线测试 |
 | `docs/current-status.md` | 唯一动态状态入口 |
 | `docs/progress/` | 稳定阶段报告索引 |
-| `handoff/gzy/` | 唯一当前执行交接 |
+| `handoff/gzy/` | 长时间中断、云端连续run或里程碑使用的当前交接 |
 
 完整维护边界见[仓库目录说明](docs/repository-layout.md)。
 

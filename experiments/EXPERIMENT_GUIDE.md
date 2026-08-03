@@ -4,21 +4,23 @@
 [`docs/current-status.md`](../docs/current-status.md)，排障见
 [`BENCHMARK_PITFALLS.md`](BENCHMARK_PITFALLS.md)。
 
-## 1. 当前阶段
+## 1. 工作流与动态Go
 
-正式性能矩阵、goodput边界、容量搜索和完整消融仍冻结。此前4096数据层候选和
-旧online策略点均已形成各自No-Go，不得重跑或继续调阈值。当前只解冻策略Stage 0的本地
-改进链：固定heldout trace、离线adapter、连续prefix/net分析、bounded Belady比较和
-native reference snapshot工具。真实Qwen工件、云端原生snapshot及生产策略A/B只有本节
-门禁全部通过并收到单独云端Go后才执行。开发期只允许：
+本文只维护稳定实验合同，不维护“当前解冻到哪一步”。实际唯一任务、已完成不重做、性能
+冲刺Go和停止条件只看[`docs/current-status.md`](../docs/current-status.md)。
 
-1. 与最终候选变更直接相关的聚焦单元测试；
-2. 原生Linux最小功能资格；
-3. 能定位结构性问题的定点诊断；
-4. 场景特有trace开发后的少量online/LRU校准。
+实验工作按三级推进：
 
-不得重跑4096，也不要用8192、增加seed或矩阵绕过失败。已有同commit、同环境、同配置
-证据不得因切换对话重复运行。
+| 级别 | 目标 | 默认工件与验证 |
+|---|---|---|
+| Fast | 最便宜地证伪一个性能假设 | 单次固定点、summary、最小正确性/身份 |
+| Candidate | 确认超过预设阈值的候选 | 重复A/B、guardrail、受影响状态机门禁、关键raw |
+| Release | 形成最终候选或对外结论 | 全套本地检查、相关原生资格、完整raw/资源/审计 |
+
+每个性能冲刺必须预先写明一个瓶颈、主要指标、固定点、baseline、最小值得继续的收益和
+guardrail。Fast点无明显改善即停止，不追加seed、rate或矩阵；达到阈值才升级Candidate。
+冲刺级Go允许在已冻结固定点内迭代，不等于heldout、goodput、容量搜索、完整消融或最终矩阵
+Go。已有同commit、环境和配置证据不得因切换对话重复运行。
 
 ## 2. 模式与能力
 
@@ -44,7 +46,7 @@ python -m experiments.policy_replay --help
 
 CLI以当前`--help`为准。不要从旧报告手抄已经删除的参数。
 
-## 4. 强制执行顺序
+## 4. 分级执行路线
 
 ### 4.1 环境和仓库
 
@@ -52,6 +54,9 @@ CLI以当前`--help`为准。不要从旧报告手抄已经删除的参数。
 LMCache、模型revision和关键环境。发现未知脏工作树停止，不覆盖。
 
 ### 4.2 单元与静态检查
+
+Fast只运行受影响测试、validator或最小语法/CLI检查；Candidate运行相关更广测试。以下完整
+集合只在Release、合并检查点或修改范围广到无法可靠选择测试时执行：
 
 ```bash
 python -m pytest tests/test_saver -q
@@ -61,7 +66,8 @@ python -m compileall -q src experiments scripts tests/test_saver
 git diff --check
 ```
 
-小改动先跑聚焦测试，多个批次稳定后统一跑全套；不要每改一行跑一次全套。
+源码修复在Candidate阶段重跑原失败命令一次。不要每改一行跑全套，也不要为不相关的策略、
+SSD、MLT、trace或runner模块互相追加资格。
 
 ### 4.2.1 策略Stage0离线合同
 
@@ -423,7 +429,13 @@ phase恢复，而不是只报告Ghost hit。
 
 ## 13. 工件与报告
 
-每次结论必须记录：
+Fast默认保留summary入口：commit/dirty、核心环境、完整argv、trace/arrival身份、结果、正确性
+和限制；raw日志可在`tmp/`短期保留。Candidate增加关键raw shard或SHA、资源和重复A/B；
+Release保留完整raw、summary、资源、正确性、cleanup和`MANIFEST.sha256`。
+
+每个性能方向长期保留baseline、best candidate和last useful failure。Fast/Candidate中其余可再生
+raw在summary、SHA、可重建来源和精确删除清单闭合后可清理；Release用于正式结论的失败、
+N/A、raw和审计索引必须完整保留。所有级别的结论至少记录：
 
 - commit/dirty和环境；
 - 完整argv、模型、mode、workload、资源和重复次数；
@@ -432,11 +444,13 @@ phase恢复，而不是只报告Ghost hit。
 - 绝对指标、错误、正确性和资源；
 - 不成立的结论和下一步。
 
-大日志只留`tmp/`。Git提交简洁报告和handoff，不提交模型、缓存、凭证或生成结果。
+Git只提交影响决策的简洁报告；普通Fast迭代不更新handoff。长时间中断、云端连续run、重大
+实现、Release或明确设定的提交/推送检查点才更新canonical handoff。不提交模型、缓存、凭证
+或生成结果。
 
-## 14. 当前Go/No-Go
+## 14. Release与正式性能Go/No-Go
 
-当前为No-Go。解冻最终矩阵前必须：
+实际Go/No-Go只由`docs/current-status.md`声明。解冻最终矩阵前必须：
 
 - `db87c70`的单GPU最小功能资格、场景特有v3和一次可解释物理分叉校准已经完成，不重复；
 - `c947811`已在clean原生环境闭合两个固定pair的GPU-resident reference、SSD→GPU promotion、
