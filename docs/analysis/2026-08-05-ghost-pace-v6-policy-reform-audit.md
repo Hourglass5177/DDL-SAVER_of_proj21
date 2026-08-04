@@ -1,13 +1,27 @@
-# Ghost-PACE v6策略改革审计与实施计划
+# Ghost-PACE v6策略改革、实现与Fast审计
 
-> 日期：2026-08-05。代码基线为`gzy@38d52515189d662ec0fd9586b9cdf6c4423aed59`，
-> 本文只做源码/既有工件审计、公开论文调研、瓶颈定位和后续计划；没有修改策略源码，没有生成
-> 新decision，没有运行LRU、候选回放、heldout、原生A/B、goodput或重型测试。
+> 日期：2026-08-05。实现起点为`gzy@525b9542aa5da4862f1458ae3c13bb6b70703fdc`，
+> clean源码checkpoint为`0b12bd6e2a14b6b2ee117f9a87fffa34206a11fa`。本文前半保留实现前
+> 审计与预登记，后半记录聚焦正确性、两段式target和唯一canonical calibration Fast。
+> 纯LRU、Belady和cost全部继承冻结authority，没有重跑；没有Candidate repeat、heldout、
+> 原生A/B、goodput、容量搜索或完整矩阵。
 
 ## 1. 结论先行
 
-当前值得进入下一轮实现审查的方向是：**同一64块LRU安全窗口内的双专家真实责任混合**。
-它不是“给LRU再加一个分数”，而是让两个可独立复核的策略各自产生完整victim proposal：
+预登记的双专家真实责任混合已完成实现和最便宜全量证伪，结论为 **Fast No-Go**。
+两段式target成功修复了`trace-00202`的局部错杀，但全局连续prefix相对冻结LRU只增加
+`1,312 tokens / +0.066732 pp`，低于`+0.25 pp`门；净节省仅`+1.854228 s`，低LRU
+`14.919809 s`。total-wall P95为LRU的`1.180624x`、fallback为0，所以不是3x速度
+guardrail击败，而是信号泛化与热路径净收益同时不足。
+
+算法上，v6的`+3,888`普通命中中有`2,576`是首断点之后的散点；全部`+1,312`连续
+增益只来自`multi_tenant`，分布于shift/adapt各`+656`，cold/learn/recall及其余五场景均为0。
+这说明精确责任解决了“如何学”的正确性，但静态frontier/reuse组成的`chain_value`仍没有直接
+表达“哪个块会导致未来连续prefix首断点”。v6不repeat、不调权重、不扩Ghost，不进入
+Candidate/heldout/native。
+
+以下是实现前预登记的方向，作为历史设计依据保留。它不是“给LRU再加一个分数”，而是让
+两个可独立复核的策略各自产生完整victim proposal：
 
 1. `recency`专家只按当前窗口LRU顺序给出方案，负责短期生存保险；
 2. `chain_value`专家只按已观测prefix-frontier、确认reuse及稳定tie-break给出方案，负责资源
@@ -81,9 +95,9 @@ is_complete`，这些字段必须保持未观测，不能伪造为0或用场景�
 | resident LRU顺序、ref、protected、实际删除 | vLLM CachePolicy/primary manager | 决定安全候选；策略不可改ref或物理slot |
 | access/reuse、token位置、已完成dependent、resident/pressure摘要 | scheduler单owner的`SAVERPolicyCoordinator` | 只给当前窗口候选；缺失为`None` |
 | prefix首断点descriptor/outcome | `PrefixBreakOutcomeTracker` | 可内部使用请求key，但只向策略交opaque generation和三态结果 |
-| fast/slow低高压权重、17档compiled bank | `PACEEvictionEngine/PressureAdaptiveExpertWeights` | 常数规模，当前是三项贡献权重 |
+| fast/slow低高压权重、17档compiled bank | `PACEEvictionEngine/PressureAdaptiveExpertWeights` | 常数规模，v6为`recency/chain_value`双专家 |
 | pending victim proposal | `PACEEvictionEngine` | 下一decision前未应用即丢弃；成功删除才commit |
-| 精确Ghost | `PACEGhostTracker` | 最多512项；当前记录所有成功逻辑eviction，未来只应记录可行动分歧 |
+| 精确Ghost | `PACEGhostTracker` | 最多512项；v6只在成功删除后记录可行动专家分歧 |
 | chain credit | `PACEChainCreditLedger` | 最多4096个opaque generation；unknown/rollback/cap异常整链abort |
 | replay access history | `GhostPACEPolicy` | 最多65,536个过去访问摘要；不能扩展候选窗口 |
 | store/load/backing learner | `SAVERPolicyEngine/SAVERAdmissionPolicy` | 不参与当前victim排序，本轮不修改 |
@@ -105,6 +119,7 @@ is_complete`，这些字段必须保持未观测，不能伪造为0或用场景�
 | v3 | continuous `+3,440 / +0.174967 pp` | 低于门槛，净节省低`7.196160 s` | 长上下文frontier修复有效但不足 | 不继续调同一位置tier |
 | v4 | target 51424通过；full continuous `+3,920 / +0.199382 pp` | 70%普通增量仍是散点，净节省低`5.544790 s` | true/false/unknown与censor合同 | 不用局部target替代全局双门 |
 | v5 | 普通`+10,640`，continuous `-608`，P95仅`1.186639x` | chain合并仍用模糊贡献blame；true过稀，shift/multi-tenant集中退化 | 匿名chain事务、fast/slow路由、速度已可接受 | 不复活v1–v5固定点或用false散点补主目标 |
+| v6 | 普通`+3,888`，continuous `+1,312 / +0.066732 pp`，P95 `1.180624x` | 连续增益低于门且只来自multi-tenant；净节省低LRU `14.919809 s` | 双真实proposal、精确责任、事务漂移都已正确闭合 | 不调权重、扩Ghost、repeat或用局部target冒充全局收益 |
 | Belady | bounded ordinary `60.607096%` | 使用未来，只是oracle | headroom与regret定位 | next-use/future fanout绝不进在线输入 |
 
 Stage 0/1、ARC-LRU v2及LRU/v2 bounded/full/Belady校准全部冻结，不重做。
@@ -136,11 +151,16 @@ driver必须输出紧凑JSON、命令、输入SHA和自身manifest后，才可�
 
 ## 5. 按影响排序的瓶颈
 
-### P0：算法责任与目标不闭合
+### P0：从责任不闭合收窄为目标信号不闭合
 
 `pace_expert_blame`只是被选victim的三项加权贡献占比，不是“哪个专家独立提出了这个victim”。
 因此一次true recall会同时惩罚多个没有做过独立选择的feature；两项高度相关feature还会重复
 分摊责任。v5修好了反馈事务，却没有可辨识的反事实，这是一号瓶颈。
+
+v6已用两个真实proposal和一热loss修复该责任缺陷，但Fast表明更深一层的瓶颈是**责任正确
+不等于信号可预测**。`chain_value`的静态frontier与累计reuse能避免一个局部错杀，却没有在
+六类场景中广泛提高未来连续prefix。当前P0因此改为：下一信号必须直接近似已观测链的
+边际连续覆盖损失，不能再把“位置深/历史热”当成未来连续复用的代用。
 
 ### P1：信号质量与适应速度
 
@@ -175,11 +195,21 @@ driver必须输出紧凑JSON、命令、输入SHA和自身manifest后，才可�
 occupancy只作安全压力摘要。累计全历史reuse、场景/阶段标签、未来请求长度、next-use/fanout均不能
 作为v6预测信号；production-only sharing/dependent/completion信号仍因Fast未观测而保持待证。
 
+v6分段结果进一步收窄了结论：cold/learn/recall的continuous增量全为0，shift/adapt各仅
+`+656`；六场景中只有multi-tenant为`+1,312`，其余全为0。因此pressure episode reset并没有在
+本固定点显示出广泛的cold-to-learn/recall适应优势；不能因为保留了在线学习形式，就宣称已实现
+“各情境均优”。
+
 ### P2：主目标与普通散点混账
 
 v5每个phase/scenario的普通命中增量均非负，总计`+10,640`，但continuous低LRU`608`。当前false
 仍以quarter scale更新slow recency/reuse，优化的是首断点后的散点。下一版连续prefix主learner
 只能消费true责任；false可以作为已发生访问更新reuse摘要，但不能再变成专家regret。
+
+v6已把false从主learner update切断，但运行结果仍是普通`+3,888`、continuous只`+1,312`；
+新增中`2,576`仍是首断点后散点。这不再是feedback账本把false当reward的实现错误，而是victim
+proposal本身仍保留了散点块。下一候选应在选择前识别边际continuous价值，不能指望稀疏的延迟
+true反馈在事后纠正每个错误proposal。
 
 ### P3：最高目标仍缺原生证据
 
@@ -187,11 +217,19 @@ v5每个phase/scenario的普通命中增量均非负，总计`+10,640`，但cont
 吞吐/goodput、物理payload命中或平均访问延迟。continuous-prefix是当前最接近上下文复用的Fast
 筛选指标，但只有heldout通过后的原生同边界A/B，才能回答比赛最高目标。
 
-### P4：Python成本仍高，但已不是当前No-Go根因
+### P4：Python热路径已成为“净节省门”的数学上限
 
-v5 select总和`7.436505 s`对LRU `0.536348 s`，仍有明显Python常数；但decision total-wall P95
-只为LRU的`1.186639x`，满足用户允许的`<=3x`。当前应先修收益质量，再用双proposal单扫、整数
-lexicographic key和常数selector顺手降本，不能为了微秒牺牲上下文/吞吐/命中。
+v6 select总和`14.053698 s`对LRU `0.536348 s`，decision total-wall为`70.132493 s`对
+`55.131961 s`；P95只是`1.180624x`，所以3x guardrail仍通过。但冻结成本公式充分收取这
+`15.000531 s`额外wall，而`+1,312`连续tokens只值约`0.080718 s`净动作收益。
+
+更重要的是，冻结bounded Belady ordinary为`1,191,584 tokens`，是continuous可用的数学ceiling；
+它相对LRU continuous只多`22,880 tokens`。按当前每token净动作价值`61.526270 us`，即使新
+候选达到该保守ceiling，也只有`1.407721 s`的decision-wall余量；总wall必须不高于约
+`56.539682 s`，即接近LRU的`1.025534x`。Belady实际continuous只能作描述性参考，不写成硬上界。
+因此“1–3x可接受”仍是最高目标的guardrail，但不等于能通过当前净节省门；下一Fast在不改变已
+登记双门的前提下，必须同时提高continuous质量并把候选增量热路径压到`1.4 s`以内。
+这不是将微秒优先级放到上下文之上，而是当前双门的可行性约束。
 
 ## 6. 前沿方案与DDL-SAVER适配
 
@@ -209,7 +247,7 @@ lexicographic key和常数selector顺手降本，不能为了微秒牺牲上下�
 | [PrefixShield](https://arxiv.org/abs/2608.01657)（2026-08-03 v1） | 区分“对象价值”和“谁制造淘汰压力”，multi-tenant one-touch污染下责任重要 | 需要tenant/group debt、admission/promotion接线并修改vLLM；论文刚发布且非本项目证据 | 作为后续独立admission责任方向，本轮不扩scope |
 | [KVFlow](https://papers.nips.cc/paper_files/paper/2025/hash/b7971d31a7d5eb0f1eed2f8f6f368195-Abstract-Conference.html) / [PBKV](https://arxiv.org/abs/2605.06472) | 工作流未来距离确实可提高agent KV保留/预取 | 使用Agent Step Graph或预测未来agent，并改prefetch/异步路径 | 违反无未来和本轮数据面边界，禁止直接采用 |
 
-## 7. 推荐v6设计合同（design-only）
+## 7. 已实现的v6设计合同（现已冻结No-Go）
 
 ### 7.1 两个真实专家
 
@@ -286,7 +324,7 @@ passed=0、event 51439双proposal/selected/responsibility和event 51800 outcome�
 
 ## 9. Fast -> Candidate -> Release计划
 
-### Fast：实现和最便宜证伪
+### Fast：实现和最便宜证伪（已完成，No-Go）
 
 允许的修改面：
 
@@ -312,7 +350,11 @@ bounded Belady和cost authority，不重跑纯LRU。固定点仍为Qwen3-4B、�
 - eviction decision total-wall P95 `<=3x` LRU；1–3x内不能仅因变慢否决显著主收益；
 - 任何双收益门失败立即Fast No-Go，不repeat、不追加seed/rate/8192/矩阵。
 
-### Candidate：只有Fast双门通过
+实际执行严格按上述顺序停止：target通过后只运行一次clean canonical Fast；continuous
+只`+0.066732 pp`且净节省低LRU `14.919809 s`，所以没有进行语义repeat、Candidate或更高
+资格。
+
+### Candidate：只有Fast双门通过（未解锁）
 
 1. 只重复新候选固定点确认绝对值、差值和guardrail；LRU未改，继续引用同环境冻结authority；
 2. 运行受影响状态机的聚焦正确性/失败路径，不跑无关SSD/restart/MLT；
@@ -320,7 +362,7 @@ bounded Belady和cost authority，不重跑纯LRU。固定点仍为Qwen3-4B、�
    一次必要baseline；已有同身份LRU则直接继承。heldout不调参；
 4. heldout也必须同时strict提高continuous prefix和净节省，否则停止，不进入原生A/B。
 
-### Release：最高目标的原生资格
+### Release：最高目标的原生资格（未解锁）
 
 heldout通过后才单独申请原生A/B和goodput/容量Go。使用同trace、arrival、资源、模型、geometry、
 `--workload-gpu-blocks`和same-boundary GPU-resident reference，确认正命中有完整payload并真实GPU
@@ -351,11 +393,14 @@ load。指标优先级固定为：
 | D146 | pressure episode/selector第一版snapshot允许伪造“初始episode待reset”和disagreement计数不闭合 | 中；native reference可能接受不可能的在线状态。已要求reset generation至少为2、reset计数闭合且每次disagreement恰有一次选择，并加入fail-closed反例 |
 | D147 | 原计划要求只传`0..51800`又要求测得请求完整continuous `2,720`，但`trace-00202`实际到event `51967`，51800只覆盖到token 1408（最多观测1,424 tokens） | 高；两个验收条件逻辑上不可同时满足。改为先跑严格`0..51800`因果证伪，通过后才顺序继续到51967，并要求两段51439语义证据一致；不得把后段arrival解释为早期可见未来信息 |
 | D148 | chain ledger的调用方已传一热责任，但底层接口仍接受并归一化任意双专家比例 | 高；可让旧模糊contribution blame绕过v6精确责任。已收紧为字段严格等于双专家、值严格一热，并加入拒绝`0.1/0.9`反例 |
+| D149 | 第一条analyze命令把实际`access-stream.manifest.json`写成不存在的`manifest.json` | 低；程序在读取access前即退出且未生成output，不计分析run。只更正路径一次后成功，记入command evidence |
+| D150 | 首次canonical run manifest未绑`expected_semantic_sha256`，所以无成本分析的`semantic_stable=false` | 中；这是source semantic repeat资格未完成，不是已观测decision不稳定。双主门已失败，按停止条件不再repeat，资格保持false |
+| D151 | v6计划只写P95 `<=3x` guardrail，未把“净节省严格高LRU”换算成可执行的wall成本预算 | 高；冻结Belady ordinary数学ceiling显示上限仅允许约`1.407721 s`额外wall/总wall `1.025534x` LRU。未来Fast必须同时写明3x guardrail和净收益可行预算；Belady continuous只作描述性参考，不写成硬上界 |
 
 ## 11. 当前裁决
 
 后续明确Go已用于完成上述策略/scoring/replay/直接测试与合同实现。三个核心反例、生产/replay
-同义、snapshot和validator聚焦检查现为项目环境`70 passed in 13.25s`，目标`compileall`及
+同义、snapshot和validator聚焦检查现为项目环境`70 passed in 12.30s`，目标`compileall`及
 `git diff --check`通过。两段式target也已通过：第一段event 51800连续命中、future rows passed=0；
 第二段完整continuous prefix恰为`2,720`，event 51439 semantic SHA在两段均为
 `2e62782dd824814781691f4b6d6d2318521bb3c2be9108cbd5bb5ae80ba9794c`。event 51439实际选择
@@ -370,8 +415,27 @@ one-hot责任门禁前的中间diff，不作为最终target authority。另有so
 `60640a0e96c406feae31d4cedaead8e06d64726fb3375d17b7ee2e240aa8841c`，后续clean checkpoint以此
 核对实现同一性，不因只更新结果文档而重跑靶点。
 
-当前代码仍是基于`525b954`的本地dirty实现，尚未形成源码checkpoint。target通过只解锁一次
-clean云端canonical Fast；仍不授权heldout、原生A/B、goodput、容量、完整消融或矩阵。
+上述实现已形成并推送clean checkpoint
+`0b12bd6e2a14b6b2ee117f9a87fffa34206a11fa`，云端clean checkout的九个执行文件aggregate SHA与
+target source closure同为`60640a0e96c406feae31d4cedaead8e06d64726fb3375d17b7ee2e240aa8841c`。
 
-证据置信度为：源码/既有SHA工件结论可分享；新靶点可用于设计但有D139 caveat；有效上下文与
-吞吐提升仍为`N/A`，必须等Release原生资格。
+唯一canonical Fast使用冻结access SHA `422ace7f...a688b`、455块容量和
+`logical_production_bounded`，生成`49,138` decisions，fallback 0。关键结果为：
+
+- ordinary `1,172,592 / 59.641113%`，相对LRU `+3,888`；
+- continuous `1,170,016 / 59.510091%`，相对LRU `+1,312 / +0.066732 pp`；
+- select elapsed `14.053698 s`，decision total-wall `70.132493 s`，P95 `1.529774 ms / 1.180624x LRU`；
+- 外部冻结成本代理净节省`+1.854228 s`，相对LRU `-14.919809 s`。
+
+全部continuous增益只来自multi-tenant `+1,312`；phase上shift/adapt各`+656`，其余为0。
+命中门和净节省门均失败，v6因此已冻结为Fast No-Go。source semantic repeat按停止条件
+未执行，所以`semantic_stable=false`与候选资格false保留，不写成语义已失稳。
+
+工件位于`/root/autodl-tmp/ghost-pace-v6-fast-0b12bd6`：decision/evaluation SHA分别为
+`a907eda8...1fa`/`2ac2029d...1e7`，Fast adjudication、LRU carry-forward authority与目录manifest SHA分别为
+`f274bcc2...8312`、`f0c18b7d...6696`和`6733b150...f454`。LRU选择/命中重建/分析AST全部与上次
+authority相同，因此未重跑纯LRU。
+
+当前只授权下一候选的信号可行性与成本上界审计；不修改代码、不生成新decision。有效上下文
+扩展倍数、吞吐与goodput仍为`N/A`，必须等新候选先后通过Fast/Candidate/heldout后再单独取得
+Release原生资格。

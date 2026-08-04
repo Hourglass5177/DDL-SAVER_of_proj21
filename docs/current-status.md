@@ -39,38 +39,29 @@
   `-608 / -0.030924 pp`，外部冻结成本净节省低`8.992175 s`。P95仅`1.186639x`且fallback为0，
   说明淘汰原因是目标质量而非速度。v5冻结为Fast No-Go；没有重跑LRU/Belady/cost，也没有
   repeat、heldout、原生A/B、seed/rate/8192或矩阵。
+- Ghost-PACE v6双真实proposal、精确责任Ghost、首断点一热loss与事务化pressure
+  适应已形成并推送clean checkpoint
+  `0b12bd6e2a14b6b2ee117f9a87fffa34206a11fa`。本地最终聚焦`70 passed in 12.30s`，
+  两段式target通过；但唯一canonical Fast相对冻结LRU只增加`1,312 / +0.066732 pp`
+  连续prefix tokens，外部冻结成本代理净节省仅`+1.854228 s`，低LRU `14.919809 s`。
+  total-wall P95为LRU的`1.180624x`、fallback为0；速度guardrail通过，但双主门失败。
+  全部连续增益只来自`multi_tenant`，cold/learn/recall及其余五类场景均为0。v6冻结为
+  Fast No-Go；没有重跑LRU/Belady/cost、candidate repeat、heldout、原生A/B或矩阵。
 
 ### 当前唯一任务
 
-PCCL-v5已经完成并按双门失败停止。v6上下文恢复、审计和设计已完成；当前工作树已实现
-`ghost-pace.v6`双proposal精确责任、disagreement-only Ghost、首断点一热loss及pressure切换的
-事务化目标fast-bank reset。生产/replay共享proposal primitive，native snapshot和diagnostic
-validator已绑定selector/proposal/responsibility，旧v5不可达评分路径已删除；没有修改
-SSD/payload/allocator/ref/promotion/异步数据面，也没有生成canonical decision或重跑LRU。
-完整设计裁决与实施缺陷见
-[Ghost-PACE v6策略改革审计](analysis/2026-08-05-ghost-pace-v6-policy-reform-audit.md)。
+v6已实现、推送并按Fast双门失败停止。当前唯一任务改为**v7实现前的最便宜可行性审计**：
+只用已有v6/LRU/Belady工件和当前源码，确认“已断链块优先淘汰/连续prefix边际价值”是否能在
+64块窗口和无未来信息下真实可观测，并把候选热路径预算收紧到接近LRU的可通过范围。
+v6已证明精确责任和漂移事务可以正确闭合，但不能证明`chain_value`信号具有广泛预测力：其
+`+3,888`普通命中中有`2,576`是首断点后散点，而连续增益只在multi-tenant的shift/adapt出现。
+下一方向必须直接表达“淘汰此块对当前已观测连续prefix覆盖的边际损失”，同时保留低压recency
+保险和高压在线自适应；不复活v6权重、扩Ghost、调seed/rate或换容量。在因果信号与成本上界
+闭合前，不修改代码、不运行新回放。完整v6证据见
+[Ghost-PACE v6改革、实现与Fast审计](analysis/2026-08-05-ghost-pace-v6-policy-reform-audit.md)。
 
-当前方向Go是**同一64块LRU安全窗口内的双专家真实责任混合**：`recency`与`chain_value`各自产生
-完整victim proposal；只有方案分歧、选中方案实际删除且另一方案保留的逻辑块才进入512项精确
-Ghost，后来成为首断点时只惩罚实际责任专家。v5已存在feedback后的fixed-share；v6新增的是
-可归责proposal，以及pressure切换经干净chain finish确认后只重置目标regime fast memory。
-公开名称保持“Ghost引导的负熵正则乘法权重更新”，不称完整FTRL-Proximal、LeCaR或CACHEUS。
-
-旧“三专家+责任sketch”设计已撤销：reuse与prefix-frontier合并为`chain_value`，避免相关专家
-重复归责；第一版只记录actionable disagreement，不用碰撞可能误罚的近似sketch，也不扩大到
-4096/8192。预算仍是选择`O(window)`、feedback摊销`O(1)`、全部状态硬上限、事务提交、无未来
-标签，不扫描full resident，不修改SSD/payload/allocator/ref/promotion/异步数据面。
-
-三个最小责任/漂移反例及生产/replay/snapshot/validator聚焦闭合已通过：项目环境两份策略测试
-`70 passed in 13.25s`，目标模块`compileall`和`git diff --check`通过。两段式固定靶点也已通过：
-严格`0..51800`段future rows passed=0，event 51800为连续命中且累计`1,424` tokens；随后只按真实
-到达顺序继续167行到请求结束event `51967`，完整continuous prefix恰为`2,720`，两段event
-51439 semantic SHA同为`2e62782d...9794c`。target result/manifest SHA分别为
-`76a33444...5028`/`ca4b655c...5015`。当前唯一任务是形成源码checkpoint并在clean云端只运行
-一次canonical Fast；target实现文件aggregate SHA为`60640a0e...841c`，source-closure工件SHA为
-`41fd5e58...b571`。不自动授权heldout或原生A/B。
-纯LRU未修改，继续继承`105d0a9`：decision SHA `b8574af3...326c`、evaluation SHA
-`066be89d...2017`；v5 carry-forward authority SHA为`384bf891...a041`。
+纯LRU未修改，新carry-forward authority SHA为`f0c18b7d...6696`；v6 Fast adjudication SHA为
+`f274bcc2...8312`，目录manifest SHA为`6733b150...f454`。不自动授权Candidate、heldout或原生A/B。
 
 ### 已冻结实现与环境证据
 
@@ -157,20 +148,20 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-v6实现、聚焦Fast正确性和两段式靶点均已闭合。下一步先提交并推送当前源码/合同checkpoint，
-在云端新clean checkout核对commit与环境后，只运行一次canonical bounded Fast；纯LRU、Belady
-和cost继续继承冻结authority，不重跑。
+先做两个不生成decision的便宜证伪：一是用冻结bounded Belady ordinary数学ceiling换算新候选允许的最大
+decision-wall增量；二是审计当前可观测信号能否在不引入request/phase/scenario或未来信息的
+前提下识别“已断链后的散点块”。任一不成立就停止该v7设计，不实现。
 
-固定靶点或聚焦合同失败即停，不跑canonical。若靶点通过，Fast仍继承冻结LRU、`+0.25 pp`
-连续prefix门、净节省严格高LRU、fallback 0及P95 `<=3x`；任一收益门失败立即停止，不repeat、
-不追加seed/rate/8192/矩阵。只有Fast双门和Candidate repeat都通过才允许heldout；heldout双门通过
-后，原生有效上下文倍数、吞吐/goodput和物理连续prefix资格仍需单独Go。
+只有信号可观测、`O(window)`/有界状态和近LRU成本预算三者同时闭合，才为下一候选写新的
+Fast Go和固定靶点。v6、纯LRU、Belady和cost都不重跑；Candidate、heldout、原生A/B、
+goodput与容量仍未授权。
 
 ### 立即停止条件
 
 - 修改超出策略、replay、直接合同、聚焦测试和必要信号接线的范围；
-- v6责任归因、漂移、目标分头合同或生产/replay同义再次出现聚焦失败；
-- 复活`ghost-pace.v1/v2/v3/v4/v5`固定点、追加seed/rate/8192或绕过其双门失败；
+- 继续调v6权重/Ghost容量，或复活`ghost-pace.v1/v2/v3/v4/v5/v6`固定点；
+- 追加seed/rate/8192、换容量或绕过任一已冻结双门失败；
+- v7信号需要request ID、phase/scenario、未来长度或窗口外victim状态才能成立；
 - ledger打开后改变冻结v4 decision semantic、选择计时边界或policy持久状态超过`O(1)`；
 - ledger行含request ID、phase/scenario、未来长度，或汇总不能闭合tracker真实计数；
 - v4三态依赖未来request length、raw request ID、phase/scenario，或把unknown伪装成false；
@@ -210,9 +201,10 @@ v6实现、聚焦Fast正确性和两段式靶点均已闭合。下一步先提�
   `origin/gzy`已同步，云端使用同commit clean detached worktree；其唯一Fast已双门No-Go，工件
   目录`/root/autodl-tmp/ghost-pace-v5-fast-7286276`，目录manifest自身SHA为
   `84c56bd6a34dd12efd2edd52e4144ea31170ec7583309e2489d4ace57648742e`；
-- v6实现起点为`gzy=origin/gzy=525b9542aa5da4862f1458ae3c13bb6b70703fdc`；当前策略/回放/直接
-  合同、target driver与两份聚焦测试处于本地dirty工作树，最终靶点已按上节SHA闭合，但尚未提交或
-  推送，不能预写成clean commit；
+- v6实现起点为`525b9542aa5da4862f1458ae3c13bb6b70703fdc`，源码checkpoint为
+  `0b12bd6e2a14b6b2ee117f9a87fffa34206a11fa`，本地、`origin/gzy`与云端Fast checkout已核对同一
+  clean commit；实现aggregate SHA为`60640a0e...841c`。唯一canonical Fast已No-Go，工件目录
+  `/root/autodl-tmp/ghost-pace-v6-fast-0b12bd6`，不重跑；
 - ARC-LRU v2实现为`10abfc6`，Stage 1为`b796456`，Stage 0为`72a8230`；
 - 本地`AGENTS.md`和`CLAUDE.md`必须逐字一致并由`.gitignore`排除。
 
@@ -257,20 +249,21 @@ bounded相对LRU只多`640`个连续命中tokens，旧选择elapsed多`4.8325 s`
 `4.7929 s / 6.682%`，因此不重做。完整历史见
 [LRU/ARC v2/Belady报告](analysis/2026-08-03-policy-calibration-lru-arc-v2-belady.md)。
 
-最新`7286276` Ghost-PACE v5与历史v4均用冻结`105d0a9`成本authority外部裁决：
+最新`0b12bd6` Ghost-PACE v6与历史v4/v5均用冻结`105d0a9`成本authority外部裁决：
 
 | 策略 | 普通命中率 | 连续prefix命中率 | select总和 | decision wall总和 | 逻辑净节省 |
 |---|---:|---:|---:|---:|---:|
 | 冻结LRU bounded | 59.4434% | 59.4434% | 0.5363 s | 55.1320 s | +16.7740 s |
 | Ghost-PACE v4 bounded | 60.1082% | 59.6427% | 6.4054 s | 60.9179 s | +11.2292 s |
 | Ghost-PACE v5 bounded | 59.9845% | 59.4124% | 7.4365 s | 64.0867 s | +7.7819 s |
+| Ghost-PACE v6 bounded | 59.6411% | 59.5101% | 14.0537 s | 70.1325 s | +1.8542 s |
 
-v5相对LRU普通命中`+10,640`，但连续prefix`-608 / -0.030924 pp`，净节省差
-`-8.992175 s`；相对v4连续prefix又少`4,528`。退化集中在shift `-2,944`与multi-tenant
-`-2,624`，而普通命中仍为正，说明链后散点更多、首断点目标更差。total-wall P95比为
-`1.186639x`，fallback为0，3x guardrail通过；Fast仍因两个核心收益门失败而 **No-Go**。结果只
-是逻辑回放与外部成本代理，不能写成原生上下文扩展或吞吐。完整证据见
-[v3/v4/v5 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
+v6相对LRU普通命中`+3,888`，连续prefix仅`+1,312 / +0.066732 pp`，低于`+0.25 pp`
+门；净节省差`-14.919809 s`。total-wall P95比为`1.180624x`、fallback为0，3x guardrail
+通过；但连续增益全部来自`multi_tenant +1,312`，分布在shift/adapt各`+656`，cold/learn/
+recall和其余五场景均为0。Fast双门失败并已停止。结果只是逻辑回放与外部成本代理，
+不能写成原生上下文扩展或吞吐。完整证据见
+[Ghost-PACE v6改革、实现与Fast审计](analysis/2026-08-05-ghost-pace-v6-policy-reform-audit.md)。
 
 历史`105d0a9`成本画像和total-wall口径的Ghost-PACE v3 Fast为：
 
