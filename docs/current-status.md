@@ -20,32 +20,36 @@
 - Ghost-PACE v2反馈编译降本、同云端source配对、一次action cost刷新及一次canonical Fast均已
   完成。v2普通命中虽比LRU多`13,072` tokens，连续prefix却少`992` tokens，逻辑净节省低
   `5.039932 s`，同样冻结为No-Go；不重复该commit/trace/capacity/cost固定点。
+- Ghost-PACE v3长上下文frontier修复、聚焦验证、同云端action cost与一次canonical Fast均已
+  完成。v3普通命中比同轮LRU多`13,184` tokens，连续prefix多`3,440 / +0.174967 pp`，但低于
+  `+0.25 pp`门槛，逻辑净节省又低`7.196160 s`；冻结为No-Go，不重复该固定点。
 
 ### 当前唯一任务
 
-当前唯一瓶颈是`ghost-pace.v2`的**长上下文prefix-frontier信号尺度错误**。共享评分primitive把
-位置保护定义为`max(0, 10 - 2 * position_blocks.bit_length())`，在16 tokens/block时从
-`token_start>=256`起恒为0。canonical Fast中两个决定性错误victim位于token `1392/1408`，均
-已有8次访问且处在64候选LRU窗口近最新端，却被高压力prefix专家主动逐出，造成shift/RAG和
-multi-tenant连续prefix损失。比较器方向、生产/replay的max-evictability语义及事务反馈均没有
-反转；这是输入tier尺度缺陷，不是在线学习没有活动。
+当前唯一瓶颈是`ghost-pace.v3`的**连续prefix信用分配缺失**。v3已经修复长上下文位置tier，
+但Ghost事务仍只保存`step`、`pressure`和selected expert blame；后来命中Ghost时，不区分该块是
+当前请求的首个连续缺口，还是首缺口之后的普通散点复用。请求级复算显示，v3相对LRU的普通
+增量`13,184`中有`9,744 / 73.9%`没有转化为连续prefix；唯一负例`trace-00202`仍把访问8次、
+位于64候选最新端rank 63的token 1408逐出。recency、reuse和当前score可预测普通保留效果，
+不能可靠预测未来可用连续链。
 
-当前书面 **Go** 只授权`ghost-pace.v3`长上下文frontier尺度修复：已知位置基础保护改为
-`max(0, 10 - position_blocks.bit_length())`，同时升级scoring与compiled-state identity；保留
-Ghost引导的负熵正则
-乘法权重更新、fast/slow压力记忆、低压LRU旁路和高压学习接管。仍只用已观测信号，保持原
-`max(64,4*n)`物理LRU窗口、常见`n=1`单扫和`O(window)`，不新增窗口外resident shadow或未来
-长度。详细Fast结果、请求级根因及D75–D86见
-[v2 Fast与Frontier修复审计](analysis/2026-08-05-ghost-pace-v2-fast-and-frontier-repair.md)。
+当前书面 **Go** 只授权`ghost-pace.v4`的Prefix-Break Ghost反馈：由runner/coordinator在逻辑
+访问结果已经完成后生成`true/false/unknown`三态，不把request ID、phase/scenario或未来长度
+交给策略。真实首缺口Ghost recall按`1.0 × decay`更新，链已先断的普通recall按预登记
+`0.25 × decay`更新，unknown不更新；不扫参。保留Ghost引导的负熵正则乘法权重更新、三专家、
+17个pressure banks、快慢压力记忆、低压LRU旁路和高压学习接管。
 
-该修复已形成clean源码checkpoint
-`105d0a9e28b712614a72badf1519c7135934694f`：当前producer为`ghost-pace.v3`，scoring/
-compiled-state合同分别为v4/v2，v1/v2均历史只读；replay history截断后显式
-`position_known=false`。主审拒绝了把相邻prefix fixture拉开31块以掩盖tier饱和的首版实现，
-恢复原单/多group测试后采用保留headroom的10-bit公式。Luna-max tester按冻结命令只执行一次
-目标compileall（exit 0，4.14s）和10个聚焦节点（`10 passed in 11.56s`，外层16.59s）；历史
-source-pair脚本另做一次syntax compile（exit 0，1.84s），并在源码中对v3 fail closed。没有运行
-benchmark、canonical、heldout或原生A/B。
+物理候选窗口仍为`max(64,4*n)`，selection/临时空间`O(window)`；新增prefix-outcome tracker归
+runner/coordinator所有、最多4,096 active descriptors，淘汰只产生unknown。Ghost仍上限512、
+replay history仍上限65,536，不读取窗口外victim，不改SSD、payload、allocator、ref、promotion
+或异步数据面。详细v3 Fast、WSL/云端边界、D87–D103和v4计划见
+[v3 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
+
+v3 clean源码checkpoint仍为`105d0a9e28b712614a72badf1519c7135934694f`；当前producer/scoring/
+compiled-state分别为`ghost-pace.v3`、v4、v2，v1/v2历史身份fail closed。该checkpoint已有一次
+云端Fast结果，不能再写“尚无性能结果”。本轮逻辑evaluation仍标记semantic/candidate
+ineligible，因为性能双门失败后没有补source-first full-trace reproduction；这不妨碍Fast停止，
+但禁止升级claim或Candidate。
 
 ### 已冻结实现与环境证据
 
@@ -122,33 +126,33 @@ v1的gross Python回归。第一次脚本SyntaxError在本地预检拦截；第�
 自身漂移`+5.09%/-17.65%/-7.29%`，并排除request绑定/ready/feedback成本；不能写成稳定P95、
 系统吞吐、上下文或命中收益。
 
-### v2 Fast执行计划（已完成）
+### v3 Fast执行计划（已完成）
 
-环境证据纠偏、完整diff/合同审阅、聚焦正确性、源码checkpoint和同环境source配对均已完成。
-当前书面 **Go** 只授权在`053cfd1`新clean云端clone上刷新一次相同Qwen3-4B/480×4096/1 RPS
-低压action cost，然后登记一次相同canonical calibration Fast：同trace、arrival、geometry、
-455块bounded窗口和新cost authority，baseline为LRU，bounded Belady只作oracle。连续prefix至少
-`+0.25 pp`、`net_prefix_saved`严格高LRU、total-wall P95不超过`3x`且fallback/source semantics
-闭合才可继续。任一失败立即No-Go；仍不授权repeat、heldout、原生策略A/B、goodput或容量搜索。
-原生有效上下文、goodput/吞吐和物理连续prefix仍是最终优先级，但只有逻辑Fast和后续heldout
-通过后才能分别申请原生Go。
+`105d0a9`新clean云端worktree已经完成一次同Qwen3-4B action cost和一次canonical Fast。LRU与
+v3使用同access、geometry、455块bounded模式、CPU 0、成本画像和模型snapshot；连续prefix最小
+收益与净节省两门均失败，已停止。bounded Belady被流程错误地提前回放，但没有analyze或三方
+compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46项manifest SHA为
+`e64eeb2d695665c346144d0cc71e703542ed9441829afe0649c3a889847d3bc7`。
 
 ### 下一步
 
-源码与聚焦验证已经闭合。下一步只允许在新clean云端commit做一次同机source
-counterfactual/复杂度检查，再刷新一次同Qwen3-4B/480×4096/1 RPS单PACE固定点action cost
-（不是策略A/B），最后
-登记一次相同canonical calibration Fast：同access、455 blocks、bounded、LRU baseline、
-Belady仅作oracle，并使用新commit cost authority。主要指标为连续prefix，至少比LRU高
-`+0.25 pp`；
-`net_prefix_saved`必须严格高LRU，total-wall P95必须`<=3x`，fallback/source semantics/identity
-必须闭合。任一失败立即No-Go；全部通过也只进入Candidate repeat，不自动解冻heldout或原生
-A/B。
+先由Sol-high Coder实现v4三态Prefix-Break反馈、身份、digest、diagnostic和聚焦测试，主Agent
+复核。最便宜动态证伪只回放到canonical event `51424`，要求输出目标decision完整64候选分解，
+并确认此前已观测反馈能避免高复用、rank 63的token 1408继续成为victim；失败即停，不跑完整
+canonical。
+
+目标slice通过后，才允许在新clean云端commit做一次同机source cost检查，再按LRU analyze→v4
+analyze→pair stop顺序登记一次相同canonical Fast。主要指标连续prefix至少比LRU高
+`+0.25 pp`；`net_prefix_saved`严格高LRU，total-wall P95 `<=3x`，fallback/source semantics/
+identity闭合。pair任一门失败立即No-Go；只有全部通过才分析bounded Belady并进入Candidate
+repeat，不自动解冻heldout或原生A/B。
 
 ### 立即停止条件
 
 - 修改超出策略、replay、直接合同、聚焦测试和必要信号接线的范围；
-- 复活`ghost-pace.v1`当前固定点、追加seed/rate/8192或绕过其净节省失败；
+- 复活`ghost-pace.v1/v2/v3`固定点、追加seed/rate/8192或绕过其净节省失败；
+- v4三态依赖未来request length、raw request ID、phase/scenario，或把unknown伪装成false；
+- event `51424`目标slice中此前已观测反馈不能改变token 1408错误victim；
 - 新Fast固定点未达到`+0.25 pp`连续prefix或代理净节省不严格高于LRU；
 - eviction-decision total-wall P95超过LRU的`3x`，或选择/每次decision临时空间超出
   `O(window)`，或新增历史状态没有硬上限、依赖full-resident扫描；既有有界key摘要与最多512项
@@ -175,7 +179,8 @@ A/B。
 - PACE v3长上下文frontier与unknown-position修复源码checkpoint为
   `105d0a9e28b712614a72badf1519c7135934694f`；source+experiments补丁SHA为
   `11e5134a7ab74488a69f585552cb5d723e6b02f3d74af18bd728e1ba305c6484`，含直接测试的聚焦
-  补丁SHA为`e03cc53b60905c11ff0cba567233add10e05fa05eb6d0f654f1f109a2ef48846`；尚无性能结果；
+  补丁SHA为`e03cc53b60905c11ff0cba567233add10e05fa05eb6d0f654f1f109a2ef48846`；云端Fast已按双门
+  失败冻结，工件见v3链价值报告；
 - ARC-LRU v2实现为`10abfc6`，Stage 1为`b796456`，Stage 0为`72a8230`；
 - 本地`AGENTS.md`和`CLAUDE.md`必须逐字一致并由`.gitignore`排除。
 
@@ -218,7 +223,21 @@ bounded相对LRU只多`640`个连续命中tokens，旧选择elapsed多`4.8325 s`
 `4.7929 s / 6.682%`，因此不重做。完整历史见
 [LRU/ARC v2/Belady报告](analysis/2026-08-03-policy-calibration-lru-arc-v2-belady.md)。
 
-最新`053cfd1`成本画像和total-wall口径的Ghost-PACE v2 Fast为：
+最新`105d0a9`成本画像和total-wall口径的Ghost-PACE v3 Fast为：
+
+| 策略 | 普通命中率 | 连续prefix命中率 | select总和 | decision wall总和 | 逻辑净节省 |
+|---|---:|---:|---:|---:|---:|
+| LRU bounded | 59.4434% | 59.4434% | 0.5363 s | 55.1320 s | +16.7740 s |
+| Ghost-PACE v3 bounded | 60.1139% | 59.6183% | 6.3043 s | 62.5398 s | +9.5779 s |
+| bounded Belady oracle | 60.6071% | 未分析 | 未分析 | 未分析 | 未分析 |
+
+v3相对LRU普通命中`+13,184` tokens，连续prefix`+3,440 / +0.174967 pp`，但低于
+`+0.25 pp`门槛；逻辑净节省差`-7.196160 s`，两门失败。total-wall P95为LRU的
+`1.154380x`，3x guardrail通过。Fast **No-Go**，没有source-first full-trace reproduction、
+Belady analyze、三方compare、repeat、heldout或原生A/B；不得重复该固定点。完整证据见
+[v3 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
+
+历史`053cfd1`成本画像和total-wall口径的Ghost-PACE v2 Fast为：
 
 | 策略 | 普通命中率 | 连续prefix命中率 | select总和 | decision wall总和 | 逻辑净节省 |
 |---|---:|---:|---:|---:|---:|

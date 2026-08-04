@@ -1,0 +1,230 @@
+# Ghost-PACE v3 Fast No-Go与连续Prefix链价值审计
+
+> 日期：2026-08-05。本文记录`ghost-pace.v3`在canonical calibration上的一次Fast、请求级
+> 只读重建、WSL/云端环境边界和下一轮策略改革约束。逻辑回放与action cost不是原生GPU、
+> 有效上下文、吞吐、goodput、物理命中或访问延迟结论。
+
+## 1. 结论先行
+
+`ghost-pace.v3`修复了v2在长上下文中从token 256后位置保护归零的问题，也把v2的两个决定性
+错误victim减少为一个：紧凑差分元数据把`trace-00266`标为与LRU持平，但省略了相等请求的因果
+行，因此只能确认结果相等，不能由该工件独立证明修复机制。但v3相对
+同轮LRU仍只增加`3,440`个连续prefix tokens，即`+0.174967 pp`，低于预登记的`+0.25 pp`；
+逻辑`net_prefix_saved`又低LRU `7.196160 s`。因此v3 Fast为**No-Go**，已经停止，不运行
+Candidate repeat、heldout、原生策略A/B、goodput或容量搜索。
+
+这次失败进一步缩小了根因：位置tier有用，但它只是静态位置先验。当前Ghost反馈仍按“单块后来
+是否复用”学习，不能区分“该块是未来请求的第一个缺口”与“该块位于首缺口之后、只形成普通
+散点命中”。v3的普通命中相对LRU增加`13,184` tokens，其中`9,744`（`73.9%`）没有转化为
+连续prefix；当前在线目标与比赛主指标仍不对齐。
+
+下一轮不得继续调位置tier、增加seed/rate/8192或恢复旧ARC路径。唯一值得改革的瓶颈是：
+**把在线反馈从单块复用价值改成已观测的连续prefix链存活价值，同时保留压力分层、快慢记忆和
+Ghost引导的负熵正则乘法权重更新。** 64块LRU集合只是有界物理候选窗口，不是最终排序规则；
+高压力时仍允许在线学习在窗口内明显改写LRU顺序。
+
+## 2. Material Passport与环境边界
+
+- **Origin**：`experiment-agent/run + validate`；一个action-cost诊断点和一次canonical Fast，
+  每个策略各执行一次，没有失败后追加实验点。
+- **Code**：云端独立clean detached worktree
+  `105d0a9e28b712614a72badf1519c7135934694f`；本地文档起点
+  `127db4840e3cdf4184e93e563e6131cd230b6283`。
+- **云端**：Ubuntu 22.04.5 Docker、kernel 5.15、Xeon Platinum 8352V宿主、128 logical
+  CPUs/2 NUMA；容器`cpu.max=1200000 100000`即12 CPU配额、cpuset `0-127`、90 GiB RAM、
+  swap 0、XFS数据盘。每个canonical策略命令显式`taskset -c 0`。
+- **GPU与栈**：RTX 4090 24 GiB、driver 595.58.03、CUDA 13.0；项目Conda为Python
+  3.12.13、torch 2.11.0+cu130、vLLM 0.23.0。
+- **模型身份**：Qwen3-4B snapshot revision
+  `1cfa9a7208912126459214e8b04321603b3df60c`；config SHA
+  `8ba006f74fecfaaeb392872a60f4a480e7ec9860153d2e1b769ec81f9a147f8a`，tokenizer-config
+  SHA `d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101`。
+- **数据**：canonical access SHA
+  `422ace7f2188d8f088d3f26430aa3b6a710361afba48461208a3034be25a688b`；480 requests、
+  `1,966,080` eligible prefix tokens、16 tokens/block、455 blocks、bounded mode。
+- **工件根**：`/root/autodl-tmp/ghost-pace-fast-v3-105d0a9`；46项
+  `MANIFEST.sha256`自身SHA为
+  `e64eeb2d695665c346144d0cc71e703542ed9441829afe0649c3a889847d3bc7`，无`.tmp`残留。
+- **Claim boundary**：WSL2只承担源码、静态检查与聚焦单测；本轮LRU、v3和成本画像均来自同一
+  云端环境。云端本身是Docker而非裸机，绝对耗时不能与WSL或其他云机横比。逻辑回放只能说明
+  固定trace上的策略行为，不能冒充最终有效上下文或吞吐结论。
+
+原`canonical-preflight.json`在`taskset`内部采集亲和性，把命令的`[0]`误标为wrapper前环境。
+原工件保持不改，另以SHA
+`d478aac6ecf0830e779331533aad7bcce7431d7db8e870680253caf4993ac8cf`发布不可变更正：容器原始
+cpuset为`0-127`、配额12核，canonical命令才是CPU 0。该字段错误不改变LRU/v3同机公平性。
+
+## 3. Action cost固定点
+
+同一模型的diagnostic共完成480/480请求，84个SSD→GPU blocks均prepared/completed，fallback和
+解析错误为0。成本样本为：
+
+| action | samples | P50 us/block | P95 us/block |
+|---|---:|---:|---:|
+| recompute | 5 | `1193.468` | `1369.065` |
+| CPU load | 10 | `209.048` | `322.048` |
+| SSD load | 2 | `2728.960` | `4504.343` |
+| SSD store | 43 | `3202.129` | `3930.865` |
+
+cost samples/profile SHA分别为
+`fc17fef2e0520f12a44b155fbf604df3d20d0eac8434529729333ea5c64f9a15`和
+`ebd65d417b9880a3205b53525993bc2940b2e7e8a69ea30d39b2b1929b17da6a`。30个numerical repeat
+pairs中有3个不一致（`trace-00033/00241/00337`），且该检查不是same-boundary payload oracle，
+所以只可作逻辑成本authority，不可提升正确性或原生claim等级。
+
+## 4. Canonical Fast结果
+
+| 策略 | 普通命中 tokens / rate | 连续prefix tokens / rate | select总和 / P95 | total wall总和 / P95 | 逻辑净节省 |
+|---|---:|---:|---:|---:|---:|
+| LRU | `1,168,704 / 59.443359%` | `1,168,704 / 59.443359%` | `0.536348 s / 13.605 us` | `55.131961 s / 1.295734 ms` | `+16.774036 s` |
+| Ghost-PACE v3 | `1,181,888 / 60.113932%` | `1,172,144 / 59.618327%` | `6.304263 s / 161.586 us` | `62.539772 s / 1.495769 ms` | `+9.577876 s` |
+| bounded Belady oracle | `1,191,584 / 60.607096%` | 未分析 | 未分析 | 未分析 | 未分析 |
+
+v3相对LRU普通命中`+13,184`，连续prefix`+3,440 / +0.174967 pp`，逻辑净节省
+`-7.196160 s`。v3 total-wall P95是LRU的`1.15438x`，满足允许`<=3x`的guardrail；失败不是
+因为速度偏好，而是主指标最小收益和净节省同时未过门。
+
+LRU与v3 decision trace SHA分别为
+`b8574af3d009e8612ac0ae86f435b3ec21aa63129640b70819703d4d30a5326c`和
+`5de4ed518377e1a397a703912ecf18c9dc29569ccd6f29eaa2fc85b72347ee04`；evaluation SHA分别为
+`066be89db8a06a7e6f1ce0a2b284e53b5119f6f4e5e4696719c25cb6b6a32017`和
+`eb4e84308bd212bf3bd08435208fd5cc0440540e527887b0d447568fef51aedf`。bounded Belady在流程停止
+判决前被误先执行，trace SHA为
+`e7c2fb6dc2a172daaa4e055f5720d1a0e500166f7d7a844465337b3f9b289660`；因候选已失败，没有运行
+Belady analyze或三方compare。
+
+## 5. 请求级只读重建
+
+`request-diff.json`（SHA
+`f24cfcd865171bd625a24599c2821fbf6a4bdb2eba08bf0ab21e8b5e6d07fe45`）以单遍流式方式从既有
+access与两份decision trace重建resident状态，没有生成新decision，也没有使用未来标签或重新
+计时。
+
+- 480个请求中仅22个与LRU不同；连续prefix为12个更好、1个更差，普通命中为21个更好、1个
+  更差。
+- 分阶段与场景的普通/连续/散点增量如下；每行都满足普通增量=连续增量+散点增量：
+
+| phase | ordinary Δ | continuous Δ | scatter Δ |
+|---|---:|---:|---:|
+| cold | +896 | +128 | +768 |
+| learn | +5,328 | +1,504 | +3,824 |
+| shift | +1,840 | +336 | +1,504 |
+| adapt | +2,864 | +736 | +2,128 |
+| recall | +2,256 | +736 | +1,520 |
+
+| scenario | ordinary Δ | continuous Δ | scatter Δ |
+|---|---:|---:|---:|
+| agent | +624 | 0 | +624 |
+| code-scan | +1,600 | 0 | +1,600 |
+| cold-hot-migration | +3,792 | +1,792 | +2,000 |
+| conversation | +864 | +384 | +480 |
+| multi-tenant | +3,600 | +656 | +2,944 |
+| RAG | +2,704 | +608 | +2,096 |
+- `trace-00266`在元数据中恢复为与LRU相同；但紧凑工件省略全部相等请求的first-miss/victim/
+  event行，只能证明结果相等，不能独立归因到位置tier。
+- 唯一负例`trace-00202`仍损失`1,312`个连续tokens：v3在decision `19533`、event `51424`
+  逐出token `1408`；该块已有8次访问、最近一次在event `51032`，位于64候选窗口最新端rank
+  `63`，却仍以约`0.6667`的evictability被选中。
+- 9个请求只增加首断点后的散点命中；普通增量中`9,744 / 13,184`没有转化为连续prefix。
+
+因此，继续提高静态位置保护可能救下这一个块，却没有解决“在线反馈奖励散点复用”的结构性
+错位，也容易把策略推回固定启发式。下一候选必须直接学习链存活价值，而不是再堆一个位置常数。
+
+## 6. 数据、测试与操作缺陷登记
+
+| ID | 发现 | 风险与处理 |
+|---|---|---|
+| D87 | 首次报告投影误以为`throughput.points`是列表，触发只读`KeyError` | 无数据/run影响；后续先列schema keys再投影 |
+| D88 | 两次无界嵌套投影输出完整reuse/completion数组并被截断 | 输出不作证据；固定字段白名单与行数上限 |
+| D89 | action报告的通用note仍写“需要native Linux”，但本run已是云端Ubuntu Docker | runner文案与环境事实不一致；仍因非same-boundary等原因保持diagnostic，不借错误文案升级claim |
+| D90 | `raw.errors`在failed=0时保存480个空字符串 | 工件膨胀但不偏置指标；runner应只保存非空错误 |
+| D91 | 第一次oracle validator漏传access参数，exit 2且未进入replay | invalid preflight，不计重跑或实验结果 |
+| D92 | 第二次带参数但从`/root`启动，`ModuleNotFoundError`且未进入replay | invalid preflight；固定repo cwd后一次通过 |
+| D93 | preflight在`taskset`内采集并误标亲和性 | 另发不可变更正工件；不覆盖原始证据，不影响配对公平性 |
+| D94 | 流程在候选pair gate判决前先跑bounded Belady | 浪费`92.631 s`和约1.02 GB；以后严格LRU analyze→candidate analyze→pair stop→仅通过后oracle |
+| D95 | 收口检查未预检最小镜像是否提供`jq`/`rg`，三条只读命令失败 | 无工件/run影响；改用项目Python与`grep`完成同一检查，后续环境探测先于校验命令 |
+| D96 | PACE replay只持久化selected rows的`candidate_scores`，validator又允许任意子集 | 无法证明token 1408为何严格胜过另外63项或是否发生tie；v4目标source slice须输出完整64项分解 |
+| D97 | 生产diagnostic只有compiled tiers，没有每候选evictability、专家贡献、selected blame或完整score table | 生产/replay因果对账缺口；只在diagnostic增加有界明细，summary不承担该成本 |
+| D98 | v3生产/replay parity fixture只有两个候选，不覆盖64项排序或`trace-00202`形状 | 不能由现有绿测推出真实错误decision已修复；canonical前增加目标slice parity |
+| D99 | LRU/v3 evaluation均标记`semantic_stable=false`、logical/native candidate ineligible | 本轮未在性能双门失败后补source-first full-trace reproduction；可用于Fast停止，不能升级Candidate资格 |
+| D100 | 紧凑request diff省略相等请求，`trace-00266`只有“equal and omitted”元数据 | 不能独立审计其first-miss、victim和事件链；公开表述降级为结果相等，不声称因果修复已闭合 |
+| D101 | logical replay中`dependent_count`、`shared_prefix_degree`、`is_complete`均未观测 | 当前结果没有检验这些生产信号的预测力；不得把它们写成已验证的增益来源 |
+| D102 | 紧凑工件只有`future_information_used=false`声明，没有完整候选及请求事件序列 | 源码审计未发现request/phase/scenario进入policy，但v4目标slice仍须显式证明三态只来自已完成访问 |
+| D103 | 22个差异请求的因果行全部为`cpu_pressure=1.0` | 该固定点能诊断高压行为，不能证明跨压力bank适应性；低/高压力特色须到后续已授权分层证据才可声称 |
+
+独立Luna-max复算使用三份紧凑JSON，所有token/rate、phase/scenario和request闭包均通过；这些副本
+本身不含commit、完整argv或环境，只通过SHA与云端全量工件关联，不能单独替代上述Material
+Passport。`fast-stop-adjudication.json` SHA为
+`0908598864f92a9daa5f0356f1407b4fe54320d44d7de5bc766a016c5a441cf8`，明确记录连续prefix最小
+收益失败、净节省失败、停止已执行和所有未授权项。D87–D103均不是重复性能run，不与有效样本
+合并。
+
+## 7. 下一轮改革约束
+
+下一轮仍须满足：
+
+1. 64块LRU物理候选窗口，选择与临时空间`O(window)`；持久Ghost/摘要状态有硬上限，不能读取
+   窗口外victim或扫描full resident。
+2. 只使用决策时已经观测的请求位置、命中/首缺口、共享、复用和压力；后续真实访问只能通过
+   事务feedback更新，禁止未来长度、phase/scenario和oracle标签。
+3. 低压力时可保持LRU旁路；压力和复用竞争升高时，由在线权重明显重排窗口内候选，保留“资源
+   越紧、压力越高，学习越有价值”的设计特点。
+4. 准确公开名称仍是“Ghost引导的负熵正则乘法权重更新”；不得把历史FTRL命名夸大为完整
+   FTRL-Proximal。
+5. Fast主要指标仍为连续prefix；至少`+0.25 pp`且`net_prefix_saved`严格高LRU，total-wall
+   P95允许到LRU的`3x`。任一失败立即停止；同时通过也只进入Candidate repeat，不自动解冻
+   heldout或原生A/B。
+6. 最终Release优先级是有效上下文扩展倍数、SLO goodput/吞吐、物理连续prefix命中，平均访问
+   延迟再次；在Fast/heldout资格前不得用逻辑代理预写这些结论。
+
+## 8. v4候选：Prefix-Break Ghost反馈
+
+源码审计确认当前Ghost事务只保存`step`、`pressure`和三个专家的selected blame；后来命中Ghost
+时，生产与replay都只按衰减后的单块recall更新。它们没有保存“该块是否成为当前请求第一个
+缺口”，所以首缺口后的散点recall与真正截断连续prefix的recall获得同级学习权重。
+
+v4只改这个反馈语义，不先更换评分公式或扩大候选集：
+
+- 数据层按请求内已经完成的逻辑访问维护三态
+  `prefix_break_recall = true | false | unknown`。`true`表示当前Ghost recall是此前连续链上的第一
+  个已观测缺口；`false`表示链已被更早缺口打断；乱序、残缺、多group尚未闭合或tracker淘汰均为
+  `unknown`。策略只接收三态，不接收request ID、phase/scenario或未来长度。
+- `true`使用`1.0 × decay`更新selected blame，`false`只保留`0.25 × decay`的普通复用学习，
+  `unknown`不更新。4:1是本候选预登记常数，不在calibration上扫参。
+- 保留三个专家、17个pressure banks、快慢压力记忆、Ghost cap 512、低压LRU旁路和现有整数
+  scoring。高压力下，重复发生的真实prefix break会更快改变专家权重；低压力仍贴近LRU。
+- runner/coordinator拥有有界prefix-outcome tracker，最多4,096个active descriptors；每项只保存
+  下一逻辑位置、链是否仍连续和结果是否闭合。超限淘汰只产生`unknown`，不得fail open为
+  `false`。replay history仍上限65,536。
+- policy/scoring/learner snapshot身份升级为`ghost-pace.v4`及scoring v5；compiled tier字节与公式
+  不变时compiled-state可保持v2。任何新增反馈字段必须同时进入state digest、pending事务、
+  validator和生产/replay parity。
+
+### 修改文件与复杂度预算
+
+| 范围 | 文件 | 预算 |
+|---|---|---|
+| 共享loss class/scale | `src/saver/scoring/pace_learner.py`、`src/saver/engine/pace_eviction.py` | recall feedback `O(1)`；selection不变 |
+| 生产结果分类/遥测 | `src/integration/vllm/offloading/policy.py` | 每逻辑access摊销`O(1)`；tracker最多4,096项 |
+| replay分类/adapter | `experiments/policy_replay/replay.py`、`experiments/policy_replay/policies.py` | 每event `O(1)`；不暴露request标签给policy |
+| 工件合同 | `experiments/policy_replay/contracts.py`、`docs/policy-contract.md`、`docs/policy-replay-contract.md` | diagnostic完整覆盖64候选；summary保持紧凑 |
+| 聚焦测试 | `tests/test_saver/test_core_learning_and_runner.py`、`tests/test_saver/test_core_executor_and_policy.py` | 只测反馈三态、事务、multi-group、parity和目标slice |
+
+### Fast→Candidate→Release
+
+1. **Fast-source**：纯函数固定三态：prefix-break Ghost recall为full loss、post-break为quarter loss、
+   unknown不更新；pending→physical eviction→Ghost→recall事务闭合；multi-group只有全部逻辑结果
+   已知才发标签；生产/replay digest与victim一致。
+2. **最便宜证伪**：只回放canonical至event `51424`，在目标decision输出完整64项rank、三个tier、
+   三项加权贡献、总整数tier、selected/blame和反馈class/scale。如果此前真实prefix-break反馈仍
+   不能避免token 1408成为victim，立即停止，不跑完整canonical。该候选不能凭一次break反向改写
+   更早decision；它必须从此前同类已观测反馈中学习，这是主要风险。
+3. **Fast固定点**：通过目标slice后，才做一次相同云端/模型/CPU0的source cost检查，再按
+   LRU analyze→v4 analyze→pair stop顺序运行一次同access、455 blocks的canonical；只有pair门
+   全过才分析bounded Belady。主要指标连续prefix至少`+0.25 pp`，逻辑净节省严格高LRU，
+   total-wall P95 `<=3x`，fallback/identity/capacity/source semantics闭合。
+4. **Candidate**：Fast全过后只重复相同固定点一次并跑受影响失败路径；两遍方向一致才可单独申请
+   heldout Go。heldout上连续prefix和净节省仍须同时严格高LRU，不能调权重或阈值追数据。
+5. **Release**：calibration与heldout均通过后才申请同云端、同Qwen snapshot和同资源的原生A/B；
+   依优先级报告有效上下文扩展倍数、SLO goodput/吞吐、物理连续prefix命中，最后才是平均访问
+   延迟，并执行实际修改面及Release门禁。
