@@ -728,7 +728,11 @@ def _assert_run_reproduces_from_sources(
         policy = BeladyPolicy.from_oracle_rows(oracle_rows)
         allow_oracle = True
     else:
-        if policy_id in {"ghost-pace.v1", "ghost-pace.v2"}:
+        if policy_id in {
+            "ghost-pace.v1",
+            "ghost-pace.v2",
+            "ghost-pace.v3",
+        }:
             raise ContractError(
                 f"{policy_id} is historical read-only and cannot be "
                 "reconstructed from sources"
@@ -739,11 +743,15 @@ def _assert_run_reproduces_from_sources(
         try:
             from .policies import create_policy
 
+            diagnostic = run_manifest["trace_role"] == "diagnostic"
+            diagnostic_event_seq = run_manifest["policy"]["config"].get(
+                "diagnostic_event_seq"
+            )
             uses_cost = policy_id not in {
                 "sieve-exact.v1",
                 "arc-byte-aware.v1",
                 "arc-lru-window.v2",
-                "ghost-pace.v3",
+                "ghost-pace.v4",
             }
             policy = create_policy(
                 policy_id,
@@ -752,6 +760,8 @@ def _assert_run_reproduces_from_sources(
                 alpha=float(
                     run_manifest["policy"]["config"].get("alpha", 2)
                 ),
+                diagnostic=diagnostic,
+                diagnostic_event_seq=diagnostic_event_seq,
             )
         except (ReplayError, TypeError, ValueError) as exc:
             raise ContractError(
@@ -773,6 +783,12 @@ def _assert_run_reproduces_from_sources(
                 capacity_bytes=int(run_manifest["capacity_bytes"]),
                 mode=str(run_manifest["replay_mode"]),
                 allow_oracle_policy=allow_oracle,
+                diagnostic=(run_manifest["trace_role"] == "diagnostic"),
+                diagnostic_event_seq=(
+                    run_manifest["policy"]["config"].get(
+                        "diagnostic_event_seq"
+                    )
+                ),
             ),
         )
     except ReplayError as exc:

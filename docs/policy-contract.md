@@ -31,7 +31,7 @@ primary admission    CPU replacement     SSD backing/load gate
 | mode | CPU replacement | 发布状态 |
 |---|---|---|
 | `saver` | 既有八维评分 + Ghost引导的负熵正则乘法权重更新 | 默认兼容路径 |
-| `pace`（输入别名`ghost-pace`） | 反馈时编译的recency/reuse-density/prefix-frontier三专家 + 压力条件化乘法权重与延迟Ghost损失 | 非默认候选 |
+| `pace`（输入别名`ghost-pace`） | `ghost-pace.v4`三专家 + Prefix-Break Ghost三态反馈 | 非默认候选 |
 | `lru` | 同数据面、准入和backing合同下的LRU候选顺序 | baseline |
 | `arc` | vLLM原生ARC路径 | 历史诊断基线 |
 
@@ -99,7 +99,7 @@ hit/miss维护同式EWMA；它仍是顺序replacement压力代理，不包含act
 PACE native reference replay必须从捕获的raw occupancy、miss EWMA和样本数重新计算同一
 effective pressure，并逐项核对availability；不得直接信任一个可手改的最终pressure数值。
 
-PACE v3把候选保护编译移出驱逐热路径。`reuse_tier`和`frontier_tier`只在请求位置绑定、真实
+PACE v4沿用v3的compiled tier字节和公式，把候选保护编译移出驱逐热路径。`reuse_tier`和`frontier_tier`只在请求位置绑定、真实
 ready/reuse或request-finish等已发生边界更新；批量位置绑定只在完整order后做一次`O(prefix)`
 编译，逐块lookup只在dependent bit-length跨`1/2/4/8`时刷新至多四个历史frontier，禁止每块
 重扫整个prefix形成`O(prefix²)`；`recency_tier`仍在每次decision由当前scheduler
@@ -192,6 +192,22 @@ group、`n=1`走一次线性扫描，其余路径使用固定16桶；没有候�
    小幅回归防止一次热点永久主导；反馈后编译17个pressure bin，选择仍只遍历当前候选窗口；
 7. compiled-only候选不得混入raw字段，raw+compiled诊断行必须逐项闭合；旧recency tier、错误
    geometry、未知位置伪装为位置0或不匹配的compiled weights均fail closed并由adapter回退LRU。
+8. 数据层只在完整逻辑CPU访问结果闭合后生成`prefix_break_recall=true|false|unknown`：此前链
+   连续时当前首个miss为`true`（`token_start=0`的miss也属于首缺口），此前已有miss才为
+   `false`；乱序、残缺、未闭合multi-group或tracker淘汰均为`unknown`。hit只推进连续链，
+   不保留待消费outcome。runner/coordinator拥有tracker，active descriptor和待消费outcome
+   各自hard cap 4096；显式注册返回单调generation，descriptor淘汰后携旧generation的晚到事件
+   只能得到unknown，观察路径绝不自动重新注册。
+   request ID只作tracker内部关联，策略只收到三态；tracker decision摘要仅含单调generation、
+   outcome sequence、状态和计数，不含request ID的明文、repr或hash。
+9. 真实Ghost recall的selected-blame scale固定为`true: 1.0*decay`、
+   `false: 0.25*decay`、`unknown: no update`。unknown仍消费已提交Ghost，不能降级为false。
+   完整事务固定为pending decision → 真实physical eviction → Ghost → 真实ready recall；
+   resource-skipped、失败删除、失败ready或未应用proposal都不得学习。
+
+PACE策略身份为`ghost-pace.v4`，scoring/learner contract为
+`pace.prefix-break-feedback-compiled-prefix-frontier-tier.v5`；compiled-state contract继续为
+`pace.compiled-pressure-bank-candidate-tier.v2`。v1/v2/v3只读历史身份不得由当前factory构造。
 
 既有`saver`的准确公开名称是“Ghost引导的负熵正则乘法权重更新”；新`pace`是其压力条件化
 三专家改革候选。除非后续给出与实现一致的目标函数和推导，比赛材料都不得扩大表述为已经
@@ -226,7 +242,12 @@ run-scoped JSONL 至少包含。汇总consumer兼容可选的`event_count`并按
   计数不闭合或malformed aggregate event令整点funnel无效；`prepared`不计GPU完成。
 
 PACE的`policy_feedback`和`policy_weight_update`必须携带`policy_mode=pace`；逻辑Ghost事件还须
-携带`ghost_feedback_scope=logical_content`和logical content identity。汇总中的
+携带`ghost_feedback_scope=logical_content`、logical content identity、三态反馈及实际scale。
+diagnostic decision可记录完整有界candidate table；每行只含rank、三个tier、三个整数加权贡献、
+总整数tier、selected和selected blame。此前最近一次真正更新learner的反馈只能作为decision-level
+`last_applied_prefix_break_feedback`记录；它不是当前candidate或当前selected victim的未来反馈。
+诊断可再用显式`diagnostic_event_seq`只对一个预登记decision生成完整表；其他decision不得二次
+扫描。summary/calibration不生成该表。汇总中的
 `eviction_count`是兼容性的物理删除条数，不等于学习次数；真实提交分别由
 `policy_eviction_learner_commits`和`pace_logical_eviction_commits`计数。`ftrl_updates`只保留
 历史SAVER/未知旧工件的兼容含义，PACE乘法权重更新必须进入`pace_weight_updates`，不得公开称为

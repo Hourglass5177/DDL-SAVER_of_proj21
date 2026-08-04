@@ -13,6 +13,7 @@ decision.  An entry that expires without recall is censored, not rewarded.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -20,9 +21,10 @@ from typing import Any, Mapping, NamedTuple, Sequence
 
 
 PACE_EXPERTS = ("recency", "reuse_density", "prefix_frontier")
+PACE_POLICY_ID = "ghost-pace.v4"
 PACE_MISS_EWMA_ALPHA = 0.05
 PACE_SCORING_CONTRACT = (
-    "pace.feedback-compiled-prefix-frontier-tier.v4"
+    "pace.prefix-break-feedback-compiled-prefix-frontier-tier.v5"
 )
 PACE_COMPILED_STATE_CONTRACT = (
     "pace.compiled-pressure-bank-candidate-tier.v2"
@@ -31,6 +33,338 @@ PACE_TIER_MAX = 15
 PACE_PRESSURE_BINS = 16
 PACE_WEIGHT_SCALE = 256
 PACE_LRU_BYPASS_PRESSURE = 0.20
+PACE_PREFIX_BREAK_TRUE = "true"
+PACE_PREFIX_BREAK_FALSE = "false"
+PACE_PREFIX_BREAK_UNKNOWN = "unknown"
+PACE_PREFIX_BREAK_CLASSES = frozenset(
+    {
+        PACE_PREFIX_BREAK_TRUE,
+        PACE_PREFIX_BREAK_FALSE,
+        PACE_PREFIX_BREAK_UNKNOWN,
+    }
+)
+PACE_PREFIX_BREAK_TRACKER_CAP = 4096
+
+
+def pace_prefix_break_feedback_scale(
+    prefix_break_recall: str,
+) -> float | None:
+    """Return the frozen v4 loss multiplier for one completed recall.
+
+    Unknown is deliberately represented by ``None`` rather than zero so a
+    caller cannot accidentally turn missing classification into ordinary
+    post-break feedback.
+    """
+
+    if prefix_break_recall == PACE_PREFIX_BREAK_TRUE:
+        return 1.0
+    if prefix_break_recall == PACE_PREFIX_BREAK_FALSE:
+        return 0.25
+    if prefix_break_recall == PACE_PREFIX_BREAK_UNKNOWN:
+        return None
+    raise ValueError("PACE prefix-break recall class is invalid")
+
+
+class _PrefixBreakDescriptor:
+    __slots__ = (
+        "generation",
+        "next_position",
+        "chain_intact",
+        "invalid",
+        "pending_position",
+        "expected_groups",
+        "seen_groups",
+        "missed",
+        "fingerprint",
+    )
+
+    def __init__(self, generation: int) -> None:
+        self.generation = generation
+        self.next_position = 0
+        self.chain_intact = True
+        self.invalid = False
+        self.pending_position: int | None = None
+        self.expected_groups = 0
+        self.seen_groups = 0
+        self.missed = False
+        self.fingerprint = 0
+
+
+class PrefixBreakOutcomeTracker:
+    """Bounded data-layer classifier for already-completed logical results.
+
+    The tracker may use a request descriptor as its private key, but neither
+    that key nor future request length is returned to the policy.  A logical
+    result closes only after every expected physical group has been observed.
+    Out-of-order, incomplete, evicted, or otherwise ambiguous state produces
+    ``unknown`` and can never fail open to the quarter-loss class.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_descriptors: int = PACE_PREFIX_BREAK_TRACKER_CAP,
+        max_outcomes: int = PACE_PREFIX_BREAK_TRACKER_CAP,
+    ) -> None:
+        if (
+            isinstance(max_descriptors, bool)
+            or isinstance(max_outcomes, bool)
+            or max_descriptors <= 0
+            or max_outcomes <= 0
+            or max_descriptors > PACE_PREFIX_BREAK_TRACKER_CAP
+            or max_outcomes > PACE_PREFIX_BREAK_TRACKER_CAP
+        ):
+            raise ValueError(
+                "PACE prefix-break tracker caps must be in "
+                f"[1, {PACE_PREFIX_BREAK_TRACKER_CAP}]"
+            )
+        self.max_descriptors = int(max_descriptors)
+        self.max_outcomes = int(max_outcomes)
+        self._descriptors: OrderedDict[Any, _PrefixBreakDescriptor] = OrderedDict()
+        self._outcomes: OrderedDict[
+            tuple[Any, int, Any], tuple[int, str, int]
+        ] = OrderedDict()
+        self._next_generation = 1
+        self._next_outcome_sequence = 1
+        self._descriptor_fingerprint = 0
+        self._outcome_fingerprint = 0
+        self.descriptor_evictions = 0
+        self.outcome_evictions = 0
+        self.incomplete_finishes = 0
+        self.unknown_results = 0
+
+    @staticmethod
+    def _fingerprint(value: Any) -> int:
+        payload = repr(value).encode("utf-8", "backslashreplace")
+        return int.from_bytes(hashlib.sha256(payload).digest(), "big")
+
+    def _descriptor_value(
+        self,
+        descriptor: _PrefixBreakDescriptor,
+    ) -> tuple[Any, ...]:
+        return (
+            "pace-prefix-break-descriptor-v1",
+            descriptor.generation,
+            descriptor.next_position,
+            descriptor.chain_intact,
+            descriptor.invalid,
+            descriptor.pending_position,
+            descriptor.expected_groups,
+            descriptor.seen_groups,
+            descriptor.missed,
+        )
+
+    def _remove_descriptor_fingerprint(
+        self,
+        descriptor: _PrefixBreakDescriptor,
+    ) -> None:
+        self._descriptor_fingerprint ^= descriptor.fingerprint
+
+    def _add_descriptor_fingerprint(
+        self,
+        descriptor: _PrefixBreakDescriptor,
+    ) -> None:
+        descriptor.fingerprint = self._fingerprint(
+            self._descriptor_value(descriptor)
+        )
+        self._descriptor_fingerprint ^= descriptor.fingerprint
+
+    def start(self, descriptor_id: Any) -> int:
+        """Register a request and return its opaque monotonic generation."""
+
+        try:
+            hash(descriptor_id)
+        except TypeError as exc:
+            raise ValueError("PACE prefix-break descriptor must be hashable") from exc
+        descriptor = self._descriptors.get(descriptor_id)
+        if descriptor is not None:
+            self._descriptors.move_to_end(descriptor_id)
+            return descriptor.generation
+        descriptor = _PrefixBreakDescriptor(self._next_generation)
+        self._next_generation += 1
+        self._descriptors[descriptor_id] = descriptor
+        self._add_descriptor_fingerprint(descriptor)
+        while len(self._descriptors) > self.max_descriptors:
+            _evicted_id, evicted = self._descriptors.popitem(last=False)
+            self._remove_descriptor_fingerprint(evicted)
+            self.descriptor_evictions += 1
+        return descriptor.generation
+
+    def _record_outcome(
+        self,
+        descriptor_id: Any,
+        outcome_key: Any,
+        *,
+        generation: int,
+        outcome: str,
+    ) -> None:
+        key = (descriptor_id, generation, outcome_key)
+        previous = self._outcomes.pop(key, None)
+        if previous is not None:
+            self._outcome_fingerprint ^= previous[2]
+        outcome_sequence = self._next_outcome_sequence
+        self._next_outcome_sequence += 1
+        fingerprint = self._fingerprint(
+            (
+                "pace-prefix-break-outcome-v2",
+                outcome_sequence,
+                generation,
+                outcome_key,
+                outcome,
+            )
+        )
+        self._outcomes[key] = (generation, outcome, fingerprint)
+        self._outcome_fingerprint ^= fingerprint
+        while len(self._outcomes) > self.max_outcomes:
+            _old_key, old = self._outcomes.popitem(last=False)
+            self._outcome_fingerprint ^= old[2]
+            self.outcome_evictions += 1
+
+    def observe_group_result(
+        self,
+        descriptor_id: Any,
+        outcome_key: Any,
+        *,
+        generation: int,
+        logical_position: int,
+        group_index: int,
+        expected_groups: int,
+        missed: bool,
+    ) -> tuple[bool, str]:
+        """Observe one physical result and return ``(closed, class)``."""
+
+        for value, name, minimum in (
+            (logical_position, "logical_position", 0),
+            (group_index, "group_index", 0),
+            (expected_groups, "expected_groups", 1),
+        ):
+            if type(value) is not int or value < minimum:
+                raise ValueError(
+                    f"PACE prefix-break {name} must be an integer >= {minimum}"
+                )
+        if group_index >= expected_groups:
+            raise ValueError("PACE prefix-break group is outside geometry")
+        if not isinstance(missed, bool):
+            raise ValueError("PACE prefix-break missed flag must be boolean")
+
+        descriptor = self._descriptors.get(descriptor_id)
+        if descriptor is None or descriptor.generation != generation:
+            self.unknown_results += 1
+            return False, PACE_PREFIX_BREAK_UNKNOWN
+        self._descriptors.move_to_end(descriptor_id)
+        self._remove_descriptor_fingerprint(descriptor)
+        if descriptor.pending_position is None:
+            descriptor.pending_position = logical_position
+            descriptor.expected_groups = expected_groups
+        elif (
+            logical_position != descriptor.pending_position
+            or expected_groups != descriptor.expected_groups
+        ):
+            descriptor.invalid = True
+            descriptor.pending_position = logical_position
+            descriptor.expected_groups = expected_groups
+            descriptor.seen_groups = 0
+            descriptor.missed = False
+        if logical_position != descriptor.next_position:
+            descriptor.invalid = True
+        group_bit = 1 << group_index
+        if descriptor.seen_groups & group_bit:
+            descriptor.invalid = True
+        descriptor.seen_groups |= group_bit
+        descriptor.missed = descriptor.missed or missed
+
+        closed = descriptor.seen_groups == (1 << expected_groups) - 1
+        outcome = PACE_PREFIX_BREAK_UNKNOWN
+        if closed:
+            closed_missed = descriptor.missed
+            if not descriptor.invalid and closed_missed:
+                outcome = (
+                    PACE_PREFIX_BREAK_TRUE
+                    if descriptor.chain_intact
+                    else PACE_PREFIX_BREAK_FALSE
+                )
+            if closed_missed:
+                descriptor.chain_intact = False
+            if descriptor.invalid:
+                self.unknown_results += 1
+            descriptor.next_position = max(
+                descriptor.next_position + 1,
+                logical_position + 1,
+            )
+            descriptor.pending_position = None
+            descriptor.expected_groups = 0
+            descriptor.seen_groups = 0
+            descriptor.missed = False
+            if closed_missed:
+                self._record_outcome(
+                    descriptor_id,
+                    outcome_key,
+                    generation=descriptor.generation,
+                    outcome=outcome,
+                )
+        self._add_descriptor_fingerprint(descriptor)
+        return closed, outcome
+
+    def consume_outcome(
+        self,
+        descriptor_id: Any,
+        outcome_key: Any,
+        *,
+        generation: int,
+    ) -> str:
+        record = self._outcomes.pop(
+            (descriptor_id, generation, outcome_key), None
+        )
+        if record is None:
+            self.unknown_results += 1
+            return PACE_PREFIX_BREAK_UNKNOWN
+        generation, outcome, fingerprint = record
+        self._outcome_fingerprint ^= fingerprint
+        descriptor = self._descriptors.get(descriptor_id)
+        if descriptor is None or descriptor.generation != generation:
+            self.unknown_results += 1
+            return PACE_PREFIX_BREAK_UNKNOWN
+        return outcome
+
+    def finish(self, descriptor_id: Any, *, generation: int) -> None:
+        descriptor = self._descriptors.get(descriptor_id)
+        if descriptor is None or descriptor.generation != generation:
+            return
+        self._descriptors.pop(descriptor_id)
+        self._remove_descriptor_fingerprint(descriptor)
+        if descriptor.pending_position is not None:
+            self.incomplete_finishes += 1
+
+    def snapshot(self) -> dict[str, Any]:
+        """Return an O(1), identifier-free digest projection."""
+
+        return {
+            "contract": "pace.prefix-break-outcome-tracker.v2",
+            "max_descriptors": self.max_descriptors,
+            "max_outcomes": self.max_outcomes,
+            "next_generation": self._next_generation,
+            "next_outcome_sequence": self._next_outcome_sequence,
+            "descriptor_count": len(self._descriptors),
+            "outcome_count": len(self._outcomes),
+            "descriptor_evictions": self.descriptor_evictions,
+            "outcome_evictions": self.outcome_evictions,
+            "incomplete_finishes": self.incomplete_finishes,
+            "unknown_results": self.unknown_results,
+            "descriptor_fingerprint": f"{self._descriptor_fingerprint:064x}",
+            "outcome_fingerprint": f"{self._outcome_fingerprint:064x}",
+        }
+
+    def clear(self) -> None:
+        self._descriptors.clear()
+        self._outcomes.clear()
+        self._next_generation = 1
+        self._next_outcome_sequence = 1
+        self._descriptor_fingerprint = 0
+        self._outcome_fingerprint = 0
+        self.descriptor_evictions = 0
+        self.outcome_evictions = 0
+        self.incomplete_finishes = 0
+        self.unknown_results = 0
 
 
 def _finite_unit(value: float) -> float:
@@ -628,6 +962,11 @@ class PACEGhostTracker:
         self.registry_overflow_evictions = 0
         self.overwritten_evictions = 0
         self.last_feedback_weight = 0.0
+        self.last_feedback_class = PACE_PREFIX_BREAK_UNKNOWN
+        self.last_feedback_scale: float | None = None
+        self.prefix_break_recalls = 0
+        self.post_break_recalls = 0
+        self.unknown_recalls = 0
 
     def record_eviction(
         self,
@@ -652,10 +991,19 @@ class PACEGhostTracker:
             self.registry_overflow_evictions += 1
         self.total_evictions += 1
 
-    def recall(self, key: Any, *, current_step: int) -> dict[str, Any] | None:
+    def recall(
+        self,
+        key: Any,
+        *,
+        current_step: int,
+        prefix_break_recall: str = PACE_PREFIX_BREAK_UNKNOWN,
+    ) -> dict[str, Any] | None:
+        class_scale = pace_prefix_break_feedback_scale(prefix_break_recall)
         record = self.evicted_registry.pop(key, None)
         if record is None:
             self.last_feedback_weight = 0.0
+            self.last_feedback_class = PACE_PREFIX_BREAK_UNKNOWN
+            self.last_feedback_scale = None
             return None
         event_step = max(0, int(record["step"]))
         age_steps = max(0, int(current_step) - event_step)
@@ -664,11 +1012,24 @@ class PACEGhostTracker:
             feedback_weight = 0.0
             self.censored_recalls += 1
         self.last_feedback_weight = feedback_weight
+        self.last_feedback_class = prefix_break_recall
+        self.last_feedback_scale = (
+            None if class_scale is None else class_scale * feedback_weight
+        )
+        if prefix_break_recall == PACE_PREFIX_BREAK_TRUE:
+            self.prefix_break_recalls += 1
+        elif prefix_break_recall == PACE_PREFIX_BREAK_FALSE:
+            self.post_break_recalls += 1
+        else:
+            self.unknown_recalls += 1
         self.total_recalls += 1
         return {
             "pressure": float(record["pressure"]),
             "expert_blame": dict(record["expert_blame"]),
             "feedback_weight": feedback_weight,
+            "prefix_break_recall": prefix_break_recall,
+            "feedback_class_scale": class_scale,
+            "feedback_scale": self.last_feedback_scale,
             "age_steps": age_steps,
             "censored": feedback_weight == 0.0,
         }
@@ -681,6 +1042,11 @@ class PACEGhostTracker:
         self.registry_overflow_evictions = 0
         self.overwritten_evictions = 0
         self.last_feedback_weight = 0.0
+        self.last_feedback_class = PACE_PREFIX_BREAK_UNKNOWN
+        self.last_feedback_scale = None
+        self.prefix_break_recalls = 0
+        self.post_break_recalls = 0
+        self.unknown_recalls = 0
 
 
 def rank_candidates(
@@ -786,6 +1152,7 @@ def select_required(
 
 __all__ = [
     "PACE_EXPERTS",
+    "PACE_POLICY_ID",
     "PACE_COMPILED_STATE_CONTRACT",
     "PACE_PRESSURE_BINS",
     "PACE_LRU_BYPASS_PRESSURE",
@@ -799,11 +1166,18 @@ __all__ = [
     "PressureAdaptiveExpertWeights",
     "PACE_MISS_EWMA_ALPHA",
     "PACE_SCORING_CONTRACT",
+    "PACE_PREFIX_BREAK_CLASSES",
+    "PACE_PREFIX_BREAK_FALSE",
+    "PACE_PREFIX_BREAK_TRUE",
+    "PACE_PREFIX_BREAK_UNKNOWN",
+    "PACE_PREFIX_BREAK_TRACKER_CAP",
+    "PrefixBreakOutcomeTracker",
     "compile_candidate_protection",
     "compile_recency_tier",
     "pace_effective_pressure",
     "pace_evictability_tier",
     "pace_expert_blame",
+    "pace_prefix_break_feedback_scale",
     "rank_candidates",
     "select_required",
 ]

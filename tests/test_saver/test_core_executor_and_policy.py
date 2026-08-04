@@ -197,10 +197,115 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
         pace_coordinator.eviction_engine.ghosts.evicted_registry
     ) == [pace_coordinator.content_id(body)]
     updates_before = pace_coordinator.eviction_engine.learner.update_count
+    pace_coordinator.observe_lookup(body, "pace-recall")
     pace_coordinator.touch([body], req_id="pace-recall")
     assert pace_coordinator.eviction_engine.learner.update_count == (
         updates_before + 1
     )
+
+    def commit_pace_ghost(coordinator, key, *, token_start):
+        content_id = coordinator.content_id(key)
+        assert coordinator.eviction_engine.select_victims(
+            [
+                (
+                    key,
+                    {
+                        "logical_content_id": content_id,
+                        "group_index": 0,
+                        "expected_kv_groups": 1,
+                        "last_access_step": 0,
+                        "access_count": 1,
+                        "reuse_count": 0,
+                        "token_start": token_start,
+                        "token_count": 16,
+                    },
+                )
+            ],
+            1,
+            Tier.CPU,
+            current_step=1,
+            pressure=1.0,
+        ) == [key]
+        assert coordinator.eviction_engine.record_eviction(
+            key, observation_step=1
+        )
+        return content_id
+
+    # Missing Prefix-Break classification consumes the logical Ghost but must
+    # not become a hidden generic-policy Ghost/reuse update.
+    unknown_coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="pace",
+    )
+    unknown_key = b"u" * 32 + (0).to_bytes(4, "big")
+    unknown_content = commit_pace_ghost(
+        unknown_coordinator, unknown_key, token_start=0
+    )
+    generic_before = unknown_coordinator.engine.weights()
+    pace_updates_before = (
+        unknown_coordinator.eviction_engine.learner.update_count
+    )
+    unknown_coordinator.touch([unknown_key], req_id="unclassified")
+    assert unknown_content not in (
+        unknown_coordinator.eviction_engine.ghosts.evicted_registry
+    )
+    assert unknown_coordinator.engine.weights() == generic_before
+    assert unknown_coordinator.eviction_engine.learner.update_count == (
+        pace_updates_before
+    )
+
+    # Post-break feedback reaches the unchanged generic backing learner only
+    # with the same quarter-scaled decay used by PACE selected-blame learning.
+    false_coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="pace",
+    )
+    false_key = b"f" * 32 + (0).to_bytes(4, "big")
+    false_content = commit_pace_ghost(
+        false_coordinator, false_key, token_start=16
+    )
+    false_coordinator.begin_request("post-break")
+    false_generation = false_coordinator._pace_prefix_break_generations[
+        "post-break"
+    ]
+    false_coordinator._pace_prefix_break_tracker.observe_group_result(
+        "post-break",
+        b"earlier-miss",
+        generation=false_generation,
+        logical_position=0,
+        group_index=0,
+        expected_groups=1,
+        missed=True,
+    )
+    false_coordinator._pace_prefix_break_tracker.observe_group_result(
+        "post-break",
+        false_content,
+        generation=false_generation,
+        logical_position=1,
+        group_index=0,
+        expected_groups=1,
+        missed=True,
+    )
+    generic_feedback = []
+    original_record_feedback = false_coordinator.engine.record_feedback
+
+    def capture_generic_feedback(key, **kwargs):
+        generic_feedback.append((key, dict(kwargs)))
+        return original_record_feedback(key, **kwargs)
+
+    false_coordinator.engine.record_feedback = capture_generic_feedback
+    false_coordinator.touch([false_key], req_id="post-break")
+    assert generic_feedback[-1][1]["ghost_hit"] is True
+    assert generic_feedback[-1][1]["ghost_feedback_weight"] == pytest.approx(
+        false_coordinator.eviction_engine.ghosts.last_feedback_scale
+    )
+    assert false_coordinator.eviction_engine.ghosts.last_feedback_scale == (
+        pytest.approx(
+            0.25
+            * false_coordinator.eviction_engine.ghosts.last_feedback_weight
+        )
+    )
+    false_coordinator.finish_request("post-break")
 
     # The physical LRU window may interleave KV groups.  PACE must rank one
     # logical block once, return exactly n physical victims from that block,
@@ -246,6 +351,8 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
         tail_content
     ]
     grouped_updates_before = grouped_pace.eviction_engine.learner.update_count
+    for key in tail_keys:
+        grouped_pace.observe_lookup(key, "grouped-recall")
     grouped_pace.touch(tail_keys, req_id="grouped-recall")
     assert grouped_pace.eviction_engine.learner.update_count == (
         grouped_updates_before + 1
@@ -285,9 +392,11 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     grouped.observe_lookup(grouped_key_0, "partial-groups")
     assert grouped._pace_pressure_samples == 0
     assert grouped._pace_recent_miss_pressure is None
+    assert grouped._pace_prefix_break_tracker.snapshot()["outcome_count"] == 0
     grouped.observe_lookup(grouped_key_1, "partial-groups")
     assert grouped._pace_pressure_samples == 1
     assert grouped._pace_recent_miss_pressure == 1.0
+    assert grouped._pace_prefix_break_tracker.snapshot()["outcome_count"] == 1
     grouped.finish_request("partial-groups")
 
     grouped_hit = SAVERPolicyCoordinator(
@@ -303,6 +412,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     grouped_hit.observe_lookup(grouped_key_1, "complete-groups")
     assert grouped_hit._pace_pressure_samples == 1
     assert grouped_hit._pace_recent_miss_pressure == 0.0
+    assert grouped_hit._pace_prefix_break_tracker.snapshot()["outcome_count"] == 0
 
     pending_engine = PACEEvictionEngine()
     pending_candidates = [
@@ -445,7 +555,11 @@ def test_pace_v2_compiled_hot_path_is_strict_and_transactional():
     assert engine.ghosts.evicted_registry == {}
     assert engine.record_eviction("victim", observation_step=64)
     assert list(engine.ghosts.evicted_registry) == ["victim"]
-    assert engine.on_access("victim", current_step=65)
+    assert engine.on_access(
+        "victim",
+        {"prefix_break_recall": "true"},
+        current_step=65,
+    )
     assert engine.learner.update_count == 1
 
     with pytest.raises(ValueError, match="stale"):
@@ -738,7 +852,11 @@ def test_pace_scheduler_access_step_closes_snapshot_without_changing_recall():
         pressure=0.0,
     ) == ["victim"]
     assert engine.record_eviction("victim", observation_step=10)
-    assert engine.on_access("victim", current_step=14) is True
+    assert engine.on_access(
+        "victim",
+        {"prefix_break_recall": "true"},
+        current_step=14,
+    ) is True
     assert engine.ghosts.last_feedback_weight == pytest.approx(2 ** (-4 / 64))
     assert engine.learner.update_count == 1
     assert engine.ghosts.total_recalls == 1

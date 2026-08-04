@@ -18,6 +18,8 @@ from src.saver.scoring.pace_learner import (
     PACE_EXPERTS,
     PACE_LRU_BYPASS_PRESSURE,
     PACE_MISS_EWMA_ALPHA,
+    PACE_POLICY_ID,
+    PACE_PREFIX_BREAK_UNKNOWN,
     PACE_SCORING_CONTRACT,
     PACE_TIER_MAX,
     PACE_WEIGHT_SCALE,
@@ -1843,14 +1845,34 @@ class GhostPACEPolicy:
     Ghost entry.  Absence of a recall is censored and never treated as reward.
     """
 
-    policy_id = "ghost-pace.v3"
+    policy_id = PACE_POLICY_ID
     is_oracle_policy = False
     fail_closed = False
 
-    def __init__(self, *, max_history: int = 65_536) -> None:
+    def __init__(
+        self,
+        *,
+        max_history: int = 65_536,
+        diagnostic: bool = False,
+        diagnostic_event_seq: int | None = None,
+    ) -> None:
         if max_history <= 0:
             raise ValueError("max_history must be positive")
+        if not isinstance(diagnostic, bool):
+            raise ValueError("diagnostic must be boolean")
+        if diagnostic_event_seq is not None and (
+            isinstance(diagnostic_event_seq, bool)
+            or not isinstance(diagnostic_event_seq, int)
+            or diagnostic_event_seq < 0
+            or not diagnostic
+        ):
+            raise ValueError(
+                "diagnostic_event_seq requires diagnostic mode and a "
+                "nonnegative integer"
+            )
         self._max_history = int(max_history)
+        self._diagnostic = diagnostic
+        self._diagnostic_event_seq = diagnostic_event_seq
         self._learner = PressureAdaptiveExpertWeights()
         self._learner_state_sha256 = sha256_json(self._learner.snapshot())
         self._ghosts = PACEGhostTracker()
@@ -1864,6 +1886,7 @@ class GhostPACEPolicy:
         self._pending_projection: _PACEProjection | None = None
         self._pending_access_event: PolicyAccessEvent | None = None
         self._last_feedback: Mapping[str, Any] | None = None
+        self._last_applied_prefix_break_feedback: Mapping[str, Any] | None = None
         self._recent_miss_pressure: float | None = None
         self._pressure_samples = 0
         self._last_pressure_event_seq = -1
@@ -1882,7 +1905,10 @@ class GhostPACEPolicy:
                 "compiled_state_contract": PACE_COMPILED_STATE_CONTRACT,
                 "tier_max": PACE_TIER_MAX,
                 "weight_scale": PACE_WEIGHT_SCALE,
-                "feedback": "successful_eviction_then_delayed_ghost_recall",
+                "feedback": (
+                    "successful_eviction_then_delayed_ghost_recall_"
+                    "prefix_break_true_1_false_quarter_unknown_none"
+                ),
                 "selection": "feedback_compiled_tier_linear_n1_fast_path",
                 "lru_bypass_pressure": PACE_LRU_BYPASS_PRESSURE,
                 "pressure": (
@@ -1892,7 +1918,9 @@ class GhostPACEPolicy:
                 "dependent_count": "unobserved_in_logical_replay",
                 "is_complete": "unobserved_in_logical_replay",
                 "max_history": self._max_history,
-                "policy_version": "v3",
+                "policy_version": "v4",
+                "diagnostic_candidate_table": self._diagnostic,
+                "diagnostic_event_seq": self._diagnostic_event_seq,
             }
         )
 
@@ -1962,7 +1990,7 @@ class GhostPACEPolicy:
         return int(
             sha256_json(
                 [
-                    "pace-ghost-v3",
+                    "pace-ghost-v4",
                     content_id,
                     int(record["step"]),
                     float(record["pressure"]),
@@ -2012,7 +2040,13 @@ class GhostPACEPolicy:
         # ready; replay mirrors that boundary in successful hit/insert feedback.
         self._pending_access_event = event
 
-    def _apply_ghost_recall(self, content_id: str, *, event_seq: int) -> None:
+    def _apply_ghost_recall(
+        self,
+        content_id: str,
+        *,
+        event_seq: int,
+        prefix_break_recall: str,
+    ) -> None:
         recorded = self._ghosts.evicted_registry.get(content_id)
         if recorded is not None:
             self._ghost_fingerprint ^= self._ghost_entry_fingerprint(
@@ -2021,23 +2055,33 @@ class GhostPACEPolicy:
         recall = self._ghosts.recall(
             content_id,
             current_step=event_seq,
+            prefix_break_recall=prefix_break_recall,
         )
         if recall is not None:
-            updated = self._learner.update(
-                recall["expert_blame"],
-                pressure=float(recall["pressure"]),
-                feedback_weight=float(recall["feedback_weight"]),
-            )
+            feedback_scale = recall["feedback_scale"]
+            updated = False
+            if feedback_scale is not None:
+                updated = self._learner.update(
+                    recall["expert_blame"],
+                    pressure=float(recall["pressure"]),
+                    feedback_weight=float(feedback_scale),
+                )
             self._last_feedback = {
                 "age_steps": int(recall["age_steps"]),
                 "censored": bool(recall["censored"]),
                 "feedback_weight": float(recall["feedback_weight"]),
+                "feedback_class": prefix_break_recall,
+                "feedback_scale": feedback_scale,
                 "learner_updated": bool(updated),
             }
             if updated:
                 self._learner_state_sha256 = sha256_json(
                     self._learner.snapshot()
                 )
+                self._last_applied_prefix_break_feedback = {
+                    "feedback_class": prefix_break_recall,
+                    "feedback_scale": float(feedback_scale),
+                }
 
     def _candidate(
         self,
@@ -2144,6 +2188,10 @@ class GhostPACEPolicy:
                 self._ghosts.censored_recalls,
                 self._ghosts.registry_overflow_evictions,
             ],
+            "last_feedback": self._last_feedback,
+            "last_applied_prefix_break_feedback": (
+                self._last_applied_prefix_break_feedback
+            ),
             "pending_access_event": access_projection,
             "pending_eviction_projection": eviction_projection,
         }
@@ -2234,12 +2282,77 @@ class GhostPACEPolicy:
             expert_blame=expert_blame,
         )
         reason = (
-            "ghost_pace_v3_low_pressure_lru_bypass"
+            "ghost_pace_v4_low_pressure_lru_bypass"
             if pressure <= PACE_LRU_BYPASS_PRESSURE
-            else "ghost_pace_v3_feedback_compiled_prefix_frontier"
+            else "ghost_pace_v4_prefix_break_feedback_compiled_prefix_frontier"
         )
         if context.candidate_window_truncated:
             reason += "_bounded"
+        candidate_table: tuple[Mapping[str, Any], ...] | None = None
+        if self._diagnostic and (
+            self._diagnostic_event_seq is None
+            or context.event_seq == self._diagnostic_event_seq
+        ):
+            diagnostic_rows: list[
+                tuple[ResidentCandidate, tuple[int, int, int], int]
+            ] = []
+            for candidate in context.candidates:
+                tiers = self._compiled_candidate_tiers(
+                    candidate,
+                    event_seq=context.event_seq,
+                )
+                diagnostic_rows.append(
+                    (
+                        candidate,
+                        tiers,
+                        pace_evictability_tier(*tiers, compiled),
+                    )
+                )
+            ranked = (
+                list(range(len(diagnostic_rows)))
+                if pressure <= PACE_LRU_BYPASS_PRESSURE
+                else sorted(
+                    range(len(diagnostic_rows)),
+                    key=lambda index: (-diagnostic_rows[index][2], index),
+                )
+            )
+            rank_by_index = {
+                candidate_index: rank
+                for rank, candidate_index in enumerate(ranked, start=1)
+            }
+            selected_set = set(selected)
+            table: list[Mapping[str, Any]] = []
+            for index, (candidate, tiers, total) in enumerate(diagnostic_rows):
+                recency, reuse, frontier = tiers
+                contributions = (
+                    compiled.recency * recency,
+                    compiled.reuse_density * (PACE_TIER_MAX - reuse),
+                    compiled.prefix_frontier * (PACE_TIER_MAX - frontier),
+                )
+                content_id = candidate.logical_content_id
+                blame = expert_blame.get(content_id)
+                table.append(
+                    {
+                        "logical_content_id": content_id,
+                        "rank": rank_by_index[index],
+                        "tiers": {
+                            "recency": recency,
+                            "reuse_density": reuse,
+                            "prefix_frontier": frontier,
+                        },
+                        "weighted_contributions": dict(
+                            zip(PACE_EXPERTS, contributions, strict=True)
+                        ),
+                        "total_integer_tier": total,
+                        "selected": content_id in selected_set,
+                        "blame": (
+                            dict(zip(PACE_EXPERTS, blame, strict=True))
+                            if blame is not None
+                            else None
+                        ),
+                    }
+                )
+            candidate_table = tuple(table)
         return VictimDecision(
             selected,
             candidate_scores={
@@ -2249,6 +2362,12 @@ class GhostPACEPolicy:
             reason=reason,
             policy_state_digest=_state_digest(
                 self._state_projection(compiled)
+            ),
+            candidate_table=candidate_table,
+            last_applied_prefix_break_feedback=(
+                self._last_applied_prefix_break_feedback
+                if self._diagnostic
+                else None
             ),
         )
 
@@ -2301,6 +2420,11 @@ class GhostPACEPolicy:
                 self._apply_ghost_recall(
                     content_id,
                     event_seq=feedback.event_seq,
+                    prefix_break_recall=(
+                        feedback.prefix_break_recall
+                        if feedback.prefix_break_recall is not None
+                        else PACE_PREFIX_BREAK_UNKNOWN
+                    ),
                 )
             self._observe_pressure(
                 feedback.event_seq,
@@ -2315,6 +2439,8 @@ def create_policy(
     cost_profile: Mapping[str, Any] | None = None,
     expected_model: str | None = None,
     alpha: float = 2.0,
+    diagnostic: bool = False,
+    diagnostic_event_seq: int | None = None,
 ) -> (
     SIEVEPolicy
     | ByteAwareARCPolicy
@@ -2354,14 +2480,17 @@ def create_policy(
             expected_model=expected_model,
             alpha=alpha,
         )
-    if policy_name in {"ghost-pace.v1", "ghost-pace.v2"}:
+    if policy_name in {"ghost-pace.v1", "ghost-pace.v2", "ghost-pace.v3"}:
         raise ReplayError(
             f"{policy_name} is historical read-only and cannot be constructed"
         )
-    if policy_name in {"pace", "ghost-pace", "ghost-pace.v3"}:
+    if policy_name in {"pace", "ghost-pace", PACE_POLICY_ID}:
         if cost_profile is not None:
             raise ReplayError("Ghost-PACE does not accept a cost profile")
-        return GhostPACEPolicy()
+        return GhostPACEPolicy(
+            diagnostic=diagnostic,
+            diagnostic_event_seq=diagnostic_event_seq,
+        )
     raise ReplayError(f"unsupported offline policy: {policy_name}")
 
 

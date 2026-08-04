@@ -5,8 +5,8 @@
 吞吐或有效上下文扩展。
 
 当前版本只覆盖CPU replacement。SSD backing/load/prefetch和W-TinyLFU admission不在v1
-实现范围；当前producer为`ghost-pace.v3`，只混合三个当前窗口评分专家，不等于通用
-expert-policy mixer。`ghost-pace.v1/v2`仅作为既有No-Go工件身份，不再由新CLI或当前源码
+实现范围；当前producer为`ghost-pace.v4`，只混合三个当前窗口评分专家，不等于通用
+expert-policy mixer。`ghost-pace.v1/v2/v3`仅作为既有只读工件身份，当前factory必须拒绝
 重建。
 
 ## 1. 工件与身份
@@ -175,7 +175,7 @@ resource-skipped不产生resident、命中或正反馈。
 
 所有结果必须携带mode，禁止跨mode合并统计。
 
-`ghost-pace.v3`在上述bounded合同内使用recency、reuse-density和prefix-frontier三个评分专家。
+`ghost-pace.v4`在上述bounded合同内使用recency、reuse-density和prefix-frontier三个评分专家。
 准确算法名是“Ghost引导的负熵正则乘法权重更新”：低压力先验偏recency，高压力先验显著偏
 prefix-frontier；fast/slow双记忆只通过成功eviction后的延迟Ghost recall更新，不宣称完整
 FTRL-Proximal或bandit regret保证。它可以维护有界历史摘要和Ghost registry，但选择阶段只能
@@ -193,16 +193,36 @@ resident顺序，没有生产物理group的真实LRU交错和安全过滤顺序�
 physical reconciliation判定；逻辑结果无论资格字段如何都不获得native claim。
 CPU hit/miss pressure是lookup边界已经发生的观测，故失败insert仍计一次miss pressure；这不等于
 ready、resident、reuse或正学习。
+runner在逻辑hit/miss及全部KV group闭合后维护hard cap 4096的Prefix-Break tracker。此前链
+连续时当前首个miss分类`true`，此前已有miss才分类`false`；token 0 miss同样是`true`。
+乱序、残缺、未闭合multi-group、descriptor/outcome淘汰均分类`unknown`。hit只推进链并立即
+丢弃分类，不占待消费outcome。显式注册为request分配单调generation；被淘汰request的晚到
+事件仍携旧generation，只能得到unknown，观察路径不能因position 0自动重新开始。
+raw request ID只存在于runner内部关联表，不进入`PolicyAccessEvent`、`ReplayFeedback`或策略
+摘要；tracker digest仅由单调generation/outcome sequence、状态和计数组成，不依赖request
+字符串内容。策略接收的唯一新增输入是`prefix_break_recall=true|false|unknown`，不接收
+phase/scenario、未来长度或oracle字段。
+只有pending projection经成功`logical_applied`登记Ghost，且后续真实成功
+`logical_hit/logical_inserted`匹配该content时才消费Ghost。selected blame的固定scale为
+`true: 1.0*decay`、`false: 0.25*decay`；`unknown`消费Ghost但不更新。失败/resource-skipped
+不登记Ghost，失败ready不消费或学习。
 `reuse-density`只把成功ready后的显式`reuse_count`作为主信号；首次insert/access不算reuse，
 失败insert也不得进入历史。`access_count-1`只允许作为低权重健壮性项，避免一次性scan对象因
 首访获得与真实热点相同的保护。
 上述公式版本必须写入policy config和native pre-decision state；当前scoring contract固定为
-`pace.feedback-compiled-prefix-frontier-tier.v4`，compiled-state contract固定为
+`pace.prefix-break-feedback-compiled-prefix-frontier-tier.v5`，compiled-state contract固定为
 `pace.compiled-pressure-bank-candidate-tier.v2`。`reuse_tier/frontier_tier`在成功ready/反馈边界
 增量编译，recency在decision时由当前event与最后访问事件计算。tier范围为`[0,15]`，17个pressure
 bin的整数权重总和为256；常见单块选择单遍扫描，通用选择只用固定16桶。reference reproduction
 必须同时核对raw signals、生产实际消费的compiled tiers和captured learner weights，任何一项
 缺失、陈旧或不闭合都fail closed。
+`trace-role=diagnostic`可选生成完整candidate table，且必须逐项覆盖当前有界窗口：1-based
+rank、三个tier、三个整数加权贡献、总整数tier、selected和仅selected存在的blame。
+此前最近一次真正应用到learner的Prefix-Break反馈单独记录为decision-level
+`last_applied_prefix_break_feedback`；candidate row不携带反馈字段，避免暗示当前victim已经有
+未来recall。可选`diagnostic_event_seq`只允许在diagnostic role下选择一个非负event；该event
+必须产生decision和完整表，其他event不得生成表或第二次扫描。calibration/heldout及普通summary
+不生成完整表。
 有效pressure以已发生hit/miss的`alpha=0.05` EWMA为主、当前occupancy为`0.15`下限；当前
 miss可在已经确定需要replacement时计入，普通miss在`logical_inserted`反馈时计入，按
 `event_seq`去重。该派生状态必须进入policy state digest；尚未闭合的access事件及已选择但未
@@ -306,8 +326,15 @@ oracle策略下仍可观察的连续prefix headroom，不冒充理论硬上界�
 `compare`与`select-alpha`不得直接采信可编辑evaluation JSON中的`repository_clean`、
 `fallback_free`、`semantic_stable`或成本字段。两者必须接收共同canonical access/manifest/
 cost以及每个策略的decision trace和run manifest，重新执行`analyze`后才生成门禁结果。
-`compare`对calibration与heldout都必须从上述source重新执行LRU、候选和bounded Belady并逐字
-核对decision semantic；该独立重放成功可作为本次comparison的semantic repeat证据。
+`compare`对calibration与heldout默认从上述source重新执行候选并核对decision semantic。
+纯LRU和bounded Belady允许继承已经闭合的冻结基线，不因候选commit变化机械重跑；继承必须有
+只读carry-forward authority，绑定旧run/evaluation/decision、access/manifest、cost profile及
+其SHA，证明新旧点的access、capacity/mode、model/geometry和成本输入逐字相同，并逐路径审计
+两commit之间没有改变LRU/Belady可见的事件、resident/candidate顺序、hit/prefix口径或选择计时
+边界。只有LRU/Belady实现、公共回放语义或上述固定输入发生变化时，冻结基线才失效并重跑。
+旧工具若因同commit约束拒绝合法继承，必须在comparison外显式记录该限制和carry-forward裁决；
+禁止伪造commit，也禁止仅为满足工具而浪费性重跑。候选自身仍须在当前clean commit从source
+独立重放，不能继承旧候选结果。
 `--trace`、`--trace-manifest`、`--model-path`、`--alpha-selection`和calibration winner只属于
 heldout上游authority，calibration比较不得被迫提供或伪造这些参数。新comparison必须显式记录
 `trace_role`，并把对应门命名为`heldout_authority_satisfied_if_required`：它只表示“当前角色

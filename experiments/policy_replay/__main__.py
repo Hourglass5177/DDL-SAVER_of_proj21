@@ -126,6 +126,10 @@ def _replay(args: argparse.Namespace) -> dict[str, Any]:
         validate_cost_profile(cost_profile)
         cost_profile_sha = sha256_bytes(args.cost_profile.read_bytes())
     oracle_sha = None
+    if args.diagnostic_event_seq is not None and args.trace_role != "diagnostic":
+        raise ReplayError(
+            "--diagnostic-event-seq requires --trace-role diagnostic"
+        )
     if args.policy == "lru":
         policy = LRUPolicy()
         allow_oracle = False
@@ -150,6 +154,7 @@ def _replay(args: argparse.Namespace) -> dict[str, Any]:
         "ghost-pace",
         "ghost-pace.v2",
         "ghost-pace.v3",
+        "ghost-pace.v4",
         "pace",
     }:
         from .policies import create_policy
@@ -167,12 +172,15 @@ def _replay(args: argparse.Namespace) -> dict[str, Any]:
                     "arc-byte-aware.v1",
                     "ghost-pace",
                     "ghost-pace.v3",
+                    "ghost-pace.v4",
                     "pace",
                 }
                 else cost_profile
             ),
             expected_model=str(access_manifest["geometry"]["model"]),
             alpha=args.alpha,
+            diagnostic=args.trace_role == "diagnostic",
+            diagnostic_event_seq=args.diagnostic_event_seq,
         )
         allow_oracle = False
     else:
@@ -188,6 +196,8 @@ def _replay(args: argparse.Namespace) -> dict[str, Any]:
             capacity_bytes=args.capacity_bytes,
             mode=args.mode,
             allow_oracle_policy=allow_oracle,
+            diagnostic=args.trace_role == "diagnostic",
+            diagnostic_event_seq=args.diagnostic_event_seq,
         ),
     )
     replay_finished_ns = time.perf_counter_ns()
@@ -618,6 +628,7 @@ def build_parser() -> argparse.ArgumentParser:
             "ghost-pace",
             "ghost-pace.v2",
             "ghost-pace.v3",
+            "ghost-pace.v4",
             "pace",
         ),
         required=True,
@@ -635,6 +646,14 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument(
         "--expected-semantic-sha256",
         help="semantic SHA from the pre-registered deterministic repeat",
+    )
+    replay.add_argument(
+        "--diagnostic-event-seq",
+        type=int,
+        help=(
+            "emit the complete Ghost-PACE candidate table only for this "
+            "event; requires --trace-role diagnostic"
+        ),
     )
     replay.add_argument("--output-dir", required=True, type=_path)
     replay.set_defaults(handler=_replay)

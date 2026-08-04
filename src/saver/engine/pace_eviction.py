@@ -15,6 +15,8 @@ from src.saver.scoring.pace_learner import (
     PACE_COMPILED_STATE_CONTRACT,
     PACE_EXPERTS,
     PACE_LRU_BYPASS_PRESSURE,
+    PACE_PREFIX_BREAK_CLASSES,
+    PACE_PREFIX_BREAK_UNKNOWN,
     PACE_SCORING_CONTRACT,
     PACE_TIER_MAX,
     PACECompiledWeights,
@@ -110,6 +112,7 @@ class PACEEvictionEngine:
         self._fallback_count = 0
         self._lru_bypass_count = 0
         self._current_step = 0
+        self._last_applied_prefix_break_feedback: dict[str, Any] | None = None
 
     @staticmethod
     def _bounded_pressure(value: Any) -> float:
@@ -777,7 +780,15 @@ class PACEEvictionEngine:
     ) -> bool:
         """Update weights only on a real recall of a committed Ghost."""
 
-        del metadata
+        feedback_class = (
+            PACE_PREFIX_BREAK_UNKNOWN
+            if metadata is None
+            else metadata.get(
+                "prefix_break_recall", PACE_PREFIX_BREAK_UNKNOWN
+            )
+        )
+        if feedback_class not in PACE_PREFIX_BREAK_CLASSES:
+            raise ValueError("PACE prefix-break recall class is invalid")
         with self._lock:
             if current_step is None:
                 self._current_step += 1
@@ -785,15 +796,121 @@ class PACEEvictionEngine:
             else:
                 step = max(0, int(current_step))
                 self._current_step = max(self._current_step, step)
-            recall = self.ghosts.recall(block_id, current_step=step)
+            recall = self.ghosts.recall(
+                block_id,
+                current_step=step,
+                prefix_break_recall=feedback_class,
+            )
             if recall is None:
                 return False
-            self.learner.update(
-                recall["expert_blame"],
-                pressure=float(recall["pressure"]),
-                feedback_weight=float(recall["feedback_weight"]),
-            )
+            feedback_scale = recall["feedback_scale"]
+            if feedback_scale is not None:
+                updated = self.learner.update(
+                    recall["expert_blame"],
+                    pressure=float(recall["pressure"]),
+                    feedback_weight=float(feedback_scale),
+                )
+                if updated:
+                    self._last_applied_prefix_break_feedback = {
+                        "feedback_class": feedback_class,
+                        "feedback_scale": float(feedback_scale),
+                    }
             return True
+
+    def last_applied_prefix_break_feedback(self) -> dict[str, Any] | None:
+        with self._lock:
+            return (
+                None
+                if self._last_applied_prefix_break_feedback is None
+                else dict(self._last_applied_prefix_break_feedback)
+            )
+
+    def diagnostic_candidate_table(
+        self,
+        candidates: list[tuple[Any, dict[str, Any]]],
+        selected: list[Any],
+        *,
+        current_step: int,
+        pressure: float | None,
+    ) -> list[dict[str, Any]]:
+        """Build the complete bounded table only for an explicit diagnostic."""
+
+        step = self._strict_nonnegative_int(current_step, "current_step")
+        observed_pressure = self._bounded_pressure(pressure)
+        with self._lock:
+            compiled = self.learner.compiled_weights(observed_pressure)
+            physical_rows: list[tuple[int, Any, Any]] = []
+            grouped_tiers: dict[Any, tuple[int, int, int]] = {}
+            for index, (physical_key, metadata) in enumerate(candidates):
+                logical_key, _expected_groups, _group_index = (
+                    self._logical_geometry(physical_key, metadata)
+                )
+                tiers = self._candidate_tiers(metadata, current_step=step)
+                prior = grouped_tiers.get(logical_key)
+                grouped_tiers[logical_key] = (
+                    tiers
+                    if prior is None
+                    else (
+                        min(prior[0], tiers[0]),
+                        max(prior[1], tiers[1]),
+                        max(prior[2], tiers[2]),
+                    )
+                )
+                physical_rows.append((index, physical_key, logical_key))
+            scored: list[tuple[int, Any, tuple[int, int, int], int]] = []
+            for index, physical_key, logical_key in physical_rows:
+                tiers = grouped_tiers[logical_key]
+                total = pace_evictability_tier(*tiers, compiled)
+                scored.append((index, physical_key, tiers, total))
+            if observed_pressure <= self.lru_bypass_pressure:
+                ranked = list(range(len(scored)))
+            else:
+                ranked = sorted(
+                    range(len(scored)),
+                    key=lambda index: (-scored[index][3], scored[index][0]),
+                )
+            rank_by_index = {
+                candidate_index: rank
+                for rank, candidate_index in enumerate(ranked, start=1)
+            }
+            selected_set = set(selected)
+            table: list[dict[str, Any]] = []
+            for index, physical_key, tiers, total in scored:
+                recency, reuse, frontier = tiers
+                contributions = (
+                    compiled.recency * recency,
+                    compiled.reuse_density * (PACE_TIER_MAX - reuse),
+                    compiled.prefix_frontier * (PACE_TIER_MAX - frontier),
+                )
+                proposal = self._pending_evictions.get(physical_key)
+                table.append(
+                    {
+                        "key": physical_key,
+                        "rank": rank_by_index[index],
+                        "tiers": {
+                            "recency": recency,
+                            "reuse_density": reuse,
+                            "prefix_frontier": frontier,
+                        },
+                        "weighted_contributions": dict(
+                            zip(PACE_EXPERTS, contributions, strict=True)
+                        ),
+                        "total_integer_tier": total,
+                        "selected": physical_key in selected_set,
+                        "blame": (
+                            dict(
+                                zip(
+                                    PACE_EXPERTS,
+                                    proposal.expert_blame,
+                                    strict=True,
+                                )
+                            )
+                            if proposal is not None
+                            else None
+                        ),
+                    }
+                )
+            return table
 
     def weight_snapshot(self, pressure: float | None = None) -> dict[str, float]:
         with self._lock:
@@ -840,10 +957,18 @@ class PACEEvictionEngine:
                     ),
                     "overwritten_evictions": self.ghosts.overwritten_evictions,
                     "last_feedback_weight": self.ghosts.last_feedback_weight,
+                    "last_feedback_class": self.ghosts.last_feedback_class,
+                    "last_feedback_scale": self.ghosts.last_feedback_scale,
+                    "prefix_break_recalls": self.ghosts.prefix_break_recalls,
+                    "post_break_recalls": self.ghosts.post_break_recalls,
+                    "unknown_recalls": self.ghosts.unknown_recalls,
                 },
                 "selection_count": self._selection_count,
                 "fallback_count": self._fallback_count,
                 "lru_bypass_count": self._lru_bypass_count,
+                "last_applied_prefix_break_feedback": (
+                    self.last_applied_prefix_break_feedback()
+                ),
                 "pending_proposal_count": len(self._pending_evictions),
                 "current_step": self._current_step,
             }
@@ -944,6 +1069,27 @@ class PACEEvictionEngine:
         engine._fallback_count = count("fallback_count")
         engine._lru_bypass_count = count("lru_bypass_count")
         engine._current_step = count("current_step")
+        last_applied = snapshot.get("last_applied_prefix_break_feedback")
+        if last_applied is not None:
+            if (
+                not isinstance(last_applied, Mapping)
+                or set(last_applied) != {"feedback_class", "feedback_scale"}
+                or last_applied.get("feedback_class")
+                not in PACE_PREFIX_BREAK_CLASSES - {PACE_PREFIX_BREAK_UNKNOWN}
+            ):
+                raise ValueError("PACE last applied prefix-break feedback is invalid")
+            applied_scale = last_applied.get("feedback_scale")
+            if (
+                isinstance(applied_scale, bool)
+                or not isinstance(applied_scale, (int, float))
+                or not math.isfinite(float(applied_scale))
+                or not 0.0 < float(applied_scale) <= 1.0
+            ):
+                raise ValueError("PACE last applied prefix-break scale is invalid")
+            engine._last_applied_prefix_break_feedback = {
+                "feedback_class": str(last_applied["feedback_class"]),
+                "feedback_scale": float(applied_scale),
+            }
         engine.ghosts.total_evictions = count("total_evictions", ghost)
         engine.ghosts.total_recalls = count("total_recalls", ghost)
         engine.ghosts.censored_recalls = count("censored_recalls", ghost)
@@ -960,6 +1106,35 @@ class PACEEvictionEngine:
         ):
             raise ValueError("PACE engine last feedback weight is invalid")
         engine.ghosts.last_feedback_weight = float(last_feedback_weight)
+        last_feedback_class = ghost.get(
+            "last_feedback_class",
+            PACE_PREFIX_BREAK_UNKNOWN if selection_only else None,
+        )
+        if last_feedback_class not in PACE_PREFIX_BREAK_CLASSES:
+            raise ValueError("PACE engine last feedback class is invalid")
+        last_feedback_scale = ghost.get("last_feedback_scale")
+        if last_feedback_scale is not None and (
+            isinstance(last_feedback_scale, bool)
+            or not isinstance(last_feedback_scale, (int, float))
+            or not math.isfinite(float(last_feedback_scale))
+            or not 0.0 <= float(last_feedback_scale) <= 1.0
+        ):
+            raise ValueError("PACE engine last feedback scale is invalid")
+        engine.ghosts.last_feedback_class = str(last_feedback_class)
+        engine.ghosts.last_feedback_scale = (
+            None
+            if last_feedback_scale is None
+            else float(last_feedback_scale)
+        )
+        for field in (
+            "prefix_break_recalls",
+            "post_break_recalls",
+            "unknown_recalls",
+        ):
+            if field in ghost:
+                setattr(engine.ghosts, field, count(field, ghost))
+            elif not selection_only:
+                raise ValueError(f"PACE engine {field} is invalid")
         return engine
 
     def reset(self) -> None:
@@ -972,6 +1147,7 @@ class PACEEvictionEngine:
             self._fallback_count = 0
             self._lru_bypass_count = 0
             self._current_step = 0
+            self._last_applied_prefix_break_feedback = None
 
 
 __all__ = ["PACEEvictionEngine"]

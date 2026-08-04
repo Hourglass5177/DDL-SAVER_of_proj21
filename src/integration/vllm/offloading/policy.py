@@ -38,6 +38,10 @@ from src.saver.scoring.features import (
 from src.saver.scoring.pace_learner import (
     PACE_COMPILED_STATE_CONTRACT,
     PACE_MISS_EWMA_ALPHA,
+    PACE_POLICY_ID,
+    PACE_PREFIX_BREAK_TRACKER_CAP,
+    PACE_PREFIX_BREAK_UNKNOWN,
+    PrefixBreakOutcomeTracker,
     compile_candidate_protection,
     pace_effective_pressure,
 )
@@ -338,6 +342,10 @@ class SAVERPolicyCoordinator:
         ] = {}
         self._pace_cpu_sampled_contents: dict[str, set[bytes]] = {}
         self._pace_incomplete_pressure_observations = 0
+        self._pace_prefix_break_tracker = PrefixBreakOutcomeTracker()
+        self._pace_prefix_break_generations: OrderedDict[str, int] = (
+            OrderedDict()
+        )
         self._ssd_pressure: float | None = None
         self._pending_ssd_jobs: int | None = None
         self._pending_ssd_read_jobs: int | None = None
@@ -451,11 +459,40 @@ class SAVERPolicyCoordinator:
     def observe_lookup(self, key: OffloadKey, req_id: str) -> None:
         self.begin_request(req_id)
         self._observe_request_order([key], req_id, self.block_tokens)
+        if self.policy_mode == "pace":
+            state = self._state(key)
+            content_id = self.content_id(key)
+            if req_id in self._pace_prefix_break_generations:
+                self._pace_prefix_break_generations.move_to_end(req_id)
+            self._observe_pace_cpu_group(
+                req_id,
+                content_id,
+                key,
+                cpu_resident=state.cpu_resident,
+            )
+            self._pace_prefix_break_tracker.observe_group_result(
+                req_id,
+                content_id,
+                generation=self._pace_prefix_break_generations.get(req_id, -1),
+                logical_position=self._request_positions[req_id][content_id],
+                group_index=int(get_offload_group_idx(key)),
+                expected_groups=self.expected_kv_groups,
+                missed=not state.cpu_resident,
+            )
 
     def begin_request(self, req_id: str) -> bool:
         """Account for ownership before a block exists and report creation."""
         created = req_id not in self._active_request_ids
         self._active_request_ids.add(req_id)
+        if created and self.policy_mode == "pace":
+            self._pace_prefix_break_generations[req_id] = (
+                self._pace_prefix_break_tracker.start(req_id)
+            )
+            while (
+                len(self._pace_prefix_break_generations)
+                > PACE_PREFIX_BREAK_TRACKER_CAP
+            ):
+                self._pace_prefix_break_generations.popitem(last=False)
         return created
 
     def has_recompute_profile(self, req_id: str) -> bool:
@@ -476,6 +513,11 @@ class SAVERPolicyCoordinator:
             self._pace_cpu_sampled_contents.pop(req_id, None)
             self._pace_ready_feedback_contents.pop(req_id, None)
             self._pace_ready_group_observations.pop(req_id, None)
+            generation = self._pace_prefix_break_generations.pop(req_id, None)
+            if generation is not None:
+                self._pace_prefix_break_tracker.finish(
+                    req_id, generation=generation
+                )
         if not profile_existed:
             self._recompute_profiles.pop(req_id, None)
 
@@ -568,13 +610,6 @@ class SAVERPolicyCoordinator:
                 order.append(content_id)
                 positions[content_id] = position
             state = self._state(key)
-            if self.policy_mode == "pace":
-                self._observe_pace_cpu_group(
-                    req_id,
-                    content_id,
-                    key,
-                    cpu_resident=state.cpu_resident,
-                )
             if not state.position_known:
                 state.token_start = position * block_tokens
                 state.position_known = True
@@ -670,29 +705,66 @@ class SAVERPolicyCoordinator:
         state.access_count += 1
         state.last_access_step = self._step
         ghost_hit = False
+        prefix_break_recall = PACE_PREFIX_BREAK_UNKNOWN
         if feedback_ready:
+            if pace_engine and request_id is not None:
+                prefix_break_recall = (
+                    self._pace_prefix_break_tracker.consume_outcome(
+                        request_id,
+                        self.content_id(key),
+                        generation=self._pace_prefix_break_generations.get(
+                            request_id, -1
+                        ),
+                    )
+                )
+            feedback_metadata = (
+                {"prefix_break_recall": prefix_break_recall}
+                if pace_engine
+                else self._meta(state)
+            )
             if self.ghost_clock_mode == "local_access":
                 ghost_hit = self.eviction_engine.on_access(
-                    feedback_key, self._meta(state)
+                    feedback_key, feedback_metadata
                 )
             else:
                 ghost_hit = self.eviction_engine.on_access(
                     feedback_key,
-                    self._meta(state),
+                    feedback_metadata,
                     current_step=self._step,
                 )
-        ghost_feedback_weight = (
+        raw_ghost_feedback_weight = (
             self.eviction_engine.ghosts.last_feedback_weight
             if ghost_hit
             else 0.0
+        )
+        prefix_break_feedback_scale = (
+            self.eviction_engine.ghosts.last_feedback_scale
+            if ghost_hit and pace_engine
+            else None
+        )
+        ghost_feedback_weight = (
+            0.0
+            if pace_engine and prefix_break_feedback_scale is None
+            else (
+                float(prefix_break_feedback_scale)
+                if pace_engine
+                else raw_ghost_feedback_weight
+            )
         )
         effective_reuse = reused or ghost_hit
         state.reuse_count += int(effective_reuse)
         self._refresh_pace_protection(state)
         self.engine.record_feedback(
             self.key_text(key),
-            reused=effective_reuse,
-            ghost_hit=ghost_hit,
+            # PACE Ghost feedback is a separate selected-blame learner.  Keep
+            # the pre-existing generic reuse observation, but do not turn an
+            # unknown Prefix-Break class into a generic Ghost/reuse update.
+            reused=reused if pace_engine else effective_reuse,
+            ghost_hit=(
+                ghost_hit
+                if not pace_engine
+                else prefix_break_feedback_scale is not None
+            ),
             ghost_feedback_weight=ghost_feedback_weight,
         )
         after = self._weight_snapshot() if ghost_hit else None
@@ -713,6 +785,10 @@ class SAVERPolicyCoordinator:
             feedback_fields["ghost_feedback_scope"] = "logical_content"
             feedback_fields["logical_feedback_ready"] = feedback_ready
             feedback_fields["logical_content_id"] = self.content_id(key).hex()
+            feedback_fields["prefix_break_recall"] = prefix_break_recall
+            feedback_fields["prefix_break_feedback_scale"] = (
+                prefix_break_feedback_scale
+            )
         self._record("policy_feedback", **feedback_fields)
         if ghost_hit and before != after:
             weight_fields: dict[str, Any] = {
@@ -789,6 +865,11 @@ class SAVERPolicyCoordinator:
         if incomplete:
             self._pace_incomplete_pressure_observations += len(incomplete)
         self._pace_cpu_sampled_contents.pop(req_id, None)
+        generation = self._pace_prefix_break_generations.pop(req_id, None)
+        if generation is not None:
+            self._pace_prefix_break_tracker.finish(
+                req_id, generation=generation
+            )
         self._recompute_profiles.pop(req_id, None)
         if self.learning_enabled:
             for key in finished_keys:
@@ -1671,6 +1752,7 @@ class SAVERPolicyCoordinator:
                         "current_step": int(pace["current_step"]),
                     },
                     "pace": {
+                        "policy_id": PACE_POLICY_ID,
                         "pressure_available": pace["pressure_available"],
                         "pressure": pace["pressure"],
                         "weights": pace["weights"],
@@ -1695,6 +1777,9 @@ class SAVERPolicyCoordinator:
                                 "cpu_occupancy_floor_0.15"
                             ),
                         },
+                        "prefix_break_tracker": (
+                            self._pace_prefix_break_tracker.snapshot()
+                        ),
                     },
                     "ftrl": None,
                     "ghost": {
@@ -2104,11 +2189,28 @@ class SAVERPolicyCoordinator:
             {key: meta for key, meta in payload if key in selected_set}
         )
         if diagnostic:
+            candidate_table = (
+                self.eviction_engine.diagnostic_candidate_table(
+                    diagnostic_payload,
+                    list(selected),
+                    current_step=self._step,
+                    pressure=self._pace_pressure(),
+                )
+                if self.policy_mode == "pace"
+                and isinstance(self.eviction_engine, PACEEvictionEngine)
+                else None
+            )
             self._pending_eviction_diagnostic = {
                 "payload": diagnostic_payload,
                 "signals": signals_by_key,
                 "policy_state": policy_state,
                 "proposed": list(selected),
+                "candidate_table": candidate_table,
+                "last_applied_prefix_break_feedback": (
+                    self.eviction_engine.last_applied_prefix_break_feedback()
+                    if isinstance(self.eviction_engine, PACEEvictionEngine)
+                    else None
+                ),
                 "fallback_reason": None,
                 "selection_cpu_ns": time.perf_counter_ns() - started_ns,
             }
@@ -2147,6 +2249,8 @@ class SAVERPolicyCoordinator:
                 "unavailable_reason": "missing_rank_context",
             },
             "proposed": [],
+            "candidate_table": None,
+            "last_applied_prefix_break_feedback": None,
             "fallback_reason": "missing_rank_context",
             "selection_cpu_ns": None,
         }
@@ -2289,6 +2393,22 @@ class SAVERPolicyCoordinator:
                     ),
                 }
             )
+        raw_candidate_table = context.get("candidate_table")
+        candidate_table = (
+            None
+            if raw_candidate_table is None
+            else [
+                {
+                    **{
+                        field: value
+                        for field, value in table_row.items()
+                        if field != "key"
+                    },
+                    "key_id": self.key_text(table_row["key"]),
+                }
+                for table_row in raw_candidate_table
+            ]
+        )
         self._eviction_decision_seq += 1
         decision_ordinal = self._eviction_decision_seq
         decision_id = f"eviction-{decision_ordinal:08d}"
@@ -2332,6 +2452,10 @@ class SAVERPolicyCoordinator:
             candidate_key_ids=candidate_ids,
             candidate_order_sha256=self._ordered_key_digest(candidate_ids),
             candidate_signals=candidate_signals,
+            candidate_table=candidate_table,
+            last_applied_prefix_break_feedback=context.get(
+                "last_applied_prefix_break_feedback"
+            ),
             policy_state=policy_state,
             proposed_key_ids=proposed_ids,
             selected_key_ids=selected_ids,
@@ -2483,6 +2607,8 @@ class SAVERPolicyCoordinator:
         self._pace_cpu_group_observations.clear()
         self._pace_cpu_sampled_contents.clear()
         self._pace_incomplete_pressure_observations = 0
+        self._pace_prefix_break_tracker.clear()
+        self._pace_prefix_break_generations.clear()
         reset_key_history = getattr(self.engine, "reset_key_history", None)
         if callable(reset_key_history):
             reset_key_history()

@@ -9,6 +9,13 @@ from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, Sequence
 
+from src.saver.scoring.pace_learner import (
+    PACE_POLICY_ID,
+    PACE_PREFIX_BREAK_CLASSES,
+    PACE_PREFIX_BREAK_UNKNOWN,
+    PrefixBreakOutcomeTracker,
+)
+
 from .contracts import (
     DECISION_TRACE_SCHEMA_VERSION,
     ContractError,
@@ -179,6 +186,8 @@ class VictimDecision:
     candidate_scores: Mapping[str, float | int | None] = field(default_factory=dict)
     reason: str = ""
     policy_state_digest: str | None = None
+    candidate_table: tuple[Mapping[str, Any], ...] | None = None
+    last_applied_prefix_break_feedback: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -190,6 +199,7 @@ class ReplayFeedback:
     fallback_reason: str | None = None
     outcome: str | None = None
     scope: str = "logical_replay"
+    prefix_break_recall: str | None = None
 
     def __post_init__(self) -> None:
         outcomes = {
@@ -211,6 +221,13 @@ class ReplayFeedback:
             )
         if self.scope != "logical_replay":
             raise ReplayError("replay feedback scope must be logical_replay")
+        if self.prefix_break_recall is not None:
+            if not self.success or self.action not in {"hit", "miss_insert"}:
+                raise ReplayError(
+                    "prefix-break feedback is valid only for successful completed access"
+                )
+            if self.prefix_break_recall not in PACE_PREFIX_BREAK_CLASSES:
+                raise ReplayError("prefix-break feedback class is invalid")
 
 
 class EvictionPolicy(Protocol):
@@ -353,6 +370,8 @@ class ReplayConfig:
     capacity_bytes: int
     mode: str = FULL_RESIDENT
     allow_oracle_policy: bool = False
+    diagnostic: bool = False
+    diagnostic_event_seq: int | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.capacity_bytes, bool) or int(self.capacity_bytes) <= 0:
@@ -361,6 +380,18 @@ class ReplayConfig:
             raise ReplayError(
                 "rolling logical replay supports logical_full_resident or "
                 "logical_production_bounded only"
+            )
+        if not isinstance(self.diagnostic, bool):
+            raise ReplayError("diagnostic must be boolean")
+        if self.diagnostic_event_seq is not None and (
+            isinstance(self.diagnostic_event_seq, bool)
+            or not isinstance(self.diagnostic_event_seq, int)
+            or self.diagnostic_event_seq < 0
+            or not self.diagnostic
+        ):
+            raise ReplayError(
+                "diagnostic_event_seq requires diagnostic mode and a "
+                "nonnegative integer"
             )
 
 
@@ -562,6 +593,21 @@ def replay_access_stream(
     """
     if policy.is_oracle_policy and not config.allow_oracle_policy:
         raise ReplayError("oracle policies require allow_oracle_policy=True")
+    if policy.policy_id == PACE_POLICY_ID:
+        policy_config = getattr(policy, "policy_config", {})
+        if (
+            bool(policy_config.get("diagnostic_candidate_table", False))
+            is not config.diagnostic
+        ):
+            raise ReplayError(
+                "Ghost-PACE diagnostic policy/config wiring is inconsistent"
+            )
+        if policy_config.get("diagnostic_event_seq") != (
+            config.diagnostic_event_seq
+        ):
+            raise ReplayError(
+                "Ghost-PACE diagnostic event policy/config wiring is inconsistent"
+            )
     events = [AccessEvent.from_row(row) for row in access_rows]
     for expected, event in enumerate(events):
         if event.event_seq != expected:
@@ -579,7 +625,49 @@ def replay_access_stream(
     miss_tokens = 0
     evicted_bytes = 0
     decision_seq = 0
+    diagnostic_target_seen = False
+    prefix_break_tracker = PrefixBreakOutcomeTracker()
+    current_prefix_request_id: str | None = None
+    current_prefix_generation = -1
+    retired_prefix_request_ids: set[str] = set()
+
+    def completed_prefix_break_class(event: AccessEvent, *, missed: bool) -> str:
+        if event.token_start % event.token_count:
+            return PACE_PREFIX_BREAK_UNKNOWN
+        outcome = PACE_PREFIX_BREAK_UNKNOWN
+        closed = False
+        for group_index, _physical_group in enumerate(
+            event.expected_group_indices
+        ):
+            closed, outcome = prefix_break_tracker.observe_group_result(
+                event.request_id,
+                event.logical_content_id,
+                generation=current_prefix_generation,
+                logical_position=event.token_start // event.token_count,
+                group_index=group_index,
+                expected_groups=len(event.expected_group_indices),
+                missed=missed,
+            )
+        if not closed:
+            return PACE_PREFIX_BREAK_UNKNOWN
+        return outcome
+
     for event in events:
+        if event.request_id != current_prefix_request_id:
+            if event.request_id in retired_prefix_request_ids:
+                raise ReplayError(
+                    "prefix-break request rows must remain contiguous"
+                )
+            if current_prefix_request_id is not None:
+                prefix_break_tracker.finish(
+                    current_prefix_request_id,
+                    generation=current_prefix_generation,
+                )
+                retired_prefix_request_ids.add(current_prefix_request_id)
+            current_prefix_request_id = event.request_id
+            current_prefix_generation = prefix_break_tracker.start(
+                event.request_id
+            )
         existing = resident.get(event.logical_content_id)
         if existing is not None:
             if (
@@ -594,6 +682,10 @@ def replay_access_stream(
             hits += 1
             hit_tokens += event.token_count
             policy.on_access(event.policy_visible())
+            completed_prefix_break_class(
+                event,
+                missed=False,
+            )
             policy.on_feedback(
                 ReplayFeedback(
                     event.event_seq,
@@ -602,6 +694,7 @@ def replay_access_stream(
                     (event.logical_content_id,),
                     outcome="logical_hit",
                     scope="logical_replay",
+                    prefix_break_recall=PACE_PREFIX_BREAK_UNKNOWN,
                 )
             )
             continue
@@ -609,6 +702,7 @@ def replay_access_stream(
         misses += 1
         miss_tokens += event.token_count
         policy.on_access(event.policy_visible())
+        completed_prefix_break_class(event, missed=True)
         required_free_bytes = max(0, used_bytes + event.logical_bytes - config.capacity_bytes)
         if required_free_bytes:
             decision_total_started_ns = time.perf_counter_ns()
@@ -705,7 +799,20 @@ def replay_access_stream(
                 },
                 "reason": str(policy_decision.reason),
                 "fallback_reason": fallback_reason,
-                "policy_state_digest": policy_decision.policy_state_digest,
+                "policy_state_digest": (
+                    sha256_json(
+                        {
+                            "policy_state_digest": (
+                                policy_decision.policy_state_digest
+                            ),
+                            "prefix_break_tracker": (
+                                prefix_break_tracker.snapshot()
+                            ),
+                        }
+                    )
+                    if policy.policy_id == PACE_POLICY_ID
+                    else policy_decision.policy_state_digest
+                ),
                 "decision_cpu_ns": decision_cpu_ns,
                 "timing_ns": {
                     "context_build_wall_ns": context_build_wall_ns,
@@ -715,6 +822,37 @@ def replay_access_stream(
                     "decision_total_wall_ns": decision_total_wall_ns,
                 },
             }
+            if config.diagnostic:
+                candidate_table = policy_decision.candidate_table
+                target_decision = (
+                    config.diagnostic_event_seq is None
+                    or event.event_seq == config.diagnostic_event_seq
+                )
+                if policy.policy_id == PACE_POLICY_ID:
+                    if target_decision and (
+                        candidate_table is None
+                        or len(candidate_table) != len(candidates)
+                    ):
+                        raise ReplayError(
+                            "Ghost-PACE diagnostic candidate table is incomplete"
+                        )
+                    if not target_decision and candidate_table is not None:
+                        raise ReplayError(
+                            "Ghost-PACE emitted an untargeted candidate table"
+                        )
+                if candidate_table is not None:
+                    diagnostic_target_seen = True
+                    row["candidate_table"] = [
+                        dict(table_row) for table_row in candidate_table
+                    ]
+                    row["last_applied_prefix_break_feedback"] = (
+                        None
+                        if policy_decision.last_applied_prefix_break_feedback
+                        is None
+                        else dict(
+                            policy_decision.last_applied_prefix_break_feedback
+                        )
+                    )
             decision_rows.append(row)
             decision_seq += 1
         resident[event.logical_content_id] = _ResidentBlock(
@@ -734,7 +872,21 @@ def replay_access_stream(
                 (event.logical_content_id,),
                 outcome="logical_inserted",
                 scope="logical_replay",
+                prefix_break_recall=prefix_break_tracker.consume_outcome(
+                    event.request_id,
+                    event.logical_content_id,
+                    generation=current_prefix_generation,
+                ),
             )
+        )
+    if (
+        policy.policy_id == PACE_POLICY_ID
+        and config.diagnostic
+        and config.diagnostic_event_seq is not None
+        and not diagnostic_target_seen
+    ):
+        raise ReplayError(
+            "Ghost-PACE diagnostic target did not produce an eviction decision"
         )
     validate_decision_trace(decision_rows)
     semantic_sha256 = decision_semantic_sha256(decision_rows)

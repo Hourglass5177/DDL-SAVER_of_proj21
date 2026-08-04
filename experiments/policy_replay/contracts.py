@@ -340,6 +340,8 @@ _DECISION_REQUIRED = set(JSON_SCHEMAS[DECISION_TRACE_SCHEMA_VERSION]["required"]
 _DECISION_ALLOWED = _DECISION_REQUIRED | {
     "pressure_snapshot",
     "candidate_window_contract",
+    "candidate_table",
+    "last_applied_prefix_break_feedback",
     "timing_ns",
 }
 
@@ -1006,6 +1008,184 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
             )
             if isinstance(number, float) and not math.isfinite(number):
                 raise ContractError("decision candidate score must be finite")
+        if "candidate_table" in row:
+            candidate_table = row["candidate_table"]
+            if not isinstance(candidate_table, list):
+                raise ContractError("decision candidate_table must be a list")
+            if len(candidate_table) != len(ids):
+                raise ContractError(
+                    "decision candidate_table must cover the complete window"
+                )
+            table_ids: list[str] = []
+            ranks: list[int] = []
+            total_tiers: list[int] = []
+            for table_row in candidate_table:
+                table_row = _require_object(
+                    table_row, "decision candidate table row"
+                )
+                fields = {
+                    "logical_content_id",
+                    "rank",
+                    "tiers",
+                    "weighted_contributions",
+                    "total_integer_tier",
+                    "selected",
+                    "blame",
+                }
+                _assert_exact_keys(
+                    table_row,
+                    required=fields,
+                    allowed=fields,
+                    label="decision candidate table row",
+                )
+                content_id = _require_string(
+                    table_row["logical_content_id"],
+                    "decision candidate table logical_content_id",
+                )
+                table_ids.append(content_id)
+                ranks.append(
+                    _require_int(
+                        table_row["rank"],
+                        "decision candidate rank",
+                        minimum=1,
+                    )
+                )
+                tiers = _require_object(
+                    table_row["tiers"], "decision candidate tiers"
+                )
+                contributions = _require_object(
+                    table_row["weighted_contributions"],
+                    "decision candidate weighted contributions",
+                )
+                experts = {
+                    "recency", "reuse_density", "prefix_frontier"
+                }
+                if set(tiers) != experts or set(contributions) != experts:
+                    raise ContractError(
+                        "decision candidate table must contain all three experts"
+                    )
+                for expert in experts:
+                    tier = _require_int(
+                        tiers[expert],
+                        f"decision candidate {expert} tier",
+                        minimum=0,
+                    )
+                    if tier > 15:
+                        raise ContractError("decision candidate tier exceeds 15")
+                    _require_int(
+                        contributions[expert],
+                        f"decision candidate {expert} contribution",
+                        minimum=0,
+                    )
+                total_tier = _require_int(
+                    table_row["total_integer_tier"],
+                    "decision candidate total integer tier",
+                    minimum=0,
+                )
+                if total_tier > 15:
+                    raise ContractError(
+                        "decision candidate total integer tier exceeds 15"
+                    )
+                total_tiers.append(total_tier)
+                expected_total = (
+                    sum(int(contributions[expert]) for expert in experts) + 128
+                ) >> 8
+                if total_tier != expected_total:
+                    raise ContractError(
+                        "decision candidate total tier does not close contributions"
+                    )
+                selected = table_row["selected"]
+                if not isinstance(selected, bool):
+                    raise ContractError("decision candidate selected must be boolean")
+                blame = table_row["blame"]
+                if selected:
+                    blame = _require_object(
+                        blame, "decision selected candidate blame"
+                    )
+                    if set(blame) != experts:
+                        raise ContractError(
+                            "decision selected candidate blame is incomplete"
+                        )
+                    for expert in experts:
+                        value = _require_number_or_none(
+                            blame[expert],
+                            f"decision candidate {expert} blame",
+                        )
+                        if value is None or not 0.0 <= float(value) <= 1.0:
+                            raise ContractError(
+                                "decision candidate blame must be in [0, 1]"
+                            )
+                    if not math.isclose(
+                        sum(float(blame[expert]) for expert in experts),
+                        1.0,
+                        rel_tol=1e-9,
+                        abs_tol=1e-12,
+                    ):
+                        raise ContractError(
+                            "decision selected candidate blame must sum to one"
+                        )
+                elif blame is not None:
+                    raise ContractError(
+                        "decision unselected candidate blame must be null"
+                    )
+            if table_ids != list(ids):
+                raise ContractError(
+                    "decision candidate_table order must match candidate window"
+                )
+            if sorted(ranks) != list(range(1, len(ids) + 1)):
+                raise ContractError("decision candidate ranks must be a permutation")
+            reason = str(row["reason"])
+            if reason.startswith("ghost_pace_v4_low_pressure_lru_bypass"):
+                expected_ranks = list(range(1, len(ids) + 1))
+            elif reason.startswith("ghost_pace_v4_prefix_break_feedback"):
+                ranked_indices = sorted(
+                    range(len(ids)),
+                    key=lambda index: (-total_tiers[index], index),
+                )
+                expected_ranks = [0] * len(ids)
+                for rank, candidate_index in enumerate(ranked_indices, start=1):
+                    expected_ranks[candidate_index] = rank
+            else:
+                raise ContractError(
+                    "decision candidate_table requires a Ghost-PACE v4 reason"
+                )
+            if ranks != expected_ranks:
+                raise ContractError(
+                    "decision candidate ranks do not match selection semantics"
+                )
+            selected_from_table = {
+                table_row["logical_content_id"]
+                for table_row in candidate_table
+                if table_row["selected"]
+            }
+            if selected_from_table != set(row["selected_logical_ids"]):
+                raise ContractError(
+                    "decision candidate_table selected flags do not close victims"
+                )
+        if "last_applied_prefix_break_feedback" in row:
+            applied_feedback = row["last_applied_prefix_break_feedback"]
+            if applied_feedback is not None:
+                applied_feedback = _require_object(
+                    applied_feedback,
+                    "decision last applied prefix-break feedback",
+                )
+                fields = {"feedback_class", "feedback_scale"}
+                if set(applied_feedback) != fields:
+                    raise ContractError(
+                        "decision last applied prefix-break feedback fields are invalid"
+                    )
+                if applied_feedback["feedback_class"] not in {"true", "false"}:
+                    raise ContractError(
+                        "decision applied prefix-break feedback class is invalid"
+                    )
+                applied_scale = _require_number_or_none(
+                    applied_feedback["feedback_scale"],
+                    "decision applied prefix-break feedback scale",
+                )
+                if applied_scale is None or not 0.0 < float(applied_scale) <= 1.0:
+                    raise ContractError(
+                        "decision applied prefix-break feedback scale must be in (0, 1]"
+                    )
         _require_string(row["reason"], "decision reason", nonempty=False)
         if row["fallback_reason"] is not None:
             _require_string(row["fallback_reason"], "decision fallback_reason")
