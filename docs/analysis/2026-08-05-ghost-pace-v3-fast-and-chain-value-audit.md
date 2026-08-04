@@ -141,7 +141,7 @@ access与两份decision trace重建resident状态，没有生成新decision，�
 | D91 | 第一次oracle validator漏传access参数，exit 2且未进入replay | invalid preflight，不计重跑或实验结果 |
 | D92 | 第二次带参数但从`/root`启动，`ModuleNotFoundError`且未进入replay | invalid preflight；固定repo cwd后一次通过 |
 | D93 | preflight在`taskset`内采集并误标亲和性 | 另发不可变更正工件；不覆盖原始证据，不影响配对公平性 |
-| D94 | 流程在候选pair gate判决前先跑bounded Belady | 浪费`92.631 s`和约1.02 GB；以后严格LRU analyze→candidate analyze→pair stop→仅通过后oracle |
+| D94 | 流程在候选pair gate判决前先跑bounded Belady | 浪费`92.631 s`和约1.02 GB；候选先过自身门，且实现/输入不变的LRU/Belady改用冻结基线继承 |
 | D95 | 收口检查未预检最小镜像是否提供`jq`/`rg`，三条只读命令失败 | 无工件/run影响；改用项目Python与`grep`完成同一检查，后续环境探测先于校验命令 |
 | D96 | PACE replay只持久化selected rows的`candidate_scores`，validator又允许任意子集 | 无法证明token 1408为何严格胜过另外63项或是否发生tie；v4目标source slice须输出完整64项分解 |
 | D97 | 生产diagnostic只有compiled tiers，没有每候选evictability、专家贡献、selected blame或完整score table | 生产/replay因果对账缺口；只在diagnostic增加有界明细，summary不承担该成本 |
@@ -151,12 +151,24 @@ access与两份decision trace重建resident状态，没有生成新decision，�
 | D101 | logical replay中`dependent_count`、`shared_prefix_degree`、`is_complete`均未观测 | 当前结果没有检验这些生产信号的预测力；不得把它们写成已验证的增益来源 |
 | D102 | 紧凑工件只有`future_information_used=false`声明，没有完整候选及请求事件序列 | 源码审计未发现request/phase/scenario进入policy，但v4目标slice仍须显式证明三态只来自已完成访问 |
 | D103 | 22个差异请求的因果行全部为`cpu_pressure=1.0` | 该固定点能诊断高压行为，不能证明跨压力bank适应性；低/高压力特色须到后续已授权分层证据才可声称 |
+| D104 | 首次创建Coder同时指定`fork_context=true`与`agent_type=coder`，平台拒绝不兼容参数 | 没有Agent/文件/run产生；改为明确任务包且不fork完整历史后，平台创建固定Sol-high Coder，不发生模型降级 |
+| D105 | Sol-high Coder首次时限checkpoint只有未完成补丁，尚未给出闭合验证 | 主Agent未接受该checkpoint或运行性能；续接同一Agent完成后再逐项复核 |
+| D106 | 第一版生产tracker用content历史绑定位置判断recall，而不是当前请求的位置 | 聚焦测试暴露后改为当前request position；否则跨请求复用会错误分类Prefix-Break |
+| D107 | 第一版selection-only native snapshot缺少v4新增tracker遥测字段 | selection-only恢复补安全默认值，完整恢复继续严格要求闭合字段；聚焦失败修复后只重跑原范围 |
+| D108 | Coder先用base Python调用pytest，但该环境没有pytest | 没有测试收集，结果无效；最终验证只认项目环境的命令与输出 |
+| D109 | Coder末版测试条件一度把v3 source-reconstruction拒绝从断言中移除，掩盖evaluation历史集合陈旧 | 主Agent恢复v1/v2/v3全部fail closed，并验证v4 diagnostic config可从source重建 |
+| D110 | 第一版Prefix-Break tracker digest未绑定逻辑outcome key及下一generation/outcome sequence | 补入不可泄露request ID的单调身份与逻辑结果键，避免不同待消费状态产生同digest |
+| D111 | 独立Luna tester所在base环境没有torch/pytest | 其runtime失败不作实现证据，只采纳静态审计；主Agent在项目环境重新验证 |
+| D112 | 生产通用backing learner最初仍把v4 `unknown`当Ghost命中学习，并让`false`使用未缩放权重 | 改为unknown消费Ghost但零更新、false固定quarter scale；显式测试通用learner调用参数 |
+| D113 | tracker构造器最初接受cap `4097`，违反4096 hard cap | 构造时拒绝bool、非正数和大于4096；补边界测试 |
+| D114 | 第一版`diagnostic=true`会为目标event之前每个decision都生成完整候选表 | 增加显式`diagnostic_event_seq`，只允许预登记event扫描并要求该event真实产生完整decision |
+| D115 | 既有三方compare把repository commit纳入逐字相等，并默认重放LRU/Belady | 对未修改LRU/公共语义的后续候选会造成纯浪费；合同改为只读carry-forward authority，旧工具拒绝时外部裁决，禁止伪造commit或为工具重跑 |
 
 独立Luna-max复算使用三份紧凑JSON，所有token/rate、phase/scenario和request闭包均通过；这些副本
 本身不含commit、完整argv或环境，只通过SHA与云端全量工件关联，不能单独替代上述Material
 Passport。`fast-stop-adjudication.json` SHA为
 `0908598864f92a9daa5f0356f1407b4fe54320d44d7de5bc766a016c5a441cf8`，明确记录连续prefix最小
-收益失败、净节省失败、停止已执行和所有未授权项。D87–D103均不是重复性能run，不与有效样本
+收益失败、净节省失败、停止已执行和所有未授权项。D87–D115均不是重复性能run，不与有效样本
 合并。
 
 ## 7. 下一轮改革约束
@@ -206,23 +218,45 @@ v4只改这个反馈语义，不先更换评分公式或扩大候选集：
 |---|---|---|
 | 共享loss class/scale | `src/saver/scoring/pace_learner.py`、`src/saver/engine/pace_eviction.py` | recall feedback `O(1)`；selection不变 |
 | 生产结果分类/遥测 | `src/integration/vllm/offloading/policy.py` | 每逻辑access摊销`O(1)`；tracker最多4,096项 |
-| replay分类/adapter | `experiments/policy_replay/replay.py`、`experiments/policy_replay/policies.py` | 每event `O(1)`；不暴露request标签给policy |
+| replay分类/adapter | `experiments/policy_replay/replay.py`、`experiments/policy_replay/policies.py`、`experiments/policy_replay/evaluation.py`、`experiments/policy_replay/__main__.py` | 每event摊销`O(1)`；不暴露request标签给policy；单event diagnostic显式寻址 |
 | 工件合同 | `experiments/policy_replay/contracts.py`、`docs/policy-contract.md`、`docs/policy-replay-contract.md` | diagnostic完整覆盖64候选；summary保持紧凑 |
 | 聚焦测试 | `tests/test_saver/test_core_learning_and_runner.py`、`tests/test_saver/test_core_executor_and_policy.py` | 只测反馈三态、事务、multi-group、parity和目标slice |
 
+### 实现检查点与验证
+
+v4已在`ab54dc468cde63a64f60c3559fea0e85495913a0`形成clean源码checkpoint。factory只构造
+`ghost-pace.v4`，v1/v2/v3保持历史只读；scoring identity为
+`pace.prefix-break-feedback-compiled-prefix-frontier-tier.v5`，compiled-state仍为v2。
+descriptor与待消费outcome分别hard cap 4096，Ghost 512、history 65,536；selection仍只扫描
+`max(64,4*n)`候选，普通summary不生成candidate table。
+
+主Agent在项目环境的最终聚焦范围为12个直接测试，结果`12 passed in 9.16s`；目标文件
+`compileall`、项目环境导入和`git diff --check`均exit 0。测试覆盖true/false/unknown、token 0、
+乱序/残缺/multi-group、淘汰与旧generation、事务失败、通用backing learner scale、4096边界、
+生产/replay parity、历史身份拒绝、selection-only snapshot和单event diagnostic。独立Luna的
+runtime环境缺torch/pytest，故只把其静态发现D112/D113作为审计输入，不能把失败命令或无收集
+输出计作验证。源码阶段没有运行benchmark、canonical、heldout、原生A/B或重型测试。
+
+LRU实现没有变化。通用replay新增tracker只生成PACE可消费的反馈，位于LRU hit/miss、resident、
+candidate及选择计时语义之外；evaluation的LRU命中/连续prefix公式也未改。因此本轮冻结继承
+`105d0a9` LRU decision/evaluation及同输入bounded Belady、action cost，不重复运行。正式使用前
+另写只读carry-forward authority，绑定新旧commit、所有输入/输出SHA和逐路径审计；若后续更改
+LRU或公共可见语义，该继承立即失效。
+
 ### Fast→Candidate→Release
 
-1. **Fast-source**：纯函数固定三态：prefix-break Ghost recall为full loss、post-break为quarter loss、
+1. **Fast-source（已完成）**：纯函数固定三态：prefix-break Ghost recall为full loss、post-break为quarter loss、
    unknown不更新；pending→physical eviction→Ghost→recall事务闭合；multi-group只有全部逻辑结果
    已知才发标签；生产/replay digest与victim一致。
 2. **最便宜证伪**：只回放canonical至event `51424`，在目标decision输出完整64项rank、三个tier、
    三项加权贡献、总整数tier、selected/blame和反馈class/scale。如果此前真实prefix-break反馈仍
    不能避免token 1408成为victim，立即停止，不跑完整canonical。该候选不能凭一次break反向改写
    更早decision；它必须从此前同类已观测反馈中学习，这是主要风险。
-3. **Fast固定点**：通过目标slice后，才做一次相同云端/模型/CPU0的source cost检查，再按
-   LRU analyze→v4 analyze→pair stop顺序运行一次同access、455 blocks的canonical；只有pair门
-   全过才分析bounded Belady。主要指标连续prefix至少`+0.25 pp`，逻辑净节省严格高LRU，
-   total-wall P95 `<=3x`，fallback/identity/capacity/source semantics闭合。
+3. **Fast固定点**：通过目标slice后，只在相同云端/模型/CPU0运行一次v4完整canonical
+   replay/analyze。纯LRU、bounded Belady和action cost用carry-forward authority继承，不重跑；
+   若审计发现它们的实现、公共回放语义或固定输入有变化则继承失效并先停止。主要指标连续prefix
+   至少`+0.25 pp`，逻辑净节省严格高LRU，total-wall P95 `<=3x`，fallback/identity/capacity/
+   source semantics闭合。
 4. **Candidate**：Fast全过后只重复相同固定点一次并跑受影响失败路径；两遍方向一致才可单独申请
    heldout Go。heldout上连续prefix和净节省仍须同时严格高LRU，不能调权重或阈值追数据。
 5. **Release**：calibration与heldout均通过后才申请同云端、同Qwen snapshot和同资源的原生A/B；

@@ -23,17 +23,22 @@
 - Ghost-PACE v3长上下文frontier修复、聚焦验证、同云端action cost与一次canonical Fast均已
   完成。v3普通命中比同轮LRU多`13,184` tokens，连续prefix多`3,440 / +0.174967 pp`，但低于
   `+0.25 pp`门槛，逻辑净节省又低`7.196160 s`；冻结为No-Go，不重复该固定点。
+- Ghost-PACE v4 Prefix-Break三态反馈、生产/replay接线、事务与digest、单event完整候选诊断及
+  聚焦测试已形成源码checkpoint `ab54dc468cde63a64f60c3559fea0e85495913a0`。项目环境最终
+  `12 passed in 9.16s`，目标文件`compileall`、导入和`git diff --check`通过；未运行性能回放、
+  heldout、原生A/B或重型测试。
 
 ### 当前唯一任务
 
-当前唯一瓶颈是`ghost-pace.v3`的**连续prefix信用分配缺失**。v3已经修复长上下文位置tier，
+当前唯一瓶颈仍是`ghost-pace.v3`暴露的**连续prefix信用分配缺失**。v3已经修复长上下文位置tier，
 但Ghost事务仍只保存`step`、`pressure`和selected expert blame；后来命中Ghost时，不区分该块是
 当前请求的首个连续缺口，还是首缺口之后的普通散点复用。请求级复算显示，v3相对LRU的普通
 增量`13,184`中有`9,744 / 73.9%`没有转化为连续prefix；唯一负例`trace-00202`仍把访问8次、
 位于64候选最新端rank 63的token 1408逐出。recency、reuse和当前score可预测普通保留效果，
 不能可靠预测未来可用连续链。
 
-当前书面 **Go** 只授权`ghost-pace.v4`的Prefix-Break Ghost反馈：由runner/coordinator在逻辑
+当前书面 **Go** 已完成`ghost-pace.v4`的Prefix-Break Ghost源码实现，下一步只授权其最便宜
+靶向证伪：由runner/coordinator在逻辑
 访问结果已经完成后生成`true/false/unknown`三态，不把request ID、phase/scenario或未来长度
 交给策略。真实首缺口Ghost recall按`1.0 × decay`更新，链已先断的普通recall按预登记
 `0.25 × decay`更新，unknown不更新；不扫参。保留Ghost引导的负熵正则乘法权重更新、三专家、
@@ -42,14 +47,21 @@
 物理候选窗口仍为`max(64,4*n)`，selection/临时空间`O(window)`；新增prefix-outcome tracker归
 runner/coordinator所有、最多4,096 active descriptors，淘汰只产生unknown。Ghost仍上限512、
 replay history仍上限65,536，不读取窗口外victim，不改SSD、payload、allocator、ref、promotion
-或异步数据面。详细v3 Fast、WSL/云端边界、D87–D103和v4计划见
+或异步数据面。详细v3 Fast、WSL/云端边界、D87–D115和v4实现/计划见
 [v3 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
 
-v3 clean源码checkpoint仍为`105d0a9e28b712614a72badf1519c7135934694f`；当前producer/scoring/
-compiled-state分别为`ghost-pace.v3`、v4、v2，v1/v2历史身份fail closed。该checkpoint已有一次
-云端Fast结果，不能再写“尚无性能结果”。本轮逻辑evaluation仍标记semantic/candidate
-ineligible，因为性能双门失败后没有补source-first full-trace reproduction；这不妨碍Fast停止，
-但禁止升级claim或Candidate。
+当前v4 clean源码checkpoint为`ab54dc468cde63a64f60c3559fea0e85495913a0`；producer/scoring/
+compiled-state分别为`ghost-pace.v4`、v5、v2，v1/v2/v3历史身份fail closed。v4尚无性能结果，
+不得借用v3命中作为v4收益；v3 checkpoint `105d0a9e28b712614a72badf1519c7135934694f`
+及其Fast继续只作冻结历史证据。
+
+纯LRU没有修改，LRU可见事件、resident/candidate顺序、hit/prefix口径和selection计时边界也未被
+v4改变，因此后续不得重复跑LRU。固定baseline直接继承`105d0a9`工件：decision SHA
+`b8574af3d009e8612ac0ae86f435b3ec21aa63129640b70819703d4d30a5326c`、evaluation SHA
+`066be89db8a06a7e6f1ce0a2b284e53b5119f6f4e5e4696719c25cb6b6a32017`；同输入bounded Belady
+和action cost profile也冻结继承。继承必须另存只读carry-forward authority，绑定新旧commit、
+access/manifest/capacity/mode/model/geometry/cost SHA及逐路径语义审计。旧compare若拒绝跨commit
+baseline，只记录工具限制并在外部裁决；不得伪造commit或为满足工具重跑。
 
 ### 已冻结实现与环境证据
 
@@ -136,16 +148,15 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-先由Sol-high Coder实现v4三态Prefix-Break反馈、身份、digest、diagnostic和聚焦测试，主Agent
-复核。最便宜动态证伪只回放到canonical event `51424`，要求输出目标decision完整64候选分解，
-并确认此前已观测反馈能避免高复用、rank 63的token 1408继续成为victim；失败即停，不跑完整
-canonical。
+在云端clean `ab54dc4`只把canonical access前缀喂给v4，回放到event `51424`即停；目标decision
+必须输出完整64候选分解，并确认此前已观测反馈能避免高复用、rank 63的token 1408继续成为
+victim。还须证明三态仅由目标event之前已经完成的访问生成。失败即停，不跑完整canonical。
 
-目标slice通过后，才允许在新clean云端commit做一次同机source cost检查，再按LRU analyze→v4
-analyze→pair stop顺序登记一次相同canonical Fast。主要指标连续prefix至少比LRU高
-`+0.25 pp`；`net_prefix_saved`严格高LRU，total-wall P95 `<=3x`，fallback/source semantics/
-identity闭合。pair任一门失败立即No-Go；只有全部通过才分析bounded Belady并进入Candidate
-repeat，不自动解冻heldout或原生A/B。
+目标slice通过后，只运行一次v4完整canonical replay/analyze；LRU、bounded Belady和action cost
+均按上述carry-forward authority复用，不重跑。用冻结LRU计算：连续prefix至少高`+0.25 pp`、
+`net_prefix_saved`严格更高、total-wall P95 `<=3x`，并闭合fallback/source semantics/identity。
+任一门失败立即No-Go；全部通过才进入Candidate repeat，不自动解冻heldout、Belady新分析或原生
+A/B。
 
 ### 立即停止条件
 
@@ -181,6 +192,10 @@ repeat，不自动解冻heldout或原生A/B。
   `11e5134a7ab74488a69f585552cb5d723e6b02f3d74af18bd728e1ba305c6484`，含直接测试的聚焦
   补丁SHA为`e03cc53b60905c11ff0cba567233add10e05fa05eb6d0f654f1f109a2ef48846`；云端Fast已按双门
   失败冻结，工件见v3链价值报告；
+- PACE v4 Prefix-Break反馈源码checkpoint为
+  `ab54dc468cde63a64f60c3559fea0e85495913a0`；本地聚焦验证和静态检查已通过，性能尚未运行。
+  v4只改变PACE反馈与其runner跟踪；纯LRU冻结基线按只读carry-forward authority继承，不把
+  baseline commit改写成v4 commit；
 - ARC-LRU v2实现为`10abfc6`，Stage 1为`b796456`，Stage 0为`72a8230`；
 - 本地`AGENTS.md`和`CLAUDE.md`必须逐字一致并由`.gitignore`排除。
 
