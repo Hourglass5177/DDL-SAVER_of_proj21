@@ -3,6 +3,7 @@
 日期：2026-08-04
 实现起点：`gzy@d2c89d79b3586bfb496be5e4bf27c8a1ba2e4f4b`
 Fast checkpoint：`gzy@abf2d7c57fc92e535613905203f8ef2f59fa5f11`
+PACE v2源码checkpoint：`gzy@053cfd1f70a48295546a4e21639045018708f230`
 证据级别：本地实现、聚焦正确性、当前commit成本画像和一次canonical calibration Fast；没有
 运行Candidate repeat、heldout、原生策略A/B、goodput或容量搜索
 
@@ -301,6 +302,7 @@ miss EWMA只判断何时应更激进地切换专家，本身不预测某个key�
 | D67 | comparison validator分别允许新增identity/delta/gate字段，可能接受跨版本混搭的资格工件 | 已修复；只接受完整legacy、current或source-explicit三种精确形状，`trace_role`与heldout authority/continuous headroom必须同版本出现 |
 | D68 | 历史`ghost-pace.v1`仍可被当前factory别名或source reproducer误构造成v2，污染旧No-Go身份 | 已修复；v1仅可读历史工件，新CLI构造和source重建均显式失败，不恢复旧路径 |
 | D69 | 云端登录shell的base Python为3.12.4且无vLLM，若把它当实验环境会与项目Conda 3.12.13混淆；模型快照身份此前也未在本次环境审计中现场闭合 | 已核对实际执行器必须为`/root/miniconda3/envs/proj21-vllm`（torch 2.11.0+cu130/vLLM 0.23.0）；Qwen3-4B唯一snapshot revision、config和tokenizer SHA已闭合 |
+| D70 | 状态文档首次填写v2完整commit时只依据短SHA手工扩写，得到不存在的40位值 | 在提交状态文档前由`git rev-parse HEAD`拦截并改为真实`053cfd1f...f230`；不存在的值从未commit或push |
 
 没有修改SSD、payload、allocator、ref、promotion或异步数据面。
 
@@ -447,7 +449,7 @@ Mapping等价、事务、伪造拒绝等`11 passed in 14.98s`及`git diff --chec
 | Python栈 | 登录shell Python 3.13.12；项目Conda为Python 3.12.13、torch 2.11.0+cu130、CUDA 13.0、vLLM 0.23.0 | base Python 3.12.4且无vLLM；项目Conda绝对路径为Python 3.12.13、torch 2.11.0+cu130、CUDA 13.0、vLLM 0.23.0 | 命令必须显式进入同名项目env；栈相同仍不消除硬件/调度差异 |
 | 模型/tokenizer | source命令不加载模型，不能提供模型证据 | Qwen3-4B唯一snapshot revision `1cfa9a7208912126459214e8b04321603b3df60c`；config SHA `8ba006f7...f8a`，tokenizer config SHA `d5d09f07...101` | source层不得声称模型收益；canonical/native必须绑定这三个身份而非模型名字符串 |
 | 文件系统 | WSL虚拟磁盘`/dev/sdd`上的ext4 | `/root/autodl-tmp`为`/dev/md127`上的XFS数据盘 | SSD/metadata/fault时延不可横比；本轮source不测SSD，原生运行必须固定数据盘路径 |
-| Git | `abf2d7c`上的dirty v2 | clean v1 clone `gzy=origin/gzy=abf2d7c`；旧常驻树`5a1727a`脏且落后121提交 | v2必须新clean checkpoint/clone，旧树不可复用 |
+| Git | v2源码checkpoint `053cfd1`；既有WSL数字仍绑定提交前dirty diff SHA | clean v1 clone `gzy=origin/gzy=abf2d7c`；旧常驻树`5a1727a`脏且落后121提交 | v2上云必须新clean clone，旧树不可复用；不得把旧WSL数字重绑到checkpoint |
 
 因此source微基准的合法用途收紧为“同一机器、同一层、同一命令的实现对照”。模型revision、
 trace、KV geometry、GPU和负载生成只会在后续canonical/native固定点进入；即使云端source通过，
@@ -532,8 +534,8 @@ seed、rate、8192或容量点。
   LRU派生的`45.438 us`跨环境卡资格；
 - per-decision typed row虽将core P95降至`27.470 us`，却使coordinator P95升至`245.240 us`，
   已撤销；它证明下一步若再压缩表示，必须由feedback状态长期持有，不能逐decision重建；
-- 云端环境/cgroup只读审计已闭合；下一步先形成v2 clean checkpoint，再在Ubuntu对v1/v2 clean
-  commit运行一次同命令source配对，建立同机同层成本事实；
+- 云端环境/cgroup只读审计和v2源码checkpoint `053cfd1`已闭合；下一步push后在Ubuntu对v1/v2
+  clean commit运行一次同命令source配对，建立同机同层成本事实；
   不加载模型、不运行canonical/heldout/native。正式`3x`仍只由后续同云端canonical total-wall门
   判定。
 
