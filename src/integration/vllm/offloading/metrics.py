@@ -1867,6 +1867,9 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     policy_feedback: dict[str, int] = {}
     policy_fallbacks: dict[str, int] = {}
     policy_weight_updates = 0
+    pace_weight_updates = 0
+    policy_eviction_learner_commits = 0
+    pace_logical_eviction_commits = 0
     policy_feature_summary: dict[str, Any] = {}
     policy_feature_timestamp = -1
     backing_admissions = {"accepted": 0, "rejected": 0}
@@ -2127,11 +2130,24 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 policy_feedback[feedback] = (
                     policy_feedback.get(feedback, 0) + event_count
                 )
+                if (
+                    feedback == "eviction"
+                    and event.get("learner_committed") is True
+                ):
+                    policy_eviction_learner_commits += event_count
+                    if (
+                        event.get("policy_mode") == "pace"
+                        and event.get("ghost_feedback_scope")
+                        == "logical_content"
+                    ):
+                        pace_logical_eviction_commits += event_count
             elif name == "policy_fallback":
                 reason = str(event.get("reason", "unknown"))
                 policy_fallbacks[reason] = policy_fallbacks.get(reason, 0) + 1
             elif name == "policy_weight_update":
                 policy_weight_updates += 1
+                if event.get("policy_mode") == "pace":
+                    pace_weight_updates += 1
             elif name == "policy_feature_summary":
                 timestamp = int(event.get("timestamp_ns", 0) or 0)
                 if timestamp >= policy_feature_timestamp:
@@ -2480,6 +2496,11 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "policy_feedback": policy_feedback,
         "policy_fallbacks": policy_fallbacks,
         "policy_weight_updates": policy_weight_updates,
+        "pace_weight_updates": pace_weight_updates,
+        "policy_eviction_learner_commits": (
+            policy_eviction_learner_commits
+        ),
+        "pace_logical_eviction_commits": pace_logical_eviction_commits,
         "policy_feature_summary": policy_feature_summary,
         "backing_admissions": backing_admissions,
         "backing_admission_reasons": backing_admission_reasons,
@@ -2494,6 +2515,9 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "observed_window_tier_chain": observed_tier_chain,
         "ghost_hits": {"policy": policy_feedback.get("ghost_hit", 0)},
         "ghost_total": policy_feedback.get("ghost_hit", 0),
-        "ftrl_updates": policy_weight_updates,
+        # Historical name retained for result compatibility.  PACE uses
+        # negative-entropy multiplicative weights and must not be mislabeled
+        # as FTRL.
+        "ftrl_updates": policy_weight_updates - pace_weight_updates,
         "eviction_count": policy_feedback.get("eviction", 0),
     }

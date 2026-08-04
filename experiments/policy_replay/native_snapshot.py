@@ -10,10 +10,15 @@ from typing import Any
 import numpy as np
 
 from src.saver.engine.eviction import SAVEREvictionEngine
+from src.saver.engine.pace_eviction import PACEEvictionEngine
 from src.saver.scoring.features import (
     SAVER_DIMS,
     TOKEN_BODY_BOUNDARY,
     TOKEN_PREFIX_BOUNDARY,
+)
+from src.saver.scoring.pace_learner import (
+    PressureAdaptiveExpertWeights,
+    pace_effective_pressure,
 )
 from src.saver.storage.base import Tier
 
@@ -594,6 +599,10 @@ def _restore_random_state(state: Mapping[str, Any]) -> tuple[Any, ...]:
 
 def _reproduce_current_decision(decision: Mapping[str, Any]) -> list[str]:
     state = decision["policy_state"]
+    if decision["policy_mode"] == "pace":
+        return _reproduce_pace_decision(decision)
+    if decision["policy_mode"] != "saver":
+        raise ContractError("native reference replay has unsupported policy mode")
     engine_state = state.get("eviction_engine")
     ftrl_state = state.get("ftrl")
     if not isinstance(engine_state, Mapping) or not isinstance(ftrl_state, Mapping):
@@ -677,6 +686,199 @@ def _reproduce_current_decision(decision: Mapping[str, Any]) -> list[str]:
         int(decision["required_free_blocks"]),
         Tier.CPU,
         current_step=int(decision["step"]),
+    )
+
+
+def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
+    """Reproduce one independent Ghost-PACE pre-decision snapshot."""
+
+    state = decision["policy_state"]
+    engine_state = state.get("eviction_engine")
+    pace_state = state.get("pace")
+    ghost_state = state.get("ghost")
+    if not all(
+        isinstance(value, Mapping)
+        for value in (engine_state, pace_state, ghost_state)
+    ):
+        raise ContractError("native PACE snapshot lacks engine/learner state")
+    if (
+        state.get("policy_mode") != "pace"
+        or state.get("selection_tier") != Tier.CPU.name
+        or state.get("coordinator_step") != decision["step"]
+        or state.get("ftrl") is not None
+        or engine_state.get("algorithm") != PACEEvictionEngine.algorithm
+        or engine_state.get("selection_contract")
+        != PACEEvictionEngine.selection_contract
+        or engine_state.get("ghost_key_scope")
+        != PACEEvictionEngine.ghost_key_scope
+        or engine_state.get("scoring_contract")
+        != PACEEvictionEngine.scoring_contract
+        or engine_state.get("requested_victims")
+        != decision["required_free_blocks"]
+        or engine_state.get("candidate_count")
+        != len(decision["candidate_key_ids"])
+        or ghost_state.get("registry_included") is not False
+        or ghost_state.get("registry_required_for_current_decision") is not False
+        or ghost_state.get("event_stream_audited_separately") is not True
+    ):
+        raise ContractError("native PACE snapshot identity differs from replay code")
+    pressure_available = pace_state.get("pressure_available")
+    pressure = pace_state.get("pressure")
+    if not isinstance(pressure_available, bool) or not isinstance(
+        pressure, (int, float)
+    ) or isinstance(pressure, bool) or not np.isfinite(float(pressure)):
+        raise ContractError("native PACE pressure snapshot is invalid")
+    pressure_components = pace_state.get("pressure_components")
+    expected_component_fields = {
+        "cpu_pressure",
+        "recent_cpu_miss_ewma",
+        "sample_count",
+        "incomplete_logical_observation_count",
+        "pending_incomplete_logical_observation_count",
+        "source",
+    }
+    if (
+        not isinstance(pressure_components, Mapping)
+        or set(pressure_components) != expected_component_fields
+        or pressure_components.get("source")
+        != (
+            "complete_logical_cpu_miss_ewma_0.05_with_"
+            "cpu_occupancy_floor_0.15"
+        )
+    ):
+        raise ContractError("native PACE pressure components are invalid")
+
+    def optional_unit(name: str) -> float | None:
+        value = pressure_components[name]
+        if value is None:
+            return None
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not np.isfinite(float(value))
+            or not 0.0 <= float(value) <= 1.0
+        ):
+            raise ContractError(f"native PACE {name} is invalid")
+        return float(value)
+
+    cpu_pressure = optional_unit("cpu_pressure")
+    miss_pressure = optional_unit("recent_cpu_miss_ewma")
+    for name in (
+        "sample_count",
+        "incomplete_logical_observation_count",
+        "pending_incomplete_logical_observation_count",
+    ):
+        value = pressure_components[name]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ContractError(f"native PACE {name} is invalid")
+    if (pressure_components["sample_count"] == 0) != (miss_pressure is None):
+        raise ContractError("native PACE miss pressure availability is inconsistent")
+    expected_pressure_available = cpu_pressure is not None or miss_pressure is not None
+    expected_pressure = pace_effective_pressure(cpu_pressure, miss_pressure)
+    if (
+        pressure_available != expected_pressure_available
+        or not np.isclose(
+            float(pressure), expected_pressure, rtol=1e-12, atol=1e-12
+        )
+    ):
+        raise ContractError("native PACE effective pressure does not close components")
+    try:
+        learner = PressureAdaptiveExpertWeights.from_snapshot(
+            pace_state["learner"]
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ContractError("native PACE learner snapshot is invalid") from exc
+    expected_weights = learner.weights(float(pressure))
+    captured_weights = pace_state.get("weights")
+    if (
+        not isinstance(captured_weights, Mapping)
+        or set(captured_weights) != set(expected_weights)
+        or any(
+            expert not in captured_weights
+            or not np.isclose(
+                float(captured_weights[expert]),
+                expected_weights[expert],
+                rtol=1e-12,
+                atol=1e-12,
+            )
+            for expert in expected_weights
+        )
+    ):
+        raise ContractError("native PACE weights do not close learner state")
+    engine = PACEEvictionEngine(
+        ghost_max_registry=int(ghost_state["max_registry"]),
+        ghost_feedback_half_life_steps=float(
+            ghost_state["feedback_half_life_steps"]
+        ),
+        ghost_min_feedback_weight=float(ghost_state["min_feedback_weight"]),
+    )
+    engine.learner = learner
+    expected_kv_groups = state.get("expected_kv_groups", 1)
+    if (
+        isinstance(expected_kv_groups, bool)
+        or not isinstance(expected_kv_groups, int)
+        or expected_kv_groups <= 0
+    ):
+        raise ContractError("native PACE KV-group geometry is invalid")
+
+    resident_by_id = {
+        resident["native_key_id"]: resident
+        for resident in decision["resident_rows"]
+    }
+    candidates: list[tuple[str, dict[str, Any]]] = []
+    for key_id in decision["candidate_key_ids"]:
+        resident = resident_by_id[key_id]
+        signals = resident["signals"]
+        if not isinstance(signals, Mapping) or "token_start" not in signals:
+            raise ContractError("native PACE candidate lacks PolicySignals")
+        logical_content_id = resident.get("logical_content_id")
+        if logical_content_id is None:
+            # Direct pre-materialization unit snapshots are single-group only.
+            # Formal materialized snapshots always carry the access-authority
+            # logical ID and are validated by the outer snapshot contract.
+            if expected_kv_groups != 1:
+                raise ContractError(
+                    "native multi-group PACE candidate lacks logical identity"
+                )
+            logical_content_id = key_id
+        if not isinstance(logical_content_id, str) or not logical_content_id:
+            raise ContractError("native PACE logical identity is invalid")
+        group_index = resident.get("group_index", 0)
+        if (
+            isinstance(group_index, bool)
+            or not isinstance(group_index, int)
+            or not 0 <= group_index < expected_kv_groups
+        ):
+            raise ContractError("native PACE physical group index is invalid")
+        step = int(decision["step"])
+        recency = int(signals["recency_steps"])
+        candidates.append(
+            (
+                key_id,
+                {
+                    "token_start": int(signals["token_start"]),
+                    "token_count": int(signals["token_count"]),
+                    "last_access_step": max(0, step - recency),
+                    "access_count": int(signals["access_count"]),
+                    "reuse_count": int(signals["reuse_count"]),
+                    "ref_count": int(signals["ref_count"]),
+                    "shared_prefix_degree": int(
+                        signals["shared_prefix_degree"]
+                    ),
+                    "dependent_count": int(signals["dependent_count"]),
+                    "is_complete": bool(signals["is_complete"]),
+                    "logical_content_id": logical_content_id,
+                    "group_index": group_index,
+                    "expected_kv_groups": expected_kv_groups,
+                },
+            )
+        )
+    return engine.select_victims(
+        candidates,
+        int(decision["required_free_blocks"]),
+        Tier.CPU,
+        current_step=int(decision["step"]),
+        pressure=(float(pressure) if pressure_available else None),
     )
 
 

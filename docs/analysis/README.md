@@ -21,6 +21,7 @@
 | [ARC-LRU有界窗口v2](2026-08-02-arc-lru-window-v2.md) | 修复旧bounded ARC隐藏状态越界、反馈事务与窗口分析器 | 本地合同已闭合；旧窗口收益不能继承，云端v2证据见后条 |
 | [ARC-LRU v2云端确定性复验](2026-08-03-arc-lru-window-v2-cloud-repeat.md) | 两遍canonical bounded回放、source重算、旧v1逐decision和选择计时对账 | 语义稳定且fallback为0；命中无提升，无cost/native资格 |
 | [LRU、ARC-LRU v2与Belady校准对比](2026-08-03-policy-calibration-lru-arc-v2-belady.md) | 原生成本画像、四组两遍回放、full/bounded source-first消融及空间收口 | v2 bounded命中微升但净节省低于LRU；calibration No-Go |
+| [Ghost-PACE策略改革实现与合同审计](2026-08-04-ghost-pace-implementation-and-contract-audit.md) | 压力条件化三专家、事务Ghost、生产/回放同核、证据合同与分级计划 | 本地聚焦正确性已闭合；尚无calibration、heldout或原生性能结论 |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则

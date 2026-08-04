@@ -53,39 +53,56 @@ from experiments.policy_replay.materialize import (
     load_access_artifact,
 )
 from experiments.policy_replay.native_snapshot import (
+    _reproduce_current_decision,
     build_native_reference_snapshot,
     reproduce_native_reference_snapshot,
 )
 from experiments.policy_replay.policies import (
     ARCLRUWindowPolicy,
     ByteAwareARCPolicy,
+    GhostPACEPolicy,
     PrefixDensityPolicy,
     SIEVEPolicy,
     ValueDensityPolicy,
     create_policy,
 )
 from experiments.policy_replay.replay import (
+    AccessEvent,
     BeladyPolicy,
     EvictionContext,
     LRUPolicy,
     PolicyAccessEvent,
+    PressureSnapshot,
+    PRODUCTION_BOUNDED,
     ReplayConfig,
     ReplayError,
     ReplayFeedback,
     ResidentCandidate,
     VictimDecision,
+    _ResidentBlock,
     decision_semantic_sha256,
+    reconstruct_eviction_context,
     replay_access_stream,
     replay_reference_snapshot,
 )
 from experiments.policy_replay.window_analysis import build_policy_window_reports
 
 from src.saver.engine.eviction import SAVEREvictionEngine
+from src.saver.engine.pace_eviction import PACEEvictionEngine
 from src.saver.runtime.admission import AdmissionSignals, SAVERAdmissionPolicy
 from src.saver.runtime.policy_engine import PolicySignals, SAVERPolicyEngine
 from src.saver.scoring.features import SAVER_DIMS
 from src.saver.scoring.ftrl_learner import FTRLLearner
 from src.saver.scoring.ghost_tracker import GhostTracker
+from src.saver.scoring.pace_learner import (
+    PACE_EXPERTS,
+    PACECandidate,
+    PACEGhostTracker,
+    PressureAdaptiveExpertWeights,
+    pace_effective_pressure,
+    rank_candidates,
+    select_required,
+)
 from src.saver.storage.base import Tier
 from src.runtime.saver_bench import _build_server_cmd as _build_saver_server_command
 from src.runtime.saver_bench import _effective_policy_mode, _saver_same_boundary_request_id, _single_result_policy_config
@@ -952,9 +969,18 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     class VisibilityPolicy(LRUPolicy):
         def __init__(self):
             self.visible_fields = []
+            self.contexts = []
+            self.feedback = []
 
         def on_access(self, event):
             self.visible_fields.append(set(vars(event)))
+
+        def select_victims(self, context):
+            self.contexts.append(context)
+            return super().select_victims(context)
+
+        def on_feedback(self, feedback):
+            self.feedback.append(feedback)
 
     visibility_policy = VisibilityPolicy()
     replay = replay_access_stream(
@@ -969,6 +995,461 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         for fields in visibility_policy.visible_fields
     )
     assert replay.decision_rows[0]["candidate_rows"]
+    first_decision = replay.decision_rows[0]
+    assert first_decision["decision_cpu_ns"] == first_decision["timing_ns"][
+        "select_wall_ns"
+    ]
+    assert first_decision["timing_ns"]["decision_total_wall_ns"] >= sum(
+        value
+        for field, value in first_decision["timing_ns"].items()
+        if field != "decision_total_wall_ns"
+    )
+    first_context = visibility_policy.contexts[0]
+    pressure = first_context.pressure_snapshot
+    assert pressure.source == "logical_resident_bytes_over_capacity_bytes"
+    assert pressure.scope == "decision_pre_insert_logical_resident"
+    assert pressure.cpu_pressure == pressure.resident_bytes / pressure.capacity_bytes
+    assert all(
+        getattr(pressure, field) is None
+        for field in (
+            "ssd_pressure",
+            "pending_ssd_jobs",
+            "pending_ssd_read_jobs",
+            "pending_ssd_write_jobs",
+            "pending_ssd_write_bytes",
+            "max_pending_ssd_write_jobs",
+            "max_pending_ssd_write_bytes",
+        )
+    )
+    eviction_feedback = [
+        feedback for feedback in visibility_policy.feedback
+        if feedback.action == "evict"
+    ]
+    assert eviction_feedback
+    assert all(
+        feedback.success
+        and feedback.outcome == "logical_applied"
+        and feedback.scope == "logical_replay"
+        for feedback in eviction_feedback
+    )
+    relabelled_rows = copy.deepcopy(rows)
+    for row in relabelled_rows:
+        row["metadata"].update(
+            pressure_class="forbidden-label",
+            phase="relabelled-phase",
+            scenario="relabelled-scenario",
+        )
+    relabelled_replay = replay_access_stream(
+        relabelled_rows,
+        policy=LRUPolicy(),
+        config=ReplayConfig(capacity_bytes=32),
+    )
+    assert decision_semantic_sha256(
+        relabelled_replay.decision_rows
+    ) == decision_semantic_sha256(replay.decision_rows)
+    legacy_decisions = copy.deepcopy(list(replay.decision_rows))
+    for row in legacy_decisions:
+        row.pop("pressure_snapshot")
+        row.pop("candidate_window_contract")
+        row.pop("timing_ns")
+    validate_decision_trace(legacy_decisions)
+    for policy_name in ("ghost-pace", "ghost-pace.v1", "pace"):
+        parsed_replay = build_policy_replay_parser().parse_args(
+            [
+                "replay",
+                "--access",
+                "access.jsonl",
+                "--access-manifest",
+                "access.manifest.json",
+                "--capacity-bytes",
+                "32",
+                "--policy",
+                policy_name,
+                "--run-id",
+                "parser-only",
+                "--trace-role",
+                "calibration",
+                "--output-dir",
+                "parser-only-output",
+            ]
+        )
+        assert parsed_replay.policy == policy_name
+
+    assert pace_effective_pressure(1.0, 0.0) == 0.15
+    assert pace_effective_pressure(1.0, 1.0) == 1.0
+    assert pace_effective_pressure(None, None) == 0.5
+    pace_learner = PressureAdaptiveExpertWeights()
+    low_before = pace_learner.weights(0.0)
+    high_before = pace_learner.weights(1.0)
+    assert low_before["recency"] > high_before["recency"]
+    assert high_before["prefix_survival"] > low_before["prefix_survival"]
+    assert pace_learner.update(
+        {"recency": 1.0}, pressure=1.0, feedback_weight=1.0
+    )
+    assert pace_learner.weights(0.0) == low_before
+    assert pace_learner.weights(1.0)["recency"] < high_before["recency"]
+    pace_learner_snapshot = pace_learner.snapshot()
+    assert pace_learner_snapshot["expert_order"] == list(PACE_EXPERTS)
+    assert PressureAdaptiveExpertWeights.from_snapshot(
+        pace_learner_snapshot
+    ).snapshot() == pace_learner_snapshot
+
+    pace_candidates = [
+        PACECandidate("early", 1, 0, 16, 100, 1, dependent_count=32),
+        PACECandidate("old-body", 1, 2048, 16, 90, 1),
+        PACECandidate("recent-body", 1, 4096, 16, 1, 1),
+    ]
+    pace_ranking = rank_candidates(
+        pace_candidates,
+        pressure=1.0,
+        learner=PressureAdaptiveExpertWeights(),
+    )
+    assert select_required(
+        pace_candidates,
+        pace_ranking,
+        required_free_bytes=1,
+    ) == ["old-body"]
+    scan_vs_reuse = [
+        PACECandidate("one-touch", 1, 512, 16, 8, 1, reuse_count=0),
+        PACECandidate("reused", 1, 512, 16, 8, 2, reuse_count=1),
+    ]
+    scan_ranking = rank_candidates(
+        scan_vs_reuse,
+        pressure=1.0,
+        learner=PressureAdaptiveExpertWeights(),
+    )
+    assert scan_ranking.expert_evictability["one-touch"][
+        "reuse_density"
+    ] > scan_ranking.expert_evictability["reused"]["reuse_density"]
+    assert select_required(
+        scan_vs_reuse,
+        scan_ranking,
+        required_free_bytes=1,
+    ) == ["one-touch"]
+
+    pace_tracker = PACEGhostTracker(
+        max_registry=2,
+        feedback_half_life_steps=1.0,
+        min_feedback_weight=0.1,
+    )
+    for step, key in enumerate(("a", "b", "c")):
+        pace_tracker.record_eviction(
+            key,
+            pressure=0.5,
+            expert_blame={"recency": 1.0},
+            observation_step=step,
+        )
+    assert list(pace_tracker.evicted_registry) == ["b", "c"]
+    assert pace_tracker.registry_overflow_evictions == 1
+    stale_recall = pace_tracker.recall("b", current_step=16)
+    assert stale_recall is not None and stale_recall["censored"]
+
+    replay_pace = create_policy("ghost-pace")
+    assert isinstance(replay_pace, GhostPACEPolicy)
+    for event in (
+        PolicyAccessEvent(0, 0, "early", 0, 16, (0,), 64),
+        PolicyAccessEvent(1, 1, "body", 2048, 16, (0,), 64),
+    ):
+        replay_pace.on_access(event)
+        replay_pace.on_feedback(
+            ReplayFeedback(
+                event.event_seq,
+                "miss_insert",
+                True,
+                (event.logical_content_id,),
+            )
+        )
+    pace_context = EvictionContext(
+        decision_seq=0,
+        event_seq=2,
+        required_free_bytes=64,
+        capacity_bytes=128,
+        replay_mode=PRODUCTION_BOUNDED,
+        resident_set_hash="pace-resident",
+        candidates=(
+            ResidentCandidate("early", 64, 16, (0,), 0, 1),
+            ResidentCandidate("body", 64, 16, (0,), 1, 1),
+        ),
+        candidate_window_truncated=False,
+        pressure_snapshot=PressureSnapshot(
+            cpu_pressure=1.0,
+            ssd_pressure=None,
+            pending_ssd_jobs=None,
+            pending_ssd_read_jobs=None,
+            pending_ssd_write_jobs=None,
+            pending_ssd_write_bytes=None,
+            max_pending_ssd_write_jobs=None,
+            max_pending_ssd_write_bytes=None,
+            resident_bytes=128,
+            capacity_bytes=128,
+            source="logical_resident_bytes_over_capacity_bytes",
+            scope="decision_pre_insert_logical_resident",
+        ),
+    )
+    pace_decision = replay_pace.select_victims(pace_context)
+    assert pace_decision.logical_content_ids == ("body",)
+    assert replay_pace._candidate(
+        pace_context.candidates[0], event_seq=pace_context.event_seq
+    ).shared_prefix_degree is None
+    assert replay_pace.policy_config["shared_prefix_degree"] == (
+        "unobserved_in_logical_replay"
+    )
+    assert replay_pace._candidate(
+        pace_context.candidates[0], event_seq=pace_context.event_seq
+    ).dependent_count is None
+    assert replay_pace.policy_config["dependent_count"] == (
+        "unobserved_in_logical_replay"
+    )
+    assert replay_pace._candidate(
+        pace_context.candidates[0], event_seq=pace_context.event_seq
+    ).is_complete is None
+    assert replay_pace.policy_config["is_complete"] == (
+        "unobserved_in_logical_replay"
+    )
+    assert replay_pace._ghosts.evicted_registry == {}
+    replay_pace.on_feedback(
+        ReplayFeedback(
+            2,
+            "evict",
+            True,
+            pace_decision.logical_content_ids,
+            fallback_reason="forced_test_fallback",
+        )
+    )
+    assert replay_pace._ghosts.evicted_registry == {}
+    pace_decision = replay_pace.select_victims(pace_context)
+    replay_pace.on_feedback(
+        ReplayFeedback(2, "evict", True, pace_decision.logical_content_ids)
+    )
+    assert list(replay_pace._ghosts.evicted_registry) == ["body"]
+    learner_updates = replay_pace._learner.update_count
+    replay_pace.on_access(
+        PolicyAccessEvent(3, 3, "body", 2048, 16, (0,), 64)
+    )
+    assert list(replay_pace._ghosts.evicted_registry) == ["body"]
+    assert replay_pace._learner.update_count == learner_updates
+    replay_pace.on_feedback(
+        ReplayFeedback(3, "miss_insert", True, ("body",))
+    )
+    assert replay_pace._ghosts.evicted_registry == {}
+    assert replay_pace._learner.update_count == learner_updates + 1
+
+    replay_pace._ghosts.record_eviction(
+        "failed-ready",
+        pressure=1.0,
+        expert_blame={"prefix_survival": 1.0},
+        observation_step=4,
+    )
+    replay_pace.on_access(
+        PolicyAccessEvent(4, 4, "failed-ready", 0, 16, (0,), 64)
+    )
+    pressure_samples_before_failed_ready = replay_pace._pressure_samples
+    replay_pace.on_feedback(
+        ReplayFeedback(4, "miss_insert", False, ("failed-ready",))
+    )
+    assert "failed-ready" in replay_pace._ghosts.evicted_registry
+    assert "failed-ready" not in replay_pace._history
+    assert replay_pace._pressure_samples == pressure_samples_before_failed_ready + 1
+    replay_pace.on_access(
+        PolicyAccessEvent(5, 5, "stable-position", 0, 16, (0,), 64)
+    )
+    replay_pace.on_feedback(
+        ReplayFeedback(5, "miss_insert", True, ("stable-position",))
+    )
+    replay_pace.on_access(
+        PolicyAccessEvent(6, 6, "stable-position", 128, 16, (0,), 64)
+    )
+    replay_pace.on_feedback(
+        ReplayFeedback(6, "hit", True, ("stable-position",))
+    )
+    assert replay_pace._history["stable-position"][2] == 0
+
+    native_pace = PACEEvictionEngine().snapshot(1.0)
+    native_signals = {
+        "token_count": 16,
+        "access_count": 1,
+        "reuse_count": 0,
+        "ref_count": 0,
+        "shared_prefix_degree": 0,
+        "is_complete": True,
+    }
+    native_pace_decision = {
+        "policy_mode": "pace",
+        "step": 10,
+        "required_free_blocks": 1,
+        "candidate_key_ids": ["early", "body"],
+        "resident_rows": [
+            {
+                "native_key_id": "early",
+                "signals": {
+                    **native_signals,
+                    "token_start": 0,
+                    "recency_steps": 10,
+                    "dependent_count": 16,
+                },
+            },
+            {
+                "native_key_id": "body",
+                "signals": {
+                    **native_signals,
+                    "token_start": 2048,
+                    "recency_steps": 9,
+                    "dependent_count": 0,
+                },
+            },
+        ],
+        "policy_state": {
+            "policy_mode": "pace",
+            "selection_tier": Tier.CPU.name,
+            "coordinator_step": 10,
+            "ftrl": None,
+            "eviction_engine": {
+                "algorithm": native_pace["algorithm"],
+                "selection_contract": native_pace[
+                    "selection_contract"
+                ],
+                "ghost_key_scope": native_pace["ghost_key_scope"],
+                "scoring_contract": native_pace["scoring_contract"],
+                "requested_victims": 1,
+                "candidate_count": 2,
+            },
+            "pace": {
+                "pressure_available": native_pace["pressure_available"],
+                "pressure": native_pace["pressure"],
+                "weights": native_pace["weights"],
+                "learner": native_pace["learner"],
+                "pressure_components": {
+                    "cpu_pressure": 1.0,
+                    "recent_cpu_miss_ewma": None,
+                    "sample_count": 0,
+                    "incomplete_logical_observation_count": 0,
+                    "pending_incomplete_logical_observation_count": 0,
+                    "source": (
+                        "complete_logical_cpu_miss_ewma_0.05_with_"
+                        "cpu_occupancy_floor_0.15"
+                    ),
+                },
+            },
+            "ghost": {
+                **native_pace["ghost"],
+                "registry_included": False,
+                "registry_required_for_current_decision": False,
+                "event_stream_audited_separately": True,
+            },
+        },
+    }
+    assert _reproduce_current_decision(native_pace_decision) == ["body"]
+    grouped_native_pace = copy.deepcopy(native_pace_decision)
+    grouped_native_pace["required_free_blocks"] = 2
+    grouped_native_pace["candidate_key_ids"] = [
+        "early:g0",
+        "body:g0",
+        "early:g1",
+        "body:g1",
+    ]
+    grouped_native_pace["resident_rows"] = [
+        {
+            "native_key_id": key_id,
+            "logical_content_id": logical_id,
+            "group_index": group_index,
+            "signals": {
+                **native_signals,
+                "token_start": token_start,
+                "recency_steps": recency_steps,
+                "dependent_count": dependent_count,
+            },
+        }
+        for key_id, logical_id, group_index, token_start, recency_steps, dependent_count in (
+            ("early:g0", "early", 0, 0, 10, 16),
+            ("body:g0", "body", 0, 2048, 9, 0),
+            ("early:g1", "early", 1, 0, 10, 16),
+            ("body:g1", "body", 1, 2048, 9, 0),
+        )
+    ]
+    grouped_native_pace["policy_state"]["expected_kv_groups"] = 2
+    grouped_native_pace["policy_state"]["eviction_engine"].update(
+        {"requested_victims": 2, "candidate_count": 4}
+    )
+    assert _reproduce_current_decision(grouped_native_pace) == [
+        "body:g0",
+        "body:g1",
+    ]
+    forged_pace_pressure = copy.deepcopy(native_pace_decision)
+    forged_pace_pressure["policy_state"]["pace"]["pressure"] = 0.5
+    with pytest.raises(ContractError, match="does not close components"):
+        _reproduce_current_decision(forged_pace_pressure)
+    forged_pace_grouping = copy.deepcopy(native_pace_decision)
+    forged_pace_grouping["policy_state"]["eviction_engine"].pop(
+        "selection_contract"
+    )
+    with pytest.raises(ContractError, match="identity differs"):
+        _reproduce_current_decision(forged_pace_grouping)
+
+    def reconstructed_window(group_count, requested_physical_victims):
+        row_bytes = 8
+        logical_bytes = row_bytes * group_count
+        resident = OrderedDict(
+            (
+                f"resident-{index}",
+                _ResidentBlock(
+                    logical_content_id=f"resident-{index}",
+                    logical_bytes=logical_bytes,
+                    token_count=2,
+                    expected_group_indices=tuple(range(group_count)),
+                    last_access_event_seq=index,
+                    access_count=1,
+                ),
+            )
+            for index in range(80)
+        )
+        event = AccessEvent(
+            event_seq=100,
+            request_id="analysis-only",
+            arrival_offset_us=0,
+            logical_content_id="incoming",
+            token_start=0,
+            token_count=2,
+            expected_group_indices=tuple(range(group_count)),
+            logical_bytes=logical_bytes,
+            metadata={
+                "pressure_class": "must-not-be-read",
+                "phase": "must-not-be-read",
+                "scenario": "must-not-be-read",
+            },
+        )
+        context, _ = reconstruct_eviction_context(
+            resident,
+            event=event,
+            required_free_bytes=requested_physical_victims * row_bytes,
+            capacity_bytes=80 * logical_bytes,
+            replay_mode="logical_production_bounded",
+            decision_seq=0,
+        )
+        return context
+
+    for group_count, requested, physical_limit, logical_limit in (
+        (1, 1, 64, 64),
+        (2, 2, 64, 32),
+        (4, 4, 64, 16),
+        (1, 16, 64, 64),
+        (1, 17, 68, 68),
+    ):
+        window_context = reconstructed_window(group_count, requested)
+        window_contract = window_context.candidate_window_contract
+        assert window_contract.candidate_window_unit == "physical_key"
+        assert window_contract.kv_group_count == group_count
+        assert window_contract.requested_physical_victims == requested
+        assert window_contract.physical_candidate_limit == physical_limit
+        assert window_contract.logical_candidate_limit == logical_limit
+        assert len(window_context.candidates) == logical_limit
+    with pytest.raises(ReplayError, match="inconsistent"):
+        ReplayFeedback(
+            0,
+            "evict",
+            False,
+            ("victim",),
+            outcome="logical_applied",
+        )
     malformed_decisions = []
     no_victim = copy.deepcopy(list(replay.decision_rows))
     no_victim[0]["selected_logical_ids"] = []
@@ -1165,7 +1646,19 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         "ordinary_hit_tokens"
     ] == 2
     assert isolated_evaluation["metrics"]["cost"]["net_prefix_saved_us"] < 0
-    assert isolated_evaluation["qualification"]["native_candidate_eligible"]
+    assert isolated_evaluation["qualification"][
+        "logical_replay_candidate_eligible"
+    ]
+    assert not isolated_evaluation["qualification"]["native_candidate_eligible"]
+    assert isolated_evaluation["metrics"]["decision_timing"]["scope"] == (
+        "decision_total_wall"
+    )
+    assert isolated_evaluation["metrics"]["cost"]["scope"] == (
+        "logical_replay_proxy_not_native_performance"
+    )
+    assert isolated_evaluation["metrics"]["cost"]["decision_wall_us"] >= (
+        isolated_evaluation["metrics"]["cost"]["decision_cpu_us"]
+    )
     forged_cost_profile = copy.deepcopy(evaluation_cost)
     forged_cost_profile["actions"]["recompute"].update(
         p50_us=20_000.0,
@@ -1359,7 +1852,16 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         tuple(arc._b2.items()),
         arc._p_bytes,
     ) == arc_before
-    arc.on_feedback(ReplayFeedback(2, "evict", False, ("arc-a",)))
+    arc.on_feedback(
+        ReplayFeedback(
+            2,
+            "evict",
+            False,
+            ("arc-a",),
+            outcome="logical_apply_failed",
+            scope="logical_replay",
+        )
+    )
     assert arc._pending_projection is None and not arc._pending_access
 
     assert create_policy("arc").policy_id == "arc-lru-window.v2"
@@ -1834,9 +2336,16 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         belady_replay.decision_rows
     ) == decision_semantic_sha256(belady_repeat.decision_rows)
     timing_only_change = copy.deepcopy(list(baseline_replay.decision_rows))
+    for row in timing_only_change:
+        row.pop("timing_ns")
     timing_only_change[0]["decision_cpu_ns"] += 1
     assert decision_semantic_sha256(
         timing_only_change
+    ) == decision_semantic_sha256(baseline_replay.decision_rows)
+    total_timing_only_change = copy.deepcopy(list(baseline_replay.decision_rows))
+    total_timing_only_change[0]["timing_ns"]["decision_total_wall_ns"] += 1
+    assert decision_semantic_sha256(
+        total_timing_only_change
     ) == decision_semantic_sha256(baseline_replay.decision_rows)
     assert all(
         row["fallback_reason"] is None
@@ -1951,6 +2460,28 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         cost_profile=evaluation_cost,
     )
     assert arc_v2_evaluation["identity"]["policy_id"] == "arc-lru-window.v2"
+    bounded_window_rows = copy.deepcopy(list(baseline_replay.decision_rows))
+    full_window_rows = copy.deepcopy(list(full_baseline_replay.decision_rows))
+    assert all(
+        "timing_ns" in row
+        for row in bounded_window_rows + full_window_rows
+    )
+    bounded_window_evaluation, bounded_window_run = evaluation_for(
+        SimpleNamespace(
+            decision_rows=bounded_window_rows,
+            summary={"replay_mode": "logical_production_bounded"},
+        ),
+        policy_id="lru-reference.v1",
+        oracle=False,
+    )
+    full_window_evaluation, full_window_run = evaluation_for(
+        SimpleNamespace(
+            decision_rows=full_window_rows,
+            summary={"replay_mode": "logical_full_resident"},
+        ),
+        policy_id="lru-reference.v1",
+        oracle=False,
+    )
     prefix_access_path = tmp_path / "prefix-access.jsonl"
     prefix_access_manifest_path = tmp_path / "prefix-access.manifest.json"
     write_jsonl(prefix_access_path, prefix_rows)
@@ -1961,12 +2492,12 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     full_decision_path = tmp_path / "full-lru-decisions.jsonl"
     full_run_path = tmp_path / "full-lru-run.json"
     full_evaluation_path = tmp_path / "full-lru-evaluation.json"
-    write_jsonl(bounded_decision_path, list(baseline_replay.decision_rows))
-    write_json(bounded_run_path, baseline_run)
-    write_json(bounded_evaluation_path, baseline_evaluation)
-    write_jsonl(full_decision_path, list(full_baseline_replay.decision_rows))
-    write_json(full_run_path, full_baseline_run)
-    write_json(full_evaluation_path, full_baseline_evaluation)
+    write_jsonl(bounded_decision_path, bounded_window_rows)
+    write_json(bounded_run_path, bounded_window_run)
+    write_json(bounded_evaluation_path, bounded_window_evaluation)
+    write_jsonl(full_decision_path, full_window_rows)
+    write_json(full_run_path, full_window_run)
+    write_json(full_evaluation_path, full_window_evaluation)
     window_analysis, window_comparison = build_policy_window_reports(
         access_stream=prefix_access_path,
         access_manifest=prefix_access_manifest_path,
@@ -2007,7 +2538,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
             full_run_manifest=full_run_path,
             full_evaluation=full_evaluation_path,
         )
-    forged_full_evaluation = copy.deepcopy(full_baseline_evaluation)
+    forged_full_evaluation = copy.deepcopy(full_window_evaluation)
     forged_full_evaluation["metrics"]["overall"]["ordinary_hit_tokens"] += 2
     forged_full_evaluation["metrics"]["overall"]["ordinary_hit_rate"] = (
         forged_full_evaluation["metrics"]["overall"]["ordinary_hit_tokens"]
@@ -2080,9 +2611,43 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     )
     validate_policy_comparison(comparison)
     assert not comparison["gates"]["continuous_prefix_above_lru"]
-    assert not comparison["gates"]["heldout_trace"]
+    assert comparison["gates"]["heldout_trace"]
     assert not comparison["gates"]["primary_capacity_and_mode"]
+    assert not comparison["gates"][
+        "calibration_minimum_continuous_prefix_gain"
+    ]
     assert not comparison["gates"]["native_ab_qualified"]
+    assert not comparison["gates"]["logical_replay_candidate_eligible"]
+
+    parsed_calibration_compare = build_policy_replay_parser().parse_args(
+        [
+            "compare",
+            "--access",
+            "access.jsonl",
+            "--access-manifest",
+            "access.manifest.json",
+            "--cost-profile",
+            "cost-profile.json",
+            "--cost-samples",
+            "cost-samples.jsonl",
+            "--baseline-decision-trace",
+            "lru/decision-trace.jsonl",
+            "--baseline-run-manifest",
+            "lru/run-manifest.json",
+            "--candidate-decision-trace",
+            "pace/decision-trace.jsonl",
+            "--candidate-run-manifest",
+            "pace/run-manifest.json",
+            "--bounded-belady-decision-trace",
+            "belady/decision-trace.jsonl",
+            "--bounded-belady-run-manifest",
+            "belady/run-manifest.json",
+            "--output",
+            "comparison.json",
+        ]
+    )
+    assert parsed_calibration_compare.trace is None
+    assert parsed_calibration_compare.alpha_selection is None
 
     # Standard farthest-next-use Belady maximizes ordinary block hits, not its
     # own gap-free prefix metric.  Its ordinary-hit total is nevertheless a
@@ -2108,7 +2673,9 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         cost["avoided_recompute_us"] = avoided
         cost["cpu_load_us"] = loaded
         cost["net_prefix_saved_us"] = (
-            avoided - loaded - cost["decision_cpu_us"]
+            avoided
+            - loaded
+            - cost.get("decision_wall_us", cost["decision_cpu_us"])
         )
 
     set_ceiling_metrics(ceiling_baseline, ordinary=0, continuous=0)
@@ -2131,6 +2698,95 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         "continuous_prefix_hit_tokens_below_belady_ordinary_ceiling"
     ] == 1
 
+    calibration_gate_baseline = copy.deepcopy(ceiling_baseline)
+    calibration_gate_candidate = copy.deepcopy(ceiling_candidate)
+    calibration_gate_belady = copy.deepcopy(ceiling_belady)
+
+    def set_calibration_gate_metrics(report, *, ordinary, continuous):
+        overall = report["metrics"]["overall"]
+        overall.update(
+            eligible_prefix_tokens=400,
+            ordinary_hit_tokens=ordinary,
+            continuous_prefix_hit_tokens=continuous,
+            ordinary_hit_rate=ordinary / 400,
+            continuous_prefix_hit_rate=continuous / 400,
+        )
+        cost = report["metrics"]["cost"]
+        cost["avoided_recompute_us"] = (
+            continuous * cost["recompute_us_per_token"]
+        )
+        cost["cpu_load_us"] = continuous * cost["cpu_load_us_per_token"]
+        cost["net_prefix_saved_us"] = (
+            cost["avoided_recompute_us"]
+            - cost["cpu_load_us"]
+            - cost["decision_wall_us"]
+        )
+
+    set_calibration_gate_metrics(
+        calibration_gate_baseline,
+        ordinary=0,
+        continuous=0,
+    )
+    set_calibration_gate_metrics(
+        calibration_gate_candidate,
+        ordinary=1,
+        continuous=1,
+    )
+    set_calibration_gate_metrics(
+        calibration_gate_belady,
+        ordinary=2,
+        continuous=1,
+    )
+
+    def set_total_wall_p95(report, value):
+        timing = report["metrics"]["decision_timing"]
+        count = timing["count"]
+        timing.update(
+            scope="decision_total_wall",
+            sum_ns=value * count,
+            mean_ns=float(value),
+            p50_ns=float(value),
+            p95_ns=float(value),
+            p99_ns=float(value),
+        )
+        cost = report["metrics"]["cost"]
+        cost["decision_wall_us"] = timing["sum_ns"] / 1_000.0
+        cost["decision_timing_scope"] = timing["scope"]
+        cost["net_prefix_saved_us"] = (
+            cost["avoided_recompute_us"]
+            - cost["cpu_load_us"]
+            - cost["decision_wall_us"]
+        )
+
+    set_total_wall_p95(calibration_gate_baseline, 100)
+    set_total_wall_p95(calibration_gate_candidate, 290)
+    set_total_wall_p95(calibration_gate_belady, 100)
+    gate_2_9x = _compare_reconstructed_evaluations(
+        baseline=calibration_gate_baseline,
+        candidate=calibration_gate_candidate,
+        bounded_belady=calibration_gate_belady,
+        baseline_sha256=sha256_json(calibration_gate_baseline),
+        candidate_sha256=sha256_json(calibration_gate_candidate),
+        bounded_belady_sha256=sha256_json(calibration_gate_belady),
+        identity_match=True,
+        heldout_source_verified=False,
+    )
+    assert gate_2_9x["gates"]["calibration_minimum_continuous_prefix_gain"]
+    assert gate_2_9x["gates"]["candidate_total_wall_p95_within_lru_3x"]
+    set_total_wall_p95(calibration_gate_candidate, 310)
+    gate_3_1x = _compare_reconstructed_evaluations(
+        baseline=calibration_gate_baseline,
+        candidate=calibration_gate_candidate,
+        bounded_belady=calibration_gate_belady,
+        baseline_sha256=sha256_json(calibration_gate_baseline),
+        candidate_sha256=sha256_json(calibration_gate_candidate),
+        bounded_belady_sha256=sha256_json(calibration_gate_belady),
+        identity_match=True,
+        heldout_source_verified=False,
+    )
+    assert not gate_3_1x["gates"]["candidate_total_wall_p95_within_lru_3x"]
+    assert not gate_3_1x["gates"]["native_ab_qualified"]
+
     alpha_decisions = {}
     alpha_evaluations = {}
     alpha_runs = {}
@@ -2150,6 +2806,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         )
         alpha_rows = copy.deepcopy(list(alpha_replay.decision_rows))
         for row in alpha_rows:
+            row.pop("timing_ns")
             row["decision_cpu_ns"] = decision_cpu_ns
         alpha_decisions[alpha] = alpha_rows
         alpha_evaluations[alpha], alpha_runs[alpha] = evaluation_for(
@@ -2248,6 +2905,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     dirty_alpha_evaluations = copy.deepcopy(alpha_evaluations)
     dirty_alpha_evaluations[1]["qualification"].update(
         repository_clean=False,
+        logical_replay_candidate_eligible=False,
         native_candidate_eligible=False,
     )
     with pytest.raises(ContractError, match="unqualified"):
@@ -2734,6 +3392,9 @@ def test_runner_policy_identity_and_pair_request_ids_are_explicit_and_unique(
     lru_args = SimpleNamespace(connector_mode="saver-offload", ablation="no_ghost_ftrl")
     assert _effective_policy_mode(saver_args.connector_mode, None) == "saver"
     assert _effective_policy_mode(lru_args.connector_mode, "no_ghost_ftrl") == "lru"
+    assert _effective_policy_mode("saver-offload", None, "pace") == "pace"
+    with pytest.raises(ValueError, match="does not accept ablation"):
+        _effective_policy_mode("saver-offload", "no_admission", "pace")
     lru_config = _single_result_policy_config(lru_args)
     assert lru_config["effective_policy_mode"] == "lru"
     assert lru_config["ghost_clock_mode"] == "scheduler"
@@ -2798,6 +3459,36 @@ def test_runner_policy_identity_and_pair_request_ids_are_explicit_and_unique(
     )["kv_connector_extra_config"]
     assert server_config["ghost_clock_mode"] == "local_access"
     assert server_config["ghost_clock_ab"] is True
+    pace_server_command = _build_saver_server_command(
+        model="Qwen/Qwen3-4B",
+        model_path="/models/qwen",
+        served_model_name="qwen",
+        port=18911,
+        max_model_len=1024,
+        gpu_util=0.6,
+        max_num_seqs=2,
+        connector_mode="saver-offload",
+        lmcache_cpu_gb=1.0,
+        wsl=False,
+        saver_policy_mode="pace",
+    )
+    pace_server_config = __import__("json").loads(
+        pace_server_command[pace_server_command.index("--kv-transfer-config") + 1]
+    )["kv_connector_extra_config"]
+    assert pace_server_config["policy_mode"] == "pace"
+    pace_identity = _saver_policy_identity(
+        SimpleNamespace(
+            saver_policy_mode="pace",
+            saver_ghost_clock_mode="scheduler",
+            saver_ghost_clock_ab=False,
+            diagnostic=False,
+            saver_policy_pair=False,
+            saver_ghost_clock_pair=False,
+        ),
+        "saver-offload",
+    )
+    assert pace_identity["policy_mode"] == "pace"
+    assert pace_identity["ablation"] is None
     not_requested = _ghost_clock_ab_evidence(
         SimpleNamespace(
             saver_ghost_clock_mode="scheduler",

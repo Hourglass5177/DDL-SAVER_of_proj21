@@ -26,6 +26,24 @@ primary admission    CPU replacement     SSD backing/load gate
 - `SAVERAdvisoryCachePolicy` 只负责符合 vLLM `CachePolicy` 合同的 CPU 候选排序。ref count 非零或受保护 key 永远不进入候选集合。
 - `SAVERSSDSecondaryTier` 执行完整块原子发布、校验和 staged load；策略无权绕过这些数据门禁。
 
+当前生产接口接受四个规范化mode：
+
+| mode | CPU replacement | 发布状态 |
+|---|---|---|
+| `saver` | 既有八维评分 + Ghost引导的负熵正则乘法权重更新 | 默认兼容路径 |
+| `pace`（输入别名`ghost-pace`） | 压力条件化的recency/reuse-density/prefix-survival三专家 + 延迟Ghost损失 | 非默认候选 |
+| `lru` | 同数据面、准入和backing合同下的LRU候选顺序 | baseline |
+| `arc` | vLLM原生ARC路径 | 历史诊断基线 |
+
+底层与competition runner使用显式`--saver-policy-mode {saver,pace,lru}`传递并记录上述selector；
+`pace`不得由任何ablation推断。same-boundary/capacity-boundary等物理资格诊断独占确定性LRU，
+若同时传入selector必须拒绝，不能让artifact身份与实际server mode分离。
+
+`pace`不是把完整resident换一种方式扫描。adapter仍只接收LRU顺序的有界物理key窗口：上限
+为`max(64, 4*n)`，其中`n`是本次需要释放的物理key数；选择和临时空间均为`O(window)`。
+不同KV group数下，逻辑回放必须先按物理上限换算能容纳的完整逻辑块数，不能把“64”误写
+成永远有64个逻辑候选。
+
 ## 2. 信号合同
 
 `PolicySignals` 中观测不到的数值使用 `None`，不使用伪造的 `0`。`0` 只表示实际观测值为零。
@@ -62,6 +80,24 @@ primary admission    CPU replacement     SSD backing/load gate
 | `last_action` / `last_action_success` | 最近 store/load/evict/SSD store 动作及完成状态 | 可用 |
 
 策略必须显式处理 `None`。当前 load gate 在 APC 和成本不可用时保持正确性优先，允许已校验的外部块恢复；不得把未知重算成本当成 0 后错误拒绝全部 SSD load。重算画像通过请求`kv_transfer_params`携带`saver_recompute_cost_us`、`saver_recompute_tokens`和`saver_recompute_source`；duration和tokens必须有限且为正。正式goodput只接受同commit、同model、同context、native/no-APC低负载顺序cold prefill的中位数画像，功能门禁中实际token数不足的短target不得外推。SSD catalog逐块探测不做成本准入，完整prefix收集后才以聚合成本决策一次，避免固定margin被逐块重复放大。
+
+PACE的`reuse-density`以确认的`reuse_count`为主；首次access只是准入/存在证据，不是reuse。
+实现可用小权重的`max(0, access_count-1)`防御历史计数不完整，但不得再使用
+`max(access_count,reuse_count)`使显式reuse信号失效，也不得让失败insert增加reuse保护。
+
+`pace`选择压力由当前adapter已观测的CPU miss EWMA（`alpha=0.05`）和occupancy组成：miss
+churn占`0.85`，occupancy只作`0.15`下限，避免“只要发生replacement就永远等于1”的退化。
+生产侧任一预期KV group缺失即可确认一次逻辑miss；只有全部预期group均已观测resident才确认
+逻辑hit。请求结束时仍未闭合的group观测保持未知并单独计数，不能由第一个物理group代替完整
+逻辑块。
+若两者都不可用，学习器使用显式中性插值，原始信号仍保持`None`。逻辑回放的原始
+`PressureSnapshot`只能由决策前`resident_bytes/capacity_bytes`得到，策略再用已发生的逻辑
+hit/miss维护同式EWMA；它仍是顺序replacement压力代理，不包含active ref、并发请求、SSD
+队列或异步在飞任务，不能称为high-burst原生资源压力。
+诊断必须把中性`effective_pressure=0.5`与原始`pressure_available=false`同时记录，不能因
+学习器总能得到一个插值值就声称底层压力信号已经可用。
+PACE native reference replay必须从捕获的raw occupancy、miss EWMA和样本数重新计算同一
+effective pressure，并逐项核对availability；不得直接信任一个可手改的最终pressure数值。
 
 ## 3. 决策合同
 
@@ -125,7 +161,25 @@ primary admission    CPU replacement     SSD backing/load gate
     observation和`on_access` recall age；victim scoring、`recency_steps`和探索始终使用
     scheduler step。该模式只用于同提交A/B证伪历史机制，不得作为新生产策略发布。
 
-当前算法是 Ghost-guided、负熵正则的 multiplicative weights。除非后续给出与实现一致的目标函数和推导，比赛材料不应把它扩大表述为完整 FTRL-Proximal。
+`pace`另遵守以下反馈事务：
+
+1. 先在原`max(64,4*n)`物理候选窗口内按native content identity合并同一逻辑KV块的可见group，
+   对逻辑块只评分一次，再从选中逻辑组中精确返回`n`个原窗口物理key；不得扩窗、读取窗口外
+   resident对象或因group交错把每个物理key独立当成不同逻辑收益；
+2. victim选择只形成物理pending proposal，不创建Ghost、不更新专家；cache policy实际删除
+   本轮有效proposal中的首个物理key后，才把当次pressure和三个专家的归一化blame按逻辑content
+   写入最多512项的Ghost registry；同一逻辑淘汰的后续group不得重复登记；
+3. 进入下一次decision仍未应用的proposal必须丢弃；fallback、无proposal物理淘汰或未应用
+   proposal都不训练；
+4. 同一请求的全部预期KV group真实ready后，逻辑content才可产生一次延迟loss；按scheduler
+   step半衰期衰减，过旧recall记为censored，不把“长期没回来”反推为奖励；
+5. registry溢出、重复覆盖、recall和censored recall分别计数；
+6. 低/高压力各保存fast/slow两份常数规模权重，快速记忆追踪phase shift，慢速记忆和向先验
+   小幅回归防止一次热点永久主导；选择仍只遍历当前候选窗口。
+
+既有`saver`的准确公开名称是“Ghost引导的负熵正则乘法权重更新”；新`pace`是其压力条件化
+三专家改革候选。除非后续给出与实现一致的目标函数和推导，比赛材料都不得扩大表述为已经
+证明的完整FTRL-Proximal、LeCaR、CACHEUS或bandit regret保证。
 
 生产适配器默认关闭随机探索。专门策略实验若显式启用探索，必须先经过cold-start观察，
 且只能在有界高分候选窗口内选择；实验应固定随机seed并单独记录身份。不得把无界随机
@@ -154,6 +208,13 @@ run-scoped JSONL 至少包含。汇总consumer兼容可选的`event_count`并按
   `job_id/flight_generation`。physical-key账用于worker搬运/SSD子集和物理命中，
   logical-position账只用于prefix coverage，二者不可互推。缺失、重复、来源不一致、
   计数不闭合或malformed aggregate event令整点funnel无效；`prepared`不计GPU完成。
+
+PACE的`policy_feedback`和`policy_weight_update`必须携带`policy_mode=pace`；逻辑Ghost事件还须
+携带`ghost_feedback_scope=logical_content`和logical content identity。汇总中的
+`eviction_count`是兼容性的物理删除条数，不等于学习次数；真实提交分别由
+`policy_eviction_learner_commits`和`pace_logical_eviction_commits`计数。`ftrl_updates`只保留
+历史SAVER/未知旧工件的兼容含义，PACE乘法权重更新必须进入`pace_weight_updates`，不得公开称为
+FTRL更新。
 
 同步由 `ReqContext` 触发的 decision、access/reuse/ghost-hit、weight update、store fallback、load fallback、`backing_admission` 和 `sticky_store_upgrade` 必须原样记录非空 `request_id`。该字段只用于把稳定 trace request 关联到 phase；不得用 key、时间或“最近请求”推断。异步 SSD 完成/跳过/load result、eviction、urgent backing、feature summary 和 reset 没有唯一请求 owner，必须省略 `request_id` 并保持 aggregate-only；`unassigned_event_count` 因此不等同于失败。
 

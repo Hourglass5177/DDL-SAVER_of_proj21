@@ -1,6 +1,6 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-08-03。本文是唯一动态状态入口，只保存继续工作必需的事实。稳定架构见
+> 最后核对：2026-08-04。本文是唯一动态状态入口，只保存继续工作必需的事实。稳定架构见
 > `docs/`，详细证据见`docs/analysis/`，历史执行过程由Git保存。
 
 ## 1. 当前路由
@@ -18,19 +18,95 @@
 
 ### 当前唯一任务
 
-AI Agent工作流v2文档已经收口；当前冻结既有证据并等待用户指定第一个性能冲刺。在收到冲刺
-定义前不修改系统源码、不运行测试或实验。
+用户已书面指定第一个策略性能冲刺：实现并证伪“基于事务Ghost反馈的压力条件化Prefix专家
+混合”（暂称`ghost-pace`）。当前只允许策略层、policy replay adapter、直接合同、聚焦测试和
+必要遥测接线；不修改SSD、payload、allocator、ref、promotion或异步数据面。
+
+本地实现阶段已经完成：生产非默认mode规范化为`pace`（接受`ghost-pace`别名），离线policy
+ID为`ghost-pace.v1`；两侧共享三专家、压力EWMA、fast/slow乘法权重和事务Ghost原语。回放
+pressure/window/outcome/timing/eligibility合同及PACE native snapshot重现已闭合。聚焦验证为
+`35 passed`，全集collection仍严格`200`项，`compileall`、module boundaries、repository
+hygiene与`git diff --check`通过；没有运行
+任何性能点，所有上下文/吞吐/命中收益仍为`N/A`。详细见
+[实现与合同审计](analysis/2026-08-04-ghost-pace-implementation-and-contract-audit.md)。
+
+生产压力采样已按完整逻辑块修复：任一KV group缺失才可确认miss，全部预期group resident才
+确认hit，未闭合观测保持未知并计数；不再用首个物理group冒充逻辑命中状态。
+回放Ghost与access/reuse历史也已对齐生产ready事务：需求到达只暂存，只有事件/content匹配的
+成功逻辑hit/insert才提交历史并消费Ghost，失败insert两者都不学习；回放
+不可同义观测的`shared_prefix_degree`和`dependent_count`都保持未观测，不再填伪0或相邻次数。
+同理，回放`token_start`已对齐生产的首次观测稳定语义，owner完成状态`is_complete`保持未知，
+不再用“KV group齐全”冒充。
+
+底层与competition runner现已显式接受并记录`--saver-policy-mode pace`，默认仍为`saver`；PACE
+不通过`ablation`伪装，物理资格诊断继续独占确定性LRU且拒绝该selector。
+生产淘汰学习还要求“本轮有效proposal + 实际删除”同时成立；进入下一次decision仍未应用的
+proposal会被丢弃，策略异常/非法结果触发的LRU fallback以及任何无proposal物理淘汰都不写入
+Ghost或更新专家。
+多KV-group淘汰已改为只在原`max(64,4*n)`物理窗口内按native content分组评分，再精确返回
+`n`个物理key；不会因group在LRU顺序中交错而一次拆散多个不同逻辑块。PACE Ghost也以逻辑
+content为单位：同一次逻辑淘汰只登记一次，只有同一请求的全部预期group真实ready后才消费
+一次反馈。逻辑bounded replay仍缺少生产物理group的真实LRU交错顺序；单group固定点可精确
+投影，多group结果只能作完整逻辑块代理并保持native资格false，最终须由native snapshot及
+物理完整group reconciliation闭合。
+遥测已把物理删除、learner commit和权重算法分账：`eviction_count`继续表示物理删除兼容计数，
+新增`policy_eviction_learner_commits`与`pace_logical_eviction_commits`表示真实学习提交；PACE
+权重更新进入`pace_weight_updates`，不再被兼容字段`ftrl_updates`误称为FTRL。
+完整ready判断按`request/content`增量累计group index，单次回调平均`O(1)`；不扫描请求的全部
+ready key，状态在rollback/finish/reset边界清理。
+`reuse-density`已修复为由确认的`reuse_count`主导，仅对`access_count-1`保留0.10的健壮性项；
+首次access不再冒充reuse，因此高压scan/churn的一次性对象不会仅因被装入一次就获得热点保护。
+生产、replay和native snapshot共同绑定评分身份
+`pace.recency-reuse-prefix.v2.confirmed-reuse-primary`；旧公式不能用相同snapshot身份静默重放。
+
+Fast执行前预检新增并修复三项比较器缺陷：calibration不再被`heldout_trace`固定误杀、
+calibration CLI不再强制heldout专用参数、calibration/heldout CLI都会重新执行三方source
+decision semantics；PACE source重建也不再错误接收cost profile。原聚焦集合重跑为
+`35 passed`，对应`compileall`与`git diff --check`通过。
+
+性能回放仍未启动。云机启动后已恢复连接；RTX 4090空闲、数据盘余量约41 GB且没有活动
+policy replay/vLLM进程。云端常驻`proj21`停在旧commit且有历史未提交修改，必须原样保留，
+后续使用独立clean clone。剩余执行前阻塞是冻结cost profile绑定`02831a5c`，而当前run须绑定
+本轮clean checkpoint；即使两commit之间只有文档变更，也不能静默改写旧profile身份或把
+dirty代理冒充合格Fast结果。
+
+本次Fast冲刺冻结为：
+
+- **瓶颈**：生产victim学习器看不到资源压力，连续prefix价值只被间接建模，且victim与
+  store/backing/load学习相互割裂；
+- **项目最终指标顺序**：原生有效上下文扩展倍数、confirmed goodput/吞吐、物理连续prefix
+  命中，最后才是平均访问延迟；当前逻辑Fast不能证明前两项，只用连续prefix命中作筛选代理；
+- **本次Fast主要指标**：canonical calibration上的连续prefix命中率/命中tokens；
+- **固定点**：既有480×4096、suffix 128、output 32、high-burst、seed 42、455 blocks、
+  bounded物理key候选合同（`max(64, 4*n)`，再按KV group换算完整逻辑块）和同一cost profile；
+- **baseline**：同数据面、同候选合同的bounded LRU；
+- **最小值得继续的收益**：连续prefix命中率至少高`0.25`个百分点，且现有代理
+  `net_prefix_saved`严格高于LRU；
+- **guardrail**：允许用至多`3x` eviction-decision total-wall P95换取显著主指标收益；该逻辑
+  timing不含所有hit/access维护开销，完整策略成本留给原生吞吐/profiling；保持上述有界LRU物理
+  候选窗口、`O(window)`、事务化feedback、无未来/phase/scenario标签泄漏、缺失信号保持
+  `None`；
+- **证据边界**：逻辑回放只作Fast筛选，不宣称物理命中、有效上下文、TTFT/E2E、吞吐或
+  goodput收益。
 
 ### 下一步
 
-新的冲刺必须先写明瓶颈、固定点、baseline、主要指标、最小值得继续的收益和guardrail；冲刺
-范围内允许Fast固定点迭代，但heldout、原生策略A/B、goodput、容量搜索、完整消融和最终矩阵
-仍需分别书面Go。
+下一步先恢复云机连接并闭合当前代码身份的cost authority；在这两个前提成立前不启动回放。
+随后只运行一次上述Fast固定点的LRU、Ghost-PACE和bounded Belady source-first比较；不得
+运行heldout。只有达到最小收益并重复同一固定点仍成立，才冻结semantic SHA并申请heldout
+Go；heldout通过后，原生策略A/B、有效上下文容量边界和confirmed goodput搜索仍需分别书面
+Go。当前`Go`继续覆盖这个已登记固定点，但不授权为解决成本身份而擅自运行新的原生成本采样。
+正式native runner的PACE直选参数已经闭合；revision/content authority仍须在原生Go前补齐。
 
 ### 立即停止条件
 
-- 本轮出现源码、测试或实验工件修改；
-- 未指定性能冲刺就运行原生A/B或任何性能搜索；
+- 修改超出策略、replay、直接合同、聚焦测试和必要信号接线的范围；
+- Fast固定点未达到`+0.25 pp`连续prefix或代理净节省不严格高于LRU；
+- eviction-decision total-wall P95超过LRU的`3x`，或状态/选择复杂度超出`O(window)`；在
+  `1–3x`范围内不得
+  仅因变慢否决能显著提高上下文/吞吐/连续prefix命中的候选；
+- 收益只来自未来信息、phase/scenario标签、窗口外逐对象状态或非事务feedback；
+- 未取得专项Go就运行heldout、原生A/B、goodput、容量搜索、完整消融或最终矩阵；
 - 把逻辑回放、成本代理、connectivity或diagnostic写成原生GPU/TTFT/E2E/goodput收益；
 - 删除未完成摘要/SHA闭合或仍是唯一权威的工件；
 - 身份、trace、tokenizer、geometry、容量、成本或公平A/B条件不一致。
@@ -39,8 +115,9 @@ AI Agent工作流v2文档已经收口；当前冻结既有证据并等待用户�
 
 - 工作流v2修改起点：`gzy=develop=origin/gzy=origin/develop=`
   `394fcdff171cae5cf182476964def540ace60c24`，起点工作树clean；
-- 最新实验代码状态仍为`02831a5c4eb45b0588a2a0d785e651bfc40ad353`；其后的提交只更新证据
-  和文档，没有改变回放或生产代码；
+- 本轮策略改革以本地`gzy@d2c89d79b3586bfb496be5e4bf27c8a1ba2e4f4b`为实现起点；策略、
+  回放、runner、聚焦测试和直接合同由当前checkpoint统一承载，不得把`02831a5c`继续当成
+  当前代码身份；实际commit始终由Git命令核实，不在同一commit内自指预写；
 - ARC-LRU v2实现为`10abfc6`，Stage 1为`b796456`，Stage 0为`72a8230`；
 - 本地`AGENTS.md`和`CLAUDE.md`必须逐字一致并由`.gitignore`排除。
 
@@ -97,6 +174,7 @@ v2 bounded相对LRU只多`640`个连续命中tokens，选择elapsed多`4.8325 s`
 仍未完成：
 
 - current-SAVER native reference snapshot及逐decision 100%重现；
+- PACE生产active-request sharing信号的原生收益，以及逻辑回放未覆盖的全access策略开销；
 - 新候选同时在calibration和固定heldout超过LRU；
 - 新策略原生A/B；
 - 正式KV物理命中、平均访问延迟、有效上下文、SLO goodput和系统开销；

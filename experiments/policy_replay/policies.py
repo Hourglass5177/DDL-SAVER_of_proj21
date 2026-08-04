@@ -13,6 +13,17 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
+from src.saver.scoring.pace_learner import (
+    PACE_MISS_EWMA_ALPHA,
+    PACE_SCORING_CONTRACT,
+    PACECandidate,
+    PACEGhostTracker,
+    PressureAdaptiveExpertWeights,
+    rank_candidates,
+    pace_effective_pressure,
+    select_required,
+)
+
 from .contracts import sha256_json, validate_cost_profile
 from .replay import (
     EvictionContext,
@@ -1806,6 +1817,294 @@ class PrefixDensityPolicy:
                     self._insert_resident_metadata(event)
 
 
+@dataclass(frozen=True)
+class _PACEProjection:
+    event_seq: int
+    selected: tuple[str, ...]
+    pressure: float
+    expert_blame: Mapping[str, Mapping[str, float]]
+
+
+class GhostPACEPolicy:
+    """Pressure-adaptive continuous-prefix experts with delayed Ghost loss.
+
+    Only past accesses, the current safe pressure snapshot, and the supplied
+    candidate window are decision inputs.  Selection stages a projection;
+    successful logical eviction feedback is the sole operation that creates a
+    Ghost entry.  Absence of a recall is censored and never treated as reward.
+    """
+
+    policy_id = "ghost-pace.v1"
+    is_oracle_policy = False
+    fail_closed = False
+
+    def __init__(self, *, max_history: int = 65_536) -> None:
+        if max_history <= 0:
+            raise ValueError("max_history must be positive")
+        self._max_history = int(max_history)
+        self._learner = PressureAdaptiveExpertWeights()
+        self._ghosts = PACEGhostTracker()
+        self._history: OrderedDict[str, tuple[int, int, int, int, int]] = (
+            OrderedDict()
+        )
+        self._history_fingerprint = 0
+        self._pending_projection: _PACEProjection | None = None
+        self._pending_access_event: PolicyAccessEvent | None = None
+        self._last_feedback: Mapping[str, Any] | None = None
+        self._recent_miss_pressure: float | None = None
+        self._pressure_samples = 0
+        self._last_pressure_event_seq = -1
+
+    @property
+    def policy_config(self) -> Mapping[str, bool | float | int | str]:
+        return MappingProxyType(
+            {
+                "algorithm": (
+                    "pressure_conditioned_negative_entropy_"
+                    "multiplicative_weights"
+                ),
+                "candidate_scope": "current_replay_window_only",
+                "physical_grouping": "complete_logical_projection",
+                "scoring_contract": PACE_SCORING_CONTRACT,
+                "feedback": "successful_eviction_then_delayed_ghost_recall",
+                "pressure": (
+                    "observed_miss_ewma_0.05_with_cpu_occupancy_floor_0.15"
+                ),
+                "shared_prefix_degree": "unobserved_in_logical_replay",
+                "dependent_count": "unobserved_in_logical_replay",
+                "is_complete": "unobserved_in_logical_replay",
+                "max_history": self._max_history,
+                "policy_version": "v1",
+            }
+        )
+
+    @staticmethod
+    def _history_entry_fingerprint(
+        content_id: str,
+        values: tuple[int, int, int, int, int],
+    ) -> int:
+        return int(sha256_json(["pace-history", content_id, *values]), 16)
+
+    def _record_history(self, event: PolicyAccessEvent) -> None:
+        content_id = event.logical_content_id
+        previous = self._history.pop(content_id, None)
+        if previous is None:
+            access_count = 0
+        else:
+            self._history_fingerprint ^= self._history_entry_fingerprint(
+                content_id, previous
+            )
+            access_count = previous[0]
+        current = (
+            access_count + 1,
+            event.event_seq,
+            event.token_start if previous is None else previous[2],
+            event.token_count,
+            event.logical_bytes,
+        )
+        self._history[content_id] = current
+        self._history_fingerprint ^= self._history_entry_fingerprint(
+            content_id, current
+        )
+        while len(self._history) > self._max_history:
+            evicted_id, evicted_values = self._history.popitem(last=False)
+            self._history_fingerprint ^= self._history_entry_fingerprint(
+                evicted_id, evicted_values
+            )
+
+    def _observe_pressure(self, event_seq: int, *, missed: bool) -> None:
+        if event_seq == self._last_pressure_event_seq:
+            return
+        sample = float(bool(missed))
+        current = self._recent_miss_pressure
+        self._recent_miss_pressure = (
+            sample
+            if current is None
+            else (1.0 - PACE_MISS_EWMA_ALPHA) * current
+            + PACE_MISS_EWMA_ALPHA * sample
+        )
+        self._pressure_samples += 1
+        self._last_pressure_event_seq = event_seq
+
+    def on_access(self, event: PolicyAccessEvent) -> None:
+        # Logical demand is not yet a successful reuse.  Production consumes a
+        # Ghost and increments access history only after the block is genuinely
+        # ready; replay mirrors that boundary in successful hit/insert feedback.
+        self._pending_access_event = event
+
+    def _apply_ghost_recall(self, content_id: str, *, event_seq: int) -> None:
+        recall = self._ghosts.recall(
+            content_id,
+            current_step=event_seq,
+        )
+        if recall is not None:
+            updated = self._learner.update(
+                recall["expert_blame"],
+                pressure=float(recall["pressure"]),
+                feedback_weight=float(recall["feedback_weight"]),
+            )
+            self._last_feedback = {
+                "age_steps": int(recall["age_steps"]),
+                "censored": bool(recall["censored"]),
+                "feedback_weight": float(recall["feedback_weight"]),
+                "learner_updated": bool(updated),
+            }
+
+    def _candidate(
+        self,
+        candidate: ResidentCandidate,
+        *,
+        event_seq: int,
+    ) -> PACECandidate:
+        history = self._history.get(candidate.logical_content_id)
+        token_start = history[2] if history is not None else 0
+        history_access_count = history[0] if history is not None else 0
+        return PACECandidate(
+            key=candidate.logical_content_id,
+            logical_bytes=candidate.logical_bytes,
+            token_start=token_start,
+            token_count=candidate.token_count,
+            age_steps=max(0, event_seq - candidate.last_access_event_seq),
+            access_count=max(candidate.access_count, history_access_count),
+            reuse_count=max(0, history_access_count - 1),
+            shared_prefix_degree=None,
+            dependent_count=None,
+            is_complete=None,
+        )
+
+    def select_victims(self, context: EvictionContext) -> VictimDecision:
+        self._pending_projection = None
+        if not context.candidates:
+            raise ReplayError("Ghost-PACE received an empty candidate window")
+        self._observe_pressure(context.event_seq, missed=True)
+        cpu_pressure = (
+            context.pressure_snapshot.cpu_pressure
+            if context.pressure_snapshot is not None
+            else None
+        )
+        pressure = pace_effective_pressure(
+            cpu_pressure,
+            self._recent_miss_pressure,
+        )
+        candidates = [
+            self._candidate(candidate, event_seq=context.event_seq)
+            for candidate in context.candidates
+        ]
+        ranking = rank_candidates(
+            candidates,
+            pressure=pressure,
+            learner=self._learner,
+        )
+        selected = tuple(
+            select_required(
+                candidates,
+                ranking,
+                required_free_bytes=context.required_free_bytes,
+            )
+        )
+        if not selected:
+            raise ReplayError("Ghost-PACE could not release the required bytes")
+        self._pending_projection = _PACEProjection(
+            event_seq=context.event_seq,
+            selected=selected,
+            pressure=ranking.pressure,
+            expert_blame={
+                content_id: dict(ranking.expert_blame[content_id])
+                for content_id in selected
+            },
+        )
+        state = {
+            "algorithm": self.policy_config["algorithm"],
+            "pressure": ranking.pressure,
+            "pressure_components": {
+                "cpu_pressure": cpu_pressure,
+                "recent_miss_ewma": self._recent_miss_pressure,
+                "sample_count": self._pressure_samples,
+            },
+            "weights": dict(ranking.weights),
+            "history_entry_count": len(self._history),
+            "history_fingerprint_xor_sha256": (
+                f"{self._history_fingerprint:064x}"
+            ),
+            "dependent_count_available": False,
+            "shared_prefix_degree_available": False,
+            "is_complete_available": False,
+            "ghost": {
+                "entry_count": len(self._ghosts.evicted_registry),
+                "total_evictions": self._ghosts.total_evictions,
+                "total_recalls": self._ghosts.total_recalls,
+                "censored_recalls": self._ghosts.censored_recalls,
+                "registry_overflow_evictions": (
+                    self._ghosts.registry_overflow_evictions
+                ),
+            },
+            "last_feedback": self._last_feedback,
+            "selected": list(selected),
+        }
+        reason = "ghost_pace_pressure_prefix_experts"
+        if context.candidate_window_truncated:
+            reason += "_bounded"
+        return VictimDecision(
+            selected,
+            candidate_scores={
+                content_id: ranking.combined_evictability[content_id]
+                for content_id in ranking.combined_evictability
+            },
+            reason=reason,
+            policy_state_digest=_state_digest(state),
+        )
+
+    def on_feedback(self, feedback: ReplayFeedback) -> None:
+        if not feedback.success:
+            self._pending_projection = None
+            if feedback.action in {"hit", "miss_insert"}:
+                self._pending_access_event = None
+                self._observe_pressure(
+                    feedback.event_seq,
+                    missed=feedback.action == "miss_insert",
+                )
+            return
+        if feedback.action == "evict":
+            projection = self._pending_projection
+            if (
+                projection is not None
+                and projection.event_seq == feedback.event_seq
+                and feedback.fallback_reason is None
+                and projection.selected == feedback.logical_content_ids
+                and feedback.outcome == "logical_applied"
+            ):
+                for content_id in feedback.logical_content_ids:
+                    self._ghosts.record_eviction(
+                        content_id,
+                        pressure=projection.pressure,
+                        expert_blame=projection.expert_blame[content_id],
+                        observation_step=feedback.event_seq,
+                    )
+            self._pending_projection = None
+            return
+        if feedback.action in {"hit", "miss_insert"}:
+            pending_access = self._pending_access_event
+            self._pending_access_event = None
+            if (
+                pending_access is None
+                or pending_access.event_seq != feedback.event_seq
+                or feedback.logical_content_ids
+                != (pending_access.logical_content_id,)
+            ):
+                return
+            self._record_history(pending_access)
+            for content_id in feedback.logical_content_ids:
+                self._apply_ghost_recall(
+                    content_id,
+                    event_seq=feedback.event_seq,
+                )
+            self._observe_pressure(
+                feedback.event_seq,
+                missed=feedback.action == "miss_insert",
+            )
+            return
+
+
 def create_policy(
     policy_name: str,
     *,
@@ -1818,6 +2117,7 @@ def create_policy(
     | ARCLRUWindowPolicy
     | ValueDensityPolicy
     | PrefixDensityPolicy
+    | GhostPACEPolicy
 ):
     """Construct one non-oracle offline policy by stable name."""
 
@@ -1850,12 +2150,17 @@ def create_policy(
             expected_model=expected_model,
             alpha=alpha,
         )
+    if policy_name in {"pace", "ghost-pace", "ghost-pace.v1"}:
+        if cost_profile is not None:
+            raise ReplayError("Ghost-PACE does not accept a cost profile")
+        return GhostPACEPolicy()
     raise ReplayError(f"unsupported offline policy: {policy_name}")
 
 
 __all__ = [
     "ARCLRUWindowPolicy",
     "ByteAwareARCPolicy",
+    "GhostPACEPolicy",
     "PrefixDensityPolicy",
     "SIEVEPolicy",
     "ValueDensityPolicy",

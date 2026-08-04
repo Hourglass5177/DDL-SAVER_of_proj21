@@ -337,7 +337,11 @@ _ACCESS_ALLOWED = set(_ACCESS_REQUIRED)
 _ORACLE_REQUIRED = set(JSON_SCHEMAS[ORACLE_LABELS_SCHEMA_VERSION]["required"])
 _ORACLE_ALLOWED = set(_ORACLE_REQUIRED)
 _DECISION_REQUIRED = set(JSON_SCHEMAS[DECISION_TRACE_SCHEMA_VERSION]["required"])
-_DECISION_ALLOWED = set(_DECISION_REQUIRED)
+_DECISION_ALLOWED = _DECISION_REQUIRED | {
+    "pressure_snapshot",
+    "candidate_window_contract",
+    "timing_ns",
+}
 
 # Any occurrence of these keys in an online-access record is a future-data leak.
 _ORACLE_FIELD_NAMES = frozenset(
@@ -815,6 +819,179 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
             raise ContractError(
                 "decision candidate window truncation flag is inconsistent"
             )
+        if "pressure_snapshot" in row:
+            pressure = _require_object(
+                row["pressure_snapshot"],
+                "decision pressure_snapshot",
+            )
+            pressure_fields = {
+                "cpu_pressure",
+                "ssd_pressure",
+                "pending_ssd_jobs",
+                "pending_ssd_read_jobs",
+                "pending_ssd_write_jobs",
+                "pending_ssd_write_bytes",
+                "max_pending_ssd_write_jobs",
+                "max_pending_ssd_write_bytes",
+                "resident_bytes",
+                "capacity_bytes",
+                "source",
+                "scope",
+            }
+            if set(pressure) != pressure_fields:
+                raise ContractError("decision pressure_snapshot has invalid fields")
+            resident_bytes = _require_int(
+                pressure["resident_bytes"],
+                "decision pressure resident_bytes",
+            )
+            capacity_bytes = _require_int(
+                pressure["capacity_bytes"],
+                "decision pressure capacity_bytes",
+                minimum=1,
+            )
+            cpu_pressure = _require_number_or_none(
+                pressure["cpu_pressure"],
+                "decision pressure cpu_pressure",
+            )
+            if (
+                cpu_pressure is None
+                or not math.isfinite(float(cpu_pressure))
+                or not math.isclose(
+                    float(cpu_pressure),
+                    resident_bytes / capacity_bytes,
+                    rel_tol=1e-12,
+                    abs_tol=1e-12,
+                )
+            ):
+                raise ContractError(
+                    "decision cpu pressure must equal resident_bytes/capacity_bytes"
+                )
+            unknown_fields = pressure_fields - {
+                "cpu_pressure",
+                "resident_bytes",
+                "capacity_bytes",
+                "source",
+                "scope",
+            }
+            if row["replay_mode"] in {
+                "logical_full_resident",
+                "logical_production_bounded",
+            } and any(pressure[field] is not None for field in unknown_fields):
+                raise ContractError(
+                    "logical replay pressure_snapshot must keep non-CPU pressure unknown"
+                )
+            if (
+                pressure["source"]
+                != "logical_resident_bytes_over_capacity_bytes"
+                or pressure["scope"]
+                != "decision_pre_insert_logical_resident"
+            ):
+                raise ContractError(
+                    "logical replay pressure_snapshot source/scope is invalid"
+                )
+        if "candidate_window_contract" in row:
+            window_contract = _require_object(
+                row["candidate_window_contract"],
+                "decision candidate_window_contract",
+            )
+            window_fields = {
+                "candidate_window_unit",
+                "physical_candidate_limit",
+                "logical_candidate_limit",
+                "kv_group_count",
+                "requested_physical_victims",
+                "selection_rule",
+                "scope",
+            }
+            if set(window_contract) != window_fields:
+                raise ContractError(
+                    "decision candidate_window_contract has invalid fields"
+                )
+            if window_contract["candidate_window_unit"] != "physical_key":
+                raise ContractError(
+                    "decision candidate window unit must be physical_key"
+                )
+            physical_limit = _require_int(
+                window_contract["physical_candidate_limit"],
+                "decision physical candidate limit",
+                minimum=1,
+            )
+            logical_limit = _require_int(
+                window_contract["logical_candidate_limit"],
+                "decision logical candidate limit",
+                minimum=1,
+            )
+            group_count = _require_int(
+                window_contract["kv_group_count"],
+                "decision KV group count",
+                minimum=1,
+            )
+            requested = _require_int(
+                window_contract["requested_physical_victims"],
+                "decision requested physical victims",
+                minimum=1,
+            )
+            if logical_limit != physical_limit // group_count:
+                raise ContractError(
+                    "decision logical candidate limit does not match physical units"
+                )
+            if any(
+                len(candidate["expected_group_indices"]) != group_count
+                for candidate in candidate_rows
+            ):
+                raise ContractError(
+                    "decision candidate KV groups differ from window contract"
+                )
+            row_bytes_values = {
+                candidate["logical_bytes"] // group_count
+                for candidate in candidate_rows
+                if candidate["logical_bytes"] % group_count == 0
+            }
+            if (
+                len(row_bytes_values) != 1
+                or any(
+                    candidate["logical_bytes"] % group_count != 0
+                    for candidate in candidate_rows
+                )
+            ):
+                raise ContractError(
+                    "decision candidate bytes do not share frozen physical rows"
+                )
+            row_bytes = next(iter(row_bytes_values))
+            expected_requested = math.ceil(row["required_free_bytes"] / row_bytes)
+            if requested != expected_requested:
+                raise ContractError(
+                    "decision requested physical victims differ from required bytes"
+                )
+            if row["replay_mode"] == "logical_production_bounded":
+                if (
+                    physical_limit != max(64, 4 * requested)
+                    or window_contract["selection_rule"]
+                    != "max(64,4*n)_physical_then_complete_logical_groups"
+                ):
+                    raise ContractError(
+                        "bounded decision candidate window contract is inconsistent"
+                    )
+            elif row["replay_mode"] == "logical_full_resident":
+                if (
+                    physical_limit != eligible_candidate_count * group_count
+                    or logical_limit != eligible_candidate_count
+                    or window_contract["selection_rule"]
+                    != "all_safe_logical_residents"
+                ):
+                    raise ContractError(
+                        "full-resident decision candidate window contract is inconsistent"
+                    )
+            _require_string(
+                window_contract["scope"],
+                "decision candidate window scope",
+            )
+            if window_contract["scope"] != "logical_replay_complete_kv_groups":
+                raise ContractError("decision candidate window scope is invalid")
+            if len(ids) != min(eligible_candidate_count, logical_limit):
+                raise ContractError(
+                    "decision candidate count differs from logical window limit"
+                )
         if not isinstance(row["candidate_scores"], dict):
             raise ContractError("decision candidate_scores must be an object")
         if not set(row["candidate_scores"]).issubset(ids):
@@ -835,6 +1012,37 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
         if row["policy_state_digest"] is not None:
             _require_string(row["policy_state_digest"], "decision policy_state_digest")
         _require_int(row["decision_cpu_ns"], "decision decision_cpu_ns", minimum=0)
+        if "timing_ns" in row:
+            timing = _require_object(row["timing_ns"], "decision timing_ns")
+            timing_fields = {
+                "context_build_wall_ns",
+                "select_wall_ns",
+                "apply_wall_ns",
+                "eviction_feedback_wall_ns",
+                "decision_total_wall_ns",
+            }
+            if set(timing) != timing_fields:
+                raise ContractError("decision timing_ns has invalid fields")
+            normalized_timing = {
+                field: _require_int(
+                    timing[field],
+                    f"decision timing {field}",
+                )
+                for field in timing_fields
+            }
+            if normalized_timing["select_wall_ns"] != row["decision_cpu_ns"]:
+                raise ContractError(
+                    "decision_cpu_ns must equal timing select_wall_ns"
+                )
+            components = sum(
+                normalized_timing[field]
+                for field in timing_fields
+                if field != "decision_total_wall_ns"
+            )
+            if normalized_timing["decision_total_wall_ns"] < components:
+                raise ContractError(
+                    "decision total wall timing is smaller than its components"
+                )
 
 
 def validate_cost_profile(profile: Mapping[str, Any]) -> None:
@@ -1096,7 +1304,7 @@ def validate_policy_evaluation(report: Mapping[str, Any]) -> None:
     )
     _assert_no_oracle_fields(policy_config, "policy evaluation identity policy_config")
     metrics = _require_object(report["metrics"], "policy evaluation metrics")
-    if set(metrics) != {
+    legacy_metric_fields = {
         "overall",
         "by_phase",
         "by_scenario",
@@ -1104,7 +1312,9 @@ def validate_policy_evaluation(report: Mapping[str, Any]) -> None:
         "fallback_count",
         "truncated_decision_count",
         "cost",
-    }:
+    }
+    current_metric_fields = legacy_metric_fields | {"decision_timing"}
+    if set(metrics) not in {frozenset(legacy_metric_fields), frozenset(current_metric_fields)}:
         raise ContractError("policy evaluation metrics have invalid fields")
     _validate_policy_segment(metrics["overall"], "policy evaluation overall")
     for dimension in ("by_phase", "by_scenario"):
@@ -1123,13 +1333,73 @@ def validate_policy_evaluation(report: Mapping[str, Any]) -> None:
             raise ContractError("policy evaluation decision quantiles must be null iff empty")
         if value is not None and (not math.isfinite(float(value)) or value < 0):
             raise ContractError("policy evaluation decision timing must be finite and non-negative")
+    effective_timing = decision_cpu
+    if "decision_timing" in metrics:
+        decision_timing = _require_object(
+            metrics["decision_timing"],
+            "policy evaluation decision_timing",
+        )
+        if set(decision_timing) != {
+            "scope",
+            "count",
+            "sum_ns",
+            "mean_ns",
+            "p50_ns",
+            "p95_ns",
+            "p99_ns",
+        }:
+            raise ContractError("policy evaluation decision_timing has invalid fields")
+        if decision_timing["scope"] not in {
+            "decision_total_wall",
+            "select_wall_legacy_fallback",
+            "mixed_total_wall_with_select_wall_legacy_fallback",
+        }:
+            raise ContractError("policy evaluation decision_timing scope is invalid")
+        timing_count = _require_int(
+            decision_timing["count"],
+            "policy evaluation decision_timing count",
+        )
+        timing_sum = _require_int(
+            decision_timing["sum_ns"],
+            "policy evaluation decision_timing sum_ns",
+        )
+        for field in ("mean_ns", "p50_ns", "p95_ns", "p99_ns"):
+            value = _require_number_or_none(
+                decision_timing[field],
+                f"policy evaluation decision_timing {field}",
+            )
+            if (timing_count == 0) != (value is None):
+                raise ContractError(
+                    "policy evaluation total-wall quantiles must be null iff empty"
+                )
+            if value is not None and (
+                not math.isfinite(float(value)) or value < 0
+            ):
+                raise ContractError(
+                    "policy evaluation total-wall timing must be finite and non-negative"
+                )
+        expected_timing_mean = timing_sum / timing_count if timing_count else None
+        if (
+            (expected_timing_mean is None) != (decision_timing["mean_ns"] is None)
+            or expected_timing_mean is not None
+            and not math.isclose(
+                float(decision_timing["mean_ns"]),
+                expected_timing_mean,
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
+        ):
+            raise ContractError("policy evaluation decision total-wall mean does not close")
+        if timing_count != count:
+            raise ContractError("policy evaluation decision timing counts differ")
+        effective_timing = decision_timing
     _require_int(metrics["fallback_count"], "policy evaluation fallback_count")
     _require_int(
         metrics["truncated_decision_count"],
         "policy evaluation truncated_decision_count",
     )
     cost = _require_object(metrics["cost"], "policy evaluation cost")
-    if set(cost) != {
+    legacy_cost_fields = {
         "available",
         "recompute_us_per_token",
         "cpu_load_us_per_token",
@@ -1137,8 +1407,22 @@ def validate_policy_evaluation(report: Mapping[str, Any]) -> None:
         "cpu_load_us",
         "decision_cpu_us",
         "net_prefix_saved_us",
+    }
+    current_cost_fields = legacy_cost_fields | {
+        "decision_wall_us",
+        "decision_timing_scope",
+    }
+    scoped_cost_fields = current_cost_fields | {"scope"}
+    if set(cost) not in {
+        frozenset(legacy_cost_fields),
+        frozenset(current_cost_fields),
+        frozenset(scoped_cost_fields),
     }:
         raise ContractError("policy evaluation cost has invalid fields")
+    if "scope" in cost and cost["scope"] != (
+        "logical_replay_proxy_not_native_performance"
+    ):
+        raise ContractError("policy evaluation cost scope is invalid")
     available = _require_bool(cost["available"], "policy evaluation cost available")
     for field in (
         "recompute_us_per_token",
@@ -1165,6 +1449,28 @@ def validate_policy_evaluation(report: Mapping[str, Any]) -> None:
         )
     ):
         raise ContractError("policy evaluation decision_cpu_us must be non-negative")
+    decision_penalty_us = float(decision_cpu_us)
+    if "decision_wall_us" in cost:
+        decision_wall_us = _require_number_or_none(
+            cost["decision_wall_us"],
+            "policy evaluation cost decision_wall_us",
+        )
+        if (
+            decision_wall_us is None
+            or decision_wall_us < 0
+            or not math.isclose(
+                float(decision_wall_us),
+                float(effective_timing["sum_ns"]) / 1_000.0,
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            )
+            or cost["decision_timing_scope"] != effective_timing.get(
+                "scope",
+                "select_wall_legacy_fallback",
+            )
+        ):
+            raise ContractError("policy evaluation decision wall cost is inconsistent")
+        decision_penalty_us = float(decision_wall_us)
     expected_mean = (
         float(decision_cpu["sum_ns"]) / count if count else None
     )
@@ -1202,19 +1508,26 @@ def validate_policy_evaluation(report: Mapping[str, Any]) -> None:
             float(cost["net_prefix_saved_us"]),
             expected_avoided
             - expected_cpu_load
-            - float(decision_cpu_us),
+            - decision_penalty_us,
             rel_tol=1e-12,
             abs_tol=1e-12,
         ):
             raise ContractError("policy evaluation cost arithmetic does not close")
     qualification = _require_object(report["qualification"], "policy evaluation qualification")
-    if set(qualification) != {
+    legacy_qualification_fields = {
         "oracle_policy",
         "repository_clean",
         "fallback_free",
         "cost_available",
         "semantic_stable",
         "native_candidate_eligible",
+    }
+    current_qualification_fields = legacy_qualification_fields | {
+        "logical_replay_candidate_eligible"
+    }
+    if set(qualification) not in {
+        frozenset(legacy_qualification_fields),
+        frozenset(current_qualification_fields),
     }:
         raise ContractError("policy evaluation qualification has invalid fields")
     for field in qualification:
@@ -1230,8 +1543,15 @@ def validate_policy_evaluation(report: Mapping[str, Any]) -> None:
         and qualification["cost_available"]
         and qualification["semantic_stable"]
     )
-    if qualification["native_candidate_eligible"] != expected_eligible:
-        raise ContractError("policy evaluation native eligibility is inconsistent")
+    if (
+        "logical_replay_candidate_eligible" in qualification
+        and qualification["logical_replay_candidate_eligible"] != expected_eligible
+    ):
+        raise ContractError("policy evaluation logical replay eligibility is inconsistent")
+    if qualification["native_candidate_eligible"]:
+        raise ContractError(
+            "policy evaluation cannot claim native eligibility without native completion"
+        )
 
 
 def validate_policy_comparison(report: Mapping[str, Any]) -> None:
@@ -1240,21 +1560,45 @@ def validate_policy_comparison(report: Mapping[str, Any]) -> None:
     required = set(JSON_SCHEMAS[POLICY_COMPARISON_SCHEMA_VERSION]["required"])
     _assert_exact_keys(report, required=required, allowed=required, label="policy comparison")
     identity = _require_object(report["identity"], "policy comparison identity")
-    if set(identity) != {
+    legacy_identity_fields = {
         "baseline_evaluation_sha256",
         "candidate_evaluation_sha256",
         "bounded_belady_evaluation_sha256",
+    }
+    current_identity_fields = legacy_identity_fields | {"gate_contract"}
+    if set(identity) not in {
+        frozenset(legacy_identity_fields),
+        frozenset(current_identity_fields),
     }:
         raise ContractError("policy comparison identity has invalid fields")
-    for field in identity:
+    for field in legacy_identity_fields:
         _require_sha256(identity[field], f"policy comparison identity {field}")
+    if "gate_contract" in identity:
+        gate_contract = _require_object(
+            identity["gate_contract"],
+            "policy comparison gate_contract",
+        )
+        if gate_contract != {
+            "continuous_prefix_gain_min_pp": 0.25,
+            "candidate_total_wall_p95_max_lru_ratio": 3.0,
+            "scope": "frozen_calibration_thresholds_consumed_unchanged_by_heldout",
+        }:
+            raise ContractError("policy comparison gate contract is not frozen")
     deltas = _require_object(report["deltas"], "policy comparison deltas")
-    if set(deltas) != {
+    legacy_delta_fields = {
         "ordinary_hit_tokens_vs_lru",
         "continuous_prefix_hit_tokens_vs_lru",
         "continuous_prefix_hit_tokens_below_belady_ordinary_ceiling",
         "decision_cpu_us_vs_lru",
         "net_prefix_saved_us_vs_lru",
+    }
+    current_delta_fields = legacy_delta_fields | {
+        "decision_total_wall_us_vs_lru",
+        "continuous_prefix_hit_rate_pp_vs_lru",
+    }
+    if set(deltas) not in {
+        frozenset(legacy_delta_fields),
+        frozenset(current_delta_fields),
     }:
         raise ContractError("policy comparison deltas have invalid fields")
     for field, value in deltas.items():
@@ -1262,7 +1606,7 @@ def validate_policy_comparison(report: Mapping[str, Any]) -> None:
         if number is not None and not math.isfinite(float(number)):
             raise ContractError("policy comparison deltas must be finite")
     gates = _require_object(report["gates"], "policy comparison gates")
-    expected_gates = {
+    legacy_gates = {
         "identity_match",
         "heldout_trace",
         "primary_capacity_and_mode",
@@ -1276,15 +1620,29 @@ def validate_policy_comparison(report: Mapping[str, Any]) -> None:
         "does_not_exceed_bounded_belady_ordinary_ceiling",
         "native_ab_qualified",
     }
-    if set(gates) != expected_gates:
+    current_gates = legacy_gates | {
+        "calibration_minimum_continuous_prefix_gain",
+        "candidate_total_wall_p95_within_lru_3x",
+        "logical_replay_candidate_eligible",
+    }
+    if set(gates) not in {frozenset(legacy_gates), frozenset(current_gates)}:
         raise ContractError("policy comparison gates have invalid fields")
     for field in gates:
         _require_bool(gates[field], f"policy comparison gate {field}")
-    expected_qualified = all(
-        gates[field] for field in expected_gates - {"native_ab_qualified"}
-    )
-    if gates["native_ab_qualified"] != expected_qualified:
-        raise ContractError("policy comparison native A/B qualification is inconsistent")
+    if gates["native_ab_qualified"]:
+        raise ContractError(
+            "policy comparison cannot claim native A/B without native completion"
+        )
+    if "logical_replay_candidate_eligible" in gates:
+        expected_logical = all(
+            gates[field]
+            for field in current_gates
+            - {"logical_replay_candidate_eligible", "native_ab_qualified"}
+        )
+        if gates["logical_replay_candidate_eligible"] != expected_logical:
+            raise ContractError(
+                "policy comparison logical replay eligibility is inconsistent"
+            )
     warnings = report["warnings"]
     if not isinstance(warnings, list) or not all(isinstance(value, str) and value for value in warnings):
         raise ContractError("policy comparison warnings must be non-empty strings")

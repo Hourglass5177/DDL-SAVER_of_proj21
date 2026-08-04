@@ -4,8 +4,8 @@
 未来信息的CPU replacement输入；它不模拟完整vLLM并发服务，也不把离线命中冒充物理恢复、
 吞吐或有效上下文扩展。
 
-当前版本只覆盖CPU replacement。SSD backing/load/prefetch、W-TinyLFU admission和
-expert mixer不在v1实现范围。
+当前版本只覆盖CPU replacement。SSD backing/load/prefetch和W-TinyLFU admission不在v1
+实现范围；`ghost-pace.v1`只混合三个当前窗口评分专家，不等于通用expert-policy mixer。
 
 ## 1. 工件与身份
 
@@ -39,6 +39,13 @@ decision语义投影在相同输入和配置下必须一致。`decision_cpu_ns`�
 `perf_counter_ns`包围策略选择区间所得的墙钟elapsed，并非进程CPU time，因此完整
 decision文件SHA不承诺跨run相同；`decision_semantic_sha256`明确排除该时钟字段。未知数值
 为`null`，实际观测为零才写`0`。
+
+新decision可选地同时记录`context_build/select/apply/eviction_feedback/decision_total`五段
+wall timing；`decision_cpu_ns`必须与`select_wall_ns`相等。正式逻辑成本代理和3x guardrail
+优先使用`decision_total_wall_ns`，旧工件缺失时才明确回退到selection elapsed。所有timing
+字段都从semantic SHA排除。这里的`decision_total`只覆盖一次eviction decision，不含普通hit
+或无eviction access上的全部策略维护开销；因此它不是端到端策略CPU成本，后者只能由原生
+goodput/吞吐与profiling资格化。
 
 `policy-eval-run.v1`另外绑定run ID、`calibration/heldout/diagnostic`角色、完整argv、
 Python/platform、commit/dirty、access/decision/oracle/cost SHA、model/revision/tokenizer、
@@ -124,6 +131,14 @@ projection，失败feedback、异常或LRU fallback必须清除pending且不得�
 - 每候选logical key、bytes和当时可观测信号；
 - candidate-window是否截断。
 
+当前合同还显式携带：
+
+- decision前的`PressureSnapshot`；逻辑模式只有
+  `cpu_pressure=resident_bytes/capacity_bytes`可用，其余SSD/队列字段保持`None`；
+- `CandidateWindowContract`，记录窗口单位`physical_key`、KV group数、请求物理victim数、
+  `max(64,4*n)`物理上限及其完整逻辑块换算；
+- pressure的source/scope必须写明它只是pre-insert顺序回放代理，不是原生并发压力。
+
 `VictimDecision`至少包含：
 
 - policy ID/version；
@@ -157,6 +172,40 @@ resource-skipped不产生resident、命中或正反馈。
    - 不把一侧运行的后续resident/source当成另一策略的滚动反事实。
 
 所有结果必须携带mode，禁止跨mode合并统计。
+
+`ghost-pace.v1`在上述bounded合同内使用recency、reuse-density和prefix-survival三个评分专家。
+低压力先验偏recency，高压力先验显著偏prefix-survival；fast/slow双记忆通过成功eviction后
+的延迟Ghost recall更新。它可以维护有界历史摘要和Ghost registry，但选择阶段只能读取当前
+候选窗口；phase/scenario/pressure_class分析标签和oracle sidecar永远不可见。失败、fallback
+或未发生逻辑删除的feedback必须清除proposal且不得登记Ghost。
+逻辑`on_access`只表示需求到达，不足以消费Ghost或增加access/reuse历史；只有事件与content
+逐项匹配的后续成功`logical_hit`或`logical_inserted`反馈才对应生产ready边界并提交历史、
+Ghost recall和权重更新，失败insert保持Ghost且不产生热点历史。
+生产PACE在固定物理窗口内按native content对可见KV group分组、按逻辑块评分一次，并仍精确释放
+请求的物理victim数；Ghost同样按逻辑content只登记/消费一次。逻辑access stream只保存逻辑
+resident顺序，没有生产物理group的真实LRU交错和安全过滤顺序；因此`kv_group_count=1`时bounded
+窗口可逐项同义，多group的`physical_candidate_limit // kv_group_count`只是不扩窗的完整逻辑块
+投影，不能声称生产物理victim逐项重现。多group最终证据必须来自带
+`logical_content_id/group_index/expected_kv_groups`的native reference snapshot，并由完整group
+physical reconciliation判定；逻辑结果无论资格字段如何都不获得native claim。
+CPU hit/miss pressure是lookup边界已经发生的观测，故失败insert仍计一次miss pressure；这不等于
+ready、resident、reuse或正学习。
+`reuse-density`只把成功ready后的显式`reuse_count`作为主信号；首次insert/access不算reuse，
+失败insert也不得进入历史。`access_count-1`只允许作为低权重健壮性项，避免一次性scan对象因
+首访获得与真实热点相同的保护。
+上述公式版本必须写入policy config和native pre-decision state；当前固定为
+`pace.recency-reuse-prefix.v2.confirmed-reuse-primary`，reference reproduction不接受缺失或
+不同的scoring contract。
+有效pressure以已发生hit/miss的`alpha=0.05` EWMA为主、当前occupancy为`0.15`下限；当前
+miss可在已经确定需要replacement时计入，普通miss在`logical_inserted`反馈时计入，按
+`event_seq`去重。该派生状态必须进入policy state digest；它仍不代表原生并发或队列压力。
+逻辑回放没有生产侧active-request集合，因此`shared_prefix_degree`必须保持未观测并在共享评分核
+中按中性项处理，不能写成“观测值为0”；该信号的收益或代价只能由native snapshot/A/B验证。
+生产`dependent_count`是请求完成后得到的后缀长度上界，而当前逻辑policy surface没有同语义的
+request-finish事件；回放不得用相邻access次数冒充它，同样保持未观测并中性化。
+生产key状态保留首次已观测`token_start`，回放必须使用相同稳定语义，不能随最近一次请求位置
+改写。生产`is_complete`表示owner已完成且当前无活跃请求，不等于“逻辑KV group齐全”；当前
+逻辑回放没有owner完成事件，因此该项也必须保持未观测并中性化。
 
 `arc-byte-aware.v1`冻结为历史实现，并保留原有full/bounded回放语义以便复核既有工件；新实验
 不得再把它当作推荐bounded候选。稳定别名`arc`从v2起指向`arc-lru-window.v2`。新版在
@@ -213,9 +262,13 @@ recompute_us_per_token = recompute.p50_us / block_tokens
 cpu_load_us_per_token = cpu_load.p50_us / block_tokens
 avoided_recompute_us = continuous_prefix_hit_tokens * recompute_us_per_token
 cpu_load_us = continuous_prefix_hit_tokens * cpu_load_us_per_token
-net_prefix_saved_us = avoided_recompute_us - cpu_load_us - sum(decision_cpu_ns) / 1000
+net_prefix_saved_us = avoided_recompute_us - cpu_load_us - sum(decision_total_wall_ns) / 1000
 delta_net_vs_lru = candidate.net_prefix_saved_us - lru.net_prefix_saved_us
 ```
+
+`net_prefix_saved_us`是兼容保留的历史字段名；新evaluation固定
+`scope=logical_replay_proxy_not_native_performance`。它不包含真实并发、队列、GPU调度、
+active ref和物理completion，不能直接写成吞吐、goodput、TTFT/E2E或有效上下文收益。
 
 缺成本时上述收益保持`N/A`，候选不得进入原生A/B。`prefix-density.v3`只在canonical
 calibration上比较alpha `{1,2,3}`，按“最大net、再最小decision p95、再最小alpha”选择；
@@ -235,11 +288,15 @@ candidate continuous-prefix hits
 `compare`与`select-alpha`不得直接采信可编辑evaluation JSON中的`repository_clean`、
 `fallback_free`、`semantic_stable`或成本字段。两者必须接收共同canonical access/manifest/
 cost以及每个策略的decision trace和run manifest，重新执行`analyze`后才生成门禁结果。
+`compare`对calibration与heldout都必须从上述source重新执行LRU、候选和bounded Belady并逐字
+核对decision semantic；该独立重放成功可作为本次comparison的semantic repeat证据。
+`--trace`、`--trace-manifest`、`--model-path`、`--alpha-selection`和calibration winner只属于
+heldout上游authority，calibration比较不得被迫提供或伪造这些参数。comparison保留历史字段
+`heldout_trace`，其合同语义为“当前角色不需要heldout authority，或heldout authority已闭合”。
 `select-alpha`还必须从冻结tokenizer、Synthetic adapter、480×4096、suffix128/output32、
 high-burst 2 RPS、seed42重生成canonical calibration trace逐字比较；仅有`canonical`
 标签不构成校准authority。
-评估器还从access逐步重建resident hash、完整candidate rows/order/count/truncation，并在
-正式heldout比较中重新执行LRU、候选和Belady的确定性decision semantics。三方/三alpha的
+评估器还从access逐步重建resident hash、完整candidate rows/order/count/truncation。三方/三alpha的
 commit、trace/layout、model/geometry、capacity/mode和完整cost SHA必须一致；
 cost-profile v2还必须接收canonical raw samples JSONL，重聚合结果与profile逐字一致；
 cost的commit/model/context及已提供的revision/tokenizer/geometry字段必须与run闭合。
@@ -249,6 +306,13 @@ config和alpha一致。时间上的“先冻结、后heldout”仍需外部只�
 
 离线结果不得写成SAVER external hit、LMCache physical retrieved、GPU恢复、TTFT、吞吐、
 goodput或有效上下文扩展。物理指标只能来自原生`completed`事件。
+
+逻辑evaluation只可给出`logical_replay_candidate_eligible`；没有原生snapshot、内容身份和
+physical completion闭环时，`native_candidate_eligible`与comparison中的
+`native_ab_qualified`必须固定为`false`。进入heldout前，calibration候选须同时达到连续
+prefix至少`+0.25 pp`、上述逻辑净节省严格高于LRU、eviction-decision total-wall P95
+不超过LRU `3x`；任一
+失败立即停止，不追加seed、rate或容量点。
 
 ## 7. Decision与物理对账
 

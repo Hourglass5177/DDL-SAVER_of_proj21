@@ -5,9 +5,14 @@ from __future__ import annotations
 import threading
 
 import pytest
+from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 
 from src.integration.vllm.offloading.io_executor import CancelDisposition, DualPriorityBlockExecutor
-from src.integration.vllm.offloading.policy import SAVERPolicyCoordinator
+from src.integration.vllm.offloading.policy import (
+    SAVERAdvisoryCachePolicy,
+    SAVERPolicyCoordinator,
+)
+from src.saver.engine.pace_eviction import PACEEvictionEngine
 from src.saver.runtime.policy_engine import PolicySignals, SAVERDecision, SAVERPolicyEngine
 from src.saver.storage.base import Tier
 from src.integration.vllm.offloading.manager import SAVERTieringOffloadingManager
@@ -143,6 +148,187 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     assert signals.load_cost_us is None and signals.ssd_pressure is None
     # Decisions are data only; feedback is explicit and never implicit in a decision.
     assert engine.weights() == before
+
+    pace_coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="ghost-pace",
+        metrics_mode="diagnostic",
+    )
+    assert pace_coordinator.policy_mode == "pace"
+    assert isinstance(pace_coordinator.eviction_engine, PACEEvictionEngine)
+    neutral_pace = pace_coordinator._diagnostic_policy_state_snapshot(
+        candidate_count=0,
+        requested_victims=0,
+    )["pace"]
+    assert neutral_pace["pressure_available"] is False
+    assert neutral_pace["pressure"] == 0.5
+    early = b"e" * 32 + (0).to_bytes(4, "big")
+    body = b"b" * 32 + (0).to_bytes(4, "big")
+    pace_coordinator.observe_request([early, body], "pace-request", 16)
+    pace_coordinator.finish_request("pace-request")
+    cache = SAVERAdvisoryCachePolicy(2, pace_coordinator)
+    early_status = BlockStatus(0)
+    body_status = BlockStatus(1)
+    early_status.ref_cnt = 0
+    body_status.ref_cnt = 0
+    cache.insert(early, early_status)
+    cache.insert(body, body_status)
+
+    assert pace_coordinator.eviction_engine.ghosts.evicted_registry == {}
+    victims = cache.evict(1, set())
+    assert victims is not None
+    assert [key for key, _block in victims] == [body]
+    assert list(
+        pace_coordinator.eviction_engine.ghosts.evicted_registry
+    ) == [pace_coordinator.content_id(body)]
+    updates_before = pace_coordinator.eviction_engine.learner.update_count
+    pace_coordinator.touch([body], req_id="pace-recall")
+    assert pace_coordinator.eviction_engine.learner.update_count == (
+        updates_before + 1
+    )
+
+    # The physical LRU window may interleave KV groups.  PACE must rank one
+    # logical block once, return exactly n physical victims from that block,
+    # and consume exactly one logical Ghost recall after all groups are ready.
+    class PACERecorder:
+        def __init__(self):
+            self.events = []
+
+        def record(self, event, **fields):
+            self.events.append({"event": event, **fields})
+
+    grouped_recorder = PACERecorder()
+    grouped_pace = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="pace",
+        metrics_mode="summary",
+        metrics=grouped_recorder,
+    )
+    head_content = b"h" * 32
+    tail_content = b"t" * 32
+    head_keys = [
+        head_content + group.to_bytes(4, "big") for group in range(2)
+    ]
+    tail_keys = [
+        tail_content + group.to_bytes(4, "big") for group in range(2)
+    ]
+    grouped_pace.observe_request(
+        [*head_keys, *tail_keys], "grouped-past", 16
+    )
+    grouped_pace.finish_request("grouped-past")
+    grouped_cache = SAVERAdvisoryCachePolicy(4, grouped_pace)
+    for block_index, key in enumerate(
+        [head_keys[0], tail_keys[0], head_keys[1], tail_keys[1]]
+    ):
+        status = BlockStatus(block_index)
+        status.ref_cnt = 0
+        grouped_cache.insert(key, status)
+    grouped_victims = grouped_cache.evict(2, set())
+    assert grouped_victims is not None
+    assert [key for key, _block in grouped_victims] == tail_keys
+    assert list(grouped_pace.eviction_engine.ghosts.evicted_registry) == [
+        tail_content
+    ]
+    grouped_updates_before = grouped_pace.eviction_engine.learner.update_count
+    grouped_pace.touch(tail_keys, req_id="grouped-recall")
+    assert grouped_pace.eviction_engine.learner.update_count == (
+        grouped_updates_before + 1
+    )
+    assert grouped_pace.eviction_engine.ghosts.total_recalls == 1
+    grouped_evictions = [
+        event
+        for event in grouped_recorder.events
+        if event["event"] == "policy_feedback"
+        and event.get("feedback") == "eviction"
+    ]
+    assert len(grouped_evictions) == 2
+    assert sum(event["learner_committed"] for event in grouped_evictions) == 1
+    assert {event["logical_content_id"] for event in grouped_evictions} == {
+        tail_content.hex()
+    }
+    grouped_recalls = [
+        event
+        for event in grouped_recorder.events
+        if event["event"] == "policy_feedback"
+        and event.get("feedback") == "ghost_hit"
+    ]
+    assert len(grouped_recalls) == 1
+    assert grouped_recalls[0]["ghost_feedback_scope"] == "logical_content"
+
+    grouped = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="pace",
+        metrics_mode="diagnostic",
+    )
+    grouped_content = b"g" * 32
+    grouped_key_0 = grouped_content + (0).to_bytes(4, "big")
+    grouped_key_1 = grouped_content + (1).to_bytes(4, "big")
+    grouped.mark_cpu_resident(grouped_key_0, True)
+    grouped.mark_cpu_resident(grouped_key_1, False)
+    grouped.observe_lookup(grouped_key_0, "partial-groups")
+    assert grouped._pace_pressure_samples == 0
+    assert grouped._pace_recent_miss_pressure is None
+    grouped.observe_lookup(grouped_key_1, "partial-groups")
+    assert grouped._pace_pressure_samples == 1
+    assert grouped._pace_recent_miss_pressure == 1.0
+    grouped.finish_request("partial-groups")
+
+    grouped_hit = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="pace",
+        metrics_mode="diagnostic",
+    )
+    grouped_hit.mark_cpu_resident(grouped_key_0, True)
+    grouped_hit.mark_cpu_resident(grouped_key_1, True)
+    grouped_hit.observe_lookup(grouped_key_0, "complete-groups")
+    assert grouped_hit._pace_pressure_samples == 0
+    grouped_hit.observe_lookup(grouped_key_1, "complete-groups")
+    assert grouped_hit._pace_pressure_samples == 1
+    assert grouped_hit._pace_recent_miss_pressure == 0.0
+
+    pending_engine = PACEEvictionEngine()
+    pending_candidates = [
+        (
+            "pending",
+            {
+                "token_start": 16,
+                "token_count": 16,
+                "last_access_step": 0,
+                "access_count": 1,
+            },
+        )
+    ]
+    assert pending_engine.select_victims(
+        pending_candidates,
+        1,
+        Tier.CPU,
+        current_step=1,
+        pressure=1.0,
+    ) == ["pending"]
+    # Even an empty next decision is a transaction boundary and abandons the
+    # previous unapplied proposal.
+    assert pending_engine.select_victims(
+        [],
+        0,
+        Tier.CPU,
+        current_step=2,
+        pressure=1.0,
+    ) == []
+    assert pending_engine.record_eviction("pending") is False
+    assert pending_engine.ghosts.evicted_registry == {}
+
+    fallback_saver = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="saver",
+        metrics_mode="summary",
+    )
+    fallback_key = b"f" * 32 + (0).to_bytes(4, "big")
+    fallback_saver.mark_cpu_resident(fallback_key, True)
+    fallback_saver.record_eviction(fallback_key)
+    assert fallback_saver.eviction_engine.ghosts.evicted_registry == {}
 
 
 def test_policy_coordinator_exposes_physical_ssd_write_budgets():

@@ -100,6 +100,64 @@ class ResidentCandidate:
 
 
 @dataclass(frozen=True)
+class PressureSnapshot:
+    """Safe pressure observed at the logical decision boundary."""
+
+    cpu_pressure: float
+    ssd_pressure: float | None
+    pending_ssd_jobs: int | None
+    pending_ssd_read_jobs: int | None
+    pending_ssd_write_jobs: int | None
+    pending_ssd_write_bytes: int | None
+    max_pending_ssd_write_jobs: int | None
+    max_pending_ssd_write_bytes: int | None
+    resident_bytes: int
+    capacity_bytes: int
+    source: str
+    scope: str
+
+    def as_row(self) -> dict[str, Any]:
+        return {
+            "cpu_pressure": self.cpu_pressure,
+            "ssd_pressure": self.ssd_pressure,
+            "pending_ssd_jobs": self.pending_ssd_jobs,
+            "pending_ssd_read_jobs": self.pending_ssd_read_jobs,
+            "pending_ssd_write_jobs": self.pending_ssd_write_jobs,
+            "pending_ssd_write_bytes": self.pending_ssd_write_bytes,
+            "max_pending_ssd_write_jobs": self.max_pending_ssd_write_jobs,
+            "max_pending_ssd_write_bytes": self.max_pending_ssd_write_bytes,
+            "resident_bytes": self.resident_bytes,
+            "capacity_bytes": self.capacity_bytes,
+            "source": self.source,
+            "scope": self.scope,
+        }
+
+
+@dataclass(frozen=True)
+class CandidateWindowContract:
+    """Explicit physical-to-logical candidate-window unit conversion."""
+
+    candidate_window_unit: str
+    physical_candidate_limit: int
+    logical_candidate_limit: int
+    kv_group_count: int
+    requested_physical_victims: int
+    selection_rule: str
+    scope: str = "logical_replay_complete_kv_groups"
+
+    def as_row(self) -> dict[str, Any]:
+        return {
+            "candidate_window_unit": self.candidate_window_unit,
+            "physical_candidate_limit": self.physical_candidate_limit,
+            "logical_candidate_limit": self.logical_candidate_limit,
+            "kv_group_count": self.kv_group_count,
+            "requested_physical_victims": self.requested_physical_victims,
+            "selection_rule": self.selection_rule,
+            "scope": self.scope,
+        }
+
+
+@dataclass(frozen=True)
 class EvictionContext:
     """Policy input.  It contains no physical source, refcount, or future data."""
 
@@ -111,6 +169,8 @@ class EvictionContext:
     resident_set_hash: str
     candidates: tuple[ResidentCandidate, ...]
     candidate_window_truncated: bool
+    pressure_snapshot: PressureSnapshot | None = None
+    candidate_window_contract: CandidateWindowContract | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +188,29 @@ class ReplayFeedback:
     success: bool
     logical_content_ids: tuple[str, ...]
     fallback_reason: str | None = None
+    outcome: str | None = None
+    scope: str = "logical_replay"
+
+    def __post_init__(self) -> None:
+        outcomes = {
+            ("hit", True): "logical_hit",
+            ("hit", False): "logical_hit_failed",
+            ("miss_insert", True): "logical_inserted",
+            ("miss_insert", False): "logical_insert_failed",
+            ("evict", True): "logical_applied",
+            ("evict", False): "logical_apply_failed",
+        }
+        expected = outcomes.get((self.action, self.success))
+        if expected is None:
+            raise ReplayError(f"unsupported replay feedback action: {self.action}")
+        if self.outcome is None:
+            object.__setattr__(self, "outcome", expected)
+        elif self.outcome != expected:
+            raise ReplayError(
+                "replay feedback outcome is inconsistent with action/success"
+            )
+        if self.scope != "logical_replay":
+            raise ReplayError("replay feedback scope must be logical_replay")
 
 
 class EvictionPolicy(Protocol):
@@ -317,7 +400,7 @@ def decision_semantic_sha256(
             {
                 key: value
                 for key, value in row.items()
-                if key != "decision_cpu_ns"
+                if key not in {"decision_cpu_ns", "timing_ns"}
             }
             for row in decision_rows
         ]
@@ -389,26 +472,31 @@ def reconstruct_eviction_context(
     """Build the one canonical access-derived eviction context."""
     all_residents = list(resident.values())
     _minimum_victim_count(all_residents, required_free_bytes)
+    group_count = len(event.expected_group_indices)
+    row_bytes = event.logical_bytes // group_count
+    if row_bytes * group_count != event.logical_bytes:
+        raise ReplayError(
+            "logical block bytes are not divisible by frozen KV-group count"
+        )
+    if any(
+        len(block.expected_group_indices) != group_count
+        or block.logical_bytes != row_bytes * group_count
+        for block in all_residents
+    ):
+        raise ReplayError(
+            "candidate-window replay requires one frozen complete KV-group geometry"
+        )
+    requested_physical_victims = math.ceil(required_free_bytes / row_bytes)
     if replay_mode == FULL_RESIDENT:
         window = all_residents
         truncated = False
+        physical_candidate_limit = len(window) * group_count
+        logical_candidate_limit = len(window)
+        selection_rule = "all_safe_logical_residents"
     else:
-        group_counts = {
-            len(block.expected_group_indices) for block in all_residents
-        }
-        if len(group_counts) != 1:
-            raise ReplayError(
-                "production candidate-window replay requires one frozen KV-group count"
-            )
-        group_count = next(iter(group_counts))
-        row_bytes = event.logical_bytes // len(event.expected_group_indices)
-        if row_bytes * len(event.expected_group_indices) != event.logical_bytes:
-            raise ReplayError(
-                "logical block bytes are not divisible by frozen KV-group count"
-            )
-        physical_required = math.ceil(required_free_bytes / row_bytes)
-        physical_candidate_limit = max(64, 4 * physical_required)
+        physical_candidate_limit = max(64, 4 * requested_physical_victims)
         logical_candidate_limit = physical_candidate_limit // group_count
+        selection_rule = "max(64,4*n)_physical_then_complete_logical_groups"
         if logical_candidate_limit <= 0:
             raise ReplayError(
                 "physical candidate window cannot contain one complete logical KV group"
@@ -421,6 +509,7 @@ def reconstruct_eviction_context(
                 "do not silently widen it in a fidelity replay"
             )
     candidates = tuple(block.as_candidate() for block in window)
+    resident_bytes = sum(block.logical_bytes for block in all_residents)
     return (
         EvictionContext(
             decision_seq=decision_seq,
@@ -431,6 +520,28 @@ def reconstruct_eviction_context(
             resident_set_hash=_resident_hash(resident),
             candidates=candidates,
             candidate_window_truncated=truncated,
+            pressure_snapshot=PressureSnapshot(
+                cpu_pressure=resident_bytes / capacity_bytes,
+                ssd_pressure=None,
+                pending_ssd_jobs=None,
+                pending_ssd_read_jobs=None,
+                pending_ssd_write_jobs=None,
+                pending_ssd_write_bytes=None,
+                max_pending_ssd_write_jobs=None,
+                max_pending_ssd_write_bytes=None,
+                resident_bytes=resident_bytes,
+                capacity_bytes=capacity_bytes,
+                source="logical_resident_bytes_over_capacity_bytes",
+                scope="decision_pre_insert_logical_resident",
+            ),
+            candidate_window_contract=CandidateWindowContract(
+                candidate_window_unit="physical_key",
+                physical_candidate_limit=physical_candidate_limit,
+                logical_candidate_limit=logical_candidate_limit,
+                kv_group_count=group_count,
+                requested_physical_victims=requested_physical_victims,
+                selection_rule=selection_rule,
+            ),
         ),
         all_residents,
     )
@@ -484,7 +595,14 @@ def replay_access_stream(
             hit_tokens += event.token_count
             policy.on_access(event.policy_visible())
             policy.on_feedback(
-                ReplayFeedback(event.event_seq, "hit", True, (event.logical_content_id,))
+                ReplayFeedback(
+                    event.event_seq,
+                    "hit",
+                    True,
+                    (event.logical_content_id,),
+                    outcome="logical_hit",
+                    scope="logical_replay",
+                )
             )
             continue
 
@@ -493,6 +611,8 @@ def replay_access_stream(
         policy.on_access(event.policy_visible())
         required_free_bytes = max(0, used_bytes + event.logical_bytes - config.capacity_bytes)
         if required_free_bytes:
+            decision_total_started_ns = time.perf_counter_ns()
+            context_started_ns = time.perf_counter_ns()
             context, all_residents = reconstruct_eviction_context(
                 resident,
                 event=event,
@@ -501,9 +621,10 @@ def replay_access_stream(
                 replay_mode=config.mode,
                 decision_seq=decision_seq,
             )
+            context_build_wall_ns = time.perf_counter_ns() - context_started_ns
             candidates = context.candidates
             truncated = context.candidate_window_truncated
-            started_ns = time.perf_counter_ns()
+            select_started_ns = time.perf_counter_ns()
             try:
                 policy_decision = policy.select_victims(context)
                 if not isinstance(policy_decision, VictimDecision):
@@ -520,11 +641,31 @@ def replay_access_stream(
                 selected = _lru_fallback(candidates, required_free_bytes)
                 fallback_reason = f"policy_error:{type(exc).__name__}"
                 policy_decision = VictimDecision((), reason="")
-            decision_cpu_ns = time.perf_counter_ns() - started_ns
+            decision_cpu_ns = time.perf_counter_ns() - select_started_ns
+            apply_started_ns = time.perf_counter_ns()
             for content_id in selected:
                 block = resident.pop(content_id)
                 used_bytes -= block.logical_bytes
                 evicted_bytes += block.logical_bytes
+            apply_wall_ns = time.perf_counter_ns() - apply_started_ns
+            eviction_feedback_started_ns = time.perf_counter_ns()
+            policy.on_feedback(
+                ReplayFeedback(
+                    event.event_seq,
+                    "evict",
+                    True,
+                    selected,
+                    fallback_reason=fallback_reason,
+                    outcome="logical_applied",
+                    scope="logical_replay",
+                )
+            )
+            eviction_feedback_wall_ns = (
+                time.perf_counter_ns() - eviction_feedback_started_ns
+            )
+            decision_total_wall_ns = (
+                time.perf_counter_ns() - decision_total_started_ns
+            )
             row = {
                 "schema_version": DECISION_TRACE_SCHEMA_VERSION,
                 "decision_seq": decision_seq,
@@ -552,6 +693,10 @@ def replay_access_stream(
                     [candidate.logical_content_id for candidate in candidates]
                 ),
                 "candidate_window_truncated": truncated,
+                "pressure_snapshot": context.pressure_snapshot.as_row(),
+                "candidate_window_contract": (
+                    context.candidate_window_contract.as_row()
+                ),
                 "selected_logical_ids": list(selected),
                 "candidate_scores": {
                     str(key): value
@@ -562,17 +707,15 @@ def replay_access_stream(
                 "fallback_reason": fallback_reason,
                 "policy_state_digest": policy_decision.policy_state_digest,
                 "decision_cpu_ns": decision_cpu_ns,
+                "timing_ns": {
+                    "context_build_wall_ns": context_build_wall_ns,
+                    "select_wall_ns": decision_cpu_ns,
+                    "apply_wall_ns": apply_wall_ns,
+                    "eviction_feedback_wall_ns": eviction_feedback_wall_ns,
+                    "decision_total_wall_ns": decision_total_wall_ns,
+                },
             }
             decision_rows.append(row)
-            policy.on_feedback(
-                ReplayFeedback(
-                    event.event_seq,
-                    "evict",
-                    True,
-                    selected,
-                    fallback_reason=fallback_reason,
-                )
-            )
             decision_seq += 1
         resident[event.logical_content_id] = _ResidentBlock(
             logical_content_id=event.logical_content_id,
@@ -584,7 +727,14 @@ def replay_access_stream(
         )
         used_bytes += event.logical_bytes
         policy.on_feedback(
-            ReplayFeedback(event.event_seq, "miss_insert", True, (event.logical_content_id,))
+            ReplayFeedback(
+                event.event_seq,
+                "miss_insert",
+                True,
+                (event.logical_content_id,),
+                outcome="logical_inserted",
+                scope="logical_replay",
+            )
         )
     validate_decision_trace(decision_rows)
     semantic_sha256 = decision_semantic_sha256(decision_rows)

@@ -147,6 +147,9 @@ def _replay(args: argparse.Namespace) -> dict[str, Any]:
         "value-density",
         "value-density-v2",
         "prefix-density-v3",
+        "ghost-pace",
+        "ghost-pace.v1",
+        "pace",
     }:
         from .policies import create_policy
 
@@ -161,6 +164,9 @@ def _replay(args: argparse.Namespace) -> dict[str, Any]:
                     "arc-lru-window",
                     "arc-lru-window.v2",
                     "arc-byte-aware.v1",
+                    "ghost-pace",
+                    "ghost-pace.v1",
+                    "pace",
                 }
                 else cost_profile
             ),
@@ -278,10 +284,48 @@ def _compare(args: argparse.Namespace) -> dict[str, Any]:
         args.access,
         args.access_manifest,
     )
-    heldout_requests, heldout_manifest = _load_verified_v3_trace(
-        args.trace,
-        args.trace_manifest,
-    )
+    baseline_run_manifest = load_json(args.baseline_run_manifest)
+    candidate_run_manifest = load_json(args.candidate_run_manifest)
+    bounded_belady_run_manifest = load_json(args.bounded_belady_run_manifest)
+    heldout_requests = None
+    heldout_manifest = None
+    heldout_trace_manifest_sha256 = None
+    alpha_selection = None
+    alpha_selection_sha256 = None
+    calibration_winner_run_manifest = None
+    calibration_winner_run_manifest_sha256 = None
+    if candidate_run_manifest["trace_role"] == "heldout":
+        heldout_arguments = {
+            "--trace": args.trace,
+            "--trace-manifest": args.trace_manifest,
+            "--model-path": args.model_path,
+            "--alpha-selection": args.alpha_selection,
+            "--calibration-winner-run-manifest": (
+                args.calibration_winner_run_manifest
+            ),
+        }
+        missing = [name for name, value in heldout_arguments.items() if value is None]
+        if missing:
+            raise ContractError(
+                "heldout comparison requires " + ", ".join(missing)
+            )
+        heldout_requests, heldout_manifest = _load_verified_v3_trace(
+            args.trace,
+            args.trace_manifest,
+        )
+        heldout_trace_manifest_sha256 = sha256_bytes(
+            args.trace_manifest.read_bytes()
+        )
+        alpha_selection = load_json(args.alpha_selection)
+        alpha_selection_sha256 = sha256_bytes(
+            args.alpha_selection.read_bytes()
+        )
+        calibration_winner_run_manifest = load_json(
+            args.calibration_winner_run_manifest
+        )
+        calibration_winner_run_manifest_sha256 = sha256_bytes(
+            args.calibration_winner_run_manifest.read_bytes()
+        )
     report = compare_policy_evaluations(
         access_rows=access_rows,
         access_manifest=access_manifest,
@@ -294,7 +338,7 @@ def _compare(args: argparse.Namespace) -> dict[str, Any]:
         baseline_decision_trace_sha256=sha256_bytes(
             args.baseline_decision_trace.read_bytes()
         ),
-        baseline_run_manifest=load_json(args.baseline_run_manifest),
+        baseline_run_manifest=baseline_run_manifest,
         baseline_run_manifest_sha256=sha256_bytes(
             args.baseline_run_manifest.read_bytes()
         ),
@@ -302,7 +346,7 @@ def _compare(args: argparse.Namespace) -> dict[str, Any]:
         candidate_decision_trace_sha256=sha256_bytes(
             args.candidate_decision_trace.read_bytes()
         ),
-        candidate_run_manifest=load_json(args.candidate_run_manifest),
+        candidate_run_manifest=candidate_run_manifest,
         candidate_run_manifest_sha256=sha256_bytes(
             args.candidate_run_manifest.read_bytes()
         ),
@@ -312,26 +356,21 @@ def _compare(args: argparse.Namespace) -> dict[str, Any]:
         bounded_belady_decision_trace_sha256=sha256_bytes(
             args.bounded_belady_decision_trace.read_bytes()
         ),
-        bounded_belady_run_manifest=load_json(args.bounded_belady_run_manifest),
+        bounded_belady_run_manifest=bounded_belady_run_manifest,
         bounded_belady_run_manifest_sha256=sha256_bytes(
             args.bounded_belady_run_manifest.read_bytes()
         ),
         heldout_trace_requests=heldout_requests,
         heldout_trace_manifest=heldout_manifest,
-        heldout_trace_manifest_sha256=sha256_bytes(
-            args.trace_manifest.read_bytes()
-        ),
+        heldout_trace_manifest_sha256=heldout_trace_manifest_sha256,
         heldout_model_path=args.model_path,
-        alpha_selection=load_json(args.alpha_selection),
-        alpha_selection_sha256=sha256_bytes(
-            args.alpha_selection.read_bytes()
+        alpha_selection=alpha_selection,
+        alpha_selection_sha256=alpha_selection_sha256,
+        calibration_winner_run_manifest=calibration_winner_run_manifest,
+        calibration_winner_run_manifest_sha256=(
+            calibration_winner_run_manifest_sha256
         ),
-        calibration_winner_run_manifest=load_json(
-            args.calibration_winner_run_manifest
-        ),
-        calibration_winner_run_manifest_sha256=sha256_bytes(
-            args.calibration_winner_run_manifest.read_bytes()
-        ),
+        require_source_reproduction=True,
     )
     sha = write_json(args.output, report)
     return {
@@ -575,6 +614,9 @@ def build_parser() -> argparse.ArgumentParser:
             "value-density",
             "value-density-v2",
             "prefix-density-v3",
+            "ghost-pace",
+            "ghost-pace.v1",
+            "pace",
         ),
         required=True,
     )
@@ -612,14 +654,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="rebuild and gate one candidate against LRU and bounded Belady",
     )
     _add_access_arguments(compare)
-    compare.add_argument("--trace", required=True, type=_path)
-    compare.add_argument("--trace-manifest", required=True, type=_path)
-    compare.add_argument("--model-path", required=True, type=_path)
-    compare.add_argument("--alpha-selection", required=True, type=_path)
+    compare.add_argument(
+        "--trace",
+        type=_path,
+        help="required only when candidate trace-role is heldout",
+    )
+    compare.add_argument(
+        "--trace-manifest",
+        type=_path,
+        help="required only when candidate trace-role is heldout",
+    )
+    compare.add_argument(
+        "--model-path",
+        type=_path,
+        help="required only when candidate trace-role is heldout",
+    )
+    compare.add_argument(
+        "--alpha-selection",
+        type=_path,
+        help="required only when candidate trace-role is heldout",
+    )
     compare.add_argument(
         "--calibration-winner-run-manifest",
-        required=True,
         type=_path,
+        help="required only when candidate trace-role is heldout",
     )
     compare.add_argument("--cost-profile", required=True, type=_path)
     compare.add_argument("--cost-samples", required=True, type=_path)

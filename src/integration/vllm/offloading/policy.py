@@ -19,6 +19,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.policies.base import BlockStatus, CachePolicy
 
 from src.saver.engine.eviction import SAVEREvictionEngine
+from src.saver.engine.pace_eviction import PACEEvictionEngine
 from src.saver.runtime.admission import (
     AdmissionDecision,
     AdmissionSignals,
@@ -33,6 +34,10 @@ from src.saver.scoring.features import (
     SAVER_DIMS,
     TOKEN_BODY_BOUNDARY,
     TOKEN_PREFIX_BOUNDARY,
+)
+from src.saver.scoring.pace_learner import (
+    PACE_MISS_EWMA_ALPHA,
+    pace_effective_pressure,
 )
 from src.saver.storage.base import Tier
 
@@ -261,8 +266,10 @@ class SAVERPolicyCoordinator:
         self.expected_kv_groups = max(1, int(expected_kv_groups))
         self.max_entries = max(1, int(max_entries))
         self.policy_mode = str(policy_mode).lower()
-        if self.policy_mode not in {"saver", "lru", "arc"}:
-            raise ValueError("policy_mode must be saver, lru, or arc")
+        if self.policy_mode == "ghost-pace":
+            self.policy_mode = "pace"
+        if self.policy_mode not in {"saver", "pace", "lru", "arc"}:
+            raise ValueError("policy_mode must be saver, pace, lru, or arc")
         self.metrics_mode = str(metrics_mode).lower()
         self.ghost_clock_mode = _validate_ghost_clock_config(
             ghost_clock_mode,
@@ -271,7 +278,7 @@ class SAVERPolicyCoordinator:
             ghost_clock_ab=ghost_clock_ab,
         )
         self.ghost_clock_ab = ghost_clock_ab
-        self.learning_enabled = self.policy_mode != "lru"
+        self.learning_enabled = self.policy_mode in {"saver", "pace"}
         admission = _CanonicalOwnerFrontierAdmissionPolicy(
             min_store_tokens=self.block_tokens,
             min_ssd_saved_tokens=self.block_tokens,
@@ -285,14 +292,15 @@ class SAVERPolicyCoordinator:
         )
         self._uses_default_engine = engine is None
         self.engine = engine or SAVERPolicyEngine(admission)
-        self.eviction_engine = (
-            SAVEREvictionEngine(
+        if self.policy_mode == "pace":
+            self.eviction_engine = PACEEvictionEngine()
+        elif self.policy_mode == "saver":
+            self.eviction_engine = SAVEREvictionEngine(
                 exploration_rate=0.0,
                 shared_state=False,
             )
-            if self.learning_enabled
-            else None
-        )
+        else:
+            self.eviction_engine = None
         self._states: OrderedDict[OffloadKey, _SignalState] = OrderedDict()
         self._keys_by_text: dict[str, OffloadKey] = {}
         self._keys_by_content: dict[bytes, set[OffloadKey]] = {}
@@ -301,6 +309,10 @@ class SAVERPolicyCoordinator:
         self._lookup_order: dict[str, list[bytes]] = {}
         self._request_positions: dict[str, dict[bytes, int]] = {}
         self._ready_accesses: dict[str, set[OffloadKey]] = {}
+        self._pace_ready_feedback_contents: dict[str, set[bytes]] = {}
+        self._pace_ready_group_observations: dict[
+            str, dict[bytes, set[int]]
+        ] = {}
         self._store_decisions: OrderedDict[bytes, _StickyStoreDecision] = OrderedDict()
         self._eviction_meta: dict[OffloadKey, dict[str, Any]] = {}
         self._eviction_decision_ids: dict[OffloadKey, str] = {}
@@ -314,6 +326,13 @@ class SAVERPolicyCoordinator:
         self._inflight_cpu_backing_keys: set[OffloadKey] = set()
         self._step = 0
         self._cpu_pressure: float | None = None
+        self._pace_recent_miss_pressure: float | None = None
+        self._pace_pressure_samples = 0
+        self._pace_cpu_group_observations: dict[
+            str, dict[bytes, set[OffloadKey]]
+        ] = {}
+        self._pace_cpu_sampled_contents: dict[str, set[bytes]] = {}
+        self._pace_incomplete_pressure_observations = 0
         self._ssd_pressure: float | None = None
         self._pending_ssd_jobs: int | None = None
         self._pending_ssd_read_jobs: int | None = None
@@ -415,6 +434,10 @@ class SAVERPolicyCoordinator:
         """Undo an interrupted manager callback without removing prior state."""
         if created:
             self._active_request_ids.discard(req_id)
+            self._pace_cpu_group_observations.pop(req_id, None)
+            self._pace_cpu_sampled_contents.pop(req_id, None)
+            self._pace_ready_feedback_contents.pop(req_id, None)
+            self._pace_ready_group_observations.pop(req_id, None)
         if not profile_existed:
             self._recompute_profiles.pop(req_id, None)
 
@@ -505,6 +528,13 @@ class SAVERPolicyCoordinator:
                 order.append(content_id)
                 positions[content_id] = position
             state = self._state(key)
+            if self.policy_mode == "pace":
+                self._observe_pace_cpu_group(
+                    req_id,
+                    content_id,
+                    key,
+                    cpu_resident=state.cpu_resident,
+                )
             if not state.position_known:
                 state.token_start = position * block_tokens
                 state.position_known = True
@@ -555,18 +585,32 @@ class SAVERPolicyCoordinator:
             state.reuse_count += int(reused)
             return
         assert self.eviction_engine is not None
-        might_be_ghost = key in self.eviction_engine.ghosts.evicted_registry
+        pace_engine = isinstance(self.eviction_engine, PACEEvictionEngine)
+        feedback_key: Any = self.content_id(key) if pace_engine else key
+        feedback_ready = (
+            self._pace_logical_ready_for_feedback(key, request_id)
+            if pace_engine
+            else True
+        )
+        might_be_ghost = bool(
+            feedback_ready
+            and feedback_key in self.eviction_engine.ghosts.evicted_registry
+        )
         before = self._weight_snapshot() if might_be_ghost else None
         state.access_count += 1
         state.last_access_step = self._step
-        if self.ghost_clock_mode == "local_access":
-            ghost_hit = self.eviction_engine.on_access(key, self._meta(state))
-        else:
-            ghost_hit = self.eviction_engine.on_access(
-                key,
-                self._meta(state),
-                current_step=self._step,
-            )
+        ghost_hit = False
+        if feedback_ready:
+            if self.ghost_clock_mode == "local_access":
+                ghost_hit = self.eviction_engine.on_access(
+                    feedback_key, self._meta(state)
+                )
+            else:
+                ghost_hit = self.eviction_engine.on_access(
+                    feedback_key,
+                    self._meta(state),
+                    current_step=self._step,
+                )
         ghost_feedback_weight = (
             self.eviction_engine.ghosts.last_feedback_weight
             if ghost_hit
@@ -583,6 +627,7 @@ class SAVERPolicyCoordinator:
         after = self._weight_snapshot() if ghost_hit else None
         feedback_fields: dict[str, Any] = {
             "key_id": self.key_text(key),
+            "policy_mode": self.policy_mode,
             "feedback": (
                 "ghost_hit"
                 if ghost_hit
@@ -593,16 +638,59 @@ class SAVERPolicyCoordinator:
         }
         if request_id:
             feedback_fields["request_id"] = request_id
+        if pace_engine:
+            feedback_fields["ghost_feedback_scope"] = "logical_content"
+            feedback_fields["logical_feedback_ready"] = feedback_ready
+            feedback_fields["logical_content_id"] = self.content_id(key).hex()
         self._record("policy_feedback", **feedback_fields)
         if ghost_hit and before != after:
             weight_fields: dict[str, Any] = {
                 "key_id": self.key_text(key),
+                "policy_mode": self.policy_mode,
                 "old_weights": before,
                 "new_weights": after,
             }
             if request_id:
                 weight_fields["request_id"] = request_id
+            if pace_engine:
+                weight_fields["ghost_feedback_scope"] = "logical_content"
+                weight_fields["logical_content_id"] = self.content_id(key).hex()
             self._record("policy_weight_update", **weight_fields)
+
+    def _pace_logical_ready_for_feedback(
+        self,
+        key: OffloadKey,
+        request_id: str | None,
+    ) -> bool:
+        """Return true once one request has all physical groups genuinely ready."""
+
+        if self.expected_kv_groups == 1:
+            return True
+        if request_id is None:
+            # Without request ownership there is no safe same-event boundary
+            # for combining physical ready callbacks into one logical recall.
+            return False
+        content_id = self.content_id(key)
+        completed = self._pace_ready_feedback_contents.setdefault(
+            request_id, set()
+        )
+        if content_id in completed:
+            return False
+        group_index = int(get_offload_group_idx(key))
+        if not 0 <= group_index < self.expected_kv_groups:
+            return False
+        request_groups = self._pace_ready_group_observations.setdefault(
+            request_id, {}
+        )
+        ready_groups = request_groups.setdefault(content_id, set())
+        ready_groups.add(group_index)
+        if len(ready_groups) < self.expected_kv_groups:
+            return False
+        request_groups.pop(content_id, None)
+        if not request_groups:
+            self._pace_ready_group_observations.pop(request_id, None)
+        completed.add(content_id)
+        return True
 
     def finish_request(self, req_id: str) -> None:
         self._active_request_ids.discard(req_id)
@@ -623,6 +711,12 @@ class SAVERPolicyCoordinator:
         self._lookup_order.pop(req_id, None)
         self._request_positions.pop(req_id, None)
         self._ready_accesses.pop(req_id, None)
+        self._pace_ready_feedback_contents.pop(req_id, None)
+        self._pace_ready_group_observations.pop(req_id, None)
+        incomplete = self._pace_cpu_group_observations.pop(req_id, None)
+        if incomplete:
+            self._pace_incomplete_pressure_observations += len(incomplete)
+        self._pace_cpu_sampled_contents.pop(req_id, None)
         self._recompute_profiles.pop(req_id, None)
         if self.learning_enabled:
             for key in finished_keys:
@@ -641,6 +735,60 @@ class SAVERPolicyCoordinator:
 
     def update_cpu_pressure(self, pressure: float) -> None:
         self._cpu_pressure = min(1.0, max(0.0, float(pressure)))
+
+    def _observe_pace_cpu_miss(self, missed: bool) -> None:
+        sample = float(bool(missed))
+        current = self._pace_recent_miss_pressure
+        self._pace_recent_miss_pressure = (
+            sample
+            if current is None
+            else (1.0 - PACE_MISS_EWMA_ALPHA) * current
+            + PACE_MISS_EWMA_ALPHA * sample
+        )
+        self._pace_pressure_samples += 1
+
+    def _observe_pace_cpu_group(
+        self,
+        req_id: str,
+        content_id: bytes,
+        key: OffloadKey,
+        *,
+        cpu_resident: bool,
+    ) -> None:
+        """Observe one logical CPU hit/miss without inventing missing groups.
+
+        One absent physical group is sufficient to prove a logical miss.  A
+        logical hit is recorded only after every frozen KV group has been
+        observed resident for this request.  If lookup stops before that point,
+        request finalization records an incomplete observation and contributes
+        no pressure sample.
+        """
+
+        sampled = self._pace_cpu_sampled_contents.setdefault(req_id, set())
+        if content_id in sampled:
+            return
+        request_observations = self._pace_cpu_group_observations.setdefault(
+            req_id, {}
+        )
+        resident_keys = request_observations.setdefault(content_id, set())
+        if not cpu_resident:
+            self._observe_pace_cpu_miss(True)
+            sampled.add(content_id)
+            request_observations.pop(content_id, None)
+        else:
+            resident_keys.add(key)
+            if len(resident_keys) >= self.expected_kv_groups:
+                self._observe_pace_cpu_miss(False)
+                sampled.add(content_id)
+                request_observations.pop(content_id, None)
+        if not request_observations:
+            self._pace_cpu_group_observations.pop(req_id, None)
+
+    def _pace_pressure(self) -> float:
+        return pace_effective_pressure(
+            self._cpu_pressure,
+            self._pace_recent_miss_pressure,
+        )
 
     def update_ssd_stats(self, stats: dict[str, Any]) -> None:
         capacity = int(stats.get("capacity_bytes", 0) or 0)
@@ -1426,6 +1574,71 @@ class SAVERPolicyCoordinator:
             )
             return base
 
+        if isinstance(engine, PACEEvictionEngine):
+            pace = engine.snapshot(
+                self._pace_pressure(),
+                pressure_available=(
+                    self._cpu_pressure is not None
+                    or self._pace_recent_miss_pressure is not None
+                ),
+            )
+            base.update(
+                {
+                    "eviction_engine": {
+                        "algorithm": pace["algorithm"],
+                        "selection_contract": pace[
+                            "selection_contract"
+                        ],
+                        "ghost_key_scope": pace["ghost_key_scope"],
+                        "scoring_contract": pace["scoring_contract"],
+                        "requested_victims": int(requested_victims),
+                        "candidate_count": int(candidate_count),
+                        "selection_count": int(pace["selection_count"]),
+                        "fallback_count": int(pace["fallback_count"]),
+                        "pending_proposal_count": int(
+                            pace["pending_proposal_count"]
+                        ),
+                    },
+                    "pace": {
+                        "pressure_available": pace["pressure_available"],
+                        "pressure": pace["pressure"],
+                        "weights": pace["weights"],
+                        "learner": pace["learner"],
+                        "pressure_components": {
+                            "cpu_pressure": self._cpu_pressure,
+                            "recent_cpu_miss_ewma": (
+                                self._pace_recent_miss_pressure
+                            ),
+                            "sample_count": self._pace_pressure_samples,
+                            "incomplete_logical_observation_count": (
+                                self._pace_incomplete_pressure_observations
+                            ),
+                            "pending_incomplete_logical_observation_count": sum(
+                                len(contents)
+                                for contents in self._pace_cpu_group_observations.values()
+                            ),
+                            "source": (
+                                "complete_logical_cpu_miss_ewma_0.05_with_"
+                                "cpu_occupancy_floor_0.15"
+                            ),
+                        },
+                    },
+                    "ftrl": None,
+                    "ghost": {
+                        **pace["ghost"],
+                        "registry_included": False,
+                        "registry_required_for_current_decision": False,
+                        "event_stream_audited_separately": True,
+                    },
+                    "rng": {
+                        "required": False,
+                        "state": None,
+                        "unavailable_reason": "pace_is_deterministic",
+                    },
+                }
+            )
+            return base
+
         with engine._counter_lock:
             exploration_ready = (
                 engine.exploration_rate > 0.0
@@ -1689,6 +1902,15 @@ class SAVERPolicyCoordinator:
         n: int,
     ) -> list[OffloadKey]:
         self._pending_eviction_diagnostic = None
+        # Scheduler ownership is serial.  Any proposal that survived to a new
+        # decision was never physically applied and must not train later.
+        self._eviction_meta.clear()
+        self._eviction_decision_ids.clear()
+        discard = getattr(
+            self.eviction_engine, "discard_pending_proposals", None
+        )
+        if callable(discard):
+            discard()
         diagnostic = self.metrics_mode == "diagnostic"
         if n <= 0 or len(candidates) < n:
             return []
@@ -1708,6 +1930,17 @@ class SAVERPolicyCoordinator:
                 signals = self.snapshot(key, ref_count=block.ref_cnt)
                 meta = self._meta(self._state(key))
                 meta["ref_count"] = block.ref_cnt
+                meta["cpu_pressure"] = self._cpu_pressure
+                if self.policy_mode == "pace":
+                    meta.update(
+                        {
+                            "logical_content_id": self.content_id(key),
+                            "group_index": int(get_offload_group_idx(key)),
+                            "expected_kv_groups": int(
+                                self.expected_kv_groups
+                            ),
+                        }
+                    )
                 payload.append((key, meta))
                 if diagnostic:
                     signals_by_key[key] = signals
@@ -1731,9 +1964,19 @@ class SAVERPolicyCoordinator:
                 n,
                 Tier.CPU,
                 current_step=self._step,
+                **(
+                    {"pressure": self._pace_pressure()}
+                    if self.policy_mode == "pace"
+                    else {}
+                ),
             )
         except Exception as exc:
             fallback_reason = type(exc).__name__
+            discard = getattr(
+                self.eviction_engine, "discard_pending_proposals", None
+            )
+            if callable(discard):
+                discard()
             self._record("policy_fallback", action="evict", reason=fallback_reason)
             if diagnostic:
                 self._pending_eviction_diagnostic = {
@@ -1750,6 +1993,11 @@ class SAVERPolicyCoordinator:
             key not in allowed for key in selected
         ):
             fallback_reason = "invalid_candidates"
+            discard = getattr(
+                self.eviction_engine, "discard_pending_proposals", None
+            )
+            if callable(discard):
+                discard()
             self._record("policy_fallback", action="evict", reason=fallback_reason)
             if diagnostic:
                 self._pending_eviction_diagnostic = {
@@ -2020,7 +2268,9 @@ class SAVERPolicyCoordinator:
         applied_count: int | None = None,
     ) -> None:
         state = self._state(key)
-        meta = self._eviction_meta.pop(key, self._meta(state))
+        proposed_meta = self._eviction_meta.pop(key, None)
+        learner_proposal_present = proposed_meta is not None
+        meta = proposed_meta if proposed_meta is not None else self._meta(state)
         decision_id = self._eviction_decision_ids.pop(key, None)
         if self.metrics_mode == "diagnostic" and decision_id is not None:
             self._record(
@@ -2036,16 +2286,18 @@ class SAVERPolicyCoordinator:
                 success=True,
                 future_gpu_or_ssd_completion_is_policy_input=False,
             )
-        if self.learning_enabled:
+        learner_committed = False
+        if self.learning_enabled and learner_proposal_present:
             assert self.eviction_engine is not None
             if self.ghost_clock_mode == "local_access":
-                self.eviction_engine.record_eviction(key, meta)
+                commit_result = self.eviction_engine.record_eviction(key, meta)
             else:
-                self.eviction_engine.record_eviction(
+                commit_result = self.eviction_engine.record_eviction(
                     key,
                     meta,
                     observation_step=self._step,
                 )
+            learner_committed = commit_result is not False
         state.cpu_resident = False
         self._refresh_backing_reserve_key(key, state)
         state.last_action = "evict"
@@ -2064,10 +2316,20 @@ class SAVERPolicyCoordinator:
         if self.learning_enabled:
             feedback_fields = {
                 "key_id": self.key_text(key),
+                "policy_mode": self.policy_mode,
                 "feedback": "eviction",
                 "success": True,
+                "learner_committed": learner_committed,
+                "learner_proposal_present": learner_proposal_present,
                 "dimension_scores": meta.get("_saver_dim_scores", {}),
             }
+            if self.policy_mode == "pace":
+                feedback_fields.update(
+                    {
+                        "ghost_feedback_scope": "logical_content",
+                        "logical_content_id": self.content_id(key).hex(),
+                    }
+                )
             if decision_id is not None:
                 feedback_fields["decision_id"] = decision_id
             self._record("policy_feedback", **feedback_fields)
@@ -2082,6 +2344,8 @@ class SAVERPolicyCoordinator:
         self._lookup_order.clear()
         self._request_positions.clear()
         self._ready_accesses.clear()
+        self._pace_ready_feedback_contents.clear()
+        self._pace_ready_group_observations.clear()
         self._store_decisions.clear()
         self._eviction_meta.clear()
         self._eviction_decision_ids.clear()
@@ -2092,11 +2356,20 @@ class SAVERPolicyCoordinator:
         self._inflight_cpu_backing_keys.clear()
         self._recompute_profiles.clear()
         self._feature_stats.clear()
+        self._pace_recent_miss_pressure = None
+        self._pace_pressure_samples = 0
+        self._pace_cpu_group_observations.clear()
+        self._pace_cpu_sampled_contents.clear()
+        self._pace_incomplete_pressure_observations = 0
         reset_key_history = getattr(self.engine, "reset_key_history", None)
         if callable(reset_key_history):
             reset_key_history()
         if self.eviction_engine is not None:
-            self.eviction_engine.ghosts.clear()
+            reset_eviction_engine = getattr(self.eviction_engine, "reset", None)
+            if callable(reset_eviction_engine):
+                reset_eviction_engine()
+            else:
+                self.eviction_engine.ghosts.clear()
 
     def feature_summary(self) -> dict[str, dict[str, float]]:
         result = {}
@@ -2221,9 +2494,15 @@ class SAVERPolicyCoordinator:
         if self.metrics is not None:
             self.metrics.record(event, **fields)
 
-    def _weight_snapshot(self) -> dict[str, list[float]]:
+    def _weight_snapshot(self) -> dict[str, Any]:
         if self.eviction_engine is None:
             return {}
+        if isinstance(self.eviction_engine, PACEEvictionEngine):
+            return {
+                "pace": self.eviction_engine.weight_snapshot(
+                    self._pace_pressure()
+                )
+            }
         return {
             f"group_{index}": self.eviction_engine.ftrl.get_weights(index).tolist()
             for index in range(self.eviction_engine.ftrl.num_groups)
@@ -2236,6 +2515,7 @@ class SAVERPolicyCoordinator:
             "token_count": state.token_count,
             "last_access_step": state.last_access_step,
             "access_count": state.access_count,
+            "reuse_count": state.reuse_count,
             "ref_count": 0,
             "shared_prefix_degree": max(0, len(state.active_requests) - 1),
             "dependent_count": state.dependent_count,
@@ -2285,6 +2565,9 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
     ) -> list[tuple[OffloadKey, BlockStatus]] | None:
         if n == 0:
             return []
+        self.coordinator.update_cpu_pressure(
+            len(self.blocks) / max(1, self.cache_capacity)
+        )
         candidate_limit = max(64, 4 * n)
         diagnostic = self.coordinator.metrics_mode == "diagnostic"
         candidates: list[tuple[OffloadKey, BlockStatus]] = []

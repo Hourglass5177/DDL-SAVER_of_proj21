@@ -99,10 +99,35 @@ def test_metrics_expand_batched_policy_decision_and_feedback_counts(tmp_path):
         success=True,
         event_count=3,
     )
+    metrics.record(
+        "policy_feedback",
+        policy_mode="pace",
+        feedback="eviction",
+        success=True,
+        learner_committed=True,
+        ghost_feedback_scope="logical_content",
+    )
+    metrics.record(
+        "policy_feedback",
+        policy_mode="pace",
+        feedback="eviction",
+        success=True,
+        learner_committed=False,
+        ghost_feedback_scope="logical_content",
+    )
+    metrics.record("policy_weight_update", policy_mode="pace")
+    metrics.record("policy_weight_update", policy_mode="saver")
     metrics.flush()
     result = aggregate_metrics(tmp_path, "run")
     assert result["policy_decisions"]["load"]["accepted"] == 4
     assert result["policy_feedback"]["reuse"] == 3
+    assert result["policy_feedback"]["eviction"] == 2
+    assert result["eviction_count"] == 2
+    assert result["policy_eviction_learner_commits"] == 1
+    assert result["pace_logical_eviction_commits"] == 1
+    assert result["policy_weight_updates"] == 2
+    assert result["pace_weight_updates"] == 1
+    assert result["ftrl_updates"] == 1
 
 
 def test_adaptive_metrics_expand_policy_feedback_event_count(tmp_path):
@@ -2700,6 +2725,13 @@ def test_capacity_diagnostic_is_isolated_from_formal_command_and_gates():
     assert diagnostic[
         diagnostic.index("--saver-store-admission-mode") + 1
     ] == "adaptive"
+    args.saver_policy_mode = "pace"
+    pace_capacity = competition_metrics._build_capacity_command(
+        args, "saver-offload", 2, Path("/tmp/pace-capacity"), 8012
+    )
+    assert pace_capacity[
+        pace_capacity.index("--saver-policy-mode") + 1
+    ] == "pace"
 
     diagnostic_args = SimpleNamespace(
         capacity_boundary_diagnostic=True,

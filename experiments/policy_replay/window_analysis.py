@@ -67,7 +67,11 @@ class _DecisionStats:
             raise ContractError("window comparison decisions must have candidates and victims")
         if self.decision_count:
             self._semantic_hasher.update(b",")
-        semantic_row = {key: value for key, value in row.items() if key != "decision_cpu_ns"}
+        semantic_row = {
+            key: value
+            for key, value in row.items()
+            if key not in {"decision_cpu_ns", "timing_ns"}
+        }
         self._semantic_hasher.update(canonical_json_bytes(semantic_row)[:-1])
         candidate_count = len(candidates)
         self.decision_count += 1

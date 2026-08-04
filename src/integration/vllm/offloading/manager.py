@@ -208,13 +208,13 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             "scheduler",
             mode=metrics_mode,
         )
-        if policy_mode in {"saver", "lru"}:
+        if policy_mode in {"saver", "pace", "lru"}:
             self._policy = SAVERAdvisoryCachePolicy(
                 cache_capacity=self._num_blocks,
                 coordinator=coordinator,
             )
         elif policy_mode != "arc":
-            raise ValueError("policy_mode must be saver, lru, or arc")
+            raise ValueError("policy_mode must be saver, pace, lru, or arc")
         else:
             from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 

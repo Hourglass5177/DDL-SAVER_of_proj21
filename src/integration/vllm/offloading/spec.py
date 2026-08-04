@@ -193,9 +193,13 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             raise ValueError("ssd_bytes_to_use cannot be negative")
         if self.eviction_policy not in {"lru", "arc"}:
             raise ValueError("eviction_policy must be lru or arc")
-        self.policy_mode = str(self.extra_config.get("policy_mode", "saver")).lower()
-        if self.policy_mode not in {"saver", "lru", "arc"}:
-            raise ValueError("policy_mode must be saver, lru, or arc")
+        self.policy_mode = str(
+            self.extra_config.get("policy_mode", "saver")
+        ).lower()
+        if self.policy_mode == "ghost-pace":
+            self.policy_mode = "pace"
+        if self.policy_mode not in {"saver", "pace", "lru", "arc"}:
+            raise ValueError("policy_mode must be saver, pace, lru, or arc")
         self.metrics_mode = str(
             self.extra_config.get("metrics_mode", "diagnostic")
         ).lower()

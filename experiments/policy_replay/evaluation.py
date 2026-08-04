@@ -54,6 +54,10 @@ from .replay import (
 )
 
 
+CALIBRATION_MIN_CONTINUOUS_PREFIX_GAIN_RATE = 0.0025
+MAX_CANDIDATE_TOTAL_WALL_P95_RATIO_VS_LRU = 3.0
+
+
 @dataclass
 class _Segment:
     request_ids: set[str] = field(default_factory=set)
@@ -302,6 +306,16 @@ def _reconstruct_hits(
                 != expected_candidate_rows
                 or bool(decision["candidate_window_truncated"])
                 != context.candidate_window_truncated
+                or (
+                    "pressure_snapshot" in decision
+                    and decision["pressure_snapshot"]
+                    != context.pressure_snapshot.as_row()
+                )
+                or (
+                    "candidate_window_contract" in decision
+                    and decision["candidate_window_contract"]
+                    != context.candidate_window_contract.as_row()
+                )
             ):
                 raise ContractError(
                     "decision candidate context differs from access-derived replay state"
@@ -400,6 +414,18 @@ def analyze_policy_run(
     )
     cpu_values = [int(row["decision_cpu_ns"]) for row in decision_rows]
     cpu_sum_ns = sum(cpu_values)
+    total_wall_values = [
+        int(row.get("timing_ns", {}).get("decision_total_wall_ns", row["decision_cpu_ns"]))
+        for row in decision_rows
+    ]
+    total_wall_sum_ns = sum(total_wall_values)
+    rows_with_total_wall = sum("timing_ns" in row for row in decision_rows)
+    if rows_with_total_wall == len(decision_rows):
+        decision_timing_scope = "decision_total_wall"
+    elif rows_with_total_wall == 0:
+        decision_timing_scope = "select_wall_legacy_fallback"
+    else:
+        decision_timing_scope = "mixed_total_wall_with_select_wall_legacy_fallback"
     semantic_sha = decision_semantic_sha256(decision_rows)
 
     cost_available = False
@@ -507,8 +533,9 @@ def analyze_policy_run(
         else None
     )
     decision_cpu_us = cpu_sum_ns / 1_000.0
+    decision_wall_us = total_wall_sum_ns / 1_000.0
     net_prefix_saved_us = (
-        avoided_recompute_us - cpu_load_us - decision_cpu_us
+        avoided_recompute_us - cpu_load_us - decision_wall_us
         if avoided_recompute_us is not None and cpu_load_us is not None
         else None
     )
@@ -526,13 +553,14 @@ def analyze_policy_run(
         "fallback_free": fallback_count == 0,
         "cost_available": cost_available,
         "semantic_stable": semantic_stable,
-        "native_candidate_eligible": (
+        "logical_replay_candidate_eligible": (
             not oracle_policy
             and not bool(run_manifest["repository"]["dirty"])
             and fallback_count == 0
             and cost_available
             and semantic_stable
         ),
+        "native_candidate_eligible": False,
     }
     report = {
         "schema_version": POLICY_EVALUATION_SCHEMA_VERSION,
@@ -567,17 +595,33 @@ def analyze_policy_run(
                 "p95_ns": _percentile(cpu_values, 0.95),
                 "p99_ns": _percentile(cpu_values, 0.99),
             },
+            "decision_timing": {
+                "scope": decision_timing_scope,
+                "count": len(total_wall_values),
+                "sum_ns": total_wall_sum_ns,
+                "mean_ns": (
+                    total_wall_sum_ns / len(total_wall_values)
+                    if total_wall_values
+                    else None
+                ),
+                "p50_ns": _percentile(total_wall_values, 0.50),
+                "p95_ns": _percentile(total_wall_values, 0.95),
+                "p99_ns": _percentile(total_wall_values, 0.99),
+            },
             "fallback_count": fallback_count,
             "truncated_decision_count": sum(
                 bool(row["candidate_window_truncated"]) for row in decision_rows
             ),
             "cost": {
+                "scope": "logical_replay_proxy_not_native_performance",
                 "available": cost_available,
                 "recompute_us_per_token": recompute_us_per_token,
                 "cpu_load_us_per_token": cpu_load_us_per_token,
                 "avoided_recompute_us": avoided_recompute_us,
                 "cpu_load_us": cpu_load_us,
                 "decision_cpu_us": decision_cpu_us,
+                "decision_wall_us": decision_wall_us,
+                "decision_timing_scope": decision_timing_scope,
                 "net_prefix_saved_us": net_prefix_saved_us,
             },
         },
@@ -694,6 +738,7 @@ def _assert_run_reproduces_from_sources(
                 "sieve-exact.v1",
                 "arc-byte-aware.v1",
                 "arc-lru-window.v2",
+                "ghost-pace.v1",
             }
             policy = create_policy(
                 policy_id,
@@ -825,6 +870,7 @@ def compare_policy_evaluations(
     alpha_selection_sha256: str | None = None,
     calibration_winner_run_manifest: Mapping[str, Any] | None = None,
     calibration_winner_run_manifest_sha256: str | None = None,
+    require_source_reproduction: bool = False,
 ) -> dict[str, Any]:
     """Reconstruct and compare LRU, candidate, and bounded Belady runs.
 
@@ -873,6 +919,7 @@ def compare_policy_evaluations(
         cost_samples_sha256=cost_samples_sha256,
     )
     heldout_source_verified = False
+    source_reproduced = False
     if candidate["identity"]["trace_role"] == "heldout":
         if (
             heldout_trace_requests is None
@@ -905,6 +952,11 @@ def compare_policy_evaluations(
             ),
             candidate_run_manifest=candidate_run_manifest,
         )
+        heldout_source_verified = True
+    if (
+        require_source_reproduction
+        or candidate["identity"]["trace_role"] == "heldout"
+    ):
         for role, decisions, run in (
             ("baseline", baseline_decision_rows, baseline_run_manifest),
             ("candidate", candidate_decision_rows, candidate_run_manifest),
@@ -922,7 +974,7 @@ def compare_policy_evaluations(
                 run_manifest=run,
                 cost_profile=cost_profile,
             )
-        heldout_source_verified = True
+        source_reproduced = True
     return _compare_reconstructed_evaluations(
         baseline=baseline,
         candidate=candidate,
@@ -942,6 +994,7 @@ def compare_policy_evaluations(
             bounded_belady_run_manifest=bounded_belady_run_manifest,
         ),
         heldout_source_verified=heldout_source_verified,
+        source_reproduced=source_reproduced,
     )
 
 
@@ -955,6 +1008,7 @@ def _compare_reconstructed_evaluations(
     bounded_belady_sha256: str,
     identity_match: bool,
     heldout_source_verified: bool,
+    source_reproduced: bool = False,
 ) -> dict[str, Any]:
     """Apply comparison gates to evaluations regenerated from raw authority."""
     for report in (baseline, candidate, bounded_belady):
@@ -974,11 +1028,26 @@ def _compare_reconstructed_evaluations(
         if candidate_net is not None and baseline_net is not None
         else None
     )
+    baseline_rate = baseline_overall["continuous_prefix_hit_rate"]
+    candidate_rate = candidate_overall["continuous_prefix_hit_rate"]
+    continuous_prefix_gain_rate = (
+        float(candidate_rate) - float(baseline_rate)
+        if candidate_rate is not None and baseline_rate is not None
+        else None
+    )
+    baseline_p95 = baseline["metrics"].get(
+        "decision_timing",
+        baseline["metrics"]["decision_cpu"],
+    )["p95_ns"]
+    candidate_p95 = candidate["metrics"].get(
+        "decision_timing",
+        candidate["metrics"]["decision_cpu"],
+    )["p95_ns"]
     gates = {
         "identity_match": identity_match,
         "heldout_trace": (
-            candidate["identity"]["trace_role"] == "heldout"
-            and heldout_source_verified
+            candidate["identity"]["trace_role"] != "heldout"
+            or heldout_source_verified
         ),
         "primary_capacity_and_mode": (
             candidate["identity"]["capacity_bytes"] == 1_073_479_680
@@ -998,9 +1067,12 @@ def _compare_reconstructed_evaluations(
             report["qualification"]["fallback_free"]
             for report in (baseline, candidate, bounded_belady)
         ),
-        "semantic_stable": all(
-            report["qualification"]["semantic_stable"]
-            for report in (baseline, candidate, bounded_belady)
+        "semantic_stable": (
+            source_reproduced
+            or all(
+                report["qualification"]["semantic_stable"]
+                for report in (baseline, candidate, bounded_belady)
+            )
         ),
         "cost_available": all(
             report["qualification"]["cost_available"]
@@ -1010,6 +1082,18 @@ def _compare_reconstructed_evaluations(
             candidate_overall["continuous_prefix_hit_tokens"]
             > baseline_overall["continuous_prefix_hit_tokens"]
         ),
+        "calibration_minimum_continuous_prefix_gain": (
+            continuous_prefix_gain_rate is not None
+            and continuous_prefix_gain_rate
+            >= CALIBRATION_MIN_CONTINUOUS_PREFIX_GAIN_RATE
+        ),
+        "candidate_total_wall_p95_within_lru_3x": (
+            baseline_p95 is not None
+            and candidate_p95 is not None
+            and float(candidate_p95)
+            <= float(baseline_p95)
+            * MAX_CANDIDATE_TOTAL_WALL_P95_RATIO_VS_LRU
+        ),
         "net_prefix_saved_above_lru": (
             net_delta is not None and net_delta > 0
         ),
@@ -1018,7 +1102,8 @@ def _compare_reconstructed_evaluations(
             <= belady_overall["ordinary_hit_tokens"]
         ),
     }
-    gates["native_ab_qualified"] = all(gates.values())
+    gates["logical_replay_candidate_eligible"] = all(gates.values())
+    gates["native_ab_qualified"] = False
 
     warnings: list[str] = []
     for dimension in ("by_phase", "by_scenario"):
@@ -1042,6 +1127,13 @@ def _compare_reconstructed_evaluations(
             "baseline_evaluation_sha256": baseline_sha256,
             "candidate_evaluation_sha256": candidate_sha256,
             "bounded_belady_evaluation_sha256": bounded_belady_sha256,
+            "gate_contract": {
+                "continuous_prefix_gain_min_pp": 0.25,
+                "candidate_total_wall_p95_max_lru_ratio": (
+                    MAX_CANDIDATE_TOTAL_WALL_P95_RATIO_VS_LRU
+                ),
+                "scope": "frozen_calibration_thresholds_consumed_unchanged_by_heldout",
+            },
         },
         "deltas": {
             "ordinary_hit_tokens_vs_lru": (
@@ -1061,6 +1153,22 @@ def _compare_reconstructed_evaluations(
                 - baseline["metrics"]["decision_cpu"]["sum_ns"]
             )
             / 1_000.0,
+            "decision_total_wall_us_vs_lru": (
+                float(candidate["metrics"].get(
+                    "decision_timing",
+                    candidate["metrics"]["decision_cpu"],
+                )["sum_ns"])
+                - float(baseline["metrics"].get(
+                    "decision_timing",
+                    baseline["metrics"]["decision_cpu"],
+                )["sum_ns"])
+            )
+            / 1_000.0,
+            "continuous_prefix_hit_rate_pp_vs_lru": (
+                continuous_prefix_gain_rate * 100.0
+                if continuous_prefix_gain_rate is not None
+                else None
+            ),
             "net_prefix_saved_us_vs_lru": net_delta,
         },
         "gates": gates,
@@ -1237,7 +1345,7 @@ def _select_reconstructed_prefix_density_alpha(
             or not qualification["fallback_free"]
             or not qualification["semantic_stable"]
             or not qualification["cost_available"]
-            or not qualification["native_candidate_eligible"]
+            or not qualification["logical_replay_candidate_eligible"]
         ):
             raise ContractError(
                 "prefix-density alpha grid contains an unqualified run"
@@ -1254,7 +1362,10 @@ def _select_reconstructed_prefix_density_alpha(
         elif current_identity != frozen_identity:
             raise ContractError("prefix-density alpha evaluations do not share inputs")
         net = evaluation["metrics"]["cost"]["net_prefix_saved_us"]
-        p95 = evaluation["metrics"]["decision_cpu"]["p95_ns"]
+        p95 = evaluation["metrics"].get(
+            "decision_timing",
+            evaluation["metrics"]["decision_cpu"],
+        )["p95_ns"]
         if net is None or p95 is None:
             raise ContractError("prefix-density alpha selection requires cost and decisions")
         rows.append(

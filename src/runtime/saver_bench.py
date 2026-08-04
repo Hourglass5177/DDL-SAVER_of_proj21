@@ -112,16 +112,38 @@ from src.runtime.adaptive_trace import load_trace, verify_formal_v2_token_lcp
 
 
 def _effective_policy_mode(
-    connector_mode: str | None, ablation: str | None
+    connector_mode: str | None,
+    ablation: str | None,
+    requested_policy_mode: str | None = None,
 ) -> str | None:
     """Return the policy mode owned by the primary SAVER offload path.
 
     Other connectors do not implement this public SAVER policy contract, so
-    their result artifacts must not imply a SAVER or LRU policy mode.
+    their result artifacts must not imply a SAVER, PACE, or LRU policy mode.
     """
     if connector_mode != "saver-offload":
+        if requested_policy_mode not in {None, ""}:
+            raise ValueError(
+                "saver_policy_mode requires connector_mode=saver-offload"
+            )
         return None
-    return "lru" if ablation == "no_ghost_ftrl" else "saver"
+    requested = (
+        None
+        if requested_policy_mode in {None, ""}
+        else str(requested_policy_mode).lower()
+    )
+    if requested == "ghost-pace":
+        requested = "pace"
+    if requested not in {None, "saver", "pace", "lru"}:
+        raise ValueError("saver_policy_mode must be saver, pace, or lru")
+    inferred = "lru" if ablation == "no_ghost_ftrl" else "saver"
+    if requested is not None and ablation == "no_ghost_ftrl" and requested != "lru":
+        raise ValueError(
+            "no_ghost_ftrl ablation requires saver_policy_mode=lru"
+        )
+    if requested == "pace" and ablation not in {None, ""}:
+        raise ValueError("saver_policy_mode=pace does not accept ablation selectors")
+    return requested or inferred
 
 
 def _saver_ghost_clock_config(
@@ -131,6 +153,7 @@ def _saver_ghost_clock_config(
     metrics_mode: str,
     saver_ghost_clock_mode: str = "scheduler",
     saver_ghost_clock_ab: bool = False,
+    saver_policy_mode: str | None = None,
 ) -> dict[str, str | bool]:
     """Validate and serialize the diagnostic-only ghost-clock selector."""
     mode = str(saver_ghost_clock_mode).lower()
@@ -141,7 +164,9 @@ def _saver_ghost_clock_config(
     if not isinstance(saver_ghost_clock_ab, bool):
         raise ValueError("saver_ghost_clock_ab must be boolean")
     if saver_ghost_clock_ab and not (
-        _effective_policy_mode(connector_mode, ablation) == "saver"
+        _effective_policy_mode(
+            connector_mode, ablation, saver_policy_mode
+        ) == "saver"
         and str(metrics_mode).lower() == "diagnostic"
     ):
         raise ValueError(
@@ -362,11 +387,14 @@ def _single_result_policy_config(args: argparse.Namespace) -> dict[str, Any]:
             args, "saver_ghost_clock_mode", "scheduler"
         ),
         saver_ghost_clock_ab=getattr(args, "saver_ghost_clock_ab", False),
+        saver_policy_mode=getattr(args, "saver_policy_mode", None),
     )
     return {
         "ablation": ablation,
         "effective_policy_mode": _effective_policy_mode(
-            getattr(args, "connector_mode", None), ablation
+            getattr(args, "connector_mode", None),
+            ablation,
+            getattr(args, "saver_policy_mode", None),
         ),
         **ghost_clock,
     }
@@ -1623,6 +1651,7 @@ def _build_server_cmd(
     metrics_mode: str | None = None,
     saver_ghost_clock_mode: str = "scheduler",
     saver_ghost_clock_ab: bool = False,
+    saver_policy_mode: str | None = None,
     kv_cache_dtype: str | None = None,
     block_size: int | None = None,
     saver_same_boundary_diagnostic: dict[str, Any] | None = None,
@@ -1683,6 +1712,17 @@ def _build_server_cmd(
             and saver_capacity_boundary_diagnostic is not None
         ):
             raise ValueError("SAVER diagnostic connector modes are mutually exclusive")
+        if (
+            saver_policy_mode not in {None, ""}
+            and (
+                saver_same_boundary_diagnostic is not None
+                or saver_capacity_boundary_diagnostic is not None
+            )
+        ):
+            raise ValueError(
+                "SAVER physical diagnostics own policy_mode=lru and reject "
+                "--saver-policy-mode"
+            )
         if saver_same_boundary_diagnostic is not None:
             connector_name = _SAVER_SAME_BOUNDARY_CONNECTOR_NAME
             connector_module = _SAVER_SAME_BOUNDARY_CONNECTOR_MODULE
@@ -1726,6 +1766,7 @@ def _build_server_cmd(
             metrics_mode=effective_metrics_mode,
             saver_ghost_clock_mode=saver_ghost_clock_mode,
             saver_ghost_clock_ab=saver_ghost_clock_ab,
+            saver_policy_mode=saver_policy_mode,
         )
         extra_cfg = {
             "spec_name": "SAVEROffloadingSpec",
@@ -1764,7 +1805,7 @@ def _build_server_cmd(
             "mlt_staging_pool_bytes": int(mlt_staging_pool_mb * 1024 ** 2),
             "eviction_policy": "lru",
             "policy_mode": _effective_policy_mode(
-                connector_mode, ablation
+                connector_mode, ablation, saver_policy_mode
             ),
             "admission_enabled": ablation != "no_admission",
             "metrics_dir": str(root / "metrics"),
@@ -2020,6 +2061,7 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
             args, "saver_ghost_clock_mode", "scheduler"
         ),
         saver_ghost_clock_ab=getattr(args, "saver_ghost_clock_ab", False),
+        saver_policy_mode=getattr(args, "saver_policy_mode", None),
         kv_cache_dtype=getattr(args, "kv_cache_dtype", None),
         block_size=(
             int(getattr(args, "service_gate_block_tokens", 16))
@@ -6185,6 +6227,14 @@ def _collect_saver_internals(path: str = "", expected_run_id: str = "") -> dict:
             "ghost_hits": d.get("ghost_hits", {}),
             "ghost_total": sum(d.get("ghost_hits", {}).values()),
             "ftrl_updates": d.get("ftrl_updates", 0),
+            "policy_weight_updates": d.get("policy_weight_updates", 0),
+            "pace_weight_updates": d.get("pace_weight_updates", 0),
+            "policy_eviction_learner_commits": d.get(
+                "policy_eviction_learner_commits", 0
+            ),
+            "pace_logical_eviction_commits": d.get(
+                "pace_logical_eviction_commits", 0
+            ),
             "eviction_count": d.get("eviction_count", 0),
             "forced_eviction_count": d.get("forced_eviction_count", 0),
             "demote_count": d.get("demote_count", 0),
@@ -8396,6 +8446,13 @@ async def _run_single_config(args: argparse.Namespace) -> dict[str, Any]:
             "policy_feedback": saver_int.get("policy_feedback", {}),
             "policy_fallbacks": saver_int.get("policy_fallbacks", {}),
             "policy_weight_updates": saver_int.get("policy_weight_updates", 0),
+            "pace_weight_updates": saver_int.get("pace_weight_updates", 0),
+            "policy_eviction_learner_commits": saver_int.get(
+                "policy_eviction_learner_commits", 0
+            ),
+            "pace_logical_eviction_commits": saver_int.get(
+                "pace_logical_eviction_commits", 0
+            ),
             "policy_feature_summary": saver_int.get(
                 "policy_feature_summary", {}
             ),
@@ -8988,6 +9045,15 @@ def _parse_args():
                             "multi_round", "prefix_fork", "recency_trap", "hot_prefix_then_noise", "load_cancel_recovery"])
     p.add_argument("--ablation", choices=_ABLATION_MODES, default=None,
                    help="Disable one implemented component for an ablation run")
+    p.add_argument(
+        "--saver-policy-mode",
+        choices=["saver", "pace", "lru"],
+        default=None,
+        help=(
+            "Explicit SAVER CPU replacement selector; pace is the non-default "
+            "Ghost-PACE candidate and is never inferred from an ablation"
+        ),
+    )
     p.add_argument("--cpu-pressure", action="store_true")
     p.add_argument(
         "--trace-pair-diagnostic",
@@ -9435,6 +9501,7 @@ def main():
         ),
         saver_ghost_clock_mode=args.saver_ghost_clock_mode,
         saver_ghost_clock_ab=args.saver_ghost_clock_ab,
+        saver_policy_mode=args.saver_policy_mode,
     )
     if (
         args.saver_store_frontier_growth_factor is not None

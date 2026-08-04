@@ -1931,6 +1931,12 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
             args, "saver_ghost_clock_mode", "scheduler"
         ),
         saver_ghost_clock_ab=getattr(args, "saver_ghost_clock_ab", False),
+        saver_policy_mode=(
+            getattr(args, "_saver_policy_mode", None)
+            or getattr(args, "saver_policy_mode", None)
+            if mode == "saver-offload"
+            else None
+        ),
         kv_cache_dtype=args.kv_cache_dtype,
         enable_request_id_headers=bool(getattr(args, "_trace_path", None)),
         workload="serving_goodput",
@@ -2868,7 +2874,16 @@ def _saver_policy_identity(args: argparse.Namespace, mode: str) -> dict[str, Any
             "ghost_clock_ab": False,
             "saver_policy_pair": False,
         }
-    inferred_policy_mode = "lru" if ablation == "no_ghost_ftrl" else "saver"
+    requested_policy_mode = (
+        getattr(args, "_saver_policy_mode", None)
+        or getattr(args, "saver_policy_mode", None)
+        or "saver"
+    )
+    if requested_policy_mode not in {"saver", "pace", "lru"}:
+        raise ValueError("SAVER policy mode must be saver, pace, or lru")
+    inferred_policy_mode = (
+        "lru" if ablation == "no_ghost_ftrl" else requested_policy_mode
+    )
     ghost_clock_mode = str(
         getattr(args, "saver_ghost_clock_mode", "scheduler")
     ).lower()
@@ -2895,9 +2910,8 @@ def _saver_policy_identity(args: argparse.Namespace, mode: str) -> dict[str, Any
         raise ValueError(
             "local_access ghost clock is reserved for --saver-ghost-clock-pair"
         )
-    requested_policy_mode = getattr(args, "_saver_policy_mode", None)
     if (
-        requested_policy_mode is not None
+        getattr(args, "_saver_policy_mode", None) is not None
         and requested_policy_mode != inferred_policy_mode
     ):
         raise ValueError(
@@ -4107,6 +4121,8 @@ def _build_capacity_command(
         "--runtime-parent",
         str(run_dir / "server-runtime"),
     ]
+    if mode == "saver-offload" and getattr(args, "saver_policy_mode", None):
+        command.extend(["--saver-policy-mode", args.saver_policy_mode])
     if capacity_boundary_diagnostic:
         if mode != "saver-offload":
             raise ValueError(
@@ -4559,6 +4575,15 @@ def _parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--saver-policy-mode",
+        choices=["saver", "pace", "lru"],
+        default=None,
+        help=(
+            "explicit SAVER replacement selector persisted in every point; "
+            "pace selects Ghost-PACE without an ablation"
+        ),
+    )
+    parser.add_argument(
         "--connectivity-only",
         action="store_true",
         help=(
@@ -4766,6 +4791,15 @@ def main() -> None:
         raise SystemExit(
             "--saver-ghost-clock-pair is incompatible with --saver-policy-pair"
         )
+    if args.saver_policy_pair and args.saver_policy_mode is not None:
+        raise SystemExit(
+            "--saver-policy-pair owns its saver/lru selectors; do not combine "
+            "it with --saver-policy-mode"
+        )
+    if args.saver_ghost_clock_pair and args.saver_policy_mode not in {None, "saver"}:
+        raise SystemExit(
+            "--saver-ghost-clock-pair requires --saver-policy-mode saver"
+        )
     if args.saver_ghost_clock_pair and not args.diagnostic:
         raise SystemExit("--saver-ghost-clock-pair requires --diagnostic")
     if args.saver_ghost_clock_pair and not args.connectivity_only:
@@ -4867,6 +4901,19 @@ def main() -> None:
             "--throughput-diagnostic-confirmations must be positive"
         )
     modes = _parse_modes(args.modes, diagnostic=args.diagnostic)
+    if args.saver_policy_mode is not None and "saver-offload" not in modes:
+        raise SystemExit(
+            "--saver-policy-mode requires saver-offload in --modes"
+        )
+    if args.capacity_diagnostic_fillers is not None and args.saver_policy_mode is not None:
+        raise SystemExit(
+            "--capacity-diagnostic-fillers owns deterministic LRU and rejects "
+            "--saver-policy-mode"
+        )
+    if args.saver_promotion_shadow and args.saver_policy_mode not in {None, "saver"}:
+        raise SystemExit(
+            "--saver-promotion-shadow requires --saver-policy-mode saver"
+        )
     if args.saver_ghost_clock_pair and modes != ["saver-offload"]:
         raise SystemExit(
             "--saver-ghost-clock-pair requires exactly --modes saver-offload"
