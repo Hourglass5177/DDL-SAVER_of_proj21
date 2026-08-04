@@ -33,74 +33,35 @@
   排空，严格schema/汇总validator及默认关闭/语义相等/三态/censor/overwrite/overflow测试通过。
   Sol-high证据为目标`compileall`、import/schema、`7 passed in 12.04s`、最终ledger单测
   `1 passed in 8.97s`和`git diff --check`；主Agent按工作流直接采信，未机械重跑。
+- PCCL-v5事务链credit已形成并推送clean checkpoint
+  `7286276dabfa806062caf128eecd4e6c25ee9f53`。本地聚焦`69 passed in 11.40s`，同一云端项目环境
+  复核`69 passed in 8.14s`；唯一canonical Fast相对冻结LRU普通命中`+10,640`，但连续prefix
+  `-608 / -0.030924 pp`，外部冻结成本净节省低`8.992175 s`。P95仅`1.186639x`且fallback为0，
+  说明淘汰原因是目标质量而非速度。v5冻结为Fast No-Go；没有重跑LRU/Belady/cost，也没有
+  repeat、heldout、原生A/B、seed/rate/8192或矩阵。
 
 ### 当前唯一任务
 
-v4证明“区分首断点recall”能修复单个错误decision并较v3增加480个连续tokens，但没有解决全局
-**信用稀疏、延迟和目标污染**。本次`/goal resume`按用户约定构成新的书面 **Go**：当前唯一任务
-是实现并Fast证伪PCCL-v5；不再停留在ledger审计，也不扩展到heldout、原生A/B、goodput、容量
-搜索或完整矩阵。
+PCCL-v5已经完成并按双门失败停止。当前唯一任务转为**v6设计审计与最便宜证伪规划**，暂不修改
+代码、不运行新策略回放：定位为什么按链合并false后，普通命中仍`+10,640`但连续prefix跌到LRU
+以下，尤其解释shift `-2,944`、multi-tenant `-2,624`的集中退化。
 
-PCCL-v5本地源码候选已完成：当前身份为`ghost-pace.v5`，scoring/compiled-state
-为`pace.transactional-chain-credit-compiled-prefix-frontier-tier.v6`/v2。每个opaque request
-generation只保留常数大小chain credit；请求结束前不改learner，unknown/incomplete/rollback/
-cap/order异常整链abort；重复false每链合并为一次、总scale最多0.25且只进slow recency/reuse；
-true始终可进slow，只有驱逐与finish处于同一已观测高压episode时才进fast。episode只来自
-`effective_pressure > 0.20`低/高切换，不读取外部phase/scenario标签。v4 ledger保持冻结历史，
-v5 factory明确拒绝新ledger，避免用旧schema误报finish-time更新。
+当前首选改革不是放大LRU，而是把现有模糊`expert_blame`升级为**真实专家责任 + 固定分享的在线
+专家混合**：仍在64块LRU安全窗口内，让recency、TinyLFU式复用、prefix-survival三个专家分别
+明确提出victim；只惩罚实际主张了后来首断点miss的专家，并用fixed-share/有界遗忘在已观测压力
+切换时快速恢复探索。Ghost和“负熵正则乘法权重更新”继续作为核心，低压允许接近LRU，高压由
+在线混合主导；公开名称不得夸大成完整FTRL-Proximal。
 
-生产、logical replay、native snapshot reproduction和直接合同已接线；PACE选择仍为原
-`max(64,4*n)`窗口、`O(window)`，chain finish摊销`O(1)`，状态上限仍为tracker/chain 4096、
-Ghost 512、replay history 65,536。项目环境聚焦验证为两个直接模块`69 passed in 11.40s`；
-另有编译与`git diff --check`通过。该结果只证明当前源码合同/聚焦正确性，不是命中、净节省、
-吞吐或有效上下文收益。
+设计审计必须先回答：512项精确Ghost导致47,120次overflow后，是否可用带衰减的TinyLFU式
+责任sketch扩大可行动反馈覆盖；sketch碰撞/陈旧信用能否fail closed；fixed-share是否只用历史
+pressure和已完成feedback；prefix目标头与普通吞吐头如何分离，避免false再次污染首断点目标。
+预算仍是选择`O(window)`、feedback摊销`O(1)`、全部状态硬上限、事务提交、无未来标签；不扩大
+窗口、不扫描full resident、不修改SSD/payload/allocator/ref/promotion/异步数据面。
 
-下一步只在本文所在source checkpoint通过Git身份核对后，于云端clean detached worktree跑一次
-既定canonical bounded PCCL-v5。纯LRU、Belady和cost直接继承冻结authority。
-若聚焦正确性回归、fallback非0、连续prefix低于`+0.25 pp`、净节省不严格高于LRU，或P95超过
-LRU 3x，立即No-Go；不得追加seed/rate/8192或进入heldout、原生A/B。
-
-云端在clean detached `beacdbb`、项目Python 3.12.13、CPU 0、原canonical 122,880-event access、
-455块容量上只运行一次ledger-only direct replay。decision semantic仍为冻结v4
-`e10b900de7053122541b5dc55630ad4ddbd415987751737451433a3978cfe020`；没有写decision trace，
-不计性能样本，也没有运行LRU、Belady、cost、analyze、heldout或原生A/B。932条ledger row严格
-闭合：48,564 evictions = 932 recalls + 47,120 overflow + 0 overwrite + 512 final；recall为
-13 true、919 false、0 unknown，其中496被censor、436实际更新learner。
-
-结果看见前预注册的两个25%入口门均通过。有效false质量为`20.250941`，其中同一request-chain/
-外部episode首个false后的重复质量`19.936303 / 98.4463%`；有效true质量仅`0.673931`（6行），
-但全部在其eviction episode内返回且早于该episode至少一个后续decision。故PCCL-v5得到的只是
-**信号入口Go**：重复false确为主要污染源，true虽可行动但极稀疏。它不是性能收益、稳定性或原生
-吞吐证明；本次Go只把它升级为待聚焦验证和一次固定点证伪的Fast实现。
-
-为支持unknown整链隔离，真正实现需延迟到request finish再事务提交；额外只读postprocess显示
-有效true中4/6在finish后仍赶得上同一外部episode后续decision，质量占`60.6626%`，仍过25%。
-该值不与预注册的recall时点`100%`混称，也仍受仅6个有效true的小样本限制。
-
-事后episode键使用trace的`scenario/phase/pressure_epoch`，只用于分析且未进入policy。未来实现
-必须仅用已观测pressure/bank和有界匿名chain generation重建在线episode/链边界，不能照搬这些
-标签。unknown本次为0，因而unknown隔离只有合同/聚焦测试依据；不得写成数据已验证。
-
-v4保留Ghost引导的负熵正则乘法权重更新、三专家、17个pressure banks、快慢压力记忆、低压
-LRU旁路和高压学习接管。物理候选窗口仍为`max(64,4*n)`，selection/临时空间`O(window)`；
-prefix-outcome tracker最多4,096 active descriptors，Ghost 512、replay history 65,536，不读取
-窗口外victim，不改SSD、payload、allocator、ref、promotion或异步数据面。详细v3/v4 Fast、
-WSL/云端边界、D87–D123见
-[v3/v4 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
-
-冻结ledger clean源码checkpoint为`beacdbb74044f4c1cdd1125de8b67c92f1fb5469`；v4性能结果仍只
-绑定`ab54dc468cde63a64f60c3559fea0e85495913a0`。producer/scoring/compiled-state分别为
-历史`ghost-pace.v4`、v5、v2；当前未提交候选为`ghost-pace.v5`、v6、v2，v1/v2/v3/v4历史
-身份fail closed。ledger没有改变算法或性能身份，不能把
-`beacdbb`写成新的v4性能commit，也不得重复既有固定点。
-
-纯LRU没有修改，LRU可见事件、resident/candidate顺序、hit/prefix口径和selection计时边界也未被
-v4改变，因此后续不得重复跑LRU。固定baseline直接继承`105d0a9`工件：decision SHA
-`b8574af3d009e8612ac0ae86f435b3ec21aa63129640b70819703d4d30a5326c`、evaluation SHA
-`066be89db8a06a7e6f1ce0a2b284e53b5119f6f4e5e4696719c25cb6b6a32017`；同输入bounded Belady
-和action cost profile也冻结继承。继承必须另存只读carry-forward authority，绑定新旧commit、
-access/manifest/capacity/mode/model/geometry/cost SHA及逐路径语义审计。旧compare若拒绝跨commit
-baseline，只记录工具限制并在外部裁决；不得伪造commit或为满足工具重跑。
+下一步只交付v6合同草案、状态/复杂度预算、三个最小反例和一个固定靶向测试点。只有本文后续
+明确写出新候选Go后才实施；更不能因v5失败直接运行canonical、heldout或原生A/B。纯LRU仍未
+修改，继续继承`105d0a9`：decision SHA `b8574af3...326c`、evaluation SHA
+`066be89d...2017`。本次v5 carry-forward authority SHA为`384bf891...a041`。
 
 ### 已冻结实现与环境证据
 
@@ -187,31 +148,25 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-唯一保留方向是PCCL-v5（Pressure-Conditioned Chain Credit Ledger）：true更新当前高压fast与
-slow，已闭合链的false至多合并一次且只更新slow recency/reuse，unknown隔离整链，跨pressure
-episode的迟到反馈只进slow。ledger信号入口已Go，但它仍不是当前实现或性能候选。
+v5已完成并冻结。下一步只做“真实专家责任 + fixed-share概念漂移适应”的v6设计审计，不把设计
+名称提前写成候选身份，不运行新固定点。必须优先证伪以下假设：v5把高压fast的false纠错完全
+切断后，稀疏true不足以在shift内重建权重；当前按被选块tier分摊的`expert_blame`又不等价于
+“哪个专家真的主张驱逐它”，导致信用责任不精确。
 
-本次Go下，Fast实现只修改`src/saver/scoring/pace_learner.py`、
-`src/saver/engine/pace_eviction.py`、`src/integration/vllm/offloading/policy.py`、对应replay adapter、
-直接合同和聚焦测试：以不暴露request ID的有界匿名chain generation合并false，以已观测pressure
-bank/episode路由fast/slow；选择仍固定64块窗口、`O(window)`，feedback摊销`O(1)`，额外episode
-状态仅当前/上一代。先做synthetic target与事务/digest/cap/unknown/episode漂移测试；通过后才
-允许一次原canonical Fast candidate，继承冻结LRU与cost authority。主要门仍是连续prefix
-`>=+0.25 pp`且净节省严格高LRU；P95只守`<=3x LRU`。Fast双门通过前不进heldout/native。
+设计通过的最低条件是：三个专家在同一64候选窗口有可复核的独立proposal；Ghost只记录成功
+eviction的专家责任；首断点true只惩罚责任专家；普通复用与连续prefix目标分头记账；fixed-share
+只在已观测pressure漂移后以常数状态混入，不读取phase/scenario。若需要扩大512项Ghost覆盖，
+只能评估固定大小、周期衰减、可量化碰撞上界的TinyLFU式责任sketch，不能改成无界逐key历史。
 
-本冲刺预注册：瓶颈是假false按块重复更新并污染fast prefix-frontier；候选身份为
-`ghost-pace.v5`，准确公开名称仍是“Ghost引导的负熵正则乘法权重更新”。固定点为原云端
-canonical 122,880-event access、1,073,479,680 bytes/455块、CPU 0、
-`logical_production_bounded`；baseline只继承冻结LRU及action-cost authority。主要指标是连续
-prefix token rate，最小继续收益`+0.25 pp`；第二硬门是外部冻结口径净节省严格高于LRU；普通
-命中率作解释，decision total-wall P95 `<=3x LRU`为guardrail。任一正确性/泄漏/复杂度失败，或
-固定点任一收益门失败，立即No-Go且不追加seed/rate。
+本设计阶段主要输出是合同和三个最小反例，不产生性能数字。未来若获实现Go，固定点、冻结LRU、
+`+0.25 pp`连续prefix门、净节省严格高LRU、fallback 0及P95 `<=3x`仍原样继承；任一收益门失败
+仍立即停止。
 
 ### 立即停止条件
 
 - 修改超出策略、replay、直接合同、聚焦测试和必要信号接线的范围；
-- 聚焦事务/unknown/cap/digest/生产回放等价或固定靶向事件未通过就运行PCCL Fast；
-- 复活`ghost-pace.v1/v2/v3/v4`固定点、追加seed/rate/8192或绕过其净节省失败；
+- 未完成v6责任归因、漂移、sketch碰撞/衰减和目标分头合同就修改实现或运行回放；
+- 复活`ghost-pace.v1/v2/v3/v4/v5`固定点、追加seed/rate/8192或绕过其双门失败；
 - ledger打开后改变冻结v4 decision semantic、选择计时边界或policy持久状态超过`O(1)`；
 - ledger行含request ID、phase/scenario、未来长度，或汇总不能闭合tracker真实计数；
 - v4三态依赖未来request length、raw request ID、phase/scenario，或把unknown伪装成false；
@@ -247,6 +202,10 @@ prefix token rate，最小继续收益`+0.25 pp`；第二硬门是外部冻结�
   `ab54dc468cde63a64f60c3559fea0e85495913a0`；其Fast已双门No-Go。最小feedback ledger源码为
   `beacdbb74044f4c1cdd1125de8b67c92f1fb5469`，只增加默认关闭诊断，不改变v4选择语义；纯LRU
   冻结基线继续按只读carry-forward authority继承，不把baseline commit改写成v4/ledger commit；
+- PCCL-v5事务链credit源码checkpoint为`7286276dabfa806062caf128eecd4e6c25ee9f53`，本地与
+  `origin/gzy`已同步，云端使用同commit clean detached worktree；其唯一Fast已双门No-Go，工件
+  目录`/root/autodl-tmp/ghost-pace-v5-fast-7286276`，目录manifest自身SHA为
+  `84c56bd6a34dd12efd2edd52e4144ea31170ec7583309e2489d4ace57648742e`；
 - ARC-LRU v2实现为`10abfc6`，Stage 1为`b796456`，Stage 0为`72a8230`；
 - 本地`AGENTS.md`和`CLAUDE.md`必须逐字一致并由`.gitignore`排除。
 
@@ -291,18 +250,20 @@ bounded相对LRU只多`640`个连续命中tokens，旧选择elapsed多`4.8325 s`
 `4.7929 s / 6.682%`，因此不重做。完整历史见
 [LRU/ARC v2/Belady报告](analysis/2026-08-03-policy-calibration-lru-arc-v2-belady.md)。
 
-最新`ab54dc4` Ghost-PACE v4用冻结`105d0a9`成本authority外部裁决：
+最新`7286276` Ghost-PACE v5与历史v4均用冻结`105d0a9`成本authority外部裁决：
 
 | 策略 | 普通命中率 | 连续prefix命中率 | select总和 | decision wall总和 | 逻辑净节省 |
 |---|---:|---:|---:|---:|---:|
 | 冻结LRU bounded | 59.4434% | 59.4434% | 0.5363 s | 55.1320 s | +16.7740 s |
 | Ghost-PACE v4 bounded | 60.1082% | 59.6427% | 6.4054 s | 60.9179 s | +11.2292 s |
+| Ghost-PACE v5 bounded | 59.9845% | 59.4124% | 7.4365 s | 64.0867 s | +7.7819 s |
 
-v4相对LRU普通命中`+13,072`，连续prefix`+3,920 / +0.199382 pp`，未达到`+0.25 pp`；净节省
-差`-5.544790 s`。total-wall P95比为`1.030250x`，guardrail通过。target event `51424`虽成功
-避免历史错误victim，整体双收益门仍失败，Fast **No-Go**。结果为逻辑代理，成本由carry-forward
-公式外部代入，source semantic repeat未完成，不能升级资格。完整证据见
-[v3/v4 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
+v5相对LRU普通命中`+10,640`，但连续prefix`-608 / -0.030924 pp`，净节省差
+`-8.992175 s`；相对v4连续prefix又少`4,528`。退化集中在shift `-2,944`与multi-tenant
+`-2,624`，而普通命中仍为正，说明链后散点更多、首断点目标更差。total-wall P95比为
+`1.186639x`，fallback为0，3x guardrail通过；Fast仍因两个核心收益门失败而 **No-Go**。结果只
+是逻辑回放与外部成本代理，不能写成原生上下文扩展或吞吐。完整证据见
+[v3/v4/v5 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
 
 历史`105d0a9`成本画像和total-wall口径的Ghost-PACE v3 Fast为：
 
@@ -316,7 +277,7 @@ v3相对LRU普通命中`+13,184` tokens，连续prefix`+3,440 / +0.174967 pp`，
 `+0.25 pp`门槛；逻辑净节省差`-7.196160 s`，两门失败。total-wall P95为LRU的
 `1.154380x`，3x guardrail通过。Fast **No-Go**，没有source-first full-trace reproduction、
 Belady analyze、三方compare、repeat、heldout或原生A/B；不得重复该固定点。完整证据见
-[v3/v4 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
+[v3/v4/v5 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
 
 历史`053cfd1`成本画像和total-wall口径的Ghost-PACE v2 Fast为：
 

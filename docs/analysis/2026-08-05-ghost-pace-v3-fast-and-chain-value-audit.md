@@ -1,6 +1,6 @@
-# Ghost-PACE v3/v4 Fast No-Go与连续Prefix链价值审计
+# Ghost-PACE v3/v4/v5 Fast No-Go与连续Prefix链价值审计
 
-> 日期：2026-08-05。本文记录`ghost-pace.v3/v4`在canonical calibration上的Fast、请求级
+> 日期：2026-08-05。本文记录`ghost-pace.v3/v4/v5`在canonical calibration上的Fast、请求级
 > 只读重建、WSL/云端环境边界和后续策略改革约束。逻辑回放与action cost不是原生GPU、
 > 有效上下文、吞吐、goodput、物理命中或访问延迟结论。
 
@@ -23,6 +23,11 @@ v4随后把Ghost recall分为首断点`true`、链后散点`false`和不可判�
 full calibration相对LRU仍只有`+3,920 / +0.199382 pp`连续prefix，冻结成本净节省低
 `5.544790 s`。普通增量中仍有70.0%是散点，且recall/multi-tenant分层倒退。因此v4同样Fast
 **No-Go**；target修复不能替代全局双门。
+
+v5随后把feedback延迟到匿名请求链finish，合并重复false，并按已观测压力episode分流fast/
+slow。源码与聚焦正确性闭合，但唯一canonical相对LRU连续prefix为`-608 / -0.030924 pp`，外部
+冻结成本净节省低`8.992175 s`；相对v4又少`4,528`个连续tokens。P95仅`1.186639x`、fallback
+为0，因此这次失败同样来自策略目标质量，不是速度guardrail。v5已停止，详细裁决见第12节。
 
 下一轮不得继续调位置tier、增加seed/rate/8192或恢复旧ARC路径。唯一值得改革的瓶颈是：
 **把在线反馈从单块复用价值改成已观测的连续prefix链存活价值，同时保留压力分层、快慢记忆和
@@ -187,12 +192,15 @@ access与两份decision trace重建resident状态，没有生成新decision，�
 | D131 | v4 feedback-ledger schema把recall等同learner update，不能表示v5 finish-time聚合提交 | v4账本冻结为历史证据；v5 factory拒绝该开关，不能用旧schema伪装新算法诊断 |
 | D132 | 本机首次聚焦命令误用base Python，环境没有pytest | 命令未收集测试、不算失败样本；定位既有`proj21-vllm`环境后只认其结果，未重复性能run |
 | D133 | replay在invalid request finish后未排空tracker abort摘要，下一decision会与生产侧看到不同事务状态 | finish后排空opaque abort并对其他generation调用同一fail-closed hook；顺序replay不读取request ID |
+| D134 | PCCL入口审计的两个25%信号门通过，但v5 canonical连续prefix反而低于LRU | 入口门只证明候选触及足量历史信号，不再当收益先验；v5按真实双门冻结，不追加run |
+| D135 | 当前`expert_blame`是被选块的tier分解，不等价于“哪个专家独立主张驱逐该块” | v6先审计真实per-expert proposal责任；在责任合同闭合前不继续调feedback scale或宣称因果 |
+| D136 | replay manifest只记录Python内argv，未记录外层`taskset -c 0`与`PYTHONHASHSEED=0` | 不重跑策略；补只读`command-evidence.json`绑定wrapper、exit、日志和明确未运行项，并重新闭合目录manifest |
 
 独立Luna-max复算使用三份紧凑JSON，所有token/rate、phase/scenario和request闭包均通过；这些副本
 本身不含commit、完整argv或环境，只通过SHA与云端全量工件关联，不能单独替代上述Material
 Passport。`fast-stop-adjudication.json` SHA为
 `0908598864f92a9daa5f0356f1407b4fe54320d44d7de5bc766a016c5a441cf8`，明确记录连续prefix最小
-收益失败、净节省失败、停止已执行和所有未授权项。D87–D133均不是重复性能run，不与有效样本
+收益失败、净节省失败、停止已执行和所有未授权项。D87–D136均不是重复性能run，不与有效样本
 合并。
 
 ## 7. 下一轮改革约束
@@ -481,3 +489,77 @@ scenario或未来长度。
   phase/scenario不变性和固定靶向事件；再允许一次canonical Fast，LRU与cost均继承冻结authority；
 - Fast必须同时达到连续prefix `>=+0.25 pp`和净节省严格高LRU；fallback为0、P95不超过LRU `3x`。
   任一失败立即No-Go，不追加seed/rate；双门通过前禁止heldout和原生A/B。
+
+## 12. PCCL-v5实现与Canonical Fast裁决
+
+### 12.1 源码与正确性身份
+
+PCCL-v5最终源码checkpoint为`7286276dabfa806062caf128eecd4e6c25ee9f53`，已推送到
+`origin/gzy`。producer/scoring/compiled-state身份为`ghost-pace.v5`、
+`pace.transactional-chain-credit-compiled-prefix-frontier-tier.v6`、v2。实现使用opaque positive
+chain generation；unknown/incomplete/rollback/cap/order异常整链abort；每链false合并一次且
+总scale最多0.25，只更新slow recency/reuse；true始终更新slow，只有eviction和finish位于同一
+已观测高压episode才更新fast。episode来自`effective_pressure > 0.20`切换，不读取外部标签。
+
+本地项目环境两个直接模块为`69 passed in 11.40s`，另有目标编译与`git diff --check`；云端同
+checkpoint clean detached worktree再次运行同两文件，`69 passed in 8.14s`。这次云端复核用于
+环境等价，不替代策略收益。旧脏主树保持原样，未stash/reset/clean。
+
+### 12.2 唯一Fast与冻结LRU
+
+唯一有效run使用Ubuntu 22.04.5、项目Python 3.12.13、Xeon Platinum 8352V、cgroup 12 CPU
+quota、`taskset -c 0`、Qwen3-4B revision `1cfa9a...f60c`、原122,880-event canonical access、
+1,073,479,680 bytes/455块及`logical_production_bounded`。纯LRU、Belady和action cost均未重跑。
+LRU从`105d0a9`继承，v5 carry-forward authority SHA为
+`384bf89153f71eb67e308f86b9e0ac7601b60abd8ea460b91e73b85b9839a041`。
+
+| 策略 | 普通命中tokens/rate | 连续prefix tokens/rate | select elapsed总和/P95 | total wall总和/P95 | 外部冻结成本净节省 |
+|---|---:|---:|---:|---:|---:|
+| 冻结LRU | `1,168,704 / 59.443359%` | `1,168,704 / 59.443359%` | `0.536348 s / 13.605 us` | `55.131961 s / 1.295734 ms` | `+16.774036 s` |
+| Ghost-PACE v5 | `1,179,344 / 59.984538%` | `1,168,096 / 59.412435%` | `7.436505 s / 191.223 us` | `64.086728 s / 1.537568 ms` | `+7.781862 s` |
+
+历史字段`decision_cpu`仍是`perf_counter_ns`测得的选择区间墙钟elapsed，不是进程CPU时间。v5
+相对LRU普通命中`+10,640`，连续prefix却`-608 / -0.030924 pp`；外部冻结公式下净节省低
+`8.992175 s`。total-wall P95为LRU `1.186639x`、fallback为0，速度guardrail通过，两个核心
+收益门均失败。相对v4，v5普通命中少`2,432`、连续prefix少`4,528`，total-wall总和多
+`3.168794 s`。
+
+decision semantic、decision trace、run manifest和no-cost evaluation SHA依次为
+`ff2727435d3e6ac03e3dc3024b977effecb0ea5cc8eb5250849e19baa28b26c6`、
+`84e3877f157556bfd74b31618a4b125b3317cde14e06952bc3ac532784805eed`、
+`2183a705ca8d6ef522378478cda5ac87b291b1834d583312bf0a4f0f898f47fb`和
+`3d16748a468e9c4398e77fb9fe9a53065682ac38b5f27352c9fe0985b25ec574`。Fast-stop裁决SHA为
+`7a05d0bb1efe184dfd916620c5eb1084270a9a6f54a8a862bef4a429afb8aabc`；补外层CPU/env命令证据后，
+最终目录`MANIFEST.sha256`自身SHA为
+`84c56bd6a34dd12efd2edd52e4144ea31170ec7583309e2489d4ace57648742e`。
+
+### 12.3 退化集中位置
+
+相对LRU的phase连续prefix增量为cold `+128`、learn `+992`、shift `-2,944`、adapt `+480`、
+recall `+736`；scenario为agent `0`、code-scan `0`、cold-hot-migration `+1,536`、conversation
+`+384`、multi-tenant `-2,624`、RAG `+96`。与此同时所有phase和scenario的普通命中增量均非负，
+总增量`+10,640`。因此可直接下结论的是：v5把更多收益放在首断点后的散点，且shift/
+multi-tenant抵消了其余连续prefix增益。
+
+“false不进fast导致稀疏true无法及时重建权重”与“模糊tier blame责任错误”目前仍是源码和分层
+结果支持的解释，不是已隔离因果。不能通过追加seed、rate或新的full replay把解释包装成证明。
+v5按预登记规则冻结为Fast **No-Go**；没有Candidate repeat、heldout、native A/B、goodput、
+容量搜索、额外seed/rate/8192或矩阵。
+
+### 12.4 v6设计审计方向
+
+下一方向保留Ghost与在线学习核心，但不再微调同一模糊blame比例：
+
+1. 在同一64块安全窗口内，让recency、TinyLFU式复用、prefix-survival三个专家各自产生明确
+   victim proposal；Ghost只记录成功eviction对应的专家责任bitmask，未来首断点recall只惩罚
+   真正主张过该victim的专家。
+2. 使用negative-entropy multiplicative weights加fixed-share/有界遗忘应对概念漂移；分享只由
+   已观测pressure切换和已完成feedback触发，不读取phase/scenario或未来request长度。公开表述
+   仍是“Ghost引导的负熵正则乘法权重更新”，不得夸大为完整FTRL-Proximal。
+3. 分开连续prefix目标头与普通复用/吞吐头，避免链后false再次直接污染首断点权重。若要突破
+   512项精确Ghost导致的大量overflow，只先审计固定大小、周期衰减、碰撞可量化的TinyLFU式责任
+   sketch；不得改成窗口外无界逐对象victim状态。
+
+设计预算仍是selection `O(window)`、feedback摊销`O(1)`、事务提交、硬状态上限、无full-resident
+扫描和无未来泄漏。当前只授权合同、状态预算和最小反例设计；未形成新候选Go，不修改代码，也不
+运行新的canonical、heldout或原生A/B。

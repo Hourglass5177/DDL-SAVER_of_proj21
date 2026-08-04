@@ -3,12 +3,11 @@
 本目录保存仍需逐项审阅的详细分析和原生证据。动态结论先看
 [当前状态](../current-status.md)，稳定阶段概括看[progress](../progress/README.md)。
 
-当前策略事实以8月5日Ghost-PACE v4 Fast为准：target event `51424`已修复历史错误victim，但
-full calibration相对冻结LRU连续prefix只增加`3,920 / +0.199382 pp`，外部冻结成本净节省低
-`5.544790s`，双门失败并停止。纯LRU、同输入bounded Belady和action cost由只读authority继承，
-没有机械重跑。随后唯一一次默认关闭feedback-ledger诊断保持v4 decision semantic逐字相同，
-PCCL-v5通过预注册信号入口门但尚未实现。v1/v2/v3与ARC-LRU v2的历史No-Go继续冻结；heldout与
-vLLM原生策略A/B均未运行。
+当前策略事实以8月5日Ghost-PACE v5 Fast为准：PCCL事务链credit已在clean
+`7286276`实现并完成唯一canonical Fast；相对冻结LRU普通命中`+10,640`，但连续prefix
+`-608 / -0.030924 pp`，外部冻结成本净节省低`8.992175 s`，双门失败并停止。纯LRU、同输入
+bounded Belady和action cost由只读authority继承，没有机械重跑。v1/v2/v3/v4、PCCL-v5与
+ARC-LRU v2均已冻结No-Go；heldout与vLLM原生策略A/B仍未运行。
 
 ## 当前详细报告
 
@@ -26,7 +25,7 @@ vLLM原生策略A/B均未运行。
 | [LRU、ARC-LRU v2与Belady校准对比](2026-08-03-policy-calibration-lru-arc-v2-belady.md) | 原生成本画像、四组两遍回放、full/bounded source-first消融及空间收口 | v2 bounded命中微升但净节省低于LRU；calibration No-Go |
 | [Ghost-PACE策略改革实现与Fast审计](2026-08-04-ghost-pace-implementation-and-contract-audit.md) | v1 No-Go证据、v2反馈编译Prefix-Frontier实现、事务/证据缺陷、WSL/云端/模型身份分层和分级计划 | v2聚焦`16 passed`且同机source较v1显著降本；仍只作诊断，下一步为新commit canonical Fast |
 | [Ghost-PACE v2 Fast与Frontier修复审计](2026-08-05-ghost-pace-v2-fast-and-frontier-repair.md) | v2 canonical No-Go、action cost与环境身份、请求级根因、D75–D86和v3单点Go | v2连续prefix`-992`且净节省低LRU `5.039932s`；只授权长上下文frontier尺度修复 |
-| [Ghost-PACE v3/v4 Fast与链价值审计](2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md) | v3/v4 canonical No-Go、D87–D123、冻结LRU继承、Prefix-Break、feedback ledger与PCCL入口审计 | v4双门失败；PCCL只获信号入口Go、尚未实现，未运行heldout/native A/B |
+| [Ghost-PACE v3/v4/v5 Fast与链价值审计](2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md) | v3/v4/v5 canonical No-Go、D87–D136、冻结LRU继承、Prefix-Break、feedback ledger、PCCL实现/裁决及v6责任混合设计入口 | v5连续prefix低于LRU且净节省双败；v6仅设计审计，未运行heldout/native A/B |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则
