@@ -87,9 +87,9 @@ NUMA、项目env绝对路径、模型/tokenizer SHA和文件系统，不能只�
 
 ### 下一步
 
-环境证据纠偏、完整dirty diff/合同审阅、聚焦正确性和本地源码checkpoint已完成。下一步先推送
-`053cfd1`及本状态记录；随后在云端独立clean clone对`abf2d7c` v1与新v2各运行一次相同64候选
-source命令。
+环境证据纠偏、完整dirty diff/合同审阅、聚焦正确性和本地源码checkpoint已完成；源码
+`053cfd1`及首份状态记录`e5bca19`已经推送到`origin/gzy`。下一步在云端独立clean clone对
+`abf2d7c` v1与新v2各运行一次相同64候选source命令。
 该配对只比较同机同层的
 core/coordinator/replay绝对值和差值，LRU仍只是路径下界；不加载模型、不声称GPU或吞吐收益，
 也不运行canonical、heldout或原生A/B。
@@ -122,8 +122,8 @@ canonical Fast才使用同一云端、trace、arrival、geometry和cost authorit
   回放、runner、聚焦测试和直接合同已形成并推送干净checkpoint
   `abf2d7c57fc92e535613905203f8ef2f59fa5f11`；本次云端Fast也严格绑定该commit，不得把
   `02831a5c`或云端旧脏树继续当成当前代码身份；
-- PACE v2源码已提交为`053cfd1f70a48295546a4e21639045018708f230`，尚待与本状态记录一并
-  push；不得把v1云端工件或D54无输出空跑绑定成v2结果。既有WSL source结果仍只绑定提交前的
+- PACE v2源码已提交并推送为`053cfd1f70a48295546a4e21639045018708f230`，首份状态记录为
+  `e5bca19`；不得把v1云端工件或D54无输出空跑绑定成v2结果。既有WSL source结果仍只绑定提交前的
   dirty diff SHA，D61–D68修复后没有重跑性能命令；
 - ARC-LRU v2实现为`10abfc6`，Stage 1为`b796456`，Stage 0为`72a8230`；
 - 本地`AGENTS.md`和`CLAUDE.md`必须逐字一致并由`.gitignore`排除。
