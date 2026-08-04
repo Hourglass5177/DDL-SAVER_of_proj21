@@ -22,7 +22,7 @@ heldout与vLLM原生策略A/B均未运行。更早报告均为提交绑定的设
 | [ARC-LRU有界窗口v2](2026-08-02-arc-lru-window-v2.md) | 修复旧bounded ARC隐藏状态越界、反馈事务与窗口分析器 | 本地合同已闭合；旧窗口收益不能继承，云端v2证据见后条 |
 | [ARC-LRU v2云端确定性复验](2026-08-03-arc-lru-window-v2-cloud-repeat.md) | 两遍canonical bounded回放、source重算、旧v1逐decision和选择计时对账 | 语义稳定且fallback为0；命中无提升，无cost/native资格 |
 | [LRU、ARC-LRU v2与Belady校准对比](2026-08-03-policy-calibration-lru-arc-v2-belady.md) | 原生成本画像、四组两遍回放、full/bounded source-first消融及空间收口 | v2 bounded命中微升但净节省低于LRU；calibration No-Go |
-| [Ghost-PACE策略改革实现与Fast审计](2026-08-04-ghost-pace-implementation-and-contract-audit.md) | v1 No-Go证据、v2反馈编译Prefix-Frontier实现、事务/证据缺陷、WSL/云端/模型身份分层和分级计划 | v2新增审计修复聚焦`16 passed`；WSL source只作诊断，typed-row已撤销，待clean checkpoint及同机Ubuntu配对 |
+| [Ghost-PACE策略改革实现与Fast审计](2026-08-04-ghost-pace-implementation-and-contract-audit.md) | v1 No-Go证据、v2反馈编译Prefix-Frontier实现、事务/证据缺陷、WSL/云端/模型身份分层和分级计划 | v2聚焦`16 passed`且同机source较v1显著降本；仍只作诊断，下一步为新commit canonical Fast |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则

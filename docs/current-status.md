@@ -85,20 +85,24 @@ NUMA、项目env绝对路径、模型/tokenizer SHA和文件系统，不能只�
 `gzy=origin/gzy=abf2d7c`；旧`/root/autodl-tmp/proj21`仍停在`5a1727a`、落后121提交且有10个
 修改及两个`.orig`，已原样保留。
 
+云端同环境source配对已经完成。v1 `abf2d7c`与v2 `053cfd1`使用同一脚本SHA
+`fe49bc86...ae8e3`、项目Conda、`PYTHONHASHSEED=0`、单核0、测量期关闭GC；两仓库前后均clean。
+v2相对v1的PACE P95在core/coordinator/replay分别下降`94.690%/95.405%/63.305%`，排除了相对
+v1的gross Python回归。第一次脚本SyntaxError在本地预检拦截；第一次云端v1命令又因LRUPolicy
+导入位置错误在warmup前退出，均为无效run且未合并。有效pair仍是单次顺序source诊断，LRU P95
+自身漂移`+5.09%/-17.65%/-7.29%`，并排除request绑定/ready/feedback成本；不能写成稳定P95、
+系统吞吐、上下文或命中收益。
+
 ### 下一步
 
-环境证据纠偏、完整dirty diff/合同审阅、聚焦正确性和本地源码checkpoint已完成；源码
-`053cfd1`及首份状态记录`e5bca19`已经推送到`origin/gzy`。下一步在云端独立clean clone对
-`abf2d7c` v1与新v2各运行一次相同64候选source命令。
-该配对只比较同机同层的
-core/coordinator/replay绝对值和差值，LRU仍只是路径下界；不加载模型、不声称GPU或吞吐收益，
-也不运行canonical、heldout或原生A/B。
-
-同环境source配对只负责发现gross Python回归，不再设跨环境`45.438 us`硬门。其后另行登记的
-canonical Fast才使用同一云端、trace、arrival、geometry和cost authority判定：连续prefix至少
-`+0.25 pp`、
-`net_prefix_saved`严格高LRU和total-wall P95不超过`3x`。原生有效上下文、goodput/吞吐和物理
-连续prefix仍是最终优先级，但只有逻辑Fast和后续heldout通过后才能分别申请原生Go。
+环境证据纠偏、完整diff/合同审阅、聚焦正确性、源码checkpoint和同环境source配对均已完成。
+当前书面 **Go** 只授权在`053cfd1`新clean云端clone上刷新一次相同Qwen3-4B/480×4096/1 RPS
+低压action cost，然后登记一次相同canonical calibration Fast：同trace、arrival、geometry、
+455块bounded窗口和新cost authority，baseline为LRU，bounded Belady只作oracle。连续prefix至少
+`+0.25 pp`、`net_prefix_saved`严格高LRU、total-wall P95不超过`3x`且fallback/source semantics
+闭合才可继续。任一失败立即No-Go；仍不授权repeat、heldout、原生策略A/B、goodput或容量搜索。
+原生有效上下文、goodput/吞吐和物理连续prefix仍是最终优先级，但只有逻辑Fast和后续heldout
+通过后才能分别申请原生Go。
 
 ### 立即停止条件
 

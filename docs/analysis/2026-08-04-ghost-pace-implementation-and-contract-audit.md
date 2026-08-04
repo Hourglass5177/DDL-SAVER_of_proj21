@@ -303,6 +303,10 @@ miss EWMA只判断何时应更激进地切换专家，本身不预测某个key�
 | D68 | 历史`ghost-pace.v1`仍可被当前factory别名或source reproducer误构造成v2，污染旧No-Go身份 | 已修复；v1仅可读历史工件，新CLI构造和source重建均显式失败，不恢复旧路径 |
 | D69 | 云端登录shell的base Python为3.12.4且无vLLM，若把它当实验环境会与项目Conda 3.12.13混淆；模型快照身份此前也未在本次环境审计中现场闭合 | 已核对实际执行器必须为`/root/miniconda3/envs/proj21-vllm`（torch 2.11.0+cu130/vLLM 0.23.0）；Qwen3-4B唯一snapshot revision、config和tokenizer SHA已闭合 |
 | D70 | 状态文档首次填写v2完整commit时只依据短SHA手工扩写，得到不存在的40位值 | 在提交状态文档前由`git rev-parse HEAD`拦截并改为真实`053cfd1f...f230`；不存在的值从未commit或push |
+| D71 | 首版云端配对脚本把Python module路径误写成带`/`的形式 | 本地`compile()`预检直接报SyntaxError，未发到云端、未产生样本；修正后重新计算脚本SHA |
+| D72 | 首次云端v1命令从`policies`误导入实际位于`replay`的`LRUPolicy` | import阶段退出、尚未进入warmup/measure，判为无效run；修复唯一前提后只重跑一次并成功，不与无效run合并 |
+| D73 | 云端v1/v2顺序单次配对中三条LRU P95自身漂移`+5.09%/-17.65%/-7.29%` | 结果只用于识别数量级gross Python回归；不作稳定P95、跨commit LRU性能或系统吞吐claim |
+| D74 | source脚本只测steady-state select/rank，候选编译和request绑定在warmup前完成，未覆盖普通hit、ready、feedback及完整请求维护成本 | 明确继承D17证据缺口；core/coord/replay降幅不能替代canonical total-wall或原生goodput |
 
 没有修改SSD、payload、allocator、ref、promotion或异步数据面。
 
@@ -455,6 +459,41 @@ Mapping等价、事务、伪造拒绝等`11 passed in 14.98s`及`git diff --chec
 trace、KV geometry、GPU和负载生成只会在后续canonical/native固定点进入；即使云端source通过，
 也不能提前写有效上下文或吞吐收益。
 
+### 云端同环境source配对
+
+保留v1 clean clone `abf2d7c`，另建detached clean clone
+`/root/autodl-tmp/proj21-ghost-pace-v2-053cfd1`。两侧使用相同脚本字节
+`experiments/pace_source_pair_20260804.py`，SHA
+`fe49bc86b2919c972252cec1937bc66d9ee7bcf5d50e8276bf5ab7943e1ae8e3`，固定项目Conda、
+`PYTHONHASHSEED=0`、`taskset -c 0`、64候选、单group、`n=1`、pressure 1.0、warmup 2,000、
+core 30,000 samples、coordinator/replay各10,000 samples，测量期关闭GC。D71/D72均在有效
+样本前失败；只有修正脚本的一次v1和一次v2输出有效，两仓库运行后仍clean。
+
+| 层 | v1 LRU/PACE P95 (us) | v2 LRU/PACE P95 (us) | PACE P95降低 |
+|---|---:|---:|---:|
+| core | `0.216 / 1569.887` | `0.227 / 83.365` | `94.690%` |
+| production coordinator | `1.496 / 4812.965` | `1.232 / 221.149` | `95.405%` |
+| logical replay | `2.071 / 901.451` | `1.920 / 330.788` | `63.305%` |
+
+PACE mean/P50/P95分别从v1的`1412.955/1350.472/1569.887 us`、
+`4329.120/4301.494/4812.965 us`、`808.411/763.691/901.451 us`降至v2的
+`76.699/79.569/83.365 us`、`207.402/211.584/221.149 us`、
+`307.365/313.081/330.788 us`。这排除了“v2比v1仍有gross Python回归”，但D56/D73/D74使
+绝对P95和降幅只能是source诊断：v2 core使用其生产compiled合同，v1使用其生产raw合同；
+request绑定/编译在测量外，且没有模型、GPU、trace、命中或吞吐。
+
+v1 stdout JSON：
+
+```json
+{"coordinator_lru":{"max_us":36.62,"mean_us":1.3694401,"p50_us":1.228,"p95_us":1.496,"samples":10000},"coordinator_pace":{"max_us":8595.499,"mean_us":4329.1204571,"p50_us":4301.494,"p95_us":4812.965,"samples":10000},"core_lru":{"max_us":3.892,"mean_us":0.20839236666666666,"p50_us":0.208,"p95_us":0.216,"samples":30000},"core_pace":{"max_us":4299.31,"mean_us":1412.9554126666665,"p50_us":1350.472,"p95_us":1569.887,"samples":30000},"identity":{"adapter_and_replay_samples":10000,"affinity":[0],"benchmark_contract":"pace-source-64-v1v2-paired-2026-08-04","candidate_count":64,"commit":"abf2d7c57fc92e535613905203f8ef2f59fa5f11","core_samples":30000,"gc_disabled_during_samples":true,"kv_groups":1,"policy_id":"ghost-pace.v1","pressure":1.0,"pythonhashseed":"0","requested_victims":1,"selection_contract":"fixed_physical_window_logical_group_score_exact_physical_n","warmup":2000},"replay_lru":{"max_us":36.747,"mean_us":2.0545367000000003,"p50_us":2.014,"p95_us":2.071,"samples":10000},"replay_pace":{"max_us":3372.24,"mean_us":808.4113540000001,"p50_us":763.691,"p95_us":901.451,"samples":10000}}
+```
+
+v2 stdout JSON：
+
+```json
+{"coordinator_lru":{"max_us":13.829,"mean_us":1.0853904,"p50_us":1.062,"p95_us":1.232,"samples":10000},"coordinator_pace":{"max_us":2492.12,"mean_us":207.4024086,"p50_us":211.584,"p95_us":221.149,"samples":10000},"core_lru":{"max_us":3.355,"mean_us":0.21275223333333332,"p50_us":0.21,"p95_us":0.227,"samples":30000},"core_pace":{"max_us":2640.379,"mean_us":76.6990157,"p50_us":79.569,"p95_us":83.365,"samples":30000},"identity":{"adapter_and_replay_samples":10000,"affinity":[0],"benchmark_contract":"pace-source-64-v1v2-paired-2026-08-04","candidate_count":64,"commit":"053cfd1f70a48295546a4e21639045018708f230","core_samples":30000,"gc_disabled_during_samples":true,"kv_groups":1,"policy_id":"ghost-pace.v2","pressure":1.0,"pythonhashseed":"0","requested_victims":1,"selection_contract":"fixed_physical_window_feedback_compiled_tier_linear_exact_physical_n.v2","warmup":2000},"replay_lru":{"max_us":16.849,"mean_us":1.8135055,"p50_us":1.873,"p95_us":1.92,"samples":10000},"replay_pace":{"max_us":2638.603,"mean_us":307.3651933,"p50_us":313.081,"p95_us":330.788,"samples":10000}}
+```
+
 云端Material Passport：
 
 - **Data**：canonical access SHA `422ace7f...a688b`，manifest SHA
@@ -534,10 +573,9 @@ seed、rate、8192或容量点。
   LRU派生的`45.438 us`跨环境卡资格；
 - per-decision typed row虽将core P95降至`27.470 us`，却使coordinator P95升至`245.240 us`，
   已撤销；它证明下一步若再压缩表示，必须由feedback状态长期持有，不能逐decision重建；
-- 云端环境/cgroup只读审计和v2源码checkpoint `053cfd1`已闭合；下一步push后在Ubuntu对v1/v2
-  clean commit运行一次同命令source配对，建立同机同层成本事实；
-  不加载模型、不运行canonical/heldout/native。正式`3x`仍只由后续同云端canonical total-wall门
-  判定。
+- 云端环境/cgroup、v2源码checkpoint及v1/v2同机source配对已闭合；配对排除相对v1的gross
+  Python回归，但不提供吞吐/上下文claim；下一步才按独立Go刷新新commit成本并运行一次同云端
+  canonical Fast。正式`3x`仍只由该canonical total-wall门判定。
 
 ### 新Fast
 
