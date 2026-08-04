@@ -42,26 +42,27 @@
 
 ### 当前唯一任务
 
-PCCL-v5已经完成并按双门失败停止。当前唯一任务转为**v6设计审计与最便宜证伪规划**，暂不修改
-代码、不运行新策略回放：定位为什么按链合并false后，普通命中仍`+10,640`但连续prefix跌到LRU
-以下，尤其解释shift `-2,944`、multi-tenant `-2,624`的集中退化。
+PCCL-v5已经完成并按双门失败停止。v6上下文恢复、源码/工件审计、前沿调研、瓶颈定位和
+Fast→Candidate→Release计划也已完成；本轮没有修改策略源码、生成decision或运行LRU/候选回放。
+完整裁决见
+[Ghost-PACE v6策略改革审计](analysis/2026-08-05-ghost-pace-v6-policy-reform-audit.md)。
 
-当前首选改革不是放大LRU，而是把现有模糊`expert_blame`升级为**真实专家责任 + 固定分享的在线
-专家混合**：仍在64块LRU安全窗口内，让recency、TinyLFU式复用、prefix-survival三个专家分别
-明确提出victim；只惩罚实际主张了后来首断点miss的专家，并用fixed-share/有界遗忘在已观测压力
-切换时快速恢复探索。Ghost和“负熵正则乘法权重更新”继续作为核心，低压允许接近LRU，高压由
-在线混合主导；公开名称不得夸大成完整FTRL-Proximal。
+当前方向Go是**同一64块LRU安全窗口内的双专家真实责任混合**：`recency`与`chain_value`各自产生
+完整victim proposal；只有方案分歧、选中方案实际删除且另一方案保留的逻辑块才进入512项精确
+Ghost，后来成为首断点时只惩罚实际责任专家。v5已存在feedback后的fixed-share；v6新增的是
+可归责proposal，以及pressure切换经干净chain finish确认后只重置目标regime fast memory。
+公开名称保持“Ghost引导的负熵正则乘法权重更新”，不称完整FTRL-Proximal、LeCaR或CACHEUS。
 
-设计审计必须先回答：512项精确Ghost导致47,120次overflow后，是否可用带衰减的TinyLFU式
-责任sketch扩大可行动反馈覆盖；sketch碰撞/陈旧信用能否fail closed；fixed-share是否只用历史
-pressure和已完成feedback；prefix目标头与普通吞吐头如何分离，避免false再次污染首断点目标。
-预算仍是选择`O(window)`、feedback摊销`O(1)`、全部状态硬上限、事务提交、无未来标签；不扩大
-窗口、不扫描full resident、不修改SSD/payload/allocator/ref/promotion/异步数据面。
+旧“三专家+责任sketch”设计已撤销：reuse与prefix-frontier合并为`chain_value`，避免相关专家
+重复归责；第一版只记录actionable disagreement，不用碰撞可能误罚的近似sketch，也不扩大到
+4096/8192。预算仍是选择`O(window)`、feedback摊销`O(1)`、全部状态硬上限、事务提交、无未来
+标签，不扫描full resident，不修改SSD/payload/allocator/ref/promotion/异步数据面。
 
-下一步只交付v6合同草案、状态/复杂度预算、三个最小反例和一个固定靶向测试点。只有本文后续
-明确写出新候选Go后才实施；更不能因v5失败直接运行canonical、heldout或原生A/B。纯LRU仍未
-修改，继续继承`105d0a9`：decision SHA `b8574af3...326c`、evaluation SHA
-`066be89d...2017`。本次v5 carry-forward authority SHA为`384bf891...a041`。
+下一次用户明确继续或`/goal resume`时，当前唯一实现任务是先写三个最小责任/漂移反例，再实现
+双proposal和固定access `0..51800`靶点工件；靶点必须把`trace-00202` continuous prefix从
+`1,408`恢复到至少`2,720`。靶点通过只授权一次canonical Fast，不自动授权heldout或原生A/B。
+纯LRU未修改，继续继承`105d0a9`：decision SHA `b8574af3...326c`、evaluation SHA
+`066be89d...2017`；v5 carry-forward authority SHA为`384bf891...a041`。
 
 ### 已冻结实现与环境证据
 
@@ -148,19 +149,14 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-v5已完成并冻结。下一步只做“真实专家责任 + fixed-share概念漂移适应”的v6设计审计，不把设计
-名称提前写成候选身份，不运行新固定点。必须优先证伪以下假设：v5把高压fast的false纠错完全
-切断后，稀疏true不足以在shift内重建权重；当前按被选块tier分摊的`expert_blame`又不等价于
-“哪个专家真的主张驱逐它”，导致信用责任不精确。
+v6设计审计已完成。下一次实现按“反例测试→双proposal/精确责任→固定靶点→唯一canonical
+Fast”推进；不先跑全trace寻找问题。三个必测反例是：分歧方案只惩罚实际责任专家、共识方案
+不产生相对责任、pressure漂移只在干净finish后对目标fast memory事务化重置一次。
 
-设计通过的最低条件是：三个专家在同一64候选窗口有可复核的独立proposal；Ghost只记录成功
-eviction的专家责任；首断点true只惩罚责任专家；普通复用与连续prefix目标分头记账；fixed-share
-只在已观测pressure漂移后以常数状态混入，不读取phase/scenario。若需要扩大512项Ghost覆盖，
-只能评估固定大小、周期衰减、可量化碰撞上界的TinyLFU式责任sketch，不能改成无界逐key历史。
-
-本设计阶段主要输出是合同和三个最小反例，不产生性能数字。未来若获实现Go，固定点、冻结LRU、
-`+0.25 pp`连续prefix门、净节省严格高LRU、fallback 0及P95 `<=3x`仍原样继承；任一收益门失败
-仍立即停止。
+固定靶点或聚焦合同失败即停，不跑canonical。若靶点通过，Fast仍继承冻结LRU、`+0.25 pp`
+连续prefix门、净节省严格高LRU、fallback 0及P95 `<=3x`；任一收益门失败立即停止，不repeat、
+不追加seed/rate/8192/矩阵。只有Fast双门和Candidate repeat都通过才允许heldout；heldout双门通过
+后，原生有效上下文倍数、吞吐/goodput和物理连续prefix资格仍需单独Go。
 
 ### 立即停止条件
 

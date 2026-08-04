@@ -548,6 +548,11 @@ v5按预登记规则冻结为Fast **No-Go**；没有Candidate repeat、heldout�
 
 ### 12.4 v6设计审计方向
 
+> 本节是进入设计审计前的假设，已被
+> [Ghost-PACE v6策略改革审计](2026-08-05-ghost-pace-v6-policy-reform-audit.md)取代。最终第一版为
+> `recency/chain_value`两个真实proposal和disagreement-only精确Ghost；不采用三专家或责任
+> sketch，v5已有fixed-share也不再写成新增机制。
+
 下一方向保留Ghost与在线学习核心，但不再微调同一模糊blame比例：
 
 1. 在同一64块安全窗口内，让recency、TinyLFU式复用、prefix-survival三个专家各自产生明确

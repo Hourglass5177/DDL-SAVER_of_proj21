@@ -3,11 +3,12 @@
 本目录保存仍需逐项审阅的详细分析和原生证据。动态结论先看
 [当前状态](../current-status.md)，稳定阶段概括看[progress](../progress/README.md)。
 
-当前策略事实以8月5日Ghost-PACE v5 Fast为准：PCCL事务链credit已在clean
-`7286276`实现并完成唯一canonical Fast；相对冻结LRU普通命中`+10,640`，但连续prefix
-`-608 / -0.030924 pp`，外部冻结成本净节省低`8.992175 s`，双门失败并停止。纯LRU、同输入
-bounded Belady和action cost由只读authority继承，没有机械重跑。v1/v2/v3/v4、PCCL-v5与
-ARC-LRU v2均已冻结No-Go；heldout与vLLM原生策略A/B仍未运行。
+当前策略事实以8月5日Ghost-PACE v6设计审计为准：PCCL-v5唯一canonical Fast相对冻结LRU普通
+命中`+10,640`，但连续prefix `-608 / -0.030924 pp`且净节省低`8.992175 s`，已双门No-Go。
+下一方向是同一64块窗口内`recency/chain_value`两个真实proposal、disagreement-only精确Ghost
+责任和事务化pressure episode fast-memory reset；旧“三专家+责任sketch”计划已被取代。纯LRU、
+同输入bounded Belady和action cost继续由只读authority继承，没有机械重跑；heldout与vLLM原生
+策略A/B仍未运行。
 
 ## 当前详细报告
 
@@ -26,6 +27,7 @@ ARC-LRU v2均已冻结No-Go；heldout与vLLM原生策略A/B仍未运行。
 | [Ghost-PACE策略改革实现与Fast审计](2026-08-04-ghost-pace-implementation-and-contract-audit.md) | v1 No-Go证据、v2反馈编译Prefix-Frontier实现、事务/证据缺陷、WSL/云端/模型身份分层和分级计划 | v2聚焦`16 passed`且同机source较v1显著降本；仍只作诊断，下一步为新commit canonical Fast |
 | [Ghost-PACE v2 Fast与Frontier修复审计](2026-08-05-ghost-pace-v2-fast-and-frontier-repair.md) | v2 canonical No-Go、action cost与环境身份、请求级根因、D75–D86和v3单点Go | v2连续prefix`-992`且净节省低LRU `5.039932s`；只授权长上下文frontier尺度修复 |
 | [Ghost-PACE v3/v4/v5 Fast与链价值审计](2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md) | v3/v4/v5 canonical No-Go、D87–D136、冻结LRU继承、Prefix-Break、feedback ledger、PCCL实现/裁决及v6责任混合设计入口 | v5连续prefix低于LRU且净节省双败；v6仅设计审计，未运行heldout/native A/B |
+| [Ghost-PACE v6策略改革审计与实施计划](2026-08-05-ghost-pace-v6-policy-reform-audit.md) | 当前调用链/状态所有权、历史方案、失败靶点、瓶颈、前沿研究、双专家责任合同及分级计划 | 方向Go但仍是design-only；新靶点无独立manifest，只能用于规划；上下文/吞吐原生收益仍为N/A |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则

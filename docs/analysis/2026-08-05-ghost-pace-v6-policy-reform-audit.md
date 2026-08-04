@@ -1,0 +1,352 @@
+# Ghost-PACE v6策略改革审计与实施计划
+
+> 日期：2026-08-05。代码基线为`gzy@38d52515189d662ec0fd9586b9cdf6c4423aed59`，
+> 本文只做源码/既有工件审计、公开论文调研、瓶颈定位和后续计划；没有修改策略源码，没有生成
+> 新decision，没有运行LRU、候选回放、heldout、原生A/B、goodput或重型测试。
+
+## 1. 结论先行
+
+当前值得进入下一轮实现审查的方向是：**同一64块LRU安全窗口内的双专家真实责任混合**。
+它不是“给LRU再加一个分数”，而是让两个可独立复核的策略各自产生完整victim proposal：
+
+1. `recency`专家只按当前窗口LRU顺序给出方案，负责短期生存保险；
+2. `chain_value`专家只按已观测prefix-frontier、确认reuse及稳定tie-break给出方案，负责资源
+   受限时的连续链价值。
+
+高压时由两专家权重和常数状态的确定性加权轮转选择其中一个真实方案；低压仍允许直接走
+`recency`。只有两专家方案不同、实际选中方案成功删除、且被另一方案保留的逻辑块，才进入精确
+Ghost责任表。该块后来成为请求首断点时，只惩罚实际选择它的专家；两专家共识victim没有可辨识
+反事实，不更新专家权重。公开名称仍是**“Ghost引导的负熵正则乘法权重更新”**，不能称为已经
+证明的完整FTRL-Proximal、LeCaR或CACHEUS。
+
+本轮同时纠正两项原计划：
+
+- v5已经在每次有效反馈更新后执行`fast_share=0.04`、`slow_share=0.005`的先验混合；v6不能
+  宣传为“新增fixed-share”。真正新增的是可归责的专家proposal，以及在已观测pressure episode
+  切换经干净chain finish确认后，只重置目标regime的fast memory、保留slow memory。
+- 第一版不做三个专家。CACHEUS报告早期多于两个专家时显著变差，原因是proposal重叠会污染
+  学习；当前`reuse_density`与`prefix_frontier`也明显重叠，应合并为一个`chain_value`专家。
+
+责任sketch也暂不采纳。Count-Min/TinyLFU式结构适合近似近期频率，但碰撞和陈旧记录可能把一次
+首断点错误归给从未主张该victim的专家，无法满足当前事务/fail-closed责任合同。第一版先把512项
+精确Ghost从“记录全部eviction”缩成“只记录可行动的专家分歧”，再测覆盖；没有证据前不扩大到
+4096/8192，也不把近似频率结构冒充责任账本。
+
+## 2. 当前调用链与状态所有权
+
+### 2.1 原生生产路径
+
+```text
+vLLM CachePolicy / primary manager
+  -> SAVERAdvisoryCachePolicy.evict
+     -> ref==0、非protected、LRU顺序的max(64, 4*n)物理窗口
+     -> SAVERPolicyCoordinator.rank_eviction_candidates
+        -> PACEEvictionEngine.select_victims
+           -> 只形成pending proposal
+     -> CachePolicy实际删除selected物理key
+     -> SAVERPolicyCoordinator.record_eviction
+        -> PACEEvictionEngine.record_eviction
+           -> 成功删除后才提交逻辑Ghost
+  -> 后续真实ready access
+     -> PrefixBreakOutcomeTracker以完整KV groups判断true/false/unknown
+     -> PACEEvictionEngine.on_access暂存chain credit
+  -> finish_request
+     -> finish_feedback_chain事务提交
+     -> PressureAdaptiveExpertWeights更新并重编译17个pressure bins
+```
+
+任何fallback、未实际删除的proposal、resource skip、失败insert、unknown或“很久没回来”都不是
+正反馈。`decision_cpu_ns`仍是`perf_counter_ns`测得的选择墙钟elapsed，不是进程CPU时间。
+
+### 2.2 逻辑回放路径
+
+```text
+access event -> GhostPACEPolicy.on_access
+  -> replay按access重建resident和固定候选窗口
+  -> GhostPACEPolicy.select_victims形成pending projection
+  -> runner应用logical decision
+  -> on_feedback(evict)成功后才写Ghost
+  -> on_feedback(hit/miss_insert)成功后才写history并消费Ghost
+  -> finish_chain在请求边界事务提交learner update
+```
+
+回放与生产共享`pace_learner.py`的评分、权重、Ghost和chain primitive，但adapter各自负责把合法
+可观测输入规范化。逻辑回放没有生产active request的`shared_prefix_degree/dependent_count/
+is_complete`，这些字段必须保持未观测，不能伪造为0或用场景标签补齐。
+
+### 2.3 状态所有权
+
+| 状态 | 唯一所有者 | 当前用途与边界 |
+|---|---|---|
+| resident LRU顺序、ref、protected、实际删除 | vLLM CachePolicy/primary manager | 决定安全候选；策略不可改ref或物理slot |
+| access/reuse、token位置、已完成dependent、resident/pressure摘要 | scheduler单owner的`SAVERPolicyCoordinator` | 只给当前窗口候选；缺失为`None` |
+| prefix首断点descriptor/outcome | `PrefixBreakOutcomeTracker` | 可内部使用请求key，但只向策略交opaque generation和三态结果 |
+| fast/slow低高压权重、17档compiled bank | `PACEEvictionEngine/PressureAdaptiveExpertWeights` | 常数规模，当前是三项贡献权重 |
+| pending victim proposal | `PACEEvictionEngine` | 下一decision前未应用即丢弃；成功删除才commit |
+| 精确Ghost | `PACEGhostTracker` | 最多512项；当前记录所有成功逻辑eviction，未来只应记录可行动分歧 |
+| chain credit | `PACEChainCreditLedger` | 最多4096个opaque generation；unknown/rollback/cap异常整链abort |
+| replay access history | `GhostPACEPolicy` | 最多65,536个过去访问摘要；不能扩展候选窗口 |
+| store/load/backing learner | `SAVERPolicyEngine/SAVERAdmissionPolicy` | 不参与当前victim排序，本轮不修改 |
+| payload、allocator、SSD、promotion、async flight | vLLM/SAVER数据面 | 明确不在本轮策略权限内 |
+
+## 3. 历史尝试、证据与禁止复活边界
+
+| 方案 | 已有证据 | 失败/暂缓原因 | 可继承经验 | 禁止复活部分 |
+|---|---|---|---|---|
+| LRU | 冻结canonical continuous `59.443359%`、净代理`+16.774036 s` | 只表达短期性，压力/迁移下无价值学习 | 安全窗口、确定性tie-break、保险专家 | 不把LRU微调包装成创新；未改LRU不重复跑 |
+| 历史`saver` | 初赛Ghost闭环和跨情境适应性 | 八维Python热路径重；victim与action learner分裂；历史FTRL命名过度 | 真实eviction→recall、scheduler clock、事务反馈 | 不称完整FTRL-Proximal；不恢复随机无界探索 |
+| 精确SIEVE | Stage 1已有full和window-local实现 | 初轮收益弱；FIFO hand/visited语义与固定LRU窗口不一致 | 极轻状态、scan/churn思路 | 禁止恢复命中`move_to_end`的伪SIEVE；不读窗口外hand状态 |
+| TinyLFU/W-TinyLFU | 论文与Caffeine证明近期频率准入对skew/scan有价值 | 本质是admission，会改变缓存人口；不是责任账本 | 未来可借鉴有界、衰减的近期频率估计 | 不把纯victim频率或责任sketch称为标准W-TinyLFU |
+| LHD/value/prefix density | Stage 1已修复score解释、orphan和连续span | reuse horizon/驻留时间代理不稳；浮点和Python常数高 | 单位空间的连续prefix价值、动作成本分账 | 不把沉没store成本当保留价值；不把散点hit当连续收益 |
+| 旧ARC full/bounded | 暴露full-resident和窗口隐藏状态问题 | full扫描重；旧bounded读取窗口外T1/T2状态 | Ghost历史只能改变未来参数；反馈须事务化 | 禁止full-resident扫描和窗口外对象直接决定victim |
+| ARC-LRU v2 | bounded continuous仅`+0.0326 pp`，净节省低LRU `6.682%` | 双门No-Go | 64窗口、事件级proposal/commit、source重建 | 不追加seed/rate/8192，不绕过No-Go |
+| Ghost-PACE v1 | continuous `+0.251465 pp`，P95 `2.041x` | 净节省低LRU `48.378986 s` | Ghost、压力bank、在线适应方向 | 不复活浮点多字典热路径 |
+| v2 | 普通`+13,072`，continuous `-992` | frontier在长上下文中过早归零；散点收益污染主目标 | feedback编译、整数tier、单扫窗口 | 不恢复旧frontier尺度 |
+| v3 | continuous `+3,440 / +0.174967 pp` | 低于门槛，净节省低`7.196160 s` | 长上下文frontier修复有效但不足 | 不继续调同一位置tier |
+| v4 | target 51424通过；full continuous `+3,920 / +0.199382 pp` | 70%普通增量仍是散点，净节省低`5.544790 s` | true/false/unknown与censor合同 | 不用局部target替代全局双门 |
+| v5 | 普通`+10,640`，continuous `-608`，P95仅`1.186639x` | chain合并仍用模糊贡献blame；true过稀，shift/multi-tenant集中退化 | 匿名chain事务、fast/slow路由、速度已可接受 | 不复活v1–v5固定点或用false散点补主目标 |
+| Belady | bounded ordinary `60.607096%` | 使用未来，只是oracle | headroom与regret定位 | next-use/future fanout绝不进在线输入 |
+
+Stage 0/1、ARC-LRU v2及LRU/v2 bounded/full/Belady校准全部冻结，不重做。
+
+## 4. v5失败的最小可复核靶点
+
+本轮在云端只流式读取已有SHA闭合access与LRU/v4/v5 decision trace，重建三个resident集合和
+请求级连续prefix；没有调用policy、没有生成decision。480个请求中，v5相对LRU最差的只有三个
+同型请求，各损失`1,312` tokens：
+
+| 请求 | phase/scenario（仅事后切片） | LRU/v4 continuous | v5 continuous | 差值 |
+|---|---|---:|---:|---:|
+| `trace-00202` | shift/RAG | `2,720` | `1,408` | `-1,312` |
+| `trace-00266` | shift/multi_tenant | `2,704` | `1,392` | `-1,312` |
+| `trace-00268` | shift/multi_tenant | `2,704` | `1,392` | `-1,312` |
+
+后二者逐字解释multi-tenant总退化`-2,624`。最早、也最便宜的固定靶点是`trace-00202`：
+
+- v5在event `51439`、decision `19620`从64窗口index `48`淘汰逻辑块
+  `chain-sha256-v1:72a50d...c5090`；该块`access_count=8`，上次访问event `51032`；
+- 它仅361个events后在event `51800`、token `1408`成为首断点，后续连续prefix损失`1,312`；
+- 同一v5窗口LRU头块上次访问为event `48902`，下一次访问直到event `71686`。这说明当前混合分数
+  会让累计reuse/prefix tier压过真正的短期生存价值；
+- LRU和v4在event `51800`均命中，v5 miss。v4曾在51424修掉同一个块的早期错杀，v5只是在
+  15个events后重新淘汰它，说明chain事务本身没有解决责任与选择问题。
+
+该派生诊断尚未形成独立manifest，只绑定已有access/decision SHA并用于设计规划；未来target
+driver必须输出紧凑JSON、命令、输入SHA和自身manifest后，才可升级为候选资格工件。
+
+## 5. 按影响排序的瓶颈
+
+### P0：算法责任与目标不闭合
+
+`pace_expert_blame`只是被选victim的三项加权贡献占比，不是“哪个专家独立提出了这个victim”。
+因此一次true recall会同时惩罚多个没有做过独立选择的feature；两项高度相关feature还会重复
+分摊责任。v5修好了反馈事务，却没有可辨识的反事实，这是一号瓶颈。
+
+### P1：信号质量与适应速度
+
+- `recency`能直接区分event 51439的361-event短期复用与20,247-event远期复用；
+- `prefix_frontier`最贴近一次首断点可解锁的后缀长度，但静态位置先验不能预测何时复用；
+- 累计`access/reuse_count`没有近期衰减，shift后会保留旧热度；
+- miss EWMA只适合判断“何时切换/更激进”，不能判断“哪个块会复用”；occupancy在满缓存替换时
+  基本恒为1；
+- production的dependent/shared/completion可能有价值，但逻辑回放未观测，不能用来解释Fast；
+- v4 ledger的48,564次eviction只有932次recall、13次true、919次false；47,120次Ghost overflow，
+  最终实际update 436次。v5又把false从fast切断，稀疏true不足以快速修正shift。
+
+五阶段与六场景只能在policy运行结束后作外部分层，不能作为在线输入。v5相对LRU的连续prefix
+增量与可支持的解释如下；这些是定位证据，不是隔离因果：
+
+| 切片 | continuous Δ | 对信号的含义 |
+|---|---:|---|
+| cold | `+128` | 几乎没有有效反馈时主要靠prior和recency；不能声称learner已有优势 |
+| learn | `+992` | 已确认近期reuse与chain位置开始有信息，但正反馈仍稀疏 |
+| shift | `-2,944` | 累计reuse和旧fast状态陈旧；pressure变化适合触发记忆边界，不适合直接预测victim |
+| adapt | `+480` | 在线状态能恢复但速度不足；支持保留slow、重置目标fast而非全量清空 |
+| recall | `+736` | 跨episode慢记忆有价值；不应在每次漂移时丢弃全部学习 |
+| agent | `0` | 分支复用下当前三feature没有已证连续收益；未来step graph属于不可用未来信息 |
+| code-scan | `0` | scan/churn可能适合SIEVE或衰减频率，但当前无正收益证据 |
+| cold-hot-migration | `+1,536` | pressure分层与近期复用有帮助，是在线适应性的主要现有正证据 |
+| conversation | `+384` | 链位置有弱正证据，仍需recency约束复用时机 |
+| multi-tenant | `-2,624` | 旧热度/跨租户干扰最严重；tenant标签不可进入policy，应靠近期性和责任反馈自行适应 |
+| RAG | `+96` | 总体近零且含`trace-00202 -1,312`反例；静态frontier不能单独预测文档prefix回访 |
+
+因此当前真正有直接预测证据的是**短期recency**；`prefix_frontier`只预测一次错误的损失幅度，
+近期已确认reuse可作`chain_value`的次级排序。pressure/miss EWMA只决定何时切换或重置学习记忆，
+occupancy只作安全压力摘要。累计全历史reuse、场景/阶段标签、未来请求长度、next-use/fanout均不能
+作为v6预测信号；production-only sharing/dependent/completion信号仍因Fast未观测而保持待证。
+
+### P2：主目标与普通散点混账
+
+v5每个phase/scenario的普通命中增量均非负，总计`+10,640`，但continuous低LRU`608`。当前false
+仍以quarter scale更新slow recency/reuse，优化的是首断点后的散点。下一版连续prefix主learner
+只能消费true责任；false可以作为已发生访问更新reuse摘要，但不能再变成专家regret。
+
+### P3：最高目标仍缺原生证据
+
+现有证据只是逻辑resident重建和冻结action-cost代理。它不能证明有效上下文扩展倍数、GPU
+吞吐/goodput、物理payload命中或平均访问延迟。continuous-prefix是当前最接近上下文复用的Fast
+筛选指标，但只有heldout通过后的原生同边界A/B，才能回答比赛最高目标。
+
+### P4：Python成本仍高，但已不是当前No-Go根因
+
+v5 select总和`7.436505 s`对LRU `0.536348 s`，仍有明显Python常数；但decision total-wall P95
+只为LRU的`1.186639x`，满足用户允许的`<=3x`。当前应先修收益质量，再用双proposal单扫、整数
+lexicographic key和常数selector顺手降本，不能为了微秒牺牲上下文/吞吐/命中。
+
+## 6. 前沿方案与DDL-SAVER适配
+
+| 技术 | 可继承点 | 复杂度/风险与不可照搬处 | 本轮结论 |
+|---|---|---|---|
+| [LeCaR](https://www.usenix.org/conference/hotstorage18/presentation/vietri) | 两个正交专家、按实际evictor标记history、延迟regret；论文报告cache相对working set越小优势越明显 | 原版维护全cache LRU/LFU并按权重随机选；history约等于cache；目标是普通page hit | 继承“两真实proposal+因果Ghost”，不用其名称/全局状态/随机数 |
+| [CACHEUS](https://www.usenix.org/conference/fast21/presentation/rodriguez) | 专家相同victim时不记责任；动态负载需调学习速度；scan/churn需要互补专家 | 论文明确多于两个且不正交的专家显著变差；学习率hill-climb按cache-size窗口并含随机reset | 第一版严格两个专家；不照搬随机学习率搜索 |
+| [Fixed Share](https://doi.org/10.1023/A:1007424614876) | 通过保留非零专家质量跟踪变化环境 | v5已经有反馈后share；当前delayed partial feedback不满足直接套用理论保证 | 保留现有share，新增pressure-confirmed fast-memory episode reset并如实命名 |
+| [TinyLFU](https://arxiv.org/abs/1512.00727) / [Caffeine](https://github.com/ben-manes/caffeine/wiki/Efficiency) | 有界近期频率、周期老化；Caffeine用4-bit Count-Min并以window LRU吸收recency burst | TinyLFU是admission；sketch有碰撞，不能保存精确evictor责任；W-TinyLFU还需主/窗口cache人口 | 仅把衰减频率列为后续信号候选；v6责任表不用sketch |
+| [SIEVE](https://www.usenix.org/conference/nsdi24/presentation/zhang-yazhuo) | lazy promotion/quick demotion、命中低开销、scan/churn鲁棒 | 需要FIFO/hand和visited状态；Web对象miss/吞吐不能外推KV连续prefix | 保留独立基线或未来专家，不改变当前LRU窗口合同 |
+| [LHD](https://www.usenix.org/conference/nsdi18/presentation/beckmann) | 预期hits/space、条件概率在线适应 | 需要可靠reuse horizon/驻留分布；本trace块大多等长，主目标是连续链而非孤立hit | `chain_value`只继承价值密度直觉，不复制模型 |
+| [Learning-augmented caching](https://arxiv.org/abs/1802.05399) | 学习预测必须有经典在线算法保险，预测差时仍可退回稳健路径 | 论文输入next-use预测；项目没有合法在线oracle | recency专家作保险，不引入next-use/future fanout |
+| [vLLM APC RFC](https://github.com/vllm-project/vllm/issues/2614) | hash/ref/last access/access count/prefix length是合法在线块信号 | vLLM拥有ref和物理生命周期；本项目禁止改其源码 | 只在公开adapter候选上学习，不碰ref/data plane |
+| [SAECache](https://arxiv.org/abs/2605.18825)（2026预印本） | 针对prefix cache在线学token/队列价值，强调固定参数在异构负载下会失配 | 依赖system/user/tool/CoT语义类别和多队列；当前adapter没有这些可靠信号，场景标签会泄漏 | 支持“在线适应+prefix目标”方向，但不能复制语义分类 |
+| [PrefixShield](https://arxiv.org/abs/2608.01657)（2026-08-03 v1） | 区分“对象价值”和“谁制造淘汰压力”，multi-tenant one-touch污染下责任重要 | 需要tenant/group debt、admission/promotion接线并修改vLLM；论文刚发布且非本项目证据 | 作为后续独立admission责任方向，本轮不扩scope |
+| [KVFlow](https://papers.nips.cc/paper_files/paper/2025/hash/b7971d31a7d5eb0f1eed2f8f6f368195-Abstract-Conference.html) / [PBKV](https://arxiv.org/abs/2605.06472) | 工作流未来距离确实可提高agent KV保留/预取 | 使用Agent Step Graph或预测未来agent，并改prefetch/异步路径 | 违反无未来和本轮数据面边界，禁止直接采用 |
+
+## 7. 推荐v6设计合同（design-only）
+
+### 7.1 两个真实专家
+
+- `recency`：对同一合法窗口按输入LRU顺序形成恰好`n`个物理victim的完整逻辑组方案。
+- `chain_value`：在同一窗口中按“最低`prefix_frontier`保护tier、再最低确认reuse tier、再LRU
+  顺序”形成方案。它不读取recency score，以保持与recency专家的可辨识性；reuse只是chain
+  value内部tie-break，不再作为第三个learner expert。
+- 两方案均必须遵守完整KV group、exact physical `n`、ref/protected过滤和稳定tie-break；任一
+  方案不完整即fail closed到现有LRU fallback，不产生Ghost。
+
+当前三项先验折叠为两项，不新增调参网格：low prior从`0.72/0.16/0.12`变为
+`recency/chain_value=0.72/0.28`，high prior从`0.12/0.24/0.64`变为`0.12/0.88`。这只是第一版
+预登记值；target或Fast失败即停，不搜索新常数。
+
+### 7.2 确定性专家选择
+
+- `effective_pressure<=0.20`直接选择recency方案；
+- 高压且方案相同，直接选择共识方案，不更新专家轮转credit；
+- 高压且方案不同，用一个`[0,1)`常数credit按当前两专家权重做确定性加权轮转，长期选择比例
+  接近权重；避免原版LeCaR的RNG，又避免argmax把低权重专家永久饿死；
+- selection只单扫窗口构造两个方案，时间`O(window)`、临时空间`O(window)`，常见单group/n=1
+  可保持常数临时状态。
+
+### 7.3 精确责任Ghost
+
+只对“实际选择方案包含、另一方案不包含”的逻辑victim，在真实删除后登记：完整逻辑key、
+eviction step、pressure episode和selected expert。两方案共同包含的victim没有可辨识反事实，不进
+learner Ghost。最多512项，仍用exact key；overflow只作censored，绝不近似误罚。
+
+首断点true recall只给selected expert loss 1、另一专家0；post-break false和unknown均不更新主
+权重。absence仍是censored而不是奖励。普通ready access可更新既有reuse摘要，但与专家regret
+分账。
+
+### 7.4 漂移与记忆
+
+保留低/高pressure bank、fast/slow memory、negative-entropy multiplicative update及现有反馈后
+share。新增的不是另一套算法：当只由历史miss EWMA/安全pressure观察到regime切换时，先记
+pending episode；只有下一次干净chain finish仍处于该regime，才把目标regime的fast memory重置
+为其prior，slow memory保持不变，轮转credit重置。rollback、unknown链、切换后又回摆都不提交。
+该动作每episode至多一次，状态`O(1)`，不读取phase/scenario/request未来长度。
+
+### 7.5 状态与复杂度预算
+
+| 项目 | 上限 | 复杂度 |
+|---|---:|---:|
+| 候选窗口 | `max(64,4*n)`物理key，常见64 | select `O(window)` |
+| 两方案与分组临时状态 | 最多窗口规模 | `O(window)`，不得full-resident扫描 |
+| 两专家×低高压×fast/slow权重 | 常数 | update/lookup `O(1)` |
+| 确定性轮转与pending episode | 2个标量/常数结构 | `O(1)` |
+| actionable exact Ghost | 512逻辑key | insert/recall摊销`O(1)` |
+| prefix-break/chain tracker | 现有4096 generation上限 | 每结果/finish摊销`O(1)` |
+| replay/production key history | 沿用现有65,536/max_entries硬上限 | 不用于扩窗；每access摊销`O(1)` |
+
+## 8. 三个最小反例与固定靶向点
+
+实现前必须先把以下三个反例写成生产primitive和replay adapter同义测试：
+
+1. **分歧责任**：recency提议A、chain提议B，选择B；B未实际删除时无Ghost，成功删除后B才入
+   Ghost；B后来成为首断点时只惩罚chain，recency loss严格为0。
+2. **共识无反事实**：两专家都提议A；无论A后来是否true recall，专家相对权重不变，不能把
+   共识错误伪装成某一专家责任。
+3. **漂移事务**：fast权重偏旧regime，pressure切换；未finish、rollback或回摆不重置，干净
+   finish且regime仍稳定时只重置目标fast、保留slow且每episode恰好一次。
+
+同时用现有表驱动测试覆盖：false不更新主权重、unknown整链abort、multi-group exact `n`、
+snapshot/source reproducer闭合、fallback/未应用proposal不学习和512 overflow censor。
+
+唯一真实trace靶点固定为access `0..51800`：不把51800以后任何行传给policy；候选必须让
+`trace-00202` continuous prefix从v5的`1,408`恢复到至少冻结LRU/v4的`2,720`，并生成包含输入
+SHA、future rows passed=0、event 51439双proposal/selected/responsibility、event 51800 outcome的
+紧凑工件。target通过只允许进入一次canonical Fast，不代表全局收益。
+
+## 9. Fast -> Candidate -> Release计划
+
+### Fast：实现和最便宜证伪
+
+允许的修改面：
+
+- `src/saver/scoring/pace_learner.py`
+- `src/saver/engine/pace_eviction.py`
+- `src/integration/vllm/offloading/policy.py`
+- `experiments/policy_replay/policies.py`
+- `experiments/policy_replay/native_snapshot.py`及直接contracts/evaluation身份
+- 现有两个策略测试文件、直接合同和当前状态/分析文档
+
+不得修改SSD、payload、allocator、ref、promotion、async或vLLM源码。先完成三个反例、生产/replay
+同义、snapshot/fail-closed和target `0..51800`；任一失败即停，不跑canonical。
+
+target通过后只在clean云端同环境运行一次新候选canonical bounded Fast。继续继承冻结LRU、
+bounded Belady和cost authority，不重跑纯LRU。固定点仍为Qwen3-4B、同122,880-event access、
+1,073,479,680 bytes/455块、`logical_production_bounded`、CPU0/cgroup与既有geometry。
+
+主要资格指标和guardrail：
+
+- continuous-prefix hit rate至少比LRU高`+0.25 pp`；
+- 外部冻结公式的`net_prefix_saved`严格高于LRU；
+- fallback 0、source semantic/identity/capacity/mode闭合；
+- eviction decision total-wall P95 `<=3x` LRU；1–3x内不能仅因变慢否决显著主收益；
+- 任何双收益门失败立即Fast No-Go，不repeat、不追加seed/rate/8192/矩阵。
+
+### Candidate：只有Fast双门通过
+
+1. 只重复新候选固定点确认绝对值、差值和guardrail；LRU未改，继续引用同环境冻结authority；
+2. 运行受影响状态机的聚焦正确性/失败路径，不跑无关SSD/restart/MLT；
+3. 只有重复仍通过，才运行一次预登记heldout。若该heldout尚无同trace LRU authority，届时只建
+   一次必要baseline；已有同身份LRU则直接继承。heldout不调参；
+4. heldout也必须同时strict提高continuous prefix和净节省，否则停止，不进入原生A/B。
+
+### Release：最高目标的原生资格
+
+heldout通过后才单独申请原生A/B和goodput/容量Go。使用同trace、arrival、资源、模型、geometry、
+`--workload-gpu-blocks`和same-boundary GPU-resident reference，确认正命中有完整payload并真实GPU
+load。指标优先级固定为：
+
+1. 有效上下文扩展倍数；
+2. sustainable request/token goodput与吞吐；
+3. 物理连续prefix/token hit；
+4. 平均访问延迟/TTFT/E2E。
+
+前两项必须相对同身份LRU严格提高，物理连续prefix不得回退；若前3项显著提高，1–3x以内的平均
+访问/决策延迟退化可接受。逻辑回放、成本代理和diagnostic不得冒充这些原生指标。最终候选再按
+实际修改面运行Release检查；未改状态机引用同commit链有效证据。
+
+## 10. 本轮发现的数据/测试/规划缺陷
+
+| ID | 缺陷 | 影响与处置 |
+|---|---|---|
+| D137 | v6旧计划写成“三专家+新增fixed-share”，但v5源码已经有share，且三项中reuse/frontier不是独立policy proposal | 高；会夸大创新并继续模糊责任。改为两个正交真实proposal；share表述与实现对齐 |
+| D138 | 第一次只读靶点过滤把artifact的`multi_tenant`写成`multi-tenant`，目标子集为空 | 低；同次全请求聚合不受影响，随后按三个精确request ID重建并得到闭合事件；空子集不作证据 |
+| D139 | 本轮请求级派生诊断没有独立紧凑artifact/manifest | 中；只作为设计规划，不作为候选资格。未来target driver必须保存命令、输入SHA、结果和manifest |
+| D140 | 512 Ghost的47,120 overflow被旧计划直接推导成“需要责任sketch”，没有先区分共识/分歧或检查碰撞误罚 | 高；可能扩大错误反馈。第一版改为disagreement-only exact Ghost，先量化覆盖再决定容量 |
+
+## 11. 当前裁决
+
+本设计审计结论为**方向Go、实现仍待下一次明确继续指令**。Go只覆盖上述策略/scoring/replay/
+直接测试与合同，不自动授权canonical；实现必须先通过三个反例和固定target。更不授权heldout、
+原生A/B、goodput、容量、完整消融或矩阵。
+
+证据置信度为：源码/既有SHA工件结论可分享；新靶点可用于设计但有D139 caveat；有效上下文与
+吞吐提升仍为`N/A`，必须等Release原生资格。
