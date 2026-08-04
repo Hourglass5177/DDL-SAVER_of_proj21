@@ -18,6 +18,7 @@ from typing import Any
 ACCESS_STREAM_SCHEMA_VERSION = "saver.policy-access-stream.v1"
 ORACLE_LABELS_SCHEMA_VERSION = "saver.policy-oracle-labels.v1"
 DECISION_TRACE_SCHEMA_VERSION = "saver.policy-decision-trace.v1"
+PACE_FEEDBACK_LEDGER_SCHEMA_VERSION = "saver.pace-feedback-ledger.v1"
 COST_PROFILE_SCHEMA_VERSION_V1 = "saver.policy-cost-profile.v1"
 COST_PROFILE_SCHEMA_VERSION = "saver.policy-cost-profile.v2"
 PHYSICAL_RECONCILIATION_SCHEMA_VERSION = "saver.policy-physical-reconciliation.v1"
@@ -221,6 +222,26 @@ JSON_SCHEMAS: dict[str, dict[str, Any]] = {
         ],
         "additionalProperties": False,
     },
+    PACE_FEEDBACK_LEDGER_SCHEMA_VERSION: {
+        "type": "object",
+        "required": [
+            "schema_version",
+            "event_seq",
+            "logical_content_id",
+            "eviction_event_seq",
+            "age_steps",
+            "eviction_pressure",
+            "eviction_pressure_bin",
+            "feedback_class",
+            "feedback_weight",
+            "feedback_class_scale",
+            "feedback_scale",
+            "censored",
+            "expert_blame",
+            "learner_updated",
+        ],
+        "additionalProperties": False,
+    },
     COST_PROFILE_SCHEMA_VERSION_V1: {
         "type": "object",
         "required": ["schema_version", "identity", "actions"],
@@ -344,6 +365,27 @@ _DECISION_ALLOWED = _DECISION_REQUIRED | {
     "last_applied_prefix_break_feedback",
     "timing_ns",
 }
+_PACE_FEEDBACK_LEDGER_REQUIRED = set(
+    JSON_SCHEMAS[PACE_FEEDBACK_LEDGER_SCHEMA_VERSION]["required"]
+)
+_PACE_FEEDBACK_SUMMARY_FIELDS = {
+    "final_registry_entries",
+    "total_evictions",
+    "total_recalls",
+    "true_recalls",
+    "false_recalls",
+    "unknown_recalls",
+    "censored_recalls",
+    "registry_overflow_evictions",
+    "overwritten_evictions",
+    "ledger_rows",
+    "learner_updates",
+}
+_PACE_FEEDBACK_CLASSES = frozenset({"true", "false", "unknown"})
+_PACE_FEEDBACK_EXPERTS = frozenset(
+    {"recency", "reuse_density", "prefix_frontier"}
+)
+_PACE_PRESSURE_BINS = 16
 
 # Any occurrence of these keys in an online-access record is a future-data leak.
 _ORACLE_FIELD_NAMES = frozenset(
@@ -670,6 +712,214 @@ def validate_oracle_sidecar(
                 raise ContractError(
                     "oracle future labels do not match the access stream"
                 )
+
+
+def validate_pace_feedback_ledger(
+    rows: Sequence[Mapping[str, Any]],
+    summary: Mapping[str, Any],
+) -> None:
+    """Validate the bounded direct Ghost-PACE feedback diagnostic."""
+
+    last_event_seq = -1
+    class_counts = {
+        feedback_class: 0 for feedback_class in _PACE_FEEDBACK_CLASSES
+    }
+    censored_recalls = 0
+    learner_updates = 0
+    for row in rows:
+        row = _require_object(row, "PACE feedback ledger row")
+        _assert_exact_keys(
+            row,
+            required=_PACE_FEEDBACK_LEDGER_REQUIRED,
+            allowed=_PACE_FEEDBACK_LEDGER_REQUIRED,
+            label="PACE feedback ledger row",
+        )
+        _require_schema(
+            row,
+            PACE_FEEDBACK_LEDGER_SCHEMA_VERSION,
+            "PACE feedback ledger row",
+        )
+        event_seq = _require_int(
+            row["event_seq"], "PACE feedback event_seq", minimum=0
+        )
+        if event_seq <= last_event_seq:
+            raise ContractError(
+                "PACE feedback event_seq must be strictly increasing"
+            )
+        last_event_seq = event_seq
+        _require_string(
+            row["logical_content_id"],
+            "PACE feedback logical_content_id",
+        )
+        eviction_event_seq = _require_int(
+            row["eviction_event_seq"],
+            "PACE feedback eviction_event_seq",
+            minimum=0,
+        )
+        age_steps = _require_int(
+            row["age_steps"], "PACE feedback age_steps", minimum=0
+        )
+        if event_seq - eviction_event_seq != age_steps:
+            raise ContractError(
+                "PACE feedback age_steps must equal event_seq - eviction_event_seq"
+            )
+        pressure = _require_number_or_none(
+            row["eviction_pressure"], "PACE feedback eviction_pressure"
+        )
+        if (
+            pressure is None
+            or not math.isfinite(float(pressure))
+            or not 0.0 <= float(pressure) <= 1.0
+        ):
+            raise ContractError(
+                "PACE feedback eviction_pressure must be finite and in [0, 1]"
+            )
+        pressure_bin = _require_int(
+            row["eviction_pressure_bin"],
+            "PACE feedback eviction_pressure_bin",
+            minimum=0,
+        )
+        expected_pressure_bin = min(
+            _PACE_PRESSURE_BINS,
+            max(0, int(float(pressure) * _PACE_PRESSURE_BINS + 0.5)),
+        )
+        if pressure_bin != expected_pressure_bin:
+            raise ContractError(
+                "PACE feedback eviction_pressure_bin does not match pressure"
+            )
+        feedback_class = _require_string(
+            row["feedback_class"], "PACE feedback feedback_class"
+        )
+        if feedback_class not in _PACE_FEEDBACK_CLASSES:
+            raise ContractError("PACE feedback class is invalid")
+        class_counts[feedback_class] += 1
+        feedback_weight = _require_number_or_none(
+            row["feedback_weight"], "PACE feedback feedback_weight"
+        )
+        if (
+            feedback_weight is None
+            or not math.isfinite(float(feedback_weight))
+            or not 0.0 <= float(feedback_weight) <= 1.0
+        ):
+            raise ContractError(
+                "PACE feedback weight must be finite and in [0, 1]"
+            )
+        class_scale = _require_number_or_none(
+            row["feedback_class_scale"],
+            "PACE feedback feedback_class_scale",
+        )
+        feedback_scale = _require_number_or_none(
+            row["feedback_scale"], "PACE feedback feedback_scale"
+        )
+        expected_class_scale = {
+            "true": 1.0,
+            "false": 0.25,
+            "unknown": None,
+        }[feedback_class]
+        if expected_class_scale is None:
+            if class_scale is not None or feedback_scale is not None:
+                raise ContractError(
+                    "PACE unknown feedback must have null scales"
+                )
+        else:
+            if (
+                class_scale is None
+                or not math.isclose(
+                    float(class_scale),
+                    expected_class_scale,
+                    rel_tol=0.0,
+                    abs_tol=0.0,
+                )
+                or feedback_scale is None
+                or not math.isfinite(float(feedback_scale))
+                or not math.isclose(
+                    float(feedback_scale),
+                    expected_class_scale * float(feedback_weight),
+                    rel_tol=1e-12,
+                    abs_tol=1e-12,
+                )
+            ):
+                raise ContractError(
+                    "PACE feedback scale does not close class scale and decay"
+                )
+        censored = _require_bool(
+            row["censored"], "PACE feedback censored"
+        )
+        if censored is not (float(feedback_weight) == 0.0):
+            raise ContractError(
+                "PACE feedback censored must match zero feedback weight"
+            )
+        censored_recalls += int(censored)
+        blame = _require_object(
+            row["expert_blame"], "PACE feedback expert_blame"
+        )
+        if set(blame) != _PACE_FEEDBACK_EXPERTS:
+            raise ContractError("PACE feedback expert_blame has invalid fields")
+        blame_values: list[float] = []
+        for expert in sorted(_PACE_FEEDBACK_EXPERTS):
+            value = _require_number_or_none(
+                blame[expert], f"PACE feedback expert_blame {expert}"
+            )
+            if (
+                value is None
+                or not math.isfinite(float(value))
+                or not 0.0 <= float(value) <= 1.0
+            ):
+                raise ContractError(
+                    "PACE feedback expert blame must be finite and in [0, 1]"
+                )
+            blame_values.append(float(value))
+        if not math.isclose(
+            sum(blame_values), 1.0, rel_tol=1e-12, abs_tol=1e-12
+        ):
+            raise ContractError("PACE feedback expert blame must sum to one")
+        learner_updated = _require_bool(
+            row["learner_updated"], "PACE feedback learner_updated"
+        )
+        if learner_updated is not (
+            feedback_scale is not None and float(feedback_scale) > 0.0
+        ):
+            raise ContractError(
+                "PACE feedback learner_updated does not match applied scale"
+            )
+        learner_updates += int(learner_updated)
+
+    summary = _require_object(summary, "PACE feedback summary")
+    if set(summary) != _PACE_FEEDBACK_SUMMARY_FIELDS:
+        raise ContractError("PACE feedback summary has invalid fields")
+    counts = {
+        field: _require_int(
+            summary[field], f"PACE feedback summary {field}", minimum=0
+        )
+        for field in _PACE_FEEDBACK_SUMMARY_FIELDS
+    }
+    if counts["total_recalls"] != len(rows):
+        raise ContractError("PACE feedback total recalls must equal ledger rows")
+    if counts["ledger_rows"] != len(rows):
+        raise ContractError("PACE feedback ledger row count does not close")
+    if counts["true_recalls"] != class_counts["true"]:
+        raise ContractError("PACE feedback true recall count does not close")
+    if counts["false_recalls"] != class_counts["false"]:
+        raise ContractError("PACE feedback false recall count does not close")
+    if counts["unknown_recalls"] != class_counts["unknown"]:
+        raise ContractError("PACE feedback unknown recall count does not close")
+    if counts["total_recalls"] != (
+        counts["true_recalls"]
+        + counts["false_recalls"]
+        + counts["unknown_recalls"]
+    ):
+        raise ContractError("PACE feedback recall classes do not close")
+    if counts["censored_recalls"] != censored_recalls:
+        raise ContractError("PACE feedback censored recall count does not close")
+    if counts["learner_updates"] != learner_updates:
+        raise ContractError("PACE feedback learner update count does not close")
+    if counts["total_evictions"] != (
+        counts["total_recalls"]
+        + counts["registry_overflow_evictions"]
+        + counts["overwritten_evictions"]
+        + counts["final_registry_entries"]
+    ):
+        raise ContractError("PACE feedback eviction registry does not close")
 
 
 def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:

@@ -18,6 +18,7 @@ expert-policy mixer。`ghost-pace.v1/v2/v3`仅作为既有只读工件身份，�
 | `saver.policy-access-stream.v1` | 固定trace产生的逻辑访问需求 | 是 |
 | `saver.policy-oracle-labels.v1` | next-use、Belady和连续prefix收益 | 否 |
 | `saver.policy-decision-trace.v1` | 决策输入快照、victim和策略开销 | 只读自身历史反馈 |
+| `saver.pace-feedback-ledger.v1` | Ghost-PACE v4 direct replay反馈诊断 | 否；只作事后审计 |
 | `saver.policy-cost-profile.v1` | 旧recompute/SSD成本；兼容读取但无净收益资格 | 仅decision前已观测字段 |
 | `saver.policy-cost-profile.v2` | 增加CPU→GPU load并绑定raw samples SHA | 仅decision前已观测字段 |
 | `saver.policy-physical-reconciliation.v1` | 原生source与GPU completion对账 | 否；只作事后验收 |
@@ -223,6 +224,29 @@ rank、三个tier、三个整数加权贡献、总整数tier、selected和仅sel
 未来recall。可选`diagnostic_event_seq`只允许在diagnostic role下选择一个非负event；该event
 必须产生decision和完整表，其他event不得生成表或第二次扫描。calibration/heldout及普通summary
 不生成完整表。
+
+Ghost-PACE v4另有默认关闭、独立于candidate table的最小feedback ledger。只有direct replay
+同时把policy与`ReplayConfig.feedback_ledger`设为`true`才可生成；两侧配置必须严格相等。
+policy在一次真实匹配Ghost recall后最多暂存一行，replay在每次`on_feedback`返回后立即drain到
+`ReplayResult.feedback_rows`，policy不保留历史行。该开关、待drain行和ledger计数不进入选择、
+state digest或candidate table；开关前后的decision semantic必须逐字相同。
+
+每行schema固定为`saver.pace-feedback-ledger.v1`，字段严格限定为`schema_version`、
+`event_seq`、`logical_content_id`、`eviction_event_seq`、`age_steps`、`eviction_pressure`、
+`eviction_pressure_bin`、`feedback_class`、`feedback_weight`、`feedback_class_scale`、
+`feedback_scale`、`censored`、`expert_blame`和`learner_updated`。`feedback_class`保持
+`true|false|unknown`；unknown的class scale和最终scale均为
+`null`，不能伪装为false。`expert_blame`只含recency、reuse-density和prefix-frontier三项且和为
+1。行内禁止request ID、phase、scenario、未来长度或oracle字段；这些分析标签只能在policy结束
+后由外部按`event_seq`关联。
+
+`ReplayResult.feedback_summary`必须与行和Ghost registry计数同时闭合：
+`total_recalls=true+false+unknown=ledger_rows`，行内`learner_updated`数量等于learner updates，
+且`total_evictions=total_recalls+registry_overflow_evictions+overwritten_evictions+`
+`final_registry_entries`。严格validator还核对类型、范围、event递增、
+`age_steps=event_seq-eviction_event_seq`、17-bin pressure换算、decay/class/final scale关系、
+censored与零权重关系、blame归一化及无多余字段。该ledger只服务本次direct diagnostic，不扩展
+CLI、不写入大decision trace，也不改变既有diagnostic candidate table语义。
 有效pressure以已发生hit/miss的`alpha=0.05` EWMA为主、当前occupancy为`0.15`下限；当前
 miss可在已经确定需要replacement时计入，普通miss在`logical_inserted`反馈时计入，按
 `event_seq`去重。该派生状态必须进入policy state digest；尚未闭合的access事件及已选择但未

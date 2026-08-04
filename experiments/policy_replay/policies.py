@@ -35,7 +35,11 @@ from src.saver.scoring.pace_learner import (
     select_required,
 )
 
-from .contracts import sha256_json, validate_cost_profile
+from .contracts import (
+    PACE_FEEDBACK_LEDGER_SCHEMA_VERSION,
+    sha256_json,
+    validate_cost_profile,
+)
 from .replay import (
     EvictionContext,
     FULL_RESIDENT,
@@ -1855,11 +1859,14 @@ class GhostPACEPolicy:
         max_history: int = 65_536,
         diagnostic: bool = False,
         diagnostic_event_seq: int | None = None,
+        feedback_ledger: bool = False,
     ) -> None:
         if max_history <= 0:
             raise ValueError("max_history must be positive")
         if not isinstance(diagnostic, bool):
             raise ValueError("diagnostic must be boolean")
+        if not isinstance(feedback_ledger, bool):
+            raise ValueError("feedback_ledger must be boolean")
         if diagnostic_event_seq is not None and (
             isinstance(diagnostic_event_seq, bool)
             or not isinstance(diagnostic_event_seq, int)
@@ -1873,6 +1880,7 @@ class GhostPACEPolicy:
         self._max_history = int(max_history)
         self._diagnostic = diagnostic
         self._diagnostic_event_seq = diagnostic_event_seq
+        self._feedback_ledger = feedback_ledger
         self._learner = PressureAdaptiveExpertWeights()
         self._learner_state_sha256 = sha256_json(self._learner.snapshot())
         self._ghosts = PACEGhostTracker()
@@ -1890,6 +1898,8 @@ class GhostPACEPolicy:
         self._recent_miss_pressure: float | None = None
         self._pressure_samples = 0
         self._last_pressure_event_seq = -1
+        self._pending_feedback_row: Mapping[str, Any] | None = None
+        self._feedback_ledger_rows = 0
 
     @property
     def policy_config(self) -> Mapping[str, bool | float | int | str]:
@@ -1921,6 +1931,7 @@ class GhostPACEPolicy:
                 "policy_version": "v4",
                 "diagnostic_candidate_table": self._diagnostic,
                 "diagnostic_event_seq": self._diagnostic_event_seq,
+                "feedback_ledger": self._feedback_ledger,
             }
         )
 
@@ -2048,6 +2059,14 @@ class GhostPACEPolicy:
         prefix_break_recall: str,
     ) -> None:
         recorded = self._ghosts.evicted_registry.get(content_id)
+        if (
+            recorded is not None
+            and self._feedback_ledger
+            and self._pending_feedback_row is not None
+        ):
+            raise ReplayError(
+                "Ghost-PACE feedback ledger row must be drained before the next recall"
+            )
         if recorded is not None:
             self._ghost_fingerprint ^= self._ghost_entry_fingerprint(
                 content_id, recorded
@@ -2058,6 +2077,10 @@ class GhostPACEPolicy:
             prefix_break_recall=prefix_break_recall,
         )
         if recall is not None:
+            if recorded is None:
+                raise ReplayError(
+                    "Ghost-PACE recall lost its matching eviction record"
+                )
             feedback_scale = recall["feedback_scale"]
             updated = False
             if feedback_scale is not None:
@@ -2082,6 +2105,65 @@ class GhostPACEPolicy:
                     "feedback_class": prefix_break_recall,
                     "feedback_scale": float(feedback_scale),
                 }
+            if self._feedback_ledger:
+                self._pending_feedback_row = {
+                    "schema_version": PACE_FEEDBACK_LEDGER_SCHEMA_VERSION,
+                    "event_seq": event_seq,
+                    "logical_content_id": content_id,
+                    "eviction_event_seq": int(recorded["step"]),
+                    "age_steps": int(recall["age_steps"]),
+                    "eviction_pressure": float(recall["pressure"]),
+                    "eviction_pressure_bin": self._learner.pressure_bin(
+                        float(recall["pressure"])
+                    ),
+                    "feedback_class": prefix_break_recall,
+                    "feedback_weight": float(recall["feedback_weight"]),
+                    "feedback_class_scale": recall[
+                        "feedback_class_scale"
+                    ],
+                    "feedback_scale": feedback_scale,
+                    "censored": bool(recall["censored"]),
+                    "expert_blame": {
+                        expert: float(recall["expert_blame"][expert])
+                        for expert in PACE_EXPERTS
+                    },
+                    "learner_updated": bool(updated),
+                }
+                self._feedback_ledger_rows += 1
+
+    def drain_feedback_row(self) -> Mapping[str, Any] | None:
+        """Transfer the sole pending diagnostic row to the replay owner."""
+
+        row = self._pending_feedback_row
+        self._pending_feedback_row = None
+        return row
+
+    def feedback_summary(self) -> Mapping[str, int]:
+        """Return constant-size counters for replay ledger closure."""
+
+        if not self._feedback_ledger:
+            raise ReplayError("Ghost-PACE feedback ledger is disabled")
+        if self._pending_feedback_row is not None:
+            raise ReplayError("Ghost-PACE feedback ledger has an undrained row")
+        return MappingProxyType(
+            {
+                "final_registry_entries": len(
+                    self._ghosts.evicted_registry
+                ),
+                "total_evictions": self._ghosts.total_evictions,
+                "total_recalls": self._ghosts.total_recalls,
+                "true_recalls": self._ghosts.prefix_break_recalls,
+                "false_recalls": self._ghosts.post_break_recalls,
+                "unknown_recalls": self._ghosts.unknown_recalls,
+                "censored_recalls": self._ghosts.censored_recalls,
+                "registry_overflow_evictions": (
+                    self._ghosts.registry_overflow_evictions
+                ),
+                "overwritten_evictions": self._ghosts.overwritten_evictions,
+                "ledger_rows": self._feedback_ledger_rows,
+                "learner_updates": self._learner.update_count,
+            }
+        )
 
     def _candidate(
         self,
@@ -2441,6 +2523,7 @@ def create_policy(
     alpha: float = 2.0,
     diagnostic: bool = False,
     diagnostic_event_seq: int | None = None,
+    feedback_ledger: bool = False,
 ) -> (
     SIEVEPolicy
     | ByteAwareARCPolicy
@@ -2450,6 +2533,15 @@ def create_policy(
     | GhostPACEPolicy
 ):
     """Construct one non-oracle offline policy by stable name."""
+
+    if not isinstance(feedback_ledger, bool):
+        raise ReplayError("feedback_ledger must be boolean")
+    if feedback_ledger and policy_name not in {
+        "pace",
+        "ghost-pace",
+        PACE_POLICY_ID,
+    }:
+        raise ReplayError("feedback_ledger is supported only by Ghost-PACE")
 
     if policy_name in {"sieve", "sieve-exact.v1"}:
         if cost_profile is not None:
@@ -2490,6 +2582,7 @@ def create_policy(
         return GhostPACEPolicy(
             diagnostic=diagnostic,
             diagnostic_event_seq=diagnostic_event_seq,
+            feedback_ledger=feedback_ledger,
         )
     raise ReplayError(f"unsupported offline policy: {policy_name}")
 

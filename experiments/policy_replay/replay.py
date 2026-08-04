@@ -23,6 +23,7 @@ from .contracts import (
     validate_access_event,
     validate_decision_trace,
     validate_oracle_label,
+    validate_pace_feedback_ledger,
 )
 
 
@@ -372,6 +373,7 @@ class ReplayConfig:
     allow_oracle_policy: bool = False
     diagnostic: bool = False
     diagnostic_event_seq: int | None = None
+    feedback_ledger: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.capacity_bytes, bool) or int(self.capacity_bytes) <= 0:
@@ -383,6 +385,8 @@ class ReplayConfig:
             )
         if not isinstance(self.diagnostic, bool):
             raise ReplayError("diagnostic must be boolean")
+        if not isinstance(self.feedback_ledger, bool):
+            raise ReplayError("feedback_ledger must be boolean")
         if self.diagnostic_event_seq is not None and (
             isinstance(self.diagnostic_event_seq, bool)
             or not isinstance(self.diagnostic_event_seq, int)
@@ -419,6 +423,8 @@ class _ResidentBlock:
 class ReplayResult:
     decision_rows: tuple[dict[str, Any], ...]
     summary: Mapping[str, int | str]
+    feedback_rows: tuple[dict[str, Any], ...] = ()
+    feedback_summary: Mapping[str, int] | None = None
 
 
 def decision_semantic_sha256(
@@ -608,6 +614,12 @@ def replay_access_stream(
             raise ReplayError(
                 "Ghost-PACE diagnostic event policy/config wiring is inconsistent"
             )
+        if policy_config.get("feedback_ledger") is not config.feedback_ledger:
+            raise ReplayError(
+                "Ghost-PACE feedback ledger policy/config wiring is inconsistent"
+            )
+    elif config.feedback_ledger:
+        raise ReplayError("feedback_ledger is supported only by Ghost-PACE")
     events = [AccessEvent.from_row(row) for row in access_rows]
     for expected, event in enumerate(events):
         if event.event_seq != expected:
@@ -619,6 +631,7 @@ def replay_access_stream(
     resident: OrderedDict[str, _ResidentBlock] = OrderedDict()
     used_bytes = 0
     decision_rows: list[dict[str, Any]] = []
+    feedback_rows: list[dict[str, Any]] = []
     hits = 0
     misses = 0
     hit_tokens = 0
@@ -630,6 +643,18 @@ def replay_access_stream(
     current_prefix_request_id: str | None = None
     current_prefix_generation = -1
     retired_prefix_request_ids: set[str] = set()
+
+    def drain_feedback_row() -> None:
+        if not config.feedback_ledger:
+            return
+        drain = getattr(policy, "drain_feedback_row", None)
+        if not callable(drain):
+            raise ReplayError(
+                "feedback ledger policy does not provide a drain method"
+            )
+        row = drain()
+        if row is not None:
+            feedback_rows.append(dict(row))
 
     def completed_prefix_break_class(event: AccessEvent, *, missed: bool) -> str:
         if event.token_start % event.token_count:
@@ -697,6 +722,7 @@ def replay_access_stream(
                     prefix_break_recall=PACE_PREFIX_BREAK_UNKNOWN,
                 )
             )
+            drain_feedback_row()
             continue
 
         misses += 1
@@ -754,6 +780,7 @@ def replay_access_stream(
                     scope="logical_replay",
                 )
             )
+            drain_feedback_row()
             eviction_feedback_wall_ns = (
                 time.perf_counter_ns() - eviction_feedback_started_ns
             )
@@ -879,6 +906,7 @@ def replay_access_stream(
                 ),
             )
         )
+        drain_feedback_row()
     if (
         policy.policy_id == PACE_POLICY_ID
         and config.diagnostic
@@ -890,6 +918,15 @@ def replay_access_stream(
         )
     validate_decision_trace(decision_rows)
     semantic_sha256 = decision_semantic_sha256(decision_rows)
+    feedback_summary: Mapping[str, int] | None = None
+    if config.feedback_ledger:
+        build_feedback_summary = getattr(policy, "feedback_summary", None)
+        if not callable(build_feedback_summary):
+            raise ReplayError(
+                "feedback ledger policy does not provide summary closure"
+            )
+        feedback_summary = dict(build_feedback_summary())
+        validate_pace_feedback_ledger(feedback_rows, feedback_summary)
     return ReplayResult(
         decision_rows=tuple(decision_rows),
         summary={
@@ -905,6 +942,8 @@ def replay_access_stream(
             "evicted_bytes": evicted_bytes,
             "final_resident_bytes": used_bytes,
         },
+        feedback_rows=tuple(feedback_rows),
+        feedback_summary=feedback_summary,
     )
 
 
