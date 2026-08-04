@@ -1,36 +1,87 @@
-"""Pressure-adaptive continuous-prefix eviction engine.
+"""Feedback-compiled pressure-adaptive prefix eviction engine.
 
-The engine is intentionally scheduler-local.  Selection only records a
-proposal; the delayed Ghost ledger is mutated by ``record_eviction`` after the
-cache policy has actually removed a victim.  A later access supplies partial,
-age-decayed loss to the experts that supported that eviction.
+Selection only records a proposal.  The Ghost ledger changes after a real
+eviction, and only a later real recall updates the negative-entropy
+multiplicative-weight learner.  Expired feedback remains censored.
 """
 
 from __future__ import annotations
 
+import math
 import threading
-from typing import Any
+from typing import Any, Mapping, NamedTuple
 
 from src.saver.scoring.pace_learner import (
-    PACECandidate,
-    PACEGhostTracker,
+    PACE_COMPILED_STATE_CONTRACT,
+    PACE_EXPERTS,
+    PACE_LRU_BYPASS_PRESSURE,
     PACE_SCORING_CONTRACT,
+    PACE_TIER_MAX,
+    PACECompiledWeights,
+    PACEGhostTracker,
+    PACEProtection,
     PressureAdaptiveExpertWeights,
-    rank_candidates,
-    select_required,
+    compile_candidate_protection,
+    compile_recency_tier,
+    pace_evictability_tier,
+    pace_expert_blame,
 )
 from src.saver.storage.base import Tier
 
 
+class _PendingEviction(NamedTuple):
+    logical_key: Any
+    pressure: float
+    expert_blame: tuple[float, float, float]
+    observation_step: int
+
+
+class _GroupState:
+    __slots__ = (
+        "logical_key",
+        "first_index",
+        "physical_keys",
+        "expected_groups",
+        "seen_groups",
+        "recency_tier",
+        "reuse_tier",
+        "frontier_tier",
+        "evictability_tier",
+    )
+
+    def __init__(
+        self,
+        logical_key: Any,
+        first_index: int,
+        physical_key: Any,
+        expected_groups: int,
+        group_index: int,
+        recency_tier: int,
+        reuse_tier: int,
+        frontier_tier: int,
+    ) -> None:
+        self.logical_key = logical_key
+        self.first_index = first_index
+        self.physical_keys = [physical_key]
+        self.expected_groups = expected_groups
+        self.seen_groups = 1 << group_index
+        self.recency_tier = recency_tier
+        self.reuse_tier = reuse_tier
+        self.frontier_tier = frontier_tier
+        self.evictability_tier = 0
+
+
 class PACEEvictionEngine:
-    """Bounded O(window) victim selection with transactional Ghost feedback."""
+    """Bounded tier selection with transactional Ghost feedback."""
 
     algorithm = "pressure_conditioned_negative_entropy_multiplicative_weights"
     selection_contract = (
-        "fixed_physical_window_logical_group_score_exact_physical_n"
+        "fixed_physical_window_feedback_compiled_tier_linear_exact_physical_n.v2"
     )
     ghost_key_scope = "logical_content"
     scoring_contract = PACE_SCORING_CONTRACT
+    compiled_state_contract = PACE_COMPILED_STATE_CONTRACT
+    snapshot_version = 2
 
     def __init__(
         self,
@@ -38,145 +89,561 @@ class PACEEvictionEngine:
         ghost_max_registry: int = 512,
         ghost_feedback_half_life_steps: float = 64.0,
         ghost_min_feedback_weight: float = 0.01,
+        lru_bypass_pressure: float = PACE_LRU_BYPASS_PRESSURE,
     ) -> None:
+        if (
+            not math.isfinite(lru_bypass_pressure)
+            or not 0.0 <= lru_bypass_pressure <= 1.0
+        ):
+            raise ValueError("lru_bypass_pressure must be finite and in [0, 1]")
         self.learner = PressureAdaptiveExpertWeights()
         self.ghosts = PACEGhostTracker(
             max_registry=ghost_max_registry,
             feedback_half_life_steps=ghost_feedback_half_life_steps,
             min_feedback_weight=ghost_min_feedback_weight,
         )
+        self.lru_bypass_pressure = float(lru_bypass_pressure)
         self._lock = threading.RLock()
-        self._pending_evictions: dict[Any, dict[str, Any]] = {}
+        self._pending_evictions: dict[Any, _PendingEviction] = {}
         self._committed_logical_evictions: set[Any] = set()
         self._selection_count = 0
         self._fallback_count = 0
+        self._lru_bypass_count = 0
         self._current_step = 0
 
     @staticmethod
     def _bounded_pressure(value: Any) -> float:
         if value is None:
-            # Missing stays missing at the adapter boundary; the learner uses
-            # an explicit neutral interpolation rather than inventing low
-            # pressure.
             return 0.5
         try:
             pressure = float(value)
         except (TypeError, ValueError, OverflowError):
             return 0.0
-        if pressure != pressure:
+        if not math.isfinite(pressure):
             return 0.0
         return min(1.0, max(0.0, pressure))
 
     @staticmethod
-    def _candidate(
-        key: Any,
-        metadata: dict[str, Any],
-        *,
-        current_step: int,
-    ) -> PACECandidate:
-        last_access_step = max(0, int(metadata.get("last_access_step", 0) or 0))
-        return PACECandidate(
-            key=key,
-            # Production eviction asks for physical blocks.  Every key is one
-            # equally-sized selectable unit; replay adapters may use bytes.
-            logical_bytes=1,
-            token_start=max(0, int(metadata.get("token_start", 0) or 0)),
-            token_count=max(1, int(metadata.get("token_count", 1) or 1)),
-            age_steps=max(0, current_step - last_access_step),
-            access_count=max(0, int(metadata.get("access_count", 0) or 0)),
-            reuse_count=max(0, int(metadata.get("reuse_count", 0) or 0)),
-            shared_prefix_degree=max(
-                0, int(metadata.get("shared_prefix_degree", 0) or 0)
-            ),
-            dependent_count=max(
-                0, int(metadata.get("dependent_count", 0) or 0)
-            ),
-            is_complete=bool(metadata.get("is_complete", False)),
-        )
+    def _strict_nonnegative_int(value: Any, name: str) -> int:
+        if type(value) is not int:
+            raise ValueError(f"PACE {name} must be an integer")
+        if value < 0:
+            raise ValueError(f"PACE {name} must be non-negative")
+        return value
 
     @classmethod
-    def _group_candidates(
+    def _candidate_tiers(
         cls,
-        candidates: list[tuple[Any, dict[str, Any]]],
+        metadata: Mapping[str, Any],
         *,
         current_step: int,
-    ) -> tuple[
-        list[PACECandidate],
-        dict[Any, list[Any]],
-        dict[Any, int],
-    ]:
-        """Collapse only the supplied physical window into logical groups.
+    ) -> tuple[int, int, int]:
+        """Consume strict compiled tiers, or deterministically compile raw state."""
 
-        The adapter never widens the window or reads another resident.  A
-        logical group may therefore contain fewer than ``expected_kv_groups``
-        physical keys at a truncated/safety-filtered boundary; selecting that
-        group still returns only keys present in the original window.
-        """
-
-        physical_by_logical: dict[Any, list[Any]] = {}
-        metadata_by_logical: dict[Any, list[dict[str, Any]]] = {}
-        first_physical_index: dict[Any, int] = {}
-        expected_by_logical: dict[Any, int] = {}
-        groups_seen: dict[Any, set[int]] = {}
-        for index, (physical_key, metadata) in enumerate(candidates):
-            has_logical_identity = "logical_content_id" in metadata
-            logical_key = (
-                metadata["logical_content_id"]
-                if has_logical_identity
-                else physical_key
-            )
-            try:
-                hash(logical_key)
-            except TypeError as exc:
-                raise ValueError("PACE logical_content_id must be hashable") from exc
-            expected_groups = max(
-                1, int(metadata.get("expected_kv_groups", 1) or 1)
-            )
-            group_index = int(metadata.get("group_index", 0) or 0)
-            if group_index < 0 or group_index >= expected_groups:
-                raise ValueError("PACE physical group index is outside geometry")
-            if logical_key in expected_by_logical and (
-                expected_by_logical[logical_key] != expected_groups
+        compiled_fields = (
+            "pace_compiled_contract",
+            "pace_compiled_only",
+            "pace_protection",
+            "pace_recency_tier",
+            "pace_reuse_tier",
+            "pace_frontier_tier",
+        )
+        has_compiled_state = any(field in metadata for field in compiled_fields)
+        protection_state = metadata.get("pace_protection")
+        contract = metadata.get("pace_compiled_contract")
+        if has_compiled_state:
+            if contract != PACE_COMPILED_STATE_CONTRACT:
+                raise ValueError("PACE compiled candidate identity is invalid")
+            if protection_state is not None and (
+                "pace_reuse_tier" in metadata or "pace_frontier_tier" in metadata
             ):
-                raise ValueError("PACE logical group changes expected geometry")
-            if group_index in groups_seen.setdefault(logical_key, set()):
-                raise ValueError("PACE logical group repeats a physical group index")
-            groups_seen[logical_key].add(group_index)
-            expected_by_logical[logical_key] = expected_groups
-            first_physical_index.setdefault(logical_key, index)
-            physical_by_logical.setdefault(logical_key, []).append(physical_key)
-            metadata_by_logical.setdefault(logical_key, []).append(metadata)
+                raise ValueError("PACE candidate has duplicate compiled protection")
+            compiled_only = metadata.get("pace_compiled_only", False)
+            if not isinstance(compiled_only, bool):
+                raise ValueError("PACE compiled-only marker is invalid")
+            if protection_state is None:
+                if not all(
+                    field in metadata
+                    for field in ("pace_reuse_tier", "pace_frontier_tier")
+                ):
+                    raise ValueError("PACE compiled candidate tiers are incomplete")
+                reuse_tier = metadata["pace_reuse_tier"]
+                frontier_tier = metadata["pace_frontier_tier"]
+                for value, name in (
+                    (reuse_tier, "reuse"),
+                    (frontier_tier, "frontier"),
+                ):
+                    if (
+                        isinstance(value, bool)
+                        or not isinstance(value, int)
+                        or not 0 <= value <= PACE_TIER_MAX
+                    ):
+                        raise ValueError(f"PACE compiled {name} tier is invalid")
+            elif isinstance(protection_state, PACEProtection):
+                protection = protection_state
+                # NamedTuple construction can be bypassed through tuple APIs;
+                # revalidate before using external compiled state.
+                PACEProtection.from_snapshot(protection.snapshot())
+                reuse_tier = protection.reuse_tier
+                frontier_tier = protection.frontier_tier
+            elif isinstance(protection_state, Mapping):
+                protection = PACEProtection.from_snapshot(protection_state)
+                reuse_tier = protection.reuse_tier
+                frontier_tier = protection.frontier_tier
+            else:
+                raise ValueError("PACE compiled protection state is invalid")
+            recency_tier = compile_recency_tier(
+                current_step=current_step,
+                last_access_step=metadata.get("last_access_step", 0),
+            )
+            if "pace_recency_tier" in metadata:
+                supplied_recency = metadata["pace_recency_tier"]
+                if (
+                    type(supplied_recency) is not int
+                    or supplied_recency != recency_tier
+                ):
+                    raise ValueError("PACE compiled recency tier is stale")
 
-        normalized: list[PACECandidate] = []
-        for logical_key, metadata_rows in metadata_by_logical.items():
-            physical = [
-                cls._candidate(logical_key, metadata, current_step=current_step)
-                for metadata in metadata_rows
-            ]
-            normalized.append(
-                PACECandidate(
-                    key=logical_key,
-                    # The selection threshold remains physical: this is the
-                    # number of selectable keys from this logical group inside
-                    # the fixed window, not the full resident group count.
-                    logical_bytes=len(physical),
-                    token_start=min(item.token_start for item in physical),
-                    token_count=max(item.token_count for item in physical),
-                    # Conservatively preserve a logical block when any
-                    # supplied group has stronger observed reuse evidence.
-                    age_steps=min(item.age_steps for item in physical),
-                    access_count=max(item.access_count for item in physical),
-                    reuse_count=max(item.reuse_count for item in physical),
-                    shared_prefix_degree=max(
-                        int(item.shared_prefix_degree or 0) for item in physical
-                    ),
-                    dependent_count=max(
-                        int(item.dependent_count or 0) for item in physical
-                    ),
-                    is_complete=all(bool(item.is_complete) for item in physical),
+            raw_mask = (
+                (1 if "access_count" in metadata else 0)
+                | (2 if "reuse_count" in metadata else 0)
+                | (4 if "token_start" in metadata else 0)
+                | (8 if "token_count" in metadata else 0)
+            )
+            has_raw_state = bool(raw_mask) or any(
+                field in metadata
+                for field in (
+                    "shared_prefix_degree",
+                    "dependent_count",
+                    "is_complete",
+                    "position_known",
                 )
             )
-        return normalized, physical_by_logical, first_physical_index
+            if compiled_only and has_raw_state:
+                raise ValueError("PACE compiled-only candidate contains raw state")
+            if has_raw_state:
+                if raw_mask != 15:
+                    raise ValueError("PACE raw protection state is incomplete")
+                expected = compile_candidate_protection(
+                    access_count=metadata["access_count"],
+                    reuse_count=metadata["reuse_count"],
+                    token_start=metadata["token_start"],
+                    token_count=metadata["token_count"],
+                    shared_prefix_degree=metadata.get("shared_prefix_degree"),
+                    dependent_count=metadata.get("dependent_count"),
+                    is_complete=metadata.get("is_complete"),
+                    position_known=metadata.get("position_known", True),
+                )
+                if (
+                    reuse_tier != expected.reuse_tier
+                    or frontier_tier != expected.frontier_tier
+                ):
+                    raise ValueError(
+                        "PACE compiled protection does not close raw state"
+                    )
+            return recency_tier, reuse_tier, frontier_tier
+
+        recency_tier = compile_recency_tier(
+            current_step=current_step,
+            last_access_step=metadata.get("last_access_step", 0),
+        )
+        protection = compile_candidate_protection(
+            access_count=metadata.get("access_count", 0),
+            reuse_count=metadata.get("reuse_count", 0),
+            token_start=metadata.get("token_start", 0),
+            token_count=metadata.get("token_count", 1),
+            shared_prefix_degree=metadata.get("shared_prefix_degree"),
+            dependent_count=metadata.get("dependent_count"),
+            is_complete=metadata.get("is_complete"),
+            position_known=metadata.get("position_known", True),
+        )
+        return recency_tier, protection.reuse_tier, protection.frontier_tier
+
+    @classmethod
+    def compile_candidate_state(
+        cls,
+        metadata: Mapping[str, Any],
+        *,
+        current_step: int | None = None,
+    ) -> dict[str, Any]:
+        """Compile only stable reuse/frontier state for a compact input row.
+
+        The returned mapping is compiled-only and must not be merged with raw
+        protection fields.  ``last_access_step`` remains a separate dynamic
+        input so recency is recomputed for every decision.  ``current_step`` is
+        accepted for adapter compatibility but intentionally not consumed.
+        """
+
+        del current_step
+        protection = compile_candidate_protection(
+            access_count=metadata.get("access_count", 0),
+            reuse_count=metadata.get("reuse_count", 0),
+            token_start=metadata.get("token_start", 0),
+            token_count=metadata.get("token_count", 1),
+            shared_prefix_degree=metadata.get("shared_prefix_degree"),
+            dependent_count=metadata.get("dependent_count"),
+            is_complete=metadata.get("is_complete"),
+            position_known=metadata.get("position_known", True),
+        )
+        return {
+            "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+            "pace_compiled_only": True,
+            "pace_reuse_tier": protection.reuse_tier,
+            "pace_frontier_tier": protection.frontier_tier,
+        }
+
+    def compiled_weights(self, pressure: float | None) -> PACECompiledWeights:
+        """Public allocation-free interface for caller-precompiled expert weights."""
+
+        with self._lock:
+            return self.learner.compiled_weights(self._bounded_pressure(pressure))
+
+    @staticmethod
+    def _logical_geometry(
+        physical_key: Any,
+        metadata: Mapping[str, Any],
+    ) -> tuple[Any, int, int]:
+        logical_key = metadata.get("logical_content_id", physical_key)
+        try:
+            hash(logical_key)
+            hash(physical_key)
+        except TypeError as exc:
+            raise ValueError("PACE physical/logical keys must be hashable") from exc
+        expected_groups = PACEEvictionEngine._strict_nonnegative_int(
+            metadata.get("expected_kv_groups", 1),
+            "expected_kv_groups",
+        )
+        if expected_groups <= 0:
+            raise ValueError("PACE expected_kv_groups must be positive")
+        group_index = PACEEvictionEngine._strict_nonnegative_int(
+            metadata.get("group_index", 0),
+            "group_index",
+        )
+        if group_index >= expected_groups:
+            raise ValueError("PACE physical group index is outside geometry")
+        return logical_key, expected_groups, group_index
+
+    def _record_proposal(
+        self,
+        physical_key: Any,
+        logical_key: Any,
+        *,
+        pressure: float,
+        blame: tuple[float, float, float],
+        step: int,
+    ) -> None:
+        self._pending_evictions[physical_key] = _PendingEviction(
+            logical_key, pressure, blame, step
+        )
+
+    def _select_lru_bypass(
+        self,
+        candidates: list[tuple[Any, dict[str, Any]]],
+        n: int,
+        *,
+        pressure: float,
+        step: int,
+    ) -> list[Any]:
+        validated: list[tuple[Any, Any]] = []
+        physical_seen: set[Any] = set()
+        logical_geometry: dict[Any, tuple[int, int]] = {}
+        for physical_key, metadata in candidates[:n]:
+            logical_key, expected_groups, group_index = self._logical_geometry(
+                physical_key, metadata
+            )
+            if physical_key in physical_seen:
+                raise ValueError("PACE candidate window repeats a physical key")
+            physical_seen.add(physical_key)
+            prior_geometry = logical_geometry.get(logical_key)
+            group_bit = 1 << group_index
+            if prior_geometry is None:
+                logical_geometry[logical_key] = (expected_groups, group_bit)
+            else:
+                prior_expected, seen_groups = prior_geometry
+                if prior_expected != expected_groups:
+                    raise ValueError("PACE logical group changes expected geometry")
+                if seen_groups & group_bit:
+                    raise ValueError(
+                        "PACE logical group repeats a physical group index"
+                    )
+                logical_geometry[logical_key] = (
+                    expected_groups,
+                    seen_groups | group_bit,
+                )
+            self._candidate_tiers(metadata, current_step=step)
+            validated.append((physical_key, logical_key))
+
+        for physical_key, logical_key in validated:
+            self._record_proposal(
+                physical_key,
+                logical_key,
+                pressure=pressure,
+                blame=(1.0, 0.0, 0.0),
+                step=step,
+            )
+        self._lru_bypass_count += 1
+        return [physical_key for physical_key, _logical_key in validated]
+
+    def _select_single_group_one(
+        self,
+        candidates: list[tuple[Any, dict[str, Any]]],
+        *,
+        compiled: PACECompiledWeights,
+        pressure: float,
+        step: int,
+    ) -> list[Any] | None:
+        """Common path: one scan, no per-candidate object or container."""
+
+        first_metadata = candidates[0][1]
+        if (
+            first_metadata.get("pace_compiled_contract")
+            == PACE_COMPILED_STATE_CONTRACT
+            and first_metadata.get("pace_compiled_only") is True
+            and "pace_reuse_tier" in first_metadata
+            and "pace_frontier_tier" in first_metadata
+        ):
+            return self._select_compiled_single_group_one(
+                candidates,
+                compiled=compiled,
+                pressure=pressure,
+                step=step,
+            )
+
+        best_key: Any = None
+        best_logical: Any = None
+        best_tier = -1
+        best_recency = 0
+        best_reuse = 0
+        best_frontier = 0
+        combine_tier = pace_evictability_tier
+        for physical_key, metadata in candidates:
+            logical_key, expected_groups, group_index = self._logical_geometry(
+                physical_key, metadata
+            )
+            if expected_groups != 1:
+                return None
+            if group_index != 0:
+                raise ValueError("PACE single-group candidate has nonzero group index")
+            recency, reuse_tier, frontier_tier = self._candidate_tiers(
+                metadata, current_step=step
+            )
+            tier = combine_tier(
+                recency, reuse_tier, frontier_tier, compiled
+            )
+            if tier > best_tier:
+                best_key = physical_key
+                best_logical = logical_key
+                best_tier = tier
+                best_recency = recency
+                best_reuse = reuse_tier
+                best_frontier = frontier_tier
+        if best_tier < 0:
+            return []
+        self._record_proposal(
+            best_key,
+            best_logical,
+            pressure=pressure,
+            blame=pace_expert_blame(
+                best_recency, best_reuse, best_frontier, compiled
+            ),
+            step=step,
+        )
+        return [best_key]
+
+    def _select_compiled_single_group_one(
+        self,
+        candidates: list[tuple[Any, dict[str, Any]]],
+        *,
+        compiled: PACECompiledWeights,
+        pressure: float,
+        step: int,
+    ) -> list[Any] | None:
+        """Allocation-free inner scan for caller-compiled single-group state."""
+
+        best_key: Any = None
+        best_logical: Any = None
+        best_tier = -1
+        best_recency = 0
+        best_reuse = 0
+        best_frontier = 0
+        combine_tier = pace_evictability_tier
+        for physical_key, metadata in candidates:
+            expected_groups = metadata.get("expected_kv_groups", 1)
+            group_index = metadata.get("group_index", 0)
+            if type(expected_groups) is not int:
+                raise ValueError("PACE expected_kv_groups must be an integer")
+            if expected_groups != 1:
+                return None
+            if type(group_index) is not int or group_index != 0:
+                raise ValueError("PACE single-group candidate has invalid geometry")
+            if (
+                metadata.get("pace_compiled_contract")
+                != PACE_COMPILED_STATE_CONTRACT
+                or metadata.get("pace_compiled_only") is not True
+            ):
+                raise ValueError("PACE compiled candidate identity is invalid")
+            try:
+                reuse_tier = metadata["pace_reuse_tier"]
+                frontier_tier = metadata["pace_frontier_tier"]
+            except KeyError as exc:
+                raise ValueError("PACE compiled candidate tiers are incomplete") from exc
+            last_access_step = metadata.get("last_access_step", 0)
+            if type(last_access_step) is not int or last_access_step < 0:
+                raise ValueError("PACE last_access_step must be an integer")
+            age_steps = step - last_access_step
+            recency = 0 if age_steps <= 0 else age_steps.bit_length()
+            if recency > PACE_TIER_MAX:
+                recency = PACE_TIER_MAX
+            supplied_recency = metadata.get("pace_recency_tier")
+            if supplied_recency is not None and (
+                type(supplied_recency) is not int or supplied_recency != recency
+            ):
+                raise ValueError("PACE compiled recency tier is stale")
+            if (
+                type(reuse_tier) is not int
+                or type(frontier_tier) is not int
+                or not 0 <= reuse_tier <= PACE_TIER_MAX
+                or not 0 <= frontier_tier <= PACE_TIER_MAX
+            ):
+                raise ValueError("PACE compiled candidate tiers are invalid")
+            if (
+                "access_count" in metadata
+                or "reuse_count" in metadata
+                or "token_start" in metadata
+                or "token_count" in metadata
+                or "shared_prefix_degree" in metadata
+                or "dependent_count" in metadata
+                or "is_complete" in metadata
+                or "position_known" in metadata
+                or "pace_protection" in metadata
+            ):
+                raise ValueError("PACE compiled-only candidate contains raw state")
+            tier = combine_tier(
+                recency, reuse_tier, frontier_tier, compiled
+            )
+            if tier > best_tier:
+                logical_key = metadata.get("logical_content_id", physical_key)
+                try:
+                    hash(logical_key)
+                    hash(physical_key)
+                except TypeError as exc:
+                    raise ValueError(
+                        "PACE physical/logical keys must be hashable"
+                    ) from exc
+                best_key = physical_key
+                best_logical = logical_key
+                best_tier = tier
+                best_recency = recency
+                best_reuse = reuse_tier
+                best_frontier = frontier_tier
+        if best_tier < 0:
+            return []
+        self._record_proposal(
+            best_key,
+            best_logical,
+            pressure=pressure,
+            blame=pace_expert_blame(
+                best_recency, best_reuse, best_frontier, compiled
+            ),
+            step=step,
+        )
+        return [best_key]
+
+    def _select_grouped(
+        self,
+        candidates: list[tuple[Any, dict[str, Any]]],
+        n: int,
+        *,
+        compiled: PACECompiledWeights,
+        pressure: float,
+        step: int,
+    ) -> list[Any]:
+        groups: dict[Any, _GroupState] = {}
+        physical_seen: set[Any] = set()
+        for index, (physical_key, metadata) in enumerate(candidates):
+            logical_key, expected_groups, group_index = self._logical_geometry(
+                physical_key, metadata
+            )
+            if physical_key in physical_seen:
+                raise ValueError("PACE candidate window repeats a physical key")
+            physical_seen.add(physical_key)
+            recency, reuse_tier, frontier_tier = self._candidate_tiers(
+                metadata, current_step=step
+            )
+            group = groups.get(logical_key)
+            if group is None:
+                groups[logical_key] = _GroupState(
+                    logical_key,
+                    index,
+                    physical_key,
+                    expected_groups,
+                    group_index,
+                    recency,
+                    reuse_tier,
+                    frontier_tier,
+                )
+                continue
+            if group.expected_groups != expected_groups:
+                raise ValueError("PACE logical group changes expected geometry")
+            group_bit = 1 << group_index
+            if group.seen_groups & group_bit:
+                raise ValueError("PACE logical group repeats a physical group index")
+            group.seen_groups |= group_bit
+            group.physical_keys.append(physical_key)
+            group.recency_tier = min(group.recency_tier, recency)
+            group.reuse_tier = max(group.reuse_tier, reuse_tier)
+            group.frontier_tier = max(group.frontier_tier, frontier_tier)
+
+        buckets: list[list[_GroupState]] = [
+            [] for _tier in range(PACE_TIER_MAX + 1)
+        ]
+        for group in groups.values():
+            group.evictability_tier = pace_evictability_tier(
+                group.recency_tier,
+                group.reuse_tier,
+                group.frontier_tier,
+                compiled,
+            )
+            buckets[group.evictability_tier].append(group)
+
+        chosen: set[Any] = set()
+        selected_groups: dict[Any, _GroupState] = {}
+        remaining = n
+        for tier in range(PACE_TIER_MAX, -1, -1):
+            for group in buckets[tier]:
+                take = min(remaining, len(group.physical_keys))
+                if take <= 0:
+                    break
+                chosen.update(group.physical_keys[:take])
+                selected_groups[group.logical_key] = group
+                remaining -= take
+                if remaining == 0:
+                    break
+            if remaining == 0:
+                break
+        if remaining != 0:
+            return []
+
+        selected: list[Any] = []
+        for physical_key, metadata in candidates:
+            if physical_key not in chosen:
+                continue
+            logical_key = metadata.get("logical_content_id", physical_key)
+            group = selected_groups[logical_key]
+            self._record_proposal(
+                physical_key,
+                logical_key,
+                pressure=pressure,
+                blame=pace_expert_blame(
+                    group.recency_tier,
+                    group.reuse_tier,
+                    group.frontier_tier,
+                    compiled,
+                ),
+                step=step,
+            )
+            selected.append(physical_key)
+        return selected
 
     def select_victims(
         self,
@@ -187,88 +654,73 @@ class PACEEvictionEngine:
         *,
         current_step: int | None = None,
         pressure: float | None = None,
+        compiled_weights: PACECompiledWeights | Mapping[str, Any] | None = None,
     ) -> list[Any]:
-        """Return exactly ``n`` proposed physical victims from one fixed window."""
+        """Return exactly ``n`` physical proposals from the supplied LRU window."""
+
         del tier, finished_ids
-        step = max(0, int(current_step or 0))
+        step = (
+            0
+            if current_step is None
+            else self._strict_nonnegative_int(current_step, "current_step")
+        )
         observed_pressure = self._bounded_pressure(pressure)
         with self._lock:
             self._current_step = max(self._current_step, step)
-            # A proposal that was not committed before the next selection is
-            # abandoned.  It must never leak into Ghost learning state.
             self._pending_evictions.clear()
             self._committed_logical_evictions.clear()
             if n <= 0:
                 return []
             if len(candidates) < n:
                 return []
-            (
-                normalized,
-                physical_by_logical,
-                first_physical_index,
-            ) = self._group_candidates(candidates, current_step=step)
-            ranking = rank_candidates(
-                normalized,
-                pressure=observed_pressure,
-                learner=self.learner,
-            )
-            selected_logical = select_required(
-                normalized,
-                ranking,
-                required_free_bytes=n,
-            )
-            selected_logical_set = set(selected_logical)
-            if not selected_logical_set:
-                self._fallback_count += 1
-                return []
-            # ``select_required`` returns every group above one deterministic
-            # threshold.  Emit all strictly better groups, then only the
-            # physical remainder needed from the threshold group.  This keeps
-            # the returned cardinality exactly ``n`` without sorting.
-            rank_key = {
-                logical_key: (
-                    -float(ranking.combined_evictability[logical_key]),
-                    first_physical_index[logical_key],
+            if len(candidates) > max(64, 4 * n):
+                raise ValueError("PACE candidate window exceeds max(64, 4*n)")
+            if observed_pressure <= self.lru_bypass_pressure:
+                selected = self._select_lru_bypass(
+                    candidates,
+                    n,
+                    pressure=observed_pressure,
+                    step=step,
                 )
-                for logical_key in selected_logical_set
-            }
-            threshold_logical = max(
-                selected_logical_set,
-                key=lambda logical_key: rank_key[logical_key],
-            )
-            better_logical = selected_logical_set - {threshold_logical}
-            chosen = {
-                physical_key
-                for candidate in normalized
-                if candidate.key in better_logical
-                for physical_key in physical_by_logical[candidate.key]
-            }
-            needed = n - len(chosen)
-            if needed > 0:
-                chosen.update(
-                    physical_by_logical[threshold_logical][:needed]
+                self._selection_count += 1
+                return selected
+
+            if compiled_weights is None:
+                compiled = self.learner.compiled_weights(observed_pressure)
+            elif isinstance(compiled_weights, Mapping):
+                compiled = PACECompiledWeights.from_snapshot(compiled_weights)
+            else:
+                compiled = compiled_weights
+            expected_compiled = self.learner.compiled_weights(observed_pressure)
+            if compiled is not expected_compiled:
+                self.learner.validate_compiled_weights(
+                    compiled, pressure=observed_pressure
                 )
-            selected = [
-                physical_key
-                for physical_key, _metadata in candidates
-                if physical_key in chosen
-            ]
+                if compiled != expected_compiled:
+                    raise ValueError(
+                        "PACE compiled weights do not close learner state"
+                    )
+
+            selected = None
+            if n == 1:
+                selected = self._select_single_group_one(
+                    candidates,
+                    compiled=compiled,
+                    pressure=observed_pressure,
+                    step=step,
+                )
+            if selected is None:
+                selected = self._select_grouped(
+                    candidates,
+                    n,
+                    compiled=compiled,
+                    pressure=observed_pressure,
+                    step=step,
+                )
             if len(selected) != n:
+                self._pending_evictions.clear()
                 self._fallback_count += 1
                 return []
-            logical_by_physical = {
-                physical_key: logical_key
-                for logical_key, physical_keys in physical_by_logical.items()
-                for physical_key in physical_keys
-            }
-            for physical_key in selected:
-                logical_key = logical_by_physical[physical_key]
-                self._pending_evictions[physical_key] = {
-                    "logical_key": logical_key,
-                    "pressure": ranking.pressure,
-                    "expert_blame": dict(ranking.expert_blame[logical_key]),
-                    "observation_step": step,
-                }
             self._selection_count += 1
             return selected
 
@@ -280,36 +732,38 @@ class PACEEvictionEngine:
         observation_step: int | None = None,
     ) -> bool:
         """Commit Ghost state only for a successfully applied proposal."""
+
         del metadata
         with self._lock:
             proposal = self._pending_evictions.pop(block_id, None)
             if proposal is None:
                 return False
-            logical_key = proposal["logical_key"]
+            logical_key = proposal.logical_key
             if logical_key in self._committed_logical_evictions:
                 return False
             self._committed_logical_evictions.add(logical_key)
-            # A partial logical-group eviction may be followed by another
-            # physical eviction before recall.  Preserve the first causal
-            # decision instead of overwriting and over-weighting one loss.
             if logical_key in self.ghosts.evicted_registry:
                 return False
             step = (
                 max(0, int(observation_step))
                 if observation_step is not None
-                else int(proposal["observation_step"])
+                else proposal.observation_step
             )
             self.ghosts.record_eviction(
                 logical_key,
-                pressure=float(proposal["pressure"]),
-                expert_blame=proposal["expert_blame"],
+                pressure=proposal.pressure,
+                expert_blame=dict(
+                    zip(
+                        PACE_EXPERTS,
+                        proposal.expert_blame,
+                        strict=True,
+                    )
+                ),
                 observation_step=step,
             )
             return True
 
     def discard_pending_proposals(self) -> None:
-        """Abort every uncommitted selection without creating Ghost state."""
-
         with self._lock:
             self._pending_evictions.clear()
             self._committed_logical_evictions.clear()
@@ -321,15 +775,16 @@ class PACEEvictionEngine:
         *,
         current_step: int | None = None,
     ) -> bool:
-        """Apply delayed loss when a previously evicted key is observed again."""
+        """Update weights only on a real recall of a committed Ghost."""
+
         del metadata
         with self._lock:
-            self._current_step += 1
-            step = (
-                max(0, int(current_step))
-                if current_step is not None
-                else self._current_step
-            )
+            if current_step is None:
+                self._current_step += 1
+                step = self._current_step
+            else:
+                step = max(0, int(current_step))
+                self._current_step = max(self._current_step, step)
             recall = self.ghosts.recall(block_id, current_step=step)
             if recall is None:
                 return False
@@ -356,22 +811,25 @@ class PACEEvictionEngine:
                 if pressure_available is None
                 else bool(pressure_available)
             )
+            bounded_pressure = self._bounded_pressure(pressure)
             return {
+                "snapshot_version": self.snapshot_version,
                 "algorithm": self.algorithm,
                 "selection_contract": self.selection_contract,
                 "ghost_key_scope": self.ghost_key_scope,
                 "scoring_contract": self.scoring_contract,
+                "compiled_state_contract": self.compiled_state_contract,
                 "pressure_available": available,
-                "pressure": self._bounded_pressure(pressure),
-                "weights": self.learner.weights(
-                    self._bounded_pressure(pressure)
-                ),
+                "pressure": bounded_pressure,
+                "weights": self.learner.weights(bounded_pressure),
+                "compiled_weights": self.learner.compiled_weights(
+                    bounded_pressure
+                ).snapshot(),
                 "learner": self.learner.snapshot(),
+                "lru_bypass_pressure": self.lru_bypass_pressure,
                 "ghost": {
                     "max_registry": self.ghosts.max_registry,
-                    "feedback_half_life_steps": (
-                        self.ghosts.feedback_half_life_steps
-                    ),
+                    "feedback_half_life_steps": self.ghosts.feedback_half_life_steps,
                     "min_feedback_weight": self.ghosts.min_feedback_weight,
                     "registry_entry_count": len(self.ghosts.evicted_registry),
                     "total_evictions": self.ghosts.total_evictions,
@@ -385,9 +843,124 @@ class PACEEvictionEngine:
                 },
                 "selection_count": self._selection_count,
                 "fallback_count": self._fallback_count,
+                "lru_bypass_count": self._lru_bypass_count,
                 "pending_proposal_count": len(self._pending_evictions),
                 "current_step": self._current_step,
             }
+
+    @classmethod
+    def from_snapshot(
+        cls,
+        snapshot: Mapping[str, Any],
+        *,
+        selection_only: bool = False,
+    ) -> "PACEEvictionEngine":
+        """Restore strict pre-decision state.
+
+        Ghost keys and pending proposals are intentionally absent from native
+        decision snapshots.  A snapshot that reports either can only be used
+        with explicit ``selection_only=True``; it is never silently treated as
+        a complete feedback-state restore.
+        """
+
+        identities = {
+            "snapshot_version": cls.snapshot_version,
+            "algorithm": cls.algorithm,
+            "selection_contract": cls.selection_contract,
+            "ghost_key_scope": cls.ghost_key_scope,
+            "scoring_contract": cls.scoring_contract,
+            "compiled_state_contract": cls.compiled_state_contract,
+        }
+        if any(snapshot.get(name) != value for name, value in identities.items()):
+            raise ValueError("PACE engine snapshot identity is invalid")
+        pressure_available = snapshot.get("pressure_available")
+        pressure = snapshot.get("pressure")
+        if (
+            not isinstance(pressure_available, bool)
+            or isinstance(pressure, bool)
+            or not isinstance(pressure, (int, float))
+            or not math.isfinite(float(pressure))
+            or not 0.0 <= float(pressure) <= 1.0
+        ):
+            raise ValueError("PACE engine pressure snapshot is invalid")
+        learner_state = snapshot.get("learner")
+        ghost = snapshot.get("ghost")
+        if not isinstance(learner_state, Mapping) or not isinstance(ghost, Mapping):
+            raise ValueError("PACE engine snapshot state is invalid")
+        learner = PressureAdaptiveExpertWeights.from_snapshot(learner_state)
+        compiled_state = snapshot.get("compiled_weights")
+        if not isinstance(compiled_state, Mapping):
+            raise ValueError("PACE engine compiled weights are missing")
+        compiled = PACECompiledWeights.from_snapshot(compiled_state)
+        learner.validate_compiled_weights(compiled, pressure=float(pressure))
+        if compiled != learner.compiled_weights(float(pressure)):
+            raise ValueError("PACE engine compiled weights do not close learner")
+        captured_weights = snapshot.get("weights")
+        expected_weights = learner.weights(float(pressure))
+        if (
+            not isinstance(captured_weights, Mapping)
+            or set(captured_weights) != set(expected_weights)
+            or any(
+                isinstance(captured_weights[name], bool)
+                or not math.isclose(
+                    float(captured_weights[name]),
+                    expected,
+                    rel_tol=1e-12,
+                    abs_tol=1e-12,
+                )
+                for name, expected in expected_weights.items()
+            )
+        ):
+            raise ValueError("PACE engine weights do not close learner")
+
+        def count(name: str, source: Mapping[str, Any] = snapshot) -> int:
+            value = source.get(name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"PACE engine {name} is invalid")
+            return value
+
+        registry_count = count("registry_entry_count", ghost)
+        pending_count = count("pending_proposal_count")
+        if (registry_count or pending_count) and not selection_only:
+            raise ValueError("PACE snapshot omits required Ghost/proposal entries")
+        lru_bypass_pressure = snapshot.get("lru_bypass_pressure")
+        if (
+            isinstance(lru_bypass_pressure, bool)
+            or not isinstance(lru_bypass_pressure, (int, float))
+            or not math.isfinite(float(lru_bypass_pressure))
+            or not 0.0 <= float(lru_bypass_pressure) <= 1.0
+        ):
+            raise ValueError("PACE engine LRU bypass pressure is invalid")
+        engine = cls(
+            ghost_max_registry=count("max_registry", ghost),
+            ghost_feedback_half_life_steps=float(
+                ghost["feedback_half_life_steps"]
+            ),
+            ghost_min_feedback_weight=float(ghost["min_feedback_weight"]),
+            lru_bypass_pressure=float(lru_bypass_pressure),
+        )
+        engine.learner = learner
+        engine._selection_count = count("selection_count")
+        engine._fallback_count = count("fallback_count")
+        engine._lru_bypass_count = count("lru_bypass_count")
+        engine._current_step = count("current_step")
+        engine.ghosts.total_evictions = count("total_evictions", ghost)
+        engine.ghosts.total_recalls = count("total_recalls", ghost)
+        engine.ghosts.censored_recalls = count("censored_recalls", ghost)
+        engine.ghosts.registry_overflow_evictions = count(
+            "registry_overflow_evictions", ghost
+        )
+        engine.ghosts.overwritten_evictions = count("overwritten_evictions", ghost)
+        last_feedback_weight = ghost.get("last_feedback_weight")
+        if (
+            isinstance(last_feedback_weight, bool)
+            or not isinstance(last_feedback_weight, (int, float))
+            or not math.isfinite(float(last_feedback_weight))
+            or not 0.0 <= float(last_feedback_weight) <= 1.0
+        ):
+            raise ValueError("PACE engine last feedback weight is invalid")
+        engine.ghosts.last_feedback_weight = float(last_feedback_weight)
+        return engine
 
     def reset(self) -> None:
         with self._lock:
@@ -397,6 +970,7 @@ class PACEEvictionEngine:
             self._committed_logical_evictions.clear()
             self._selection_count = 0
             self._fallback_count = 0
+            self._lru_bypass_count = 0
             self._current_step = 0
 
 

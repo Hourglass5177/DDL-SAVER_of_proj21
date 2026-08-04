@@ -16,14 +16,21 @@ from __future__ import annotations
 import math
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, NamedTuple, Sequence
 
 
-PACE_EXPERTS = ("recency", "reuse_density", "prefix_survival")
+PACE_EXPERTS = ("recency", "reuse_density", "prefix_frontier")
 PACE_MISS_EWMA_ALPHA = 0.05
 PACE_SCORING_CONTRACT = (
-    "pace.recency-reuse-prefix.v2.confirmed-reuse-primary"
+    "pace.feedback-compiled-prefix-frontier-tier.v3"
 )
+PACE_COMPILED_STATE_CONTRACT = (
+    "pace.compiled-pressure-bank-candidate-tier.v1"
+)
+PACE_TIER_MAX = 15
+PACE_PRESSURE_BINS = 16
+PACE_WEIGHT_SCALE = 256
+PACE_LRU_BYPASS_PRESSURE = 0.20
 
 
 def _finite_unit(value: float) -> float:
@@ -69,6 +76,225 @@ def _normalize_weights(values: Sequence[float]) -> list[float]:
     return [value / total for value in bounded]
 
 
+def _normalize_blame(values: Sequence[float]) -> list[float]:
+    """Normalize causal contribution while preserving exact zero blame."""
+
+    bounded = [
+        float(value)
+        if math.isfinite(float(value)) and float(value) > 0.0
+        else 0.0
+        for value in values
+    ]
+    total = sum(bounded)
+    if total <= 0.0:
+        return [1.0 / len(PACE_EXPERTS) for _expert in PACE_EXPERTS]
+    return [value / total for value in bounded]
+
+
+def _strict_tier(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    if not 0 <= value <= PACE_TIER_MAX:
+        raise ValueError(f"{name} must be in [0, {PACE_TIER_MAX}]")
+    return value
+
+
+def compile_recency_tier(*, current_step: int, last_access_step: int) -> int:
+    """Compile observed recency without logarithms or window normalization."""
+
+    if type(current_step) is not int or current_step < 0:
+        raise ValueError("current_step must be a non-negative integer")
+    if type(last_access_step) is not int or last_access_step < 0:
+        raise ValueError("last_access_step must be a non-negative integer")
+    age_steps = max(0, current_step - last_access_step)
+    return min(PACE_TIER_MAX, age_steps.bit_length())
+
+
+class PACEProtection(NamedTuple):
+    """Compact protection computed only from already-observed candidate state."""
+
+    reuse_tier: int
+    frontier_tier: int
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "contract": PACE_COMPILED_STATE_CONTRACT,
+            "reuse_tier": self.reuse_tier,
+            "frontier_tier": self.frontier_tier,
+        }
+
+    @classmethod
+    def from_snapshot(cls, snapshot: Mapping[str, Any]) -> "PACEProtection":
+        if set(snapshot) != {"contract", "reuse_tier", "frontier_tier"}:
+            raise ValueError("PACE compiled protection fields are invalid")
+        if snapshot.get("contract") != PACE_COMPILED_STATE_CONTRACT:
+            raise ValueError("PACE compiled protection identity is invalid")
+        return cls(
+            _strict_tier(snapshot["reuse_tier"], "reuse_tier"),
+            _strict_tier(snapshot["frontier_tier"], "frontier_tier"),
+        )
+
+
+def compile_candidate_protection(
+    *,
+    access_count: int,
+    reuse_count: int,
+    token_start: int,
+    token_count: int,
+    shared_prefix_degree: int | None = None,
+    dependent_count: int | None = None,
+    is_complete: bool | None = None,
+    position_known: bool = True,
+) -> PACEProtection:
+    """Compile reuse and observed prefix-frontier evidence into bounded tiers.
+
+    ``token_start`` is the first observed position, not a future request length.
+    Unknown production-only signals contribute no evidence.  Callers may run
+    this at successful-ready/feedback time and pass the result back verbatim;
+    the raw fallback in the eviction engine calls this same function.
+    """
+
+    def observed_count(value: Any, name: str, *, positive: bool = False) -> int:
+        if type(value) is not int or value < int(positive):
+            qualifier = "positive" if positive else "non-negative"
+            raise ValueError(f"{name} must be a {qualifier} integer")
+        return value
+
+    accesses = observed_count(access_count, "access_count")
+    reuses = observed_count(reuse_count, "reuse_count")
+    shared = (
+        0
+        if shared_prefix_degree is None
+        else observed_count(shared_prefix_degree, "shared_prefix_degree")
+    )
+    dependents = (
+        0
+        if dependent_count is None
+        else observed_count(dependent_count, "dependent_count")
+    )
+    if not isinstance(position_known, bool):
+        raise ValueError("position_known must be boolean")
+    tokens = observed_count(token_count, "token_count", positive=True)
+    position_blocks = observed_count(token_start, "token_start") // tokens
+
+    reuse_tier = min(
+        PACE_TIER_MAX,
+        2 * reuses.bit_length()
+        + max(0, accesses - 1).bit_length()
+        + shared.bit_length(),
+    )
+    # Earlier observed blocks guard more of a continuous prefix.  Dependents,
+    # active sharing, and a completed owner strengthen only observed evidence.
+    position_protection = (
+        max(0, 10 - 2 * position_blocks.bit_length())
+        if position_known
+        else 0
+    )
+    frontier_tier = min(
+        PACE_TIER_MAX,
+        position_protection
+        + min(4, dependents.bit_length())
+        + min(3, shared.bit_length())
+        + int(is_complete is True),
+    )
+    return PACEProtection(reuse_tier, frontier_tier)
+
+
+class PACECompiledWeights(NamedTuple):
+    """Quantized expert weights compiled once per learner update/pressure bin."""
+
+    learner_update_count: int
+    pressure_bin: int
+    recency: int
+    reuse_density: int
+    prefix_frontier: int
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "contract": PACE_COMPILED_STATE_CONTRACT,
+            "learner_update_count": self.learner_update_count,
+            "pressure_bin": self.pressure_bin,
+            "recency": self.recency,
+            "reuse_density": self.reuse_density,
+            "prefix_frontier": self.prefix_frontier,
+        }
+
+    @classmethod
+    def from_snapshot(cls, snapshot: Mapping[str, Any]) -> "PACECompiledWeights":
+        expected = {
+            "contract",
+            "learner_update_count",
+            "pressure_bin",
+            *PACE_EXPERTS,
+        }
+        if set(snapshot) != expected:
+            raise ValueError("PACE compiled weight fields are invalid")
+        if snapshot.get("contract") != PACE_COMPILED_STATE_CONTRACT:
+            raise ValueError("PACE compiled weight identity is invalid")
+        update_count = snapshot["learner_update_count"]
+        pressure_bin = snapshot["pressure_bin"]
+        coefficients = [snapshot[expert] for expert in PACE_EXPERTS]
+        if (
+            isinstance(update_count, bool)
+            or not isinstance(update_count, int)
+            or update_count < 0
+            or isinstance(pressure_bin, bool)
+            or not isinstance(pressure_bin, int)
+            or not 0 <= pressure_bin <= PACE_PRESSURE_BINS
+            or any(
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 0
+                for value in coefficients
+            )
+            or sum(coefficients) != PACE_WEIGHT_SCALE
+        ):
+            raise ValueError("PACE compiled weights are invalid")
+        return cls(update_count, pressure_bin, *coefficients)
+
+
+def pace_evictability_tier(
+    recency_tier: int,
+    reuse_tier: int,
+    frontier_tier: int,
+    compiled: PACECompiledWeights,
+) -> int:
+    """Combine three validated integer tiers with compiled expert weights."""
+
+    # Validated coefficients sum to 256 and tiers are in [0, 15], so the
+    # rounded result is already bounded.  The shift is exact and keeps this
+    # shared production/replay primitive cheap enough for one call/candidate.
+    return (
+        compiled[2] * recency_tier
+        + compiled[3] * (15 - reuse_tier)
+        + compiled[4] * (15 - frontier_tier)
+        + 128
+    ) >> 8
+
+
+def pace_expert_blame(
+    recency_tier: int,
+    reuse_tier: int,
+    frontier_tier: int,
+    compiled: PACECompiledWeights,
+) -> tuple[float, float, float]:
+    """Return selected-victim expert contribution shares without mappings."""
+
+    contributions = (
+        compiled.recency * recency_tier,
+        compiled.reuse_density * (PACE_TIER_MAX - reuse_tier),
+        compiled.prefix_frontier * (PACE_TIER_MAX - frontier_tier),
+    )
+    total = sum(contributions)
+    if total <= 0:
+        return (
+            compiled.recency / PACE_WEIGHT_SCALE,
+            compiled.reuse_density / PACE_WEIGHT_SCALE,
+            compiled.prefix_frontier / PACE_WEIGHT_SCALE,
+        )
+    return tuple(value / total for value in contributions)  # type: ignore[return-value]
+
+
 @dataclass(frozen=True)
 class PACECandidate:
     """Safe normalized state for one complete eviction unit."""
@@ -96,6 +322,7 @@ class PACERanking:
     expert_evictability: Mapping[Any, Mapping[str, float]]
     combined_evictability: Mapping[Any, float]
     expert_blame: Mapping[Any, Mapping[str, float]]
+    evictability_tier: Mapping[Any, int]
 
 
 class PressureAdaptiveExpertWeights:
@@ -140,6 +367,8 @@ class PressureAdaptiveExpertWeights:
         self._fast = {bank: list(prior) for bank, prior in self._priors.items()}
         self._slow = {bank: list(prior) for bank, prior in self._priors.items()}
         self.update_count = 0
+        self._compiled_weights: tuple[PACECompiledWeights, ...] = ()
+        self._rebuild_compiled_weights()
 
     @staticmethod
     def _mixed_memory(fast: Sequence[float], slow: Sequence[float], slow_mix: float) -> list[float]:
@@ -161,6 +390,64 @@ class PressureAdaptiveExpertWeights:
             ]
         )
         return dict(zip(PACE_EXPERTS, interpolated, strict=True))
+
+    def _rebuild_compiled_weights(self) -> None:
+        compiled: list[PACECompiledWeights] = []
+        for pressure_bin in range(PACE_PRESSURE_BINS + 1):
+            values = self.weights(pressure_bin / PACE_PRESSURE_BINS)
+            raw = [values[expert] * PACE_WEIGHT_SCALE for expert in PACE_EXPERTS]
+            coefficients = [int(value) for value in raw]
+            remainder = PACE_WEIGHT_SCALE - sum(coefficients)
+            # Largest-remainder apportionment keeps the integer bank exactly
+            # normalized and deterministic; this runs only after feedback.
+            order = sorted(
+                range(len(PACE_EXPERTS)),
+                key=lambda index: (-(raw[index] - coefficients[index]), index),
+            )
+            for index in order[:remainder]:
+                coefficients[index] += 1
+            compiled.append(
+                PACECompiledWeights(
+                    self.update_count,
+                    pressure_bin,
+                    *coefficients,
+                )
+            )
+        self._compiled_weights = tuple(compiled)
+
+    @staticmethod
+    def pressure_bin(pressure: float) -> int:
+        return min(
+            PACE_PRESSURE_BINS,
+            max(0, int(_finite_unit(pressure) * PACE_PRESSURE_BINS + 0.5)),
+        )
+
+    def compiled_weights(self, pressure: float) -> PACECompiledWeights:
+        """Return an allocation-free pressure-bin view of learned weights."""
+
+        return self._compiled_weights[self.pressure_bin(pressure)]
+
+    def validate_compiled_weights(
+        self,
+        compiled: PACECompiledWeights,
+        *,
+        pressure: float,
+    ) -> None:
+        if not isinstance(compiled, PACECompiledWeights):
+            raise ValueError("PACE compiled weights have the wrong type")
+        if (
+            type(compiled.learner_update_count) is not int
+            or compiled.learner_update_count < 0
+            or type(compiled.pressure_bin) is not int
+            or not 0 <= compiled.pressure_bin <= PACE_PRESSURE_BINS
+            or any(type(value) is not int or value < 0 for value in compiled[2:])
+            or sum(compiled[2:]) != PACE_WEIGHT_SCALE
+        ):
+            raise ValueError("PACE compiled weight coefficients are invalid")
+        if compiled.learner_update_count != self.update_count:
+            raise ValueError("PACE compiled weights are stale")
+        if compiled.pressure_bin != self.pressure_bin(pressure):
+            raise ValueError("PACE compiled weights do not match pressure")
 
     @staticmethod
     def _update_memory(
@@ -225,11 +512,18 @@ class PressureAdaptiveExpertWeights:
                 bank_strength=strength,
             )
         self.update_count += 1
+        self._rebuild_compiled_weights()
         return True
 
     def snapshot(self) -> dict[str, Any]:
         return {
+            "snapshot_version": 2,
             "algorithm": "pressure_conditioned_negative_entropy_multiplicative_weights",
+            "scoring_contract": PACE_SCORING_CONTRACT,
+            "compiled_state_contract": PACE_COMPILED_STATE_CONTRACT,
+            "compiled_pressure_bins": PACE_PRESSURE_BINS,
+            "compiled_tier_max": PACE_TIER_MAX,
+            "compiled_weight_scale": PACE_WEIGHT_SCALE,
             "expert_order": list(PACE_EXPERTS),
             "fast_eta": self.fast_eta,
             "slow_eta": self.slow_eta,
@@ -249,9 +543,18 @@ class PressureAdaptiveExpertWeights:
     ) -> "PressureAdaptiveExpertWeights":
         """Restore an independently captured pre-decision learner state."""
 
-        if snapshot.get("algorithm") != (
-            "pressure_conditioned_negative_entropy_multiplicative_weights"
-        ) or snapshot.get("expert_order") != list(PACE_EXPERTS):
+        if (
+            snapshot.get("snapshot_version") != 2
+            or snapshot.get("algorithm")
+            != "pressure_conditioned_negative_entropy_multiplicative_weights"
+            or snapshot.get("scoring_contract") != PACE_SCORING_CONTRACT
+            or snapshot.get("compiled_state_contract")
+            != PACE_COMPILED_STATE_CONTRACT
+            or snapshot.get("compiled_pressure_bins") != PACE_PRESSURE_BINS
+            or snapshot.get("compiled_tier_max") != PACE_TIER_MAX
+            or snapshot.get("compiled_weight_scale") != PACE_WEIGHT_SCALE
+            or snapshot.get("expert_order") != list(PACE_EXPERTS)
+        ):
             raise ValueError("PACE learner snapshot identity is invalid")
         priors = snapshot.get("priors")
         fast = snapshot.get("fast")
@@ -294,6 +597,7 @@ class PressureAdaptiveExpertWeights:
         if update_count < 0:
             raise ValueError("PACE learner snapshot update count is negative")
         learner.update_count = update_count
+        learner._rebuild_compiled_weights()
         return learner
 
 
@@ -332,7 +636,7 @@ class PACEGhostTracker:
         expert_blame: Mapping[str, float],
         observation_step: int,
     ) -> None:
-        blame = _normalize_weights(
+        blame = _normalize_blame(
             [max(0.0, float(expert_blame.get(expert, 0.0))) for expert in PACE_EXPERTS]
         )
         if self.evicted_registry.pop(key, None) is not None:
@@ -384,74 +688,52 @@ def rank_candidates(
     pressure: float,
     learner: PressureAdaptiveExpertWeights,
 ) -> PACERanking:
-    """Evaluate every fixed-window candidate exactly once."""
+    """Diagnostic compatibility wrapper over the compiled tier scorer."""
 
     if not candidates:
-        return PACERanking(_finite_unit(pressure), learner.weights(pressure), {}, {}, {})
+        return PACERanking(
+            _finite_unit(pressure), learner.weights(pressure), {}, {}, {}, {}
+        )
 
-    recency = _normalize([float(max(0, candidate.age_steps)) for candidate in candidates])
-    shared_degrees = [
-        0
-        if candidate.shared_prefix_degree is None
-        else max(0, candidate.shared_prefix_degree)
-        for candidate in candidates
-    ]
-    dependent_counts = [
-        0
-        if candidate.dependent_count is None
-        else max(0, candidate.dependent_count)
-        for candidate in candidates
-    ]
-    reuse_protection_raw = [
-        (
-            # A first access is admission evidence, not reuse.  The previous
-            # max(access_count, reuse_count) made the explicit reuse signal
-            # unreachable because reuse_count normally cannot exceed accesses.
-            # Keep a small robustness term for repeated accesses while making
-            # confirmed reuse the dominant protection against scan pollution.
-            math.log1p(max(0, candidate.reuse_count))
-            + 0.10
-            * math.log1p(max(0, candidate.access_count - 1))
-            + 0.40 * math.log1p(shared_degrees[index])
-        )
-        / (1.0 + math.log1p(max(0, candidate.age_steps)))
-        for index, candidate in enumerate(candidates)
-    ]
-    reuse_protection = _normalize(reuse_protection_raw)
-    prefix_protection_raw = [
-        (
-            1.50
-            / (
-                1.0
-                + max(0, candidate.token_start)
-                / float(max(1, candidate.token_count))
-            )
-            + math.log1p(dependent_counts[index])
-            + 0.65 * math.log1p(shared_degrees[index])
-            + 0.15 * float(bool(candidate.is_complete))
-        )
-        * float(max(1, candidate.token_count))
-        / float(max(1, candidate.logical_bytes))
-        for index, candidate in enumerate(candidates)
-    ]
-    prefix_protection = _normalize(prefix_protection_raw)
+    compiled = learner.compiled_weights(pressure)
     weights = learner.weights(pressure)
     expert_rows: dict[Any, dict[str, float]] = {}
     combined: dict[Any, float] = {}
     blame: dict[Any, dict[str, float]] = {}
-    for index, candidate in enumerate(candidates):
+    tiers: dict[Any, int] = {}
+    for candidate in candidates:
+        protection = compile_candidate_protection(
+            access_count=candidate.access_count,
+            reuse_count=candidate.reuse_count,
+            token_start=candidate.token_start,
+            token_count=candidate.token_count,
+            shared_prefix_degree=candidate.shared_prefix_degree,
+            dependent_count=candidate.dependent_count,
+            is_complete=candidate.is_complete,
+        )
+        expert_tiers = (
+            min(PACE_TIER_MAX, max(0, candidate.age_steps).bit_length()),
+            PACE_TIER_MAX - protection.reuse_tier,
+            PACE_TIER_MAX - protection.frontier_tier,
+        )
         scores = {
-            "recency": recency[index],
-            "reuse_density": 1.0 - reuse_protection[index],
-            "prefix_survival": 1.0 - prefix_protection[index],
+            expert: expert_tiers[index] / PACE_TIER_MAX
+            for index, expert in enumerate(PACE_EXPERTS)
         }
         expert_rows[candidate.key] = scores
-        contributions = {
-            expert: weights[expert] * scores[expert] for expert in PACE_EXPERTS
-        }
-        combined[candidate.key] = sum(contributions.values())
-        blame_values = _normalize_weights(
-            [contributions[expert] for expert in PACE_EXPERTS]
+        tier = pace_evictability_tier(
+            expert_tiers[0],
+            protection.reuse_tier,
+            protection.frontier_tier,
+            compiled,
+        )
+        tiers[candidate.key] = tier
+        combined[candidate.key] = tier / PACE_TIER_MAX
+        blame_values = pace_expert_blame(
+            expert_tiers[0],
+            protection.reuse_tier,
+            protection.frontier_tier,
+            compiled,
         )
         blame[candidate.key] = dict(zip(PACE_EXPERTS, blame_values, strict=True))
     return PACERanking(
@@ -460,18 +742,8 @@ def rank_candidates(
         expert_rows,
         combined,
         blame,
+        tiers,
     )
-
-
-def _median_rank(ranks: list[tuple[float, int]]) -> tuple[float, int]:
-    if len(ranks) <= 5:
-        ordered = sorted(ranks)
-        return ordered[len(ordered) // 2]
-    medians = [
-        sorted(ranks[index : index + 5])[len(ranks[index : index + 5]) // 2]
-        for index in range(0, len(ranks), 5)
-    ]
-    return _median_rank(medians)
 
 
 def select_required(
@@ -480,60 +752,56 @@ def select_required(
     *,
     required_free_bytes: int,
 ) -> list[Any]:
-    """Select the highest evictability byte threshold in O(window)."""
+    """Diagnostic exact-byte wrapper using constant-count integer buckets."""
 
     if required_free_bytes <= 0:
         return []
-    working = [
-        (
-            (-float(ranking.combined_evictability[candidate.key]), index),
-            candidate,
-        )
-        for index, candidate in enumerate(candidates)
+    buckets: list[list[PACECandidate]] = [
+        [] for _tier in range(PACE_TIER_MAX + 1)
     ]
-    remaining_bytes = int(required_free_bytes)
-    threshold: tuple[float, int] | None = None
-    while working:
-        pivot = _median_rank([rank for rank, _candidate in working])
-        lower = [(rank, candidate) for rank, candidate in working if rank < pivot]
-        equal = [(rank, candidate) for rank, candidate in working if rank == pivot]
-        lower_bytes = sum(candidate.logical_bytes for _rank, candidate in lower)
-        equal_bytes = sum(candidate.logical_bytes for _rank, candidate in equal)
-        if lower_bytes >= remaining_bytes:
-            working = lower
-            continue
-        if lower_bytes + equal_bytes >= remaining_bytes:
-            threshold = pivot
-            break
-        remaining_bytes -= lower_bytes + equal_bytes
-        working = [(rank, candidate) for rank, candidate in working if rank > pivot]
-    if threshold is None:
+    available = 0
+    for candidate in candidates:
+        if candidate.logical_bytes <= 0:
+            raise ValueError("PACE candidate bytes must be positive")
+        try:
+            tier = ranking.evictability_tier[candidate.key]
+        except KeyError as exc:
+            raise ValueError("PACE ranking is incomplete") from exc
+        buckets[_strict_tier(tier, "evictability_tier")].append(candidate)
+        available += candidate.logical_bytes
+    if available < required_free_bytes:
         raise ValueError("PACE candidates cannot free the required bytes")
-    selected = [
-        candidate.key
-        for index, candidate in enumerate(candidates)
-        if (-float(ranking.combined_evictability[candidate.key]), index) <= threshold
-    ]
-    selected_set = set(selected)
-    released = sum(
-        candidate.logical_bytes
-        for candidate in candidates
-        if candidate.key in selected_set
-    )
-    if released < required_free_bytes:
-        raise ValueError("PACE selection is insufficient")
+    selected: list[Any] = []
+    released = 0
+    for tier in range(PACE_TIER_MAX, -1, -1):
+        for candidate in buckets[tier]:
+            selected.append(candidate.key)
+            released += candidate.logical_bytes
+            if released >= required_free_bytes:
+                return selected
     return selected
 
 
 __all__ = [
     "PACE_EXPERTS",
+    "PACE_COMPILED_STATE_CONTRACT",
+    "PACE_PRESSURE_BINS",
+    "PACE_LRU_BYPASS_PRESSURE",
+    "PACE_TIER_MAX",
+    "PACE_WEIGHT_SCALE",
     "PACECandidate",
+    "PACECompiledWeights",
     "PACEGhostTracker",
+    "PACEProtection",
     "PACERanking",
     "PressureAdaptiveExpertWeights",
     "PACE_MISS_EWMA_ALPHA",
     "PACE_SCORING_CONTRACT",
+    "compile_candidate_protection",
+    "compile_recency_tier",
     "pace_effective_pressure",
+    "pace_evictability_tier",
+    "pace_expert_blame",
     "rank_candidates",
     "select_required",
 ]

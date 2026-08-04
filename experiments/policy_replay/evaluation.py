@@ -728,6 +728,11 @@ def _assert_run_reproduces_from_sources(
         policy = BeladyPolicy.from_oracle_rows(oracle_rows)
         allow_oracle = True
     else:
+        if policy_id == "ghost-pace.v1":
+            raise ContractError(
+                "ghost-pace.v1 is historical read-only and cannot be "
+                "reconstructed from sources"
+            )
         if bool(run_manifest["policy"]["is_oracle"]):
             raise ContractError("candidate replay cannot use oracle policy")
         allow_oracle = False
@@ -738,7 +743,7 @@ def _assert_run_reproduces_from_sources(
                 "sieve-exact.v1",
                 "arc-byte-aware.v1",
                 "arc-lru-window.v2",
-                "ghost-pace.v1",
+                "ghost-pace.v2",
             }
             policy = create_policy(
                 policy_id,
@@ -1045,7 +1050,10 @@ def _compare_reconstructed_evaluations(
     )["p95_ns"]
     gates = {
         "identity_match": identity_match,
-        "heldout_trace": (
+        # This is an authority precondition, not evidence that a heldout trace
+        # was executed.  Calibration/diagnostic traces satisfy it because no
+        # heldout authority is required for those roles.
+        "heldout_authority_satisfied_if_required": (
             candidate["identity"]["trace_role"] != "heldout"
             or heldout_source_verified
         ),
@@ -1127,6 +1135,7 @@ def _compare_reconstructed_evaluations(
             "baseline_evaluation_sha256": baseline_sha256,
             "candidate_evaluation_sha256": candidate_sha256,
             "bounded_belady_evaluation_sha256": bounded_belady_sha256,
+            "trace_role": candidate["identity"]["trace_role"],
             "gate_contract": {
                 "continuous_prefix_gain_min_pp": 0.25,
                 "candidate_total_wall_p95_max_lru_ratio": (
@@ -1146,6 +1155,13 @@ def _compare_reconstructed_evaluations(
             ),
             "continuous_prefix_hit_tokens_below_belady_ordinary_ceiling": (
                 belady_overall["ordinary_hit_tokens"]
+                - candidate_overall["continuous_prefix_hit_tokens"]
+            ),
+            # Ordinary Belady remains the mathematical ceiling gate.  Export
+            # the like-for-like continuous metric separately so prefix-policy
+            # headroom is not hidden by that conservative upper bound.
+            "continuous_prefix_hit_tokens_below_belady_continuous": (
+                belady_overall["continuous_prefix_hit_tokens"]
                 - candidate_overall["continuous_prefix_hit_tokens"]
             ),
             "decision_cpu_us_vs_lru": (

@@ -5,7 +5,8 @@
 吞吐或有效上下文扩展。
 
 当前版本只覆盖CPU replacement。SSD backing/load/prefetch和W-TinyLFU admission不在v1
-实现范围；`ghost-pace.v1`只混合三个当前窗口评分专家，不等于通用expert-policy mixer。
+实现范围；当前producer为`ghost-pace.v2`，只混合三个当前窗口评分专家，不等于通用
+expert-policy mixer。`ghost-pace.v1`仅作为既有No-Go工件身份，不再由新CLI生成。
 
 ## 1. 工件与身份
 
@@ -173,11 +174,12 @@ resource-skipped不产生resident、命中或正反馈。
 
 所有结果必须携带mode，禁止跨mode合并统计。
 
-`ghost-pace.v1`在上述bounded合同内使用recency、reuse-density和prefix-survival三个评分专家。
-低压力先验偏recency，高压力先验显著偏prefix-survival；fast/slow双记忆通过成功eviction后
-的延迟Ghost recall更新。它可以维护有界历史摘要和Ghost registry，但选择阶段只能读取当前
-候选窗口；phase/scenario/pressure_class分析标签和oracle sidecar永远不可见。失败、fallback
-或未发生逻辑删除的feedback必须清除proposal且不得登记Ghost。
+`ghost-pace.v2`在上述bounded合同内使用recency、reuse-density和prefix-frontier三个评分专家。
+准确算法名是“Ghost引导的负熵正则乘法权重更新”：低压力先验偏recency，高压力先验显著偏
+prefix-frontier；fast/slow双记忆只通过成功eviction后的延迟Ghost recall更新，不宣称完整
+FTRL-Proximal或bandit regret保证。它可以维护有界历史摘要和Ghost registry，但选择阶段只能
+读取当前候选窗口；phase/scenario/pressure_class分析标签和oracle sidecar永远不可见。失败、
+fallback或未发生逻辑删除的feedback必须清除proposal且不得登记Ghost。
 逻辑`on_access`只表示需求到达，不足以消费Ghost或增加access/reuse历史；只有事件与content
 逐项匹配的后续成功`logical_hit`或`logical_inserted`反馈才对应生产ready边界并提交历史、
 Ghost recall和权重更新，失败insert保持Ghost且不产生热点历史。
@@ -193,12 +195,18 @@ ready、resident、reuse或正学习。
 `reuse-density`只把成功ready后的显式`reuse_count`作为主信号；首次insert/access不算reuse，
 失败insert也不得进入历史。`access_count-1`只允许作为低权重健壮性项，避免一次性scan对象因
 首访获得与真实热点相同的保护。
-上述公式版本必须写入policy config和native pre-decision state；当前固定为
-`pace.recency-reuse-prefix.v2.confirmed-reuse-primary`，reference reproduction不接受缺失或
-不同的scoring contract。
+上述公式版本必须写入policy config和native pre-decision state；当前scoring contract固定为
+`pace.feedback-compiled-prefix-frontier-tier.v3`，compiled-state contract固定为
+`pace.compiled-pressure-bank-candidate-tier.v1`。`reuse_tier/frontier_tier`在成功ready/反馈边界
+增量编译，recency在decision时由当前event与最后访问事件计算。tier范围为`[0,15]`，17个pressure
+bin的整数权重总和为256；常见单块选择单遍扫描，通用选择只用固定16桶。reference reproduction
+必须同时核对raw signals、生产实际消费的compiled tiers和captured learner weights，任何一项
+缺失、陈旧或不闭合都fail closed。
 有效pressure以已发生hit/miss的`alpha=0.05` EWMA为主、当前occupancy为`0.15`下限；当前
 miss可在已经确定需要replacement时计入，普通miss在`logical_inserted`反馈时计入，按
-`event_seq`去重。该派生状态必须进入policy state digest；它仍不代表原生并发或队列压力。
+`event_seq`去重。该派生状态必须进入policy state digest；尚未闭合的access事件及已选择但未
+feedback的有序victim、精确pressure和逐victim expert blame也必须进入digest，不能让两个不同
+事务状态共享摘要。该摘要规模必须受当前窗口/selected上限约束，仍不代表原生并发或队列压力。
 逻辑回放没有生产侧active-request集合，因此`shared_prefix_degree`必须保持未观测并在共享评分核
 中按中性项处理，不能写成“观测值为0”；该信号的收益或代价只能由native snapshot/A/B验证。
 生产`dependent_count`是请求完成后得到的后缀长度上界，而当前逻辑policy surface没有同语义的
@@ -206,6 +214,10 @@ request-finish事件；回放不得用相邻access次数冒充它，同样保持
 生产key状态保留首次已观测`token_start`，回放必须使用相同稳定语义，不能随最近一次请求位置
 改写。生产`is_complete`表示owner已完成且当前无活跃请求，不等于“逻辑KV group齐全”；当前
 逻辑回放没有owner完成事件，因此该项也必须保持未观测并中性化。
+生产位置尚未绑定时必须记录`position_known=false`，默认数值0不能贡献前缀头部保护。逻辑
+access事件本身携带已确定位置，故其编译状态使用`position_known=true`。低压
+`effective_pressure<=0.20`时v2按窗口LRU顺序选择，但仍等待成功eviction feedback后才写Ghost；
+这条旁路用于保留低压LRU行为，不改变高压学习分支或任何资格门。
 
 `arc-byte-aware.v1`冻结为历史实现，并保留原有full/bounded回放语义以便复核既有工件；新实验
 不得再把它当作推荐bounded候选。稳定别名`arc`从v2起指向`arc-lru-window.v2`。新版在
@@ -283,7 +295,9 @@ candidate continuous-prefix hits
 <= bounded Belady ordinary hits
 ```
 
-因此comparison使用`bounded Belady ordinary_hit_tokens`作为连续prefix的保守上界。
+因此comparison使用`bounded Belady ordinary_hit_tokens`作为连续prefix的保守上界，同时必须
+单独导出候选与`bounded Belady continuous_prefix_hit_tokens`的同指标差值；后者只表示当前
+oracle策略下仍可观察的连续prefix headroom，不冒充理论硬上界。
 
 `compare`与`select-alpha`不得直接采信可编辑evaluation JSON中的`repository_clean`、
 `fallback_free`、`semantic_stable`或成本字段。两者必须接收共同canonical access/manifest/
@@ -291,8 +305,10 @@ cost以及每个策略的decision trace和run manifest，重新执行`analyze`�
 `compare`对calibration与heldout都必须从上述source重新执行LRU、候选和bounded Belady并逐字
 核对decision semantic；该独立重放成功可作为本次comparison的semantic repeat证据。
 `--trace`、`--trace-manifest`、`--model-path`、`--alpha-selection`和calibration winner只属于
-heldout上游authority，calibration比较不得被迫提供或伪造这些参数。comparison保留历史字段
-`heldout_trace`，其合同语义为“当前角色不需要heldout authority，或heldout authority已闭合”。
+heldout上游authority，calibration比较不得被迫提供或伪造这些参数。新comparison必须显式记录
+`trace_role`，并把对应门命名为`heldout_authority_satisfied_if_required`：它只表示“当前角色
+不需要heldout authority，或heldout authority已闭合”，绝不表示已经运行heldout。validator仍
+只为读取既有工件兼容历史`heldout_trace`字段，新producer不得继续生成旧名。
 `select-alpha`还必须从冻结tokenizer、Synthetic adapter、480×4096、suffix128/output32、
 high-burst 2 RPS、seed42重生成canonical calibration trace逐字比较；仅有`canonical`
 标签不构成校准authority。
@@ -349,6 +365,11 @@ SHA。每个selected key必须有唯一且按index连续的逐key`policy_evictio
 出现terminal closure；resident与access-derived mapping、candidate与eligible resident有序
 前缀、selected/proposed与candidate集合都要交叉闭合。`reference-replay`必须重新读取
 access和raw事件物化同一snapshot并逐字比对，不能只凭手写snapshot返回成功。
+
+PACE native candidate同时携带外层`PolicySignals`和嵌套compiled raw state时，八个原始字段
+必须类型和值逐项一致，再闭合raw→compiled tiers→captured weights→victim；任一内外矛盾都
+fail closed。comparison工件只接受完整legacy、current或source-explicit形状，禁止把新
+`trace_role`、heldout authority或continuous headroom字段拼到旧shape上获得资格。
 
 可选physical reconciliation必须summary valid，且access/run/commit/dirty/model与snapshot
 完全一致；reference replay必须重新提供同一SHA工件。`policy-physical-reconciliation.v1`

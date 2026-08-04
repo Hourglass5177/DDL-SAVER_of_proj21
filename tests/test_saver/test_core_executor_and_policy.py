@@ -166,6 +166,21 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     body = b"b" * 32 + (0).to_bytes(4, "big")
     pace_coordinator.observe_request([early, body], "pace-request", 16)
     pace_coordinator.finish_request("pace-request")
+    early_state = pace_coordinator._states[early]
+    body_state = pace_coordinator._states[body]
+    assert early_state.pace_frontier_tier > body_state.pace_frontier_tier
+    compact_meta = pace_coordinator._pace_candidate_meta(body, body_state)
+    assert set(compact_meta) == {
+        "last_access_step",
+        "logical_content_id",
+        "group_index",
+        "expected_kv_groups",
+        "pace_compiled_contract",
+        "pace_compiled_only",
+        "pace_reuse_tier",
+        "pace_frontier_tier",
+    }
+    assert compact_meta["pace_compiled_only"] is True
     cache = SAVERAdvisoryCachePolicy(2, pace_coordinator)
     early_status = BlockStatus(0)
     body_status = BlockStatus(1)
@@ -329,6 +344,414 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     fallback_saver.mark_cpu_resident(fallback_key, True)
     fallback_saver.record_eviction(fallback_key)
     assert fallback_saver.eviction_engine.ghosts.evicted_registry == {}
+
+
+def test_pace_v2_compiled_hot_path_is_strict_and_transactional():
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="pace")
+    prefix_key = b"p" * 32 + (0).to_bytes(4, "big")
+    suffix_key = b"s" * 32 + (0).to_bytes(4, "big")
+    coordinator.observe_request([prefix_key, suffix_key], "active", 16)
+    prefix_state = coordinator._states[prefix_key]
+    compiled_before_snapshot = (
+        prefix_state.dependent_count,
+        prefix_state.pace_dependent_count,
+        prefix_state.pace_frontier_tier,
+    )
+    assert coordinator.snapshot(prefix_key).dependent_count == 1
+    assert (
+        prefix_state.dependent_count,
+        prefix_state.pace_dependent_count,
+        prefix_state.pace_frontier_tier,
+    ) == compiled_before_snapshot
+    coordinator.record_ready(prefix_key, "active")
+    assert prefix_state.pace_dependent_count == 1
+
+    engine = PACEEvictionEngine()
+    keep_compiled = engine.compile_candidate_state(
+        {
+            "access_count": 4,
+            "reuse_count": 3,
+            "token_start": 0,
+            "token_count": 16,
+        }
+    )
+    victim_compiled = engine.compile_candidate_state(
+        {
+            "access_count": 1,
+            "reuse_count": 0,
+            "token_start": 4096,
+            "token_count": 16,
+        }
+    )
+    unknown_position = engine.compile_candidate_state(
+        {
+            "access_count": 1,
+            "reuse_count": 0,
+            "token_start": 0,
+            "token_count": 16,
+            "position_known": False,
+        }
+    )
+    known_position = engine.compile_candidate_state(
+        {
+            "access_count": 1,
+            "reuse_count": 0,
+            "token_start": 0,
+            "token_count": 16,
+            "position_known": True,
+        }
+    )
+    assert unknown_position["pace_frontier_tier"] < known_position[
+        "pace_frontier_tier"
+    ]
+    assert set(victim_compiled) == {
+        "pace_compiled_contract",
+        "pace_compiled_only",
+        "pace_reuse_tier",
+        "pace_frontier_tier",
+    }
+    candidates = [
+        (
+            "keep",
+            {
+                "last_access_step": 0,
+                "logical_content_id": "keep",
+                "group_index": 0,
+                "expected_kv_groups": 1,
+                **keep_compiled,
+            },
+        ),
+        (
+            "victim",
+            {
+                "last_access_step": 0,
+                "logical_content_id": "victim",
+                "group_index": 0,
+                "expected_kv_groups": 1,
+                **victim_compiled,
+            },
+        ),
+    ]
+
+    captured_weights = engine.compiled_weights(1.0)
+    assert engine.select_victims(
+        candidates,
+        1,
+        Tier.CPU,
+        current_step=64,
+        pressure=1.0,
+        compiled_weights=captured_weights,
+    ) == ["victim"]
+    assert engine.ghosts.evicted_registry == {}
+    assert engine.record_eviction("victim", observation_step=64)
+    assert list(engine.ghosts.evicted_registry) == ["victim"]
+    assert engine.on_access("victim", current_step=65)
+    assert engine.learner.update_count == 1
+
+    with pytest.raises(ValueError, match="stale"):
+        engine.select_victims(
+            candidates,
+            1,
+            Tier.CPU,
+            current_step=66,
+            pressure=1.0,
+            compiled_weights=captured_weights,
+        )
+
+    raw_mixed = [(key, dict(meta)) for key, meta in candidates]
+    raw_mixed[0][1]["reuse_count"] = 3
+    with pytest.raises(ValueError, match="contains raw state"):
+        engine.select_victims(
+            raw_mixed,
+            1,
+            Tier.CPU,
+            current_step=66,
+            pressure=1.0,
+        )
+
+    stale_recency = [(key, dict(meta)) for key, meta in candidates]
+    stale_recency[0][1]["pace_recency_tier"] = 0
+    with pytest.raises(ValueError, match="recency tier is stale"):
+        engine.select_victims(
+            stale_recency,
+            1,
+            Tier.CPU,
+            current_step=66,
+            pressure=1.0,
+        )
+
+    malformed_geometry = [(key, dict(meta)) for key, meta in candidates]
+    malformed_geometry[0][1]["expected_kv_groups"] = True
+    with pytest.raises(ValueError, match="must be an integer"):
+        engine.select_victims(
+            malformed_geometry,
+            1,
+            Tier.CPU,
+            current_step=66,
+            pressure=1.0,
+        )
+
+    with pytest.raises(ValueError, match="access_count"):
+        engine.compile_candidate_state(
+            {
+                "access_count": False,
+                "reuse_count": 0,
+                "token_start": 0,
+                "token_count": 16,
+            }
+        )
+
+    third_compiled = PACEEvictionEngine.compile_candidate_state(
+        {
+            "access_count": 2,
+            "reuse_count": 1,
+            "token_start": 8192,
+            "token_count": 16,
+        }
+    )
+    bypass_candidates = [
+        *candidates,
+        (
+            "third",
+            {
+                "last_access_step": 0,
+                "logical_content_id": "third",
+                "group_index": 0,
+                "expected_kv_groups": 1,
+                **third_compiled,
+            },
+        ),
+    ]
+    bypass = PACEEvictionEngine()
+    assert bypass.select_victims(
+        bypass_candidates,
+        2,
+        Tier.CPU,
+        current_step=64,
+        pressure=0.0,
+    ) == ["keep", "victim"]
+    for key in ("keep", "victim"):
+        assert bypass.record_eviction(key, observation_step=64)
+        assert bypass.ghosts.evicted_registry[key]["expert_blame"] == {
+            "recency": 1.0,
+            "reuse_density": 0.0,
+            "prefix_frontier": 0.0,
+        }
+
+
+def test_pace_request_frontier_compiles_once_after_complete_binding():
+    class EventRecorder:
+        def __init__(self):
+            self.events = []
+
+        def record(self, event, **fields):
+            self.events.append({"event": event, **fields})
+
+    recorder = EventRecorder()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        expected_kv_groups=2,
+        policy_mode="pace",
+        metrics_mode="diagnostic",
+        metrics=recorder,
+    )
+    content_a = b"a" * 32
+    content_b = b"b" * 32
+    keys_a = [content_a + group.to_bytes(4, "big") for group in range(2)]
+    keys_b = [content_b + group.to_bytes(4, "big") for group in range(2)]
+    refresh_counts = {}
+    refresh = coordinator._refresh_pace_protection
+
+    def counted_refresh(state):
+        refresh_counts[id(state)] = refresh_counts.get(id(state), 0) + 1
+        refresh(state)
+
+    coordinator._refresh_pace_protection = counted_refresh
+    ordered_keys = [keys_a[0], keys_b[0], keys_a[1], keys_b[1]]
+    coordinator.observe_request(ordered_keys, "active", 16)
+
+    states_a = [coordinator._states[key] for key in keys_a]
+    states_b = [coordinator._states[key] for key in keys_b]
+    assert {refresh_counts[id(state)] for state in [*states_a, *states_b]} == {1}
+    assert {state.pace_dependent_count for state in states_a} == {1}
+    assert {state.pace_dependent_count for state in states_b} == {0}
+    assert min(state.pace_frontier_tier for state in states_a) > max(
+        state.pace_frontier_tier for state in states_b
+    )
+
+    candidates = []
+    for block_index, key in enumerate(ordered_keys):
+        status = BlockStatus(block_index)
+        status.ref_cnt = 0
+        candidates.append((key, status))
+    selected = coordinator.rank_eviction_candidates(candidates, 1)
+    coordinator.record_eviction_decision(
+        resident_blocks=candidates,
+        protected=set(),
+        candidates=candidates,
+        selected=selected,
+        n=1,
+        capacity_blocks=4,
+        candidate_limit=64,
+        native_scan_window_truncated=False,
+    )
+    decision = next(
+        event
+        for event in recorder.events
+        if event["event"] == "policy_eviction_decision"
+    )
+    expected_dependents = {
+        coordinator.key_text(key): int(key in keys_a) for key in ordered_keys
+    }
+    for row in decision["candidate_signals"]:
+        signals = row["policy_signals"]
+        raw_state = signals["pace_compiled_raw_state"]
+        assert signals["dependent_count"] == raw_state["dependent_count"]
+        assert raw_state["dependent_count"] == expected_dependents[row["key_id"]]
+        recompiled = PACEEvictionEngine.compile_candidate_state(raw_state)
+        assert signals["pace_reuse_tier"] == recompiled["pace_reuse_tier"]
+        assert signals["pace_frontier_tier"] == recompiled[
+            "pace_frontier_tier"
+        ]
+
+
+def test_pace_incremental_lookup_refreshes_only_frontier_boundaries():
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="pace",
+        metrics_mode="diagnostic",
+    )
+    refresh_counts = {}
+    refresh = coordinator._refresh_pace_protection
+
+    def counted_refresh(state):
+        refresh_counts[id(state)] = refresh_counts.get(id(state), 0) + 1
+        refresh(state)
+
+    coordinator._refresh_pace_protection = counted_refresh
+    keys = [bytes([index]) * 32 + (0).to_bytes(4, "big") for index in range(16)]
+    for key in keys:
+        coordinator.observe_lookup(key, "incremental")
+
+    first_state = coordinator._states[keys[0]]
+    assert first_state.pace_dependent_count == 8
+    assert coordinator.snapshot(keys[0]).dependent_count == 15
+    raw_state = {
+        "access_count": first_state.access_count,
+        "reuse_count": first_state.reuse_count,
+        "token_start": first_state.token_start,
+        "token_count": first_state.token_count,
+        "shared_prefix_degree": 0,
+        "dependent_count": 15,
+        "is_complete": False,
+        "position_known": True,
+    }
+    recompiled = PACEEvictionEngine.compile_candidate_state(raw_state)
+    assert first_state.pace_frontier_tier == recompiled["pace_frontier_tier"]
+    assert sum(refresh_counts.values()) <= len(keys) * 5
+
+
+@pytest.mark.parametrize("pressure", [0.0, 1.0])
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "standalone_compiled_only",
+        "standalone_recency",
+        "raw_compiled_mismatch",
+        "stale_recency",
+        "malformed_geometry",
+    ],
+)
+def test_pace_compiled_defects_fail_closed_at_all_pressures(pressure, defect):
+    engine = PACEEvictionEngine()
+    raw_state = {
+        "access_count": 1,
+        "reuse_count": 0,
+        "token_start": 0,
+        "token_count": 16,
+    }
+    metadata = {
+        "last_access_step": 0,
+        "logical_content_id": "bad",
+        "group_index": 0,
+        "expected_kv_groups": 1,
+    }
+    valid_metadata = {
+        "last_access_step": 0,
+        "logical_content_id": "good",
+        "group_index": 0,
+        "expected_kv_groups": 1,
+        **engine.compile_candidate_state(raw_state),
+    }
+    if defect == "standalone_compiled_only":
+        metadata["pace_compiled_only"] = True
+    elif defect == "standalone_recency":
+        metadata["pace_recency_tier"] = 4
+    else:
+        metadata.update(engine.compile_candidate_state(raw_state))
+        if defect == "raw_compiled_mismatch":
+            metadata["pace_compiled_only"] = False
+            metadata.update(raw_state)
+            metadata["pace_frontier_tier"] = (
+                metadata["pace_frontier_tier"] + 1
+            ) % 16
+        elif defect == "stale_recency":
+            metadata["pace_recency_tier"] = 0
+        else:
+            metadata["expected_kv_groups"] = True
+
+    with pytest.raises(ValueError):
+        engine.select_victims(
+            [("good", valid_metadata), ("bad", metadata)],
+            2,
+            Tier.CPU,
+            current_step=8,
+            pressure=pressure,
+        )
+    assert engine._pending_evictions == {}
+    assert engine._selection_count == 0
+    assert engine._lru_bypass_count == 0
+    assert engine.record_eviction("good") is False
+    assert engine.record_eviction("bad") is False
+    assert engine.ghosts.evicted_registry == {}
+
+
+def test_pace_scheduler_access_step_closes_snapshot_without_changing_recall():
+    engine = PACEEvictionEngine()
+    candidate = [
+        (
+            "victim",
+            {
+                "last_access_step": 0,
+                "access_count": 1,
+                "reuse_count": 0,
+                "token_start": 0,
+                "token_count": 16,
+            },
+        )
+    ]
+    assert engine.select_victims(
+        candidate,
+        1,
+        Tier.CPU,
+        current_step=10,
+        pressure=0.0,
+    ) == ["victim"]
+    assert engine.record_eviction("victim", observation_step=10)
+    assert engine.on_access("victim", current_step=14) is True
+    assert engine.ghosts.last_feedback_weight == pytest.approx(2 ** (-4 / 64))
+    assert engine.learner.update_count == 1
+    assert engine.ghosts.total_recalls == 1
+    assert engine.on_access("victim", current_step=12) is False
+    assert engine.learner.update_count == 1
+    assert engine.ghosts.total_recalls == 1
+
+    snapshot = engine.snapshot(pressure=0.0, pressure_available=True)
+    assert snapshot["current_step"] == 14
+    restored = PACEEvictionEngine.from_snapshot(snapshot)
+    assert restored.snapshot(pressure=0.0)["current_step"] == 14
+    assert restored.on_access("missing") is False
+    assert restored.snapshot(pressure=0.0)["current_step"] == 15
 
 
 def test_policy_coordinator_exposes_physical_ssd_write_budgets():

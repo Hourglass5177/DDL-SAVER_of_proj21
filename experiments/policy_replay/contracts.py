@@ -1566,24 +1566,7 @@ def validate_policy_comparison(report: Mapping[str, Any]) -> None:
         "bounded_belady_evaluation_sha256",
     }
     current_identity_fields = legacy_identity_fields | {"gate_contract"}
-    if set(identity) not in {
-        frozenset(legacy_identity_fields),
-        frozenset(current_identity_fields),
-    }:
-        raise ContractError("policy comparison identity has invalid fields")
-    for field in legacy_identity_fields:
-        _require_sha256(identity[field], f"policy comparison identity {field}")
-    if "gate_contract" in identity:
-        gate_contract = _require_object(
-            identity["gate_contract"],
-            "policy comparison gate_contract",
-        )
-        if gate_contract != {
-            "continuous_prefix_gain_min_pp": 0.25,
-            "candidate_total_wall_p95_max_lru_ratio": 3.0,
-            "scope": "frozen_calibration_thresholds_consumed_unchanged_by_heldout",
-        }:
-            raise ContractError("policy comparison gate contract is not frozen")
+    source_explicit_identity_fields = current_identity_fields | {"trace_role"}
     deltas = _require_object(report["deltas"], "policy comparison deltas")
     legacy_delta_fields = {
         "ordinary_hit_tokens_vs_lru",
@@ -1596,15 +1579,9 @@ def validate_policy_comparison(report: Mapping[str, Any]) -> None:
         "decision_total_wall_us_vs_lru",
         "continuous_prefix_hit_rate_pp_vs_lru",
     }
-    if set(deltas) not in {
-        frozenset(legacy_delta_fields),
-        frozenset(current_delta_fields),
-    }:
-        raise ContractError("policy comparison deltas have invalid fields")
-    for field, value in deltas.items():
-        number = _require_number_or_none(value, f"policy comparison delta {field}")
-        if number is not None and not math.isfinite(float(number)):
-            raise ContractError("policy comparison deltas must be finite")
+    source_explicit_delta_fields = current_delta_fields | {
+        "continuous_prefix_hit_tokens_below_belady_continuous",
+    }
     gates = _require_object(report["gates"], "policy comparison gates")
     legacy_gates = {
         "identity_match",
@@ -1625,8 +1602,64 @@ def validate_policy_comparison(report: Mapping[str, Any]) -> None:
         "candidate_total_wall_p95_within_lru_3x",
         "logical_replay_candidate_eligible",
     }
-    if set(gates) not in {frozenset(legacy_gates), frozenset(current_gates)}:
-        raise ContractError("policy comparison gates have invalid fields")
+    source_explicit_gates = (
+        current_gates - {"heldout_trace"}
+    ) | {"heldout_authority_satisfied_if_required"}
+    artifact_shapes = {
+        "legacy": (
+            frozenset(legacy_identity_fields),
+            frozenset(legacy_delta_fields),
+            frozenset(legacy_gates),
+        ),
+        "current": (
+            frozenset(current_identity_fields),
+            frozenset(current_delta_fields),
+            frozenset(current_gates),
+        ),
+        "source_explicit": (
+            frozenset(source_explicit_identity_fields),
+            frozenset(source_explicit_delta_fields),
+            frozenset(source_explicit_gates),
+        ),
+    }
+    actual_shape = (
+        frozenset(identity),
+        frozenset(deltas),
+        frozenset(gates),
+    )
+    artifact_version = next(
+        (
+            version
+            for version, expected_shape in artifact_shapes.items()
+            if actual_shape == expected_shape
+        ),
+        None,
+    )
+    if artifact_version is None:
+        raise ContractError("policy comparison mixes artifact version fields")
+    for field in legacy_identity_fields:
+        _require_sha256(identity[field], f"policy comparison identity {field}")
+    if artifact_version != "legacy":
+        gate_contract = _require_object(
+            identity["gate_contract"],
+            "policy comparison gate_contract",
+        )
+        if gate_contract != {
+            "continuous_prefix_gain_min_pp": 0.25,
+            "candidate_total_wall_p95_max_lru_ratio": 3.0,
+            "scope": "frozen_calibration_thresholds_consumed_unchanged_by_heldout",
+        }:
+            raise ContractError("policy comparison gate contract is not frozen")
+    if artifact_version == "source_explicit" and identity["trace_role"] not in {
+        "calibration",
+        "heldout",
+        "diagnostic",
+    }:
+        raise ContractError("policy comparison trace_role is unsupported")
+    for field, value in deltas.items():
+        number = _require_number_or_none(value, f"policy comparison delta {field}")
+        if number is not None and not math.isfinite(float(number)):
+            raise ContractError("policy comparison deltas must be finite")
     for field in gates:
         _require_bool(gates[field], f"policy comparison gate {field}")
     if gates["native_ab_qualified"]:
@@ -1634,9 +1667,14 @@ def validate_policy_comparison(report: Mapping[str, Any]) -> None:
             "policy comparison cannot claim native A/B without native completion"
         )
     if "logical_replay_candidate_eligible" in gates:
+        eligibility_fields = (
+            source_explicit_gates
+            if artifact_version == "source_explicit"
+            else current_gates
+        )
         expected_logical = all(
             gates[field]
-            for field in current_gates
+            for field in eligibility_fields
             - {"logical_replay_candidate_eligible", "native_ab_qualified"}
         )
         if gates["logical_replay_candidate_eligible"] != expected_logical:

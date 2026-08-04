@@ -3,9 +3,10 @@
 本目录保存仍需逐项审阅的详细分析和原生证据。动态结论先看
 [当前状态](../current-status.md)，稳定阶段概括看[progress](../progress/README.md)。
 
-当前策略事实以8月3日四策略成本校准为准：ARC-LRU v2 bounded命中略高于LRU，但净节省低
-`6.682%`，已在calibration停止；vLLM原生A/B未运行。更早报告均为提交绑定的设计、功能或
-诊断证据，不是当前任务。
+当前策略事实以8月4日Ghost-PACE Fast为准：v1连续prefix比LRU高`0.251465pp`，但逻辑净节省
+低LRU `48.378986s`，已在calibration停止；ARC-LRU v2的`-6.682%`历史No-Go也继续冻结。
+heldout与vLLM原生策略A/B均未运行。更早报告均为提交绑定的设计、功能或诊断证据，不是当前
+任务。
 
 ## 当前详细报告
 
@@ -21,7 +22,7 @@
 | [ARC-LRU有界窗口v2](2026-08-02-arc-lru-window-v2.md) | 修复旧bounded ARC隐藏状态越界、反馈事务与窗口分析器 | 本地合同已闭合；旧窗口收益不能继承，云端v2证据见后条 |
 | [ARC-LRU v2云端确定性复验](2026-08-03-arc-lru-window-v2-cloud-repeat.md) | 两遍canonical bounded回放、source重算、旧v1逐decision和选择计时对账 | 语义稳定且fallback为0；命中无提升，无cost/native资格 |
 | [LRU、ARC-LRU v2与Belady校准对比](2026-08-03-policy-calibration-lru-arc-v2-belady.md) | 原生成本画像、四组两遍回放、full/bounded source-first消融及空间收口 | v2 bounded命中微升但净节省低于LRU；calibration No-Go |
-| [Ghost-PACE策略改革实现与合同审计](2026-08-04-ghost-pace-implementation-and-contract-audit.md) | 压力条件化三专家、事务Ghost、生产/回放同核、证据合同与分级计划 | 本地聚焦正确性已闭合；尚无calibration、heldout或原生性能结论 |
+| [Ghost-PACE策略改革实现与Fast审计](2026-08-04-ghost-pace-implementation-and-contract-audit.md) | v1 No-Go证据、v2反馈编译Prefix-Frontier实现、事务/证据缺陷、WSL/云端/模型身份分层和分级计划 | v2新增审计修复聚焦`16 passed`；WSL source只作诊断，typed-row已撤销，待clean checkpoint及同机Ubuntu配对 |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则

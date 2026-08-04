@@ -31,7 +31,7 @@ primary admission    CPU replacement     SSD backing/load gate
 | mode | CPU replacement | 发布状态 |
 |---|---|---|
 | `saver` | 既有八维评分 + Ghost引导的负熵正则乘法权重更新 | 默认兼容路径 |
-| `pace`（输入别名`ghost-pace`） | 压力条件化的recency/reuse-density/prefix-survival三专家 + 延迟Ghost损失 | 非默认候选 |
+| `pace`（输入别名`ghost-pace`） | 反馈时编译的recency/reuse-density/prefix-frontier三专家 + 压力条件化乘法权重与延迟Ghost损失 | 非默认候选 |
 | `lru` | 同数据面、准入和backing合同下的LRU候选顺序 | baseline |
 | `arc` | vLLM原生ARC路径 | 历史诊断基线 |
 
@@ -98,6 +98,17 @@ hit/miss维护同式EWMA；它仍是顺序replacement压力代理，不包含act
 学习器总能得到一个插值值就声称底层压力信号已经可用。
 PACE native reference replay必须从捕获的raw occupancy、miss EWMA和样本数重新计算同一
 effective pressure，并逐项核对availability；不得直接信任一个可手改的最终pressure数值。
+
+PACE v2把候选保护编译移出驱逐热路径。`reuse_tier`和`frontier_tier`只在请求位置绑定、真实
+ready/reuse或request-finish等已发生边界更新；批量位置绑定只在完整order后做一次`O(prefix)`
+编译，逐块lookup只在dependent bit-length跨`1/2/4/8`时刷新至多四个历史frontier，禁止每块
+重扫整个prefix形成`O(prefix²)`；`recency_tier`仍在每次decision由当前scheduler
+step与最后真实访问步计算，不能缓存旧年龄。未绑定请求位置时`position_known=false`，不得把
+默认`token_start=0`误作前缀头部证据。三类tier均为`[0,15]`整数，学习器只在成功Ghost recall
+后重建17个pressure bin的整数权重（总和256）；选择只读取当前bin和候选紧凑状态。普通单KV
+group、`n=1`走一次线性扫描，其余路径使用固定16桶；没有候选窗口排序、median、逐候选
+`log1p`或临时`PolicySignals`快照。`effective_pressure<=0.20`时允许直接使用窗口LRU顺序，但
+仍形成事务proposal并在实际逐出后登记Ghost，以保留低压持平、高压学习接管的行为。
 
 ## 3. 决策合同
 
@@ -175,7 +186,9 @@ effective pressure，并逐项核对availability；不得直接信任一个可�
    step半衰期衰减，过旧recall记为censored，不把“长期没回来”反推为奖励；
 5. registry溢出、重复覆盖、recall和censored recall分别计数；
 6. 低/高压力各保存fast/slow两份常数规模权重，快速记忆追踪phase shift，慢速记忆和向先验
-   小幅回归防止一次热点永久主导；选择仍只遍历当前候选窗口。
+   小幅回归防止一次热点永久主导；反馈后编译17个pressure bin，选择仍只遍历当前候选窗口；
+7. compiled-only候选不得混入raw字段，raw+compiled诊断行必须逐项闭合；旧recency tier、错误
+   geometry、未知位置伪装为位置0或不匹配的compiled weights均fail closed并由adapter回退LRU。
 
 既有`saver`的准确公开名称是“Ghost引导的负熵正则乘法权重更新”；新`pace`是其压力条件化
 三专家改革候选。除非后续给出与实现一致的目标函数和推导，比赛材料都不得扩大表述为已经

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1053,7 +1054,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         row.pop("candidate_window_contract")
         row.pop("timing_ns")
     validate_decision_trace(legacy_decisions)
-    for policy_name in ("ghost-pace", "ghost-pace.v1", "pace"):
+    for policy_name in ("ghost-pace", "ghost-pace.v2", "pace"):
         parsed_replay = build_policy_replay_parser().parse_args(
             [
                 "replay",
@@ -1082,7 +1083,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     low_before = pace_learner.weights(0.0)
     high_before = pace_learner.weights(1.0)
     assert low_before["recency"] > high_before["recency"]
-    assert high_before["prefix_survival"] > low_before["prefix_survival"]
+    assert high_before["prefix_frontier"] > low_before["prefix_frontier"]
     assert pace_learner.update(
         {"recency": 1.0}, pressure=1.0, feedback_weight=1.0
     )
@@ -1188,6 +1189,10 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     )
     pace_decision = replay_pace.select_victims(pace_context)
     assert pace_decision.logical_content_ids == ("body",)
+    with pytest.raises(ReplayError, match="cannot release required bytes"):
+        GhostPACEPolicy().select_victims(
+            replace(pace_context, event_seq=3, required_free_bytes=129)
+        )
     assert replay_pace._candidate(
         pace_context.candidates[0], event_seq=pace_context.event_seq
     ).shared_prefix_degree is None
@@ -1222,7 +1227,9 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         ReplayFeedback(2, "evict", True, pace_decision.logical_content_ids)
     )
     assert list(replay_pace._ghosts.evicted_registry) == ["body"]
+    assert replay_pace._ghost_fingerprint != 0
     learner_updates = replay_pace._learner.update_count
+    learner_state_before = replay_pace._learner_state_sha256
     replay_pace.on_access(
         PolicyAccessEvent(3, 3, "body", 2048, 16, (0,), 64)
     )
@@ -1232,12 +1239,14 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         ReplayFeedback(3, "miss_insert", True, ("body",))
     )
     assert replay_pace._ghosts.evicted_registry == {}
+    assert replay_pace._ghost_fingerprint == 0
     assert replay_pace._learner.update_count == learner_updates + 1
+    assert replay_pace._learner_state_sha256 != learner_state_before
 
-    replay_pace._ghosts.record_eviction(
+    replay_pace._record_ghost(
         "failed-ready",
         pressure=1.0,
-        expert_blame={"prefix_survival": 1.0},
+        expert_blame={"prefix_frontier": 1.0},
         observation_step=4,
     )
     replay_pace.on_access(
@@ -1272,7 +1281,29 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         "ref_count": 0,
         "shared_prefix_degree": 0,
         "is_complete": True,
+        "pace_position_known": True,
     }
+
+    def native_pace_raw(token_start: int, dependent_count: int):
+        return {
+            "token_start": token_start,
+            "token_count": 16,
+            "access_count": 1,
+            "reuse_count": 0,
+            "shared_prefix_degree": 0,
+            "dependent_count": dependent_count,
+            "is_complete": True,
+            "position_known": True,
+        }
+
+    native_early_raw = native_pace_raw(0, 16)
+    native_body_raw = native_pace_raw(2048, 0)
+    native_early_compiled = PACEEvictionEngine.compile_candidate_state(
+        native_early_raw
+    )
+    native_body_compiled = PACEEvictionEngine.compile_candidate_state(
+        native_body_raw
+    )
     native_pace_decision = {
         "policy_mode": "pace",
         "step": 10,
@@ -1283,6 +1314,8 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
                 "native_key_id": "early",
                 "signals": {
                     **native_signals,
+                    **native_early_compiled,
+                    "pace_compiled_raw_state": native_early_raw,
                     "token_start": 0,
                     "recency_steps": 10,
                     "dependent_count": 16,
@@ -1292,6 +1325,8 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
                 "native_key_id": "body",
                 "signals": {
                     **native_signals,
+                    **native_body_compiled,
+                    "pace_compiled_raw_state": native_body_raw,
                     "token_start": 2048,
                     "recency_steps": 9,
                     "dependent_count": 0,
@@ -1304,20 +1339,35 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
             "coordinator_step": 10,
             "ftrl": None,
             "eviction_engine": {
+                "snapshot_version": native_pace["snapshot_version"],
                 "algorithm": native_pace["algorithm"],
                 "selection_contract": native_pace[
                     "selection_contract"
                 ],
                 "ghost_key_scope": native_pace["ghost_key_scope"],
                 "scoring_contract": native_pace["scoring_contract"],
+                "compiled_state_contract": native_pace[
+                    "compiled_state_contract"
+                ],
                 "requested_victims": 1,
                 "candidate_count": 2,
+                "selection_count": native_pace["selection_count"],
+                "fallback_count": native_pace["fallback_count"],
+                "lru_bypass_count": native_pace["lru_bypass_count"],
+                "pending_proposal_count": native_pace[
+                    "pending_proposal_count"
+                ],
+                "current_step": native_pace["current_step"],
             },
             "pace": {
                 "pressure_available": native_pace["pressure_available"],
                 "pressure": native_pace["pressure"],
                 "weights": native_pace["weights"],
+                "compiled_weights": native_pace["compiled_weights"],
                 "learner": native_pace["learner"],
+                "lru_bypass_pressure": native_pace[
+                    "lru_bypass_pressure"
+                ],
                 "pressure_components": {
                     "cpu_pressure": 1.0,
                     "recent_cpu_miss_ewma": None,
@@ -1339,6 +1389,40 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         },
     }
     assert _reproduce_current_decision(native_pace_decision) == ["body"]
+    raw_to_outer_signal = {
+        "access_count": "access_count",
+        "reuse_count": "reuse_count",
+        "token_start": "token_start",
+        "token_count": "token_count",
+        "shared_prefix_degree": "shared_prefix_degree",
+        "dependent_count": "dependent_count",
+        "is_complete": "is_complete",
+        "position_known": "pace_position_known",
+    }
+    for raw_field, outer_field in raw_to_outer_signal.items():
+        contradictory_raw = copy.deepcopy(native_pace_decision)
+        raw = contradictory_raw["resident_rows"][1]["signals"][
+            "pace_compiled_raw_state"
+        ]
+        outer_value = contradictory_raw["resident_rows"][1]["signals"][
+            outer_field
+        ]
+        raw[raw_field] = (
+            not outer_value
+            if isinstance(outer_value, bool)
+            else outer_value + 1
+        )
+        with pytest.raises(
+            ContractError,
+            match="does not close outer PolicySignals",
+        ):
+            _reproduce_current_decision(contradictory_raw)
+    forged_candidate_tier = copy.deepcopy(native_pace_decision)
+    forged_candidate_tier["resident_rows"][1]["signals"][
+        "pace_frontier_tier"
+    ] += 1
+    with pytest.raises(ContractError, match="does not close raw signals"):
+        _reproduce_current_decision(forged_candidate_tier)
     grouped_native_pace = copy.deepcopy(native_pace_decision)
     grouped_native_pace["required_free_blocks"] = 2
     grouped_native_pace["candidate_key_ids"] = [
@@ -1354,6 +1438,12 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
             "group_index": group_index,
             "signals": {
                 **native_signals,
+                **PACEEvictionEngine.compile_candidate_state(
+                    native_pace_raw(token_start, dependent_count)
+                ),
+                "pace_compiled_raw_state": native_pace_raw(
+                    token_start, dependent_count
+                ),
                 "token_start": token_start,
                 "recency_steps": recency_steps,
                 "dependent_count": dependent_count,
@@ -1378,6 +1468,12 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     forged_pace_pressure["policy_state"]["pace"]["pressure"] = 0.5
     with pytest.raises(ContractError, match="does not close components"):
         _reproduce_current_decision(forged_pace_pressure)
+    forged_pace_compiled = copy.deepcopy(native_pace_decision)
+    forged_pace_compiled["policy_state"]["pace"]["compiled_weights"][
+        "learner_update_count"
+    ] += 1
+    with pytest.raises(ContractError, match="engine snapshot"):
+        _reproduce_current_decision(forged_pace_compiled)
     forged_pace_grouping = copy.deepcopy(native_pace_decision)
     forged_pace_grouping["policy_state"]["eviction_engine"].pop(
         "selection_contract"
@@ -2611,13 +2707,59 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     )
     validate_policy_comparison(comparison)
     assert not comparison["gates"]["continuous_prefix_above_lru"]
-    assert comparison["gates"]["heldout_trace"]
+    assert comparison["identity"]["trace_role"] == "calibration"
+    assert comparison["gates"][
+        "heldout_authority_satisfied_if_required"
+    ]
+    assert "heldout_trace" not in comparison["gates"]
     assert not comparison["gates"]["primary_capacity_and_mode"]
     assert not comparison["gates"][
         "calibration_minimum_continuous_prefix_gain"
     ]
     assert not comparison["gates"]["native_ab_qualified"]
     assert not comparison["gates"]["logical_replay_candidate_eligible"]
+
+    current_comparison = copy.deepcopy(comparison)
+    current_comparison["identity"].pop("trace_role")
+    current_comparison["deltas"].pop(
+        "continuous_prefix_hit_tokens_below_belady_continuous"
+    )
+    current_comparison["gates"]["heldout_trace"] = current_comparison[
+        "gates"
+    ].pop("heldout_authority_satisfied_if_required")
+    validate_policy_comparison(current_comparison)
+
+    legacy_comparison = copy.deepcopy(current_comparison)
+    legacy_comparison["identity"].pop("gate_contract")
+    for field in (
+        "decision_total_wall_us_vs_lru",
+        "continuous_prefix_hit_rate_pp_vs_lru",
+    ):
+        legacy_comparison["deltas"].pop(field)
+    for field in (
+        "calibration_minimum_continuous_prefix_gain",
+        "candidate_total_wall_p95_within_lru_3x",
+        "logical_replay_candidate_eligible",
+    ):
+        legacy_comparison["gates"].pop(field)
+    validate_policy_comparison(legacy_comparison)
+
+    authority_without_role = copy.deepcopy(comparison)
+    authority_without_role["identity"].pop("trace_role")
+    with pytest.raises(ContractError, match="mixes artifact version fields"):
+        validate_policy_comparison(authority_without_role)
+
+    role_with_current_shape = copy.deepcopy(current_comparison)
+    role_with_current_shape["identity"]["trace_role"] = "calibration"
+    with pytest.raises(ContractError, match="mixes artifact version fields"):
+        validate_policy_comparison(role_with_current_shape)
+
+    source_without_continuous_delta = copy.deepcopy(comparison)
+    source_without_continuous_delta["deltas"].pop(
+        "continuous_prefix_hit_tokens_below_belady_continuous"
+    )
+    with pytest.raises(ContractError, match="mixes artifact version fields"):
+        validate_policy_comparison(source_without_continuous_delta)
 
     parsed_calibration_compare = build_policy_replay_parser().parse_args(
         [
@@ -2697,6 +2839,9 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     assert ceiling_comparison["deltas"][
         "continuous_prefix_hit_tokens_below_belady_ordinary_ceiling"
     ] == 1
+    assert ceiling_comparison["deltas"][
+        "continuous_prefix_hit_tokens_below_belady_continuous"
+    ] == -1
 
     calibration_gate_baseline = copy.deepcopy(ceiling_baseline)
     calibration_gate_candidate = copy.deepcopy(ceiling_candidate)
@@ -3022,6 +3167,94 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
                 "--output",
                 "report.json",
             ]
+        )
+
+
+def test_ghost_pace_digest_binds_pending_access_and_projection_blame(
+    monkeypatch,
+):
+    context = EvictionContext(
+        decision_seq=0,
+        event_seq=7,
+        required_free_bytes=64,
+        capacity_bytes=64,
+        replay_mode=PRODUCTION_BOUNDED,
+        resident_set_hash="digest-resident",
+        candidates=(
+            ResidentCandidate("victim", 64, 16, (0,), 1, 1),
+        ),
+        candidate_window_truncated=False,
+    )
+    pending_access = PolicyAccessEvent(
+        7,
+        100,
+        "incoming",
+        32,
+        16,
+        (0,),
+        64,
+    )
+
+    first = GhostPACEPolicy()
+    first.on_access(pending_access)
+    first_decision = first.select_victims(context)
+    different_access = GhostPACEPolicy()
+    different_access.on_access(
+        replace(pending_access, arrival_offset_us=101)
+    )
+    different_access_decision = different_access.select_victims(context)
+    assert (
+        first_decision.logical_content_ids
+        == different_access_decision.logical_content_ids
+    )
+    assert (
+        first._pending_projection == different_access._pending_projection
+    )
+    assert (
+        first_decision.policy_state_digest
+        != different_access_decision.policy_state_digest
+    )
+
+    import experiments.policy_replay.policies as replay_policies
+
+    monkeypatch.setattr(
+        replay_policies,
+        "pace_expert_blame",
+        lambda *_args: (0.125, 0.25, 0.625),
+    )
+    different_blame = GhostPACEPolicy()
+    different_blame.on_access(pending_access)
+    different_blame_decision = different_blame.select_victims(context)
+    assert first._pending_access_event == different_blame._pending_access_event
+    assert first._pending_projection is not None
+    assert different_blame._pending_projection is not None
+    assert (
+        first._pending_projection.expert_blame
+        != different_blame._pending_projection.expert_blame
+    )
+    assert (
+        first_decision.policy_state_digest
+        != different_blame_decision.policy_state_digest
+    )
+
+
+def test_ghost_pace_v1_is_historical_and_not_source_reconstructible():
+    with pytest.raises(
+        ReplayError,
+        match="historical read-only and cannot be constructed",
+    ):
+        create_policy("ghost-pace.v1")
+    with pytest.raises(
+        ContractError,
+        match="historical read-only and cannot be reconstructed from sources",
+    ):
+        _assert_run_reproduces_from_sources(
+            role="candidate",
+            access_rows=(),
+            access_manifest={},
+            decision_rows=(),
+            run_manifest={"policy": {"policy_id": "ghost-pace.v1"}},
+            cost_profile={},
         )
 
 

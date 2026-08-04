@@ -15,93 +15,95 @@
   两文件`103 passed`和静态审计证据不因工作流调整重跑。
 - 同一canonical calibration上的LRU、v2 bounded/full和bounded Belady各两遍回放已完成；
   可再生的大decision trace在摘要与SHA闭合后已经清理。
+- Ghost-PACE v1实现、聚焦正确性、当前commit成本画像及首次canonical Fast已完成；其Fast
+  `net_prefix_saved`失败，冻结为No-Go，不重复本次commit/trace/capacity/cost固定点。
 
 ### 当前唯一任务
 
-用户已书面指定第一个策略性能冲刺：实现并证伪“基于事务Ghost反馈的压力条件化Prefix专家
-混合”（暂称`ghost-pace`）。当前只允许策略层、policy replay adapter、直接合同、聚焦测试和
-必要遥测接线；不修改SSD、payload、allocator、ref、promotion或异步数据面。
+第一个候选`ghost-pace.v1`已经在干净`abf2d7c57fc92e535613905203f8ef2f59fa5f11`
+完成当前commit成本刷新和一次canonical calibration Fast。source-first compare语义稳定、fallback
+为0、容量/模式/成本身份一致；连续prefix比LRU多`4,944` tokens、`+0.251465 pp`，只比
+`+0.25 pp`门槛高`0.001465 pp`，decision total-wall P95为LRU的约`2.041x`，但逻辑净节省
+低LRU `48.378986 s`，因此Fast **No-Go**。不得重复本固定点、进入Candidate repeat、heldout或
+原生A/B。详细实现、工件SHA、分段结果和缺陷见
+[Ghost-PACE实现与Fast审计](analysis/2026-08-04-ghost-pace-implementation-and-contract-audit.md)。
 
-本地实现阶段已经完成：生产非默认mode规范化为`pace`（接受`ghost-pace`别名），离线policy
-ID为`ghost-pace.v1`；两侧共享三专家、压力EWMA、fast/slow乘法权重和事务Ghost原语。回放
-pressure/window/outcome/timing/eligibility合同及PACE native snapshot重现已闭合。聚焦验证为
-`35 passed`，全集collection仍严格`200`项，`compileall`、module boundaries、repository
-hygiene与`git diff --check`通过；没有运行
-任何性能点，所有上下文/吞吐/命中收益仍为`N/A`。详细见
-[实现与合同审计](analysis/2026-08-04-ghost-pace-implementation-and-contract-audit.md)。
+当前dirty工作树已实现`ghost-pace.v2`源码Fast：保留“Ghost引导的负熵正则乘法权重更新”、
+fast/slow压力记忆和事务Ghost，但在ready/feedback边界把reuse与prefix-frontier编译为0–15
+tier，并把17个pressure bin整数权重只在真实recall后重建。普通单group、`n=1`在原
+`max(64,4*n)`物理LRU窗口内单扫；低压`effective_pressure<=0.20`直接按LRU顺序，但实际删除
+后仍登记Ghost，使低资源压力下贴近LRU、高压力时由在线学习接管。第三专家键已统一为
+`prefix_frontier`，准确scoring contract为`pace.feedback-compiled-prefix-frontier-tier.v3`。
 
-生产压力采样已按完整逻辑块修复：任一KV group缺失才可确认miss，全部预期group resident才
-确认hit，未闭合观测保持未知并计数；不再用首个物理group冒充逻辑命中状态。
-回放Ghost与access/reuse历史也已对齐生产ready事务：需求到达只暂存，只有事件/content匹配的
-成功逻辑hit/insert才提交历史并消费Ghost，失败insert两者都不学习；回放
-不可同义观测的`shared_prefix_degree`和`dependent_count`都保持未观测，不再填伪0或相邻次数。
-同理，回放`token_start`已对齐生产的首次观测稳定语义，owner完成状态`is_complete`保持未知，
-不再用“KV group齐全”冒充。
+本轮同时修复D42/D43比较器语义，以及compiled/raw闭合、未知位置伪装为位置0、native重算tier
+却不核对生产缓存、replay partial victim、state digest漏绑Ghost身份、diagnostic snapshot写状态
+和LRU旁路伪`1e-12` blame等缺陷。第一次聚焦测试由最后一项触发`2 passed, 1 failed`；源码修复
+后按原范围只重跑一次，`compileall`通过、`3 passed in 11.09s`、`git diff --check`通过。
 
-底层与competition runner现已显式接受并记录`--saver-policy-mode pace`，默认仍为`saver`；PACE
-不通过`ablation`伪装，物理资格诊断继续独占确定性LRU且拒绝该selector。
-生产淘汰学习还要求“本轮有效proposal + 实际删除”同时成立；进入下一次decision仍未应用的
-proposal会被丢弃，策略异常/非法结果触发的LRU fallback以及任何无proposal物理淘汰都不写入
-Ghost或更新专家。
-多KV-group淘汰已改为只在原`max(64,4*n)`物理窗口内按native content分组评分，再精确返回
-`n`个物理key；不会因group在LRU顺序中交错而一次拆散多个不同逻辑块。PACE Ghost也以逻辑
-content为单位：同一次逻辑淘汰只登记一次，只有同一请求的全部预期group真实ready后才消费
-一次反馈。逻辑bounded replay仍缺少生产物理group的真实LRU交错顺序；单group固定点可精确
-投影，多group结果只能作完整逻辑块代理并保持native资格false，最终须由native snapshot及
-物理完整group reconciliation闭合。
-遥测已把物理删除、learner commit和权重算法分账：`eviction_count`继续表示物理删除兼容计数，
-新增`policy_eviction_learner_commits`与`pace_logical_eviction_commits`表示真实学习提交；PACE
-权重更新进入`pace_weight_updates`，不再被兼容字段`ftrl_updates`误称为FTRL。
-完整ready判断按`request/content`增量累计group index，单次回调平均`O(1)`；不扫描请求的全部
-ready key，状态在rollback/finish/reset边界清理。
-`reuse-density`已修复为由确认的`reuse_count`主导，仅对`access_count-1`保留0.10的健壮性项；
-首次access不再冒充reuse，因此高压scan/churn的一次性对象不会仅因被装入一次就获得热点保护。
-生产、replay和native snapshot共同绑定评分身份
-`pace.recency-reuse-prefix.v2.confirmed-reuse-primary`；旧公式不能用相同snapshot身份静默重放。
+随后的独立只读审计又发现并修复：先到prefix块的compiled frontier陈旧、第一版全request刷新
+会使逐块lookup退化为`O(prefix²)`、残缺compiled marker/低压旁路可fail open、scheduler step与
+snapshot不闭合、replay digest漏绑pending事务、native内外raw signals未闭合、comparison可混搭
+版本shape，以及历史v1可被当前factory误重建。最终批量绑定只做一次`O(prefix)`编译，增量lookup
+每次至多刷新dependent跨`1/2/4/8`的四个历史frontier；decision仍为`O(window)`。一次聚焦验证
+通过：目标文件`compileall` exit 0、`16 passed in 12.11s`、`git diff --check` exit 0；没有运行
+benchmark、heldout或原生A/B。当前`src+experiments` diff SHA为
+`4b0e6a063de2f002af9804cc68f25611819aadcaef8f713118a65f0a1666d71f`。
 
-Fast执行前预检新增并修复三项比较器缺陷：calibration不再被`heldout_trace`固定误杀、
-calibration CLI不再强制heldout专用参数、calibration/heldout CLI都会重新执行三方source
-decision semantics；PACE source重建也不再错误接收cost profile。原聚焦集合重跑为
-`35 passed`，对应`compileall`与`git diff --check`通过。
+纠正后的64候选source microbenchmark已由`Luna-max` tester只执行一次：固定单group、`n=1`、
+pressure `1.0`，core 30,000 samples、coordinator/replay各10,000 samples，exit 0、stderr为空且
+六组JSON完整。PACE v2的core mean/P50/P95为`45.805/32.859/88.826 us`，生产coordinator为
+`108.200/80.501/212.526 us`，logical replay为`62.253/48.462/121.236 us`。第一次stdin空跑
+仍是D54无效测量，不与本次结果合并。
 
-性能回放仍未启动。云机启动后已恢复连接；RTX 4090空闲、数据盘余量约41 GB且没有活动
-policy replay/vLLM进程。云端常驻`proj21`停在旧commit且有历史未提交修改，必须原样保留，
-后续使用独立clean clone。剩余执行前阻塞是冻结cost profile绑定`02831a5c`，而当前run须绑定
-本轮clean checkpoint；即使两commit之间只有文档变更，也不能静默改写旧profile身份或把
-dirty代理冒充合格Fast结果。
+本微基准只可作本地降本证伪：单次WSL2运行未绑核、未保留逐样本向量；`core_lru`只是取窗口
+首元素的实现下界，不含PACE的严格校验和事务proposal，故其`710.61x` P95比值不是公平系统
+结论。更重要的是，历史`45.438 us`来自云端Ubuntu replay LRU P95 `15.146 us × 3`，与本地
+WSL2 synthetic core既不同层也不同CPU/调度环境，不能作为云端资格硬门；本轮已将它降级为
+历史诊断参考。coordinator/replay相对各自LRU的P95比值`403.28x/132.07x`同样不冒充系统性能。
+测量绑定`gzy@abf2d7c` dirty，`src+experiments` diff SHA为
+`c4ea37523da4bc9cac4cb7f35e5395ca96e210ebd25cfb42fe41f065cd4b0e5f`。
 
-本次Fast冲刺冻结为：
+随后尝试的per-decision typed-row候选通过`compileall`、`11 passed in 14.98s`和diff check；同一
+WSL2命令中core P95降至`27.470 us`，但生产coordinator mean/P95升至
+`130.483/245.240 us`，相对Mapping基线恶化`20.59%/15.39%`。未改代码的replay P95同期下降
+`17.18%`，既暴露单次WSL噪声，也使coordinator逆向恶化更值得警惕。该候选按“不得把成本从
+core搬到adapter”guardrail本地No-Go并已精确撤销；撤销后`src+experiments`和四个热路径diff
+SHA逐字恢复为上述`c4ea...b0e5f`和`ceec...946f`，不把它写成云端或原生No-Go。
 
-- **瓶颈**：生产victim学习器看不到资源压力，连续prefix价值只被间接建模，且victim与
-  store/backing/load学习相互割裂；
-- **项目最终指标顺序**：原生有效上下文扩展倍数、confirmed goodput/吞吐、物理连续prefix
-  命中，最后才是平均访问延迟；当前逻辑Fast不能证明前两项，只用连续prefix命中作筛选代理；
-- **本次Fast主要指标**：canonical calibration上的连续prefix命中率/命中tokens；
-- **固定点**：既有480×4096、suffix 128、output 32、high-burst、seed 42、455 blocks、
-  bounded物理key候选合同（`max(64, 4*n)`，再按KV group换算完整逻辑块）和同一cost profile；
-- **baseline**：同数据面、同候选合同的bounded LRU；
-- **最小值得继续的收益**：连续prefix命中率至少高`0.25`个百分点，且现有代理
-  `net_prefix_saved`严格高于LRU；
-- **guardrail**：允许用至多`3x` eviction-decision total-wall P95换取显著主指标收益；该逻辑
-  timing不含所有hit/access维护开销，完整策略成本留给原生吞吐/profiling；保持上述有界LRU物理
-  候选窗口、`O(window)`、事务化feedback、无未来/phase/scenario标签泄漏、缺失信号保持
-  `None`；
-- **证据边界**：逻辑回放只作Fast筛选，不宣称物理命中、有效上下文、TTFT/E2E、吞吐或
-  goodput收益。
+云端只读环境审计已完成：Ubuntu 22.04.5/Docker、Xeon Platinum 8352V、RTX 4090 24 GiB、
+driver 595.58.03。登录base Python实际为3.12.4且没有vLLM；正式命令必须显式使用
+`/root/miniconda3/envs/proj21-vllm`，其中Python 3.12.13、torch 2.11.0+cu130、CUDA 13.0、
+vLLM 0.23.0，与本地同名Conda栈一致，但不能因此横比绝对时间。`lscpu/free`显示宿主
+128 logical CPUs/2 NUMA/1 TiB RAM，但cgroup实际为`cpu.max=1200000 100000`（12 CPU配额）、
+可在`0-127`迁移、`memory.max=96636764160`（90 GiB）且swap 0；本地则是WSL2、Core Ultra 9
+185H、22 logical CPUs、单内存节点、15 GiB RAM和4 GiB swap；本地仓库在ext4，云端数据盘为
+XFS/`/dev/md127`。云端唯一Qwen3-4B snapshot revision现场核对为
+`1cfa9a7208912126459214e8b04321603b3df60c`，config/tokenizer-config SHA分别为
+`8ba006f7...f8a`和`d5d09f07...101`。后续manifest必须同时记录host、cgroup quota、affinity、
+NUMA、项目env绝对路径、模型/tokenizer SHA和文件系统，不能只抄`lscpu/free`或模型名。云端干净v1 clone仍为
+`gzy=origin/gzy=abf2d7c`；旧`/root/autodl-tmp/proj21`仍停在`5a1727a`、落后121提交且有10个
+修改及两个`.orig`，已原样保留。
 
 ### 下一步
 
-下一步先恢复云机连接并闭合当前代码身份的cost authority；在这两个前提成立前不启动回放。
-随后只运行一次上述Fast固定点的LRU、Ghost-PACE和bounded Belady source-first比较；不得
-运行heldout。只有达到最小收益并重复同一固定点仍成立，才冻结semantic SHA并申请heldout
-Go；heldout通过后，原生策略A/B、有效上下文容量边界和confirmed goodput搜索仍需分别书面
-Go。当前`Go`继续覆盖这个已登记固定点，但不授权为解决成本身份而擅自运行新的原生成本采样。
-正式native runner的PACE直选参数已经闭合；revision/content authority仍须在原生Go前补齐。
+环境证据纠偏和聚焦正确性已完成。下一次`/goal resume`先完成最后的完整dirty diff/合同文档
+一致性审阅，形成并推送本地v2 clean checkpoint；随后在云端独立clean clone对`abf2d7c` v1与
+新v2各运行一次相同64候选source命令。
+该配对只比较同机同层的
+core/coordinator/replay绝对值和差值，LRU仍只是路径下界；不加载模型、不声称GPU或吞吐收益，
+也不运行canonical、heldout或原生A/B。
+
+同环境source配对只负责发现gross Python回归，不再设跨环境`45.438 us`硬门。其后另行登记的
+canonical Fast才使用同一云端、trace、arrival、geometry和cost authority判定：连续prefix至少
+`+0.25 pp`、
+`net_prefix_saved`严格高LRU和total-wall P95不超过`3x`。原生有效上下文、goodput/吞吐和物理
+连续prefix仍是最终优先级，但只有逻辑Fast和后续heldout通过后才能分别申请原生Go。
 
 ### 立即停止条件
 
 - 修改超出策略、replay、直接合同、聚焦测试和必要信号接线的范围；
-- Fast固定点未达到`+0.25 pp`连续prefix或代理净节省不严格高于LRU；
+- 复活`ghost-pace.v1`当前固定点、追加seed/rate/8192或绕过其净节省失败；
+- 新Fast固定点未达到`+0.25 pp`连续prefix或代理净节省不严格高于LRU；
 - eviction-decision total-wall P95超过LRU的`3x`，或状态/选择复杂度超出`O(window)`；在
   `1–3x`范围内不得
   仅因变慢否决能显著提高上下文/吞吐/连续prefix命中的候选；
@@ -116,8 +118,11 @@ Go。当前`Go`继续覆盖这个已登记固定点，但不授权为解决成�
 - 工作流v2修改起点：`gzy=develop=origin/gzy=origin/develop=`
   `394fcdff171cae5cf182476964def540ace60c24`，起点工作树clean；
 - 本轮策略改革以本地`gzy@d2c89d79b3586bfb496be5e4bf27c8a1ba2e4f4b`为实现起点；策略、
-  回放、runner、聚焦测试和直接合同由当前checkpoint统一承载，不得把`02831a5c`继续当成
-  当前代码身份；实际commit始终由Git命令核实，不在同一commit内自指预写；
+  回放、runner、聚焦测试和直接合同已形成并推送干净checkpoint
+  `abf2d7c57fc92e535613905203f8ef2f59fa5f11`；本次云端Fast也严格绑定该commit，不得把
+  `02831a5c`或云端旧脏树继续当成当前代码身份；
+- PACE v2当前仍是`abf2d7c`之上的本地dirty源码Fast，尚未commit/push；不得把v1云端工件或
+  D54无输出空跑绑定成v2结果；纠正后的本地source结果只绑定上述dirty diff SHA；
 - ARC-LRU v2实现为`10abfc6`，Stage 1为`b796456`，Stage 0为`72a8230`；
 - 本地`AGENTS.md`和`CLAUDE.md`必须逐字一致并由`.gitignore`排除。
 
@@ -148,26 +153,31 @@ provenance、Git/凭证/进程/破坏性操作安全。restart、fault、concurr
 删除目标精确闭合后才清理。analysis只保存影响决策的证据，progress只保存稳定里程碑，普通
 Fast迭代不更新canonical handoff。Release正式结论的全部失败/N/A、raw和审计索引仍完整保留。
 
-多Agent默认不使用Spark：只读、日志、测试和数值复核优先`Luna-max`；边界明确的实现型Coder
-优先`Sol-high`或更高强度。平台未暴露对应模型时不静默降到Spark，由主Agent处理或明确记录
-实际可用模型回退。
+多Agent默认不使用Spark：只读源码/文档可用`Terra-xhigh`或更低强度非Spark模型，日志、测试
+和数值复核仍优先`Luna-max`；边界明确的实现型Coder优先`Sol-high`或更高强度。平台未暴露
+对应模型时不静默降到Spark，由主Agent处理或明确记录实际可用模型回退。
 
 ## 4. 当前策略校准结论
 
 固定身份为Qwen3-4B revision `1cfa9a7208912126459214e8b04321603b3df60c`、480请求、
-`1,966,080` eligible prefix tokens、16 tokens/block和455块容量。完整SHA及成本来源见
-[最新校准报告](analysis/2026-08-03-policy-calibration-lru-arc-v2-belady.md)。
+`1,966,080` eligible prefix tokens、16 tokens/block和455块容量。ARC-LRU v2历史结论仍冻结：
+bounded相对LRU只多`640`个连续命中tokens，旧选择elapsed多`4.8325 s`，旧估算净节省低
+`4.7929 s / 6.682%`，因此不重做。完整历史见
+[LRU/ARC v2/Belady报告](analysis/2026-08-03-policy-calibration-lru-arc-v2-belady.md)。
 
-| 策略 | 普通命中率 | 连续前缀命中率 | 选择elapsed | 估算净节省 |
-|---|---:|---:|---:|---:|
-| LRU bounded | 59.4434% | 59.4434% | 0.5256 s | 71.7281 s |
-| ARC-LRU v2 bounded（64） | 59.5304% | 59.4759% | 5.3581 s | 66.9352 s |
-| ARC-LRU v2 full（诊断） | 57.1257% | 53.7695% | 64.3578 s | 0.9994 s |
-| bounded Belady oracle | 60.6071% | 60.5493% | 2.6559 s | 70.9421 s |
+当前`abf2d7c`成本画像和total-wall口径的Ghost-PACE Fast为：
 
-v2 bounded相对LRU只多`640`个连续命中tokens，选择elapsed多`4.8325 s`，估算净节省低
-`4.7929 s / 6.682%`，因此calibration No-Go，不进入heldout或原生A/B。历史字段
-`decision_cpu_ns`实际是`perf_counter_ns`测得的选择区间墙钟elapsed，不是进程CPU时间。
+| 策略 | 普通命中率 | 连续prefix命中率 | select总和 | decision wall总和 | 逻辑净节省 |
+|---|---:|---:|---:|---:|---:|
+| LRU bounded | 59.4434% | 59.4434% | 0.6565 s | 67.7142 s | +4.3179 s |
+| Ghost-PACE v1 bounded | 60.1164% | 59.6948% | 45.3008 s | 116.3980 s | -44.0611 s |
+| bounded Belady oracle | 60.6071% | 60.5493% | 3.1569 s | 68.7738 s | +4.5985 s |
+
+Ghost-PACE相对LRU的连续prefix增益为`+0.251465 pp`，P95 total wall为`2.041x`，两门通过；
+净节省差为`-48.378986 s`，硬门失败。source-first三方语义重现通过，comparison SHA为
+`887522d1f1582158769b03db0c86d36374e4451480f6270338db2ae4b3d7d88a`。不得进入heldout或
+原生A/B。历史字段`decision_cpu_ns`及当前`decision_cpu`仍是`perf_counter_ns`选择墙钟，
+不是进程CPU时间；当前净节省使用的是更完整的`decision_total_wall`。
 
 ## 5. 当前证据边界
 

@@ -17,7 +17,6 @@ from src.saver.scoring.features import (
     TOKEN_PREFIX_BOUNDARY,
 )
 from src.saver.scoring.pace_learner import (
-    PressureAdaptiveExpertWeights,
     pace_effective_pressure,
 )
 from src.saver.storage.base import Tier
@@ -706,6 +705,8 @@ def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
         or state.get("selection_tier") != Tier.CPU.name
         or state.get("coordinator_step") != decision["step"]
         or state.get("ftrl") is not None
+        or engine_state.get("snapshot_version")
+        != PACEEvictionEngine.snapshot_version
         or engine_state.get("algorithm") != PACEEvictionEngine.algorithm
         or engine_state.get("selection_contract")
         != PACEEvictionEngine.selection_contract
@@ -713,6 +714,8 @@ def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
         != PACEEvictionEngine.ghost_key_scope
         or engine_state.get("scoring_contract")
         != PACEEvictionEngine.scoring_contract
+        or engine_state.get("compiled_state_contract")
+        != PACEEvictionEngine.compiled_state_contract
         or engine_state.get("requested_victims")
         != decision["required_free_blocks"]
         or engine_state.get("candidate_count")
@@ -782,37 +785,53 @@ def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
         )
     ):
         raise ContractError("native PACE effective pressure does not close components")
+    ghost_snapshot_fields = {
+        "max_registry",
+        "feedback_half_life_steps",
+        "min_feedback_weight",
+        "registry_entry_count",
+        "total_evictions",
+        "total_recalls",
+        "censored_recalls",
+        "registry_overflow_evictions",
+        "overwritten_evictions",
+        "last_feedback_weight",
+    }
+    if not ghost_snapshot_fields.issubset(ghost_state):
+        raise ContractError("native PACE Ghost snapshot is incomplete")
+    reconstructed_engine_snapshot = {
+        "snapshot_version": engine_state.get("snapshot_version"),
+        "algorithm": engine_state.get("algorithm"),
+        "selection_contract": engine_state.get("selection_contract"),
+        "ghost_key_scope": engine_state.get("ghost_key_scope"),
+        "scoring_contract": engine_state.get("scoring_contract"),
+        "compiled_state_contract": engine_state.get(
+            "compiled_state_contract"
+        ),
+        "pressure_available": pressure_available,
+        "pressure": float(pressure),
+        "weights": pace_state.get("weights"),
+        "compiled_weights": pace_state.get("compiled_weights"),
+        "learner": pace_state.get("learner"),
+        "lru_bypass_pressure": pace_state.get("lru_bypass_pressure"),
+        "ghost": {
+            name: ghost_state[name] for name in ghost_snapshot_fields
+        },
+        "selection_count": engine_state.get("selection_count"),
+        "fallback_count": engine_state.get("fallback_count"),
+        "lru_bypass_count": engine_state.get("lru_bypass_count"),
+        "pending_proposal_count": engine_state.get(
+            "pending_proposal_count"
+        ),
+        "current_step": engine_state.get("current_step"),
+    }
     try:
-        learner = PressureAdaptiveExpertWeights.from_snapshot(
-            pace_state["learner"]
+        engine = PACEEvictionEngine.from_snapshot(
+            reconstructed_engine_snapshot,
+            selection_only=True,
         )
     except (KeyError, TypeError, ValueError) as exc:
-        raise ContractError("native PACE learner snapshot is invalid") from exc
-    expected_weights = learner.weights(float(pressure))
-    captured_weights = pace_state.get("weights")
-    if (
-        not isinstance(captured_weights, Mapping)
-        or set(captured_weights) != set(expected_weights)
-        or any(
-            expert not in captured_weights
-            or not np.isclose(
-                float(captured_weights[expert]),
-                expected_weights[expert],
-                rtol=1e-12,
-                atol=1e-12,
-            )
-            for expert in expected_weights
-        )
-    ):
-        raise ContractError("native PACE weights do not close learner state")
-    engine = PACEEvictionEngine(
-        ghost_max_registry=int(ghost_state["max_registry"]),
-        ghost_feedback_half_life_steps=float(
-            ghost_state["feedback_half_life_steps"]
-        ),
-        ghost_min_feedback_weight=float(ghost_state["min_feedback_weight"]),
-    )
-    engine.learner = learner
+        raise ContractError("native PACE engine snapshot is invalid") from exc
     expected_kv_groups = state.get("expected_kv_groups", 1)
     if (
         isinstance(expected_kv_groups, bool)
@@ -851,25 +870,76 @@ def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
         ):
             raise ContractError("native PACE physical group index is invalid")
         step = int(decision["step"])
-        recency = int(signals["recency_steps"])
+        recency = signals.get("recency_steps")
+        if type(recency) is not int or not 0 <= recency <= step:
+            raise ContractError("native PACE recency signal is invalid")
+        last_access_step = step - recency
+        try:
+            raw_state = signals["pace_compiled_raw_state"]
+            expected_raw_fields = {
+                "token_start",
+                "token_count",
+                "access_count",
+                "reuse_count",
+                "shared_prefix_degree",
+                "dependent_count",
+                "is_complete",
+                "position_known",
+            }
+            if not isinstance(raw_state, Mapping) or set(raw_state) != (
+                expected_raw_fields
+            ):
+                raise ValueError("compiled raw state fields are invalid")
+            raw_protection = dict(raw_state)
+            outer_raw_state = {
+                "token_start": signals.get("token_start"),
+                "token_count": signals.get("token_count"),
+                "access_count": signals.get("access_count"),
+                "reuse_count": signals.get("reuse_count"),
+                "shared_prefix_degree": signals.get(
+                    "shared_prefix_degree"
+                ),
+                "dependent_count": signals.get("dependent_count"),
+                "is_complete": signals.get("is_complete"),
+                "position_known": signals.get("pace_position_known"),
+            }
+            if any(
+                type(raw_protection[name]) is not type(outer_raw_state[name])
+                or raw_protection[name] != outer_raw_state[name]
+                for name in expected_raw_fields
+            ):
+                raise ContractError(
+                    "native PACE raw candidate state does not close outer "
+                    "PolicySignals"
+                )
+            expected_compiled = engine.compile_candidate_state(raw_protection)
+        except ContractError:
+            raise
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ContractError(
+                "native PACE raw candidate signals are invalid"
+            ) from exc
+        captured_compiled = {
+            "pace_compiled_contract": signals.get(
+                "pace_compiled_contract"
+            ),
+            "pace_compiled_only": signals.get("pace_compiled_only"),
+            "pace_reuse_tier": signals.get("pace_reuse_tier"),
+            "pace_frontier_tier": signals.get("pace_frontier_tier"),
+        }
+        if captured_compiled != expected_compiled:
+            raise ContractError(
+                "native PACE compiled candidate state does not close raw signals"
+            )
         candidates.append(
             (
                 key_id,
                 {
-                    "token_start": int(signals["token_start"]),
-                    "token_count": int(signals["token_count"]),
-                    "last_access_step": max(0, step - recency),
-                    "access_count": int(signals["access_count"]),
-                    "reuse_count": int(signals["reuse_count"]),
-                    "ref_count": int(signals["ref_count"]),
-                    "shared_prefix_degree": int(
-                        signals["shared_prefix_degree"]
-                    ),
-                    "dependent_count": int(signals["dependent_count"]),
-                    "is_complete": bool(signals["is_complete"]),
+                    "last_access_step": last_access_step,
                     "logical_content_id": logical_content_id,
                     "group_index": group_index,
                     "expected_kv_groups": expected_kv_groups,
+                    **captured_compiled,
                 },
             )
         )
@@ -879,6 +949,9 @@ def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
         Tier.CPU,
         current_step=int(decision["step"]),
         pressure=(float(pressure) if pressure_available else None),
+        compiled_weights=engine.compiled_weights(
+            float(pressure) if pressure_available else None
+        ),
     )
 
 
