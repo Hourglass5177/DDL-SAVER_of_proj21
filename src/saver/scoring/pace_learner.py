@@ -21,9 +21,13 @@ from typing import Any, Mapping, NamedTuple, Sequence
 
 
 PACE_EXPERTS = ("recency", "reuse_density", "prefix_frontier")
-PACE_POLICY_ID = "ghost-pace.v4"
+PACE_POLICY_ID = "ghost-pace.v5"
+PACE_LEGACY_POLICY_ID = "ghost-pace.v4"
 PACE_MISS_EWMA_ALPHA = 0.05
 PACE_SCORING_CONTRACT = (
+    "pace.transactional-chain-credit-compiled-prefix-frontier-tier.v6"
+)
+PACE_LEGACY_SCORING_CONTRACT = (
     "pace.prefix-break-feedback-compiled-prefix-frontier-tier.v5"
 )
 PACE_COMPILED_STATE_CONTRACT = (
@@ -75,6 +79,8 @@ class _PrefixBreakDescriptor:
         "expected_groups",
         "seen_groups",
         "missed",
+        "pending_outcomes",
+        "observed_results",
         "fingerprint",
     )
 
@@ -87,7 +93,19 @@ class _PrefixBreakDescriptor:
         self.expected_groups = 0
         self.seen_groups = 0
         self.missed = False
+        self.pending_outcomes = 0
+        self.observed_results = 0
         self.fingerprint = 0
+
+
+@dataclass(frozen=True)
+class PrefixBreakFinishResult:
+    """Strict identifier-free transaction closure returned at request finish."""
+
+    generation: int
+    commit: bool
+    abort_reason: str | None
+    observed_results: int
 
 
 class PrefixBreakOutcomeTracker:
@@ -128,9 +146,13 @@ class PrefixBreakOutcomeTracker:
         self._next_outcome_sequence = 1
         self._descriptor_fingerprint = 0
         self._outcome_fingerprint = 0
+        self._aborted_generations: OrderedDict[int, str] = OrderedDict()
+        self._aborted_generation_fingerprint = 0
         self.descriptor_evictions = 0
         self.outcome_evictions = 0
         self.incomplete_finishes = 0
+        self.rollback_finishes = 0
+        self.invalid_finishes = 0
         self.unknown_results = 0
 
     @staticmethod
@@ -152,6 +174,8 @@ class PrefixBreakOutcomeTracker:
             descriptor.expected_groups,
             descriptor.seen_groups,
             descriptor.missed,
+            descriptor.pending_outcomes,
+            descriptor.observed_results,
         )
 
     def _remove_descriptor_fingerprint(
@@ -188,7 +212,44 @@ class PrefixBreakOutcomeTracker:
             _evicted_id, evicted = self._descriptors.popitem(last=False)
             self._remove_descriptor_fingerprint(evicted)
             self.descriptor_evictions += 1
+            self._abort_generation(
+                evicted.generation, "descriptor_capacity_eviction"
+            )
         return descriptor.generation
+
+    def _abort_generation(self, generation: int, reason: str) -> None:
+        previous = self._aborted_generations.pop(generation, None)
+        if previous is not None:
+            self._aborted_generation_fingerprint ^= self._fingerprint(
+                ("pace-prefix-break-abort-v1", generation, previous)
+            )
+        self._aborted_generations[generation] = reason
+        self._aborted_generation_fingerprint ^= self._fingerprint(
+            ("pace-prefix-break-abort-v1", generation, reason)
+        )
+        while len(self._aborted_generations) > self.max_descriptors:
+            old_generation, old_reason = self._aborted_generations.popitem(
+                last=False
+            )
+            self._aborted_generation_fingerprint ^= self._fingerprint(
+                ("pace-prefix-break-abort-v1", old_generation, old_reason)
+            )
+
+    def drain_aborted_generations(self) -> tuple[tuple[int, str], ...]:
+        """Return opaque generations invalidated by cap/order failures."""
+
+        aborted = tuple(self._aborted_generations.items())
+        self._aborted_generations.clear()
+        self._aborted_generation_fingerprint = 0
+        return aborted
+
+    def _invalidate_descriptor(
+        self,
+        descriptor: _PrefixBreakDescriptor,
+        reason: str,
+    ) -> None:
+        descriptor.invalid = True
+        self._abort_generation(descriptor.generation, reason)
 
     def _record_outcome(
         self,
@@ -202,6 +263,10 @@ class PrefixBreakOutcomeTracker:
         previous = self._outcomes.pop(key, None)
         if previous is not None:
             self._outcome_fingerprint ^= previous[2]
+        else:
+            descriptor = self._descriptors.get(descriptor_id)
+            if descriptor is not None and descriptor.generation == generation:
+                descriptor.pending_outcomes += 1
         outcome_sequence = self._next_outcome_sequence
         self._next_outcome_sequence += 1
         fingerprint = self._fingerprint(
@@ -216,9 +281,28 @@ class PrefixBreakOutcomeTracker:
         self._outcomes[key] = (generation, outcome, fingerprint)
         self._outcome_fingerprint ^= fingerprint
         while len(self._outcomes) > self.max_outcomes:
-            _old_key, old = self._outcomes.popitem(last=False)
+            old_key, old = self._outcomes.popitem(last=False)
             self._outcome_fingerprint ^= old[2]
             self.outcome_evictions += 1
+            old_descriptor = self._descriptors.get(old_key[0])
+            if (
+                old_descriptor is not None
+                and old_descriptor.generation == old[0]
+            ):
+                current_descriptor = (
+                    old_key[0] == descriptor_id
+                    and old_descriptor.generation == generation
+                )
+                if not current_descriptor:
+                    self._remove_descriptor_fingerprint(old_descriptor)
+                old_descriptor.pending_outcomes = max(
+                    0, old_descriptor.pending_outcomes - 1
+                )
+                self._invalidate_descriptor(
+                    old_descriptor, "outcome_capacity_eviction"
+                )
+                if not current_descriptor:
+                    self._add_descriptor_fingerprint(old_descriptor)
 
     def observe_group_result(
         self,
@@ -260,22 +344,25 @@ class PrefixBreakOutcomeTracker:
             logical_position != descriptor.pending_position
             or expected_groups != descriptor.expected_groups
         ):
-            descriptor.invalid = True
+            self._invalidate_descriptor(
+                descriptor, "interleaved_or_geometry_changed"
+            )
             descriptor.pending_position = logical_position
             descriptor.expected_groups = expected_groups
             descriptor.seen_groups = 0
             descriptor.missed = False
         if logical_position != descriptor.next_position:
-            descriptor.invalid = True
+            self._invalidate_descriptor(descriptor, "out_of_order")
         group_bit = 1 << group_index
         if descriptor.seen_groups & group_bit:
-            descriptor.invalid = True
+            self._invalidate_descriptor(descriptor, "duplicate_group")
         descriptor.seen_groups |= group_bit
         descriptor.missed = descriptor.missed or missed
 
         closed = descriptor.seen_groups == (1 << expected_groups) - 1
         outcome = PACE_PREFIX_BREAK_UNKNOWN
         if closed:
+            descriptor.observed_results += 1
             closed_missed = descriptor.missed
             if not descriptor.invalid and closed_missed:
                 outcome = (
@@ -317,6 +404,13 @@ class PrefixBreakOutcomeTracker:
         )
         if record is None:
             self.unknown_results += 1
+            descriptor = self._descriptors.get(descriptor_id)
+            if descriptor is not None and descriptor.generation == generation:
+                self._remove_descriptor_fingerprint(descriptor)
+                self._invalidate_descriptor(
+                    descriptor, "missing_or_evicted_outcome"
+                )
+                self._add_descriptor_fingerprint(descriptor)
             return PACE_PREFIX_BREAK_UNKNOWN
         generation, outcome, fingerprint = record
         self._outcome_fingerprint ^= fingerprint
@@ -324,16 +418,57 @@ class PrefixBreakOutcomeTracker:
         if descriptor is None or descriptor.generation != generation:
             self.unknown_results += 1
             return PACE_PREFIX_BREAK_UNKNOWN
+        self._remove_descriptor_fingerprint(descriptor)
+        descriptor.pending_outcomes = max(0, descriptor.pending_outcomes - 1)
+        self._add_descriptor_fingerprint(descriptor)
+        if descriptor.invalid:
+            self.unknown_results += 1
+            return PACE_PREFIX_BREAK_UNKNOWN
         return outcome
 
-    def finish(self, descriptor_id: Any, *, generation: int) -> None:
+    def finish(
+        self,
+        descriptor_id: Any,
+        *,
+        generation: int,
+        rollback: bool = False,
+    ) -> PrefixBreakFinishResult:
+        """Close one chain and return an explicit commit/abort decision."""
+
+        if not isinstance(rollback, bool):
+            raise ValueError("PACE prefix-break rollback flag must be boolean")
         descriptor = self._descriptors.get(descriptor_id)
         if descriptor is None or descriptor.generation != generation:
-            return
+            self.invalid_finishes += 1
+            return PrefixBreakFinishResult(
+                generation, False, "missing_or_evicted_descriptor", 0
+            )
         self._descriptors.pop(descriptor_id)
         self._remove_descriptor_fingerprint(descriptor)
-        if descriptor.pending_position is not None:
+        incomplete = (
+            descriptor.pending_position is not None
+            or descriptor.pending_outcomes > 0
+        )
+        if incomplete:
             self.incomplete_finishes += 1
+        if rollback:
+            self.rollback_finishes += 1
+            reason = "rollback"
+        elif descriptor.invalid:
+            self.invalid_finishes += 1
+            reason = "tracker_invalid"
+        elif incomplete:
+            reason = "incomplete"
+        else:
+            reason = None
+        if reason is not None:
+            self._abort_generation(generation, reason)
+        return PrefixBreakFinishResult(
+            generation,
+            reason is None,
+            reason,
+            descriptor.observed_results,
+        )
 
     def snapshot(self) -> dict[str, Any]:
         """Return an O(1), identifier-free digest projection."""
@@ -349,9 +484,15 @@ class PrefixBreakOutcomeTracker:
             "descriptor_evictions": self.descriptor_evictions,
             "outcome_evictions": self.outcome_evictions,
             "incomplete_finishes": self.incomplete_finishes,
+            "rollback_finishes": self.rollback_finishes,
+            "invalid_finishes": self.invalid_finishes,
             "unknown_results": self.unknown_results,
+            "pending_abort_count": len(self._aborted_generations),
             "descriptor_fingerprint": f"{self._descriptor_fingerprint:064x}",
             "outcome_fingerprint": f"{self._outcome_fingerprint:064x}",
+            "aborted_generation_fingerprint": (
+                f"{self._aborted_generation_fingerprint:064x}"
+            ),
         }
 
     def clear(self) -> None:
@@ -361,9 +502,13 @@ class PrefixBreakOutcomeTracker:
         self._next_outcome_sequence = 1
         self._descriptor_fingerprint = 0
         self._outcome_fingerprint = 0
+        self._aborted_generations.clear()
+        self._aborted_generation_fingerprint = 0
         self.descriptor_evictions = 0
         self.outcome_evictions = 0
         self.incomplete_finishes = 0
+        self.rollback_finishes = 0
+        self.invalid_finishes = 0
         self.unknown_results = 0
 
 
@@ -388,6 +533,140 @@ def pace_effective_pressure(
     # a small floor.  Recent observed misses carry the useful load/working-set
     # signal and adapt on roughly a twenty-observation horizon.
     return 0.15 * _finite_unit(cpu_pressure) + 0.85 * miss_pressure
+
+
+class PACEPressureEpisodeTracker:
+    """Constant-state low/high episodes derived only from observed pressure."""
+
+    snapshot_version = 1
+
+    def __init__(
+        self,
+        *,
+        high_threshold: float = PACE_LRU_BYPASS_PRESSURE,
+    ) -> None:
+        if (
+            not math.isfinite(high_threshold)
+            or not 0.0 <= high_threshold <= 1.0
+        ):
+            raise ValueError("PACE episode threshold must be finite and in [0, 1]")
+        self.high_threshold = float(high_threshold)
+        self.current_generation = 0
+        self.current_regime: str | None = None
+        self.previous_generation: int | None = None
+        self.previous_regime: str | None = None
+        self.regime_switches = 0
+        self.observation_count = 0
+
+    def observe(self, pressure: float) -> int:
+        bounded = _finite_unit(pressure)
+        regime = "high" if bounded > self.high_threshold else "low"
+        self.observation_count += 1
+        if self.current_regime is None:
+            self.current_generation = 1
+            self.current_regime = regime
+        elif regime != self.current_regime:
+            self.previous_generation = self.current_generation
+            self.previous_regime = self.current_regime
+            self.current_generation += 1
+            self.current_regime = regime
+            self.regime_switches += 1
+        return self.current_generation
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "snapshot_version": self.snapshot_version,
+            "contract": "pace.observed-pressure-episode.v1",
+            "high_threshold": self.high_threshold,
+            "current_generation": self.current_generation,
+            "current_regime": self.current_regime,
+            "previous_generation": self.previous_generation,
+            "previous_regime": self.previous_regime,
+            "regime_switches": self.regime_switches,
+            "observation_count": self.observation_count,
+        }
+
+    @classmethod
+    def from_snapshot(
+        cls,
+        snapshot: Mapping[str, Any],
+    ) -> "PACEPressureEpisodeTracker":
+        expected = {
+            "snapshot_version",
+            "contract",
+            "high_threshold",
+            "current_generation",
+            "current_regime",
+            "previous_generation",
+            "previous_regime",
+            "regime_switches",
+            "observation_count",
+        }
+        if (
+            set(snapshot) != expected
+            or snapshot.get("snapshot_version") != cls.snapshot_version
+            or snapshot.get("contract") != "pace.observed-pressure-episode.v1"
+        ):
+            raise ValueError("PACE pressure episode snapshot identity is invalid")
+        high_threshold = snapshot["high_threshold"]
+        if (
+            isinstance(high_threshold, bool)
+            or not isinstance(high_threshold, (int, float))
+            or not math.isfinite(float(high_threshold))
+            or not 0.0 <= float(high_threshold) <= 1.0
+        ):
+            raise ValueError("PACE pressure episode threshold is invalid")
+        tracker = cls(high_threshold=float(high_threshold))
+
+        def count(name: str, *, optional: bool = False) -> int | None:
+            value = snapshot[name]
+            if optional and value is None:
+                return None
+            if type(value) is not int or value < 0:
+                raise ValueError(f"PACE pressure episode {name} is invalid")
+            return value
+
+        current_generation = count("current_generation")
+        previous_generation = count("previous_generation", optional=True)
+        current_regime = snapshot["current_regime"]
+        previous_regime = snapshot["previous_regime"]
+        if current_regime not in {None, "low", "high"}:
+            raise ValueError("PACE pressure episode current regime is invalid")
+        if previous_regime not in {None, "low", "high"}:
+            raise ValueError("PACE pressure episode previous regime is invalid")
+        if (current_generation == 0) != (current_regime is None):
+            raise ValueError("PACE pressure episode current state is inconsistent")
+        if (previous_generation is None) != (previous_regime is None):
+            raise ValueError("PACE pressure episode previous state is inconsistent")
+        if previous_generation is not None and not (
+            0 < previous_generation < current_generation
+        ):
+            raise ValueError("PACE pressure episode generations are inconsistent")
+        tracker.current_generation = int(current_generation)
+        tracker.current_regime = current_regime
+        tracker.previous_generation = previous_generation
+        tracker.previous_regime = previous_regime
+        tracker.regime_switches = int(count("regime_switches"))
+        tracker.observation_count = int(count("observation_count"))
+        if (
+            tracker.regime_switches > tracker.observation_count
+            or tracker.current_generation != tracker.regime_switches + int(
+                tracker.observation_count > 0
+            )
+            or tracker.current_generation > tracker.observation_count
+            or (tracker.current_generation < 2)
+            != (tracker.previous_generation is None)
+            or (
+                tracker.previous_generation is not None
+                and tracker.previous_generation != tracker.current_generation - 1
+            )
+            or (
+                tracker.previous_regime is not None
+                and tracker.previous_regime == tracker.current_regime
+            )
+        ):
+            raise ValueError("PACE pressure episode counters are inconsistent")
+        return tracker
 
 
 def _normalize(values: Sequence[float]) -> list[float]:
@@ -423,6 +702,342 @@ def _normalize_blame(values: Sequence[float]) -> list[float]:
     if total <= 0.0:
         return [1.0 / len(PACE_EXPERTS) for _expert in PACE_EXPERTS]
     return [value / total for value in bounded]
+
+
+@dataclass(frozen=True)
+class PACEChainCommit:
+    """One bounded learner update emitted only when an opaque chain closes."""
+
+    feedback_class: str
+    pressure: float
+    feedback_weight: float
+    losses: tuple[float, float, float]
+    update_fast: bool
+    update_slow: bool
+    source_count: int
+    eviction_episode_generation: int | None
+
+
+class _PACEChainCredit:
+    __slots__ = (
+        "invalid",
+        "invalid_reason",
+        "true_count",
+        "true_mass",
+        "true_pressure_mass",
+        "true_blame_mass",
+        "true_episode_generation",
+        "false_count",
+        "false_mass",
+        "false_pressure_mass",
+        "false_blame_mass",
+    )
+
+    def __init__(self) -> None:
+        self.invalid = False
+        self.invalid_reason: str | None = None
+        self.true_count = 0
+        self.true_mass = 0.0
+        self.true_pressure_mass = 0.0
+        self.true_blame_mass = [0.0, 0.0, 0.0]
+        self.true_episode_generation: int | None = None
+        self.false_count = 0
+        self.false_mass = 0.0
+        self.false_pressure_mass = 0.0
+        self.false_blame_mass = [0.0, 0.0, 0.0]
+
+
+class PACEChainCreditLedger:
+    """Bounded request-chain credit transactions with identifier-free digest.
+
+    A generation is an opaque monotonic integer allocated by the prefix-break
+    tracker.  Recalled Ghosts stage constant-size sufficient statistics here;
+    no learner state changes until ``finish`` commits the generation.
+    """
+
+    snapshot_version = 1
+
+    def __init__(
+        self,
+        *,
+        max_chains: int = PACE_PREFIX_BREAK_TRACKER_CAP,
+        high_threshold: float = PACE_LRU_BYPASS_PRESSURE,
+    ) -> None:
+        if (
+            type(max_chains) is not int
+            or not 0 < max_chains <= PACE_PREFIX_BREAK_TRACKER_CAP
+        ):
+            raise ValueError("PACE chain credit cap is invalid")
+        if (
+            not math.isfinite(high_threshold)
+            or not 0.0 <= high_threshold <= 1.0
+        ):
+            raise ValueError("PACE chain credit threshold is invalid")
+        self.max_chains = max_chains
+        self.high_threshold = float(high_threshold)
+        self._chains: OrderedDict[int, _PACEChainCredit] = OrderedDict()
+        self._fingerprint = 0
+        self.staged_recalls = 0
+        self.committed_chains = 0
+        self.aborted_chains = 0
+        self.capacity_aborts = 0
+        self.true_updates = 0
+        self.false_updates = 0
+        self.coalesced_false_recalls = 0
+
+    @staticmethod
+    def _strict_generation(value: Any, label: str) -> int:
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"PACE {label} generation must be positive")
+        return value
+
+    @staticmethod
+    def _entry_fingerprint(generation: int, entry: _PACEChainCredit) -> int:
+        payload = (
+            "pace-chain-credit-v1",
+            generation,
+            entry.invalid,
+            entry.invalid_reason,
+            entry.true_count,
+            entry.true_mass,
+            entry.true_pressure_mass,
+            tuple(entry.true_blame_mass),
+            entry.true_episode_generation,
+            entry.false_count,
+            entry.false_mass,
+            entry.false_pressure_mass,
+            tuple(entry.false_blame_mass),
+        )
+        return int.from_bytes(
+            hashlib.sha256(repr(payload).encode("utf-8")).digest(), "big"
+        )
+
+    def _remove_fingerprint(
+        self, generation: int, entry: _PACEChainCredit
+    ) -> None:
+        self._fingerprint ^= self._entry_fingerprint(generation, entry)
+
+    def _add_fingerprint(
+        self, generation: int, entry: _PACEChainCredit
+    ) -> None:
+        self._fingerprint ^= self._entry_fingerprint(generation, entry)
+
+    def _entry(self, generation: int) -> _PACEChainCredit:
+        entry = self._chains.get(generation)
+        if entry is not None:
+            self._chains.move_to_end(generation)
+            return entry
+        while len(self._chains) >= self.max_chains:
+            old_generation, old_entry = self._chains.popitem(last=False)
+            self._remove_fingerprint(old_generation, old_entry)
+            self.capacity_aborts += 1
+            self.aborted_chains += 1
+        entry = _PACEChainCredit()
+        self._chains[generation] = entry
+        self._add_fingerprint(generation, entry)
+        return entry
+
+    def stage(
+        self,
+        generation: int,
+        *,
+        feedback_class: str,
+        feedback_scale: float | None,
+        pressure: float,
+        expert_blame: Mapping[str, float],
+        eviction_episode_generation: int,
+    ) -> None:
+        generation = self._strict_generation(generation, "chain")
+        eviction_episode_generation = self._strict_generation(
+            eviction_episode_generation, "eviction episode"
+        )
+        if feedback_class not in PACE_PREFIX_BREAK_CLASSES:
+            raise ValueError("PACE chain feedback class is invalid")
+        bounded_pressure = _finite_unit(pressure)
+        blame = _normalize_blame(
+            [float(expert_blame.get(expert, 0.0)) for expert in PACE_EXPERTS]
+        )
+        if feedback_class == PACE_PREFIX_BREAK_UNKNOWN:
+            if feedback_scale is not None:
+                raise ValueError("PACE unknown chain feedback must have null scale")
+            scale = 0.0
+        else:
+            if (
+                isinstance(feedback_scale, bool)
+                or not isinstance(feedback_scale, (int, float))
+                or not math.isfinite(float(feedback_scale))
+                or not 0.0 <= float(feedback_scale) <= 1.0
+            ):
+                raise ValueError("PACE chain feedback scale is invalid")
+            scale = float(feedback_scale)
+            if feedback_class == PACE_PREFIX_BREAK_FALSE and scale > 0.25:
+                raise ValueError("PACE false chain feedback exceeds quarter scale")
+
+        entry = self._entry(generation)
+        self._remove_fingerprint(generation, entry)
+        self.staged_recalls += 1
+        if feedback_class == PACE_PREFIX_BREAK_UNKNOWN:
+            entry.invalid = True
+            entry.invalid_reason = "unknown_feedback"
+        elif feedback_class == PACE_PREFIX_BREAK_TRUE:
+            entry.true_count += 1
+            if entry.true_count > 1:
+                entry.invalid = True
+                entry.invalid_reason = "duplicate_true_feedback"
+            if scale > 0.0:
+                entry.true_mass += scale
+                entry.true_pressure_mass += scale * bounded_pressure
+                for index, value in enumerate(blame):
+                    entry.true_blame_mass[index] += scale * value
+                if entry.true_episode_generation is None:
+                    entry.true_episode_generation = eviction_episode_generation
+                elif entry.true_episode_generation != eviction_episode_generation:
+                    entry.invalid = True
+                    entry.invalid_reason = "mixed_true_eviction_episodes"
+        else:
+            entry.false_count += 1
+            if scale > 0.0:
+                entry.false_mass += scale
+                entry.false_pressure_mass += scale * bounded_pressure
+                for index, value in enumerate(blame):
+                    entry.false_blame_mass[index] += scale * value
+        self._add_fingerprint(generation, entry)
+
+    def abort(self, generation: int, reason: str) -> bool:
+        generation = self._strict_generation(generation, "chain")
+        if not isinstance(reason, str) or not reason:
+            raise ValueError("PACE chain abort reason is invalid")
+        entry = self._chains.pop(generation, None)
+        if entry is None:
+            return False
+        self._remove_fingerprint(generation, entry)
+        self.aborted_chains += 1
+        return True
+
+    def contains(self, generation: int) -> bool:
+        """Return whether an opaque generation currently owns staged credit."""
+
+        generation = self._strict_generation(generation, "chain")
+        return generation in self._chains
+
+    @staticmethod
+    def _weighted_blame(
+        blame_mass: Sequence[float], total_mass: float
+    ) -> tuple[float, float, float]:
+        normalized = _normalize_blame(
+            [value / total_mass for value in blame_mass]
+        )
+        return tuple(normalized)  # type: ignore[return-value]
+
+    def finish(
+        self,
+        generation: int,
+        *,
+        commit_allowed: bool,
+        current_episode_generation: int,
+        current_regime: str,
+    ) -> tuple[PACEChainCommit, ...]:
+        generation = self._strict_generation(generation, "chain")
+        current_episode_generation = self._strict_generation(
+            current_episode_generation, "current episode"
+        )
+        if not isinstance(commit_allowed, bool):
+            raise ValueError("PACE chain commit flag must be boolean")
+        if current_regime not in {"low", "high"}:
+            raise ValueError("PACE chain current regime is invalid")
+        entry = self._chains.pop(generation, None)
+        if entry is None:
+            return ()
+        self._remove_fingerprint(generation, entry)
+        if not commit_allowed or entry.invalid:
+            self.aborted_chains += 1
+            return ()
+
+        commits: list[PACEChainCommit] = []
+        if entry.true_mass > 0.0:
+            pressure = entry.true_pressure_mass / entry.true_mass
+            episode = entry.true_episode_generation
+            commits.append(
+                PACEChainCommit(
+                    PACE_PREFIX_BREAK_TRUE,
+                    pressure,
+                    min(1.0, entry.true_mass),
+                    self._weighted_blame(
+                        entry.true_blame_mass, entry.true_mass
+                    ),
+                    bool(
+                        current_regime == "high"
+                        and pressure > self.high_threshold
+                        and episode == current_episode_generation
+                    ),
+                    True,
+                    entry.true_count,
+                    episode,
+                )
+            )
+        if entry.false_mass > 0.0:
+            false_blame = self._weighted_blame(
+                entry.false_blame_mass, entry.false_mass
+            )
+            recency_reuse_total = false_blame[0] + false_blame[1]
+            if recency_reuse_total > 0.0:
+                commits.append(
+                    PACEChainCommit(
+                        PACE_PREFIX_BREAK_FALSE,
+                        entry.false_pressure_mass / entry.false_mass,
+                        min(0.25, entry.false_mass),
+                        (
+                            false_blame[0] / recency_reuse_total,
+                            false_blame[1] / recency_reuse_total,
+                            0.0,
+                        ),
+                        False,
+                        True,
+                        entry.false_count,
+                        None,
+                    )
+                )
+            self.coalesced_false_recalls += max(0, entry.false_count - 1)
+        self.committed_chains += 1
+        self.true_updates += int(any(
+            commit.feedback_class == PACE_PREFIX_BREAK_TRUE
+            for commit in commits
+        ))
+        self.false_updates += int(
+            any(
+                commit.feedback_class == PACE_PREFIX_BREAK_FALSE
+                for commit in commits
+            )
+        )
+        return tuple(commits)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "snapshot_version": self.snapshot_version,
+            "contract": "pace.transactional-chain-credit.v1",
+            "max_chains": self.max_chains,
+            "high_threshold": self.high_threshold,
+            "active_chain_count": len(self._chains),
+            "active_chain_fingerprint": f"{self._fingerprint:064x}",
+            "staged_recalls": self.staged_recalls,
+            "committed_chains": self.committed_chains,
+            "aborted_chains": self.aborted_chains,
+            "capacity_aborts": self.capacity_aborts,
+            "true_updates": self.true_updates,
+            "false_updates": self.false_updates,
+            "coalesced_false_recalls": self.coalesced_false_recalls,
+        }
+
+    def clear(self) -> None:
+        self._chains.clear()
+        self._fingerprint = 0
+        self.staged_recalls = 0
+        self.committed_chains = 0
+        self.aborted_chains = 0
+        self.capacity_aborts = 0
+        self.true_updates = 0
+        self.false_updates = 0
+        self.coalesced_false_recalls = 0
 
 
 def _strict_tier(value: Any, name: str) -> int:
@@ -702,6 +1317,8 @@ class PressureAdaptiveExpertWeights:
         self._fast = {bank: list(prior) for bank, prior in self._priors.items()}
         self._slow = {bank: list(prior) for bank, prior in self._priors.items()}
         self.update_count = 0
+        self.fast_update_count = 0
+        self.slow_update_count = 0
         self._compiled_weights: tuple[PACECompiledWeights, ...] = ()
         self._rebuild_compiled_weights()
 
@@ -817,7 +1434,13 @@ class PressureAdaptiveExpertWeights:
         *,
         pressure: float,
         feedback_weight: float = 1.0,
+        update_fast: bool = True,
+        update_slow: bool = True,
     ) -> bool:
+        if not isinstance(update_fast, bool) or not isinstance(update_slow, bool):
+            raise ValueError("PACE learner routes must be boolean")
+        if not update_fast and not update_slow:
+            return False
         pressure = _finite_unit(pressure)
         feedback_weight = _finite_unit(feedback_weight)
         normalized_losses = [
@@ -830,29 +1453,33 @@ class PressureAdaptiveExpertWeights:
             if strength <= 0.0:
                 continue
             prior = self._priors[bank]
-            self._fast[bank] = self._update_memory(
-                self._fast[bank],
-                prior,
-                normalized_losses,
-                eta=self.fast_eta,
-                share=self.fast_share,
-                bank_strength=strength,
-            )
-            self._slow[bank] = self._update_memory(
-                self._slow[bank],
-                prior,
-                normalized_losses,
-                eta=self.slow_eta,
-                share=self.slow_share,
-                bank_strength=strength,
-            )
+            if update_fast:
+                self._fast[bank] = self._update_memory(
+                    self._fast[bank],
+                    prior,
+                    normalized_losses,
+                    eta=self.fast_eta,
+                    share=self.fast_share,
+                    bank_strength=strength,
+                )
+            if update_slow:
+                self._slow[bank] = self._update_memory(
+                    self._slow[bank],
+                    prior,
+                    normalized_losses,
+                    eta=self.slow_eta,
+                    share=self.slow_share,
+                    bank_strength=strength,
+                )
         self.update_count += 1
+        self.fast_update_count += int(update_fast)
+        self.slow_update_count += int(update_slow)
         self._rebuild_compiled_weights()
         return True
 
     def snapshot(self) -> dict[str, Any]:
         return {
-            "snapshot_version": 2,
+            "snapshot_version": 3,
             "algorithm": "pressure_conditioned_negative_entropy_multiplicative_weights",
             "scoring_contract": PACE_SCORING_CONTRACT,
             "compiled_state_contract": PACE_COMPILED_STATE_CONTRACT,
@@ -869,6 +1496,8 @@ class PressureAdaptiveExpertWeights:
             "fast": {bank: list(values) for bank, values in self._fast.items()},
             "slow": {bank: list(values) for bank, values in self._slow.items()},
             "update_count": self.update_count,
+            "fast_update_count": self.fast_update_count,
+            "slow_update_count": self.slow_update_count,
         }
 
     @classmethod
@@ -879,7 +1508,7 @@ class PressureAdaptiveExpertWeights:
         """Restore an independently captured pre-decision learner state."""
 
         if (
-            snapshot.get("snapshot_version") != 2
+            snapshot.get("snapshot_version") != 3
             or snapshot.get("algorithm")
             != "pressure_conditioned_negative_entropy_multiplicative_weights"
             or snapshot.get("scoring_contract") != PACE_SCORING_CONTRACT
@@ -931,7 +1560,20 @@ class PressureAdaptiveExpertWeights:
             raise ValueError("PACE learner snapshot update count is invalid")
         if update_count < 0:
             raise ValueError("PACE learner snapshot update count is negative")
+        fast_update_count = snapshot.get("fast_update_count")
+        slow_update_count = snapshot.get("slow_update_count")
+        if (
+            type(fast_update_count) is not int
+            or type(slow_update_count) is not int
+            or fast_update_count < 0
+            or slow_update_count < 0
+            or fast_update_count > update_count
+            or slow_update_count > update_count
+        ):
+            raise ValueError("PACE learner route counters are invalid")
         learner.update_count = update_count
+        learner.fast_update_count = fast_update_count
+        learner.slow_update_count = slow_update_count
         learner._rebuild_compiled_weights()
         return learner
 
@@ -975,7 +1617,10 @@ class PACEGhostTracker:
         pressure: float,
         expert_blame: Mapping[str, float],
         observation_step: int,
+        episode_generation: int = 1,
     ) -> None:
+        if type(episode_generation) is not int or episode_generation <= 0:
+            raise ValueError("PACE Ghost episode generation must be positive")
         blame = _normalize_blame(
             [max(0.0, float(expert_blame.get(expert, 0.0))) for expert in PACE_EXPERTS]
         )
@@ -985,6 +1630,7 @@ class PACEGhostTracker:
             "step": max(0, int(observation_step)),
             "pressure": _finite_unit(pressure),
             "expert_blame": dict(zip(PACE_EXPERTS, blame, strict=True)),
+            "episode_generation": episode_generation,
         }
         while len(self.evicted_registry) > self.max_registry:
             self.evicted_registry.popitem(last=False)
@@ -1032,6 +1678,9 @@ class PACEGhostTracker:
             "feedback_scale": self.last_feedback_scale,
             "age_steps": age_steps,
             "censored": feedback_weight == 0.0,
+            "eviction_episode_generation": int(
+                record["episode_generation"]
+            ),
         }
 
     def clear(self) -> None:
@@ -1152,6 +1801,8 @@ def select_required(
 
 __all__ = [
     "PACE_EXPERTS",
+    "PACE_LEGACY_POLICY_ID",
+    "PACE_LEGACY_SCORING_CONTRACT",
     "PACE_POLICY_ID",
     "PACE_COMPILED_STATE_CONTRACT",
     "PACE_PRESSURE_BINS",
@@ -1159,9 +1810,12 @@ __all__ = [
     "PACE_TIER_MAX",
     "PACE_WEIGHT_SCALE",
     "PACECandidate",
+    "PACEChainCommit",
+    "PACEChainCreditLedger",
     "PACECompiledWeights",
     "PACEGhostTracker",
     "PACEProtection",
+    "PACEPressureEpisodeTracker",
     "PACERanking",
     "PressureAdaptiveExpertWeights",
     "PACE_MISS_EWMA_ALPHA",
@@ -1172,6 +1826,7 @@ __all__ = [
     "PACE_PREFIX_BREAK_UNKNOWN",
     "PACE_PREFIX_BREAK_TRACKER_CAP",
     "PrefixBreakOutcomeTracker",
+    "PrefixBreakFinishResult",
     "compile_candidate_protection",
     "compile_recency_tier",
     "pace_effective_pressure",

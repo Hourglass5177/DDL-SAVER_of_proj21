@@ -492,7 +492,20 @@ class SAVERPolicyCoordinator:
                 len(self._pace_prefix_break_generations)
                 > PACE_PREFIX_BREAK_TRACKER_CAP
             ):
-                self._pace_prefix_break_generations.popitem(last=False)
+                _old_request, old_generation = (
+                    self._pace_prefix_break_generations.popitem(last=False)
+                )
+                if isinstance(self.eviction_engine, PACEEvictionEngine):
+                    self.eviction_engine.abort_feedback_chain(
+                        old_generation, "generation_map_capacity_eviction"
+                    )
+            if isinstance(self.eviction_engine, PACEEvictionEngine):
+                for aborted_generation, reason in (
+                    self._pace_prefix_break_tracker.drain_aborted_generations()
+                ):
+                    self.eviction_engine.abort_feedback_chain(
+                        aborted_generation, reason
+                    )
         return created
 
     def has_recompute_profile(self, req_id: str) -> bool:
@@ -516,8 +529,18 @@ class SAVERPolicyCoordinator:
             generation = self._pace_prefix_break_generations.pop(req_id, None)
             if generation is not None:
                 self._pace_prefix_break_tracker.finish(
-                    req_id, generation=generation
+                    req_id, generation=generation, rollback=True
                 )
+                if isinstance(self.eviction_engine, PACEEvictionEngine):
+                    self.eviction_engine.abort_feedback_chain(
+                        generation, "request_start_rollback"
+                    )
+                    for aborted_generation, reason in (
+                        self._pace_prefix_break_tracker.drain_aborted_generations()
+                    ):
+                        self.eviction_engine.abort_feedback_chain(
+                            aborted_generation, reason
+                        )
         if not profile_existed:
             self._recompute_profiles.pop(req_id, None)
 
@@ -701,7 +724,11 @@ class SAVERPolicyCoordinator:
             feedback_ready
             and feedback_key in self.eviction_engine.ghosts.evicted_registry
         )
-        before = self._weight_snapshot() if might_be_ghost else None
+        before = (
+            self._weight_snapshot()
+            if might_be_ghost and not pace_engine
+            else None
+        )
         state.access_count += 1
         state.last_access_step = self._step
         ghost_hit = False
@@ -718,10 +745,19 @@ class SAVERPolicyCoordinator:
                     )
                 )
             feedback_metadata = (
-                {"prefix_break_recall": prefix_break_recall}
+                {
+                    "prefix_break_recall": prefix_break_recall,
+                    "pace_chain_generation": (
+                        self._pace_prefix_break_generations.get(
+                            request_id, -1
+                        )
+                    ),
+                }
                 if pace_engine
                 else self._meta(state)
             )
+            if pace_engine:
+                self.eviction_engine.observe_pressure(self._pace_pressure())
             if self.ghost_clock_mode == "local_access":
                 ghost_hit = self.eviction_engine.on_access(
                     feedback_key, feedback_metadata
@@ -767,7 +803,11 @@ class SAVERPolicyCoordinator:
             ),
             ghost_feedback_weight=ghost_feedback_weight,
         )
-        after = self._weight_snapshot() if ghost_hit else None
+        after = (
+            self._weight_snapshot()
+            if ghost_hit and not pace_engine
+            else None
+        )
         feedback_fields: dict[str, Any] = {
             "key_id": self.key_text(key),
             "policy_mode": self.policy_mode,
@@ -790,7 +830,7 @@ class SAVERPolicyCoordinator:
                 prefix_break_feedback_scale
             )
         self._record("policy_feedback", **feedback_fields)
-        if ghost_hit and before != after:
+        if ghost_hit and not pace_engine and before != after:
             weight_fields: dict[str, Any] = {
                 "key_id": self.key_text(key),
                 "policy_mode": self.policy_mode,
@@ -867,9 +907,37 @@ class SAVERPolicyCoordinator:
         self._pace_cpu_sampled_contents.pop(req_id, None)
         generation = self._pace_prefix_break_generations.pop(req_id, None)
         if generation is not None:
-            self._pace_prefix_break_tracker.finish(
+            finish_result = self._pace_prefix_break_tracker.finish(
                 req_id, generation=generation
             )
+            if isinstance(self.eviction_engine, PACEEvictionEngine):
+                chain_present = self.eviction_engine.has_feedback_chain(
+                    generation
+                )
+                before = self._weight_snapshot() if chain_present else None
+                commits = self.eviction_engine.finish_feedback_chain(
+                    generation,
+                    commit_allowed=finish_result.commit,
+                    current_pressure=self._pace_pressure(),
+                )
+                if commits:
+                    after = self._weight_snapshot()
+                    self._record(
+                        "policy_weight_update",
+                        request_id=req_id,
+                        policy_mode=self.policy_mode,
+                        ghost_feedback_scope="logical_content_chain",
+                        chain_generation=generation,
+                        transaction_commits=list(commits),
+                        old_weights=before,
+                        new_weights=after,
+                    )
+                for aborted_generation, reason in (
+                    self._pace_prefix_break_tracker.drain_aborted_generations()
+                ):
+                    self.eviction_engine.abort_feedback_chain(
+                        aborted_generation, reason
+                    )
         self._recompute_profiles.pop(req_id, None)
         if self.learning_enabled:
             for key in finished_keys:
@@ -1758,6 +1826,11 @@ class SAVERPolicyCoordinator:
                         "weights": pace["weights"],
                         "compiled_weights": pace["compiled_weights"],
                         "learner": pace["learner"],
+                        "pressure_episode": pace["pressure_episode"],
+                        "chain_credit": pace["chain_credit"],
+                        "last_applied_prefix_break_feedback": pace[
+                            "last_applied_prefix_break_feedback"
+                        ],
                         "lru_bypass_pressure": pace["lru_bypass_pressure"],
                         "pressure_components": {
                             "cpu_pressure": self._cpu_pressure,

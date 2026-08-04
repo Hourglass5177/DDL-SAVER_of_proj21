@@ -18,7 +18,6 @@ from experiments.policy_replay.artifacts import (
 from experiments.policy_replay.__main__ import build_parser as build_policy_replay_parser
 from experiments.policy_replay.contracts import (
     ContractError,
-    PACE_FEEDBACK_LEDGER_SCHEMA_VERSION,
     jsonl_bytes,
     sha256_bytes,
     sha256_json,
@@ -28,7 +27,6 @@ from experiments.policy_replay.contracts import (
     validate_decision_trace,
     validate_native_reference_snapshot,
     validate_oracle_sidecar,
-    validate_pace_feedback_ledger,
     validate_physical_reconciliation,
     validate_policy_comparison,
     validate_policy_alpha_selection,
@@ -107,7 +105,9 @@ from src.saver.scoring.pace_learner import (
     PACE_SCORING_CONTRACT,
     PACE_TIER_MAX,
     PACECandidate,
+    PACEChainCreditLedger,
     PACEGhostTracker,
+    PACEPressureEpisodeTracker,
     PACEProtection,
     PrefixBreakOutcomeTracker,
     PressureAdaptiveExpertWeights,
@@ -1073,6 +1073,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         "ghost-pace.v2",
         "ghost-pace.v3",
         "ghost-pace.v4",
+        "ghost-pace.v5",
         "pace",
     ):
         parsed_replay = build_policy_replay_parser().parse_args(
@@ -1251,7 +1252,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     learner_updates = replay_pace._learner.update_count
     learner_state_before = replay_pace._learner_state_sha256
     replay_pace.on_access(
-        PolicyAccessEvent(3, 3, "body", 2048, 16, (0,), 64)
+        PolicyAccessEvent(3, 3, "body", 2048, 16, (0,), 64, 1)
     )
     assert list(replay_pace._ghosts.evicted_registry) == ["body"]
     assert replay_pace._learner.update_count == learner_updates
@@ -1266,6 +1267,8 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     )
     assert replay_pace._ghosts.evicted_registry == {}
     assert replay_pace._ghost_fingerprint == 0
+    assert replay_pace._learner.update_count == learner_updates
+    replay_pace.finish_chain(1, event_seq=3, commit_allowed=True)
     assert replay_pace._learner.update_count == learner_updates + 1
     assert replay_pace._learner_state_sha256 != learner_state_before
 
@@ -1274,6 +1277,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         pressure=1.0,
         expert_blame={"prefix_frontier": 1.0},
         observation_step=4,
+        episode_generation=replay_pace._pressure_episodes.current_generation,
     )
     replay_pace.on_access(
         PolicyAccessEvent(4, 4, "failed-ready", 0, 16, (0,), 64)
@@ -1391,6 +1395,11 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
                 "weights": native_pace["weights"],
                 "compiled_weights": native_pace["compiled_weights"],
                 "learner": native_pace["learner"],
+                "pressure_episode": native_pace["pressure_episode"],
+                "chain_credit": native_pace["chain_credit"],
+                "last_applied_prefix_break_feedback": native_pace[
+                    "last_applied_prefix_break_feedback"
+                ],
                 "lru_bypass_pressure": native_pace[
                     "lru_bypass_pressure"
                 ],
@@ -3264,8 +3273,8 @@ def test_ghost_pace_digest_binds_pending_access_and_projection_blame(
     )
 
 
-def test_ghost_pace_v4_long_context_frontier_and_compiled_identity():
-    assert PACE_SCORING_CONTRACT.endswith(".v5")
+def test_ghost_pace_v5_long_context_frontier_and_compiled_identity():
+    assert PACE_SCORING_CONTRACT.endswith(".v6")
     assert PACE_COMPILED_STATE_CONTRACT.endswith(".v2")
     token_starts = (0, 256, 1408, 4096)
     frontier_tiers = [
@@ -3297,7 +3306,7 @@ def test_ghost_pace_v4_long_context_frontier_and_compiled_identity():
         PACEEvictionEngine.from_snapshot(old_engine_snapshot)
 
 
-def test_ghost_pace_v4_production_and_replay_evict_older_low_reuse_tail():
+def test_ghost_pace_v5_production_and_replay_evict_older_low_reuse_tail():
     replay_policy = GhostPACEPolicy(diagnostic=True)
     events = [
         PolicyAccessEvent(0, 0, "older-tail", 4096, 16, (0,), 64),
@@ -3355,7 +3364,7 @@ def test_ghost_pace_v4_production_and_replay_evict_older_low_reuse_tail():
     )
     replay_decision = replay_policy.select_victims(context)
     assert replay_decision.logical_content_ids == ("older-tail",)
-    assert "v4" in replay_decision.reason
+    assert "v5" in replay_decision.reason
     assert replay_policy.policy_id == PACE_POLICY_ID
     assert replay_decision.policy_state_digest is not None
 
@@ -3465,7 +3474,12 @@ def test_ghost_pace_history_eviction_marks_position_unknown():
 
 
 def test_historical_ghost_pace_identities_are_not_source_reconstructible():
-    for policy_id in ("ghost-pace.v1", "ghost-pace.v2", "ghost-pace.v3"):
+    for policy_id in (
+        "ghost-pace.v1",
+        "ghost-pace.v2",
+        "ghost-pace.v3",
+        "ghost-pace.v4",
+    ):
         with pytest.raises(
             ReplayError,
             match="historical read-only and cannot be constructed",
@@ -3486,9 +3500,9 @@ def test_historical_ghost_pace_identities_are_not_source_reconstructible():
 
     assert create_policy("ghost-pace").policy_id == PACE_POLICY_ID
     assert create_policy("pace").policy_id == PACE_POLICY_ID
-    assert create_policy("ghost-pace.v4").policy_id == PACE_POLICY_ID
+    assert create_policy("ghost-pace.v5").policy_id == PACE_POLICY_ID
     with pytest.raises(ReplayError, match="does not accept a cost profile"):
-        create_policy("ghost-pace.v4", cost_profile={"forged": True})
+        create_policy("ghost-pace.v5", cost_profile={"forged": True})
 
 
 def test_prefix_break_tracker_is_bounded_three_state_and_request_id_free():
@@ -3552,6 +3566,10 @@ def test_prefix_break_tracker_is_bounded_three_state_and_request_id_free():
     ) == (
         PACE_PREFIX_BREAK_FALSE
     )
+    finish = tracker.finish("request-a", generation=generation)
+    assert finish.commit is True
+    assert finish.abort_reason is None
+    assert finish.observed_results == 2
 
     hit_only = PrefixBreakOutcomeTracker(max_descriptors=2, max_outcomes=2)
     hit_generation = hit_only.start("hit")
@@ -3594,7 +3612,11 @@ def test_prefix_break_tracker_is_bounded_three_state_and_request_id_free():
         expected_groups=2,
         missed=True,
     )[0] is False
-    incomplete.finish("incomplete", generation=incomplete_generation)
+    incomplete_finish = incomplete.finish(
+        "incomplete", generation=incomplete_generation
+    )
+    assert incomplete_finish.commit is False
+    assert incomplete_finish.abort_reason == "incomplete"
     assert incomplete.snapshot()["incomplete_finishes"] == 1
     assert incomplete.observe_group_result(
         "incomplete",
@@ -3656,10 +3678,154 @@ def test_prefix_break_tracker_is_bounded_three_state_and_request_id_free():
     )
 
 
+def test_pace_v5_chain_credit_is_atomic_coalesced_and_phase_scoped():
+    episodes = PACEPressureEpisodeTracker(high_threshold=0.2)
+    high_episode = episodes.observe(1.0)
+    assert high_episode == 1
+    assert episodes.current_regime == "high"
+    assert PACEPressureEpisodeTracker.from_snapshot(
+        episodes.snapshot()
+    ).snapshot() == episodes.snapshot()
+    invalid_episode = dict(episodes.snapshot())
+    invalid_episode["high_threshold"] = True
+    with pytest.raises(ValueError, match="threshold"):
+        PACEPressureEpisodeTracker.from_snapshot(invalid_episode)
+
+    ledger = PACEChainCreditLedger(max_chains=4, high_threshold=0.2)
+    true_blame = {
+        "recency": 0.1,
+        "reuse_density": 0.2,
+        "prefix_frontier": 0.7,
+    }
+    false_blame = {
+        "recency": 0.6,
+        "reuse_density": 0.3,
+        "prefix_frontier": 0.1,
+    }
+    ledger.stage(
+        1,
+        feedback_class=PACE_PREFIX_BREAK_TRUE,
+        feedback_scale=0.8,
+        pressure=1.0,
+        expert_blame=true_blame,
+        eviction_episode_generation=high_episode,
+    )
+    for _ in range(3):
+        ledger.stage(
+            1,
+            feedback_class=PACE_PREFIX_BREAK_FALSE,
+            feedback_scale=0.25,
+            pressure=1.0,
+            expert_blame=false_blame,
+            eviction_episode_generation=high_episode,
+        )
+    staged = ledger.snapshot()
+    assert staged["active_chain_count"] == 1
+    assert staged["staged_recalls"] == 4
+
+    commits = ledger.finish(
+        1,
+        commit_allowed=True,
+        current_episode_generation=high_episode,
+        current_regime="high",
+    )
+    assert [commit.feedback_class for commit in commits] == [
+        PACE_PREFIX_BREAK_TRUE,
+        PACE_PREFIX_BREAK_FALSE,
+    ]
+    true_commit, false_commit = commits
+    assert true_commit.feedback_weight == pytest.approx(0.8)
+    assert true_commit.update_fast is True
+    assert true_commit.update_slow is True
+    assert false_commit.feedback_weight == pytest.approx(0.25)
+    assert false_commit.update_fast is False
+    assert false_commit.update_slow is True
+    assert false_commit.source_count == 3
+    assert false_commit.losses[2] == 0.0
+    assert ledger.snapshot()["coalesced_false_recalls"] == 2
+
+    ledger.stage(
+        2,
+        feedback_class=PACE_PREFIX_BREAK_TRUE,
+        feedback_scale=1.0,
+        pressure=1.0,
+        expert_blame=true_blame,
+        eviction_episode_generation=high_episode,
+    )
+    low_episode = episodes.observe(0.0)
+    shifted = ledger.finish(
+        2,
+        commit_allowed=True,
+        current_episode_generation=low_episode,
+        current_regime="low",
+    )
+    assert len(shifted) == 1
+    assert shifted[0].update_fast is False
+    assert shifted[0].update_slow is True
+
+    ledger.stage(
+        3,
+        feedback_class=PACE_PREFIX_BREAK_UNKNOWN,
+        feedback_scale=None,
+        pressure=0.0,
+        expert_blame=true_blame,
+        eviction_episode_generation=low_episode,
+    )
+    assert ledger.finish(
+        3,
+        commit_allowed=True,
+        current_episode_generation=low_episode,
+        current_regime="low",
+    ) == ()
+    assert ledger.snapshot()["aborted_chains"] == 1
+
+
+def test_ghost_pace_v5_replay_commits_credit_only_at_request_finish():
+    rows = [
+        {
+            "schema_version": "saver.policy-access-stream.v1",
+            "event_seq": event_seq,
+            "request_id": f"request-{event_seq}",
+            "arrival_offset_us": event_seq,
+            "logical_content_id": content_id,
+            "token_start": 0,
+            "token_count": 16,
+            "expected_group_indices": [0],
+            "logical_bytes": 64,
+            "access_kind": "request_logical_block",
+            "metadata": {},
+        }
+        for event_seq, content_id in enumerate(("a", "b", "a", "c"))
+    ]
+    policy = GhostPACEPolicy(diagnostic=True)
+    result = replay_access_stream(
+        rows,
+        policy=policy,
+        config=ReplayConfig(
+            capacity_bytes=64,
+            mode=PRODUCTION_BOUNDED,
+            diagnostic=True,
+        ),
+    )
+    assert policy._learner.update_count == 1
+    assert policy._learner.fast_update_count == 1
+    assert policy._learner.slow_update_count == 1
+    chain = policy._chain_credit.snapshot()
+    assert chain["active_chain_count"] == 0
+    assert chain["committed_chains"] == 1
+    assert chain["true_updates"] == 1
+    final_decision = result.decision_rows[-1]
+    assert final_decision["event_seq"] == 3
+    assert final_decision["last_applied_prefix_break_feedback"] == {
+        "feedback_class": PACE_PREFIX_BREAK_TRUE,
+        "feedback_scale": pytest.approx(2 ** (-1 / 64)),
+    }
+
+
 def test_pace_prefix_break_scale_and_physical_transaction_fail_closed():
     engine = PACEEvictionEngine()
 
-    def commit_and_recall(key, feedback_class, step):
+    def commit_and_recall(key, feedback_class, step, generation):
         candidates = [
             (
                 key,
@@ -3683,19 +3849,28 @@ def test_pace_prefix_break_scale_and_physical_transaction_fail_closed():
         before = engine.learner.update_count
         assert engine.on_access(
             key,
-            {"prefix_break_recall": feedback_class},
+            {
+                "prefix_break_recall": feedback_class,
+                "pace_chain_generation": generation,
+            },
             current_step=step + 1,
+        )
+        assert engine.learner.update_count == before
+        engine.finish_feedback_chain(
+            generation,
+            commit_allowed=True,
+            current_pressure=1.0,
         )
         return before
 
-    before = commit_and_recall("first-break", PACE_PREFIX_BREAK_TRUE, 10)
+    before = commit_and_recall("first-break", PACE_PREFIX_BREAK_TRUE, 10, 1)
     true_scale = engine.ghosts.last_feedback_scale
     assert engine.learner.update_count == before + 1
-    before = commit_and_recall("post-break", PACE_PREFIX_BREAK_FALSE, 20)
+    before = commit_and_recall("post-break", PACE_PREFIX_BREAK_FALSE, 20, 2)
     false_scale = engine.ghosts.last_feedback_scale
     assert engine.learner.update_count == before + 1
     assert false_scale == pytest.approx(0.25 * true_scale)
-    before = commit_and_recall("unknown", PACE_PREFIX_BREAK_UNKNOWN, 30)
+    before = commit_and_recall("unknown", PACE_PREFIX_BREAK_UNKNOWN, 30, 3)
     assert engine.learner.update_count == before
     assert engine.ghosts.last_feedback_scale is None
     assert "unknown" not in engine.ghosts.evicted_registry
@@ -3716,7 +3891,7 @@ def test_pace_prefix_break_scale_and_physical_transaction_fail_closed():
     assert "not-applied" not in engine.ghosts.evicted_registry
 
 
-def test_ghost_pace_v4_diagnostic_has_complete_64_candidate_table_only():
+def test_ghost_pace_v5_diagnostic_has_complete_64_candidate_table_only():
     rows = [
         {
             "schema_version": "saver.policy-access-stream.v1",
@@ -3847,233 +4022,11 @@ def test_ghost_pace_v4_diagnostic_has_complete_64_candidate_table_only():
         )
 
 
-def test_ghost_pace_v4_feedback_ledger_is_bounded_closed_and_semantic_only():
-    event_specs = (
-        ("r0", "a", 0),
-        ("r1", "b", 0),
-        ("r2", "a", 0),
-        ("r3", "c", 0),
-        ("r3", "b", 16),
-        ("r4", "a", 16),
-        ("r5", "d", 0),
-        ("r6", "e", 0),
-        ("r7", "c", 16),
-    )
-    rows = [
-        {
-            "schema_version": "saver.policy-access-stream.v1",
-            "event_seq": event_seq,
-            "request_id": request_id,
-            "arrival_offset_us": event_seq,
-            "logical_content_id": content_id,
-            "token_start": token_start,
-            "token_count": 16,
-            "expected_group_indices": [0],
-            "logical_bytes": 64,
-            "access_kind": "request_logical_block",
-            "metadata": {},
-        }
-        for event_seq, (request_id, content_id, token_start) in enumerate(
-            event_specs
-        )
-    ]
-
-    disabled_policy = GhostPACEPolicy()
-    enabled_policy = create_policy("ghost-pace.v4", feedback_ledger=True)
-    assert enabled_policy.policy_config["feedback_ledger"] is True
-    for policy in (disabled_policy, enabled_policy):
-        policy._ghosts = PACEGhostTracker(
-            feedback_half_life_steps=1.0,
-            min_feedback_weight=0.1,
-        )
-    disabled = replay_access_stream(
-        rows,
-        policy=disabled_policy,
-        config=ReplayConfig(capacity_bytes=64),
-    )
-    enabled = replay_access_stream(
-        rows,
-        policy=enabled_policy,
-        config=ReplayConfig(capacity_bytes=64, feedback_ledger=True),
-    )
-    assert disabled.feedback_rows == ()
-    assert disabled.feedback_summary is None
-    assert disabled_policy.drain_feedback_row() is None
-    assert disabled.summary["decision_semantic_sha256"] == enabled.summary[
-        "decision_semantic_sha256"
-    ]
-
-    def semantic_rows(result):
-        return [
-            {
-                key: value
-                for key, value in row.items()
-                if key not in {"decision_cpu_ns", "timing_ns"}
-            }
-            for row in result.decision_rows
-        ]
-
-    assert semantic_rows(disabled) == semantic_rows(enabled)
-    assert [row["feedback_class"] for row in enabled.feedback_rows] == [
-        PACE_PREFIX_BREAK_TRUE,
-        PACE_PREFIX_BREAK_FALSE,
-        PACE_PREFIX_BREAK_UNKNOWN,
-        PACE_PREFIX_BREAK_UNKNOWN,
-    ]
-    assert [row["censored"] for row in enabled.feedback_rows] == [
-        False,
-        False,
-        False,
-        True,
-    ]
-    assert [row["learner_updated"] for row in enabled.feedback_rows] == [
-        True,
-        True,
-        False,
-        False,
-    ]
-    true_row, false_row, unknown_row, censored_row = enabled.feedback_rows
-    assert true_row["feedback_class_scale"] == 1.0
-    assert true_row["feedback_scale"] == pytest.approx(
-        true_row["feedback_weight"]
-    )
-    assert false_row["feedback_class_scale"] == 0.25
-    assert false_row["feedback_scale"] == pytest.approx(
-        0.25 * false_row["feedback_weight"]
-    )
-    assert unknown_row["feedback_class_scale"] is None
-    assert unknown_row["feedback_scale"] is None
-    assert censored_row["feedback_weight"] == 0.0
-    assert all(
-        row["schema_version"] == PACE_FEEDBACK_LEDGER_SCHEMA_VERSION
-        and not {
-            "request_id",
-            "phase",
-            "scenario",
-            "future_use_count",
-        }
-        & set(row)
-        for row in enabled.feedback_rows
-    )
-    validate_pace_feedback_ledger(
-        enabled.feedback_rows,
-        enabled.feedback_summary,
-    )
-    assert enabled.feedback_summary == {
-        "final_registry_entries": 4,
-        "total_evictions": 8,
-        "total_recalls": 4,
-        "true_recalls": 1,
-        "false_recalls": 1,
-        "unknown_recalls": 2,
-        "censored_recalls": 1,
-        "registry_overflow_evictions": 0,
-        "overwritten_evictions": 0,
-        "ledger_rows": 4,
-        "learner_updates": 2,
-    }
-
-    relabelled_rows = copy.deepcopy(rows)
-    for row in relabelled_rows:
-        row["metadata"] = {
-            "phase": "forbidden-policy-label",
-            "scenario": "forbidden-policy-label",
-        }
-    relabelled_policy = GhostPACEPolicy(feedback_ledger=True)
-    relabelled_policy._ghosts = PACEGhostTracker(
-        feedback_half_life_steps=1.0,
-        min_feedback_weight=0.1,
-    )
-    relabelled = replay_access_stream(
-        relabelled_rows,
-        policy=relabelled_policy,
-        config=ReplayConfig(capacity_bytes=64, feedback_ledger=True),
-    )
-    assert relabelled.feedback_rows == enabled.feedback_rows
-
-    malformed = copy.deepcopy(list(enabled.feedback_rows))
-    malformed[0]["request_id"] = "leak"
-    with pytest.raises(ContractError, match="unsupported fields"):
-        validate_pace_feedback_ledger(
-            malformed,
-            enabled.feedback_summary,
-        )
-    malformed = copy.deepcopy(list(enabled.feedback_rows))
-    malformed[0]["age_steps"] += 1
-    with pytest.raises(ContractError, match="age_steps"):
-        validate_pace_feedback_ledger(
-            malformed,
-            enabled.feedback_summary,
-        )
-    malformed = copy.deepcopy(list(enabled.feedback_rows))
-    malformed[0]["expert_blame"]["recency"] = 0.0
-    with pytest.raises(ContractError, match="sum to one"):
-        validate_pace_feedback_ledger(
-            malformed,
-            enabled.feedback_summary,
-        )
-    malformed_summary = dict(enabled.feedback_summary)
-    malformed_summary["total_evictions"] += 1
-    with pytest.raises(ContractError, match="eviction registry"):
-        validate_pace_feedback_ledger(
-            enabled.feedback_rows,
-            malformed_summary,
-        )
-    with pytest.raises(ReplayError, match="feedback_ledger must be boolean"):
-        ReplayConfig(capacity_bytes=64, feedback_ledger=1)
-    with pytest.raises(ReplayError, match="wiring is inconsistent"):
-        replay_access_stream(
-            rows,
-            policy=GhostPACEPolicy(feedback_ledger=True),
-            config=ReplayConfig(capacity_bytes=64),
-        )
-    with pytest.raises(ReplayError, match="only by Ghost-PACE"):
-        replay_access_stream(
-            rows,
-            policy=LRUPolicy(),
-            config=ReplayConfig(capacity_bytes=64, feedback_ledger=True),
-        )
-
-    bounded = GhostPACEPolicy(feedback_ledger=True)
-    bounded._ghosts = PACEGhostTracker(max_registry=2)
-    blame = {"recency": 1.0}
-    bounded._record_ghost(
-        "a", pressure=0.5, expert_blame=blame, observation_step=0
-    )
-    bounded._record_ghost(
-        "a", pressure=0.5, expert_blame=blame, observation_step=1
-    )
-    bounded._record_ghost(
-        "b", pressure=0.5, expert_blame=blame, observation_step=2
-    )
-    bounded._record_ghost(
-        "c", pressure=0.5, expert_blame=blame, observation_step=3
-    )
-    bounded._apply_ghost_recall(
-        "c", event_seq=10, prefix_break_recall=PACE_PREFIX_BREAK_TRUE
-    )
-    assert isinstance(bounded._pending_feedback_row, dict)
-    with pytest.raises(ReplayError, match="must be drained"):
-        bounded._apply_ghost_recall(
-            "b", event_seq=11, prefix_break_recall=PACE_PREFIX_BREAK_TRUE
-        )
-    assert "b" in bounded._ghosts.evicted_registry
-    bounded_rows = [dict(bounded.drain_feedback_row())]
-    bounded._apply_ghost_recall(
-        "b", event_seq=11, prefix_break_recall=PACE_PREFIX_BREAK_TRUE
-    )
-    bounded_rows.append(dict(bounded.drain_feedback_row()))
-    assert bounded._pending_feedback_row is None
-    bounded_summary = dict(bounded.feedback_summary())
-    validate_pace_feedback_ledger(bounded_rows, bounded_summary)
-    assert bounded_summary["overwritten_evictions"] == 1
-    assert bounded_summary["registry_overflow_evictions"] == 1
-    assert bounded_summary["total_evictions"] == (
-        bounded_summary["total_recalls"]
-        + bounded_summary["registry_overflow_evictions"]
-        + bounded_summary["overwritten_evictions"]
-        + bounded_summary["final_registry_entries"]
-    )
+def test_ghost_pace_v4_feedback_ledger_is_frozen_and_v5_rejects_it():
+    with pytest.raises(ReplayError, match="frozen historical evidence"):
+        create_policy("ghost-pace.v4", feedback_ledger=True)
+    with pytest.raises(ReplayError, match="frozen with ghost-pace.v4"):
+        create_policy("ghost-pace.v5", feedback_ledger=True)
 
 
 def test_policy_history_is_bounded_resettable_and_not_double_counted():

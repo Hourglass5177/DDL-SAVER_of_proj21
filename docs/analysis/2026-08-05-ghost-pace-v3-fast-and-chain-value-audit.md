@@ -177,12 +177,22 @@ access与两份decision trace重建resident状态，没有生成新decision，�
 | D121 | Luna-max只读信号审计超过预期窗口 | 主Agent没有重复其任务；发出立即checkpoint后直接采信最终闭合结论并关闭Agent，未发生模型降级或文件/run改变 |
 | D122 | v4工件未导出true/false/unknown、age/decay、overwrite/overflow/censor及实际update账本 | 无法量化信号稀疏和延迟，相关占比保持`N/A`；不得从总命中反推，也不为补账本重复v4固定点 |
 | D123 | tester静态审计发现ambiguous miss虽返回unknown，后续链状态仍可能推进为false | 这是潜在污染路径，尚无本次Fast因果证据；后续ledger必须显式检查`unknown→false`，不能写成已证根因 |
+| D124 | Sol-xhigh architect长时间未给出checkpoint或验证，却留下仅core primitive的部分补丁 | 委派证据判无效并关闭；主Agent逐文件接管、补齐adapter/测试/合同，不把该Agent声称为完成者 |
+| D125 | v4 replay没有请求结束策略hook；第一版v5若只在recall更新便无法实现unknown整链回滚 | 增加opaque `finish_chain`边界；内置非PACE策略保持optional no-op，避免破坏既有replay |
+| D126 | 第一版v5把`finish_chain`误插入`on_feedback`中部，静态编译因名字仅在运行时解析而未报错 | 主Agent代码审阅发现后立即重排；聚焦运行前已修复，未产生性能工件 |
+| D127 | 无有效generation的unknown Ghost recall被严格校验抛异常，可能把缺失事务句柄升级为数据面失败 | unknown仍消费Ghost但不stage/更新；只有true/false缺generation才fail closed，聚焦测试覆盖 |
+| D128 | production native snapshot/reproducer首版漏带v5 pressure episode和chain-credit摘要 | reference reproduction聚焦测试失败后补齐生产快照、重建adapter和手写fixture，原失败范围一次通过 |
+| D129 | request-start rollback排空tracker abort队列时只处理当前generation，可能静默丢掉其他cap/order abort | 改为逐项转发所有opaque abort到engine；不触碰请求ID或数据面所有权 |
+| D130 | PACE recall热路径仍采集立即更新前后weights，但v5只在finish更新，形成无效Python开销 | PACE路径移除两次快照，旧`saver`即时Ghost遥测保持不变 |
+| D131 | v4 feedback-ledger schema把recall等同learner update，不能表示v5 finish-time聚合提交 | v4账本冻结为历史证据；v5 factory拒绝该开关，不能用旧schema伪装新算法诊断 |
+| D132 | 本机首次聚焦命令误用base Python，环境没有pytest | 命令未收集测试、不算失败样本；定位既有`proj21-vllm`环境后只认其结果，未重复性能run |
+| D133 | replay在invalid request finish后未排空tracker abort摘要，下一decision会与生产侧看到不同事务状态 | finish后排空opaque abort并对其他generation调用同一fail-closed hook；顺序replay不读取request ID |
 
 独立Luna-max复算使用三份紧凑JSON，所有token/rate、phase/scenario和request闭包均通过；这些副本
 本身不含commit、完整argv或环境，只通过SHA与云端全量工件关联，不能单独替代上述Material
 Passport。`fast-stop-adjudication.json` SHA为
 `0908598864f92a9daa5f0356f1407b4fe54320d44d7de5bc766a016c5a441cf8`，明确记录连续prefix最小
-收益失败、净节省失败、停止已执行和所有未授权项。D87–D123均不是重复性能run，不与有效样本
+收益失败、净节省失败、停止已执行和所有未授权项。D87–D133均不是重复性能run，不与有效样本
 合并。
 
 ## 7. 下一轮改革约束

@@ -64,7 +64,9 @@ class AccessEvent:
             metadata=dict(row["metadata"]),
         )
 
-    def policy_visible(self) -> "PolicyAccessEvent":
+    def policy_visible(
+        self, *, chain_generation: int | None = None
+    ) -> "PolicyAccessEvent":
         """Return the deliberately smaller online-policy input surface.
 
         Scenario, state, session, tenant and prefix-lineage labels remain in
@@ -79,12 +81,13 @@ class AccessEvent:
             token_count=self.token_count,
             expected_group_indices=self.expected_group_indices,
             logical_bytes=self.logical_bytes,
+            chain_generation=chain_generation,
         )
 
 
 @dataclass(frozen=True)
 class PolicyAccessEvent:
-    """Safe event passed to policy adapters; it intentionally has no metadata."""
+    """Safe event with no labels and only an opaque chain generation."""
 
     event_seq: int
     arrival_offset_us: int
@@ -93,6 +96,14 @@ class PolicyAccessEvent:
     token_count: int
     expected_group_indices: tuple[int, ...]
     logical_bytes: int
+    chain_generation: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.chain_generation is not None and (
+            type(self.chain_generation) is not int
+            or self.chain_generation <= 0
+        ):
+            raise ReplayError("policy chain generation must be positive")
 
 
 @dataclass(frozen=True)
@@ -243,6 +254,14 @@ class EvictionPolicy(Protocol):
 
     def on_feedback(self, feedback: ReplayFeedback) -> None: ...
 
+    def finish_chain(
+        self,
+        generation: int,
+        *,
+        event_seq: int,
+        commit_allowed: bool,
+    ) -> None: ...
+
 
 class _BasePolicy:
     is_oracle_policy = False
@@ -253,6 +272,15 @@ class _BasePolicy:
 
     def on_feedback(self, feedback: ReplayFeedback) -> None:
         del feedback
+
+    def finish_chain(
+        self,
+        generation: int,
+        *,
+        event_seq: int,
+        commit_allowed: bool,
+    ) -> None:
+        del generation, event_seq, commit_allowed
 
 
 class LRUPolicy(_BasePolicy):
@@ -677,6 +705,23 @@ def replay_access_stream(
             return PACE_PREFIX_BREAK_UNKNOWN
         return outcome
 
+    def finish_policy_chain(
+        generation: int,
+        *,
+        event_seq: int,
+        commit_allowed: bool,
+    ) -> None:
+        hook = getattr(policy, "finish_chain", None)
+        if hook is None:
+            return
+        if not callable(hook):
+            raise ReplayError("policy finish_chain hook is not callable")
+        hook(
+            generation,
+            event_seq=event_seq,
+            commit_allowed=commit_allowed,
+        )
+
     for event in events:
         if event.request_id != current_prefix_request_id:
             if event.request_id in retired_prefix_request_ids:
@@ -684,10 +729,24 @@ def replay_access_stream(
                     "prefix-break request rows must remain contiguous"
                 )
             if current_prefix_request_id is not None:
-                prefix_break_tracker.finish(
+                finish_result = prefix_break_tracker.finish(
                     current_prefix_request_id,
                     generation=current_prefix_generation,
                 )
+                finish_policy_chain(
+                    current_prefix_generation,
+                    event_seq=max(0, event.event_seq - 1),
+                    commit_allowed=finish_result.commit,
+                )
+                for aborted_generation, _reason in (
+                    prefix_break_tracker.drain_aborted_generations()
+                ):
+                    if aborted_generation != current_prefix_generation:
+                        finish_policy_chain(
+                            aborted_generation,
+                            event_seq=max(0, event.event_seq - 1),
+                            commit_allowed=False,
+                        )
                 retired_prefix_request_ids.add(current_prefix_request_id)
             current_prefix_request_id = event.request_id
             current_prefix_generation = prefix_break_tracker.start(
@@ -706,7 +765,11 @@ def replay_access_stream(
             resident.move_to_end(event.logical_content_id)
             hits += 1
             hit_tokens += event.token_count
-            policy.on_access(event.policy_visible())
+            policy.on_access(
+                event.policy_visible(
+                    chain_generation=current_prefix_generation
+                )
+            )
             completed_prefix_break_class(
                 event,
                 missed=False,
@@ -727,7 +790,9 @@ def replay_access_stream(
 
         misses += 1
         miss_tokens += event.token_count
-        policy.on_access(event.policy_visible())
+        policy.on_access(
+            event.policy_visible(chain_generation=current_prefix_generation)
+        )
         completed_prefix_break_class(event, missed=True)
         required_free_bytes = max(0, used_bytes + event.logical_bytes - config.capacity_bytes)
         if required_free_bytes:
@@ -907,6 +972,25 @@ def replay_access_stream(
             )
         )
         drain_feedback_row()
+    if current_prefix_request_id is not None:
+        finish_result = prefix_break_tracker.finish(
+            current_prefix_request_id,
+            generation=current_prefix_generation,
+        )
+        finish_policy_chain(
+            current_prefix_generation,
+            event_seq=events[-1].event_seq,
+            commit_allowed=finish_result.commit,
+        )
+        for aborted_generation, _reason in (
+            prefix_break_tracker.drain_aborted_generations()
+        ):
+            if aborted_generation != current_prefix_generation:
+                finish_policy_chain(
+                    aborted_generation,
+                    event_seq=events[-1].event_seq,
+                    commit_allowed=False,
+                )
     if (
         policy.policy_id == PACE_POLICY_ID
         and config.diagnostic

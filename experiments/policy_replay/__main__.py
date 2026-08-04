@@ -155,6 +155,7 @@ def _replay(args: argparse.Namespace) -> dict[str, Any]:
         "ghost-pace.v2",
         "ghost-pace.v3",
         "ghost-pace.v4",
+        "ghost-pace.v5",
         "pace",
     }:
         from .policies import create_policy
@@ -173,6 +174,7 @@ def _replay(args: argparse.Namespace) -> dict[str, Any]:
                     "ghost-pace",
                     "ghost-pace.v3",
                     "ghost-pace.v4",
+                    "ghost-pace.v5",
                     "pace",
                 }
                 else cost_profile
@@ -629,6 +631,7 @@ def build_parser() -> argparse.ArgumentParser:
             "ghost-pace.v2",
             "ghost-pace.v3",
             "ghost-pace.v4",
+            "ghost-pace.v5",
             "pace",
         ),
         required=True,

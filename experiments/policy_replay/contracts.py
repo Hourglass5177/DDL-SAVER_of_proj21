@@ -1385,9 +1385,19 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
             if sorted(ranks) != list(range(1, len(ids) + 1)):
                 raise ContractError("decision candidate ranks must be a permutation")
             reason = str(row["reason"])
-            if reason.startswith("ghost_pace_v4_low_pressure_lru_bypass"):
+            if reason.startswith(
+                (
+                    "ghost_pace_v4_low_pressure_lru_bypass",
+                    "ghost_pace_v5_low_pressure_lru_bypass",
+                )
+            ):
                 expected_ranks = list(range(1, len(ids) + 1))
-            elif reason.startswith("ghost_pace_v4_prefix_break_feedback"):
+            elif reason.startswith(
+                (
+                    "ghost_pace_v4_prefix_break_feedback",
+                    "ghost_pace_v5_transactional_chain_credit",
+                )
+            ):
                 ranked_indices = sorted(
                     range(len(ids)),
                     key=lambda index: (-total_tiers[index], index),
@@ -1397,7 +1407,7 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                     expected_ranks[candidate_index] = rank
             else:
                 raise ContractError(
-                    "decision candidate_table requires a Ghost-PACE v4 reason"
+                    "decision candidate_table requires a supported Ghost-PACE reason"
                 )
             if ranks != expected_ranks:
                 raise ContractError(

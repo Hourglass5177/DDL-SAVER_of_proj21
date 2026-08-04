@@ -37,8 +37,28 @@
 ### 当前唯一任务
 
 v4证明“区分首断点recall”能修复单个错误decision并较v3增加480个连续tokens，但没有解决全局
-**信用稀疏、延迟和目标污染**。本轮唯一任务——最小ledger补采与PCCL-v5信号入口裁决——已经
-完成；当前只冻结事实与下一步边界，不在本轮继续写PCCL算法或运行性能点。
+**信用稀疏、延迟和目标污染**。本次`/goal resume`按用户约定构成新的书面 **Go**：当前唯一任务
+是实现并Fast证伪PCCL-v5；不再停留在ledger审计，也不扩展到heldout、原生A/B、goodput、容量
+搜索或完整矩阵。
+
+PCCL-v5本地源码候选已完成：当前身份为`ghost-pace.v5`，scoring/compiled-state
+为`pace.transactional-chain-credit-compiled-prefix-frontier-tier.v6`/v2。每个opaque request
+generation只保留常数大小chain credit；请求结束前不改learner，unknown/incomplete/rollback/
+cap/order异常整链abort；重复false每链合并为一次、总scale最多0.25且只进slow recency/reuse；
+true始终可进slow，只有驱逐与finish处于同一已观测高压episode时才进fast。episode只来自
+`effective_pressure > 0.20`低/高切换，不读取外部phase/scenario标签。v4 ledger保持冻结历史，
+v5 factory明确拒绝新ledger，避免用旧schema误报finish-time更新。
+
+生产、logical replay、native snapshot reproduction和直接合同已接线；PACE选择仍为原
+`max(64,4*n)`窗口、`O(window)`，chain finish摊销`O(1)`，状态上限仍为tracker/chain 4096、
+Ghost 512、replay history 65,536。项目环境聚焦验证为两个直接模块`69 passed in 11.40s`；
+另有编译与`git diff --check`通过。该结果只证明当前源码合同/聚焦正确性，不是命中、净节省、
+吞吐或有效上下文收益。
+
+下一步只在本文所在source checkpoint通过Git身份核对后，于云端clean detached worktree跑一次
+既定canonical bounded PCCL-v5。纯LRU、Belady和cost直接继承冻结authority。
+若聚焦正确性回归、fallback非0、连续prefix低于`+0.25 pp`、净节省不严格高于LRU，或P95超过
+LRU 3x，立即No-Go；不得追加seed/rate/8192或进入heldout、原生A/B。
 
 云端在clean detached `beacdbb`、项目Python 3.12.13、CPU 0、原canonical 122,880-event access、
 455块容量上只运行一次ledger-only direct replay。decision semantic仍为冻结v4
@@ -51,7 +71,7 @@ v4证明“区分首断点recall”能修复单个错误decision并较v3增加48
 外部episode首个false后的重复质量`19.936303 / 98.4463%`；有效true质量仅`0.673931`（6行），
 但全部在其eviction episode内返回且早于该episode至少一个后续decision。故PCCL-v5得到的只是
 **信号入口Go**：重复false确为主要污染源，true虽可行动但极稀疏。它不是性能收益、稳定性或原生
-吞吐证明，也不自动授权本轮继续实现；下一次用户`/goal resume`/Go才进入Fast实现。
+吞吐证明；本次Go只把它升级为待聚焦验证和一次固定点证伪的Fast实现。
 
 为支持unknown整链隔离，真正实现需延迟到request finish再事务提交；额外只读postprocess显示
 有效true中4/6在finish后仍赶得上同一外部episode后续decision，质量占`60.6626%`，仍过25%。
@@ -68,9 +88,10 @@ prefix-outcome tracker最多4,096 active descriptors，Ghost 512、replay histor
 WSL/云端边界、D87–D123见
 [v3/v4 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
 
-当前ledger clean源码checkpoint为`beacdbb74044f4c1cdd1125de8b67c92f1fb5469`；v4性能结果仍只
+冻结ledger clean源码checkpoint为`beacdbb74044f4c1cdd1125de8b67c92f1fb5469`；v4性能结果仍只
 绑定`ab54dc468cde63a64f60c3559fea0e85495913a0`。producer/scoring/compiled-state分别为
-`ghost-pace.v4`、v5、v2，v1/v2/v3历史身份fail closed。ledger没有改变算法或性能身份，不能把
+历史`ghost-pace.v4`、v5、v2；当前未提交候选为`ghost-pace.v5`、v6、v2，v1/v2/v3/v4历史
+身份fail closed。ledger没有改变算法或性能身份，不能把
 `beacdbb`写成新的v4性能commit，也不得重复既有固定点。
 
 纯LRU没有修改，LRU可见事件、resident/candidate顺序、hit/prefix口径和selection计时边界也未被
@@ -170,7 +191,7 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 slow，已闭合链的false至多合并一次且只更新slow recency/reuse，unknown隔离整链，跨pressure
 episode的迟到反馈只进slow。ledger信号入口已Go，但它仍不是当前实现或性能候选。
 
-取得下一次用户Go后，Fast实现只修改`src/saver/scoring/pace_learner.py`、
+本次Go下，Fast实现只修改`src/saver/scoring/pace_learner.py`、
 `src/saver/engine/pace_eviction.py`、`src/integration/vllm/offloading/policy.py`、对应replay adapter、
 直接合同和聚焦测试：以不暴露request ID的有界匿名chain generation合并false，以已观测pressure
 bank/episode路由fast/slow；选择仍固定64块窗口、`O(window)`，feedback摊销`O(1)`，额外episode
@@ -178,10 +199,18 @@ bank/episode路由fast/slow；选择仍固定64块窗口、`O(window)`，feedbac
 允许一次原canonical Fast candidate，继承冻结LRU与cost authority。主要门仍是连续prefix
 `>=+0.25 pp`且净节省严格高LRU；P95只守`<=3x LRU`。Fast双门通过前不进heldout/native。
 
+本冲刺预注册：瓶颈是假false按块重复更新并污染fast prefix-frontier；候选身份为
+`ghost-pace.v5`，准确公开名称仍是“Ghost引导的负熵正则乘法权重更新”。固定点为原云端
+canonical 122,880-event access、1,073,479,680 bytes/455块、CPU 0、
+`logical_production_bounded`；baseline只继承冻结LRU及action-cost authority。主要指标是连续
+prefix token rate，最小继续收益`+0.25 pp`；第二硬门是外部冻结口径净节省严格高于LRU；普通
+命中率作解释，decision total-wall P95 `<=3x LRU`为guardrail。任一正确性/泄漏/复杂度失败，或
+固定点任一收益门失败，立即No-Go且不追加seed/rate。
+
 ### 立即停止条件
 
 - 修改超出策略、replay、直接合同、聚焦测试和必要信号接线的范围；
-- 未取得下一次用户Go就开始PCCL实现或运行PCCL Fast；
+- 聚焦事务/unknown/cap/digest/生产回放等价或固定靶向事件未通过就运行PCCL Fast；
 - 复活`ghost-pace.v1/v2/v3/v4`固定点、追加seed/rate/8192或绕过其净节省失败；
 - ledger打开后改变冻结v4 decision semantic、选择计时边界或policy持久状态超过`O(1)`；
 - ledger行含request ID、phase/scenario、未来长度，或汇总不能闭合tracker真实计数；

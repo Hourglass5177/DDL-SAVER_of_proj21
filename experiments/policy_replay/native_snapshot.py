@@ -813,6 +813,11 @@ def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
         "weights": pace_state.get("weights"),
         "compiled_weights": pace_state.get("compiled_weights"),
         "learner": pace_state.get("learner"),
+        "pressure_episode": pace_state.get("pressure_episode"),
+        "chain_credit": pace_state.get("chain_credit"),
+        "last_applied_prefix_break_feedback": pace_state.get(
+            "last_applied_prefix_break_feedback"
+        ),
         "lru_bypass_pressure": pace_state.get("lru_bypass_pressure"),
         "ghost": {
             name: ghost_state[name] for name in ghost_snapshot_fields

@@ -199,6 +199,8 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     updates_before = pace_coordinator.eviction_engine.learner.update_count
     pace_coordinator.observe_lookup(body, "pace-recall")
     pace_coordinator.touch([body], req_id="pace-recall")
+    assert pace_coordinator.eviction_engine.learner.update_count == updates_before
+    pace_coordinator.finish_request("pace-recall")
     assert pace_coordinator.eviction_engine.learner.update_count == (
         updates_before + 1
     )
@@ -354,6 +356,10 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     for key in tail_keys:
         grouped_pace.observe_lookup(key, "grouped-recall")
     grouped_pace.touch(tail_keys, req_id="grouped-recall")
+    assert grouped_pace.eviction_engine.learner.update_count == (
+        grouped_updates_before
+    )
+    grouped_pace.finish_request("grouped-recall")
     assert grouped_pace.eviction_engine.learner.update_count == (
         grouped_updates_before + 1
     )
@@ -557,8 +563,17 @@ def test_pace_v2_compiled_hot_path_is_strict_and_transactional():
     assert list(engine.ghosts.evicted_registry) == ["victim"]
     assert engine.on_access(
         "victim",
-        {"prefix_break_recall": "true"},
+        {
+            "prefix_break_recall": "true",
+            "pace_chain_generation": 1,
+        },
         current_step=65,
+    )
+    assert engine.learner.update_count == 0
+    assert engine.finish_feedback_chain(
+        1,
+        commit_allowed=True,
+        current_pressure=1.0,
     )
     assert engine.learner.update_count == 1
 
@@ -854,10 +869,19 @@ def test_pace_scheduler_access_step_closes_snapshot_without_changing_recall():
     assert engine.record_eviction("victim", observation_step=10)
     assert engine.on_access(
         "victim",
-        {"prefix_break_recall": "true"},
+        {
+            "prefix_break_recall": "true",
+            "pace_chain_generation": 1,
+        },
         current_step=14,
     ) is True
     assert engine.ghosts.last_feedback_weight == pytest.approx(2 ** (-4 / 64))
+    assert engine.learner.update_count == 0
+    assert engine.finish_feedback_chain(
+        1,
+        commit_allowed=True,
+        current_pressure=0.0,
+    )
     assert engine.learner.update_count == 1
     assert engine.ghosts.total_recalls == 1
     assert engine.on_access("victim", current_step=12) is False

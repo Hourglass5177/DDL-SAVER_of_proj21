@@ -1,8 +1,9 @@
 """Feedback-compiled pressure-adaptive prefix eviction engine.
 
 Selection only records a proposal.  The Ghost ledger changes after a real
-eviction, and only a later real recall updates the negative-entropy
-multiplicative-weight learner.  Expired feedback remains censored.
+eviction; later real recalls stage credit that updates the negative-entropy
+multiplicative-weight learner only when its request chain closes cleanly.
+Expired feedback remains censored.
 """
 
 from __future__ import annotations
@@ -19,8 +20,10 @@ from src.saver.scoring.pace_learner import (
     PACE_PREFIX_BREAK_UNKNOWN,
     PACE_SCORING_CONTRACT,
     PACE_TIER_MAX,
+    PACEChainCreditLedger,
     PACECompiledWeights,
     PACEGhostTracker,
+    PACEPressureEpisodeTracker,
     PACEProtection,
     PressureAdaptiveExpertWeights,
     compile_candidate_protection,
@@ -36,6 +39,7 @@ class _PendingEviction(NamedTuple):
     pressure: float
     expert_blame: tuple[float, float, float]
     observation_step: int
+    episode_generation: int
 
 
 class _GroupState:
@@ -76,14 +80,17 @@ class _GroupState:
 class PACEEvictionEngine:
     """Bounded tier selection with transactional Ghost feedback."""
 
-    algorithm = "pressure_conditioned_negative_entropy_multiplicative_weights"
+    algorithm = (
+        "pressure_conditioned_transactional_chain_credit_"
+        "negative_entropy_multiplicative_weights"
+    )
     selection_contract = (
-        "fixed_physical_window_feedback_compiled_tier_linear_exact_physical_n.v2"
+        "fixed_physical_window_feedback_compiled_tier_linear_exact_physical_n.v3"
     )
     ghost_key_scope = "logical_content"
     scoring_contract = PACE_SCORING_CONTRACT
     compiled_state_contract = PACE_COMPILED_STATE_CONTRACT
-    snapshot_version = 2
+    snapshot_version = 3
 
     def __init__(
         self,
@@ -103,6 +110,12 @@ class PACEEvictionEngine:
             max_registry=ghost_max_registry,
             feedback_half_life_steps=ghost_feedback_half_life_steps,
             min_feedback_weight=ghost_min_feedback_weight,
+        )
+        self.pressure_episodes = PACEPressureEpisodeTracker(
+            high_threshold=lru_bypass_pressure
+        )
+        self.chain_credit = PACEChainCreditLedger(
+            high_threshold=lru_bypass_pressure
         )
         self.lru_bypass_pressure = float(lru_bypass_pressure)
         self._lock = threading.RLock()
@@ -336,7 +349,11 @@ class PACEEvictionEngine:
         step: int,
     ) -> None:
         self._pending_evictions[physical_key] = _PendingEviction(
-            logical_key, pressure, blame, step
+            logical_key,
+            pressure,
+            blame,
+            step,
+            self.pressure_episodes.current_generation,
         )
 
     def _select_lru_bypass(
@@ -670,6 +687,7 @@ class PACEEvictionEngine:
         observed_pressure = self._bounded_pressure(pressure)
         with self._lock:
             self._current_step = max(self._current_step, step)
+            self.pressure_episodes.observe(observed_pressure)
             self._pending_evictions.clear()
             self._committed_logical_evictions.clear()
             if n <= 0:
@@ -763,6 +781,7 @@ class PACEEvictionEngine:
                     )
                 ),
                 observation_step=step,
+                episode_generation=proposal.episode_generation,
             )
             return True
 
@@ -778,7 +797,7 @@ class PACEEvictionEngine:
         *,
         current_step: int | None = None,
     ) -> bool:
-        """Update weights only on a real recall of a committed Ghost."""
+        """Stage chain credit only on a real recall of a committed Ghost."""
 
         feedback_class = (
             PACE_PREFIX_BREAK_UNKNOWN
@@ -796,6 +815,21 @@ class PACEEvictionEngine:
             else:
                 step = max(0, int(current_step))
                 self._current_step = max(self._current_step, step)
+            is_ghost = block_id in self.ghosts.evicted_registry
+            chain_generation = (
+                None if metadata is None else metadata.get("pace_chain_generation")
+            )
+            missing_chain = (
+                type(chain_generation) is not int or chain_generation <= 0
+            )
+            if (
+                is_ghost
+                and missing_chain
+                and feedback_class != PACE_PREFIX_BREAK_UNKNOWN
+            ):
+                raise ValueError(
+                    "PACE Ghost recall requires an opaque chain generation"
+                )
             recall = self.ghosts.recall(
                 block_id,
                 current_step=step,
@@ -803,19 +837,87 @@ class PACEEvictionEngine:
             )
             if recall is None:
                 return False
-            feedback_scale = recall["feedback_scale"]
-            if feedback_scale is not None:
-                updated = self.learner.update(
-                    recall["expert_blame"],
-                    pressure=float(recall["pressure"]),
-                    feedback_weight=float(feedback_scale),
-                )
-                if updated:
-                    self._last_applied_prefix_break_feedback = {
-                        "feedback_class": feedback_class,
-                        "feedback_scale": float(feedback_scale),
-                    }
+            if missing_chain:
+                return True
+            assert isinstance(chain_generation, int)
+            self.chain_credit.stage(
+                chain_generation,
+                feedback_class=feedback_class,
+                feedback_scale=recall["feedback_scale"],
+                pressure=float(recall["pressure"]),
+                expert_blame=recall["expert_blame"],
+                eviction_episode_generation=int(
+                    recall["eviction_episode_generation"]
+                ),
+            )
             return True
+
+    def observe_pressure(self, pressure: float | None) -> int:
+        """Advance the constant-state online episode from observed pressure."""
+
+        observed = self._bounded_pressure(pressure)
+        with self._lock:
+            return self.pressure_episodes.observe(observed)
+
+    def finish_feedback_chain(
+        self,
+        chain_generation: int,
+        *,
+        commit_allowed: bool,
+        current_pressure: float | None,
+    ) -> tuple[dict[str, Any], ...]:
+        """Atomically commit or abort one opaque request-chain transaction."""
+
+        observed = self._bounded_pressure(current_pressure)
+        with self._lock:
+            current_episode = self.pressure_episodes.observe(observed)
+            regime = self.pressure_episodes.current_regime
+            if regime is None:
+                raise ValueError("PACE pressure episode is uninitialized")
+            commits = self.chain_credit.finish(
+                chain_generation,
+                commit_allowed=commit_allowed,
+                current_episode_generation=current_episode,
+                current_regime=regime,
+            )
+            applied: list[dict[str, Any]] = []
+            for commit in commits:
+                losses = dict(zip(PACE_EXPERTS, commit.losses, strict=True))
+                updated = self.learner.update(
+                    losses,
+                    pressure=commit.pressure,
+                    feedback_weight=commit.feedback_weight,
+                    update_fast=commit.update_fast,
+                    update_slow=commit.update_slow,
+                )
+                if not updated:
+                    continue
+                self._last_applied_prefix_break_feedback = {
+                    "feedback_class": commit.feedback_class,
+                    "feedback_scale": commit.feedback_weight,
+                }
+                applied.append(
+                    {
+                        "feedback_class": commit.feedback_class,
+                        "feedback_scale": commit.feedback_weight,
+                        "update_fast": commit.update_fast,
+                        "update_slow": commit.update_slow,
+                        "source_count": commit.source_count,
+                    }
+                )
+            return tuple(applied)
+
+    def abort_feedback_chain(self, chain_generation: int, reason: str) -> bool:
+        """Discard one incomplete chain without touching learner weights."""
+
+        with self._lock:
+            return self.chain_credit.abort(chain_generation, reason)
+
+    def has_feedback_chain(self, chain_generation: int) -> bool:
+        """Return whether request finish can consume staged chain state."""
+
+        with self._lock:
+            return self.chain_credit.contains(chain_generation)
 
     def last_applied_prefix_break_feedback(self) -> dict[str, Any] | None:
         with self._lock:
@@ -963,6 +1065,8 @@ class PACEEvictionEngine:
                     "post_break_recalls": self.ghosts.post_break_recalls,
                     "unknown_recalls": self.ghosts.unknown_recalls,
                 },
+                "pressure_episode": self.pressure_episodes.snapshot(),
+                "chain_credit": self.chain_credit.snapshot(),
                 "selection_count": self._selection_count,
                 "fallback_count": self._fallback_count,
                 "lru_bypass_count": self._lru_bypass_count,
@@ -1010,8 +1114,17 @@ class PACEEvictionEngine:
             raise ValueError("PACE engine pressure snapshot is invalid")
         learner_state = snapshot.get("learner")
         ghost = snapshot.get("ghost")
-        if not isinstance(learner_state, Mapping) or not isinstance(ghost, Mapping):
+        episode_state = snapshot.get("pressure_episode")
+        chain_state = snapshot.get("chain_credit")
+        if not all(
+            isinstance(value, Mapping)
+            for value in (learner_state, ghost, episode_state, chain_state)
+        ):
             raise ValueError("PACE engine snapshot state is invalid")
+        assert isinstance(learner_state, Mapping)
+        assert isinstance(ghost, Mapping)
+        assert isinstance(episode_state, Mapping)
+        assert isinstance(chain_state, Mapping)
         learner = PressureAdaptiveExpertWeights.from_snapshot(learner_state)
         compiled_state = snapshot.get("compiled_weights")
         if not isinstance(compiled_state, Mapping):
@@ -1046,7 +1159,8 @@ class PACEEvictionEngine:
 
         registry_count = count("registry_entry_count", ghost)
         pending_count = count("pending_proposal_count")
-        if (registry_count or pending_count) and not selection_only:
+        active_chain_count = count("active_chain_count", chain_state)
+        if (registry_count or pending_count or active_chain_count) and not selection_only:
             raise ValueError("PACE snapshot omits required Ghost/proposal entries")
         lru_bypass_pressure = snapshot.get("lru_bypass_pressure")
         if (
@@ -1065,6 +1179,54 @@ class PACEEvictionEngine:
             lru_bypass_pressure=float(lru_bypass_pressure),
         )
         engine.learner = learner
+        engine.pressure_episodes = PACEPressureEpisodeTracker.from_snapshot(
+            episode_state
+        )
+        if not math.isclose(
+            engine.pressure_episodes.high_threshold,
+            engine.lru_bypass_pressure,
+            rel_tol=0.0,
+            abs_tol=0.0,
+        ):
+            raise ValueError("PACE pressure episode threshold is inconsistent")
+        high_threshold = chain_state.get("high_threshold")
+        if (
+            chain_state.get("snapshot_version")
+            != PACEChainCreditLedger.snapshot_version
+            or chain_state.get("contract")
+            != "pace.transactional-chain-credit.v1"
+            or count("max_chains", chain_state) != engine.chain_credit.max_chains
+            or isinstance(high_threshold, bool)
+            or not isinstance(high_threshold, (int, float))
+            or not math.isclose(
+                float(high_threshold),
+                engine.chain_credit.high_threshold,
+                rel_tol=0.0,
+                abs_tol=0.0,
+            )
+        ):
+            raise ValueError("PACE chain credit snapshot identity is invalid")
+        fingerprint = chain_state.get("active_chain_fingerprint")
+        if (
+            not isinstance(fingerprint, str)
+            or len(fingerprint) != 64
+            or any(
+                character not in "0123456789abcdef"
+                for character in fingerprint
+            )
+            or (active_chain_count == 0 and int(fingerprint, 16) != 0)
+        ):
+            raise ValueError("PACE chain credit fingerprint is invalid")
+        for field in (
+            "staged_recalls",
+            "committed_chains",
+            "aborted_chains",
+            "capacity_aborts",
+            "true_updates",
+            "false_updates",
+            "coalesced_false_recalls",
+        ):
+            setattr(engine.chain_credit, field, count(field, chain_state))
         engine._selection_count = count("selection_count")
         engine._fallback_count = count("fallback_count")
         engine._lru_bypass_count = count("lru_bypass_count")
@@ -1141,6 +1303,10 @@ class PACEEvictionEngine:
         with self._lock:
             self.learner = PressureAdaptiveExpertWeights()
             self.ghosts.clear()
+            self.pressure_episodes = PACEPressureEpisodeTracker(
+                high_threshold=self.lru_bypass_pressure
+            )
+            self.chain_credit.clear()
             self._pending_evictions.clear()
             self._committed_logical_evictions.clear()
             self._selection_count = 0
