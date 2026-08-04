@@ -814,6 +814,7 @@ def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
         "compiled_weights": pace_state.get("compiled_weights"),
         "learner": pace_state.get("learner"),
         "pressure_episode": pace_state.get("pressure_episode"),
+        "expert_selector": pace_state.get("expert_selector"),
         "chain_credit": pace_state.get("chain_credit"),
         "last_applied_prefix_break_feedback": pace_state.get(
             "last_applied_prefix_break_feedback"

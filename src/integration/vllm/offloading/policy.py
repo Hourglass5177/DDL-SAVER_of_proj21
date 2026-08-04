@@ -1827,6 +1827,7 @@ class SAVERPolicyCoordinator:
                         "compiled_weights": pace["compiled_weights"],
                         "learner": pace["learner"],
                         "pressure_episode": pace["pressure_episode"],
+                        "expert_selector": pace["expert_selector"],
                         "chain_credit": pace["chain_credit"],
                         "last_applied_prefix_break_feedback": pace[
                             "last_applied_prefix_break_feedback"

@@ -42,9 +42,12 @@
 
 ### 当前唯一任务
 
-PCCL-v5已经完成并按双门失败停止。v6上下文恢复、源码/工件审计、前沿调研、瓶颈定位和
-Fast→Candidate→Release计划也已完成；本轮没有修改策略源码、生成decision或运行LRU/候选回放。
-完整裁决见
+PCCL-v5已经完成并按双门失败停止。v6上下文恢复、审计和设计已完成；当前工作树已实现
+`ghost-pace.v6`双proposal精确责任、disagreement-only Ghost、首断点一热loss及pressure切换的
+事务化目标fast-bank reset。生产/replay共享proposal primitive，native snapshot和diagnostic
+validator已绑定selector/proposal/responsibility，旧v5不可达评分路径已删除；没有修改
+SSD/payload/allocator/ref/promotion/异步数据面，也没有生成canonical decision或重跑LRU。
+完整设计裁决与实施缺陷见
 [Ghost-PACE v6策略改革审计](analysis/2026-08-05-ghost-pace-v6-policy-reform-audit.md)。
 
 当前方向Go是**同一64块LRU安全窗口内的双专家真实责任混合**：`recency`与`chain_value`各自产生
@@ -58,9 +61,14 @@ Ghost，后来成为首断点时只惩罚实际责任专家。v5已存在feedbac
 4096/8192。预算仍是选择`O(window)`、feedback摊销`O(1)`、全部状态硬上限、事务提交、无未来
 标签，不扫描full resident，不修改SSD/payload/allocator/ref/promotion/异步数据面。
 
-下一次用户明确继续或`/goal resume`时，当前唯一实现任务是先写三个最小责任/漂移反例，再实现
-双proposal和固定access `0..51800`靶点工件；靶点必须把`trace-00202` continuous prefix从
-`1,408`恢复到至少`2,720`。靶点通过只授权一次canonical Fast，不自动授权heldout或原生A/B。
+三个最小责任/漂移反例及生产/replay/snapshot/validator聚焦闭合已通过：项目环境两份策略测试
+`70 passed in 13.25s`，目标模块`compileall`和`git diff --check`通过。两段式固定靶点也已通过：
+严格`0..51800`段future rows passed=0，event 51800为连续命中且累计`1,424` tokens；随后只按真实
+到达顺序继续167行到请求结束event `51967`，完整continuous prefix恰为`2,720`，两段event
+51439 semantic SHA同为`2e62782d...9794c`。target result/manifest SHA分别为
+`76a33444...5028`/`ca4b655c...5015`。当前唯一任务是形成源码checkpoint并在clean云端只运行
+一次canonical Fast；target实现文件aggregate SHA为`60640a0e...841c`，source-closure工件SHA为
+`41fd5e58...b571`。不自动授权heldout或原生A/B。
 纯LRU未修改，继续继承`105d0a9`：decision SHA `b8574af3...326c`、evaluation SHA
 `066be89d...2017`；v5 carry-forward authority SHA为`384bf891...a041`。
 
@@ -149,9 +157,9 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-v6设计审计已完成。下一次实现按“反例测试→双proposal/精确责任→固定靶点→唯一canonical
-Fast”推进；不先跑全trace寻找问题。三个必测反例是：分歧方案只惩罚实际责任专家、共识方案
-不产生相对责任、pressure漂移只在干净finish后对目标fast memory事务化重置一次。
+v6实现、聚焦Fast正确性和两段式靶点均已闭合。下一步先提交并推送当前源码/合同checkpoint，
+在云端新clean checkout核对commit与环境后，只运行一次canonical bounded Fast；纯LRU、Belady
+和cost继续继承冻结authority，不重跑。
 
 固定靶点或聚焦合同失败即停，不跑canonical。若靶点通过，Fast仍继承冻结LRU、`+0.25 pp`
 连续prefix门、净节省严格高LRU、fallback 0及P95 `<=3x`；任一收益门失败立即停止，不repeat、
@@ -161,7 +169,7 @@ Fast”推进；不先跑全trace寻找问题。三个必测反例是：分歧�
 ### 立即停止条件
 
 - 修改超出策略、replay、直接合同、聚焦测试和必要信号接线的范围；
-- 未完成v6责任归因、漂移、sketch碰撞/衰减和目标分头合同就修改实现或运行回放；
+- v6责任归因、漂移、目标分头合同或生产/replay同义再次出现聚焦失败；
 - 复活`ghost-pace.v1/v2/v3/v4/v5`固定点、追加seed/rate/8192或绕过其双门失败；
 - ledger打开后改变冻结v4 decision semantic、选择计时边界或policy持久状态超过`O(1)`；
 - ledger行含request ID、phase/scenario、未来长度，或汇总不能闭合tracker真实计数；
@@ -202,6 +210,9 @@ Fast”推进；不先跑全trace寻找问题。三个必测反例是：分歧�
   `origin/gzy`已同步，云端使用同commit clean detached worktree；其唯一Fast已双门No-Go，工件
   目录`/root/autodl-tmp/ghost-pace-v5-fast-7286276`，目录manifest自身SHA为
   `84c56bd6a34dd12efd2edd52e4144ea31170ec7583309e2489d4ace57648742e`；
+- v6实现起点为`gzy=origin/gzy=525b9542aa5da4862f1458ae3c13bb6b70703fdc`；当前策略/回放/直接
+  合同、target driver与两份聚焦测试处于本地dirty工作树，最终靶点已按上节SHA闭合，但尚未提交或
+  推送，不能预写成clean commit；
 - ARC-LRU v2实现为`10abfc6`，Stage 1为`b796456`，Stage 0为`72a8230`；
 - 本地`AGENTS.md`和`CLAUDE.md`必须逐字一致并由`.gitignore`排除。
 

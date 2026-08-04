@@ -277,10 +277,12 @@ pending episode；只有下一次干净chain finish仍处于该regime，才把�
 同时用现有表驱动测试覆盖：false不更新主权重、unknown整链abort、multi-group exact `n`、
 snapshot/source reproducer闭合、fallback/未应用proposal不学习和512 overflow censor。
 
-唯一真实trace靶点固定为access `0..51800`：不把51800以后任何行传给policy；候选必须让
-`trace-00202` continuous prefix从v5的`1,408`恢复到至少冻结LRU/v4的`2,720`，并生成包含输入
-SHA、future rows passed=0、event 51439双proposal/selected/responsibility、event 51800 outcome的
-紧凑工件。target通过只允许进入一次canonical Fast，不代表全局收益。
+唯一真实trace靶点采用两段式最便宜证伪。第一段固定access `0..51800`，不把51800以后任何行
+传给policy，必须证明`trace-00202`在event 51800仍为连续命中，并生成输入SHA、future rows
+passed=0、event 51439双proposal/selected/responsibility和event 51800 outcome。只有第一段通过，
+第二段才按真实在线到达顺序继续到该请求结束event `51967`，确认完整continuous prefix从v5的
+`1,408`恢复到至少冻结LRU/v4的`2,720`；两段event 51439语义projection必须一致，证明后来arrival
+没有反向影响过去decision。target通过只允许进入一次canonical Fast，不代表全局收益。
 
 ## 9. Fast -> Candidate -> Release计划
 
@@ -341,12 +343,35 @@ load。指标优先级固定为：
 | D138 | 第一次只读靶点过滤把artifact的`multi_tenant`写成`multi-tenant`，目标子集为空 | 低；同次全请求聚合不受影响，随后按三个精确request ID重建并得到闭合事件；空子集不作证据 |
 | D139 | 本轮请求级派生诊断没有独立紧凑artifact/manifest | 中；只作为设计规划，不作为候选资格。未来target driver必须保存命令、输入SHA、结果和manifest |
 | D140 | 512 Ghost的47,120 overflow被旧计划直接推导成“需要责任sketch”，没有先区分共识/分歧或检查碰撞误罚 | 高；可能扩大错误反馈。第一版改为disagreement-only exact Ghost，先量化覆盖再决定容量 |
+| D141 | 本地登录base Python没有安装pytest，第一次聚焦命令在collection前退出 | 低；不是源码或测试失败。后续命令显式使用`/home/hourglass5177/miniconda3/envs/proj21-vllm/bin/python`，无效precheck不计入证据 |
+| D142 | v6第一版diagnostic仍被v5“三feature contribution/blame”validator拒绝，且无法验证两个真实proposal的责任 | 高；测试合同落后于实现。已改为核对两套rank permutation、proposal rank-prefix、全表selected expert、reason、selection和精确责任，并加入伪造反例 |
+| D143 | 生产`record_eviction`保留已有未消费Ghost，replay `_record_ghost`却覆盖同content的旧责任 | 高；会让逻辑回放和生产学习不同。replay已改为与生产一致地保留首次责任，fingerprint和overwrite计数反例闭合 |
+| D144 | 第一版逐selected victim用tuple membership重复计算责任，最坏为`O(n*window)` | 高；违反明确的`O(window)`预算。共享primitive新增一次性责任集合，生产与replay均只做线性闭合 |
+| D145 | engine中仍残留不可达v5 scalar/分组选择方法，且内部引用已删除的旧字段；正常路由不触发所以早期测试未暴露 | 中；存在误复活和运行时NameError风险。已删除整段旧路径，v6只有双proposal入口 |
+| D146 | pressure episode/selector第一版snapshot允许伪造“初始episode待reset”和disagreement计数不闭合 | 中；native reference可能接受不可能的在线状态。已要求reset generation至少为2、reset计数闭合且每次disagreement恰有一次选择，并加入fail-closed反例 |
+| D147 | 原计划要求只传`0..51800`又要求测得请求完整continuous `2,720`，但`trace-00202`实际到event `51967`，51800只覆盖到token 1408（最多观测1,424 tokens） | 高；两个验收条件逻辑上不可同时满足。改为先跑严格`0..51800`因果证伪，通过后才顺序继续到51967，并要求两段51439语义证据一致；不得把后段arrival解释为早期可见未来信息 |
+| D148 | chain ledger的调用方已传一热责任，但底层接口仍接受并归一化任意双专家比例 | 高；可让旧模糊contribution blame绕过v6精确责任。已收紧为字段严格等于双专家、值严格一热，并加入拒绝`0.1/0.9`反例 |
 
 ## 11. 当前裁决
 
-本设计审计结论为**方向Go、实现仍待下一次明确继续指令**。Go只覆盖上述策略/scoring/replay/
-直接测试与合同，不自动授权canonical；实现必须先通过三个反例和固定target。更不授权heldout、
-原生A/B、goodput、容量、完整消融或矩阵。
+后续明确Go已用于完成上述策略/scoring/replay/直接测试与合同实现。三个核心反例、生产/replay
+同义、snapshot和validator聚焦检查现为项目环境`70 passed in 13.25s`，目标`compileall`及
+`git diff --check`通过。两段式target也已通过：第一段event 51800连续命中、future rows passed=0；
+第二段完整continuous prefix恰为`2,720`，event 51439 semantic SHA在两段均为
+`2e62782dd824814781691f4b6d6d2318521bb3c2be9108cbd5bb5ae80ba9794c`。event 51439实际选择
+`chain_value`方案中的另一逻辑块，目标块在两方案中都不是本次proposal，故无责任且继续resident。
+紧凑result/manifest位于云端
+`/root/autodl-tmp/ghost-pace-v6-target-525b954-dirty-a2`，SHA分别为
+`76a3344412fcba722413bfd95352361e65e09196afbc1ef147e4af71fe855028`和
+`ca4b655c3c2a9729126836b9150ee145ddce713ac3012d13e6ce0df111b65015`。a1只绑定收紧
+one-hot责任门禁前的中间diff，不作为最终target authority。另有source-closure SHA
+`41fd5e582480a87735cdb83cfeb0b85178fa29aada2f7f1cfc70e01b2af9b571`，逐文件绑定九个实际执行
+模块；implementation aggregate SHA为
+`60640a0e96c406feae31d4cedaead8e06d64726fb3375d17b7ee2e240aa8841c`，后续clean checkpoint以此
+核对实现同一性，不因只更新结果文档而重跑靶点。
+
+当前代码仍是基于`525b954`的本地dirty实现，尚未形成源码checkpoint。target通过只解锁一次
+clean云端canonical Fast；仍不授权heldout、原生A/B、goodput、容量、完整消融或矩阵。
 
 证据置信度为：源码/既有SHA工件结论可分享；新靶点可用于设计但有D139 caveat；有效上下文与
 吞吐提升仍为`N/A`，必须等Release原生资格。

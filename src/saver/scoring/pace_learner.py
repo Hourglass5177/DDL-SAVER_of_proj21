@@ -20,18 +20,18 @@ from dataclasses import dataclass
 from typing import Any, Mapping, NamedTuple, Sequence
 
 
-PACE_EXPERTS = ("recency", "reuse_density", "prefix_frontier")
-PACE_POLICY_ID = "ghost-pace.v5"
-PACE_LEGACY_POLICY_ID = "ghost-pace.v4"
+PACE_EXPERTS = ("recency", "chain_value")
+PACE_POLICY_ID = "ghost-pace.v6"
+PACE_LEGACY_POLICY_ID = "ghost-pace.v5"
 PACE_MISS_EWMA_ALPHA = 0.05
 PACE_SCORING_CONTRACT = (
-    "pace.transactional-chain-credit-compiled-prefix-frontier-tier.v6"
+    "pace.causal-two-proposal-transactional-chain-value.v7"
 )
 PACE_LEGACY_SCORING_CONTRACT = (
-    "pace.prefix-break-feedback-compiled-prefix-frontier-tier.v5"
+    "pace.transactional-chain-credit-compiled-prefix-frontier-tier.v6"
 )
 PACE_COMPILED_STATE_CONTRACT = (
-    "pace.compiled-pressure-bank-candidate-tier.v2"
+    "pace.compiled-two-expert-pressure-bank-candidate-tier.v3"
 )
 PACE_TIER_MAX = 15
 PACE_PRESSURE_BINS = 16
@@ -538,7 +538,7 @@ def pace_effective_pressure(
 class PACEPressureEpisodeTracker:
     """Constant-state low/high episodes derived only from observed pressure."""
 
-    snapshot_version = 1
+    snapshot_version = 2
 
     def __init__(
         self,
@@ -557,6 +557,10 @@ class PACEPressureEpisodeTracker:
         self.previous_regime: str | None = None
         self.regime_switches = 0
         self.observation_count = 0
+        self.pending_reset_generation: int | None = None
+        self.pending_reset_regime: str | None = None
+        self.last_committed_reset_generation = 0
+        self.committed_resets = 0
 
     def observe(self, pressure: float) -> int:
         bounded = _finite_unit(pressure)
@@ -571,12 +575,36 @@ class PACEPressureEpisodeTracker:
             self.current_generation += 1
             self.current_regime = regime
             self.regime_switches += 1
+            self.pending_reset_generation = self.current_generation
+            self.pending_reset_regime = regime
         return self.current_generation
+
+    def commit_pending_reset(self, *, commit_allowed: bool) -> str | None:
+        """Commit one stable destination-regime reset at a clean chain finish."""
+
+        if not isinstance(commit_allowed, bool):
+            raise ValueError("PACE pressure reset commit flag must be boolean")
+        generation = self.pending_reset_generation
+        regime = self.pending_reset_regime
+        if (
+            not commit_allowed
+            or generation is None
+            or regime is None
+            or generation != self.current_generation
+            or regime != self.current_regime
+            or generation <= self.last_committed_reset_generation
+        ):
+            return None
+        self.last_committed_reset_generation = generation
+        self.committed_resets += 1
+        self.pending_reset_generation = None
+        self.pending_reset_regime = None
+        return regime
 
     def snapshot(self) -> dict[str, Any]:
         return {
             "snapshot_version": self.snapshot_version,
-            "contract": "pace.observed-pressure-episode.v1",
+            "contract": "pace.observed-pressure-episode.v2",
             "high_threshold": self.high_threshold,
             "current_generation": self.current_generation,
             "current_regime": self.current_regime,
@@ -584,6 +612,12 @@ class PACEPressureEpisodeTracker:
             "previous_regime": self.previous_regime,
             "regime_switches": self.regime_switches,
             "observation_count": self.observation_count,
+            "pending_reset_generation": self.pending_reset_generation,
+            "pending_reset_regime": self.pending_reset_regime,
+            "last_committed_reset_generation": (
+                self.last_committed_reset_generation
+            ),
+            "committed_resets": self.committed_resets,
         }
 
     @classmethod
@@ -601,11 +635,15 @@ class PACEPressureEpisodeTracker:
             "previous_regime",
             "regime_switches",
             "observation_count",
+            "pending_reset_generation",
+            "pending_reset_regime",
+            "last_committed_reset_generation",
+            "committed_resets",
         }
         if (
             set(snapshot) != expected
             or snapshot.get("snapshot_version") != cls.snapshot_version
-            or snapshot.get("contract") != "pace.observed-pressure-episode.v1"
+            or snapshot.get("contract") != "pace.observed-pressure-episode.v2"
         ):
             raise ValueError("PACE pressure episode snapshot identity is invalid")
         high_threshold = snapshot["high_threshold"]
@@ -628,16 +666,24 @@ class PACEPressureEpisodeTracker:
 
         current_generation = count("current_generation")
         previous_generation = count("previous_generation", optional=True)
+        pending_reset_generation = count(
+            "pending_reset_generation", optional=True
+        )
         current_regime = snapshot["current_regime"]
         previous_regime = snapshot["previous_regime"]
+        pending_reset_regime = snapshot["pending_reset_regime"]
         if current_regime not in {None, "low", "high"}:
             raise ValueError("PACE pressure episode current regime is invalid")
         if previous_regime not in {None, "low", "high"}:
             raise ValueError("PACE pressure episode previous regime is invalid")
+        if pending_reset_regime not in {None, "low", "high"}:
+            raise ValueError("PACE pressure episode pending reset regime is invalid")
         if (current_generation == 0) != (current_regime is None):
             raise ValueError("PACE pressure episode current state is inconsistent")
         if (previous_generation is None) != (previous_regime is None):
             raise ValueError("PACE pressure episode previous state is inconsistent")
+        if (pending_reset_generation is None) != (pending_reset_regime is None):
+            raise ValueError("PACE pressure episode pending reset is inconsistent")
         if previous_generation is not None and not (
             0 < previous_generation < current_generation
         ):
@@ -648,6 +694,12 @@ class PACEPressureEpisodeTracker:
         tracker.previous_regime = previous_regime
         tracker.regime_switches = int(count("regime_switches"))
         tracker.observation_count = int(count("observation_count"))
+        tracker.pending_reset_generation = pending_reset_generation
+        tracker.pending_reset_regime = pending_reset_regime
+        tracker.last_committed_reset_generation = int(
+            count("last_committed_reset_generation")
+        )
+        tracker.committed_resets = int(count("committed_resets"))
         if (
             tracker.regime_switches > tracker.observation_count
             or tracker.current_generation != tracker.regime_switches + int(
@@ -664,6 +716,28 @@ class PACEPressureEpisodeTracker:
                 tracker.previous_regime is not None
                 and tracker.previous_regime == tracker.current_regime
             )
+            or (
+                tracker.pending_reset_generation is not None
+                and (
+                    tracker.pending_reset_generation < 2
+                    or tracker.pending_reset_generation
+                    != tracker.current_generation
+                    or tracker.pending_reset_regime != tracker.current_regime
+                    or tracker.pending_reset_generation
+                    <= tracker.last_committed_reset_generation
+                )
+            )
+            or tracker.last_committed_reset_generation
+            > tracker.current_generation
+            or (
+                tracker.last_committed_reset_generation > 0
+                and tracker.last_committed_reset_generation < 2
+            )
+            or (
+                tracker.committed_resets == 0
+            )
+            != (tracker.last_committed_reset_generation == 0)
+            or tracker.committed_resets > tracker.regime_switches
         ):
             raise ValueError("PACE pressure episode counters are inconsistent")
         return tracker
@@ -711,7 +785,7 @@ class PACEChainCommit:
     feedback_class: str
     pressure: float
     feedback_weight: float
-    losses: tuple[float, float, float]
+    losses: tuple[float, float]
     update_fast: bool
     update_slow: bool
     source_count: int
@@ -739,12 +813,12 @@ class _PACEChainCredit:
         self.true_count = 0
         self.true_mass = 0.0
         self.true_pressure_mass = 0.0
-        self.true_blame_mass = [0.0, 0.0, 0.0]
+        self.true_blame_mass = [0.0, 0.0]
         self.true_episode_generation: int | None = None
         self.false_count = 0
         self.false_mass = 0.0
         self.false_pressure_mass = 0.0
-        self.false_blame_mass = [0.0, 0.0, 0.0]
+        self.false_blame_mass = [0.0, 0.0]
 
 
 class PACEChainCreditLedger:
@@ -755,7 +829,7 @@ class PACEChainCreditLedger:
     no learner state changes until ``finish`` commits the generation.
     """
 
-    snapshot_version = 1
+    snapshot_version = 2
 
     def __init__(
         self,
@@ -794,7 +868,7 @@ class PACEChainCreditLedger:
     @staticmethod
     def _entry_fingerprint(generation: int, entry: _PACEChainCredit) -> int:
         payload = (
-            "pace-chain-credit-v1",
+            "pace-chain-credit-v2",
             generation,
             entry.invalid,
             entry.invalid_reason,
@@ -854,9 +928,18 @@ class PACEChainCreditLedger:
         if feedback_class not in PACE_PREFIX_BREAK_CLASSES:
             raise ValueError("PACE chain feedback class is invalid")
         bounded_pressure = _finite_unit(pressure)
-        blame = _normalize_blame(
-            [float(expert_blame.get(expert, 0.0)) for expert in PACE_EXPERTS]
-        )
+        if set(expert_blame) != set(PACE_EXPERTS):
+            raise ValueError("PACE chain responsibility fields are invalid")
+        blame = [expert_blame[expert] for expert in PACE_EXPERTS]
+        if any(
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or not 0.0 <= float(value) <= 1.0
+            for value in blame
+        ) or sorted(float(value) for value in blame) != [0.0, 1.0]:
+            raise ValueError("PACE chain responsibility must be one-hot")
+        blame = [float(value) for value in blame]
         if feedback_class == PACE_PREFIX_BREAK_UNKNOWN:
             if feedback_scale is not None:
                 raise ValueError("PACE unknown chain feedback must have null scale")
@@ -923,7 +1006,7 @@ class PACEChainCreditLedger:
     @staticmethod
     def _weighted_blame(
         blame_mass: Sequence[float], total_mass: float
-    ) -> tuple[float, float, float]:
+    ) -> tuple[float, float]:
         normalized = _normalize_blame(
             [value / total_mass for value in blame_mass]
         )
@@ -976,45 +1059,22 @@ class PACEChainCreditLedger:
                 )
             )
         if entry.false_mass > 0.0:
-            false_blame = self._weighted_blame(
-                entry.false_blame_mass, entry.false_mass
-            )
-            recency_reuse_total = false_blame[0] + false_blame[1]
-            if recency_reuse_total > 0.0:
-                commits.append(
-                    PACEChainCommit(
-                        PACE_PREFIX_BREAK_FALSE,
-                        entry.false_pressure_mass / entry.false_mass,
-                        min(0.25, entry.false_mass),
-                        (
-                            false_blame[0] / recency_reuse_total,
-                            false_blame[1] / recency_reuse_total,
-                            0.0,
-                        ),
-                        False,
-                        True,
-                        entry.false_count,
-                        None,
-                    )
-                )
+            # A post-break reuse is useful for the independent reuse summary,
+            # but it says nothing about which eviction caused the first lost
+            # continuous prefix.  Keep it auditable and never turn it into
+            # expert regret.
             self.coalesced_false_recalls += max(0, entry.false_count - 1)
         self.committed_chains += 1
         self.true_updates += int(any(
             commit.feedback_class == PACE_PREFIX_BREAK_TRUE
             for commit in commits
         ))
-        self.false_updates += int(
-            any(
-                commit.feedback_class == PACE_PREFIX_BREAK_FALSE
-                for commit in commits
-            )
-        )
         return tuple(commits)
 
     def snapshot(self) -> dict[str, Any]:
         return {
             "snapshot_version": self.snapshot_version,
-            "contract": "pace.transactional-chain-credit.v1",
+            "contract": "pace.transactional-chain-credit.v2",
             "max_chains": self.max_chains,
             "high_threshold": self.high_threshold,
             "active_chain_count": len(self._chains),
@@ -1155,8 +1215,7 @@ class PACECompiledWeights(NamedTuple):
     learner_update_count: int
     pressure_bin: int
     recency: int
-    reuse_density: int
-    prefix_frontier: int
+    chain_value: int
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -1164,8 +1223,7 @@ class PACECompiledWeights(NamedTuple):
             "learner_update_count": self.learner_update_count,
             "pressure_bin": self.pressure_bin,
             "recency": self.recency,
-            "reuse_density": self.reuse_density,
-            "prefix_frontier": self.prefix_frontier,
+            "chain_value": self.chain_value,
         }
 
     @classmethod
@@ -1202,21 +1260,249 @@ class PACECompiledWeights(NamedTuple):
         return cls(update_count, pressure_bin, *coefficients)
 
 
+@dataclass(frozen=True)
+class PACEProposalCandidate:
+    """One complete logical eviction unit visible to both experts."""
+
+    key: Any
+    eviction_size: int
+    recency_tier: int
+    reuse_tier: int
+    frontier_tier: int
+
+
+@dataclass(frozen=True)
+class PACEExpertProposals:
+    """Two independently reviewable victim plans over one safe window."""
+
+    recency: tuple[Any, ...]
+    chain_value: tuple[Any, ...]
+
+    def for_expert(self, expert: str) -> tuple[Any, ...]:
+        if expert == "recency":
+            return self.recency
+        if expert == "chain_value":
+            return self.chain_value
+        raise ValueError("PACE selected expert is invalid")
+
+    def responsible_expert(
+        self,
+        key: Any,
+        *,
+        selected_expert: str,
+    ) -> str | None:
+        return self.responsibility(selected_expert=selected_expert).get(key)
+
+    def responsibility(self, *, selected_expert: str) -> dict[Any, str]:
+        """Return exact disagreement responsibility in O(window)."""
+
+        selected = set(self.for_expert(selected_expert))
+        alternative = set(
+            self.for_expert(
+                "chain_value" if selected_expert == "recency" else "recency"
+            )
+        )
+        return {
+            key: selected_expert for key in selected if key not in alternative
+        }
+
+    @property
+    def consensus(self) -> bool:
+        return set(self.recency) == set(self.chain_value)
+
+
+def build_expert_proposals(
+    candidates: Sequence[PACEProposalCandidate],
+    *,
+    required_size: int,
+) -> PACEExpertProposals:
+    """Build LRU and chain-value plans in O(window) with fixed 16x16 buckets."""
+
+    if type(required_size) is not int or required_size <= 0:
+        raise ValueError("PACE required proposal size must be positive")
+    seen: set[Any] = set()
+    available = 0
+    recency: list[Any] = []
+    recency_size = 0
+    buckets: list[list[PACEProposalCandidate]] = [
+        [] for _bucket in range((PACE_TIER_MAX + 1) ** 2)
+    ]
+    for candidate in candidates:
+        try:
+            hash(candidate.key)
+        except TypeError as exc:
+            raise ValueError("PACE proposal key must be hashable") from exc
+        if candidate.key in seen:
+            raise ValueError("PACE proposal window repeats a logical key")
+        seen.add(candidate.key)
+        if type(candidate.eviction_size) is not int or candidate.eviction_size <= 0:
+            raise ValueError("PACE proposal eviction size must be positive")
+        recency_tier = _strict_tier(candidate.recency_tier, "recency_tier")
+        reuse_tier = _strict_tier(candidate.reuse_tier, "reuse_tier")
+        frontier_tier = _strict_tier(candidate.frontier_tier, "frontier_tier")
+        if recency_size < required_size:
+            recency.append(candidate.key)
+            recency_size += candidate.eviction_size
+        buckets[frontier_tier * (PACE_TIER_MAX + 1) + reuse_tier].append(
+            candidate
+        )
+        available += candidate.eviction_size
+    if available < required_size:
+        raise ValueError("PACE proposal window cannot release required size")
+
+    chain_value: list[Any] = []
+    chain_size = 0
+    for bucket in buckets:
+        for candidate in bucket:
+            chain_value.append(candidate.key)
+            chain_size += candidate.eviction_size
+            if chain_size >= required_size:
+                break
+        if chain_size >= required_size:
+            break
+    if recency_size < required_size or chain_size < required_size:
+        raise ValueError("PACE expert proposal is incomplete")
+    return PACEExpertProposals(tuple(recency), tuple(chain_value))
+
+
+class PACEExpertSelector:
+    """Constant-state deterministic weighted-fair choice between two plans."""
+
+    snapshot_version = 1
+
+    def __init__(self, *, initial_credit: float = 0.5) -> None:
+        if (
+            isinstance(initial_credit, bool)
+            or not isinstance(initial_credit, (int, float))
+            or not math.isfinite(float(initial_credit))
+            or not 0.0 <= float(initial_credit) < 1.0
+        ):
+            raise ValueError("PACE selector credit must be finite and in [0, 1)")
+        self.initial_credit = float(initial_credit)
+        self.chain_value_credit = float(initial_credit)
+        self.disagreement_count = 0
+        self.consensus_count = 0
+        self.recency_selection_count = 0
+        self.chain_value_selection_count = 0
+        self.credit_reset_count = 0
+
+    def choose(
+        self,
+        proposals: PACEExpertProposals,
+        *,
+        pressure: float,
+        compiled: PACECompiledWeights,
+    ) -> str:
+        if not isinstance(proposals, PACEExpertProposals):
+            raise ValueError("PACE expert proposals are invalid")
+        PACECompiledWeights.from_snapshot(compiled.snapshot())
+        if proposals.consensus:
+            self.consensus_count += 1
+            return "recency"
+        self.disagreement_count += 1
+        if _finite_unit(pressure) <= PACE_LRU_BYPASS_PRESSURE:
+            self.recency_selection_count += 1
+            return "recency"
+        self.chain_value_credit += compiled.chain_value / PACE_WEIGHT_SCALE
+        if self.chain_value_credit >= 1.0:
+            self.chain_value_credit -= 1.0
+            self.chain_value_selection_count += 1
+            return "chain_value"
+        self.recency_selection_count += 1
+        return "recency"
+
+    def reset_credit(self) -> None:
+        self.chain_value_credit = self.initial_credit
+        self.credit_reset_count += 1
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "snapshot_version": self.snapshot_version,
+            "contract": "pace.deterministic-weighted-fair-selector.v1",
+            "initial_credit": self.initial_credit,
+            "chain_value_credit": self.chain_value_credit,
+            "disagreement_count": self.disagreement_count,
+            "consensus_count": self.consensus_count,
+            "recency_selection_count": self.recency_selection_count,
+            "chain_value_selection_count": self.chain_value_selection_count,
+            "credit_reset_count": self.credit_reset_count,
+        }
+
+    @classmethod
+    def from_snapshot(cls, snapshot: Mapping[str, Any]) -> "PACEExpertSelector":
+        expected = {
+            "snapshot_version",
+            "contract",
+            "initial_credit",
+            "chain_value_credit",
+            "disagreement_count",
+            "consensus_count",
+            "recency_selection_count",
+            "chain_value_selection_count",
+            "credit_reset_count",
+        }
+        if (
+            set(snapshot) != expected
+            or snapshot.get("snapshot_version") != cls.snapshot_version
+            or snapshot.get("contract")
+            != "pace.deterministic-weighted-fair-selector.v1"
+        ):
+            raise ValueError("PACE selector snapshot identity is invalid")
+        initial_credit = snapshot["initial_credit"]
+        if isinstance(initial_credit, bool) or not isinstance(
+            initial_credit, (int, float)
+        ):
+            raise ValueError("PACE selector snapshot initial credit is invalid")
+        selector = cls(initial_credit=float(initial_credit))
+        credit = snapshot["chain_value_credit"]
+        if (
+            isinstance(credit, bool)
+            or not isinstance(credit, (int, float))
+            or not math.isfinite(float(credit))
+            or not 0.0 <= float(credit) < 1.0
+        ):
+            raise ValueError("PACE selector snapshot credit is invalid")
+        selector.chain_value_credit = float(credit)
+        for field in (
+            "disagreement_count",
+            "consensus_count",
+            "recency_selection_count",
+            "chain_value_selection_count",
+            "credit_reset_count",
+        ):
+            value = snapshot[field]
+            if type(value) is not int or value < 0:
+                raise ValueError("PACE selector snapshot counter is invalid")
+            setattr(selector, field, value)
+        if (
+            selector.recency_selection_count
+            + selector.chain_value_selection_count
+            != selector.disagreement_count
+        ):
+            raise ValueError("PACE selector snapshot counters are inconsistent")
+        return selector
+
+
+def _chain_evictability_tier(reuse_tier: int, frontier_tier: int) -> int:
+    reuse = _strict_tier(reuse_tier, "reuse_tier")
+    frontier = _strict_tier(frontier_tier, "frontier_tier")
+    chain = (PACE_TIER_MAX - frontier) * 16 + (PACE_TIER_MAX - reuse)
+    return (chain * PACE_TIER_MAX + 127) // 255
+
+
 def pace_evictability_tier(
     recency_tier: int,
     reuse_tier: int,
     frontier_tier: int,
     compiled: PACECompiledWeights,
 ) -> int:
-    """Combine three validated integer tiers with compiled expert weights."""
+    """Compatibility-only scalar projection; v6 selection uses real plans."""
 
-    # Validated coefficients sum to 256 and tiers are in [0, 15], so the
-    # rounded result is already bounded.  The shift is exact and keeps this
-    # shared production/replay primitive cheap enough for one call/candidate.
+    recency = _strict_tier(recency_tier, "recency_tier")
+    chain_tier = _chain_evictability_tier(reuse_tier, frontier_tier)
     return (
-        compiled[2] * recency_tier
-        + compiled[3] * (15 - reuse_tier)
-        + compiled[4] * (15 - frontier_tier)
+        compiled.recency * recency
+        + compiled.chain_value * chain_tier
         + 128
     ) >> 8
 
@@ -1226,20 +1512,20 @@ def pace_expert_blame(
     reuse_tier: int,
     frontier_tier: int,
     compiled: PACECompiledWeights,
-) -> tuple[float, float, float]:
-    """Return selected-victim expert contribution shares without mappings."""
+) -> tuple[float, float]:
+    """Compatibility-only scalar shares; v6 Ghosts use exact responsibility."""
 
+    recency = _strict_tier(recency_tier, "recency_tier")
+    chain = _chain_evictability_tier(reuse_tier, frontier_tier)
     contributions = (
-        compiled.recency * recency_tier,
-        compiled.reuse_density * (PACE_TIER_MAX - reuse_tier),
-        compiled.prefix_frontier * (PACE_TIER_MAX - frontier_tier),
+        compiled.recency * recency,
+        compiled.chain_value * chain,
     )
     total = sum(contributions)
     if total <= 0:
         return (
             compiled.recency / PACE_WEIGHT_SCALE,
-            compiled.reuse_density / PACE_WEIGHT_SCALE,
-            compiled.prefix_frontier / PACE_WEIGHT_SCALE,
+            compiled.chain_value / PACE_WEIGHT_SCALE,
         )
     return tuple(value / total for value in contributions)  # type: ignore[return-value]
 
@@ -1281,8 +1567,8 @@ class PressureAdaptiveExpertWeights:
     def __init__(
         self,
         *,
-        low_prior: Sequence[float] = (0.72, 0.16, 0.12),
-        high_prior: Sequence[float] = (0.12, 0.24, 0.64),
+        low_prior: Sequence[float] = (0.72, 0.28),
+        high_prior: Sequence[float] = (0.12, 0.88),
         fast_eta: float = 0.45,
         slow_eta: float = 0.08,
         fast_share: float = 0.04,
@@ -1319,6 +1605,9 @@ class PressureAdaptiveExpertWeights:
         self.update_count = 0
         self.fast_update_count = 0
         self.slow_update_count = 0
+        self.fast_reset_count = 0
+        self.low_fast_reset_count = 0
+        self.high_fast_reset_count = 0
         self._compiled_weights: tuple[PACECompiledWeights, ...] = ()
         self._rebuild_compiled_weights()
 
@@ -1477,9 +1766,23 @@ class PressureAdaptiveExpertWeights:
         self._rebuild_compiled_weights()
         return True
 
+    def reset_fast(self, regime: str) -> None:
+        """Reset only one destination fast bank after a confirmed drift."""
+
+        if regime not in {"low", "high"}:
+            raise ValueError("PACE fast reset regime is invalid")
+        self._fast[regime] = list(self._priors[regime])
+        self.update_count += 1
+        self.fast_reset_count += 1
+        if regime == "low":
+            self.low_fast_reset_count += 1
+        else:
+            self.high_fast_reset_count += 1
+        self._rebuild_compiled_weights()
+
     def snapshot(self) -> dict[str, Any]:
         return {
-            "snapshot_version": 3,
+            "snapshot_version": 4,
             "algorithm": "pressure_conditioned_negative_entropy_multiplicative_weights",
             "scoring_contract": PACE_SCORING_CONTRACT,
             "compiled_state_contract": PACE_COMPILED_STATE_CONTRACT,
@@ -1498,6 +1801,9 @@ class PressureAdaptiveExpertWeights:
             "update_count": self.update_count,
             "fast_update_count": self.fast_update_count,
             "slow_update_count": self.slow_update_count,
+            "fast_reset_count": self.fast_reset_count,
+            "low_fast_reset_count": self.low_fast_reset_count,
+            "high_fast_reset_count": self.high_fast_reset_count,
         }
 
     @classmethod
@@ -1508,7 +1814,7 @@ class PressureAdaptiveExpertWeights:
         """Restore an independently captured pre-decision learner state."""
 
         if (
-            snapshot.get("snapshot_version") != 3
+            snapshot.get("snapshot_version") != 4
             or snapshot.get("algorithm")
             != "pressure_conditioned_negative_entropy_multiplicative_weights"
             or snapshot.get("scoring_contract") != PACE_SCORING_CONTRACT
@@ -1562,18 +1868,34 @@ class PressureAdaptiveExpertWeights:
             raise ValueError("PACE learner snapshot update count is negative")
         fast_update_count = snapshot.get("fast_update_count")
         slow_update_count = snapshot.get("slow_update_count")
+        fast_reset_count = snapshot.get("fast_reset_count")
+        low_fast_reset_count = snapshot.get("low_fast_reset_count")
+        high_fast_reset_count = snapshot.get("high_fast_reset_count")
         if (
             type(fast_update_count) is not int
             or type(slow_update_count) is not int
+            or type(fast_reset_count) is not int
+            or type(low_fast_reset_count) is not int
+            or type(high_fast_reset_count) is not int
             or fast_update_count < 0
             or slow_update_count < 0
+            or fast_reset_count < 0
+            or low_fast_reset_count < 0
+            or high_fast_reset_count < 0
             or fast_update_count > update_count
             or slow_update_count > update_count
+            or fast_reset_count > update_count
+            or low_fast_reset_count + high_fast_reset_count
+            != fast_reset_count
+            or fast_update_count + fast_reset_count > update_count
         ):
             raise ValueError("PACE learner route counters are invalid")
         learner.update_count = update_count
         learner.fast_update_count = fast_update_count
         learner.slow_update_count = slow_update_count
+        learner.fast_reset_count = fast_reset_count
+        learner.low_fast_reset_count = low_fast_reset_count
+        learner.high_fast_reset_count = high_fast_reset_count
         learner._rebuild_compiled_weights()
         return learner
 
@@ -1615,21 +1937,20 @@ class PACEGhostTracker:
         key: Any,
         *,
         pressure: float,
-        expert_blame: Mapping[str, float],
+        selected_expert: str,
         observation_step: int,
         episode_generation: int = 1,
     ) -> None:
         if type(episode_generation) is not int or episode_generation <= 0:
             raise ValueError("PACE Ghost episode generation must be positive")
-        blame = _normalize_blame(
-            [max(0.0, float(expert_blame.get(expert, 0.0))) for expert in PACE_EXPERTS]
-        )
+        if selected_expert not in PACE_EXPERTS:
+            raise ValueError("PACE Ghost selected expert is invalid")
         if self.evicted_registry.pop(key, None) is not None:
             self.overwritten_evictions += 1
         self.evicted_registry[key] = {
             "step": max(0, int(observation_step)),
             "pressure": _finite_unit(pressure),
-            "expert_blame": dict(zip(PACE_EXPERTS, blame, strict=True)),
+            "selected_expert": selected_expert,
             "episode_generation": episode_generation,
         }
         while len(self.evicted_registry) > self.max_registry:
@@ -1671,7 +1992,7 @@ class PACEGhostTracker:
         self.total_recalls += 1
         return {
             "pressure": float(record["pressure"]),
-            "expert_blame": dict(record["expert_blame"]),
+            "selected_expert": str(record["selected_expert"]),
             "feedback_weight": feedback_weight,
             "prefix_break_recall": prefix_break_recall,
             "feedback_class_scale": class_scale,
@@ -1730,8 +2051,10 @@ def rank_candidates(
         )
         expert_tiers = (
             min(PACE_TIER_MAX, max(0, candidate.age_steps).bit_length()),
-            PACE_TIER_MAX - protection.reuse_tier,
-            PACE_TIER_MAX - protection.frontier_tier,
+            _chain_evictability_tier(
+                protection.reuse_tier,
+                protection.frontier_tier,
+            ),
         )
         scores = {
             expert: expert_tiers[index] / PACE_TIER_MAX
@@ -1813,7 +2136,10 @@ __all__ = [
     "PACEChainCommit",
     "PACEChainCreditLedger",
     "PACECompiledWeights",
+    "PACEExpertProposals",
+    "PACEExpertSelector",
     "PACEGhostTracker",
+    "PACEProposalCandidate",
     "PACEProtection",
     "PACEPressureEpisodeTracker",
     "PACERanking",
@@ -1829,6 +2155,7 @@ __all__ = [
     "PrefixBreakFinishResult",
     "compile_candidate_protection",
     "compile_recency_tier",
+    "build_expert_proposals",
     "pace_effective_pressure",
     "pace_evictability_tier",
     "pace_expert_blame",

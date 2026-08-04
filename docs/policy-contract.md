@@ -31,7 +31,7 @@ primary admission    CPU replacement     SSD backing/load gate
 | mode | CPU replacement | 发布状态 |
 |---|---|---|
 | `saver` | 既有八维评分 + Ghost引导的负熵正则乘法权重更新 | 默认兼容路径 |
-| `pace`（输入别名`ghost-pace`） | `ghost-pace.v5`三专家 + 请求链事务Ghost反馈 | 非默认候选 |
+| `pace`（输入别名`ghost-pace`） | `ghost-pace.v6`双proposal精确责任 + 请求链事务Ghost反馈 | 非默认候选 |
 | `lru` | 同数据面、准入和backing合同下的LRU候选顺序 | baseline |
 | `arc` | vLLM原生ARC路径 | 历史诊断基线 |
 
@@ -99,7 +99,7 @@ hit/miss维护同式EWMA；它仍是顺序replacement压力代理，不包含act
 PACE native reference replay必须从捕获的raw occupancy、miss EWMA和样本数重新计算同一
 effective pressure，并逐项核对availability；不得直接信任一个可手改的最终pressure数值。
 
-PACE v5沿用v4的compiled tier字节和公式，把候选保护编译移出驱逐热路径。`reuse_tier`和`frontier_tier`只在请求位置绑定、真实
+PACE v6沿用已闭合的compiled tier字节，把候选保护编译移出驱逐热路径。`reuse_tier`和`frontier_tier`只在请求位置绑定、真实
 ready/reuse或request-finish等已发生边界更新；批量位置绑定只在完整order后做一次`O(prefix)`
 编译，逐块lookup只在dependent bit-length跨`1/2/4/8`时刷新至多四个历史frontier，禁止每块
 重扫整个prefix形成`O(prefix²)`；`recency_tier`仍在每次decision由当前scheduler
@@ -107,11 +107,13 @@ step与最后真实访问步计算，不能缓存旧年龄。未绑定请求位�
 `position_known=false`，不得把默认`token_start=0`误作前缀头部证据。已知位置使用
 `max(0, 10 - (token_start // token_count).bit_length())`形成跨长上下文缓慢衰减的基础保护，
 再叠加已经观测的dependent/sharing/completion证据；不读取未来request length。三类tier均为
-`[0,15]`整数，学习器只在成功Ghost recall
-后重建17个pressure bin的整数权重（总和256）；选择只读取当前bin和候选紧凑状态。普通单KV
-group、`n=1`走一次线性扫描，其余路径使用固定16桶；没有候选窗口排序、median、逐候选
-`log1p`或临时`PolicySignals`快照。`effective_pressure<=0.20`时允许直接使用窗口LRU顺序，但
-仍形成事务proposal并在实际逐出后登记Ghost，以保留低压持平、高压学习接管的行为。
+`[0,15]`整数。`recency`按窗口LRU顺序提出完整方案；`chain_value`按最低frontier、最低reuse、
+LRU tie-break用固定16×16桶提出另一完整方案。学习器只在可归责的首断点Ghost recall事务提交后
+重建17个pressure bin的双专家整数权重（总和256）；选择只读取当前bin和候选紧凑状态，不再把
+三个相关feature contribution冒充三个独立策略专家。选择和责任闭合均为`O(window)`，没有
+full-resident扫描、候选排序、median、逐候选`log1p`或临时`PolicySignals`快照。
+`effective_pressure<=0.20`时选择`recency`方案；高压使用确定性weighted-fair调度，使在线权重
+控制两套真实方案的选择频率。
 
 ## 3. 决策合同
 
@@ -180,18 +182,21 @@ group、`n=1`走一次线性扫描，其余路径使用固定16桶；没有候�
 1. 先在原`max(64,4*n)`物理候选窗口内按native content identity合并同一逻辑KV块的可见group，
    对逻辑块只评分一次，再从选中逻辑组中精确返回`n`个原窗口物理key；不得扩窗、读取窗口外
    resident对象或因group交错把每个物理key独立当成不同逻辑收益；
-2. victim选择只形成物理pending proposal，不创建Ghost、不更新专家；cache policy实际删除
-   本轮有效proposal中的首个物理key后，才把当次pressure和三个专家的归一化blame按逻辑content
-   写入最多512项的Ghost registry；同一逻辑淘汰的后续group不得重复登记；
+2. victim选择只形成物理pending proposal，不创建Ghost、不更新专家；`recency`与`chain_value`
+   分别给出完整方案后，只有选中方案逐出、另一方案保留的逻辑content才具有相对责任。cache
+   policy实际删除本轮有效proposal中的首个物理key后，才把pressure和唯一责任专家写入最多
+   512项的Ghost registry；两方案共识项不登记相对责任，同一逻辑淘汰的后续group不得重复登记；
 3. 进入下一次decision仍未应用的proposal必须丢弃；fallback、无proposal物理淘汰或未应用
    proposal都不训练；
 4. 同一请求的全部预期KV group真实ready后，逻辑content才可产生一次延迟loss并写入该请求的
    opaque generation事务；请求结束前不得改变learner。按scheduler step半衰期衰减，过旧recall
    记为censored，不把“长期没回来”反推为奖励；
-5. registry溢出、重复覆盖、recall和censored recall分别计数；
+5. registry溢出、recall和censored recall分别计数；同一content已有未消费Ghost时保留首次
+   责任，不以较晚proposal覆盖；
 6. 低/高压力各保存fast/slow两份常数规模权重，快速记忆追踪phase shift，慢速记忆和向先验
-   小幅回归防止一次热点永久主导；只在请求事务提交后编译17个pressure bin，选择仍只遍历
-   当前候选窗口；
+   小幅回归防止一次热点永久主导；在线pressure发生regime切换时只标记目标fast bank，直到
+   干净chain finish才事务化重置一次并重置selector credit，slow memory保留。只在事务提交后
+   编译17个pressure bin，选择仍只遍历当前候选窗口；
 7. compiled-only候选不得混入raw字段，raw+compiled诊断行必须逐项闭合；旧recency tier、错误
    geometry、未知位置伪装为位置0或不匹配的compiled weights均fail closed并由adapter回退LRU。
 8. 数据层只在完整逻辑CPU访问结果闭合后生成`prefix_break_recall=true|false|unknown`：此前链
@@ -202,27 +207,28 @@ group、`n=1`走一次线性扫描，其余路径使用固定16桶；没有候�
    只能得到unknown，观察路径绝不自动重新注册。
    request ID只作tracker内部关联，策略只收到三态和opaque generation；tracker decision摘要仅含单调generation、
    outcome sequence、状态和计数，不含request ID的明文、repr或hash。
-9. 真实Ghost recall的selected-blame scale固定为`true: 1.0*decay`、
-   `false: 0.25*decay`、`unknown: no update`。unknown仍消费已提交Ghost，不能降级为false；
+9. 真实Ghost recall只有首断点`true`形成`1.0*decay`的一热责任loss；`false`仅保留为复用审计，
+   不产生主乘法权重更新；`unknown`同样不更新。unknown仍消费已提交Ghost，不能降级为false；
    一旦出现unknown、乱序、残缺、rollback或tracker/cap淘汰，整条generation事务必须丢弃。
    完整事务固定为pending decision → 真实physical eviction → Ghost → 真实ready recall；
    resource-skipped、失败删除、失败ready或未应用proposal都不得学习。
-10. 同一generation至多提交一个true和一个聚合false更新。重复false先合并，整链总权重仍钳制
-    到`0.25`；false只更新slow recency/reuse，prefix-frontier loss固定为0，不能再用大量散点复用
-    污染快速前缀保护。
+10. 同一generation至多提交一个聚合true更新；重复false只合并计数，不得把首断点之后的散点
+    复用转成专家奖励或惩罚，以免污染连续prefix目标。
 11. true始终允许进入slow；只有其驱逐episode与请求结束时当前episode相同、且两端都处于已观测
     高压区时才同时进入fast。跨episode或低压true不得追写fast。episode只由
     `effective_pressure > 0.20`的在线变化生成，不读取phase/scenario/pressure_class标签。
-12. chain ledger最多4096条，每条只保存常数大小的计数、质量、pressure和三专家blame；请求结束
+12. chain ledger最多4096条，每条只保存常数大小的计数、质量、pressure和双专家一热责任；请求结束
     commit/abort摊销`O(1)`。生产和replay必须在同一结束边界提交，原生决策快照同时绑定episode、
     chain摘要和最后一次已应用反馈。
 
-PACE策略身份为`ghost-pace.v5`，scoring/learner contract为
-`pace.transactional-chain-credit-compiled-prefix-frontier-tier.v6`；compiled-state contract继续为
-`pace.compiled-pressure-bank-candidate-tier.v2`。v1/v2/v3/v4只读历史身份不得由当前factory构造。
+PACE策略身份为`ghost-pace.v6`，scoring/learner contract为
+`pace.causal-two-proposal-transactional-chain-value.v7`；compiled-state contract为
+`pace.compiled-two-expert-pressure-bank-candidate-tier.v3`。v1/v2/v3/v4/v5只读历史身份不得由
+当前factory构造。
 
-既有`saver`的准确公开名称是“Ghost引导的负熵正则乘法权重更新”；新`pace`是其压力条件化
-三专家改革候选。除非后续给出与实现一致的目标函数和推导，比赛材料都不得扩大表述为已经
+既有`saver`与新`pace`的准确公开名称是“Ghost引导的负熵正则乘法权重更新”；新`pace`是其
+压力条件化双proposal精确责任改革候选。除非后续给出与实现一致的目标函数和推导，比赛材料
+都不得扩大表述为已经
 证明的完整FTRL-Proximal、LeCaR、CACHEUS或bandit regret保证。
 
 生产适配器默认关闭随机探索。专门策略实验若显式启用探索，必须先经过cold-start观察，
@@ -257,8 +263,9 @@ PACE的`policy_feedback`和`policy_weight_update`必须携带`policy_mode=pace`�
 携带`ghost_feedback_scope=logical_content`、logical content identity、三态反馈及实际scale。
 请求结束才产生的权重事件使用`ghost_feedback_scope=logical_content_chain`，并记录opaque
 generation、事务提交摘要及更新前后权重；不得把recall时的stage遥测冒充已更新learner。
-diagnostic decision可记录完整有界candidate table；每行只含rank、三个tier、三个整数加权贡献、
-总整数tier、selected和selected blame。此前最近一次真正更新learner的反馈只能作为decision-level
+diagnostic decision可记录完整有界candidate table；每行只含两个expert rank、三个观测tier、
+两个proposal membership、selected、全表一致的selected expert和仅分歧selected项存在的责任。
+此前最近一次真正更新learner的反馈只能作为decision-level
 `last_applied_prefix_break_feedback`记录；它不是当前candidate或当前selected victim的未来反馈。
 诊断可再用显式`diagnostic_event_seq`只对一个预登记decision生成完整表；其他decision不得二次
 扫描。summary/calibration不生成该表。汇总中的

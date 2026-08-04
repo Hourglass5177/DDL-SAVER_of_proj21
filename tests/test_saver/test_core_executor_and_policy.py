@@ -207,15 +207,30 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
 
     def commit_pace_ghost(coordinator, key, *, token_start):
         content_id = coordinator.content_id(key)
+        lru_key = b"l" * 32 + (0).to_bytes(4, "big")
+        lru_content_id = coordinator.content_id(lru_key)
         assert coordinator.eviction_engine.select_victims(
             [
+                (
+                    lru_key,
+                    {
+                        "logical_content_id": lru_content_id,
+                        "group_index": 0,
+                        "expected_kv_groups": 1,
+                        "last_access_step": 0,
+                        "access_count": 8,
+                        "reuse_count": 7,
+                        "token_start": 0,
+                        "token_count": 16,
+                    },
+                ),
                 (
                     key,
                     {
                         "logical_content_id": content_id,
                         "group_index": 0,
                         "expected_kv_groups": 1,
-                        "last_access_step": 0,
+                        "last_access_step": 1,
                         "access_count": 1,
                         "reuse_count": 0,
                         "token_start": token_start,
@@ -659,13 +674,11 @@ def test_pace_v2_compiled_hot_path_is_strict_and_transactional():
         current_step=64,
         pressure=0.0,
     ) == ["keep", "victim"]
-    for key in ("keep", "victim"):
-        assert bypass.record_eviction(key, observation_step=64)
-        assert bypass.ghosts.evicted_registry[key]["expert_blame"] == {
-            "recency": 1.0,
-            "reuse_density": 0.0,
-            "prefix_frontier": 0.0,
-        }
+    assert bypass.record_eviction("keep", observation_step=64)
+    assert bypass.record_eviction("victim", observation_step=64) is False
+    assert bypass.ghosts.evicted_registry["keep"]["selected_expert"] == (
+        "recency"
+    )
 
 
 def test_pace_request_frontier_compiles_once_after_complete_binding():
@@ -852,12 +865,22 @@ def test_pace_scheduler_access_step_closes_snapshot_without_changing_recall():
             "victim",
             {
                 "last_access_step": 0,
-                "access_count": 1,
-                "reuse_count": 0,
+                "access_count": 8,
+                "reuse_count": 7,
                 "token_start": 0,
                 "token_count": 16,
             },
-        )
+        ),
+        (
+            "chain-victim",
+            {
+                "last_access_step": 9,
+                "access_count": 1,
+                "reuse_count": 0,
+                "token_start": 4096,
+                "token_count": 16,
+            },
+        ),
     ]
     assert engine.select_victims(
         candidate,

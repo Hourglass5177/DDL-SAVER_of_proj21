@@ -25,16 +25,16 @@ from src.saver.scoring.pace_learner import (
     PACE_WEIGHT_SCALE,
     PACECandidate,
     PACEChainCreditLedger,
+    PACEExpertProposals,
+    PACEExpertSelector,
     PACEGhostTracker,
+    PACEProposalCandidate,
     PACEPressureEpisodeTracker,
     PressureAdaptiveExpertWeights,
+    build_expert_proposals,
     compile_candidate_protection,
     compile_recency_tier,
-    pace_evictability_tier,
-    pace_expert_blame,
-    rank_candidates,
     pace_effective_pressure,
-    select_required,
 )
 
 from .contracts import (
@@ -1839,7 +1839,9 @@ class _PACEProjection:
     selected: tuple[str, ...]
     pressure: float
     episode_generation: int
-    expert_blame: Mapping[str, tuple[float, float, float]]
+    proposals: PACEExpertProposals
+    selected_expert: str
+    responsible_expert: Mapping[str, str | None]
 
 
 class GhostPACEPolicy:
@@ -1871,7 +1873,7 @@ class GhostPACEPolicy:
             raise ValueError("feedback_ledger must be boolean")
         if feedback_ledger:
             raise ValueError(
-                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v5"
+                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v6"
             )
         if diagnostic_event_seq is not None and (
             isinstance(diagnostic_event_seq, bool)
@@ -1890,6 +1892,7 @@ class GhostPACEPolicy:
         self._learner = PressureAdaptiveExpertWeights()
         self._pressure_episodes = PACEPressureEpisodeTracker()
         self._chain_credit = PACEChainCreditLedger()
+        self._selector = PACEExpertSelector()
         self._learner_state_sha256 = sha256_json(self._learner.snapshot())
         self._ghosts = PACEGhostTracker()
         self._ghost_fingerprint = 0
@@ -1913,7 +1916,7 @@ class GhostPACEPolicy:
         return MappingProxyType(
             {
                 "algorithm": (
-                    "pressure_conditioned_transactional_chain_credit_"
+                    "causal_two_proposal_pressure_conditioned_transactional_"
                     "negative_entropy_multiplicative_weights"
                 ),
                 "candidate_scope": "current_replay_window_only",
@@ -1924,10 +1927,13 @@ class GhostPACEPolicy:
                 "weight_scale": PACE_WEIGHT_SCALE,
                 "feedback": (
                     "successful_eviction_then_delayed_ghost_recall_"
-                    "transaction_finish_true_fast_slow_false_once_slow_"
+                    "transaction_finish_true_responsible_expert_false_no_regret_"
                     "unknown_abort"
                 ),
-                "selection": "feedback_compiled_tier_linear_n1_fast_path",
+                "selection": (
+                    "recency_chain_value_real_proposals_deterministic_"
+                    "weighted_fair"
+                ),
                 "lru_bypass_pressure": PACE_LRU_BYPASS_PRESSURE,
                 "pressure": (
                     "observed_miss_ewma_0.05_with_cpu_occupancy_floor_0.15"
@@ -1936,7 +1942,7 @@ class GhostPACEPolicy:
                 "dependent_count": "unobserved_in_logical_replay",
                 "is_complete": "unobserved_in_logical_replay",
                 "max_history": self._max_history,
-                "policy_version": "v5",
+                "policy_version": "v6",
                 "diagnostic_candidate_table": self._diagnostic,
                 "diagnostic_event_seq": self._diagnostic_event_seq,
                 "feedback_ledger": self._feedback_ledger,
@@ -2009,15 +2015,12 @@ class GhostPACEPolicy:
         return int(
             sha256_json(
                 [
-                    "pace-ghost-v5",
+                    "pace-ghost-v6",
                     content_id,
                     int(record["step"]),
                     float(record["pressure"]),
                     int(record["episode_generation"]),
-                    [
-                        float(record["expert_blame"][expert])
-                        for expert in PACE_EXPERTS
-                    ],
+                    str(record["selected_expert"]),
                 ]
             ),
             16,
@@ -2028,16 +2031,14 @@ class GhostPACEPolicy:
         content_id: str,
         *,
         pressure: float,
-        expert_blame: Mapping[str, float],
+        selected_expert: str,
         observation_step: int,
         episode_generation: int,
-    ) -> None:
+    ) -> bool:
         existing = self._ghosts.evicted_registry.get(content_id)
         if existing is not None:
-            self._ghost_fingerprint ^= self._ghost_entry_fingerprint(
-                content_id, existing
-            )
-        elif len(self._ghosts.evicted_registry) >= self._ghosts.max_registry:
+            return False
+        if len(self._ghosts.evicted_registry) >= self._ghosts.max_registry:
             overflow_id, overflow = next(
                 iter(self._ghosts.evicted_registry.items())
             )
@@ -2047,7 +2048,7 @@ class GhostPACEPolicy:
         self._ghosts.record_eviction(
             content_id,
             pressure=pressure,
-            expert_blame=expert_blame,
+            selected_expert=selected_expert,
             observation_step=observation_step,
             episode_generation=episode_generation,
         )
@@ -2055,6 +2056,7 @@ class GhostPACEPolicy:
         self._ghost_fingerprint ^= self._ghost_entry_fingerprint(
             content_id, stored
         )
+        return True
 
     def on_access(self, event: PolicyAccessEvent) -> None:
         # Logical demand is not yet a successful reuse.  Production consumes a
@@ -2113,7 +2115,10 @@ class GhostPACEPolicy:
                 feedback_class=prefix_break_recall,
                 feedback_scale=feedback_scale,
                 pressure=float(recall["pressure"]),
-                expert_blame=recall["expert_blame"],
+                expert_blame={
+                    expert: float(expert == recall["selected_expert"])
+                    for expert in PACE_EXPERTS
+                },
                 eviction_episode_generation=int(
                     recall["eviction_episode_generation"]
                 ),
@@ -2206,10 +2211,17 @@ class GhostPACEPolicy:
                 "selected": list(pending_projection.selected),
                 "pressure": pending_projection.pressure,
                 "episode_generation": pending_projection.episode_generation,
-                "expert_blame": [
+                "proposals": {
+                    "recency": list(pending_projection.proposals.recency),
+                    "chain_value": list(
+                        pending_projection.proposals.chain_value
+                    ),
+                },
+                "selected_expert": pending_projection.selected_expert,
+                "responsible_expert": [
                     [
                         content_id,
-                        list(pending_projection.expert_blame[content_id]),
+                        pending_projection.responsible_expert[content_id],
                     ]
                     for content_id in pending_projection.selected
                 ],
@@ -2227,6 +2239,7 @@ class GhostPACEPolicy:
             "last_pressure_event_seq": self._last_pressure_event_seq,
             "last_cpu_pressure": self._last_cpu_pressure,
             "pressure_episode": self._pressure_episodes.snapshot(),
+            "expert_selector": self._selector.snapshot(),
             "chain_credit": self._chain_credit.snapshot(),
             "history_entry_count": len(self._history),
             "history_fingerprint": f"{self._history_fingerprint:064x}",
@@ -2263,81 +2276,62 @@ class GhostPACEPolicy:
         self._last_cpu_pressure = cpu_pressure
         episode_generation = self._pressure_episodes.observe(pressure)
         compiled = self._learner.compiled_weights(pressure)
-        selected_rows: list[
-            tuple[ResidentCandidate, tuple[int, int, int], int]
-        ] = []
-        if pressure <= PACE_LRU_BYPASS_PRESSURE:
-            released = 0
-            for candidate in context.candidates:
-                tiers = self._compiled_candidate_tiers(
+        candidate_rows = tuple(
+            (
+                candidate,
+                self._compiled_candidate_tiers(
                     candidate,
                     event_seq=context.event_seq,
-                )
-                selected_rows.append((candidate, tiers, PACE_TIER_MAX))
-                released += candidate.logical_bytes
-                if released >= context.required_free_bytes:
-                    break
-        else:
-            best: tuple[ResidentCandidate, tuple[int, int, int], int] | None = None
-            for candidate in context.candidates:
-                tiers = self._compiled_candidate_tiers(
-                    candidate,
-                    event_seq=context.event_seq,
-                )
-                tier = pace_evictability_tier(*tiers, compiled)
-                if candidate.logical_bytes >= context.required_free_bytes:
-                    if best is None or tier > best[2]:
-                        best = (candidate, tiers, tier)
-            if best is not None:
-                selected_rows.append(best)
-            else:
-                buckets: list[
-                    list[tuple[ResidentCandidate, tuple[int, int, int], int]]
-                ] = [[] for _tier in range(PACE_TIER_MAX + 1)]
-                for candidate in context.candidates:
-                    tiers = self._compiled_candidate_tiers(
-                        candidate,
-                        event_seq=context.event_seq,
-                    )
-                    tier = pace_evictability_tier(*tiers, compiled)
-                    buckets[tier].append((candidate, tiers, tier))
-                released = 0
-                for tier in range(PACE_TIER_MAX, -1, -1):
-                    for row in buckets[tier]:
-                        selected_rows.append(row)
-                        released += row[0].logical_bytes
-                        if released >= context.required_free_bytes:
-                            break
-                    if released >= context.required_free_bytes:
-                        break
-        if sum(row[0].logical_bytes for row in selected_rows) < (
-            context.required_free_bytes
-        ):
-            raise ReplayError("Ghost-PACE candidate window cannot release required bytes")
-        selected = tuple(
-            row[0].logical_content_id for row in selected_rows
+                ),
+            )
+            for candidate in context.candidates
         )
+        try:
+            proposals = build_expert_proposals(
+                tuple(
+                    PACEProposalCandidate(
+                        candidate.logical_content_id,
+                        candidate.logical_bytes,
+                        tiers[0],
+                        tiers[1],
+                        tiers[2],
+                    )
+                    for candidate, tiers in candidate_rows
+                ),
+                required_size=context.required_free_bytes,
+            )
+        except ValueError as exc:
+            raise ReplayError(
+                "Ghost-PACE candidate window cannot release required bytes"
+            ) from exc
+        selected_expert = self._selector.choose(
+            proposals,
+            pressure=pressure,
+            compiled=compiled,
+        )
+        selected = proposals.for_expert(selected_expert)
         if not selected:
             raise ReplayError("Ghost-PACE could not release the required bytes")
-        expert_blame = {
-            candidate.logical_content_id: (
-                (1.0, 0.0, 0.0)
-                if pressure <= PACE_LRU_BYPASS_PRESSURE
-                else pace_expert_blame(*tiers, compiled)
-            )
-            for candidate, tiers, _tier in selected_rows
+        responsibility = proposals.responsibility(
+            selected_expert=selected_expert
+        )
+        responsible_expert = {
+            content_id: responsibility.get(content_id)
+            for content_id in selected
         }
         self._pending_projection = _PACEProjection(
             event_seq=context.event_seq,
             selected=selected,
             pressure=pressure,
             episode_generation=episode_generation,
-            expert_blame=expert_blame,
+            proposals=proposals,
+            selected_expert=selected_expert,
+            responsible_expert=responsible_expert,
         )
         reason = (
-            "ghost_pace_v5_low_pressure_lru_bypass"
+            "ghost_pace_v6_two_expert_low_pressure_recency"
             if pressure <= PACE_LRU_BYPASS_PRESSURE
-            else "ghost_pace_v5_transactional_chain_credit_compiled_prefix_frontier"
+            else f"ghost_pace_v6_two_expert_{selected_expert}"
         )
         if context.candidate_window_truncated:
             reason += "_bounded"
@@ -2346,71 +2340,63 @@ class GhostPACEPolicy:
             self._diagnostic_event_seq is None
             or context.event_seq == self._diagnostic_event_seq
         ):
-            diagnostic_rows: list[
-                tuple[ResidentCandidate, tuple[int, int, int], int]
-            ] = []
-            for candidate in context.candidates:
-                tiers = self._compiled_candidate_tiers(
-                    candidate,
-                    event_seq=context.event_seq,
-                )
-                diagnostic_rows.append(
-                    (
-                        candidate,
-                        tiers,
-                        pace_evictability_tier(*tiers, compiled),
-                    )
-                )
-            ranked = (
-                list(range(len(diagnostic_rows)))
-                if pressure <= PACE_LRU_BYPASS_PRESSURE
-                else sorted(
-                    range(len(diagnostic_rows)),
-                    key=lambda index: (-diagnostic_rows[index][2], index),
-                )
-            )
-            rank_by_index = {
-                candidate_index: rank
-                for rank, candidate_index in enumerate(ranked, start=1)
+            recency_rank = {
+                candidate.logical_content_id: index + 1
+                for index, (candidate, _tiers) in enumerate(candidate_rows)
             }
+            chain_order = sorted(
+                candidate_rows,
+                key=lambda row: (
+                    row[1][2],
+                    row[1][1],
+                    recency_rank[row[0].logical_content_id],
+                ),
+            )
+            chain_rank = {
+                candidate.logical_content_id: index + 1
+                for index, (candidate, _tiers) in enumerate(chain_order)
+            }
+            recency_plan = set(proposals.recency)
+            chain_plan = set(proposals.chain_value)
             selected_set = set(selected)
             table: list[Mapping[str, Any]] = []
-            for index, (candidate, tiers, total) in enumerate(diagnostic_rows):
+            for candidate, tiers in candidate_rows:
                 recency, reuse, frontier = tiers
-                contributions = (
-                    compiled.recency * recency,
-                    compiled.reuse_density * (PACE_TIER_MAX - reuse),
-                    compiled.prefix_frontier * (PACE_TIER_MAX - frontier),
-                )
                 content_id = candidate.logical_content_id
-                blame = expert_blame.get(content_id)
                 table.append(
                     {
                         "logical_content_id": content_id,
-                        "rank": rank_by_index[index],
+                        "expert_ranks": {
+                            "recency": recency_rank[content_id],
+                            "chain_value": chain_rank[content_id],
+                        },
                         "tiers": {
                             "recency": recency,
                             "reuse_density": reuse,
                             "prefix_frontier": frontier,
                         },
-                        "weighted_contributions": dict(
-                            zip(PACE_EXPERTS, contributions, strict=True)
-                        ),
-                        "total_integer_tier": total,
+                        "proposed_by": {
+                            "recency": content_id in recency_plan,
+                            "chain_value": content_id in chain_plan,
+                        },
                         "selected": content_id in selected_set,
-                        "blame": (
-                            dict(zip(PACE_EXPERTS, blame, strict=True))
-                            if blame is not None
-                            else None
+                        "selected_expert": selected_expert,
+                        "responsible_expert": responsible_expert.get(
+                            content_id
                         ),
                     }
                 )
             candidate_table = tuple(table)
+        rank_for_selected = (
+            {key: index + 1 for index, key in enumerate(proposals.recency)}
+            if selected_expert == "recency"
+            else {key: index + 1 for index, key in enumerate(proposals.chain_value)}
+        )
         return VictimDecision(
             selected,
             candidate_scores={
-                candidate.logical_content_id: tier / PACE_TIER_MAX
-                for candidate, _tiers, tier in selected_rows
+                content_id: 1.0 / rank_for_selected[content_id]
+                for content_id in selected
             },
             reason=reason,
             policy_state_digest=_state_digest(
@@ -2451,16 +2437,13 @@ class GhostPACEPolicy:
                 and feedback.outcome == "logical_applied"
             ):
                 for content_id in feedback.logical_content_ids:
+                    responsible = projection.responsible_expert[content_id]
+                    if responsible is None:
+                        continue
                     self._record_ghost(
                         content_id,
                         pressure=projection.pressure,
-                        expert_blame=dict(
-                            zip(
-                                PACE_EXPERTS,
-                                projection.expert_blame[content_id],
-                                strict=True,
-                            )
-                        ),
+                        selected_expert=responsible,
                         observation_step=feedback.event_seq,
                         episode_generation=projection.episode_generation,
                     )
@@ -2527,6 +2510,12 @@ class GhostPACEPolicy:
             current_episode_generation=current_episode,
             current_regime=regime,
         )
+        reset_regime = self._pressure_episodes.commit_pending_reset(
+            commit_allowed=commit_allowed
+        )
+        if reset_regime is not None:
+            self._learner.reset_fast(reset_regime)
+            self._selector.reset_credit()
         applied: list[dict[str, Any]] = []
         for commit in commits:
             updated = self._learner.update(
@@ -2551,12 +2540,13 @@ class GhostPACEPolicy:
                     "source_count": commit.source_count,
                 }
             )
-        if applied:
+        if applied or reset_regime is not None:
             self._learner_state_sha256 = sha256_json(self._learner.snapshot())
-        if commits or not commit_allowed:
+        if commits or reset_regime is not None or not commit_allowed:
             self._last_feedback = {
                 "event_seq": event_seq,
                 "transaction_commit_allowed": commit_allowed,
+                "fast_reset_regime": reset_regime,
                 "transaction_updates": applied,
             }
 
@@ -2589,7 +2579,7 @@ def create_policy(
             )
         if policy_name in {"pace", "ghost-pace", PACE_POLICY_ID}:
             raise ReplayError(
-                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v5"
+                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v6"
             )
         else:
             raise ReplayError("feedback_ledger is supported only by Ghost-PACE")
@@ -2628,6 +2618,7 @@ def create_policy(
         "ghost-pace.v2",
         "ghost-pace.v3",
         "ghost-pace.v4",
+        "ghost-pace.v5",
     }:
         raise ReplayError(
             f"{policy_name} is historical read-only and cannot be constructed"
