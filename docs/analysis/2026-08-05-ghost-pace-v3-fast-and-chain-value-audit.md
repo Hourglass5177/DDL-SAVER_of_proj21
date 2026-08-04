@@ -1,7 +1,7 @@
-# Ghost-PACE v3 Fast No-Go与连续Prefix链价值审计
+# Ghost-PACE v3/v4 Fast No-Go与连续Prefix链价值审计
 
-> 日期：2026-08-05。本文记录`ghost-pace.v3`在canonical calibration上的一次Fast、请求级
-> 只读重建、WSL/云端环境边界和下一轮策略改革约束。逻辑回放与action cost不是原生GPU、
+> 日期：2026-08-05。本文记录`ghost-pace.v3/v4`在canonical calibration上的Fast、请求级
+> 只读重建、WSL/云端环境边界和后续策略改革约束。逻辑回放与action cost不是原生GPU、
 > 有效上下文、吞吐、goodput、物理命中或访问延迟结论。
 
 ## 1. 结论先行
@@ -17,6 +17,12 @@ Candidate repeat、heldout、原生策略A/B、goodput或容量搜索。
 是否复用”学习，不能区分“该块是未来请求的第一个缺口”与“该块位于首缺口之后、只形成普通
 散点命中”。v3的普通命中相对LRU增加`13,184` tokens，其中`9,744`（`73.9%`）没有转化为
 连续prefix；当前在线目标与比赛主指标仍不对齐。
+
+v4随后把Ghost recall分为首断点`true`、链后散点`false`和不可判定`unknown`。它在event
+`51424`成功避免v3的唯一负例，并较v3增加480个连续tokens、降低`1.622 s` decision wall；但
+full calibration相对LRU仍只有`+3,920 / +0.199382 pp`连续prefix，冻结成本净节省低
+`5.544790 s`。普通增量中仍有70.0%是散点，且recall/multi-tenant分层倒退。因此v4同样Fast
+**No-Go**；target修复不能替代全局双门。
 
 下一轮不得继续调位置tier、增加seed/rate/8192或恢复旧ARC路径。唯一值得改革的瓶颈是：
 **把在线反馈从单块复用价值改成已观测的连续prefix链存活价值，同时保留压力分层、快慢记忆和
@@ -163,12 +169,20 @@ access与两份decision trace重建resident状态，没有生成新decision，�
 | D113 | tracker构造器最初接受cap `4097`，违反4096 hard cap | 构造时拒绝bool、非正数和大于4096；补边界测试 |
 | D114 | 第一版`diagnostic=true`会为目标event之前每个decision都生成完整候选表 | 增加显式`diagnostic_event_seq`，只允许预登记event扫描并要求该event真实产生完整decision |
 | D115 | 既有三方compare把repository commit纳入逐字相等，并默认重放LRU/Belady | 对未修改LRU/公共语义的后续候选会造成纯浪费；合同改为只读carry-forward authority，旧工具拒绝时外部裁决，禁止伪造commit或为工具重跑 |
+| D116 | 仓库外target driver第一次未显式设置`PYTHONPATH` | import阶段exit 1，未读取access或进入replay；无效stderr保留，补仓库绝对路径后再启动 |
+| D117 | target driver第二版把`PRODUCTION_BOUNDED`常量名写反 | 仍在import阶段exit 1；旧driver SHA和stderr保留，修正后固定driver SHA再运行有效slice |
+| D118 | v4 replay命令因PACE不消费cost而省略`--cost-profile`，但run manifest也因此未绑定成本SHA | decision有效；cost-aware analyze在验证后fail closed。没有为补元数据重跑策略，改用no-cost evaluation与冻结cost carry-forward公式外部裁决，资格保持false |
+| D119 | cost-aware analyze失败后的检查命令没有先按exit gate，继续hash/read不存在的evaluation | 只产生两个只读错误，无工件改变；后续依赖命令必须先检查目标存在和前一步exit |
+| D120 | 一次`rg`模式在双引号命令中包含Markdown反引号，shell误作命令替换 | 只产生`51424: command not found`，搜索其余部分仍只读；后续shell pattern用单引号或移除反引号 |
+| D121 | Luna-max只读信号审计超过预期窗口 | 主Agent没有重复其任务；发出立即checkpoint后直接采信最终闭合结论并关闭Agent，未发生模型降级或文件/run改变 |
+| D122 | v4工件未导出true/false/unknown、age/decay、overwrite/overflow/censor及实际update账本 | 无法量化信号稀疏和延迟，相关占比保持`N/A`；不得从总命中反推，也不为补账本重复v4固定点 |
+| D123 | tester静态审计发现ambiguous miss虽返回unknown，后续链状态仍可能推进为false | 这是潜在污染路径，尚无本次Fast因果证据；后续ledger必须显式检查`unknown→false`，不能写成已证根因 |
 
 独立Luna-max复算使用三份紧凑JSON，所有token/rate、phase/scenario和request闭包均通过；这些副本
 本身不含commit、完整argv或环境，只通过SHA与云端全量工件关联，不能单独替代上述Material
 Passport。`fast-stop-adjudication.json` SHA为
 `0908598864f92a9daa5f0356f1407b4fe54320d44d7de5bc766a016c5a441cf8`，明确记录连续prefix最小
-收益失败、净节省失败、停止已执行和所有未授权项。D87–D115均不是重复性能run，不与有效样本
+收益失败、净节省失败、停止已执行和所有未授权项。D87–D123均不是重复性能run，不与有效样本
 合并。
 
 ## 7. 下一轮改革约束
@@ -262,3 +276,86 @@ LRU或公共可见语义，该继承立即失效。
 5. **Release**：calibration与heldout均通过后才申请同云端、同Qwen snapshot和同资源的原生A/B；
    依优先级报告有效上下文扩展倍数、SLO goodput/吞吐、物理连续prefix命中，最后才是平均访问
    延迟，并执行实际修改面及Release门禁。
+
+## 9. v4 target与Canonical Fast结果
+
+### Target slice
+
+clean `ab54dc468cde63a64f60c3559fea0e85495913a0`在同一云端项目环境、CPU 0、455块容量下，
+先完成event `51424`的预登记slice。driver SHA为
+`ab03e1a2411f1ad729d73a593ab890ab87d78ea6452234e9d5ca400012e11e1a`；完整access 122,880行只
+用于合同校验，实际传给policy的是event `0..51424`共51,425行，未来71,455行传入数为0。
+target工件SHA为`099b4d2b43f28c52da81a696d107ad3c59079a4697ae59fbca1ec838b1b87c96`。
+
+v3错误victim `chain-sha256-v1:72a50d...c5090`仍在同一64候选窗口，但v4把它排到rank 41、
+`selected=false`；实际选择`chain-sha256-v1:cbee81...129a6`。完整表逐项闭合rank、三个tier、
+三个整数贡献、总tier、selected和blame。该门通过只能证明此前在线反馈改变了这一处决策，不能
+证明整体收益；decision-level最近一次真实更新为`false`且scale `0.00378137`，它不等于当前
+victim的未来反馈。target目录manifest自身SHA为
+`4b961af5633d2046818031431a6e89fa02884c0a89a72ebf70a1f817235b7306`。
+
+### 冻结LRU继承
+
+只读carry-forward authority用AST逐节点比较LRU、resident/candidate、selection与evaluation
+直接函数，并审计通用replay新增tracker的控制流：LRU `on_feedback`仍为no-op，新增tracker只向
+PACE提供三态且位于未改变的选择计时边界之前。access、manifest、capacity、mode、model、
+geometry、cost及旧LRU/Belady工件SHA全部绑定；authority SHA为
+`d0934416d21fd92f0f82037e97f13f30c4d47fcf42095d73fe6a5fbdb6bf2299`。因此没有重复运行LRU、
+bounded Belady或action cost，也没有把旧baseline commit伪装成v4 commit。
+
+### Full calibration
+
+target通过后只运行一次v4 full replay。decision trace SHA为
+`71f52680d1a758113ef91ae5cc673df26916adebe6acaac211d6b0409756adb4`，run manifest SHA为
+`809ea2d49d7d4e212e7c871e406d4569b9725636d446942a6fef2d21692062a0`，no-cost evaluation SHA为
+`f704cc266b9d55b93cf3b34cc23e0615dd992127438859811471893471434bbd`。因D118，成本只由冻结
+authority按既有公式外部代入，不能升级为工具原生qualified comparison。
+
+| 策略 | 普通命中 tokens / rate | 连续prefix tokens / rate | select总和 / P95 | total wall总和 / P95 | 逻辑净节省 |
+|---|---:|---:|---:|---:|---:|
+| 冻结LRU | `1,168,704 / 59.443359%` | `1,168,704 / 59.443359%` | `0.536348 s / 13.605 us` | `55.131961 s / 1.295734 ms` | `+16.774036 s` |
+| Ghost-PACE v4 | `1,181,776 / 60.108236%` | `1,172,624 / 59.642741%` | `6.405416 s / 151.375 us` | `60.917934 s / 1.334930 ms` | `+11.229247 s` |
+
+v4相对LRU普通命中`+13,072`，连续prefix只`+3,920 / +0.199382 pp`，仍低于预登记
+`+0.25 pp`；外部冻结成本下净节省低LRU `5.544790 s`。total-wall P95为LRU `1.030250x`且
+fallback为0，速度guardrail通过，但不能抵消两个收益门失败。相对v3，v4连续prefix仅增加480、
+普通命中减少112，total-wall总和减少`1.621838 s`、净节省改善`1.651371 s`：Prefix-Break反馈
+方向有效，但幅度不足。
+
+分层进一步显示credit仍错位：相对LRU的phase连续增量为cold `+128`、learn `+1,648`、shift
+`+1,248`、adapt `+992`、recall `-96`；scenario为agent `+224`、code-scan `0`、
+cold-hot-migration `+2,304`、conversation `+384`、multi-tenant `-656`、RAG `+1,664`。
+普通增量中仍有`9,152 / 13,072 ≈ 70.0%`是首断点后的散点收益。
+
+Fast裁决SHA为`c7085f9bcf42640638eae5bcca2a2cfdfc887e8a8ae9051a8974134e902272c6`，明确记录双收益门
+失败与停止执行；full目录manifest自身SHA为
+`a03a9c623d493938c991438189003676a3202efd38e99dade36e7e93331fb382`。没有Candidate repeat、
+heldout、native A/B、goodput、容量搜索、额外seed/rate或矩阵。v4冻结为Fast No-Go。
+
+## 10. v5前置信号审计
+
+Luna-max tester按“证据闭合后直接采信、不机械复核”的新规则完成一次只读审计。已证事实是：
+v4仍以逐块Ghost为credit单位，`false`虽降为quarter scale，仍更新三个expert blame；普通增益中
+70.0%仍是散点，且局部target通过没有变成全局双门通过。以下只属于推断：true反馈可能过少或
+过晚；false仍可能污染prefix-frontier；recall/multi-tenant倒退可能来自跨场景干扰。现有工件
+没有tri-state、age、overwrite/censor/update原始计数，所以这些占比全部为`N/A`，不能声称因果。
+
+唯一保留的后续候选是 **PCCL-v5（Pressure-Conditioned Chain Credit Ledger）**：
+
+- `true`只更新当前pressure episode的高压fast learner并进入slow learner；
+- 每条已闭合请求链的`false`至多合并一次quarter update，只更新slow recency/reuse，不污染
+  prefix-frontier fast credit；
+- 任一`unknown`使该链隔离为unknown，不学习；延迟到旧episode的反馈只进入slow learner；
+- episode最多保留当前/上一代，仍不向策略暴露request ID、phase/scenario、未来长度或oracle；
+  64候选`O(window)`、Ghost/tracker/history硬上限和事务顺序不变。
+
+它不是当前实现，也没有Go。实现前必须有最小反馈账本：eviction/recall与三态计数、censor/
+overflow/overwrite、age/decay/scale、eviction pressure bin、expert blame、实际learner update，及
+分析侧按event关联首断点位置和“反馈是否早于下一次decision”。还必须检查`unknown→false`和
+成功physical eviction/ready边界。字段缺失时只记`N/A`；本轮不重复v4 replay补采。
+
+PCCL的反馈路径预算`O(1)`、选择仍`O(window)`，修改面只允许policy/replay/直接合同/聚焦测试。
+主要风险是真实true过少、压制false损失普通命中/net、episode冷启动和slow learner仍跨场景污染。
+在取得独立ledger Go前不实施；未来若实施，任一future leakage、unknown降级、事务/digest/cap
+失守、target回归，或Fast连续prefix `<+0.25 pp`、净节省不严格高LRU、fallback非零、P95超过
+LRU `3x`，立即停止。

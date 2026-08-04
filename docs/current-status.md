@@ -25,35 +25,29 @@
   `+0.25 pp`门槛，逻辑净节省又低`7.196160 s`；冻结为No-Go，不重复该固定点。
 - Ghost-PACE v4 Prefix-Break三态反馈、生产/replay接线、事务与digest、单event完整候选诊断及
   聚焦测试已形成源码checkpoint `ab54dc468cde63a64f60c3559fea0e85495913a0`。项目环境最终
-  `12 passed in 9.16s`，目标文件`compileall`、导入和`git diff --check`通过；未运行性能回放、
-  heldout、原生A/B或重型测试。
+  `12 passed in 9.16s`。event `51424`靶向门通过，但唯一full calibration中连续prefix相对冻结
+  LRU仅`+3,920 / +0.199382 pp`，外部冻结成本净节省低LRU `5.544790 s`；双收益门失败，冻结为
+  Fast No-Go。没有重复LRU/Belady/cost、Candidate repeat、heldout、原生A/B或重型测试。
 
 ### 当前唯一任务
 
-当前唯一瓶颈仍是`ghost-pace.v3`暴露的**连续prefix信用分配缺失**。v3已经修复长上下文位置tier，
-但Ghost事务仍只保存`step`、`pressure`和selected expert blame；后来命中Ghost时，不区分该块是
-当前请求的首个连续缺口，还是首缺口之后的普通散点复用。请求级复算显示，v3相对LRU的普通
-增量`13,184`中有`9,744 / 73.9%`没有转化为连续prefix；唯一负例`trace-00202`仍把访问8次、
-位于64候选最新端rank 63的token 1408逐出。recency、reuse和当前score可预测普通保留效果，
-不能可靠预测未来可用连续链。
+v4证明“区分首断点recall”能修复单个错误decision并较v3增加480个连续tokens，但没有解决全局
+**信用稀疏、延迟和目标污染**：相对LRU的普通增量`13,072`中仍有`9,152 / 70.0%`是首断点后的
+散点；`recall` phase连续命中`-96`、`multi-tenant` scenario `-656`。当前唯一任务是只用现有
+access/decision/evaluation完成v4信号审计并冻结证据边界；不调4:1比例、不修改源码、不运行新
+策略或性能点。Luna-max一次只读审计已直接采信：反馈稀疏/延迟和跨场景干扰只获假设支持，
+现有工件没有tri-state、age/decay、overwrite/censor/update账本，相关占比必须为`N/A`。
 
-当前书面 **Go** 已完成`ghost-pace.v4`的Prefix-Break Ghost源码实现，下一步只授权其最便宜
-靶向证伪：由runner/coordinator在逻辑
-访问结果已经完成后生成`true/false/unknown`三态，不把request ID、phase/scenario或未来长度
-交给策略。真实首缺口Ghost recall按`1.0 × decay`更新，链已先断的普通recall按预登记
-`0.25 × decay`更新，unknown不更新；不扫参。保留Ghost引导的负熵正则乘法权重更新、三专家、
-17个pressure banks、快慢压力记忆、低压LRU旁路和高压学习接管。
-
-物理候选窗口仍为`max(64,4*n)`，selection/临时空间`O(window)`；新增prefix-outcome tracker归
-runner/coordinator所有、最多4,096 active descriptors，淘汰只产生unknown。Ghost仍上限512、
-replay history仍上限65,536，不读取窗口外victim，不改SSD、payload、allocator、ref、promotion
-或异步数据面。详细v3 Fast、WSL/云端边界、D87–D115和v4实现/计划见
-[v3 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
+v4保留Ghost引导的负熵正则乘法权重更新、三专家、17个pressure banks、快慢压力记忆、低压
+LRU旁路和高压学习接管。物理候选窗口仍为`max(64,4*n)`，selection/临时空间`O(window)`；
+prefix-outcome tracker最多4,096 active descriptors，Ghost 512、replay history 65,536，不读取
+窗口外victim，不改SSD、payload、allocator、ref、promotion或异步数据面。详细v3/v4 Fast、
+WSL/云端边界、D87–D123见
+[v3/v4 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
 
 当前v4 clean源码checkpoint为`ab54dc468cde63a64f60c3559fea0e85495913a0`；producer/scoring/
-compiled-state分别为`ghost-pace.v4`、v5、v2，v1/v2/v3历史身份fail closed。v4尚无性能结果，
-不得借用v3命中作为v4收益；v3 checkpoint `105d0a9e28b712614a72badf1519c7135934694f`
-及其Fast继续只作冻结历史证据。
+compiled-state分别为`ghost-pace.v4`、v5、v2，v1/v2/v3历史身份fail closed。v4结果只绑定该
+commit和上述固定点，不能升级为原生上下文/吞吐结论，也不得重复本固定点。
 
 纯LRU没有修改，LRU可见事件、resident/candidate顺序、hit/prefix口径和selection计时边界也未被
 v4改变，因此后续不得重复跑LRU。固定baseline直接继承`105d0a9`工件：decision SHA
@@ -148,22 +142,20 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-在云端clean `ab54dc4`只把canonical access前缀喂给v4，回放到event `51424`即停；目标decision
-必须输出完整64候选分解，并确认此前已观测反馈能避免高复用、rank 63的token 1408继续成为
-victim。还须证明三态仅由目标event之前已经完成的访问生成。失败即停，不跑完整canonical。
+唯一保留方向是PCCL-v5（Pressure-Conditioned Chain Credit Ledger）：true更新当前高压fast与
+slow，已闭合链的false至多合并一次且只更新slow recency/reuse，unknown隔离整链，跨pressure
+episode的迟到反馈只进slow。它仍是计划，不是当前实现或已授权候选。
 
-目标slice通过后，只运行一次v4完整canonical replay/analyze；LRU、bounded Belady和action cost
-均按上述carry-forward authority复用，不重跑。用冻结LRU计算：连续prefix至少高`+0.25 pp`、
-`net_prefix_saved`严格更高、total-wall P95 `<=3x`，并闭合fallback/source semantics/identity。
-任一门失败立即No-Go；全部通过才进入Candidate repeat，不自动解冻heldout、Belady新分析或原生
-A/B。
+实现前必须先有eviction/recall三态、age/decay、pressure bin、blame、update、overwrite/
+overflow/censor及`unknown→false`账本。现有工件缺这些字段且本轮禁止为补账重复v4固定点，故
+下一步只可在单独书面Go后增加最小diagnostic ledger；未取得该Go前不写PCCL源码、不运行新
+replay。详细边界见链价值报告第10节。
 
 ### 立即停止条件
 
 - 修改超出策略、replay、直接合同、聚焦测试和必要信号接线的范围；
-- 复活`ghost-pace.v1/v2/v3`固定点、追加seed/rate/8192或绕过其净节省失败；
+- 复活`ghost-pace.v1/v2/v3/v4`固定点、追加seed/rate/8192或绕过其净节省失败；
 - v4三态依赖未来request length、raw request ID、phase/scenario，或把unknown伪装成false；
-- event `51424`目标slice中此前已观测反馈不能改变token 1408错误victim；
 - 新Fast固定点未达到`+0.25 pp`连续prefix或代理净节省不严格高于LRU；
 - eviction-decision total-wall P95超过LRU的`3x`，或选择/每次decision临时空间超出
   `O(window)`，或新增历史状态没有硬上限、依赖full-resident扫描；既有有界key摘要与最多512项
@@ -228,7 +220,9 @@ Fast迭代不更新canonical handoff。Release正式结论的全部失败/N/A、
 
 多Agent默认不使用Spark：只读源码/文档可用`Terra-xhigh`或更低强度非Spark模型，日志、测试
 和数值复核仍优先`Luna-max`；边界明确的实现型Coder优先`Sol-high`或更高强度。平台未暴露
-对应模型时不静默降到Spark，由主Agent处理或明确记录实际可用模型回退。
+对应模型时不静默降到Spark，由主Agent处理或明确记录实际可用模型回退。reader/tester的范围、
+环境和证据闭合时直接采信，不重复同一审阅；只在关键高难代码、明显漏洞/矛盾/证据不足或后续
+失败时做针对性复核。
 
 ## 4. 当前策略校准结论
 
@@ -238,7 +232,20 @@ bounded相对LRU只多`640`个连续命中tokens，旧选择elapsed多`4.8325 s`
 `4.7929 s / 6.682%`，因此不重做。完整历史见
 [LRU/ARC v2/Belady报告](analysis/2026-08-03-policy-calibration-lru-arc-v2-belady.md)。
 
-最新`105d0a9`成本画像和total-wall口径的Ghost-PACE v3 Fast为：
+最新`ab54dc4` Ghost-PACE v4用冻结`105d0a9`成本authority外部裁决：
+
+| 策略 | 普通命中率 | 连续prefix命中率 | select总和 | decision wall总和 | 逻辑净节省 |
+|---|---:|---:|---:|---:|---:|
+| 冻结LRU bounded | 59.4434% | 59.4434% | 0.5363 s | 55.1320 s | +16.7740 s |
+| Ghost-PACE v4 bounded | 60.1082% | 59.6427% | 6.4054 s | 60.9179 s | +11.2292 s |
+
+v4相对LRU普通命中`+13,072`，连续prefix`+3,920 / +0.199382 pp`，未达到`+0.25 pp`；净节省
+差`-5.544790 s`。total-wall P95比为`1.030250x`，guardrail通过。target event `51424`虽成功
+避免历史错误victim，整体双收益门仍失败，Fast **No-Go**。结果为逻辑代理，成本由carry-forward
+公式外部代入，source semantic repeat未完成，不能升级资格。完整证据见
+[v3/v4 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
+
+历史`105d0a9`成本画像和total-wall口径的Ghost-PACE v3 Fast为：
 
 | 策略 | 普通命中率 | 连续prefix命中率 | select总和 | decision wall总和 | 逻辑净节省 |
 |---|---:|---:|---:|---:|---:|
@@ -250,7 +257,7 @@ v3相对LRU普通命中`+13,184` tokens，连续prefix`+3,440 / +0.174967 pp`，
 `+0.25 pp`门槛；逻辑净节省差`-7.196160 s`，两门失败。total-wall P95为LRU的
 `1.154380x`，3x guardrail通过。Fast **No-Go**，没有source-first full-trace reproduction、
 Belady analyze、三方compare、repeat、heldout或原生A/B；不得重复该固定点。完整证据见
-[v3 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
+[v3/v4 Fast与链价值审计](analysis/2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md)。
 
 历史`053cfd1`成本画像和total-wall口径的Ghost-PACE v2 Fast为：
 
