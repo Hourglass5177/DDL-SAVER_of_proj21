@@ -149,6 +149,7 @@ def _replay(args: argparse.Namespace) -> dict[str, Any]:
         "prefix-density-v3",
         "ghost-pace",
         "ghost-pace.v2",
+        "ghost-pace.v3",
         "pace",
     }:
         from .policies import create_policy
@@ -165,7 +166,7 @@ def _replay(args: argparse.Namespace) -> dict[str, Any]:
                     "arc-lru-window.v2",
                     "arc-byte-aware.v1",
                     "ghost-pace",
-                    "ghost-pace.v2",
+                    "ghost-pace.v3",
                     "pace",
                 }
                 else cost_profile
@@ -616,6 +617,7 @@ def build_parser() -> argparse.ArgumentParser:
             "prefix-density-v3",
             "ghost-pace",
             "ghost-pace.v2",
+            "ghost-pace.v3",
             "pace",
         ),
         required=True,

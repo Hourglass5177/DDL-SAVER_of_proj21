@@ -728,9 +728,9 @@ def _assert_run_reproduces_from_sources(
         policy = BeladyPolicy.from_oracle_rows(oracle_rows)
         allow_oracle = True
     else:
-        if policy_id == "ghost-pace.v1":
+        if policy_id in {"ghost-pace.v1", "ghost-pace.v2"}:
             raise ContractError(
-                "ghost-pace.v1 is historical read-only and cannot be "
+                f"{policy_id} is historical read-only and cannot be "
                 "reconstructed from sources"
             )
         if bool(run_manifest["policy"]["is_oracle"]):
@@ -743,7 +743,7 @@ def _assert_run_reproduces_from_sources(
                 "sieve-exact.v1",
                 "arc-byte-aware.v1",
                 "arc-lru-window.v2",
-                "ghost-pace.v2",
+                "ghost-pace.v3",
             }
             policy = create_policy(
                 policy_id,

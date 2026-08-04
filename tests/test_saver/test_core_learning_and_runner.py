@@ -96,11 +96,17 @@ from src.saver.scoring.features import SAVER_DIMS
 from src.saver.scoring.ftrl_learner import FTRLLearner
 from src.saver.scoring.ghost_tracker import GhostTracker
 from src.saver.scoring.pace_learner import (
+    PACE_COMPILED_STATE_CONTRACT,
     PACE_EXPERTS,
+    PACE_SCORING_CONTRACT,
+    PACE_TIER_MAX,
     PACECandidate,
     PACEGhostTracker,
+    PACEProtection,
     PressureAdaptiveExpertWeights,
+    compile_candidate_protection,
     pace_effective_pressure,
+    pace_evictability_tier,
     rank_candidates,
     select_required,
 )
@@ -1054,7 +1060,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         row.pop("candidate_window_contract")
         row.pop("timing_ns")
     validate_decision_trace(legacy_decisions)
-    for policy_name in ("ghost-pace", "ghost-pace.v2", "pace"):
+    for policy_name in ("ghost-pace", "ghost-pace.v2", "ghost-pace.v3", "pace"):
         parsed_replay = build_policy_replay_parser().parse_args(
             [
                 "replay",
@@ -3238,24 +3244,211 @@ def test_ghost_pace_digest_binds_pending_access_and_projection_blame(
     )
 
 
-def test_ghost_pace_v1_is_historical_and_not_source_reconstructible():
-    with pytest.raises(
-        ReplayError,
-        match="historical read-only and cannot be constructed",
-    ):
-        create_policy("ghost-pace.v1")
-    with pytest.raises(
-        ContractError,
-        match="historical read-only and cannot be reconstructed from sources",
-    ):
-        _assert_run_reproduces_from_sources(
-            role="candidate",
-            access_rows=(),
-            access_manifest={},
-            decision_rows=(),
-            run_manifest={"policy": {"policy_id": "ghost-pace.v1"}},
-            cost_profile={},
+def test_ghost_pace_v3_long_context_frontier_and_compiled_identity():
+    assert PACE_SCORING_CONTRACT.endswith(".v4")
+    assert PACE_COMPILED_STATE_CONTRACT.endswith(".v2")
+    token_starts = (0, 256, 1408, 4096)
+    frontier_tiers = [
+        compile_candidate_protection(
+            access_count=1,
+            reuse_count=0,
+            token_start=token_start,
+            token_count=16,
+        ).frontier_tier
+        for token_start in token_starts
+    ]
+    assert frontier_tiers == [10, 5, 3, 1]
+    assert frontier_tiers == sorted(frontier_tiers, reverse=True)
+    assert frontier_tiers[2] > 0
+
+    with pytest.raises(ValueError, match="compiled protection identity"):
+        PACEProtection.from_snapshot(
+            {
+                "contract": "pace.compiled-pressure-bank-candidate-tier.v1",
+                "reuse_tier": 0,
+                "frontier_tier": 0,
+            }
         )
+    old_engine_snapshot = PACEEvictionEngine().snapshot(1.0)
+    old_engine_snapshot["compiled_state_contract"] = (
+        "pace.compiled-pressure-bank-candidate-tier.v1"
+    )
+    with pytest.raises(ValueError, match="snapshot identity"):
+        PACEEvictionEngine.from_snapshot(old_engine_snapshot)
+
+
+def test_ghost_pace_v3_production_and_replay_evict_older_low_reuse_tail():
+    replay_policy = GhostPACEPolicy()
+    events = [
+        PolicyAccessEvent(0, 0, "older-tail", 4096, 16, (0,), 64),
+        PolicyAccessEvent(1, 1, "frontier-1408", 1408, 16, (0,), 64),
+        *[
+            PolicyAccessEvent(
+                event_seq,
+                event_seq,
+                "frontier-1408",
+                1408,
+                16,
+                (0,),
+                64,
+            )
+            for event_seq in range(2, 9)
+        ],
+    ]
+    for event in events:
+        replay_policy.on_access(event)
+        replay_policy.on_feedback(
+            ReplayFeedback(
+                event.event_seq,
+                "miss_insert" if event.event_seq <= 1 else "hit",
+                True,
+                (event.logical_content_id,),
+            )
+        )
+
+    context = EvictionContext(
+        decision_seq=0,
+        event_seq=9,
+        required_free_bytes=64,
+        capacity_bytes=128,
+        replay_mode=PRODUCTION_BOUNDED,
+        resident_set_hash="pace-v3-frontier",
+        candidates=(
+            ResidentCandidate("older-tail", 64, 16, (0,), 0, 1),
+            ResidentCandidate("frontier-1408", 64, 16, (0,), 8, 8),
+        ),
+        candidate_window_truncated=False,
+        pressure_snapshot=PressureSnapshot(
+            cpu_pressure=1.0,
+            ssd_pressure=None,
+            pending_ssd_jobs=None,
+            pending_ssd_read_jobs=None,
+            pending_ssd_write_jobs=None,
+            pending_ssd_write_bytes=None,
+            max_pending_ssd_write_jobs=None,
+            max_pending_ssd_write_bytes=None,
+            resident_bytes=128,
+            capacity_bytes=128,
+            source="logical_resident_bytes_over_capacity_bytes",
+            scope="decision_pre_insert_logical_resident",
+        ),
+    )
+    replay_decision = replay_policy.select_victims(context)
+    assert replay_decision.logical_content_ids == ("older-tail",)
+    assert "v3" in replay_decision.reason
+
+    pressure = pace_effective_pressure(
+        1.0,
+        replay_policy._recent_miss_pressure,
+    )
+    production = PACEEvictionEngine()
+    raw_states = {
+        "older-tail": {
+            "access_count": 1,
+            "reuse_count": 0,
+            "token_start": 4096,
+            "token_count": 16,
+        },
+        "frontier-1408": {
+            "access_count": 8,
+            "reuse_count": 7,
+            "token_start": 1408,
+            "token_count": 16,
+        },
+    }
+    production_candidates = [
+        (
+            content_id,
+            {
+                "last_access_step": last_access_step,
+                "logical_content_id": content_id,
+                "group_index": 0,
+                "expected_kv_groups": 1,
+                **production.compile_candidate_state(raw_states[content_id]),
+            },
+        )
+        for content_id, last_access_step in (
+            ("older-tail", 0),
+            ("frontier-1408", 8),
+        )
+    ]
+    assert production.select_victims(
+        production_candidates,
+        1,
+        Tier.CPU,
+        current_step=9,
+        pressure=pressure,
+    ) == ["older-tail"]
+
+    compiled = production.compiled_weights(pressure)
+    evictability = {}
+    for content_id, last_access_step in (
+        ("older-tail", 0),
+        ("frontier-1408", 8),
+    ):
+        protection = compile_candidate_protection(**raw_states[content_id])
+        evictability[content_id] = pace_evictability_tier(
+            min(PACE_TIER_MAX, (9 - last_access_step).bit_length()),
+            protection.reuse_tier,
+            protection.frontier_tier,
+            compiled,
+        )
+    assert evictability["older-tail"] > evictability["frontier-1408"]
+
+
+def test_ghost_pace_history_eviction_marks_position_unknown():
+    policy = GhostPACEPolicy(max_history=1)
+    for event in (
+        PolicyAccessEvent(0, 0, "truncated", 0, 16, (0,), 64),
+        PolicyAccessEvent(1, 1, "survivor", 1408, 16, (0,), 64),
+    ):
+        policy.on_access(event)
+        policy.on_feedback(
+            ReplayFeedback(
+                event.event_seq,
+                "miss_insert",
+                True,
+                (event.logical_content_id,),
+            )
+        )
+
+    assert list(policy._history) == ["survivor"]
+    truncated = ResidentCandidate("truncated", 64, 16, (0,), 0, 8)
+    normalized = policy._candidate(truncated, event_seq=2)
+    assert normalized.position_known is False
+    assert normalized.token_start == 0
+    assert policy._compiled_candidate_tiers(
+        truncated,
+        event_seq=2,
+    )[2] == 0
+    survivor = ResidentCandidate("survivor", 64, 16, (0,), 1, 1)
+    assert policy._candidate(survivor, event_seq=2).position_known is True
+    assert policy._compiled_candidate_tiers(survivor, event_seq=2)[2] > 0
+
+
+def test_historical_ghost_pace_identities_are_not_source_reconstructible():
+    for policy_id in ("ghost-pace.v1", "ghost-pace.v2"):
+        with pytest.raises(
+            ReplayError,
+            match="historical read-only and cannot be constructed",
+        ):
+            create_policy(policy_id)
+        with pytest.raises(
+            ContractError,
+            match="historical read-only and cannot be reconstructed from sources",
+        ):
+            _assert_run_reproduces_from_sources(
+                role="candidate",
+                access_rows=(),
+                access_manifest={},
+                decision_rows=(),
+                run_manifest={"policy": {"policy_id": policy_id}},
+                cost_profile={},
+            )
+
+    assert create_policy("ghost-pace").policy_id == "ghost-pace.v3"
+    assert create_policy("pace").policy_id == "ghost-pace.v3"
+    assert create_policy("ghost-pace.v3").policy_id == "ghost-pace.v3"
 
 
 def test_policy_history_is_bounded_resettable_and_not_double_counted():

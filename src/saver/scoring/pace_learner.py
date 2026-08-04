@@ -22,10 +22,10 @@ from typing import Any, Mapping, NamedTuple, Sequence
 PACE_EXPERTS = ("recency", "reuse_density", "prefix_frontier")
 PACE_MISS_EWMA_ALPHA = 0.05
 PACE_SCORING_CONTRACT = (
-    "pace.feedback-compiled-prefix-frontier-tier.v3"
+    "pace.feedback-compiled-prefix-frontier-tier.v4"
 )
 PACE_COMPILED_STATE_CONTRACT = (
-    "pace.compiled-pressure-bank-candidate-tier.v1"
+    "pace.compiled-pressure-bank-candidate-tier.v2"
 )
 PACE_TIER_MAX = 15
 PACE_PRESSURE_BINS = 16
@@ -186,7 +186,7 @@ def compile_candidate_protection(
     # Earlier observed blocks guard more of a continuous prefix.  Dependents,
     # active sharing, and a completed owner strengthen only observed evidence.
     position_protection = (
-        max(0, 10 - 2 * position_blocks.bit_length())
+        max(0, 10 - position_blocks.bit_length())
         if position_known
         else 0
     )
@@ -311,6 +311,7 @@ class PACECandidate:
     shared_prefix_degree: int | None = None
     dependent_count: int | None = None
     is_complete: bool | None = None
+    position_known: bool = True
 
 
 @dataclass(frozen=True)
@@ -710,6 +711,7 @@ def rank_candidates(
             shared_prefix_degree=candidate.shared_prefix_degree,
             dependent_count=candidate.dependent_count,
             is_complete=candidate.is_complete,
+            position_known=candidate.position_known,
         )
         expert_tiers = (
             min(PACE_TIER_MAX, max(0, candidate.age_steps).bit_length()),

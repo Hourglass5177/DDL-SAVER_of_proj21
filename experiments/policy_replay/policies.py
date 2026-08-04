@@ -1843,7 +1843,7 @@ class GhostPACEPolicy:
     Ghost entry.  Absence of a recall is censored and never treated as reward.
     """
 
-    policy_id = "ghost-pace.v2"
+    policy_id = "ghost-pace.v3"
     is_oracle_policy = False
     fail_closed = False
 
@@ -1892,7 +1892,7 @@ class GhostPACEPolicy:
                 "dependent_count": "unobserved_in_logical_replay",
                 "is_complete": "unobserved_in_logical_replay",
                 "max_history": self._max_history,
-                "policy_version": "v2",
+                "policy_version": "v3",
             }
         )
 
@@ -1962,7 +1962,7 @@ class GhostPACEPolicy:
         return int(
             sha256_json(
                 [
-                    "pace-ghost-v2",
+                    "pace-ghost-v3",
                     content_id,
                     int(record["step"]),
                     float(record["pressure"]),
@@ -2059,6 +2059,7 @@ class GhostPACEPolicy:
             shared_prefix_degree=None,
             dependent_count=None,
             is_complete=None,
+            position_known=history is not None,
         )
 
     def _compiled_candidate_tiers(
@@ -2084,6 +2085,7 @@ class GhostPACEPolicy:
             reuse_count=max(0, access_count - 1),
             token_start=token_start,
             token_count=candidate.token_count,
+            position_known=history is not None,
         )
         return recency_tier, protection.reuse_tier, protection.frontier_tier
 
@@ -2232,9 +2234,9 @@ class GhostPACEPolicy:
             expert_blame=expert_blame,
         )
         reason = (
-            "ghost_pace_v2_low_pressure_lru_bypass"
+            "ghost_pace_v3_low_pressure_lru_bypass"
             if pressure <= PACE_LRU_BYPASS_PRESSURE
-            else "ghost_pace_v2_feedback_compiled_prefix_frontier"
+            else "ghost_pace_v3_feedback_compiled_prefix_frontier"
         )
         if context.candidate_window_truncated:
             reason += "_bounded"
@@ -2352,11 +2354,11 @@ def create_policy(
             expected_model=expected_model,
             alpha=alpha,
         )
-    if policy_name == "ghost-pace.v1":
+    if policy_name in {"ghost-pace.v1", "ghost-pace.v2"}:
         raise ReplayError(
-            "ghost-pace.v1 is historical read-only and cannot be constructed"
+            f"{policy_name} is historical read-only and cannot be constructed"
         )
-    if policy_name in {"pace", "ghost-pace", "ghost-pace.v2"}:
+    if policy_name in {"pace", "ghost-pace", "ghost-pace.v3"}:
         if cost_profile is not None:
             raise ReplayError("Ghost-PACE does not accept a cost profile")
         return GhostPACEPolicy()

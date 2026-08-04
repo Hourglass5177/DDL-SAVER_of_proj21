@@ -25,6 +25,12 @@ WARMUP = 2_000
 STEP = 128
 PRESSURE = 1.0
 
+if GhostPACEPolicy.policy_id not in {"ghost-pace.v1", "ghost-pace.v2"}:
+    raise RuntimeError(
+        "pace_source_pair_20260804.py is historical v1/v2 evidence and "
+        "cannot benchmark the current policy identity"
+    )
+
 
 def summarize(values):
     ordered = sorted(values)

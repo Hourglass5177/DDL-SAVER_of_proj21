@@ -5,8 +5,9 @@
 吞吐或有效上下文扩展。
 
 当前版本只覆盖CPU replacement。SSD backing/load/prefetch和W-TinyLFU admission不在v1
-实现范围；当前producer为`ghost-pace.v2`，只混合三个当前窗口评分专家，不等于通用
-expert-policy mixer。`ghost-pace.v1`仅作为既有No-Go工件身份，不再由新CLI生成。
+实现范围；当前producer为`ghost-pace.v3`，只混合三个当前窗口评分专家，不等于通用
+expert-policy mixer。`ghost-pace.v1/v2`仅作为既有No-Go工件身份，不再由新CLI或当前源码
+重建。
 
 ## 1. 工件与身份
 
@@ -174,7 +175,7 @@ resource-skipped不产生resident、命中或正反馈。
 
 所有结果必须携带mode，禁止跨mode合并统计。
 
-`ghost-pace.v2`在上述bounded合同内使用recency、reuse-density和prefix-frontier三个评分专家。
+`ghost-pace.v3`在上述bounded合同内使用recency、reuse-density和prefix-frontier三个评分专家。
 准确算法名是“Ghost引导的负熵正则乘法权重更新”：低压力先验偏recency，高压力先验显著偏
 prefix-frontier；fast/slow双记忆只通过成功eviction后的延迟Ghost recall更新，不宣称完整
 FTRL-Proximal或bandit regret保证。它可以维护有界历史摘要和Ghost registry，但选择阶段只能
@@ -196,8 +197,8 @@ ready、resident、reuse或正学习。
 失败insert也不得进入历史。`access_count-1`只允许作为低权重健壮性项，避免一次性scan对象因
 首访获得与真实热点相同的保护。
 上述公式版本必须写入policy config和native pre-decision state；当前scoring contract固定为
-`pace.feedback-compiled-prefix-frontier-tier.v3`，compiled-state contract固定为
-`pace.compiled-pressure-bank-candidate-tier.v1`。`reuse_tier/frontier_tier`在成功ready/反馈边界
+`pace.feedback-compiled-prefix-frontier-tier.v4`，compiled-state contract固定为
+`pace.compiled-pressure-bank-candidate-tier.v2`。`reuse_tier/frontier_tier`在成功ready/反馈边界
 增量编译，recency在decision时由当前event与最后访问事件计算。tier范围为`[0,15]`，17个pressure
 bin的整数权重总和为256；常见单块选择单遍扫描，通用选择只用固定16桶。reference reproduction
 必须同时核对raw signals、生产实际消费的compiled tiers和captured learner weights，任何一项
@@ -215,8 +216,11 @@ request-finish事件；回放不得用相邻access次数冒充它，同样保持
 改写。生产`is_complete`表示owner已完成且当前无活跃请求，不等于“逻辑KV group齐全”；当前
 逻辑回放没有owner完成事件，因此该项也必须保持未观测并中性化。
 生产位置尚未绑定时必须记录`position_known=false`，默认数值0不能贡献前缀头部保护。逻辑
-access事件本身携带已确定位置，故其编译状态使用`position_known=true`。低压
-`effective_pressure<=0.20`时v2按窗口LRU顺序选择，但仍等待成功eviction feedback后才写Ghost；
+access事件本身携带已确定位置，故其编译状态使用`position_known=true`；但有界history截断后
+无法恢复该位置的候选必须重新标为unknown，不能把数值占位0当成已知。v3已知位置保护为
+`max(0, 10 - (token_start // token_count).bit_length())`，在长上下文内缓慢衰减而非256 tokens
+后归零；它只依赖已观测首位置，不读取未来request length。低压
+`effective_pressure<=0.20`时v3按窗口LRU顺序选择，但仍等待成功eviction feedback后才写Ghost；
 这条旁路用于保留低压LRU行为，不改变高压学习分支或任何资格门。
 
 `arc-byte-aware.v1`冻结为历史实现，并保留原有full/bounded回放语义以便复核既有工件；新实验

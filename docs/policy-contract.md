@@ -99,12 +99,15 @@ hit/miss维护同式EWMA；它仍是顺序replacement压力代理，不包含act
 PACE native reference replay必须从捕获的raw occupancy、miss EWMA和样本数重新计算同一
 effective pressure，并逐项核对availability；不得直接信任一个可手改的最终pressure数值。
 
-PACE v2把候选保护编译移出驱逐热路径。`reuse_tier`和`frontier_tier`只在请求位置绑定、真实
+PACE v3把候选保护编译移出驱逐热路径。`reuse_tier`和`frontier_tier`只在请求位置绑定、真实
 ready/reuse或request-finish等已发生边界更新；批量位置绑定只在完整order后做一次`O(prefix)`
 编译，逐块lookup只在dependent bit-length跨`1/2/4/8`时刷新至多四个历史frontier，禁止每块
 重扫整个prefix形成`O(prefix²)`；`recency_tier`仍在每次decision由当前scheduler
-step与最后真实访问步计算，不能缓存旧年龄。未绑定请求位置时`position_known=false`，不得把
-默认`token_start=0`误作前缀头部证据。三类tier均为`[0,15]`整数，学习器只在成功Ghost recall
+step与最后真实访问步计算，不能缓存旧年龄。未绑定请求位置或逻辑回放有界history已经截断时
+`position_known=false`，不得把默认`token_start=0`误作前缀头部证据。已知位置使用
+`max(0, 10 - (token_start // token_count).bit_length())`形成跨长上下文缓慢衰减的基础保护，
+再叠加已经观测的dependent/sharing/completion证据；不读取未来request length。三类tier均为
+`[0,15]`整数，学习器只在成功Ghost recall
 后重建17个pressure bin的整数权重（总和256）；选择只读取当前bin和候选紧凑状态。普通单KV
 group、`n=1`走一次线性扫描，其余路径使用固定16桶；没有候选窗口排序、median、逐候选
 `log1p`或临时`PolicySignals`快照。`effective_pressure<=0.20`时允许直接使用窗口LRU顺序，但
