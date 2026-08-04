@@ -334,6 +334,9 @@ heldout、native A/B、goodput、容量搜索、额外seed/rate或矩阵。v4冻
 
 ## 10. v5前置信号审计
 
+本节保留ledger-only Go之前的预注册审计状态；实际补采与裁决见第11节，不应再把这里的`N/A`或
+“没有Go”当成当前状态。
+
 Luna-max tester按“证据闭合后直接采信、不机械复核”的新规则完成一次只读审计。已证事实是：
 v4仍以逐块Ghost为credit单位，`false`虽降为quarter scale，仍更新三个expert blame；普通增益中
 70.0%仍是散点，且局部target通过没有变成全局双门通过。以下只属于推断：true反馈可能过少或
@@ -349,13 +352,122 @@ v4仍以逐块Ghost为credit单位，`false`虽降为quarter scale，仍更新�
 - episode最多保留当前/上一代，仍不向策略暴露request ID、phase/scenario、未来长度或oracle；
   64候选`O(window)`、Ghost/tracker/history硬上限和事务顺序不变。
 
-它不是当前实现，也没有Go。实现前必须有最小反馈账本：eviction/recall与三态计数、censor/
+它在当时不是实现，也没有Go。实现前必须有最小反馈账本：eviction/recall与三态计数、censor/
 overflow/overwrite、age/decay/scale、eviction pressure bin、expert blame、实际learner update，及
 分析侧按event关联首断点位置和“反馈是否早于下一次decision”。还必须检查`unknown→false`和
-成功physical eviction/ready边界。字段缺失时只记`N/A`；本轮不重复v4 replay补采。
+成功physical eviction/ready边界。字段缺失时只记`N/A`；ledger-only Go前不允许重复v4 replay补采。
 
 PCCL的反馈路径预算`O(1)`、选择仍`O(window)`，修改面只允许policy/replay/直接合同/聚焦测试。
 主要风险是真实true过少、压制false损失普通命中/net、episode冷启动和slow learner仍跨场景污染。
 在取得独立ledger Go前不实施；未来若实施，任一future leakage、unknown降级、事务/digest/cap
 失守、target回归，或Fast连续prefix `<+0.25 pp`、净节省不严格高LRU、fallback非零、P95超过
 LRU `3x`，立即停止。
+
+后续`/goal resume`已按用户约定构成ledger-only Go：只允许增加默认关闭、最多保留一条待drain
+row的诊断接线及严格validator。runner必须在每次feedback后立即排空；工件行不含request ID、
+phase/scenario或未来长度，分析标签只可在policy运行结束后按event_seq外部关联。云端只允许一次
+direct ledger replay，不写新的大decision trace、不计性能样本，并要求decision semantic逐字等于
+冻结v4 `e10b900de7053122541b5dc55630ad4ddbd415987751737451433a3978cfe020`。该Go不授权PCCL
+算法、LRU/Belady/cost、heldout或原生A/B。
+
+在读取ledger结果前固定PCCL-v5入口门槛：合同闭合与decision semantic相等为资格底线；此外，
+同一request-chain/pressure episode内首个false之后的重复反馈必须占有效false更新质量至少25%，
+且在原eviction所在episode结束前返回、并早于该episode至少一个后续eviction的true反馈必须占
+有效true更新质量至少25%。有效更新质量定义为未censor且`learner_updated`行的绝对effective
+scale之和，episode和request只可在policy结束后外部重建。25%表示候选至少作用于四分之一信号
+质量而非稀有尾部；任一门槛失败即PCCL-v5 No-Go，不能用unknown或场景分布事后改判。
+
+## 11. Feedback ledger与PCCL-v5入口裁决
+
+### 11.1 实现与运行身份
+
+默认关闭的ledger实现已形成并推送clean源码checkpoint
+`beacdbb74044f4c1cdd1125de8b67c92f1fb5469`。配置必须在policy和`ReplayConfig`两侧同时打开；
+policy最多暂存一行，replay逐次feedback立即drain。严格validator核对字段白名单、三态、age、
+pressure bin、decay/class/final scale、censor、blame、learner update及eviction registry闭合。Sol-high
+实现证据为目标`compileall`和import/schema通过、Ghost-PACE/replay聚焦`7 passed in 12.04s`、
+最终ledger单测`1 passed in 8.97s`及`git diff --check`通过；按新工作流直接采信，没有机械重跑。
+
+云端保留旧脏主树不动，从干净v4 worktree取`beacdbb`建立detached worktree。唯一一次direct
+replay使用项目Python 3.12.13、CPU 0、原canonical access SHA
+`422ace7f...a688b`、manifest SHA `330274b4...fba8`、1,073,479,680 bytes（455块）及
+`logical_production_bounded`。它没有写decision trace、没有计时资格，也没有运行LRU、Belady、
+cost/analyze、heldout、native、seed/rate或矩阵。122,880 events的decision semantic逐字等于冻结
+v4 `e10b900de7053122541b5dc55630ad4ddbd415987751737451433a3978cfe020`。
+
+工件目录为`/root/autodl-tmp/ghost-pace-feedback-ledger-beacdbb`。ledger、summary、analysis和run
+manifest SHA依次为`3bbdd050...852a`、`0857df7a...c2b`、`f3f0795e...e4548`和
+`a21d0095...779a`；driver SHA为`7311bf1f...6176`。加入链结束可行动性postprocess后，最终目录
+`MANIFEST.sha256`自身SHA为`90178102906239a3ca9c029d91614649261b72d669fdc80f514f7731c6ea436b`，
+逐文件`sha256sum -c`全部通过。
+
+### 11.2 闭合事实
+
+| 项目 | 结果 |
+|---|---:|
+| evictions | `48,564` |
+| recalls / final registry | `932 / 512` |
+| overflow / overwrite | `47,120 / 0` |
+| true / false / unknown recalls | `13 / 919 / 0` |
+| censored / learner updates | `496 / 436` |
+| true有效行 / 质量 | `6 / 0.673931` |
+| false有效行 / 质量 | `430 / 20.250941` |
+
+闭合式为`48,564 = 932 + 47,120 + 0 + 512`，三态和为932，row数等于recall数，实际update数
+等于436。true全体age P50/P95为`490/870` steps，有效true为`268/363`；false全体为
+`454/985`，有效false为`268/390`。919个false中489个被censor，13个true中7个被censor。
+unknown为0，所以本数据不能验证unknown隔离收益，也没有观察到`unknown→false`。
+
+按有效质量加权，false blame为prefix-frontier `53.984%`、recency `40.021%`、reuse-density
+`5.995%`；true则为`75.456% / 17.567% / 6.977%`。false质量约为true的`30.05x`，直接说明即使
+false只有quarter scale，累计负信用仍压倒稀疏正信用；同时false主要打在prefix-frontier，支持
+“false不再污染fast prefix-frontier”的靶向改革，而不是重写LRU窗口。
+
+信号并不均匀：false质量中multi-tenant为`12.946191`，cold-hot-migration为`6.508617`，两者
+合计约`96.07%`；true质量中multi-tenant为`0.611084`，约`90.67%`。adapt的2条true和RAG的2条
+false有效质量均为0，conversation没有true。故本账本支持“高压力/资源竞争时学习更重要”，但
+不能声称六类场景都已有充足正反馈，也不能从逻辑回放推出真实吞吐或上下文扩展倍数。
+
+### 11.3 预注册门槛与额外事务检查
+
+运行完成后才按`event_seq`关联request与外部episode键`(scenario, phase, pressure_epoch)`。原始
+ledger行不含这些标签。有效false质量中，同一request/episode首个false之后的重复质量为
+`19.936303 / 98.4463%`（416行），远高于预注册25%门；有效true的`0.673931 / 100%`均在原
+eviction episode内返回且赶得上至少一个后续decision，也通过25%门。因此PCCL-v5获得**信号入口
+Go**。
+
+“任一unknown隔离整链”若要无未来泄漏，true/false不能在链结束前不可逆提交；实现必须先在
+匿名generation事务中汇总，finish后才commit。为检查这一额外延迟，postprocess只读取上述
+ledger、canonical access和冻结v4 decision trace `71f52680...adb4`，不重跑策略。6条有效true中
+4条在request finish后仍赶得上同一外部episode的后续decision，有效质量
+`0.408824 / 60.6626%`，仍高于25%。该postprocess脚本与输出均纳入最终目录manifest。
+
+Luna-max首次独立复核直接采信：7文件manifest与上述算术闭合，但本地副本未携带大型access/
+decision authority，不能在本地独立重算episode linkage；第一版postprocess还未自行检查输入顺序
+和缺失episode。按该明确缺口修正后，最终脚本会fail closed检查access连续event、非空episode/
+request、decision sequence/event顺序、ledger bounds/content linkage，并从冻结decision trace流式
+重算semantic为上述`e10b...`。修正只重新生成派生transaction工件，没有重跑policy。大型authority
+仍以全SHA和云端原路径绑定，不冒充已复制到本地的自包含工件。Luna-max最终只读复核直接采信：
+7文件`sha256sum -c`和18项JSON/算术/脚本自洽检查全部通过，未发现新的fail-closed漏洞；外部
+authority实际内容及4条actionable归属未在本地重读，继续明确列为未复制边界。
+
+### 11.4 结论、限制与下一步
+
+入口Go只证明两件事：重复false不是稀有尾部，且稀疏true在事务提交后仍有部分在线作用空间。
+它不证明PCCL会提高连续prefix、净节省、吞吐或稳定性。尤其只有6条有效true，任何“100%及时”
+都必须同时报告这个小样本；外部episode标签也不能进入实现。在线episode必须从已观测pressure/
+bank状态构造，chain只能使用tracker已有的有界opaque generation，禁止传raw request ID、phase、
+scenario或未来长度。
+
+本轮Go到此用尽，不继续写PCCL源码。下一次用户Go后，Fast实现修改面限定为
+`src/saver/scoring/pace_learner.py`、`src/saver/engine/pace_eviction.py`、
+`src/integration/vllm/offloading/policy.py`、policy replay adapter、直接合同和聚焦测试：
+
+- 每个active opaque generation只保留常数大小事务摘要；unknown使整笔事务丢弃；
+- true在finish后更新其已观测高压episode的fast与slow；每链false至多一次quarter update，只进
+  slow recency/reuse，prefix-frontier fast不吃false；迟到旧episode反馈只进slow；
+- episode只保留当前/上一代，反馈摊销`O(1)`；victim选择仍在64块LRU窗口单扫`O(window)`；
+- 先验证transaction commit/abort、unknown、tracker cap/eviction、digest、production/replay等价、
+  phase/scenario不变性和固定靶向事件；再允许一次canonical Fast，LRU与cost均继承冻结authority；
+- Fast必须同时达到连续prefix `>=+0.25 pp`和净节省严格高LRU；fallback为0、P95不超过LRU `3x`。
+  任一失败立即No-Go，不追加seed/rate；双门通过前禁止heldout和原生A/B。
