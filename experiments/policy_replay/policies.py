@@ -41,6 +41,7 @@ from src.saver.scoring.pace_learner import (
     pace_effective_pressure,
 )
 
+from .chain_survival import GhostChainSurvivalPolicy
 from .contracts import (
     sha256_json,
     validate_cost_profile,
@@ -2713,6 +2714,7 @@ def create_policy(
     | ValueDensityPolicy
     | PrefixDensityPolicy
     | GhostPACEPolicy
+    | GhostChainSurvivalPolicy
 ):
     """Construct one non-oracle offline policy by stable name."""
 
@@ -2775,6 +2777,10 @@ def create_policy(
         raise ReplayError(
             f"{policy_name} is historical read-only and cannot be constructed"
         )
+    if policy_name == "ghost-chain-survival.v1":
+        if cost_profile is not None:
+            raise ReplayError("Ghost chain survival does not accept a cost profile")
+        return GhostChainSurvivalPolicy()
     if policy_name in {"pace", "ghost-pace", PACE_POLICY_ID}:
         if cost_profile is not None:
             raise ReplayError("Ghost-PACE does not accept a cost profile")
@@ -2789,6 +2795,7 @@ def create_policy(
 __all__ = [
     "ARCLRUWindowPolicy",
     "ByteAwareARCPolicy",
+    "GhostChainSurvivalPolicy",
     "GhostPACEPolicy",
     "PrefixDensityPolicy",
     "SIEVEPolicy",

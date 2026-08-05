@@ -1,0 +1,285 @@
+from __future__ import annotations
+
+from experiments.policy_replay.chain_survival import (
+    CHAIN_SURVIVAL_POLICY_ID,
+    GhostChainSurvivalPolicy,
+    build_chain_survival_signal_lmcache,
+)
+from experiments.policy_replay.headroom_audit import (
+    build_lmcache_headroom_audit,
+)
+from experiments.policy_replay.policies import GhostPACEPolicy, create_policy
+from experiments.policy_replay.replay import (
+    PRODUCTION_BOUNDED,
+    EvictionContext,
+    PolicyAccessEvent,
+    PressureSnapshot,
+    ReplayFeedback,
+    ResidentCandidate,
+)
+from src.saver.scoring.pace_learner import PACE_POLICY_ID
+
+
+def _event(
+    sequence: int,
+    generation: int,
+    content_id: str,
+    position: int = 0,
+) -> PolicyAccessEvent:
+    return PolicyAccessEvent(
+        sequence,
+        sequence,
+        content_id,
+        position * 16,
+        16,
+        (0,),
+        1,
+        generation,
+    )
+
+
+def _complete_access(
+    policy: GhostChainSurvivalPolicy,
+    event: PolicyAccessEvent,
+    *,
+    action: str = "hit",
+) -> None:
+    policy.on_access(event)
+    policy.on_feedback(
+        ReplayFeedback(
+            event.event_seq,
+            action,
+            True,
+            (event.logical_content_id,),
+        )
+    )
+
+
+def _finish(
+    policy: GhostChainSurvivalPolicy,
+    generation: int,
+    event_seq: int,
+    *,
+    commit: bool = True,
+) -> None:
+    policy.finish_chain(
+        generation,
+        event_seq=event_seq,
+        commit_allowed=commit,
+    )
+
+
+def _candidate(content_id: str) -> ResidentCandidate:
+    return ResidentCandidate(content_id, 1, 16, (0,), 0, 1)
+
+
+def _context(
+    content_ids: tuple[str, ...],
+    *,
+    pressure: float,
+    required: int = 1,
+) -> EvictionContext:
+    return EvictionContext(
+        decision_seq=0,
+        event_seq=100,
+        required_free_bytes=required,
+        capacity_bytes=10,
+        replay_mode=PRODUCTION_BOUNDED,
+        resident_set_hash="test-resident",
+        candidates=tuple(_candidate(content_id) for content_id in content_ids),
+        candidate_window_truncated=False,
+        pressure_snapshot=PressureSnapshot(
+            cpu_pressure=pressure,
+            ssd_pressure=None,
+            pending_ssd_jobs=None,
+            pending_ssd_read_jobs=None,
+            pending_ssd_write_jobs=None,
+            pending_ssd_write_bytes=None,
+            max_pending_ssd_write_jobs=None,
+            max_pending_ssd_write_bytes=None,
+            resident_bytes=int(pressure * 10),
+            capacity_bytes=10,
+            source="test",
+            scope="test",
+        ),
+    )
+
+
+def test_factory_has_independent_identity_and_leaves_ghost_pace_v12_unchanged():
+    candidate = create_policy(CHAIN_SURVIVAL_POLICY_ID)
+    pace_v12 = create_policy("ghost-pace.v12")
+
+    assert isinstance(candidate, GhostChainSurvivalPolicy)
+    assert candidate.policy_id == CHAIN_SURVIVAL_POLICY_ID
+    assert isinstance(pace_v12, GhostPACEPolicy)
+    assert pace_v12.policy_id == PACE_POLICY_ID
+
+
+def test_chain_metadata_and_learning_commit_or_abort_transactionally():
+    policy = GhostChainSurvivalPolicy()
+    _complete_access(policy, _event(0, 1, "committed-a", 0))
+    _complete_access(policy, _event(1, 1, "committed-b", 1))
+    _finish(policy, 1, 1)
+
+    _complete_access(policy, _event(2, 2, "aborted-a", 0))
+    _complete_access(policy, _event(3, 2, "aborted-b", 1))
+    _finish(policy, 2, 3, commit=False)
+
+    summary = policy.state_summary()
+    assert summary["content_metadata"]["count"] == 2
+    assert summary["committed_chain_count"] == 1
+    assert summary["aborted_chain_count"] == 1
+    assert summary["pending_chain_count"] == 0
+
+
+def test_successful_eviction_creates_ghost_and_recall_trains_at_finish():
+    policy = GhostChainSurvivalPolicy()
+    _complete_access(policy, _event(0, 1, "reused"), action="miss_insert")
+    _finish(policy, 1, 0)
+    policy.on_feedback(ReplayFeedback(1, "evict", True, ("reused",)))
+
+    _complete_access(policy, _event(2, 2, "reused"), action="miss_insert")
+    before_finish = policy.state_summary()
+    assert before_finish["ghost"]["count"] == 0
+    assert before_finish["ghost"]["successful_recall_count"] == 1
+    assert before_finish["cohort"]["heat_max"] == 0.0
+
+    _finish(policy, 2, 2)
+    after_finish = policy.state_summary()
+    assert after_finish["cohort"]["count"] == 1
+    assert after_finish["cohort"]["heat_max"] == 0.53125
+
+
+def test_hits_train_current_cohort_by_request_fraction_and_zero_decays():
+    policy = GhostChainSurvivalPolicy()
+    _complete_access(policy, _event(0, 1, "chain", 0), action="hit")
+    _complete_access(
+        policy, _event(1, 1, "cold-miss", 1), action="miss_insert"
+    )
+    _finish(policy, 1, 1)
+
+    assert policy.state_summary()["cohort"]["heat_max"] == 0.265625
+
+    _complete_access(
+        policy, _event(2, 2, "chain", 0), action="miss_insert"
+    )
+    _complete_access(
+        policy, _event(3, 2, "another-miss", 1), action="miss_insert"
+    )
+    _finish(policy, 2, 3)
+
+    assert policy.state_summary()["cohort"]["heat_max"] == 0.138671875
+
+
+def test_low_pressure_is_hard_lru():
+    policy = GhostChainSurvivalPolicy()
+    decision = policy.select_victims(
+        _context(("lru-first", "later"), pressure=0.20)
+    )
+
+    assert decision.logical_content_ids == ("lru-first",)
+    assert decision.reason == "chain_survival_low_pressure_hard_lru"
+
+
+def test_selection_orders_by_heat_then_depth_then_original_lru():
+    policy = GhostChainSurvivalPolicy()
+    _complete_access(policy, _event(0, 1, "x0", 0))
+    _complete_access(policy, _event(1, 1, "x1", 1))
+    _finish(policy, 1, 1)
+    _complete_access(policy, _event(2, 2, "y0", 0))
+    _complete_access(policy, _event(3, 2, "y1", 1))
+    _finish(policy, 2, 3)
+    policy.on_feedback(ReplayFeedback(4, "evict", True, ("x0", "y0")))
+    _complete_access(policy, _event(5, 3, "x0"), action="miss_insert")
+    _complete_access(policy, _event(6, 3, "y0"), action="miss_insert")
+    _finish(policy, 3, 6)
+    policy.on_access(_event(7, 4, "incoming"))
+
+    low_heat = policy.select_victims(
+        _context(("x0", "unknown", "x1"), pressure=1.0)
+    )
+    deeper = policy.select_victims(
+        _context(("x0", "y0", "x1"), pressure=1.0)
+    )
+    lru_tie = policy.select_victims(
+        _context(("x0", "y0"), pressure=1.0)
+    )
+
+    assert low_heat.logical_content_ids == ("unknown",)
+    assert deeper.logical_content_ids == ("x1",)
+    assert lru_tie.logical_content_ids == ("x0",)
+
+
+def test_pending_chain_position_overrides_metadata_and_abort_discards_it():
+    policy = GhostChainSurvivalPolicy()
+    _complete_access(policy, _event(0, 1, "deep", 3), action="hit")
+    policy.on_access(_event(1, 1, "incoming", 4))
+
+    pending = policy.select_victims(
+        _context(("lru-first", "deep"), pressure=1.0)
+    )
+    assert pending.logical_content_ids == ("deep",)
+
+    policy.on_feedback(ReplayFeedback(1, "miss_insert", True, ("incoming",)))
+    _finish(policy, 1, 1, commit=False)
+    after_abort = policy.select_victims(
+        _context(("lru-first", "deep"), pressure=1.0)
+    )
+    assert after_abort.logical_content_ids == ("lru-first",)
+
+
+def test_small_lmcache_signal_uses_carry_forward_lru_and_fixed_gate():
+    phases = ("learn", "shift", "recall")
+    rows = []
+    timestamp = 0
+    for round_index in range(3):
+        for phase in phases:
+            timestamp += 1
+            rows.append(
+                {
+                    "timestamp": timestamp,
+                    "request_id": f"{phase}-{round_index}",
+                    "chunk_size": 16,
+                    "prompt_tokens": 64,
+                    "chunk_hashes": [
+                        f"{phase}-a",
+                        f"{phase}-b",
+                        f"round-{round_index}",
+                        "shared-tail",
+                    ],
+                    "phase": phase,
+                    "scenario": "multi_tenant",
+                }
+            )
+    baseline = build_lmcache_headroom_audit(rows, capacity_blocks=5)
+
+    report = build_chain_survival_signal_lmcache(
+        rows,
+        capacity_blocks=5,
+        baseline_headroom=baseline,
+    )
+
+    assert report["identity"]["policy_id"] == CHAIN_SURVIVAL_POLICY_ID
+    assert report["baseline"]["lru_replay_run_count"] == 0
+    assert report["baseline"]["metrics"] == baseline["results"]["lru"][
+        "metrics"
+    ]
+    assert report["claim_boundary"] == {
+        "analysis_only": True,
+        "summary_only": True,
+        "decision_trace_emitted": False,
+        "uses_synthetic_chunk_identity": True,
+        "native_performance": False,
+        "net_performance": False,
+        "goodput": False,
+        "heldout": False,
+    }
+    phase_gate = report["gates"]["required_phase_positive"]
+    assert set(phase_gate) == set(phases)
+    assert report["gates"]["signal_go"] == (
+        report["gates"]["overall_continuous_prefix_gain_pass"]
+        and all(phase_gate.values())
+    )
+    assert report["candidate"]["select_wall_elapsed_ns"]["measurement"] == (
+        "wall_elapsed_not_cpu_time"
+    )

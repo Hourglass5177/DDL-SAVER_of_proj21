@@ -229,18 +229,59 @@ full-resident Belady连续prefix为`82.4855% / 108,960 tokens`。LRU 7,801次rep
 occupancy pressure 1.0，但只有15次首缺口反馈。该点证明新workload可产生巨大全局空间，却仍把多数
 收益放在64窗口外且缺少在线自适应样本，故只作管线/机制证据，不授权策略Fast。
 
-当前没有已授权策略性能冲刺。下一次重入仍需sql侧在正式trace中加入多租户冷热竞争、A→B→A突变和
-recall，并证明64窗口内有明显连续prefix headroom及更密集的因果反馈；否则继续冻结LRU。
+sql侧正式workload仍未授权策略性能结论；正式trace仍须加入多租户冷热竞争、A→B→A突变和recall，
+并证明64窗口内有明显连续prefix headroom及更密集的因果反馈。下述一次性合成点只授权结构Signal，
+不替代sql正式工件或原生资格。
+
+一次性`chain-causal-action-probe.v1`现已书面Go，仅用于新漂移负载的最便宜证伪。固定输入为
+48请求、每请求244 blocks、两租户交替、`A/B→C/D→A/B`三段、每段活动prefix工作集480 blocks、
+容量455；LRU与bounded/full headroom在同一次summary中计算。探针只用policy已可见且稳定的
+`token_start`，在严格64块LRU窗口中优先淘汰更深prefix块、相同位置保持LRU，不读取phase/tenant、
+request ID、未来或窗口外resident。唯一主指标为连续prefix相对LRU；达到`+5 pp`才允许设计chain级
+Ghost在线候选，否则立即停止该结构方向。该探针不是候选策略，不授权heldout/native/goodput。
+
+`chain-causal-action-probe.v1`唯一固定点已通过：LRU连续prefix为0；max-depth因果控制达到
+`24,192 tokens / 12.909836%`（该探针共8,009次replacement且全部偏离LRU头）；learn/shift/
+recall分别为`22.592213% / 7.530738% / 8.606557%`。它只证明稳定位置在新负载的64窗口内可行动，
+不是要复活旧position参数策略；不重复该探针。
+
+下一唯一Signal登记为`ghost-chain-survival.v1`：每个请求以已到达的首个content作为匿名chain cohort，
+只在请求完成后提交content→cohort/position；本次完成访问中的真实hit与Ghost recall（包括scatter）只
+用于估计该chain未来再次出现的因果需求，不记作当前连续prefix收益。cohort维护按请求代际惰性衰减的
+fast/slow EWMA（`alpha=1/2`与`1/8`，组合`fast + slow/4`）；严格64窗口先淘汰最低chain heat，
+相同heat淘汰最深已观测position，再以LRU tie-break。未知/未完成chain为0，低pressure最终实现必须
+硬LRU。固定输入、容量和主指标不变；整体连续prefix至少`+5 pp`且learn/shift/recall均为正才允许形成
+正式策略候选，否则整条chain-survival路线停止。Signal不提供成本或原生资格，不授权heldout/native。
+
+上述登记Signal已按唯一固定公式完成一次内存证伪并通过，不再重跑或调参：LRU连续prefix为0；
+`ghost-chain-survival.v1`达到`40,320 tokens / 21.516393%`，普通命中为
+`92,800 tokens / 49.521858%`，共5,457次replacement、5,453次偏离LRU。learn/shift/recall
+连续prefix分别为`22.592213% / 19.364754% / 22.592213%`，三段均为正；相同输入的静态
+max-depth控制只有`12.909836%`，在线chain heat在shift和recall上提供了额外收益。该结果只解锁
+同算法的独立事务化policy与summary-only runner实现，仍不解锁heldout/native/goodput；正式实现
+必须在同一固定点复现收益并报告`perf_counter_ns`选择墙钟开销，不能把Signal写成原生或净节省结论。
+
+独立正式实现和唯一固定点现已完成并通过，不再重跑该Signal：聚焦合同测试`8 passed`；正式runner
+只运行候选并carry-forward LRU（`lru_replay_run_count=0`），逐项复现`40,320 / 21.516393%`连续
+prefix、`92,800 / 49.521858%`普通命中及三段`22.592213% / 19.364754% / 22.592213%`。
+5,457次replacement中5,453次非LRU、fallback为0；4个cohort、1,152项metadata、697项Ghost均未
+溢出。选择`perf_counter_ns`墙钟elapsed总计`173,325,756 ns`，P50/P95为`26,454 / 54,288 ns`。
+该结果只完成Signal质量门；runner尚未测完整decision total-wall，也未应用外部成本代理。
 
 指标优先级不变：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
 连续prefix命中 > 平均/P95延迟和资源。当前准入Fast仅是逻辑代理No-Go，既没有也不得声称原生收益。
 
 ### 下一步
 
-等待sql侧把现有RAG/Agent前缀机制组合成一个正式多租户A→B→A漂移trace；LMCache JSONL可先直接用
-`headroom-audit-lmcache`筛选，无需改policy接口。主要看64窗口连续prefix headroom和首缺口反馈密度，
-full oracle只用于判断全局空间。两者成立后才登记chain级Ghost在线学习的高压单固定点Fast；候选获益
-后再补低压LRU旁路，最后才申请原生上下文扩展/吞吐A/B。当前RAG、容量和实现不变时不重复运行。
+用户现已暂停目标。本阶段在正式Signal通过和独立policy/runner落地处收口，不继续实现或运行成本Fast、
+低压guardrail、heldout、原生A/B或goodput。`ghost-chain-survival-net-fast.v1`只保留为待恢复设计：
+算法、容量、EWMA和64窗口不调；完整decision wall只作guardrail，相对净增益扣除同窗口candidate/LRU
+selector墙钟差并使用冻结recompute/CPU-load P50。它当前**没有Go且未运行**。
+
+当前唯一下一步是等待sql侧交付正式、可复现且与策略接口解耦的多租户高压trace，至少包含冷热竞争、
+`A→B→A`突变/recall和重复长prefix。新正式trace先只跑一次LRU/bounded/full headroom及反馈密度；
+有明显64窗口空间后，才在新输入上复核`ghost-chain-survival.v1`，再另行书面Go成本Fast。当前合成
+48-request Signal不重跑、不冒充正式workload或原生收益；用户恢复目标前保持等待。
 
 ### 本阶段停止条件
 
@@ -275,6 +316,10 @@ full oracle只用于判断全局空间。两者成立后才登记chain级Ghost�
   反馈密度同时成立才进入策略Fast，否则立即换负载；不因同一输入重复跑LRU或oracle；
 - sql默认RAG的full headroom虽大，但bounded连续prefix仅`+3.125 pp`且只有15个首缺口反馈；不通过
   增加query、换容量、扫参数或复活position保护直接绕过，须先补多租户A→B→A漂移负载；
+- `chain-causal-action-probe.v1`只运行上述一个固定漂移点和一个max-depth规则；低于`+5 pp`立即停止，
+  不改深度公式、阈值、窗口、容量、请求数或phase编排；
+- `ghost-chain-survival.v1`只运行登记的fast/slow EWMA与固定组合；若整体不足`+5 pp`或任一phase不正，
+  不调alpha、slow权重、cohort key、深度公式、请求数、容量或phase布局；
 - 不提前运行heldout、原生A/B、goodput、容量搜索或完整矩阵，也不把逻辑代理写成原生收益。
 
 ### 已冻结实现与环境证据

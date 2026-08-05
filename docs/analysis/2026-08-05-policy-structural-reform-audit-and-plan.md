@@ -567,3 +567,54 @@ RAG不能验证高压在线适应。该点只作为管线和机制证据，不�
 直接登记策略Fast。下一份可准入负载必须在相同正式工件内加入多租户冷热竞争、A→B→A突变/recall，
 并在64窗口内形成更大的连续prefix可行动空间；届时再设计chain级Ghost在线学习，而不是重做victim
 级微调。
+
+## 17. 高压力且高headroom的结构Signal：chain survival通过
+
+在不接管sql正式生成器的前提下，策略侧只构造一个一次性diagnostic固定点验证“新负载是否值得写
+策略”。输入为48个请求、两租户交替、`learn(A/B)→shift(C/D)→recall(A/B)`三段各16请求；每个
+请求包含240个可复用prefix blocks和4个唯一query blocks，共244 blocks/3,904 tokens。每段活动
+prefix工作集为480 blocks，略大于455-block容量；总访问11,712 blocks、unique 1,152 blocks，
+prompt block复用率90.16%。phase/tenant只用于事后分组，策略不可见。该输入是策略可辨识性探针，
+不是sql正式trace、tokenizer身份或原生性能工件。
+
+一次headroom summary同时闭合LRU、64物理块窗口bounded Belady和full-resident Belady；后续策略
+Signal直接继承该LRU，不重复测试：
+
+| 方法 | 连续prefix | 普通命中 | replacement | 首缺口/回访反馈 |
+|---|---:|---:|---:|---:|
+| LRU | 0 / 0% | 0 / 0% | 11,257 | 44 / 10,560 |
+| bounded Belady 64 | 19,248 / 10.271516% | 107,184 / 57.197746% | 4,558 | analysis-only future |
+| full-resident Belady 455 | 152,544 / 81.403689% | 152,544 / 81.403689% | 1,723 | analysis-only future |
+
+该点同时满足高occupancy、高复用、冷热竞争、突变/recall及64窗口可行动headroom。bounded Belady的
+连续值仍不是专门以连续prefix为目标的数学上界；它只回答普通next-use oracle在真实窗口里能否偏离
+LRU。与旧固定点相比，10,560次victim回访提供了更密集的因果chain-demand反馈，不再只有“缓存很忙”。
+
+随后只运行一个不用未来的动作探针：严格64窗口内淘汰更深的已观测`token_start`，相同位置保持LRU。
+它得到24,192连续tokens（12.909836%），learn/shift/recall分别为22.592213%、7.530738%、
+8.606557%。这证明当前窗口内存在可执行动作，但静态位置本身对漂移适应不足，不应复活为又一版位置
+参数策略。
+
+唯一在线Signal`ghost-chain-survival.v1`以每个已到达chain首content作为匿名cohort；只在请求完成
+后事务提交content→cohort/position，以真实hit和Ghost recall估计该cohort未来需求。cohort按请求代际
+维护`alpha=1/2`和`1/8`的惰性衰减EWMA，选择heat固定为`fast + slow/4`；64窗口内先淘汰最低heat，
+同heat淘汰更深position，最后保持LRU。结果为40,320连续tokens（21.516393%）和92,800普通命中
+tokens（49.521858%），5,457次replacement中5,453次偏离LRU；learn/shift/recall连续prefix分别为
+22.592213%、19.364754%、22.592213%。三段均超过LRU，且shift/recall显著高于静态动作探针，说明
+Ghost反馈、快慢记忆和高压在线接管在有headroom的负载上确实能产生所需的适应性，而非只换了LRU
+tie-break。
+
+独立正式实现随后经`chain-survival-signal-lmcache`只运行候选一次，LRU从同一headroom工件
+carry-forward且`lru_replay_run_count=0`。正式事务接口逐项复现上述结果：40,320连续tokens、92,800
+普通命中tokens、learn/shift/recall三段完全一致；5,457次replacement中5,453次非LRU，fallback为0。
+状态最终为4个cohort、1,152项content metadata、697项Ghost、4,760次成功Ghost recall，三个有界表
+均未触发capacity eviction。`perf_counter_ns`选择墙钟elapsed总计173,325,756 ns，mean 31,762 ns、
+P50 26,454 ns、P95 54,288 ns；这不是进程CPU时间。它确认算法、事务实现和临时Signal语义一致，
+但还没有测量context构造、apply和feedback在内的完整decision wall，因此仍不能据此声称净节省。
+
+这次Signal已解锁同算法的独立事务化policy和summary-only runner，且正式固定点通过；它仍不证明
+净节省、原生有效上下文倍数、goodput或吞吐。原计划的下一道Fast将补完整decision-wall，并在候选
+实际窗口内同步计时LRU selector；外部净增益只扣相对selector差，不把共享replay管线开销单方归给
+候选。用户在正式Signal闭合后暂停目标，因此该成本Fast没有Go、没有实现、没有运行。现在先等待sql
+把上述合成机制变成正式可复现的多租户漂移trace；新trace须先通过一次headroom/反馈密度筛选，再复核
+同一候选，之后才决定是否恢复成本Fast。当前输入和Signal不重跑，也不提前运行heldout或原生A/B。

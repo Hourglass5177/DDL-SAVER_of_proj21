@@ -346,6 +346,17 @@ def _headroom_audit_lmcache(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _chain_survival_signal_lmcache(args: argparse.Namespace) -> dict[str, Any]:
+    from .chain_survival import write_chain_survival_signal_lmcache
+
+    return write_chain_survival_signal_lmcache(
+        trace_path=args.trace,
+        capacity_blocks=args.capacity_blocks,
+        baseline_headroom_path=args.baseline_headroom,
+        output_path=args.output,
+    )
+
+
 def _compare(args: argparse.Namespace) -> dict[str, Any]:
     access_rows, access_manifest = load_access_artifact(
         args.access,
@@ -767,6 +778,18 @@ def build_parser() -> argparse.ArgumentParser:
     headroom_lmcache.add_argument("--capacity-blocks", required=True, type=int)
     headroom_lmcache.add_argument("--output", required=True, type=_path)
     headroom_lmcache.set_defaults(handler=_headroom_audit_lmcache)
+
+    chain_survival = subparsers.add_parser(
+        "chain-survival-signal-lmcache",
+        help="run the summary-only ghost-chain-survival LMCache Signal",
+    )
+    chain_survival.add_argument("--trace", required=True, type=_path)
+    chain_survival.add_argument("--capacity-blocks", required=True, type=int)
+    chain_survival.add_argument(
+        "--baseline-headroom", required=True, type=_path
+    )
+    chain_survival.add_argument("--output", required=True, type=_path)
+    chain_survival.set_defaults(handler=_chain_survival_signal_lmcache)
 
     analyze = subparsers.add_parser(
         "analyze",

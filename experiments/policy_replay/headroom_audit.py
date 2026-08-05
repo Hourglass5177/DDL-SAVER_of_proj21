@@ -510,14 +510,10 @@ def build_headroom_audit(
     )
 
 
-def build_lmcache_headroom_audit(
+def adapt_lmcache_trace(
     trace_rows: Sequence[Mapping[str, Any]],
-    *,
-    capacity_blocks: int,
-) -> dict[str, Any]:
-    """Adapt LMCache lookup hashes into the shared headroom summary core."""
-    if type(capacity_blocks) is not int or capacity_blocks <= 0:
-        raise ContractError("headroom capacity_blocks must be a positive integer")
+) -> tuple[tuple[AccessEvent, ...], dict[str, Any]]:
+    """Adapt LMCache prompt lookup hashes to policy replay access events."""
     if not trace_rows:
         raise ContractError("LMCache lookup-hash trace must contain requests")
 
@@ -574,16 +570,30 @@ def build_lmcache_headroom_audit(
                 )
             )
 
+    return tuple(events), {
+        "request_count": len(requests),
+        "event_count": len(events),
+        "request_order": "stable_timestamp",
+        "prompt_hash_count": len(events),
+        "ignored_non_prompt_hash_count": ignored_non_prompt_hash_count,
+    }
+
+
+def build_lmcache_headroom_audit(
+    trace_rows: Sequence[Mapping[str, Any]],
+    *,
+    capacity_blocks: int,
+) -> dict[str, Any]:
+    """Adapt LMCache lookup hashes into the shared headroom summary core."""
+    if type(capacity_blocks) is not int or capacity_blocks <= 0:
+        raise ContractError("headroom capacity_blocks must be a positive integer")
+    events, input_summary = adapt_lmcache_trace(trace_rows)
     report = _build_headroom_summary(
         events,
         capacity_bytes=capacity_blocks,
         input_summary={
-            "request_count": len(requests),
-            "event_count": len(events),
+            **input_summary,
             "capacity_blocks": capacity_blocks,
-            "request_order": "stable_timestamp",
-            "prompt_hash_count": len(events),
-            "ignored_non_prompt_hash_count": ignored_non_prompt_hash_count,
         },
         kv_group_count=1,
     )
@@ -656,6 +666,7 @@ def write_lmcache_headroom_audit(
 __all__ = [
     "HEADROOM_AUDIT_SCHEMA_VERSION",
     "LMCACHE_LOOKUP_HASH_INPUT_CONTRACT",
+    "adapt_lmcache_trace",
     "build_headroom_audit",
     "build_lmcache_headroom_audit",
     "write_headroom_audit",
