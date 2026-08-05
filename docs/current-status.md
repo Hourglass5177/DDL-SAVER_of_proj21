@@ -134,6 +134,19 @@
   相同的冻结外部成本代理下，净节省为`-2.791262 s`，低LRU `19.565298 s`。双主门均失败，故
   v12及整条Ghost-PACE渐进微改革路线冻结为Fast No-Go；不repeat、不做v13、不进heldout、原生
   A/B、goodput、容量或矩阵，LRU/Belady/cost运行数均为0。
+- `ghost-survival-ranker.v1`的Measurement Fast、analysis-only实现、authority-bound runner和固定
+  Signal/Fast门已经闭合。继承成本被隔离为显式的`external_logical_proxy_not_native_performance`，
+  candidate evaluation保持no-cost并绑定当前commit；全局evaluation/contract未放宽。Sol-high聚焦
+  验证为`35 passed in 0.98s`，目标`compileall`和`git diff --check`通过；源码checkpoint已推送为
+  `815b7dbffd69cb0817a24c4e32bc7880119adc97`。
+- 云端D187已重新分类：XFS `/dev/md127`的实际字节复制和SHA正常，RAID1为`[UU]`，约24 GiB
+  可用且内核无XFS/RAID错误；大JSON经SSH标准输出的卡顿不是坏盘证据，未运行`xfs_repair`、格式化
+  或覆盖。冻结access/cost/LRU工件已完整预检通过，122,880 events、context 4096、block 16及全部
+  SHA闭合。
+- 第一次有效Signal尝试在candidate replay完成后、生成约1.37 GiB decision trace时，因旧成本
+  profile commit与candidate commit不同而在全局evaluation合同处退出2；该次为workflow-analysis
+  `N/A`，不是策略No-Go。staging已自动清理、磁盘空间恢复；没有candidate metric、heldout或原生
+  结果。修复后新authority已在云端预检合格，但按实验执行规则尚未自动重试。
 
 ### 当前唯一任务
 
@@ -155,6 +168,21 @@ payload、allocator、ref、promotion、异步数据面和vLLM源码继续不动
 P95最高为LRU的3倍，但必须保持绝对净节省为正并显著提高连续prefix；该放宽替代旧Fast“净节省严格
 高于LRU”条件。逻辑固定点通过后，用户已原则允许一次heldout前的方向性原生固定压力点，但仍须先在
 本文记录独立Go和云端lane身份；heldout、正式capacity/goodput search和Release矩阵仍未授权。
+
+### 下一步
+
+等待用户对上述`N/A`失败给出一次明确的重试Go；收到Go后只在clean云端worktree
+`/root/autodl-tmp/proj21-structural-signal-815b7db`运行唯一冻结Signal点，使用authority
+`/root/autodl-tmp/structural-signal-authority-815b7db`，不重跑LRU、Belady或action cost。正常输出和
+`.failed-analysis`当前均不存在。
+
+### 本阶段停止条件
+
+- 未收到明确重试Go时不运行Signal；
+- 修复后的唯一Signal若不能同时通过整体/高压连续prefix门、六场景guardrail、正净节省、LRU 90%
+  净节省下限和3x P95上限，立即停止本结构路线，不repeat、不扫seed/rate/capacity；
+- post-replay再次发生analysis合同失败时保留`.failed-analysis`工件并报告`N/A`，不自动重试；
+- 不提前运行heldout、原生A/B、goodput、容量搜索或完整矩阵，也不把逻辑代理写成原生收益。
 
 ### 已冻结实现与环境证据
 

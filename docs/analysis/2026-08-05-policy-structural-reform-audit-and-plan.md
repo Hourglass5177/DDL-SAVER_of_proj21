@@ -2,10 +2,11 @@
 
 > 日期：2026-08-05
 > 当前实现身份：`ghost-survival-ranker.v1`
-> clean source checkpoint：`8b34937ba3ac58335d3f7085c219e9c553f7aa10`
+> clean source checkpoint：`815b7dbffd69cb0817a24c4e32bc7880119adc97`
 > 准确名称：Ghost引导的自适应前缀价值—生存排序器
-> 当前裁决：Measurement Fast与analysis-only骨架已闭合；canonical Signal Audit因D187为`N/A`，
-> 未接生产、未运行固定点、heldout或原生A/B。
+> 当前裁决：Measurement Fast与analysis-only骨架已闭合；第一次canonical Signal尝试在回放完成后
+> 因继承成本的commit合同冲突退出，属于workflow-analysis `N/A`而非策略No-Go。源修复与冻结工件
+> 预检已闭合；等待一次明确重试Go。未接生产、未运行heldout或原生A/B。
 
 ## 1. 结论先行
 
@@ -20,10 +21,12 @@ LRU在这里是低压保险、冷启动和确定性tie-break，不再是策略�
 不足时退回精确LRU。公开表述只使用“Ghost引导的负熵正则乘法权重更新”，不把历史实现夸大为
 完整FTRL-Proximal。
 
-当前只完成了可便宜证伪的测量和analysis-only实现。云端权威access曾有一次前1 MiB顺序读取成功，
-且可`stat`出精确LRU evaluation、cost profile/samples和manifest路径；但随后的manifest SCP、
-小JSON正文读取和目录扫描仍超时，D187未恢复到可闭合完整SHA的状态。因此没有重生成数据、没有改
-SHA、没有生成candidate decision，也没有把历史Belady或一跳AUC冒充新路线通过。
+当前只完成了可便宜证伪的测量和analysis-only实现。D187复核证明云端数据盘XFS、RAID1和实际字节
+复制/校验均正常，先前卡顿主要是大文件经SSH标准输出的传输表现，不是坏盘或文件系统损坏证据。
+冻结access、manifest、LRU evaluation和cost profile/samples已经按完整SHA闭合，没有重生成数据或
+改写authority。第一次candidate replay实际完成并生成decision trace，但后处理错误地把合法继承的
+旧成本profile送入要求同commit的全局evaluation，随后退出且未形成可用candidate指标。因此该次仍
+为`N/A`，不能把decision存在、历史Belady或一跳AUC冒充新路线通过。
 
 ## 2. 指标树与决策口径
 
@@ -165,15 +168,20 @@ unknown和未返回均censor。
 - guardrail：oracle隔离、完整KV group、payload/load completion、N/A语义；
 - 证据：全部四个新增聚焦测试文件纳入当前`35 passed`。
 
-### Fast B：Signal Audit（当前阻断）
+### Fast B：Signal Audit（源修复完成，等待一次明确重试Go）
 
 - 输入：冻结calibration access/LRU/oracle、455块bounded、既有SHA；
 - baseline：LRU carry-forward，不重跑LRU；
 - 主指标：analysis-only causal rolling连续prefix；
 - 继续门：整体`+0.50 pp`、高压`+1.00 pp`、密集有效反馈至少1000、高压覆盖至少4/6场景；
 - guardrail：oracle不进入policy对象，fallback 0，64窗口，有界状态；
-- 执行器：`structural-signal`已实现并预登记固定阈值，authority不合格时在回放前停止，失败不留
-  staging垃圾；尚未读取canonical工件，因此没有运行；
+- 执行器：`structural-signal`已实现并预登记固定阈值。candidate manifest/evaluation固定no-cost并
+  绑定当前commit；继承成本profile/samples独立验证canonical bytes、SHA、重聚合、模型、tokenizer、
+  geometry、context后，只用于明确标注为非原生性能的external logical proxy；
+- 第一次有效尝试完成了122,880-event replay并生成约1.37 GiB decision trace，随后因旧实现把
+  `105d0a9`成本profile送入`66b1b36`全局evaluation而退出2。该失败是`N/A`，不是Signal No-Go；
+- `815b7db`修复后，云端authority、LRU legacy claim内存兼容视图和继承成本预检全部通过，正常输出
+  与`.failed-analysis`均尚不存在；按实验规则不自动重试；
 - 停止：任一主门失败，只允许一次诊断分类，不调seed/rate/capacity/常数。
 
 ### Fast C：唯一canonical逻辑点（未解锁）
@@ -197,29 +205,39 @@ unknown和未返回均censor。
   延迟/资源顺序裁决；
 - 最终候选才运行Release测试和正式容量/goodput矩阵。
 
-## 9. 当前验证与阻断
+## 9. 当前验证、故障复盘与阻断
 
-- 项目环境：`/home/hourglass5177/miniconda3/envs/proj21-vllm/bin/python`；
-- 聚焦命令：四个新增测试文件；
-- 结果：`35 passed in 0.40s`；其中包含一次纯合成authority-bound runner dry-run；目标
-  `compileall`通过；
+- 项目环境：本地`/home/hourglass5177/miniconda3/envs/proj21-vllm/bin/python`；云端正式环境
+  `/root/miniconda3/envs/proj21-vllm/bin/python`；
+- 初始结构实现聚焦结果为`35 passed in 0.40s`；成本隔离与失败工件修复由实际
+  `gpt-5.6-sol + high` coder完成，相关两文件最终为`35 passed in 0.98s`，目标`compileall`与
+  `git diff --check`均通过。按提效规则主Agent未机械重跑同组测试；
 - `git diff --check`：通过；
 - 默认base Python缺pytest的首次命令在collection前退出，不计测试失败；
 - Luna-max只读审计发现并已修复：部分/乱序淘汰可误提交、plan可重复消费、Ghost与chain时间倒流、
   chain逐条提交非原子、state digest遗漏学习状态、authority未锁lane/schema/argv，以及物理reducer
   对不可哈希source抛异常。修复后exact terminal、批量预检、增量mutation-chain digest、
   canonical bundle/scope和malformed N/A均有聚焦反例；content-cap丢失prediction也显式计数；
-- 云端access精确路径`stat`为`111,012,826 bytes`，一次前1 MiB `dd`成功；同时只读定位到
-  `/root/autodl-tmp/arc-policy-calibration-02831a5/replay/lru-r2/evaluation.json`、
-  `cost-profile/cost-profile.json`、`cost-profile/cost-samples.jsonl`和精确manifest。后续SCP在0%、
-  小JSON正文读取及目录find仍连接超时，未获得完整SHA/内容闭合；
-- checkpoint已推送到`origin/gzy`并在云端建立clean隔离worktree
-  `/root/autodl-tmp/proj21-structural-signal-8b34937`；旧的本轮中间worktree已通过Git回收；
-- 临时零字节文件和目录已删除，未留下可再生raw垃圾；本地磁盘仍有约832 GiB可用；
-- Signal Audit、candidate fixed point、有效上下文、吞吐、物理新run结果全部为`N/A`。
+- D187磁盘复核：`/root/autodl-tmp`为`/dev/md127`上的XFS，RAID1为`[UU]`，约24 GiB可用；实际
+  XFS→`/tmp`字节复制与SHA成功，内核无XFS/RAID错误。较大JSON直接经SSH stdout超时属于传输/输出
+  现象，不能据此诊断坏盘；未运行`xfs_repair`、格式化、覆盖或替换canonical工件；
+- canonical access为`111,012,826 bytes / 122,880 events`，SHA
+  `422ace7f...88b`；manifest、LRU evaluation、cost profile/samples的冻结SHA均已重新闭合。LRU
+  carry-forward继续使用total-wall sum `55,131,961,296 ns`、P95 `1,295,734 ns`和逻辑净节省
+  `16,774,036.393659942 us`，不重跑基线；
+- 第一次有效Signal尝试在clean `66b1b36`、CPU0、`PYTHONHASHSEED=0`运行约425秒，replay完成时
+  decision trace为`1,371,697,947 bytes`；随后全局evaluation报
+  `cost profile commit differs from replay repository commit`并退出2。runner清理了staging，磁盘
+  回到约24 GiB可用；没有evaluation/adjudication可作策略结论。driver stderr SHA为
+  `2a8ef354...61a0`，该次Material Passport状态为crashed/N/A；
+- 修复checkpoint `815b7db`已推送并在云端建立clean隔离worktree
+  `/root/autodl-tmp/proj21-structural-signal-815b7db`。新bundle lock SHA为
+  `827a6433...e6da`，carry SHA为`64ef0797...a734`；122,880-event只读预检确认context 4096、
+  block 16、LRU carry无mismatch，且成本commit豁免被显式记录；
+- Signal指标、candidate fixed point、有效上下文、吞吐和物理新run结果仍全部为`N/A`。
 
-恢复条件只有一个：权威access、manifest和必要LRU/oracle/cost文件可顺序读取并闭合既有完整SHA。
-恢复后直接运行Fast B一次；不得重生成、替换工件或借heldout绕过。
+当前恢复条件不是修盘，而是用户对已解释的crashed/N/A尝试给出一次明确重试Go。收到Go后只运行
+`815b7db`冻结Fast B一次；不得重生成或替换工件、重跑LRU/Belady/cost，或借heldout绕过。
 
 ## 10. 停止条件
 
@@ -234,8 +252,10 @@ unknown和未返回均censor。
 
 ## 11. 当前文件级下一步
 
-权威工件恢复后，先不改生产源码：用已冻结的`structural-signal`入口在calibration运行一次，保存
-decision、evaluation、ranker终态、bundle lock和紧凑adjudication。只有全部Signal门通过，才修改：
+收到明确重试Go后，先不改生产源码：用`815b7db`已冻结的`structural-signal`入口在calibration只
+运行一次，保存decision、no-cost evaluation、ranker终态、external logical proxy、bundle lock和
+紧凑adjudication；post-replay后处理失败时原子保留`<output>.failed-analysis`及`failure.json`，不再
+丢弃昂贵decision工件。只有全部Signal门通过，才修改：
 
 - `src/integration/vllm/offloading/policy.py`：生产信号规范化与事务adapter；
 - `src/saver/engine/`：接入纯ranker，不复制学习逻辑；
