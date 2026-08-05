@@ -7,6 +7,7 @@ identity: only inputs that can change the baseline result invalidate it.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -19,7 +20,7 @@ from .contracts import (
 
 
 BENCHMARK_BUNDLE_LOCK_SCHEMA_VERSION = "saver.benchmark-bundle-lock.v1"
-BASELINE_CARRY_FORWARD_SCHEMA_VERSION = "saver.baseline-carry-forward.v1"
+BASELINE_CARRY_FORWARD_SCHEMA_VERSION = "saver.baseline-carry-forward.v2"
 _SCOPES = frozenset({"semantic", "performance"})
 _WORKLOAD_LANES = frozenset({"policy_replay", "native_performance"})
 _TRACE_SCHEMA_VERSION = "saver.adaptive-trace.v3"
@@ -268,6 +269,7 @@ def build_baseline_carry_forward(
     metric_contracts_sha256: str,
     result_sha256: str,
     environment_sha256: str | None = None,
+    performance: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     authority = {
         "schema_version": BASELINE_CARRY_FORWARD_SCHEMA_VERSION,
@@ -281,6 +283,7 @@ def build_baseline_carry_forward(
             "environment_sha256": environment_sha256,
         },
         "result_sha256": result_sha256,
+        "performance": None if performance is None else dict(performance),
     }
     validate_baseline_carry_forward(authority)
     return authority
@@ -293,6 +296,7 @@ def validate_baseline_carry_forward(authority: Mapping[str, Any]) -> None:
         "scope",
         "identity",
         "result_sha256",
+        "performance",
     }:
         raise ContractError("baseline carry-forward authority has an invalid shape")
     if authority["schema_version"] != BASELINE_CARRY_FORWARD_SCHEMA_VERSION:
@@ -314,9 +318,57 @@ def validate_baseline_carry_forward(authority: Mapping[str, Any]) -> None:
     environment = identity["environment_sha256"]
     if authority["scope"] == "performance":
         _sha(environment, "performance baseline environment")
+        validate_baseline_performance_authority(authority["performance"])
     elif environment is not None:
         raise ContractError("semantic baseline must not bind an environment")
+    elif authority["performance"] is not None:
+        raise ContractError("semantic baseline must not bind performance authority")
     _sha(authority["result_sha256"], "baseline result")
+
+
+def validate_baseline_performance_authority(
+    performance: Mapping[str, Any],
+) -> None:
+    fields = {
+        "source_authority_sha256",
+        "cost_profile_sha256",
+        "decision_total_wall_sum_ns",
+        "decision_total_wall_p95_ns",
+        "net_prefix_saved_us",
+    }
+    if not isinstance(performance, Mapping) or set(performance) != fields:
+        raise ContractError("baseline performance authority has an invalid shape")
+    _sha(
+        performance["source_authority_sha256"],
+        "baseline performance source authority",
+    )
+    _sha(
+        performance["cost_profile_sha256"],
+        "baseline performance cost profile",
+    )
+    total_wall_sum = performance["decision_total_wall_sum_ns"]
+    if (
+        isinstance(total_wall_sum, bool)
+        or not isinstance(total_wall_sum, int)
+        or total_wall_sum <= 0
+    ):
+        raise ContractError(
+            "baseline performance decision total-wall sum must be a positive integer"
+        )
+    for field, label in (
+        ("decision_total_wall_p95_ns", "decision total-wall P95"),
+        ("net_prefix_saved_us", "net prefix saving"),
+    ):
+        value = performance[field]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+            or float(value) <= 0.0
+        ):
+            raise ContractError(
+                f"baseline performance {label} must be finite and positive"
+            )
 
 
 def baseline_carry_forward_eligibility(

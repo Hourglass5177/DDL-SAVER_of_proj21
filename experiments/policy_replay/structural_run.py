@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
+import json
 import shutil
 import subprocess
 import tempfile
@@ -71,6 +73,36 @@ def _source_sha256(policy: CausalSurvivalAuditPolicy) -> str:
             "core_sha256": sha256_bytes(Path(core_path).read_bytes()),
         }
     )
+
+
+def _baseline_evaluation_view(
+    evaluation: Any,
+) -> tuple[dict[str, Any], bool]:
+    """Validate raw evidence or sanitize only the historical native claim."""
+    try:
+        validate_policy_evaluation(evaluation)
+    except ContractError as original_error:
+        if (
+            not isinstance(evaluation, dict)
+            or not isinstance(evaluation.get("qualification"), dict)
+            or evaluation["qualification"].get("native_candidate_eligible")
+            is not True
+        ):
+            raise ContractError(
+                "structural baseline evaluation is invalid and has no compatible "
+                "legacy native claim"
+            ) from original_error
+        compatible = copy.deepcopy(evaluation)
+        compatible["qualification"]["native_candidate_eligible"] = False
+        try:
+            validate_policy_evaluation(compatible)
+        except ContractError as compatibility_error:
+            raise ContractError(
+                "structural baseline evaluation has errors beyond the compatible "
+                "legacy native claim"
+            ) from compatibility_error
+        return compatible, True
+    return evaluation, False
 
 
 def run_structural_signal_audit(
@@ -152,11 +184,17 @@ def run_structural_signal_audit(
         raise ContractError(
             f"structural LRU carry-forward is ineligible: {mismatches}"
         )
-    baseline_evaluation = load_json(baseline_evaluation_path)
-    validate_policy_evaluation(baseline_evaluation)
-    baseline_evaluation_sha = sha256_bytes(baseline_evaluation_path.read_bytes())
+    baseline_evaluation_bytes = baseline_evaluation_path.read_bytes()
+    baseline_evaluation_sha = sha256_bytes(baseline_evaluation_bytes)
     if baseline_authority["result_sha256"] != baseline_evaluation_sha:
         raise ContractError("structural baseline authority does not bind evaluation")
+    try:
+        raw_baseline_evaluation = json.loads(baseline_evaluation_bytes)
+    except (TypeError, ValueError) as exc:
+        raise ContractError("structural baseline evaluation is not valid JSON") from exc
+    baseline_evaluation, baseline_native_claim_sanitized = (
+        _baseline_evaluation_view(raw_baseline_evaluation)
+    )
     if baseline_authority["identity"]["bundle_lock_sha256"] != bundle_sha:
         raise ContractError("structural baseline authority binds another bundle")
     if baseline_evaluation["identity"]["access_stream_sha256"] != access_sha:
@@ -177,11 +215,21 @@ def run_structural_signal_audit(
     cost_profile_sha = None
     cost_samples_sha = None
     if cost_profile_path is not None and cost_samples_path is not None:
-        cost_profile = load_json(cost_profile_path)
+        cost_profile_bytes = cost_profile_path.read_bytes()
+        try:
+            cost_profile = json.loads(cost_profile_bytes)
+        except (TypeError, ValueError) as exc:
+            raise ContractError("structural cost profile is not valid JSON") from exc
         validate_cost_profile(cost_profile)
         cost_samples = load_jsonl(cost_samples_path)
-        cost_profile_sha = sha256_bytes(cost_profile_path.read_bytes())
+        cost_profile_sha = sha256_bytes(cost_profile_bytes)
         cost_samples_sha = sha256_bytes(cost_samples_path.read_bytes())
+        performance_authority = baseline_authority["performance"]
+        if cost_profile_sha != performance_authority["cost_profile_sha256"]:
+            raise ContractError(
+                "structural supplied cost profile differs from baseline "
+                "performance authority"
+            )
 
     staging = Path(
         tempfile.mkdtemp(prefix=".structural-signal-", dir=output_dir.parent)
@@ -237,6 +285,22 @@ def run_structural_signal_audit(
             cost_samples=cost_samples,
             cost_samples_sha256=cost_samples_sha,
         )
+        performance_authority = baseline_authority["performance"]
+        if performance_authority is not None:
+            if (
+                candidate_evaluation["identity"]["cost_profile_sha256"]
+                != performance_authority["cost_profile_sha256"]
+            ):
+                raise ContractError(
+                    "structural candidate cost identity differs from baseline "
+                    "performance authority"
+                )
+            if candidate_evaluation["metrics"]["decision_timing"]["scope"] != (
+                "decision_total_wall"
+            ):
+                raise ContractError(
+                    "structural performance candidate lacks current total-wall timing"
+                )
         evaluation_path = staging / "evaluation.json"
         candidate_evaluation_sha = write_json(
             evaluation_path,
@@ -255,6 +319,8 @@ def run_structural_signal_audit(
             bundle_lock_sha256=bundle_sha,
             baseline_evaluation_sha256=baseline_evaluation_sha,
             candidate_evaluation_sha256=candidate_evaluation_sha,
+            baseline_performance_authority=baseline_authority["performance"],
+            baseline_native_claim_sanitized=baseline_native_claim_sanitized,
         )
         adjudication_path = staging / "adjudication.json"
         adjudication_sha = write_json(adjudication_path, adjudication)
@@ -267,6 +333,16 @@ def run_structural_signal_audit(
             },
             "bundle_lock_sha256": bundle_sha,
             "baseline_authority_eligible": True,
+            "baseline_native_claim_sanitized": (
+                baseline_native_claim_sanitized
+            ),
+            "baseline_performance_source_authority_sha256": (
+                None
+                if baseline_authority["performance"] is None
+                else baseline_authority["performance"][
+                    "source_authority_sha256"
+                ]
+            ),
             "decision_trace_sha256": decision_sha,
             "decision_semantic_sha256": result.summary[
                 "decision_semantic_sha256"

@@ -9,6 +9,7 @@ from experiments.policy_replay.authority import (
     benchmark_bundle_lock_sha256,
     build_baseline_carry_forward,
     build_benchmark_bundle_lock,
+    validate_baseline_carry_forward,
 )
 from experiments.policy_replay.contracts import ContractError, sha256_json
 from src.runtime.prefix_reuse_metrics import build_physical_prefix_reuse
@@ -17,6 +18,17 @@ from src.runtime.prefix_reuse_metrics import build_physical_prefix_reuse
 SHA_A = "a" * 64
 SHA_B = "b" * 64
 SHA_C = "c" * 64
+PERFORMANCE_AUTHORITY = {
+    "source_authority_sha256": (
+        "97d063b691e848cf909ff9f573d354d937d3bbd35b8c4946df6738b8ba2f33f8"
+    ),
+    "cost_profile_sha256": (
+        "ebd65d417b9880a3205b53525993bc2940b2e7e8a69ea30d39b2b1929b17da6a"
+    ),
+    "decision_total_wall_sum_ns": 55_131_961_296,
+    "decision_total_wall_p95_ns": 1_295_734.0,
+    "net_prefix_saved_us": 16_774_036.393659942,
+}
 
 
 def _ref(schema: str, payload: str = SHA_A, manifest: str = SHA_B):
@@ -116,6 +128,77 @@ def test_lru_carry_forward_ignores_candidate_commit_but_not_lane_identity():
     )
     assert crossed["eligible"] is False
     assert crossed["mismatches"] == ["scope"]
+
+
+def test_performance_carry_forward_requires_explicit_total_wall_authority():
+    authority = build_baseline_carry_forward(
+        scope="performance",
+        bundle_lock_sha256=SHA_A,
+        lru_policy_sha256=SHA_B,
+        runner_sha256=SHA_C,
+        metric_contracts_sha256=SHA_A,
+        result_sha256=SHA_B,
+        environment_sha256=SHA_C,
+        performance=PERFORMANCE_AUTHORITY,
+    )
+    assert authority["schema_version"] == "saver.baseline-carry-forward.v2"
+    assert authority["performance"] == PERFORMANCE_AUTHORITY
+
+    with pytest.raises(ContractError, match="performance authority"):
+        build_baseline_carry_forward(
+            scope="performance",
+            bundle_lock_sha256=SHA_A,
+            lru_policy_sha256=SHA_B,
+            runner_sha256=SHA_C,
+            metric_contracts_sha256=SHA_A,
+            result_sha256=SHA_B,
+            environment_sha256=SHA_C,
+        )
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda item: item["performance"].pop("source_authority_sha256"),
+        lambda item: item["performance"].update(unexpected=1),
+        lambda item: item["performance"].update(
+            decision_total_wall_sum_ns=True
+        ),
+        lambda item: item["performance"].update(
+            decision_total_wall_p95_ns=float("nan")
+        ),
+        lambda item: item["performance"].update(net_prefix_saved_us=0.0),
+        lambda item: item["performance"].update(cost_profile_sha256="bad"),
+    ],
+)
+def test_performance_carry_forward_rejects_wrong_shape_and_values(mutate):
+    authority = build_baseline_carry_forward(
+        scope="performance",
+        bundle_lock_sha256=SHA_A,
+        lru_policy_sha256=SHA_B,
+        runner_sha256=SHA_C,
+        metric_contracts_sha256=SHA_A,
+        result_sha256=SHA_B,
+        environment_sha256=SHA_C,
+        performance=PERFORMANCE_AUTHORITY,
+    )
+    mutate(authority)
+    with pytest.raises(ContractError):
+        validate_baseline_carry_forward(authority)
+
+
+def test_semantic_carry_forward_rejects_performance_contamination():
+    authority = build_baseline_carry_forward(
+        scope="semantic",
+        bundle_lock_sha256=SHA_A,
+        lru_policy_sha256=SHA_B,
+        runner_sha256=SHA_C,
+        metric_contracts_sha256=SHA_A,
+        result_sha256=SHA_B,
+    )
+    authority["performance"] = dict(PERFORMANCE_AUTHORITY)
+    with pytest.raises(ContractError, match="semantic baseline"):
+        validate_baseline_carry_forward(authority)
 
 
 def _request(request_id="r"):

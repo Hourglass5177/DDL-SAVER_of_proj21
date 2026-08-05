@@ -7,6 +7,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .authority import validate_baseline_performance_authority
 from .contracts import (
     ContractError,
     validate_access_event,
@@ -65,13 +66,20 @@ def _cost_value(evaluation: Mapping[str, Any]) -> float | None:
     return None if value is None else _finite_number(value, "structural net saving")
 
 
-def _p95_value(evaluation: Mapping[str, Any]) -> float | None:
-    timing = evaluation["metrics"].get(
-        "decision_timing",
-        evaluation["metrics"]["decision_cpu"],
-    )
-    value = timing["p95_ns"]
-    return None if value is None else _finite_number(value, "structural decision P95")
+def _current_total_wall(
+    evaluation: Mapping[str, Any],
+) -> tuple[int, float] | None:
+    timing = evaluation["metrics"].get("decision_timing")
+    if not isinstance(timing, Mapping) or timing.get("scope") != "decision_total_wall":
+        return None
+    total = _finite_number(timing["sum_ns"], "structural decision total-wall sum")
+    p95_value = timing["p95_ns"]
+    if p95_value is None:
+        return None
+    p95 = _finite_number(p95_value, "structural decision total-wall P95")
+    if total <= 0.0 or p95 <= 0.0:
+        return None
+    return int(timing["sum_ns"]), p95
 
 
 def build_structural_adjudication(
@@ -85,6 +93,8 @@ def build_structural_adjudication(
     bundle_lock_sha256: str,
     baseline_evaluation_sha256: str,
     candidate_evaluation_sha256: str,
+    baseline_performance_authority: Mapping[str, Any] | None = None,
+    baseline_native_claim_sanitized: bool = False,
 ) -> dict[str, Any]:
     """Apply Signal gates and, when cost exists, the relaxed Fast gates."""
     validate_policy_evaluation(baseline_evaluation)
@@ -94,6 +104,10 @@ def build_structural_adjudication(
         validate_access_event(row)
     if not isinstance(baseline_authority_eligible, bool):
         raise ContractError("structural baseline authority decision must be boolean")
+    if not isinstance(baseline_native_claim_sanitized, bool):
+        raise ContractError("structural baseline compatibility fact must be boolean")
+    if baseline_performance_authority is not None:
+        validate_baseline_performance_authority(baseline_performance_authority)
     for value, label in (
         (bundle_lock_sha256, "bundle lock"),
         (baseline_evaluation_sha256, "baseline evaluation"),
@@ -119,10 +133,14 @@ def build_structural_adjudication(
         baseline_identity[field] == candidate_identity[field]
         for field in identity_fields
     )
+    performance_cost_sha = (
+        None
+        if baseline_performance_authority is None
+        else baseline_performance_authority["cost_profile_sha256"]
+    )
     cost_identity_match = (
-        baseline_identity["cost_profile_sha256"] is not None
-        and baseline_identity["cost_profile_sha256"]
-        == candidate_identity["cost_profile_sha256"]
+        performance_cost_sha is not None
+        and candidate_identity["cost_profile_sha256"] == performance_cost_sha
     )
     if baseline_identity["policy_id"] != "lru-reference.v1":
         raise ContractError("structural baseline must be LRU")
@@ -219,10 +237,33 @@ def build_structural_adjudication(
     ):
         raise ContractError("structural feedback counters are invalid")
 
-    baseline_net = _cost_value(baseline_evaluation)
-    candidate_net = _cost_value(candidate_evaluation)
-    baseline_p95 = _p95_value(baseline_evaluation)
-    candidate_p95 = _p95_value(candidate_evaluation)
+    candidate_total_wall = _current_total_wall(candidate_evaluation)
+    candidate_total_wall_available = candidate_total_wall is not None
+    candidate_total_wall_sum = (
+        None if candidate_total_wall is None else candidate_total_wall[0]
+    )
+    candidate_p95 = (
+        None if candidate_total_wall is None else candidate_total_wall[1]
+    )
+    if baseline_performance_authority is None:
+        baseline_total_wall_sum = None
+        baseline_p95 = None
+        baseline_net = None
+    else:
+        baseline_total_wall_sum = baseline_performance_authority[
+            "decision_total_wall_sum_ns"
+        ]
+        baseline_p95 = float(
+            baseline_performance_authority["decision_total_wall_p95_ns"]
+        )
+        baseline_net = float(
+            baseline_performance_authority["net_prefix_saved_us"]
+        )
+    candidate_net = (
+        _cost_value(candidate_evaluation)
+        if candidate_total_wall_available
+        else None
+    )
     net_ratio = (
         candidate_net / baseline_net
         if candidate_net is not None
@@ -276,7 +317,11 @@ def build_structural_adjudication(
             "semantic_stable"
         ],
         "cost_identity_match": cost_identity_match,
-        "cost_available": baseline_net is not None and candidate_net is not None,
+        "performance_authority_available": (
+            baseline_performance_authority is not None
+        ),
+        "candidate_total_wall_available": candidate_total_wall_available,
+        "cost_available": candidate_net is not None,
         "absolute_net_saving_positive": (
             candidate_net is not None and candidate_net > 0.0
         ),
@@ -299,6 +344,23 @@ def build_structural_adjudication(
             "trace_role": candidate_identity["trace_role"],
             "candidate_policy_id": candidate_identity["policy_id"],
             "high_pressure_phases": list(STRUCTURAL_HIGH_PRESSURE_PHASES),
+            "baseline_performance_source_authority_sha256": (
+                None
+                if baseline_performance_authority is None
+                else baseline_performance_authority[
+                    "source_authority_sha256"
+                ]
+            ),
+            "baseline_performance_cost_profile_sha256": performance_cost_sha,
+            "candidate_cost_profile_sha256": candidate_identity[
+                "cost_profile_sha256"
+            ],
+            "candidate_decision_timing_scope": candidate_evaluation[
+                "metrics"
+            ].get(
+                "decision_timing",
+                {"scope": "select_wall_legacy_fallback"},
+            )["scope"],
         },
         "thresholds": {
             "overall_gain_min_pp": STRUCTURAL_OVERALL_GAIN_MIN_PP,
@@ -325,10 +387,32 @@ def build_structural_adjudication(
                 for name in sorted(candidate_scenarios)
             },
             "adaptive_scenario_count": adaptive_scenario_count,
+            "baseline_decision_total_wall_sum_ns": baseline_total_wall_sum,
+            "baseline_decision_total_wall_p95_ns": baseline_p95,
+            "candidate_decision_total_wall_sum_ns": candidate_total_wall_sum,
+            "candidate_decision_total_wall_p95_ns": candidate_p95,
             "baseline_net_prefix_saved_us": baseline_net,
             "candidate_net_prefix_saved_us": candidate_net,
             "candidate_net_saving_lru_ratio": net_ratio,
             "decision_p95_lru_ratio": p95_ratio,
+        },
+        "baseline_legacy": {
+            "cost_profile_sha256": baseline_identity["cost_profile_sha256"],
+            "decision_timing_scope": baseline_evaluation["metrics"].get(
+                "decision_timing",
+                {"scope": "select_wall_legacy_fallback"},
+            )["scope"],
+            "native_candidate_eligible_claim_sanitized": (
+                baseline_native_claim_sanitized
+            ),
+            "cost_profile_override_applied": (
+                baseline_performance_authority is not None
+            ),
+            "cost_profile_differs_from_performance_authority": (
+                baseline_performance_authority is not None
+                and baseline_identity["cost_profile_sha256"]
+                != performance_cost_sha
+            ),
         },
         "gates": {
             "signal": signal_gates,
