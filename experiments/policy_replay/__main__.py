@@ -365,6 +365,7 @@ def _chain_survival_signal_lmcache(args: argparse.Namespace) -> dict[str, Any]:
         baseline_headroom_path=args.baseline_headroom,
         output_path=args.output,
         recorded_argv=args.recorded_argv,
+        policy_id=args.policy_id,
     )
 
 
@@ -820,6 +821,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--baseline-headroom", required=True, type=_path
     )
     chain_survival.add_argument("--output", required=True, type=_path)
+    chain_survival.add_argument(
+        "--policy-id",
+        default="ghost-chain-survival.v1",
+        choices=(
+            "ghost-chain-survival.v1",
+            "ghost-chain-survival-evidence-gated-takeover.v1",
+        ),
+    )
     chain_survival.set_defaults(handler=_chain_survival_signal_lmcache)
 
     chain_survival_net = subparsers.add_parser(

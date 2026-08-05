@@ -513,6 +513,21 @@ Fast仅在workload quality、Signal、clean同commit、fallback、连续prefix�
 正增益及完整decision P95不超过LRU control `3x`全部通过时为Go。即使通过，它仍只解锁后续
 adaptability guardrail，不直接构成heldout、原生有效上下文、goodput或吞吐资格。
 
+`ghost-chain-survival-evidence-gated-takeover.v1`是独立候选身份，不改写v1历史结果。它继续使用v1
+的chain heat排序，只在高压且历史接管证据达到阈值时允许偏离LRU。接管证据仅由成功、已完成并在
+chain finish事务提交的physical Ghost recall和physical eviction计数构成；分别维护`alpha=1/2`
+快EWMA和`alpha=1/8`慢EWMA，组合比率为：
+
+```text
+evidence = (fast_recalled + slow_recalled / 4)
+         / (fast_evicted + slow_evicted / 4)
+takeover = evidence >= 1 / 64
+```
+
+分母为0、证据不足、低压力或需要多victim且不存在单块足量候选时硬LRU。未完成、失败或abort chain
+不发布接管证据。该门只消费过去已完成反馈，不能读取phase、scenario、tenant、future reuse或oracle；
+状态为固定常数，选择仍只扫描当前64物理块窗口。
+
 逻辑evaluation只可给出`logical_replay_candidate_eligible`；没有原生snapshot、内容身份和
 physical completion闭环时，`native_candidate_eligible`与comparison中的
 `native_ab_qualified`必须固定为`false`。进入heldout前，calibration候选须同时达到连续

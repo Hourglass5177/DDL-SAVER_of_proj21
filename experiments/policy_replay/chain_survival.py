@@ -38,6 +38,9 @@ from .replay import (
 
 
 CHAIN_SURVIVAL_POLICY_ID = "ghost-chain-survival.v1"
+EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID = (
+    "ghost-chain-survival-evidence-gated-takeover.v1"
+)
 CHAIN_SURVIVAL_SIGNAL_SCHEMA_VERSION = (
     "saver.analysis-ghost-chain-survival-signal.v1"
 )
@@ -65,6 +68,8 @@ class _PendingChain:
     content_positions: OrderedDict[str, int] = field(default_factory=OrderedDict)
     completed_accesses: int = 0
     reused_accesses: int = 0
+    evicted_physical_blocks: int = 0
+    ghost_recalled_physical_blocks: int = 0
 
 
 class GhostChainSurvivalPolicy:
@@ -185,6 +190,13 @@ class GhostChainSurvivalPolicy:
     def on_feedback(self, feedback: ReplayFeedback) -> None:
         if feedback.action == "evict":
             if feedback.success:
+                pending = self._pending_access
+                if pending is not None and pending.chain_generation is not None:
+                    chain = self._pending_chains[pending.chain_generation]
+                    chain.evicted_physical_blocks += (
+                        len(feedback.logical_content_ids)
+                        * len(pending.expected_group_indices)
+                    )
                 for content_id in feedback.logical_content_ids:
                     self._record_eviction(content_id)
             return
@@ -206,6 +218,9 @@ class GhostChainSurvivalPolicy:
             elif pending.logical_content_id in self._ghost:
                 self._ghost.pop(pending.logical_content_id)
                 chain.reused_accesses += 1
+                chain.ghost_recalled_physical_blocks += len(
+                    pending.expected_group_indices
+                )
                 self._ghost_recall_count += 1
         self._pending_access = None
 
@@ -233,6 +248,15 @@ class GhostChainSurvivalPolicy:
             self._cohort_capacity,
             "_cohort_capacity_evictions",
         )
+
+    def _commit_takeover_evidence(self, chain: _PendingChain) -> None:
+        del chain
+
+    def _adaptive_takeover_allowed(self) -> bool:
+        return True
+
+    def _record_takeover_decision(self, *, active: bool) -> None:
+        del active
 
     def finish_chain(
         self,
@@ -273,6 +297,7 @@ class GhostChainSurvivalPolicy:
             generation=generation,
             reuse_fraction=reuse_fraction,
         )
+        self._commit_takeover_evidence(chain)
         self._committed_chain_count += 1
 
     @staticmethod
@@ -303,6 +328,15 @@ class GhostChainSurvivalPolicy:
                 ),
                 reason="chain_survival_low_pressure_hard_lru",
             )
+        if not self._adaptive_takeover_allowed():
+            self._record_takeover_decision(active=False)
+            return VictimDecision(
+                self._select_enough(
+                    context.candidates, context.required_free_bytes
+                ),
+                reason="chain_survival_insufficient_ghost_evidence_hard_lru",
+            )
+        self._record_takeover_decision(active=True)
 
         generation = (
             self._pending_access.chain_generation
@@ -381,6 +415,96 @@ class GhostChainSurvivalPolicy:
             "committed_chain_count": self._committed_chain_count,
             "aborted_chain_count": self._aborted_chain_count,
         }
+
+
+class EvidenceGatedGhostChainSurvivalPolicy(GhostChainSurvivalPolicy):
+    """Let chain heat replace LRU only after causal Ghost evidence."""
+
+    policy_id = EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID
+    _FAST_ALPHA = 0.5
+    _SLOW_ALPHA = 0.125
+    _MIN_RECALLS_PER_WINDOW = 1.0 / 64.0
+
+    def __init__(self, **kwargs: int) -> None:
+        super().__init__(**kwargs)
+        self._fast_recalled_blocks = 0.0
+        self._fast_evicted_blocks = 0.0
+        self._slow_recalled_blocks = 0.0
+        self._slow_evicted_blocks = 0.0
+        self._takeover_decision_count = 0
+        self._evidence_bypass_decision_count = 0
+
+    @property
+    def policy_config(self) -> Mapping[str, Any]:
+        return MappingProxyType(
+            {
+                **dict(super().policy_config),
+                "algorithm": "ghost_evidence_gated_chain_survival_ewma",
+                "takeover_evidence": (
+                    "completed_ghost_recalled_physical_blocks_per_evicted_"
+                    "physical_blocks"
+                ),
+                "takeover_fast_alpha": self._FAST_ALPHA,
+                "takeover_slow_alpha": self._SLOW_ALPHA,
+                "takeover_evidence_threshold": self._MIN_RECALLS_PER_WINDOW,
+                "takeover_threshold_basis": "one_recall_per_64_block_window",
+            }
+        )
+
+    @staticmethod
+    def _ewma(previous: float, sample: int, alpha: float) -> float:
+        return previous + alpha * (float(sample) - previous)
+
+    def _commit_takeover_evidence(self, chain: _PendingChain) -> None:
+        self._fast_recalled_blocks = self._ewma(
+            self._fast_recalled_blocks,
+            chain.ghost_recalled_physical_blocks,
+            self._FAST_ALPHA,
+        )
+        self._fast_evicted_blocks = self._ewma(
+            self._fast_evicted_blocks,
+            chain.evicted_physical_blocks,
+            self._FAST_ALPHA,
+        )
+        self._slow_recalled_blocks = self._ewma(
+            self._slow_recalled_blocks,
+            chain.ghost_recalled_physical_blocks,
+            self._SLOW_ALPHA,
+        )
+        self._slow_evicted_blocks = self._ewma(
+            self._slow_evicted_blocks,
+            chain.evicted_physical_blocks,
+            self._SLOW_ALPHA,
+        )
+
+    def _takeover_evidence(self) -> float:
+        recalled = self._fast_recalled_blocks + self._slow_recalled_blocks / 4.0
+        evicted = self._fast_evicted_blocks + self._slow_evicted_blocks / 4.0
+        return recalled / evicted if evicted > 0.0 else 0.0
+
+    def _adaptive_takeover_allowed(self) -> bool:
+        return self._takeover_evidence() >= self._MIN_RECALLS_PER_WINDOW
+
+    def _record_takeover_decision(self, *, active: bool) -> None:
+        if active:
+            self._takeover_decision_count += 1
+        else:
+            self._evidence_bypass_decision_count += 1
+
+    def state_summary(self) -> dict[str, Any]:
+        summary = super().state_summary()
+        summary["takeover"] = {
+            "evidence": self._takeover_evidence(),
+            "threshold": self._MIN_RECALLS_PER_WINDOW,
+            "active": self._adaptive_takeover_allowed(),
+            "decision_count": self._takeover_decision_count,
+            "evidence_bypass_decision_count": self._evidence_bypass_decision_count,
+            "fast_recalled_physical_blocks": self._fast_recalled_blocks,
+            "fast_evicted_physical_blocks": self._fast_evicted_blocks,
+            "slow_recalled_physical_blocks": self._slow_recalled_blocks,
+            "slow_evicted_physical_blocks": self._slow_evicted_blocks,
+        }
+        return summary
 
 
 @dataclass
@@ -616,6 +740,7 @@ def run_chain_survival_signal(
     capacity_blocks: int,
     baseline_headroom: Mapping[str, Any],
     input_summary: Mapping[str, Any],
+    policy_id: str = CHAIN_SURVIVAL_POLICY_ID,
 ) -> dict[str, Any]:
     """Run only the formal candidate and compare to carry-forward LRU metrics."""
     if type(capacity_blocks) is not int or capacity_blocks <= 0:
@@ -629,7 +754,12 @@ def run_chain_survival_signal(
         input_summary=input_summary,
         capacity_blocks=capacity_blocks,
     )
-    policy = GhostChainSurvivalPolicy()
+    if policy_id == CHAIN_SURVIVAL_POLICY_ID:
+        policy = GhostChainSurvivalPolicy()
+    elif policy_id == EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID:
+        policy = EvidenceGatedGhostChainSurvivalPolicy()
+    else:
+        raise ContractError(f"unsupported chain-survival policy: {policy_id}")
     resident: OrderedDict[str, _ResidentBlock] = OrderedDict()
     used_bytes = 0
     metrics = _Metrics()
@@ -767,7 +897,7 @@ def run_chain_survival_signal(
         "analysis_only": True,
         "execution": _execution_identity(),
         "identity": {
-            "policy_id": CHAIN_SURVIVAL_POLICY_ID,
+            "policy_id": policy.policy_id,
             "replay_mode": PRODUCTION_BOUNDED,
         },
         "input": {
@@ -835,6 +965,7 @@ def build_chain_survival_signal_lmcache(
     *,
     capacity_blocks: int,
     baseline_headroom: Mapping[str, Any],
+    policy_id: str = CHAIN_SURVIVAL_POLICY_ID,
 ) -> dict[str, Any]:
     events, input_summary = adapt_lmcache_trace(trace_rows)
     return run_chain_survival_signal(
@@ -842,6 +973,7 @@ def build_chain_survival_signal_lmcache(
         capacity_blocks=capacity_blocks,
         baseline_headroom=baseline_headroom,
         input_summary=input_summary,
+        policy_id=policy_id,
     )
 
 
@@ -852,17 +984,19 @@ def write_chain_survival_signal_lmcache(
     baseline_headroom_path: Path,
     output_path: Path,
     recorded_argv: Sequence[str] = (),
+    policy_id: str = CHAIN_SURVIVAL_POLICY_ID,
 ) -> dict[str, Any]:
     report = build_chain_survival_signal_lmcache(
         load_jsonl(trace_path),
         capacity_blocks=capacity_blocks,
         baseline_headroom=load_json(baseline_headroom_path),
+        policy_id=policy_id,
     )
     report["execution"]["argv"] = list(recorded_argv)
     write_json(output_path, report)
     return {
         "output": str(output_path),
-        "policy_id": CHAIN_SURVIVAL_POLICY_ID,
+        "policy_id": report["identity"]["policy_id"],
         "analysis_only": True,
         "decision_trace_emitted": False,
         "lru_replay_run_count": 0,
@@ -877,7 +1011,9 @@ def write_chain_survival_signal_lmcache(
 
 __all__ = [
     "CHAIN_SURVIVAL_POLICY_ID",
+    "EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID",
     "CHAIN_SURVIVAL_SIGNAL_SCHEMA_VERSION",
+    "EvidenceGatedGhostChainSurvivalPolicy",
     "GhostChainSurvivalPolicy",
     "build_chain_survival_signal_lmcache",
     "run_chain_survival_signal",

@@ -11,6 +11,7 @@ from typing import Any
 from .chain_survival import (
     CHAIN_SURVIVAL_POLICY_ID,
     CHAIN_SURVIVAL_SIGNAL_SCHEMA_VERSION,
+    EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID,
 )
 from .contracts import (
     ContractError,
@@ -79,7 +80,11 @@ def build_chain_survival_net_fast(
     """Apply one frozen external action-cost proxy without rerunning LRU."""
     if signal.get("schema_version") != CHAIN_SURVIVAL_SIGNAL_SCHEMA_VERSION:
         raise ContractError("chain-survival Signal schema mismatch")
-    if signal.get("identity", {}).get("policy_id") != CHAIN_SURVIVAL_POLICY_ID:
+    signal_policy_id = signal.get("identity", {}).get("policy_id")
+    if signal_policy_id not in {
+        CHAIN_SURVIVAL_POLICY_ID,
+        EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID,
+    }:
         raise ContractError("chain-survival Signal policy identity mismatch")
     validate_cost_profile(cost_profile)
 
@@ -177,7 +182,7 @@ def build_chain_survival_net_fast(
         "analysis_only": True,
         "execution": execution,
         "identity": {
-            "policy_id": CHAIN_SURVIVAL_POLICY_ID,
+            "policy_id": signal_policy_id,
             "trace_sha256": signal["baseline"].get("trace_sha256"),
             "cost_profile_sha256": cost_profile_sha256,
             "cost_profile_commit": cost_profile["identity"]["commit"],

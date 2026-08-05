@@ -246,10 +246,22 @@ eviction是有界表正常替换，最终count未超过capacity，不误判为�
 `8f410ed6...cd794`；完整证据见
 [Fast与适应性套件审计](analysis/2026-08-06-ghost-chain-survival-fast-and-adaptability.md)。
 
-当前唯一下一步仅是`ghost-chain-survival-evidence-gated-takeover.v1`静态/Signal设计：使用已完成
-Ghost recall的有界快慢证据决定高压下是否让chain heat接管，证据不足保持LRU。不得调整现有EWMA、
-seed/rate/capacity，不repeat v1，不运行heldout、原生A/B、goodput或容量搜索；新Signal必须同时把
-增长对话恢复到LRU附近并保留校准、高压稳定、渐变、RAG和Agent方向的主要收益，否则停止本家族。
+用户现已书面Go全面修复并要求修复后对8个新workload依次重测一次LRU。当前唯一候选为
+`ghost-chain-survival-evidence-gated-takeover.v1`：v1 chain heat、cohort EWMA、64物理块窗口和
+有界Ghost保持不变；新增只消费成功且事务提交的历史反馈，以已完成Ghost recall physical blocks /
+evicted physical blocks的快慢EWMA衡量接管证据，阈值固定为“每64块窗口至少一次recall”。证据不足
+硬LRU，形成后才允许chain heat接管；abort不发布证据，不读取phase/scenario/tenant或未来信息。
+
+修复代码与聚焦测试形成clean checkpoint后，固定顺序为：低压稳定、高压稳定、突变校准、渐变、
+RAG、增长对话、Agent分支、模型切换。每点先独立重跑一次LRU/headroom并保存当前commit、环境、argv、
+trace/manifest/quality；这是用户对本轮基线重测的明确授权，完成后不再重复。8点LRU全部闭合且与同一
+确定输入一致后，才以相同顺序各运行候选一次。唯一主要指标为8点汇总连续prefix token增量。
+
+Fast继续线为：增长对话及任一单点不低于LRU `-0.25 pp`；校准、高压稳定、渐变和RAG至少保留v1
+连续prefix token增益的80%（分别至少`32,256 / 32,397 / 45,159 / 21,773` tokens）；两个Agent点
+保持正增益；8点汇总严格为正；fallback为0、状态有界。校准成本代理净值还须严格高于LRU，完整
+decision P95不得超过同窗口LRU control `3x`。任一门失败只做一次结果归因并停止该候选，不扫参数、
+seed/rate/capacity，不运行heldout、原生A/B、goodput或容量搜索。
 
 ### 已完成的workload前置审计
 

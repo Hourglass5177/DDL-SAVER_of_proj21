@@ -5,6 +5,8 @@ import pytest
 from experiments.policy_replay import chain_survival_net
 from experiments.policy_replay.chain_survival import (
     CHAIN_SURVIVAL_POLICY_ID,
+    EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID,
+    EvidenceGatedGhostChainSurvivalPolicy,
     GhostChainSurvivalPolicy,
     build_chain_survival_signal_lmcache,
 )
@@ -122,10 +124,13 @@ def _context(
 
 def test_factory_has_independent_identity_and_leaves_ghost_pace_v12_unchanged():
     candidate = create_policy(CHAIN_SURVIVAL_POLICY_ID)
+    evidence_gated = create_policy(EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID)
     pace_v12 = create_policy("ghost-pace.v12")
 
     assert isinstance(candidate, GhostChainSurvivalPolicy)
     assert candidate.policy_id == CHAIN_SURVIVAL_POLICY_ID
+    assert isinstance(evidence_gated, EvidenceGatedGhostChainSurvivalPolicy)
+    assert evidence_gated.policy_id == EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID
     assert isinstance(pace_v12, GhostPACEPolicy)
     assert pace_v12.policy_id == PACE_POLICY_ID
 
@@ -194,6 +199,46 @@ def test_low_pressure_is_hard_lru():
 
     assert decision.logical_content_ids == ("lru-first",)
     assert decision.reason == "chain_survival_low_pressure_hard_lru"
+
+
+def test_evidence_gate_starts_on_lru_and_activates_after_committed_recall():
+    policy = EvidenceGatedGhostChainSurvivalPolicy()
+    before = policy.select_victims(
+        _context(("lru-first", "later"), pressure=1.0)
+    )
+    assert before.logical_content_ids == ("lru-first",)
+    assert before.reason == "chain_survival_insufficient_ghost_evidence_hard_lru"
+
+    _complete_access(policy, _event(0, 1, "recalled"), action="miss_insert")
+    _finish(policy, 1, 0)
+    policy.on_feedback(ReplayFeedback(1, "evict", True, ("recalled",)))
+    policy.on_access(_event(2, 2, "recalled"))
+    policy.on_feedback(ReplayFeedback(2, "evict", True, ("other",)))
+    policy.on_feedback(ReplayFeedback(2, "miss_insert", True, ("recalled",)))
+    _finish(policy, 2, 2)
+
+    summary = policy.state_summary()["takeover"]
+    assert summary["active"] is True
+    assert summary["evidence"] == 1.0
+    after = policy.select_victims(
+        _context(("lru-first", "later"), pressure=1.0)
+    )
+    assert after.reason == "lowest_chain_heat_then_deepest_position_then_lru"
+
+
+def test_aborted_chain_does_not_publish_takeover_evidence():
+    policy = EvidenceGatedGhostChainSurvivalPolicy()
+    _complete_access(policy, _event(0, 1, "recalled"), action="miss_insert")
+    _finish(policy, 1, 0)
+    policy.on_feedback(ReplayFeedback(1, "evict", True, ("recalled",)))
+    policy.on_access(_event(2, 2, "recalled"))
+    policy.on_feedback(ReplayFeedback(2, "evict", True, ("other",)))
+    policy.on_feedback(ReplayFeedback(2, "miss_insert", True, ("recalled",)))
+    _finish(policy, 2, 2, commit=False)
+
+    summary = policy.state_summary()["takeover"]
+    assert summary["active"] is False
+    assert summary["evidence"] == 0.0
 
 
 def test_high_pressure_mixed_bytes_selects_one_sufficient_victim():
@@ -328,6 +373,34 @@ def test_small_lmcache_signal_uses_carry_forward_lru_and_fixed_gate():
     assert report["same_context_lru_control"]["selector_wall_elapsed_ns"][
         "sample_count"
     ] == report["candidate"]["decision_count"]
+
+
+def test_lmcache_signal_routes_evidence_gated_policy_identity():
+    rows = [
+        {
+            "timestamp": index,
+            "request_id": f"request-{index}",
+            "chunk_size": 16,
+            "prompt_tokens": 32,
+            "chunk_hashes": ["shared", f"tail-{index}"],
+            "phase": ("learn", "shift", "recall")[index % 3],
+            "scenario": "multi_tenant",
+        }
+        for index in range(6)
+    ]
+    baseline = build_lmcache_headroom_audit(rows, capacity_blocks=2)
+
+    report = build_chain_survival_signal_lmcache(
+        rows,
+        capacity_blocks=2,
+        baseline_headroom=baseline,
+        policy_id=EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID,
+    )
+
+    assert report["identity"]["policy_id"] == (
+        EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID
+    )
+    assert "takeover" in report["candidate"]["state"]
 
 
 def _cost_profile(block_tokens: int = 16) -> dict:

@@ -41,7 +41,11 @@ from src.saver.scoring.pace_learner import (
     pace_effective_pressure,
 )
 
-from .chain_survival import GhostChainSurvivalPolicy
+from .chain_survival import (
+    EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID,
+    EvidenceGatedGhostChainSurvivalPolicy,
+    GhostChainSurvivalPolicy,
+)
 from .contracts import (
     sha256_json,
     validate_cost_profile,
@@ -2715,6 +2719,7 @@ def create_policy(
     | PrefixDensityPolicy
     | GhostPACEPolicy
     | GhostChainSurvivalPolicy
+    | EvidenceGatedGhostChainSurvivalPolicy
 ):
     """Construct one non-oracle offline policy by stable name."""
 
@@ -2781,6 +2786,10 @@ def create_policy(
         if cost_profile is not None:
             raise ReplayError("Ghost chain survival does not accept a cost profile")
         return GhostChainSurvivalPolicy()
+    if policy_name == EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID:
+        if cost_profile is not None:
+            raise ReplayError("Ghost chain survival does not accept a cost profile")
+        return EvidenceGatedGhostChainSurvivalPolicy()
     if policy_name in {"pace", "ghost-pace", PACE_POLICY_ID}:
         if cost_profile is not None:
             raise ReplayError("Ghost-PACE does not accept a cost profile")
@@ -2796,6 +2805,7 @@ __all__ = [
     "ARCLRUWindowPolicy",
     "ByteAwareARCPolicy",
     "GhostChainSurvivalPolicy",
+    "EvidenceGatedGhostChainSurvivalPolicy",
     "GhostPACEPolicy",
     "PrefixDensityPolicy",
     "SIEVEPolicy",
