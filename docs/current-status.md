@@ -178,19 +178,35 @@
 
 ### 当前唯一任务
 
-生存排序、window-local SIEVE和单victim incoming admission三条结构控制都已触发停止条件。当前没有
-已授权的性能冲刺；唯一任务是保持这些No-Go结论冻结，并在新的书面Go前不继续改代码或运行性能点。
-下一轮若启动，必须从更大粒度的请求链/连续prefix cohort人口控制重新审计，而不是继续做
-`ghost-adaptive-prefix-admission.v2`、resident单块特征排序、queue补丁或参数搜索。
+生存排序、window-local SIEVE和单victim incoming admission三条结构控制都已触发停止条件并继续
+冻结。根据用户新的明确Go，当前唯一任务改为
+`causal-prefix-leaf-signal.v1`：先做一次**analysis-only、完整滚动闭环**的请求链结构可分性审计，
+判断“只在当前最多64个LRU候选中，保护已有已闭合父链的内部prefix块、改逐出其窗口内后代叶块”是否
+具有足够连续prefix收益空间。它是独立结构动作，不是`ghost-pace.v13`、admission v2、旧
+prefix-density复活或参数搜索。
+
+本次审计只从已经clean finish的历史请求事务提交直接父边；当前请求、raw request ID、scenario、
+phase、tenant、future/next-use/oracle均不能进入选择。每次仍以LRU头为锚，只在该头的窗口内已知后代
+中选择最老叶块；不存在合格后代、请求释放多块或窗口合同不满足时严格回退该次LRU。选择只扫描当前
+候选及其已提交直接边，目标复杂度`O(window)`、物理候选上限64，不读取窗口外resident状态。
 
 指标优先级不变：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
 连续prefix命中 > 平均/P95延迟和资源。当前准入Fast仅是逻辑代理No-Go，既没有也不得声称原生收益。
 
 ### 下一步
 
-本冲刺已经完成到停止点，不再有实验下一步。保留独立admission合同与流式runner作为可复核分析工具，
-但不接生产、不扩大测试。新的结构改革必须先书面定义一个与本轮不同的结构动作、密集且可归因的
-连续prefix反馈、固定测量点和最小收益，再由`docs/current-status.md`单独Go。
+版本化、authority-bound、单遍流式的只读审计器和6项合成测试已经实现；项目环境目标测试最终
+`6 passed in 0.19s`，三文件`py_compile`、runner help和`git diff --check`通过。它重建候选自身与
+冻结LRU两个resident闭环，但不调用现有policy、不生成GB级decision trace。下一步只运行唯一固定点，
+继续使用冻结
+calibration access、455块容量和`logical_production_bounded`；LRU evaluation与工件SHA直接继承，
+LRU运行数必须为0。输出只保留紧凑的overall/phase/scenario连续prefix、动作覆盖、因果边提交/丢弃、
+窗口/fallback计数和输入/代码身份。
+
+只有该完整滚动审计同时达到整体连续prefix`+0.50 pp`、高压`shift/adapt/recall +1.00 pp`、至少
+4/6场景不退化、任一场景最多退化`0.25 pp`，且产生至少1000次合格结构动作，才允许另行设计带
+Ghost负熵乘法更新的analysis-only Candidate。该后续学习器必须把已闭合请求链作为密集反馈单位，
+保留低压LRU保险和高压快速适应；本次信号审计本身不冒充在线学习候选、原生性能或吞吐证据。
 
 ### 本阶段停止条件
 
@@ -200,6 +216,11 @@
   不做v2，不扫seed/rate/capacity；
 - admission若需要扫描64窗口外resident、读取未来请求、把scatter当奖励，或绕过现有公开
   `prepare_store`过滤边界，立即停止；
+- `causal-prefix-leaf-signal.v1`只运行唯一冻结固定点；若任一预登记收益/覆盖门失败、合格结构动作
+  少于1000、需要当前请求边或窗口外resident才能产生收益，立即冻结整条局部叶优先/cohort路线，
+  不做v2、权重/深度/窗口调参、repeat、seed/rate/capacity；
+- 即使信号门通过，也只解锁独立analysis-only Candidate设计；在候选同时严格提高连续prefix与净节省
+  前，不运行heldout、原生A/B、goodput或容量搜索；
 - 不提前运行heldout、原生A/B、goodput、容量搜索或完整矩阵，也不把逻辑代理写成原生收益。
 
 ### 已冻结实现与环境证据

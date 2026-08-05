@@ -18,6 +18,8 @@ Git只保存来源、用途、许可状态和下载文件SHA，不复制第三�
 | `sglang-radixattention.pdf` | [SGLang / arXiv 2312.07104](https://arxiv.org/abs/2312.07104) | prefix结构、连续复用与吞吐目标 | 作者公开预印本；PDF仅本地 |
 | `delayed-online-learning.pdf` | [Joulani et al. / ICML 2013](https://proceedings.mlr.press/v28/joulani13.html) | origin feedback归属与延迟反馈 | PMLR公开论文；PDF仅本地 |
 | `fixed-share.pdf` | [Herbster & Warmuth / 1998](https://doi.org/10.1023/A:1007424614876) | fixed-share概念漂移恢复 | 作者公开PDF；PDF仅本地 |
+| `kvcache-cache-in-the-wild.pdf` | [KVCache Cache in the Wild / USENIX ATC 2025](https://www.usenix.org/conference/atc25/presentation/wang-jiahao) | 真实workload复用差异、head offset与空间局部性 | USENIX公开论文；PDF仅本地 |
+| `preble.pdf` | [Preble / ICLR 2025](https://proceedings.iclr.cc/paper_files/paper/2025/hash/5bc342f48de8264779952fac378f96dc-Abstract-Conference.html) | 全局radix共享收益与prefix级eviction cost | ICLR公开论文；PDF仅本地 |
 
 ## 合同适配结论
 
@@ -35,6 +37,12 @@ Git只保存来源、用途、许可状态和下载文件SHA，不复制第三�
   只能作analysis-only oracle，不能伪装为在线可见特征。
 - RadixAttention说明prefix结构必须直接进入价值目标，但本项目不改vLLM radix/hash、ref或allocator；
   只采用“首缺口前连续物理复用”口径，不照搬树级eviction。
+- KVCache Cache in the Wild说明复用概率、prefix头部位置和空间局部性在资源受限时具有价值，但其
+  workload/request类别不在DDL-SAVER安全policy输入内，静态offset又已被历史混淆审计否决；本轮只
+  继承“直接验证已闭合prefix结构，而不是把普通hit当收益”的测量启发。
+- Preble使用全局radix、跨实例调度和request-sharing rate估算共享prefix重算成本；DDL-SAVER既没有
+  全局请求队列，也禁止窗口外resident扫描，因此不能照搬。可安全审计的最小交集仅是：在当前最多
+  64个LRU候选的诱导子图内，比较内部prefix头与其已知后代叶块。
 - fixed-share/负熵更新已作用于两个稳定动作`admit incoming`与`keep victim`；64个瞬时候选没有被
   当作bandit arms。实际51,023次容量冲突只有34次可归因Ghost反馈、47,483次censor，最终权重
   95.10%偏向admit，说明单块first-break责任不足以支撑这条准入路线。
@@ -50,10 +58,12 @@ Git只保存来源、用途、许可状态和下载文件SHA，不复制第三�
 25427cb6e666849f617294371da11d61477e5926e942424f2eb2a5e68e5c2981  3l-cache.pdf
 0f2317fdd858aaa2d9c7f7a34f8420882593693bc353f9a2caf9c1078f94b284  delayed-online-learning.pdf
 143374312a88cd273edd84388716753d672edea9d14a05568e5280a140fa2484  fixed-share.pdf
+4c4e923bcc94006b316be64c9def8efffdf771786484e99ba1b820a46dd41bbf  kvcache-cache-in-the-wild.pdf
 e0e33540bdadc221c9418798e1251070c83e071804c9bbb57385d14048645db5  learning-augmented-caching.pdf
 1973ea559c51e213d4d00edcf8ee408215523965ac6d1fb6472ee56795490998  lecar.pdf
 71cd23566fa5859d98050121a56bade0f54a72476079637e60f3526b73730e0e  lhd.pdf
 dca4c4a5b9670f31a8bd04f558e990c720c282e7262cff37c870b8fba493d9d9  lrb.pdf
+44114cf18e9e33e52fdc7c45c69dbbac8ddd69ae3cabefcd3b366d5660e39750  preble.pdf
 56e4419d9709aca891aec97b8630c4f2b53de089eac32270eb52679baf795e0e  s3-fifo.pdf
 42abe1458dd0fc4d62f13c1d8bcda5eeafbe4ee0941ba3ff08b8dc6f55bff3d0  saecache.pdf
 161e0a0123a89cd8a57d68734ae704680b0e577fee41e1e7e1029c37a9d99b57  sglang-radixattention.pdf

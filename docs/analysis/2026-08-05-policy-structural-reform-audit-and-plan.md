@@ -1,12 +1,11 @@
 # Ghost-PACE之后的策略结构改革：审计、测量合同与实施计划
 
 > 日期：2026-08-05
-> 当前实现身份：`ghost-adaptive-prefix-admission.v1`
-> clean source checkpoint：`1d124e4bee0c30a2d5c5b3bb2ff1ef6d4d413c80`
-> 准确名称：连续Prefix双Ghost引导的负熵正则乘法准入更新
-> 当前裁决：唯一canonical Fast为**No-Go**。连续prefix比LRU少26,272 tokens，高压力与五类场景
-> 退化；尽管决策成本和逻辑净节省代理通过，本轮queue/admission路线仍按预登记停止，不做v2、
-> repeat、heldout、原生A/B、goodput或容量搜索。
+> 当前分析身份：`causal-prefix-leaf-signal.v1`
+> 实现checkpoint：本提交；唯一固定点待运行
+> 准确名称：已闭合请求链驱动的64窗口局部后代叶信号审计
+> 当前裁决：admission路线保持**No-Go**；新的局部叶优先路线只完成书面Go、analysis-only实现和
+> 聚焦验证，尚无性能结论，不冒充在线学习候选或原生收益。
 
 ## 1. 结论先行
 
@@ -134,6 +133,8 @@ PolicyAccessEvent incoming
 | SIEVE / S3-FIFO | scan resistance、lazy promotion、quick demotion | window-local SIEVE唯一控制已完成 | 99.66%仍选LRU头且收益为0；需要全局queue/hand，已停止，不再塞进本候选 |
 | learning-augmented caching | 预测失准时的稳健fallback | 低压LRU保险、oracle隔离 | 论文advice不可假定在线存在 |
 | SGLang RadixAttention / vLLM APC | prefix连续性与吞吐才是系统目标 | 物理reducer只认完整block/group和真实GPU completion | 不改vLLM radix/hash、ref、free queue或allocator |
+| KVCache Cache in the Wild | 复用概率与head offset/空间局部性随workload变化 | 用已闭合prefix结构作Signal切片 | request类别不可见，静态offset已有混淆，不能直接作policy分数 |
+| Preble | 全局radix中的共享prefix eviction cost | 只抽取当前64窗口的内部头/后代叶关系 | 不复制全局树、request-sharing rate、跨实例调度或未来队列 |
 
 生存排序器、window-local SIEVE和**incoming admission versus LRU victim**均已完成唯一固定点并
 冻结。准入路线确实改变了resident人口，也维持了64块窗口、硬状态上限和事务反馈；但3,721次拒绝
@@ -160,6 +161,9 @@ PolicyAccessEvent incoming
 | `experiments/policy_replay/admission_gate.py` | 固定Fast裁决与外部成本代理 | phase/scenario只用于事后分组 |
 | `experiments/policy_replay/admission_run.py` | authority-bound流式单点runner | 复用LRU/cost SHA，不产出GB级decision trace |
 | `tests/test_saver/test_prefix_admission.py` | 核心、事务、状态、runner与gate反例 | 云端项目环境`12 passed in 0.36s` |
+| `experiments/policy_replay/causal_prefix_leaf_signal.py` | 双resident滚动闭环、已闭合父边与固定Signal门 | selector只看当前最多64项，不读oracle或当前请求边 |
+| `experiments/policy_replay/causal_prefix_leaf_run.py` | 复用冻结LRU authority的单遍紧凑runner | 不重跑LRU、不生成decision trace |
+| `tests/test_saver/test_causal_prefix_leaf_signal.py` | 事务可见性、叶动作、闭环指标与门禁 | 项目环境`6 passed in 0.19s` |
 
 sql可以独立改trace/workload/benchmark，只要输出既有access schema和新的bundle lock；策略侧只通过
 SHA与合同消费，不读取她的generator实现。双方合并时先比bundle lock和metric contract，再决定
@@ -335,16 +339,50 @@ heldout、原生A/B、goodput或换容量绕过。
 - D187时重生成工件、猜geometry或把N/A写成No-Go/Go；
 - 为失败候选追加seed、rate、8192、容量、heldout、原生A/B或`ghost-pace.v13`式修补。
 
-## 11. 路线终止与下一次审计入口
+## 11. 准入终止与新的局部叶优先信号审计
 
-准入实现满足原计划的接口、复杂度和工作流目标，但收益门失败，因此本轮结构改革到此停止：
+准入实现满足原计划的接口、复杂度和工作流目标，但收益门失败，因此**incoming admission路线**到此
+停止：
 
 - 保留六个独立analysis文件和聚焦测试，供复核“拒绝incoming”的语义与低成本流式实验工作流；
 - 不把它接到`SAVERPrimaryTierOffloadingManager.prepare_store`，不修改生产策略身份；
 - 不做准入v2、Ghost cap/学习率/warmup/频度窗口调参，不用seed、rate、容量或heldout绕过失败；
 - 不复活SIEVE/S3-FIFO queue、候选生存ranker或Ghost-PACE v13式渐进补丁。
 
-下一次若有新的书面Go，应先审计**请求链/连续prefix cohort级人口控制**是否能提供比单块Ghost更
-密集、更直接的连续prefix责任信号，并明确它如何仍只在64块LRU安全窗口内`O(window)`行动。该描述
-只是新的结构问题入口，不是已授权方案；在测量合同、动作语义、固定点和停止条件重新登记前，不改
-代码、不跑实验。
+用户随后给出新的明确Go。两项并行只读审计先闭合了入口：生产侧可在现有clean-finish事务边界提交
+父链摘要，但当前紧凑LRU工件没有`victim -> first-break request/cohort`联结，104个首断点正例也不足以
+直接授权新的在线学习policy。因此不先实现cohort人口配额或Ghost learner，而先运行唯一
+`causal-prefix-leaf-signal.v1`结构可分性审计。
+
+### 11.1 新动作与旧PrefixDensity的边界
+
+新审计不是把`lhd-inspired-prefix-density.v3`换名复活：
+
+| 对比 | 旧PrefixDensity v3 | causal-prefix-leaf signal v1 |
+|---|---|---|
+| 状态 | 全resident shadow、反向child map、ancestor span | 仅有界已闭合`child -> direct parent`历史 |
+| 选择依据 | orphan、frequency/age、cost、全resident descendant span | 只问当前LRU头在当前窗口内是否有可达后代叶 |
+| 窗口外影响 | parent resident与span可影响当前score | 窗口外resident身份完全不可读 |
+| 复杂度 | feedback最坏沿prefix更新，selection含浮点density | 每次窗口诱导图一次遍历，`O(window)` |
+| 动作 | 全窗口重新排名 | 只有“LRU头”或“该头的最老窗口内后代叶”二选一 |
+| 证据目标 | 普通/value density | 完整滚动连续prefix可分性 |
+
+这个动作的因果动机很窄：若已闭合直接边证明块B是块A的prefix后代，则任何连续请求命中B之前都必须
+先经过A；在A和B都处于本次安全窗口时，先逐出A会让B更容易沦为首缺口后的scatter。该关系只说明
+值得做滚动证伪，并不证明在分支、漂移和容量竞争下必然胜过LRU，所以禁止用一跳oracle或AUC代替完整
+resident闭环。
+
+### 11.2 唯一固定点与停止条件
+
+- 输入仍是冻结access SHA `422ace7f...a688b`、455块、bounded；冻结LRU evaluation SHA
+  `1b6c1944...e3863`必须由同一次流式重建逐段精确复现，LRU运行数为0；
+- 当前请求父边在本请求结束前不可见；request、phase、scenario、tenant、future、next-use和oracle
+  不进入victim selector；
+- 仅处理单victim、等geometry、最多64候选；不满足即逐次LRU fallback并计数；
+- 输出紧凑overall/phase/scenario连续prefix、动作覆盖、边事务和窗口统计，不生成GB级decision trace；
+- 继续门为整体`+0.50 pp`、高压`shift/adapt/recall +1.00 pp`、至少4/6场景不退化、最大场景损失
+  `<=0.25 pp`、至少1000次合格叶动作；任一失败即冻结整个局部叶优先/cohort路线，不做v2或参数搜索。
+
+即使信号通过，也只说明值得设计一个独立analysis-only在线候选。后续必须把已闭合请求链作为比单块
+Ghost更密集的反馈单位，在叶动作间保留**Ghost引导的负熵正则乘法权重更新**、快慢压力记忆、低压
+LRU保险和高压快速适应；在连续prefix与净节省同时严格提高前，不解锁heldout或原生指标。
