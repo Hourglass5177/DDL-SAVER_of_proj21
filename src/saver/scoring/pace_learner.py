@@ -1,7 +1,7 @@
 """Pressure-adaptive prefix expert learning primitives.
 
 The implementation deliberately stays independent of vLLM and the replay
-runner.  Both adapters share the same bounded prefix-utility tiers, expert
+runner.  Both adapters share the same bounded marginal-prefix-coverage tiers, expert
 weighting, Ghost feedback, and deterministic linear-time selection code.
 
 This is not an implementation of LeCaR, AdaHedge, or full-information regret.
@@ -19,21 +19,21 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, NamedTuple, Sequence
 
 
-PACE_EXPERTS = ("recency", "prefix_frequency")
-PACE_POLICY_ID = "ghost-pace.v10"
-PACE_LEGACY_POLICY_ID = "ghost-pace.v9"
+PACE_EXPERTS = ("recency", "marginal_prefix_coverage")
+PACE_POLICY_ID = "ghost-pace.v11"
+PACE_LEGACY_POLICY_ID = "ghost-pace.v10"
 PACE_MISS_EWMA_ALPHA = 0.05
 PACE_SCORING_CONTRACT = (
-    "pace.causal-prefix-frequency-bilateral-loss-two-proposal.v10"
+    "pace.causal-marginal-prefix-coverage-bilateral-loss-two-proposal.v11"
 )
 PACE_LEGACY_SCORING_CONTRACT = (
-    "pace.causal-prefix-role-utility-two-proposal.v9"
+    "pace.causal-prefix-frequency-bilateral-loss-two-proposal.v10"
 )
 PACE_COMPILED_STATE_CONTRACT = (
-    "pace.compiled-prefix-frequency-chain-clock-tier.v6"
+    "pace.compiled-marginal-prefix-coverage-chain-clock-tier.v7"
 )
 PACE_LEGACY_COMPILED_STATE_CONTRACT = (
-    "pace.compiled-prefix-utility-chain-clock-tier.v5"
+    "pace.compiled-prefix-frequency-chain-clock-tier.v6"
 )
 _PACE_HISTORICAL_PROTECTION_CONTRACT = (
     "pace.compiled-two-expert-pressure-bank-candidate-tier.v3"
@@ -59,10 +59,24 @@ PACE_ACCESS_UNKNOWN = "unknown"
 PACE_ACCESS_ROLES = frozenset(
     {PACE_ACCESS_PREFIX_HIT, PACE_ACCESS_SCATTER_HIT, PACE_ACCESS_UNKNOWN}
 )
-PACE_PREFIX_FREQUENCY_CAP = 65_536
-PACE_PREFIX_FREQUENCY_CLOCK_MODE = "finish_observed_request_chain_generation"
-PACE_PREFIX_FREQUENCY_HALF_LIFE_GENERATIONS = 64
-PACE_PREFIX_FREQUENCY_HALF_LIFE_UNIT = "request_chain_generations"
+PACE_MARGINAL_PREFIX_COVERAGE_CAP = 65_536
+PACE_MARGINAL_PREFIX_COVERAGE_MAX_MASS = 65_535
+PACE_MARGINAL_PREFIX_COVERAGE_CLOCK_MODE = (
+    "finish_observed_request_chain_generation"
+)
+PACE_MARGINAL_PREFIX_COVERAGE_HALF_LIFE_GENERATIONS = 64
+PACE_MARGINAL_PREFIX_COVERAGE_HALF_LIFE_UNIT = "request_chain_generations"
+
+# Frozen v10 tracker constants remain importable for historical artifact
+# validation.  The current v11 engine does not construct the legacy tracker.
+PACE_PREFIX_FREQUENCY_CAP = PACE_MARGINAL_PREFIX_COVERAGE_CAP
+PACE_PREFIX_FREQUENCY_CLOCK_MODE = PACE_MARGINAL_PREFIX_COVERAGE_CLOCK_MODE
+PACE_PREFIX_FREQUENCY_HALF_LIFE_GENERATIONS = (
+    PACE_MARGINAL_PREFIX_COVERAGE_HALF_LIFE_GENERATIONS
+)
+PACE_PREFIX_FREQUENCY_HALF_LIFE_UNIT = (
+    PACE_MARGINAL_PREFIX_COVERAGE_HALF_LIFE_UNIT
+)
 
 
 def pace_prefix_break_feedback_scale(
@@ -972,6 +986,464 @@ class PACEPrefixFrequencyTracker:
         self.capacity_aborts = 0
 
 
+class _PACEMarginalPrefixCoverageEntry(NamedTuple):
+    support_mass: int
+    epoch: int
+    fingerprint: int
+
+
+class _PACEMarginalPrefixCoverageTransaction:
+    __slots__ = ("observations", "fingerprint", "last_token_start")
+
+    def __init__(self) -> None:
+        self.observations: list[tuple[Any, int, str]] = []
+        self.fingerprint = 0
+        self.last_token_start = -1
+
+
+class PACEMarginalPrefixCoverageTracker:
+    """Bounded causal value of downstream prefix blocks supported by a key.
+
+    Access results are invisible until their opaque request chain finishes.
+    A clean finish computes the already-observed leading prefix length ``L``
+    and credits its ith key with ``L - i`` blocks of marginal coverage.  The
+    tracker never receives a future request length or an oracle label.
+    """
+
+    snapshot_version = 5
+    snapshot_contract = "pace.transactional-marginal-prefix-coverage.v5"
+    clock_mode = PACE_MARGINAL_PREFIX_COVERAGE_CLOCK_MODE
+    half_life_unit = PACE_MARGINAL_PREFIX_COVERAGE_HALF_LIFE_UNIT
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = PACE_MARGINAL_PREFIX_COVERAGE_CAP,
+        half_life_generations: int = (
+            PACE_MARGINAL_PREFIX_COVERAGE_HALF_LIFE_GENERATIONS
+        ),
+        max_pending_chains: int = PACE_PREFIX_BREAK_TRACKER_CAP,
+        max_pending_observations: int = PACE_PREFIX_BREAK_TRACKER_CAP,
+    ) -> None:
+        if (
+            type(max_entries) is not int
+            or not 1 <= max_entries <= PACE_MARGINAL_PREFIX_COVERAGE_CAP
+            or type(half_life_generations) is not int
+            or half_life_generations <= 0
+            or type(max_pending_chains) is not int
+            or not 0 < max_pending_chains <= PACE_PREFIX_BREAK_TRACKER_CAP
+            or type(max_pending_observations) is not int
+            or not 0 < max_pending_observations <= PACE_PREFIX_BREAK_TRACKER_CAP
+        ):
+            raise ValueError("PACE marginal prefix coverage bounds are invalid")
+        self.max_entries = max_entries
+        self.half_life_generations = half_life_generations
+        self.max_pending_chains = max_pending_chains
+        self.max_pending_observations = max_pending_observations
+        self._entries: OrderedDict[
+            Any, _PACEMarginalPrefixCoverageEntry
+        ] = OrderedDict()
+        self._fingerprint = 0
+        self._transactions: OrderedDict[
+            int, _PACEMarginalPrefixCoverageTransaction
+        ] = OrderedDict()
+        self._transaction_fingerprint = 0
+        self._pending_observation_count = 0
+        self._reject_through_generation = 0
+        self._generation_clock = 0
+        self._last_scheduler_step = 0
+        self.prefix_hit_observations = 0
+        self.scatter_hit_observations = 0
+        self.unknown_observations = 0
+        self.committed_support_mass = 0
+        self.capacity_evictions = 0
+        self.staged_observations = 0
+        self.committed_observations = 0
+        self.rejected_observations = 0
+        self.committed_chains = 0
+        self.aborted_chains = 0
+        self.capacity_aborts = 0
+        self.order_aborts = 0
+
+    @staticmethod
+    def _strict_generation(value: Any) -> int:
+        if type(value) is not int or value <= 0:
+            raise ValueError(
+                "PACE marginal prefix coverage chain generation must be positive"
+            )
+        return value
+
+    @staticmethod
+    def _strict_token_start(value: Any) -> int:
+        if type(value) is not int or value < 0:
+            raise ValueError(
+                "PACE marginal prefix coverage token_start must be non-negative"
+            )
+        return value
+
+    @staticmethod
+    def _entry_fingerprint(
+        key: Any,
+        support_mass: int,
+        epoch: int,
+    ) -> int:
+        payload = repr(
+            (
+                "pace-marginal-prefix-coverage-entry-v1",
+                key,
+                support_mass,
+                epoch,
+            )
+        ).encode("utf-8", "backslashreplace")
+        return int.from_bytes(hashlib.sha256(payload).digest(), "big")
+
+    @staticmethod
+    def _transaction_entry_fingerprint(
+        generation: int,
+        transaction: _PACEMarginalPrefixCoverageTransaction,
+    ) -> int:
+        payload = repr(
+            (
+                "pace-marginal-prefix-coverage-transaction-v1",
+                generation,
+                len(transaction.observations),
+                transaction.fingerprint,
+                transaction.last_token_start,
+            )
+        ).encode("utf-8", "backslashreplace")
+        return int.from_bytes(hashlib.sha256(payload).digest(), "big")
+
+    def _remove_transaction_fingerprint(
+        self,
+        generation: int,
+        transaction: _PACEMarginalPrefixCoverageTransaction,
+    ) -> None:
+        self._transaction_fingerprint ^= self._transaction_entry_fingerprint(
+            generation, transaction
+        )
+
+    def _add_transaction_fingerprint(
+        self,
+        generation: int,
+        transaction: _PACEMarginalPrefixCoverageTransaction,
+    ) -> None:
+        self._transaction_fingerprint ^= self._transaction_entry_fingerprint(
+            generation, transaction
+        )
+
+    def _epoch(self, step: int) -> int:
+        if type(step) is not int or step < 0:
+            raise ValueError(
+                "PACE marginal prefix coverage step must be non-negative"
+            )
+        if step < self._last_scheduler_step:
+            raise ValueError(
+                "PACE marginal prefix coverage scheduler step moved backwards"
+            )
+        return self._generation_clock // self.half_life_generations
+
+    @staticmethod
+    def _decayed_mass(
+        entry: _PACEMarginalPrefixCoverageEntry,
+        epoch: int,
+    ) -> int:
+        if epoch < entry.epoch:
+            raise ValueError(
+                "PACE marginal prefix coverage generation clock moved backwards"
+            )
+        return entry.support_mass >> min(16, epoch - entry.epoch)
+
+    def stage(
+        self,
+        generation: int,
+        key: Any,
+        *,
+        token_start: int,
+        access_role: str,
+    ) -> bool:
+        """Stage one complete logical result without exposing current-chain value."""
+
+        generation = self._strict_generation(generation)
+        token_start = self._strict_token_start(token_start)
+        if access_role not in PACE_ACCESS_ROLES:
+            raise ValueError("PACE access role is invalid")
+        try:
+            hash(key)
+        except TypeError as exc:
+            raise ValueError(
+                "PACE marginal prefix coverage key must be hashable"
+            ) from exc
+
+        transaction = self._transactions.get(generation)
+        if transaction is None:
+            if generation <= self._reject_through_generation:
+                self.rejected_observations += 1
+                return False
+            if len(self._transactions) >= self.max_pending_chains:
+                self._reject_through_generation = max(
+                    self._reject_through_generation, generation
+                )
+                self.rejected_observations += 1
+                self.aborted_chains += 1
+                self.capacity_aborts += 1
+                return False
+            transaction = _PACEMarginalPrefixCoverageTransaction()
+            self._transactions[generation] = transaction
+            self._add_transaction_fingerprint(generation, transaction)
+        else:
+            self._transactions.move_to_end(generation)
+
+        if token_start <= transaction.last_token_start:
+            self._remove_transaction_fingerprint(generation, transaction)
+            self._transactions.pop(generation)
+            self._pending_observation_count -= len(transaction.observations)
+            self._reject_through_generation = max(
+                self._reject_through_generation, generation
+            )
+            self.rejected_observations += 1
+            self.aborted_chains += 1
+            self.order_aborts += 1
+            return False
+        if self._pending_observation_count >= self.max_pending_observations:
+            self._remove_transaction_fingerprint(generation, transaction)
+            self._transactions.pop(generation)
+            self._pending_observation_count -= len(transaction.observations)
+            self._reject_through_generation = max(
+                self._reject_through_generation, generation
+            )
+            self.rejected_observations += 1
+            self.aborted_chains += 1
+            self.capacity_aborts += 1
+            return False
+
+        self._remove_transaction_fingerprint(generation, transaction)
+        payload = repr(
+            (
+                "pace-marginal-prefix-coverage-observation-v1",
+                transaction.fingerprint,
+                key,
+                token_start,
+                access_role,
+            )
+        ).encode("utf-8", "backslashreplace")
+        transaction.fingerprint = int.from_bytes(
+            hashlib.sha256(payload).digest(), "big"
+        )
+        transaction.observations.append((key, token_start, access_role))
+        transaction.last_token_start = token_start
+        self._pending_observation_count += 1
+        self.staged_observations += 1
+        self._add_transaction_fingerprint(generation, transaction)
+        return True
+
+    def _record_support(
+        self,
+        key: Any,
+        *,
+        support_blocks: int,
+        epoch: int,
+    ) -> bool:
+        if type(support_blocks) is not int or support_blocks <= 0:
+            raise ValueError("PACE marginal prefix support must be positive")
+        prior = self._entries.pop(key, None)
+        if prior is None:
+            support_mass = 0
+        else:
+            self._fingerprint ^= prior.fingerprint
+            support_mass = self._decayed_mass(prior, epoch)
+        support_mass = min(
+            PACE_MARGINAL_PREFIX_COVERAGE_MAX_MASS,
+            support_mass + support_blocks,
+        )
+        fingerprint = self._entry_fingerprint(key, support_mass, epoch)
+        self._entries[key] = _PACEMarginalPrefixCoverageEntry(
+            support_mass, epoch, fingerprint
+        )
+        self._fingerprint ^= fingerprint
+        while len(self._entries) > self.max_entries:
+            _old_key, old = self._entries.popitem(last=False)
+            self._fingerprint ^= old.fingerprint
+            self.capacity_evictions += 1
+        self.committed_support_mass += support_blocks
+        return True
+
+    def finish(
+        self,
+        generation: int,
+        *,
+        commit_allowed: bool,
+        step: int,
+    ) -> int:
+        """Commit observed marginal coverage only at a clean chain boundary."""
+
+        generation = self._strict_generation(generation)
+        if not isinstance(commit_allowed, bool):
+            raise ValueError(
+                "PACE marginal prefix coverage commit flag must be boolean"
+            )
+        if type(step) is not int or step < 0:
+            raise ValueError(
+                "PACE marginal prefix coverage step must be non-negative"
+            )
+        if step < self._last_scheduler_step:
+            raise ValueError(
+                "PACE marginal prefix coverage scheduler step moved backwards"
+            )
+        self._generation_clock = max(self._generation_clock, generation)
+        self._last_scheduler_step = step
+        transaction = self._transactions.pop(generation, None)
+        if transaction is None:
+            return 0
+        self._remove_transaction_fingerprint(generation, transaction)
+        self._pending_observation_count -= len(transaction.observations)
+        if not commit_allowed:
+            self.aborted_chains += 1
+            return 0
+
+        leading_prefix = 0
+        for _key, _token_start, access_role in transaction.observations:
+            if access_role != PACE_ACCESS_PREFIX_HIT:
+                break
+            leading_prefix += 1
+        epoch = self._epoch(step)
+        committed = 0
+        for index, (key, _token_start, access_role) in enumerate(
+            transaction.observations
+        ):
+            if access_role == PACE_ACCESS_PREFIX_HIT:
+                self.prefix_hit_observations += 1
+            elif access_role == PACE_ACCESS_SCATTER_HIT:
+                self.scatter_hit_observations += 1
+            else:
+                self.unknown_observations += 1
+            if index < leading_prefix:
+                committed += int(
+                    self._record_support(
+                        key,
+                        support_blocks=leading_prefix - index,
+                        epoch=epoch,
+                    )
+                )
+        self.committed_chains += 1
+        self.committed_observations += len(transaction.observations)
+        return committed
+
+    def abort(self, generation: int) -> bool:
+        generation = self._strict_generation(generation)
+        transaction = self._transactions.pop(generation, None)
+        if transaction is None:
+            return False
+        self._remove_transaction_fingerprint(generation, transaction)
+        self._pending_observation_count -= len(transaction.observations)
+        self.aborted_chains += 1
+        return True
+
+    def contains(self, generation: int) -> bool:
+        return self._strict_generation(generation) in self._transactions
+
+    def coverage_tier(self, key: Any, *, step: int) -> int:
+        try:
+            hash(key)
+        except TypeError as exc:
+            raise ValueError(
+                "PACE marginal prefix coverage key must be hashable"
+            ) from exc
+        return self._coverage_tier_at_epoch(key, self._epoch(step))
+
+    def _coverage_tier_at_epoch(self, key: Any, epoch: int) -> int:
+        entry = self._entries.get(key)
+        if entry is None:
+            return 0
+        support_mass = self._decayed_mass(entry, epoch)
+        return min(PACE_TIER_MAX, support_mass.bit_length())
+
+    def compact_digest(self) -> tuple[Any, ...]:
+        return (
+            self.snapshot_version,
+            self.snapshot_contract,
+            self.clock_mode,
+            self._generation_clock,
+            self.half_life_unit,
+            self.max_entries,
+            self.half_life_generations,
+            self.max_pending_chains,
+            self.max_pending_observations,
+            len(self._entries),
+            len(self._transactions),
+            self._pending_observation_count,
+            self.prefix_hit_observations,
+            self.scatter_hit_observations,
+            self.unknown_observations,
+            self.committed_support_mass,
+            self.capacity_evictions,
+            self.staged_observations,
+            self.committed_observations,
+            self.rejected_observations,
+            self.committed_chains,
+            self.aborted_chains,
+            self.capacity_aborts,
+            self.order_aborts,
+            self._reject_through_generation,
+            self._last_scheduler_step,
+            self._fingerprint,
+            self._transaction_fingerprint,
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "snapshot_version": self.snapshot_version,
+            "contract": self.snapshot_contract,
+            "clock_mode": self.clock_mode,
+            "generation_clock": self._generation_clock,
+            "half_life_unit": self.half_life_unit,
+            "max_entries": self.max_entries,
+            "half_life_generations": self.half_life_generations,
+            "max_pending_chains": self.max_pending_chains,
+            "max_pending_observations": self.max_pending_observations,
+            "entry_count": len(self._entries),
+            "pending_chain_count": len(self._transactions),
+            "pending_observation_count": self._pending_observation_count,
+            "prefix_hit_observations": self.prefix_hit_observations,
+            "scatter_hit_observations": self.scatter_hit_observations,
+            "unknown_observations": self.unknown_observations,
+            "committed_support_mass": self.committed_support_mass,
+            "capacity_evictions": self.capacity_evictions,
+            "staged_observations": self.staged_observations,
+            "committed_observations": self.committed_observations,
+            "rejected_observations": self.rejected_observations,
+            "committed_chains": self.committed_chains,
+            "aborted_chains": self.aborted_chains,
+            "capacity_aborts": self.capacity_aborts,
+            "order_aborts": self.order_aborts,
+            "reject_through_generation": self._reject_through_generation,
+            "last_scheduler_step": self._last_scheduler_step,
+            "entry_fingerprint": f"{self._fingerprint:064x}",
+            "pending_fingerprint": f"{self._transaction_fingerprint:064x}",
+        }
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._fingerprint = 0
+        self._transactions.clear()
+        self._transaction_fingerprint = 0
+        self._pending_observation_count = 0
+        self._reject_through_generation = 0
+        self._generation_clock = 0
+        self._last_scheduler_step = 0
+        self.prefix_hit_observations = 0
+        self.scatter_hit_observations = 0
+        self.unknown_observations = 0
+        self.committed_support_mass = 0
+        self.capacity_evictions = 0
+        self.staged_observations = 0
+        self.committed_observations = 0
+        self.rejected_observations = 0
+        self.committed_chains = 0
+        self.aborted_chains = 0
+        self.capacity_aborts = 0
+        self.order_aborts = 0
+
+
 def _finite_unit(value: float) -> float:
     if not math.isfinite(value):
         return 0.0
@@ -1753,7 +2225,7 @@ class PACECompiledWeights(NamedTuple):
     learner_update_count: int
     pressure_bin: int
     recency: int
-    prefix_frequency: int
+    marginal_prefix_coverage: int
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -1761,7 +2233,7 @@ class PACECompiledWeights(NamedTuple):
             "learner_update_count": self.learner_update_count,
             "pressure_bin": self.pressure_bin,
             "recency": self.recency,
-            "prefix_frequency": self.prefix_frequency,
+            "marginal_prefix_coverage": self.marginal_prefix_coverage,
         }
 
     @classmethod
@@ -1804,7 +2276,7 @@ class PACEProposalCandidate:
 
     key: Any
     eviction_size: int
-    prefix_frequency_tier: int
+    marginal_prefix_coverage_tier: int
 
 
 @dataclass(frozen=True)
@@ -1812,13 +2284,13 @@ class PACEExpertProposals:
     """Two independently reviewable victim plans over one safe window."""
 
     recency: tuple[Any, ...]
-    prefix_frequency: tuple[Any, ...]
+    marginal_prefix_coverage: tuple[Any, ...]
 
     def for_expert(self, expert: str) -> tuple[Any, ...]:
         if expert == "recency":
             return self.recency
-        if expert == "prefix_frequency":
-            return self.prefix_frequency
+        if expert == "marginal_prefix_coverage":
+            return self.marginal_prefix_coverage
         raise ValueError("PACE selected expert is invalid")
 
     def responsible_expert(
@@ -1834,7 +2306,9 @@ class PACEExpertProposals:
 
         selected_plan = self.for_expert(selected_expert)
         alternative_plan = self.for_expert(
-            "prefix_frequency" if selected_expert == "recency" else "recency"
+            "marginal_prefix_coverage"
+            if selected_expert == "recency"
+            else "recency"
         )
         if len(selected_plan) == len(alternative_plan) == 1:
             key = selected_plan[0]
@@ -1847,9 +2321,9 @@ class PACEExpertProposals:
 
     @property
     def consensus(self) -> bool:
-        if len(self.recency) == len(self.prefix_frequency) == 1:
-            return self.recency[0] == self.prefix_frequency[0]
-        return set(self.recency) == set(self.prefix_frequency)
+        if len(self.recency) == len(self.marginal_prefix_coverage) == 1:
+            return self.recency[0] == self.marginal_prefix_coverage[0]
+        return set(self.recency) == set(self.marginal_prefix_coverage)
 
 
 def build_expert_proposals(
@@ -1857,7 +2331,7 @@ def build_expert_proposals(
     *,
     required_size: int,
 ) -> PACEExpertProposals:
-    """Build LRU and prefix-utility plans in O(window) with 16 buckets."""
+    """Build LRU and marginal-prefix-coverage plans in O(window)."""
 
     if type(required_size) is not int or required_size <= 0:
         raise ValueError("PACE required proposal size must be positive")
@@ -1878,22 +2352,23 @@ def build_expert_proposals(
         seen.add(candidate.key)
         if type(candidate.eviction_size) is not int or candidate.eviction_size <= 0:
             raise ValueError("PACE proposal eviction size must be positive")
-        frequency_tier = _strict_tier(
-            candidate.prefix_frequency_tier, "prefix_frequency_tier"
+        coverage_tier = _strict_tier(
+            candidate.marginal_prefix_coverage_tier,
+            "marginal_prefix_coverage_tier",
         )
         if recency_size < required_size:
             recency.append(candidate.key)
             recency_size += candidate.eviction_size
-        buckets[frequency_tier].append(candidate)
+        buckets[coverage_tier].append(candidate)
         available += candidate.eviction_size
     if available < required_size:
         raise ValueError("PACE proposal window cannot release required size")
 
-    prefix_frequency: list[Any] = []
+    marginal_prefix_coverage: list[Any] = []
     utility_size = 0
     for bucket in buckets:
         for candidate in bucket:
-            prefix_frequency.append(candidate.key)
+            marginal_prefix_coverage.append(candidate.key)
             utility_size += candidate.eviction_size
             if utility_size >= required_size:
                 break
@@ -1901,7 +2376,9 @@ def build_expert_proposals(
             break
     if recency_size < required_size or utility_size < required_size:
         raise ValueError("PACE expert proposal is incomplete")
-    return PACEExpertProposals(tuple(recency), tuple(prefix_frequency))
+    return PACEExpertProposals(
+        tuple(recency), tuple(marginal_prefix_coverage)
+    )
 
 
 def build_single_victim_expert_proposals(
@@ -1914,30 +2391,30 @@ def build_single_victim_expert_proposals(
     if type(required_size) is not int or required_size <= 0:
         raise ValueError("PACE required proposal size must be positive")
     recency_key: Any | None = None
-    utility_key: Any | None = None
-    lowest_utility = PACE_TIER_MAX + 1
+    coverage_key: Any | None = None
+    lowest_coverage = PACE_TIER_MAX + 1
     for key, raw_tier, eviction_size in candidates:
         try:
             hash(key)
         except TypeError as exc:
             raise ValueError("PACE proposal key must be hashable") from exc
-        tier = _strict_tier(raw_tier, "prefix_frequency_tier")
+        tier = _strict_tier(raw_tier, "marginal_prefix_coverage_tier")
         if type(eviction_size) is not int or eviction_size < required_size:
             raise ValueError("PACE single-victim fast path is unavailable")
         if recency_key is None:
             recency_key = key
-        if tier < lowest_utility:
-            utility_key = key
-            lowest_utility = tier
-    if recency_key is None or utility_key is None:
+        if tier < lowest_coverage:
+            coverage_key = key
+            lowest_coverage = tier
+    if recency_key is None or coverage_key is None:
         raise ValueError("PACE proposal window is empty")
-    return PACEExpertProposals((recency_key,), (utility_key,))
+    return PACEExpertProposals((recency_key,), (coverage_key,))
 
 
 class PACEExpertSelector:
     """Constant-state deterministic weighted-fair choice between two plans."""
 
-    snapshot_version = 2
+    snapshot_version = 3
 
     def __init__(self, *, initial_credit: float = 0.5) -> None:
         if (
@@ -1948,11 +2425,11 @@ class PACEExpertSelector:
         ):
             raise ValueError("PACE selector credit must be finite and in [0, 1)")
         self.initial_credit = float(initial_credit)
-        self.prefix_frequency_credit = float(initial_credit)
+        self.marginal_prefix_coverage_credit = float(initial_credit)
         self.disagreement_count = 0
         self.consensus_count = 0
         self.recency_selection_count = 0
-        self.prefix_frequency_selection_count = 0
+        self.marginal_prefix_coverage_selection_count = 0
         self.credit_reset_count = 0
 
     def choose(
@@ -1987,29 +2464,33 @@ class PACEExpertSelector:
         if pressure <= PACE_LRU_BYPASS_PRESSURE:
             self.recency_selection_count += 1
             return "recency"
-        self.prefix_frequency_credit += compiled.prefix_frequency / PACE_WEIGHT_SCALE
-        if self.prefix_frequency_credit >= 1.0:
-            self.prefix_frequency_credit -= 1.0
-            self.prefix_frequency_selection_count += 1
-            return "prefix_frequency"
+        self.marginal_prefix_coverage_credit += (
+            compiled.marginal_prefix_coverage / PACE_WEIGHT_SCALE
+        )
+        if self.marginal_prefix_coverage_credit >= 1.0:
+            self.marginal_prefix_coverage_credit -= 1.0
+            self.marginal_prefix_coverage_selection_count += 1
+            return "marginal_prefix_coverage"
         self.recency_selection_count += 1
         return "recency"
 
     def reset_credit(self) -> None:
-        self.prefix_frequency_credit = self.initial_credit
+        self.marginal_prefix_coverage_credit = self.initial_credit
         self.credit_reset_count += 1
 
     def snapshot(self) -> dict[str, Any]:
         return {
             "snapshot_version": self.snapshot_version,
-            "contract": "pace.deterministic-weighted-fair-selector.v2",
+            "contract": "pace.deterministic-weighted-fair-selector.v3",
             "initial_credit": self.initial_credit,
-            "prefix_frequency_credit": self.prefix_frequency_credit,
+            "marginal_prefix_coverage_credit": (
+                self.marginal_prefix_coverage_credit
+            ),
             "disagreement_count": self.disagreement_count,
             "consensus_count": self.consensus_count,
             "recency_selection_count": self.recency_selection_count,
-            "prefix_frequency_selection_count": (
-                self.prefix_frequency_selection_count
+            "marginal_prefix_coverage_selection_count": (
+                self.marginal_prefix_coverage_selection_count
             ),
             "credit_reset_count": self.credit_reset_count,
         }
@@ -2020,11 +2501,11 @@ class PACEExpertSelector:
         return (
             self.snapshot_version,
             self.initial_credit,
-            self.prefix_frequency_credit,
+            self.marginal_prefix_coverage_credit,
             self.disagreement_count,
             self.consensus_count,
             self.recency_selection_count,
-            self.prefix_frequency_selection_count,
+            self.marginal_prefix_coverage_selection_count,
             self.credit_reset_count,
         )
 
@@ -2034,18 +2515,18 @@ class PACEExpertSelector:
             "snapshot_version",
             "contract",
             "initial_credit",
-            "prefix_frequency_credit",
+            "marginal_prefix_coverage_credit",
             "disagreement_count",
             "consensus_count",
             "recency_selection_count",
-            "prefix_frequency_selection_count",
+            "marginal_prefix_coverage_selection_count",
             "credit_reset_count",
         }
         if (
             set(snapshot) != expected
             or snapshot.get("snapshot_version") != cls.snapshot_version
             or snapshot.get("contract")
-            != "pace.deterministic-weighted-fair-selector.v2"
+            != "pace.deterministic-weighted-fair-selector.v3"
         ):
             raise ValueError("PACE selector snapshot identity is invalid")
         initial_credit = snapshot["initial_credit"]
@@ -2054,7 +2535,7 @@ class PACEExpertSelector:
         ):
             raise ValueError("PACE selector snapshot initial credit is invalid")
         selector = cls(initial_credit=float(initial_credit))
-        credit = snapshot["prefix_frequency_credit"]
+        credit = snapshot["marginal_prefix_coverage_credit"]
         if (
             isinstance(credit, bool)
             or not isinstance(credit, (int, float))
@@ -2062,12 +2543,12 @@ class PACEExpertSelector:
             or not 0.0 <= float(credit) < 1.0
         ):
             raise ValueError("PACE selector snapshot credit is invalid")
-        selector.prefix_frequency_credit = float(credit)
+        selector.marginal_prefix_coverage_credit = float(credit)
         for field in (
             "disagreement_count",
             "consensus_count",
             "recency_selection_count",
-            "prefix_frequency_selection_count",
+            "marginal_prefix_coverage_selection_count",
             "credit_reset_count",
         ):
             value = snapshot[field]
@@ -2076,7 +2557,7 @@ class PACEExpertSelector:
             setattr(selector, field, value)
         if (
             selector.recency_selection_count
-            + selector.prefix_frequency_selection_count
+            + selector.marginal_prefix_coverage_selection_count
             != selector.disagreement_count
         ):
             raise ValueError("PACE selector snapshot counters are inconsistent")
@@ -2740,6 +3221,12 @@ __all__ = [
     "PACE_ACCESS_ROLES",
     "PACE_ACCESS_SCATTER_HIT",
     "PACE_ACCESS_UNKNOWN",
+    "PACE_MARGINAL_PREFIX_COVERAGE_CAP",
+    "PACE_MARGINAL_PREFIX_COVERAGE_CLOCK_MODE",
+    "PACE_MARGINAL_PREFIX_COVERAGE_HALF_LIFE_GENERATIONS",
+    "PACE_MARGINAL_PREFIX_COVERAGE_HALF_LIFE_UNIT",
+    "PACE_MARGINAL_PREFIX_COVERAGE_MAX_MASS",
+    "PACEMarginalPrefixCoverageTracker",
     "PACE_PREFIX_FREQUENCY_CAP",
     "PACE_PREFIX_FREQUENCY_CLOCK_MODE",
     "PACE_PREFIX_FREQUENCY_HALF_LIFE_GENERATIONS",

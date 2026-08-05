@@ -1273,10 +1273,13 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                     "ghost_pace_v8_two_expert_",
                     "ghost_pace_v9_two_expert_",
                     "ghost_pace_v10_two_expert_",
+                    "ghost_pace_v11_two_expert_",
                 )
             ):
                 reason_version = (
-                    "v10"
+                    "v11"
+                    if "_v11_" in reason
+                    else "v10"
                     if "_v10_" in reason
                     else "v9"
                     if "_v9_" in reason
@@ -1285,7 +1288,9 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                 reason_prefix = f"ghost_pace_{reason_version}_two_expert"
                 v7_rows: list[Mapping[str, Any]] = []
                 frequency_expert = (
-                    "prefix_frequency"
+                    "marginal_prefix_coverage"
+                    if reason_version == "v11"
+                    else "prefix_frequency"
                     if reason_version == "v10"
                     else "prefix_utility"
                 )
@@ -1840,6 +1845,7 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                     "ghost_pace_v8_two_expert_",
                     "ghost_pace_v9_two_expert_",
                     "ghost_pace_v10_two_expert_",
+                    "ghost_pace_v11_two_expert_",
                 )
             ):
                 expected_ranks = ranks

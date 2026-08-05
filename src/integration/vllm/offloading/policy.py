@@ -697,8 +697,17 @@ class SAVERPolicyCoordinator:
                 prefix_break_recall = completed_result.prefix_break_recall
                 access_role = completed_result.access_role
                 if chain_generation is not None:
+                    request_position = self._request_positions.get(
+                        request_id, {}
+                    ).get(self.content_id(key))
+                    token_start = (
+                        state.token_start
+                        if request_position is None
+                        else request_position * self.block_tokens
+                    )
                     self.eviction_engine.stage_access_role(
                         feedback_key,
+                        token_start=token_start,
                         access_role=access_role,
                         observation_step=self._step,
                         chain_generation=chain_generation,
@@ -1787,7 +1796,9 @@ class SAVERPolicyCoordinator:
                         "pressure_episode": pace["pressure_episode"],
                         "expert_selector": pace["expert_selector"],
                         "chain_credit": pace["chain_credit"],
-                        "prefix_frequency": pace["prefix_frequency"],
+                        "marginal_prefix_coverage": pace[
+                            "marginal_prefix_coverage"
+                        ],
                         "resident_shadow": pace["resident_shadow"],
                         "last_applied_prefix_break_feedback": pace[
                             "last_applied_prefix_break_feedback"
@@ -2155,8 +2166,8 @@ class SAVERPolicyCoordinator:
                             "group_index": int(get_offload_group_idx(key)),
                             "expected_kv_groups": int(self.expected_kv_groups),
                             "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
-                            "pace_prefix_frequency_tier": (
-                                self.eviction_engine.prefix_frequency_tier(
+                            "pace_marginal_prefix_coverage_tier": (
+                                self.eviction_engine.marginal_prefix_coverage_tier(
                                     self.content_id(key),
                                     current_step=self._step,
                                 )
@@ -2350,8 +2361,8 @@ class SAVERPolicyCoordinator:
                     {
                         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                         "pace_compiled_only": True,
-                        "pace_prefix_frequency_tier": (
-                            self.eviction_engine.prefix_frequency_tier(
+                        "pace_marginal_prefix_coverage_tier": (
+                            self.eviction_engine.marginal_prefix_coverage_tier(
                                 self.content_id(key),
                                 current_step=self._step,
                             )
@@ -2866,8 +2877,10 @@ class SAVERPolicyCoordinator:
             "expected_kv_groups": int(self.expected_kv_groups),
             "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
             "pace_compiled_only": True,
-            "pace_prefix_frequency_tier": self.eviction_engine.prefix_frequency_tier(
-                self.content_id(key), current_step=self._step
+            "pace_marginal_prefix_coverage_tier": (
+                self.eviction_engine.marginal_prefix_coverage_tier(
+                    self.content_id(key), current_step=self._step
+                )
             ),
         }
 

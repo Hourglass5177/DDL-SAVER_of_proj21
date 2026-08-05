@@ -180,11 +180,12 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
         "expected_kv_groups",
         "pace_compiled_contract",
         "pace_compiled_only",
-        "pace_prefix_frequency_tier",
+        "pace_marginal_prefix_coverage_tier",
     }
     assert compact_meta["pace_compiled_only"] is True
     assert pace_coordinator.eviction_engine.stage_access_role(
         pace_coordinator.content_id(early),
+        token_start=0,
         access_role=PACE_ACCESS_PREFIX_HIT,
         observation_step=pace_coordinator._step,
         chain_generation=100,
@@ -233,7 +234,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
                         "last_access_step": 0,
                         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                         "pace_compiled_only": True,
-                        "pace_prefix_frequency_tier": 12,
+                        "pace_marginal_prefix_coverage_tier": 12,
                     },
                 ),
                 (
@@ -245,7 +246,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
                         "last_access_step": 1,
                         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                         "pace_compiled_only": True,
-                        "pace_prefix_frequency_tier": 1,
+                        "pace_marginal_prefix_coverage_tier": 1,
                     },
                 )
             ],
@@ -370,6 +371,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     grouped_pace.finish_request("grouped-past")
     assert grouped_pace.eviction_engine.stage_access_role(
         head_content,
+        token_start=0,
         access_role=PACE_ACCESS_PREFIX_HIT,
         observation_step=grouped_pace._step,
         chain_generation=101,
@@ -513,7 +515,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     assert fallback_saver.eviction_engine.ghosts.evicted_registry == {}
 
 
-def test_pace_v10_utility_hot_path_is_strict_and_transactional():
+def test_pace_v11_coverage_hot_path_is_strict_and_transactional():
     coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="pace")
     prefix_key = b"p" * 32 + (0).to_bytes(4, "big")
     suffix_key = b"s" * 32 + (0).to_bytes(4, "big")
@@ -523,31 +525,54 @@ def test_pace_v10_utility_hot_path_is_strict_and_transactional():
     assert not hasattr(prefix_state, "pace_frontier_tier")
     assert not hasattr(prefix_state, "pace_reuse_tier")
 
+    shifted = SAVERPolicyCoordinator(block_tokens=16, policy_mode="pace")
+    first = b"1" * 32 + (0).to_bytes(4, "big")
+    second = b"2" * 32 + (0).to_bytes(4, "big")
+    shifted.observe_request([first, second], "old-order", 16)
+    shifted.finish_request("old-order")
+    shifted.mark_cpu_resident(first, True)
+    shifted.mark_cpu_resident(second, True)
+    shifted.observe_request([second, first], "new-order", 16)
+    for key in (second, first):
+        shifted.observe_lookup(key, "new-order")
+        shifted.touch([key], req_id="new-order")
+    shifted.finish_request("new-order")
+    shifted_coverage = shifted.eviction_engine.marginal_prefix_coverage
+    assert shifted_coverage.snapshot()["order_aborts"] == 0
+    assert shifted_coverage.coverage_tier(
+        shifted.content_id(second), step=shifted._step
+    ) == 2
+    assert shifted_coverage.coverage_tier(
+        shifted.content_id(first), step=shifted._step
+    ) == 1
+
     engine = PACEEvictionEngine()
     assert engine.stage_access_role(
         "rolled-back",
+        token_start=0,
         access_role=PACE_ACCESS_SCATTER_HIT,
         observation_step=1,
         chain_generation=9,
     )
-    assert engine.prefix_frequency_tier("rolled-back", current_step=1) == 0
+    assert engine.marginal_prefix_coverage_tier("rolled-back", current_step=1) == 0
     engine.finish_feedback_chain(
         9, commit_allowed=False, current_pressure=1.0
     )
-    assert engine.prefix_frequency_tier("rolled-back", current_step=1) == 0
+    assert engine.marginal_prefix_coverage_tier("rolled-back", current_step=1) == 0
     clock_only = PACEEvictionEngine()
     assert clock_only.stage_access_role(
         "aborted-before-finish",
+        token_start=0,
         access_role=PACE_ACCESS_PREFIX_HIT,
         observation_step=1,
         chain_generation=20,
     )
     assert clock_only.abort_feedback_chain(20, "descriptor_abort") is True
-    assert clock_only.prefix_frequency.snapshot()["generation_clock"] == 0
+    assert clock_only.marginal_prefix_coverage.snapshot()["generation_clock"] == 0
     assert clock_only.finish_feedback_chain(
         20, commit_allowed=False, current_pressure=1.0
     ) == ()
-    assert clock_only.prefix_frequency.snapshot()["generation_clock"] == 20
+    assert clock_only.marginal_prefix_coverage.snapshot()["generation_clock"] == 20
     candidates = [
         (
             "keep",
@@ -558,7 +583,7 @@ def test_pace_v10_utility_hot_path_is_strict_and_transactional():
                 "expected_kv_groups": 1,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_frequency_tier": 12,
+                "pace_marginal_prefix_coverage_tier": 12,
             },
         ),
         (
@@ -570,7 +595,7 @@ def test_pace_v10_utility_hot_path_is_strict_and_transactional():
                 "expected_kv_groups": 1,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_frequency_tier": 1,
+                "pace_marginal_prefix_coverage_tier": 1,
             },
         ),
     ]
@@ -652,7 +677,7 @@ def test_pace_v10_utility_hot_path_is_strict_and_transactional():
     third_compiled = {
         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
         "pace_compiled_only": True,
-        "pace_prefix_frequency_tier": 2,
+        "pace_marginal_prefix_coverage_tier": 2,
     }
     bypass_candidates = [
         *candidates,
@@ -685,7 +710,7 @@ def test_pace_v10_utility_hot_path_is_strict_and_transactional():
     )
 
 
-def test_pace_v10_ordinary_single_group_uses_trusted_pair_stream(monkeypatch):
+def test_pace_v11_ordinary_single_group_uses_trusted_pair_stream(monkeypatch):
     coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="pace")
     keys = [
         bytes([index + 1]) * 32 + (0).to_bytes(4, "big")
@@ -697,6 +722,7 @@ def test_pace_v10_ordinary_single_group_uses_trusted_pair_stream(monkeypatch):
     for index, key in enumerate(keys[:2]):
         coordinator.eviction_engine.stage_access_role(
             coordinator.content_id(key),
+            token_start=index * 16,
             access_role=(
                 PACE_ACCESS_PREFIX_HIT
                 if index == 0
@@ -784,7 +810,7 @@ def test_pace_request_binding_keeps_current_utility_diagnostic_compact():
             PACE_COMPILED_STATE_CONTRACT
         )
         assert signals["pace_compiled_only"] is True
-        assert signals["pace_prefix_frequency_tier"] == 0
+        assert signals["pace_marginal_prefix_coverage_tier"] == 0
 
 
 def test_pace_incremental_lookup_does_not_compile_v6_frontier_state():
@@ -808,7 +834,7 @@ def test_pace_incremental_lookup_does_not_compile_v6_frontier_state():
         "expected_kv_groups",
         "pace_compiled_contract",
         "pace_compiled_only",
-        "pace_prefix_frequency_tier",
+        "pace_marginal_prefix_coverage_tier",
     }
 
 
@@ -823,7 +849,7 @@ def test_pace_incremental_lookup_does_not_compile_v6_frontier_state():
         "malformed_geometry",
     ],
 )
-def test_pace_v10_utility_defects_fail_closed_at_all_pressures(pressure, defect):
+def test_pace_v11_coverage_defects_fail_closed_at_all_pressures(pressure, defect):
     engine = PACEEvictionEngine()
     metadata = {
         "last_access_step": 0,
@@ -838,7 +864,7 @@ def test_pace_v10_utility_defects_fail_closed_at_all_pressures(pressure, defect)
         "expected_kv_groups": 1,
         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
         "pace_compiled_only": True,
-        "pace_prefix_frequency_tier": 7,
+        "pace_marginal_prefix_coverage_tier": 7,
     }
     if defect == "missing_frequency_tier":
         metadata["pace_compiled_contract"] = PACE_COMPILED_STATE_CONTRACT
@@ -850,13 +876,13 @@ def test_pace_v10_utility_defects_fail_closed_at_all_pressures(pressure, defect)
             {
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_frequency_tier": 7,
+                "pace_marginal_prefix_coverage_tier": 7,
             }
         )
         if defect == "invalid_compiled_only":
             metadata["pace_compiled_only"] = False
         elif defect == "invalid_frequency_tier":
-            metadata["pace_prefix_frequency_tier"] = 16
+            metadata["pace_marginal_prefix_coverage_tier"] = 16
         else:
             metadata["expected_kv_groups"] = True
 
@@ -885,7 +911,7 @@ def test_pace_scheduler_access_step_closes_snapshot_without_changing_recall():
                 "last_access_step": 0,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_frequency_tier": 12,
+                "pace_marginal_prefix_coverage_tier": 12,
             },
         ),
         (
@@ -894,7 +920,7 @@ def test_pace_scheduler_access_step_closes_snapshot_without_changing_recall():
                 "last_access_step": 9,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_frequency_tier": 1,
+                "pace_marginal_prefix_coverage_tier": 1,
             },
         ),
     ]
