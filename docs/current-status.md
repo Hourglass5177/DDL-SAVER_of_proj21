@@ -252,13 +252,16 @@ dry-run）且目标`compileall`、`git diff --check`通过。运行器在LRU car
 审计还发现replay淘汰点的CPU占用
 几乎恒为1，已改为
 仅由过去clean-finish hit/miss更新的快慢EWMA压力，当前请求不能影响自身选择；生产路径尚未接入。
+源码已形成并推送clean checkpoint `8b34937ba3ac58335d3f7085c219e9c553f7aa10`；云端隔离
+worktree为`/root/autodl-tmp/proj21-structural-signal-8b34937`且clean。中间
+`3e203ab` worktree已在核对新worktree后通过Git回收，没有删除历史v12或实验工件。
 
 下一步只用冻结calibration access/LRU/oracle工件完成一次Signal Audit，要求candidate-family受限
 rolling headroom整体至少`+0.50 pp`、高压力至少`+1.00 pp`，有效密集样本至少1,000且高压力覆盖
 至少4/6场景。2026-08-05云端精确access可`stat`为`111,012,826 bytes`且一次前1 MiB `dd`成功，
 并定位到精确LRU evaluation与cost profile/samples；但随后manifest SCP在0%、小JSON正文与目录读取
 再次触发D187超时，仍不能闭合完整SHA。零字节临时文件和目录已删除，没有重生成、替换authority、
-提交候选或生成decision，故本项保持`N/A`。只有Signal门通过才允许接生产adapter并运行唯一
+重跑LRU或生成candidate decision，故本项保持`N/A`。只有Signal门通过才允许接生产adapter并运行唯一
 canonical逻辑点。
 
 新policy聚焦正确性闭合后只运行一次冻结canonical逻辑固定点，直接继承LRU/Belady/cost authority。

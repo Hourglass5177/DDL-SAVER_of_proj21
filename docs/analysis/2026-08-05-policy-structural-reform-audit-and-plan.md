@@ -2,6 +2,7 @@
 
 > 日期：2026-08-05
 > 当前实现身份：`ghost-survival-ranker.v1`
+> clean source checkpoint：`8b34937ba3ac58335d3f7085c219e9c553f7aa10`
 > 准确名称：Ghost引导的自适应前缀价值—生存排序器
 > 当前裁决：Measurement Fast与analysis-only骨架已闭合；canonical Signal Audit因D187为`N/A`，
 > 未接生产、未运行固定点、heldout或原生A/B。
@@ -212,6 +213,8 @@ unknown和未返回均censor。
   `/root/autodl-tmp/arc-policy-calibration-02831a5/replay/lru-r2/evaluation.json`、
   `cost-profile/cost-profile.json`、`cost-profile/cost-samples.jsonl`和精确manifest。后续SCP在0%、
   小JSON正文读取及目录find仍连接超时，未获得完整SHA/内容闭合；
+- checkpoint已推送到`origin/gzy`并在云端建立clean隔离worktree
+  `/root/autodl-tmp/proj21-structural-signal-8b34937`；旧的本轮中间worktree已通过Git回收；
 - 临时零字节文件和目录已删除，未留下可再生raw垃圾；本地磁盘仍有约832 GiB可用；
 - Signal Audit、candidate fixed point、有效上下文、吞吐、物理新run结果全部为`N/A`。
 
