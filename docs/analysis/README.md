@@ -10,8 +10,11 @@
 v12和整条Ghost-PACE渐进路线已终止，不做v13、repeat、heldout或原生A/B。结构级candidate-local
 生存排序器也已完成唯一Signal：相对LRU连续prefix仅`+16 / +0.000814 pp`、高压力增益0、逻辑净
 节省`-45.434451 s`，Signal/Fast均No-Go。随后唯一window-local SIEVE控制49,215/49,381次仍选择
-LRU头，连续prefix、普通命中、高压力和六场景增益全为0，也已冻结。下一条只做真正改变缓存人口的
-双Ghost自适应CPU incoming admission；纯LRU、bounded Belady和cost继续由authority继承。
+LRU头，连续prefix、普通命中、高压力和六场景增益全为0，也已冻结。最后的双Ghost自适应CPU
+incoming admission在clean `1d124e4`完成唯一流式固定点：决策P95仅LRU的`0.203751x`、逻辑净节省
+代理为`3.464536x LRU`，但连续prefix反而`-26,272 / -1.336263 pp`，高压力和五类场景退化。
+因此整个本轮queue/admission路线也已冻结，不做v2、repeat、heldout或原生A/B；纯LRU、bounded
+Belady和cost继续由authority继承。
 
 ## 当前详细报告
 
@@ -32,7 +35,7 @@ LRU头，连续prefix、普通命中、高压力和六场景增益全为0，也�
 | [Ghost-PACE v3/v4/v5 Fast与链价值审计](2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md) | v3/v4/v5 canonical No-Go、D87–D136、冻结LRU继承、Prefix-Break、feedback ledger、PCCL实现/裁决及v6责任混合设计入口 | v5连续prefix低于LRU且净节省双败；v6仅设计审计，未运行heldout/native A/B |
 | [Ghost-PACE v6–v12改革、实现与审计](2026-08-05-ghost-pace-v6-policy-reform-audit.md) | 调用链/状态所有权、历史方案、前沿研究、v6–v12实现/Fast、D137–D188及路线终止 | v12连续prefix与LRU相同且净代理为负；整条渐进路线终止，转入结构改革审计 |
 | [第一次策略层优化尝试复盘：Ghost-PACE v1–v12](2026-08-05-ghost-pace-v1-v12-retrospective.md) | 十二版演进、指标重心、失败根因、工程收获、数据/测试缺陷和下一阶段结构改革合同 | 阶段终结报告；不授权v13、repeat、heldout或原生实验 |
-| [Ghost-PACE之后的策略结构改革](2026-08-05-policy-structural-reform-audit-and-plan.md) | KPI链、调用链/所有权、生存排序器与SIEVE控制No-Go、工件收口及双Ghost准入计划 | 两个控制均已冻结；下一条仅开放analysis固定点，未接生产、heldout或原生A/B |
+| [Ghost-PACE之后的策略结构改革](2026-08-05-policy-structural-reform-audit-and-plan.md) | KPI链、调用链/所有权、生存排序、SIEVE与双Ghost准入实现/唯一固定点 | 三条结构控制均No-Go；queue/admission路线冻结，未接生产、heldout或原生A/B |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则

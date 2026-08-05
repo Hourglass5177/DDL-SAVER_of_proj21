@@ -160,47 +160,44 @@
   adjudication及窗口诊断闭合后已精确删除。保留的15 KB紧凑目录manifest SHA为
   `d9b07c74...789d`；分析后处理第二次整体物化JSON时RSS约4.8 GiB，记为工作流资源异常，后续改为
   单遍/流式汇总，不重复本run。
+- `ghost-adaptive-prefix-admission.v1`的analysis-only合同、纯核心、单遍流式runner、固定门和聚焦
+  测试已在clean `1d124e4bee0c30a2d5c5b3bb2ff1ef6d4d413c80`闭合并推送。云端项目环境的
+  目标测试为`12 passed in 0.36s`，六文件`py_compile`、`git diff --check`和clean检查通过；未接
+  生产adapter，也未修改全局replacement replay合同、SSD、payload、allocator、ref、promotion或
+  异步数据面。
+- 该准入候选的唯一canonical固定点已在CPU0、`PYTHONHASHSEED=0`单遍运行22.020877314秒，exit 0、
+  stderr空，LRU运行数为0。连续prefix为`1,142,432 / 58.107096354%`，相对冻结LRU少`26,272 /`
+  `-1.336263 pp`；高压力为`-0.775825 pp`，六场景只有`agent`不退化，最差`conversation`
+  `-3.388672 pp`。虽然decision P95仅`264,007 ns / 0.203751x LRU`、外部逻辑净节省代理为
+  `58.114258 s / 3.464536x LRU`，但收益主门和场景guardrail均失败，故正式Fast No-Go。
+- 准入失败来自反事实责任信号不足而非成本：51,023次容量冲突中只有34次可归因Ghost反馈，
+  47,483个Ghost在反馈前被容量淘汰；3,721次拒绝造成滚动resident退化，最终动作权重回到
+  `admit=0.951033 / reject=0.048967`。按预登记停止条件，整个本轮queue/admission路线冻结，
+  不做v2、repeat、seed/rate/capacity、heldout、原生A/B或goodput。紧凑Material Passport SHA为
+  `43228d18...c320`，结果目录只有32 KB。
 
 ### 当前唯一任务
 
-`ghost-survival-ranker.v1`与window-local SIEVE都已触发停止条件。当前唯一任务切换为独立
-`ghost-adaptive-prefix-admission.v1`，准确名称为“连续Prefix双Ghost引导的负熵正则乘法准入更新”。
-它不再重排同一批64块resident，而是在CPU已满时比较incoming与64块LRU安全窗口中的确定LRU victim，
-选择“接纳incoming并淘汰victim”或“拒绝incoming并保留victim”，从而真正改变缓存人口。它借鉴
-TinyLFU admission，但没有window/main cache结构，不冒充W-TinyLFU；SIEVE/S3-FIFO queue语义不再包含。
+生存排序、window-local SIEVE和单victim incoming admission三条结构控制都已触发停止条件。当前没有
+已授权的性能冲刺；唯一任务是保持这些No-Go结论冻结，并在新的书面Go前不继续改代码或运行性能点。
+下一轮若启动，必须从更大粒度的请求链/连续prefix cohort人口控制重新审计，而不是继续做
+`ghost-adaptive-prefix-admission.v2`、resident单块特征排序、queue补丁或参数搜索。
 
-用户本次`/goal resume`按既有约定构成书面Go。本Go授权本冲刺的analysis-only合同扩展、纯核心、聚焦
-测试和一次冻结canonical逻辑固定点；不授权生产接线、重跑LRU/Belady/cost、heldout、原生A/B、
-goodput或容量矩阵。若实现前发现必须修改vLLM源码、allocator、payload、ref、promotion或异步数据面，
-本Go自动失效。
-
-低压力或存在空闲CPU块时逐字接纳，行为等价LRU；只有接纳incoming会触发淘汰时才打开准入竞争。
-接纳会为被淘汰victim发布eviction Ghost，拒绝会为incoming发布rejection Ghost；以后只有已闭合请求的
-真实first-break连续prefix recall才给原动作记loss，scatter/unknown不冒充连续收益。两个稳定动作的
-权重使用负熵正则乘法更新，历史频度只作有界近期证据，不承担Ghost责任。选择只读incoming与当前
-64块LRU安全窗口，状态和反馈事务化、有硬上限。
-
-指标优先级仍为：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
-连续prefix命中 > 平均/P95延迟和资源。Fast门保持整体`+0.50 pp`、高压力`+1.00 pp`、绝对逻辑净
-节省为正且至少LRU 90%、decision P95不超过LRU 3倍；逻辑通过后才可能申请heldout或方向性原生Go。
+指标优先级不变：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
+连续prefix命中 > 平均/P95延迟和资源。当前准入Fast仅是逻辑代理No-Go，既没有也不得声称原生收益。
 
 ### 下一步
 
-先扩展逻辑回放的显式incoming admission动作，使拒绝时不evict、不insert，并让evaluation按同一动作
-重建resident；旧replacement policy默认永远admit，LRU语义和冻结baseline不变。随后实现双Ghost纯核心、
-analysis adapter及聚焦合同测试。聚焦测试闭合后只跑唯一canonical固定点，并把decision/evaluation
-压缩为流式汇总，避免再整体物化两遍GB级JSON。
-
-只有唯一固定点同时严格提高连续prefix与逻辑净节省，且通过既定Fast门，才讨论生产adapter；生产上
-只能利用现有`SAVERPrimaryTierOffloadingManager.prepare_store`在调用公开上游接口前过滤incoming，
-不得改vLLM `CachePolicy`、allocator或payload。
+本冲刺已经完成到停止点，不再有实验下一步。保留独立admission合同与流式runner作为可复核分析工具，
+但不接生产、不扩大测试。新的结构改革必须先书面定义一个与本轮不同的结构动作、密集且可归因的
+连续prefix反馈、固定测量点和最小收益，再由`docs/current-status.md`单独Go。
 
 ### 本阶段停止条件
 
 - 不复活或重跑`ghost-survival-ranker.v1`，不调整其特征、权重、warmup、Ghost、state cap或pressure；
 - SIEVE结构控制已失败，不实现SIEVE式visited/hand、probation/protected queue或分段replacement补丁；
-- 新准入候选若不能同时通过整体/高压连续prefix门、六场景guardrail、正净节省、LRU 90%净节省
-  下限和3x P95上限，立即停止整个queue/admission路线，不做v2、不扫seed/rate/capacity；
+- 新准入候选已经未通过整体/高压连续prefix门和六场景guardrail，整个queue/admission路线已经停止；
+  不做v2，不扫seed/rate/capacity；
 - admission若需要扫描64窗口外resident、读取未来请求、把scatter当奖励，或绕过现有公开
   `prepare_store`过滤边界，立即停止；
 - 不提前运行heldout、原生A/B、goodput、容量搜索或完整矩阵，也不把逻辑代理写成原生收益。
@@ -407,6 +404,9 @@ Fast继续门为：连续prefix整体至少`+0.50 pp`、高压力至少`+1.00 pp
   `0b12bd6e2a14b6b2ee117f9a87fffa34206a11fa`，本地、`origin/gzy`与云端Fast checkout已核对同一
   clean commit；实现aggregate SHA为`60640a0e...841c`。唯一canonical Fast已No-Go，工件目录
   `/root/autodl-tmp/ghost-pace-v6-fast-0b12bd6`，不重跑；
+- 当前结构改革源码checkpoint为`1d124e4bee0c30a2d5c5b3bb2ff1ef6d4d413c80`，本地、`origin/gzy`
+  与云端隔离worktree已核对同一clean commit；其唯一准入Fast已No-Go，紧凑结果目录为
+  `/root/autodl-tmp/ghost-adaptive-prefix-admission-1d124e4`，不得重跑；
 - ARC-LRU v2实现为`10abfc6`，Stage 1为`b796456`，Stage 0为`72a8230`；
 - 本地`AGENTS.md`和`CLAUDE.md`必须逐字一致并由`.gitignore`排除。
 

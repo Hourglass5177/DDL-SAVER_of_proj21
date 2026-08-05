@@ -26,20 +26,20 @@ Git只保存来源、用途、许可状态和下载文件SHA，不复制第三�
   feedback。
 - window-local bounded SIEVE唯一控制在99.66%的决策仍选LRU头，连续prefix与高压力增益均为0；
   visited/hand及S3-FIFO queue组件已停止，不再塞进64块LRU窗口。
-- 下一条独立路线只借鉴TinyLFU的incoming-victim admission：生产接口核实表明SAVER可在调用上游
-  `prepare_store`前过滤incoming，但vLLM `CachePolicy`本身没有admission方法，当前逻辑回放合同也
-  明确不支持W-TinyLFU。故必须先显式扩展自己的analysis合同，不冒充标准W-TinyLFU。
+- TinyLFU的incoming-victim admission已在独立analysis合同中完成唯一滚动固定点。生产接口仍证明
+  SAVER可在调用上游`prepare_store`前过滤incoming，但当前候选连续prefix整体`-1.336263 pp`、
+  高压力和五类场景退化，故不接生产，也不把该失败实现称为W-TinyLFU或继续调频度窗口。
 - LeCaR证明“资源越受限，自适应相对收益可能越大”值得保留，但v1-v12已经证伪两套完整proposal
   的共线混合；本轮只把regret思想下沉到稳定特征权重，不复活LRU/LFU专家轮转。
 - learning-augmented caching的稳健fallback用于约束低压LRU保险；论文的next-use advice在本项目
   只能作analysis-only oracle，不能伪装为在线可见特征。
 - RadixAttention说明prefix结构必须直接进入价值目标，但本项目不改vLLM radix/hash、ref或allocator；
   只采用“首缺口前连续物理复用”口径，不照搬树级eviction。
-- fixed-share/负熵更新下一步只作用于两个稳定动作`admit incoming`与`keep victim`；64个瞬时候选
-  不能当作稳定bandit arms。被淘汰victim和被拒incoming分别进入有界Ghost，只有真实first-break
-  recall才能对原动作记loss。
-- `first-break`只作配额的延迟Ghost纠错；主要密集反馈来自已闭合请求的连续prefix命中密度，
-  尚未返回的反馈保持未知并按右删失处理。
+- fixed-share/负熵更新已作用于两个稳定动作`admit incoming`与`keep victim`；64个瞬时候选没有被
+  当作bandit arms。实际51,023次容量冲突只有34次可归因Ghost反馈、47,483次censor，最终权重
+  95.10%偏向admit，说明单块first-break责任不足以支撑这条准入路线。
+- `first-break`继续只能作延迟Ghost纠错，不能把unknown或scatter改成奖励来“补密度”。下一次结构
+  审计若启动，应寻找请求链/连续prefix cohort级的已闭合密集反馈，而不是复活准入v2。
 
 ## 本地文件SHA-256
 

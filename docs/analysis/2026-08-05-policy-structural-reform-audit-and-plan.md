@@ -1,12 +1,12 @@
 # Ghost-PACE之后的策略结构改革：审计、测量合同与实施计划
 
 > 日期：2026-08-05
-> 当前实现身份：`ghost-survival-ranker.v1`
-> clean source checkpoint：`815b7dbffd69cb0817a24c4e32bc7880119adc97`
-> 准确名称：Ghost引导的自适应前缀价值—生存排序器
-> 当前裁决：唯一canonical Signal与Fast均为**No-Go**。整体连续prefix仅比LRU多16 tokens、
-> 高压力增益为0，逻辑净节省为负；本ranker路线冻结，不做v2、repeat、heldout或原生A/B。
-> 下一条独立路线是Ghost引导的自适应前缀分段准入，不复活逐候选加权排序。
+> 当前实现身份：`ghost-adaptive-prefix-admission.v1`
+> clean source checkpoint：`1d124e4bee0c30a2d5c5b3bb2ff1ef6d4d413c80`
+> 准确名称：连续Prefix双Ghost引导的负熵正则乘法准入更新
+> 当前裁决：唯一canonical Fast为**No-Go**。连续prefix比LRU少26,272 tokens，高压力与五类场景
+> 退化；尽管决策成本和逻辑净节省代理通过，本轮queue/admission路线仍按预登记停止，不做v2、
+> repeat、heldout、原生A/B、goodput或容量搜索。
 
 ## 1. 结论先行
 
@@ -26,6 +26,12 @@ score spread也从未为0；但连续prefix只增加16 tokens，且全部来自`
 改写authority。第一次candidate replay实际完成并生成decision trace，但后处理错误地把合法继承的
 旧成本profile送入要求同commit的全局evaluation，随后退出且未形成可用candidate指标。修复后按
 明确Go只重试一次，正常退出0并得到本报告No-Go；前一次仍保持`N/A`，没有被改写成策略失败。
+
+随后完成的window-local SIEVE控制也与LRU等价。最后一个结构入口
+`ghost-adaptive-prefix-admission.v1`不再重排resident，而是在容量冲突时选择“接纳incoming并淘汰
+LRU victim”或“拒绝incoming并保留victim”。这条路线已用独立合同、单遍流式runner和唯一固定点
+闭合：成本明显下降，但连续prefix整体`-1.336263 pp`、高压力`-0.775825 pp`，六场景只有`agent`
+不退化。它证明**公开CPU准入接口可实现、当前双Ghost反事实信号不可用**，不授权生产接线。
 
 ## 2. 指标树与决策口径
 
@@ -73,6 +79,19 @@ PolicyAccessEvent（无request/scenario/oracle标签）
   -> finish_chain(commit_allowed=True)才更新快慢压力、生存表和权重
 ```
 
+本轮新增的准入分析路径同样独立，不改变上述全局replacement replay：
+
+```text
+PolicyAccessEvent incoming
+  -> replay检查容量冲突并截取最多64个LRU resident候选
+  -> AdaptivePrefixAdmission比较incoming与确定LRU victim
+     -> admit：淘汰victim、插入incoming、发布eviction Ghost
+     -> reject：保持resident、发布rejection Ghost
+  -> 后续terminal first-break recall精确消费origin Ghost
+  -> 两个稳定动作做负熵正则乘法更新
+  -> streaming evaluator只发布紧凑汇总
+```
+
 | 状态 | 唯一所有者 | 新路线边界 |
 |---|---|---|
 | resident/LRU顺序、ref、protected、物理slot、真实删除 | vLLM CachePolicy/回放数据层 | 策略只读当前安全窗口，不改ref、不扫窗口外resident |
@@ -116,10 +135,10 @@ PolicyAccessEvent（无request/scenario/oracle标签）
 | learning-augmented caching | 预测失准时的稳健fallback | 低压LRU保险、oracle隔离 | 论文advice不可假定在线存在 |
 | SGLang RadixAttention / vLLM APC | prefix连续性与吞吐才是系统目标 | 物理reducer只认完整block/group和真实GPU completion | 不改vLLM radix/hash、ref、free queue或allocator |
 
-生存排序器和window-local SIEVE都已完成证伪并冻结。下一条只有一个结构入口：实现真正的
-**incoming admission versus LRU victim**。接纳incoming会淘汰LRU victim，拒绝incoming则保持resident
-人口；两类被丢弃对象分别进入有界Ghost，连续first-break recall通过负熵正则乘法更新两个稳定动作。
-它改变缓存人口但不实现W-TinyLFU的window/main cache，也不再给瞬时候选做六维加权排名。
+生存排序器、window-local SIEVE和**incoming admission versus LRU victim**均已完成唯一固定点并
+冻结。准入路线确实改变了resident人口，也维持了64块窗口、硬状态上限和事务反馈；但3,721次拒绝
+造成连续prefix显著退化。51,023次容量冲突只有34次可归因Ghost反馈，47,483个Ghost在反馈前被淘汰，
+动作权重最终回到95.10%偏向admit。TinyLFU频度比较和双Ghost在线更新都不能据此继续微调。
 
 ## 6. 已落地模块
 
@@ -135,6 +154,12 @@ PolicyAccessEvent（无request/scenario/oracle标签）
 | `tests/test_saver/test_prefix_survival.py` | 排序、学习、状态和事务 | 纯内存单元测试 |
 | `tests/test_saver/test_structural_audit.py` | replay边界与压力因果性 | 合成access stream，不接benchmark runner |
 | `tests/test_saver/test_structural_gate.py` | 固定门禁和CLI authority | 合成六场景，不读取真实benchmark |
+| `src/saver/scoring/prefix_admission.py` | 双Ghost有界准入核心 | 不导入vLLM、replay、workload或未来标签 |
+| `experiments/policy_replay/admission_contract.py` | 独立准入结果合同 | 不修改sql可并行维护的冻结access schema |
+| `experiments/policy_replay/admission_replay.py` | 单遍resident重建与terminal反馈 | 拒绝incoming时不伪造eviction/insert/hit |
+| `experiments/policy_replay/admission_gate.py` | 固定Fast裁决与外部成本代理 | phase/scenario只用于事后分组 |
+| `experiments/policy_replay/admission_run.py` | authority-bound流式单点runner | 复用LRU/cost SHA，不产出GB级decision trace |
+| `tests/test_saver/test_prefix_admission.py` | 核心、事务、状态、runner与gate反例 | 云端项目环境`12 passed in 0.36s` |
 
 sql可以独立改trace/workload/benchmark，只要输出既有access schema和新的bundle lock；策略侧只通过
 SHA与合同消费，不读取她的generator实现。双方合并时先比bundle lock和metric contract，再决定
@@ -207,6 +232,27 @@ unknown和未返回均censor。
 - 先验证same-boundary正确性与真实GPU load，再按有效上下文倍数、goodput/吞吐、物理连续prefix、
   延迟/资源顺序裁决；
 - 最终候选才运行Release测试和正式容量/goodput矩阵。
+
+### Fast D：双Ghost incoming admission（已完成，No-Go）
+
+- 实现：clean `1d124e4`，仅新增独立纯核心、准入合同/回放/gate/runner和一个聚焦测试文件；全局
+  replay/evaluation、生产adapter和数据面未修改；
+- 验证：本地最终`12 passed in 0.23s`，云端项目环境`12 passed in 0.36s`，目标`py_compile`、
+  `git diff --check`和clean检查通过；Luna-max审计未返回交付，因此没有冒充独立复核证据；
+- 执行：CPU0、`PYTHONHASHSEED=0`、hard timeout 1800秒，单遍22.020877314秒，exit 0、stderr空；
+  只运行candidate一次，LRU/Belady/cost均为0次；
+- 质量：连续prefix `1,142,432 / 58.107096354%`，相对LRU
+  `-26,272 / -1.336263 pp`；高压力`-0.775825 pp`；场景delta为`agent 0`、`code_scan -0.517578`、
+  `cold_hot_migration -2.749023`、`conversation -3.388672`、`multi_tenant -0.512695`、
+  `rag -0.849609 pp`；
+- 成本：capacity-conflict decision P95 `264,007 ns / 0.203751x LRU`，全部核心动作总墙钟
+  `12.175322 s`；外部逻辑净节省代理`58.114258 s / 3.464536x LRU`。这些只说明廉价实现可行，
+  不能覆盖连续prefix主门失败，也不冒充原生吞吐；
+- 信号：51,023次容量冲突中9,797次adaptive admit、3,721次adaptive reject；eviction/rejection
+  Ghost只有`10/24`次可归因反馈，47,483次censor，最终权重`0.951033/0.048967`；
+- 工件：结果目录32 KB；evaluation/adjudication/external proxy/state/run manifest/summary SHA分别为
+  `0a2ca129...c9a4`、`23886894...958c`、`feddcd95...927d`、`942d6818...9d1`、
+  `206c89e3...187b`、`c75e1c25...51d3`。Material Passport SHA为`43228d18...c320`。
 
 ## 9. 当前验证、故障复盘与阻断
 
@@ -289,27 +335,16 @@ heldout、原生A/B、goodput或换容量绕过。
 - D187时重生成工件、猜geometry或把N/A写成No-Go/Go；
 - 为失败候选追加seed、rate、8192、容量、heldout、原生A/B或`ghost-pace.v13`式修补。
 
-## 11. 当前文件级下一步
+## 11. 路线终止与下一次审计入口
 
-两个既有控制不会修改任何生产文件。下一步实现独立analysis-only
-`ghost-adaptive-prefix-admission.v1`，准确名称为“连续Prefix双Ghost引导的负熵正则乘法准入更新”：
+准入实现满足原计划的接口、复杂度和工作流目标，但收益门失败，因此本轮结构改革到此停止：
 
-- 回放合同显式携带incoming并允许`admit_incoming=false`；拒绝时resident、used bytes和LRU顺序不变，
-  不产生eviction或insert成功，evaluation必须按同一动作重建；旧policy默认始终admit；
-- 没有容量冲突时无条件admit；冲突时只比较incoming与当前64块LRU安全窗口的确定LRU victim，不扫描
-  窗口外resident，不实现SIEVE/S3-FIFO queue；
-- 接纳动作丢弃victim并发布eviction Ghost，拒绝动作丢弃incoming并发布rejection Ghost；只有后续
-  已闭合请求中的真实first-break recall才惩罚原动作，scatter/unknown保持中性；
-- 两个稳定动作的权重由负熵正则乘法更新；有界近期频度与已闭合prefix证据决定基础比较，Ghost表
-  只承担精确责任，不用碰撞sketch冒充；低压力、warmup和证据不足时逐字admit/LRU；
-- 所有Ghost发布、消费和权重更新都在成功动作及terminal close后事务提交，拒绝不制造resident、
-  physical store或命中。
+- 保留六个独立analysis文件和聚焦测试，供复核“拒绝incoming”的语义与低成本流式实验工作流；
+- 不把它接到`SAVERPrimaryTierOffloadingManager.prepare_store`，不修改生产策略身份；
+- 不做准入v2、Ghost cap/学习率/warmup/频度窗口调参，不用seed、rate、容量或heldout绕过失败；
+- 不复活SIEVE/S3-FIFO queue、候选生存ranker或Ghost-PACE v13式渐进补丁。
 
-实施文件限于回放合同/单遍evaluation、独立纯核心与analysis runner/gate、直接文档和聚焦测试；
-未通过唯一Signal前不接`src/integration`或生产`src/saver/engine`。状态预算为resident摘要最多455、
-eviction/rejection Ghost各512、recent-frequency 4096、pending 2048、两个权重与计数`O(1)`；选择
-`O(window<=64)`，普通access摊销`O(1)`，terminal反馈摊销`O(本请求已闭合结果数)`。
-
-聚焦合同测试闭合后只跑一次冻结canonical固定点，继承LRU/Belady/cost且不重复基线。门保持整体
-`+0.50 pp`、高压`+1.00 pp`、绝对正净节省、至少LRU 90%和P95 3x；更高层heldout的必要条件仍是
-连续prefix与净节省都严格高于LRU。任一失败即停止本admission v1，不做v2、seed/rate/capacity矩阵。
+下一次若有新的书面Go，应先审计**请求链/连续prefix cohort级人口控制**是否能提供比单块Ghost更
+密集、更直接的连续prefix责任信号，并明确它如何仍只在64块LRU安全窗口内`O(window)`行动。该描述
+只是新的结构问题入口，不是已授权方案；在测量合同、动作语义、固定点和停止条件重新登记前，不改
+代码、不跑实验。
