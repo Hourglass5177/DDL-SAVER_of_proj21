@@ -11,6 +11,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from experiments.workload_generation.contracts import WORKLOAD_QUALITY_SCHEMA_VERSION
 from src.saver.scoring.pace_learner import PACE_LRU_BYPASS_PRESSURE
 
 from .contracts import ContractError, load_json, load_jsonl, write_json
@@ -506,6 +507,11 @@ def _validate_baseline_headroom(
     input_summary: Mapping[str, Any],
     capacity_blocks: int,
 ) -> Mapping[str, Any]:
+    if baseline.get("schema_version") == WORKLOAD_QUALITY_SCHEMA_VERSION:
+        wrapped = baseline.get("headroom")
+        if not isinstance(wrapped, Mapping):
+            raise ContractError("workload quality lacks its headroom report")
+        baseline = wrapped
     if baseline.get("input_contract") != LMCACHE_LOOKUP_HASH_INPUT_CONTRACT:
         raise ContractError("baseline headroom LMCache input contract mismatch")
     baseline_input = baseline.get("input")

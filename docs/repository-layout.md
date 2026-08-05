@@ -52,6 +52,7 @@
 |---|---|
 | `experiments/run_competition_metrics.py` | 四模式统一编排 |
 | `experiments/generate_adaptive_trace.py` | 物化trace |
+| `experiments/workload_generation/` | 独立policy-workload IR、8点固定套件及lookup/canonical物化 |
 | `experiments/replay_adaptive_trace.py` | 精确arrival回放 |
 | `experiments/policy_replay/` | 策略访问流、离线adapter、连续prefix/net评估、full/bounded流式窗口诊断、native snapshot/reference replay及物理source对账 |
 | `experiments/native_gates/` | 原生门禁公共解析与合同 |

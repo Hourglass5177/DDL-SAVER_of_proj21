@@ -146,6 +146,13 @@ def test_small_stream_separates_lru_bounded_full_and_continuous_prefix():
         "unrecalled_active_count": 1,
         "prefix_break_per_evicted_victim": pytest.approx(0.2),
         "prefix_break_share_of_recalls": pytest.approx(0.25),
+        "by_phase": {
+            "recall": {
+                "recalled_eviction_count": 4,
+                "prefix_break_recall_count": 1,
+                "scatter_recall_count": 3,
+            }
+        },
     }
     assert lru["metrics"]["overall"]["ordinary_hit_tokens"] == 16
     assert lru["metrics"]["overall"]["continuous_prefix_hit_tokens"] == 0
@@ -168,8 +175,12 @@ def test_small_stream_separates_lru_bounded_full_and_continuous_prefix():
     assert report["claim_boundary"] == {
         "analysis_only": True,
         "future_oracle": True,
-        "oracle_objective": "ordinary_hit_belady_next_use",
+        "oracle_objective": (
+            "ordinary_hit_belady_next_use_and_"
+            "bounded_future_request_prefix_position"
+        ),
         "continuous_prefix_mathematical_upper_bound": False,
+        "bounded_prefix_future_is_greedy_control": True,
         "oracle_passed_to_policy": False,
         "decision_trace_emitted": False,
         "native_performance": False,

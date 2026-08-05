@@ -27,7 +27,10 @@
 | `saver.policy-comparison.v1` | candidate相对LRU与bounded Belady的门禁 | 否 |
 | `saver.policy-window-analysis.v1` | 同策略full/bounded决策逐事件流式对齐 | 否；只作跨mode诊断 |
 | `saver.policy-window-comparison.v1` | full/bounded命中、阶段和场景差值 | 否；不能产生正式资格 |
-| `saver.analysis-policy-headroom.v1` | 新workload的LRU、bounded/full oracle及反馈密度紧凑筛选 | 否；analysis-only且使用未来信息 |
+| `saver.analysis-policy-headroom.v1` | 历史LRU、bounded/full ordinary Belady紧凑筛选 | 否；只读兼容 |
+| `saver.analysis-policy-headroom.v2` | 增加严格64窗口prefix future control和分phase反馈 | 否；analysis-only且使用未来信息 |
+| `saver.policy-workload-manifest.v1` | 独立场景IR物化后的请求、容量、namespace与资源池身份 | 否；只作authority |
+| `saver.policy-workload-quality.v1` | workload headroom、反馈密度、namespace与Fast准入 | 否；只作事后裁决 |
 | `saver.policy-alpha-selection.v1` | calibration上固定alpha网格的单次选择 | 否 |
 | `saver.native-reference-snapshot.v1` | 每个原生decision的独立完整快照 | 只供reference replay |
 | `saver.benchmark-bundle-lock.v1` | trace/access/oracle/workload/指标的跨队友只读锁 | 否；只作authority |
@@ -358,12 +361,14 @@ total-wall P95不超过LRU的3倍。缺成本时Fast固定No-Go而Signal仍可�
 ### 5.2 Workload到策略的headroom交接
 
 `python -m experiments.policy_replay headroom-audit`是新workload进入策略设计前的廉价筛选器：输入
-一份已验证access stream/manifest和唯一CPU容量，输出`saver.analysis-policy-headroom.v1`紧凑JSON。
-它独立滚动LRU、严格`max(64,4*n)`物理窗口Belady和full-resident Belady，不生成decision trace、
+一份已验证access stream/manifest和唯一CPU容量，输出`saver.analysis-policy-headroom.v2`紧凑JSON。
+它独立滚动LRU、严格`max(64,4*n)`物理窗口ordinary Belady、同窗口prefix future control和
+full-resident Belady，不生成decision trace、
 不创建新SHA，也不把next-use、phase或scenario传给任何policy对象。未来信息只存在于analysis-only
 oracle循环；结果不能冒充可部署策略、原生命中、吞吐或有效上下文扩展。
-Belady优化的是普通next-use miss；其轨迹上的连续prefix结果是廉价headroom代理，不是连续prefix的
-数学最优上界，输出必须显式保留这一claim boundary。
+Belady优化普通next-use miss。prefix future control先淘汰无未来需求项，再优先淘汰未来复用位置更深
+的block，并以更远请求和LRU稳定打破平局；它用于暴露连续prefix可行动空间，但仍是贪心控制，不是
+连续prefix数学最优上界。输出必须显式保留这一claim boundary。
 
 交接摘要至少包括：
 
@@ -377,20 +382,27 @@ pressure必须来自上述实际occupancy、miss和replacement观测；`cold/lea
 事后解释，不能再充当资源压力。缓存满但full oracle仍只比LRU略好，或绝大多数回访只是scatter，
 都表示该workload不适合验证新在线淘汰策略，应直接换负载而不是改公式、加seed或扫参数。
 
-sql侧只负责冻结具有高到达率、工作集略大于容量、重复长prefix、多租户冷热竞争、热点迁移和突发
-概念漂移的access/manifest；策略侧只消费上述摘要，不要求sql改policy接口或提供未来标签。新trace
+workload侧负责冻结具有高到达率、工作集略大于容量、重复长prefix、多租户冷热竞争、热点迁移和突发
+概念漂移的trace/manifest；当前主线生产者为`experiments.workload_generation`，sql可按同一合同贡献
+真实场景。策略侧只消费上述摘要，不要求生产者改policy接口或提供未来标签。新trace
 先跑一次headroom audit；只有oracle空间和首缺口反馈密度足以支撑明显收益，`current-status`才可登记
 一个高压单固定点Fast。候选显著获益后才补低压LRU旁路guardrail，最后才申请原生有效上下文扩展和
 吞吐A/B。工具不内置机械Go阈值；每次冲刺在`current-status`只写一个最小值得继续的收益。相同
 access、容量和实现的已闭合摘要直接复用，不重复运行。
 
-sql侧若暂时只输出LMCache lookup-hash JSONL，可用
+外部生产者若暂时只输出LMCache lookup-hash JSONL，可用
 `python -m experiments.policy_replay headroom-audit-lmcache`直接完成同一三路筛选，避免先改正式
 trace/materializer合同。该入口只读取按`timestamp`稳定排序的请求、`chunk_size`、`prompt_tokens`
 和`chunk_hashes`；只把完整prompt chunks转为逻辑访问，记录并忽略尾部decode hashes。容量单位固定为
 逻辑block，chunk hash只作为analysis-only合成内容身份，不声称等于当前tokenizer父链ID或原生
 `OffloadKey`。因此它不能产生policy replay、native或吞吐资格；一旦进入候选/原生阶段，仍须由带
 prompt/tokenizer、arrival、model/geometry和完整manifest的正式trace重新物化。
+
+`python -m experiments.policy_replay workload-quality`读取
+`saver.policy-workload-manifest.v1`，按manifest中的共享资源容量运行上述v2 headroom，并检查trace
+顺序/SHA、namespace伪命中、replacement、非LRU行动面、victim回访、首缺口及learn/shift/recall。
+唯一校准点要求prefix future control相对LRU连续prefix至少`+5 pp`；未通过时只允许修正workload，
+不得运行策略或扫seed/rate/capacity。
 
 ## 6. 成本与指标
 

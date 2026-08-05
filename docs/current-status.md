@@ -191,6 +191,35 @@
 
 ### 当前唯一任务
 
+等待sql的旧路由已由用户明确结束。独立`policy-workload.v1`结构Fast已经完成：新增纯content
+parent-chain IR、8点固定适应性套件、lookup-hash/canonical同源物化、manifest/quality合同和
+summary-only CLI；adaptive trace v1–v3保持只读兼容，没有合并无共同祖先的`origin/sql@b7001a4`。
+headroom升级为v2，在原LRU/ordinary bounded/full之外加入严格64物理窗口的prefix future control；
+分析中发现“未来请求距离优先”会与ordinary Belady逐次等价，已纠正为无未来需求优先、再淘汰更深
+未来prefix位置，并明确它只是贪心控制而非数学上界。跨模型固定点还暴露并修复了变长block bytes下
+单victim可能释放不足的旧假设。
+
+8点一次性本地Fast生成成功，只有`multi-tenant-abrupt-recall`具有calibration角色。其trace SHA为
+`5f8ee3e95147550b1382820505a96497de6c38af1ff65daddcb951f150a085be`，48请求、16-token block、
+容量455；LRU连续prefix为0。bounded prefix future control连续prefix为`33,600 tokens /`
+`17.930328 pp`，ordinary命中增加`75,840 / 40.471311 pp`，6,517次replacement中6,512次偏离
+LRU。LRU共有11,257次replacement、10,560次victim回访和44次首缺口，learn/shift/recall首缺口
+分别14/14/16，全部预登记workload质量门通过。该结果只证明workload可辨识，不是策略或原生收益。
+
+用户本次“Implement the plan”授权的唯一逻辑Signal已经完成，没有重跑LRU，也没有修改EWMA、
+cohort、窗口、tie-break或状态上限。`ghost-chain-survival.v1`连续prefix为
+`40,320 / 21.516393%`，相对LRU增加`40,320 / +21.516393 pp`；普通命中为
+`92,800 / 49.521858%`。5,457次决策中5,453次偏离LRU，learn/shift/recall连续增益分别为
+`+22.592213 / +19.364754 / +22.592213 pp`；4个cohort、1,152项content metadata和697项Ghost均
+未触发容量淘汰，Ghost成功召回4,760次。选择墙钟P50/P95为`28,665 / 63,177 ns`，这里仍是
+`perf_counter_ns`墙钟elapsed，不是CPU time或原生性能。Signal门通过且逐字复现前期一次性结构结果，
+证明正式生成器保留了在线chain学习的可行动结构。
+
+当前没有新的性能运行Go。下一步只允许先登记`ghost-chain-survival-net-fast.v1`的同输入成本资格；
+在候选净节省严格高于LRU前，不运行其余7点、heldout、原生A/B、goodput或容量搜索。
+
+### 已完成的workload前置审计
+
 生存排序、window-local SIEVE、single-victim incoming admission、局部后代叶、已闭合链transition和
 `cache-class-signal-audit.v1`均已触发停止条件。hint审计确认现有vLLM公开`kv_transfer_params`确实可在
 external-prefix lookup前携带应用类别，无需改vLLM；但修正分析器窗口后，乐观使用analysis-only
@@ -271,7 +300,7 @@ prefix、`92,800 / 49.521858%`普通命中及三段`22.592213% / 19.364754% / 22
 指标优先级不变：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
 连续prefix命中 > 平均/P95延迟和资源。当前准入Fast仅是逻辑代理No-Go，既没有也不得声称原生收益。
 
-### 下一步
+### 暂停前旧路由（已覆盖）
 
 用户现已暂停目标。本阶段在正式Signal通过和独立policy/runner落地处收口，不继续实现或运行成本Fast、
 低压guardrail、heldout、原生A/B或goodput。`ghost-chain-survival-net-fast.v1`只保留为待恢复设计：

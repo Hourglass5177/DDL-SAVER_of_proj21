@@ -8,7 +8,7 @@ an eviction policy object.
 from __future__ import annotations
 
 import math
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,7 +24,7 @@ from .replay import (
 )
 
 
-HEADROOM_AUDIT_SCHEMA_VERSION = "saver.analysis-policy-headroom.v1"
+HEADROOM_AUDIT_SCHEMA_VERSION = "saver.analysis-policy-headroom.v2"
 LMCACHE_LOOKUP_HASH_INPUT_CONTRACT = "analysis-only.lmcache-lookup-hash.v1"
 
 
@@ -127,12 +127,32 @@ def _belady_victims(
             candidate.logical_content_id,
         )
 
-    if candidates and candidates[0].logical_bytes >= required_free_bytes:
-        return (min(candidates, key=rank).logical_content_id,)
     ranked = sorted(
         candidates,
         key=rank,
     )
+    if ranked and ranked[0].logical_bytes >= required_free_bytes:
+        return (ranked[0].logical_content_id,)
+    return _lru_victims(ranked, required_free_bytes)
+
+
+def _prefix_future_victims(
+    candidates: Sequence[_ResidentBlock],
+    required_free_bytes: int,
+    prefix_priority_by_content: Mapping[str, tuple[int, int] | None],
+) -> tuple[str, ...]:
+    """Use future request distance and prefix position inside the bounded window."""
+
+    def rank(candidate: _ResidentBlock) -> tuple[int, int, int, str]:
+        priority = prefix_priority_by_content.get(candidate.logical_content_id)
+        if priority is None:
+            return (0, 0, 0, candidate.logical_content_id)
+        request_ordinal, token_start = priority
+        return (1, -token_start, -request_ordinal, candidate.logical_content_id)
+
+    ranked = sorted(candidates, key=rank)
+    if ranked and ranked[0].logical_bytes >= required_free_bytes:
+        return (ranked[0].logical_content_id,)
     return _lru_victims(ranked, required_free_bytes)
 
 
@@ -156,6 +176,9 @@ class _AuditState:
     recalled_eviction_count: int = 0
     prefix_break_recall_count: int = 0
     scatter_recall_count: int = 0
+    recalled_evictions_by_phase: Counter[str] = field(default_factory=Counter)
+    prefix_break_recalls_by_phase: Counter[str] = field(default_factory=Counter)
+    scatter_recalls_by_phase: Counter[str] = field(default_factory=Counter)
     pending_eviction_content_ids: set[str] = field(default_factory=set)
     prefix_open_by_request: dict[str, bool] = field(default_factory=dict)
     metrics: _Metrics = field(default_factory=_Metrics)
@@ -194,6 +217,7 @@ class _AuditState:
         event: AccessEvent,
         *,
         next_use_by_content: Mapping[str, int | None],
+        prefix_priority_by_content: Mapping[str, tuple[int, int] | None],
     ) -> None:
         prefix_open = self.prefix_open_by_request.setdefault(event.request_id, True)
         existing = self.resident.get(event.logical_content_id)
@@ -203,10 +227,14 @@ class _AuditState:
         if not hit and event.logical_content_id in self.pending_eviction_content_ids:
             self.pending_eviction_content_ids.remove(event.logical_content_id)
             self.recalled_eviction_count += 1
+            phase = str(event.metadata.get("phase", "unknown"))
+            self.recalled_evictions_by_phase[phase] += 1
             if prefix_open:
                 self.prefix_break_recall_count += 1
+                self.prefix_break_recalls_by_phase[phase] += 1
             else:
                 self.scatter_recall_count += 1
+                self.scatter_recalls_by_phase[phase] += 1
         self.metrics.add(
             event,
             hit=hit,
@@ -235,15 +263,20 @@ class _AuditState:
         if required_free_bytes:
             candidates, truncated = self._candidates(event, required_free_bytes)
             lru_selected = _lru_victims(candidates, required_free_bytes)
-            selected = (
-                lru_selected
-                if self.method == "lru"
-                else _belady_victims(
+            if self.method == "lru":
+                selected = lru_selected
+            elif self.method == "bounded_prefix_future":
+                selected = _prefix_future_victims(
+                    candidates,
+                    required_free_bytes,
+                    prefix_priority_by_content,
+                )
+            else:
+                selected = _belady_victims(
                     candidates,
                     required_free_bytes,
                     next_use_by_content,
                 )
-            )
             lru_set = set(lru_selected)
             self.non_lru_decision_count += int(tuple(selected) != lru_selected)
             self.non_lru_victim_count += sum(
@@ -332,6 +365,18 @@ class _AuditState:
                     if self.recalled_eviction_count
                     else None
                 ),
+                "by_phase": {
+                    phase: {
+                        "recalled_eviction_count": self.recalled_evictions_by_phase[
+                            phase
+                        ],
+                        "prefix_break_recall_count": self.prefix_break_recalls_by_phase[
+                            phase
+                        ],
+                        "scatter_recall_count": self.scatter_recalls_by_phase[phase],
+                    }
+                    for phase in sorted(self.recalled_evictions_by_phase)
+                },
             },
             "metrics": self.metrics.as_row(),
         }
@@ -346,6 +391,23 @@ def _next_use_after(events: Sequence[AccessEvent]) -> list[int | None]:
         )
         next_event_by_content[event.logical_content_id] = event.event_seq
     return next_use
+
+
+def _next_prefix_priority_after(
+    events: Sequence[AccessEvent],
+) -> list[tuple[int, int] | None]:
+    request_ordinals: dict[str, int] = {}
+    for event in events:
+        request_ordinals.setdefault(event.request_id, len(request_ordinals))
+    next_priority: list[tuple[int, int] | None] = [None] * len(events)
+    next_by_content: dict[str, tuple[int, int]] = {}
+    for event in reversed(events):
+        next_priority[event.event_seq] = next_by_content.get(event.logical_content_id)
+        next_by_content[event.logical_content_id] = (
+            request_ordinals[event.request_id],
+            event.token_start,
+        )
+    return next_priority
 
 
 def _segment_delta(
@@ -424,15 +486,29 @@ def _build_headroom_summary(
             )
 
     next_use = _next_use_after(events)
+    next_prefix_priority = _next_prefix_priority_after(events)
     next_use_by_content: dict[str, int | None] = {}
+    prefix_priority_by_content: dict[str, tuple[int, int] | None] = {}
     states = {
         name: _AuditState(name, capacity_bytes)
-        for name in ("lru", "bounded_belady", "full_resident_belady")
+        for name in (
+            "lru",
+            "bounded_belady",
+            "bounded_prefix_future",
+            "full_resident_belady",
+        )
     }
     for event in events:
         next_use_by_content[event.logical_content_id] = next_use[event.event_seq]
+        prefix_priority_by_content[event.logical_content_id] = next_prefix_priority[
+            event.event_seq
+        ]
         for state in states.values():
-            state.observe(event, next_use_by_content=next_use_by_content)
+            state.observe(
+                event,
+                next_use_by_content=next_use_by_content,
+                prefix_priority_by_content=prefix_priority_by_content,
+            )
 
     results = {
         "lru": states["lru"].as_row(
@@ -440,6 +516,10 @@ def _build_headroom_summary(
             replay_mode=PRODUCTION_BOUNDED,
         ),
         "bounded_belady": states["bounded_belady"].as_row(
+            uses_future_information=True,
+            replay_mode=PRODUCTION_BOUNDED,
+        ),
+        "bounded_prefix_future": states["bounded_prefix_future"].as_row(
             uses_future_information=True,
             replay_mode=PRODUCTION_BOUNDED,
         ),
@@ -462,13 +542,21 @@ def _build_headroom_summary(
         "results": results,
         "deltas_vs_lru": {
             name: _metric_deltas(lru_metrics, results[name]["metrics"])
-            for name in ("bounded_belady", "full_resident_belady")
+            for name in (
+                "bounded_belady",
+                "bounded_prefix_future",
+                "full_resident_belady",
+            )
         },
         "claim_boundary": {
             "analysis_only": True,
             "future_oracle": True,
-            "oracle_objective": "ordinary_hit_belady_next_use",
+            "oracle_objective": (
+                "ordinary_hit_belady_next_use_and_"
+                "bounded_future_request_prefix_position"
+            ),
             "continuous_prefix_mathematical_upper_bound": False,
+            "bounded_prefix_future_is_greedy_control": True,
             "oracle_passed_to_policy": False,
             "decision_trace_emitted": False,
             "native_performance": False,
@@ -524,6 +612,8 @@ def adapt_lmcache_trace(
 
     events: list[AccessEvent] = []
     ignored_non_prompt_hash_count = 0
+    logical_bytes_by_content: dict[str, int] = {}
+    observed_block_bytes: set[int] = set()
     for request_index, row in enumerate(requests):
         try:
             request_id = str(row["request_id"])
@@ -552,20 +642,46 @@ def adapt_lmcache_trace(
         ignored_non_prompt_hash_count += len(chunk_hashes) - len(prompt_hashes)
         metadata = {
             field: row[field]
-            for field in ("phase", "scenario", "tenant_id")
+            for field in (
+                "phase",
+                "scenario",
+                "tenant_id",
+                "namespace",
+                "model_route",
+                "resource_pool",
+            )
             if field in row
         }
+        try:
+            block_bytes = int(row.get("block_bytes", 1))
+        except (TypeError, ValueError) as exc:
+            raise ContractError(
+                f"LMCache trace request {request_index} has invalid block_bytes"
+            ) from exc
+        if block_bytes <= 0:
+            raise ContractError(
+                f"LMCache trace request {request_index} has invalid block_bytes"
+            )
+        observed_block_bytes.add(block_bytes)
         for chunk_index, chunk_hash in enumerate(prompt_hashes):
+            content_id = str(chunk_hash)
+            previous_bytes = logical_bytes_by_content.setdefault(
+                content_id, block_bytes
+            )
+            if previous_bytes != block_bytes:
+                raise ContractError(
+                    "one LMCache content ID changes logical block bytes"
+                )
             events.append(
                 AccessEvent(
                     event_seq=len(events),
                     request_id=request_id,
                     arrival_offset_us=request_index,
-                    logical_content_id=str(chunk_hash),
+                    logical_content_id=content_id,
                     token_start=chunk_index * chunk_size,
                     token_count=chunk_size,
                     expected_group_indices=(0,),
-                    logical_bytes=1,
+                    logical_bytes=block_bytes,
                     metadata=metadata,
                 )
             )
@@ -576,6 +692,7 @@ def adapt_lmcache_trace(
         "request_order": "stable_timestamp",
         "prompt_hash_count": len(events),
         "ignored_non_prompt_hash_count": ignored_non_prompt_hash_count,
+        "observed_logical_block_bytes": sorted(observed_block_bytes),
     }
 
 
@@ -628,6 +745,9 @@ def write_headroom_audit(
         "bounded_belady": report["deltas_vs_lru"]["bounded_belady"][
             "overall"
         ],
+        "bounded_prefix_future": report["deltas_vs_lru"][
+            "bounded_prefix_future"
+        ]["overall"],
         "full_resident_belady": report["deltas_vs_lru"][
             "full_resident_belady"
         ]["overall"],
@@ -657,6 +777,9 @@ def write_lmcache_headroom_audit(
         "bounded_belady": report["deltas_vs_lru"]["bounded_belady"][
             "overall"
         ],
+        "bounded_prefix_future": report["deltas_vs_lru"][
+            "bounded_prefix_future"
+        ]["overall"],
         "full_resident_belady": report["deltas_vs_lru"][
             "full_resident_belady"
         ]["overall"],

@@ -346,6 +346,16 @@ def _headroom_audit_lmcache(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _workload_quality(args: argparse.Namespace) -> dict[str, Any]:
+    from .workload_quality import write_workload_quality
+
+    return write_workload_quality(
+        trace_path=args.trace,
+        manifest_path=args.manifest,
+        output_path=args.output,
+    )
+
+
 def _chain_survival_signal_lmcache(args: argparse.Namespace) -> dict[str, Any]:
     from .chain_survival import write_chain_survival_signal_lmcache
 
@@ -778,6 +788,15 @@ def build_parser() -> argparse.ArgumentParser:
     headroom_lmcache.add_argument("--capacity-blocks", required=True, type=int)
     headroom_lmcache.add_argument("--output", required=True, type=_path)
     headroom_lmcache.set_defaults(handler=_headroom_audit_lmcache)
+
+    workload_quality = subparsers.add_parser(
+        "workload-quality",
+        help="qualify one policy-workload trace before policy execution",
+    )
+    workload_quality.add_argument("--trace", required=True, type=_path)
+    workload_quality.add_argument("--manifest", required=True, type=_path)
+    workload_quality.add_argument("--output", required=True, type=_path)
+    workload_quality.set_defaults(handler=_workload_quality)
 
     chain_survival = subparsers.add_parser(
         "chain-survival-signal-lmcache",
