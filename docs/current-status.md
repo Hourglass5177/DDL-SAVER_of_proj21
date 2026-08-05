@@ -68,12 +68,19 @@
 
 ### 当前唯一任务
 
-v9已按唯一canonical Fast双主门失败停止。当前唯一任务是**v10反事实反馈与proposal质量改革审计**。
+v9已按唯一canonical Fast双主门失败停止。v10只读审计也已完成：resident shadow可双向惩罚
+recency或prefix专家，并非只能把策略压回LRU；但shadow-only无法修复v9已被全trace证伪的
+`prefix_hits/(prefix_hits+scatter_hits)`纯度proposal，因此判定No-Go。当前唯一任务是**聚焦实现
+“双侧resident-shadow + 连续prefix衰减频度proposal”联合候选**：第二专家只保护多次真实、完整、
+事务提交的`prefix_hit`，按request generation衰减；低压仍硬走LRU，高压由既有fast/slow压力
+乘法权重与确定性轮转适配。公开名称仍为“Ghost引导的负熵正则乘法权重更新”。
+
 v9证明请求链时钟修复后prefix utility不再静默退化：`prefix_utility`实际选择8,546次，覆盖全部
 phase与场景，49,374个与LRU共有的decision中18,476个victim不同；但除`multi_tenant`外所有最终
-命中与LRU相同，而`multi_tenant`普通/连续反而`-512/-2,624`。下一步不再调时钟、权重、utility
-常数或Ghost容量，重点审计“实际victim Ghost recall + 未选proposal仍resident后的真实ready hit”
-双侧因果反馈，以及当前proposal本身是否必须同步改革。
+命中与LRU相同，而`multi_tenant`普通/连续反而`-512/-2,624`。v10不再调时钟、权重、utility常数
+或Ghost容量，也不复活v9纯度proposal。代码审计另发现generic multi-group最后一组可能被按剩余
+`n`截断并过早登记logical Ghost（D165）、summary路径缺少learner terminal close（D166）、v9
+ledger无法表达双侧相对loss（D167）；三项必须在聚焦实现/测试中闭合。
 
 Fast主门仍是连续prefix相对LRU至少`+0.25 pp`，且按冻结外部成本计算的净节省严格高于LRU；
 guardrail为fallback 0、P95不超过LRU `3x`、状态有界、无未来信息和`O(window)`。最终研究目标仍
@@ -169,10 +176,11 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-完成v10 resident-shadow反事实反馈的只读调用链、状态所有权、因果与隐藏状态边界审计，并明确它
-是否只能把策略压回LRU、无法创造上行；若是，必须同时提出新的连续prefix proposal，不得先实现。
-只有形成一个瓶颈、一个主指标、一个固定点、一个baseline和一个guardrail的新书面Go，才进入
-聚焦实现；当前不运行source、replay、heldout、原生A/B、goodput、容量或矩阵。
+只修改PACE learner/engine、production/replay adapters、直接身份合同和两个策略测试文件：先写
+双向shadow、同链等损失不漂移、censor/rollback、terminal close、multi-group完整性、prefix频度
+重复/衰减及生产/replay同义测试，再实现。Fast不新增独立source run；聚焦测试通过后才允许在
+clean云端checkpoint执行一次既有canonical candidate，LRU/Belady/cost全部继承且不重跑。当前
+仍不运行replay、heldout、原生A/B、goodput、容量或矩阵。
 
 ### 立即停止条件
 
@@ -189,6 +197,12 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
   access/cost/capacity/model/CPU，或生成第二遍v9 decision来绕过第一次结果；
 - 实现v10前未证明shadow状态只作反馈、不参与窗口外victim选择，或只靠更快压低prefix expert频率
   把结果收敛回LRU却没有连续prefix上行机制；
+- v10仍使用v9纯度proposal，或resident shadow参与candidate排序、扫描full resident、把
+  `scatter_hit`/miss-insert/absence当作连续prefix反事实收益；
+- selected/applied未在terminal close逐字闭合便发布Ghost/shadow，或multi-group partial物理删除
+  提前发布logical反馈；
+- 同一chain两expert等损失仍改变相对权重，或shadow未经任何实际淘汰censor便跨重插入产生陈旧
+  `prefix_hit`反馈；
 - ledger打开后改变冻结v4 decision semantic、选择计时边界或policy持久状态超过`O(1)`；
 - ledger行含request ID、phase/scenario、未来长度，或汇总不能闭合tracker真实计数；
 - v4三态依赖未来request length、raw request ID、phase/scenario，或把unknown伪装成false；

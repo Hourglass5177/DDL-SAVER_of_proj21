@@ -9,8 +9,9 @@
 prefix-role utility按逻辑块event衰减，在长请求中进入eviction窗口前即归零；D159/D160分别记录
 算法时标缺陷与测试证据缺口。v9改为finish-only request-chain generation时钟后信号实际生效，
 但唯一canonical连续prefix低LRU`2,624 / -0.133464 pp`，净节省低`5.677971 s`，已Fast No-Go。
-下一步只审计双侧因果反事实反馈与proposal质量；纯LRU、bounded Belady和action cost继续由只读
-authority继承，Candidate、heldout与vLLM原生策略A/B均未运行。
+v10只读审计已判定shadow-only不能修复失败proposal；下一步只实现“双侧resident-shadow + 连续
+prefix衰减频度proposal”的联合候选。纯LRU、bounded Belady和action cost继续由只读authority
+继承，Candidate、heldout与vLLM原生策略A/B均未运行。
 
 ## 当前详细报告
 
@@ -29,7 +30,7 @@ authority继承，Candidate、heldout与vLLM原生策略A/B均未运行。
 | [Ghost-PACE策略改革实现与Fast审计](2026-08-04-ghost-pace-implementation-and-contract-audit.md) | v1 No-Go证据、v2反馈编译Prefix-Frontier实现、事务/证据缺陷、WSL/云端/模型身份分层和分级计划 | v2聚焦`16 passed`且同机source较v1显著降本；仍只作诊断，下一步为新commit canonical Fast |
 | [Ghost-PACE v2 Fast与Frontier修复审计](2026-08-05-ghost-pace-v2-fast-and-frontier-repair.md) | v2 canonical No-Go、action cost与环境身份、请求级根因、D75–D86和v3单点Go | v2连续prefix`-992`且净节省低LRU `5.039932s`；只授权长上下文frontier尺度修复 |
 | [Ghost-PACE v3/v4/v5 Fast与链价值审计](2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md) | v3/v4/v5 canonical No-Go、D87–D136、冻结LRU继承、Prefix-Break、feedback ledger、PCCL实现/裁决及v6责任混合设计入口 | v5连续prefix低于LRU且净节省双败；v6仅设计审计，未运行heldout/native A/B |
-| [Ghost-PACE v6–v9改革、实现与Fast审计](2026-08-05-ghost-pace-v6-policy-reform-audit.md) | 调用链/状态所有权、历史方案、前沿研究、v6 Fast、v7 source No-Go、v8/v9 Fast、D137–D164 | v9信号已生效但只在multi-tenant产生负收益；Fast No-Go，下一步审计反事实反馈/proposal |
+| [Ghost-PACE v6–v10改革、实现与审计](2026-08-05-ghost-pace-v6-policy-reform-audit.md) | 调用链/状态所有权、历史方案、前沿研究、v6 Fast、v7 source No-Go、v8/v9 Fast、v10双侧反事实与prefix频度计划、D137–D167 | v9 Fast No-Go；v10只解锁聚焦实现，不解锁任何性能运行 |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则

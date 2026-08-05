@@ -820,3 +820,197 @@ proposal分歧时，未选专家提出但仍resident的alternative key若随后�
 opaque request generation事务中为未选专家提供counterfactual loss；alternative先被真实evict或
 有界过期则censor。该shadow状态只能反馈，不能作为窗口外victim输入。审计必须先回答这是否只会
 更快压低失败expert、把结果收敛回LRU而没有上行；若是，v10必须同时改革proposal，不能先实现。
+
+## 19. v10双侧反事实与连续prefix频度改革审计
+
+本节只记录代码/合同/论文审计与实施计划；没有修改源码，没有运行source、replay、heldout、原生
+A/B、goodput、容量搜索或矩阵。Git在审计开始时为clean
+`gzy=origin/gzy=af1780adf11fec05978245de1a6cb082ca64ac18`。上一只读reader长时间无返回后被
+终止，没有形成可采信结论；以下结论由主Agent针对性核查生产、replay和learner挂接点得到。
+
+### 19.1 调用链、状态所有权与可插入边界
+
+生产路径当前为：
+
+```text
+SAVERAdvisoryCachePolicy.evict
+  -> coordinator.rank_eviction_candidates（只给max(64, 4*n) LRU窗口）
+  -> PACEEvictionEngine.select_*（形成两个proposal和pending projection）
+  -> manager真实删除每个physical key
+  -> coordinator.record_eviction -> engine.record_eviction（当前逐key提交Ghost）
+  -> coordinator.record_eviction_decision_closed（当前仅diagnostic记录闭合）
+
+observe_lookup（删除/恢复前观测CPU resident与连续prefix结果）
+  -> record_ready/touch（完整logical KV groups真正ready）
+  -> stage_access_role + on_access
+  -> finish_request -> finish_feedback_chain（干净opaque generation才更新）
+```
+
+replay路径为：
+
+```text
+policy.on_access
+  -> select_victims -> replay删除resident
+  -> on_feedback(evict, logical_applied)
+  -> on_feedback(hit|miss_insert, access_role, prefix_break_recall)
+  -> finish_chain(commit_allowed)
+```
+
+因此状态所有权应保持如下：
+
+| 状态 | owner | v10允许的用途 |
+|---|---|---|
+| resident/LRU顺序、ref/protected、真实删除 | vLLM/回放数据层 | 唯一事实来源；策略不能修改或全表扫描 |
+| 两个proposal、selected、applied集合 | PACE pending decision | 只活到terminal close；未完整应用、fallback或新decision均丢弃 |
+| evicted Ghost | PACE，最多512项 | selected-exclusive真实删除后的延迟实际损失 |
+| resident shadow | PACE，新有界反馈表 | alternative-exclusive仍resident后的延迟反事实损失；绝不参与victim选择 |
+| prefix复用频度 | PACE有界key摘要 | 只由完整ready、干净finish的`prefix_hit`增加；候选只读取自己的编译tier |
+| 双专家fast/slow pressure权重 | PACE常数状态 | 干净chain finish后以相对损失更新 |
+| prefix-break/request generation | coordinator/replay tracker | 事务边界和衰减时钟；不是request ID、phase或未来长度 |
+
+生产已经能在lookup边界判断CPU miss，并在ready边界给出`prefix_hit/scatter_hit/unknown`。所以
+resident shadow只有在后续真实ready且`access_role=prefix_hit`时才构成“若按alternative淘汰，本
+请求会在此处丢失连续prefix”的证据；`scatter_hit`表示实际连续prefix已经在更早处断开，不能再
+冒充连续收益。恢复后重新插入也不会产生`prefix_hit`，前提是任何真实淘汰都先censor旧shadow。
+
+### 19.2 shadow不是单向压回LRU，但shadow-only仍为No-Go
+
+双侧责任是对称的：
+
+- 实际选recency淘汰A、prefix专家原本想淘汰B；B仍resident后若成为真实`prefix_hit`，说明
+  prefix方案会造成反事实首断点，惩罚prefix专家；
+- 实际选prefix淘汰B、recency原本想淘汰A；A仍resident后若成为真实`prefix_hit`，说明LRU方案
+  会造成反事实首断点，惩罚recency专家，权重可继续向prefix方案移动；
+- 实际exclusive victim后来成为`prefix_break=true` Ghost recall，仍惩罚selected expert；
+- 两个分支在同一请求中都被证明会断prefix时，损失向量相同，不应借归一化/share把权重偷推回
+  prior；两边都无证据时继续censor，不把absence当reward。
+
+所以resident shadow在机制上能够支持上行，不只是让失败的prefix专家更快退回LRU。但**只给v9
+加shadow仍判定No-Go**：v9已有8,524次prefix proposal相对LRU改变victim，却在任何phase/场景都
+没有正收益分段，说明旧`prefix_hits/(prefix_hits+scatter_hits)`纯度proposal本身没有已知上行。
+反馈更快只能更快辨认这个失败专家，不能把失败proposal变成好proposal。
+
+这里的证据属于“删失的一步反事实”，不是完整shadow cache、无偏IPS bandit反馈或未来oracle。
+它只证明某个alternative-exclusive key在仍resident期间发生了真实prefix hit；alternative先被
+任何路径真实淘汰、记录被覆盖/容量淘汰、超龄、几何不完整、chain rollback或unknown时一律
+censor。
+
+### 19.3 推荐的联合改革：连续prefix衰减频度专家
+
+v10只值得以一个联合候选进入实现：保留`recency`专家，把v9的`prefix_utility`替换为
+`prefix_frequency`专家，并同时加入双侧反事实损失。公开总名称仍是**“Ghost引导的负熵正则
+乘法权重更新”**；它不是完整FTRL-Proximal，也不声称复制LeCaR、TinyLFU或LHD。
+
+`prefix_frequency`只使用过去已提交的完整ready结果：每个logical key保存0–15饱和的
+`prefix_hit`次数和finish-generation epoch；沿用64个完成请求链半衰期和最多4次bit-shift惰性
+衰减。proposal在同一LRU窗口内优先淘汰衰减prefix频度最低的完整逻辑块，同频按LRU稳定顺序；
+常见单group、`n=1`仍单扫64项。它与v9的关键区别是：
+
+- v9学习“prefix命中占全部命中的纯度”，一次prefix hit且无scatter就可能获得很高保护；
+- v10学习“实际创造连续prefix命中的重复强度”，十次prefix hit即使伴随scatter也不会被归一化
+  抹平；一次性纯prefix不会长期等价于高频共享prefix；
+- request-generation衰减、pressure fast reset和Ghost/shadow regret共同清理过期高频项，避免
+  无衰减LFU式永久hoarding；
+- 低压`pressure<=0.20`仍硬选recency；高压且proposal分歧时才由已有确定性加权轮转选择，因此
+  资源宽松时贴近LRU，压力越高越能使用学到的共享prefix复用结构。
+
+不在v10加入第三专家、request类别、tenant、phase、未来长度、parent resident、next-use模型、
+Count-Min Sketch、动态窗口或异步训练。若这个最小联合候选仍失败，停止继续做v11常数微调，转向
+单独的group-level因果特征路线审计。
+
+### 19.4 反馈事务与状态预算
+
+v10需要把当前“逐physical key立即登记Ghost”改为terminal decision close后统一提交：每次
+`record_eviction`只登记实际applied key并censor它命中的旧shadow；只有
+`selected==applied`、无fallback且完整logical geometry闭合时，才同时发布selected-exclusive
+Ghost和alternative-exclusive resident shadow。summary模式也必须执行同一terminal hook，不能
+依赖当前只在diagnostic生效的日志分支。
+
+每个shadow记录只含logical key、被反事实惩罚的expert、decision pressure、observation step和
+episode generation。相同key新记录覆盖旧记录并显式计censor；真实淘汰、一次有效ready access、
+容量overflow或超龄都会消费/删除。snapshot只暴露count、cap、censor原因计数和identifier-free
+fingerprint；native重建若无法携带完整有状态表，继续fail closed，不能伪造空表。
+
+chain ledger改为两专家的有界loss向量，而不是把shadow硬塞进v9的“最多一个true recall”结构：
+
+- slow loss保留所有仍有效证据；fast loss只保留当前高压episode的证据；
+- 同一expert同一chain只保留首个/最强有界证据，不因多个后续块重复惩罚；
+- finish时分别减去该向量的共同最小loss，只更新相对regret；`[1,1]`和`[0,0]`均不改变权重；
+- rollback、unknown、partial geometry或capacity abort整链不提交；
+- 不把shadow hit记作物理cache miss、Ghost recall或命中收益，它只是learner反馈。
+
+复杂度硬预算：
+
+| 项目 | 上限/复杂度 |
+|---|---|
+| candidate window | `max(64, 4*n)` physical keys；select `O(window)` |
+| common `n=1` proposal | 单扫，无逐候选dict/wrapper/rank map |
+| prefix frequency | 沿用最多65,536 exact key摘要；每ready/lookup摊销`O(1)` |
+| evicted Ghost | 最多512项，摊销`O(1)` |
+| resident shadow | 新增最多512项，摊销`O(1)`；不得用于selection |
+| chain loss | 最多4096 generation、每generation两个expert常数统计 |
+| learner/pressure/selector | `O(1)`；17个编译pressure bins只在feedback后重建 |
+
+### 19.5 前沿方案适配判断
+
+| 技术 | 可继承点 | 不可直接照搬/风险 |
+|---|---|---|
+| [LeCaR](https://www.usenix.org/system/files/conference/protected-files/hotstorage18/hotstorage18-paper-vietri.pdf) | LRU与频度专家、延迟regret、低缓存比例下优势扩大的目标行为 | 原版LRU/LFU与随机选择不直接优化连续prefix；v10保持确定性pressure mixer并加入事务/双侧删失反馈 |
+| [CACHEUS](https://www.usenix.org/conference/fast21/presentation/rodriguez) | workload drift下互补专家和scan/churn意识 | 当前没有第三专家互补证据；多专家会放大Python与状态成本 |
+| [GL-Cache](https://www.usenix.org/conference/fast23/presentation/yang-juncheng) | 明确指出simple-expert受专家质量和delayed reward限制；group信号可缓解稀疏 | 全量group clustering/训练超出本轮合同；若v10失败才作为下一独立方向 |
+| [LHD](https://www.usenix.org/conference/nsdi18/presentation/beckmann) | 在线条件概率与hit-density提醒目标应是收益而非单一recency | 当前固定块和连续prefix不是通用Web object hit；不把prefix频度冒称LHD density |
+| [TinyLFU](https://arxiv.org/abs/1512.00727) | 近期频度与衰减有助于抗一次性对象 | TinyLFU是admission；本轮只改victim proposal，不能偷改CPU/SSD准入 |
+| [SIEVE](https://www.usenix.org/conference/nsdi24/presentation/zhang-yazhuo) | 简单、scan-resistant、命中热路径低成本 | hand/visited语义需要自己的resident队列；硬塞进64块LRU窗口不再是原算法 |
+| [Learning-augmented LRU/LCR](https://arxiv.org/abs/2509.20979)与[Guard](https://arxiv.org/abs/2507.16242) | 用LRU作错误预测的安全底座、在线误差决定信任度、低额外开销 | DDL-SAVER没有next-use predictor，不能继承其1-consistency/robustness定理或论文性能数字 |
+| [LAH](https://www.usenix.org/conference/osdi26/presentation/xia) | 学习低维heuristic参数、把重学习移出热数据面 | 本轮禁止新增异步数据面/外部模型；只继承“学习小控制量”而非实现 |
+| [KVCache in the Wild](https://www.usenix.org/conference/atc25/presentation/wang-jiahao) | KV复用高度倾斜、策略在受限容量更重要，支持压力下高频prefix保护假设 | 其request category/UID等信号在本合同中不可见，不能用tenant/场景标签复制 |
+| [LRB](https://www.usenix.org/conference/nsdi20/presentation/song) | lightweight inference、受限内存、Belady边界适合作oracle分析 | 需要未来标签/训练；当前next-use只允许oracle侧，不进入在线policy |
+| [CAKE](https://proceedings.iclr.cc/paper_files/paper/2025/file/dfae940651f3e690a12e19c874edad7c-Paper-Conference.pdf) | KV收益应按真实模型结构和目标评估 | 它做层内/序列内KV eviction，DDL-SAVER做跨请求完整逻辑prefix块替换，动作边界不同 |
+
+### 19.6 Fast -> Candidate -> Release实施计划
+
+**Fast实现面**严格限于：
+
+- `src/saver/scoring/pace_learner.py`
+- `src/saver/engine/pace_eviction.py`
+- `src/integration/vllm/offloading/policy.py`
+- `experiments/policy_replay/policies.py`
+- 必要的factory/CLI/native snapshot身份与直接contracts/evaluation身份
+- `tests/test_saver/test_core_executor_and_policy.py`
+- `tests/test_saver/test_core_learning_and_runner.py`
+- 直接策略合同、analysis与current status
+
+不修改SSD、payload、allocator、ref、promotion、async、manager生命周期语义或vLLM源码。先写聚焦
+测试再实现，测试矩阵只覆盖：双向shadow责任、actual Ghost责任、同链两边都错不漂移、scatter/
+unknown/rollback censor、alternative后续真实淘汰、覆盖/512 overflow、fallback/partial apply、
+multi-group完整闭合、prefix频度重复/衰减、低压LRU/高压分歧、生产/replay同义、snapshot
+fail-closed。另补`n`不能由完整logical groups精确组成时fail closed的反例。
+
+为提效，不先增加第二个source microbenchmark，也不重跑LRU/Belady/cost。聚焦测试通过后，只在
+clean云端checkpoint上执行**一次**既有canonical calibration candidate：同Qwen3-4B、access SHA、
+`1,073,479,680 bytes/455 blocks`、`logical_production_bounded`、CPU0、geometry和冻结外部cost；
+LRU直接继承`97d063b6...33f8` authority。
+
+Fast主要资格仍同时为：连续prefix相对LRU至少`+0.25 pp`，且冻结成本公式的
+`net_prefix_saved`严格高于LRU。guardrail为fallback 0、decision total-wall P95不超过LRU `3x`、
+状态有界、无未来信息、选择`O(window)`和生产/replay同义。任一双门失败立即No-Go，不repeat、
+不追加seed/rate/8192、不换容量，也不因1–3x内速度退化单独否决显著主收益。
+
+**Candidate**仅在Fast双门通过后：只重复candidate固定点，LRU仍不重跑；聚焦失败路径仍通过后
+才运行一次预登记heldout。heldout也必须同时严格提高连续prefix和净节省，才允许申请原生A/B。
+
+**Release**仅在heldout通过并另获Go后：同trace/arrival/resource/model/geometry/
+`--workload-gpu-blocks`做原生LRU A/B，指标依次为有效上下文扩展倍数、sustainable request/token
+goodput与吞吐、物理连续prefix/token hit、TTFT/E2E/平均访问延迟。前两项必须严格提高且物理
+连续prefix不得回退；逻辑replay与cost proxy不得冒充原生结论。
+
+### 19.7 新发现的代码/测试缺口与裁决
+
+| ID | 缺陷 | 影响与处置 |
+|---|---|---|
+| D165 | 通用`_select_two_proposals`在最后一个logical group大于剩余`n`时用`min(remaining, group_size)`截取physical keys，而`record_eviction`在首个physical删除后即可登记logical Ghost | 当前canonical单group不受影响；v10实现前必须让无法由完整logical groups精确组成的proposal fail closed，并补非整除反例，禁止partial logical Ghost/shadow |
+| D166 | 生产terminal `record_eviction_decision_closed`当前在summary模式直接返回，learner只有逐key`record_eviction`，没有可供双方案原子提交的非diagnostic闭合hook | v10不能在逐key路径提前创建shadow；应先执行engine finalize，再把diagnostic日志作为可选旁路 |
+| D167 | v9 chain ledger将第二个`true`标为整链invalid，且只提交actual true mass；直接把resident shadow送入现结构会丢弃合法双侧证据，`[1,1]`还可能通过share产生无信息漂移 | v10改为两expert相对loss事务；相同loss不更新，unknown/rollback仍整链abort |
+
+审计裁决：**shadow-only No-Go；“双侧resident-shadow + 连续prefix衰减频度proposal”获得实现
+Go，但尚未实现，也未获得任何性能、heldout或原生执行授权。**
