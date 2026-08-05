@@ -542,25 +542,37 @@ def reconstruct_eviction_context(
     capacity_bytes: int,
     replay_mode: str,
     decision_seq: int,
+    allow_mixed_logical_bytes: bool = False,
 ) -> tuple[EvictionContext, list[_ResidentBlock]]:
     """Build the one canonical access-derived eviction context."""
     all_residents = list(resident.values())
-    _minimum_victim_count(all_residents, required_free_bytes)
+    minimum_logical_victims = _minimum_victim_count(
+        all_residents, required_free_bytes
+    )
     group_count = len(event.expected_group_indices)
     row_bytes = event.logical_bytes // group_count
     if row_bytes * group_count != event.logical_bytes:
         raise ReplayError(
             "logical block bytes are not divisible by frozen KV-group count"
         )
-    if any(
+    geometry_mismatch = any(
         len(block.expected_group_indices) != group_count
-        or block.logical_bytes != row_bytes * group_count
+        or block.logical_bytes % group_count != 0
+        or (
+            not allow_mixed_logical_bytes
+            and block.logical_bytes != row_bytes * group_count
+        )
         for block in all_residents
-    ):
+    )
+    if geometry_mismatch:
         raise ReplayError(
             "candidate-window replay requires one frozen complete KV-group geometry"
         )
-    requested_physical_victims = math.ceil(required_free_bytes / row_bytes)
+    requested_physical_victims = (
+        minimum_logical_victims * group_count
+        if allow_mixed_logical_bytes
+        else math.ceil(required_free_bytes / row_bytes)
+    )
     if replay_mode == FULL_RESIDENT:
         window = all_residents
         truncated = False

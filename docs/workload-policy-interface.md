@@ -166,8 +166,10 @@ sql侧不应只交付一条多租户漂移trace。多租户`A/B → C/D → A/B`
   content identity、当前候选、压力和已完成反馈。
 - 必须明确A/B是否真实竞争同一CPU/SSD预算。若当前部署是一进程一模型且缓存完全隔离，单实例
   replacement replay不能冒充跨模型竞争；该场景应留到多实例共享预算的原生编排。
-- 当前canonical replay冻结单一KV geometry。不同模型block字节数或KV-group不同，早期应按geometry
-  分开做逻辑筛选；除非生产系统真实共享并按bytes裁决，否则不要为了混合trace放宽现有合同。
+- 当前canonical production replay仍冻结单一KV geometry。analysis-only chain-survival runner允许在
+  KV-group数相同且workload显式声明共享byte pool时比较不同模型block bytes，窗口仍按物理块数有界、
+  释放量按bytes核对；这不自动放宽生产或原生合同。不同KV-group或没有真实共享池时仍按geometry
+  分开筛选。
 - 重点报告分模型连续prefix、切回首请求恢复量、switch后的适应请求数、namespace间有价值驱逐、
   有效上下文扩展和总体/分模型吞吐。
 

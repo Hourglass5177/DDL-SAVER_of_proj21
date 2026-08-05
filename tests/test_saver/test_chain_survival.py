@@ -15,6 +15,14 @@ from experiments.policy_replay.contracts import ContractError
 from experiments.policy_replay.headroom_audit import (
     build_lmcache_headroom_audit,
 )
+from experiments.policy_replay.workload_quality import build_workload_quality
+from experiments.workload_generation.materialize import (
+    build_manifest,
+    materialize_lookup_rows,
+)
+from experiments.workload_generation.scenarios import (
+    build_policy_workload_suite,
+)
 from experiments.policy_replay.policies import GhostPACEPolicy, create_policy
 from experiments.policy_replay.replay import (
     PRODUCTION_BOUNDED,
@@ -186,6 +194,30 @@ def test_low_pressure_is_hard_lru():
 
     assert decision.logical_content_ids == ("lru-first",)
     assert decision.reason == "chain_survival_low_pressure_hard_lru"
+
+
+def test_high_pressure_mixed_bytes_selects_one_sufficient_victim():
+    policy = GhostChainSurvivalPolicy()
+    candidates = (
+        ResidentCandidate("small", 1, 16, (0,), 0, 1),
+        ResidentCandidate("large", 2, 16, (0,), 1, 1),
+    )
+    base = _context(("small", "large"), pressure=1.0, required=2)
+    context = EvictionContext(
+        decision_seq=base.decision_seq,
+        event_seq=base.event_seq,
+        required_free_bytes=base.required_free_bytes,
+        capacity_bytes=base.capacity_bytes,
+        replay_mode=base.replay_mode,
+        resident_set_hash=base.resident_set_hash,
+        candidates=candidates,
+        candidate_window_truncated=base.candidate_window_truncated,
+        pressure_snapshot=base.pressure_snapshot,
+    )
+
+    decision = policy.select_victims(context)
+
+    assert decision.logical_content_ids == ("large",)
 
 
 def test_selection_orders_by_heat_then_depth_then_original_lru():
@@ -415,3 +447,23 @@ def test_net_fast_rejects_mismatched_cost_block_tokens():
             _cost_profile(block_tokens=32),
             cost_profile_sha256="e" * 64,
         )
+
+
+def test_chain_signal_supports_model_namespaces_with_mixed_block_bytes():
+    point = next(
+        point
+        for point in build_policy_workload_suite().points
+        if point.point_id == "agent-model-switch"
+    )
+    rows = materialize_lookup_rows(point)
+    quality = build_workload_quality(rows, build_manifest(point, rows))
+
+    report = build_chain_survival_signal_lmcache(
+        rows,
+        capacity_blocks=point.resource_pool.capacity_bytes,
+        baseline_headroom=quality,
+    )
+
+    assert report["input"]["observed_logical_block_bytes"] == [1, 2]
+    assert report["candidate"]["decision_count"] > 0
+    assert report["candidate"]["fallback_count"] == 0

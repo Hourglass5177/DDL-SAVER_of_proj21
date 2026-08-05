@@ -333,7 +333,19 @@ class GhostChainSurvivalPolicy:
                 return 0.0, 1
             return self._heat(metadata.cohort_id, generation), -metadata.position
 
-        selected = min(context.candidates, key=rank)
+        single_victim_candidates = tuple(
+            candidate
+            for candidate in context.candidates
+            if candidate.logical_bytes >= context.required_free_bytes
+        )
+        if not single_victim_candidates:
+            return VictimDecision(
+                self._select_enough(
+                    context.candidates, context.required_free_bytes
+                ),
+                reason="chain_survival_multi_victim_hard_lru",
+            )
+        selected = min(single_victim_candidates, key=rank)
         return VictimDecision(
             (selected.logical_content_id,),
             reason="lowest_chain_heat_then_deepest_position_then_lru",
@@ -689,6 +701,7 @@ def run_chain_survival_signal(
                 capacity_bytes=capacity_blocks,
                 replay_mode=PRODUCTION_BOUNDED,
                 decision_seq=decision_count,
+                allow_mixed_logical_bytes=True,
             )
             lru_started_ns = time.perf_counter_ns()
             lru_selected = _lru_fallback(
