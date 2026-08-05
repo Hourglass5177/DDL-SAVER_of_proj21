@@ -82,13 +82,22 @@
   一次批量。云端项目Python compileall通过，本地与云端显式git diff check通过。测试只在从
   `239261a`创建的隔离worktree运行，云端原有脏主仓库未改动；没有运行source benchmark、
   canonical replay、heldout、原生A/B、goodput、容量或矩阵，也没有重跑LRU/Belady/cost。
+- v10已形成并推送clean checkpoint
+  `92e8d179787b68d9c7f5e9ba60a488d928a7ebaf`，且唯一canonical Fast已经完成。相对冻结LRU，
+  普通命中`-512`，连续prefix `-2,624 / -0.133464 pp`；冻结外部成本代理净节省仅
+  `1.679260 s`，低LRU `15.094776 s`。decision total-wall P95为LRU的`1.237308x`且fallback 0，
+  所以失败来自信号/目标质量而非速度。prefix-frequency实际选择8,837次并覆盖全部phase/场景，
+  与LRU共有event中8,816次选择不同victim；v10相对v9也改变1,881次选择，但overall及全部
+  phase/scenario普通与连续命中均逐字等于v9。v10据双主门冻结为Fast No-Go，不repeat、不进入
+  heldout、原生A/B、goodput、容量或矩阵。
 
 ### 当前唯一任务
 
-v9已冻结，v10实现与Fast正确性门已通过。当前唯一任务是把上述源码、直接合同、聚焦测试和本次
-状态/analysis形成clean checkpoint；随后只在云端新建、绑定该checkpoint的干净worktree执行
-**一次**既有canonical calibration candidate。纯LRU、Belady和cost profile全部继承，绝不重跑。
-公开名称固定为“Ghost引导的负熵正则乘法权重更新”，不把它夸大成完整FTRL-Proximal。
+v9/v10均已冻结。当前唯一任务退回**只读的group-level因果特征路线审计**：解释为什么纯度与
+绝对prefix频度在高压窗口内大量改变victim，却没有任何正收益phase/场景；只允许研究已经观测且
+能预测未来连续prefix复用的group/chain信号，以及如何继续保留Ghost引导的在线适应。审计形成
+新的可证伪proposal和复杂度预算前，不实现v11、不调权重/半衰期/Ghost或shadow容量。公开名称
+固定为“Ghost引导的负熵正则乘法权重更新”，不把它夸大成完整FTRL-Proximal。
 
 v9证明请求链时钟修复后prefix utility不再静默退化：`prefix_utility`实际选择8,546次，覆盖全部
 phase与场景，49,374个与LRU共有的decision中18,476个victim不同；但除`multi_tenant`外所有最终
@@ -104,10 +113,13 @@ guardrail为fallback 0、P95不超过LRU `3x`、状态有界、无未来信息�
 
 纯LRU未修改，v9 carry-forward authority SHA为`97d063b6...33f8`；v9 Fast adjudication、route
 audit与目录manifest SHA分别为`57e735c9...d06`、`1c33f930...90a7`和`fcc737a3...07f5`。
-当前v10 `src+experiments` diff SHA为
+v10 checkpoint前`src+experiments` diff SHA为
 `5b6c9a60e2fa0482b1ce2614c6d2c229542320d20ce59520af90be566e300f6a`；含三份聚焦测试的实现
 diff SHA为`aeecf7e17ecbc74b4767711ac59783f3c296d1498bfe191fc92c1211609f4134`。不自动授权Candidate、
-heldout或原生A/B。
+heldout或原生A/B。v10 Fast decision、summary、run manifest、evaluation、route audit、
+adjudication、command evidence和目录manifest SHA分别为`88acc96f...80d`、`a6e13ea5...0d6`、
+`4e1ad041...781`、`0b00e023...6af`、`847bf5ba...f05`、`a4c4aa66...e0a`、
+`eda394ff...cbf`和`a9b101c2...1bd`。
 
 ### 已冻结实现与环境证据
 
@@ -194,11 +206,11 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-核对完整diff、更新v10 implementation analysis、以conventional commit形成并推送clean
-checkpoint；再在云端从该精确commit创建新worktree，绑定冻结access/geometry/capacity/model/
-CPU/cost执行唯一canonical candidate。先只生成candidate replay、summary、manifest和Fast
-adjudication；若连续prefix未达到`+0.25 pp`或冻结成本净节省不严格高于LRU，立即No-Go并停止。
-当前仍不运行heldout、原生A/B、goodput、容量或矩阵。
+只读对账v7–v10 route、prefix-break/Ghost/shadow责任和cold/learn/shift/adapt/recall、六类场景，
+筛出能在**当前64块窗口和过去观测**内预测下一段连续prefix复用的最小group/chain特征。每个方向
+先写因果含义、可观测边界、状态上限、`O(window)`成本、最便宜证伪和禁止照搬部分；没有明确
+上行机制与预设门槛就直接No-Go。当前不修改代码，不运行replay、heldout、原生A/B、goodput、
+容量或矩阵，也不重跑LRU/Belady/cost。
 
 ### 立即停止条件
 
@@ -213,6 +225,8 @@ adjudication；若连续prefix未达到`+0.25 pp`或冻结成本净节省不严�
 - 重跑已经通过的v8 source/canonical，或重跑未修改的LRU/Belady/cost；
 - 重跑已经通过的v9 source，或canonical身份未绑定clean v9 checkpoint、冻结
   access/cost/capacity/model/CPU，或生成第二遍v9 decision来绕过第一次结果；
+- 重跑v10 canonical，或用repeat、seed/rate/8192、换容量、heldout/native/goodput绕过v10双主门
+  No-Go；
 - 实现v10前未证明shadow状态只作反馈、不参与窗口外victim选择，或只靠更快压低prefix expert频率
   把结果收敛回LRU却没有连续prefix上行机制；
 - v10仍使用v9纯度proposal，或resident shadow参与candidate排序、扫描full resident、把

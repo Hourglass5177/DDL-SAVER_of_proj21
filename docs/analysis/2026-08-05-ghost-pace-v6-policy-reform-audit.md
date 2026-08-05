@@ -1080,3 +1080,52 @@ LRU、Belady或cost。
 
 实现裁决：**v10 Fast正确性门通过，可以形成clean源码checkpoint并执行一次冻结canonical
 candidate；尚无任何性能收益结论，也不授权Candidate repeat、heldout或原生A/B。**
+
+### 20.3 唯一canonical Fast结果与停止裁决
+
+v10形成并推送clean checkpoint
+`92e8d179787b68d9c7f5e9ba60a488d928a7ebaf`。云端从该精确commit创建clean detached worktree
+`/root/autodl-tmp/proj21-v10-canonical-92e8d17`，唯一candidate固定CPU 0、
+`PYTHONHASHSEED=0`、容量`1073479680`、`logical_production_bounded`及access SHA
+`422ace7f...a688b`。LRU、Belady和cost均直接继承`97d063b6...33f8` authority，没有重跑。
+
+唯一Fast结果：
+
+| 指标 | 冻结LRU | Ghost-PACE v10 | 差值/裁决 |
+|---|---:|---:|---:|
+| ordinary hit tokens | `1,168,704` | `1,168,192` | `-512` |
+| continuous-prefix tokens / rate | `1,168,704 / 59.443359375%` | `1,166,080 / 59.309895833%` | `-2,624 / -0.133464 pp` |
+| decision select sum | `0.536348026 s` | `4.722655088 s` | `+4.186307062 s` |
+| decision total-wall sum | `55.131961296 s` | `70.065292745 s` | `+14.933331449 s` |
+| decision total-wall P95 | `1.295734 ms` | `1.603223 ms` | `1.237308x`，guardrail通过 |
+| 外部冻结成本净节省 | `16.774036394 s` | `1.679260013 s` | `-15.094776381 s`，主门失败 |
+| fallback | `0` | `0` | 通过 |
+
+净值沿用冻结LRU反推的`61.526269859 us/continuous token`，少`2,624`连续tokens损失
+`0.161444932 s`，额外decision total-wall损失`14.933331449 s`。这仍只是逻辑成本代理，不是原生
+上下文扩展、吞吐、TTFT/E2E或GPU性能。
+
+分段结果与v9逐字相同：cold_start、learn、adapt及agent、code_scan、cold_hot_migration、
+conversation、rag全部与LRU持平；recall与shift各连续`-1,312`、普通`-256`，合计全部落在
+multi_tenant的连续`-2,624`、普通`-512`。因此候选再次在用户最关心的高压/资源受限场景失败。
+
+route audit排除了“策略其实退化为LRU”的解释：49,413次decision中prefix-frequency选择8,837次，
+覆盖五个phase和六类场景；与LRU共有的49,374个event中19,016个selected不同，prefix-frequency
+路径有8,816次相对LRU改变victim。v10相对v9也有1,881次selected变化、1,858次candidate window
+变化，但overall、全部phase和全部scenario命中仍逐字相同。说明联合改革确实改变了路由，却没有
+提取到能预测**未来连续prefix复用**的信号；当前瓶颈仍是proposal信号质量，不是Python速度、
+fallback或在线学习适应能力是否生效。
+
+工件目录`/root/autodl-tmp/ghost-pace-v10-fast-92e8d17`已通过`sha256sum -c`。decision、summary、
+run manifest、evaluation、route audit、Fast adjudication、command evidence和目录manifest SHA
+分别为`88acc96f...80d`、`a6e13ea5...0d6`、`4e1ad041...781`、`0b00e023...6af`、
+`847bf5ba...f05`、`a4c4aa66...e0a`、`eda394ff...cbf`和`a9b101c2...1bd`。
+
+新增缺陷/瓶颈记录：
+
+| ID | 缺陷 | 影响与处置 |
+|---|---|---|
+| D173 | absolute prefix frequency与双侧shadow使v10相对v9改变1,881次选择，但所有命中分段完全相同，且相对LRU仍只在multi-tenant产生负差 | v10 Fast No-Go；禁止repeat和常数微调。下一任务只读审计group-level/chain-level因果特征，形成明确上行机制前不实现v11 |
+
+最终裁决：**Ghost-PACE v10为Fast No-Go。立即停止，不repeat、不进入heldout、原生A/B、goodput、
+容量搜索、完整消融或矩阵；LRU/Belady/cost继续不重跑。**
