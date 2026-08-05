@@ -215,8 +215,15 @@ cohort、窗口、tie-break或状态上限。`ghost-chain-survival.v1`连续pref
 `perf_counter_ns`墙钟elapsed，不是CPU time或原生性能。Signal门通过且逐字复现前期一次性结构结果，
 证明正式生成器保留了在线chain学习的可行动结构。
 
-当前没有新的性能运行Go。下一步只允许先登记`ghost-chain-survival-net-fast.v1`的同输入成本资格；
-在候选净节省严格高于LRU前，不运行其余7点、heldout、原生A/B、goodput或容量搜索。
+用户本次“提交并推送；然后直接推进下一步”现作为`ghost-chain-survival-net-fast.v1`的书面Go。
+唯一固定点保持上述trace SHA、455容量和同一未调参候选；LRU继续从quality/headroom工件carry-forward，
+运行数必须为0。主要门同时为连续prefix严格高于LRU、冻结外部成本代理下逻辑净节省严格高于LRU；
+guardrail为同窗口、非selector墙钟保持相同后的完整decision P95不超过LRU `3x`。成本authority固定为
+SHA `84ea511e4f661c73c77319826ddfc11ab1b9c56220c0a54da1f8f69d8bc3a83c`，16-token block的
+recompute/CPU-load P50为`1202.0451249554753 / 215.89800715446472 us`。它保留旧commit/context
+身份，只能称外部逻辑代理，不能冒充当前commit或原生性能。代码与聚焦测试闭合后只运行一次；任一
+主门失败立即停止本候选，全部通过也只解锁后续adaptability guardrail计划，不直接解锁heldout、
+原生A/B、goodput或容量搜索。
 
 ### 已完成的workload前置审计
 

@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import pytest
+
+from experiments.policy_replay import chain_survival_net
 from experiments.policy_replay.chain_survival import (
     CHAIN_SURVIVAL_POLICY_ID,
     GhostChainSurvivalPolicy,
     build_chain_survival_signal_lmcache,
 )
+from experiments.policy_replay.chain_survival_net import (
+    build_chain_survival_net_fast,
+)
+from experiments.policy_replay.contracts import ContractError
 from experiments.policy_replay.headroom_audit import (
     build_lmcache_headroom_audit,
 )
@@ -283,3 +290,128 @@ def test_small_lmcache_signal_uses_carry_forward_lru_and_fixed_gate():
     assert report["candidate"]["select_wall_elapsed_ns"]["measurement"] == (
         "wall_elapsed_not_cpu_time"
     )
+    assert report["candidate"]["decision_total_wall_elapsed_ns"][
+        "sample_count"
+    ] == report["candidate"]["decision_count"]
+    assert report["same_context_lru_control"]["selector_wall_elapsed_ns"][
+        "sample_count"
+    ] == report["candidate"]["decision_count"]
+
+
+def _cost_profile(block_tokens: int = 16) -> dict:
+    def action(p50: float, p95: float) -> dict:
+        return {
+            "unit": "physical_logical_block",
+            "sample_count": 5,
+            "p50_us": p50,
+            "p95_us": p95,
+        }
+
+    return {
+        "schema_version": "saver.policy-cost-profile.v2",
+        "identity": {
+            "commit": "b" * 40,
+            "model": "test-model",
+            "context": 4096,
+            "resource": {"source": "test"},
+            "block_tokens": block_tokens,
+        },
+        "samples_sha256": "c" * 64,
+        "actions": {
+            "recompute": action(1200.0, 1300.0),
+            "cpu_load": action(200.0, 250.0),
+            "ssd_load": action(2000.0, 2200.0),
+            "ssd_store": action(3000.0, 3300.0),
+        },
+    }
+
+
+def test_net_fast_uses_incremental_selector_cost_and_no_lru_replay(monkeypatch):
+    rows = [
+        {
+            "timestamp": index,
+            "request_id": f"request-{index}",
+            "chunk_size": 16,
+            "prompt_tokens": 64,
+            "chunk_hashes": ["a", "b", f"round-{index}", "tail"],
+            "phase": ("learn", "shift", "recall")[index % 3],
+            "scenario": "multi_tenant",
+        }
+        for index in range(9)
+    ]
+    baseline = build_lmcache_headroom_audit(rows, capacity_blocks=5)
+    signal = build_chain_survival_signal_lmcache(
+        rows, capacity_blocks=5, baseline_headroom=baseline
+    )
+    signal["execution"]["repository"] = {"commit": "a" * 40, "dirty": False}
+    signal["baseline"]["workload_quality_calibration_go"] = True
+    signal["baseline"]["trace_sha256"] = "d" * 64
+    signal["baseline"]["metrics"]["overall"][
+        "continuous_prefix_hit_tokens"
+    ] = 100
+    signal["candidate"]["metrics"]["overall"][
+        "continuous_prefix_hit_tokens"
+    ] = 200
+    signal["candidate"]["fallback_count"] = 0
+    signal["gates"]["signal_go"] = True
+    signal["candidate"]["select_wall_elapsed_ns"].update(
+        total_ns=1_000_000, p95_ns=100_000
+    )
+    signal["candidate"]["decision_total_wall_elapsed_ns"].update(
+        total_ns=2_000_000, p95_ns=200_000
+    )
+    signal["same_context_lru_control"]["selector_wall_elapsed_ns"].update(
+        total_ns=100_000, p95_ns=10_000
+    )
+    signal["same_context_lru_control"][
+        "comparable_decision_total_wall_elapsed_ns"
+    ].update(total_ns=1_100_000, p95_ns=100_000)
+    monkeypatch.setattr(
+        chain_survival_net,
+        "_execution_identity",
+        lambda argv: {
+            "repository": {"commit": "a" * 40, "dirty": False},
+            "environment": {"python": "test"},
+            "argv": list(argv),
+        },
+    )
+
+    report = build_chain_survival_net_fast(
+        signal,
+        _cost_profile(),
+        cost_profile_sha256="e" * 64,
+    )
+
+    comparison = report["comparison"]
+    assert comparison["lru_replay_run_count"] == 0
+    assert comparison["delta_continuous_prefix_hit_tokens"] == 100
+    assert comparison["incremental_selector_wall_us"] == 900.0
+    assert comparison["delta_logical_net_saved_us"] == 5350.0
+    assert comparison["decision_total_p95_ratio"] == 2.0
+    assert report["gates"]["net_fast_go"] is True
+    assert report["claim_boundary"]["native_performance"] is False
+
+
+def test_net_fast_rejects_mismatched_cost_block_tokens():
+    rows = [
+        {
+            "timestamp": 0,
+            "request_id": "request",
+            "chunk_size": 16,
+            "prompt_tokens": 16,
+            "chunk_hashes": ["a"],
+            "phase": "learn",
+            "scenario": "multi_tenant",
+        }
+    ]
+    baseline = build_lmcache_headroom_audit(rows, capacity_blocks=1)
+    signal = build_chain_survival_signal_lmcache(
+        rows, capacity_blocks=1, baseline_headroom=baseline
+    )
+
+    with pytest.raises(ContractError, match="block_tokens"):
+        build_chain_survival_net_fast(
+            signal,
+            _cost_profile(block_tokens=32),
+            cost_profile_sha256="e" * 64,
+        )

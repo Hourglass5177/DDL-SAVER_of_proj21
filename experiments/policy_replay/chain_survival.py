@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import platform
+import subprocess
 import time
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
@@ -501,6 +503,39 @@ def _timing_summary(samples: Sequence[int]) -> dict[str, Any]:
     }
 
 
+def _execution_identity() -> dict[str, Any]:
+    repository = Path(__file__).resolve().parents[2]
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repository,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        dirty = bool(
+            subprocess.run(
+                ["git", "status", "--porcelain"],
+                cwd=repository,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
+    except (OSError, subprocess.CalledProcessError):
+        commit = "unknown"
+        dirty = True
+    return {
+        "repository": {"commit": commit, "dirty": dirty},
+        "environment": {
+            "python": platform.python_version(),
+            "implementation": platform.python_implementation(),
+            "platform": platform.platform(),
+        },
+        "argv": [],
+    }
+
+
 def _validate_baseline_headroom(
     baseline: Mapping[str, Any],
     *,
@@ -573,6 +608,10 @@ def run_chain_survival_signal(
     """Run only the formal candidate and compare to carry-forward LRU metrics."""
     if type(capacity_blocks) is not int or capacity_blocks <= 0:
         raise ContractError("chain-survival capacity_blocks must be positive")
+    quality_wrapped = (
+        baseline_headroom.get("schema_version")
+        == WORKLOAD_QUALITY_SCHEMA_VERSION
+    )
     baseline_metrics = _validate_baseline_headroom(
         baseline_headroom,
         input_summary=input_summary,
@@ -586,6 +625,9 @@ def run_chain_survival_signal(
     non_lru_decision_count = 0
     fallback_count = 0
     select_samples: list[int] = []
+    lru_selector_samples: list[int] = []
+    decision_total_samples: list[int] = []
+    lru_comparable_total_samples: list[int] = []
     current_request_id: str | None = None
     current_generation = 0
     prefix_open = True
@@ -639,6 +681,7 @@ def run_chain_survival_signal(
             0, used_bytes + event.logical_bytes - capacity_blocks
         )
         if required_free_bytes:
+            decision_started_ns = time.perf_counter_ns()
             context, _ = reconstruct_eviction_context(
                 resident,
                 event=event,
@@ -647,12 +690,16 @@ def run_chain_survival_signal(
                 replay_mode=PRODUCTION_BOUNDED,
                 decision_seq=decision_count,
             )
+            lru_started_ns = time.perf_counter_ns()
             lru_selected = _lru_fallback(
                 context.candidates, required_free_bytes
             )
+            lru_elapsed_ns = time.perf_counter_ns() - lru_started_ns
+            lru_selector_samples.append(lru_elapsed_ns)
             started_ns = time.perf_counter_ns()
             decision = policy.select_victims(context)
-            select_samples.append(time.perf_counter_ns() - started_ns)
+            select_elapsed_ns = time.perf_counter_ns() - started_ns
+            select_samples.append(select_elapsed_ns)
             if not isinstance(decision, VictimDecision):
                 raise ReplayError("chain-survival policy did not return VictimDecision")
             selected, fallback_reason = _validated_selection(
@@ -670,6 +717,13 @@ def run_chain_survival_signal(
                     selected,
                     fallback_reason=fallback_reason,
                 )
+            )
+            decision_total_ns = (
+                time.perf_counter_ns() - decision_started_ns - lru_elapsed_ns
+            )
+            decision_total_samples.append(decision_total_ns)
+            lru_comparable_total_samples.append(
+                decision_total_ns - select_elapsed_ns + lru_elapsed_ns
             )
             decision_count += 1
 
@@ -698,6 +752,7 @@ def run_chain_survival_signal(
     return {
         "schema_version": CHAIN_SURVIVAL_SIGNAL_SCHEMA_VERSION,
         "analysis_only": True,
+        "execution": _execution_identity(),
         "identity": {
             "policy_id": CHAIN_SURVIVAL_POLICY_ID,
             "replay_mode": PRODUCTION_BOUNDED,
@@ -708,8 +763,22 @@ def run_chain_survival_signal(
             "input_contract": LMCACHE_LOOKUP_HASH_INPUT_CONTRACT,
         },
         "baseline": {
-            "source": "carry_forward_headroom_report",
+            "source": (
+                "carry_forward_workload_quality"
+                if quality_wrapped
+                else "carry_forward_headroom_report"
+            ),
             "lru_replay_run_count": 0,
+            "workload_quality_calibration_go": (
+                bool(baseline_headroom["gates"]["calibration_go"])
+                if quality_wrapped
+                else None
+            ),
+            "trace_sha256": (
+                baseline_headroom["input"].get("trace_sha256")
+                if quality_wrapped
+                else None
+            ),
             "metrics": baseline_metrics,
         },
         "candidate": {
@@ -719,7 +788,19 @@ def run_chain_survival_signal(
             "fallback_count": fallback_count,
             "metrics": candidate_metrics,
             "select_wall_elapsed_ns": _timing_summary(select_samples),
+            "decision_total_wall_elapsed_ns": _timing_summary(
+                decision_total_samples
+            ),
             "state": policy.state_summary(),
+        },
+        "same_context_lru_control": {
+            "method": "candidate_nonselector_wall_held_fixed",
+            "selector_wall_elapsed_ns": _timing_summary(
+                lru_selector_samples
+            ),
+            "comparable_decision_total_wall_elapsed_ns": _timing_summary(
+                lru_comparable_total_samples
+            ),
         },
         "deltas_vs_carry_forward_lru": deltas,
         "gates": _signal_gate(deltas),
@@ -757,12 +838,14 @@ def write_chain_survival_signal_lmcache(
     capacity_blocks: int,
     baseline_headroom_path: Path,
     output_path: Path,
+    recorded_argv: Sequence[str] = (),
 ) -> dict[str, Any]:
     report = build_chain_survival_signal_lmcache(
         load_jsonl(trace_path),
         capacity_blocks=capacity_blocks,
         baseline_headroom=load_json(baseline_headroom_path),
     )
+    report["execution"]["argv"] = list(recorded_argv)
     write_json(output_path, report)
     return {
         "output": str(output_path),

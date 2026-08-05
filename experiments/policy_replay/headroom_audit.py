@@ -614,6 +614,7 @@ def adapt_lmcache_trace(
     ignored_non_prompt_hash_count = 0
     logical_bytes_by_content: dict[str, int] = {}
     observed_block_bytes: set[int] = set()
+    observed_block_tokens: set[int] = set()
     for request_index, row in enumerate(requests):
         try:
             request_id = str(row["request_id"])
@@ -663,6 +664,7 @@ def adapt_lmcache_trace(
                 f"LMCache trace request {request_index} has invalid block_bytes"
             )
         observed_block_bytes.add(block_bytes)
+        observed_block_tokens.add(chunk_size)
         for chunk_index, chunk_hash in enumerate(prompt_hashes):
             content_id = str(chunk_hash)
             previous_bytes = logical_bytes_by_content.setdefault(
@@ -693,6 +695,7 @@ def adapt_lmcache_trace(
         "prompt_hash_count": len(events),
         "ignored_non_prompt_hash_count": ignored_non_prompt_hash_count,
         "observed_logical_block_bytes": sorted(observed_block_bytes),
+        "observed_block_tokens": sorted(observed_block_tokens),
     }
 
 

@@ -489,6 +489,30 @@ config和alpha一致。时间上的“先冻结、后heldout”仍需外部只�
 离线结果不得写成SAVER external hit、LMCache physical retrieved、GPU恢复、TTFT、吞吐、
 goodput或有效上下文扩展。物理指标只能来自原生`completed`事件。
 
+### Ghost chain-survival成本Fast
+
+`chain-survival-signal-lmcache`继续只运行候选，LRU指标从同一workload quality/headroom工件
+carry-forward，`lru_replay_run_count`固定为0。成本Fast在每个候选实际64块窗口内同步计时纯LRU
+selector，并记录候选从context构造到eviction feedback闭合的完整decision墙钟。为了得到可比较的
+完整decision guardrail，LRU control保持候选的非selector墙钟不变，只把候选selector替换为同步
+测得的LRU selector；该control不是第二次LRU resident replay。
+
+冻结旧commit的action-cost profile只能以
+`external_logical_proxy_not_native_performance`接入。它必须保持自身commit/context和原始SHA，且
+block token geometry须与Signal一致；不得改写成当前commit成本authority。相对净值只扣同步selector
+墙钟差，避免把共享context/apply回放开销单方归给候选：
+
+```text
+gross_us_per_token = (recompute.p50_us - cpu_load.p50_us) / block_tokens
+delta_gross_us = delta_continuous_prefix_hit_tokens * gross_us_per_token
+incremental_selector_us = candidate_selector_us - same_context_lru_selector_us
+delta_logical_net_us = delta_gross_us - incremental_selector_us
+```
+
+Fast仅在workload quality、Signal、clean同commit、fallback、连续prefix严格正增益、逻辑净值严格
+正增益及完整decision P95不超过LRU control `3x`全部通过时为Go。即使通过，它仍只解锁后续
+adaptability guardrail，不直接构成heldout、原生有效上下文、goodput或吞吐资格。
+
 逻辑evaluation只可给出`logical_replay_candidate_eligible`；没有原生snapshot、内容身份和
 physical completion闭环时，`native_candidate_eligible`与comparison中的
 `native_ab_qualified`必须固定为`false`。进入heldout前，calibration候选须同时达到连续

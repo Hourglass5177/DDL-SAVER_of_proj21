@@ -364,6 +364,18 @@ def _chain_survival_signal_lmcache(args: argparse.Namespace) -> dict[str, Any]:
         capacity_blocks=args.capacity_blocks,
         baseline_headroom_path=args.baseline_headroom,
         output_path=args.output,
+        recorded_argv=args.recorded_argv,
+    )
+
+
+def _chain_survival_net_fast(args: argparse.Namespace) -> dict[str, Any]:
+    from .chain_survival_net import write_chain_survival_net_fast
+
+    return write_chain_survival_net_fast(
+        signal_path=args.signal,
+        cost_profile_path=args.cost_profile,
+        output_path=args.output,
+        recorded_argv=args.recorded_argv,
     )
 
 
@@ -809,6 +821,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     chain_survival.add_argument("--output", required=True, type=_path)
     chain_survival.set_defaults(handler=_chain_survival_signal_lmcache)
+
+    chain_survival_net = subparsers.add_parser(
+        "chain-survival-net-fast",
+        help="apply the frozen external logical cost proxy to one Signal",
+    )
+    chain_survival_net.add_argument("--signal", required=True, type=_path)
+    chain_survival_net.add_argument(
+        "--cost-profile", required=True, type=_path
+    )
+    chain_survival_net.add_argument("--output", required=True, type=_path)
+    chain_survival_net.set_defaults(handler=_chain_survival_net_fast)
 
     analyze = subparsers.add_parser(
         "analyze",
