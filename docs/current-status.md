@@ -123,12 +123,20 @@
   测试迁移暴露的旧generation、`tiers`字段、旧victim断言、v11 role分歧依赖及隔离worktree
   owner传输问题已记为D183–D186；尚未运行v12 canonical Fast、heldout或原生A/B，也未重跑
   LRU/Belady/cost。
+- v12已形成并推送clean checkpoint
+  `b9ed45b3e85df87fc10fc140acb9a01cbe999a58`，并经完整Git bundle SHA
+  `ab3e57f5...a46996`传到云端，创建clean隔离worktree
+  `/root/autodl-tmp/proj21-v12-fast-b9ed45b`。候选运行数仍为0：云端重启后旧v11 run manifest
+  元数据可见，但文件内容、SCP及旧calibration目录读取均在首字节/目录块停滞；XFS仍为rw、
+  约25 GiB可用，RAID1报告`[UU]`，容器无权读取kernel buffer。本地没有同SHA access/cost副本，
+  因此没有重生成、替换或伪造冻结authority。该基准基础设施缺陷记为D187。
 
 ### 当前唯一任务
 
-v12实现和聚焦正确性已经闭合。当前唯一任务是**形成clean checkpoint后，只运行一次冻结
-canonical Fast证伪`ghost-pace.v12`**。完整请求clean finish后，每个内容只保存自身及最近4个
-已观测上游内容的有界关系；候选取自身与锚的最大精确完成时钟，淘汰最旧者并以LRU稳定tie。
+v12实现、聚焦正确性和clean checkpoint已经闭合。当前唯一任务是**恢复冻结canonical
+access/cost工件的只读可用性后，只运行一次Fast证伪`ghost-pace.v12`**。完整请求clean finish后，
+每个内容只保存自身及最近4个已观测上游内容的有界关系；候选取自身与锚的最大精确完成时钟，
+淘汰最旧者并以LRU稳定tie。
 当前pending请求、纯position、request/tenant ID、phase/scenario和未来标签均不可见；64块LRU
 窗口、`O(window)`和全部状态上限保持不变。
 
@@ -222,9 +230,10 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-本状态对v12 Fast书面Go：正确性已通过；clean checkpoint后只允许一次冻结canonical v12
-candidate，纯LRU/Belady/cost继续引用既有authority、不重跑。不再增加source粗筛、seed、rate、
-horizon或诊断矩阵。
+本状态对v12 Fast书面Go：正确性和clean checkpoint已通过；先由平台恢复旧工件读取，或取得
+SHA逐字等于既有authority的只读副本，再只允许一次冻结canonical v12 candidate。纯
+LRU/Belady/cost继续引用既有authority、不重跑。不允许重建不同manifest、猜测reviewed geometry、
+更换trace或用相同参数代替相同SHA；不再增加source粗筛、seed、rate、horizon或诊断矩阵。
 
 Fast仍需同时满足：continuous-prefix相对LRU至少`+0.25 pp`，且冻结外部成本下净节省严格高于
 LRU；fallback必须为0、decision total-wall P95不超过LRU `3x`。任一主门失败立即No-Go，不
@@ -245,6 +254,8 @@ Candidate再次通过后才可另行Go进入heldout，之后才谈原生有效�
   chain/result、Ghost/shadow超过既有硬上限；
 - v12的链锚proposal未在固定点同时提高continuous-prefix和净节省，仍继续扫`0/8/16/32/64` horizon、
   调常数、做v13式渐进修补、repeat或提前进入heldout/native/goodput；
+- D187未恢复时重生成或替换canonical access/cost、猜测reviewed geometry、绕过冻结SHA，或把
+  unreadable/N/A写成v12 No-Go；
 - v9改变v8候选集合、proposal、压力、Ghost责任或prefix-role含义，或需要request ID、
   phase/scenario、未来长度、窗口外victim状态；允许的唯一语义变化是utility改用opaque
   request-chain generation惰性衰减；

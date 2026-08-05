@@ -1358,6 +1358,7 @@ post-break召回，不等价于滚动resident演化或continuous tokens；全部
 | D184 | 一次机械测试名替换把14个`def test_...`前缀暂时破坏为`def 1v12_...` | 本地`compileall`在任何pytest/性能运行前捕获并修复；没有形成false pass、工件或性能结论。后续版本迁移只用目标patch并先做语法检查 |
 | D185 | v11测试fixture残留旧字段、旧事件序号和旧role-driven专家分歧 | 首轮失败还包括生产fixture多提交一代、`tiers`硬编码、旧victim/meta断言；长回放合同又曾依赖v11 role信号制造分歧。fixture已改为v12 `clocks`、精确generation闭合、提交后探针及“历史锚被新请求刷新”的因果分歧；最终聚焦`32 passed, 45 deselected`，总回放合同`1 passed` |
 | D186 | 使用`rsync -aR`向root创建的隔离云端worktree传3个文件时保留了本地owner，导致worktree顶层变为`coder`而`.git`仍属root | Git按dubious ownership拒绝，暂停前的最终复测未启动。源码/测试SHA与本地逐字核对后，仅用单命令`git -c safe.directory=<隔离路径>`审计；未写全局配置、未改云端脏主仓库。后续传输禁止保留owner，项目Python也始终用绝对Conda路径 |
+| D187 | 云端重启后`/root/autodl-tmp`旧calibration工件出现“元数据可见、内容/目录块读取不返回” | v11 manifest可`stat`为3814 bytes，但`head`/SCP停在首字节；旧calibration目录读取和`lsblk`也不返回。XFS仍rw且约25 GiB可用，RAID1为`[UU]`，容器无权读取kernel buffer；这不足以诊断根因，也不能证明文件损坏。v12 clean bundle/worktree已闭合，但候选运行数保持0。本地无同SHA副本，不重生成不同authority、不重跑LRU、不把N/A裁成No-Go；等待平台恢复或取得逐字同SHA只读副本 |
 
 ### 23.4 推荐v12：事务化链锚时钟
 
