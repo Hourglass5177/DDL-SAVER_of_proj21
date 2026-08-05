@@ -816,6 +816,7 @@ def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
         "pressure_episode": pace_state.get("pressure_episode"),
         "expert_selector": pace_state.get("expert_selector"),
         "chain_credit": pace_state.get("chain_credit"),
+        "prefix_utility": pace_state.get("prefix_utility"),
         "last_applied_prefix_break_feedback": pace_state.get(
             "last_applied_prefix_break_feedback"
         ),
@@ -880,62 +881,25 @@ def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
         if type(recency) is not int or not 0 <= recency <= step:
             raise ContractError("native PACE recency signal is invalid")
         last_access_step = step - recency
-        try:
-            raw_state = signals["pace_compiled_raw_state"]
-            expected_raw_fields = {
-                "token_start",
-                "token_count",
-                "access_count",
-                "reuse_count",
-                "shared_prefix_degree",
-                "dependent_count",
-                "is_complete",
-                "position_known",
-            }
-            if not isinstance(raw_state, Mapping) or set(raw_state) != (
-                expected_raw_fields
-            ):
-                raise ValueError("compiled raw state fields are invalid")
-            raw_protection = dict(raw_state)
-            outer_raw_state = {
-                "token_start": signals.get("token_start"),
-                "token_count": signals.get("token_count"),
-                "access_count": signals.get("access_count"),
-                "reuse_count": signals.get("reuse_count"),
-                "shared_prefix_degree": signals.get(
-                    "shared_prefix_degree"
-                ),
-                "dependent_count": signals.get("dependent_count"),
-                "is_complete": signals.get("is_complete"),
-                "position_known": signals.get("pace_position_known"),
-            }
-            if any(
-                type(raw_protection[name]) is not type(outer_raw_state[name])
-                or raw_protection[name] != outer_raw_state[name]
-                for name in expected_raw_fields
-            ):
-                raise ContractError(
-                    "native PACE raw candidate state does not close outer "
-                    "PolicySignals"
-                )
-            expected_compiled = engine.compile_candidate_state(raw_protection)
-        except ContractError:
-            raise
-        except (KeyError, TypeError, ValueError) as exc:
-            raise ContractError(
-                "native PACE raw candidate signals are invalid"
-            ) from exc
         captured_compiled = {
             "pace_compiled_contract": signals.get(
                 "pace_compiled_contract"
             ),
             "pace_compiled_only": signals.get("pace_compiled_only"),
-            "pace_reuse_tier": signals.get("pace_reuse_tier"),
-            "pace_frontier_tier": signals.get("pace_frontier_tier"),
+            "pace_prefix_utility_tier": signals.get(
+                "pace_prefix_utility_tier"
+            ),
         }
-        if captured_compiled != expected_compiled:
+        utility_tier = captured_compiled["pace_prefix_utility_tier"]
+        if (
+            captured_compiled["pace_compiled_contract"]
+            != PACEEvictionEngine.compiled_state_contract
+            or captured_compiled["pace_compiled_only"] is not True
+            or type(utility_tier) is not int
+            or not 0 <= utility_tier <= 15
+        ):
             raise ContractError(
-                "native PACE compiled candidate state does not close raw signals"
+                "native PACE compiled utility candidate state is invalid"
             )
         candidates.append(
             (

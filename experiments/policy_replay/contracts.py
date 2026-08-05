@@ -1267,7 +1267,214 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                     "decision candidate_table must cover the complete window"
                 )
             reason = str(row["reason"])
-            if reason.startswith("ghost_pace_v6_two_expert_"):
+            if reason.startswith(
+                ("ghost_pace_v7_two_expert_", "ghost_pace_v8_two_expert_")
+            ):
+                reason_version = "v8" if "_v8_" in reason else "v7"
+                reason_prefix = f"ghost_pace_{reason_version}_two_expert"
+                v7_rows: list[Mapping[str, Any]] = []
+                experts = {"recency", "prefix_utility"}
+                rank_vectors = {expert: [] for expert in experts}
+                proposal_ranks = {expert: [] for expert in experts}
+                selected_experts: set[str] = set()
+                for index, raw_table_row in enumerate(candidate_table):
+                    table_row = _require_object(
+                        raw_table_row, "decision v7 candidate table row"
+                    )
+                    fields = {
+                        "logical_content_id",
+                        "expert_ranks",
+                        "tiers",
+                        "proposed_by",
+                        "selected",
+                        "selected_expert",
+                        "responsible_expert",
+                    }
+                    _assert_exact_keys(
+                        table_row,
+                        required=fields,
+                        allowed=fields,
+                        label="decision v7 candidate table row",
+                    )
+                    content_id = _require_string(
+                        table_row["logical_content_id"],
+                        "decision v7 candidate logical_content_id",
+                    )
+                    expert_ranks = _require_object(
+                        table_row["expert_ranks"],
+                        "decision v7 candidate expert_ranks",
+                    )
+                    proposed_by = _require_object(
+                        table_row["proposed_by"],
+                        "decision v7 candidate proposed_by",
+                    )
+                    if set(expert_ranks) != experts or set(proposed_by) != experts:
+                        raise ContractError(
+                            "decision v7 candidate must contain both experts"
+                        )
+                    for expert in experts:
+                        rank_vectors[expert].append(
+                            _require_int(
+                                expert_ranks[expert],
+                                f"decision v7 {expert} rank",
+                                minimum=1,
+                            )
+                        )
+                        if not isinstance(proposed_by[expert], bool):
+                            raise ContractError(
+                                "decision v7 proposed_by values must be boolean"
+                            )
+                    if expert_ranks["recency"] != index + 1:
+                        raise ContractError(
+                            "decision v7 recency rank must match LRU input order"
+                        )
+                    tiers = _require_object(
+                        table_row["tiers"], "decision v7 candidate tiers"
+                    )
+                    if set(tiers) != {"prefix_utility"}:
+                        raise ContractError(
+                            "decision v7 candidate utility tier is incomplete"
+                        )
+                    utility_tier = _require_int(
+                        tiers["prefix_utility"],
+                        "decision v7 prefix utility tier",
+                        minimum=0,
+                    )
+                    if utility_tier > 15:
+                        raise ContractError(
+                            "decision v7 prefix utility tier exceeds 15"
+                        )
+                    selected = table_row["selected"]
+                    if not isinstance(selected, bool):
+                        raise ContractError(
+                            "decision v7 selected must be boolean"
+                        )
+                    selected_expert = table_row["selected_expert"]
+                    if selected_expert not in experts:
+                        raise ContractError(
+                            "decision v7 selected_expert is invalid"
+                        )
+                    selected_experts.add(str(selected_expert))
+                    for expert in experts:
+                        if proposed_by[expert]:
+                            proposal_ranks[expert].append(
+                                int(expert_ranks[expert])
+                            )
+                    alternative = (
+                        "prefix_utility"
+                        if selected_expert == "recency"
+                        else "recency"
+                    )
+                    expected_responsible = (
+                        selected_expert
+                        if selected
+                        and proposed_by[selected_expert]
+                        and not proposed_by[alternative]
+                        else None
+                    )
+                    if table_row["responsible_expert"] != expected_responsible:
+                        raise ContractError(
+                            "decision v7 responsibility does not close proposals"
+                        )
+                    total_tier = max(
+                        0,
+                        15
+                        - (
+                            (int(expert_ranks[selected_expert]) - 1)
+                            * 16
+                            // max(1, len(candidate_table))
+                        ),
+                    )
+                    v7_rows.append(
+                        {
+                            "logical_content_id": content_id,
+                            "rank": int(expert_ranks[selected_expert]),
+                            "tiers": {
+                                "recency": total_tier,
+                                "reuse_density": 0,
+                                "prefix_frontier": 0,
+                            },
+                            "weighted_contributions": {
+                                "recency": total_tier * 256,
+                                "reuse_density": 0,
+                                "prefix_frontier": 0,
+                            },
+                            "total_integer_tier": total_tier,
+                            "selected": selected,
+                            "blame": (
+                                {
+                                    "recency": 1.0,
+                                    "reuse_density": 0.0,
+                                    "prefix_frontier": 0.0,
+                                }
+                                if selected
+                                else None
+                            ),
+                        }
+                    )
+                expected_ranks = list(range(1, len(ids) + 1))
+                if any(
+                    sorted(rank_vectors[expert]) != expected_ranks
+                    for expert in experts
+                ):
+                    raise ContractError(
+                        "decision v7 expert ranks must each be a permutation"
+                    )
+                if len(selected_experts) != 1:
+                    raise ContractError(
+                        "decision v7 selected_expert must be uniform"
+                    )
+                (selected_expert,) = selected_experts
+                valid_reasons = {
+                    f"{reason_prefix}_{selected_expert}",
+                    f"{reason_prefix}_{selected_expert}_bounded",
+                }
+                if selected_expert == "recency":
+                    valid_reasons.update(
+                        {
+                            f"{reason_prefix}_low_pressure_recency",
+                            f"{reason_prefix}_low_pressure_recency_bounded",
+                        }
+                    )
+                if reason not in valid_reasons:
+                    raise ContractError(
+                        "decision v7 reason does not close selected expert"
+                    )
+                for expert, proposed_ranks in proposal_ranks.items():
+                    if not proposed_ranks or sorted(proposed_ranks) != list(
+                        range(1, len(proposed_ranks) + 1)
+                    ):
+                        raise ContractError(
+                            f"decision v7 {expert} proposal must be a rank prefix"
+                        )
+                if any(
+                    bool(table_row["selected"])
+                    is not bool(table_row["proposed_by"][selected_expert])
+                    for table_row in candidate_table
+                ):
+                    raise ContractError(
+                        "decision v7 selection does not close selected proposal"
+                    )
+                utility_order = sorted(
+                    range(len(candidate_table)),
+                    key=lambda candidate_index: (
+                        int(
+                            candidate_table[candidate_index]["tiers"][
+                                "prefix_utility"
+                            ]
+                        ),
+                        candidate_index,
+                    ),
+                )
+                expected_utility_ranks = [0] * len(candidate_table)
+                for rank, candidate_index in enumerate(utility_order, start=1):
+                    expected_utility_ranks[candidate_index] = rank
+                if rank_vectors["prefix_utility"] != expected_utility_ranks:
+                    raise ContractError(
+                        "decision v7 utility ranks do not close tiers"
+                    )
+                candidate_table = v7_rows
+            elif reason.startswith("ghost_pace_v6_two_expert_"):
                 v6_rows: list[Mapping[str, Any]] = []
                 rank_vectors = {expert: [] for expert in ("recency", "chain_value")}
                 proposal_ranks = {
@@ -1610,7 +1817,13 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                 expected_ranks = [0] * len(ids)
                 for rank, candidate_index in enumerate(ranked_indices, start=1):
                     expected_ranks[candidate_index] = rank
-            elif reason.startswith("ghost_pace_v6_two_expert_"):
+            elif reason.startswith(
+                (
+                    "ghost_pace_v6_two_expert_",
+                    "ghost_pace_v7_two_expert_",
+                    "ghost_pace_v8_two_expert_",
+                )
+            ):
                 expected_ranks = ranks
             else:
                 raise ContractError(

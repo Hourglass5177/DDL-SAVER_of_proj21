@@ -27,7 +27,7 @@
 | [Ghost-PACE策略改革实现与Fast审计](2026-08-04-ghost-pace-implementation-and-contract-audit.md) | v1 No-Go证据、v2反馈编译Prefix-Frontier实现、事务/证据缺陷、WSL/云端/模型身份分层和分级计划 | v2聚焦`16 passed`且同机source较v1显著降本；仍只作诊断，下一步为新commit canonical Fast |
 | [Ghost-PACE v2 Fast与Frontier修复审计](2026-08-05-ghost-pace-v2-fast-and-frontier-repair.md) | v2 canonical No-Go、action cost与环境身份、请求级根因、D75–D86和v3单点Go | v2连续prefix`-992`且净节省低LRU `5.039932s`；只授权长上下文frontier尺度修复 |
 | [Ghost-PACE v3/v4/v5 Fast与链价值审计](2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md) | v3/v4/v5 canonical No-Go、D87–D136、冻结LRU继承、Prefix-Break、feedback ledger、PCCL实现/裁决及v6责任混合设计入口 | v5连续prefix低于LRU且净节省双败；v6仅设计审计，未运行heldout/native A/B |
-| [Ghost-PACE v6改革、实现与Fast审计](2026-08-05-ghost-pace-v6-policy-reform-audit.md) | 调用链/状态所有权、历史方案、前沿研究、双专家责任实现、target、canonical Fast与D137–D151 | v6连续prefix与净节省双败后已冻结；不运行Candidate/heldout/native，上下文/吞吐原生收益仍为N/A |
+| [Ghost-PACE v6改革、实现与Fast审计](2026-08-05-ghost-pace-v6-policy-reform-audit.md) | 调用链/状态所有权、历史方案、前沿研究、v6 Fast、v7 source No-Go、v8等价降本/source与D137–D158 | v8 logical replay source mean `31.647 us`通过绝对成本门；只解锁一次canonical Fast，不运行heldout/native |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则

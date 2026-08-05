@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Protocol, Sequence
 
 from src.saver.scoring.pace_learner import (
+    PACE_ACCESS_ROLES,
     PACE_POLICY_ID,
     PACE_PREFIX_BREAK_CLASSES,
     PACE_PREFIX_BREAK_UNKNOWN,
@@ -212,6 +213,7 @@ class ReplayFeedback:
     outcome: str | None = None
     scope: str = "logical_replay"
     prefix_break_recall: str | None = None
+    access_role: str | None = None
 
     def __post_init__(self) -> None:
         outcomes = {
@@ -240,6 +242,13 @@ class ReplayFeedback:
                 )
             if self.prefix_break_recall not in PACE_PREFIX_BREAK_CLASSES:
                 raise ReplayError("prefix-break feedback class is invalid")
+        if self.access_role is not None:
+            if not self.success or self.action not in {"hit", "miss_insert"}:
+                raise ReplayError(
+                    "access-role feedback is valid only for successful completed access"
+                )
+            if self.access_role not in PACE_ACCESS_ROLES:
+                raise ReplayError("access-role feedback class is invalid")
 
 
 class EvictionPolicy(Protocol):
@@ -774,6 +783,11 @@ def replay_access_stream(
                 event,
                 missed=False,
             )
+            completed_result = prefix_break_tracker.consume_result(
+                event.request_id,
+                event.logical_content_id,
+                generation=current_prefix_generation,
+            )
             policy.on_feedback(
                 ReplayFeedback(
                     event.event_seq,
@@ -782,7 +796,10 @@ def replay_access_stream(
                     (event.logical_content_id,),
                     outcome="logical_hit",
                     scope="logical_replay",
-                    prefix_break_recall=PACE_PREFIX_BREAK_UNKNOWN,
+                    prefix_break_recall=(
+                        completed_result.prefix_break_recall
+                    ),
+                    access_role=completed_result.access_role,
                 )
             )
             drain_feedback_row()
@@ -956,6 +973,11 @@ def replay_access_stream(
             access_count=1,
         )
         used_bytes += event.logical_bytes
+        completed_result = prefix_break_tracker.consume_result(
+            event.request_id,
+            event.logical_content_id,
+            generation=current_prefix_generation,
+        )
         policy.on_feedback(
             ReplayFeedback(
                 event.event_seq,
@@ -964,11 +986,8 @@ def replay_access_stream(
                 (event.logical_content_id,),
                 outcome="logical_inserted",
                 scope="logical_replay",
-                prefix_break_recall=prefix_break_tracker.consume_outcome(
-                    event.request_id,
-                    event.logical_content_id,
-                    generation=current_prefix_generation,
-                ),
+                prefix_break_recall=completed_result.prefix_break_recall,
+                access_role=completed_result.access_role,
             )
         )
         drain_feedback_row()

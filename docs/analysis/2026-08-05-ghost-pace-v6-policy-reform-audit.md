@@ -439,3 +439,213 @@ authority相同，因此未重跑纯LRU。
 当前只授权下一候选的信号可行性与成本上界审计；不修改代码、不生成新decision。有效上下文
 扩展倍数、吞吐与goodput仍为`N/A`，必须等新候选先后通过Fast/Candidate/heldout后再单独取得
 Release原生资格。
+
+## 12. v7信号可行性裁决与Fast Go
+
+### 12.1 不直接复活旧PrefixDensity orphan/span
+
+仓库中的`PrefixDensityPolicy`已证明，逻辑回放可在不向policy暴露request ID的前提下，从同arrival、
+连续token位置与完整KV group学习前驱；生产`SAVERPolicyCoordinator`也在scheduler单owner内部
+维护request order。因此“已观测prefix边”本身是可因果重建的。
+
+但旧orphan/span策略会查询当前候选之外的parent resident状态，并在feedback时沿ancestor链
+更新span；这会重新引入“64块窗口外对象状态影响victim”和最坏`O(prefix)`反馈。其浮点
+`frequency/(age+1)^alpha * cost * span/bytes`、median-of-medians和反向child map也无法满足当前近LRU
+热路径预算。因此不复活`lhd-inspired-prefix-density.v3`、不新增parent-resident候选字段，只继承
+“首断点之后的hit不贡献continuous prefix”这一目标对齐经验。
+
+### 12.2 采纳信号：已完成访问的prefix-role utility
+
+现有`PrefixBreakOutcomeTracker`在每个逻辑块的全部KV groups闭合时，已经持有该request在此结果
+前是否`chain_intact`及当前是hit/miss。当前它只handle miss记为`true/false/unknown`供Ghost使用；
+v7只需在同一物理闭合点额外返回一个不含descriptor的已发生角色：
+
+- `prefix_hit`：本块完整命中，且在它之前chain仍intact；
+- `scatter_hit`：本块完整命中，但早先已发生miss；
+- `unknown`：组不全、乱序、rollback或descriptor/cap失配，不学习。
+
+该角色只在结果完成且真实ready后按opaque generation暂存，待请求clean finish才用content key
+事务提交到有界utility tracker；rollback、乱序、残缺、unknown或cap淘汰整链丢弃。它不向策略暴露request ID、当前或未来
+请求长度、phase/scenario/tenant，也不查询窗口外resident。tracker每key仅保留两个4-bit饱和计数与
+最后epoch，最多65,536项；以现有Ghost half-life `64 steps`作惰性epoch，访问/读取时才右移
+过期计数，不扫描map。默认utility中性；`prefix_hit`提高、`scatter_hit`降低，以加一平滑的纯
+整数0–15 tier输出。所有更新/查询摊销`O(1)`，snapshot绑定entry count与增量fingerprint。
+
+它仍是在线学习：每条完整请求结束即用其中已发生的prefix/scatter结果修正候选价值，惰性衰减使
+shift后旧热度自动退场；另一条更慢的线仍保留精确Ghost、事务首断点责任和双压力bank的负熵正则乘法权重
+更新。公开名称仍为**“Ghost引导的负熵正则乘法权重更新”**，不写成FTRL-Proximal、
+PrefixDensity/LHD或完整LeCaR。
+
+### 12.3 候选策略与热路径预算
+
+v7仍只有两个真实proposal：`recency`为同一窗口LRU；`prefix_utility`按最低utility tier、再按窗口
+LRU顺序选择。低压直接recency；高压从中性`0.5/0.5`先验开始确定性加权轮转，之后只由
+已提交的首断点Ghost责任修改专家权重。两方同victim不学习；实际删除后才记精确责任；
+false/unknown不更新专家regret。不再读`reuse/frontier`作为victim排序，不调v6权重。
+
+v6常见路径每decision构造64个候选tier tuple、`PACEProposalCandidate`、256个bucket lists、多个
+set/dict及完整JSON state digest。v7对canonical的`n=1`、单KV group必须使用独立快路径：一次
+64项min-scan同时得到LRU头与最低utility，不创建256 buckets、candidate wrapper或proposal set；责任只比较
+两个key。持久状态digest改用更新时维护的有界增量fingerprint，详细projection只在diagnostic构造。
+多KV group或`n>1`仍走严格`O(window)`通用路径，不读full resident。
+
+冻结Belady ordinary ceiling表明，候选相对LRU的decision total-wall增量在理论最优命中下也不得
+超过`1.407721 s`，总wall不得超过`56.539682 s / 1.025534x LRU`。这是净节省可行性ceiling，
+不取代3x P95 guardrail；真实Fast仍用实际continuous tokens重算更严格的允许wall。
+
+### 12.4 Fast实施与停止计划
+
+允许修改：
+
+- `src/saver/scoring/pace_learner.py`的已完成access role、utility tracker、双专家权重/快路径primitive；
+- `src/saver/engine/pace_eviction.py`与`src/integration/vllm/offloading/policy.py`的精确生产接线；
+- `experiments/policy_replay/replay.py`、`policies.py`、`native_snapshot.py`及直接身份/合同；
+- 现有两个策略聚焦测试、直接合同和当前状态/本报告。
+
+不修改SSD、payload、allocator、ref、promotion、async、vLLM源码，不增加admission或window-outside查询。
+实现顺序固定为：
+
+1. 表驱动闭合`prefix_hit/scatter_hit/unknown`的多KV group、乱序、rollback与不暴露descriptor；
+2. 闭合utility饱和、lazy decay、cap eviction、snapshot/fingerprint和生产/replay同义；
+3. 闭合低压LRU、高压两proposal、共识无责任、实际删除后Ghost、false/unknown不更新和n/multi-group精确性；
+4. 用一个完全因果的最小microtrace证明：同样当前LRU年龄下，历史为`scatter_hit`的块只在高压成为
+   `prefix_utility` victim，低压仍为LRU；未传入后续event。
+
+聚焦合同任一失败即停。通过后只允许一次同云端、同核的小型source hot-path粗筛；它只用于拒绝
+明显不可能靠近LRU的实现，不作性能claim，不重跑LRU回放。若常见快路径仍创建256 buckets/全表诊断
+或粗筛远高于冻结可行成本，立即本地No-Go，不跑canonical。
+
+只有上述都通过，才在新clean checkpoint上运行一次原canonical calibration Fast：冻结LRU、Belady、cost、
+access、Qwen3-4B revision、455块容量、CPU0和`logical_production_bounded`全部继承。主门仍是
+continuous prefix相对LRU至少`+0.25 pp`且外部冻结成本净节省严格高LRU；guardrail为fallback 0、
+P95 `<=3x`、无未来、状态有界和`O(window)`。任一主门失败立即No-Go，不repeat、不调utility常数、
+不追加seed/rate/8192/容量/矩阵；双门通过也只解锁Candidate repeat，heldout/native仍需后续门禁。
+
+## 13. v7实现裁决：正确性闭合，source成本No-Go
+
+v7已实现并闭合以下语义：完整KV-group result产生`prefix_hit/scatter_hit/unknown`；utility使用
+两个4-bit计数、64-step惰性衰减、65,536项上限和增量fingerprint；生产与replay只在真实ready/
+成功逻辑反馈后按opaque generation暂存，clean finish才提交，rollback与tracker abort同时丢弃
+Ghost credit和utility。当前候选只读取`pace_prefix_utility_tier`；v6 reuse/frontier compiler、
+生产逐ready/frontier刷新、replay七字段history与scalar ranking已从当前engine/adapter删除，历史
+`PACEProtection`只保留为只读证据。两个pressure bank冷启动均为`0.5/0.5`，低压LRU由
+`effective_pressure<=0.20`硬旁路保证。准确身份为`ghost-pace.v7`、scoring contract
+`pace.causal-prefix-role-utility-two-proposal.v8`、compiled contract
+`pace.compiled-prefix-utility-candidate-tier.v4`。
+
+本地最终聚焦证据为：
+
+- `/home/hourglass5177/miniconda3/envs/proj21-vllm/bin/python -m pytest -q tests/test_saver/test_core_executor_and_policy.py`：`26 passed in 8.77s`；
+- 同解释器运行`tests/test_saver/test_core_learning_and_runner.py`：`46 passed in 8.90s`；
+- 目标`py_compile`与`git diff --check`通过。没有运行SSD、restart、MLT、heldout、原生A/B或LRU。
+
+唯一授权的云端source粗筛在独立detached worktree
+`/root/autodl-tmp/proj21-v7-source-rough-0b12bd6`完成。远端clone尚无`b4fe503`对象，因此从其祖先
+`0b12bd6`建立clean worktree并应用完整本地diff；没有fetch，也没有触碰已有脏目录
+`/root/autodl-tmp/proj21-v6-target`。输入patch SHA为
+`c673797e43fc055b0b6df52c55ce9521a0d5114804a35c5e2b721920e70950fa`，脚本SHA为
+`5cd11e0663280d4f521232fac48332a298cccd50efd0bcbc3f914fad10a3c6d3`。有效run固定CPU 0、
+`PYTHONHASHSEED=0`、64候选、单group、`n=1`、pressure 1.0、测量期关闭GC，并明确
+`lru_rerun=false`。artifact为`/root/autodl-tmp/pace-v7-source-rough-20260805.json`，SHA为
+`250c92fb32a3b039097d41475ee30ad50c774b984a9e1c8180e30f26c031aa84`：
+
+| 路径 | samples | mean / P50 / P95 |
+|---|---:|---:|
+| core select | 20,000 | `189.166 / 175.209 / 245.083 us` |
+| production coordinator | 10,000 | `353.650 / 334.005 / 432.005 us` |
+| logical replay | 10,000 | `99.614 / 92.567 / 128.281 us` |
+
+冻结calibration有49,138次decision。LRU select总和`0.536348 s`，ordinary Belady数学ceiling最多
+允许候选增加`1.407721 s`，故候选select mean绝对可行上界约为
+`(0.536348+1.407721)/49138 = 39.564 us`。v7同层logical replay mean为该上界的约`2.52x`；即使
+假定命中达到ordinary Belady上限也无法净胜LRU。因此v7按预注册source停止条件冻结为
+**source No-Go**，不运行canonical Fast。该粗筛不证明命中、上下文扩展、吞吐或原生延迟收益；
+这些仍为`N/A`。
+
+新增缺陷记录：
+
+| ID | 缺陷 | 处置 |
+|---|---|---|
+| D152 | v7第一版utility在ready时立即写入，后续rollback仍污染学习 | 改为有界generation事务；clean finish提交，rollback/abort整链丢弃并新增反例 |
+| D153 | v6 reuse/frontier保护曾错误复用current v7 compiled contract名称 | 拆出legacy identity，随后从当前engine/adapter删除compiler入口 |
+| D154 | v7选择已不读frontier，但生产和replay仍持续编译/保存死状态 | 删除生产刷新、replay history、raw compiled诊断嵌套与旧scalar ranking |
+| D155 | 仅把high prior设为中性、保留v6 low prior会经pressure插值暗中偏向recency | 两个bank均改为`0.5/0.5`；低压行为只由显式LRU旁路决定 |
+| D156 | v7所谓“单扫快路径”仍在每候选重复Mapping/contract校验，并为selector与digest构造多份snapshot dict | source粗筛量化为主要剩余瓶颈；v7停止，不用质量实验掩盖成本失败 |
+| D157 | source脚本直接文件执行不含仓库根模块路径，首次本地预检在测量前退出 | 规范命令固定为`python -m experiments.pace_v7_source_rough_20260805`；无效precheck不计证据 |
+
+## 14. v8性能专用改革Go
+
+用户已要求继续整体策略改革；下一唯一任务收窄为**不改变v7 eviction语义、utility数据、压力、
+Ghost责任或候选窗口的Python热路径改革**。候选身份升级为`ghost-pace.v8`，避免把source No-Go的
+v7实现静默改写后继续使用同一身份。
+
+实现顺序固定为：
+
+1. `PACEExpertSelector`增加已验证compiled weights的allocation-light选择入口，移除每decision
+   `snapshot→Mapping→from_snapshot`往返；外部/native输入仍在adapter边界严格验证；
+2. production单group、`n=1`使用可信内部tuple/generator接口，一次扫描直接读取engine自有utility，
+   不为64候选构造metadata dict；generic/multi-group和diagnostic仍走严格路径；
+3. replay常见路径直接扫描现有`ResidentCandidate`，不创建generator row、candidate score dict或
+   rank map；candidate table仍仅diagnostic生成；
+4. pressure episode、selector、chain credit与utility提供identifier-free compact digest tuple，
+   ordinary decision不再构造四份snapshot dict或完整projection；详细snapshot合同保持diagnostic/
+   native使用；
+5. 用现有`26+46`聚焦范围验证选择、责任、rollback、native重建与decision semantic；不改变
+   continuous-prefix结果的任何输入或规则。
+
+v8的source继续只作拒绝门：同一云端、CPU 0、同脚本shape、不重跑LRU。主要硬门为logical replay
+mean `<=39.564 us`；core与production必须相对v7明显下降且不得出现fallback/语义差异。任一失败即
+冻结v8并重新审计架构，不运行canonical。只有source硬门通过，才允许建立clean checkpoint并运行
+一次继承全部LRU/Belady/cost/access authority的canonical Fast；Fast仍须连续prefix至少
+`+0.25 pp`且净节省严格高LRU，heldout/native/goodput仍未授权。
+
+## 15. v8实现与source裁决：通过成本拒绝门
+
+v8严格保留v7的prefix-role utility、低压LRU、高压双proposal、pressure episode、精确Ghost责任、
+事务反馈及候选窗口，只更换内部transport与状态摘要。`PACEExpertSelector.choose_compiled`消费
+policy-owned compiled weights，不再逐decision做`snapshot→Mapping→from_snapshot`；生产普通
+单group、`n=1`由coordinator传入`(physical key, logical key)`流，engine一次扫描自有utility，
+不构造64份metadata dict；replay普通路径直接扫描`ResidentCandidate`，不构造row generator、
+candidate wrapper、rank map或candidate score dict；四个状态机以compact tuple/fingerprint进入
+ordinary digest。diagnostic、multi-group、`n>1`及native仍走原严格Mapping/schema路径。
+
+身份升级为`ghost-pace.v8`，engine selection contract为
+`fixed_window_prefix_utility_two_proposals_trusted_single_victim.v6`；scoring和compiled语义合同仍为
+`pace.causal-prefix-role-utility-two-proposal.v8`与
+`pace.compiled-prefix-utility-candidate-tier.v4`。本地唯一聚焦验证为：
+
+- `tests/test_saver/test_core_executor_and_policy.py`：`27 passed in 11.37s`；
+- `tests/test_saver/test_core_learning_and_runner.py`：`46 passed in 11.48s`；
+- 目标`py_compile`与`git diff --check`通过；新增反例会在ordinary生产重新调用
+  `_pace_candidate_meta`时直接失败，diagnostic完整表与native重建仍由原测试覆盖。
+
+云端在独立detached worktree`/root/autodl-tmp/proj21-v8-source-rough-0b12bd6`执行，未修改v7目录。
+source tracked patch SHA为`431d8b883fbe4a56bad43d21e86b0e4acbb9113372f494e72160506a01ec8f55`，
+最终脚本SHA为`af0a9d897059d41df0a723acff6d0c4468135a70a8a7298fa757244794a44478`。
+唯一有效run仍固定CPU 0、`PYTHONHASHSEED=0`、64候选、单group、`n=1`、pressure 1.0、测量期
+关闭GC且`lru_rerun=false`。artifact
+`/root/autodl-tmp/pace-v8-source-rough-20260805.json` SHA为
+`fd7f666c473e655029c693d64422c5a24adf237853ad97815c693bf80c647beb`：
+
+| 路径 | samples | mean / P50 / P95 | 相对v7 mean |
+|---|---:|---:|---:|
+| core trusted select | 20,000 | `18.615 / 17.341 / 24.135 us` | `-90.159%` |
+| production coordinator | 10,000 | `43.359 / 41.425 / 50.064 us` | `-87.740%` |
+| logical replay | 10,000 | `31.647 / 30.950 / 37.307 us` | `-68.230%` |
+
+三条路径的前两次选择都逐字等于预期`prefix_utility→recency`，engine fallback均为0。logical replay
+mean低于`39.564 us`绝对可行上界`7.917 us`，因此v8通过source拒绝门。该结果只说明Python实现
+值得进入一次质量回放；不证明命中、上下文扩展、吞吐、TTFT/E2E或原生性能。
+
+第一次云端调用在计时前被脚本semantic precheck拒绝，没有产生任何timing sample；其空输出已
+改名保留为`pace-v8-source-rough-20260805.invalid-precheck-empty.json`。由此新增：
+
+| ID | 缺陷 | 处置 |
+|---|---|---|
+| D158 | source粗筛把core/replay utility写在step 0，却在step 128查询；64-step惰性衰减把两个单次计数都移为0，使预期专家分歧静默退化成LRU共识 | semantic precheck在计时前拦截；将已发生utility观测绑定到step 128后再运行唯一有效测量，错误调用不并入结果 |
+
+下一步只允许形成clean v8 checkpoint并运行一次canonical Fast。LRU、Belady、cost、access SHA、
+Qwen3-4B revision、455块容量、CPU 0与`logical_production_bounded`全部继承。主门仍为连续prefix
+至少`+0.25 pp`且外部冻结成本净节省严格高LRU；guardrail为fallback 0、P95 `<=3x`、无未来、
+有界状态和`O(window)`。任一主门失败立即No-Go，不repeat；双门通过也只解锁Candidate，
+heldout/native/goodput仍需单独Go。

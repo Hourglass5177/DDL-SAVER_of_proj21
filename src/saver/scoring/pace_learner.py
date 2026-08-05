@@ -1,9 +1,8 @@
 """Pressure-adaptive prefix expert learning primitives.
 
 The implementation deliberately stays independent of vLLM and the replay
-runner.  Both adapters normalize their safe, currently-observed signals into
-``PACECandidate`` values and share the same expert weighting, ghost feedback,
-and deterministic linear-time selection code.
+runner.  Both adapters share the same bounded prefix-utility tiers, expert
+weighting, Ghost feedback, and deterministic linear-time selection code.
 
 This is not an implementation of LeCaR, AdaHedge, or full-information regret.
 Only a successfully evicted key can enter the ghost ledger, and a later recall
@@ -17,20 +16,19 @@ import hashlib
 import math
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Mapping, NamedTuple, Sequence
+from typing import Any, Iterable, Mapping, NamedTuple, Sequence
 
 
-PACE_EXPERTS = ("recency", "chain_value")
-PACE_POLICY_ID = "ghost-pace.v6"
-PACE_LEGACY_POLICY_ID = "ghost-pace.v5"
+PACE_EXPERTS = ("recency", "prefix_utility")
+PACE_POLICY_ID = "ghost-pace.v8"
+PACE_LEGACY_POLICY_ID = "ghost-pace.v7"
 PACE_MISS_EWMA_ALPHA = 0.05
-PACE_SCORING_CONTRACT = (
+PACE_SCORING_CONTRACT = "pace.causal-prefix-role-utility-two-proposal.v8"
+PACE_LEGACY_SCORING_CONTRACT = (
     "pace.causal-two-proposal-transactional-chain-value.v7"
 )
-PACE_LEGACY_SCORING_CONTRACT = (
-    "pace.transactional-chain-credit-compiled-prefix-frontier-tier.v6"
-)
-PACE_COMPILED_STATE_CONTRACT = (
+PACE_COMPILED_STATE_CONTRACT = "pace.compiled-prefix-utility-candidate-tier.v4"
+PACE_LEGACY_COMPILED_STATE_CONTRACT = (
     "pace.compiled-two-expert-pressure-bank-candidate-tier.v3"
 )
 PACE_TIER_MAX = 15
@@ -48,6 +46,14 @@ PACE_PREFIX_BREAK_CLASSES = frozenset(
     }
 )
 PACE_PREFIX_BREAK_TRACKER_CAP = 4096
+PACE_ACCESS_PREFIX_HIT = "prefix_hit"
+PACE_ACCESS_SCATTER_HIT = "scatter_hit"
+PACE_ACCESS_UNKNOWN = "unknown"
+PACE_ACCESS_ROLES = frozenset(
+    {PACE_ACCESS_PREFIX_HIT, PACE_ACCESS_SCATTER_HIT, PACE_ACCESS_UNKNOWN}
+)
+PACE_PREFIX_UTILITY_CAP = 65_536
+PACE_PREFIX_UTILITY_HALF_LIFE_STEPS = 64
 
 
 def pace_prefix_break_feedback_scale(
@@ -108,6 +114,13 @@ class PrefixBreakFinishResult:
     observed_results: int
 
 
+class PrefixBreakCompletedResult(NamedTuple):
+    """Identifier-free role and Ghost class consumed at the ready boundary."""
+
+    prefix_break_recall: str
+    access_role: str
+
+
 class PrefixBreakOutcomeTracker:
     """Bounded data-layer classifier for already-completed logical results.
 
@@ -140,7 +153,7 @@ class PrefixBreakOutcomeTracker:
         self.max_outcomes = int(max_outcomes)
         self._descriptors: OrderedDict[Any, _PrefixBreakDescriptor] = OrderedDict()
         self._outcomes: OrderedDict[
-            tuple[Any, int, Any], tuple[int, str, int]
+            tuple[Any, int, Any], tuple[int, str, str, int]
         ] = OrderedDict()
         self._next_generation = 1
         self._next_outcome_sequence = 1
@@ -258,11 +271,12 @@ class PrefixBreakOutcomeTracker:
         *,
         generation: int,
         outcome: str,
+        access_role: str,
     ) -> None:
         key = (descriptor_id, generation, outcome_key)
         previous = self._outcomes.pop(key, None)
         if previous is not None:
-            self._outcome_fingerprint ^= previous[2]
+            self._outcome_fingerprint ^= previous[3]
         else:
             descriptor = self._descriptors.get(descriptor_id)
             if descriptor is not None and descriptor.generation == generation:
@@ -271,18 +285,24 @@ class PrefixBreakOutcomeTracker:
         self._next_outcome_sequence += 1
         fingerprint = self._fingerprint(
             (
-                "pace-prefix-break-outcome-v2",
+                "pace-prefix-break-outcome-v3",
                 outcome_sequence,
                 generation,
                 outcome_key,
                 outcome,
+                access_role,
             )
         )
-        self._outcomes[key] = (generation, outcome, fingerprint)
+        self._outcomes[key] = (
+            generation,
+            outcome,
+            access_role,
+            fingerprint,
+        )
         self._outcome_fingerprint ^= fingerprint
         while len(self._outcomes) > self.max_outcomes:
             old_key, old = self._outcomes.popitem(last=False)
-            self._outcome_fingerprint ^= old[2]
+            self._outcome_fingerprint ^= old[3]
             self.outcome_evictions += 1
             old_descriptor = self._descriptors.get(old_key[0])
             if (
@@ -364,11 +384,18 @@ class PrefixBreakOutcomeTracker:
         if closed:
             descriptor.observed_results += 1
             closed_missed = descriptor.missed
+            access_role = PACE_ACCESS_UNKNOWN
             if not descriptor.invalid and closed_missed:
                 outcome = (
                     PACE_PREFIX_BREAK_TRUE
                     if descriptor.chain_intact
                     else PACE_PREFIX_BREAK_FALSE
+                )
+            elif not descriptor.invalid:
+                access_role = (
+                    PACE_ACCESS_PREFIX_HIT
+                    if descriptor.chain_intact
+                    else PACE_ACCESS_SCATTER_HIT
                 )
             if closed_missed:
                 descriptor.chain_intact = False
@@ -382,23 +409,23 @@ class PrefixBreakOutcomeTracker:
             descriptor.expected_groups = 0
             descriptor.seen_groups = 0
             descriptor.missed = False
-            if closed_missed:
-                self._record_outcome(
-                    descriptor_id,
-                    outcome_key,
-                    generation=descriptor.generation,
-                    outcome=outcome,
-                )
+            self._record_outcome(
+                descriptor_id,
+                outcome_key,
+                generation=descriptor.generation,
+                outcome=outcome,
+                access_role=access_role,
+            )
         self._add_descriptor_fingerprint(descriptor)
         return closed, outcome
 
-    def consume_outcome(
+    def consume_result(
         self,
         descriptor_id: Any,
         outcome_key: Any,
         *,
         generation: int,
-    ) -> str:
+    ) -> PrefixBreakCompletedResult:
         record = self._outcomes.pop(
             (descriptor_id, generation, outcome_key), None
         )
@@ -411,20 +438,41 @@ class PrefixBreakOutcomeTracker:
                     descriptor, "missing_or_evicted_outcome"
                 )
                 self._add_descriptor_fingerprint(descriptor)
-            return PACE_PREFIX_BREAK_UNKNOWN
-        generation, outcome, fingerprint = record
+            return PrefixBreakCompletedResult(
+                PACE_PREFIX_BREAK_UNKNOWN, PACE_ACCESS_UNKNOWN
+            )
+        generation, outcome, access_role, fingerprint = record
         self._outcome_fingerprint ^= fingerprint
         descriptor = self._descriptors.get(descriptor_id)
         if descriptor is None or descriptor.generation != generation:
             self.unknown_results += 1
-            return PACE_PREFIX_BREAK_UNKNOWN
+            return PrefixBreakCompletedResult(
+                PACE_PREFIX_BREAK_UNKNOWN, PACE_ACCESS_UNKNOWN
+            )
         self._remove_descriptor_fingerprint(descriptor)
         descriptor.pending_outcomes = max(0, descriptor.pending_outcomes - 1)
         self._add_descriptor_fingerprint(descriptor)
         if descriptor.invalid:
             self.unknown_results += 1
-            return PACE_PREFIX_BREAK_UNKNOWN
-        return outcome
+            return PrefixBreakCompletedResult(
+                PACE_PREFIX_BREAK_UNKNOWN, PACE_ACCESS_UNKNOWN
+            )
+        return PrefixBreakCompletedResult(outcome, access_role)
+
+    def consume_outcome(
+        self,
+        descriptor_id: Any,
+        outcome_key: Any,
+        *,
+        generation: int,
+    ) -> str:
+        """Compatibility projection for callers that need only Ghost class."""
+
+        return self.consume_result(
+            descriptor_id,
+            outcome_key,
+            generation=generation,
+        ).prefix_break_recall
 
     def finish(
         self,
@@ -474,7 +522,7 @@ class PrefixBreakOutcomeTracker:
         """Return an O(1), identifier-free digest projection."""
 
         return {
-            "contract": "pace.prefix-break-outcome-tracker.v2",
+            "contract": "pace.prefix-break-outcome-tracker.v3",
             "max_descriptors": self.max_descriptors,
             "max_outcomes": self.max_outcomes,
             "next_generation": self._next_generation,
@@ -510,6 +558,394 @@ class PrefixBreakOutcomeTracker:
         self.rollback_finishes = 0
         self.invalid_finishes = 0
         self.unknown_results = 0
+
+
+class _PACEPrefixUtilityEntry(NamedTuple):
+    prefix_hits: int
+    scatter_hits: int
+    epoch: int
+    fingerprint: int
+
+
+class _PACEPrefixUtilityTransaction:
+    __slots__ = ("observations", "fingerprint")
+
+    def __init__(self) -> None:
+        self.observations: list[tuple[Any, str]] = []
+        self.fingerprint = 0
+
+
+class PACEPrefixUtilityTracker:
+    """Bounded causal utility committed only by complete request chains."""
+
+    snapshot_version = 2
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = PACE_PREFIX_UTILITY_CAP,
+        half_life_steps: int = PACE_PREFIX_UTILITY_HALF_LIFE_STEPS,
+        max_pending_chains: int = PACE_PREFIX_BREAK_TRACKER_CAP,
+        max_pending_observations: int = PACE_PREFIX_BREAK_TRACKER_CAP,
+    ) -> None:
+        if (
+            type(max_entries) is not int
+            or not 1 <= max_entries <= PACE_PREFIX_UTILITY_CAP
+            or type(half_life_steps) is not int
+            or half_life_steps <= 0
+            or type(max_pending_chains) is not int
+            or not 0 < max_pending_chains <= PACE_PREFIX_BREAK_TRACKER_CAP
+            or type(max_pending_observations) is not int
+            or not 0 < max_pending_observations <= PACE_PREFIX_BREAK_TRACKER_CAP
+        ):
+            raise ValueError("PACE prefix utility bounds are invalid")
+        self.max_entries = max_entries
+        self.half_life_steps = half_life_steps
+        self.max_pending_chains = max_pending_chains
+        self.max_pending_observations = max_pending_observations
+        self._entries: OrderedDict[Any, _PACEPrefixUtilityEntry] = OrderedDict()
+        self._fingerprint = 0
+        self._transactions: OrderedDict[
+            int, _PACEPrefixUtilityTransaction
+        ] = OrderedDict()
+        self._transaction_fingerprint = 0
+        self._pending_observation_count = 0
+        self._reject_through_generation = 0
+        self._last_observation_step = 0
+        self.prefix_hit_observations = 0
+        self.scatter_hit_observations = 0
+        self.unknown_observations = 0
+        self.capacity_evictions = 0
+        self.staged_observations = 0
+        self.committed_observations = 0
+        self.rejected_observations = 0
+        self.committed_chains = 0
+        self.aborted_chains = 0
+        self.capacity_aborts = 0
+
+    @staticmethod
+    def _entry_fingerprint(
+        key: Any,
+        prefix_hits: int,
+        scatter_hits: int,
+        epoch: int,
+    ) -> int:
+        payload = repr(
+            (
+                "pace-prefix-utility-entry-v1",
+                key,
+                prefix_hits,
+                scatter_hits,
+                epoch,
+            )
+        ).encode("utf-8", "backslashreplace")
+        return int.from_bytes(hashlib.sha256(payload).digest(), "big")
+
+    def _epoch(self, step: int) -> int:
+        if type(step) is not int or step < 0:
+            raise ValueError("PACE prefix utility step must be non-negative")
+        return step // self.half_life_steps
+
+    @staticmethod
+    def _decayed_counts(
+        entry: _PACEPrefixUtilityEntry,
+        epoch: int,
+    ) -> tuple[int, int]:
+        if epoch < entry.epoch:
+            raise ValueError("PACE prefix utility step moved backwards")
+        shift = min(4, epoch - entry.epoch)
+        return entry.prefix_hits >> shift, entry.scatter_hits >> shift
+
+    @staticmethod
+    def _strict_generation(value: Any) -> int:
+        if type(value) is not int or value <= 0:
+            raise ValueError(
+                "PACE prefix utility chain generation must be positive"
+            )
+        return value
+
+    @staticmethod
+    def _transaction_entry_fingerprint(
+        generation: int,
+        transaction: _PACEPrefixUtilityTransaction,
+    ) -> int:
+        payload = repr(
+            (
+                "pace-prefix-utility-transaction-v1",
+                generation,
+                len(transaction.observations),
+                transaction.fingerprint,
+            )
+        ).encode("utf-8", "backslashreplace")
+        return int.from_bytes(hashlib.sha256(payload).digest(), "big")
+
+    def _remove_transaction_fingerprint(
+        self,
+        generation: int,
+        transaction: _PACEPrefixUtilityTransaction,
+    ) -> None:
+        self._transaction_fingerprint ^= self._transaction_entry_fingerprint(
+            generation, transaction
+        )
+
+    def _add_transaction_fingerprint(
+        self,
+        generation: int,
+        transaction: _PACEPrefixUtilityTransaction,
+    ) -> None:
+        self._transaction_fingerprint ^= self._transaction_entry_fingerprint(
+            generation, transaction
+        )
+
+    def stage(
+        self,
+        generation: int,
+        key: Any,
+        *,
+        access_role: str,
+    ) -> bool:
+        """Stage one completed logical result without changing learned state."""
+
+        generation = self._strict_generation(generation)
+        if access_role not in PACE_ACCESS_ROLES:
+            raise ValueError("PACE access role is invalid")
+        try:
+            hash(key)
+        except TypeError as exc:
+            raise ValueError("PACE prefix utility key must be hashable") from exc
+
+        transaction = self._transactions.get(generation)
+        if transaction is None:
+            if generation <= self._reject_through_generation:
+                self.rejected_observations += 1
+                return False
+            if len(self._transactions) >= self.max_pending_chains:
+                self._reject_through_generation = max(
+                    self._reject_through_generation, generation
+                )
+                self.rejected_observations += 1
+                self.aborted_chains += 1
+                self.capacity_aborts += 1
+                return False
+            transaction = _PACEPrefixUtilityTransaction()
+            self._transactions[generation] = transaction
+            self._add_transaction_fingerprint(generation, transaction)
+        else:
+            self._transactions.move_to_end(generation)
+
+        if self._pending_observation_count >= self.max_pending_observations:
+            self._remove_transaction_fingerprint(generation, transaction)
+            self._transactions.pop(generation)
+            self._pending_observation_count -= len(transaction.observations)
+            self._reject_through_generation = max(
+                self._reject_through_generation, generation
+            )
+            self.rejected_observations += 1
+            self.aborted_chains += 1
+            self.capacity_aborts += 1
+            return False
+
+        self._remove_transaction_fingerprint(generation, transaction)
+        payload = repr(
+            (
+                "pace-prefix-utility-observation-v1",
+                transaction.fingerprint,
+                key,
+                access_role,
+            )
+        ).encode("utf-8", "backslashreplace")
+        transaction.fingerprint = int.from_bytes(
+            hashlib.sha256(payload).digest(), "big"
+        )
+        transaction.observations.append((key, access_role))
+        self._pending_observation_count += 1
+        self.staged_observations += 1
+        self._add_transaction_fingerprint(generation, transaction)
+        return True
+
+    def finish(
+        self,
+        generation: int,
+        *,
+        commit_allowed: bool,
+        step: int,
+    ) -> int:
+        """Commit a complete chain, or discard all of its staged roles."""
+
+        generation = self._strict_generation(generation)
+        if not isinstance(commit_allowed, bool):
+            raise ValueError("PACE prefix utility commit flag must be boolean")
+        self._epoch(step)
+        if step < self._last_observation_step:
+            raise ValueError("PACE prefix utility observation moved backwards")
+        transaction = self._transactions.pop(generation, None)
+        if transaction is None:
+            return 0
+        self._remove_transaction_fingerprint(generation, transaction)
+        self._pending_observation_count -= len(transaction.observations)
+        if not commit_allowed:
+            self.aborted_chains += 1
+            return 0
+        committed = 0
+        for key, access_role in transaction.observations:
+            committed += int(
+                self.record(key, access_role=access_role, step=step)
+            )
+        self.committed_chains += 1
+        self.committed_observations += len(transaction.observations)
+        return committed
+
+    def abort(self, generation: int) -> bool:
+        """Discard one staged chain after an external descriptor abort."""
+
+        generation = self._strict_generation(generation)
+        transaction = self._transactions.pop(generation, None)
+        if transaction is None:
+            return False
+        self._remove_transaction_fingerprint(generation, transaction)
+        self._pending_observation_count -= len(transaction.observations)
+        self.aborted_chains += 1
+        return True
+
+    def contains(self, generation: int) -> bool:
+        generation = self._strict_generation(generation)
+        return generation in self._transactions
+
+    def record(self, key: Any, *, access_role: str, step: int) -> bool:
+        if access_role not in PACE_ACCESS_ROLES:
+            raise ValueError("PACE access role is invalid")
+        epoch = self._epoch(step)
+        if step < self._last_observation_step:
+            raise ValueError("PACE prefix utility observation moved backwards")
+        self._last_observation_step = step
+        if access_role == PACE_ACCESS_UNKNOWN:
+            self.unknown_observations += 1
+            return False
+        try:
+            hash(key)
+        except TypeError as exc:
+            raise ValueError("PACE prefix utility key must be hashable") from exc
+        prior = self._entries.pop(key, None)
+        if prior is None:
+            prefix_hits = 0
+            scatter_hits = 0
+        else:
+            self._fingerprint ^= prior.fingerprint
+            prefix_hits, scatter_hits = self._decayed_counts(prior, epoch)
+        if access_role == PACE_ACCESS_PREFIX_HIT:
+            prefix_hits = min(PACE_TIER_MAX, prefix_hits + 1)
+            self.prefix_hit_observations += 1
+        else:
+            scatter_hits = min(PACE_TIER_MAX, scatter_hits + 1)
+            self.scatter_hit_observations += 1
+        fingerprint = self._entry_fingerprint(
+            key, prefix_hits, scatter_hits, epoch
+        )
+        self._entries[key] = _PACEPrefixUtilityEntry(
+            prefix_hits, scatter_hits, epoch, fingerprint
+        )
+        self._fingerprint ^= fingerprint
+        while len(self._entries) > self.max_entries:
+            _old_key, old = self._entries.popitem(last=False)
+            self._fingerprint ^= old.fingerprint
+            self.capacity_evictions += 1
+        return True
+
+    def utility_tier(self, key: Any, *, step: int) -> int:
+        try:
+            hash(key)
+        except TypeError as exc:
+            raise ValueError("PACE prefix utility key must be hashable") from exc
+        epoch = self._epoch(step)
+        return self._utility_tier_at_epoch(key, epoch)
+
+    def _utility_tier_at_epoch(self, key: Any, epoch: int) -> int:
+        """Trusted allocation-light lookup after adapter boundary checks."""
+
+        entry = self._entries.get(key)
+        if entry is None:
+            return PACE_TIER_MAX // 2
+        prefix_hits, scatter_hits = self._decayed_counts(entry, epoch)
+        return (
+            (prefix_hits + 1) * PACE_TIER_MAX
+            // (prefix_hits + scatter_hits + 2)
+        )
+
+    def compact_digest(self) -> tuple[Any, ...]:
+        """Return identifier-free state without allocating a snapshot mapping."""
+
+        return (
+            self.snapshot_version,
+            self.max_entries,
+            self.half_life_steps,
+            self.max_pending_chains,
+            self.max_pending_observations,
+            len(self._entries),
+            len(self._transactions),
+            self._pending_observation_count,
+            self.prefix_hit_observations,
+            self.scatter_hit_observations,
+            self.unknown_observations,
+            self.capacity_evictions,
+            self.staged_observations,
+            self.committed_observations,
+            self.rejected_observations,
+            self.committed_chains,
+            self.aborted_chains,
+            self.capacity_aborts,
+            self._reject_through_generation,
+            self._last_observation_step,
+            self._fingerprint,
+            self._transaction_fingerprint,
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "snapshot_version": self.snapshot_version,
+            "contract": "pace.transactional-prefix-role-utility.v2",
+            "max_entries": self.max_entries,
+            "half_life_steps": self.half_life_steps,
+            "max_pending_chains": self.max_pending_chains,
+            "max_pending_observations": self.max_pending_observations,
+            "entry_count": len(self._entries),
+            "pending_chain_count": len(self._transactions),
+            "pending_observation_count": self._pending_observation_count,
+            "prefix_hit_observations": self.prefix_hit_observations,
+            "scatter_hit_observations": self.scatter_hit_observations,
+            "unknown_observations": self.unknown_observations,
+            "capacity_evictions": self.capacity_evictions,
+            "staged_observations": self.staged_observations,
+            "committed_observations": self.committed_observations,
+            "rejected_observations": self.rejected_observations,
+            "committed_chains": self.committed_chains,
+            "aborted_chains": self.aborted_chains,
+            "capacity_aborts": self.capacity_aborts,
+            "reject_through_generation": self._reject_through_generation,
+            "last_observation_step": self._last_observation_step,
+            "entry_fingerprint": f"{self._fingerprint:064x}",
+            "pending_fingerprint": (
+                f"{self._transaction_fingerprint:064x}"
+            ),
+        }
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._fingerprint = 0
+        self._transactions.clear()
+        self._transaction_fingerprint = 0
+        self._pending_observation_count = 0
+        self._reject_through_generation = 0
+        self._last_observation_step = 0
+        self.prefix_hit_observations = 0
+        self.scatter_hit_observations = 0
+        self.unknown_observations = 0
+        self.capacity_evictions = 0
+        self.staged_observations = 0
+        self.committed_observations = 0
+        self.rejected_observations = 0
+        self.committed_chains = 0
+        self.aborted_chains = 0
+        self.capacity_aborts = 0
 
 
 def _finite_unit(value: float) -> float:
@@ -619,6 +1055,24 @@ class PACEPressureEpisodeTracker:
             ),
             "committed_resets": self.committed_resets,
         }
+
+    def compact_digest(self) -> tuple[Any, ...]:
+        """Return the exact constant-state episode projection without a dict."""
+
+        return (
+            self.snapshot_version,
+            self.high_threshold,
+            self.current_generation,
+            self.current_regime,
+            self.previous_generation,
+            self.previous_regime,
+            self.regime_switches,
+            self.observation_count,
+            self.pending_reset_generation,
+            self.pending_reset_regime,
+            self.last_committed_reset_generation,
+            self.committed_resets,
+        )
 
     @classmethod
     def from_snapshot(
@@ -1088,6 +1542,24 @@ class PACEChainCreditLedger:
             "coalesced_false_recalls": self.coalesced_false_recalls,
         }
 
+    def compact_digest(self) -> tuple[Any, ...]:
+        """Return bounded chain-credit state without snapshot serialization."""
+
+        return (
+            self.snapshot_version,
+            self.max_chains,
+            self.high_threshold,
+            len(self._chains),
+            self._fingerprint,
+            self.staged_recalls,
+            self.committed_chains,
+            self.aborted_chains,
+            self.capacity_aborts,
+            self.true_updates,
+            self.false_updates,
+            self.coalesced_false_recalls,
+        )
+
     def clear(self) -> None:
         self._chains.clear()
         self._fingerprint = 0
@@ -1120,14 +1592,14 @@ def compile_recency_tier(*, current_step: int, last_access_step: int) -> int:
 
 
 class PACEProtection(NamedTuple):
-    """Compact protection computed only from already-observed candidate state."""
+    """Frozen v6 protection compiled from already-observed candidate state."""
 
     reuse_tier: int
     frontier_tier: int
 
     def snapshot(self) -> dict[str, Any]:
         return {
-            "contract": PACE_COMPILED_STATE_CONTRACT,
+            "contract": PACE_LEGACY_COMPILED_STATE_CONTRACT,
             "reuse_tier": self.reuse_tier,
             "frontier_tier": self.frontier_tier,
         }
@@ -1136,7 +1608,7 @@ class PACEProtection(NamedTuple):
     def from_snapshot(cls, snapshot: Mapping[str, Any]) -> "PACEProtection":
         if set(snapshot) != {"contract", "reuse_tier", "frontier_tier"}:
             raise ValueError("PACE compiled protection fields are invalid")
-        if snapshot.get("contract") != PACE_COMPILED_STATE_CONTRACT:
+        if snapshot.get("contract") != PACE_LEGACY_COMPILED_STATE_CONTRACT:
             raise ValueError("PACE compiled protection identity is invalid")
         return cls(
             _strict_tier(snapshot["reuse_tier"], "reuse_tier"),
@@ -1215,7 +1687,7 @@ class PACECompiledWeights(NamedTuple):
     learner_update_count: int
     pressure_bin: int
     recency: int
-    chain_value: int
+    prefix_utility: int
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -1223,7 +1695,7 @@ class PACECompiledWeights(NamedTuple):
             "learner_update_count": self.learner_update_count,
             "pressure_bin": self.pressure_bin,
             "recency": self.recency,
-            "chain_value": self.chain_value,
+            "prefix_utility": self.prefix_utility,
         }
 
     @classmethod
@@ -1266,9 +1738,7 @@ class PACEProposalCandidate:
 
     key: Any
     eviction_size: int
-    recency_tier: int
-    reuse_tier: int
-    frontier_tier: int
+    prefix_utility_tier: int
 
 
 @dataclass(frozen=True)
@@ -1276,13 +1746,13 @@ class PACEExpertProposals:
     """Two independently reviewable victim plans over one safe window."""
 
     recency: tuple[Any, ...]
-    chain_value: tuple[Any, ...]
+    prefix_utility: tuple[Any, ...]
 
     def for_expert(self, expert: str) -> tuple[Any, ...]:
         if expert == "recency":
             return self.recency
-        if expert == "chain_value":
-            return self.chain_value
+        if expert == "prefix_utility":
+            return self.prefix_utility
         raise ValueError("PACE selected expert is invalid")
 
     def responsible_expert(
@@ -1296,19 +1766,24 @@ class PACEExpertProposals:
     def responsibility(self, *, selected_expert: str) -> dict[Any, str]:
         """Return exact disagreement responsibility in O(window)."""
 
-        selected = set(self.for_expert(selected_expert))
-        alternative = set(
-            self.for_expert(
-                "chain_value" if selected_expert == "recency" else "recency"
-            )
+        selected_plan = self.for_expert(selected_expert)
+        alternative_plan = self.for_expert(
+            "prefix_utility" if selected_expert == "recency" else "recency"
         )
+        if len(selected_plan) == len(alternative_plan) == 1:
+            key = selected_plan[0]
+            return {} if key == alternative_plan[0] else {key: selected_expert}
+        selected = set(selected_plan)
+        alternative = set(alternative_plan)
         return {
             key: selected_expert for key in selected if key not in alternative
         }
 
     @property
     def consensus(self) -> bool:
-        return set(self.recency) == set(self.chain_value)
+        if len(self.recency) == len(self.prefix_utility) == 1:
+            return self.recency[0] == self.prefix_utility[0]
+        return set(self.recency) == set(self.prefix_utility)
 
 
 def build_expert_proposals(
@@ -1316,7 +1791,7 @@ def build_expert_proposals(
     *,
     required_size: int,
 ) -> PACEExpertProposals:
-    """Build LRU and chain-value plans in O(window) with fixed 16x16 buckets."""
+    """Build LRU and prefix-utility plans in O(window) with 16 buckets."""
 
     if type(required_size) is not int or required_size <= 0:
         raise ValueError("PACE required proposal size must be positive")
@@ -1325,7 +1800,7 @@ def build_expert_proposals(
     recency: list[Any] = []
     recency_size = 0
     buckets: list[list[PACEProposalCandidate]] = [
-        [] for _bucket in range((PACE_TIER_MAX + 1) ** 2)
+        [] for _bucket in range(PACE_TIER_MAX + 1)
     ]
     for candidate in candidates:
         try:
@@ -1337,38 +1812,66 @@ def build_expert_proposals(
         seen.add(candidate.key)
         if type(candidate.eviction_size) is not int or candidate.eviction_size <= 0:
             raise ValueError("PACE proposal eviction size must be positive")
-        recency_tier = _strict_tier(candidate.recency_tier, "recency_tier")
-        reuse_tier = _strict_tier(candidate.reuse_tier, "reuse_tier")
-        frontier_tier = _strict_tier(candidate.frontier_tier, "frontier_tier")
+        utility_tier = _strict_tier(
+            candidate.prefix_utility_tier, "prefix_utility_tier"
+        )
         if recency_size < required_size:
             recency.append(candidate.key)
             recency_size += candidate.eviction_size
-        buckets[frontier_tier * (PACE_TIER_MAX + 1) + reuse_tier].append(
-            candidate
-        )
+        buckets[utility_tier].append(candidate)
         available += candidate.eviction_size
     if available < required_size:
         raise ValueError("PACE proposal window cannot release required size")
 
-    chain_value: list[Any] = []
-    chain_size = 0
+    prefix_utility: list[Any] = []
+    utility_size = 0
     for bucket in buckets:
         for candidate in bucket:
-            chain_value.append(candidate.key)
-            chain_size += candidate.eviction_size
-            if chain_size >= required_size:
+            prefix_utility.append(candidate.key)
+            utility_size += candidate.eviction_size
+            if utility_size >= required_size:
                 break
-        if chain_size >= required_size:
+        if utility_size >= required_size:
             break
-    if recency_size < required_size or chain_size < required_size:
+    if recency_size < required_size or utility_size < required_size:
         raise ValueError("PACE expert proposal is incomplete")
-    return PACEExpertProposals(tuple(recency), tuple(chain_value))
+    return PACEExpertProposals(tuple(recency), tuple(prefix_utility))
+
+
+def build_single_victim_expert_proposals(
+    candidates: Iterable[tuple[Any, int, int]],
+    *,
+    required_size: int,
+) -> PACEExpertProposals:
+    """One-pass common path without candidate wrappers, buckets, or sets."""
+
+    if type(required_size) is not int or required_size <= 0:
+        raise ValueError("PACE required proposal size must be positive")
+    recency_key: Any | None = None
+    utility_key: Any | None = None
+    lowest_utility = PACE_TIER_MAX + 1
+    for key, raw_tier, eviction_size in candidates:
+        try:
+            hash(key)
+        except TypeError as exc:
+            raise ValueError("PACE proposal key must be hashable") from exc
+        tier = _strict_tier(raw_tier, "prefix_utility_tier")
+        if type(eviction_size) is not int or eviction_size < required_size:
+            raise ValueError("PACE single-victim fast path is unavailable")
+        if recency_key is None:
+            recency_key = key
+        if tier < lowest_utility:
+            utility_key = key
+            lowest_utility = tier
+    if recency_key is None or utility_key is None:
+        raise ValueError("PACE proposal window is empty")
+    return PACEExpertProposals((recency_key,), (utility_key,))
 
 
 class PACEExpertSelector:
     """Constant-state deterministic weighted-fair choice between two plans."""
 
-    snapshot_version = 1
+    snapshot_version = 2
 
     def __init__(self, *, initial_credit: float = 0.5) -> None:
         if (
@@ -1379,11 +1882,11 @@ class PACEExpertSelector:
         ):
             raise ValueError("PACE selector credit must be finite and in [0, 1)")
         self.initial_credit = float(initial_credit)
-        self.chain_value_credit = float(initial_credit)
+        self.prefix_utility_credit = float(initial_credit)
         self.disagreement_count = 0
         self.consensus_count = 0
         self.recency_selection_count = 0
-        self.chain_value_selection_count = 0
+        self.prefix_utility_selection_count = 0
         self.credit_reset_count = 0
 
     def choose(
@@ -1396,37 +1899,68 @@ class PACEExpertSelector:
         if not isinstance(proposals, PACEExpertProposals):
             raise ValueError("PACE expert proposals are invalid")
         PACECompiledWeights.from_snapshot(compiled.snapshot())
+        return self.choose_compiled(
+            proposals,
+            pressure=_finite_unit(pressure),
+            compiled=compiled,
+        )
+
+    def choose_compiled(
+        self,
+        proposals: PACEExpertProposals,
+        *,
+        pressure: float,
+        compiled: PACECompiledWeights,
+    ) -> str:
+        """Choose from policy-owned proposals and already validated weights."""
+
         if proposals.consensus:
             self.consensus_count += 1
             return "recency"
         self.disagreement_count += 1
-        if _finite_unit(pressure) <= PACE_LRU_BYPASS_PRESSURE:
+        if pressure <= PACE_LRU_BYPASS_PRESSURE:
             self.recency_selection_count += 1
             return "recency"
-        self.chain_value_credit += compiled.chain_value / PACE_WEIGHT_SCALE
-        if self.chain_value_credit >= 1.0:
-            self.chain_value_credit -= 1.0
-            self.chain_value_selection_count += 1
-            return "chain_value"
+        self.prefix_utility_credit += compiled.prefix_utility / PACE_WEIGHT_SCALE
+        if self.prefix_utility_credit >= 1.0:
+            self.prefix_utility_credit -= 1.0
+            self.prefix_utility_selection_count += 1
+            return "prefix_utility"
         self.recency_selection_count += 1
         return "recency"
 
     def reset_credit(self) -> None:
-        self.chain_value_credit = self.initial_credit
+        self.prefix_utility_credit = self.initial_credit
         self.credit_reset_count += 1
 
     def snapshot(self) -> dict[str, Any]:
         return {
             "snapshot_version": self.snapshot_version,
-            "contract": "pace.deterministic-weighted-fair-selector.v1",
+            "contract": "pace.deterministic-weighted-fair-selector.v2",
             "initial_credit": self.initial_credit,
-            "chain_value_credit": self.chain_value_credit,
+            "prefix_utility_credit": self.prefix_utility_credit,
             "disagreement_count": self.disagreement_count,
             "consensus_count": self.consensus_count,
             "recency_selection_count": self.recency_selection_count,
-            "chain_value_selection_count": self.chain_value_selection_count,
+            "prefix_utility_selection_count": (
+                self.prefix_utility_selection_count
+            ),
             "credit_reset_count": self.credit_reset_count,
         }
+
+    def compact_digest(self) -> tuple[Any, ...]:
+        """Return selector state without allocating its snapshot mapping."""
+
+        return (
+            self.snapshot_version,
+            self.initial_credit,
+            self.prefix_utility_credit,
+            self.disagreement_count,
+            self.consensus_count,
+            self.recency_selection_count,
+            self.prefix_utility_selection_count,
+            self.credit_reset_count,
+        )
 
     @classmethod
     def from_snapshot(cls, snapshot: Mapping[str, Any]) -> "PACEExpertSelector":
@@ -1434,18 +1968,18 @@ class PACEExpertSelector:
             "snapshot_version",
             "contract",
             "initial_credit",
-            "chain_value_credit",
+            "prefix_utility_credit",
             "disagreement_count",
             "consensus_count",
             "recency_selection_count",
-            "chain_value_selection_count",
+            "prefix_utility_selection_count",
             "credit_reset_count",
         }
         if (
             set(snapshot) != expected
             or snapshot.get("snapshot_version") != cls.snapshot_version
             or snapshot.get("contract")
-            != "pace.deterministic-weighted-fair-selector.v1"
+            != "pace.deterministic-weighted-fair-selector.v2"
         ):
             raise ValueError("PACE selector snapshot identity is invalid")
         initial_credit = snapshot["initial_credit"]
@@ -1454,7 +1988,7 @@ class PACEExpertSelector:
         ):
             raise ValueError("PACE selector snapshot initial credit is invalid")
         selector = cls(initial_credit=float(initial_credit))
-        credit = snapshot["chain_value_credit"]
+        credit = snapshot["prefix_utility_credit"]
         if (
             isinstance(credit, bool)
             or not isinstance(credit, (int, float))
@@ -1462,12 +1996,12 @@ class PACEExpertSelector:
             or not 0.0 <= float(credit) < 1.0
         ):
             raise ValueError("PACE selector snapshot credit is invalid")
-        selector.chain_value_credit = float(credit)
+        selector.prefix_utility_credit = float(credit)
         for field in (
             "disagreement_count",
             "consensus_count",
             "recency_selection_count",
-            "chain_value_selection_count",
+            "prefix_utility_selection_count",
             "credit_reset_count",
         ):
             value = snapshot[field]
@@ -1476,89 +2010,11 @@ class PACEExpertSelector:
             setattr(selector, field, value)
         if (
             selector.recency_selection_count
-            + selector.chain_value_selection_count
+            + selector.prefix_utility_selection_count
             != selector.disagreement_count
         ):
             raise ValueError("PACE selector snapshot counters are inconsistent")
         return selector
-
-
-def _chain_evictability_tier(reuse_tier: int, frontier_tier: int) -> int:
-    reuse = _strict_tier(reuse_tier, "reuse_tier")
-    frontier = _strict_tier(frontier_tier, "frontier_tier")
-    chain = (PACE_TIER_MAX - frontier) * 16 + (PACE_TIER_MAX - reuse)
-    return (chain * PACE_TIER_MAX + 127) // 255
-
-
-def pace_evictability_tier(
-    recency_tier: int,
-    reuse_tier: int,
-    frontier_tier: int,
-    compiled: PACECompiledWeights,
-) -> int:
-    """Compatibility-only scalar projection; v6 selection uses real plans."""
-
-    recency = _strict_tier(recency_tier, "recency_tier")
-    chain_tier = _chain_evictability_tier(reuse_tier, frontier_tier)
-    return (
-        compiled.recency * recency
-        + compiled.chain_value * chain_tier
-        + 128
-    ) >> 8
-
-
-def pace_expert_blame(
-    recency_tier: int,
-    reuse_tier: int,
-    frontier_tier: int,
-    compiled: PACECompiledWeights,
-) -> tuple[float, float]:
-    """Compatibility-only scalar shares; v6 Ghosts use exact responsibility."""
-
-    recency = _strict_tier(recency_tier, "recency_tier")
-    chain = _chain_evictability_tier(reuse_tier, frontier_tier)
-    contributions = (
-        compiled.recency * recency,
-        compiled.chain_value * chain,
-    )
-    total = sum(contributions)
-    if total <= 0:
-        return (
-            compiled.recency / PACE_WEIGHT_SCALE,
-            compiled.chain_value / PACE_WEIGHT_SCALE,
-        )
-    return tuple(value / total for value in contributions)  # type: ignore[return-value]
-
-
-@dataclass(frozen=True)
-class PACECandidate:
-    """Safe normalized state for one complete eviction unit."""
-
-    key: Any
-    logical_bytes: int
-    token_start: int
-    token_count: int
-    age_steps: int
-    access_count: int
-    reuse_count: int = 0
-    # Logical replay cannot observe production active-request sharing.  Keep
-    # that absence explicit until scoring instead of claiming an observed zero.
-    shared_prefix_degree: int | None = None
-    dependent_count: int | None = None
-    is_complete: bool | None = None
-    position_known: bool = True
-
-
-@dataclass(frozen=True)
-class PACERanking:
-    """One immutable scoring result used by selection and feedback commit."""
-
-    pressure: float
-    weights: Mapping[str, float]
-    expert_evictability: Mapping[Any, Mapping[str, float]]
-    combined_evictability: Mapping[Any, float]
-    expert_blame: Mapping[Any, Mapping[str, float]]
-    evictability_tier: Mapping[Any, int]
 
 
 class PressureAdaptiveExpertWeights:
@@ -1567,8 +2023,8 @@ class PressureAdaptiveExpertWeights:
     def __init__(
         self,
         *,
-        low_prior: Sequence[float] = (0.72, 0.28),
-        high_prior: Sequence[float] = (0.12, 0.88),
+        low_prior: Sequence[float] = (0.50, 0.50),
+        high_prior: Sequence[float] = (0.50, 0.50),
         fast_eta: float = 0.45,
         slow_eta: float = 0.08,
         fast_share: float = 0.04,
@@ -2019,120 +2475,17 @@ class PACEGhostTracker:
         self.unknown_recalls = 0
 
 
-def rank_candidates(
-    candidates: Sequence[PACECandidate],
-    *,
-    pressure: float,
-    learner: PressureAdaptiveExpertWeights,
-) -> PACERanking:
-    """Diagnostic compatibility wrapper over the compiled tier scorer."""
-
-    if not candidates:
-        return PACERanking(
-            _finite_unit(pressure), learner.weights(pressure), {}, {}, {}, {}
-        )
-
-    compiled = learner.compiled_weights(pressure)
-    weights = learner.weights(pressure)
-    expert_rows: dict[Any, dict[str, float]] = {}
-    combined: dict[Any, float] = {}
-    blame: dict[Any, dict[str, float]] = {}
-    tiers: dict[Any, int] = {}
-    for candidate in candidates:
-        protection = compile_candidate_protection(
-            access_count=candidate.access_count,
-            reuse_count=candidate.reuse_count,
-            token_start=candidate.token_start,
-            token_count=candidate.token_count,
-            shared_prefix_degree=candidate.shared_prefix_degree,
-            dependent_count=candidate.dependent_count,
-            is_complete=candidate.is_complete,
-            position_known=candidate.position_known,
-        )
-        expert_tiers = (
-            min(PACE_TIER_MAX, max(0, candidate.age_steps).bit_length()),
-            _chain_evictability_tier(
-                protection.reuse_tier,
-                protection.frontier_tier,
-            ),
-        )
-        scores = {
-            expert: expert_tiers[index] / PACE_TIER_MAX
-            for index, expert in enumerate(PACE_EXPERTS)
-        }
-        expert_rows[candidate.key] = scores
-        tier = pace_evictability_tier(
-            expert_tiers[0],
-            protection.reuse_tier,
-            protection.frontier_tier,
-            compiled,
-        )
-        tiers[candidate.key] = tier
-        combined[candidate.key] = tier / PACE_TIER_MAX
-        blame_values = pace_expert_blame(
-            expert_tiers[0],
-            protection.reuse_tier,
-            protection.frontier_tier,
-            compiled,
-        )
-        blame[candidate.key] = dict(zip(PACE_EXPERTS, blame_values, strict=True))
-    return PACERanking(
-        _finite_unit(pressure),
-        weights,
-        expert_rows,
-        combined,
-        blame,
-        tiers,
-    )
-
-
-def select_required(
-    candidates: Sequence[PACECandidate],
-    ranking: PACERanking,
-    *,
-    required_free_bytes: int,
-) -> list[Any]:
-    """Diagnostic exact-byte wrapper using constant-count integer buckets."""
-
-    if required_free_bytes <= 0:
-        return []
-    buckets: list[list[PACECandidate]] = [
-        [] for _tier in range(PACE_TIER_MAX + 1)
-    ]
-    available = 0
-    for candidate in candidates:
-        if candidate.logical_bytes <= 0:
-            raise ValueError("PACE candidate bytes must be positive")
-        try:
-            tier = ranking.evictability_tier[candidate.key]
-        except KeyError as exc:
-            raise ValueError("PACE ranking is incomplete") from exc
-        buckets[_strict_tier(tier, "evictability_tier")].append(candidate)
-        available += candidate.logical_bytes
-    if available < required_free_bytes:
-        raise ValueError("PACE candidates cannot free the required bytes")
-    selected: list[Any] = []
-    released = 0
-    for tier in range(PACE_TIER_MAX, -1, -1):
-        for candidate in buckets[tier]:
-            selected.append(candidate.key)
-            released += candidate.logical_bytes
-            if released >= required_free_bytes:
-                return selected
-    return selected
-
-
 __all__ = [
     "PACE_EXPERTS",
     "PACE_LEGACY_POLICY_ID",
     "PACE_LEGACY_SCORING_CONTRACT",
+    "PACE_LEGACY_COMPILED_STATE_CONTRACT",
     "PACE_POLICY_ID",
     "PACE_COMPILED_STATE_CONTRACT",
     "PACE_PRESSURE_BINS",
     "PACE_LRU_BYPASS_PRESSURE",
     "PACE_TIER_MAX",
     "PACE_WEIGHT_SCALE",
-    "PACECandidate",
     "PACEChainCommit",
     "PACEChainCreditLedger",
     "PACECompiledWeights",
@@ -2142,7 +2495,6 @@ __all__ = [
     "PACEProposalCandidate",
     "PACEProtection",
     "PACEPressureEpisodeTracker",
-    "PACERanking",
     "PressureAdaptiveExpertWeights",
     "PACE_MISS_EWMA_ALPHA",
     "PACE_SCORING_CONTRACT",
@@ -2151,15 +2503,20 @@ __all__ = [
     "PACE_PREFIX_BREAK_TRUE",
     "PACE_PREFIX_BREAK_UNKNOWN",
     "PACE_PREFIX_BREAK_TRACKER_CAP",
+    "PACE_ACCESS_PREFIX_HIT",
+    "PACE_ACCESS_ROLES",
+    "PACE_ACCESS_SCATTER_HIT",
+    "PACE_ACCESS_UNKNOWN",
+    "PACE_PREFIX_UTILITY_CAP",
+    "PACE_PREFIX_UTILITY_HALF_LIFE_STEPS",
+    "PACEPrefixUtilityTracker",
     "PrefixBreakOutcomeTracker",
+    "PrefixBreakCompletedResult",
     "PrefixBreakFinishResult",
     "compile_candidate_protection",
     "compile_recency_tier",
     "build_expert_proposals",
+    "build_single_victim_expert_proposals",
     "pace_effective_pressure",
-    "pace_evictability_tier",
-    "pace_expert_blame",
     "pace_prefix_break_feedback_scale",
-    "rank_candidates",
-    "select_required",
 ]

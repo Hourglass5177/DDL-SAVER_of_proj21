@@ -31,7 +31,7 @@ primary admission    CPU replacement     SSD backing/load gate
 | mode | CPU replacement | 发布状态 |
 |---|---|---|
 | `saver` | 既有八维评分 + Ghost引导的负熵正则乘法权重更新 | 默认兼容路径 |
-| `pace`（输入别名`ghost-pace`） | `ghost-pace.v6`双proposal精确责任 + 请求链事务Ghost反馈 | 非默认候选 |
+| `pace`（输入别名`ghost-pace`） | `ghost-pace.v8` prefix-role utility双proposal + 请求链事务反馈 | 非默认候选 |
 | `lru` | 同数据面、准入和backing合同下的LRU候选顺序 | baseline |
 | `arc` | vLLM原生ARC路径 | 历史诊断基线 |
 
@@ -81,9 +81,10 @@ primary admission    CPU replacement     SSD backing/load gate
 
 策略必须显式处理 `None`。当前 load gate 在 APC 和成本不可用时保持正确性优先，允许已校验的外部块恢复；不得把未知重算成本当成 0 后错误拒绝全部 SSD load。重算画像通过请求`kv_transfer_params`携带`saver_recompute_cost_us`、`saver_recompute_tokens`和`saver_recompute_source`；duration和tokens必须有限且为正。正式goodput只接受同commit、同model、同context、native/no-APC低负载顺序cold prefill的中位数画像，功能门禁中实际token数不足的短target不得外推。SSD catalog逐块探测不做成本准入，完整prefix收集后才以聚合成本决策一次，避免固定margin被逐块重复放大。
 
-PACE的`reuse-density`以确认的`reuse_count`为主；首次access只是准入/存在证据，不是reuse。
-实现可用小权重的`max(0, access_count-1)`防御历史计数不完整，但不得再使用
-`max(access_count,reuse_count)`使显式reuse信号失效，也不得让失败insert增加reuse保护。
+`reuse/frontier` tier只属于冻结的v2–v6历史证据，当前v8 victim排序不得读取或重新编译它们。
+通用`PolicySignals`仍保留`access_count/reuse_count/dependent_count`供非PACE策略、准入和诊断使用，
+但生产PACE候选输入只能携带当前逻辑content的已提交`prefix_utility` tier、逻辑group geometry与
+LRU顺序；失败insert不得生成utility访问角色。
 
 `pace`选择压力由当前adapter已观测的CPU miss EWMA（`alpha=0.05`）和occupancy组成：miss
 churn占`0.85`，occupancy只作`0.15`下限，避免“只要发生replacement就永远等于1”的退化。
@@ -99,21 +100,24 @@ hit/miss维护同式EWMA；它仍是顺序replacement压力代理，不包含act
 PACE native reference replay必须从捕获的raw occupancy、miss EWMA和样本数重新计算同一
 effective pressure，并逐项核对availability；不得直接信任一个可手改的最终pressure数值。
 
-PACE v6沿用已闭合的compiled tier字节，把候选保护编译移出驱逐热路径。`reuse_tier`和`frontier_tier`只在请求位置绑定、真实
-ready/reuse或request-finish等已发生边界更新；批量位置绑定只在完整order后做一次`O(prefix)`
-编译，逐块lookup只在dependent bit-length跨`1/2/4/8`时刷新至多四个历史frontier，禁止每块
-重扫整个prefix形成`O(prefix²)`；`recency_tier`仍在每次decision由当前scheduler
-step与最后真实访问步计算，不能缓存旧年龄。未绑定请求位置或逻辑回放有界history已经截断时
-`position_known=false`，不得把默认`token_start=0`误作前缀头部证据。已知位置使用
-`max(0, 10 - (token_start // token_count).bit_length())`形成跨长上下文缓慢衰减的基础保护，
-再叠加已经观测的dependent/sharing/completion证据；不读取未来request length。三类tier均为
-`[0,15]`整数。`recency`按窗口LRU顺序提出完整方案；`chain_value`按最低frontier、最低reuse、
-LRU tie-break用固定16×16桶提出另一完整方案。学习器只在可归责的首断点Ghost recall事务提交后
-重建17个pressure bin的双专家整数权重（总和256）；选择只读取当前bin和候选紧凑状态，不再把
-三个相关feature contribution冒充三个独立策略专家。选择和责任闭合均为`O(window)`，没有
-full-resident扫描、候选排序、median、逐候选`log1p`或临时`PolicySignals`快照。
-`effective_pressure<=0.20`时选择`recency`方案；高压使用确定性weighted-fair调度，使在线权重
-控制两套真实方案的选择频率。
+PACE v8沿用v7语义，每个逻辑content只维护两个4-bit饱和计数：`prefix_hit`与`scatter_hit`。默认tier为7；
+`prefix_hit`提高保护tier，`scatter_hit`降低保护tier，以加一平滑输出`[0,15]`整数。计数按64个
+scheduler/event step的epoch惰性右移，最多65,536项；反馈更新、查询、LRU容量淘汰和增量
+fingerprint均为摊销`O(1)`，不扫描整张表。访问角色先按opaque generation暂存，pending chain和
+pending observation各自hard cap 4096；只有请求完整且无乱序、残缺、rollback或tracker淘汰时
+才整链提交，否则全部丢弃。
+
+`recency`按当前窗口LRU顺序提出完整方案；`prefix_utility`按最低utility tier、再按LRU顺序提出
+另一完整方案。两个pressure bank均从`0.5/0.5`中性先验开始；
+`effective_pressure<=0.20`硬选择`recency`，更高压力使用确定性weighted-fair调度，随后只由可归责
+首断点Ghost recall的事务提交修改fast/slow权重。常见单group、`n=1`路径一次扫描同时取得LRU头
+与最低utility，不构造candidate wrapper、bucket或proposal set；多group/`n>1`通用路径使用固定
+16个utility桶，仍为`O(window)`。当前scoring contract为
+`pace.causal-prefix-role-utility-two-proposal.v8`，compiled candidate contract为
+`pace.compiled-prefix-utility-candidate-tier.v4`。v6 reuse/frontier compiler与scalar ranking不在
+当前engine/adapters中；历史`PACEProtection`只作只读证据，不能送入v8选择。普通生产的单group、
+`n=1`由adapter在候选窗口、group geometry和content identity闭合后走可信内部pair stream；外部、
+diagnostic与native输入仍走完整Mapping/schema校验。两条路径必须产生相同proposal、责任和victim。
 
 ## 3. 决策合同
 
@@ -182,14 +186,15 @@ full-resident扫描、候选排序、median、逐候选`log1p`或临时`PolicySi
 1. 先在原`max(64,4*n)`物理候选窗口内按native content identity合并同一逻辑KV块的可见group，
    对逻辑块只评分一次，再从选中逻辑组中精确返回`n`个原窗口物理key；不得扩窗、读取窗口外
    resident对象或因group交错把每个物理key独立当成不同逻辑收益；
-2. victim选择只形成物理pending proposal，不创建Ghost、不更新专家；`recency`与`chain_value`
+2. victim选择只形成物理pending proposal，不创建Ghost、不更新专家；`recency`与`prefix_utility`
    分别给出完整方案后，只有选中方案逐出、另一方案保留的逻辑content才具有相对责任。cache
    policy实际删除本轮有效proposal中的首个物理key后，才把pressure和唯一责任专家写入最多
    512项的Ghost registry；两方案共识项不登记相对责任，同一逻辑淘汰的后续group不得重复登记；
 3. 进入下一次decision仍未应用的proposal必须丢弃；fallback、无proposal物理淘汰或未应用
    proposal都不训练；
-4. 同一请求的全部预期KV group真实ready后，逻辑content才可产生一次延迟loss并写入该请求的
-   opaque generation事务；请求结束前不得改变learner。按scheduler step半衰期衰减，过旧recall
+4. 同一请求的全部预期KV group真实ready后，逻辑content才可产生一次延迟loss，并把本次
+   `prefix_hit/scatter_hit/unknown`访问角色与Ghost credit分别写入同一opaque generation的有界
+   事务；请求结束前不得改变learner或prefix utility。按scheduler step半衰期衰减，过旧recall
    记为censored，不把“长期没回来”反推为奖励；
 5. registry溢出、recall和censored recall分别计数；同一content已有未消费Ghost时保留首次
    责任，不以较晚proposal覆盖；
@@ -197,19 +202,23 @@ full-resident扫描、候选排序、median、逐候选`log1p`或临时`PolicySi
    小幅回归防止一次热点永久主导；在线pressure发生regime切换时只标记目标fast bank，直到
    干净chain finish才事务化重置一次并重置selector credit，slow memory保留。只在事务提交后
    编译17个pressure bin，选择仍只遍历当前候选窗口；
-7. compiled-only候选不得混入raw字段，raw+compiled诊断行必须逐项闭合；旧recency tier、错误
-   geometry、未知位置伪装为位置0或不匹配的compiled weights均fail closed并由adapter回退LRU。
+7. current compiled-only候选只允许当前contract、`pace_prefix_utility_tier`和必要的LRU/group字段；
+   不得混入reuse/frontier、旧recency、raw protection或错误geometry。不匹配的contract、缺失/
+   越界utility tier、陈旧compiled weights均fail closed并由adapter回退LRU。native reference只
+   复用捕获的current utility tier，不从raw token/frontier状态重算一个替代值。
 8. 数据层只在完整逻辑CPU访问结果闭合后生成`prefix_break_recall=true|false|unknown`：此前链
    连续时当前首个miss为`true`（`token_start=0`的miss也属于首缺口），此前已有miss才为
-   `false`；乱序、残缺、未闭合multi-group或tracker淘汰均为`unknown`。hit只推进连续链，
-   不保留待消费outcome。runner/coordinator拥有tracker，active descriptor和待消费outcome
+   `false`；乱序、残缺、未闭合multi-group或tracker淘汰均为`unknown`。完整hit同时产生
+   `prefix_hit`（此前连续）或`scatter_hit`（此前已有miss），并保留到真实ready/成功逻辑反馈
+   边界消费；miss的访问角色为`unknown`。runner/coordinator拥有tracker，active descriptor和待消费result
    各自hard cap 4096；显式注册返回单调generation，descriptor淘汰后携旧generation的晚到事件
    只能得到unknown，观察路径绝不自动重新注册。
    request ID只作tracker内部关联，策略只收到三态和opaque generation；tracker decision摘要仅含单调generation、
    outcome sequence、状态和计数，不含request ID的明文、repr或hash。
 9. 真实Ghost recall只有首断点`true`形成`1.0*decay`的一热责任loss；`false`仅保留为复用审计，
    不产生主乘法权重更新；`unknown`同样不更新。unknown仍消费已提交Ghost，不能降级为false；
-   一旦出现unknown、乱序、残缺、rollback或tracker/cap淘汰，整条generation事务必须丢弃。
+   一旦出现unknown、乱序、残缺、rollback或tracker/cap淘汰，Ghost credit和全部已暂存访问角色
+   都必须随整条generation事务丢弃，不能让rollback污染后续utility。
    完整事务固定为pending decision → 真实physical eviction → Ghost → 真实ready recall；
    resource-skipped、失败删除、失败ready或未应用proposal都不得学习。
 10. 同一generation至多提交一个聚合true更新；重复false只合并计数，不得把首断点之后的散点
@@ -217,14 +226,15 @@ full-resident扫描、候选排序、median、逐候选`log1p`或临时`PolicySi
 11. true始终允许进入slow；只有其驱逐episode与请求结束时当前episode相同、且两端都处于已观测
     高压区时才同时进入fast。跨episode或低压true不得追写fast。episode只由
     `effective_pressure > 0.20`的在线变化生成，不读取phase/scenario/pressure_class标签。
-12. chain ledger最多4096条，每条只保存常数大小的计数、质量、pressure和双专家一热责任；请求结束
-    commit/abort摊销`O(1)`。生产和replay必须在同一结束边界提交，原生决策快照同时绑定episode、
-    chain摘要和最后一次已应用反馈。
+12. Ghost chain ledger最多4096条，每条只保存常数大小的计数、质量、pressure和双专家一热责任；
+    utility事务全局最多4096个pending结果。每个结果暂存/丢弃摊销`O(1)`，clean finish提交为
+    `O(该chain结果数)`，整条请求摊销仍为每结果`O(1)`。生产和replay必须在同一结束边界提交，
+    原生决策快照同时绑定episode、两个事务摘要、utility fingerprint和最后一次已应用反馈。
 
-PACE策略身份为`ghost-pace.v6`，scoring/learner contract为
-`pace.causal-two-proposal-transactional-chain-value.v7`；compiled-state contract为
-`pace.compiled-two-expert-pressure-bank-candidate-tier.v3`。v1/v2/v3/v4/v5只读历史身份不得由
-当前factory构造。
+PACE策略身份为`ghost-pace.v8`，scoring/learner contract为
+`pace.causal-prefix-role-utility-two-proposal.v8`；compiled-state contract为
+`pace.compiled-prefix-utility-candidate-tier.v4`。v1/v2/v3/v4/v5/v6/v7只读历史身份不得由当前
+factory构造。
 
 既有`saver`与新`pace`的准确公开名称是“Ghost引导的负熵正则乘法权重更新”；新`pace`是其
 压力条件化双proposal精确责任改革候选。除非后续给出与实现一致的目标函数和推导，比赛材料
@@ -259,11 +269,12 @@ run-scoped JSONL 至少包含。汇总consumer兼容可选的`event_count`并按
   logical-position账只用于prefix coverage，二者不可互推。缺失、重复、来源不一致、
   计数不闭合或malformed aggregate event令整点funnel无效；`prepared`不计GPU完成。
 
-PACE的`policy_feedback`和`policy_weight_update`必须携带`policy_mode=pace`；逻辑Ghost事件还须
-携带`ghost_feedback_scope=logical_content`、logical content identity、三态反馈及实际scale。
+PACE的`policy_feedback`和`policy_weight_update`必须携带`policy_mode=pace`；逻辑ready反馈还须
+携带logical content identity、三态Ghost反馈、access role及实际scale；Ghost事件携带
+`ghost_feedback_scope=logical_content`。
 请求结束才产生的权重事件使用`ghost_feedback_scope=logical_content_chain`，并记录opaque
 generation、事务提交摘要及更新前后权重；不得把recall时的stage遥测冒充已更新learner。
-diagnostic decision可记录完整有界candidate table；每行只含两个expert rank、三个观测tier、
+diagnostic decision可记录完整有界candidate table；每行只含两个expert rank、一个utility tier、
 两个proposal membership、selected、全表一致的selected expert和仅分歧selected项存在的责任。
 此前最近一次真正更新learner的反馈只能作为decision-level
 `last_applied_prefix_break_feedback`记录；它不是当前candidate或当前selected victim的未来反馈。

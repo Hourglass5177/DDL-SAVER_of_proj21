@@ -47,18 +47,27 @@
   total-wall P95为LRU的`1.180624x`、fallback为0；速度guardrail通过，但双主门失败。
   全部连续增益只来自`multi_tenant`，cold/learn/recall及其余五类场景均为0。v6冻结为
   Fast No-Go；没有重跑LRU/Belady/cost、candidate repeat、heldout、原生A/B或矩阵。
+- Ghost-PACE v7已闭合prefix-role utility、请求链事务、双中性bank、低压LRU旁路及生产/replay
+  同义，最终聚焦测试为`26 passed`和`46 passed`。唯一云端source粗筛的core/production/
+  logical replay mean分别为`189.166/353.650/99.614 us`；logical replay超过冻结绝对可行上界
+  `39.564 us`约`2.52x`，因此冻结为source No-Go，未运行canonical Fast，也未重跑LRU。
+- Ghost-PACE v8等价降本已实现：普通生产使用可信单group pair stream，普通replay直接扫
+  `ResidentCandidate`，selector与digest不再构造重复snapshot/rank对象；strict diagnostic/native
+  路径保留。聚焦验证为`27 passed in 11.37s`和`46 passed in 11.48s`。唯一有效云端source粗筛
+  core/production/logical replay mean为`18.615/43.359/31.647 us`，fallback 0且两步选择语义闭合；
+  logical replay低于`39.564 us`硬门，故只解锁一次canonical Fast，尚无命中或系统收益结论。
 
 ### 当前唯一任务
 
-v6已实现、推送并按Fast双门失败停止。当前唯一任务改为**v7实现前的最便宜可行性审计**：
-只用已有v6/LRU/Belady工件和当前源码，确认“已断链块优先淘汰/连续prefix边际价值”是否能在
-64块窗口和无未来信息下真实可观测，并把候选热路径预算收紧到接近LRU的可通过范围。
-v6已证明精确责任和漂移事务可以正确闭合，但不能证明`chain_value`信号具有广泛预测力：其
-`+3,888`普通命中中有`2,576`是首断点后散点，而连续增益只在multi-tenant的shift/adapt出现。
-下一方向必须直接表达“淘汰此块对当前已观测连续prefix覆盖的边际损失”，同时保留低压recency
-保险和高压在线自适应；不复活v6权重、扩Ghost、调seed/rate或换容量。在因果信号与成本上界
-闭合前，不修改代码、不运行新回放。完整v6证据见
-[Ghost-PACE v6改革、实现与Fast审计](analysis/2026-08-05-ghost-pace-v6-policy-reform-audit.md)。
+v7已按source成本失败停止；v8在不改变候选、utility、压力、Ghost责任和反馈语义的前提下通过
+聚焦正确性及source成本门。当前唯一任务是**形成clean v8 checkpoint并运行一次canonical Fast**。
+只生成v8 decision/evaluation；冻结LRU、Belady、cost、access SHA、Qwen3-4B revision、455块容量、
+CPU 0与`logical_production_bounded`全部继承，不重跑纯LRU或任何旧固定点。
+
+Fast主门仍是连续prefix相对LRU至少`+0.25 pp`，且按冻结外部成本计算的净节省严格高于LRU；
+guardrail为fallback 0、P95不超过LRU `3x`、状态有界、无未来信息和`O(window)`。最终研究目标仍
+依次是有效上下文扩展、吞吐、连续prefix命中，再是延迟；本次逻辑Fast不会冒充原生上下文或吞吐
+结论。完整证据见[Ghost-PACE v6改革、实现与Fast审计](analysis/2026-08-05-ghost-pace-v6-policy-reform-audit.md)。
 
 纯LRU未修改，新carry-forward authority SHA为`f0c18b7d...6696`；v6 Fast adjudication SHA为
 `f274bcc2...8312`，目录manifest SHA为`6733b150...f454`。不自动授权Candidate、heldout或原生A/B。
@@ -148,20 +157,23 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-先做两个不生成decision的便宜证伪：一是用冻结bounded Belady ordinary数学ceiling换算新候选允许的最大
-decision-wall增量；二是审计当前可观测信号能否在不引入request/phase/scenario或未来信息的
-前提下识别“已断链后的散点块”。任一不成立就停止该v7设计，不实现。
-
-只有信号可观测、`O(window)`/有界状态和近LRU成本预算三者同时闭合，才为下一候选写新的
-Fast Go和固定靶点。v6、纯LRU、Belady和cost都不重跑；Candidate、heldout、原生A/B、
-goodput与容量仍未授权。
+先复核完整diff、记录source工件并形成clean checkpoint；随后在新的云端detached worktree只生成
+一次v8 canonical decision，使用既有source-first分析和冻结LRU authority裁决连续prefix、净节省
+及P95/fallback。若任一主门失败立即No-Go；双门通过也只解锁Candidate repeat，不能提前运行
+heldout、原生A/B、goodput、容量或完整消融。
 
 ### 立即停止条件
 
 - 修改超出策略、replay、直接合同、聚焦测试和必要信号接线的范围；
-- 继续调v6权重/Ghost容量，或复活`ghost-pace.v1/v2/v3/v4/v5/v6`固定点；
+- 继续调v6/v7权重、utility常数或Ghost容量，或复活`ghost-pace.v1/v2/v3/v4/v5/v6/v7`固定点；
 - 追加seed/rate/8192、换容量或绕过任一已冻结双门失败；
-- v7信号需要request ID、phase/scenario、未来长度或窗口外victim状态才能成立；
+- v8改变v7候选集合、proposal、压力、utility、Ghost责任或反馈语义，或需要request ID、
+  phase/scenario、未来长度、窗口外victim状态；
+- access role、utility、生产/replay同义、事务责任或既有因果microtrace任一聚焦合同失败；
+- 常见单group、`n=1`热路径仍构造逐候选metadata dict/wrapper、rank map或四份snapshot dict；
+- 重跑已经通过的v8 source，或重跑未修改的LRU/Belady/cost；
+- canonical身份未绑定clean v8 checkpoint、冻结access/cost/capacity/model/CPU，或生成第二遍v8
+  decision来绕过第一次结果；
 - ledger打开后改变冻结v4 decision semantic、选择计时边界或policy持久状态超过`O(1)`；
 - ledger行含request ID、phase/scenario、未来长度，或汇总不能闭合tracker真实计数；
 - v4三态依赖未来request length、raw request ID、phase/scenario，或把unknown伪装成false；

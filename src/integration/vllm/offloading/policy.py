@@ -42,7 +42,6 @@ from src.saver.scoring.pace_learner import (
     PACE_PREFIX_BREAK_TRACKER_CAP,
     PACE_PREFIX_BREAK_UNKNOWN,
     PrefixBreakOutcomeTracker,
-    compile_candidate_protection,
     pace_effective_pressure,
 )
 from src.saver.storage.base import Tier
@@ -55,9 +54,6 @@ class _SignalState:
     position_known: bool = False
     access_count: int = 0
     reuse_count: int = 0
-    pace_reuse_tier: int = 0
-    pace_frontier_tier: int = 0
-    pace_dependent_count: int = 0
     last_access_step: int = 0
     dependent_count: int = 0
     request_positions: dict[str, int] = field(default_factory=dict)
@@ -399,26 +395,6 @@ class SAVERPolicyCoordinator:
             else state.dependent_count
         )
 
-    def _refresh_pace_protection(self, state: _SignalState) -> None:
-        """Compile stable observed protection outside the eviction hot path."""
-
-        if self.policy_mode != "pace":
-            return
-        dependent_count = self._observed_dependent_count(state)
-        protection = compile_candidate_protection(
-            access_count=state.access_count,
-            reuse_count=state.reuse_count,
-            token_start=state.token_start,
-            token_count=max(1, state.token_count),
-            shared_prefix_degree=max(0, len(state.active_requests) - 1),
-            dependent_count=dependent_count,
-            is_complete=state.finished_owners > 0 and not state.active_requests,
-            position_known=state.position_known,
-        )
-        state.pace_reuse_tier = protection.reuse_tier
-        state.pace_frontier_tier = protection.frontier_tier
-        state.pace_dependent_count = dependent_count
-
     def _trim_states(self, *, protected: OffloadKey | None = None) -> None:
         while len(self._states) > self.max_entries:
             victim = next(
@@ -621,10 +597,8 @@ class SAVERPolicyCoordinator:
         block_tokens: int,
     ) -> None:
         order = self._lookup_order.setdefault(req_id, [])
-        initial_order_length = len(order)
         positions = self._request_positions.setdefault(req_id, {})
         request_keys = self._request_keys.setdefault(req_id, set())
-        touched_keys: set[OffloadKey] = set()
         for key in keys:
             content_id = self.content_id(key)
             position = positions.get(content_id)
@@ -645,36 +619,6 @@ class SAVERPolicyCoordinator:
                 )
             state.active_requests.add(req_id)
             request_keys.add(key)
-            touched_keys.add(key)
-        if self.policy_mode == "pace":
-            final_order_length = len(order)
-            appended = final_order_length - initial_order_length
-            refresh_keys = set(touched_keys)
-            if appended > 1:
-                # Full-request callbacks compile once after the complete order
-                # is known.  This is one O(prefix) pass, not one pass per key.
-                refresh_keys.update(request_keys)
-            elif appended == 1:
-                # Incremental lookup changes the frontier tier only when an
-                # earlier dependent count crosses 1, 2, 4, or 8.  The tier is
-                # capped after bit_length 4, so at most four earlier logical
-                # positions (and their physical KV groups) need recompilation.
-                newest_position = final_order_length - 1
-                distance = 1
-                while distance <= min(8, newest_position):
-                    content_id = order[newest_position - distance]
-                    for bound_key in self._keys_by_content.get(content_id, ()):
-                        bound_state = self._states.get(bound_key)
-                        if (
-                            bound_state is not None
-                            and req_id in bound_state.request_positions
-                        ):
-                            refresh_keys.add(bound_key)
-                    distance <<= 1
-            for key in refresh_keys:
-                state = self._states.get(key)
-                if state is not None:
-                    self._refresh_pace_protection(state)
 
     def record_ready(self, key: OffloadKey, req_id: str) -> None:
         ready = self._ready_accesses.setdefault(req_id, set())
@@ -733,17 +677,32 @@ class SAVERPolicyCoordinator:
         state.last_access_step = self._step
         ghost_hit = False
         prefix_break_recall = PACE_PREFIX_BREAK_UNKNOWN
+        access_role = "unknown"
         if feedback_ready:
             if pace_engine and request_id is not None:
-                prefix_break_recall = (
-                    self._pace_prefix_break_tracker.consume_outcome(
+                chain_generation = self._pace_prefix_break_generations.get(
+                    request_id
+                )
+                completed_result = (
+                    self._pace_prefix_break_tracker.consume_result(
                         request_id,
                         self.content_id(key),
-                        generation=self._pace_prefix_break_generations.get(
-                            request_id, -1
+                        generation=(
+                            chain_generation
+                            if chain_generation is not None
+                            else -1
                         ),
                     )
                 )
+                prefix_break_recall = completed_result.prefix_break_recall
+                access_role = completed_result.access_role
+                if chain_generation is not None:
+                    self.eviction_engine.stage_access_role(
+                        feedback_key,
+                        access_role=access_role,
+                        observation_step=self._step,
+                        chain_generation=chain_generation,
+                    )
             feedback_metadata = (
                 {
                     "prefix_break_recall": prefix_break_recall,
@@ -789,7 +748,6 @@ class SAVERPolicyCoordinator:
         )
         effective_reuse = reused or ghost_hit
         state.reuse_count += int(effective_reuse)
-        self._refresh_pace_protection(state)
         self.engine.record_feedback(
             self.key_text(key),
             # PACE Ghost feedback is a separate selected-blame learner.  Keep
@@ -826,6 +784,7 @@ class SAVERPolicyCoordinator:
             feedback_fields["logical_feedback_ready"] = feedback_ready
             feedback_fields["logical_content_id"] = self.content_id(key).hex()
             feedback_fields["prefix_break_recall"] = prefix_break_recall
+            feedback_fields["pace_access_role"] = access_role
             feedback_fields["prefix_break_feedback_scale"] = (
                 prefix_break_feedback_scale
             )
@@ -895,7 +854,6 @@ class SAVERPolicyCoordinator:
                 )
             state.active_requests.discard(req_id)
             state.finished_owners += 1
-            self._refresh_pace_protection(state)
         self._lookup_order.pop(req_id, None)
         self._request_positions.pop(req_id, None)
         self._ready_accesses.pop(req_id, None)
@@ -1829,6 +1787,7 @@ class SAVERPolicyCoordinator:
                         "pressure_episode": pace["pressure_episode"],
                         "expert_selector": pace["expert_selector"],
                         "chain_credit": pace["chain_credit"],
+                        "prefix_utility": pace["prefix_utility"],
                         "last_applied_prefix_break_feedback": pace[
                             "last_applied_prefix_break_feedback"
                         ],
@@ -2155,10 +2114,19 @@ class SAVERPolicyCoordinator:
             else None
         )
         started_ns = time.perf_counter_ns() if diagnostic else None
+        trusted_single_group_pace = bool(
+            self.policy_mode == "pace"
+            and not diagnostic
+            and n == 1
+            and self.expected_kv_groups == 1
+            and isinstance(self.eviction_engine, PACEEvictionEngine)
+        )
         payload = []
         diagnostic_payload = []
         signals_by_key: dict[OffloadKey, PolicySignals] = {}
-        if self.policy_mode != "lru" or diagnostic:
+        if (self.policy_mode != "lru" or diagnostic) and not (
+            trusted_single_group_pace
+        ):
             for key, block in candidates:
                 state = self._state(key)
                 if self.policy_mode == "pace":
@@ -2186,8 +2154,12 @@ class SAVERPolicyCoordinator:
                             "group_index": int(get_offload_group_idx(key)),
                             "expected_kv_groups": int(self.expected_kv_groups),
                             "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
-                            "pace_reuse_tier": state.pace_reuse_tier,
-                            "pace_frontier_tier": state.pace_frontier_tier,
+                            "pace_prefix_utility_tier": (
+                                self.eviction_engine.prefix_utility_tier(
+                                    self.content_id(key),
+                                    current_step=self._step,
+                                )
+                            ),
                         }
                         if self.policy_mode == "pace"
                         else raw_meta
@@ -2208,17 +2180,31 @@ class SAVERPolicyCoordinator:
         fallback_reason: str | None = None
         try:
             assert self.eviction_engine is not None
-            selected = self.eviction_engine.select_victims(
-                payload,
-                n,
-                Tier.CPU,
-                current_step=self._step,
-                **(
-                    {"pressure": self._pace_pressure()}
-                    if self.policy_mode == "pace"
-                    else {}
-                ),
-            )
+            if trusted_single_group_pace:
+                assert isinstance(self.eviction_engine, PACEEvictionEngine)
+                selected = (
+                    self.eviction_engine.select_trusted_single_group_victim(
+                        (
+                            (key, self.content_id(key))
+                            for key, _block in candidates
+                        ),
+                        candidate_count=len(candidates),
+                        current_step=self._step,
+                        pressure=self._pace_pressure(),
+                    )
+                )
+            else:
+                selected = self.eviction_engine.select_victims(
+                    payload,
+                    n,
+                    Tier.CPU,
+                    current_step=self._step,
+                    **(
+                        {"pressure": self._pace_pressure()}
+                        if self.policy_mode == "pace"
+                        else {}
+                    ),
+                )
         except Exception as exc:
             fallback_reason = type(exc).__name__
             discard = getattr(
@@ -2237,10 +2223,18 @@ class SAVERPolicyCoordinator:
                     "selection_cpu_ns": time.perf_counter_ns() - started_ns,
                 }
             return []
-        allowed = {key for key, _ in candidates}
-        if len(selected) != n or len(set(selected)) != n or any(
-            key not in allowed for key in selected
-        ):
+        if trusted_single_group_pace:
+            invalid_selection = len(selected) != 1 or all(
+                selected[0] != key for key, _block in candidates
+            )
+        else:
+            allowed = {key for key, _block in candidates}
+            invalid_selection = (
+                len(selected) != n
+                or len(set(selected)) != n
+                or any(key not in allowed for key in selected)
+            )
+        if invalid_selection:
             fallback_reason = "invalid_candidates"
             discard = getattr(
                 self.eviction_engine, "discard_pending_proposals", None
@@ -2258,14 +2252,17 @@ class SAVERPolicyCoordinator:
                     "selection_cpu_ns": time.perf_counter_ns() - started_ns,
                 }
             return []
-        selected_set = set(selected)
-        self._eviction_meta.update(
-            {key: meta for key, meta in payload if key in selected_set}
-        )
+        if trusted_single_group_pace:
+            self._eviction_meta[selected[0]] = {}
+        else:
+            selected_set = set(selected)
+            self._eviction_meta.update(
+                {key: meta for key, meta in payload if key in selected_set}
+            )
         if diagnostic:
             candidate_table = (
                 self.eviction_engine.diagnostic_candidate_table(
-                    diagnostic_payload,
+                    payload,
                     list(selected),
                     current_step=self._step,
                     pressure=self._pace_pressure(),
@@ -2352,26 +2349,12 @@ class SAVERPolicyCoordinator:
                     {
                         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                         "pace_compiled_only": True,
-                        "pace_reuse_tier": state.pace_reuse_tier,
-                        "pace_frontier_tier": state.pace_frontier_tier,
-                        "pace_position_known": state.position_known,
-                        "pace_compiled_raw_state": {
-                            "access_count": state.access_count,
-                            "reuse_count": state.reuse_count,
-                            "token_start": state.token_start,
-                            "token_count": max(1, state.token_count),
-                            "shared_prefix_degree": max(
-                                0, len(state.active_requests) - 1
-                            ),
-                            "dependent_count": self._observed_dependent_count(
-                                state
-                            ),
-                            "is_complete": (
-                                state.finished_owners > 0
-                                and not state.active_requests
-                            ),
-                            "position_known": state.position_known,
-                        },
+                        "pace_prefix_utility_tier": (
+                            self.eviction_engine.prefix_utility_tier(
+                                self.content_id(key),
+                                current_step=self._step,
+                            )
+                        ),
                     }
                 )
         resident_rows, native_key_mapping = self._diagnostic_resident_rows(
@@ -2851,6 +2834,8 @@ class SAVERPolicyCoordinator:
     ) -> dict[str, Any]:
         """Return only the compiled fields consumed by the PACE hot path."""
 
+        if not isinstance(self.eviction_engine, PACEEvictionEngine):
+            raise RuntimeError("PACE candidate metadata requires PACE engine")
         return {
             "last_access_step": state.last_access_step,
             "logical_content_id": self.content_id(key),
@@ -2858,8 +2843,9 @@ class SAVERPolicyCoordinator:
             "expected_kv_groups": int(self.expected_kv_groups),
             "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
             "pace_compiled_only": True,
-            "pace_reuse_tier": state.pace_reuse_tier,
-            "pace_frontier_tier": state.pace_frontier_tier,
+            "pace_prefix_utility_tier": self.eviction_engine.prefix_utility_tier(
+                self.content_id(key), current_step=self._step
+            ),
         }
 
 

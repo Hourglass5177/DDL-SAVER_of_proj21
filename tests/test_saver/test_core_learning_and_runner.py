@@ -96,31 +96,33 @@ from src.saver.scoring.features import SAVER_DIMS
 from src.saver.scoring.ftrl_learner import FTRLLearner
 from src.saver.scoring.ghost_tracker import GhostTracker
 from src.saver.scoring.pace_learner import (
+    PACE_ACCESS_PREFIX_HIT,
+    PACE_ACCESS_SCATTER_HIT,
+    PACE_ACCESS_UNKNOWN,
     PACE_COMPILED_STATE_CONTRACT,
     PACE_EXPERTS,
+    PACE_LEGACY_COMPILED_STATE_CONTRACT,
     PACE_POLICY_ID,
     PACE_PREFIX_BREAK_FALSE,
     PACE_PREFIX_BREAK_TRUE,
     PACE_PREFIX_BREAK_UNKNOWN,
     PACE_SCORING_CONTRACT,
     PACE_TIER_MAX,
-    PACECandidate,
     PACEChainCreditLedger,
     PACEExpertProposals,
     PACEExpertSelector,
     PACEGhostTracker,
     PACEProposalCandidate,
     PACEPressureEpisodeTracker,
+    PACEPrefixUtilityTracker,
     PACEProtection,
     PrefixBreakOutcomeTracker,
     PressureAdaptiveExpertWeights,
     build_expert_proposals,
+    build_single_victim_expert_proposals,
     compile_candidate_protection,
     pace_effective_pressure,
-    pace_evictability_tier,
     pace_prefix_break_feedback_scale,
-    rank_candidates,
-    select_required,
 )
 from src.saver.storage.base import Tier
 from src.runtime.saver_bench import _build_server_cmd as _build_saver_server_command
@@ -1079,6 +1081,8 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         "ghost-pace.v4",
         "ghost-pace.v5",
         "ghost-pace.v6",
+        "ghost-pace.v7",
+        "ghost-pace.v8",
         "pace",
     ):
         parsed_replay = build_policy_replay_parser().parse_args(
@@ -1108,8 +1112,10 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     pace_learner = PressureAdaptiveExpertWeights()
     low_before = pace_learner.weights(0.0)
     high_before = pace_learner.weights(1.0)
-    assert low_before["recency"] > high_before["recency"]
-    assert high_before["chain_value"] > low_before["chain_value"]
+    assert low_before == high_before == {
+        "recency": 0.5,
+        "prefix_utility": 0.5,
+    }
     assert pace_learner.update(
         {"recency": 1.0}, pressure=1.0, feedback_weight=1.0
     )
@@ -1123,14 +1129,14 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
 
     primitive_proposals = build_expert_proposals(
         (
-            PACEProposalCandidate("early", 1, 15, 8, 10),
-            PACEProposalCandidate("one-touch", 1, 8, 0, 3),
-            PACEProposalCandidate("reused", 1, 8, 4, 3),
+            PACEProposalCandidate("early", 1, 10),
+            PACEProposalCandidate("one-touch", 1, 3),
+            PACEProposalCandidate("reused", 1, 3),
         ),
         required_size=1,
     )
     assert primitive_proposals.recency == ("early",)
-    assert primitive_proposals.chain_value == ("one-touch",)
+    assert primitive_proposals.prefix_utility == ("one-touch",)
 
     pace_tracker = PACEGhostTracker(
         max_registry=2,
@@ -1152,17 +1158,32 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     replay_pace = create_policy("ghost-pace")
     assert isinstance(replay_pace, GhostPACEPolicy)
     for event in (
-        PolicyAccessEvent(0, 0, "early", 0, 16, (0,), 64),
-        PolicyAccessEvent(1, 1, "body", 2048, 16, (0,), 64),
+        PolicyAccessEvent(
+            0, 0, "early", 0, 16, (0,), 64, chain_generation=1
+        ),
+        PolicyAccessEvent(
+            1, 1, "body", 2048, 16, (0,), 64, chain_generation=2
+        ),
     ):
         replay_pace.on_access(event)
         replay_pace.on_feedback(
             ReplayFeedback(
                 event.event_seq,
-                "miss_insert",
+                "miss_insert" if event.event_seq == 0 else "hit",
                 True,
                 (event.logical_content_id,),
+                access_role=(
+                    PACE_ACCESS_UNKNOWN
+                    if event.event_seq == 0
+                    else PACE_ACCESS_SCATTER_HIT
+                ),
             )
+        )
+        assert event.chain_generation is not None
+        replay_pace.finish_chain(
+            event.chain_generation,
+            event_seq=event.event_seq,
+            commit_allowed=True,
         )
     pace_context = EvictionContext(
         decision_seq=0,
@@ -1197,24 +1218,9 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         GhostPACEPolicy().select_victims(
             replace(pace_context, event_seq=3, required_free_bytes=129)
         )
-    assert replay_pace._candidate(
-        pace_context.candidates[0], event_seq=pace_context.event_seq
-    ).shared_prefix_degree is None
-    assert replay_pace.policy_config["shared_prefix_degree"] == (
-        "unobserved_in_logical_replay"
-    )
-    assert replay_pace._candidate(
-        pace_context.candidates[0], event_seq=pace_context.event_seq
-    ).dependent_count is None
-    assert replay_pace.policy_config["dependent_count"] == (
-        "unobserved_in_logical_replay"
-    )
-    assert replay_pace._candidate(
-        pace_context.candidates[0], event_seq=pace_context.event_seq
-    ).is_complete is None
-    assert replay_pace.policy_config["is_complete"] == (
-        "unobserved_in_logical_replay"
-    )
+    assert "shared_prefix_degree" not in replay_pace.policy_config
+    assert "dependent_count" not in replay_pace.policy_config
+    assert "is_complete" not in replay_pace.policy_config
     assert replay_pace._ghosts.evicted_registry == {}
     replay_pace.on_feedback(
         ReplayFeedback(
@@ -1230,21 +1236,22 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     replay_pace.on_feedback(
         ReplayFeedback(2, "evict", True, pace_decision.logical_content_ids)
     )
-    assert list(replay_pace._ghosts.evicted_registry) == ["body"]
+    assert pace_decision.logical_content_ids == ("early",)
+    assert list(replay_pace._ghosts.evicted_registry) == ["early"]
     assert replay_pace._ghost_fingerprint != 0
     learner_updates = replay_pace._learner.update_count
     learner_state_before = replay_pace._learner_state_sha256
     replay_pace.on_access(
-        PolicyAccessEvent(3, 3, "body", 2048, 16, (0,), 64, 1)
+        PolicyAccessEvent(3, 3, "early", 0, 16, (0,), 64, 1)
     )
-    assert list(replay_pace._ghosts.evicted_registry) == ["body"]
+    assert list(replay_pace._ghosts.evicted_registry) == ["early"]
     assert replay_pace._learner.update_count == learner_updates
     replay_pace.on_feedback(
         ReplayFeedback(
             3,
             "miss_insert",
             True,
-            ("body",),
+            ("early",),
             prefix_break_recall=PACE_PREFIX_BREAK_TRUE,
         )
     )
@@ -1258,7 +1265,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     assert replay_pace._record_ghost(
         "failed-ready",
         pressure=1.0,
-        selected_expert="chain_value",
+        selected_expert="prefix_utility",
         observation_step=4,
         episode_generation=replay_pace._pressure_episodes.current_generation,
     )
@@ -1284,21 +1291,8 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         ReplayFeedback(4, "miss_insert", False, ("failed-ready",))
     )
     assert "failed-ready" in replay_pace._ghosts.evicted_registry
-    assert "failed-ready" not in replay_pace._history
+    assert not hasattr(replay_pace, "_history")
     assert replay_pace._pressure_samples == pressure_samples_before_failed_ready + 1
-    replay_pace.on_access(
-        PolicyAccessEvent(5, 5, "stable-position", 0, 16, (0,), 64)
-    )
-    replay_pace.on_feedback(
-        ReplayFeedback(5, "miss_insert", True, ("stable-position",))
-    )
-    replay_pace.on_access(
-        PolicyAccessEvent(6, 6, "stable-position", 128, 16, (0,), 64)
-    )
-    replay_pace.on_feedback(
-        ReplayFeedback(6, "hit", True, ("stable-position",))
-    )
-    assert replay_pace._history["stable-position"][2] == 0
 
     native_pace = PACEEvictionEngine().snapshot(1.0)
     native_signals = {
@@ -1308,29 +1302,18 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         "ref_count": 0,
         "shared_prefix_degree": 0,
         "is_complete": True,
-        "pace_position_known": True,
     }
 
-    def native_pace_raw(token_start: int, dependent_count: int):
-        return {
-            "token_start": token_start,
-            "token_count": 16,
-            "access_count": 1,
-            "reuse_count": 0,
-            "shared_prefix_degree": 0,
-            "dependent_count": dependent_count,
-            "is_complete": True,
-            "position_known": True,
-        }
-
-    native_early_raw = native_pace_raw(0, 16)
-    native_body_raw = native_pace_raw(2048, 0)
-    native_early_compiled = PACEEvictionEngine.compile_candidate_state(
-        native_early_raw
-    )
-    native_body_compiled = PACEEvictionEngine.compile_candidate_state(
-        native_body_raw
-    )
+    native_early_compiled = {
+        "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+        "pace_compiled_only": True,
+        "pace_prefix_utility_tier": 12,
+    }
+    native_body_compiled = {
+        "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+        "pace_compiled_only": True,
+        "pace_prefix_utility_tier": 1,
+    }
     native_pace_decision = {
         "policy_mode": "pace",
         "step": 10,
@@ -1342,7 +1325,6 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
                 "signals": {
                     **native_signals,
                     **native_early_compiled,
-                    "pace_compiled_raw_state": native_early_raw,
                     "token_start": 0,
                     "recency_steps": 10,
                     "dependent_count": 16,
@@ -1353,7 +1335,6 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
                 "signals": {
                     **native_signals,
                     **native_body_compiled,
-                    "pace_compiled_raw_state": native_body_raw,
                     "token_start": 2048,
                     "recency_steps": 9,
                     "dependent_count": 0,
@@ -1394,7 +1375,8 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
                 "learner": native_pace["learner"],
                 "pressure_episode": native_pace["pressure_episode"],
                 "expert_selector": native_pace["expert_selector"],
-                "chain_credit": native_pace["chain_credit"],
+                    "chain_credit": native_pace["chain_credit"],
+                    "prefix_utility": native_pace["prefix_utility"],
                 "last_applied_prefix_break_feedback": native_pace[
                     "last_applied_prefix_break_feedback"
                 ],
@@ -1422,40 +1404,18 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         },
     }
     assert _reproduce_current_decision(native_pace_decision) == ["body"]
-    raw_to_outer_signal = {
-        "access_count": "access_count",
-        "reuse_count": "reuse_count",
-        "token_start": "token_start",
-        "token_count": "token_count",
-        "shared_prefix_degree": "shared_prefix_degree",
-        "dependent_count": "dependent_count",
-        "is_complete": "is_complete",
-        "position_known": "pace_position_known",
-    }
-    for raw_field, outer_field in raw_to_outer_signal.items():
-        contradictory_raw = copy.deepcopy(native_pace_decision)
-        raw = contradictory_raw["resident_rows"][1]["signals"][
-            "pace_compiled_raw_state"
-        ]
-        outer_value = contradictory_raw["resident_rows"][1]["signals"][
-            outer_field
-        ]
-        raw[raw_field] = (
-            not outer_value
-            if isinstance(outer_value, bool)
-            else outer_value + 1
-        )
+    for field, forged_value in (
+        ("pace_compiled_contract", "forged"),
+        ("pace_compiled_only", False),
+        ("pace_prefix_utility_tier", 16),
+    ):
+        forged_candidate = copy.deepcopy(native_pace_decision)
+        forged_candidate["resident_rows"][1]["signals"][field] = forged_value
         with pytest.raises(
             ContractError,
-            match="does not close outer PolicySignals",
+            match="compiled utility candidate state is invalid",
         ):
-            _reproduce_current_decision(contradictory_raw)
-    forged_candidate_tier = copy.deepcopy(native_pace_decision)
-    forged_candidate_tier["resident_rows"][1]["signals"][
-        "pace_frontier_tier"
-    ] += 1
-    with pytest.raises(ContractError, match="does not close raw signals"):
-        _reproduce_current_decision(forged_candidate_tier)
+            _reproduce_current_decision(forged_candidate)
     grouped_native_pace = copy.deepcopy(native_pace_decision)
     grouped_native_pace["required_free_blocks"] = 2
     grouped_native_pace["candidate_key_ids"] = [
@@ -1471,11 +1431,10 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
             "group_index": group_index,
             "signals": {
                 **native_signals,
-                **PACEEvictionEngine.compile_candidate_state(
-                    native_pace_raw(token_start, dependent_count)
-                ),
-                "pace_compiled_raw_state": native_pace_raw(
-                    token_start, dependent_count
+                "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                "pace_compiled_only": True,
+                "pace_prefix_utility_tier": (
+                    12 if logical_id == "early" else 1
                 ),
                 "token_start": token_start,
                 "recency_steps": recency_steps,
@@ -1509,7 +1468,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         _reproduce_current_decision(forged_pace_compiled)
     forged_pace_selector = copy.deepcopy(native_pace_decision)
     forged_pace_selector["policy_state"]["pace"]["expert_selector"][
-        "chain_value_credit"
+        "prefix_utility_credit"
     ] = 2.0
     with pytest.raises(ContractError, match="engine snapshot"):
         _reproduce_current_decision(forged_pace_selector)
@@ -3258,8 +3217,8 @@ def test_ghost_pace_digest_binds_pending_access_and_projection_responsibility(
     import experiments.policy_replay.policies as replay_policies
 
     monkeypatch.setattr(
-        replay_policies,
-        "build_expert_proposals",
+        replay_policies.GhostPACEPolicy,
+        "_trusted_single_victim_proposals",
         lambda *_args, **_kwargs: PACEExpertProposals(
             ("victim",), ("victim",)
         ),
@@ -3284,14 +3243,14 @@ def test_ghost_pace_digest_binds_pending_access_and_projection_responsibility(
     )
 
 
-def test_ghost_pace_v6_real_proposals_causal_ghost_and_drift_transaction():
+def test_ghost_pace_v8_real_proposals_causal_ghost_and_drift_transaction():
     proposal_rows = (
-        PACEProposalCandidate("lru-head", 1, 15, 8, 10),
-        PACEProposalCandidate("chain-victim", 1, 1, 0, 0),
+        PACEProposalCandidate("lru-head", 1, 10),
+        PACEProposalCandidate("utility-victim", 1, 0),
     )
     proposals = build_expert_proposals(proposal_rows, required_size=1)
     assert proposals.recency == ("lru-head",)
-    assert proposals.chain_value == ("chain-victim",)
+    assert proposals.prefix_utility == ("utility-victim",)
 
     learner = PressureAdaptiveExpertWeights()
     selector = PACEExpertSelector()
@@ -3300,10 +3259,10 @@ def test_ghost_pace_v6_real_proposals_causal_ghost_and_drift_transaction():
         pressure=1.0,
         compiled=learner.compiled_weights(1.0),
     )
-    assert selected_expert == "chain_value"
+    assert selected_expert == "prefix_utility"
     assert proposals.responsible_expert(
-        "chain-victim", selected_expert=selected_expert
-    ) == "chain_value"
+        "utility-victim", selected_expert=selected_expert
+    ) == "prefix_utility"
     assert PACEExpertSelector.from_snapshot(selector.snapshot()).snapshot() == (
         selector.snapshot()
     )
@@ -3325,31 +3284,21 @@ def test_ghost_pace_v6_real_proposals_causal_ghost_and_drift_transaction():
                 "logical_content_id": "lru-head",
                 "group_index": 0,
                 "expected_kv_groups": 1,
-                **engine.compile_candidate_state(
-                    {
-                        "access_count": 8,
-                        "reuse_count": 7,
-                        "token_start": 0,
-                        "token_count": 16,
-                    }
-                ),
+                "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                "pace_compiled_only": True,
+                "pace_prefix_utility_tier": 10,
             },
         ),
         (
-            "chain-victim",
+            "utility-victim",
             {
                 "last_access_step": 63,
-                "logical_content_id": "chain-victim",
+                "logical_content_id": "utility-victim",
                 "group_index": 0,
                 "expected_kv_groups": 1,
-                **engine.compile_candidate_state(
-                    {
-                        "access_count": 1,
-                        "reuse_count": 0,
-                        "token_start": 4096,
-                        "token_count": 16,
-                    }
-                ),
+                "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                "pace_compiled_only": True,
+                "pace_prefix_utility_tier": 0,
             },
         ),
     ]
@@ -3359,15 +3308,15 @@ def test_ghost_pace_v6_real_proposals_causal_ghost_and_drift_transaction():
         Tier.CPU,
         current_step=64,
         pressure=1.0,
-    ) == ["chain-victim"]
+    ) == ["utility-victim"]
     assert engine.ghosts.evicted_registry == {}
-    assert engine.record_eviction("chain-victim", observation_step=64)
-    assert engine.ghosts.evicted_registry["chain-victim"][
+    assert engine.record_eviction("utility-victim", observation_step=64)
+    assert engine.ghosts.evicted_registry["utility-victim"][
         "selected_expert"
-    ] == "chain_value"
+    ] == "prefix_utility"
     before_true = engine.learner.weights(1.0)
     assert engine.on_access(
-        "chain-victim",
+        "utility-victim",
         {
             "prefix_break_recall": PACE_PREFIX_BREAK_TRUE,
             "pace_chain_generation": 1,
@@ -3379,8 +3328,8 @@ def test_ghost_pace_v6_real_proposals_causal_ghost_and_drift_transaction():
         commit_allowed=True,
         current_pressure=1.0,
     )
-    assert engine.learner.weights(1.0)["chain_value"] < before_true[
-        "chain_value"
+    assert engine.learner.weights(1.0)["prefix_utility"] < before_true[
+        "prefix_utility"
     ]
 
     consensus = PACEEvictionEngine()
@@ -3401,10 +3350,10 @@ def test_ghost_pace_v6_real_proposals_causal_ghost_and_drift_transaction():
         Tier.CPU,
         current_step=64,
         pressure=1.0,
-    ) == ["chain-victim"]
-    assert false_only.record_eviction("chain-victim", observation_step=64)
+    ) == ["utility-victim"]
+    assert false_only.record_eviction("utility-victim", observation_step=64)
     assert false_only.on_access(
-        "chain-victim",
+        "utility-victim",
         {
             "prefix_break_recall": PACE_PREFIX_BREAK_FALSE,
             "pace_chain_generation": 1,
@@ -3454,9 +3403,17 @@ def test_ghost_pace_v6_real_proposals_causal_ghost_and_drift_transaction():
     assert drifting.learner.fast_reset_count == reset_count + 1
 
 
-def test_ghost_pace_v6_long_context_frontier_and_compiled_identity():
-    assert PACE_SCORING_CONTRACT.endswith(".v7")
-    assert PACE_COMPILED_STATE_CONTRACT.endswith(".v3")
+def test_ghost_pace_v8_keeps_legacy_compile_read_only_and_updates_identity():
+    assert PACE_SCORING_CONTRACT.endswith(".v8")
+    assert PACE_COMPILED_STATE_CONTRACT.endswith(".v4")
+    priors = PressureAdaptiveExpertWeights().snapshot()["priors"]
+    assert priors == {"low": [0.5, 0.5], "high": [0.5, 0.5]}
+    assert compile_candidate_protection(
+        access_count=1,
+        reuse_count=0,
+        token_start=0,
+        token_count=16,
+    ).snapshot()["contract"] == PACE_LEGACY_COMPILED_STATE_CONTRACT
     token_starts = (0, 256, 1408, 4096)
     frontier_tiers = [
         compile_candidate_protection(
@@ -3487,11 +3444,16 @@ def test_ghost_pace_v6_long_context_frontier_and_compiled_identity():
         PACEEvictionEngine.from_snapshot(old_engine_snapshot)
 
 
-def test_ghost_pace_v6_production_and_replay_evict_older_low_reuse_tail():
+def test_ghost_pace_v8_production_and_replay_share_prefix_utility():
     replay_policy = GhostPACEPolicy(diagnostic=True)
     events = [
-        PolicyAccessEvent(0, 0, "older-tail", 4096, 16, (0,), 64),
-        PolicyAccessEvent(1, 1, "frontier-1408", 1408, 16, (0,), 64),
+        PolicyAccessEvent(
+            0, 0, "older-tail", 4096, 16, (0,), 64, chain_generation=1
+        ),
+        PolicyAccessEvent(
+            1, 1, "frontier-1408", 1408, 16, (0,), 64,
+            chain_generation=2,
+        ),
         *[
             PolicyAccessEvent(
                 event_seq,
@@ -3501,6 +3463,7 @@ def test_ghost_pace_v6_production_and_replay_evict_older_low_reuse_tail():
                 16,
                 (0,),
                 64,
+                chain_generation=event_seq + 1,
             )
             for event_seq in range(2, 9)
         ],
@@ -3513,7 +3476,18 @@ def test_ghost_pace_v6_production_and_replay_evict_older_low_reuse_tail():
                 "miss_insert" if event.event_seq <= 1 else "hit",
                 True,
                 (event.logical_content_id,),
+                access_role=(
+                    PACE_ACCESS_UNKNOWN
+                    if event.event_seq <= 1
+                    else PACE_ACCESS_PREFIX_HIT
+                ),
             )
+        )
+        assert event.chain_generation is not None
+        replay_policy.finish_chain(
+            event.chain_generation,
+            event_seq=event.event_seq,
+            commit_allowed=True,
         )
 
     context = EvictionContext(
@@ -3545,7 +3519,7 @@ def test_ghost_pace_v6_production_and_replay_evict_older_low_reuse_tail():
     )
     replay_decision = replay_policy.select_victims(context)
     assert replay_decision.logical_content_ids == ("older-tail",)
-    assert "v6" in replay_decision.reason
+    assert "v8" in replay_decision.reason
     assert replay_policy.policy_id == PACE_POLICY_ID
     assert replay_decision.policy_state_digest is not None
 
@@ -3554,20 +3528,18 @@ def test_ghost_pace_v6_production_and_replay_evict_older_low_reuse_tail():
         replay_policy._recent_miss_pressure,
     )
     production = PACEEvictionEngine()
-    raw_states = {
-        "older-tail": {
-            "access_count": 1,
-            "reuse_count": 0,
-            "token_start": 4096,
-            "token_count": 16,
-        },
-        "frontier-1408": {
-            "access_count": 8,
-            "reuse_count": 7,
-            "token_start": 1408,
-            "token_count": 16,
-        },
-    }
+    for step in range(2, 9):
+        production.stage_access_role(
+            "frontier-1408",
+            access_role=PACE_ACCESS_PREFIX_HIT,
+            observation_step=step,
+            chain_generation=100,
+        )
+    production.finish_feedback_chain(
+        100,
+        commit_allowed=True,
+        current_pressure=pressure,
+    )
     production_candidates = [
         (
             content_id,
@@ -3576,7 +3548,11 @@ def test_ghost_pace_v6_production_and_replay_evict_older_low_reuse_tail():
                 "logical_content_id": content_id,
                 "group_index": 0,
                 "expected_kv_groups": 1,
-                **production.compile_candidate_state(raw_states[content_id]),
+                "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                "pace_compiled_only": True,
+                "pace_prefix_utility_tier": production.prefix_utility_tier(
+                    content_id, current_step=9
+                ),
             },
         )
         for content_id, last_access_step in (
@@ -3622,50 +3598,46 @@ def test_ghost_pace_v6_production_and_replay_evict_older_low_reuse_tail():
             if name != "logical_content_id"
         }
 
-    compiled = production.compiled_weights(pressure)
-    evictability = {}
-    for content_id, last_access_step in (
-        ("older-tail", 0),
-        ("frontier-1408", 8),
-    ):
-        protection = compile_candidate_protection(**raw_states[content_id])
-        evictability[content_id] = pace_evictability_tier(
-            min(PACE_TIER_MAX, (9 - last_access_step).bit_length()),
-            protection.reuse_tier,
-            protection.frontier_tier,
-            compiled,
-        )
-    assert evictability["older-tail"] > evictability["frontier-1408"]
+    assert production.prefix_utility_tier(
+        "older-tail", current_step=9
+    ) < production.prefix_utility_tier(
+        "frontier-1408", current_step=9
+    )
 
 
-def test_ghost_pace_history_eviction_marks_position_unknown():
+def test_ghost_pace_v8_removes_v6_frontier_history_and_caps_utility():
     policy = GhostPACEPolicy(max_history=1)
     for event in (
-        PolicyAccessEvent(0, 0, "truncated", 0, 16, (0,), 64),
-        PolicyAccessEvent(1, 1, "survivor", 1408, 16, (0,), 64),
+        PolicyAccessEvent(
+            0, 0, "truncated", 0, 16, (0,), 64, chain_generation=1
+        ),
+        PolicyAccessEvent(
+            1, 1, "survivor", 1408, 16, (0,), 64, chain_generation=2
+        ),
     ):
         policy.on_access(event)
         policy.on_feedback(
             ReplayFeedback(
                 event.event_seq,
-                "miss_insert",
+                "hit",
                 True,
                 (event.logical_content_id,),
+                access_role=PACE_ACCESS_PREFIX_HIT,
             )
         )
+        assert event.chain_generation is not None
+        policy.finish_chain(
+            event.chain_generation,
+            event_seq=event.event_seq,
+            commit_allowed=True,
+        )
 
-    assert list(policy._history) == ["survivor"]
-    truncated = ResidentCandidate("truncated", 64, 16, (0,), 0, 8)
-    normalized = policy._candidate(truncated, event_seq=2)
-    assert normalized.position_known is False
-    assert normalized.token_start == 0
-    assert policy._compiled_candidate_tiers(
-        truncated,
-        event_seq=2,
-    )[2] == 0
-    survivor = ResidentCandidate("survivor", 64, 16, (0,), 1, 1)
-    assert policy._candidate(survivor, event_seq=2).position_known is True
-    assert policy._compiled_candidate_tiers(survivor, event_seq=2)[2] > 0
+    assert not hasattr(policy, "_history")
+    utility = policy._prefix_utility.snapshot()
+    assert utility["entry_count"] == 1
+    assert utility["capacity_evictions"] == 1
+    assert policy._prefix_utility.utility_tier("truncated", step=2) == 7
+    assert policy._prefix_utility.utility_tier("survivor", step=2) > 7
 
 
 def test_historical_ghost_pace_identities_are_not_source_reconstructible():
@@ -3675,6 +3647,8 @@ def test_historical_ghost_pace_identities_are_not_source_reconstructible():
         "ghost-pace.v3",
         "ghost-pace.v4",
         "ghost-pace.v5",
+        "ghost-pace.v6",
+        "ghost-pace.v7",
     ):
         with pytest.raises(
             ReplayError,
@@ -3696,9 +3670,9 @@ def test_historical_ghost_pace_identities_are_not_source_reconstructible():
 
     assert create_policy("ghost-pace").policy_id == PACE_POLICY_ID
     assert create_policy("pace").policy_id == PACE_POLICY_ID
-    assert create_policy("ghost-pace.v6").policy_id == PACE_POLICY_ID
+    assert create_policy("ghost-pace.v8").policy_id == PACE_POLICY_ID
     with pytest.raises(ReplayError, match="does not accept a cost profile"):
-        create_policy("ghost-pace.v6", cost_profile={"forged": True})
+        create_policy("ghost-pace.v8", cost_profile={"forged": True})
 
 
 def test_prefix_break_tracker_is_bounded_three_state_and_request_id_free():
@@ -3762,10 +3736,24 @@ def test_prefix_break_tracker_is_bounded_three_state_and_request_id_free():
     ) == (
         PACE_PREFIX_BREAK_FALSE
     )
+    assert tracker.observe_group_result(
+        "request-a",
+        "token-2",
+        generation=generation,
+        logical_position=2,
+        group_index=0,
+        expected_groups=1,
+        missed=False,
+    ) == (True, PACE_PREFIX_BREAK_UNKNOWN)
+    scatter_result = tracker.consume_result(
+        "request-a", "token-2", generation=generation
+    )
+    assert scatter_result.prefix_break_recall == PACE_PREFIX_BREAK_UNKNOWN
+    assert scatter_result.access_role == PACE_ACCESS_SCATTER_HIT
     finish = tracker.finish("request-a", generation=generation)
     assert finish.commit is True
     assert finish.abort_reason is None
-    assert finish.observed_results == 2
+    assert finish.observed_results == 3
 
     hit_only = PrefixBreakOutcomeTracker(max_descriptors=2, max_outcomes=2)
     hit_generation = hit_only.start("hit")
@@ -3778,7 +3766,13 @@ def test_prefix_break_tracker_is_bounded_three_state_and_request_id_free():
         expected_groups=1,
         missed=False,
     ) == (True, PACE_PREFIX_BREAK_UNKNOWN)
-    assert hit_only.snapshot()["outcome_count"] == 0
+    assert hit_only.snapshot()["outcome_count"] == 1
+    hit_result = hit_only.consume_result(
+        "hit", "head", generation=hit_generation
+    )
+    assert hit_result.access_role == PACE_ACCESS_PREFIX_HIT
+    assert hit_result.prefix_break_recall == PACE_PREFIX_BREAK_UNKNOWN
+    assert hit_only.finish("hit", generation=hit_generation).commit is True
 
     out_of_order = PrefixBreakOutcomeTracker(max_descriptors=2, max_outcomes=2)
     out_of_order_generation = out_of_order.start("out-of-order")
@@ -3874,6 +3868,171 @@ def test_prefix_break_tracker_is_bounded_three_state_and_request_id_free():
     )
 
 
+def test_pace_v8_prefix_utility_is_bounded_decayed_and_fast_path_causal():
+    utility = PACEPrefixUtilityTracker(max_entries=2, half_life_steps=4)
+    for step in range(20):
+        utility.record(
+            "prefix", access_role=PACE_ACCESS_PREFIX_HIT, step=step
+        )
+    assert utility.utility_tier("prefix", step=19) > 7
+    for step in range(20, 40):
+        utility.record(
+            "scatter", access_role=PACE_ACCESS_SCATTER_HIT, step=step
+        )
+    assert utility.utility_tier("scatter", step=40) < 7
+    utility.record("ignored", access_role=PACE_ACCESS_UNKNOWN, step=40)
+    before_unknown = utility.snapshot()
+    assert before_unknown["entry_count"] == 2
+    assert before_unknown["unknown_observations"] == 1
+    utility.record("new", access_role=PACE_ACCESS_PREFIX_HIT, step=41)
+    snapshot = utility.snapshot()
+    assert snapshot["entry_count"] == 2
+    assert snapshot["capacity_evictions"] == 1
+    assert len(snapshot["entry_fingerprint"]) == 64
+    assert utility.utility_tier("scatter", step=80) == 7
+
+    transactional = PACEPrefixUtilityTracker(max_entries=2)
+    assert transactional.stage(
+        1, "rolled-back", access_role=PACE_ACCESS_PREFIX_HIT
+    )
+    assert transactional.utility_tier("rolled-back", step=1) == 7
+    assert transactional.finish(1, commit_allowed=False, step=1) == 0
+    assert transactional.utility_tier("rolled-back", step=1) == 7
+    assert transactional.stage(
+        2, "committed", access_role=PACE_ACCESS_PREFIX_HIT
+    )
+    assert transactional.finish(2, commit_allowed=True, step=2) == 1
+    assert transactional.utility_tier("committed", step=2) > 7
+    transaction_snapshot = transactional.snapshot()
+    assert transaction_snapshot["aborted_chains"] == 1
+    assert transaction_snapshot["committed_chains"] == 1
+    assert transaction_snapshot["pending_chain_count"] == 0
+
+    proposals = build_single_victim_expert_proposals(
+        (("lru", 12, 1), ("scatter", 2, 1), ("prefix", 14, 1)),
+        required_size=1,
+    )
+    assert proposals.recency == ("lru",)
+    assert proposals.prefix_utility == ("scatter",)
+    selector = PACEExpertSelector()
+    learner = PressureAdaptiveExpertWeights()
+    assert selector.choose(
+        proposals,
+        pressure=0.0,
+        compiled=learner.compiled_weights(0.0),
+    ) == "recency"
+    assert selector.choose(
+        proposals,
+        pressure=1.0,
+        compiled=learner.compiled_weights(1.0),
+    ) == "prefix_utility"
+
+
+def test_ghost_pace_v8_causal_microtrace_uses_utility_only_under_pressure():
+    def trained_policy(*, high_pressure: bool) -> GhostPACEPolicy:
+        policy = GhostPACEPolicy()
+        for event_seq, content_id, role in (
+            (0, "scatter", PACE_ACCESS_SCATTER_HIT),
+            (1, "prefix", PACE_ACCESS_PREFIX_HIT),
+        ):
+            policy.on_access(
+                PolicyAccessEvent(
+                    event_seq,
+                    event_seq,
+                    content_id,
+                    0,
+                    16,
+                    (0,),
+                    64,
+                    chain_generation=event_seq + 1,
+                )
+            )
+            policy.on_feedback(
+                ReplayFeedback(
+                    event_seq,
+                    "hit",
+                    True,
+                    (content_id,),
+                    prefix_break_recall=PACE_PREFIX_BREAK_UNKNOWN,
+                    access_role=role,
+                )
+            )
+            policy.finish_chain(
+                event_seq + 1,
+                event_seq=event_seq,
+                commit_allowed=True,
+            )
+        for event_seq in range(2, 20):
+            content_id = f"pressure-{event_seq}"
+            policy.on_access(
+                PolicyAccessEvent(
+                    event_seq,
+                    event_seq,
+                    content_id,
+                    0,
+                    16,
+                    (0,),
+                    64,
+                    chain_generation=event_seq + 1,
+                )
+            )
+            policy.on_feedback(
+                ReplayFeedback(
+                    event_seq,
+                    "miss_insert" if high_pressure else "hit",
+                    True,
+                    (content_id,),
+                    prefix_break_recall=PACE_PREFIX_BREAK_UNKNOWN,
+                    access_role=PACE_ACCESS_UNKNOWN,
+                )
+            )
+            policy.finish_chain(
+                event_seq + 1,
+                event_seq=event_seq,
+                commit_allowed=True,
+            )
+        return policy
+
+    candidates = (
+        ResidentCandidate("lru", 64, 16, (0,), 0, 1),
+        ResidentCandidate("scatter", 64, 16, (0,), 0, 1),
+        ResidentCandidate("prefix", 64, 16, (0,), 0, 1),
+    )
+
+    def context(cpu_pressure: float) -> EvictionContext:
+        return EvictionContext(
+            decision_seq=0,
+            event_seq=20,
+            required_free_bytes=64,
+            capacity_bytes=192,
+            replay_mode=PRODUCTION_BOUNDED,
+            resident_set_hash="same-current-window",
+            candidates=candidates,
+            candidate_window_truncated=False,
+            pressure_snapshot=PressureSnapshot(
+                cpu_pressure=cpu_pressure,
+                ssd_pressure=None,
+                pending_ssd_jobs=None,
+                pending_ssd_read_jobs=None,
+                pending_ssd_write_jobs=None,
+                pending_ssd_write_bytes=None,
+                max_pending_ssd_write_jobs=None,
+                max_pending_ssd_write_bytes=None,
+                resident_bytes=192,
+                capacity_bytes=192,
+                source="test_observed_pressure",
+                scope="decision_pre_insert_logical_resident",
+            ),
+        )
+
+    low = trained_policy(high_pressure=False).select_victims(context(0.0))
+    high = trained_policy(high_pressure=True).select_victims(context(1.0))
+    assert low.logical_content_ids == ("lru",)
+    assert low.reason == "ghost_pace_v8_two_expert_low_pressure_recency"
+    assert high.logical_content_ids == ("scatter",)
+    assert high.reason == "ghost_pace_v8_two_expert_prefix_utility"
+
+
 def test_pace_v6_chain_credit_is_atomic_causal_and_phase_scoped():
     episodes = PACEPressureEpisodeTracker(high_threshold=0.2)
     high_episode = episodes.observe(1.0)
@@ -3897,11 +4056,11 @@ def test_pace_v6_chain_credit_is_atomic_causal_and_phase_scoped():
     ledger = PACEChainCreditLedger(max_chains=4, high_threshold=0.2)
     true_blame = {
         "recency": 0.0,
-        "chain_value": 1.0,
+        "prefix_utility": 1.0,
     }
     false_blame = {
         "recency": 1.0,
-        "chain_value": 0.0,
+        "prefix_utility": 0.0,
     }
     with pytest.raises(ValueError, match="one-hot"):
         ledger.stage(
@@ -3909,7 +4068,7 @@ def test_pace_v6_chain_credit_is_atomic_causal_and_phase_scoped():
             feedback_class=PACE_PREFIX_BREAK_TRUE,
             feedback_scale=1.0,
             pressure=1.0,
-            expert_blame={"recency": 0.1, "chain_value": 0.9},
+            expert_blame={"recency": 0.1, "prefix_utility": 0.9},
             eviction_episode_generation=high_episode,
         )
     ledger.stage(
@@ -4030,28 +4189,25 @@ def test_ghost_pace_v6_replay_commits_causal_credit_only_at_request_finish():
 
 
 def test_pace_prefix_break_scale_and_physical_transaction_fail_closed():
-    engine = PACEEvictionEngine()
-
     def commit_and_recall(key, feedback_class, step, generation):
+        engine = PACEEvictionEngine()
         candidates = [
             (
                 f"lru-{key}",
                 {
                     "last_access_step": 0,
-                    "access_count": 8,
-                    "reuse_count": 7,
-                    "token_start": 0,
-                    "token_count": 16,
+                    "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                    "pace_compiled_only": True,
+                    "pace_prefix_utility_tier": 12,
                 },
             ),
             (
                 key,
                 {
                     "last_access_step": step - 1,
-                    "access_count": 1,
-                    "reuse_count": 0,
-                    "token_start": 4096,
-                    "token_count": 16,
+                    "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                    "pace_compiled_only": True,
+                    "pace_prefix_utility_tier": 1,
                 },
             )
         ]
@@ -4078,37 +4234,43 @@ def test_pace_prefix_break_scale_and_physical_transaction_fail_closed():
             commit_allowed=True,
             current_pressure=1.0,
         )
-        return before
+        return engine, before
 
-    before = commit_and_recall("first-break", PACE_PREFIX_BREAK_TRUE, 10, 1)
-    true_scale = engine.ghosts.last_feedback_scale
-    assert engine.learner.update_count == before + 1
-    before = commit_and_recall("post-break", PACE_PREFIX_BREAK_FALSE, 20, 2)
-    false_scale = engine.ghosts.last_feedback_scale
-    assert engine.learner.update_count == before
+    true_engine, before = commit_and_recall(
+        "first-break", PACE_PREFIX_BREAK_TRUE, 10, 1
+    )
+    true_scale = true_engine.ghosts.last_feedback_scale
+    assert true_engine.learner.update_count == before + 1
+    false_engine, before = commit_and_recall(
+        "post-break", PACE_PREFIX_BREAK_FALSE, 20, 2
+    )
+    false_scale = false_engine.ghosts.last_feedback_scale
+    assert false_engine.learner.update_count == before
     assert false_scale == pytest.approx(0.25 * true_scale)
-    before = commit_and_recall("unknown", PACE_PREFIX_BREAK_UNKNOWN, 30, 3)
-    assert engine.learner.update_count == before
-    assert engine.ghosts.last_feedback_scale is None
-    assert "unknown" not in engine.ghosts.evicted_registry
-    assert engine.last_applied_prefix_break_feedback()["feedback_class"] == (
+    unknown_engine, before = commit_and_recall(
+        "unknown", PACE_PREFIX_BREAK_UNKNOWN, 30, 3
+    )
+    assert unknown_engine.learner.update_count == before
+    assert unknown_engine.ghosts.last_feedback_scale is None
+    assert "unknown" not in unknown_engine.ghosts.evicted_registry
+    assert true_engine.last_applied_prefix_break_feedback()["feedback_class"] == (
         PACE_PREFIX_BREAK_TRUE
     )
 
     skipped = [("not-applied", {"token_count": 16, "access_count": 1})]
-    assert engine.select_victims(
+    assert true_engine.select_victims(
         skipped,
         1,
         Tier.CPU,
         current_step=40,
         pressure=1.0,
     ) == ["not-applied"]
-    engine.discard_pending_proposals()
-    assert engine.record_eviction("not-applied") is False
-    assert "not-applied" not in engine.ghosts.evicted_registry
+    true_engine.discard_pending_proposals()
+    assert true_engine.record_eviction("not-applied") is False
+    assert "not-applied" not in true_engine.ghosts.evicted_registry
 
 
-def test_ghost_pace_v6_diagnostic_has_complete_64_candidate_table_only():
+def test_ghost_pace_v8_diagnostic_has_complete_64_candidate_table_only():
     rows = [
         {
             "schema_version": "saver.policy-access-stream.v1",
@@ -4130,14 +4292,14 @@ def test_ghost_pace_v6_diagnostic_has_complete_64_candidate_table_only():
         diagnostic_event_seq=64,
     )
     diagnostic_calls = 0
-    diagnostic_tiers = diagnostic_policy._compiled_candidate_tiers
+    diagnostic_tiers = diagnostic_policy._candidate_utility_tier
 
     def counted_diagnostic_tiers(candidate, *, event_seq):
         nonlocal diagnostic_calls
         diagnostic_calls += 1
         return diagnostic_tiers(candidate, event_seq=event_seq)
 
-    diagnostic_policy._compiled_candidate_tiers = counted_diagnostic_tiers
+    diagnostic_policy._candidate_utility_tier = counted_diagnostic_tiers
     diagnostic = replay_access_stream(
         rows,
         policy=diagnostic_policy,
@@ -4177,7 +4339,7 @@ def test_ghost_pace_v6_diagnostic_has_complete_64_candidate_table_only():
     assert decision["last_applied_prefix_break_feedback"] is None
     validate_decision_trace(diagnostic.decision_rows)
     forged_expert = copy.deepcopy(diagnostic.decision_rows)
-    forged_expert[0]["candidate_table"][1]["selected_expert"] = "chain_value"
+    forged_expert[0]["candidate_table"][1]["selected_expert"] = "prefix_utility"
     with pytest.raises(ContractError, match="must be uniform"):
         validate_decision_trace(forged_expert)
     forged_responsibility = copy.deepcopy(diagnostic.decision_rows)
@@ -4187,25 +4349,25 @@ def test_ghost_pace_v6_diagnostic_has_complete_64_candidate_table_only():
     with pytest.raises(ContractError, match="responsibility"):
         validate_decision_trace(forged_responsibility)
     forged_proposal = copy.deepcopy(diagnostic.decision_rows)
-    forged_proposal[0]["candidate_table"][0]["proposed_by"]["chain_value"] = False
+    forged_proposal[0]["candidate_table"][0]["proposed_by"]["prefix_utility"] = False
     forged_proposal[0]["candidate_table"][0][
         "responsible_expert"
     ] = "recency"
     with pytest.raises(ContractError, match="rank prefix"):
         validate_decision_trace(forged_proposal)
     assert "candidate_table" not in diagnostic.decision_rows[1]
-    assert diagnostic_calls == 128
+    assert diagnostic_calls == 192
 
     ordinary_policy = GhostPACEPolicy(diagnostic=False)
     ordinary_calls = 0
-    ordinary_tiers = ordinary_policy._compiled_candidate_tiers
+    ordinary_tiers = ordinary_policy._candidate_utility_tier
 
     def counted_ordinary_tiers(candidate, *, event_seq):
         nonlocal ordinary_calls
         ordinary_calls += 1
         return ordinary_tiers(candidate, event_seq=event_seq)
 
-    ordinary_policy._compiled_candidate_tiers = counted_ordinary_tiers
+    ordinary_policy._candidate_utility_tier = counted_ordinary_tiers
     ordinary = replay_access_stream(
         rows,
         policy=ordinary_policy,
@@ -4218,7 +4380,7 @@ def test_ghost_pace_v6_diagnostic_has_complete_64_candidate_table_only():
     assert "candidate_table" not in ordinary.decision_rows[0]
     assert "last_applied_prefix_break_feedback" not in ordinary.decision_rows[0]
     assert len(ordinary.decision_rows) == 2
-    assert ordinary_calls == 128
+    assert ordinary_calls == 0
     relabelled = [
         {**row, "request_id": f"opaque-{row['event_seq']}"} for row in rows
     ]
@@ -4252,11 +4414,11 @@ def test_ghost_pace_v6_diagnostic_has_complete_64_candidate_table_only():
         )
 
 
-def test_ghost_pace_v4_feedback_ledger_is_frozen_and_v6_rejects_it():
+def test_ghost_pace_v4_feedback_ledger_is_frozen_and_v8_rejects_it():
     with pytest.raises(ReplayError, match="frozen historical evidence"):
         create_policy("ghost-pace.v4", feedback_ledger=True)
     with pytest.raises(ReplayError, match="frozen with ghost-pace.v4"):
-        create_policy("ghost-pace.v6", feedback_ledger=True)
+        create_policy("ghost-pace.v8", feedback_ledger=True)
 
 
 def test_policy_history_is_bounded_resettable_and_not_double_counted():

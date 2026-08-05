@@ -13,6 +13,11 @@ from src.integration.vllm.offloading.policy import (
     SAVERPolicyCoordinator,
 )
 from src.saver.engine.pace_eviction import PACEEvictionEngine
+from src.saver.scoring.pace_learner import (
+    PACE_ACCESS_PREFIX_HIT,
+    PACE_ACCESS_SCATTER_HIT,
+    PACE_COMPILED_STATE_CONTRACT,
+)
 from src.saver.runtime.policy_engine import PolicySignals, SAVERDecision, SAVERPolicyEngine
 from src.saver.storage.base import Tier
 from src.integration.vllm.offloading.manager import SAVERTieringOffloadingManager
@@ -166,9 +171,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     body = b"b" * 32 + (0).to_bytes(4, "big")
     pace_coordinator.observe_request([early, body], "pace-request", 16)
     pace_coordinator.finish_request("pace-request")
-    early_state = pace_coordinator._states[early]
     body_state = pace_coordinator._states[body]
-    assert early_state.pace_frontier_tier > body_state.pace_frontier_tier
     compact_meta = pace_coordinator._pace_candidate_meta(body, body_state)
     assert set(compact_meta) == {
         "last_access_step",
@@ -177,10 +180,20 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
         "expected_kv_groups",
         "pace_compiled_contract",
         "pace_compiled_only",
-        "pace_reuse_tier",
-        "pace_frontier_tier",
+        "pace_prefix_utility_tier",
     }
     assert compact_meta["pace_compiled_only"] is True
+    assert pace_coordinator.eviction_engine.stage_access_role(
+        pace_coordinator.content_id(body),
+        access_role=PACE_ACCESS_SCATTER_HIT,
+        observation_step=pace_coordinator._step,
+        chain_generation=100,
+    )
+    pace_coordinator.eviction_engine.finish_feedback_chain(
+        100,
+        commit_allowed=True,
+        current_pressure=pace_coordinator._pace_pressure(),
+    )
     cache = SAVERAdvisoryCachePolicy(2, pace_coordinator)
     early_status = BlockStatus(0)
     body_status = BlockStatus(1)
@@ -218,10 +231,9 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
                         "group_index": 0,
                         "expected_kv_groups": 1,
                         "last_access_step": 0,
-                        "access_count": 8,
-                        "reuse_count": 7,
-                        "token_start": 0,
-                        "token_count": 16,
+                        "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                        "pace_compiled_only": True,
+                        "pace_prefix_utility_tier": 12,
                     },
                 ),
                 (
@@ -231,10 +243,9 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
                         "group_index": 0,
                         "expected_kv_groups": 1,
                         "last_access_step": 1,
-                        "access_count": 1,
-                        "reuse_count": 0,
-                        "token_start": token_start,
-                        "token_count": 16,
+                        "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                        "pace_compiled_only": True,
+                        "pace_prefix_utility_tier": 1,
                     },
                 )
             ],
@@ -354,6 +365,17 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
         [*head_keys, *tail_keys], "grouped-past", 16
     )
     grouped_pace.finish_request("grouped-past")
+    assert grouped_pace.eviction_engine.stage_access_role(
+        tail_content,
+        access_role=PACE_ACCESS_SCATTER_HIT,
+        observation_step=grouped_pace._step,
+        chain_generation=101,
+    )
+    grouped_pace.eviction_engine.finish_feedback_chain(
+        101,
+        commit_allowed=True,
+        current_pressure=grouped_pace._pace_pressure(),
+    )
     grouped_cache = SAVERAdvisoryCachePolicy(4, grouped_pace)
     for block_index, key in enumerate(
         [head_keys[0], tail_keys[0], head_keys[1], tail_keys[1]]
@@ -433,7 +455,9 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     grouped_hit.observe_lookup(grouped_key_1, "complete-groups")
     assert grouped_hit._pace_pressure_samples == 1
     assert grouped_hit._pace_recent_miss_pressure == 0.0
-    assert grouped_hit._pace_prefix_break_tracker.snapshot()["outcome_count"] == 0
+    # A successful complete logical result now remains pending long enough for
+    # the true-ready boundary to consume its prefix/scatter access role.
+    assert grouped_hit._pace_prefix_break_tracker.snapshot()["outcome_count"] == 1
 
     pending_engine = PACEEvictionEngine()
     pending_candidates = [
@@ -477,70 +501,28 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     assert fallback_saver.eviction_engine.ghosts.evicted_registry == {}
 
 
-def test_pace_v2_compiled_hot_path_is_strict_and_transactional():
+def test_pace_v8_utility_hot_path_is_strict_and_transactional():
     coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="pace")
     prefix_key = b"p" * 32 + (0).to_bytes(4, "big")
     suffix_key = b"s" * 32 + (0).to_bytes(4, "big")
     coordinator.observe_request([prefix_key, suffix_key], "active", 16)
     prefix_state = coordinator._states[prefix_key]
-    compiled_before_snapshot = (
-        prefix_state.dependent_count,
-        prefix_state.pace_dependent_count,
-        prefix_state.pace_frontier_tier,
-    )
     assert coordinator.snapshot(prefix_key).dependent_count == 1
-    assert (
-        prefix_state.dependent_count,
-        prefix_state.pace_dependent_count,
-        prefix_state.pace_frontier_tier,
-    ) == compiled_before_snapshot
-    coordinator.record_ready(prefix_key, "active")
-    assert prefix_state.pace_dependent_count == 1
+    assert not hasattr(prefix_state, "pace_frontier_tier")
+    assert not hasattr(prefix_state, "pace_reuse_tier")
 
     engine = PACEEvictionEngine()
-    keep_compiled = engine.compile_candidate_state(
-        {
-            "access_count": 4,
-            "reuse_count": 3,
-            "token_start": 0,
-            "token_count": 16,
-        }
+    assert engine.stage_access_role(
+        "rolled-back",
+        access_role=PACE_ACCESS_SCATTER_HIT,
+        observation_step=1,
+        chain_generation=9,
     )
-    victim_compiled = engine.compile_candidate_state(
-        {
-            "access_count": 1,
-            "reuse_count": 0,
-            "token_start": 4096,
-            "token_count": 16,
-        }
+    assert engine.prefix_utility_tier("rolled-back", current_step=1) == 7
+    engine.finish_feedback_chain(
+        9, commit_allowed=False, current_pressure=1.0
     )
-    unknown_position = engine.compile_candidate_state(
-        {
-            "access_count": 1,
-            "reuse_count": 0,
-            "token_start": 0,
-            "token_count": 16,
-            "position_known": False,
-        }
-    )
-    known_position = engine.compile_candidate_state(
-        {
-            "access_count": 1,
-            "reuse_count": 0,
-            "token_start": 0,
-            "token_count": 16,
-            "position_known": True,
-        }
-    )
-    assert unknown_position["pace_frontier_tier"] < known_position[
-        "pace_frontier_tier"
-    ]
-    assert set(victim_compiled) == {
-        "pace_compiled_contract",
-        "pace_compiled_only",
-        "pace_reuse_tier",
-        "pace_frontier_tier",
-    }
+    assert engine.prefix_utility_tier("rolled-back", current_step=1) == 7
     candidates = [
         (
             "keep",
@@ -549,7 +531,9 @@ def test_pace_v2_compiled_hot_path_is_strict_and_transactional():
                 "logical_content_id": "keep",
                 "group_index": 0,
                 "expected_kv_groups": 1,
-                **keep_compiled,
+                "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                "pace_compiled_only": True,
+                "pace_prefix_utility_tier": 12,
             },
         ),
         (
@@ -559,7 +543,9 @@ def test_pace_v2_compiled_hot_path_is_strict_and_transactional():
                 "logical_content_id": "victim",
                 "group_index": 0,
                 "expected_kv_groups": 1,
-                **victim_compiled,
+                "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                "pace_compiled_only": True,
+                "pace_prefix_utility_tier": 1,
             },
         ),
     ]
@@ -615,7 +601,7 @@ def test_pace_v2_compiled_hot_path_is_strict_and_transactional():
 
     stale_recency = [(key, dict(meta)) for key, meta in candidates]
     stale_recency[0][1]["pace_recency_tier"] = 0
-    with pytest.raises(ValueError, match="recency tier is stale"):
+    with pytest.raises(ValueError, match="legacy compiled"):
         engine.select_victims(
             stale_recency,
             1,
@@ -635,24 +621,11 @@ def test_pace_v2_compiled_hot_path_is_strict_and_transactional():
             pressure=1.0,
         )
 
-    with pytest.raises(ValueError, match="access_count"):
-        engine.compile_candidate_state(
-            {
-                "access_count": False,
-                "reuse_count": 0,
-                "token_start": 0,
-                "token_count": 16,
-            }
-        )
-
-    third_compiled = PACEEvictionEngine.compile_candidate_state(
-        {
-            "access_count": 2,
-            "reuse_count": 1,
-            "token_start": 8192,
-            "token_count": 16,
-        }
-    )
+    third_compiled = {
+        "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+        "pace_compiled_only": True,
+        "pace_prefix_utility_tier": 2,
+    }
     bypass_candidates = [
         *candidates,
         (
@@ -681,7 +654,45 @@ def test_pace_v2_compiled_hot_path_is_strict_and_transactional():
     )
 
 
-def test_pace_request_frontier_compiles_once_after_complete_binding():
+def test_pace_v8_ordinary_single_group_uses_trusted_pair_stream(monkeypatch):
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="pace")
+    keys = [
+        bytes([index + 1]) * 32 + (0).to_bytes(4, "big")
+        for index in range(3)
+    ]
+    coordinator.observe_request(keys, "trusted-pairs", 16)
+    coordinator.update_cpu_pressure(1.0)
+    coordinator._pace_recent_miss_pressure = 1.0
+    for index, key in enumerate(keys[:2]):
+        coordinator.eviction_engine.stage_access_role(
+            coordinator.content_id(key),
+            access_role=(
+                PACE_ACCESS_PREFIX_HIT
+                if index == 0
+                else PACE_ACCESS_SCATTER_HIT
+            ),
+            observation_step=coordinator._step,
+            chain_generation=1,
+        )
+    coordinator.eviction_engine.finish_feedback_chain(
+        1, commit_allowed=True, current_pressure=1.0
+    )
+
+    def forbidden_metadata(*_args, **_kwargs):
+        raise AssertionError("ordinary PACE allocated strict candidate metadata")
+
+    monkeypatch.setattr(coordinator, "_pace_candidate_meta", forbidden_metadata)
+    statuses = [(key, BlockStatus(index)) for index, key in enumerate(keys)]
+    selected = coordinator.rank_eviction_candidates(statuses, 1)
+    assert selected == [keys[1]]
+    assert coordinator._eviction_meta == {keys[1]: {}}
+    coordinator.record_eviction(keys[1])
+    assert coordinator.content_id(keys[1]) in (
+        coordinator.eviction_engine.ghosts.evicted_registry
+    )
+
+
+def test_pace_request_binding_keeps_current_utility_diagnostic_compact():
     class EventRecorder:
         def __init__(self):
             self.events = []
@@ -701,25 +712,8 @@ def test_pace_request_frontier_compiles_once_after_complete_binding():
     content_b = b"b" * 32
     keys_a = [content_a + group.to_bytes(4, "big") for group in range(2)]
     keys_b = [content_b + group.to_bytes(4, "big") for group in range(2)]
-    refresh_counts = {}
-    refresh = coordinator._refresh_pace_protection
-
-    def counted_refresh(state):
-        refresh_counts[id(state)] = refresh_counts.get(id(state), 0) + 1
-        refresh(state)
-
-    coordinator._refresh_pace_protection = counted_refresh
     ordered_keys = [keys_a[0], keys_b[0], keys_a[1], keys_b[1]]
     coordinator.observe_request(ordered_keys, "active", 16)
-
-    states_a = [coordinator._states[key] for key in keys_a]
-    states_b = [coordinator._states[key] for key in keys_b]
-    assert {refresh_counts[id(state)] for state in [*states_a, *states_b]} == {1}
-    assert {state.pace_dependent_count for state in states_a} == {1}
-    assert {state.pace_dependent_count for state in states_b} == {0}
-    assert min(state.pace_frontier_tier for state in states_a) > max(
-        state.pace_frontier_tier for state in states_b
-    )
 
     candidates = []
     for block_index, key in enumerate(ordered_keys):
@@ -747,71 +741,54 @@ def test_pace_request_frontier_compiles_once_after_complete_binding():
     }
     for row in decision["candidate_signals"]:
         signals = row["policy_signals"]
-        raw_state = signals["pace_compiled_raw_state"]
-        assert signals["dependent_count"] == raw_state["dependent_count"]
-        assert raw_state["dependent_count"] == expected_dependents[row["key_id"]]
-        recompiled = PACEEvictionEngine.compile_candidate_state(raw_state)
-        assert signals["pace_reuse_tier"] == recompiled["pace_reuse_tier"]
-        assert signals["pace_frontier_tier"] == recompiled[
-            "pace_frontier_tier"
-        ]
+        assert signals["dependent_count"] == expected_dependents[row["key_id"]]
+        assert "pace_compiled_raw_state" not in signals
+        assert "pace_position_known" not in signals
+        assert signals["pace_compiled_contract"] == (
+            PACE_COMPILED_STATE_CONTRACT
+        )
+        assert signals["pace_compiled_only"] is True
+        assert signals["pace_prefix_utility_tier"] == 7
 
 
-def test_pace_incremental_lookup_refreshes_only_frontier_boundaries():
+def test_pace_incremental_lookup_does_not_compile_v6_frontier_state():
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="pace",
         metrics_mode="diagnostic",
     )
-    refresh_counts = {}
-    refresh = coordinator._refresh_pace_protection
-
-    def counted_refresh(state):
-        refresh_counts[id(state)] = refresh_counts.get(id(state), 0) + 1
-        refresh(state)
-
-    coordinator._refresh_pace_protection = counted_refresh
     keys = [bytes([index]) * 32 + (0).to_bytes(4, "big") for index in range(16)]
     for key in keys:
         coordinator.observe_lookup(key, "incremental")
 
     first_state = coordinator._states[keys[0]]
-    assert first_state.pace_dependent_count == 8
     assert coordinator.snapshot(keys[0]).dependent_count == 15
-    raw_state = {
-        "access_count": first_state.access_count,
-        "reuse_count": first_state.reuse_count,
-        "token_start": first_state.token_start,
-        "token_count": first_state.token_count,
-        "shared_prefix_degree": 0,
-        "dependent_count": 15,
-        "is_complete": False,
-        "position_known": True,
+    assert not hasattr(first_state, "pace_dependent_count")
+    assert not hasattr(first_state, "pace_frontier_tier")
+    assert set(coordinator._pace_candidate_meta(keys[0], first_state)) == {
+        "last_access_step",
+        "logical_content_id",
+        "group_index",
+        "expected_kv_groups",
+        "pace_compiled_contract",
+        "pace_compiled_only",
+        "pace_prefix_utility_tier",
     }
-    recompiled = PACEEvictionEngine.compile_candidate_state(raw_state)
-    assert first_state.pace_frontier_tier == recompiled["pace_frontier_tier"]
-    assert sum(refresh_counts.values()) <= len(keys) * 5
 
 
 @pytest.mark.parametrize("pressure", [0.0, 1.0])
 @pytest.mark.parametrize(
     "defect",
     [
-        "standalone_compiled_only",
-        "standalone_recency",
-        "raw_compiled_mismatch",
-        "stale_recency",
+        "missing_utility_tier",
+        "legacy_recency",
+        "invalid_compiled_only",
+        "invalid_utility_tier",
         "malformed_geometry",
     ],
 )
-def test_pace_compiled_defects_fail_closed_at_all_pressures(pressure, defect):
+def test_pace_v8_utility_defects_fail_closed_at_all_pressures(pressure, defect):
     engine = PACEEvictionEngine()
-    raw_state = {
-        "access_count": 1,
-        "reuse_count": 0,
-        "token_start": 0,
-        "token_count": 16,
-    }
     metadata = {
         "last_access_step": 0,
         "logical_content_id": "bad",
@@ -823,22 +800,27 @@ def test_pace_compiled_defects_fail_closed_at_all_pressures(pressure, defect):
         "logical_content_id": "good",
         "group_index": 0,
         "expected_kv_groups": 1,
-        **engine.compile_candidate_state(raw_state),
+        "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+        "pace_compiled_only": True,
+        "pace_prefix_utility_tier": 7,
     }
-    if defect == "standalone_compiled_only":
+    if defect == "missing_utility_tier":
+        metadata["pace_compiled_contract"] = PACE_COMPILED_STATE_CONTRACT
         metadata["pace_compiled_only"] = True
-    elif defect == "standalone_recency":
+    elif defect == "legacy_recency":
         metadata["pace_recency_tier"] = 4
     else:
-        metadata.update(engine.compile_candidate_state(raw_state))
-        if defect == "raw_compiled_mismatch":
+        metadata.update(
+            {
+                "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                "pace_compiled_only": True,
+                "pace_prefix_utility_tier": 7,
+            }
+        )
+        if defect == "invalid_compiled_only":
             metadata["pace_compiled_only"] = False
-            metadata.update(raw_state)
-            metadata["pace_frontier_tier"] = (
-                metadata["pace_frontier_tier"] + 1
-            ) % 16
-        elif defect == "stale_recency":
-            metadata["pace_recency_tier"] = 0
+        elif defect == "invalid_utility_tier":
+            metadata["pace_prefix_utility_tier"] = 16
         else:
             metadata["expected_kv_groups"] = True
 
@@ -865,20 +847,18 @@ def test_pace_scheduler_access_step_closes_snapshot_without_changing_recall():
             "victim",
             {
                 "last_access_step": 0,
-                "access_count": 8,
-                "reuse_count": 7,
-                "token_start": 0,
-                "token_count": 16,
+                "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                "pace_compiled_only": True,
+                "pace_prefix_utility_tier": 12,
             },
         ),
         (
-            "chain-victim",
+            "utility-victim",
             {
                 "last_access_step": 9,
-                "access_count": 1,
-                "reuse_count": 0,
-                "token_start": 4096,
-                "token_count": 16,
+                "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                "pace_compiled_only": True,
+                "pace_prefix_utility_tier": 1,
             },
         ),
     ]

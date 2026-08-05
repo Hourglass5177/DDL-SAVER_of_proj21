@@ -10,13 +10,15 @@ from __future__ import annotations
 
 import math
 import threading
-from typing import Any, Mapping, NamedTuple
+from typing import Any, Iterable, Mapping, NamedTuple
 
 from src.saver.scoring.pace_learner import (
+    PACE_ACCESS_ROLES,
     PACE_COMPILED_STATE_CONTRACT,
     PACE_EXPERTS,
     PACE_LRU_BYPASS_PRESSURE,
     PACE_PREFIX_BREAK_CLASSES,
+    PACE_PREFIX_BREAK_TRACKER_CAP,
     PACE_PREFIX_BREAK_UNKNOWN,
     PACE_SCORING_CONTRACT,
     PACE_TIER_MAX,
@@ -27,11 +29,10 @@ from src.saver.scoring.pace_learner import (
     PACEGhostTracker,
     PACEProposalCandidate,
     PACEPressureEpisodeTracker,
-    PACEProtection,
+    PACEPrefixUtilityTracker,
     PressureAdaptiveExpertWeights,
     build_expert_proposals,
-    compile_candidate_protection,
-    compile_recency_tier,
+    build_single_victim_expert_proposals,
 )
 from src.saver.storage.base import Tier
 
@@ -57,9 +58,7 @@ class _GroupState:
         "physical_keys",
         "expected_groups",
         "seen_groups",
-        "recency_tier",
-        "reuse_tier",
-        "frontier_tier",
+        "prefix_utility_tier",
     )
 
     def __init__(
@@ -69,18 +68,14 @@ class _GroupState:
         physical_key: Any,
         expected_groups: int,
         group_index: int,
-        recency_tier: int,
-        reuse_tier: int,
-        frontier_tier: int,
+        prefix_utility_tier: int,
     ) -> None:
         self.logical_key = logical_key
         self.first_index = first_index
         self.physical_keys = [physical_key]
         self.expected_groups = expected_groups
         self.seen_groups = 1 << group_index
-        self.recency_tier = recency_tier
-        self.reuse_tier = reuse_tier
-        self.frontier_tier = frontier_tier
+        self.prefix_utility_tier = prefix_utility_tier
 
 
 class PACEEvictionEngine:
@@ -91,12 +86,12 @@ class PACEEvictionEngine:
         "negative_entropy_multiplicative_weights"
     )
     selection_contract = (
-        "fixed_physical_window_two_expert_proposals_linear_exact_physical_n.v4"
+        "fixed_window_prefix_utility_two_proposals_trusted_single_victim.v6"
     )
     ghost_key_scope = "logical_content"
     scoring_contract = PACE_SCORING_CONTRACT
     compiled_state_contract = PACE_COMPILED_STATE_CONTRACT
-    snapshot_version = 4
+    snapshot_version = 6
 
     def __init__(
         self,
@@ -105,6 +100,11 @@ class PACEEvictionEngine:
         ghost_feedback_half_life_steps: float = 64.0,
         ghost_min_feedback_weight: float = 0.01,
         lru_bypass_pressure: float = PACE_LRU_BYPASS_PRESSURE,
+        prefix_utility_max_entries: int = 65_536,
+        prefix_utility_max_pending_chains: int = PACE_PREFIX_BREAK_TRACKER_CAP,
+        prefix_utility_max_pending_observations: int = (
+            PACE_PREFIX_BREAK_TRACKER_CAP
+        ),
     ) -> None:
         if (
             not math.isfinite(lru_bypass_pressure)
@@ -124,6 +124,13 @@ class PACEEvictionEngine:
             high_threshold=lru_bypass_pressure
         )
         self.selector = PACEExpertSelector()
+        self.prefix_utility = PACEPrefixUtilityTracker(
+            max_entries=prefix_utility_max_entries,
+            max_pending_chains=prefix_utility_max_pending_chains,
+            max_pending_observations=(
+                prefix_utility_max_pending_observations
+            ),
+        )
         self.lru_bypass_pressure = float(lru_bypass_pressure)
         self._lock = threading.RLock()
         self._pending_evictions: dict[Any, _PendingEviction] = {}
@@ -154,167 +161,6 @@ class PACEEvictionEngine:
         if value < 0:
             raise ValueError(f"PACE {name} must be non-negative")
         return value
-
-    @classmethod
-    def _candidate_tiers(
-        cls,
-        metadata: Mapping[str, Any],
-        *,
-        current_step: int,
-    ) -> tuple[int, int, int]:
-        """Consume strict compiled tiers, or deterministically compile raw state."""
-
-        compiled_fields = (
-            "pace_compiled_contract",
-            "pace_compiled_only",
-            "pace_protection",
-            "pace_recency_tier",
-            "pace_reuse_tier",
-            "pace_frontier_tier",
-        )
-        has_compiled_state = any(field in metadata for field in compiled_fields)
-        protection_state = metadata.get("pace_protection")
-        contract = metadata.get("pace_compiled_contract")
-        if has_compiled_state:
-            if contract != PACE_COMPILED_STATE_CONTRACT:
-                raise ValueError("PACE compiled candidate identity is invalid")
-            if protection_state is not None and (
-                "pace_reuse_tier" in metadata or "pace_frontier_tier" in metadata
-            ):
-                raise ValueError("PACE candidate has duplicate compiled protection")
-            compiled_only = metadata.get("pace_compiled_only", False)
-            if not isinstance(compiled_only, bool):
-                raise ValueError("PACE compiled-only marker is invalid")
-            if protection_state is None:
-                if not all(
-                    field in metadata
-                    for field in ("pace_reuse_tier", "pace_frontier_tier")
-                ):
-                    raise ValueError("PACE compiled candidate tiers are incomplete")
-                reuse_tier = metadata["pace_reuse_tier"]
-                frontier_tier = metadata["pace_frontier_tier"]
-                for value, name in (
-                    (reuse_tier, "reuse"),
-                    (frontier_tier, "frontier"),
-                ):
-                    if (
-                        isinstance(value, bool)
-                        or not isinstance(value, int)
-                        or not 0 <= value <= PACE_TIER_MAX
-                    ):
-                        raise ValueError(f"PACE compiled {name} tier is invalid")
-            elif isinstance(protection_state, PACEProtection):
-                protection = protection_state
-                # NamedTuple construction can be bypassed through tuple APIs;
-                # revalidate before using external compiled state.
-                PACEProtection.from_snapshot(protection.snapshot())
-                reuse_tier = protection.reuse_tier
-                frontier_tier = protection.frontier_tier
-            elif isinstance(protection_state, Mapping):
-                protection = PACEProtection.from_snapshot(protection_state)
-                reuse_tier = protection.reuse_tier
-                frontier_tier = protection.frontier_tier
-            else:
-                raise ValueError("PACE compiled protection state is invalid")
-            recency_tier = compile_recency_tier(
-                current_step=current_step,
-                last_access_step=metadata.get("last_access_step", 0),
-            )
-            if "pace_recency_tier" in metadata:
-                supplied_recency = metadata["pace_recency_tier"]
-                if (
-                    type(supplied_recency) is not int
-                    or supplied_recency != recency_tier
-                ):
-                    raise ValueError("PACE compiled recency tier is stale")
-
-            raw_mask = (
-                (1 if "access_count" in metadata else 0)
-                | (2 if "reuse_count" in metadata else 0)
-                | (4 if "token_start" in metadata else 0)
-                | (8 if "token_count" in metadata else 0)
-            )
-            has_raw_state = bool(raw_mask) or any(
-                field in metadata
-                for field in (
-                    "shared_prefix_degree",
-                    "dependent_count",
-                    "is_complete",
-                    "position_known",
-                )
-            )
-            if compiled_only and has_raw_state:
-                raise ValueError("PACE compiled-only candidate contains raw state")
-            if has_raw_state:
-                if raw_mask != 15:
-                    raise ValueError("PACE raw protection state is incomplete")
-                expected = compile_candidate_protection(
-                    access_count=metadata["access_count"],
-                    reuse_count=metadata["reuse_count"],
-                    token_start=metadata["token_start"],
-                    token_count=metadata["token_count"],
-                    shared_prefix_degree=metadata.get("shared_prefix_degree"),
-                    dependent_count=metadata.get("dependent_count"),
-                    is_complete=metadata.get("is_complete"),
-                    position_known=metadata.get("position_known", True),
-                )
-                if (
-                    reuse_tier != expected.reuse_tier
-                    or frontier_tier != expected.frontier_tier
-                ):
-                    raise ValueError(
-                        "PACE compiled protection does not close raw state"
-                    )
-            return recency_tier, reuse_tier, frontier_tier
-
-        recency_tier = compile_recency_tier(
-            current_step=current_step,
-            last_access_step=metadata.get("last_access_step", 0),
-        )
-        protection = compile_candidate_protection(
-            access_count=metadata.get("access_count", 0),
-            reuse_count=metadata.get("reuse_count", 0),
-            token_start=metadata.get("token_start", 0),
-            token_count=metadata.get("token_count", 1),
-            shared_prefix_degree=metadata.get("shared_prefix_degree"),
-            dependent_count=metadata.get("dependent_count"),
-            is_complete=metadata.get("is_complete"),
-            position_known=metadata.get("position_known", True),
-        )
-        return recency_tier, protection.reuse_tier, protection.frontier_tier
-
-    @classmethod
-    def compile_candidate_state(
-        cls,
-        metadata: Mapping[str, Any],
-        *,
-        current_step: int | None = None,
-    ) -> dict[str, Any]:
-        """Compile only stable reuse/frontier state for a compact input row.
-
-        The returned mapping is compiled-only and must not be merged with raw
-        protection fields.  ``last_access_step`` remains a separate dynamic
-        input so recency is recomputed for every decision.  ``current_step`` is
-        accepted for adapter compatibility but intentionally not consumed.
-        """
-
-        del current_step
-        protection = compile_candidate_protection(
-            access_count=metadata.get("access_count", 0),
-            reuse_count=metadata.get("reuse_count", 0),
-            token_start=metadata.get("token_start", 0),
-            token_count=metadata.get("token_count", 1),
-            shared_prefix_degree=metadata.get("shared_prefix_degree"),
-            dependent_count=metadata.get("dependent_count"),
-            is_complete=metadata.get("is_complete"),
-            position_known=metadata.get("position_known", True),
-        )
-        return {
-            "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
-            "pace_compiled_only": True,
-            "pace_reuse_tier": protection.reuse_tier,
-            "pace_frontier_tier": protection.frontier_tier,
-        }
 
     def compiled_weights(self, pressure: float | None) -> PACECompiledWeights:
         """Public allocation-free interface for caller-precompiled expert weights."""
@@ -364,6 +210,115 @@ class PACEEvictionEngine:
             self.pressure_episodes.current_generation,
         )
 
+    def _candidate_utility_tier(
+        self,
+        logical_key: Any,
+        metadata: Mapping[str, Any],
+        *,
+        current_step: int,
+    ) -> int:
+        legacy_fields = {
+            "pace_protection",
+            "pace_recency_tier",
+            "pace_reuse_tier",
+            "pace_frontier_tier",
+            "pace_compiled_raw_state",
+        }
+        if any(field in metadata for field in legacy_fields):
+            raise ValueError("PACE legacy compiled candidate state is read-only")
+        supplied = metadata.get("pace_prefix_utility_tier")
+        if supplied is None:
+            if any(
+                field in metadata
+                for field in (
+                    "pace_compiled_contract",
+                    "pace_compiled_only",
+                )
+            ):
+                raise ValueError("PACE compiled prefix utility tier is missing")
+            return self.prefix_utility.utility_tier(
+                logical_key, step=current_step
+            )
+        if metadata.get("pace_compiled_contract") != PACE_COMPILED_STATE_CONTRACT:
+            raise ValueError("PACE compiled candidate identity is invalid")
+        if (
+            metadata.get("pace_compiled_only") is not True
+            or type(supplied) is not int
+            or not 0 <= supplied <= PACE_TIER_MAX
+        ):
+            raise ValueError("PACE compiled prefix utility tier is invalid")
+        if any(
+            field in metadata
+            for field in (
+                "access_count",
+                "reuse_count",
+                "token_start",
+                "token_count",
+                "shared_prefix_degree",
+                "dependent_count",
+                "is_complete",
+                "position_known",
+            )
+        ):
+            raise ValueError("PACE compiled-only candidate contains raw state")
+        return supplied
+
+    def _select_single_victim_fast(
+        self,
+        candidates: list[tuple[Any, dict[str, Any]]],
+        *,
+        compiled: PACECompiledWeights,
+        pressure: float,
+        step: int,
+    ) -> list[Any]:
+        """Single scan over the common n=1, one-group production window."""
+
+        def proposal_rows():
+            for physical_key, metadata in candidates:
+                logical_key, expected_groups, group_index = self._logical_geometry(
+                    physical_key, metadata
+                )
+                if expected_groups != 1 or group_index != 0:
+                    raise ValueError("PACE fast path requires one complete group")
+                yield (
+                    (physical_key, logical_key),
+                    self._candidate_utility_tier(
+                        logical_key, metadata, current_step=step
+                    ),
+                    1,
+                )
+
+        pair_proposals = build_single_victim_expert_proposals(
+            proposal_rows(), required_size=1
+        )
+        selected_expert = self.selector.choose_compiled(
+            pair_proposals,
+            pressure=pressure,
+            compiled=compiled,
+        )
+        selected_pair = pair_proposals.for_expert(selected_expert)[0]
+        physical_key, logical_key = selected_pair
+        responsible = pair_proposals.responsible_expert(
+            selected_pair, selected_expert=selected_expert
+        )
+        self._record_proposal(
+            physical_key,
+            logical_key,
+            pressure=pressure,
+            selected_expert=responsible,
+            step=step,
+        )
+        proposals = PACEExpertProposals(
+            tuple(pair[1] for pair in pair_proposals.recency),
+            tuple(pair[1] for pair in pair_proposals.prefix_utility),
+        )
+        self._pending_expert_decision = _PendingExpertDecision(
+            proposals,
+            selected_expert,
+            (logical_key,),
+        )
+        return [physical_key]
+
     def _select_two_proposals(
         self,
         candidates: list[tuple[Any, dict[str, Any]]],
@@ -373,7 +328,7 @@ class PACEEvictionEngine:
         pressure: float,
         step: int,
     ) -> list[Any]:
-        """Build two complete logical plans, then expand one to exact physical n."""
+        """Generic O(window) path for n>1 or multiple physical groups."""
 
         groups: dict[Any, _GroupState] = {}
         physical_seen: set[Any] = set()
@@ -384,8 +339,8 @@ class PACEEvictionEngine:
             if physical_key in physical_seen:
                 raise ValueError("PACE candidate window repeats a physical key")
             physical_seen.add(physical_key)
-            recency, reuse_tier, frontier_tier = self._candidate_tiers(
-                metadata, current_step=step
+            utility_tier = self._candidate_utility_tier(
+                logical_key, metadata, current_step=step
             )
             group = groups.get(logical_key)
             if group is None:
@@ -395,9 +350,7 @@ class PACEEvictionEngine:
                     physical_key,
                     expected_groups,
                     group_index,
-                    recency,
-                    reuse_tier,
-                    frontier_tier,
+                    utility_tier,
                 )
                 continue
             if group.expected_groups != expected_groups:
@@ -407,24 +360,21 @@ class PACEEvictionEngine:
                 raise ValueError("PACE logical group repeats a physical group index")
             group.seen_groups |= group_bit
             group.physical_keys.append(physical_key)
-            group.recency_tier = min(group.recency_tier, recency)
-            group.reuse_tier = max(group.reuse_tier, reuse_tier)
-            group.frontier_tier = max(group.frontier_tier, frontier_tier)
+            if group.prefix_utility_tier != utility_tier:
+                raise ValueError("PACE logical group changes utility tier")
 
         proposals = build_expert_proposals(
             tuple(
                 PACEProposalCandidate(
                     group.logical_key,
                     len(group.physical_keys),
-                    group.recency_tier,
-                    group.reuse_tier,
-                    group.frontier_tier,
+                    group.prefix_utility_tier,
                 )
                 for group in groups.values()
             ),
             required_size=n,
         )
-        selected_expert = self.selector.choose(
+        selected_expert = self.selector.choose_compiled(
             proposals,
             pressure=pressure,
             compiled=compiled,
@@ -464,6 +414,105 @@ class PACEEvictionEngine:
             tuple(selected_logical),
         )
         return selected
+
+    def select_trusted_single_group_victim(
+        self,
+        candidates: Iterable[tuple[Any, Any]],
+        *,
+        candidate_count: int,
+        current_step: int,
+        pressure: float | None,
+    ) -> list[Any]:
+        """Select one victim from adapter-owned one-group LRU pairs.
+
+        The production adapter has already bounded the window, established one
+        complete KV group, and converted every physical key to its causal
+        logical content key.  Keep the strict Mapping path for diagnostics and
+        native reconstruction; this path performs only the shared semantic
+        scan and transaction staging.
+        """
+
+        if type(candidate_count) is not int or candidate_count < 0:
+            raise ValueError("PACE trusted candidate count is invalid")
+        if candidate_count > 64:
+            raise ValueError("PACE candidate window exceeds max(64, 4*n)")
+        step = self._strict_nonnegative_int(current_step, "current_step")
+        observed_pressure = self._bounded_pressure(pressure)
+        with self._lock:
+            self._current_step = max(self._current_step, step)
+            self.pressure_episodes.observe(observed_pressure)
+            self._pending_evictions.clear()
+            self._committed_logical_evictions.clear()
+            self._pending_expert_decision = None
+            if candidate_count == 0:
+                return []
+
+            epoch = self.prefix_utility._epoch(step)
+            recency_physical: Any | None = None
+            recency_logical: Any | None = None
+            utility_physical: Any | None = None
+            utility_logical: Any | None = None
+            lowest_utility = PACE_TIER_MAX + 1
+            observed_count = 0
+            for physical_key, logical_key in candidates:
+                observed_count += 1
+                if observed_count > candidate_count:
+                    raise ValueError("PACE trusted candidate count changed")
+                if recency_physical is None:
+                    recency_physical = physical_key
+                    recency_logical = logical_key
+                tier = self.prefix_utility._utility_tier_at_epoch(
+                    logical_key, epoch
+                )
+                if tier < lowest_utility:
+                    lowest_utility = tier
+                    utility_physical = physical_key
+                    utility_logical = logical_key
+            if (
+                observed_count != candidate_count
+                or recency_physical is None
+                or recency_logical is None
+                or utility_physical is None
+                or utility_logical is None
+            ):
+                raise ValueError("PACE trusted candidate window is incomplete")
+
+            proposals = PACEExpertProposals(
+                (recency_logical,), (utility_logical,)
+            )
+            compiled = self.learner.compiled_weights(observed_pressure)
+            selected_expert = self.selector.choose_compiled(
+                proposals,
+                pressure=observed_pressure,
+                compiled=compiled,
+            )
+            if selected_expert == "recency":
+                physical_key = recency_physical
+                logical_key = recency_logical
+            else:
+                physical_key = utility_physical
+                logical_key = utility_logical
+            responsible = (
+                None
+                if recency_logical == utility_logical
+                else selected_expert
+            )
+            self._record_proposal(
+                physical_key,
+                logical_key,
+                pressure=observed_pressure,
+                selected_expert=responsible,
+                step=step,
+            )
+            self._pending_expert_decision = _PendingExpertDecision(
+                proposals,
+                selected_expert,
+                (logical_key,),
+            )
+            if observed_pressure <= self.lru_bypass_pressure:
+                self._lru_bypass_count += 1
+            self._selection_count += 1
+            return [physical_key]
 
     def select_victims(
         self,
@@ -513,12 +562,22 @@ class PACEEvictionEngine:
                         "PACE compiled weights do not close learner state"
                     )
 
-            selected = self._select_two_proposals(
-                candidates,
-                n,
-                compiled=compiled,
-                pressure=observed_pressure,
-                step=step,
+            selected = (
+                self._select_single_victim_fast(
+                    candidates,
+                    compiled=compiled,
+                    pressure=observed_pressure,
+                    step=step,
+                )
+                if n == 1
+                and candidates[0][1].get("expected_kv_groups", 1) == 1
+                else self._select_two_proposals(
+                    candidates,
+                    n,
+                    compiled=compiled,
+                    pressure=observed_pressure,
+                    step=step,
+                )
             )
             if len(selected) != n:
                 self._pending_evictions.clear()
@@ -571,6 +630,41 @@ class PACEEvictionEngine:
             self._pending_evictions.clear()
             self._committed_logical_evictions.clear()
             self._pending_expert_decision = None
+
+    def stage_access_role(
+        self,
+        block_id: Any,
+        *,
+        access_role: str,
+        observation_step: int,
+        chain_generation: int,
+    ) -> bool:
+        """Stage one completed prefix/scatter result for chain commit."""
+
+        if access_role not in PACE_ACCESS_ROLES:
+            raise ValueError("PACE access role is invalid")
+        step = self._strict_nonnegative_int(
+            observation_step, "access_role_observation_step"
+        )
+        with self._lock:
+            self._current_step = max(self._current_step, step)
+            return self.prefix_utility.stage(
+                chain_generation,
+                block_id,
+                access_role=access_role,
+            )
+
+    def prefix_utility_tier(
+        self,
+        block_id: Any,
+        *,
+        current_step: int,
+    ) -> int:
+        step = self._strict_nonnegative_int(
+            current_step, "prefix_utility_current_step"
+        )
+        with self._lock:
+            return self.prefix_utility.utility_tier(block_id, step=step)
 
     def on_access(
         self,
@@ -696,19 +790,28 @@ class PACEEvictionEngine:
                         "source_count": commit.source_count,
                     }
                 )
+            self.prefix_utility.finish(
+                chain_generation,
+                commit_allowed=commit_allowed,
+                step=self._current_step,
+            )
             return tuple(applied)
 
     def abort_feedback_chain(self, chain_generation: int, reason: str) -> bool:
         """Discard one incomplete chain without touching learner weights."""
 
         with self._lock:
-            return self.chain_credit.abort(chain_generation, reason)
+            credit_aborted = self.chain_credit.abort(chain_generation, reason)
+            utility_aborted = self.prefix_utility.abort(chain_generation)
+            return credit_aborted or utility_aborted
 
     def has_feedback_chain(self, chain_generation: int) -> bool:
         """Return whether request finish can consume staged chain state."""
 
         with self._lock:
-            return self.chain_credit.contains(chain_generation)
+            return self.chain_credit.contains(
+                chain_generation
+            ) or self.prefix_utility.contains(chain_generation)
 
     def last_applied_prefix_break_feedback(self) -> dict[str, Any] | None:
         with self._lock:
@@ -735,60 +838,57 @@ class PACEEvictionEngine:
             if decision is None:
                 raise ValueError("PACE diagnostic lacks pending expert decision")
             physical_rows: list[tuple[int, Any, Any]] = []
-            grouped_tiers: dict[Any, list[int]] = {}
+            grouped_tiers: dict[Any, int] = {}
             logical_order: list[Any] = []
             for index, (physical_key, metadata) in enumerate(candidates):
                 logical_key, _expected_groups, _group_index = (
                     self._logical_geometry(physical_key, metadata)
                 )
-                tiers = self._candidate_tiers(metadata, current_step=step)
+                utility_tier = self._candidate_utility_tier(
+                    logical_key, metadata, current_step=step
+                )
                 prior = grouped_tiers.get(logical_key)
                 if prior is None:
-                    grouped_tiers[logical_key] = list(tiers)
+                    grouped_tiers[logical_key] = utility_tier
                     logical_order.append(logical_key)
-                else:
-                    prior[0] = min(prior[0], tiers[0])
-                    prior[1] = max(prior[1], tiers[1])
-                    prior[2] = max(prior[2], tiers[2])
+                elif prior != utility_tier:
+                    raise ValueError("PACE logical group changes utility tier")
                 physical_rows.append((index, physical_key, logical_key))
             recency_rank = {
                 logical_key: rank
                 for rank, logical_key in enumerate(logical_order, start=1)
             }
-            chain_order = sorted(
+            utility_order = sorted(
                 logical_order,
                 key=lambda logical_key: (
-                    grouped_tiers[logical_key][2],
-                    grouped_tiers[logical_key][1],
+                    grouped_tiers[logical_key],
                     recency_rank[logical_key],
                 ),
             )
-            chain_rank = {
+            utility_rank = {
                 logical_key: rank
-                for rank, logical_key in enumerate(chain_order, start=1)
+                for rank, logical_key in enumerate(utility_order, start=1)
             }
             recency_plan = set(decision.proposals.recency)
-            chain_plan = set(decision.proposals.chain_value)
+            utility_plan = set(decision.proposals.prefix_utility)
             selected_set = set(selected)
             table: list[dict[str, Any]] = []
             for _index, physical_key, logical_key in physical_rows:
-                recency, reuse, frontier = grouped_tiers[logical_key]
+                utility_tier = grouped_tiers[logical_key]
                 proposal = self._pending_evictions.get(physical_key)
                 table.append(
                     {
                         "key": physical_key,
                         "expert_ranks": {
                             "recency": recency_rank[logical_key],
-                            "chain_value": chain_rank[logical_key],
+                            "prefix_utility": utility_rank[logical_key],
                         },
                         "tiers": {
-                            "recency": recency,
-                            "reuse_density": reuse,
-                            "prefix_frontier": frontier,
+                            "prefix_utility": utility_tier,
                         },
                         "proposed_by": {
                             "recency": logical_key in recency_plan,
-                            "chain_value": logical_key in chain_plan,
+                            "prefix_utility": logical_key in utility_plan,
                         },
                         "selected": physical_key in selected_set,
                         "selected_expert": decision.selected_expert,
@@ -855,6 +955,7 @@ class PACEEvictionEngine:
                 "pressure_episode": self.pressure_episodes.snapshot(),
                 "expert_selector": self.selector.snapshot(),
                 "chain_credit": self.chain_credit.snapshot(),
+                "prefix_utility": self.prefix_utility.snapshot(),
                 "selection_count": self._selection_count,
                 "fallback_count": self._fallback_count,
                 "lru_bypass_count": self._lru_bypass_count,
@@ -905,6 +1006,7 @@ class PACEEvictionEngine:
         episode_state = snapshot.get("pressure_episode")
         selector_state = snapshot.get("expert_selector")
         chain_state = snapshot.get("chain_credit")
+        utility_state = snapshot.get("prefix_utility")
         if not all(
             isinstance(value, Mapping)
             for value in (
@@ -913,6 +1015,7 @@ class PACEEvictionEngine:
                 episode_state,
                 selector_state,
                 chain_state,
+                utility_state,
             )
         ):
             raise ValueError("PACE engine snapshot state is invalid")
@@ -921,6 +1024,7 @@ class PACEEvictionEngine:
         assert isinstance(episode_state, Mapping)
         assert isinstance(selector_state, Mapping)
         assert isinstance(chain_state, Mapping)
+        assert isinstance(utility_state, Mapping)
         learner = PressureAdaptiveExpertWeights.from_snapshot(learner_state)
         compiled_state = snapshot.get("compiled_weights")
         if not isinstance(compiled_state, Mapping):
@@ -956,7 +1060,21 @@ class PACEEvictionEngine:
         registry_count = count("registry_entry_count", ghost)
         pending_count = count("pending_proposal_count")
         active_chain_count = count("active_chain_count", chain_state)
-        if (registry_count or pending_count or active_chain_count) and not selection_only:
+        utility_entry_count = count("entry_count", utility_state)
+        utility_pending_chain_count = count(
+            "pending_chain_count", utility_state
+        )
+        utility_pending_observation_count = count(
+            "pending_observation_count", utility_state
+        )
+        if (
+            registry_count
+            or pending_count
+            or active_chain_count
+            or utility_entry_count
+            or utility_pending_chain_count
+            or utility_pending_observation_count
+        ) and not selection_only:
             raise ValueError("PACE snapshot omits required Ghost/proposal entries")
         lru_bypass_pressure = snapshot.get("lru_bypass_pressure")
         if (
@@ -973,12 +1091,87 @@ class PACEEvictionEngine:
             ),
             ghost_min_feedback_weight=float(ghost["min_feedback_weight"]),
             lru_bypass_pressure=float(lru_bypass_pressure),
+            prefix_utility_max_entries=count("max_entries", utility_state),
+            prefix_utility_max_pending_chains=count(
+                "max_pending_chains", utility_state
+            ),
+            prefix_utility_max_pending_observations=count(
+                "max_pending_observations", utility_state
+            ),
         )
         engine.learner = learner
         engine.pressure_episodes = PACEPressureEpisodeTracker.from_snapshot(
             episode_state
         )
         engine.selector = PACEExpertSelector.from_snapshot(selector_state)
+        if (
+            utility_state.get("snapshot_version")
+            != PACEPrefixUtilityTracker.snapshot_version
+            or utility_state.get("contract")
+            != "pace.transactional-prefix-role-utility.v2"
+            or count("half_life_steps", utility_state) <= 0
+            or utility_pending_chain_count
+            > engine.prefix_utility.max_pending_chains
+            or utility_pending_observation_count
+            > engine.prefix_utility.max_pending_observations
+            or utility_pending_chain_count
+            > utility_pending_observation_count
+        ):
+            raise ValueError("PACE prefix utility snapshot identity is invalid")
+        utility_fingerprint = utility_state.get("entry_fingerprint")
+        utility_pending_fingerprint = utility_state.get("pending_fingerprint")
+        if (
+            not isinstance(utility_fingerprint, str)
+            or len(utility_fingerprint) != 64
+            or any(
+                character not in "0123456789abcdef"
+                for character in utility_fingerprint
+            )
+            or (utility_entry_count == 0 and int(utility_fingerprint, 16) != 0)
+            or not isinstance(utility_pending_fingerprint, str)
+            or len(utility_pending_fingerprint) != 64
+            or any(
+                character not in "0123456789abcdef"
+                for character in utility_pending_fingerprint
+            )
+            or (
+                utility_pending_chain_count == 0
+                and int(utility_pending_fingerprint, 16) != 0
+            )
+        ):
+            raise ValueError("PACE prefix utility fingerprint is invalid")
+        engine.prefix_utility.half_life_steps = count(
+            "half_life_steps", utility_state
+        )
+        for field in (
+            "prefix_hit_observations",
+            "scatter_hit_observations",
+            "unknown_observations",
+            "capacity_evictions",
+            "staged_observations",
+            "committed_observations",
+            "rejected_observations",
+            "committed_chains",
+            "aborted_chains",
+            "capacity_aborts",
+        ):
+            setattr(engine.prefix_utility, field, count(field, utility_state))
+        engine.prefix_utility._last_observation_step = count(
+            "last_observation_step", utility_state
+        )
+        engine.prefix_utility._reject_through_generation = count(
+            "reject_through_generation", utility_state
+        )
+        if (
+            engine.prefix_utility.prefix_hit_observations
+            + engine.prefix_utility.scatter_hit_observations
+            + engine.prefix_utility.unknown_observations
+            != engine.prefix_utility.committed_observations
+            or engine.prefix_utility.committed_observations
+            + utility_pending_observation_count
+            > engine.prefix_utility.staged_observations
+        ):
+            raise ValueError("PACE prefix utility counters are inconsistent")
         if not math.isclose(
             engine.pressure_episodes.high_threshold,
             engine.lru_bypass_pressure,
@@ -1105,6 +1298,7 @@ class PACEEvictionEngine:
             )
             self.chain_credit.clear()
             self.selector = PACEExpertSelector()
+            self.prefix_utility.clear()
             self._pending_evictions.clear()
             self._committed_logical_evictions.clear()
             self._pending_expert_decision = None
