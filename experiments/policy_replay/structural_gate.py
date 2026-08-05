@@ -29,7 +29,15 @@ STRUCTURAL_SCENARIO_NONREGRESSION_MIN = 4
 STRUCTURAL_SCENARIO_MAX_LOSS_PP = 0.25
 STRUCTURAL_NET_SAVING_MIN_LRU_RATIO = 0.90
 STRUCTURAL_DECISION_P95_MAX_LRU_RATIO = 3.0
+EXTERNAL_LOGICAL_COST_PROXY_SCHEMA_VERSION = (
+    "saver.structural-external-logical-cost-proxy.v1"
+)
 _ADAPTIVE_REASON = "adaptive_prefix_survival_lowest_value"
+_EXTERNAL_PROXY_EXPRESSION = (
+    "continuous_prefix_hit_tokens / block_tokens * "
+    "(recompute_p50_us_per_block - cpu_load_p50_us_per_block) "
+    "- decision_total_wall_sum_ns / 1000"
+)
 
 
 def _finite_number(value: Any, label: str) -> float:
@@ -61,11 +69,6 @@ def _segment_rate(
     return continuous / eligible
 
 
-def _cost_value(evaluation: Mapping[str, Any]) -> float | None:
-    value = evaluation["metrics"]["cost"]["net_prefix_saved_us"]
-    return None if value is None else _finite_number(value, "structural net saving")
-
-
 def _current_total_wall(
     evaluation: Mapping[str, Any],
 ) -> tuple[int, float] | None:
@@ -82,6 +85,174 @@ def _current_total_wall(
     return int(timing["sum_ns"]), p95
 
 
+def _sha(value: Any, label: str) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise ContractError(f"{label} must be a lowercase SHA256")
+    return value
+
+
+def _external_proxy_net(
+    proxy: Mapping[str, Any],
+    *,
+    candidate_evaluation: Mapping[str, Any],
+    candidate_total_wall_sum_ns: int,
+) -> float:
+    if not isinstance(proxy, Mapping) or set(proxy) != {
+        "schema_version",
+        "scope",
+        "source",
+        "identity",
+        "formula",
+        "claim_boundary",
+    }:
+        raise ContractError("structural candidate external proxy has an invalid shape")
+    if proxy["schema_version"] != EXTERNAL_LOGICAL_COST_PROXY_SCHEMA_VERSION:
+        raise ContractError("structural candidate external proxy schema is unsupported")
+    if proxy["scope"] != "external_logical_proxy_not_native_performance":
+        raise ContractError("structural candidate external proxy scope is invalid")
+
+    source = proxy["source"]
+    if not isinstance(source, Mapping) or set(source) != {
+        "cost_profile_sha256",
+        "cost_samples_sha256",
+        "cost_profile_commit",
+        "candidate_repository_commit",
+        "commit_equality_exempted",
+    }:
+        raise ContractError("structural candidate external proxy source is invalid")
+    _sha(source["cost_profile_sha256"], "structural external cost profile")
+    _sha(source["cost_samples_sha256"], "structural external cost samples")
+    for field in ("cost_profile_commit", "candidate_repository_commit"):
+        if not isinstance(source[field], str) or not source[field]:
+            raise ContractError(
+                f"structural candidate external proxy {field} is invalid"
+            )
+    if source["commit_equality_exempted"] is not True:
+        raise ContractError(
+            "structural candidate external proxy must expose commit exemption"
+        )
+
+    identity = proxy["identity"]
+    if not isinstance(identity, Mapping) or set(identity) != {
+        "model_id",
+        "model_revision",
+        "tokenizer_sha256",
+        "geometry_sha256",
+        "block_tokens",
+        "context_tokens",
+    }:
+        raise ContractError("structural candidate external proxy identity is invalid")
+    for field in ("model_id", "model_revision"):
+        if not isinstance(identity[field], str) or not identity[field]:
+            raise ContractError(
+                f"structural candidate external proxy {field} is invalid"
+            )
+    _sha(identity["tokenizer_sha256"], "structural external tokenizer")
+    _sha(identity["geometry_sha256"], "structural external geometry")
+    for field in ("block_tokens", "context_tokens"):
+        if (
+            isinstance(identity[field], bool)
+            or not isinstance(identity[field], int)
+            or identity[field] <= 0
+        ):
+            raise ContractError(
+                f"structural candidate external proxy {field} must be positive"
+            )
+    if identity["geometry_sha256"] != candidate_evaluation["identity"][
+        "geometry_sha256"
+    ]:
+        raise ContractError(
+            "structural candidate external proxy geometry differs from evaluation"
+        )
+
+    formula = proxy["formula"]
+    formula_fields = {
+        "expression",
+        "continuous_prefix_hit_tokens",
+        "recompute_p50_us_per_block",
+        "cpu_load_p50_us_per_block",
+        "avoided_recompute_us",
+        "cpu_load_us",
+        "decision_total_wall_sum_ns",
+        "decision_total_wall_us",
+        "net_prefix_saved_us",
+    }
+    if not isinstance(formula, Mapping) or set(formula) != formula_fields:
+        raise ContractError("structural candidate external proxy formula is invalid")
+    if formula["expression"] != _EXTERNAL_PROXY_EXPRESSION:
+        raise ContractError(
+            "structural candidate external proxy expression is unsupported"
+        )
+    continuous_tokens = formula["continuous_prefix_hit_tokens"]
+    if (
+        isinstance(continuous_tokens, bool)
+        or not isinstance(continuous_tokens, int)
+        or continuous_tokens < 0
+        or continuous_tokens
+        != candidate_evaluation["metrics"]["overall"][
+            "continuous_prefix_hit_tokens"
+        ]
+    ):
+        raise ContractError(
+            "structural candidate external proxy continuous tokens differ"
+        )
+    total_wall_sum = formula["decision_total_wall_sum_ns"]
+    if (
+        isinstance(total_wall_sum, bool)
+        or not isinstance(total_wall_sum, int)
+        or total_wall_sum != candidate_total_wall_sum_ns
+    ):
+        raise ContractError(
+            "structural candidate external proxy total-wall sum differs"
+        )
+    recompute_p50 = _finite_number(
+        formula["recompute_p50_us_per_block"],
+        "structural external recompute P50",
+    )
+    cpu_load_p50 = _finite_number(
+        formula["cpu_load_p50_us_per_block"],
+        "structural external cpu-load P50",
+    )
+    if recompute_p50 < 0.0 or cpu_load_p50 < 0.0:
+        raise ContractError("structural external P50 costs must be non-negative")
+    expected_avoided = (
+        continuous_tokens / identity["block_tokens"] * recompute_p50
+    )
+    expected_cpu_load = (
+        continuous_tokens / identity["block_tokens"] * cpu_load_p50
+    )
+    expected_wall = total_wall_sum / 1_000.0
+    expected_net = expected_avoided - expected_cpu_load - expected_wall
+    for field, expected in (
+        ("avoided_recompute_us", expected_avoided),
+        ("cpu_load_us", expected_cpu_load),
+        ("decision_total_wall_us", expected_wall),
+        ("net_prefix_saved_us", expected_net),
+    ):
+        actual = _finite_number(
+            formula[field], f"structural external proxy {field}"
+        )
+        if not math.isclose(actual, expected, rel_tol=1e-12, abs_tol=1e-12):
+            raise ContractError(
+                f"structural candidate external proxy {field} does not close"
+            )
+
+    if proxy["claim_boundary"] != {
+        "logical_proxy_only": True,
+        "native_performance": False,
+        "physical_hit": False,
+        "goodput_or_throughput": False,
+    }:
+        raise ContractError(
+            "structural candidate external proxy claim boundary is invalid"
+        )
+    return expected_net
+
+
 def build_structural_adjudication(
     *,
     access_rows: Sequence[Mapping[str, Any]],
@@ -95,6 +266,7 @@ def build_structural_adjudication(
     candidate_evaluation_sha256: str,
     baseline_performance_authority: Mapping[str, Any] | None = None,
     baseline_native_claim_sanitized: bool = False,
+    candidate_external_cost_proxy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Apply Signal gates and, when cost exists, the relaxed Fast gates."""
     validate_policy_evaluation(baseline_evaluation)
@@ -122,6 +294,14 @@ def build_structural_adjudication(
 
     baseline_identity = baseline_evaluation["identity"]
     candidate_identity = candidate_evaluation["identity"]
+    candidate_evaluation_no_cost = (
+        candidate_identity["cost_profile_sha256"] is None
+        and candidate_evaluation["metrics"]["cost"]["available"] is False
+        and candidate_evaluation["metrics"]["cost"]["net_prefix_saved_us"]
+        is None
+    )
+    if not candidate_evaluation_no_cost:
+        raise ContractError("structural candidate evaluation must be no-cost")
     identity_fields = (
         "access_stream_sha256",
         "trace_role",
@@ -138,10 +318,7 @@ def build_structural_adjudication(
         if baseline_performance_authority is None
         else baseline_performance_authority["cost_profile_sha256"]
     )
-    cost_identity_match = (
-        performance_cost_sha is not None
-        and candidate_identity["cost_profile_sha256"] == performance_cost_sha
-    )
+    cost_identity_match = False
     if baseline_identity["policy_id"] != "lru-reference.v1":
         raise ContractError("structural baseline must be LRU")
     if candidate_identity["policy_id"] != "ghost-survival-ranker.v1":
@@ -245,6 +422,26 @@ def build_structural_adjudication(
     candidate_p95 = (
         None if candidate_total_wall is None else candidate_total_wall[1]
     )
+    if candidate_external_cost_proxy is not None:
+        if baseline_performance_authority is None:
+            raise ContractError(
+                "structural semantic adjudication must not receive external cost"
+            )
+        if candidate_total_wall_sum is None:
+            raise ContractError(
+                "structural external proxy requires current total-wall timing"
+            )
+        candidate_net = _external_proxy_net(
+            candidate_external_cost_proxy,
+            candidate_evaluation=candidate_evaluation,
+            candidate_total_wall_sum_ns=candidate_total_wall_sum,
+        )
+        cost_identity_match = (
+            candidate_external_cost_proxy["source"]["cost_profile_sha256"]
+            == performance_cost_sha
+        )
+    else:
+        candidate_net = None
     if baseline_performance_authority is None:
         baseline_total_wall_sum = None
         baseline_p95 = None
@@ -259,11 +456,6 @@ def build_structural_adjudication(
         baseline_net = float(
             baseline_performance_authority["net_prefix_saved_us"]
         )
-    candidate_net = (
-        _cost_value(candidate_evaluation)
-        if candidate_total_wall_available
-        else None
-    )
     net_ratio = (
         candidate_net / baseline_net
         if candidate_net is not None
@@ -316,6 +508,7 @@ def build_structural_adjudication(
         "candidate_semantic_stable": candidate_evaluation["qualification"][
             "semantic_stable"
         ],
+        "candidate_evaluation_no_cost": candidate_evaluation_no_cost,
         "cost_identity_match": cost_identity_match,
         "performance_authority_available": (
             baseline_performance_authority is not None
@@ -355,6 +548,13 @@ def build_structural_adjudication(
             "candidate_cost_profile_sha256": candidate_identity[
                 "cost_profile_sha256"
             ],
+            "candidate_external_cost_profile_sha256": (
+                None
+                if candidate_external_cost_proxy is None
+                else candidate_external_cost_proxy["source"][
+                    "cost_profile_sha256"
+                ]
+            ),
             "candidate_decision_timing_scope": candidate_evaluation[
                 "metrics"
             ].get(
@@ -414,6 +614,11 @@ def build_structural_adjudication(
                 != performance_cost_sha
             ),
         },
+        "candidate_external_proxy": (
+            None
+            if candidate_external_cost_proxy is None
+            else dict(candidate_external_cost_proxy)
+        ),
         "gates": {
             "signal": signal_gates,
             "fast": fast_gates,
