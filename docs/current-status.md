@@ -65,15 +65,30 @@
   产生`prefix_utility→recency`分歧；replay低于`39.564 us`硬门。唯一canonical Fast随即完成：
   普通命中`-512`、连续prefix `-2,624 / -0.133464 pp`，净节省代理低LRU `5.677971 s`；P95仅
   `1.053344x`且fallback 0。全部质量负差只来自`multi_tenant`，v9冻结为Fast No-Go，不repeat。
+- Ghost-PACE v10联合改革已在`gzy@239261ae7aa9237920a041cf16850dabb36df3ac`之上完成实现，尚未
+  提交或运行性能点。候选将v9纯度proposal替换为事务提交、request-generation衰减的0–15连续
+  prefix绝对频度，并加入最多512项、只作反馈的resident shadow；selected-exclusive真实删除发布
+  Ghost，alternative-exclusive保留项发布shadow，二者只在selected/applied、fallback和完整逻辑
+  geometry于terminal close严格闭合后原子发布。同链两专家等损失减去共同baseline后保持中性；
+  scatter/unknown/rollback/partial/重插入均censor或abort。生产summary、diagnostic与replay已接到
+  同一终态事务，逐physical事件只标`learner_staged`，真正logical commit由terminal telemetry计数。
+  64块LRU窗口、常见`n=1`单扫、`O(window)`选择、低压硬LRU、fast/slow压力乘法权重及无未来信息
+  边界保持不变；未修改SSD、payload、allocator、ref、promotion、异步数据面或vLLM源码。
+- v10 Fast正确性已经闭合：最初31项PACE聚焦范围在旧合同迁移后均有逐项通过证据；另有两个非
+  PACE命名的生产/回放边界、新增replay双侧事务和metrics终态计数，共35个唯一聚焦测试具备最终
+  passing evidence。直接云端结果包括`2 passed in 8.57s`、新增双侧replay
+  `1 passed in 7.59s`、metrics `1 passed in 7.87s`、历史v9 trace兼容
+  `1 passed in 8.52s`和身份/错误术语`1 passed in 8.03s`；按提效规则没有把已通过31项机械重跑成
+  一次批量。云端项目Python compileall通过，本地与云端显式git diff check通过。测试只在从
+  `239261a`创建的隔离worktree运行，云端原有脏主仓库未改动；没有运行source benchmark、
+  canonical replay、heldout、原生A/B、goodput、容量或矩阵，也没有重跑LRU/Belady/cost。
 
 ### 当前唯一任务
 
-v9已按唯一canonical Fast双主门失败停止。v10只读审计也已完成：resident shadow可双向惩罚
-recency或prefix专家，并非只能把策略压回LRU；但shadow-only无法修复v9已被全trace证伪的
-`prefix_hits/(prefix_hits+scatter_hits)`纯度proposal，因此判定No-Go。当前唯一任务是**聚焦实现
-“双侧resident-shadow + 连续prefix衰减频度proposal”联合候选**：第二专家只保护多次真实、完整、
-事务提交的`prefix_hit`，按request generation衰减；低压仍硬走LRU，高压由既有fast/slow压力
-乘法权重与确定性轮转适配。公开名称仍为“Ghost引导的负熵正则乘法权重更新”。
+v9已冻结，v10实现与Fast正确性门已通过。当前唯一任务是把上述源码、直接合同、聚焦测试和本次
+状态/analysis形成clean checkpoint；随后只在云端新建、绑定该checkpoint的干净worktree执行
+**一次**既有canonical calibration candidate。纯LRU、Belady和cost profile全部继承，绝不重跑。
+公开名称固定为“Ghost引导的负熵正则乘法权重更新”，不把它夸大成完整FTRL-Proximal。
 
 v9证明请求链时钟修复后prefix utility不再静默退化：`prefix_utility`实际选择8,546次，覆盖全部
 phase与场景，49,374个与LRU共有的decision中18,476个victim不同；但除`multi_tenant`外所有最终
@@ -89,7 +104,10 @@ guardrail为fallback 0、P95不超过LRU `3x`、状态有界、无未来信息�
 
 纯LRU未修改，v9 carry-forward authority SHA为`97d063b6...33f8`；v9 Fast adjudication、route
 audit与目录manifest SHA分别为`57e735c9...d06`、`1c33f930...90a7`和`fcc737a3...07f5`。
-不自动授权Candidate、heldout或原生A/B。
+当前v10 `src+experiments` diff SHA为
+`5b6c9a60e2fa0482b1ce2614c6d2c229542320d20ce59520af90be566e300f6a`；含三份聚焦测试的实现
+diff SHA为`aeecf7e17ecbc74b4767711ac59783f3c296d1498bfe191fc92c1211609f4134`。不自动授权Candidate、
+heldout或原生A/B。
 
 ### 已冻结实现与环境证据
 
@@ -176,11 +194,11 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-只修改PACE learner/engine、production/replay adapters、直接身份合同和两个策略测试文件：先写
-双向shadow、同链等损失不漂移、censor/rollback、terminal close、multi-group完整性、prefix频度
-重复/衰减及生产/replay同义测试，再实现。Fast不新增独立source run；聚焦测试通过后才允许在
-clean云端checkpoint执行一次既有canonical candidate，LRU/Belady/cost全部继承且不重跑。当前
-仍不运行replay、heldout、原生A/B、goodput、容量或矩阵。
+核对完整diff、更新v10 implementation analysis、以conventional commit形成并推送clean
+checkpoint；再在云端从该精确commit创建新worktree，绑定冻结access/geometry/capacity/model/
+CPU/cost执行唯一canonical candidate。先只生成candidate replay、summary、manifest和Fast
+adjudication；若连续prefix未达到`+0.25 pp`或冻结成本净节省不严格高于LRU，立即No-Go并停止。
+当前仍不运行heldout、原生A/B、goodput、容量或矩阵。
 
 ### 立即停止条件
 

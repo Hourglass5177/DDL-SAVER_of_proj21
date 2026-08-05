@@ -115,6 +115,14 @@ def test_metrics_expand_batched_policy_decision_and_feedback_counts(tmp_path):
         learner_committed=False,
         ghost_feedback_scope="logical_content",
     )
+    metrics.record(
+        "policy_feedback_transaction_closed",
+        policy_mode="pace",
+        feedback="eviction",
+        success=True,
+        learner_commit_count=2,
+        resident_shadow_count=1,
+    )
     metrics.record("policy_weight_update", policy_mode="pace")
     metrics.record("policy_weight_update", policy_mode="saver")
     metrics.flush()
@@ -123,8 +131,8 @@ def test_metrics_expand_batched_policy_decision_and_feedback_counts(tmp_path):
     assert result["policy_feedback"]["reuse"] == 3
     assert result["policy_feedback"]["eviction"] == 2
     assert result["eviction_count"] == 2
-    assert result["policy_eviction_learner_commits"] == 1
-    assert result["pace_logical_eviction_commits"] == 1
+    assert result["policy_eviction_learner_commits"] == 3
+    assert result["pace_logical_eviction_commits"] == 3
     assert result["policy_weight_updates"] == 2
     assert result["pace_weight_updates"] == 1
     assert result["ftrl_updates"] == 1

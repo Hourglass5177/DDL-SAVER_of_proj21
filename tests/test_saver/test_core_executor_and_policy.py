@@ -180,12 +180,12 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
         "expected_kv_groups",
         "pace_compiled_contract",
         "pace_compiled_only",
-        "pace_prefix_utility_tier",
+        "pace_prefix_frequency_tier",
     }
     assert compact_meta["pace_compiled_only"] is True
     assert pace_coordinator.eviction_engine.stage_access_role(
-        pace_coordinator.content_id(body),
-        access_role=PACE_ACCESS_SCATTER_HIT,
+        pace_coordinator.content_id(early),
+        access_role=PACE_ACCESS_PREFIX_HIT,
         observation_step=pace_coordinator._step,
         chain_generation=100,
     )
@@ -233,7 +233,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
                         "last_access_step": 0,
                         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                         "pace_compiled_only": True,
-                        "pace_prefix_utility_tier": 12,
+                        "pace_prefix_frequency_tier": 12,
                     },
                 ),
                 (
@@ -245,7 +245,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
                         "last_access_step": 1,
                         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                         "pace_compiled_only": True,
-                        "pace_prefix_utility_tier": 1,
+                        "pace_prefix_frequency_tier": 1,
                     },
                 )
             ],
@@ -256,6 +256,9 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
         ) == [key]
         assert coordinator.eviction_engine.record_eviction(
             key, observation_step=1
+        )
+        coordinator.eviction_engine.finalize_eviction_decision(
+            selected=[key], applied=[key]
         )
         return content_id
 
@@ -366,8 +369,8 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     )
     grouped_pace.finish_request("grouped-past")
     assert grouped_pace.eviction_engine.stage_access_role(
-        tail_content,
-        access_role=PACE_ACCESS_SCATTER_HIT,
+        head_content,
+        access_role=PACE_ACCESS_PREFIX_HIT,
         observation_step=grouped_pace._step,
         chain_generation=101,
     )
@@ -408,10 +411,19 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
         and event.get("feedback") == "eviction"
     ]
     assert len(grouped_evictions) == 2
-    assert sum(event["learner_committed"] for event in grouped_evictions) == 1
+    assert all(event["learner_staged"] for event in grouped_evictions)
+    assert not any(event["learner_committed"] for event in grouped_evictions)
     assert {event["logical_content_id"] for event in grouped_evictions} == {
         tail_content.hex()
     }
+    grouped_terminal_feedback = [
+        event
+        for event in grouped_recorder.events
+        if event["event"] == "policy_feedback_transaction_closed"
+    ]
+    assert len(grouped_terminal_feedback) == 1
+    assert grouped_terminal_feedback[0]["learner_commit_count"] == 1
+    assert grouped_terminal_feedback[0]["resident_shadow_count"] == 1
     grouped_recalls = [
         event
         for event in grouped_recorder.events
@@ -501,7 +513,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     assert fallback_saver.eviction_engine.ghosts.evicted_registry == {}
 
 
-def test_pace_v9_utility_hot_path_is_strict_and_transactional():
+def test_pace_v10_utility_hot_path_is_strict_and_transactional():
     coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="pace")
     prefix_key = b"p" * 32 + (0).to_bytes(4, "big")
     suffix_key = b"s" * 32 + (0).to_bytes(4, "big")
@@ -518,11 +530,11 @@ def test_pace_v9_utility_hot_path_is_strict_and_transactional():
         observation_step=1,
         chain_generation=9,
     )
-    assert engine.prefix_utility_tier("rolled-back", current_step=1) == 7
+    assert engine.prefix_frequency_tier("rolled-back", current_step=1) == 0
     engine.finish_feedback_chain(
         9, commit_allowed=False, current_pressure=1.0
     )
-    assert engine.prefix_utility_tier("rolled-back", current_step=1) == 7
+    assert engine.prefix_frequency_tier("rolled-back", current_step=1) == 0
     clock_only = PACEEvictionEngine()
     assert clock_only.stage_access_role(
         "aborted-before-finish",
@@ -531,11 +543,11 @@ def test_pace_v9_utility_hot_path_is_strict_and_transactional():
         chain_generation=20,
     )
     assert clock_only.abort_feedback_chain(20, "descriptor_abort") is True
-    assert clock_only.prefix_utility.snapshot()["generation_clock"] == 0
+    assert clock_only.prefix_frequency.snapshot()["generation_clock"] == 0
     assert clock_only.finish_feedback_chain(
         20, commit_allowed=False, current_pressure=1.0
     ) == ()
-    assert clock_only.prefix_utility.snapshot()["generation_clock"] == 20
+    assert clock_only.prefix_frequency.snapshot()["generation_clock"] == 20
     candidates = [
         (
             "keep",
@@ -546,7 +558,7 @@ def test_pace_v9_utility_hot_path_is_strict_and_transactional():
                 "expected_kv_groups": 1,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_utility_tier": 12,
+                "pace_prefix_frequency_tier": 12,
             },
         ),
         (
@@ -558,7 +570,7 @@ def test_pace_v9_utility_hot_path_is_strict_and_transactional():
                 "expected_kv_groups": 1,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_utility_tier": 1,
+                "pace_prefix_frequency_tier": 1,
             },
         ),
     ]
@@ -574,6 +586,9 @@ def test_pace_v9_utility_hot_path_is_strict_and_transactional():
     ) == ["victim"]
     assert engine.ghosts.evicted_registry == {}
     assert engine.record_eviction("victim", observation_step=64)
+    assert engine.finalize_eviction_decision(
+        selected=["victim"], applied=["victim"]
+    ) == {"ghosts": 1, "shadows": 1}
     assert list(engine.ghosts.evicted_registry) == ["victim"]
     assert engine.on_access(
         "victim",
@@ -637,7 +652,7 @@ def test_pace_v9_utility_hot_path_is_strict_and_transactional():
     third_compiled = {
         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
         "pace_compiled_only": True,
-        "pace_prefix_utility_tier": 2,
+        "pace_prefix_frequency_tier": 2,
     }
     bypass_candidates = [
         *candidates,
@@ -661,13 +676,16 @@ def test_pace_v9_utility_hot_path_is_strict_and_transactional():
         pressure=0.0,
     ) == ["keep", "victim"]
     assert bypass.record_eviction("keep", observation_step=64)
-    assert bypass.record_eviction("victim", observation_step=64) is False
+    assert bypass.record_eviction("victim", observation_step=64)
+    assert bypass.finalize_eviction_decision(
+        selected=["keep", "victim"], applied=["keep", "victim"]
+    ) == {"ghosts": 1, "shadows": 1}
     assert bypass.ghosts.evicted_registry["keep"]["selected_expert"] == (
         "recency"
     )
 
 
-def test_pace_v9_ordinary_single_group_uses_trusted_pair_stream(monkeypatch):
+def test_pace_v10_ordinary_single_group_uses_trusted_pair_stream(monkeypatch):
     coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="pace")
     keys = [
         bytes([index + 1]) * 32 + (0).to_bytes(4, "big")
@@ -700,6 +718,11 @@ def test_pace_v9_ordinary_single_group_uses_trusted_pair_stream(monkeypatch):
     assert selected == [keys[1]]
     assert coordinator._eviction_meta == {keys[1]: {}}
     coordinator.record_eviction(keys[1])
+    coordinator.record_eviction_decision_closed(
+        decision_id=None,
+        selected=[keys[1]],
+        applied=[keys[1]],
+    )
     assert coordinator.content_id(keys[1]) in (
         coordinator.eviction_engine.ghosts.evicted_registry
     )
@@ -761,7 +784,7 @@ def test_pace_request_binding_keeps_current_utility_diagnostic_compact():
             PACE_COMPILED_STATE_CONTRACT
         )
         assert signals["pace_compiled_only"] is True
-        assert signals["pace_prefix_utility_tier"] == 7
+        assert signals["pace_prefix_frequency_tier"] == 0
 
 
 def test_pace_incremental_lookup_does_not_compile_v6_frontier_state():
@@ -785,7 +808,7 @@ def test_pace_incremental_lookup_does_not_compile_v6_frontier_state():
         "expected_kv_groups",
         "pace_compiled_contract",
         "pace_compiled_only",
-        "pace_prefix_utility_tier",
+        "pace_prefix_frequency_tier",
     }
 
 
@@ -793,14 +816,14 @@ def test_pace_incremental_lookup_does_not_compile_v6_frontier_state():
 @pytest.mark.parametrize(
     "defect",
     [
-        "missing_utility_tier",
+        "missing_frequency_tier",
         "legacy_recency",
         "invalid_compiled_only",
-        "invalid_utility_tier",
+        "invalid_frequency_tier",
         "malformed_geometry",
     ],
 )
-def test_pace_v9_utility_defects_fail_closed_at_all_pressures(pressure, defect):
+def test_pace_v10_utility_defects_fail_closed_at_all_pressures(pressure, defect):
     engine = PACEEvictionEngine()
     metadata = {
         "last_access_step": 0,
@@ -815,9 +838,9 @@ def test_pace_v9_utility_defects_fail_closed_at_all_pressures(pressure, defect):
         "expected_kv_groups": 1,
         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
         "pace_compiled_only": True,
-        "pace_prefix_utility_tier": 7,
+        "pace_prefix_frequency_tier": 7,
     }
-    if defect == "missing_utility_tier":
+    if defect == "missing_frequency_tier":
         metadata["pace_compiled_contract"] = PACE_COMPILED_STATE_CONTRACT
         metadata["pace_compiled_only"] = True
     elif defect == "legacy_recency":
@@ -827,13 +850,13 @@ def test_pace_v9_utility_defects_fail_closed_at_all_pressures(pressure, defect):
             {
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_utility_tier": 7,
+                "pace_prefix_frequency_tier": 7,
             }
         )
         if defect == "invalid_compiled_only":
             metadata["pace_compiled_only"] = False
-        elif defect == "invalid_utility_tier":
-            metadata["pace_prefix_utility_tier"] = 16
+        elif defect == "invalid_frequency_tier":
+            metadata["pace_prefix_frequency_tier"] = 16
         else:
             metadata["expected_kv_groups"] = True
 
@@ -862,7 +885,7 @@ def test_pace_scheduler_access_step_closes_snapshot_without_changing_recall():
                 "last_access_step": 0,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_utility_tier": 12,
+                "pace_prefix_frequency_tier": 12,
             },
         ),
         (
@@ -871,7 +894,7 @@ def test_pace_scheduler_access_step_closes_snapshot_without_changing_recall():
                 "last_access_step": 9,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_utility_tier": 1,
+                "pace_prefix_frequency_tier": 1,
             },
         ),
     ]
@@ -883,6 +906,9 @@ def test_pace_scheduler_access_step_closes_snapshot_without_changing_recall():
         pressure=0.0,
     ) == ["victim"]
     assert engine.record_eviction("victim", observation_step=10)
+    engine.finalize_eviction_decision(
+        selected=["victim"], applied=["victim"]
+    )
     assert engine.on_access(
         "victim",
         {
@@ -906,7 +932,9 @@ def test_pace_scheduler_access_step_closes_snapshot_without_changing_recall():
 
     snapshot = engine.snapshot(pressure=0.0, pressure_available=True)
     assert snapshot["current_step"] == 14
-    restored = PACEEvictionEngine.from_snapshot(snapshot)
+    restored = PACEEvictionEngine.from_snapshot(
+        snapshot, selection_only=True
+    )
     assert restored.snapshot(pressure=0.0)["current_step"] == 14
     assert restored.on_access("missing") is False
     assert restored.snapshot(pressure=0.0)["current_step"] == 15

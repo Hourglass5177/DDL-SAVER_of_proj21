@@ -112,9 +112,10 @@ from src.saver.scoring.pace_learner import (
     PACEExpertProposals,
     PACEExpertSelector,
     PACEGhostTracker,
+    PACEResidentShadowTracker,
     PACEProposalCandidate,
     PACEPressureEpisodeTracker,
-    PACEPrefixUtilityTracker,
+    PACEPrefixFrequencyTracker,
     PACEProtection,
     PrefixBreakOutcomeTracker,
     PressureAdaptiveExpertWeights,
@@ -1083,7 +1084,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         "ghost-pace.v6",
         "ghost-pace.v7",
         "ghost-pace.v8",
-        "ghost-pace.v9",
+        "ghost-pace.v10",
         "pace",
     ):
         parsed_replay = build_policy_replay_parser().parse_args(
@@ -1115,7 +1116,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     high_before = pace_learner.weights(1.0)
     assert low_before == high_before == {
         "recency": 0.5,
-        "prefix_utility": 0.5,
+        "prefix_frequency": 0.5,
     }
     assert pace_learner.update(
         {"recency": 1.0}, pressure=1.0, feedback_weight=1.0
@@ -1137,7 +1138,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         required_size=1,
     )
     assert primitive_proposals.recency == ("early",)
-    assert primitive_proposals.prefix_utility == ("one-touch",)
+    assert primitive_proposals.prefix_frequency == ("one-touch",)
 
     pace_tracker = PACEGhostTracker(
         max_registry=2,
@@ -1173,10 +1174,10 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
                 "miss_insert" if event.event_seq == 0 else "hit",
                 True,
                 (event.logical_content_id,),
-                access_role=(
-                    PACE_ACCESS_UNKNOWN
-                    if event.event_seq == 0
-                    else PACE_ACCESS_SCATTER_HIT
+                    access_role=(
+                        PACE_ACCESS_PREFIX_HIT
+                        if event.event_seq == 0
+                        else PACE_ACCESS_SCATTER_HIT
                 ),
             )
         )
@@ -1266,7 +1267,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     assert replay_pace._record_ghost(
         "failed-ready",
         pressure=1.0,
-        selected_expert="prefix_utility",
+        selected_expert="prefix_frequency",
         observation_step=4,
         episode_generation=replay_pace._pressure_episodes.current_generation,
     )
@@ -1308,12 +1309,12 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     native_early_compiled = {
         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
         "pace_compiled_only": True,
-        "pace_prefix_utility_tier": 12,
+        "pace_prefix_frequency_tier": 12,
     }
     native_body_compiled = {
         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
         "pace_compiled_only": True,
-        "pace_prefix_utility_tier": 1,
+        "pace_prefix_frequency_tier": 1,
     }
     native_pace_decision = {
         "policy_mode": "pace",
@@ -1376,8 +1377,9 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
                 "learner": native_pace["learner"],
                 "pressure_episode": native_pace["pressure_episode"],
                 "expert_selector": native_pace["expert_selector"],
-                    "chain_credit": native_pace["chain_credit"],
-                    "prefix_utility": native_pace["prefix_utility"],
+                "chain_credit": native_pace["chain_credit"],
+                "prefix_frequency": native_pace["prefix_frequency"],
+                "resident_shadow": native_pace["resident_shadow"],
                 "last_applied_prefix_break_feedback": native_pace[
                     "last_applied_prefix_break_feedback"
                 ],
@@ -1408,7 +1410,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
     for field, forged_value in (
         ("pace_compiled_contract", "forged"),
         ("pace_compiled_only", False),
-        ("pace_prefix_utility_tier", 16),
+        ("pace_prefix_frequency_tier", 16),
     ):
         forged_candidate = copy.deepcopy(native_pace_decision)
         forged_candidate["resident_rows"][1]["signals"][field] = forged_value
@@ -1434,7 +1436,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
                 **native_signals,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_utility_tier": (
+                "pace_prefix_frequency_tier": (
                     12 if logical_id == "early" else 1
                 ),
                 "token_start": token_start,
@@ -1469,7 +1471,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         _reproduce_current_decision(forged_pace_compiled)
     forged_pace_selector = copy.deepcopy(native_pace_decision)
     forged_pace_selector["policy_state"]["pace"]["expert_selector"][
-        "prefix_utility_credit"
+        "prefix_frequency_credit"
     ] = 2.0
     with pytest.raises(ContractError, match="engine snapshot"):
         _reproduce_current_decision(forged_pace_selector)
@@ -3244,14 +3246,14 @@ def test_ghost_pace_digest_binds_pending_access_and_projection_responsibility(
     )
 
 
-def test_ghost_pace_v9_real_proposals_causal_ghost_and_drift_transaction():
+def test_ghost_pace_v10_real_proposals_causal_ghost_and_drift_transaction():
     proposal_rows = (
         PACEProposalCandidate("lru-head", 1, 10),
         PACEProposalCandidate("utility-victim", 1, 0),
     )
     proposals = build_expert_proposals(proposal_rows, required_size=1)
     assert proposals.recency == ("lru-head",)
-    assert proposals.prefix_utility == ("utility-victim",)
+    assert proposals.prefix_frequency == ("utility-victim",)
 
     learner = PressureAdaptiveExpertWeights()
     selector = PACEExpertSelector()
@@ -3260,10 +3262,10 @@ def test_ghost_pace_v9_real_proposals_causal_ghost_and_drift_transaction():
         pressure=1.0,
         compiled=learner.compiled_weights(1.0),
     )
-    assert selected_expert == "prefix_utility"
+    assert selected_expert == "prefix_frequency"
     assert proposals.responsible_expert(
         "utility-victim", selected_expert=selected_expert
-    ) == "prefix_utility"
+    ) == "prefix_frequency"
     assert PACEExpertSelector.from_snapshot(selector.snapshot()).snapshot() == (
         selector.snapshot()
     )
@@ -3287,7 +3289,7 @@ def test_ghost_pace_v9_real_proposals_causal_ghost_and_drift_transaction():
                 "expected_kv_groups": 1,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_utility_tier": 10,
+                "pace_prefix_frequency_tier": 10,
             },
         ),
         (
@@ -3299,7 +3301,7 @@ def test_ghost_pace_v9_real_proposals_causal_ghost_and_drift_transaction():
                 "expected_kv_groups": 1,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_utility_tier": 0,
+                "pace_prefix_frequency_tier": 0,
             },
         ),
     ]
@@ -3312,9 +3314,12 @@ def test_ghost_pace_v9_real_proposals_causal_ghost_and_drift_transaction():
     ) == ["utility-victim"]
     assert engine.ghosts.evicted_registry == {}
     assert engine.record_eviction("utility-victim", observation_step=64)
+    engine.finalize_eviction_decision(
+        selected=["utility-victim"], applied=["utility-victim"]
+    )
     assert engine.ghosts.evicted_registry["utility-victim"][
         "selected_expert"
-    ] == "prefix_utility"
+    ] == "prefix_frequency"
     before_true = engine.learner.weights(1.0)
     assert engine.on_access(
         "utility-victim",
@@ -3329,8 +3334,8 @@ def test_ghost_pace_v9_real_proposals_causal_ghost_and_drift_transaction():
         commit_allowed=True,
         current_pressure=1.0,
     )
-    assert engine.learner.weights(1.0)["prefix_utility"] < before_true[
-        "prefix_utility"
+    assert engine.learner.weights(1.0)["prefix_frequency"] < before_true[
+        "prefix_frequency"
     ]
 
     consensus = PACEEvictionEngine()
@@ -3341,7 +3346,10 @@ def test_ghost_pace_v9_real_proposals_causal_ghost_and_drift_transaction():
         current_step=64,
         pressure=1.0,
     ) == ["lru-head"]
-    assert consensus.record_eviction("lru-head", observation_step=64) is False
+    assert consensus.record_eviction("lru-head", observation_step=64)
+    assert consensus.finalize_eviction_decision(
+        selected=["lru-head"], applied=["lru-head"]
+    ) == {"ghosts": 0, "shadows": 0}
     assert consensus.ghosts.evicted_registry == {}
 
     false_only = PACEEvictionEngine()
@@ -3353,6 +3361,9 @@ def test_ghost_pace_v9_real_proposals_causal_ghost_and_drift_transaction():
         pressure=1.0,
     ) == ["utility-victim"]
     assert false_only.record_eviction("utility-victim", observation_step=64)
+    false_only.finalize_eviction_decision(
+        selected=["utility-victim"], applied=["utility-victim"]
+    )
     assert false_only.on_access(
         "utility-victim",
         {
@@ -3404,10 +3415,10 @@ def test_ghost_pace_v9_real_proposals_causal_ghost_and_drift_transaction():
     assert drifting.learner.fast_reset_count == reset_count + 1
 
 
-def test_ghost_pace_v9_keeps_legacy_compile_read_only_and_updates_identity():
-    assert PACE_SCORING_CONTRACT.endswith(".v9")
-    assert PACE_COMPILED_STATE_CONTRACT.endswith(".v5")
-    assert PACE_LEGACY_COMPILED_STATE_CONTRACT.endswith(".v4")
+def test_ghost_pace_v10_keeps_legacy_compile_read_only_and_updates_identity():
+    assert PACE_SCORING_CONTRACT.endswith(".v10")
+    assert PACE_COMPILED_STATE_CONTRACT.endswith(".v6")
+    assert PACE_LEGACY_COMPILED_STATE_CONTRACT.endswith(".v5")
     priors = PressureAdaptiveExpertWeights().snapshot()["priors"]
     assert priors == {"low": [0.5, 0.5], "high": [0.5, 0.5]}
     assert compile_candidate_protection(
@@ -3447,7 +3458,7 @@ def test_ghost_pace_v9_keeps_legacy_compile_read_only_and_updates_identity():
     with pytest.raises(ValueError, match="snapshot identity"):
         PACEEvictionEngine.from_snapshot(old_engine_snapshot)
     v8_utility_snapshot = PACEEvictionEngine().snapshot(1.0)
-    v8_utility = v8_utility_snapshot["prefix_utility"]
+    v8_utility = v8_utility_snapshot["prefix_frequency"]
     v8_utility["snapshot_version"] = 2
     v8_utility["contract"] = "pace.transactional-prefix-role-utility.v2"
     v8_utility.pop("clock_mode")
@@ -3456,11 +3467,11 @@ def test_ghost_pace_v9_keeps_legacy_compile_read_only_and_updates_identity():
     v8_utility["half_life_steps"] = v8_utility.pop(
         "half_life_generations"
     )
-    with pytest.raises(ValueError, match="prefix utility"):
+    with pytest.raises(ValueError, match="prefix frequency"):
         PACEEvictionEngine.from_snapshot(v8_utility_snapshot)
 
 
-def test_ghost_pace_v9_production_and_replay_share_prefix_utility():
+def test_ghost_pace_v10_production_and_replay_share_prefix_frequency():
     replay_policy = GhostPACEPolicy(diagnostic=True)
     events = [
         PolicyAccessEvent(
@@ -3535,7 +3546,7 @@ def test_ghost_pace_v9_production_and_replay_share_prefix_utility():
     )
     replay_decision = replay_policy.select_victims(context)
     assert replay_decision.logical_content_ids == ("older-tail",)
-    assert "v9" in replay_decision.reason
+    assert "v10" in replay_decision.reason
     assert replay_policy.policy_id == PACE_POLICY_ID
     assert replay_decision.policy_state_digest is not None
 
@@ -3544,7 +3555,7 @@ def test_ghost_pace_v9_production_and_replay_share_prefix_utility():
         replay_policy._recent_miss_pressure,
     )
     production = PACEEvictionEngine()
-    for step in range(3 * 4096, 10 * 4096, 4096):
+    for step in range(2 * 4096, 10 * 4096, 4096):
         production.stage_access_role(
             "frontier-1408",
             access_role=PACE_ACCESS_PREFIX_HIT,
@@ -3566,7 +3577,7 @@ def test_ghost_pace_v9_production_and_replay_share_prefix_utility():
                 "expected_kv_groups": 1,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_prefix_utility_tier": production.prefix_utility_tier(
+                "pace_prefix_frequency_tier": production.prefix_frequency_tier(
                     content_id, current_step=10 * 4096
                 ),
             },
@@ -3614,14 +3625,14 @@ def test_ghost_pace_v9_production_and_replay_share_prefix_utility():
             if name != "logical_content_id"
         }
 
-    assert production.prefix_utility_tier(
+    assert production.prefix_frequency_tier(
         "older-tail", current_step=10 * 4096
-    ) < production.prefix_utility_tier(
+    ) < production.prefix_frequency_tier(
         "frontier-1408", current_step=10 * 4096
     )
 
 
-def test_ghost_pace_v9_removes_v6_frontier_history_and_caps_utility():
+def test_ghost_pace_v10_removes_v6_frontier_history_and_caps_utility():
     policy = GhostPACEPolicy(max_history=1)
     for event in (
         PolicyAccessEvent(
@@ -3649,11 +3660,11 @@ def test_ghost_pace_v9_removes_v6_frontier_history_and_caps_utility():
         )
 
     assert not hasattr(policy, "_history")
-    utility = policy._prefix_utility.snapshot()
+    utility = policy._prefix_frequency.snapshot()
     assert utility["entry_count"] == 1
     assert utility["capacity_evictions"] == 1
-    assert policy._prefix_utility.utility_tier("truncated", step=2) == 7
-    assert policy._prefix_utility.utility_tier("survivor", step=2) > 7
+    assert policy._prefix_frequency.frequency_tier("truncated", step=2) == 0
+    assert policy._prefix_frequency.frequency_tier("survivor", step=2) > 0
 
 
 def test_historical_ghost_pace_identities_are_not_source_reconstructible():
@@ -3666,6 +3677,7 @@ def test_historical_ghost_pace_identities_are_not_source_reconstructible():
         "ghost-pace.v6",
         "ghost-pace.v7",
         "ghost-pace.v8",
+        "ghost-pace.v9",
     ):
         with pytest.raises(
             ReplayError,
@@ -3687,9 +3699,9 @@ def test_historical_ghost_pace_identities_are_not_source_reconstructible():
 
     assert create_policy("ghost-pace").policy_id == PACE_POLICY_ID
     assert create_policy("pace").policy_id == PACE_POLICY_ID
-    assert create_policy("ghost-pace.v9").policy_id == PACE_POLICY_ID
+    assert create_policy("ghost-pace.v10").policy_id == PACE_POLICY_ID
     with pytest.raises(ReplayError, match="does not accept a cost profile"):
-        create_policy("ghost-pace.v9", cost_profile={"forged": True})
+        create_policy("ghost-pace.v10", cost_profile={"forged": True})
 
 
 def test_prefix_break_tracker_is_bounded_three_state_and_request_id_free():
@@ -3885,17 +3897,17 @@ def test_prefix_break_tracker_is_bounded_three_state_and_request_id_free():
     )
 
 
-def test_pace_v9_prefix_utility_is_bounded_decayed_and_fast_path_causal():
-    single = PACEPrefixUtilityTracker()
+def test_pace_v10_prefix_frequency_is_bounded_decayed_and_fast_path_causal():
+    single = PACEPrefixFrequencyTracker()
     assert single.stage(1, "long-gap", access_role=PACE_ACCESS_PREFIX_HIT)
     assert single.finish(1, commit_allowed=True, step=1) == 1
-    assert single.utility_tier("long-gap", step=100_000) > 7
+    assert single.frequency_tier("long-gap", step=100_000) == 1
     assert single.finish(63, commit_allowed=False, step=100_001) == 0
-    assert single.utility_tier("long-gap", step=200_000) > 7
+    assert single.frequency_tier("long-gap", step=200_000) == 1
     assert single.finish(64, commit_allowed=False, step=200_001) == 0
-    assert single.utility_tier("long-gap", step=300_000) == 7
+    assert single.frequency_tier("long-gap", step=300_000) == 0
 
-    utility = PACEPrefixUtilityTracker(
+    utility = PACEPrefixFrequencyTracker(
         max_entries=2, half_life_generations=64
     )
     for key, role, generation in (
@@ -3904,15 +3916,16 @@ def test_pace_v9_prefix_utility_is_bounded_decayed_and_fast_path_causal():
     ):
         for _ in range(15):
             assert utility.stage(generation, key, access_role=role)
+        expected = 15 if role == PACE_ACCESS_PREFIX_HIT else 0
         assert utility.finish(
             generation, commit_allowed=True, step=generation * 4096
-        ) == 15
-    assert utility.utility_tier("prefix", step=20_000) > 7
-    assert utility.utility_tier("scatter", step=20_000) < 7
+        ) == expected
+    assert utility.frequency_tier("prefix", step=20_000) == 15
+    assert utility.frequency_tier("scatter", step=20_000) == 0
     assert utility.stage(3, "ignored", access_role=PACE_ACCESS_UNKNOWN)
     assert utility.finish(3, commit_allowed=True, step=20_001) == 0
     before_unknown = utility.snapshot()
-    assert before_unknown["entry_count"] == 2
+    assert before_unknown["entry_count"] == 1
     assert before_unknown["unknown_observations"] == 1
     assert before_unknown["clock_mode"] == (
         "finish_observed_request_chain_generation"
@@ -3923,32 +3936,32 @@ def test_pace_v9_prefix_utility_is_bounded_decayed_and_fast_path_causal():
     assert utility.finish(4, commit_allowed=True, step=20_002) == 1
     snapshot = utility.snapshot()
     assert snapshot["entry_count"] == 2
-    assert snapshot["capacity_evictions"] == 1
+    assert snapshot["capacity_evictions"] == 0
     assert len(snapshot["entry_fingerprint"]) == 64
-    assert utility.utility_tier("scatter", step=50_000) < 7
+    assert utility.frequency_tier("scatter", step=50_000) == 0
     assert utility.finish(63, commit_allowed=False, step=50_001) == 0
-    assert utility.utility_tier("scatter", step=90_000) < 7
+    assert utility.frequency_tier("scatter", step=90_000) == 0
     assert utility.finish(64, commit_allowed=False, step=90_001) == 0
-    assert utility.utility_tier("scatter", step=120_000) < 7
+    assert utility.frequency_tier("scatter", step=120_000) == 0
     assert utility.finish(256, commit_allowed=False, step=120_001) == 0
-    assert utility.utility_tier("scatter", step=120_002) == 7
+    assert utility.frequency_tier("scatter", step=120_002) == 0
 
-    transactional = PACEPrefixUtilityTracker(max_entries=2)
+    transactional = PACEPrefixFrequencyTracker(max_entries=2)
     assert transactional.stage(
         1, "rolled-back", access_role=PACE_ACCESS_PREFIX_HIT
     )
-    assert transactional.utility_tier("rolled-back", step=1) == 7
+    assert transactional.frequency_tier("rolled-back", step=1) == 0
     assert transactional.finish(1, commit_allowed=False, step=1) == 0
-    assert transactional.utility_tier("rolled-back", step=1) == 7
+    assert transactional.frequency_tier("rolled-back", step=1) == 0
     assert transactional.stage(
         2, "committed", access_role=PACE_ACCESS_PREFIX_HIT
     )
     assert transactional.finish(2, commit_allowed=True, step=2_000) == 1
-    assert transactional.utility_tier("committed", step=200_000) > 7
+    assert transactional.frequency_tier("committed", step=200_000) == 1
     assert transactional.stage(
         12, "not-visible", access_role=PACE_ACCESS_PREFIX_HIT
     )
-    assert transactional.utility_tier("not-visible", step=200_001) == 7
+    assert transactional.frequency_tier("not-visible", step=200_001) == 0
     assert transactional.snapshot()["generation_clock"] == 2
     assert transactional.finish(12, commit_allowed=False, step=200_002) == 0
     assert transactional.snapshot()["generation_clock"] == 12
@@ -3965,7 +3978,7 @@ def test_pace_v9_prefix_utility_is_bounded_decayed_and_fast_path_causal():
         required_size=1,
     )
     assert proposals.recency == ("lru",)
-    assert proposals.prefix_utility == ("scatter",)
+    assert proposals.prefix_frequency == ("scatter",)
     selector = PACEExpertSelector()
     learner = PressureAdaptiveExpertWeights()
     assert selector.choose(
@@ -3977,15 +3990,250 @@ def test_pace_v9_prefix_utility_is_bounded_decayed_and_fast_path_causal():
         proposals,
         pressure=1.0,
         compiled=learner.compiled_weights(1.0),
-    ) == "prefix_utility"
+    ) == "prefix_frequency"
 
 
-def test_ghost_pace_v9_causal_microtrace_uses_utility_only_under_pressure():
+def test_pace_v10_two_sided_chain_loss_is_relative_and_equal_loss_is_neutral():
+    ledger = PACEChainCreditLedger(max_chains=4)
+    for expert in PACE_EXPERTS:
+        ledger.stage_loss(
+            1,
+            expert=expert,
+            feedback_scale=1.0,
+            pressure=1.0,
+            eviction_episode_generation=1,
+            source="actual_ghost" if expert == "prefix_frequency" else "resident_shadow",
+        )
+    assert ledger.finish(
+        1,
+        commit_allowed=True,
+        current_episode_generation=1,
+        current_regime="high",
+    ) == ()
+
+    ledger.stage_loss(
+        2,
+        expert="recency",
+        feedback_scale=1.0,
+        pressure=1.0,
+        eviction_episode_generation=1,
+        source="resident_shadow",
+    )
+    (commit,) = ledger.finish(
+        2,
+        commit_allowed=True,
+        current_episode_generation=1,
+        current_regime="high",
+    )
+    assert commit.losses == (1.0, 0.0)
+
+
+def test_pace_v10_terminal_close_publishes_actual_ghost_and_resident_shadow():
+    def row(key, tier):
+        return (
+            key,
+            {
+                "logical_content_id": key,
+                "group_index": 0,
+                "expected_kv_groups": 1,
+                "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                "pace_compiled_only": True,
+                "pace_prefix_frequency_tier": tier,
+            },
+        )
+
+    engine = PACEEvictionEngine()
+    candidates = [row("lru-hot", 15), row("frequency-cold", 0)]
+    assert engine.select_victims(
+        candidates, 1, Tier.CPU, current_step=10, pressure=1.0
+    ) == ["frequency-cold"]
+    assert engine.record_eviction("frequency-cold", observation_step=10)
+    assert not engine.ghosts.evicted_registry
+    assert not engine.shadows.resident_registry
+    assert engine.finalize_eviction_decision(
+        selected=["frequency-cold"], applied=["frequency-cold"]
+    ) == {"ghosts": 1, "shadows": 1}
+    assert engine.ghosts.evicted_registry["frequency-cold"][
+        "selected_expert"
+    ] == "prefix_frequency"
+    assert engine.shadows.resident_registry["lru-hot"]["expert"] == "recency"
+
+    before = engine.learner.snapshot()
+    assert engine.stage_access_role(
+        "lru-hot",
+        access_role=PACE_ACCESS_PREFIX_HIT,
+        observation_step=11,
+        chain_generation=1,
+    )
+    assert engine.on_access(
+        "frequency-cold",
+        {
+            "prefix_break_recall": PACE_PREFIX_BREAK_TRUE,
+            "pace_chain_generation": 1,
+        },
+        current_step=11,
+    )
+    assert engine.finish_feedback_chain(
+        1, commit_allowed=True, current_pressure=1.0
+    ) == ()
+    assert engine.learner.snapshot() == before
+
+    shadow_only = PACEEvictionEngine()
+    assert shadow_only.select_victims(
+        candidates, 1, Tier.CPU, current_step=20, pressure=1.0
+    ) == ["frequency-cold"]
+    assert shadow_only.record_eviction("frequency-cold", observation_step=20)
+    shadow_only.finalize_eviction_decision(
+        selected=["frequency-cold"], applied=["frequency-cold"]
+    )
+    weights_before = shadow_only.learner.weights(1.0)
+    assert shadow_only.stage_access_role(
+        "lru-hot",
+        access_role=PACE_ACCESS_PREFIX_HIT,
+        observation_step=21,
+        chain_generation=2,
+    )
+    assert shadow_only.finish_feedback_chain(
+        2, commit_allowed=True, current_pressure=1.0
+    )
+    assert shadow_only.learner.weights(1.0)["recency"] < weights_before[
+        "recency"
+    ]
+
+
+def test_ghost_pace_v10_replay_closes_bilateral_feedback_transactionally():
+    policy = GhostPACEPolicy()
+    assert policy._prefix_frequency.stage(
+        1, "lru-hot", access_role=PACE_ACCESS_PREFIX_HIT
+    )
+    assert policy._prefix_frequency.finish(
+        1, commit_allowed=True, step=1
+    ) == 1
+    candidates = (
+        ResidentCandidate("lru-hot", 64, 16, (0,), 0, 1),
+        ResidentCandidate("frequency-cold", 64, 16, (0,), 0, 1),
+    )
+    context = EvictionContext(
+        decision_seq=0,
+        event_seq=10,
+        required_free_bytes=64,
+        capacity_bytes=128,
+        replay_mode=PRODUCTION_BOUNDED,
+        resident_set_hash="bilateral-window",
+        candidates=candidates,
+        candidate_window_truncated=False,
+        pressure_snapshot=PressureSnapshot(
+            cpu_pressure=1.0,
+            ssd_pressure=None,
+            pending_ssd_jobs=None,
+            pending_ssd_read_jobs=None,
+            pending_ssd_write_jobs=None,
+            pending_ssd_write_bytes=None,
+            max_pending_ssd_write_jobs=None,
+            max_pending_ssd_write_bytes=None,
+            resident_bytes=128,
+            capacity_bytes=128,
+            source="test_observed_pressure",
+            scope="decision_pre_insert_logical_resident",
+        ),
+    )
+    decision = policy.select_victims(context)
+    assert decision.logical_content_ids == ("frequency-cold",)
+    policy.on_feedback(
+        ReplayFeedback(
+            10,
+            "evict",
+            True,
+            decision.logical_content_ids,
+        )
+    )
+    assert "frequency-cold" in policy._ghosts.evicted_registry
+    assert "lru-hot" in policy._shadows.resident_registry
+
+    learner_before = policy._learner.snapshot()
+    for content_id in ("lru-hot", "frequency-cold"):
+        policy.on_access(
+            PolicyAccessEvent(
+                11,
+                11,
+                content_id,
+                0,
+                16,
+                (0,),
+                64,
+                chain_generation=2,
+            )
+        )
+        policy.on_feedback(
+            ReplayFeedback(
+                11,
+                "hit",
+                True,
+                (content_id,),
+                prefix_break_recall=PACE_PREFIX_BREAK_TRUE,
+                access_role=PACE_ACCESS_PREFIX_HIT,
+            )
+        )
+    policy.finish_chain(2, event_seq=11, commit_allowed=True)
+    assert policy._learner.snapshot() == learner_before
+    assert not policy._ghosts.evicted_registry
+    assert not policy._shadows.resident_registry
+
+
+def test_pace_v10_terminal_failures_and_multigroup_geometry_fail_closed():
+    def group_row(content, group, tier=0):
+        return (
+            f"{content}-{group}",
+            {
+                "logical_content_id": content,
+                "group_index": group,
+                "expected_kv_groups": 2,
+                "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
+                "pace_compiled_only": True,
+                "pace_prefix_frequency_tier": tier,
+            },
+        )
+
+    candidates = [
+        group_row("a", 0, 15),
+        group_row("b", 0, 0),
+        group_row("a", 1, 15),
+        group_row("b", 1, 0),
+    ]
+    exact = PACEEvictionEngine()
+    selected = exact.select_victims(
+        candidates, 2, Tier.CPU, current_step=1, pressure=1.0
+    )
+    assert selected == ["b-0", "b-1"]
+    assert all(exact.record_eviction(key, observation_step=1) for key in selected)
+    assert exact.finalize_eviction_decision(
+        selected=selected, applied=selected[:1]
+    ) == {"ghosts": 0, "shadows": 0}
+    assert not exact.ghosts.evicted_registry
+    assert not exact.shadows.resident_registry
+
+    impossible = PACEEvictionEngine()
+    with pytest.raises(ValueError, match="complete logical groups"):
+        impossible.select_victims(
+            candidates, 1, Tier.CPU, current_step=1, pressure=1.0
+        )
+
+    shadows = PACEResidentShadowTracker(max_registry=1)
+    shadows.record("old", expert="recency", pressure=1.0, observation_step=1, episode_generation=1)
+    shadows.record("new", expert="prefix_frequency", pressure=1.0, observation_step=2, episode_generation=1)
+    assert "old" not in shadows.resident_registry
+    assert shadows.censor("new", reason="actual_eviction")
+    assert shadows.snapshot()["censored"]["overflow"] == 1
+    assert shadows.snapshot()["censored"]["actual_eviction"] == 1
+
+
+def test_ghost_pace_v10_causal_microtrace_uses_utility_only_under_pressure():
     def trained_policy(*, high_pressure: bool) -> GhostPACEPolicy:
         policy = GhostPACEPolicy()
         for generation, content_id, role in (
             (1, "scatter", PACE_ACCESS_SCATTER_HIT),
             (2, "prefix", PACE_ACCESS_PREFIX_HIT),
+            (3, "lru", PACE_ACCESS_PREFIX_HIT),
         ):
             event_seq = generation * 4096
             policy.on_access(
@@ -4015,7 +4263,7 @@ def test_ghost_pace_v9_causal_microtrace_uses_utility_only_under_pressure():
                 event_seq=event_seq,
                 commit_allowed=True,
             )
-        for generation in range(3, 21):
+        for generation in range(4, 22):
             event_seq = generation * 4096
             content_id = f"pressure-{generation}"
             policy.on_access(
@@ -4056,7 +4304,7 @@ def test_ghost_pace_v9_causal_microtrace_uses_utility_only_under_pressure():
     def context(cpu_pressure: float) -> EvictionContext:
         return EvictionContext(
             decision_seq=0,
-            event_seq=21 * 4096,
+            event_seq=22 * 4096,
             required_free_bytes=64,
             capacity_bytes=192,
             replay_mode=PRODUCTION_BOUNDED,
@@ -4082,9 +4330,9 @@ def test_ghost_pace_v9_causal_microtrace_uses_utility_only_under_pressure():
     low = trained_policy(high_pressure=False).select_victims(context(0.0))
     high = trained_policy(high_pressure=True).select_victims(context(1.0))
     assert low.logical_content_ids == ("lru",)
-    assert low.reason == "ghost_pace_v9_two_expert_low_pressure_recency"
+    assert low.reason == "ghost_pace_v10_two_expert_low_pressure_recency"
     assert high.logical_content_ids == ("scatter",)
-    assert high.reason == "ghost_pace_v9_two_expert_prefix_utility"
+    assert high.reason == "ghost_pace_v10_two_expert_prefix_frequency"
 
 
 def test_pace_v6_chain_credit_is_atomic_causal_and_phase_scoped():
@@ -4110,11 +4358,11 @@ def test_pace_v6_chain_credit_is_atomic_causal_and_phase_scoped():
     ledger = PACEChainCreditLedger(max_chains=4, high_threshold=0.2)
     true_blame = {
         "recency": 0.0,
-        "prefix_utility": 1.0,
+        "prefix_frequency": 1.0,
     }
     false_blame = {
         "recency": 1.0,
-        "prefix_utility": 0.0,
+        "prefix_frequency": 0.0,
     }
     with pytest.raises(ValueError, match="one-hot"):
         ledger.stage(
@@ -4122,7 +4370,7 @@ def test_pace_v6_chain_credit_is_atomic_causal_and_phase_scoped():
             feedback_class=PACE_PREFIX_BREAK_TRUE,
             feedback_scale=1.0,
             pressure=1.0,
-            expert_blame={"recency": 0.1, "prefix_utility": 0.9},
+            expert_blame={"recency": 0.1, "prefix_frequency": 0.9},
             eviction_episode_generation=high_episode,
         )
     ledger.stage(
@@ -4252,7 +4500,7 @@ def test_pace_prefix_break_scale_and_physical_transaction_fail_closed():
                     "last_access_step": 0,
                     "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                     "pace_compiled_only": True,
-                    "pace_prefix_utility_tier": 12,
+                    "pace_prefix_frequency_tier": 12,
                 },
             ),
             (
@@ -4261,7 +4509,7 @@ def test_pace_prefix_break_scale_and_physical_transaction_fail_closed():
                     "last_access_step": step - 1,
                     "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                     "pace_compiled_only": True,
-                    "pace_prefix_utility_tier": 1,
+                    "pace_prefix_frequency_tier": 1,
                 },
             )
         ]
@@ -4273,6 +4521,9 @@ def test_pace_prefix_break_scale_and_physical_transaction_fail_closed():
             pressure=1.0,
         ) == [key]
         assert engine.record_eviction(key, observation_step=step)
+        engine.finalize_eviction_decision(
+            selected=[key], applied=[key]
+        )
         before = engine.learner.update_count
         assert engine.on_access(
             key,
@@ -4324,7 +4575,7 @@ def test_pace_prefix_break_scale_and_physical_transaction_fail_closed():
     assert "not-applied" not in true_engine.ghosts.evicted_registry
 
 
-def test_ghost_pace_v9_diagnostic_has_complete_64_candidate_table_only():
+def test_ghost_pace_v10_diagnostic_has_complete_64_candidate_table_only():
     rows = [
         {
             "schema_version": "saver.policy-access-stream.v1",
@@ -4346,14 +4597,14 @@ def test_ghost_pace_v9_diagnostic_has_complete_64_candidate_table_only():
         diagnostic_event_seq=64,
     )
     diagnostic_calls = 0
-    diagnostic_tiers = diagnostic_policy._candidate_utility_tier
+    diagnostic_tiers = diagnostic_policy._candidate_frequency_tier
 
     def counted_diagnostic_tiers(candidate, *, event_seq):
         nonlocal diagnostic_calls
         diagnostic_calls += 1
         return diagnostic_tiers(candidate, event_seq=event_seq)
 
-    diagnostic_policy._candidate_utility_tier = counted_diagnostic_tiers
+    diagnostic_policy._candidate_frequency_tier = counted_diagnostic_tiers
     diagnostic = replay_access_stream(
         rows,
         policy=diagnostic_policy,
@@ -4392,8 +4643,26 @@ def test_ghost_pace_v9_diagnostic_has_complete_64_candidate_table_only():
     )
     assert decision["last_applied_prefix_break_feedback"] is None
     validate_decision_trace(diagnostic.decision_rows)
+    historical_v9 = copy.deepcopy(diagnostic.decision_rows)
+    for historical_decision in historical_v9:
+        historical_decision["policy_id"] = "ghost-pace.v9"
+        historical_decision["reason"] = historical_decision["reason"].replace(
+            "ghost_pace_v10_", "ghost_pace_v9_"
+        )
+        for historical_row in historical_decision.get("candidate_table", []):
+            for field in ("expert_ranks", "proposed_by"):
+                historical_row[field]["prefix_utility"] = historical_row[
+                    field
+                ].pop("prefix_frequency")
+            historical_row["tiers"]["prefix_utility"] = historical_row[
+                "tiers"
+            ].pop("prefix_frequency")
+            for field in ("selected_expert", "responsible_expert"):
+                if historical_row[field] == "prefix_frequency":
+                    historical_row[field] = "prefix_utility"
+    validate_decision_trace(historical_v9)
     forged_expert = copy.deepcopy(diagnostic.decision_rows)
-    forged_expert[0]["candidate_table"][1]["selected_expert"] = "prefix_utility"
+    forged_expert[0]["candidate_table"][1]["selected_expert"] = "prefix_frequency"
     with pytest.raises(ContractError, match="must be uniform"):
         validate_decision_trace(forged_expert)
     forged_responsibility = copy.deepcopy(diagnostic.decision_rows)
@@ -4403,7 +4672,7 @@ def test_ghost_pace_v9_diagnostic_has_complete_64_candidate_table_only():
     with pytest.raises(ContractError, match="responsibility"):
         validate_decision_trace(forged_responsibility)
     forged_proposal = copy.deepcopy(diagnostic.decision_rows)
-    forged_proposal[0]["candidate_table"][0]["proposed_by"]["prefix_utility"] = False
+    forged_proposal[0]["candidate_table"][0]["proposed_by"]["prefix_frequency"] = False
     forged_proposal[0]["candidate_table"][0][
         "responsible_expert"
     ] = "recency"
@@ -4414,14 +4683,14 @@ def test_ghost_pace_v9_diagnostic_has_complete_64_candidate_table_only():
 
     ordinary_policy = GhostPACEPolicy(diagnostic=False)
     ordinary_calls = 0
-    ordinary_tiers = ordinary_policy._candidate_utility_tier
+    ordinary_tiers = ordinary_policy._candidate_frequency_tier
 
     def counted_ordinary_tiers(candidate, *, event_seq):
         nonlocal ordinary_calls
         ordinary_calls += 1
         return ordinary_tiers(candidate, event_seq=event_seq)
 
-    ordinary_policy._candidate_utility_tier = counted_ordinary_tiers
+    ordinary_policy._candidate_frequency_tier = counted_ordinary_tiers
     ordinary = replay_access_stream(
         rows,
         policy=ordinary_policy,
@@ -4472,7 +4741,7 @@ def test_ghost_pace_v4_feedback_ledger_is_frozen_and_v9_rejects_it():
     with pytest.raises(ReplayError, match="frozen historical evidence"):
         create_policy("ghost-pace.v4", feedback_ledger=True)
     with pytest.raises(ReplayError, match="frozen with ghost-pace.v4"):
-        create_policy("ghost-pace.v9", feedback_ledger=True)
+        create_policy("ghost-pace.v10", feedback_ledger=True)
 
 
 def test_policy_history_is_bounded_resettable_and_not_double_counted():

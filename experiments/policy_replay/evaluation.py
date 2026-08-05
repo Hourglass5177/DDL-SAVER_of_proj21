@@ -737,6 +737,7 @@ def _assert_run_reproduces_from_sources(
             "ghost-pace.v6",
             "ghost-pace.v7",
             "ghost-pace.v8",
+            "ghost-pace.v9",
         }:
             raise ContractError(
                 f"{policy_id} is historical read-only and cannot be "
@@ -756,7 +757,7 @@ def _assert_run_reproduces_from_sources(
                 "sieve-exact.v1",
                 "arc-byte-aware.v1",
                 "arc-lru-window.v2",
-                "ghost-pace.v9",
+                "ghost-pace.v10",
             }
             policy = create_policy(
                 policy_id,

@@ -816,7 +816,8 @@ def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
         "pressure_episode": pace_state.get("pressure_episode"),
         "expert_selector": pace_state.get("expert_selector"),
         "chain_credit": pace_state.get("chain_credit"),
-        "prefix_utility": pace_state.get("prefix_utility"),
+        "prefix_frequency": pace_state.get("prefix_frequency"),
+        "resident_shadow": pace_state.get("resident_shadow"),
         "last_applied_prefix_break_feedback": pace_state.get(
             "last_applied_prefix_break_feedback"
         ),
@@ -886,17 +887,17 @@ def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
                 "pace_compiled_contract"
             ),
             "pace_compiled_only": signals.get("pace_compiled_only"),
-            "pace_prefix_utility_tier": signals.get(
-                "pace_prefix_utility_tier"
+            "pace_prefix_frequency_tier": signals.get(
+                "pace_prefix_frequency_tier"
             ),
         }
-        utility_tier = captured_compiled["pace_prefix_utility_tier"]
+        frequency_tier = captured_compiled["pace_prefix_frequency_tier"]
         if (
             captured_compiled["pace_compiled_contract"]
             != PACEEvictionEngine.compiled_state_contract
             or captured_compiled["pace_compiled_only"] is not True
-            or type(utility_tier) is not int
-            or not 0 <= utility_tier <= 15
+            or type(frequency_tier) is not int
+            or not 0 <= frequency_tier <= 15
         ):
             raise ContractError(
                 "native PACE compiled utility candidate state is invalid"

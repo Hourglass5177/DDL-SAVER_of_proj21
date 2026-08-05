@@ -1787,7 +1787,8 @@ class SAVERPolicyCoordinator:
                         "pressure_episode": pace["pressure_episode"],
                         "expert_selector": pace["expert_selector"],
                         "chain_credit": pace["chain_credit"],
-                        "prefix_utility": pace["prefix_utility"],
+                        "prefix_frequency": pace["prefix_frequency"],
+                        "resident_shadow": pace["resident_shadow"],
                         "last_applied_prefix_break_feedback": pace[
                             "last_applied_prefix_break_feedback"
                         ],
@@ -2154,8 +2155,8 @@ class SAVERPolicyCoordinator:
                             "group_index": int(get_offload_group_idx(key)),
                             "expected_kv_groups": int(self.expected_kv_groups),
                             "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
-                            "pace_prefix_utility_tier": (
-                                self.eviction_engine.prefix_utility_tier(
+                            "pace_prefix_frequency_tier": (
+                                self.eviction_engine.prefix_frequency_tier(
                                     self.content_id(key),
                                     current_step=self._step,
                                 )
@@ -2349,8 +2350,8 @@ class SAVERPolicyCoordinator:
                     {
                         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                         "pace_compiled_only": True,
-                        "pace_prefix_utility_tier": (
-                            self.eviction_engine.prefix_utility_tier(
+                        "pace_prefix_frequency_tier": (
+                            self.eviction_engine.prefix_frequency_tier(
                                 self.content_id(key),
                                 current_step=self._step,
                             )
@@ -2540,6 +2541,22 @@ class SAVERPolicyCoordinator:
         applied: list[OffloadKey],
     ) -> None:
         """Emit the terminal selected→CPU-eviction closure for one decision."""
+        terminal_feedback = {"ghosts": 0, "shadows": 0}
+        if isinstance(self.eviction_engine, PACEEvictionEngine):
+            terminal_feedback = self.eviction_engine.finalize_eviction_decision(
+                selected=selected,
+                applied=applied,
+            )
+            self._record(
+                "policy_feedback_transaction_closed",
+                policy_mode=self.policy_mode,
+                feedback="eviction",
+                learner_commit_count=terminal_feedback["ghosts"],
+                resident_shadow_count=terminal_feedback["shadows"],
+                success=applied == selected,
+                decision_id=decision_id,
+                future_gpu_or_ssd_completion_is_policy_input=False,
+            )
         if self.metrics_mode != "diagnostic" or decision_id is None:
             return
         selected_ids = [self.key_text(key) for key in selected]
@@ -2589,6 +2606,7 @@ class SAVERPolicyCoordinator:
                 success=True,
                 future_gpu_or_ssd_completion_is_policy_input=False,
             )
+        learner_staged = False
         learner_committed = False
         if self.learning_enabled and learner_proposal_present:
             assert self.eviction_engine is not None
@@ -2600,7 +2618,11 @@ class SAVERPolicyCoordinator:
                     meta,
                     observation_step=self._step,
                 )
-            learner_committed = commit_result is not False
+            learner_staged = commit_result is not False
+            learner_committed = (
+                learner_staged
+                and not isinstance(self.eviction_engine, PACEEvictionEngine)
+            )
         state.cpu_resident = False
         self._refresh_backing_reserve_key(key, state)
         state.last_action = "evict"
@@ -2622,6 +2644,7 @@ class SAVERPolicyCoordinator:
                 "policy_mode": self.policy_mode,
                 "feedback": "eviction",
                 "success": True,
+                "learner_staged": learner_staged,
                 "learner_committed": learner_committed,
                 "learner_proposal_present": learner_proposal_present,
                 "dimension_scores": meta.get("_saver_dim_scores", {}),
@@ -2843,7 +2866,7 @@ class SAVERPolicyCoordinator:
             "expected_kv_groups": int(self.expected_kv_groups),
             "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
             "pace_compiled_only": True,
-            "pace_prefix_utility_tier": self.eviction_engine.prefix_utility_tier(
+            "pace_prefix_frequency_tier": self.eviction_engine.prefix_frequency_tier(
                 self.content_id(key), current_step=self._step
             ),
         }

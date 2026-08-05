@@ -13,7 +13,9 @@ import threading
 from typing import Any, Iterable, Mapping, NamedTuple
 
 from src.saver.scoring.pace_learner import (
+    PACE_ACCESS_PREFIX_HIT,
     PACE_ACCESS_ROLES,
+    PACE_ACCESS_SCATTER_HIT,
     PACE_COMPILED_STATE_CONTRACT,
     PACE_EXPERTS,
     PACE_LRU_BYPASS_PRESSURE,
@@ -27,9 +29,10 @@ from src.saver.scoring.pace_learner import (
     PACEExpertProposals,
     PACEExpertSelector,
     PACEGhostTracker,
+    PACEResidentShadowTracker,
     PACEProposalCandidate,
     PACEPressureEpisodeTracker,
-    PACEPrefixUtilityTracker,
+    PACEPrefixFrequencyTracker,
     PressureAdaptiveExpertWeights,
     build_expert_proposals,
     build_single_victim_expert_proposals,
@@ -49,6 +52,8 @@ class _PendingExpertDecision(NamedTuple):
     proposals: PACEExpertProposals
     selected_expert: str
     selected_logical_keys: tuple[Any, ...]
+    selected_physical_keys: tuple[Any, ...]
+    logical_group_sizes: tuple[tuple[Any, int], ...]
 
 
 class _GroupState:
@@ -58,7 +63,7 @@ class _GroupState:
         "physical_keys",
         "expected_groups",
         "seen_groups",
-        "prefix_utility_tier",
+        "prefix_frequency_tier",
     )
 
     def __init__(
@@ -68,30 +73,30 @@ class _GroupState:
         physical_key: Any,
         expected_groups: int,
         group_index: int,
-        prefix_utility_tier: int,
+        prefix_frequency_tier: int,
     ) -> None:
         self.logical_key = logical_key
         self.first_index = first_index
         self.physical_keys = [physical_key]
         self.expected_groups = expected_groups
         self.seen_groups = 1 << group_index
-        self.prefix_utility_tier = prefix_utility_tier
+        self.prefix_frequency_tier = prefix_frequency_tier
 
 
 class PACEEvictionEngine:
     """Bounded tier selection with transactional Ghost feedback."""
 
     algorithm = (
-        "causal_request_chain_clock_two_proposal_pressure_conditioned_"
-        "transactional_negative_entropy_multiplicative_weights"
+        "ghost_guided_negative_entropy_regularized_multiplicative_weights_"
+        "bilateral_resident_shadow_prefix_frequency"
     )
     selection_contract = (
-        "fixed_window_prefix_utility_two_proposals_trusted_single_victim.v7"
+        "fixed_window_prefix_frequency_two_proposals_terminal_feedback.v8"
     )
     ghost_key_scope = "logical_content"
     scoring_contract = PACE_SCORING_CONTRACT
     compiled_state_contract = PACE_COMPILED_STATE_CONTRACT
-    snapshot_version = 7
+    snapshot_version = 8
 
     def __init__(
         self,
@@ -99,10 +104,13 @@ class PACEEvictionEngine:
         ghost_max_registry: int = 512,
         ghost_feedback_half_life_steps: float = 64.0,
         ghost_min_feedback_weight: float = 0.01,
+        shadow_max_registry: int = 512,
+        shadow_feedback_half_life_steps: float = 64.0,
+        shadow_min_feedback_weight: float = 0.01,
         lru_bypass_pressure: float = PACE_LRU_BYPASS_PRESSURE,
-        prefix_utility_max_entries: int = 65_536,
-        prefix_utility_max_pending_chains: int = PACE_PREFIX_BREAK_TRACKER_CAP,
-        prefix_utility_max_pending_observations: int = (
+        prefix_frequency_max_entries: int = 65_536,
+        prefix_frequency_max_pending_chains: int = PACE_PREFIX_BREAK_TRACKER_CAP,
+        prefix_frequency_max_pending_observations: int = (
             PACE_PREFIX_BREAK_TRACKER_CAP
         ),
     ) -> None:
@@ -117,6 +125,11 @@ class PACEEvictionEngine:
             feedback_half_life_steps=ghost_feedback_half_life_steps,
             min_feedback_weight=ghost_min_feedback_weight,
         )
+        self.shadows = PACEResidentShadowTracker(
+            max_registry=shadow_max_registry,
+            feedback_half_life_steps=shadow_feedback_half_life_steps,
+            min_feedback_weight=shadow_min_feedback_weight,
+        )
         self.pressure_episodes = PACEPressureEpisodeTracker(
             high_threshold=lru_bypass_pressure
         )
@@ -124,16 +137,17 @@ class PACEEvictionEngine:
             high_threshold=lru_bypass_pressure
         )
         self.selector = PACEExpertSelector()
-        self.prefix_utility = PACEPrefixUtilityTracker(
-            max_entries=prefix_utility_max_entries,
-            max_pending_chains=prefix_utility_max_pending_chains,
+        self.prefix_frequency = PACEPrefixFrequencyTracker(
+            max_entries=prefix_frequency_max_entries,
+            max_pending_chains=prefix_frequency_max_pending_chains,
             max_pending_observations=(
-                prefix_utility_max_pending_observations
+                prefix_frequency_max_pending_observations
             ),
         )
         self.lru_bypass_pressure = float(lru_bypass_pressure)
         self._lock = threading.RLock()
         self._pending_evictions: dict[Any, _PendingEviction] = {}
+        self._applied_physical_evictions: dict[Any, _PendingEviction] = {}
         self._committed_logical_evictions: set[Any] = set()
         self._pending_expert_decision: _PendingExpertDecision | None = None
         self._selection_count = 0
@@ -210,7 +224,7 @@ class PACEEvictionEngine:
             self.pressure_episodes.current_generation,
         )
 
-    def _candidate_utility_tier(
+    def _candidate_frequency_tier(
         self,
         logical_key: Any,
         metadata: Mapping[str, Any],
@@ -226,7 +240,7 @@ class PACEEvictionEngine:
         }
         if any(field in metadata for field in legacy_fields):
             raise ValueError("PACE legacy compiled candidate state is read-only")
-        supplied = metadata.get("pace_prefix_utility_tier")
+        supplied = metadata.get("pace_prefix_frequency_tier")
         if supplied is None:
             if any(
                 field in metadata
@@ -235,8 +249,8 @@ class PACEEvictionEngine:
                     "pace_compiled_only",
                 )
             ):
-                raise ValueError("PACE compiled prefix utility tier is missing")
-            return self.prefix_utility.utility_tier(
+                raise ValueError("PACE compiled prefix frequency tier is missing")
+            return self.prefix_frequency.frequency_tier(
                 logical_key, step=current_step
             )
         if metadata.get("pace_compiled_contract") != PACE_COMPILED_STATE_CONTRACT:
@@ -246,7 +260,7 @@ class PACEEvictionEngine:
             or type(supplied) is not int
             or not 0 <= supplied <= PACE_TIER_MAX
         ):
-            raise ValueError("PACE compiled prefix utility tier is invalid")
+            raise ValueError("PACE compiled prefix frequency tier is invalid")
         if any(
             field in metadata
             for field in (
@@ -282,7 +296,7 @@ class PACEEvictionEngine:
                     raise ValueError("PACE fast path requires one complete group")
                 yield (
                     (physical_key, logical_key),
-                    self._candidate_utility_tier(
+                    self._candidate_frequency_tier(
                         logical_key, metadata, current_step=step
                     ),
                     1,
@@ -310,12 +324,14 @@ class PACEEvictionEngine:
         )
         proposals = PACEExpertProposals(
             tuple(pair[1] for pair in pair_proposals.recency),
-            tuple(pair[1] for pair in pair_proposals.prefix_utility),
+            tuple(pair[1] for pair in pair_proposals.prefix_frequency),
         )
         self._pending_expert_decision = _PendingExpertDecision(
             proposals,
             selected_expert,
             (logical_key,),
+            (physical_key,),
+            ((logical_key, 1),),
         )
         return [physical_key]
 
@@ -339,7 +355,7 @@ class PACEEvictionEngine:
             if physical_key in physical_seen:
                 raise ValueError("PACE candidate window repeats a physical key")
             physical_seen.add(physical_key)
-            utility_tier = self._candidate_utility_tier(
+            frequency_tier = self._candidate_frequency_tier(
                 logical_key, metadata, current_step=step
             )
             group = groups.get(logical_key)
@@ -350,7 +366,7 @@ class PACEEvictionEngine:
                     physical_key,
                     expected_groups,
                     group_index,
-                    utility_tier,
+                    frequency_tier,
                 )
                 continue
             if group.expected_groups != expected_groups:
@@ -360,20 +376,36 @@ class PACEEvictionEngine:
                 raise ValueError("PACE logical group repeats a physical group index")
             group.seen_groups |= group_bit
             group.physical_keys.append(physical_key)
-            if group.prefix_utility_tier != utility_tier:
-                raise ValueError("PACE logical group changes utility tier")
+            if group.prefix_frequency_tier != frequency_tier:
+                raise ValueError("PACE logical group changes prefix frequency tier")
 
+        complete_groups = tuple(
+            group
+            for group in groups.values()
+            if len(group.physical_keys) == group.expected_groups
+            and group.seen_groups == (1 << group.expected_groups) - 1
+        )
         proposals = build_expert_proposals(
             tuple(
                 PACEProposalCandidate(
                     group.logical_key,
-                    len(group.physical_keys),
-                    group.prefix_utility_tier,
+                    group.expected_groups,
+                    group.prefix_frequency_tier,
                 )
-                for group in groups.values()
+                for group in complete_groups
             ),
             required_size=n,
         )
+        if any(
+            sum(groups[key].expected_groups for key in proposal) != n
+            for proposal in (
+                proposals.recency,
+                proposals.prefix_frequency,
+            )
+        ):
+            raise ValueError(
+                "PACE cannot compose exact physical n from complete logical groups"
+            )
         selected_expert = self.selector.choose_compiled(
             proposals,
             pressure=pressure,
@@ -383,17 +415,14 @@ class PACEEvictionEngine:
         responsibility = proposals.responsibility(
             selected_expert=selected_expert
         )
-        remaining = n
         chosen_physical: set[Any] = set()
         for logical_key in selected_logical:
             group = groups[logical_key]
-            take = min(remaining, len(group.physical_keys))
-            chosen_physical.update(group.physical_keys[:take])
-            remaining -= take
-            if remaining == 0:
-                break
-        if remaining != 0:
-            raise ValueError("PACE selected proposal cannot release exact physical n")
+            chosen_physical.update(group.physical_keys)
+        if len(chosen_physical) != n:
+            raise ValueError(
+                "PACE cannot compose exact physical n from complete logical groups"
+            )
 
         selected: list[Any] = []
         for physical_key, metadata in candidates:
@@ -412,6 +441,11 @@ class PACEEvictionEngine:
             proposals,
             selected_expert,
             tuple(selected_logical),
+            tuple(selected),
+            tuple(
+                (logical_key, groups[logical_key].expected_groups)
+                for logical_key in selected_logical
+            ),
         )
         return selected
 
@@ -442,12 +476,13 @@ class PACEEvictionEngine:
             self._current_step = max(self._current_step, step)
             self.pressure_episodes.observe(observed_pressure)
             self._pending_evictions.clear()
+            self._applied_physical_evictions.clear()
             self._committed_logical_evictions.clear()
             self._pending_expert_decision = None
             if candidate_count == 0:
                 return []
 
-            epoch = self.prefix_utility._epoch(step)
+            epoch = self.prefix_frequency._epoch(step)
             recency_physical: Any | None = None
             recency_logical: Any | None = None
             utility_physical: Any | None = None
@@ -461,7 +496,7 @@ class PACEEvictionEngine:
                 if recency_physical is None:
                     recency_physical = physical_key
                     recency_logical = logical_key
-                tier = self.prefix_utility._utility_tier_at_epoch(
+                tier = self.prefix_frequency._frequency_tier_at_epoch(
                     logical_key, epoch
                 )
                 if tier < lowest_utility:
@@ -508,6 +543,8 @@ class PACEEvictionEngine:
                 proposals,
                 selected_expert,
                 (logical_key,),
+                (physical_key,),
+                ((logical_key, 1),),
             )
             if observed_pressure <= self.lru_bypass_pressure:
                 self._lru_bypass_count += 1
@@ -538,6 +575,7 @@ class PACEEvictionEngine:
             self._current_step = max(self._current_step, step)
             self.pressure_episodes.observe(observed_pressure)
             self._pending_evictions.clear()
+            self._applied_physical_evictions.clear()
             self._committed_logical_evictions.clear()
             self._pending_expert_decision = None
             if n <= 0:
@@ -581,6 +619,7 @@ class PACEEvictionEngine:
             )
             if len(selected) != n:
                 self._pending_evictions.clear()
+                self._applied_physical_evictions.clear()
                 self._pending_expert_decision = None
                 self._fallback_count += 1
                 return []
@@ -596,7 +635,7 @@ class PACEEvictionEngine:
         *,
         observation_step: int | None = None,
     ) -> bool:
-        """Commit Ghost state only for a successfully applied proposal."""
+        """Stage one physical application; terminal close publishes feedback."""
 
         del metadata
         with self._lock:
@@ -604,30 +643,103 @@ class PACEEvictionEngine:
             if proposal is None:
                 return False
             logical_key = proposal.logical_key
-            if logical_key in self._committed_logical_evictions:
-                return False
             self._committed_logical_evictions.add(logical_key)
-            if proposal.selected_expert is None:
-                return False
-            if logical_key in self.ghosts.evicted_registry:
-                return False
-            step = (
+            self.shadows.censor(logical_key, reason="actual_eviction")
+            effective_step = (
                 max(0, int(observation_step))
                 if observation_step is not None
                 else proposal.observation_step
             )
-            self.ghosts.record_eviction(
-                logical_key,
-                pressure=proposal.pressure,
-                selected_expert=proposal.selected_expert,
-                observation_step=step,
-                episode_generation=proposal.episode_generation,
+            self._applied_physical_evictions[block_id] = _PendingEviction(
+                proposal.logical_key,
+                proposal.pressure,
+                proposal.selected_expert,
+                effective_step,
+                proposal.episode_generation,
             )
             return True
+
+    def finalize_eviction_decision(
+        self,
+        *,
+        selected: Iterable[Any],
+        applied: Iterable[Any],
+        fallback_reason: str | None = None,
+    ) -> dict[str, int]:
+        """Publish bilateral feedback only after an exact terminal close."""
+
+        selected_keys = tuple(selected)
+        applied_keys = tuple(applied)
+        with self._lock:
+            decision = self._pending_expert_decision
+            exact = bool(
+                decision is not None
+                and fallback_reason is None
+                and selected_keys == decision.selected_physical_keys
+                and applied_keys == selected_keys
+                and set(applied_keys) == set(self._applied_physical_evictions)
+            )
+            if exact and decision is not None:
+                expected_sizes = dict(decision.logical_group_sizes)
+                applied_sizes: dict[Any, int] = {}
+                for proposal in self._applied_physical_evictions.values():
+                    applied_sizes[proposal.logical_key] = (
+                        applied_sizes.get(proposal.logical_key, 0) + 1
+                    )
+                exact = all(
+                    applied_sizes.get(logical_key) == expected_size
+                    for logical_key, expected_size in expected_sizes.items()
+                )
+            ghosts = 0
+            shadows = 0
+            if exact and decision is not None:
+                selected_plan = set(
+                    decision.proposals.for_expert(decision.selected_expert)
+                )
+                alternative_expert = next(
+                    expert
+                    for expert in PACE_EXPERTS
+                    if expert != decision.selected_expert
+                )
+                alternative_plan = set(
+                    decision.proposals.for_expert(alternative_expert)
+                )
+                by_logical: dict[Any, _PendingEviction] = {}
+                for proposal in self._applied_physical_evictions.values():
+                    by_logical.setdefault(proposal.logical_key, proposal)
+                for logical_key in selected_plan - alternative_plan:
+                    proposal = by_logical.get(logical_key)
+                    if proposal is None or proposal.selected_expert is None:
+                        continue
+                    self.ghosts.record_eviction(
+                        logical_key,
+                        pressure=proposal.pressure,
+                        selected_expert=proposal.selected_expert,
+                        observation_step=proposal.observation_step,
+                        episode_generation=proposal.episode_generation,
+                    )
+                    ghosts += 1
+                if by_logical:
+                    terminal = next(iter(by_logical.values()))
+                    for logical_key in alternative_plan - selected_plan:
+                        self.shadows.record(
+                            logical_key,
+                            expert=alternative_expert,
+                            pressure=terminal.pressure,
+                            observation_step=terminal.observation_step,
+                            episode_generation=terminal.episode_generation,
+                        )
+                        shadows += 1
+            self._pending_evictions.clear()
+            self._applied_physical_evictions.clear()
+            self._committed_logical_evictions.clear()
+            self._pending_expert_decision = None
+            return {"ghosts": ghosts, "shadows": shadows}
 
     def discard_pending_proposals(self) -> None:
         with self._lock:
             self._pending_evictions.clear()
+            self._applied_physical_evictions.clear()
             self._committed_logical_evictions.clear()
             self._pending_expert_decision = None
 
@@ -648,23 +760,45 @@ class PACEEvictionEngine:
         )
         with self._lock:
             self._current_step = max(self._current_step, step)
-            return self.prefix_utility.stage(
+            frequency_staged = self.prefix_frequency.stage(
                 chain_generation,
                 block_id,
                 access_role=access_role,
             )
+            shadow_staged = False
+            if access_role == PACE_ACCESS_PREFIX_HIT:
+                shadow = self.shadows.recall_prefix_hit(
+                    block_id, current_step=step
+                )
+                if shadow is not None:
+                    self.chain_credit.stage_loss(
+                        chain_generation,
+                        expert=str(shadow["expert"]),
+                        feedback_scale=float(shadow["feedback_scale"]),
+                        pressure=float(shadow["pressure"]),
+                        eviction_episode_generation=int(
+                            shadow["eviction_episode_generation"]
+                        ),
+                        source="resident_shadow",
+                    )
+                    shadow_staged = True
+            elif access_role == PACE_ACCESS_SCATTER_HIT:
+                self.shadows.censor(block_id, reason="scatter_hit")
+            else:
+                self.shadows.censor(block_id, reason="unknown")
+            return frequency_staged or shadow_staged
 
-    def prefix_utility_tier(
+    def prefix_frequency_tier(
         self,
         block_id: Any,
         *,
         current_step: int,
     ) -> int:
         step = self._strict_nonnegative_int(
-            current_step, "prefix_utility_current_step"
+            current_step, "prefix_frequency_current_step"
         )
         with self._lock:
-            return self.prefix_utility.utility_tier(block_id, step=step)
+            return self.prefix_frequency.frequency_tier(block_id, step=step)
 
     def on_access(
         self,
@@ -790,7 +924,7 @@ class PACEEvictionEngine:
                         "source_count": commit.source_count,
                     }
                 )
-            self.prefix_utility.finish(
+            self.prefix_frequency.finish(
                 chain_generation,
                 commit_allowed=commit_allowed,
                 step=self._current_step,
@@ -802,7 +936,7 @@ class PACEEvictionEngine:
 
         with self._lock:
             credit_aborted = self.chain_credit.abort(chain_generation, reason)
-            utility_aborted = self.prefix_utility.abort(chain_generation)
+            utility_aborted = self.prefix_frequency.abort(chain_generation)
             return credit_aborted or utility_aborted
 
     def has_feedback_chain(self, chain_generation: int) -> bool:
@@ -811,7 +945,7 @@ class PACEEvictionEngine:
         with self._lock:
             return self.chain_credit.contains(
                 chain_generation
-            ) or self.prefix_utility.contains(chain_generation)
+            ) or self.prefix_frequency.contains(chain_generation)
 
     def last_applied_prefix_break_feedback(self) -> dict[str, Any] | None:
         with self._lock:
@@ -844,15 +978,17 @@ class PACEEvictionEngine:
                 logical_key, _expected_groups, _group_index = (
                     self._logical_geometry(physical_key, metadata)
                 )
-                utility_tier = self._candidate_utility_tier(
+                frequency_tier = self._candidate_frequency_tier(
                     logical_key, metadata, current_step=step
                 )
                 prior = grouped_tiers.get(logical_key)
                 if prior is None:
-                    grouped_tiers[logical_key] = utility_tier
+                    grouped_tiers[logical_key] = frequency_tier
                     logical_order.append(logical_key)
-                elif prior != utility_tier:
-                    raise ValueError("PACE logical group changes utility tier")
+                elif prior != frequency_tier:
+                    raise ValueError(
+                        "PACE logical group changes prefix frequency tier"
+                    )
                 physical_rows.append((index, physical_key, logical_key))
             recency_rank = {
                 logical_key: rank
@@ -870,25 +1006,25 @@ class PACEEvictionEngine:
                 for rank, logical_key in enumerate(utility_order, start=1)
             }
             recency_plan = set(decision.proposals.recency)
-            utility_plan = set(decision.proposals.prefix_utility)
+            utility_plan = set(decision.proposals.prefix_frequency)
             selected_set = set(selected)
             table: list[dict[str, Any]] = []
             for _index, physical_key, logical_key in physical_rows:
-                utility_tier = grouped_tiers[logical_key]
+                frequency_tier = grouped_tiers[logical_key]
                 proposal = self._pending_evictions.get(physical_key)
                 table.append(
                     {
                         "key": physical_key,
                         "expert_ranks": {
                             "recency": recency_rank[logical_key],
-                            "prefix_utility": utility_rank[logical_key],
+                            "prefix_frequency": utility_rank[logical_key],
                         },
                         "tiers": {
-                            "prefix_utility": utility_tier,
+                            "prefix_frequency": frequency_tier,
                         },
                         "proposed_by": {
                             "recency": logical_key in recency_plan,
-                            "prefix_utility": logical_key in utility_plan,
+                            "prefix_frequency": logical_key in utility_plan,
                         },
                         "selected": physical_key in selected_set,
                         "selected_expert": decision.selected_expert,
@@ -952,17 +1088,21 @@ class PACEEvictionEngine:
                     "post_break_recalls": self.ghosts.post_break_recalls,
                     "unknown_recalls": self.ghosts.unknown_recalls,
                 },
+                "resident_shadow": self.shadows.snapshot(),
                 "pressure_episode": self.pressure_episodes.snapshot(),
                 "expert_selector": self.selector.snapshot(),
                 "chain_credit": self.chain_credit.snapshot(),
-                "prefix_utility": self.prefix_utility.snapshot(),
+                "prefix_frequency": self.prefix_frequency.snapshot(),
                 "selection_count": self._selection_count,
                 "fallback_count": self._fallback_count,
                 "lru_bypass_count": self._lru_bypass_count,
                 "last_applied_prefix_break_feedback": (
                     self.last_applied_prefix_break_feedback()
                 ),
-                "pending_proposal_count": len(self._pending_evictions),
+                "pending_proposal_count": (
+                    len(self._pending_evictions)
+                    + len(self._applied_physical_evictions)
+                ),
                 "current_step": self._current_step,
             }
 
@@ -1003,15 +1143,17 @@ class PACEEvictionEngine:
             raise ValueError("PACE engine pressure snapshot is invalid")
         learner_state = snapshot.get("learner")
         ghost = snapshot.get("ghost")
+        shadow = snapshot.get("resident_shadow")
         episode_state = snapshot.get("pressure_episode")
         selector_state = snapshot.get("expert_selector")
         chain_state = snapshot.get("chain_credit")
-        utility_state = snapshot.get("prefix_utility")
+        utility_state = snapshot.get("prefix_frequency")
         if not all(
             isinstance(value, Mapping)
             for value in (
                 learner_state,
                 ghost,
+                shadow,
                 episode_state,
                 selector_state,
                 chain_state,
@@ -1021,6 +1163,7 @@ class PACEEvictionEngine:
             raise ValueError("PACE engine snapshot state is invalid")
         assert isinstance(learner_state, Mapping)
         assert isinstance(ghost, Mapping)
+        assert isinstance(shadow, Mapping)
         assert isinstance(episode_state, Mapping)
         assert isinstance(selector_state, Mapping)
         assert isinstance(chain_state, Mapping)
@@ -1058,6 +1201,7 @@ class PACEEvictionEngine:
             return value
 
         registry_count = count("registry_entry_count", ghost)
+        shadow_count = count("registry_entry_count", shadow)
         pending_count = count("pending_proposal_count")
         active_chain_count = count("active_chain_count", chain_state)
         utility_entry_count = count("entry_count", utility_state)
@@ -1069,6 +1213,7 @@ class PACEEvictionEngine:
         )
         if (
             registry_count
+            or shadow_count
             or pending_count
             or active_chain_count
             or utility_entry_count
@@ -1084,18 +1229,53 @@ class PACEEvictionEngine:
             or not 0.0 <= float(lru_bypass_pressure) <= 1.0
         ):
             raise ValueError("PACE engine LRU bypass pressure is invalid")
+        shadow_fingerprint = shadow.get("registry_fingerprint")
+        shadow_censored = shadow.get("censored")
+        if (
+            shadow.get("contract") != "pace.bounded-resident-shadow.v1"
+            or shadow_count > count("max_registry", shadow)
+            or not isinstance(shadow_fingerprint, str)
+            or len(shadow_fingerprint) != 64
+            or any(
+                character not in "0123456789abcdef"
+                for character in shadow_fingerprint
+            )
+            or (
+                shadow_count == 0
+                and int(shadow_fingerprint, 16) != 0
+            )
+            or not isinstance(shadow_censored, Mapping)
+            or set(shadow_censored)
+            != {
+                "overflow",
+                "overwrite",
+                "actual_eviction",
+                "scatter_hit",
+                "unknown",
+                "expired",
+            }
+        ):
+            raise ValueError("PACE resident shadow snapshot is invalid")
+        assert isinstance(shadow_censored, Mapping)
         engine = cls(
             ghost_max_registry=count("max_registry", ghost),
             ghost_feedback_half_life_steps=float(
                 ghost["feedback_half_life_steps"]
             ),
             ghost_min_feedback_weight=float(ghost["min_feedback_weight"]),
+            shadow_max_registry=count("max_registry", shadow),
+            shadow_feedback_half_life_steps=float(
+                shadow["feedback_half_life_steps"]
+            ),
+            shadow_min_feedback_weight=float(
+                shadow["min_feedback_weight"]
+            ),
             lru_bypass_pressure=float(lru_bypass_pressure),
-            prefix_utility_max_entries=count("max_entries", utility_state),
-            prefix_utility_max_pending_chains=count(
+            prefix_frequency_max_entries=count("max_entries", utility_state),
+            prefix_frequency_max_pending_chains=count(
                 "max_pending_chains", utility_state
             ),
-            prefix_utility_max_pending_observations=count(
+            prefix_frequency_max_pending_observations=count(
                 "max_pending_observations", utility_state
             ),
         )
@@ -1104,27 +1284,33 @@ class PACEEvictionEngine:
             episode_state
         )
         engine.selector = PACEExpertSelector.from_snapshot(selector_state)
+        engine.shadows.recorded = count("recorded", shadow)
+        engine.shadows.prefix_recalls = count("prefix_recalls", shadow)
+        for reason in engine.shadows.censored:
+            engine.shadows.censored[reason] = count(
+                reason, shadow_censored
+            )
         if (
             utility_state.get("snapshot_version")
-            != PACEPrefixUtilityTracker.snapshot_version
+            != PACEPrefixFrequencyTracker.snapshot_version
             or utility_state.get("contract")
-            != PACEPrefixUtilityTracker.snapshot_contract
+            != PACEPrefixFrequencyTracker.snapshot_contract
             or utility_state.get("clock_mode")
-            != PACEPrefixUtilityTracker.clock_mode
+            != PACEPrefixFrequencyTracker.clock_mode
             or utility_state.get("half_life_unit")
-            != PACEPrefixUtilityTracker.half_life_unit
+            != PACEPrefixFrequencyTracker.half_life_unit
             or "half_life_steps" in utility_state
             or "last_observation_step" in utility_state
             or count("half_life_generations", utility_state) <= 0
             or utility_entry_count > count("max_entries", utility_state)
             or utility_pending_chain_count
-            > engine.prefix_utility.max_pending_chains
+            > engine.prefix_frequency.max_pending_chains
             or utility_pending_observation_count
-            > engine.prefix_utility.max_pending_observations
+            > engine.prefix_frequency.max_pending_observations
             or utility_pending_chain_count
             > utility_pending_observation_count
         ):
-            raise ValueError("PACE prefix utility snapshot identity is invalid")
+            raise ValueError("PACE prefix frequency snapshot identity is invalid")
         utility_fingerprint = utility_state.get("entry_fingerprint")
         utility_pending_fingerprint = utility_state.get("pending_fingerprint")
         if (
@@ -1146,11 +1332,11 @@ class PACEEvictionEngine:
                 and int(utility_pending_fingerprint, 16) != 0
             )
         ):
-            raise ValueError("PACE prefix utility fingerprint is invalid")
-        engine.prefix_utility.half_life_generations = count(
+            raise ValueError("PACE prefix frequency fingerprint is invalid")
+        engine.prefix_frequency.half_life_generations = count(
             "half_life_generations", utility_state
         )
-        engine.prefix_utility._generation_clock = count(
+        engine.prefix_frequency._generation_clock = count(
             "generation_clock", utility_state
         )
         for field in (
@@ -1165,23 +1351,23 @@ class PACEEvictionEngine:
             "aborted_chains",
             "capacity_aborts",
         ):
-            setattr(engine.prefix_utility, field, count(field, utility_state))
-        engine.prefix_utility._last_scheduler_step = count(
+            setattr(engine.prefix_frequency, field, count(field, utility_state))
+        engine.prefix_frequency._last_scheduler_step = count(
             "last_scheduler_step", utility_state
         )
-        engine.prefix_utility._reject_through_generation = count(
+        engine.prefix_frequency._reject_through_generation = count(
             "reject_through_generation", utility_state
         )
         if (
-            engine.prefix_utility.prefix_hit_observations
-            + engine.prefix_utility.scatter_hit_observations
-            + engine.prefix_utility.unknown_observations
-            != engine.prefix_utility.committed_observations
-            or engine.prefix_utility.committed_observations
+            engine.prefix_frequency.prefix_hit_observations
+            + engine.prefix_frequency.scatter_hit_observations
+            + engine.prefix_frequency.unknown_observations
+            != engine.prefix_frequency.committed_observations
+            or engine.prefix_frequency.committed_observations
             + utility_pending_observation_count
-            > engine.prefix_utility.staged_observations
+            > engine.prefix_frequency.staged_observations
         ):
-            raise ValueError("PACE prefix utility counters are inconsistent")
+            raise ValueError("PACE prefix frequency counters are inconsistent")
         if not math.isclose(
             engine.pressure_episodes.high_threshold,
             engine.lru_bypass_pressure,
@@ -1194,7 +1380,7 @@ class PACEEvictionEngine:
             chain_state.get("snapshot_version")
             != PACEChainCreditLedger.snapshot_version
             or chain_state.get("contract")
-            != "pace.transactional-chain-credit.v2"
+            != PACEChainCreditLedger.snapshot_contract
             or count("max_chains", chain_state) != engine.chain_credit.max_chains
             or isinstance(high_threshold, bool)
             or not isinstance(high_threshold, (int, float))
@@ -1231,9 +1417,9 @@ class PACEEvictionEngine:
         engine._fallback_count = count("fallback_count")
         engine._lru_bypass_count = count("lru_bypass_count")
         engine._current_step = count("current_step")
-        if engine.prefix_utility._last_scheduler_step > engine._current_step:
+        if engine.prefix_frequency._last_scheduler_step > engine._current_step:
             raise ValueError(
-                "PACE prefix utility scheduler step exceeds engine state"
+                "PACE prefix frequency scheduler step exceeds engine state"
             )
         last_applied = snapshot.get("last_applied_prefix_break_feedback")
         if last_applied is not None:
@@ -1307,13 +1493,15 @@ class PACEEvictionEngine:
         with self._lock:
             self.learner = PressureAdaptiveExpertWeights()
             self.ghosts.clear()
+            self.shadows.clear()
             self.pressure_episodes = PACEPressureEpisodeTracker(
                 high_threshold=self.lru_bypass_pressure
             )
             self.chain_credit.clear()
             self.selector = PACEExpertSelector()
-            self.prefix_utility.clear()
+            self.prefix_frequency.clear()
             self._pending_evictions.clear()
+            self._applied_physical_evictions.clear()
             self._committed_logical_evictions.clear()
             self._pending_expert_decision = None
             self._selection_count = 0

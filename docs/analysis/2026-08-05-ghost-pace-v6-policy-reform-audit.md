@@ -1014,3 +1014,69 @@ goodput与吞吐、物理连续prefix/token hit、TTFT/E2E/平均访问延迟。
 
 审计裁决：**shadow-only No-Go；“双侧resident-shadow + 连续prefix衰减频度proposal”获得实现
 Go，但尚未实现，也未获得任何性能、heldout或原生执行授权。**
+
+## 20. v10联合候选实现与Fast正确性闭合
+
+v10已在`gzy@239261ae7aa9237920a041cf16850dabb36df3ac`之上按19.6节范围完成实现。当前准确
+identity为`ghost-pace.v10`，scoring contract为
+`pace.causal-prefix-frequency-bilateral-loss-two-proposal.v10`，compiled contract为
+`pace.compiled-prefix-frequency-chain-clock-tier.v6`。公开算法名称是**Ghost引导的负熵正则乘法
+权重更新**；源码、replay config和snapshot均未把它称作完整FTRL-Proximal。
+
+实现闭合点如下：
+
+- `PACEPrefixFrequencyTracker`只让干净request-chain finish提交的`prefix_hit`增加0–15绝对频度；
+  unseen、scatter和unknown均为0证据，同频保持LRU顺序。时钟仍是opaque request generation，
+  64 generation半衰期、最多4次bit shift、65,536 exact-key硬上限，候选读取摊销`O(1)`。
+- `PACEResidentShadowTracker`最多512项，只记录alternative-exclusive且仍resident的逻辑key，
+  从不参与selection。后续真实`prefix_hit`惩罚当时提出淘汰它的alternative expert；scatter、
+  unknown、真实淘汰、覆盖、overflow和过期全部censor。
+- `PACEChainCreditLedger`改为两expert相对loss：同expert同chain只保留最强scale，finish减去共同
+  baseline；`[1,1]`与`[0,0]`不更新。当前同一高压episode才更新fast bank，跨episode证据只更新
+  slow bank；unknown和rollback仍整链abort。
+- `record_eviction`现在只暂存真实physical apply并censor旧shadow；`finalize_eviction_decision`
+  只有在原始proposal、selected/applied顺序、全部physical apply和完整logical group size逐项闭合
+  时，才同时发布selected-exclusive Ghost与alternative-exclusive shadow。generic multi-group不能
+  精确组成`n`时直接fail closed，不再截断最后一组。
+- production summary与diagnostic均先执行terminal finalize；逐physical telemetry准确标为
+  `learner_staged`且不再冒充commit，terminal事件按实际logical Ghost发布数统计commit。replay在
+  `logical_applied`终态执行同义发布，state digest与native snapshot同时绑定resident shadow。
+- 常见单group、`n=1`仍只单扫最多64个LRU候选；通用路径上限仍为`max(64, 4*n)`，选择
+  `O(window)`。低压硬走recency，高压才由既有fast/slow压力乘法权重和确定性轮转选择。SSD、
+  payload、allocator、ref、promotion、异步数据面、manager生命周期和vLLM源码均未修改。
+
+当前`src+experiments` diff SHA为
+`5b6c9a60e2fa0482b1ce2614c6d2c229542320d20ce59520af90be566e300f6a`；含三份直接聚焦测试的
+实现diff SHA为`aeecf7e17ecbc74b4767711ac59783f3c296d1498bfe191fc92c1211609f4134`。
+
+### 20.1 聚焦验证与提效裁决
+
+本地Python缺少pytest，因此执行型验证只在云端项目环境
+`/root/miniconda3/envs/proj21-vllm/bin/python`进行。云端原有主仓库有用户未提交修改且落后远端，
+全程原样保留；测试使用从精确`239261a`创建的隔离worktree，仅同步本候选文件。
+
+最初两策略文件`-k pace`范围为31个唯一测试，首轮`22 passed, 9 failed`；失败均来自v9→v10
+合同迁移的旧断言/fixture。按“同一前提失败不盲重跑”规则逐项修正后，先`7 passed`、再
+`2 passed`，因此31项均有最终passing evidence，但没有为制造一个整齐总数再机械批量重跑。
+随后两个非PACE命名的生产/回放边界为`2 passed in 8.57s`；新增replay双侧事务测试为
+`1 passed in 7.59s`；终态metrics计数为`1 passed in 7.87s`。总计35个唯一聚焦测试具备最终
+通过证据。后续只读diff审计修复历史trace兼容与错误术语后，分别重跑直接受影响测试，结果为
+`1 passed in 8.52s`和`1 passed in 8.03s`。
+
+本地目标compileall和`git diff --check`均exit 0；云端目标compileall通过，worktree自动Git发现
+异常后使用精确`--git-dir/--work-tree`只读检查，`git diff --check`无输出。没有运行source
+benchmark、canonical replay、heldout、原生A/B、goodput、容量搜索或矩阵，也没有重跑冻结
+LRU、Belady或cost。
+
+### 20.2 新发现的实现/测试缺陷
+
+| ID | 缺陷 | 影响与处置 |
+|---|---|---|
+| D168 | 两处旧测试仍假定`scatter_hit`会提高v9纯度utility并据此保护对象 | v10的目标是未来连续prefix，scatter必须为0证据；fixture改为对真正应保护的head提交`prefix_hit`，没有放宽算法断言 |
+| D169 | 手工native PACE fixture遗漏新增`resident_shadow`快照 | strict reconstruction正确fail closed；fixture补齐真实snapshot字段，未给生产代码增加空状态fallback |
+| D170 | 逐physical `record_eviction`已改为terminal staging，但旧遥测仍写`learner_committed=True` | 会夸大logical学习提交；新增`learner_staged`，逐physical commit为false，terminal事务按真实Ghost数聚合 |
+| D171 | v10字段机械重命名使decision validator对历史v7–v9也错误要求`prefix_frequency` | 会破坏只读旧工件；validator改为按reason版本选择历史`prefix_utility`或当前`prefix_frequency`，新增v9兼容断言 |
+| D172 | 云端隔离worktree的普通Git自动发现本轮末尾返回“Not a git repository”，但worktree metadata和主仓库均仍存在 | 不修、不覆盖脏主仓库；使用明确git-dir/work-tree完成只读diff check。pytest与compileall不依赖该发现路径，不能把此环境问题写成代码失败 |
+
+实现裁决：**v10 Fast正确性门通过，可以形成clean源码checkpoint并执行一次冻结canonical
+candidate；尚无任何性能收益结论，也不授权Candidate repeat、heldout或原生A/B。**

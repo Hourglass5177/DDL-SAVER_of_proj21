@@ -2141,6 +2141,16 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                         == "logical_content"
                     ):
                         pace_logical_eviction_commits += event_count
+            elif name == "policy_feedback_transaction_closed":
+                learner_commit_count = event.get("learner_commit_count", 0)
+                if (
+                    isinstance(learner_commit_count, int)
+                    and not isinstance(learner_commit_count, bool)
+                    and learner_commit_count > 0
+                ):
+                    policy_eviction_learner_commits += learner_commit_count
+                    if event.get("policy_mode") == "pace":
+                        pace_logical_eviction_commits += learner_commit_count
             elif name == "policy_fallback":
                 reason = str(event.get("reason", "unknown"))
                 policy_fallbacks[reason] = policy_fallbacks.get(reason, 0) + 1

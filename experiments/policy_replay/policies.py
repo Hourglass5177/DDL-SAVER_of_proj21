@@ -15,6 +15,8 @@ from types import MappingProxyType
 from typing import Any
 
 from src.saver.scoring.pace_learner import (
+    PACE_ACCESS_PREFIX_HIT,
+    PACE_ACCESS_SCATTER_HIT,
     PACE_ACCESS_UNKNOWN,
     PACE_COMPILED_STATE_CONTRACT,
     PACE_EXPERTS,
@@ -29,9 +31,10 @@ from src.saver.scoring.pace_learner import (
     PACEExpertProposals,
     PACEExpertSelector,
     PACEGhostTracker,
+    PACEResidentShadowTracker,
     PACEProposalCandidate,
     PACEPressureEpisodeTracker,
-    PACEPrefixUtilityTracker,
+    PACEPrefixFrequencyTracker,
     PressureAdaptiveExpertWeights,
     build_expert_proposals,
     build_single_victim_expert_proposals,
@@ -1874,7 +1877,7 @@ class GhostPACEPolicy:
             raise ValueError("feedback_ledger must be boolean")
         if feedback_ledger:
             raise ValueError(
-                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v9"
+                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v10"
             )
         if diagnostic_event_seq is not None and (
             isinstance(diagnostic_event_seq, bool)
@@ -1894,11 +1897,12 @@ class GhostPACEPolicy:
         self._pressure_episodes = PACEPressureEpisodeTracker()
         self._chain_credit = PACEChainCreditLedger()
         self._selector = PACEExpertSelector()
-        self._prefix_utility = PACEPrefixUtilityTracker(
+        self._prefix_frequency = PACEPrefixFrequencyTracker(
             max_entries=min(max_history, 65_536)
         )
         self._learner_state_sha256 = sha256_json(self._learner.snapshot())
         self._ghosts = PACEGhostTracker()
+        self._shadows = PACEResidentShadowTracker()
         self._ghost_fingerprint = 0
         self._pending_projection: _PACEProjection | None = None
         self._pending_access_event: PolicyAccessEvent | None = None
@@ -1916,9 +1920,9 @@ class GhostPACEPolicy:
         return MappingProxyType(
             {
                 "algorithm": (
-                    "causal_request_chain_clock_two_proposal_pressure_"
-                    "conditioned_transactional_negative_entropy_"
-                    "multiplicative_weights"
+                    "ghost_guided_negative_entropy_regularized_"
+                    "multiplicative_weights_bilateral_resident_shadow_"
+                    "prefix_frequency"
                 ),
                 "candidate_scope": "current_replay_window_only",
                 "physical_grouping": "complete_logical_projection",
@@ -1927,12 +1931,11 @@ class GhostPACEPolicy:
                 "tier_max": PACE_TIER_MAX,
                 "weight_scale": PACE_WEIGHT_SCALE,
                 "feedback": (
-                    "successful_eviction_then_delayed_ghost_recall_"
-                    "transaction_finish_true_responsible_expert_false_no_regret_"
-                    "unknown_abort"
+                    "terminal_actual_ghost_plus_resident_shadow_"
+                    "relative_chain_loss_unknown_abort"
                 ),
                 "selection": (
-                    "recency_prefix_utility_real_proposals_deterministic_"
+                    "recency_prefix_frequency_real_proposals_deterministic_"
                     "weighted_fair"
                 ),
                 "lru_bypass_pressure": PACE_LRU_BYPASS_PRESSURE,
@@ -1940,12 +1943,12 @@ class GhostPACEPolicy:
                     "observed_miss_ewma_0.05_with_cpu_occupancy_floor_0.15"
                 ),
                 "max_history": self._max_history,
-                "prefix_utility_max_entries": self._prefix_utility.max_entries,
-                "prefix_utility_clock_mode": self._prefix_utility.clock_mode,
-                "prefix_utility_half_life_generations": (
-                    self._prefix_utility.half_life_generations
+                "prefix_frequency_max_entries": self._prefix_frequency.max_entries,
+                "prefix_frequency_clock_mode": self._prefix_frequency.clock_mode,
+                "prefix_frequency_half_life_generations": (
+                    self._prefix_frequency.half_life_generations
                 ),
-                "policy_version": "v9",
+                "policy_version": "v10",
                 "diagnostic_candidate_table": self._diagnostic,
                 "diagnostic_event_seq": self._diagnostic_event_seq,
                 "feedback_ledger": self._feedback_ledger,
@@ -2104,13 +2107,13 @@ class GhostPACEPolicy:
             dict(value)
         )
 
-    def _candidate_utility_tier(
+    def _candidate_frequency_tier(
         self,
         candidate: ResidentCandidate,
         *,
         event_seq: int,
     ) -> int:
-        return self._prefix_utility.utility_tier(
+        return self._prefix_frequency.frequency_tier(
             candidate.logical_content_id, step=event_seq
         )
 
@@ -2120,7 +2123,7 @@ class GhostPACEPolicy:
     ) -> PACEExpertProposals | None:
         """Scan replay-owned candidates once without row/wrapper allocation."""
 
-        epoch = self._prefix_utility._epoch(context.event_seq)
+        epoch = self._prefix_frequency._epoch(context.event_seq)
         recency_key: str | None = None
         utility_key: str | None = None
         lowest_utility = PACE_TIER_MAX + 1
@@ -2130,12 +2133,12 @@ class GhostPACEPolicy:
             content_id = candidate.logical_content_id
             if recency_key is None:
                 recency_key = content_id
-            utility_tier = self._prefix_utility._utility_tier_at_epoch(
+            frequency_tier = self._prefix_frequency._frequency_tier_at_epoch(
                 content_id, epoch
             )
-            if utility_tier < lowest_utility:
+            if frequency_tier < lowest_utility:
                 utility_key = content_id
-                lowest_utility = utility_tier
+                lowest_utility = frequency_tier
         if recency_key is None or utility_key is None:
             raise ReplayError("Ghost-PACE received an empty candidate window")
         return PACEExpertProposals((recency_key,), (utility_key,))
@@ -2170,8 +2173,8 @@ class GhostPACEPolicy:
                 "episode_generation": pending_projection.episode_generation,
                 "proposals": {
                     "recency": list(pending_projection.proposals.recency),
-                    "prefix_utility": list(
-                        pending_projection.proposals.prefix_utility
+                    "prefix_frequency": list(
+                        pending_projection.proposals.prefix_frequency
                     ),
                 },
                 "selected_expert": pending_projection.selected_expert,
@@ -2198,7 +2201,7 @@ class GhostPACEPolicy:
             "pressure_episode": self._pressure_episodes.snapshot(),
             "expert_selector": self._selector.snapshot(),
             "chain_credit": self._chain_credit.snapshot(),
-            "prefix_utility": self._prefix_utility.snapshot(),
+            "prefix_frequency": self._prefix_frequency.snapshot(),
             "ghost_fingerprint": f"{self._ghost_fingerprint:064x}",
             "ghost_counts": [
                 len(self._ghosts.evicted_registry),
@@ -2207,6 +2210,7 @@ class GhostPACEPolicy:
                 self._ghosts.censored_recalls,
                 self._ghosts.registry_overflow_evictions,
             ],
+            "resident_shadow": self._shadows.snapshot(),
             "last_feedback": self._last_feedback,
             "last_applied_prefix_break_feedback": (
                 self._last_applied_prefix_break_feedback
@@ -2221,7 +2225,7 @@ class GhostPACEPolicy:
         pending_access = self._pending_access_event
         pending_projection = self._pending_projection
         payload = (
-            "ghost-pace-v9-state-v1",
+            "ghost-pace-v10-state-v1",
             self.policy_id,
             PACE_SCORING_CONTRACT,
             tuple(compiled),
@@ -2233,8 +2237,9 @@ class GhostPACEPolicy:
             self._pressure_episodes.compact_digest(),
             self._selector.compact_digest(),
             self._chain_credit.compact_digest(),
-            self._prefix_utility.compact_digest(),
+            self._prefix_frequency.compact_digest(),
             self._ghost_fingerprint,
+            self._shadows.compact_digest(),
             (
                 len(self._ghosts.evicted_registry),
                 self._ghosts.total_evictions,
@@ -2268,7 +2273,7 @@ class GhostPACEPolicy:
                     pending_projection.pressure,
                     pending_projection.episode_generation,
                     pending_projection.proposals.recency,
-                    pending_projection.proposals.prefix_utility,
+                    pending_projection.proposals.prefix_frequency,
                     pending_projection.selected_expert,
                     tuple(pending_projection.responsible_expert.items()),
                 )
@@ -2306,7 +2311,7 @@ class GhostPACEPolicy:
                 (
                     (
                         candidate.logical_content_id,
-                        self._candidate_utility_tier(
+                        self._candidate_frequency_tier(
                             candidate, event_seq=context.event_seq
                         ),
                         candidate.logical_bytes,
@@ -2322,7 +2327,7 @@ class GhostPACEPolicy:
                             PACEProposalCandidate(
                                 candidate.logical_content_id,
                                 candidate.logical_bytes,
-                                self._candidate_utility_tier(
+                                self._candidate_frequency_tier(
                                     candidate, event_seq=context.event_seq
                                 ),
                             )
@@ -2343,11 +2348,11 @@ class GhostPACEPolicy:
         if not selected:
             raise ReplayError("Ghost-PACE could not release the required bytes")
         if len(selected) == 1 and len(proposals.recency) == len(
-            proposals.prefix_utility
+            proposals.prefix_frequency
         ) == 1:
             responsibility = (
                 None
-                if proposals.recency[0] == proposals.prefix_utility[0]
+                if proposals.recency[0] == proposals.prefix_frequency[0]
                 else selected_expert
             )
             responsible_expert = {selected[0]: responsibility}
@@ -2369,9 +2374,9 @@ class GhostPACEPolicy:
             responsible_expert=responsible_expert,
         )
         reason = (
-            "ghost_pace_v9_two_expert_low_pressure_recency"
+            "ghost_pace_v10_two_expert_low_pressure_recency"
             if pressure <= PACE_LRU_BYPASS_PRESSURE
-            else f"ghost_pace_v9_two_expert_{selected_expert}"
+            else f"ghost_pace_v10_two_expert_{selected_expert}"
         )
         if context.candidate_window_truncated:
             reason += "_bounded"
@@ -2383,7 +2388,7 @@ class GhostPACEPolicy:
             candidate_rows = tuple(
                 (
                     candidate,
-                    self._candidate_utility_tier(
+                    self._candidate_frequency_tier(
                         candidate, event_seq=context.event_seq
                     ),
                 )
@@ -2405,24 +2410,24 @@ class GhostPACEPolicy:
                 for index, (candidate, _tier) in enumerate(utility_order)
             }
             recency_plan = set(proposals.recency)
-            utility_plan = set(proposals.prefix_utility)
+            utility_plan = set(proposals.prefix_frequency)
             selected_set = set(selected)
             table: list[Mapping[str, Any]] = []
-            for candidate, utility_tier in candidate_rows:
+            for candidate, frequency_tier in candidate_rows:
                 content_id = candidate.logical_content_id
                 table.append(
                     {
                         "logical_content_id": content_id,
                         "expert_ranks": {
                             "recency": recency_rank[content_id],
-                            "prefix_utility": utility_rank[content_id],
+                            "prefix_frequency": utility_rank[content_id],
                         },
                         "tiers": {
-                            "prefix_utility": utility_tier,
+                            "prefix_frequency": frequency_tier,
                         },
                         "proposed_by": {
                             "recency": content_id in recency_plan,
-                            "prefix_utility": content_id in utility_plan,
+                            "prefix_frequency": content_id in utility_plan,
                         },
                         "selected": content_id in selected_set,
                         "selected_expert": selected_expert,
@@ -2471,6 +2476,10 @@ class GhostPACEPolicy:
 
         if feedback.action == "evict":
             projection = self._pending_projection
+            for content_id in feedback.logical_content_ids:
+                self._shadows.censor(
+                    content_id, reason="actual_eviction"
+                )
             if (
                 projection is not None
                 and projection.event_seq == feedback.event_seq
@@ -2478,14 +2487,32 @@ class GhostPACEPolicy:
                 and projection.selected == feedback.logical_content_ids
                 and feedback.outcome == "logical_applied"
             ):
-                for content_id in feedback.logical_content_ids:
-                    responsible = projection.responsible_expert[content_id]
-                    if responsible is None:
-                        continue
+                selected_plan = set(
+                    projection.proposals.for_expert(
+                        projection.selected_expert
+                    )
+                )
+                alternative_expert = next(
+                    expert
+                    for expert in PACE_EXPERTS
+                    if expert != projection.selected_expert
+                )
+                alternative_plan = set(
+                    projection.proposals.for_expert(alternative_expert)
+                )
+                for content_id in selected_plan - alternative_plan:
                     self._record_ghost(
                         content_id,
                         pressure=projection.pressure,
-                        selected_expert=responsible,
+                        selected_expert=projection.selected_expert,
+                        observation_step=feedback.event_seq,
+                        episode_generation=projection.episode_generation,
+                    )
+                for content_id in alternative_plan - selected_plan:
+                    self._shadows.record(
+                        content_id,
+                        expert=alternative_expert,
+                        pressure=projection.pressure,
                         observation_step=feedback.event_seq,
                         episode_generation=projection.episode_generation,
                     )
@@ -2507,10 +2534,44 @@ class GhostPACEPolicy:
                 else PACE_ACCESS_UNKNOWN
             )
             if pending_access.chain_generation is not None:
-                self._prefix_utility.stage(
+                self._prefix_frequency.stage(
                     pending_access.chain_generation,
                     pending_access.logical_content_id,
                     access_role=access_role,
+                )
+            if feedback.action == "miss_insert":
+                self._shadows.censor(
+                    pending_access.logical_content_id,
+                    reason="actual_eviction",
+                )
+            elif access_role == PACE_ACCESS_PREFIX_HIT:
+                shadow = self._shadows.recall_prefix_hit(
+                    pending_access.logical_content_id,
+                    current_step=feedback.event_seq,
+                )
+                if (
+                    shadow is not None
+                    and pending_access.chain_generation is not None
+                ):
+                    self._chain_credit.stage_loss(
+                        pending_access.chain_generation,
+                        expert=str(shadow["expert"]),
+                        feedback_scale=float(shadow["feedback_scale"]),
+                        pressure=float(shadow["pressure"]),
+                        eviction_episode_generation=int(
+                            shadow["eviction_episode_generation"]
+                        ),
+                        source="resident_shadow",
+                    )
+            elif access_role == PACE_ACCESS_SCATTER_HIT:
+                self._shadows.censor(
+                    pending_access.logical_content_id,
+                    reason="scatter_hit",
+                )
+            else:
+                self._shadows.censor(
+                    pending_access.logical_content_id,
+                    reason="unknown",
                 )
             self._observe_pressure(
                 feedback.event_seq,
@@ -2592,7 +2653,7 @@ class GhostPACEPolicy:
                     "source_count": commit.source_count,
                 }
             )
-        utility_commits = self._prefix_utility.finish(
+        utility_commits = self._prefix_frequency.finish(
             generation,
             commit_allowed=commit_allowed,
             step=event_seq,
@@ -2642,7 +2703,7 @@ def create_policy(
             )
         if policy_name in {"pace", "ghost-pace", PACE_POLICY_ID}:
             raise ReplayError(
-                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v9"
+                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v10"
             )
         else:
             raise ReplayError("feedback_ledger is supported only by Ghost-PACE")
@@ -2685,6 +2746,7 @@ def create_policy(
         "ghost-pace.v6",
         "ghost-pace.v7",
         "ghost-pace.v8",
+        "ghost-pace.v9",
     }:
         raise ReplayError(
             f"{policy_name} is historical read-only and cannot be constructed"
