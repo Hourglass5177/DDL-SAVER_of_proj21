@@ -263,6 +263,20 @@ Fast继续线为：增长对话及任一单点不低于LRU `-0.25 pp`；校准�
 decision P95不得超过同窗口LRU control `3x`。任一门失败只做一次结果归因并停止该候选，不扫参数、
 seed/rate/capacity，不运行heldout、原生A/B、goodput或容量搜索。
 
+本轮现已完成并判定 **Candidate Go**。在clean `c1238231`、WSL2、CPU0、`PYTHONHASHSEED=0`上，
+8点按固定顺序各重跑一次LRU/headroom，再用完全相同输入各运行候选一次；无自动重试。7个旧适应性
+点的trace SHA、LRU完整状态与指标逐字段复现，calibration也复现LRU连续prefix为0。8点LRU合计为
+`609,984 / 1,557,248 = 39.170639%`，候选为`771,744 / 49.558195%`，增加
+`161,760 tokens / +10.387555 pp`。
+
+唯一旧负点增长对话由`-2,512 / -2.303404 pp`修复为与LRU逐字一致：421次decision全部因Ghost
+证据不足硬退回LRU；高压稳定、calibration、渐变和RAG仍分别保留v1增益的
+`97.08% / 95.00% / 96.43% / 92.59%`，两个Agent点均为正。fallback总数为0，状态表均有界。
+calibration冻结外部成本代理相对LRU逻辑净增`2.119182 s`，candidate/comparable-LRU完整decision
+P95为`1.076046x`，全部预登记门通过。该结果仍是synthetic identity逻辑回放与外部成本代理，不是
+原生上下文、吞吐、goodput或延迟证据。完整报告见
+[Ghost证据门控接管Candidate Fast](analysis/2026-08-06-ghost-chain-survival-evidence-gated-takeover.md)。
+
 ### 已完成的workload前置审计
 
 生存排序、window-local SIEVE、single-victim incoming admission、局部后代叶、已闭合链transition和
@@ -479,7 +493,7 @@ v3使用同access、geometry、455块bounded模式、CPU 0、成本画像和模�
 compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46项manifest SHA为
 `e64eeb2d695665c346144d0cc71e703542ed9441829afe0649c3a889847d3bc7`。
 
-### 下一步
+### 历史执行入口（均已完成，不再执行）
 
 Measurement Fast已经完成：bundle/baseline authority、物理连续prefix纯reducer、12篇本地原始论文
 SHA索引、6维纯ranker、analysis-only事务replay adapter以及authority-bound单次Signal运行器/固定
@@ -569,6 +583,17 @@ Fast继续门为：连续prefix整体至少`+0.50 pp`、高压力至少`+1.00 pp
 - 把逻辑回放、成本代理、connectivity或diagnostic写成原生GPU/TTFT/E2E/goodput收益；
 - 删除未完成摘要/SHA闭合或仍是唯一权威的工件；
 - 身份、trace、tokenizer、geometry、容量、成本或公平A/B条件不一致。
+
+### 下一步与停止条件
+
+当前没有已授权的性能run。`ghost-chain-survival-evidence-gated-takeover.v1`已通过8点逻辑Fast，下一
+唯一任务应在用户书面Go后选择一个最短Candidate验证：优先一次独立heldout适应性suite检查泛化，
+或直接建立公平原生高压固定点，测量有效上下文扩展倍数与吞吐；二者不得同时展开。已有8点LRU、
+trace、quality和成本画像不再重跑。
+
+heldout若任一点低于LRU `-0.25 pp`、汇总不为正或两个Agent类场景不再为正，立即停止候选；原生
+固定点若输出正确性失败、物理连续prefix不增、有效上下文扩展或吞吐无正收益，也立即停止。没有新
+Go前不运行heldout、原生A/B、goodput、容量搜索、参数矩阵或完整消融。
 
 ## 2. Git与实验基线
 

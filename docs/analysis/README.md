@@ -24,12 +24,13 @@ scenario转移却达`93.87%`，显示trace编排混淆。下一改革若继续�
 49,381次决策中`non_lru_count=0`，命中严格不变；既有multi-tier证据又显示online/LRU物理结果相同且
 没有SSD有价值块竞争。最后full-resident Belady未来oracle扫描全部455块也只比LRU高
 `54,832 tokens / +2.788900 pp`、减少6.88% LRU miss tokens，证明当前trace不存在较大策略收益空间。
-紧凑`headroom-audit`现已复现冻结结果，并自动报告实际容量压力及首缺口反馈密度：49,381次LRU淘汰
-虽全部发生在occupancy pressure 1.0，13,219次回访却只有104次影响连续prefix。当前策略层停止，
-等待sql侧新workload/trace先提供更大的oracle空间和更密集的可行动反馈。远端sql默认RAG经新增
-LMCache薄适配首次筛选后，full oracle相对LRU已有`+82.4855 pp`连续prefix，证明高headroom负载可行；
-但bounded 64只有`+3.125 pp`且7,801次LRU淘汰仅15个首缺口反馈，仍缺多租户A→B→A漂移，尚不授权
-新策略Fast。
+紧凑`headroom-audit`复现了冻结结果，并自动报告实际容量压力及首缺口反馈密度：49,381次LRU淘汰
+虽全部发生在occupancy pressure 1.0，13,219次回访却只有104次影响连续prefix。随后本分支已独立完成
+`policy-workload.v1`的8点适应性suite，并在高压力、高headroom负载上证明Ghost chain在线结构可行动。
+无证据门控v1因增长对话单点`-2.303404 pp`而No-Go；独立修复候选
+`ghost-chain-survival-evidence-gated-takeover.v1`在clean `c1238231`上通过8点Fast：相对LRU连续prefix
+`+161,760 tokens / +10.387555 pp`，八点全部非负，calibration逻辑净代理`+2.119182 s`。当前为
+Candidate Go，但尚未授权heldout或原生有效上下文/吞吐A/B。
 
 ## 当前详细报告
 
@@ -51,6 +52,8 @@ LMCache薄适配首次筛选后，full oracle相对LRU已有`+82.4855 pp`连续p
 | [Ghost-PACE v6–v12改革、实现与审计](2026-08-05-ghost-pace-v6-policy-reform-audit.md) | 调用链/状态所有权、历史方案、前沿研究、v6–v12实现/Fast、D137–D188及路线终止 | v12连续prefix与LRU相同且净代理为负；整条渐进路线终止，转入结构改革审计 |
 | [第一次策略层优化尝试复盘：Ghost-PACE v1–v12](2026-08-05-ghost-pace-v1-v12-retrospective.md) | 十二版演进、指标重心、失败根因、工程收获、数据/测试缺陷和下一阶段结构改革合同 | 阶段终结报告；不授权v13、repeat、heldout或原生实验 |
 | [Ghost-PACE之后的策略结构改革](2026-08-05-policy-structural-reform-audit-and-plan.md) | KPI链、结构固定点、transition/cache-class、multi-tier及全局oracle上界 | 当前trace连full oracle也缺大收益空间；等待新workload/trace headroom，未接生产、heldout或原生A/B |
+| [Ghost chain Fast与适应性套件审计](2026-08-06-ghost-chain-survival-fast-and-adaptability.md) | 新8点workload、calibration净值、7点适应性结果和增长对话失败归因 | v1汇总显著为正但增长对话`-2.303404 pp`，按guardrail No-Go |
+| [Ghost证据门控接管Candidate Fast](2026-08-06-ghost-chain-survival-evidence-gated-takeover.md) | 8点顺序LRU重测、事务Ghost证据门控、修复候选结果与成本门 | 八点全部非负且汇总`+10.387555 pp`，Candidate Go；尚非原生上下文或吞吐证据 |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则
