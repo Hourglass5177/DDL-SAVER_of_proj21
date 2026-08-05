@@ -119,6 +119,12 @@ decision total-wall P95不超过LRU `3x`、状态有界、无未来信息和`O(w
 实现/正确性和正确性通过后的一次candidate fixed point；不授权repeat、heldout、原生A/B、
 goodput、容量或矩阵。
 
+v11实现checkpoint `a81879cc2d7ee3d1ef929a589b6544e45a57e2a4`已推送；云端clean detached
+worktree的两份PACE聚焦测试为`32 passed, 45 deselected`。静态审查另发现生产侧最初使用content
+首次见到的位置，而回放使用当前请求位置；同content跨请求换位会误触发整链order abort，现已改为
+当前请求内位置并由聚焦测试闭合。定向policy replay总合同随后只因旧`compiled utility`错误文本
+期望失败（D177）；当前仅授权修该测试并按原命令重跑一次，尚未运行canonical candidate。
+
 v9证明请求链时钟修复后prefix utility不再静默退化：`prefix_utility`实际选择8,546次，覆盖全部
 phase与场景，49,374个与LRU共有的decision中18,476个victim不同；但除`multi_tenant`外所有最终
 命中与LRU相同，而`multi_tenant`普通/连续反而`-512/-2,624`。v10不再调时钟、权重、utility常数

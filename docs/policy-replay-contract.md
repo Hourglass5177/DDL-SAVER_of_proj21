@@ -5,7 +5,7 @@
 吞吐或有效上下文扩展。
 
 当前版本只覆盖CPU replacement。SSD backing/load/prefetch和W-TinyLFU admission不在v1
-实现范围；当前producer为`ghost-pace.v10`，只在同一当前窗口混合两个完整victim proposal，
+实现范围；当前producer为`ghost-pace.v11`，只在同一当前窗口混合两个完整victim proposal，
 不等于通用expert-policy mixer。`ghost-pace.v1`至`ghost-pace.v9`仅作为既有只读工件身份，当前factory必须拒绝
 重建。
 
@@ -178,18 +178,21 @@ resource-skipped不产生resident、命中或正反馈。
 
 所有结果必须携带mode，禁止跨mode合并统计。
 
-`ghost-pace.v10`在上述bounded合同内让`recency`按LRU顺序、`prefix_frequency`按最低已提交绝对
-prefix频度tier和LRU tie-break分别产生完整方案。准确算法名是“Ghost引导的负熵正则乘法权重更新”：
+`ghost-pace.v11`在上述bounded合同内让`recency`按LRU顺序、`marginal_prefix_coverage`按最低已
+提交的连续prefix support tier和LRU tie-break分别产生完整方案。完整ready结果在opaque chain中
+暂存，clean finish后第`i`个leading prefix hit才获得已发生的`L-i`边际覆盖；当前链证据、纯
+`token_start`、request ID和未来长度均不可见。准确算法名是“Ghost引导的负熵正则乘法权重更新”：
 两个pressure bank均从`0.5/0.5`中性先验开始；`effective_pressure<=0.20`硬选择recency，更高压力
 由双专家fast/slow权重通过确定性weighted-fair调度控制方案频率。权重只通过成功eviction后的
 延迟双侧相对loss事务更新，不宣称完整FTRL-Proximal或bandit regret保证。它可以维护有界
-prefix-frequency摘要、Ghost和resident shadow registry，但选择阶段只能读取当前候选窗口；
+coverage摘要、Ghost和resident shadow registry，但选择阶段只能读取当前候选窗口；
 phase/scenario/pressure_class分析标签和oracle sidecar永远不可见。失败、fallback或未发生逻辑
 删除的feedback必须清除proposal且不得登记Ghost/shadow。
-逻辑`on_access`只表示需求到达，不足以消费Ghost或学习frequency；只有事件与content逐项匹配的
+逻辑`on_access`只表示需求到达，不足以消费Ghost或学习coverage；只有事件与content逐项匹配的
 后续成功`logical_hit`或`logical_inserted`反馈才对应生产ready边界，并把访问角色与Ghost credit
-暂存到opaque chain。prefix frequency与权重都直到请求结束的`finish_chain`才可提交；失败insert
-保持Ghost、不产生frequency或热点历史。
+暂存到opaque chain。marginal prefix coverage与权重都直到请求结束的`finish_chain`才可提交；
+失败insert保持Ghost、不产生coverage或热点历史。`ghost-pace.v10`及更早identity只读，不得由当前
+源码重建后冒充历史工件。
 生产PACE在固定物理窗口内按native content对可见KV group分组、按逻辑块评分一次，并仍精确释放
 请求的物理victim数；Ghost同样按逻辑content只登记/消费一次。逻辑access stream只保存逻辑
 resident顺序，没有生产物理group的真实LRU交错和安全过滤顺序；因此`kv_group_count=1`时bounded
@@ -217,28 +220,28 @@ selected expert产生`decay` loss，shadow的`prefix_hit`给alternative expert�
 `false/scatter`只作复用审计，`unknown`消费记录并使整链不可提交。两专家chain loss减去共同
 baseline，相同loss不改变相对权重。失败/resource-skipped/partial apply不登记反馈，失败ready不
 消费或学习。
-访问角色按generation写入最多65,536项的prefix-frequency tracker事务；pending chain和pending
-result全局各hard cap 4096。clean finish才把真实`prefix_hit`作为4-bit绝对频度提交到content，
-`scatter_hit/unknown`贡献0，rollback、unknown、cap/order异常整链丢弃。频度按64个opaque
-request-chain generation惰性衰减，输出`[0,15]`tier；
+访问角色按generation写入最多65,536项的marginal-prefix-coverage tracker事务；pending chain和
+pending result全局各hard cap 4096。clean finish才按leading continuous prefix长度`L`给第`i`个
+真实`prefix_hit`提交`L-i` support；`scatter_hit/unknown`贡献0，rollback、unknown、cap/order异常
+整链丢弃。support mass按64个opaque request-chain generation惰性衰减，输出`[0,15]`tier；
 时钟只在请求终结边界取finished generation单调最大值；stage不推进时钟或暴露当前请求证据，
-重复/乱序finish不按次数推进，失败finish只推进代际不提交frequency。event step继续校验调度单调性
-和计算Ghost年龄，但不再决定frequency epoch；查询和暂存摊销`O(1)`，
+重复/乱序finish不按次数推进，失败finish只推进代际不提交coverage。event step继续校验调度单调性
+和计算Ghost年龄，但不再决定coverage epoch；查询和暂存摊销`O(1)`，
 finish为`O(该请求结果数)`。true只在驱逐与结束仍处于同一已观测高压episode时进入fast，同时始终可进slow；跨episode true
 只进slow。unknown、不完整、rollback和cap/order异常整链abort。episode只由
 `effective_pressure > 0.20`的在线低/高切换产生，不读取分析标签；切换只标记目标regime fast
 bank，在干净finish时重置一次并保留slow memory。
 v2–v6的`reuse/frontier` history、compiled protection和scalar ranking不属于当前producer；不能
-从raw token位置重算后送回v10，也不能用历史字段替代prefix-frequency tier。
+从raw token位置重算后送回v11，也不能用历史字段替代marginal-prefix-coverage tier。
 上述公式版本必须写入policy config和native pre-decision state；当前scoring contract固定为
-`pace.causal-prefix-frequency-bilateral-loss-two-proposal.v10`，compiled-state contract固定为
-`pace.compiled-prefix-frequency-chain-clock-tier.v6`。frequency tier范围为`[0,15]`，17个pressure bin的
+`pace.causal-marginal-prefix-coverage-bilateral-loss-two-proposal.v11`，compiled-state contract固定为
+`pace.compiled-marginal-prefix-coverage-chain-clock-tier.v7`。coverage tier范围为`[0,15]`，17个pressure bin的
 双专家整数权重总和为256；常见单group、单victim路径一次min-scan且不构造wrapper/bucket/set，
-通用路径只用固定16个frequency桶，总复杂度保持`O(window)`。reference reproduction必须核对生产
-实际捕获的frequency tier、group geometry和captured learner weights；任一缺失、陈旧或不闭合都
+通用路径只用固定16个coverage桶，总复杂度保持`O(window)`。reference reproduction必须核对生产
+实际捕获的coverage tier、group geometry和captured learner weights；任一缺失、陈旧或不闭合都
 fail closed，不得从raw protection字段推导替代值。
 `trace-role=diagnostic`可选生成完整candidate table，且必须逐项覆盖当前有界窗口：两套1-based
-expert rank、一个frequency tier、两套proposal membership、selected、selected expert和精确责任。
+expert rank、一个coverage tier、两套proposal membership、selected、selected expert和精确责任。
 此前最近一次真正应用到learner的Prefix-Break反馈单独记录为decision-level
 `last_applied_prefix_break_feedback`；candidate row不携带反馈字段，避免暗示当前victim已经有
 未来recall。可选`diagnostic_event_seq`只允许在diagnostic role下选择一个非负event；该event
@@ -246,7 +249,7 @@ expert rank、一个frequency tier、两套proposal membership、selected、sele
 不生成完整表。
 
 Ghost-PACE v4曾有默认关闭、独立于candidate table的最小feedback ledger，现只作为冻结历史
-证据保留。当前v10 factory明确拒绝`feedback_ledger=true`，也不得用当前源码重建v4后生成新账本。
+证据保留。当前v11 factory明确拒绝`feedback_ledger=true`，也不得用当前源码重建v4后生成新账本。
 冻结v4 direct replay当时只有同时把policy与`ReplayConfig.feedback_ledger`设为`true`才可生成；
 两侧配置必须严格相等。
 policy在一次真实匹配Ghost recall后最多暂存一行，replay在每次`on_feedback`返回后立即drain到
@@ -445,9 +448,9 @@ SHA。每个selected key必须有唯一且按index连续的逐key`policy_evictio
 前缀、selected/proposed与candidate集合都要交叉闭合。`reference-replay`必须重新读取
 access和raw事件物化同一snapshot并逐字比对，不能只凭手写snapshot返回成功。
 
-PACE native candidate保留外层`PolicySignals`作输入审计，但当前v10只消费捕获时写入的
-`pace_prefix_frequency_tier`、current compiled contract、LRU recency与逻辑group geometry；reference
-不得从`token_start/reuse/dependent`重建utility。captured tier→weights→victim任一不闭合都
+PACE native candidate保留外层`PolicySignals`作输入审计，但当前v11只消费捕获时写入的
+`pace_marginal_prefix_coverage_tier`、current compiled contract、LRU recency与逻辑group geometry；
+reference不得从`token_start/reuse/dependent`重建coverage。captured tier→weights→victim任一不闭合都
 fail closed。comparison工件只接受完整legacy、current或source-explicit形状，禁止把新
 `trace_role`、heldout authority或continuous headroom字段拼到旧shape上获得资格。
 

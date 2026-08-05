@@ -1249,3 +1249,4 @@ wall只作次级指标/`3x` guardrail。Release才补完整门禁与必要原生
 | D174 | 两份稳定policy合同仍公开写v9 identity、prefix utility和单侧Ghost事务，已与v10源码/current-status不一致 | 本轮仅文档修正为v10 frequency、terminal bilateral loss；不改源码 |
 | D175 | feature-audit JSON的`oracle_label`文字误写成“generation gap times suffix”，而`primary_cost`及字段实际声明为`suffix / gap`；且本次一次性只读脚本未形成可复跑仓库命令 | 工件降级为路线筛选证据，不作Candidate/Release资格；不为修文字重复扫描1 GB trace，后续正式driver必须版本化公式与命令 |
 | D176 | canonical合成trace令position/past-suffix/旧chain-value在一跳oracle上100%并列，无法区分结构先验和真实预测 | 禁止把纯position结果写成算法收益；v11只采用真实已完成prefix support，Fast通过前不得看heldout |
+| D177 | v11定向policy replay合同测试仍断言旧的`compiled utility`错误文本 | 实现已按current contract fail closed为`compiled coverage`；只修测试期望并重跑原失败命令一次，不放宽字段或异常条件 |

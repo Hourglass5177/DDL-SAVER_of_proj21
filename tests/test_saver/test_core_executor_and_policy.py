@@ -842,10 +842,10 @@ def test_pace_incremental_lookup_does_not_compile_v6_frontier_state():
 @pytest.mark.parametrize(
     "defect",
     [
-        "missing_frequency_tier",
+        "missing_coverage_tier",
         "legacy_recency",
         "invalid_compiled_only",
-        "invalid_frequency_tier",
+        "invalid_coverage_tier",
         "malformed_geometry",
     ],
 )
@@ -866,7 +866,7 @@ def test_pace_v11_coverage_defects_fail_closed_at_all_pressures(pressure, defect
         "pace_compiled_only": True,
         "pace_marginal_prefix_coverage_tier": 7,
     }
-    if defect == "missing_frequency_tier":
+    if defect == "missing_coverage_tier":
         metadata["pace_compiled_contract"] = PACE_COMPILED_STATE_CONTRACT
         metadata["pace_compiled_only"] = True
     elif defect == "legacy_recency":
@@ -881,7 +881,7 @@ def test_pace_v11_coverage_defects_fail_closed_at_all_pressures(pressure, defect
         )
         if defect == "invalid_compiled_only":
             metadata["pace_compiled_only"] = False
-        elif defect == "invalid_frequency_tier":
+        elif defect == "invalid_coverage_tier":
             metadata["pace_marginal_prefix_coverage_tier"] = 16
         else:
             metadata["expected_kv_groups"] = True

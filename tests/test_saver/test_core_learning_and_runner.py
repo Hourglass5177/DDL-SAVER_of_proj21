@@ -1416,7 +1416,7 @@ def test_policy_replay_v1_contract_is_deterministic_isolated_and_fail_closed(
         forged_candidate["resident_rows"][1]["signals"][field] = forged_value
         with pytest.raises(
             ContractError,
-            match="compiled utility candidate state is invalid",
+            match="compiled coverage candidate state is invalid",
         ):
             _reproduce_current_decision(forged_candidate)
     grouped_native_pace = copy.deepcopy(native_pace_decision)
