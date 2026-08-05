@@ -28,6 +28,7 @@ candidate-local在线排序器的只读入口审计；纯LRU、bounded Belady和
 | [Ghost-PACE v2 Fast与Frontier修复审计](2026-08-05-ghost-pace-v2-fast-and-frontier-repair.md) | v2 canonical No-Go、action cost与环境身份、请求级根因、D75–D86和v3单点Go | v2连续prefix`-992`且净节省低LRU `5.039932s`；只授权长上下文frontier尺度修复 |
 | [Ghost-PACE v3/v4/v5 Fast与链价值审计](2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md) | v3/v4/v5 canonical No-Go、D87–D136、冻结LRU继承、Prefix-Break、feedback ledger、PCCL实现/裁决及v6责任混合设计入口 | v5连续prefix低于LRU且净节省双败；v6仅设计审计，未运行heldout/native A/B |
 | [Ghost-PACE v6–v12改革、实现与审计](2026-08-05-ghost-pace-v6-policy-reform-audit.md) | 调用链/状态所有权、历史方案、前沿研究、v6–v12实现/Fast、D137–D188及路线终止 | v12连续prefix与LRU相同且净代理为负；整条渐进路线终止，转入结构改革审计 |
+| [第一次策略层优化尝试复盘：Ghost-PACE v1–v12](2026-08-05-ghost-pace-v1-v12-retrospective.md) | 十二版演进、指标重心、失败根因、工程收获、数据/测试缺陷和下一阶段结构改革合同 | 阶段终结报告；不授权v13、repeat、heldout或原生实验 |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则
