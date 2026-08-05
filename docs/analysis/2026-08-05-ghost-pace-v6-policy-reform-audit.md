@@ -1,14 +1,18 @@
-# Ghost-PACE v6策略改革、实现与Fast审计
+# Ghost-PACE v6–v12策略改革、实现与Fast审计
 
-> 日期：2026-08-05。实现起点为`gzy@525b9542aa5da4862f1458ae3c13bb6b70703fdc`，
-> clean源码checkpoint为`0b12bd6e2a14b6b2ee117f9a87fffa34206a11fa`。本文前半保留实现前
-> 审计与预登记，后半记录聚焦正确性、两段式target和唯一canonical calibration Fast。
+> 日期：2026-08-05。v6实现起点为`gzy@525b9542aa5da4862f1458ae3c13bb6b70703fdc`、clean
+> checkpoint为`0b12bd6e2a14b6b2ee117f9a87fffa34206a11fa`；最终v12 clean checkpoint为
+> `b9ed45b3e85df87fc10fc140acb9a01cbe999a58`。本文按时间保留v6–v12审计、实现和唯一固定点裁决。
 > 纯LRU、Belady和cost全部继承冻结authority，没有重跑；没有Candidate repeat、heldout、
 > 原生A/B、goodput、容量搜索或完整矩阵。
 
 ## 1. 结论先行
 
-预登记的双专家真实责任混合已完成实现和最便宜全量证伪，结论为 **Fast No-Go**。
+最终裁决是：v12普通与连续prefix均与LRU逐字相同，冻结净代理为`-2.791262 s`，因此v12及
+整条Ghost-PACE渐进路线 **Fast No-Go**；禁止v13式修补，转入结构级candidate-local排序审计。
+详细最终证据见第24节。
+
+本报告最初预登记的v6双专家真实责任混合也已完成实现和最便宜全量证伪，结论为 **Fast No-Go**。
 两段式target成功修复了`trace-00202`的局部错杀，但全局连续prefix相对冻结LRU只增加
 `1,312 tokens / +0.066732 pp`，低于`+0.25 pp`门；净节省仅`+1.854228 s`，低LRU
 `14.919809 s`。total-wall P95为LRU的`1.180624x`、fallback为0，所以不是3x速度
@@ -1358,7 +1362,8 @@ post-break召回，不等价于滚动resident演化或continuous tokens；全部
 | D184 | 一次机械测试名替换把14个`def test_...`前缀暂时破坏为`def 1v12_...` | 本地`compileall`在任何pytest/性能运行前捕获并修复；没有形成false pass、工件或性能结论。后续版本迁移只用目标patch并先做语法检查 |
 | D185 | v11测试fixture残留旧字段、旧事件序号和旧role-driven专家分歧 | 首轮失败还包括生产fixture多提交一代、`tiers`硬编码、旧victim/meta断言；长回放合同又曾依赖v11 role信号制造分歧。fixture已改为v12 `clocks`、精确generation闭合、提交后探针及“历史锚被新请求刷新”的因果分歧；最终聚焦`32 passed, 45 deselected`，总回放合同`1 passed` |
 | D186 | 使用`rsync -aR`向root创建的隔离云端worktree传3个文件时保留了本地owner，导致worktree顶层变为`coder`而`.git`仍属root | Git按dubious ownership拒绝，暂停前的最终复测未启动。源码/测试SHA与本地逐字核对后，仅用单命令`git -c safe.directory=<隔离路径>`审计；未写全局配置、未改云端脏主仓库。后续传输禁止保留owner，项目Python也始终用绝对Conda路径 |
-| D187 | 云端重启后`/root/autodl-tmp`旧calibration工件出现“元数据可见、内容/目录块读取不返回” | v11 manifest可`stat`为3814 bytes，但`head`/SCP停在首字节；旧calibration目录读取和`lsblk`也不返回。XFS仍rw且约25 GiB可用，RAID1为`[UU]`，容器无权读取kernel buffer；这不足以诊断根因，也不能证明文件损坏。v12 clean bundle/worktree已闭合，但候选运行数保持0。本地无同SHA副本，不重生成不同authority、不重跑LRU、不把N/A裁成No-Go；等待平台恢复或取得逐字同SHA只读副本 |
+| D187 | 云端重启后`/root/autodl-tmp`旧calibration工件出现“元数据可见、内容/目录块读取不返回” | v11 manifest可`stat`为3814 bytes，但`head`/SCP一度停在首字节；旧calibration目录读取和`lsblk`也不返回。XFS仍rw且约25 GiB可用，RAID1为`[UU]`，容器无权读取kernel buffer，故不能诊断根因或声称文件损坏。读取恢复后，access/manifest/LRU authority三个完整SHA先闭合，唯一candidate和source-first analyzer均exit 0；没有重生成authority。之后optional route-count读取又间歇停滞，降级为N/A，不影响主门裁决 |
+| D188 | preflight用`grep -F "[e]xperiments.policy_replay replay"`检查活动进程 | `-F`令常用的`[e]`自排除技巧失效，命令匹配自身并错误输出`ACTIVE_REPLAY`；它在任何output dir创建或candidate启动前exit 3。改为按`comm`限定Python并用正则`[.]`排除探针文本，随后只启动一次candidate。运行数没有增加 |
 
 ### 23.4 推荐v12：事务化链锚时钟
 
@@ -1395,3 +1400,54 @@ Candidate重复candidate一次；Candidate再次同时提高两项主指标后�
 本路线新增总停止条件：v12是链锚/Ghost-PACE渐进改革的最后一次廉价证伪。唯一Fast任一主门失败
 即终止该路线，不做v13式信号、horizon、权重或成本微修补；后续只允许另行审计并书面Go的策略
 结构级改革。
+
+## 24. v12唯一Fast裁决与结构改革入口
+
+### 24.1 固定身份与工件
+
+v12在clean `b9ed45b3e85df87fc10fc140acb9a01cbe999a58`、CPU 0、`PYTHONHASHSEED=0`上只运行
+一次candidate。输入继续是480×4096、suffix128/output32、455块、
+`logical_production_bounded`：access/manifest SHA分别为`422ace7f...a688b`与
+`330274b4...fba8`。LRU只读authority SHA为`97d063b6...33f8`；LRU/Belady/cost运行数均为0。
+
+工件位于`/root/autodl-tmp/ghost-pace-v12-fast-b9ed45b/`。decision、summary、run manifest、
+no-cost evaluation、Fast adjudication SHA依次为`773fa32d...8475`、`00cbb1b4...887b`、
+`b1ed23d8...6b9a`、`a48a12ec...eb88`、`7b06d2de...5614`；五文件manifest自身SHA为
+`983e7e0e...51b1`。replay与source-first analyzer均exit 0，fallback为0，repository clean。
+首次candidate没有expected semantic SHA，故`semantic_stable=false`；双主门已经失败，不能为补
+该资格repeat。`decision_cpu_ns`仍是`perf_counter_ns`墙钟elapsed，不是进程CPU time。
+
+### 24.2 结果与停止裁决
+
+| 指标 | 冻结LRU | v12 chain anchor | 差值/倍率 |
+|---|---:|---:|---:|
+| ordinary hit tokens | `1,168,704` | `1,168,704` | `0` |
+| continuous-prefix tokens | `1,168,704` | `1,168,704` | `0 / +0.000000 pp` |
+| decision select elapsed sum | `0.536348 s` | `6.562159 s` | `12.234889x` |
+| decision total-wall sum | `55.131961 s` | `74.697260 s` | `+19.565298 s / 1.354881x` |
+| decision total-wall P95 | `1.295734 ms` | `1.935526 ms` | `1.493768x`，guardrail通过 |
+| fallback | `0` | `0` | 通过 |
+| 冻结外部成本净节省代理 | `16.774036 s` | `-2.791262 s` | `-19.565298 s` |
+
+continuous主门要求至少`+0.25 pp`，实际为0；净节省又严格低于LRU，两门均失败。v12据此为
+**Fast No-Go**。没有Candidate repeat、heldout、native A/B、goodput、容量或矩阵。逻辑结果不能
+冒充有效上下文扩展或吞吐，但已足以证伪本次replacement微改革。
+
+最终解释不再是“信号没路由”或“速度超过3x”：P95 guardrail通过，普通与连续命中却都没有增加，
+同时多出`19.565298 s`总墙钟。只读AUC `0.806`没有穿越factual-victim、survivor和滚动resident
+反事实缺口；它再次证明一跳标签不能代替闭环缓存演化。按预登记停止条件，v1–v12全部冻结，禁止
+`ghost-pace.v13`、horizon/权重/Ghost常数微调或旧信号复活。
+
+### 24.3 下一条结构路线的审计合同
+
+下一路线不再在LRU与单一手工proposal之间整计划轮转。只读入口审计先评估一个固定维度
+candidate-local rank aggregation/pairwise ranker：LRU只作低压保险；高压在当前64块窗口内用
+`d<=8`个已完成、因果可见的时序/生存/scan-churn/pressure特征逐候选评分，并由terminal
+first-break Ghost与retained-prefix-hit成对反馈事务更新负熵正则乘法权重。选择预算固定为
+`O(window*d)`单扫；状态、pending反馈和临时空间全部有硬上限。
+
+这只是结构审计入口，不是实现Go。必须先用冻结calibration工件证明：组合信号在滚动resident闭环
+中相对LRU有跨phase/scenario的连续prefix headroom，不依赖静态token position、request/tenant ID、
+phase/scenario、窗口外resident或未来标签，并且首缺口正例足够支持更新。若仍只有一跳AUC、稀疏
+104正例或与LRU共线的排序，路线在实现前No-Go。通过后才另立非`ghost-pace.v13`身份、合同、聚焦
+测试和唯一Fast；SSD、payload、allocator、ref、promotion、异步数据面和vLLM源码继续不动。

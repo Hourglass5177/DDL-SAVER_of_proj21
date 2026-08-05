@@ -121,29 +121,33 @@
   `[0,2^63-1]`精确时钟而非放宽测试。隔离云端worktree最终PACE聚焦为
   `32 passed, 45 deselected`，总回放合同为`1 passed`，`compileall`和`git diff --check`通过。
   测试迁移暴露的旧generation、`tiers`字段、旧victim断言、v11 role分歧依赖及隔离worktree
-  owner传输问题已记为D183–D186；尚未运行v12 canonical Fast、heldout或原生A/B，也未重跑
-  LRU/Belady/cost。
+  owner传输问题已记为D183–D186。
 - v12已形成并推送clean checkpoint
   `b9ed45b3e85df87fc10fc140acb9a01cbe999a58`，并经完整Git bundle SHA
   `ab3e57f5...a46996`传到云端，创建clean隔离worktree
-  `/root/autodl-tmp/proj21-v12-fast-b9ed45b`。候选运行数仍为0：云端重启后旧v11 run manifest
-  元数据可见，但文件内容、SCP及旧calibration目录读取均在首字节/目录块停滞；XFS仍为rw、
-  约25 GiB可用，RAID1报告`[UU]`，容器无权读取kernel buffer。本地没有同SHA access/cost副本，
-  因此没有重生成、替换或伪造冻结authority。该基准基础设施缺陷记为D187。
+  `/root/autodl-tmp/proj21-v12-fast-b9ed45b`。云端重启后旧工件一度出现元数据可见但内容/目录
+  读取停滞；恢复后先闭合access、manifest和LRU authority三个完整SHA才运行，未重生成或替换
+  authority。该暂态基础设施缺陷及错误进程探针记为D187/D188。
+- v12唯一canonical Fast已经完成。相对冻结LRU，普通与连续prefix均逐字相同：
+  `1,168,704 / 59.443359375%`，连续增益`0 / +0.000000 pp`。candidate select/total-wall总和为
+  `6.562159/74.697260 s`，total-wall P95为`1.935526 ms / LRU 1.493768x`，fallback 0；在命中
+  相同的冻结外部成本代理下，净节省为`-2.791262 s`，低LRU `19.565298 s`。双主门均失败，故
+  v12及整条Ghost-PACE渐进微改革路线冻结为Fast No-Go；不repeat、不做v13、不进heldout、原生
+  A/B、goodput、容量或矩阵，LRU/Belady/cost运行数均为0。
 
 ### 当前唯一任务
 
-v12实现、聚焦正确性和clean checkpoint已经闭合。当前唯一任务是**恢复冻结canonical
-access/cost工件的只读可用性后，只运行一次Fast证伪`ghost-pace.v12`**。完整请求clean finish后，
-每个内容只保存自身及最近4个已观测上游内容的有界关系；候选取自身与锚的最大精确完成时钟，
-淘汰最旧者并以LRU稳定tie。
-当前pending请求、纯position、request/tenant ID、phase/scenario和未来标签均不可见；64块LRU
-窗口、`O(window)`和全部状态上限保持不变。
+v12已No-Go且禁止增量修补。当前唯一任务是**审计并设计新的结构级candidate-local在线排序器**，
+不再以“LRU proposal与一个手工proposal二选一”为主体。先从既有冻结工件只读验证：固定维度的
+LRU、已完成链时序、prefix生存价值、scan/churn与压力特征，在滚动resident演化中是否存在足以
+同时提高连续prefix与净节省的组合headroom；没有闭环证据就不实现。
 
-低压继续硬LRU，高压继续由现有recency与链锚两proposal、Ghost双侧事务反馈、fast/slow压力记忆
-以及“Ghost引导的负熵正则乘法权重更新”在线选择，保留高压下适应性而不宣称完整
-FTRL-Proximal。最终目标顺序仍是有效上下文扩展倍数、吞吐、连续prefix命中，再是延迟；逻辑
-回放只作最低成本证伪。
+推荐结构保留低压LRU保险和“Ghost引导的负熵正则乘法权重更新”核心思想，但高压改为对当前64块
+窗口内每个候选做固定维度的在线rank aggregation/pairwise ranking，而不是在两个完整方案间轮转。
+训练只用terminal first-break Ghost与retained-prefix-hit的因果成对反馈，整链事务提交；pending
+请求、request/tenant ID、phase/scenario、静态位置和未来标签仍不可见。复杂度预算为固定
+`d<=8`、单扫`O(window*d)`、窗口64、状态/反馈有硬上限；SSD、payload、allocator、ref、promotion、
+异步数据面和vLLM源码继续不动。新路线不得命名为`ghost-pace.v13`。
 
 ### 已冻结实现与环境证据
 
@@ -230,16 +234,15 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-本状态对v12 Fast书面Go：正确性和clean checkpoint已通过；先由平台恢复旧工件读取，或取得
-SHA逐字等于既有authority的只读副本，再只允许一次冻结canonical v12 candidate。纯
-LRU/Belady/cost继续引用既有authority、不重跑。不允许重建不同manifest、猜测reviewed geometry、
-更换trace或用相同参数代替相同SHA；不再增加source粗筛、seed、rate、horizon或诊断矩阵。
+本状态对**结构改革只读入口审计**书面Go：只读取冻结calibration access/LRU或v12 decision工件，
+先验证candidate-local特征组合在滚动闭环中是否有稳定、跨phase/scenario的连续prefix headroom，
+并估算`d<=8`单扫成本上界。不得调用policy生成新decision、不得看heldout、不得运行LRU/Belady/
+cost/native/goodput，也不得据一跳AUC直接实现。
 
-Fast仍需同时满足：continuous-prefix相对LRU至少`+0.25 pp`，且冻结外部成本下净节省严格高于
-LRU；fallback必须为0、decision total-wall P95不超过LRU `3x`。任一主门失败立即No-Go，不
-repeat、不扫anchor horizon、不调MWU/Ghost/pressure常数，也不做v13式渐进修补；整条
-Ghost-PACE微改革路线到此终止并转向结构级策略改革。双门通过才允许Candidate repeat，
-Candidate再次通过后才可另行Go进入heldout，之后才谈原生有效上下文扩展和吞吐A/B。
+只有只读审计给出明确的候选级互补机制、非位置混淆、足量首缺口正例和预登记反例，才另写新
+identity、合同、复杂度预算与Fast Go。后续Fast仍须同时满足continuous-prefix至少比LRU
+`+0.25 pp`且冻结外部成本净节省严格高于LRU；P95 `<=3x`只作guardrail。逻辑通过后还需heldout与
+原生有效上下文扩展/吞吐另行Go，逻辑代理不得冒充最终目标。
 
 ### 立即停止条件
 
@@ -254,8 +257,12 @@ Candidate再次通过后才可另行Go进入heldout，之后才谈原生有效�
   chain/result、Ghost/shadow超过既有硬上限；
 - v12的链锚proposal未在固定点同时提高continuous-prefix和净节省，仍继续扫`0/8/16/32/64` horizon、
   调常数、做v13式渐进修补、repeat或提前进入heldout/native/goodput；
-- D187未恢复时重生成或替换canonical access/cost、猜测reviewed geometry、绕过冻结SHA，或把
-  unreadable/N/A写成v12 No-Go；
+- 复活v12、扫anchor horizon、调MWU/Ghost/pressure常数、做`ghost-pace.v13`、repeat或提前进入
+  heldout/native/goodput；
+- D187再次出现时重生成或替换canonical access/cost、猜测reviewed geometry、绕过冻结SHA，或把
+  unreadable/N/A写成策略结论；
+- 结构改革审计调用policy生成新decision、读取heldout、用静态token position/request/tenant ID/
+  phase/scenario/未来标签、扫描窗口外resident，或把一跳AUC冒充滚动收益；
 - v9改变v8候选集合、proposal、压力、Ghost责任或prefix-role含义，或需要request ID、
   phase/scenario、未来长度、窗口外victim状态；允许的唯一语义变化是utility改用opaque
   request-chain generation惰性衰减；
