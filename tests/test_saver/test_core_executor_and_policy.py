@@ -180,7 +180,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
         "expected_kv_groups",
         "pace_compiled_contract",
         "pace_compiled_only",
-        "pace_marginal_prefix_coverage_tier",
+        "pace_chain_anchor_recency_clock",
     }
     assert compact_meta["pace_compiled_only"] is True
     assert pace_coordinator.eviction_engine.stage_access_role(
@@ -234,7 +234,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
                         "last_access_step": 0,
                         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                         "pace_compiled_only": True,
-                        "pace_marginal_prefix_coverage_tier": 12,
+                        "pace_chain_anchor_recency_clock": 12,
                     },
                 ),
                 (
@@ -246,7 +246,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
                         "last_access_step": 1,
                         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                         "pace_compiled_only": True,
-                        "pace_marginal_prefix_coverage_tier": 1,
+                        "pace_chain_anchor_recency_clock": 1,
                     },
                 )
             ],
@@ -515,7 +515,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     assert fallback_saver.eviction_engine.ghosts.evicted_registry == {}
 
 
-def test_pace_v11_coverage_hot_path_is_strict_and_transactional():
+def test_ghost_pace_v12_anchor_hot_path_is_strict_and_transactional():
     coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="pace")
     prefix_key = b"p" * 32 + (0).to_bytes(4, "big")
     suffix_key = b"s" * 32 + (0).to_bytes(4, "big")
@@ -537,14 +537,16 @@ def test_pace_v11_coverage_hot_path_is_strict_and_transactional():
         shifted.observe_lookup(key, "new-order")
         shifted.touch([key], req_id="new-order")
     shifted.finish_request("new-order")
-    shifted_coverage = shifted.eviction_engine.marginal_prefix_coverage
-    assert shifted_coverage.snapshot()["order_aborts"] == 0
-    assert shifted_coverage.coverage_tier(
+    shifted_anchor = shifted.eviction_engine.chain_anchor_recency
+    assert shifted_anchor.snapshot()["order_aborts"] == 0
+    second_clock = shifted_anchor.recency_clock(
         shifted.content_id(second), step=shifted._step
-    ) == 2
-    assert shifted_coverage.coverage_tier(
+    )
+    first_clock = shifted_anchor.recency_clock(
         shifted.content_id(first), step=shifted._step
-    ) == 1
+    )
+    assert second_clock == first_clock
+    assert second_clock > 0
 
     engine = PACEEvictionEngine()
     assert engine.stage_access_role(
@@ -554,11 +556,11 @@ def test_pace_v11_coverage_hot_path_is_strict_and_transactional():
         observation_step=1,
         chain_generation=9,
     )
-    assert engine.marginal_prefix_coverage_tier("rolled-back", current_step=1) == 0
+    assert engine.chain_anchor_recency_clock("rolled-back", current_step=1) == 0
     engine.finish_feedback_chain(
         9, commit_allowed=False, current_pressure=1.0
     )
-    assert engine.marginal_prefix_coverage_tier("rolled-back", current_step=1) == 0
+    assert engine.chain_anchor_recency_clock("rolled-back", current_step=1) == 0
     clock_only = PACEEvictionEngine()
     assert clock_only.stage_access_role(
         "aborted-before-finish",
@@ -568,11 +570,11 @@ def test_pace_v11_coverage_hot_path_is_strict_and_transactional():
         chain_generation=20,
     )
     assert clock_only.abort_feedback_chain(20, "descriptor_abort") is True
-    assert clock_only.marginal_prefix_coverage.snapshot()["generation_clock"] == 0
+    assert clock_only.chain_anchor_recency.snapshot()["generation_clock"] == 0
     assert clock_only.finish_feedback_chain(
         20, commit_allowed=False, current_pressure=1.0
     ) == ()
-    assert clock_only.marginal_prefix_coverage.snapshot()["generation_clock"] == 20
+    assert clock_only.chain_anchor_recency.snapshot()["generation_clock"] == 20
     candidates = [
         (
             "keep",
@@ -583,7 +585,7 @@ def test_pace_v11_coverage_hot_path_is_strict_and_transactional():
                 "expected_kv_groups": 1,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_marginal_prefix_coverage_tier": 12,
+                "pace_chain_anchor_recency_clock": 12,
             },
         ),
         (
@@ -595,7 +597,7 @@ def test_pace_v11_coverage_hot_path_is_strict_and_transactional():
                 "expected_kv_groups": 1,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_marginal_prefix_coverage_tier": 1,
+                "pace_chain_anchor_recency_clock": 1,
             },
         ),
     ]
@@ -677,7 +679,7 @@ def test_pace_v11_coverage_hot_path_is_strict_and_transactional():
     third_compiled = {
         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
         "pace_compiled_only": True,
-        "pace_marginal_prefix_coverage_tier": 2,
+        "pace_chain_anchor_recency_clock": 2,
     }
     bypass_candidates = [
         *candidates,
@@ -710,7 +712,7 @@ def test_pace_v11_coverage_hot_path_is_strict_and_transactional():
     )
 
 
-def test_pace_v11_ordinary_single_group_uses_trusted_pair_stream(monkeypatch):
+def test_ghost_pace_v12_ordinary_single_group_uses_trusted_pair_stream(monkeypatch):
     coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="pace")
     keys = [
         bytes([index + 1]) * 32 + (0).to_bytes(4, "big")
@@ -741,15 +743,15 @@ def test_pace_v11_ordinary_single_group_uses_trusted_pair_stream(monkeypatch):
     monkeypatch.setattr(coordinator, "_pace_candidate_meta", forbidden_metadata)
     statuses = [(key, BlockStatus(index)) for index, key in enumerate(keys)]
     selected = coordinator.rank_eviction_candidates(statuses, 1)
-    assert selected == [keys[1]]
-    assert coordinator._eviction_meta == {keys[1]: {}}
-    coordinator.record_eviction(keys[1])
+    assert selected == [keys[2]]
+    assert coordinator._eviction_meta == {keys[2]: {}}
+    coordinator.record_eviction(keys[2])
     coordinator.record_eviction_decision_closed(
         decision_id=None,
-        selected=[keys[1]],
-        applied=[keys[1]],
+        selected=[keys[2]],
+        applied=[keys[2]],
     )
-    assert coordinator.content_id(keys[1]) in (
+    assert coordinator.content_id(keys[2]) in (
         coordinator.eviction_engine.ghosts.evicted_registry
     )
 
@@ -810,7 +812,7 @@ def test_pace_request_binding_keeps_current_utility_diagnostic_compact():
             PACE_COMPILED_STATE_CONTRACT
         )
         assert signals["pace_compiled_only"] is True
-        assert signals["pace_marginal_prefix_coverage_tier"] == 0
+        assert signals["pace_chain_anchor_recency_clock"] == 0
 
 
 def test_pace_incremental_lookup_does_not_compile_v6_frontier_state():
@@ -834,7 +836,7 @@ def test_pace_incremental_lookup_does_not_compile_v6_frontier_state():
         "expected_kv_groups",
         "pace_compiled_contract",
         "pace_compiled_only",
-        "pace_marginal_prefix_coverage_tier",
+        "pace_chain_anchor_recency_clock",
     }
 
 
@@ -842,14 +844,14 @@ def test_pace_incremental_lookup_does_not_compile_v6_frontier_state():
 @pytest.mark.parametrize(
     "defect",
     [
-        "missing_coverage_tier",
+        "missing_anchor_clock",
         "legacy_recency",
         "invalid_compiled_only",
-        "invalid_coverage_tier",
+        "invalid_anchor_clock",
         "malformed_geometry",
     ],
 )
-def test_pace_v11_coverage_defects_fail_closed_at_all_pressures(pressure, defect):
+def test_ghost_pace_v12_coverage_defects_fail_closed_at_all_pressures(pressure, defect):
     engine = PACEEvictionEngine()
     metadata = {
         "last_access_step": 0,
@@ -864,9 +866,9 @@ def test_pace_v11_coverage_defects_fail_closed_at_all_pressures(pressure, defect
         "expected_kv_groups": 1,
         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
         "pace_compiled_only": True,
-        "pace_marginal_prefix_coverage_tier": 7,
+        "pace_chain_anchor_recency_clock": 7,
     }
-    if defect == "missing_coverage_tier":
+    if defect == "missing_anchor_clock":
         metadata["pace_compiled_contract"] = PACE_COMPILED_STATE_CONTRACT
         metadata["pace_compiled_only"] = True
     elif defect == "legacy_recency":
@@ -876,13 +878,13 @@ def test_pace_v11_coverage_defects_fail_closed_at_all_pressures(pressure, defect
             {
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_marginal_prefix_coverage_tier": 7,
+                "pace_chain_anchor_recency_clock": 7,
             }
         )
         if defect == "invalid_compiled_only":
             metadata["pace_compiled_only"] = False
-        elif defect == "invalid_coverage_tier":
-            metadata["pace_marginal_prefix_coverage_tier"] = 16
+        elif defect == "invalid_anchor_clock":
+            metadata["pace_chain_anchor_recency_clock"] = 1 << 63
         else:
             metadata["expected_kv_groups"] = True
 
@@ -911,7 +913,7 @@ def test_pace_scheduler_access_step_closes_snapshot_without_changing_recall():
                 "last_access_step": 0,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_marginal_prefix_coverage_tier": 12,
+                "pace_chain_anchor_recency_clock": 12,
             },
         ),
         (
@@ -920,7 +922,7 @@ def test_pace_scheduler_access_step_closes_snapshot_without_changing_recall():
                 "last_access_step": 9,
                 "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                 "pace_compiled_only": True,
-                "pace_marginal_prefix_coverage_tier": 1,
+                "pace_chain_anchor_recency_clock": 1,
             },
         ),
     ]

@@ -18,6 +18,7 @@ from src.saver.scoring.pace_learner import (
     PACE_ACCESS_PREFIX_HIT,
     PACE_ACCESS_SCATTER_HIT,
     PACE_ACCESS_UNKNOWN,
+    PACE_CHAIN_ANCHOR_RECENCY_CLOCK_MAX,
     PACE_COMPILED_STATE_CONTRACT,
     PACE_EXPERTS,
     PACE_LRU_BYPASS_PRESSURE,
@@ -25,7 +26,6 @@ from src.saver.scoring.pace_learner import (
     PACE_POLICY_ID,
     PACE_PREFIX_BREAK_UNKNOWN,
     PACE_SCORING_CONTRACT,
-    PACE_TIER_MAX,
     PACE_WEIGHT_SCALE,
     PACEChainCreditLedger,
     PACEExpertProposals,
@@ -34,7 +34,7 @@ from src.saver.scoring.pace_learner import (
     PACEResidentShadowTracker,
     PACEProposalCandidate,
     PACEPressureEpisodeTracker,
-    PACEMarginalPrefixCoverageTracker,
+    PACEChainAnchorRecencyTracker,
     PressureAdaptiveExpertWeights,
     build_expert_proposals,
     build_single_victim_expert_proposals,
@@ -1877,7 +1877,7 @@ class GhostPACEPolicy:
             raise ValueError("feedback_ledger must be boolean")
         if feedback_ledger:
             raise ValueError(
-                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v11"
+                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v12"
             )
         if diagnostic_event_seq is not None and (
             isinstance(diagnostic_event_seq, bool)
@@ -1897,7 +1897,7 @@ class GhostPACEPolicy:
         self._pressure_episodes = PACEPressureEpisodeTracker()
         self._chain_credit = PACEChainCreditLedger()
         self._selector = PACEExpertSelector()
-        self._marginal_prefix_coverage = PACEMarginalPrefixCoverageTracker(
+        self._chain_anchor_recency = PACEChainAnchorRecencyTracker(
             max_entries=min(max_history, 65_536)
         )
         self._learner_state_sha256 = sha256_json(self._learner.snapshot())
@@ -1922,20 +1922,22 @@ class GhostPACEPolicy:
                 "algorithm": (
                     "ghost_guided_negative_entropy_regularized_"
                     "multiplicative_weights_bilateral_resident_shadow_"
-                    "marginal_prefix_coverage"
+                    "chain_anchor_recency"
                 ),
                 "candidate_scope": "current_replay_window_only",
                 "physical_grouping": "complete_logical_projection",
                 "scoring_contract": PACE_SCORING_CONTRACT,
                 "compiled_state_contract": PACE_COMPILED_STATE_CONTRACT,
-                "tier_max": PACE_TIER_MAX,
+                "chain_anchor_recency_clock_max": (
+                    PACE_CHAIN_ANCHOR_RECENCY_CLOCK_MAX
+                ),
                 "weight_scale": PACE_WEIGHT_SCALE,
                 "feedback": (
                     "terminal_actual_ghost_plus_resident_shadow_"
                     "relative_chain_loss_unknown_abort"
                 ),
                 "selection": (
-                    "recency_marginal_prefix_coverage_real_proposals_"
+                    "recency_chain_anchor_recency_real_proposals_"
                     "deterministic_"
                     "weighted_fair"
                 ),
@@ -1944,16 +1946,19 @@ class GhostPACEPolicy:
                     "observed_miss_ewma_0.05_with_cpu_occupancy_floor_0.15"
                 ),
                 "max_history": self._max_history,
-                "marginal_prefix_coverage_max_entries": (
-                    self._marginal_prefix_coverage.max_entries
+                "chain_anchor_recency_max_entries": (
+                    self._chain_anchor_recency.max_entries
                 ),
-                "marginal_prefix_coverage_clock_mode": (
-                    self._marginal_prefix_coverage.clock_mode
+                "chain_anchor_recency_clock_mode": (
+                    self._chain_anchor_recency.clock_mode
                 ),
-                "marginal_prefix_coverage_half_life_generations": (
-                    self._marginal_prefix_coverage.half_life_generations
+                "chain_anchor_recency_anchor_horizon": (
+                    self._chain_anchor_recency.anchor_horizon
                 ),
-                "policy_version": "v11",
+                "chain_anchor_recency_value_mode": (
+                    self._chain_anchor_recency.value_mode
+                ),
+                "policy_version": "v12",
                 "diagnostic_candidate_table": self._diagnostic,
                 "diagnostic_event_seq": self._diagnostic_event_seq,
                 "feedback_ledger": self._feedback_ledger,
@@ -2112,13 +2117,13 @@ class GhostPACEPolicy:
             dict(value)
         )
 
-    def _candidate_coverage_tier(
+    def _candidate_anchor_recency_clock(
         self,
         candidate: ResidentCandidate,
         *,
         event_seq: int,
     ) -> int:
-        return self._marginal_prefix_coverage.coverage_tier(
+        return self._chain_anchor_recency.recency_clock(
             candidate.logical_content_id, step=event_seq
         )
 
@@ -2128,27 +2133,29 @@ class GhostPACEPolicy:
     ) -> PACEExpertProposals | None:
         """Scan replay-owned candidates once without row/wrapper allocation."""
 
-        epoch = self._marginal_prefix_coverage._epoch(context.event_seq)
+        generation = self._chain_anchor_recency._current_generation(
+            context.event_seq
+        )
         recency_key: str | None = None
-        coverage_key: str | None = None
-        lowest_coverage = PACE_TIER_MAX + 1
+        anchor_key: str | None = None
+        oldest_anchor_clock = PACE_CHAIN_ANCHOR_RECENCY_CLOCK_MAX + 1
         for candidate in context.candidates:
             if candidate.logical_bytes < context.required_free_bytes:
                 return None
             content_id = candidate.logical_content_id
             if recency_key is None:
                 recency_key = content_id
-            coverage_tier = (
-                self._marginal_prefix_coverage._coverage_tier_at_epoch(
-                content_id, epoch
+            anchor_clock = (
+                self._chain_anchor_recency._recency_clock_at_generation(
+                    content_id, generation
                 )
             )
-            if coverage_tier < lowest_coverage:
-                coverage_key = content_id
-                lowest_coverage = coverage_tier
-        if recency_key is None or coverage_key is None:
+            if anchor_clock < oldest_anchor_clock:
+                anchor_key = content_id
+                oldest_anchor_clock = anchor_clock
+        if recency_key is None or anchor_key is None:
             raise ReplayError("Ghost-PACE received an empty candidate window")
-        return PACEExpertProposals((recency_key,), (coverage_key,))
+        return PACEExpertProposals((recency_key,), (anchor_key,))
 
     def _state_projection(self, compiled: Any) -> dict[str, Any]:
         pending_access = self._pending_access_event
@@ -2180,8 +2187,8 @@ class GhostPACEPolicy:
                 "episode_generation": pending_projection.episode_generation,
                 "proposals": {
                     "recency": list(pending_projection.proposals.recency),
-                    "marginal_prefix_coverage": list(
-                        pending_projection.proposals.marginal_prefix_coverage
+                    "chain_anchor_recency": list(
+                        pending_projection.proposals.chain_anchor_recency
                     ),
                 },
                 "selected_expert": pending_projection.selected_expert,
@@ -2208,8 +2215,8 @@ class GhostPACEPolicy:
             "pressure_episode": self._pressure_episodes.snapshot(),
             "expert_selector": self._selector.snapshot(),
             "chain_credit": self._chain_credit.snapshot(),
-            "marginal_prefix_coverage": (
-                self._marginal_prefix_coverage.snapshot()
+            "chain_anchor_recency": (
+                self._chain_anchor_recency.snapshot()
             ),
             "ghost_fingerprint": f"{self._ghost_fingerprint:064x}",
             "ghost_counts": [
@@ -2234,7 +2241,7 @@ class GhostPACEPolicy:
         pending_access = self._pending_access_event
         pending_projection = self._pending_projection
         payload = (
-            "ghost-pace-v11-state-v1",
+            "ghost-pace-v12-state-v1",
             self.policy_id,
             PACE_SCORING_CONTRACT,
             tuple(compiled),
@@ -2246,7 +2253,7 @@ class GhostPACEPolicy:
             self._pressure_episodes.compact_digest(),
             self._selector.compact_digest(),
             self._chain_credit.compact_digest(),
-            self._marginal_prefix_coverage.compact_digest(),
+            self._chain_anchor_recency.compact_digest(),
             self._ghost_fingerprint,
             self._shadows.compact_digest(),
             (
@@ -2282,7 +2289,7 @@ class GhostPACEPolicy:
                     pending_projection.pressure,
                     pending_projection.episode_generation,
                     pending_projection.proposals.recency,
-                    pending_projection.proposals.marginal_prefix_coverage,
+                    pending_projection.proposals.chain_anchor_recency,
                     pending_projection.selected_expert,
                     tuple(pending_projection.responsible_expert.items()),
                 )
@@ -2320,7 +2327,7 @@ class GhostPACEPolicy:
                 (
                     (
                         candidate.logical_content_id,
-                        self._candidate_coverage_tier(
+                        self._candidate_anchor_recency_clock(
                             candidate, event_seq=context.event_seq
                         ),
                         candidate.logical_bytes,
@@ -2336,7 +2343,7 @@ class GhostPACEPolicy:
                             PACEProposalCandidate(
                                 candidate.logical_content_id,
                                 candidate.logical_bytes,
-                                self._candidate_coverage_tier(
+                                self._candidate_anchor_recency_clock(
                                     candidate, event_seq=context.event_seq
                                 ),
                             )
@@ -2357,12 +2364,12 @@ class GhostPACEPolicy:
         if not selected:
             raise ReplayError("Ghost-PACE could not release the required bytes")
         if len(selected) == 1 and len(proposals.recency) == len(
-            proposals.marginal_prefix_coverage
+            proposals.chain_anchor_recency
         ) == 1:
             responsibility = (
                 None
                 if proposals.recency[0]
-                == proposals.marginal_prefix_coverage[0]
+                == proposals.chain_anchor_recency[0]
                 else selected_expert
             )
             responsible_expert = {selected[0]: responsibility}
@@ -2384,9 +2391,9 @@ class GhostPACEPolicy:
             responsible_expert=responsible_expert,
         )
         reason = (
-            "ghost_pace_v11_two_expert_low_pressure_recency"
+            "ghost_pace_v12_two_expert_low_pressure_recency"
             if pressure <= PACE_LRU_BYPASS_PRESSURE
-            else f"ghost_pace_v11_two_expert_{selected_expert}"
+            else f"ghost_pace_v12_two_expert_{selected_expert}"
         )
         if context.candidate_window_truncated:
             reason += "_bounded"
@@ -2398,7 +2405,7 @@ class GhostPACEPolicy:
             candidate_rows = tuple(
                 (
                     candidate,
-                    self._candidate_coverage_tier(
+                    self._candidate_anchor_recency_clock(
                         candidate, event_seq=context.event_seq
                     ),
                 )
@@ -2417,27 +2424,27 @@ class GhostPACEPolicy:
             )
             coverage_rank = {
                 candidate.logical_content_id: index + 1
-                for index, (candidate, _tier) in enumerate(coverage_order)
+                for index, (candidate, _clock) in enumerate(coverage_order)
             }
             recency_plan = set(proposals.recency)
-            coverage_plan = set(proposals.marginal_prefix_coverage)
+            coverage_plan = set(proposals.chain_anchor_recency)
             selected_set = set(selected)
             table: list[Mapping[str, Any]] = []
-            for candidate, coverage_tier in candidate_rows:
+            for candidate, anchor_clock in candidate_rows:
                 content_id = candidate.logical_content_id
                 table.append(
                     {
                         "logical_content_id": content_id,
                         "expert_ranks": {
                             "recency": recency_rank[content_id],
-                            "marginal_prefix_coverage": coverage_rank[content_id],
+                            "chain_anchor_recency": coverage_rank[content_id],
                         },
-                        "tiers": {
-                            "marginal_prefix_coverage": coverage_tier,
+                        "clocks": {
+                            "chain_anchor_recency": anchor_clock,
                         },
                         "proposed_by": {
                             "recency": content_id in recency_plan,
-                            "marginal_prefix_coverage": (
+                            "chain_anchor_recency": (
                                 content_id in coverage_plan
                             ),
                         },
@@ -2546,7 +2553,7 @@ class GhostPACEPolicy:
                 else PACE_ACCESS_UNKNOWN
             )
             if pending_access.chain_generation is not None:
-                self._marginal_prefix_coverage.stage(
+                self._chain_anchor_recency.stage(
                     pending_access.chain_generation,
                     pending_access.logical_content_id,
                     token_start=pending_access.token_start,
@@ -2666,7 +2673,7 @@ class GhostPACEPolicy:
                     "source_count": commit.source_count,
                 }
             )
-        coverage_commits = self._marginal_prefix_coverage.finish(
+        coverage_commits = self._chain_anchor_recency.finish(
             generation,
             commit_allowed=commit_allowed,
             step=event_seq,
@@ -2684,7 +2691,7 @@ class GhostPACEPolicy:
                 "transaction_commit_allowed": commit_allowed,
                 "fast_reset_regime": reset_regime,
                 "transaction_updates": applied,
-                "marginal_prefix_coverage_observations_committed": (
+                "chain_anchor_recency_observations_committed": (
                     coverage_commits
                 ),
             })
@@ -2718,7 +2725,7 @@ def create_policy(
             )
         if policy_name in {"pace", "ghost-pace", PACE_POLICY_ID}:
             raise ReplayError(
-                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v11"
+                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v12"
             )
         else:
             raise ReplayError("feedback_ledger is supported only by Ghost-PACE")
@@ -2763,6 +2770,7 @@ def create_policy(
         "ghost-pace.v8",
         "ghost-pace.v9",
         "ghost-pace.v10",
+        "ghost-pace.v11",
     }:
         raise ReplayError(
             f"{policy_name} is historical read-only and cannot be constructed"

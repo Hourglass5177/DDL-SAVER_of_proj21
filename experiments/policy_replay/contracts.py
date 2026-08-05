@@ -1274,10 +1274,13 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                     "ghost_pace_v9_two_expert_",
                     "ghost_pace_v10_two_expert_",
                     "ghost_pace_v11_two_expert_",
+                    "ghost_pace_v12_two_expert_",
                 )
             ):
                 reason_version = (
-                    "v11"
+                    "v12"
+                    if "_v12_" in reason
+                    else "v11"
                     if "_v11_" in reason
                     else "v10"
                     if "_v10_" in reason
@@ -1288,7 +1291,9 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                 reason_prefix = f"ghost_pace_{reason_version}_two_expert"
                 v7_rows: list[Mapping[str, Any]] = []
                 frequency_expert = (
-                    "marginal_prefix_coverage"
+                    "chain_anchor_recency"
+                    if reason_version == "v12"
+                    else "marginal_prefix_coverage"
                     if reason_version == "v11"
                     else "prefix_frequency"
                     if reason_version == "v10"
@@ -1302,10 +1307,13 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                     table_row = _require_object(
                         raw_table_row, "decision v7 candidate table row"
                     )
+                    value_field = (
+                        "clocks" if reason_version == "v12" else "tiers"
+                    )
                     fields = {
                         "logical_content_id",
                         "expert_ranks",
-                        "tiers",
+                        value_field,
                         "proposed_by",
                         "selected",
                         "selected_expert",
@@ -1350,7 +1358,8 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                             "decision v7 recency rank must match LRU input order"
                         )
                     tiers = _require_object(
-                        table_row["tiers"], "decision v7 candidate tiers"
+                        table_row[value_field],
+                        f"decision {reason_version} candidate {value_field}",
                     )
                     if set(tiers) != {frequency_expert}:
                         raise ContractError(
@@ -1361,9 +1370,12 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                         "decision v7 prefix utility tier",
                         minimum=0,
                     )
-                    if frequency_tier > 15:
+                    maximum_value = (
+                        (1 << 63) - 1 if reason_version == "v12" else 15
+                    )
+                    if frequency_tier > maximum_value:
                         raise ContractError(
-                            "decision v7 prefix utility tier exceeds 15"
+                            f"decision {reason_version} candidate value exceeds bound"
                         )
                     selected = table_row["selected"]
                     if not isinstance(selected, bool):
@@ -1480,7 +1492,7 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                     range(len(candidate_table)),
                     key=lambda candidate_index: (
                         int(
-                            candidate_table[candidate_index]["tiers"][
+                            candidate_table[candidate_index][value_field][
                                 frequency_expert
                             ]
                         ),
@@ -1846,6 +1858,7 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                     "ghost_pace_v9_two_expert_",
                     "ghost_pace_v10_two_expert_",
                     "ghost_pace_v11_two_expert_",
+                    "ghost_pace_v12_two_expert_",
                 )
             ):
                 expected_ranks = ranks

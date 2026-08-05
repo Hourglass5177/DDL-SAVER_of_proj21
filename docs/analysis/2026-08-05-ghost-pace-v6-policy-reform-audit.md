@@ -1354,13 +1354,18 @@ post-break召回，不等价于滚动resident演化或continuous tokens；全部
 | D180 | 第一版local-anchor计数按每个candidate映射重复增加同一anchor request count，而不是每个distinct anchor/request只加一次 | 计数型`count/age` AUC被高估；立即降级该结果并完成纠正审计。finish timestamp只取最近clean finish，不受重复计数影响；v12不使用count |
 | D181 | first-break正例只有104个，且审计只覆盖事实LRU victim | 分阶段/场景绝对AUC方差很大，也看不到策略改选后的反事实resident路径；只作方向筛选，唯一canonical Fast承担闭环证伪 |
 | D182 | 本轮是一次性只读云端脚本，未形成版本化driver和可复跑artifact | 不把结果升级为Candidate/Release证据，也不为补工件重复扫描；若v12通过Fast，Candidate前再把必要审计公式固化 |
+| D183 | v12第一版把链锚年龄压成4-bit inverse-log2 tier | 聚焦microtrace中age 18–20被压成同一tier，链锚proposal退化为LRU；首次云端范围为`28 passed, 4 failed`。没有改测试绕过，而是改为精确`[0,2^63-1]`完成时钟；常见单victim单扫，通用路径用8趟固定radix保持`O(window)` |
+| D184 | 一次机械测试名替换把14个`def test_...`前缀暂时破坏为`def 1v12_...` | 本地`compileall`在任何pytest/性能运行前捕获并修复；没有形成false pass、工件或性能结论。后续版本迁移只用目标patch并先做语法检查 |
+| D185 | v11测试fixture残留旧字段、旧事件序号和旧role-driven专家分歧 | 首轮失败还包括生产fixture多提交一代、`tiers`硬编码、旧victim/meta断言；长回放合同又曾依赖v11 role信号制造分歧。fixture已改为v12 `clocks`、精确generation闭合、提交后探针及“历史锚被新请求刷新”的因果分歧；最终聚焦`32 passed, 45 deselected`，总回放合同`1 passed` |
+| D186 | 使用`rsync -aR`向root创建的隔离云端worktree传3个文件时保留了本地owner，导致worktree顶层变为`coder`而`.git`仍属root | Git按dubious ownership拒绝，暂停前的最终复测未启动。源码/测试SHA与本地逐字核对后，仅用单命令`git -c safe.directory=<隔离路径>`审计；未写全局配置、未改云端脏主仓库。后续传输禁止保留owner，项目Python也始终用绝对Conda路径 |
 
 ### 23.4 推荐v12：事务化链锚时钟
 
 v12唯一proposal命名为`transactional_chain_anchor_recency`：clean request finish后，每个content只
 记录自身最近finish generation及该请求中最近4个上游content ID；选择时在同一64块LRU窗口查询
-自身和这4个anchor的最近finish，保护最新、淘汰最旧，完全相同则按LRU稳定tie。选择最多5次有界
-lookup/candidate，仍为`O(window)`；content最多65,536项，每项最多4个anchor，pending chain/result
+自身和这4个anchor的最近finish，取精确63-bit最大时钟，保护最新、淘汰最旧，完全相同则按LRU
+稳定tie。常见单victim路径每candidate一次有界查询；多victim/多group路径用8趟固定8-bit稳定
+radix对精确时钟排序，仍为`O(window)`；content最多65,536项，每项最多4个anchor，pending chain/result
 各4096，Ghost/shadow各512，不建无界反向图、不扫full resident。
 
 选择`h=4`是因为它是最小非零局部范围且在本审计aggregate最高；本轮把它固定为单一Fast点，明确
@@ -1385,3 +1390,7 @@ fallback 0、decision total-wall P95不超过LRU `3x`、有界状态、无未来
 任一失败立即No-Go，不repeat、不扫horizon、不调MWU/Ghost/pressure常数。只有Fast双门通过才允许
 Candidate重复candidate一次；Candidate再次同时提高两项主指标后，才能另行Go进入heldout，之后才
 允许原生有效上下文扩展、goodput/吞吐和物理连续prefix A/B。
+
+本路线新增总停止条件：v12是链锚/Ghost-PACE渐进改革的最后一次廉价证伪。唯一Fast任一主门失败
+即终止该路线，不做v13式信号、horizon、权重或成本微修补；后续只允许另行审计并书面Go的策略
+结构级改革。

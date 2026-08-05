@@ -115,15 +115,22 @@
   六场景均高于LRU。该结果只有104个正例且限实际LRU victim，只授权v12 Fast设计，不是滚动命中、
   上下文扩展或吞吐证据。初版计数脚本把同一anchor按映射key重复累加的D180已用distinct
   anchor/request审计纠正；inverse-age结果不受该错误影响。
+- Ghost-PACE v12事务化链锚时钟的实现与Fast正确性已闭合：当前identity为`ghost-pace.v12`，
+  每content只保存精确完成代次和最多4个直接上游锚；常见单victim路径单扫，多victim/多group
+  用固定8趟radix保持`O(window)`。第一版4-bit年龄tier把18–20代压平并由microtrace否决，已改为
+  `[0,2^63-1]`精确时钟而非放宽测试。隔离云端worktree最终PACE聚焦为
+  `32 passed, 45 deselected`，总回放合同为`1 passed`，`compileall`和`git diff --check`通过。
+  测试迁移暴露的旧generation、`tiers`字段、旧victim断言、v11 role分歧依赖及隔离worktree
+  owner传输问题已记为D183–D186；尚未运行v12 canonical Fast、heldout或原生A/B，也未重跑
+  LRU/Belady/cost。
 
 ### 当前唯一任务
 
-v12只读信号审计已经闭合。当前唯一任务是**实现并最低成本证伪Ghost-PACE v12
-`transactional_chain_anchor_recency`（事务化链锚时钟）**：完整请求clean finish后，为每个内容
-只保存自身及最近4个已观测上游内容的有界关系；候选分数取这些内容最近clean-finish generation的
-最大值，淘汰最旧者并以LRU稳定tie。当前pending请求、纯position、request/tenant ID、
-phase/scenario和未来标签均不可见。固定4个anchor lookup、64块LRU窗口和状态上限使选择保持
-`O(window)`；不得扫描full resident或维护无界图。
+v12实现和聚焦正确性已经闭合。当前唯一任务是**形成clean checkpoint后，只运行一次冻结
+canonical Fast证伪`ghost-pace.v12`**。完整请求clean finish后，每个内容只保存自身及最近4个
+已观测上游内容的有界关系；候选取自身与锚的最大精确完成时钟，淘汰最旧者并以LRU稳定tie。
+当前pending请求、纯position、request/tenant ID、phase/scenario和未来标签均不可见；64块LRU
+窗口、`O(window)`和全部状态上限保持不变。
 
 低压继续硬LRU，高压继续由现有recency与链锚两proposal、Ghost双侧事务反馈、fast/slow压力记忆
 以及“Ghost引导的负熵正则乘法权重更新”在线选择，保留高压下适应性而不宣称完整
@@ -215,14 +222,14 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-本状态对v12 Fast书面Go：只改策略learner/engine、production/replay adapters、直接合同与两份
-PACE聚焦测试。先闭合clean-finish可见性、失败/rollback/乱序abort、同content换位、4-anchor上限、
-状态淘汰、production/replay digest同义和历史v11只读反例；不做无信息重型测试。正确性通过后
-只允许一次冻结canonical v12 candidate，纯LRU/Belady/cost继续引用既有authority、不重跑。
+本状态对v12 Fast书面Go：正确性已通过；clean checkpoint后只允许一次冻结canonical v12
+candidate，纯LRU/Belady/cost继续引用既有authority、不重跑。不再增加source粗筛、seed、rate、
+horizon或诊断矩阵。
 
 Fast仍需同时满足：continuous-prefix相对LRU至少`+0.25 pp`，且冻结外部成本下净节省严格高于
 LRU；fallback必须为0、decision total-wall P95不超过LRU `3x`。任一主门失败立即No-Go，不
-repeat、不扫anchor horizon、不调MWU/Ghost/pressure常数；双门通过才允许Candidate repeat，
+repeat、不扫anchor horizon、不调MWU/Ghost/pressure常数，也不做v13式渐进修补；整条
+Ghost-PACE微改革路线到此终止并转向结构级策略改革。双门通过才允许Candidate repeat，
 Candidate再次通过后才可另行Go进入heldout，之后才谈原生有效上下文扩展和吞吐A/B。
 
 ### 立即停止条件
@@ -237,7 +244,7 @@ Candidate再次通过后才可另行Go进入heldout，之后才谈原生有效�
 - v12每content保存超过自身加4个上游anchor、选择时扫描窗口外resident/反向依赖图，或状态、pending
   chain/result、Ghost/shadow超过既有硬上限；
 - v12的链锚proposal未在固定点同时提高continuous-prefix和净节省，仍继续扫`0/8/16/32/64` horizon、
-  调常数、repeat或提前进入heldout/native/goodput；
+  调常数、做v13式渐进修补、repeat或提前进入heldout/native/goodput；
 - v9改变v8候选集合、proposal、压力、Ghost责任或prefix-role含义，或需要request ID、
   phase/scenario、未来长度、窗口外victim状态；允许的唯一语义变化是utility改用opaque
   request-chain generation惰性衰减；

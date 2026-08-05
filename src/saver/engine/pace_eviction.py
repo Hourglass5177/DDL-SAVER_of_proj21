@@ -16,6 +16,7 @@ from src.saver.scoring.pace_learner import (
     PACE_ACCESS_PREFIX_HIT,
     PACE_ACCESS_ROLES,
     PACE_ACCESS_SCATTER_HIT,
+    PACE_CHAIN_ANCHOR_RECENCY_CLOCK_MAX,
     PACE_COMPILED_STATE_CONTRACT,
     PACE_EXPERTS,
     PACE_LRU_BYPASS_PRESSURE,
@@ -23,7 +24,6 @@ from src.saver.scoring.pace_learner import (
     PACE_PREFIX_BREAK_TRACKER_CAP,
     PACE_PREFIX_BREAK_UNKNOWN,
     PACE_SCORING_CONTRACT,
-    PACE_TIER_MAX,
     PACEChainCreditLedger,
     PACECompiledWeights,
     PACEExpertProposals,
@@ -32,7 +32,7 @@ from src.saver.scoring.pace_learner import (
     PACEResidentShadowTracker,
     PACEProposalCandidate,
     PACEPressureEpisodeTracker,
-    PACEMarginalPrefixCoverageTracker,
+    PACEChainAnchorRecencyTracker,
     PressureAdaptiveExpertWeights,
     build_expert_proposals,
     build_single_victim_expert_proposals,
@@ -63,7 +63,7 @@ class _GroupState:
         "physical_keys",
         "expected_groups",
         "seen_groups",
-        "marginal_prefix_coverage_tier",
+        "chain_anchor_recency_clock",
     )
 
     def __init__(
@@ -73,31 +73,31 @@ class _GroupState:
         physical_key: Any,
         expected_groups: int,
         group_index: int,
-        marginal_prefix_coverage_tier: int,
+        chain_anchor_recency_clock: int,
     ) -> None:
         self.logical_key = logical_key
         self.first_index = first_index
         self.physical_keys = [physical_key]
         self.expected_groups = expected_groups
         self.seen_groups = 1 << group_index
-        self.marginal_prefix_coverage_tier = marginal_prefix_coverage_tier
+        self.chain_anchor_recency_clock = chain_anchor_recency_clock
 
 
 class PACEEvictionEngine:
-    """Bounded tier selection with transactional Ghost feedback."""
+    """Bounded chain-clock selection with transactional Ghost feedback."""
 
     algorithm = (
         "ghost_guided_negative_entropy_regularized_multiplicative_weights_"
-        "bilateral_resident_shadow_marginal_prefix_coverage"
+        "bilateral_resident_shadow_chain_anchor_recency"
     )
     selection_contract = (
-        "fixed_window_marginal_prefix_coverage_two_proposals_"
-        "terminal_feedback.v9"
+        "fixed_window_chain_anchor_recency_two_proposals_"
+        "terminal_feedback.v10"
     )
     ghost_key_scope = "logical_content"
     scoring_contract = PACE_SCORING_CONTRACT
     compiled_state_contract = PACE_COMPILED_STATE_CONTRACT
-    snapshot_version = 9
+    snapshot_version = 10
 
     def __init__(
         self,
@@ -109,11 +109,11 @@ class PACEEvictionEngine:
         shadow_feedback_half_life_steps: float = 64.0,
         shadow_min_feedback_weight: float = 0.01,
         lru_bypass_pressure: float = PACE_LRU_BYPASS_PRESSURE,
-        marginal_prefix_coverage_max_entries: int = 65_536,
-        marginal_prefix_coverage_max_pending_chains: int = (
+        chain_anchor_recency_max_entries: int = 65_536,
+        chain_anchor_recency_max_pending_chains: int = (
             PACE_PREFIX_BREAK_TRACKER_CAP
         ),
-        marginal_prefix_coverage_max_pending_observations: int = (
+        chain_anchor_recency_max_pending_observations: int = (
             PACE_PREFIX_BREAK_TRACKER_CAP
         ),
     ) -> None:
@@ -140,11 +140,11 @@ class PACEEvictionEngine:
             high_threshold=lru_bypass_pressure
         )
         self.selector = PACEExpertSelector()
-        self.marginal_prefix_coverage = PACEMarginalPrefixCoverageTracker(
-            max_entries=marginal_prefix_coverage_max_entries,
-            max_pending_chains=marginal_prefix_coverage_max_pending_chains,
+        self.chain_anchor_recency = PACEChainAnchorRecencyTracker(
+            max_entries=chain_anchor_recency_max_entries,
+            max_pending_chains=chain_anchor_recency_max_pending_chains,
             max_pending_observations=(
-                marginal_prefix_coverage_max_pending_observations
+                chain_anchor_recency_max_pending_observations
             ),
         )
         self.lru_bypass_pressure = float(lru_bypass_pressure)
@@ -227,7 +227,7 @@ class PACEEvictionEngine:
             self.pressure_episodes.current_generation,
         )
 
-    def _candidate_coverage_tier(
+    def _candidate_anchor_recency_clock(
         self,
         logical_key: Any,
         metadata: Mapping[str, Any],
@@ -243,7 +243,7 @@ class PACEEvictionEngine:
         }
         if any(field in metadata for field in legacy_fields):
             raise ValueError("PACE legacy compiled candidate state is read-only")
-        supplied = metadata.get("pace_marginal_prefix_coverage_tier")
+        supplied = metadata.get("pace_chain_anchor_recency_clock")
         if supplied is None:
             if any(
                 field in metadata
@@ -253,9 +253,9 @@ class PACEEvictionEngine:
                 )
             ):
                 raise ValueError(
-                    "PACE compiled marginal prefix coverage tier is missing"
+                    "PACE compiled chain anchor recency clock is missing"
                 )
-            return self.marginal_prefix_coverage.coverage_tier(
+            return self.chain_anchor_recency.recency_clock(
                 logical_key, step=current_step
             )
         if metadata.get("pace_compiled_contract") != PACE_COMPILED_STATE_CONTRACT:
@@ -263,10 +263,10 @@ class PACEEvictionEngine:
         if (
             metadata.get("pace_compiled_only") is not True
             or type(supplied) is not int
-            or not 0 <= supplied <= PACE_TIER_MAX
+            or not 0 <= supplied <= PACE_CHAIN_ANCHOR_RECENCY_CLOCK_MAX
         ):
             raise ValueError(
-                "PACE compiled marginal prefix coverage tier is invalid"
+                "PACE compiled chain anchor recency clock is invalid"
             )
         if any(
             field in metadata
@@ -303,7 +303,7 @@ class PACEEvictionEngine:
                     raise ValueError("PACE fast path requires one complete group")
                 yield (
                     (physical_key, logical_key),
-                    self._candidate_coverage_tier(
+                    self._candidate_anchor_recency_clock(
                         logical_key, metadata, current_step=step
                     ),
                     1,
@@ -333,7 +333,7 @@ class PACEEvictionEngine:
             tuple(pair[1] for pair in pair_proposals.recency),
             tuple(
                 pair[1]
-                for pair in pair_proposals.marginal_prefix_coverage
+                for pair in pair_proposals.chain_anchor_recency
             ),
         )
         self._pending_expert_decision = _PendingExpertDecision(
@@ -365,7 +365,7 @@ class PACEEvictionEngine:
             if physical_key in physical_seen:
                 raise ValueError("PACE candidate window repeats a physical key")
             physical_seen.add(physical_key)
-            coverage_tier = self._candidate_coverage_tier(
+            anchor_clock = self._candidate_anchor_recency_clock(
                 logical_key, metadata, current_step=step
             )
             group = groups.get(logical_key)
@@ -376,7 +376,7 @@ class PACEEvictionEngine:
                     physical_key,
                     expected_groups,
                     group_index,
-                    coverage_tier,
+                    anchor_clock,
                 )
                 continue
             if group.expected_groups != expected_groups:
@@ -386,9 +386,9 @@ class PACEEvictionEngine:
                 raise ValueError("PACE logical group repeats a physical group index")
             group.seen_groups |= group_bit
             group.physical_keys.append(physical_key)
-            if group.marginal_prefix_coverage_tier != coverage_tier:
+            if group.chain_anchor_recency_clock != anchor_clock:
                 raise ValueError(
-                    "PACE logical group changes marginal prefix coverage tier"
+                    "PACE logical group changes chain anchor recency clock"
                 )
 
         complete_groups = tuple(
@@ -402,7 +402,7 @@ class PACEEvictionEngine:
                 PACEProposalCandidate(
                     group.logical_key,
                     group.expected_groups,
-                    group.marginal_prefix_coverage_tier,
+                    group.chain_anchor_recency_clock,
                 )
                 for group in complete_groups
             ),
@@ -412,7 +412,7 @@ class PACEEvictionEngine:
             sum(groups[key].expected_groups for key in proposal) != n
             for proposal in (
                 proposals.recency,
-                proposals.marginal_prefix_coverage,
+                proposals.chain_anchor_recency,
             )
         ):
             raise ValueError(
@@ -494,12 +494,12 @@ class PACEEvictionEngine:
             if candidate_count == 0:
                 return []
 
-            epoch = self.marginal_prefix_coverage._epoch(step)
+            generation = self.chain_anchor_recency._current_generation(step)
             recency_physical: Any | None = None
             recency_logical: Any | None = None
             coverage_physical: Any | None = None
             coverage_logical: Any | None = None
-            lowest_coverage = PACE_TIER_MAX + 1
+            lowest_coverage = PACE_CHAIN_ANCHOR_RECENCY_CLOCK_MAX + 1
             observed_count = 0
             for physical_key, logical_key in candidates:
                 observed_count += 1
@@ -508,8 +508,8 @@ class PACEEvictionEngine:
                 if recency_physical is None:
                     recency_physical = physical_key
                     recency_logical = logical_key
-                tier = self.marginal_prefix_coverage._coverage_tier_at_epoch(
-                    logical_key, epoch
+                tier = self.chain_anchor_recency._recency_clock_at_generation(
+                    logical_key, generation
                 )
                 if tier < lowest_coverage:
                     lowest_coverage = tier
@@ -773,7 +773,7 @@ class PACEEvictionEngine:
         )
         with self._lock:
             self._current_step = max(self._current_step, step)
-            coverage_staged = self.marginal_prefix_coverage.stage(
+            coverage_staged = self.chain_anchor_recency.stage(
                 chain_generation,
                 block_id,
                 token_start=token_start,
@@ -802,17 +802,17 @@ class PACEEvictionEngine:
                 self.shadows.censor(block_id, reason="unknown")
             return coverage_staged or shadow_staged
 
-    def marginal_prefix_coverage_tier(
+    def chain_anchor_recency_clock(
         self,
         block_id: Any,
         *,
         current_step: int,
     ) -> int:
         step = self._strict_nonnegative_int(
-            current_step, "marginal_prefix_coverage_current_step"
+            current_step, "chain_anchor_recency_current_step"
         )
         with self._lock:
-            return self.marginal_prefix_coverage.coverage_tier(
+            return self.chain_anchor_recency.recency_clock(
                 block_id, step=step
             )
 
@@ -940,7 +940,7 @@ class PACEEvictionEngine:
                         "source_count": commit.source_count,
                     }
                 )
-            self.marginal_prefix_coverage.finish(
+            self.chain_anchor_recency.finish(
                 chain_generation,
                 commit_allowed=commit_allowed,
                 step=self._current_step,
@@ -952,7 +952,7 @@ class PACEEvictionEngine:
 
         with self._lock:
             credit_aborted = self.chain_credit.abort(chain_generation, reason)
-            coverage_aborted = self.marginal_prefix_coverage.abort(
+            coverage_aborted = self.chain_anchor_recency.abort(
                 chain_generation
             )
             return credit_aborted or coverage_aborted
@@ -963,7 +963,7 @@ class PACEEvictionEngine:
         with self._lock:
             return self.chain_credit.contains(
                 chain_generation
-            ) or self.marginal_prefix_coverage.contains(chain_generation)
+            ) or self.chain_anchor_recency.contains(chain_generation)
 
     def last_applied_prefix_break_feedback(self) -> dict[str, Any] | None:
         with self._lock:
@@ -990,22 +990,22 @@ class PACEEvictionEngine:
             if decision is None:
                 raise ValueError("PACE diagnostic lacks pending expert decision")
             physical_rows: list[tuple[int, Any, Any]] = []
-            grouped_tiers: dict[Any, int] = {}
+            grouped_clocks: dict[Any, int] = {}
             logical_order: list[Any] = []
             for index, (physical_key, metadata) in enumerate(candidates):
                 logical_key, _expected_groups, _group_index = (
                     self._logical_geometry(physical_key, metadata)
                 )
-                coverage_tier = self._candidate_coverage_tier(
+                anchor_clock = self._candidate_anchor_recency_clock(
                     logical_key, metadata, current_step=step
                 )
-                prior = grouped_tiers.get(logical_key)
+                prior = grouped_clocks.get(logical_key)
                 if prior is None:
-                    grouped_tiers[logical_key] = coverage_tier
+                    grouped_clocks[logical_key] = anchor_clock
                     logical_order.append(logical_key)
-                elif prior != coverage_tier:
+                elif prior != anchor_clock:
                     raise ValueError(
-                        "PACE logical group changes marginal prefix coverage tier"
+                        "PACE logical group changes chain anchor recency clock"
                     )
                 physical_rows.append((index, physical_key, logical_key))
             recency_rank = {
@@ -1015,7 +1015,7 @@ class PACEEvictionEngine:
             coverage_order = sorted(
                 logical_order,
                 key=lambda logical_key: (
-                    grouped_tiers[logical_key],
+                    grouped_clocks[logical_key],
                     recency_rank[logical_key],
                 ),
             )
@@ -1025,26 +1025,26 @@ class PACEEvictionEngine:
             }
             recency_plan = set(decision.proposals.recency)
             coverage_plan = set(
-                decision.proposals.marginal_prefix_coverage
+                decision.proposals.chain_anchor_recency
             )
             selected_set = set(selected)
             table: list[dict[str, Any]] = []
             for _index, physical_key, logical_key in physical_rows:
-                coverage_tier = grouped_tiers[logical_key]
+                anchor_clock = grouped_clocks[logical_key]
                 proposal = self._pending_evictions.get(physical_key)
                 table.append(
                     {
                         "key": physical_key,
                         "expert_ranks": {
                             "recency": recency_rank[logical_key],
-                            "marginal_prefix_coverage": coverage_rank[logical_key],
+                            "chain_anchor_recency": coverage_rank[logical_key],
                         },
-                        "tiers": {
-                            "marginal_prefix_coverage": coverage_tier,
+                        "clocks": {
+                            "chain_anchor_recency": anchor_clock,
                         },
                         "proposed_by": {
                             "recency": logical_key in recency_plan,
-                            "marginal_prefix_coverage": (
+                            "chain_anchor_recency": (
                                 logical_key in coverage_plan
                             ),
                         },
@@ -1114,8 +1114,8 @@ class PACEEvictionEngine:
                 "pressure_episode": self.pressure_episodes.snapshot(),
                 "expert_selector": self.selector.snapshot(),
                 "chain_credit": self.chain_credit.snapshot(),
-                "marginal_prefix_coverage": (
-                    self.marginal_prefix_coverage.snapshot()
+                "chain_anchor_recency": (
+                    self.chain_anchor_recency.snapshot()
                 ),
                 "selection_count": self._selection_count,
                 "fallback_count": self._fallback_count,
@@ -1171,7 +1171,7 @@ class PACEEvictionEngine:
         episode_state = snapshot.get("pressure_episode")
         selector_state = snapshot.get("expert_selector")
         chain_state = snapshot.get("chain_credit")
-        utility_state = snapshot.get("marginal_prefix_coverage")
+        utility_state = snapshot.get("chain_anchor_recency")
         if not all(
             isinstance(value, Mapping)
             for value in (
@@ -1295,13 +1295,13 @@ class PACEEvictionEngine:
                 shadow["min_feedback_weight"]
             ),
             lru_bypass_pressure=float(lru_bypass_pressure),
-            marginal_prefix_coverage_max_entries=count(
+            chain_anchor_recency_max_entries=count(
                 "max_entries", utility_state
             ),
-            marginal_prefix_coverage_max_pending_chains=count(
+            chain_anchor_recency_max_pending_chains=count(
                 "max_pending_chains", utility_state
             ),
-            marginal_prefix_coverage_max_pending_observations=count(
+            chain_anchor_recency_max_pending_observations=count(
                 "max_pending_observations", utility_state
             ),
         )
@@ -1318,26 +1318,29 @@ class PACEEvictionEngine:
             )
         if (
             utility_state.get("snapshot_version")
-            != PACEMarginalPrefixCoverageTracker.snapshot_version
+            != PACEChainAnchorRecencyTracker.snapshot_version
             or utility_state.get("contract")
-            != PACEMarginalPrefixCoverageTracker.snapshot_contract
+            != PACEChainAnchorRecencyTracker.snapshot_contract
             or utility_state.get("clock_mode")
-            != PACEMarginalPrefixCoverageTracker.clock_mode
-            or utility_state.get("half_life_unit")
-            != PACEMarginalPrefixCoverageTracker.half_life_unit
+            != PACEChainAnchorRecencyTracker.clock_mode
+            or utility_state.get("value_mode")
+            != PACEChainAnchorRecencyTracker.value_mode
+            or utility_state.get("anchor_horizon")
+            != PACEChainAnchorRecencyTracker.anchor_horizon
             or "half_life_steps" in utility_state
+            or "half_life_unit" in utility_state
+            or "half_life_generations" in utility_state
             or "last_observation_step" in utility_state
-            or count("half_life_generations", utility_state) <= 0
             or utility_entry_count > count("max_entries", utility_state)
             or utility_pending_chain_count
-            > engine.marginal_prefix_coverage.max_pending_chains
+            > engine.chain_anchor_recency.max_pending_chains
             or utility_pending_observation_count
-            > engine.marginal_prefix_coverage.max_pending_observations
+            > engine.chain_anchor_recency.max_pending_observations
             or utility_pending_chain_count
             > utility_pending_observation_count
         ):
             raise ValueError(
-                "PACE marginal prefix coverage snapshot identity is invalid"
+                "PACE chain anchor recency snapshot identity is invalid"
             )
         utility_fingerprint = utility_state.get("entry_fingerprint")
         utility_pending_fingerprint = utility_state.get("pending_fingerprint")
@@ -1361,19 +1364,16 @@ class PACEEvictionEngine:
             )
         ):
             raise ValueError(
-                "PACE marginal prefix coverage fingerprint is invalid"
+                "PACE chain anchor recency fingerprint is invalid"
             )
-        engine.marginal_prefix_coverage.half_life_generations = count(
-            "half_life_generations", utility_state
-        )
-        engine.marginal_prefix_coverage._generation_clock = count(
+        engine.chain_anchor_recency._generation_clock = count(
             "generation_clock", utility_state
         )
         for field in (
             "prefix_hit_observations",
             "scatter_hit_observations",
             "unknown_observations",
-            "committed_support_mass",
+            "committed_anchor_links",
             "capacity_evictions",
             "staged_observations",
             "committed_observations",
@@ -1384,27 +1384,32 @@ class PACEEvictionEngine:
             "order_aborts",
         ):
             setattr(
-                engine.marginal_prefix_coverage,
+                engine.chain_anchor_recency,
                 field,
                 count(field, utility_state),
             )
-        engine.marginal_prefix_coverage._last_scheduler_step = count(
+        engine.chain_anchor_recency._last_scheduler_step = count(
             "last_scheduler_step", utility_state
         )
-        engine.marginal_prefix_coverage._reject_through_generation = count(
+        engine.chain_anchor_recency._reject_through_generation = count(
             "reject_through_generation", utility_state
         )
         if (
-            engine.marginal_prefix_coverage.prefix_hit_observations
-            + engine.marginal_prefix_coverage.scatter_hit_observations
-            + engine.marginal_prefix_coverage.unknown_observations
-            != engine.marginal_prefix_coverage.committed_observations
-            or engine.marginal_prefix_coverage.committed_observations
+            engine.chain_anchor_recency.prefix_hit_observations
+            + engine.chain_anchor_recency.scatter_hit_observations
+            + engine.chain_anchor_recency.unknown_observations
+            != engine.chain_anchor_recency.committed_observations
+            or engine.chain_anchor_recency.committed_observations
             + utility_pending_observation_count
-            > engine.marginal_prefix_coverage.staged_observations
+            > engine.chain_anchor_recency.staged_observations
+            or engine.chain_anchor_recency.committed_anchor_links
+            > (
+                engine.chain_anchor_recency.committed_observations
+                * engine.chain_anchor_recency.anchor_horizon
+            )
         ):
             raise ValueError(
-                "PACE marginal prefix coverage counters are inconsistent"
+                "PACE chain anchor recency counters are inconsistent"
             )
         if not math.isclose(
             engine.pressure_episodes.high_threshold,
@@ -1456,11 +1461,11 @@ class PACEEvictionEngine:
         engine._lru_bypass_count = count("lru_bypass_count")
         engine._current_step = count("current_step")
         if (
-            engine.marginal_prefix_coverage._last_scheduler_step
+            engine.chain_anchor_recency._last_scheduler_step
             > engine._current_step
         ):
             raise ValueError(
-                "PACE marginal prefix coverage scheduler step exceeds engine state"
+                "PACE chain anchor recency scheduler step exceeds engine state"
             )
         last_applied = snapshot.get("last_applied_prefix_break_feedback")
         if last_applied is not None:
@@ -1540,7 +1545,7 @@ class PACEEvictionEngine:
             )
             self.chain_credit.clear()
             self.selector = PACEExpertSelector()
-            self.marginal_prefix_coverage.clear()
+            self.chain_anchor_recency.clear()
             self._pending_evictions.clear()
             self._applied_physical_evictions.clear()
             self._committed_logical_evictions.clear()

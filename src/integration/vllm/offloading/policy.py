@@ -1796,8 +1796,8 @@ class SAVERPolicyCoordinator:
                         "pressure_episode": pace["pressure_episode"],
                         "expert_selector": pace["expert_selector"],
                         "chain_credit": pace["chain_credit"],
-                        "marginal_prefix_coverage": pace[
-                            "marginal_prefix_coverage"
+                        "chain_anchor_recency": pace[
+                            "chain_anchor_recency"
                         ],
                         "resident_shadow": pace["resident_shadow"],
                         "last_applied_prefix_break_feedback": pace[
@@ -2166,8 +2166,8 @@ class SAVERPolicyCoordinator:
                             "group_index": int(get_offload_group_idx(key)),
                             "expected_kv_groups": int(self.expected_kv_groups),
                             "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
-                            "pace_marginal_prefix_coverage_tier": (
-                                self.eviction_engine.marginal_prefix_coverage_tier(
+                            "pace_chain_anchor_recency_clock": (
+                                self.eviction_engine.chain_anchor_recency_clock(
                                     self.content_id(key),
                                     current_step=self._step,
                                 )
@@ -2361,8 +2361,8 @@ class SAVERPolicyCoordinator:
                     {
                         "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
                         "pace_compiled_only": True,
-                        "pace_marginal_prefix_coverage_tier": (
-                            self.eviction_engine.marginal_prefix_coverage_tier(
+                        "pace_chain_anchor_recency_clock": (
+                            self.eviction_engine.chain_anchor_recency_clock(
                                 self.content_id(key),
                                 current_step=self._step,
                             )
@@ -2877,8 +2877,8 @@ class SAVERPolicyCoordinator:
             "expected_kv_groups": int(self.expected_kv_groups),
             "pace_compiled_contract": PACE_COMPILED_STATE_CONTRACT,
             "pace_compiled_only": True,
-            "pace_marginal_prefix_coverage_tier": (
-                self.eviction_engine.marginal_prefix_coverage_tier(
+            "pace_chain_anchor_recency_clock": (
+                self.eviction_engine.chain_anchor_recency_clock(
                     self.content_id(key), current_step=self._step
                 )
             ),

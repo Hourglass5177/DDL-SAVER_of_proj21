@@ -17,6 +17,7 @@ from src.saver.scoring.features import (
     TOKEN_PREFIX_BOUNDARY,
 )
 from src.saver.scoring.pace_learner import (
+    PACE_CHAIN_ANCHOR_RECENCY_CLOCK_MAX,
     pace_effective_pressure,
 )
 from src.saver.storage.base import Tier
@@ -816,8 +817,8 @@ def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
         "pressure_episode": pace_state.get("pressure_episode"),
         "expert_selector": pace_state.get("expert_selector"),
         "chain_credit": pace_state.get("chain_credit"),
-        "marginal_prefix_coverage": pace_state.get(
-            "marginal_prefix_coverage"
+        "chain_anchor_recency": pace_state.get(
+            "chain_anchor_recency"
         ),
         "resident_shadow": pace_state.get("resident_shadow"),
         "last_applied_prefix_break_feedback": pace_state.get(
@@ -889,22 +890,22 @@ def _reproduce_pace_decision(decision: Mapping[str, Any]) -> list[str]:
                 "pace_compiled_contract"
             ),
             "pace_compiled_only": signals.get("pace_compiled_only"),
-            "pace_marginal_prefix_coverage_tier": signals.get(
-                "pace_marginal_prefix_coverage_tier"
+            "pace_chain_anchor_recency_clock": signals.get(
+                "pace_chain_anchor_recency_clock"
             ),
         }
-        coverage_tier = captured_compiled[
-            "pace_marginal_prefix_coverage_tier"
+        anchor_clock = captured_compiled[
+            "pace_chain_anchor_recency_clock"
         ]
         if (
             captured_compiled["pace_compiled_contract"]
             != PACEEvictionEngine.compiled_state_contract
             or captured_compiled["pace_compiled_only"] is not True
-            or type(coverage_tier) is not int
-            or not 0 <= coverage_tier <= 15
+            or type(anchor_clock) is not int
+            or not 0 <= anchor_clock <= PACE_CHAIN_ANCHOR_RECENCY_CLOCK_MAX
         ):
             raise ContractError(
-                "native PACE compiled coverage candidate state is invalid"
+                "native PACE compiled chain anchor candidate state is invalid"
             )
         candidates.append(
             (
