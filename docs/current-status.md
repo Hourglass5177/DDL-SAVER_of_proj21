@@ -232,6 +232,25 @@ prefix token增量；baseline为7点LRU汇总。guardrail为低压稳定点不�
 fallback为0且有界状态不溢出。汇总主指标非正或任一guardrail失败即停止并只做一次结果归因；通过
 也只形成Candidate方向，不直接解锁heldout、原生A/B、goodput或容量搜索。
 
+上述适应性套件已经一次性完成并按guardrail **No-Go**。7点合计连续prefix从LRU `609,984`增至
+`737,344`，增加`127,360 tokens / +9.297328 pp`，6/7点非负：低压稳定`0 pp`、高压稳定
+`+18.161596 pp`、渐变`+15.061475 pp`、RAG `+15.542763 pp`、Agent分支`+1.293103 pp`、
+模型切换`+1.682692 pp`。唯一增长对话为`-2,512 / -2.303404 pp`，超过单点`-1 pp`停止线；
+其future control headroom为0，但424次决策中421次偏离LRU且只有3次Ghost召回，损失集中在shift
+`-5.164474 pp`。这说明下一结构缺口是“有效Ghost证据不足时退回LRU”，不是热度常数或速度。
+
+模型切换点首次运行在策略前因混合block bytes被旧单geometry helper拒绝，保持N/A；修复只给
+analysis-only chain runner显式mixed-bytes路径，production replay默认合同未放宽。随后聚焦
+`23 passed`，只重跑该失败点一次，fallback为0；其余6点和LRU均未重跑。RAG的57次Ghost capacity
+eviction是有界表正常替换，最终count未超过capacity，不误判为溢出。suite summary SHA为
+`8f410ed6...cd794`；完整证据见
+[Fast与适应性套件审计](analysis/2026-08-06-ghost-chain-survival-fast-and-adaptability.md)。
+
+当前唯一下一步仅是`ghost-chain-survival-evidence-gated-takeover.v1`静态/Signal设计：使用已完成
+Ghost recall的有界快慢证据决定高压下是否让chain heat接管，证据不足保持LRU。不得调整现有EWMA、
+seed/rate/capacity，不repeat v1，不运行heldout、原生A/B、goodput或容量搜索；新Signal必须同时把
+增长对话恢复到LRU附近并保留校准、高压稳定、渐变、RAG和Agent方向的主要收益，否则停止本家族。
+
 ### 已完成的workload前置审计
 
 生存排序、window-local SIEVE、single-victim incoming admission、局部后代叶、已闭合链transition和
