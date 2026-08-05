@@ -325,6 +325,17 @@ def _structural_signal(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _headroom_audit(args: argparse.Namespace) -> dict[str, Any]:
+    from .headroom_audit import write_headroom_audit
+
+    return write_headroom_audit(
+        access_path=args.access,
+        access_manifest_path=args.access_manifest,
+        capacity_bytes=args.capacity_bytes,
+        output_path=args.output,
+    )
+
+
 def _compare(args: argparse.Namespace) -> dict[str, Any]:
     access_rows, access_manifest = load_access_artifact(
         args.access,
@@ -728,6 +739,15 @@ def build_parser() -> argparse.ArgumentParser:
     structural.add_argument("--cost-samples", type=_path)
     structural.add_argument("--output-dir", required=True, type=_path)
     structural.set_defaults(handler=_structural_signal)
+
+    headroom = subparsers.add_parser(
+        "headroom-audit",
+        help="summarize analysis-only LRU and bounded/full Belady headroom",
+    )
+    _add_access_arguments(headroom)
+    headroom.add_argument("--capacity-bytes", required=True, type=int)
+    headroom.add_argument("--output", required=True, type=_path)
+    headroom.set_defaults(handler=_headroom_audit)
 
     analyze = subparsers.add_parser(
         "analyze",

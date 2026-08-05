@@ -510,3 +510,34 @@ SSD容量，不运行新原生点。策略层下一次重入必须来自sql独�
 要么64候选内出现足量、因果且可行动的victim分叉，要么有限SSD容量中出现可归因的有价值块竞争。
 否则冻结LRU并停止继续堆策略公式；需要全局queue、精确请求前demand、payload压缩或promotion变化的
 方向属于明确的架构边界扩张，不能冒充当前策略合同内的小改。
+
+## 15. 全局未来Oracle也证明当前trace缺少大收益空间
+
+为区分“64窗口限制”与“workload本身接近LRU”，最后运行一次不产出decision工件的
+`oracle-action-surface-audit.v1`。分析器先逐项复现冻结bounded Belady的overall、五phase、六scenario
+和47,951次决策，再把同一未来next-use oracle的候选范围从LRU最旧64块扩大到全部455个resident。
+LRU仍直接引用冻结evaluation，没有形成新baseline点。
+
+| 范围 | 连续prefix tokens | 相对LRU | 决策数 | 非LRU victim |
+|---|---:|---:|---:|---:|
+| LRU authority | 1,168,704 | 基线 | 49,381 | 0 |
+| bounded Belady 64 | 1,190,448 | `+21,744 / +1.105957 pp` | 47,951 | 47,817 |
+| full-resident Belady 455 | 1,223,536 | `+54,832 / +2.788900 pp` | 45,954 | 45,904 |
+
+full oracle相对bounded再增加33,088个连续tokens（`+1.682943 pp`），但相对LRU的797,376个miss
+tokens只减少54,832，即6.88%。这已经使用不可部署的完整未来信息；其continuous值仍只是以普通命中
+最优为目标的Belady轨迹观测，不应写成连续prefix数学上界。即便如此，它足以回答工程问题：在当前
+trace和455块容量上，单靠扩大victim范围不可能产生用户要求的较大提升。
+
+因此不申请扩大64窗口，不实现全局queue或Belady近似，也不通过换容量重做结论。与sql的解耦重入
+接口收敛为一份紧凑headroom摘要：新workload在冻结配置下报告LRU连续prefix、bounded/full oracle
+差、oracle相对LRU miss-token降幅、64窗口可行动分叉数和有限SSD容量中的有价值块竞争。oracle与
+scenario/phase继续只在分析侧；只有新trace先证明明显更大的理论空间，策略侧才设计保留Ghost负熵
+乘法更新和高压快速适应的因果候选。
+
+该接口现已实现为`experiments.policy_replay headroom-audit`。它在云端冻结122,880-event access上
+逐字段复现旧LRU和bounded Belady的overall/phase/scenario，并再次得到full结果；单次约25秒，只写
+紧凑summary。实际压力摘要确认LRU 49,381次replacement、决策前occupancy pressure始终为1、access
+miss率40.56%，但13,219次victim回访中只有104次（占全部victim 0.2106%、占回访0.7867%）造成首个
+prefix缺口，另13,115次只是scatter。由此以后先同时检查“资源压力、oracle空间、有效反馈密度”，
+不再把缓存塞满或phase标签本身当作策略可辨识性。

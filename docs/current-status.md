@@ -203,19 +203,34 @@ completed完全相同。后续3 RPS工件虽证明SSD恢复可帮助SLO goodput�
 reuse，只有29个未reuse且安全删除的写入上界约9.5%；没有SSD容量竞争或“另一个块因错误选择未被
 保留”的证据。新backing learner至多先改变写放大，不能据此预测上下文或命中增加，故不实现。
 
-当前没有已授权策略性能冲刺。下一次重入只接受sql侧新workload/trace提供的独立证据：在不改策略
-输入标签的前提下，64候选内出现足量可解释victim分叉，或SSD容量下出现可归因的有价值块竞争；否则
-继续使用冻结LRU，策略层不再堆公式。若要绕过该结论，必须明确扩张当前保护边界（例如全局queue、
-请求前精确demand、payload/压缩或promotion），不能伪装成现有策略小改。
+`oracle-action-surface-audit.v1`已经闭合并停止扩窗方向。临时分析器逐项复现冻结bounded Belady的
+overall、五phase、六scenario和47,951次决策；full-resident Belady随后查看全部455个resident。相对
+冻结LRU，bounded oracle连续prefix为`+21,744 tokens / +1.105957 pp`，full oracle也只有
+`+54,832 / +2.788900 pp`；LRU的797,376个miss tokens仅理论减少6.88%。full仍使用不可部署的未来
+信息，且其continuous只是普通Belady的观测值，不是专门连续prefix最优解。即使拿到完美未来并违反
+64窗口，当前trace也没有用户要求的较大收益空间，故不申请扩窗或全局queue、不实现oracle近似器。
+
+上述临时分析已收敛为`experiments.policy_replay headroom-audit`，作为sql→policy的独立紧凑接口。
+它不生成decision trace或新SHA，一次同时给出LRU/bounded/full、实际miss/replacement/occupancy压力、
+64窗口分叉和victim首缺口反馈密度。云端冻结access单次约25秒，逐字段复现旧LRU/bounded的overall、
+phase和scenario，并复现full结果。LRU的49,381次replacement都发生在occupancy pressure 1.0，access
+miss率40.56%；但13,219次victim回访只有104次是首个prefix缺口，13,115次为scatter。容量高压成立，
+可学习的连续prefix反馈仍极稀疏。
+
+当前没有已授权策略性能冲刺。下一次重入必须先由sql侧新workload/trace证明更大的LRU→oracle
+headroom，并同时给出生产因果信号的可行动分叉；否则继续冻结LRU。该要求只约束双方交换的headroom
+摘要，不把oracle、scenario/phase或未来标签送入策略。
 
 指标优先级不变：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
 连续prefix命中 > 平均/P95延迟和资源。当前准入Fast仅是逻辑代理No-Go，既没有也不得声称原生收益。
 
 ### 下一步
 
-等待并只读接收sql侧新workload/trace headroom摘要，不要求她改policy合同或把scenario/phase等标签
-送入策略。新摘要只需区分CPU窗口可行动分叉、SSD有价值竞争和真实连续prefix/上下文计量；任一项有
-明确headroom后再登记一个单固定点Fast。现有LRU实现、输入和固定点未变时继续继承旧基线。
+等待sql侧新workload/trace；策略侧直接用`headroom-audit`生成紧凑摘要，不要求她修改policy接口。
+新负载应同时具备高到达率、工作集略大于容量、重复长prefix、多租户冷热竞争、热点迁移和突发概念
+漂移。先看实际资源压力、LRU→bounded/full oracle空间和首缺口反馈密度；任一明显不足就丢弃负载，
+不写新策略。有明确大headroom后只登记一个高压因果候选Fast；候选获益后再补低压LRU旁路，最后才
+申请原生上下文扩展/吞吐A/B。现有access、容量和实现未变时直接复用摘要和冻结LRU，不重复运行。
 
 ### 本阶段停止条件
 
@@ -242,6 +257,12 @@ reuse，只有29个未reuse且安全删除的写入上界约9.5%；没有SSD容�
   workload schema才能产生，则本轮立即No-Go，不用选择性阈值或队列参数制造伪差异；
 - multi-tier审计已由相同物理结果和缺少SSD有价值竞争证据触发No-Go；不新增backing learner、准入
   阈值、watermark、队列预算或原生固定点；
+- full-resident Belady只作不可部署的理论上界；必须先逐项复现冻结bounded Belady overall/phase/
+  scenario，失败则结果无效；不产出策略decision、不运行heldout/native/goodput；
+- full oracle已仅比LRU高`2.788900 pp`连续prefix、减少6.88% LRU miss tokens，扩窗/全局queue路线
+  停止；不实现Belady近似、扩大窗口或重跑容量来绕过；
+- 新workload先用`headroom-audit`做一次summary-only筛选；只有容量/命中压力、oracle空间和首缺口
+  反馈密度同时成立才进入策略Fast，否则立即换负载；不因同一输入重复跑LRU或oracle；
 - 不提前运行heldout、原生A/B、goodput、容量搜索或完整矩阵，也不把逻辑代理写成原生收益。
 
 ### 已冻结实现与环境证据

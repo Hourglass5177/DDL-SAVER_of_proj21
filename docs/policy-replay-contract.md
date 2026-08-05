@@ -27,6 +27,7 @@
 | `saver.policy-comparison.v1` | candidate相对LRU与bounded Belady的门禁 | 否 |
 | `saver.policy-window-analysis.v1` | 同策略full/bounded决策逐事件流式对齐 | 否；只作跨mode诊断 |
 | `saver.policy-window-comparison.v1` | full/bounded命中、阶段和场景差值 | 否；不能产生正式资格 |
+| `saver.analysis-policy-headroom.v1` | 新workload的LRU、bounded/full oracle及反馈密度紧凑筛选 | 否；analysis-only且使用未来信息 |
 | `saver.policy-alpha-selection.v1` | calibration上固定alpha网格的单次选择 | 否 |
 | `saver.native-reference-snapshot.v1` | 每个原生decision的独立完整快照 | 只供reference replay |
 | `saver.benchmark-bundle-lock.v1` | trace/access/oracle/workload/指标的跨队友只读锁 | 否；只作authority |
@@ -353,6 +354,35 @@ Fast/Candidate资格，禁止把本次输出回填成自己的预登记authority
 Fast还要求semantic stable、绝对逻辑净节省为正且不低于LRU的90%，decision
 total-wall P95不超过LRU的3倍。缺成本时Fast固定No-Go而Signal仍可裁决；无论结果如何，
 `heldout_authorized`和`native_ab_authorized`都固定为`false`，必须由后续独立书面Go解锁。
+
+### 5.2 Workload到策略的headroom交接
+
+`python -m experiments.policy_replay headroom-audit`是新workload进入策略设计前的廉价筛选器：输入
+一份已验证access stream/manifest和唯一CPU容量，输出`saver.analysis-policy-headroom.v1`紧凑JSON。
+它独立滚动LRU、严格`max(64,4*n)`物理窗口Belady和full-resident Belady，不生成decision trace、
+不创建新SHA，也不把next-use、phase或scenario传给任何policy对象。未来信息只存在于analysis-only
+oracle循环；结果不能冒充可部署策略、原生命中、吞吐或有效上下文扩展。
+Belady优化的是普通next-use miss；其轨迹上的连续prefix结果是廉价headroom代理，不是连续prefix的
+数学最优上界，输出必须显式保留这一claim boundary。
+
+交接摘要至少包括：
+
+- LRU实际access miss率、replacement触发率、决策前`resident_bytes/capacity_bytes`及窗口截断率；
+- 三路overall/phase/scenario普通命中与连续prefix命中，以及两种oracle相对LRU的token、百分点和
+  LRU miss-token降幅；
+- bounded/full最大候选数、非LRU决策/受害者数；
+- 每路被淘汰对象后续回访数，其中真正造成请求首个prefix缺口与首缺口后scatter回访分别计数。
+
+pressure必须来自上述实际occupancy、miss和replacement观测；`cold/learn/shift/adapt/recall`只用于
+事后解释，不能再充当资源压力。缓存满但full oracle仍只比LRU略好，或绝大多数回访只是scatter，
+都表示该workload不适合验证新在线淘汰策略，应直接换负载而不是改公式、加seed或扫参数。
+
+sql侧只负责冻结具有高到达率、工作集略大于容量、重复长prefix、多租户冷热竞争、热点迁移和突发
+概念漂移的access/manifest；策略侧只消费上述摘要，不要求sql改policy接口或提供未来标签。新trace
+先跑一次headroom audit；只有oracle空间和首缺口反馈密度足以支撑明显收益，`current-status`才可登记
+一个高压单固定点Fast。候选显著获益后才补低压LRU旁路guardrail，最后才申请原生有效上下文扩展和
+吞吐A/B。工具不内置机械Go阈值；每次冲刺在`current-status`只写一个最小值得继续的收益。相同
+access、容量和实现的已闭合摘要直接复用，不重复运行。
 
 ## 6. 成本与指标
 
