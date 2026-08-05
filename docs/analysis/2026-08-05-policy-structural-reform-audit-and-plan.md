@@ -470,3 +470,43 @@ workflow hint**：来源必须在生产请求进入前真实存在，schema与sq
 这是对policy信号合同的实质扩张，不能由本报告自行授权。若不允许新增这类生产可得信号，则当前
 64窗口、无未来的通用策略层应停止继续堆候选，把比赛资源转向有效上下文测量、workload代表性或已
 允许的数据路径瓶颈。
+
+## 13. Cache-class乐观上界仍无行动差异
+
+用户继续Go后先闭合了生产可得性：vLLM 0.23.0会把公开请求字段`kv_transfer_params`原样放进
+`ReqContext`，`SAVERTieringOffloadingManager.on_new_request()`收到它的时间早于逐块external-prefix
+lookup。因而可选应用hint不需要修改vLLM或新建传输通道；当前缺的是语义信号及其收益证据。
+
+随后只运行一次`cache-class-signal-audit.v1`。冻结access中的analysis-only `scenario`被临时当作
+理想应用已经提供的粗类别；策略只用已经到达的请求做一阶转移统计，每个content的类别在请求边界
+提交，在当前64块LRU窗口内保留current/online-next class。首次临时执行因错误地只收集一个候选而
+判无效；修复为严格64窗口后，冻结LRU overall、五phase和六scenario均逐字复现。
+
+有效结果没有留下模糊空间：49,381次容量决策的`max_window=64`，但`non_lru_count=0`；候选普通与
+连续prefix均为`1,168,704 / 59.443359375%`，相对LRU严格`+0 tokens / +0 pp`，高压力三阶段也为
+`+0 pp`。粗类别即使理想提前到达，也没有在当前窗口中提供“LRU头应被保护、另一个块应被淘汰”的
+可行动区分。故cache-class/workflow-hint路线停止，不实现合同，不试更细类别、字段组合、高阶转移、
+平滑、分区、seed/rate/capacity或heldout。
+
+这个结果进一步说明CPU replacement已不是高收益入口。下一步只读审计策略层对现有SSD backing的
+选择权：如果公平LRU尚未等价使用全部SSD容量，可以在不改SSD格式、payload、allocator、ref、
+promotion和异步数据面的前提下，让Ghost在线学习决定哪些CPU驱逐块值得保留到既有SSD层，直接面向
+有效上下文与真实GPU-ready恢复；若LRU已同等全量backing，则该方向也在实现前停止。
+
+## 14. Multi-tier backing也缺少可竞争headroom
+
+只读调用链确认普通run使用deferred/adaptive backing；LRU与在线策略共享同一store/backing、SSD容量、
+队列和promotion合同，区别主要是CPU victim learner及其反馈。已有同数据面原生policy pair已经给出
+最便宜的反事实：两边demote/promote均为`342/561`、physical external-hit均为`9680 tokens`、
+SSD→GPU completed均为`8976 tokens`，在线策略有281次学习更新而LRU为0，物理结果仍完全相同。
+
+后续3 RPS工件证明SSD路径本身可帮助固定压力点的SLO goodput，但它不证明选择性backing有新增命中
+空间。原始事件中306个backing块有277个明确reuse；剩余29个未reuse块即使全部安全省掉，也只对应
+约9.5%的SSD写入上界，且受trace结束右删失影响。更关键的是现有证据没有SSD容量竞争下“有价值块因
+错误选择未保留”的反事实。此时新learner首先优化的是写放大，不是有效上下文、goodput或连续prefix。
+
+因此multi-tier路线也在实现前No-Go：不新增backing learner，不调admission、watermark、队列预算或
+SSD容量，不运行新原生点。策略层下一次重入必须来自sql独立workload/trace改革后的真实headroom：
+要么64候选内出现足量、因果且可行动的victim分叉，要么有限SSD容量中出现可归因的有价值块竞争。
+否则冻结LRU并停止继续堆策略公式；需要全局queue、精确请求前demand、payload压缩或promotion变化的
+方向属于明确的架构边界扩张，不能冒充当前策略合同内的小改。

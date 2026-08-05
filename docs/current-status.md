@@ -191,22 +191,31 @@
 
 ### 当前唯一任务
 
-生存排序、window-local SIEVE、single-victim incoming admission、局部后代叶和已闭合链transition
-均已触发停止条件。当前没有已授权的性能冲刺；唯一任务是处理已经明确的**信息面瓶颈**：在不提供
-workflow/语义类别、未来请求或当前benchmark标签的合同下，miss时才对64个LRU候选行动的通用策略
-没有新的独立强信号。下一次结构改革要么新增一个生产可获得、因果且非未来的可选cache-class/
-workflow-hint合同，要么承认策略层在当前信号面停止并把资源转向更高收益层；该合同选择需要与用户及
-sql的workload/trace边界先对齐，不能由策略代码偷读`scenario/phase/tenant/prefix_group`。
+生存排序、window-local SIEVE、single-victim incoming admission、局部后代叶、已闭合链transition和
+`cache-class-signal-audit.v1`均已触发停止条件。hint审计确认现有vLLM公开`kv_transfer_params`确实可在
+external-prefix lookup前携带应用类别，无需改vLLM；但修正分析器窗口后，乐观使用analysis-only
+`scenario`的current+online-next-class规则在49,381次容量决策中**一次也没有偏离LRU头**，普通与连续
+prefix均严格`+0 tokens / +0 pp`。因此不实现cache-class合同，不做类别/字段/转移调参。
+
+多层只读审计也已在实现前停止。正常policy pair中LRU与在线策略共享deferred/adaptive backing、SSD
+容量和promotion数据面；既有480请求原生配对的demote/promote、physical external-hit和SSD→GPU
+completed完全相同。后续3 RPS工件虽证明SSD恢复可帮助SLO goodput，但306个backing块中277个已有
+reuse，只有29个未reuse且安全删除的写入上界约9.5%；没有SSD容量竞争或“另一个块因错误选择未被
+保留”的证据。新backing learner至多先改变写放大，不能据此预测上下文或命中增加，故不实现。
+
+当前没有已授权策略性能冲刺。下一次重入只接受sql侧新workload/trace提供的独立证据：在不改策略
+输入标签的前提下，64候选内出现足量可解释victim分叉，或SSD容量下出现可归因的有价值块竞争；否则
+继续使用冻结LRU，策略层不再堆公式。若要绕过该结论，必须明确扩张当前保护边界（例如全局queue、
+请求前精确demand、payload/压缩或promotion），不能伪装成现有策略小改。
 
 指标优先级不变：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
 连续prefix命中 > 平均/P95延迟和资源。当前准入Fast仅是逻辑代理No-Go，既没有也不得声称原生收益。
 
 ### 下一步
 
-先定义可选hint的来源、生产可得性、与sql生成器的独立schema、缺失时LRU fallback以及禁止未来泄漏
-边界；再用analysis metadata只做“该类信号值不值得正式接入”的上界审计。只有上界相对recency有
-显著独立性，才登记新的Fast Go。候选仍须保留Ghost引导的负熵正则乘法更新、快慢记忆、低压LRU
-保险与高压快速适应。没有这项合同选择和新书面Go前，不再改策略代码或运行性能点。
+等待并只读接收sql侧新workload/trace headroom摘要，不要求她改policy合同或把scenario/phase等标签
+送入策略。新摘要只需区分CPU窗口可行动分叉、SSD有价值竞争和真实连续prefix/上下文计量；任一项有
+明确headroom后再登记一个单固定点Fast。现有LRU实现、输入和固定点未变时继续继承旧基线。
 
 ### 本阶段停止条件
 
@@ -223,6 +232,16 @@ sql的workload/trace边界先对齐，不能由策略代码偷读`scenario/phase
   前，不运行heldout、原生A/B、goodput或容量搜索；
 - 已闭合链transition的乐观标签仍弱于recency且受trace顺序影响，不实现Markov/transition v1，不用
   更高阶、top-k、平滑、窗口或metadata调参绕过；
+- `cache-class-signal-audit.v1`只跑上述一个combined current/online-next-class规则；若未过整体、高压或
+  场景门，停止可选hint接线，不改字段组合、类别粒度、转移阶数、平滑、窗口、seed、rate或capacity；
+- analysis中的`scenario`只是乐观代理，禁止写入`PolicySignals`、PACE candidate metadata或生产
+  `kv_transfer_params`；真实hint必须由调用方独立提供，且其测试生成由sql侧合同拥有；
+- 修正后的hint固定点`max_window=64`、`non_lru_count=0`，故cache-class/workflow-hint路线已停止；不
+  实现合同、不试更细类别、prompt派生类别、next-step、字段组合或容量分区；
+- multi-tier审计若发现公平LRU已使用同等全量SSD backing，或收益必须修改SSD/promotion/allocator/
+  workload schema才能产生，则本轮立即No-Go，不用选择性阈值或队列参数制造伪差异；
+- multi-tier审计已由相同物理结果和缺少SSD有价值竞争证据触发No-Go；不新增backing learner、准入
+  阈值、watermark、队列预算或原生固定点；
 - 不提前运行heldout、原生A/B、goodput、容量搜索或完整矩阵，也不把逻辑代理写成原生收益。
 
 ### 已冻结实现与环境证据
