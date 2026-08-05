@@ -51,26 +51,29 @@
   同义，最终聚焦测试为`26 passed`和`46 passed`。唯一云端source粗筛的core/production/
   logical replay mean分别为`189.166/353.650/99.614 us`；logical replay超过冻结绝对可行上界
   `39.564 us`约`2.52x`，因此冻结为source No-Go，未运行canonical Fast，也未重跑LRU。
-- Ghost-PACE v8等价降本已实现：普通生产使用可信单group pair stream，普通replay直接扫
-  `ResidentCandidate`，selector与digest不再构造重复snapshot/rank对象；strict diagnostic/native
-  路径保留。聚焦验证为`27 passed in 11.37s`和`46 passed in 11.48s`。唯一有效云端source粗筛
-  core/production/logical replay mean为`18.615/43.359/31.647 us`，fallback 0且两步选择语义闭合；
-  logical replay低于`39.564 us`硬门，故只解锁一次canonical Fast，尚无命中或系统收益结论。
+- Ghost-PACE v8等价降本、聚焦验证、source拒绝门和唯一canonical Fast均已完成。source的
+  core/production/logical replay mean为`18.615/43.359/31.647 us`，但canonical的49,381次选择
+  与LRU逐次相同：连续prefix同为`1,168,704 / 59.443359375%`，净节省估算为`13.318850 s`，
+  低LRU `3.455186 s`。P95仅为LRU的`1.047487x`、fallback为0，故失败来自质量而非速度。
+  路由审计证明高压下两个proposal从未分歧；64个逻辑块event的utility衰减在长请求中早于
+  eviction窗口生效，信号全部回到中性。v8冻结为Fast No-Go，不repeat、不重跑LRU。
 
 ### 当前唯一任务
 
-v7已按source成本失败停止；v8在不改变候选、utility、压力、Ghost责任和反馈语义的前提下通过
-聚焦正确性及source成本门。当前唯一任务是**形成clean v8 checkpoint并运行一次canonical Fast**。
-只生成v8 decision/evaluation；冻结LRU、Belady、cost、access SHA、Qwen3-4B revision、455块容量、
-CPU 0与`logical_production_bounded`全部继承，不重跑纯LRU或任何旧固定点。
+v8已按唯一canonical Fast双主门失败停止。当前唯一任务是**Ghost-PACE v9请求链时钟改革**：
+保留v8的allocation-light热路径、64块LRU候选窗口、低压LRU旁路、双proposal、Ghost精确责任、
+事务反馈和负熵正则乘法权重更新，只把prefix-role utility的惰性衰减时钟从“每逻辑块event”改成
+“opaque request-chain generation”。这使学习证据按已完成请求老化，不会因单个长请求含数百块
+而在进入淘汰窗口前消失；不是调半衰期常数，也不读取request ID、未来长度或phase/scenario。
 
 Fast主门仍是连续prefix相对LRU至少`+0.25 pp`，且按冻结外部成本计算的净节省严格高于LRU；
 guardrail为fallback 0、P95不超过LRU `3x`、状态有界、无未来信息和`O(window)`。最终研究目标仍
 依次是有效上下文扩展、吞吐、连续prefix命中，再是延迟；本次逻辑Fast不会冒充原生上下文或吞吐
 结论。完整证据见[Ghost-PACE v6改革、实现与Fast审计](analysis/2026-08-05-ghost-pace-v6-policy-reform-audit.md)。
 
-纯LRU未修改，新carry-forward authority SHA为`f0c18b7d...6696`；v6 Fast adjudication SHA为
-`f274bcc2...8312`，目录manifest SHA为`6733b150...f454`。不自动授权Candidate、heldout或原生A/B。
+纯LRU未修改，v8 carry-forward authority SHA为`4b1596b7...03a`；v8 Fast adjudication、route
+audit与目录manifest SHA分别为`e07bee3c...5fc0`、`3b9e54a1...eeee`和`7700a413...e6fa`。
+不自动授权Candidate、heldout或原生A/B。
 
 ### 已冻结实现与环境证据
 
@@ -157,23 +160,25 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-先复核完整diff、记录source工件并形成clean checkpoint；随后在新的云端detached worktree只生成
-一次v8 canonical decision，使用既有source-first分析和冻结LRU authority裁决连续prefix、净节省
-及P95/fallback。若任一主门失败立即No-Go；双门通过也只解锁Candidate repeat，不能提前运行
-heldout、原生A/B、goodput、容量或完整消融。
+先实现v9的request-chain generation时钟及snapshot/identity升级，并用聚焦测试闭合成功、失败、
+重复和乱序finish，以及“event step跨数千但少于64个请求链时utility仍存活”的因果反例。随后只
+允许一次同云端CPU 0 source拒绝门；除logical replay mean仍须`<=39.564 us`外，必须先用微型
+因果trace证明高压proposal实际分歧、低压仍为LRU。全部前门通过才形成clean checkpoint并运行
+一次canonical Fast；不重跑纯LRU。任一前门或Fast双主门失败立即停止，不进入heldout/native。
 
 ### 立即停止条件
 
 - 修改超出策略、replay、直接合同、聚焦测试和必要信号接线的范围；
-- 继续调v6/v7权重、utility常数或Ghost容量，或复活`ghost-pace.v1/v2/v3/v4/v5/v6/v7`固定点；
+- 继续调v6/v7/v8权重、utility常数或Ghost容量，或复活`ghost-pace.v1/v2/v3/v4/v5/v6/v7/v8`固定点；
 - 追加seed/rate/8192、换容量或绕过任一已冻结双门失败；
-- v8改变v7候选集合、proposal、压力、utility、Ghost责任或反馈语义，或需要request ID、
-  phase/scenario、未来长度、窗口外victim状态；
+- v9改变v8候选集合、proposal、压力、Ghost责任或prefix-role含义，或需要request ID、
+  phase/scenario、未来长度、窗口外victim状态；允许的唯一语义变化是utility改用opaque
+  request-chain generation惰性衰减；
 - access role、utility、生产/replay同义、事务责任或既有因果microtrace任一聚焦合同失败；
-- 常见单group、`n=1`热路径仍构造逐候选metadata dict/wrapper、rank map或四份snapshot dict；
-- 重跑已经通过的v8 source，或重跑未修改的LRU/Belady/cost；
-- canonical身份未绑定clean v8 checkpoint、冻结access/cost/capacity/model/CPU，或生成第二遍v8
-  decision来绕过第一次结果；
+- 常见单group、`n=1`热路径重新构造逐候选metadata dict/wrapper、rank map或四份snapshot dict；
+- 重跑已经通过的v8 source/canonical，或重跑未修改的LRU/Belady/cost；
+- v9 source前未证明跨长event间距的utility存活和高压proposal分歧，或canonical身份未绑定clean
+  v9 checkpoint、冻结access/cost/capacity/model/CPU；
 - ledger打开后改变冻结v4 decision semantic、选择计时边界或policy持久状态超过`O(1)`；
 - ledger行含request ID、phase/scenario、未来长度，或汇总不能闭合tracker真实计数；
 - v4三态依赖未来request length、raw request ID、phase/scenario，或把unknown伪装成false；

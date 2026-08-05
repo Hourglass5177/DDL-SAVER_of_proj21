@@ -649,3 +649,57 @@ Qwen3-4B revision、455块容量、CPU 0与`logical_production_bounded`全部继
 至少`+0.25 pp`且外部冻结成本净节省严格高LRU；guardrail为fallback 0、P95 `<=3x`、无未来、
 有界状态和`O(window)`。任一主门失败立即No-Go，不repeat；双门通过也只解锁Candidate，
 heldout/native/goodput仍需单独Go。
+
+## 16. v8 canonical Fast裁决与v9结构改革Go
+
+v8已形成并推送clean checkpoint
+`45e7eecb44aa8b11a6cbbe0c869a39cf708298b5`。云端通过本地bundle建立精确detached worktree
+`/root/autodl-tmp/proj21-v8-fast-45e7eec`，运行前后均为该HEAD且clean；没有fetch或修改旧脏树。
+唯一candidate decision使用CPU 0、`PYTHONHASHSEED=0`、容量`1073479680`、
+`logical_production_bounded`及冻结access stream SHA `422ace7f...a688b`。LRU未重跑；evaluation与
+replay中LRU关键函数的AST SHA逐项等于冻结authority，carry-forward authority SHA为
+`4b1596b7abeccaf6a5ee18e02aaca0a21418d897e9a53f6320044554649cd03a`。
+
+唯一Fast结果如下：
+
+| 指标 | 冻结LRU | Ghost-PACE v8 | 差值/裁决 |
+|---|---:|---:|---:|
+| continuous-prefix tokens / rate | `1,168,704 / 59.443359375%` | `1,168,704 / 59.443359375%` | `0 / 0 pp`，未达`+0.25 pp` |
+| decision select sum | `0.536348026 s` | `3.705078508 s` | `+3.168730482 s` |
+| decision total-wall sum | `55.131961296 s` | `58.587147433 s` | `+3.455186137 s` |
+| decision total-wall P95 | `1.295734 ms` | `1.357265 ms` | `1.047487x`，guardrail通过 |
+| 外部冻结成本净节省 | `16.774036394 s` | `13.318850257 s` | `-3.455186137 s`，主门失败 |
+| fallback | `0` | `0` | 通过 |
+
+v8共49,381次decision。逐事件路由对账显示candidate window和最终victim均与LRU完全相同，
+`prefix_utility`被选中0次；49,069次记录为高压两专家recency共识，312次为低压LRU旁路。
+中性`0.5/0.5`先验下，任何首次高压proposal分歧本应确定性选出`prefix_utility`，故该结果不是
+selector偏好造成，而是两proposal从未分歧。按phase/scenario拆分也全部等于LRU。
+
+根因是utility的epoch使用全局逻辑块`event_seq`，半衰期为64 events，且计数为4-bit整数。一次
+已提交观测跨过下一个64-event epoch便右移为0；canonical请求本身可包含数百逻辑块，因此已完成
+请求的学习证据往往在内容进入或再次进入64块eviction窗口前就归零，所有tier重新中性并按LRU
+tie-break。v8因此冻结为**Fast No-Go**；没有repeat、heldout、原生A/B、goodput、容量搜索或
+LRU/Belady/cost重跑。
+
+工件目录为`/root/autodl-tmp/ghost-pace-v8-fast-45e7eec`。decision、summary、run manifest、
+evaluation-no-cost SHA分别为`3bff090c...f3dc`、`f42b0f8b...d46d`、`0d8466a1...b7a`、
+`f07696ff...d6`；Fast adjudication、route audit、command evidence和目录manifest SHA分别为
+`e07bee3c...5fc0`、`3b9e54a1...eeee`、`1cc544d2...fc0`、`7700a413...e6fa`。
+
+新增缺陷记录：
+
+| ID | 缺陷 | 处置 |
+|---|---|---|
+| D159 | prefix-role utility把逻辑块event当作学习时间；长请求在一次真实复用机会出现前就可跨越多个epoch，使稀疏4-bit证据归零并令v8全程退化为LRU | v8 Fast No-Go；v9只把惰性衰减改为opaque request-chain generation，不调常数、权重或Ghost容量 |
+| D160 | 聚焦测试只验证立即可见和人为event-step衰减，source语义检查修正后又在同step写/读；均未覆盖“数百block后才进入eviction窗口”的真实信号寿命，因此成本门通过却未证明proposal可分歧 | v9 source前新增跨数千event、少于64个generation的存活反例，以及高压分歧/低压LRU因果microtrace |
+
+v9保留v8全部候选、压力、Ghost、反馈事务和allocation-light transport。唯一算法变化是utility
+tracker维护单调`max(generation)`请求链时钟，以请求链epoch记录和惰性衰减；重复或乱序finish不能
+回退/多推进时钟，失败请求仍在finish边界推进已发生generation，首次miss选择只能读取此前已提交
+请求证据。snapshot、scoring/compiled/engine contract和policy ID必须升级，历史v8保持只读。
+
+Fast顺序固定为：先闭合事务/乱序/重复/snapshot及跨长event间距测试；再用因果microtrace证明
+高压proposal实际分歧、低压仍为LRU；然后只运行一次同云端source粗筛，logical replay mean仍须
+`<=39.564 us`。全部通过才允许clean v9 checkpoint上的一次canonical Fast，继承冻结LRU。主门仍
+为continuous prefix至少`+0.25 pp`且净节省严格高LRU；任一失败立即停止，heldout/native不解锁。
