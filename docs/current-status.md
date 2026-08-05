@@ -65,8 +65,8 @@
   产生`prefix_utility→recency`分歧；replay低于`39.564 us`硬门。唯一canonical Fast随即完成：
   普通命中`-512`、连续prefix `-2,624 / -0.133464 pp`，净节省代理低LRU `5.677971 s`；P95仅
   `1.053344x`且fallback 0。全部质量负差只来自`multi_tenant`，v9冻结为Fast No-Go，不repeat。
-- Ghost-PACE v10联合改革已在`gzy@239261ae7aa9237920a041cf16850dabb36df3ac`之上完成实现，尚未
-  提交或运行性能点。候选将v9纯度proposal替换为事务提交、request-generation衰减的0–15连续
+- Ghost-PACE v10联合改革已在`gzy@239261ae7aa9237920a041cf16850dabb36df3ac`之上完成实现、提交和
+  唯一Fast性能点。候选将v9纯度proposal替换为事务提交、request-generation衰减的0–15连续
   prefix绝对频度，并加入最多512项、只作反馈的resident shadow；selected-exclusive真实删除发布
   Ghost，alternative-exclusive保留项发布shadow，二者只在selected/applied、fallback和完整逻辑
   geometry于terminal close严格闭合后原子发布。同链两专家等损失减去共同baseline后保持中性；
@@ -90,21 +90,41 @@
   与LRU共有event中8,816次选择不同victim；v10相对v9也改变1,881次选择，但overall及全部
   phase/scenario普通与连续命中均逐字等于v9。v10据双主门冻结为Fast No-Go，不repeat、不进入
   heldout、原生A/B、goodput、容量或矩阵。
+- v10后group-level只读因果特征审计已完成：没有调用policy或生成decision，只从冻结LRU轨迹重建
+  49,381个64块窗口、3,160,384条candidate row，输出
+  `/root/autodl-tmp/ghost-pace-v10-feature-audit-39a5446/prefix-feature-audit.json`，SHA
+  `6f375ef0...29b1`。v10 absolute prefix frequency的一跳oracle tie为82.663%、mean regret
+  1.201838；按已完成请求实际连续prefix计算的`prefix_support_total`为97.610%/0.013160，严格优于
+  LRU 12,535窗、无更差窗。但纯position、past-suffix和旧chain-value在合成trace上与oracle 100%
+  塌缩，属于结构混淆，禁止复活为静态frontier。稳定policy/replay合同此前仍写v9，已仅以文档
+  修正为v10 identity、frequency和terminal bilateral loss（D174）；审计label文字歧义及trace混淆
+  记为D175/D176，工件只作路线筛选，不作Candidate资格。
 
 ### 当前唯一任务
 
-v9/v10均已冻结。当前唯一任务退回**只读的group-level因果特征路线审计**：解释为什么纯度与
-绝对prefix频度在高压窗口内大量改变victim，却没有任何正收益phase/场景；只允许研究已经观测且
-能预测未来连续prefix复用的group/chain信号，以及如何继续保留Ghost引导的在线适应。审计形成
-新的可证伪proposal和复杂度预算前，不实现v11、不调权重/半衰期/Ghost或shadow容量。公开名称
-固定为“Ghost引导的负熵正则乘法权重更新”，不把它夸大成完整FTRL-Proximal。
+只读审计已闭合，v9/v10继续冻结。当前唯一任务书面Go为**Ghost-PACE v11事务化已观测边际prefix
+覆盖（`marginal_prefix_coverage`，MPC）Fast冲刺**：以干净已完成请求中第`i`个真实prefix hit
+实际支撑的剩余连续块数`L-i`替换v10单块绝对频度proposal；冷对象无support并按LRU tie。保留
+64块LRU窗口、低压硬LRU、双专家fast/slow pressure mixer、terminal双侧Ghost/shadow相对loss和
+公开名称“Ghost引导的负熵正则乘法权重更新”。禁止把纯token position、request/tenant ID、
+phase/scenario、未来长度/next-use/fanout送入排序，也不把它称为完整FTRL-Proximal、GL-Cache、
+LHD或SAECache。
+
+本冲刺瓶颈假设：v10只计“命中过几次”，没有计“一次正确保留能延长多少连续上下文”；固定
+measurement为原canonical 480×4096、suffix128/output32、455块bounded、CPU0单candidate。LRU
+不重跑，carry-forward continuous `1,168,704 / 59.443359375%`、P95 `1.295734 ms`、净节省
+`16.774036394 s`及authority SHA `97d063b6...33f8`。主要逻辑指标为continuous-prefix rate，
+最小值得继续为相对LRU至少`+0.25 pp`且冻结成本净节省严格高于LRU；guardrail为fallback 0、
+decision total-wall P95不超过LRU `3x`、状态有界、无未来信息和`O(window)`。当前Go只覆盖聚焦
+实现/正确性和正确性通过后的一次candidate fixed point；不授权repeat、heldout、原生A/B、
+goodput、容量或矩阵。
 
 v9证明请求链时钟修复后prefix utility不再静默退化：`prefix_utility`实际选择8,546次，覆盖全部
 phase与场景，49,374个与LRU共有的decision中18,476个victim不同；但除`multi_tenant`外所有最终
 命中与LRU相同，而`multi_tenant`普通/连续反而`-512/-2,624`。v10不再调时钟、权重、utility常数
 或Ghost容量，也不复活v9纯度proposal。代码审计另发现generic multi-group最后一组可能被按剩余
 `n`截断并过早登记logical Ghost（D165）、summary路径缺少learner terminal close（D166）、v9
-ledger无法表达双侧相对loss（D167）；三项必须在聚焦实现/测试中闭合。
+ledger无法表达双侧相对loss（D167）；三项均已在v10聚焦实现/测试中闭合。
 
 Fast主门仍是连续prefix相对LRU至少`+0.25 pp`，且按冻结外部成本计算的净节省严格高于LRU；
 guardrail为fallback 0、P95不超过LRU `3x`、状态有界、无未来信息和`O(window)`。最终研究目标仍
@@ -206,11 +226,12 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-只读对账v7–v10 route、prefix-break/Ghost/shadow责任和cold/learn/shift/adapt/recall、六类场景，
-筛出能在**当前64块窗口和过去观测**内预测下一段连续prefix复用的最小group/chain特征。每个方向
-先写因果含义、可观测边界、状态上限、`O(window)`成本、最便宜证伪和禁止照搬部分；没有明确
-上行机制与预设门槛就直接No-Go。当前不修改代码，不运行replay、heldout、原生A/B、goodput、
-容量或矩阵，也不重跑LRU/Belady/cost。
+先实现MPC最小状态与生产/replay同义事务：真实ready只stage `(content, token_start, role)`，clean
+finish才把已发生的`L-i` support提交到有界、request-generation衰减状态；selection只在当前64窗
+一次min-scan。先跑两份策略测试中的新增/受影响聚焦用例和最小compile/diff check；正确性不闭合
+不得运行收益点。闭合后只生成一次v11 candidate canonical，LRU/Belady/cost全部引用冻结数据。
+完整设计、研究适配和Fast→Candidate→Release预算见
+[v6–v11改革审计第21节](analysis/2026-08-05-ghost-pace-v6-policy-reform-audit.md#21-v10后group-level因果特征审计与v11改革规划)。
 
 ### 立即停止条件
 
@@ -227,6 +248,13 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
   access/cost/capacity/model/CPU，或生成第二遍v9 decision来绕过第一次结果；
 - 重跑v10 canonical，或用repeat、seed/rate/8192、换容量、heldout/native/goodput绕过v10双主门
   No-Go；
+- v11把`token_start`静态位置直接作为保护tier、复活v6 frontier，或在clean chain finish前暴露
+  当前请求support；
+- v11 support包含scatter/miss、未来请求长度、next-use/fanout、phase/scenario、tenant/request ID，
+  或production/replay无法从同一完整logical-group ready边界得到相同`L-i`；
+- v11常见single-group/`n=1`不再单扫64窗、需要扫描full resident，或新增状态超过content 65,536、
+  pending chain/result 4096及既有Ghost/shadow 512上限；
+- v11聚焦正确性任一事务、rollback、multi-group、历史snapshot或生产/replay同义反例失败；
 - 实现v10前未证明shadow状态只作反馈、不参与窗口外victim选择，或只靠更快压低prefix expert频率
   把结果收敛回LRU却没有连续prefix上行机制；
 - v10仍使用v9纯度proposal，或resident shadow参与candidate排序、扫描full resident、把

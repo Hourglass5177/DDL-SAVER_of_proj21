@@ -1129,3 +1129,123 @@ run manifest、evaluation、route audit、Fast adjudication、command evidence�
 
 最终裁决：**Ghost-PACE v10为Fast No-Go。立即停止，不repeat、不进入heldout、原生A/B、goodput、
 容量搜索、完整消融或矩阵；LRU/Belady/cost继续不重跑。**
+
+## 21. v10后group-level因果特征审计与v11改革规划
+
+### 21.1 只读证据与边界
+
+本轮没有调用任何policy、没有生成新decision，也没有重跑LRU、Belady或cost。云端只读脚本用
+冻结LRU decision trace重建其事实resident轨迹，在每个决策的原64块窗口内比较过去已观测特征，
+oracle sidecar只在离线端提供“候选下一次出现时仍可支持的后续连续块数 / 下一请求代际间隔”标签。
+它是一跳frozen-trajectory诊断，不是反事实policy replay，更不证明原生上下文扩展或吞吐。
+
+- repository authority：`gzy@39a5446362f25a369af938d4736164a67451f1a9`；
+- access SHA：`422ace7f...a688b`；冻结LRU decision SHA：`b8574af3...326c`；oracle SHA：
+  `68b68bac...3fb`；
+- 输出：`/root/autodl-tmp/ghost-pace-v10-feature-audit-39a5446/prefix-feature-audit.json`，
+  SHA `6f375ef04336f7c9cc730a7a5191fb9776687fbed6a6d84be5ff9636170529b1`；
+- 重建闭合：122,880 accesses中73,044 hit、49,836 miss；49,381个decision、3,160,384条
+  candidate row逐项核对，全部窗口恰为64项，且49,381个冻结LRU victim均按原轨迹删除；
+- 因果状态只在已经结束的请求边界提交；phase/scenario只作事后切片，策略不可见。
+
+### 21.2 结果与正确解释
+
+下表的cost越低越适合淘汰；`oracle tie`表示该特征在当前窗口选到oracle最小cost的比例。所有
+proposal都只在冻结LRU窗口做一步选择，`changed`不是滚动命中收益。
+
+| proposal | mean cost | mean regret | oracle tie | changed vs LRU | cost sum Δ vs LRU |
+|---|---:|---:|---:|---:|---:|
+| position-head保护 | 1.516348 | 0 | 100% | 48,933 | -136,893.177 |
+| past suffix mean | 1.516348 | 0 | 100% | 48,933 | -136,893.177 |
+| chain value组合 | 1.516348 | 0 | 100% | 48,954 | -136,893.177 |
+| prefix support max/total | 1.529508 | 0.013160 | 97.610% | 21,390 | -136,243.326 |
+| last prefix support | 1.537449 | 0.021101 | 96.450% | 21,375 | -135,851.211 |
+| v10 absolute prefix frequency | 2.718186 | 1.201838 | 82.663% | 13,555 | -77,545.228 |
+| access count | 3.452254 | 1.935906 | 79.763% | 8,696 | -41,296.198 |
+| LRU | 4.288531 | 2.772183 | 73.231% | 0 | 0 |
+
+`prefix_support_total`相对LRU在12,535个窗口更好、36,846个相等、0个更差；cold/learn/shift/
+adapt/recall和六类scenario的cost切片也全部下降。它比v10 frequency多覆盖7,835个有辨识力的
+改选窗口、增加4,336个严格优于LRU的窗口，且regret从1.201838降到0.013160。这是“每次prefix hit值多少连续后缀”比“发生过多少次
+prefix hit”更直接的正证据。
+
+但前三项的100%不能解释成可泛化神谕：canonical合成trace的大量64块窗口由同一长请求的连续
+尾段组成，而离线label本身随token位置单调；例如第一个replacement窗口的早期候选来自同一
+`trace-00001`的token 3952、3968、…连续尾块。于是“保护头部”在该label上几乎是定义性答案，
+`past_suffix_mean`和旧静态frontier也随之塌缩为同一排序。它们只证明连续目标必须计入边际后缀
+损失，不能单独证明一个新策略；纯position方案会复活v6静态frontier，创新性和跨trace证据都
+不足，禁止作为v11 release候选。
+
+### 21.3 前沿方案的适配裁决
+
+| 原始工作 | 可继承点 | 与本合同冲突/风险 | 本轮裁决 |
+|---|---|---|---|
+| [KVCache Cache in the Wild（USENIX ATC'25）](https://www.usenix.org/conference/atc25/presentation/wang-jiahao) | 生产trace显示reuse按请求类别更可预测，策略同时使用reuse probability、短寿命和更高head优先级；论文报告相对LRU/LFU命中约+3.9%、平均响应时间最高改善41.4% | DDL-SAVER Fast没有请求类别；离线profile不能伪装在线信号，纯head又受本trace结构混淆 | 继承“预测概率×连续位置价值”，概率必须来自已完成链在线统计 |
+| [GL-Cache（FAST'23）](https://www.usenix.org/conference/fast23/presentation/yang-juncheng) | group聚合能增加稀疏信号并均摊学习成本；组效用本质为成员未来价值之和 | 原实现按写入时间分组、XGBoost周期训练并merge淘汰数百/数千对象，会改候选集合且超出64窗 | 只继承“链事务聚合价值”，不复制聚类、训练或group eviction |
+| [SAECache](https://arxiv.org/abs/2605.18825) | 面向LLM prefix，用在线反馈学习token/queue价值；异构负载下固定参数可能严重退化 | 需要语义token类型和多队列，当前生产/回放均没有同义语义标签；2026预印本尚非本项目证据 | 保留在线适应思想；本轮只用结构性、已完成prefix结果，不接语义分类器 |
+| [CacheWise](https://arxiv.org/abs/2606.16824) | 同session多块共享一次预测，直接优化agent session完成时间；论文报告eviction降2–2.6x、session完成最高3.5x | 需要session/tool name/arguments、周期性重建全部unreferenced heap并改scheduler，违反无request ID、无full-resident扫描和本轮scope | 证明group-level相对reuse顺序值得研究，但不能直接照搬 |
+| [PBKV](https://arxiv.org/abs/2605.06472) | 对动态agent调用做保守多步预测，目标直接是吞吐/复用 | 需要workflow上下文预测、prefetch与未来agent候选，当前PolicySignals无此边界 | 留作有独立信号合同后的更高层路线，不进入v11 |
+| [PrefixShield](https://arxiv.org/abs/2608.01657) | 明确区分对象价值和制造淘汰压力的group责任，正中当前multi-tenant唯一负差 | 需要tenant/group debt、admission/promotion接线并修改vLLM，触碰本轮禁止边界；论文刚发布 | 作为后续独立admission责任方向，不用它绕过当前replacement合同 |
+
+LeCaR/CACHEUS/LHD/SIEVE/TinyLFU的既有裁决不变：保留双专家、因果Ghost和价值密度直觉；不复制
+全cache结构、随机采样、随机专家选择或普通对象hit目标。
+
+### 21.4 推荐v11：事务化已观测边际prefix覆盖
+
+v11唯一值得实现的proposal命名为`marginal_prefix_coverage`（MPC，已观测边际prefix覆盖）：
+
+1. 完整logical KV-group在真实ready后，按opaque generation暂存`logical_content_id`、已知
+   `token_start`和`prefix_hit/scatter_hit/unknown`；当前请求结束前不可见。
+2. clean finish按已观测位置形成连续prefix长度`L`。对第`i`个真实prefix hit，只提交
+   `L-i`个“若该块丢失将同时失去的连续块”作为bounded support；scatter、miss、unknown、
+   rollback和不完整group贡献0或整链abort。这里的`L`已经发生，不是未来请求长度。
+3. 每content只保存有界、按request-generation惰性衰减的support mass，再编译为小整数tier；
+   未见support为0并与LRU稳定tie。不能把`token_start`本身、phase/scenario、tenant/request ID、
+   next-use或未来fanout送入排序。
+4. `recency`仍给出LRU方案，`marginal_prefix_coverage`在同一64块窗口中淘汰最低support tier并以
+   LRU tie-break；低压仍硬LRU，高压仍由现有双专家weighted-fair selector和Ghost引导的负熵
+   正则乘法权重更新选择方案。
+5. v10 terminal selected/applied、selected Ghost、alternative resident shadow、相对loss、
+   fast/slow pressure memory和删失语义全部保留，只替换错误的单块绝对频度proposal。
+
+这不是纯LRU：LRU只是一个可退回专家；MPC直接按过去已实现的连续上下文边际价值重排窗口。它也
+不是旧v6静态frontier：冷对象没有位置先验保护，只有已完成请求中真实prefix support才能增加
+价值。预期行为是低压/低竞争时接近LRU，高压replacement频繁时由更密集的chain support和因果
+Ghost更快把权重移向有效专家；这仍是假设，必须由Fast双门证伪。
+
+复杂度预算：选择保持一次`O(window<=64)` min-scan、常见single-group/`n=1`不构造逐候选dict；
+每result stage摊销`O(1)`，clean finish `O(该请求结果数)`；content状态仍hard cap 65,536，pending
+chain/result各4096，Ghost/shadow各512，专家/pressure状态`O(1)`；禁止full-resident扫描。
+
+### 21.5 Fast → Candidate → Release
+
+**Fast实现面**：只改`src/saver/scoring/pace_learner.py`、`src/saver/engine/pace_eviction.py`、
+`src/integration/vllm/offloading/policy.py`、`experiments/policy_replay/policies.py`及其直接contract/
+native adapter；聚焦测试只在`tests/test_saver/test_core_learning_and_runner.py`和
+`test_core_executor_and_policy.py`增加事务、位置、multi-group、rollback、production/replay同义、
+快路径与历史snapshot反例。不得改SSD、payload、allocator、ref、promotion、异步数据面或vLLM。
+
+正确性闭合后只允许一次冻结canonical candidate：同access SHA、Qwen3-4B模型身份、480×4096、
+suffix128/output32、capacity 1,073,479,680 bytes/455块、`logical_production_bounded`、CPU0、
+`PYTHONHASHSEED=0`和现有cost profile。纯LRU不重跑，carry-forward
+`1,168,704` continuous tokens、`59.443359375%`、P95 `1.295734 ms`、净节省
+`16.774036394 s`及authority SHA `97d063b6...33f8`。
+
+Fast主门同时为：continuous-prefix至少比LRU `+0.25 pp`，且冻结外部成本下净节省严格高于LRU。
+guardrail为fallback 0、decision total-wall P95不超过LRU `3x`、状态/临时空间有界、无未来泄漏、
+窗口不超过64且生产/replay语义一致。任一失败立即No-Go，不repeat、不调tier/半衰期/先验，不加
+seed/rate/8192或换容量。
+
+只有Fast双门通过，Candidate才重复candidate固定点一次（LRU仍不重跑）并跑受影响失败路径；重复
+仍同时严格提高连续prefix和净节省后，才可另行Go进入heldout。heldout通过后才允许原生Linux A/B，
+其主要指标依次为有效上下文扩展倍数、goodput/吞吐、物理连续prefix命中，TTFT/E2E和decision
+wall只作次级指标/`3x` guardrail。Release才补完整门禁与必要原生资格；逻辑回放始终不得冒充上述
+原生结论。
+
+新增缺陷/证据限制：
+
+| ID | 缺陷/限制 | 处置 |
+|---|---|---|
+| D174 | 两份稳定policy合同仍公开写v9 identity、prefix utility和单侧Ghost事务，已与v10源码/current-status不一致 | 本轮仅文档修正为v10 frequency、terminal bilateral loss；不改源码 |
+| D175 | feature-audit JSON的`oracle_label`文字误写成“generation gap times suffix”，而`primary_cost`及字段实际声明为`suffix / gap`；且本次一次性只读脚本未形成可复跑仓库命令 | 工件降级为路线筛选证据，不作Candidate/Release资格；不为修文字重复扫描1 GB trace，后续正式driver必须版本化公式与命令 |
+| D176 | canonical合成trace令position/past-suffix/旧chain-value在一跳oracle上100%并列，无法区分结构先验和真实预测 | 禁止把纯position结果写成算法收益；v11只采用真实已完成prefix support，Fast通过前不得看heldout |
