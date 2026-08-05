@@ -11,7 +11,11 @@ from experiments.policy_replay.contracts import (
     sha256_bytes,
     sha256_json,
 )
-from experiments.policy_replay.headroom_audit import build_headroom_audit
+from experiments.policy_replay.headroom_audit import (
+    LMCACHE_LOOKUP_HASH_INPUT_CONTRACT,
+    build_headroom_audit,
+    build_lmcache_headroom_audit,
+)
 
 
 def _access_artifact(
@@ -207,3 +211,66 @@ def test_headroom_rejects_capacity_and_geometry_mismatch():
     invalid_manifest["geometry"]["logical_block_bytes"] = 80
     with pytest.raises(ContractError, match="logical_bytes differs"):
         build_headroom_audit(rows, invalid_manifest, capacity_bytes=64)
+
+
+def test_lmcache_rag_shared_long_prefix_has_oracle_headroom():
+    rows = [
+        {
+            "timestamp": 30,
+            "request_id": "shared-recall",
+            "chunk_size": 16,
+            "prompt_tokens": 48,
+            "chunk_hashes": ["A", "B", "C"],
+        },
+        {
+            "timestamp": 10,
+            "request_id": "shared-fill",
+            "chunk_size": 16,
+            "prompt_tokens": 48,
+            "chunk_hashes": ["A", "B", "C"],
+        },
+        {
+            "timestamp": 20,
+            "request_id": "rag-document",
+            "chunk_size": 16,
+            "prompt_tokens": 16,
+            "chunk_hashes": ["D"],
+        },
+    ]
+
+    report = build_lmcache_headroom_audit(rows, capacity_blocks=3)
+
+    assert report["input_contract"] == LMCACHE_LOOKUP_HASH_INPUT_CONTRACT
+    assert report["uses_synthetic_chunk_identity"] is True
+    assert report["claim_boundary"]["native_performance"] is False
+    assert report["claim_boundary"]["decision_trace_emitted"] is False
+    assert report["deltas_vs_lru"]["bounded_belady"]["overall"][
+        "continuous_prefix_hit_tokens"
+    ] == 32
+
+
+def test_lmcache_ignores_decode_hashes_after_prompt_chunks():
+    rows = [
+        {
+            "timestamp": 1,
+            "request_id": "first",
+            "chunk_size": 16,
+            "seq_len": 16,
+            "chunk_hashes": ["prompt-a", "shared-decode"],
+        },
+        {
+            "timestamp": 2,
+            "request_id": "second",
+            "chunk_size": 16,
+            "prompt_tokens": 16,
+            "chunk_hashes": ["prompt-b", "shared-decode"],
+        },
+    ]
+
+    report = build_lmcache_headroom_audit(rows, capacity_blocks=2)
+
+    assert report["input"]["event_count"] == 2
+    assert report["input"]["ignored_non_prompt_hash_count"] == 2
+    assert report["results"]["lru"]["metrics"]["overall"][
+        "ordinary_hit_tokens"
+    ] == 0

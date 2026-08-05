@@ -541,3 +541,29 @@ scenario/phase继续只在分析侧；只有新trace先证明明显更大的理�
 miss率40.56%，但13,219次victim回访中只有104次（占全部victim 0.2106%、占回访0.7867%）造成首个
 prefix缺口，另13,115次只是scatter。由此以后先同时检查“资源压力、oracle空间、有效反馈密度”，
 不再把缓存塞满或phase标签本身当作策略可辨识性。
+
+## 16. sql生成器首个headroom筛选：空间存在，但尚非自适应固定点
+
+只读获取`origin/sql@b7001a4`后确认该分支当前交付的是五个LMCache lookup-hash生成器，没有生成后的
+trace/manifest。RAG、Agent和对话能形成连续共享prefix；Beam Search包含剪枝/分支；但没有一个场景
+同时包含多租户竞争、热点A→B→A迁移和突发概念漂移。`zipf_stress`还有直接语义缺陷：hot content
+被串入带前驱的chain hash，不同随机前缀下相同content ID不会产生相同hash，不能支持文档声称的任意
+hot-block复用。因此不直接合并该分支，也不把模拟器hash冒充正式tokenizer/native身份。
+
+为解除双方格式耦合，新增`headroom-audit-lmcache`薄适配，只在analysis侧把完整prompt hash转为
+逻辑block，并忽略尾部decode hash；正式policy access合同未放宽。随后只生成一次sql默认
+`rag_long_doc`：16请求，每请求8,256 tokens/516 blocks，576个unique blocks，prompt chunk复用率
+93.02%，沿用455-block容量。结果如下：
+
+| 方法 | 连续prefix | 普通命中 | replacement | 首缺口反馈 |
+|---|---:|---:|---:|---:|
+| LRU | 0 / 0% | 0 / 0% | 7,801 | 15 |
+| bounded Belady 64 | 4,128 / 3.125% | 63,136 / 47.7955% | 3,855 | 15 |
+| full-resident Belady 455 | 108,960 / 82.4855% | 108,960 / 82.4855% | 991 | 15 |
+
+这证明固定长prefix顺序扫描确实能制造LRU的巨大结构headroom，旧trace的低空间不是普遍结论；同时也
+暴露两个新瓶颈：大部分连续收益位于64窗口之外，且7,801个LRU victim只有15个首缺口反馈，单一静态
+RAG不能验证高压在线适应。该点只作为管线和机制证据，不通过增加query、换容量或复活旧position参数
+直接登记策略Fast。下一份可准入负载必须在相同正式工件内加入多租户冷热竞争、A→B→A突变/recall，
+并在64窗口内形成更大的连续prefix可行动空间；届时再设计chain级Ghost在线学习，而不是重做victim
+级微调。

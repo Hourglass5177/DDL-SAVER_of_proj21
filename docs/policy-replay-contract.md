@@ -384,6 +384,14 @@ sql侧只负责冻结具有高到达率、工作集略大于容量、重复长pr
 吞吐A/B。工具不内置机械Go阈值；每次冲刺在`current-status`只写一个最小值得继续的收益。相同
 access、容量和实现的已闭合摘要直接复用，不重复运行。
 
+sql侧若暂时只输出LMCache lookup-hash JSONL，可用
+`python -m experiments.policy_replay headroom-audit-lmcache`直接完成同一三路筛选，避免先改正式
+trace/materializer合同。该入口只读取按`timestamp`稳定排序的请求、`chunk_size`、`prompt_tokens`
+和`chunk_hashes`；只把完整prompt chunks转为逻辑访问，记录并忽略尾部decode hashes。容量单位固定为
+逻辑block，chunk hash只作为analysis-only合成内容身份，不声称等于当前tokenizer父链ID或原生
+`OffloadKey`。因此它不能产生policy replay、native或吞吐资格；一旦进入候选/原生阶段，仍须由带
+prompt/tokenizer、arrival、model/geometry和完整manifest的正式trace重新物化。
+
 ## 6. 成本与指标
 
 成本统一采集但按动作解释：

@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .contracts import ContractError, validate_access_stream, write_json
+from .contracts import ContractError, load_jsonl, validate_access_stream, write_json
 from .materialize import load_access_artifact
 from .replay import (
     FULL_RESIDENT,
@@ -25,6 +25,7 @@ from .replay import (
 
 
 HEADROOM_AUDIT_SCHEMA_VERSION = "saver.analysis-policy-headroom.v1"
+LMCACHE_LOOKUP_HASH_INPUT_CONTRACT = "analysis-only.lmcache-lookup-hash.v1"
 
 
 @dataclass
@@ -406,18 +407,16 @@ def _metric_deltas(
     return result
 
 
-def build_headroom_audit(
-    access_rows: Sequence[Mapping[str, Any]],
-    access_manifest: Mapping[str, Any],
+def _build_headroom_summary(
+    events: Sequence[AccessEvent],
     *,
     capacity_bytes: int,
+    input_summary: Mapping[str, Any],
+    kv_group_count: int,
 ) -> dict[str, Any]:
-    """Build one summary-only LRU/bounded/full Belady comparison."""
-    validate_access_stream(access_rows, access_manifest)
     if type(capacity_bytes) is not int or capacity_bytes <= 0:
         raise ContractError("headroom capacity_bytes must be a positive integer")
 
-    events = [AccessEvent.from_row(row) for row in access_rows]
     for event in events:
         if event.logical_bytes > capacity_bytes:
             raise ContractError(
@@ -450,30 +449,15 @@ def build_headroom_audit(
         ),
     }
     lru_metrics = results["lru"]["metrics"]
-    geometry = access_manifest["geometry"]
     return {
         "schema_version": HEADROOM_AUDIT_SCHEMA_VERSION,
         "analysis_only": True,
-        "input": {
-            "access_schema_version": access_manifest["schema_version"],
-            "trace_identity": access_manifest["trace_identity"],
-            "event_count": len(events),
-            "capacity_bytes": capacity_bytes,
-            "geometry": {
-                field: geometry[field]
-                for field in (
-                    "block_tokens",
-                    "kv_group_count",
-                    "row_bytes",
-                    "logical_block_bytes",
-                )
-            },
-        },
+        "input": dict(input_summary),
         "bounded_candidate_window": {
             "candidate_window_unit": "physical_key",
             "minimum_physical_candidate_limit": 64,
             "selection_rule": "max(64,4*n)_physical_then_complete_logical_groups",
-            "kv_group_count": geometry["kv_group_count"],
+            "kv_group_count": kv_group_count,
         },
         "results": results,
         "deltas_vs_lru": {
@@ -490,6 +474,123 @@ def build_headroom_audit(
             "native_performance": False,
         },
     }
+
+
+def build_headroom_audit(
+    access_rows: Sequence[Mapping[str, Any]],
+    access_manifest: Mapping[str, Any],
+    *,
+    capacity_bytes: int,
+) -> dict[str, Any]:
+    """Build one summary-only LRU/bounded/full Belady comparison."""
+    validate_access_stream(access_rows, access_manifest)
+    if type(capacity_bytes) is not int or capacity_bytes <= 0:
+        raise ContractError("headroom capacity_bytes must be a positive integer")
+    events = [AccessEvent.from_row(row) for row in access_rows]
+    geometry = access_manifest["geometry"]
+    return _build_headroom_summary(
+        events,
+        capacity_bytes=capacity_bytes,
+        input_summary={
+            "access_schema_version": access_manifest["schema_version"],
+            "trace_identity": access_manifest["trace_identity"],
+            "event_count": len(events),
+            "capacity_bytes": capacity_bytes,
+            "geometry": {
+                field: geometry[field]
+                for field in (
+                    "block_tokens",
+                    "kv_group_count",
+                    "row_bytes",
+                    "logical_block_bytes",
+                )
+            },
+        },
+        kv_group_count=geometry["kv_group_count"],
+    )
+
+
+def build_lmcache_headroom_audit(
+    trace_rows: Sequence[Mapping[str, Any]],
+    *,
+    capacity_blocks: int,
+) -> dict[str, Any]:
+    """Adapt LMCache lookup hashes into the shared headroom summary core."""
+    if type(capacity_blocks) is not int or capacity_blocks <= 0:
+        raise ContractError("headroom capacity_blocks must be a positive integer")
+    if not trace_rows:
+        raise ContractError("LMCache lookup-hash trace must contain requests")
+
+    try:
+        requests = sorted(trace_rows, key=lambda row: row["timestamp"])
+    except (KeyError, TypeError) as exc:
+        raise ContractError("LMCache trace rows need sortable timestamps") from exc
+
+    events: list[AccessEvent] = []
+    ignored_non_prompt_hash_count = 0
+    for request_index, row in enumerate(requests):
+        try:
+            request_id = str(row["request_id"])
+            chunk_size = int(row["chunk_size"])
+            prompt_tokens = int(
+                row["prompt_tokens"] if "prompt_tokens" in row else row["seq_len"]
+            )
+            chunk_hashes = row["chunk_hashes"]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ContractError(
+                f"LMCache trace request {request_index} misses a usable required field"
+            ) from exc
+        if not request_id or chunk_size <= 0 or prompt_tokens < 0:
+            raise ContractError(
+                f"LMCache trace request {request_index} has invalid request geometry"
+            )
+        if not isinstance(chunk_hashes, list):
+            raise ContractError(
+                f"LMCache trace request {request_index} chunk_hashes must be a list"
+            )
+        prompt_hashes = chunk_hashes[: prompt_tokens // chunk_size]
+        if len(prompt_hashes) != prompt_tokens // chunk_size:
+            raise ContractError(
+                f"LMCache trace request {request_index} has fewer hashes than prompt chunks"
+            )
+        ignored_non_prompt_hash_count += len(chunk_hashes) - len(prompt_hashes)
+        metadata = {
+            field: row[field]
+            for field in ("phase", "scenario", "tenant_id")
+            if field in row
+        }
+        for chunk_index, chunk_hash in enumerate(prompt_hashes):
+            events.append(
+                AccessEvent(
+                    event_seq=len(events),
+                    request_id=request_id,
+                    arrival_offset_us=request_index,
+                    logical_content_id=str(chunk_hash),
+                    token_start=chunk_index * chunk_size,
+                    token_count=chunk_size,
+                    expected_group_indices=(0,),
+                    logical_bytes=1,
+                    metadata=metadata,
+                )
+            )
+
+    report = _build_headroom_summary(
+        events,
+        capacity_bytes=capacity_blocks,
+        input_summary={
+            "request_count": len(requests),
+            "event_count": len(events),
+            "capacity_blocks": capacity_blocks,
+            "request_order": "stable_timestamp",
+            "prompt_hash_count": len(events),
+            "ignored_non_prompt_hash_count": ignored_non_prompt_hash_count,
+        },
+        kv_group_count=1,
+    )
+    report["input_contract"] = LMCACHE_LOOKUP_HASH_INPUT_CONTRACT
+    report["uses_synthetic_chunk_identity"] = True
+    report["claim_boundary"]["uses_synthetic_chunk_identity"] = True
+    return report
 
 
 def write_headroom_audit(
@@ -523,8 +624,40 @@ def write_headroom_audit(
     }
 
 
+def write_lmcache_headroom_audit(
+    *,
+    trace_path: Path,
+    capacity_blocks: int,
+    output_path: Path,
+) -> dict[str, Any]:
+    """Load LMCache lookup-hash JSONL and write one compact audit JSON."""
+    report = build_lmcache_headroom_audit(
+        load_jsonl(trace_path),
+        capacity_blocks=capacity_blocks,
+    )
+    write_json(output_path, report)
+    return {
+        "headroom_audit": str(output_path),
+        "analysis_only": True,
+        "input_contract": LMCACHE_LOOKUP_HASH_INPUT_CONTRACT,
+        "uses_synthetic_chunk_identity": True,
+        "native_performance": False,
+        "decision_trace_emitted": False,
+        "event_count": report["input"]["event_count"],
+        "bounded_belady": report["deltas_vs_lru"]["bounded_belady"][
+            "overall"
+        ],
+        "full_resident_belady": report["deltas_vs_lru"][
+            "full_resident_belady"
+        ]["overall"],
+    }
+
+
 __all__ = [
     "HEADROOM_AUDIT_SCHEMA_VERSION",
+    "LMCACHE_LOOKUP_HASH_INPUT_CONTRACT",
     "build_headroom_audit",
+    "build_lmcache_headroom_audit",
     "write_headroom_audit",
+    "write_lmcache_headroom_audit",
 ]

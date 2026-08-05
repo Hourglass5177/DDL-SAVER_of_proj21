@@ -336,6 +336,16 @@ def _headroom_audit(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+def _headroom_audit_lmcache(args: argparse.Namespace) -> dict[str, Any]:
+    from .headroom_audit import write_lmcache_headroom_audit
+
+    return write_lmcache_headroom_audit(
+        trace_path=args.trace,
+        capacity_blocks=args.capacity_blocks,
+        output_path=args.output,
+    )
+
+
 def _compare(args: argparse.Namespace) -> dict[str, Any]:
     access_rows, access_manifest = load_access_artifact(
         args.access,
@@ -748,6 +758,15 @@ def build_parser() -> argparse.ArgumentParser:
     headroom.add_argument("--capacity-bytes", required=True, type=int)
     headroom.add_argument("--output", required=True, type=_path)
     headroom.set_defaults(handler=_headroom_audit)
+
+    headroom_lmcache = subparsers.add_parser(
+        "headroom-audit-lmcache",
+        help="summarize analysis-only headroom from LMCache lookup-hash JSONL",
+    )
+    headroom_lmcache.add_argument("--trace", required=True, type=_path)
+    headroom_lmcache.add_argument("--capacity-blocks", required=True, type=int)
+    headroom_lmcache.add_argument("--output", required=True, type=_path)
+    headroom_lmcache.set_defaults(handler=_headroom_audit_lmcache)
 
     analyze = subparsers.add_parser(
         "analyze",

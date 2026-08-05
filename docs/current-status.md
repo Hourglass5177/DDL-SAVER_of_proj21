@@ -1,6 +1,6 @@
 # DDL-SAVER 当前状态
 
-> 最后核对：2026-08-05。本文是唯一动态状态入口，只保存继续工作必需的事实。稳定架构见
+> 最后核对：2026-08-06。本文是唯一动态状态入口，只保存继续工作必需的事实。稳定架构见
 > `docs/`，详细证据见`docs/analysis/`，历史执行过程由Git保存。
 
 ## 1. 当前路由
@@ -217,20 +217,30 @@ phase和scenario，并复现full结果。LRU的49,381次replacement都发生在o
 miss率40.56%；但13,219次victim回访只有104次是首个prefix缺口，13,115次为scatter。容量高压成立，
 可学习的连续prefix反馈仍极稀疏。
 
-当前没有已授权策略性能冲刺。下一次重入必须先由sql侧新workload/trace证明更大的LRU→oracle
-headroom，并同时给出生产因果信号的可行动分叉；否则继续冻结LRU。该要求只约束双方交换的headroom
-摘要，不把oracle、scenario/phase或未来标签送入策略。
+`origin/sql@b7001a4`现有五个LMCache lookup-hash场景已完成首次接口审计。该分支没有提交生成后的
+trace/manifest；场景也尚未同时覆盖多租户竞争、A→B→A热点迁移和突发漂移。`zipf_stress`把随机
+hot block串进chain hash，不同前驱下同一content不会得到同一hash，故其hot-block复用叙述当前无效。
+不得直接合并该分支的大范围删除；策略侧新增`headroom-audit-lmcache`薄适配，只作合成hash逻辑分析，
+不放宽正式access/native合同。
+
+唯一sql默认RAG固定点已完成：16请求、每请求516 blocks、576 unique blocks、容量455。LRU普通与
+连续prefix均为0；bounded Belady 64普通命中`47.7955%`，连续prefix仅`3.125% / 4,128 tokens`；
+full-resident Belady连续prefix为`82.4855% / 108,960 tokens`。LRU 7,801次replacement全部发生在
+occupancy pressure 1.0，但只有15次首缺口反馈。该点证明新workload可产生巨大全局空间，却仍把多数
+收益放在64窗口外且缺少在线自适应样本，故只作管线/机制证据，不授权策略Fast。
+
+当前没有已授权策略性能冲刺。下一次重入仍需sql侧在正式trace中加入多租户冷热竞争、A→B→A突变和
+recall，并证明64窗口内有明显连续prefix headroom及更密集的因果反馈；否则继续冻结LRU。
 
 指标优先级不变：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
 连续prefix命中 > 平均/P95延迟和资源。当前准入Fast仅是逻辑代理No-Go，既没有也不得声称原生收益。
 
 ### 下一步
 
-等待sql侧新workload/trace；策略侧直接用`headroom-audit`生成紧凑摘要，不要求她修改policy接口。
-新负载应同时具备高到达率、工作集略大于容量、重复长prefix、多租户冷热竞争、热点迁移和突发概念
-漂移。先看实际资源压力、LRU→bounded/full oracle空间和首缺口反馈密度；任一明显不足就丢弃负载，
-不写新策略。有明确大headroom后只登记一个高压因果候选Fast；候选获益后再补低压LRU旁路，最后才
-申请原生上下文扩展/吞吐A/B。现有access、容量和实现未变时直接复用摘要和冻结LRU，不重复运行。
+等待sql侧把现有RAG/Agent前缀机制组合成一个正式多租户A→B→A漂移trace；LMCache JSONL可先直接用
+`headroom-audit-lmcache`筛选，无需改policy接口。主要看64窗口连续prefix headroom和首缺口反馈密度，
+full oracle只用于判断全局空间。两者成立后才登记chain级Ghost在线学习的高压单固定点Fast；候选获益
+后再补低压LRU旁路，最后才申请原生上下文扩展/吞吐A/B。当前RAG、容量和实现不变时不重复运行。
 
 ### 本阶段停止条件
 
@@ -263,6 +273,8 @@ headroom，并同时给出生产因果信号的可行动分叉；否则继续冻
   停止；不实现Belady近似、扩大窗口或重跑容量来绕过；
 - 新workload先用`headroom-audit`做一次summary-only筛选；只有容量/命中压力、oracle空间和首缺口
   反馈密度同时成立才进入策略Fast，否则立即换负载；不因同一输入重复跑LRU或oracle；
+- sql默认RAG的full headroom虽大，但bounded连续prefix仅`+3.125 pp`且只有15个首缺口反馈；不通过
+  增加query、换容量、扫参数或复活position保护直接绕过，须先补多租户A→B→A漂移负载；
 - 不提前运行heldout、原生A/B、goodput、容量搜索或完整矩阵，也不把逻辑代理写成原生收益。
 
 ### 已冻结实现与环境证据

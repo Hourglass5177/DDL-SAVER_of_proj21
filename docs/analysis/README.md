@@ -26,7 +26,10 @@ scenario转移却达`93.87%`，显示trace编排混淆。下一改革若继续�
 `54,832 tokens / +2.788900 pp`、减少6.88% LRU miss tokens，证明当前trace不存在较大策略收益空间。
 紧凑`headroom-audit`现已复现冻结结果，并自动报告实际容量压力及首缺口反馈密度：49,381次LRU淘汰
 虽全部发生在occupancy pressure 1.0，13,219次回访却只有104次影响连续prefix。当前策略层停止，
-等待sql侧新workload/trace先提供更大的oracle空间和更密集的可行动反馈。
+等待sql侧新workload/trace先提供更大的oracle空间和更密集的可行动反馈。远端sql默认RAG经新增
+LMCache薄适配首次筛选后，full oracle相对LRU已有`+82.4855 pp`连续prefix，证明高headroom负载可行；
+但bounded 64只有`+3.125 pp`且7,801次LRU淘汰仅15个首缺口反馈，仍缺多租户A→B→A漂移，尚不授权
+新策略Fast。
 
 ## 当前详细报告
 
