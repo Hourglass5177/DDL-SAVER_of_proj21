@@ -46,8 +46,10 @@ Git只保存来源、用途、许可状态和下载文件SHA，不复制第三�
 - fixed-share/负熵更新已作用于两个稳定动作`admit incoming`与`keep victim`；64个瞬时候选没有被
   当作bandit arms。实际51,023次容量冲突只有34次可归因Ghost反馈、47,483次censor，最终权重
   95.10%偏向admit，说明单块first-break责任不足以支撑这条准入路线。
-- `first-break`继续只能作延迟Ghost纠错，不能把unknown或scatter改成奖励来“补密度”。下一次结构
-  审计若启动，应寻找请求链/连续prefix cohort级的已闭合密集反馈，而不是复活准入v2。
+- `first-break`继续只能作延迟Ghost纠错，不能把unknown或scatter改成奖励来“补密度”。随后完成的
+  64窗口局部后代叶Signal虽触发48,340次动作，连续prefix仍只`+112 / +0.005697 pp`，说明父链拓扑
+  本身不是足够的复用预测器。下一次结构审计应改变为已闭合请求链之间的transition/reuse-horizon
+  密集反馈，而不是复活准入v2或给局部叶加权。
 
 ## 本地文件SHA-256
 

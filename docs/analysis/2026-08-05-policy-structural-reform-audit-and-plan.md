@@ -2,10 +2,10 @@
 
 > 日期：2026-08-05
 > 当前分析身份：`causal-prefix-leaf-signal.v1`
-> 实现checkpoint：本提交；唯一固定点待运行
+> clean source checkpoint：`28e8c4ecf97802cd215b07ac1d4a561874ce5682`
 > 准确名称：已闭合请求链驱动的64窗口局部后代叶信号审计
-> 当前裁决：admission路线保持**No-Go**；新的局部叶优先路线只完成书面Go、analysis-only实现和
-> 聚焦验证，尚无性能结论，不冒充在线学习候选或原生收益。
+> 当前裁决：唯一完整滚动Signal为**No-Go**。48,340次结构动作只增加112个连续prefix tokens，
+> 整体`+0.005697 pp`、高压`+0.009494 pp`，局部叶优先/cohort路线停止，不做v2或学习器补丁。
 
 ## 1. 结论先行
 
@@ -31,6 +31,11 @@ score spread也从未为0；但连续prefix只增加16 tokens，且全部来自`
 LRU victim”或“拒绝incoming并保留victim”。这条路线已用独立合同、单遍流式runner和唯一固定点
 闭合：成本明显下降，但连续prefix整体`-1.336263 pp`、高压力`-0.775825 pp`，六场景只有`agent`
 不退化。它证明**公开CPU准入接口可实现、当前双Ghost反事实信号不可用**，不授权生产接线。
+
+随后唯一`causal-prefix-leaf-signal.v1`把动作进一步收窄为：LRU头若在当前64窗口内存在由已闭合
+父边证明的后代叶，就逐出最老后代叶，否则回退LRU。它在49,367次容量决策中实际触发48,340次，
+且六场景无退化，说明实现、事务边界和结构动作都有效；但完整滚动连续prefix只增加112 tokens，
+全部来自`shift/multi_tenant`。因此失败不是没路由，而是局部父子关系缺乏足够预测区分力。
 
 ## 2. 指标树与决策口径
 
@@ -258,6 +263,21 @@ unknown和未返回均censor。
   `0a2ca129...c9a4`、`23886894...958c`、`feddcd95...927d`、`942d6818...9d1`、
   `206c89e3...187b`、`c75e1c25...51d3`。Material Passport SHA为`43228d18...c320`。
 
+### Fast E：64窗口局部后代叶Signal（已完成，No-Go）
+
+- 实现：clean `28e8c4e`，只新增analysis-only双闭环、轻量runner和一个6项聚焦测试文件；本地项目
+  环境`6 passed in 0.19s`，目标`py_compile`、runner help和`git diff --check`通过；
+- 执行：冻结access SHA `422ace7f...a688b`、LRU evaluation SHA `1b6c1944...e3863`、455块，
+  CPU0、`PYTHONHASHSEED=0`；LRU由同一流式闭环逐段精确复现，LRU运行数0；
+- 动作：49,367次容量决策中48,340次选择LRU头的窗口内后代叶，仅1,027次无可达后代回退；窗口
+  始终64，最终已提交直接边36,583项，无冲突或容量淘汰；
+- 结果：ordinary `+224`，连续prefix `+112 / +0.005697 pp`；高压力连续`+112 / +0.009494 pp`；
+  仅`shift/multi_tenant +112`，其余phase和五场景为0；
+- 裁决：动作覆盖、baseline exact、六场景不退化均通过，但整体`+0.50 pp`和高压`+1.00 pp`失败。
+  Signal No-Go，不解锁在线学习Candidate、成本代理、heldout、原生A/B或goodput；
+- 工件：`result.json` 10,588 bytes，SHA `9f75db670e8bb530d074674e30afbad520f45599dc80ed889ca249baf80475f5`；
+  stdout 177 bytes，stderr为空。隔离checkout和传输bundle已删除，紧凑结果保留，云盘约24 GiB可用。
+
 ## 9. 当前验证、故障复盘与阻断
 
 - 项目环境：本地`/home/hourglass5177/miniconda3/envs/proj21-vllm/bin/python`；云端正式环境
@@ -386,3 +406,15 @@ resident闭环。
 即使信号通过，也只说明值得设计一个独立analysis-only在线候选。后续必须把已闭合请求链作为比单块
 Ghost更密集的反馈单位，在叶动作间保留**Ghost引导的负熵正则乘法权重更新**、快慢压力记忆、低压
 LRU保险和高压快速适应；在连续prefix与净节省同时严格提高前，不解锁heldout或原生指标。
+
+### 11.3 实际结果否决局部叶/cohort微改革
+
+完整滚动结果为`1,168,816 / 59.449056%`连续prefix，相对冻结LRU只多112 tokens。高压力三阶段也
+只多112 tokens；六场景全部不退化，但只有`multi_tenant +0.034180 pp`为正。48,340次adaptive动作
+覆盖97.92%的容量决策，却只改变0.005697 pp主指标，说明这不是fallback、边稀疏或实现未路由问题，
+而是“当前LRU头拥有窗口内后代”在本trace上过于普遍，无法预测哪条已闭合链会再次贡献连续prefix。
+
+因此局部叶优先和以同一局部父边作权重/深度修补的cohort微改革一起冻结。下一结构入口必须改变预测
+单位，而不是继续改victim score：优先静态审计已闭合请求链之间的transition/reuse horizon，令每个
+完成请求产生一个密集、可归因的下一链预测反馈，再决定是否值得在64候选内保护预测cohort。该入口
+尚未获得性能Go，也不能使用当前请求、future、scenario或tenant标签。

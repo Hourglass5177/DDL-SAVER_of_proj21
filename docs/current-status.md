@@ -175,38 +175,32 @@
   `admit=0.951033 / reject=0.048967`。按预登记停止条件，整个本轮queue/admission路线冻结，
   不做v2、repeat、seed/rate/capacity、heldout、原生A/B或goodput。紧凑Material Passport SHA为
   `43228d18...c320`，结果目录只有32 KB。
+- `causal-prefix-leaf-signal.v1`已在clean `28e8c4ecf97802cd215b07ac1d4a561874ce5682`完成唯一
+  analysis-only完整滚动固定点。冻结LRU被同一流式重建按overall/phase/scenario逐字复现，LRU运行数
+  为0；49,367次容量决策中48,340次实际改逐LRU头的窗口内后代叶，证明动作高度活跃。候选连续prefix
+  只增加`112 tokens / +0.005697 pp`，高压力只`+112 / +0.009494 pp`，收益全部来自
+  `shift/multi_tenant`，其余phase和五类场景为0。整体`+0.50 pp`与高压`+1.00 pp`门均失败，故
+  局部叶优先/cohort微改革路线正式Signal No-Go；不做v2、学习器补丁、repeat或后续性能点。结果
+  JSON只有10,588 bytes，SHA `9f75db67...75f5`，stderr为空。
 
 ### 当前唯一任务
 
-生存排序、window-local SIEVE和单victim incoming admission三条结构控制都已触发停止条件并继续
-冻结。根据用户新的明确Go，当前唯一任务改为
-`causal-prefix-leaf-signal.v1`：先做一次**analysis-only、完整滚动闭环**的请求链结构可分性审计，
-判断“只在当前最多64个LRU候选中，保护已有已闭合父链的内部prefix块、改逐出其窗口内后代叶块”是否
-具有足够连续prefix收益空间。它是独立结构动作，不是`ghost-pace.v13`、admission v2、旧
-prefix-density复活或参数搜索。
-
-本次审计只从已经clean finish的历史请求事务提交直接父边；当前请求、raw request ID、scenario、
-phase、tenant、future/next-use/oracle均不能进入选择。每次仍以LRU头为锚，只在该头的窗口内已知后代
-中选择最老叶块；不存在合格后代、请求释放多块或窗口合同不满足时严格回退该次LRU。选择只扫描当前
-候选及其已提交直接边，目标复杂度`O(window)`、物理候选上限64，不读取窗口外resident状态。
+生存排序、window-local SIEVE、single-victim incoming admission和局部后代叶四条结构控制均已触发
+停止条件并冻结。当前没有已授权的性能冲刺；唯一任务是用静态证据选择一个真正改变预测单位与动作
+结构的下一入口，不能继续resident单块排序、queue/admission、局部cohort叶、Ghost-PACE v13或参数
+搜索。优先审计“已闭合请求链序列的在线transition/reuse-horizon预测”能否以每请求一个密集标签，
+在不读取当前请求和未来的前提下预测下一批值得保留的prefix cohort；若它仍只能还原recency、静态
+位置或局部叶关系，则在实现前停止。
 
 指标优先级不变：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
 连续prefix命中 > 平均/P95延迟和资源。当前准入Fast仅是逻辑代理No-Go，既没有也不得声称原生收益。
 
 ### 下一步
 
-版本化、authority-bound、单遍流式的只读审计器和6项合成测试已经实现；项目环境目标测试最终
-`6 passed in 0.19s`，三文件`py_compile`、runner help和`git diff --check`通过。它重建候选自身与
-冻结LRU两个resident闭环，但不调用现有policy、不生成GB级decision trace。下一步只运行唯一固定点，
-继续使用冻结
-calibration access、455块容量和`logical_production_bounded`；LRU evaluation与工件SHA直接继承，
-LRU运行数必须为0。输出只保留紧凑的overall/phase/scenario连续prefix、动作覆盖、因果边提交/丢弃、
-窗口/fallback计数和输入/代码身份。
-
-只有该完整滚动审计同时达到整体连续prefix`+0.50 pp`、高压`shift/adapt/recall +1.00 pp`、至少
-4/6场景不退化、任一场景最多退化`0.25 pp`，且产生至少1000次合格结构动作，才允许另行设计带
-Ghost负熵乘法更新的analysis-only Candidate。该后续学习器必须把已闭合请求链作为密集反馈单位，
-保留低压LRU保险和高压快速适应；本次信号审计本身不冒充在线学习候选、原生性能或吞吐证据。
+先做短静态审计并写出一个与四条失败动作不同的预测单位、稳定在线反馈、64窗口内动作和最小收益门；
+只在能证明它不是旧信号换名时登记新的Fast Go。下一候选仍应保留Ghost引导的负熵正则乘法更新、
+快慢记忆、低压LRU保险与高压快速适应，但应以已闭合请求链transition作密集反馈，而不是给单块稀疏
+Ghost扩权。没有新书面Go前，不再改策略代码或运行性能点。
 
 ### 本阶段停止条件
 
