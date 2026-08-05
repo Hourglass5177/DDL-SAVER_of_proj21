@@ -1,0 +1,58 @@
+# 策略改革论文索引
+
+本目录服务于Ghost-PACE v1-v12之后的结构改革。论文PDF只下载到本地被忽略的`papers/`目录；
+Git只保存来源、用途、许可状态和下载文件SHA，不复制第三方代码。若来源未明确授权再分发，PDF只作
+本地研究材料。
+
+| 本地文件 | 原始来源 | 本轮用途 | 许可/保存方式 |
+|---|---|---|---|
+| `lhd.pdf` | [LHD / NSDI 2018](https://www.usenix.org/conference/nsdi18/presentation/beckmann) | 条件生存概率与value-density | USENIX公开论文；PDF仅本地 |
+| `lrb.pdf` | [LRB / NSDI 2020](https://www.usenix.org/conference/nsdi20/presentation/song) | relaxed target、密集延迟标签、有限特征 | USENIX公开论文；PDF仅本地 |
+| `3l-cache.pdf` | [3L-Cache / FAST 2025](https://www.usenix.org/conference/fast25/presentation/zhou-wenbin) | 过滤训练样本、降低预测与训练频率 | USENIX公开论文；PDF仅本地 |
+| `saecache.pdf` | [SAECache / arXiv 2605.18825](https://arxiv.org/abs/2605.18825) | prefix生存、在线时间分布与权重适应 | 预印本；PDF仅本地，不把结论当同行评审定论 |
+| `s3-fifo.pdf` | [S3-FIFO / SOSP 2023](https://doi.org/10.1145/3600006.3613147) | one-hit pollution与quick demotion | 论文标注CC BY 4.0；本轮仍只本地保存 |
+| `sieve.pdf` | [SIEVE / NSDI 2024](https://www.usenix.org/conference/nsdi24/presentation/zhang-yazhuo) | lazy promotion、scan resistance | USENIX公开论文；PDF仅本地 |
+| `tinylfu.pdf` | [TinyLFU / arXiv 1512.00727](https://arxiv.org/abs/1512.00727) | 低成本历史频度与admission | 作者公开预印本；PDF仅本地 |
+| `lecar.pdf` | [LeCaR / HotStorage 2018](https://www.usenix.org/conference/hotstorage18/presentation/vietri) | regret minimization、受限资源下自适应 | USENIX公开论文；PDF仅本地 |
+| `learning-augmented-caching.pdf` | [Competitive Caching with ML Advice / ICML 2018](https://proceedings.mlr.press/v80/lykouris18a.html) | 不可靠预测下的稳健fallback | PMLR公开论文；PDF仅本地 |
+| `sglang-radixattention.pdf` | [SGLang / arXiv 2312.07104](https://arxiv.org/abs/2312.07104) | prefix结构、连续复用与吞吐目标 | 作者公开预印本；PDF仅本地 |
+| `delayed-online-learning.pdf` | [Joulani et al. / ICML 2013](https://proceedings.mlr.press/v28/joulani13.html) | origin feedback归属与延迟反馈 | PMLR公开论文；PDF仅本地 |
+| `fixed-share.pdf` | [Herbster & Warmuth / 1998](https://doi.org/10.1023/A:1007424614876) | fixed-share概念漂移恢复 | 作者公开PDF；PDF仅本地 |
+
+## 合同适配结论
+
+- 主路线只借鉴LHD/SAECache的生存概率，不引入语义标签、多队列、全缓存heap或full-resident扫描。
+- LRB/3L-Cache的未来next-use只用于独立Signal Audit；在线policy只接收既有安全access与terminal
+  feedback。
+- TinyLFU、S3-FIFO和SIEVE的admission/queue结构留作64块replacement无headroom时的下一条独立
+  改革路线；本轮只借鉴one-hit/scan信号，不冒充标准实现。
+- LeCaR证明“资源越受限，自适应相对收益可能越大”值得保留，但v1-v12已经证伪两套完整proposal
+  的共线混合；本轮只把regret思想下沉到稳定特征权重，不复活LRU/LFU专家轮转。
+- learning-augmented caching的稳健fallback用于约束低压LRU保险；论文的next-use advice在本项目
+  只能作analysis-only oracle，不能伪装为在线可见特征。
+- RadixAttention说明prefix结构必须直接进入价值目标，但本项目不改vLLM radix/hash、ref或allocator；
+  只采用“首缺口前连续物理复用”口径，不照搬树级eviction。
+- fixed-share只作用于稳定的候选特征族和快慢时间尺度。64个瞬时候选身份会变化，不能当作64个
+  稳定bandit arms。
+- `first-break`是高权重Ghost纠错，不再是唯一学习样本；尚未返回的反馈保持未知并按右删失处理。
+
+## 本地文件SHA-256
+
+下载后由`sha256sum papers/*.pdf`记录。SHA只绑定本地研究副本，不表示论文结论已被项目验证。
+
+<!-- POLICY_PAPER_SHA256_START -->
+```text
+25427cb6e666849f617294371da11d61477e5926e942424f2eb2a5e68e5c2981  3l-cache.pdf
+0f2317fdd858aaa2d9c7f7a34f8420882593693bc353f9a2caf9c1078f94b284  delayed-online-learning.pdf
+143374312a88cd273edd84388716753d672edea9d14a05568e5280a140fa2484  fixed-share.pdf
+e0e33540bdadc221c9418798e1251070c83e071804c9bbb57385d14048645db5  learning-augmented-caching.pdf
+1973ea559c51e213d4d00edcf8ee408215523965ac6d1fb6472ee56795490998  lecar.pdf
+71cd23566fa5859d98050121a56bade0f54a72476079637e60f3526b73730e0e  lhd.pdf
+dca4c4a5b9670f31a8bd04f558e990c720c282e7262cff37c870b8fba493d9d9  lrb.pdf
+56e4419d9709aca891aec97b8630c4f2b53de089eac32270eb52679baf795e0e  s3-fifo.pdf
+42abe1458dd0fc4d62f13c1d8bcda5eeafbe4ee0941ba3ff08b8dc6f55bff3d0  saecache.pdf
+161e0a0123a89cd8a57d68734ae704680b0e577fee41e1e7e1029c37a9d99b57  sglang-radixattention.pdf
+6192e388ad6f9319193d38e2ae7ee65cbbaed6b094ea9a24930d32ed185c65ab  sieve.pdf
+7358c2ad100899c566158fabf0076065309d0dba3fc7265a5b8a38cdf2ecba60  tinylfu.pdf
+```
+<!-- POLICY_PAPER_SHA256_END -->

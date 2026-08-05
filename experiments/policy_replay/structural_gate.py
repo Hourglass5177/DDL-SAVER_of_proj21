@@ -1,0 +1,351 @@
+"""Pre-registered Signal/Fast gates for the structural prefix ranker."""
+
+from __future__ import annotations
+
+import math
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from .contracts import (
+    ContractError,
+    validate_access_event,
+    validate_decision_trace,
+    validate_policy_evaluation,
+)
+
+
+STRUCTURAL_ADJUDICATION_SCHEMA_VERSION = (
+    "saver.structural-signal-adjudication.v1"
+)
+STRUCTURAL_HIGH_PRESSURE_PHASES = ("shift", "adapt", "recall")
+STRUCTURAL_OVERALL_GAIN_MIN_PP = 0.50
+STRUCTURAL_HIGH_PRESSURE_GAIN_MIN_PP = 1.00
+STRUCTURAL_DENSE_FEEDBACK_MIN = 1_000
+STRUCTURAL_SCENARIO_COUNT = 6
+STRUCTURAL_SCENARIO_COVERAGE_MIN = 4
+STRUCTURAL_SCENARIO_NONREGRESSION_MIN = 4
+STRUCTURAL_SCENARIO_MAX_LOSS_PP = 0.25
+STRUCTURAL_NET_SAVING_MIN_LRU_RATIO = 0.90
+STRUCTURAL_DECISION_P95_MAX_LRU_RATIO = 3.0
+_ADAPTIVE_REASON = "adaptive_prefix_survival_lowest_value"
+
+
+def _finite_number(value: Any, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ContractError(f"{label} must be numeric")
+    result = float(value)
+    if not math.isfinite(result):
+        raise ContractError(f"{label} must be finite")
+    return result
+
+
+def _segment_rate(
+    evaluation: Mapping[str, Any],
+    *,
+    phases: Sequence[str],
+) -> float:
+    by_phase = evaluation["metrics"]["by_phase"]
+    missing = set(phases) - set(by_phase)
+    if missing:
+        raise ContractError(
+            f"structural high-pressure phases are missing: {sorted(missing)}"
+        )
+    eligible = sum(int(by_phase[name]["eligible_prefix_tokens"]) for name in phases)
+    continuous = sum(
+        int(by_phase[name]["continuous_prefix_hit_tokens"]) for name in phases
+    )
+    if eligible <= 0:
+        raise ContractError("structural high-pressure slice has no eligible tokens")
+    return continuous / eligible
+
+
+def _cost_value(evaluation: Mapping[str, Any]) -> float | None:
+    value = evaluation["metrics"]["cost"]["net_prefix_saved_us"]
+    return None if value is None else _finite_number(value, "structural net saving")
+
+
+def _p95_value(evaluation: Mapping[str, Any]) -> float | None:
+    timing = evaluation["metrics"].get(
+        "decision_timing",
+        evaluation["metrics"]["decision_cpu"],
+    )
+    value = timing["p95_ns"]
+    return None if value is None else _finite_number(value, "structural decision P95")
+
+
+def build_structural_adjudication(
+    *,
+    access_rows: Sequence[Mapping[str, Any]],
+    baseline_evaluation: Mapping[str, Any],
+    candidate_evaluation: Mapping[str, Any],
+    candidate_decisions: Sequence[Mapping[str, Any]],
+    policy_snapshot: Mapping[str, Any],
+    baseline_authority_eligible: bool,
+    bundle_lock_sha256: str,
+    baseline_evaluation_sha256: str,
+    candidate_evaluation_sha256: str,
+) -> dict[str, Any]:
+    """Apply Signal gates and, when cost exists, the relaxed Fast gates."""
+    validate_policy_evaluation(baseline_evaluation)
+    validate_policy_evaluation(candidate_evaluation)
+    validate_decision_trace(candidate_decisions)
+    for row in access_rows:
+        validate_access_event(row)
+    if not isinstance(baseline_authority_eligible, bool):
+        raise ContractError("structural baseline authority decision must be boolean")
+    for value, label in (
+        (bundle_lock_sha256, "bundle lock"),
+        (baseline_evaluation_sha256, "baseline evaluation"),
+        (candidate_evaluation_sha256, "candidate evaluation"),
+    ):
+        if (
+            not isinstance(value, str)
+            or len(value) != 64
+            or any(character not in "0123456789abcdef" for character in value)
+        ):
+            raise ContractError(f"structural {label} SHA is invalid")
+
+    baseline_identity = baseline_evaluation["identity"]
+    candidate_identity = candidate_evaluation["identity"]
+    identity_fields = (
+        "access_stream_sha256",
+        "trace_role",
+        "replay_mode",
+        "capacity_bytes",
+        "geometry_sha256",
+    )
+    identity_match = all(
+        baseline_identity[field] == candidate_identity[field]
+        for field in identity_fields
+    )
+    cost_identity_match = (
+        baseline_identity["cost_profile_sha256"] is not None
+        and baseline_identity["cost_profile_sha256"]
+        == candidate_identity["cost_profile_sha256"]
+    )
+    if baseline_identity["policy_id"] != "lru-reference.v1":
+        raise ContractError("structural baseline must be LRU")
+    if candidate_identity["policy_id"] != "ghost-survival-ranker.v1":
+        raise ContractError("structural candidate policy identity is invalid")
+
+    baseline_overall = baseline_evaluation["metrics"]["overall"]
+    candidate_overall = candidate_evaluation["metrics"]["overall"]
+    baseline_rate = baseline_overall["continuous_prefix_hit_rate"]
+    candidate_rate = candidate_overall["continuous_prefix_hit_rate"]
+    if baseline_rate is None or candidate_rate is None:
+        raise ContractError("structural overall continuous-prefix rate is N/A")
+    overall_gain_pp = (float(candidate_rate) - float(baseline_rate)) * 100.0
+    high_pressure_gain_pp = (
+        _segment_rate(
+            candidate_evaluation,
+            phases=STRUCTURAL_HIGH_PRESSURE_PHASES,
+        )
+        - _segment_rate(
+            baseline_evaluation,
+            phases=STRUCTURAL_HIGH_PRESSURE_PHASES,
+        )
+    ) * 100.0
+
+    baseline_scenarios = baseline_evaluation["metrics"]["by_scenario"]
+    candidate_scenarios = candidate_evaluation["metrics"]["by_scenario"]
+    if (
+        set(baseline_scenarios) != set(candidate_scenarios)
+        or len(baseline_scenarios) != STRUCTURAL_SCENARIO_COUNT
+    ):
+        raise ContractError("structural comparison requires the same six scenarios")
+    scenario_deltas_pp: dict[str, float] = {}
+    for name in sorted(baseline_scenarios):
+        baseline_scenario_rate = baseline_scenarios[name][
+            "continuous_prefix_hit_rate"
+        ]
+        candidate_scenario_rate = candidate_scenarios[name][
+            "continuous_prefix_hit_rate"
+        ]
+        if baseline_scenario_rate is None or candidate_scenario_rate is None:
+            raise ContractError(f"structural scenario {name} rate is N/A")
+        scenario_deltas_pp[name] = (
+            float(candidate_scenario_rate) - float(baseline_scenario_rate)
+        ) * 100.0
+    nonregression_count = sum(value >= 0.0 for value in scenario_deltas_pp.values())
+    maximum_loss_pp = max(0.0, -min(scenario_deltas_pp.values()))
+
+    scenario_by_event: dict[int, str] = {}
+    for row in access_rows:
+        scenario = str(row["metadata"].get("scenario", "unknown"))
+        if scenario not in candidate_scenarios:
+            raise ContractError("structural access scenario differs from evaluation")
+        scenario_by_event[int(row["event_seq"])] = scenario
+    adaptive_by_scenario: Counter[str] = Counter()
+    scored_window_bounded = True
+    for decision in candidate_decisions:
+        score_count = len(decision["candidate_scores"])
+        selected = set(decision["selected_logical_ids"])
+        scored = set(decision["candidate_scores"])
+        scored_window_bounded = (
+            scored_window_bounded
+            and score_count <= 64
+            and bool(selected)
+            and selected <= scored
+        )
+        if decision["reason"] == _ADAPTIVE_REASON:
+            adaptive_by_scenario[scenario_by_event[int(decision["event_seq"])]] += 1
+    adaptive_scenario_count = sum(
+        adaptive_by_scenario[name] > 0 for name in candidate_scenarios
+    )
+
+    if (
+        not isinstance(policy_snapshot, Mapping)
+        or policy_snapshot.get("analysis_only") is not True
+        or not isinstance(policy_snapshot.get("ranker"), Mapping)
+    ):
+        raise ContractError("structural policy snapshot is invalid")
+    ranker = policy_snapshot["ranker"]
+    if ranker.get("policy_id") != "ghost-survival-ranker.v1":
+        raise ContractError("structural ranker snapshot identity is invalid")
+    dense_updates = ranker.get("dense_feedback_updates")
+    ghost_updates = ranker.get("ghost_feedback_updates")
+    dropped_predictions = ranker.get("dropped_predictions")
+    if (
+        isinstance(dense_updates, bool)
+        or not isinstance(dense_updates, int)
+        or dense_updates < 0
+        or isinstance(ghost_updates, bool)
+        or not isinstance(ghost_updates, int)
+        or ghost_updates < 0
+        or isinstance(dropped_predictions, bool)
+        or not isinstance(dropped_predictions, int)
+        or dropped_predictions < 0
+    ):
+        raise ContractError("structural feedback counters are invalid")
+
+    baseline_net = _cost_value(baseline_evaluation)
+    candidate_net = _cost_value(candidate_evaluation)
+    baseline_p95 = _p95_value(baseline_evaluation)
+    candidate_p95 = _p95_value(candidate_evaluation)
+    net_ratio = (
+        candidate_net / baseline_net
+        if candidate_net is not None
+        and baseline_net is not None
+        and baseline_net > 0.0
+        else None
+    )
+    p95_ratio = (
+        candidate_p95 / baseline_p95
+        if candidate_p95 is not None
+        and baseline_p95 is not None
+        and baseline_p95 > 0.0
+        else None
+    )
+
+    signal_gates = {
+        "baseline_authority_eligible": baseline_authority_eligible,
+        "identity_match": identity_match,
+        "calibration_only": candidate_identity["trace_role"] == "calibration",
+        "candidate_repository_clean": candidate_evaluation["qualification"][
+            "repository_clean"
+        ],
+        "candidate_non_oracle": not bool(
+            candidate_evaluation["qualification"]["oracle_policy"]
+        ),
+        "fallback_free": candidate_evaluation["metrics"]["fallback_count"] == 0,
+        "scored_window_at_most_64": scored_window_bounded,
+        "overall_continuous_gain_at_least_0_50pp": (
+            overall_gain_pp >= STRUCTURAL_OVERALL_GAIN_MIN_PP
+        ),
+        "high_pressure_continuous_gain_at_least_1_00pp": (
+            high_pressure_gain_pp >= STRUCTURAL_HIGH_PRESSURE_GAIN_MIN_PP
+        ),
+        "dense_feedback_at_least_1000": (
+            dense_updates >= STRUCTURAL_DENSE_FEEDBACK_MIN
+        ),
+        "adaptive_pressure_covers_at_least_4_scenarios": (
+            adaptive_scenario_count >= STRUCTURAL_SCENARIO_COVERAGE_MIN
+        ),
+        "at_least_4_scenarios_nonregressive": (
+            nonregression_count >= STRUCTURAL_SCENARIO_NONREGRESSION_MIN
+        ),
+        "maximum_scenario_loss_at_most_0_25pp": (
+            maximum_loss_pp <= STRUCTURAL_SCENARIO_MAX_LOSS_PP
+        ),
+    }
+    signal_go = all(signal_gates.values())
+    fast_gates = {
+        "signal_go": signal_go,
+        "candidate_semantic_stable": candidate_evaluation["qualification"][
+            "semantic_stable"
+        ],
+        "cost_identity_match": cost_identity_match,
+        "cost_available": baseline_net is not None and candidate_net is not None,
+        "absolute_net_saving_positive": (
+            candidate_net is not None and candidate_net > 0.0
+        ),
+        "net_saving_at_least_90pct_of_lru": (
+            net_ratio is not None
+            and net_ratio >= STRUCTURAL_NET_SAVING_MIN_LRU_RATIO
+        ),
+        "decision_p95_at_most_3x_lru": (
+            p95_ratio is not None
+            and p95_ratio <= STRUCTURAL_DECISION_P95_MAX_LRU_RATIO
+        ),
+    }
+    fast_go = all(fast_gates.values())
+    report = {
+        "schema_version": STRUCTURAL_ADJUDICATION_SCHEMA_VERSION,
+        "identity": {
+            "bundle_lock_sha256": bundle_lock_sha256,
+            "baseline_evaluation_sha256": baseline_evaluation_sha256,
+            "candidate_evaluation_sha256": candidate_evaluation_sha256,
+            "trace_role": candidate_identity["trace_role"],
+            "candidate_policy_id": candidate_identity["policy_id"],
+            "high_pressure_phases": list(STRUCTURAL_HIGH_PRESSURE_PHASES),
+        },
+        "thresholds": {
+            "overall_gain_min_pp": STRUCTURAL_OVERALL_GAIN_MIN_PP,
+            "high_pressure_gain_min_pp": STRUCTURAL_HIGH_PRESSURE_GAIN_MIN_PP,
+            "dense_feedback_min": STRUCTURAL_DENSE_FEEDBACK_MIN,
+            "scenario_coverage_min": STRUCTURAL_SCENARIO_COVERAGE_MIN,
+            "scenario_nonregression_min": STRUCTURAL_SCENARIO_NONREGRESSION_MIN,
+            "scenario_max_loss_pp": STRUCTURAL_SCENARIO_MAX_LOSS_PP,
+            "net_saving_min_lru_ratio": STRUCTURAL_NET_SAVING_MIN_LRU_RATIO,
+            "decision_p95_max_lru_ratio": STRUCTURAL_DECISION_P95_MAX_LRU_RATIO,
+        },
+        "measurements": {
+            "overall_continuous_gain_pp": overall_gain_pp,
+            "high_pressure_continuous_gain_pp": high_pressure_gain_pp,
+            "scenario_deltas_pp": scenario_deltas_pp,
+            "nonregression_scenario_count": nonregression_count,
+            "maximum_scenario_loss_pp": maximum_loss_pp,
+            "dense_feedback_updates": dense_updates,
+            "ghost_feedback_updates": ghost_updates,
+            "dropped_predictions": dropped_predictions,
+            "adaptive_decision_count": sum(adaptive_by_scenario.values()),
+            "adaptive_decisions_by_scenario": {
+                name: adaptive_by_scenario[name]
+                for name in sorted(candidate_scenarios)
+            },
+            "adaptive_scenario_count": adaptive_scenario_count,
+            "baseline_net_prefix_saved_us": baseline_net,
+            "candidate_net_prefix_saved_us": candidate_net,
+            "candidate_net_saving_lru_ratio": net_ratio,
+            "decision_p95_lru_ratio": p95_ratio,
+        },
+        "gates": {
+            "signal": signal_gates,
+            "fast": fast_gates,
+        },
+        "decision": {
+            "signal_go": signal_go,
+            "fast_go": fast_go,
+            "heldout_authorized": False,
+            "native_ab_authorized": False,
+        },
+    }
+    return report
+
+
+__all__ = [
+    "STRUCTURAL_ADJUDICATION_SCHEMA_VERSION",
+    "STRUCTURAL_HIGH_PRESSURE_PHASES",
+    "build_structural_adjudication",
+]

@@ -29,6 +29,8 @@
 | `saver.policy-window-comparison.v1` | full/bounded命中、阶段和场景差值 | 否；不能产生正式资格 |
 | `saver.policy-alpha-selection.v1` | calibration上固定alpha网格的单次选择 | 否 |
 | `saver.native-reference-snapshot.v1` | 每个原生decision的独立完整快照 | 只供reference replay |
+| `saver.benchmark-bundle-lock.v1` | trace/access/oracle/workload/指标的跨队友只读锁 | 否；只作authority |
+| `saver.baseline-carry-forward.v1` | 未变LRU的semantic/performance继承资格 | 否；只作authority |
 
 access/oracle工件manifest必须记录：
 
@@ -54,6 +56,14 @@ goodput/吞吐与profiling资格化。
 Python/platform、commit/dirty、access/decision/oracle/cost SHA、model/revision/tokenizer、
 geometry、policy源码SHA与配置、capacity/mode和`perf_counter_ns`区间。heldout角色必须绑定
 `policy-heldout-v1`及其layout-contract SHA；calibration必须绑定canonical layout。
+
+`benchmark-bundle-lock.v1`只接受clean producer的40位小写Git commit、canonical trace/access/oracle
+schema和已登记metric contract。workload同时保存完整argv及其SHA，并要求
+`--workload-gpu-blocks`唯一且与显式整数一致；还绑定model/revision、tokenizer、geometry、arrival
+和resource SHA。结构改革运行器必须把这些字段与access manifest逐项对账。
+`baseline-carry-forward.v1`的调用方必须明确声明`semantic`或`performance` lane；两者不能交叉
+复用，performance还必须绑定环境SHA。candidate commit不属于LRU身份，但bundle、LRU实现、runner、
+metric contract或环境的相应SHA任一变化都会使继承失效。
 
 ## 2. 逻辑访问输入
 
@@ -320,6 +330,27 @@ materializer及独立replay。没有clean process identity、reviewed geometry�
 request/position/group到logical ID映射、完整PolicySignals、FTRL配置/weights/step、
 必要RNG pre-state或selected→applied closure时，materializer明确fail closed；不得用逻辑
 access stream滚动重建或猜测当前SAVER。
+
+### 5.1 结构改革Signal Audit
+
+`python -m experiments.policy_replay structural-signal`是
+`ghost-survival-ranker.v1`的analysis-only单次校准入口，不是生产策略注册项。命令必须显式接收
+canonical access/manifest、benchmark bundle lock、LRU carry-forward authority、当前baseline
+identity、冻结LRU evaluation、capacity和全新output目录；carry-forward任一身份不匹配时在回放前
+fail closed。cost profile与raw samples只能成对提供。命令只运行
+`logical_production_bounded`、`trace_role=calibration`和非oracle候选，不接收heldout或oracle参数；
+失败时删除staging目录，成功后原子发布decision、run manifest、evaluation、policy state、
+adjudication及紧凑summary。
+
+Signal门固定为：当前候选仓库clean、fallback 0、选择最多64个已评分候选、整体
+连续prefix相对LRU至少`+0.50 pp`、`shift+adapt+recall`聚合高压力slice至少`+1.00 pp`、有效密集
+feedback至少1,000、高压学习动作覆盖至少4/6场景、至少4/6场景不退化且单场景最大退化不超过
+`0.25 pp`。phase/scenario仅由adjudicator在回放完成后分组，不得进入policy对象、特征或状态。
+首个Signal run没有预先存在的同source semantic SHA，不能自证`semantic_stable`；该项只进入后续
+Fast/Candidate资格，禁止把本次输出回填成自己的预登记authority。若提供完整成本authority，
+Fast还要求semantic stable、绝对逻辑净节省为正且不低于LRU的90%，decision
+total-wall P95不超过LRU的3倍。缺成本时Fast固定No-Go而Signal仍可裁决；无论结果如何，
+`heldout_authorized`和`native_ab_authorized`都固定为`false`，必须由后续独立书面Go解锁。
 
 ## 6. 成本与指标
 

@@ -137,17 +137,24 @@
 
 ### 当前唯一任务
 
-v12已No-Go且禁止增量修补。当前唯一任务是**审计并设计新的结构级candidate-local在线排序器**，
-不再以“LRU proposal与一个手工proposal二选一”为主体。先从既有冻结工件只读验证：固定维度的
-LRU、已完成链时序、prefix生存价值、scan/churn与压力特征，在滚动resident演化中是否存在足以
-同时提高连续prefix与净节省的组合headroom；没有闭环证据就不实现。
+用户已于2026-08-05对
+[Ghost-PACE v1-v12复盘](analysis/2026-08-05-ghost-pace-v1-v12-retrospective.md)之后的结构改革计划
+书面Go。当前唯一任务是按**指标链闭合 → 信号闭环证伪 → 一个结构候选 → 唯一逻辑固定点**的顺序
+实现`ghost-survival-ranker.v1`，准确公开名称为“Ghost引导的自适应前缀价值—生存排序器”。
+不再以LRU proposal与手工proposal二选一，也不做`ghost-pace.v13`式增量修补。
 
-推荐结构保留低压LRU保险和“Ghost引导的负熵正则乘法权重更新”核心思想，但高压改为对当前64块
-窗口内每个候选做固定维度的在线rank aggregation/pairwise ranking，而不是在两个完整方案间轮转。
-训练只用terminal first-break Ghost与retained-prefix-hit的因果成对反馈，整链事务提交；pending
-请求、request/tenant ID、phase/scenario、静态位置和未来标签仍不可见。复杂度预算为固定
-`d<=8`、单扫`O(window*d)`、窗口64、状态/反馈有硬上限；SSD、payload、allocator、ref、promotion、
-异步数据面和vLLM源码继续不动。新路线不得命名为`ghost-pace.v13`。
+本Go授权：建立不破坏现有trace/access/oracle schema的bundle lock与LRU carry-forward authority；
+建立只认完整KV group和真实GPU load completion的物理连续prefix reducer；从冻结calibration工件审计
+密集prefix-valid inter-arrival、删失和滚动closed-loop headroom；analysis-only骨架可先实现固定64块
+窗口、`d<=8`、`O(window*d)`、有界状态、低压LRU保险、fast/slow fixed-share负熵乘法权重和事务
+Ghost反馈，但只有headroom通过才接生产；最后只运行聚焦测试与唯一canonical逻辑固定点。SSD、
+payload、allocator、ref、promotion、异步数据面和vLLM源码继续不动。
+
+本轮指标优先级为：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
+连续prefix命中 > 平均/P95延迟和资源。Fast可接受逻辑净节省最低为冻结LRU的90%、decision elapsed
+P95最高为LRU的3倍，但必须保持绝对净节省为正并显著提高连续prefix；该放宽替代旧Fast“净节省严格
+高于LRU”条件。逻辑固定点通过后，用户已原则允许一次heldout前的方向性原生固定压力点，但仍须先在
+本文记录独立Go和云端lane身份；heldout、正式capacity/goodput search和Release矩阵仍未授权。
 
 ### 已冻结实现与环境证据
 
@@ -234,15 +241,28 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-本状态对**结构改革只读入口审计**书面Go：只读取冻结calibration access/LRU或v12 decision工件，
-先验证candidate-local特征组合在滚动闭环中是否有稳定、跨phase/scenario的连续prefix headroom，
-并估算`d<=8`单扫成本上界。不得调用policy生成新decision、不得看heldout、不得运行LRU/Belady/
-cost/native/goodput，也不得据一跳AUC直接实现。
+Measurement Fast已经完成：bundle/baseline authority、物理连续prefix纯reducer、12篇本地原始论文
+SHA索引、6维纯ranker、analysis-only事务replay adapter以及authority-bound单次Signal运行器/固定
+裁决门已落地；新增四个测试文件最终`35 passed in 0.30s`（含纯合成authority-bound runner
+dry-run）且目标`compileall`、`git diff --check`通过。运行器在LRU carry-forward不合格时于回放前
+停止，失败自动删除staging，并固定不授权heldout/native。Luna-max只读审计发现的exact terminal、
+事件单调性、chain原子提交、完整状态摘要、canonical bundle/lane和malformed physical reducer缺口
+均已修复并补反例；content-cap丢失prediction会显式计数。审计还发现replay淘汰点的CPU占用
+几乎恒为1，已改为
+仅由过去clean-finish hit/miss更新的快慢EWMA压力，当前请求不能影响自身选择；生产路径尚未接入。
 
-只有只读审计给出明确的候选级互补机制、非位置混淆、足量首缺口正例和预登记反例，才另写新
-identity、合同、复杂度预算与Fast Go。后续Fast仍须同时满足continuous-prefix至少比LRU
-`+0.25 pp`且冻结外部成本净节省严格高于LRU；P95 `<=3x`只作guardrail。逻辑通过后还需heldout与
-原生有效上下文扩展/吞吐另行Go，逻辑代理不得冒充最终目标。
+下一步只用冻结calibration access/LRU/oracle工件完成一次Signal Audit，要求candidate-family受限
+rolling headroom整体至少`+0.50 pp`、高压力至少`+1.00 pp`，有效密集样本至少1,000且高压力覆盖
+至少4/6场景。2026-08-05云端精确access可`stat`为`111,012,826 bytes`且一次前1 MiB `dd`成功，
+并定位到精确LRU evaluation与cost profile/samples；但随后manifest SCP在0%、小JSON正文与目录读取
+再次触发D187超时，仍不能闭合完整SHA。零字节临时文件和目录已删除，没有重生成、替换authority、
+提交候选或生成decision，故本项保持`N/A`。只有Signal门通过才允许接生产adapter并运行唯一
+canonical逻辑点。
+
+新policy聚焦正确性闭合后只运行一次冻结canonical逻辑固定点，直接继承LRU/Belady/cost authority。
+Fast继续门为：连续prefix整体至少`+0.50 pp`、高压力至少`+1.00 pp`、至少4/6场景不退化、单场景
+回退不超过`0.25 pp`、逻辑净节省为正且不低于LRU的90%、decision elapsed P95不超过LRU的3倍。
+不满足即只允许一次diagnostic分类失败原因，不repeat、不调seed/rate/capacity、不看heldout。
 
 ### 立即停止条件
 
@@ -261,8 +281,9 @@ identity、合同、复杂度预算与Fast Go。后续Fast仍须同时满足cont
   heldout/native/goodput；
 - D187再次出现时重生成或替换canonical access/cost、猜测reviewed geometry、绕过冻结SHA，或把
   unreadable/N/A写成策略结论；
-- 结构改革审计调用policy生成新decision、读取heldout、用静态token position/request/tenant ID/
-  phase/scenario/未来标签、扫描窗口外resident，或把一跳AUC冒充滚动收益；
+- Signal Audit读取heldout，或用静态token position/request/tenant ID、phase/scenario/未来标签、
+  扫描窗口外resident，或把一跳AUC冒充滚动收益；analysis-only causal rolling adapter只允许在
+  authority闭合后的calibration生成候选decision，oracle只用于外部分析，绝不进入policy对象或输入；
 - v9改变v8候选集合、proposal、压力、Ghost责任或prefix-role含义，或需要request ID、
   phase/scenario、未来长度、窗口外victim状态；允许的唯一语义变化是utility改用opaque
   request-chain generation惰性衰减；
@@ -291,7 +312,8 @@ identity、合同、复杂度预算与Fast Go。后续Fast仍须同时满足cont
 - ledger打开后改变冻结v4 decision semantic、选择计时边界或policy持久状态超过`O(1)`；
 - ledger行含request ID、phase/scenario、未来长度，或汇总不能闭合tracker真实计数；
 - v4三态依赖未来request length、raw request ID、phase/scenario，或把unknown伪装成false；
-- 新Fast固定点未达到`+0.25 pp`连续prefix或代理净节省不严格高于LRU；
+- 新结构候选的受限rolling headroom未达到整体`+0.50 pp`和高压`+1.00 pp`，仍继续实现；或唯一
+  Fast未达到同样连续prefix门、绝对净节省非正、净节省低于LRU的90%，仍继续repeat/调参；
 - eviction-decision total-wall P95超过LRU的`3x`，或选择/每次decision临时空间超出
   `O(window)`，或新增历史状态没有硬上限、依赖full-resident扫描；既有有界key摘要与最多512项
   Ghost不冒充候选窗口，也不得用于读取窗口外victim；在

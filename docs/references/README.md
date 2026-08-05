@@ -31,6 +31,10 @@
 - vLLM Automatic Prefix Caching
 - HiSparse
 
+策略层结构改革的原始论文、本地PDF SHA、合同适配点与禁止照搬部分统一见
+[policy/README.md](policy/README.md)。论文二进制默认只保存在被Git忽略的本地目录，不作为本队
+代码或已验证结论。
+
 ## 已调研：LMCache
 
 - 论文：Cheng et al., *LMCache: An Efficient KV Cache Layer for Enterprise-Scale LLM Inference*，本地文件为`LMCACHE_AN_EFFICIENT_KV_CACHE_LAYER.pdf`，公开版本见[arXiv:2510.09665](https://arxiv.org/abs/2510.09665)。

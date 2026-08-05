@@ -306,6 +306,25 @@ def _analyze(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _structural_signal(args: argparse.Namespace) -> dict[str, Any]:
+    from .structural_run import run_structural_signal_audit
+
+    return run_structural_signal_audit(
+        access_path=args.access,
+        access_manifest_path=args.access_manifest,
+        bundle_lock_path=args.bundle_lock,
+        baseline_carry_forward_path=args.baseline_carry_forward,
+        baseline_current_identity_path=args.baseline_current_identity,
+        baseline_evaluation_path=args.baseline_evaluation,
+        capacity_bytes=args.capacity_bytes,
+        output_dir=args.output_dir,
+        run_id=args.run_id,
+        argv=list(args.recorded_argv),
+        cost_profile_path=args.cost_profile,
+        cost_samples_path=args.cost_samples,
+    )
+
+
 def _compare(args: argparse.Namespace) -> dict[str, Any]:
     access_rows, access_manifest = load_access_artifact(
         args.access,
@@ -681,6 +700,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     replay.add_argument("--output-dir", required=True, type=_path)
     replay.set_defaults(handler=_replay)
+
+    structural = subparsers.add_parser(
+        "structural-signal",
+        help="run one authority-bound calibration Signal Audit",
+    )
+    _add_access_arguments(structural)
+    structural.add_argument("--bundle-lock", required=True, type=_path)
+    structural.add_argument(
+        "--baseline-carry-forward",
+        required=True,
+        type=_path,
+    )
+    structural.add_argument(
+        "--baseline-current-identity",
+        required=True,
+        type=_path,
+    )
+    structural.add_argument(
+        "--baseline-evaluation",
+        required=True,
+        type=_path,
+    )
+    structural.add_argument("--capacity-bytes", required=True, type=int)
+    structural.add_argument("--run-id", required=True)
+    structural.add_argument("--cost-profile", type=_path)
+    structural.add_argument("--cost-samples", type=_path)
+    structural.add_argument("--output-dir", required=True, type=_path)
+    structural.set_defaults(handler=_structural_signal)
 
     analyze = subparsers.add_parser(
         "analyze",
