@@ -4,29 +4,28 @@
 > 当前实现身份：`ghost-survival-ranker.v1`
 > clean source checkpoint：`815b7dbffd69cb0817a24c4e32bc7880119adc97`
 > 准确名称：Ghost引导的自适应前缀价值—生存排序器
-> 当前裁决：Measurement Fast与analysis-only骨架已闭合；第一次canonical Signal尝试在回放完成后
-> 因继承成本的commit合同冲突退出，属于workflow-analysis `N/A`而非策略No-Go。源修复与冻结工件
-> 预检已闭合；等待一次明确重试Go。未接生产、未运行heldout或原生A/B。
+> 当前裁决：唯一canonical Signal与Fast均为**No-Go**。整体连续prefix仅比LRU多16 tokens、
+> 高压力增益为0，逻辑净节省为负；本ranker路线冻结，不做v2、repeat、heldout或原生A/B。
+> 下一条独立路线是Ghost引导的自适应前缀分段准入，不复活逐候选加权排序。
 
 ## 1. 结论先行
 
-v1-v12已经证明，问题不主要是学习率或Python速度，而是两套完整proposal高度共线、首缺口反馈
-稀疏、scatter奖励污染主目标，以及一跳诊断不能代表滚动resident闭环。新路线把在线学习从
-“选择整套淘汰方案”下沉到64个LRU安全候选内部的固定维度联合排序：每个候选同时计算recency、
-快慢prefix生存、条件生存、复用与Ghost regret，fast/slow两套负熵正则乘法权重用fixed-share
-追踪概念漂移。
+v1-v12证明两套完整proposal高度共线、首缺口反馈稀疏、scatter奖励污染主目标，一跳诊断也不能
+代表滚动resident闭环。`ghost-survival-ranker.v1`随后检验了更强假设：把在线学习下沉到64个LRU
+安全候选内，以recency、快慢prefix生存、条件生存、复用和Ghost regret联合排序，能否在高压力下
+直接保留更可能贡献未来连续prefix的块。该假设已被唯一滚动Signal固定点否决。
 
-LRU在这里是低压保险、冷启动和确定性tie-break，不再是策略主体。候选的目标不是尽可能远离LRU，
-而是在replacement频繁、历史信号充分时直接保留更可能贡献未来**连续prefix**的块；低压力和证据
-不足时退回精确LRU。公开表述只使用“Ghost引导的负熵正则乘法权重更新”，不把历史实现夸大为
-完整FTRL-Proximal。
+失败不是策略没路由：49,357次决策中32,737次进入自适应路径，自适应路径约66.6%选择非LRU头，
+score spread也从未为0；但连续prefix只增加16 tokens，且全部来自`learn/multi_tenant`，
+`shift/adapt/recall`合计增益为0。公开名称仍只使用“Ghost引导的负熵正则乘法权重更新”，不把它
+夸大为完整FTRL-Proximal；本实现不接生产，也不做参数修补。
 
-当前只完成了可便宜证伪的测量和analysis-only实现。D187复核证明云端数据盘XFS、RAID1和实际字节
+测量合同、analysis-only实现和唯一Signal均已完成。D187复核证明云端数据盘XFS、RAID1和实际字节
 复制/校验均正常，先前卡顿主要是大文件经SSH标准输出的传输表现，不是坏盘或文件系统损坏证据。
 冻结access、manifest、LRU evaluation和cost profile/samples已经按完整SHA闭合，没有重生成数据或
 改写authority。第一次candidate replay实际完成并生成decision trace，但后处理错误地把合法继承的
-旧成本profile送入要求同commit的全局evaluation，随后退出且未形成可用candidate指标。因此该次仍
-为`N/A`，不能把decision存在、历史Belady或一跳AUC冒充新路线通过。
+旧成本profile送入要求同commit的全局evaluation，随后退出且未形成可用candidate指标。修复后按
+明确Go只重试一次，正常退出0并得到本报告No-Go；前一次仍保持`N/A`，没有被改写成策略失败。
 
 ## 2. 指标树与决策口径
 
@@ -35,7 +34,7 @@ LRU在这里是低压保险、冷启动和确定性tie-break，不再是策略�
 | 1 | 原生有效上下文扩展倍数 | `N/A`，需方向性原生固定压力点 | 最高结果指标；决定是否值得继续 |
 | 2 | 原生request goodput、token throughput | `N/A` | 与上下文倍数共同决定Release价值 |
 | 3 | 真实GPU-ready连续prefix复用 | reducer已实现，尚无新run | 原生因果桥；完整KV group与GPU load是硬前提 |
-| 4 | 逻辑连续prefix命中 | 冻结calibration可测，当前工件不可读 | Signal/Fast筛选，不冒充原生收益 |
+| 4 | 逻辑连续prefix命中 | 已完成唯一calibration Signal | Signal/Fast均No-Go，不冒充原生收益 |
 | 5 | 普通命中 | 可测 | 只作scatter/污染诊断 |
 | guardrail | decision total-wall、资源、fallback | 可测 | P95最多LRU 3倍；不因1-3倍变慢否决显著顶级收益 |
 
@@ -61,7 +60,7 @@ vLLM CachePolicy / primary manager
      -> opaque generation事务提交学习反馈
 ```
 
-新analysis-only路径独立存在，不是生产注册项：
+已冻结的analysis-only路径独立存在，不是生产注册项：
 
 ```text
 PolicyAccessEvent（无request/scenario/oracle标签）
@@ -117,8 +116,9 @@ PolicyAccessEvent（无request/scenario/oracle标签）
 | learning-augmented caching | 预测失准时的稳健fallback | 低压LRU保险、oracle隔离 | 论文advice不可假定在线存在 |
 | SGLang RadixAttention / vLLM APC | prefix连续性与吞吐才是系统目标 | 物理reducer只认完整block/group和真实GPU completion | 不改vLLM radix/hash、ref、free queue或allocator |
 
-推荐顺序只有一条：先证伪生存排序器；如果其rolling headroom不足，整条停止，再另立
-TinyLFU/SIEVE/S3-FIFO式admission/queue结构，不做混合补丁。
+生存排序器已经完成证伪并冻结。下一条只有一个结构入口：借鉴TinyLFU/S3-FIFO的准入与分段、
+SIEVE的visited-bit/lazy promotion，但只实现**64块LRU安全窗口内的前缀分段准入**，不冒充任何
+标准算法。在线学习只调受保护人口配额，不再给瞬时候选做六维加权排名。
 
 ## 6. 已落地模块
 
@@ -168,7 +168,7 @@ unknown和未返回均censor。
 - guardrail：oracle隔离、完整KV group、payload/load completion、N/A语义；
 - 证据：全部四个新增聚焦测试文件纳入当前`35 passed`。
 
-### Fast B：Signal Audit（源修复完成，等待一次明确重试Go）
+### Fast B：Signal Audit（已完成，No-Go）
 
 - 输入：冻结calibration access/LRU/oracle、455块bounded、既有SHA；
 - baseline：LRU carry-forward，不重跑LRU；
@@ -180,24 +180,26 @@ unknown和未返回均censor。
   geometry、context后，只用于明确标注为非原生性能的external logical proxy；
 - 第一次有效尝试完成了122,880-event replay并生成约1.37 GiB decision trace，随后因旧实现把
   `105d0a9`成本profile送入`66b1b36`全局evaluation而退出2。该失败是`N/A`，不是Signal No-Go；
-- `815b7db`修复后，云端authority、LRU legacy claim内存兼容视图和继承成本预检全部通过，正常输出
-  与`.failed-analysis`均尚不存在；按实验规则不自动重试；
-- 停止：任一主门失败，只允许一次诊断分类，不调seed/rate/capacity/常数。
+- `815b7db`修复后按明确Go只重试一次，exit 0、stderr空、全部紧凑工件与真实decision trace SHA
+  闭合；
+- 结果：连续prefix `1,168,720 / 59.444173%`，相对LRU仅`+16 / +0.000814 pp`；高压力
+  `+0.000000 pp`；dense feedback `245 < 1000`；逻辑净节省`-45.434451 s`；
+- Signal与Fast均No-Go。本路线停止，不调seed/rate/capacity/常数，不实现生产adapter。
 
-### Fast C：唯一canonical逻辑点（未解锁）
+### Fast C：唯一canonical逻辑点（永久未解锁）
 
 - 只有Fast B通过才实现生产adapter并冻结候选source SHA；
 - 继承同bundle的LRU、Belady和cost，不重复运行；
 - 运行一次candidate bounded replay并source-first分析；
 - 同时满足第2节全部Fast门才升级；否则路线终止，不做v2式渐进修补。
 
-### Candidate（未解锁）
+### Candidate（本路线永久未解锁）
 
 - 只重复candidate固定点一次确认语义和收益；
 - 补受影响生产状态机的聚焦错误路径，不跑SSD/restart/MLT无关矩阵；
 - 重复通过后才申请heldout Go；heldout只跑一次且不调参。
 
-### 方向性原生点与Release（未解锁）
+### 方向性原生点与Release（本路线永久未解锁）
 
 - heldout前方向性原生点虽获原则许可，仍需`current-status`独立Go和完整lane身份；
 - 同trace、arrival、模型、geometry、资源和`--workload-gpu-blocks`比较LRU；
@@ -234,10 +236,27 @@ unknown和未返回均censor。
   `/root/autodl-tmp/proj21-structural-signal-815b7db`。新bundle lock SHA为
   `827a6433...e6da`，carry SHA为`64ef0797...a734`；122,880-event只读预检确认context 4096、
   block 16、LRU carry无mismatch，且成本commit豁免被显式记录；
-- Signal指标、candidate fixed point、有效上下文、吞吐和物理新run结果仍全部为`N/A`。
+- 修复后的唯一Signal在clean `815b7db`、CPU0、`PYTHONHASHSEED=0`运行444秒，exit 0、stderr空。
+  decision trace SHA为`a2540eeb...b341`，evaluation/adjudication/summary SHA分别为
+  `39f73d1f...45b8`、`741e1d76...6746`、`4c6ca9e1...fef9`；Luna-max独立复算全部闭合；
+- 候选普通命中`1,169,088`，比LRU多384，但连续prefix只多16；新增普通命中绝大部分仍是首缺口后
+  scatter。整体连续增益`+0.000814 pp`、高压力0、六场景只有`multi_tenant +0.004883 pp`；
+- decision total-wall为`117.341433 s`、P95 `2.808819 ms / 2.167743x LRU`，3x速度guardrail通过，
+  但逻辑净节省`-45.434451 s`，绝对正值与LRU 90%门均失败；
+- 唯一诊断确认49,357个窗口全部为64项、每次只选1项；32,737次adaptive中只有10,934次选择LRU
+  头，且score spread从未为0。失败来自活跃但无目标质量的信号，而非fallback、未路由或tie；
+- Luna-max tester独立复算SHA、overall/high-pressure、scenario、外部成本、net ratio和P95 ratio，结论
+  一致且未发现合同矛盾。并行Sol-xhigh architect在多次等待与中断请求后仍未返回交付，已明确关闭；
+  没有静默降级模型，也没有把其未完成工作写成证据；
+- ranker只产生245次dense update与957次Ghost update；73,045个prefix observation并未转化为足够
+  稳定的candidate反事实训练。pressure在全部淘汰点的原始CPU快照均为1，低压差异只能依赖已闭合
+  miss EWMA；最终miss EWMA仍接近1；
+- Fast日常工件已收口：原始1.37 GB decision trace在SHA与诊断闭合后精确删除，保留56 KB紧凑
+  目录。artifact manifest SHA为`9644123f...0544`，诊断SHA为`59eded94...9198`，云盘恢复约24 GiB
+  可用；删除的trace可由冻结输入重建，但本路线禁止repeat。
 
-当前恢复条件不是修盘，而是用户对已解释的crashed/N/A尝试给出一次明确重试Go。收到Go后只运行
-`815b7db`冻结Fast B一次；不得重生成或替换工件、重跑LRU/Belady/cost，或借heldout绕过。
+因此恢复条件已消失：`ghost-survival-ranker.v1`结论是正式逻辑Fast No-Go，不再等待重试，也不能借
+heldout、原生A/B、goodput或换容量绕过。
 
 ## 10. 停止条件
 
@@ -252,15 +271,25 @@ unknown和未返回均censor。
 
 ## 11. 当前文件级下一步
 
-收到明确重试Go后，先不改生产源码：用`815b7db`已冻结的`structural-signal`入口在calibration只
-运行一次，保存decision、no-cost evaluation、ranker终态、external logical proxy、bundle lock和
-紧凑adjudication；post-replay后处理失败时原子保留`<output>.failed-analysis`及`failure.json`，不再
-丢弃昂贵decision工件。只有全部Signal门通过，才修改：
+本ranker不会修改任何生产文件。下一步先实现独立analysis-only
+`ghost-adaptive-prefix-segments.v1`，准确名称为“Ghost引导的负熵正则乘法配额更新的前缀分段
+准入”。它不是标准SIEVE、S3-FIFO或W-TinyLFU，也不改CPU/SSD物理准入：
 
-- `src/integration/vllm/offloading/policy.py`：生产信号规范化与事务adapter；
-- `src/saver/engine/`：接入纯ranker，不复制学习逻辑；
-- `docs/policy-contract.md`、`docs/policy-replay-contract.md`：冻结新identity与生产/replay同义；
-- 只补对应聚焦测试。
+- 新resident先进入probation；只有已闭合请求中的真实连续prefix复用才能进入protected；scatter不
+  promotion；
+- 选择仍只读当前64个LRU安全候选，以probation→未visited protected→LRU头的类别优先级单扫，
+  不做逐候选浮点排名、不读窗口外victim；
+- 两个稳定资源用途`probation/filter`与`protected/prefix`按每个已闭合请求的连续prefix命中密度做
+  负熵正则乘法配额更新；真实first-break Ghost只作延迟regret纠偏；
+- 低压力、warmup或证据不足时逐字退回LRU；高压力才执行分段，protected quota由两个常数权重决定；
+- 全部promotion、demotion、visited清除和Ghost发布都在selected/applied/terminal close后事务提交。
 
-若Signal门失败，上述文件一个都不改，直接冻结`ghost-survival-ranker.v1` analysis路线，下一次改革
-另立admission/queue结构，不做渐进修补。
+实施文件只允许：新纯核心`src/saver/scoring/prefix_segments.py`、analysis adapter/runner/gate、直接
+合同与聚焦测试；未通过Signal前不接`src/integration`或`src/saver/engine`。状态预算为resident tier
+最多455项、Ghost 512、pending 2048、两个权重与计数`O(1)`；选择`O(window<=64)`，finish摊销
+`O(本请求已闭合命中数)`。
+
+最便宜证伪顺序只有两步：先用已有`SIEVEPolicy`在冻结calibration做一次no-code bounded结构控制，
+明确它只是window-local SIEVE而非标准全局hand；只有连续prefix不退化且高压方向为正，才实现上述
+分段候选。新候选仍只允许一个固定点，门保持整体`+0.50 pp`、高压`+1.00 pp`、正净节省、LRU 90%
+和P95 3x；任一失败即停止整个queue/admission路线，不做v2或参数矩阵。

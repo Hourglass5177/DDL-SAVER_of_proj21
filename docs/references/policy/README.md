@@ -21,20 +21,21 @@ Git只保存来源、用途、许可状态和下载文件SHA，不复制第三�
 
 ## 合同适配结论
 
-- 主路线只借鉴LHD/SAECache的生存概率，不引入语义标签、多队列、全缓存heap或full-resident扫描。
+- LHD/SAECache生存排序器已由唯一Signal否决；相关生存概率实现只保留为analysis证据，不接生产。
 - LRB/3L-Cache的未来next-use只用于独立Signal Audit；在线policy只接收既有安全access与terminal
   feedback。
-- TinyLFU、S3-FIFO和SIEVE的admission/queue结构留作64块replacement无headroom时的下一条独立
-  改革路线；本轮只借鉴one-hit/scan信号，不冒充标准实现。
+- 下一条独立路线借鉴TinyLFU/S3-FIFO的probation/protected准入与SIEVE visited bit，但只在64块
+  LRU安全窗口内行动；准确名称为前缀分段准入，不冒充标准TinyLFU、S3-FIFO或全局SIEVE。
 - LeCaR证明“资源越受限，自适应相对收益可能越大”值得保留，但v1-v12已经证伪两套完整proposal
   的共线混合；本轮只把regret思想下沉到稳定特征权重，不复活LRU/LFU专家轮转。
 - learning-augmented caching的稳健fallback用于约束低压LRU保险；论文的next-use advice在本项目
   只能作analysis-only oracle，不能伪装为在线可见特征。
 - RadixAttention说明prefix结构必须直接进入价值目标，但本项目不改vLLM radix/hash、ref或allocator；
   只采用“首缺口前连续物理复用”口径，不照搬树级eviction。
-- fixed-share只作用于稳定的候选特征族和快慢时间尺度。64个瞬时候选身份会变化，不能当作64个
-  稳定bandit arms。
-- `first-break`是高权重Ghost纠错，不再是唯一学习样本；尚未返回的反馈保持未知并按右删失处理。
+- fixed-share/负熵更新下一步只作用于两个稳定资源用途`probation/filter`和
+  `protected/prefix`的配额；64个瞬时候选不能当作稳定bandit arms。
+- `first-break`只作配额的延迟Ghost纠错；主要密集反馈来自已闭合请求的连续prefix命中密度，
+  尚未返回的反馈保持未知并按右删失处理。
 
 ## 本地文件SHA-256
 

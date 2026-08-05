@@ -143,45 +143,52 @@
   可用且内核无XFS/RAID错误；大JSON经SSH标准输出的卡顿不是坏盘证据，未运行`xfs_repair`、格式化
   或覆盖。冻结access/cost/LRU工件已完整预检通过，122,880 events、context 4096、block 16及全部
   SHA闭合。
-- 第一次有效Signal尝试在candidate replay完成后、生成约1.37 GiB decision trace时，因旧成本
-  profile commit与candidate commit不同而在全局evaluation合同处退出2；该次为workflow-analysis
-  `N/A`，不是策略No-Go。staging已自动清理、磁盘空间恢复；没有candidate metric、heldout或原生
-  结果。修复后新authority已在云端预检合格，但按实验执行规则尚未自动重试。
+- 第一次有效Signal尝试在candidate replay完成后因旧成本profile commit与candidate commit不同而
+  退出2；该次保持workflow-analysis `N/A`。修复后按明确Go只重试一次：clean `815b7db`、CPU0、
+  `PYTHONHASHSEED=0`运行444秒，exit 0、stderr空，全部工件SHA闭合。
+- `ghost-survival-ranker.v1`唯一Signal/Fast为No-Go：连续prefix
+  `1,168,720 / 59.444173%`，相对LRU仅`+16 / +0.000814 pp`，高压力增益0；dense feedback
+  `245 < 1000`；decision P95为LRU的`2.167743x`虽通过3x guardrail，但逻辑净节省
+  `-45.434451 s`。32,737次adaptive选择中约66.6%偏离LRU且无score tie，故失败是信号质量而非
+  未路由。本ranker冻结，不做v2、repeat、heldout、原生A/B、goodput或容量矩阵。
 
 ### 当前唯一任务
 
-用户已于2026-08-05对
-[Ghost-PACE v1-v12复盘](analysis/2026-08-05-ghost-pace-v1-v12-retrospective.md)之后的结构改革计划
-书面Go。当前唯一任务是按**指标链闭合 → 信号闭环证伪 → 一个结构候选 → 唯一逻辑固定点**的顺序
-实现`ghost-survival-ranker.v1`，准确公开名称为“Ghost引导的自适应前缀价值—生存排序器”。
-不再以LRU proposal与手工proposal二选一，也不做`ghost-pace.v13`式增量修补。
+`ghost-survival-ranker.v1`已按结构改革计划完成唯一固定点并触发停止条件。当前唯一任务切换为独立
+`ghost-adaptive-prefix-segments.v1`路线，准确名称为“Ghost引导的负熵正则乘法配额更新的前缀分段
+准入”。它借鉴S3-FIFO/TinyLFU的probation/protected准入和SIEVE的visited bit，但不冒充标准实现；
+在线学习只控制两个稳定segment的资源配额，不再逐候选学习六维分数。
 
-本Go授权：建立不破坏现有trace/access/oracle schema的bundle lock与LRU carry-forward authority；
-建立只认完整KV group和真实GPU load completion的物理连续prefix reducer；从冻结calibration工件审计
-密集prefix-valid inter-arrival、删失和滚动closed-loop headroom；analysis-only骨架可先实现固定64块
-窗口、`d<=8`、`O(window*d)`、有界状态、低压LRU保险、fast/slow fixed-share负熵乘法权重和事务
-Ghost反馈，但只有headroom通过才接生产；最后只运行聚焦测试与唯一canonical逻辑固定点。SSD、
-payload、allocator、ref、promotion、异步数据面和vLLM源码继续不动。
+用户本次`/goal resume`按既有约定构成书面Go。本Go只授权先运行一次已有window-local bounded SIEVE
+结构控制；不授权重跑LRU/Belady/cost、实现生产接线、heldout、原生A/B、goodput或容量矩阵。
 
-本轮指标优先级为：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
-连续prefix命中 > 平均/P95延迟和资源。Fast可接受逻辑净节省最低为冻结LRU的90%、decision elapsed
-P95最高为LRU的3倍，但必须保持绝对净节省为正并显著提高连续prefix；该放宽替代旧Fast“净节省严格
-高于LRU”条件。逻辑固定点通过后，用户已原则允许一次heldout前的方向性原生固定压力点，但仍须先在
-本文记录独立Go和云端lane身份；heldout、正式capacity/goodput search和Release矩阵仍未授权。
+仍按**指标链闭合 → 最便宜结构控制 → 一个analysis候选 → 唯一逻辑固定点**推进。低压力、warmup和
+证据不足时必须逐字LRU；高压力下，新resident进probation，只有已闭合请求的真实连续prefix复用才
+进入protected，scatter不promotion。选择仍只扫当前64块LRU安全候选，状态和反馈事务化、有硬上限，
+SSD、payload、allocator、ref、promotion、异步数据面和vLLM源码继续不动。
+
+指标优先级仍为：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
+连续prefix命中 > 平均/P95延迟和资源。Fast门保持整体`+0.50 pp`、高压力`+1.00 pp`、绝对逻辑净
+节省为正且至少LRU 90%、decision P95不超过LRU 3倍；逻辑通过后才可能申请heldout或方向性原生Go。
 
 ### 下一步
 
-等待用户对上述`N/A`失败给出一次明确的重试Go；收到Go后只在clean云端worktree
-`/root/autodl-tmp/proj21-structural-signal-815b7db`运行唯一冻结Signal点，使用authority
-`/root/autodl-tmp/structural-signal-authority-815b7db`，不重跑LRU、Belady或action cost。正常输出和
-`.failed-analysis`当前均不存在。
+先不改代码：用已有合规`SIEVEPolicy`在冻结canonical calibration执行一次window-local bounded
+结构控制，继承LRU/Belady/cost，不重复基线。它只回答scan-resistant queue语义在64窗口内是否有
+连续prefix方向性，不是最终在线学习候选，也不得表述成标准全局SIEVE。
+
+只有该控制连续prefix不退化且高压力方向为正，才实现`ghost-adaptive-prefix-segments.v1`的纯核心、
+analysis adapter和聚焦测试；未通过Signal前不接生产。若控制失败，立即停止SIEVE组件并重新审计
+protected-admission可行性，不用参数或新trace抢救。
 
 ### 本阶段停止条件
 
-- 未收到明确重试Go时不运行Signal；
-- 修复后的唯一Signal若不能同时通过整体/高压连续prefix门、六场景guardrail、正净节省、LRU 90%
-  净节省下限和3x P95上限，立即停止本结构路线，不repeat、不扫seed/rate/capacity；
-- post-replay再次发生analysis合同失败时保留`.failed-analysis`工件并报告`N/A`，不自动重试；
+- 不复活或重跑`ghost-survival-ranker.v1`，不调整其特征、权重、warmup、Ghost、state cap或pressure；
+- SIEVE结构控制若连续prefix退化或高压力不为正，不实现SIEVE式visited replacement补丁；
+- 新分段候选若不能同时通过整体/高压连续prefix门、六场景guardrail、正净节省、LRU 90%净节省
+  下限和3x P95上限，立即停止整个queue/admission路线，不做v2、不扫seed/rate/capacity；
+- probation/protected若需要扫描64窗口外resident、改物理CPU/SSD admission或用未闭合请求promotion，
+  立即停止；
 - 不提前运行heldout、原生A/B、goodput、容量搜索或完整矩阵，也不把逻辑代理写成原生收益。
 
 ### 已冻结实现与环境证据
