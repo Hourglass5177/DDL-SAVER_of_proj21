@@ -1268,9 +1268,17 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                 )
             reason = str(row["reason"])
             if reason.startswith(
-                ("ghost_pace_v7_two_expert_", "ghost_pace_v8_two_expert_")
+                (
+                    "ghost_pace_v7_two_expert_",
+                    "ghost_pace_v8_two_expert_",
+                    "ghost_pace_v9_two_expert_",
+                )
             ):
-                reason_version = "v8" if "_v8_" in reason else "v7"
+                reason_version = (
+                    "v9"
+                    if "_v9_" in reason
+                    else "v8" if "_v8_" in reason else "v7"
+                )
                 reason_prefix = f"ghost_pace_{reason_version}_two_expert"
                 v7_rows: list[Mapping[str, Any]] = []
                 experts = {"recency", "prefix_utility"}
@@ -1822,6 +1830,7 @@ def validate_decision_trace(rows: Sequence[Mapping[str, Any]]) -> None:
                     "ghost_pace_v6_two_expert_",
                     "ghost_pace_v7_two_expert_",
                     "ghost_pace_v8_two_expert_",
+                    "ghost_pace_v9_two_expert_",
                 )
             ):
                 expected_ranks = ranks

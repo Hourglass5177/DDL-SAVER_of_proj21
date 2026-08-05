@@ -57,14 +57,19 @@
   低LRU `3.455186 s`。P95仅为LRU的`1.047487x`、fallback为0，故失败来自质量而非速度。
   路由审计证明高压下两个proposal从未分歧；64个逻辑块event的utility衰减在长请求中早于
   eviction窗口生效，信号全部回到中性。v8冻结为Fast No-Go，不repeat、不重跑LRU。
+- Ghost-PACE v9请求链时钟改革已实现：utility只在请求终结边界以`max(generation)`推进，stage与
+  提前descriptor abort不推进，失败/无事务finish仍推进；scheduler event只保留边界校验和Ghost
+  年龄。聚焦验证最终为`27 passed`与`46 passed`，长event-gap、63/64 generation、重复/乱序/
+  失败finish及生产/replay同义均闭合。唯一云端source粗筛的core/production/replay mean为
+  `18.438/43.927/33.436 us`，fallback 0，且三路径在event gap 4095、finished generation 1时仍
+  产生`prefix_utility→recency`分歧；replay低于`39.564 us`硬门，故只解锁一次canonical Fast。
 
 ### 当前唯一任务
 
-v8已按唯一canonical Fast双主门失败停止。当前唯一任务是**Ghost-PACE v9请求链时钟改革**：
-保留v8的allocation-light热路径、64块LRU候选窗口、低压LRU旁路、双proposal、Ghost精确责任、
-事务反馈和负熵正则乘法权重更新，只把prefix-role utility的惰性衰减时钟从“每逻辑块event”改成
-“opaque request-chain generation”。这使学习证据按已完成请求老化，不会因单个长请求含数百块
-而在进入淘汰窗口前消失；不是调半衰期常数，也不读取request ID、未来长度或phase/scenario。
+v8已按唯一canonical Fast双主门失败停止；v9实现、聚焦因果反例和唯一云端source拒绝门均通过。
+当前唯一任务是**形成clean v9 checkpoint并运行一次canonical Fast**。只生成v9 decision和
+evaluation；冻结LRU、Belady、cost、access SHA、Qwen3-4B revision、455块容量、CPU 0与
+`logical_production_bounded`全部继承，不重跑纯LRU或任何旧固定点。
 
 Fast主门仍是连续prefix相对LRU至少`+0.25 pp`，且按冻结外部成本计算的净节省严格高于LRU；
 guardrail为fallback 0、P95不超过LRU `3x`、状态有界、无未来信息和`O(window)`。最终研究目标仍
@@ -160,11 +165,10 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-先实现v9的request-chain generation时钟及snapshot/identity升级，并用聚焦测试闭合成功、失败、
-重复和乱序finish，以及“event step跨数千但少于64个请求链时utility仍存活”的因果反例。随后只
-允许一次同云端CPU 0 source拒绝门；除logical replay mean仍须`<=39.564 us`外，必须先用微型
-因果trace证明高压proposal实际分歧、低压仍为LRU。全部前门通过才形成clean checkpoint并运行
-一次canonical Fast；不重跑纯LRU。任一前门或Fast双主门失败立即停止，不进入heldout/native。
+复核完整v9 diff并形成clean checkpoint；随后在新云端detached worktree只生成一次v9 canonical
+decision，使用既有source-first分析和冻结LRU authority裁决连续prefix、净节省及P95/fallback。
+若任一主门失败立即No-Go；双门通过也只解锁Candidate repeat，不能提前运行heldout、原生A/B、
+goodput、容量或完整消融。
 
 ### 立即停止条件
 
@@ -177,8 +181,8 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 - access role、utility、生产/replay同义、事务责任或既有因果microtrace任一聚焦合同失败；
 - 常见单group、`n=1`热路径重新构造逐候选metadata dict/wrapper、rank map或四份snapshot dict；
 - 重跑已经通过的v8 source/canonical，或重跑未修改的LRU/Belady/cost；
-- v9 source前未证明跨长event间距的utility存活和高压proposal分歧，或canonical身份未绑定clean
-  v9 checkpoint、冻结access/cost/capacity/model/CPU；
+- 重跑已经通过的v9 source，或canonical身份未绑定clean v9 checkpoint、冻结
+  access/cost/capacity/model/CPU，或生成第二遍v9 decision来绕过第一次结果；
 - ledger打开后改变冻结v4 decision semantic、选择计时边界或policy持久状态超过`O(1)`；
 - ledger行含request ID、phase/scenario、未来长度，或汇总不能闭合tracker真实计数；
 - v4三态依赖未来request length、raw request ID、phase/scenario，或把unknown伪装成false；

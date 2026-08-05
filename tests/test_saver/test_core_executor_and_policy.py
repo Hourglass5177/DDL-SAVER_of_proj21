@@ -501,7 +501,7 @@ def test_policy_contract_preserves_none_for_unobserved_costs_and_lru_has_no_lear
     assert fallback_saver.eviction_engine.ghosts.evicted_registry == {}
 
 
-def test_pace_v8_utility_hot_path_is_strict_and_transactional():
+def test_pace_v9_utility_hot_path_is_strict_and_transactional():
     coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="pace")
     prefix_key = b"p" * 32 + (0).to_bytes(4, "big")
     suffix_key = b"s" * 32 + (0).to_bytes(4, "big")
@@ -523,6 +523,19 @@ def test_pace_v8_utility_hot_path_is_strict_and_transactional():
         9, commit_allowed=False, current_pressure=1.0
     )
     assert engine.prefix_utility_tier("rolled-back", current_step=1) == 7
+    clock_only = PACEEvictionEngine()
+    assert clock_only.stage_access_role(
+        "aborted-before-finish",
+        access_role=PACE_ACCESS_PREFIX_HIT,
+        observation_step=1,
+        chain_generation=20,
+    )
+    assert clock_only.abort_feedback_chain(20, "descriptor_abort") is True
+    assert clock_only.prefix_utility.snapshot()["generation_clock"] == 0
+    assert clock_only.finish_feedback_chain(
+        20, commit_allowed=False, current_pressure=1.0
+    ) == ()
+    assert clock_only.prefix_utility.snapshot()["generation_clock"] == 20
     candidates = [
         (
             "keep",
@@ -654,7 +667,7 @@ def test_pace_v8_utility_hot_path_is_strict_and_transactional():
     )
 
 
-def test_pace_v8_ordinary_single_group_uses_trusted_pair_stream(monkeypatch):
+def test_pace_v9_ordinary_single_group_uses_trusted_pair_stream(monkeypatch):
     coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="pace")
     keys = [
         bytes([index + 1]) * 32 + (0).to_bytes(4, "big")
@@ -787,7 +800,7 @@ def test_pace_incremental_lookup_does_not_compile_v6_frontier_state():
         "malformed_geometry",
     ],
 )
-def test_pace_v8_utility_defects_fail_closed_at_all_pressures(pressure, defect):
+def test_pace_v9_utility_defects_fail_closed_at_all_pressures(pressure, defect):
     engine = PACEEvictionEngine()
     metadata = {
         "last_access_step": 0,

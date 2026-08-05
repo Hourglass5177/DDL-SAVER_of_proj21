@@ -5,7 +5,7 @@
 吞吐或有效上下文扩展。
 
 当前版本只覆盖CPU replacement。SSD backing/load/prefetch和W-TinyLFU admission不在v1
-实现范围；当前producer为`ghost-pace.v8`，只在同一当前窗口混合两个完整victim proposal，
+实现范围；当前producer为`ghost-pace.v9`，只在同一当前窗口混合两个完整victim proposal，
 不等于通用expert-policy mixer。`ghost-pace.v1/v2/v3/v4/v5/v6/v7`仅作为既有只读工件身份，当前factory必须拒绝
 重建。
 
@@ -178,7 +178,7 @@ resource-skipped不产生resident、命中或正反馈。
 
 所有结果必须携带mode，禁止跨mode合并统计。
 
-`ghost-pace.v8`沿用v7选择语义，在上述bounded合同内让`recency`按LRU顺序、`prefix_utility`按最低已提交utility
+`ghost-pace.v9`沿用v8选择语义，在上述bounded合同内让`recency`按LRU顺序、`prefix_utility`按最低已提交utility
 tier和LRU tie-break分别产生完整方案。准确算法名是“Ghost引导的负熵正则乘法权重更新”：
 两个pressure bank均从`0.5/0.5`中性先验开始；`effective_pressure<=0.20`硬选择recency，更高压力
 由双专家fast/slow权重通过确定性weighted-fair调度控制方案频率。权重只通过成功eviction后的
@@ -216,16 +216,19 @@ Ghost。`true`形成唯一责任专家的`1.0*decay`一热loss；`false`只作�
 `unknown`消费Ghost并使整链不可提交。失败/resource-skipped不登记Ghost，失败ready不消费或学习。
 访问角色按generation写入最多65,536项的utility tracker事务；pending chain和pending result全局
 各hard cap 4096。clean finish才把两个4-bit饱和计数提交到content，rollback、unknown、cap/order
-异常整链丢弃。计数按64 event step惰性衰减，加一平滑输出`[0,15]`tier；查询和暂存摊销`O(1)`，
+异常整链丢弃。计数按64个opaque request-chain generation惰性衰减，加一平滑输出`[0,15]`tier；
+时钟只在请求终结边界取finished generation单调最大值；stage不推进时钟或暴露当前请求证据，
+重复/乱序finish不按次数推进，失败finish只推进代际不提交utility。event step继续校验调度单调性
+和计算Ghost年龄，但不再决定utility epoch；查询和暂存摊销`O(1)`，
 finish为`O(该请求结果数)`。true只在驱逐与结束仍处于同一已观测高压episode时进入fast，同时始终可进slow；跨episode true
 只进slow。unknown、不完整、rollback和cap/order异常整链abort。episode只由
 `effective_pressure > 0.20`的在线低/高切换产生，不读取分析标签；切换只标记目标regime fast
 bank，在干净finish时重置一次并保留slow memory。
 v2–v6的`reuse/frontier` history、compiled protection和scalar ranking不属于当前producer；不能
-从raw token位置重算后送回v8，也不能用历史字段替代utility tier。
+从raw token位置重算后送回v9，也不能用历史字段替代utility tier。
 上述公式版本必须写入policy config和native pre-decision state；当前scoring contract固定为
-`pace.causal-prefix-role-utility-two-proposal.v8`，compiled-state contract固定为
-`pace.compiled-prefix-utility-candidate-tier.v4`。utility tier范围为`[0,15]`，17个pressure bin的
+`pace.causal-prefix-role-utility-two-proposal.v9`，compiled-state contract固定为
+`pace.compiled-prefix-utility-chain-clock-tier.v5`。utility tier范围为`[0,15]`，17个pressure bin的
 双专家整数权重总和为256；常见单group、单victim路径一次min-scan且不构造wrapper/bucket/set，
 通用路径只用固定16个utility桶，总复杂度保持`O(window)`。reference reproduction必须核对生产
 实际捕获的utility tier、group geometry和captured learner weights；任一缺失、陈旧或不闭合都
@@ -239,7 +242,7 @@ expert rank、一个utility tier、两套proposal membership、selected、select
 不生成完整表。
 
 Ghost-PACE v4曾有默认关闭、独立于candidate table的最小feedback ledger，现只作为冻结历史
-证据保留。当前v8 factory明确拒绝`feedback_ledger=true`，也不得用当前源码重建v4后生成新账本。
+证据保留。当前v9 factory明确拒绝`feedback_ledger=true`，也不得用当前源码重建v4后生成新账本。
 冻结v4 direct replay当时只有同时把policy与`ReplayConfig.feedback_ledger`设为`true`才可生成；
 两侧配置必须严格相等。
 policy在一次真实匹配Ghost recall后最多暂存一行，replay在每次`on_feedback`返回后立即drain到
@@ -438,7 +441,7 @@ SHA。每个selected key必须有唯一且按index连续的逐key`policy_evictio
 前缀、selected/proposed与candidate集合都要交叉闭合。`reference-replay`必须重新读取
 access和raw事件物化同一snapshot并逐字比对，不能只凭手写snapshot返回成功。
 
-PACE native candidate保留外层`PolicySignals`作输入审计，但当前v8只消费捕获时写入的
+PACE native candidate保留外层`PolicySignals`作输入审计，但当前v9只消费捕获时写入的
 `pace_prefix_utility_tier`、current compiled contract、LRU recency与逻辑group geometry；reference
 不得从`token_start/reuse/dependent`重建utility。captured tier→weights→victim任一不闭合都
 fail closed。comparison工件只接受完整legacy、current或source-explicit形状，禁止把新

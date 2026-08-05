@@ -31,7 +31,7 @@ primary admission    CPU replacement     SSD backing/load gate
 | mode | CPU replacement | 发布状态 |
 |---|---|---|
 | `saver` | 既有八维评分 + Ghost引导的负熵正则乘法权重更新 | 默认兼容路径 |
-| `pace`（输入别名`ghost-pace`） | `ghost-pace.v8` prefix-role utility双proposal + 请求链事务反馈 | 非默认候选 |
+| `pace`（输入别名`ghost-pace`） | `ghost-pace.v9` prefix-role utility双proposal + 请求链事务反馈 | 非默认候选 |
 | `lru` | 同数据面、准入和backing合同下的LRU候选顺序 | baseline |
 | `arc` | vLLM原生ARC路径 | 历史诊断基线 |
 
@@ -81,7 +81,7 @@ primary admission    CPU replacement     SSD backing/load gate
 
 策略必须显式处理 `None`。当前 load gate 在 APC 和成本不可用时保持正确性优先，允许已校验的外部块恢复；不得把未知重算成本当成 0 后错误拒绝全部 SSD load。重算画像通过请求`kv_transfer_params`携带`saver_recompute_cost_us`、`saver_recompute_tokens`和`saver_recompute_source`；duration和tokens必须有限且为正。正式goodput只接受同commit、同model、同context、native/no-APC低负载顺序cold prefill的中位数画像，功能门禁中实际token数不足的短target不得外推。SSD catalog逐块探测不做成本准入，完整prefix收集后才以聚合成本决策一次，避免固定margin被逐块重复放大。
 
-`reuse/frontier` tier只属于冻结的v2–v6历史证据，当前v8 victim排序不得读取或重新编译它们。
+`reuse/frontier` tier只属于冻结的v2–v6历史证据，当前v9 victim排序不得读取或重新编译它们。
 通用`PolicySignals`仍保留`access_count/reuse_count/dependent_count`供非PACE策略、准入和诊断使用，
 但生产PACE候选输入只能携带当前逻辑content的已提交`prefix_utility` tier、逻辑group geometry与
 LRU顺序；失败insert不得生成utility访问角色。
@@ -100,12 +100,14 @@ hit/miss维护同式EWMA；它仍是顺序replacement压力代理，不包含act
 PACE native reference replay必须从捕获的raw occupancy、miss EWMA和样本数重新计算同一
 effective pressure，并逐项核对availability；不得直接信任一个可手改的最终pressure数值。
 
-PACE v8沿用v7语义，每个逻辑content只维护两个4-bit饱和计数：`prefix_hit`与`scatter_hit`。默认tier为7；
+PACE v9沿用v8选择语义，每个逻辑content只维护两个4-bit饱和计数：`prefix_hit`与`scatter_hit`。默认tier为7；
 `prefix_hit`提高保护tier，`scatter_hit`降低保护tier，以加一平滑输出`[0,15]`整数。计数按64个
-scheduler/event step的epoch惰性右移，最多65,536项；反馈更新、查询、LRU容量淘汰和增量
+opaque request-chain generation的epoch惰性右移，最多65,536项；反馈更新、查询、LRU容量淘汰和增量
 fingerprint均为摊销`O(1)`，不扫描整张表。访问角色先按opaque generation暂存，pending chain和
 pending observation各自hard cap 4096；只有请求完整且无乱序、残缺、rollback或tracker淘汰时
-才整链提交，否则全部丢弃。
+才整链提交，否则全部丢弃。时钟只在请求终结边界取finished generation的单调最大值；stage不推进
+时钟或暴露当前请求证据，重复或乱序finish不会按完成次数多推进，失败finish仍推进已发生请求代际
+但不提交内容证据。逻辑block event step仍用于严格调度边界校验和Ghost年龄，不再控制utility寿命。
 
 `recency`按当前窗口LRU顺序提出完整方案；`prefix_utility`按最低utility tier、再按LRU顺序提出
 另一完整方案。两个pressure bank均从`0.5/0.5`中性先验开始；
@@ -113,9 +115,9 @@ pending observation各自hard cap 4096；只有请求完整且无乱序、残缺
 首断点Ghost recall的事务提交修改fast/slow权重。常见单group、`n=1`路径一次扫描同时取得LRU头
 与最低utility，不构造candidate wrapper、bucket或proposal set；多group/`n>1`通用路径使用固定
 16个utility桶，仍为`O(window)`。当前scoring contract为
-`pace.causal-prefix-role-utility-two-proposal.v8`，compiled candidate contract为
-`pace.compiled-prefix-utility-candidate-tier.v4`。v6 reuse/frontier compiler与scalar ranking不在
-当前engine/adapters中；历史`PACEProtection`只作只读证据，不能送入v8选择。普通生产的单group、
+`pace.causal-prefix-role-utility-two-proposal.v9`，compiled candidate contract为
+`pace.compiled-prefix-utility-chain-clock-tier.v5`。v6 reuse/frontier compiler与scalar ranking不在
+当前engine/adapters中；历史`PACEProtection`只作只读证据，不能送入v9选择。普通生产的单group、
 `n=1`由adapter在候选窗口、group geometry和content identity闭合后走可信内部pair stream；外部、
 diagnostic与native输入仍走完整Mapping/schema校验。两条路径必须产生相同proposal、责任和victim。
 
@@ -231,9 +233,9 @@ diagnostic与native输入仍走完整Mapping/schema校验。两条路径必须�
     `O(该chain结果数)`，整条请求摊销仍为每结果`O(1)`。生产和replay必须在同一结束边界提交，
     原生决策快照同时绑定episode、两个事务摘要、utility fingerprint和最后一次已应用反馈。
 
-PACE策略身份为`ghost-pace.v8`，scoring/learner contract为
-`pace.causal-prefix-role-utility-two-proposal.v8`；compiled-state contract为
-`pace.compiled-prefix-utility-candidate-tier.v4`。v1/v2/v3/v4/v5/v6/v7只读历史身份不得由当前
+PACE策略身份为`ghost-pace.v9`，scoring/learner contract为
+`pace.causal-prefix-role-utility-two-proposal.v9`；compiled-state contract为
+`pace.compiled-prefix-utility-chain-clock-tier.v5`。v1/v2/v3/v4/v5/v6/v7/v8只读历史身份不得由当前
 factory构造。
 
 既有`saver`与新`pace`的准确公开名称是“Ghost引导的负熵正则乘法权重更新”；新`pace`是其

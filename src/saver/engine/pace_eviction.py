@@ -82,16 +82,16 @@ class PACEEvictionEngine:
     """Bounded tier selection with transactional Ghost feedback."""
 
     algorithm = (
-        "causal_two_proposal_pressure_conditioned_transactional_"
-        "negative_entropy_multiplicative_weights"
+        "causal_request_chain_clock_two_proposal_pressure_conditioned_"
+        "transactional_negative_entropy_multiplicative_weights"
     )
     selection_contract = (
-        "fixed_window_prefix_utility_two_proposals_trusted_single_victim.v6"
+        "fixed_window_prefix_utility_two_proposals_trusted_single_victim.v7"
     )
     ghost_key_scope = "logical_content"
     scoring_contract = PACE_SCORING_CONTRACT
     compiled_state_contract = PACE_COMPILED_STATE_CONTRACT
-    snapshot_version = 6
+    snapshot_version = 7
 
     def __init__(
         self,
@@ -1108,8 +1108,15 @@ class PACEEvictionEngine:
             utility_state.get("snapshot_version")
             != PACEPrefixUtilityTracker.snapshot_version
             or utility_state.get("contract")
-            != "pace.transactional-prefix-role-utility.v2"
-            or count("half_life_steps", utility_state) <= 0
+            != PACEPrefixUtilityTracker.snapshot_contract
+            or utility_state.get("clock_mode")
+            != PACEPrefixUtilityTracker.clock_mode
+            or utility_state.get("half_life_unit")
+            != PACEPrefixUtilityTracker.half_life_unit
+            or "half_life_steps" in utility_state
+            or "last_observation_step" in utility_state
+            or count("half_life_generations", utility_state) <= 0
+            or utility_entry_count > count("max_entries", utility_state)
             or utility_pending_chain_count
             > engine.prefix_utility.max_pending_chains
             or utility_pending_observation_count
@@ -1140,8 +1147,11 @@ class PACEEvictionEngine:
             )
         ):
             raise ValueError("PACE prefix utility fingerprint is invalid")
-        engine.prefix_utility.half_life_steps = count(
-            "half_life_steps", utility_state
+        engine.prefix_utility.half_life_generations = count(
+            "half_life_generations", utility_state
+        )
+        engine.prefix_utility._generation_clock = count(
+            "generation_clock", utility_state
         )
         for field in (
             "prefix_hit_observations",
@@ -1156,8 +1166,8 @@ class PACEEvictionEngine:
             "capacity_aborts",
         ):
             setattr(engine.prefix_utility, field, count(field, utility_state))
-        engine.prefix_utility._last_observation_step = count(
-            "last_observation_step", utility_state
+        engine.prefix_utility._last_scheduler_step = count(
+            "last_scheduler_step", utility_state
         )
         engine.prefix_utility._reject_through_generation = count(
             "reject_through_generation", utility_state
@@ -1221,6 +1231,10 @@ class PACEEvictionEngine:
         engine._fallback_count = count("fallback_count")
         engine._lru_bypass_count = count("lru_bypass_count")
         engine._current_step = count("current_step")
+        if engine.prefix_utility._last_scheduler_step > engine._current_step:
+            raise ValueError(
+                "PACE prefix utility scheduler step exceeds engine state"
+            )
         last_applied = snapshot.get("last_applied_prefix_break_feedback")
         if last_applied is not None:
             if (

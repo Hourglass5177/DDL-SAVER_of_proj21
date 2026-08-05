@@ -1874,7 +1874,7 @@ class GhostPACEPolicy:
             raise ValueError("feedback_ledger must be boolean")
         if feedback_ledger:
             raise ValueError(
-                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v8"
+                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v9"
             )
         if diagnostic_event_seq is not None and (
             isinstance(diagnostic_event_seq, bool)
@@ -1916,8 +1916,9 @@ class GhostPACEPolicy:
         return MappingProxyType(
             {
                 "algorithm": (
-                    "causal_two_proposal_pressure_conditioned_transactional_"
-                    "negative_entropy_multiplicative_weights"
+                    "causal_request_chain_clock_two_proposal_pressure_"
+                    "conditioned_transactional_negative_entropy_"
+                    "multiplicative_weights"
                 ),
                 "candidate_scope": "current_replay_window_only",
                 "physical_grouping": "complete_logical_projection",
@@ -1940,7 +1941,11 @@ class GhostPACEPolicy:
                 ),
                 "max_history": self._max_history,
                 "prefix_utility_max_entries": self._prefix_utility.max_entries,
-                "policy_version": "v8",
+                "prefix_utility_clock_mode": self._prefix_utility.clock_mode,
+                "prefix_utility_half_life_generations": (
+                    self._prefix_utility.half_life_generations
+                ),
+                "policy_version": "v9",
                 "diagnostic_candidate_table": self._diagnostic,
                 "diagnostic_event_seq": self._diagnostic_event_seq,
                 "feedback_ledger": self._feedback_ledger,
@@ -2216,7 +2221,7 @@ class GhostPACEPolicy:
         pending_access = self._pending_access_event
         pending_projection = self._pending_projection
         payload = (
-            "ghost-pace-v8-state-v1",
+            "ghost-pace-v9-state-v1",
             self.policy_id,
             PACE_SCORING_CONTRACT,
             tuple(compiled),
@@ -2364,9 +2369,9 @@ class GhostPACEPolicy:
             responsible_expert=responsible_expert,
         )
         reason = (
-            "ghost_pace_v8_two_expert_low_pressure_recency"
+            "ghost_pace_v9_two_expert_low_pressure_recency"
             if pressure <= PACE_LRU_BYPASS_PRESSURE
-            else f"ghost_pace_v8_two_expert_{selected_expert}"
+            else f"ghost_pace_v9_two_expert_{selected_expert}"
         )
         if context.candidate_window_truncated:
             reason += "_bounded"
@@ -2637,7 +2642,7 @@ def create_policy(
             )
         if policy_name in {"pace", "ghost-pace", PACE_POLICY_ID}:
             raise ReplayError(
-                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v8"
+                "feedback_ledger is frozen with ghost-pace.v4 and unsupported by v9"
             )
         else:
             raise ReplayError("feedback_ledger is supported only by Ghost-PACE")
@@ -2679,6 +2684,7 @@ def create_policy(
         "ghost-pace.v5",
         "ghost-pace.v6",
         "ghost-pace.v7",
+        "ghost-pace.v8",
     }:
         raise ReplayError(
             f"{policy_name} is historical read-only and cannot be constructed"

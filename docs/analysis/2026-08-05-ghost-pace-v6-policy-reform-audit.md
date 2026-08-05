@@ -695,11 +695,70 @@ evaluation-no-cost SHA分别为`3bff090c...f3dc`、`f42b0f8b...d46d`、`0d8466a1
 | D160 | 聚焦测试只验证立即可见和人为event-step衰减，source语义检查修正后又在同step写/读；均未覆盖“数百block后才进入eviction窗口”的真实信号寿命，因此成本门通过却未证明proposal可分歧 | v9 source前新增跨数千event、少于64个generation的存活反例，以及高压分歧/低压LRU因果microtrace |
 
 v9保留v8全部候选、压力、Ghost、反馈事务和allocation-light transport。唯一算法变化是utility
-tracker维护单调`max(generation)`请求链时钟，以请求链epoch记录和惰性衰减；重复或乱序finish不能
-回退/多推进时钟，失败请求仍在finish边界推进已发生generation，首次miss选择只能读取此前已提交
-请求证据。snapshot、scoring/compiled/engine contract和policy ID必须升级，历史v8保持只读。
+tracker只在请求终结边界维护单调`max(generation)`请求链时钟，以请求链epoch记录和惰性衰减；
+stage不推进时钟或暴露当前请求证据，重复或乱序finish不能回退/多推进，失败请求仍在finish边界
+推进已发生generation，首次miss选择只能读取此前已提交请求证据。snapshot、scoring/compiled/
+engine contract和policy ID必须升级，历史v8保持只读。
 
 Fast顺序固定为：先闭合事务/乱序/重复/snapshot及跨长event间距测试；再用因果microtrace证明
 高压proposal实际分歧、低压仍为LRU；然后只运行一次同云端source粗筛，logical replay mean仍须
 `<=39.564 us`。全部通过才允许clean v9 checkpoint上的一次canonical Fast，继承冻结LRU。主门仍
 为continuous prefix至少`+0.25 pp`且净节省严格高LRU；任一失败立即停止，heldout/native不解锁。
+
+## 17. v9请求链时钟实现与source裁决
+
+v9保留v8的64块LRU候选窗口、allocation-light production/replay路径、低压LRU、高压双proposal、
+Ghost精确责任、pressure bank与反馈事务。唯一算法变化是prefix utility的epoch从逻辑块event改成
+request-chain generation：`finish(generation)`在任何事务早退前执行
+`generation_clock=max(generation_clock,generation)`；stage与提前descriptor abort不推进时钟，
+失败或无事务的正常finish仍推进。utility查询只读已完成高水位，当前active chain即使已有stage
+结果也不可见。scheduler step仍严格非倒退并供Ghost年龄/recency使用，但不参与utility epoch。
+
+身份升级为`ghost-pace.v9`，scoring/compiled contract为
+`pace.causal-prefix-role-utility-two-proposal.v9`与
+`pace.compiled-prefix-utility-chain-clock-tier.v5`；engine selection/snapshot升级为v7，utility
+snapshot为`pace.transactional-prefix-role-utility.v3`，显式绑定clock mode、generation clock、
+`half_life_generations=64`及单位。v8/v4/v2 snapshot均fail closed，历史v8 factory只读。
+
+聚焦验证只运行受影响两文件：
+
+- `tests/test_saver/test_core_executor_and_policy.py`：`27 passed in 11.20s`；
+- `tests/test_saver/test_core_learning_and_runner.py`首次为`1 failed, 45 passed`，失败仅因新增测试在
+  generation 1与12均有真实已暂存rollback时仍断言`aborted_chains==1`；改为2后按原命令只重跑
+  一次，`46 passed in 9.63s`；
+- 目标`py_compile`与`git diff --check`通过。没有运行SSD、restart、MLT、LRU、heldout或原生A/B。
+
+因果反例现在覆盖：event step从1跨到300,000而generation未跨epoch时单次utility仍存活；finished
+generation 63仍存活、64才右移；stage和提前abort不推进；失败、重复和`12→10`乱序finish只取
+高水位；active chain在finish前不可见；生产与replay在4096级event间距下tier/proposal/victim同义；
+高压选择`prefix_utility`而低压仍为LRU。
+
+唯一云端source粗筛基于clean `94be5176beafa37fee80de7d27237578930a7ca1`加完整dirty patch，
+worktree为`/root/autodl-tmp/proj21-v9-source-rough-94be517`。patch、base bundle、脚本SHA分别为
+`26e751e0...8ff1`、`e12fd6f7...0b33`、`40992934...a838`；CPU 0、`PYTHONHASHSEED=0`、64候选、
+单group、`n=1`、pressure 1.0、测量期关闭GC且`lru_rerun=false`。语义前检三路径均在train step
+1、query step 4096、finished generation 1下闭合`prefix_utility→recency`，fallback为0。
+
+artifact `/root/autodl-tmp/pace-v9-source-rough-20260805.json` SHA为
+`ca61ffb552a97c47bb2bc2a77691958ededafe81fe63578b795dc68eb1594a6f`：
+
+| 路径 | samples | mean / P50 / P95 | 相对v8 mean |
+|---|---:|---:|---:|
+| core trusted select | 20,000 | `18.438 / 18.178 / 20.882 us` | `-0.951%` |
+| production coordinator | 10,000 | `43.927 / 42.010 / 50.602 us` | `+1.310%` |
+| logical replay | 10,000 | `33.436 / 31.490 / 37.803 us` | `+5.652%` |
+
+logical replay mean仍低于`39.564 us`绝对上界`6.128 us`，故通过source拒绝门。该单次source只证明
+实现成本与proposal可见性值得进入质量回放，不证明命中、上下文扩展、吞吐、TTFT/E2E或原生收益。
+证据目录`/root/autodl-tmp/ghost-pace-v9-source-94be517`的command evidence与manifest SHA为
+`9bf8aabf...3574`和`74d63cb6...7a45`。
+
+新增缺陷记录：
+
+| ID | 缺陷 | 处置 |
+|---|---|---|
+| D161 | 新增finish矩阵同时回滚generation 1与12，却沿用旧单回滚断言`aborted_chains==1`，造成首次聚焦文件1项假失败 | 核对事务后改为2，仅重跑原失败文件一次；实现未因测试期望错误改动 |
+
+v9现只解锁形成clean checkpoint及一次canonical Fast。LRU、Belady、cost、access、模型、容量、CPU
+与replay mode全部继承；主门仍为continuous prefix至少`+0.25 pp`且净节省严格高LRU。任一失败
+立即No-Go，不repeat、不运行heldout/native/goodput/容量或完整消融。

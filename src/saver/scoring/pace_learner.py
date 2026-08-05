@@ -20,15 +20,20 @@ from typing import Any, Iterable, Mapping, NamedTuple, Sequence
 
 
 PACE_EXPERTS = ("recency", "prefix_utility")
-PACE_POLICY_ID = "ghost-pace.v8"
-PACE_LEGACY_POLICY_ID = "ghost-pace.v7"
+PACE_POLICY_ID = "ghost-pace.v9"
+PACE_LEGACY_POLICY_ID = "ghost-pace.v8"
 PACE_MISS_EWMA_ALPHA = 0.05
-PACE_SCORING_CONTRACT = "pace.causal-prefix-role-utility-two-proposal.v8"
+PACE_SCORING_CONTRACT = "pace.causal-prefix-role-utility-two-proposal.v9"
 PACE_LEGACY_SCORING_CONTRACT = (
-    "pace.causal-two-proposal-transactional-chain-value.v7"
+    "pace.causal-prefix-role-utility-two-proposal.v8"
 )
-PACE_COMPILED_STATE_CONTRACT = "pace.compiled-prefix-utility-candidate-tier.v4"
+PACE_COMPILED_STATE_CONTRACT = (
+    "pace.compiled-prefix-utility-chain-clock-tier.v5"
+)
 PACE_LEGACY_COMPILED_STATE_CONTRACT = (
+    "pace.compiled-prefix-utility-candidate-tier.v4"
+)
+_PACE_HISTORICAL_PROTECTION_CONTRACT = (
     "pace.compiled-two-expert-pressure-bank-candidate-tier.v3"
 )
 PACE_TIER_MAX = 15
@@ -53,7 +58,9 @@ PACE_ACCESS_ROLES = frozenset(
     {PACE_ACCESS_PREFIX_HIT, PACE_ACCESS_SCATTER_HIT, PACE_ACCESS_UNKNOWN}
 )
 PACE_PREFIX_UTILITY_CAP = 65_536
-PACE_PREFIX_UTILITY_HALF_LIFE_STEPS = 64
+PACE_PREFIX_UTILITY_CLOCK_MODE = "finish_observed_request_chain_generation"
+PACE_PREFIX_UTILITY_HALF_LIFE_GENERATIONS = 64
+PACE_PREFIX_UTILITY_HALF_LIFE_UNIT = "request_chain_generations"
 
 
 def pace_prefix_break_feedback_scale(
@@ -576,23 +583,28 @@ class _PACEPrefixUtilityTransaction:
 
 
 class PACEPrefixUtilityTracker:
-    """Bounded causal utility committed only by complete request chains."""
+    """Bounded utility whose clock advances only at request-chain finish."""
 
-    snapshot_version = 2
+    snapshot_version = 3
+    snapshot_contract = "pace.transactional-prefix-role-utility.v3"
+    clock_mode = PACE_PREFIX_UTILITY_CLOCK_MODE
+    half_life_unit = PACE_PREFIX_UTILITY_HALF_LIFE_UNIT
 
     def __init__(
         self,
         *,
         max_entries: int = PACE_PREFIX_UTILITY_CAP,
-        half_life_steps: int = PACE_PREFIX_UTILITY_HALF_LIFE_STEPS,
+        half_life_generations: int = (
+            PACE_PREFIX_UTILITY_HALF_LIFE_GENERATIONS
+        ),
         max_pending_chains: int = PACE_PREFIX_BREAK_TRACKER_CAP,
         max_pending_observations: int = PACE_PREFIX_BREAK_TRACKER_CAP,
     ) -> None:
         if (
             type(max_entries) is not int
             or not 1 <= max_entries <= PACE_PREFIX_UTILITY_CAP
-            or type(half_life_steps) is not int
-            or half_life_steps <= 0
+            or type(half_life_generations) is not int
+            or half_life_generations <= 0
             or type(max_pending_chains) is not int
             or not 0 < max_pending_chains <= PACE_PREFIX_BREAK_TRACKER_CAP
             or type(max_pending_observations) is not int
@@ -600,7 +612,7 @@ class PACEPrefixUtilityTracker:
         ):
             raise ValueError("PACE prefix utility bounds are invalid")
         self.max_entries = max_entries
-        self.half_life_steps = half_life_steps
+        self.half_life_generations = half_life_generations
         self.max_pending_chains = max_pending_chains
         self.max_pending_observations = max_pending_observations
         self._entries: OrderedDict[Any, _PACEPrefixUtilityEntry] = OrderedDict()
@@ -611,7 +623,8 @@ class PACEPrefixUtilityTracker:
         self._transaction_fingerprint = 0
         self._pending_observation_count = 0
         self._reject_through_generation = 0
-        self._last_observation_step = 0
+        self._generation_clock = 0
+        self._last_scheduler_step = 0
         self.prefix_hit_observations = 0
         self.scatter_hit_observations = 0
         self.unknown_observations = 0
@@ -644,7 +657,9 @@ class PACEPrefixUtilityTracker:
     def _epoch(self, step: int) -> int:
         if type(step) is not int or step < 0:
             raise ValueError("PACE prefix utility step must be non-negative")
-        return step // self.half_life_steps
+        if step < self._last_scheduler_step:
+            raise ValueError("PACE prefix utility scheduler step moved backwards")
+        return self._generation_clock // self.half_life_generations
 
     @staticmethod
     def _decayed_counts(
@@ -652,7 +667,7 @@ class PACEPrefixUtilityTracker:
         epoch: int,
     ) -> tuple[int, int]:
         if epoch < entry.epoch:
-            raise ValueError("PACE prefix utility step moved backwards")
+            raise ValueError("PACE prefix utility generation clock moved backwards")
         shift = min(4, epoch - entry.epoch)
         return entry.prefix_hits >> shift, entry.scatter_hits >> shift
 
@@ -770,14 +785,17 @@ class PACEPrefixUtilityTracker:
         commit_allowed: bool,
         step: int,
     ) -> int:
-        """Commit a complete chain, or discard all of its staged roles."""
+        """Observe a finished generation, then commit or discard its roles."""
 
         generation = self._strict_generation(generation)
         if not isinstance(commit_allowed, bool):
             raise ValueError("PACE prefix utility commit flag must be boolean")
-        self._epoch(step)
-        if step < self._last_observation_step:
-            raise ValueError("PACE prefix utility observation moved backwards")
+        if type(step) is not int or step < 0:
+            raise ValueError("PACE prefix utility step must be non-negative")
+        if step < self._last_scheduler_step:
+            raise ValueError("PACE prefix utility scheduler step moved backwards")
+        self._generation_clock = max(self._generation_clock, generation)
+        self._last_scheduler_step = step
         transaction = self._transactions.pop(generation, None)
         if transaction is None:
             return 0
@@ -796,7 +814,7 @@ class PACEPrefixUtilityTracker:
         return committed
 
     def abort(self, generation: int) -> bool:
-        """Discard one staged chain after an external descriptor abort."""
+        """Discard an early descriptor abort without advancing the clock."""
 
         generation = self._strict_generation(generation)
         transaction = self._transactions.pop(generation, None)
@@ -815,9 +833,7 @@ class PACEPrefixUtilityTracker:
         if access_role not in PACE_ACCESS_ROLES:
             raise ValueError("PACE access role is invalid")
         epoch = self._epoch(step)
-        if step < self._last_observation_step:
-            raise ValueError("PACE prefix utility observation moved backwards")
-        self._last_observation_step = step
+        self._last_scheduler_step = step
         if access_role == PACE_ACCESS_UNKNOWN:
             self.unknown_observations += 1
             return False
@@ -876,8 +892,12 @@ class PACEPrefixUtilityTracker:
 
         return (
             self.snapshot_version,
+            self.snapshot_contract,
+            self.clock_mode,
+            self._generation_clock,
+            self.half_life_unit,
             self.max_entries,
-            self.half_life_steps,
+            self.half_life_generations,
             self.max_pending_chains,
             self.max_pending_observations,
             len(self._entries),
@@ -894,7 +914,7 @@ class PACEPrefixUtilityTracker:
             self.aborted_chains,
             self.capacity_aborts,
             self._reject_through_generation,
-            self._last_observation_step,
+            self._last_scheduler_step,
             self._fingerprint,
             self._transaction_fingerprint,
         )
@@ -902,9 +922,12 @@ class PACEPrefixUtilityTracker:
     def snapshot(self) -> dict[str, Any]:
         return {
             "snapshot_version": self.snapshot_version,
-            "contract": "pace.transactional-prefix-role-utility.v2",
+            "contract": self.snapshot_contract,
+            "clock_mode": self.clock_mode,
+            "generation_clock": self._generation_clock,
+            "half_life_unit": self.half_life_unit,
             "max_entries": self.max_entries,
-            "half_life_steps": self.half_life_steps,
+            "half_life_generations": self.half_life_generations,
             "max_pending_chains": self.max_pending_chains,
             "max_pending_observations": self.max_pending_observations,
             "entry_count": len(self._entries),
@@ -921,7 +944,7 @@ class PACEPrefixUtilityTracker:
             "aborted_chains": self.aborted_chains,
             "capacity_aborts": self.capacity_aborts,
             "reject_through_generation": self._reject_through_generation,
-            "last_observation_step": self._last_observation_step,
+            "last_scheduler_step": self._last_scheduler_step,
             "entry_fingerprint": f"{self._fingerprint:064x}",
             "pending_fingerprint": (
                 f"{self._transaction_fingerprint:064x}"
@@ -935,7 +958,8 @@ class PACEPrefixUtilityTracker:
         self._transaction_fingerprint = 0
         self._pending_observation_count = 0
         self._reject_through_generation = 0
-        self._last_observation_step = 0
+        self._generation_clock = 0
+        self._last_scheduler_step = 0
         self.prefix_hit_observations = 0
         self.scatter_hit_observations = 0
         self.unknown_observations = 0
@@ -1599,7 +1623,7 @@ class PACEProtection(NamedTuple):
 
     def snapshot(self) -> dict[str, Any]:
         return {
-            "contract": PACE_LEGACY_COMPILED_STATE_CONTRACT,
+            "contract": _PACE_HISTORICAL_PROTECTION_CONTRACT,
             "reuse_tier": self.reuse_tier,
             "frontier_tier": self.frontier_tier,
         }
@@ -1608,7 +1632,7 @@ class PACEProtection(NamedTuple):
     def from_snapshot(cls, snapshot: Mapping[str, Any]) -> "PACEProtection":
         if set(snapshot) != {"contract", "reuse_tier", "frontier_tier"}:
             raise ValueError("PACE compiled protection fields are invalid")
-        if snapshot.get("contract") != PACE_LEGACY_COMPILED_STATE_CONTRACT:
+        if snapshot.get("contract") != _PACE_HISTORICAL_PROTECTION_CONTRACT:
             raise ValueError("PACE compiled protection identity is invalid")
         return cls(
             _strict_tier(snapshot["reuse_tier"], "reuse_tier"),
@@ -2508,7 +2532,9 @@ __all__ = [
     "PACE_ACCESS_SCATTER_HIT",
     "PACE_ACCESS_UNKNOWN",
     "PACE_PREFIX_UTILITY_CAP",
-    "PACE_PREFIX_UTILITY_HALF_LIFE_STEPS",
+    "PACE_PREFIX_UTILITY_CLOCK_MODE",
+    "PACE_PREFIX_UTILITY_HALF_LIFE_GENERATIONS",
+    "PACE_PREFIX_UTILITY_HALF_LIFE_UNIT",
     "PACEPrefixUtilityTracker",
     "PrefixBreakOutcomeTracker",
     "PrefixBreakCompletedResult",
