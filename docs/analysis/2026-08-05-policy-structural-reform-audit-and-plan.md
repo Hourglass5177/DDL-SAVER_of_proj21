@@ -418,3 +418,55 @@ LRU保险和高压快速适应；在连续prefix与净节省同时严格提高�
 单位，而不是继续改victim score：优先静态审计已闭合请求链之间的transition/reuse horizon，令每个
 完成请求产生一个密集、可归因的下一链预测反馈，再决定是否值得在64候选内保护预测cohort。该入口
 尚未获得性能Go，也不能使用当前请求、future、scenario或tenant标签。
+
+## 12. 请求链Transition在实现前No-Go
+
+### 12.1 生产边界可行，信号独立性不可行
+
+只读源码审计确认`SAVERPolicyCoordinator.finish_request()`和PACE clean-finish事务足以在清除私有
+request状态后，原子发布匿名`previous clean cohort -> just closed cohort`；选择仍可只扫描当前64
+候选，保护预测cohort成员并对其余候选保持LRU。这不要求SSD、allocator、promotion或数据面变化。
+
+但“能接线”不等于“有预测力”。在实现前对冻结access做了一次无policy、无decision、无输出工件的
+单遍上界统计：直接把analysis-only `prefix_group`当作理想稳定cohort标签，按前序数据在线学习
+`previous cohort -> next cohort`一阶转移。该标签真实policy不可见，因此结果只会高估可实现信号。
+
+| 预测器 | 整体准确率 | 有历史覆盖 | 解释 |
+|---|---:|---:|---|
+| 全局最频繁cohort | 5.427975% | 100% | 多cohort workload下无用 |
+| 上一cohort原样复用（recency） | 56.784969% | 100% | 当前最强廉价基线 |
+| 在线一阶Markov top-1 | 43.423800% | 68.058455% | 低于recency 13.36 pp |
+| 在线一阶Markov top-4 | 45.302714% | 68.058455% | 增加候选仍低于recency |
+
+五阶段Markov top-1整体只在`37.89%–51.04%`，各阶段recency为`56.25%–58.95%`；六场景结论一致。
+虽然全序列拟合后的条件熵从`6.158`降到`0.952 bits`，但这是看完整序列后的描述，不是在线准确率。
+更关键的是scenario转移在有历史时达到`93.868922%`，暴露出trace编排顺序的强结构；不能把这种
+analysis metadata可预测性写成生产policy收益。
+
+因此即使乐观标签也不能打败recency，真实的匿名content anchor、last prefix-hit或reuse horizon只会
+更稀疏、更漂移。transition路线在代码实现前正式No-Go，不实现高阶Markov、top-k平滑或新Fast点。
+
+### 12.2 前沿方案说明了缺失的不是更复杂学习器，而是可用信息
+
+- [KVFlow](https://arxiv.org/abs/2507.07400)利用已知Agent Step Graph计算距离下一次执行还有几步；
+  DDL-SAVER当前没有workflow图，不能从访问历史凭空恢复该未来调度。
+- [PBKV](https://arxiv.org/abs/2605.06472)结合历史workflow和目标workflow当前上下文预测未来数步，
+  并保守使用预测；当前policy既看不到目标workflow上下文，也不能把benchmark scenario当输入。
+- [SHiP](https://istc-cc.cmu.edu/publications/papers/2011/SHiP.pdf)说明稳定signature可以在线学习复用
+  倾向；DDL-SAVER现有content/anchor/局部父链已经是最接近的通用signature，但v12、leaf和本次
+  optimistic transition都未产生足够收益。
+
+这把根因收敛到信息时序与合同，而不是再换一个online optimizer：在请求到达前没有workflow/语义
+类别，在请求到达后第一个miss又已经打断连续prefix。继续在相同信号面上增加模型复杂度，只会重演
+v1-v12和本轮四个结构No-Go。
+
+### 12.3 下一改革需要显式合同选择
+
+若继续策略层，推荐的结构方向不再是新victim公式，而是新增一个**可选、因果、非未来的cache-class/
+workflow hint**：来源必须在生产请求进入前真实存在，schema与sql的scenario/phase/tenant标签解耦，
+缺失时严格LRU，在线学习只调各hint class的保留强度。它可吸收SAECache的类别自适应和PBKV的保守
+预测思想，同时保留Ghost负熵乘法更新、快慢漂移适应和高压力增强。
+
+这是对policy信号合同的实质扩张，不能由本报告自行授权。若不允许新增这类生产可得信号，则当前
+64窗口、无未来的通用策略层应停止继续堆候选，把比赛资源转向有效上下文测量、workload代表性或已
+允许的数据路径瓶颈。

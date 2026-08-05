@@ -43,6 +43,12 @@ Git只保存来源、用途、许可状态和下载文件SHA，不复制第三�
 - Preble使用全局radix、跨实例调度和request-sharing rate估算共享prefix重算成本；DDL-SAVER既没有
   全局请求队列，也禁止窗口外resident扫描，因此不能照搬。可安全审计的最小交集仅是：在当前最多
   64个LRU候选的诱导子图内，比较内部prefix头与其已知后代叶块。
+- [KVFlow](https://arxiv.org/abs/2507.07400)依赖已知Agent Step Graph，[PBKV](https://arxiv.org/abs/2605.06472)
+  又结合目标workflow当前上下文预测未来数步；二者说明workflow级预测可能带来显著KV收益，但这些
+  输入不在当前安全policy合同内，不能从trace metadata或未来队列偷取。
+- [SHiP](https://istc-cc.cmu.edu/publications/papers/2011/SHiP.pdf)的低成本signature复用预测可借鉴
+  “稳定类别上在线学习”这一思想；本项目content/anchor/父链signature均已缺乏增益，下一步只有在
+  真实生产能提供独立cache-class hint时才值得复用，而不是继续堆content hash特征。
 - fixed-share/负熵更新已作用于两个稳定动作`admit incoming`与`keep victim`；64个瞬时候选没有被
   当作bandit arms。实际51,023次容量冲突只有34次可归因Ghost反馈、47,483次censor，最终权重
   95.10%偏向admit，说明单块first-break责任不足以支撑这条准入路线。

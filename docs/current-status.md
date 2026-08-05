@@ -182,25 +182,31 @@
   `shift/multi_tenant`，其余phase和五类场景为0。整体`+0.50 pp`与高压`+1.00 pp`门均失败，故
   局部叶优先/cohort微改革路线正式Signal No-Go；不做v2、学习器补丁、repeat或后续性能点。结果
   JSON只有10,588 bytes，SHA `9f75db67...75f5`，stderr为空。
+- 下一入口的请求链transition静态审计也已在实现前停止。生产clean-finish边界确实可发布匿名
+  `previous cohort -> closed cohort`，但冻结trace的analysis-only乐观上界已不足：直接使用policy
+  不可见的理想`prefix_group`标签时，简单recency准确率为`56.784969%`，在线一阶Markov top-1整体
+  只有`43.423800%`、top-4只有`45.302714%`，覆盖`68.058455%`；反而scenario转移在有历史时准确
+  `93.868922%`，说明明显受trace编排顺序影响。真实匿名content anchor只会比该上界更弱，故不实现
+  transition scorer、不登记Fast、不运行replacement。
 
 ### 当前唯一任务
 
-生存排序、window-local SIEVE、single-victim incoming admission和局部后代叶四条结构控制均已触发
-停止条件并冻结。当前没有已授权的性能冲刺；唯一任务是用静态证据选择一个真正改变预测单位与动作
-结构的下一入口，不能继续resident单块排序、queue/admission、局部cohort叶、Ghost-PACE v13或参数
-搜索。优先审计“已闭合请求链序列的在线transition/reuse-horizon预测”能否以每请求一个密集标签，
-在不读取当前请求和未来的前提下预测下一批值得保留的prefix cohort；若它仍只能还原recency、静态
-位置或局部叶关系，则在实现前停止。
+生存排序、window-local SIEVE、single-victim incoming admission、局部后代叶和已闭合链transition
+均已触发停止条件。当前没有已授权的性能冲刺；唯一任务是处理已经明确的**信息面瓶颈**：在不提供
+workflow/语义类别、未来请求或当前benchmark标签的合同下，miss时才对64个LRU候选行动的通用策略
+没有新的独立强信号。下一次结构改革要么新增一个生产可获得、因果且非未来的可选cache-class/
+workflow-hint合同，要么承认策略层在当前信号面停止并把资源转向更高收益层；该合同选择需要与用户及
+sql的workload/trace边界先对齐，不能由策略代码偷读`scenario/phase/tenant/prefix_group`。
 
 指标优先级不变：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
 连续prefix命中 > 平均/P95延迟和资源。当前准入Fast仅是逻辑代理No-Go，既没有也不得声称原生收益。
 
 ### 下一步
 
-先做短静态审计并写出一个与四条失败动作不同的预测单位、稳定在线反馈、64窗口内动作和最小收益门；
-只在能证明它不是旧信号换名时登记新的Fast Go。下一候选仍应保留Ghost引导的负熵正则乘法更新、
-快慢记忆、低压LRU保险与高压快速适应，但应以已闭合请求链transition作密集反馈，而不是给单块稀疏
-Ghost扩权。没有新书面Go前，不再改策略代码或运行性能点。
+先定义可选hint的来源、生产可得性、与sql生成器的独立schema、缺失时LRU fallback以及禁止未来泄漏
+边界；再用analysis metadata只做“该类信号值不值得正式接入”的上界审计。只有上界相对recency有
+显著独立性，才登记新的Fast Go。候选仍须保留Ghost引导的负熵正则乘法更新、快慢记忆、低压LRU
+保险与高压快速适应。没有这项合同选择和新书面Go前，不再改策略代码或运行性能点。
 
 ### 本阶段停止条件
 
@@ -215,6 +221,8 @@ Ghost扩权。没有新书面Go前，不再改策略代码或运行性能点。
   不做v2、权重/深度/窗口调参、repeat、seed/rate/capacity；
 - 即使信号门通过，也只解锁独立analysis-only Candidate设计；在候选同时严格提高连续prefix与净节省
   前，不运行heldout、原生A/B、goodput或容量搜索；
+- 已闭合链transition的乐观标签仍弱于recency且受trace顺序影响，不实现Markov/transition v1，不用
+  更高阶、top-k、平滑、窗口或metadata调参绕过；
 - 不提前运行heldout、原生A/B、goodput、容量搜索或完整矩阵，也不把逻辑代理写成原生收益。
 
 ### 已冻结实现与环境证据

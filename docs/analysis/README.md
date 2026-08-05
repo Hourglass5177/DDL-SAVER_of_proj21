@@ -17,7 +17,10 @@ incoming admission在clean `1d124e4`完成唯一流式固定点：决策P95仅LR
 Belady和cost继续由authority继承。随后`causal-prefix-leaf-signal.v1`在49,367次容量决策中实际
 执行48,340次窗口内后代叶动作，但连续prefix只增加`112 / +0.005697 pp`，高压力只
 `+0.009494 pp`，收益全部来自`shift/multi_tenant`。局部叶优先/cohort微改革也已Signal No-Go，
-不做v2或学习器补丁。
+不做v2或学习器补丁。随后请求链transition在实现前被乐观上界否决：即使直接使用policy不可见的
+`prefix_group`，在线Markov top-1/top-4也只有`43.42%/45.30%`，低于cohort recency的`56.78%`；
+scenario转移却达`93.87%`，显示trace编排混淆。下一改革若继续，必须先决定是否新增生产可得、因果
+且非未来的cache-class/workflow hint合同。
 
 ## 当前详细报告
 
@@ -38,7 +41,7 @@ Belady和cost继续由authority继承。随后`causal-prefix-leaf-signal.v1`在4
 | [Ghost-PACE v3/v4/v5 Fast与链价值审计](2026-08-05-ghost-pace-v3-fast-and-chain-value-audit.md) | v3/v4/v5 canonical No-Go、D87–D136、冻结LRU继承、Prefix-Break、feedback ledger、PCCL实现/裁决及v6责任混合设计入口 | v5连续prefix低于LRU且净节省双败；v6仅设计审计，未运行heldout/native A/B |
 | [Ghost-PACE v6–v12改革、实现与审计](2026-08-05-ghost-pace-v6-policy-reform-audit.md) | 调用链/状态所有权、历史方案、前沿研究、v6–v12实现/Fast、D137–D188及路线终止 | v12连续prefix与LRU相同且净代理为负；整条渐进路线终止，转入结构改革审计 |
 | [第一次策略层优化尝试复盘：Ghost-PACE v1–v12](2026-08-05-ghost-pace-v1-v12-retrospective.md) | 十二版演进、指标重心、失败根因、工程收获、数据/测试缺陷和下一阶段结构改革合同 | 阶段终结报告；不授权v13、repeat、heldout或原生实验 |
-| [Ghost-PACE之后的策略结构改革](2026-08-05-policy-structural-reform-audit-and-plan.md) | KPI链、调用链/所有权、生存排序、SIEVE、双Ghost准入与局部后代叶固定点 | 四条结构控制均No-Go；下一入口须改变为请求链transition预测单位，未接生产、heldout或原生A/B |
+| [Ghost-PACE之后的策略结构改革](2026-08-05-policy-structural-reform-audit-and-plan.md) | KPI链、调用链/所有权、四个结构固定点及请求链transition上界 | 同信号面的路线均No-Go；继续需先决定可选cache-class/workflow hint合同，未接生产、heldout或原生A/B |
 | [历史证据索引](historical-evidence-index.md) | 被删除旧analysis的主题、状态和保留教训 | 逐字原文从Git历史读取 |
 
 ## 证据规则
