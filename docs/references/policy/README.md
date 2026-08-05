@@ -47,15 +47,16 @@ Git只保存来源、用途、许可状态和下载文件SHA，不复制第三�
   又结合目标workflow当前上下文预测未来数步；二者说明workflow级预测可能带来显著KV收益，但这些
   输入不在当前安全policy合同内，不能从trace metadata或未来队列偷取。
 - [SHiP](https://istc-cc.cmu.edu/publications/papers/2011/SHiP.pdf)的低成本signature复用预测可借鉴
-  “稳定类别上在线学习”这一思想；本项目content/anchor/父链signature均已缺乏增益，下一步只有在
-  真实生产能提供独立cache-class hint时才值得复用，而不是继续堆content hash特征。
+  “稳定类别上在线学习”这一思想。旧canonical上的content/anchor/父链静态signature缺乏增益；
+  新`policy-workload.v1`证明已完成请求链的生存热度在高headroom负载上可行动，但只有历史Ghost
+  recall证据达到门槛才应取得接管权，不能继续堆content hash特征或引入未来类别。
 - fixed-share/负熵更新已作用于两个稳定动作`admit incoming`与`keep victim`；64个瞬时候选没有被
   当作bandit arms。实际51,023次容量冲突只有34次可归因Ghost反馈、47,483次censor，最终权重
   95.10%偏向admit，说明单块first-break责任不足以支撑这条准入路线。
-- `first-break`继续只能作延迟Ghost纠错，不能把unknown或scatter改成奖励来“补密度”。随后完成的
-  64窗口局部后代叶Signal虽触发48,340次动作，连续prefix仍只`+112 / +0.005697 pp`，说明父链拓扑
-  本身不是足够的复用预测器。下一次结构审计应改变为已闭合请求链之间的transition/reuse-horizon
-  密集反馈，而不是复活准入v2或给局部叶加权。
+- `first-break`继续只能作延迟Ghost纠错，不能把unknown或scatter改成奖励来“补密度”。旧canonical
+  的64窗口局部后代叶Signal虽触发48,340次动作，连续prefix仍只`+112 / +0.005697 pp`，说明父链
+  拓扑本身不是充分预测器。后续8点suite采用“已闭合链生存热度 + 事务Ghost recall接管证据”，
+  相对LRU连续prefix增加`10.387555 pp`且无负点，现为Candidate Go；该结果仍需heldout或原生验证。
 
 ## 本地文件SHA-256
 

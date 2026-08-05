@@ -89,10 +89,12 @@ python -m experiments.policy_replay chain-survival-signal-lmcache \
   --trace TRACE.jsonl \
   --capacity-blocks CAPACITY \
   --baseline-headroom HEADROOM.json \
-  --output SIGNAL.json
+  --output SIGNAL.json \
+  --policy-id ghost-chain-survival-evidence-gated-takeover.v1
 ```
 
-这个入口仍是逻辑Signal，不提供原生、goodput、吞吐或净节省资格。
+这个入口仍是逻辑Signal，不提供原生、goodput或吞吐资格。净值只能另用
+`chain-survival-net-fast`和冻结外部成本画像形成明确标记的逻辑代理。
 
 ### 2.2 正式策略与原生资格：canonical工件
 
@@ -222,18 +224,16 @@ bounded连续prefix headroom为10.271516%，并产生10,560次victim回访。sql
 策略只接收已经到达的逻辑content、稳定请求内位置、容量压力、当前有界候选和成功反馈。匿名
 `chain_generation`只能用于事务闭合，不能解析为场景类别。
 
-## 6. 历史sql侧问题与提醒
+## 6. 已解决的旧协作问题与继续保留的提醒
 
-- `origin/sql@b7001a4`当前只有五类生成器，没有提交生成后的trace/manifest。
-- 当前没有单一场景同时覆盖多租户冷热竞争、A→B→A迁移和突发漂移。
-- 当前也没有Agent同对话模型切换场景；增加时必须先说明是否共享缓存预算，不能只改`model_id`标签
-  就声称发生了跨模型缓存竞争。
-- `zipf_stress`把hot content串进带前驱的chain hash；相同content ID在不同前驱下不会产生相同hash，
-  因而不能支持“任意位置hot block复用”的现有描述。需要修正身份语义或修正文档，不得带着错误
-  叙述进入headroom判断。
-- 不直接合并sql分支中的大范围无关删除。双方分别提交边界清晰的生成器/trace与策略改动，再按稳定
-  接口合并。
-- analysis合成hash不等于真实tokenizer身份；正式性能trace必须补齐model、revision、tokenizer、
+- 旧`origin/sql@b7001a4`只有五类生成器且没有生成工件；当前主线没有合并其无共同祖先的改动，而是
+  在`experiments/workload_generation/`独立实现并冻结8点suite。
+- 多租户冷热竞争、A→B→A突变/recall、渐变漂移和Agent同对话模型切换现均有独立固定点，不再等待
+  sql交付。单一trace不需要同时塞入所有机制；suite负责覆盖面，每点保持可解释。
+- 模型切换点明确A/B namespace隔离、共享容量按bytes裁决和A→B→A切回；不能只改`model_id`标签就
+  声称发生跨模型缓存竞争。
+- 旧`zipf_stress`的chain hash身份歧义不得复活。当前IR用稳定content与parent chain分离表达复用。
+- analysis合成hash仍不等于真实tokenizer身份；正式性能trace必须补齐model、revision、tokenizer、
   arrival和geometry manifest。
 
 ## 7. 每次交付给policy侧的最小清单

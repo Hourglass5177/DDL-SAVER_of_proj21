@@ -64,8 +64,10 @@ Ghost追踪 + 在线乘法权重 / 确定性LRU
 称为“Ghost引导的负熵正则乘法权重更新”；历史类名和指标仍含`FTRL`，但不能据此夸大为已经
 证明的完整FTRL-Proximal收益。
 
-在线学习链已在原生配对中真实活动，但尚未证明online稳定优于LRU或有goodput收益。当前
-策略结论和停止条件见[当前状态](docs/current-status.md)。
+生产在线学习链已在原生配对中真实活动，但尚未证明原生goodput收益。独立analysis-only
+`policy-workload.v1`的8点逻辑Fast已证明Ghost证据门控chain策略相对LRU连续prefix增加
+`10.387555 pp`且八点无退化，当前为Candidate Go；它尚未接入生产adapter，也不能冒充原生
+有效上下文或吞吐。当前结论和停止条件见[当前状态](docs/current-status.md)。
 
 ### 传输与压缩
 
@@ -231,8 +233,10 @@ heldout、原生策略A/B、goodput、容量搜索、完整消融或最终矩阵
 - [高级计划](docs/advanced_plan.md)
 - [实验指南](experiments/EXPERIMENT_GUIDE.md)
 - [策略回放v1合同](docs/policy-replay-contract.md)
+- [Workload / Policy接口](docs/workload-policy-interface.md)
 - [分析与证据索引](docs/analysis/README.md)
-- [最新策略校准报告](docs/analysis/2026-08-03-policy-calibration-lru-arc-v2-belady.md)
+- [最新逻辑Candidate报告](docs/analysis/2026-08-06-ghost-chain-survival-evidence-gated-takeover.md)
+- [历史LRU/ARC校准报告](docs/analysis/2026-08-03-policy-calibration-lru-arc-v2-belady.md)
 - [排障手册](experiments/BENCHMARK_PITFALLS.md)
 - [AI辅助披露](docs/ai-usage/README.md)
 - [第三方与参考资料](docs/references/README.md)

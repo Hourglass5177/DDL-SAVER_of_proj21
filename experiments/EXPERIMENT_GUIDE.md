@@ -41,6 +41,7 @@ python experiments/run_native_data_gates.py --help
 python experiments/generate_adaptive_trace.py --help
 python experiments/replay_adaptive_trace.py --help
 python experiments/run_competition_metrics.py --help
+python -m experiments.workload_generation --help
 python -m experiments.policy_replay --help
 ```
 
@@ -216,6 +217,29 @@ python experiments/generate_adaptive_trace.py \
 对应geometry revision必须是
 `1cfa9a7208912126459214e8b04321603b3df60c`。任一参数、layout rotation或固定
 `ddl-saver-policy-heldout-v1` salt不一致时生成/加载都会拒绝。
+
+### 4.2.2 Policy-workload结构Fast
+
+结构策略先使用`policy-workload.v1`做低成本辨识，不启动vLLM。每个固定点生成命令会同时产出
+trace、manifest和quality/headroom；quality中的LRU就是该输入的baseline：
+
+```bash
+python -m experiments.workload_generation \
+  --output-dir /path/policy-workload-v1 \
+  --point multi-tenant-abrupt-recall
+
+python -m experiments.policy_replay chain-survival-signal-lmcache \
+  --trace /path/policy-workload-v1/multi-tenant-abrupt-recall/requests.lookup-hash.jsonl \
+  --capacity-blocks 455 \
+  --baseline-headroom /path/policy-workload-v1/multi-tenant-abrupt-recall/quality.json \
+  --output /path/policy-workload-v1/multi-tenant-abrupt-recall/signal.json \
+  --policy-id ghost-chain-survival-evidence-gated-takeover.v1
+```
+
+固定8点及顺序见[Workload / Policy接口](../docs/workload-policy-interface.md)。同一trace、LRU语义和
+容量未变时，后续候选直接继承quality，不重复生成或回放LRU。只有calibration Signal通过后才可用
+冻结成本画像运行一次`chain-survival-net-fast`；该结果是外部逻辑代理，不是原生性能。达到Fast门
+只形成Candidate方向，heldout和原生A/B仍需单独Go。
 
 ### 4.3 短smoke
 

@@ -1,6 +1,6 @@
 # DDL-SAVER 决赛阶段高级计划
 
-更新日期：2026-08-03
+更新日期：2026-08-06
 
 本文只维护稳定目标、优先级、工作包、分工和完成定义。动态状态见
 [current-status.md](current-status.md)；handoff只在长时间中断、云端连续run或里程碑时按需
@@ -64,7 +64,7 @@ concurrency、partial、MLT和拓扑资格延后到Candidate或Release；但不�
 
 gzy定义trace/benchmark；ljx审查策略场景；sql协助生成与统计。
 
-trace v2只保留为历史兼容和结构/连通性候选。trace v3已为六类场景分别建模：
+原生trace v2只保留为历史兼容和结构/连通性候选，trace v3已为六类场景分别建模：
 
 - RAG热点文档、相似查询与一次性噪声；
 - 多轮会话回访、隔离与旧轮次再激活；
@@ -74,9 +74,10 @@ trace v2只保留为历史兼容和结构/连通性候选。trace v3已为六类
 - 冷热集合A→B→A、变速到达与旧热集回访。
 
 trace v3还保存token lineage、eligible reuse来源、pressure epoch和分段arrival，并已用实际
-Qwen3-4B tokenizer/KV geometry完成物化和最小资格；一次开发期策略校准也已完成。顺序平衡、
-多seed和SLO边界正式配对继续冻结。当前策略下一步遵循WP3的calibration门禁，不重复trace
-物化或恢复旧trace-first路线。
+Qwen3-4B tokenizer/KV geometry完成物化和最小资格。逻辑策略筛选现使用独立
+`policy-workload.v1`：8个固定点覆盖低/高压稳定、多租户突变、渐变、RAG、增长对话、Agent工具
+分支和同对话模型切换。它与原生trace解耦，先用64窗口headroom筛掉无策略空间的负载，再把通过
+候选映射回真实tokenizer和KV geometry。顺序平衡、多seed和SLO边界正式配对继续冻结。
 
 ### WP3 在线策略
 
@@ -85,7 +86,8 @@ Qwen3-4B tokenizer/KV geometry完成物化和最小资格；一次开发期策�
 - gzy维护policy replay核心、合同、CLI、heldout、native snapshot和正式门禁；
 - 策略贡献只在`experiments/policy_replay/policies.py`迭代SIEVE、ARC、value/prefix density等
   离线adapter，不修改生产默认策略或SSD/payload/allocator/ref/async状态；
-- canonical calibration只在alpha 1/2/3中选一次；heldout禁止调参；
+- 历史canonical alpha 1/2/3校准保持冻结；新结构候选在8点suite上只运行预登记固定配置，heldout
+  禁止调参；
 - 只有candidate连续prefix和扣除CPU→GPU load后的净节省都严格优于LRU、不超过bounded
   Belady普通命中上界，补齐revision/content authority且LRU/current native reference
   逐decision 100%重现，才进入显式非默认production adapter；
@@ -93,6 +95,10 @@ Qwen3-4B tokenizer/KV geometry完成物化和最小资格；一次开发期策�
 
 算法公开表述为“Ghost引导的负熵正则乘法权重更新”；历史类名和counter可保留`FTRL`，
 但收益必须由公平实验而非名称证明。
+
+当前analysis-only结构候选`ghost-chain-survival-evidence-gated-takeover.v1`只在成功且事务提交的
+Ghost召回证据达到`1/64`时取得64块窗口接管权，证据不足硬退回LRU。8点Fast相对LRU连续prefix
+增加`10.387555 pp`且无单点退化，已达到Candidate Go；尚未接生产adapter或取得原生四项指标。
 
 ### WP4 四项指标与系统开销
 

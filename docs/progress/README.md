@@ -2,7 +2,8 @@
 
 `docs/progress/`只保存适合队友、老师和评审阅读的稳定阶段结论。细粒度命令与工件进入唯一
 当前handoff，动态状态进入`docs/current-status.md`。2026-07-24先将27份碎片报告压缩为
-四份主题报告，后续新增Stage 1和ARC-LRU v2两份稳定阶段；逐字旧版仍可从Git历史读取。
+四份主题报告，后续新增Stage 1、ARC-LRU v2和policy-workload结构Candidate三份稳定阶段；逐字
+旧版仍可从Git历史读取。
 
 | 阶段 | 内容 | 当前作用 |
 |---|---|---|
@@ -12,6 +13,7 @@
 | [004 主数据面收敛与promotion闭环](004-main-dataplane-closeout.md) | legacy退休、原生资格、30秒修复、online/LRU配对 | 主数据面稳定收口依据 |
 | [005 策略回放Stage 1](005-policy-replay-stage1.md) | 连续prefix/net评估、heldout、策略adapter及native reference | 策略回放Stage 1基础合同 |
 | [006 ARC-LRU有界窗口v2](006-arc-lru-window-v2.md) | 合同合规ARC窗口策略、事件事务及source-first窗口分析 | bounded命中微升但净节省低LRU 6.682%；calibration No-Go |
+| [007 Policy-workload与Ghost证据门控Candidate](007-policy-workload-and-evidence-gated-candidate.md) | 8点适应性suite、headroom v2、Ghost证据门控与逻辑Fast | 八点无退化、连续prefix `+10.387555 pp`；Candidate Go，尚无原生资格 |
 
 ## 使用规则
 

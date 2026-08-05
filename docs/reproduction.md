@@ -290,6 +290,32 @@ bounded/full及bounded Belady逻辑工件；结果为v2净节省低于LRU、cali
 生成heldout或完整current-SAVER native reference工件，也没有原生策略A/B。身份和SHA见
 [最新策略校准报告](analysis/2026-08-03-policy-calibration-lru-arc-v2-belady.md)。
 
+### 5.2 Policy-workload结构Candidate复现
+
+当前结构候选使用独立8点suite做analysis-only筛选。单点生成同时得到LRU/headroom：
+
+```bash
+PYTHONHASHSEED=0 taskset -c 0 python -m experiments.workload_generation \
+  --output-dir /path/policy-workload-v1 \
+  --point multi-tenant-abrupt-recall
+
+PYTHONHASHSEED=0 taskset -c 0 python -m experiments.policy_replay \
+  chain-survival-signal-lmcache \
+  --trace /path/policy-workload-v1/multi-tenant-abrupt-recall/requests.lookup-hash.jsonl \
+  --capacity-blocks 455 \
+  --baseline-headroom /path/policy-workload-v1/multi-tenant-abrupt-recall/quality.json \
+  --output /path/policy-workload-v1/multi-tenant-abrupt-recall/signal.json \
+  --policy-id ghost-chain-survival-evidence-gated-takeover.v1
+```
+
+固定顺序、容量和质量门见[Workload / Policy接口](workload-policy-interface.md)。相同输入和LRU语义
+未变时直接继承已闭合quality；不要为候选commit变化重复LRU。`chain-survival-net-fast`只能把
+calibration signal与冻结外部成本画像组合为逻辑净值代理，不能声称原生吞吐或上下文扩展。
+
+`c1238231`的8点Fast中，LRU连续prefix为`609,984 / 1,557,248`，Ghost证据门控候选增加
+`161,760 tokens / +10.387555 pp`，八点无退化，达到Candidate Go。复现身份、每点SHA和运行次数见
+[Candidate Fast报告](analysis/2026-08-06-ghost-chain-survival-evidence-gated-takeover.md)。
+
 ## 6. 比赛四项指标
 
 统一入口：
@@ -394,7 +420,8 @@ Git只提交代码、测试和会影响决策的简洁报告；普通Fast迭代�
   correctness。普通480 replay仍缺逐请求同边界oracle，也缺顺序平衡、多seed和SLO边界。
 - `db4ba68`的ghost-clock runner只保留为历史诊断合同；它没有云端A/B或性能结论，也不是
   当前策略路线。
-- 在线策略尚未证明优于LRU，压缩尚未在线接入。
+- analysis-only Ghost证据门控候选已在8点逻辑Fast优于LRU，但尚未接生产adapter或证明原生四项
+  指标；生产在线策略仍无goodput胜出结论。压缩尚未在线接入。
 - 最终性能、容量、四项指标和系统开销矩阵继续冻结。
 
 最新准确状态见[current-status.md](current-status.md)，排障见

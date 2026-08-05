@@ -38,6 +38,7 @@ AI工具均作为开发辅助使用。只有在团队成员明确授权任务范
 | 2026-07-26核心测试重建 | 人工否决旧测试精简结果，要求从生产合同重写不超过200项的核心集合 | Codex按人工指定使用Terra medium重建测试，再由主Agent和独立auditor补正缺失正例、真实异步停止、partial multi-KV-group和executor同步 | 最终核心集合保持低于200项；旧786项只留Git历史，测试计数按提交绑定，不冒充原生资格 |
 | 2026-07-26至28数据层性能诊断 | 人工把吞吐和有效上下文置于首位，要求先测量再做结构优化，并禁止频繁全量安全回归 | Codex调度reader/coder/tester/architect/auditor实现容量/吞吐诊断、force-SSD/store-first门禁、数据链候选和固定A/B，按预锁定阈值淘汰无收益路线 | 多条候选改善物理移动或命中但没有吞吐收益，均保留No-Go；没有用表面指标越级启动最终矩阵 |
 | 2026-07-28至29策略合并与原始事件对账 | 人工要求审计并合入`ljx-policy`、复核其原始结果，再追踪历史多出的34个CPU/非SSD块 | Codex审计策略合同和合并树，下载并对账两份scheduler/worker工件，补逐request/source双账和专用ghost-clock A/B runner；Spark只做机械只读文档漂移扫描 | 高能力reader/tester/auditor复核Spark与工件结论；`db4ba68`本地132项聚焦、199项收集及静态门禁通过，云端A/B未运行且无性能claim |
+| 2026-08-05至06策略结构改革 | 人工将有效上下文和吞吐置于最高指标，要求保留在线适应性、停止Ghost-PACE微调，并独立改革workload/trace | Codex辅助审计v1–v12与前沿论文，实施`policy-workload.v1`八点suite、headroom v2、Ghost chain Signal和事务Ghost证据门控候选，按固定顺序运行逻辑Fast并整理Material Passport | 团队预先批准固定门与停止条件；LRU和候选各点单次顺序运行，增长对话负点修复后八点无退化；结果明确限制为analysis-only Candidate，不冒充原生四项指标 |
 
 后续新增记录至少包含日期、使用工具/模型类别、人工任务、AI产出文件或提交、人工复核者、验证命令和未采信内容。阶段表只作公开摘要；含运行细节的证据进入`handoff/`或`docs/progress/`，不得记录凭证和隐藏推理。
 

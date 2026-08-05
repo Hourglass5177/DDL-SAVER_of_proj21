@@ -161,7 +161,7 @@ vLLM 0.23 canonical KV cache以二维`torch.int8` tensor暴露底层字节页。
   victim scoring、recency和探索仍使用scheduler step，不能把它发布为第二套生产策略。
 - `policy_mode=lru`是同数据面的公平静态基线：仍执行相同CPU/SSD准入、deferred backing、urgent backing、load和失败合同，但不构造Ghost/在线权重、不训练权重、不累计详细策略feature，也不发学习feedback；淘汰严格使用vLLM维护的LRU候选顺序，未完成SSD backing的块仍不得提前逐出。不能让名义LRU暗中承担SAVER学习开销或绕开数据安全生命周期。
 - `policy_mode=arc`保留既有学习路径，但当前没有与deferred backing一致的ownership合同，因此配置组合`arc + deferred`在启动时明确拒绝；ARC只能配eager backing，不能静默降级或产生无owner的后台写。
-- 八维position/dependency/access/recency/shared/ref/complete均已有scheduler真实来源；`request_seen_count`来自真实活跃/已完成owner，`complete`不再是死特征。请求可携带同context冷态TTFT实测成本，scheduler按物理可复用tokens缩放后与成功SSD store/load的每物理block EWMA比较；画像缺失或无成功I/O样本时对应字段保持`None`。APC同请求覆盖仍不可用。策略收益尚未验收，当前三级链路正确性不依赖策略收益结论。
+- 八维position/dependency/access/recency/shared/ref/complete均已有scheduler真实来源；`request_seen_count`来自真实活跃/已完成owner，`complete`不再是死特征。请求可携带同context冷态TTFT实测成本，scheduler按物理可复用tokens缩放后与成功SSD store/load的每物理block EWMA比较；画像缺失或无成功I/O样本时对应字段保持`None`。APC同请求覆盖仍不可用。生产策略收益尚未验收；analysis-only Ghost证据门控候选已通过8点逻辑Fast，但尚未接生产adapter或原生A/B。当前三级链路正确性不依赖策略收益结论。
 
 ## 指标语义
 

@@ -30,6 +30,12 @@ group/family/parent/tenant/session等值关系，不能用标签改名冒充不�
 并按phase轮换scenario外层顺序。该布局只在calibration冻结alpha和策略semantic SHA后使用；
 禁止根据heldout结果调参。默认canonical布局和既有v3工件保持不变。
 
+结构策略Fast另有独立`policy-workload.v1`合同，实现在`experiments/workload_generation/`。它不
+依赖真实tokenizer，以稳定content/parent-chain IR同源生成lookup-hash和canonical候选，固定8点覆盖
+低/高压稳定、多租户突变与recall、渐变、RAG、增长对话、Agent工具分支和同对话模型切换。每点
+manifest明确容量、namespace、block bytes和角色，quality同时给LRU与bounded/full控制。该suite
+只用于低成本headroom和逻辑策略筛选，不能替代本目录v3的真实tokenizer、arrival和原生资格。
+
 ## 必须保留的工件字段
 
 JSONL逐请求至少包含：
@@ -70,6 +76,18 @@ adaptive probation和`--workload-gpu-blocks`校准；不能从manifest静态计�
 物化且仍保持总平均request rate。不同profile各自生成独立bundle，不能事后切换。
 
 ## 生成和使用
+
+结构策略Fast suite可按点生成：
+
+```bash
+python -m experiments.workload_generation \
+  --output-dir tmp/policy-workload-v1 \
+  --point multi-tenant-abrupt-recall
+```
+
+省略`--point`可一次物化全部固定点；性能冲刺仍应按`current-status`登记的顺序逐点执行，不能用并行
+运行掩盖失败或重复LRU。输出的`requests.lookup-hash.jsonl`、`manifest.json`和`quality.json`共同构成
+analysis-only输入。
 
 ```bash
 python experiments/generate_adaptive_trace.py \

@@ -1,5 +1,8 @@
 # Ghost chain-survival Fast与适应性套件审计
 
+> 历史失败检查点。本文末尾登记的Ghost证据门控下一步已由独立候选完成；最新结果见
+> [Ghost证据门控接管Candidate Fast](2026-08-06-ghost-chain-survival-evidence-gated-takeover.md)。
+
 ## 技术摘要
 
 `ghost-chain-survival.v1`证明了本轮结构方向有明显价值，但尚不能进入heldout或原生A/B。唯一校准点
