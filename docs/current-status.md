@@ -99,53 +99,36 @@
   塌缩，属于结构混淆，禁止复活为静态frontier。稳定policy/replay合同此前仍写v9，已仅以文档
   修正为v10 identity、frequency和terminal bilateral loss（D174）；审计label文字歧义及trace混淆
   记为D175/D176，工件只作路线筛选，不作Candidate资格。
+- Ghost-PACE v11 MPC已在clean `e6901b2915ae7217685cea02cee80406870ba71e`完成实现、合同和唯一
+  canonical Fast。云端聚焦测试`32 passed, 45 deselected`，旧错误文本修复后的原失败命令
+  `1 passed`；生产跨请求内容换位误用首次位置导致order abort的问题也已由当前请求位置修复并测试。
+  唯一candidate连续prefix与LRU逐字相同（`1,168,704 / 59.443359375%`，`+0.000 pp`），仅在
+  `multi_tenant/shift`增加112个普通scatter hit；MPC方案实际选择12,479次，证明不是未路由。
+  fallback为0、total-wall P95为`1.131294x`，但冻结成本代理净节省约`9.879973 s`，低LRU
+  `6.894063 s / 41.099609%`。双主门均失败，v11冻结为Fast No-Go；不repeat、不进heldout、
+  原生A/B、goodput、容量或矩阵，LRU/Belady/cost均未重跑。
+- v11后的v12只读信号审计已完成，没有调用policy或生成decision。冻结LRU的49,381次真实淘汰中，
+  13,219个victim后来被召回，但只有104个召回形成请求首缺口，13,115个只影响首缺口后的scatter；
+  exact-key访问次数、age和周期稳定度AUC仅`0.556/0.593/0.465–0.529`，已否决reuse-deadline微调。
+  只使用先前clean-finish请求构建的链锚时钟则显示互补性：自身finish recency AUC `0.653`，向上游
+  `4/8/16/32/64`块聚合分别为`0.806/0.799/0.787/0.764/0.716`；预先切片的16块版本在五阶段和
+  六场景均高于LRU。该结果只有104个正例且限实际LRU victim，只授权v12 Fast设计，不是滚动命中、
+  上下文扩展或吞吐证据。初版计数脚本把同一anchor按映射key重复累加的D180已用distinct
+  anchor/request审计纠正；inverse-age结果不受该错误影响。
 
 ### 当前唯一任务
 
-只读审计已闭合，v9/v10继续冻结。当前唯一任务书面Go为**Ghost-PACE v11事务化已观测边际prefix
-覆盖（`marginal_prefix_coverage`，MPC）Fast冲刺**：以干净已完成请求中第`i`个真实prefix hit
-实际支撑的剩余连续块数`L-i`替换v10单块绝对频度proposal；冷对象无support并按LRU tie。保留
-64块LRU窗口、低压硬LRU、双专家fast/slow pressure mixer、terminal双侧Ghost/shadow相对loss和
-公开名称“Ghost引导的负熵正则乘法权重更新”。禁止把纯token position、request/tenant ID、
-phase/scenario、未来长度/next-use/fanout送入排序，也不把它称为完整FTRL-Proximal、GL-Cache、
-LHD或SAECache。
+v12只读信号审计已经闭合。当前唯一任务是**实现并最低成本证伪Ghost-PACE v12
+`transactional_chain_anchor_recency`（事务化链锚时钟）**：完整请求clean finish后，为每个内容
+只保存自身及最近4个已观测上游内容的有界关系；候选分数取这些内容最近clean-finish generation的
+最大值，淘汰最旧者并以LRU稳定tie。当前pending请求、纯position、request/tenant ID、
+phase/scenario和未来标签均不可见。固定4个anchor lookup、64块LRU窗口和状态上限使选择保持
+`O(window)`；不得扫描full resident或维护无界图。
 
-本冲刺瓶颈假设：v10只计“命中过几次”，没有计“一次正确保留能延长多少连续上下文”；固定
-measurement为原canonical 480×4096、suffix128/output32、455块bounded、CPU0单candidate。LRU
-不重跑，carry-forward continuous `1,168,704 / 59.443359375%`、P95 `1.295734 ms`、净节省
-`16.774036394 s`及authority SHA `97d063b6...33f8`。主要逻辑指标为continuous-prefix rate，
-最小值得继续为相对LRU至少`+0.25 pp`且冻结成本净节省严格高于LRU；guardrail为fallback 0、
-decision total-wall P95不超过LRU `3x`、状态有界、无未来信息和`O(window)`。当前Go只覆盖聚焦
-实现/正确性和正确性通过后的一次candidate fixed point；不授权repeat、heldout、原生A/B、
-goodput、容量或矩阵。
-
-v11实现checkpoint `a81879cc2d7ee3d1ef929a589b6544e45a57e2a4`已推送；云端clean detached
-worktree的两份PACE聚焦测试为`32 passed, 45 deselected`。静态审查另发现生产侧最初使用content
-首次见到的位置，而回放使用当前请求位置；同content跨请求换位会误触发整链order abort，现已改为
-当前请求内位置并由聚焦测试闭合。定向policy replay总合同随后只因旧`compiled utility`错误文本
-期望失败（D177）；当前仅授权修该测试并按原命令重跑一次，尚未运行canonical candidate。
-
-v9证明请求链时钟修复后prefix utility不再静默退化：`prefix_utility`实际选择8,546次，覆盖全部
-phase与场景，49,374个与LRU共有的decision中18,476个victim不同；但除`multi_tenant`外所有最终
-命中与LRU相同，而`multi_tenant`普通/连续反而`-512/-2,624`。v10不再调时钟、权重、utility常数
-或Ghost容量，也不复活v9纯度proposal。代码审计另发现generic multi-group最后一组可能被按剩余
-`n`截断并过早登记logical Ghost（D165）、summary路径缺少learner terminal close（D166）、v9
-ledger无法表达双侧相对loss（D167）；三项均已在v10聚焦实现/测试中闭合。
-
-Fast主门仍是连续prefix相对LRU至少`+0.25 pp`，且按冻结外部成本计算的净节省严格高于LRU；
-guardrail为fallback 0、P95不超过LRU `3x`、状态有界、无未来信息和`O(window)`。最终研究目标仍
-依次是有效上下文扩展、吞吐、连续prefix命中，再是延迟；本次逻辑Fast不会冒充原生上下文或吞吐
-结论。完整证据见[Ghost-PACE v6改革、实现与Fast审计](analysis/2026-08-05-ghost-pace-v6-policy-reform-audit.md)。
-
-纯LRU未修改，v9 carry-forward authority SHA为`97d063b6...33f8`；v9 Fast adjudication、route
-audit与目录manifest SHA分别为`57e735c9...d06`、`1c33f930...90a7`和`fcc737a3...07f5`。
-v10 checkpoint前`src+experiments` diff SHA为
-`5b6c9a60e2fa0482b1ce2614c6d2c229542320d20ce59520af90be566e300f6a`；含三份聚焦测试的实现
-diff SHA为`aeecf7e17ecbc74b4767711ac59783f3c296d1498bfe191fc92c1211609f4134`。不自动授权Candidate、
-heldout或原生A/B。v10 Fast decision、summary、run manifest、evaluation、route audit、
-adjudication、command evidence和目录manifest SHA分别为`88acc96f...80d`、`a6e13ea5...0d6`、
-`4e1ad041...781`、`0b00e023...6af`、`847bf5ba...f05`、`a4c4aa66...e0a`、
-`eda394ff...cbf`和`a9b101c2...1bd`。
+低压继续硬LRU，高压继续由现有recency与链锚两proposal、Ghost双侧事务反馈、fast/slow压力记忆
+以及“Ghost引导的负熵正则乘法权重更新”在线选择，保留高压下适应性而不宣称完整
+FTRL-Proximal。最终目标顺序仍是有效上下文扩展倍数、吞吐、连续prefix命中，再是延迟；逻辑
+回放只作最低成本证伪。
 
 ### 已冻结实现与环境证据
 
@@ -232,18 +215,29 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-先实现MPC最小状态与生产/replay同义事务：真实ready只stage `(content, token_start, role)`，clean
-finish才把已发生的`L-i` support提交到有界、request-generation衰减状态；selection只在当前64窗
-一次min-scan。先跑两份策略测试中的新增/受影响聚焦用例和最小compile/diff check；正确性不闭合
-不得运行收益点。闭合后只生成一次v11 candidate canonical，LRU/Belady/cost全部引用冻结数据。
-完整设计、研究适配和Fast→Candidate→Release预算见
-[v6–v11改革审计第21节](analysis/2026-08-05-ghost-pace-v6-policy-reform-audit.md#21-v10后group-level因果特征审计与v11改革规划)。
+本状态对v12 Fast书面Go：只改策略learner/engine、production/replay adapters、直接合同与两份
+PACE聚焦测试。先闭合clean-finish可见性、失败/rollback/乱序abort、同content换位、4-anchor上限、
+状态淘汰、production/replay digest同义和历史v11只读反例；不做无信息重型测试。正确性通过后
+只允许一次冻结canonical v12 candidate，纯LRU/Belady/cost继续引用既有authority、不重跑。
+
+Fast仍需同时满足：continuous-prefix相对LRU至少`+0.25 pp`，且冻结外部成本下净节省严格高于
+LRU；fallback必须为0、decision total-wall P95不超过LRU `3x`。任一主门失败立即No-Go，不
+repeat、不扫anchor horizon、不调MWU/Ghost/pressure常数；双门通过才允许Candidate repeat，
+Candidate再次通过后才可另行Go进入heldout，之后才谈原生有效上下文扩展和吞吐A/B。
 
 ### 立即停止条件
 
 - 修改超出策略、replay、直接合同、聚焦测试和必要信号接线的范围；
 - 继续调v6/v7/v8权重、utility常数或Ghost容量，或复活`ghost-pace.v1/v2/v3/v4/v5/v6/v7/v8`固定点；
 - 追加seed/rate/8192、换容量或绕过任一已冻结双门失败；
+- 重跑v11 candidate，调MPC tier/半衰期/先验/selector credit/Ghost容量，或把112个scatter token
+  写成连续prefix、上下文扩展或吞吐收益；
+- v12在clean finish前发布当前链或anchor关系，以token position、request/tenant ID、phase/scenario、
+  next-use或未来长度评分，或把离线first-break标签送入策略；
+- v12每content保存超过自身加4个上游anchor、选择时扫描窗口外resident/反向依赖图，或状态、pending
+  chain/result、Ghost/shadow超过既有硬上限；
+- v12的链锚proposal未在固定点同时提高continuous-prefix和净节省，仍继续扫`0/8/16/32/64` horizon、
+  调常数、repeat或提前进入heldout/native/goodput；
 - v9改变v8候选集合、proposal、压力、Ghost责任或prefix-role含义，或需要request ID、
   phase/scenario、未来长度、窗口外victim状态；允许的唯一语义变化是utility改用opaque
   request-chain generation惰性衰减；

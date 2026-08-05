@@ -1250,3 +1250,138 @@ wall只作次级指标/`3x` guardrail。Release才补完整门禁与必要原生
 | D175 | feature-audit JSON的`oracle_label`文字误写成“generation gap times suffix”，而`primary_cost`及字段实际声明为`suffix / gap`；且本次一次性只读脚本未形成可复跑仓库命令 | 工件降级为路线筛选证据，不作Candidate/Release资格；不为修文字重复扫描1 GB trace，后续正式driver必须版本化公式与命令 |
 | D176 | canonical合成trace令position/past-suffix/旧chain-value在一跳oracle上100%并列，无法区分结构先验和真实预测 | 禁止把纯position结果写成算法收益；v11只采用真实已完成prefix support，Fast通过前不得看heldout |
 | D177 | v11定向policy replay合同测试仍断言旧的`compiled utility`错误文本 | 实现已按current contract fail closed为`compiled coverage`；只修测试期望并重跑原失败命令一次，不放宽字段或异常条件 |
+| D178 | v11初版生产接线把content首次见到的`state.token_start`送入当前请求事务，而replay使用当前event位置 | 同content跨请求换位会误判乱序并整链abort；改为coordinator当前请求position×block tokens，新增换位聚焦测试，未把位置本身用于评分 |
+| D179 | LRU窗口一跳审计中的`prefix_support_total`高oracle tie没有转化为滚动回放continuous-prefix收益 | 将D176之外再明确一层证据缺口：局部victim label排序不能替代闭环resident演化；后续信号必须证明与LRU互补，不能继续据一跳分数直接实现 |
+
+## 22. v11实现与唯一Fast裁决
+
+v11已在`a81879cc2d7ee3d1ef929a589b6544e45a57e2a4`实现，合同/测试修正后的clean运行提交为
+`e6901b2915ae7217685cea02cee80406870ba71e`。当前实现只替换策略层：leading continuous prefix
+在clean request finish后给第`i`个真实prefix hit提交`L-i` support，按64个request generation
+惰性衰减为4-bit tier；选择仍限当前64块LRU窗、`O(window)`、低压硬LRU，terminal Ghost/shadow
+和fast/slow负熵正则乘法权重更新保持不变。SSD、payload、allocator、ref、promotion、异步数据面
+和vLLM源码均未改。
+
+正确性证据来自云端原生Ubuntu隔离worktree：两份PACE聚焦范围`32 passed, 45 deselected`；
+定向policy replay总合同最初仅因D177旧错误文本失败，修复后按原命令只重跑一次并`1 passed`。
+本地缺`pytest/torch`，没有为补齐表面门禁临时安装依赖；云端使用既有
+`/root/miniconda3/envs/proj21-vllm`环境。生产/回放位置换位问题D178由同一聚焦范围闭合。
+
+唯一canonical candidate固定CPU0、`PYTHONHASHSEED=0`、480×4096、suffix128/output32、455块、
+`logical_production_bounded`、access SHA `422ace7f...a688b`；LRU/Belady/cost运行数均为0，LRU仍
+引用authority SHA `97d063b6...33f8`。结果如下：
+
+| 指标 | 冻结LRU | v11 MPC | 差值/倍率 |
+|---|---:|---:|---:|
+| continuous-prefix tokens | 1,168,704 | 1,168,704 | 0 / `+0.000000 pp` |
+| ordinary hit tokens | 1,168,704 | 1,168,816 | +112 |
+| decision select elapsed sum | 0.536348 s | 4.271200 s | `7.963486x` |
+| decision total-wall sum | 55.131961 s | 62.026025 s | `1.125047x` |
+| decision total-wall P95 | 1.295734 ms | 1.465856 ms | `1.131294x` |
+| fallback | 0 | 0 | 通过 |
+| 冻结外部成本净节省代理 | 16.774036 s | 9.879973 s | -6.894063 s / -41.099609% |
+
+全部phase和六类场景的continuous-prefix tokens均与LRU逐字相同；112个普通hit只出现在
+`shift/multi_tenant`，属于首缺口后的scatter，不提升有效连续上下文。MPC方案实际选择12,479次，
+另有36,583次高压recency和312次低压硬LRU，因此结果不是“新专家没有被选中”。它说明MPC与
+LRU在真正影响连续prefix的滚动窗口中仍高度共线，频繁改路由只交换了后缀散点命中；D179成立。
+
+工件位于`/root/autodl-tmp/ghost-pace-v11-fast-e6901b2/`：decision、summary、run manifest、
+evaluation SHA依次为`d838c074...1abf`、`462658cb...6e4`、`87d83bc8...f26`、
+`7f8819f6...8b4f`。`decision_cpu_ns`仍是`perf_counter_ns`选择区间墙钟elapsed；净节省继续是
+冻结外部逻辑成本代理，不是GPU、上下文扩展、goodput或原生性能。
+
+Fast主门要求continuous-prefix至少`+0.25 pp`且净节省严格高于LRU；v11两门均失败，故裁决为
+**No-Go**。停止在一次candidate：不repeat、不调tier/半衰期/先验/selector credit/Ghost容量，
+不进heldout、原生A/B、goodput、容量或矩阵。下一步只允许从既有工件审计与LRU互补的高压
+scan-resistant时序信号；若仍只能得到位置先验或与LRU共线的累计量，应停止策略层微调。
+
+## 23. v11后时序信号审计与v12 Fast Go
+
+### 23.1 exact-key hazard为什么不值得实现
+
+本轮只读重建冻结LRU resident路径，没有调用policy、没有生成新decision，也没有重跑LRU、Belady、
+cost或v11。49,381次事实淘汰中，36,162个victim在trace内没有再次出现；13,219个被召回的victim
+里，只有104个召回直接形成请求第一个缺口，13,115个出现在首缺口之后。也就是说，被召回本身几乎
+总是scatter事件；只优化普通reuse很容易重复v11“路由活跃但连续prefix不变”的失败。
+
+首缺口后的实际suffix中，17,852块来自先前真实淘汰，31,984块是此前未淘汰的cold内容；按历史
+access count分为`1次=4,820、2次=3,124、3次以上=9,908`，按phase为
+`cold/learn/shift/adapt/recall=607/4,142/3,882/4,622/4,599`，六场景为
+`agent/code_scan/cold_hot/conversation/multi_tenant/rag=1,774/3,153/2,957/3,584/3,700/2,684`。
+这些是未来离线结果，只用于判断信号是否值得实现，绝不进入policy。
+
+在13,219个后来召回的事实LRU victim上，以“是否造成首缺口”为label：exact-key访问次数AUC
+`0.555898`、LRU inverse age `0.593051`、最后/平均reuse interval deadline分别为
+`0.506105/0.529063`，只对稳定interval使用deadline反而为`0.465239`。正例过少且周期信号接近
+随机，故reuse-rate、deadline、稳定度和MPC margin微调全部No-Go。
+
+### 23.2 已完成链锚时钟的互补证据
+
+第二组审计只使用**先前已经clean finish的请求**建立content链关系和finish generation。`h=0`
+仅把每个content的最近使用时刻统一到请求完成边界；`h>0`再让content查询自身和最近`h`个已观测
+上游content的finish时钟，取最新值。当前pending请求不可见，request ID、phase、scenario、未来
+长度和未来label均没有进入特征。
+
+纠正D180后，以同一104个首缺口正例和13,219个召回victim计算：
+
+| 信号 | AUC |
+|---|---:|
+| event级LRU inverse age | `0.593051` |
+| 请求finish recency，`h=0` | `0.652911` |
+| 链锚finish recency，`h=4` | `0.806414` |
+| 链锚finish recency，`h=8` | `0.799316` |
+| 链锚finish recency，`h=16` | `0.787478` |
+| 链锚finish recency，`h=32` | `0.763999` |
+| 链锚finish recency，`h=64` | `0.715943` |
+
+预先用于鲁棒性切片的`h=16`在五阶段均优于LRU：
+`cold/learn/shift/adapt/recall=0.957/0.716/0.838/0.751/0.842`，对应LRU为
+`0.474/0.548/0.685/0.557/0.616`；六场景的链锚AUC为
+`agent/code_scan/cold_hot/conversation/multi_tenant/rag=0.850/0.816/0.775/1.000/0.743/0.682`，
+对应LRU为`0.688/0.617/0.666/0.743/0.520/0.543`。cold只有3个、各场景也只有9–26个正例，
+这些绝对值不能作泛化结论；它们只说明“已完成链的局部前缀近期被用过”比单块LRU更可能预告后续
+连续扩展，且没有明显单一phase/scenario反例。
+
+证据仍有三层硬限制：只比较事实LRU淘汰者，存在survivor/counterfactual缺口；AUC区分首缺口和
+post-break召回，不等价于滚动resident演化或continuous tokens；全部结果来自calibration，horizon
+不能在heldout上调参。因此它只授权一个最小Fast候选，不能写成命中、上下文扩展或吞吐收益。
+
+### 23.3 数据/审计缺陷记录
+
+| ID | 缺陷/限制 | 影响与处置 |
+|---|---|---|
+| D180 | 第一版local-anchor计数按每个candidate映射重复增加同一anchor request count，而不是每个distinct anchor/request只加一次 | 计数型`count/age` AUC被高估；立即降级该结果并完成纠正审计。finish timestamp只取最近clean finish，不受重复计数影响；v12不使用count |
+| D181 | first-break正例只有104个，且审计只覆盖事实LRU victim | 分阶段/场景绝对AUC方差很大，也看不到策略改选后的反事实resident路径；只作方向筛选，唯一canonical Fast承担闭环证伪 |
+| D182 | 本轮是一次性只读云端脚本，未形成版本化driver和可复跑artifact | 不把结果升级为Candidate/Release证据，也不为补工件重复扫描；若v12通过Fast，Candidate前再把必要审计公式固化 |
+
+### 23.4 推荐v12：事务化链锚时钟
+
+v12唯一proposal命名为`transactional_chain_anchor_recency`：clean request finish后，每个content只
+记录自身最近finish generation及该请求中最近4个上游content ID；选择时在同一64块LRU窗口查询
+自身和这4个anchor的最近finish，保护最新、淘汰最旧，完全相同则按LRU稳定tie。选择最多5次有界
+lookup/candidate，仍为`O(window)`；content最多65,536项，每项最多4个anchor，pending chain/result
+各4096，Ghost/shadow各512，不建无界反向图、不扫full resident。
+
+选择`h=4`是因为它是最小非零局部范围且在本审计aggregate最高；本轮把它固定为单一Fast点，明确
+禁止在失败后扫`0/8/16/32/64`。它不保护静态token位置，也不在当前请求中提前暴露head：只有过去
+完整链学到的邻接和后来完成的短链重访，才能把新鲜度传播给潜在延伸内容。因此它不是纯LRU或旧
+frontier，而是一个有界在线链图上的因果group recency专家。
+
+recency仍给出LRU proposal；低压硬LRU，高压由既有Ghost双侧terminal反馈、selected/applied闭合、
+resident shadow、fast/slow pressure memory和“Ghost引导的负熵正则乘法权重更新”在两proposal间
+在线适应。禁止把它公开为已证明的完整FTRL-Proximal。预计低压与LRU持平，高压/资源受限时才因
+链锚预测逐步占优；这仍是假设。
+
+### 23.5 Fast → Candidate停止门
+
+Fast只修改PACE learner/engine、production/replay adapter、直接policy合同和两份PACE聚焦测试。
+先验证clean-finish可见性、失败/rollback/乱序整链abort、同content换位、4-anchor/state上限、历史
+v11只读、production/replay digest同义及64窗稳定tie；不跑SSD、restart、MLT或无关数据面测试。
+
+正确性闭合后只运行一次冻结canonical v12 candidate；LRU/Belady/cost全部carry-forward。主门仍为
+continuous-prefix相对LRU至少`+0.25 pp`，并且冻结外部成本下净节省严格高于LRU；guardrail为
+fallback 0、decision total-wall P95不超过LRU `3x`、有界状态、无未来泄漏和生产/replay同义。
+任一失败立即No-Go，不repeat、不扫horizon、不调MWU/Ghost/pressure常数。只有Fast双门通过才允许
+Candidate重复candidate一次；Candidate再次同时提高两项主指标后，才能另行Go进入heldout，之后才
+允许原生有效上下文扩展、goodput/吞吐和物理连续prefix A/B。
