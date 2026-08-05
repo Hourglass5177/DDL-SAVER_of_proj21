@@ -28,7 +28,13 @@ def _ref(schema: str, payload: str = SHA_A, manifest: str = SHA_B):
 
 
 def _bundle():
-    argv = ["generate", "--workload-gpu-blocks", "455"]
+    argv = ["structural-signal", "--capacity-bytes", "1073479680"]
+    resource = {
+        "lane": "policy_replay",
+        "capacity_bytes": 1_073_479_680,
+        "replay_mode": "logical_production_bounded",
+        "workload_gpu_blocks": None,
+    }
     return build_benchmark_bundle_lock(
         producer_commit="1" * 40,
         producer_dirty=False,
@@ -41,10 +47,13 @@ def _bundle():
             "tokenizer_sha256": SHA_A,
             "geometry_sha256": SHA_B,
             "arrival_sha256": SHA_C,
-            "resource_sha256": SHA_A,
+            "resource_sha256": sha256_json(resource),
+            "lane": resource["lane"],
             "argv": argv,
             "argv_sha256": sha256_json(argv),
-            "workload_gpu_blocks": 455,
+            "capacity_bytes": resource["capacity_bytes"],
+            "replay_mode": resource["replay_mode"],
+            "workload_gpu_blocks": resource["workload_gpu_blocks"],
         },
         metric_contracts=["saver.physical-prefix-reuse.v1"],
     )
@@ -67,7 +76,7 @@ def test_bundle_lock_keeps_oracle_analysis_only_and_stable():
         lambda item: item["producer"].update(git_dirty=True),
         lambda item: item["policy_access"].update(schema_version="arbitrary"),
         lambda item: item.update(metric_contracts=["not-canonical"]),
-        lambda item: item["workload"].update(workload_gpu_blocks=456),
+        lambda item: item["workload"].update(capacity_bytes=456),
     ],
 )
 def test_bundle_lock_rejects_noncanonical_lane(mutate):

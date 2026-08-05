@@ -120,7 +120,7 @@ TinyLFU/SIEVE/S3-FIFO式admission/queue结构，不做混合补丁。
 
 | 文件 | 职责 | 与sql工作解耦方式 |
 |---|---|---|
-| `experiments/policy_replay/authority.py` | bundle lock与LRU carry-forward | 锁定clean commit、完整argv/GPU blocks和semantic/performance lane，不改变access生成schema |
+| `experiments/policy_replay/authority.py` | bundle lock与LRU carry-forward | 锁定clean commit、实际argv、policy/native资源和semantic/performance lane，不改变access生成schema |
 | `src/runtime/prefix_reuse_metrics.py` | 物理连续prefix reducer | 消费请求与GPU completion标准行；不依赖workload生成器内部对象 |
 | `src/saver/scoring/prefix_survival.py` | 纯因果评分与在线学习核心 | 不导入vLLM、replay、payload或物理ID |
 | `experiments/policy_replay/structural_audit.py` | analysis-only回放适配器 | 只消费冻结`PolicyAccessEvent/EvictionContext/ReplayFeedback`合同 |
@@ -200,7 +200,7 @@ unknown和未返回均censor。
 
 - 项目环境：`/home/hourglass5177/miniconda3/envs/proj21-vllm/bin/python`；
 - 聚焦命令：四个新增测试文件；
-- 结果：`35 passed in 0.30s`；其中包含一次纯合成authority-bound runner dry-run；目标
+- 结果：`35 passed in 0.40s`；其中包含一次纯合成authority-bound runner dry-run；目标
   `compileall`通过；
 - `git diff --check`：通过；
 - 默认base Python缺pytest的首次命令在collection前退出，不计测试失败；

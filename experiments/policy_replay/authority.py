@@ -21,6 +21,7 @@ from .contracts import (
 BENCHMARK_BUNDLE_LOCK_SCHEMA_VERSION = "saver.benchmark-bundle-lock.v1"
 BASELINE_CARRY_FORWARD_SCHEMA_VERSION = "saver.baseline-carry-forward.v1"
 _SCOPES = frozenset({"semantic", "performance"})
+_WORKLOAD_LANES = frozenset({"policy_replay", "native_performance"})
 _TRACE_SCHEMA_VERSION = "saver.adaptive-trace.v3"
 _METRIC_CONTRACTS = frozenset(
     {
@@ -153,8 +154,11 @@ def validate_benchmark_bundle_lock(lock: Mapping[str, Any]) -> None:
         "geometry_sha256",
         "arrival_sha256",
         "resource_sha256",
+        "lane",
         "argv",
         "argv_sha256",
+        "capacity_bytes",
+        "replay_mode",
         "workload_gpu_blocks",
     }
     if not isinstance(workload, Mapping) or set(workload) != required_workload:
@@ -164,7 +168,10 @@ def validate_benchmark_bundle_lock(lock: Mapping[str, Any]) -> None:
     for field in required_workload - {
         "model_id",
         "model_revision",
+        "lane",
         "argv",
+        "capacity_bytes",
+        "replay_mode",
         "workload_gpu_blocks",
     }:
         _sha(workload[field], f"benchmark workload {field}")
@@ -176,15 +183,35 @@ def validate_benchmark_bundle_lock(lock: Mapping[str, Any]) -> None:
         or workload["argv_sha256"] != sha256_json(argv)
     ):
         raise ContractError("benchmark workload argv binding is invalid")
+    lane = workload["lane"]
+    if lane not in _WORKLOAD_LANES:
+        raise ContractError("benchmark workload lane is invalid")
+    capacity_bytes = workload["capacity_bytes"]
+    replay_mode = workload["replay_mode"]
     workload_gpu_blocks = workload["workload_gpu_blocks"]
-    if (
-        isinstance(workload_gpu_blocks, bool)
-        or not isinstance(workload_gpu_blocks, int)
-        or workload_gpu_blocks <= 0
-    ):
-        raise ContractError("benchmark workload GPU blocks must be positive")
+    expected_resource_sha256 = sha256_json(
+        {
+            "lane": lane,
+            "capacity_bytes": capacity_bytes,
+            "replay_mode": replay_mode,
+            "workload_gpu_blocks": workload_gpu_blocks,
+        }
+    )
+    if workload["resource_sha256"] != expected_resource_sha256:
+        raise ContractError("benchmark workload resource binding is invalid")
+    capacity_values: list[int] = []
     argv_gpu_blocks: list[int] = []
     for index, item in enumerate(argv):
+        if item == "--capacity-bytes" and index + 1 < len(argv):
+            try:
+                capacity_values.append(int(argv[index + 1]))
+            except ValueError:
+                pass
+        elif item.startswith("--capacity-bytes="):
+            try:
+                capacity_values.append(int(item.split("=", 1)[1]))
+            except ValueError:
+                pass
         if item == "--workload-gpu-blocks" and index + 1 < len(argv):
             try:
                 argv_gpu_blocks.append(int(argv[index + 1]))
@@ -195,8 +222,27 @@ def validate_benchmark_bundle_lock(lock: Mapping[str, Any]) -> None:
                 argv_gpu_blocks.append(int(item.split("=", 1)[1]))
             except ValueError:
                 pass
-    if argv_gpu_blocks != [workload_gpu_blocks]:
-        raise ContractError("benchmark workload GPU blocks differ from argv")
+    if lane == "policy_replay":
+        if (
+            isinstance(capacity_bytes, bool)
+            or not isinstance(capacity_bytes, int)
+            or capacity_bytes <= 0
+            or replay_mode != "logical_production_bounded"
+            or workload_gpu_blocks is not None
+            or capacity_values != [capacity_bytes]
+            or argv_gpu_blocks
+        ):
+            raise ContractError("benchmark policy-replay resource is invalid")
+    elif (
+        capacity_bytes is not None
+        or replay_mode is not None
+        or isinstance(workload_gpu_blocks, bool)
+        or not isinstance(workload_gpu_blocks, int)
+        or workload_gpu_blocks <= 0
+        or capacity_values
+        or argv_gpu_blocks != [workload_gpu_blocks]
+    ):
+        raise ContractError("benchmark native-performance resource is invalid")
     metrics = lock["metric_contracts"]
     if (
         not isinstance(metrics, list)

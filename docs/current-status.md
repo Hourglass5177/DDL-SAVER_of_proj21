@@ -243,11 +243,13 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 Measurement Fast已经完成：bundle/baseline authority、物理连续prefix纯reducer、12篇本地原始论文
 SHA索引、6维纯ranker、analysis-only事务replay adapter以及authority-bound单次Signal运行器/固定
-裁决门已落地；新增四个测试文件最终`35 passed in 0.30s`（含纯合成authority-bound runner
+裁决门已落地；新增四个测试文件最终`35 passed in 0.40s`（含纯合成authority-bound runner
 dry-run）且目标`compileall`、`git diff --check`通过。运行器在LRU carry-forward不合格时于回放前
 停止，失败自动删除staging，并固定不授权heldout/native。Luna-max只读审计发现的exact terminal、
 事件单调性、chain原子提交、完整状态摘要、canonical bundle/lane和malformed physical reducer缺口
-均已修复并补反例；content-cap丢失prediction会显式计数。审计还发现replay淘汰点的CPU占用
+均已修复并补反例；bundle进一步区分policy replay的capacity/mode与后续native的
+`--workload-gpu-blocks`，不为现有逻辑工件伪造原生命令。content-cap丢失prediction会显式计数。
+审计还发现replay淘汰点的CPU占用
 几乎恒为1，已改为
 仅由过去clean-finish hit/miss更新的快慢EWMA压力，当前请求不能影响自身选择；生产路径尚未接入。
 

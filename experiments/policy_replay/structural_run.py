@@ -129,6 +129,11 @@ def run_structural_signal_audit(
         or workload["geometry_sha256"] != sha256_json(geometry)
         or workload["arrival_sha256"]
         != trace_identity["arrival_identity_sha256"]
+        or workload["lane"] != "policy_replay"
+        or workload["capacity_bytes"] != capacity_bytes
+        or workload["replay_mode"] != "logical_production_bounded"
+        or workload["argv_sha256"] != sha256_json(argv)
+        or workload["argv"] != argv
     ):
         raise ContractError("structural bundle workload differs from access manifest")
 

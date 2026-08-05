@@ -299,7 +299,17 @@ def test_structural_signal_runner_publishes_one_atomic_analysis_bundle(
     access_manifest_sha = write_json(access_manifest_path, manifest)
     assert access_sha == manifest["access_stream_sha256"]
 
-    workload_argv = ["generate", "--workload-gpu-blocks", "455"]
+    structural_argv = [
+        "structural-signal",
+        "--capacity-bytes",
+        "16",
+    ]
+    resource = {
+        "lane": "policy_replay",
+        "capacity_bytes": 16,
+        "replay_mode": "logical_production_bounded",
+        "workload_gpu_blocks": None,
+    }
     bundle = build_benchmark_bundle_lock(
         producer_commit="1" * 40,
         producer_dirty=False,
@@ -322,10 +332,13 @@ def test_structural_signal_runner_publishes_one_atomic_analysis_bundle(
             "arrival_sha256": manifest["trace_identity"][
                 "arrival_identity_sha256"
             ],
-            "resource_sha256": "c" * 64,
-            "argv": workload_argv,
-            "argv_sha256": sha256_json(workload_argv),
-            "workload_gpu_blocks": 455,
+            "resource_sha256": sha256_json(resource),
+            "lane": resource["lane"],
+            "argv": structural_argv,
+            "argv_sha256": sha256_json(structural_argv),
+            "capacity_bytes": resource["capacity_bytes"],
+            "replay_mode": resource["replay_mode"],
+            "workload_gpu_blocks": resource["workload_gpu_blocks"],
         },
         metric_contracts=[
             "saver.physical-prefix-reuse.v1",
@@ -360,7 +373,7 @@ def test_structural_signal_runner_publishes_one_atomic_analysis_bundle(
         capacity_bytes=16,
         output_dir=output_dir,
         run_id="synthetic-structural-signal",
-        argv=["structural-signal", "--synthetic-unit-authority"],
+        argv=structural_argv,
     )
     assert output_dir.is_dir()
     assert result["heldout_authorized"] is False

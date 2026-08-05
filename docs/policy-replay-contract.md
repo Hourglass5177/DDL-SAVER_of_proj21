@@ -58,9 +58,11 @@ geometry、policy源码SHA与配置、capacity/mode和`perf_counter_ns`区间。
 `policy-heldout-v1`及其layout-contract SHA；calibration必须绑定canonical layout。
 
 `benchmark-bundle-lock.v1`只接受clean producer的40位小写Git commit、canonical trace/access/oracle
-schema和已登记metric contract。workload同时保存完整argv及其SHA，并要求
-`--workload-gpu-blocks`唯一且与显式整数一致；还绑定model/revision、tokenizer、geometry、arrival
-和resource SHA。结构改革运行器必须把这些字段与access manifest逐项对账。
+schema和已登记metric contract。workload同时保存完整argv及其SHA，并明确区分
+`policy_replay`和`native_performance` lane：前者要求唯一`--capacity-bytes`、
+`logical_production_bounded`且不得伪造GPU blocks，后者才要求唯一`--workload-gpu-blocks`。
+resource SHA由这些lane字段规范化计算；两者还绑定model/revision、tokenizer、geometry和arrival。
+结构改革运行器必须把这些字段与access manifest及自身实际argv逐项对账。
 `baseline-carry-forward.v1`的调用方必须明确声明`semantic`或`performance` lane；两者不能交叉
 复用，performance还必须绑定环境SHA。candidate commit不属于LRU身份，但bundle、LRU实现、runner、
 metric contract或环境的相应SHA任一变化都会使继承失效。
