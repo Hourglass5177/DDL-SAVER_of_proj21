@@ -111,14 +111,15 @@ PolicyAccessEvent（无request/scenario/oracle标签）
 | LRB / 3L-Cache | 密集延迟标签、过滤低价值训练、降训练频率 | 只把未来next-use用于独立分析；在线用已完成prefix/scatter | next-use是未来信息，不能送入policy |
 | LeCaR / Cacheus | regret与资源受限时适应收益变大 | regret下沉到稳定feature bank | v1-v12已否决两套完整proposal轮转；不复活LRU/LFU专家混合 |
 | fixed-share / delayed online learning | shift后恢复、反馈归属原动作 | 快慢bank + fixed-share；Ghost绑定真实eviction | 瞬时候选不是稳定bandit arms；未返回不等于奖励 |
-| TinyLFU | one-hit污染、低成本近期频度 | 当前只用精确access count诊断 | admission不是本轮replacement合同；sketch碰撞不能承担Ghost责任 |
-| SIEVE / S3-FIFO | scan resistance、lazy promotion、quick demotion | 若本路线无headroom，作为下一条独立结构候选 | 需要queue/admission状态，不能冒充标准实现或塞进本候选调参 |
+| TinyLFU | one-hit污染、低成本近期频度 | SAVER manager可在上游`prepare_store`前过滤incoming；先扩展analysis admission合同 | vLLM `CachePolicy`没有admission；没有window/main结构时不能称W-TinyLFU，sketch不承担Ghost责任 |
+| SIEVE / S3-FIFO | scan resistance、lazy promotion、quick demotion | window-local SIEVE唯一控制已完成 | 99.66%仍选LRU头且收益为0；需要全局queue/hand，已停止，不再塞进本候选 |
 | learning-augmented caching | 预测失准时的稳健fallback | 低压LRU保险、oracle隔离 | 论文advice不可假定在线存在 |
 | SGLang RadixAttention / vLLM APC | prefix连续性与吞吐才是系统目标 | 物理reducer只认完整block/group和真实GPU completion | 不改vLLM radix/hash、ref、free queue或allocator |
 
-生存排序器已经完成证伪并冻结。下一条只有一个结构入口：借鉴TinyLFU/S3-FIFO的准入与分段、
-SIEVE的visited-bit/lazy promotion，但只实现**64块LRU安全窗口内的前缀分段准入**，不冒充任何
-标准算法。在线学习只调受保护人口配额，不再给瞬时候选做六维加权排名。
+生存排序器和window-local SIEVE都已完成证伪并冻结。下一条只有一个结构入口：实现真正的
+**incoming admission versus LRU victim**。接纳incoming会淘汰LRU victim，拒绝incoming则保持resident
+人口；两类被丢弃对象分别进入有界Ghost，连续first-break recall通过负熵正则乘法更新两个稳定动作。
+它改变缓存人口但不实现W-TinyLFU的window/main cache，也不再给瞬时候选做六维加权排名。
 
 ## 6. 已落地模块
 
@@ -254,6 +255,24 @@ unknown和未返回均censor。
 - Fast日常工件已收口：原始1.37 GB decision trace在SHA与诊断闭合后精确删除，保留56 KB紧凑
   目录。artifact manifest SHA为`9644123f...0544`，诊断SHA为`59eded94...9198`，云盘恢复约24 GiB
   可用；删除的trace可由冻结输入重建，但本路线禁止repeat。
+- clean `cef8888`上的唯一window-local bounded SIEVE控制运行132秒、exit 0、stderr空。候选连续与
+  普通命中均为`1,168,704 / 59.443359375%`，相对LRU及六场景全部为0，高压力连续增益也为0；
+  total-wall `57.433767 s`、P95 `1.373899 ms / 1.060325x LRU`，外部逻辑净节省
+  `14.472231 s / 0.862776x LRU`。49,381次选择中49,215次选择LRU头，仅166次分叉，证明窗口内
+  SIEVE坍缩为近似LRU，而非未路由或速度失败。
+- SIEVE control adjudication、evaluation、external proxy、diagnostic SHA分别为
+  `e867e3e2...9310`、`1007939c...68f0`、`f0778313...813b`、`7615d03b...19b7`。原始
+  `1,327,036,049 bytes` decision trace在SHA `ce74ab35...0d43`与紧凑诊断闭合后精确删除；15 KB
+  保留目录manifest SHA为`d9b07c74...789d`，云盘恢复约24 GiB。
+- 本次后处理第二次整体物化decision JSON时RSS约4.8 GiB，超过早期RSS三倍但远低于内存上限，记为
+  experiment-agent资源异常而非结果无效。后续admission runner必须单遍/流式产出汇总，禁止为了
+  analysis再次整体加载GB级decision文件。
+- vLLM 0.23.0公开`CachePolicy`只有`get/insert/remove/touch/evict/clear`，没有admission；上游
+  `CPUOffloadingManager.prepare_store`会对调用者给定的`keys`执行exact eviction/allocation。
+  DDL-SAVER现有`SAVERPrimaryTierOffloadingManager.prepare_store`已在调用上游前按`SAVERDecision.admit`
+  过滤key，因此CPU incoming拒绝可在自有公开adapter边界实现，不需修改vLLM源码、allocator或payload。
+  但当前`EvictionContext`没有incoming，回放在miss后无条件evict+insert，故必须先显式扩展analysis
+  admission动作；现有SSD store/load/backing admission不能冒充该CPU cache admission。
 
 因此恢复条件已消失：`ghost-survival-ranker.v1`结论是正式逻辑Fast No-Go，不再等待重试，也不能借
 heldout、原生A/B、goodput或换容量绕过。
@@ -261,35 +280,36 @@ heldout、原生A/B、goodput或换容量绕过。
 ## 10. 停止条件
 
 - Signal Audit低于整体`+0.50 pp`或高压`+1.00 pp`；
-- 有效密集反馈不足1000，或高压力覆盖少于4/6场景；
+- 高压力覆盖少于4/6场景，或任一场景连续prefix回退超过`0.25 pp`；双Ghost反馈量必须报告，但不以
+  稀疏本身绕过或代替真实收益裁决；
 - 唯一Fast净节省非正、低于LRU 90%，或连续prefix未达门；
 - 任何policy输入含request/tenant、phase/scenario、静态位置、未来长度或next-use；
-- 扫描64窗口外resident、状态无硬上限、复杂度超过`O(window*d)`；
+- 扫描64窗口外resident、状态无硬上限、复杂度超过`O(window)`；
 - 修改SSD、payload、allocator、ref、promotion、async或vLLM源码；
 - D187时重生成工件、猜geometry或把N/A写成No-Go/Go；
 - 为失败候选追加seed、rate、8192、容量、heldout、原生A/B或`ghost-pace.v13`式修补。
 
 ## 11. 当前文件级下一步
 
-本ranker不会修改任何生产文件。下一步先实现独立analysis-only
-`ghost-adaptive-prefix-segments.v1`，准确名称为“Ghost引导的负熵正则乘法配额更新的前缀分段
-准入”。它不是标准SIEVE、S3-FIFO或W-TinyLFU，也不改CPU/SSD物理准入：
+两个既有控制不会修改任何生产文件。下一步实现独立analysis-only
+`ghost-adaptive-prefix-admission.v1`，准确名称为“连续Prefix双Ghost引导的负熵正则乘法准入更新”：
 
-- 新resident先进入probation；只有已闭合请求中的真实连续prefix复用才能进入protected；scatter不
-  promotion；
-- 选择仍只读当前64个LRU安全候选，以probation→未visited protected→LRU头的类别优先级单扫，
-  不做逐候选浮点排名、不读窗口外victim；
-- 两个稳定资源用途`probation/filter`与`protected/prefix`按每个已闭合请求的连续prefix命中密度做
-  负熵正则乘法配额更新；真实first-break Ghost只作延迟regret纠偏；
-- 低压力、warmup或证据不足时逐字退回LRU；高压力才执行分段，protected quota由两个常数权重决定；
-- 全部promotion、demotion、visited清除和Ghost发布都在selected/applied/terminal close后事务提交。
+- 回放合同显式携带incoming并允许`admit_incoming=false`；拒绝时resident、used bytes和LRU顺序不变，
+  不产生eviction或insert成功，evaluation必须按同一动作重建；旧policy默认始终admit；
+- 没有容量冲突时无条件admit；冲突时只比较incoming与当前64块LRU安全窗口的确定LRU victim，不扫描
+  窗口外resident，不实现SIEVE/S3-FIFO queue；
+- 接纳动作丢弃victim并发布eviction Ghost，拒绝动作丢弃incoming并发布rejection Ghost；只有后续
+  已闭合请求中的真实first-break recall才惩罚原动作，scatter/unknown保持中性；
+- 两个稳定动作的权重由负熵正则乘法更新；有界近期频度与已闭合prefix证据决定基础比较，Ghost表
+  只承担精确责任，不用碰撞sketch冒充；低压力、warmup和证据不足时逐字admit/LRU；
+- 所有Ghost发布、消费和权重更新都在成功动作及terminal close后事务提交，拒绝不制造resident、
+  physical store或命中。
 
-实施文件只允许：新纯核心`src/saver/scoring/prefix_segments.py`、analysis adapter/runner/gate、直接
-合同与聚焦测试；未通过Signal前不接`src/integration`或`src/saver/engine`。状态预算为resident tier
-最多455项、Ghost 512、pending 2048、两个权重与计数`O(1)`；选择`O(window<=64)`，finish摊销
-`O(本请求已闭合命中数)`。
+实施文件限于回放合同/单遍evaluation、独立纯核心与analysis runner/gate、直接文档和聚焦测试；
+未通过唯一Signal前不接`src/integration`或生产`src/saver/engine`。状态预算为resident摘要最多455、
+eviction/rejection Ghost各512、recent-frequency 4096、pending 2048、两个权重与计数`O(1)`；选择
+`O(window<=64)`，普通access摊销`O(1)`，terminal反馈摊销`O(本请求已闭合结果数)`。
 
-最便宜证伪顺序只有两步：先用已有`SIEVEPolicy`在冻结calibration做一次no-code bounded结构控制，
-明确它只是window-local SIEVE而非标准全局hand；只有连续prefix不退化且高压方向为正，才实现上述
-分段候选。新候选仍只允许一个固定点，门保持整体`+0.50 pp`、高压`+1.00 pp`、正净节省、LRU 90%
-和P95 3x；任一失败即停止整个queue/admission路线，不做v2或参数矩阵。
+聚焦合同测试闭合后只跑一次冻结canonical固定点，继承LRU/Belady/cost且不重复基线。门保持整体
+`+0.50 pp`、高压`+1.00 pp`、绝对正净节省、至少LRU 90%和P95 3x；更高层heldout的必要条件仍是
+连续prefix与净节省都严格高于LRU。任一失败即停止本admission v1，不做v2、seed/rate/capacity矩阵。

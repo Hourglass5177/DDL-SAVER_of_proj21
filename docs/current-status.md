@@ -151,21 +151,34 @@
   `245 < 1000`；decision P95为LRU的`2.167743x`虽通过3x guardrail，但逻辑净节省
   `-45.434451 s`。32,737次adaptive选择中约66.6%偏离LRU且无score tie，故失败是信号质量而非
   未路由。本ranker冻结，不做v2、repeat、heldout、原生A/B、goodput或容量矩阵。
+- window-local bounded SIEVE结构控制已在clean `cef8888`、CPU0、`PYTHONHASHSEED=0`完成唯一
+  calibration：连续prefix与普通命中都和冻结LRU逐字相同，六场景及高压力增益全为0；49,381次
+  选择中49,215次仍选LRU头，仅166次分叉。P95为LRU的`1.060325x`，外部逻辑净节省
+  `14.472231 s / 0.862776x LRU`。它在64块LRU窗口内已坍缩为近似LRU，故SIEVE visited/hand与
+  queue分段组件冻结No-Go，不调参、不repeat、不接下一候选。
+- SIEVE原始decision trace为`1,327,036,049 bytes`、SHA `ce74ab35...0d43`；在evaluation、外部成本、
+  adjudication及窗口诊断闭合后已精确删除。保留的15 KB紧凑目录manifest SHA为
+  `d9b07c74...789d`；分析后处理第二次整体物化JSON时RSS约4.8 GiB，记为工作流资源异常，后续改为
+  单遍/流式汇总，不重复本run。
 
 ### 当前唯一任务
 
-`ghost-survival-ranker.v1`已按结构改革计划完成唯一固定点并触发停止条件。当前唯一任务切换为独立
-`ghost-adaptive-prefix-segments.v1`路线，准确名称为“Ghost引导的负熵正则乘法配额更新的前缀分段
-准入”。它借鉴S3-FIFO/TinyLFU的probation/protected准入和SIEVE的visited bit，但不冒充标准实现；
-在线学习只控制两个稳定segment的资源配额，不再逐候选学习六维分数。
+`ghost-survival-ranker.v1`与window-local SIEVE都已触发停止条件。当前唯一任务切换为独立
+`ghost-adaptive-prefix-admission.v1`，准确名称为“连续Prefix双Ghost引导的负熵正则乘法准入更新”。
+它不再重排同一批64块resident，而是在CPU已满时比较incoming与64块LRU安全窗口中的确定LRU victim，
+选择“接纳incoming并淘汰victim”或“拒绝incoming并保留victim”，从而真正改变缓存人口。它借鉴
+TinyLFU admission，但没有window/main cache结构，不冒充W-TinyLFU；SIEVE/S3-FIFO queue语义不再包含。
 
-用户本次`/goal resume`按既有约定构成书面Go。本Go只授权先运行一次已有window-local bounded SIEVE
-结构控制；不授权重跑LRU/Belady/cost、实现生产接线、heldout、原生A/B、goodput或容量矩阵。
+用户本次`/goal resume`按既有约定构成书面Go。本Go授权本冲刺的analysis-only合同扩展、纯核心、聚焦
+测试和一次冻结canonical逻辑固定点；不授权生产接线、重跑LRU/Belady/cost、heldout、原生A/B、
+goodput或容量矩阵。若实现前发现必须修改vLLM源码、allocator、payload、ref、promotion或异步数据面，
+本Go自动失效。
 
-仍按**指标链闭合 → 最便宜结构控制 → 一个analysis候选 → 唯一逻辑固定点**推进。低压力、warmup和
-证据不足时必须逐字LRU；高压力下，新resident进probation，只有已闭合请求的真实连续prefix复用才
-进入protected，scatter不promotion。选择仍只扫当前64块LRU安全候选，状态和反馈事务化、有硬上限，
-SSD、payload、allocator、ref、promotion、异步数据面和vLLM源码继续不动。
+低压力或存在空闲CPU块时逐字接纳，行为等价LRU；只有接纳incoming会触发淘汰时才打开准入竞争。
+接纳会为被淘汰victim发布eviction Ghost，拒绝会为incoming发布rejection Ghost；以后只有已闭合请求的
+真实first-break连续prefix recall才给原动作记loss，scatter/unknown不冒充连续收益。两个稳定动作的
+权重使用负熵正则乘法更新，历史频度只作有界近期证据，不承担Ghost责任。选择只读incoming与当前
+64块LRU安全窗口，状态和反馈事务化、有硬上限。
 
 指标优先级仍为：原生有效上下文扩展倍数 > 原生request goodput/token throughput > 真实GPU-ready
 连续prefix命中 > 平均/P95延迟和资源。Fast门保持整体`+0.50 pp`、高压力`+1.00 pp`、绝对逻辑净
@@ -173,22 +186,23 @@ SSD、payload、allocator、ref、promotion、异步数据面和vLLM源码继续
 
 ### 下一步
 
-先不改代码：用已有合规`SIEVEPolicy`在冻结canonical calibration执行一次window-local bounded
-结构控制，继承LRU/Belady/cost，不重复基线。它只回答scan-resistant queue语义在64窗口内是否有
-连续prefix方向性，不是最终在线学习候选，也不得表述成标准全局SIEVE。
+先扩展逻辑回放的显式incoming admission动作，使拒绝时不evict、不insert，并让evaluation按同一动作
+重建resident；旧replacement policy默认永远admit，LRU语义和冻结baseline不变。随后实现双Ghost纯核心、
+analysis adapter及聚焦合同测试。聚焦测试闭合后只跑唯一canonical固定点，并把decision/evaluation
+压缩为流式汇总，避免再整体物化两遍GB级JSON。
 
-只有该控制连续prefix不退化且高压力方向为正，才实现`ghost-adaptive-prefix-segments.v1`的纯核心、
-analysis adapter和聚焦测试；未通过Signal前不接生产。若控制失败，立即停止SIEVE组件并重新审计
-protected-admission可行性，不用参数或新trace抢救。
+只有唯一固定点同时严格提高连续prefix与逻辑净节省，且通过既定Fast门，才讨论生产adapter；生产上
+只能利用现有`SAVERPrimaryTierOffloadingManager.prepare_store`在调用公开上游接口前过滤incoming，
+不得改vLLM `CachePolicy`、allocator或payload。
 
 ### 本阶段停止条件
 
 - 不复活或重跑`ghost-survival-ranker.v1`，不调整其特征、权重、warmup、Ghost、state cap或pressure；
-- SIEVE结构控制若连续prefix退化或高压力不为正，不实现SIEVE式visited replacement补丁；
-- 新分段候选若不能同时通过整体/高压连续prefix门、六场景guardrail、正净节省、LRU 90%净节省
+- SIEVE结构控制已失败，不实现SIEVE式visited/hand、probation/protected queue或分段replacement补丁；
+- 新准入候选若不能同时通过整体/高压连续prefix门、六场景guardrail、正净节省、LRU 90%净节省
   下限和3x P95上限，立即停止整个queue/admission路线，不做v2、不扫seed/rate/capacity；
-- probation/protected若需要扫描64窗口外resident、改物理CPU/SSD admission或用未闭合请求promotion，
-  立即停止；
+- admission若需要扫描64窗口外resident、读取未来请求、把scatter当奖励，或绕过现有公开
+  `prepare_store`过滤边界，立即停止；
 - 不提前运行heldout、原生A/B、goodput、容量搜索或完整矩阵，也不把逻辑代理写成原生收益。
 
 ### 已冻结实现与环境证据
