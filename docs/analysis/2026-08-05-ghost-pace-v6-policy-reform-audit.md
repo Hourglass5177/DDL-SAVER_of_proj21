@@ -762,3 +762,61 @@ logical replay mean仍低于`39.564 us`绝对上界`6.128 us`，故通过source�
 v9现只解锁形成clean checkpoint及一次canonical Fast。LRU、Belady、cost、access、模型、容量、CPU
 与replay mode全部继承；主门仍为continuous prefix至少`+0.25 pp`且净节省严格高LRU。任一失败
 立即No-Go，不repeat、不运行heldout/native/goodput/容量或完整消融。
+
+## 18. v9 canonical Fast裁决与下一信号瓶颈
+
+v9已形成并推送clean checkpoint
+`2a600cd2cc7622fd5bdbc19059b25f2cb72c6fa3`。云端由bundle SHA
+`7d3e1527...82ed`建立精确clean detached worktree`/root/autodl-tmp/proj21-v9-fast-2a600cd`；
+唯一candidate replay固定CPU 0、`PYTHONHASHSEED=0`、容量`1073479680`、
+`logical_production_bounded`及access SHA `422ace7f...a688b`。LRU、Belady和cost均未重跑；九个
+LRU/reconstruction/hit-analysis关键AST与v8 authority逐项相同，新carry-forward authority SHA为
+`97d063b691e848cf909ff9f573d354d937d3bbd35b8c4946df6738b8ba2f33f8`。
+
+唯一Fast结果：
+
+| 指标 | 冻结LRU | Ghost-PACE v9 | 差值/裁决 |
+|---|---:|---:|---:|
+| ordinary hit tokens | `1,168,704` | `1,168,192` | `-512` |
+| continuous-prefix tokens / rate | `1,168,704 / 59.443359375%` | `1,166,080 / 59.309895833%` | `-2,624 / -0.133464 pp` |
+| decision select sum | `0.536348026 s` | `3.900107429 s` | `+3.363759403 s` |
+| decision total-wall sum | `55.131961296 s` | `60.648487272 s` | `+5.516525976 s` |
+| decision total-wall P95 | `1.295734 ms` | `1.364853 ms` | `1.053344x`，guardrail通过 |
+| 外部冻结成本净节省 | `16.774036394 s` | `11.096065486 s` | `-5.677970908 s`，主门失败 |
+| fallback | `0` | `0` | 通过 |
+
+candidate净值使用冻结LRU反推的同一gross saved value `61.526270 us/continuous token`，其中少
+`2,624`连续tokens损失`0.161445 s`，额外decision wall损失`5.516526 s`。尝试把冻结cost profile
+事后传给v9 analyzer被合同正确拒绝，因为run manifest未绑定该profile；未伪造commit或重跑cost，
+只使用明确标注的外部冻结逻辑代理。
+
+分段结果比总量更关键：cold_start、learn、adapt三个phase以及agent、code_scan、
+cold_hot_migration、conversation、rag五类场景的普通/连续命中都逐字等于LRU；recall和shift各
+连续`-1,312`、普通`-256`，合计全部落在`multi_tenant`场景的连续`-2,624`、普通`-512`。这正是
+用户要求算法应在高压力/资源受限场景变好的位置，因此不能用其他场景持平掩盖失败。
+
+route audit进一步证明D159已修复但信号质量失败：v9有49,413次decision，reason中
+`prefix_utility=8,546`、高压recency`40,556`、低压LRU`311`；prefix选择覆盖全部五个phase和六类
+场景，其中8,524次在共有LRU event上选择不同victim。v9与LRU共有49,374个decision event，
+18,476个victim不同，只有31,045个candidate window仍相同；另有v9-only 39和LRU-only 7，说明
+早期分歧已改变后续resident轨迹。算法不再退化为LRU，却产生广泛churn且没有任何正收益分段。
+
+v9因此冻结为**Fast No-Go**，不repeat、不进入Candidate/heldout/native/goodput/容量或矩阵。工件
+目录`/root/autodl-tmp/ghost-pace-v9-fast-2a600cd`中decision、summary、run manifest、evaluation、
+route audit、Fast adjudication、command evidence和目录manifest SHA分别为
+`26a06899...ff6e`、`e2c64a28...cba4`、`a5e2a3ea...1257`、`7abcaa2a...e43`、
+`1c33f930...90a7`、`57e735c9...d06`、`00ba0f26...4974`、`fcc737a3...07f5`。
+
+新增缺陷记录：
+
+| ID | 缺陷 | 处置 |
+|---|---|---|
+| D162 | 当前PACE run manifest按合同不绑定外部cost profile，故事后`analyze --cost-profile`退出2，不能直接生成同commit cost字段 | 不重跑cost、不伪造manifest；command evidence记录失败/N/A，用冻结LRU gross value作明确外部代理 |
+| D163 | request-chain时钟使prefix utility广泛生效，但历史`prefix_hit/scatter_hit`角色在全部phase/场景大量改victim后无任何正收益分段，只在multi-tenant造成负差 | v9 Fast No-Go；停止调时钟/权重/utility常数，下一步审计双侧counterfactual反馈和proposal本身 |
+| D164 | 追加的oracle proposal诊断两次因远端嵌套引号/base64参数错误在读取trace前退出，均无输出工件 | 达到同类命令失败上限后放弃；不引用任何oracle诊断结论，现有route与Fast证据已足够裁决 |
+
+下一唯一任务是v10只读设计审计：真实evicted key继续由Ghost recall为selected expert提供loss；高压
+proposal分歧时，未选专家提出但仍resident的alternative key若随后真实ready access，则在同一
+opaque request generation事务中为未选专家提供counterfactual loss；alternative先被真实evict或
+有界过期则censor。该shadow状态只能反馈，不能作为窗口外victim输入。审计必须先回答这是否只会
+更快压低失败expert、把结果收敛回LRU而没有上行；若是，v10必须同时改革proposal，不能先实现。

@@ -62,22 +62,26 @@
   年龄。聚焦验证最终为`27 passed`与`46 passed`，长event-gap、63/64 generation、重复/乱序/
   失败finish及生产/replay同义均闭合。唯一云端source粗筛的core/production/replay mean为
   `18.438/43.927/33.436 us`，fallback 0，且三路径在event gap 4095、finished generation 1时仍
-  产生`prefix_utility→recency`分歧；replay低于`39.564 us`硬门，故只解锁一次canonical Fast。
+  产生`prefix_utility→recency`分歧；replay低于`39.564 us`硬门。唯一canonical Fast随即完成：
+  普通命中`-512`、连续prefix `-2,624 / -0.133464 pp`，净节省代理低LRU `5.677971 s`；P95仅
+  `1.053344x`且fallback 0。全部质量负差只来自`multi_tenant`，v9冻结为Fast No-Go，不repeat。
 
 ### 当前唯一任务
 
-v8已按唯一canonical Fast双主门失败停止；v9实现、聚焦因果反例和唯一云端source拒绝门均通过。
-当前唯一任务是**形成clean v9 checkpoint并运行一次canonical Fast**。只生成v9 decision和
-evaluation；冻结LRU、Belady、cost、access SHA、Qwen3-4B revision、455块容量、CPU 0与
-`logical_production_bounded`全部继承，不重跑纯LRU或任何旧固定点。
+v9已按唯一canonical Fast双主门失败停止。当前唯一任务是**v10反事实反馈与proposal质量改革审计**。
+v9证明请求链时钟修复后prefix utility不再静默退化：`prefix_utility`实际选择8,546次，覆盖全部
+phase与场景，49,374个与LRU共有的decision中18,476个victim不同；但除`multi_tenant`外所有最终
+命中与LRU相同，而`multi_tenant`普通/连续反而`-512/-2,624`。下一步不再调时钟、权重、utility
+常数或Ghost容量，重点审计“实际victim Ghost recall + 未选proposal仍resident后的真实ready hit”
+双侧因果反馈，以及当前proposal本身是否必须同步改革。
 
 Fast主门仍是连续prefix相对LRU至少`+0.25 pp`，且按冻结外部成本计算的净节省严格高于LRU；
 guardrail为fallback 0、P95不超过LRU `3x`、状态有界、无未来信息和`O(window)`。最终研究目标仍
 依次是有效上下文扩展、吞吐、连续prefix命中，再是延迟；本次逻辑Fast不会冒充原生上下文或吞吐
 结论。完整证据见[Ghost-PACE v6改革、实现与Fast审计](analysis/2026-08-05-ghost-pace-v6-policy-reform-audit.md)。
 
-纯LRU未修改，v8 carry-forward authority SHA为`4b1596b7...03a`；v8 Fast adjudication、route
-audit与目录manifest SHA分别为`e07bee3c...5fc0`、`3b9e54a1...eeee`和`7700a413...e6fa`。
+纯LRU未修改，v9 carry-forward authority SHA为`97d063b6...33f8`；v9 Fast adjudication、route
+audit与目录manifest SHA分别为`57e735c9...d06`、`1c33f930...90a7`和`fcc737a3...07f5`。
 不自动授权Candidate、heldout或原生A/B。
 
 ### 已冻结实现与环境证据
@@ -165,10 +169,10 @@ compare；没有repeat、heldout、原生策略A/B、goodput或容量搜索。46
 
 ### 下一步
 
-复核完整v9 diff并形成clean checkpoint；随后在新云端detached worktree只生成一次v9 canonical
-decision，使用既有source-first分析和冻结LRU authority裁决连续prefix、净节省及P95/fallback。
-若任一主门失败立即No-Go；双门通过也只解锁Candidate repeat，不能提前运行heldout、原生A/B、
-goodput、容量或完整消融。
+完成v10 resident-shadow反事实反馈的只读调用链、状态所有权、因果与隐藏状态边界审计，并明确它
+是否只能把策略压回LRU、无法创造上行；若是，必须同时提出新的连续prefix proposal，不得先实现。
+只有形成一个瓶颈、一个主指标、一个固定点、一个baseline和一个guardrail的新书面Go，才进入
+聚焦实现；当前不运行source、replay、heldout、原生A/B、goodput、容量或矩阵。
 
 ### 立即停止条件
 
@@ -183,6 +187,8 @@ goodput、容量或完整消融。
 - 重跑已经通过的v8 source/canonical，或重跑未修改的LRU/Belady/cost；
 - 重跑已经通过的v9 source，或canonical身份未绑定clean v9 checkpoint、冻结
   access/cost/capacity/model/CPU，或生成第二遍v9 decision来绕过第一次结果；
+- 实现v10前未证明shadow状态只作反馈、不参与窗口外victim选择，或只靠更快压低prefix expert频率
+  把结果收敛回LRU却没有连续prefix上行机制；
 - ledger打开后改变冻结v4 decision semantic、选择计时边界或policy持久状态超过`O(1)`；
 - ledger行含request ID、phase/scenario、未来长度，或汇总不能闭合tracker真实计数；
 - v4三态依赖未来request length、raw request ID、phase/scenario，或把unknown伪装成false；
