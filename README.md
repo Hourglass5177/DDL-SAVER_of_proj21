@@ -25,9 +25,9 @@ canonical workload -> native runner -> vLLM
 - 物理命中只统计真实完成的 GPU-local APC、CPU load 和 SSD promotion；目录、catalog 与策略
   事件都不算命中。
 
-锁定的 vLLM 0.23.0 GPU APC victim/admission hook 已实现并完成一次云端固定点证伪。hook 与
-selected→applied 闭合工作正常，但当前 second-touch GPU admission 明显降低物理 prefix 与 goodput，
-因此该策略组合已停止，不进入容量或吞吐搜索。实现状态与下一方向见[当前状态](docs/current-status.md)。
+锁定的 vLLM 0.23.0 GPU APC victim/admission hook 已实现。首轮固定点证明 CPU second-touch frontier
+不能直接充当 GPU admission；当前修复把 GPU 完整块 admission 与 CPU staging 解耦，chain 只控制
+真实 victim。最新验证状态见[当前状态](docs/current-status.md)。
 
 ## 快速开始
 

@@ -45,7 +45,7 @@ def _activate_ghost_evidence(coordinator: SAVERPolicyCoordinator) -> None:
     assert engine.finish_chain(generation, commit_allowed=True) is True
 
 
-def test_gpu_admission_uses_logical_positions_and_adapts_frontier() -> None:
+def test_gpu_admission_keeps_complete_blocks_without_changing_cpu_frontier() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="chain",
@@ -57,14 +57,18 @@ def test_gpu_admission_uses_logical_positions_and_adapts_frontier() -> None:
     keys = (_key(1), _key(2))
 
     first = hook.admit("first", [(0, keys[0]), (2, keys[1])])
-    assert first == (True, False)
-    hook.close_admission("first", (keys[0],), (keys[1],))
+    assert first == (True, True)
+    cpu_first = coordinator.decide_store_prefix(keys)
+    assert (cpu_first[keys[0]].admit, cpu_first[keys[1]].admit) == (True, False)
+    hook.close_admission("first", keys, ())
     assert coordinator.snapshot(keys[0]).gpu_resident is True
-    assert coordinator.snapshot(keys[1]).gpu_resident is False
+    assert coordinator.snapshot(keys[1]).gpu_resident is True
     coordinator.finish_request("first")
 
     second = hook.admit("second", [(0, keys[0]), (2, keys[1])])
     assert second == (True, True)
+    cpu_second = coordinator.decide_store_prefix(keys)
+    assert (cpu_second[keys[0]].admit, cpu_second[keys[1]].admit) == (True, True)
 
 
 def test_lru_policy_leaves_gpu_victim_choice_to_native_lru() -> None:

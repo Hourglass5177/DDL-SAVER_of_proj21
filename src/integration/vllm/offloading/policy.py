@@ -504,27 +504,16 @@ class SAVERPolicyCoordinator:
         request_id: str | None,
     ) -> dict[OffloadKey, SAVERDecision]:
         del request_id
-        decisions: dict[OffloadKey, SAVERDecision] = {}
-        for key in keys:
-            state = self._state(key)
-            admit = self._admit_by_frontier(state)
-            if admit:
-                action = "keep"
-                target = Tier.GPU
-            elif state.cpu_resident or state.ssd_resident:
-                action = "demote"
-                target = Tier.CPU if state.cpu_resident else Tier.SSD
-            else:
-                action = "drop"
-                target = None
-            decisions[key] = SAVERDecision(
-                action=action,
-                admit=admit,
-                target_tier=target,
-                score=float(state.reuse_count),
-                reason=("gpu_admit" if admit else "outside_store_frontier"),
+        return {
+            key: SAVERDecision(
+                action="keep",
+                admit=True,
+                target_tier=Tier.GPU,
+                score=float(self._state(key).reuse_count),
+                reason="gpu_complete_block",
             )
-        return decisions
+            for key in keys
+        }
 
     def decide_load(
         self,

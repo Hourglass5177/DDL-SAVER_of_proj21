@@ -16,30 +16,32 @@
   失效和 promotion stall fail-open；关键物理终态事件在进程终止前落盘。
 - vLLM 0.23.0 补丁、`SAVEROffloadingConnector`、单 group GPU admission/victim hook、64 项窗口和
   selected→applied closure 已实现；云端聚焦测试 44 项通过。
+- GPU admission 已与 CPU second-touch staging 解耦。修复点 4,560/4,560 blocks 进入 APC、bypass=0；
+  CPU 继续 adaptive + deferred，聚焦测试 24 项通过。
 
 ## 当前唯一任务
 
-GPU APC hook 实现已结束并在唯一 Fast 点判定 No-Go；当前没有获准继续运行的性能冲刺。
+GPU admission 根因修复和唯一原生 Fast 已完成；当前没有获准继续运行的性能实验。
 
 ## 下一步
 
-1. 保留最窄 vLLM 0.23.0 补丁、SAVER connector、applied closure 与漏斗遥测作为结构基础。
-2. 下一次书面 Go 应重新设计 GPU 专属 admission：GPU 热路径不能直接复用 CPU second-touch frontier；
-   优先区分“全量 admission + chain victim”与真正的跨层 keep/demote/drop 所有权，不做阈值扫描。
-3. 新结构先跑同一个 3 RPS Fast 点；只有物理 prefix 和 goodput 同时超过 LRU 才进入容量/RPS。
+1. 保留 GPU write-admit-all 修复：它恢复了旧 CPU-chain 的全部收益且没有数据面回退。
+2. 下一次结构 Go 应给 GPU victim 传入真实 request ownership，并补 GPU-tier hit/recall feedback；
+   CPU/GPU Ghost 状态需要分层，不能继续依赖全局 `_current_chain_generation`。
+3. promotion fallback 与 GPU 修复分离处理；不因本轮结果调 admission 阈值或扩大测试矩阵。
 
 ## 停止条件
 
-- 已触发停止条件：chain 只有 91,504 个物理连续 prefix tokens，低于继承 LRU 的 115,200
-  （−23,696）；request goodput 2.053929，低于 2.980417（−31.085856%）。
-- 输出 48/48 一致、物理来源有效、total-token throughput 11,758.927552 高于 LRU 11,730.919389，
-  因而失败不是输出或总吞吐错误，而是 admission 破坏连续前缀并造成尾延迟。
-- 漏斗证明 selector 确实运行：6,320 admission candidates 中 4,340 admitted、1,980 bypassed；
-  63 次 victim decisions 中 24 次因证据不足走 LRU，39 次应用 114 blocks（33 demote、81 drop）。
-  另有 2 次 `cpu_allocation_unavailable` promotion fallback，故也未满足 fallback=0。
-- 不重复 chain、不运行容量、吞吐、heldout，不扫参数、seed、rate 或 GPU blocks。
-- Fast authority：`/root/autodl-tmp/gpu-apc-fast-74bc370-20260807/competition.json`；raw events、
-  requests、result 与 server log 保留，2 GiB 可再生 SSD slab 已删除。
+- 原失败已解释：CPU frontier 用在计算完成后的 GPU APC publication，1,980 bypass blocks 没有节省
+  计算或请求期显存，只制造 prefix 空洞，导致 91,504 tokens 和 goodput −31.085856%。
+- 修复后连续 prefix 为 119,664，高于 LRU 115,200（+4,464）；request goodput 2.987184，高于
+  2.980417；total-token throughput 11,757.557377，高于 11,730.919389；TTFT/E2E 均改善，48/48
+  输出一致且物理来源有效。
+- GPU victim 共 113 次决策，70 次证据不足走 LRU，43 次应用 73 blocks；结果与旧无 GPU hook chain
+  的 119,664 tokens 相同，因此本轮收益是 admission 根因修复，尚不能归功于 GPU selector。
+- 修复 run 有 3 次 `cpu_allocation_unavailable` fallback；旧无 GPU hook chain 同样为 3，LRU 为 2，
+  不是本轮新增，但绝对 fallback=0 guardrail 未通过。因此不重复 run、不进入容量/吞吐/heldout。
+- 修复 authority：`/root/autodl-tmp/gpu-apc-admit-all-ce34c39-20260807/competition.json`。
 
 ## 必须保留的正确性边界
 

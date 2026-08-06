@@ -44,9 +44,9 @@ vLLM 补丁只增加窄接口，不替换 scheduler/cache manager。free queue �
 接收实际 admitted/bypassed keys 与 applied victims。默认无注册 hook、单次申请超过 64 blocks 或
 无法在窗口内完整释放时保持 vLLM 原行为。首版只为单一 KV group 注册 hook；hybrid 模型仍走原生路径。
 
-SAVER adapter 让 GPU 与 CPU replacement 共享 chain coordinator。云端固定点证明 hook 的动作与反馈
-路径有效，但也证明当前把 CPU second-touch admission 原样用于 GPU 会过早绕过热前缀；这一路径当前
-为 No-Go，不作为性能候选继续扩展。
+SAVER adapter 让 GPU 与 CPU replacement 共享 chain coordinator，但两层 admission 分离：GPU 已计算
+的完整块全部进入 APC，CPU 继续使用 second-touch frontier 控制 staging；chain 只在 GPU 真正需要
+replacement 时选择 victim。首轮 Fast 已证明把 CPU frontier 原样用于 GPU 会过早绕过热前缀。
 
 ## 指标
 
