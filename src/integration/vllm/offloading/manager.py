@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
-from itertools import chain
+from itertools import chain, islice
 from typing import Any
 
 import numpy as np
@@ -27,8 +27,28 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringOffloadingManager,
 )
 
+from src.saver.engine.tier_joint import (
+    TIER_JOINT_CHAIN_SURVIVAL_IDENTITY,
+    TierJointIncomingGroup,
+    TierJointPlan,
+    TierJointPriority,
+    TierJointResidentGroup,
+    plan_tier_joint_store,
+)
+from src.saver.engine.tier_exchange import (
+    TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
+    TierExchangeIncomingGroup,
+    TierExchangePlan,
+    TierExchangeResidentGroup,
+    plan_tier_exchange_store,
+)
+
 from .policy import SAVERAdvisoryCachePolicy, SAVERPolicyCoordinator
 from .metrics import OffloadMetrics
+
+
+_TIER_JOINT_CANDIDATE_WINDOW_BLOCKS = 64
+_TIER_EXCHANGE_CANDIDATE_WINDOW_BLOCKS = 64
 
 
 @dataclass
@@ -182,6 +202,18 @@ def _key_id(key: OffloadKey) -> str:
     return f"{get_offload_block_hash(key).hex()}:g{int(get_offload_group_idx(key))}"
 
 
+@dataclass(frozen=True)
+class _TierJointStoreProposal:
+    plan: TierJointPlan | None
+    incoming_keys: tuple[OffloadKey, ...]
+    incoming_groups: tuple[dict[str, Any], ...]
+    baseline_accepted_keys: tuple[OffloadKey, ...]
+    baseline_victim_keys: tuple[OffloadKey, ...]
+    candidate_window_entries: int
+    candidate_window_truncated: bool
+    fallback_reason: str | None = None
+
+
 class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
     """Uses SAVER ranking while preserving vLLM allocation/refcount invariants."""
 
@@ -208,13 +240,13 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             "scheduler",
             mode=metrics_mode,
         )
-        if policy_mode in {"saver", "pace", "lru"}:
+        if policy_mode in {"saver", "pace", "chain", "lru"}:
             self._policy = SAVERAdvisoryCachePolicy(
                 cache_capacity=self._num_blocks,
                 coordinator=coordinator,
             )
         elif policy_mode != "arc":
-            raise ValueError("policy_mode must be saver, pace, lru, or arc")
+            raise ValueError("policy_mode must be saver, pace, chain, lru, or arc")
         else:
             from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
 
@@ -222,6 +254,468 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._recent_store_blocks = 0
         self._backing_burst_ewma = 0.0
         self._backing_group_defer_signature: tuple[str, int, int] | None = None
+        self._tier_joint_plan_seq = 0
+
+    def _tier_exchange_enabled(self) -> bool:
+        return bool(
+            self._policy_mode == "chain"
+            and self._coordinator.ssd_enabled
+            and self._coordinator.backing_mode == "deferred"
+            and self._coordinator.store_admission_mode == "adaptive"
+            and isinstance(self._policy, SAVERAdvisoryCachePolicy)
+        )
+
+    @staticmethod
+    def _tier_exchange_protected(signals: Iterable[Any]) -> bool:
+        return any(
+            int(item.request_seen_count) >= 2
+            or int(item.reuse_count) > 0
+            or bool(item.ssd_resident)
+            for item in signals
+        )
+
+    def _plan_tier_exchange_store(
+        self, key_list: list[OffloadKey]
+    ) -> TierExchangePlan:
+        expected_groups = int(self._coordinator.expected_kv_groups)
+        incoming_by_content: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
+        for key in key_list:
+            incoming_by_content.setdefault(
+                self._coordinator.content_id(key), []
+            ).append(key)
+
+        incoming_rows: list[
+            tuple[bool, bool, tuple[OffloadKey, ...], list[Any]]
+        ] = []
+        for group_keys in incoming_by_content.values():
+            ordered = tuple(
+                sorted(group_keys, key=lambda key: int(get_offload_group_idx(key)))
+            )
+            snapshots = [self._coordinator.snapshot(key) for key in ordered]
+            complete = (
+                len(ordered) == expected_groups
+                and {int(get_offload_group_idx(key)) for key in ordered}
+                == set(range(expected_groups))
+            )
+            resident_count = sum(self._policy.get(key) is not None for key in ordered)
+            mixed_residency = resident_count not in {0, expected_groups}
+            incoming_rows.append(
+                (
+                    complete,
+                    mixed_residency,
+                    ordered,
+                    snapshots,
+                )
+            )
+
+        incoming: list[TierExchangeIncomingGroup] = []
+        for complete, mixed, keys, snapshots in incoming_rows:
+            if not complete or mixed:
+                break
+            resident = all(self._policy.get(key) is not None for key in keys)
+            incoming.append(
+                TierExchangeIncomingGroup(
+                    keys=keys,
+                    new_keys=() if resident else keys,
+                    protected=self._tier_exchange_protected(snapshots),
+                )
+            )
+
+        offered = set(key_list)
+        resident_window = tuple(
+            islice(
+                self._policy.blocks.items(),
+                _TIER_EXCHANGE_CANDIDATE_WINDOW_BLOCKS,
+            )
+        )
+        residents_by_content: OrderedDict[
+            bytes, list[tuple[OffloadKey, Any]]
+        ] = OrderedDict()
+        for key, block in resident_window:
+            residents_by_content.setdefault(
+                self._coordinator.content_id(key), []
+            ).append((key, block))
+
+        residents: list[TierExchangeResidentGroup] = []
+        for entries in residents_by_content.values():
+            ordered_entries = sorted(
+                entries,
+                key=lambda item: int(get_offload_group_idx(item[0])),
+            )
+            keys = tuple(key for key, _block in ordered_entries)
+            if (
+                len(keys) != expected_groups
+                or {int(get_offload_group_idx(key)) for key in keys}
+                != set(range(expected_groups))
+                or any(block.ref_cnt != 0 for _key, block in ordered_entries)
+                or any(key in offered for key in keys)
+            ):
+                continue
+            snapshots = [
+                self._coordinator.snapshot(key, ref_count=block.ref_cnt)
+                for key, block in ordered_entries
+            ]
+            residents.append(
+                TierExchangeResidentGroup(
+                    keys=keys,
+                    protected=self._tier_exchange_protected(snapshots),
+                    ssd_backed=all(item.ssd_resident for item in snapshots),
+                )
+            )
+
+        return plan_tier_exchange_store(
+            incoming=tuple(incoming),
+            residents_lru=tuple(residents),
+            free_blocks=self._get_num_free_blocks(),
+            expected_group_size=expected_groups,
+        )
+
+    @staticmethod
+    def _tier_joint_priority(signals: Any) -> TierJointPriority:
+        return TierJointPriority(
+            reuse_count=max(0, int(signals.reuse_count)),
+            request_seen_count=max(0, int(signals.request_seen_count)),
+            access_count=max(0, int(signals.access_count)),
+            dependent_count=max(0, int(signals.dependent_count)),
+        )
+
+    def _plan_tier_joint_store(
+        self, key_list: list[OffloadKey]
+    ) -> _TierJointStoreProposal:
+        if not isinstance(self._policy, SAVERAdvisoryCachePolicy):
+            return _TierJointStoreProposal(
+                plan=None,
+                incoming_keys=tuple(key_list),
+                incoming_groups=(),
+                baseline_accepted_keys=(),
+                baseline_victim_keys=(),
+                candidate_window_entries=0,
+                candidate_window_truncated=False,
+                fallback_reason="advisory_policy_unavailable",
+            )
+        expected_groups = int(self._coordinator.expected_kv_groups)
+        incoming_by_content: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
+        for key in key_list:
+            incoming_by_content.setdefault(
+                self._coordinator.content_id(key), []
+            ).append(key)
+
+        incoming: list[TierJointIncomingGroup] = []
+        incoming_rows: list[dict[str, Any]] = []
+        fallback_reason: str | None = None
+        for group_keys in incoming_by_content.values():
+            ordered_keys = tuple(
+                sorted(group_keys, key=lambda key: int(get_offload_group_idx(key)))
+            )
+            complete = (
+                len(ordered_keys) == expected_groups
+                and {
+                    int(get_offload_group_idx(key)) for key in ordered_keys
+                }
+                == set(range(expected_groups))
+            )
+            resident = tuple(
+                key for key in ordered_keys if self._policy.get(key) is not None
+            )
+            snapshots = [self._coordinator.snapshot(key) for key in ordered_keys]
+            token_start = min(
+                (signals.token_start for signals in snapshots), default=0
+            )
+            incoming_rows.append(
+                {
+                    "token_start": token_start,
+                    "complete": complete,
+                    "keys": ordered_keys,
+                }
+            )
+            if not complete:
+                fallback_reason = fallback_reason or "incomplete_incoming_group"
+                continue
+            if resident and len(resident) != expected_groups:
+                fallback_reason = fallback_reason or "mixed_residency_group"
+                continue
+            priority = min(
+                self._tier_joint_priority(signals) for signals in snapshots
+            )
+            incoming.append(
+                TierJointIncomingGroup(
+                    keys=ordered_keys,
+                    new_keys=() if resident else ordered_keys,
+                    token_start=token_start,
+                    priority=priority,
+                )
+            )
+        incoming.sort(key=lambda group: group.token_start)
+        incoming_rows.sort(key=lambda row: int(row["token_start"]))
+
+        protected = set(key_list)
+        resident_window = tuple(
+            islice(
+                self._policy.blocks.items(),
+                _TIER_JOINT_CANDIDATE_WINDOW_BLOCKS,
+            )
+        )
+        baseline_new_keys = tuple(
+            key for key in key_list if self._policy.get(key) is None
+        )
+        baseline_required_victims = max(
+            0,
+            len(baseline_new_keys) - self._get_num_free_blocks(),
+        )
+        baseline_candidates = tuple(
+            key
+            for key, block in resident_window
+            if block.ref_cnt == 0 and key not in protected
+        )
+        baseline_victims = baseline_candidates[:baseline_required_victims]
+        baseline_accepted = (
+            tuple(key_list)
+            if len(baseline_victims) == baseline_required_victims
+            else ()
+        )
+        residents_by_content: OrderedDict[
+            bytes, list[tuple[OffloadKey, Any]]
+        ] = OrderedDict()
+        for key, block in resident_window:
+            residents_by_content.setdefault(
+                self._coordinator.content_id(key), []
+            ).append((key, block))
+
+        residents: list[TierJointResidentGroup] = []
+        for group_entries in residents_by_content.values():
+            ordered_entries = sorted(
+                group_entries,
+                key=lambda item: int(get_offload_group_idx(item[0])),
+            )
+            group_keys = tuple(key for key, _block in ordered_entries)
+            complete = (
+                len(group_keys) == expected_groups
+                and {
+                    int(get_offload_group_idx(key)) for key in group_keys
+                }
+                == set(range(expected_groups))
+            )
+            snapshots = [
+                self._coordinator.snapshot(key, ref_count=block.ref_cnt)
+                for key, block in ordered_entries
+            ]
+            residents.append(
+                TierJointResidentGroup(
+                    keys=group_keys,
+                    ref_counts=tuple(
+                        int(block.ref_cnt) for _key, block in ordered_entries
+                    ),
+                    protected=(
+                        not complete or any(key in protected for key in group_keys)
+                    ),
+                    priority=(
+                        min(
+                            self._tier_joint_priority(signals)
+                            for signals in snapshots
+                        )
+                        if snapshots
+                        else TierJointPriority(0, 0, 0, 0)
+                    ),
+                )
+            )
+
+        plan = (
+            None
+            if fallback_reason is not None
+            else plan_tier_joint_store(
+                incoming=tuple(incoming),
+                residents_lru=tuple(residents),
+                free_blocks=self._get_num_free_blocks(),
+                expected_group_size=expected_groups,
+                block_tokens=self._hash_block_size,
+                candidate_window_blocks=_TIER_JOINT_CANDIDATE_WINDOW_BLOCKS,
+            )
+        )
+        if plan is None and fallback_reason is None:
+            fallback_reason = "unsafe_planner_geometry"
+        return _TierJointStoreProposal(
+            plan=plan,
+            incoming_keys=tuple(key_list),
+            incoming_groups=tuple(incoming_rows),
+            baseline_accepted_keys=baseline_accepted,
+            baseline_victim_keys=baseline_victims,
+            candidate_window_entries=len(resident_window),
+            candidate_window_truncated=(
+                len(self._policy.blocks) > len(resident_window)
+            ),
+            fallback_reason=fallback_reason,
+        )
+
+    def _next_tier_joint_plan_id(self) -> str:
+        sequence = int(getattr(self, "_tier_joint_plan_seq", 0)) + 1
+        self._tier_joint_plan_seq = sequence
+        return f"tier-joint-{sequence:08d}"
+
+    @staticmethod
+    def _tier_joint_selected_prefix(
+        proposal: _TierJointStoreProposal,
+    ) -> tuple[OffloadKey, ...]:
+        if proposal.plan is None:
+            return proposal.baseline_accepted_keys
+        accepted = set(proposal.plan.accepted_keys)
+        return tuple(key for key in proposal.incoming_keys if key in accepted)
+
+    def _record_tier_joint_plan(
+        self,
+        *,
+        plan_id: str,
+        request_id: str,
+        proposal: _TierJointStoreProposal,
+    ) -> None:
+        accepted = self._tier_joint_selected_prefix(proposal)
+        accepted_set = set(accepted)
+        rejected = tuple(
+            key for key in proposal.incoming_keys if key not in accepted_set
+        )
+        candidate_victims = (
+            proposal.plan.victim_keys if proposal.plan is not None else ()
+        )
+        expected_groups = int(self._coordinator.expected_kv_groups)
+        accepted_groups = len(accepted) // max(1, expected_groups)
+        rejected_groups = len(rejected) // max(1, expected_groups)
+        fields: dict[str, Any] = {
+            "candidate_identity": TIER_JOINT_CHAIN_SURVIVAL_IDENTITY,
+            "plan_id": plan_id,
+            "request_id": request_id,
+            "fallback": proposal.plan is None,
+            "reason": proposal.fallback_reason or "joint_plan_selected",
+            "expected_kv_groups": expected_groups,
+            "incoming_blocks": len(proposal.incoming_keys),
+            "incoming_group_count": len(proposal.incoming_groups),
+            "baseline_accepted_blocks": len(proposal.baseline_accepted_keys),
+            "baseline_victim_blocks": len(proposal.baseline_victim_keys),
+            "accepted_blocks": len(accepted),
+            "accepted_group_count": accepted_groups,
+            "rejected_blocks": len(rejected),
+            "rejected_group_count": rejected_groups,
+            "admitted_group_count": accepted_groups,
+            "dropped_group_count": rejected_groups,
+            "candidate_victim_blocks": len(candidate_victims),
+            "candidate_window_limit": _TIER_JOINT_CANDIDATE_WINDOW_BLOCKS,
+            "candidate_window_entries": proposal.candidate_window_entries,
+            "candidate_window_truncated": proposal.candidate_window_truncated,
+        }
+        if getattr(self._metrics, "mode", "summary") == "diagnostic":
+            fields.update(
+                {
+                    "incoming_key_ids": [
+                        _key_id(key) for key in proposal.incoming_keys
+                    ],
+                    "incoming_groups": [
+                        {
+                            "token_start": int(group["token_start"]),
+                            "complete": bool(group["complete"]),
+                            "key_ids": [
+                                _key_id(key) for key in group["keys"]
+                            ],
+                        }
+                        for group in proposal.incoming_groups
+                    ],
+                    "baseline_accepted_key_ids": [
+                        _key_id(key) for key in proposal.baseline_accepted_keys
+                    ],
+                    "baseline_victim_key_ids": [
+                        _key_id(key) for key in proposal.baseline_victim_keys
+                    ],
+                    "accepted_key_ids": [_key_id(key) for key in accepted],
+                    "rejected_key_ids": [_key_id(key) for key in rejected],
+                    "candidate_victim_key_ids": [
+                        _key_id(key) for key in candidate_victims
+                    ],
+                }
+            )
+        self._metrics.record("tier_joint_store_plan", **fields)
+
+    def _record_tier_joint_plan_closed(
+        self,
+        *,
+        plan_id: str,
+        request_id: str,
+        proposal: _TierJointStoreProposal,
+        selected: tuple[OffloadKey, ...],
+        applied: tuple[OffloadKey, ...],
+        stored: tuple[OffloadKey, ...],
+        success: bool,
+        reason: str,
+    ) -> None:
+        accepted = self._tier_joint_selected_prefix(proposal)
+        rejected_blocks = len(proposal.incoming_keys) - len(accepted)
+        expected_groups = max(1, int(self._coordinator.expected_kv_groups))
+        fields: dict[str, Any] = {
+            "candidate_identity": TIER_JOINT_CHAIN_SURVIVAL_IDENTITY,
+            "plan_id": plan_id,
+            "request_id": request_id,
+            "fallback": proposal.plan is None,
+            "reason": reason,
+            "success": success,
+            "accepted_blocks": len(accepted),
+            "rejected_blocks": rejected_blocks,
+            "admitted_group_count": len(accepted) // expected_groups,
+            "dropped_group_count": rejected_blocks // expected_groups,
+            "selected_blocks": len(selected),
+            "applied_blocks": len(applied),
+            "stored_blocks": len(stored),
+        }
+        if getattr(self._metrics, "mode", "summary") == "diagnostic":
+            fields.update(
+                {
+                    "selected_key_ids": [_key_id(key) for key in selected],
+                    "applied_key_ids": [_key_id(key) for key in applied],
+                    "stored_key_ids": [_key_id(key) for key in stored],
+                }
+            )
+        self._metrics.record("tier_joint_store_plan_closed", **fields)
+
+    def _prepare_tier_exchange_store(
+        self,
+        *,
+        plan: TierExchangePlan,
+        key_list: list[OffloadKey],
+        req_context: ReqContext,
+    ) -> PrepareStoreOutput | None:
+        if plan.demote_pending_keys:
+            self._coordinator.request_tier_exchange_backing(
+                plan.demote_pending_keys,
+                req_id=req_context.req_id,
+            )
+        staged = bool(plan.victim_keys)
+        if staged:
+            self._policy.stage_tier_exchange_plan_once(plan)
+        try:
+            result = super().prepare_store(key_list, req_context)
+        finally:
+            if staged:
+                self._policy.discard_tier_exchange_plan()
+
+        actual_evicted = tuple(result.evicted_keys) if result is not None else ()
+        applied = result is not None and actual_evicted == plan.victim_keys
+        expected_groups = int(self._coordinator.expected_kv_groups)
+        self._metrics.record(
+            "tier_exchange_store",
+            candidate_identity=TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
+            request_id=req_context.req_id,
+            success=bool(applied),
+            keep_cpu_groups=plan.accepted_group_count,
+            drop_incoming_groups=plan.drop_incoming_group_count,
+            drop_resident_groups=(
+                plan.drop_resident_group_count if applied else 0
+            ),
+            demote_pending_groups=plan.demote_pending_group_count,
+            demote_applied_groups=(
+                plan.demote_applied_group_count if applied else 0
+            ),
+            stored_groups=(
+                len(result.keys_to_store) // expected_groups
+                if result is not None
+                else 0
+            ),
+        )
+        return result
 
     def prepare_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -343,6 +837,26 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 ),
                 batched=True,
             )
+        tier_exchange_plan: TierExchangePlan | None = None
+        tier_joint_proposal: _TierJointStoreProposal | None = None
+        tier_joint_plan_id: str | None = None
+        if self._tier_exchange_enabled():
+            tier_exchange_plan = self._plan_tier_exchange_store(key_list)
+            accepted_keys = set(tier_exchange_plan.accepted_keys)
+            key_list = [key for key in key_list if key in accepted_keys]
+        elif getattr(self, "_policy_mode", None) == "chain" and isinstance(
+            self._policy, SAVERAdvisoryCachePolicy
+        ):
+            tier_joint_proposal = self._plan_tier_joint_store(key_list)
+            tier_joint_plan_id = self._next_tier_joint_plan_id()
+            self._record_tier_joint_plan(
+                plan_id=tier_joint_plan_id,
+                request_id=req_context.req_id,
+                proposal=tier_joint_proposal,
+            )
+        if tier_joint_proposal is not None and tier_joint_proposal.plan is not None:
+            accepted_keys = set(tier_joint_proposal.plan.accepted_keys)
+            key_list = [key for key in key_list if key in accepted_keys]
         for (accepted, reason, target_tier, backing_tier), count in (
             admission_batches.items()
         ):
@@ -383,7 +897,89 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             self._backing_burst_ewma * 0.75,
             self._recent_store_blocks * 0.5,
         )
-        return super().prepare_store(key_list, req_context)
+        if tier_exchange_plan is not None:
+            return self._prepare_tier_exchange_store(
+                plan=tier_exchange_plan,
+                key_list=key_list,
+                req_context=req_context,
+            )
+        if tier_joint_proposal is None:
+            return super().prepare_store(key_list, req_context)
+        assert tier_joint_plan_id is not None
+        tier_joint_plan = tier_joint_proposal.plan
+        expected_store_keys = [
+            key for key in key_list if self._policy.get(key) is None
+        ]
+        staged_tier_joint = bool(
+            tier_joint_plan is not None and tier_joint_plan.victim_keys
+        )
+        if staged_tier_joint:
+            assert isinstance(self._policy, SAVERAdvisoryCachePolicy)
+            assert tier_joint_plan is not None
+            self._policy.stage_tier_joint_plan_once(
+                tier_joint_plan,
+                request_id=req_context.req_id,
+            )
+        try:
+            result = super().prepare_store(key_list, req_context)
+        except Exception as exc:
+            self._record_tier_joint_plan_closed(
+                plan_id=tier_joint_plan_id,
+                request_id=req_context.req_id,
+                proposal=tier_joint_proposal,
+                selected=(
+                    tier_joint_plan.victim_keys
+                    if tier_joint_plan is not None
+                    else ()
+                ),
+                applied=(),
+                stored=(),
+                success=False,
+                reason=f"upstream_exception:{type(exc).__name__}",
+            )
+            raise
+        finally:
+            if staged_tier_joint:
+                assert isinstance(self._policy, SAVERAdvisoryCachePolicy)
+                self._policy.discard_tier_joint_plan()
+        if tier_joint_plan is None:
+            fallback_applied = tuple(result.evicted_keys) if result is not None else ()
+            fallback_stored = tuple(result.keys_to_store) if result is not None else ()
+            self._record_tier_joint_plan_closed(
+                plan_id=tier_joint_plan_id,
+                request_id=req_context.req_id,
+                proposal=tier_joint_proposal,
+                selected=fallback_applied,
+                applied=fallback_applied,
+                stored=fallback_stored,
+                success=result is not None,
+                reason=(
+                    "fallback_applied"
+                    if result is not None
+                    else "fallback_deferred"
+                ),
+            )
+            return result
+        actual_evicted = tuple(result.evicted_keys) if result is not None else ()
+        actual_stored = tuple(result.keys_to_store) if result is not None else ()
+        success = bool(
+            result is not None
+            and list(result.keys_to_store) == expected_store_keys
+            and actual_evicted == tier_joint_plan.victim_keys
+        )
+        self._record_tier_joint_plan_closed(
+            plan_id=tier_joint_plan_id,
+            request_id=req_context.req_id,
+            proposal=tier_joint_proposal,
+            selected=tier_joint_plan.victim_keys,
+            applied=actual_evicted,
+            stored=actual_stored,
+            success=success,
+            reason=("applied" if success else "upstream_plan_mismatch"),
+        )
+        if result is not None and not success:
+            raise RuntimeError("upstream did not apply the tier-joint plan")
+        return result
 
     def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
         super().touch(keys, req_context)

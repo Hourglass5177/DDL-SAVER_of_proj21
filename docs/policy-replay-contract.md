@@ -524,9 +524,17 @@ evidence = (fast_recalled + slow_recalled / 4)
 takeover = evidence >= 1 / 64
 ```
 
-分母为0、证据不足、低压力或需要多victim且不存在单块足量候选时硬LRU。未完成、失败或abort chain
-不发布接管证据。该门只消费过去已完成反馈，不能读取phase、scenario、tenant、future reuse或oracle；
-状态为固定常数，选择仍只扫描当前64物理块窗口。
+分母为0、证据不足、低压力，或当前64物理块窗口内的完整逻辑groups累计仍不能释放所需单位时硬
+LRU。证据允许接管后按固定rank累计多个完整groups；未完成、失败或abort chain不发布接管证据。
+该门只消费过去已完成反馈，不能读取phase、scenario、tenant、future reuse或oracle；状态为固定
+常数，选择仍只扫描当前64物理块窗口。
+
+该候选的replay adapter与production `chain` mode必须共同调用
+`src.saver.engine.chain_survival.EvidenceGatedChainSurvivalEngine`，production不得反向依赖
+`experiments/`。replay的logical release unit可为冻结trace字节单位，production则为物理key数；两侧
+都只把完整KV group合并为一个logical candidate，并在同一短事件流上得到相同victim、reason和状态
+摘要。production只有terminal selected→applied closure登记Ghost，只有完整ready/load反馈进入clean
+finish提交；proposal、lookup、catalog或策略事件本身不构成反馈。
 
 逻辑evaluation只可给出`logical_replay_candidate_eligible`；没有原生snapshot、内容身份和
 physical completion闭环时，`native_candidate_eligible`与comparison中的

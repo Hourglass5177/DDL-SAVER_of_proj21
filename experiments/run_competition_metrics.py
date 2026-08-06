@@ -42,6 +42,7 @@ from src.runtime.adaptive_metrics import (
     _policy_events_by_phase,
     _system_overhead,
     _trace_request_match,
+    build_native_physical_prefix_reuse,
 )
 from src.runtime.artifacts import (
     load_jsonl_objects,
@@ -49,6 +50,7 @@ from src.runtime.artifacts import (
     write_sha256_manifest as _write_sha256_manifest,
 )
 from src.runtime.adaptive_trace import (
+    POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION,
     SCENARIOS,
     TRACE_SCHEMA_VERSION_V2,
     TRACE_SCHEMA_VERSION_V3,
@@ -58,6 +60,7 @@ from src.runtime.adaptive_trace import (
     validate_formal_mixed_trace,
     validate_formal_v3_manifest_contract,
     verify_formal_token_lcp,
+    verify_canonical_token_lcp,
     validate_versioned_arrival_manifest,
     write_trace_bundle,
 )
@@ -81,6 +84,8 @@ from src.runtime.saver_bench import (
     _start_server,
     _terminate_owned_server,
 )
+from src.saver.engine.tier_exchange import TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY
+from src.saver.engine.tier_joint import TIER_JOINT_CHAIN_SURVIVAL_IDENTITY
 
 
 EXACT_TRACE_REPLAY_SCHEMA_VERSION = "saver.exact-trace-replay.v3"
@@ -220,7 +225,11 @@ def _prepare_trace(args: argparse.Namespace, root: Path) -> tuple[Path, dict[str
             raise RuntimeError(
                 f"trace has {len(requests)} requests, expected {args.num_prompts}"
             )
-        incompatible = [
+        canonical = (
+            manifest.get("schema_version")
+            == POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION
+        )
+        incompatible = [] if canonical else [
             str(request.get("request_id"))
             for request in requests
             if int(request.get("prompt_tokens", -1)) != args.context_len
@@ -238,7 +247,23 @@ def _prepare_trace(args: argparse.Namespace, root: Path) -> tuple[Path, dict[str
                 "trace request lengths do not match the formal configuration: "
                 + ", ".join(incompatible[:5])
             )
-        if manifest.get("trace_schema_version") in {
+        if canonical:
+            from transformers import AutoTokenizer
+
+            tokenizer = AutoTokenizer.from_pretrained(
+                args.model_path,
+                trust_remote_code=True,
+                local_files_only=True,
+            )
+            args._trace_token_lcp_verification = verify_canonical_token_lcp(
+                requests,
+                manifest,
+                tokenizer,
+            )
+            args.context_len = max(int(row["prompt_tokens"]) for row in requests)
+            args.suffix_len = max(int(row["suffix_tokens"]) for row in requests)
+            args.output_len = max(int(row["output_tokens"]) for row in requests)
+        elif manifest.get("trace_schema_version") in {
             TRACE_SCHEMA_VERSION_V2,
             TRACE_SCHEMA_VERSION_V3,
         }:
@@ -294,6 +319,16 @@ def _validate_trace_contract(
     manifest: dict[str, Any],
 ) -> None:
     """Enforce the workload contract before a formal benchmark can start."""
+    if (
+        manifest.get("schema_version")
+        == POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION
+    ):
+        verification = getattr(args, "_trace_token_lcp_verification", None) or {}
+        if verification.get("verified") is not True:
+            raise RuntimeError(
+                "canonical workload lacks runtime tokenizer-backed LCP verification"
+            )
+        return
     if manifest.get("workload_scenario") != args.workload_scenario:
         raise RuntimeError(
             "trace workload scenario does not match --workload-scenario: "
@@ -1868,6 +1903,8 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
             args.context_len + args.output_len + args.context_margin,
         ),
         gpu_memory_utilization=args.gpu_memory_utilization,
+        workload_gpu_blocks=getattr(args, "workload_gpu_blocks", None),
+        num_gpu_blocks_override=getattr(args, "workload_gpu_blocks", None),
         max_num_seqs=args.max_num_seqs,
         connector_mode=mode,
         lmcache_cpu_gb=args.cpu_gb,
@@ -1924,6 +1961,10 @@ def _server_args(args: argparse.Namespace, mode: str, run_dir: Path, port: int):
             and (
                 bool(getattr(args, "saver_promotion_shadow", False))
                 or bool(getattr(args, "saver_ghost_clock_ab", False))
+                or (
+                    getattr(args, "_trace_manifest", {}).get("schema_version")
+                    == POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION
+                )
             )
             else None
         ),
@@ -2559,6 +2600,16 @@ def _run_goodput_point(
             saver=saver,
             lmcache=lmcache,
         )
+        physical_prefix_reuse = None
+        if (
+            getattr(args, "_trace_manifest", {}).get("schema_version")
+            == POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION
+        ):
+            physical_prefix_reuse = build_native_physical_prefix_reuse(
+                raw,
+                getattr(args, "_trace_requests", []),
+                saver if mode == "saver-offload" else {},
+            )
         completed = int(raw.get("completed", 0) or 0)
         failed = int(raw.get("failed", args.num_prompts - completed) or 0)
         throughput = float(raw.get("request_throughput", 0.0) or 0.0)
@@ -2720,6 +2771,7 @@ def _run_goodput_point(
             "promotion_shadow": promotion_shadow,
             "ghost_clock_ab_evidence": ghost_clock_ab_evidence,
             "saver_physical_reuse": saver_reuse,
+            "physical_prefix_reuse": physical_prefix_reuse,
             "lmcache": lmcache,
             "trace": {
                 "path": str(getattr(args, "_trace_path", "")),
@@ -2869,6 +2921,7 @@ def _saver_policy_identity(args: argparse.Namespace, mode: str) -> dict[str, Any
         return {
             "connector_mode": mode,
             "policy_mode": None,
+            "strategy_identity": None,
             "ablation": None,
             "ghost_clock_mode": None,
             "ghost_clock_ab": False,
@@ -2879,8 +2932,8 @@ def _saver_policy_identity(args: argparse.Namespace, mode: str) -> dict[str, Any
         or getattr(args, "saver_policy_mode", None)
         or "saver"
     )
-    if requested_policy_mode not in {"saver", "pace", "lru"}:
-        raise ValueError("SAVER policy mode must be saver, pace, or lru")
+    if requested_policy_mode not in {"saver", "pace", "lru", "chain"}:
+        raise ValueError("SAVER policy mode must be saver, pace, lru, or chain")
     inferred_policy_mode = (
         "lru" if ablation == "no_ghost_ftrl" else requested_policy_mode
     )
@@ -2921,6 +2974,20 @@ def _saver_policy_identity(args: argparse.Namespace, mode: str) -> dict[str, Any
     return {
         "connector_mode": mode,
         "policy_mode": inferred_policy_mode,
+        "strategy_identity": (
+            (
+                TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY
+                if (
+                    float(getattr(args, "ssd_gb", 0.0)) > 0.0
+                    and getattr(args, "saver_store_admission_mode", "adaptive")
+                    == "adaptive"
+                    and getattr(args, "saver_persistence_mode", "run") == "run"
+                )
+                else TIER_JOINT_CHAIN_SURVIVAL_IDENTITY
+            )
+            if inferred_policy_mode == "chain"
+            else None
+        ),
         "ablation": ablation,
         "ghost_clock_mode": ghost_clock_mode,
         "ghost_clock_ab": ghost_clock_ab,
@@ -4576,11 +4643,12 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--saver-policy-mode",
-        choices=["saver", "pace", "lru"],
+        choices=["saver", "pace", "lru", "chain"],
         default=None,
         help=(
             "explicit SAVER replacement selector persisted in every point; "
-            "pace selects Ghost-PACE without an ablation"
+            "chain selects second-touch CPU/SSD staging and exact reclaim in "
+            "run+adaptive SSD configurations"
         ),
     )
     parser.add_argument(
@@ -4606,6 +4674,15 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--context-margin", type=int, default=256)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.40)
+    parser.add_argument(
+        "--workload-gpu-blocks",
+        type=int,
+        default=None,
+        help=(
+            "fix vLLM's physical GPU KV block count via its public "
+            "--num-gpu-blocks-override option"
+        ),
+    )
     parser.add_argument("--max-num-seqs", type=int, default=16)
     parser.add_argument("--max-concurrency", type=int, default=16)
     parser.add_argument("--cpu-gb", type=float, default=0.25)

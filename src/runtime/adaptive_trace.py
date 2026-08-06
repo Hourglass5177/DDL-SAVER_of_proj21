@@ -18,6 +18,7 @@ TRACE_SCHEMA_VERSION_V2 = "saver.adaptive-trace.v2"
 MANIFEST_SCHEMA_VERSION_V2 = "saver.adaptive-trace-manifest.v2"
 TRACE_SCHEMA_VERSION_V3 = "saver.adaptive-trace.v3"
 MANIFEST_SCHEMA_VERSION_V3 = "saver.adaptive-trace-manifest.v3"
+POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION = "saver.policy-workload-canonical.v1"
 SUPPORTED_TRACE_SCHEMA_VERSIONS = (
     TRACE_SCHEMA_VERSION,
     TRACE_SCHEMA_VERSION_V2,
@@ -3774,6 +3775,95 @@ def load_trace(path: Path, manifest_path: Path | None = None) -> tuple[list[dict
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     manifest_schema = manifest.get("schema_version")
     trace_schema = manifest.get("trace_schema_version")
+    if manifest_schema == POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION:
+        if trace_schema != POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION:
+            raise ValueError("canonical workload manifest/request schemas disagree")
+        actual = hashlib.sha256(payload).hexdigest()
+        if manifest.get("trace_sha256") != actual:
+            raise ValueError("canonical workload does not match its manifest SHA256")
+        if int(manifest.get("request_count", -1)) != len(requests):
+            raise ValueError("canonical workload request count disagrees with manifest")
+        request_ids = [request.get("request_id") for request in requests]
+        if request_ids != manifest.get("request_order"):
+            raise ValueError("canonical workload request order disagrees with manifest")
+        if any(not isinstance(value, str) or not value for value in request_ids):
+            raise ValueError("canonical workload request IDs must be non-empty")
+        if len(request_ids) != len(set(request_ids)):
+            raise ValueError("canonical workload request IDs must be unique")
+        try:
+            request_rate = float(manifest["arrival_process"]["request_rate"])
+            block_tokens = int(manifest["block_tokens"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("canonical workload geometry is invalid") from exc
+        if not math.isfinite(request_rate) or request_rate <= 0 or block_tokens <= 0:
+            raise ValueError("canonical workload geometry is invalid")
+        required = {
+            "schema_version",
+            "request_id",
+            "arrival_offset_ms",
+            "prompt",
+            "prompt_tokens",
+            "prefix_tokens",
+            "suffix_tokens",
+            "output_tokens",
+            "block_tokens",
+            "namespace",
+            "resource_pool",
+            "phase",
+            "scenario",
+            "tenant_id",
+            "session_id",
+            "model_route",
+            "prefix_group",
+            "expected_reuse_class",
+            "eligible_reuse_tokens",
+            "reuse_source_request_id",
+            "validation_group",
+            "validation_role",
+            "analysis_metadata",
+        }
+        seen_ids: set[str] = set()
+        for index, request in enumerate(requests):
+            if not required.issubset(request):
+                raise ValueError("canonical workload request fields are incomplete")
+            try:
+                arrival_offset_ms = float(request["arrival_offset_ms"])
+                prompt_tokens = int(request["prompt_tokens"])
+                prefix_tokens = int(request["prefix_tokens"])
+                suffix_tokens = int(request["suffix_tokens"])
+                output_tokens = int(request["output_tokens"])
+                eligible_tokens = int(request["eligible_reuse_tokens"])
+                row_block_tokens = int(request["block_tokens"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("canonical workload request geometry is invalid") from exc
+            expected_offset = index * 1000.0 / request_rate
+            if (
+                request.get("schema_version")
+                != POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION
+                or not isinstance(request.get("prompt"), str)
+                or not request["prompt"]
+                or not math.isfinite(arrival_offset_ms)
+                or not math.isclose(arrival_offset_ms, expected_offset)
+                or prompt_tokens <= 0
+                or prefix_tokens <= 0
+                or suffix_tokens <= 0
+                or prefix_tokens + suffix_tokens != prompt_tokens
+                or prompt_tokens % block_tokens
+                or output_tokens <= 0
+                or row_block_tokens != block_tokens
+                or eligible_tokens < 0
+                or eligible_tokens > prompt_tokens
+                or request.get("expected_reuse_class")
+                not in {"cold", "shared_prefix"}
+                or request.get("validation_role")
+                not in {"first_observation", "repeat_observation"}
+            ):
+                raise ValueError("canonical workload request geometry is invalid")
+            source_id = request.get("reuse_source_request_id")
+            if not isinstance(source_id, str) or (source_id and source_id not in seen_ids):
+                raise ValueError("canonical workload reuse source must precede request")
+            seen_ids.add(str(request["request_id"]))
+        return requests, manifest
     if manifest_schema not in SUPPORTED_MANIFEST_SCHEMA_VERSIONS:
         raise ValueError("unsupported adaptive trace manifest schema")
     if trace_schema not in SUPPORTED_TRACE_SCHEMA_VERSIONS:
@@ -3845,6 +3935,55 @@ def load_trace(path: Path, manifest_path: Path | None = None) -> tuple[list[dict
         if manifest.get("coverage") != coverage:
             raise ValueError("formal trace coverage disagrees with its manifest")
     return requests, manifest
+
+
+def verify_canonical_token_lcp(
+    requests: list[dict[str, Any]],
+    manifest: dict[str, Any],
+    tokenizer: TokenizerLike,
+) -> dict[str, Any]:
+    """Recompute canonical prompt lengths and recorded prior-request LCPs."""
+    if manifest.get("schema_version") != POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION:
+        raise ValueError("token-LCP verification requires a canonical workload")
+    if manifest.get("tokenizer") != _tokenizer_identity(tokenizer):
+        raise ValueError("canonical workload tokenizer disagrees with runtime tokenizer")
+    token_ids_by_request: dict[str, list[int]] = {}
+    shared_requests = 0
+    for request in requests:
+        request_id = str(request["request_id"])
+        token_ids = _token_ids(tokenizer, str(request["prompt"]))
+        if len(token_ids) != int(request["prompt_tokens"]):
+            raise ValueError(
+                f"canonical prompt token count disagrees with tokenizer: {request_id}"
+            )
+        source_id = str(request.get("reuse_source_request_id") or "")
+        recorded_lcp = int(request.get("eligible_reuse_tokens", 0) or 0)
+        if source_id:
+            source_ids = token_ids_by_request.get(source_id)
+            if source_ids is None:
+                raise ValueError("canonical LCP source does not precede its request")
+            actual_lcp = 0
+            for left, right in zip(source_ids, token_ids):
+                if left != right:
+                    break
+                actual_lcp += 1
+            if actual_lcp != recorded_lcp or recorded_lcp <= 0:
+                raise ValueError(
+                    f"canonical parent-prefix LCP disagrees with tokenizer: {request_id}"
+                )
+            shared_requests += 1
+        elif recorded_lcp != 0:
+            raise ValueError("canonical cold request declares reusable tokens")
+        token_ids_by_request[request_id] = token_ids
+    return {
+        "verified": True,
+        "eligible_reuse_verified": True,
+        "prefix_lineage_verified": True,
+        "request_count": len(requests),
+        "shared_prefix_request_count": shared_requests,
+        "source": "runtime tokenizer recomputation",
+        "tokenizer": _tokenizer_identity(tokenizer),
+    }
 
 
 # Generic names for new callers; legacy aliases remain import-compatible.

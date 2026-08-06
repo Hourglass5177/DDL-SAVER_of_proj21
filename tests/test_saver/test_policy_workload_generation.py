@@ -13,11 +13,21 @@ from experiments.workload_generation.contracts import (
     WorkloadPointSpec,
 )
 from experiments.workload_generation.materialize import (
+    build_canonical_manifest,
     build_manifest,
     materialize_canonical_rows,
     materialize_lookup_rows,
+    write_canonical_bundle,
 )
-from experiments.workload_generation.scenarios import build_policy_workload_suite
+from experiments.workload_generation.scenarios import (
+    build_policy_workload_suite,
+    build_tier_aware_native_point,
+    build_tier_weighted_native_point,
+)
+from experiments.workload_generation.tier_pressure import (
+    audit_two_tier_lru_pressure,
+    estimate_two_class_service_demand,
+)
 
 
 def _point(point_id: str) -> WorkloadPointSpec:
@@ -91,6 +101,83 @@ def test_calibration_has_prefix_headroom_and_dense_feedback():
     ]["continuous_prefix_hit_rate_pp"] >= 5.0
 
 
+def test_native_tier_pressure_point_exceeds_both_tiers_before_recall():
+    point = build_tier_aware_native_point()
+    rows = materialize_lookup_rows(point)
+    canonical = materialize_canonical_rows(
+        point,
+        _CharacterTokenizer(),
+        request_rate=3.0,
+    )
+    audit = audit_two_tier_lru_pressure(
+        rows,
+        gpu_capacity_blocks=727,
+        cpu_capacity_blocks=455,
+    )
+
+    assert len(rows) == 48
+    assert {row["prompt_tokens"] for row in rows} == {3904}
+    assert {row["prompt_tokens"] for row in canonical} == {3904}
+    assert {row["prefix_tokens"] for row in canonical} == {3840}
+    assert 3840 <= canonical[5]["eligible_reuse_tokens"] < 3904
+    assert canonical[-1]["arrival_offset_ms"] == pytest.approx(47000 / 3)
+    assert audit["input"] == {
+        "request_count": 48,
+        "gpu_capacity_blocks": 727,
+        "cpu_capacity_blocks": 455,
+        "combined_capacity_blocks": 1182,
+        "max_request_blocks": 244,
+    }
+    assert audit["shared_working_set_blocks_by_phase"] == {
+        "learn": 1200,
+        "shift": 1200,
+        "recall": 1200,
+    }
+    assert audit["gates"]["go"] is True
+    assert audit["pre_recall"]["cpu_eviction_blocks"] >= 64
+    assert audit["pre_recall"]["ghost_recall_blocks"] > 0
+
+
+def test_native_tier_weighted_point_preserves_pressure_and_service_proxy():
+    point = build_tier_weighted_native_point()
+    rows = materialize_lookup_rows(point)
+    audit = audit_two_tier_lru_pressure(
+        rows,
+        gpu_capacity_blocks=727,
+        cpu_capacity_blocks=455,
+    )
+    service = estimate_two_class_service_demand(
+        audit,
+        gpu_local_seconds=0.150,
+        non_gpu_local_seconds=0.550,
+        offered_rps=3.0,
+        capacity_multiplier=1.1,
+    )
+
+    assert len(rows) == 48
+    assert {row["prompt_tokens"] for row in rows} == {3904}
+    assert audit["shared_working_set_blocks_by_phase"] == {
+        "learn": 1200,
+        "shift": 1200,
+        "recall": 1200,
+    }
+    assert audit["pre_recall"] == {
+        "cpu_eviction_blocks": 1826,
+        "ghost_recall_blocks": 480,
+        "ghost_recall_per_cpu_eviction": pytest.approx(480 / 1826),
+        "first_ghost_recall_request_index": 14,
+    }
+    assert audit["request_mix"] == {
+        "gpu_local_prefix_requests": 30,
+        "non_gpu_local_prefix_requests": 18,
+        "non_gpu_local_fraction": 0.375,
+    }
+    assert audit["gates"]["go"] is True
+    assert service["weighted_service_seconds"] == pytest.approx(0.300)
+    assert service["projected_capacity_rps"] == pytest.approx(10 / 3)
+    assert service["screen_passed"] is True
+
+
 def test_quality_rejects_trace_manifest_drift():
     point = _point("low-stable-long-prefix")
     rows = materialize_lookup_rows(point)
@@ -160,3 +247,59 @@ def test_canonical_materializer_preserves_parent_prefix():
     assert rows[1]["prompt_tokens"] == 10
     assert rows[1]["prompt"].startswith(rows[0]["prompt"][:4])
     assert rows[0]["analysis_metadata"]["phase"] == "learn"
+
+
+def test_canonical_materializer_uses_request_order_for_fixed_rate(tmp_path):
+    point = WorkloadPointSpec(
+        point_id="canonical-rate",
+        role="adaptability",
+        block_tokens=2,
+        nodes=(
+            ContentNode("root", None, 2),
+            ContentNode("child", "root", 2),
+        ),
+        requests=(
+            RequestSpec("first", 0.0, "root", 1, 2, "learn", "micro"),
+            RequestSpec("second", 1.0, "child", 1, 2, "recall", "micro"),
+            RequestSpec("third", 99.0, "root", 1, 2, "recall", "micro"),
+        ),
+        resource_pool=ResourcePoolSpec("micro-pool", 16, ("model-a",)),
+        description="canonical rate",
+    )
+    tokenizer = _CharacterTokenizer()
+
+    rows = materialize_canonical_rows(point, tokenizer, request_rate=3.0)
+    manifest = build_canonical_manifest(
+        point,
+        rows,
+        tokenizer,
+        request_rate=3.0,
+    )
+    trace_path, manifest_path, written = write_canonical_bundle(
+        point,
+        tmp_path,
+        tokenizer,
+        request_rate=3.0,
+    )
+
+    assert [row["arrival_offset_ms"] for row in rows] == pytest.approx(
+        [0.0, 1000.0 / 3.0, 2000.0 / 3.0]
+    )
+    assert rows[1]["prompt_tokens"] == len(tokenizer.encode(rows[1]["prompt"]))
+    source = next(row for row in rows if row["request_id"] == "first")
+    child = next(row for row in rows if row["request_id"] == "second")
+    source_ids = tokenizer.encode(source["prompt"])
+    child_ids = tokenizer.encode(child["prompt"])
+    actual_lcp = next(
+        (
+            index
+            for index, (left, right) in enumerate(zip(source_ids, child_ids))
+            if left != right
+        ),
+        min(len(source_ids), len(child_ids)),
+    )
+    assert child["eligible_reuse_tokens"] == actual_lcp
+    assert manifest["trace_schema_version"] == "saver.policy-workload-canonical.v1"
+    assert written == manifest
+    assert trace_path.name == "requests.jsonl"
+    assert manifest_path.name == "manifest.json"

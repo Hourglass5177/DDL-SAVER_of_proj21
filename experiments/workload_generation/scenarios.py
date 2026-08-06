@@ -119,6 +119,71 @@ def _abrupt_recall() -> WorkloadPointSpec:
     )
 
 
+def build_tier_aware_native_point() -> WorkloadPointSpec:
+    """Native-only recall point whose hot set exceeds GPU and CPU together."""
+
+    point_id = "native-tier-pressure-recall"
+    learn = tuple(f"tenant-{index}-{label}" for index, label in enumerate("abcde"))
+    shift = tuple(f"tenant-{index}-{label}" for index, label in enumerate("fghij"))
+    nodes = _flat_nodes((*learn, *shift), 240)
+    sequence: list[tuple[str, str, str, str]] = []
+    for phase, leaves in (("learn", learn), ("shift", shift), ("recall", learn)):
+        for index in range(16):
+            leaf = leaves[index % len(leaves)]
+            tenant = "-".join(leaf.split("-", 2)[:2])
+            sequence.append((leaf, phase, tenant, "model-a"))
+    point = WorkloadPointSpec(
+        point_id,
+        "adaptability",
+        BLOCK_TOKENS,
+        nodes,
+        _requests_for_sequence(point_id, "native_tier_pressure", sequence),
+        _pool(point_id, 455, "model-a"),
+        (
+            "Five 240-block prefixes per phase force replacement across a "
+            "727-block GPU APC and 455-block CPU primary without changing "
+            "the 3904-token request geometry."
+        ),
+    )
+    point.validate()
+    return point
+
+
+def build_tier_weighted_native_point() -> WorkloadPointSpec:
+    """Native-only tier-pressure point with GPU-local service headroom."""
+
+    point_id = "native-tier-weighted-recall"
+    learn = tuple(f"tenant-{index}-{label}" for index, label in enumerate("abcde"))
+    shift = tuple(f"tenant-{index}-{label}" for index, label in enumerate("fghij"))
+    nodes = _flat_nodes((*learn, *shift), 240)
+    # Six accesses to the primary hot prefix, four to the secondary hot
+    # prefix, and two to each cold prefix.  The order deliberately revisits
+    # the secondary prefix after it has left GPU so Ghost evidence exists
+    # before the phase shift, while 10/16 requests remain GPU-local.
+    order = (0, 0, 1, 1, 0, 0, 2, 2, 0, 0, 3, 3, 4, 4, 1, 1)
+    sequence: list[tuple[str, str, str, str]] = []
+    for phase, leaves in (("learn", learn), ("shift", shift), ("recall", learn)):
+        for leaf_index in order:
+            leaf = leaves[leaf_index]
+            tenant = "-".join(leaf.split("-", 2)[:2])
+            sequence.append((leaf, phase, tenant, "model-a"))
+    point = WorkloadPointSpec(
+        point_id,
+        "adaptability",
+        BLOCK_TOKENS,
+        nodes,
+        _requests_for_sequence(point_id, "native_tier_weighted", sequence),
+        _pool(point_id, 455, "model-a"),
+        (
+            "Weighted five-prefix recall keeps the 1,200-block shared set "
+            "above a 727-block GPU APC plus 455-block CPU primary while "
+            "retaining GPU-local requests at the fixed 3 RPS arrival."
+        ),
+    )
+    point.validate()
+    return point
+
+
 def _gradual_drift() -> WorkloadPointSpec:
     point_id = "gradual-drift"
     nodes = _flat_nodes(("drift-a", "drift-b", "drift-c", "drift-d"), 240)
@@ -294,4 +359,9 @@ def build_policy_workload_suite() -> WorkloadSuiteSpec:
     return suite
 
 
-__all__ = ["BLOCK_TOKENS", "build_policy_workload_suite"]
+__all__ = [
+    "BLOCK_TOKENS",
+    "build_policy_workload_suite",
+    "build_tier_aware_native_point",
+    "build_tier_weighted_native_point",
+]

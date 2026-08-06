@@ -15,6 +15,11 @@ from typing import Any
 
 from experiments.workload_generation.contracts import WORKLOAD_QUALITY_SCHEMA_VERSION
 from src.saver.scoring.pace_learner import PACE_LRU_BYPASS_PRESSURE
+from src.saver.engine.chain_survival import (
+    ChainSurvivalCandidate,
+    ChainSurvivalEvictionGroup,
+    EvidenceGatedChainSurvivalEngine,
+)
 
 from .contracts import ContractError, load_json, load_jsonl, write_json
 from .headroom_audit import (
@@ -418,7 +423,7 @@ class GhostChainSurvivalPolicy:
 
 
 class EvidenceGatedGhostChainSurvivalPolicy(GhostChainSurvivalPolicy):
-    """Let chain heat replace LRU only after causal Ghost evidence."""
+    """Replay adapter over the production evidence-gated chain core."""
 
     policy_id = EVIDENCE_GATED_CHAIN_SURVIVAL_POLICY_ID
     _FAST_ALPHA = 0.5
@@ -427,84 +432,161 @@ class EvidenceGatedGhostChainSurvivalPolicy(GhostChainSurvivalPolicy):
 
     def __init__(self, **kwargs: int) -> None:
         super().__init__(**kwargs)
-        self._fast_recalled_blocks = 0.0
-        self._fast_evicted_blocks = 0.0
-        self._slow_recalled_blocks = 0.0
-        self._slow_evicted_blocks = 0.0
-        self._takeover_decision_count = 0
-        self._evidence_bypass_decision_count = 0
+        self._shared_engine = EvidenceGatedChainSurvivalEngine(**kwargs)
+        self._shared_pending_access: PolicyAccessEvent | None = None
+        self._shared_latest_generation = 0
+        self._shared_candidates: dict[str, ResidentCandidate] = {}
 
     @property
     def policy_config(self) -> Mapping[str, Any]:
-        return MappingProxyType(
-            {
-                **dict(super().policy_config),
-                "algorithm": "ghost_evidence_gated_chain_survival_ewma",
-                "takeover_evidence": (
-                    "completed_ghost_recalled_physical_blocks_per_evicted_"
-                    "physical_blocks"
-                ),
-                "takeover_fast_alpha": self._FAST_ALPHA,
-                "takeover_slow_alpha": self._SLOW_ALPHA,
-                "takeover_evidence_threshold": self._MIN_RECALLS_PER_WINDOW,
-                "takeover_threshold_basis": "one_recall_per_64_block_window",
-            }
-        )
+        return MappingProxyType(dict(self._shared_engine.policy_config))
 
     @staticmethod
-    def _ewma(previous: float, sample: int, alpha: float) -> float:
-        return previous + alpha * (float(sample) - previous)
+    def _physical_keys(
+        content_id: str, group_indices: Sequence[int]
+    ) -> tuple[str, ...]:
+        return tuple(f"{content_id}:g{index}" for index in group_indices)
 
-    def _commit_takeover_evidence(self, chain: _PendingChain) -> None:
-        self._fast_recalled_blocks = self._ewma(
-            self._fast_recalled_blocks,
-            chain.ghost_recalled_physical_blocks,
-            self._FAST_ALPHA,
+    def on_access(self, event: PolicyAccessEvent) -> None:
+        generation = event.chain_generation
+        if generation is None:
+            raise ReplayError("chain-survival requires an opaque chain generation")
+        if self._shared_pending_access is not None:
+            raise ReplayError("chain-survival access feedback is not closed")
+        self._shared_engine.begin_chain(generation)
+        self._shared_engine.stage_access(
+            generation,
+            event.logical_content_id,
+            self._position(event),
+            len(event.expected_group_indices),
         )
-        self._fast_evicted_blocks = self._ewma(
-            self._fast_evicted_blocks,
-            chain.evicted_physical_blocks,
-            self._FAST_ALPHA,
-        )
-        self._slow_recalled_blocks = self._ewma(
-            self._slow_recalled_blocks,
-            chain.ghost_recalled_physical_blocks,
-            self._SLOW_ALPHA,
-        )
-        self._slow_evicted_blocks = self._ewma(
-            self._slow_evicted_blocks,
-            chain.evicted_physical_blocks,
-            self._SLOW_ALPHA,
+        self._shared_pending_access = event
+        self._shared_latest_generation = max(
+            self._shared_latest_generation, generation
         )
 
-    def _takeover_evidence(self) -> float:
-        recalled = self._fast_recalled_blocks + self._slow_recalled_blocks / 4.0
-        evicted = self._fast_evicted_blocks + self._slow_evicted_blocks / 4.0
-        return recalled / evicted if evicted > 0.0 else 0.0
+    def on_feedback(self, feedback: ReplayFeedback) -> None:
+        if feedback.action == "evict":
+            if not feedback.success:
+                return
+            groups: list[ChainSurvivalEvictionGroup] = []
+            applied: list[str] = []
+            for content_id in feedback.logical_content_ids:
+                candidate = self._shared_candidates.get(content_id)
+                group_indices = (
+                    candidate.expected_group_indices
+                    if candidate is not None
+                    else (
+                        self._shared_pending_access.expected_group_indices
+                        if self._shared_pending_access is not None
+                        else (0,)
+                    )
+                )
+                keys = self._physical_keys(content_id, group_indices)
+                groups.append(
+                    ChainSurvivalEvictionGroup(
+                        logical_content_id=content_id,
+                        physical_keys=keys,
+                        release_units=(
+                            candidate.logical_bytes if candidate is not None else 1
+                        ),
+                        expected_group_count=len(group_indices),
+                        group_indices=tuple(group_indices),
+                    )
+                )
+                applied.extend(keys)
+            generation = (
+                self._shared_pending_access.chain_generation
+                if self._shared_pending_access is not None
+                else self._shared_latest_generation or None
+            )
+            self._shared_engine.close_eviction_decision(
+                generation,
+                groups,
+                tuple(applied),
+            )
+            return
 
-    def _adaptive_takeover_allowed(self) -> bool:
-        return self._takeover_evidence() >= self._MIN_RECALLS_PER_WINDOW
+        pending = self._shared_pending_access
+        if pending is None:
+            raise ReplayError("chain-survival access feedback has no pending access")
+        if feedback.logical_content_ids != (pending.logical_content_id,):
+            raise ReplayError("chain-survival access feedback content does not match")
+        if feedback.success:
+            assert pending.chain_generation is not None
+            self._shared_engine.complete_access(
+                pending.chain_generation,
+                pending.logical_content_id,
+                reused=feedback.action == "hit",
+            )
+        self._shared_pending_access = None
 
-    def _record_takeover_decision(self, *, active: bool) -> None:
-        if active:
-            self._takeover_decision_count += 1
+    def finish_chain(
+        self,
+        generation: int,
+        *,
+        event_seq: int,
+        commit_allowed: bool,
+    ) -> None:
+        del event_seq
+        if self._shared_pending_access is not None and (
+            self._shared_pending_access.chain_generation == generation
+        ):
+            raise ReplayError("chain-survival chain ended before access feedback")
+        self._shared_engine.finish_chain(
+            generation,
+            commit_allowed=commit_allowed,
+        )
+        self._shared_latest_generation = max(
+            self._shared_latest_generation, generation
+        )
+
+    def select_victims(self, context: EvictionContext) -> VictimDecision:
+        if context.pressure_snapshot is not None:
+            pressure = context.pressure_snapshot.cpu_pressure
         else:
-            self._evidence_bypass_decision_count += 1
+            pressure = (
+                sum(candidate.logical_bytes for candidate in context.candidates)
+                / context.capacity_bytes
+            )
+        self._shared_candidates = {
+            candidate.logical_content_id: candidate
+            for candidate in context.candidates
+        }
+        candidates = tuple(
+            ChainSurvivalCandidate(
+                logical_content_id=candidate.logical_content_id,
+                physical_keys=self._physical_keys(
+                    candidate.logical_content_id,
+                    candidate.expected_group_indices,
+                ),
+                release_units=candidate.logical_bytes,
+                expected_group_count=len(candidate.expected_group_indices),
+                group_indices=candidate.expected_group_indices,
+            )
+            for candidate in context.candidates
+        )
+        generation = (
+            self._shared_pending_access.chain_generation
+            if self._shared_pending_access is not None
+            else self._shared_latest_generation or None
+        )
+        decision = self._shared_engine.select_victims(
+            candidates,
+            required_free_units=context.required_free_bytes,
+            pressure=pressure,
+            generation=generation,
+        )
+        if decision.lru_fallback:
+            selected = self._select_enough(
+                context.candidates, context.required_free_bytes
+            )
+        else:
+            selected = tuple(str(value) for value in decision.logical_content_ids)
+        return VictimDecision(selected, reason=decision.reason)
 
     def state_summary(self) -> dict[str, Any]:
-        summary = super().state_summary()
-        summary["takeover"] = {
-            "evidence": self._takeover_evidence(),
-            "threshold": self._MIN_RECALLS_PER_WINDOW,
-            "active": self._adaptive_takeover_allowed(),
-            "decision_count": self._takeover_decision_count,
-            "evidence_bypass_decision_count": self._evidence_bypass_decision_count,
-            "fast_recalled_physical_blocks": self._fast_recalled_blocks,
-            "fast_evicted_physical_blocks": self._fast_evicted_blocks,
-            "slow_recalled_physical_blocks": self._slow_recalled_blocks,
-            "slow_evicted_physical_blocks": self._slow_evicted_blocks,
-        }
-        return summary
+        return self._shared_engine.state_summary()
 
 
 @dataclass

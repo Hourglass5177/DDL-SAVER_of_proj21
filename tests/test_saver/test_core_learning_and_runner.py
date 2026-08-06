@@ -5255,6 +5255,7 @@ def test_runner_policy_identity_and_pair_request_ids_are_explicit_and_unique(
     assert _effective_policy_mode(saver_args.connector_mode, None) == "saver"
     assert _effective_policy_mode(lru_args.connector_mode, "no_ghost_ftrl") == "lru"
     assert _effective_policy_mode("saver-offload", None, "pace") == "pace"
+    assert _effective_policy_mode("saver-offload", None, "chain") == "chain"
     with pytest.raises(ValueError, match="does not accept ablation"):
         _effective_policy_mode("saver-offload", "no_admission", "pace")
     lru_config = _single_result_policy_config(lru_args)

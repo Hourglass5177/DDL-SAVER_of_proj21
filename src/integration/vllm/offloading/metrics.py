@@ -846,6 +846,517 @@ def _external_gpu_source_attribution(
     }
 
 
+def _chain_eviction_funnel(
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Summarize diagnostic chain proposals and their exact application."""
+
+    decisions = [
+        event
+        for event in events
+        if event.get("event") == "policy_eviction_decision"
+        and event.get("policy_mode") == "chain"
+    ]
+    unavailable = {
+        "available": False,
+        "decision_count": None,
+        "fallback_count": None,
+        "fallback_reasons": None,
+        "chain_proposal_count": None,
+        "non_lru_proposal_count": None,
+        "terminal_success_count": None,
+        "takeover_applied_decision_count": None,
+        "takeover_applied_physical_key_count": None,
+    }
+    if not decisions:
+        return unavailable
+
+    def decision_id(event: dict[str, Any]) -> str | None:
+        value = event.get("decision_id")
+        return value if isinstance(value, str) and value else None
+
+    def key_ids(event: dict[str, Any], field: str) -> tuple[str, ...] | None:
+        values = event.get(field)
+        if not isinstance(values, list):
+            return None
+        normalized = tuple(values)
+        if any(not isinstance(value, str) or not value for value in normalized):
+            return None
+        return normalized
+
+    decisions_by_id: dict[str, dict[str, Any] | None] = {}
+    fallback_reasons: dict[str, int] = {}
+    chain_proposal_count = 0
+    non_lru_decision_ids: set[str] = set()
+    for event in decisions:
+        identifier = decision_id(event)
+        if identifier is not None:
+            decisions_by_id[identifier] = (
+                event if identifier not in decisions_by_id else None
+            )
+        fallback_applied = event.get("fallback_applied") is True
+        if fallback_applied:
+            reason = event.get("fallback_reason")
+            reason_text = reason if isinstance(reason, str) and reason else "unknown"
+            fallback_reasons[reason_text] = fallback_reasons.get(reason_text, 0) + 1
+
+        proposed = key_ids(event, "proposed_key_ids")
+        selected = key_ids(event, "selected_key_ids")
+        candidates = key_ids(event, "candidate_key_ids")
+        requested = event.get("requested_victim_keys")
+        has_proposal = proposed is not None and bool(proposed)
+        if has_proposal:
+            chain_proposal_count += 1
+        if (
+            identifier is not None
+            and has_proposal
+            and not fallback_applied
+            and selected == proposed
+            and candidates is not None
+            and isinstance(requested, int)
+            and not isinstance(requested, bool)
+            and requested > 0
+            and len(candidates) >= requested
+            and selected != candidates[:requested]
+        ):
+            non_lru_decision_ids.add(identifier)
+
+    closures_by_id: dict[str, dict[str, Any] | None] = {}
+    for event in events:
+        if (
+            event.get("event") != "policy_eviction_decision_closed"
+            or event.get("policy_mode") != "chain"
+        ):
+            continue
+        identifier = decision_id(event)
+        if identifier is not None:
+            closures_by_id[identifier] = (
+                event if identifier not in closures_by_id else None
+            )
+
+    terminal_success_count = 0
+    takeover_applied_decision_count = 0
+    takeover_applied_physical_key_count = 0
+    for identifier, event in decisions_by_id.items():
+        closure = closures_by_id.get(identifier)
+        if event is None or closure is None:
+            continue
+        decision_selected = key_ids(event, "selected_key_ids")
+        terminal_selected = key_ids(closure, "selected_key_ids")
+        applied = key_ids(closure, "applied_key_ids")
+        exact_success = (
+            closure.get("success") is True
+            and decision_selected is not None
+            and decision_selected == terminal_selected == applied
+        )
+        if not exact_success:
+            continue
+        terminal_success_count += 1
+        if identifier in non_lru_decision_ids:
+            takeover_applied_decision_count += 1
+            takeover_applied_physical_key_count += len(applied)
+
+    return {
+        "available": True,
+        "decision_count": len(decisions),
+        "fallback_count": sum(fallback_reasons.values()),
+        "fallback_reasons": fallback_reasons,
+        "chain_proposal_count": chain_proposal_count,
+        "non_lru_proposal_count": len(non_lru_decision_ids),
+        "terminal_success_count": terminal_success_count,
+        "takeover_applied_decision_count": takeover_applied_decision_count,
+        "takeover_applied_physical_key_count": (
+            takeover_applied_physical_key_count
+        ),
+    }
+
+
+def _tier_joint_store_funnel(
+    events: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Close TierJoint store proposals against their allocator result.
+
+    Counts come only from the producer's physical-block/group fields.  The
+    reducer does not reconstruct groups from content hashes, files, or Ghost
+    state, and duplicate plan identifiers are deliberately ineligible for an
+    applied result.
+    """
+
+    identity = "tier-joint-chain-survival.v1"
+    candidate_events = [
+        event
+        for event in events
+        if event.get("candidate_identity") == identity
+        and event.get("event")
+        in {"tier_joint_store_plan", "tier_joint_store_plan_closed"}
+    ]
+    count_fields = (
+        "callback_count",
+        "fallback_count",
+        "incoming_physical_group_count",
+        "admitted_physical_group_count",
+        "dropped_physical_group_count",
+        "baseline_victim_physical_group_count",
+        "candidate_victim_physical_group_count",
+        "victim_difference_callback_count",
+        "non_lru_tier_action_count",
+        "applied_non_lru_tier_action_count",
+        "terminal_success_count",
+        "applied_callback_count",
+        "applied_victim_physical_group_count",
+        "malformed_callback_count",
+        "duplicate_plan_id_count",
+        "orphan_closure_count",
+    )
+    if not candidate_events:
+        return {
+            "available": False,
+            **{field: None for field in count_fields},
+            "fallback_reasons": None,
+        }
+
+    def strict_id(event: dict[str, Any], field: str) -> str | None:
+        value = event.get(field)
+        return value if isinstance(value, str) and value else None
+
+    def strict_count(event: dict[str, Any], field: str) -> int | None:
+        value = event.get(field)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return None
+        return value
+
+    def optional_key_ids(
+        event: dict[str, Any], field: str, expected: int
+    ) -> tuple[str, ...] | None | bool:
+        """Return ``False`` when an explicitly present diagnostic list is bad."""
+
+        if field not in event:
+            return None
+        values = event.get(field)
+        if not isinstance(values, list):
+            return False
+        normalized = tuple(values)
+        if (
+            len(normalized) != expected
+            or len(set(normalized)) != len(normalized)
+            or any(not isinstance(value, str) or not value for value in normalized)
+        ):
+            return False
+        return normalized
+
+    proposals: dict[str, list[dict[str, Any]]] = {}
+    closures: dict[str, list[dict[str, Any]]] = {}
+    malformed_callback_count = 0
+    orphan_closure_count = 0
+    callback_count = 0
+    for event in candidate_events:
+        plan_id = strict_id(event, "plan_id")
+        if event.get("event") == "tier_joint_store_plan":
+            callback_count += 1
+            if plan_id is None:
+                malformed_callback_count += 1
+                continue
+            proposals.setdefault(plan_id, []).append(event)
+        else:
+            if plan_id is None:
+                orphan_closure_count += 1
+                continue
+            closures.setdefault(plan_id, []).append(event)
+
+    duplicate_plan_ids = {
+        plan_id
+        for plan_id in set(proposals) | set(closures)
+        if len(proposals.get(plan_id, ())) > 1
+        or len(closures.get(plan_id, ())) > 1
+    }
+    duplicate_plan_id_count = len(duplicate_plan_ids)
+
+    fallback_reasons: dict[str, int] = {}
+    incoming_groups = 0
+    admitted_groups = 0
+    dropped_groups = 0
+    baseline_victim_groups = 0
+    candidate_victim_groups = 0
+    victim_difference_count = 0
+    non_lru_action_count = 0
+    applied_non_lru_action_count = 0
+    terminal_success_count = 0
+    applied_callback_count = 0
+    applied_victim_groups = 0
+
+    valid_proposals: dict[str, dict[str, Any]] = {}
+    non_lru_plan_ids: set[str] = set()
+    for plan_id, rows in proposals.items():
+        if plan_id in duplicate_plan_ids:
+            malformed_callback_count += len(rows)
+            continue
+        event = rows[0]
+        request_id = strict_id(event, "request_id")
+        fallback = event.get("fallback")
+        expected_groups = strict_count(event, "expected_kv_groups")
+        counts = {
+            field: strict_count(event, field)
+            for field in (
+                "incoming_blocks",
+                "incoming_group_count",
+                "baseline_accepted_blocks",
+                "baseline_victim_blocks",
+                "accepted_blocks",
+                "accepted_group_count",
+                "rejected_blocks",
+                "rejected_group_count",
+                "admitted_group_count",
+                "dropped_group_count",
+                "candidate_victim_blocks",
+            )
+        }
+        if (
+            request_id is None
+            or not isinstance(fallback, bool)
+            or expected_groups is None
+            or expected_groups <= 0
+            or any(value is None for value in counts.values())
+        ):
+            malformed_callback_count += 1
+            continue
+        if fallback:
+            reason = event.get("reason")
+            reason_text = reason if isinstance(reason, str) and reason else "unknown"
+            fallback_reasons[reason_text] = fallback_reasons.get(reason_text, 0) + 1
+        incoming_count = counts["incoming_group_count"]
+        accepted_count = counts["accepted_group_count"]
+        rejected_count = counts["rejected_group_count"]
+        admitted_count = counts["admitted_group_count"]
+        dropped_count = counts["dropped_group_count"]
+        assert incoming_count is not None
+        assert accepted_count is not None
+        assert rejected_count is not None
+        assert admitted_count is not None
+        assert dropped_count is not None
+        block_fields = (
+            "incoming_blocks",
+            "baseline_accepted_blocks",
+            "baseline_victim_blocks",
+            "accepted_blocks",
+            "rejected_blocks",
+            "candidate_victim_blocks",
+        )
+        if (
+            any(counts[field] % expected_groups for field in block_fields)
+            or counts["incoming_blocks"] != incoming_count * expected_groups
+            or counts["accepted_blocks"] != accepted_count * expected_groups
+            or counts["rejected_blocks"] != rejected_count * expected_groups
+            or accepted_count + rejected_count != incoming_count
+            or admitted_count + dropped_count != incoming_count
+            or admitted_count != accepted_count
+            or dropped_count != rejected_count
+        ):
+            malformed_callback_count += 1
+            continue
+
+        diagnostic_fields = {
+            "incoming_key_ids": counts["incoming_blocks"],
+            "baseline_accepted_key_ids": counts["baseline_accepted_blocks"],
+            "baseline_victim_key_ids": counts["baseline_victim_blocks"],
+            "accepted_key_ids": counts["accepted_blocks"],
+            "rejected_key_ids": counts["rejected_blocks"],
+            "candidate_victim_key_ids": counts["candidate_victim_blocks"],
+        }
+        diagnostic_ids = {
+            field: optional_key_ids(event, field, expected)
+            for field, expected in diagnostic_fields.items()
+        }
+        diagnostic_present = [
+            value is not None and value is not False
+            for value in diagnostic_ids.values()
+        ]
+        if (
+            any(value is False for value in diagnostic_ids.values())
+            or any(diagnostic_present) and not all(diagnostic_present)
+        ):
+            malformed_callback_count += 1
+            continue
+        incoming_ids = diagnostic_ids["incoming_key_ids"]
+        accepted_ids = diagnostic_ids["accepted_key_ids"]
+        rejected_ids = diagnostic_ids["rejected_key_ids"]
+        baseline_accepted_ids = diagnostic_ids["baseline_accepted_key_ids"]
+        if isinstance(incoming_ids, tuple):
+            assert isinstance(accepted_ids, tuple)
+            assert isinstance(rejected_ids, tuple)
+            assert isinstance(baseline_accepted_ids, tuple)
+            if (
+                set(accepted_ids) & set(rejected_ids)
+                or set(accepted_ids) | set(rejected_ids) != set(incoming_ids)
+                or not set(baseline_accepted_ids).issubset(incoming_ids)
+            ):
+                malformed_callback_count += 1
+                continue
+            incoming_group_rows = event.get("incoming_groups")
+            if not isinstance(incoming_group_rows, list) or len(
+                incoming_group_rows
+            ) != incoming_count:
+                malformed_callback_count += 1
+                continue
+            flattened_group_ids: list[str] = []
+            for row in incoming_group_rows:
+                if not isinstance(row, dict) or row.get("complete") is not True:
+                    break
+                row_ids = row.get("key_ids")
+                if (
+                    not isinstance(row_ids, list)
+                    or len(row_ids) != expected_groups
+                    or len(set(row_ids)) != len(row_ids)
+                    or any(
+                        not isinstance(value, str) or not value
+                        for value in row_ids
+                    )
+                ):
+                    break
+                flattened_group_ids.extend(row_ids)
+            if (
+                len(flattened_group_ids) != len(set(flattened_group_ids))
+                or set(flattened_group_ids) != set(incoming_ids)
+            ):
+                malformed_callback_count += 1
+                continue
+
+        baseline_victim_ids = diagnostic_ids["baseline_victim_key_ids"]
+        candidate_victim_ids = diagnostic_ids["candidate_victim_key_ids"]
+        victim_difference = (
+            counts["baseline_victim_blocks"]
+            != counts["candidate_victim_blocks"]
+        )
+        if isinstance(baseline_victim_ids, tuple) and isinstance(
+            candidate_victim_ids, tuple
+        ):
+            victim_difference = set(baseline_victim_ids) != set(
+                candidate_victim_ids
+            )
+
+        valid_proposals[plan_id] = event
+        incoming_groups += incoming_count
+        admitted_groups += admitted_count
+        dropped_groups += dropped_count
+        baseline_victim_groups += (
+            counts["baseline_victim_blocks"] // expected_groups
+        )
+        candidate_victim_groups += (
+            counts["candidate_victim_blocks"] // expected_groups
+        )
+        if victim_difference:
+            victim_difference_count += 1
+        if not fallback and (
+            counts["accepted_blocks"] != counts["baseline_accepted_blocks"]
+            or victim_difference
+        ):
+            non_lru_action_count += 1
+            non_lru_plan_ids.add(plan_id)
+
+    for plan_id, proposal in valid_proposals.items():
+        closure_rows = closures.get(plan_id, ())
+        if len(closure_rows) != 1:
+            if not closure_rows:
+                continue
+            malformed_callback_count += 1
+            continue
+        closure = closure_rows[0]
+        closure_counts = {
+            field: strict_count(closure, field)
+            for field in (
+                "accepted_blocks",
+                "rejected_blocks",
+                "admitted_group_count",
+                "dropped_group_count",
+                "selected_blocks",
+                "applied_blocks",
+                "stored_blocks",
+            )
+        }
+        selected = closure_counts["selected_blocks"]
+        applied = closure_counts["applied_blocks"]
+        selected_ids = optional_key_ids(
+            closure, "selected_key_ids", selected if selected is not None else -1
+        )
+        applied_ids = optional_key_ids(
+            closure, "applied_key_ids", applied if applied is not None else -1
+        )
+        terminal_success = (
+            closure.get("success") is True
+            and strict_id(closure, "request_id") == proposal.get("request_id")
+            and closure.get("fallback") == proposal.get("fallback")
+            and all(value is not None for value in closure_counts.values())
+            and selected == applied
+            and selected_ids is not False
+            and applied_ids is not False
+            and (
+                selected_ids is None
+                and applied_ids is None
+                or isinstance(selected_ids, tuple)
+                and isinstance(applied_ids, tuple)
+                and selected_ids == applied_ids
+            )
+        )
+        if not terminal_success:
+            continue
+        terminal_success_count += 1
+        proposal_victim_field = (
+            "baseline_victim_key_ids"
+            if proposal.get("fallback") is True
+            else "candidate_victim_key_ids"
+        )
+        proposal_victim_blocks = (
+            proposal.get("baseline_victim_blocks")
+            if proposal.get("fallback") is True
+            else proposal.get("candidate_victim_blocks")
+        )
+        exact_proposal = (
+            closure_counts["accepted_blocks"] == proposal.get("accepted_blocks")
+            and closure_counts["rejected_blocks"] == proposal.get("rejected_blocks")
+            and closure_counts["admitted_group_count"]
+            == proposal.get("admitted_group_count")
+            and closure_counts["dropped_group_count"]
+            == proposal.get("dropped_group_count")
+            and selected == proposal_victim_blocks
+            and (
+                selected_ids is None
+                and proposal_victim_field not in proposal
+                or isinstance(selected_ids, tuple)
+                and selected_ids
+                == tuple(proposal.get(proposal_victim_field, ()))
+            )
+        )
+        if not exact_proposal:
+            continue
+        applied_callback_count += 1
+        applied_victim_groups += applied // proposal["expected_kv_groups"]
+        if plan_id in non_lru_plan_ids:
+            applied_non_lru_action_count += 1
+
+    orphan_closure_count += sum(
+        len(rows) for plan_id, rows in closures.items() if plan_id not in proposals
+    )
+    return {
+        "available": True,
+        "callback_count": callback_count,
+        "fallback_count": sum(fallback_reasons.values()),
+        "fallback_reasons": fallback_reasons,
+        "incoming_physical_group_count": incoming_groups,
+        "admitted_physical_group_count": admitted_groups,
+        "dropped_physical_group_count": dropped_groups,
+        "baseline_victim_physical_group_count": baseline_victim_groups,
+        "candidate_victim_physical_group_count": candidate_victim_groups,
+        "victim_difference_callback_count": victim_difference_count,
+        "non_lru_tier_action_count": non_lru_action_count,
+        "applied_non_lru_tier_action_count": applied_non_lru_action_count,
+        "terminal_success_count": terminal_success_count,
+        "applied_callback_count": applied_callback_count,
+        "applied_victim_physical_group_count": applied_victim_groups,
+        "malformed_callback_count": malformed_callback_count,
+        "duplicate_plan_id_count": duplicate_plan_id_count,
+        "orphan_closure_count": orphan_closure_count,
+    }
+
+
 def _promotion_execution_funnel(
     events: list[dict[str, Any]],
 ) -> dict[str, Any]:
@@ -1916,6 +2427,8 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     max_schema_version = 1
     parse_errors: list[dict[str, Any]] = []
     promotion_execution_events: list[dict[str, Any]] = []
+    chain_eviction_events: list[dict[str, Any]] = []
+    tier_joint_store_events: list[dict[str, Any]] = []
     root_path = Path(root)
     if not root_path.is_dir():
         return {}
@@ -1928,6 +2441,16 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             name = str(event.get("event", "unknown"))
             if name in _PROMOTION_EXECUTION_EVENTS:
                 promotion_execution_events.append(event)
+            if name in {
+                "policy_eviction_decision",
+                "policy_eviction_decision_closed",
+            }:
+                chain_eviction_events.append(event)
+            if name in {
+                "tier_joint_store_plan",
+                "tier_joint_store_plan_closed",
+            }:
+                tier_joint_store_events.append(event)
             event_count = max(1, int(event.get("event_count", 1) or 1))
             counts[name] = counts.get(name, 0) + event_count
             size = int(event.get("bytes", 0) or 0)
@@ -2424,6 +2947,8 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     promotion_execution_funnel = _promotion_execution_funnel(
         promotion_execution_events
     )
+    chain_eviction_funnel = _chain_eviction_funnel(chain_eviction_events)
+    tier_joint_store_funnel = _tier_joint_store_funnel(tier_joint_store_events)
     return {
         "metrics_schema_version": max_schema_version,
         "metrics_run_id": expected_run_id,
@@ -2519,6 +3044,8 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "store_prefix_admission": store_prefix_admission,
         "promotion_timeline": promotion_timeline,
         "promotion_execution_funnel": promotion_execution_funnel,
+        "chain_eviction_funnel": chain_eviction_funnel,
+        "tier_joint_store_funnel": tier_joint_store_funnel,
         "backing_execution": backing_execution,
         "ssd_job_origins": ssd_job_origins,
         "observed_window_backing_utility": backing_utility,

@@ -5,8 +5,10 @@
 - [2026-07-24 仓库收尾交接](2026-07-24-repository-closeout.md)
 
 文件名保留首次建立日期；正文已连续更新至2026-08-06，并包含Stage 0/1、ARC-LRU v2、
-Ghost-PACE v1–v12复盘、`policy-workload.v1`和Ghost证据门控Candidate检查点。不得因文件名
-日期较早另建并行handoff。
+Ghost-PACE v1–v12复盘、`policy-workload.v1`、Ghost证据门控production实现、原生漏斗审计、
+两层压力固定点及TierJoint原生Fast No-Go。
+当前正文还包含SSD-backed staging原生正收益、提交/合并状态以及下一步vLLM GPU APC hook入口。
+不得因文件名日期较早另建并行handoff。
 
 普通Fast任务不读取handoff，只读本地`AGENTS.md`/`CLAUDE.md`、`current-status`及受影响模块。
 长时间中断、云端连续run、重大实现、Release或提交/推送检查点需要恢复执行细节时再读：

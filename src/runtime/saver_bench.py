@@ -119,7 +119,7 @@ def _effective_policy_mode(
     """Return the policy mode owned by the primary SAVER offload path.
 
     Other connectors do not implement this public SAVER policy contract, so
-    their result artifacts must not imply a SAVER, PACE, or LRU policy mode.
+    their result artifacts must not imply a SAVER, PACE, chain, or LRU policy mode.
     """
     if connector_mode != "saver-offload":
         if requested_policy_mode not in {None, ""}:
@@ -134,15 +134,19 @@ def _effective_policy_mode(
     )
     if requested == "ghost-pace":
         requested = "pace"
-    if requested not in {None, "saver", "pace", "lru"}:
-        raise ValueError("saver_policy_mode must be saver, pace, or lru")
+    if requested not in {None, "saver", "pace", "chain", "lru"}:
+        raise ValueError(
+            "saver_policy_mode must be saver, pace, chain, or lru"
+        )
     inferred = "lru" if ablation == "no_ghost_ftrl" else "saver"
     if requested is not None and ablation == "no_ghost_ftrl" and requested != "lru":
         raise ValueError(
             "no_ghost_ftrl ablation requires saver_policy_mode=lru"
         )
-    if requested == "pace" and ablation not in {None, ""}:
-        raise ValueError("saver_policy_mode=pace does not accept ablation selectors")
+    if requested in {"pace", "chain"} and ablation not in {None, ""}:
+        raise ValueError(
+            f"saver_policy_mode={requested} does not accept ablation selectors"
+        )
     return requested or inferred
 
 
@@ -1621,6 +1625,7 @@ def _build_server_cmd(
     connector_mode: str,
     lmcache_cpu_gb: float,
     wsl: bool,
+    num_gpu_blocks_override: int | None = None,
     enable_prefix_caching: bool = False,
     ablation: str = "",
     saver_params: dict = None,
@@ -1689,6 +1694,12 @@ def _build_server_cmd(
             "--enable-prompt-tokens-details",
             "--served-model-name", served,
         ]
+    if num_gpu_blocks_override is not None:
+        if num_gpu_blocks_override <= 0:
+            raise ValueError("num_gpu_blocks_override must be positive")
+        cmd.extend(
+            ["--num-gpu-blocks-override", str(num_gpu_blocks_override)]
+        )
     if kv_cache_dtype:
         cmd.extend(["--kv-cache-dtype", kv_cache_dtype])
     if block_size is not None:
@@ -1998,6 +2009,9 @@ def _start_server(args: argparse.Namespace) -> subprocess.Popen:
         port=args.port,
         max_model_len=args.max_model_len,
         gpu_util=args.gpu_memory_utilization,
+        num_gpu_blocks_override=getattr(
+            args, "num_gpu_blocks_override", None
+        ),
         max_num_seqs=args.max_num_seqs,
         connector_mode=args.connector_mode,
         lmcache_cpu_gb=args.lmcache_cpu_gb,

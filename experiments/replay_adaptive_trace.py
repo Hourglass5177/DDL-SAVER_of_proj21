@@ -551,13 +551,24 @@ async def _run(args: argparse.Namespace) -> dict[str, Any]:
     }
     cached_tokens = [result.get("cached_tokens") for result in completed_results]
     if all(
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and float(value).is_integer()
-        and int(value) >= 0
+        value is None
+        or (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and float(value).is_integer()
+            and int(value) >= 0
+        )
         for value in cached_tokens
     ):
-        payload["cached_tokens"] = [int(value) for value in cached_tokens]
+        # vLLM omits prompt_tokens_details when the cached prefix is zero.
+        # Preserve request alignment instead of discarding every positive APC
+        # sample because the same run also contains cold requests.
+        payload["cached_tokens"] = [
+            0 if value is None else int(value) for value in cached_tokens
+        ]
+        payload["cached_tokens_omitted_zero_count"] = sum(
+            value is None for value in cached_tokens
+        )
     return payload
 
 

@@ -98,16 +98,45 @@ python -m experiments.policy_replay chain-survival-signal-lmcache \
 
 ### 2.2 正式策略与原生资格：canonical工件
 
-准备形成正式性能结论时，sql侧须把trace物化为既有canonical合同：
+候选进入原生固定点时，直接从同一parent-chain IR物化既有canonical合同，不维护第二套场景逻辑：
 
-- `saver.policy-access-stream.v1`及其manifest；
-- 与access共享trace身份的oracle sidecar，仅供analysis使用；
-- `saver.benchmark-bundle-lock.v1`，绑定trace、access、oracle、workload、指标和实际argv；
+```bash
+python -m experiments.workload_generation \
+  --format canonical \
+  --point multi-tenant-abrupt-recall \
+  --model-path MODEL_PATH \
+  --request-rate 3 \
+  --output-dir OUTPUT
+```
+
+canonical bundle使用真实runtime tokenizer生成prompt并记录逐请求token长度和此前同parent-chain请求的
+最长公共prefix。IR中的`timestamp`只表示稳定顺序；`--request-rate`按请求序号生成毫秒offset，因此
+`0,1,2...`不会被误解释为1 ms arrival。生成的`requests.jsonl`和`manifest.json`可直接交给
+`run_competition_metrics.py --trace-path`；runner会用实际模型tokenizer重新核对长度与LCP。
+
+正式结果继续闭合：
+
+- `saver.policy-workload-canonical.v1`请求与manifest；
 - model/revision/tokenizer、arrival、request order、block/KV geometry、容量和运行环境；
 - 原生A/B所需的`--workload-gpu-blocks`和相同资源配置。
 
+canonical SAVER结果中的`physical_prefix_reuse`只接受完整payload且实际GPU load完成的
+`cpu_primary`/`ssd_promotion`请求级事件，并与同请求的GPU-local APC连续prefix合并。catalog、文件数、
+策略事件或scatter不能代替物理连续命中。vLLM请求级`cached_tokens`包含GPU-local和external总prefix；
+桥接器只减去已闭合的external完整逻辑位置得到GPU-local部分，并用该偏移把load-batch位置还原到完整
+请求prefix。任一计数、位置或KV group无法闭合时该指标为`N/A`。
+
 Fast阶段不要另造一套hash或schema。正式authority需要的身份字段沿用现有manifest和bundle lock；
 策略侧不得要求sql把未来reuse、oracle next-use或策略结果预写进access stream。
+
+`native-tier-pressure-recall`是按名称选择的native-only两层压力点，不属于冻结8点suite，且
+`--point all`不会生成它。它保持原3904-token请求几何，但每阶段轮转5个240-block prefix，使共享
+工作集1,200 blocks同时超过GPU 727和GPU+CPU 1,182；只用于一次预登记原生Fast，不产生新的suite
+authority或heldout角色。
+
+`native-tier-weighted-recall`继承相同几何和容量，只把每阶段顺序固定为
+`A A B B A A C C A A D D E E B B`。它同样只能按名称生成且不进入冻结suite，用来保留两层
+replacement/Ghost压力的同时增加GPU-local请求；旧round-robin失败工件不因新点而重跑或改写。
 
 ## 3. 两阶段workload交付：校准点与适应性套件
 

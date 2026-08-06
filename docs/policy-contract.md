@@ -26,16 +26,17 @@ primary admission    CPU replacement     SSD backing/load gate
 - `SAVERAdvisoryCachePolicy` 只负责符合 vLLM `CachePolicy` 合同的 CPU 候选排序。ref count 非零或受保护 key 永远不进入候选集合。
 - `SAVERSSDSecondaryTier` 执行完整块原子发布、校验和 staged load；策略无权绕过这些数据门禁。
 
-当前生产接口接受四个规范化mode：
+当前生产接口接受五个规范化mode：
 
 | mode | CPU replacement | 发布状态 |
 |---|---|---|
 | `saver` | 既有八维评分 + Ghost引导的负熵正则乘法权重更新 | 默认兼容路径 |
 | `pace`（输入别名`ghost-pace`） | `ghost-pace.v12` chain-anchor-recency双proposal + 双侧请求链事务反馈 | 非默认候选 |
+| `chain` | `tiered-second-touch-exchange.v1`的second-touch准入、CPU→SSD staging与exact CPU reclaim | 唯一新增非默认候选 |
 | `lru` | 同数据面、准入和backing合同下的LRU候选顺序 | baseline |
 | `arc` | vLLM原生ARC路径 | 历史诊断基线 |
 
-底层与competition runner使用显式`--saver-policy-mode {saver,pace,lru}`传递并记录上述selector；
+底层与competition runner使用显式`--saver-policy-mode {saver,pace,chain,lru}`传递并记录上述selector；
 `pace`不得由任何ablation推断。same-boundary/capacity-boundary等物理资格诊断独占确定性LRU，
 若同时传入selector必须拒绝，不能让artifact身份与实际server mode分离。
 
@@ -43,6 +44,12 @@ primary admission    CPU replacement     SSD backing/load gate
 为`max(64, 4*n)`，其中`n`是本次需要释放的物理key数；选择和临时空间均为`O(window)`。
 不同KV group数下，逻辑回放必须先按物理上限换算能容纳的完整逻辑块数，不能把“64”误写
 成永远有64个逻辑候选。
+
+`chain`固定只读取最旧64个已由adapter完成ref/protected/backing过滤的物理LRU候选；在窗口内按
+native content identity合并完整KV group并对每个逻辑content评分一次，再按固定rank依次累计多个
+完整逻辑group直至达到所需物理释放量。窗口内完整groups累计仍不足、低压或Ghost证据不足时直接
+返回既有LRU fallback；不得扩窗或扫描resident全集。选择为`O(64 log 64)=O(64)`，请求完成提交为
+`O(该请求已完整ready的content数)`。
 
 ## 2. 信号合同
 
@@ -245,9 +252,20 @@ PACE策略身份为`ghost-pace.v12`，scoring/learner contract为
 `pace.causal-chain-anchor-recency-bilateral-loss-two-proposal.v12`；compiled-state contract为
 `pace.compiled-chain-anchor-recency-clock.v8`。v1–v11只读历史身份不得由当前factory构造。
 
-既有`saver`与新`pace`的准确公开名称是“Ghost引导的负熵正则乘法权重更新”；新`pace`是其
-压力条件化双proposal精确责任改革候选。除非后续给出与实现一致的目标函数和推导，比赛材料
-都不得扩大表述为已经
+`chain`在`SSD + adaptive + deferred`三级配置下的生产身份为
+`tiered-second-touch-exchange.v1`。它在真实`prepare_store`回调中只读取最旧64个物理resident entry，
+按完整KV group把CPU内容分为probation与protected：满载时first-touch incoming直接drop；second-touch
+incoming依次替换最旧probation、已完成SSD backing的最旧protected。若只剩未backed protected，策略
+把其既有CPU store decision升级为SSD backing并进入原urgent backing队列，本次截断；SSD真实完成后，
+下一次`prepare_store`精确回收该CPU victim，SSD副本继续作为promotion来源。allocator、ref count、
+protected过滤、SSD完整块发布和物理删除仍由现有数据面拥有。
+
+旧Ghost chain-survival与TierJoint实现保持冻结，仅供非三级兼容路径和历史工件解释；新exchange的
+exact eviction不向旧Ghost事务发布反馈，也不复合旧候选公式。
+
+既有`saver`的准确公开名称是“Ghost引导的负熵正则乘法权重更新”；`pace`是其压力条件化双proposal
+精确责任改革候选；`chain`准确称为“second-touch CPU/SSD staging exchange”。除非后续给出与实现
+一致的目标函数和推导，比赛材料都不得扩大表述为已经
 证明的完整FTRL-Proximal、LeCaR、CACHEUS或bandit regret保证。
 
 生产适配器默认关闭随机探索。专门策略实验若显式启用探索，必须先经过cold-start观察，
@@ -269,6 +287,9 @@ run-scoped JSONL 至少包含。汇总consumer兼容可选的`event_count`并按
 - `policy_weight_update`：更新前后分组权重。
 - `policy_fallback`：异常或非法结果的回退原因。
 - `policy_feature_summary`：各信号的 available/nonzero/min/max/mean。
+- `chain_eviction_funnel`：只读汇总diagnostic decision/closure；按`decision_id`闭合fallback、proposal、
+  与native LRU前`n`项不同的non-LRU proposal，以及selected=applied的实际takeover。没有diagnostic
+  decision时`available=false`且计数为`None`，不得把缺样本写成0。
 - `backing_admission` / `sticky_store_upgrade`：请求级物理成本、升级原因和有界次数。
 - `ssd_backing_deferred`：`foreground_read_priority`、`write_job_budget`、`foreground_request_budget`、`incomplete_kv_group`、`logical_group_byte_budget`或`pressure_episode_budget`。
 - `ssd_store_complete`：包括 `policy_skipped_key_ids`和`resource_skipped_key_ids`，与completed/skipped-existing分开；同时记录durability和SSD阶段耗时。

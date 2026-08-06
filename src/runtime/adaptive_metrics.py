@@ -11,6 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from src.runtime.artifacts import load_jsonl_objects
+from src.runtime.prefix_reuse_metrics import (
+    PHYSICAL_PREFIX_REUSE_SCHEMA_VERSION,
+    build_physical_prefix_reuse,
+)
 
 
 def _percentile(values: list[float], fraction: float) -> float | None:
@@ -315,6 +319,189 @@ def _finalize_reuse_ledger(
         }
     )
     return result
+
+
+def _physical_prefix_na(*reasons: str) -> dict[str, Any]:
+    return {
+        "schema_version": PHYSICAL_PREFIX_REUSE_SCHEMA_VERSION,
+        "valid": False,
+        "invalid_reasons": list(reasons),
+        "request_count": 0,
+        "valid_request_count": 0,
+        "eligible_tokens": None,
+        "continuous_reused_tokens": None,
+        "continuous_reuse_rate": None,
+        "ordinary_reused_tokens": None,
+        "ordinary_reuse_rate": None,
+        "per_request": [],
+    }
+
+
+def build_native_physical_prefix_reuse(
+    raw: dict[str, Any],
+    requests: list[dict[str, Any]],
+    saver: dict[str, Any],
+) -> dict[str, Any]:
+    """Bind GPU-local APC and completed external loads to one prefix reducer."""
+    if not requests:
+        return _physical_prefix_na("trace_requests_unavailable")
+    cached_tokens = raw.get("cached_tokens")
+    errors = raw.get("errors")
+    input_lens = raw.get("input_lens")
+    output_lens = raw.get("output_lens")
+    if not all(
+        isinstance(values, list) and len(values) == len(requests)
+        for values in (cached_tokens, errors, input_lens, output_lens)
+    ):
+        return _physical_prefix_na("native_result_arrays_do_not_align")
+
+    funnel = saver.get("promotion_execution_funnel")
+    funnel = funnel if isinstance(funnel, dict) else {}
+    attribution = funnel.get("external_gpu_source_attribution")
+    attribution = attribution if isinstance(attribution, dict) else {}
+    if attribution.get("available") is not True:
+        return _physical_prefix_na("external_gpu_source_attribution_unavailable")
+    if attribution.get("valid") is not True:
+        return _physical_prefix_na("external_gpu_source_attribution_invalid")
+    signatures = attribution.get("completed_request_signatures")
+    if not isinstance(signatures, list) or not signatures:
+        return _physical_prefix_na("completed_request_signatures_unavailable")
+
+    request_index: dict[str, int] = {}
+    for index, request in enumerate(requests):
+        request_id = request.get("request_id")
+        if (
+            not isinstance(request_id, str)
+            or not request_id
+            or request_id in request_index
+        ):
+            return _physical_prefix_na("trace_request_ids_invalid")
+        request_index[request_id] = index
+
+    completions: list[dict[str, Any]] = []
+    external_tokens_by_request: dict[str, int] = {}
+    resolved_indices: set[int] = set()
+    expected_groups_seen: set[int] = set()
+    for signature in signatures:
+        if not isinstance(signature, dict):
+            return _physical_prefix_na("completed_request_signature_invalid")
+        signature_id = signature.get("request_id")
+        if not isinstance(signature_id, str) or not signature_id:
+            return _physical_prefix_na("completed_request_signature_invalid")
+        index, resolution = _trace_request_match(signature_id, request_index)
+        if index is None or index in resolved_indices:
+            return _physical_prefix_na(
+                f"completed_request_signature_{resolution}",
+            )
+        resolved_indices.add(index)
+        request = requests[index]
+        position_basis = signature.get("position_basis")
+        position_scope = signature.get("position_scope")
+        if position_basis not in {
+            "promotion_plan_prefix",
+            "prepare_key_order",
+        } or position_scope not in {"full_prefix", "load_batch_only"}:
+            return _physical_prefix_na("completed_positions_are_not_full_prefix")
+        expected_groups = signature.get("expected_kv_groups")
+        block_tokens = signature.get("block_tokens")
+        key_sources = signature.get("key_sources")
+        if (
+            not isinstance(expected_groups, int)
+            or isinstance(expected_groups, bool)
+            or expected_groups <= 0
+            or not isinstance(block_tokens, int)
+            or isinstance(block_tokens, bool)
+            or block_tokens <= 0
+            or request.get("block_tokens") != block_tokens
+            or not isinstance(key_sources, list)
+            or not key_sources
+        ):
+            return _physical_prefix_na("completed_request_geometry_invalid")
+        expected_groups_seen.add(expected_groups)
+        external_positions = {
+            key_source.get("logical_position")
+            for key_source in key_sources
+            if isinstance(key_source, dict)
+        }
+        if (
+            len(external_positions) * expected_groups != len(key_sources)
+            or any(
+                not isinstance(position, int)
+                or isinstance(position, bool)
+                or position < 0
+                for position in external_positions
+            )
+        ):
+            return _physical_prefix_na("completed_request_geometry_invalid")
+        external_tokens = len(external_positions) * block_tokens
+        api_cached_tokens = cached_tokens[index]
+        if (
+            not isinstance(api_cached_tokens, int)
+            or isinstance(api_cached_tokens, bool)
+            or api_cached_tokens < external_tokens
+            or api_cached_tokens % block_tokens
+        ):
+            return _physical_prefix_na("cached_external_prefix_disagrees")
+        gpu_local_prefix_tokens = api_cached_tokens - external_tokens
+        position_offset = (
+            gpu_local_prefix_tokens // block_tokens
+            if position_scope == "load_batch_only"
+            else 0
+        )
+        pairs: list[dict[str, Any]] = []
+        for key_source in key_sources:
+            if not isinstance(key_source, dict):
+                return _physical_prefix_na("completed_key_source_invalid")
+            pair = {
+                field: key_source.get(field)
+                for field in ("key_id", "group_index", "source")
+            }
+            pair["logical_position"] = (
+                int(key_source["logical_position"]) + position_offset
+            )
+            pairs.append(pair)
+        request_id = str(request["request_id"])
+        external_tokens_by_request[request_id] = external_tokens
+        completions.append(
+            {
+                "request_id": request_id,
+                "success": True,
+                "payload_complete": True,
+                "gpu_load_completed": True,
+                "expected_kv_groups": expected_groups,
+                "key_position_pairs": pairs,
+            }
+        )
+    if len(expected_groups_seen) != 1:
+        return _physical_prefix_na("expected_kv_groups_disagree_across_requests")
+    expected_groups = next(iter(expected_groups_seen))
+
+    metric_requests: list[dict[str, Any]] = []
+    for index, request in enumerate(requests):
+        block_tokens = request.get("block_tokens")
+        prompt_tokens = request.get("prompt_tokens")
+        output_correct = bool(
+            errors[index] in {None, ""}
+            and input_lens[index] == prompt_tokens
+            and output_lens[index] == request.get("output_tokens")
+        )
+        metric_requests.append(
+            {
+                "request_id": str(request["request_id"]),
+                "block_tokens": block_tokens,
+                "eligible_tokens": prompt_tokens,
+                "gpu_local_prefix_tokens": (
+                    cached_tokens[index]
+                    - external_tokens_by_request.get(str(request["request_id"]), 0)
+                ),
+                "expected_kv_groups": expected_groups,
+                "output_correct": output_correct,
+            }
+        )
+    return build_physical_prefix_reuse(
+        requests=metric_requests,
+        completions=completions,
+    )
 
 
 def _analyze_trace_outputs(

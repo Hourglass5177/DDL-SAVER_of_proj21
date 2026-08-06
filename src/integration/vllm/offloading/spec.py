@@ -198,8 +198,10 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         ).lower()
         if self.policy_mode == "ghost-pace":
             self.policy_mode = "pace"
-        if self.policy_mode not in {"saver", "pace", "lru", "arc"}:
-            raise ValueError("policy_mode must be saver, pace, lru, or arc")
+        if self.policy_mode not in {"saver", "pace", "chain", "lru", "arc"}:
+            raise ValueError(
+                "policy_mode must be saver, pace, chain, lru, or arc"
+            )
         self.metrics_mode = str(
             self.extra_config.get("metrics_mode", "diagnostic")
         ).lower()

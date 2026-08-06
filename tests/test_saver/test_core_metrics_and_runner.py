@@ -138,6 +138,300 @@ def test_metrics_expand_batched_policy_decision_and_feedback_counts(tmp_path):
     assert result["ftrl_updates"] == 1
 
 
+def test_chain_eviction_funnel_distinguishes_lru_fallback(tmp_path):
+    summary = OffloadMetrics(
+        str(tmp_path / "summary"), "run", "scheduler", mode="summary"
+    )
+    summary.flush()
+    unavailable = aggregate_metrics(tmp_path / "summary", "run")[
+        "chain_eviction_funnel"
+    ]
+    assert unavailable["available"] is False
+    assert unavailable["decision_count"] is None
+    assert unavailable["takeover_applied_decision_count"] is None
+
+    metrics = OffloadMetrics(str(tmp_path / "fallback"), "run", "scheduler")
+    metrics.record(
+        "policy_eviction_decision",
+        policy_mode="chain",
+        decision_id="eviction-1",
+        requested_victim_keys=2,
+        candidate_key_ids=["a", "b", "c"],
+        proposed_key_ids=[],
+        selected_key_ids=["a", "b"],
+        fallback_applied=True,
+        fallback_reason="chain_survival_evidence_insufficient",
+    )
+    metrics.record(
+        "policy_eviction_decision_closed",
+        policy_mode="chain",
+        decision_id="eviction-1",
+        selected_key_ids=["a", "b"],
+        applied_key_ids=["a", "b"],
+        success=True,
+    )
+    metrics.flush()
+
+    funnel = aggregate_metrics(tmp_path / "fallback", "run")[
+        "chain_eviction_funnel"
+    ]
+    assert funnel == {
+        "available": True,
+        "decision_count": 1,
+        "fallback_count": 1,
+        "fallback_reasons": {"chain_survival_evidence_insufficient": 1},
+        "chain_proposal_count": 0,
+        "non_lru_proposal_count": 0,
+        "terminal_success_count": 1,
+        "takeover_applied_decision_count": 0,
+        "takeover_applied_physical_key_count": 0,
+    }
+
+
+def test_chain_eviction_funnel_counts_exact_non_lru_takeover(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
+    metrics.record(
+        "policy_eviction_decision",
+        policy_mode="chain",
+        decision_id="eviction-2",
+        requested_victim_keys=2,
+        candidate_key_ids=["a", "b", "c"],
+        proposed_key_ids=["b", "c"],
+        selected_key_ids=["b", "c"],
+        fallback_applied=False,
+        fallback_reason=None,
+    )
+    metrics.record(
+        "policy_eviction_decision_closed",
+        policy_mode="chain",
+        decision_id="eviction-2",
+        selected_key_ids=["b", "c"],
+        applied_key_ids=["b", "c"],
+        success=True,
+    )
+    metrics.flush()
+
+    funnel = aggregate_metrics(tmp_path, "run")["chain_eviction_funnel"]
+    assert funnel == {
+        "available": True,
+        "decision_count": 1,
+        "fallback_count": 0,
+        "fallback_reasons": {},
+        "chain_proposal_count": 1,
+        "non_lru_proposal_count": 1,
+        "terminal_success_count": 1,
+        "takeover_applied_decision_count": 1,
+        "takeover_applied_physical_key_count": 2,
+    }
+
+
+def test_tier_joint_store_funnel_closes_exact_non_lru_physical_groups(tmp_path):
+    summary = OffloadMetrics(
+        str(tmp_path / "summary"), "run", "scheduler", mode="summary"
+    )
+    summary.flush()
+    unavailable = aggregate_metrics(tmp_path / "summary", "run")[
+        "tier_joint_store_funnel"
+    ]
+    assert unavailable["available"] is False
+    assert unavailable["callback_count"] is None
+    assert unavailable["applied_victim_physical_group_count"] is None
+
+    metrics = OffloadMetrics(str(tmp_path / "applied"), "run", "scheduler")
+    metrics.record(
+        "tier_joint_store_plan",
+        candidate_identity="tier-joint-chain-survival.v1",
+        plan_id="store-1",
+        request_id="request-1",
+        fallback=False,
+        reason="tier_joint_selected",
+        expected_kv_groups=2,
+        incoming_blocks=6,
+        incoming_group_count=3,
+        baseline_accepted_blocks=6,
+        baseline_victim_blocks=4,
+        accepted_blocks=4,
+        accepted_group_count=2,
+        rejected_blocks=2,
+        rejected_group_count=1,
+        admitted_group_count=2,
+        dropped_group_count=1,
+        candidate_victim_blocks=2,
+        candidate_window_limit=64,
+        candidate_window_entries=4,
+        candidate_window_truncated=False,
+        incoming_key_ids=["i0", "i1", "i2", "i3", "i4", "i5"],
+        incoming_groups=[
+            {"token_start": 0, "complete": True, "key_ids": ["i0", "i1"]},
+            {"token_start": 16, "complete": True, "key_ids": ["i2", "i3"]},
+            {"token_start": 32, "complete": True, "key_ids": ["i4", "i5"]},
+        ],
+        baseline_accepted_key_ids=["i0", "i1", "i2", "i3", "i4", "i5"],
+        baseline_victim_key_ids=["old0", "old1", "old2", "old3"],
+        accepted_key_ids=["i0", "i1", "i2", "i3"],
+        rejected_key_ids=["i4", "i5"],
+        candidate_victim_key_ids=["cold0", "cold1"],
+    )
+    metrics.record(
+        "tier_joint_store_plan_closed",
+        candidate_identity="tier-joint-chain-survival.v1",
+        plan_id="store-1",
+        request_id="request-1",
+        fallback=False,
+        reason="tier_joint_selected",
+        success=True,
+        accepted_blocks=4,
+        rejected_blocks=2,
+        admitted_group_count=2,
+        dropped_group_count=1,
+        selected_blocks=2,
+        applied_blocks=2,
+        stored_blocks=4,
+        selected_key_ids=["cold0", "cold1"],
+        applied_key_ids=["cold0", "cold1"],
+        stored_key_ids=["i0", "i1", "i2", "i3"],
+    )
+    metrics.flush()
+
+    funnel = aggregate_metrics(tmp_path / "applied", "run")[
+        "tier_joint_store_funnel"
+    ]
+    assert funnel == {
+        "available": True,
+        "callback_count": 1,
+        "fallback_count": 0,
+        "fallback_reasons": {},
+        "incoming_physical_group_count": 3,
+        "admitted_physical_group_count": 2,
+        "dropped_physical_group_count": 1,
+        "baseline_victim_physical_group_count": 2,
+        "candidate_victim_physical_group_count": 1,
+        "victim_difference_callback_count": 1,
+        "non_lru_tier_action_count": 1,
+        "applied_non_lru_tier_action_count": 1,
+        "terminal_success_count": 1,
+        "applied_callback_count": 1,
+        "applied_victim_physical_group_count": 1,
+        "malformed_callback_count": 0,
+        "duplicate_plan_id_count": 0,
+        "orphan_closure_count": 0,
+    }
+
+
+def test_tier_joint_store_funnel_counts_fallback_without_non_lru_action(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run", "scheduler", mode="summary")
+    metrics.record(
+        "tier_joint_store_plan",
+        candidate_identity="tier-joint-chain-survival.v1",
+        plan_id="store-fallback",
+        request_id="request-fallback",
+        fallback=True,
+        reason="tier_joint_plan_unavailable",
+        expected_kv_groups=2,
+        incoming_blocks=4,
+        incoming_group_count=2,
+        baseline_accepted_blocks=4,
+        baseline_victim_blocks=2,
+        accepted_blocks=4,
+        accepted_group_count=2,
+        rejected_blocks=0,
+        rejected_group_count=0,
+        admitted_group_count=2,
+        dropped_group_count=0,
+        candidate_victim_blocks=0,
+        candidate_window_limit=64,
+        candidate_window_entries=2,
+        candidate_window_truncated=False,
+    )
+    metrics.record(
+        "tier_joint_store_plan_closed",
+        candidate_identity="tier-joint-chain-survival.v1",
+        plan_id="store-fallback",
+        request_id="request-fallback",
+        fallback=True,
+        reason="tier_joint_plan_unavailable",
+        success=True,
+        accepted_blocks=4,
+        rejected_blocks=0,
+        admitted_group_count=2,
+        dropped_group_count=0,
+        selected_blocks=2,
+        applied_blocks=2,
+        stored_blocks=4,
+    )
+    metrics.flush()
+
+    funnel = aggregate_metrics(tmp_path, "run")["tier_joint_store_funnel"]
+    assert funnel["fallback_count"] == 1
+    assert funnel["fallback_reasons"] == {"tier_joint_plan_unavailable": 1}
+    assert funnel["victim_difference_callback_count"] == 1
+    assert funnel["non_lru_tier_action_count"] == 0
+    assert funnel["applied_non_lru_tier_action_count"] == 0
+    assert funnel["terminal_success_count"] == 1
+    assert funnel["applied_callback_count"] == 1
+    assert funnel["applied_victim_physical_group_count"] == 1
+
+
+def test_tier_joint_store_funnel_rejects_duplicate_and_mismatched_plans(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "run", "scheduler", mode="summary")
+
+    def record_plan(plan_id):
+        metrics.record(
+            "tier_joint_store_plan",
+            candidate_identity="tier-joint-chain-survival.v1",
+            plan_id=plan_id,
+            request_id=f"request-{plan_id}",
+            fallback=False,
+            reason="tier_joint_selected",
+            expected_kv_groups=1,
+            incoming_blocks=2,
+            incoming_group_count=2,
+            baseline_accepted_blocks=2,
+            baseline_victim_blocks=1,
+            accepted_blocks=1,
+            accepted_group_count=1,
+            rejected_blocks=1,
+            rejected_group_count=1,
+            admitted_group_count=1,
+            dropped_group_count=1,
+            candidate_victim_blocks=1,
+            candidate_window_limit=64,
+            candidate_window_entries=1,
+            candidate_window_truncated=False,
+        )
+
+    record_plan("duplicate")
+    record_plan("duplicate")
+    record_plan("mismatch")
+    for plan_id, accepted_blocks in (("duplicate", 1), ("mismatch", 2)):
+        metrics.record(
+            "tier_joint_store_plan_closed",
+            candidate_identity="tier-joint-chain-survival.v1",
+            plan_id=plan_id,
+            request_id=f"request-{plan_id}",
+            fallback=False,
+            reason="tier_joint_selected",
+            success=True,
+            accepted_blocks=accepted_blocks,
+            rejected_blocks=1,
+            admitted_group_count=1,
+            dropped_group_count=1,
+            selected_blocks=1,
+            applied_blocks=1,
+            stored_blocks=accepted_blocks,
+        )
+    metrics.flush()
+
+    funnel = aggregate_metrics(tmp_path, "run")["tier_joint_store_funnel"]
+    assert funnel["callback_count"] == 3
+    assert funnel["duplicate_plan_id_count"] == 1
+    assert funnel["malformed_callback_count"] == 2
+    assert funnel["terminal_success_count"] == 1
+    assert funnel["applied_callback_count"] == 0
+    assert funnel["applied_non_lru_tier_action_count"] == 0
+    assert funnel["applied_victim_physical_group_count"] == 0
+
+
 def test_adaptive_metrics_expand_policy_feedback_event_count(tmp_path):
     metrics = OffloadMetrics(str(tmp_path), "run", "scheduler")
     metrics.record(
@@ -1193,6 +1487,8 @@ def test_exact_replay_records_three_arrival_timing_distributions(monkeypatch):
     assert result["output_throughput"] > 0.0
     assert result["total_token_throughput"] > result["output_throughput"]
     assert result["steady_state"]["warmup_requests_excluded"] == 1
+    assert result["cached_tokens"] == [0, 0]
+    assert result["cached_tokens_omitted_zero_count"] == 2
     assert result["steady_state"]["offered"] == 1
     assert result["steady_state"]["completed"] == 1
     tail_window = replay_adaptive_trace._throughput_window(
@@ -2154,6 +2450,16 @@ def test_baseline_and_lmcache_server_commands_preserve_identity_and_metrics_cont
     extra = config["kv_connector_extra_config"]
     assert extra["lmcache.internal_api_server_enabled"] is True
     assert extra["lmcache.internal_api_server_host"] == "127.0.0.1"
+
+
+def test_server_command_forwards_fixed_gpu_block_count():
+    command = saver_bench._build_server_cmd(
+        **_server_kwargs("native"),
+        num_gpu_blocks_override=727,
+    )
+
+    option = command.index("--num-gpu-blocks-override")
+    assert command[option + 1] == "727"
 
 
 @pytest.mark.parametrize(
