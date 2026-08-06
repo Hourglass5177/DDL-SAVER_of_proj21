@@ -1,20 +1,11 @@
-# 第三方代码与资料清单
+# 第三方内容清单
 
-本目录保存许可证副本和第三方边界清单，不存放未经审查的上游源码镜像。新增、复制或改编第三方内容时，必须同步记录上游项目、精确版本、许可证、来源文件、本仓库位置、使用目的和本队修改。
+本目录只保存许可证副本和来源边界，不保存上游源码镜像。
 
-## 当前清单
+| 上游 | 版本 | 许可证 | 本仓库使用 | 本队增量 |
+|---|---|---|---|---|
+| [vLLM](https://github.com/vllm-project/vllm) | 0.23.0 | Apache-2.0 | 运行依赖；使用公开 offloading API | GPU/CPU/SSD 策略适配、SSD tier、指标和 runner |
+| [LMCache](https://github.com/LMCache/LMCache) | 调研版本 0.4.7 | Apache-2.0 | 架构与数据移动参考；当前无运行依赖或复制源码 | 三级事务、promotion 和物理命中口径由本项目实现 |
 
-| 上游 | 核对版本 | 许可证 | 本仓库范围 | 使用目的 | 本队增量 |
-|---|---|---|---|---|---|
-| [LMCache/LMCache](https://github.com/LMCache/LMCache) | `84685ef319ac6a683ecc0d788d8b62d347655ddb`；运行依赖版本 `0.4.7` | Apache-2.0，副本见 `LMCache-LICENSE-Apache-2.0.txt` | `src/integration/vllm/offloading/mlt_handler.py` | 能力门禁式调用已安装包的`multi_layer_kv_transfer`和布局工具 | 主路径实现逻辑dtype/布局校验、有界staging、事件、正确性/性能门禁和native fallback；不复制完整LMCache Connector |
-| vLLM | 运行依赖版本 `0.23.0` | Apache-2.0 | `src/integration/vllm/offloading/` | 通过公开`OffloadingConnector`、`OffloadingSpec`和canonical KV offload API接入推理生命周期 | SAVER SSD tier、策略适配、指标与runner集成；不修改vLLM上游源码 |
-
-## 文件级来源边界
-
-- `src/integration/vllm/offloading/mlt_handler.py`：当前主路径的本项目实现。它在能力、逻辑dtype、量化模式和页布局检查通过后调用已安装LMCache包的`lmcache.c_ops.multi_layer_kv_transfer`；不复制上游Connector。
-- 旧`src/saver/dataplane/lmcache_derived/`和进程内pinned payload store已随legacy数据面从
-  活跃树退休；历史文件来源、项目增量和许可证仍由Git与阶段报告保存。
-
-此前面向LMCache公共插件API的实验实现已从活跃源码移除；它未接入`SAVEROffloadingSpec`主路径，也不构成当前能力。相关历史归属由`docs/references/README.md`和Git历史保留。
-
-更完整的论文和实现调研记录见 `docs/references/README.md`。设计文档、README、答辩 PPT 和最终提交中的第三方口径必须与本清单一致。
+LMCache 的许可证副本见 `LMCache-LICENSE-Apache-2.0.txt`。更完整的论文与项目链接见
+`docs/references/README.md`。

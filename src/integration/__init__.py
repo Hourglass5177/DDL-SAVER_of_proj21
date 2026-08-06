@@ -1,1 +1,1 @@
-"""SAVER integration layer — vLLM/LMCache framework adapters."""
+"""SAVER integration layer for vLLM."""

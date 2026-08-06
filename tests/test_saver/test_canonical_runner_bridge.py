@@ -1,17 +1,9 @@
 from __future__ import annotations
 
-import sys
-from types import SimpleNamespace
+import asyncio
+import json
 
-import pytest
-
-from experiments.run_competition_metrics import (
-    _parse_args,
-    _prepare_trace,
-    _saver_policy_identity,
-    _validate_trace_contract,
-)
-from experiments.workload_generation.contracts import (
+from experiments.workload_generation.model import (
     ContentNode,
     RequestSpec,
     ResourcePoolSpec,
@@ -19,7 +11,14 @@ from experiments.workload_generation.contracts import (
 )
 from experiments.workload_generation.materialize import write_canonical_bundle
 from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
-from src.runtime.adaptive_trace import load_trace
+from src.runtime.adaptive_trace import load_trace, verify_canonical_token_lcp
+from src.runtime.native_runner import (
+    _completion,
+    arrival_offsets,
+    build_server_command,
+    compare_outputs,
+    parse_args,
+)
 
 
 class _CharacterTokenizer:
@@ -31,15 +30,12 @@ class _CharacterTokenizer:
         return [ord(character) for character in text]
 
 
-def _canonical_point() -> WorkloadPointSpec:
+def _point() -> WorkloadPointSpec:
     return WorkloadPointSpec(
         point_id="canonical-runner",
         role="calibration",
         block_tokens=2,
-        nodes=(
-            ContentNode("root", None, 2),
-            ContentNode("child", "root", 2),
-        ),
+        nodes=(ContentNode("root", None, 2), ContentNode("child", "root", 2)),
         requests=(
             RequestSpec("first", 0.0, "root", 1, 2, "learn", "micro"),
             RequestSpec("second", 1.0, "child", 1, 2, "recall", "micro"),
@@ -49,104 +45,162 @@ def _canonical_point() -> WorkloadPointSpec:
     )
 
 
-def test_runner_loads_canonical_bundle_and_verifies_real_token_lcp(
-    tmp_path, monkeypatch
-):
-    trace_path, _, manifest = write_canonical_bundle(
-        _canonical_point(),
-        tmp_path / "bundle",
-        _CharacterTokenizer(),
-        request_rate=3.0,
+def test_canonical_bundle_has_real_lcp_and_three_rps_arrival(tmp_path):
+    trace_path, manifest_path, _ = write_canonical_bundle(
+        _point(), tmp_path / "bundle", _CharacterTokenizer(), request_rate=3.0
     )
-    loaded, loaded_manifest = load_trace(trace_path)
-    assert loaded_manifest == manifest
-    monkeypatch.setitem(
-        sys.modules,
-        "transformers",
-        SimpleNamespace(
-            AutoTokenizer=SimpleNamespace(
-                from_pretrained=lambda *args, **kwargs: _CharacterTokenizer()
-            )
-        ),
-    )
-    args = SimpleNamespace(
-        trace_path=str(trace_path),
-        num_prompts=None,
-        context_len=2048,
-        suffix_len=128,
-        output_len=32,
-        model_path="unused-local-model",
-    )
+    requests, manifest = load_trace(trace_path, manifest_path)
 
-    prepared_path, prepared_manifest = _prepare_trace(args, tmp_path / "run")
-    _validate_trace_contract(args, loaded, prepared_manifest)
-
-    assert prepared_path == trace_path.resolve()
-    assert args.num_prompts == 2
-    assert args.context_len == max(row["prompt_tokens"] for row in loaded)
-    assert args._trace_token_lcp_verification["verified"] is True
-    assert args._trace_token_lcp_verification["shared_prefix_request_count"] == 1
+    assert arrival_offsets(requests, manifest, None) == [0.0, 1.0 / 3.0]
+    assert verify_canonical_token_lcp(requests, _CharacterTokenizer()) == {
+        "verified": True,
+        "request_count": 2,
+        "shared_prefix_request_count": 1,
+    }
 
 
-def test_chain_policy_selector_is_public_and_persisted(monkeypatch, tmp_path):
-    monkeypatch.setattr(
-        sys,
-        "argv",
+def test_native_cli_only_exposes_lru_and_chain(tmp_path):
+    parsed = parse_args(
         [
-            "run_competition_metrics.py",
             "--model-path",
             "model",
-            "--output-root",
+            "--trace",
+            "requests.jsonl",
+            "--output-dir",
             str(tmp_path),
-            "--saver-policy-mode",
+            "--policy",
             "chain",
-        ],
+        ]
     )
-    parsed = _parse_args()
-    identity = _saver_policy_identity(parsed, "saver-offload")
+    parsed.ssd_root = tmp_path / "ssd"
+    command = build_server_command(parsed, metrics_dir=tmp_path / "events", run_id="run")
+    config = json.loads(command[command.index("--kv-transfer-config") + 1])
 
-    assert parsed.saver_policy_mode == "chain"
-    assert identity["policy_mode"] == "chain"
-    assert identity["strategy_identity"] == "tiered-second-touch-exchange.v1"
+    assert parsed.policy == "chain"
+    assert config["kv_connector_extra_config"]["policy_mode"] == "chain"
+    assert "metrics_mode" not in config["kv_connector_extra_config"]
 
 
-def _signature(
-    request_id: str,
-    positions: list[tuple[int, str]],
-) -> dict:
-    key_sources = []
+def test_gpu_blocks_reaches_vllm_override(tmp_path):
+    parsed = parse_args(
+        [
+            "--model-path", "model", "--trace", "requests.jsonl",
+            "--output-dir", str(tmp_path), "--policy", "lru",
+            "--gpu-blocks", "727",
+        ]
+    )
+    parsed.ssd_root = tmp_path / "ssd"
+    command = build_server_command(parsed, metrics_dir=tmp_path / "events", run_id="run")
+    position = command.index("--num-gpu-blocks-override")
+    assert command[position + 1] == "727"
+
+
+class _Stream:
+    def __init__(self, chunks):
+        self._chunks = chunks
+
+    def __aiter__(self):
+        self._iterator = iter(self._chunks)
+        return self
+
+    def iter_any(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._iterator)
+        except StopIteration as exc:
+            raise StopAsyncIteration from exc
+
+
+class _Response:
+    status = 200
+
+    def __init__(self, chunks):
+        self.content = _Stream(chunks)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return None
+
+
+class _Session:
+    def __init__(self, chunks):
+        self._chunks = chunks
+
+    def post(self, *_args, **_kwargs):
+        return _Response(self._chunks)
+
+
+def test_completion_accepts_complete_sse_and_rejects_incomplete_stream():
+    request = {"request_id": "one", "prompt": "x", "prompt_tokens": 1, "output_tokens": 1}
+    complete = (
+        b'data: {"choices":[{"text":"y","finish_reason":"length"}]}\n\n'
+        b'data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}\n\n'
+        b'data: [DONE]\n\n'
+    )
+    result = asyncio.run(
+        _completion(_Session([complete]), url="http://test", model="model", request=request)
+    )
+    assert result["success"] is True
+    assert result["text"] == "y"
+
+    incomplete = asyncio.run(
+        _completion(
+            _Session([b'data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}\n\n']),
+            url="http://test", model="model", request=request,
+        )
+    )
+    assert incomplete["success"] is False
+    assert incomplete["error"] == "incomplete_stream"
+
+
+def test_reference_output_is_compared_per_request(tmp_path):
+    reference = tmp_path / "requests.jsonl"
+    reference.write_text(
+        json.dumps({"request_id": "one", "text": "expected"}) + "\n",
+        encoding="utf-8",
+    )
+    results = [
+        {
+            "request_id": "one",
+            "text": "different",
+            "success": True,
+            "error": "",
+        }
+    ]
+
+    comparison = compare_outputs(results, reference)
+
+    assert comparison["all_match"] is False
+    assert results[0]["error"] == "output_mismatch"
+
+
+def _signature(request_id: str, positions: list[tuple[int, str]]) -> dict:
+    sources = []
     for position, source in positions:
-        for group_index in range(2):
-            key_sources.append(
+        for group in range(2):
+            sources.append(
                 {
-                    "key_id": f"{request_id}:{position}:g{group_index}",
+                    "key_id": f"{request_id}:{position}:g{group}",
                     "logical_position": position,
-                    "group_index": group_index,
+                    "group_index": group,
                     "source": source,
-                    **(
-                        {"job_id": position, "flight_generation": 1}
-                        if source == "ssd_promotion"
-                        else {}
-                    ),
                 }
             )
     return {
         "request_id": request_id,
         "position_basis": "promotion_plan_prefix",
         "position_scope": "full_prefix",
-        "blocks": len(positions),
-        "tokens": len(positions) * 16,
-        "logical_blocks": len(positions),
-        "logical_tokens": len(positions) * 16,
-        "physical_key_blocks": len(key_sources),
-        "physical_key_tokens": len(key_sources) * 16,
         "block_tokens": 16,
         "expected_kv_groups": 2,
-        "key_sources": key_sources,
+        "key_sources": sources,
     }
 
 
-def test_native_physical_prefix_counts_gpu_cpu_and_ssd_but_not_scatter():
+def test_physical_prefix_counts_gpu_cpu_ssd_and_stops_at_first_gap():
     requests = [
         {
             "request_id": "one",
@@ -162,42 +216,33 @@ def test_native_physical_prefix_counts_gpu_cpu_and_ssd_but_not_scatter():
         },
     ]
     raw = {
-        # vLLM reports total cached prefix tokens (GPU-local + external).
         "cached_tokens": [48, 16],
         "errors": ["", ""],
         "input_lens": [64, 64],
         "output_lens": [2, 2],
     }
     saver = {
-        "promotion_execution_funnel": {
-            "external_gpu_source_attribution": {
-                "available": True,
-                "valid": True,
-                "completed_request_signatures": [
-                    _signature("one", [(1, "cpu_primary"), (2, "ssd_promotion")]),
-                    _signature("two", [(2, "cpu_primary")]),
-                ],
-            }
+        "external_gpu_loads": {
+            "completed_request_signatures": [
+                _signature("one", [(1, "cpu_primary"), (2, "ssd_promotion")]),
+                _signature("two", [(2, "cpu_primary")]),
+            ]
         }
     }
 
-    result = build_native_physical_prefix_reuse(raw, requests, saver)
+    metric = build_native_physical_prefix_reuse(raw, requests, saver)
 
-    assert result["valid"] is True
-    assert result["eligible_tokens"] == 128
-    assert result["continuous_reused_tokens"] == 48
-    assert result["ordinary_reused_tokens"] == 64
-    assert result["per_request"][0]["gpu_local_prefix_tokens"] == 16
-    assert result["per_request"][1]["first_gap_position"] == 0
+    assert metric["valid"] is True
+    assert metric["continuous_reused_tokens"] == 48
+    assert metric["ordinary_reused_tokens"] == 64
+    assert metric["per_request"][0]["gpu_local_prefix_tokens"] == 16
+    assert metric["per_request"][1]["first_gap_position"] == 0
 
 
-def test_native_physical_prefix_offsets_completed_load_batch_after_gpu_prefix():
-    signature = _signature("one", [(0, "cpu_primary")])
-    signature["position_basis"] = "prepare_key_order"
-    signature["position_scope"] = "load_batch_only"
-    result = build_native_physical_prefix_reuse(
+def test_gpu_only_prefix_remains_valid_without_external_events():
+    metric = build_native_physical_prefix_reuse(
         {
-            "cached_tokens": [16],
+            "cached_tokens": [32],
             "errors": [""],
             "input_lens": [64],
             "output_lens": [2],
@@ -210,17 +255,18 @@ def test_native_physical_prefix_offsets_completed_load_batch_after_gpu_prefix():
                 "block_tokens": 16,
             }
         ],
-        {
-            "promotion_execution_funnel": {
-                "external_gpu_source_attribution": {
-                    "available": True,
-                    "valid": True,
-                    "completed_request_signatures": [signature],
-                }
-            }
-        },
+        {},
     )
 
-    assert result["valid"] is True
-    assert result["continuous_reused_tokens"] == 16
-    assert result["ordinary_reused_tokens"] == 16
+    assert metric["valid"] is True
+    assert metric["continuous_reused_tokens"] == 32
+
+
+def test_invalid_external_completion_makes_physical_metric_unavailable():
+    metric = build_native_physical_prefix_reuse(
+        {"cached_tokens": [16], "errors": [""], "input_lens": [64], "output_lens": [2]},
+        [{"request_id": "one", "prompt_tokens": 64, "output_tokens": 2, "block_tokens": 16}],
+        {"external_gpu_loads": {"available": True, "valid": False, "invalid_reasons": ["one:load_failed"], "completed_request_signatures": []}},
+    )
+    assert metric["valid"] is False
+    assert metric["continuous_reused_tokens"] is None

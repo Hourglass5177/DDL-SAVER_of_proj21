@@ -1,25 +1,17 @@
 """Deterministic policy-discriminative workload generation."""
 
-from .contracts import (
+from .model import (
     ContentNode,
     RequestSpec,
     ResourcePoolSpec,
     WorkloadPointSpec,
-    WorkloadSuiteSpec,
 )
-from .scenarios import (
-    build_policy_workload_suite,
-    build_tier_aware_native_point,
-    build_tier_weighted_native_point,
-)
+from .scenarios import build_native_workloads
 
 __all__ = [
     "ContentNode",
     "RequestSpec",
     "ResourcePoolSpec",
     "WorkloadPointSpec",
-    "WorkloadSuiteSpec",
-    "build_policy_workload_suite",
-    "build_tier_aware_native_point",
-    "build_tier_weighted_native_point",
+    "build_native_workloads",
 ]

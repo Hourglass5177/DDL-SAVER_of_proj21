@@ -1,16 +1,1 @@
-# proj21 common development, testing, and analysis dependencies.
-#
-# The simulator itself only uses the Python standard library. Install this
-# file for tests, YAML experiment configuration, and result visualization:
-#
-#   python -m pip install -r requirements.txt
-#
-# The CUDA inference stack is intentionally separated because vLLM selects a
-# platform-specific PyTorch build. See requirements-inference.txt and
-# docs/reproduction.md.
-
 pytest==9.1.0
-numpy==2.2.6
-pandas>=2.2,<3
-PyYAML==6.0.3
-matplotlib>=3.7,<4

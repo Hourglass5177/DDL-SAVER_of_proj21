@@ -8,5 +8,3 @@
 ## 项目补充参考文献
 
 [5] Yihua Cheng, Yuhan Liu, Jiayi Yao, Yuwei An, Xiaokun Chen, Shaoting Feng, Yuyang Huang, Samuel Shen, Kuntai Du, and Junchen Jiang. LMCache: An Efficient KV Cache Layer for Enterprise-Scale LLM Inference. arXiv preprint arXiv:2510.09665, 2025. https://arxiv.org/abs/2510.09665
-
-策略改革专题文献不在此重复维护，见[policy/README.md](policy/README.md)。

@@ -7,14 +7,6 @@ from .chain_survival import (
     ChainSurvivalEvictionGroup,
     EvidenceGatedChainSurvivalEngine,
 )
-from .tier_joint import (
-    TIER_JOINT_CHAIN_SURVIVAL_IDENTITY,
-    TierJointIncomingGroup,
-    TierJointPlan,
-    TierJointPriority,
-    TierJointResidentGroup,
-    plan_tier_joint_store,
-)
 from .tier_exchange import (
     TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
     TierExchangeIncomingGroup,
@@ -29,12 +21,6 @@ __all__ = [
     "ChainSurvivalDecision",
     "ChainSurvivalEvictionGroup",
     "EvidenceGatedChainSurvivalEngine",
-    "TIER_JOINT_CHAIN_SURVIVAL_IDENTITY",
-    "TierJointIncomingGroup",
-    "TierJointPlan",
-    "TierJointPriority",
-    "TierJointResidentGroup",
-    "plan_tier_joint_store",
     "TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY",
     "TierExchangeIncomingGroup",
     "TierExchangePlan",

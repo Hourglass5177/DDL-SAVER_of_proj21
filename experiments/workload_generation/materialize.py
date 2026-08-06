@@ -2,24 +2,16 @@
 
 from __future__ import annotations
 
-import hashlib
+import json
 from pathlib import Path
 from typing import Any, Protocol
 
-from experiments.policy_replay.contracts import (
-    jsonl_bytes,
-    sha256_bytes,
-    write_json,
-    write_jsonl,
-)
 from src.runtime.adaptive_trace import _fit_suffix_to_prompt, _fit_text
 
-from .contracts import (
+from .model import (
     WORKLOAD_CANONICAL_SCHEMA_VERSION,
-    WORKLOAD_MANIFEST_SCHEMA_VERSION,
     WORKLOAD_SUITE_SCHEMA_VERSION,
     ContentNode,
-    RequestSpec,
     WorkloadPointSpec,
 )
 
@@ -30,116 +22,23 @@ class TokenizerLike(Protocol):
     def encode(self, text: str, *, add_special_tokens: bool = False) -> list[int]: ...
 
 
-def _chain_digest(previous: str, namespace: str, label: str) -> str:
-    payload = f"{namespace}\0{previous}\0{label}".encode("utf-8")
-    return "0x" + hashlib.sha256(payload).hexdigest()
+def write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
 
 
-def _request_chunks(
-    point: WorkloadPointSpec,
-    request: RequestSpec,
-) -> tuple[list[str], int]:
-    previous = f"namespace:{request.namespace}"
-    hashes: list[str] = []
-    block_bytes: int | None = None
-    for node in point.content_path(request.leaf_id):
-        if block_bytes is None:
-            block_bytes = node.block_bytes
-        elif block_bytes != node.block_bytes:
-            raise ValueError("one request path cannot mix block byte geometries")
-        for block_index in range(node.block_count):
-            digest = _chain_digest(
-                previous,
-                request.namespace,
-                f"node:{node.content_id}:block:{block_index}",
-            )
-            hashes.append(digest)
-            previous = digest
-    assert block_bytes is not None
-    for suffix_index in range(request.suffix_blocks):
-        digest = _chain_digest(
-            previous,
-            request.namespace,
-            f"request:{request.request_id}:suffix:{suffix_index}",
-        )
-        hashes.append(digest)
-        previous = digest
-    return hashes, block_bytes
-
-
-def materialize_lookup_rows(point: WorkloadPointSpec) -> list[dict[str, Any]]:
-    point.validate()
-    rows: list[dict[str, Any]] = []
-    for request in point.requests:
-        chunk_hashes, block_bytes = _request_chunks(point, request)
-        rows.append(
-            {
-                "timestamp": request.timestamp,
-                "request_id": request.request_id,
-                "model_name": request.model_route,
-                "namespace": request.namespace,
-                "resource_pool": point.resource_pool.pool_id,
-                "chunk_size": point.block_tokens,
-                "prompt_tokens": len(chunk_hashes) * point.block_tokens,
-                "output_len": request.output_tokens,
-                "block_bytes": block_bytes,
-                "chunk_hashes": chunk_hashes,
-                "phase": request.phase,
-                "scenario": request.scenario,
-                "tenant_id": request.tenant_id,
-                "model_route": request.model_route,
-            }
-        )
-    return rows
-
-
-def build_manifest(
-    point: WorkloadPointSpec,
-    rows: list[dict[str, Any]],
-) -> dict[str, Any]:
-    payload = jsonl_bytes(rows)
-    namespace_geometry = {
-        node.namespace: node.block_bytes for node in point.nodes
-    }
-    return {
-        "schema_version": WORKLOAD_MANIFEST_SCHEMA_VERSION,
-        "suite_schema_version": WORKLOAD_SUITE_SCHEMA_VERSION,
-        "point_id": point.point_id,
-        "role": point.role,
-        "description": point.description,
-        "request_count": len(rows),
-        "block_tokens": point.block_tokens,
-        "resource_pool": {
-            "pool_id": point.resource_pool.pool_id,
-            "capacity_bytes": point.resource_pool.capacity_bytes,
-            "shared_namespaces": list(point.resource_pool.shared_namespaces),
-        },
-        "namespace_block_bytes": dict(sorted(namespace_geometry.items())),
-        "request_order": [row["request_id"] for row in rows],
-        "trace_sha256": sha256_bytes(payload),
-        "claim_boundary": {
-            "analysis_only": True,
-            "synthetic_chunk_identity": True,
-            "native_performance": False,
-            "policy_visible_metadata": False,
-        },
-    }
-
-
-def write_lookup_bundle(
-    point: WorkloadPointSpec,
-    output_dir: Path,
-) -> tuple[Path, Path, dict[str, Any]]:
-    rows = materialize_lookup_rows(point)
-    manifest = build_manifest(point, rows)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    trace_path = output_dir / "requests.lookup-hash.jsonl"
-    manifest_path = output_dir / "manifest.json"
-    trace_sha = write_jsonl(trace_path, rows)
-    if trace_sha != manifest["trace_sha256"]:
-        raise ValueError("materialized trace disagrees with its manifest")
-    write_json(manifest_path, manifest)
-    return trace_path, manifest_path, manifest
+def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "".join(
+            json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
+            for row in rows
+        ),
+        encoding="utf-8",
+    )
 
 
 def materialize_canonical_rows(
@@ -150,8 +49,7 @@ def materialize_canonical_rows(
 ) -> list[dict[str, Any]]:
     """Materialize native-ready text from the same content graph.
 
-    This path is intentionally separate from the cheap lookup-hash path and is
-    only invoked after workload qualification.
+    Prompts are materialized with the model tokenizer at the requested rate.
     """
     point.validate()
     node_text: dict[str, tuple[str, int]] = {}
@@ -285,7 +183,6 @@ def build_canonical_manifest(
 ) -> dict[str, Any]:
     if request_rate <= 0:
         raise ValueError("canonical request rate must be positive")
-    payload = jsonl_bytes(rows)
     return {
         "schema_version": WORKLOAD_CANONICAL_SCHEMA_VERSION,
         "trace_schema_version": WORKLOAD_CANONICAL_SCHEMA_VERSION,
@@ -316,7 +213,6 @@ def build_canonical_manifest(
             "capacity_bytes": point.resource_pool.capacity_bytes,
             "shared_namespaces": list(point.resource_pool.shared_namespaces),
         },
-        "trace_sha256": sha256_bytes(payload),
         "claim_boundary": {
             "analysis_only": False,
             "synthetic_chunk_identity": False,
@@ -347,18 +243,14 @@ def write_canonical_bundle(
     output_dir.mkdir(parents=True, exist_ok=True)
     trace_path = output_dir / "requests.jsonl"
     manifest_path = output_dir / "manifest.json"
-    trace_sha = write_jsonl(trace_path, rows)
-    if trace_sha != manifest["trace_sha256"]:
-        raise ValueError("canonical trace disagrees with its manifest")
+    write_jsonl(trace_path, rows)
     write_json(manifest_path, manifest)
     return trace_path, manifest_path, manifest
 
 
 __all__ = [
     "build_canonical_manifest",
-    "build_manifest",
     "materialize_canonical_rows",
-    "materialize_lookup_rows",
+    "write_json",
     "write_canonical_bundle",
-    "write_lookup_bundle",
 ]

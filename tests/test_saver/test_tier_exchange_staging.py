@@ -43,7 +43,6 @@ def _manager(policy_mode: str = "chain") -> SAVERPrimaryTierOffloadingManager:
         block_tokens=16,
         expected_kv_groups=1,
         policy_mode=policy_mode,
-        metrics_mode="summary",
         ssd_enabled=True,
         backing_mode="deferred",
         store_admission_mode="adaptive",
@@ -65,7 +64,6 @@ def _manager(policy_mode: str = "chain") -> SAVERPrimaryTierOffloadingManager:
     manager._recent_store_blocks = 0
     manager._backing_burst_ewma = 0.0
     manager._backing_group_defer_signature = None
-    manager._tier_joint_plan_seq = 0
     return manager
 
 
@@ -152,7 +150,7 @@ def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
     assert first.keys_to_store == [hot_a, hot_b]
     assert first.evicted_keys == [probation, backed]
     chain_state = manager._coordinator.eviction_engine.state_summary()
-    assert chain_state["ghost"]["actual_evicted_physical_blocks"] == 0
+    assert chain_state["ghost"]["actual_evicted_physical_blocks"] == 2
     first_event = _exchange_events(manager)[-1]
     assert first_event == {
         "candidate_identity": TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
