@@ -9,6 +9,16 @@ python -m pip install -r requirements.txt
 python -m pip install -r requirements-inference.txt
 ```
 
+从 vLLM 0.23.0 源码根目录应用仓库内的窄补丁后安装该源码：
+
+```bash
+git apply /path/to/proj21/patches/vllm/v0.23.0-gpu-apc-hook.patch
+python -m pip install -e .
+```
+
+`native_runner`会加载 `SAVEROffloadingConnector`；`lru`不注册 GPU hook，`chain`在单一 KV group
+模型上注册 hook。未应用补丁的 vLLM 不支持该实验路径。
+
 每次记录 commit/dirty、GPU/driver/CUDA、CPU/cgroup、RAM、SSD、依赖、模型 revision 和完整 argv。
 
 ## 生成 canonical workload

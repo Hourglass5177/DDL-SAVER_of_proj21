@@ -18,6 +18,10 @@ from typing import Any
 
 from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
 from src.runtime.adaptive_trace import load_trace
+from src.runtime.competition_metrics import (
+    summarize_gpu_apc_hooks,
+    summarize_request_performance,
+)
 from src.runtime.system_metrics import SystemMetricsSampler
 
 
@@ -87,10 +91,8 @@ def build_server_command(
         "block_size": args.block_size,
     }
     transfer_config = {
-        "kv_connector": "OffloadingConnector",
-        "kv_connector_module_path": (
-            "vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector"
-        ),
+        "kv_connector": "SAVEROffloadingConnector",
+        "kv_connector_module_path": "src.integration.vllm.offloading.connector",
         "kv_role": "kv_both",
         "kv_connector_extra_config": extra_config,
     }
@@ -441,6 +443,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "resources": resources,
         "saver": saver_metrics,
     }
+    summary["request_performance"] = summarize_request_performance(summary, results)
+    summary["gpu_apc_hooks"] = summarize_gpu_apc_hooks(summary)
     _write_json(output_dir / "result.json", summary)
     return summary
 

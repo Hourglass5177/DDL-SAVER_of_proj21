@@ -17,8 +17,10 @@ if str(REPO) not in sys.path:
 
 from src.runtime.competition_metrics import (
     BoundaryResult,
+    CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE,
     ProbeRecord,
     build_competition_scorecard,
+    evaluate_capacity_point,
     evaluate_slo,
     fixed_point_summary,
     search_integer_boundary,
@@ -114,28 +116,35 @@ def run_native(
 
 def _run_ab(args: argparse.Namespace) -> dict[str, Any]:
     root = args.output_dir
-    lru, _ = run_native(
-        args,
-        policy="lru",
-        trace=args.trace,
-        output_dir=root / "lru",
-        request_rate=args.request_rate,
-    )
-    chain, _ = run_native(
+    lru_dir = args.lru_dir or root / "lru"
+    if args.lru_dir is None:
+        lru, lru_rows = run_native(
+            args,
+            policy="lru",
+            trace=args.trace,
+            output_dir=lru_dir,
+            request_rate=args.request_rate,
+        )
+    else:
+        lru = _read_json(lru_dir / "result.json")
+        lru_rows = _read_jsonl(lru_dir / "requests.jsonl")
+    chain_dir = root / "chain"
+    chain, chain_rows = run_native(
         args,
         policy="chain",
         trace=args.trace,
-        output_dir=root / "chain",
+        output_dir=chain_dir,
         request_rate=args.request_rate,
-        reference_result=root / "lru",
+        reference_result=lru_dir,
     )
     report = {
         "schema_version": "saver.competition-ab.v1",
-        "fixed_point": fixed_point_summary(lru, chain),
+        "fixed_point": fixed_point_summary(lru, chain, lru_rows, chain_rows),
         "results": {
-            "lru": str((root / "lru" / "result.json").resolve()),
-            "chain": str((root / "chain" / "result.json").resolve()),
+            "lru": str((lru_dir / "result.json").resolve()),
+            "chain": str((chain_dir / "result.json").resolve()),
         },
+        "inherited_lru": args.lru_dir is not None,
     }
     _write_json(root / "competition.json", report)
     return report
@@ -194,7 +203,9 @@ def _run_throughput(args: argparse.Namespace) -> dict[str, Any]:
 
 def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
     root = args.output_dir / "capacity"
-    reference_by_value: dict[int, Path] = {}
+    reference_by_value: dict[
+        int, tuple[Path, dict[str, Any], list[dict[str, Any]]]
+    ] = {}
     boundaries: dict[str, BoundaryResult[int]] = {}
     evidence: dict[str, list[dict[str, Any]]] = {"lru": [], "chain": []}
     for policy in ("lru", "chain"):
@@ -204,43 +215,51 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
             point = root / policy / str(value) / f"attempt-{attempt}"
             if policy == "chain" and value not in reference_by_value:
                 reference_point = root / "lru-reference" / str(value)
-                run_native(
+                reference_result, reference_rows = run_native(
                     args,
                     policy="lru",
                     trace=trace,
                     output_dir=reference_point,
                     request_rate=args.request_rate,
                 )
-                reference_by_value[value] = reference_point
-            result, _ = run_native(
+                reference_by_value[value] = (
+                    reference_point,
+                    reference_result,
+                    reference_rows,
+                )
+            reference = reference_by_value.get(value)
+            result, rows = run_native(
                 args,
                 policy=policy,
                 trace=trace,
                 output_dir=point,
                 request_rate=args.request_rate,
                 reference_result=(
-                    reference_by_value.get(value) if policy == "chain" else None
+                    reference[0] if policy == "chain" and reference is not None else None
                 ),
             )
             if policy == "lru" and value not in reference_by_value:
-                reference_by_value[value] = point
-            physical = result["physical_prefix_reuse"]
-            reuse_rate = physical.get("continuous_reuse_rate")
-            outputs_match = result.get("output_comparison", {}).get("all_match")
-            passed = (
-                int(result["requests"]["failed"]) == 0
-                and physical["valid"] is True
-                and isinstance(reuse_rate, (int, float))
-                and float(reuse_rate) >= args.minimum_reuse_rate
-                and (policy == "lru" or outputs_match is True)
+                reference_by_value[value] = (point, result, rows)
+                reference = reference_by_value[value]
+            offered_rps = float(
+                args.request_rate or result["requests"]["request_rate"]
             )
-            reason = "" if passed else "correctness_or_reuse_threshold"
+            assessment = evaluate_capacity_point(
+                result,
+                rows,
+                policy=policy,
+                offered_rps=offered_rps,
+                lru_reference=reference[1] if reference is not None else None,
+                minimum_reuse_rate=args.minimum_reuse_rate,
+            )
+            passed = bool(assessment["passed"])
+            reason = ",".join(assessment["failures"])
             evidence[policy].append(
                 {
                     "working_set": value,
                     "attempt": attempt,
                     "result": str((point / "result.json").resolve()),
-                    "passed": passed,
+                    **assessment,
                 }
             )
             return passed, reason
@@ -306,6 +325,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ab = commands.add_parser("ab", help="run one fixed-point LRU/chain comparison")
     _common(ab)
     ab.add_argument("--request-rate", type=float)
+    ab.add_argument(
+        "--lru-dir",
+        type=Path,
+        help="reuse an already closed LRU run directory and run chain only",
+    )
 
     throughput = commands.add_parser("throughput", help="find sustainable RPS")
     _common(throughput)
@@ -324,8 +348,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     capacity.add_argument("--request-rate", type=float)
     capacity.add_argument("--start-capacity", type=int, required=True)
     capacity.add_argument("--max-capacity", type=int, required=True)
-    capacity.add_argument("--capacity-resolution", type=int, default=1)
-    capacity.add_argument("--minimum-reuse-rate", type=float, required=True)
+    capacity.add_argument("--capacity-resolution", type=int, default=240)
+    capacity.add_argument(
+        "--minimum-reuse-rate",
+        type=float,
+        default=CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE,
+    )
     capacity.add_argument("--confirmations", type=int, default=2)
 
     scorecard = commands.add_parser("scorecard", help="combine completed measurements")

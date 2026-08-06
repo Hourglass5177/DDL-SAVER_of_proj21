@@ -39,9 +39,14 @@ promotion 只保留实际需要的机制：CPU-ready 块直接 pin；SSD 缺失�
 
 ## GPU hook
 
-vLLM 补丁只增加窄接口，不替换 scheduler/cache manager：输入为当前候选、完整 group、ref/protected
-状态和容量需求；输出为有序动作；回调返回 applied victims。默认无注册 hook 时保持 vLLM 原行为。
-SAVER adapter 注册同一个 chain coordinator，使 GPU 与 CPU replacement 共享证据和反馈。
+vLLM 补丁只增加窄接口，不替换 scheduler/cache manager。free queue 先保证候选可逐出；hook 只收到
+最旧 64 项内的不透明 key、临时窗口位置和容量需求，返回 admission mask 或 victim 窗口位置，随后
+接收实际 admitted/bypassed keys 与 applied victims。默认无注册 hook、单次申请超过 64 blocks 或
+无法在窗口内完整释放时保持 vLLM 原行为。首版只为单一 KV group 注册 hook；hybrid 模型仍走原生路径。
+
+SAVER adapter 让 GPU 与 CPU replacement 共享 chain coordinator。云端固定点证明 hook 的动作与反馈
+路径有效，但也证明当前把 CPU second-touch admission 原样用于 GPU 会过早绕过热前缀；这一路径当前
+为 No-Go，不作为性能候选继续扩展。
 
 ## 指标
 

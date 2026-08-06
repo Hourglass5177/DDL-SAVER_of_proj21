@@ -9,7 +9,11 @@ import subprocess
 import sys
 import time
 
-from src.integration.vllm.offloading.metrics import OffloadMetrics, _MetricsSink
+from src.integration.vllm.offloading.metrics import (
+    OffloadMetrics,
+    _MetricsSink,
+    aggregate_metrics,
+)
 
 
 def test_sink_retries_short_writes(tmp_path, monkeypatch):
@@ -41,6 +45,38 @@ def test_nonterminal_event_flushes_on_periodic_cycle(tmp_path):
         time.sleep(0.02)
 
     assert "external_lookup" in metrics.path.read_text()
+
+
+def test_gpu_apc_funnel_is_reduced_into_native_summary(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "gpu-hook", "scheduler")
+    metrics.record(
+        "gpu_apc_admission_decision",
+        success=True,
+        blocks=10,
+        admitted_blocks=7,
+        bypassed_blocks=3,
+    )
+    metrics.record(
+        "gpu_apc_victim_decision",
+        success=True,
+        blocks=8,
+        candidate_blocks=8,
+        selected_blocks=0,
+        required_blocks=2,
+        lru_fallback=True,
+        reason="insufficient_evidence",
+    )
+
+    funnel = aggregate_metrics(tmp_path, "gpu-hook")["gpu_apc_funnel"]
+
+    assert funnel["gpu_apc_admission_decision"]["totals"] == {
+        "admitted_blocks": 7,
+        "bypassed_blocks": 3,
+    }
+    assert funnel["gpu_apc_victim_decision"]["totals"]["lru_fallback"] == 1
+    assert funnel["gpu_apc_victim_decision"]["reasons"] == {
+        "insufficient_evidence": 1
+    }
 
 
 def test_completed_external_load_survives_immediate_sigterm(tmp_path):

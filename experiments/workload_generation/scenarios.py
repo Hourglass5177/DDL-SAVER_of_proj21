@@ -7,6 +7,7 @@ from .model import ContentNode, RequestSpec, ResourcePoolSpec, WorkloadPointSpec
 
 BLOCK_TOKENS = 16
 OUTPUT_TOKENS = 32
+CAPACITY_PREFIX_BLOCKS = 240
 
 
 def _pool(point_id: str) -> ResourcePoolSpec:
@@ -111,6 +112,46 @@ def build_tier_weighted_point() -> WorkloadPointSpec:
     return point
 
 
+def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
+    """Build one learn/shift/recall member of the canonical capacity family."""
+    if total_blocks < 960 or total_blocks % CAPACITY_PREFIX_BLOCKS:
+        raise ValueError("capacity total blocks must be a multiple of 240 at least 960")
+    prefix_count = total_blocks // CAPACITY_PREFIX_BLOCKS
+    learn_count = (prefix_count + 1) // 2
+    shift_count = prefix_count // 2
+    point_id = f"canonical-capacity-{total_blocks}-blocks"
+    learn = tuple(f"capacity-learn-{index}" for index in range(learn_count))
+    shift = tuple(f"capacity-shift-{index}" for index in range(shift_count))
+
+    def hot_cold_order(leaves: tuple[str, ...]) -> tuple[int, ...]:
+        return tuple(index for cold in range(1, len(leaves)) for index in (0, 0, cold, cold))
+
+    learn_order = hot_cold_order(learn)
+    shift_order = hot_cold_order(shift)
+    point = WorkloadPointSpec(
+        point_id,
+        "adaptability",
+        BLOCK_TOKENS,
+        _nodes((*learn, *shift)),
+        _requests(
+            point_id,
+            "canonical_capacity",
+            (
+                ("learn", learn, learn_order),
+                ("shift", shift, shift_order),
+                ("recall", learn, learn_order),
+            ),
+        ),
+        _pool(point_id),
+        (
+            f"Learn/shift/recall capacity point with {prefix_count} unique prefixes "
+            f"and {total_blocks} total unique prefix blocks."
+        ),
+    )
+    point.validate()
+    return point
+
+
 def build_native_workloads() -> tuple[WorkloadPointSpec, ...]:
     return (
         build_abrupt_recall_point(),
@@ -119,4 +160,9 @@ def build_native_workloads() -> tuple[WorkloadPointSpec, ...]:
     )
 
 
-__all__ = ["BLOCK_TOKENS", "build_native_workloads"]
+__all__ = [
+    "BLOCK_TOKENS",
+    "CAPACITY_PREFIX_BLOCKS",
+    "build_capacity_point",
+    "build_native_workloads",
+]

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .model import WORKLOAD_SUITE_SCHEMA_VERSION
 from .materialize import write_canonical_bundle, write_json
-from .scenarios import build_native_workloads
+from .scenarios import build_capacity_point, build_native_workloads
 
 
 def _path(value: str) -> Path:
@@ -24,10 +24,15 @@ def main() -> int:
     parser.add_argument("--format", choices=("canonical",), default="canonical")
     parser.add_argument("--model-path", type=_path)
     parser.add_argument("--request-rate", type=float)
+    parser.add_argument("--capacity-blocks", type=int, action="append", default=[])
     parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
 
-    available_points = build_native_workloads()
+    available_points = (
+        tuple(build_capacity_point(value) for value in args.capacity_blocks)
+        if args.capacity_blocks
+        else build_native_workloads()
+    )
     if args.list:
         print("\n".join(point.point_id for point in available_points))
         return 0

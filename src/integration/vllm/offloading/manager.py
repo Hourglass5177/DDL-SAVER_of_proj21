@@ -34,7 +34,11 @@ from src.saver.engine.tier_exchange import (
     plan_tier_exchange_store,
 )
 
-from .policy import SAVERAdvisoryCachePolicy, SAVERPolicyCoordinator
+from .policy import (
+    SAVERAdvisoryCachePolicy,
+    SAVERGPUAPCHook,
+    SAVERPolicyCoordinator,
+)
 from .metrics import OffloadMetrics
 
 
@@ -559,6 +563,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
+        self._gpu_apc_hook = (
+            SAVERGPUAPCHook(coordinator)
+            if coordinator.policy_mode == "chain"
+            and coordinator.expected_kv_groups == 1
+            else None
+        )
         self._promotion_stall_timeout_ns = max(
             1, int(float(promotion_stall_timeout_s) * 1_000_000_000)
         )
@@ -596,6 +606,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_pressure_best_deficit = 0
         self._backing_context = ReqContext("__saver_deferred_backing__")
         self._backing_defer_reason: str | None = None
+
+    def get_gpu_apc_hook(self) -> SAVERGPUAPCHook | None:
+        return self._gpu_apc_hook
 
     def _next_flight_generation(self) -> int:
         """Return a manager-local generation for one physical promotion flight.

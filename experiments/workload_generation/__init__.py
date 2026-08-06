@@ -6,12 +6,13 @@ from .model import (
     ResourcePoolSpec,
     WorkloadPointSpec,
 )
-from .scenarios import build_native_workloads
+from .scenarios import build_capacity_point, build_native_workloads
 
 __all__ = [
     "ContentNode",
     "RequestSpec",
     "ResourcePoolSpec",
     "WorkloadPointSpec",
+    "build_capacity_point",
     "build_native_workloads",
 ]

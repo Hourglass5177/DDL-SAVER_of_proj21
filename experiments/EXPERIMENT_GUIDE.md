@@ -66,3 +66,15 @@ python -m experiments.run_competition_metrics ab \
 其`--trace`可使用`{value}`占位符指向预先由canonical IR物化的不同容量bundle。两项完成后用
 `scorecard`合并`competition.json`、`capacity.json`和`throughput.json`，得到有效上下文扩展倍数与
 可持续RPS倍数。边界搜索只运行LRU与chain；每次原生执行仍保存完整的`result.json`与请求明细。
+
+容量 family 的值表示所有 learn/shift 前缀的唯一 blocks 总数，每条前缀固定 240 blocks：
+
+```bash
+python -m experiments.workload_generation \
+  --capacity-blocks 960 --capacity-blocks 1200 \
+  --format canonical --model-path /path/to/Qwen3-4B \
+  --request-rate 3 --output-dir tmp/capacity-workloads
+```
+
+已闭合且输入边界未变的 LRU 固定点可通过 `ab --lru-dir /path/to/lru` 只读继承。容量与吞吐搜索
+必须等待 `docs/current-status.md` 的单独书面 Go；当前 GPU second-touch admission 已在 Fast 停止。
