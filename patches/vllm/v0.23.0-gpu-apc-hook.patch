@@ -8,13 +8,13 @@ index 4202f52..c5206af 100644
  from collections.abc import Iterable, Sequence
 -from typing import Any
 +from typing import Any, Protocol
- 
+
  from vllm.distributed.kv_events import (
      MEDIUM_GPU,
 @@ -31,6 +31,33 @@ from vllm.v1.request import Request
  logger = init_logger(__name__)
- 
- 
+
+
 +class GPUAPCHook(Protocol):
 +    """Optional scheduler policy hook for GPU prefix-cache placement."""
 +
@@ -47,18 +47,18 @@ index 4202f52..c5206af 100644
      Cache of blocks that are used for prefix caching. It caches blocks
 @@ -180,6 +207,10 @@ class BlockPool:
          self.kv_event_queue: list[KVCacheEvent] = []
- 
+
          self.metrics_collector = metrics_collector
 +        self.gpu_apc_hook: GPUAPCHook | None = None
 +
 +    def set_gpu_apc_hook(self, hook: GPUAPCHook | None) -> None:
 +        self.gpu_apc_hook = hook
- 
+
      def get_cached_block(
          self, block_hash: BlockHash, kv_cache_group_ids: list[int]
 @@ -261,9 +292,37 @@ class BlockPool:
              )
- 
+
          new_block_hashes = block_hashes[num_cached_blocks:]
 +        admission_mask: list[bool] | None = None
 +        admission_candidates: list[tuple[int, BlockHashWithGroupId]] = []
@@ -107,7 +107,7 @@ index 4202f52..c5206af 100644
 +                admitted_keys.append(block_hash_with_group_id)
              if new_hashes is not None:
                  new_hashes.append(maybe_convert_block_hash(block_hash))
- 
+
 +        if self.gpu_apc_hook is not None:
 +            assert admitted_keys is not None
 +            self.gpu_apc_hook.close_admission(
@@ -132,19 +132,19 @@ index 4202f52..c5206af 100644
 @@ -344,6 +419,11 @@ class BlockPool:
          if num_blocks > self.get_num_free_blocks():
              raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
- 
+
 +        if self.gpu_apc_hook is not None and 0 < num_blocks <= 64:
 +            hooked = self._get_new_blocks_with_gpu_apc_hook(num_blocks)
 +            if hooked is not None:
 +                return hooked
 +
          ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
- 
+
          # In order to only iterate the list once, we duplicated code a bit
 @@ -362,6 +442,64 @@ class BlockPool:
                      self.metrics_collector.on_block_allocated(block)
          return ret
- 
+
 +    def _get_new_blocks_with_gpu_apc_hook(
 +        self, num_blocks: int
 +    ) -> list[KVCacheBlock] | None:
