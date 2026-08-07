@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
+
 from experiments.workload_generation.model import (
     ContentNode,
     RequestSpec,
@@ -10,6 +12,7 @@ from experiments.workload_generation.model import (
     WorkloadPointSpec,
 )
 from experiments.workload_generation.materialize import write_canonical_bundle
+from experiments.workload_generation.scenarios import build_capacity_point
 from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
 from src.runtime.adaptive_trace import load_trace, verify_canonical_token_lcp
 from src.runtime.native_runner import (
@@ -77,6 +80,11 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
     config = json.loads(command[command.index("--kv-transfer-config") + 1])
 
     assert parsed.policy == "chain"
+    assert config["kv_connector"] == "SAVEROffloadingConnector"
+    assert (
+        config["kv_connector_module_path"]
+        == "src.integration.vllm.offloading.connector"
+    )
     assert config["kv_connector_extra_config"]["policy_mode"] == "chain"
     assert "metrics_mode" not in config["kv_connector_extra_config"]
 
@@ -93,6 +101,27 @@ def test_gpu_blocks_reaches_vllm_override(tmp_path):
     command = build_server_command(parsed, metrics_dir=tmp_path / "events", run_id="run")
     position = command.index("--num-gpu-blocks-override")
     assert command[position + 1] == "727"
+
+
+def test_capacity_family_value_is_total_blocks_with_fixed_prefix_geometry():
+    point = build_capacity_point(960)
+
+    assert point.point_id == "canonical-capacity-960-blocks"
+    assert {node.block_count for node in point.nodes} == {240}
+    assert sum(node.block_count for node in point.nodes) == 960
+    assert len([node for node in point.nodes if "learn" in node.content_id]) == 2
+    assert len([node for node in point.nodes if "shift" in node.content_id]) == 2
+    assert {request.phase for request in point.requests} == {"learn", "shift", "recall"}
+    assert [request.leaf_id for request in point.requests[:4]] == [
+        "capacity-learn-0",
+        "capacity-learn-0",
+        "capacity-learn-1",
+        "capacity-learn-1",
+    ]
+    assert len(point.requests) == 12
+
+    with pytest.raises(ValueError, match="at least 960"):
+        build_capacity_point(720)
 
 
 class _Stream:

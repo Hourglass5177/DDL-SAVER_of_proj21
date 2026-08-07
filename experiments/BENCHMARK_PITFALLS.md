@@ -11,6 +11,43 @@
 - chain使用LRU的`requests.jsonl`做逐请求文本比较；任何请求错误或文本不一致都会使该请求失败。
 - 进程清理只针对当前runner直接启动的独立进程组，不使用全局进程匹配。
 
+## Workload与trace语义易漏项
+
+- **接口支持不等于正式场景覆盖。** `parent_id`、LCP materializer或micro test存在，不能证明活跃
+  workload真的包含增长链或branch。审计时直接统计正式场景的parent edge、每session长度序列、branch、
+  root数、请求数和访问顺序；不能只读数据模型与测试工具。
+- 固定prefix反复访问只适合作为static recall calibration，不能外推为多会话增长、有效上下文扩展或
+  agent branch收益。真正的conversation点必须让同一session逐轮增长，并让下一轮继承上一轮已提交
+  上下文；独立suffix用完即丢不算增长。
+- 仓库清理或场景合并必须比较修改前后的**行为覆盖清单**，至少关注growing、branch、stable、drift和
+  tier pressure。代码路径更少不代表实验能力没有退化；不要原样恢复旧analysis runner，只恢复仍有
+  决策价值的native-canonical语义。
+- 不同逻辑prefix可能因统一模板开头产生意外的完整block LCP，使cold请求实际命中。用目标模型
+  tokenizer检查不同root的首个完整block和cold请求LCP，不能把content ID不同当作token内容不同。
+- 相邻的同prefix重复访问会让aggregate hit主要反映即时二次访问，而不是跨shift survival。固定点应
+  单独核对即时重复、跨phase recall和增长链复用各自贡献，避免一个总数掩盖负收益。
+- `learn/shift/recall`字段只是标签；固定rate并发发送时phase可能交叠。只有执行时序确实满足假设，或
+  指标按真实请求阶段解释时，才能声称测到了“shift后的recall”。
+- capacity搜索必须尽量只改变working set。若容量点同时改变请求数、访问频率、冷热比例或suffix总量，
+  得到的是复合负载边界，不能宣传为有效上下文扩展倍数。
+- trace中的tenant/session/resource pool若没有进入server路由或实际容量配置，只是分析元数据。资源
+  压力与A/B公平性以runner完整argv和实际GPU/CPU/SSD geometry为准。
+
+## 指标与runner易漏项
+
+- 物理复用的eligible范围来自tokenizer验证后的完整block LCP，不是整个prompt长度。cold请求、独立
+  suffix和不足一个block的LCP不能进入可复用分母。
+- 输出reference必须与候选保持同trace、arrival rate和执行边界。不同rate或不同batch shape的独立
+  server可能产生低精度数值路径差异，不能复用第一个LRU run作为全部chain rate的reference。
+- runner子进程失败时不能读取目录里的旧结果；先看本次return code，再读取本次新输出目录。继承LRU
+  时直接核对关键argv与trace/resource配置，不用文件存在代替同边界证据。
+- request goodput和token throughput要区分成功完成与尝试流量；失败请求的token不能制造吞吐提升。
+  高rate边界同时看dispatch lag，不能把客户端semaphore排队藏在TTFT计时之前。
+- `cached_tokens`细节或external完成事件缺失时，物理来源是`N/A`，不是0，也不能默认归为GPU-local。
+  同一请求发生多次external load时要合并所有完整KV group，不能只保留最后一次完成事件。
+- scorecard只使用已确认的边界和实际存在的service指标；实现中的`>`/`>=`、source改善条件必须与
+  当前冲刺书面口径一致，避免代码与结论使用两套通过标准。
+
 ## 数据层定位
 
 - SSD store按完整job保留slot；所有stripe成功后才发布catalog。load先读入共享staging，所有stripe

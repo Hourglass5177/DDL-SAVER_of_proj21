@@ -9,6 +9,7 @@
 | `src/runtime/prefix_reuse_metrics.py` | 连续 prefix / scatter reducer |
 | `experiments/run_competition_metrics.py` | 只编排同一 native runner 的固定点和正式边界 |
 | `experiments/workload_generation/` | parent-chain IR 与 canonical tokenizer 物化 |
+| `patches/vllm/` | 锁定 vLLM 版本的最窄 GPU APC hook 补丁 |
 | `tests/test_saver/` | 当前活跃状态机的聚焦测试 |
 | `docs/contest/` | 比赛原始材料 |
 

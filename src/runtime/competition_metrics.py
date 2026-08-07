@@ -11,6 +11,18 @@ T = TypeVar("T", int, float)
 Probe = Callable[[T, int], tuple[bool, str]]
 
 
+FROZEN_TTFT_SLO_S = 0.34678862728178506
+FROZEN_E2E_SLO_S = 0.7422570882365108
+CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE = 0.60
+CAPACITY_MINIMUM_GOODPUT_RATIO = 0.95
+CAPACITY_MINIMUM_CHAIN_TOKEN_THROUGHPUT_RATIO = 0.95
+GPU_APC_HOOK_EVENTS = (
+    "gpu_apc_admission_decision",
+    "gpu_apc_victim_decision",
+    "gpu_apc_victim_applied",
+)
+
+
 @dataclass(frozen=True)
 class ProbeRecord(Generic[T]):
     value: T
@@ -155,6 +167,125 @@ def _percentile(values: list[float], percentile: float) -> float | None:
     return ordered[index]
 
 
+def _mean(values: list[float]) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+def summarize_request_performance(
+    result: dict,
+    request_rows: list[dict],
+    *,
+    offered_rps: float | None = None,
+    ttft_slo_s: float = FROZEN_TTFT_SLO_S,
+    e2e_slo_s: float = FROZEN_E2E_SLO_S,
+) -> dict:
+    """Summarize one run against the frozen fixed-point latency SLO."""
+    if offered_rps is None:
+        offered_rps = float(result["requests"]["request_rate"])
+    successful = [row for row in request_rows if row.get("success")]
+    ttft = [float(row["ttft_s"]) for row in successful]
+    e2e = [float(row["e2e_s"]) for row in successful]
+    dispatch_lag = [float(row["dispatch_lag_ms"]) for row in request_rows]
+    slo = evaluate_slo(
+        result,
+        request_rows,
+        offered_rps=offered_rps,
+        ttft_p95_s=ttft_slo_s,
+        e2e_p95_s=e2e_slo_s,
+    )
+    return {
+        "slo": {"ttft_s": ttft_slo_s, "e2e_s": e2e_slo_s},
+        "passed": slo["passed"],
+        "failures": slo["failures"],
+        "offered_rps": offered_rps,
+        "request_goodput": slo["request_goodput"],
+        "ttft_s": {"mean": _mean(ttft), "p95": _percentile(ttft, 0.95)},
+        "e2e_s": {"mean": _mean(e2e), "p95": _percentile(e2e, 0.95)},
+        "dispatch_lag_ms": {
+            "p95": _percentile(dispatch_lag, 0.95),
+            "p99": _percentile(dispatch_lag, 0.99),
+        },
+    }
+
+
+def summarize_gpu_apc_hooks(result: dict) -> dict:
+    """Select the competition-facing counters for the three GPU APC hooks."""
+    saver = result.get("saver", {})
+    counts = saver.get("event_counts", {})
+    blocks = saver.get("event_blocks", {})
+    latency = saver.get("latency_us", {})
+    funnel = saver.get("gpu_apc_funnel", {})
+    return {
+        event: {
+            "count": int(counts.get(event, 0) or 0),
+            "blocks": int(blocks.get(event, 0) or 0),
+            "latency_us": latency.get(event),
+            "funnel": funnel.get(event, {"totals": {}, "reasons": {}}),
+        }
+        for event in GPU_APC_HOOK_EVENTS
+    }
+
+
+def evaluate_capacity_point(
+    result: dict,
+    request_rows: list[dict],
+    *,
+    policy: str,
+    offered_rps: float,
+    lru_reference: dict | None = None,
+    minimum_reuse_rate: float = CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE,
+) -> dict:
+    """Evaluate the fixed correctness, physical reuse, and service guardrails."""
+    physical = result["physical_prefix_reuse"]
+    reuse_rate = physical.get("continuous_reuse_rate")
+    outputs_match = result.get("output_comparison", {}).get("all_match")
+    request_performance = summarize_request_performance(
+        result,
+        request_rows,
+        offered_rps=offered_rps,
+    )
+    fallback_count = sum(
+        int(count)
+        for event, count in result.get("saver", {}).get("event_counts", {}).items()
+        if "fallback" in event
+    )
+    checks = {
+        "output_correct": (
+            int(result["requests"]["failed"]) == 0
+            and (policy == "lru" or outputs_match is True)
+        ),
+        "physical_reuse": (
+            physical["valid"] is True
+            and isinstance(reuse_rate, (int, float))
+            and float(reuse_rate) >= minimum_reuse_rate
+        ),
+        "goodput": (
+            request_performance["request_goodput"]
+            >= offered_rps * CAPACITY_MINIMUM_GOODPUT_RATIO
+        ),
+        "data_plane_fallback_zero": fallback_count == 0,
+        "chain_token_throughput": (
+            policy != "chain"
+            or (
+                lru_reference is not None
+                and float(result["requests"]["total_token_throughput"])
+                >= float(lru_reference["requests"]["total_token_throughput"])
+                * CAPACITY_MINIMUM_CHAIN_TOKEN_THROUGHPUT_RATIO
+            )
+        ),
+    }
+    return {
+        "passed": all(checks.values()),
+        "failures": [name for name, passed in checks.items() if not passed],
+        "checks": checks,
+        "continuous_reuse_rate": reuse_rate,
+        "request_goodput": request_performance["request_goodput"],
+        "data_plane_fallback_count": fallback_count,
+        "offered_rps": offered_rps,
+        "total_token_throughput": result["requests"]["total_token_throughput"],
+    }
+
+
 def evaluate_slo(
     result: dict,
     request_rows: list[dict],
@@ -201,7 +332,12 @@ def evaluate_slo(
     }
 
 
-def fixed_point_summary(lru: dict, chain: dict) -> dict:
+def fixed_point_summary(
+    lru: dict,
+    chain: dict,
+    lru_request_rows: list[dict] | None = None,
+    chain_request_rows: list[dict] | None = None,
+) -> dict:
     """Summarize one same-boundary LRU/chain native comparison."""
     lru_prefix = lru["physical_prefix_reuse"]
     chain_prefix = chain["physical_prefix_reuse"]
@@ -244,18 +380,120 @@ def fixed_point_summary(lru: dict, chain: dict) -> dict:
             ),
         }
 
+    def value_delta(baseline: float | int | None, candidate: float | int | None) -> dict:
+        return {
+            "lru": baseline,
+            "chain": candidate,
+            "delta": (
+                candidate - baseline
+                if isinstance(baseline, (int, float))
+                and isinstance(candidate, (int, float))
+                else None
+            ),
+            "relative": (
+                candidate / baseline - 1.0
+                if isinstance(baseline, (int, float))
+                and isinstance(candidate, (int, float))
+                and baseline
+                else None
+            ),
+        }
+
+    def request_performance(result: dict, rows: list[dict] | None) -> dict:
+        if rows is not None:
+            return summarize_request_performance(result, rows)
+        return result.get("request_performance", {})
+
+    lru_performance = request_performance(lru, lru_request_rows)
+    chain_performance = request_performance(chain, chain_request_rows)
+    lru_hooks = summarize_gpu_apc_hooks(lru)
+    chain_hooks = summarize_gpu_apc_hooks(chain)
+
     outputs_match = chain.get("output_comparison", {}).get("all_match")
     physical_valid = bool(lru_prefix.get("valid")) and bool(chain_prefix.get("valid"))
+    lru_reused = lru_prefix.get("continuous_reused_tokens")
+    chain_reused = chain_prefix.get("continuous_reused_tokens")
+    lru_goodput = lru_performance.get("request_goodput")
+    chain_goodput = chain_performance.get("request_goodput")
+    service_metrics_available = (
+        isinstance(lru_goodput, (int, float))
+        and isinstance(chain_goodput, (int, float))
+        and isinstance(chain_performance.get("passed"), bool)
+    )
+    service_preserved = (
+        not service_metrics_available
+        or (
+            chain_goodput >= lru_goodput
+            and chain_performance.get("passed") is True
+        )
+    )
+    total_token_preserved = (
+        float(chain["requests"]["total_token_throughput"])
+        >= float(lru["requests"]["total_token_throughput"])
+    )
     passed = (
         int(lru["requests"].get("failed", 0)) == 0
         and int(chain["requests"].get("failed", 0)) == 0
         and physical_valid
         and outputs_match is True
+        and isinstance(lru_reused, (int, float))
+        and isinstance(chain_reused, (int, float))
+        and chain_reused > lru_reused
+        and service_preserved
+        and total_token_preserved
     )
     return {
         "passed": passed,
         "request_throughput": delta("request_throughput"),
         "total_token_throughput": delta("total_token_throughput"),
+        "frozen_slo": {
+            "ttft_s": FROZEN_TTFT_SLO_S,
+            "e2e_s": FROZEN_E2E_SLO_S,
+        },
+        "request_goodput": value_delta(
+            lru_performance.get("request_goodput"),
+            chain_performance.get("request_goodput"),
+        ),
+        "ttft_s": {
+            field: value_delta(
+                lru_performance.get("ttft_s", {}).get(field),
+                chain_performance.get("ttft_s", {}).get(field),
+            )
+            for field in ("mean", "p95")
+        },
+        "e2e_s": {
+            field: value_delta(
+                lru_performance.get("e2e_s", {}).get(field),
+                chain_performance.get("e2e_s", {}).get(field),
+            )
+            for field in ("mean", "p95")
+        },
+        "dispatch_lag_ms": {
+            field: value_delta(
+                lru_performance.get("dispatch_lag_ms", {}).get(field),
+                chain_performance.get("dispatch_lag_ms", {}).get(field),
+            )
+            for field in ("p95", "p99")
+        },
+        "gpu_apc_hooks": {
+            event: {
+                "count": value_delta(
+                    lru_hooks[event]["count"], chain_hooks[event]["count"]
+                ),
+                "blocks": value_delta(
+                    lru_hooks[event]["blocks"], chain_hooks[event]["blocks"]
+                ),
+                "latency_us": {
+                    "lru": lru_hooks[event]["latency_us"],
+                    "chain": chain_hooks[event]["latency_us"],
+                },
+                "funnel": {
+                    "lru": lru_hooks[event]["funnel"],
+                    "chain": chain_hooks[event]["funnel"],
+                },
+            }
+            for event in GPU_APC_HOOK_EVENTS
+        },
         "physical_prefix_valid": physical_valid,
         "continuous_reused_tokens": physical_delta("continuous_reused_tokens"),
         "continuous_reuse_rate": physical_delta("continuous_reuse_rate"),
@@ -308,10 +546,19 @@ def build_competition_scorecard(
 
 __all__ = [
     "BoundaryResult",
+    "CAPACITY_MINIMUM_CHAIN_TOKEN_THROUGHPUT_RATIO",
+    "CAPACITY_MINIMUM_GOODPUT_RATIO",
+    "CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE",
+    "FROZEN_E2E_SLO_S",
+    "FROZEN_TTFT_SLO_S",
+    "GPU_APC_HOOK_EVENTS",
     "ProbeRecord",
     "build_competition_scorecard",
+    "evaluate_capacity_point",
     "evaluate_slo",
     "fixed_point_summary",
     "search_integer_boundary",
     "search_sustainable_rate",
+    "summarize_gpu_apc_hooks",
+    "summarize_request_performance",
 ]

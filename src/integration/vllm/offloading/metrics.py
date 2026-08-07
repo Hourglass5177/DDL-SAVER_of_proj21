@@ -20,6 +20,22 @@ _IMMEDIATE_FLUSH_EVENTS = {
     "ssd_load_complete",
     "ssd_store_complete",
 }
+_GPU_APC_FUNNEL_FIELDS = {
+    "gpu_apc_admission_decision": ("admitted_blocks", "bypassed_blocks"),
+    "gpu_apc_victim_decision": (
+        "candidate_blocks",
+        "selected_blocks",
+        "required_blocks",
+        "lru_fallback",
+    ),
+    "gpu_apc_victim_applied": (
+        "selected_blocks",
+        "applied_blocks",
+        "demoted_blocks",
+        "dropped_blocks",
+        "committed_groups",
+    ),
+}
 
 
 class _MetricsSink:
@@ -269,6 +285,8 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     event_tokens: dict[str, int] = defaultdict(int)
     latency_samples: dict[str, list[float]] = defaultdict(list)
     phase_samples: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+    gpu_apc_totals: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    gpu_apc_reasons: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     processes: set[tuple[str, int]] = set()
     identity: dict[str, Any] = {}
 
@@ -289,6 +307,12 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         for field, value in event.items():
             if field.endswith("_us") and isinstance(value, (int, float)) and value >= 0:
                 phase_samples[name][field].append(float(value))
+        for field in _GPU_APC_FUNNEL_FIELDS.get(name, ()):
+            value = event.get(field)
+            if isinstance(value, (bool, int, float)):
+                gpu_apc_totals[name][field] += int(value)
+        if name in _GPU_APC_FUNNEL_FIELDS and event.get("reason"):
+            gpu_apc_reasons[name][str(event["reason"])] += count
         processes.add((str(event.get("role") or "unknown"), int(event.get("pid", 0) or 0)))
         if name == "process_start" and not identity:
             identity = {
@@ -318,6 +342,13 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
         "event_tokens": dict(event_tokens),
         "latency_us": latency_us,
         "phase_latency_us": phase_latency_us,
+        "gpu_apc_funnel": {
+            name: {
+                "totals": dict(gpu_apc_totals[name]),
+                "reasons": dict(gpu_apc_reasons[name]),
+            }
+            for name in _GPU_APC_FUNNEL_FIELDS
+        },
         "external_gpu_loads": external,
     }
 
