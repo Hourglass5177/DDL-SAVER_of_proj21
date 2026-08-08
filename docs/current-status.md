@@ -18,8 +18,8 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
   barrier、token LCP、model route、单变量 capacity 和 tier geometry；非 tier 历史容量只作描述。
 - 原生 runner 在启动前核对最大请求与 GPU block geometry；probe 前冻结 measured metrics，probe
   不污染吞吐、物理 prefix、fallback、tier store 或资源统计。
-- 输出资格改为测量阶段显式 target 对比同 server salted GPU reference；物理来源只取 target 原请求，
-  不再要求探针阶段重复 SSD 命中。
+- 输出资格使用稳定suffix的测量阶段target，对比同server、同cached boundary的GPU reference；物理
+  来源只取target原请求，tier只要求任一external，SSD压力由独立tier qualification证明。
 - vLLM 将 GPU`num_computed_tokens`传给 SAVER manager；promotion/direct-ready load 能把 GPU prefix
   base 合入绝对逻辑位置，scan 外 key 保持 batch-only。云端受影响测试在`9e5ece1`为71项、在
   `970509f`为57项通过。
@@ -27,7 +27,7 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 当前任务
 
-重新物化带稳定输出锚点的唯一 tier 固定点并闭合chain正确性；通过后进行一次LRU/chain Fast比较。
+本轮tier固定点修复与Fast A/B已完成；chain在物理prefix与吞吐guardrail均败于LRU，停止该方向。
 
 ## 本轮书面 Go
 
@@ -47,24 +47,32 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
    manager生命周期聚焦3项、同边界probe聚焦8项通过，48e1d4f原生run的物理prefix已恢复有效。
 2. 旧b09尾部使Qwen首token候选精确同分、margin=0，纯GPU同boundary也会在`1`/`3`间翻转；这已证明
    是benchmark误判而非数据损坏。output probe target的最后suffix改为重复单token稳定锚点。
-3. 保持 b09 为 tier 输出 target：它在最近两次原生 run 均实际包含 SSD；每次仍必须由 measured
-   completion 重新证明来源。不得退回不稳定的 b06 或动态挑选通过项。
+3. 保持b09为固定output target；LRU从CPU恢复，chain从CPU+SSD恢复，均为完整external load且输出
+   正确。不得动态挑选通过项，也不得把具体CPU/SSD来源写成跨策略共同门禁。
 4. 稳定锚点在纯GPU 1,344/1,472-token boundary均逐字生成32个` A`，全序列最小top1-top2 margin
-   分别为6.25/6.125。下一步重新物化Qwen tier点并运行一次chain正确性；通过前不运行A/B。
+   分别为6.25/6.125；018b2a6 chain原生正确性已通过，LRU/chain均为48/48成功且物理/tier有效。
+5. output target要求任一完整external恢复；具体CPU或SSD来源由策略决定，SSD promotion另由tier
+   qualification证明。018b2a6 LRU的b09为CPU，chain为CPU+SSD，两者输出均与GPU reference一致。
 
 ## 停止条件
 
-- 最新 authority：`/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-48e1d4f/result.json`，
-  commit`48e1d4f`、dirty=false、Qwen3-4B、3 RPS、GPU/CPU/SSD=160/192/224、48/48请求成功。
-- tier qualification有效：45次CPU store、58次SSD store、482个CPU→SSD重叠key-block；b09 measured
-  source为`cpu_primary + ssd_promotion`。
-- direct-ready绝对位置已闭合，物理连续prefix为36,656/40,912 tokens、有效；b09的0..41 blocks为
-  GPU-local，42..83为完整external load，连续命中1,344 tokens。
+- 最新authority：`/root/autodl-tmp/d1d80bb-qualification/fast-comparison-b52d4eb.json`；LRU与chain
+  原始run分别在`native-tier-lru-018b2a6`和`native-tier-chain-018b2a6`，commit`018b2a6`、dirty=false、
+  Qwen3-4B、3 RPS、GPU/CPU/SSD=160/192/224、均48/48成功。两者run contract相等。
+- 新manifest的trace与两次run所用trace逐字节相同；在`b52d4eb`的`any_external`合同下离线重算，
+  LRU与chain output qualification均有效，physical和tier qualification也均有效。
+- chain观测45次CPU store、58次SSD store、478个CPU→SSD重叠key-block；LRU分别为48/75/488。
+  chain b09的0..41 blocks为GPU-local、42..83为完整external，连续命中1,344 tokens。
 - GPU reset保留external connector后的singleton b09命中1,472 tokens，输出仍为`1a355...`；纯GPU
   1,344/1,472-token reference也能生成同一文本。旧prompt首token多个候选logprob完全相等，差异来自
   退化输出负载而非CPU/SSD payload。
-- 当前SSD slab与原始events、requests、result和server log保留到singleton诊断完成；云端验证worktree
-  clean，未启动LRU baseline。
+- Fast结果：LRU为37,744/40,912 tokens（92.2566%），chain为36,688（89.6754%），chain减少
+  1,056 tokens、回退2.5812 pp；gpu-fit持平，cpu-spill/ssd-spill/recall分别少512/272/272 tokens。
+- chain request goodput为2.9425 RPS，低于LRU 2.9821；total-token throughput为3154.38 tok/s，低于
+  LRU 3196.85。chain TTFT P95为163.82 ms，LRU为95.62 ms，Fast判定No-Go。
+- 聚焦测试为canonical/metrics/runner 52项与vLLM manager/metrics 20项通过；云端worktree clean。
+- 不重复LRU、不扫描rate/capacity/seed/阈值、不为该结果写chain v2微补丁。下一轮若另获Go，先分析
+  keep/demote/drop跨层动作与I/O写放大，不继续给当前survival打补丁。
 
 ## 必须保留的正确性边界
 
