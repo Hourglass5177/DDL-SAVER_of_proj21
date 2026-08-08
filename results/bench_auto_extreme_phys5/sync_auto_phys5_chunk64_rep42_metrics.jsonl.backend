@@ -1,7 +1,0 @@
-registered pid=801318
-registered pid=801417
-backend_init pid=801417
-scheduler patch_installed
-scheduler allocation_none request=3-8abe6d79 new_tokens=1 valid=64 single=1
-scheduler snapshot request=3-8abe6d79 physical=5 actual=4 valid=64 block_size=16 overflow_start=64
-scheduler fallback_accepted request=3-8abe6d79
