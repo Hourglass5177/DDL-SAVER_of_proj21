@@ -55,11 +55,16 @@ admission 没有选择收益。
 - request goodput与request throughput在48/48都满足SLO时是同一 makespan 的重复表达；
   total-token throughput的分子也固定。
 
-### 仍需一次消融
+### GPU hook因果消融已闭合
 
-完整 `chain` 同时启用 GPU hook、CPU chain ranking 和仅chain启用的tier exchange。本次A/B证明
-完整chain模式回退，但不能实验性地把全部差额只分给GPU hook。最便宜的闭合方式是保留CPU/SSD
-路径，只让GPU临时回到原生LRU，运行一次相同固定点。
+commit `dd58189`只停止注册GPU hook，CPU chain ranking、tier exchange、SSD、模型、trace、
+arrival和geometry全部保持不变。单次原生run把连续物理prefix从36,688完整恢复到37,744，精确等于
+LRU；total-token throughput为3,196.44 tok/s，与LRU 3,196.85只差0.013%，TTFT也回到接近LRU的
+区间。因此1,056-token物理回退来自GPU adapter总体，而不是CPU/SSD策略的独立回退。
+
+该消融关闭了victim、admission、access与相关遥测，不能只凭消融把全部差额分给tier-first一行代码；
+不过静态时序已经证明最早损失发生在adapter改写后的fallback，故全局victim语义仍是第一修复项，
+空admission和热路径成本紧随其后。
 
 ### 不是当前根因
 
@@ -112,21 +117,38 @@ admission 没有选择收益。
 12. **固定64窗口与大申请/多KV group边界没有统一训练口径。**
     当前Qwen单group继续走64窗口；大申请和hybrid保持原生vLLM，不在本轮复制allocator。它们的
     fallback不参与chain学习，后续只有出现真实模型需求才扩展hook。
+13. **blank-only allocation仍扫描完整64窗口。**
+    vLLM先检查原生将取的前`n`项；全blank时直接走原生快速分配。只有确实需要cached victim且
+    `n<=64`才扩展窗口并进入Python selector。若队首混有cached块但窗口内已有足够blank块，则直接
+    摘取blank并保留cached块，不能退回`popleft_n`误逐出有效前缀。
+14. **CPU eviction使用全局current generation。**
+    并发promotion scan可能让较早请求借用最后一次lookup请求的owner。store/promotion必须把明确的
+    request generation随一次exact eviction plan传递，不能依赖可被覆盖的全局owner。
+15. **deferred backing burst计数失效。**
+    deferred模式的`backing_tier`恒为None，导致recent-store blocks恒为零；reserve target又按
+    schedule step衰减。应按本次新接受且原先非resident的块更新EWMA，只在store事件衰减。
+16. **无backing工作时仍读取tier stats并扫描coordinator state。**
+    schedule end先用O(1) pressure、urgent和active状态判断；只有pressure active或存在urgent工作时
+    才读取完整stats和reserve counts。
+17. **GPU状态与请求trace存在无收益常驻成本。**
+    GPU engine request在首次真实GPU access时再懒启动；删除不参与决策的gpu-resident镜像、
+    step/last-access、空stats回调和只写不读的store-cost状态。若profile仍显示容器成本，再合并
+    request trace的OrderedDict/list/cursor。
 
 ### P2：测量与覆盖漏洞
 
-13. **当前只有每策略一轮。**
+18. **当前只有每策略一轮。**
     Fast先看确定的物理prefix；只有转正才重复一次candidate以估计timing稳定性。
-14. **phase barrier放大少数尾延迟。**
+19. **phase barrier放大少数尾延迟。**
     保留该语义，但同时报告phase span、dispatch lag和逐请求TTFT，不能把传播后的makespan当成三份
     独立吞吐证据。
-15. **四个非target请求文本跨run不同。**
+20. **四个非target请求文本跨run不同。**
     保持稳定同边界target作为硬正确性；其余文本差异继续报告为diagnostic，不把低精度生成波动扩成
     全请求门禁。
-16. **当前固定点短且只有一次最终recall。**
+21. **当前固定点短且只有一次最终recall。**
     它足以判定本次GPU/CPU/SSD结构修复，但不能代替conversation、agent branch、stable、drift和容量
     边界。
-17. **旧正收益不可继承。**
+22. **旧正收益不可继承。**
     单层455-block replay、旧平坦重复原生trace和不安全TierJoint geometry只作历史诊断，不参与新
     candidate资格。
 
@@ -154,13 +176,12 @@ request terminal commit + physical recall feedback
 
 ## 自动执行计划
 
-### 阶段A：因果消融
+### 阶段A：因果消融（已完成）
 
 - 在独立clean commit中只停止注册GPU hook；保留chain的CPU ranking、tier exchange、SSD和全部参数。
 - 继承现有LRU，不重跑；运行一次相同`tier-growing-recall`。
 - 主指标：连续物理prefix；诊断：GPU-local/external来源、TTFT和hook funnel。
-- 若恢复至少1,056 tokens且TTFT明显回落，GPU hook责任闭合；否则转入CPU exchange审计，停止GPU
-  selector扩写。
+- 实测恢复1,056 tokens，GPU adapter责任闭合；不进入CPU exchange分支。
 
 ### 阶段B：修复GPU victim语义
 
@@ -174,10 +195,15 @@ request terminal commit + physical recall feedback
 ### 阶段C：压缩热路径
 
 - 拆开victim与admission注册，移除全accept admission路径。
+- blank-only allocation在vLLM内直接走原生快速路径，不构造64-window。
 - 合并candidate projection与遥测计数。
 - summary只累计整数；diagnostic才保留positions/reasons。
 - 用本地micro benchmark比较单次64-candidate selector延迟和对象分配；目标是P95不超过原生LRU
   adapter成本的2倍，并显著低于当前chain。
+
+当前结构补丁的同进程10,000次微基准为：证据不足直接回原生LRU平均`0.50 us`、P95
+`0.54 us`；接管激活后的64-candidate全局排序平均`238.69 us`、P95 `424.12 us`。这组数字只用于
+比较Python selector路径，不替代云端scheduler wall或端到端吞吐。
 
 ### 阶段D：固定点Fast
 
@@ -197,6 +223,7 @@ request terminal commit + physical recall feedback
 
 - 把tier exchange从“是否可恢复”改成真实迁移收益：GPU保留价值、CPU容量、SSD写入与未来promotion
   成本统一为有限成本，不再形成相互强化的硬优先级。
+- 修复CPU eviction的request generation所有权、deferred burst EWMA和无工作时的backing快速返回。
 - 检查CPU→SSD overlap、写放大、pending jobs/bytes、promotion flight等待和首缺口；只修观测到的
   最大瓶颈。
 - 数据面完整批次发布、CRC32、slot引用、并发上限和promotion fail-open保持不变。

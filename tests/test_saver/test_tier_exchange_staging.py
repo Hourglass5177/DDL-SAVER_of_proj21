@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
+
 from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+from vllm.v1.kv_offload.tiering.manager import CPUPrimaryTierOffloadingManager
 
 from src.integration.vllm.offloading.manager import (
     SAVERPrimaryTierOffloadingManager,
@@ -193,6 +198,54 @@ def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
     assert applied_event["drop_incoming_groups"] == 0
     assert applied_event["demote_pending_groups"] == 0
     assert applied_event["demote_applied_groups"] == 1
+
+
+@pytest.mark.parametrize("operation", ("store", "promotion"))
+def test_interleaved_cpu_eviction_closes_earlier_request_generation(
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    manager = _manager()
+    manager._coordinator.backing_mode = "eager"
+    resident, incoming = _key(60), _key(61)
+    _insert(manager, [resident])
+    engine = manager._coordinator.eviction_engine
+    assert engine is not None
+    closed_generations: list[int | None] = []
+    close_eviction = engine.close_eviction_decision
+
+    def capture_close(generation, *args, **kwargs):
+        closed_generations.append(generation)
+        return close_eviction(generation, *args, **kwargs)
+
+    monkeypatch.setattr(engine, "close_eviction_decision", capture_close)
+
+    def interleaved_prepare(self, keys, req_context):
+        self._coordinator.begin_request("later")
+        victims = self._policy.evict(1, set())
+        assert victims is not None
+        return SimpleNamespace(
+            keys_to_store=list(keys),
+            evicted_keys=[key for key, _block in victims],
+        )
+
+    monkeypatch.setattr(
+        CPUPrimaryTierOffloadingManager,
+        "prepare_store",
+        interleaved_prepare,
+    )
+    if operation == "store":
+        result = manager.prepare_store([incoming], ReqContext("earlier"))
+    else:
+        manager._coordinator.begin_request("earlier")
+        result = manager.reserve_promotion([incoming], ReqContext("earlier"))
+
+    earlier_generation = manager._coordinator._chain_generations["earlier"]
+    later_generation = manager._coordinator._chain_generations["later"]
+    assert result is not None
+    assert closed_generations == [earlier_generation]
+    assert closed_generations != [later_generation]
+    assert manager._policy._pending_eviction_generation is None
 
 
 def test_first_touch_drops_when_full_and_nonchain_path_is_unchanged() -> None:

@@ -430,6 +430,23 @@ class EvidenceGatedChainSurvivalEngine:
         evicted = self._fast_evicted_blocks + self._slow_evicted_blocks / 4.0
         return recalled / evicted if evicted > 0.0 else 0.0
 
+    def preflight_lru_fallback_reason(
+        self, *, pressure: float | None
+    ) -> str | None:
+        if pressure is None:
+            bounded_pressure = 0.0
+        else:
+            try:
+                bounded_pressure = min(1.0, max(0.0, float(pressure)))
+            except (TypeError, ValueError, OverflowError):
+                bounded_pressure = 0.0
+        if bounded_pressure <= CHAIN_SURVIVAL_LRU_BYPASS_PRESSURE:
+            return "chain_survival_low_pressure_hard_lru"
+        if self._takeover_evidence() < CHAIN_SURVIVAL_TAKEOVER_THRESHOLD:
+            self._evidence_bypass_decision_count += 1
+            return "chain_survival_insufficient_ghost_evidence_hard_lru"
+        return None
+
     def select_victims(
         self,
         candidates: Sequence[ChainSurvivalCandidate],
@@ -441,25 +458,9 @@ class EvidenceGatedChainSurvivalEngine:
         if required_free_units <= 0:
             return ChainSurvivalDecision((), (), "no_eviction_required", False)
         window = tuple(candidates[:CHAIN_SURVIVAL_CANDIDATE_WINDOW])
-        if pressure is None:
-            bounded_pressure = 0.0
-        else:
-            try:
-                bounded_pressure = min(1.0, max(0.0, float(pressure)))
-            except (TypeError, ValueError, OverflowError):
-                bounded_pressure = 0.0
-        if bounded_pressure <= CHAIN_SURVIVAL_LRU_BYPASS_PRESSURE:
-            return ChainSurvivalDecision(
-                (), (), "chain_survival_low_pressure_hard_lru", True
-            )
-        if self._takeover_evidence() < CHAIN_SURVIVAL_TAKEOVER_THRESHOLD:
-            self._evidence_bypass_decision_count += 1
-            return ChainSurvivalDecision(
-                (),
-                (),
-                "chain_survival_insufficient_ghost_evidence_hard_lru",
-                True,
-            )
+        fallback_reason = self.preflight_lru_fallback_reason(pressure=pressure)
+        if fallback_reason is not None:
+            return ChainSurvivalDecision((), (), fallback_reason, True)
         complete = tuple(candidate for candidate in window if candidate.complete)
         if sum(candidate.release_units for candidate in complete) < required_free_units:
             return ChainSurvivalDecision(

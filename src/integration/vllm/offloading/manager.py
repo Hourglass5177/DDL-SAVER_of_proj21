@@ -255,14 +255,11 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 plan.demote_pending_keys,
                 req_id=req_context.req_id,
             )
-        staged = bool(plan.victim_keys)
-        if staged:
-            self._policy.stage_tier_exchange_plan_once(plan)
-        try:
-            result = super().prepare_store(key_list, req_context)
-        finally:
-            if staged:
-                self._policy.discard_tier_exchange_plan()
+        result = self._prepare_cpu_store(
+            key_list,
+            req_context,
+            plan=plan if plan.victim_keys else None,
+        )
 
         actual_evicted = tuple(result.evicted_keys) if result is not None else ()
         applied = result is not None and actual_evicted == plan.victim_keys
@@ -288,6 +285,19 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             ),
         )
         return result
+
+    def _prepare_cpu_store(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        *,
+        plan: TierExchangePlan | None = None,
+    ) -> PrepareStoreOutput | None:
+        self._policy.stage_eviction_once(req_context.req_id, plan)
+        try:
+            return super().prepare_store(keys, req_context)
+        finally:
+            self._policy.discard_staged_eviction()
 
     def prepare_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -388,7 +398,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 key_list=key_list,
                 req_context=req_context,
             )
-        return super().prepare_store(key_list, req_context)
+        return self._prepare_cpu_store(key_list, req_context)
 
     def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
         super().touch(keys, req_context)
@@ -445,11 +455,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         """
         cpu_pressure = 1.0 - self._get_num_free_blocks() / max(1, self._num_blocks)
         self._coordinator.update_cpu_pressure(cpu_pressure)
-        return CPUPrimaryTierOffloadingManager.prepare_store(
-            self,
-            keys,
-            req_context,
-        )
+        return self._prepare_cpu_store(keys, req_context)
 
     def deferred_backing_candidates(
         self,
@@ -564,7 +570,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
-        self._gpu_apc_hook = None
+        self._gpu_apc_hook = (
+            SAVERGPUAPCHook(coordinator)
+            if coordinator.policy_mode == "chain"
+            and coordinator.expected_kv_groups == 1
+            else None
+        )
         self._promotion_stall_timeout_ns = max(
             1, int(float(promotion_stall_timeout_s) * 1_000_000_000)
         )

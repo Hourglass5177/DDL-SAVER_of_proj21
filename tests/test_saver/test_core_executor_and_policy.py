@@ -10,8 +10,10 @@ from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 
 from src.integration.vllm.offloading.io_executor import DualPriorityBlockExecutor
 from src.integration.vllm.offloading.policy import (
+    PolicySignals,
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
+    Tier,
 )
 from src.saver.engine.chain_survival import (
     CHAIN_SURVIVAL_CANDIDATE_WINDOW,
@@ -173,6 +175,54 @@ def test_chain_needs_committed_ghost_evidence_before_takeover() -> None:
 
     assert decision.lru_fallback is True
     assert decision.reason == "chain_survival_insufficient_ghost_evidence_hard_lru"
+
+
+@pytest.mark.parametrize(
+    ("pressure", "reason"),
+    (
+        (0.2, "chain_survival_low_pressure_hard_lru"),
+        (1.0, "chain_survival_insufficient_ghost_evidence_hard_lru"),
+    ),
+)
+def test_chain_preflight_reports_select_victim_hard_lru_reason(
+    pressure: float, reason: str
+) -> None:
+    preflight_engine = EvidenceGatedChainSurvivalEngine()
+    selection_engine = EvidenceGatedChainSurvivalEngine()
+
+    assert (
+        preflight_engine.preflight_lru_fallback_reason(pressure=pressure)
+        == reason
+    )
+    assert (
+        selection_engine.select_victims((), 1, pressure=pressure).reason
+        == reason
+    )
+
+
+def test_gpu_evidence_fallback_skips_candidate_projection(monkeypatch) -> None:
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="chain")
+    coordinator.begin_request("request")
+    monkeypatch.setattr(
+        coordinator,
+        "_project_gpu_eviction_candidates",
+        lambda candidates: pytest.fail(
+            f"projected {len(candidates)} candidates before evidence takeover"
+        ),
+    )
+
+    plan, handles, reason, candidate_classes = coordinator.select_gpu_eviction(
+        ((0, _key(3)),),
+        PolicySignals(Tier.GPU, 1.0, 1, "request"),
+    )
+
+    assert plan is None
+    assert handles == ()
+    assert reason == (
+        "gpu_apc_native_lru_"
+        "chain_survival_insufficient_ghost_evidence_hard_lru"
+    )
+    assert candidate_classes == ()
 
 
 def test_chain_records_ghost_only_after_exact_terminal_application() -> None:

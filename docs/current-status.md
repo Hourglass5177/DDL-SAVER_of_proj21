@@ -46,14 +46,14 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 下一步
 
-1. 保存本审计文档并完成GPU/CPU/SSD、测量和workload三个独立只读复核。
-2. 做一次clean GPU-hook-off消融；若prefix和TTFT恢复，锁定GPU adapter；否则停止GPU扩写并转查
-   CPU tier exchange。
-3. 修复全局victim语义、native fallback和takeover排序；只跑GPU hook/chain核心聚焦测试。
-4. 移除空admission、重复candidate projection和summary逐候选序列化；做本地64-candidate micro
-   benchmark。
-5. 云端运行一次修复后的chain Fast；失败只修一次明确同义错误，不扫参数。
-6. Fast通过后重复一次chain，再做capacity boundary；有效上下文倍数严格大于1后才进入最小heldout。
+1. GPU/CPU/SSD、测量和workload三个独立只读复核，以及clean GPU-hook-off消融均已完成。
+2. 全局victim、native fallback、takeover单次排序、空admission和blank allocation快速路径已修复；
+   GPU hook、chain核心与CPU owner聚焦测试共45项通过；独立审计发现的mixed cached/blank误逐出也已
+   修复并覆盖。
+3. 本地64-candidate微基准中，证据不足fallback平均`0.50 us`、P95 `0.54 us`；接管排序平均
+   `238.69 us`、P95 `424.12 us`。它只衡量Python selector，不替代原生scheduler wall。
+4. 云端运行一次修复后的chain Fast；失败只修一次明确同义错误，不扫参数。
+5. Fast通过后重复一次chain，再做capacity boundary；有效上下文倍数严格大于1后才进入最小heldout。
 
 ## 停止条件
 
@@ -72,6 +72,11 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 - chain request goodput为2.9425 RPS，低于LRU 2.9821；total-token throughput为3154.38 tok/s，低于
   LRU 3196.85。chain TTFT P95为163.82 ms，LRU为95.62 ms，Fast判定No-Go。
 - 聚焦测试为canonical/metrics/runner 52项与vLLM manager/metrics 20项通过；云端worktree clean。
+- GPU-hook-off消融authority为
+  `/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-gpu-hook-off-dd58189`，commit
+  `dd58189`、dirty=false。它保留CPU chain、tier exchange和SSD，把物理prefix恢复到37,744，
+  total-token throughput为3,196.44 tok/s；旧manifest仍把output source写成`ssd_promotion`，
+  实际target为完整CPU external且与同边界GPU reference一致，按现行`any_external`合同有效。
 - 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
   selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
   停止该候选，不写阈值微补丁。

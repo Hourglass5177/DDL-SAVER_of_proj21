@@ -7,10 +7,12 @@ index 4202f52..777a221 100644
 -from typing import Any
 +from typing import Any, Protocol
 
-@@ -33,2 +33,45 @@ logger = init_logger(__name__)
+@@ -33,2 +33,47 @@ logger = init_logger(__name__)
 
 +class GPUAPCHook(Protocol):
 +    """Optional scheduler policy hook for GPU prefix-cache placement."""
++
++    admission_enabled: bool
 +
 +    def admit(
 +        self,
@@ -53,18 +55,19 @@ index 4202f52..777a221 100644
 +
 +
  class BlockHashToBlockMap:
-@@ -182,2 +225,6 @@ class BlockPool:
+@@ -182,2 +227,6 @@ class BlockPool:
          self.metrics_collector = metrics_collector
 +        self.gpu_apc_hook: GPUAPCHook | None = None
 +
 +    def set_gpu_apc_hook(self, hook: GPUAPCHook | None) -> None:
 +        self.gpu_apc_hook = hook
 
-@@ -263,2 +310,26 @@ class BlockPool:
+@@ -263,2 +312,25 @@ class BlockPool:
          new_block_hashes = block_hashes[num_cached_blocks:]
 +        admission_mask: list[bool] | None = None
-+        admission_candidates: list[tuple[int, BlockHashWithGroupId]] = []
-+        if self.gpu_apc_hook is not None:
++        hook = self.gpu_apc_hook
++        if hook is not None and hook.admission_enabled:
++            admission_candidates: list[tuple[int, BlockHashWithGroupId]] = []
 +            admission_mask = [False] * len(new_full_blocks)
 +            admission_indices: list[int] = []
 +            for i, blk in enumerate(new_full_blocks):
@@ -79,22 +82,20 @@ index 4202f52..777a221 100644
 +                        ),
 +                    )
 +                )
-+            admitted = self.gpu_apc_hook.admit(
-+                request.request_id, admission_candidates
-+            )
++            admitted = hook.admit(request.request_id, admission_candidates)
 +            assert len(admitted) == len(admission_candidates)
 +            for i, keep in zip(admission_indices, admitted):
 +                admission_mask[i] = bool(keep)
 +
          new_hashes: list[ExternalBlockHash] | None = (
-@@ -266,2 +337,6 @@ class BlockPool:
+@@ -266,2 +338,6 @@ class BlockPool:
          )
 +        admitted_keys: list[BlockHashWithGroupId] | None = (
-+            [] if self.gpu_apc_hook is not None else None
++            [] if admission_mask is not None else None
 +        )
 +        bypassed_keys: list[BlockHashWithGroupId] = []
          for i, blk in enumerate(new_full_blocks):
-@@ -279,4 +354,9 @@ class BlockPool:
+@@ -279,4 +355,9 @@ class BlockPool:
              )
 +            if admission_mask is not None and not admission_mask[i]:
 +                bypassed_keys.append(block_hash_with_group_id)
@@ -104,16 +105,17 @@ index 4202f52..777a221 100644
 +            if admitted_keys is not None:
 +                admitted_keys.append(block_hash_with_group_id)
              if new_hashes is not None:
-@@ -284,2 +364,8 @@ class BlockPool:
+@@ -284,2 +365,9 @@ class BlockPool:
 
-+        if self.gpu_apc_hook is not None:
++        if admission_mask is not None:
 +            assert admitted_keys is not None
-+            self.gpu_apc_hook.close_admission(
++            assert hook is not None
++            hook.close_admission(
 +                request.request_id, admitted_keys, bypassed_keys
 +            )
 +
          if self.enable_kv_cache_events:
-@@ -307,2 +393,7 @@ class BlockPool:
+@@ -307,2 +395,7 @@ class BlockPool:
                      continue
 +                if (
 +                    admission_mask is not None
@@ -121,14 +123,14 @@ index 4202f52..777a221 100644
 +                ):
 +                    continue
                  block_start = i * block_size
-@@ -332,3 +423,5 @@ class BlockPool:
+@@ -332,3 +425,5 @@ class BlockPool:
 
 -    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
 +    def get_new_blocks(
 +        self, num_blocks: int, request_id: str = ""
 +    ) -> list[KVCacheBlock]:
          """Get new blocks from the free block pool.
-@@ -346,2 +439,9 @@ class BlockPool:
+@@ -346,2 +441,9 @@ class BlockPool:
 
 +        if self.gpu_apc_hook is not None and 0 < num_blocks <= 64:
 +            hooked = self._get_new_blocks_with_gpu_apc_hook(
@@ -138,7 +140,7 @@ index 4202f52..777a221 100644
 +                return hooked
 +
          ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
-@@ -349,3 +449,19 @@ class BlockPool:
+@@ -349,3 +451,19 @@ class BlockPool:
          # In order to only iterate the list once, we duplicated code a bit
 -        if self.enable_caching:
 +        if self.enable_caching and self.gpu_apc_hook is not None:
@@ -159,15 +161,20 @@ index 4202f52..777a221 100644
 +            )
 +        elif self.enable_caching:
              for block in ret:
-@@ -364,2 +480,60 @@ class BlockPool:
+@@ -364 +482,70 @@ class BlockPool:
 
 +    def _get_new_blocks_with_gpu_apc_hook(
 +        self, request_id: str, num_blocks: int
 +    ) -> list[KVCacheBlock] | None:
 +        window: list[KVCacheBlock] = []
++        first_batch_has_cached_block = False
 +        block = self.free_block_queue.fake_free_list_head.next_free_block
 +        while block is not None and block.next_free_block is not None:
 +            window.append(block)
++            if len(window) <= num_blocks and block.block_hash is not None:
++                first_batch_has_cached_block = True
++            if len(window) == num_blocks and not first_batch_has_cached_block:
++                return None
 +            if len(window) == 64:
 +                break
 +            block = block.next_free_block
@@ -177,7 +184,13 @@ index 4202f52..777a221 100644
 +        ]
 +        required = num_blocks - len(free_blocks)
 +        if required == 0:
-+            return None
++            for block in free_blocks:
++                self.free_block_queue.remove(block)
++                assert block.ref_cnt == 0
++                block.ref_cnt += 1
++                if self.metrics_collector:
++                    self.metrics_collector.on_block_allocated(block)
++            return free_blocks
 +
 +        candidates = [
 +            (handle, block_hash)
