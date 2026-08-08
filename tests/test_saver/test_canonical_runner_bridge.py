@@ -34,6 +34,7 @@ from src.runtime.native_runner import (
     parse_args,
     replay,
     run_output_probe,
+    validate_native_geometry,
 )
 
 
@@ -179,6 +180,19 @@ def test_gpu_blocks_reaches_vllm_override(tmp_path):
     command = build_server_command(parsed, metrics_dir=tmp_path / "events", run_id="run")
     position = command.index("--num-gpu-blocks-override")
     assert command[position + 1] == "727"
+
+
+def test_native_geometry_rejects_model_length_larger_than_gpu_cache():
+    args = Namespace(
+        max_model_len=4096,
+        gpu_blocks=160,
+        block_size=16,
+    )
+    requests = [{"prompt_tokens": 1600, "output_tokens": 32}]
+    with pytest.raises(ValueError, match="2560-token GPU cache geometry"):
+        validate_native_geometry(args, requests)
+    args.max_model_len = 2048
+    validate_native_geometry(args, requests)
 
 
 def test_capacity_family_value_is_total_blocks_with_fixed_prefix_geometry():

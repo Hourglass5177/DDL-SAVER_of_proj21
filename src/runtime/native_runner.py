@@ -133,6 +133,29 @@ def build_server_command(
     return command
 
 
+def validate_native_geometry(
+    args: argparse.Namespace,
+    requests: list[dict[str, Any]],
+) -> None:
+    required_tokens = max(
+        int(request["prompt_tokens"]) + int(request["output_tokens"])
+        for request in requests
+    )
+    if args.max_model_len < required_tokens:
+        raise ValueError(
+            f"max model length {args.max_model_len} is below workload request "
+            f"length {required_tokens}"
+        )
+    if (
+        args.gpu_blocks is not None
+        and args.max_model_len > args.gpu_blocks * args.block_size
+    ):
+        raise ValueError(
+            f"max model length {args.max_model_len} exceeds the "
+            f"{args.gpu_blocks * args.block_size}-token GPU cache geometry"
+        )
+
+
 def _wait_for_server(proc: subprocess.Popen, host: str, port: int, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     url = f"http://{host}:{port}/health"
@@ -754,7 +777,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     args.ssd_root = (args.ssd_root or output_dir / "ssd").resolve()
     run_id = f"native-{time.time_ns()}"
     identity = git_identity()
-    command = build_server_command(args, metrics_dir=metrics_dir, run_id=run_id)
     server_log = output_dir / "server.log"
     env = os.environ.copy()
     repo = Path(__file__).resolve().parents[2]
@@ -769,6 +791,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     )
     manifest_path = args.manifest or args.trace.with_name("manifest.json")
     requests, manifest = load_trace(args.trace, args.manifest)
+    validate_native_geometry(args, requests)
+    command = build_server_command(args, metrics_dir=metrics_dir, run_id=run_id)
     run_contract = build_run_contract(args, args.trace, manifest_path, manifest)
     resources: dict[str, Any] = {}
     resource_sampler: SystemMetricsSampler | None = None

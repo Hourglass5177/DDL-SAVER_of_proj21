@@ -43,6 +43,8 @@ capacity 验证 CPU/SSD 外部恢复输出。探针不进入 measured 吞吐、�
 非 tier 点的`design_capacity_blocks`只记录场景设计值，manifest 明确标为`descriptive_only`；它不
 冒充 runner 已执行的 GPU 或三级总容量。正式固定点必须在`current-status`写明实际 geometry，并由
 LRU/chain run contract 保持一致。tier 点的 160/192/224 split 才由 runner 原生强制核对。
+运行 tier 点时同时固定`--max-model-len 2048`；runner 会在启动前检查服务上限既能容纳最长请求，
+又不超过`gpu_blocks × block_tokens`。
 
 ## 2. LRU基线
 
