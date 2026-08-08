@@ -146,7 +146,7 @@ def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
         if parent_id:
             assert row["prompt"].startswith(by_id[parent_id]["prompt"])
             assert row["prompt_tokens"] > by_id[parent_id]["prompt_tokens"]
-    assert by_id[point.output_probe_request_id]["prompt"].endswith(" A" * 32)
+    assert by_id[point.output_probe_request_id]["prompt"].endswith("A" * 64)
 
     manifest = build_canonical_manifest(
         point,
