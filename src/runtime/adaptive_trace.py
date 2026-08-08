@@ -136,6 +136,17 @@ def load_trace(
             or float(row["arrival_offset_ms"]) < 0
         ):
             raise ValueError("canonical request geometry is invalid")
+    seen: set[str] = set()
+    for row in requests:
+        request_id = str(row["request_id"])
+        dependency_id = str(
+            row.get("depends_on_request_id")
+            or row.get("parent_request_id")
+            or ""
+        )
+        if dependency_id and dependency_id not in seen:
+            raise ValueError(f"request dependency does not precede {request_id}")
+        seen.add(request_id)
     if [float(row["arrival_offset_ms"]) for row in requests] != sorted(
         float(row["arrival_offset_ms"]) for row in requests
     ):
@@ -177,9 +188,11 @@ def verify_canonical_token_lcp(
                 if left != right:
                     break
                 lcp += 1
-            if lcp != int(request.get("eligible_reuse_tokens", -1)):
+            block_tokens = int(request["block_tokens"])
+            eligible_lcp = lcp // block_tokens * block_tokens
+            if eligible_lcp != int(request.get("eligible_reuse_tokens", -1)):
                 raise ValueError(f"prefix LCP mismatch for {request_id}")
-            if lcp < int(request["block_tokens"]):
+            if eligible_lcp < block_tokens:
                 raise ValueError(f"recorded reuse is smaller than one block: {request_id}")
             shared += 1
         tokens_by_id[request_id] = token_ids

@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 
 from .model import (
+    CapacityExperimentSpec,
     ContentNode,
     RequestSpec,
     ResourcePoolSpec,
@@ -18,9 +19,12 @@ OUTPUT_TOKENS = 32
 CAPACITY_PREFIX_BLOCKS = 240
 
 
-def _pool(point_id: str, capacity_blocks: int = 455) -> ResourcePoolSpec:
-    # block_bytes is one in the workload IR, so this is an abstract block budget.
-    return ResourcePoolSpec(f"{point_id}-pool", capacity_blocks, ("model-a",))
+def _shared_pool(
+    point_id: str,
+    capacity_blocks: int,
+    namespaces: tuple[str, ...],
+) -> ResourcePoolSpec:
+    return ResourcePoolSpec(f"{point_id}-pool", capacity_blocks, namespaces)
 
 
 def _flat_nodes(labels: tuple[str, ...], blocks: int = 240) -> tuple[ContentNode, ...]:
@@ -110,16 +114,30 @@ def _point(
     *,
     capacity_blocks: int = 455,
     tier_capacity: TierCapacitySpec | None = None,
+    score_phases: tuple[str, ...] = (),
+    output_probe: bool = True,
+    output_probe_request_id: str | None = None,
+    output_probe_expected_source: str | None = "gpu_local",
+    capacity_experiment: CapacityExperimentSpec | None = None,
+    namespaces: tuple[str, ...] = ("model-a",),
 ) -> WorkloadPointSpec:
     result = WorkloadPointSpec(
-        point_id,
-        role,
-        BLOCK_TOKENS,
-        nodes,
-        requests,
-        _pool(point_id, capacity_blocks),
-        description,
-        tier_capacity,
+        point_id=point_id,
+        role=role,
+        block_tokens=BLOCK_TOKENS,
+        nodes=nodes,
+        requests=requests,
+        resource_pool=_shared_pool(point_id, capacity_blocks, namespaces),
+        description=description,
+        tier_capacity=tier_capacity,
+        score_phases=score_phases,
+        output_probe=output_probe,
+        output_probe_request_id=(
+            output_probe_request_id
+            or (requests[-1].request_id if output_probe else None)
+        ),
+        output_probe_expected_source=output_probe_expected_source,
+        capacity_experiment=capacity_experiment,
     )
     result.validate()
     return result
@@ -190,8 +208,8 @@ def build_tier_growing_point() -> WorkloadPointSpec:
     )
     tier_capacity = TierCapacitySpec(
         gpu_blocks=160,
-        cpu_blocks=160,
-        ssd_blocks=256,
+        cpu_blocks=192,
+        ssd_blocks=224,
         expected_zone_by_phase=(
             ("gpu-fit", "gpu"),
             ("cpu-spill", "cpu"),
@@ -208,6 +226,12 @@ def build_tier_growing_point() -> WorkloadPointSpec:
         "Growing pairs cross explicit nominal GPU, CPU, and SSD pressure zones.",
         capacity_blocks=576,
         tier_capacity=tier_capacity,
+        score_phases=("recall",),
+        output_probe=True,
+        output_probe_request_id=(
+            "tier-growing-recall-tier-gpu-b-turn-09"
+        ),
+        output_probe_expected_source="ssd_promotion",
     )
 
 
@@ -253,6 +277,7 @@ def build_conversation_growing_point() -> WorkloadPointSpec:
         tuple(nodes),
         tuple(rows),
         "Interleaved growing sessions, interfering session, then paused-session continuation.",
+        score_phases=("recall",),
     )
 
 
@@ -299,6 +324,7 @@ def build_agent_branching_point() -> WorkloadPointSpec:
         nodes,
         rows,
         "Shared plan root with two tool branches, failures, pressure, and retries.",
+        score_phases=("recall",),
     )
 
 
@@ -313,6 +339,7 @@ def build_low_stable_point() -> WorkloadPointSpec:
         _flat_requests(point_id, "low_stable", (("stable", (leaf,) * 12),)),
         "Low-pressure stable-prefix guardrail where chain should not regress LRU.",
         capacity_blocks=1024,
+        score_phases=("stable",),
     )
 
 
@@ -378,6 +405,7 @@ def build_hot_cold_scan_point() -> WorkloadPointSpec:
         tuple(nodes),
         tuple(rows),
         "Two growing hot sessions mixed reproducibly with 24 one-shot cold prefixes.",
+        score_phases=("stable",),
     )
 
 
@@ -437,47 +465,178 @@ def build_gradual_drift_point() -> WorkloadPointSpec:
         nodes,
         tuple(rows),
         "Four growing sessions gradually migrate from old to new, then partially return.",
+        score_phases=("recall",),
+    )
+
+
+def build_high_stable_hot_cold_point() -> WorkloadPointSpec:
+    point_id = "high-stable-hot-cold"
+    hot = ("stable-hot-a", "stable-hot-b")
+    cold = tuple(f"stable-cold-{index:02d}" for index in range(16))
+    nodes = (*_flat_nodes(hot, 192), *_flat_nodes(cold, 96))
+    leaves = tuple(
+        leaf
+        for index, cold_leaf in enumerate(cold)
+        for leaf in (hot[index % 2], cold_leaf)
+    )
+    return _point(
+        point_id,
+        "adaptability",
+        "high_stable_hot_cold",
+        tuple(nodes),
+        _flat_requests(
+            point_id,
+            "high_stable_hot_cold",
+            (("stable", leaves),),
+        ),
+        "Two fixed long hot prefixes remain reusable through a one-shot cold scan.",
+        score_phases=("stable",),
+    )
+
+
+def build_rag_long_doc_point() -> WorkloadPointSpec:
+    point_id = "rag-long-doc"
+    hot = ("rag-hot-doc-a", "rag-hot-doc-b")
+    cold = tuple(f"rag-cold-doc-{index:02d}" for index in range(12))
+    phases = (
+        ("learn", hot),
+        ("shift", cold),
+        ("recall", (hot[0], hot[1], hot[0], hot[1])),
+    )
+    return _point(
+        point_id,
+        "adaptability",
+        "rag_long_doc",
+        (*_flat_nodes(hot, 240), *_flat_nodes(cold, 96)),
+        _flat_requests(point_id, "rag_long_doc", phases),
+        "Stable long documents return after one-shot retrieval-document pressure.",
+        score_phases=("recall",),
+    )
+
+
+def build_multi_tenant_abrupt_recall_point() -> WorkloadPointSpec:
+    point_id = "multi-tenant-abrupt-recall"
+    learn = ("abrupt-a", "abrupt-b")
+    shift = ("abrupt-c", "abrupt-d")
+
+    def alternate(leaves: tuple[str, str]) -> tuple[str, ...]:
+        return tuple(leaves[index % 2] for index in range(16))
+
+    return _point(
+        point_id,
+        "calibration",
+        "multi_tenant_abrupt_recall",
+        _flat_nodes((*learn, *shift), CAPACITY_PREFIX_BLOCKS),
+        _flat_requests(
+            point_id,
+            "multi_tenant_abrupt_recall",
+            (
+                ("learn", alternate(learn)),
+                ("shift", alternate(shift)),
+                ("recall", alternate(learn)),
+            ),
+        ),
+        "Equal-length A/B to C/D to A/B recall calibration under a 455-block pool.",
+        score_phases=("recall",),
+    )
+
+
+def build_agent_model_switch_point() -> WorkloadPointSpec:
+    point_id = "agent-model-switch"
+    nodes = (
+        ContentNode("route-a-plan", None, 220, namespace="model-a"),
+        ContentNode("route-b-plan", None, 220, namespace="model-b"),
+        *tuple(
+            ContentNode(
+                f"route-b-noise-{index:02d}",
+                None,
+                96,
+                namespace="model-b",
+            )
+            for index in range(6)
+        ),
+    )
+    specs = (
+        ("a-learn", "route-a-plan", "learn", "model-a"),
+        ("b-learn", "route-b-plan", "shift", "model-b"),
+        *(
+            (
+                f"b-noise-{index}",
+                f"route-b-noise-{index:02d}",
+                "shift",
+                "model-b",
+            )
+            for index in range(6)
+        ),
+        ("a-recall", "route-a-plan", "recall", "model-a"),
+        ("b-recall", "route-b-plan", "recall", "model-b"),
+        ("a-rerecall", "route-a-plan", "recall", "model-a"),
+    )
+    requests = tuple(
+        RequestSpec(
+            request_id=f"{point_id}-{label}",
+            timestamp=float(index),
+            leaf_id=leaf,
+            suffix_blocks=4,
+            output_tokens=OUTPUT_TOKENS,
+            phase=phase,
+            scenario="agent_model_switch",
+            tenant_id="agent",
+            namespace=route,
+            model_route=route,
+        )
+        for index, (label, leaf, phase, route) in enumerate(specs)
+    )
+    return _point(
+        point_id,
+        "adaptability",
+        "agent_model_switch",
+        nodes,
+        requests,
+        "One agent switches model routes under pressure and returns to each route.",
+        score_phases=("recall",),
+        namespaces=("model-a", "model-b"),
+        output_probe_request_id="agent-model-switch-b-recall",
     )
 
 
 def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
-    """Build one learn/shift/recall member of the canonical capacity family."""
-    if total_blocks < 960 or total_blocks % CAPACITY_PREFIX_BLOCKS:
-        raise ValueError("capacity total blocks must be a multiple of 240 at least 960")
-    prefix_count = total_blocks // CAPACITY_PREFIX_BLOCKS
-    learn_count = (prefix_count + 1) // 2
-    shift_count = prefix_count // 2
+    """Build a fixed-shape member of the single-variable capacity family."""
+    root_count = 12
+    if total_blocks < 960 or total_blocks % root_count:
+        raise ValueError("capacity total blocks must divide evenly across 12 roots")
+    blocks_per_root = total_blocks // root_count
     point_id = f"canonical-capacity-{total_blocks}-blocks"
-    learn = tuple(f"capacity-learn-{index}" for index in range(learn_count))
-    shift = tuple(f"capacity-shift-{index}" for index in range(shift_count))
-
-    def hot_cold_order(leaves: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(
-            leaves[index]
-            for cold in range(1, len(leaves))
-            for index in (0, 0, cold, cold)
-        )
-
-    learn_order = hot_cold_order(learn)
-    shift_order = hot_cold_order(shift)
+    learn = tuple(f"capacity-learn-{index}" for index in range(6))
+    shift = tuple(f"capacity-shift-{index}" for index in range(6))
+    order = (0, 1, 0, 2, 0, 3, 1, 4, 0, 5, 1, 2)
+    ordered_learn = tuple(learn[index] for index in order)
+    ordered_shift = tuple(shift[index] for index in order)
     return _point(
         point_id,
         "adaptability",
         "canonical_capacity",
-        _flat_nodes((*learn, *shift)),
+        _flat_nodes((*learn, *shift), blocks_per_root),
         _flat_requests(
-            point_id,
+            "canonical-capacity",
             "canonical_capacity",
             (
-                ("learn", learn_order),
-                ("shift", shift_order),
-                ("recall", learn_order),
+                ("learn", ordered_learn),
+                ("shift", ordered_shift),
+                ("recall", ordered_learn),
+                ("reshift", ordered_shift),
+                ("rerecall", ordered_learn),
             ),
         ),
         (
-            f"Learn/shift/recall capacity point with {prefix_count} unique prefixes "
-            f"and {total_blocks} total unique prefix blocks."
+            f"Fixed 12-root, five-phase capacity point with {blocks_per_root} "
+            f"blocks per root and {total_blocks} total reusable blocks."
         ),
+        score_phases=("recall", "rerecall"),
+        output_probe=True,
+        output_probe_request_id="canonical-capacity-0059",
+        output_probe_expected_source="any_reused",
+        capacity_experiment=CapacityExperimentSpec(total_blocks),
     )
 
 
@@ -489,6 +648,10 @@ def build_native_workloads() -> tuple[WorkloadPointSpec, ...]:
         build_low_stable_point(),
         build_hot_cold_scan_point(),
         build_gradual_drift_point(),
+        build_high_stable_hot_cold_point(),
+        build_rag_long_doc_point(),
+        build_multi_tenant_abrupt_recall_point(),
+        build_agent_model_switch_point(),
     )
 
 
@@ -496,5 +659,9 @@ __all__ = [
     "BLOCK_TOKENS",
     "CAPACITY_PREFIX_BLOCKS",
     "build_capacity_point",
+    "build_agent_model_switch_point",
+    "build_high_stable_hot_cold_point",
+    "build_multi_tenant_abrupt_recall_point",
     "build_native_workloads",
+    "build_rag_long_doc_point",
 ]

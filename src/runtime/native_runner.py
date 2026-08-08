@@ -17,7 +17,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
+from src.runtime.adaptive_metrics import (
+    build_native_physical_prefix_reuse,
+    resolve_canonical_request_id,
+)
 from src.runtime.adaptive_trace import load_trace
 from src.runtime.competition_metrics import (
     summarize_gpu_apc_hooks,
@@ -130,6 +133,29 @@ def build_server_command(
     return command
 
 
+def validate_native_geometry(
+    args: argparse.Namespace,
+    requests: list[dict[str, Any]],
+) -> None:
+    required_tokens = max(
+        int(request["prompt_tokens"]) + int(request["output_tokens"])
+        for request in requests
+    )
+    if args.max_model_len < required_tokens:
+        raise ValueError(
+            f"max model length {args.max_model_len} is below workload request "
+            f"length {required_tokens}"
+        )
+    if (
+        args.gpu_blocks is not None
+        and args.max_model_len > args.gpu_blocks * args.block_size
+    ):
+        raise ValueError(
+            f"max model length {args.max_model_len} exceeds the "
+            f"{args.gpu_blocks * args.block_size}-token GPU cache geometry"
+        )
+
+
 def _wait_for_server(proc: subprocess.Popen, host: str, port: int, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     url = f"http://{host}:{port}/health"
@@ -178,6 +204,8 @@ async def _completion(
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if request.get("cache_salt"):
+        body["cache_salt"] = str(request["cache_salt"])
     try:
         async with session.post(
             url,
@@ -269,30 +297,88 @@ async def replay(
     semaphore = asyncio.Semaphore(args.max_concurrency)
     results: list[dict[str, Any] | None] = [None] * len(requests)
     timeout = aiohttp.ClientTimeout(total=args.request_timeout)
+    offset_by_id = {
+        str(request["request_id"]): index for index, request in enumerate(requests)
+    }
+    terminal = {
+        str(request["request_id"]): asyncio.Event() for request in requests
+    }
     async with aiohttp.ClientSession(timeout=timeout) as session:
 
         async def dispatch(index: int, phase_started: float, phase_base: float) -> None:
             deadline = phase_started + offsets[index] - phase_base
             await asyncio.sleep(max(0.0, deadline - time.monotonic()))
+            request = requests[index]
+            request_id = str(request["request_id"])
+            dependency_id = str(
+                request.get("depends_on_request_id")
+                or request.get("parent_request_id")
+                or ""
+            )
+            dependency_started = time.monotonic()
+            if dependency_id:
+                await terminal[dependency_id].wait()
+            dependency_wait_s = time.monotonic() - dependency_started
             queued = time.monotonic()
-            async with semaphore:
+            dependency = (
+                results[offset_by_id[dependency_id]]
+                if dependency_id
+                else None
+            )
+            route = str(request.get("model_route") or "")
+            model = _model_for_request(args, request)
+            if dependency is not None and not dependency.get("success"):
                 dispatched = time.monotonic()
-                result = await _completion(
-                    session,
-                    url=f"http://{args.host}:{args.port}/v1/completions",
-                    model=args.served_model_name,
-                    request=requests[index],
-                )
+                result = {
+                    "request_id": request_id,
+                    "success": False,
+                    "error": "dependency_failed",
+                    "text": "",
+                    "prompt_tokens": 0,
+                    "output_tokens": 0,
+                    "cached_tokens": 0,
+                    "ttft_s": 0.0,
+                    "e2e_s": 0.0,
+                    "started": dispatched,
+                    "finished": dispatched,
+                }
+            elif route and model is None:
+                dispatched = time.monotonic()
+                result = {
+                    "request_id": request_id,
+                    "success": False,
+                    "error": "model_route_unmapped",
+                    "text": "",
+                    "prompt_tokens": 0,
+                    "output_tokens": 0,
+                    "cached_tokens": 0,
+                    "ttft_s": 0.0,
+                    "e2e_s": 0.0,
+                    "started": dispatched,
+                    "finished": dispatched,
+                }
+            else:
+                async with semaphore:
+                    dispatched = time.monotonic()
+                    result = await _completion(
+                        session,
+                        url=f"http://{args.host}:{args.port}/v1/completions",
+                        model=str(model),
+                        request=request,
+                    )
             queue_s = max(0.0, dispatched - queued)
             dispatch_lag_s = max(0.0, dispatched - deadline)
             result["scheduled_offset_s"] = deadline - started
             result["dispatch_offset_s"] = dispatched - started
             result["dispatch_lag_ms"] = dispatch_lag_s * 1000.0
             result["client_queue_s"] = queue_s
+            result["dependency_request_id"] = dependency_id or None
+            result["dependency_wait_s"] = dependency_wait_s
             result["slo_ttft_s"] = float(result["ttft_s"]) + dispatch_lag_s
             result["slo_e2e_s"] = float(result["e2e_s"]) + dispatch_lag_s
-            result["phase"] = str(requests[index]["phase"])
+            result["phase"] = str(request["phase"])
             results[index] = result
+            terminal[request_id].set()
 
         phase_groups: list[list[int]] = []
         for index, request in enumerate(requests):
@@ -312,6 +398,88 @@ async def replay(
                 assert results[index] is not None
                 results[index]["phase_index"] = phase_index
     return [result for result in results if result is not None]
+
+
+def _model_for_request(args: argparse.Namespace, request: dict[str, Any]) -> str | None:
+    route = str(request.get("model_route") or "")
+    route_map = dict(
+        value.split("=", 1) for value in getattr(args, "model_route", ())
+    )
+    if route in route_map:
+        return route_map[route]
+    if route in {"", "model-a"}:
+        return args.served_model_name
+    return None
+
+
+async def run_output_probe(
+    args: argparse.Namespace,
+    requests: list[dict[str, Any]],
+    measured_results: list[dict[str, Any]],
+    manifest: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Compare one measured target with a serial same-server GPU reference."""
+    probe = manifest.get("output_probe")
+    if not isinstance(probe, dict) or probe.get("required") is not True:
+        return None
+    by_id = {str(row["request_id"]): row for row in measured_results}
+    target_id = str(probe.get("target_request_id") or "")
+    target = next(
+        (request for request in requests if str(request["request_id"]) == target_id),
+        None,
+    )
+    if target is None:
+        return {"target_request_id": target_id or None, "error": "probe_target_missing"}
+    measured_target = by_id.get(target_id)
+    if not isinstance(measured_target, dict) or measured_target.get("success") is not True:
+        return {
+            "target_request_id": target_id,
+            "error": "measured_probe_target_failed",
+        }
+    model = _model_for_request(args, target)
+    if model is None:
+        return {"target_request_id": target_id, "error": "model_route_unmapped"}
+
+    import aiohttp
+
+    salt = f"saver-output-reference:{manifest.get('point_id', 'point')}:{target_id}"
+    probe_requests = []
+    for role in ("prime", "reference"):
+        item = dict(target)
+        item["request_id"] = f"probe-{role}-{target_id}"
+        item["cache_salt"] = salt
+        probe_requests.append(item)
+    timeout = aiohttp.ClientTimeout(total=args.request_timeout)
+    rows = []
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        for item in probe_requests:
+            row = await _completion(
+                session,
+                url=f"http://{args.host}:{args.port}/v1/completions",
+                model=model,
+                request=item,
+            )
+            rows.append(row)
+            if not row["success"]:
+                break
+    return {
+        "target_request_id": target_id,
+        "expected_source": probe.get("expected_source"),
+        "comparison_mode": "measured_target_vs_salted_gpu_reference",
+        "measured_target": {
+            key: measured_target.get(key)
+            for key in (
+                "request_id",
+                "success",
+                "error",
+                "text",
+                "prompt_tokens",
+                "output_tokens",
+                "cached_tokens",
+            )
+        },
+        "reference_rows": rows,
+    }
 
 
 def arrival_offsets(
@@ -354,31 +522,27 @@ def compare_outputs(
             reference_summary = json.loads(result_path.read_text(encoding="utf-8"))
             contract_match = reference_summary.get("run_contract") == current_contract
         if not contract_match:
-            for result in results:
-                if not result.get("error"):
-                    result["success"] = False
-                    result["error"] = "reference_contract_mismatch"
             return {
                 "reference": str(reference_path),
                 "matching_requests": 0,
                 "all_match": False,
                 "contract_match": False,
+                "diagnostic_only": True,
             }
     reference = _read_reference(reference_path)
     matching = 0
     for result in results:
         matches = reference.get(result["request_id"]) == result["text"]
+        result["cross_run_text_match"] = matches
         result["reference_match"] = matches
         if matches:
             matching += 1
-        elif not result["error"]:
-            result["success"] = False
-            result["error"] = "output_mismatch"
     return {
         "reference": str(reference_path),
         "matching_requests": matching,
         "all_match": matching == len(results) == len(reference),
         "contract_match": contract_match,
+        "diagnostic_only": True,
     }
 
 
@@ -405,6 +569,7 @@ def build_run_contract(
         "max_concurrency": int(args.max_concurrency),
         "gpu_memory_utilization": float(args.gpu_memory_utilization),
         "served_model_name": str(args.served_model_name),
+        "model_route": list(getattr(args, "model_route", ())),
         "server_arg": list(args.server_arg),
     }
 
@@ -417,43 +582,206 @@ def evaluate_tier_pressure_qualification(
     contract = manifest.get("resource_pool", {}).get("tier_pressure_contract")
     if not isinstance(contract, dict):
         return None
-    recall_ids = {
-        str(request["request_id"])
+    expected_zones = contract.get("expected_zone_by_phase", {})
+    expected_sources = {
+        str(phase): "ssd_promotion" if zone == "ssd" else "cpu_primary"
+        for phase, zone in expected_zones.items()
+        if zone in {"cpu", "ssd"} and "recall" in str(phase)
+    }
+    canonical_ids = {str(request["request_id"]) for request in requests}
+    phase_by_id = {
+        str(request["request_id"]): str(request.get("phase") or "")
         for request in requests
-        if request.get("phase") == "recall"
     }
     store_count = int(
         saver_metrics.get("event_successes", {}).get("ssd_store_complete", 0) or 0
     )
+    cpu_store_count = int(
+        saver_metrics.get("event_successes", {}).get("cpu_store_complete", 0) or 0
+    )
+    store_path = saver_metrics.get("tier_store_path", {})
+    store_overlap = int(store_path.get("cpu_ssd_overlap_key_blocks", 0) or 0)
+    geometry = saver_metrics.get("cache_geometry", {})
+    requested_geometry = contract.get("capacity_blocks", {})
     external = saver_metrics.get("external_gpu_loads")
     external_valid = isinstance(external, dict) and external.get("valid") is True
     signatures = external.get("completed_request_signatures", []) if external_valid else []
+    observed_by_phase: dict[str, set[str]] = {phase: set() for phase in expected_sources}
+    for signature in signatures:
+        request_id = resolve_canonical_request_id(
+            str(signature.get("request_id") or ""), canonical_ids
+        )
+        if request_id is None:
+            continue
+        phase = phase_by_id[request_id]
+        expected = expected_sources.get(phase)
+        if expected and any(
+            isinstance(source, dict) and source.get("source") == expected
+            for source in signature.get("key_sources", [])
+        ):
+            observed_by_phase[phase].add(request_id)
     ssd_recall_ids = sorted(
-        {
-            str(signature.get("request_id"))
-            for signature in signatures
-            if str(signature.get("request_id")) in recall_ids
-            and any(
-                source.get("source") == "ssd_promotion"
-                for source in signature.get("key_sources", [])
-                if isinstance(source, dict)
-            )
-        }
+        request_id
+        for phase, request_ids in observed_by_phase.items()
+        if phase == "recall" and expected_sources[phase] == "ssd_promotion"
+        for request_id in request_ids
     )
     invalid_reasons: list[str] = []
+    if geometry.get("valid") is not True:
+        invalid_reasons.append("cache_geometry_not_observed")
+    elif any(
+        int(geometry.get(f"{tier}_logical_blocks", -1)) != int(blocks)
+        for tier, blocks in requested_geometry.items()
+    ):
+        invalid_reasons.append("cache_geometry_mismatch")
+    if cpu_store_count <= 0:
+        invalid_reasons.append("cpu_store_not_observed")
     if store_count <= 0:
         invalid_reasons.append("ssd_store_not_observed")
+    if store_overlap <= 0:
+        invalid_reasons.append("cpu_ssd_store_path_not_observed")
     if not external_valid:
         invalid_reasons.append("external_load_telemetry_invalid")
-    elif not ssd_recall_ids:
-        invalid_reasons.append("recall_ssd_promotion_not_observed")
+    else:
+        for phase, source in expected_sources.items():
+            if not observed_by_phase[phase]:
+                invalid_reasons.append(f"{phase}:{source}_not_observed")
     return {
         "schema_version": "saver.tier-pressure-qualification.v1",
         "valid": not invalid_reasons,
         "invalid_reasons": invalid_reasons,
         "nominal_contract": contract,
+        "observed_geometry": geometry,
+        "cpu_store_complete_count": cpu_store_count,
         "ssd_store_complete_count": store_count,
+        "cpu_ssd_store_overlap_key_blocks": store_overlap,
         "ssd_recall_request_ids": ssd_recall_ids,
+        "observed_request_ids_by_phase": {
+            phase: sorted(request_ids)
+            for phase, request_ids in observed_by_phase.items()
+        },
+    }
+
+
+def build_output_qualification(
+    manifest: dict[str, Any],
+    probe_run: dict[str, Any] | None = None,
+    saver_metrics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate a measured target against a same-server GPU reference."""
+    probe = manifest.get("output_probe")
+    required = isinstance(probe, dict) and probe.get("required") is True
+    if not required:
+        return {
+            "required": False,
+            "valid": True,
+            "invalid_reasons": [],
+            "contract": probe if isinstance(probe, dict) else None,
+        }
+    invalid_reasons: list[str] = []
+    reference_rows = (
+        probe_run.get("reference_rows", []) if isinstance(probe_run, dict) else []
+    )
+    measured_target = (
+        probe_run.get("measured_target", {}) if isinstance(probe_run, dict) else {}
+    )
+    if len(reference_rows) != 2 or not all(
+        row.get("success") is True for row in reference_rows
+    ):
+        invalid_reasons.append("probe_request_failed")
+    if not isinstance(measured_target, dict) or measured_target.get("success") is not True:
+        invalid_reasons.append("measured_target_failed")
+        measured_target = {}
+    reference = reference_rows[1] if len(reference_rows) > 1 else {}
+    if not isinstance(reference.get("cached_tokens"), int) or reference.get(
+        "cached_tokens", 0
+    ) <= 0:
+        invalid_reasons.append("gpu_reference_not_cached")
+    if reference_rows and measured_target and (
+        reference.get("text") != measured_target.get("text")
+        or reference.get("prompt_tokens") != measured_target.get("prompt_tokens")
+        or reference.get("output_tokens") != measured_target.get("output_tokens")
+    ):
+        invalid_reasons.append("target_output_mismatch")
+
+    source_by_request: dict[str, set[str]] = {}
+    expected_source = (
+        probe_run.get("expected_source")
+        if isinstance(probe_run, dict)
+        else None
+    )
+    external = (saver_metrics or {}).get("external_gpu_loads")
+    if not isinstance(external, dict) or external.get("valid") is not True:
+        invalid_reasons.append("external_load_telemetry_invalid")
+    else:
+        probe_ids = {
+            str(row.get("request_id") or "")
+            for row in (*reference_rows, measured_target)
+            if row.get("request_id")
+        }
+        for signature in external.get("completed_request_signatures", []):
+            request_id = resolve_canonical_request_id(
+                str(signature.get("request_id") or ""), probe_ids
+            )
+            if request_id is None:
+                continue
+            source_by_request.setdefault(request_id, set()).update(
+                str(item["source"])
+                for item in signature.get("key_sources", [])
+                if isinstance(item, dict)
+                and item.get("source") in {"cpu_primary", "ssd_promotion"}
+            )
+        reference_sources = source_by_request.get(
+            str(reference.get("request_id") or ""), set()
+        )
+        target_sources = source_by_request.get(
+            str(measured_target.get("request_id") or ""), set()
+        )
+        if reference_sources:
+            invalid_reasons.append("gpu_reference_used_external_load")
+        if expected_source == "gpu_local":
+            if target_sources:
+                invalid_reasons.append("gpu_target_used_external_load")
+            if not isinstance(
+                measured_target.get("cached_tokens"), int
+            ) or measured_target.get("cached_tokens", 0) <= 0:
+                invalid_reasons.append("gpu_target_not_cached")
+        elif expected_source == "any_reused":
+            if not target_sources and (
+                not isinstance(measured_target.get("cached_tokens"), int)
+                or measured_target.get("cached_tokens", 0) <= 0
+            ):
+                invalid_reasons.append("target_reuse_not_observed")
+        else:
+            if not target_sources:
+                invalid_reasons.append("target_external_load_not_observed")
+            if expected_source and expected_source not in target_sources:
+                invalid_reasons.append("target_external_source_mismatch")
+    return {
+        "required": True,
+        "valid": not invalid_reasons,
+        "invalid_reasons": invalid_reasons,
+        "contract": probe if isinstance(probe, dict) else None,
+        "target_request_id": (
+            probe_run.get("target_request_id")
+            if isinstance(probe_run, dict)
+            else None
+        ),
+        "reference_cached_tokens": reference.get("cached_tokens"),
+        "target_matches_reference": len(reference_rows) == 2
+        and bool(measured_target)
+        and reference.get("text") == measured_target.get("text")
+        and reference.get("prompt_tokens") == measured_target.get("prompt_tokens")
+        and reference.get("output_tokens") == measured_target.get("output_tokens"),
+        "observed_target_sources": sorted(
+            source_by_request.get(
+                str(measured_target.get("request_id") or ""), set()
+            )
+        ),
+        "external_sources": {
+            request_id: sorted(sources)
+            for request_id, sources in source_by_request.items()
+        },
     }
 
 
@@ -479,7 +807,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     args.ssd_root = (args.ssd_root or output_dir / "ssd").resolve()
     run_id = f"native-{time.time_ns()}"
     identity = git_identity()
-    command = build_server_command(args, metrics_dir=metrics_dir, run_id=run_id)
     server_log = output_dir / "server.log"
     env = os.environ.copy()
     repo = Path(__file__).resolve().parents[2]
@@ -494,9 +821,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     )
     manifest_path = args.manifest or args.trace.with_name("manifest.json")
     requests, manifest = load_trace(args.trace, args.manifest)
+    validate_native_geometry(args, requests)
+    command = build_server_command(args, metrics_dir=metrics_dir, run_id=run_id)
     run_contract = build_run_contract(args, args.trace, manifest_path, manifest)
     resources: dict[str, Any] = {}
     resource_sampler: SystemMetricsSampler | None = None
+    output_probe_run: dict[str, Any] | None = None
+    measured_saver_metrics: dict[str, Any] = {}
+    from src.integration.vllm.offloading.metrics import aggregate_metrics
+
     with server_log.open("w", encoding="utf-8") as log:
         proc = subprocess.Popen(
             command,
@@ -515,6 +848,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             )
             resource_sampler.start()
             results = asyncio.run(replay(args, requests, manifest))
+            resources = resource_sampler.stop()
+            resource_sampler = None
+            time.sleep(0.15)
+            measured_saver_metrics = aggregate_metrics(metrics_dir, run_id)
+            output_probe_run = asyncio.run(
+                run_output_probe(args, requests, results, manifest)
+            )
         finally:
             if resource_sampler is not None:
                 resources = resource_sampler.stop()
@@ -524,13 +864,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         results, args.reference_result, run_contract if args.reference_result else None
     )
     _write_jsonl(output_dir / "requests.jsonl", results)
-    from src.integration.vllm.offloading.metrics import aggregate_metrics
-
-    saver_metrics = aggregate_metrics(metrics_dir, run_id)
+    if output_probe_run is not None:
+        _write_json(output_dir / "output-probe.json", output_probe_run)
+    probe_saver_metrics = aggregate_metrics(metrics_dir, run_id)
+    output_qualification = build_output_qualification(
+        manifest, output_probe_run, probe_saver_metrics
+    )
     tier_pressure = evaluate_tier_pressure_qualification(
         manifest,
         requests,
-        saver_metrics,
+        measured_saver_metrics,
     )
     raw = {
         "cached_tokens": [row["cached_tokens"] for row in results],
@@ -538,7 +881,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "input_lens": [row["prompt_tokens"] for row in results],
         "output_lens": [row["output_tokens"] for row in results],
     }
-    physical = build_native_physical_prefix_reuse(raw, requests, saver_metrics)
+    physical = build_native_physical_prefix_reuse(
+        raw, requests, measured_saver_metrics
+    )
     first = min(row["started"] for row in results)
     last = max(row["finished"] for row in results)
     duration = max(last - first, 1e-9)
@@ -571,6 +916,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "events": str(metrics_dir.resolve()),
             "server_log": str(server_log.resolve()),
             "result": str((output_dir / "result.json").resolve()),
+            "output_probe": (
+                str((output_dir / "output-probe.json").resolve())
+                if output_probe_run is not None
+                else None
+            ),
         },
         "requests": {
             "total": len(results),
@@ -593,9 +943,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "max_dispatch_lag_ms": max(row["dispatch_lag_ms"] for row in results),
         },
         "output_comparison": output_comparison,
+        "output_qualification": output_qualification,
         "physical_prefix_reuse": physical,
         "resources": resources,
-        "saver": saver_metrics,
+        "saver": measured_saver_metrics,
     }
     summary["request_performance"] = summarize_request_performance(summary, results)
     summary["gpu_apc_hooks"] = summarize_gpu_apc_hooks(summary)
@@ -603,6 +954,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         summary["tier_pressure_qualification"] = tier_pressure
     _write_json(output_dir / "result.json", summary)
     return summary
+
+
+def native_result_succeeded(result: dict[str, Any]) -> bool:
+    if int(result.get("requests", {}).get("failed", 0)):
+        return False
+    if result.get("physical_prefix_reuse", {}).get("valid") is not True:
+        return False
+    output = result.get("output_qualification", {})
+    if output.get("required") is True and output.get("valid") is not True:
+        return False
+    tier = result.get("tier_pressure_qualification")
+    return not isinstance(tier, dict) or tier.get("valid") is True
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -617,6 +980,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--served-model-name", default="saver-model")
+    parser.add_argument(
+        "--model-route",
+        action="append",
+        default=[],
+        metavar="ROUTE=MODEL",
+        help="map a canonical model_route to a served base or LoRA model name",
+    )
     parser.add_argument("--gpu-blocks", type=int)
     parser.add_argument("--cpu-gb", type=float, default=1.0)
     parser.add_argument("--ssd-gb", type=float, default=2.0)
@@ -635,7 +1005,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main() -> int:
     result = run(parse_args())
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-    return 0 if result["requests"]["failed"] == 0 else 1
+    return 0 if native_result_succeeded(result) else 1
 
 
 if __name__ == "__main__":

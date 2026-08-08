@@ -55,7 +55,13 @@ def validate_capacity_contract(trace: Path, value: int) -> str:
     if (
         not isinstance(contract, dict)
         or contract.get("schema_version") != "saver.capacity-single-variable.v1"
-        or contract.get("variable") != "working_set_prefixes"
+        or contract.get("variable")
+        not in {
+            "working_set_prefixes",
+            "working_set_blocks",
+            "reusable_working_set_blocks",
+            "blocks_per_root",
+        }
         or int(contract.get("value", -1)) != value
         or not isinstance(contract.get("invariant_id"), str)
         or not contract["invariant_id"]
@@ -100,6 +106,8 @@ def build_native_command(
         command.extend(["--request-rate", str(request_rate)])
     if reference_result is not None:
         command.extend(["--reference-result", str(reference_result)])
+    for route in getattr(args, "model_route", ()):
+        command.extend(["--model-route", route])
     command.extend(args.native_arg)
     return command
 
@@ -123,6 +131,8 @@ def run_native(
     )
     started_ns = time.time_ns()
     completed = subprocess.run(command, cwd=REPO, check=False)
+    if completed.returncode != 0:
+        raise RuntimeError(f"native runner exited {completed.returncode}")
     result_path = output_dir / "result.json"
     requests_path = output_dir / "requests.jsonl"
     if (
@@ -132,7 +142,7 @@ def run_native(
         or requests_path.stat().st_mtime_ns < started_ns
     ):
         raise RuntimeError(
-            f"native runner exited {completed.returncode} without fresh artifacts"
+            "native runner completed without fresh artifacts"
         )
     result = _read_json(result_path)
     rows = _read_jsonl(requests_path)
@@ -162,10 +172,23 @@ def _run_ab(args: argparse.Namespace) -> dict[str, Any]:
         request_rate=args.request_rate,
         reference_result=lru_dir,
     )
+    if lru.get("run_contract") != chain.get("run_contract"):
+        raise RuntimeError("inherited LRU run contract does not match candidate")
+    manifest_path = getattr(args, "manifest", None) or args.trace.with_name(
+        "manifest.json"
+    )
+    manifest = _read_json(manifest_path) if manifest_path.exists() else {}
     report = {
         "schema_version": "saver.competition-ab.v2",
         "audit_contract": "saver.native-ab-audited.v2",
-        "fixed_point": fixed_point_summary(lru, chain, lru_rows, chain_rows),
+        "fixed_point": fixed_point_summary(
+            lru,
+            chain,
+            lru_rows,
+            chain_rows,
+            role=str(manifest.get("role") or "adaptability"),
+            score_phases=tuple(manifest.get("score_phases") or ()),
+        ),
         "results": {
             "lru": str((lru_dir / "result.json").resolve()),
             "chain": str((chain_dir / "result.json").resolve()),
@@ -387,6 +410,7 @@ def _common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ssd-gb", type=float, default=2.0)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--native-arg", action="append", default=[])
+    parser.add_argument("--model-route", action="append", default=[])
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -450,6 +474,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in {"throughput", "capacity"}:
         boundaries = report[args.command]
         return 0 if all(value["confirmed"] for value in boundaries.values()) else 1
+    rejected = report.get("legacy_evidence_rejected", {})
+    fixed = report.get("fixed_point")
+    if any(rejected.values()) or (isinstance(fixed, dict) and not fixed.get("passed")):
+        return 1
     return 0
 
 

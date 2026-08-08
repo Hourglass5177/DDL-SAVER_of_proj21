@@ -15,24 +15,44 @@ from typing import Any
 
 _FLUSH_INTERVAL_S = 0.1
 _IMMEDIATE_FLUSH_EVENTS = {
+    "cache_geometry",
     "external_gpu_load_completed",
     "promotion_flight_completed",
     "ssd_load_complete",
     "ssd_store_complete",
 }
 _GPU_APC_FUNNEL_FIELDS = {
+    "gpu_apc_access_completed": (
+        "reused_blocks",
+        "ghost_recalled_blocks",
+    ),
     "gpu_apc_admission_decision": ("admitted_blocks", "bypassed_blocks"),
     "gpu_apc_victim_decision": (
         "candidate_blocks",
         "selected_blocks",
         "required_blocks",
         "lru_fallback",
+        "cpu_ready_candidate_blocks",
+        "ssd_ready_candidate_blocks",
+        "unbacked_candidate_blocks",
+        "incomplete_candidate_blocks",
+        "cpu_ready_selected_blocks",
+        "ssd_ready_selected_blocks",
+        "unbacked_selected_blocks",
     ),
     "gpu_apc_victim_applied": (
         "selected_blocks",
         "applied_blocks",
         "demoted_blocks",
         "dropped_blocks",
+        "cpu_ready_blocks",
+        "ssd_ready_blocks",
+        "unbacked_blocks",
+        "committed_groups",
+    ),
+    "gpu_apc_native_victim_applied": (
+        "selected_blocks",
+        "applied_blocks",
         "committed_groups",
     ),
 }
@@ -249,7 +269,11 @@ def _completed_external_loads(events: list[dict[str, Any]]) -> dict[str, Any]:
                 "position_basis": str(event.get("position_basis") or "prepare_key_order"),
                 "position_scope": (
                     "full_prefix"
-                    if event.get("position_basis") == "promotion_plan_prefix"
+                    if event.get("position_basis")
+                    in {
+                        "promotion_plan_prefix",
+                        "direct_ready_lookup_prefix",
+                    }
                     else "load_batch_only"
                 ),
                 "blocks": len(by_position),
@@ -289,6 +313,9 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     gpu_apc_reasons: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     processes: set[tuple[str, int]] = set()
     identity: dict[str, Any] = {}
+    cache_geometry: dict[str, Any] | None = None
+    cpu_completed_keys: set[str] = set()
+    ssd_completed_keys: set[str] = set()
 
     for event in events:
         name = str(event.get("event") or "unknown")
@@ -321,6 +348,29 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 "model_id": str(event.get("model_id") or ""),
                 "server_port": int(event.get("server_port", 0) or 0),
             }
+        if name == "cache_geometry" and event.get("success") is True:
+            cache_geometry = {
+                field: int(event.get(field, 0) or 0)
+                for field in (
+                    "block_tokens",
+                    "expected_kv_groups",
+                    "gpu_logical_blocks",
+                    "cpu_logical_blocks",
+                    "ssd_logical_blocks",
+                    "cpu_physical_key_blocks",
+                    "ssd_physical_key_blocks",
+                    "cpu_bytes",
+                    "ssd_bytes",
+                )
+            }
+        if name == "cpu_store_complete" and event.get("success") is True:
+            cpu_completed_keys.update(
+                str(key_id) for key_id in event.get("completed_key_ids", ())
+            )
+        if name == "ssd_store_complete" and event.get("success") is True:
+            ssd_completed_keys.update(
+                str(key_id) for key_id in event.get("completed_key_ids", ())
+            )
 
     external = _completed_external_loads(events)
     latency_us = {name: _distribution(samples) for name, samples in latency_samples.items()}
@@ -350,6 +400,18 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             for name in _GPU_APC_FUNNEL_FIELDS
         },
         "external_gpu_loads": external,
+        "cache_geometry": {
+            "available": cache_geometry is not None,
+            "valid": cache_geometry is not None,
+            **(cache_geometry or {}),
+        },
+        "tier_store_path": {
+            "cpu_completed_key_blocks": len(cpu_completed_keys),
+            "ssd_completed_key_blocks": len(ssd_completed_keys),
+            "cpu_ssd_overlap_key_blocks": len(
+                cpu_completed_keys & ssd_completed_keys
+            ),
+        },
     }
 
 

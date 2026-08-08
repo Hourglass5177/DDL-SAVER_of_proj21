@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from argparse import Namespace
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,18 +14,27 @@ from experiments.workload_generation.model import (
     ResourcePoolSpec,
     WorkloadPointSpec,
 )
-from experiments.workload_generation.materialize import write_canonical_bundle
+from experiments.workload_generation.materialize import (
+    build_canonical_manifest,
+    materialize_canonical_rows,
+    write_canonical_bundle,
+)
 from experiments.workload_generation.scenarios import build_capacity_point
 from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
 from src.runtime.adaptive_trace import load_trace, verify_canonical_token_lcp
 from src.runtime.native_runner import (
     _completion,
+    _model_for_request,
     arrival_offsets,
+    build_output_qualification,
     build_server_command,
     compare_outputs,
     evaluate_tier_pressure_qualification,
+    native_result_succeeded,
     parse_args,
     replay,
+    run_output_probe,
+    validate_native_geometry,
 )
 
 
@@ -63,6 +74,71 @@ def test_canonical_bundle_has_real_lcp_and_three_rps_arrival(tmp_path):
         "request_count": 2,
         "shared_prefix_request_count": 1,
     }
+
+
+def test_lcp_verification_uses_complete_token_blocks():
+    requests = [
+        {
+            "request_id": "first",
+            "prompt": "abcdeX",
+            "prompt_tokens": 6,
+            "block_tokens": 2,
+            "eligible_reuse_tokens": 0,
+        },
+        {
+            "request_id": "second",
+            "prompt": "abcdeY",
+            "prompt_tokens": 6,
+            "block_tokens": 2,
+            "eligible_reuse_tokens": 4,
+            "reuse_source_request_id": "first",
+        },
+    ]
+
+    assert verify_canonical_token_lcp(requests, _CharacterTokenizer())[
+        "shared_prefix_request_count"
+    ] == 1
+
+
+def test_model_a_defaults_to_base_and_model_b_requires_explicit_route():
+    args = Namespace(served_model_name="base", model_route=[])
+    assert _model_for_request(args, {"model_route": "model-a"}) == "base"
+    assert _model_for_request(args, {"model_route": "model-b"}) is None
+    args.model_route = ["model-b=adapter"]
+    assert _model_for_request(args, {"model_route": "model-b"}) == "adapter"
+
+
+def test_model_route_separates_lcp_and_tokenized_footprint():
+    point = WorkloadPointSpec(
+        point_id="route-isolation",
+        role="adaptability",
+        block_tokens=2,
+        nodes=(ContentNode("root", None, 4),),
+        requests=(
+            RequestSpec(
+                "route-a", 0.0, "root", 1, 2, "learn", "route",
+                model_route="model-a",
+            ),
+            RequestSpec(
+                "route-b", 1.0, "root", 1, 2, "recall", "route",
+                model_route="model-b",
+            ),
+        ),
+        resource_pool=ResourcePoolSpec("route-pool", 8, ("model-a",)),
+        description="model routes have separate APC identities",
+    )
+    point.validate()
+
+    rows = materialize_canonical_rows(point, _CharacterTokenizer(), request_rate=3.0)
+    manifest = build_canonical_manifest(
+        point, rows, _CharacterTokenizer(), request_rate=3.0
+    )
+
+    assert rows[1]["eligible_reuse_tokens"] == 0
+    footprint = manifest["tokenized_footprint"][
+        "cumulative_unique_blocks_by_phase"
+    ]
+    assert footprint["recall"] == 2 * footprint["learn"]
 
 
 def test_native_cli_only_exposes_lru_and_chain(tmp_path):
@@ -106,24 +182,43 @@ def test_gpu_blocks_reaches_vllm_override(tmp_path):
     assert command[position + 1] == "727"
 
 
+def test_native_geometry_rejects_model_length_larger_than_gpu_cache():
+    args = Namespace(
+        max_model_len=4096,
+        gpu_blocks=160,
+        block_size=16,
+    )
+    requests = [{"prompt_tokens": 1600, "output_tokens": 32}]
+    with pytest.raises(ValueError, match="2560-token GPU cache geometry"):
+        validate_native_geometry(args, requests)
+    args.max_model_len = 2048
+    validate_native_geometry(args, requests)
+
+
 def test_capacity_family_value_is_total_blocks_with_fixed_prefix_geometry():
     point = build_capacity_point(960)
 
     assert point.point_id == "canonical-capacity-960-blocks"
-    assert {node.block_count for node in point.nodes} == {240}
+    assert {node.block_count for node in point.nodes} == {80}
     assert sum(node.block_count for node in point.nodes) == 960
-    assert len([node for node in point.nodes if "learn" in node.content_id]) == 2
-    assert len([node for node in point.nodes if "shift" in node.content_id]) == 2
-    assert {request.phase for request in point.requests} == {"learn", "shift", "recall"}
+    assert len([node for node in point.nodes if "learn" in node.content_id]) == 6
+    assert len([node for node in point.nodes if "shift" in node.content_id]) == 6
+    assert {request.phase for request in point.requests} == {
+        "learn",
+        "shift",
+        "recall",
+        "reshift",
+        "rerecall",
+    }
     assert [request.leaf_id for request in point.requests[:4]] == [
         "capacity-learn-0",
+        "capacity-learn-1",
         "capacity-learn-0",
-        "capacity-learn-1",
-        "capacity-learn-1",
+        "capacity-learn-2",
     ]
-    assert len(point.requests) == 12
+    assert len(point.requests) == 60
 
-    with pytest.raises(ValueError, match="at least 960"):
+    with pytest.raises(ValueError, match="divide evenly"):
         build_capacity_point(720)
 
 
@@ -223,7 +318,204 @@ def test_reference_output_is_compared_per_request(tmp_path):
     comparison = compare_outputs(results, reference)
 
     assert comparison["all_match"] is False
-    assert results[0]["error"] == "output_mismatch"
+    assert comparison["diagnostic_only"] is True
+    assert results[0]["success"] is True
+    assert results[0]["error"] == ""
+    assert results[0]["cross_run_text_match"] is False
+
+
+def test_same_server_output_probe_is_invalid_until_executed() -> None:
+    pending = build_output_qualification(
+        {"output_probe": {"required": True, "score_phases": ["recall"]}}
+    )
+    assert pending["required"] is True
+    assert pending["valid"] is False
+    assert "probe_request_failed" in pending["invalid_reasons"]
+    assert build_output_qualification({"output_probe": {"required": False}})[
+        "valid"
+    ] is True
+
+
+def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -> None:
+    calls = []
+
+    async def fake_completion(_session, *, request, **_kwargs):
+        calls.append(dict(request))
+        role = str(request["request_id"]).split("-", 2)[1]
+        return {
+            "request_id": request["request_id"],
+            "success": True,
+            "error": "",
+            "text": "same",
+            "prompt_tokens": 64,
+            "output_tokens": 2,
+            "cached_tokens": 0 if role == "prime" else 48,
+        }
+
+    class _ClientSession:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return None
+
+    monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
+    monkeypatch.setitem(
+        sys.modules,
+        "aiohttp",
+        SimpleNamespace(ClientTimeout=lambda **_kwargs: None, ClientSession=lambda **_kwargs: _ClientSession()),
+    )
+    args = Namespace(
+        request_timeout=5.0, host="127.0.0.1", port=1,
+        served_model_name="test", model_route=[],
+    )
+    request = {
+        "request_id": "recall-one", "phase": "recall", "prompt": "x",
+        "prompt_tokens": 64, "output_tokens": 2,
+    }
+    manifest = {
+        "point_id": "point",
+        "score_phases": ["recall"],
+        "output_probe": {
+            "required": True,
+            "score_phases": ["recall"],
+            "target_request_id": "recall-one",
+            "expected_source": "cpu_primary",
+        },
+    }
+    probe_run = asyncio.run(
+        run_output_probe(
+            args,
+            [request],
+            [{
+                "request_id": "recall-one",
+                "success": True,
+                "error": "",
+                "text": "same",
+                "prompt_tokens": 64,
+                "output_tokens": 2,
+                "cached_tokens": 48,
+            }],
+            manifest,
+        )
+    )
+    qualification = build_output_qualification(
+        manifest,
+        probe_run,
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature("cmpl-recall-one-0-server", [(0, "cpu_primary")])
+                ],
+            }
+        },
+    )
+    assert qualification["valid"] is True
+    assert len(calls) == 2
+    assert calls[0]["cache_salt"] == calls[1]["cache_salt"]
+    assert all("probe-target-" not in row["request_id"] for row in calls)
+    assert qualification["reference_cached_tokens"] == 48
+    assert qualification["target_matches_reference"] is True
+    assert qualification["observed_target_sources"] == ["cpu_primary"]
+
+
+def test_gpu_local_output_probe_requires_cached_target():
+    manifest = {
+        "output_probe": {
+            "required": True,
+            "expected_source": "gpu_local",
+        }
+    }
+    probe_run = {
+        "expected_source": "gpu_local",
+        "reference_rows": [
+            {"success": True, "request_id": "prime", "cached_tokens": 0, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+            {"success": True, "request_id": "reference", "cached_tokens": 6, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+        ],
+        "measured_target": {"success": True, "request_id": "target", "cached_tokens": 6, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+    }
+    qualification = build_output_qualification(
+        manifest,
+        probe_run,
+        {"external_gpu_loads": {"valid": True, "completed_request_signatures": []}},
+    )
+    assert qualification["valid"] is True
+    probe_run["measured_target"]["cached_tokens"] = 0
+    assert build_output_qualification(
+        manifest,
+        probe_run,
+        {"external_gpu_loads": {"valid": True, "completed_request_signatures": []}},
+    )["valid"] is False
+
+
+def test_external_output_probe_rejects_probe_only_source():
+    probe_run = {
+        "expected_source": "ssd_promotion",
+        "reference_rows": [
+            {"success": True, "request_id": "prime", "cached_tokens": 0, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+            {"success": True, "request_id": "reference", "cached_tokens": 6, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+        ],
+        "measured_target": {"success": True, "request_id": "target", "cached_tokens": 0, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+    }
+    qualification = build_output_qualification(
+        {"output_probe": {"required": True, "expected_source": "ssd_promotion"}},
+        probe_run,
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature("cmpl-reference-0-server", [(0, "ssd_promotion")])
+                ],
+            }
+        },
+    )
+    assert qualification["valid"] is False
+    assert "target_external_load_not_observed" in qualification["invalid_reasons"]
+    assert "gpu_reference_used_external_load" in qualification["invalid_reasons"]
+
+
+@pytest.mark.parametrize("source", [None, "cpu_primary", "ssd_promotion"])
+def test_any_reused_output_probe_accepts_gpu_or_external_source(source):
+    target = {
+        "success": True,
+        "request_id": "target",
+        "cached_tokens": 6 if source is None else 0,
+        "text": "x",
+        "prompt_tokens": 8,
+        "output_tokens": 2,
+    }
+    signatures = [] if source is None else [
+        _signature("cmpl-target-0-server", [(0, source)])
+    ]
+    qualification = build_output_qualification(
+        {"output_probe": {"required": True, "expected_source": "any_reused"}},
+        {
+            "expected_source": "any_reused",
+            "reference_rows": [
+                {"success": True, "request_id": "prime", "cached_tokens": 0, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+                {"success": True, "request_id": "reference", "cached_tokens": 6, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+            ],
+            "measured_target": target,
+        },
+        {"external_gpu_loads": {"valid": True, "completed_request_signatures": signatures}},
+    )
+    assert qualification["valid"] is True
+
+
+def test_native_exit_requires_physical_output_and_tier_qualification():
+    result = {
+        "requests": {"failed": 0},
+        "physical_prefix_reuse": {"valid": True},
+        "output_qualification": {"required": True, "valid": True},
+        "tier_pressure_qualification": {"valid": True},
+    }
+    assert native_result_succeeded(result) is True
+    for section in (
+        "physical_prefix_reuse",
+        "output_qualification",
+        "tier_pressure_qualification",
+    ):
+        failed = {key: dict(value) for key, value in result.items()}
+        failed[section]["valid"] = False
+        assert native_result_succeeded(failed) is False
 
 
 def test_reference_contract_must_match_trace_rate_model_and_resources(tmp_path):
@@ -244,7 +536,8 @@ def test_reference_contract_must_match_trace_rate_model_and_resources(tmp_path):
     )
 
     assert comparison["contract_match"] is False
-    assert results[0]["error"] == "reference_contract_mismatch"
+    assert results[0]["success"] is True
+    assert results[0]["error"] == ""
 
 
 def test_replay_enforces_phase_barrier_and_accounts_client_delay(monkeypatch):
@@ -270,6 +563,21 @@ def test_replay_enforces_phase_barrier_and_accounts_client_delay(monkeypatch):
         }
 
     monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
+    class _ClientSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+    monkeypatch.setitem(
+        sys.modules,
+        "aiohttp",
+        SimpleNamespace(
+            ClientTimeout=lambda **_kwargs: None,
+            ClientSession=lambda **_kwargs: _ClientSession(),
+        ),
+    )
     requests = [
         {"request_id": "learn-0", "phase": "learn", "prompt_tokens": 1, "output_tokens": 1},
         {"request_id": "learn-1", "phase": "learn", "prompt_tokens": 1, "output_tokens": 1},
@@ -299,6 +607,44 @@ def test_replay_enforces_phase_barrier_and_accounts_client_delay(monkeypatch):
     assert rows[2]["phase_index"] == 1
 
 
+def test_replay_waits_for_parent_but_keeps_independent_session_concurrent(monkeypatch):
+    timeline = []
+
+    async def fake_completion(_session, *, request, **_kwargs):
+        timeline.append(("start", request["request_id"], asyncio.get_running_loop().time()))
+        await asyncio.sleep(0.02 if request["request_id"] == "parent" else 0)
+        timeline.append(("finish", request["request_id"], asyncio.get_running_loop().time()))
+        now = asyncio.get_running_loop().time()
+        return {
+            "request_id": request["request_id"], "success": True, "error": "",
+            "text": "x", "prompt_tokens": 1, "output_tokens": 1,
+            "cached_tokens": 0, "ttft_s": 0.001, "e2e_s": 0.002,
+            "started": now, "finished": now,
+        }
+
+    class _ClientSession:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return None
+
+    monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
+    monkeypatch.setitem(
+        sys.modules,
+        "aiohttp",
+        SimpleNamespace(ClientTimeout=lambda **_kwargs: None, ClientSession=lambda **_kwargs: _ClientSession()),
+    )
+    requests = [
+        {"request_id": "parent", "phase": "learn", "prompt_tokens": 1, "output_tokens": 1, "arrival_offset_ms": 0.0},
+        {"request_id": "independent", "phase": "learn", "prompt_tokens": 1, "output_tokens": 1, "arrival_offset_ms": 0.0},
+        {"request_id": "child", "phase": "learn", "prompt_tokens": 1, "output_tokens": 1, "arrival_offset_ms": 0.0, "depends_on_request_id": "parent"},
+    ]
+    args = Namespace(request_rate=None, max_concurrency=3, request_timeout=5.0, host="127.0.0.1", port=1, served_model_name="test")
+    rows = asyncio.run(replay(args, requests, {"arrival_process": {"request_rate": 3.0}}))
+    times = {(event, request_id): when for event, request_id, when in timeline}
+    assert times[("start", "independent")] < times[("finish", "parent")]
+    assert times[("start", "child")] >= times[("finish", "parent")]
+    assert rows[2]["dependency_wait_s"] > 0
+
+
 def _signature(request_id: str, positions: list[tuple[int, str]]) -> dict:
     sources = []
     for position, source in positions:
@@ -325,6 +671,7 @@ def test_tier_pressure_requires_physical_ssd_store_and_recall_promotion():
     manifest = {
         "resource_pool": {
             "tier_pressure_contract": {
+                "capacity_blocks": {"gpu": 160, "cpu": 192, "ssd": 224},
                 "expected_zone_by_phase": {"ssd-spill": "ssd", "recall": "ssd"}
             }
         }
@@ -334,11 +681,21 @@ def test_tier_pressure_requires_physical_ssd_store_and_recall_promotion():
         manifest,
         requests,
         {
-            "event_successes": {"ssd_store_complete": 2},
+            "event_successes": {
+                "cpu_store_complete": 2,
+                "ssd_store_complete": 2,
+            },
+            "cache_geometry": {
+                "valid": True,
+                "gpu_logical_blocks": 160,
+                "cpu_logical_blocks": 192,
+                "ssd_logical_blocks": 224,
+            },
+            "tier_store_path": {"cpu_ssd_overlap_key_blocks": 2},
             "external_gpu_loads": {
                 "valid": True,
-                "completed_request_signatures": [
-                    _signature("recall-one", [(0, "ssd_promotion")])
+                    "completed_request_signatures": [
+                        _signature("cmpl-recall-one-0-server", [(0, "ssd_promotion")])
                 ],
             },
         },
@@ -349,7 +706,10 @@ def test_tier_pressure_requires_physical_ssd_store_and_recall_promotion():
     invalid = evaluate_tier_pressure_qualification(manifest, requests, {})
     assert invalid is not None and invalid["valid"] is False
     assert invalid["invalid_reasons"] == [
+        "cache_geometry_not_observed",
+        "cpu_store_not_observed",
         "ssd_store_not_observed",
+        "cpu_ssd_store_path_not_observed",
         "external_load_telemetry_invalid",
     ]
 
@@ -425,6 +785,33 @@ def test_gpu_only_prefix_remains_valid_without_external_events():
     assert metric["continuous_reused_tokens"] == 32
 
 
+def test_output_probe_events_do_not_enter_measured_physical_reuse():
+    metric = build_native_physical_prefix_reuse(
+        {
+            "cached_tokens": [32], "errors": [""],
+            "input_lens": [64], "output_lens": [2],
+        },
+        [{
+            "request_id": "one", "prompt_tokens": 64,
+            "eligible_reuse_tokens": 64, "output_tokens": 2,
+            "block_tokens": 16, "phase": "recall",
+        }],
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature(
+                        "cmpl-probe-target-one-0-server",
+                        [(0, "cpu_primary")],
+                    )
+                ],
+            }
+        },
+    )
+    assert metric["valid"] is True
+    assert metric["continuous_reused_tokens"] == 32
+
+
 def test_multiple_external_loads_for_one_request_are_merged():
     metric = build_native_physical_prefix_reuse(
         {
@@ -454,9 +841,8 @@ def test_multiple_external_loads_for_one_request_are_merged():
         },
     )
 
-    assert metric["valid"] is True
-    assert metric["continuous_reused_tokens"] == 48
-    assert metric["per_request"][0]["external_tokens"] == 32
+    assert metric["valid"] is False
+    assert metric["invalid_reasons"] == ["external_logical_position_unavailable"]
 
 
 def test_missing_external_telemetry_is_not_assumed_gpu_local():

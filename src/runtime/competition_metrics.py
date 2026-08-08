@@ -16,10 +16,13 @@ FROZEN_E2E_SLO_S = 0.7422570882365108
 CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE = 0.60
 CAPACITY_MINIMUM_GOODPUT_RATIO = 0.95
 CAPACITY_MINIMUM_CHAIN_TOKEN_THROUGHPUT_RATIO = 0.95
+MAX_REUSE_RATE_REGRESSION = 0.0025
 GPU_APC_HOOK_EVENTS = (
+    "gpu_apc_access_completed",
     "gpu_apc_admission_decision",
     "gpu_apc_victim_decision",
     "gpu_apc_victim_applied",
+    "gpu_apc_native_victim_applied",
 )
 
 
@@ -226,6 +229,23 @@ def summarize_gpu_apc_hooks(result: dict) -> dict:
     }
 
 
+def _fallback_count(result: dict) -> int:
+    return sum(
+        int(count)
+        for event, count in result.get("saver", {}).get("event_counts", {}).items()
+        if "fallback" in event
+    )
+
+
+def _output_qualified(result: dict) -> bool:
+    qualification = result.get("output_qualification")
+    return bool(
+        isinstance(qualification, dict)
+        and qualification.get("required") is True
+        and qualification.get("valid") is True
+    )
+
+
 def evaluate_capacity_point(
     result: dict,
     request_rows: list[dict],
@@ -238,21 +258,19 @@ def evaluate_capacity_point(
     """Evaluate the fixed correctness, physical reuse, and service guardrails."""
     physical = result["physical_prefix_reuse"]
     reuse_rate = physical.get("continuous_reuse_rate")
-    outputs_match = result.get("output_comparison", {}).get("all_match")
     request_performance = summarize_request_performance(
         result,
         request_rows,
         offered_rps=offered_rps,
     )
-    fallback_count = sum(
-        int(count)
-        for event, count in result.get("saver", {}).get("event_counts", {}).items()
-        if "fallback" in event
+    fallback_count = _fallback_count(result)
+    reference_fallback_count = (
+        _fallback_count(lru_reference) if lru_reference is not None else 0
     )
     checks = {
         "output_correct": (
             int(result["requests"]["failed"]) == 0
-            and (policy == "lru" or outputs_match is True)
+            and _output_qualified(result)
         ),
         "physical_reuse": (
             physical["valid"] is True
@@ -263,7 +281,8 @@ def evaluate_capacity_point(
             request_performance["request_goodput"]
             >= offered_rps * CAPACITY_MINIMUM_GOODPUT_RATIO
         ),
-        "data_plane_fallback_zero": fallback_count == 0,
+        "data_plane_fallback_non_regression": policy == "lru"
+        or fallback_count <= reference_fallback_count,
         "chain_token_throughput": (
             policy != "chain"
             or (
@@ -317,14 +336,15 @@ def evaluate_slo(
     goodput = len(eligible) / duration
     p95_ttft = _percentile(ttft, 0.95)
     p95_e2e = _percentile(e2e, 0.95)
-    output_match = result.get("output_comparison", {}).get("all_match")
     failures = []
     if len(ttft) != len(request_rows) or len(e2e) != len(request_rows):
         failures.append("request_slo_data_missing")
     if int(result["requests"]["failed"]):
         failures.append("request_failure")
-    if output_match is False:
-        failures.append("output_mismatch")
+    if result.get("physical_prefix_reuse", {}).get("valid") is not True:
+        failures.append("physical_prefix_invalid")
+    if not _output_qualified(result):
+        failures.append("output_qualification")
     if p95_ttft is None or p95_ttft > ttft_p95_s:
         failures.append("ttft_p95")
     if p95_e2e is None or p95_e2e > e2e_p95_s:
@@ -347,6 +367,9 @@ def fixed_point_summary(
     chain: dict,
     lru_request_rows: list[dict] | None = None,
     chain_request_rows: list[dict] | None = None,
+    *,
+    role: str = "adaptability",
+    score_phases: tuple[str, ...] | list[str] = (),
 ) -> dict:
     """Summarize one same-boundary LRU/chain native comparison."""
     lru_prefix = lru["physical_prefix_reuse"]
@@ -375,6 +398,17 @@ def fixed_point_summary(
                 else None
             ),
         }
+
+    def physical_source_delta(field: str) -> dict:
+        baseline = sum(
+            int(row.get(field, 0) or 0)
+            for row in lru_prefix.get("per_request", ())
+        )
+        candidate = sum(
+            int(row.get(field, 0) or 0)
+            for row in chain_prefix.get("per_request", ())
+        )
+        return value_delta(baseline, candidate)
 
     def resource_delta(section: str, field: str) -> dict:
         baseline = lru.get("resources", {}).get(section, {}).get(field)
@@ -423,31 +457,70 @@ def fixed_point_summary(
     physical_valid = bool(lru_prefix.get("valid")) and bool(chain_prefix.get("valid"))
     lru_reused = lru_prefix.get("continuous_reused_tokens")
     chain_reused = chain_prefix.get("continuous_reused_tokens")
-    prefix_strictly_improved = (
+    aggregate_prefix_strictly_improved = (
         isinstance(lru_reused, (int, float))
         and isinstance(chain_reused, (int, float))
         and chain_reused > lru_reused
+    )
+    selected_phases = tuple(score_phases)
+    phase_names = selected_phases or tuple(
+        sorted(set(lru_prefix.get("by_phase", {})) | set(chain_prefix.get("by_phase", {})))
+    )
+    phase_deltas: dict[str, dict] = {}
+    phase_non_regression = True
+    phase_lru_total = 0
+    phase_chain_total = 0
+    for phase in phase_names:
+        lru_phase = lru_prefix.get("by_phase", {}).get(phase, {})
+        chain_phase = chain_prefix.get("by_phase", {}).get(phase, {})
+        lru_tokens = lru_phase.get("continuous_reused_tokens")
+        chain_tokens = chain_phase.get("continuous_reused_tokens")
+        lru_rate = lru_phase.get("continuous_reuse_rate")
+        chain_rate = chain_phase.get("continuous_reuse_rate")
+        available = all(
+            isinstance(value, (int, float))
+            for value in (lru_tokens, chain_tokens, lru_rate, chain_rate)
+        )
+        if available:
+            phase_lru_total += int(lru_tokens)
+            phase_chain_total += int(chain_tokens)
+            preserved = float(chain_rate) >= float(lru_rate) - MAX_REUSE_RATE_REGRESSION
+        else:
+            preserved = False
+        phase_non_regression = phase_non_regression and preserved
+        phase_deltas[phase] = {
+            "lru": lru_tokens,
+            "chain": chain_tokens,
+            "delta": chain_tokens - lru_tokens if available else None,
+            "reuse_rate_preserved": preserved,
+        }
+    score_prefix_strictly_improved = (
+        phase_chain_total > phase_lru_total
+        if selected_phases
+        else aggregate_prefix_strictly_improved
+    )
+    prefix_requirement_met = (
+        phase_non_regression
+        and (role == "guardrail" or score_prefix_strictly_improved)
     )
     lru_goodput = lru_performance.get("request_goodput")
     chain_goodput = chain_performance.get("request_goodput")
     service_metrics_available = (
         isinstance(lru_goodput, (int, float))
         and isinstance(chain_goodput, (int, float))
+        and isinstance(lru_performance.get("passed"), bool)
         and isinstance(chain_performance.get("passed"), bool)
     )
     service_preserved = (
-        not service_metrics_available
-        or (
+        service_metrics_available
+        and (
             chain_goodput >= lru_goodput
+            and lru_performance.get("passed") is True
             and chain_performance.get("passed") is True
         )
     )
-    slo_complete = (
-        bool(lru["requests"].get("slo_observations_complete"))
-        and bool(chain["requests"].get("slo_observations_complete"))
-    ) or (
-        isinstance(lru_performance.get("passed"), bool)
-        and isinstance(chain_performance.get("passed"), bool)
+    slo_complete = bool(lru["requests"].get("slo_observations_complete")) and bool(
+        chain["requests"].get("slo_observations_complete")
     )
     performance_non_regression = (
         float(chain["requests"].get("request_throughput", 0))
@@ -456,14 +529,31 @@ def fixed_point_summary(
         >= float(lru["requests"].get("total_token_throughput", 0))
         and service_preserved
     )
+    output_qualified = _output_qualified(lru) and _output_qualified(chain)
+    lru_fallback = _fallback_count(lru)
+    chain_fallback = _fallback_count(chain)
+    fallback_non_regression = chain_fallback <= lru_fallback
+    tier_required = (
+        "tier_pressure_qualification" in lru
+        or "tier_pressure_qualification" in chain
+    )
+    tier_qualified = not tier_required or (
+        lru.get("tier_pressure_qualification", {}).get("valid") is True
+        and chain.get("tier_pressure_qualification", {}).get("valid") is True
+    )
+    role_qualified = role in {"adaptability", "guardrail"}
     passed = (
         int(lru["requests"].get("failed", 0)) == 0
         and int(chain["requests"].get("failed", 0)) == 0
         and physical_valid
-        and outputs_match is True
+        and output_qualified
         and slo_complete
-        and prefix_strictly_improved
+        and prefix_requirement_met
+        and phase_non_regression
         and performance_non_regression
+        and fallback_non_regression
+        and tier_qualified
+        and role_qualified
     )
     return {
         "passed": passed,
@@ -519,24 +609,20 @@ def fixed_point_summary(
         },
         "physical_prefix_valid": physical_valid,
         "slo_observations_complete": slo_complete,
-        "prefix_strictly_improved": prefix_strictly_improved,
+        "role": role,
+        "score_phases": list(selected_phases),
+        "role_qualified": role_qualified,
+        "prefix_strictly_improved": score_prefix_strictly_improved,
+        "prefix_requirement_met": prefix_requirement_met,
+        "phase_non_regression": phase_non_regression,
         "performance_non_regression": performance_non_regression,
         "continuous_reused_tokens": physical_delta("continuous_reused_tokens"),
         "continuous_reuse_rate": physical_delta("continuous_reuse_rate"),
-        "continuous_reused_tokens_by_phase": {
-            phase: {
-                "lru": lru_prefix.get("by_phase", {})
-                .get(phase, {})
-                .get("continuous_reused_tokens"),
-                "chain": chain_prefix.get("by_phase", {})
-                .get(phase, {})
-                .get("continuous_reused_tokens"),
-            }
-            for phase in sorted(
-                set(lru_prefix.get("by_phase", {}))
-                | set(chain_prefix.get("by_phase", {}))
-            )
-        },
+        "gpu_local_prefix_tokens": physical_source_delta(
+            "gpu_local_prefix_tokens"
+        ),
+        "external_prefix_tokens": physical_source_delta("external_tokens"),
+        "continuous_reused_tokens_by_phase": phase_deltas,
         "resources": {
             "cpu_time_s": resource_delta("process_tree", "cpu_time_s"),
             "cpu_cores_mean": resource_delta("process_tree", "cpu_cores_mean"),
@@ -548,6 +634,11 @@ def fixed_point_summary(
             ),
         },
         "outputs_match": outputs_match,
+        "cross_run_text_diagnostic_only": True,
+        "output_qualified": output_qualified,
+        "fallback": value_delta(lru_fallback, chain_fallback),
+        "fallback_non_regression": fallback_non_regression,
+        "tier_qualified": tier_qualified,
     }
 
 

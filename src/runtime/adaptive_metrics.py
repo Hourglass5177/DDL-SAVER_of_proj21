@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from src.runtime.prefix_reuse_metrics import build_physical_prefix_reuse
 
 
+def resolve_canonical_request_id(
+    request_id: str, canonical_ids: set[str]
+) -> str | None:
+    """Resolve the OpenAI server request id back to one canonical request."""
+    if request_id in canonical_ids:
+        return request_id
+    value = request_id.removeprefix("cmpl-")
+    if value in canonical_ids:
+        return value
+    matches = [item for item in canonical_ids if value.startswith(f"{item}-0-")]
+    if not matches:
+        return None
+    longest = max(len(item) for item in matches)
+    best = [item for item in matches if len(item) == longest]
+    return best[0] if len(best) == 1 else None
+
+
 def _request_index(request_id: str, index: dict[str, int]) -> int | None:
-    if request_id in index:
-        return index[request_id]
-    match = re.fullmatch(r"cmpl-(.+?)(?:-0-[0-9a-fA-F]{8})?", request_id)
-    return index.get(match.group(1)) if match else None
+    resolved = resolve_canonical_request_id(request_id, set(index))
+    return index.get(resolved) if resolved is not None else None
 
 
 def _unavailable(reason: str) -> dict[str, Any]:
@@ -68,7 +82,10 @@ def build_native_physical_prefix_reuse(
     for signature in signatures:
         if not isinstance(signature, dict):
             return _unavailable("completed_request_signature_invalid")
-        offset = _request_index(str(signature.get("request_id") or ""), index)
+        native_request_id = str(signature.get("request_id") or "")
+        if native_request_id.removeprefix("cmpl-").startswith("probe-"):
+            continue
+        offset = _request_index(native_request_id, index)
         if offset is None:
             return _unavailable("completed_request_signature_unmatched")
         block_tokens = int(signature.get("block_tokens", 0) or 0)
@@ -116,25 +133,15 @@ def build_native_physical_prefix_reuse(
         total = total_external_blocks * block_tokens
         if total > api_cached:
             return _unavailable("external_tokens_exceed_cached_tokens")
-        gpu_blocks = (api_cached - total) // block_tokens
         merged_pairs: list[dict[str, Any]] = []
-        next_batch_position = gpu_blocks
         occupied: set[tuple[int, int]] = set()
         for signature in grouped_signatures:
+            if signature.get("position_scope") != "full_prefix":
+                return _unavailable("external_logical_position_unavailable")
             sources = list(signature["key_sources"])
             source_positions = sorted({int(item["logical_position"]) for item in sources})
-            position_map = {
-                position: position
-                for position in source_positions
-            }
-            if signature.get("position_scope") == "load_batch_only":
-                position_map = {
-                    position: next_batch_position + rank
-                    for rank, position in enumerate(source_positions)
-                }
-                next_batch_position += len(source_positions)
             for item in sources:
-                position = position_map[int(item["logical_position"])]
+                position = int(item["logical_position"])
                 pair_identity = (position, int(item["group_index"]))
                 if pair_identity in occupied:
                     return _unavailable("duplicate_external_key_position")
@@ -192,4 +199,4 @@ def build_native_physical_prefix_reuse(
     )
 
 
-__all__ = ["build_native_physical_prefix_reuse"]
+__all__ = ["build_native_physical_prefix_reuse", "resolve_canonical_request_id"]

@@ -32,6 +32,13 @@ class RequestSpec:
     namespace: str = "model-a"
     model_route: str = "model-a"
     parent_request_id: str | None = None
+    depends_on_request_id: str | None = None
+
+
+@dataclass(frozen=True)
+class CapacityExperimentSpec:
+    value: int
+    invariant_id: str = "fixed-12-roots-5-phases-v1"
 
 
 @dataclass(frozen=True)
@@ -59,6 +66,11 @@ class WorkloadPointSpec:
     resource_pool: ResourcePoolSpec
     description: str
     tier_capacity: TierCapacitySpec | None = None
+    score_phases: tuple[str, ...] = ()
+    output_probe: bool = False
+    output_probe_request_id: str | None = None
+    output_probe_expected_source: str | None = None
+    capacity_experiment: CapacityExperimentSpec | None = None
 
     def node_map(self) -> dict[str, ContentNode]:
         return {node.content_id: node for node in self.nodes}
@@ -160,4 +172,19 @@ class WorkloadPointSpec:
                     )
                 if parent_request.namespace != request.namespace:
                     raise ValueError("request parent and child must share a namespace")
+            dependency_id = (
+                request.depends_on_request_id or request.parent_request_id
+            )
+            if dependency_id is not None and dependency_id not in requests_by_id:
+                raise ValueError("request dependency must precede the request")
             requests_by_id[request.request_id] = request
+        phases = {request.phase for request in self.requests}
+        if not set(self.score_phases).issubset(phases):
+            raise ValueError("score phases must name workload phases")
+        if self.output_probe_request_id not in {None, *request_ids}:
+            raise ValueError("output probe target must name a workload request")
+        if self.capacity_experiment is not None:
+            if self.capacity_experiment.value <= 0:
+                raise ValueError("capacity experiment value must be positive")
+            if not self.capacity_experiment.invariant_id:
+                raise ValueError("capacity experiment invariant must be named")

@@ -60,6 +60,39 @@ def _lcp(left: list[int], right: list[int]) -> int:
     return count
 
 
+def _tokenized_footprint(
+    rows: list[dict[str, Any]],
+    tokenizer: TokenizerLike,
+    block_tokens: int,
+) -> dict[str, Any]:
+    """Count complete APC paths without persisting content identities."""
+    seen_paths: set[tuple[str, str, tuple[tuple[int, ...], ...]]] = set()
+    complete_blocks_by_request: dict[str, int] = {}
+    cumulative_by_phase: dict[str, int] = {}
+    for row in rows:
+        token_ids = tokenizer.encode(str(row["prompt"]), add_special_tokens=False)
+        block_count = len(token_ids) // block_tokens
+        complete_blocks_by_request[str(row["request_id"])] = block_count
+        blocks = tuple(
+            tuple(token_ids[offset : offset + block_tokens])
+            for offset in range(0, block_count * block_tokens, block_tokens)
+        )
+        for end in range(1, len(blocks) + 1):
+            seen_paths.add(
+                (
+                    str(row["namespace"]),
+                    str(row["model_route"]),
+                    blocks[:end],
+                )
+            )
+        cumulative_by_phase[str(row["phase"])] = len(seen_paths)
+    return {
+        "basis": "complete_token_blocks",
+        "complete_blocks_by_request": complete_blocks_by_request,
+        "cumulative_unique_blocks_by_phase": cumulative_by_phase,
+    }
+
+
 def materialize_canonical_rows(
     point: WorkloadPointSpec,
     tokenizer: TokenizerLike,
@@ -148,7 +181,10 @@ def materialize_canonical_rows(
             node.content_id for node in point.content_path(request.leaf_id)
         )
         for prior_index, prior_ids in enumerate(token_ids_by_request):
-            if rows[prior_index]["namespace"] != request.namespace:
+            if (
+                rows[prior_index]["namespace"] != request.namespace
+                or rows[prior_index]["model_route"] != request.model_route
+            ):
                 continue
             prior_path = content_paths_by_request[prior_index]
             if (
@@ -161,7 +197,9 @@ def materialize_canonical_rows(
             if lcp > best_lcp:
                 best_source_index = prior_index
                 best_lcp = lcp
-        validation_group = f"{request.namespace}:{content_path[0]}"
+        validation_group = (
+            f"{request.namespace}:{request.model_route}:{content_path[0]}"
+        )
         first_observation = validation_group not in seen_validation_groups
         seen_validation_groups.add(validation_group)
         rows.append(
@@ -188,11 +226,18 @@ def materialize_canonical_rows(
                 "model_route": request.model_route,
                 "prefix_group": request.leaf_id,
                 "parent_request_id": request.parent_request_id or "",
+                "depends_on_request_id": (
+                    request.depends_on_request_id
+                    or request.parent_request_id
+                    or ""
+                ),
                 "content_path": list(content_path),
                 "expected_reuse_class": (
                     "shared_prefix" if best_source_index is not None else "cold"
                 ),
-                "eligible_reuse_tokens": best_lcp,
+                "eligible_reuse_tokens": (
+                    best_lcp // point.block_tokens * point.block_tokens
+                ),
                 "reuse_source_request_id": (
                     rows[best_source_index]["request_id"]
                     if best_source_index is not None
@@ -249,21 +294,21 @@ def build_canonical_manifest(
     ).encode("utf-8")
     resource_pool: dict[str, Any] = {
         "pool_id": point.resource_pool.pool_id,
-        "nominal_capacity_blocks": point.resource_pool.capacity_bytes,
         "shared_namespaces": list(point.resource_pool.shared_namespaces),
-        "enforced_by_runner": False,
-        "binding": "analysis_metadata_only",
     }
+    tokenized_footprint = _tokenized_footprint(rows, tokenizer, point.block_tokens)
     if point.tier_capacity is not None:
         tier = point.tier_capacity
-        nodes = point.node_map()
-        seen_content: set[str] = set()
-        working_set_by_phase: dict[str, int] = {}
-        for row in rows:
-            seen_content.update(str(content_id) for content_id in row["content_path"])
-            working_set_by_phase[str(row["phase"])] = sum(
-                nodes[content_id].block_count for content_id in seen_content
-            )
+        resource_pool.update(
+            {
+                "nominal_total_tier_blocks": point.resource_pool.capacity_bytes,
+                "enforced_by_runner": True,
+                "binding": "native_tier_geometry_required",
+            }
+        )
+        working_set_by_phase = dict(
+            tokenized_footprint["cumulative_unique_blocks_by_phase"]
+        )
         gpu_limit = tier.gpu_blocks
         cpu_limit = gpu_limit + tier.cpu_blocks
         total_limit = cpu_limit + tier.ssd_blocks
@@ -285,7 +330,7 @@ def build_canonical_manifest(
         if observed_zone_by_phase != expected_zone_by_phase:
             raise ValueError("tier workload does not reach its declared pressure zones")
         resource_pool["tier_pressure_contract"] = {
-            "basis": "cumulative_unique_content_blocks",
+            "basis": "cumulative_unique_complete_token_blocks",
             "capacity_blocks": {
                 "gpu": tier.gpu_blocks,
                 "cpu": tier.cpu_blocks,
@@ -303,7 +348,15 @@ def build_canonical_manifest(
                 "recall_requires_completed_external_load": True,
             },
         }
-    return {
+    else:
+        resource_pool.update(
+            {
+                "design_capacity_blocks": point.resource_pool.capacity_bytes,
+                "enforced_by_runner": False,
+                "binding": "descriptive_only",
+            }
+        )
+    manifest = {
         "schema_version": WORKLOAD_CANONICAL_SCHEMA_VERSION,
         "trace_schema_version": WORKLOAD_CANONICAL_SCHEMA_VERSION,
         "suite_schema_version": WORKLOAD_SUITE_SCHEMA_VERSION,
@@ -330,6 +383,15 @@ def build_canonical_manifest(
             "class": type(tokenizer).__name__,
             "vocab_size": getattr(tokenizer, "vocab_size", None),
         },
+        "tokenized_footprint": tokenized_footprint,
+        "score_phases": list(point.score_phases),
+        "output_probe": {
+            "required": point.output_probe,
+            "comparison_mode": "measured_target_vs_salted_gpu_reference",
+            "score_phases": list(point.score_phases),
+            "target_request_id": point.output_probe_request_id,
+            "expected_source": point.output_probe_expected_source,
+        },
         "resource_pool": resource_pool,
         "trace_sha256": hashlib.sha256(trace_payload).hexdigest(),
         "claim_boundary": {
@@ -339,6 +401,14 @@ def build_canonical_manifest(
             "policy_visible_metadata": False,
         },
     }
+    if point.capacity_experiment is not None:
+        manifest["capacity_experiment"] = {
+            "schema_version": "saver.capacity-single-variable.v1",
+            "variable": "working_set_blocks",
+            "value": point.capacity_experiment.value,
+            "invariant_id": point.capacity_experiment.invariant_id,
+        }
+    return manifest
 
 
 def write_canonical_bundle(

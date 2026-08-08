@@ -79,6 +79,44 @@ def test_gpu_apc_funnel_is_reduced_into_native_summary(tmp_path):
     }
 
 
+def test_geometry_and_cpu_to_ssd_store_path_are_reduced(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "tier-path", "scheduler")
+    metrics.record(
+        "cache_geometry",
+        success=True,
+        block_tokens=16,
+        expected_kv_groups=1,
+        gpu_logical_blocks=160,
+        cpu_logical_blocks=192,
+        ssd_logical_blocks=224,
+        cpu_physical_key_blocks=192,
+        ssd_physical_key_blocks=224,
+        cpu_bytes=1920,
+        ssd_bytes=2240,
+    )
+    metrics.record(
+        "cpu_store_complete",
+        success=True,
+        completed_blocks=2,
+        completed_key_ids=["one", "two"],
+    )
+    metrics.record(
+        "ssd_store_complete",
+        success=True,
+        completed_blocks=2,
+        completed_key_ids=["two", "three"],
+    )
+
+    summary = aggregate_metrics(tmp_path, "tier-path")
+
+    assert summary["cache_geometry"]["gpu_logical_blocks"] == 160
+    assert summary["tier_store_path"] == {
+        "cpu_completed_key_blocks": 2,
+        "ssd_completed_key_blocks": 2,
+        "cpu_ssd_overlap_key_blocks": 1,
+    }
+
+
 def test_completed_external_load_survives_immediate_sigterm(tmp_path):
     script = """
 import os

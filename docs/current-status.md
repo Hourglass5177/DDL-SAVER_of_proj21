@@ -11,60 +11,48 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 已完成且不重做
 
-- vLLM OffloadingSpec 上的 CPU primary、SSD staging、完整块 promotion 和物理事件已闭合。
-- 当前可复核的旧原生 raw authority 中，无 GPU hook 的 chain 为 119,664 个物理连续 prefix tokens，
-  LRU 为 115,200；旧文档中的 `+8,416` 没有对应 raw 工件，不再作为 authority。该固定点结果只
-  保留为历史物理行为诊断，不是当前 workload 的性能证据。
-- 旧 replay、PACE、ARC、TierJoint、分析 trace、same-boundary、restart/MLT 资格和历史文档已退休；
-  不恢复、不重跑。
-- 活跃公开策略收敛为 `lru` 与 `chain`；canonical suite 删除了重复的 abrupt、uniform pressure
-  和同-prefix probe，收敛为六个互补点：tier 增长压力、conversation 暂停恢复、agent branch、
-  低压稳定、冷热扫描和 gradual drift。
-- 仓库清理审计已恢复比赛披露、第三方许可证、容量/goodput 边界编排和必要数据层行为；旧历史
-  过程目录、第二套数据路径和内容摘要工件仍退休。
-- SSD run-slab 保留整批原子发布/提交、有界并行 stripe、读写公平、提交异常回收、损坏 backing
-  失效和 promotion stall fail-open；关键物理终态事件在进程终止前落盘。
-- vLLM 0.23.0 补丁、`SAVEROffloadingConnector`、单 group GPU admission/victim hook、64 项窗口和
-  selected→applied closure 已实现；云端聚焦测试 44 项通过。
-- GPU admission 已与 CPU second-touch staging 解耦。修复点 4,560/4,560 blocks 进入 APC、bypass=0；
-  CPU 继续 adaptive + deferred，聚焦测试 24 项通过。
+- CPU primary、SSD staging、完整块 promotion、GPU APC admission/victim hook、64 项 victim 窗口和
+  selected→applied closure 均保留 vLLM allocator/refcount 所有权；SSD 整批发布、并发上限、CRC32
+  和 promotion fail-open 未退化。
+- 活跃策略只保留`lru`与`chain`。canonical suite 已恢复十个互补点及真实 parent/depends、phase
+  barrier、token LCP、model route、单变量 capacity 和 tier geometry；非 tier 历史容量只作描述。
+- 原生 runner 在启动前核对最大请求与 GPU block geometry；probe 前冻结 measured metrics，probe
+  不污染吞吐、物理 prefix、fallback、tier store 或资源统计。
+- 输出资格改为测量阶段显式 target 对比同 server salted GPU reference；物理来源只取 target 原请求，
+  不再要求探针阶段重复 SSD 命中。
+- vLLM 将 GPU`num_computed_tokens`传给 SAVER manager；promotion/direct-ready load 能把 GPU prefix
+  base 合入绝对逻辑位置，scan 外 key 保持 batch-only。云端受影响测试在`9e5ece1`为71项、在
+  `970509f`为57项通过。
+- 旧 replay、退休策略、历史 trace 和旧性能数字不恢复、不重跑；历史过程只查 Git 与保留工件。
 
 ## 当前任务
 
-GPU admission 根因修复和唯一原生 Fast 已完成；当前没有获准继续运行的性能实验。
+当前 chain 原生 tier 正确性资格为 No-Go。停止性能实验和模型重跑；下一任务只能修复已定位的
+direct-ready scan 时序，并调查同一 prompt 在 external recovery 与 GPU reference 间的首 token 差异。
 
 ## 下一步
 
-1. 保留 GPU write-admit-all 修复：它恢复了旧 CPU-chain 的全部收益且没有数据面回退。
-2. 下一次结构 Go 应给 GPU victim 传入真实 request ownership，并补 GPU-tier hit/recall feedback；
-   CPU/GPU Ghost 状态需要分层，不能继续依赖全局 `_current_chain_generation`。
-3. promotion fallback 与 GPU 修复分离处理；不因本轮结果调 admission 阈值或扩大测试矩阵。
-4. 若以后获得新的性能实验授权，必须先用真实 tokenizer 物化当前六点 workload，并以完全相同
-   run contract 运行 LRU/chain；只有连续 prefix 严格提高且 request/total-token throughput 均不
-   回退时才恢复性能结论。
+1. direct CPU-ready 命中会在本 schedule 的`on_schedule_end`前进入`prepare_load`；应直接从仍活跃的
+   scan 读取已冻结 base 和 key map，不能等待 schedule-end 才发布位置。只补该时序聚焦测试。
+2. 保持 b09 为 tier 输出 target：它在最近两次原生 run 均实际包含 SSD；每次仍必须由 measured
+   completion 重新证明来源。不得退回不稳定的 b06 或动态挑选通过项。
+3. external target 与串行 GPU reference 的首 token 分别为`1`和`3`。先在相同调度边界比较输出或
+   logits，区分低精度 batch-shape 分歧与 KV payload 错误；严格输出门禁暂不放宽。
+4. 上述两项修复需新的书面 Go 后才运行一次 tier 正确性点；通过前不运行 LRU/chain A/B、容量、
+   rate、seed、heldout、goodput 或有效上下文搜索。
 
 ## 停止条件
 
-- 原失败已解释：CPU frontier 用在计算完成后的 GPU APC publication，1,980 bypass blocks 没有节省
-  计算或请求期显存，只制造 prefix 空洞，导致 91,504 tokens 和 goodput −31.085856%。
-- 修复后连续 prefix 为 119,664，高于 LRU 115,200（+4,464）；request goodput 2.987184，高于
-  2.980417；total-token throughput 11,757.557377，高于 11,730.919389；TTFT/E2E 均改善，48/48
-  输出一致且物理来源有效。
-- GPU victim 共 113 次决策，70 次证据不足走 LRU，43 次应用 73 blocks；结果与旧无 GPU hook chain
-  的 119,664 tokens 相同，因此本轮收益是 admission 根因修复，尚不能归功于 GPU selector。
-- 修复 run 有 3 次 `cpu_allocation_unavailable` fallback；旧无 GPU hook chain 同样为 3，LRU 为 2，
-  不是本轮新增，但绝对 fallback=0 guardrail 未通过。因此不重复 run、不进入容量/吞吐/heldout。
-- 修复 authority：`/root/autodl-tmp/gpu-apc-admit-all-ce34c39-20260807/competition.json`。
-
-正式容量与可持续 RPS 只由 `experiments.run_competition_metrics` 编排同一个 `native_runner`；不在
-GPU hook 工作中另造 runner 或 workload。
-
-## 停止条件
-
-- hook 需要复制 allocator、绕过 ref count 或让 SAVER 直接改物理槽：停止并缩窄接口。
-- 非完整 KV group 被选择、未应用 victim 产生学习反馈、正命中没有完成 GPU load：停止修复。
-- 固定点物理连续 prefix 不严格高于 LRU，或 request throughput / total-token throughput 低于 LRU：
-  结束该结构，不扫参数、seed、rate 或容量。
+- 最新 authority：`/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-970509f/result.json`，
+  commit`970509f`、dirty=false、Qwen3-4B、3 RPS、GPU/CPU/SSD=160/192/224、48/48请求成功。
+- tier qualification有效：45次CPU store、57次SSD store、476个CPU→SSD重叠key-block；b09 measured
+  source为`cpu_primary + ssd_promotion`。
+- 16个external completion中12个已有完整绝对位置（9 direct、3 promotion），4个即时CPU-ready请求
+  仍为`prepare_key_order/load_batch_only`，因此物理prefix保持N/A而不是推测数值。
+- b09 target和GPU reference的prompt/output token数相同、reference cached=1584，但文本首token为
+  `1`对`3`，输出资格失败。吞吐和goodput数字因此无性能结论资格。
+- 本轮已达到同失败路径的复跑上限；三个可再生528,495,744-byte SSD slab及临时vLLM wheel/source
+  已清理，原始events、requests、result和server log保留，云端验证worktree clean。
 
 ## 必须保留的正确性边界
 
