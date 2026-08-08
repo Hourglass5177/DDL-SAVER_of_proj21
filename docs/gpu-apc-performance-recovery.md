@@ -470,6 +470,25 @@ promotion，tier qualification失败。逐请求只有cpu-c08少16、recall b06�
 和deferred backing候选；在找到单变量动作并写出独立Fast Go前，不再运行模型，也不恢复任何失败的
 GPU/CPU selector、retry或direct staging。
 
+SSD审计确认当前没有独立admission：上游提交的eligible完整组都会尝试写入；容量满时slab catalog按
+physical key LRU逐个拿slot，只排除本job与active I/O。它不知道chain position或完整KV group，长期
+暂停的A/B会先于后续C/D/E/F深尾块被淘汰，multi-KV场景还可能拆散logical block。首个SSD候选因此只
+改变reserve victim顺序：oldest-64内先合并完整组，以“更深position→更低既有heat→当前SSD LRU”的
+固定字典序淘汰。position是连续prefix目标的直接序关系，不是带权公式或可调参数；窗口无法完整释放时
+回到原LRU。写入budget、jobs/bytes、promotion、CPU pin、allocator/refcount与批次发布均不变。
+
+为闭合“从未写入还是写后淘汰”，现有`ssd_store_complete`只补一个`evicted_key_ids`字段，直接复用
+catalog已有opaque key文本，不计算新hash、digest或fingerprint。Fast必须实际改变至少一个完整组victim，
+随后观察真实SSD load与request级promotion，并同时严格超过37,744 prefix、守住LRU goodput/throughput、
+不超过LRU的75次SSD store写放大；任一失败立即退役，不修改position顺序或扫描任何参数。
+
+实现已经闭合：catalog entry只额外保留同槽已有`OffloadKey`引用，没有新表；仅chain满载reserve进入
+oldest-64投影，unknown metadata固定先淘汰，known按`-position, heat, catalog LRU`。active或本job
+protected sibling使整组不可选，不能按完整组精确释放时回到原physical LRU。真实reservation victim ID
+随现有pending job进入store completion event；free、lookup、load、LRU模式与所有I/O预算不调用ranking。
+聚焦回归37项、compileall和diff-check通过，独立最终审计未发现ranking、完整组、ref生命周期、catalog
+removal、遥测或`O(64 log64)`热路径上的P0/P1阻断。
+
 ### 阶段I：Candidate与比赛目标
 
 Fast通过后才：

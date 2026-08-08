@@ -10,6 +10,7 @@ import zlib
 from collections import OrderedDict, deque
 from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
@@ -55,6 +56,7 @@ def _key_text(key: OffloadKey) -> str:
 @dataclass
 class _CatalogEntry:
     slot: int
+    key: OffloadKey
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,7 @@ class _PendingJob:
     read_bytes: int = 0
     cancel_event: threading.Event | None = None
     origin: str = "unknown"
+    evicted_key_ids: tuple[str, ...] = ()
 
 
 class SAVERSSDSecondaryTier(SecondaryTierManager):
@@ -248,12 +251,16 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         needed = count - len(self._free_slots)
         victims: list[tuple[str, int]] = []
         if needed > 0:
-            for key_id, entry in self._catalog.items():
-                if key_id in protected or key_id in self._active_key_refs:
-                    continue
-                victims.append((key_id, entry.slot))
-                if len(victims) == needed:
-                    break
+            ranked = self._ranked_group_victims_locked(needed, protected)
+            if ranked is not None:
+                victims = ranked
+            else:
+                for key_id, entry in self._catalog.items():
+                    if key_id in protected or key_id in self._active_key_refs:
+                        continue
+                    victims.append((key_id, entry.slot))
+                    if len(victims) == needed:
+                        break
             if len(victims) != needed:
                 return None
             for key_id, slot in victims:
@@ -261,6 +268,69 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 self._free_slots.append(slot)
         slots = [self._free_slots.popleft() for _ in range(count)]
         return slots, tuple(key_id for key_id, _slot in victims)
+
+    def _ranked_group_victims_locked(
+        self,
+        needed: int,
+        protected: set[str],
+    ) -> list[tuple[str, int]] | None:
+        coordinator = self._coordinator
+        if coordinator is None or coordinator.policy_mode != "chain":
+            return None
+
+        expected = coordinator.expected_kv_groups
+        window = tuple(islice(self._catalog.items(), 64))
+        grouped: OrderedDict[
+            bytes, list[tuple[int, str, _CatalogEntry, int]]
+        ] = OrderedDict()
+        for lru_index, (key_id, entry) in enumerate(window):
+            content_id, group_index = _key_parts(entry.key)
+            grouped.setdefault(content_id, []).append(
+                (lru_index, key_id, entry, group_index)
+            )
+
+        candidates: list[
+            tuple[bytes, int, list[tuple[int, str, _CatalogEntry, int]]]
+        ] = []
+        for content_id, entries in grouped.items():
+            if (
+                len(entries) != expected
+                or {entry[3] for entry in entries} != set(range(expected))
+                or any(
+                    key_id in protected or key_id in self._active_key_refs
+                    for _index, key_id, _entry, _group in entries
+                )
+            ):
+                continue
+            candidates.append((content_id, entries[0][0], entries))
+
+        if needed % expected or len(candidates) < needed // expected:
+            return None
+        metadata = coordinator.committed_content_metadata(
+            content_id for content_id, _lru, _entries in candidates
+        )
+
+        def rank(
+            candidate: tuple[
+                bytes, int, list[tuple[int, str, _CatalogEntry, int]]
+            ],
+        ) -> tuple[int, int, float, int]:
+            content_id, lru_index, _entries = candidate
+            committed = metadata.get(content_id)
+            if committed is None:
+                return 0, 0, 0.0, lru_index
+            position, heat = committed
+            return 1, -position, heat, lru_index
+
+        victims: list[tuple[str, int]] = []
+        for _content_id, _lru, entries in sorted(candidates, key=rank)[
+            : needed // expected
+        ]:
+            victims.extend(
+                (key_id, entry.slot)
+                for _index, key_id, entry, _group in entries
+            )
+        return victims if len(victims) == needed else None
 
     @staticmethod
     def _advance_iov(views: list[memoryview], count: int) -> None:
@@ -465,8 +535,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             )
         completed = tuple(_key_text(key) for key, _block, _slot in assignments)
         with self._lock:
-            for key_id, (_key, _block, slot) in zip(completed, assignments):
-                self._catalog[key_id] = _CatalogEntry(slot)
+            for key_id, (key, _block, slot) in zip(completed, assignments):
+                self._catalog[key_id] = _CatalogEntry(slot, key)
                 self._catalog.move_to_end(key_id)
         return _Outcome(
             True,
@@ -495,6 +565,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         key_map = {_key_text(key): key for key in keys}
         now_ns = time.monotonic_ns()
         with self._lock:
+            evicted: tuple[str, ...] = ()
             existing = tuple(key_id for key_id in key_map if key_id in self._catalog)
             new = [
                 (index, key)
@@ -588,6 +659,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 now_ns,
                 write_bytes=required_bytes,
                 origin=self._job_origin(job_metadata, "store"),
+                evicted_key_ids=evicted,
             )
 
     def _retire_corrupt_key(self, key_id: str) -> None:
@@ -890,6 +962,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     )
                 self._coordinator.update_ssd_stats(self.stats())
             completed_bytes = outcome.completed_blocks * self._block_size
+            eviction_fields = (
+                {"evicted_key_ids": list(pending.evicted_key_ids)}
+                if pending.direction == "store"
+                else {}
+            )
             self._metrics.record(
                 f"ssd_{pending.direction}_complete",
                 job_id=job_id,
@@ -910,6 +987,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 total_worker_us=outcome.worker_us,
                 durability="run",
                 origin=pending.origin,
+                **eviction_fields,
             )
         return finished
 

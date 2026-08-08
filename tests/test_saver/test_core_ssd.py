@@ -62,6 +62,77 @@ def _finished(tier: SAVERSSDSecondaryTier, job_id: int):
     raise AssertionError(f"job {job_id} did not finish")
 
 
+class _Metrics:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict[str, object]]] = []
+
+    def record(self, event: str, **fields: object) -> None:
+        self.events.append((event, fields))
+
+    def flush(self) -> None:
+        return
+
+
+def _capture_metrics(tier: SAVERSSDSecondaryTier) -> _Metrics:
+    metrics = _Metrics()
+    tier._metrics = metrics
+    return metrics
+
+
+def _store_completion(
+    metrics: _Metrics, job_id: int
+) -> dict[str, object]:
+    return next(
+        fields
+        for event, fields in metrics.events
+        if event == "ssd_store_complete" and fields["job_id"] == job_id
+    )
+
+
+def _commit_chain(
+    coordinator: SAVERPolicyCoordinator,
+    keys: list[bytes],
+    req_id: str,
+) -> None:
+    coordinator.observe_request(keys, req_id)
+    coordinator.touch(keys, req_id)
+    coordinator.finish_request(req_id)
+
+
+def _slot_capacity(rows: np.ndarray, slots: int) -> int:
+    return (ssd_module._SLOT_HEADER.size + rows.shape[1]) * slots
+
+
+def _chain_tier(
+    tmp_path,
+    rows: np.ndarray,
+    slots: int,
+    *,
+    expected_kv_groups: int = 1,
+) -> tuple[SAVERPolicyCoordinator, SAVERSSDSecondaryTier]:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        expected_kv_groups=expected_kv_groups,
+    )
+    return coordinator, _tier(
+        tmp_path,
+        rows,
+        coordinator=coordinator,
+        capacity_bytes=_slot_capacity(rows, slots),
+    )
+
+
+def _store(
+    tier: SAVERSSDSecondaryTier,
+    job_id: int,
+    keys: list[bytes],
+    rows: list[int],
+) -> None:
+    tier.submit_store(_job(job_id, keys, rows))
+    assert _finished(tier, job_id).success
+
+
 def test_complete_batch_round_trip_and_run_cleanup(tmp_path):
     rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
     expected = rows[:2].copy()
@@ -108,6 +179,80 @@ def test_failed_batch_store_publishes_nothing(tmp_path, monkeypatch):
         assert tier.stats()["blocks"] == 0
         assert not tier.lookup(keys[0], ReqContext("failed"))
         assert not tier.lookup(keys[1], ReqContext("failed"))
+    finally:
+        tier.shutdown()
+
+
+def test_chain_ssd_replacement_prefers_deeper_position_and_reports_victim(
+    tmp_path,
+):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    shallow, deep, incoming = _key(70), _key(71), _key(72)
+    coordinator, tier = _chain_tier(tmp_path, rows, 2)
+    _commit_chain(coordinator, [shallow, deep], "positions")
+    metrics = _capture_metrics(tier)
+    try:
+        _store(tier, 1, [shallow, deep], [0, 1])
+        _store(tier, 2, [incoming], [2])
+
+        assert tier.lookup(shallow, ReqContext("shallow"))
+        assert not tier.lookup(deep, ReqContext("deep"))
+        assert tier.lookup(incoming, ReqContext("incoming"))
+        assert _store_completion(metrics, 2)["evicted_key_ids"] == [
+            ssd_module._key_text(deep)
+        ]
+    finally:
+        tier.shutdown()
+
+
+def test_chain_ssd_same_position_uses_lower_heat_then_catalog_lru(tmp_path):
+    rows = np.arange(5 * 96, dtype=np.uint8).reshape(5, 96)
+    hot, cold_oldest, cold_newer, incoming = (
+        _key(73),
+        _key(74),
+        _key(75),
+        _key(76),
+    )
+    coordinator, tier = _chain_tier(tmp_path, rows, 3)
+    _commit_chain(coordinator, [hot], "hot-first")
+    _commit_chain(coordinator, [hot], "hot-reuse")
+    _commit_chain(coordinator, [cold_oldest], "cold-oldest")
+    _commit_chain(coordinator, [cold_newer], "cold-newer")
+    try:
+        _store(tier, 1, [hot, cold_oldest, cold_newer], [0, 1, 2])
+        _store(tier, 2, [incoming], [3])
+
+        assert tier.lookup(hot, ReqContext("hot"))
+        assert not tier.lookup(cold_oldest, ReqContext("cold-oldest"))
+        assert tier.lookup(cold_newer, ReqContext("cold-newer"))
+    finally:
+        tier.shutdown()
+
+
+def test_chain_ssd_replacement_evicts_complete_group_and_excludes_protected(
+    tmp_path,
+):
+    rows = np.arange(8 * 96, dtype=np.uint8).reshape(8, 96)
+    victim = [_key(80, 0), _key(80, 1)]
+    protected = [_key(81, 0), _key(81, 1)]
+    incoming = [_key(82, 0), _key(82, 1)]
+    coordinator, tier = _chain_tier(
+        tmp_path, rows, 4, expected_kv_groups=2
+    )
+    _commit_chain(coordinator, [*victim, *protected], "multi-kv")
+    metrics = _capture_metrics(tier)
+    try:
+        _store(tier, 1, [*protected, *victim], [0, 1, 2, 3])
+        _store(tier, 2, [*protected, *incoming], [0, 1, 4, 5])
+
+        assert all(
+            tier.lookup(key, ReqContext("protected")) for key in protected
+        )
+        assert all(not tier.lookup(key, ReqContext("victim")) for key in victim)
+        assert all(tier.lookup(key, ReqContext("incoming")) for key in incoming)
+        assert _store_completion(metrics, 2)["evicted_key_ids"] == [
+            ssd_module._key_text(key) for key in victim
+        ]
     finally:
         tier.shutdown()
 
@@ -238,6 +383,88 @@ def test_active_load_slot_cannot_be_reused_by_store(tmp_path, monkeypatch):
         assert _finished(tier, 2).success
     finally:
         release.set()
+        tier.shutdown()
+
+
+def test_chain_ssd_replacement_excludes_group_with_active_sibling(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(10 * 96, dtype=np.uint8).reshape(10, 96)
+    victim = [_key(86, 0), _key(86, 1)]
+    active = [_key(87, 0), _key(87, 1)]
+    incoming = [_key(88, 0), _key(88, 1)]
+    coordinator, tier = _chain_tier(
+        tmp_path, rows, 4, expected_kv_groups=2
+    )
+    _commit_chain(coordinator, [*victim, *active], "active")
+    entered = threading.Event()
+    release = threading.Event()
+    real_decode = ssd_module.IdentityCodec.decode
+
+    def paused_decode(codec, payload, *, logical_size):
+        result = real_decode(codec, payload, logical_size=logical_size)
+        entered.set()
+        release.wait(2)
+        return result
+
+    monkeypatch.setattr(ssd_module.IdentityCodec, "decode", paused_decode)
+    try:
+        _store(tier, 1, [*active, *victim], [0, 1, 2, 3])
+        tier.submit_load(_job(2, [active[0]], [6], load=True))
+        assert entered.wait(1)
+        _store(tier, 3, incoming, [4, 5])
+
+        assert all(tier.lookup(key, ReqContext("active")) for key in active)
+        assert all(not tier.lookup(key, ReqContext("victim")) for key in victim)
+        release.set()
+        assert _finished(tier, 2).success
+    finally:
+        release.set()
+        tier.shutdown()
+
+
+def test_chain_ssd_inexact_group_release_falls_back_to_physical_lru(tmp_path):
+    rows = np.arange(5 * 96, dtype=np.uint8).reshape(5, 96)
+    oldest = [_key(89, 0), _key(89, 1)]
+    incoming = _key(90, 0)
+    coordinator, tier = _chain_tier(
+        tmp_path, rows, 2, expected_kv_groups=2
+    )
+    _commit_chain(coordinator, oldest, "fallback")
+    try:
+        _store(tier, 1, oldest, [0, 1])
+        _store(tier, 2, [incoming], [2])
+
+        assert not tier.lookup(oldest[0], ReqContext("oldest"))
+        assert tier.lookup(oldest[1], ReqContext("sibling"))
+        assert tier.lookup(incoming, ReqContext("incoming"))
+    finally:
+        tier.shutdown()
+
+
+def test_lru_ssd_replacement_does_not_read_chain_metadata(
+    tmp_path, monkeypatch
+):
+    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
+    oldest, incoming = _key(91), _key(92)
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="lru")
+    monkeypatch.setattr(
+        coordinator,
+        "committed_content_metadata",
+        lambda _contents: (_ for _ in ()).throw(AssertionError("ranked")),
+    )
+    tier = _tier(
+        tmp_path,
+        rows,
+        coordinator=coordinator,
+        capacity_bytes=_slot_capacity(rows, 1),
+    )
+    try:
+        _store(tier, 1, [oldest], [0])
+        _store(tier, 2, [incoming], [1])
+        assert not tier.lookup(oldest, ReqContext("oldest"))
+        assert tier.lookup(incoming, ReqContext("incoming"))
+    finally:
         tier.shutdown()
 
 

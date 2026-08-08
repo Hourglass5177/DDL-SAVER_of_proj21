@@ -678,6 +678,14 @@ class SAVERPolicyCoordinator:
     def active_request_count(self) -> int:
         return len(self._active_request_ids)
 
+    def committed_content_metadata(
+        self,
+        content_ids: Iterable[bytes],
+    ) -> dict[bytes, tuple[int, float]]:
+        if self.eviction_engine is None:
+            return {}
+        return self.eviction_engine.committed_content_metadata(content_ids)
+
     def advance_step(self) -> None:
         self._step += 1
 

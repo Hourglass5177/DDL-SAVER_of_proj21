@@ -30,18 +30,25 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 GPU APC victim与CPU tier-exchange方向的结构候选均已被原生Fast证伪并从production退役；`chain`
 恢复hook-off、vLLM原生GPU LRU与已闭合的CPU/SSD基线。当前唯一任务转为审计SSD admission/victim/
 retention：最新零I/O CPU候选证明减少SSD写可提升约0.184%吞吐和延迟，但直接丢失unbacked resident
-导致SSD recall promotion为0、prefix少112，因此下一结构必须在不恢复写放大的前提下保住recall关键
-完整链。尚未形成新候选前不授权模型run。完整历史审计见
+导致SSD recall promotion为0、prefix少112。当前候选仅把SSD满时的physical-key LRU改为oldest-64内
+完整组的position-first replacement，优先淘汰更深位置，同位置才比较既有heat/LRU；没有权重或阈值。
+完整历史审计见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
 
 - 瓶颈证据：零I/O CPU候选把SSD store event从LRU 75降至52，goodput/token throughput升0.184%，但
   39个direct unbacked victim后SSD load为0，recall prefix少96 tokens且tier qualification失败。
-- 当前只读审计SSD完整组的写入admission、replacement与recall保留；不得恢复CPU retry、direct GPU
-  staging或任何已失败GPU/CPU selector，不扫描rate、capacity、窗口或阈值。
-- 只有找到一个不增加SSD写放大、能明确保护recall完整链的单变量动作，并在本文另写Fast Go后，才可
-  再运行同一Qwen3-4B固定点。LRU继续只读继承。
+- SSD当前无独立admission，容量满时按catalog physical-key LRU逐个淘汰；它既不认识chain position，
+  也可能拆散multi-KV完整组。deferred backing只按urgent→CPU LRU吃固定预算，所有eligible chain等价。
+- 候选只改变SSD reserve victim顺序：oldest-64合并完整组，按更深position→更低既有heat→SSD LRU
+  淘汰；窗口无法完整释放则回到原SSD LRU。写入预算、jobs/bytes、GPU/CPU allocator/refcount、
+  promotion、完整批次发布和capacity全部不变。
+- Fast仍固定Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224、
+  `max_model_len=2048`；LRU只读继承，不扫描rate、capacity、窗口、顺序或阈值。
+- 继续条件：至少实际改变一个完整组victim；48/48且output/physical/tier有效；真实SSD load与request级
+  promotion出现；physical prefix严格高于37,744；goodput不低于2.98213 RPS、token throughput不低于
+  3,196.85 tok/s；SSD store event与completed bytes不得高于LRU 75次对应量。任一失败即退役，不重复。
 
 ## 下一步
 
@@ -103,6 +110,10 @@ retention：最新零I/O CPU候选证明减少SSD写可提升约0.184%吞吐和�
     goodput/token throughput升0.184%，TTFT P95降6.79%，但prefix为37,632、比LRU少112，SSD load为0、
     tier qualification失败。候选已退役，非文档代码恢复`d27d6d9`，聚焦测试40项、compileall和
     `git diff --check`通过。CPU tier-exchange策略方向终止。
+20. SSD position-first候选已实现：仅chain满载reserve检查oldest-64，合并完整KV group，按unknown先、
+    更深committed position、低heat、catalog LRU淘汰；active/protected sibling整组排除，不能精确释放
+    则原physical LRU。catalog只多保存已有OffloadKey引用，完成事件记录真实`evicted_key_ids`。无新I/O、
+    job/bytes预算或状态表；聚焦测试37项、compileall和diff-check通过，独立审计未发现P0/P1阻断。
 
 ## 停止条件
 
