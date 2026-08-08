@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 from argparse import Namespace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -347,8 +348,8 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
             "success": True,
             "error": "",
             "text": "same",
-            "prompt_tokens": 64,
-            "output_tokens": 2,
+            "prompt_tokens": request["prompt_tokens"],
+            "output_tokens": request["output_tokens"],
             "cached_tokens": 0 if role == "prime" else 48,
         }
 
@@ -357,6 +358,10 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
         async def __aexit__(self, *_args): return None
 
     monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
+    monkeypatch.setattr(
+        "src.runtime.native_runner._prompt_token_ids",
+        lambda _model_path, _prompt: list(range(64)),
+    )
     monkeypatch.setitem(
         sys.modules,
         "aiohttp",
@@ -364,7 +369,7 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     )
     args = Namespace(
         request_timeout=5.0, host="127.0.0.1", port=1,
-        served_model_name="test", model_route=[],
+        served_model_name="test", model_route=[], model_path=Path("model"),
     )
     request = {
         "request_id": "recall-one", "phase": "recall", "prompt": "x",
@@ -412,9 +417,29 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     assert len(calls) == 2
     assert calls[0]["cache_salt"] == calls[1]["cache_salt"]
     assert all("probe-target-" not in row["request_id"] for row in calls)
+    assert calls[0]["prompt"] == list(range(48))
+    assert calls[0]["prompt_tokens"] == 48
+    assert calls[0]["output_tokens"] == 1
+    assert calls[1]["prompt"] == list(range(64))
     assert qualification["reference_cached_tokens"] == 48
     assert qualification["target_matches_reference"] is True
     assert qualification["observed_target_sources"] == ["cpu_primary"]
+
+    probe_run["reference_rows"][1]["cached_tokens"] = 32
+    qualification = build_output_qualification(
+        manifest,
+        probe_run,
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature("cmpl-recall-one-0-server", [(0, "cpu_primary")])
+                ],
+            }
+        },
+    )
+    assert qualification["valid"] is False
+    assert "gpu_reference_cache_boundary_mismatch" in qualification["invalid_reasons"]
 
 
 def test_gpu_local_output_probe_requires_cached_target():

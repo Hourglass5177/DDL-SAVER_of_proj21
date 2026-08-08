@@ -434,7 +434,7 @@ def test_promotion_subset_keeps_scan_absolute_position(monkeypatch):
     }
 
 
-def test_all_cpu_ready_subset_uses_gpu_based_lookup_positions(monkeypatch):
+def test_prepare_before_schedule_end_uses_active_scan_positions(monkeypatch):
     first = [_key(40, group) for group in (0, 1)]
     second = [_key(41, group) for group in (0, 1)]
     scan_keys = [*first, *second]
@@ -450,7 +450,7 @@ def test_all_cpu_ready_subset_uses_gpu_based_lookup_positions(monkeypatch):
         manager._append_scan_key(scan, key)
     manager.set_external_lookup_position_base(context.req_id, 9)
     assert scan.logical_position_base == 8
-    manager._finalize_promotion_scans()
+    assert manager._promotion_scans == {context.req_id: scan}
     monkeypatch.setattr(
         offloading_manager.TieringOffloadingManager,
         "prepare_load",
@@ -498,6 +498,8 @@ def test_all_cpu_ready_subset_uses_gpu_based_lookup_positions(monkeypatch):
     )
     assert metric["valid"] is True
     assert metric["continuous_reused_tokens"] == 144
+    assert manager._promotion_scans == {}
+    manager._finalize_promotion_scans()
     assert manager._direct_ready_prefix_positions == {}
 
 
@@ -513,7 +515,9 @@ def test_scan_external_key_remains_batch_local(monkeypatch):
     manager = _manager(primary, tier)
     context = ReqContext("direct-partial")
 
-    manager._reserve_scan(_scan(context.req_id, scan_keys, base=7))
+    manager._promotion_scans[context.req_id] = _scan(
+        context.req_id, scan_keys, base=7
+    )
     monkeypatch.setattr(
         offloading_manager.TieringOffloadingManager,
         "prepare_load",
@@ -537,11 +541,13 @@ def test_scan_external_key_remains_batch_local(monkeypatch):
         "completed_request_signatures"
     ][0]
     assert signature["position_scope"] == "load_batch_only"
+    assert manager._promotion_scans == {}
 
 
 def test_direct_ready_positions_clear_on_terminal_and_shutdown(monkeypatch):
     primary, tier = _Primary(2), _Secondary([])
     manager = _manager(primary, tier)
+    manager._promotion_scans["terminal"] = _scan("terminal", [_key(44)])
     manager._external_lookup_position_bases["terminal"] = 2
     manager._direct_ready_prefix_positions["terminal"] = {_key(45): 0}
     monkeypatch.setattr(
@@ -551,12 +557,15 @@ def test_direct_ready_positions_clear_on_terminal_and_shutdown(monkeypatch):
     )
 
     manager.on_request_finished(ReqContext("terminal"))
+    assert manager._promotion_scans == {}
     assert manager._external_lookup_position_bases == {}
     assert manager._direct_ready_prefix_positions == {}
 
+    manager._promotion_scans["shutdown"] = _scan("shutdown", [_key(45)])
     manager._external_lookup_position_bases["shutdown"] = 3
     manager._direct_ready_prefix_positions["shutdown"] = {_key(46): 0}
     manager.shutdown()
+    assert manager._promotion_scans == {}
     assert manager._external_lookup_position_bases == {}
     assert manager._direct_ready_prefix_positions == {}
 

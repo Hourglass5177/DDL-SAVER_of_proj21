@@ -412,6 +412,13 @@ def _model_for_request(args: argparse.Namespace, request: dict[str, Any]) -> str
     return None
 
 
+def _prompt_token_ids(model_path: Path, prompt: str) -> list[int]:
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
+    return list(tokenizer.encode(prompt, add_special_tokens=False))
+
+
 async def run_output_probe(
     args: argparse.Namespace,
     requests: list[dict[str, Any]],
@@ -440,15 +447,35 @@ async def run_output_probe(
     if model is None:
         return {"target_request_id": target_id, "error": "model_route_unmapped"}
 
+    cached_tokens = measured_target.get("cached_tokens")
+    if not isinstance(cached_tokens, int) or cached_tokens <= 0:
+        return {"target_request_id": target_id, "error": "target_cache_boundary_missing"}
+    prompt_token_ids = _prompt_token_ids(args.model_path, str(target["prompt"]))
+    if len(prompt_token_ids) != int(target["prompt_tokens"]):
+        return {"target_request_id": target_id, "error": "probe_prompt_token_mismatch"}
+
     import aiohttp
 
     salt = f"saver-output-reference:{manifest.get('point_id', 'point')}:{target_id}"
-    probe_requests = []
-    for role in ("prime", "reference"):
-        item = dict(target)
-        item["request_id"] = f"probe-{role}-{target_id}"
-        item["cache_salt"] = salt
-        probe_requests.append(item)
+    prime = dict(target)
+    prime.update(
+        {
+            "request_id": f"probe-prime-{target_id}",
+            "prompt": prompt_token_ids[:cached_tokens],
+            "prompt_tokens": cached_tokens,
+            "output_tokens": 1,
+            "cache_salt": salt,
+        }
+    )
+    reference = dict(target)
+    reference.update(
+        {
+            "request_id": f"probe-reference-{target_id}",
+            "prompt": prompt_token_ids,
+            "cache_salt": salt,
+        }
+    )
+    probe_requests = [prime, reference]
     timeout = aiohttp.ClientTimeout(total=args.request_timeout)
     rows = []
     async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -465,7 +492,9 @@ async def run_output_probe(
     return {
         "target_request_id": target_id,
         "expected_source": probe.get("expected_source"),
-        "comparison_mode": "measured_target_vs_salted_gpu_reference",
+        "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
+        "reference_boundary_tokens": cached_tokens,
+        "prompt_token_ids_match": True,
         "measured_target": {
             key: measured_target.get(key)
             for key in (
@@ -697,6 +726,14 @@ def build_output_qualification(
         "cached_tokens", 0
     ) <= 0:
         invalid_reasons.append("gpu_reference_not_cached")
+    if reference_rows and reference_rows[0].get("cached_tokens") != 0:
+        invalid_reasons.append("gpu_reference_prime_not_cold")
+    if (
+        isinstance(probe_run, dict)
+        and "reference_boundary_tokens" in probe_run
+        and reference.get("cached_tokens") != measured_target.get("cached_tokens")
+    ):
+        invalid_reasons.append("gpu_reference_cache_boundary_mismatch")
     if reference_rows and measured_target and (
         reference.get("text") != measured_target.get("text")
         or reference.get("prompt_tokens") != measured_target.get("prompt_tokens")

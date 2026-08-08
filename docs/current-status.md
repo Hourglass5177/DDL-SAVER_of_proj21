@@ -1,6 +1,6 @@
 # DDL-SAVER 当前状态
 
-> 2026-08-08。本文只保存恢复当前工作所需的事实；历史过程查看 Git。
+> 2026-08-09。本文只保存恢复当前工作所需的事实；历史过程查看 Git。
 
 ## 性能结论冻结
 
@@ -27,19 +27,31 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 当前任务
 
-当前 chain 原生 tier 正确性资格为 No-Go。停止性能实验和模型重跑；下一任务只能修复已定位的
-direct-ready scan 时序，并调查同一 prompt 在 external recovery 与 GPU reference 间的首 token 差异。
+彻查并修复 direct-ready scan 时序与 external/GPU 输出差异；正确性闭合后，在唯一 tier 固定点进行
+一次 LRU/chain Fast 性能比较。
+
+## 本轮书面 Go
+
+- 用户已于2026-08-09授权本轮修复、模型复跑和性能比较。
+- 正确性固定点保持 Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224、
+  `max_model_len=2048`与chain；先要求请求、输出、物理prefix和tier qualification全部有效。
+- 正确性通过后只补一次同commit、trace、arrival、模型和geometry的LRU baseline；chain正确性run直接
+  作为Fast candidate，不重复运行。
+- Fast主指标为物理连续prefix tokens严格高于LRU；guardrail为request goodput和total-token
+  throughput均不低于LRU，失败请求为0，输出与物理来源有效。
+- 任一正确性条件失败立即停止；Fast无收益或guardrail回退时不扫rate、capacity、seed或阈值。
+- Candidate重复、heldout、goodput边界、容量和有效上下文搜索仍需另行书面Go。
 
 ## 下一步
 
-1. direct CPU-ready 命中会在本 schedule 的`on_schedule_end`前进入`prepare_load`；应直接从仍活跃的
-   scan 读取已冻结 base 和 key map，不能等待 schedule-end 才发布位置。只补该时序聚焦测试。
-2. 保持 b09 为 tier 输出 target：它在最近两次原生 run 均实际包含 SSD；每次仍必须由 measured
+1. direct CPU-ready 时序已改为由`prepare_load`直接消费 active scan 的冻结 base 与 key map；本地
+   runner/workload/metrics聚焦集50项通过，下一步在含vLLM的云端环境运行manager生命周期聚焦测试。
+2. 输出probe已改为直接使用完整prompt token IDs，并只prime measured target实际命中的前缀；reference
+   必须与target具有相同cached boundary、不得使用external load，随后仍严格比较输出。
+3. 保持 b09 为 tier 输出 target：它在最近两次原生 run 均实际包含 SSD；每次仍必须由 measured
    completion 重新证明来源。不得退回不稳定的 b06 或动态挑选通过项。
-3. external target 与串行 GPU reference 的首 token 分别为`1`和`3`。先在相同调度边界比较输出或
-   logits，区分低精度 batch-shape 分歧与 KV payload 错误；严格输出门禁暂不放宽。
-4. 上述两项修复需新的书面 Go 后才运行一次 tier 正确性点；通过前不运行 LRU/chain A/B、容量、
-   rate、seed、heldout、goodput 或有效上下文搜索。
+4. 云端聚焦测试通过后运行一次chain tier正确性点；通过前不运行LRU/chain A/B、容量、rate、seed、
+   heldout、goodput或有效上下文搜索。同边界输出仍不一致时，停止并转入singleton external/GPU诊断。
 
 ## 停止条件
 

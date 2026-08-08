@@ -1385,9 +1385,14 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> LoadStoreSpec:
         key_list = list(keys)
+        scan = self._promotion_scans.pop(req_context.req_id, None)
         direct_positions = self._direct_ready_prefix_positions.pop(
             req_context.req_id, None
         )
+        if direct_positions is None and scan is not None:
+            direct_positions = self._logical_position_by_key(
+                scan.keys, scan.logical_position_base
+            )
         self._external_lookup_position_bases.pop(req_context.req_id, None)
         try:
             spec = super().prepare_load(key_list, req_context)
