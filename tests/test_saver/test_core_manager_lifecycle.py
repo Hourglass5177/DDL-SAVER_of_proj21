@@ -12,12 +12,14 @@ from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.tiering.base import JobResult
 
 import src.integration.vllm.offloading.manager as offloading_manager
+from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
 from src.integration.vllm.offloading.manager import (
     SAVERTieringOffloadingManager,
     _PromotionScan,
 )
 from src.integration.vllm.offloading.metrics import _completed_external_loads
 from src.integration.vllm.offloading.policy import SAVERDecision, Tier
+from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
 
 
 def _key(seed: int, group: int = 0) -> bytes:
@@ -150,6 +152,7 @@ def _manager(primary, secondary):
     manager._promotion_max_owners = 2
     manager._promotion_plans = {}
     manager._promotion_scans = {}
+    manager._external_lookup_position_bases = {}
     manager._direct_ready_prefix_positions = {}
     manager._promotion_bypass = set()
     manager._promotion_reserved_refs = {}
@@ -197,9 +200,10 @@ def test_cache_geometry_and_cpu_store_completion_are_exact():
     assert completion["expected_kv_groups"] == 2
 
 
-def _scan(request_id, keys):
+def _scan(request_id, keys, base=0):
     return _PromotionScan(
         req_context=ReqContext(request_id),
+        logical_position_base=base,
         keys=list(keys),
         key_set=set(keys),
     )
@@ -207,11 +211,41 @@ def _scan(request_id, keys):
 
 def _assert_empty(manager):
     assert manager._promotion_plans == {}
+    assert manager._external_lookup_position_bases == {}
     assert manager._direct_ready_prefix_positions == {}
     assert manager._promotion_reserved_refs == {}
     assert manager._promotion_job_tokens == {}
     assert manager._promotion_key_jobs == {}
     assert manager._transfer_jobs == {}
+
+
+def test_connector_sets_gpu_prefix_base_before_native_lookup():
+    class Manager:
+        def __init__(self):
+            self.positions = []
+
+        def set_external_lookup_position_base(self, request_id, position):
+            self.positions.append((request_id, position))
+
+    manager = Manager()
+
+    class Scheduler:
+        config = SimpleNamespace(
+            kv_group_configs=(SimpleNamespace(offloaded_block_size=32),)
+        )
+
+        def __init__(self):
+            self.manager = manager
+
+        def get_num_new_matched_tokens(self, request, num_computed_tokens):
+            assert manager.positions == [(request.request_id, 3)]
+            return 64, True
+
+    connector = object.__new__(SAVEROffloadingConnector)
+    connector.connector_scheduler = Scheduler()
+    request = SimpleNamespace(request_id="base-owner")
+
+    assert connector.get_num_new_matched_tokens(request, 96) == (64, True)
 
 
 def test_complete_prefix_reserves_loads_pins_and_releases():
@@ -360,17 +394,63 @@ def test_completed_gpu_load_records_cpu_and_ssd_physical_sources(monkeypatch):
     ]
 
 
-def test_all_cpu_ready_load_uses_absolute_lookup_prefix_positions(monkeypatch):
+def test_promotion_subset_keeps_scan_absolute_position(monkeypatch):
+    cpu_keys = [_key(37, group) for group in (0, 1)]
+    ssd_keys = [_key(38, group) for group in (0, 1)]
+    scan_keys = [*cpu_keys, *ssd_keys]
+    primary, tier = _Primary(4), _Secondary(ssd_keys)
+    primary.state.update({key: True for key in cpu_keys})
+    manager = _manager(primary, tier)
+    context = ReqContext("promotion-subset")
+
+    manager._reserve_scan(_scan(context.req_id, scan_keys, base=5))
+    tier.finish(True)
+    manager._process_finished_jobs()
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "prepare_load",
+        lambda *_args: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda *_args: None,
+    )
+    manager.prepare_load(ssd_keys, context)
+    manager.complete_load(ssd_keys, context)
+
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "external_gpu_load_completed"
+    )
+    assert event["position_basis"] == "promotion_plan_prefix"
+    assert [row["logical_position"] for row in event["key_position_pairs"]] == [
+        6,
+        6,
+    ]
+    assert {row["source"] for row in event["key_source_classes"]} == {
+        "ssd_promotion"
+    }
+
+
+def test_all_cpu_ready_subset_uses_gpu_based_lookup_positions(monkeypatch):
     first = [_key(40, group) for group in (0, 1)]
     second = [_key(41, group) for group in (0, 1)]
     scan_keys = [*first, *second]
-    load_keys = [*second, *first]
+    load_keys = first
     primary, tier = _Primary(4), _Secondary([])
     primary.state.update({key: True for key in scan_keys})
     manager = _manager(primary, tier)
     context = ReqContext("direct-ready")
 
-    manager._reserve_scan(_scan(context.req_id, scan_keys))
+    manager.set_external_lookup_position_base(context.req_id, 8)
+    scan = manager._scan_for(context)
+    for key in scan_keys:
+        manager._append_scan_key(scan, key)
+    manager.set_external_lookup_position_base(context.req_id, 9)
+    assert scan.logical_position_base == 8
+    manager._finalize_promotion_scans()
     monkeypatch.setattr(
         offloading_manager.TieringOffloadingManager,
         "prepare_load",
@@ -391,38 +471,49 @@ def test_all_cpu_ready_load_uses_absolute_lookup_prefix_positions(monkeypatch):
     )
     assert event["position_basis"] == "direct_ready_lookup_prefix"
     assert [row["logical_position"] for row in event["key_position_pairs"]] == [
-        1,
-        1,
-        0,
-        0,
+        8,
+        8,
     ]
-    signature = _completed_external_loads([event])[
-        "completed_request_signatures"
-    ][0]
+    external = _completed_external_loads([event])
+    signature = external["completed_request_signatures"][0]
     assert signature["position_scope"] == "full_prefix"
+    metric = build_native_physical_prefix_reuse(
+        {
+            "cached_tokens": [144],
+            "errors": [""],
+            "input_lens": [144],
+            "output_lens": [2],
+        },
+        [
+            {
+                "request_id": context.req_id,
+                "prompt_tokens": 144,
+                "eligible_reuse_tokens": 144,
+                "output_tokens": 2,
+                "block_tokens": 16,
+                "phase": "recall",
+            }
+        ],
+        {"external_gpu_loads": external},
+    )
+    assert metric["valid"] is True
+    assert metric["continuous_reused_tokens"] == 144
     assert manager._direct_ready_prefix_positions == {}
 
 
-@pytest.mark.parametrize(
-    "load_keys",
-    [
-        [_key(42, 0), _key(42, 1)],
-        [_key(42, 0), _key(42, 1), _key(44, 0), _key(44, 1)],
-    ],
-    ids=["partial", "missing-from-scan"],
-)
-def test_partial_direct_ready_load_remains_batch_local(monkeypatch, load_keys):
+def test_scan_external_key_remains_batch_local(monkeypatch):
     scan_keys = [
         _key(seed, group)
         for seed in (42, 43)
         for group in (0, 1)
     ]
+    load_keys = [_key(42, 0), _key(42, 1), _key(44, 0), _key(44, 1)]
     primary, tier = _Primary(6), _Secondary([])
     primary.state.update({key: True for key in {*scan_keys, *load_keys}})
     manager = _manager(primary, tier)
     context = ReqContext("direct-partial")
 
-    manager._reserve_scan(_scan(context.req_id, scan_keys))
+    manager._reserve_scan(_scan(context.req_id, scan_keys, base=7))
     monkeypatch.setattr(
         offloading_manager.TieringOffloadingManager,
         "prepare_load",
@@ -451,6 +542,7 @@ def test_partial_direct_ready_load_remains_batch_local(monkeypatch, load_keys):
 def test_direct_ready_positions_clear_on_terminal_and_shutdown(monkeypatch):
     primary, tier = _Primary(2), _Secondary([])
     manager = _manager(primary, tier)
+    manager._external_lookup_position_bases["terminal"] = 2
     manager._direct_ready_prefix_positions["terminal"] = {_key(45): 0}
     monkeypatch.setattr(
         offloading_manager.TieringOffloadingManager,
@@ -459,10 +551,13 @@ def test_direct_ready_positions_clear_on_terminal_and_shutdown(monkeypatch):
     )
 
     manager.on_request_finished(ReqContext("terminal"))
+    assert manager._external_lookup_position_bases == {}
     assert manager._direct_ready_prefix_positions == {}
 
+    manager._external_lookup_position_bases["shutdown"] = 3
     manager._direct_ready_prefix_positions["shutdown"] = {_key(46): 0}
     manager.shutdown()
+    assert manager._external_lookup_position_bases == {}
     assert manager._direct_ready_prefix_positions == {}
 
 

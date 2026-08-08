@@ -48,6 +48,7 @@ _TIER_EXCHANGE_CANDIDATE_WINDOW_BLOCKS = 64
 @dataclass
 class _PromotionScan:
     req_context: ReqContext
+    logical_position_base: int = 0
     keys: list[OffloadKey] = field(default_factory=list)
     key_set: set[OffloadKey] = field(default_factory=set)
     ready_keys: set[OffloadKey] = field(default_factory=set)
@@ -575,6 +576,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_max_owners = max(1, int(promotion_max_owners))
         self._promotion_plans: dict[str, _PromotionPlan] = {}
         self._promotion_scans: dict[str, _PromotionScan] = {}
+        self._external_lookup_position_bases: dict[str, int] = {}
         self._direct_ready_prefix_positions: dict[
             str, dict[OffloadKey, int]
         ] = {}
@@ -692,6 +694,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
     def _mark_promotion_bypass(self, req_id: str, reason: str) -> None:
         self._promotion_bypass.add(req_id)
         self._promotion_scans.pop(req_id, None)
+        self._external_lookup_position_bases.pop(req_id, None)
         self._direct_ready_prefix_positions.pop(req_id, None)
         self._saver_metrics.record(
             "promotion_fallback", success=True, request_id=req_id, reason=reason
@@ -701,10 +704,21 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         req_id = req_context.req_id
         scan = self._promotion_scans.get(req_id)
         if scan is None:
-            scan = _PromotionScan(req_context=req_context)
+            scan = _PromotionScan(
+                req_context=req_context,
+                logical_position_base=self._external_lookup_position_bases.get(
+                    req_id, 0
+                ),
+            )
             self._promotion_scans[req_id] = scan
         return scan
 
+    def set_external_lookup_position_base(
+        self, req_id: str, logical_block_position: int
+    ) -> None:
+        self._external_lookup_position_bases[req_id] = int(
+            logical_block_position
+        )
 
     @staticmethod
     def _append_scan_key(scan: _PromotionScan, key: OffloadKey) -> None:
@@ -858,13 +872,16 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
     @staticmethod
     def _logical_position_by_key(
         keys: Collection[OffloadKey],
+        base: int = 0,
     ) -> dict[OffloadKey, int]:
         """Map canonical KV-group keys to their vLLM prefix lookup position."""
         positions: dict[OffloadKey, int] = {}
         content_positions: dict[bytes, int] = {}
         for key in keys:
             content = bytes(key[:-4])
-            position = content_positions.setdefault(content, len(content_positions))
+            position = content_positions.setdefault(
+                content, int(base) + len(content_positions)
+            )
             positions[key] = position
         return positions
 
@@ -1209,7 +1226,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         load_keys = list(dict.fromkeys([*missing_keys, *dependency_keys]))
         if not load_keys:
             self._direct_ready_prefix_positions[req_id] = (
-                self._logical_position_by_key(scan.keys)
+                self._logical_position_by_key(
+                    scan.keys, scan.logical_position_base
+                )
             )
             return True
         self._direct_ready_prefix_positions.pop(req_id, None)
@@ -1269,7 +1288,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             pinned_keys=set(ready_keys),
             pending_keys=set(load_keys),
             secondary_keys=set(load_keys),
-            logical_position_by_key=self._logical_position_by_key(scan.keys),
+            logical_position_by_key=self._logical_position_by_key(
+                scan.keys, scan.logical_position_base
+            ),
             allocated_keys=tuple(allocated),
             last_progress_ns=now_ns,
         )
@@ -1367,6 +1388,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         direct_positions = self._direct_ready_prefix_positions.pop(
             req_context.req_id, None
         )
+        self._external_lookup_position_bases.pop(req_context.req_id, None)
         try:
             spec = super().prepare_load(key_list, req_context)
         except Exception:
@@ -1377,8 +1399,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         position_basis = "prepare_key_order"
         if (
             plan is not None
-            and len(key_list) == len(plan.logical_position_by_key)
-            and set(key_list) == set(plan.logical_position_by_key)
+            and all(key in plan.logical_position_by_key for key in key_list)
         ):
             positions = {
                 key: plan.logical_position_by_key[key] for key in key_list
@@ -1386,8 +1407,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             position_basis = "promotion_plan_prefix"
         elif (
             direct_positions is not None
-            and len(key_list) == len(direct_positions)
-            and set(key_list) == set(direct_positions)
+            and all(key in direct_positions for key in key_list)
         ):
             positions = {key: direct_positions[key] for key in key_list}
             position_basis = "direct_ready_lookup_prefix"
@@ -1650,6 +1670,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         super().on_request_finished(req_context)
         self._promotion_bypass.discard(req_id)
         self._promotion_scans.pop(req_id, None)
+        self._external_lookup_position_bases.pop(req_id, None)
         self._direct_ready_prefix_positions.pop(req_id, None)
         self._external_gpu_load_attributions.pop(req_id, None)
 
@@ -1674,6 +1695,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             self._transfer_jobs.pop(job_id, None)
         self._promotion_plans.clear()
         self._promotion_scans.clear()
+        self._external_lookup_position_bases.clear()
         self._direct_ready_prefix_positions.clear()
         self._promotion_bypass.clear()
         self._promotion_reserved_refs.clear()

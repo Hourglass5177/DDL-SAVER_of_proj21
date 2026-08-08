@@ -25,6 +25,19 @@ class SAVEROffloadingConnector(OffloadingConnector):
             self.connector_scheduler.manager.get_gpu_apc_hook()
         )
 
+    def get_num_new_matched_tokens(
+        self, request: Request, num_computed_tokens: int
+    ) -> tuple[int | None, bool]:
+        assert self.connector_scheduler is not None
+        group_config = self.connector_scheduler.config.kv_group_configs[0]
+        self.connector_scheduler.manager.set_external_lookup_position_base(
+            request.request_id,
+            num_computed_tokens // group_config.offloaded_block_size,
+        )
+        return self.connector_scheduler.get_num_new_matched_tokens(
+            request, num_computed_tokens
+        )
+
     def _finish_gpu_policy(self, request: Request) -> None:
         assert self.connector_scheduler is not None
         hook = self.connector_scheduler.manager.get_gpu_apc_hook()

@@ -229,7 +229,7 @@ def build_tier_growing_point() -> WorkloadPointSpec:
         score_phases=("recall",),
         output_probe=True,
         output_probe_request_id=(
-            "tier-growing-recall-tier-gpu-b-turn-06"
+            "tier-growing-recall-tier-gpu-b-turn-09"
         ),
         output_probe_expected_source="ssd_promotion",
     )

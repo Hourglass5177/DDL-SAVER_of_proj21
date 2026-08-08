@@ -171,7 +171,7 @@ def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
         "required": True,
         "comparison_mode": "measured_target_vs_salted_gpu_reference",
         "score_phases": ["recall"],
-        "target_request_id": "tier-growing-recall-tier-gpu-b-turn-06",
+        "target_request_id": "tier-growing-recall-tier-gpu-b-turn-09",
         "expected_source": "ssd_promotion",
     }
 
