@@ -1166,7 +1166,6 @@ class SAVERGPUAPCHook:
             (int(position), self._key(key)) for position, key in candidates
         )
         offload_keys = tuple(key for _position, key in positioned)
-        self.coordinator.stage_gpu_access(positioned, request_id, reused=False)
         decisions = self.coordinator.decide_gpu_admission(
             offload_keys,
             request_id=request_id,
@@ -1195,6 +1194,17 @@ class SAVERGPUAPCHook:
             self.coordinator.mark_gpu_resident(self._key(key), True)
         for key in bypassed:
             self.coordinator.mark_gpu_resident(self._key(key), False)
+
+    def stage_new_blocks(
+        self,
+        request_id: str,
+        candidates: Sequence[tuple[int, bytes]],
+    ) -> None:
+        self.coordinator.stage_gpu_access(
+            tuple((int(position), self._key(key)) for position, key in candidates),
+            request_id,
+            reused=False,
+        )
 
     def stage_hits(
         self,

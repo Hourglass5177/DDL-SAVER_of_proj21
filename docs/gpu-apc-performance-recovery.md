@@ -217,7 +217,37 @@ request terminal commit + physical recall feedback
   - fallback/事件漏斗能解释选择，不能出现隐藏native/custom双动作。
 - 任一失败停止，不扫rate、capacity、seed或survival阈值。只允许修一次明确的同义实现错误。
 
-### 阶段E：CPU/SSD跨层修复
+commit `7d831e8`的单次Fast已完成：48/48成功，输出、物理来源和tier pressure均有效；连续物理
+prefix为`37,744/40,912`，与LRU完全相同，total-token throughput为`3,184.72 tok/s`，比LRU
+`3,196.85 tok/s`低`0.379%`。因此adapter回退已消除，但该候选未达到“严格高于LRU”的继续条件，
+不得直接进入重复run或capacity boundary。
+
+两边GPU-local均为`35,744 tokens`、external均为`2,000 tokens`。仅4个请求不同：
+`cpu-c-turn-08 -16`、recall的`gpu-a-turn-06 +64`、`gpu-b-turn-06 +16`、`gpu-a-turn-08 -64`，
+正负在phase间完全抵消。95次workload victim decision中77次为原生evidence fallback、18次为真实
+takeover；后者只有B-turn-07附近兑现一次Ghost recall，其余发生在请求已形成或external load之后。
+这说明下一瓶颈是决策时机和动作空间，而不是takeover阈值。
+
+进一步沿vLLM时序审计发现，更短的首要修复不是恢复选择性admission，而是补齐GPU完整块的访问
+生命周期：admission关闭后，GPU-local hit仍会stage，但新计算块和external promotion后首次写入APC
+catalog的块没有进入GPU chain。结果是第一次真实external recall不能关闭GPU Ghost，必须等下一请求
+再次GPU-local命中才产生证据，恰好晚一轮。
+
+生命周期修复在`cache_full_blocks()`只stage真正发布的非null、非masked、未bypass完整块；普通计算仍
+等待model output后complete，成功external load则在ready后complete。它不改变allocator、ref count、
+公式或tier状态，也不使用CPU eviction证据激活GPU。
+
+### 阶段E：GPU materialization生命周期
+
+- 增加非admission的`stage_new_blocks`回调，复用既有request generation、content去重和completion
+  cursor。
+- normal compute只在model output后完成；成功external load可在cache publish后立即完成；abort只
+  丢弃pending chain。
+- 本地GPU hook、chain核心和CPU owner聚焦测试共47项通过。
+- 仍只允许一次同边界Fast；必须严格超过37,744 tokens并满足3,196.85 tok/s吞吐guardrail，否则
+  停止lifecycle候选，升级到request/group级keep/demote/drop规划。
+
+### 阶段F：CPU/SSD跨层修复
 
 只有GPU修复Fast通过，或hook-off消融证明CPU路径仍有独立回退时进入：
 
@@ -228,7 +258,7 @@ request terminal commit + physical recall feedback
   最大瓶颈。
 - 数据面完整批次发布、CRC32、slot引用、并发上限和promotion fail-open保持不变。
 
-### 阶段F：Candidate与比赛目标
+### 阶段G：Candidate与比赛目标
 
 Fast通过后才：
 

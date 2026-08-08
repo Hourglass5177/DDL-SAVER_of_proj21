@@ -70,6 +70,7 @@ def test_gpu_admission_keeps_complete_blocks_without_changing_cpu_frontier() -> 
 
     first = hook.admit("first", [(0, keys[0]), (2, keys[1])])
     assert first == (True, True)
+    hook.stage_new_blocks("first", ((0, keys[0]), (2, keys[1])))
     cpu_first = coordinator.decide_store_prefix(keys)
     assert (cpu_first[keys[0]].admit, cpu_first[keys[1]].admit) == (True, False)
     hook.close_admission("first", keys, ())
@@ -79,6 +80,7 @@ def test_gpu_admission_keeps_complete_blocks_without_changing_cpu_frontier() -> 
 
     second = hook.admit("second", [(0, keys[0]), (2, keys[1])])
     assert second == (True, True)
+    hook.stage_new_blocks("second", ((0, keys[0]), (2, keys[1])))
     cpu_second = coordinator.decide_store_prefix(keys)
     assert (cpu_second[keys[0]].admit, cpu_second[keys[1]].admit) == (True, True)
 
@@ -86,6 +88,9 @@ def test_gpu_admission_keeps_complete_blocks_without_changing_cpu_frontier() -> 
 def test_vllm_pool_skips_static_disabled_admission_fast_path() -> None:
     class DisabledAdmissionHook:
         admission_enabled = False
+
+        def __init__(self) -> None:
+            self.staged = []
 
         def admit(self, request_id, candidates):
             del request_id, candidates
@@ -95,11 +100,15 @@ def test_vllm_pool_skips_static_disabled_admission_fast_path() -> None:
             del request_id, admitted, bypassed
             raise AssertionError("disabled admission must not close")
 
+        def stage_new_blocks(self, request_id, candidates):
+            self.staged.append((request_id, tuple(candidates)))
+
     pool = BlockPool(num_gpu_blocks=3, enable_caching=True, hash_block_size=16)
     blocks = pool.get_new_blocks(2)
     block_hashes = (bytes([40]) * 16, bytes([41]) * 16)
     keys = (_key(40), _key(41))
-    pool.set_gpu_apc_hook(DisabledAdmissionHook())
+    hook = DisabledAdmissionHook()
+    pool.set_gpu_apc_hook(hook)
     request = SimpleNamespace(
         request_id="disabled-owner", block_hashes=block_hashes
     )
@@ -113,6 +122,7 @@ def test_vllm_pool_skips_static_disabled_admission_fast_path() -> None:
 
     assert make_key.call_count == 2
     assert tuple(block.block_hash for block in blocks) == keys
+    assert hook.staged == [("disabled-owner", ((0, keys[0]), (1, keys[1])))]
 
 
 def test_vllm_pool_retains_enabled_selective_admission_hook() -> None:
@@ -122,6 +132,7 @@ def test_vllm_pool_retains_enabled_selective_admission_hook() -> None:
         def __init__(self) -> None:
             self.candidates = ()
             self.closure = None
+            self.staged = []
 
         def admit(self, request_id, candidates):
             self.candidates = (request_id, tuple(candidates))
@@ -129,6 +140,9 @@ def test_vllm_pool_retains_enabled_selective_admission_hook() -> None:
 
         def close_admission(self, request_id, admitted, bypassed):
             self.closure = (request_id, tuple(admitted), tuple(bypassed))
+
+        def stage_new_blocks(self, request_id, candidates):
+            self.staged.append((request_id, tuple(candidates)))
 
     pool = BlockPool(num_gpu_blocks=3, enable_caching=True, hash_block_size=16)
     blocks = pool.get_new_blocks(2)
@@ -153,6 +167,7 @@ def test_vllm_pool_retains_enabled_selective_admission_hook() -> None:
         ((0, keys[0]), (1, keys[1])),
     )
     assert hook.closure == ("selective-owner", (keys[0],), (keys[1],))
+    assert hook.staged == [("selective-owner", ((0, keys[0]),))]
     assert tuple(block.block_hash for block in blocks) == (keys[0], None)
 
 
@@ -514,6 +529,7 @@ def test_gpu_apc_victim_records_absolute_logical_positions() -> None:
     _activate_ghost_evidence(coordinator)
     key = _key(155)
     assert hook.admit("position-owner", ((7, key),)) == (True,)
+    hook.stage_new_blocks("position-owner", ((7, key),))
     hook.close_admission("position-owner", (key,), ())
     coordinator.mark_cpu_resident(key, True)
 
@@ -559,6 +575,7 @@ def test_gpu_state_parity_tracks_admission_and_applied_victim() -> None:
     hook = SAVERGPUAPCHook(coordinator)
     kept, victim = _key(200), _key(201)
     assert hook.admit("parity", [(0, kept), (1, victim)]) == (True, True)
+    hook.stage_new_blocks("parity", ((0, kept), (1, victim)))
     hook.close_admission("parity", (kept, victim), ())
     assert coordinator.snapshot(kept).gpu_resident is True
     assert coordinator.snapshot(victim).gpu_resident is True
@@ -616,6 +633,51 @@ def test_gpu_hit_is_staged_at_lookup_and_completed_explicitly() -> None:
     assert hook.completed == [("lookup-owner", 2)]
 
 
+def test_gpu_materialized_block_recall_waits_for_completion() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        expected_kv_groups=1,
+    )
+    _activate_ghost_evidence(coordinator)
+    hook = SAVERGPUAPCHook(coordinator)
+    victim = _key(212)
+    coordinator.begin_request("evict-owner")
+    selected = hook.select_victims("evict-owner", ((0, victim),), 1)
+    assert selected is not None
+    plan, _handles = selected
+    hook.close_victims(plan, (victim,))
+    assert coordinator.gpu_eviction_engine is not None
+    before = coordinator.gpu_eviction_engine.state_summary()
+    assert before["ghost"]["count"] == 1
+
+    hook.stage_new_blocks("recall-owner", ((0, victim),))
+    staged = coordinator.gpu_eviction_engine.state_summary()
+    assert staged["ghost"] == before["ghost"]
+
+    hook.complete_access("recall-owner", 1)
+    completed = coordinator.gpu_eviction_engine.state_summary()
+    assert completed["ghost"]["count"] == 0
+    assert completed["ghost"]["successful_recall_count"] == 2
+
+
+def test_gpu_materialized_block_abort_does_not_publish_metadata() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        expected_kv_groups=1,
+    )
+    hook = SAVERGPUAPCHook(coordinator)
+
+    hook.stage_new_blocks("aborted-owner", ((0, _key(213)),))
+    hook.finish_request("aborted-owner", commit_allowed=False)
+
+    assert coordinator.gpu_eviction_engine is not None
+    summary = coordinator.gpu_eviction_engine.state_summary()
+    assert summary["content_metadata"]["count"] == 0
+    assert summary["aborted_chain_count"] == 1
+
+
 def test_gpu_access_completion_runs_after_confirmed_model_output() -> None:
     schedule_source = inspect.getsource(Scheduler.schedule)
     update_source = inspect.getsource(Scheduler.update_from_output)
@@ -626,6 +688,11 @@ def test_gpu_access_completion_runs_after_confirmed_model_output() -> None:
     assert update_source.index("if scheduled_spec_token_ids and generated_token_ids") < (
         completion
     )
+
+    external_source = inspect.getsource(Scheduler._update_waiting_for_remote_kv)
+    external_cache = external_source.rindex("self.kv_cache_manager.cache_blocks")
+    external_complete = external_source.rindex("complete_gpu_apc_access")
+    assert external_cache < external_complete
 
 
 def test_gpu_victim_uses_request_generation_not_latest_generation() -> None:

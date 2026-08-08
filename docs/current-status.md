@@ -27,8 +27,9 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 当前任务
 
-唯一任务是修复GPU APC victim全局排序与热路径回退，并恢复三层chain相对LRU的物理prefix和吞吐
-优势。完整审计、缺陷清单和分阶段方案见
+GPU APC victim全局排序与热路径回退已经修复，旧1,056-token回退全部恢复；当前唯一任务是验证
+GPU完整块materialization生命周期修复能否让Ghost证据在第一次真实恢复时闭合。完整审计、缺陷清单
+和分阶段方案见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
@@ -52,8 +53,12 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
    修复并覆盖。
 3. 本地64-candidate微基准中，证据不足fallback平均`0.50 us`、P95 `0.54 us`；接管排序平均
    `238.69 us`、P95 `424.12 us`。它只衡量Python selector，不替代原生scheduler wall。
-4. 云端运行一次修复后的chain Fast；失败只修一次明确同义错误，不扫参数。
-5. Fast通过后重复一次chain，再做capacity boundary；有效上下文倍数严格大于1后才进入最小heldout。
+4. 云端Fast已完成：chain物理prefix与LRU同为37,744，吞吐低0.379%，未通过严格继续条件；不重复
+   run，不扫rate、seed、capacity或survival阈值。
+5. 逐请求审计显示18次takeover只有一次邻接Ghost recall；根因是admission关闭后新计算和external
+   promotion块没有进入GPU chain。`stage_new_blocks`现只登记实际发布块，normal compute等model
+   output完成，成功external load在ready后完成；本地相关聚焦测试47项通过。
+6. 只运行一次同边界lifecycle Fast；仍未严格转正才升级到request/group级keep/demote/drop规划。
 
 ## 停止条件
 
@@ -77,6 +82,11 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
   `dd58189`、dirty=false。它保留CPU chain、tier exchange和SSD，把物理prefix恢复到37,744，
   total-token throughput为3,196.44 tok/s；旧manifest仍把output source写成`ssd_promotion`，
   实际target为完整CPU external且与同边界GPU reference一致，按现行`any_external`合同有效。
+- 修复后Fast authority为
+  `/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-global-7d831e8`，commit `7d831e8`、
+  dirty=false；48/48、output、physical与tier qualification全部有效。连续物理prefix为37,744，
+  GPU-local/external分别为35,744/2,000，均与LRU相同；吞吐为3,184.72 tok/s，比LRU低0.379%。
+  仅4个请求发生物理差异且正负抵消；95次victim decision中77次fallback、18次takeover。
 - 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
   selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
   停止该候选，不写阈值微补丁。
