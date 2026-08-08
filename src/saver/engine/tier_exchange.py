@@ -16,7 +16,6 @@ class TierExchangeIncomingGroup:
     keys: tuple[Any, ...]
     new_keys: tuple[Any, ...]
     protected: bool
-    survival_rank: tuple[float, int] = (0.0, 1)
 
 
 @dataclass(frozen=True)
@@ -26,7 +25,6 @@ class TierExchangeResidentGroup:
     keys: tuple[Any, ...]
     protected: bool
     ssd_backed: bool
-    survival_rank: tuple[float, int] = (0.0, 1)
 
 
 @dataclass(frozen=True)
@@ -42,8 +40,6 @@ class TierExchangePlan:
     drop_resident_group_count: int
     demote_applied_group_count: int
     demote_pending_group_count: int
-    direct_unbacked_victim_group_count: int
-    terminal_incoming_drop_group_count: int
 
     @property
     def required_victims(self) -> int:
@@ -56,16 +52,14 @@ def plan_tier_exchange_store(
     residents_lru: tuple[TierExchangeResidentGroup, ...],
     free_blocks: int,
     expected_group_size: int,
-    resolve_unbacked_conflicts: bool = False,
-    survival_lru_fallback: bool = False,
 ) -> TierExchangePlan:
     """Place second-touch content without letting first-touch scans displace it.
 
     A protected incoming group first replaces the oldest probation resident,
-    then an already SSD-backed protected resident.  The initial pass reports
-    an unbacked protected conflict; an explicitly resolved pass either applies
-    the supplied survival ordering or falls back to the oldest resident.
-    Equal first-touch content never churns a full CPU tier.
+    then an already SSD-backed protected resident.  If only unbacked protected
+    residents remain, the oldest one is staged for deferred backing and the
+    incoming frontier stops.  Equal first-touch content never churns a full
+    CPU tier.
     """
 
     group_size = expected_group_size
@@ -81,25 +75,14 @@ def plan_tier_exchange_store(
         for group in residents_lru
         if group.protected and not group.ssd_backed
     ]
-    direct_candidates = (
-        sorted(
-            unbacked_protected,
-            key=lambda group: group.survival_rank,
-        )
-        if resolve_unbacked_conflicts and not survival_lru_fallback
-        else unbacked_protected
-    )
 
     probation_index = 0
     backed_index = 0
-    direct_unbacked_index = 0
     accepted_groups = 0
     victims: list[Any] = []
     demote_pending: tuple[Any, ...] = ()
     dropped_residents = 0
     demoted_residents = 0
-    direct_unbacked_victims = 0
-    terminal_unbacked_drop = False
 
     for group in incoming:
         if not group.new_keys:
@@ -120,22 +103,8 @@ def plan_tier_exchange_store(
             victim = backed_protected[backed_index]
             backed_index += 1
         elif unbacked_protected:
-            if not resolve_unbacked_conflicts:
-                demote_pending = unbacked_protected[0].keys
-                break
-            if direct_unbacked_index >= len(direct_candidates):
-                terminal_unbacked_drop = True
-                break
-            direct_victim = direct_candidates[direct_unbacked_index]
-            if (
-                not survival_lru_fallback
-                and group.survival_rank <= direct_victim.survival_rank
-            ):
-                terminal_unbacked_drop = True
-                break
-            victim = direct_victim
-            direct_unbacked_index += 1
-            direct_unbacked_victims += 1
+            demote_pending = unbacked_protected[0].keys
+            break
         else:
             break
 
@@ -151,11 +120,6 @@ def plan_tier_exchange_store(
     )
     rejected_groups = incoming[accepted_groups:]
     rejected = tuple(key for group in rejected_groups for key in group.keys)
-    terminal_incoming_drops = (
-        sum(bool(group.new_keys) for group in rejected_groups)
-        if terminal_unbacked_drop
-        else 0
-    )
     return TierExchangePlan(
         accepted_keys=accepted,
         rejected_keys=rejected,
@@ -168,8 +132,6 @@ def plan_tier_exchange_store(
         drop_resident_group_count=dropped_residents,
         demote_applied_group_count=demoted_residents,
         demote_pending_group_count=int(bool(demote_pending)),
-        direct_unbacked_victim_group_count=direct_unbacked_victims,
-        terminal_incoming_drop_group_count=terminal_incoming_drops,
     )
 
 

@@ -458,6 +458,18 @@ probation与SSD-backed路径不调用ranking。incoming严格胜出时才形成e
 `O(K+64)`只读rank、最多一次`O(64 log 64)`resident排序和一次线性规划，无`K×64`扫描。聚焦回归
 44项、compileall和`git diff --check`通过；下一步仍只有一次既定Fast。
 
+唯一Fast证明该取舍真实但仍不合格。39个direct unbacked victim集中在recall a06/b06，pending与
+scheduler `cannot store blocks`均为0；SSD store event从LRU的75降至52，goodput/token throughput
+提高0.184%，TTFT P95降低6.79%。但物理prefix只有37,632，比LRU少112；SSD load为0，recall没有
+promotion，tier qualification失败。逐请求只有cpu-c08少16、recall b06少80、a08少16，其余45个
+请求不变。减少写放大确实改善吞吐，但直接丢失unbacked resident切断了跨层recall，因此该候选No-Go
+并已退役，CPU tier-exchange策略方向终止。
+
+下一结构问题转移到SSD自身：在维持较低写入量的同时，SSD admission/victim必须保留未来recall会形成
+连续prefix的完整链，而不是靠CPU conflict创建更多副本。先只读审计现有SSD replacement、完整组发布
+和deferred backing候选；在找到单变量动作并写出独立Fast Go前，不再运行模型，也不恢复任何失败的
+GPU/CPU selector、retry或direct staging。
+
 ### 阶段I：Candidate与比赛目标
 
 Fast通过后才：

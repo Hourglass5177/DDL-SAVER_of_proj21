@@ -20,7 +20,6 @@ from src.saver.engine.chain_survival import (
     CHAIN_SURVIVAL_CANDIDATE_WINDOW,
     ChainSurvivalCandidate,
     ChainSurvivalEvictionGroup,
-    ChainSurvivalRanking,
     EvidenceGatedChainSurvivalEngine,
 )
 from src.saver.engine.tier_exchange import TierExchangePlan
@@ -704,28 +703,6 @@ class SAVERPolicyCoordinator:
         if len(set(selected)) != n or any(key not in candidate_keys for key in selected):
             return [key for key, _block in candidates[:n]]
         return selected
-
-    def rank_tier_exchange_groups(
-        self,
-        groups: Iterable[tuple[OffloadKey, ...]],
-        req_id: str,
-    ) -> ChainSurvivalRanking:
-        assert self.eviction_engine is not None
-        projected = tuple(
-            ChainSurvivalCandidate(
-                self.content_id(keys[0]),
-                keys,
-                len(keys),
-                self.expected_kv_groups,
-                tuple(int(get_offload_group_idx(key)) for key in keys),
-            )
-            for keys in groups
-        )
-        return self.eviction_engine.rank_survival_candidates(
-            projected,
-            pressure=self._cpu_pressure,
-            generation=self._chain_generations.get(req_id),
-        )
 
     def _chain_candidates(
         self, candidates: Iterable[tuple[OffloadKey, BlockStatus]]

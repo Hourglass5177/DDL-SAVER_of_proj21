@@ -27,29 +27,21 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 当前任务
 
-GPU APC victim回退、materialization生命周期、union-preserving placement、pre-forward demotion、
-三层重复回收与stored-frontier retry均已被原生Fast证伪并从production退役；`chain`保持hook-off和
-vLLM原生GPU LRU。当前唯一任务转为零I/O的CPU protected冲突选择：free、probation和SSD-backed
-victim都耗尽时，用既有chain-survival顺序直接比较pending incoming与oldest-64内完整unbacked
-resident，弱者承担重算，不再为选择动作创建SSD副本。候选不改GPU victim、allocator/refcount或
-CPU/SSD数据路径。完整历史审计见
+GPU APC victim与CPU tier-exchange方向的结构候选均已被原生Fast证伪并从production退役；`chain`
+恢复hook-off、vLLM原生GPU LRU与已闭合的CPU/SSD基线。当前唯一任务转为审计SSD admission/victim/
+retention：最新零I/O CPU候选证明减少SSD写可提升约0.184%吞吐和延迟，但直接丢失unbacked resident
+导致SSD recall promotion为0、prefix少112，因此下一结构必须在不恢复写放大的前提下保住recall关键
+完整链。尚未形成新候选前不授权模型run。完整历史审计见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
 
-- 瓶颈证据：stored-frontier retry把原3次冲突放大为153次pending、3,094 group-occurrences和153条
-  scheduler warning；6个请求仅2个闭环，SSD完成写从LRU 75增至122，recall prefix减少624 tokens。
-- 候选只在原`demote_pending`冲突发生时比较incoming与unbacked resident：incoming胜则直接逐出完整
-  resident并沿现有CPU store写入，resident胜则终态drop incoming；无evidence时继承CPU oldest LRU。
-  不发urgent backing、不返回`None`、不新增SSD写或常驻状态。其他tier exchange路径全部不变。
-- Fast固定Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224和
-  `max_model_len=2048`；既有LRU只读继承，不扫描rate、capacity、窗口或策略阈值。
-- 继续条件：至少一个完整unbacked resident被直接逐出且incoming真实完成CPU store，retry为0，
-  SSD completed unique blocks不高于LRU 75；连续物理prefix严格高于37,744 tokens，request goodput
-  不低于2.98213 RPS、total-token throughput不低于3,196.85 tok/s，48/48成功且输出、物理来源、tier
-  qualification有效。
-- Fast任一条件失败即退役该候选。全部通过才重复一次chain，随后用`canonical-capacity-960-blocks`
-  做单点容量锚定；正式capacity boundary仍需另行书面Go。
+- 瓶颈证据：零I/O CPU候选把SSD store event从LRU 75降至52，goodput/token throughput升0.184%，但
+  39个direct unbacked victim后SSD load为0，recall prefix少96 tokens且tier qualification失败。
+- 当前只读审计SSD完整组的写入admission、replacement与recall保留；不得恢复CPU retry、direct GPU
+  staging或任何已失败GPU/CPU selector，不扫描rate、capacity、窗口或阈值。
+- 只有找到一个不增加SSD写放大、能明确保护recall完整链的单变量动作，并在本文另写Fast Go后，才可
+  再运行同一Qwen3-4B固定点。LRU继续只读继承。
 
 ## 下一步
 
@@ -107,6 +99,10 @@ CPU/SSD数据路径。完整历史审计见
     胜出才逐出resident，输或平局终态drop tail；低压/证据不足回退oldest LRU。无urgent backing、
     `None`重试、新SSD I/O或常驻表；聚焦测试44项、compileall和`git diff --check`通过，独立最终审计
     未发现ranking、fallback、完整组、Ghost closure、热路径或遥测上的P0/P1阻断。
+19. 零I/O唯一Fast已完成并No-Go：39个direct unbacked victim、0个pending与0条cannot-store warning；
+    goodput/token throughput升0.184%，TTFT P95降6.79%，但prefix为37,632、比LRU少112，SSD load为0、
+    tier qualification失败。候选已退役，非文档代码恢复`d27d6d9`，聚焦测试40项、compileall和
+    `git diff --check`通过。CPU tier-exchange策略方向终止。
 
 ## 停止条件
 
@@ -163,6 +159,12 @@ CPU/SSD数据路径。完整历史审计见
   640；request goodput为2.97900 RPS、token throughput为3,193.49 tok/s，均低0.105%。TTFT P95为
   114.31 ms，比LRU高19.55%。153个measurement pending只闭合2个request，SSD完成写122；该结构
   No-Go并已退役。
+- zero-I/O Fast authority为
+  `/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-zeroio-df6347b`，commit `df6347b`、
+  dirty=false；48/48、output和physical有效，物理prefix为37,632，比LRU少112。request goodput为
+  2.98761 RPS、token throughput为3,202.72 tok/s，均高0.184%；TTFT P95低6.79%。但SSD load为0，
+  tier qualification因`recall:ssd_promotion_not_observed`失败；39个direct victim只影响3个请求的
+  prefix，候选No-Go并已退役。
 - 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
   selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
   停止该候选，不写阈值微补丁。
