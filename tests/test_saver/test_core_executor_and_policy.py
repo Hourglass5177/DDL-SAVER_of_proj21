@@ -198,26 +198,6 @@ def test_chain_preflight_reports_select_victim_hard_lru_reason(
     )
 
 
-def test_gpu_evidence_fallback_skips_candidate_projection(monkeypatch) -> None:
-    coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="chain")
-    coordinator.begin_request("request")
-    monkeypatch.setattr(
-        coordinator,
-        "_project_gpu_chain_candidates",
-        lambda candidates: pytest.fail(
-            f"projected {len(candidates)} candidates before evidence takeover"
-        ),
-    )
-
-    selected = coordinator.gpu_preforward_high_value_keys(
-        ((0, _key(3)),),
-        ((0, _key(3)),),
-        "request",
-    )
-
-    assert selected == ()
-
-
 def test_chain_records_ghost_only_after_exact_terminal_application() -> None:
     engine = EvidenceGatedChainSurvivalEngine()
     group = ChainSurvivalEvictionGroup(b"content", (b"a", b"b"), 2, 2, (0, 1))
@@ -240,6 +220,15 @@ def test_chain_request_commit_and_abort_are_transactional() -> None:
     summary = coordinator.eviction_engine.state_summary()
     assert summary["committed_chain_count"] == 1
     assert summary["content_metadata"]["count"] == 1
+    assert coordinator.snapshot(keys[0]).request_seen_count == 1
+
+    coordinator.observe_request(keys, "terminal-abort")
+    coordinator.touch(keys, "terminal-abort")
+    coordinator.finish_request("terminal-abort", commit_allowed=False)
+    summary = coordinator.eviction_engine.state_summary()
+    assert summary["committed_chain_count"] == 1
+    assert summary["aborted_chain_count"] == 1
+    assert coordinator.snapshot(keys[0]).request_seen_count == 1
 
     created = coordinator.begin_request("abort")
     coordinator.observe_request(keys, "abort")
@@ -247,7 +236,7 @@ def test_chain_request_commit_and_abort_are_transactional() -> None:
     coordinator.rollback_request_start("abort", created=created)
     summary = coordinator.eviction_engine.state_summary()
     assert summary["committed_chain_count"] == 1
-    assert summary["aborted_chain_count"] == 1
+    assert summary["aborted_chain_count"] == 2
     assert coordinator.snapshot(keys[0]).request_seen_count == 1
 
 

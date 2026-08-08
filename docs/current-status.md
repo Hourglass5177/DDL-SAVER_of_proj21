@@ -30,8 +30,11 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 GPU APC victim回退与materialization生命周期均已修复。零复制union-preserving placement也已完成
 并被原生Fast证伪：它保证custom不丢唯一副本，却为了账面union逐出GPU热副本，物理prefix反而比LRU
 少304 tokens。保持原生GPU LRU顺序、只抢救高价值unbacked完整group的真实pre-forward GPU→CPU
-demotion已经实现并通过独立审计；当前唯一任务是在云端固定点验证新增external prefix能否覆盖同步
-DMA stall。完整审计、缺陷清单和分阶段方案见
+demotion也已实现并被原生Fast证伪：7个真实demotion没有增加物理prefix且吞吐低于LRU。当前唯一任务为
+收尾已确认的正确性与热路径漏洞并恢复最佳production路径。该收尾现已完成：CPU abort不再提交chain，
+deferred backing按actual store更新burst且空闲/前台繁忙时不扫描tier状态；失败的preforward DMA和
+第二GPU engine已删除，production `chain`固定使用已测最优的hook-off/原生GPU LRU。当前只剩独立
+审计、提交推送和云端聚焦同步，不再运行模型。完整审计、缺陷清单和分阶段方案见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
@@ -72,6 +75,15 @@ DMA stall。完整审计、缺陷清单和分阶段方案见
    结构fallback不训练Ghost；CPU融资从selected阶段延后到actual applied。blank-only只检查native前
    `n`项，不扩64窗口、不调用hook，保持原生单遍allocation。聚焦组合65项、patch reverse dry-run和
    `git diff --check`均通过，未发现当前单GPU固定点可触发的其他P0/P1。
+10. `26597d7` pre-forward Fast已完成并停止：7个actual demotion分布在4次decision，但物理prefix仍为
+    37,744，与LRU完全相同；吞吐3,191.94 tok/s，比LRU低0.154%。48/48、输出、物理来源和tier
+    qualification均有效。不重复run、不扫参数、不批量化CPU scan；该GPU动作候选终止。
+11. Fast后收尾已完成：同一terminal disposition同时进入CPU事务，clean才commit/increment owner，
+    abort清理并丢弃；deferred burst按实际`keys_to_store`更新，reserve target不再按schedule轮询衰减，
+    low/mid idle与foreground超预算都在tier stats/reserve scan前返回。
+12. production已退役失败的preforward DMA、负job completion、CPU融资、SAVER GPU consumer和第二chain
+    engine；通用vLLM APC插桩默认休眠以保留下一结构研究入口。hook=None、blank和`>64`均为原生无回调
+    快路。聚焦52项、compileall、patch正反检查和`git diff --check`通过。
 
 ## 停止条件
 
@@ -110,6 +122,11 @@ DMA stall。完整审计、缺陷清单和分阶段方案见
   48/48、output、physical与tier qualification有效。连续物理prefix为37,440，GPU-local/external为
   33,696/3,744，吞吐3,185.88 tok/s；62次custom、421个backed victim、0个unbacked victim，预测
   union gain 312但实际低于LRU 304 tokens，证明当前unique-count代理不足。
+- pre-forward demotion Fast authority为
+  `/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-preforward-26597d7`，commit `26597d7`、
+  dirty=false；48/48、output、physical与tier qualification有效。7个actual demotion没有改变总连续
+  prefix：仍为37,744，GPU-local/external仍为35,744/2,000；吞吐3,191.94 tok/s，比LRU低0.154%，
+  因此按停止条件终止该候选。
 - 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
   selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
   停止该候选，不写阈值微补丁。

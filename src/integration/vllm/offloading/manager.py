@@ -13,7 +13,6 @@ from typing import Any
 import numpy as np
 
 from vllm.v1.kv_offload.base import (
-    GPULoadStoreSpec,
     LoadStoreSpec,
     OffloadKey,
     PrepareStoreOutput,
@@ -26,7 +25,6 @@ from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
-from vllm.v1.kv_offload.cpu.manager import CPULoadStoreSpec
 
 from src.saver.engine.tier_exchange import (
     TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
@@ -38,7 +36,6 @@ from src.saver.engine.tier_exchange import (
 
 from .policy import (
     SAVERAdvisoryCachePolicy,
-    SAVERGPUAPCHook,
     SAVERPolicyCoordinator,
 )
 from .metrics import OffloadMetrics
@@ -90,21 +87,6 @@ class _PromotionJobToken:
     tier: Any
     consumers: set[str] = field(default_factory=set)
     flight_generation: int = 0
-
-
-@dataclass(frozen=True)
-class _PreparedGPUDemotion:
-    key: OffloadKey
-    gpu_block_id: int
-    cpu_block_id: int
-    req_context: ReqContext
-
-
-@dataclass(frozen=True)
-class _PreforwardStoreBatch:
-    keys: tuple[OffloadKey, ...]
-    req_context: ReqContext
-    transfer_spec: tuple[Any, Any]
 
 
 def _key_id(key: OffloadKey) -> str:
@@ -399,23 +381,21 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             requested_backing_blocks=requested_backing_blocks,
             cpu_pressure=cpu_pressure,
         )
-        self._recent_store_blocks = sum(
-            self._policy.get(key) is None
-            and decisions.get(key) is not None
-            and decisions[key].backing_tier is not None
-            for key in key_list
-        )
-        self._backing_burst_ewma = max(
-            self._backing_burst_ewma * 0.75,
-            self._recent_store_blocks * 0.5,
-        )
         if tier_exchange_plan is not None:
-            return self._prepare_tier_exchange_store(
+            result = self._prepare_tier_exchange_store(
                 plan=tier_exchange_plan,
                 key_list=key_list,
                 req_context=req_context,
             )
-        return self._prepare_cpu_store(key_list, req_context)
+        else:
+            result = self._prepare_cpu_store(key_list, req_context)
+        if result is not None and result.keys_to_store:
+            self._recent_store_blocks = len(result.keys_to_store)
+            self._backing_burst_ewma = max(
+                self._backing_burst_ewma * 0.75,
+                self._recent_store_blocks * 0.5,
+            )
+        return result
 
     def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
         super().touch(keys, req_context)
@@ -434,6 +414,17 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._coordinator.finish_request(req_context.req_id)
         super().on_request_finished(req_context)
 
+    def finish_request_policy(
+        self,
+        req_id: str,
+        *,
+        commit_allowed: bool,
+    ) -> None:
+        self._coordinator.finish_request(
+            req_id,
+            commit_allowed=commit_allowed,
+        )
+
     def reset_cache(self) -> None:
         super().reset_cache()
         if not isinstance(self._policy, SAVERAdvisoryCachePolicy):
@@ -451,7 +442,6 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             math.ceil(burst),
             max(proportional, math.ceil(self._num_blocks * 0.25)),
         )
-        self._backing_burst_ewma = burst * 0.875
         return max(proportional, capped_burst)
 
     @property
@@ -473,51 +463,6 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         cpu_pressure = 1.0 - self._get_num_free_blocks() / max(1, self._num_blocks)
         self._coordinator.update_cpu_pressure(cpu_pressure)
         return self._prepare_cpu_store(keys, req_context)
-
-    def prepare_gpu_demotion(
-        self,
-        key: OffloadKey,
-        req_context: ReqContext,
-    ) -> PrepareStoreOutput | None:
-        if self._policy.get(key) is not None:
-            return None
-        victim_keys: tuple[OffloadKey, ...] = ()
-        if self._get_num_free_blocks() == 0:
-            victim = next(
-                (
-                    resident_key
-                    for resident_key, block in islice(
-                        self._policy.blocks.items(),
-                        _TIER_EXCHANGE_CANDIDATE_WINDOW_BLOCKS,
-                    )
-                    if block.is_ready
-                    and block.ref_cnt == 0
-                    and self._coordinator.ssd_is_ready(resident_key)
-                ),
-                None,
-            )
-            if victim is None:
-                return None
-            victim_keys = (victim,)
-        plan = (
-            TierExchangePlan(
-                accepted_keys=(key,),
-                rejected_keys=(),
-                victim_keys=victim_keys,
-                demote_pending_keys=(),
-                accepted_group_count=1,
-                drop_incoming_group_count=0,
-                drop_resident_group_count=0,
-                demote_applied_group_count=len(victim_keys),
-                demote_pending_group_count=0,
-            )
-            if victim_keys
-            else None
-        )
-        result = self._prepare_cpu_store((key,), req_context, plan=plan)
-        if result is None or tuple(result.keys_to_store) != (key,):
-            return None
-        return result
 
     def deferred_backing_candidates(
         self,
@@ -632,12 +577,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
-        self._gpu_apc_hook = (
-            SAVERGPUAPCHook(coordinator, self)
-            if coordinator.policy_mode == "chain"
-            and coordinator.expected_kv_groups == 1
-            else None
-        )
         self._promotion_stall_timeout_ns = max(
             1, int(float(promotion_stall_timeout_s) * 1_000_000_000)
         )
@@ -679,75 +618,17 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_pressure_best_deficit = 0
         self._backing_context = ReqContext("__saver_deferred_backing__")
         self._backing_defer_reason: str | None = None
-        self._gpu_demotion_batch: list[_PreparedGPUDemotion] = []
 
-    def get_gpu_apc_hook(self) -> SAVERGPUAPCHook | None:
-        return self._gpu_apc_hook
-
-    def prepare_gpu_demotion(
+    def finish_request_policy(
         self,
-        gpu_block_id: int,
-        key: OffloadKey,
-        request_id: str,
-    ) -> _PreparedGPUDemotion | None:
-        if not self._coordinator.lower_tier_is_absent(key):
-            return None
-        req_context = ReqContext(request_id)
-        result = self.primary_tier.prepare_gpu_demotion(key, req_context)
-        if result is None:
-            return None
-        return _PreparedGPUDemotion(
-            key=key,
-            gpu_block_id=int(gpu_block_id),
-            cpu_block_id=int(result.store_spec.block_ids[0]),
-            req_context=req_context,
-        )
-
-    def close_gpu_demotions(
-        self,
-        prepared: Collection[_PreparedGPUDemotion],
-        applied: Collection[tuple[int, OffloadKey]],
-    ) -> int:
-        applied_set = {(int(block_id), key) for block_id, key in applied}
-        accepted = []
-        for plan in prepared:
-            if (plan.gpu_block_id, plan.key) in applied_set:
-                accepted.append(plan)
-            else:
-                self.primary_tier.complete_store(
-                    (plan.key,), plan.req_context, False
-                )
-        self._gpu_demotion_batch.extend(accepted)
-        return len(accepted)
-
-    def take_gpu_demotion_batch(self) -> _PreforwardStoreBatch | None:
-        if not self._gpu_demotion_batch:
-            return None
-        plans = tuple(self._gpu_demotion_batch)
-        self._gpu_demotion_batch.clear()
-        keys = tuple(plan.key for plan in plans)
-        return _PreforwardStoreBatch(
-            keys=keys,
-            req_context=ReqContext("__saver_gpu_demotion__"),
-            transfer_spec=(
-                GPULoadStoreSpec(
-                    [plan.gpu_block_id for plan in plans],
-                    group_sizes=[len(plans)],
-                    block_indices=[0],
-                ),
-                CPULoadStoreSpec([plan.cpu_block_id for plan in plans]),
-            ),
-        )
-
-    def complete_gpu_demotion(
-        self,
-        keys: Collection[OffloadKey],
-        success: bool,
+        req_id: str,
+        *,
+        commit_allowed: bool,
     ) -> None:
-        req_context = ReqContext("__saver_gpu_demotion__")
-        self.complete_store(keys, req_context, success)
-        if success:
-            self._coordinator.request_urgent_backing(keys)
+        self.primary_tier.finish_request_policy(
+            req_id,
+            commit_allowed=commit_allowed,
+        )
 
     def record_cache_geometry(self, gpu_blocks: int) -> None:
         expected_groups = int(self._coordinator.expected_kv_groups)
@@ -1630,6 +1511,29 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 active_promotions=len(promotion_plans),
             )
             return
+        pressure = self.primary_tier.cpu_pressure()
+        urgent = self._coordinator.urgent_backing_keys()
+        if pressure <= self._backing_low_watermark:
+            self._backing_pressure_active = False
+            self._backing_pressure_credit_blocks = 0
+            self._backing_pressure_initial_deficit = 0
+            self._backing_pressure_best_deficit = 0
+            if not urgent:
+                return
+        elif (
+            not urgent
+            and pressure < self._backing_high_watermark
+            and not self._backing_pressure_active
+        ):
+            return
+        active_requests = self._coordinator.active_request_count()
+        if not urgent and active_requests > self._backing_max_active_requests:
+            self._record_backing_deferred(
+                "foreground_request_budget",
+                active_requests=active_requests,
+                limit=self._backing_max_active_requests,
+            )
+            return
         tier_stats = [
             tier.stats() if hasattr(tier, "stats") else {}
             for tier in self.secondary_tiers
@@ -1656,27 +1560,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 limit=self._backing_max_inflight_jobs,
             )
             return
-        pressure = self.primary_tier.cpu_pressure()
-        urgent = self._coordinator.urgent_backing_keys()
-        active_requests = self._coordinator.active_request_count()
-        if not urgent and active_requests > self._backing_max_active_requests:
-            self._record_backing_deferred(
-                "foreground_request_budget",
-                active_requests=active_requests,
-                limit=self._backing_max_active_requests,
-            )
-            return
         entered_pressure_episode = (
             pressure >= self._backing_high_watermark
             and not self._backing_pressure_active
         )
         if pressure >= self._backing_high_watermark:
             self._backing_pressure_active = True
-        elif pressure <= self._backing_low_watermark:
-            self._backing_pressure_active = False
-            self._backing_pressure_credit_blocks = 0
-            self._backing_pressure_initial_deficit = 0
-            self._backing_pressure_best_deficit = 0
         resident, inflight = self._coordinator.backing_reserve_counts()
         target = self.primary_tier.backing_reserve_target(
             self._backing_reserve_ratio

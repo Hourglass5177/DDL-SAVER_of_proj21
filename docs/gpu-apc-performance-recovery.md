@@ -373,6 +373,37 @@ actual applied闭合后申请CPU槽；CPU满时只精确融资oldest-64内ready�
 dry-run和`git diff --check`通过。剩余非阻断成本是CPU满且一次降级`k`块时最多`O(k*64)`的短扫描；
 真实DMA预计占主导，先由唯一Fast的decision wall和吞吐决定是否值得批量化，当前不预先扩写状态机。
 
+commit `26597d7` 的唯一原生Fast已经证伪该动作候选。运行在同一Qwen3-4B、48请求、3 RPS、
+GPU/CPU/SSD=160/192/224 blocks边界，48/48成功，输出、物理来源和tier pressure资格均有效。
+115次decision中4次触发pre-forward demotion，共复制7个actual native victim；但连续物理prefix仍为
+`37,744/40,912`，GPU-local/external仍为`35,744/2,000`，与LRU逐项相同。total-token throughput为
+`3,191.94 tok/s`，比LRU `3,196.85`低约`0.154%`，decision P95为`705.25 us`。这证明同步复制路径
+真实执行且没有破坏正确性，但总external仍与LRU同为2,000 tokens，7个抢救位置均未形成后续额外
+连续external reuse；TTFT P95也从LRU的`95.62 ms`升至`113.65 ms`，新增DMA/selector成本未由命中
+收益覆盖。按预设条件停止，不重复、不扫rate/seed/capacity/阈值，也不为此候选批量化CPU扫描。
+
+### Fast后退役与阶段G收尾
+
+失败动作没有留在production。`chain`不再绑定SAVER GPU hook，GPU admission与victim恢复vLLM原生
+语义；preforward metadata、同步DMA、负job completion、CPU槽融资、SAVER GPU consumer、第二套GPU
+chain engine及专用测试均已删除。锁定版vLLM只保留默认休眠的通用APC admission/access/victim插桩，
+下一轮若有新的keep/demote/drop结构可复用该插入点；当前hook为`None`时在任何window/list构造前走
+原生快路，blank与大于64 blocks的allocation也不回调。
+
+同时关闭阶段G中已确认的正确性与热路径漏洞：
+
+- connector只计算一次terminal disposition；clean finish才提交CPU chain并增加finished owner，abort
+  清理请求状态并丢弃事务，GPU退役后不再有两套terminal状态。
+- deferred backing不再读取deferred模式恒为`None`的`decision.backing_tier`，而是按真实
+  `PrepareStoreOutput.keys_to_store`更新burst EWMA；reserve target成为纯读，衰减只发生在真实store
+  事件。
+- promotion检查后先读O(1) CPU pressure与urgent集合；low/mid idle和foreground request超预算均在
+  tier stats、job list和全coordinator reserve scan之前返回。urgent与真实高压episode语义不变。
+
+本地受影响聚焦回归52项通过，compileall、patch对pristine/installed的正反检查和`git diff --check`
+通过。该收尾不触及CPU/SSD allocator、tier exchange、完整块发布、CRC32、promotion或物理指标，按
+修改面不再重复Qwen模型Fast；性能基线直接继承已经闭合的hook-off authority。
+
 ### 阶段H：Candidate与比赛目标
 
 Fast通过后才：

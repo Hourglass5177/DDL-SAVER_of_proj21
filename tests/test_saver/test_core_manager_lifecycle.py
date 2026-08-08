@@ -10,6 +10,7 @@ import pytest
 from vllm.v1.kv_offload.base import PrepareStoreOutput, ReqContext
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.tiering.base import JobResult
+from vllm.v1.request import RequestStatus
 
 import src.integration.vllm.offloading.manager as offloading_manager
 from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
@@ -246,6 +247,129 @@ def test_connector_sets_gpu_prefix_base_before_native_lookup():
     request = SimpleNamespace(request_id="base-owner")
 
     assert connector.get_num_new_matched_tokens(request, 96) == (64, True)
+
+
+def test_connector_passes_terminal_disposition_to_cpu_policy():
+    calls = []
+    manager = SimpleNamespace(
+        finish_request_policy=lambda req_id, *, commit_allowed: calls.append(
+            (req_id, commit_allowed)
+        )
+    )
+    connector = object.__new__(SAVEROffloadingConnector)
+    connector.connector_scheduler = SimpleNamespace(manager=manager)
+
+    connector._finish_policy(
+        SimpleNamespace(
+            request_id="clean",
+            status=RequestStatus.FINISHED_STOPPED,
+        )
+    )
+    connector._finish_policy(
+        SimpleNamespace(
+            request_id="abort",
+            status=RequestStatus.FINISHED_ABORTED,
+        )
+    )
+
+    assert calls == [
+        ("clean", True),
+        ("abort", False),
+    ]
+
+
+def test_connector_records_geometry_and_disables_production_gpu_hook():
+    calls = []
+    connector = object.__new__(SAVEROffloadingConnector)
+    connector.connector_scheduler = SimpleNamespace(
+        manager=SimpleNamespace(
+            record_cache_geometry=lambda blocks: calls.append(
+                ("geometry", blocks)
+            )
+        )
+    )
+    pool = SimpleNamespace(
+        num_gpu_blocks=727,
+        set_gpu_apc_hook=lambda hook: calls.append(("hook", hook)),
+    )
+
+    connector.bind_gpu_block_pool(pool)
+
+    assert calls == [("geometry", 727), ("hook", None)]
+
+
+@pytest.mark.parametrize(
+    ("pressure", "pressure_active"),
+    ((0.1, True), (0.6, False)),
+)
+def test_deferred_backing_idle_path_skips_tier_and_reserve_scans(
+    pressure,
+    pressure_active,
+):
+    def unexpected_call(*_args, **_kwargs):
+        pytest.fail("idle deferred backing scanned cold state")
+
+    primary = object.__new__(offloading_manager.SAVERPrimaryTierOffloadingManager)
+    primary.cpu_pressure = lambda: pressure
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager._backing_mode = "deferred"
+    manager.secondary_tiers = [SimpleNamespace(stats=unexpected_call)]
+    manager.primary_tier = primary
+    manager._promotion_plans = {}
+    manager._coordinator = SimpleNamespace(
+        urgent_backing_keys=lambda: (),
+        active_request_count=unexpected_call,
+        backing_reserve_counts=unexpected_call,
+    )
+    manager._backing_low_watermark = 0.2
+    manager._backing_high_watermark = 0.8
+    manager._backing_pressure_active = pressure_active
+    manager._backing_pressure_credit_blocks = 5
+    manager._backing_pressure_initial_deficit = 5
+    manager._backing_pressure_best_deficit = 4
+
+    manager._submit_deferred_backing()
+
+    if pressure <= manager._backing_low_watermark:
+        assert not manager._backing_pressure_active
+        assert manager._backing_pressure_credit_blocks == 0
+        assert manager._backing_pressure_initial_deficit == 0
+        assert manager._backing_pressure_best_deficit == 0
+
+
+def test_deferred_backing_foreground_budget_skips_tier_stats():
+    def unexpected_call(*_args, **_kwargs):
+        pytest.fail("foreground request budget read tier state")
+
+    primary = object.__new__(offloading_manager.SAVERPrimaryTierOffloadingManager)
+    primary.cpu_pressure = lambda: 0.9
+    manager = object.__new__(SAVERTieringOffloadingManager)
+    manager._backing_mode = "deferred"
+    manager.secondary_tiers = [SimpleNamespace(stats=unexpected_call)]
+    manager.primary_tier = primary
+    manager._promotion_plans = {}
+    manager._coordinator = SimpleNamespace(
+        urgent_backing_keys=lambda: (),
+        active_request_count=lambda: 2,
+        backing_reserve_counts=unexpected_call,
+    )
+    manager._backing_low_watermark = 0.2
+    manager._backing_high_watermark = 0.8
+    manager._backing_max_active_requests = 1
+    manager._backing_pressure_active = False
+    deferred = []
+    manager._record_backing_deferred = lambda reason, **fields: deferred.append(
+        (reason, fields)
+    )
+
+    manager._submit_deferred_backing()
+
+    assert deferred == [
+        (
+            "foreground_request_budget",
+            {"active_requests": 2, "limit": 1},
+        )
+    ]
 
 
 def test_complete_prefix_reserves_loads_pins_and_releases():

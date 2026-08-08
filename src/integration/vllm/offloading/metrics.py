@@ -63,7 +63,6 @@ _GPU_APC_FUNNEL_FIELDS = {
     "gpu_apc_native_victim_applied": (
         "selected_blocks",
         "applied_blocks",
-        "demoted_blocks",
         "committed_groups",
     ),
 }
