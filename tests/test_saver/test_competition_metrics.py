@@ -1,10 +1,18 @@
 from argparse import Namespace
 import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from experiments.run_competition_metrics import _run_ab, build_native_command
+from experiments.run_competition_metrics import (
+    _build_scorecard,
+    _run_ab,
+    build_native_command,
+    run_native,
+    validate_capacity_contract,
+)
 from src.runtime.competition_metrics import (
     BoundaryResult,
     FROZEN_E2E_SLO_S,
@@ -46,10 +54,12 @@ def test_slo_goodput_uses_successful_requests_within_both_latency_limits() -> No
     result = {
         "requests": {"duration_s": 2.0, "failed": 0, "total_token_throughput": 99.0},
         "output_comparison": {"all_match": True},
+        "output_qualification": {"required": True, "valid": True},
+        "physical_prefix_reuse": {"valid": True},
     }
     rows = [
-        {"success": True, "ttft_s": 0.1, "e2e_s": 0.5},
-        {"success": True, "ttft_s": 0.2, "e2e_s": 0.7},
+        {"success": True, "slo_ttft_s": 0.1, "slo_e2e_s": 0.5},
+        {"success": True, "slo_ttft_s": 0.2, "slo_e2e_s": 0.7},
     ]
     assessment = evaluate_slo(
         result,
@@ -61,7 +71,7 @@ def test_slo_goodput_uses_successful_requests_within_both_latency_limits() -> No
     assert assessment["passed"]
     assert assessment["request_goodput"] == 1.0
 
-    rows[1]["ttft_s"] = 0.4
+    rows[1]["slo_ttft_s"] = 0.4
     assessment = evaluate_slo(
         result,
         rows,
@@ -80,6 +90,7 @@ def test_scorecard_reports_native_ab_and_boundary_factors() -> None:
                 "request_throughput": request,
                 "total_token_throughput": tokens,
                 "failed": 0,
+                "slo_observations_complete": True,
             },
             "physical_prefix_reuse": {
                 "valid": True,
@@ -90,7 +101,8 @@ def test_scorecard_reports_native_ab_and_boundary_factors() -> None:
                 "passed": True,
                 "request_goodput": request,
             },
-            "output_comparison": {"all_match": policy == "chain"},
+                "output_comparison": {"all_match": policy == "chain"},
+                "output_qualification": {"required": True, "valid": True},
         }
 
     fixed = fixed_point_summary(
@@ -125,6 +137,7 @@ def test_fixed_summary_reports_frozen_slo_latency_dispatch_and_gpu_hooks() -> No
                 "request_throughput": 1.0,
                 "total_token_throughput": 100.0,
                 "failed": 0,
+                "slo_observations_complete": True,
             },
             "physical_prefix_reuse": {
                 "valid": True,
@@ -154,12 +167,12 @@ def test_fixed_summary_reports_frozen_slo_latency_dispatch_and_gpu_hooks() -> No
         }
 
     lru_rows = [
-        {"success": True, "ttft_s": 0.1, "e2e_s": 0.2, "dispatch_lag_ms": 1.0},
-        {"success": True, "ttft_s": 0.2, "e2e_s": 0.3, "dispatch_lag_ms": 2.0},
+        {"success": True, "ttft_s": 0.1, "e2e_s": 0.2, "slo_ttft_s": 0.1, "slo_e2e_s": 0.2, "dispatch_lag_ms": 1.0},
+        {"success": True, "ttft_s": 0.2, "e2e_s": 0.3, "slo_ttft_s": 0.2, "slo_e2e_s": 0.3, "dispatch_lag_ms": 2.0},
     ]
     chain_rows = [
-        {"success": True, "ttft_s": 0.2, "e2e_s": 0.3, "dispatch_lag_ms": 3.0},
-        {"success": True, "ttft_s": 0.3, "e2e_s": 0.4, "dispatch_lag_ms": 4.0},
+        {"success": True, "ttft_s": 0.2, "e2e_s": 0.3, "slo_ttft_s": 0.2, "slo_e2e_s": 0.3, "dispatch_lag_ms": 3.0},
+        {"success": True, "ttft_s": 0.3, "e2e_s": 0.4, "slo_ttft_s": 0.3, "slo_e2e_s": 0.4, "dispatch_lag_ms": 4.0},
     ]
 
     summary = fixed_point_summary(
@@ -192,10 +205,11 @@ def test_capacity_point_requires_output_physical_goodput_and_chain_throughput() 
         },
         "physical_prefix_reuse": {"valid": True, "continuous_reuse_rate": 0.60},
         "output_comparison": {"all_match": None},
+        "output_qualification": {"required": True, "valid": True},
     }
     rows = [
-        {"success": True, "ttft_s": 0.1, "e2e_s": 0.2, "dispatch_lag_ms": 1.0},
-        {"success": True, "ttft_s": 0.1, "e2e_s": 0.2, "dispatch_lag_ms": 1.0},
+        {"success": True, "ttft_s": 0.1, "e2e_s": 0.2, "slo_ttft_s": 0.1, "slo_e2e_s": 0.2, "dispatch_lag_ms": 1.0},
+        {"success": True, "ttft_s": 0.1, "e2e_s": 0.2, "slo_ttft_s": 0.1, "slo_e2e_s": 0.2, "dispatch_lag_ms": 1.0},
     ]
     chain = {
         **lru,
@@ -231,7 +245,33 @@ def test_capacity_point_requires_output_physical_goodput_and_chain_throughput() 
         offered_rps=1.0,
         lru_reference=lru,
     )
-    assert assessment["checks"]["data_plane_fallback_zero"] is False
+    assert assessment["checks"]["data_plane_fallback_non_regression"] is False
+
+
+def test_fixed_point_fails_when_prefix_improves_but_throughput_regresses() -> None:
+    def result(throughput: float, reused: int, *, reference: bool) -> dict:
+        return {
+            "requests": {
+                "request_throughput": throughput,
+                "total_token_throughput": throughput * 100,
+                "failed": 0,
+                "slo_observations_complete": True,
+            },
+            "physical_prefix_reuse": {
+                "valid": True,
+                "continuous_reused_tokens": reused,
+                "continuous_reuse_rate": reused / 1000,
+            },
+            "output_comparison": {"all_match": reference},
+        }
+
+    summary = fixed_point_summary(
+        result(3.0, 100, reference=False),
+        result(2.9, 120, reference=True),
+    )
+    assert summary["prefix_strictly_improved"] is True
+    assert summary["performance_non_regression"] is False
+    assert summary["passed"] is False
 
 
 def test_native_command_preserves_single_runner_and_same_resources() -> None:
@@ -267,6 +307,7 @@ def test_ab_can_inherit_closed_lru_directory(tmp_path, monkeypatch) -> None:
                 "request_throughput": 1.0,
                 "total_token_throughput": throughput,
                 "failed": 0,
+                "slo_observations_complete": True,
             },
             "physical_prefix_reuse": {
                 "valid": True,
@@ -274,10 +315,11 @@ def test_ab_can_inherit_closed_lru_directory(tmp_path, monkeypatch) -> None:
                 "continuous_reuse_rate": reused / 200,
             },
             "output_comparison": {"all_match": policy == "chain"},
+            "output_qualification": {"required": True, "valid": True},
         }
 
     rows = [
-        {"success": True, "ttft_s": 0.1, "e2e_s": 0.2, "dispatch_lag_ms": 1.0}
+        {"success": True, "ttft_s": 0.1, "e2e_s": 0.2, "slo_ttft_s": 0.1, "slo_e2e_s": 0.2, "dispatch_lag_ms": 1.0}
     ]
     lru_dir = tmp_path / "closed-lru"
     lru_dir.mkdir()
@@ -310,3 +352,145 @@ def test_ab_can_inherit_closed_lru_directory(tmp_path, monkeypatch) -> None:
     assert len(calls) == 1
     assert calls[0]["policy"] == "chain"
     assert calls[0]["reference_result"] == lru_dir
+
+
+def test_unconfirmed_boundary_cannot_publish_extension_factor() -> None:
+    scorecard = build_competition_scorecard(
+        capacity={
+            "lru": BoundaryResult(10, 11, True, ()),
+            "chain": BoundaryResult(15, 16, False, ()),
+        }
+    )
+    assert scorecard["effective_context_extension_factor"] is None
+
+
+def test_capacity_trace_requires_explicit_single_variable_contract(tmp_path) -> None:
+    trace = tmp_path / "requests.jsonl"
+    trace.write_text("", encoding="utf-8")
+    (tmp_path / "manifest.json").write_text("{}\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="single-variable"):
+        validate_capacity_contract(trace, 10)
+
+    (tmp_path / "manifest.json").write_text(
+        '{"capacity_experiment":{"schema_version":"saver.capacity-single-variable.v1",'
+        '"variable":"working_set_prefixes","value":10,"invariant_id":"fixed-shape"}}\n',
+        encoding="utf-8",
+    )
+    assert validate_capacity_contract(trace, 10) == "fixed-shape"
+
+
+def test_failed_native_subprocess_cannot_reuse_stale_result(tmp_path, monkeypatch) -> None:
+    output = tmp_path / "old"
+    output.mkdir()
+    for name in ("result.json", "requests.jsonl"):
+        path = output / name
+        path.write_text("{}\n", encoding="utf-8")
+        os.utime(path, ns=(1, 1))
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.subprocess.run",
+        lambda *_args, **_kwargs: SimpleNamespace(returncode=1),
+    )
+    args = Namespace(
+        model_path=Path("model"),
+        manifest=None,
+        gpu_blocks=727,
+        cpu_gb=1.0,
+        ssd_gb=2.0,
+        port=8000,
+        native_arg=[],
+    )
+    with pytest.raises(RuntimeError, match="exited 1"):
+        run_native(
+            args,
+            policy="lru",
+            trace=Path("trace.jsonl"),
+            output_dir=output,
+        )
+
+
+def test_scorecard_rejects_pre_audit_capacity_artifact(tmp_path) -> None:
+    old = tmp_path / "old-capacity.json"
+    old.write_text(
+        json.dumps(
+            {
+                "capacity": {
+                    "lru": {"max_passing": 10, "first_failing": 11, "confirmed": True, "records": []},
+                    "chain": {"max_passing": 15, "first_failing": 16, "confirmed": True, "records": []},
+                }
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    report = _build_scorecard(
+        Namespace(
+            fixed_result=None,
+            capacity_result=old,
+            throughput_result=None,
+            output_dir=tmp_path / "scorecard",
+        )
+    )
+    assert report["effective_context_extension_factor"] is None
+    assert report["legacy_evidence_rejected"]["capacity"] is True
+
+
+def test_fixed_point_uses_role_score_phases_fallback_and_tier() -> None:
+    def result(tokens: int, rate: float, fallback: int, tier: bool) -> dict:
+        return {
+            "requests": {
+                "request_throughput": 3.0,
+                "total_token_throughput": 100.0,
+                "failed": 0,
+                "slo_observations_complete": True,
+            },
+            "physical_prefix_reuse": {
+                "valid": True,
+                "continuous_reused_tokens": tokens,
+                "continuous_reuse_rate": rate,
+                "by_phase": {
+                    "recall": {
+                        "continuous_reused_tokens": tokens,
+                        "continuous_reuse_rate": rate,
+                    }
+                },
+            },
+            "request_performance": {"passed": True, "request_goodput": 3.0},
+            "output_qualification": {"required": True, "valid": True},
+            "saver": {"event_counts": {"promotion_fallback": fallback}},
+            "tier_pressure_qualification": {"valid": tier},
+        }
+
+    summary = fixed_point_summary(
+        result(100, 0.5, 1, True),
+        result(120, 0.6, 2, True),
+        role="adaptability",
+        score_phases=("recall",),
+    )
+    assert summary["prefix_strictly_improved"] is True
+    assert summary["fallback_non_regression"] is False
+    assert summary["passed"] is False
+
+    guardrail = fixed_point_summary(
+        result(100, 0.5, 1, True),
+        result(100, 0.5, 1, True),
+        role="guardrail",
+        score_phases=("recall",),
+    )
+    assert guardrail["prefix_requirement_met"] is True
+    assert guardrail["passed"] is True
+
+    missing_output_probe = result(100, 0.5, 0, True)
+    del missing_output_probe["output_qualification"]
+    assert fixed_point_summary(
+        missing_output_probe,
+        result(120, 0.6, 0, True),
+        score_phases=("recall",),
+    )["passed"] is False
+
+    tier_failure = fixed_point_summary(
+        result(100, 0.5, 0, True),
+        result(120, 0.6, 0, False),
+        score_phases=("recall",),
+    )
+    assert tier_failure["tier_qualified"] is False
+    assert tier_failure["passed"] is False

@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from src.runtime.prefix_reuse_metrics import build_physical_prefix_reuse
 
 
+def resolve_canonical_request_id(
+    request_id: str, canonical_ids: set[str]
+) -> str | None:
+    """Resolve the OpenAI server request id back to one canonical request."""
+    if request_id in canonical_ids:
+        return request_id
+    value = request_id.removeprefix("cmpl-")
+    if value in canonical_ids:
+        return value
+    matches = [item for item in canonical_ids if value.startswith(f"{item}-0-")]
+    if not matches:
+        return None
+    longest = max(len(item) for item in matches)
+    best = [item for item in matches if len(item) == longest]
+    return best[0] if len(best) == 1 else None
+
+
 def _request_index(request_id: str, index: dict[str, int]) -> int | None:
-    if request_id in index:
-        return index[request_id]
-    match = re.fullmatch(r"cmpl-(.+?)(?:-0-[0-9a-fA-F]{8})?", request_id)
-    return index.get(match.group(1)) if match else None
+    resolved = resolve_canonical_request_id(request_id, set(index))
+    return index.get(resolved) if resolved is not None else None
 
 
 def _unavailable(reason: str) -> dict[str, Any]:
@@ -27,6 +41,7 @@ def _unavailable(reason: str) -> dict[str, Any]:
         "continuous_reuse_rate": None,
         "ordinary_reused_tokens": None,
         "ordinary_reuse_rate": None,
+        "by_phase": {},
         "per_request": [],
     }
 
@@ -46,44 +61,101 @@ def build_native_physical_prefix_reuse(
         for values in (cached, errors, input_lens, output_lens)
     ):
         return _unavailable("native_result_arrays_do_not_align")
+    if any(
+        isinstance(value, bool) or not isinstance(value, int) or value < 0
+        for value in cached
+    ):
+        return _unavailable("cached_tokens_detail_invalid")
 
     index = {str(row["request_id"]): offset for offset, row in enumerate(requests)}
-    attribution = saver.get("external_gpu_loads", {})
-    if attribution.get("available") is True and attribution.get("valid") is not True:
+    attribution = saver.get("external_gpu_loads")
+    if not isinstance(attribution, dict):
+        return _unavailable("external_gpu_load_telemetry_missing")
+    if attribution.get("valid") is not True:
         reasons = attribution.get("invalid_reasons") or ["external_gpu_loads_invalid"]
         return _unavailable(str(reasons[0]))
     signatures = attribution.get("completed_request_signatures", [])
     if not isinstance(signatures, list):
         return _unavailable("completed_request_signatures_invalid")
 
-    completions = []
-    external_tokens: dict[int, int] = {}
-    expected_groups = 1
+    signatures_by_offset: dict[int, list[dict[str, Any]]] = {}
     for signature in signatures:
         if not isinstance(signature, dict):
             return _unavailable("completed_request_signature_invalid")
-        offset = _request_index(str(signature.get("request_id") or ""), index)
+        native_request_id = str(signature.get("request_id") or "")
+        if native_request_id.removeprefix("cmpl-").startswith("probe-"):
+            continue
+        offset = _request_index(native_request_id, index)
         if offset is None:
             return _unavailable("completed_request_signature_unmatched")
         block_tokens = int(signature.get("block_tokens", 0) or 0)
         groups = int(signature.get("expected_kv_groups", 0) or 0)
         sources = signature.get("key_sources")
-        if block_tokens <= 0 or groups <= 0 or not isinstance(sources, list):
+        if block_tokens <= 0 or groups <= 0 or not isinstance(sources, list) or not sources:
             return _unavailable("completed_request_geometry_invalid")
+        if not all(
+            isinstance(item, dict)
+            and isinstance(item.get("logical_position"), int)
+            and not isinstance(item.get("logical_position"), bool)
+            and isinstance(item.get("group_index"), int)
+            and not isinstance(item.get("group_index"), bool)
+            and item.get("source") in {"cpu_primary", "ssd_promotion"}
+            for item in sources
+        ):
+            return _unavailable("completed_request_source_invalid")
         positions = {int(item["logical_position"]) for item in sources}
         if len(sources) != len(positions) * groups:
             return _unavailable("incomplete_external_kv_group")
-        expected_groups = groups
-        total = len(positions) * block_tokens
+        signatures_by_offset.setdefault(offset, []).append(signature)
+
+    completions = []
+    external_tokens: dict[int, int] = {}
+    expected_groups_by_offset: dict[int, int] = {}
+    for offset, grouped_signatures in signatures_by_offset.items():
+        request = requests[offset]
+        request_block_tokens = int(request["block_tokens"])
+        geometries = {
+            (int(item["block_tokens"]), int(item["expected_kv_groups"]))
+            for item in grouped_signatures
+        }
+        if len(geometries) != 1:
+            return _unavailable("external_request_geometry_mismatch")
+        block_tokens, groups = next(iter(geometries))
+        if block_tokens != request_block_tokens:
+            return _unavailable("external_trace_block_size_mismatch")
+        total_external_blocks = sum(
+            len({int(source["logical_position"]) for source in item["key_sources"]})
+            for item in grouped_signatures
+        )
         api_cached = int(cached[offset] or 0)
+        if api_cached < 0 or api_cached % block_tokens:
+            return _unavailable("api_cached_tokens_geometry_invalid")
+        total = total_external_blocks * block_tokens
         if total > api_cached:
             return _unavailable("external_tokens_exceed_cached_tokens")
-        position_offset = (
-            (api_cached - total) // block_tokens
-            if signature.get("position_scope") == "load_batch_only"
-            else 0
-        )
+        merged_pairs: list[dict[str, Any]] = []
+        occupied: set[tuple[int, int]] = set()
+        for signature in grouped_signatures:
+            if signature.get("position_scope") != "full_prefix":
+                return _unavailable("external_logical_position_unavailable")
+            sources = list(signature["key_sources"])
+            source_positions = sorted({int(item["logical_position"]) for item in sources})
+            for item in sources:
+                position = int(item["logical_position"])
+                pair_identity = (position, int(item["group_index"]))
+                if pair_identity in occupied:
+                    return _unavailable("duplicate_external_key_position")
+                occupied.add(pair_identity)
+                merged_pairs.append(
+                    {
+                        "key_id": str(item["key_id"]),
+                        "logical_position": position,
+                        "group_index": int(item["group_index"]),
+                        "source": str(item["source"]),
+                    }
+                )
         external_tokens[offset] = total
+        expected_groups_by_offset[offset] = groups
         completions.append(
             {
                 "request_id": str(requests[offset]["request_id"]),
@@ -91,39 +163,40 @@ def build_native_physical_prefix_reuse(
                 "payload_complete": True,
                 "gpu_load_completed": True,
                 "expected_kv_groups": groups,
-                "key_position_pairs": [
-                    {
-                        "key_id": str(item["key_id"]),
-                        "logical_position": int(item["logical_position"])
-                        + position_offset,
-                        "group_index": int(item["group_index"]),
-                        "source": str(item["source"]),
-                    }
-                    for item in sources
-                ],
+                "key_position_pairs": merged_pairs,
             }
         )
 
-    metric_requests = [
-        {
-            "request_id": str(request["request_id"]),
-            "block_tokens": int(request["block_tokens"]),
-            "eligible_tokens": int(request["prompt_tokens"]),
-            "gpu_local_prefix_tokens": int(cached[offset] or 0)
-            - external_tokens.get(offset, 0),
-            "expected_kv_groups": expected_groups,
-            "output_correct": (
-                not errors[offset]
-                and int(input_lens[offset]) == int(request["prompt_tokens"])
-                and int(output_lens[offset]) == int(request["output_tokens"])
-            ),
-        }
-        for offset, request in enumerate(requests)
-    ]
+    metric_requests = []
+    for offset, request in enumerate(requests):
+        block_tokens = int(request["block_tokens"])
+        eligible = int(request.get("eligible_reuse_tokens", -1))
+        if eligible < 0:
+            return _unavailable("eligible_reuse_tokens_missing")
+        eligible = eligible // block_tokens * block_tokens
+        api_cached = int(cached[offset] or 0)
+        if api_cached > eligible:
+            return _unavailable("api_cached_tokens_exceed_eligible_lcp")
+        metric_requests.append(
+            {
+                "request_id": str(request["request_id"]),
+                "block_tokens": block_tokens,
+                "eligible_tokens": eligible,
+                "gpu_local_prefix_tokens": api_cached
+                - external_tokens.get(offset, 0),
+                "expected_kv_groups": expected_groups_by_offset.get(offset, 1),
+                "output_correct": (
+                    not errors[offset]
+                    and int(input_lens[offset]) == int(request["prompt_tokens"])
+                    and int(output_lens[offset]) == int(request["output_tokens"])
+                ),
+                "phase": str(request.get("phase") or "unknown"),
+            }
+        )
     return build_physical_prefix_reuse(
         requests=metric_requests,
         completions=completions,
     )
 
 
-__all__ = ["build_native_physical_prefix_reuse"]
+__all__ = ["build_native_physical_prefix_reuse", "resolve_canonical_request_id"]

@@ -9,9 +9,11 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 
 from src.integration.vllm.offloading.policy import (
     PolicySignals,
+    SAVERAdvisoryCachePolicy,
     SAVERGPUAPCHook,
     SAVERPolicyCoordinator,
     Tier,
@@ -32,20 +34,23 @@ def _activate_ghost_evidence(coordinator: SAVERPolicyCoordinator) -> None:
     coordinator.begin_request(request_id)
     generation = coordinator._chain_generations[request_id]
     content = coordinator.content_id(_key(250))
-    evicted = b"gpu-apc-evicted"
+    evicted = tuple(
+        f"gpu-apc-evicted-{group}".encode()
+        for group in range(coordinator.expected_kv_groups)
+    )
     engine.stage_access(generation, content, 0, coordinator.expected_kv_groups)
     group = ChainSurvivalEvictionGroup(
         content,
-        (evicted,),
-        1,
+        evicted,
         coordinator.expected_kv_groups,
-        (0,),
+        coordinator.expected_kv_groups,
+        tuple(range(coordinator.expected_kv_groups)),
     )
     assert engine.close_eviction_decision(
         generation,
         (group,),
-        (evicted,),
-        selected_physical_keys=(evicted,),
+        evicted,
+        selected_physical_keys=evicted,
     ) == 1
     assert engine.complete_access(generation, content, reused=False) is True
     assert engine.finish_chain(generation, commit_allowed=True) is True
@@ -191,6 +196,129 @@ def test_gpu_apc_falls_back_when_required_units_exceed_64_window() -> None:
 
     coordinator.begin_request("oversized-owner")
     assert hook.select_victims("oversized-owner", candidates, 65) is None
+
+
+def test_gpu_apc_prioritizes_ready_tiers_before_unbacked_blocks() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        expected_kv_groups=1,
+    )
+    _activate_ghost_evidence(coordinator)
+    hook = SAVERGPUAPCHook(coordinator)
+    unbacked, ssd_ready, cpu_ready = (_key(140), _key(141), _key(142))
+    coordinator.observe_ssd_resident(ssd_ready)
+    coordinator.mark_cpu_resident(cpu_ready, True)
+    coordinator.begin_request("tier-owner")
+
+    selected = hook.select_victims(
+        "tier-owner",
+        ((0, unbacked), (1, ssd_ready), (2, cpu_ready)),
+        2,
+    )
+
+    assert selected is not None
+    plan, handles = selected
+    assert handles == (2, 1)
+    assert plan.selected_backing_classes == ("cpu_ready", "ssd_ready")
+
+
+def test_cpu_eviction_removes_ready_block_ownership() -> None:
+    coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="chain")
+    key = _key(143)
+    coordinator.track_cpu_block(key, SimpleNamespace(is_ready=True))
+
+    coordinator.record_eviction(key)
+
+    assert key not in coordinator._cpu_blocks
+    assert coordinator.cpu_is_ready(key) is False
+
+
+def test_gpu_apc_requires_a_complete_ready_kv_group() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        expected_kv_groups=2,
+    )
+    _activate_ghost_evidence(coordinator)
+    hook = SAVERGPUAPCHook(coordinator)
+    unbacked = (_key(150, 0), _key(150, 1))
+    cpu_ready = (_key(151, 0), _key(151, 1))
+    incomplete = _key(152, 0)
+    for key in (*cpu_ready, incomplete):
+        coordinator.mark_cpu_resident(key, True)
+    coordinator.begin_request("group-owner")
+
+    selected = hook.select_victims(
+        "group-owner",
+        (
+            (0, unbacked[0]),
+            (1, unbacked[1]),
+            (2, incomplete),
+            (3, cpu_ready[0]),
+            (4, cpu_ready[1]),
+        ),
+        2,
+    )
+
+    assert selected is not None
+    plan, handles = selected
+    assert handles == (3, 4)
+    assert plan.selected_backing_classes == ("cpu_ready", "cpu_ready")
+
+
+def test_gpu_apc_does_not_treat_pending_cpu_or_ssd_as_ready() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        expected_kv_groups=1,
+    )
+    policy = SAVERAdvisoryCachePolicy(4, coordinator)
+    cpu_pending, ssd_pending = _key(153), _key(154)
+    block = BlockStatus(0)
+    policy.insert(cpu_pending, block)
+    coordinator.mark_ssd_pending(ssd_pending)
+
+    assert coordinator.gpu_backing_class((cpu_pending,)) == "unbacked"
+    assert coordinator.gpu_backing_class((ssd_pending,)) == "unbacked"
+
+    block.ref_cnt = 0
+    assert coordinator.gpu_backing_class((cpu_pending,)) == "cpu_ready"
+
+
+def test_gpu_apc_victim_records_absolute_logical_positions() -> None:
+    class RecordingMetrics:
+        def __init__(self) -> None:
+            self.events = []
+
+        def record(self, event, **fields):
+            self.events.append((event, fields))
+
+    metrics = RecordingMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        metrics=metrics,
+        expected_kv_groups=1,
+    )
+    hook = SAVERGPUAPCHook(coordinator)
+    key = _key(155)
+    assert hook.admit("position-owner", ((7, key),)) == (True,)
+    hook.close_admission("position-owner", (key,), ())
+    coordinator.mark_cpu_resident(key, True)
+
+    selected = hook.select_victims("position-owner", ((3, key),), 1)
+
+    assert selected is not None
+    event, fields = metrics.events[-1]
+    assert event == "gpu_apc_victim_decision"
+    assert fields["request_id"] == "position-owner"
+    assert fields["selected_logical_positions"] == (7,)
+    assert fields["position_basis"] == "absolute_prefix_block_index"
+    assert fields["cpu_ready_selected_blocks"] == 1
 
 
 def test_gpu_apc_feedback_requires_exact_selected_to_applied_closure() -> None:

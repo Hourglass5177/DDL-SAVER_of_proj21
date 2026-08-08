@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
-WORKLOAD_SUITE_SCHEMA_VERSION = "saver.policy-workload-suite.v1"
-WORKLOAD_CANONICAL_SCHEMA_VERSION = "saver.policy-workload-canonical.v1"
+WORKLOAD_SUITE_SCHEMA_VERSION = "saver.policy-workload-suite.v2"
+WORKLOAD_CANONICAL_SCHEMA_VERSION = "saver.policy-workload-canonical.v2"
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,14 @@ class RequestSpec:
     tenant_id: str = "shared"
     namespace: str = "model-a"
     model_route: str = "model-a"
+    parent_request_id: str | None = None
+    depends_on_request_id: str | None = None
+
+
+@dataclass(frozen=True)
+class CapacityExperimentSpec:
+    value: int
+    invariant_id: str = "fixed-12-roots-5-phases-v1"
 
 
 @dataclass(frozen=True)
@@ -38,6 +46,14 @@ class ResourcePoolSpec:
     pool_id: str
     capacity_bytes: int
     shared_namespaces: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class TierCapacitySpec:
+    gpu_blocks: int
+    cpu_blocks: int
+    ssd_blocks: int
+    expected_zone_by_phase: tuple[tuple[str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -49,6 +65,12 @@ class WorkloadPointSpec:
     requests: tuple[RequestSpec, ...]
     resource_pool: ResourcePoolSpec
     description: str
+    tier_capacity: TierCapacitySpec | None = None
+    score_phases: tuple[str, ...] = ()
+    output_probe: bool = False
+    output_probe_request_id: str | None = None
+    output_probe_expected_source: str | None = None
+    capacity_experiment: CapacityExperimentSpec | None = None
 
     def node_map(self) -> dict[str, ContentNode]:
         return {node.content_id: node for node in self.nodes}
@@ -97,6 +119,24 @@ class WorkloadPointSpec:
         namespaces = set(self.resource_pool.shared_namespaces)
         if not namespaces:
             raise ValueError("resource pool must name its shared namespaces")
+        if self.tier_capacity is not None:
+            capacities = (
+                self.tier_capacity.gpu_blocks,
+                self.tier_capacity.cpu_blocks,
+                self.tier_capacity.ssd_blocks,
+            )
+            if any(capacity <= 0 for capacity in capacities):
+                raise ValueError("nominal tier capacities must be positive")
+            if sum(capacities) != self.resource_pool.capacity_bytes:
+                raise ValueError("tier capacities must sum to the resource pool")
+            phases = {request.phase for request in self.requests}
+            expected = dict(self.tier_capacity.expected_zone_by_phase)
+            if set(expected) != phases or len(expected) != len(
+                self.tier_capacity.expected_zone_by_phase
+            ):
+                raise ValueError("tier pressure phases need one expected zone each")
+            if not set(expected.values()).issubset({"gpu", "cpu", "ssd"}):
+                raise ValueError("tier pressure zone must be gpu, cpu, or ssd")
         block_bytes_by_namespace: dict[str, int] = {}
         for node in self.nodes:
             if not node.content_id or node.block_count <= 0 or node.block_bytes <= 0:
@@ -112,6 +152,7 @@ class WorkloadPointSpec:
                 parent_path = self.content_path(node.parent_id)
                 if parent_path[-1].namespace != node.namespace:
                     raise ValueError("content parent and child must share a namespace")
+        requests_by_id: dict[str, RequestSpec] = {}
         for request in self.requests:
             path = self.content_path(request.leaf_id)
             if request.suffix_blocks <= 0 or request.output_tokens <= 0:
@@ -120,3 +161,30 @@ class WorkloadPointSpec:
                 raise ValueError("request namespace is outside the resource pool")
             if any(node.namespace != request.namespace for node in path):
                 raise ValueError("request namespace disagrees with its content path")
+            if request.parent_request_id is not None:
+                parent_request = requests_by_id.get(request.parent_request_id)
+                if parent_request is None:
+                    raise ValueError("request parent must precede its child")
+                leaf = path[-1]
+                if leaf.parent_id != parent_request.leaf_id:
+                    raise ValueError(
+                        "request parent must match the content parent lineage"
+                    )
+                if parent_request.namespace != request.namespace:
+                    raise ValueError("request parent and child must share a namespace")
+            dependency_id = (
+                request.depends_on_request_id or request.parent_request_id
+            )
+            if dependency_id is not None and dependency_id not in requests_by_id:
+                raise ValueError("request dependency must precede the request")
+            requests_by_id[request.request_id] = request
+        phases = {request.phase for request in self.requests}
+        if not set(self.score_phases).issubset(phases):
+            raise ValueError("score phases must name workload phases")
+        if self.output_probe_request_id not in {None, *request_ids}:
+            raise ValueError("output probe target must name a workload request")
+        if self.capacity_experiment is not None:
+            if self.capacity_experiment.value <= 0:
+                raise ValueError("capacity experiment value must be positive")
+            if not self.capacity_experiment.invariant_id:
+                raise ValueError("capacity experiment invariant must be named")

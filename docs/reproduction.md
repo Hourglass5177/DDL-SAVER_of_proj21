@@ -25,7 +25,7 @@ python -m pip install -e .
 
 ```bash
 python -m experiments.workload_generation \
-  --point multi-tenant-abrupt-recall \
+  --point conversation-growing-recall \
   --format canonical \
   --model-path /path/to/Qwen3-4B \
   --request-rate 3 \
@@ -37,7 +37,7 @@ python -m experiments.workload_generation \
 ```bash
 python -m src.runtime.native_runner \
   --model-path /path/to/Qwen3-4B \
-  --trace /path/to/workload/multi-tenant-abrupt-recall/requests.jsonl \
+  --trace /path/to/workload/conversation-growing-recall/requests.jsonl \
   --policy lru \
   --cpu-gb 1 \
   --ssd-gb 0 \
@@ -48,6 +48,27 @@ python -m src.runtime.native_runner \
 只改变 `--policy chain` 运行候选。A/B 必须共用模型、trace、arrival、GPU blocks、CPU/SSD
 容量、采样和输出长度。代表性输出逐请求直接比较；物理 prefix 必须来自 GPU-local 或实际完成的
 CPU/SSD→GPU load。
+
+普通点 manifest 的`design_capacity_blocks`是场景设计值，不声称由 runner 执行；正式运行以完整
+argv、run contract 和原生`cache_geometry`为准。`tier-growing-recall`例外：其 manifest 明确要求
+160 GPU / 192 CPU / 224 SSD logical blocks，任一不一致均为不合格。
+
+`model-a`默认路由到基础模型。`agent-model-switch`的`model-b`必须是真实 LoRA，不能用两个别名
+伪造模型切换：
+
+```bash
+python -m src.runtime.native_runner \
+  --model-path /path/to/Qwen3-4B \
+  --trace /path/to/workload/agent-model-switch/requests.jsonl \
+  --policy chain --output-dir /path/to/model-switch \
+  --model-route model-b=model-b \
+  --server-arg=--enable-lora \
+  --server-arg=--lora-modules \
+  --server-arg=model-b=/path/to/compatible-lora
+```
+
+旧 workload bundle 没有 parent completion、phase barrier 和独立 root block 隔离，必须重新物化。
+当前冻结 capacity 结论；不要给普通 fixed-point manifest 手工补 capacity contract。
 
 ## 本地检查
 

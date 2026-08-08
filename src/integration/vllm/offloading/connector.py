@@ -18,6 +18,9 @@ class SAVEROffloadingConnector(OffloadingConnector):
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         assert self.connector_scheduler is not None
+        self.connector_scheduler.manager.record_cache_geometry(
+            gpu_block_pool.num_gpu_blocks
+        )
         gpu_block_pool.set_gpu_apc_hook(
             self.connector_scheduler.manager.get_gpu_apc_hook()
         )

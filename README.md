@@ -27,7 +27,11 @@ canonical workload -> native runner -> vLLM
 
 锁定的 vLLM 0.23.0 GPU APC victim/admission hook 已实现。首轮固定点证明 CPU second-touch frontier
 不能直接充当 GPU admission；当前修复把 GPU 完整块 admission 与 CPU staging 解耦，chain 只控制
-真实 victim。最新验证状态见[当前状态](docs/current-status.md)。
+真实 victim。CPU→SSD staging 与 second-touch exchange 已有原生物理行为记录，但旧固定点因
+workload、phase barrier 和指标口径问题已冻结性能结论。当前 canonical suite 有十个互补点，覆盖
+tier 增长压力、conversation 暂停恢复、agent 分支、稳定/冷热、渐进 drift、长文档 RAG、突发
+多租户 recall 和真实 base/LoRA 模型切换。最新验证状态与重新运行 A/B 的限制见
+[当前状态](docs/current-status.md)。
 
 ## 快速开始
 

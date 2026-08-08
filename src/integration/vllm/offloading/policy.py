@@ -70,6 +70,7 @@ class _SignalState:
     access_count: int = 0
     reuse_count: int = 0
     last_access_step: int = 0
+    logical_position_known: bool = False
     request_positions: dict[str, int] = field(default_factory=dict)
     active_requests: set[str] = field(default_factory=set)
     finished_owners: int = 0
@@ -91,6 +92,9 @@ class _GPUAPCEvictionPlan:
     generation: int | None
     selected_keys: tuple[OffloadKey, ...]
     selected_groups: tuple[ChainSurvivalEvictionGroup, ...]
+    selected_backing_classes: tuple[str, ...] = ()
+    selected_logical_positions: tuple[int | None, ...] = ()
+    request_id: str | None = None
 
 
 class SAVERPolicyCoordinator:
@@ -155,6 +159,7 @@ class SAVERPolicyCoordinator:
             else None
         )
         self._states: OrderedDict[OffloadKey, _SignalState] = OrderedDict()
+        self._cpu_blocks: dict[OffloadKey, BlockStatus] = {}
         self._keys_by_text: dict[str, OffloadKey] = {}
         self._keys_by_content: dict[bytes, set[OffloadKey]] = {}
         self._request_keys: dict[str, set[OffloadKey]] = {}
@@ -226,6 +231,7 @@ class SAVERPolicyCoordinator:
             if victim is None:
                 return
             self._states.pop(victim)
+            self._cpu_blocks.pop(victim, None)
             self._keys_by_text.pop(self._key_text(victim), None)
             content = self.content_id(victim)
             keys = self._keys_by_content.get(content)
@@ -294,6 +300,7 @@ class SAVERPolicyCoordinator:
             state = self._state(key)
             state.token_start = position * block_tokens
             state.token_count = block_tokens
+            state.logical_position_known = True
             state.request_positions.setdefault(req_id, position)
             state.active_requests.add(req_id)
             request_keys.add(key)
@@ -329,6 +336,7 @@ class SAVERPolicyCoordinator:
             state = self._state(key)
             state.token_start = int(position) * self.block_tokens
             state.token_count = self.block_tokens
+            state.logical_position_known = True
             state.request_positions.setdefault(req_id, int(position))
             state.active_requests.add(req_id)
             request_keys.add(key)
@@ -730,10 +738,67 @@ class SAVERPolicyCoordinator:
         )
         return resident, inflight
 
+    def track_cpu_block(self, key: OffloadKey, block: BlockStatus) -> None:
+        self._cpu_blocks[key] = block
+        self._state(key).cpu_resident = True
+
     def mark_cpu_resident(self, key: OffloadKey, resident: bool) -> None:
         self._state(key).cpu_resident = bool(resident)
         if not resident:
+            self._cpu_blocks.pop(key, None)
             self._urgent_backing.pop(key, None)
+
+    def cpu_is_ready(self, key: OffloadKey) -> bool:
+        state = self._states.get(key)
+        if state is None or not state.cpu_resident:
+            return False
+        block = self._cpu_blocks.get(key)
+        return block is None or block.is_ready
+
+    def gpu_backing_class(self, keys: Sequence[OffloadKey]) -> str:
+        if keys and all(self.cpu_is_ready(key) for key in keys):
+            return "cpu_ready"
+        if keys and all(
+            (state := self._states.get(key)) is not None and state.ssd_resident
+            for key in keys
+        ):
+            return "ssd_ready"
+        return "unbacked"
+
+    def gpu_candidate_backing_classes(
+        self, candidates: Sequence[tuple[int, OffloadKey]]
+    ) -> tuple[str, ...]:
+        grouped: OrderedDict[bytes, list[tuple[int, OffloadKey, int]]] = (
+            OrderedDict()
+        )
+        for handle, key in candidates[:CHAIN_SURVIVAL_CANDIDATE_WINDOW]:
+            grouped.setdefault(self.content_id(key), []).append(
+                (int(handle), key, int(get_offload_group_idx(key)))
+            )
+        classes: dict[int, str] = {}
+        expected_groups = set(range(self.expected_kv_groups))
+        for entries in grouped.values():
+            keys = tuple(key for _handle, key, _group in entries)
+            complete = (
+                len(entries) == self.expected_kv_groups
+                and {group for _handle, _key, group in entries}
+                == expected_groups
+            )
+            backing_class = (
+                self.gpu_backing_class(keys) if complete else "incomplete"
+            )
+            for handle, _key, _group in entries:
+                classes[handle] = backing_class
+        return tuple(
+            classes.get(int(handle), "outside_window")
+            for handle, _key in candidates
+        )
+
+    def logical_block_position(self, key: OffloadKey) -> int | None:
+        state = self._states.get(key)
+        if state is None or not state.logical_position_known:
+            return None
+        return state.token_start // self.block_tokens
 
     def mark_gpu_resident(self, key: OffloadKey, resident: bool) -> None:
         self._state(key).gpu_resident = bool(resident)
@@ -843,26 +908,6 @@ class SAVERPolicyCoordinator:
     ) -> tuple[_GPUAPCEvictionPlan | None, tuple[int, ...], str]:
         if self.gpu_eviction_engine is None:
             return None, (), "gpu_apc_native_lru"
-        grouped: OrderedDict[
-            bytes, tuple[list[int], list[OffloadKey], list[int]]
-        ] = OrderedDict()
-        for handle, key in candidates:
-            handles, keys, groups = grouped.setdefault(
-                self.content_id(key), ([], [], [])
-            )
-            handles.append(int(handle))
-            keys.append(key)
-            groups.append(int(get_offload_group_idx(key)))
-        projected = tuple(
-            ChainSurvivalCandidate(
-                content,
-                tuple(handles),
-                len(handles),
-                self.expected_kv_groups,
-                tuple(groups),
-            )
-            for content, (handles, _keys, groups) in grouped.items()
-        )
         generation = (
             self._chain_generations.get(signals.request_id)
             if signals.request_id is not None
@@ -870,39 +915,136 @@ class SAVERPolicyCoordinator:
         )
         if generation is None:
             return None, (), "gpu_apc_missing_request_owner_native_lru"
-        decision = self.gpu_eviction_engine.select_victims(
-            projected,
-            signals.required_units,
-            pressure=signals.pressure,
-            generation=generation,
+
+        grouped: OrderedDict[
+            bytes, tuple[list[int], list[OffloadKey], list[int]]
+        ] = OrderedDict()
+        for handle, key in candidates[:CHAIN_SURVIVAL_CANDIDATE_WINDOW]:
+            handles, keys, groups = grouped.setdefault(
+                self.content_id(key), ([], [], [])
+            )
+            handles.append(int(handle))
+            keys.append(key)
+            groups.append(int(get_offload_group_idx(key)))
+
+        projected = tuple(
+            (
+                ChainSurvivalCandidate(
+                    content,
+                    tuple(handles),
+                    len(handles),
+                    self.expected_kv_groups,
+                    tuple(groups),
+                ),
+                tuple(keys),
+                tuple(groups),
+                self.gpu_backing_class(keys),
+            )
+            for content, (handles, keys, groups) in grouped.items()
         )
-        if decision.lru_fallback:
-            return None, (), decision.reason
-        selected_handles = tuple(int(handle) for handle in decision.physical_keys)
-        if len(selected_handles) != signals.required_units:
+        complete = tuple(item for item in projected if item[0].complete)
+        required = int(signals.required_units)
+        if sum(item[0].release_units for item in complete) < required:
+            return None, (), "gpu_apc_incomplete_group_window_native_lru"
+
+        selected: list[
+            tuple[
+                ChainSurvivalCandidate,
+                tuple[OffloadKey, ...],
+                tuple[int, ...],
+                str,
+            ]
+        ] = []
+        ranking_reasons: list[str] = []
+        remaining = required
+        for backing_class in ("cpu_ready", "ssd_ready", "unbacked"):
+            class_candidates = tuple(
+                item for item in complete if item[3] == backing_class
+            )
+            if not class_candidates:
+                continue
+            available = sum(item[0].release_units for item in class_candidates)
+            if available <= remaining:
+                selected.extend(class_candidates)
+                remaining -= available
+                ranking_reasons.append(f"{backing_class}_all")
+                if remaining == 0:
+                    break
+                continue
+
+            decision = self.gpu_eviction_engine.select_victims(
+                tuple(item[0] for item in class_candidates),
+                remaining,
+                pressure=signals.pressure,
+                generation=generation,
+            )
+            if decision.lru_fallback:
+                released = 0
+                chosen = []
+                for item in class_candidates:
+                    chosen.append(item)
+                    released += item[0].release_units
+                    if released >= remaining:
+                        break
+                ranking_reasons.append(
+                    f"{backing_class}_lru_{decision.reason}"
+                )
+            else:
+                by_content = {
+                    item[0].logical_content_id: item for item in class_candidates
+                }
+                chosen = [
+                    by_content[content]
+                    for content in decision.logical_content_ids
+                ]
+                released = sum(item[0].release_units for item in chosen)
+                ranking_reasons.append(f"{backing_class}_chain")
+            if released != remaining:
+                return None, (), "gpu_apc_incomplete_group_selection_native_lru"
+            selected.extend(chosen)
+            remaining = 0
+            break
+
+        if remaining:
+            return None, (), "gpu_apc_incomplete_group_selection_native_lru"
+
+        selected_handles = tuple(
+            int(handle)
+            for candidate, _keys, _groups, _backing_class in selected
+            for handle in candidate.physical_keys
+        )
+        if len(selected_handles) != required:
             return None, (), "gpu_apc_incomplete_selection"
         key_by_handle = {int(handle): key for handle, key in candidates}
         selected_keys = tuple(key_by_handle[handle] for handle in selected_handles)
-        selected_contents = set(decision.logical_content_ids)
         selected_groups = tuple(
             ChainSurvivalEvictionGroup(
-                content,
-                tuple(keys),
-                len(keys),
+                candidate.logical_content_id,
+                keys,
+                candidate.release_units,
                 self.expected_kv_groups,
-                tuple(groups),
+                groups,
             )
-            for content, (_handles, keys, groups) in grouped.items()
-            if content in selected_contents
+            for candidate, keys, groups, _backing_class in selected
+        )
+        selected_backing_classes = tuple(
+            backing_class
+            for candidate, _keys, _groups, backing_class in selected
+            for _handle in candidate.physical_keys
         )
         return (
             _GPUAPCEvictionPlan(
-                generation,
-                selected_keys,
-                selected_groups,
+                generation=generation,
+                selected_keys=selected_keys,
+                selected_groups=selected_groups,
+                selected_backing_classes=selected_backing_classes,
+                selected_logical_positions=tuple(
+                    self.logical_block_position(key) for key in selected_keys
+                ),
+                request_id=signals.request_id,
             ),
             selected_handles,
-            decision.reason,
+            "gpu_apc_tiered_" + "_then_".join(ranking_reasons),
         )
 
     def close_gpu_eviction(
@@ -948,6 +1090,7 @@ class SAVERPolicyCoordinator:
                 self._chain_generations.get(req_id),
                 selected_keys,
                 groups,
+                request_id=req_id,
             ),
             applied,
         )
@@ -1003,11 +1146,11 @@ class SAVERPolicyCoordinator:
         return committed
 
     def record_eviction(self, key: OffloadKey) -> None:
-        state = self._state(key)
-        state.cpu_resident = False
+        self.mark_cpu_resident(key, False)
 
     def reset(self) -> None:
         self._states.clear()
+        self._cpu_blocks.clear()
         self._keys_by_text.clear()
         self._keys_by_content.clear()
         self._request_keys.clear()
@@ -1107,6 +1250,9 @@ class SAVERGPUAPCHook:
         policy_candidates = tuple(
             (int(handle), self._key(key)) for handle, key in candidates
         )
+        candidate_classes = self.coordinator.gpu_candidate_backing_classes(
+            policy_candidates
+        )
         plan, handles, reason = self.coordinator.select_gpu_eviction(
             policy_candidates,
             PolicySignals(Tier.GPU, 1.0, int(required), request_id),
@@ -1120,8 +1266,32 @@ class SAVERGPUAPCHook:
                 candidate_blocks=len(policy_candidates),
                 selected_blocks=len(handles),
                 required_blocks=int(required),
-                lru_fallback=plan is None,
+                lru_fallback=plan is None or "_lru_" in reason,
                 reason=reason,
+                request_id=request_id,
+                cpu_ready_candidate_blocks=candidate_classes.count("cpu_ready"),
+                ssd_ready_candidate_blocks=candidate_classes.count("ssd_ready"),
+                unbacked_candidate_blocks=candidate_classes.count("unbacked"),
+                incomplete_candidate_blocks=candidate_classes.count("incomplete"),
+                cpu_ready_selected_blocks=(
+                    0
+                    if plan is None
+                    else plan.selected_backing_classes.count("cpu_ready")
+                ),
+                ssd_ready_selected_blocks=(
+                    0
+                    if plan is None
+                    else plan.selected_backing_classes.count("ssd_ready")
+                ),
+                unbacked_selected_blocks=(
+                    0
+                    if plan is None
+                    else plan.selected_backing_classes.count("unbacked")
+                ),
+                selected_logical_positions=(
+                    [] if plan is None else plan.selected_logical_positions
+                ),
+                position_basis="absolute_prefix_block_index",
             )
         if plan is None:
             return None
@@ -1165,10 +1335,15 @@ class SAVERGPUAPCHook:
         plan: _GPUAPCEvictionPlan = token  # type: ignore[assignment]
         applied_keys = tuple(self._key(key) for key in applied)
         committed = self.coordinator.close_gpu_eviction(plan, applied_keys)
-        demoted = 0
-        for key in applied_keys:
-            state = self.coordinator.snapshot(key)
-            demoted += int(state.cpu_resident or state.ssd_resident)
+        backing_by_key = dict(
+            zip(plan.selected_keys, plan.selected_backing_classes)
+        )
+        applied_classes = tuple(
+            backing_by_key.get(key, "unbacked") for key in applied_keys
+        )
+        cpu_ready = applied_classes.count("cpu_ready")
+        ssd_ready = applied_classes.count("ssd_ready")
+        unbacked = applied_classes.count("unbacked")
         if self.coordinator.metrics is not None:
             self.coordinator.metrics.record(
                 "gpu_apc_victim_applied",
@@ -1176,9 +1351,13 @@ class SAVERGPUAPCHook:
                 blocks=len(applied_keys),
                 selected_blocks=len(plan.selected_keys),
                 applied_blocks=len(applied_keys),
-                demoted_blocks=demoted,
-                dropped_blocks=len(applied_keys) - demoted,
+                demoted_blocks=cpu_ready + ssd_ready,
+                dropped_blocks=unbacked,
+                cpu_ready_blocks=cpu_ready,
+                ssd_ready_blocks=ssd_ready,
+                unbacked_blocks=unbacked,
                 committed_groups=committed,
+                request_id=plan.request_id,
             )
 
 
@@ -1216,7 +1395,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
 
     def insert(self, key: OffloadKey, block: BlockStatus) -> None:
         self.blocks[key] = block
-        self.coordinator.mark_cpu_resident(key, True)
+        self.coordinator.track_cpu_block(key, block)
 
     def remove(self, key: OffloadKey) -> None:
         del self.blocks[key]

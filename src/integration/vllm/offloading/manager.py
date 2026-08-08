@@ -610,6 +610,27 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
     def get_gpu_apc_hook(self) -> SAVERGPUAPCHook | None:
         return self._gpu_apc_hook
 
+    def record_cache_geometry(self, gpu_blocks: int) -> None:
+        expected_groups = int(self._coordinator.expected_kv_groups)
+        cpu_physical_blocks = int(self.primary_tier.capacity_blocks)
+        secondary_stats = [tier.stats() for tier in self.secondary_tiers]
+        ssd_physical_blocks = sum(
+            int(stats["capacity_blocks"]) for stats in secondary_stats
+        )
+        self._saver_metrics.record(
+            "cache_geometry",
+            success=True,
+            block_tokens=self._saver_hash_block_size,
+            expected_kv_groups=expected_groups,
+            gpu_logical_blocks=int(gpu_blocks),
+            cpu_logical_blocks=cpu_physical_blocks // expected_groups,
+            ssd_logical_blocks=ssd_physical_blocks // expected_groups,
+            cpu_physical_key_blocks=cpu_physical_blocks,
+            ssd_physical_key_blocks=ssd_physical_blocks,
+            cpu_bytes=cpu_physical_blocks * self._backing_block_bytes,
+            ssd_bytes=sum(int(stats["capacity_bytes"]) for stats in secondary_stats),
+        )
+
     def _next_flight_generation(self) -> int:
         """Return a manager-local generation for one physical promotion flight.
 
@@ -1398,10 +1419,24 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         req_context: ReqContext,
         success: bool = True,
     ) -> None:
+        key_list = list(keys)
         if self._backing_mode == "eager" or not self.secondary_tiers:
-            super().complete_store(keys, req_context, success)
+            super().complete_store(key_list, req_context, success)
         else:
-            self.primary_tier.complete_store(keys, req_context, success)
+            self.primary_tier.complete_store(key_list, req_context, success)
+        if self.secondary_tiers:
+            key_ids = [_key_id(key) for key in key_list]
+            self._saver_metrics.record(
+                "cpu_store_complete",
+                request_id=req_context.req_id,
+                success=success,
+                attempted_blocks=len(key_ids),
+                completed_blocks=len(key_ids) if success else 0,
+                blocks=len(key_ids) if success else 0,
+                attempted_key_ids=key_ids,
+                completed_key_ids=key_ids if success else [],
+                expected_kv_groups=int(self._coordinator.expected_kv_groups),
+            )
 
 
     def _submit_deferred_backing(self) -> None:

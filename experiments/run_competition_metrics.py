@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 from typing import Any
 
 
@@ -48,6 +49,27 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     )
 
 
+def validate_capacity_contract(trace: Path, value: int) -> str:
+    manifest = _read_json(trace.with_name("manifest.json"))
+    contract = manifest.get("capacity_experiment")
+    if (
+        not isinstance(contract, dict)
+        or contract.get("schema_version") != "saver.capacity-single-variable.v1"
+        or contract.get("variable")
+        not in {
+            "working_set_prefixes",
+            "working_set_blocks",
+            "reusable_working_set_blocks",
+            "blocks_per_root",
+        }
+        or int(contract.get("value", -1)) != value
+        or not isinstance(contract.get("invariant_id"), str)
+        or not contract["invariant_id"]
+    ):
+        raise RuntimeError("capacity trace lacks a single-variable capacity contract")
+    return str(contract["invariant_id"])
+
+
 def build_native_command(
     args: argparse.Namespace,
     *,
@@ -84,6 +106,8 @@ def build_native_command(
         command.extend(["--request-rate", str(request_rate)])
     if reference_result is not None:
         command.extend(["--reference-result", str(reference_result)])
+    for route in getattr(args, "model_route", ()):
+        command.extend(["--model-route", route])
     command.extend(args.native_arg)
     return command
 
@@ -105,12 +129,23 @@ def run_native(
         request_rate=request_rate,
         reference_result=reference_result,
     )
+    started_ns = time.time_ns()
     completed = subprocess.run(command, cwd=REPO, check=False)
+    if completed.returncode != 0:
+        raise RuntimeError(f"native runner exited {completed.returncode}")
     result_path = output_dir / "result.json"
-    if not result_path.exists():
-        raise RuntimeError(f"native runner exited {completed.returncode} without result")
+    requests_path = output_dir / "requests.jsonl"
+    if (
+        not result_path.exists()
+        or not requests_path.exists()
+        or result_path.stat().st_mtime_ns < started_ns
+        or requests_path.stat().st_mtime_ns < started_ns
+    ):
+        raise RuntimeError(
+            "native runner completed without fresh artifacts"
+        )
     result = _read_json(result_path)
-    rows = _read_jsonl(output_dir / "requests.jsonl")
+    rows = _read_jsonl(requests_path)
     return result, rows
 
 
@@ -137,9 +172,23 @@ def _run_ab(args: argparse.Namespace) -> dict[str, Any]:
         request_rate=args.request_rate,
         reference_result=lru_dir,
     )
+    if lru.get("run_contract") != chain.get("run_contract"):
+        raise RuntimeError("inherited LRU run contract does not match candidate")
+    manifest_path = getattr(args, "manifest", None) or args.trace.with_name(
+        "manifest.json"
+    )
+    manifest = _read_json(manifest_path) if manifest_path.exists() else {}
     report = {
-        "schema_version": "saver.competition-ab.v1",
-        "fixed_point": fixed_point_summary(lru, chain, lru_rows, chain_rows),
+        "schema_version": "saver.competition-ab.v2",
+        "audit_contract": "saver.native-ab-audited.v2",
+        "fixed_point": fixed_point_summary(
+            lru,
+            chain,
+            lru_rows,
+            chain_rows,
+            role=str(manifest.get("role") or "adaptability"),
+            score_phases=tuple(manifest.get("score_phases") or ()),
+        ),
         "results": {
             "lru": str((lru_dir / "result.json").resolve()),
             "chain": str((chain_dir / "result.json").resolve()),
@@ -152,14 +201,25 @@ def _run_ab(args: argparse.Namespace) -> dict[str, Any]:
 
 def _run_throughput(args: argparse.Namespace) -> dict[str, Any]:
     root = args.output_dir / "throughput"
-    reference: Path | None = None
+    reference_by_rate: dict[float, Path] = {}
     boundaries: dict[str, BoundaryResult[float]] = {}
     evidence: dict[str, list[dict[str, Any]]] = {"lru": [], "chain": []}
     for policy in ("lru", "chain"):
 
         def probe(rate: float, attempt: int) -> tuple[bool, str]:
-            nonlocal reference
             point = root / policy / f"{rate:g}-rps" / f"attempt-{attempt}"
+            rounded_rate = round(rate, 6)
+            reference = reference_by_rate.get(rounded_rate)
+            if policy == "chain" and reference is None:
+                reference = root / "lru-reference" / f"{rate:g}-rps" / f"attempt-{attempt}"
+                run_native(
+                    args,
+                    policy="lru",
+                    trace=args.trace,
+                    output_dir=reference,
+                    request_rate=rate,
+                )
+                reference_by_rate[rounded_rate] = reference
             result, rows = run_native(
                 args,
                 policy=policy,
@@ -168,8 +228,8 @@ def _run_throughput(args: argparse.Namespace) -> dict[str, Any]:
                 request_rate=rate,
                 reference_result=reference if policy == "chain" else None,
             )
-            if policy == "lru" and reference is None:
-                reference = point
+            if policy == "lru":
+                reference_by_rate[rounded_rate] = point
             assessment = evaluate_slo(
                 result,
                 rows,
@@ -196,6 +256,7 @@ def _run_throughput(args: argparse.Namespace) -> dict[str, Any]:
             confirmations=args.confirmations,
         )
     report = build_competition_scorecard(throughput=boundaries)
+    report["same_rate_reference_contract"] = True
     report["evidence"] = evidence
     _write_json(args.output_dir / "throughput.json", report)
     return report
@@ -208,10 +269,17 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
     ] = {}
     boundaries: dict[str, BoundaryResult[int]] = {}
     evidence: dict[str, list[dict[str, Any]]] = {"lru": [], "chain": []}
+    capacity_invariant_id: str | None = None
     for policy in ("lru", "chain"):
 
         def probe(value: int, attempt: int) -> tuple[bool, str]:
+            nonlocal capacity_invariant_id
             trace = Path(str(args.trace).format(value=value))
+            invariant_id = validate_capacity_contract(trace, value)
+            if capacity_invariant_id is None:
+                capacity_invariant_id = invariant_id
+            elif capacity_invariant_id != invariant_id:
+                raise RuntimeError("capacity traces do not share one invariant contract")
             point = root / policy / str(value) / f"attempt-{attempt}"
             if policy == "chain" and value not in reference_by_value:
                 reference_point = root / "lru-reference" / str(value)
@@ -272,6 +340,11 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
             confirmations=args.confirmations,
         )
     report = build_competition_scorecard(capacity=boundaries)
+    report["capacity_contract"] = {
+        "qualified": True,
+        "schema_version": "saver.capacity-single-variable.v1",
+        "invariant_id": capacity_invariant_id,
+    }
     report["evidence"] = evidence
     _write_json(args.output_dir / "capacity.json", report)
     return report
@@ -287,7 +360,12 @@ def _boundary(payload: dict[str, Any]) -> BoundaryResult:
 
 
 def _build_scorecard(args: argparse.Namespace) -> dict[str, Any]:
-    fixed = _read_json(args.fixed_result).get("fixed_point") if args.fixed_result else None
+    fixed_payload = _read_json(args.fixed_result) if args.fixed_result else {}
+    fixed = (
+        fixed_payload.get("fixed_point")
+        if fixed_payload.get("audit_contract") == "saver.native-ab-audited.v2"
+        else None
+    )
     capacity_payload = _read_json(args.capacity_result) if args.capacity_result else {}
     throughput_payload = (
         _read_json(args.throughput_result) if args.throughput_result else {}
@@ -296,13 +374,28 @@ def _build_scorecard(args: argparse.Namespace) -> dict[str, Any]:
         fixed_point=fixed,
         capacity={
             mode: _boundary(value)
-            for mode, value in capacity_payload.get("capacity", {}).items()
+            for mode, value in (
+                capacity_payload.get("capacity", {})
+                if capacity_payload.get("capacity_contract", {}).get("qualified") is True
+                else {}
+            ).items()
         },
         throughput={
             mode: _boundary(value)
-            for mode, value in throughput_payload.get("throughput", {}).items()
+            for mode, value in (
+                throughput_payload.get("throughput", {})
+                if throughput_payload.get("same_rate_reference_contract") is True
+                else {}
+            ).items()
         },
     )
+    report["legacy_evidence_rejected"] = {
+        "fixed_point": bool(fixed_payload) and fixed is None,
+        "capacity": bool(capacity_payload)
+        and capacity_payload.get("capacity_contract", {}).get("qualified") is not True,
+        "throughput": bool(throughput_payload)
+        and throughput_payload.get("same_rate_reference_contract") is not True,
+    }
     _write_json(args.output_dir / "scorecard.json", report)
     return report
 
@@ -317,6 +410,7 @@ def _common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ssd-gb", type=float, default=2.0)
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--native-arg", action="append", default=[])
+    parser.add_argument("--model-route", action="append", default=[])
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -380,6 +474,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in {"throughput", "capacity"}:
         boundaries = report[args.command]
         return 0 if all(value["confirmed"] for value in boundaries.values()) else 1
+    rejected = report.get("legacy_evidence_rejected", {})
+    fixed = report.get("fixed_point")
+    if any(rejected.values()) or (isinstance(fixed, dict) and not fixed.get("passed")):
+        return 1
     return 0
 
 

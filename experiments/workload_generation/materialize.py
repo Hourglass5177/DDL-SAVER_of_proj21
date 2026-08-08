@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Protocol
@@ -41,6 +42,57 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     )
 
 
+def _identity_seed(kind: str, namespace: str, identity: str) -> str:
+    digest = hashlib.sha256(
+        f"{kind}\0{namespace}\0{identity}".encode("utf-8")
+    ).hexdigest()
+    # Put the content-specific discriminator first. The materializer later
+    # verifies that independent roots do not share even one complete KV block.
+    return f"{digest} DDL SAVER {kind} {namespace} {identity}. "
+
+
+def _lcp(left: list[int], right: list[int]) -> int:
+    count = 0
+    for left_token, right_token in zip(left, right):
+        if left_token != right_token:
+            break
+        count += 1
+    return count
+
+
+def _tokenized_footprint(
+    rows: list[dict[str, Any]],
+    tokenizer: TokenizerLike,
+    block_tokens: int,
+) -> dict[str, Any]:
+    """Count complete APC paths without persisting content identities."""
+    seen_paths: set[tuple[str, str, tuple[tuple[int, ...], ...]]] = set()
+    complete_blocks_by_request: dict[str, int] = {}
+    cumulative_by_phase: dict[str, int] = {}
+    for row in rows:
+        token_ids = tokenizer.encode(str(row["prompt"]), add_special_tokens=False)
+        block_count = len(token_ids) // block_tokens
+        complete_blocks_by_request[str(row["request_id"])] = block_count
+        blocks = tuple(
+            tuple(token_ids[offset : offset + block_tokens])
+            for offset in range(0, block_count * block_tokens, block_tokens)
+        )
+        for end in range(1, len(blocks) + 1):
+            seen_paths.add(
+                (
+                    str(row["namespace"]),
+                    str(row["model_route"]),
+                    blocks[:end],
+                )
+            )
+        cumulative_by_phase[str(row["phase"])] = len(seen_paths)
+    return {
+        "basis": "complete_token_blocks",
+        "complete_blocks_by_request": complete_blocks_by_request,
+        "cumulative_unique_blocks_by_phase": cumulative_by_phase,
+    }
+
+
 def materialize_canonical_rows(
     point: WorkloadPointSpec,
     tokenizer: TokenizerLike,
@@ -61,10 +113,11 @@ def materialize_canonical_rows(
             return cached
         path = point.content_path(node.content_id)
         target = sum(item.block_count for item in path) * point.block_tokens
-        seed = (
-            f"DDL SAVER namespace {node.namespace} content {node.content_id}. "
-            "Preserve this deterministic prefix for cache workload evaluation. "
-        )
+        root_id = path[0].content_id
+        seed = _identity_seed("root", node.namespace, root_id)
+        if node.parent_id is not None:
+            seed = _identity_seed("extension", node.namespace, node.content_id)
+        seed += "Preserve this deterministic prefix for cache workload evaluation. "
         if node.parent_id is None:
             result = _fit_text(tokenizer, seed, target)
         else:
@@ -82,9 +135,32 @@ def materialize_canonical_rows(
     rows: list[dict[str, Any]] = []
     token_ids_by_request: list[list[int]] = []
     content_paths_by_request: list[tuple[str, ...]] = []
+    prompts_by_request: dict[str, str] = {}
     seen_validation_groups: set[str] = set()
     for request_index, request in enumerate(point.requests):
-        prefix, prefix_tokens = materialize_node(nodes[request.leaf_id])
+        node = nodes[request.leaf_id]
+        if request.parent_request_id is not None:
+            try:
+                parent_prompt = prompts_by_request[request.parent_request_id]
+            except KeyError as exc:
+                raise ValueError("request parent prompt was not materialized") from exc
+            prefix_target = (
+                sum(item.block_count for item in point.content_path(request.leaf_id))
+                * point.block_tokens
+            )
+            extension_seed = _identity_seed(
+                "frozen-assistant-turn", request.namespace, request.leaf_id
+            )
+            extension, prefix_tokens = _fit_suffix_to_prompt(
+                tokenizer,
+                parent_prompt,
+                extension_seed,
+                prefix_target,
+            )
+            prefix = parent_prompt + extension
+            node_text[node.content_id] = (prefix, prefix_tokens)
+        else:
+            prefix, prefix_tokens = materialize_node(node)
         prompt_target = prefix_tokens + request.suffix_blocks * point.block_tokens
         suffix_seed = (
             f"Request {request.request_id} asks for the next deterministic action. "
@@ -105,7 +181,10 @@ def materialize_canonical_rows(
             node.content_id for node in point.content_path(request.leaf_id)
         )
         for prior_index, prior_ids in enumerate(token_ids_by_request):
-            if rows[prior_index]["namespace"] != request.namespace:
+            if (
+                rows[prior_index]["namespace"] != request.namespace
+                or rows[prior_index]["model_route"] != request.model_route
+            ):
                 continue
             prior_path = content_paths_by_request[prior_index]
             if (
@@ -114,15 +193,13 @@ def materialize_canonical_rows(
                 or prior_path[0] != content_path[0]
             ):
                 continue
-            lcp = 0
-            for left, right in zip(prior_ids, prompt_ids):
-                if left != right:
-                    break
-                lcp += 1
+            lcp = _lcp(prior_ids, prompt_ids)
             if lcp > best_lcp:
                 best_source_index = prior_index
                 best_lcp = lcp
-        validation_group = f"{request.namespace}:{content_path[0]}"
+        validation_group = (
+            f"{request.namespace}:{request.model_route}:{content_path[0]}"
+        )
         first_observation = validation_group not in seen_validation_groups
         seen_validation_groups.add(validation_group)
         rows.append(
@@ -148,10 +225,19 @@ def materialize_canonical_rows(
                 "session_id": request.tenant_id,
                 "model_route": request.model_route,
                 "prefix_group": request.leaf_id,
+                "parent_request_id": request.parent_request_id or "",
+                "depends_on_request_id": (
+                    request.depends_on_request_id
+                    or request.parent_request_id
+                    or ""
+                ),
+                "content_path": list(content_path),
                 "expected_reuse_class": (
                     "shared_prefix" if best_source_index is not None else "cold"
                 ),
-                "eligible_reuse_tokens": best_lcp,
+                "eligible_reuse_tokens": (
+                    best_lcp // point.block_tokens * point.block_tokens
+                ),
                 "reuse_source_request_id": (
                     rows[best_source_index]["request_id"]
                     if best_source_index is not None
@@ -171,6 +257,19 @@ def materialize_canonical_rows(
         )
         token_ids_by_request.append(prompt_ids)
         content_paths_by_request.append(content_path)
+        prompts_by_request[request.request_id] = prompt
+
+    for left_index, left_ids in enumerate(token_ids_by_request):
+        left_root = content_paths_by_request[left_index][0]
+        for right_index in range(left_index):
+            right_root = content_paths_by_request[right_index][0]
+            if left_root == right_root:
+                continue
+            if _lcp(left_ids, token_ids_by_request[right_index]) >= point.block_tokens:
+                raise ValueError(
+                    "independent content roots share a complete prefix block: "
+                    f"{left_root}, {right_root}"
+                )
     return rows
 
 
@@ -183,7 +282,81 @@ def build_canonical_manifest(
 ) -> dict[str, Any]:
     if request_rate <= 0:
         raise ValueError("canonical request rate must be positive")
-    return {
+    phases: list[str] = []
+    for row in rows:
+        phase = str(row["phase"])
+        if not phases or phases[-1] != phase:
+            if phase in phases:
+                raise ValueError("workload phases must be contiguous for barriers")
+            phases.append(phase)
+    trace_payload = "".join(
+        json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows
+    ).encode("utf-8")
+    resource_pool: dict[str, Any] = {
+        "pool_id": point.resource_pool.pool_id,
+        "shared_namespaces": list(point.resource_pool.shared_namespaces),
+    }
+    tokenized_footprint = _tokenized_footprint(rows, tokenizer, point.block_tokens)
+    if point.tier_capacity is not None:
+        tier = point.tier_capacity
+        resource_pool.update(
+            {
+                "nominal_total_tier_blocks": point.resource_pool.capacity_bytes,
+                "enforced_by_runner": True,
+                "binding": "native_tier_geometry_required",
+            }
+        )
+        working_set_by_phase = dict(
+            tokenized_footprint["cumulative_unique_blocks_by_phase"]
+        )
+        gpu_limit = tier.gpu_blocks
+        cpu_limit = gpu_limit + tier.cpu_blocks
+        total_limit = cpu_limit + tier.ssd_blocks
+
+        def pressure_zone(blocks: int) -> str:
+            if blocks <= gpu_limit:
+                return "gpu"
+            if blocks <= cpu_limit:
+                return "cpu"
+            if blocks <= total_limit:
+                return "ssd"
+            return "overflow"
+
+        observed_zone_by_phase = {
+            phase: pressure_zone(blocks)
+            for phase, blocks in working_set_by_phase.items()
+        }
+        expected_zone_by_phase = dict(tier.expected_zone_by_phase)
+        if observed_zone_by_phase != expected_zone_by_phase:
+            raise ValueError("tier workload does not reach its declared pressure zones")
+        resource_pool["tier_pressure_contract"] = {
+            "basis": "cumulative_unique_complete_token_blocks",
+            "capacity_blocks": {
+                "gpu": tier.gpu_blocks,
+                "cpu": tier.cpu_blocks,
+                "ssd": tier.ssd_blocks,
+            },
+            "cumulative_limits": {
+                "gpu": gpu_limit,
+                "gpu_cpu": cpu_limit,
+                "gpu_cpu_ssd": total_limit,
+            },
+            "working_set_blocks_by_phase": working_set_by_phase,
+            "expected_zone_by_phase": expected_zone_by_phase,
+            "physical_qualification": {
+                "ssd_spill_requires_completed_store": True,
+                "recall_requires_completed_external_load": True,
+            },
+        }
+    else:
+        resource_pool.update(
+            {
+                "design_capacity_blocks": point.resource_pool.capacity_bytes,
+                "enforced_by_runner": False,
+                "binding": "descriptive_only",
+            }
+        )
+    manifest = {
         "schema_version": WORKLOAD_CANONICAL_SCHEMA_VERSION,
         "trace_schema_version": WORKLOAD_CANONICAL_SCHEMA_VERSION,
         "suite_schema_version": WORKLOAD_SUITE_SCHEMA_VERSION,
@@ -197,6 +370,8 @@ def build_canonical_manifest(
         "arrival_process": {
             "kind": "fixed_rate",
             "request_rate": request_rate,
+            "phase_barriers": True,
+            "phase_order": phases,
         },
         "sampling": {
             "temperature": 0.0,
@@ -208,11 +383,16 @@ def build_canonical_manifest(
             "class": type(tokenizer).__name__,
             "vocab_size": getattr(tokenizer, "vocab_size", None),
         },
-        "resource_pool": {
-            "pool_id": point.resource_pool.pool_id,
-            "capacity_bytes": point.resource_pool.capacity_bytes,
-            "shared_namespaces": list(point.resource_pool.shared_namespaces),
+        "tokenized_footprint": tokenized_footprint,
+        "score_phases": list(point.score_phases),
+        "output_probe": {
+            "required": point.output_probe,
+            "score_phases": list(point.score_phases),
+            "target_request_id": point.output_probe_request_id,
+            "expected_source": point.output_probe_expected_source,
         },
+        "resource_pool": resource_pool,
+        "trace_sha256": hashlib.sha256(trace_payload).hexdigest(),
         "claim_boundary": {
             "analysis_only": False,
             "synthetic_chunk_identity": False,
@@ -220,6 +400,14 @@ def build_canonical_manifest(
             "policy_visible_metadata": False,
         },
     }
+    if point.capacity_experiment is not None:
+        manifest["capacity_experiment"] = {
+            "schema_version": "saver.capacity-single-variable.v1",
+            "variable": "working_set_blocks",
+            "value": point.capacity_experiment.value,
+            "invariant_id": point.capacity_experiment.invariant_id,
+        }
+    return manifest
 
 
 def write_canonical_bundle(

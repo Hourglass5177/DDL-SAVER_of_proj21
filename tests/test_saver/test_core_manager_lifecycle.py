@@ -45,7 +45,7 @@ class _Coordinator:
 
 class _Primary:
     def __init__(self, capacity: int):
-        self.capacity_blocks = capacity
+        self._capacity_blocks = capacity
         self.state = {}
         self.pins = defaultdict(int)
         self.prepare_write_calls = []
@@ -70,6 +70,12 @@ class _Primary:
                 self.state[key] = True
             else:
                 self.state.pop(key, None)
+
+    complete_store = complete_write
+
+    @property
+    def capacity_blocks(self):
+        return self._capacity_blocks
 
     def prepare_read(self, keys, _context):
         keys = list(keys)
@@ -113,7 +119,12 @@ class _Secondary:
         self.canceled.append(job_id)
 
     def stats(self):
-        return {"pending_read_jobs": 0, "max_pending_read_jobs": 2}
+        return {
+            "pending_read_jobs": 0,
+            "max_pending_read_jobs": 2,
+            "capacity_blocks": 8,
+            "capacity_bytes": 80,
+        }
 
 
 def _manager(primary, secondary):
@@ -145,7 +156,31 @@ def _manager(primary, secondary):
     manager._request_level_tiers = defaultdict(set)
     manager.events = None
     manager._backing_mode = "eager"
+    manager._backing_block_bytes = 10
     return manager
+
+
+def test_cache_geometry_and_cpu_store_completion_are_exact():
+    primary, tier = _Primary(6), _Secondary([])
+    manager = _manager(primary, tier)
+    manager.record_cache_geometry(4)
+    manager._backing_mode = "deferred"
+    keys = [_key(1, 0), _key(1, 1)]
+    manager.complete_store(keys, ReqContext("store"), True)
+
+    geometry = next(
+        fields for event, fields in manager._saver_metrics.events
+        if event == "cache_geometry"
+    )
+    completion = next(
+        fields for event, fields in manager._saver_metrics.events
+        if event == "cpu_store_complete"
+    )
+    assert geometry["gpu_logical_blocks"] == 4
+    assert geometry["cpu_logical_blocks"] == 3
+    assert geometry["ssd_logical_blocks"] == 4
+    assert completion["completed_blocks"] == 2
+    assert completion["expected_kv_groups"] == 2
 
 
 def _scan(request_id, keys):

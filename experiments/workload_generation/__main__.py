@@ -1,4 +1,4 @@
-"""CLI for the fixed DDL-SAVER policy workload suite."""
+"""CLI for the canonical DDL-SAVER policy workload suite."""
 
 from __future__ import annotations
 
@@ -77,7 +77,7 @@ def main() -> int:
         )
     suite_manifest = {
         "schema_version": WORKLOAD_SUITE_SCHEMA_VERSION,
-        "suite_id": "ddl-saver-native-fixed-points.v1",
+        "suite_id": "ddl-saver-native-fixed-points.v2",
         "points": summaries,
     }
     write_json(args.output_dir / "suite.json", suite_manifest)
