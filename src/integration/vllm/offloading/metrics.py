@@ -21,6 +21,10 @@ _IMMEDIATE_FLUSH_EVENTS = {
     "ssd_store_complete",
 }
 _GPU_APC_FUNNEL_FIELDS = {
+    "gpu_apc_access_completed": (
+        "reused_blocks",
+        "ghost_recalled_blocks",
+    ),
     "gpu_apc_admission_decision": ("admitted_blocks", "bypassed_blocks"),
     "gpu_apc_victim_decision": (
         "candidate_blocks",
@@ -33,6 +37,11 @@ _GPU_APC_FUNNEL_FIELDS = {
         "applied_blocks",
         "demoted_blocks",
         "dropped_blocks",
+        "committed_groups",
+    ),
+    "gpu_apc_native_victim_applied": (
+        "selected_blocks",
+        "applied_blocks",
         "committed_groups",
     ),
 }

@@ -21,14 +21,19 @@
 
 ## 当前唯一任务
 
-GPU admission 根因修复和唯一原生 Fast 已完成；当前没有获准继续运行的性能实验。
+GPU victim 反馈闭环候选已完成实现与一次固定点验证，结果 No-Go；当前没有获准继续运行的性能实验。
+未提交的候选保留用于审阅，不作为性能改进结论。
 
 ## 下一步
 
-1. 保留 GPU write-admit-all 修复：它恢复了旧 CPU-chain 的全部收益且没有数据面回退。
-2. 下一次结构 Go 应给 GPU victim 传入真实 request ownership，并补 GPU-tier hit/recall feedback；
-   CPU/GPU Ghost 状态需要分层，不能继续依赖全局 `_current_chain_generation`。
-3. promotion fallback 与 GPU 修复分离处理；不因本轮结果调 admission 阈值或扩大测试矩阵。
+1. 保留已证明必要的 request ownership、真实 output completion、native eviction closure 和 GPU/CPU
+   学习状态隔离；云端补丁、策略和 tier exchange 聚焦测试 30 项通过。
+2. 下一次结构 Go 应把 GPU victim 与 CPU/SSD ready、transfer 和 keep/demote/drop 成本一起决策；当前
+   chain 只按历史 heat 排 GPU victim，无法判断“保留 GPU-only 块”与“驱逐可低成本恢复块”的价值。
+   最小固定顺序为 CPU-ready → SSD-ready → unbacked，同类再按 chain heat、深度和 LRU；不得在
+   allocation 热路径增加同步迁移，也不能用尚未 ready 的 CPU insert 状态冒充可恢复 backing。
+3. 在继续性能实验前，先将 exact-output reference 改为同一请求、同一执行边界的 reference，区分
+   不同 APC/recompute 路径的数值分歧与真实 KV 数据错误；不得放宽完整 payload 和真实 load 门禁。
 
 ## 停止条件
 
@@ -42,6 +47,22 @@ GPU admission 根因修复和唯一原生 Fast 已完成；当前没有获准继
 - 修复 run 有 3 次 `cpu_allocation_unavailable` fallback；旧无 GPU hook chain 同样为 3，LRU 为 2，
   不是本轮新增，但绝对 fallback=0 guardrail 未通过。因此不重复 run、不进入容量/吞吐/heldout。
 - 修复 authority：`/root/autodl-tmp/gpu-apc-admit-all-ce34c39-20260807/competition.json`。
+- 第二阶段继续条件：aggregate physical prefix 不低于 LRU，且 GPU-local prefix 严格增加或 CPU
+  promotion 严格减少；goodput与total-token throughput不低于LRU，输出/物理来源有效，fallback不多于
+  LRU。任一失败即停止，不扫容量、rate、seed或阈值；只允许修一次明确实现错误。
+- 第二阶段固定点已运行：20 请求、960-block working set、3 RPS、GPU 727 blocks、CPU 1 GiB、SSD
+  2 GiB。LRU GPU-local 为 38,400 tokens；chain GPU-local 为 34,560，另有 3,440 CPU physical
+  tokens，合计 38,000，较 LRU 少 400。chain 在 request 0010 获得 3,440-token recall，却在 request
+  0012 损失 3,824 GPU-local tokens，证明当前 heat-only victim 迁移收益不足。
+- LRU 20/20 输出通过；chain 17/20，0012--0014 与 LRU exact-output reference 不同，因此 chain 的
+  continuous-prefix、goodput和throughput结论无效。0015 在同一新 prefix 的 GPU-local 命中又与 LRU
+  一致，server 无 load/allocator error；更强证据指向两个独立 server 在 GPU-hit/recompute 与 batch
+  shape 不同后的低精度数值路径分歧，不支持直接宣称 payload 损坏，但正确性门禁仍未闭合。
+- GPU 漏斗已闭合：4,900 completed accesses、1,440 Ghost recalls；15 次 evidence LRU、28 次 custom
+  victim，custom 应用 69 blocks，native closure 应用 1,709 blocks。候选不是“没有进入 selector”，而是
+  选择收益不足且缺少 tier/transfer 成本信息。
+- 本轮 authority：`/root/autodl-tmp/gpu-feedback-ab-20260807/competition.json`及其 LRU/chain
+  `result.json`、`requests.jsonl`和 scheduler event JSONL。两份可再生 2 GiB slab 已由 runner 清理。
 
 ## 必须保留的正确性边界
 

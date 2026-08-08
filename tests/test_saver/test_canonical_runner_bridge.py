@@ -111,14 +111,20 @@ def test_capacity_family_value_is_total_blocks_with_fixed_prefix_geometry():
     assert sum(node.block_count for node in point.nodes) == 960
     assert len([node for node in point.nodes if "learn" in node.content_id]) == 2
     assert len([node for node in point.nodes if "shift" in node.content_id]) == 2
-    assert {request.phase for request in point.requests} == {"learn", "shift", "recall"}
+    assert {request.phase for request in point.requests} == {
+        "learn",
+        "shift",
+        "recall",
+        "reshift",
+        "rerecall",
+    }
     assert [request.leaf_id for request in point.requests[:4]] == [
         "capacity-learn-0",
         "capacity-learn-0",
         "capacity-learn-1",
         "capacity-learn-1",
     ]
-    assert len(point.requests) == 12
+    assert len(point.requests) == 20
 
     with pytest.raises(ValueError, match="at least 960"):
         build_capacity_point(720)

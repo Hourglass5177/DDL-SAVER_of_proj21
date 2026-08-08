@@ -1,20 +1,14 @@
 diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
-index 4202f52..c5206af 100644
+index 4202f52..777a221 100644
 --- a/vllm/v1/core/block_pool.py
 +++ b/vllm/v1/core/block_pool.py
-@@ -1,7 +1,7 @@
- # SPDX-License-Identifier: Apache-2.0
- # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+@@ -3,3 +3,3 @@
  from collections.abc import Iterable, Sequence
 -from typing import Any
 +from typing import Any, Protocol
- 
- from vllm.distributed.kv_events import (
-     MEDIUM_GPU,
-@@ -31,6 +31,33 @@ from vllm.v1.request import Request
- logger = init_logger(__name__)
- 
- 
+
+@@ -33,2 +33,45 @@ logger = init_logger(__name__)
+
 +class GPUAPCHook(Protocol):
 +    """Optional scheduler policy hook for GPU prefix-cache placement."""
 +
@@ -31,8 +25,17 @@ index 4202f52..c5206af 100644
 +        bypassed_keys: Sequence[BlockHashWithGroupId],
 +    ) -> None: ...
 +
++    def stage_hits(
++        self,
++        request_id: str,
++        candidates: Sequence[tuple[int, BlockHashWithGroupId]],
++    ) -> None: ...
++
++    def complete_access(self, request_id: str, completed_blocks: int) -> None: ...
++
 +    def select_victims(
 +        self,
++        request_id: str,
 +        candidates: Sequence[tuple[int, BlockHashWithGroupId]],
 +        required: int,
 +    ) -> tuple[Any, Sequence[int]] | None: ...
@@ -41,24 +44,23 @@ index 4202f52..c5206af 100644
 +        self, token: Any, applied_keys: Sequence[BlockHashWithGroupId]
 +    ) -> None: ...
 +
++    def close_native_victims(
++        self,
++        request_id: str,
++        selected_keys: Sequence[BlockHashWithGroupId],
++        applied_keys: Sequence[BlockHashWithGroupId],
++    ) -> None: ...
++
 +
  class BlockHashToBlockMap:
-     """
-     Cache of blocks that are used for prefix caching. It caches blocks
-@@ -180,6 +207,10 @@ class BlockPool:
-         self.kv_event_queue: list[KVCacheEvent] = []
- 
+@@ -182,2 +225,6 @@ class BlockPool:
          self.metrics_collector = metrics_collector
 +        self.gpu_apc_hook: GPUAPCHook | None = None
 +
 +    def set_gpu_apc_hook(self, hook: GPUAPCHook | None) -> None:
 +        self.gpu_apc_hook = hook
- 
-     def get_cached_block(
-         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
-@@ -261,9 +292,37 @@ class BlockPool:
-             )
- 
+
+@@ -263,2 +310,26 @@ class BlockPool:
          new_block_hashes = block_hashes[num_cached_blocks:]
 +        admission_mask: list[bool] | None = None
 +        admission_candidates: list[tuple[int, BlockHashWithGroupId]] = []
@@ -85,18 +87,14 @@ index 4202f52..c5206af 100644
 +                admission_mask[i] = bool(keep)
 +
          new_hashes: list[ExternalBlockHash] | None = (
-             [] if self.enable_kv_cache_events else None
+@@ -266,2 +337,6 @@ class BlockPool:
          )
 +        admitted_keys: list[BlockHashWithGroupId] | None = (
 +            [] if self.gpu_apc_hook is not None else None
 +        )
 +        bypassed_keys: list[BlockHashWithGroupId] = []
          for i, blk in enumerate(new_full_blocks):
-             # Some blocks may be null or masked out when enabling sparse attention
-             # like sliding window attention, or Mamba models with prefix-caching
-@@ -277,11 +336,22 @@ class BlockPool:
-             block_hash_with_group_id = make_block_hash_with_group_id(
-                 block_hash, kv_cache_group_id
+@@ -279,4 +354,9 @@ class BlockPool:
              )
 +            if admission_mask is not None and not admission_mask[i]:
 +                bypassed_keys.append(block_hash_with_group_id)
@@ -106,8 +104,8 @@ index 4202f52..c5206af 100644
 +            if admitted_keys is not None:
 +                admitted_keys.append(block_hash_with_group_id)
              if new_hashes is not None:
-                 new_hashes.append(maybe_convert_block_hash(block_hash))
- 
+@@ -284,2 +364,8 @@ class BlockPool:
+
 +        if self.gpu_apc_hook is not None:
 +            assert admitted_keys is not None
 +            self.gpu_apc_hook.close_admission(
@@ -115,11 +113,7 @@ index 4202f52..c5206af 100644
 +            )
 +
          if self.enable_kv_cache_events:
-             if num_cached_blocks == 0:
-                 parent_block_hash: ExternalBlockHash | None = None
-@@ -305,6 +375,11 @@ class BlockPool:
-                     continue
-                 if block_mask is not None and not block_mask[i - num_cached_blocks]:
+@@ -307,2 +393,7 @@ class BlockPool:
                      continue
 +                if (
 +                    admission_mask is not None
@@ -127,26 +121,48 @@ index 4202f52..c5206af 100644
 +                ):
 +                    continue
                  block_start = i * block_size
-                 block_end = block_start + block_size
-                 extra_keys, curr_mm_idx = generate_block_hash_extra_keys(
-@@ -344,6 +419,11 @@ class BlockPool:
-         if num_blocks > self.get_num_free_blocks():
-             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
- 
+@@ -332,3 +423,5 @@ class BlockPool:
+
+-    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
++    def get_new_blocks(
++        self, num_blocks: int, request_id: str = ""
++    ) -> list[KVCacheBlock]:
+         """Get new blocks from the free block pool.
+@@ -346,2 +439,9 @@ class BlockPool:
+
 +        if self.gpu_apc_hook is not None and 0 < num_blocks <= 64:
-+            hooked = self._get_new_blocks_with_gpu_apc_hook(num_blocks)
++            hooked = self._get_new_blocks_with_gpu_apc_hook(
++                request_id, num_blocks
++            )
 +            if hooked is not None:
 +                return hooked
 +
          ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
- 
+@@ -349,3 +449,19 @@ class BlockPool:
          # In order to only iterate the list once, we duplicated code a bit
-@@ -362,6 +442,64 @@ class BlockPool:
-                     self.metrics_collector.on_block_allocated(block)
-         return ret
- 
+-        if self.enable_caching:
++        if self.enable_caching and self.gpu_apc_hook is not None:
++            selected_keys = [
++                block.block_hash for block in ret if block.block_hash is not None
++            ]
++            applied_keys: list[BlockHashWithGroupId] = []
++            for block in ret:
++                block_hash = block.block_hash
++                if self._maybe_evict_cached_block(block) and block_hash is not None:
++                    applied_keys.append(block_hash)
++                assert block.ref_cnt == 0
++                block.ref_cnt += 1
++                if self.metrics_collector:
++                    self.metrics_collector.on_block_allocated(block)
++            self.gpu_apc_hook.close_native_victims(
++                request_id, selected_keys, applied_keys
++            )
++        elif self.enable_caching:
+             for block in ret:
+@@ -364,2 +480,60 @@ class BlockPool:
+
 +    def _get_new_blocks_with_gpu_apc_hook(
-+        self, num_blocks: int
++        self, request_id: str, num_blocks: int
 +    ) -> list[KVCacheBlock] | None:
 +        window: list[KVCacheBlock] = []
 +        block = self.free_block_queue.fake_free_list_head.next_free_block
@@ -173,7 +189,7 @@ index 4202f52..c5206af 100644
 +
 +        hook = self.gpu_apc_hook
 +        assert hook is not None
-+        decision = hook.select_victims(candidates, required)
++        decision = hook.select_victims(request_id, candidates, required)
 +        if decision is None:
 +            return None
 +        token, selected_handles = decision
@@ -204,5 +220,63 @@ index 4202f52..c5206af 100644
 +        return ret
 +
      def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
-         """
-         If a block is cached in `cached_block_hash_to_block`, we reset its hash
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index 9f0bfc5..57f577e 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -227,2 +227,14 @@ class KVCacheManager:
+
++        hook = self.block_pool.gpu_apc_hook
++        if hook is not None and num_new_computed_tokens > 0:
++            hook.stage_hits(
++                request.request_id,
++                tuple(
++                    (logical_position, block.block_hash)
++                    for blocks in computed_blocks
++                    for logical_position, block in enumerate(blocks)
++                    if block.block_hash is not None
++                ),
++            )
++
+         if self.log_stats:
+@@ -237,2 +249,9 @@ class KVCacheManager:
+
++    def complete_gpu_apc_access(
++        self, request_id: str, completed_blocks: int
++    ) -> None:
++        hook = self.block_pool.gpu_apc_hook
++        if hook is not None:
++            hook.complete_access(request_id, completed_blocks)
++
+     def allocate_slots(
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 889232c..bfe5ae7 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1439,2 +1439,6 @@ class Scheduler(SchedulerInterface):
+
++            self.kv_cache_manager.complete_gpu_apc_access(
++                req_id, request.num_computed_tokens // self.block_size
++            )
++
+             # Free encoder inputs only after the step has actually executed.
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 478effc..82999fb 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -248,3 +248,4 @@ class SingleTypeKVCacheManager(ABC):
+             allocated_blocks = self.block_pool.get_new_blocks(
+-                cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
++                cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks),
++                request_id,
+             )
+@@ -281,3 +282,3 @@ class SingleTypeKVCacheManager(ABC):
+         else:
+-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
++            new_blocks = self.block_pool.get_new_blocks(num_new_blocks, request_id)
+             req_blocks.extend(new_blocks)
+@@ -1191,3 +1192,3 @@ class MambaManager(SingleTypeKVCacheManager):
+                     assert num_new_blocks <= self.num_speculative_blocks + 1
+-                new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
++                new_blocks = self.block_pool.get_new_blocks(num_new_blocks, request_id)
+                 req_blocks.extend(new_blocks)

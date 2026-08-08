@@ -17,9 +17,11 @@ CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE = 0.60
 CAPACITY_MINIMUM_GOODPUT_RATIO = 0.95
 CAPACITY_MINIMUM_CHAIN_TOKEN_THROUGHPUT_RATIO = 0.95
 GPU_APC_HOOK_EVENTS = (
+    "gpu_apc_access_completed",
     "gpu_apc_admission_decision",
     "gpu_apc_victim_decision",
     "gpu_apc_victim_applied",
+    "gpu_apc_native_victim_applied",
 )
 
 
@@ -366,6 +368,17 @@ def fixed_point_summary(
             ),
         }
 
+    def physical_source_delta(field: str) -> dict:
+        baseline = sum(
+            int(row.get(field, 0) or 0)
+            for row in lru_prefix.get("per_request", ())
+        )
+        candidate = sum(
+            int(row.get(field, 0) or 0)
+            for row in chain_prefix.get("per_request", ())
+        )
+        return value_delta(baseline, candidate)
+
     def resource_delta(section: str, field: str) -> dict:
         baseline = lru.get("resources", {}).get(section, {}).get(field)
         candidate = chain.get("resources", {}).get(section, {}).get(field)
@@ -497,6 +510,10 @@ def fixed_point_summary(
         "physical_prefix_valid": physical_valid,
         "continuous_reused_tokens": physical_delta("continuous_reused_tokens"),
         "continuous_reuse_rate": physical_delta("continuous_reuse_rate"),
+        "gpu_local_prefix_tokens": physical_source_delta(
+            "gpu_local_prefix_tokens"
+        ),
+        "external_prefix_tokens": physical_source_delta("external_tokens"),
         "resources": {
             "cpu_time_s": resource_delta("process_tree", "cpu_time_s"),
             "cpu_cores_mean": resource_delta("process_tree", "cpu_cores_mean"),

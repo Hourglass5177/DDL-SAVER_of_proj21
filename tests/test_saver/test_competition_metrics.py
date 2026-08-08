@@ -130,6 +130,12 @@ def test_fixed_summary_reports_frozen_slo_latency_dispatch_and_gpu_hooks() -> No
                 "valid": True,
                 "continuous_reused_tokens": 100,
                 "continuous_reuse_rate": 0.7,
+                "per_request": [
+                    {
+                        "gpu_local_prefix_tokens": 60 + event_count,
+                        "external_tokens": 40 - event_count,
+                    }
+                ],
             },
             "output_comparison": {"all_match": policy == "chain"},
             "saver": {
@@ -167,6 +173,8 @@ def test_fixed_summary_reports_frozen_slo_latency_dispatch_and_gpu_hooks() -> No
     assert summary["request_goodput"]["lru"] == 1.0
     assert summary["ttft_s"]["mean"]["chain"] == pytest.approx(0.25)
     assert summary["dispatch_lag_ms"]["p99"]["chain"] == 4.0
+    assert summary["gpu_local_prefix_tokens"]["delta"] == 2
+    assert summary["external_prefix_tokens"]["delta"] == -2
     hook = summary["gpu_apc_hooks"]["gpu_apc_victim_decision"]
     assert hook["count"]["delta"] == 2
     assert hook["blocks"]["chain"] == 6

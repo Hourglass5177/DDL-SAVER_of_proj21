@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
     from vllm.v1.core.block_pool import BlockPool
@@ -20,6 +21,37 @@ class SAVEROffloadingConnector(OffloadingConnector):
         gpu_block_pool.set_gpu_apc_hook(
             self.connector_scheduler.manager.get_gpu_apc_hook()
         )
+
+    def _finish_gpu_policy(self, request: Request) -> None:
+        assert self.connector_scheduler is not None
+        hook = self.connector_scheduler.manager.get_gpu_apc_hook()
+        if hook is None:
+            return
+        hook.finish_request(
+            request.request_id,
+            commit_allowed=request.status
+            in {
+                RequestStatus.FINISHED_STOPPED,
+                RequestStatus.FINISHED_LENGTH_CAPPED,
+                RequestStatus.FINISHED_REPETITION,
+            },
+        )
+
+    def request_finished(
+        self,
+        request: Request,
+        block_ids: list[int],
+    ):
+        self._finish_gpu_policy(request)
+        return super().request_finished(request, block_ids)
+
+    def request_finished_all_groups(
+        self,
+        request: Request,
+        block_ids: tuple[list[int], ...],
+    ):
+        self._finish_gpu_policy(request)
+        return super().request_finished_all_groups(request, block_ids)
 
 
 __all__ = ["SAVEROffloadingConnector"]

@@ -140,11 +140,13 @@ def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
                 ("learn", learn, learn_order),
                 ("shift", shift, shift_order),
                 ("recall", learn, learn_order),
+                ("reshift", shift, shift_order),
+                ("rerecall", learn, learn_order),
             ),
         ),
         _pool(point_id),
         (
-            f"Learn/shift/recall capacity point with {prefix_count} unique prefixes "
+            f"Repeated-recall capacity point with {prefix_count} unique prefixes "
             f"and {total_blocks} total unique prefix blocks."
         ),
     )
