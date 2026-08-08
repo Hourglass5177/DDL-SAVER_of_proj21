@@ -34,6 +34,7 @@ from src.runtime.native_runner import (
     native_result_succeeded,
     parse_args,
     replay,
+    run_output_isolation,
     run_output_probe,
     validate_native_geometry,
 )
@@ -440,6 +441,78 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     )
     assert qualification["valid"] is False
     assert "gpu_reference_cache_boundary_mismatch" in qualification["invalid_reasons"]
+
+
+def test_output_isolation_replays_full_token_ids_after_gpu_reset(monkeypatch) -> None:
+    calls = []
+    resets = []
+
+    async def fake_completion(_session, *, request, **_kwargs):
+        calls.append(dict(request))
+        return {
+            "request_id": request["request_id"],
+            "success": True,
+            "error": "",
+            "text": "gpu-reference",
+            "prompt_tokens": 64,
+            "output_tokens": 2,
+            "cached_tokens": 48,
+        }
+
+    class _ClientSession:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *_args): return None
+
+    monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
+    monkeypatch.setattr(
+        "src.runtime.native_runner._prompt_token_ids",
+        lambda _model_path, _prompt: list(range(64)),
+    )
+    monkeypatch.setattr(
+        "src.runtime.native_runner._reset_gpu_prefix_cache",
+        lambda _args: resets.append(True),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "aiohttp",
+        SimpleNamespace(
+            ClientTimeout=lambda **_kwargs: None,
+            ClientSession=lambda **_kwargs: _ClientSession(),
+        ),
+    )
+    args = Namespace(
+        request_timeout=5.0,
+        host="127.0.0.1",
+        port=1,
+        served_model_name="test",
+        model_route=[],
+        model_path=Path("model"),
+    )
+    request = {
+        "request_id": "recall-one",
+        "phase": "recall",
+        "prompt": "x",
+        "prompt_tokens": 64,
+        "output_tokens": 2,
+    }
+    isolation = asyncio.run(
+        run_output_isolation(
+            args,
+            [request],
+            {
+                "target_request_id": "recall-one",
+                "measured_target": {"cached_tokens": 48, "text": "external"},
+                "reference_rows": [
+                    {"text": "prime"},
+                    {"cached_tokens": 48, "text": "gpu-reference"},
+                ],
+            },
+        )
+    )
+    assert resets == [True]
+    assert calls[0]["prompt"] == list(range(64))
+    assert "cache_salt" not in calls[0]
+    assert isolation["target_matches_gpu_reference"] is True
 
 
 def test_gpu_local_output_probe_requires_cached_target():

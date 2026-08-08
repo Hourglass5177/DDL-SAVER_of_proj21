@@ -169,7 +169,7 @@ def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
     }
     assert manifest["output_probe"] == {
         "required": True,
-        "comparison_mode": "measured_target_vs_salted_gpu_reference",
+        "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
         "score_phases": ["recall"],
         "target_request_id": "tier-growing-recall-tier-gpu-b-turn-09",
         "expected_source": "ssd_promotion",
@@ -265,7 +265,7 @@ def test_every_suite_point_has_an_explicit_same_server_output_probe():
         probe = manifest["output_probe"]
         assert probe["required"] is True
         assert probe["comparison_mode"] == (
-            "measured_target_vs_salted_gpu_reference"
+            "measured_target_vs_same_boundary_gpu_reference"
         )
         assert probe["target_request_id"] in {
             request.request_id for request in point.requests

@@ -494,7 +494,6 @@ async def run_output_probe(
         "expected_source": probe.get("expected_source"),
         "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
         "reference_boundary_tokens": cached_tokens,
-        "prompt_token_ids_match": True,
         "measured_target": {
             key: measured_target.get(key)
             for key in (
@@ -508,6 +507,67 @@ async def run_output_probe(
             )
         },
         "reference_rows": rows,
+    }
+
+
+def _reset_gpu_prefix_cache(args: argparse.Namespace) -> None:
+    request = urllib.request.Request(
+        f"http://{args.host}:{args.port}/reset_prefix_cache",
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=args.request_timeout):
+        pass
+
+
+async def run_output_isolation(
+    args: argparse.Namespace,
+    requests: list[dict[str, Any]],
+    probe_run: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Replay a mismatching target alone after clearing only GPU APC."""
+    if not isinstance(probe_run, dict):
+        return None
+    measured = probe_run.get("measured_target", {})
+    reference_rows = probe_run.get("reference_rows", [])
+    reference = reference_rows[1] if len(reference_rows) == 2 else {}
+    if measured.get("text") == reference.get("text"):
+        return None
+    target_id = str(probe_run.get("target_request_id") or "")
+    target = next(
+        (request for request in requests if str(request["request_id"]) == target_id),
+        None,
+    )
+    if target is None:
+        return None
+    model = _model_for_request(args, target)
+    if model is None:
+        return None
+
+    item = dict(target)
+    item.update(
+        {
+            "request_id": f"probe-external-{target_id}",
+            "prompt": _prompt_token_ids(args.model_path, str(target["prompt"])),
+        }
+    )
+    _reset_gpu_prefix_cache(args)
+
+    import aiohttp
+
+    timeout = aiohttp.ClientTimeout(total=args.request_timeout)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        row = await _completion(
+            session,
+            url=f"http://{args.host}:{args.port}/v1/completions",
+            model=model,
+            request=item,
+        )
+    return {
+        "comparison_mode": "singleton_external_vs_same_boundary_gpu_reference",
+        "expected_cached_tokens": measured.get("cached_tokens"),
+        "external_row": row,
+        "gpu_reference": reference,
+        "target_matches_gpu_reference": row.get("text") == reference.get("text"),
     }
 
 
@@ -864,6 +924,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     resources: dict[str, Any] = {}
     resource_sampler: SystemMetricsSampler | None = None
     output_probe_run: dict[str, Any] | None = None
+    output_isolation_run: dict[str, Any] | None = None
     measured_saver_metrics: dict[str, Any] = {}
     from src.integration.vllm.offloading.metrics import aggregate_metrics
 
@@ -892,6 +953,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             output_probe_run = asyncio.run(
                 run_output_probe(args, requests, results, manifest)
             )
+            output_isolation_run = asyncio.run(
+                run_output_isolation(args, requests, output_probe_run)
+            )
         finally:
             if resource_sampler is not None:
                 resources = resource_sampler.stop()
@@ -903,6 +967,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     _write_jsonl(output_dir / "requests.jsonl", results)
     if output_probe_run is not None:
         _write_json(output_dir / "output-probe.json", output_probe_run)
+    if output_isolation_run is not None:
+        _write_json(output_dir / "output-isolation.json", output_isolation_run)
     probe_saver_metrics = aggregate_metrics(metrics_dir, run_id)
     output_qualification = build_output_qualification(
         manifest, output_probe_run, probe_saver_metrics
@@ -958,6 +1024,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 if output_probe_run is not None
                 else None
             ),
+            "output_isolation": (
+                str((output_dir / "output-isolation.json").resolve())
+                if output_isolation_run is not None
+                else None
+            ),
         },
         "requests": {
             "total": len(results),
@@ -981,6 +1052,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         },
         "output_comparison": output_comparison,
         "output_qualification": output_qualification,
+        "output_isolation": output_isolation_run,
         "physical_prefix_reuse": physical,
         "resources": resources,
         "saver": measured_saver_metrics,

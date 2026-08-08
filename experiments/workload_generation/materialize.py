@@ -387,7 +387,7 @@ def build_canonical_manifest(
         "score_phases": list(point.score_phases),
         "output_probe": {
             "required": point.output_probe,
-            "comparison_mode": "measured_target_vs_salted_gpu_reference",
+            "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
             "score_phases": list(point.score_phases),
             "target_request_id": point.output_probe_request_id,
             "expected_source": point.output_probe_expected_source,

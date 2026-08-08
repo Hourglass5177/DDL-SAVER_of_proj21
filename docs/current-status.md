@@ -44,27 +44,27 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 下一步
 
-1. direct CPU-ready 时序已改为由`prepare_load`直接消费 active scan 的冻结 base 与 key map；本地
-   runner/workload/metrics聚焦集50项通过，下一步在含vLLM的云端环境运行manager生命周期聚焦测试。
+1. direct CPU-ready 时序已改为由`prepare_load`直接消费 active scan 的冻结 base 与 key map；云端
+   manager生命周期聚焦3项、同边界probe聚焦8项通过，48e1d4f原生run的物理prefix已恢复有效。
 2. 输出probe已改为直接使用完整prompt token IDs，并只prime measured target实际命中的前缀；reference
    必须与target具有相同cached boundary、不得使用external load，随后仍严格比较输出。
 3. 保持 b09 为 tier 输出 target：它在最近两次原生 run 均实际包含 SSD；每次仍必须由 measured
    completion 重新证明来源。不得退回不稳定的 b06 或动态挑选通过项。
-4. 云端聚焦测试通过后运行一次chain tier正确性点；通过前不运行LRU/chain A/B、容量、rate、seed、
-   heldout、goodput或有效上下文搜索。同边界输出仍不一致时，停止并转入singleton external/GPU诊断。
+4. 48e1d4f同边界输出仍不一致；下一步只在同一服务内清空GPU APC而保留CPU/SSD connector，比较
+   singleton external b09与同边界GPU reference。闭合前不运行LRU/chain A/B或其他性能矩阵。
 
 ## 停止条件
 
-- 最新 authority：`/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-970509f/result.json`，
-  commit`970509f`、dirty=false、Qwen3-4B、3 RPS、GPU/CPU/SSD=160/192/224、48/48请求成功。
-- tier qualification有效：45次CPU store、57次SSD store、476个CPU→SSD重叠key-block；b09 measured
+- 最新 authority：`/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-48e1d4f/result.json`，
+  commit`48e1d4f`、dirty=false、Qwen3-4B、3 RPS、GPU/CPU/SSD=160/192/224、48/48请求成功。
+- tier qualification有效：45次CPU store、58次SSD store、482个CPU→SSD重叠key-block；b09 measured
   source为`cpu_primary + ssd_promotion`。
-- 16个external completion中12个已有完整绝对位置（9 direct、3 promotion），4个即时CPU-ready请求
-  仍为`prepare_key_order/load_batch_only`，因此物理prefix保持N/A而不是推测数值。
-- b09 target和GPU reference的prompt/output token数相同、reference cached=1584，但文本首token为
-  `1`对`3`，输出资格失败。吞吐和goodput数字因此无性能结论资格。
-- 本轮已达到同失败路径的复跑上限；三个可再生528,495,744-byte SSD slab及临时vLLM wheel/source
-  已清理，原始events、requests、result和server log保留，云端验证worktree clean。
+- direct-ready绝对位置已闭合，物理连续prefix为36,656/40,912 tokens、有效；b09的0..41 blocks为
+  GPU-local，42..83为完整external load，连续命中1,344 tokens。
+- b09 target与GPU reference现在均cached=1,344、同完整prompt IDs和输出长度，但文本仍为
+  `1a355...`对`3a950...`，输出资格失败。吞吐和goodput数字因此仍无性能结论资格。
+- 当前SSD slab与原始events、requests、result和server log保留到singleton诊断完成；云端验证worktree
+  clean，未启动LRU baseline。
 
 ## 必须保留的正确性边界
 
