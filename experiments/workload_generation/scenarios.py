@@ -229,7 +229,7 @@ def build_tier_growing_point() -> WorkloadPointSpec:
         score_phases=("recall",),
         output_probe=True,
         output_probe_request_id=(
-            "tier-growing-recall-tier-ssd-e-turn-06"
+            "tier-growing-recall-tier-gpu-b-turn-06"
         ),
         output_probe_expected_source="ssd_promotion",
     )
@@ -634,8 +634,8 @@ def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
         ),
         score_phases=("recall", "rerecall"),
         output_probe=True,
-        output_probe_request_id="canonical-capacity-0041",
-        output_probe_expected_source=None,
+        output_probe_request_id="canonical-capacity-0059",
+        output_probe_expected_source="any_reused",
         capacity_experiment=CapacityExperimentSpec(total_blocks),
     )
 

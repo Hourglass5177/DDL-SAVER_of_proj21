@@ -269,7 +269,11 @@ def _completed_external_loads(events: list[dict[str, Any]]) -> dict[str, Any]:
                 "position_basis": str(event.get("position_basis") or "prepare_key_order"),
                 "position_scope": (
                     "full_prefix"
-                    if event.get("position_basis") == "promotion_plan_prefix"
+                    if event.get("position_basis")
+                    in {
+                        "promotion_plan_prefix",
+                        "direct_ready_lookup_prefix",
+                    }
                     else "load_batch_only"
                 ),
                 "blocks": len(by_position),

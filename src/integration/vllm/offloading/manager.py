@@ -575,6 +575,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_max_owners = max(1, int(promotion_max_owners))
         self._promotion_plans: dict[str, _PromotionPlan] = {}
         self._promotion_scans: dict[str, _PromotionScan] = {}
+        self._direct_ready_prefix_positions: dict[
+            str, dict[OffloadKey, int]
+        ] = {}
         self._promotion_bypass: set[str] = set()
         self._promotion_reserved_refs: dict[OffloadKey, int] = {}
         self._promotion_job_tokens: dict[int, _PromotionJobToken] = {}
@@ -689,6 +692,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
     def _mark_promotion_bypass(self, req_id: str, reason: str) -> None:
         self._promotion_bypass.add(req_id)
         self._promotion_scans.pop(req_id, None)
+        self._direct_ready_prefix_positions.pop(req_id, None)
         self._saver_metrics.record(
             "promotion_fallback", success=True, request_id=req_id, reason=reason
         )
@@ -1204,7 +1208,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         ))
         load_keys = list(dict.fromkeys([*missing_keys, *dependency_keys]))
         if not load_keys:
+            self._direct_ready_prefix_positions[req_id] = (
+                self._logical_position_by_key(scan.keys)
+            )
             return True
+        self._direct_ready_prefix_positions.pop(req_id, None)
         dependency_tiers = {
             self._promotion_job_tokens[job_id].tier
             for job_id in dependencies if job_id in self._promotion_job_tokens
@@ -1356,19 +1364,33 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> LoadStoreSpec:
         key_list = list(keys)
+        direct_positions = self._direct_ready_prefix_positions.pop(
+            req_context.req_id, None
+        )
         try:
             spec = super().prepare_load(key_list, req_context)
         except Exception:
             self._release_promotion_plan(req_context.req_id, "gpu_load_prepare_failed")
             raise
         plan = self._promotion_plans.get(req_context.req_id)
-        if plan is None:
-            positions = self._logical_position_by_key(key_list)
-        else:
+        positions = self._logical_position_by_key(key_list)
+        position_basis = "prepare_key_order"
+        if (
+            plan is not None
+            and len(key_list) == len(plan.logical_position_by_key)
+            and set(key_list) == set(plan.logical_position_by_key)
+        ):
             positions = {
-                key: plan.logical_position_by_key.get(key, index)
-                for index, key in enumerate(key_list)
+                key: plan.logical_position_by_key[key] for key in key_list
             }
+            position_basis = "promotion_plan_prefix"
+        elif (
+            direct_positions is not None
+            and len(key_list) == len(direct_positions)
+            and set(key_list) == set(direct_positions)
+        ):
+            positions = {key: direct_positions[key] for key in key_list}
+            position_basis = "direct_ready_lookup_prefix"
         source_by_key: dict[OffloadKey, dict[str, Any]] = {}
         for key in key_list:
             if plan is not None and key in plan.secondary_keys:
@@ -1386,10 +1408,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 _ExternalGpuLoadAttribution(
                     source_by_key=source_by_key,
                     logical_position_by_key=positions,
-                    position_basis=(
-                        "promotion_plan_prefix"
-                        if plan is not None else "prepare_key_order"
-                    ),
+                    position_basis=position_basis,
                 )
             )
         self._release_promotion_plan(req_context.req_id, "gpu_load_prepared")
@@ -1631,6 +1650,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         super().on_request_finished(req_context)
         self._promotion_bypass.discard(req_id)
         self._promotion_scans.pop(req_id, None)
+        self._direct_ready_prefix_positions.pop(req_id, None)
         self._external_gpu_load_attributions.pop(req_id, None)
 
     def shutdown(self) -> None:
@@ -1654,6 +1674,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             self._transfer_jobs.pop(job_id, None)
         self._promotion_plans.clear()
         self._promotion_scans.clear()
+        self._direct_ready_prefix_positions.clear()
         self._promotion_bypass.clear()
         self._promotion_reserved_refs.clear()
         self._promotion_job_tokens.clear()

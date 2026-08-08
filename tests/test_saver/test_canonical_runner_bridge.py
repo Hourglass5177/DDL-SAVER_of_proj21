@@ -337,7 +337,10 @@ def test_same_server_output_probe_is_invalid_until_executed() -> None:
 
 
 def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -> None:
+    calls = []
+
     async def fake_completion(_session, *, request, **_kwargs):
+        calls.append(dict(request))
         role = str(request["request_id"]).split("-", 2)[1]
         return {
             "request_id": request["request_id"],
@@ -370,17 +373,29 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
     manifest = {
         "point_id": "point",
         "score_phases": ["recall"],
-        "output_probe": {"required": True, "score_phases": ["recall"]},
+        "output_probe": {
+            "required": True,
+            "score_phases": ["recall"],
+            "target_request_id": "recall-one",
+            "expected_source": "cpu_primary",
+        },
     }
     probe_run = asyncio.run(
         run_output_probe(
             args,
             [request],
-            [{"request_id": "recall-one", "success": True}],
+            [{
+                "request_id": "recall-one",
+                "success": True,
+                "error": "",
+                "text": "same",
+                "prompt_tokens": 64,
+                "output_tokens": 2,
+                "cached_tokens": 48,
+            }],
             manifest,
         )
     )
-    target_id = "probe-target-recall-one"
     qualification = build_output_qualification(
         manifest,
         probe_run,
@@ -388,15 +403,18 @@ def test_same_server_probe_uses_gpu_reference_and_external_target(monkeypatch) -
             "external_gpu_loads": {
                 "valid": True,
                 "completed_request_signatures": [
-                    _signature(f"cmpl-{target_id}-0-server", [(0, "cpu_primary")])
+                    _signature("cmpl-recall-one-0-server", [(0, "cpu_primary")])
                 ],
             }
         },
     )
     assert qualification["valid"] is True
+    assert len(calls) == 2
+    assert calls[0]["cache_salt"] == calls[1]["cache_salt"]
+    assert all("probe-target-" not in row["request_id"] for row in calls)
     assert qualification["reference_cached_tokens"] == 48
     assert qualification["target_matches_reference"] is True
-    assert qualification["external_sources"][target_id] == ["cpu_primary"]
+    assert qualification["observed_target_sources"] == ["cpu_primary"]
 
 
 def test_gpu_local_output_probe_requires_cached_target():
@@ -408,11 +426,11 @@ def test_gpu_local_output_probe_requires_cached_target():
     }
     probe_run = {
         "expected_source": "gpu_local",
-        "rows": [
+        "reference_rows": [
             {"success": True, "request_id": "prime", "cached_tokens": 0, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
             {"success": True, "request_id": "reference", "cached_tokens": 6, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
-            {"success": True, "request_id": "target", "cached_tokens": 6, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
         ],
+        "measured_target": {"success": True, "request_id": "target", "cached_tokens": 6, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
     }
     qualification = build_output_qualification(
         manifest,
@@ -420,12 +438,66 @@ def test_gpu_local_output_probe_requires_cached_target():
         {"external_gpu_loads": {"valid": True, "completed_request_signatures": []}},
     )
     assert qualification["valid"] is True
-    probe_run["rows"][2]["cached_tokens"] = 0
+    probe_run["measured_target"]["cached_tokens"] = 0
     assert build_output_qualification(
         manifest,
         probe_run,
         {"external_gpu_loads": {"valid": True, "completed_request_signatures": []}},
     )["valid"] is False
+
+
+def test_external_output_probe_rejects_probe_only_source():
+    probe_run = {
+        "expected_source": "ssd_promotion",
+        "reference_rows": [
+            {"success": True, "request_id": "prime", "cached_tokens": 0, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+            {"success": True, "request_id": "reference", "cached_tokens": 6, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+        ],
+        "measured_target": {"success": True, "request_id": "target", "cached_tokens": 0, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+    }
+    qualification = build_output_qualification(
+        {"output_probe": {"required": True, "expected_source": "ssd_promotion"}},
+        probe_run,
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature("cmpl-reference-0-server", [(0, "ssd_promotion")])
+                ],
+            }
+        },
+    )
+    assert qualification["valid"] is False
+    assert "target_external_load_not_observed" in qualification["invalid_reasons"]
+    assert "gpu_reference_used_external_load" in qualification["invalid_reasons"]
+
+
+@pytest.mark.parametrize("source", [None, "cpu_primary", "ssd_promotion"])
+def test_any_reused_output_probe_accepts_gpu_or_external_source(source):
+    target = {
+        "success": True,
+        "request_id": "target",
+        "cached_tokens": 6 if source is None else 0,
+        "text": "x",
+        "prompt_tokens": 8,
+        "output_tokens": 2,
+    }
+    signatures = [] if source is None else [
+        _signature("cmpl-target-0-server", [(0, source)])
+    ]
+    qualification = build_output_qualification(
+        {"output_probe": {"required": True, "expected_source": "any_reused"}},
+        {
+            "expected_source": "any_reused",
+            "reference_rows": [
+                {"success": True, "request_id": "prime", "cached_tokens": 0, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+                {"success": True, "request_id": "reference", "cached_tokens": 6, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+            ],
+            "measured_target": target,
+        },
+        {"external_gpu_loads": {"valid": True, "completed_request_signatures": signatures}},
+    )
+    assert qualification["valid"] is True
 
 
 def test_native_exit_requires_physical_output_and_tier_qualification():

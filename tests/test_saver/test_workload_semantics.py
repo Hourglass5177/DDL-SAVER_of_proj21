@@ -169,8 +169,9 @@ def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
     }
     assert manifest["output_probe"] == {
         "required": True,
+        "comparison_mode": "measured_target_vs_salted_gpu_reference",
         "score_phases": ["recall"],
-        "target_request_id": "tier-growing-recall-tier-ssd-e-turn-06",
+        "target_request_id": "tier-growing-recall-tier-gpu-b-turn-06",
         "expected_source": "ssd_promotion",
     }
 
@@ -224,8 +225,9 @@ def test_capacity_family_changes_only_blocks_per_root():
         "invariant_id": "fixed-12-roots-5-phases-v1",
     }
     assert manifest["output_probe"]["target_request_id"] == (
-        "canonical-capacity-0041"
+        "canonical-capacity-0059"
     )
+    assert manifest["output_probe"]["expected_source"] == "any_reused"
 
 
 def test_restored_fixed_prefix_and_model_route_coverage():
@@ -262,13 +264,22 @@ def test_every_suite_point_has_an_explicit_same_server_output_probe():
         )
         probe = manifest["output_probe"]
         assert probe["required"] is True
+        assert probe["comparison_mode"] == (
+            "measured_target_vs_salted_gpu_reference"
+        )
         assert probe["target_request_id"] in {
             request.request_id for request in point.requests
         }
+        target = next(
+            request
+            for request in point.requests
+            if request.request_id == probe["target_request_id"]
+        )
+        assert not point.score_phases or target.phase in point.score_phases
         assert probe["expected_source"] in {
             "gpu_local",
             "ssd_promotion",
-            None,
+            "any_reused",
         }
         pool = manifest["resource_pool"]
         if point.tier_capacity is None:

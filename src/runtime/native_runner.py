@@ -418,27 +418,24 @@ async def run_output_probe(
     measured_results: list[dict[str, Any]],
     manifest: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """Run one serial same-server GPU-reference/external-target comparison."""
+    """Compare one measured target with a serial same-server GPU reference."""
     probe = manifest.get("output_probe")
     if not isinstance(probe, dict) or probe.get("required") is not True:
         return None
     by_id = {str(row["request_id"]): row for row in measured_results}
     target_id = str(probe.get("target_request_id") or "")
-    if not target_id:
-        score_phases = tuple(probe.get("score_phases") or manifest.get("score_phases") or ())
-        candidates = [
-            request
-            for request in requests
-            if (not score_phases or str(request.get("phase")) == score_phases[-1])
-            and by_id.get(str(request["request_id"]), {}).get("success") is True
-        ]
-        target_id = str(candidates[0]["request_id"]) if candidates else ""
     target = next(
         (request for request in requests if str(request["request_id"]) == target_id),
         None,
     )
     if target is None:
         return {"target_request_id": target_id or None, "error": "probe_target_missing"}
+    measured_target = by_id.get(target_id)
+    if not isinstance(measured_target, dict) or measured_target.get("success") is not True:
+        return {
+            "target_request_id": target_id,
+            "error": "measured_probe_target_failed",
+        }
     model = _model_for_request(args, target)
     if model is None:
         return {"target_request_id": target_id, "error": "model_route_unmapped"}
@@ -447,13 +444,10 @@ async def run_output_probe(
 
     salt = f"saver-output-reference:{manifest.get('point_id', 'point')}:{target_id}"
     probe_requests = []
-    for role in ("prime", "reference", "target"):
+    for role in ("prime", "reference"):
         item = dict(target)
         item["request_id"] = f"probe-{role}-{target_id}"
-        if role != "target":
-            item["cache_salt"] = salt
-        else:
-            item.pop("cache_salt", None)
+        item["cache_salt"] = salt
         probe_requests.append(item)
     timeout = aiohttp.ClientTimeout(total=args.request_timeout)
     rows = []
@@ -471,7 +465,20 @@ async def run_output_probe(
     return {
         "target_request_id": target_id,
         "expected_source": probe.get("expected_source"),
-        "rows": rows,
+        "comparison_mode": "measured_target_vs_salted_gpu_reference",
+        "measured_target": {
+            key: measured_target.get(key)
+            for key in (
+                "request_id",
+                "success",
+                "error",
+                "text",
+                "prompt_tokens",
+                "output_tokens",
+                "cached_tokens",
+            )
+        },
+        "reference_rows": rows,
     }
 
 
@@ -661,7 +668,7 @@ def build_output_qualification(
     probe_run: dict[str, Any] | None = None,
     saver_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate the same-server GPU-reference/external-target probe."""
+    """Evaluate a measured target against a same-server GPU reference."""
     probe = manifest.get("output_probe")
     required = isinstance(probe, dict) and probe.get("required") is True
     if not required:
@@ -672,19 +679,28 @@ def build_output_qualification(
             "contract": probe if isinstance(probe, dict) else None,
         }
     invalid_reasons: list[str] = []
-    rows = probe_run.get("rows", []) if isinstance(probe_run, dict) else []
-    if len(rows) != 3 or not all(row.get("success") is True for row in rows):
+    reference_rows = (
+        probe_run.get("reference_rows", []) if isinstance(probe_run, dict) else []
+    )
+    measured_target = (
+        probe_run.get("measured_target", {}) if isinstance(probe_run, dict) else {}
+    )
+    if len(reference_rows) != 2 or not all(
+        row.get("success") is True for row in reference_rows
+    ):
         invalid_reasons.append("probe_request_failed")
-    reference = rows[1] if len(rows) > 1 else {}
-    target = rows[2] if len(rows) > 2 else {}
+    if not isinstance(measured_target, dict) or measured_target.get("success") is not True:
+        invalid_reasons.append("measured_target_failed")
+        measured_target = {}
+    reference = reference_rows[1] if len(reference_rows) > 1 else {}
     if not isinstance(reference.get("cached_tokens"), int) or reference.get(
         "cached_tokens", 0
     ) <= 0:
         invalid_reasons.append("gpu_reference_not_cached")
-    if rows and (
-        reference.get("text") != target.get("text")
-        or reference.get("prompt_tokens") != target.get("prompt_tokens")
-        or reference.get("output_tokens") != target.get("output_tokens")
+    if reference_rows and measured_target and (
+        reference.get("text") != measured_target.get("text")
+        or reference.get("prompt_tokens") != measured_target.get("prompt_tokens")
+        or reference.get("output_tokens") != measured_target.get("output_tokens")
     ):
         invalid_reasons.append("target_output_mismatch")
 
@@ -699,7 +715,9 @@ def build_output_qualification(
         invalid_reasons.append("external_load_telemetry_invalid")
     else:
         probe_ids = {
-            str(row.get("request_id") or "") for row in rows if row.get("request_id")
+            str(row.get("request_id") or "")
+            for row in (*reference_rows, measured_target)
+            if row.get("request_id")
         }
         for signature in external.get("completed_request_signatures", []):
             request_id = resolve_canonical_request_id(
@@ -717,17 +735,23 @@ def build_output_qualification(
             str(reference.get("request_id") or ""), set()
         )
         target_sources = source_by_request.get(
-            str(target.get("request_id") or ""), set()
+            str(measured_target.get("request_id") or ""), set()
         )
         if reference_sources:
             invalid_reasons.append("gpu_reference_used_external_load")
         if expected_source == "gpu_local":
             if target_sources:
                 invalid_reasons.append("gpu_target_used_external_load")
-            if not isinstance(target.get("cached_tokens"), int) or target.get(
-                "cached_tokens", 0
-            ) <= 0:
+            if not isinstance(
+                measured_target.get("cached_tokens"), int
+            ) or measured_target.get("cached_tokens", 0) <= 0:
                 invalid_reasons.append("gpu_target_not_cached")
+        elif expected_source == "any_reused":
+            if not target_sources and (
+                not isinstance(measured_target.get("cached_tokens"), int)
+                or measured_target.get("cached_tokens", 0) <= 0
+            ):
+                invalid_reasons.append("target_reuse_not_observed")
         else:
             if not target_sources:
                 invalid_reasons.append("target_external_load_not_observed")
@@ -744,10 +768,16 @@ def build_output_qualification(
             else None
         ),
         "reference_cached_tokens": reference.get("cached_tokens"),
-        "target_matches_reference": len(rows) == 3
-        and reference.get("text") == target.get("text")
-        and reference.get("prompt_tokens") == target.get("prompt_tokens")
-        and reference.get("output_tokens") == target.get("output_tokens"),
+        "target_matches_reference": len(reference_rows) == 2
+        and bool(measured_target)
+        and reference.get("text") == measured_target.get("text")
+        and reference.get("prompt_tokens") == measured_target.get("prompt_tokens")
+        and reference.get("output_tokens") == measured_target.get("output_tokens"),
+        "observed_target_sources": sorted(
+            source_by_request.get(
+                str(measured_target.get("request_id") or ""), set()
+            )
+        ),
         "external_sources": {
             request_id: sorted(sources)
             for request_id, sources in source_by_request.items()

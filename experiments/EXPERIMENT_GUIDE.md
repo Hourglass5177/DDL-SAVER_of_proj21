@@ -35,10 +35,11 @@ python -m experiments.workload_generation \
 | `multi-tenant-abrupt-recall` | 等长 A/B→C/D→A/B 校准点，用于隔离突发租户切换 |
 | `agent-model-switch` | 单个 agent 在基础模型与真实 LoRA 路由间切换并分别 recall |
 
-parent/depends-on edge 等待父请求终态；同 phase 无依赖请求保持并发。每个点都会运行同一 server
-内的 salted GPU reference 与原 namespace target：普通点验证刚完成请求的 GPU-local 输出，tier 和
-capacity 验证 CPU/SSD 外部恢复输出。探针不进入 measured 吞吐、物理 prefix、fallback、tier store
-或资源统计。`result.json`中的真实 cache geometry 必须与 tier manifest 一致。
+parent/depends-on edge 等待父请求终态；同 phase 无依赖请求保持并发。每个点都把测量阶段的显式
+target 输出与同一 server 内串行生成的 salted GPU reference 比较；target 的物理来源只取测量阶段
+已经完成的请求，不能由探针再次访问改写。普通点要求 GPU-local，tier 点要求 SSD promotion，
+capacity 接受任一真实 GPU/CPU/SSD reuse。探针不进入 measured 吞吐、物理 prefix、fallback、tier
+store 或资源统计。`result.json`中的真实 cache geometry 必须与 tier manifest 一致。
 
 非 tier 点的`design_capacity_blocks`只记录场景设计值，manifest 明确标为`descriptive_only`；它不
 冒充 runner 已执行的 GPU 或三级总容量。正式固定点必须在`current-status`写明实际 geometry，并由
@@ -74,8 +75,8 @@ python -m src.runtime.native_runner \
 ```
 
 `--reference-result`只接受 trace、arrival rate、模型和全部资源参数一致的 run contract，然后把
-跨 server 文本差异记录为诊断，不改写请求成功或 goodput。同一 server 的恢复探针才负责 GPU
-reference 与外部恢复 target 的正确性资格。`result.json`保存commit/dirty、环境、完整argv、吞吐、
+跨 server 文本差异记录为诊断，不改写请求成功或 goodput。同一 server 的恢复探针才负责 measured
+target 与 GPU reference 的正确性资格。`result.json`保存commit/dirty、环境、完整argv、吞吐、
 输出资格和物理连续prefix；`requests.jsonl`保存逐请求结果；`events/`保存connector原始事件；
 `server.log`保存服务输出。runner只终止自己启动的独立进程组。
 
