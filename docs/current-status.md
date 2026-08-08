@@ -27,9 +27,10 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 当前任务
 
-GPU APC victim全局排序与热路径回退已经修复，旧1,056-token回退全部恢复；当前唯一任务是验证
-GPU完整块materialization生命周期修复能否让Ghost证据在第一次真实恢复时闭合。完整审计、缺陷清单
-和分阶段方案见
+GPU APC victim回退与materialization生命周期均已修复；前者恢复旧1,056-token损失，后者把Ghost
+recall从135提前到323并消除额外SSD load，但73次takeover仍未增加物理token。457个custom victim
+中333个已有CPU副本、8个已有SSD副本、116个是三级系统中的唯一副本；当前唯一任务是实现只在
+严格减少unique-content loss时接管的完整group keep/demote/drop placement。完整审计、缺陷清单和分阶段方案见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
@@ -58,7 +59,13 @@ GPU完整块materialization生命周期修复能否让Ghost证据在第一次真
 5. 逐请求审计显示18次takeover只有一次邻接Ghost recall；根因是admission关闭后新计算和external
    promotion块没有进入GPU chain。`stage_new_blocks`现只登记实际发布块，normal compute等model
    output完成，成功external load在ready后完成；本地相关聚焦测试47项通过。
-6. 只运行一次同边界lifecycle Fast；仍未严格转正才升级到request/group级keep/demote/drop规划。
+6. lifecycle Fast已完成：物理prefix仍为37,744，吞吐3,193.42 tok/s、比LRU低0.107%；按停止条件
+   不重复run、不再调整证据或EWMA，已升级到request/group级keep/demote/drop规划。
+7. 当前结构候选只允许零复制的union-preserving placement：vLLM同时提供原生victim集合；只有原生
+   会丢unbacked完整组且窗口有足量完整CPU/SSD-ready组时才接管。custom不得逐出unbacked；CPU-ready
+   exact closure后复用现有urgent CPU→SSD backing，SSD-ready不发I/O。
+8. 当前hook并未执行真实demotion。若上述零复制候选仍无物理收益，才评估pre-forward同步GPU→CPU
+   urgent demotion；不能把`demoted_blocks`遥测误解为已经复制payload。
 
 ## 停止条件
 
@@ -87,6 +94,11 @@ GPU完整块materialization生命周期修复能否让Ghost证据在第一次真
   dirty=false；48/48、output、physical与tier qualification全部有效。连续物理prefix为37,744，
   GPU-local/external分别为35,744/2,000，均与LRU相同；吞吐为3,184.72 tok/s，比LRU低0.379%。
   仅4个请求发生物理差异且正负抵消；95次victim decision中77次fallback、18次takeover。
+- lifecycle Fast authority为
+  `/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-lifecycle-2099f5c`，commit `2099f5c`、
+  dirty=false；48/48、output、physical与tier qualification有效。物理prefix仍为37,744；吞吐
+  3,193.42 tok/s。Ghost recall 323、30次fallback、73次takeover，SSD load与LRU同为1次，证明反馈
+  时机已修复但局部victim动作不能扩展物理working set。
 - 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
   selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
   停止该候选，不写阈值微补丁。

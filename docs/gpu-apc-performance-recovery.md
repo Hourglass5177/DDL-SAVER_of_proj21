@@ -247,18 +247,82 @@ catalog的块没有进入GPU chain。结果是第一次真实external recall不�
 - 仍只允许一次同边界Fast；必须严格超过37,744 tokens并满足3,196.85 tok/s吞吐guardrail，否则
   停止lifecycle候选，升级到request/group级keep/demote/drop规划。
 
-### 阶段F：CPU/SSD跨层修复
+commit `2099f5c`的单次Fast已经证伪该候选作为独立性能方向：物理prefix仍为`37,744`，但Ghost
+recall从135增至323、fallback从77降至30、takeover从18增至73，说明生命周期确实提前了反馈；SSD
+promotion从2次恢复为LRU同样的1次，吞吐恢复到`3,193.42 tok/s`，仅比LRU低`0.107%`。73次接管仍
+没有增加任何物理token，因此不再改证据或EWMA，下一步正式升级为三级request/group级
+keep/demote/drop动作规划。
 
-只有GPU修复Fast通过，或hook-off消融证明CPU路径仍有独立回退时进入：
+### 第二轮根因：策略在重排副本，没有扩大三级唯一工作集
 
-- 把tier exchange从“是否可恢复”改成真实迁移收益：GPU保留价值、CPU容量、SSD写入与未来promotion
-  成本统一为有限成本，不再形成相互强化的硬优先级。
-- 修复CPU eviction的request generation所有权、deferred burst EWMA和无工作时的backing快速返回。
-- 检查CPU→SSD overlap、写放大、pending jobs/bytes、promotion flight等待和首缺口；只修观测到的
-  最大瓶颈。
-- 数据面完整批次发布、CRC32、slot引用、并发上限和promotion fail-open保持不变。
+`2099f5c`的457个custom victim按逐出瞬间的真实backing状态分为：333个`cpu_ready`、8个
+`ssd_ready`和116个`unbacked`。前两类只删除GPU重复副本，最后一类会删除GPU/CPU/SSD中的唯一
+副本。当前chain并未把“native本会丢唯一副本”作为接管前提，也允许custom plan主动选择
+`unbacked`；因此73次takeover可以显著改变Ghost状态，却不保证增加三级缓存的union working set。
 
-### 阶段G：Candidate与比赛目标
+逐请求差异进一步证实问题不在GPU-local命中：相对LRU只有`cpu-c-turn-08 -16`、recall的
+`gpu-b-turn-06 +80`和`gpu-a-turn-08 -64`，GPU-local部分均相同，差额全部来自external
+continuity，最终净值仍为零。当前最大瓶颈是副本布局和下层连续性，不是学习速度。
+
+vLLM数据路径审计还闭合了两个易误判点：
+
+- 当前`demoted_blocks`只表示“逐出GPU时已经存在CPU或SSD副本”，hook本身没有执行GPU→CPU复制；
+- 正常GPU→CPU store并非只在request finish发生。scheduler每步为新完成prompt block准备store，
+  worker在后续step启动复制；request finish只保护尚未发出的GPU源block。eager模式成功写CPU后还会
+  级联写SSD，所以大量CPU→SSD重叠是当前inclusive层级的自然结果，不是更多唯一容量。
+
+真实的eviction-time demote技术上可行，但现有hook只拿到逻辑handle/key，worker才拥有GPU tensor。
+若要复制刚被选中的unbacked victim，必须把其瞬时physical block ID通过scheduler metadata送到
+worker，并在下一次forward覆盖该slot之前同步完成GPU→CPU复制。这会增加pre-forward stall，不应在
+尚未证明零复制placement收益前盲目加入。
+
+### 阶段F：union-preserving完整组placement
+
+本阶段先完成不新增I/O的数据布局改革。vLLM在64项窗口内同时告诉hook“若不接管，原生free queue
+会逐出哪些handle”；coordinator按完整KV group比较native与custom对三级唯一内容的损失：
+
+1. `KEEP_GPU`：不选该group；
+2. `DEMOTE_CPU_READY`：CPU已有完整ready payload，只删除GPU重复副本；exact applied后把该CPU
+   group提交现有urgent/deferred CPU→SSD backing，避免随后CPU eviction切断continuity；
+3. `DROP_GPU_SSD_READY`：SSD已有完整payload，删除GPU重复副本且不新增I/O；
+4. `unbacked`不能成为custom victim，只能由native fallback按基线语义逐出。
+
+只有同时满足以下三项才允许custom takeover，不新增可调参数：native plan至少会丢一个unbacked
+完整组；窗口内完整backed group足以释放全部required units；custom plan与native不同且预测
+`union_gain_blocks > 0`。否则立即返回native。engine只在这些backed eligible groups上调用一次，
+仍按chain survival决定保留价值；选择不完整group、selected/applied不一致或请求abort都不发布
+Ghost或urgent backing。
+
+聚焦验证只覆盖native victim传递、混合blank/cached窗口、完整group、CPU-ready和SSD-ready动作、
+backed不足fallback、exact closure与urgent backing。随后只运行一次相同Qwen3-4B固定点；LRU继续
+继承。必须同时满足物理prefix严格高于37,744、吞吐不低于3,196.85 tok/s、48/48与输出/物理来源/
+tier资格有效、custom unbacked恒为零且每个custom plan的union gain严格为正。失败即停止该同步
+victim方向，不扫描阈值、rate、seed或capacity。
+
+### 阶段G：剩余CPU/SSD与热路径漏洞
+
+placement固定点闭合后，无论其性能结果如何，都按证据次序收掉已经确认的正确性/效率漏洞，但每次
+仍只改一个瓶颈：
+
+1. native fallback只让真正的evidence-LRU selected→applied eviction参与Ghost训练；owner缺失、
+   超64、窗口不完整等结构fallback不训练；
+2. CPU primary把一次exact eviction plan的request generation显式传到底层，abort/rollback不再
+   使用可被其他请求覆盖的全局generation，也不提交未clean结束的事务；
+3. deferred backing burst按本次新接受且原先非resident的block更新，只在真实store事件衰减，不能
+   继续读取恒为`None`的`backing_tier`；
+4. schedule end在没有urgent/active pressure时O(1)返回，不读取完整tier stats、不扫描coordinator
+   state；
+5. 把`demoted_blocks`改成真实的`backed_evicted_blocks`或按placement action分别计数；summary只
+   累计数值，候选位置明细仅在diagnostic保留；
+6. 删除不参与决策的GPU residency镜像、空stats回调和只写不读状态；profile仍显示对象成本时才继续
+   合并request trace容器。
+
+若union-preserving placement仍不能严格增加物理prefix，下一项结构候选是扩展hook的pre-forward
+urgent demotion metadata：只为高价值unbacked完整组预留CPU slot并同步GPU→CPU，完成后复用既有
+CPU→SSD路径。它必须先用事件漏斗证明64-window确实缺少足量backed替代组，且预计新增唯一容量能
+覆盖同步复制延迟；不能把所有unbacked victim无条件demote。
+
+### 阶段H：Candidate与比赛目标
 
 Fast通过后才：
 
