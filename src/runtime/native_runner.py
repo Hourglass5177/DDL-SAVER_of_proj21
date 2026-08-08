@@ -849,6 +849,9 @@ def build_output_qualification(
                 or measured_target.get("cached_tokens", 0) <= 0
             ):
                 invalid_reasons.append("target_reuse_not_observed")
+        elif expected_source == "any_external":
+            if not target_sources:
+                invalid_reasons.append("target_external_load_not_observed")
         else:
             if not target_sources:
                 invalid_reasons.append("target_external_load_not_observed")

@@ -231,7 +231,7 @@ def build_tier_growing_point() -> WorkloadPointSpec:
         output_probe_request_id=(
             "tier-growing-recall-tier-gpu-b-turn-09"
         ),
-        output_probe_expected_source="ssd_promotion",
+        output_probe_expected_source="any_external",
     )
 
 

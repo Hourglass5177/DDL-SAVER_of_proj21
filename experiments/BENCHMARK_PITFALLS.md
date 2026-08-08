@@ -45,6 +45,10 @@
   高rate边界同时看dispatch lag，不能把客户端semaphore排队藏在TTFT计时之前。
 - `cached_tokens`细节或external完成事件缺失时，物理来源是`N/A`，不是0，也不能默认归为GPU-local。
   同一请求发生多次external load时要合并所有完整KV group，不能只保留最后一次完成事件。
+- exact-text输出探针不能使用top1候选精确同分的退化尾巴；纯GPU同cached boundary也会因argmax平局
+  翻转。探针suffix应先证明稳定margin，并保持prompt长度、parent LCP和working set不变。
+- output target只能要求策略无关的物理来源类别（如任一external完整恢复）；不能硬编码CPU或SSD，
+  具体tier命中由独立tier qualification证明，否则会把不同replacement结果误判为正确性失败。
 - scorecard只使用已确认的边界和实际存在的service指标；实现中的`>`/`>=`、source改善条件必须与
   当前冲刺书面口径一致，避免代码与结论使用两套通过标准。
 

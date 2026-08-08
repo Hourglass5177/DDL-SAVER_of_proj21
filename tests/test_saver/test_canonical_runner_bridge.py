@@ -598,6 +598,22 @@ def test_any_reused_output_probe_accepts_gpu_or_external_source(source):
     assert qualification["valid"] is True
 
 
+def test_any_external_output_probe_requires_external_source():
+    probe_run = {
+        "expected_source": "any_external",
+        "reference_rows": [
+            {"success": True, "request_id": "prime", "cached_tokens": 0, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+            {"success": True, "request_id": "reference", "cached_tokens": 6, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+        ],
+        "measured_target": {"success": True, "request_id": "target", "cached_tokens": 6, "text": "x", "prompt_tokens": 8, "output_tokens": 2},
+    }
+    manifest = {"output_probe": {"required": True, "expected_source": "any_external"}}
+    no_external = {"external_gpu_loads": {"valid": True, "completed_request_signatures": []}}
+    assert build_output_qualification(manifest, probe_run, no_external)["valid"] is False
+    external = {"external_gpu_loads": {"valid": True, "completed_request_signatures": [_signature("cmpl-target-0-server", [(0, "cpu_primary")])]}}
+    assert build_output_qualification(manifest, probe_run, external)["valid"] is True
+
+
 def test_native_exit_requires_physical_output_and_tier_qualification():
     result = {
         "requests": {"failed": 0},

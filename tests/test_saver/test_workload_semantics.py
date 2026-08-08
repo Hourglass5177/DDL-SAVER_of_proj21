@@ -173,7 +173,7 @@ def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
         "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
         "score_phases": ["recall"],
         "target_request_id": "tier-growing-recall-tier-gpu-b-turn-09",
-        "expected_source": "ssd_promotion",
+        "expected_source": "any_external",
     }
 
 
@@ -280,6 +280,7 @@ def test_every_suite_point_has_an_explicit_same_server_output_probe():
         assert probe["expected_source"] in {
             "gpu_local",
             "ssd_promotion",
+            "any_external",
             "any_reused",
         }
         pool = manifest["resource_pool"]
