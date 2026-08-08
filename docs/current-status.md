@@ -27,23 +27,26 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 当前任务
 
-GPU APC victim回退、materialization生命周期、union-preserving placement与pre-forward demotion均已
-完成并分别被原生Fast证伪；失败路径已经退役，production `chain`保持hook-off和vLLM原生GPU LRU。
-当前唯一任务转为三级去重式CPU置换：CPU压力换入新group时，优先回收同时具有完整GPU resident副本和
-完整SSD ready副本的CPU重复group，避免先牺牲CPU-only probation内容。候选不改GPU victim、不做DMA、
-不维护GPU residency镜像，只在既有CPU oldest-64窗口查询vLLM原生content map。完整历史审计见
+GPU APC victim回退、materialization生命周期、union-preserving placement、pre-forward demotion与
+三层重复副本回收均已完成并被原生Fast证伪；失败路径必须退役，production `chain`保持hook-off和
+vLLM原生GPU LRU。当前唯一任务转为修复CPU作为SSD-backed staging tier的stored-frontier语义：
+`demote_pending`发起真实CPU→SSD backing后不得让scheduler把被拒的protected incoming误标为已存，
+部分接受也不得无声跳过pending尾部。候选不改GPU victim、allocator/refcount或I/O数据路径。完整历史审计见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
 
-- 瓶颈假设：当前inclusive GPU/CPU/SSD副本挤占CPU容量；CPU tier exchange先逐出probation，再逐出
-  backed protected，未利用“GPU与SSD已有完整副本”的零union-loss置换机会。
-- 候选只改变chain的CPU pressure victim优先级：完整`GPU∧SSD`重复group先于probation与普通backed
-  group；LRU、GPU free queue、allocator/refcount、CPU/SSD数据路径和promotion全部不变。
+- 瓶颈证据：最新Fast的48个测量事件中有3次`demote_pending`；三次都同时部分接受前缀并拒绝尾部，
+  `drop_incoming_groups`合计至少72。vLLM对非空store结果按整个offloadable frontier推进stored index，
+  因此这些protected incoming不会在backing完成后重试。
+- 候选在计划存在`demote_pending`时先只提交既有urgent SSD backing，本次CPU store返回暂不可执行且不
+  逐出、不部分写入；scheduler保持stored frontier，后续调度步在SSD ready后重做同一tier-exchange
+  计划。LRU、GPU free queue、allocator/refcount、CPU/SSD payload路径和promotion全部不变。
 - Fast固定Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224和
   `max_model_len=2048`；既有LRU只读继承，不扫描rate、capacity、窗口或策略阈值。
-- 继续条件：至少实际回收一个三层重复group，连续物理prefix严格高于37,744 tokens，total-token
-  throughput不低于3,196.85 tok/s，48/48成功且输出、物理来源、tier qualification有效。
+- 继续条件：至少观测一次`demote_pending`后同一protected incoming被真实CPU store接受，连续物理
+  prefix严格高于37,744 tokens，request goodput不低于2.98213 RPS、total-token throughput不低于
+  3,196.85 tok/s，48/48成功且输出、物理来源、tier qualification有效。
 - Fast任一条件失败即退役该候选。全部通过才重复一次chain，随后用`canonical-capacity-960-blocks`
   做单点容量锚定；正式capacity boundary仍需另行书面Go。
 
@@ -84,9 +87,18 @@ GPU APC victim回退、materialization生命周期、union-preserving placement�
 13. `cf6ee1f`已推送到`gzy`并同步云端源码及安装态vLLM；云端受影响GPU hook、manager、tier exchange
     和物理metrics聚焦回归52项通过，仓库clean。下一轮只从新的可证伪结构假设启动，不恢复或微调本轮
     已失败的union-preserving与pre-forward候选。
-14. 三层去重候选已实现：vLLM content map提供O(1)只读membership，connector在保持hook=None时只绑定
-    查询；CPU oldest-64规划仅对SSD-ready完整group确认GPU副本，回收顺序为三层重复→probation→普通
-    SSD-backed protected。无GPU镜像、DMA或全表扫描；聚焦36项、compileall、patch正反检查通过。
+14. 三层去重候选已实现并完成唯一Fast：vLLM content map提供O(1)只读membership，CPU oldest-64
+    仅查询SSD-ready完整group。8个事件实际回收53个三层重复group-occurrences，物理prefix为37,824，
+    比LRU多80 tokens；但request/token throughput同降0.23747%，按严格guardrail判定No-Go，不重复、
+    不扫参数，production路径退役。
+15. 该Fast同时闭合下一根因：3个`demote_pending`事件分别同时发生部分keep与incoming drop，合计至少
+    72个protected incoming group被跳过。scheduler只要收到非`None`结果就会在有store时把所有group的
+    `next_stored_block_idx`推进到完整frontier；空store也直接推进。因此现有单元测试手工发起“第二次
+    prepare_store”并不代表原生请求会重试，当前应修复这一真实调度语义而非继续置换优先级。
+16. transient defer handshake已实现：pending计划只登记urgent backing并返回`None`，不调用CPU
+    allocator、不逐出、不部分存储；非pending与first-touch终态drop语义不变。失败的GPU membership
+    查询、triple状态/排序/遥测已全部删除。聚焦测试35项通过，包含scheduler首次不推进且下一步重试
+    同一key；compileall、patch正反检查和`git diff --check`通过。
 
 ## 停止条件
 
@@ -130,6 +142,13 @@ GPU APC victim回退、materialization生命周期、union-preserving placement�
   dirty=false；48/48、output、physical与tier qualification有效。7个actual demotion没有改变总连续
   prefix：仍为37,744，GPU-local/external仍为35,744/2,000；吞吐3,191.94 tok/s，比LRU低0.154%，
   因此按停止条件终止该候选。
+- triple-replica Fast authority为
+  `/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-triple-011b095`，commit `011b095`、
+  dirty=false；48/48、candidate输出、物理来源与tier资格有效。物理prefix为37,824，比LRU多80，
+  request goodput为2.97505 RPS、token throughput为3,189.25 tok/s，均比LRU低0.23747%。8个事件实际
+  回收53个三层重复group-occurrences；动作真实但吞吐guardrail失败，候选No-Go。LRU工件自身仍携带
+  旧`expected_source=ssd_promotion`而显示output invalid；按双方共同`any_external`合同离线对账时其
+  CPU-primary target有效，不能把旧合同差异当成candidate优势。
 - 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
   selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
   停止该候选，不写阈值微补丁。

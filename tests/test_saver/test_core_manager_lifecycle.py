@@ -7,6 +7,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    OffloadingConnectorScheduler,
+)
 from vllm.v1.kv_offload.base import PrepareStoreOutput, ReqContext
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.tiering.base import JobResult
@@ -278,31 +281,85 @@ def test_connector_passes_terminal_disposition_to_cpu_policy():
     ]
 
 
-def test_connector_keeps_hook_disabled_and_binds_native_gpu_query():
+def test_connector_records_geometry_and_disables_production_gpu_hook():
     calls = []
-    queries = []
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = SimpleNamespace(
         manager=SimpleNamespace(
             record_cache_geometry=lambda blocks: calls.append(
                 ("geometry", blocks)
-            ),
-            bind_gpu_cache_query=lambda query: calls.append(("query", query)),
+            )
         )
     )
     pool = SimpleNamespace(
         num_gpu_blocks=727,
-        contains_cached_block=lambda key: queries.append(key) is None,
         set_gpu_apc_hook=lambda hook: calls.append(("hook", hook)),
     )
 
     connector.bind_gpu_block_pool(pool)
 
-    assert calls[0] == ("geometry", 727)
-    assert calls[1][0] == "query"
-    assert calls[1][1](b"packed-native-key") is True
-    assert queries == [b"packed-native-key"]
-    assert calls[2] == ("hook", None)
+    assert calls == [("geometry", 727), ("hook", None)]
+
+
+def test_scheduler_retries_store_when_manager_temporarily_defers():
+    key = _key(50)
+    calls = []
+    outputs = iter(
+        (
+            None,
+            PrepareStoreOutput(
+                keys_to_store=[],
+                store_spec=CPULoadStoreSpec(np.asarray([], dtype=np.int64)),
+                evicted_keys=[],
+            ),
+        )
+    )
+
+    def prepare_store(keys, _context):
+        calls.append(tuple(keys))
+        return next(outputs)
+
+    manager = SimpleNamespace(prepare_store=prepare_store)
+    group_state = SimpleNamespace(
+        offload_keys=[key],
+        block_ids=[7],
+        next_stored_block_idx=0,
+    )
+
+    class Status:
+        req = SimpleNamespace(
+            num_computed_tokens=0,
+            num_tokens=16,
+            num_prompt_tokens=16,
+        )
+        req_context = ReqContext("store-retry")
+        max_offload_tokens = None
+        group_states = (group_state,)
+
+        def advance_stored_idx(self, _tokens):
+            group_state.next_stored_block_idx = 1
+
+    scheduler = object.__new__(OffloadingConnectorScheduler)
+    scheduler.manager = manager
+    scheduler.config = SimpleNamespace(
+        block_size_factor=1,
+        offload_prompt_only=False,
+        kv_group_configs=(
+            SimpleNamespace(
+                offloaded_block_size=16,
+                alignment_block_count=None,
+                sliding_window_size_in_blocks=None,
+            ),
+        ),
+    )
+    scheduler._req_status = {"store-retry": Status()}
+    output = SimpleNamespace(num_scheduled_tokens={"store-retry": 16})
+
+    assert scheduler._build_store_jobs(output) == {}
+    assert group_state.next_stored_block_idx == 0
+    assert scheduler._build_store_jobs(output) == {}
+    assert group_state.next_stored_block_idx == 1
+    assert calls == [(key,), (key,)]
 
 
 @pytest.mark.parametrize(

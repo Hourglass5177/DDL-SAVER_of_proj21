@@ -406,7 +406,35 @@ chain engine及专用测试均已删除。锁定版vLLM只保留默认休眠的�
 CRC32、promotion或物理指标，按修改面不再重复Qwen模型Fast；性能基线直接继承已经闭合的hook-off
 authority。
 
-### 阶段H：Candidate与比赛目标
+### 阶段H：三层重复回收与stored-frontier漏洞
+
+三层重复候选只在CPU oldest-64窗口内识别同时具有完整GPU resident与SSD ready副本的完整group，
+并把它们排在probation和普通SSD-backed protected之前。它不启用GPU hook、不维护residency镜像，
+只通过vLLM原生content map做O(1) membership查询。唯一Fast中8个事件实际回收53个group-occurrences，
+物理prefix从LRU的37,744升至37,824（`+80`），说明动作和局部收益都是真实的；但request goodput从
+2.98213降至2.97505 RPS，token throughput从3,196.85降至3,189.25 tok/s，两者均下降0.23747%。
+因此该候选按预设条件No-Go，不重复、不扫描参数，production路径必须退役。
+
+这次Fast暴露了更直接的staging-tier语义错误。48个测量事件中有3次`demote_pending`，每次都同时
+部分接受前缀并拒绝protected incoming尾部，三次`drop_incoming_groups`合计至少72。当前manager先把
+最旧unbacked protected resident加入urgent SSD backing，再把接受的子集传给CPU store；vLLM scheduler
+随后无论结果为空，还是只包含接受子集，都会把该请求所有KV group的`next_stored_block_idx`推进到完整
+offloadable frontier。也就是说，SSD backing虽然真实发生，被拒的incoming却已经被标为“处理完毕”，
+不会像单元测试中手工调用第二次`prepare_store`那样自然重试。
+
+下一候选修复调度语义而不扩写架构：计划一旦包含`demote_pending`，只提交现有urgent backing，不执行
+任何部分CPU逐出或写入，并向scheduler返回暂不可存；stored frontier保持不动。后续调度步先由既有
+`_maybe_process_finished_jobs`闭合SSD结果，再对同一完整frontier重新规划，backed resident此时可作为
+真实victim，incoming才能被CPU接受。该路径不改GPU replacement、allocator/refcount、SSD payload、
+promotion或队列上限，热路径仍为既有oldest-64 `O(64)`规划；没有pending时不增加新分支成本。
+
+实现已经完成并保持单变量：失败的GPU membership查询与triple排序全部删除；pending事件改记
+`retry_pending_groups`且不再冒充终态drop。聚焦测试同时覆盖首次defer零逐出、同request/frontier在
+SSD ready后成功、accepted-prefix加pending-tail整批defer、first-touch终态drop，以及vLLM scheduler
+收到`None`时不推进并在下一步提交同一key。35项聚焦回归、compileall、补丁正反检查和
+`git diff --check`均通过；下一步只运行一次既定Qwen3-4B Fast，不叠加其他placement变化。
+
+### 阶段I：Candidate与比赛目标
 
 Fast通过后才：
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from itertools import chain, islice
 from typing import Any
@@ -127,12 +127,6 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._recent_store_blocks = 0
         self._backing_burst_ewma = 0.0
         self._backing_group_defer_signature: tuple[str, int, int] | None = None
-        self._gpu_cache_contains: Callable[[OffloadKey], bool] | None = None
-
-    def bind_gpu_cache_query(
-        self, query: Callable[[OffloadKey], bool]
-    ) -> None:
-        self._gpu_cache_contains = query
 
     def _tier_exchange_enabled(self) -> bool:
         return bool(
@@ -233,18 +227,11 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 self._coordinator.snapshot(key, ref_count=block.ref_cnt)
                 for key, block in ordered_entries
             ]
-            ssd_backed = all(item.ssd_resident for item in snapshots)
-            triple_duplicate = bool(
-                ssd_backed
-                and self._gpu_cache_contains is not None
-                and all(self._gpu_cache_contains(key) for key in keys)
-            )
             residents.append(
                 TierExchangeResidentGroup(
                     keys=keys,
                     protected=self._tier_exchange_protected(snapshots),
-                    ssd_backed=ssd_backed,
-                    triple_duplicate=triple_duplicate,
+                    ssd_backed=all(item.ssd_resident for item in snapshots),
                 )
             )
 
@@ -267,6 +254,20 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 plan.demote_pending_keys,
                 req_id=req_context.req_id,
             )
+            self._metrics.record(
+                "tier_exchange_store",
+                candidate_identity=TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
+                request_id=req_context.req_id,
+                success=True,
+                keep_cpu_groups=0,
+                drop_incoming_groups=0,
+                retry_pending_groups=plan.drop_incoming_group_count,
+                drop_resident_groups=0,
+                demote_pending_groups=plan.demote_pending_group_count,
+                demote_applied_groups=0,
+                stored_groups=0,
+            )
+            return None
         result = self._prepare_cpu_store(
             key_list,
             req_context,
@@ -283,16 +284,13 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             success=bool(applied),
             keep_cpu_groups=plan.accepted_group_count,
             drop_incoming_groups=plan.drop_incoming_group_count,
+            retry_pending_groups=0,
             drop_resident_groups=(
                 plan.drop_resident_group_count if applied else 0
             ),
             demote_pending_groups=plan.demote_pending_group_count,
             demote_applied_groups=(
                 plan.demote_applied_group_count if applied else 0
-            ),
-            triple_candidate_groups=plan.triple_candidate_group_count,
-            actual_triple_victim_groups=(
-                plan.triple_victim_group_count if applied else 0
             ),
             stored_groups=(
                 len(result.keys_to_store) // expected_groups
@@ -646,11 +644,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             req_id,
             commit_allowed=commit_allowed,
         )
-
-    def bind_gpu_cache_query(
-        self, query: Callable[[OffloadKey], bool]
-    ) -> None:
-        self.primary_tier.bind_gpu_cache_query(query)
 
     def record_cache_geometry(self, gpu_blocks: int) -> None:
         expected_groups = int(self._coordinator.expected_kv_groups)
