@@ -914,6 +914,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "SAVER_GIT_DIRTY": "1" if identity["dirty"] else "0",
             "SAVER_MODEL_ID": str(args.model_path),
             "SAVER_SERVER_PORT": str(args.port),
+            "VLLM_SERVER_DEV_MODE": "1",
         }
     )
     manifest_path = args.manifest or args.trace.with_name("manifest.json")
