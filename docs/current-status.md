@@ -102,6 +102,11 @@ CPU/SSD数据路径。完整历史审计见
 17. handshake已从production退役，非文档代码恢复`cf8383a`语义；聚焦测试33项、compileall和
     `git diff --check`通过。下一候选不得扩展vLLM partial-progress合同或direct staging，只验证一次
     无新增I/O的incoming-vs-resident生存比较；失败即终止CPU tier-exchange策略方向。
+18. 零I/O候选已实现：共享chain核心把既有heat/position次序抽成只读批量ranking；manager只在原
+    pending冲突对oldest-64完整ready/ref0 unbacked resident与pending incoming排名一次。incoming严格
+    胜出才逐出resident，输或平局终态drop tail；低压/证据不足回退oldest LRU。无urgent backing、
+    `None`重试、新SSD I/O或常驻表；聚焦测试44项、compileall和`git diff --check`通过，独立最终审计
+    未发现ranking、fallback、完整组、Ghost closure、热路径或遥测上的P0/P1阻断。
 
 ## 停止条件
 

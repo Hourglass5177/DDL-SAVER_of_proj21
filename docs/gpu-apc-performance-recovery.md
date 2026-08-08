@@ -450,6 +450,14 @@ chain-survival heat/position顺序做一次批量比较：incoming胜则直接�
 group且后续仍有A/B增长请求，具备最便宜的证伪密度。若它不能同时严格增加prefix并守住LRU吞吐，
 CPU tier-exchange策略方向终止，不再进入partial handshake或direct GPU staging。
 
+实现保持上述单变量。共享chain核心只把既有`(heat, -position)`公式抽成只读批量ranking，policy一次
+投影完整组；manager只有首轮计划出现原pending冲突时才排名，并用结果进行一次精确重规划。普通free、
+probation与SSD-backed路径不调用ranking。incoming严格胜出时才形成exact resident victim；输或平局
+终态drop tail；低压或Ghost evidence不足时逐出oldest resident并接受incoming，等价于CPU LRU。
+新增summary仅包含direct-unbacked victim与terminal incoming drop两个计数。额外复杂度为一次
+`O(K+64)`只读rank、最多一次`O(64 log 64)`resident排序和一次线性规划，无`K×64`扫描。聚焦回归
+44项、compileall和`git diff --check`通过；下一步仍只有一次既定Fast。
+
 ### 阶段I：Candidate与比赛目标
 
 Fast通过后才：

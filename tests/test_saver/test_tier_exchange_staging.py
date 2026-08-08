@@ -18,6 +18,7 @@ from src.integration.vllm.offloading.policy import (
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
 )
+from src.saver.engine.chain_survival import ChainSurvivalEvictionGroup
 from src.saver.engine.tier_exchange import (
     TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
     TierExchangeIncomingGroup,
@@ -43,10 +44,12 @@ class _Metrics:
         self.events.append((event, fields))
 
 
-def _manager(policy_mode: str = "chain") -> SAVERPrimaryTierOffloadingManager:
+def _manager(
+    policy_mode: str = "chain", expected_kv_groups: int = 1
+) -> SAVERPrimaryTierOffloadingManager:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
-        expected_kv_groups=1,
+        expected_kv_groups=expected_kv_groups,
         policy_mode=policy_mode,
         ssd_enabled=True,
         backing_mode="deferred",
@@ -84,6 +87,36 @@ def _observe(
         manager._coordinator.decide_store_prefix([key], req_id=request_id)
         manager._coordinator.touch([key], request_id)
         manager._coordinator.finish_request(request_id)
+
+
+def _observe_group(
+    manager: SAVERPrimaryTierOffloadingManager,
+    keys: tuple[bytes, ...],
+    count: int,
+    label: str,
+) -> None:
+    for index in range(count):
+        request_id = f"{label}-{index}"
+        manager._coordinator.observe_request(keys, request_id, 16)
+        manager._coordinator.decide_store_prefix(keys, req_id=request_id)
+        manager._coordinator.touch(keys, request_id)
+        manager._coordinator.finish_request(request_id)
+
+
+def _activate_chain(manager: SAVERPrimaryTierOffloadingManager) -> None:
+    engine = manager._coordinator.eviction_engine
+    assert engine is not None
+    content = b"recalled"
+    key = b"evicted"
+    engine.begin_chain(1)
+    engine.stage_access(1, content, 0, 1)
+    assert engine.close_eviction_decision(
+        1,
+        (ChainSurvivalEvictionGroup(content, (key,), 1),),
+        (key,),
+    ) == 1
+    assert engine.complete_access(1, content, reused=False)
+    assert engine.finish_chain(1, commit_allowed=True)
 
 
 def _insert(
@@ -155,7 +188,7 @@ def test_exchange_core_moves_only_complete_kv_groups() -> None:
     assert plan.required_victims == 2
 
 
-def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
+def test_second_touch_exchange_fallback_evicts_oldest_unbacked_without_io() -> None:
     manager = _manager()
     probation, backed, unbacked_a, unbacked_b = [_key(index) for index in range(4)]
     hot_a, hot_b, hot_pending = [_key(index) for index in range(10, 13)]
@@ -188,38 +221,139 @@ def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
         "drop_resident_groups": 1,
         "demote_pending_groups": 0,
         "demote_applied_groups": 1,
+        "direct_unbacked_victim_groups": 0,
+        "terminal_incoming_drop_groups": 0,
         "stored_groups": 2,
     }
     manager.complete_store(first.keys_to_store, ReqContext("hot-pair"))
     manager.on_request_finished(ReqContext("hot-pair"))
 
     _observe(manager, hot_pending, 1, "hot-pending-history")
-    pending = manager.prepare_store(
-        [hot_pending], ReqContext("hot-pending-first")
-    )
-    assert pending is not None
-    assert pending.keys_to_store == []
-    assert pending.evicted_keys == []
-    assert manager._coordinator.should_persist(unbacked_a)
-    assert manager._coordinator.should_schedule_backing(unbacked_a)
-    assert unbacked_a in manager._coordinator.urgent_backing_keys()
-    pending_event = _exchange_events(manager)[-1]
-    assert pending_event["drop_incoming_groups"] == 1
-    assert pending_event["demote_pending_groups"] == 1
-    assert pending_event["demote_applied_groups"] == 0
-    manager.on_request_finished(ReqContext("hot-pending-first"))
-
-    manager._coordinator.mark_ssd_result(unbacked_a, success=True)
-    applied = manager.prepare_store(
-        [hot_pending], ReqContext("hot-pending-second")
-    )
+    applied = manager.prepare_store([hot_pending], ReqContext("hot-pending"))
     assert applied is not None
     assert applied.keys_to_store == [hot_pending]
     assert applied.evicted_keys == [unbacked_a]
     applied_event = _exchange_events(manager)[-1]
     assert applied_event["drop_incoming_groups"] == 0
     assert applied_event["demote_pending_groups"] == 0
-    assert applied_event["demote_applied_groups"] == 1
+    assert applied_event["demote_applied_groups"] == 0
+    assert applied_event["direct_unbacked_victim_groups"] == 1
+    assert applied_event["terminal_incoming_drop_groups"] == 0
+    assert manager._coordinator.urgent_backing_keys() == ()
+    chain_state = manager._coordinator.eviction_engine.state_summary()
+    assert chain_state["ghost"]["count"] == 3
+    assert chain_state["ghost"]["actual_evicted_physical_blocks"] == 3
+
+
+def test_hotter_incoming_directly_replaces_weakest_unbacked_resident() -> None:
+    manager = _manager()
+    _activate_chain(manager)
+    residents = [_key(index) for index in range(90, 94)]
+    incoming = _key(94)
+    for index, key in enumerate(residents):
+        _observe(manager, key, 2, f"resident-{index}")
+    _observe(manager, incoming, 3, "incoming-hot")
+    _insert(manager, residents)
+    engine = manager._coordinator.eviction_engine
+    before = engine.state_summary()["ghost"]["actual_evicted_physical_blocks"]
+
+    result = manager.prepare_store([incoming], ReqContext("incoming-wins"))
+
+    assert result is not None
+    assert result.keys_to_store == [incoming]
+    assert result.evicted_keys == [residents[0]]
+    assert manager._coordinator.urgent_backing_keys() == ()
+    event = _exchange_events(manager)[-1]
+    assert event["direct_unbacked_victim_groups"] == 1
+    assert event["terminal_incoming_drop_groups"] == 0
+    assert engine.state_summary()["ghost"]["actual_evicted_physical_blocks"] == (
+        before + 1
+    )
+
+
+def test_hotter_unbacked_resident_terminally_drops_incoming() -> None:
+    manager = _manager()
+    _activate_chain(manager)
+    residents = [_key(index) for index in range(100, 104)]
+    incoming = _key(104)
+    for index, key in enumerate(residents):
+        _observe(manager, key, 3, f"resident-hot-{index}")
+    _observe(manager, incoming, 1, "incoming-cold")
+    _insert(manager, residents)
+    resident_before = tuple(manager._policy.blocks)
+    engine = manager._coordinator.eviction_engine
+    ghost_before = engine.state_summary()["ghost"]["count"]
+
+    result = manager.prepare_store([incoming], ReqContext("resident-wins"))
+
+    assert result is not None
+    assert result.keys_to_store == []
+    assert result.evicted_keys == []
+    assert tuple(manager._policy.blocks) == resident_before
+    assert manager._coordinator.urgent_backing_keys() == ()
+    event = _exchange_events(manager)[-1]
+    assert event["direct_unbacked_victim_groups"] == 0
+    assert event["terminal_incoming_drop_groups"] == 1
+    assert engine.state_summary()["ghost"]["count"] == ghost_before
+
+
+def test_resident_win_keeps_accepted_prefix_and_drops_tail() -> None:
+    manager = _manager()
+    _activate_chain(manager)
+    probation = _key(110)
+    protected = [_key(index) for index in range(111, 114)]
+    hot_a, hot_b = _key(114), _key(115)
+    _observe(manager, probation, 1, "probation")
+    for index, key in enumerate(protected):
+        _observe(manager, key, 3, f"protected-{index}")
+    _observe(manager, hot_a, 1, "prefix")
+    _observe(manager, hot_b, 1, "tail")
+    _insert(manager, [probation, *protected])
+
+    result = manager.prepare_store([hot_a, hot_b], ReqContext("prefix-tail"))
+
+    assert result is not None
+    assert result.keys_to_store == [hot_a]
+    assert result.evicted_keys == [probation]
+    assert manager._policy.get(hot_b) is None
+    assert all(manager._policy.get(key) is not None for key in protected)
+    assert manager._coordinator.urgent_backing_keys() == ()
+    event = _exchange_events(manager)[-1]
+    assert event["keep_cpu_groups"] == 1
+    assert event["drop_incoming_groups"] == 1
+    assert event["direct_unbacked_victim_groups"] == 0
+    assert event["terminal_incoming_drop_groups"] == 1
+
+
+def test_multi_kv_fallback_evicts_one_complete_oldest_group() -> None:
+    manager = _manager(expected_kv_groups=2)
+    oldest = (
+        _key(120),
+        _key(120)[:-4] + (1).to_bytes(4, "big"),
+    )
+    newer = (
+        _key(121),
+        _key(121)[:-4] + (1).to_bytes(4, "big"),
+    )
+    incoming = (
+        _key(122),
+        _key(122)[:-4] + (1).to_bytes(4, "big"),
+    )
+    _observe_group(manager, oldest, 2, "oldest")
+    _observe_group(manager, newer, 2, "newer")
+    _observe_group(manager, incoming, 1, "incoming")
+    _insert(manager, [*oldest, *newer])
+
+    result = manager.prepare_store(incoming, ReqContext("multi-kv"))
+
+    assert result is not None
+    assert result.keys_to_store == list(incoming)
+    assert result.evicted_keys == list(oldest)
+    assert all(manager._policy.get(key) is not None for key in newer)
+    assert manager._coordinator.urgent_backing_keys() == ()
+    event = _exchange_events(manager)[-1]
+    assert event["direct_unbacked_victim_groups"] == 1
+    assert event["terminal_incoming_drop_groups"] == 0
 
 
 @pytest.mark.parametrize("operation", ("store", "promotion"))

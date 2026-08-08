@@ -6,7 +6,7 @@ import math
 import time
 from collections import OrderedDict
 from collections.abc import Collection, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain, islice
 from typing import Any
 
@@ -147,7 +147,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         )
 
     def _plan_tier_exchange_store(
-        self, key_list: list[OffloadKey]
+        self, key_list: list[OffloadKey], req_id: str
     ) -> TierExchangePlan:
         expected_groups = int(self._coordinator.expected_kv_groups)
         incoming_by_content: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
@@ -219,6 +219,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 len(keys) != expected_groups
                 or {int(get_offload_group_idx(key)) for key in keys}
                 != set(range(expected_groups))
+                or any(not block.is_ready for _key, block in ordered_entries)
                 or any(block.ref_cnt != 0 for _key, block in ordered_entries)
                 or any(key in offered for key in keys)
             ):
@@ -235,11 +236,51 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 )
             )
 
-        return plan_tier_exchange_store(
+        plan = plan_tier_exchange_store(
             incoming=tuple(incoming),
             residents_lru=tuple(residents),
             free_blocks=self._get_num_free_blocks(),
             expected_group_size=expected_groups,
+        )
+        if not plan.demote_pending_keys:
+            return plan
+
+        pending_incoming = tuple(
+            group
+            for group in incoming[plan.accepted_group_count:]
+            if group.new_keys and group.protected
+        )
+        unbacked_residents = tuple(
+            group
+            for group in residents
+            if group.protected and not group.ssd_backed
+        )
+        ranking = self._coordinator.rank_tier_exchange_groups(
+            (
+                *(group.keys for group in unbacked_residents),
+                *(group.keys for group in pending_incoming),
+            ),
+            req_id=req_id,
+        )
+        rank_by_content = dict(ranking.ranks)
+
+        def with_rank(
+            group: TierExchangeIncomingGroup | TierExchangeResidentGroup,
+        ) -> TierExchangeIncomingGroup | TierExchangeResidentGroup:
+            content = self._coordinator.content_id(group.keys[0])
+            return (
+                replace(group, survival_rank=rank_by_content[content])
+                if content in rank_by_content
+                else group
+            )
+
+        return plan_tier_exchange_store(
+            incoming=tuple(with_rank(group) for group in incoming),
+            residents_lru=tuple(with_rank(group) for group in residents),
+            free_blocks=self._get_num_free_blocks(),
+            expected_group_size=expected_groups,
+            resolve_unbacked_conflicts=True,
+            survival_lru_fallback=ranking.lru_fallback,
         )
 
     def _prepare_tier_exchange_store(
@@ -249,11 +290,6 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         key_list: list[OffloadKey],
         req_context: ReqContext,
     ) -> PrepareStoreOutput | None:
-        if plan.demote_pending_keys:
-            self._coordinator.request_tier_exchange_backing(
-                plan.demote_pending_keys,
-                req_id=req_context.req_id,
-            )
         result = self._prepare_cpu_store(
             key_list,
             req_context,
@@ -276,6 +312,14 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             demote_pending_groups=plan.demote_pending_group_count,
             demote_applied_groups=(
                 plan.demote_applied_group_count if applied else 0
+            ),
+            direct_unbacked_victim_groups=(
+                plan.direct_unbacked_victim_group_count if applied else 0
+            ),
+            terminal_incoming_drop_groups=(
+                plan.terminal_incoming_drop_group_count
+                if result is not None
+                else 0
             ),
             stored_groups=(
                 len(result.keys_to_store) // expected_groups
@@ -348,7 +392,9 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             key_list = filtered
         tier_exchange_plan: TierExchangePlan | None = None
         if self._tier_exchange_enabled():
-            tier_exchange_plan = self._plan_tier_exchange_store(key_list)
+            tier_exchange_plan = self._plan_tier_exchange_store(
+                key_list, req_context.req_id
+            )
             accepted_keys = set(tier_exchange_plan.accepted_keys)
             key_list = [key for key in key_list if key in accepted_keys]
         for (accepted, reason, target_tier, backing_tier), count in (

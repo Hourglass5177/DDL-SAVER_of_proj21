@@ -77,6 +77,13 @@ class ChainSurvivalDecision:
 
 
 @dataclass(frozen=True)
+class ChainSurvivalRanking:
+    ranks: tuple[tuple[Hashable, tuple[float, int]], ...]
+    reason: str
+    lru_fallback: bool
+
+
+@dataclass(frozen=True)
 class _ContentMetadata:
     cohort_id: Hashable
     position: int
@@ -430,9 +437,7 @@ class EvidenceGatedChainSurvivalEngine:
         evicted = self._fast_evicted_blocks + self._slow_evicted_blocks / 4.0
         return recalled / evicted if evicted > 0.0 else 0.0
 
-    def preflight_lru_fallback_reason(
-        self, *, pressure: float | None
-    ) -> str | None:
+    def _lru_fallback_reason(self, pressure: float | None) -> str | None:
         if pressure is None:
             bounded_pressure = 0.0
         else:
@@ -443,9 +448,69 @@ class EvidenceGatedChainSurvivalEngine:
         if bounded_pressure <= CHAIN_SURVIVAL_LRU_BYPASS_PRESSURE:
             return "chain_survival_low_pressure_hard_lru"
         if self._takeover_evidence() < CHAIN_SURVIVAL_TAKEOVER_THRESHOLD:
-            self._evidence_bypass_decision_count += 1
             return "chain_survival_insufficient_ghost_evidence_hard_lru"
         return None
+
+    def preflight_lru_fallback_reason(
+        self, *, pressure: float | None
+    ) -> str | None:
+        reason = self._lru_fallback_reason(pressure)
+        if reason == "chain_survival_insufficient_ghost_evidence_hard_lru":
+            self._evidence_bypass_decision_count += 1
+        return reason
+
+    def _rank_candidate(
+        self,
+        candidate: ChainSurvivalCandidate,
+        current_generation: int,
+    ) -> tuple[float, int]:
+        content_id = candidate.logical_content_id
+        pending_chain = self._pending_chains.get(current_generation)
+        if (
+            pending_chain is not None
+            and pending_chain.cohort_id is not None
+            and content_id in pending_chain.content_positions
+        ):
+            return (
+                self._heat(pending_chain.cohort_id, current_generation),
+                -pending_chain.content_positions[content_id],
+            )
+        metadata = self._content_metadata.get(content_id)
+        if metadata is None:
+            return 0.0, 1
+        return (
+            self._heat(metadata.cohort_id, current_generation),
+            -metadata.position,
+        )
+
+    def rank_survival_candidates(
+        self,
+        candidates: Sequence[ChainSurvivalCandidate],
+        *,
+        pressure: float | None,
+        generation: int | None = None,
+    ) -> ChainSurvivalRanking:
+        """Read the existing survival rank for one caller-bounded batch."""
+
+        fallback_reason = self._lru_fallback_reason(pressure)
+        if fallback_reason is not None:
+            return ChainSurvivalRanking((), fallback_reason, True)
+        current_generation = (
+            self._latest_generation if generation is None else int(generation)
+        )
+        ranks = tuple(
+            (
+                candidate.logical_content_id,
+                self._rank_candidate(candidate, current_generation),
+            )
+            for candidate in candidates
+            if candidate.complete
+        )
+        return ChainSurvivalRanking(
+            ranks,
+            "lowest_chain_heat_then_deepest_position_then_lru",
+            False,
+        )
 
     def select_victims(
         self,
@@ -469,30 +534,12 @@ class EvidenceGatedChainSurvivalEngine:
         current_generation = (
             self._latest_generation if generation is None else int(generation)
         )
-        pending_chain = self._pending_chains.get(current_generation)
-
-        def rank(candidate: ChainSurvivalCandidate) -> tuple[float, int]:
-            content_id = candidate.logical_content_id
-            if (
-                pending_chain is not None
-                and pending_chain.cohort_id is not None
-                and content_id in pending_chain.content_positions
-            ):
-                return (
-                    self._heat(
-                        pending_chain.cohort_id, current_generation
-                    ),
-                    -pending_chain.content_positions[content_id],
-                )
-            metadata = self._content_metadata.get(content_id)
-            if metadata is None:
-                return 0.0, 1
-            return (
-                self._heat(metadata.cohort_id, current_generation),
-                -metadata.position,
-            )
-
-        ranked = sorted(complete, key=rank)
+        ranked = sorted(
+            complete,
+            key=lambda candidate: self._rank_candidate(
+                candidate, current_generation
+            ),
+        )
         selected: list[ChainSurvivalCandidate] = []
         released = 0
         for candidate in ranked:
