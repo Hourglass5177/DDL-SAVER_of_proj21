@@ -62,8 +62,9 @@ recall从135提前到323并消除额外SSD load，但73次takeover仍未增加�
 6. lifecycle Fast已完成：物理prefix仍为37,744，吞吐3,193.42 tok/s、比LRU低0.107%；按停止条件
    不重复run、不再调整证据或EWMA，已升级到request/group级keep/demote/drop规划。
 7. 当前结构候选只允许零复制的union-preserving placement：vLLM同时提供原生victim集合；只有原生
-   会丢unbacked完整组且窗口有足量完整CPU/SSD-ready组时才接管。custom不得逐出unbacked；CPU-ready
-   exact closure后复用现有urgent CPU→SSD backing，SSD-ready不发I/O。
+   会逐出下层无ready副本的必需group member，且窗口有足量完整CPU/SSD-ready组精确满足required时才
+   接管。custom不得逐出unbacked；CPU-ready exact closure后复用现有urgent CPU→SSD backing，
+   SSD-ready不发I/O。
 8. 当前hook并未执行真实demotion。若上述零复制候选仍无物理收益，才评估pre-forward同步GPU→CPU
    urgent demotion；不能把`demoted_blocks`遥测误解为已经复制payload。
 

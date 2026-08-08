@@ -7,7 +7,7 @@ index 4202f52..777a221 100644
 -from typing import Any
 +from typing import Any, Protocol
 
-@@ -33,2 +33,53 @@ logger = init_logger(__name__)
+@@ -33,2 +33,54 @@ logger = init_logger(__name__)
 
 +class GPUAPCHook(Protocol):
 +    """Optional scheduler policy hook for GPU prefix-cache placement."""
@@ -45,6 +45,7 @@ index 4202f52..777a221 100644
 +        self,
 +        request_id: str,
 +        candidates: Sequence[tuple[int, BlockHashWithGroupId]],
++        native_victim_handles: Sequence[int],
 +        required: int,
 +    ) -> tuple[Any, Sequence[int]] | None: ...
 +
@@ -178,7 +179,7 @@ index 4202f52..777a221 100644
 +            )
 +        elif self.enable_caching:
              for block in ret:
-@@ -364 +499,70 @@ class BlockPool:
+@@ -364 +499,77 @@ class BlockPool:
 
 +    def _get_new_blocks_with_gpu_apc_hook(
 +        self, request_id: str, num_blocks: int
@@ -219,7 +220,14 @@ index 4202f52..777a221 100644
 +
 +        hook = self.gpu_apc_hook
 +        assert hook is not None
-+        decision = hook.select_victims(request_id, candidates, required)
++        native_victim_handles = tuple(
++            handle
++            for handle, block in enumerate(window[:num_blocks])
++            if block.block_hash is not None
++        )
++        decision = hook.select_victims(
++            request_id, candidates, native_victim_handles, required
++        )
 +        if decision is None:
 +            return None
 +        token, selected_handles = decision

@@ -213,6 +213,7 @@ def test_gpu_evidence_fallback_skips_candidate_projection(monkeypatch) -> None:
 
     plan, handles, reason, candidate_classes = coordinator.select_gpu_eviction(
         ((0, _key(3)),),
+        (0,),
         PolicySignals(Tier.GPU, 1.0, 1, "request"),
     )
 

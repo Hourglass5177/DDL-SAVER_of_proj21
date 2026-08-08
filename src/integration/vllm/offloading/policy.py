@@ -92,8 +92,11 @@ class _GPUAPCEvictionPlan:
     generation: int | None
     selected_keys: tuple[OffloadKey, ...]
     selected_groups: tuple[ChainSurvivalEvictionGroup, ...]
+    selected_group_backing_classes: tuple[str, ...] = ()
     selected_backing_classes: tuple[str, ...] = ()
     selected_logical_positions: tuple[int | None, ...] = ()
+    native_union_loss_blocks: int = 0
+    union_gain_blocks: int = 0
     request_id: str | None = None
 
 
@@ -744,14 +747,19 @@ class SAVERPolicyCoordinator:
         block = self._cpu_blocks.get(key)
         return block is None or block.is_ready
 
+    def ssd_is_ready(self, key: OffloadKey) -> bool:
+        state = self._states.get(key)
+        return state is not None and state.ssd_resident
+
     def gpu_backing_class(self, keys: Sequence[OffloadKey]) -> str:
+        if keys and all(self.ssd_is_ready(key) for key in keys):
+            return "ssd_ready"
         if keys and all(self.cpu_is_ready(key) for key in keys):
             return "cpu_ready"
         if keys and all(
-            (state := self._states.get(key)) is not None and state.ssd_resident
-            for key in keys
+            self.cpu_is_ready(key) or self.ssd_is_ready(key) for key in keys
         ):
-            return "ssd_ready"
+            return "mixed_ready"
         return "unbacked"
 
     def _project_gpu_eviction_candidates(
@@ -918,6 +926,7 @@ class SAVERPolicyCoordinator:
     def select_gpu_eviction(
         self,
         candidates: Sequence[tuple[int, OffloadKey]],
+        native_victim_handles: Sequence[int],
         signals: PolicySignals,
     ) -> tuple[
         _GPUAPCEvictionPlan | None,
@@ -958,8 +967,37 @@ class SAVERPolicyCoordinator:
         )
 
         required = int(signals.required_units)
+        native_handles = {int(handle) for handle in native_victim_handles}
+        native_union_loss_contents = {
+            self.content_id(key)
+            for handle, key in candidates[:CHAIN_SURVIVAL_CANDIDATE_WINDOW]
+            if int(handle) in native_handles
+            and not self.cpu_is_ready(key)
+            and not self.ssd_is_ready(key)
+        }
+        native_union_loss_blocks = len(native_union_loss_contents)
+        if native_union_loss_blocks == 0:
+            return (
+                None,
+                (),
+                "gpu_apc_native_lru_no_union_loss",
+                candidate_classes,
+            )
+
+        recoverable = tuple(
+            item
+            for item in projected
+            if item[3] in {"cpu_ready", "ssd_ready", "mixed_ready"}
+        )
+        if sum(item[0].release_units for item in recoverable) < required:
+            return (
+                None,
+                (),
+                "gpu_apc_native_lru_insufficient_recoverable_groups",
+                candidate_classes,
+            )
         decision = self.gpu_eviction_engine.select_victims(
-            tuple(item[0] for item in projected),
+            tuple(item[0] for item in recoverable),
             required,
             pressure=signals.pressure,
             generation=generation,
@@ -972,7 +1010,7 @@ class SAVERPolicyCoordinator:
                 candidate_classes,
             )
 
-        by_content = {item[0].logical_content_id: item for item in projected}
+        by_content = {item[0].logical_content_id: item for item in recoverable}
         selected = tuple(
             by_content[content] for content in decision.logical_content_ids
         )
@@ -980,6 +1018,8 @@ class SAVERPolicyCoordinator:
         selected_handles = tuple(int(handle) for handle in decision.physical_keys)
         if len(selected_handles) != required:
             return None, (), "gpu_apc_incomplete_selection", candidate_classes
+        if set(selected_handles) == native_handles:
+            return None, (), "gpu_apc_native_lru_same_victims", candidate_classes
         key_by_handle = {int(handle): key for handle, key in candidates}
         selected_keys = tuple(key_by_handle[handle] for handle in selected_handles)
         selected_groups = tuple(
@@ -992,24 +1032,43 @@ class SAVERPolicyCoordinator:
             )
             for candidate, keys, groups, _backing_class in selected
         )
+        selected_group_backing_classes = tuple(item[3] for item in selected)
         selected_backing_classes = tuple(
             backing_class
             for candidate, _keys, _groups, backing_class in selected
             for _handle in candidate.physical_keys
         )
+        selected_union_loss_blocks = sum(
+            1
+            for candidate, _keys, _groups, backing_class in selected
+            if backing_class == "unbacked"
+        )
+        union_gain_blocks = (
+            native_union_loss_blocks - selected_union_loss_blocks
+        )
+        if union_gain_blocks <= 0:
+            return (
+                None,
+                (),
+                "gpu_apc_native_lru_no_union_gain",
+                candidate_classes,
+            )
         return (
             _GPUAPCEvictionPlan(
                 generation=generation,
                 selected_keys=selected_keys,
                 selected_groups=selected_groups,
+                selected_group_backing_classes=selected_group_backing_classes,
                 selected_backing_classes=selected_backing_classes,
                 selected_logical_positions=tuple(
                     self.logical_block_position(key) for key in selected_keys
                 ),
+                native_union_loss_blocks=native_union_loss_blocks,
+                union_gain_blocks=union_gain_blocks,
                 request_id=signals.request_id,
             ),
             selected_handles,
-            f"gpu_apc_chain_global_{decision.reason}",
+            f"gpu_apc_chain_union_preserving_{decision.reason}",
             candidate_classes,
         )
 
@@ -1029,6 +1088,21 @@ class SAVERPolicyCoordinator:
         )
         for key in applied_keys:
             self.mark_gpu_resident(key, False)
+        if committed and self.ssd_enabled:
+            cpu_staged = tuple(
+                key
+                for group, backing_class in zip(
+                    plan.selected_groups,
+                    plan.selected_group_backing_classes,
+                )
+                if backing_class in {"cpu_ready", "mixed_ready"}
+                for key in group.physical_keys
+                if self.cpu_is_ready(key) and not self.ssd_is_ready(key)
+            )
+            self.request_tier_exchange_backing(
+                cpu_staged,
+                req_id=plan.request_id,
+            )
         return committed
 
     def close_gpu_native_eviction(
@@ -1224,6 +1298,7 @@ class SAVERGPUAPCHook:
         self,
         request_id: str,
         candidates: Sequence[tuple[int, bytes]],
+        native_victim_handles: Sequence[int],
         required: int,
     ) -> tuple[_GPUAPCEvictionPlan, tuple[int, ...]] | None:
         started = time.perf_counter()
@@ -1233,6 +1308,7 @@ class SAVERGPUAPCHook:
         plan, handles, reason, candidate_classes = (
             self.coordinator.select_gpu_eviction(
                 policy_candidates,
+                native_victim_handles,
                 PolicySignals(Tier.GPU, 1.0, int(required), request_id),
             )
         )
@@ -1252,6 +1328,9 @@ class SAVERGPUAPCHook:
                 ssd_ready_candidate_blocks=candidate_classes.count("ssd_ready"),
                 unbacked_candidate_blocks=candidate_classes.count("unbacked"),
                 incomplete_candidate_blocks=candidate_classes.count("incomplete"),
+                mixed_ready_candidate_blocks=candidate_classes.count(
+                    "mixed_ready"
+                ),
                 cpu_ready_selected_blocks=(
                     0
                     if plan is None
@@ -1267,10 +1346,20 @@ class SAVERGPUAPCHook:
                     if plan is None
                     else plan.selected_backing_classes.count("unbacked")
                 ),
+                mixed_ready_selected_blocks=(
+                    0
+                    if plan is None
+                    else plan.selected_backing_classes.count("mixed_ready")
+                ),
                 selected_logical_positions=(
                     [] if plan is None else plan.selected_logical_positions
                 ),
                 position_basis="absolute_prefix_block_index",
+                native_union_loss_blocks=(
+                    0 if plan is None else plan.native_union_loss_blocks
+                ),
+                selected_union_loss_blocks=0,
+                union_gain_blocks=(0 if plan is None else plan.union_gain_blocks),
             )
         if plan is None:
             return None
@@ -1322,18 +1411,34 @@ class SAVERGPUAPCHook:
         )
         cpu_ready = applied_classes.count("cpu_ready")
         ssd_ready = applied_classes.count("ssd_ready")
+        mixed_ready = applied_classes.count("mixed_ready")
         unbacked = applied_classes.count("unbacked")
+        exact = tuple(applied_keys) == plan.selected_keys
+        backing_requested = (
+            sum(
+                self.coordinator.cpu_is_ready(key)
+                and not self.coordinator.ssd_is_ready(key)
+                for key in applied_keys
+            )
+            if exact and committed and self.coordinator.ssd_enabled
+            else 0
+        )
         if self.coordinator.metrics is not None:
             self.coordinator.metrics.record(
                 "gpu_apc_victim_applied",
-                success=tuple(applied_keys) == plan.selected_keys,
+                success=exact,
                 blocks=len(applied_keys),
                 selected_blocks=len(plan.selected_keys),
                 applied_blocks=len(applied_keys),
-                demoted_blocks=cpu_ready + ssd_ready,
+                demoted_blocks=0,
                 dropped_blocks=unbacked,
+                backed_evicted_blocks=cpu_ready + ssd_ready + mixed_ready,
+                backing_requested_blocks=backing_requested,
+                union_loss_blocks=unbacked,
+                union_gain_blocks=(plan.union_gain_blocks if exact else 0),
                 cpu_ready_blocks=cpu_ready,
                 ssd_ready_blocks=ssd_ready,
+                mixed_ready_blocks=mixed_ready,
                 unbacked_blocks=unbacked,
                 committed_groups=committed,
                 request_id=plan.request_id,

@@ -176,6 +176,7 @@ def test_lru_policy_leaves_gpu_victim_choice_to_native_lru() -> None:
 
     plan, handles, reason, _candidate_classes = coordinator.select_gpu_eviction(
         ((0, _key(3)),),
+        (0,),
         signals=PolicySignals(Tier.GPU, 1.0, 1),
     )
 
@@ -218,8 +219,10 @@ def test_vllm_pool_bypasses_hook_for_more_than_64_new_blocks() -> None:
         def complete_access(self, request_id, completed_blocks):
             del request_id, completed_blocks
 
-        def select_victims(self, request_id, candidates, required):
-            del request_id, candidates, required
+        def select_victims(
+            self, request_id, candidates, native_victim_handles, required
+        ):
+            del request_id, candidates, native_victim_handles, required
             self.victim_calls += 1
             return None
 
@@ -247,8 +250,10 @@ def test_vllm_pool_blank_queue_head_skips_gpu_selector_window() -> None:
         def __init__(self) -> None:
             self.victim_calls = 0
 
-        def select_victims(self, request_id, candidates, required):
-            del request_id, candidates, required
+        def select_victims(
+            self, request_id, candidates, native_victim_handles, required
+        ):
+            del request_id, candidates, native_victim_handles, required
             self.victim_calls += 1
             return None
 
@@ -290,8 +295,10 @@ def test_vllm_pool_mixed_window_allocates_blanks_without_evicting_cached_head() 
             self.victim_calls = 0
             self.native_closures = 0
 
-        def select_victims(self, request_id, candidates, required):
-            del request_id, candidates, required
+        def select_victims(
+            self, request_id, candidates, native_victim_handles, required
+        ):
+            del request_id, candidates, native_victim_handles, required
             self.victim_calls += 1
             return None
 
@@ -331,7 +338,49 @@ def test_vllm_pool_mixed_window_allocates_blanks_without_evicting_cached_head() 
     assert metrics.allocated == allocated
 
 
-def test_gpu_apc_accepts_a_complete_single_group() -> None:
+def test_vllm_pool_reports_native_boundary_before_using_later_blanks() -> None:
+    class RecordingHook:
+        admission_enabled = False
+
+        def __init__(self) -> None:
+            self.selection = None
+
+        def select_victims(
+            self, request_id, candidates, native_victim_handles, required
+        ):
+            self.selection = (
+                request_id,
+                tuple(candidates),
+                tuple(native_victim_handles),
+                required,
+            )
+            return "selection", (0,)
+
+        def close_victims(self, token, applied):
+            del token, applied
+
+    pool = BlockPool(num_gpu_blocks=6, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(5)
+    keys = (_key(46), _key(47), _key(48))
+    for block, key in zip(blocks[:3], keys):
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+    pool.free_blocks(blocks, prepend=True)
+    hook = RecordingHook()
+    pool.set_gpu_apc_hook(hook)
+
+    allocated = pool.get_new_blocks(3, "mixed-boundary-owner")
+
+    assert allocated == [blocks[3], blocks[4], blocks[0]]
+    assert hook.selection == (
+        "mixed-boundary-owner",
+        ((0, keys[0]), (1, keys[1]), (2, keys[2])),
+        (0, 1, 2),
+        1,
+    )
+
+
+def test_gpu_apc_replaces_an_unbacked_native_victim_with_recoverable_group() -> None:
     coordinator = SAVERPolicyCoordinator(
         block_tokens=16,
         policy_mode="chain",
@@ -339,13 +388,100 @@ def test_gpu_apc_accepts_a_complete_single_group() -> None:
     )
     _activate_ghost_evidence(coordinator)
     hook = SAVERGPUAPCHook(coordinator)
+    unbacked, cpu_ready = _key(4), _key(5)
+    coordinator.mark_cpu_resident(cpu_ready, True)
 
     coordinator.begin_request("single-owner")
-    selected = hook.select_victims("single-owner", ((7, _key(4, 0)),), 1)
+    selected = hook.select_victims(
+        "single-owner",
+        ((7, unbacked), (8, cpu_ready)),
+        (7,),
+        1,
+    )
 
     assert selected is not None
     _token, handles = selected
-    assert handles == (7,)
+    assert handles == (8,)
+
+
+def test_gpu_apc_keeps_native_lru_when_it_loses_no_unique_group() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        expected_kv_groups=1,
+    )
+    _activate_ghost_evidence(coordinator)
+    native, alternate = _key(6), _key(7)
+    coordinator.mark_cpu_resident(native, True)
+    coordinator.mark_cpu_resident(alternate, True)
+    coordinator.begin_request("no-loss-owner")
+
+    assert (
+        SAVERGPUAPCHook(coordinator).select_victims(
+            "no-loss-owner",
+            ((0, native), (1, alternate)),
+            (0,),
+            1,
+        )
+        is None
+    )
+
+
+def test_gpu_apc_requires_enough_complete_recoverable_groups() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        expected_kv_groups=2,
+    )
+    _activate_ghost_evidence(coordinator)
+    unbacked = (_key(8, 0), _key(8, 1))
+    incomplete_ready = _key(9, 0)
+    coordinator.mark_cpu_resident(incomplete_ready, True)
+    coordinator.begin_request("insufficient-owner")
+    assert coordinator.gpu_eviction_engine is not None
+
+    with patch.object(
+        coordinator.gpu_eviction_engine,
+        "select_victims",
+        wraps=coordinator.gpu_eviction_engine.select_victims,
+    ) as select_victims:
+        selected = SAVERGPUAPCHook(coordinator).select_victims(
+            "insufficient-owner",
+            ((0, unbacked[0]), (1, unbacked[1]), (2, incomplete_ready)),
+            (0, 1),
+            2,
+        )
+
+    assert selected is None
+    assert select_victims.call_count == 0
+
+
+def test_gpu_apc_multi_group_cannot_take_over_single_physical_victim() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        expected_kv_groups=2,
+    )
+    _activate_ghost_evidence(coordinator)
+    unbacked = (_key(18, 0), _key(18, 1))
+    cpu_ready = (_key(19, 0), _key(19, 1))
+    for key in cpu_ready:
+        coordinator.mark_cpu_resident(key, True)
+    coordinator.begin_request("single-physical-owner")
+
+    selected = SAVERGPUAPCHook(coordinator).select_victims(
+        "single-physical-owner",
+        (
+            (0, unbacked[0]),
+            (1, unbacked[1]),
+            (2, cpu_ready[0]),
+            (3, cpu_ready[1]),
+        ),
+        (0,),
+        1,
+    )
+
+    assert selected is None
 
 
 def test_gpu_apc_selection_is_bounded_to_oldest_64_candidates() -> None:
@@ -357,13 +493,15 @@ def test_gpu_apc_selection_is_bounded_to_oldest_64_candidates() -> None:
     _activate_ghost_evidence(coordinator)
     hook = SAVERGPUAPCHook(coordinator)
     candidates = tuple((index, _key(10 + index)) for index in range(65))
+    for _handle, key in candidates[1:64]:
+        coordinator.mark_cpu_resident(key, True)
 
     coordinator.begin_request("window-owner")
-    selected = hook.select_victims("window-owner", candidates, 64)
+    selected = hook.select_victims("window-owner", candidates, (0,), 1)
 
     assert selected is not None
     _token, handles = selected
-    assert handles == tuple(range(64))
+    assert handles == (1,)
 
 
 def test_gpu_apc_falls_back_when_required_units_exceed_64_window() -> None:
@@ -377,7 +515,15 @@ def test_gpu_apc_falls_back_when_required_units_exceed_64_window() -> None:
     candidates = tuple((index, _key(80 + index)) for index in range(65))
 
     coordinator.begin_request("oversized-owner")
-    assert hook.select_victims("oversized-owner", candidates, 65) is None
+    assert (
+        hook.select_victims(
+            "oversized-owner",
+            candidates,
+            tuple(range(65)),
+            65,
+        )
+        is None
+    )
 
 
 def test_gpu_apc_active_takeover_ranks_all_backing_tiers_globally_once() -> None:
@@ -410,16 +556,18 @@ def test_gpu_apc_active_takeover_ranks_all_backing_tiers_globally_once() -> None
         selected = hook.select_victims(
             "tier-owner",
             ((0, unbacked), (1, ssd_ready), (2, cpu_ready)),
+            (0,),
             2,
         )
 
     assert selected is not None
     plan, handles = selected
-    assert handles == (0, 1)
-    assert plan.selected_backing_classes == ("unbacked", "ssd_ready")
+    assert handles == (1, 2)
+    assert plan.selected_backing_classes == ("ssd_ready", "cpu_ready")
+    assert plan.native_union_loss_blocks == 1
     assert backing_class.call_count == 3
     assert select_victims.call_count == 1
-    assert len(select_victims.call_args.args[0]) == 3
+    assert len(select_victims.call_args.args[0]) == 2
 
 
 def test_gpu_apc_cross_tier_engine_fallback_returns_native_lru() -> None:
@@ -439,6 +587,7 @@ def test_gpu_apc_cross_tier_engine_fallback_returns_native_lru() -> None:
         hook.select_victims(
             "fallback-owner",
             ((0, unbacked), (1, ssd_ready), (2, cpu_ready)),
+            (0,),
             2,
         )
         is None
@@ -481,13 +630,120 @@ def test_gpu_apc_projects_only_complete_kv_groups_into_global_ranking() -> None:
             (3, cpu_ready[0]),
             (4, cpu_ready[1]),
         ),
+        (0, 1),
         2,
     )
 
     assert selected is not None
     plan, handles = selected
-    assert handles == (0, 1)
-    assert plan.selected_backing_classes == ("unbacked", "unbacked")
+    assert handles == (3, 4)
+    assert plan.selected_backing_classes == ("cpu_ready", "cpu_ready")
+
+
+def test_gpu_apc_counts_partial_native_group_as_union_loss() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        expected_kv_groups=2,
+    )
+    _activate_ghost_evidence(coordinator)
+    unbacked = (_key(147, 0), _key(147, 1))
+    cpu_ready = (_key(148, 0), _key(148, 1))
+    incomplete_native = _key(149, 0)
+    for key in cpu_ready:
+        coordinator.mark_cpu_resident(key, True)
+    coordinator.observe_ssd_resident(incomplete_native)
+    coordinator.begin_request("partial-native-owner")
+
+    selected = SAVERGPUAPCHook(coordinator).select_victims(
+        "partial-native-owner",
+        (
+            (0, unbacked[0]),
+            (1, unbacked[1]),
+            (2, cpu_ready[0]),
+            (3, cpu_ready[1]),
+            (4, incomplete_native),
+        ),
+        (0, 4),
+        2,
+    )
+
+    assert selected is not None
+    plan, handles = selected
+    assert handles == (2, 3)
+    assert plan.native_union_loss_blocks == 1
+    assert plan.union_gain_blocks == 1
+
+
+def test_gpu_apc_counts_incomplete_window_native_member_as_union_loss() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        expected_kv_groups=2,
+    )
+    _activate_ghost_evidence(coordinator)
+    incomplete_unbacked = _key(168, 0)
+    cpu_ready = (_key(169, 0), _key(169, 1))
+    incomplete_ssd_ready = _key(170, 0)
+    for key in cpu_ready:
+        coordinator.mark_cpu_resident(key, True)
+    coordinator.observe_ssd_resident(incomplete_ssd_ready)
+    coordinator.begin_request("incomplete-native-owner")
+
+    selected = SAVERGPUAPCHook(coordinator).select_victims(
+        "incomplete-native-owner",
+        (
+            (0, incomplete_unbacked),
+            (1, cpu_ready[0]),
+            (2, cpu_ready[1]),
+            (3, incomplete_ssd_ready),
+        ),
+        (0, 3),
+        2,
+    )
+
+    assert selected is not None
+    plan, handles = selected
+    assert handles == (1, 2)
+    assert plan.native_union_loss_blocks == 1
+    assert plan.union_gain_blocks == 1
+
+
+def test_gpu_apc_accepts_complete_mixed_lower_tier_group() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        expected_kv_groups=2,
+    )
+    _activate_ghost_evidence(coordinator)
+    unbacked = (_key(166, 0), _key(166, 1))
+    mixed = (_key(167, 0), _key(167, 1))
+    coordinator.mark_cpu_resident(mixed[0], True)
+    coordinator.observe_ssd_resident(mixed[1])
+    coordinator.begin_request("mixed-ready-owner")
+
+    selected = SAVERGPUAPCHook(coordinator).select_victims(
+        "mixed-ready-owner",
+        (
+            (0, unbacked[0]),
+            (1, unbacked[1]),
+            (2, mixed[0]),
+            (3, mixed[1]),
+        ),
+        (0, 1),
+        2,
+    )
+
+    assert selected is not None
+    plan, handles = selected
+    assert handles == (2, 3)
+    assert plan.selected_group_backing_classes == ("mixed_ready",)
+
+    SAVERGPUAPCHook(coordinator).close_victims(plan, mixed)
+    assert coordinator.urgent_backing_keys() == (mixed[0],)
 
 
 def test_gpu_apc_does_not_treat_pending_cpu_or_ssd_as_ready() -> None:
@@ -532,8 +788,14 @@ def test_gpu_apc_victim_records_absolute_logical_positions() -> None:
     hook.stage_new_blocks("position-owner", ((7, key),))
     hook.close_admission("position-owner", (key,), ())
     coordinator.mark_cpu_resident(key, True)
+    native = _key(156)
 
-    selected = hook.select_victims("position-owner", ((3, key),), 1)
+    selected = hook.select_victims(
+        "position-owner",
+        ((3, native), (4, key)),
+        (3,),
+        1,
+    )
 
     assert selected is not None
     event, fields = metrics.events[-1]
@@ -542,6 +804,9 @@ def test_gpu_apc_victim_records_absolute_logical_positions() -> None:
     assert fields["selected_logical_positions"] == (7,)
     assert fields["position_basis"] == "absolute_prefix_block_index"
     assert fields["cpu_ready_selected_blocks"] == 1
+    assert fields["native_union_loss_blocks"] == 1
+    assert fields["selected_union_loss_blocks"] == 0
+    assert fields["union_gain_blocks"] == 1
 
 
 def test_gpu_apc_feedback_requires_exact_selected_to_applied_closure() -> None:
@@ -553,8 +818,15 @@ def test_gpu_apc_feedback_requires_exact_selected_to_applied_closure() -> None:
     _activate_ghost_evidence(coordinator)
     hook = SAVERGPUAPCHook(coordinator)
     key = _key(160)
+    native = _key(161)
+    coordinator.mark_cpu_resident(key, True)
     coordinator.begin_request("closure-owner")
-    selected = hook.select_victims("closure-owner", ((9, key),), 1)
+    selected = hook.select_victims(
+        "closure-owner",
+        ((8, native), (9, key)),
+        (8,),
+        1,
+    )
     assert selected is not None
     token, _handles = selected
 
@@ -564,6 +836,86 @@ def test_gpu_apc_feedback_requires_exact_selected_to_applied_closure() -> None:
 
     hook.close_victims(token, (key,))
     assert coordinator.gpu_eviction_engine.state_summary()["ghost"]["count"] == 1
+
+
+def test_gpu_apc_exact_cpu_group_closure_requests_ssd_backing() -> None:
+    class RecordingMetrics:
+        def __init__(self) -> None:
+            self.events = []
+
+        def record(self, event, **fields):
+            self.events.append((event, fields))
+
+    metrics = RecordingMetrics()
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        metrics=metrics,
+        expected_kv_groups=2,
+    )
+    _activate_ghost_evidence(coordinator)
+    hook = SAVERGPUAPCHook(coordinator)
+    unbacked = (_key(162, 0), _key(162, 1))
+    cpu_ready = (_key(163, 0), _key(163, 1))
+    for key in cpu_ready:
+        coordinator.mark_cpu_resident(key, True)
+    coordinator.begin_request("backing-owner")
+    selected = hook.select_victims(
+        "backing-owner",
+        (
+            (0, unbacked[0]),
+            (1, unbacked[1]),
+            (2, cpu_ready[0]),
+            (3, cpu_ready[1]),
+        ),
+        (0, 1),
+        2,
+    )
+    assert selected is not None
+    plan, _handles = selected
+
+    hook.close_victims(plan, cpu_ready[:1])
+    assert coordinator.urgent_backing_keys() == ()
+
+    hook.close_victims(plan, cpu_ready)
+    assert coordinator.urgent_backing_keys() == cpu_ready
+    event, fields = metrics.events[-1]
+    assert event == "gpu_apc_victim_applied"
+    assert fields["success"] is True
+    assert fields["demoted_blocks"] == 0
+    assert fields["backed_evicted_blocks"] == 2
+    assert fields["backing_requested_blocks"] == 2
+    assert fields["union_loss_blocks"] == 0
+    assert fields["union_gain_blocks"] == 1
+
+
+def test_gpu_apc_ssd_ready_group_closure_does_not_request_backing() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        expected_kv_groups=1,
+    )
+    _activate_ghost_evidence(coordinator)
+    hook = SAVERGPUAPCHook(coordinator)
+    unbacked, ssd_ready = _key(164), _key(165)
+    coordinator.observe_ssd_resident(ssd_ready)
+    coordinator.mark_cpu_resident(ssd_ready, True)
+    coordinator.begin_request("ssd-ready-owner")
+    selected = hook.select_victims(
+        "ssd-ready-owner",
+        ((0, unbacked), (1, ssd_ready)),
+        (0,),
+        1,
+    )
+    assert selected is not None
+    plan, handles = selected
+    assert handles == (1,)
+    assert plan.selected_group_backing_classes == ("ssd_ready",)
+
+    hook.close_victims(plan, (ssd_ready,))
+    assert coordinator.urgent_backing_keys() == ()
 
 
 def test_gpu_state_parity_tracks_admission_and_applied_victim() -> None:
@@ -581,7 +933,14 @@ def test_gpu_state_parity_tracks_admission_and_applied_victim() -> None:
     assert coordinator.snapshot(victim).gpu_resident is True
 
     _activate_ghost_evidence(coordinator)
-    selected = hook.select_victims("parity", ((3, victim),), 1)
+    native = _key(202)
+    coordinator.mark_cpu_resident(victim, True)
+    selected = hook.select_victims(
+        "parity",
+        ((3, native), (4, victim)),
+        (3,),
+        1,
+    )
     assert selected is not None
     token, _handles = selected
     hook.close_victims(token, (victim,))
@@ -642,8 +1001,15 @@ def test_gpu_materialized_block_recall_waits_for_completion() -> None:
     _activate_ghost_evidence(coordinator)
     hook = SAVERGPUAPCHook(coordinator)
     victim = _key(212)
+    native = _key(214)
+    coordinator.mark_cpu_resident(victim, True)
     coordinator.begin_request("evict-owner")
-    selected = hook.select_victims("evict-owner", ((0, victim),), 1)
+    selected = hook.select_victims(
+        "evict-owner",
+        ((0, native), (1, victim)),
+        (0,),
+        1,
+    )
     assert selected is not None
     plan, _handles = selected
     hook.close_victims(plan, (victim,))
@@ -706,8 +1072,16 @@ def test_gpu_victim_uses_request_generation_not_latest_generation() -> None:
     coordinator.begin_request("owner-a")
     owner_a_generation = coordinator._chain_generations["owner-a"]
     coordinator.begin_request("owner-b")
+    native = _key(221)
+    selected_key = _key(220)
+    coordinator.mark_cpu_resident(selected_key, True)
 
-    selected = hook.select_victims("owner-a", ((4, _key(220)),), 1)
+    selected = hook.select_victims(
+        "owner-a",
+        ((3, native), (4, selected_key)),
+        (3,),
+        1,
+    )
 
     assert selected is not None
     token, _handles = selected
@@ -723,8 +1097,10 @@ def test_large_native_lru_closes_exact_selected_and_applied_keys() -> None:
             self.victim_calls = 0
             self.native_closures = []
 
-        def select_victims(self, request_id, candidates, required):
-            del request_id, candidates, required
+        def select_victims(
+            self, request_id, candidates, native_victim_handles, required
+        ):
+            del request_id, candidates, native_victim_handles, required
             self.victim_calls += 1
             return None
 
@@ -761,8 +1137,15 @@ def test_vllm_pool_passes_request_owner_to_custom_victim() -> None:
             self.selection = None
             self.closure = None
 
-        def select_victims(self, request_id, candidates, required):
-            self.selection = (request_id, tuple(candidates), required)
+        def select_victims(
+            self, request_id, candidates, native_victim_handles, required
+        ):
+            self.selection = (
+                request_id,
+                tuple(candidates),
+                tuple(native_victim_handles),
+                required,
+            )
             return "selection", (0,)
 
         def close_victims(self, token, applied):
@@ -784,6 +1167,7 @@ def test_vllm_pool_passes_request_owner_to_custom_victim() -> None:
     assert hook.selection == (
         "custom-owner",
         ((0, keys[0]), (1, keys[1])),
+        (0,),
         1,
     )
     assert hook.closure == ("selection", (keys[0],))
@@ -803,7 +1187,14 @@ def test_gpu_eviction_feedback_does_not_train_cpu_engine() -> None:
     assert coordinator.gpu_eviction_engine is not None
     gpu_before = coordinator.gpu_eviction_engine.state_summary()
     key = _key(230)
-    selected = hook.select_victims("gpu-only-owner", ((8, key),), 1)
+    native = _key(231)
+    coordinator.mark_cpu_resident(key, True)
+    selected = hook.select_victims(
+        "gpu-only-owner",
+        ((7, native), (8, key)),
+        (7,),
+        1,
+    )
     assert selected is not None
     token, _handles = selected
 

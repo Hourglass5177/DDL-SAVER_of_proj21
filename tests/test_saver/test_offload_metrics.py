@@ -64,7 +64,21 @@ def test_gpu_apc_funnel_is_reduced_into_native_summary(tmp_path):
         selected_blocks=0,
         required_blocks=2,
         lru_fallback=True,
+        mixed_ready_candidate_blocks=3,
+        native_union_loss_blocks=1,
+        union_gain_blocks=0,
         reason="insufficient_evidence",
+    )
+    metrics.record(
+        "gpu_apc_victim_applied",
+        success=True,
+        blocks=2,
+        selected_blocks=2,
+        applied_blocks=2,
+        backed_evicted_blocks=2,
+        backing_requested_blocks=1,
+        union_loss_blocks=0,
+        union_gain_blocks=1,
     )
 
     funnel = aggregate_metrics(tmp_path, "gpu-hook")["gpu_apc_funnel"]
@@ -74,6 +88,9 @@ def test_gpu_apc_funnel_is_reduced_into_native_summary(tmp_path):
         "bypassed_blocks": 3,
     }
     assert funnel["gpu_apc_victim_decision"]["totals"]["lru_fallback"] == 1
+    assert funnel["gpu_apc_victim_decision"]["totals"]["native_union_loss_blocks"] == 1
+    assert funnel["gpu_apc_victim_applied"]["totals"]["union_gain_blocks"] == 1
+    assert funnel["gpu_apc_victim_applied"]["totals"]["backing_requested_blocks"] == 1
     assert funnel["gpu_apc_victim_decision"]["reasons"] == {
         "insufficient_evidence": 1
     }

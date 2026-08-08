@@ -285,13 +285,21 @@ worker，并在下一次forward覆盖该slot之前同步完成GPU→CPU复制。
 2. `DEMOTE_CPU_READY`：CPU已有完整ready payload，只删除GPU重复副本；exact applied后把该CPU
    group提交现有urgent/deferred CPU→SSD backing，避免随后CPU eviction切断continuity；
 3. `DROP_GPU_SSD_READY`：SSD已有完整payload，删除GPU重复副本且不新增I/O；
-4. `unbacked`不能成为custom victim，只能由native fallback按基线语义逐出。
+4. `MIXED_LOWER_READY`：完整group的每个member都至少在CPU或SSD之一ready；exact applied后只把
+   尚无SSD副本的CPU member提交urgent backing；
+5. `unbacked`不能成为custom victim，只能由native fallback按基线语义逐出。
 
-只有同时满足以下三项才允许custom takeover，不新增可调参数：native plan至少会丢一个unbacked
-完整组；窗口内完整backed group足以释放全部required units；custom plan与native不同且预测
+只有同时满足以下三项才允许custom takeover，不新增可调参数：native plan至少会逐出一个在下层
+没有ready副本的必需physical group member；窗口内完整backed group足以释放全部required units；
+custom plan与native不同且预测
 `union_gain_blocks > 0`。否则立即返回native。engine只在这些backed eligible groups上调用一次，
 仍按chain survival决定保留价值；选择不完整group、selected/applied不一致或请求abort都不发布
 Ghost或urgent backing。
+
+对multi-KV group，native只丢一个必需member就会让整个logical block不可复用，因此baseline union
+loss按logical content计一次，不能要求native逐出整个group才算loss。custom执行仍必须选择完整group，
+且当前hook要求selected physical handles恰好等于required；若完整group无法精确满足requested units，
+即使已识别native loss也必须fallback，不能多逐出物理块。
 
 聚焦验证只覆盖native victim传递、混合blank/cached窗口、完整group、CPU-ready和SSD-ready动作、
 backed不足fallback、exact closure与urgent backing。随后只运行一次相同Qwen3-4B固定点；LRU继续
