@@ -27,10 +27,10 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 当前任务
 
-GPU APC victim回退与materialization生命周期均已修复；前者恢复旧1,056-token损失，后者把Ghost
-recall从135提前到323并消除额外SSD load，但73次takeover仍未增加物理token。457个custom victim
-中333个已有CPU副本、8个已有SSD副本、116个是三级系统中的唯一副本；当前唯一任务是实现只在
-严格减少unique-content loss时接管的完整group keep/demote/drop placement。完整审计、缺陷清单和分阶段方案见
+GPU APC victim回退与materialization生命周期均已修复。零复制union-preserving placement也已完成
+并被原生Fast证伪：它保证custom不丢唯一副本，却为了账面union逐出GPU热副本，物理prefix反而比LRU
+少304 tokens。当前唯一任务升级为保持原生GPU LRU顺序、只抢救高价值unbacked完整group的真实
+pre-forward GPU→CPU demotion。完整审计、缺陷清单和分阶段方案见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
@@ -67,6 +67,9 @@ recall从135提前到323并消除额外SSD load，但73次takeover仍未增加�
    SSD-ready不发I/O。
 8. 当前hook并未执行真实demotion。若上述零复制候选仍无物理收益，才评估pre-forward同步GPU→CPU
    urgent demotion；不能把`demoted_blocks`遥测误解为已经复制payload。
+9. `e52a954`零复制Fast已完成并停止：物理prefix 37,440（LRU 37,744）、吞吐3,185.88 tok/s
+   （LRU 3,196.85）；421个custom victim全部backed、账面union gain 312仍未转化为收益。不重复、不
+   扫参数；下一结构候选保持native GPU victim，只对有未来价值的unbacked完整group执行真实demotion。
 
 ## 停止条件
 
@@ -100,6 +103,11 @@ recall从135提前到323并消除额外SSD load，但73次takeover仍未增加�
   dirty=false；48/48、output、physical与tier qualification有效。物理prefix仍为37,744；吞吐
   3,193.42 tok/s。Ghost recall 323、30次fallback、73次takeover，SSD load与LRU同为1次，证明反馈
   时机已修复但局部victim动作不能扩展物理working set。
+- union-preserving Fast authority为
+  `/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-union-e52a954`，commit `e52a954`、dirty=false；
+  48/48、output、physical与tier qualification有效。连续物理prefix为37,440，GPU-local/external为
+  33,696/3,744，吞吐3,185.88 tok/s；62次custom、421个backed victim、0个unbacked victim，预测
+  union gain 312但实际低于LRU 304 tokens，证明当前unique-count代理不足。
 - 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
   selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
   停止该候选，不写阈值微补丁。

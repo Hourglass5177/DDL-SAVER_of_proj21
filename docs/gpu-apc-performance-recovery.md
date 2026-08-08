@@ -307,6 +307,23 @@ backed不足fallback、exact closure与urgent backing。随后只运行一次相
 tier资格有效、custom unbacked恒为零且每个custom plan的union gain严格为正。失败即停止该同步
 victim方向，不扫描阈值、rate、seed或capacity。
 
+commit `e52a954`的单次原生Fast已证伪该零复制placement。48/48、输出、物理来源和tier资格均有效，
+62次custom plan的421个applied victim全部已有ready lower-tier副本，`unbacked=0`，账面
+`union_gain=312`；但连续物理prefix只有`37,440`，比LRU少304 tokens。GPU-local从35,744降到
+33,696，external从2,000升到3,744，增加的1,744 external tokens没有覆盖损失的2,048 GPU-local
+tokens。total-token throughput为`3,185.88 tok/s`，比LRU低0.343%；selector P95为810.56 us。
+
+回退集中在ssd-spill的E/F turn-06（合计-272 tokens）和recall B-turn-07/A-turn-08；recall早期A/B
+turn-06虽增加176 tokens，仍被后续首缺口抵消。说明“保住更多当前唯一content”不是未来连续prefix
+的充分代理：该规则再次把backing变成无限优先级，可能为了保留永不再用的unbacked冷块而逐出马上
+复用的GPU热副本，并产生额外lower-tier读取。该方向按预设条件终止，不重复run、不调阈值。
+
+事件漏斗与这一因果一致：external load从LRU/`2099f5c`的125 blocks、2,000 tokens增至234 blocks、
+3,744 tokens，完成事件从9/8次增至13次；CPU→SSD overlap相对`2099f5c`多22 blocks。E/F turn-06
+本来分别有1,088 GPU-local tokens，placement在此前逐出位置51..59及2..9/67附近的backed热块，
+随后只能恢复160 external tokens并在位置60/59出现首缺口，分别净损失128/144 tokens。selector自身
+约3 ms的新增总成本不是主因，主要回退来自额外external load、lookup碎片和SSD写入。
+
 ### 阶段G：剩余CPU/SSD与热路径漏洞
 
 placement固定点闭合后，无论其性能结果如何，都按证据次序收掉已经确认的正确性/效率漏洞，但每次
@@ -325,10 +342,12 @@ placement固定点闭合后，无论其性能结果如何，都按证据次序�
 6. 删除不参与决策的GPU residency镜像、空stats回调和只写不读状态；profile仍显示对象成本时才继续
    合并request trace容器。
 
-若union-preserving placement仍不能严格增加物理prefix，下一项结构候选是扩展hook的pre-forward
-urgent demotion metadata：只为高价值unbacked完整组预留CPU slot并同步GPU→CPU，完成后复用既有
-CPU→SSD路径。它必须先用事件漏斗证明64-window确实缺少足量backed替代组，且预计新增唯一容量能
-覆盖同步复制延迟；不能把所有unbacked victim无条件demote。
+union-preserving placement已经失败。下一项结构候选扩展hook的pre-forward urgent demotion
+metadata：保持vLLM原生GPU LRU victim顺序，只为其中chain判断有未来价值、且下层无ready副本的完整
+group预留CPU slot并同步GPU→CPU；其余native victim不增加I/O。复制完成后复用既有CPU→SSD路径。
+这不再通过逐出GPU热副本换取账面union，而是在不改变GPU-local baseline顺序的前提下抢救原生本会
+丢失的内容。必须在worker下一次forward覆盖旧physical slot之前完成复制，并用单次同边界Fast验证
+新增external prefix能否覆盖同步stall；不能把所有unbacked victim无条件demote。
 
 ### 阶段H：Candidate与比赛目标
 
