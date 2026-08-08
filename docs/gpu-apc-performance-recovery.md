@@ -508,6 +508,33 @@ victim；allocator/refcount仍由vLLM拥有，不能在SSD completion里直接�
 无新I/O的单变量动作闭合，就转向写入admission；不得恢复已失败的selector扫描、partial retry或SSD
 victim ranking。
 
+独立审计进一步闭合了该候选的动作密度。59个measurement store job共写595 block-occurrences，但只有
+451个unique key，重复写144次；350个unique victim中21个又被逐出。每次提交记录的CPU∩SSD resident
+均值130.6、中位128、最高179、末次129，49/59次不低于100、17次不低于170，而CPU总容量仅192。
+recall nominal working set 563小于GPU+CPU+SSD总容量576，本应还有13-block余量；大量跨层副本使可用
+union反而不足。A06已经在SSD找到内容却因`cpu_allocation_unavailable`失败，也是CPU工作槽不足的直接
+证据。继续改SSD victim或拒绝写入都不会释放这个槽，后者还会让urgent状态延续。
+
+因此下一唯一候选是completion aging：只在chain+deferred的non-promotion backing成功后，manager先
+调用现有`complete_read`释放本job pin，再把该job exact keys中SSD-ready、CPU-ready、ref0的完整KV组
+稳定移到CPU现有LRU最老端。它不立即逐出、不扫描或排序resident、不修改allocator/refcount，也不增加
+I/O、重试、状态表、预算或阈值；真实访问仍通过现有`touch()`回到MRU。相较失败的triple-reclaim，它
+不在冲突热路径扫描CPU/SSD membership或自定义victim，只对刚完成批次做O(B)的O(1)顺序移动。
+
+唯一Fast仍使用同一Qwen3-4B、48请求、3 RPS、160/192/224 geometry和`max_model_len=2048`，LRU只读
+继承。除48/48、output/physical/tier、真实SSD promotion、prefix严格大于37,744、goodput/token不低于
+2.98213/3,196.85和TTFT P95不高于95.621 ms外，还必须观察staged与后续自然回收，drop incoming少于
+382、重复写少于144、store不高于59 jobs/595 blocks，CPU∩SSD overlap中位和末值同时低于128/129。
+任一失败立即退役，不追加immediate eviction或调整LRU位置、水位、预算和阈值。
+
+实现已经闭合上述边界。`SAVERTieringOffloadingManager`只在non-promotion完成分支先执行vLLM既有
+`complete_read`，随后由primary在chain+deferred模式处理exact job keys；policy按content合并，只有
+完整KV group且全部SSD-ready、CPU-ready/ref0才逆序调用`move_to_end(last=False)`，从而保持批次内
+原顺序。它不删除entry、不归还slot、不改refcount；后续`touch`仍移动到MRU。每个completion只写一条
+`ssd_backing_cpu_lru_staged`摘要，包含attempted/staged blocks/groups，不记录key身份。受影响聚焦回归
+53项、compileall和diff-check通过；独立只读审计确认新顺序会直接进入现有oldest-64 tier planner和
+eviction window，且未发现时序、模式隔离、失败/skipped、promotion或热路径上的P0/P1阻断。
+
 ### 阶段I：Candidate与比赛目标
 
 Fast通过后才：

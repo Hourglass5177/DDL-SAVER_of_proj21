@@ -9,17 +9,24 @@ import numpy as np
 import pytest
 from vllm.v1.kv_offload.base import PrepareStoreOutput, ReqContext
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.tiering.base import JobResult
+from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+from vllm.v1.kv_offload.tiering.base import JobMetadata, JobResult
 from vllm.v1.request import RequestStatus
 
 import src.integration.vllm.offloading.manager as offloading_manager
 from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
 from src.integration.vllm.offloading.manager import (
+    SAVERPrimaryTierOffloadingManager,
     SAVERTieringOffloadingManager,
     _PromotionScan,
 )
 from src.integration.vllm.offloading.metrics import _completed_external_loads
-from src.integration.vllm.offloading.policy import SAVERDecision, Tier
+from src.integration.vllm.offloading.policy import (
+    SAVERAdvisoryCachePolicy,
+    SAVERDecision,
+    SAVERPolicyCoordinator,
+    Tier,
+)
 from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
 
 
@@ -178,6 +185,33 @@ def _manager(primary, secondary):
     return manager
 
 
+def _staging_primary(
+    *, policy_mode: str = "chain", expected_kv_groups: int = 1
+):
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        ssd_enabled=True,
+        backing_mode="deferred",
+        expected_kv_groups=expected_kv_groups,
+        policy_mode=policy_mode,
+    )
+    primary = object.__new__(SAVERPrimaryTierOffloadingManager)
+    primary._policy_mode = policy_mode
+    primary._coordinator = coordinator
+    primary._policy = SAVERAdvisoryCachePolicy(8, coordinator)
+    return primary, coordinator, primary._policy
+
+
+def _insert_cpu(policy, keys, *, ref_cnt: int = 0):
+    blocks = []
+    for index, key in enumerate(keys):
+        block = BlockStatus(index)
+        block.ref_cnt = ref_cnt
+        policy.insert(key, block)
+        blocks.append(block)
+    return blocks
+
+
 def test_cache_geometry_and_cpu_store_completion_are_exact():
     primary, tier = _Primary(6), _Secondary([])
     manager = _manager(primary, tier)
@@ -199,6 +233,136 @@ def test_cache_geometry_and_cpu_store_completion_are_exact():
     assert geometry["ssd_logical_blocks"] == 4
     assert completion["completed_blocks"] == 2
     assert completion["expected_kv_groups"] == 2
+
+
+def test_backing_completion_stages_complete_group_then_lru_reclaims_it():
+    groups = [
+        [_key(seed, group) for group in (0, 1)]
+        for seed in (50, 51, 52)
+    ]
+    primary, coordinator, policy = _staging_primary(expected_kv_groups=2)
+    blocks = _insert_cpu(policy, [*groups[0], *groups[1], *groups[2]])
+    for key in [*groups[0], *groups[1], *groups[2]]:
+        coordinator.mark_ssd_result(key, success=True)
+    for block in blocks[2:4]:
+        block.ref_cnt = 1
+
+    release_calls = []
+
+    def complete_read(keys, _context):
+        release_calls.append(tuple(keys))
+        assert all(block.ref_cnt == 1 for block in blocks[2:4])
+        for block in blocks[2:4]:
+            block.ref_cnt = 0
+
+    primary.complete_read = complete_read
+    tier = _Secondary([])
+    manager = _manager(primary, tier)
+    metadata = JobMetadata(
+        90,
+        groups[1],
+        np.asarray([2, 3]),
+        False,
+        ReqContext("backing"),
+    )
+    manager._transfer_jobs[90] = metadata
+    tier.finished.append(JobResult(90, True))
+
+    manager._process_finished_jobs()
+
+    assert release_calls == [tuple(groups[1])]
+    assert list(policy.blocks)[:2] == groups[1]
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "ssd_backing_cpu_lru_staged"
+    )
+    assert event == {
+        "success": True,
+        "job_id": 90,
+        "attempted_blocks": 2,
+        "attempted_groups": 1,
+        "staged_blocks": 2,
+        "staged_groups": 1,
+    }
+    victims = policy.evict(2, set())
+    assert victims is not None
+    assert [key for key, _block in victims] == groups[1]
+
+
+def test_touch_restores_staged_block_to_mru():
+    oldest, staged, newest = (_key(seed) for seed in (53, 54, 55))
+    primary, coordinator, policy = _staging_primary()
+    _insert_cpu(policy, [oldest, staged, newest])
+    for key in (oldest, staged, newest):
+        coordinator.mark_ssd_result(key, success=True)
+
+    assert primary.stage_ssd_backing_completion([staged]) == (1, 1, 1, 1)
+    assert next(iter(policy.blocks)) == staged
+    policy.touch([staged])
+    assert next(reversed(policy.blocks)) == staged
+    victims = policy.evict(1, set())
+    assert victims is not None and victims[0][0] == oldest
+
+
+@pytest.mark.parametrize(
+    ("case", "policy_mode", "expected_groups", "ref_cnt", "ssd_ready"),
+    (
+        ("failed", "chain", 1, 0, False),
+        ("not-ready", "chain", 1, -1, True),
+        ("referenced", "chain", 1, 1, True),
+        ("incomplete", "chain", 2, 0, True),
+        ("lru", "lru", 1, 0, True),
+    ),
+)
+def test_backing_completion_ineligible_cases_do_not_reorder(
+    case, policy_mode, expected_groups, ref_cnt, ssd_ready
+):
+    del case
+    oldest, candidate = _key(56), _key(57)
+    primary, coordinator, policy = _staging_primary(
+        policy_mode=policy_mode,
+        expected_kv_groups=expected_groups,
+    )
+    _insert_cpu(policy, [oldest])
+    _insert_cpu(policy, [candidate], ref_cnt=ref_cnt)
+    if ssd_ready:
+        coordinator.mark_ssd_result(candidate, success=True)
+    before = list(policy.blocks)
+
+    result = primary.stage_ssd_backing_completion([candidate])
+
+    assert list(policy.blocks) == before
+    if policy_mode == "lru":
+        assert result is None
+    else:
+        assert result == (1, 1, 0, 0)
+
+
+def test_promotion_completion_does_not_stage_cpu_lru():
+    primary = object.__new__(SAVERPrimaryTierOffloadingManager)
+    primary.complete_write = lambda *_args: None
+    primary.stage_ssd_backing_completion = lambda *_args: pytest.fail(
+        "promotion staged CPU LRU"
+    )
+    tier = _Secondary([])
+    manager = _manager(primary, tier)
+    key = _key(58)
+    manager._transfer_jobs[91] = JobMetadata(
+        91,
+        [key],
+        np.asarray([0]),
+        True,
+        ReqContext("promotion"),
+    )
+    tier.finished.append(JobResult(91, True))
+
+    manager._process_finished_jobs()
+
+    assert all(
+        name != "ssd_backing_cpu_lru_staged"
+        for name, _fields in manager._saver_metrics.events
+    )
 
 
 def _scan(request_id, keys, base=0):

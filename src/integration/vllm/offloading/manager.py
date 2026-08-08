@@ -410,6 +410,18 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             req_context.req_id,
         )
 
+    def stage_ssd_backing_completion(
+        self,
+        keys: Collection[OffloadKey],
+    ) -> tuple[int, int, int, int] | None:
+        if (
+            self._policy_mode != "chain"
+            or self._coordinator.backing_mode != "deferred"
+            or not isinstance(self._policy, SAVERAdvisoryCachePolicy)
+        ):
+            return None
+        return self._policy.stage_backed_groups_oldest(keys)
+
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._coordinator.finish_request(req_context.req_id)
         super().on_request_finished(req_context)
@@ -752,6 +764,28 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     continue
                 if not metadata.is_promotion:
                     self.primary_tier.complete_read(metadata.keys, metadata.req_context)
+                    if isinstance(
+                        self.primary_tier, SAVERPrimaryTierOffloadingManager
+                    ):
+                        staged = self.primary_tier.stage_ssd_backing_completion(
+                            metadata.keys
+                        )
+                        if staged is not None:
+                            (
+                                attempted_blocks,
+                                attempted_groups,
+                                staged_blocks,
+                                staged_groups,
+                            ) = staged
+                            self._saver_metrics.record(
+                                "ssd_backing_cpu_lru_staged",
+                                success=True,
+                                job_id=job_id,
+                                attempted_blocks=attempted_blocks,
+                                attempted_groups=attempted_groups,
+                                staged_blocks=staged_blocks,
+                                staged_groups=staged_groups,
+                            )
                     continue
                 token = self._promotion_job_tokens.pop(job_id, None)
                 if token is None:

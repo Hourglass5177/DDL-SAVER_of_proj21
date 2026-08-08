@@ -31,18 +31,29 @@ GPU APC victim、CPU tier-exchange与SSD position-first victim方向均已被原
 退役；`chain`恢复hook-off、vLLM原生GPU LRU与已闭合的CPU/SSD基线。SSD候选在measurement内真实
 执行了40次带替换的store completion、淘汰371个key，但把连续物理prefix降到37,424；它证明瓶颈
 不是“SSD victim hook未触发”，而是块位置不能单独代表整条连续prefix的未来价值。当前唯一任务转为
-SSD写入/admission与staging生命周期：measurement内59次deferred backing全部由CPU urgent eviction
-触发，完成后CPU副本仍滞留，造成
-重复占用与后续写放大。完整历史审计见
+SSD staging生命周期：measurement内59次deferred backing全部由CPU urgent eviction触发，完成后
+CPU副本仍滞留；提交时CPU∩SSD重叠中位128、最高179，而CPU容量只有192。下一候选只在成功backing
+释放pin后，把该job仍ready/ref0且SSD-ready的完整CPU组移到现有LRU最老端，由后续原生replacement
+自然回收。完整历史审计见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
 
 - SSD position-first的唯一Fast已完成并No-Go，不重复、不改排序、不扫描任何参数。它的正确性、物理
   来源、tier压力和真实SSD promotion均有效，因此该方向的负结果可以直接采信。
-- 当前只读审计SSD写入admission、urgent backing完成后的CPU副本生命周期和原生LRU衔接；在本文写出
-  新的单变量Fast Go前不再运行模型。不得恢复已失败的GPU/CPU selector、retry、direct staging或SSD
-  victim rank，也不得把多个结构改动捆在一次run里。
+- 瓶颈证据：59次正式SSD提交全部是urgent；595个写入occurrence只有451个unique key，重复144次；
+  CPU∩SSD重叠均值130.6、中位128、最高179、末次129。recall nominal working set 563小于三级总容量
+  576，却仍有382个incoming group被drop，A06也因`cpu_allocation_unavailable`错过已有SSD内容。
+- 候选只改变成功SSD backing后的CPU LRU位置：manager先用现有`complete_read`释放本job pin，再对exact
+  完整组做`move_to_end(last=False)`；不立即逐出，不扫描或排名resident，不碰allocator/refcount，不增
+  I/O、重试、状态表、预算或阈值。后续真实touch仍回到MRU。
+- Fast固定Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224、
+  `max_model_len=2048`；LRU只读继承，不扫描rate、capacity或参数。
+- 继续条件：实际staged与后续自然回收均大于0；drop incoming严格低于382、重复SSD写严格低于144、
+  SSD完成写不高于59 jobs/595 blocks，CPU∩SSD overlap的中位和末值都严格低于128/129；48/48且
+  output/physical/tier有效，有真实SSD promotion；physical prefix严格高于37,744；goodput不低于
+  2.98213 RPS、token throughput不低于3,196.85 tok/s、TTFT P95不高于95.621 ms。任一失败即退役，
+  不追加immediate eviction、不调整LRU位置/预算/水位或阈值。
 
 ## 下一步
 
@@ -114,6 +125,11 @@ SSD写入/admission与staging生命周期：measurement内59次deferred backing�
     token throughput为3,195.67 tok/s，也都低于
     LRU。SSD写59次/595 blocks，低于LRU的75次/727 blocks，但没有转化为吞吐或prefix收益。候选已从
     production精确退役；非文档代码恢复`17ddb75`语义，聚焦测试31项、compileall和diff-check通过。
+22. completion-aging候选已实现：只在chain+deferred的non-promotion完成分支先`complete_read`，再将
+    exact job中SSD-ready、CPU-ready/ref0的完整组稳定移到CPU LRU最老端；后续touch仍回MRU，现有
+    tier planner/eviction自然回收。无resident扫描、直接evict/allocate/refcount修改、I/O、重试、阈值
+    或状态表；completion只记录attempted/staged blocks/groups摘要。受影响聚焦测试53项、compileall和
+    diff-check通过，独立代码审计未发现时序、模式隔离、完整组、失败/skipped、promotion或热路径P0/P1。
 
 ## 停止条件
 
