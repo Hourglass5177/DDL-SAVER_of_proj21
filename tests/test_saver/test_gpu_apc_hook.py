@@ -71,6 +71,8 @@ def test_bounded_hook_observes_native_owner_handle_block_id_key_and_closure() ->
     for block, key in zip(blocks[:3], keys):
         block.block_hash = key
         pool.cached_block_hash_to_block.insert(key, block)
+    assert pool.contains_cached_block(keys[0])
+    assert not pool.contains_cached_block(_key(49))
     pool.free_blocks(blocks, prepend=True)
     hook = _VictimHook()
     pool.set_gpu_apc_hook(hook)
@@ -94,6 +96,7 @@ def test_bounded_hook_observes_native_owner_handle_block_id_key_and_closure() ->
         )
     ]
     assert all(block.block_hash is None for block in allocated)
+    assert not pool.contains_cached_block(keys[0])
 
 
 def test_blank_native_batch_does_not_call_or_scan_hook_window() -> None:

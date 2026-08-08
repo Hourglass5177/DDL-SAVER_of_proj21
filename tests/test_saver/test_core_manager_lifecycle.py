@@ -278,24 +278,31 @@ def test_connector_passes_terminal_disposition_to_cpu_policy():
     ]
 
 
-def test_connector_records_geometry_and_disables_production_gpu_hook():
+def test_connector_keeps_hook_disabled_and_binds_native_gpu_query():
     calls = []
+    queries = []
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = SimpleNamespace(
         manager=SimpleNamespace(
             record_cache_geometry=lambda blocks: calls.append(
                 ("geometry", blocks)
-            )
+            ),
+            bind_gpu_cache_query=lambda query: calls.append(("query", query)),
         )
     )
     pool = SimpleNamespace(
         num_gpu_blocks=727,
+        contains_cached_block=lambda key: queries.append(key) is None,
         set_gpu_apc_hook=lambda hook: calls.append(("hook", hook)),
     )
 
     connector.bind_gpu_block_pool(pool)
 
-    assert calls == [("geometry", 727), ("hook", None)]
+    assert calls[0] == ("geometry", 727)
+    assert calls[1][0] == "query"
+    assert calls[1][1](b"packed-native-key") is True
+    assert queries == [b"packed-native-key"]
+    assert calls[2] == ("hook", None)
 
 
 @pytest.mark.parametrize(

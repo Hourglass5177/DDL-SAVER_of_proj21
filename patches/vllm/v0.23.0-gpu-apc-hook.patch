@@ -64,7 +64,7 @@
  class BlockHashToBlockMap:
      """
      Cache of blocks that are used for prefix caching. It caches blocks
-@@ -180,6 +228,10 @@
+@@ -180,6 +228,13 @@
          self.kv_event_queue: list[KVCacheEvent] = []
 
          self.metrics_collector = metrics_collector
@@ -72,6 +72,9 @@
 +
 +    def set_gpu_apc_hook(self, hook: GPUAPCHook | None) -> None:
 +        self.gpu_apc_hook = hook
++
++    def contains_cached_block(self, key: BlockHashWithGroupId) -> bool:
++        return self.cached_block_hash_to_block.get_one_block(key) is not None
 
      def get_cached_block(
          self, block_hash: BlockHash, kv_cache_group_ids: list[int]

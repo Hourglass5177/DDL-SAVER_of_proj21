@@ -69,6 +69,7 @@ def _manager(policy_mode: str = "chain") -> SAVERPrimaryTierOffloadingManager:
     manager._recent_store_blocks = 0
     manager._backing_burst_ewma = 0.0
     manager._backing_group_defer_signature = None
+    manager._gpu_cache_contains = None
     return manager
 
 
@@ -155,6 +156,102 @@ def test_exchange_core_moves_only_complete_kv_groups() -> None:
     assert plan.required_victims == 2
 
 
+def test_triple_duplicates_precede_probation_and_keep_class_lru() -> None:
+    probation, triple_old, triple_new = [
+        (_key(index),) for index in range(110, 113)
+    ]
+    incoming_old, incoming_new = [
+        (_key(index),) for index in range(120, 122)
+    ]
+    plan = plan_tier_exchange_store(
+        incoming=tuple(
+            TierExchangeIncomingGroup(
+                keys=keys,
+                new_keys=keys,
+                protected=True,
+            )
+            for keys in (incoming_old, incoming_new)
+        ),
+        residents_lru=(
+            TierExchangeResidentGroup(
+                keys=probation,
+                protected=False,
+                ssd_backed=False,
+            ),
+            TierExchangeResidentGroup(
+                keys=triple_old,
+                protected=True,
+                ssd_backed=True,
+                triple_duplicate=True,
+            ),
+            TierExchangeResidentGroup(
+                keys=triple_new,
+                protected=True,
+                ssd_backed=True,
+                triple_duplicate=True,
+            ),
+        ),
+        free_blocks=0,
+        expected_group_size=1,
+    )
+
+    assert plan.victim_keys == (*triple_old, *triple_new)
+    assert plan.triple_candidate_group_count == 2
+    assert plan.triple_victim_group_count == 2
+
+
+def test_gpu_only_resident_keeps_original_exchange_class() -> None:
+    manager = _manager()
+    gpu_only, probation, protected_a, protected_b = [
+        _key(index) for index in range(130, 134)
+    ]
+    hot = _key(140)
+    _observe(manager, gpu_only, 2, "gpu-only")
+    _observe(manager, probation, 1, "probation")
+    _observe(manager, protected_a, 2, "protected-a")
+    _observe(manager, protected_b, 2, "protected-b")
+    _insert(manager, [gpu_only, probation, protected_a, protected_b])
+    query_calls: list[bytes] = []
+    manager.bind_gpu_cache_query(
+        lambda key: query_calls.append(key) is None
+    )
+    _observe(manager, hot, 1, "hot-history")
+
+    result = manager.prepare_store([hot], ReqContext("gpu-only-store"))
+
+    assert result is not None
+    assert result.evicted_keys == [probation]
+    assert query_calls == []
+    event = _exchange_events(manager)[-1]
+    assert event["triple_candidate_groups"] == 0
+    assert event["actual_triple_victim_groups"] == 0
+
+
+def test_incomplete_resident_group_is_not_queried_as_triple() -> None:
+    manager = _manager()
+    manager._coordinator.expected_kv_groups = 2
+    partial = _key(150)
+    incoming = (
+        _key(151),
+        _key(151)[:-4] + (1).to_bytes(4, "big"),
+    )
+    _observe(manager, partial, 2, "partial")
+    _insert(manager, [partial])
+    manager._coordinator.mark_ssd_result(partial, success=True)
+    query_calls: list[bytes] = []
+    manager.bind_gpu_cache_query(
+        lambda key: query_calls.append(key) is None
+    )
+    for key in incoming:
+        _observe(manager, key, 2, "incoming")
+
+    plan = manager._plan_tier_exchange_store(list(incoming))
+
+    assert plan.triple_candidate_group_count == 0
+    assert plan.triple_victim_group_count == 0
+    assert query_calls == []
+
+
 def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
     manager = _manager()
     probation, backed, unbacked_a, unbacked_b = [_key(index) for index in range(4)]
@@ -169,13 +266,14 @@ def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
         _observe(manager, key, 2, label)
     _insert(manager, [probation, backed, unbacked_a, unbacked_b])
     manager._coordinator.mark_ssd_result(backed, success=True)
+    manager.bind_gpu_cache_query(lambda key: key == backed)
 
     _observe(manager, hot_a, 1, "hot-a-history")
     _observe(manager, hot_b, 1, "hot-b-history")
     first = manager.prepare_store([hot_a, hot_b], ReqContext("hot-pair"))
     assert first is not None
     assert first.keys_to_store == [hot_a, hot_b]
-    assert first.evicted_keys == [probation, backed]
+    assert first.evicted_keys == [backed, probation]
     chain_state = manager._coordinator.eviction_engine.state_summary()
     assert chain_state["ghost"]["actual_evicted_physical_blocks"] == 2
     first_event = _exchange_events(manager)[-1]
@@ -188,6 +286,8 @@ def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
         "drop_resident_groups": 1,
         "demote_pending_groups": 0,
         "demote_applied_groups": 1,
+        "triple_candidate_groups": 1,
+        "actual_triple_victim_groups": 1,
         "stored_groups": 2,
     }
     manager.complete_store(first.keys_to_store, ReqContext("hot-pair"))
