@@ -802,11 +802,7 @@ def build_output_qualification(
         invalid_reasons.append("target_output_mismatch")
 
     source_by_request: dict[str, set[str]] = {}
-    expected_source = (
-        probe_run.get("expected_source")
-        if isinstance(probe_run, dict)
-        else None
-    )
+    expected_source = probe.get("expected_source")
     external = (saver_metrics or {}).get("external_gpu_loads")
     if not isinstance(external, dict) or external.get("valid") is not True:
         invalid_reasons.append("external_load_telemetry_invalid")
