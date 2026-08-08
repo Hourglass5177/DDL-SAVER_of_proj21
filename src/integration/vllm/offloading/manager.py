@@ -564,12 +564,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
-        self._gpu_apc_hook = (
-            SAVERGPUAPCHook(coordinator)
-            if coordinator.policy_mode == "chain"
-            and coordinator.expected_kv_groups == 1
-            else None
-        )
+        self._gpu_apc_hook = None
         self._promotion_stall_timeout_ns = max(
             1, int(float(promotion_stall_timeout_s) * 1_000_000_000)
         )
