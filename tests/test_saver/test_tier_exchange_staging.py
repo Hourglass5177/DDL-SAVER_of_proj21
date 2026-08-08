@@ -273,3 +273,50 @@ def test_first_touch_drops_when_full_and_nonchain_path_is_unchanged() -> None:
     assert stored.keys_to_store == [lru_cold]
     assert stored.evicted_keys == [lru_residents[0]]
     assert not _exchange_events(lru)
+
+
+def test_gpu_demotion_uses_free_cpu_slot_and_stays_pending_until_completion() -> None:
+    manager = _manager()
+    manager._num_allocated_blocks = 0
+    incoming = _key(70)
+
+    prepared = manager.prepare_gpu_demotion(incoming, ReqContext("gpu-owner"))
+
+    assert prepared is not None
+    assert prepared.keys_to_store == [incoming]
+    assert prepared.evicted_keys == []
+    assert manager._policy.get(incoming) is not None
+    assert manager._policy.get(incoming).is_ready is False
+    manager.complete_store((incoming,), ReqContext("gpu-owner"))
+    assert manager._policy.get(incoming).is_ready is True
+
+
+def test_gpu_demotion_funds_cpu_only_with_oldest_ssd_ready_resident() -> None:
+    manager = _manager()
+    residents = [_key(index) for index in range(80, 84)]
+    _insert(manager, residents)
+    manager._coordinator.mark_ssd_result(residents[1], success=True)
+    incoming = _key(90)
+
+    prepared = manager.prepare_gpu_demotion(incoming, ReqContext("gpu-owner"))
+
+    assert prepared is not None
+    assert prepared.keys_to_store == [incoming]
+    assert prepared.evicted_keys == [residents[1]]
+    assert manager._policy.get(residents[0]) is not None
+    assert manager._policy.get(incoming).is_ready is False
+
+
+def test_gpu_demotion_skips_pending_key_and_full_cpu_without_ssd_victim() -> None:
+    manager = _manager()
+    residents = [_key(index) for index in range(100, 104)]
+    _insert(manager, residents)
+    assert manager.prepare_gpu_demotion(
+        _key(110), ReqContext("no-safe-slot")
+    ) is None
+
+    pending = residents[0]
+    manager._policy.get(pending).ref_cnt = -1
+    assert manager.prepare_gpu_demotion(
+        pending, ReqContext("already-pending")
+    ) is None

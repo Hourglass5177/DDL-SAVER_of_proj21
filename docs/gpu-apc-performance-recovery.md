@@ -349,6 +349,30 @@ group预留CPU slot并同步GPU→CPU；其余native victim不增加I/O。复制
 丢失的内容。必须在worker下一次forward覆盖旧physical slot之前完成复制，并用单次同边界Fast验证
 新增external prefix能否覆盖同步stall；不能把所有unbacked victim无条件demote。
 
+### pre-forward真降级实现与提交前审计
+
+候选已经按上述边界实现，不再改写GPU replacement：vLLM仍直接执行原生`popleft_n`，hook只读取
+oldest-64反事实窗口。chain选出的高价值对象若同时属于原生actual victim且下层没有ready副本，才在
+actual applied闭合后申请CPU槽；CPU满时只精确融资oldest-64内ready、ref0且已有完整SSD副本的块。
+同一scheduler step把物理GPU block ID和CPU block ID组合成一个preforward job，worker在
+`execute_model()`最前端同步等待GPU→CPU复制，随后才更新请求状态、执行external load或forward。
+逻辑window handle只参与chain排序，physical block ID只参与DMA。
+
+独立审计在Fast前发现并修复两项实质漏洞：
+
+1. 大于64 blocks的allocation原先因candidate窗口为空而上报空closure。现在仍禁止selector和demotion，
+   但完整上报actual cached eviction并更新GPU residency；它属于结构fallback，不登记Ghost、不训练
+   chain。
+2. CPU槽原先在selected阶段预留，rare selected→applied不一致会白白逐出一个SSD-ready CPU副本。
+   现在CPU融资只发生在actual applied交集之后，selected-only不改变CPU working set，复制时序仍在
+   forward之前闭合。
+
+同时恢复blank-only热路径：`num_blocks<=64`时先只看原生将取的前`n`项；没有cached victim便不扩展
+64窗口、不构造policy对象、不调用hook，直接执行原生单遍allocation。只有前`n`项确有cached victim
+才收集完整反事实窗口。最终聚焦组合65项通过，独立复核的两文件22项通过，vLLM patch reverse
+dry-run和`git diff --check`通过。剩余非阻断成本是CPU满且一次降级`k`块时最多`O(k*64)`的短扫描；
+真实DMA预计占主导，先由唯一Fast的decision wall和吞吐决定是否值得批量化，当前不预先扩写状态机。
+
 ### 阶段H：Candidate与比赛目标
 
 Fast通过后才：

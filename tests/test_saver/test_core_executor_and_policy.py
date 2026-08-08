@@ -10,10 +10,8 @@ from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 
 from src.integration.vllm.offloading.io_executor import DualPriorityBlockExecutor
 from src.integration.vllm.offloading.policy import (
-    PolicySignals,
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
-    Tier,
 )
 from src.saver.engine.chain_survival import (
     CHAIN_SURVIVAL_CANDIDATE_WINDOW,
@@ -205,25 +203,19 @@ def test_gpu_evidence_fallback_skips_candidate_projection(monkeypatch) -> None:
     coordinator.begin_request("request")
     monkeypatch.setattr(
         coordinator,
-        "_project_gpu_eviction_candidates",
+        "_project_gpu_chain_candidates",
         lambda candidates: pytest.fail(
             f"projected {len(candidates)} candidates before evidence takeover"
         ),
     )
 
-    plan, handles, reason, candidate_classes = coordinator.select_gpu_eviction(
+    selected = coordinator.gpu_preforward_high_value_keys(
         ((0, _key(3)),),
-        (0,),
-        PolicySignals(Tier.GPU, 1.0, 1, "request"),
+        ((0, _key(3)),),
+        "request",
     )
 
-    assert plan is None
-    assert handles == ()
-    assert reason == (
-        "gpu_apc_native_lru_"
-        "chain_survival_insufficient_ghost_evidence_hard_lru"
-    )
-    assert candidate_classes == ()
+    assert selected == ()
 
 
 def test_chain_records_ghost_only_after_exact_terminal_application() -> None:

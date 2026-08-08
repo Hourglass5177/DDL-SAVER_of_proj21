@@ -29,8 +29,9 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 GPU APC victim回退与materialization生命周期均已修复。零复制union-preserving placement也已完成
 并被原生Fast证伪：它保证custom不丢唯一副本，却为了账面union逐出GPU热副本，物理prefix反而比LRU
-少304 tokens。当前唯一任务升级为保持原生GPU LRU顺序、只抢救高价值unbacked完整group的真实
-pre-forward GPU→CPU demotion。完整审计、缺陷清单和分阶段方案见
+少304 tokens。保持原生GPU LRU顺序、只抢救高价值unbacked完整group的真实pre-forward GPU→CPU
+demotion已经实现并通过独立审计；当前唯一任务是在云端固定点验证新增external prefix能否覆盖同步
+DMA stall。完整审计、缺陷清单和分阶段方案见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
@@ -61,15 +62,16 @@ pre-forward GPU→CPU demotion。完整审计、缺陷清单和分阶段方案�
    output完成，成功external load在ready后完成；本地相关聚焦测试47项通过。
 6. lifecycle Fast已完成：物理prefix仍为37,744，吞吐3,193.42 tok/s、比LRU低0.107%；按停止条件
    不重复run、不再调整证据或EWMA，已升级到request/group级keep/demote/drop规划。
-7. 当前结构候选只允许零复制的union-preserving placement：vLLM同时提供原生victim集合；只有原生
-   会逐出下层无ready副本的必需group member，且窗口有足量完整CPU/SSD-ready组精确满足required时才
-   接管。custom不得逐出unbacked；CPU-ready exact closure后复用现有urgent CPU→SSD backing，
-   SSD-ready不发I/O。
-8. 当前hook并未执行真实demotion。若上述零复制候选仍无物理收益，才评估pre-forward同步GPU→CPU
-   urgent demotion；不能把`demoted_blocks`遥测误解为已经复制payload。
-9. `e52a954`零复制Fast已完成并停止：物理prefix 37,440（LRU 37,744）、吞吐3,185.88 tok/s
-   （LRU 3,196.85）；421个custom victim全部backed、账面union gain 312仍未转化为收益。不重复、不
-   扫参数；下一结构候选保持native GPU victim，只对有未来价值的unbacked完整group执行真实demotion。
+7. `e52a954`零复制Fast已完成并停止：物理prefix 37,440（LRU 37,744）、吞吐3,185.88 tok/s
+   （LRU 3,196.85）；421个custom victim全部backed、账面union gain 312仍未转化为收益。不重复、
+   不扫参数。
+8. 新候选始终使用vLLM原生`popleft_n`；chain只反事实识别原生victim中的高价值unbacked块。actual
+   applied闭合后才融资CPU空槽或精确逐出oldest-64内SSD-ready/ref0块，同一scheduler step下发
+   GPU→CPU job，worker在forward覆盖物理槽前同步等待；完成后才发布CPU ready并进入urgent backing。
+9. 独立审计修复了两项提交前漏洞：`>64`分配现在闭合全部actual GPU eviction并更新residency，但作为
+   结构fallback不训练Ghost；CPU融资从selected阶段延后到actual applied。blank-only只检查native前
+   `n`项，不扩64窗口、不调用hook，保持原生单遍allocation。聚焦组合65项、patch reverse dry-run和
+   `git diff --check`均通过，未发现当前单GPU固定点可触发的其他P0/P1。
 
 ## 停止条件
 

@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from vllm.v1.kv_offload.base import (
+    GPULoadStoreSpec,
     LoadStoreSpec,
     OffloadKey,
     PrepareStoreOutput,
@@ -25,6 +26,7 @@ from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
     TieringOffloadingManager,
 )
+from vllm.v1.kv_offload.cpu.manager import CPULoadStoreSpec
 
 from src.saver.engine.tier_exchange import (
     TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
@@ -88,6 +90,21 @@ class _PromotionJobToken:
     tier: Any
     consumers: set[str] = field(default_factory=set)
     flight_generation: int = 0
+
+
+@dataclass(frozen=True)
+class _PreparedGPUDemotion:
+    key: OffloadKey
+    gpu_block_id: int
+    cpu_block_id: int
+    req_context: ReqContext
+
+
+@dataclass(frozen=True)
+class _PreforwardStoreBatch:
+    keys: tuple[OffloadKey, ...]
+    req_context: ReqContext
+    transfer_spec: tuple[Any, Any]
 
 
 def _key_id(key: OffloadKey) -> str:
@@ -457,6 +474,51 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._coordinator.update_cpu_pressure(cpu_pressure)
         return self._prepare_cpu_store(keys, req_context)
 
+    def prepare_gpu_demotion(
+        self,
+        key: OffloadKey,
+        req_context: ReqContext,
+    ) -> PrepareStoreOutput | None:
+        if self._policy.get(key) is not None:
+            return None
+        victim_keys: tuple[OffloadKey, ...] = ()
+        if self._get_num_free_blocks() == 0:
+            victim = next(
+                (
+                    resident_key
+                    for resident_key, block in islice(
+                        self._policy.blocks.items(),
+                        _TIER_EXCHANGE_CANDIDATE_WINDOW_BLOCKS,
+                    )
+                    if block.is_ready
+                    and block.ref_cnt == 0
+                    and self._coordinator.ssd_is_ready(resident_key)
+                ),
+                None,
+            )
+            if victim is None:
+                return None
+            victim_keys = (victim,)
+        plan = (
+            TierExchangePlan(
+                accepted_keys=(key,),
+                rejected_keys=(),
+                victim_keys=victim_keys,
+                demote_pending_keys=(),
+                accepted_group_count=1,
+                drop_incoming_group_count=0,
+                drop_resident_group_count=0,
+                demote_applied_group_count=len(victim_keys),
+                demote_pending_group_count=0,
+            )
+            if victim_keys
+            else None
+        )
+        result = self._prepare_cpu_store((key,), req_context, plan=plan)
+        if result is None or tuple(result.keys_to_store) != (key,):
+            return None
+        return result
+
     def deferred_backing_candidates(
         self,
         *,
@@ -571,7 +633,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
         self._gpu_apc_hook = (
-            SAVERGPUAPCHook(coordinator)
+            SAVERGPUAPCHook(coordinator, self)
             if coordinator.policy_mode == "chain"
             and coordinator.expected_kv_groups == 1
             else None
@@ -617,9 +679,75 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_pressure_best_deficit = 0
         self._backing_context = ReqContext("__saver_deferred_backing__")
         self._backing_defer_reason: str | None = None
+        self._gpu_demotion_batch: list[_PreparedGPUDemotion] = []
 
     def get_gpu_apc_hook(self) -> SAVERGPUAPCHook | None:
         return self._gpu_apc_hook
+
+    def prepare_gpu_demotion(
+        self,
+        gpu_block_id: int,
+        key: OffloadKey,
+        request_id: str,
+    ) -> _PreparedGPUDemotion | None:
+        if not self._coordinator.lower_tier_is_absent(key):
+            return None
+        req_context = ReqContext(request_id)
+        result = self.primary_tier.prepare_gpu_demotion(key, req_context)
+        if result is None:
+            return None
+        return _PreparedGPUDemotion(
+            key=key,
+            gpu_block_id=int(gpu_block_id),
+            cpu_block_id=int(result.store_spec.block_ids[0]),
+            req_context=req_context,
+        )
+
+    def close_gpu_demotions(
+        self,
+        prepared: Collection[_PreparedGPUDemotion],
+        applied: Collection[tuple[int, OffloadKey]],
+    ) -> int:
+        applied_set = {(int(block_id), key) for block_id, key in applied}
+        accepted = []
+        for plan in prepared:
+            if (plan.gpu_block_id, plan.key) in applied_set:
+                accepted.append(plan)
+            else:
+                self.primary_tier.complete_store(
+                    (plan.key,), plan.req_context, False
+                )
+        self._gpu_demotion_batch.extend(accepted)
+        return len(accepted)
+
+    def take_gpu_demotion_batch(self) -> _PreforwardStoreBatch | None:
+        if not self._gpu_demotion_batch:
+            return None
+        plans = tuple(self._gpu_demotion_batch)
+        self._gpu_demotion_batch.clear()
+        keys = tuple(plan.key for plan in plans)
+        return _PreforwardStoreBatch(
+            keys=keys,
+            req_context=ReqContext("__saver_gpu_demotion__"),
+            transfer_spec=(
+                GPULoadStoreSpec(
+                    [plan.gpu_block_id for plan in plans],
+                    group_sizes=[len(plans)],
+                    block_indices=[0],
+                ),
+                CPULoadStoreSpec([plan.cpu_block_id for plan in plans]),
+            ),
+        )
+
+    def complete_gpu_demotion(
+        self,
+        keys: Collection[OffloadKey],
+        success: bool,
+    ) -> None:
+        req_context = ReqContext("__saver_gpu_demotion__")
+        self.complete_store(keys, req_context, success)
+        if success:
+            self._coordinator.request_urgent_backing(keys)
 
     def record_cache_geometry(self, gpu_blocks: int) -> None:
         expected_groups = int(self._coordinator.expected_kv_groups)
