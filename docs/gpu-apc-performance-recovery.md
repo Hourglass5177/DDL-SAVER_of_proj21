@@ -401,8 +401,10 @@ chain engine及专用测试均已删除。锁定版vLLM只保留默认休眠的�
   tier stats、job list和全coordinator reserve scan之前返回。urgent与真实高压episode语义不变。
 
 本地受影响聚焦回归52项通过，compileall、patch对pristine/installed的正反检查和`git diff --check`
-通过。该收尾不触及CPU/SSD allocator、tier exchange、完整块发布、CRC32、promotion或物理指标，按
-修改面不再重复Qwen模型Fast；性能基线直接继承已经闭合的hook-off authority。
+通过；`cf6ee1f`同步到云端源码和安装态vLLM后，同一组GPU hook、manager、tier exchange与物理metrics
+聚焦回归也是52项通过，云端仓库clean。该收尾不触及CPU/SSD allocator、tier exchange、完整块发布、
+CRC32、promotion或物理指标，按修改面不再重复Qwen模型Fast；性能基线直接继承已经闭合的hook-off
+authority。
 
 ### 阶段H：Candidate与比赛目标
 

@@ -33,8 +33,8 @@ GPU APC victim回退与materialization生命周期均已修复。零复制union-
 demotion也已实现并被原生Fast证伪：7个真实demotion没有增加物理prefix且吞吐低于LRU。当前唯一任务为
 收尾已确认的正确性与热路径漏洞并恢复最佳production路径。该收尾现已完成：CPU abort不再提交chain，
 deferred backing按actual store更新burst且空闲/前台繁忙时不扫描tier状态；失败的preforward DMA和
-第二GPU engine已删除，production `chain`固定使用已测最优的hook-off/原生GPU LRU。当前只剩独立
-审计、提交推送和云端聚焦同步，不再运行模型。完整审计、缺陷清单和分阶段方案见
+第二GPU engine已删除，production `chain`固定使用已测最优的hook-off/原生GPU LRU。独立审计、提交
+推送和云端聚焦同步现已全部完成；本轮不再重复运行模型。完整审计、缺陷清单和分阶段方案见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
@@ -84,6 +84,9 @@ deferred backing按actual store更新burst且空闲/前台繁忙时不扫描tier
 12. production已退役失败的preforward DMA、负job completion、CPU融资、SAVER GPU consumer和第二chain
     engine；通用vLLM APC插桩默认休眠以保留下一结构研究入口。hook=None、blank和`>64`均为原生无回调
     快路。聚焦52项、compileall、patch正反检查和`git diff --check`通过。
+13. `cf6ee1f`已推送到`gzy`并同步云端源码及安装态vLLM；云端受影响GPU hook、manager、tier exchange
+    和物理metrics聚焦回归52项通过，仓库clean。下一轮只从新的可证伪结构假设启动，不恢复或微调本轮
+    已失败的union-preserving与pre-forward候选。
 
 ## 停止条件
 
