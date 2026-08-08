@@ -22,6 +22,7 @@ def _invalid(request_id: str, reason: str) -> dict[str, Any]:
         "first_gap_position": None,
         "gpu_local_prefix_tokens": None,
         "external_tokens": None,
+        "phase": "",
     }
 
 
@@ -97,6 +98,27 @@ def _reduce_request(
         "first_gap_position": None if first_gap >= eligible_blocks else first_gap,
         "gpu_local_prefix_tokens": gpu_tokens,
         "external_tokens": external_tokens,
+        "phase": str(request.get("phase") or "unknown"),
+    }
+
+
+def _aggregate(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    valid = bool(items) and all(item["valid"] for item in items)
+    eligible = sum(int(item["eligible_tokens"]) for item in items if item["valid"])
+    continuous = sum(
+        int(item["continuous_reused_tokens"]) for item in items if item["valid"]
+    )
+    ordinary = sum(
+        int(item["ordinary_reused_tokens"]) for item in items if item["valid"]
+    )
+    return {
+        "valid": valid,
+        "request_count": len(items),
+        "eligible_tokens": eligible if valid else None,
+        "continuous_reused_tokens": continuous if valid else None,
+        "continuous_reuse_rate": continuous / eligible if valid and eligible else None,
+        "ordinary_reused_tokens": ordinary if valid else None,
+        "ordinary_reuse_rate": ordinary / eligible if valid and eligible else None,
     }
 
 
@@ -106,11 +128,15 @@ def build_physical_prefix_reuse(
     completions: Sequence[Mapping[str, Any]],
 ) -> dict[str, Any]:
     """Reduce one native run from GPU-local and completed external loads."""
-    completion_by_request = {
-        str(item.get("request_id") or ""): item
-        for item in completions
-        if isinstance(item, Mapping)
-    }
+    completion_by_request: dict[str, Mapping[str, Any]] = {}
+    duplicate_completions: set[str] = set()
+    for item in completions:
+        if not isinstance(item, Mapping):
+            continue
+        request_id = str(item.get("request_id") or "")
+        if request_id in completion_by_request:
+            duplicate_completions.add(request_id)
+        completion_by_request[request_id] = item
     per_request = [
         _reduce_request(
             request,
@@ -118,17 +144,19 @@ def build_physical_prefix_reuse(
         )
         for request in requests
     ]
-    valid = bool(per_request) and all(item["valid"] for item in per_request)
-    eligible = sum(int(item["eligible_tokens"]) for item in per_request if item["valid"])
-    continuous = sum(
-        int(item["continuous_reused_tokens"]) for item in per_request if item["valid"]
-    )
-    ordinary = sum(
-        int(item["ordinary_reused_tokens"]) for item in per_request if item["valid"]
-    )
+    for item in per_request:
+        if item["request_id"] in duplicate_completions:
+            phase = item["phase"]
+            item.update(_invalid(item["request_id"], "duplicate_external_completion"))
+            item["phase"] = phase
+    aggregate = _aggregate(per_request)
+    phases = {
+        phase: _aggregate([item for item in per_request if item["phase"] == phase])
+        for phase in dict.fromkeys(item["phase"] for item in per_request)
+    }
     return {
         "schema_version": SCHEMA_VERSION,
-        "valid": valid,
+        "valid": aggregate["valid"],
         "invalid_reasons": [
             f"{item['request_id']}:{reason}"
             for item in per_request
@@ -136,11 +164,12 @@ def build_physical_prefix_reuse(
         ],
         "request_count": len(requests),
         "valid_request_count": sum(item["valid"] for item in per_request),
-        "eligible_tokens": eligible if valid else None,
-        "continuous_reused_tokens": continuous if valid else None,
-        "continuous_reuse_rate": continuous / eligible if valid and eligible else None,
-        "ordinary_reused_tokens": ordinary if valid else None,
-        "ordinary_reuse_rate": ordinary / eligible if valid and eligible else None,
+        "eligible_tokens": aggregate["eligible_tokens"],
+        "continuous_reused_tokens": aggregate["continuous_reused_tokens"],
+        "continuous_reuse_rate": aggregate["continuous_reuse_rate"],
+        "ordinary_reused_tokens": aggregate["ordinary_reused_tokens"],
+        "ordinary_reuse_rate": aggregate["ordinary_reuse_rate"],
+        "by_phase": phases,
         "per_request": per_request,
     }
 

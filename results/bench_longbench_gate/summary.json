@@ -1,0 +1,27 @@
+{
+  "xl_async_chunk128_rep42": {
+    "wall_s": 83.32836034201318,
+    "output_tokens": 400,
+    "tokens_per_second": 4.800286461394881
+  },
+  "xl_chunk128_rep42": {
+    "wall_s": 78.27001944198855,
+    "output_tokens": 400,
+    "tokens_per_second": 5.110513614941265
+  },
+  "async_chunk128_rep42": {
+    "wall_s": 87.43672398998751,
+    "output_tokens": 400,
+    "tokens_per_second": 4.574736812484014
+  },
+  "serial_chunk128_rep42": {
+    "wall_s": 88.14852263100329,
+    "output_tokens": 400,
+    "tokens_per_second": 4.537795847973899
+  },
+  "sync_chunk128_rep42": {
+    "wall_s": 79.00164350500563,
+    "output_tokens": 400,
+    "tokens_per_second": 5.06318580542765
+  }
+}

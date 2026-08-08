@@ -301,16 +301,26 @@ def evaluate_slo(
         row
         for row in request_rows
         if row.get("success")
-        and float(row.get("ttft_s", math.inf)) <= ttft_p95_s
-        and float(row.get("e2e_s", math.inf)) <= e2e_p95_s
+        and float(row.get("slo_ttft_s", math.inf)) <= ttft_p95_s
+        and float(row.get("slo_e2e_s", math.inf)) <= e2e_p95_s
     ]
-    ttft = [float(row["ttft_s"]) for row in request_rows if row.get("success")]
-    e2e = [float(row["e2e_s"]) for row in request_rows if row.get("success")]
+    ttft = [
+        float(row["slo_ttft_s"])
+        for row in request_rows
+        if row.get("success") and isinstance(row.get("slo_ttft_s"), (int, float))
+    ]
+    e2e = [
+        float(row["slo_e2e_s"])
+        for row in request_rows
+        if row.get("success") and isinstance(row.get("slo_e2e_s"), (int, float))
+    ]
     goodput = len(eligible) / duration
     p95_ttft = _percentile(ttft, 0.95)
     p95_e2e = _percentile(e2e, 0.95)
     output_match = result.get("output_comparison", {}).get("all_match")
     failures = []
+    if len(ttft) != len(request_rows) or len(e2e) != len(request_rows):
+        failures.append("request_slo_data_missing")
     if int(result["requests"]["failed"]):
         failures.append("request_failure")
     if output_match is False:
@@ -413,6 +423,11 @@ def fixed_point_summary(
     physical_valid = bool(lru_prefix.get("valid")) and bool(chain_prefix.get("valid"))
     lru_reused = lru_prefix.get("continuous_reused_tokens")
     chain_reused = chain_prefix.get("continuous_reused_tokens")
+    prefix_strictly_improved = (
+        isinstance(lru_reused, (int, float))
+        and isinstance(chain_reused, (int, float))
+        and chain_reused > lru_reused
+    )
     lru_goodput = lru_performance.get("request_goodput")
     chain_goodput = chain_performance.get("request_goodput")
     service_metrics_available = (
@@ -427,20 +442,28 @@ def fixed_point_summary(
             and chain_performance.get("passed") is True
         )
     )
-    total_token_preserved = (
-        float(chain["requests"]["total_token_throughput"])
-        >= float(lru["requests"]["total_token_throughput"])
+    slo_complete = (
+        bool(lru["requests"].get("slo_observations_complete"))
+        and bool(chain["requests"].get("slo_observations_complete"))
+    ) or (
+        isinstance(lru_performance.get("passed"), bool)
+        and isinstance(chain_performance.get("passed"), bool)
+    )
+    performance_non_regression = (
+        float(chain["requests"].get("request_throughput", 0))
+        >= float(lru["requests"].get("request_throughput", 0))
+        and float(chain["requests"].get("total_token_throughput", 0))
+        >= float(lru["requests"].get("total_token_throughput", 0))
+        and service_preserved
     )
     passed = (
         int(lru["requests"].get("failed", 0)) == 0
         and int(chain["requests"].get("failed", 0)) == 0
         and physical_valid
         and outputs_match is True
-        and isinstance(lru_reused, (int, float))
-        and isinstance(chain_reused, (int, float))
-        and chain_reused > lru_reused
-        and service_preserved
-        and total_token_preserved
+        and slo_complete
+        and prefix_strictly_improved
+        and performance_non_regression
     )
     return {
         "passed": passed,
@@ -495,8 +518,25 @@ def fixed_point_summary(
             for event in GPU_APC_HOOK_EVENTS
         },
         "physical_prefix_valid": physical_valid,
+        "slo_observations_complete": slo_complete,
+        "prefix_strictly_improved": prefix_strictly_improved,
+        "performance_non_regression": performance_non_regression,
         "continuous_reused_tokens": physical_delta("continuous_reused_tokens"),
         "continuous_reuse_rate": physical_delta("continuous_reuse_rate"),
+        "continuous_reused_tokens_by_phase": {
+            phase: {
+                "lru": lru_prefix.get("by_phase", {})
+                .get(phase, {})
+                .get("continuous_reused_tokens"),
+                "chain": chain_prefix.get("by_phase", {})
+                .get(phase, {})
+                .get("continuous_reused_tokens"),
+            }
+            for phase in sorted(
+                set(lru_prefix.get("by_phase", {}))
+                | set(chain_prefix.get("by_phase", {}))
+            )
+        },
         "resources": {
             "cpu_time_s": resource_delta("process_tree", "cpu_time_s"),
             "cpu_cores_mean": resource_delta("process_tree", "cpu_cores_mean"),
@@ -525,22 +565,30 @@ def build_competition_scorecard(
     lru_rate = throughput.get("lru")
     chain_rate = throughput.get("chain")
 
-    def factor(candidate: float | int | None, baseline: float | int | None):
-        return candidate / baseline if candidate is not None and baseline else None
+    def confirmed_factor(
+        candidate_result: BoundaryResult | None,
+        baseline_result: BoundaryResult | None,
+    ):
+        if (
+            candidate_result is None
+            or baseline_result is None
+            or not candidate_result.confirmed
+            or not baseline_result.confirmed
+            or candidate_result.max_passing is None
+            or not baseline_result.max_passing
+        ):
+            return None
+        return candidate_result.max_passing / baseline_result.max_passing
 
     return {
         "schema_version": "saver.competition-scorecard.v2",
         "fixed_point": fixed_point,
         "capacity": {mode: result.to_dict() for mode, result in capacity.items()},
         "throughput": {mode: result.to_dict() for mode, result in throughput.items()},
-        "effective_context_extension_factor": factor(
-            chain_capacity.max_passing if chain_capacity else None,
-            lru_capacity.max_passing if lru_capacity else None,
+        "effective_context_extension_factor": confirmed_factor(
+            chain_capacity, lru_capacity
         ),
-        "sustainable_rps_factor": factor(
-            chain_rate.max_passing if chain_rate else None,
-            lru_rate.max_passing if lru_rate else None,
-        ),
+        "sustainable_rps_factor": confirmed_factor(chain_rate, lru_rate),
     }
 
 

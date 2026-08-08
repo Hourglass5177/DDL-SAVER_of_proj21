@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from argparse import Namespace
 
 import pytest
 
@@ -20,7 +21,9 @@ from src.runtime.native_runner import (
     arrival_offsets,
     build_server_command,
     compare_outputs,
+    evaluate_tier_pressure_qualification,
     parse_args,
+    replay,
 )
 
 
@@ -167,7 +170,8 @@ def test_completion_accepts_complete_sse_and_rejects_incomplete_stream():
     request = {"request_id": "one", "prompt": "x", "prompt_tokens": 1, "output_tokens": 1}
     complete = (
         b'data: {"choices":[{"text":"y","finish_reason":"length"}]}\n\n'
-        b'data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}\n\n'
+        b'data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,'
+        b'"prompt_tokens_details":{"cached_tokens":0}}}\n\n'
         b'data: [DONE]\n\n'
     )
     result = asyncio.run(
@@ -184,6 +188,21 @@ def test_completion_accepts_complete_sse_and_rejects_incomplete_stream():
     )
     assert incomplete["success"] is False
     assert incomplete["error"] == "incomplete_stream"
+
+    missing_cached_detail = (
+        b'data: {"choices":[{"text":"y","finish_reason":"length"}]}\n\n'
+        b'data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}\n\n'
+    )
+    missing = asyncio.run(
+        _completion(
+            _Session([missing_cached_detail]),
+            url="http://test",
+            model="model",
+            request=request,
+        )
+    )
+    assert missing["success"] is False
+    assert missing["error"] == "cached_tokens_detail_missing"
 
 
 def test_reference_output_is_compared_per_request(tmp_path):
@@ -205,6 +224,79 @@ def test_reference_output_is_compared_per_request(tmp_path):
 
     assert comparison["all_match"] is False
     assert results[0]["error"] == "output_mismatch"
+
+
+def test_reference_contract_must_match_trace_rate_model_and_resources(tmp_path):
+    reference = tmp_path / "reference"
+    reference.mkdir()
+    (reference / "requests.jsonl").write_text(
+        json.dumps({"request_id": "one", "text": "expected"}) + "\n",
+        encoding="utf-8",
+    )
+    (reference / "result.json").write_text(
+        json.dumps({"run_contract": {"request_rate": 3.0}}) + "\n",
+        encoding="utf-8",
+    )
+    results = [{"request_id": "one", "text": "expected", "success": True, "error": ""}]
+
+    comparison = compare_outputs(
+        results, reference, {"request_rate": 4.0}
+    )
+
+    assert comparison["contract_match"] is False
+    assert results[0]["error"] == "reference_contract_mismatch"
+
+
+def test_replay_enforces_phase_barrier_and_accounts_client_delay(monkeypatch):
+    timeline = []
+
+    async def fake_completion(_session, *, request, **_kwargs):
+        loop = asyncio.get_running_loop()
+        timeline.append(("start", request["request_id"], loop.time()))
+        await asyncio.sleep(0.02 if request["phase"] == "learn" else 0)
+        timeline.append(("finish", request["request_id"], loop.time()))
+        return {
+            "request_id": request["request_id"],
+            "success": True,
+            "error": "",
+            "text": "x",
+            "prompt_tokens": request["prompt_tokens"],
+            "output_tokens": request["output_tokens"],
+            "cached_tokens": 0,
+            "ttft_s": 0.001,
+            "e2e_s": 0.002,
+            "started": loop.time(),
+            "finished": loop.time(),
+        }
+
+    monkeypatch.setattr("src.runtime.native_runner._completion", fake_completion)
+    requests = [
+        {"request_id": "learn-0", "phase": "learn", "prompt_tokens": 1, "output_tokens": 1},
+        {"request_id": "learn-1", "phase": "learn", "prompt_tokens": 1, "output_tokens": 1},
+        {"request_id": "shift-0", "phase": "shift", "prompt_tokens": 1, "output_tokens": 1},
+    ]
+    for index, request in enumerate(requests):
+        request["arrival_offset_ms"] = float(index)
+    args = Namespace(
+        request_rate=None,
+        max_concurrency=1,
+        request_timeout=5.0,
+        host="127.0.0.1",
+        port=1,
+        served_model_name="test",
+    )
+    rows = asyncio.run(
+        replay(
+            args,
+            requests,
+            {"arrival_process": {"request_rate": 1000.0}},
+        )
+    )
+    finish_learn = max(time for event, rid, time in timeline if event == "finish" and rid.startswith("learn"))
+    start_shift = min(time for event, rid, time in timeline if event == "start" and rid.startswith("shift"))
+    assert start_shift >= finish_learn
+    assert all(row["slo_ttft_s"] >= row["ttft_s"] for row in rows)
+    assert rows[2]["phase_index"] == 1
 
 
 def _signature(request_id: str, positions: list[tuple[int, str]]) -> dict:
@@ -229,6 +321,39 @@ def _signature(request_id: str, positions: list[tuple[int, str]]) -> dict:
     }
 
 
+def test_tier_pressure_requires_physical_ssd_store_and_recall_promotion():
+    manifest = {
+        "resource_pool": {
+            "tier_pressure_contract": {
+                "expected_zone_by_phase": {"ssd-spill": "ssd", "recall": "ssd"}
+            }
+        }
+    }
+    requests = [{"request_id": "recall-one", "phase": "recall"}]
+    valid = evaluate_tier_pressure_qualification(
+        manifest,
+        requests,
+        {
+            "event_successes": {"ssd_store_complete": 2},
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature("recall-one", [(0, "ssd_promotion")])
+                ],
+            },
+        },
+    )
+    assert valid is not None and valid["valid"] is True
+    assert valid["ssd_recall_request_ids"] == ["recall-one"]
+
+    invalid = evaluate_tier_pressure_qualification(manifest, requests, {})
+    assert invalid is not None and invalid["valid"] is False
+    assert invalid["invalid_reasons"] == [
+        "ssd_store_not_observed",
+        "external_load_telemetry_invalid",
+    ]
+
+
 def test_physical_prefix_counts_gpu_cpu_ssd_and_stops_at_first_gap():
     requests = [
         {
@@ -236,12 +361,16 @@ def test_physical_prefix_counts_gpu_cpu_ssd_and_stops_at_first_gap():
             "prompt_tokens": 64,
             "output_tokens": 2,
             "block_tokens": 16,
+            "eligible_reuse_tokens": 64,
+            "phase": "learn",
         },
         {
             "request_id": "two",
             "prompt_tokens": 64,
             "output_tokens": 2,
             "block_tokens": 16,
+            "eligible_reuse_tokens": 64,
+            "phase": "recall",
         },
     ]
     raw = {
@@ -252,6 +381,7 @@ def test_physical_prefix_counts_gpu_cpu_ssd_and_stops_at_first_gap():
     }
     saver = {
         "external_gpu_loads": {
+            "valid": True,
             "completed_request_signatures": [
                 _signature("one", [(1, "cpu_primary"), (2, "ssd_promotion")]),
                 _signature("two", [(2, "cpu_primary")]),
@@ -264,6 +394,8 @@ def test_physical_prefix_counts_gpu_cpu_ssd_and_stops_at_first_gap():
     assert metric["valid"] is True
     assert metric["continuous_reused_tokens"] == 48
     assert metric["ordinary_reused_tokens"] == 64
+    assert metric["by_phase"]["learn"]["continuous_reused_tokens"] == 48
+    assert metric["by_phase"]["recall"]["continuous_reused_tokens"] == 0
     assert metric["per_request"][0]["gpu_local_prefix_tokens"] == 16
     assert metric["per_request"][1]["first_gap_position"] == 0
 
@@ -282,19 +414,80 @@ def test_gpu_only_prefix_remains_valid_without_external_events():
                 "prompt_tokens": 64,
                 "output_tokens": 2,
                 "block_tokens": 16,
+                "eligible_reuse_tokens": 64,
+                "phase": "learn",
             }
         ],
-        {},
+        {"external_gpu_loads": {"valid": True, "completed_request_signatures": []}},
     )
 
     assert metric["valid"] is True
     assert metric["continuous_reused_tokens"] == 32
 
 
+def test_multiple_external_loads_for_one_request_are_merged():
+    metric = build_native_physical_prefix_reuse(
+        {
+            "cached_tokens": [48],
+            "errors": [""],
+            "input_lens": [64],
+            "output_lens": [2],
+        },
+        [
+            {
+                "request_id": "one",
+                "prompt_tokens": 64,
+                "eligible_reuse_tokens": 64,
+                "output_tokens": 2,
+                "block_tokens": 16,
+                "phase": "recall",
+            }
+        ],
+        {
+            "external_gpu_loads": {
+                "valid": True,
+                "completed_request_signatures": [
+                    _signature("one", [(0, "cpu_primary")]) | {"position_scope": "load_batch_only"},
+                    _signature("one", [(0, "ssd_promotion")]) | {"position_scope": "load_batch_only"},
+                ],
+            }
+        },
+    )
+
+    assert metric["valid"] is True
+    assert metric["continuous_reused_tokens"] == 48
+    assert metric["per_request"][0]["external_tokens"] == 32
+
+
+def test_missing_external_telemetry_is_not_assumed_gpu_local():
+    metric = build_native_physical_prefix_reuse(
+        {
+            "cached_tokens": [32],
+            "errors": [""],
+            "input_lens": [64],
+            "output_lens": [2],
+        },
+        [
+            {
+                "request_id": "one",
+                "prompt_tokens": 64,
+                "eligible_reuse_tokens": 64,
+                "output_tokens": 2,
+                "block_tokens": 16,
+                "phase": "learn",
+            }
+        ],
+        {},
+    )
+
+    assert metric["valid"] is False
+    assert metric["invalid_reasons"] == ["external_gpu_load_telemetry_missing"]
+
+
 def test_invalid_external_completion_makes_physical_metric_unavailable():
     metric = build_native_physical_prefix_reuse(
         {"cached_tokens": [16], "errors": [""], "input_lens": [64], "output_lens": [2]},
-        [{"request_id": "one", "prompt_tokens": 64, "output_tokens": 2, "block_tokens": 16}],
+        [{"request_id": "one", "prompt_tokens": 64, "eligible_reuse_tokens": 64, "output_tokens": 2, "block_tokens": 16, "phase": "learn"}],
         {"external_gpu_loads": {"available": True, "valid": False, "invalid_reasons": ["one:load_failed"], "completed_request_signatures": []}},
     )
     assert metric["valid"] is False

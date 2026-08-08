@@ -16,6 +16,7 @@ env/
 tmp/
 models/
 checkpoints/
+/data/
 *.bin
 *.ckpt
 *.pt

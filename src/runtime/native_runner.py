@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import importlib.metadata
 import json
 import os
@@ -220,6 +221,13 @@ async def _completion(
             error = "output_token_count_mismatch"
         elif first_token_at is None or finish_reason not in {"stop", "length"}:
             error = "incomplete_stream"
+        elif (
+            "prompt_tokens_details" not in usage
+            or not isinstance(usage.get("prompt_tokens_details"), dict)
+            or isinstance(details.get("cached_tokens"), bool)
+            or not isinstance(details.get("cached_tokens"), int)
+        ):
+            error = "cached_tokens_detail_missing"
         return {
             "request_id": str(request["request_id"]),
             "success": not error,
@@ -263,9 +271,10 @@ async def replay(
     timeout = aiohttp.ClientTimeout(total=args.request_timeout)
     async with aiohttp.ClientSession(timeout=timeout) as session:
 
-        async def dispatch(index: int) -> None:
-            deadline = started + offsets[index]
+        async def dispatch(index: int, phase_started: float, phase_base: float) -> None:
+            deadline = phase_started + offsets[index] - phase_base
             await asyncio.sleep(max(0.0, deadline - time.monotonic()))
+            queued = time.monotonic()
             async with semaphore:
                 dispatched = time.monotonic()
                 result = await _completion(
@@ -274,12 +283,34 @@ async def replay(
                     model=args.served_model_name,
                     request=requests[index],
                 )
-            result["scheduled_offset_s"] = offsets[index]
+            queue_s = max(0.0, dispatched - queued)
+            dispatch_lag_s = max(0.0, dispatched - deadline)
+            result["scheduled_offset_s"] = deadline - started
             result["dispatch_offset_s"] = dispatched - started
-            result["dispatch_lag_ms"] = max(0.0, (dispatched - deadline) * 1000.0)
+            result["dispatch_lag_ms"] = dispatch_lag_s * 1000.0
+            result["client_queue_s"] = queue_s
+            result["slo_ttft_s"] = float(result["ttft_s"]) + dispatch_lag_s
+            result["slo_e2e_s"] = float(result["e2e_s"]) + dispatch_lag_s
+            result["phase"] = str(requests[index]["phase"])
             results[index] = result
 
-        await asyncio.gather(*(dispatch(index) for index in range(len(requests))))
+        phase_groups: list[list[int]] = []
+        for index, request in enumerate(requests):
+            if (
+                not phase_groups
+                or requests[phase_groups[-1][0]]["phase"] != request["phase"]
+            ):
+                phase_groups.append([])
+            phase_groups[-1].append(index)
+        for phase_index, indices in enumerate(phase_groups):
+            phase_started = time.monotonic()
+            phase_base = offsets[indices[0]]
+            await asyncio.gather(
+                *(dispatch(index, phase_started, phase_base) for index in indices)
+            )
+            for index in indices:
+                assert results[index] is not None
+                results[index]["phase_index"] = phase_index
     return [result for result in results if result is not None]
 
 
@@ -289,7 +320,7 @@ def arrival_offsets(
     request_rate: float | None,
 ) -> list[float]:
     manifest_rate = float(manifest["arrival_process"]["request_rate"])
-    offered_rate = request_rate or manifest_rate
+    offered_rate = manifest_rate if request_rate is None else request_rate
     if offered_rate <= 0:
         raise ValueError("request rate must be positive")
     scale = manifest_rate / offered_rate
@@ -310,9 +341,29 @@ def _read_reference(path: Path) -> dict[str, str]:
 def compare_outputs(
     results: list[dict[str, Any]],
     reference_path: Path | None,
+    current_contract: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if reference_path is None:
         return {"reference": None, "matching_requests": None, "all_match": None}
+    contract_match: bool | None = None
+    if current_contract is not None:
+        result_path = reference_path / "result.json" if reference_path.is_dir() else None
+        if result_path is None or not result_path.exists():
+            contract_match = False
+        else:
+            reference_summary = json.loads(result_path.read_text(encoding="utf-8"))
+            contract_match = reference_summary.get("run_contract") == current_contract
+        if not contract_match:
+            for result in results:
+                if not result.get("error"):
+                    result["success"] = False
+                    result["error"] = "reference_contract_mismatch"
+            return {
+                "reference": str(reference_path),
+                "matching_requests": 0,
+                "all_match": False,
+                "contract_match": False,
+            }
     reference = _read_reference(reference_path)
     matching = 0
     for result in results:
@@ -327,6 +378,82 @@ def compare_outputs(
         "reference": str(reference_path),
         "matching_requests": matching,
         "all_match": matching == len(results) == len(reference),
+        "contract_match": contract_match,
+    }
+
+
+def build_run_contract(
+    args: argparse.Namespace,
+    trace_path: Path,
+    manifest_path: Path,
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "trace_sha256": hashlib.sha256(trace_path.read_bytes()).hexdigest(),
+        "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        "model_path": str(args.model_path.resolve()),
+        "request_rate": float(
+            manifest["arrival_process"]["request_rate"]
+            if args.request_rate is None
+            else args.request_rate
+        ),
+        "gpu_blocks": args.gpu_blocks,
+        "cpu_gb": float(args.cpu_gb),
+        "ssd_gb": float(args.ssd_gb),
+        "block_size": int(args.block_size),
+        "max_model_len": int(args.max_model_len),
+        "max_concurrency": int(args.max_concurrency),
+        "gpu_memory_utilization": float(args.gpu_memory_utilization),
+        "served_model_name": str(args.served_model_name),
+        "server_arg": list(args.server_arg),
+    }
+
+
+def evaluate_tier_pressure_qualification(
+    manifest: dict[str, Any],
+    requests: list[dict[str, Any]],
+    saver_metrics: dict[str, Any],
+) -> dict[str, Any] | None:
+    contract = manifest.get("resource_pool", {}).get("tier_pressure_contract")
+    if not isinstance(contract, dict):
+        return None
+    recall_ids = {
+        str(request["request_id"])
+        for request in requests
+        if request.get("phase") == "recall"
+    }
+    store_count = int(
+        saver_metrics.get("event_successes", {}).get("ssd_store_complete", 0) or 0
+    )
+    external = saver_metrics.get("external_gpu_loads")
+    external_valid = isinstance(external, dict) and external.get("valid") is True
+    signatures = external.get("completed_request_signatures", []) if external_valid else []
+    ssd_recall_ids = sorted(
+        {
+            str(signature.get("request_id"))
+            for signature in signatures
+            if str(signature.get("request_id")) in recall_ids
+            and any(
+                source.get("source") == "ssd_promotion"
+                for source in signature.get("key_sources", [])
+                if isinstance(source, dict)
+            )
+        }
+    )
+    invalid_reasons: list[str] = []
+    if store_count <= 0:
+        invalid_reasons.append("ssd_store_not_observed")
+    if not external_valid:
+        invalid_reasons.append("external_load_telemetry_invalid")
+    elif not ssd_recall_ids:
+        invalid_reasons.append("recall_ssd_promotion_not_observed")
+    return {
+        "schema_version": "saver.tier-pressure-qualification.v1",
+        "valid": not invalid_reasons,
+        "invalid_reasons": invalid_reasons,
+        "nominal_contract": contract,
+        "ssd_store_complete_count": store_count,
+        "ssd_recall_request_ids": ssd_recall_ids,
     }
 
 
@@ -365,7 +492,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "SAVER_SERVER_PORT": str(args.port),
         }
     )
+    manifest_path = args.manifest or args.trace.with_name("manifest.json")
     requests, manifest = load_trace(args.trace, args.manifest)
+    run_contract = build_run_contract(args, args.trace, manifest_path, manifest)
     resources: dict[str, Any] = {}
     resource_sampler: SystemMetricsSampler | None = None
     with server_log.open("w", encoding="utf-8") as log:
@@ -391,11 +520,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 resources = resource_sampler.stop()
             _stop_server(proc)
 
-    output_comparison = compare_outputs(results, args.reference_result)
+    output_comparison = compare_outputs(
+        results, args.reference_result, run_contract if args.reference_result else None
+    )
     _write_jsonl(output_dir / "requests.jsonl", results)
     from src.integration.vllm.offloading.metrics import aggregate_metrics
 
     saver_metrics = aggregate_metrics(metrics_dir, run_id)
+    tier_pressure = evaluate_tier_pressure_qualification(
+        manifest,
+        requests,
+        saver_metrics,
+    )
     raw = {
         "cached_tokens": [row["cached_tokens"] for row in results],
         "errors": [row["error"] for row in results],
@@ -407,12 +543,23 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     last = max(row["finished"] for row in results)
     duration = max(last - first, 1e-9)
     successful = sum(bool(row["success"]) for row in results)
-    input_tokens = sum(row["prompt_tokens"] for row in results)
-    output_tokens = sum(row["output_tokens"] for row in results)
-    total_tokens = sum(row["prompt_tokens"] + row["output_tokens"] for row in results)
+    successful_rows = [row for row in results if row["success"]]
+    input_tokens = sum(row["prompt_tokens"] for row in successful_rows)
+    output_tokens = sum(row["output_tokens"] for row in successful_rows)
+    total_tokens = sum(
+        row["prompt_tokens"] + row["output_tokens"] for row in successful_rows
+    )
+    slo_observations_complete = bool(results) and all(
+        isinstance(row.get("slo_ttft_s"), (int, float))
+        and float(row["slo_ttft_s"]) > 0
+        and isinstance(row.get("slo_e2e_s"), (int, float))
+        and float(row["slo_e2e_s"]) > 0
+        for row in results
+    )
     summary = {
         "schema_version": "saver.native-run.v1",
         "policy": args.policy,
+        "run_contract": run_contract,
         "git": identity,
         "environment": environment_summary(),
         "argv": sys.argv,
@@ -434,8 +581,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "input_token_throughput": input_tokens / duration,
             "output_token_throughput": output_tokens / duration,
             "total_token_throughput": total_tokens / duration,
-            "request_rate": args.request_rate
-            or float(manifest["arrival_process"]["request_rate"]),
+            "successful_input_tokens": input_tokens,
+            "successful_output_tokens": output_tokens,
+            "successful_total_tokens": total_tokens,
+            "slo_observations_complete": slo_observations_complete,
+            "request_rate": (
+                float(manifest["arrival_process"]["request_rate"])
+                if args.request_rate is None
+                else args.request_rate
+            ),
             "max_dispatch_lag_ms": max(row["dispatch_lag_ms"] for row in results),
         },
         "output_comparison": output_comparison,
@@ -445,6 +599,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     }
     summary["request_performance"] = summarize_request_performance(summary, results)
     summary["gpu_apc_hooks"] = summarize_gpu_apc_hooks(summary)
+    if tier_pressure is not None:
+        summary["tier_pressure_qualification"] = tier_pressure
     _write_json(output_dir / "result.json", summary)
     return summary
 

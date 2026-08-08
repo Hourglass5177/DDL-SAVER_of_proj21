@@ -1,0 +1,23 @@
+{
+  "xl_chunk256_rep42": {
+    "n_samples": 8328,
+    "fwd_median": 1.542080044746399,
+    "fwd_mean": 1.9623472547153231,
+    "fwd_p95": 5.3783040046691895,
+    "max_overflow": 347
+  },
+  "serial_chunk256_rep42": {
+    "n_samples": 8328,
+    "fwd_median": 1.5723199844360352,
+    "fwd_mean": 1.8750663517359698,
+    "fwd_p95": 3.3367040157318115,
+    "max_overflow": 347
+  },
+  "async_chunk256_rep42": {
+    "n_samples": 8328,
+    "fwd_median": 1.542688012123108,
+    "fwd_mean": 1.9379300440766283,
+    "fwd_p95": 5.169888019561768,
+    "max_overflow": 347
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "sync_chunk4096_rep42": {
+    "n_samples": 196656,
+    "fwd_median": 1.0799039602279663,
+    "fwd_mean": 1.2578610070016423,
+    "fwd_p95": 2.8134400844573975,
+    "max_overflow": 8194
+  },
+  "async_chunk4096_rep42": {
+    "n_samples": 196656,
+    "fwd_median": 1.0460799932479858,
+    "fwd_mean": 1.2384291386895399,
+    "fwd_p95": 2.752671957015991,
+    "max_overflow": 8194
+  }
+}

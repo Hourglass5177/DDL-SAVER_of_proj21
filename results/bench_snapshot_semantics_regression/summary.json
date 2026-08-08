@@ -1,0 +1,12 @@
+{
+  "sync_chunk64_rep42": {
+    "wall_s": 1.8903511319949757,
+    "output_tokens": 20,
+    "tokens_per_second": 10.580044977619087,
+    "n_samples": 360,
+    "fwd_median": 1.1210240125656128,
+    "fwd_mean": 1.825039845208327,
+    "fwd_p95": 2.9858241081237793,
+    "max_overflow": 15
+  }
+}

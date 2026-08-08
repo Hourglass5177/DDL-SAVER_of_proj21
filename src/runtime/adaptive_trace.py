@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
 from typing import Protocol
 
 
-POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION = "saver.policy-workload-canonical.v1"
+POLICY_WORKLOAD_CANONICAL_SCHEMA_VERSION = "saver.policy-workload-canonical.v2"
 
 
 class TokenizerLike(Protocol):
@@ -101,6 +102,11 @@ def load_trace(
         raise ValueError("only canonical workloads are supported")
     if len(requests) != int(manifest.get("request_count", -1)):
         raise ValueError("workload request count disagrees with manifest")
+    expected_trace_sha = manifest.get("trace_sha256")
+    if not isinstance(expected_trace_sha, str) or hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest() != expected_trace_sha:
+        raise ValueError("workload trace digest disagrees with manifest")
     request_ids = [row.get("request_id") for row in requests]
     if request_ids != manifest.get("request_order") or len(set(request_ids)) != len(request_ids):
         raise ValueError("workload request order is invalid")
@@ -114,6 +120,8 @@ def load_trace(
         "prompt_tokens",
         "output_tokens",
         "block_tokens",
+        "eligible_reuse_tokens",
+        "phase",
     }
     for row in requests:
         if not required.issubset(row):
@@ -124,6 +132,7 @@ def load_trace(
             or int(row["prompt_tokens"]) <= 0
             or int(row["output_tokens"]) <= 0
             or int(row["block_tokens"]) <= 0
+            or int(row["eligible_reuse_tokens"]) < 0
             or float(row["arrival_offset_ms"]) < 0
         ):
             raise ValueError("canonical request geometry is invalid")
@@ -131,6 +140,18 @@ def load_trace(
         float(row["arrival_offset_ms"]) for row in requests
     ):
         raise ValueError("canonical arrivals must be monotonic")
+    arrival = manifest.get("arrival_process", {})
+    if arrival.get("phase_barriers") is not True:
+        raise ValueError("canonical workload must require phase barriers")
+    observed_phases: list[str] = []
+    for row in requests:
+        phase = str(row["phase"])
+        if not observed_phases or observed_phases[-1] != phase:
+            if phase in observed_phases:
+                raise ValueError("canonical workload phases must be contiguous")
+            observed_phases.append(phase)
+    if observed_phases != arrival.get("phase_order"):
+        raise ValueError("workload phase order disagrees with manifest")
     return requests, manifest
 
 
@@ -158,6 +179,8 @@ def verify_canonical_token_lcp(
                 lcp += 1
             if lcp != int(request.get("eligible_reuse_tokens", -1)):
                 raise ValueError(f"prefix LCP mismatch for {request_id}")
+            if lcp < int(request["block_tokens"]):
+                raise ValueError(f"recorded reuse is smaller than one block: {request_id}")
             shared += 1
         tokens_by_id[request_id] = token_ids
     return {

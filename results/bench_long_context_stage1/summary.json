@@ -1,0 +1,44 @@
+{
+  "sync_chunk1024_rep42": {
+    "n_samples": 31056,
+    "fwd_median": 1.479423999786377,
+    "fwd_mean": 1.8151945973842922,
+    "fwd_p95": 3.6984639167785645,
+    "max_overflow": 1294
+  },
+  "async_chunk256_rep42": {
+    "n_samples": 31056,
+    "fwd_median": 5.038527965545654,
+    "fwd_mean": 5.718500431774818,
+    "fwd_p95": 10.434592247009277,
+    "max_overflow": 1294
+  },
+  "sync_chunk256_rep42": {
+    "n_samples": 31056,
+    "fwd_median": 4.934239864349365,
+    "fwd_mean": 5.65614689357621,
+    "fwd_p95": 10.262687683105469,
+    "max_overflow": 1294
+  },
+  "async_chunk1024_rep42": {
+    "n_samples": 31056,
+    "fwd_median": 1.5103039741516113,
+    "fwd_mean": 1.903601245980543,
+    "fwd_p95": 5.118271827697754,
+    "max_overflow": 1294
+  },
+  "async_chunk512_rep42": {
+    "n_samples": 31056,
+    "fwd_median": 2.6686079502105713,
+    "fwd_mean": 3.063815393709203,
+    "fwd_p95": 5.031199932098389,
+    "max_overflow": 1294
+  },
+  "sync_chunk512_rep42": {
+    "n_samples": 31056,
+    "fwd_median": 2.748863935470581,
+    "fwd_mean": 3.4822061814747785,
+    "fwd_p95": 9.441408157348633,
+    "max_overflow": 1294
+  }
+}
