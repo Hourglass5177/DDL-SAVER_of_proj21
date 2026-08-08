@@ -434,6 +434,22 @@ SSD ready后成功、accepted-prefix加pending-tail整批defer、first-touch终�
 收到`None`时不推进并在下一步提交同一key。35项聚焦回归、compileall、补丁正反检查和
 `git diff --check`均通过；下一步只运行一次既定Qwen3-4B Fast，不叠加其他placement变化。
 
+该唯一Fast严格No-Go。48/48、输出、物理来源和tier资格有效，但物理prefix只有37,104，比LRU少640，
+其中recall少624；request/token throughput均低0.105%，TTFT P95高19.55%。6个请求进入retry，a06、
+b06、a07、b07各重试32次仍无closure，只有a08和b08分别在6次、19次后闭合。measurement阶段153个
+pending事件与153条scheduler `cannot store blocks`逐request完全一致；SSD完成写122，比LRU的75多
+47。all-or-nothing虽然修复了frontier语义，却把一次容量冲突放大为逐step retry、warning和SSD竞争，
+因此不能靠静音日志、缩短重试或partial-progress合同继续微调。该实现已退役，production恢复
+hook-off与原CPU tier-exchange基线。
+
+下一且最后一个CPU tier-exchange候选不再制造副本。free、probation与SSD-backed victim耗尽后，
+把pending incoming和oldest-64内完整、ready、ref0的unbacked protected resident放入既有
+chain-survival heat/position顺序做一次批量比较：incoming胜则直接逐出最弱resident并沿现有CPU store
+写入，resident胜则终态drop incoming；无Ghost evidence时继承oldest LRU。该动作不发urgent backing、
+不返回`None`、不改vLLM scheduler/allocator，也不增加SSD I/O。固定点已有3次冲突、至少72个incoming
+group且后续仍有A/B增长请求，具备最便宜的证伪密度。若它不能同时严格增加prefix并守住LRU吞吐，
+CPU tier-exchange策略方向终止，不再进入partial handshake或direct GPU staging。
+
 ### 阶段I：Candidate与比赛目标
 
 Fast通过后才：

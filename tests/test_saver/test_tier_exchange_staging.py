@@ -185,7 +185,6 @@ def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
         "success": True,
         "keep_cpu_groups": 2,
         "drop_incoming_groups": 0,
-        "retry_pending_groups": 0,
         "drop_resident_groups": 1,
         "demote_pending_groups": 0,
         "demote_applied_groups": 1,
@@ -195,63 +194,32 @@ def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
     manager.on_request_finished(ReqContext("hot-pair"))
 
     _observe(manager, hot_pending, 1, "hot-pending-history")
-    pending_context = ReqContext("hot-pending")
-    resident_before = tuple(manager._policy.blocks)
-    pending = manager.prepare_store([hot_pending], pending_context)
-    assert pending is None
-    assert tuple(manager._policy.blocks) == resident_before
+    pending = manager.prepare_store(
+        [hot_pending], ReqContext("hot-pending-first")
+    )
+    assert pending is not None
+    assert pending.keys_to_store == []
+    assert pending.evicted_keys == []
     assert manager._coordinator.should_persist(unbacked_a)
     assert manager._coordinator.should_schedule_backing(unbacked_a)
     assert unbacked_a in manager._coordinator.urgent_backing_keys()
     pending_event = _exchange_events(manager)[-1]
-    assert pending_event["drop_incoming_groups"] == 0
-    assert pending_event["retry_pending_groups"] == 1
+    assert pending_event["drop_incoming_groups"] == 1
     assert pending_event["demote_pending_groups"] == 1
     assert pending_event["demote_applied_groups"] == 0
+    manager.on_request_finished(ReqContext("hot-pending-first"))
 
     manager._coordinator.mark_ssd_result(unbacked_a, success=True)
-    applied = manager.prepare_store([hot_pending], pending_context)
+    applied = manager.prepare_store(
+        [hot_pending], ReqContext("hot-pending-second")
+    )
     assert applied is not None
     assert applied.keys_to_store == [hot_pending]
     assert applied.evicted_keys == [unbacked_a]
     applied_event = _exchange_events(manager)[-1]
     assert applied_event["drop_incoming_groups"] == 0
-    assert applied_event["retry_pending_groups"] == 0
     assert applied_event["demote_pending_groups"] == 0
     assert applied_event["demote_applied_groups"] == 1
-
-
-def test_pending_tail_defers_accepted_prefix_without_partial_eviction() -> None:
-    manager = _manager()
-    probation, unbacked_a, unbacked_b, unbacked_c = [
-        _key(index) for index in range(70, 74)
-    ]
-    hot_a, hot_b = _key(80), _key(81)
-    _observe(manager, probation, 1, "probation")
-    for label, key in (
-        ("unbacked-a", unbacked_a),
-        ("unbacked-b", unbacked_b),
-        ("unbacked-c", unbacked_c),
-    ):
-        _observe(manager, key, 2, label)
-    _insert(manager, [probation, unbacked_a, unbacked_b, unbacked_c])
-    _observe(manager, hot_a, 1, "hot-a-history")
-    _observe(manager, hot_b, 1, "hot-b-history")
-    resident_before = tuple(manager._policy.blocks)
-
-    result = manager.prepare_store([hot_a, hot_b], ReqContext("pending-tail"))
-
-    assert result is None
-    assert tuple(manager._policy.blocks) == resident_before
-    assert manager._policy.get(hot_a) is None
-    assert manager._policy.get(hot_b) is None
-    assert unbacked_a in manager._coordinator.urgent_backing_keys()
-    event = _exchange_events(manager)[-1]
-    assert event["keep_cpu_groups"] == 0
-    assert event["drop_incoming_groups"] == 0
-    assert event["retry_pending_groups"] == 1
-    assert event["drop_resident_groups"] == 0
-    assert event["stored_groups"] == 0
 
 
 @pytest.mark.parametrize("operation", ("store", "promotion"))

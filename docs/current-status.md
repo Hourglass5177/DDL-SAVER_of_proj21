@@ -27,26 +27,27 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 当前任务
 
-GPU APC victim回退、materialization生命周期、union-preserving placement、pre-forward demotion与
-三层重复副本回收均已完成并被原生Fast证伪；失败路径必须退役，production `chain`保持hook-off和
-vLLM原生GPU LRU。当前唯一任务转为修复CPU作为SSD-backed staging tier的stored-frontier语义：
-`demote_pending`发起真实CPU→SSD backing后不得让scheduler把被拒的protected incoming误标为已存，
-部分接受也不得无声跳过pending尾部。候选不改GPU victim、allocator/refcount或I/O数据路径。完整历史审计见
+GPU APC victim回退、materialization生命周期、union-preserving placement、pre-forward demotion、
+三层重复回收与stored-frontier retry均已被原生Fast证伪并从production退役；`chain`保持hook-off和
+vLLM原生GPU LRU。当前唯一任务转为零I/O的CPU protected冲突选择：free、probation和SSD-backed
+victim都耗尽时，用既有chain-survival顺序直接比较pending incoming与oldest-64内完整unbacked
+resident，弱者承担重算，不再为选择动作创建SSD副本。候选不改GPU victim、allocator/refcount或
+CPU/SSD数据路径。完整历史审计见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
 
-- 瓶颈证据：最新Fast的48个测量事件中有3次`demote_pending`；三次都同时部分接受前缀并拒绝尾部，
-  `drop_incoming_groups`合计至少72。vLLM对非空store结果按整个offloadable frontier推进stored index，
-  因此这些protected incoming不会在backing完成后重试。
-- 候选在计划存在`demote_pending`时先只提交既有urgent SSD backing，本次CPU store返回暂不可执行且不
-  逐出、不部分写入；scheduler保持stored frontier，后续调度步在SSD ready后重做同一tier-exchange
-  计划。LRU、GPU free queue、allocator/refcount、CPU/SSD payload路径和promotion全部不变。
+- 瓶颈证据：stored-frontier retry把原3次冲突放大为153次pending、3,094 group-occurrences和153条
+  scheduler warning；6个请求仅2个闭环，SSD完成写从LRU 75增至122，recall prefix减少624 tokens。
+- 候选只在原`demote_pending`冲突发生时比较incoming与unbacked resident：incoming胜则直接逐出完整
+  resident并沿现有CPU store写入，resident胜则终态drop incoming；无evidence时继承CPU oldest LRU。
+  不发urgent backing、不返回`None`、不新增SSD写或常驻状态。其他tier exchange路径全部不变。
 - Fast固定Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224和
   `max_model_len=2048`；既有LRU只读继承，不扫描rate、capacity、窗口或策略阈值。
-- 继续条件：至少观测一次`demote_pending`后同一protected incoming被真实CPU store接受，连续物理
-  prefix严格高于37,744 tokens，request goodput不低于2.98213 RPS、total-token throughput不低于
-  3,196.85 tok/s，48/48成功且输出、物理来源、tier qualification有效。
+- 继续条件：至少一个完整unbacked resident被直接逐出且incoming真实完成CPU store，retry为0，
+  SSD completed unique blocks不高于LRU 75；连续物理prefix严格高于37,744 tokens，request goodput
+  不低于2.98213 RPS、total-token throughput不低于3,196.85 tok/s，48/48成功且输出、物理来源、tier
+  qualification有效。
 - Fast任一条件失败即退役该候选。全部通过才重复一次chain，随后用`canonical-capacity-960-blocks`
   做单点容量锚定；正式capacity boundary仍需另行书面Go。
 
@@ -95,10 +96,12 @@ vLLM原生GPU LRU。当前唯一任务转为修复CPU作为SSD-backed staging ti
     72个protected incoming group被跳过。scheduler只要收到非`None`结果就会在有store时把所有group的
     `next_stored_block_idx`推进到完整frontier；空store也直接推进。因此现有单元测试手工发起“第二次
     prepare_store”并不代表原生请求会重试，当前应修复这一真实调度语义而非继续置换优先级。
-16. transient defer handshake已实现：pending计划只登记urgent backing并返回`None`，不调用CPU
-    allocator、不逐出、不部分存储；非pending与first-touch终态drop语义不变。失败的GPU membership
-    查询、triple状态/排序/遥测已全部删除。聚焦测试35项通过，包含scheduler首次不推进且下一步重试
-    同一key；compileall、patch正反检查和`git diff --check`通过。
+16. transient defer handshake的唯一Fast已完成并No-Go：物理prefix 37,104，比LRU少640；request/token
+    throughput同降0.105%，TTFT P95增加19.55%。153个measurement pending逐项对应153条scheduler
+    `cannot store blocks`，6个请求中4个到末尾仍未闭合；SSD完成写122，比LRU多47。候选不重复、不调参。
+17. handshake已从production退役，非文档代码恢复`cf8383a`语义；聚焦测试33项、compileall和
+    `git diff --check`通过。下一候选不得扩展vLLM partial-progress合同或direct staging，只验证一次
+    无新增I/O的incoming-vs-resident生存比较；失败即终止CPU tier-exchange策略方向。
 
 ## 停止条件
 
@@ -149,6 +152,12 @@ vLLM原生GPU LRU。当前唯一任务转为修复CPU作为SSD-backed staging ti
   回收53个三层重复group-occurrences；动作真实但吞吐guardrail失败，候选No-Go。LRU工件自身仍携带
   旧`expected_source=ssd_promotion`而显示output invalid；按双方共同`any_external`合同离线对账时其
   CPU-primary target有效，不能把旧合同差异当成candidate优势。
+- transient-defer Fast authority为
+  `/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-retry-41ca575`，commit `41ca575`、dirty=false；
+  48/48、output、physical与tier qualification有效，GPU hook计数全0。物理prefix为37,104，比LRU少
+  640；request goodput为2.97900 RPS、token throughput为3,193.49 tok/s，均低0.105%。TTFT P95为
+  114.31 ms，比LRU高19.55%。153个measurement pending只闭合2个request，SSD完成写122；该结构
+  No-Go并已退役。
 - 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
   selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
   停止该候选，不写阈值微补丁。

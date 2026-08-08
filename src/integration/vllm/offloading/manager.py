@@ -254,20 +254,6 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 plan.demote_pending_keys,
                 req_id=req_context.req_id,
             )
-            self._metrics.record(
-                "tier_exchange_store",
-                candidate_identity=TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
-                request_id=req_context.req_id,
-                success=True,
-                keep_cpu_groups=0,
-                drop_incoming_groups=0,
-                retry_pending_groups=plan.drop_incoming_group_count,
-                drop_resident_groups=0,
-                demote_pending_groups=plan.demote_pending_group_count,
-                demote_applied_groups=0,
-                stored_groups=0,
-            )
-            return None
         result = self._prepare_cpu_store(
             key_list,
             req_context,
@@ -284,7 +270,6 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             success=bool(applied),
             keep_cpu_groups=plan.accepted_group_count,
             drop_incoming_groups=plan.drop_incoming_group_count,
-            retry_pending_groups=0,
             drop_resident_groups=(
                 plan.drop_resident_group_count if applied else 0
             ),
