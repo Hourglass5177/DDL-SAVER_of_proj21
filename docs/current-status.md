@@ -27,32 +27,33 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 当前任务
 
-本轮tier固定点修复与Fast A/B已完成；chain在物理prefix与吞吐guardrail均败于LRU，停止该方向。
+唯一任务是修复GPU APC victim全局排序与热路径回退，并恢复三层chain相对LRU的物理prefix和吞吐
+优势。完整审计、缺陷清单和分阶段方案见
+[GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
 
-- 用户已于2026-08-09授权本轮修复、模型复跑和性能比较。
-- 正确性固定点保持 Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224、
-  `max_model_len=2048`与chain；先要求请求、输出、物理prefix和tier qualification全部有效。
-- 正确性通过后只补一次同commit、trace、arrival、模型和geometry的LRU baseline；chain正确性run直接
-  作为Fast candidate，不重复运行。
-- Fast主指标为物理连续prefix tokens严格高于LRU；guardrail为request goodput和total-token
-  throughput均不低于LRU，失败请求为0，输出与物理来源有效。
-- 任一正确性条件失败立即停止；Fast无收益或guardrail回退时不扫rate、capacity、seed或阈值。
-- Candidate重复、heldout、goodput边界、容量和有效上下文搜索仍需另行书面Go。
+- 用户已于2026-08-09授权自动推进结构修复、云端模型复跑和性能比较，以性能优化为唯一目标。
+- 先在clean commit做一次GPU-hook-off因果消融：CPU chain ranking、tier exchange、SSD、模型、trace、
+  arrival和geometry全部不变；既有LRU只读继承。
+- 根因闭合后直接修production：删除tier-first victim分桶，engine fallback交还vLLM原生LRU，
+  takeover时只做一次全局64-window排序；取消全accept GPU admission热路径并合并候选投影。
+- Fast固定点保持Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224和
+  `max_model_len=2048`。主指标为物理连续prefix严格高于37,744 tokens；guardrail为total-token
+  throughput不低于3,196.85 tok/s、48/48成功、输出和物理来源有效。
+- Fast通过后已授权重复一次chain并进入正式effective-context capacity boundary；heldout与最终Release
+  仍在Fast和capacity均转正后执行，不提前扩矩阵。
 
 ## 下一步
 
-1. direct CPU-ready 时序已改为由`prepare_load`直接消费 active scan 的冻结 base 与 key map；云端
-   manager生命周期聚焦3项、同边界probe聚焦8项通过，48e1d4f原生run的物理prefix已恢复有效。
-2. 旧b09尾部使Qwen首token候选精确同分、margin=0，纯GPU同boundary也会在`1`/`3`间翻转；这已证明
-   是benchmark误判而非数据损坏。output probe target的最后suffix改为重复单token稳定锚点。
-3. 保持b09为固定output target；LRU从CPU恢复，chain从CPU+SSD恢复，均为完整external load且输出
-   正确。不得动态挑选通过项，也不得把具体CPU/SSD来源写成跨策略共同门禁。
-4. 稳定锚点在纯GPU 1,344/1,472-token boundary均逐字生成32个` A`，全序列最小top1-top2 margin
-   分别为6.25/6.125；018b2a6 chain原生正确性已通过，LRU/chain均为48/48成功且物理/tier有效。
-5. output target要求任一完整external恢复；具体CPU或SSD来源由策略决定，SSD promotion另由tier
-   qualification证明。018b2a6 LRU的b09为CPU，chain为CPU+SSD，两者输出均与GPU reference一致。
+1. 保存本审计文档并完成GPU/CPU/SSD、测量和workload三个独立只读复核。
+2. 做一次clean GPU-hook-off消融；若prefix和TTFT恢复，锁定GPU adapter；否则停止GPU扩写并转查
+   CPU tier exchange。
+3. 修复全局victim语义、native fallback和takeover排序；只跑GPU hook/chain核心聚焦测试。
+4. 移除空admission、重复candidate projection和summary逐候选序列化；做本地64-candidate micro
+   benchmark。
+5. 云端运行一次修复后的chain Fast；失败只修一次明确同义错误，不扫参数。
+6. Fast通过后重复一次chain，再做capacity boundary；有效上下文倍数严格大于1后才进入最小heldout。
 
 ## 停止条件
 
@@ -71,8 +72,9 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 - chain request goodput为2.9425 RPS，低于LRU 2.9821；total-token throughput为3154.38 tok/s，低于
   LRU 3196.85。chain TTFT P95为163.82 ms，LRU为95.62 ms，Fast判定No-Go。
 - 聚焦测试为canonical/metrics/runner 52项与vLLM manager/metrics 20项通过；云端worktree clean。
-- 不重复LRU、不扫描rate/capacity/seed/阈值、不为该结果写chain v2微补丁。下一轮若另获Go，先分析
-  keep/demote/drop跨层动作与I/O写放大，不继续给当前survival打补丁。
+- 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
+  selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
+  停止该候选，不写阈值微补丁。
 
 ## 必须保留的正确性边界
 
