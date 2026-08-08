@@ -27,28 +27,22 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 当前任务
 
-GPU APC victim与CPU tier-exchange方向的结构候选均已被原生Fast证伪并从production退役；`chain`
-恢复hook-off、vLLM原生GPU LRU与已闭合的CPU/SSD基线。当前唯一任务转为审计SSD admission/victim/
-retention：最新零I/O CPU候选证明减少SSD写可提升约0.184%吞吐和延迟，但直接丢失unbacked resident
-导致SSD recall promotion为0、prefix少112。当前候选仅把SSD满时的physical-key LRU改为oldest-64内
-完整组的position-first replacement，优先淘汰更深位置，同位置才比较既有heat/LRU；没有权重或阈值。
-完整历史审计见
+GPU APC victim、CPU tier-exchange与SSD position-first victim方向均已被原生Fast证伪并从production
+退役；`chain`恢复hook-off、vLLM原生GPU LRU与已闭合的CPU/SSD基线。SSD候选在measurement内真实
+执行了40次带替换的store completion、淘汰371个key，但把连续物理prefix降到37,424；它证明瓶颈
+不是“SSD victim hook未触发”，而是块位置不能单独代表整条连续prefix的未来价值。当前唯一任务转为
+SSD写入/admission与staging生命周期：measurement内59次deferred backing全部由CPU urgent eviction
+触发，完成后CPU副本仍滞留，造成
+重复占用与后续写放大。完整历史审计见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
 
-- 瓶颈证据：零I/O CPU候选把SSD store event从LRU 75降至52，goodput/token throughput升0.184%，但
-  39个direct unbacked victim后SSD load为0，recall prefix少96 tokens且tier qualification失败。
-- SSD当前无独立admission，容量满时按catalog physical-key LRU逐个淘汰；它既不认识chain position，
-  也可能拆散multi-KV完整组。deferred backing只按urgent→CPU LRU吃固定预算，所有eligible chain等价。
-- 候选只改变SSD reserve victim顺序：oldest-64合并完整组，按更深position→更低既有heat→SSD LRU
-  淘汰；窗口无法完整释放则回到原SSD LRU。写入预算、jobs/bytes、GPU/CPU allocator/refcount、
-  promotion、完整批次发布和capacity全部不变。
-- Fast仍固定Qwen3-4B、`tier-growing-recall`、48请求、3 RPS、GPU/CPU/SSD=160/192/224、
-  `max_model_len=2048`；LRU只读继承，不扫描rate、capacity、窗口、顺序或阈值。
-- 继续条件：至少实际改变一个完整组victim；48/48且output/physical/tier有效；真实SSD load与request级
-  promotion出现；physical prefix严格高于37,744；goodput不低于2.98213 RPS、token throughput不低于
-  3,196.85 tok/s；SSD store event与completed bytes不得高于LRU 75次对应量。任一失败即退役，不重复。
+- SSD position-first的唯一Fast已完成并No-Go，不重复、不改排序、不扫描任何参数。它的正确性、物理
+  来源、tier压力和真实SSD promotion均有效，因此该方向的负结果可以直接采信。
+- 当前只读审计SSD写入admission、urgent backing完成后的CPU副本生命周期和原生LRU衔接；在本文写出
+  新的单变量Fast Go前不再运行模型。不得恢复已失败的GPU/CPU selector、retry、direct staging或SSD
+  victim rank，也不得把多个结构改动捆在一次run里。
 
 ## 下一步
 
@@ -114,6 +108,12 @@ retention：最新零I/O CPU候选证明减少SSD写可提升约0.184%吞吐和�
     更深committed position、低heat、catalog LRU淘汰；active/protected sibling整组排除，不能精确释放
     则原physical LRU。catalog只多保存已有OffloadKey引用，完成事件记录真实`evicted_key_ids`。无新I/O、
     job/bytes预算或状态表；聚焦测试37项、compileall和diff-check通过，独立审计未发现P0/P1阻断。
+21. `026e6f4` SSD position-first唯一Fast已完成并No-Go：48/48且output、physical、tier均有效，1次真实
+    SSD load/promotion；measurement内40个store completion实际淘汰371个key，后置probe另增1/1但不计
+    正式指标。连续prefix为37,424，比LRU少320，cpu-spill少16、recall少304；goodput为2.98103 RPS、
+    token throughput为3,195.67 tok/s，也都低于
+    LRU。SSD写59次/595 blocks，低于LRU的75次/727 blocks，但没有转化为吞吐或prefix收益。候选已从
+    production精确退役；非文档代码恢复`17ddb75`语义，聚焦测试31项、compileall和diff-check通过。
 
 ## 停止条件
 
@@ -176,6 +176,13 @@ retention：最新零I/O CPU候选证明减少SSD写可提升约0.184%吞吐和�
   2.98761 RPS、token throughput为3,202.72 tok/s，均高0.184%；TTFT P95低6.79%。但SSD load为0，
   tier qualification因`recall:ssd_promotion_not_observed`失败；39个direct victim只影响3个请求的
   prefix，候选No-Go并已退役。
+- SSD position-first Fast authority为
+  `/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-ssd-position-026e6f4`，commit `026e6f4`、
+  dirty=false；48/48且output、physical和tier qualification有效。连续prefix为37,424，比LRU少320；
+  goodput 2.98103 RPS、token throughput 3,195.67 tok/s，均低于LRU。候选在measurement内40次完成
+  事件实际淘汰371个key，并完成1次10-block SSD promotion，证明失败来自策略语义而非hook未触发。
+  原始事件的41/372包含后置output probe，不进入正式汇总。逐请求净差为
+  cpu-c08 -16、recall b06 +80、a08 -64、a09 -304、b09 -16；按停止条件退役且不重复。
 - 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
   selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
   停止该候选，不写阈值微补丁。

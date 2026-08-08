@@ -489,6 +489,25 @@ protected sibling使整组不可选，不能按完整组精确释放时回到原
 聚焦回归37项、compileall和diff-check通过，独立最终审计未发现ranking、完整组、ref生命周期、catalog
 removal、遥测或`O(64 log64)`热路径上的P0/P1阻断。
 
+唯一原生Fast已证伪该方向。`026e6f4`在同一Qwen3-4B、48请求、3 RPS和160/192/224 geometry下
+48/48成功，输出、物理来源、tier压力均有效，也完成了1次10-block真实SSD promotion。候选不是空跑：
+正式measurement内40个`ssd_store_complete`实际携带victim，共淘汰371个既有key；原始事件另含后置
+output probe的1次/1个，不进入正式汇总。但连续物理prefix为37,424，比LRU
+37,744少320；goodput为2.98103 RPS、token throughput为3,195.67 tok/s，也分别低于LRU的2.98213
+和3,196.85。逐请求差异集中在cpu-c08 -16与recall的b06 +80、a08 -64、a09 -304、b09 -16。
+position-first保住了B开头10个块，却破坏了A在65处的连续链；单块“更浅”不等于完整前缀更有价值，
+只要中间出现首缺口，后续保留块都不能贡献连续prefix。该候选已退役且不再调整victim顺序。
+
+原始事件同时暴露了下一处更基础的生命周期失配：measurement内59次deferred SSD backing全部是
+`urgent`，没有一次来自high-watermark预留；后置probe另有1次。CPU满时遇到unbacked protected
+resident，现有路径先把该resident写入SSD；
+写完只更新backing状态并释放读引用，CPU副本仍保留在原LRU位置。于是“SSD-backed staging”实际上
+长期保持inclusive副本，直到后续CPU store才可能回收，既占CPU union capacity，也继续驱动urgent写入。
+下一轮先审计backing completion能否通过现有CPU LRU顺序把已完成、ready、ref0的副本自然变成最老
+victim；allocator/refcount仍由vLLM拥有，不能在SSD completion里直接释放物理槽。它若不能用一个无扫描、
+无新I/O的单变量动作闭合，就转向写入admission；不得恢复已失败的selector扫描、partial retry或SSD
+victim ranking。
+
 ### 阶段I：Candidate与比赛目标
 
 Fast通过后才：

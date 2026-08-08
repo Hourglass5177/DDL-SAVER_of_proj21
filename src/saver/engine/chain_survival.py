@@ -7,7 +7,7 @@ candidate filtering, payload movement, ref counts, and actual deletion.
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Hashable, Iterable, Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
@@ -340,23 +340,6 @@ class EvidenceGatedChainSurvivalEngine:
             return 0.0
         fast, slow = self._decayed(state, generation)
         return fast + slow / 4.0
-
-    def committed_content_metadata(
-        self,
-        logical_content_ids: Iterable[Hashable],
-    ) -> dict[Hashable, tuple[int, float]]:
-        """Return committed logical position and current heat without mutation."""
-
-        generation = self._latest_generation
-        result: dict[Hashable, tuple[int, float]] = {}
-        for content_id in logical_content_ids:
-            metadata = self._content_metadata.get(content_id)
-            if metadata is not None:
-                result[content_id] = (
-                    metadata.position,
-                    self._heat(metadata.cohort_id, generation),
-                )
-        return result
 
     @staticmethod
     def _ewma(previous: float, sample: int, alpha: float) -> float:
