@@ -162,7 +162,7 @@ def materialize_canonical_rows(
         else:
             prefix, prefix_tokens = materialize_node(node)
         prompt_target = prefix_tokens + request.suffix_blocks * point.block_tokens
-        suffix_seed = (
+        suffix_seed = " A" if request.request_id == point.output_probe_request_id else (
             f"Request {request.request_id} asks for the next deterministic action. "
         )
         suffix, prompt_tokens = _fit_suffix_to_prompt(

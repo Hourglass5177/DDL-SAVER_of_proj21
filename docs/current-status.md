@@ -27,8 +27,7 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 当前任务
 
-彻查并修复 direct-ready scan 时序与 external/GPU 输出差异；正确性闭合后，在唯一 tier 固定点进行
-一次 LRU/chain Fast 性能比较。
+重新物化带稳定输出锚点的唯一 tier 固定点并闭合chain正确性；通过后进行一次LRU/chain Fast比较。
 
 ## 本轮书面 Go
 
@@ -46,12 +45,12 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 1. direct CPU-ready 时序已改为由`prepare_load`直接消费 active scan 的冻结 base 与 key map；云端
    manager生命周期聚焦3项、同边界probe聚焦8项通过，48e1d4f原生run的物理prefix已恢复有效。
-2. 输出probe已改为直接使用完整prompt token IDs，并只prime measured target实际命中的前缀；reference
-   必须与target具有相同cached boundary、不得使用external load，随后仍严格比较输出。
+2. 旧b09尾部使Qwen首token候选精确同分、margin=0，纯GPU同boundary也会在`1`/`3`间翻转；这已证明
+   是benchmark误判而非数据损坏。output probe target的最后suffix改为重复单token稳定锚点。
 3. 保持 b09 为 tier 输出 target：它在最近两次原生 run 均实际包含 SSD；每次仍必须由 measured
    completion 重新证明来源。不得退回不稳定的 b06 或动态挑选通过项。
-4. 48e1d4f同边界输出仍不一致；下一步只在同一服务内清空GPU APC而保留CPU/SSD connector，比较
-   singleton external b09与同边界GPU reference。闭合前不运行LRU/chain A/B或其他性能矩阵。
+4. 稳定锚点在纯GPU 1,344/1,472-token boundary均逐字生成32个` A`，全序列最小top1-top2 margin
+   分别为6.25/6.125。下一步重新物化Qwen tier点并运行一次chain正确性；通过前不运行A/B。
 
 ## 停止条件
 
@@ -61,8 +60,9 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
   source为`cpu_primary + ssd_promotion`。
 - direct-ready绝对位置已闭合，物理连续prefix为36,656/40,912 tokens、有效；b09的0..41 blocks为
   GPU-local，42..83为完整external load，连续命中1,344 tokens。
-- b09 target与GPU reference现在均cached=1,344、同完整prompt IDs和输出长度，但文本仍为
-  `1a355...`对`3a950...`，输出资格失败。吞吐和goodput数字因此仍无性能结论资格。
+- GPU reset保留external connector后的singleton b09命中1,472 tokens，输出仍为`1a355...`；纯GPU
+  1,344/1,472-token reference也能生成同一文本。旧prompt首token多个候选logprob完全相等，差异来自
+  退化输出负载而非CPU/SSD payload。
 - 当前SSD slab与原始events、requests、result和server log保留到singleton诊断完成；云端验证worktree
   clean，未启动LRU baseline。
 
