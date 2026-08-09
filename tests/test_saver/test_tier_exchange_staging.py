@@ -116,6 +116,16 @@ def _promotion_exchange_events(
     ]
 
 
+def _promotion_eviction_events(
+    manager: SAVERPrimaryTierOffloadingManager,
+) -> list[dict[str, object]]:
+    return [
+        fields
+        for event, fields in manager._metrics.events
+        if event == "promotion_backing_aware_eviction"
+    ]
+
+
 def test_deferred_store_burst_uses_actual_output_and_target_is_read_only() -> None:
     manager = _manager()
     manager._num_allocated_blocks = 0
@@ -314,6 +324,34 @@ def test_failed_promotion_reserve_records_exchange_shadow() -> None:
     ]
 
 
+def test_promotion_reserve_uses_global_ssd_backed_victims() -> None:
+    manager = _manager(policy_mode="lru")
+    unsafe = [_key(80), _key(81)]
+    backed = [_key(82), _key(83)]
+    _insert(manager, [*unsafe, *backed])
+    manager._coordinator.request_urgent_backing(unsafe)
+    for key in backed:
+        manager._coordinator.mark_ssd_result(key, success=True)
+
+    result = manager.reserve_promotion(
+        [_key(84), _key(85)], ReqContext("promotion-action")
+    )
+
+    assert result is not None
+    assert result.evicted_keys == backed
+    assert result.keys_to_store == [_key(84), _key(85)]
+    assert _promotion_eviction_events(manager) == [
+        {
+            "request_id": "promotion-action",
+            "required_evictions": 2,
+            "initial_safe_blocks": 0,
+            "selected_ssd_backed_blocks": 2,
+            "success": True,
+        }
+    ]
+    assert _promotion_exchange_events(manager) == []
+
+
 def test_successful_promotion_reserve_clears_stale_shadow_without_event() -> None:
     manager = _manager(policy_mode="lru")
     residents = [_key(index) for index in range(CAPACITY)]
@@ -330,6 +368,7 @@ def test_successful_promotion_reserve_clears_stale_shadow_without_event() -> Non
     assert result is not None
     assert result.keys_to_store == [_key(71)]
     assert _promotion_exchange_events(manager) == []
+    assert _promotion_eviction_events(manager) == []
 
 
 def test_first_touch_drops_when_full_and_nonchain_path_is_unchanged() -> None:

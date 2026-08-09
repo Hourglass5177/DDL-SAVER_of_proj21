@@ -548,7 +548,12 @@ class SAVERPolicyCoordinator:
         return state.ssd_resident or key in self._inflight_backing
 
     def can_evict_without_backing(self, key: OffloadKey) -> bool:
-        return self.eviction_safety_class(key) != "unsafe"
+        state = self._state(key)
+        return bool(
+            not self.should_persist(key)
+            or state.ssd_resident
+            or state.ssd_backing_attempts >= self.backing_retry_limit
+        )
 
     def eviction_safety_class(self, key: OffloadKey) -> str:
         state = self._state(key)
@@ -802,25 +807,36 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         self.cache_capacity = int(cache_capacity)
         self._pending_tier_exchange_plan: TierExchangePlan | None = None
         self._pending_eviction_generation: int | None = None
+        self._pending_promotion_eviction = False
         self._eviction_shortfall: dict[str, int | str] | None = None
+        self._promotion_eviction_action: dict[str, int] | None = None
 
     def stage_eviction_once(
         self,
         req_id: str,
         plan: TierExchangePlan | None = None,
+        *,
+        promotion: bool = False,
     ) -> None:
         self._pending_eviction_generation = self.coordinator._chain_generations.get(
             req_id
         )
         self._pending_tier_exchange_plan = plan
+        self._pending_promotion_eviction = promotion
 
     def discard_staged_eviction(self) -> None:
         self._pending_eviction_generation = None
         self._pending_tier_exchange_plan = None
+        self._pending_promotion_eviction = False
 
     def pop_eviction_shortfall(self) -> dict[str, int | str] | None:
         summary = self._eviction_shortfall
         self._eviction_shortfall = None
+        return summary
+
+    def pop_promotion_eviction_action(self) -> dict[str, int] | None:
+        summary = self._promotion_eviction_action
+        self._promotion_eviction_action = None
         return summary
 
     def _capture_eviction_shortfall(
@@ -923,10 +939,13 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         self, n: int, protected: set[OffloadKey]
     ) -> list[tuple[OffloadKey, BlockStatus]] | None:
         self._eviction_shortfall = None
+        self._promotion_eviction_action = None
         exact_plan = self._pending_tier_exchange_plan
         generation = self._pending_eviction_generation
+        promotion = self._pending_promotion_eviction
         self._pending_tier_exchange_plan = None
         self._pending_eviction_generation = None
+        self._pending_promotion_eviction = False
         if n == 0:
             if exact_plan is None:
                 return []
@@ -954,6 +973,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                 self._capture_eviction_shortfall(n, protected)
                 return None
         else:
+            selected: list[OffloadKey] | None = None
             chain_window = (
                 self.coordinator.policy_mode == "chain"
                 and len(window_candidates) >= n
@@ -986,23 +1006,44 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                         for key, _block in candidates
                         if key not in safe_keys
                     )
-                    self._capture_eviction_shortfall(
-                        n,
-                        protected,
+                    if promotion and self.coordinator.policy_mode == "lru":
+                        selected = list(
+                            islice(
+                                (
+                                    key
+                                    for key, block in self.blocks.items()
+                                    if block.ref_cnt == 0
+                                    and key not in protected
+                                    and self.coordinator.ssd_is_ready(key)
+                                ),
+                                n,
+                            )
+                        )
+                    if selected is None or len(selected) < n:
+                        self._capture_eviction_shortfall(
+                            n,
+                            protected,
+                            candidates,
+                            safe,
+                        )
+                        return None
+                    self._promotion_eviction_action = {
+                        "required_evictions": n,
+                        "initial_safe_blocks": len(safe),
+                        "selected_ssd_backed_blocks": len(selected),
+                    }
+                else:
+                    candidates = safe
+            if selected is None:
+                selected = (
+                    self.coordinator.rank_eviction_candidates(
                         candidates,
-                        safe,
+                        n,
+                        generation,
                     )
-                    return None
-                candidates = safe
-            selected = (
-                self.coordinator.rank_eviction_candidates(
-                    candidates,
-                    n,
-                    generation,
+                    if chain_window
+                    else [key for key, _block in candidates[:n]]
                 )
-                if chain_window
-                else [key for key, _block in candidates[:n]]
-            )
 
         victims = [(key, self.blocks[key]) for key in selected]
         applied: list[OffloadKey] = []

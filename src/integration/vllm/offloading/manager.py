@@ -291,8 +291,13 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         req_context: ReqContext,
         *,
         plan: TierExchangePlan | None = None,
+        promotion: bool = False,
     ) -> PrepareStoreOutput | None:
-        self._policy.stage_eviction_once(req_context.req_id, plan)
+        self._policy.stage_eviction_once(
+            req_context.req_id,
+            plan,
+            promotion=promotion,
+        )
         try:
             return super().prepare_store(keys, req_context)
         finally:
@@ -463,8 +468,21 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         cpu_pressure = 1.0 - self._get_num_free_blocks() / max(1, self._num_blocks)
         self._coordinator.update_cpu_pressure(cpu_pressure)
         self._policy.pop_eviction_shortfall()
-        result = self._prepare_cpu_store(keys, req_context)
+        self._policy.pop_promotion_eviction_action()
+        result = self._prepare_cpu_store(keys, req_context, promotion=True)
         shortfall = self._policy.pop_eviction_shortfall()
+        action = self._policy.pop_promotion_eviction_action()
+        if result is not None and action is not None:
+            self._metrics.record(
+                "promotion_backing_aware_eviction",
+                request_id=req_context.req_id,
+                required_evictions=action["required_evictions"],
+                initial_safe_blocks=action["initial_safe_blocks"],
+                selected_ssd_backed_blocks=action[
+                    "selected_ssd_backed_blocks"
+                ],
+                success=True,
+            )
         if result is None and shortfall is not None:
             self._metrics.record(
                 "promotion_exchange_shadow",

@@ -128,24 +128,33 @@ CPU slot”在当前点没有可兑现动作，静态停止。剩余直接损失
 fallback为`cpu_allocation_unavailable`；下一审查只针对“SSD load强制占持久CPU resident slot”。
 
 接口审查确认现有SSD `bytearray`不是worker可见DMA source；绕过CPU必须恢复Stage P的第二共享pinned
-pool，已被重复SSD读和约1 GiB额外RSS证伪。下一结构候选改为
-`promotion-source-slot-exchange.v1`：仅在真实promotion reserve失败时，把I读入现有load buffer，以I的
-原SSD slots原子承接当前CPU-only完整victim B，再由vLLM exact eviction/allocation把I安装进B释放的
-CPU slots。结果为`I: CPU(+GPU), B: SSD`，不新增容量/pool，不删除I的CPU热副本，也不改GPU hook。
+pool，已被重复SSD读和约1 GiB额外RSS证伪。最初考虑的source-slot exchange也不是当前最短路径：
+shadow发现reserve失败不是全局victim不足，而是deferred LRU先截取最老`n`个候选，再因其中存在未
+backing块整批返回`None`，不会继续寻找后面的SSD-backed victim。
 
-当前summary只把CPU候选不足与候选有但缺SSD backing合并为同一fallback，尚不能证明B07有足量完整B。
-先增加一次零动作shadow，只在reserve失败时汇总`required_evictions / exchangeable_complete_blocks /
-failure_class`，不记录key、不改变victim或I/O。只有B07稳定满足
-`exchangeable_complete_blocks >= required_evictions > 0`才实现复合事务。
+第一版零动作工件`/root/autodl-tmp/tier-growing-fp8-exchange-shadow-0ead020/lru`保持score 5,632和一次
+B07 fallback；事件为required 58、eligible 182、完整CPU-only 56。原条件错误地要求56覆盖全部58，
+忽略了正常SSD-backed victim可先释放槽。修正口径工件
+`/root/autodl-tmp/tier-growing-fp8-backing-shadow-770175e/lru`进一步给出三次reserve的
+`required/global SSD-backed`分别为5/169、67/131、59/126，均有充足的union-preserving victim。
+该诊断版把字符串分类误放进`can_evict_without_backing`热路径，扰动异步时序并使score降至5,552；
+它只作动作密度证据，不作性能候选，热路径已恢复原直接布尔实现。
+
+当前候选为`promotion-scoped-backing-aware-lru.v1`：只在promotion的初始deferred候选不足时，按全局
+CPU LRU继续扫描最老且真实SSD-resident、ref0、非protected的exact `n`个victim；普通store、chain
+最旧64窗口和现有urgent backing保持不变。vLLM仍原子执行evict/free/allocate，候选不改SSD catalog、
+I/O、ref count或payload。状态转换仅为`B: CPU+SSD -> SSD`、`I: SSD -> CPU+SSD`，unique tier union
+不减少。候选本地实现及27项policy/manager聚焦测试已通过。
 
 ## 下一步
 
-1. 零动作shadow已实现：只在promotion reserve真实失败后汇总candidate/backing shortfall和完整
-   exchangeable blocks，不改victim、I/O或数据路径；policy/manager聚焦测试24项通过。
-2. 提交并同步后，同Qwen、trace、3 RPS、FP8和160/192/224只运行一次shadow固定点，继承`e94e389`候选结果；必须
-   48/48且prefix/吞吐/output/physical/tier与候选同义，B07完整可交换块足够才进入数据面实现。
-3. 若动作密度通过，候选Fast要求fallback 1→0、score严格高于5,632、`cpu-recall>=528`、
-   `recall>5,104`，且B07内容不得在B08/B09重复SSD读取；否则退役，不追加参数或矩阵。
+1. 提交并同步`promotion-scoped-backing-aware-lru.v1`，同Qwen、trace、3 RPS、FP8和160/192/224只运行
+   一次Fast；继承`e94e389`候选和`e0d161a` LRU，不重跑任何baseline。
+2. Fast必须48/48、output/physical/tier有效，`promotion_backing_aware_eviction`真实非零，fallback 1→0、
+   score严格高于5,632、`cpu-recall>=528`、`recall>5,104`，request/token throughput均不低于LRU的95%；
+   B07内容不得在B08/B09重复SSD读取。
+3. 若正确动作已应用但prefix不增或吞吐越界，退役该结构；若仍有明确实现漏洞，只修该漏洞一次，
+   不追加参数、rate、seed或capacity。只有真实SSD-backed victim不足时才重新考虑source-slot exchange。
 4. 长于8K的正式有效上下文边界需另行书面Go；当前结果不能冒充扩展倍数。
 
 ## 停止条件

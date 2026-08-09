@@ -245,6 +245,91 @@ def test_eviction_shortfall_counts_only_exchangeable_complete_groups() -> None:
     assert tuple(policy.blocks) == tuple(keys)
 
 
+def test_promotion_eviction_scans_global_ssd_backed_lru_and_filters() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(6, coordinator)
+    unsafe = (_key(110), _key(111))
+    protected = _key(112)
+    referenced = _key(113)
+    backed = (_key(114), _key(115))
+    keys = [*unsafe, protected, referenced, *backed]
+    for index, key in enumerate(keys):
+        policy.insert(key, _block(index, refs=1 if key == referenced else 0))
+    coordinator.request_urgent_backing(unsafe)
+    for key in (protected, referenced, *backed):
+        coordinator.mark_ssd_result(key, success=True)
+    policy.stage_eviction_once("promotion", promotion=True)
+
+    victims = policy.evict(2, {protected})
+
+    assert victims is not None
+    assert [key for key, _block_status in victims] == list(backed)
+    assert all(key in policy.blocks for key in unsafe)
+    assert policy.pop_promotion_eviction_action() == {
+        "required_evictions": 2,
+        "initial_safe_blocks": 0,
+        "selected_ssd_backed_blocks": 2,
+    }
+    assert policy.pop_promotion_eviction_action() is None
+    assert policy.pop_eviction_shortfall() is None
+
+
+def test_nonpromotion_eviction_does_not_scan_global_ssd_backed_blocks() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(4, coordinator)
+    unsafe = (_key(120), _key(121))
+    backed = (_key(122), _key(123))
+    for index, key in enumerate((*unsafe, *backed)):
+        policy.insert(key, _block(index))
+    coordinator.request_urgent_backing(unsafe)
+    for key in backed:
+        coordinator.mark_ssd_result(key, success=True)
+    policy.stage_eviction_once("store")
+
+    assert policy.evict(2, set()) is None
+    assert tuple(policy.blocks) == (*unsafe, *backed)
+    assert policy.pop_promotion_eviction_action() is None
+    assert policy.pop_eviction_shortfall() is not None
+
+
+def test_chain_promotion_does_not_scan_beyond_oldest_64_window() -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="chain",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(
+        CHAIN_SURVIVAL_CANDIDATE_WINDOW + 1,
+        coordinator,
+    )
+    window = [
+        _key(130 + index)
+        for index in range(CHAIN_SURVIVAL_CANDIDATE_WINDOW)
+    ]
+    outside = _key(250)
+    for index, key in enumerate((*window, outside)):
+        policy.insert(key, _block(index))
+    coordinator.request_urgent_backing(window)
+    coordinator.mark_ssd_result(outside, success=True)
+    policy.stage_eviction_once("chain-promotion", promotion=True)
+
+    assert policy.evict(1, set()) is None
+    assert tuple(policy.blocks) == (*window, outside)
+    assert policy.pop_promotion_eviction_action() is None
+    assert policy.pop_eviction_shortfall() is not None
+
+
 def test_chain_needs_committed_ghost_evidence_before_takeover() -> None:
     engine = EvidenceGatedChainSurvivalEngine()
     candidates = tuple(
