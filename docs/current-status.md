@@ -108,12 +108,20 @@ B06 promotion在SSD load及GPU load完成后，后续仍连续发生SSD store，
 `complete_load`只把exact、完整、真实`ssd_promotion`组按深到浅提交，并记录最小动作计数。未改GPU/CPU
 allocator、ref count、容量、payload或I/O。manager/SSD两个聚焦测试文件共37项通过。
 
+`e94e389`原生Fast工件为
+`/root/autodl-tmp/tier-growing-fp8-completion-recency-e94e389/lru`。48/48，output、physical和tier资格
+均有效；recency commit为2次/33块。`cpu-recall/recall`连续prefix为528/5,104，总score 5,632，较LRU
++352/+6.67%，两个phase均不退化。request/token throughput为2.954924 RPS/3,114.490 tok/s，较LRU
+均为-0.0372%；fallback 3→1。SSD load从1次/3块增至2次/33块，SSD store从79次/714块增至
+91次/832块；TTFT/E2E P95为157.254/453.113 ms，分别增加2.27%/1.03%。Fast通过，但这些数字仍只
+是单次固定点，不冒充有效上下文扩展倍数。
+
 ## 下一步
 
-1. 提交、推送并同步候选到云端。
-2. 运行唯一candidate Fast并确认raw中recency commit非零；要求两次score phase连续prefix总和严格高于baseline、每个score phase不低于
-   baseline 0.25 pp、request/token throughput均不低于baseline 95%、fallback不增，输出和物理来源有效。
-3. Fast转正后才讨论长于8K的正式有效上下文边界；当前1,600-token点和tier-growing都不能冒充8K证据。
+1. LRU只读继承，只重复一次同commit、同命令的candidate固定点；继续要求score严格高于LRU、各phase
+   不低于LRU 0.25 pp、双吞吐不低于95%、fallback不增且recency commit非零。
+2. 重复点通过后保留该结构，再按新的raw选择下一个三级加载/驱逐瓶颈；不在本结构上调参数。
+3. 长于8K的正式有效上下文边界需另行书面Go；当前结果不能冒充扩展倍数。
 
 ## 停止条件
 
