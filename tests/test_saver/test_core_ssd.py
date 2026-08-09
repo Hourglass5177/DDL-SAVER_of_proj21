@@ -63,18 +63,29 @@ def _finished(tier: SAVERSSDSecondaryTier, job_id: int):
     raise AssertionError(f"job {job_id} did not finish")
 
 
-def test_complete_batch_round_trip_and_run_cleanup(tmp_path):
+def test_promotion_load_reads_directly_into_reserved_primary_rows(
+    tmp_path, monkeypatch
+):
     rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
     expected = rows[:2].copy()
     keys = [_key(1), _key(2)]
     tier = _tier(tmp_path, rows, io_stripe_bytes=1)
     slab_path = tier._slab_path
+    real_load = tier._load_stripe
+    staging_targets: list[bytearray | None] = []
+
+    def observed_load(items, staging, cancel_event):
+        staging_targets.append(staging)
+        return real_load(items, staging, cancel_event)
+
+    monkeypatch.setattr(tier, "_load_stripe", observed_load)
     try:
         tier.submit_store(_job(1, keys, [0, 1]))
         assert _finished(tier, 1).success
         rows[4:6].fill(0)
         tier.submit_load(_job(2, keys, [4, 5], load=True))
         assert _finished(tier, 2).success
+        assert staging_targets and all(target is None for target in staging_targets)
         np.testing.assert_array_equal(rows[4:6], expected)
         assert tier.stats()["blocks"] == 2
     finally:
@@ -205,7 +216,7 @@ def test_contiguous_multiblock_io_uses_one_vector_call_per_direction(
         tier.shutdown()
 
 
-def test_crc_failure_keeps_multiblock_destination_unmodified(tmp_path):
+def test_nonpromotion_crc_failure_keeps_multiblock_destination_unmodified(tmp_path):
     rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
     keys = [_key(5), _key(6)]
     tier = _tier(tmp_path, rows, io_stripe_bytes=1)
@@ -221,7 +232,7 @@ def test_crc_failure_keeps_multiblock_destination_unmodified(tmp_path):
 
         rows[4:6].fill(0)
         before = rows[4:6].copy()
-        tier.submit_load(_job(2, keys, [4, 5], load=True))
+        tier.submit_load(_job(2, keys, [4, 5]))
         assert not _finished(tier, 2).success
         np.testing.assert_array_equal(rows[4:6], before)
         assert not tier.lookup(keys[1], ReqContext("corrupt"))
@@ -525,7 +536,9 @@ def test_failed_source_restoration_retires_incoming_catalog(tmp_path, monkeypatc
         tier.shutdown()
 
 
-def test_cancel_after_read_never_commits_staging(tmp_path, monkeypatch):
+def test_nonpromotion_cancel_after_read_never_commits_staging(
+    tmp_path, monkeypatch
+):
     rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
     key = _key(7)
     tier = _tier(tmp_path, rows)
@@ -545,7 +558,7 @@ def test_cancel_after_read_never_commits_staging(tmp_path, monkeypatch):
         assert _finished(tier, 1).success
         rows[3].fill(0)
         before = rows[3].copy()
-        tier.submit_load(_job(2, [key], [3], load=True))
+        tier.submit_load(_job(2, [key], [3]))
         assert entered.wait(1)
         assert tier.cancel_load(2) == CancelDisposition.RUNNING_MARKED
         release.set()

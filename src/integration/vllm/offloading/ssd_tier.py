@@ -631,7 +631,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
     def _load_stripe(
         self,
         items: tuple[tuple[int, OffloadKey, int, int], ...],
-        staging: bytearray,
+        staging: bytearray | None,
         cancel_event: threading.Event,
         retire_corrupt: bool = True,
     ) -> _Outcome:
@@ -640,16 +640,28 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         try:
             if cancel_event.is_set():
                 raise CancelledError()
-            staging_view = memoryview(staging)
+            staging_view = memoryview(staging) if staging is not None else None
             try:
                 for run in self._slot_runs(items, slot_index=3):
                     headers = [bytearray(_SLOT_HEADER.size) for _item in run]
-                    payload_views = [
-                        staging_view[
-                            index * self._block_size : (index + 1) * self._block_size
+                    if staging_view is not None:
+                        payload_views = [
+                            staging_view[
+                                index
+                                * self._block_size : (index + 1)
+                                * self._block_size
+                            ]
+                            for index, _key, _block_id, _slot in run
                         ]
-                        for index, _key, _block_id, _slot in run
-                    ]
+                    else:
+                        payload_views = [
+                            self._primary_bytes[
+                                block_id
+                                * self._block_size : (block_id + 1)
+                                * self._block_size
+                            ]
+                            for _index, _key, block_id, _slot in run
+                        ]
                     buffers: list[bytearray | memoryview] = []
                     for header, payload in zip(headers, payload_views):
                         buffers.extend((header, payload))
@@ -695,7 +707,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         for payload in payload_views:
                             payload.release()
             finally:
-                staging_view.release()
+                if staging_view is not None:
+                    staging_view.release()
         except CancelledError:
             return _Outcome(
                 False,
@@ -726,7 +739,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         self,
         results: list[Any],
         items: tuple[tuple[int, OffloadKey, int, int], ...],
-        staging: bytearray,
+        staging: bytearray | None,
         cancel_event: threading.Event,
     ) -> _Outcome:
         failure = next(
@@ -757,16 +770,17 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 failed_key=(failure.failed_key if isinstance(failure, _Outcome) else ""),
                 worker_us=worker_us,
             )
-        staging_view = memoryview(staging)
-        try:
-            for index, _key, block_id, _slot in items:
-                begin = index * self._block_size
-                destination = block_id * self._block_size
-                self._primary_bytes[
-                    destination : destination + self._block_size
-                ] = staging_view[begin : begin + self._block_size]
-        finally:
-            staging_view.release()
+        if staging is not None:
+            staging_view = memoryview(staging)
+            try:
+                for index, _key, block_id, _slot in items:
+                    begin = index * self._block_size
+                    destination = block_id * self._block_size
+                    self._primary_bytes[
+                        destination : destination + self._block_size
+                    ] = staging_view[begin : begin + self._block_size]
+            finally:
+                staging_view.release()
         return _Outcome(
             True,
             len(items),
@@ -1147,7 +1161,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 self._hold_keys_locked(active)
                 self._pending_read_bytes += read_bytes
                 cancel_event = threading.Event()
-                staging = bytearray(read_bytes)
+                staging = None if job_metadata.is_promotion else bytearray(read_bytes)
                 try:
                     stripe_futures = self._executor.submit_batch(
                         "load",
