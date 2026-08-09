@@ -6,7 +6,9 @@ from dataclasses import dataclass
 from typing import Any
 
 
-TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY = "tiered-second-touch-exchange.v1"
+EVIDENCE_RANKED_PROTECTED_TIER_EXCHANGE_IDENTITY = (
+    "evidence-ranked-protected-tier-exchange.v1"
+)
 
 
 @dataclass(frozen=True)
@@ -16,6 +18,7 @@ class TierExchangeIncomingGroup:
     keys: tuple[Any, ...]
     new_keys: tuple[Any, ...]
     protected: bool
+    placement_priority: tuple[float, int]
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,9 @@ class TierExchangeResidentGroup:
     keys: tuple[Any, ...]
     protected: bool
     ssd_backed: bool
+    safety_class: str
+    backing_schedulable: bool
+    placement_priority: tuple[float, int]
 
 
 @dataclass(frozen=True)
@@ -40,6 +46,9 @@ class TierExchangePlan:
     drop_resident_group_count: int
     demote_applied_group_count: int
     demote_pending_group_count: int
+    evidence_ranked_comparisons: int
+    incoming_rank_rejections: int
+    ranked_victim_groups: int
 
     @property
     def required_victims(self) -> int:
@@ -56,33 +65,40 @@ def plan_tier_exchange_store(
     """Place second-touch content without letting first-touch scans displace it.
 
     A protected incoming group first replaces the oldest probation resident,
-    then an already SSD-backed protected resident.  If only unbacked protected
-    residents remain, the oldest one is staged for deferred backing and the
-    incoming frontier stops.  Equal first-touch content never churns a full
-    CPU tier.
+    then the coldest safe protected resident when the incoming priority is at
+    least equal.  If only unsafe protected residents remain, the oldest one
+    that can schedule backing is staged and the incoming frontier stops.
     """
 
     group_size = expected_group_size
     free_groups = free_blocks // group_size
     probation = [group for group in residents_lru if not group.protected]
-    backed_protected = [
+    safe_protected = sorted(
+        (
+            group
+            for group in residents_lru
+            if group.protected and group.safety_class != "unsafe"
+        ),
+        key=lambda group: group.placement_priority,
+    )
+    schedulable_unsafe = [
         group
         for group in residents_lru
-        if group.protected and group.ssd_backed
-    ]
-    unbacked_protected = [
-        group
-        for group in residents_lru
-        if group.protected and not group.ssd_backed
+        if group.protected
+        and group.safety_class == "unsafe"
+        and group.backing_schedulable
     ]
 
     probation_index = 0
-    backed_index = 0
+    safe_index = 0
     accepted_groups = 0
     victims: list[Any] = []
     demote_pending: tuple[Any, ...] = ()
     dropped_residents = 0
     demoted_residents = 0
+    ranked_comparisons = 0
+    incoming_rank_rejections = 0
+    ranked_victims = 0
 
     for group in incoming:
         if not group.new_keys:
@@ -99,11 +115,16 @@ def plan_tier_exchange_store(
         if probation_index < len(probation):
             victim = probation[probation_index]
             probation_index += 1
-        elif backed_index < len(backed_protected):
-            victim = backed_protected[backed_index]
-            backed_index += 1
-        elif unbacked_protected:
-            demote_pending = unbacked_protected[0].keys
+        elif safe_index < len(safe_protected):
+            victim = safe_protected[safe_index]
+            ranked_comparisons += 1
+            if group.placement_priority < victim.placement_priority:
+                incoming_rank_rejections += 1
+                break
+            safe_index += 1
+            ranked_victims += 1
+        elif schedulable_unsafe:
+            demote_pending = schedulable_unsafe[0].keys
             break
         else:
             break
@@ -132,11 +153,14 @@ def plan_tier_exchange_store(
         drop_resident_group_count=dropped_residents,
         demote_applied_group_count=demoted_residents,
         demote_pending_group_count=int(bool(demote_pending)),
+        evidence_ranked_comparisons=ranked_comparisons,
+        incoming_rank_rejections=incoming_rank_rejections,
+        ranked_victim_groups=ranked_victims,
     )
 
 
 __all__ = [
-    "TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY",
+    "EVIDENCE_RANKED_PROTECTED_TIER_EXCHANGE_IDENTITY",
     "TierExchangeIncomingGroup",
     "TierExchangePlan",
     "TierExchangeResidentGroup",

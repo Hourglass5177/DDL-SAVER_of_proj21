@@ -1,6 +1,6 @@
 # DDL-SAVER 当前状态
 
-> 2026-08-09。这里只保存恢复当前工作所需的事实；完整根因、历史候选与原生证据见
+> 2026-08-10。这里只保存恢复当前工作所需的事实；完整根因、历史候选与原生证据见
 > [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 已完成且不重做
@@ -224,20 +224,40 @@ GPU APC hook为0则是当前显式native LRU配置的预期。主指标已经失
 事件或重构shutdown；后续不声称该run的takeover/Ghost累计闭合，只按物理exchange、load、score和输出
 判定。修复0059即使恢复完整1,280 tokens，总分上界也只有14,768，仍比`c4b6ef0`少432、比60%少3,664。
 
+`86fe7c1`已闭合上述`n>64`数据面错误：0054需要80块时真实完成80块source-slot exchange，整次run的
+8次exchange/279块全部exact成功，fallback为0；因此不再修改source-slot事务。60/60请求完成，request/
+token throughput为2.687556 RPS/3,698.077 tok/s，较`c4b6ef0`均高0.505%。但`recall/rerecall`只有
+6,320/8,960，总score为15,280/30,720=49.7396%，recall低于LRU 1,280 tokens，0059仍全miss且output
+qualification无效，未达到18,432门槛。该结果是完整公开chain组合（Chain Survival、second-touch和
+source-slot exchange）的No-Go，不能单独归因于victim rank或source exchange。
+
+复核确认`second-touch`不是意外混入的无关模式：`c7c3667`起稳定设计就把它并入公开`chain`，LRU保持
+纯基线。但组合内部仍有三个可修正漏洞：无Ghost证据时second-touch已经改变store admission；普通store
+的exact plan直接绕过现有`(heat,-position)`排序；`retry_exhausted` resident虽然在普通policy中可安全
+逐出，却被tier planner反复登记为永远无法兑现的backing pending。86 raw的60次planner callback实际
+store 921块、demote 713块、pending 28次、drop incoming 2,113块；recall/reshift/rerecall共有518个
+backed-protected动作，具备一次结构修复的动作密度。
+
+本轮书面Go为`evidence-ranked-protected-tier-exchange.v1`。它只复用现有Ghost evidence/压力门控和
+同一`(heat,-position)`：门控未开时跳过second-touch exact path，普通chain自然hard-LRU；门控打开后，
+probation和first-touch规则不变，只让protected incoming与oldest-64内完整、安全的protected resident
+共享排序，incoming严格更冷才停止leading frontier；相等保持既有LRU接纳语义。SSD-backed及普通
+droppable/retry-exhausted为safe victim，真实unsafe且仍可调度backing的组才产生pending。不新增阈值、
+公开模式、专家、容量、I/O、allocator或ref-count动作。
+
+本地实现已完成：engine暴露共享只读priority，manager只在同一takeover gate打开后构造新identity的exact
+plan；现有事件只增加comparison/rejection/真实applied ranked victim三个计数。独立终审发现并修正了
+exact plan失配时planned victim被误报为applied action的问题；最终聚焦测试49项、受影响compileall和
+`git diff --check`通过，无P0/P1阻断。
+
 ## 下一步
 
-1. 只修一次`n>64`同义接线：保持全局eligible LRU前n选择，不开放会跳过它们的SSD-ready scan；只让
-   chain复用现有exact source-slot offer。异步apply按当时全局eligible LRU前n顺序复验，`n<=64`的chain
-   window、LRU路径、payload、allocator和ref count不变。成功offer不得先做无用的全resident shortfall扫描。
-2. 精确撤回本轮已证明原生SIGTERM不可达的shutdown summary补丁和专用测试；不改shutdown体系，也不新增
-   逐decision遥测。shared-flight generation和expected KV groups>1的mixed SSD residency是Candidate前
-   问题；若本组合No-Go，不为这个候选扩写状态机。
-3. 本地聚焦测试、独立审计、compileall和diff-check通过后提交，用临时bundle同步云端；GitLab故障时不
-   连续重试。随后只按原命令重跑一次chain，LRU与`afa29ff`均只读继承。
-4. 修后必须60/60、0059真实完成80块exchange/SSD→GPU load、同边界输出一致且fallback=0。按既定主门槛
-   仍要求score至少18,432并严格高于15,200、两个评分phase不退化、吞吐不低于`c4b6ef0`的95%。
-5. 若0059闭合后总分仍低于15,200或18,432，且无新同义实现错误，立即将该组合No-Go；不再审查demotion
-   recency、不调参数、不追加run。
+1. 检查完整diff后提交`gzy`并同步云端；GitLab失败时不连续重试，必要时只用临时bundle同步同一commit。
+2. 只继承`c4b6ef0` LRU并重跑一次相同FP8、Qwen3-4B、trace、3 RPS、160/192/224 geometry的chain。
+   必须60/60、输出和物理来源有效、fallback为0；主指标score至少18,432，recall与rerecall各不低于7,600，
+   request/token throughput各不低于`c4b6ef0`的95%。
+3. 若evidence-active comparison或changed decision为0，直接结构No-Go；若有真实动作但仍未达到主门槛，
+   在没有新的可观察实现漏洞时整体退役second-touch，不加Ghost bonus、阈值、rate、seed或capacity矩阵。
 
 ## 停止条件
 
@@ -248,6 +268,7 @@ GPU APC hook为0则是当前显式native LRU配置的预期。主指标已经失
   catalog发布后CPU exact reserve失败必须从staging恢复source。只处理这些真实事务失败，不扩写恢复体系。
 - 不实现generic duplicate-first、promotion source consume/lease或reciprocal victim；它们分别重复
   Stage R/S/T且不能先解决所有首访为0的语义选择缺口。
-- chain Fast若未达到60%、吞吐低于`c4b6ef0`的95%、输出或物理来源不闭合，且没有可观测同义实现错误，
-  则本组合No-Go；不追加rate、seed、capacity、阈值或参数矩阵。若存在可修复实现缺陷，只允许完整修正
-  一次并重跑原命令，不能把明显bug当作策略结论。
+- guided second-touch Fast若未达到60%、任一评分phase低于7,600、吞吐低于`c4b6ef0`的95%、输出或
+  物理来源不闭合，且没有新的可观察实现错误，则完整chain组合No-Go；不追加rate、seed、capacity、
+  Ghost bonus、阈值或参数矩阵。若本轮仍出现普通store绕过共享rank、safe分类错误或selected/apply不闭合，
+  只完整修正该实现错误一次，不能把明显bug当作策略结论。

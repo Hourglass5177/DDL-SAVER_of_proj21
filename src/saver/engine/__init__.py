@@ -8,7 +8,7 @@ from .chain_survival import (
     EvidenceGatedChainSurvivalEngine,
 )
 from .tier_exchange import (
-    TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
+    EVIDENCE_RANKED_PROTECTED_TIER_EXCHANGE_IDENTITY,
     TierExchangeIncomingGroup,
     TierExchangePlan,
     TierExchangeResidentGroup,
@@ -21,7 +21,7 @@ __all__ = [
     "ChainSurvivalDecision",
     "ChainSurvivalEvictionGroup",
     "EvidenceGatedChainSurvivalEngine",
-    "TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY",
+    "EVIDENCE_RANKED_PROTECTED_TIER_EXCHANGE_IDENTITY",
     "TierExchangeIncomingGroup",
     "TierExchangePlan",
     "TierExchangeResidentGroup",

@@ -27,7 +27,7 @@ from vllm.v1.kv_offload.tiering.manager import (
 )
 
 from src.saver.engine.tier_exchange import (
-    TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
+    EVIDENCE_RANKED_PROTECTED_TIER_EXCHANGE_IDENTITY,
     TierExchangeIncomingGroup,
     TierExchangePlan,
     TierExchangeResidentGroup,
@@ -139,6 +139,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             and self._coordinator.backing_mode == "deferred"
             and self._coordinator.store_admission_mode == "adaptive"
             and isinstance(self._policy, SAVERAdvisoryCachePolicy)
+            and self._coordinator.placement_takeover_active()
         )
 
     @staticmethod
@@ -151,7 +152,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         )
 
     def _plan_tier_exchange_store(
-        self, key_list: list[OffloadKey]
+        self, key_list: list[OffloadKey], *, req_id: str
     ) -> TierExchangePlan:
         expected_groups = int(self._coordinator.expected_kv_groups)
         incoming_by_content: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
@@ -194,6 +195,9 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                     keys=keys,
                     new_keys=() if resident else keys,
                     protected=self._tier_exchange_protected(snapshots),
+                    placement_priority=self._coordinator.placement_priority(
+                        keys[0], req_id=req_id
+                    ),
                 )
             )
 
@@ -231,11 +235,38 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 self._coordinator.snapshot(key, ref_count=block.ref_cnt)
                 for key, block in ordered_entries
             ]
+            safety_classes = tuple(
+                self._coordinator.eviction_safety_class(key) for key in keys
+            )
+            safety_class = (
+                "unsafe"
+                if "unsafe" in safety_classes
+                else next(
+                    (
+                        item
+                        for item in safety_classes
+                        if item != "ssd_backed"
+                    ),
+                    "ssd_backed",
+                )
+            )
             residents.append(
                 TierExchangeResidentGroup(
                     keys=keys,
                     protected=self._tier_exchange_protected(snapshots),
                     ssd_backed=all(item.ssd_resident for item in snapshots),
+                    safety_class=safety_class,
+                    backing_schedulable=bool(
+                        safety_class == "unsafe"
+                        and all(
+                            safety != "unsafe"
+                            or self._coordinator.should_schedule_backing(key)
+                            for key, safety in zip(keys, safety_classes)
+                        )
+                    ),
+                    placement_priority=self._coordinator.placement_priority(
+                        keys[0], req_id=req_id
+                    ),
                 )
             )
 
@@ -269,7 +300,9 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         expected_groups = int(self._coordinator.expected_kv_groups)
         self._metrics.record(
             "tier_exchange_store",
-            candidate_identity=TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
+            candidate_identity=(
+                EVIDENCE_RANKED_PROTECTED_TIER_EXCHANGE_IDENTITY
+            ),
             request_id=req_context.req_id,
             success=bool(applied),
             keep_cpu_groups=plan.accepted_group_count,
@@ -285,6 +318,11 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 len(result.keys_to_store) // expected_groups
                 if result is not None
                 else 0
+            ),
+            evidence_ranked_comparisons=plan.evidence_ranked_comparisons,
+            incoming_rank_rejections=plan.incoming_rank_rejections,
+            ranked_victim_groups=(
+                plan.ranked_victim_groups if applied else 0
             ),
         )
         return result
@@ -357,7 +395,10 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             key_list = filtered
         tier_exchange_plan: TierExchangePlan | None = None
         if self._tier_exchange_enabled():
-            tier_exchange_plan = self._plan_tier_exchange_store(key_list)
+            tier_exchange_plan = self._plan_tier_exchange_store(
+                key_list,
+                req_id=req_context.req_id,
+            )
             accepted_keys = set(tier_exchange_plan.accepted_keys)
             key_list = [key for key in key_list if key in accepted_keys]
         for (accepted, reason, target_tier, backing_tier), count in (

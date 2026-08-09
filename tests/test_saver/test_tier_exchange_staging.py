@@ -18,8 +18,9 @@ from src.integration.vllm.offloading.policy import (
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
 )
+from src.saver.engine.chain_survival import ChainSurvivalEvictionGroup
 from src.saver.engine.tier_exchange import (
-    TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
+    EVIDENCE_RANKED_PROTECTED_TIER_EXCHANGE_IDENTITY,
     TierExchangeIncomingGroup,
     TierExchangeResidentGroup,
     plan_tier_exchange_store,
@@ -84,6 +85,23 @@ def _observe(
         manager._coordinator.decide_store_prefix([key], req_id=request_id)
         manager._coordinator.touch([key], request_id)
         manager._coordinator.finish_request(request_id)
+
+
+def _activate_chain(manager: SAVERPrimaryTierOffloadingManager) -> None:
+    engine = manager._coordinator.eviction_engine
+    assert engine is not None
+    generation = int(engine.state_summary()["latest_generation"]) + 1
+    content = b"recalled"
+    physical_key = b"evicted"
+    engine.begin_chain(generation)
+    engine.stage_access(generation, content, 0, 1)
+    assert engine.close_eviction_decision(
+        generation,
+        (ChainSurvivalEvictionGroup(content, (physical_key,), 1),),
+        (physical_key,),
+    ) == 1
+    assert engine.complete_access(generation, content, reused=False)
+    assert engine.finish_chain(generation, commit_allowed=True)
 
 
 def _insert(
@@ -157,6 +175,7 @@ def test_exchange_core_moves_only_complete_kv_groups() -> None:
                 keys=incoming,
                 new_keys=incoming,
                 protected=True,
+                placement_priority=(1.0, 0),
             ),
         ),
         residents_lru=(
@@ -164,6 +183,9 @@ def test_exchange_core_moves_only_complete_kv_groups() -> None:
                 keys=probation,
                 protected=False,
                 ssd_backed=False,
+                safety_class="droppable",
+                backing_schedulable=False,
+                placement_priority=(0.0, 0),
             ),
         ),
         free_blocks=0,
@@ -175,8 +197,135 @@ def test_exchange_core_moves_only_complete_kv_groups() -> None:
     assert plan.required_victims == 2
 
 
+@pytest.mark.parametrize(
+    ("incoming_priority", "accepted", "rank_rejections"),
+    (
+        ((0.5, 0), False, 1),
+        ((1.0, 0), True, 0),
+        ((1.5, 0), True, 0),
+    ),
+)
+def test_protected_exchange_rejects_only_strictly_colder_incoming(
+    incoming_priority: tuple[float, int],
+    accepted: bool,
+    rank_rejections: int,
+) -> None:
+    incoming = _key(110)
+    resident = _key(111)
+    plan = plan_tier_exchange_store(
+        incoming=(
+            TierExchangeIncomingGroup(
+                keys=(incoming,),
+                new_keys=(incoming,),
+                protected=True,
+                placement_priority=incoming_priority,
+            ),
+        ),
+        residents_lru=(
+            TierExchangeResidentGroup(
+                keys=(resident,),
+                protected=True,
+                ssd_backed=True,
+                safety_class="ssd_backed",
+                backing_schedulable=False,
+                placement_priority=(1.0, 0),
+            ),
+        ),
+        free_blocks=0,
+        expected_group_size=1,
+    )
+
+    assert plan.accepted_keys == ((incoming,) if accepted else ())
+    assert plan.victim_keys == ((resident,) if accepted else ())
+    assert plan.evidence_ranked_comparisons == 1
+    assert plan.incoming_rank_rejections == rank_rejections
+    assert plan.ranked_victim_groups == int(accepted)
+
+
+def test_unsafe_resident_only_requests_backing_when_schedulable() -> None:
+    incoming = _key(112)
+    resident = _key(113)
+    plan = plan_tier_exchange_store(
+        incoming=(
+            TierExchangeIncomingGroup(
+                keys=(incoming,),
+                new_keys=(incoming,),
+                protected=True,
+                placement_priority=(1.0, 0),
+            ),
+        ),
+        residents_lru=(
+            TierExchangeResidentGroup(
+                keys=(resident,),
+                protected=True,
+                ssd_backed=False,
+                safety_class="unsafe",
+                backing_schedulable=False,
+                placement_priority=(0.0, 0),
+            ),
+        ),
+        free_blocks=0,
+        expected_group_size=1,
+    )
+
+    assert plan.accepted_keys == ()
+    assert plan.victim_keys == ()
+    assert plan.demote_pending_keys == ()
+    assert plan.demote_pending_group_count == 0
+
+
+def test_failed_exact_plan_does_not_report_ranked_victim_action(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _manager()
+    incoming = _key(114)
+    resident = _key(115)
+    plan = plan_tier_exchange_store(
+        incoming=(
+            TierExchangeIncomingGroup(
+                keys=(incoming,),
+                new_keys=(incoming,),
+                protected=True,
+                placement_priority=(1.0, 0),
+            ),
+        ),
+        residents_lru=(
+            TierExchangeResidentGroup(
+                keys=(resident,),
+                protected=True,
+                ssd_backed=True,
+                safety_class="ssd_backed",
+                backing_schedulable=False,
+                placement_priority=(0.0, 0),
+            ),
+        ),
+        free_blocks=0,
+        expected_group_size=1,
+    )
+    monkeypatch.setattr(
+        manager,
+        "_prepare_cpu_store",
+        lambda *args, **kwargs: SimpleNamespace(
+            evicted_keys=[],
+            keys_to_store=[],
+        ),
+    )
+
+    manager._prepare_tier_exchange_store(
+        plan=plan,
+        key_list=[incoming],
+        req_context=ReqContext("invalidated-plan"),
+    )
+
+    event = _exchange_events(manager)[-1]
+    assert event["success"] is False
+    assert event["evidence_ranked_comparisons"] == 1
+    assert event["ranked_victim_groups"] == 0
+
+
 def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
     manager = _manager()
+    _activate_chain(manager)
     probation, backed, unbacked_a, unbacked_b = [_key(index) for index in range(4)]
     hot_a, hot_b, hot_pending = [_key(index) for index in range(10, 13)]
 
@@ -190,17 +339,19 @@ def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
     _insert(manager, [probation, backed, unbacked_a, unbacked_b])
     manager._coordinator.mark_ssd_result(backed, success=True)
 
-    _observe(manager, hot_a, 1, "hot-a-history")
+    _observe(manager, hot_a, 3, "hot-a-history")
     _observe(manager, hot_b, 1, "hot-b-history")
     first = manager.prepare_store([hot_a, hot_b], ReqContext("hot-pair"))
     assert first is not None
     assert first.keys_to_store == [hot_a, hot_b]
     assert first.evicted_keys == [probation, backed]
     chain_state = manager._coordinator.eviction_engine.state_summary()
-    assert chain_state["ghost"]["actual_evicted_physical_blocks"] == 2
+    assert chain_state["ghost"]["actual_evicted_physical_blocks"] == 3
     first_event = _exchange_events(manager)[-1]
     assert first_event == {
-        "candidate_identity": TIERED_SECOND_TOUCH_EXCHANGE_IDENTITY,
+        "candidate_identity": (
+            EVIDENCE_RANKED_PROTECTED_TIER_EXCHANGE_IDENTITY
+        ),
         "request_id": "hot-pair",
         "success": True,
         "keep_cpu_groups": 2,
@@ -209,11 +360,15 @@ def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
         "demote_pending_groups": 0,
         "demote_applied_groups": 1,
         "stored_groups": 2,
+        "evidence_ranked_comparisons": 1,
+        "incoming_rank_rejections": 0,
+        "ranked_victim_groups": 1,
     }
     manager.complete_store(first.keys_to_store, ReqContext("hot-pair"))
     manager.on_request_finished(ReqContext("hot-pair"))
 
-    _observe(manager, hot_pending, 1, "hot-pending-history")
+    _activate_chain(manager)
+    _observe(manager, hot_pending, 3, "hot-pending-history")
     pending = manager.prepare_store(
         [hot_pending], ReqContext("hot-pending-first")
     )
@@ -240,6 +395,46 @@ def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
     assert applied_event["drop_incoming_groups"] == 0
     assert applied_event["demote_pending_groups"] == 0
     assert applied_event["demote_applied_groups"] == 1
+
+
+def test_chain_store_without_evidence_uses_plain_lru() -> None:
+    manager = _manager()
+    residents = [_key(index) for index in range(CAPACITY)]
+    _insert(manager, residents)
+    incoming = _key(120)
+
+    stored = manager.prepare_store([incoming], ReqContext("no-evidence"))
+
+    assert stored is not None
+    assert stored.keys_to_store == [incoming]
+    assert stored.evicted_keys == [residents[0]]
+    assert not _exchange_events(manager)
+
+
+def test_retry_exhausted_protected_resident_is_ranked_safe_victim() -> None:
+    manager = _manager()
+    _activate_chain(manager)
+    residents = [_key(index) for index in range(130, 134)]
+    for index, key in enumerate(residents):
+        _observe(manager, key, 2, f"retry-resident-{index}")
+    _insert(manager, residents)
+    for key in residents:
+        manager._coordinator._state(key).ssd_backing_attempts = (
+            manager._coordinator.backing_retry_limit
+        )
+        assert manager._coordinator.eviction_safety_class(key) == "retry_exhausted"
+
+    incoming = _key(140)
+    _observe(manager, incoming, 3, "retry-incoming")
+    stored = manager.prepare_store([incoming], ReqContext("retry-exhausted"))
+
+    assert stored is not None
+    assert stored.keys_to_store == [incoming]
+    assert stored.evicted_keys == [residents[0]]
+    assert residents[0] not in manager._coordinator.urgent_backing_keys()
+    event = _exchange_events(manager)[-1]
+    assert event["ranked_victim_groups"] == 1
+    assert event["demote_pending_groups"] == 0
 
 
 @pytest.mark.parametrize("operation", ("store", "promotion"))
@@ -360,6 +555,7 @@ def test_successful_promotion_reserve_clears_stale_shadow_without_event() -> Non
 
 def test_first_touch_drops_when_full_and_nonchain_path_is_unchanged() -> None:
     chain = _manager()
+    _activate_chain(chain)
     residents = [_key(index) for index in range(20, 24)]
     for index, key in enumerate(residents):
         _observe(chain, key, 2, f"chain-resident-{index}")

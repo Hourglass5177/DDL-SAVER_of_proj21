@@ -7,7 +7,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from enum import IntEnum
 from itertools import islice
-from typing import Any, Iterable
+from typing import Any, Iterable, cast
 
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -680,6 +680,28 @@ class SAVERPolicyCoordinator:
 
     def update_cpu_pressure(self, pressure: float) -> None:
         self._cpu_pressure = min(1.0, max(0.0, float(pressure)))
+
+    def placement_takeover_active(self) -> bool:
+        return bool(
+            self.eviction_engine is not None
+            and self.eviction_engine.placement_takeover_active(
+                pressure=self._cpu_pressure
+            )
+        )
+
+    def placement_priority(
+        self, key: OffloadKey, *, req_id: str
+    ) -> tuple[float, int]:
+        engine = self.eviction_engine
+        generation = self._chain_generations.get(req_id)
+        return cast(
+            tuple[float, int],
+            engine.placement_priority(
+                self.content_id(key),
+                pressure=self._cpu_pressure,
+                generation=generation,
+            ),
+        )
 
     def update_ssd_stats(self, stats: dict[str, Any]) -> None:
         del stats
