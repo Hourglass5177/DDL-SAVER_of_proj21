@@ -87,3 +87,39 @@ def test_placement_priority_shares_the_victim_evidence_and_pressure_gate() -> No
     )
     assert low_pressure.lru_fallback is True
     assert low_pressure.reason == "chain_survival_low_pressure_hard_lru"
+
+
+def test_request_generation_freezes_takeover_evidence_at_begin() -> None:
+    engine = EvidenceGatedChainSurvivalEngine()
+    candidates = (ChainSurvivalCandidate(b"content", (b"key",), 1),)
+    engine.begin_chain(1)
+
+    _activate(engine)
+
+    assert engine.placement_takeover_active(pressure=1.0) is True
+    assert engine.placement_takeover_active(
+        pressure=1.0, generation=1
+    ) is False
+    assert engine.placement_priority(
+        b"content", pressure=1.0, generation=1
+    ) is None
+    old_request = engine.select_victims(
+        candidates,
+        1,
+        pressure=1.0,
+        generation=1,
+    )
+    assert old_request.lru_fallback is True
+    assert old_request.reason == (
+        "chain_survival_insufficient_ghost_evidence_hard_lru"
+    )
+
+    engine.begin_chain(2)
+    new_request = engine.select_victims(
+        candidates,
+        1,
+        pressure=1.0,
+        generation=2,
+    )
+    assert new_request.lru_fallback is False
+    assert new_request.physical_keys == (b"key",)

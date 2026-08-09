@@ -124,13 +124,13 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._backing_group_defer_signature: tuple[str, int, int] | None = None
         self._promotion_source_slot_offer: PromotionSourceSlotOffer | None = None
 
-    def _evidence_ranked_store_enabled(self) -> bool:
+    def _evidence_ranked_store_enabled(self, *, req_id: str) -> bool:
         return bool(
             self._policy_mode == "chain"
             and self._coordinator.ssd_enabled
             and self._coordinator.backing_mode == "deferred"
             and self._coordinator.store_admission_mode == "adaptive"
-            and self._coordinator.placement_takeover_active()
+            and self._coordinator.placement_takeover_active(req_id=req_id)
         )
 
     @staticmethod
@@ -320,6 +320,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         )
         self._metrics.record(
             "evidence_ranked_store",
+            request_id=req_context.req_id,
             comparisons=plan.comparisons,
             incoming_rejections=plan.incoming_rejections,
             ranked_victim_groups=(
@@ -400,7 +401,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                     filtered.append(key)
             key_list = filtered
         evidence_plan = None
-        if self._evidence_ranked_store_enabled():
+        if self._evidence_ranked_store_enabled(req_id=req_context.req_id):
             evidence_plan = self._plan_evidence_ranked_store(
                 key_list,
                 req_id=req_context.req_id,

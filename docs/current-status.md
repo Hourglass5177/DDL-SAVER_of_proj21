@@ -451,6 +451,22 @@ physical/tier有效、fallback 0，`cpu-recall+recall`严格高于6,720、全pha
 失败只允许修一次明确的同义接线错误，不调priority、阈值、rate、capacity、seed或geometry；通过后才
 另写正式有效上下文容量边界Go。
 
+`5f182f7`首次原生工件为
+`/root/autodl-tmp/evidence-ranked-direct-load-heldout-5f182f7/chain`。48/48、output、physical、tier
+有效且fallback为0，但`cpu-recall/recall=384/6,208`，总score 6,592、全phase prefix 36,080，分别
+低于LRU 128 tokens；request/token throughput只低0.1134%。退化只发生在B07：旧候选和LRU都恢复
+1,088 tokens，当前只恢复304，恰少49块/784 tokens。直接原因是前一请求B06在旧候选接纳49块，当前
+却在evidence gate打开后一次rank comparison拒绝整个49块frontier；B07的56次ranked victim是该缺口
+的后果，不是原因。
+
+raw与请求时序闭合了唯一一次同义修复：A06和B06在两版都重叠启动，旧staged/source-slot路径的A06
+E2E为486 ms，当前direct-load为409 ms。B06已经在A06结束前执行`on_new_request`，但placement到store
+时才读取live全局EWMA；direct-load把A06 clean finish提前约77 ms，使同一B06请求在执行中途跨过takeover
+阈值。修复不改证据公式或阈值，只在现有request begin事务中冻结该generation的takeover evidence，
+让placement与victim在整条请求内使用同一快照；同时恢复`evidence_ranked_store.request_id`。聚焦测试
+通过后只允许重跑上述原失败命令一次：B06不得再因中途gate翻转丢49块，且仍须满足原Fast全部条件；
+否则立即No-Go并退役精简placement实现。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。

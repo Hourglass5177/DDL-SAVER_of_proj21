@@ -690,11 +690,16 @@ class SAVERPolicyCoordinator:
     def update_cpu_pressure(self, pressure: float) -> None:
         self._cpu_pressure = min(1.0, max(0.0, float(pressure)))
 
-    def placement_takeover_active(self) -> bool:
+    def placement_takeover_active(self, *, req_id: str | None = None) -> bool:
         return bool(
             self.eviction_engine is not None
             and self.eviction_engine.placement_takeover_active(
-                pressure=self._cpu_pressure
+                pressure=self._cpu_pressure,
+                generation=(
+                    self._chain_generations.get(req_id)
+                    if req_id is not None
+                    else None
+                ),
             )
         )
 

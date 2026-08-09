@@ -1119,6 +1119,7 @@ def test_evidence_ranked_store_rejects_only_strictly_colder_complete_group(
         if name == "evidence_ranked_store"
     )
     assert event == {
+        "request_id": "ranked-store",
         "comparisons": 1,
         "incoming_rejections": int(not accepted),
         "ranked_victim_groups": int(accepted),
