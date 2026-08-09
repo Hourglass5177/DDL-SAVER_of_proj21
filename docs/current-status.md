@@ -132,12 +132,19 @@ load，把goodput/token throughput拉低约0.53%，TTFT P95升至119.7 ms；候�
     或状态表；completion只记录attempted/staged blocks/groups摘要。受影响聚焦测试53项、compileall和
     diff-check通过，独立代码审计未发现时序、模式隔离、完整组、失败/skipped、promotion或热路径P0/P1。
 23. `20e26e1` completion-aging唯一Fast已完成并No-Go：625/625个完成块实际stage，后续demote applied
-    549 groups，drop incoming从382降至240、重复SSD写从144降至137。物理prefix为38,016，比LRU多
+    549 groups，drop incoming为240并通过预写的`<382`阈值，但历史旧chain run为237，不能单独归因成
+    改善；重复SSD写从144降至137。物理prefix为38,016，比LRU多
     272，recall多288；但SSD load从1次增到8次，goodput/token throughput同降约0.53%，TTFT P95从
     95.621升到119.714 ms，CPU∩SSD overlap中位/末值反而为142/150。逐请求只有A06 +48、B06 +256、
     cpu-c08 -16、A08 -16改变prefix；A09、B08、B09发生SSD promotion却没有prefix增量，是无差别aging
     把CPU命中变成SSD恢复的直接证据。候选按停止条件退役，不重复；非文档代码恢复`87f1f68`语义，
     聚焦测试26项、compileall和diff-check通过。
+24. triple-only completion候选已实现：锁定vLLM block pool增加O(1)只读membership，connector绑定query
+    后仍显式hook-off；只在chain+deferred non-promotion完成并释放pin后，移动同时GPU/CPU/SSD-ready、
+    CPU ref0的完整exact group，GPU-absent sibling使整组保持原位。无resident scan、selector/rank、立即
+    eviction、allocator/refcount、I/O、表、重试或阈值。summary区分attempted、triple-staged与
+    GPU-absent-skipped。受影响聚焦测试62项、compileall和diff-check通过；独立审计确认key类型、content
+    map authority、完成时序、模式隔离、稳定顺序及锁定vLLM patch正向应用均无P0/P1阻断。
 
 ## 停止条件
 

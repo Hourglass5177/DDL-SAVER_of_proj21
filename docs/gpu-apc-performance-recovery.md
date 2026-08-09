@@ -538,10 +538,13 @@ eviction window，且未发现时序、模式隔离、失败/skipped、promotion
 唯一原生Fast证明completion aging命中了union瓶颈，却没有守住综合性能。`20e26e1`在同一固定点
 48/48成功，output、physical、tier均有效；58个summary事件将625/625个完成块实际移老，后续现有
 planner demote applied 549 groups，drop incoming从382降到240、重复SSD写从144降到137。连续物理
-prefix达到38,016，比LRU多272，recall阶段多288，说明结构动作真实扩展了可复用集合。
+prefix达到38,016，比LRU多272，recall阶段多288，说明结构动作真实扩展了可复用集合。drop incoming
+为240，满足预写`<382`阈值；但历史旧chain run的同字段为237，跨commit调度结果不能作为aging改善的
+单独证据，正式结论只依赖同边界物理prefix、吞吐、延迟和本候选动作漏斗。
 
 代价同样明确：SSD load从LRU的1次增到8次，goodput从2.98213降到2.96634 RPS、token throughput从
-3,196.85降到3,179.92 tok/s，均回退约0.53%；TTFT P95从95.621升到119.714 ms。CPU∩SSD overlap
+3,196.85降到3,179.92 tok/s，均回退约0.53%；TTFT P95从95.621升到119.714 ms。SSD完成写625
+blocks也超过预写的595-block上限。CPU∩SSD overlap
 中位和末值反而从128/129升到142/150。逐请求prefix只有A06 +48、B06 +256、cpu-c08 -16和A08 -16；
 A09、B08、B09虽然触发SSD promotion却没有任何prefix增量，证明无差别aging把本可CPU命中的双副本
 推到了SSD，额外I/O吞没了prefix收益。该候选按预设guardrail退役，不追加位置、预算或水位微调。
@@ -567,6 +570,14 @@ goodput/token不低于2.98213/3,196.85、TTFT P95不高于95.621 ms外，必须�
 GPU-absent skipped，SSD load completion恰好1次并有真实recall promotion，drop incoming少于382，
 SSD store不高于58 jobs/625 blocks、重复写不高于137。总CPU∩SSD overlap不再作为硬条件，因为该粒度
 无法区分应回收的三重副本与应保留的双副本。任一失败立即退役，不调整membership时机、LRU位置或阈值。
+
+实现已闭合：锁定vLLM block pool的`contains_cached_block`直接查询现有GPU APC content map；connector
+按geometry→bind query→hook `None`顺序接线。tiering manager只在non-promotion完成先`complete_read`，
+再把exact keys与query交给primary；policy只遍历该批次，要求完整KV group、CPU-ready/ref0、SSD-ready
+且全组GPU-present，随后稳定移到CPU LRU最老端。任一GPU-absent sibling整组不动，缺query不退化为
+all-aging。summary仅记录attempted、triple-staged、GPU-absent-skipped blocks/groups。受影响聚焦测试
+62项、compileall和diff-check通过；独立审计确认OffloadKey与GPU map key运行时同型、content map会随
+GPU eviction更新、动作不触碰allocator/refcount且完整patch可正向应用到干净vLLM 0.23.0。
 
 ### 阶段I：Candidate与比赛目标
 
