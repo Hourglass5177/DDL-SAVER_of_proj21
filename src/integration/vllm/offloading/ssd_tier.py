@@ -84,6 +84,24 @@ class _PendingJob:
     read_bytes: int = 0
     cancel_event: threading.Event | None = None
     origin: str = "unknown"
+    source_slot_exchange: _SourceSlotExchange | None = None
+
+
+@dataclass(frozen=True)
+class _SourceSlotExchange:
+    incoming_items: tuple[tuple[int, OffloadKey, int, int], ...]
+    source_items: tuple[tuple[int, OffloadKey, int, int], ...]
+    victim_assignments: tuple[tuple[OffloadKey, int, int], ...]
+    staging: bytearray
+    victim_key_ids: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _SourceSlotExchangeResult:
+    exchange: _SourceSlotExchange | None
+    outcome: _Outcome
+    read_bytes: int
+    write_bytes: int
 
 
 class SAVERSSDSecondaryTier(SecondaryTierManager):
@@ -172,6 +190,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         self._retired_slots: dict[str, int] = {}
         self._active_key_refs: dict[str, int] = {}
         self._jobs: dict[int, _PendingJob] = {}
+        self._source_slot_exchange_results: dict[
+            int, _SourceSlotExchangeResult
+        ] = {}
         self._pending_write_bytes = 0
         self._pending_read_bytes = 0
         self._executor = DualPriorityBlockExecutor(
@@ -215,13 +236,16 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
     ) -> bool | None:
         return self.lookup(key, req_context)
 
-    def touch(self, keys: Iterable[OffloadKey], req_context: ReqContext) -> None:
+    def touch(self, keys: Iterable[OffloadKey], req_context: ReqContext) -> int:
         del req_context
+        applied = 0
         with self._lock:
             for key in keys:
                 key_id = _key_text(key)
                 if key_id in self._catalog:
                     self._catalog.move_to_end(key_id)
+                    applied += 1
+        return applied
 
     def _hold_keys_locked(self, keys: Iterable[str]) -> None:
         for key in keys:
@@ -502,7 +526,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             ]
             required_bytes = len(new) * self._slot_size
             over_budget = (
-                sum(job.direction == "store" for job in self._jobs.values())
+                sum(job.write_bytes > 0 for job in self._jobs.values())
+                + sum(
+                    result.write_bytes > 0
+                    for result in self._source_slot_exchange_results.values()
+                )
                 >= self._max_pending_write_jobs
                 or self._pending_write_bytes + required_bytes
                 > self._max_pending_write_bytes
@@ -605,6 +633,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         items: tuple[tuple[int, OffloadKey, int, int], ...],
         staging: bytearray,
         cancel_event: threading.Event,
+        retire_corrupt: bool = True,
     ) -> _Outcome:
         started = time.perf_counter_ns()
         failed_key = ""
@@ -675,7 +704,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 worker_us=(time.perf_counter_ns() - started) / 1_000.0,
             )
         except Exception as exc:
-            if failed_key:
+            if failed_key and retire_corrupt:
                 self._retire_corrupt_key(failed_key)
             return _Outcome(
                 False,
@@ -747,6 +776,332 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             worker_us=worker_us,
         )
 
+    def _store_staging_stripe(
+        self,
+        assignments: tuple[tuple[int, OffloadKey, int, int], ...],
+        staging: bytearray,
+    ) -> _Outcome:
+        started = time.perf_counter_ns()
+        staging_view = memoryview(staging)
+        try:
+            for run in self._slot_runs(assignments, slot_index=3):
+                buffers: list[bytes | memoryview] = []
+                payloads: list[memoryview] = []
+                try:
+                    for index, key, _block_id, _slot in run:
+                        payload = staging_view[
+                            index * self._block_size : (index + 1) * self._block_size
+                        ]
+                        payloads.append(payload)
+                        buffers.extend((self._header(key, payload), payload))
+                    self._pwritev_all(
+                        self._slab_fd,
+                        buffers,
+                        run[0][3] * self._slot_size,
+                    )
+                finally:
+                    for payload in payloads:
+                        payload.release()
+        except Exception as exc:
+            return _Outcome(
+                False,
+                len(assignments),
+                failure_code=type(exc).__name__.lower(),
+                worker_us=(time.perf_counter_ns() - started) / 1_000.0,
+            )
+        finally:
+            staging_view.release()
+        return _Outcome(
+            True,
+            len(assignments),
+            completed_keys=tuple(
+                _key_text(key) for _index, key, _block_id, _slot in assignments
+            ),
+            worker_us=(time.perf_counter_ns() - started) / 1_000.0,
+        )
+
+    def _restore_source_items(
+        self,
+        exchange: _SourceSlotExchange,
+    ) -> set[str]:
+        restored: set[str] = set()
+        for stripe in self._stripe_assignments(exchange.source_items):
+            outcome = self._store_staging_stripe(stripe, exchange.staging)
+            restored.update(outcome.completed_keys)
+        return restored
+
+    def _finish_source_slot_exchange(
+        self,
+        results: list[Any],
+        exchange: _SourceSlotExchange,
+        cancel_event: threading.Event,
+    ) -> _Outcome:
+        failure = next(
+            (
+                result
+                for result in results
+                if not isinstance(result, _Outcome) or not result.success
+            ),
+            None,
+        )
+        worker_us = max(
+            (result.worker_us for result in results if isinstance(result, _Outcome)),
+            default=0.0,
+        )
+        if cancel_event.is_set() and failure is None:
+            failure = CancelledError()
+        if failure is not None:
+            return _Outcome(
+                False,
+                len(exchange.incoming_items),
+                failure_code=(
+                    failure.failure_code
+                    if isinstance(failure, _Outcome)
+                    else "canceled"
+                    if isinstance(failure, CancelledError)
+                    else type(failure).__name__.lower()
+                ),
+                failed_key=(failure.failed_key if isinstance(failure, _Outcome) else ""),
+                worker_us=worker_us,
+            )
+
+        rewrite_failure: _Outcome | None = None
+        for stripe in self._stripe_assignments(exchange.victim_assignments):
+            result = self._store_stripe(stripe)
+            worker_us = max(worker_us, result.worker_us)
+            if not result.success:
+                rewrite_failure = result
+                break
+        if rewrite_failure is not None:
+            restored = self._restore_source_items(exchange)
+            with self._lock:
+                for _index, incoming, _block_id, slot in exchange.source_items:
+                    incoming_id = _key_text(incoming)
+                    if incoming_id in restored:
+                        continue
+                    entry = self._catalog.pop(incoming_id, None)
+                    if entry is not None:
+                        self._retired_slots[incoming_id] = slot
+                    if self._coordinator is not None:
+                        self._coordinator.mark_ssd_absent(incoming)
+            return _Outcome(
+                False,
+                len(exchange.incoming_items),
+                failure_code=(
+                    f"rewrite_{rewrite_failure.failure_code}"
+                    if len(restored) == len(exchange.source_items)
+                    else "restore_failed"
+                ),
+                worker_us=worker_us,
+            )
+
+        with self._lock:
+            for (
+                (_index, incoming, _block_id, slot),
+                (victim, _victim_block, _victim_slot),
+            ) in zip(exchange.source_items, exchange.victim_assignments):
+                self._catalog.pop(_key_text(incoming), None)
+                victim_id = _key_text(victim)
+                self._catalog[victim_id] = _CatalogEntry(slot)
+                self._catalog.move_to_end(victim_id)
+                if self._coordinator is not None:
+                    self._coordinator.mark_ssd_absent(incoming)
+                    self._coordinator.mark_ssd_result(victim, success=True)
+        return _Outcome(
+            True,
+            len(exchange.incoming_items),
+            completed_keys=tuple(
+                _key_text(key)
+                for _index, key, _block_id, _slot in exchange.incoming_items
+            ),
+            worker_us=worker_us,
+        )
+
+    def submit_source_slot_exchange(
+        self,
+        job_metadata: JobMetadata,
+        victim_keys: Iterable[OffloadKey],
+        victim_block_ids: Iterable[int],
+    ) -> int:
+        keys = list(job_metadata.keys)
+        victims = list(zip(victim_keys, victim_block_ids))
+        key_map = {_key_text(key): key for key in keys}
+        read_bytes = len(keys) * self._block_size
+        now_ns = time.monotonic_ns()
+        with self._lock:
+            missing = tuple(key_id for key_id in key_map if key_id not in self._catalog)
+            victim_key_ids = frozenset(_key_text(key) for key, _block in victims)
+            victim_active = any(
+                key_id in self._active_key_refs for key_id in victim_key_ids
+            )
+            exchange_victims = [
+                (key, int(block_id))
+                for key, block_id in victims
+                if _key_text(key) not in self._catalog
+            ]
+            group_size = int(
+                getattr(self._coordinator, "expected_kv_groups", 1)
+            )
+
+            def complete_groups(rows):
+                groups: OrderedDict[bytes, list[Any]] = OrderedDict()
+                for row in rows:
+                    groups.setdefault(_key_parts(row[0])[0], []).append(row)
+                expected = set(range(group_size))
+                if any(
+                    len(group) != group_size
+                    or {int(get_offload_group_idx(row[0])) for row in group}
+                    != expected
+                    for group in groups.values()
+                ):
+                    return None
+                return tuple(
+                    tuple(sorted(group, key=lambda row: get_offload_group_idx(row[0])))
+                    for group in groups.values()
+                )
+
+            incoming_groups = complete_groups(tuple((key,) for key in keys))
+            victim_groups = complete_groups(tuple(victims))
+            exchange_groups = complete_groups(tuple(exchange_victims))
+            invalid_geometry = (
+                incoming_groups is None
+                or victim_groups is None
+                or exchange_groups is None
+                or len(exchange_groups) > len(incoming_groups)
+            )
+            rewrite_bytes = len(exchange_victims) * self._slot_size
+            over_budget = (
+                sum(job.direction == "load" for job in self._jobs.values())
+                + len(self._source_slot_exchange_results)
+                >= self._max_pending_read_jobs
+                or sum(job.write_bytes > 0 for job in self._jobs.values())
+                + sum(
+                    result.write_bytes > 0
+                    for result in self._source_slot_exchange_results.values()
+                )
+                >= self._max_pending_write_jobs
+                or self._pending_read_bytes + read_bytes
+                > self._max_pending_read_bytes
+                or self._pending_write_bytes + rewrite_bytes
+                > self._max_pending_write_bytes
+                or not self._executor.can_submit(
+                    len(self._stripe_assignments(tuple(keys)))
+                )
+            )
+            exchange: _SourceSlotExchange | None = None
+            if (
+                missing
+                or over_budget
+                or victim_active
+                or invalid_geometry
+            ):
+                future = self._terminal_future(
+                    _Outcome(
+                        False,
+                        len(keys),
+                        failure_code=(
+                            "index_miss"
+                            if missing
+                            else "exchange_geometry"
+                            if invalid_geometry
+                            else "victim_active"
+                            if victim_active
+                            else "read_backpressure"
+                        ),
+                        failed_key=missing[0] if missing else "",
+                    )
+                )
+                active = frozenset()
+                read_bytes = 0
+                rewrite_bytes = 0
+                cancel_event = None
+            else:
+                incoming_items = tuple(
+                    (
+                        index,
+                        key,
+                        0,
+                        self._catalog[_key_text(key)].slot,
+                    )
+                    for index, key in enumerate(keys)
+                )
+                item_by_key = {item[1]: item for item in incoming_items}
+                source_groups = (
+                    incoming_groups[-len(exchange_groups) :]
+                    if exchange_groups
+                    else ()
+                )
+                source_items = tuple(
+                    item_by_key[row[0]]
+                    for group in source_groups
+                    for row in group
+                )
+                victim_assignments = tuple(
+                    (victim, block_id, source[3])
+                    for (victim, block_id), source in zip(
+                        exchange_victims,
+                        source_items,
+                    )
+                )
+                staging = bytearray(read_bytes)
+                exchange = _SourceSlotExchange(
+                    incoming_items,
+                    source_items,
+                    victim_assignments,
+                    staging,
+                    victim_key_ids,
+                )
+                active = frozenset(key_map) | victim_key_ids
+                self._hold_keys_locked(active)
+                self._pending_read_bytes += read_bytes
+                self._pending_write_bytes += rewrite_bytes
+                cancel_event = threading.Event()
+                try:
+                    stripe_futures = self._executor.submit_batch(
+                        "load",
+                        [
+                            (
+                                self._load_stripe,
+                                (stripe, staging, cancel_event),
+                            )
+                            for stripe in self._stripe_assignments(incoming_items)
+                        ],
+                        job_id=job_metadata.job_id,
+                    )
+                    future = self._combine_futures(
+                        stripe_futures,
+                        lambda results: self._finish_source_slot_exchange(
+                            results,
+                            exchange,
+                            cancel_event,
+                        ),
+                    )
+                except Exception:
+                    self._release_keys_locked(active)
+                    self._pending_read_bytes -= read_bytes
+                    self._pending_write_bytes -= rewrite_bytes
+                    active = frozenset()
+                    read_bytes = 0
+                    rewrite_bytes = 0
+                    cancel_event = None
+                    exchange = None
+                    future = self._terminal_future(
+                        _Outcome(False, len(keys), failure_code="read_backpressure")
+                    )
+            self._jobs[job_metadata.job_id] = _PendingJob(
+                future,
+                key_map,
+                active,
+                "load",
+                now_ns,
+                write_bytes=rewrite_bytes,
+                read_bytes=read_bytes,
+                cancel_event=cancel_event,
+                origin="promotion_source_slot_exchange",
+                source_slot_exchange=exchange,
+            )
+        return len(exchange_victims)
+
     def submit_load(self, job_metadata: JobMetadata) -> None:
         keys = list(job_metadata.keys)
         key_map = {_key_text(key): key for key in keys}
@@ -757,6 +1112,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             missing = tuple(key_id for key_id in key_ids if key_id not in self._catalog)
             over_budget = (
                 sum(job.direction == "load" for job in self._jobs.values())
+                + len(self._source_slot_exchange_results)
                 >= self._max_pending_read_jobs
                 or self._pending_read_bytes + read_bytes > self._max_pending_read_bytes
                 or not self._executor.can_submit(
@@ -836,6 +1192,87 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 pending.cancel_event.set()
         return self._executor.cancel(job_id)
 
+    def source_slot_exchange_status(self, job_id: int) -> dict[str, int | str | bool]:
+        with self._lock:
+            result = self._source_slot_exchange_results[job_id]
+        return {
+            "success": result.outcome.success,
+            "failure_code": result.outcome.failure_code,
+            "exchange_blocks": (
+                len(result.exchange.victim_assignments)
+                if result.exchange is not None
+                else 0
+            ),
+        }
+
+    def _release_source_slot_result_locked(
+        self,
+        result: _SourceSlotExchangeResult,
+    ) -> None:
+        self._pending_read_bytes -= result.read_bytes
+        self._pending_write_bytes -= result.write_bytes
+        if result.exchange is not None:
+            self._release_keys_locked(result.exchange.victim_key_ids)
+
+    def complete_source_slot_exchange(
+        self,
+        job_id: int,
+        block_ids: Iterable[int],
+    ) -> None:
+        with self._lock:
+            result = self._source_slot_exchange_results.pop(job_id)
+        exchange = result.exchange
+        if exchange is None or not result.outcome.success:
+            with self._lock:
+                self._release_source_slot_result_locked(result)
+            return
+        staging_view = memoryview(exchange.staging)
+        try:
+            for item, block_id in zip(exchange.incoming_items, block_ids):
+                index = item[0]
+                begin = index * self._block_size
+                destination = int(block_id) * self._block_size
+                self._primary_bytes[
+                    destination : destination + self._block_size
+                ] = staging_view[begin : begin + self._block_size]
+        finally:
+            staging_view.release()
+        with self._lock:
+            self._release_source_slot_result_locked(result)
+
+    def rollback_source_slot_exchange(self, job_id: int) -> None:
+        with self._lock:
+            result = self._source_slot_exchange_results.pop(job_id, None)
+        if result is None:
+            return
+        exchange = result.exchange
+        restored = (
+            self._restore_source_items(exchange)
+            if exchange is not None and result.outcome.success
+            else set()
+        )
+        with self._lock:
+            if exchange is not None and result.outcome.success:
+                for (
+                    (_index, incoming, _block_id, slot),
+                    (victim, _victim_block, _victim_slot),
+                ) in zip(exchange.source_items, exchange.victim_assignments):
+                    victim_id = _key_text(victim)
+                    entry = self._catalog.pop(victim_id, None)
+                    incoming_id = _key_text(incoming)
+                    if incoming_id in restored:
+                        self._catalog[incoming_id] = _CatalogEntry(slot)
+                        self._catalog.move_to_end(incoming_id)
+                        if self._coordinator is not None:
+                            self._coordinator.observe_ssd_resident(incoming)
+                    elif entry is not None:
+                        self._retired_slots[victim_id] = slot
+                        if self._coordinator is not None:
+                            self._coordinator.mark_ssd_absent(incoming)
+                    if self._coordinator is not None:
+                        self._coordinator.mark_ssd_absent(victim)
+            self._release_source_slot_result_locked(result)
+
     def get_finished_jobs(self) -> Iterable[JobResult]:
         terminal: list[tuple[int, _PendingJob]] = []
         with self._lock:
@@ -843,9 +1280,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 if not pending.future.done():
                     continue
                 del self._jobs[job_id]
-                self._release_keys_locked(pending.active_keys)
-                self._pending_write_bytes -= pending.write_bytes
-                self._pending_read_bytes -= pending.read_bytes
+                if pending.origin != "promotion_source_slot_exchange":
+                    self._pending_write_bytes -= pending.write_bytes
+                    self._pending_read_bytes -= pending.read_bytes
                 terminal.append((job_id, pending))
 
         finished: list[JobResult] = []
@@ -862,6 +1299,23 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         else type(exc).__name__.lower()
                     ),
                 )
+            exchange = pending.source_slot_exchange
+            with self._lock:
+                retained = (
+                    exchange.victim_key_ids
+                    if exchange is not None
+                    else frozenset()
+                )
+                self._release_keys_locked(pending.active_keys - retained)
+                if pending.origin == "promotion_source_slot_exchange":
+                    self._source_slot_exchange_results[job_id] = (
+                        _SourceSlotExchangeResult(
+                            exchange,
+                            outcome,
+                            pending.read_bytes,
+                            pending.write_bytes,
+                        )
+                    )
             finished.append(JobResult(job_id=job_id, success=outcome.success))
             if self._coordinator is not None:
                 if pending.direction == "store":
@@ -876,7 +1330,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                             self._coordinator.mark_ssd_result(
                                 key, success=key_id in completed
                             )
-                else:
+                elif exchange is None:
                     self._coordinator.mark_load_result(
                         pending.keys.values(), success=outcome.success
                     )
@@ -917,20 +1371,25 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 job for job in self._jobs.values() if job.direction == "load"
             ]
             pending_writes = [
-                job for job in self._jobs.values() if job.direction == "store"
+                job for job in self._jobs.values() if job.write_bytes > 0
             ]
+            result_reads = len(self._source_slot_exchange_results)
+            result_writes = sum(
+                result.write_bytes > 0
+                for result in self._source_slot_exchange_results.values()
+            )
             queued_reads, queued_writes = self._executor.queue_sizes()
             return {
                 "blocks": len(self._catalog),
                 "used_bytes": len(self._catalog) * self._slot_size,
                 "capacity_bytes": self._capacity_bytes,
                 "capacity_blocks": self._slot_count,
-                "pending_jobs": len(self._jobs),
-                "pending_read_jobs": len(pending_reads),
+                "pending_jobs": len(self._jobs) + result_reads,
+                "pending_read_jobs": len(pending_reads) + result_reads,
                 "max_pending_read_jobs": self._max_pending_read_jobs,
                 "pending_read_bytes": self._pending_read_bytes,
                 "max_pending_read_bytes": self._max_pending_read_bytes,
-                "pending_write_jobs": len(pending_writes),
+                "pending_write_jobs": len(pending_writes) + result_writes,
                 "max_pending_write_jobs": self._max_pending_write_jobs,
                 "pending_write_bytes": self._pending_write_bytes,
                 "max_pending_write_bytes": self._max_pending_write_bytes,
@@ -965,6 +1424,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                     pending.cancel_event.set()
         self._executor.shutdown(wait=True)
         list(self.get_finished_jobs())
+        for job_id in tuple(self._source_slot_exchange_results):
+            self.rollback_source_slot_exchange(job_id)
         os.close(self._slab_fd)
         self._slab_path.unlink(missing_ok=True)
         self._metrics.flush()

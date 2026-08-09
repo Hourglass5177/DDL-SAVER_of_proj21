@@ -35,6 +35,7 @@ from src.saver.engine.tier_exchange import (
 )
 
 from .policy import (
+    PromotionSourceSlotOffer,
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
 )
@@ -87,6 +88,8 @@ class _PromotionJobToken:
     tier: Any
     consumers: set[str] = field(default_factory=set)
     flight_generation: int = 0
+    source_slot_offer: PromotionSourceSlotOffer | None = None
+    exchange_blocks: int = 0
 
 
 def _key_id(key: OffloadKey) -> str:
@@ -127,6 +130,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._recent_store_blocks = 0
         self._backing_burst_ewma = 0.0
         self._backing_group_defer_signature: tuple[str, int, int] | None = None
+        self._promotion_source_slot_offer: PromotionSourceSlotOffer | None = None
 
     def _tier_exchange_enabled(self) -> bool:
         return bool(
@@ -290,7 +294,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         keys: Collection[OffloadKey],
         req_context: ReqContext,
         *,
-        plan: TierExchangePlan | None = None,
+        plan: TierExchangePlan | PromotionSourceSlotOffer | None = None,
         promotion: bool = False,
     ) -> PrepareStoreOutput | None:
         self._policy.stage_eviction_once(
@@ -469,9 +473,13 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._coordinator.update_cpu_pressure(cpu_pressure)
         self._policy.pop_eviction_shortfall()
         self._policy.pop_promotion_eviction_action()
+        self._policy.pop_promotion_source_slot_offer()
+        self._promotion_source_slot_offer = None
         result = self._prepare_cpu_store(keys, req_context, promotion=True)
         shortfall = self._policy.pop_eviction_shortfall()
         action = self._policy.pop_promotion_eviction_action()
+        offer = self._policy.pop_promotion_source_slot_offer()
+        self._promotion_source_slot_offer = offer
         if result is not None and action is not None:
             self._metrics.record(
                 "promotion_backing_aware_eviction",
@@ -483,7 +491,7 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 ],
                 success=True,
             )
-        if result is None and shortfall is not None:
+        if result is None and shortfall is not None and offer is None:
             self._metrics.record(
                 "promotion_exchange_shadow",
                 request_id=req_context.req_id,
@@ -522,6 +530,29 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
                 success=True,
             )
         return result
+
+    def pop_promotion_source_slot_offer(
+        self,
+    ) -> PromotionSourceSlotOffer | None:
+        offer = self._promotion_source_slot_offer
+        self._promotion_source_slot_offer = None
+        return offer
+
+    def reserve_promotion_exact(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        offer: PromotionSourceSlotOffer,
+    ) -> PrepareStoreOutput | None:
+        self._policy.pop_eviction_shortfall()
+        self._policy.pop_promotion_eviction_action()
+        self._policy.pop_promotion_source_slot_offer()
+        return self._prepare_cpu_store(
+            keys,
+            req_context,
+            plan=offer,
+            promotion=True,
+        )
 
     def deferred_backing_candidates(
         self,
@@ -806,6 +837,42 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         scan.key_set.add(key)
         scan.keys.append(key)
 
+    def _finish_promotion_consumers(
+        self,
+        job_id: int,
+        token: _PromotionJobToken,
+        consumers: tuple[str, ...],
+        published: bool,
+    ) -> None:
+        for req_id in consumers:
+            plan = self._promotion_plans.get(req_id)
+            if plan is None or job_id not in plan.job_ids:
+                continue
+            plan.job_ids.discard(job_id)
+            plan.last_progress_ns = time.monotonic_ns()
+            if not published:
+                self._fail_promotion_plan(req_id, "ssd_load_failed")
+                continue
+            ready = [
+                key
+                for key in token.keys
+                if key in plan.prefix_keys and key not in plan.pinned_keys
+            ]
+            if ready:
+                self.primary_tier.prepare_read(ready, plan.req_context)
+                plan.pinned_keys.update(ready)
+                plan.pending_keys.difference_update(ready)
+                plan.ready_source_jobs.update(
+                    {key: (job_id, token.flight_generation) for key in ready}
+                )
+        self._saver_metrics.record(
+            "promotion_flight_completed",
+            success=published,
+            job_id=job_id,
+            blocks=len(token.keys),
+            consumer_count=len(consumers),
+        )
+
     def _process_finished_jobs(self) -> None:
         """Publish completed SSD reads and pin them for shared consumers."""
         for tier in self.secondary_tiers:
@@ -828,34 +895,75 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                         self._promotion_key_jobs.pop(key, None)
                 self._release_reserved_keys(token.keys)
                 consumers = tuple(token.consumers)
+                if token.source_slot_offer is not None:
+                    status = token.tier.source_slot_exchange_status(job_id)
+                    self.primary_tier.complete_read(
+                        token.source_slot_offer.victim_keys,
+                        metadata.req_context,
+                    )
+                    published = bool(completed_job.success and consumers)
+                    reserve = None
+                    if published:
+                        reserve = self.primary_tier.reserve_promotion_exact(
+                            token.keys,
+                            metadata.req_context,
+                            token.source_slot_offer,
+                        )
+                        published = reserve is not None
+                    actual_evicted = (
+                        len(reserve.evicted_keys) if reserve is not None else 0
+                    )
+                    if not published:
+                        token.tier.rollback_source_slot_exchange(job_id)
+                        failure_code = (
+                            str(status["failure_code"])
+                            if not completed_job.success
+                            else "no_consumers"
+                            if not consumers
+                            else "cpu_reserve_failed"
+                        )
+                        self._record_source_slot_exchange(
+                            token,
+                            actual_evicted_blocks=actual_evicted,
+                            success=False,
+                            failure_code=failure_code,
+                        )
+                        for consumer_id in consumers:
+                            plan = self._promotion_plans.get(consumer_id)
+                            if plan is not None:
+                                plan.job_ids.discard(job_id)
+                                self._fail_promotion_plan(
+                                    consumer_id,
+                                    "ssd_exchange_failed"
+                                    if not completed_job.success
+                                    else "cpu_allocation_unavailable",
+                                )
+                        continue
+                    token.tier.complete_source_slot_exchange(
+                        job_id,
+                        reserve.store_spec.block_ids,
+                    )
+                    self.primary_tier.complete_write(
+                        token.keys,
+                        metadata.req_context,
+                        True,
+                    )
+                    self._record_source_slot_exchange(
+                        token,
+                        actual_evicted_blocks=actual_evicted,
+                        success=True,
+                        failure_code="",
+                    )
+                    self._finish_promotion_consumers(
+                        job_id, token, consumers, True
+                    )
+                    continue
                 published = bool(completed_job.success and consumers)
                 self.primary_tier.complete_write(
                     metadata.keys, metadata.req_context, published
                 )
-                for req_id in consumers:
-                    plan = self._promotion_plans.get(req_id)
-                    if plan is None or job_id not in plan.job_ids:
-                        continue
-                    plan.job_ids.discard(job_id)
-                    plan.last_progress_ns = time.monotonic_ns()
-                    if not published:
-                        self._fail_promotion_plan(req_id, "ssd_load_failed")
-                        continue
-                    ready = [
-                        key for key in token.keys
-                        if key in plan.prefix_keys and key not in plan.pinned_keys
-                    ]
-                    if ready:
-                        self.primary_tier.prepare_read(ready, plan.req_context)
-                        plan.pinned_keys.update(ready)
-                        plan.pending_keys.difference_update(ready)
-                        plan.ready_source_jobs.update(
-                            {key: (job_id, token.flight_generation) for key in ready}
-                        )
-                self._saver_metrics.record(
-                    "promotion_flight_completed", success=published,
-                    job_id=job_id, blocks=len(token.keys),
-                    consumer_count=len(consumers),
+                self._finish_promotion_consumers(
+                    job_id, token, consumers, published
                 )
 
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> bool | None:
@@ -1278,6 +1386,124 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 absent.add(key)
         return ready, missing, dependencies, pending, absent
 
+    def _record_source_slot_exchange(
+        self,
+        token: _PromotionJobToken,
+        *,
+        actual_evicted_blocks: int,
+        success: bool,
+        failure_code: str,
+    ) -> None:
+        offer = token.source_slot_offer
+        if offer is None:
+            return
+        self._saver_metrics.record(
+            "promotion_source_slot_exchange",
+            request_id=token.req_id,
+            required_evictions=offer.required_victims,
+            initial_safe_blocks=offer.initial_safe_blocks,
+            exchange_blocks=token.exchange_blocks,
+            incoming_ssd_blocks=len(token.keys),
+            actual_evicted_blocks=actual_evicted_blocks,
+            read_bytes=len(token.keys) * self._backing_block_bytes,
+            rewrite_bytes=token.exchange_blocks * self._backing_block_bytes,
+            success=success,
+            failure_code=failure_code,
+        )
+
+    def _start_source_slot_exchange(
+        self,
+        scan: _PromotionScan,
+        *,
+        prefix_keys: set[OffloadKey],
+        ready_keys: list[OffloadKey],
+        load_keys: list[OffloadKey],
+        missing_by_tier: dict[Any, list[OffloadKey]],
+        dependencies: dict[int, list[OffloadKey]],
+        offer: PromotionSourceSlotOffer,
+        now_ns: int,
+    ) -> None:
+        req_id = scan.req_context.req_id
+        plan = _PromotionPlan(
+            req_context=scan.req_context,
+            prefix_keys=prefix_keys,
+            pinned_keys=set(ready_keys),
+            pending_keys=set(load_keys),
+            secondary_keys=set(load_keys),
+            logical_position_by_key=self._logical_position_by_key(
+                scan.keys, scan.logical_position_base
+            ),
+            allocated_keys=(),
+            last_progress_ns=now_ns,
+        )
+        self._promotion_plans[req_id] = plan
+        self._hold_reserved_keys(prefix_keys)
+        for dependency_id in dependencies:
+            dependency = self._promotion_job_tokens.get(dependency_id)
+            if dependency is None:
+                self._fail_promotion_plan(req_id, "shared_flight_lost")
+                return
+            dependency.consumers.add(req_id)
+            plan.job_ids.add(dependency_id)
+
+        tier, tier_keys = next(iter(missing_by_tier.items()))
+        victim_spec = self.primary_tier.prepare_read(
+            offer.victim_keys,
+            scan.req_context,
+        )
+        job_id = self._next_job_id()
+        metadata = JobMetadata(
+            job_id=job_id,
+            keys=tier_keys,
+            block_ids=np.asarray([], dtype=np.int64),
+            is_promotion=True,
+            req_context=scan.req_context,
+        )
+        token = _PromotionJobToken(
+            req_id=req_id,
+            keys=tuple(tier_keys),
+            tier=tier,
+            consumers={req_id},
+            flight_generation=self._next_flight_generation(),
+            source_slot_offer=offer,
+        )
+        self._transfer_jobs[job_id] = metadata
+        self._promotion_job_tokens[job_id] = token
+        plan.job_ids.add(job_id)
+        self._hold_reserved_keys(token.keys)
+        for key in tier_keys:
+            self._promotion_key_jobs[key] = job_id
+        try:
+            token.exchange_blocks = tier.submit_source_slot_exchange(
+                metadata,
+                offer.victim_keys,
+                victim_spec.block_ids,
+            )
+        except Exception:
+            self._transfer_jobs.pop(job_id, None)
+            self._promotion_job_tokens.pop(job_id, None)
+            plan.job_ids.discard(job_id)
+            self._release_reserved_keys(token.keys)
+            for key in tier_keys:
+                self._promotion_key_jobs.pop(key, None)
+            self.primary_tier.complete_read(offer.victim_keys, scan.req_context)
+            self._record_source_slot_exchange(
+                token,
+                actual_evicted_blocks=0,
+                success=False,
+                failure_code="submission_failed",
+            )
+            self._fail_promotion_plan(req_id, "ssd_exchange_submit_failed")
+            raise
+        self._saver_metrics.record(
+            "promotion_plan_reserved",
+            success=True,
+            request_id=req_id,
+            prefix_blocks=len(prefix_keys),
+            fresh_physical_blocks=len(tier_keys),
+            coalesced_blocks=sum(len(keys) for keys in dependencies.values()),
+        )
+
     def _reserve_scan(self, scan: _PromotionScan, now_ns: int | None = None) -> bool:
         now_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
         req_id = scan.req_context.req_id
@@ -1345,6 +1571,23 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 else self.primary_tier.prepare_write(missing_keys, scan.req_context)
             )
         if missing_keys and reserve is None:
+            offer = (
+                self.primary_tier.pop_promotion_source_slot_offer()
+                if isinstance(self.primary_tier, SAVERPrimaryTierOffloadingManager)
+                else None
+            )
+            if offer is not None and len(missing_by_tier) == 1:
+                self._start_source_slot_exchange(
+                    scan,
+                    prefix_keys=prefix_keys,
+                    ready_keys=ready_keys,
+                    load_keys=load_keys,
+                    missing_by_tier=missing_by_tier,
+                    dependencies=dependencies,
+                    offer=offer,
+                    now_ns=now_ns,
+                )
+                return True
             if ready_keys:
                 self.primary_tier.complete_read(ready_keys, scan.req_context)
             self._mark_promotion_bypass(req_id, "cpu_allocation_unavailable")
@@ -1573,14 +1816,15 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             )
 
         if committed:
-            self.secondary_tiers[0].touch(committed, req_context)
-            self._saver_metrics.record(
-                "ssd_recency_committed",
-                success=True,
-                request_id=req_context.req_id,
-                blocks=len(committed),
-                logical_blocks=len(committed) // expected_groups,
-            )
+            applied = self.secondary_tiers[0].touch(committed, req_context)
+            if applied:
+                self._saver_metrics.record(
+                    "ssd_recency_committed",
+                    success=True,
+                    request_id=req_context.req_id,
+                    blocks=applied,
+                    logical_blocks=applied // expected_groups,
+                )
 
     def complete_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -1849,9 +2093,15 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                     for key in token.keys:
                         if self._promotion_key_jobs.get(key) == job_id:
                             self._promotion_key_jobs.pop(key, None)
-                self.primary_tier.complete_write(
-                    metadata.keys, metadata.req_context, False
-                )
+                    if token.source_slot_offer is not None:
+                        self.primary_tier.complete_read(
+                            token.source_slot_offer.victim_keys,
+                            metadata.req_context,
+                        )
+                    else:
+                        self.primary_tier.complete_write(
+                            metadata.keys, metadata.req_context, False
+                        )
             else:
                 self.primary_tier.complete_read(metadata.keys, metadata.req_context)
             self._transfer_jobs.pop(job_id, None)

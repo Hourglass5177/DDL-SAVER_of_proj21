@@ -290,7 +290,7 @@ def test_interleaved_cpu_eviction_closes_earlier_request_generation(
     assert manager._policy._pending_eviction_generation is None
 
 
-def test_failed_promotion_reserve_records_exchange_shadow() -> None:
+def test_failed_promotion_reserve_exposes_exact_source_slot_offer() -> None:
     manager = _manager(policy_mode="lru")
     residents = [_key(index) for index in range(CAPACITY)]
     _insert(manager, residents)
@@ -302,26 +302,13 @@ def test_failed_promotion_reserve_records_exchange_shadow() -> None:
     )
 
     assert result is None
-    assert _promotion_exchange_events(manager) == [
-        {
-            "request_id": "promotion-owner",
-            "failure_class": "backing_shortage",
-            "required_evictions": 2,
-            "eligible_eviction_blocks": CAPACITY,
-            "safe_candidate_blocks": 1,
-            "unsafe_shortfall_blocks": 1,
-            "global_safe_eligible_blocks": 1,
-            "ssd_backed_safe_candidate_blocks": 1,
-            "global_ssd_backed_safe_eligible_blocks": 1,
-            "droppable_safe_candidate_blocks": 0,
-            "global_droppable_safe_eligible_blocks": 0,
-            "retry_exhausted_safe_candidate_blocks": 0,
-            "global_retry_exhausted_safe_eligible_blocks": 0,
-            "exchangeable_complete_blocks": 1,
-            "global_exchangeable_complete_blocks": CAPACITY - 1,
-            "success": True,
-        }
-    ]
+    offer = manager.pop_promotion_source_slot_offer()
+    assert offer is not None
+    assert offer.victim_keys == tuple(residents[:2])
+    assert offer.exchange_keys == (residents[1],)
+    assert offer.initial_safe_blocks == 1
+    assert manager.pop_promotion_source_slot_offer() is None
+    assert _promotion_exchange_events(manager) == []
 
 
 def test_promotion_reserve_uses_global_ssd_backed_victims() -> None:

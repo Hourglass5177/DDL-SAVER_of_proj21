@@ -10,6 +10,7 @@ from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
 
 from src.integration.vllm.offloading.io_executor import DualPriorityBlockExecutor
 from src.integration.vllm.offloading.policy import (
+    PromotionSourceSlotOffer,
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
 )
@@ -277,6 +278,49 @@ def test_promotion_eviction_scans_global_ssd_backed_lru_and_filters() -> None:
     }
     assert policy.pop_promotion_eviction_action() is None
     assert policy.pop_eviction_shortfall() is None
+
+
+@pytest.mark.parametrize("change", ("ref", "order"))
+def test_promotion_shortfall_offer_is_exact_one_shot_and_invalidates(
+    change: str,
+) -> None:
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    policy = SAVERAdvisoryCachePolicy(4, coordinator)
+    droppable, unsafe, backed_a, backed_b = [_key(116 + index) for index in range(4)]
+    for index, key in enumerate((droppable, unsafe, backed_a, backed_b)):
+        policy.insert(key, _block(index))
+    coordinator.request_urgent_backing((unsafe,))
+    coordinator.mark_ssd_result(backed_a, success=True)
+    coordinator.mark_ssd_result(backed_b, success=True)
+    policy.stage_eviction_once("offer", promotion=True)
+
+    assert policy.evict(3, set()) is None
+    offer = policy.pop_promotion_source_slot_offer()
+
+    assert offer == PromotionSourceSlotOffer(
+        victim_keys=(droppable, unsafe, backed_a),
+        exchange_keys=(droppable, unsafe),
+        initial_safe_blocks=2,
+    )
+    assert policy.pop_promotion_source_slot_offer() is None
+    if change == "ref":
+        policy.blocks[droppable].ref_cnt = 1
+    else:
+        policy.touch((droppable,))
+    policy.stage_eviction_once("exact", offer, promotion=True)
+    assert policy.evict(3, set()) is None
+    assert tuple(policy.blocks) == (droppable, unsafe, backed_a, backed_b) if change == "ref" else (
+        unsafe,
+        backed_a,
+        backed_b,
+        droppable,
+    )
+    assert policy.pop_promotion_source_slot_offer() is None
 
 
 def test_nonpromotion_eviction_does_not_scan_global_ssd_backed_blocks() -> None:

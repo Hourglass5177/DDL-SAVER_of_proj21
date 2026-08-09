@@ -62,6 +62,19 @@ class PolicySnapshot:
     ssd_resident: bool
 
 
+@dataclass(frozen=True)
+class PromotionSourceSlotOffer:
+    """One exact LRU victim set offered after promotion backing shortfall."""
+
+    victim_keys: tuple[OffloadKey, ...]
+    exchange_keys: tuple[OffloadKey, ...]
+    initial_safe_blocks: int
+
+    @property
+    def required_victims(self) -> int:
+        return len(self.victim_keys)
+
+
 @dataclass
 class _SignalState:
     token_start: int = 0
@@ -805,16 +818,19 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             block_tokens=16, policy_mode="chain"
         )
         self.cache_capacity = int(cache_capacity)
-        self._pending_tier_exchange_plan: TierExchangePlan | None = None
+        self._pending_tier_exchange_plan: (
+            TierExchangePlan | PromotionSourceSlotOffer | None
+        ) = None
         self._pending_eviction_generation: int | None = None
         self._pending_promotion_eviction = False
         self._eviction_shortfall: dict[str, int | str] | None = None
         self._promotion_eviction_action: dict[str, int] | None = None
+        self._promotion_source_slot_offer: PromotionSourceSlotOffer | None = None
 
     def stage_eviction_once(
         self,
         req_id: str,
-        plan: TierExchangePlan | None = None,
+        plan: TierExchangePlan | PromotionSourceSlotOffer | None = None,
         *,
         promotion: bool = False,
     ) -> None:
@@ -838,6 +854,40 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
         summary = self._promotion_eviction_action
         self._promotion_eviction_action = None
         return summary
+
+    def pop_promotion_source_slot_offer(
+        self,
+    ) -> PromotionSourceSlotOffer | None:
+        offer = self._promotion_source_slot_offer
+        self._promotion_source_slot_offer = None
+        return offer
+
+    def _build_promotion_source_slot_offer(
+        self,
+        candidates: list[tuple[OffloadKey, BlockStatus]],
+        safe: list[tuple[OffloadKey, BlockStatus]],
+    ) -> PromotionSourceSlotOffer | None:
+        victim_keys = tuple(key for key, block in candidates if block.is_ready)
+        if len(victim_keys) != len(candidates):
+            return None
+        victim_set = set(victim_keys)
+        exchange: list[OffloadKey] = []
+        visited: set[OffloadKey] = set()
+        for key in victim_keys:
+            if key in visited or self.coordinator.ssd_is_ready(key):
+                continue
+            complete = self.coordinator.complete_content_keys(key)
+            if complete is None or any(item not in victim_set for item in complete):
+                return None
+            visited.update(complete)
+            exchange.extend(
+                item for item in complete if not self.coordinator.ssd_is_ready(item)
+            )
+        return PromotionSourceSlotOffer(
+            victim_keys=victim_keys,
+            exchange_keys=tuple(exchange),
+            initial_safe_blocks=len(safe),
+        )
 
     def _capture_eviction_shortfall(
         self,
@@ -940,6 +990,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
     ) -> list[tuple[OffloadKey, BlockStatus]] | None:
         self._eviction_shortfall = None
         self._promotion_eviction_action = None
+        self._promotion_source_slot_offer = None
         exact_plan = self._pending_tier_exchange_plan
         generation = self._pending_eviction_generation
         promotion = self._pending_promotion_eviction
@@ -962,7 +1013,17 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
             for key, block in physical_window
             if block.ref_cnt == 0 and key not in protected
         ]
-        if exact_plan is not None:
+        if isinstance(exact_plan, PromotionSourceSlotOffer):
+            selected = list(exact_plan.victim_keys)
+            current = [
+                key
+                for key, block in self.blocks.items()
+                if block.ref_cnt == 0 and key not in protected
+            ][:n]
+            if exact_plan.required_victims != n or current != selected:
+                self._capture_eviction_shortfall(n, protected)
+                return None
+        elif exact_plan is not None:
             selected = list(exact_plan.victim_keys)
             candidate_keys = {key for key, _block in window_candidates}
             if (
@@ -1026,6 +1087,13 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
                             candidates,
                             safe,
                         )
+                        if promotion and self.coordinator.policy_mode == "lru":
+                            self._promotion_source_slot_offer = (
+                                self._build_promotion_source_slot_offer(
+                                    candidates,
+                                    safe,
+                                )
+                            )
                         return None
                     self._promotion_eviction_action = {
                         "required_evictions": n,
@@ -1063,6 +1131,7 @@ class SAVERAdvisoryCachePolicy(CachePolicy):
 __all__ = [
     "PolicySignals",
     "PolicySnapshot",
+    "PromotionSourceSlotOffer",
     "SAVERAdvisoryCachePolicy",
     "SAVERDecision",
     "SAVERPolicyCoordinator",

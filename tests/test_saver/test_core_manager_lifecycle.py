@@ -21,6 +21,7 @@ from src.integration.vllm.offloading.manager import (
 )
 from src.integration.vllm.offloading.metrics import _completed_external_loads
 from src.integration.vllm.offloading.policy import SAVERDecision, Tier
+from src.integration.vllm.offloading.policy import PromotionSourceSlotOffer
 from src.runtime.adaptive_metrics import build_native_physical_prefix_reuse
 
 
@@ -61,6 +62,8 @@ class _Primary:
         self.pins = defaultdict(int)
         self.prepare_write_calls = []
         self.touch_calls = []
+        self.exact_reserve_success = True
+        self.exact_reserve_calls = []
 
     def lookup(self, key, _context):
         return self.state.get(key, False)
@@ -82,6 +85,21 @@ class _Primary:
                 self.state[key] = True
             else:
                 self.state.pop(key, None)
+
+    def reserve_promotion_exact(self, keys, context, offer):
+        keys = list(keys)
+        self.exact_reserve_calls.append((keys, context.req_id, offer))
+        if not self.exact_reserve_success:
+            return None
+        for key in offer.victim_keys:
+            self.state.pop(key, None)
+        for key in keys:
+            self.state[key] = None
+        return PrepareStoreOutput(
+            keys_to_store=keys,
+            store_spec=CPULoadStoreSpec(np.arange(200, 200 + len(keys))),
+            evicted_keys=list(offer.victim_keys),
+        )
 
     complete_store = complete_write
 
@@ -117,6 +135,11 @@ class _Secondary:
         self.finished = []
         self.canceled = []
         self.touch_calls = []
+        self.source_exchange_submissions = []
+        self.source_exchange_completed = []
+        self.source_exchange_rollbacks = []
+        self.source_exchange_success = True
+        self.source_exchange_failure_code = ""
 
     def lookup(self, key, _context):
         return key in self.resident
@@ -125,6 +148,25 @@ class _Secondary:
 
     def submit_load(self, metadata):
         self.jobs.append(metadata)
+
+    def submit_source_slot_exchange(self, metadata, victim_keys, victim_block_ids):
+        self.jobs.append(metadata)
+        self.source_exchange_submissions.append(
+            (metadata, tuple(victim_keys), tuple(victim_block_ids))
+        )
+        return len(tuple(victim_keys))
+
+    def source_slot_exchange_status(self, _job_id):
+        return {
+            "success": self.source_exchange_success,
+            "failure_code": self.source_exchange_failure_code,
+        }
+
+    def complete_source_slot_exchange(self, job_id, block_ids):
+        self.source_exchange_completed.append((job_id, tuple(block_ids)))
+
+    def rollback_source_slot_exchange(self, job_id):
+        self.source_exchange_rollbacks.append(job_id)
 
     def get_finished_jobs(self):
         result, self.finished = self.finished, []
@@ -138,7 +180,9 @@ class _Secondary:
         self.canceled.append(job_id)
 
     def touch(self, keys, context):
-        self.touch_calls.append((list(keys), context.req_id))
+        applied = [key for key in keys if key in self.resident]
+        self.touch_calls.append((applied, context.req_id))
+        return len(applied)
 
     def stats(self):
         return {
@@ -498,6 +542,109 @@ def test_cancel_one_shared_consumer_keeps_flight_for_other():
     _assert_empty(manager)
 
 
+def _start_exchange(manager, tier, request_id, incoming, victims):
+    context = ReqContext(request_id)
+    offer = PromotionSourceSlotOffer(
+        victim_keys=tuple(victims),
+        exchange_keys=tuple(victims),
+        initial_safe_blocks=0,
+    )
+    manager._start_source_slot_exchange(
+        _scan(request_id, incoming),
+        prefix_keys=set(incoming),
+        ready_keys=[],
+        load_keys=list(incoming),
+        missing_by_tier={tier: list(incoming)},
+        dependencies={},
+        offer=offer,
+        now_ns=100,
+    )
+    return context, offer
+
+
+def test_source_slot_exchange_shared_cancel_keeps_flight_and_exact_publish():
+    incoming = [_key(90, group) for group in (0, 1)]
+    victims = [_key(91, group) for group in (0, 1)]
+    primary, tier = _Primary(4), _Secondary(incoming)
+    primary.state.update({key: True for key in victims})
+    manager = _manager(primary, tier)
+    producer, offer = _start_exchange(
+        manager,
+        tier,
+        "exchange-producer",
+        incoming,
+        victims,
+    )
+
+    assert manager._reserve_scan(_scan("exchange-consumer", incoming))
+    manager._release_promotion_plan(producer.req_id, "request_finished")
+    token = next(iter(manager._promotion_job_tokens.values()))
+    assert token.consumers == {"exchange-consumer"}
+    assert tier.canceled == []
+    tier.finish(True)
+    manager._process_finished_jobs()
+
+    assert primary.exact_reserve_calls == [
+        (incoming, producer.req_id, offer)
+    ]
+    assert all(primary.pins[key] == 0 for key in victims)
+    assert all(primary.state[key] is True for key in incoming)
+    assert len(tier.source_exchange_completed) == 1
+    assert tier.source_exchange_rollbacks == []
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "promotion_source_slot_exchange"
+    )
+    assert event == {
+        "request_id": producer.req_id,
+        "required_evictions": 2,
+        "initial_safe_blocks": 0,
+        "exchange_blocks": 2,
+        "incoming_ssd_blocks": 2,
+        "actual_evicted_blocks": 2,
+        "read_bytes": 20,
+        "rewrite_bytes": 20,
+        "success": True,
+        "failure_code": "",
+    }
+    manager._release_promotion_plan("exchange-consumer", "gpu_load_prepared")
+    _assert_empty(manager)
+
+
+def test_source_slot_exchange_cpu_reserve_failure_restores_ssd_sources():
+    incoming = [_key(92, group) for group in (0, 1)]
+    victims = [_key(93, group) for group in (0, 1)]
+    primary, tier = _Primary(4), _Secondary(incoming)
+    primary.state.update({key: True for key in victims})
+    primary.exact_reserve_success = False
+    manager = _manager(primary, tier)
+    context, _offer = _start_exchange(
+        manager,
+        tier,
+        "exchange-rollback",
+        incoming,
+        victims,
+    )
+
+    tier.finish(True)
+    manager._process_finished_jobs()
+
+    assert all(primary.pins[key] == 0 for key in victims)
+    assert tier.source_exchange_completed == []
+    assert tier.source_exchange_rollbacks == [tier.jobs[0].job_id]
+    assert context.req_id in manager._promotion_bypass
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "promotion_source_slot_exchange"
+    )
+    assert event["success"] is False
+    assert event["failure_code"] == "cpu_reserve_failed"
+    assert event["actual_evicted_blocks"] == 0
+    _assert_empty(manager)
+
+
 def test_completed_gpu_load_records_cpu_and_ssd_physical_sources(monkeypatch):
     cpu_keys = [_key(7, group) for group in (0, 1)]
     ssd_keys = [_key(8, group) for group in (0, 1)]
@@ -556,7 +703,7 @@ def test_completed_gpu_load_commits_only_full_ssd_groups_deep_to_shallow(
         cpu[1],
         shallow[0],
     ]
-    primary, tier = _Primary(len(keys)), _Secondary([*shallow, *deep, *incomplete])
+    primary, tier = _Primary(len(keys)), _Secondary([*deep, *incomplete])
     manager = _manager(primary, tier)
     context = ReqContext("recency-owner")
     positions = {
@@ -601,7 +748,7 @@ def test_completed_gpu_load_commits_only_full_ssd_groups_deep_to_shallow(
     manager.complete_load(keys, context)
 
     assert tier.touch_calls == [
-        ([deep[0], deep[1], shallow[0], shallow[1]], context.req_id)
+        ([deep[0], deep[1]], context.req_id)
     ]
     event = next(
         fields
@@ -611,8 +758,8 @@ def test_completed_gpu_load_commits_only_full_ssd_groups_deep_to_shallow(
     assert event == {
         "success": True,
         "request_id": context.req_id,
-        "blocks": 4,
-        "logical_blocks": 2,
+        "blocks": 2,
+        "logical_blocks": 1,
     }
 
 
