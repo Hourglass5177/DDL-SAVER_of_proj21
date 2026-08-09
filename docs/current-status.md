@@ -211,22 +211,33 @@ token LCP与reducer无错误。剩余问题是跨barrier语义选择，不是再
 chain在oldest-64排序前直接返回`None`。因此`c4b6ef0`只证明LRU动作，不能证伪chain。另一个真实但未由
 当前raw直接归因的问题是CPU+SSD→SSD demotion未提交SSD-only recency；本轮不与首要接线修复混合。
 
+`afa29ff`的首次chain Fast工件为
+`/root/autodl-tmp/chain-source-slot-capacity-960-afa29ff/chain`。60/60，request/token throughput为
+2.678908 RPS/3,686.177 tok/s，较`c4b6ef0`均高0.1819%；但`recall/rerecall`只有6,320/7,168，
+总score 13,488，低于`c4b6ef0`的15,200。8次`n<=64` source exchange均exact成功；唯一fallback发生在
+target 0059：需要80块时chain按预期回到全局LRU候选，但旧mode条件既不构造exact offer也不执行exchange。
+raw已证明该点有39块SSD-backed和41块完整exchangeable victim，恰好可满足80块；实际cached=0，导致
+output qualification无效。这是明确的n>64 LRU-fallback数据面接线错误，不是策略结论。
+
+本次raw没有shutdown `chain_survival_summary`：native runner的SIGTERM路径没有可靠调用manager shutdown；
+GPU APC hook为0则是当前显式native LRU配置的预期。主指标已经失败，本冲刺不为累计策略遥测增加热路径
+事件或重构shutdown；后续不声称该run的takeover/Ghost累计闭合，只按物理exchange、load、score和输出
+判定。修复0059即使恢复完整1,280 tokens，总分上界也只有14,768，仍比`c4b6ef0`少432、比60%少3,664。
+
 ## 下一步
 
-1. 当前唯一性能冲刺为`chain-compatible-exact-source-slot-exchange.v1`。固定点和资源完整继承上述
-   `c4b6ef0`命令，只把公开policy从`lru`改为`chain`；模型、FP8/Triton、trace、3 RPS、GPU 160、
-   CPU 233,570,304 bytes、SSD 272,512,128 bytes和`max-model-len=2048`不变。LRU继承`c4b6ef0`，不重跑。
-2. promotion且`n<=64`时，先在oldest-64完整group上运行现有chain rank，再按exact selected集合分类：
-   SSD-backed victim直接逐出，任一非SSD-resident victim都进入现有source-slot exchange。evidence gate
-   回退时保持同窗口hard LRU；异步完成后只在selected仍完整、ref0、非protected且仍属合法窗口时exact
-   apply并关闭Ghost。`n>64`和LRU路径保持不变。
-3. 本地只跑chain核心、policy、manager lifecycle和exchange聚焦测试、受影响模块compileall及
-   `git diff --check`；独立审计通过后提交，并用临时bundle同步云端。GitLab当前502/504时不连续重试。
-4. 云端只运行一次chain。主指标必须达到`recall+rerecall >= 18,432/30,720 tokens`且严格高于
-   `c4b6ef0`；两个评分phase不得退化、至少一个严格提升。60/60、physical/tier/output qualification有效，
-   target 0059保持真实复用和同边界输出一致；request/token throughput均不得低于`c4b6ef0`的95%。
-5. 必须报告chain fallback/takeover、selected→applied Ghost closure、backing-aware与source exchange动作。
-   只有本轮通过后，才单独审查SSD-only demotion recency；不预先混入duplicate-first或Stage R/S动作。
+1. 只修一次`n>64`同义接线：保持全局eligible LRU前n选择，不开放会跳过它们的SSD-ready scan；只让
+   chain复用现有exact source-slot offer。异步apply按当时全局eligible LRU前n顺序复验，`n<=64`的chain
+   window、LRU路径、payload、allocator和ref count不变。成功offer不得先做无用的全resident shortfall扫描。
+2. 精确撤回本轮已证明原生SIGTERM不可达的shutdown summary补丁和专用测试；不改shutdown体系，也不新增
+   逐decision遥测。shared-flight generation和expected KV groups>1的mixed SSD residency是Candidate前
+   问题；若本组合No-Go，不为这个候选扩写状态机。
+3. 本地聚焦测试、独立审计、compileall和diff-check通过后提交，用临时bundle同步云端；GitLab故障时不
+   连续重试。随后只按原命令重跑一次chain，LRU与`afa29ff`均只读继承。
+4. 修后必须60/60、0059真实完成80块exchange/SSD→GPU load、同边界输出一致且fallback=0。按既定主门槛
+   仍要求score至少18,432并严格高于15,200、两个评分phase不退化、吞吐不低于`c4b6ef0`的95%。
+5. 若0059闭合后总分仍低于15,200或18,432，且无新同义实现错误，立即将该组合No-Go；不再审查demotion
+   recency、不调参数、不追加run。
 
 ## 停止条件
 
