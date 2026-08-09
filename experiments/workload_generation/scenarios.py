@@ -197,13 +197,18 @@ def build_tier_growing_point() -> WorkloadPointSpec:
         phase="cpu-spill",
     )
     append_pair(
+        gpu_sessions,
+        turns=range(6, 7),
+        phase="cpu-recall",
+    )
+    append_pair(
         ssd_sessions,
         turns=range(1, 7),
         phase="ssd-spill",
     )
     append_pair(
         gpu_sessions,
-        turns=range(6, 10),
+        turns=range(7, 10),
         phase="recall",
     )
     tier_capacity = TierCapacitySpec(
@@ -213,6 +218,7 @@ def build_tier_growing_point() -> WorkloadPointSpec:
         expected_zone_by_phase=(
             ("gpu-fit", "gpu"),
             ("cpu-spill", "cpu"),
+            ("cpu-recall", "cpu"),
             ("ssd-spill", "ssd"),
             ("recall", "ssd"),
         ),
@@ -226,12 +232,12 @@ def build_tier_growing_point() -> WorkloadPointSpec:
         "Growing pairs cross explicit nominal GPU, CPU, and SSD pressure zones.",
         capacity_blocks=576,
         tier_capacity=tier_capacity,
-        score_phases=("recall",),
+        score_phases=("cpu-recall", "recall"),
         output_probe=True,
         output_probe_request_id=(
             "tier-growing-recall-tier-gpu-b-turn-09"
         ),
-        output_probe_expected_source="any_external",
+        output_probe_expected_source="any_reused",
     )
 
 

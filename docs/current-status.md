@@ -17,9 +17,9 @@
 - 通用测量修复保留：动态真实source输出target、实际physical/logical页字节geometry、现有工件capacity
   assessor；isolation核对真实来源、成功状态和相同token边界。
 
-## 共同原生基线
+## 已闭合FP8容量基线
 
-后续三级策略的共同baseline为修复后FP8 LRU，工件
+已闭合的平坦容量baseline为修复后FP8 LRU，工件
 `/root/autodl-tmp/fp8-dma-fix-fast-98b8ece/lru`。BF16 identity继续只读继承。两者使用同Qwen3-4B、
 同trace、60请求、3 RPS、GPU blocks 160和相同CPU/SSD字节预算，均60/60。
 
@@ -36,7 +36,8 @@
 
 request 0025真实完成100块/121,651,200 bytes的SSD load和GPU load，来源为`ssd_promotion`，1,600-token
 boundary输出与同server GPU reference一致。压缩资格通过并作为后续策略共同数据面；静态逻辑容量上界
-576→966约1.677倍属于压缩收益，不冒充迁移策略收益。
+576→966约1.677倍属于压缩收益，不冒充迁移策略收益。该60请求点只有1,600-token平坦root，既没有
+parent growth，也没有强制tier pressure；它不再作为下一轮三级策略的正式workload authority。
 
 ## 最近结构候选结论
 
@@ -71,24 +72,37 @@ touch/ref或参数扫描挽救。Stage T活跃实现、CLI、summary、owner补�
 
 ## 当前唯一任务
 
-先把Stage T退役提交同步到云端并撤销云端site-packages中仅为Stage T增加的owner hook。随后按比赛目标
-重做三级结构审查：以高压力、低资源、长对话中的有效上下文扩展为主指标，直接追踪活跃workload里
-GPU eviction、CPU backing、SSD promotion、shared flight和重复驻留的真实时序。下一候选必须区别于
-阶段M/O/P/Q/R/S/T，并在改代码前由raw证明有非零完整组动作及其预期净收益。
+Stage T退役已提交、推送并同步云端，site-packages中的专用owner hook也已撤销。比赛/workload独立审查
+确认旧60请求点不能代表长对话或三级增长。`tier-growing-recall`现保持48请求和42条parent edge，把A/B
+turn-06单列为GPU+CPU边界上的`cpu-recall`，再经E/F压力后以turn-07..09形成SSD-zone `recall`；评分
+phase为两次recall，output probe允许GPU/CPU/SSD任一真实复用来源。固定点评分不再让过时冻结SLO否决
+容量收益，改为物理连续prefix优先、request/token throughput均至少保留LRU的95%；延迟和资源继续报告。
+
+下一候选为`physical-completion-committed-ssd-recency.v1`。当前SSD在catalog probe、promotion重分类和
+load submit尚未形成物理命中时反复更新LRU，最后一次还遍历无逻辑顺序的set；SSD victim却直接消费
+这个逐key顺序。候选让probe/submit成为纯查询，只有完整payload真实完成GPU load后才按logical position
+从深到浅一次提交SSD recency，使浅prefix最后成为MRU。它不改容量、I/O、GPU/CPU allocator、ref count、
+副本所有权或SSD payload，也不恢复阶段H的全局position victim rank。
+
+先在新语义`tier-growing-recall`上只运行一次FP8 LRU，建立160/192/224 logical-block正式baseline并检查
+实际SSD promotion及其后reservation密度；若动作密度为零，不实现候选。CPU/SSD字节预算固定为
+233,570,304/272,512,128 bytes，GPU 160 blocks，Qwen3-4B、3 RPS、FP8/Triton和其余配置同候选。
 
 ## 下一步
 
-1. 完成本地退役检查点、云端同步和已安装vLLM owner hook反向清理。
-2. 独立审查比赛要求与活跃workload/measurement，确认固定点没有用标签、总命中或失败请求掩盖语义。
-3. 静态审查GPU→CPU→SSD数据流与时间线，选择一个当前最大结构瓶颈；写明固定点、baseline、主指标、
-   最小值得继续的收益和停止条件后再实现。
-4. 聚焦正确性通过后只运行一次原生Fast；明显无收益立即退役，不追加矩阵。
+1. 提交并同步上述benchmark语义修复，云端物化新的canonical tier-growing bundle。
+2. 运行唯一FP8 LRU baseline；必须48/48、真实160/192/224 geometry、output/physical/tier资格有效。
+3. baseline若有真实SSD promotion且之后存在SSD replacement，才实现completion-committed recency及聚焦测试。
+4. 唯一candidate Fast要求两次score phase连续prefix总和严格高于baseline、每个score phase不低于
+   baseline 0.25 pp、request/token throughput均不低于baseline 95%、fallback不增，输出和物理来源有效。
+5. Fast转正后才讨论长于8K的正式有效上下文边界；当前1,600-token点和tier-growing都不能冒充8K证据。
 
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
 - 不再运行BF16↔FP8或其它dtype/codec压缩实验；策略A/B固定相同FP8页和geometry。
 - 不复制scheduler/allocator，不直接修改GPU/CPU ref count；vLLM继续拥有allocator和物理槽生命周期。
-- 新候选若raw没有真实非零完整组动作，或不能闭合完整payload GPU load及同boundary输出，立即停止。
+- baseline若没有真实SSD promotion或promotion后没有replacement，不实现recency候选；不为它换rate/seed/容量。
+- candidate若没有真实非零完整组recency commit，或不能闭合完整payload GPU load及同boundary输出，立即停止。
 - 原生Fast若有效上下文/prefix没有超过预写最小收益，或吞吐超过预写容忍范围，按实No-Go；只允许
   同义实现错误修一次，不追加rate、seed、capacity或参数矩阵。

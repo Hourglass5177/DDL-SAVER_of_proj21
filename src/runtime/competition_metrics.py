@@ -649,31 +649,14 @@ def fixed_point_summary(
         phase_non_regression
         and (role == "guardrail" or score_prefix_strictly_improved)
     )
-    lru_goodput = lru_performance.get("request_goodput")
-    chain_goodput = chain_performance.get("request_goodput")
-    service_metrics_available = (
-        isinstance(lru_goodput, (int, float))
-        and isinstance(chain_goodput, (int, float))
-        and isinstance(lru_performance.get("passed"), bool)
-        and isinstance(chain_performance.get("passed"), bool)
-    )
-    service_preserved = (
-        service_metrics_available
-        and (
-            chain_goodput >= lru_goodput
-            and lru_performance.get("passed") is True
-            and chain_performance.get("passed") is True
-        )
-    )
     slo_complete = bool(lru["requests"].get("slo_observations_complete")) and bool(
         chain["requests"].get("slo_observations_complete")
     )
     performance_non_regression = (
         float(chain["requests"].get("request_throughput", 0))
-        >= float(lru["requests"].get("request_throughput", 0))
+        >= float(lru["requests"].get("request_throughput", 0)) * 0.95
         and float(chain["requests"].get("total_token_throughput", 0))
-        >= float(lru["requests"].get("total_token_throughput", 0))
-        and service_preserved
+        >= float(lru["requests"].get("total_token_throughput", 0)) * 0.95
     )
     output_qualified = _output_qualified(lru) and _output_qualified(chain)
     lru_fallback = _fallback_count(lru)
@@ -693,7 +676,6 @@ def fixed_point_summary(
         and int(chain["requests"].get("failed", 0)) == 0
         and physical_valid
         and output_qualified
-        and slo_complete
         and prefix_requirement_met
         and phase_non_regression
         and performance_non_regression

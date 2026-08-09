@@ -454,11 +454,50 @@ def test_fixed_point_fails_when_prefix_improves_but_throughput_regresses() -> No
 
     summary = fixed_point_summary(
         result(3.0, 100, reference=False),
-        result(2.9, 120, reference=True),
+        result(2.84, 120, reference=True),
     )
     assert summary["prefix_strictly_improved"] is True
     assert summary["performance_non_regression"] is False
     assert summary["passed"] is False
+
+
+def test_fixed_point_allows_five_percent_throughput_guardrail_and_slo_miss() -> None:
+    def result(requests: float, tokens: float, reused: int) -> dict:
+        return {
+            "requests": {
+                "request_throughput": requests,
+                "total_token_throughput": tokens,
+                "failed": 0,
+                "slo_observations_complete": False,
+            },
+            "physical_prefix_reuse": {
+                "valid": True,
+                "continuous_reused_tokens": reused,
+                "continuous_reuse_rate": reused / 1000,
+            },
+            "request_performance": {
+                "passed": False,
+                "request_goodput": requests / 2,
+            },
+            "output_qualification": {"required": True, "valid": True},
+        }
+
+    summary = fixed_point_summary(
+        result(3.0, 100.0, 100),
+        result(2.85, 95.0, 120),
+    )
+
+    assert summary["performance_non_regression"] is True
+    assert summary["slo_observations_complete"] is False
+    assert summary["request_goodput"]["chain"] == 1.425
+    assert summary["passed"] is True
+
+    token_regression = fixed_point_summary(
+        result(3.0, 100.0, 100),
+        result(2.85, 94.9, 120),
+    )
+    assert token_regression["performance_non_regression"] is False
+    assert token_regression["passed"] is False
 
 
 def test_native_command_preserves_single_runner_and_same_resources() -> None:

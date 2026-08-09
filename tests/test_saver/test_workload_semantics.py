@@ -44,6 +44,8 @@ def test_suite_restores_growth_branch_stable_scan_and_drift_semantics():
     agent = points["agent-branching-recall"]
     scan = points["hot-cold-scan"]
     drift = points["gradual-drift"]
+    assert len(tier.requests) == 48
+    assert sum(request.parent_request_id is not None for request in tier.requests) == 42
     assert sum(node.parent_id is not None for node in tier.nodes) == 42
     assert sum(node.parent_id is not None for node in conversation.nodes) == 31
     assert sum(node.parent_id is not None for node in agent.nodes) == 6
@@ -130,8 +132,9 @@ def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
     expected_counts = {
         "gpu-fit": 10,
         "cpu-spill": 18,
+        "cpu-recall": 2,
         "ssd-spill": 12,
-        "recall": 8,
+        "recall": 6,
     }
     for phase, expected_count in expected_counts.items():
         requests = [request for request in point.requests if request.phase == phase]
@@ -159,21 +162,23 @@ def test_tier_point_crosses_declared_gpu_cpu_and_ssd_zones():
     assert pressure["working_set_blocks_by_phase"] == {
         "gpu-fit": 136,
         "cpu-spill": 336,
-        "ssd-spill": 488,
+        "cpu-recall": 352,
+        "ssd-spill": 504,
         "recall": 552,
     }
     assert pressure["expected_zone_by_phase"] == {
         "gpu-fit": "gpu",
         "cpu-spill": "cpu",
+        "cpu-recall": "cpu",
         "ssd-spill": "ssd",
         "recall": "ssd",
     }
     assert manifest["output_probe"] == {
         "required": True,
         "comparison_mode": "measured_target_vs_same_boundary_gpu_reference",
-        "score_phases": ["recall"],
+        "score_phases": ["cpu-recall", "recall"],
         "target_request_id": "tier-growing-recall-tier-gpu-b-turn-09",
-        "expected_source": "any_external",
+        "expected_source": "any_reused",
     }
 
 

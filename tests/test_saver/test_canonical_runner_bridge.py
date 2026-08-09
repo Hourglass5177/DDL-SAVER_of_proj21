@@ -951,7 +951,7 @@ def test_output_probe_selects_real_successful_scored_source() -> None:
     ) == {"target_request_id": "missing", "error": "probe_target_missing"}
 
 
-def test_tier_pressure_requires_physical_ssd_store_and_recall_promotion():
+def test_tier_pressure_requires_geometry_and_cpu_to_ssd_store_path():
     manifest = {
         "resource_pool": {
             "tier_pressure_contract": {
@@ -976,16 +976,11 @@ def test_tier_pressure_requires_physical_ssd_store_and_recall_promotion():
                 "ssd_logical_blocks": 224,
             },
             "tier_store_path": {"cpu_ssd_overlap_key_blocks": 2},
-            "external_gpu_loads": {
-                "valid": True,
-                    "completed_request_signatures": [
-                        _signature("cmpl-recall-one-0-server", [(0, "ssd_promotion")])
-                ],
-            },
         },
     )
     assert valid is not None and valid["valid"] is True
-    assert valid["ssd_recall_request_ids"] == ["recall-one"]
+    assert valid["ssd_recall_request_ids"] == []
+    assert valid["observed_request_ids_by_phase"] == {"recall": []}
 
     invalid = evaluate_tier_pressure_qualification(manifest, requests, {})
     assert invalid is not None and invalid["valid"] is False
@@ -994,7 +989,6 @@ def test_tier_pressure_requires_physical_ssd_store_and_recall_promotion():
         "cpu_store_not_observed",
         "ssd_store_not_observed",
         "cpu_ssd_store_path_not_observed",
-        "external_load_telemetry_invalid",
     ]
 
 

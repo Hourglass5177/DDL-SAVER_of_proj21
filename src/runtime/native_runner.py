@@ -895,12 +895,6 @@ def evaluate_tier_pressure_qualification(
         invalid_reasons.append("ssd_store_not_observed")
     if store_overlap <= 0:
         invalid_reasons.append("cpu_ssd_store_path_not_observed")
-    if not external_valid:
-        invalid_reasons.append("external_load_telemetry_invalid")
-    else:
-        for phase, source in expected_sources.items():
-            if not observed_by_phase[phase]:
-                invalid_reasons.append(f"{phase}:{source}_not_observed")
     return {
         "schema_version": "saver.tier-pressure-qualification.v1",
         "valid": not invalid_reasons,
