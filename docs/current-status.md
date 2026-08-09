@@ -38,10 +38,11 @@ load，把goodput/token throughput拉低约0.53%，TTFT P95升至119.7 ms；候�
 completion时的GPU residency不是未来CPU承接价值信号，该动作已退役；当前唯一任务转为依据该结论
 实现的parent-edge prefix-closed SSD frontier也已被唯一Fast证伪：它只写入120个无重复块，118个
 nonroot parent-closed append真实生效，却因1,684次缺parent暂缓而未填满224-block SSD，leaf victim和
-SSD promotion均为0；prefix比LRU少32。候选已退役。两份独立审计已把下一唯一动作收敛为：只对
-`TierExchangePlan.demote_pending_keys`指定的精确完整组，在SSD真实发布后通过vLLM allocator自有的
-原子release接口把CPU+SSD变成SSD-only；reuse upgrade、通用urgent候选和普通completion仍保持copy。
-完整历史审计见
+SSD promotion均为0；prefix比LRU少32。候选已退役，当前唯一任务转为依据exclusive tier ownership
+设计的精确demote-intent handoff也已被唯一Fast证伪：3个完整intent均真实发布并由vLLM allocator
+释放CPU槽，但首个迁移源立即从SSD召回，物理prefix与LRU完全持平，吞吐与TTFT同时回退。该候选已
+退役，CPU/SSD placement方向终止；当前唯一任务转为只读定位下一可控的结构瓶颈，不再组合或微调
+上述placement动作。完整历史审计见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
@@ -57,18 +58,10 @@ SSD promotion均为0；prefix比LRU少32。候选已退役。两份独立审计�
 - parent-edge frontier唯一Fast已完成并No-Go，不重复、不调整frontier、batch、leaf exposure、rate、
   seed或capacity。虽然goodput/token与TTFT守住基线，但leaf victim为0、SSD promotion未出现、tier资格
   无效，prefix为37,712且低于LRU；动作密度与主指标停止条件同时失败。
-- 本轮Go只实现精确demote-intent handoff：锁定vLLM增加`release_ready_blocks(keys)`，由CPU manager
-  原子预检完整ready/ref0组并负责policy removal、free-list回收和既有removal event；SAVER只在SSD
-  完整发布、backing pin释放且全组真实resident后调用。不得泛化到全部urgent、reuse backing或普通
-  completion，不加重试、阈值、ranking、GPU membership或新I/O。
-- 唯一Fast仍继承LRU 37,744 tokens、2.98213 RPS、3,196.85 tok/s、TTFT P95 95.621 ms及同一48请求、
-  3 RPS、160/192/224 geometry。必须48/48且output/physical/tier有效；intent/published/released groups
-  均大于0；released blocks等于allocator free-block增量；迁移源recall为0；SSD promotion恰好1 job且
-  不超过5 blocks，store不超过56 jobs/619 blocks；prefix严格高于LRU，goodput/token不低于LRU且
-  TTFT P95不高于LRU。任一失败立即退役并终止CPU/SSD placement方向，不扫参数、不重复LRU。
-- 实现、测试和独立终审已完成：只给精确demote组登记move，deferred job绑定原始完整组；普通urgent/
-  reuse仍copy；SSD真实发布并解pin后由vLLM原子释放CPU槽。53项聚焦测试、compileall、补丁反向检查和
-  diff-check通过，独立审计未发现P0/P1阻断。下一步直接提交、推送并运行上述唯一Fast。
+- 精确demote-intent handoff唯一Fast已完成并No-Go，不重复、不扩展到全部urgent/completion。3个
+  intent/publish/release及free-list增量闭合，但1个迁移源立即recall；prefix仍为37,744，goodput/token
+  同降0.131%，TTFT P95升至104.677 ms，SSD load为2次、store为58 jobs。候选已退役，CPU/SSD
+  placement方向终止；形成新的结构动作、固定点和停止条件前不运行模型。
 
 ## 下一步
 
@@ -170,6 +163,12 @@ SSD promotion均为0；prefix比LRU少32。候选已退役。两份独立审计�
     recall比LRU多928 tokens，cpu-spill少960，合计prefix 37,712、净少32；SSD promotion为0使tier资格
     无效。goodput/token为2.98543 RPS/3,200.38 tok/s、TTFT P95 78.249 ms，虽守住性能guardrail也不能
     抵消主指标与动作密度失败。候选不重复、不调参，production代码恢复`82570ec`基线。
+27. `6832b2a`精确demote-intent handoff唯一Fast已完成并No-Go：3个intent全部SSD publish并由vLLM
+    allocator释放3个CPU block，free-list增量逐项一致；但首个迁移key随即从SSD召回。物理prefix与LRU
+    同为37,744；cpu-spill -16与recall +16抵消。goodput/token为2.97823 RPS/3,192.66 tok/s，同降
+    0.131%；TTFT P95为104.677 ms，SSD load为2次，store为58 jobs/608 blocks。逐请求仅cpu C08
+    -16、recall B06 +80、A08 -64。六项预写条件失败，candidate不重复、不扩展，production恢复
+    `57e456d`的CPU/SSD基线语义。
 
 ## 停止条件
 
@@ -256,6 +255,11 @@ SSD promotion均为0；prefix比LRU少32。候选已退役。两份独立审计�
   写入120个唯一块，118个nonroot append、1,684个parent-missing defer、0个leaf victim、0次SSD load；
   tier因未观察到recall SSD promotion而无效。吞吐虽高0.111%、TTFT P95低18.17%，仍按预写主指标和
   动作密度停止条件No-Go。
+- exclusive handoff Fast authority为
+  `/root/autodl-tmp/d1d80bb-qualification/native-tier-chain-exclusive-6832b2a`，commit `6832b2a`、
+  dirty=false；48/48且output、physical、tier均有效。3个正式handoff各发布并释放1 block且free-list
+  增量一致，其中1个released key进入后续SSD load；总load 2 blocks。prefix为37,744，goodput
+  2.97823 RPS、token throughput 3,192.66 tok/s、TTFT P95 104.677 ms，按全部继续条件No-Go。
 - 不重复LRU，不扫描rate/seed/survival阈值。hook-off若没有恢复至少当前1,056-token缺口，停止GPU
   selector方向并隔离CPU tier exchange；修复后的chain若未严格超过37,744 tokens或吞吐低于基线，
   停止该候选，不写阈值微补丁。

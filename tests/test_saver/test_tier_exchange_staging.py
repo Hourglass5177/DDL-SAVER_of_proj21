@@ -203,11 +203,6 @@ def test_second_touch_exchange_stages_then_consumes_backed_victim() -> None:
     assert manager._coordinator.should_persist(unbacked_a)
     assert manager._coordinator.should_schedule_backing(unbacked_a)
     assert unbacked_a in manager._coordinator.urgent_backing_keys()
-    assert manager._coordinator.tier_exchange_move_keys() == (unbacked_a,)
-    manager._coordinator.mark_cpu_resident(backed, True)
-    manager._coordinator.request_urgent_backing((backed,))
-    assert backed in manager._coordinator.urgent_backing_keys()
-    assert backed not in manager._coordinator.tier_exchange_move_keys()
     pending_event = _exchange_events(manager)[-1]
     assert pending_event["drop_incoming_groups"] == 1
     assert pending_event["demote_pending_groups"] == 1

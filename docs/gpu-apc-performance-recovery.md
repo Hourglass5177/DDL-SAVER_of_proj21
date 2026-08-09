@@ -621,42 +621,28 @@ parent-closed admission在现有second-touch/deferred credit下把SSD剪枝成�
 rate、seed或capacity。下一结构若继续，必须直接改变CPU→SSD exclusive migration/ownership，且不能
 复活无差别completion aging造成的7–8次SSD promotion税。
 
-### 阶段J：精确demote intent的CPU→SSD独占handoff
+### 阶段J：精确demote intent独占handoff及其原生结论
 
-parent-edge frontier失败后，剩余结构空间不是继续改变SSD admission/victim顺序，而是减少CPU与SSD的
-无收益重复副本。这里必须区分三类完成写：reuse upgrade只是为已有CPU副本补backing；通用CPU eviction
-窗口会把多个尚未最终选中的候选标为urgent；只有`TierExchangePlan.demote_pending_keys`是同一次真实
-placement冲突中，planner已经选定但因缺少SSD backing而暂时无法执行的完整resident victim。因此新动作
-只接受这一种精确intent，其他deferred backing保持copy语义。
+parent-edge frontier失败后，最后一个CPU/SSD placement候选只处理
+`TierExchangePlan.demote_pending_keys`指定的完整resident victim。普通reuse backing和通用urgent
+仍是copy；精确组在SSD真实发布并由`complete_read`解pin后，才通过锁定vLLM的窄接口原子执行CPU
+policy removal、free-list回收和原生removal event。实现不恢复completion aging、GPU membership、
+victim ranking、重试或阈值。53项本地与云端聚焦测试通过，独立终审未发现P0/P1阻断；实现提交保留在
+`6832b2a`。
 
-两份独立所有权审计确认，现有`complete_read`只释放SSD写pin，直接从SAVER调用CPU policy removal会遗失
-vLLM free-list中的物理槽，不能实施。锁定vLLM需要增加唯一窄接口`release_ready_blocks(keys)`：先一次性
-确认完整组全部存在、ready且`ref_cnt == 0`，随后由`CPUPrimaryTierOffloadingManager`自身执行policy
-remove、free-list回收和既有removal event。SAVER不读取或修改block ID、free-list和ref count。完成顺序
-固定为SSD完整发布、`complete_read`解pin、确认全组真实`ssd_resident`、最后请求vLLM释放源CPU组；任一
-条件未满足则本次handoff不发生且不重试。`JobResult.success`不能替代SSD resident事实，因为
-resource-skipped store也可能正常完成job生命周期。
+唯一Fast继续使用相同Qwen3-4B、48请求、3 RPS、160/192/224 geometry和只读LRU。`6832b2a`为
+48/48，output、physical和tier qualification均有效。正式measurement出现3个精确intent，3个SSD
+publish和3个CPU source release；每次均为1 block，allocator free-block增量也均为1，动作与所有权
+漏斗完全闭合。但第一个释放key随后立即从SSD promotion回来，迁移源recall为1 block；总SSD load由
+基线1次增为2次。SSD完成写为58 jobs/608 blocks，job数也超过预写56上限。
 
-该迁移在CPU-only、CPU+SSD迁移中、SSD-only三个状态间不增加union；只有随后真实接纳原本会被drop的
-新CPU内容，三层unique working set才可能增加。因此released blocks只是动作密度，不是性能收益，主指标
-仍是完整物理连续prefix。迁移组后续若从SSD promotion回来，说明释放了仍有承接价值的CPU副本并支付了
-访问税；Fast必须把这种情况直接判为No-Go。
-
-唯一Fast继续继承同一Qwen3-4B、48请求、3 RPS、GPU/CPU/SSD=`160/192/224`和只读LRU。实现前固定
-继续条件为：48/48且output、physical、tier有效；migration intent、SSD published和source released
-groups均严格大于0；released blocks与vLLM allocator free-block增量相等；迁移源后续recall blocks为0；
-SSD promotion保持基线级的1 job且不超过5 blocks，SSD store不超过无aging参考的56 jobs/619 blocks；
-物理连续prefix严格高于37,744；request goodput与token throughput不低于2.98213 RPS和3,196.85 tok/s；
-TTFT P95不高于95.621 ms。任一失败即精确退役该handoff，不扩展到全部urgent/completion、不加重试、
-阈值、GPU membership或第二轮参数点；若失败，当前CPU/SSD placement方向终止。
-
-实现已闭合：coordinator用独立move集合保存planner原始完整组，仅把尚未满足backing的siblings加入
-普通urgent队列；deferred selector仍按完整组和既有step bytes预算提交，job绑定原始move组。锁定vLLM
-CPU manager的窄release接口完成全组ready/ref0预检、policy removal、free-list回收和原生removal event。
-summary只增加intent/published/released/skipped、allocator free delta及既有opaque key ID，供后续与SSD
-load事件离线对账。53项受影响聚焦测试、compileall、完整补丁反向应用检查和diff-check通过；独立只读
-终审未发现intent隔离、完整组、resource-skipped、pin/ref、allocator所有权、shutdown或热路径P0/P1阻断。
-当前production只构造一个secondary SSD，因此实现不扩展多secondary语义。
+连续物理prefix仍为37,744，与LRU完全相同：cpu-spill少16、recall多16，其余phase不变。逐请求只有
+cpu C08 `-16`、recall B06 `+80`、A08 `-64`，正负完全抵消。request goodput从2.98213降至
+2.97823 RPS，token throughput从3,196.85降至3,192.66 tok/s，均回退0.131%；TTFT P95从
+95.621升至104.677 ms。候选同时失败prefix严格转正、吞吐、TTFT、SSD load、store jobs和迁移源不
+recall六项预写条件，因此严格No-Go并从production退役，不扩展到全部urgent/completion，也不追加
+阈值、rate、seed或capacity。该结果证明真实demote intent在当前固定点出现太晚且密度只有3 blocks，
+无法扩大用户可见working set；当前CPU/SSD placement方向终止。
 
 ### 阶段K：Candidate与比赛目标
 

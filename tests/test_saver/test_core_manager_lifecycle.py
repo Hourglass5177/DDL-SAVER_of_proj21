@@ -43,9 +43,6 @@ class _Metrics:
 class _Coordinator:
     expected_kv_groups = 2
 
-    def __init__(self):
-        self.ssd_ready = set()
-
     def observe_lookup(self, *_args):
         return None
 
@@ -55,13 +52,6 @@ class _Coordinator:
     def emit_feature_summary(self):
         return None
 
-    def ssd_is_ready(self, key):
-        return key in self.ssd_ready
-
-    @staticmethod
-    def content_id(key):
-        return key[:-4]
-
 
 class _Primary:
     def __init__(self, capacity: int):
@@ -69,10 +59,6 @@ class _Primary:
         self.state = {}
         self.pins = defaultdict(int)
         self.prepare_write_calls = []
-        self.complete_read_calls = []
-        self.release_calls = []
-        self.timeline = []
-        self._free_blocks = 0
 
     def lookup(self, key, _context):
         return self.state.get(key, False)
@@ -109,29 +95,9 @@ class _Primary:
         return CPULoadStoreSpec(np.arange(len(keys)))
 
     def complete_read(self, keys, _context):
-        keys = list(keys)
-        self.complete_read_calls.append(keys)
-        self.timeline.append(("complete_read", keys))
         for key in keys:
             assert self.pins[key] > 0
             self.pins[key] -= 1
-
-    def release_ready_blocks(self, keys):
-        keys = list(keys)
-        self.release_calls.append((keys, tuple(self.pins[key] for key in keys)))
-        self.timeline.append(("release_ready_blocks", keys))
-        if any(self.state.get(key) is not True or self.pins[key] for key in keys):
-            return 0
-        for key in keys:
-            self.state.pop(key, None)
-        self._free_blocks += len(keys)
-        return len(keys)
-
-    def _get_num_free_blocks(self):
-        return self._free_blocks
-
-    def free_blocks(self):
-        return self._get_num_free_blocks()
 
     def shutdown(self):
         return None
@@ -202,7 +168,6 @@ def _manager(primary, secondary):
         "pending": 0,
     }
     manager._transfer_jobs = {}
-    manager._move_backing_jobs = {}
     manager._job_id_counter = 0
     manager._pending_load_submissions = {}
     manager._processed_jobs_this_step = False
@@ -419,98 +384,9 @@ def test_complete_prefix_reserves_loads_pins_and_releases():
 
     assert all(primary.state[key] is True for key in keys)
     assert all(primary.pins[key] == 1 for key in keys)
-    assert primary.release_calls == []
     manager._release_promotion_plan("owner", "gpu_load_prepared")
     _assert_empty(manager)
     assert all(primary.pins[key] == 0 for key in keys)
-
-
-def _queue_exclusive_backing_job(manager, tier, keys, *, success=True):
-    job_id = 77
-    context = ReqContext("exclusive-handoff")
-    manager._transfer_jobs[job_id] = SimpleNamespace(
-        job_id=job_id,
-        keys=list(keys),
-        is_promotion=False,
-        req_context=context,
-    )
-    manager._move_backing_jobs[job_id] = tuple(keys)
-    tier.finished.append(JobResult(job_id, success))
-    return context
-
-
-def test_exclusive_handoff_releases_only_after_publish_and_unpin():
-    keys = [_key(80, 0), _key(80, 1)]
-    primary, tier = _Primary(2), _Secondary([])
-    manager = _manager(primary, tier)
-    primary.state.update({key: True for key in keys})
-    primary.pins.update({key: 1 for key in keys})
-    manager._coordinator.ssd_ready.update(keys)
-    _queue_exclusive_backing_job(manager, tier, keys)
-
-    manager._process_finished_jobs()
-
-    assert primary.timeline == [
-        ("complete_read", keys),
-        ("release_ready_blocks", keys),
-    ]
-    assert primary.release_calls == [(keys, (0, 0))]
-    assert primary.state == {}
-    assert primary._get_num_free_blocks() == len(keys)
-    event = next(
-        fields
-        for name, fields in manager._saver_metrics.events
-        if name == "ssd_exclusive_handoff"
-    )
-    assert event["intent_blocks"] == 2
-    assert event["intent_groups"] == 1
-    assert event["published_blocks"] == 2
-    assert event["published_groups"] == 1
-    assert event["released_blocks"] == 2
-    assert event["released_groups"] == 1
-    assert event["skipped_blocks"] == 0
-    assert event["skipped_groups"] == 0
-    assert event["allocator_free_blocks_delta"] == 2
-    assert event["released_key_ids"]
-
-
-@pytest.mark.parametrize(
-    ("success", "ssd_ready", "initial_pins"),
-    ((False, True, 1), (True, False, 1), (True, True, 2)),
-)
-def test_exclusive_handoff_does_not_release_failed_skipped_or_active_source(
-    success, ssd_ready, initial_pins
-):
-    keys = [_key(82, 0), _key(82, 1)]
-    primary, tier = _Primary(2), _Secondary([])
-    manager = _manager(primary, tier)
-    primary.state.update({key: True for key in keys})
-    primary.pins.update({key: initial_pins for key in keys})
-    if ssd_ready:
-        manager._coordinator.ssd_ready.update(keys)
-    _queue_exclusive_backing_job(manager, tier, keys, success=success)
-
-    manager._process_finished_jobs()
-
-    assert primary.complete_read_calls == [keys]
-    assert primary.state == {key: True for key in keys}
-    expected_release_calls = (
-        []
-        if not (success and ssd_ready)
-        else [(keys, (initial_pins - 1,) * 2)]
-    )
-    assert primary.release_calls == expected_release_calls
-    assert primary._get_num_free_blocks() == 0
-    event = next(
-        fields
-        for name, fields in manager._saver_metrics.events
-        if name == "ssd_exclusive_handoff"
-    )
-    assert event["intent_blocks"] == 2
-    assert event["released_blocks"] == 0
-    assert event["released_groups"] == 0
-    assert event["skipped_blocks"] == 2
-    assert event["skipped_groups"] == 1
 
 
 def test_prefix_larger_than_cpu_capacity_immediately_recomputes():
