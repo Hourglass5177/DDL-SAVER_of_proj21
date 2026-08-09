@@ -402,8 +402,9 @@ promotion。保持旧layout只能人为等待、调worker/stripe或另建跨生�
 因此`promotion-source-slot-parallel-publish-copy.v1`严格No-Go并精确退役，不重跑模型；ordinary
 direct-to-reserved promotion继续保留。
 
-当前唯一任务是完成上述精确退役、聚焦测试和提交；之后没有已批准的模型run。下一方向必须重新证明一个
-未被既有No-Go覆盖的placement或迁移动作，不能继续压ordinary promotion或source-slot publication热路径。
+`4766c4c`已完成上述精确退役，core SSD与tier exchange聚焦测试32项通过，本地和云端工作树clean。
+当前没有已批准的性能冲刺或模型run。下一方向必须重新证明一个未被既有No-Go覆盖的placement或迁移动作，
+不能继续压ordinary promotion或source-slot publication热路径。
 
 ## 停止条件
 
