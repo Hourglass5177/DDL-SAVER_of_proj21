@@ -63,6 +63,7 @@ def _manager(policy_mode: str = "chain") -> SAVERPrimaryTierOffloadingManager:
     manager._recent_store_blocks = 0
     manager._backing_burst_ewma = 0.0
     manager._backing_group_defer_signature = None
+    manager._ssd_demotion_recency_callback = None
     return manager
 
 
@@ -93,6 +94,16 @@ def _promotion_eviction_events(
         fields
         for event, fields in manager._metrics.events
         if event == "promotion_backing_aware_eviction"
+    ]
+
+
+def _demotion_recency_events(
+    manager: SAVERPrimaryTierOffloadingManager,
+) -> list[dict[str, object]]:
+    return [
+        fields
+        for event, fields in manager._metrics.events
+        if event == "ssd_demotion_recency_committed"
     ]
 
 
@@ -168,6 +179,10 @@ def test_interleaved_cpu_eviction_closes_earlier_request_generation(
 
 def test_failed_promotion_reserve_exposes_exact_source_slot_offer() -> None:
     manager = _manager(policy_mode="lru")
+    touches: list[list[bytes]] = []
+    manager.bind_ssd_demotion_recency_callback(
+        lambda keys, _context: touches.append(list(keys)) or len(keys)
+    )
     residents = [_key(index) for index in range(CAPACITY)]
     _insert(manager, residents)
     manager._coordinator.request_urgent_backing(residents)
@@ -185,10 +200,19 @@ def test_failed_promotion_reserve_exposes_exact_source_slot_offer() -> None:
     assert offer.initial_safe_blocks == 1
     assert manager.pop_promotion_source_slot_offer() is None
     assert _promotion_exchange_events(manager) == []
+    assert touches == []
+    assert _demotion_recency_events(manager) == []
 
 
 def test_promotion_reserve_uses_global_ssd_backed_victims() -> None:
     manager = _manager(policy_mode="lru")
+    touches: list[tuple[list[bytes], str]] = []
+
+    def touch(keys, context):
+        touches.append((list(keys), context.req_id))
+        return len(keys)
+
+    manager.bind_ssd_demotion_recency_callback(touch)
     unsafe = [_key(80), _key(81)]
     backed = [_key(82), _key(83)]
     _insert(manager, [*unsafe, *backed])
@@ -213,6 +237,48 @@ def test_promotion_reserve_uses_global_ssd_backed_victims() -> None:
         }
     ]
     assert _promotion_exchange_events(manager) == []
+    assert touches == [(backed, "promotion-action")]
+    assert _demotion_recency_events(manager) == [
+        {
+            "success": True,
+            "request_id": "promotion-action",
+            "blocks": 2,
+            "candidate_identity": (
+                "actual-cpu-demotion-committed-ssd-recency.v1"
+            ),
+        }
+    ]
+
+
+def test_source_slot_commit_excludes_rewritten_exchange_keys() -> None:
+    manager = _manager(policy_mode="lru")
+    residents = [_key(index) for index in range(CAPACITY)]
+    _insert(manager, residents)
+    manager._coordinator.request_urgent_backing(residents)
+    manager._coordinator.mark_ssd_result(residents[0], success=True)
+
+    assert manager.reserve_promotion(
+        [_key(90), _key(91)], ReqContext("source-slot-offer")
+    ) is None
+    offer = manager.pop_promotion_source_slot_offer()
+    assert offer is not None
+    assert offer.exchange_keys == (residents[1],)
+
+    manager._coordinator.mark_ssd_result(residents[1], success=True)
+    touches: list[list[bytes]] = []
+    manager.bind_ssd_demotion_recency_callback(
+        lambda keys, _context: touches.append(list(keys)) or len(keys)
+    )
+    result = manager.reserve_promotion_exact(
+        [_key(90), _key(91)],
+        ReqContext("source-slot-commit"),
+        offer,
+    )
+
+    assert result is not None
+    assert result.evicted_keys == residents[:2]
+    assert touches == [[residents[0]]]
+    assert _demotion_recency_events(manager)[-1]["blocks"] == 1
 
 
 def test_successful_promotion_reserve_clears_stale_shadow_without_event() -> None:

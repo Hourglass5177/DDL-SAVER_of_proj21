@@ -300,13 +300,29 @@ GPU load，不把catalog、store或tier标签当作命中。
 
 ## 下一步
 
-1. 精确删除`evidence-ranked-protected-tier-exchange.v1`及旧second-touch的公开激活路径和专用测试，
-   不恢复旧实现；保留Ghost/chain victim核心，以及completion-recency、backing-aware LRU、source-slot
-   staging/catalog/rollback/exact reserve与`n>64`通用数据面。
-2. 同一提交落实`recall_requires_completed_external_load`的既有manifest语义，聚焦测试无external失败、
-   CPU完整load通过和SSD promotion通过；不新增schema、hash、阈值或额外资格体系。
-3. 完成聚焦测试、受影响compileall和`git diff --check`后提交并同步云端；本次No-Go不重跑模型。下一轮
-   只从仍有原生动作证据的三级迁移缺口中选择一个新结构和一个固定点，另写书面Go。
+`52cabf7`已精确删除`evidence-ranked-protected-tier-exchange.v1`及旧second-touch公开激活路径、dead engine
+模块和专用测试，没有恢复旧实现；Ghost/chain victim核心及completion-recency、backing-aware LRU、
+source-slot staging/catalog/rollback/exact reserve与`n>64`通用数据面保留。同一提交落实既有
+`recall_requires_completed_external_load`语义；聚焦测试75项、受影响compileall和`git diff --check`
+通过。本次No-Go不重跑模型。
+
+下一候选为`actual-cpu-demotion-committed-ssd-recency.v1`。当前一个真实SSD-backed CPU victim被vLLM
+实际逐出后，coordinator只撤销CPU resident，SSD catalog仍保留旧backing/store年龄；后续SSD replacement
+会把刚成为SSD-only的块误当成最老victim。修复只在`_prepare_cpu_store`成功返回的`evicted_keys`终点，
+同步touch仍真实SSD-resident且没有由source-slot rewrite重新发布的key；失败、未逐出和exchange rewrite
+都不提交。它不改allocator、ref count、I/O、payload、容量、策略公式或SSD victim算法。
+
+动作密度已预证明：`016cc0e`的`tier-growing-recall` LRU有两次backing-aware actual demotion，共5+58=63
+块，之后仍有36次/282块和19次/141块SSD store replacement窗口；旧promotion read-recency不能代替此次
+demotion。`86fe7c1`容量工件的source-slot exact victims中另有93块已SSD-backed而未touch，但不用于本轮
+调参或矩阵。
+
+本轮书面Go只运行一次`tier-growing-recall` FP8 LRU candidate，继承只读baseline
+`/root/autodl-tmp/tier-growing-fp8-backed-victim-repeat-016cc0e/lru`，固定同Qwen3-4B、trace、3 RPS、
+160/192/224 geometry与`max-model-len=2048`。唯一主指标为`cpu-recall+recall`物理连续prefix，必须严格
+高于6,720；两个评分phase遵守既有non-regression，48/48、正式输出全部一致、同boundary probe、physical/
+tier有效、fallback=0，request/token throughput各不低于LRU的95%。实际demotion-recency commit必须非零；
+单次无正收益、任一phase回退或guardrail失败即停止，不追加seed、rate、capacity或参数。
 
 ## 停止条件
 
