@@ -493,22 +493,6 @@ class EvidenceGatedChainSurvivalEngine:
             and evidence >= CHAIN_SURVIVAL_TAKEOVER_THRESHOLD
         )
 
-    def placement_priority(
-        self,
-        logical_content_id: Hashable,
-        *,
-        pressure: float | None,
-        generation: int | None = None,
-    ) -> tuple[float, int] | None:
-        """Expose the same rank key used by evidence-gated victim selection."""
-
-        if not self.placement_takeover_active(
-            pressure=pressure,
-            generation=generation,
-        ):
-            return None
-        return self._rank_key(logical_content_id, generation=generation)
-
     def preflight_lru_fallback_reason(
         self,
         *,

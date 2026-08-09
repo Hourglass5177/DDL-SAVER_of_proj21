@@ -477,7 +477,7 @@ E2E为486 ms，当前direct-load为409 ms。B06已经在A06结束前执行`on_ne
 `cpu-recall -144`继续作为diagnostic报告，后期`recall +800`形成净正收益。该同语义修复和精简placement
 实现保留，不再重复tier-growing模型点。
 
-下一唯一书面Go为`request-snapshot-evidence-ranked-capacity-960.v1`。只在现有正式
+`request-snapshot-evidence-ranked-capacity-960.v1`已按唯一书面Go执行。只在现有正式
 `canonical-capacity-960-blocks`上运行一次当前chain，继承且不重跑
 `/root/autodl-tmp/source-slot-capacity-960-c4b6ef0/lru`；Qwen3-4B、3 RPS、FP8/Triton、160/192/224
 geometry、CPU/SSD字节预算、trace、arrival和output target全部相同。该点用于确认request snapshot与
@@ -485,6 +485,33 @@ direct-to-reserved数据面组合后仍能兑现历史两次稳定的65%评分ph
 倍数。继续条件为60/60、output/physical/tier有效、fallback 0，`recall+rerecall`严格高于LRU 15,200且
 至少18,432 tokens/60%，request/token throughput均至少保留LRU的95%。失败即No-Go，不修第二次、
 不调阈值、priority、rate、capacity、seed或geometry；通过后才另写正式LRU/chain容量边界搜索Go。
+
+`ff50c0c`容量工件为
+`/root/autodl-tmp/evidence-ranked-request-snapshot-capacity-960-ff50c0c/chain`，严格No-Go。60/60、output和
+physical有效、fallback与事件failure为0，token throughput 3,719.622 tok/s还比LRU高1.091%；但
+`recall/rerecall=9,472/3,872`，总score 13,344，低于LRU 15,200达1,856/-12.21%，也未达到18,432/
+60%。全phase prefix为27,376，LRU为32,896。它不能进入有效上下文容量边界搜索。
+这里的LRU是书面授权继承、且LRU placement语义未变的`c4b6ef0`；其commit早于通用direct-to-reserved
+数据面，因此这组数值用于停止候选，不扩大为最终同commit吞吐A/B或正式容量倍数。
+
+raw确认没有第二个同义接线错误。首个分叉在重叠的0008/0009：0009在0008 clean finish前已经begin；
+旧实现到0009 store才读取live gate并拒收64块，修正后0009按begin时冻结的off证据正常写入64块。旧容量
+优势依赖已修掉的mid-request gate竞态，不能恢复。当前因此在后续reshift真实换入112块，短期增加3,584
+tokens，却破坏learn resident并使rerecall损失6,112；全run实际ranked victim为256、CPU store 801、
+SSD store 515，所有promotion/source-slot均exact完成，无shortfall或fallback可修。旧run ranked victim为0，
+本质是live gate提前冻结working set，而不是稳定的evidence ranking收益。
+
+`evidence-ranked-protected-tier-exchange.v1`由此终止：精确删除manager placement planner、exact plan、事件和
+专用测试，不恢复旧tier-exchange框架。`910e3f0`的request-begin evidence snapshot作为通用chain victim
+并发正确性修复保留；ordinary direct-to-reserved、completion recency、backing-aware LRU、source-slot
+事务和全部GPU/CPU/SSD数据面也保留。退役后58个相关测试通过，compileall和
+`git diff --check`通过；manager、policy和manager lifecycle测试与扩展前`863184d`一致，
+engine相对扩展前只保留request-begin快照。
+
+当前唯一任务是从已有raw静态预证明下一个未被既有No-Go覆盖的三级动作。两个独立
+审计已确认现有raw中没有具备非零动作密度和明确关键路径的新方向；因此当前没有原生模型
+run Go，不恢复旧候选、不调参、不重跑。只有新证据先证明一个可闭合的非零动作时，才写下一个
+固定点Go。
 
 ## 停止条件
 

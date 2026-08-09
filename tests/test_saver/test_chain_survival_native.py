@@ -44,12 +44,6 @@ def test_victim_selection_uses_chain_heat_and_position() -> None:
     _commit_content(engine, 1, cold, reused=False)
     _commit_content(engine, 2, hot, reused=True)
 
-    cold_priority = engine.placement_priority(cold, pressure=1.0)
-    hot_priority = engine.placement_priority(hot, pressure=1.0)
-    assert cold_priority is not None
-    assert hot_priority is not None
-    assert cold_priority < hot_priority
-
     decision = engine.select_victims(
         (
             ChainSurvivalCandidate(hot, (b"hot-key",), 1),
@@ -63,32 +57,6 @@ def test_victim_selection_uses_chain_heat_and_position() -> None:
     assert decision.physical_keys == (b"cold-key",)
 
 
-def test_placement_priority_shares_the_victim_evidence_and_pressure_gate() -> None:
-    engine = EvidenceGatedChainSurvivalEngine()
-
-    assert engine.placement_priority(b"content", pressure=1.0) is None
-    no_evidence = engine.select_victims(
-        (ChainSurvivalCandidate(b"content", (b"key",), 1),),
-        1,
-        pressure=1.0,
-    )
-    assert no_evidence.lru_fallback is True
-    assert no_evidence.reason == (
-        "chain_survival_insufficient_ghost_evidence_hard_lru"
-    )
-
-    _activate(engine)
-
-    assert engine.placement_priority(b"content", pressure=0.2) is None
-    low_pressure = engine.select_victims(
-        (ChainSurvivalCandidate(b"content", (b"key",), 1),),
-        1,
-        pressure=0.2,
-    )
-    assert low_pressure.lru_fallback is True
-    assert low_pressure.reason == "chain_survival_low_pressure_hard_lru"
-
-
 def test_request_generation_freezes_takeover_evidence_at_begin() -> None:
     engine = EvidenceGatedChainSurvivalEngine()
     candidates = (ChainSurvivalCandidate(b"content", (b"key",), 1),)
@@ -100,9 +68,6 @@ def test_request_generation_freezes_takeover_evidence_at_begin() -> None:
     assert engine.placement_takeover_active(
         pressure=1.0, generation=1
     ) is False
-    assert engine.placement_priority(
-        b"content", pressure=1.0, generation=1
-    ) is None
     old_request = engine.select_victims(
         candidates,
         1,
