@@ -388,6 +388,23 @@ microbench；80块wall至少降低3 ms或10%才允许实现，否则立即停止
 有效，并且source-exchange wall或request/token throughput严格改善。失败即No-Go，不调worker数、stripe、
 rate或capacity。
 
+`6ad88d7`的原生Fast工件为
+`/root/autodl-tmp/source-slot-parallel-publish-capacity-6ad88d7/lru`。copy terminal wall从baseline中位
+9.695 ms降至5.519 ms，request/token throughput从2.674042 RPS/3,679.482 tok/s升至
+2.732821/3,760.362，约+2.20%；但正式score从15,200降至13,344（-1,856/-12.21%），全phase physical
+prefix从32,896降至29,808，直接违反预写guardrail。动作闭合也从5次/395 incoming/372 exchange变为
+2次/160/160，不能把吞吐提升归因于同shape publication copy。
+
+针对性审计未发现row映射、partial publish、recency事件或executor竞争错误。前两次copy各提前约5 ms
+释放scheduler后，后续CPU LRU、deferred backing和promotion frontier的累计交错真实改变；baseline在
+0035/0047/0059的75/80/80块source-slot动作，在候选中变成SSD 18/3/16块加CPU 62/77/64块的普通
+promotion。保持旧layout只能人为等待、调worker/stripe或另建跨生命周期依赖，不属于本候选的小修。
+因此`promotion-source-slot-parallel-publish-copy.v1`严格No-Go并精确退役，不重跑模型；ordinary
+direct-to-reserved promotion继续保留。
+
+当前唯一任务是完成上述精确退役、聚焦测试和提交；之后没有已批准的模型run。下一方向必须重新证明一个
+未被既有No-Go覆盖的placement或迁移动作，不能继续压ordinary promotion或source-slot publication热路径。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
@@ -401,5 +418,7 @@ rate或capacity。
 - demotion-recency已由A06/B06 exact-output No-Go，禁止恢复、调参或追加模型run。
 - direct-to-reserved-CPU仅限普通identity promotion；不得把source-slot exchange改成direct read，也不得
   为候选新增staging pool、codec分支、placement动作或容量搜索。
+- source-slot parallel publication已由动作闭合与prefix退化No-Go，禁止用sleep、worker/stripe、executor
+  priority或重复run挽救。
 - 新方向必须保留同dtype、模型、trace、arrival和GPU/CPU/SSD字节预算，只能把真实三级放置、驱逐或
   加载动作作为收益来源；无预证明动作密度或单点无正收益即停止。

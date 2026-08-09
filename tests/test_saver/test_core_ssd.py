@@ -393,9 +393,7 @@ def test_source_slot_exchange_holds_backed_victim_against_store_pressure(tmp_pat
         tier.shutdown()
 
 
-def test_source_slot_exchange_parallel_publish_copies_noncontiguous_rows(
-    tmp_path, monkeypatch
-):
+def test_source_slot_exchange_selects_deepest_complete_interleaved_group(tmp_path):
     rows = np.arange(10 * 96, dtype=np.uint8).reshape(10, 96)
     shallow = [_key(106, group) for group in (0, 1)]
     deep = [_key(107, group) for group in (0, 1)]
@@ -428,45 +426,8 @@ def test_source_slot_exchange_parallel_publish_copies_noncontiguous_rows(
             tier._catalog[ssd_module._key_text(key)].slot for key in victims
         } == deep_slots
         assert tier.touch(incoming, ReqContext("recency")) == 2
-        real_submit = tier._executor.submit_batch
-        publish_calls: list[tuple[str, int]] = []
-
-        def observed_submit(direction, calls, **kwargs):
-            publish_calls.append((direction, len(calls)))
-            return real_submit(direction, calls, **kwargs)
-
-        monkeypatch.setattr(tier._executor, "submit_batch", observed_submit)
-        destination_ids = [9, 6, 8, 7]
-        tier.complete_source_slot_exchange(2, destination_ids)
-        assert publish_calls == [("load", 4)]
-        for index, block_id in enumerate(destination_ids):
-            np.testing.assert_array_equal(rows[block_id], expected[index])
-        assert tier.stats()["active_key_ref_count"] == 0
-    finally:
-        tier.shutdown()
-
-
-def test_source_slot_exchange_publish_falls_back_when_executor_is_full(
-    tmp_path, monkeypatch
-):
-    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
-    incoming, victim = _key(112), _key(113)
-    expected = rows[0].copy()
-    tier = _tier(tmp_path, rows)
-    try:
-        tier.submit_store(_job(1, [incoming], [0]))
-        assert _finished(tier, 1).success
-        tier.submit_source_slot_exchange(
-            _job(2, [incoming], [], load=True),
-            [victim],
-            [1],
-        )
-        assert _finished(tier, 2).success
-        monkeypatch.setattr(tier._executor, "can_submit", lambda _count: False)
-
-        tier.complete_source_slot_exchange(2, [3])
-
-        np.testing.assert_array_equal(rows[3], expected)
+        tier.complete_source_slot_exchange(2, [6, 7, 8, 9])
+        np.testing.assert_array_equal(rows[6:10], expected)
         assert tier.stats()["active_key_ref_count"] == 0
     finally:
         tier.shutdown()
