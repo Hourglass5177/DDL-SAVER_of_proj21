@@ -939,6 +939,30 @@ total-token throughput均不低于BF16的95%；完整页geometry仍为1,216,512 
 arrival、GPU/CPU/SSD字节预算和160/372/434 geometry；若失败则共同使用BF16。策略的有效上下文增量
 只能来自更好的admission/victim、keep/demote/drop、staging生命周期、promotion和重复驻留消除。
 
+唯一修复后run已在commit `98b8ece`完成，工件为
+`/root/autodl-tmp/fp8-dma-fix-fast-98b8ece/lru`，压缩资格Pass：
+
+| 指标 | BF16 identity | 修复后FP8 LRU | 差值 |
+|---|---:|---:|---:|
+| 完整逻辑页 | 2,359,296 bytes | 1,216,512 bytes | -48.4375% |
+| GPU/CPU/SSD逻辑块 | 160/192/224 | 160/372/434 | 总量576→966 |
+| recall+rerecall连续prefix | 4,896/38,384 | 18,672/38,384 | +13,776 / +35.8900 pp |
+| 全phase连续prefix | 15,792 | 40,368 | +24,576 |
+| request throughput | 2.560047 RPS | 2.596435 RPS | +1.4214% |
+| total-token throughput | 4,341.840 tok/s | 4,403.554 tok/s | +1.4214% |
+| promotion fallback | 14 | 0 | -14 |
+| TTFT P95 | 720.449 ms | 640.590 ms | -11.08% |
+| E2E P95 | 1,018.145 ms | 936.255 ms | -8.04% |
+
+60/60成功，physical reducer与external telemetry有效。request 0025的job 17从SSD完整读取100块、
+121,651,200 bytes，随后GPU load记录100块/1,600 tokens且来源全为`ssd_promotion`；测量输出与同server
+GPU reference在相同1,600-token boundary一致。generic capacity assessor全部检查通过。
+
+该结果把旧截断FP8的score再提高2,128 tokens、fallback从2降到0，并关闭了真实payload正确性漏洞。
+相对BF16的静态576→966约1.677倍容量上界、命中和I/O差值只登记为压缩收益；单次raw吞吐+1.42%
+不能写成稳健均值。冻结SLO goodput仍未通过，不能声称正式SLO提升。FP8完整页修复从此保留，后续
+策略共同baseline固定为该FP8 LRU和160/372/434 geometry；所有新增收益只按同配置A/B计算。
+
 ## 工作流与所有权
 
 - 主Agent负责文档、跨模块集成、Git、SSH、云端进程和最终A/B。
