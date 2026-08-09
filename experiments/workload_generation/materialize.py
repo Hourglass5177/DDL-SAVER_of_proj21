@@ -413,11 +413,25 @@ def build_canonical_manifest(
         },
     }
     if point.capacity_experiment is not None:
+        score_phases = set(point.score_phases)
+        seen_roots: set[tuple[str, str]] = set()
+        score_request_ids: list[str] = []
+        for request in point.requests:
+            if request.phase not in score_phases:
+                continue
+            root_id = point.content_path(request.leaf_id)[0].content_id
+            score_key = (request.phase, root_id)
+            if score_key in seen_roots:
+                continue
+            seen_roots.add(score_key)
+            score_request_ids.append(request.request_id)
         manifest["capacity_experiment"] = {
             "schema_version": "saver.capacity-single-variable.v1",
             "variable": "reusable_working_set_blocks",
             "value": point.capacity_experiment.value,
             "invariant_id": point.capacity_experiment.invariant_id,
+            "score_grain": point.capacity_experiment.score_grain,
+            "score_request_ids": score_request_ids,
         }
     return manifest
 

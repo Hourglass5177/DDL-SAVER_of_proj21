@@ -272,14 +272,24 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
     boundaries: dict[str, BoundaryResult[int]] = {}
     evidence: dict[str, list[dict[str, Any]]] = {"lru": [], "chain": []}
     capacity_invariant_id: str | None = None
+    capacity_score_grain: str | None = None
+    capacity_score_request_count = 0
     for policy in ("lru", "chain"):
 
         def probe(value: int, attempt: int) -> tuple[bool, str]:
             nonlocal capacity_invariant_id
+            nonlocal capacity_score_grain, capacity_score_request_count
             trace = Path(str(args.trace).format(value=value))
             invariant_id = validate_capacity_contract(trace, value)
             manifest = _read_json(trace.with_name("manifest.json"))
             score_phases = tuple(manifest.get("score_phases") or ())
+            capacity_contract = manifest.get("capacity_experiment") or {}
+            score_request_ids = tuple(
+                capacity_contract.get("score_request_ids") or ()
+            )
+            score_grain = str(capacity_contract.get("score_grain") or "phase")
+            capacity_score_grain = score_grain
+            capacity_score_request_count = len(score_request_ids)
             if capacity_invariant_id is None:
                 capacity_invariant_id = invariant_id
             elif capacity_invariant_id != invariant_id:
@@ -326,6 +336,8 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
                 lru_reference=reference[1] if reference is not None else None,
                 minimum_reuse_rate=args.minimum_reuse_rate,
                 score_phases=score_phases,
+                score_request_ids=score_request_ids,
+                score_grain=score_grain,
             )
             passed = bool(assessment["passed"])
             reason = ",".join(assessment["failures"])
@@ -351,6 +363,8 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
         "qualified": True,
         "schema_version": "saver.capacity-single-variable.v1",
         "invariant_id": capacity_invariant_id,
+        "score_grain": capacity_score_grain,
+        "score_request_count": capacity_score_request_count,
     }
     report["evidence"] = evidence
     _write_json(args.output_dir / "capacity.json", report)
@@ -374,11 +388,14 @@ def _assess_capacity(args: argparse.Namespace) -> dict[str, Any]:
         "requests.jsonl"
     )
     manifest = _read_json(args.manifest)
+    capacity_contract = manifest.get("capacity_experiment") or {}
     return assess_capacity_candidate(
         candidate,
         _read_jsonl(requests_path),
         reference,
         score_phases=tuple(manifest.get("score_phases") or ()),
+        score_request_ids=tuple(capacity_contract.get("score_request_ids") or ()),
+        score_grain=capacity_contract.get("score_grain"),
         minimum_reuse_rate=args.minimum_reuse_rate,
         minimum_throughput_ratio=args.minimum_throughput_ratio,
         minimum_cpu_blocks=args.minimum_cpu_blocks,

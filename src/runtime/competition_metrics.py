@@ -262,8 +262,33 @@ def _output_qualified(result: dict) -> bool:
 def _score_phase_reuse(
     result: dict,
     score_phases: tuple[str, ...] | list[str],
+    score_request_ids: tuple[str, ...] | list[str] = (),
 ) -> dict:
     physical = result["physical_prefix_reuse"]
+    selected_request_ids = tuple(score_request_ids)
+    if selected_request_ids:
+        by_id = {
+            str(item.get("request_id")): item
+            for item in physical.get("per_request", ())
+        }
+        selected = [by_id.get(request_id, {}) for request_id in selected_request_ids]
+        eligible_tokens = sum(
+            int(item.get("eligible_tokens", 0) or 0) for item in selected
+        )
+        reused_tokens = sum(
+            int(item.get("continuous_reused_tokens", 0) or 0) for item in selected
+        )
+        return {
+            "valid": all(
+                item.get("request_id") == request_id and item.get("valid") is True
+                for request_id, item in zip(selected_request_ids, selected)
+            ),
+            "eligible_tokens": eligible_tokens,
+            "continuous_reused_tokens": reused_tokens,
+            "continuous_reuse_rate": (
+                reused_tokens / eligible_tokens if eligible_tokens else None
+            ),
+        }
     selected_phases = tuple(score_phases)
     if not selected_phases:
         return {
@@ -300,10 +325,15 @@ def evaluate_capacity_point(
     lru_reference: dict | None = None,
     minimum_reuse_rate: float = CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE,
     score_phases: tuple[str, ...] | list[str] = (),
+    score_request_ids: tuple[str, ...] | list[str] = (),
+    score_grain: str | None = None,
 ) -> dict:
     """Evaluate capacity using scored reuse phases and raw service throughput."""
     selected_phases = tuple(score_phases)
-    scored_reuse = _score_phase_reuse(result, selected_phases)
+    selected_request_ids = tuple(score_request_ids)
+    scored_reuse = _score_phase_reuse(
+        result, selected_phases, selected_request_ids
+    )
     physical_valid = scored_reuse["valid"]
     reuse_rate = scored_reuse["continuous_reuse_rate"]
     request_performance = summarize_request_performance(
@@ -346,6 +376,11 @@ def evaluate_capacity_point(
         "failures": [name for name, passed in checks.items() if not passed],
         "checks": checks,
         "score_phases": list(selected_phases),
+        "score_grain": score_grain or (
+            "request_ids" if selected_request_ids else "phase"
+        ),
+        "score_request_ids": list(selected_request_ids),
+        "score_request_count": len(selected_request_ids),
         "continuous_reuse_rate": reuse_rate,
         "eligible_tokens": scored_reuse["eligible_tokens"],
         "continuous_reused_tokens": scored_reuse["continuous_reused_tokens"],
@@ -364,6 +399,8 @@ def assess_capacity_candidate(
     reference: dict,
     *,
     score_phases: tuple[str, ...] | list[str],
+    score_request_ids: tuple[str, ...] | list[str] = (),
+    score_grain: str | None = None,
     minimum_reuse_rate: float = CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE,
     minimum_throughput_ratio: float = 0.95,
     minimum_cpu_blocks: int | None = None,
@@ -379,9 +416,15 @@ def assess_capacity_candidate(
         lru_reference=reference,
         minimum_reuse_rate=minimum_reuse_rate,
         score_phases=score_phases,
+        score_request_ids=score_request_ids,
+        score_grain=score_grain,
     )
-    candidate_reuse = _score_phase_reuse(candidate, score_phases)
-    reference_reuse = _score_phase_reuse(reference, score_phases)
+    candidate_reuse = _score_phase_reuse(
+        candidate, score_phases, score_request_ids
+    )
+    reference_reuse = _score_phase_reuse(
+        reference, score_phases, score_request_ids
+    )
     candidate_requests = float(candidate["requests"]["request_throughput"])
     reference_requests = float(reference["requests"]["request_throughput"])
     candidate_tokens = float(candidate["requests"]["total_token_throughput"])

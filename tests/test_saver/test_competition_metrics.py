@@ -329,6 +329,90 @@ def test_capacity_point_requires_output_physical_goodput_and_chain_throughput() 
     assert assessment["checks"]["data_plane_fallback_non_regression"] is False
 
 
+def test_capacity_request_grain_excludes_immediate_phase_repeats() -> None:
+    result = {
+        "requests": {
+            "duration_s": 4.0,
+            "request_rate": 1.0,
+            "request_throughput": 1.0,
+            "failed": 0,
+            "total_token_throughput": 100.0,
+        },
+        "physical_prefix_reuse": {
+            "valid": True,
+            "by_phase": {
+                "recall": {
+                    "valid": True,
+                    "eligible_tokens": 400,
+                    "continuous_reused_tokens": 280,
+                }
+            },
+            "per_request": [
+                {
+                    "request_id": "first-a",
+                    "valid": True,
+                    "eligible_tokens": 100,
+                    "continuous_reused_tokens": 40,
+                },
+                {
+                    "request_id": "repeat-a",
+                    "valid": True,
+                    "eligible_tokens": 100,
+                    "continuous_reused_tokens": 100,
+                },
+                {
+                    "request_id": "first-b",
+                    "valid": True,
+                    "eligible_tokens": 100,
+                    "continuous_reused_tokens": 40,
+                },
+                {
+                    "request_id": "repeat-b",
+                    "valid": True,
+                    "eligible_tokens": 100,
+                    "continuous_reused_tokens": 100,
+                },
+            ],
+        },
+        "output_qualification": {"required": True, "valid": True},
+    }
+    rows = [
+        {
+            "success": True,
+            "ttft_s": 0.1,
+            "e2e_s": 0.2,
+            "slo_ttft_s": 0.1,
+            "slo_e2e_s": 0.2,
+            "dispatch_lag_ms": 0.0,
+        }
+        for _ in range(4)
+    ]
+
+    phase_assessment = evaluate_capacity_point(
+        result,
+        rows,
+        policy="lru",
+        offered_rps=1.0,
+        score_phases=("recall",),
+    )
+    request_assessment = evaluate_capacity_point(
+        result,
+        rows,
+        policy="lru",
+        offered_rps=1.0,
+        score_phases=("recall",),
+        score_request_ids=("first-a", "first-b"),
+        score_grain="first_request_per_root_per_phase",
+    )
+
+    assert phase_assessment["passed"] is True
+    assert phase_assessment["continuous_reuse_rate"] == 0.70
+    assert request_assessment["passed"] is False
+    assert request_assessment["continuous_reuse_rate"] == 0.40
+    assert request_assessment["eligible_tokens"] == 200
+    assert request_assessment["score_request_count"] == 2
+
+
 def test_existing_capacity_candidate_assessment_compares_reference_and_geometry(
     tmp_path,
 ) -> None:
@@ -434,15 +518,19 @@ def test_capacity_runner_passes_manifest_score_phases(tmp_path, monkeypatch) -> 
                     "variable": "working_set_blocks",
                     "value": 960,
                     "invariant_id": "fixed-shape",
+                    "score_grain": "first_request_per_root_per_phase",
+                    "score_request_ids": ["recall-a", "rerecall-a"],
                 },
             }
         ),
         encoding="utf-8",
     )
-    captured_phases = []
+    captured_scores = []
 
-    def fake_evaluate(*_args, score_phases, **_kwargs):
-        captured_phases.append(score_phases)
+    def fake_evaluate(
+        *_args, score_phases, score_request_ids, score_grain, **_kwargs
+    ):
+        captured_scores.append((score_phases, score_request_ids, score_grain))
         return {"passed": True, "failures": []}
 
     monkeypatch.setattr(
@@ -476,7 +564,17 @@ def test_capacity_runner_passes_manifest_score_phases(tmp_path, monkeypatch) -> 
     }
     assert report["capacity"]["chain"] == report["capacity"]["lru"]
     assert report["effective_context_extension_factor"] is None
-    assert captured_phases == [("recall", "rerecall")] * 2
+    assert report["capacity_contract"]["score_grain"] == (
+        "first_request_per_root_per_phase"
+    )
+    assert report["capacity_contract"]["score_request_count"] == 2
+    assert captured_scores == [
+        (
+            ("recall", "rerecall"),
+            ("recall-a", "rerecall-a"),
+            "first_request_per_root_per_phase",
+        )
+    ] * 2
 
 
 def test_fixed_point_fails_when_prefix_improves_but_throughput_regresses() -> None:

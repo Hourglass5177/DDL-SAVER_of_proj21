@@ -39,6 +39,7 @@ class RequestSpec:
 class CapacityExperimentSpec:
     value: int
     invariant_id: str = "fixed-12-roots-5-phases-v1"
+    score_grain: str = "first_request_per_root_per_phase"
 
 
 @dataclass(frozen=True)

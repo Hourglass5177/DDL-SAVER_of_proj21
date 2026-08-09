@@ -241,6 +241,21 @@ def test_capacity_family_changes_only_blocks_per_root():
         "variable": "reusable_working_set_blocks",
         "value": 480,
         "invariant_id": "fixed-12-roots-5-phases-v1",
+        "score_grain": "first_request_per_root_per_phase",
+        "score_request_ids": [
+            "canonical-capacity-0024",
+            "canonical-capacity-0025",
+            "canonical-capacity-0027",
+            "canonical-capacity-0029",
+            "canonical-capacity-0031",
+            "canonical-capacity-0033",
+            "canonical-capacity-0048",
+            "canonical-capacity-0049",
+            "canonical-capacity-0051",
+            "canonical-capacity-0053",
+            "canonical-capacity-0055",
+            "canonical-capacity-0057",
+        ],
     }
     assert len(rows) == 60
     assert {row["prompt_tokens"] for row in rows} == {
@@ -251,6 +266,35 @@ def test_capacity_family_changes_only_blocks_per_root():
         "canonical-capacity-0059"
     )
     assert manifest["output_probe"]["expected_source"] == "any_reused"
+
+
+def test_capacity_720_scores_first_request_for_each_root_after_each_barrier():
+    point = build_capacity_point(720)
+    rows = materialize_canonical_rows(point, _CharacterTokenizer(), request_rate=3.0)
+    manifest = build_canonical_manifest(
+        point,
+        rows,
+        _CharacterTokenizer(),
+        request_rate=3.0,
+    )
+
+    score_ids = manifest["capacity_experiment"]["score_request_ids"]
+    assert score_ids[:6] == [
+        "canonical-capacity-0024",
+        "canonical-capacity-0025",
+        "canonical-capacity-0027",
+        "canonical-capacity-0029",
+        "canonical-capacity-0031",
+        "canonical-capacity-0033",
+    ]
+    assert score_ids[6:] == [
+        "canonical-capacity-0048",
+        "canonical-capacity-0049",
+        "canonical-capacity-0051",
+        "canonical-capacity-0053",
+        "canonical-capacity-0055",
+        "canonical-capacity-0057",
+    ]
 
 
 def test_restored_fixed_prefix_and_model_route_coverage():
