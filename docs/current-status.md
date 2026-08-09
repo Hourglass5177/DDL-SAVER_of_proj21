@@ -374,6 +374,20 @@ Candidate repeat工件为`/root/autodl-tmp/direct-reserved-tier-growing-repeat-e
 Stage M/O/P/Q/R/S/T、evidence-ranked、demotion-recency或本次direct load覆盖的三级驱逐/加载动作；
 没有真实动作密度和明确关键路径就停止，不以参数扫描代替新结构。
 
+下一唯一书面Go为`promotion-source-slot-parallel-publish-copy.v1`。source-slot的完整incoming read、CRC、
+victim rewrite、catalog发布和exact CPU reserve全部不变；只把
+`complete_source_slot_exchange()`中阻塞scheduler的staging→reserved CPU rows逐块串行复制改为使用既有
+有界worker pool的固定stripe并行复制，等待全部完成后才返回并发布。它不新增pool、I/O、配置、状态、
+placement、allocator/ref count或rollback分支，也不混入SSD victim rewrite并行化。
+
+现有c4 raw中5次exchange的incoming/exchange blocks为80/80、80/80、75/60、80/80、80/72，终态复制
+合计372块/约452.6 MiB；SSD load完成到source-slot terminal event的wall分别为10.554、10.445、9.029、
+9.695和9.116 ms，属于真实阻塞路径。先在同一云端用1,216,512-byte页和60/75/80块形状做非模型copy
+microbench；80块wall至少降低3 ms或10%才允许实现，否则立即停止。实现后才允许一次继承c4 baseline的
+960-block固定点；必须保持15,200 score、逐phase不退、fallback 0、5/395/372 exchange闭合和0059输出
+有效，并且source-exchange wall或request/token throughput严格改善。失败即No-Go，不调worker数、stripe、
+rate或capacity。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
