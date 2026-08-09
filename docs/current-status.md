@@ -348,6 +348,21 @@ GPU DMA。
 tier-growing固定点Fast；物理prefix必须保持6,720、fallback为0、代表性输出有效，且最大promotion
 critical path或服务吞吐必须有正收益，否则No-Go。
 
+`30a5e41`已完成Fast。云端同形状microbench中，staged→direct的5/27/58块median分别为
+14.681→7.436 ms、48.378→18.781 ms和87.835→20.729 ms；58块减少67.105 ms/-76.4%，超过继续门槛。
+原生Fast工件为`/root/autodl-tmp/direct-reserved-tier-growing-fast-30a5e41/lru`：48/48、output有效、
+fallback 0且无event failure；`cpu-recall+recall`仍为6,720、全phase physical prefix仍为36,208，逐phase
+完全不变。SSD load P95从继承LRU的63.399降到27.609 ms/-56.45%，request/token throughput从
+2.952265 RPS/3,111.687 tok/s增至2.962162/3,122.119，均为+0.3353%；RSS peak减少74.2 MB。候选实际
+读取91块而baseline为90块，因此不能把收益解释为少做I/O；该候选只证明加载数据面优化，不证明
+placement、命中率或有效上下文扩展。
+
+独立代码终审未发现P0--P2：reserved CPU rows在terminal success前不可读取/驱逐，全部stripe结束后才
+发布；失败、取消或consumer消失会释放而不发布；source-slot和非promotion staging未变。当前Candidate
+Go只重复一次相同tier-growing候选，LRU继续只读继承。继续条件为48/48、output有效、fallback和event
+failure为0、6,720/36,208物理指标不变，SSD load P95严格低于LRU且request/token throughput均不低于
+LRU。任一失败即退役，不追加重复、rate、geometry或placement修改。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
