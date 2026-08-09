@@ -608,12 +608,12 @@ def build_agent_model_switch_point() -> WorkloadPointSpec:
 
 def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
     """Build a fixed-shape member of the single-variable capacity family."""
-    root_count = 12
-    if total_blocks < root_count or total_blocks % root_count:
+    scored_root_count = 6
+    if total_blocks < scored_root_count or total_blocks % scored_root_count:
         raise ValueError(
-            "capacity total blocks must be at least 12 and divide evenly across 12 roots"
+            "capacity scored blocks must be at least 6 and divide evenly across 6 roots"
         )
-    blocks_per_root = total_blocks // root_count
+    blocks_per_root = total_blocks // scored_root_count
     point_id = f"canonical-capacity-{total_blocks}-blocks"
     learn = tuple(f"capacity-learn-{index}" for index in range(6))
     shift = tuple(f"capacity-shift-{index}" for index in range(6))
@@ -638,13 +638,17 @@ def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
         ),
         (
             f"Fixed 12-root, five-phase capacity point with {blocks_per_root} "
-            f"blocks per root and {total_blocks} total reusable blocks."
+            f"blocks per root, {total_blocks} scored learn blocks, and "
+            f"{total_blocks} independent shift-pressure blocks."
         ),
         score_phases=("recall", "rerecall"),
         output_probe=True,
         output_probe_request_id="canonical-capacity-0059",
         output_probe_expected_source="any_reused",
-        capacity_experiment=CapacityExperimentSpec(total_blocks),
+        capacity_experiment=CapacityExperimentSpec(
+            total_blocks,
+            invariant_id="fixed-6-score-roots-equal-pressure-5-phases-v2",
+        ),
     )
 
 

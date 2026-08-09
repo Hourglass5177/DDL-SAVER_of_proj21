@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from collections import Counter
 
+import pytest
+
 from experiments.workload_generation.materialize import (
     build_canonical_manifest,
     materialize_canonical_rows,
@@ -212,8 +214,8 @@ def test_capacity_family_changes_only_blocks_per_root():
     smaller = build_capacity_point(480)
     larger = build_capacity_point(960)
     assert len(smaller.nodes) == len(larger.nodes) == 12
-    assert {node.block_count for node in smaller.nodes} == {40}
-    assert {node.block_count for node in larger.nodes} == {80}
+    assert {node.block_count for node in smaller.nodes} == {80}
+    assert {node.block_count for node in larger.nodes} == {160}
     assert len(smaller.requests) == len(larger.requests) == 60
     assert [
         (request.request_id, request.phase, request.leaf_id)
@@ -238,10 +240,15 @@ def test_capacity_family_changes_only_blocks_per_root():
     assert manifest["score_phases"] == ["recall", "rerecall"]
     assert manifest["capacity_experiment"] == {
         "schema_version": "saver.capacity-single-variable.v1",
-        "variable": "reusable_working_set_blocks",
+        "variable": "scored_working_set_blocks",
         "value": 480,
-        "invariant_id": "fixed-12-roots-5-phases-v1",
+        "scored_working_set_blocks": 480,
+        "pressure_blocks": 480,
+        "pressure_root_count": 6,
+        "pressure_relationship": "equal_independent_shift_roots",
+        "invariant_id": "fixed-6-score-roots-equal-pressure-5-phases-v2",
         "score_grain": "first_request_per_root_per_phase",
+        "score_root_count_per_barrier": 6,
         "score_request_ids": [
             "canonical-capacity-0024",
             "canonical-capacity-0025",
@@ -256,16 +263,38 @@ def test_capacity_family_changes_only_blocks_per_root():
             "canonical-capacity-0055",
             "canonical-capacity-0057",
         ],
+        "score_request_ids_by_phase": {
+            "recall": [
+                "canonical-capacity-0024",
+                "canonical-capacity-0025",
+                "canonical-capacity-0027",
+                "canonical-capacity-0029",
+                "canonical-capacity-0031",
+                "canonical-capacity-0033",
+            ],
+            "rerecall": [
+                "canonical-capacity-0048",
+                "canonical-capacity-0049",
+                "canonical-capacity-0051",
+                "canonical-capacity-0053",
+                "canonical-capacity-0055",
+                "canonical-capacity-0057",
+            ],
+        },
     }
     assert len(rows) == 60
     assert {row["prompt_tokens"] for row in rows} == {
-        (40 + request.suffix_blocks) * smaller.block_tokens
+        (80 + request.suffix_blocks) * smaller.block_tokens
         for request in smaller.requests
     }
     assert manifest["output_probe"]["target_request_id"] == (
         "canonical-capacity-0059"
     )
     assert manifest["output_probe"]["expected_source"] == "any_reused"
+
+    assert build_capacity_point(6).nodes[0].block_count == 1
+    with pytest.raises(ValueError, match="divide evenly across 6 roots"):
+        build_capacity_point(7)
 
 
 def test_capacity_720_scores_first_request_for_each_root_after_each_barrier():

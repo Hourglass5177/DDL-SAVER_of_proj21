@@ -29,6 +29,88 @@ from src.runtime.competition_metrics import (
 )
 
 
+ROOT_LABELS = tuple("abcdef")
+SCORE_IDS_BY_PHASE = {
+    phase: tuple(f"{phase}-{label}" for label in ROOT_LABELS)
+    for phase in ("recall", "rerecall")
+}
+SCORE_IDS = tuple(
+    request_id
+    for phase in ("recall", "rerecall")
+    for request_id in SCORE_IDS_BY_PHASE[phase]
+)
+
+
+def _write_capacity_contract(directory: Path, value: int = 12) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    blocks_per_root = value // 6
+    rows = []
+    for phase, root_kind in (
+        ("learn", "learn"),
+        ("shift", "shift"),
+        ("recall", "learn"),
+        ("reshift", "shift"),
+        ("rerecall", "learn"),
+    ):
+        for label in ROOT_LABELS:
+            rows.append(
+                {
+                    "request_id": f"{phase}-{label}",
+                    "phase": phase,
+                    "content_path": [f"{root_kind}-{label}"],
+                    "prefix_tokens": blocks_per_root,
+                    "block_tokens": 1,
+                }
+            )
+    trace = directory / "requests.jsonl"
+    trace.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    (directory / "manifest.json").write_text(
+        json.dumps(
+            {
+                "score_phases": ["recall", "rerecall"],
+                "capacity_experiment": {
+                    "schema_version": "saver.capacity-single-variable.v1",
+                    "variable": "scored_working_set_blocks",
+                    "value": value,
+                    "scored_working_set_blocks": value,
+                    "pressure_blocks": value,
+                    "pressure_root_count": 6,
+                    "pressure_relationship": "equal_independent_shift_roots",
+                    "invariant_id": "fixed-shape",
+                    "score_grain": "first_request_per_root_per_phase",
+                    "score_root_count_per_barrier": 6,
+                    "score_request_ids": list(SCORE_IDS),
+                    "score_request_ids_by_phase": {
+                        phase: list(ids)
+                        for phase, ids in SCORE_IDS_BY_PHASE.items()
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return trace
+
+
+def _scored_physical(recall: int, rerecall: int, eligible: int = 100) -> dict:
+    return {
+        "valid": True,
+        "per_request": [
+            {
+                "request_id": request_id,
+                "phase": phase,
+                "valid": True,
+                "eligible_tokens": eligible,
+                "continuous_reused_tokens": reused,
+            }
+            for phase, reused in (("recall", recall), ("rerecall", rerecall))
+            for request_id in SCORE_IDS_BY_PHASE[phase]
+        ],
+    }
+
+
 def test_integer_and_rate_boundaries_confirm_last_pass() -> None:
     integer = search_integer_boundary(
         lambda value, attempt: (value <= 13, f"attempt-{attempt}"),
@@ -243,27 +325,7 @@ def test_capacity_point_requires_output_physical_goodput_and_chain_throughput() 
             "failed": 0,
             "total_token_throughput": 100.0,
         },
-        "physical_prefix_reuse": {
-            "valid": True,
-            "continuous_reuse_rate": 0.20,
-            "by_phase": {
-                "learn": {
-                    "valid": True,
-                    "eligible_tokens": 100,
-                    "continuous_reused_tokens": 0,
-                },
-                "recall": {
-                    "valid": True,
-                    "eligible_tokens": 100,
-                    "continuous_reused_tokens": 70,
-                },
-                "rerecall": {
-                    "valid": True,
-                    "eligible_tokens": 300,
-                    "continuous_reused_tokens": 170,
-                },
-            },
-        },
+        "physical_prefix_reuse": _scored_physical(70, 50),
         "output_comparison": {"all_match": None},
         "output_qualification": {"required": True, "valid": True},
     }
@@ -298,9 +360,33 @@ def test_capacity_point_requires_output_physical_goodput_and_chain_throughput() 
         offered_rps=1.0,
         lru_reference=lru,
         score_phases=("recall", "rerecall"),
+        score_request_ids=SCORE_IDS,
+        score_request_ids_by_phase=SCORE_IDS_BY_PHASE,
+        score_grain="first_request_per_root_per_phase",
     )
-    assert assessment["passed"]
+    assert assessment["passed"] is False
     assert assessment["continuous_reuse_rate"] == pytest.approx(0.60)
+    assert assessment["score_barriers"]["recall"]["continuous_reuse_rate"] == 0.70
+    assert assessment["score_barriers"]["recall"]["meets_minimum"] is True
+    assert assessment["score_barriers"]["rerecall"]["continuous_reuse_rate"] == 0.50
+    assert assessment["score_barriers"]["rerecall"]["meets_minimum"] is False
+
+    for item in chain["physical_prefix_reuse"]["per_request"]:
+        if item["phase"] == "rerecall":
+            item["continuous_reused_tokens"] = 60
+    assessment = evaluate_capacity_point(
+        chain,
+        rows,
+        policy="chain",
+        offered_rps=1.0,
+        lru_reference=lru,
+        score_phases=("recall", "rerecall"),
+        score_request_ids=SCORE_IDS,
+        score_request_ids_by_phase=SCORE_IDS_BY_PHASE,
+        score_grain="first_request_per_root_per_phase",
+    )
+    assert assessment["passed"] is True
+    assert assessment["continuous_reuse_rate"] == pytest.approx(0.65)
     assert assessment["request_goodput"] == 1.0
     assert assessment["ttft_s"]["p95"] == 1.0
     assert assessment["e2e_s"]["p95"] == 2.0
@@ -313,6 +399,9 @@ def test_capacity_point_requires_output_physical_goodput_and_chain_throughput() 
         offered_rps=1.0,
         lru_reference=lru,
         score_phases=("recall", "rerecall"),
+        score_request_ids=SCORE_IDS,
+        score_request_ids_by_phase=SCORE_IDS_BY_PHASE,
+        score_grain="first_request_per_root_per_phase",
     )
     assert assessment["checks"]["chain_token_throughput"] is False
 
@@ -325,6 +414,37 @@ def test_capacity_point_requires_output_physical_goodput_and_chain_throughput() 
         offered_rps=1.0,
         lru_reference=lru,
         score_phases=("recall", "rerecall"),
+        score_request_ids=SCORE_IDS,
+        score_request_ids_by_phase=SCORE_IDS_BY_PHASE,
+        score_grain="first_request_per_root_per_phase",
+    )
+    assert assessment["checks"]["data_plane_fallback_non_regression"] is False
+
+    chain["physical_prefix_reuse"]["valid"] = False
+    assessment = evaluate_capacity_point(
+        chain,
+        rows,
+        policy="chain",
+        offered_rps=1.0,
+        lru_reference=lru,
+        score_phases=("recall", "rerecall"),
+        score_request_ids=SCORE_IDS,
+        score_request_ids_by_phase=SCORE_IDS_BY_PHASE,
+        score_grain="first_request_per_root_per_phase",
+    )
+    assert assessment["checks"]["physical_reuse"] is False
+
+    chain["physical_prefix_reuse"]["valid"] = True
+    lru_with_fallback = {**chain, "saver": {"event_counts": {"fallback": 1}}}
+    assessment = evaluate_capacity_point(
+        lru_with_fallback,
+        rows,
+        policy="lru",
+        offered_rps=1.0,
+        score_phases=("recall", "rerecall"),
+        score_request_ids=SCORE_IDS,
+        score_request_ids_by_phase=SCORE_IDS_BY_PHASE,
+        score_grain="first_request_per_root_per_phase",
     )
     assert assessment["checks"]["data_plane_fallback_non_regression"] is False
 
@@ -339,39 +459,20 @@ def test_capacity_request_grain_excludes_immediate_phase_repeats() -> None:
             "total_token_throughput": 100.0,
         },
         "physical_prefix_reuse": {
-            "valid": True,
-            "by_phase": {
-                "recall": {
-                    "valid": True,
-                    "eligible_tokens": 400,
-                    "continuous_reused_tokens": 280,
-                }
-            },
+            **_scored_physical(40, 40),
             "per_request": [
-                {
-                    "request_id": "first-a",
-                    "valid": True,
-                    "eligible_tokens": 100,
-                    "continuous_reused_tokens": 40,
-                },
-                {
-                    "request_id": "repeat-a",
-                    "valid": True,
-                    "eligible_tokens": 100,
-                    "continuous_reused_tokens": 100,
-                },
-                {
-                    "request_id": "first-b",
-                    "valid": True,
-                    "eligible_tokens": 100,
-                    "continuous_reused_tokens": 40,
-                },
-                {
-                    "request_id": "repeat-b",
-                    "valid": True,
-                    "eligible_tokens": 100,
-                    "continuous_reused_tokens": 100,
-                },
+                *_scored_physical(40, 40)["per_request"],
+                *[
+                    {
+                        "request_id": f"repeat-{phase}-{label}",
+                        "phase": phase,
+                        "valid": True,
+                        "eligible_tokens": 100,
+                        "continuous_reused_tokens": 100,
+                    }
+                    for phase in ("recall", "rerecall")
+                    for label in ROOT_LABELS
+                ],
             ],
         },
         "output_qualification": {"required": True, "valid": True},
@@ -393,24 +494,52 @@ def test_capacity_request_grain_excludes_immediate_phase_repeats() -> None:
         rows,
         policy="lru",
         offered_rps=1.0,
-        score_phases=("recall",),
+        score_phases=("recall", "rerecall"),
     )
     request_assessment = evaluate_capacity_point(
         result,
         rows,
         policy="lru",
         offered_rps=1.0,
-        score_phases=("recall",),
-        score_request_ids=("first-a", "first-b"),
+        score_phases=("recall", "rerecall"),
+        score_request_ids=SCORE_IDS,
+        score_request_ids_by_phase=SCORE_IDS_BY_PHASE,
+        score_grain="first_request_per_root_per_phase",
+    )
+    wrong_grain_assessment = evaluate_capacity_point(
+        result,
+        rows,
+        policy="lru",
+        offered_rps=1.0,
+        score_phases=("recall", "rerecall"),
+        score_request_ids=SCORE_IDS,
+        score_request_ids_by_phase=SCORE_IDS_BY_PHASE,
+        score_grain="phase",
+    )
+    swapped_ids = {
+        "recall": SCORE_IDS_BY_PHASE["rerecall"],
+        "rerecall": SCORE_IDS_BY_PHASE["recall"],
+    }
+    swapped_assessment = evaluate_capacity_point(
+        result,
+        rows,
+        policy="lru",
+        offered_rps=1.0,
+        score_phases=("recall", "rerecall"),
+        score_request_ids=SCORE_IDS,
+        score_request_ids_by_phase=swapped_ids,
         score_grain="first_request_per_root_per_phase",
     )
 
-    assert phase_assessment["passed"] is True
-    assert phase_assessment["continuous_reuse_rate"] == 0.70
+    assert phase_assessment["passed"] is False
+    assert phase_assessment["continuous_reuse_rate"] is None
     assert request_assessment["passed"] is False
     assert request_assessment["continuous_reuse_rate"] == 0.40
-    assert request_assessment["eligible_tokens"] == 200
-    assert request_assessment["score_request_count"] == 2
+    assert request_assessment["eligible_tokens"] == 1200
+    assert request_assessment["score_request_count"] == 12
+    assert wrong_grain_assessment["passed"] is False
+    assert wrong_grain_assessment["continuous_reuse_rate"] is None
+    assert swapped_assessment["continuous_reuse_rate"] is None
 
 
 def test_existing_capacity_candidate_assessment_compares_reference_and_geometry(
@@ -425,19 +554,10 @@ def test_existing_capacity_candidate_assessment_compares_reference_and_geometry(
                 "failed": 0,
                 "total_token_throughput": token_throughput,
             },
-            "physical_prefix_reuse": {
-                "valid": True,
-                "by_phase": {
-                    "recall": {
-                        "valid": True,
-                        "eligible_tokens": 100,
-                        "continuous_reused_tokens": reuse,
-                    }
-                },
-            },
+            "physical_prefix_reuse": _scored_physical(reuse, reuse),
             "output_qualification": {"required": True, "valid": True},
             "saver": {
-                "event_counts": {"promotion_fallback": 1},
+                "event_counts": {},
                 "cache_geometry": {
                     "valid": True,
                     "cpu_logical_blocks": 192,
@@ -463,7 +583,10 @@ def test_existing_capacity_candidate_assessment_compares_reference_and_geometry(
         candidate,
         rows,
         reference,
-        score_phases=("recall",),
+        score_phases=("recall", "rerecall"),
+        score_request_ids=SCORE_IDS,
+        score_request_ids_by_phase=SCORE_IDS_BY_PHASE,
+        score_grain="first_request_per_root_per_phase",
         minimum_cpu_blocks=192,
         minimum_ssd_blocks=224,
         maximum_logical_block_bytes=2048,
@@ -478,6 +601,19 @@ def test_existing_capacity_candidate_assessment_compares_reference_and_geometry(
     assert "goodput" not in assessment["checks"]
     assert "reference_output_correct" not in assessment["checks"]
 
+    reference["physical_prefix_reuse"]["valid"] = False
+    invalid_reference = assess_capacity_candidate(
+        candidate,
+        rows,
+        reference,
+        score_phases=("recall", "rerecall"),
+        score_request_ids=SCORE_IDS,
+        score_request_ids_by_phase=SCORE_IDS_BY_PHASE,
+        score_grain="first_request_per_root_per_phase",
+    )
+    assert invalid_reference["checks"]["reference_physical_valid"] is False
+    reference["physical_prefix_reuse"]["valid"] = True
+
     candidate_dir = tmp_path / "candidate"
     reference_dir = tmp_path / "reference"
     candidate_dir.mkdir()
@@ -487,8 +623,8 @@ def test_existing_capacity_candidate_assessment_compares_reference_and_geometry(
         json.dumps(rows[0]) + "\n", encoding="utf-8"
     )
     (reference_dir / "result.json").write_text(json.dumps(reference), encoding="utf-8")
+    _write_capacity_contract(tmp_path, 12)
     manifest = tmp_path / "manifest.json"
-    manifest.write_text(json.dumps({"score_phases": ["recall"]}), encoding="utf-8")
     cli_assessment = _assess_capacity(
         Namespace(
             candidate_result=candidate_dir,
@@ -506,31 +642,25 @@ def test_existing_capacity_candidate_assessment_compares_reference_and_geometry(
 
 
 def test_capacity_runner_passes_manifest_score_phases(tmp_path, monkeypatch) -> None:
-    trace = tmp_path / "960" / "requests.jsonl"
-    trace.parent.mkdir()
-    trace.write_text("", encoding="utf-8")
-    (trace.parent / "manifest.json").write_text(
-        json.dumps(
-            {
-                "score_phases": ["recall", "rerecall"],
-                "capacity_experiment": {
-                    "schema_version": "saver.capacity-single-variable.v1",
-                    "variable": "working_set_blocks",
-                    "value": 960,
-                    "invariant_id": "fixed-shape",
-                    "score_grain": "first_request_per_root_per_phase",
-                    "score_request_ids": ["recall-a", "rerecall-a"],
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
+    trace = _write_capacity_contract(tmp_path / "12", 12)
     captured_scores = []
 
     def fake_evaluate(
-        *_args, score_phases, score_request_ids, score_grain, **_kwargs
+        *_args,
+        score_phases,
+        score_request_ids,
+        score_request_ids_by_phase,
+        score_grain,
+        **_kwargs,
     ):
-        captured_scores.append((score_phases, score_request_ids, score_grain))
+        captured_scores.append(
+            (
+                score_phases,
+                score_request_ids,
+                score_request_ids_by_phase,
+                score_grain,
+            )
+        )
         return {"passed": True, "failures": []}
 
     monkeypatch.setattr(
@@ -546,20 +676,20 @@ def test_capacity_runner_passes_manifest_score_phases(tmp_path, monkeypatch) -> 
             output_dir=tmp_path / "out",
             trace=tmp_path / "{value}" / "requests.jsonl",
             request_rate=1.0,
-            start_capacity=960,
-            max_capacity=960,
-            capacity_resolution=240,
+            start_capacity=12,
+            max_capacity=12,
+            capacity_resolution=6,
             confirmations=1,
             minimum_reuse_rate=0.60,
         )
     )
 
     assert report["capacity"]["lru"] == {
-        "max_passing": 960,
+        "max_passing": 12,
         "first_failing": None,
         "confirmed": False,
         "records": [
-            {"value": 960, "attempt": 1, "passed": True, "reason": ""}
+            {"value": 12, "attempt": 1, "passed": True, "reason": ""}
         ],
     }
     assert report["capacity"]["chain"] == report["capacity"]["lru"]
@@ -567,14 +697,98 @@ def test_capacity_runner_passes_manifest_score_phases(tmp_path, monkeypatch) -> 
     assert report["capacity_contract"]["score_grain"] == (
         "first_request_per_root_per_phase"
     )
-    assert report["capacity_contract"]["score_request_count"] == 2
+    assert report["capacity_contract"]["score_request_count"] == 12
+    assert report["capacity_contract"]["score_root_count_per_barrier"] == 6
+    assert report["capacity_contract"]["pressure_relationship"] == (
+        "equal_independent_shift_roots"
+    )
     assert captured_scores == [
         (
             ("recall", "rerecall"),
-            ("recall-a", "rerecall-a"),
+            (
+                "recall-a",
+                "recall-b",
+                "recall-c",
+                "recall-d",
+                "recall-e",
+                "recall-f",
+                "rerecall-a",
+                "rerecall-b",
+                "rerecall-c",
+                "rerecall-d",
+                "rerecall-e",
+                "rerecall-f",
+            ),
+            {
+                phase: list(ids) for phase, ids in SCORE_IDS_BY_PHASE.items()
+            },
             "first_request_per_root_per_phase",
         )
     ] * 2
+
+
+@pytest.mark.parametrize("drift", ["ids", "roots", "repeat", "order"])
+def test_capacity_runner_rejects_cross_value_family_drift_before_native(
+    tmp_path, monkeypatch, drift
+) -> None:
+    _write_capacity_contract(tmp_path / "12", 12)
+    second = _write_capacity_contract(tmp_path / "24", 24)
+    rows = [json.loads(line) for line in second.read_text().splitlines()]
+    manifest_path = second.with_name("manifest.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if drift == "ids":
+        replacements = {}
+        for row in rows:
+            if row["phase"] in ("recall", "rerecall"):
+                old = row["request_id"]
+                row["request_id"] = f"{old}-v2"
+                replacements[old] = row["request_id"]
+        contract = manifest["capacity_experiment"]
+        contract["score_request_ids"] = [
+            replacements[request_id] for request_id in contract["score_request_ids"]
+        ]
+        contract["score_request_ids_by_phase"] = {
+            phase: [replacements[request_id] for request_id in request_ids]
+            for phase, request_ids in contract["score_request_ids_by_phase"].items()
+        }
+    elif drift == "roots":
+        for row in rows:
+            row["content_path"] = [f"v2-{row['content_path'][0]}"]
+    elif drift == "repeat":
+        rows.append({**rows[-1], "request_id": "rerecall-repeat-f"})
+    else:
+        rows[0], rows[1] = rows[1], rows[0]
+    second.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    native_calls = []
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.run_native",
+        lambda *_args, **kwargs: (
+            native_calls.append(kwargs["trace"])
+            or ({"requests": {"request_rate": 1.0}}, [])
+        ),
+    )
+    monkeypatch.setattr(
+        "experiments.run_competition_metrics.evaluate_capacity_point",
+        lambda *_args, **_kwargs: {"passed": True, "failures": []},
+    )
+    with pytest.raises(RuntimeError, match="scoring family"):
+        _run_capacity(
+            Namespace(
+                output_dir=tmp_path / "out",
+                trace=tmp_path / "{value}" / "requests.jsonl",
+                request_rate=1.0,
+                start_capacity=12,
+                max_capacity=24,
+                capacity_resolution=6,
+                confirmations=1,
+                minimum_reuse_rate=0.60,
+            )
+        )
+    assert native_calls == [tmp_path / "12" / "requests.jsonl"]
 
 
 def test_fixed_point_fails_when_prefix_improves_but_throughput_regresses() -> None:
@@ -744,7 +958,90 @@ def test_capacity_trace_requires_explicit_single_variable_contract(tmp_path) -> 
         '"variable":"working_set_prefixes","value":10,"invariant_id":"fixed-shape"}}\n',
         encoding="utf-8",
     )
-    assert validate_capacity_contract(trace, 10) == "fixed-shape"
+    with pytest.raises(RuntimeError, match="single-variable"):
+        validate_capacity_contract(trace, 10)
+
+    trace = _write_capacity_contract(tmp_path, 12)
+    assert validate_capacity_contract(trace, 12) == "fixed-shape"
+
+
+def test_capacity_trace_contract_rejects_score_and_root_drift(tmp_path) -> None:
+    trace = _write_capacity_contract(tmp_path, 12)
+    manifest_path = tmp_path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["capacity_experiment"]["score_request_ids_by_phase"]["recall"][0] = (
+        "rerecall-a"
+    )
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="single-variable"):
+        validate_capacity_contract(trace, 12)
+
+    for replacement in (
+        list(SCORE_IDS_BY_PHASE["recall"][:5]),
+        [*SCORE_IDS_BY_PHASE["recall"], "recall-extra"],
+    ):
+        trace = _write_capacity_contract(tmp_path, 12)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["capacity_experiment"]["score_request_ids_by_phase"][
+            "recall"
+        ] = replacement
+        manifest["capacity_experiment"]["score_request_ids"] = [
+            *replacement,
+            *SCORE_IDS_BY_PHASE["rerecall"],
+        ]
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with pytest.raises(RuntimeError, match="single-variable"):
+            validate_capacity_contract(trace, 12)
+
+    trace = _write_capacity_contract(tmp_path, 12)
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    next(row for row in rows if row["request_id"] == "rerecall-a")[
+        "content_path"
+    ] = ["learn-z"]
+    trace.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="single-variable"):
+        validate_capacity_contract(trace, 12)
+
+    trace = _write_capacity_contract(tmp_path, 12)
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    next(row for row in rows if row["request_id"] == "recall-a")[
+        "prefix_tokens"
+    ] = 3
+    next(row for row in rows if row["request_id"] == "recall-b")[
+        "prefix_tokens"
+    ] = 1
+    trace.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="single-variable"):
+        validate_capacity_contract(trace, 12)
+
+    trace = _write_capacity_contract(tmp_path, 12)
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    next(row for row in rows if row["request_id"] == "reshift-a")[
+        "prefix_tokens"
+    ] = 3
+    next(row for row in rows if row["request_id"] == "reshift-b")[
+        "prefix_tokens"
+    ] = 1
+    trace.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="single-variable"):
+        validate_capacity_contract(trace, 12)
+
+    trace = _write_capacity_contract(tmp_path, 12)
+    rows = [json.loads(line) for line in trace.read_text().splitlines()]
+    next(row for row in rows if row["request_id"] == "shift-a")[
+        "content_path"
+    ] = ["learn-a"]
+    trace.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match="single-variable"):
+        validate_capacity_contract(trace, 12)
 
 
 def test_failed_native_subprocess_cannot_reuse_stale_result(tmp_path, monkeypatch) -> None:

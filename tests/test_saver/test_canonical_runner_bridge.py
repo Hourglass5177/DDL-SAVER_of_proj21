@@ -235,14 +235,16 @@ def test_native_geometry_rejects_model_length_larger_than_gpu_cache():
     validate_native_geometry(args, requests)
 
 
-def test_capacity_family_value_is_total_blocks_with_fixed_prefix_geometry():
+def test_capacity_family_value_is_scored_blocks_with_equal_pressure_geometry():
     point = build_capacity_point(960)
 
     assert point.point_id == "canonical-capacity-960-blocks"
-    assert {node.block_count for node in point.nodes} == {80}
-    assert sum(node.block_count for node in point.nodes) == 960
-    assert len([node for node in point.nodes if "learn" in node.content_id]) == 6
-    assert len([node for node in point.nodes if "shift" in node.content_id]) == 6
+    assert {node.block_count for node in point.nodes} == {160}
+    learn = [node for node in point.nodes if "learn" in node.content_id]
+    shift = [node for node in point.nodes if "shift" in node.content_id]
+    assert len(learn) == len(shift) == 6
+    assert sum(node.block_count for node in learn) == 960
+    assert sum(node.block_count for node in shift) == 960
     assert {request.phase for request in point.requests} == {
         "learn",
         "shift",
@@ -258,15 +260,15 @@ def test_capacity_family_value_is_total_blocks_with_fixed_prefix_geometry():
     ]
     assert len(point.requests) == 60
 
-    minimum = build_capacity_point(12)
+    minimum = build_capacity_point(6)
     intermediate = build_capacity_point(720)
     assert {node.block_count for node in minimum.nodes} == {1}
-    assert {node.block_count for node in intermediate.nodes} == {60}
+    assert {node.block_count for node in intermediate.nodes} == {120}
 
-    with pytest.raises(ValueError, match="at least 12"):
+    with pytest.raises(ValueError, match="at least 6"):
         build_capacity_point(0)
     with pytest.raises(ValueError, match="divide evenly"):
-        build_capacity_point(13)
+        build_capacity_point(7)
 
 
 class _Stream:

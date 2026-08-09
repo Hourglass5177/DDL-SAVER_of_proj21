@@ -414,8 +414,12 @@ def build_canonical_manifest(
     }
     if point.capacity_experiment is not None:
         score_phases = set(point.score_phases)
+        node_by_id = {node.content_id: node for node in point.nodes}
         seen_roots: set[tuple[str, str]] = set()
         score_request_ids: list[str] = []
+        score_request_ids_by_phase = {
+            phase: [] for phase in point.score_phases
+        }
         for request in point.requests:
             if request.phase not in score_phases:
                 continue
@@ -425,13 +429,32 @@ def build_canonical_manifest(
                 continue
             seen_roots.add(score_key)
             score_request_ids.append(request.request_id)
+            score_request_ids_by_phase[request.phase].append(request.request_id)
+        scored_roots = {
+            root_id for phase, root_id in seen_roots if phase == point.score_phases[0]
+        }
+        pressure_roots = {
+            point.content_path(request.leaf_id)[0].content_id
+            for request in point.requests
+            if request.phase == "shift"
+        }
         manifest["capacity_experiment"] = {
             "schema_version": "saver.capacity-single-variable.v1",
-            "variable": "reusable_working_set_blocks",
+            "variable": "scored_working_set_blocks",
             "value": point.capacity_experiment.value,
+            "scored_working_set_blocks": sum(
+                node_by_id[root_id].block_count for root_id in scored_roots
+            ),
+            "pressure_blocks": sum(
+                node_by_id[root_id].block_count for root_id in pressure_roots
+            ),
+            "pressure_root_count": len(pressure_roots),
+            "pressure_relationship": "equal_independent_shift_roots",
             "invariant_id": point.capacity_experiment.invariant_id,
             "score_grain": point.capacity_experiment.score_grain,
+            "score_root_count_per_barrier": len(seen_roots) // len(score_phases),
             "score_request_ids": score_request_ids,
+            "score_request_ids_by_phase": score_request_ids_by_phase,
         }
     return manifest
 

@@ -635,6 +635,45 @@ request/token throughput为2.942785 RPS/3,107.581 tok/s，相对LRU均为-0.0159
 reciprocal victim，且在写代码前给出720 first-root目标请求、物理动作密度和吞吐成本上界。当前不得运行
 新模型点或把旧grain正收益宣传为容量收益。
 
+上述统一所有权审查已经完成并判No-Go。720 LRU与frequency raw都缺GPU逐key resident/victim、CPU普通
+eviction victim ID和SSD replacement删除key，不能重建任一时刻的全局duplicate/unique union。可闭合的
+动作里，120次/1,763 block-occurrence deferred SSD发布和14次/620 block-occurrence ordinary promotion
+确实制造大量副本；但删CPU、删SSD、promotion配对换槽和duplicate-first victim分别重复已失败的Stage
+M、R/S、Q/T和Stage F。frequency raw的两次完整60-block source-slot发生在0020/0030；前者虽早于全部
+first-root却搬运shift root，后者已晚于前四个recall首访。即使极宽松地假设两者都跨两次barrier兑现，
+相对LRU净增上限仍只有3,840 tokens，低于原定4,096；严格直接因果最多只有960 tokens。frequency平局
+时反向保留旧内容同样最多定向补0027的960 tokens，既
+无法由raw证明实际兑现，也会迎合当前older-learn评分顺序而伤害drift/新热点，因此不实现、不跑模型。
+
+审查同时发现容量family仍有更根本的口径错误：`build_capacity_point(720)`把720平均分给12个root，正式
+first-root却只评分6个learn root，所以真实scored working set只有360 blocks，另360只是shift pressure。
+旧480/720/960名称、阈值和结果都不能组成有效上下文倍率；这些工件继续只作placement/事务诊断。
+
+当前唯一任务改为修复既有capacity family本身，不新增第二套场景：输入`value`明确表示6个scored learn
+root的总blocks，6个shift root作为等量独立pressure写入manifest；继续使用每个score barrier中每个root
+第一次请求，但capacity模式缺少这些ID时必须直接报无效，不能回退phase聚合。评估分别报告并判定recall
+与rerecall，不能用pooled平均掩盖某个barrier全失；同一搜索中的grain、每barrier root数和pressure关系
+必须一致。先完成builder/materializer、runner/evaluator和聚焦测试，不运行模型；修复闭合后再另写新的
+LRU固定点Go，旧工件不重命名、不重算成容量baseline。
+
+该capacity修复已经闭合。builder现在把`value`平均分给6个scored learn root，并生成等量且独立的6个
+shift pressure root；manifest同时记录逐barrier first-root IDs。runner直接核对active trace的五phase、
+完整请求顺序、每root `value/6` geometry、scored/pressure分离与跨value同shape，不再只信manifest；LRU、
+chain和standalone assessment都要求全run physical有效、recall/rerecall各6条证据分别过线且fallback为0。
+独立终审提出的manifest虚报、5/7 barrier错分、全局physical无效、跨value root/repeat漂移、reference
+漏检和LRU fallback豁免均已修复。三份聚焦测试共72项通过，受影响compileall和`git diff --check`通过。
+
+下一唯一书面Go为`scored-working-set-lower-bound-120.v2`。只物化并运行一次修复后capacity family的FP8
+LRU 120-block点：6个learn root各20 blocks，6个shift root各20 blocks，因此正式scored working set为
+120 blocks、等量pressure为120 blocks，不能把二者相加或互换命名。Qwen3-4B、3 RPS、FP8/Triton、
+GPU/CPU/SSD 160/192/224 blocks、CPU/SSD 233,570,304/272,512,128 bytes、60请求、64-token suffix和
+32 output tokens保持既有数据面配置；旧工件不继承、不作reference，本次不运行chain。
+
+继续条件为60/60、output/physical/geometry有效、fallback和event failure为0，recall与rerecall两个
+barrier的first-root连续复用率都至少60%，request throughput至少2.85 RPS。通过只登记一个观测lower
+bound，仍不发布容量倍率；失败则停止搜索并重审更小固定点，不在本run调value、rate、dtype、geometry
+或策略。只有该点通过后，才另写下一容量点或新placement候选Go。
+
 容量与吞吐搜索器另有一个已修测量错误：搜索到maximum仍全通过但没有`first_failing`时，现在保留
 `max_passing`作为删失下界但令`confirmed=false`，scorecard不再发布伪精确倍率；当前reference tuple
 形状经独立审计一致，无需修改。

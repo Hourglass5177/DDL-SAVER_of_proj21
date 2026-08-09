@@ -263,56 +263,89 @@ def _score_phase_reuse(
     result: dict,
     score_phases: tuple[str, ...] | list[str],
     score_request_ids: tuple[str, ...] | list[str] = (),
+    score_request_ids_by_phase: dict[str, tuple[str, ...] | list[str]] | None = None,
+    score_grain: str | None = None,
 ) -> dict:
     physical = result["physical_prefix_reuse"]
+    selected_phases = tuple(score_phases)
     selected_request_ids = tuple(score_request_ids)
-    if selected_request_ids:
-        by_id = {
-            str(item.get("request_id")): item
-            for item in physical.get("per_request", ())
+    selected_ids_by_phase = score_request_ids_by_phase or {}
+    if (
+        score_grain != "first_request_per_root_per_phase"
+        or selected_phases != ("recall", "rerecall")
+        or tuple(selected_ids_by_phase) != selected_phases
+        or any(len(selected_ids_by_phase[phase]) != 6 for phase in selected_phases)
+        or tuple(
+            request_id
+            for phase in selected_phases
+            for request_id in selected_ids_by_phase[phase]
+        )
+        != selected_request_ids
+        or len(set(selected_request_ids)) != 12
+    ):
+        return {
+            "valid": False,
+            "eligible_tokens": None,
+            "continuous_reused_tokens": None,
+            "continuous_reuse_rate": None,
+            "by_phase": {},
         }
-        selected = [by_id.get(request_id, {}) for request_id in selected_request_ids]
+
+    by_id = {
+        str(item.get("request_id")): item for item in physical.get("per_request", ())
+    }
+    selected = [by_id.get(request_id, {}) for request_id in selected_request_ids]
+    by_phase: dict[str, dict] = {}
+    for phase in selected_phases:
+        phase_ids = tuple(selected_ids_by_phase[phase])
+        phase_items = [by_id.get(request_id, {}) for request_id in phase_ids]
+        phase_valid = all(
+            item.get("request_id") == request_id
+            and item.get("phase") == phase
+            and item.get("valid") is True
+            for request_id, item in zip(phase_ids, phase_items)
+        )
         eligible_tokens = sum(
-            int(item.get("eligible_tokens", 0) or 0) for item in selected
+            int(item.get("eligible_tokens", 0) or 0) for item in phase_items
         )
         reused_tokens = sum(
-            int(item.get("continuous_reused_tokens", 0) or 0) for item in selected
+            int(item.get("continuous_reused_tokens", 0) or 0)
+            for item in phase_items
         )
-        return {
-            "valid": all(
-                item.get("request_id") == request_id and item.get("valid") is True
-                for request_id, item in zip(selected_request_ids, selected)
-            ),
-            "eligible_tokens": eligible_tokens,
-            "continuous_reused_tokens": reused_tokens,
+        by_phase[phase] = {
+            "valid": phase_valid,
+            "request_count": len(phase_items),
+            "eligible_tokens": eligible_tokens if phase_valid else None,
+            "continuous_reused_tokens": reused_tokens if phase_valid else None,
             "continuous_reuse_rate": (
-                reused_tokens / eligible_tokens if eligible_tokens else None
+                reused_tokens / eligible_tokens
+                if phase_valid and eligible_tokens
+                else None
             ),
         }
-    selected_phases = tuple(score_phases)
-    if not selected_phases:
-        return {
-            "valid": physical.get("valid") is True,
-            "eligible_tokens": physical.get("eligible_tokens"),
-            "continuous_reused_tokens": physical.get("continuous_reused_tokens"),
-            "continuous_reuse_rate": physical.get("continuous_reuse_rate"),
-        }
-    selected = [
-        physical.get("by_phase", {}).get(phase, {}) for phase in selected_phases
-    ]
+    valid = (
+        all(
+            item.get("request_id") == request_id and item.get("valid") is True
+            for request_id, item in zip(selected_request_ids, selected)
+        )
+        and sum(item["request_count"] for item in by_phase.values())
+        == len(selected_request_ids)
+        and all(item["valid"] for item in by_phase.values())
+    )
     eligible_tokens = sum(
-        int(item.get("eligible_tokens", 0) or 0) for item in selected
+        int(item["eligible_tokens"] or 0) for item in by_phase.values()
     )
     reused_tokens = sum(
-        int(item.get("continuous_reused_tokens", 0) or 0) for item in selected
+        int(item["continuous_reused_tokens"] or 0) for item in by_phase.values()
     )
     return {
-        "valid": all(item.get("valid") is True for item in selected),
-        "eligible_tokens": eligible_tokens,
-        "continuous_reused_tokens": reused_tokens,
+        "valid": valid,
+        "eligible_tokens": eligible_tokens if valid else None,
+        "continuous_reused_tokens": reused_tokens if valid else None,
         "continuous_reuse_rate": (
-            reused_tokens / eligible_tokens if eligible_tokens else None
+            reused_tokens / eligible_tokens if valid and eligible_tokens else None
         ),
+        "by_phase": by_phase,
     }
 
 
@@ -326,16 +359,38 @@ def evaluate_capacity_point(
     minimum_reuse_rate: float = CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE,
     score_phases: tuple[str, ...] | list[str] = (),
     score_request_ids: tuple[str, ...] | list[str] = (),
+    score_request_ids_by_phase: dict[str, tuple[str, ...] | list[str]] | None = None,
     score_grain: str | None = None,
 ) -> dict:
     """Evaluate capacity using scored reuse phases and raw service throughput."""
     selected_phases = tuple(score_phases)
     selected_request_ids = tuple(score_request_ids)
     scored_reuse = _score_phase_reuse(
-        result, selected_phases, selected_request_ids
+        result,
+        selected_phases,
+        selected_request_ids,
+        score_request_ids_by_phase,
+        score_grain,
     )
-    physical_valid = scored_reuse["valid"]
+    physical_valid = (
+        result.get("physical_prefix_reuse", {}).get("valid") is True
+        and scored_reuse["valid"]
+    )
     reuse_rate = scored_reuse["continuous_reuse_rate"]
+    score_barriers = {
+        phase: {
+            **item,
+            "meets_minimum": (
+                item["valid"] is True
+                and isinstance(item["continuous_reuse_rate"], (int, float))
+                and float(item["continuous_reuse_rate"]) >= minimum_reuse_rate
+            ),
+        }
+        for phase, item in scored_reuse["by_phase"].items()
+    }
+    barriers_meet_minimum = bool(score_barriers) and all(
+        item["meets_minimum"] for item in score_barriers.values()
+    )
     request_performance = summarize_request_performance(
         result,
         request_rows,
@@ -343,9 +398,6 @@ def evaluate_capacity_point(
     )
     request_goodput = float(result["requests"]["request_throughput"])
     fallback_count = _fallback_count(result)
-    reference_fallback_count = (
-        _fallback_count(lru_reference) if lru_reference is not None else 0
-    )
     checks = {
         "output_correct": (
             int(result["requests"]["failed"]) == 0
@@ -355,12 +407,12 @@ def evaluate_capacity_point(
             physical_valid
             and isinstance(reuse_rate, (int, float))
             and float(reuse_rate) >= minimum_reuse_rate
+            and barriers_meet_minimum
         ),
         "goodput": (
             request_goodput >= offered_rps * CAPACITY_MINIMUM_GOODPUT_RATIO
         ),
-        "data_plane_fallback_non_regression": policy == "lru"
-        or fallback_count <= reference_fallback_count,
+        "data_plane_fallback_non_regression": fallback_count == 0,
         "chain_token_throughput": (
             policy != "chain"
             or (
@@ -376,11 +428,10 @@ def evaluate_capacity_point(
         "failures": [name for name, passed in checks.items() if not passed],
         "checks": checks,
         "score_phases": list(selected_phases),
-        "score_grain": score_grain or (
-            "request_ids" if selected_request_ids else "phase"
-        ),
+        "score_grain": score_grain,
         "score_request_ids": list(selected_request_ids),
         "score_request_count": len(selected_request_ids),
+        "score_barriers": score_barriers,
         "continuous_reuse_rate": reuse_rate,
         "eligible_tokens": scored_reuse["eligible_tokens"],
         "continuous_reused_tokens": scored_reuse["continuous_reused_tokens"],
@@ -400,6 +451,7 @@ def assess_capacity_candidate(
     *,
     score_phases: tuple[str, ...] | list[str],
     score_request_ids: tuple[str, ...] | list[str] = (),
+    score_request_ids_by_phase: dict[str, tuple[str, ...] | list[str]] | None = None,
     score_grain: str | None = None,
     minimum_reuse_rate: float = CAPACITY_MINIMUM_PHYSICAL_REUSE_RATE,
     minimum_throughput_ratio: float = 0.95,
@@ -417,13 +469,22 @@ def assess_capacity_candidate(
         minimum_reuse_rate=minimum_reuse_rate,
         score_phases=score_phases,
         score_request_ids=score_request_ids,
+        score_request_ids_by_phase=score_request_ids_by_phase,
         score_grain=score_grain,
     )
     candidate_reuse = _score_phase_reuse(
-        candidate, score_phases, score_request_ids
+        candidate,
+        score_phases,
+        score_request_ids,
+        score_request_ids_by_phase,
+        score_grain,
     )
     reference_reuse = _score_phase_reuse(
-        reference, score_phases, score_request_ids
+        reference,
+        score_phases,
+        score_request_ids,
+        score_request_ids_by_phase,
+        score_grain,
     )
     candidate_requests = float(candidate["requests"]["request_throughput"])
     reference_requests = float(reference["requests"]["request_throughput"])
@@ -453,7 +514,11 @@ def assess_capacity_candidate(
                 candidate_tokens >= reference_tokens * minimum_throughput_ratio
             ),
             "reference_run_complete": int(reference["requests"]["failed"]) == 0,
-            "reference_physical_valid": reference_reuse["valid"] is True,
+            "reference_data_plane_fallback_zero": _fallback_count(reference) == 0,
+            "reference_physical_valid": (
+                reference.get("physical_prefix_reuse", {}).get("valid") is True
+                and reference_reuse["valid"] is True
+            ),
         }
     )
     geometry = candidate.get("saver", {}).get("cache_geometry", {})

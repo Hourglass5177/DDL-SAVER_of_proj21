@@ -50,25 +50,178 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     )
 
 
-def validate_capacity_contract(trace: Path, value: int) -> str:
+def _validated_capacity_contract(
+    trace: Path, value: int
+) -> tuple[dict[str, Any], tuple[Any, ...]]:
     manifest = _read_json(trace.with_name("manifest.json"))
+    rows = _read_jsonl(trace)
     contract = manifest.get("capacity_experiment")
+    score_phases = tuple(manifest.get("score_phases") or ())
+    score_request_ids = tuple(
+        contract.get("score_request_ids") or ()
+    ) if isinstance(contract, dict) else ()
+    score_ids_by_phase = (
+        contract.get("score_request_ids_by_phase")
+        if isinstance(contract, dict)
+        else None
+    )
+    phase_score_ids = {
+        phase: tuple(score_ids_by_phase.get(phase) or ())
+        for phase in score_phases
+    } if isinstance(score_ids_by_phase, dict) else {}
+    per_barrier_root_count = (
+        int(contract.get("score_root_count_per_barrier", 0) or 0)
+        if isinstance(contract, dict)
+        else 0
+    )
+    phase_order = tuple(dict.fromkeys(str(row.get("phase") or "") for row in rows))
+    first_by_root_by_phase: dict[str, dict[str, dict[str, Any]]] = {}
+    for phase in ("recall", "rerecall"):
+        first_by_root: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            content_path = row.get("content_path") or ()
+            if row.get("phase") == phase and content_path:
+                first_by_root.setdefault(str(content_path[0]), row)
+        first_by_root_by_phase[phase] = first_by_root
+    scored_roots_by_phase = {
+        phase: tuple(first_by_root_by_phase[phase])
+        for phase in ("recall", "rerecall")
+    }
+    trace_score_ids_by_phase = {
+        phase: tuple(
+            str(row.get("request_id") or "")
+            for row in first_by_root_by_phase[phase].values()
+        )
+        for phase in ("recall", "rerecall")
+    }
+
+    def roots_for_phase(phase: str) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(
+                str(row["content_path"][0])
+                for row in rows
+                if row.get("phase") == phase and row.get("content_path")
+            )
+        )
+
+    learn_roots = roots_for_phase("learn")
+    pressure_roots = roots_for_phase("shift")
+    reshift_roots = roots_for_phase("reshift")
+
+    def total_blocks(first_by_root: dict[str, dict[str, Any]]) -> int:
+        return sum(
+            int(row.get("prefix_tokens", -1)) // int(row.get("block_tokens", 0))
+            for row in first_by_root.values()
+            if int(row.get("block_tokens", 0)) > 0
+            and int(row.get("prefix_tokens", -1))
+            % int(row.get("block_tokens", 0))
+            == 0
+        )
+
+    pressure_first = {
+        root: next(
+            row
+            for row in rows
+            if row.get("phase") == "shift"
+            and row.get("content_path")
+            and str(row["content_path"][0]) == root
+        )
+        for root in pressure_roots
+    }
+    expected_blocks_per_root = value // 6 if value >= 6 and value % 6 == 0 else -1
+
+    def row_blocks(row: dict[str, Any]) -> int | None:
+        block_tokens = int(row.get("block_tokens", 0))
+        prefix_tokens = int(row.get("prefix_tokens", -1))
+        if block_tokens <= 0 or prefix_tokens % block_tokens:
+            return None
+        return prefix_tokens // block_tokens
+
     if (
         not isinstance(contract, dict)
+        or value < 6
+        or value % 6
         or contract.get("schema_version") != "saver.capacity-single-variable.v1"
         or contract.get("variable")
         not in {
             "working_set_prefixes",
             "working_set_blocks",
             "reusable_working_set_blocks",
+            "scored_working_set_blocks",
             "blocks_per_root",
         }
         or int(contract.get("value", -1)) != value
+        or int(contract.get("scored_working_set_blocks", -1)) != value
+        or int(contract.get("pressure_blocks", -1)) != value
+        or int(contract.get("pressure_root_count", 0)) != 6
+        or contract.get("pressure_relationship")
+        != "equal_independent_shift_roots"
         or not isinstance(contract.get("invariant_id"), str)
         or not contract["invariant_id"]
+        or contract.get("score_grain")
+        != "first_request_per_root_per_phase"
+        or score_phases != ("recall", "rerecall")
+        or phase_order != ("learn", "shift", "recall", "reshift", "rerecall")
+        or not score_request_ids
+        or len(set(score_request_ids)) != len(score_request_ids)
+        or tuple(phase_score_ids) != score_phases
+        or per_barrier_root_count != 6
+        or any(
+            len(phase_score_ids[phase]) != 6 for phase in score_phases
+        )
+        or tuple(
+            request_id
+            for phase in score_phases
+            for request_id in phase_score_ids[phase]
+        )
+        != score_request_ids
+        or any(
+            phase_score_ids[phase] != trace_score_ids_by_phase[phase]
+            for phase in score_phases
+        )
+        or any(len(scored_roots_by_phase[phase]) != 6 for phase in score_phases)
+        or set(scored_roots_by_phase["recall"])
+        != set(scored_roots_by_phase["rerecall"])
+        or set(learn_roots) != set(scored_roots_by_phase["recall"])
+        or len(pressure_roots) != 6
+        or set(pressure_roots) != set(reshift_roots)
+        or set(pressure_roots) & set(scored_roots_by_phase["recall"])
+        or total_blocks(first_by_root_by_phase["recall"]) != value
+        or total_blocks(first_by_root_by_phase["rerecall"]) != value
+        or total_blocks(pressure_first) != value
+        or any(
+            row_blocks(row) != expected_blocks_per_root
+            for row in rows
+            if row.get("phase")
+            in ("learn", "shift", "recall", "reshift", "rerecall")
+        )
     ):
         raise RuntimeError("capacity trace lacks a single-variable capacity contract")
-    return str(contract["invariant_id"])
+    signature = (
+        contract["score_grain"],
+        tuple((phase, phase_score_ids[phase]) for phase in score_phases),
+        tuple((phase, scored_roots_by_phase[phase]) for phase in score_phases),
+        pressure_roots,
+        tuple(
+            (
+                row.get("request_id"),
+                row.get("phase"),
+                tuple(row.get("content_path") or ()),
+                row.get("arrival_offset_ms"),
+                row.get("suffix_tokens"),
+                row.get("output_tokens"),
+                row.get("namespace"),
+                row.get("model_route"),
+            )
+            for row in rows
+        ),
+    )
+    return manifest, signature
+
+
+def validate_capacity_contract(trace: Path, value: int) -> str:
+    manifest, _signature = _validated_capacity_contract(trace, value)
+    return str(manifest["capacity_experiment"]["invariant_id"])
 
 
 def build_native_command(
@@ -274,26 +427,42 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
     capacity_invariant_id: str | None = None
     capacity_score_grain: str | None = None
     capacity_score_request_count = 0
+    capacity_score_root_count = 0
+    capacity_pressure_relationship: str | None = None
+    capacity_family_signature: tuple[Any, ...] | None = None
     for policy in ("lru", "chain"):
 
         def probe(value: int, attempt: int) -> tuple[bool, str]:
             nonlocal capacity_invariant_id
             nonlocal capacity_score_grain, capacity_score_request_count
+            nonlocal capacity_score_root_count, capacity_pressure_relationship
+            nonlocal capacity_family_signature
             trace = Path(str(args.trace).format(value=value))
-            invariant_id = validate_capacity_contract(trace, value)
-            manifest = _read_json(trace.with_name("manifest.json"))
+            manifest, family_signature = _validated_capacity_contract(trace, value)
             score_phases = tuple(manifest.get("score_phases") or ())
             capacity_contract = manifest.get("capacity_experiment") or {}
+            invariant_id = str(capacity_contract["invariant_id"])
             score_request_ids = tuple(
                 capacity_contract.get("score_request_ids") or ()
             )
             score_grain = str(capacity_contract.get("score_grain") or "phase")
+            score_ids_by_phase = capacity_contract["score_request_ids_by_phase"]
             capacity_score_grain = score_grain
             capacity_score_request_count = len(score_request_ids)
+            capacity_score_root_count = int(
+                capacity_contract["score_root_count_per_barrier"]
+            )
+            capacity_pressure_relationship = str(
+                capacity_contract["pressure_relationship"]
+            )
             if capacity_invariant_id is None:
                 capacity_invariant_id = invariant_id
             elif capacity_invariant_id != invariant_id:
                 raise RuntimeError("capacity traces do not share one invariant contract")
+            if capacity_family_signature is None:
+                capacity_family_signature = family_signature
+            elif capacity_family_signature != family_signature:
+                raise RuntimeError("capacity traces do not share one scoring family")
             point = root / policy / str(value) / f"attempt-{attempt}"
             if policy == "chain" and value not in reference_by_value:
                 reference_point = root / "lru-reference" / str(value)
@@ -337,6 +506,7 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
                 minimum_reuse_rate=args.minimum_reuse_rate,
                 score_phases=score_phases,
                 score_request_ids=score_request_ids,
+                score_request_ids_by_phase=score_ids_by_phase,
                 score_grain=score_grain,
             )
             passed = bool(assessment["passed"])
@@ -365,6 +535,8 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
         "invariant_id": capacity_invariant_id,
         "score_grain": capacity_score_grain,
         "score_request_count": capacity_score_request_count,
+        "score_root_count_per_barrier": capacity_score_root_count,
+        "pressure_relationship": capacity_pressure_relationship,
     }
     report["evidence"] = evidence
     _write_json(args.output_dir / "capacity.json", report)
@@ -387,7 +559,12 @@ def _assess_capacity(args: argparse.Namespace) -> dict[str, Any]:
     requests_path = args.candidate_requests or candidate_path.with_name(
         "requests.jsonl"
     )
-    manifest = _read_json(args.manifest)
+    manifest_payload = _read_json(args.manifest)
+    contract_payload = manifest_payload.get("capacity_experiment") or {}
+    manifest, _signature = _validated_capacity_contract(
+        args.manifest.with_name("requests.jsonl"),
+        int(contract_payload.get("value", -1)),
+    )
     capacity_contract = manifest.get("capacity_experiment") or {}
     return assess_capacity_candidate(
         candidate,
@@ -395,6 +572,9 @@ def _assess_capacity(args: argparse.Namespace) -> dict[str, Any]:
         reference,
         score_phases=tuple(manifest.get("score_phases") or ()),
         score_request_ids=tuple(capacity_contract.get("score_request_ids") or ()),
+        score_request_ids_by_phase=capacity_contract.get(
+            "score_request_ids_by_phase"
+        ),
         score_grain=capacity_contract.get("score_grain"),
         minimum_reuse_rate=args.minimum_reuse_rate,
         minimum_throughput_ratio=args.minimum_throughput_ratio,
