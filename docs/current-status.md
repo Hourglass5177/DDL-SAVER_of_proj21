@@ -50,11 +50,33 @@ CPU resident slot。旧截断FP8工件只作P0诊断，不再作为baseline。
 必须先占CPU resident slot、shared flight期间重复驻留和CPU staging不足，不再调chain公式或恢复
 exclusive release。
 
+新基线没有`promotion_fallback`，3次SSD promotion共167块全部成功，因此不实施零动作的demand
+promotion exchange。当前非零瓶颈转为deferred backing写放大：measurement内82个urgent store jobs、
+2,203 blocks、约2.680 GB；SSD load仅3 jobs/167 blocks。CPU与SSD完成key的run-level历史集合交集为
+1,100块，但这不证明它们同时驻留，也不证明任一job提交时存在可替换副本。代码缺口是eviction只
+检查最老的恰好n个候选，遇到CPU-only块便先写SSD，不向后寻找可能存在的零I/O victim；候选自身的
+非零动作门槛负责证实该机会是否真的落在measurement内，不能用累计集合替代实测动作。
+
+## 本轮书面 Go
+
+实现唯一候选`ssd-backed-victim-scan-ahead.v1`：CPU需要腾槽且最老候选缺少可安全驱逐块时，沿同一
+LRU继续寻找完整、ref0、非protected且SSD-ready的KV group，直接删除其CPU重复副本；只有全resident
+仍不足时才走原urgent backing。普通lookup、promotion、shared flight、SSD格式和GPU原生LRU不变。
+
+- baseline：`/root/autodl-tmp/fp8-dma-fix-fast-98b8ece/lru`，不重跑。
+- 唯一变量：candidate开启scan-ahead；两边同FP8、页、模型、trace、3 RPS和160/372/434 geometry。
+- 主指标：total-token throughput严格高于4,403.554 tok/s。
+- 动作证据：scan-ahead实际选择大于0；measurement backing blocks至少减少20%，即不高于1,762。
+- guardrail：60/60、真实source与输出有效、promotion fallback保持0、score prefix不低于18,672、
+  request throughput不低于2.596435 RPS。
+- 任一失败立即退役，不扫scan长度、水位、rate、seed或capacity；若写入下降而吞吐不升，说明I/O已被
+  隐藏，下一结构才研究本点确定存在的167-block SSD→GPU非resident staging。
+
 ## 下一步
 
-1. 完成promotion/CPU allocator/SSD load/shared-flight只读时序审计，选择一个结构性单变量候选。
-2. 写入该候选的baseline、主指标、guardrail和停止条件后实现聚焦测试。
-3. 只运行一次同FP8、同geometry的候选并继承上述LRU，不重跑压缩或baseline。
+scan-ahead开关、完整KV group选择和实际动作事件已实现；本地聚焦测试45项通过。下一步提交同步，
+只运行一次同FP8、同geometry候选并按上述条件决策；通过后再独立启动GPU APC candidate，失败则转
+direct staging结构审计。
 
 ## 停止条件
 

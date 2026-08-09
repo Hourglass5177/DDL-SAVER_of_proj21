@@ -963,6 +963,27 @@ GPU reference在相同1,600-token boundary一致。generic capacity assessor全�
 不能写成稳健均值。冻结SLO goodput仍未通过，不能声称正式SLO提升。FP8完整页修复从此保留，后续
 策略共同baseline固定为该FP8 LRU和160/372/434 geometry；所有新增收益只按同配置A/B计算。
 
+### 阶段O：SSD-backed CPU victim scan-ahead
+
+修复后基线改变了下一瓶颈：3次promotion共167块全部成功，`promotion_fallback=0`，所以此前拟议的
+demand-promotion exchange动作数为零，已在实现前停止。真实非零成本是measurement内82个urgent
+SSD backing jobs、2,203 blocks、2,679,975,936 bytes，而SSD load只有3 jobs/167 blocks。run-level
+reducer还有1,100个CPU/SSD完成key历史集合交集；它不证明这些key同时驻留，也不证明任一backing
+提交时存在可直接demote的CPU副本。
+
+代码静态时序显示，现有deferred eviction先取最老的恰好n个可驱逐候选，再过滤是否已有安全backing；
+只要其中混有CPU-only块，即请求urgent SSD write并返回等待，不检查LRU稍后位置。事件没有逐job
+key清单，累计overlap也不能预先保证每次提交时都有足量victim。
+`ssd-backed-victim-scan-ahead.v1`只扩大placement feasibility搜索：保持LRU顺序向后找足n个完整
+SSD-backed group，直接demote其CPU副本；找不足才保留原urgent backing。它不扩大chain评分窗口、
+不丢唯一CPU副本，也不修改promotion、SSD、GPU hook、allocator或ref count；非零动作是继续条件。
+
+唯一Fast继承commit `98b8ece`的FP8 LRU，不重跑baseline。candidate只增加一个默认关闭的scan-ahead
+开关；模型、trace、60请求、3 RPS、页、GPU/CPU/SSD=`160/372/434`及全部字节预算相同。主指标为
+total-token throughput严格高于4,403.554 tok/s；scan动作必须非零，measurement backing blocks从
+2,203至少减少20%至不高于1,762。60/60、输出/source、fallback=0、score prefix至少18,672及request
+throughput至少2.596435 RPS作为guardrail。任一失败立即退役，不扫scan长度、水位、rate、seed或容量。
+
 ## 工作流与所有权
 
 - 主Agent负责文档、跨模块集成、Git、SSH、云端进程和最终A/B。

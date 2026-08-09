@@ -61,6 +61,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.ssd_backing_mode = str(
             self.extra_config.get("ssd_backing_mode", "deferred")
         ).lower()
+        self.ssd_backed_victim_scan_ahead = bool(
+            self.extra_config.get("ssd_backed_victim_scan_ahead", False)
+        )
         if self.ssd_backing_mode not in {"eager", "deferred"}:
             raise ValueError("ssd_backing_mode must be eager or deferred")
         self.ssd_backing_high_watermark = float(
@@ -232,6 +235,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             store_probation_tokens=self.store_probation_tokens,
             store_frontier_growth_factor=self.store_frontier_growth_factor,
             expected_kv_groups=len(self.kv_cache_config.kv_cache_groups),
+            ssd_backed_victim_scan_ahead=self.ssd_backed_victim_scan_ahead,
         )
         primary = SAVERPrimaryTierOffloadingManager(
             num_blocks=self.num_blocks,
