@@ -270,29 +270,12 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         needed = count - len(self._free_slots)
         victims: list[tuple[str, int]] = []
         if needed > 0:
-            if (
-                self._coordinator is not None
-                and self._coordinator.policy_mode == "chain"
-            ):
-                candidates = tuple(
-                    key_id
-                    for key_id in self._catalog
-                    if key_id not in protected
-                    and key_id not in self._active_key_refs
-                )
-                selected = self._coordinator.rank_ssd_eviction_candidates(
-                    candidates, needed
-                )
-                victims.extend(
-                    (key_id, self._catalog[key_id].slot) for key_id in selected
-                )
-            else:
-                for key_id, entry in self._catalog.items():
-                    if key_id in protected or key_id in self._active_key_refs:
-                        continue
-                    victims.append((key_id, entry.slot))
-                    if len(victims) == needed:
-                        break
+            for key_id, entry in self._catalog.items():
+                if key_id in protected or key_id in self._active_key_refs:
+                    continue
+                victims.append((key_id, entry.slot))
+                if len(victims) == needed:
+                    break
             if len(victims) != needed:
                 return None
             for key_id, slot in victims:

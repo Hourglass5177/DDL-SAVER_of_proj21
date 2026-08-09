@@ -121,10 +121,6 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._backing_group_defer_signature: tuple[str, int, int] | None = None
         self._promotion_source_slot_offer: PromotionSourceSlotOffer | None = None
 
-    @property
-    def policy_mode(self) -> str:
-        return self._policy_mode
-
     def _prepare_cpu_store(
         self,
         keys: Collection[OffloadKey],
@@ -257,13 +253,6 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             req_id,
             commit_allowed=commit_allowed,
         )
-
-    def stage_request_policy(
-        self,
-        req_id: str,
-        keys: Collection[OffloadKey],
-    ) -> None:
-        self._coordinator.stage_complete_request(keys, req_id)
 
     def reset_cache(self) -> None:
         super().reset_cache()
@@ -540,10 +529,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_context = ReqContext("__saver_deferred_backing__")
         self._backing_defer_reason: str | None = None
 
-    @property
-    def policy_mode(self) -> str:
-        return self.primary_tier.policy_mode
-
     def finish_request_policy(
         self,
         req_id: str,
@@ -554,13 +539,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             req_id,
             commit_allowed=commit_allowed,
         )
-
-    def stage_request_policy(
-        self,
-        req_id: str,
-        keys: Collection[OffloadKey],
-    ) -> None:
-        self.primary_tier.stage_request_policy(req_id, keys)
 
     def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
         self.primary_tier.touch(keys, req_context)

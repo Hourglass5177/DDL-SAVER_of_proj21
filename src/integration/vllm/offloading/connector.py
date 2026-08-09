@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from itertools import islice
 from typing import TYPE_CHECKING
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
-from vllm.v1.kv_offload.base import make_offload_key
 from vllm.v1.request import Request, RequestStatus
 
 if TYPE_CHECKING:
@@ -29,25 +27,8 @@ class SAVEROffloadingConnector(OffloadingConnector):
         self, request: Request, num_computed_tokens: int
     ) -> tuple[int | None, bool]:
         assert self.connector_scheduler is not None
-        manager = self.connector_scheduler.manager
-        if manager.policy_mode == "chain":
-            request_keys = []
-            for group_config in self.connector_scheduler.config.kv_group_configs:
-                request_keys.extend(
-                    make_offload_key(block_key, group_config.group_idx)
-                    for block_key in islice(
-                        request.block_hashes,
-                        group_config.hash_block_size_factor - 1,
-                        None,
-                        group_config.hash_block_size_factor,
-                    )
-                )
-            manager.stage_request_policy(
-                request.request_id,
-                request_keys,
-            )
         group_config = self.connector_scheduler.config.kv_group_configs[0]
-        manager.set_external_lookup_position_base(
+        self.connector_scheduler.manager.set_external_lookup_position_base(
             request.request_id,
             num_computed_tokens // group_config.offloaded_block_size,
         )

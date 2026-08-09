@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections import OrderedDict
 from types import SimpleNamespace
 
 import numpy as np
@@ -122,113 +121,6 @@ def test_read_path_preserves_recency_until_explicit_touch(tmp_path):
 
         assert tier.touch([keys[0]], context) == 1
         assert list(tier._catalog) == [expected[1], expected[2], expected[0]]
-    finally:
-        tier.shutdown()
-
-
-def test_chain_ssd_evicts_complete_low_frequency_group(tmp_path):
-    rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        expected_kv_groups=2,
-    )
-    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
-    tier = _tier(
-        tmp_path,
-        rows,
-        coordinator=coordinator,
-        capacity_bytes=4 * slot_size,
-    )
-    hot = [_key(64, 0), _key(64, 1)]
-    cold = [_key(65, 0), _key(65, 1)]
-    incoming = [_key(66, 0), _key(66, 1)]
-    for request_index in range(2):
-        coordinator.stage_complete_request(hot, f"hot-{request_index}")
-        coordinator.finish_request(f"hot-{request_index}")
-    coordinator.stage_complete_request(cold, "cold")
-    coordinator.finish_request("cold")
-    try:
-        tier.submit_store(_job(1, hot + cold, [0, 1, 2, 3]))
-        assert _finished(tier, 1).success
-        tier.submit_store(_job(2, incoming, [4, 5]))
-        assert _finished(tier, 2).success
-
-        resident = set(tier._catalog)
-        assert resident == {
-            *(ssd_module._key_text(key) for key in hot),
-            *(ssd_module._key_text(key) for key in incoming),
-        }
-    finally:
-        tier.shutdown()
-
-
-def test_lru_ssd_eviction_ignores_finished_request_frequency(tmp_path):
-    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
-    coordinator = SAVERPolicyCoordinator(block_tokens=16, policy_mode="lru")
-    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
-    tier = _tier(
-        tmp_path,
-        rows,
-        coordinator=coordinator,
-        capacity_bytes=2 * slot_size,
-    )
-    hot, cold, incoming = (_key(67), _key(68), _key(69))
-    for request_index in range(2):
-        coordinator.observe_request((hot,), f"hot-{request_index}")
-        coordinator.finish_request(f"hot-{request_index}")
-    coordinator.observe_request((cold,), "cold")
-    coordinator.finish_request("cold")
-    try:
-        tier.submit_store(_job(1, [hot, cold], [0, 1]))
-        assert _finished(tier, 1).success
-
-        class LRUCatalogItems(OrderedDict):
-            def items(self):
-                iterator = iter(super().items())
-                yield next(iterator)
-                raise AssertionError("LRU scanned beyond the requested victims")
-
-        tier._catalog = LRUCatalogItems(tier._catalog)
-        tier.submit_store(_job(2, [incoming], [2]))
-        assert _finished(tier, 2).success
-
-        assert set(tier._catalog) == {
-            ssd_module._key_text(cold),
-            ssd_module._key_text(incoming),
-        }
-    finally:
-        tier.shutdown()
-
-
-def test_chain_ssd_odd_victim_count_falls_back_without_backpressure(tmp_path):
-    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
-    coordinator = SAVERPolicyCoordinator(
-        block_tokens=16,
-        policy_mode="chain",
-        expected_kv_groups=2,
-    )
-    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
-    tier = _tier(
-        tmp_path,
-        rows,
-        coordinator=coordinator,
-        capacity_bytes=3 * slot_size,
-    )
-    oldest = [_key(70, 0), _key(70, 1)]
-    extra = _key(71, 0)
-    incoming = _key(72, 0)
-    coordinator.stage_complete_request(oldest, "oldest")
-    coordinator.finish_request("oldest")
-    try:
-        tier.submit_store(_job(1, [*oldest, extra], [0, 1, 2]))
-        assert _finished(tier, 1).success
-        tier.submit_store(_job(2, [incoming], [3]))
-        result = _finished(tier, 2)
-
-        assert result.success
-        assert ssd_module._key_text(oldest[0]) not in tier._catalog
-        assert ssd_module._key_text(incoming) in tier._catalog
     finally:
         tier.shutdown()
 
