@@ -195,8 +195,9 @@ reserve均满足`required=safe+unsafe`且`exchangeable_complete=unsafe`，总req
 
 `c4b6ef0`的唯一source-slot exchange Fast工件为
 `/root/autodl-tmp/source-slot-capacity-960-c4b6ef0/lru`。60/60、physical、tier和output qualification均
-有效；target 0059从SSD真实promotion 1,280 tokens并与同边界reference一致。5次exchange共393块，
-全部完成source read、victim rewrite、exact CPU reserve和terminal commit，无fallback、rollback或残留
+有效；target 0059从SSD真实promotion 1,280 tokens并与同边界reference一致。5次promotion共395个
+actual incoming blocks，其中372块完成source-slot exchange；全部完成source read、victim rewrite、
+exact CPU reserve和terminal commit，无fallback、rollback或残留
 flight；另有6次backing-aware eviction全部成功。`recall+rerecall`为15,200/30,720=49.4792%，较
 `4df65f7`增加2,400 tokens/+18.75%，较LRU增加9,056/+147.40%；request/token throughput为
 2.674042 RPS/3,679.482 tok/s，较LRU均仅-0.0108%。事务实现成立，但LRU placement未达到60%，因此
@@ -329,6 +330,24 @@ promotion，SSD和GPU load均成功，每块精确搬运1,216,512 bytes。现有
 三级驱逐/加载方向的动作密度，再另写单变量Go。若未来必须区分FP8传输与producer语义，只允许一次临时
 完整raw页逐字节对账，不新增持久摘要、版本或门禁。
 
+`d032904`已完成上述退役，70项聚焦测试通过，云端同步后工作树clean。随后对原始source-slot事件复核：
+5次promotion的incoming/actual共395块、真实source-slot exchange共372块；旧摘要中的393不是raw事件
+口径，后续以395/372为准。现存placement、recency、lease和副本回收候选均与已失败方向重复，不再启动
+新的容量placement冲刺。
+
+当前唯一书面Go为`ordinary-promotion-direct-to-reserved-cpu.v1`，只优化普通SSD promotion加载路径。
+vLLM已在`reserve_promotion`中分配完整、未发布的CPU block IDs；现路径仍先把SSD payload读入等大的
+`bytearray`，全部stripe成功后再逐块复制到这些CPU rows。保留的tier-growing固定点有5/27/58块三次
+普通promotion，共90块/109,486,080 bytes，具备真实动作密度。候选让identity payload的`preadv`
+直接写入这些reserved rows，保留header、CRC32、active ref、pending budget和全job成功后CPU发布；
+source-slot exchange及其rollback staging完全不变，不修改placement、allocator、ref count、SSD格式或
+GPU DMA。
+
+先在同一云端SSD、1,216,512-byte页和5/27/58块形状上做非模型microbench。主要指标为58块load wall，
+最小继续收益为至少3 ms或10%；不达标立即退役且不跑模型。microbench通过后才允许一次既有
+tier-growing固定点Fast；物理prefix必须保持6,720、fallback为0、代表性输出有效，且最大promotion
+critical path或服务吞吐必须有正收益，否则No-Go。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
@@ -340,5 +359,7 @@ promotion，SSD和GPU load均成功，每块精确搬运1,216,512 bytes。现有
   Stage R/S/T且不能先解决所有首访为0的语义选择缺口。
 - evidence-ranked/second-touch placement已由heldout No-Go，禁止恢复、微调或据其容量Fast推进边界搜索。
 - demotion-recency已由A06/B06 exact-output No-Go，禁止恢复、调参或追加模型run。
+- direct-to-reserved-CPU仅限普通identity promotion；不得把source-slot exchange改成direct read，也不得
+  为候选新增staging pool、codec分支、placement动作或容量搜索。
 - 新方向必须保留同dtype、模型、trace、arrival和GPU/CPU/SSD字节预算，只能把真实三级放置、驱逐或
   加载动作作为收益来源；无预证明动作密度或单点无正收益即停止。
