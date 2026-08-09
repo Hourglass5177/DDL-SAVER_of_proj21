@@ -21,7 +21,9 @@ class SAVEROffloadingConnector(OffloadingConnector):
         self.connector_scheduler.manager.record_cache_geometry(
             gpu_block_pool.num_gpu_blocks
         )
-        gpu_block_pool.set_gpu_apc_hook(None)
+        gpu_block_pool.set_gpu_apc_hook(
+            self.connector_scheduler.manager.get_gpu_apc_hook()
+        )
 
     def get_num_new_matched_tokens(
         self, request: Request, num_computed_tokens: int

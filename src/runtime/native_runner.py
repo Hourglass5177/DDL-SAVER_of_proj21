@@ -90,6 +90,7 @@ def build_server_command(
         "ssd_backing_mode": "deferred",
         "store_admission_mode": "adaptive",
         "policy_mode": args.policy,
+        "gpu_apc_rotation_shadow": args.gpu_apc_rotation_shadow,
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
         "block_size": args.block_size,
@@ -826,6 +827,7 @@ def build_run_contract(
         "served_model_name": str(args.served_model_name),
         "model_route": list(getattr(args, "model_route", ())),
         "server_arg": list(args.server_arg),
+        "gpu_apc_rotation_shadow": bool(args.gpu_apc_rotation_shadow),
     }
 
 
@@ -915,6 +917,70 @@ def evaluate_tier_pressure_qualification(
             phase: sorted(request_ids)
             for phase, request_ids in observed_by_phase.items()
         },
+    }
+
+
+def evaluate_gpu_rotation_shadow(
+    manifest: dict[str, Any],
+    requests: list[dict[str, Any]],
+    saver_metrics: dict[str, Any],
+) -> dict[str, Any] | None:
+    shadow = saver_metrics.get("gpu_apc_rotation_shadow")
+    rows = shadow.get("requests") if isinstance(shadow, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return None
+    canonical_ids = {str(request["request_id"]) for request in requests}
+    phase_by_id = {
+        str(request["request_id"]): str(request.get("phase") or "")
+        for request in requests
+    }
+    score_phases = {str(phase) for phase in manifest.get("score_phases") or ()}
+    fields = (
+        "promotion_blocks",
+        "victim_calls",
+        "window_cached_blocks",
+        "native_cached_blocks",
+        "gpu_only_native_groups",
+        "cpu_duplicate_candidate_groups",
+        "pairable_groups",
+        "pairable_blocks",
+        "applied_blocks",
+    )
+    totals = {field: 0 for field in fields}
+    score_totals = {field: 0 for field in fields}
+    resolved_rows = []
+    unmatched = 0
+    for row in rows:
+        request_id = resolve_canonical_request_id(
+            str(row.get("request_id") or ""), canonical_ids
+        )
+        if request_id is None:
+            unmatched += 1
+            continue
+        phase = phase_by_id[request_id]
+        resolved = {
+            "request_id": request_id,
+            "phase": phase,
+            "selected_matches_native": row.get("selected_matches_native") is True,
+            "applied_matches_selected": row.get("applied_matches_selected") is True,
+            **{field: int(row.get(field, 0) or 0) for field in fields},
+        }
+        resolved_rows.append(resolved)
+        for field in fields:
+            totals[field] += resolved[field]
+            if phase in score_phases:
+                score_totals[field] += resolved[field]
+    return {
+        "valid": unmatched == 0
+        and bool(resolved_rows)
+        and all(
+            row["selected_matches_native"] and row["applied_matches_selected"]
+            for row in resolved_rows
+        ),
+        "unmatched_requests": unmatched,
+        "totals": totals,
+        "score_phase_totals": score_totals,
+        "per_request": resolved_rows,
     }
 
 
@@ -1164,6 +1230,11 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         requests,
         measured_saver_metrics,
     )
+    rotation_shadow = evaluate_gpu_rotation_shadow(
+        manifest,
+        requests,
+        measured_saver_metrics,
+    )
     raw = {
         "cached_tokens": [row["cached_tokens"] for row in results],
         "errors": [row["error"] for row in results],
@@ -1240,6 +1311,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "output_qualification": output_qualification,
         "output_isolation": output_isolation_run,
         "physical_prefix_reuse": physical,
+        "gpu_apc_rotation_shadow": rotation_shadow,
         "resources": resources,
         "saver": measured_saver_metrics,
     }
@@ -1259,6 +1331,10 @@ def native_result_succeeded(result: dict[str, Any]) -> bool:
     output = result.get("output_qualification", {})
     if output.get("required") is True and output.get("valid") is not True:
         return False
+    if result.get("run_contract", {}).get("gpu_apc_rotation_shadow") is True:
+        shadow = result.get("gpu_apc_rotation_shadow")
+        if not isinstance(shadow, dict) or shadow.get("valid") is not True:
+            return False
     tier = result.get("tier_pressure_qualification")
     return not isinstance(tier, dict) or tier.get("valid") is True
 
@@ -1286,6 +1362,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cpu-gb", type=float, default=1.0)
     parser.add_argument("--ssd-gb", type=float, default=2.0)
     parser.add_argument("--ssd-root", type=Path)
+    parser.add_argument("--gpu-apc-rotation-shadow", action="store_true")
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-concurrency", type=int, default=64)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)

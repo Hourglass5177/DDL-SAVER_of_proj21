@@ -65,6 +65,17 @@ _GPU_APC_FUNNEL_FIELDS = {
         "applied_blocks",
         "committed_groups",
     ),
+    "gpu_apc_rotation_shadow": (
+        "promotion_blocks",
+        "victim_calls",
+        "window_cached_blocks",
+        "native_cached_blocks",
+        "gpu_only_native_groups",
+        "cpu_duplicate_candidate_groups",
+        "pairable_groups",
+        "pairable_blocks",
+        "applied_blocks",
+    ),
 }
 
 
@@ -326,6 +337,7 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     cache_geometry: dict[str, Any] | None = None
     cpu_completed_keys: set[str] = set()
     ssd_completed_keys: set[str] = set()
+    rotation_shadow_requests: list[dict[str, Any]] = []
 
     for event in events:
         name = str(event.get("event") or "unknown")
@@ -383,6 +395,24 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             ssd_completed_keys.update(
                 str(key_id) for key_id in event.get("completed_key_ids", ())
             )
+        if name == "gpu_apc_rotation_shadow":
+            rotation_shadow_requests.append(
+                {
+                    "request_id": str(event.get("request_id") or ""),
+                    "selected_matches_native": event.get(
+                        "selected_matches_native"
+                    )
+                    is True,
+                    "applied_matches_selected": event.get(
+                        "applied_matches_selected"
+                    )
+                    is True,
+                    **{
+                        field: int(event.get(field, 0) or 0)
+                        for field in _GPU_APC_FUNNEL_FIELDS[name]
+                    },
+                }
+            )
 
     external = _completed_external_loads(events)
     latency_us = {name: _distribution(samples) for name, samples in latency_samples.items()}
@@ -412,6 +442,9 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             for name in _GPU_APC_FUNNEL_FIELDS
         },
         "external_gpu_loads": external,
+        "gpu_apc_rotation_shadow": {
+            "requests": rotation_shadow_requests,
+        },
         "cache_geometry": {
             "available": cache_geometry is not None,
             "valid": cache_geometry is not None,

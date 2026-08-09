@@ -89,13 +89,27 @@ source。历史提交和失败工件保留。
 
 ## 本轮书面 Go
 
-暂无。先闭合真实GPU alternate-victim API与固定点动作密度；只有一个不重复旧custom takeover、
-union-preserving、pre-forward demote和selective admission失败机制的候选，才能登记下一次Go。
+先运行唯一的native-return shadow诊断，为`promotion-coupled-tier-rotation.v1`证明动作密度。候选只在
+真实纯SSD promotion期间寻找三对象轮换：原生GPU victim N为GPU-only；替代victim V为完整KV group、
+GPU+CPU ready、SSD absent且尚未复用；promotion I真实完成SSD→CPU→GPU后保留CPU副本，并计划用V的
+完整CPU payload接替I的SSD槽。shadow只观察并始终返回native，不改变GPU选择、CPU/SSD placement或I/O。
+
+- baseline继续只读继承`/root/autodl-tmp/fp8-dma-fix-fast-98b8ece/lru`；诊断使用完全相同FP8、页、
+  Qwen3-4B、60请求、3 RPS、trace、字节预算和160/372/434 geometry。
+- 唯一实现变量是可返回alternate victim的最小vLLM hook API与summary funnel；allocator/ref count/free
+  queue仍由vLLM执行，shadow返回native handles。
+- 主指标是score phase至少出现一个完整可配对group；同时报告3次/167块promotion源机会中实际窗口、
+  N/V资格和失败原因计数。
+- 60/60、输出/source、完整payload GPU load、fallback=0必须保持；shadow的实际selected必须逐项等于
+  native。吞吐只作同义实现回归，不宣传收益。
+- 若完整配对为0，立即终止该候选，不运行真实轮换或性能Fast；若非零，另写真实迁移Go，再实现SSD槽
+  handoff与CPU owner release。不扫阈值、rate、seed、capacity或dtype。
 
 ## 下一步
 
-完成Stage P退役回归并提交同步干净检查点；随后采信并合并两个只读架构审计，选定唯一GPU APC
-victim/admission候选、写明动作密度和停止条件，再做最小锁定vLLM patch与SAVER接线。
+最小alternate-victim hook和native-return shadow adapter已完成本地实现；95项聚焦测试通过，独立复审
+确认>64/blank窗口、非法handle零变更和selected→applied闭合没有残留P0/P1。下一步提交同步后只跑一次
+上述动作密度诊断；配对非零才继续真实三对象迁移。
 
 ## 停止条件
 

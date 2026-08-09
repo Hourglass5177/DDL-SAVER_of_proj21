@@ -6,6 +6,8 @@ import inspect
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -18,8 +20,11 @@ def _key(content: int, group: int = 0) -> bytes:
 
 class _VictimHook:
     admission_enabled = False
+    victim_selection_enabled = True
+    access_tracking_enabled = False
 
-    def __init__(self) -> None:
+    def __init__(self, alternate_handles=None) -> None:
+        self.alternate_handles = alternate_handles
         self.prepared = []
         self.closed = []
 
@@ -28,7 +33,7 @@ class _VictimHook:
         self.prepared.append(
             (request_id, tuple(candidates), tuple(native), token)
         )
-        return token
+        return token, self.alternate_handles
 
     def close_native_victims(
         self, request_id, token, selected, applied
@@ -40,6 +45,8 @@ class _VictimHook:
 
 class _FailVictimHook:
     admission_enabled = False
+    victim_selection_enabled = True
+    access_tracking_enabled = False
 
     def prepare_native_victims(self, *_args, **_kwargs):
         raise AssertionError("native fast path called the dormant hook")
@@ -48,9 +55,16 @@ class _FailVictimHook:
         raise AssertionError("native fast path closed the dormant hook")
 
 
+class _DormantVictimHook(_FailVictimHook):
+    victim_selection_enabled = False
+
+
 def test_no_hook_uses_native_path_before_window_allocation() -> None:
     source = inspect.getsource(BlockPool.get_new_blocks)
-    assert source.index("if hook is None") < source.index("candidates:")
+    assert source.index("hook is None") < source.index("window:")
+    assert source.index("not hook.victim_selection_enabled") < source.index(
+        "window:"
+    )
 
     pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
     allocated = pool.get_new_blocks(3)
@@ -62,6 +76,22 @@ def test_no_hook_uses_native_path_before_window_allocation() -> None:
         1,
     ]
     assert pool.get_new_blocks(1)[0].block_id == 3
+
+
+def test_disabled_victim_selection_stays_on_native_path() -> None:
+    pool = BlockPool(num_gpu_blocks=4, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(3)
+    keys = (_key(41), _key(42), _key(43))
+    for block, key in zip(blocks, keys):
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+    pool.free_blocks(blocks, prepend=True)
+    pool.set_gpu_apc_hook(_DormantVictimHook())
+
+    allocated = pool.get_new_blocks(2, "disabled-owner")
+
+    assert allocated == blocks[:2]
+    assert all(block.block_hash is None for block in allocated)
 
 
 def test_bounded_hook_observes_native_owner_handle_block_id_key_and_closure() -> None:
@@ -81,9 +111,18 @@ def test_bounded_hook_observes_native_owner_handle_block_id_key_and_closure() ->
         (index, block.block_id, key)
         for index, (block, key) in enumerate(zip(blocks[:3], keys))
     )
+    candidates = observed + (
+        (3, blocks[3].block_id, None),
+        (4, pool.blocks[5].block_id, None),
+    )
     assert allocated == blocks[:3]
     assert hook.prepared == [
-        ("bounded-owner", observed, observed, "token-bounded-owner")
+        (
+            "bounded-owner",
+            candidates,
+            (0, 1, 2),
+            "token-bounded-owner",
+        )
     ]
     assert hook.closed == [
         (
@@ -94,6 +133,78 @@ def test_bounded_hook_observes_native_owner_handle_block_id_key_and_closure() ->
         )
     ]
     assert all(block.block_hash is None for block in allocated)
+
+
+def test_hook_can_replace_native_victim_by_free_queue_handle() -> None:
+    pool = BlockPool(num_gpu_blocks=7, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(5)
+    keys = tuple(_key(content) for content in range(55, 60))
+    for block, key in zip(blocks, keys):
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+    pool.free_blocks(blocks, prepend=True)
+    hook = _VictimHook(alternate_handles=(0, 1, 4))
+    pool.set_gpu_apc_hook(hook)
+
+    allocated = pool.get_new_blocks(3, "alternate-owner")
+
+    candidates = tuple(
+        (index, block.block_id, key)
+        for index, (block, key) in enumerate(zip(blocks, keys))
+    ) + ((5, pool.blocks[6].block_id, None),)
+    selected = (candidates[0], candidates[1], candidates[4])
+    assert allocated == [blocks[0], blocks[1], blocks[4]]
+    assert hook.prepared == [
+        (
+            "alternate-owner",
+            candidates,
+            (0, 1, 2),
+            "token-alternate-owner",
+        )
+    ]
+    assert hook.closed == [
+        (
+            "alternate-owner",
+            "token-alternate-owner",
+            selected,
+            selected,
+        )
+    ]
+    assert blocks[2].block_hash == keys[2]
+    assert blocks[4].block_hash is None
+    assert pool.free_block_queue.get_all_free_blocks() == [
+        blocks[2],
+        blocks[3],
+        pool.blocks[6],
+    ]
+
+
+@pytest.mark.parametrize("handles", ((0, 0, 2), (-1, 1, 2), (0, 1, 9)))
+def test_invalid_alternate_handles_leave_allocator_unchanged(handles) -> None:
+    pool = BlockPool(num_gpu_blocks=6, enable_caching=True, hash_block_size=16)
+    blocks = pool.get_new_blocks(4)
+    keys = tuple(_key(content) for content in range(70, 74))
+    for block, key in zip(blocks, keys):
+        block.block_hash = key
+        pool.cached_block_hash_to_block.insert(key, block)
+    pool.free_blocks(blocks, prepend=True)
+    pool.set_gpu_apc_hook(_VictimHook(alternate_handles=handles))
+    before_queue = tuple(pool.free_block_queue.get_all_free_blocks())
+    before_refcounts = tuple(block.ref_cnt for block in pool.blocks)
+    before_hashes = tuple(block.block_hash for block in pool.blocks)
+    before_cache = tuple(
+        pool.cached_block_hash_to_block.get_one_block(key) for key in keys
+    )
+
+    with pytest.raises(ValueError, match="invalid victim handles"):
+        pool.get_new_blocks(3, "invalid-owner")
+
+    assert tuple(pool.free_block_queue.get_all_free_blocks()) == before_queue
+    assert tuple(block.ref_cnt for block in pool.blocks) == before_refcounts
+    assert tuple(block.block_hash for block in pool.blocks) == before_hashes
+    assert tuple(
+        pool.cached_block_hash_to_block.get_one_block(key) for key in keys
+    ) == before_cache
 
 
 def test_blank_native_batch_does_not_call_or_scan_hook_window() -> None:
@@ -141,6 +252,8 @@ def test_more_than_64_blocks_stays_entirely_native() -> None:
 def test_selective_admission_hook_keeps_only_admitted_complete_block() -> None:
     class AdmissionHook:
         admission_enabled = True
+        victim_selection_enabled = False
+        access_tracking_enabled = False
 
         def __init__(self) -> None:
             self.candidates = None
@@ -177,12 +290,16 @@ def test_selective_admission_hook_keeps_only_admitted_complete_block() -> None:
         ((0, keys[0]), (1, keys[1])),
     )
     assert hook.closed == ("admission-owner", (keys[0],), (keys[1],))
-    assert hook.staged == ("admission-owner", ((0, keys[0]),))
+    assert hook.staged is None
     assert tuple(block.block_hash for block in blocks) == (keys[0], None)
 
 
 def test_hit_access_is_staged_then_completed_explicitly() -> None:
     class AccessHook:
+        admission_enabled = False
+        victim_selection_enabled = False
+        access_tracking_enabled = True
+
         def __init__(self) -> None:
             self.staged = []
             self.completed = []

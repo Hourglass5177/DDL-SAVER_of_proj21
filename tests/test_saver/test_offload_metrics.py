@@ -96,6 +96,45 @@ def test_gpu_apc_funnel_is_reduced_into_native_summary(tmp_path):
     }
 
 
+def test_rotation_shadow_preserves_request_level_action_density(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "rotation-shadow", "scheduler")
+    metrics.record(
+        "gpu_apc_rotation_shadow",
+        success=True,
+        selected_matches_native=True,
+        applied_matches_selected=True,
+        request_id="cmpl-recall-a-0-run",
+        promotion_blocks=100,
+        victim_calls=1,
+        window_cached_blocks=64,
+        native_cached_blocks=8,
+        gpu_only_native_groups=3,
+        cpu_duplicate_candidate_groups=2,
+        pairable_groups=2,
+        pairable_blocks=2,
+        applied_blocks=8,
+    )
+
+    summary = aggregate_metrics(tmp_path, "rotation-shadow")
+
+    assert summary["gpu_apc_rotation_shadow"]["requests"] == [
+        {
+            "request_id": "cmpl-recall-a-0-run",
+            "selected_matches_native": True,
+            "applied_matches_selected": True,
+            "promotion_blocks": 100,
+            "victim_calls": 1,
+            "window_cached_blocks": 64,
+            "native_cached_blocks": 8,
+            "gpu_only_native_groups": 3,
+            "cpu_duplicate_candidate_groups": 2,
+            "pairable_groups": 2,
+            "pairable_blocks": 2,
+            "applied_blocks": 8,
+        }
+    ]
+
+
 def test_geometry_and_cpu_to_ssd_store_path_are_reduced(tmp_path):
     metrics = OffloadMetrics(str(tmp_path), "tier-path", "scheduler")
     metrics.record(

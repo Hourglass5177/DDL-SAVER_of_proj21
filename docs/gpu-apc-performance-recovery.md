@@ -1041,6 +1041,31 @@ CLI和专用测试已退役，源码恢复共同FP8 LRU数据面。不得扫描p
 也不得扩展mixed source。下一结构候选回到GPU APC alternate-victim/admission：需通过最小锁定vLLM
 hook返回实际替代victim，同时继续由vLLM执行allocator/ref count/free queue生命周期。
 
+### 阶段Q：promotion-coupled tier rotation动作密度
+
+Stage P证明“去掉CPU resident副本”虽能增加prefix，却会放大重复SSD读；旧union-preserving又证明只换
+GPU victim会为lower-tier读取支付额外代价。下一候选同时改变三层位置而不增加容量：仅在真实纯SSD
+promotion时，保留原生将逐出的GPU-only完整组N；改为逐出GPU+CPU ready、SSD absent、尚未复用的
+完整组V；promotion I完成GPU load后保留CPU副本，再把V的CPU payload写入I刚释放的SSD槽并发布，
+随后通过现有CPU owner接口释放V。动作后N留GPU、V转SSD、I留GPU+CPU，没有GPU D2H、额外SSD槽、
+临时staging pool、admission bypass或学习阈值。
+
+该结构不同于已失败方向：它不是按lower-tier backing无限优先的GPU重排，不依赖Ghost takeover，不
+拒绝新GPU块，不做pre-forward GPU→CPU复制，也不删除promotion的CPU副本。当前FP8 baseline确定有
+3次/167块真实SSD promotion，但原始summary没有同一时刻oldest-64窗口与CPU/SSD residency交集，不能
+据此宣称实际配对非零。
+
+因此先做一次native-return shadow：锁定vLLM hook在`popleft`前暴露最多64项完整窗口并允许返回实际
+handles，但shadow始终选择原生handles；vLLM继续独占queue removal、cache map eviction、ref count、
+allocator和selected→applied closure。summary只累计promotion源机会、N/V资格、完整配对与失败原因，
+不新增逐候选日志或内容标识。
+
+诊断继承`98b8ece`的FP8 LRU，不重跑baseline；同Qwen3-4B、60请求、3 RPS、trace、页、字节预算与
+160/372/434 geometry。主指标为score phase完整配对group严格大于0；60/60、输出/source、完整payload
+GPU load、fallback=0和实际selected逐项等于native为正确性底线。吞吐只用于排除shadow热路径错误，
+不计策略收益。配对为0立即终止，不实现槽handoff、不跑性能候选；非零后另写真实轮换Go。不得扫描
+阈值、rate、seed、capacity或dtype。
+
 ## 工作流与所有权
 
 - 主Agent负责文档、跨模块集成、Git、SSH、云端进程和最终A/B。
