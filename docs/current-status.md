@@ -617,6 +617,24 @@ request/token throughput均至少保留LRU的95%。任一失败即退役，不�
 seed或geometry。即使通过也只证明placement Fast，必须用修复后的grain重新寻找LRU与候选正式边界后
 才能发布有效上下文倍数。
 
+`ca2078c`候选Fast工件为`/root/autodl-tmp/clean-request-frequency-720-ca2078c/chain`。新bundle的trace与
+LRU逐字节相同，仅manifest新增12个first-root score IDs。结果60/60，output、physical、geometry有效，
+fallback和全部event failure为0；16次promotion、16次source-slot exchange和805块SSD load全部成功。
+request/token throughput为2.942785 RPS/3,107.581 tok/s，相对LRU均为-0.0159%，性能guardrail通过。
+
+候选旧phase grain从9,728升至15,360/23,040=66.67%，净增5,632；但正式first-root grain只从704升至
+3,840/11,520=33.33%，净增3,136，低于预写绝对4,800和净增4,096各960 tokens，因此严格No-Go。它只
+恢复0024/0025/0048/0049的L0/L1各960，LRU原有0027 L2的704反而归零。后续同一L2在0035/0059均完整
+命中，证明identity、clean frequency、store/load和事务接线正常；根因是两family的L2同为两次请求，
+`frequency + LRU tie`必然逐出更老family，不是可修的同义实现错误。改变tie、恢复Ghost/second-chance或
+扩大跨层unique union都属于新策略，不能用微补丁挽救本候选。
+
+频率placement生产改动与专用测试已由`42c8f40`精确退役；正式first-root reducer、source-slot ownership、
+当前LRU与全部通用数据面修复保留。下一唯一任务是只读审查一个真正统一GPU/CPU/SSD unique-union所有权
+与keep/demote/drop动作的结构方案，必须证明不同于已失败的generic duplicate-first、consume/lease和
+reciprocal victim，且在写代码前给出720 first-root目标请求、物理动作密度和吞吐成本上界。当前不得运行
+新模型点或把旧grain正收益宣传为容量收益。
+
 容量与吞吐搜索器另有一个已修测量错误：搜索到maximum仍全通过但没有`first_failing`时，现在保留
 `max_passing`作为删失下界但令`confirmed=false`，scorecard不再发布伪精确倍率；当前reference tuple
 形状经独立审计一致，无需修改。
