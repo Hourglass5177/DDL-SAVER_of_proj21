@@ -23,3 +23,17 @@ payload、SSD catalog、ref count 或异步任务状态。
 
 GPU APC admission/victim patch 不属于当前公开策略动作面：production connector 默认不注册 hook，
 GPU replacement 使用 vLLM 原生 LRU。历史研究事件只作诊断，不能冒充 active `keep/demote/drop`。
+
+## 请求级抢占
+
+请求级抢占与上述 block/tier 策略是独立入口。配置
+`request_preemption_policy=native|min_recompute`：
+
+- `native`（默认）通过观测 wrapper 保持 vLLM FCFS 队尾或 priority 原生选择；
+- `min_recompute` 只读取 running 请求的顺序、优先级、到达时间、已计算 token、已分配物理 block
+  数和历史抢占次数，在同一 priority 边界内选择预计重算代价较低的 victim。
+
+策略只返回请求 ID。vLLM 校验选择后负责本轮 token/encoder/spec 状态回滚、请求状态转换和 KV
+释放；Connector、CPU/SSD store、promotion 与 GPU load 不受策略控制。策略异常、空结果或非法请求 ID
+均回退到原生 victim 选择。每次决策写入 `request_preemption_decision`，包含候选快照、策略选择、
+Scheduler 最终采用的 victim、选择原因、策略延迟和回退原因；指标回传不参与 KV 生命周期。

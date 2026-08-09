@@ -16,11 +16,12 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.worker.worker import OffloadingHandler
 
-from .ssd_tier import SAVERSSDSecondaryTier
+from ..preemption import create_request_preemption_policy
 from .manager import SAVERPrimaryTierOffloadingManager
 from .manager import SAVERTieringOffloadingManager
 from .metrics import OffloadMetrics
 from .policy import SAVERPolicyCoordinator
+from .ssd_tier import SAVERSSDSecondaryTier
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,11 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         ).lower()
         if self.policy_mode not in {"chain", "lru"}:
             raise ValueError("policy_mode must be chain or lru")
+        self.request_preemption_policy_name = str(
+            self.extra_config.get("request_preemption_policy", "native")
+        ).lower()
+        # Validate at configuration time instead of failing on first pressure.
+        create_request_preemption_policy(self.request_preemption_policy_name)
         self.promotion_max_owners = int(
             self.extra_config.get("promotion_max_owners", 2)
         )
@@ -295,6 +301,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             backing_block_bytes=self.kv_bytes_per_offloaded_block,
             backing_max_active_requests=self.ssd_backing_max_active_requests,
             backing_max_inflight_jobs=self.ssd_backing_max_inflight_jobs,
+            request_preemption_policy=create_request_preemption_policy(
+                self.request_preemption_policy_name
+            ),
             coordinator=coordinator,
         )
         logger.info(

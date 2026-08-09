@@ -394,3 +394,229 @@ index 478effc..82999fb 100644
                  req_blocks.extend(new_blocks)
                  self._allocated_block_reqs.add(request_id)
                  return req_blocks[prev_block_len:]
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -3,9 +3,9 @@
+ import itertools
+ import time
+ from collections import defaultdict, deque
+-from collections.abc import Iterable
+-from dataclasses import replace
+-from typing import Any
++from collections.abc import Iterable, Sequence
++from dataclasses import dataclass, replace
++from typing import Any, Protocol
+-
++
+ from vllm.compilation.cuda_graph import CUDAGraphStat
+ from vllm.config import VllmConfig
+@@ -62,6 +62,38 @@
+ logger = init_logger(__name__)
+-
++
+-
++
++@dataclass(frozen=True)
++class RequestPreemptionCandidate:
++    """Read-only request facts exposed to an optional victim policy."""
++
++    request_id: str
++    position: int
++    priority: int
++    arrival_time: float
++    computed_tokens: int
++    total_tokens: int
++    allocated_blocks: int
++    num_preemptions: int
++
++
++class RequestPreemptionHook(Protocol):
++    """Optional policy hook; the Scheduler still executes preemption."""
++
++    def select_victim(
++        self,
++        candidates: Sequence[RequestPreemptionCandidate],
++        requester_id: str,
++        scheduling_policy: str,
++    ) -> tuple[Any, str | None]: ...
++
++    def close_selection(
++        self,
++        token: Any,
++        applied_request_id: str,
++        fallback_reason: str | None,
++    ) -> None: ...
++
++
+ class Scheduler(SchedulerInterface):
+     def __init__(
+         self,
+@@ -244,8 +276,14 @@
+         )
+         # Bind GPU block pool to the KV connector. This must happen after
+         # kv_cache_manager is constructed so block_pool is available.
++        self.request_preemption_hook: RequestPreemptionHook | None = None
+         if self.connector is not None:
+             self.connector.bind_gpu_block_pool(self.kv_cache_manager.block_pool)
++            get_hook = getattr(
++                self.connector, "get_request_preemption_hook", None
++            )
++            if get_hook is not None:
++                self.request_preemption_hook = get_hook()
+-
++
+         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
+         self.use_v2_model_runner = vllm_config.use_v2_model_runner
+@@ -290,6 +328,92 @@
+         # async KV loads). Their remaining-block reservation gates async loads.
+         self._inflight_prefills: set[Request] = set()
+-
++
++    def _select_preemption_victim(self, requester: Request) -> Request:
++        """Select one victim while keeping all execution in the Scheduler."""
++
++        hook = self.request_preemption_hook
++        if hook is not None:
++            candidates = tuple(
++                RequestPreemptionCandidate(
++                    request_id=candidate.request_id,
++                    position=position,
++                    priority=candidate.priority,
++                    arrival_time=candidate.arrival_time,
++                    computed_tokens=candidate.num_computed_tokens,
++                    total_tokens=candidate.num_tokens,
++                    allocated_blocks=sum(
++                        len(group)
++                        for group in self.kv_cache_manager.get_blocks(
++                            candidate.request_id
++                        ).blocks
++                    ),
++                    num_preemptions=candidate.num_preemptions,
++                )
++                for position, candidate in enumerate(self.running)
++            )
++            token = None
++            selected_id = None
++            fallback_reason = None
++            try:
++                token, selected_id = hook.select_victim(
++                    candidates,
++                    requester.request_id,
++                    str(self.policy.value),
++                )
++            except Exception:
++                fallback_reason = "hook_exception"
++                logger.exception(
++                    "Request preemption policy failed; using native victim"
++                )
++            else:
++                selected = next(
++                    (
++                        candidate
++                        for candidate in self.running
++                        if candidate.request_id == selected_id
++                    ),
++                    None,
++                )
++                if selected is not None:
++                    try:
++                        hook.close_selection(token, selected.request_id, None)
++                    except Exception:
++                        logger.exception(
++                            "Request preemption policy feedback failed"
++                        )
++                    return selected
++                fallback_reason = (
++                    "empty_selection"
++                    if selected_id is None
++                    else "invalid_selection"
++                )
++                logger.warning(
++                    "Request preemption policy returned invalid victim %r; "
++                    "using native victim",
++                    selected_id,
++                )
++
++        if self.policy == SchedulingPolicy.PRIORITY:
++            selected = max(
++                self.running,
++                key=lambda candidate: (
++                    candidate.priority,
++                    candidate.arrival_time,
++                ),
++            )
++        else:
++            selected = self.running[-1]
++        if hook is not None and token is not None:
++            try:
++                hook.close_selection(
++                    token,
++                    selected.request_id,
++                    fallback_reason,
++                )
++            except Exception:
++                logger.exception("Request preemption policy feedback failed")
++        return selected
++
+     def _mamba_block_aligned_split(
+         self,
+         request: Request,
+@@ -469,34 +593,30 @@
+                         # The request can be scheduled.
+                         break
+-
++
+-                    # The request cannot be scheduled.
+-                    # Preempt the lowest-priority request.
+-                    if self.policy == SchedulingPolicy.PRIORITY:
+-                        preempted_req = max(
+-                            self.running,
+-                            key=lambda r: (r.priority, r.arrival_time),
++                    # Policy selects only the victim. The Scheduler still owns
++                    # rollback, queue state and KV release/load mechanisms.
++                    preempted_req = self._select_preemption_victim(request)
++                    victim_index = self.running.index(preempted_req)
++                    del self.running[victim_index]
++                    if victim_index < req_index:
++                        req_index -= 1
++                    if preempted_req in scheduled_running_reqs:
++                        preempted_req_id = preempted_req.request_id
++                        scheduled_running_reqs.remove(preempted_req)
++                        token_budget += num_scheduled_tokens.pop(preempted_req_id)
++                        req_to_new_blocks.pop(preempted_req_id)
++                        scheduled_spec_decode_tokens.pop(preempted_req_id, None)
++                        preempted_encoder_inputs = scheduled_encoder_inputs.pop(
++                            preempted_req_id, None
+                         )
+-                        self.running.remove(preempted_req)
+-                        if preempted_req in scheduled_running_reqs:
+-                            preempted_req_id = preempted_req.request_id
+-                            scheduled_running_reqs.remove(preempted_req)
+-                            token_budget += num_scheduled_tokens.pop(preempted_req_id)
+-                            req_to_new_blocks.pop(preempted_req_id)
+-                            scheduled_spec_decode_tokens.pop(preempted_req_id, None)
+-                            preempted_encoder_inputs = scheduled_encoder_inputs.pop(
+-                                preempted_req_id, None
++                        if preempted_encoder_inputs:
++                            # Restore encoder compute budget if the preempted
++                            # request had encoder inputs scheduled in this step.
++                            num_embeds_to_restore = sum(
++                                preempted_req.get_num_encoder_embeds(i)
++                                for i in preempted_encoder_inputs
+                             )
+-                            if preempted_encoder_inputs:
+-                                # Restore encoder compute budget if the preempted
+-                                # request had encoder inputs scheduled in this step.
+-                                num_embeds_to_restore = sum(
+-                                    preempted_req.get_num_encoder_embeds(i)
+-                                    for i in preempted_encoder_inputs
+-                                )
+-                                encoder_compute_budget += num_embeds_to_restore
+-                            req_index -= 1
+-                    else:
+-                        preempted_req = self.running.pop()
++                            encoder_compute_budget += num_embeds_to_restore
+-
++
+                     self._preempt_request(preempted_req, scheduled_timestamp)
+                    preempted_reqs.append(preempted_req)

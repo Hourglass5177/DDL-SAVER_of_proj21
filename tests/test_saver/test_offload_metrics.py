@@ -138,6 +138,46 @@ def test_geometry_and_cpu_to_ssd_store_path_are_reduced(tmp_path):
     }
 
 
+def test_request_preemption_decisions_are_reduced_into_native_summary(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "preemption", "scheduler")
+    metrics.record(
+        "request_preemption_decision",
+        success=True,
+        policy="min_recompute",
+        reason="min_recompute_cost",
+        candidate_count=3,
+        candidate_blocks=12,
+        blocks=4,
+        fallback=False,
+    )
+    metrics.record(
+        "request_preemption_decision",
+        success=True,
+        policy="min_recompute",
+        reason="min_recompute_cost",
+        candidate_count=2,
+        candidate_blocks=8,
+        blocks=2,
+        fallback=True,
+        fallback_reason="invalid_selection",
+    )
+
+    summary = aggregate_metrics(tmp_path, "preemption")["request_preemption"]
+
+    assert summary == {
+        "count": 2,
+        "totals": {
+            "candidate_count": 5,
+            "candidate_blocks": 20,
+            "blocks": 6,
+            "fallback": 1,
+        },
+        "reasons": {"min_recompute_cost": 2},
+        "fallback_reasons": {"invalid_selection": 1},
+        "policies": {"min_recompute": 2},
+    }
+
+
 def test_completed_external_load_survives_immediate_sigterm(tmp_path):
     script = """
 import os

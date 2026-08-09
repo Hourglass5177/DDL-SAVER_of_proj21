@@ -44,6 +44,11 @@ python -m src.runtime.native_runner --help
 原生运行需要 Linux、CUDA、vLLM 0.23.0 和本地模型快照。完整命令见
 [复现说明](docs/reproduction.md)。
 
+请求级 KV 压力策略默认保持 vLLM 原生行为；可在实验时增加
+`--request-preemption-policy min_recompute`。该策略只选择 victim，现有 KV 驱逐、offload 和加载路径
+仍由 vLLM/SAVER 数据面执行。原始决策写入 `events/`，聚合计数和 fallback 原因位于结果文件的
+`request_preemption` 字段。
+
 ## 目录
 
 - `src/integration/vllm/offloading/`：CPU/SSD 数据面与策略适配。

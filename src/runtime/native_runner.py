@@ -90,6 +90,7 @@ def build_server_command(
         "ssd_backing_mode": "deferred",
         "store_admission_mode": "adaptive",
         "policy_mode": args.policy,
+        "request_preemption_policy": args.request_preemption_policy,
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
         "block_size": args.block_size,
@@ -1187,6 +1188,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     summary = {
         "schema_version": "saver.native-run.v1",
         "policy": args.policy,
+        "request_preemption_policy": args.request_preemption_policy,
         "run_contract": run_contract,
         "git": identity,
         "environment": environment_summary(),
@@ -1236,6 +1238,9 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "physical_prefix_reuse": physical,
         "resources": resources,
         "saver": measured_saver_metrics,
+        "request_preemption": measured_saver_metrics.get(
+            "request_preemption", {}
+        ),
     }
     summary["request_performance"] = summarize_request_performance(summary, results)
     summary["gpu_apc_hooks"] = summarize_gpu_apc_hooks(summary)
@@ -1264,6 +1269,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--manifest", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--policy", choices=("lru", "chain"), required=True)
+    parser.add_argument(
+        "--request-preemption-policy",
+        choices=("native", "min_recompute"),
+        default="native",
+    )
     parser.add_argument("--reference-result", type=Path)
     parser.add_argument("--request-rate", type=float)
     parser.add_argument("--host", default="127.0.0.1")

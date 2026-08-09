@@ -34,11 +34,15 @@ from src.saver.engine.tier_exchange import (
     plan_tier_exchange_store,
 )
 
+from ..preemption import (
+    InstrumentedRequestPreemptionHook,
+    RequestPreemptionPolicy,
+)
+from .metrics import OffloadMetrics
 from .policy import (
     SAVERAdvisoryCachePolicy,
     SAVERPolicyCoordinator,
 )
-from .metrics import OffloadMetrics
 
 
 _TIER_EXCHANGE_CANDIDATE_WINDOW_BLOCKS = 64
@@ -566,6 +570,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         backing_block_bytes: int,
         backing_max_active_requests: int,
         backing_max_inflight_jobs: int,
+        request_preemption_policy: RequestPreemptionPolicy,
         coordinator: SAVERPolicyCoordinator,
         **kwargs,
     ) -> None:
@@ -577,6 +582,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
+        self._request_preemption_policy = request_preemption_policy
+        self._request_preemption_hook = InstrumentedRequestPreemptionHook(
+            request_preemption_policy,
+            self._saver_metrics,
+        )
         self._promotion_stall_timeout_ns = max(
             1, int(float(promotion_stall_timeout_s) * 1_000_000_000)
         )
@@ -655,6 +665,11 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             cpu_bytes=cpu_physical_blocks * self._backing_block_bytes,
             ssd_bytes=sum(int(stats["capacity_bytes"]) for stats in secondary_stats),
         )
+
+    def get_request_preemption_hook(self) -> InstrumentedRequestPreemptionHook:
+        """Return an observed selector; vLLM owns preemption side effects."""
+
+        return self._request_preemption_hook
 
     def _next_flight_generation(self) -> int:
         """Return a manager-local generation for one physical promotion flight.

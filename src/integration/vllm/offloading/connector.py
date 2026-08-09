@@ -1,4 +1,4 @@
-"""SAVER connector binding for the patched vLLM GPU block pool."""
+"""SAVER connector bindings for patched vLLM cache and scheduler hooks."""
 
 from __future__ import annotations
 
@@ -12,9 +12,11 @@ from vllm.v1.request import Request, RequestStatus
 if TYPE_CHECKING:
     from vllm.v1.core.block_pool import BlockPool
 
+    from ..preemption import InstrumentedRequestPreemptionHook
+
 
 class SAVEROffloadingConnector(OffloadingConnector):
-    """Bind SAVER's scheduler policy to vLLM's optional GPU APC hook."""
+    """Bind SAVER's policies to vLLM's optional GPU and request hooks."""
 
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         assert self.connector_scheduler is not None
@@ -63,6 +65,12 @@ class SAVEROffloadingConnector(OffloadingConnector):
     ):
         self._finish_policy(request)
         return super().request_finished_all_groups(request, block_ids)
+
+    def get_request_preemption_hook(self) -> "InstrumentedRequestPreemptionHook":
+        """Expose policy selection without taking ownership of execution."""
+
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.manager.get_request_preemption_hook()
 
 
 __all__ = ["SAVEROffloadingConnector"]

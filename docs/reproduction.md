@@ -74,6 +74,10 @@ python -m src.runtime.native_runner \
 旧 workload bundle 没有 parent completion、phase barrier 和独立 root block 隔离，必须重新物化。
 当前冻结 capacity 结论；不要给普通 fixed-point manifest 手工补 capacity contract。
 
+请求级抢占发生时，`events/`写入完整的 `request_preemption_decision`；`result.json`的
+`request_preemption`汇总决策次数、候选/应用 blocks、策略原因和 fallback 原因。若 count 为 0，
+该轮没有形成请求级抢占压力，不能用于比较 victim 策略。
+
 ## 本地检查
 
 ```bash

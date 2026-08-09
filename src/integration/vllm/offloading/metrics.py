@@ -66,6 +66,17 @@ _GPU_APC_FUNNEL_FIELDS = {
         "committed_groups",
     ),
 }
+_REQUEST_PREEMPTION_FIELDS = (
+    "candidate_count",
+    "candidate_blocks",
+    "selected_computed_tokens",
+    "selected_allocated_blocks",
+    "applied_computed_tokens",
+    "applied_allocated_blocks",
+    "applied_num_preemptions",
+    "blocks",
+    "fallback",
+)
 
 
 class _MetricsSink:
@@ -321,6 +332,10 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     phase_samples: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     gpu_apc_totals: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     gpu_apc_reasons: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    request_preemption_totals: dict[str, int] = defaultdict(int)
+    request_preemption_reasons: dict[str, int] = defaultdict(int)
+    request_preemption_fallback_reasons: dict[str, int] = defaultdict(int)
+    request_preemption_policies: dict[str, int] = defaultdict(int)
     processes: set[tuple[str, int]] = set()
     identity: dict[str, Any] = {}
     cache_geometry: dict[str, Any] | None = None
@@ -350,6 +365,19 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 gpu_apc_totals[name][field] += int(value)
         if name in _GPU_APC_FUNNEL_FIELDS and event.get("reason"):
             gpu_apc_reasons[name][str(event["reason"])] += count
+        if name == "request_preemption_decision":
+            for field in _REQUEST_PREEMPTION_FIELDS:
+                value = event.get(field)
+                if isinstance(value, (bool, int, float)):
+                    request_preemption_totals[field] += int(value)
+            if event.get("reason"):
+                request_preemption_reasons[str(event["reason"])] += count
+            if event.get("fallback_reason"):
+                request_preemption_fallback_reasons[
+                    str(event["fallback_reason"])
+                ] += count
+            if event.get("policy"):
+                request_preemption_policies[str(event["policy"])] += count
         processes.add((str(event.get("role") or "unknown"), int(event.get("pid", 0) or 0)))
         if name == "process_start" and not identity:
             identity = {
@@ -410,6 +438,13 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
                 "reasons": dict(gpu_apc_reasons[name]),
             }
             for name in _GPU_APC_FUNNEL_FIELDS
+        },
+        "request_preemption": {
+            "count": int(counts.get("request_preemption_decision", 0)),
+            "totals": dict(request_preemption_totals),
+            "reasons": dict(request_preemption_reasons),
+            "fallback_reasons": dict(request_preemption_fallback_reasons),
+            "policies": dict(request_preemption_policies),
         },
         "external_gpu_loads": external,
         "cache_geometry": {
