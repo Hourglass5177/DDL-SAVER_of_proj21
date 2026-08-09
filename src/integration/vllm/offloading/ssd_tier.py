@@ -225,6 +225,32 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 if key_id in self._catalog:
                     self._catalog.move_to_end(key_id)
 
+    def consume_promoted_groups(
+        self,
+        groups: Iterable[Iterable[OffloadKey]],
+    ) -> tuple[tuple[OffloadKey, ...], int, int]:
+        consumed: list[OffloadKey] = []
+        released_slots = 0
+        retired_slots = 0
+        with self._lock:
+            for group in groups:
+                group_keys = tuple(group)
+                key_ids = tuple(_key_text(key) for key in group_keys)
+                if not all(key_id in self._catalog for key_id in key_ids):
+                    continue
+                for key, key_id in zip(group_keys, key_ids):
+                    entry = self._catalog.pop(key_id)
+                    if key_id in self._active_key_refs:
+                        self._retired_slots[key_id] = entry.slot
+                        retired_slots += 1
+                    else:
+                        self._free_slots.append(entry.slot)
+                        released_slots += 1
+                    if self._coordinator is not None:
+                        self._coordinator.mark_ssd_absent(key)
+                consumed.extend(group_keys)
+        return tuple(consumed), released_slots, retired_slots
+
     def _hold_keys_locked(self, keys: Iterable[str]) -> None:
         for key in keys:
             self._active_key_refs[key] = self._active_key_refs.get(key, 0) + 1

@@ -1082,6 +1082,29 @@ blocks降为2/134，出现3次`promotion_fallback`；score连续prefix由18,672�
 跨层状态扫描放在GPU allocator热路径。Stage Q专用adapter、CLI和summary reducer退役，通用且默认关闭
 的alternate-victim API保留给未来低开销、预计算决策。
 
+### 阶段R：promotion完成后消费重复SSD副本
+
+Stage Q说明GPU allocator热路径不能同步扫描跨层状态；另一个仍未覆盖的容量浪费发生在promotion闭合
+之后：同一完整内容同时驻留GPU、CPU和SSD。`promotion-consumes-ssd-copy.v1`在完整SSD promotion真实
+完成GPU load后保留CPU副本，只退休重复SSD完整组并释放其槽；后续现有deferred backing自然用空槽
+保存新的CPU victim。动作前为`I: SSD`，读完为`I: CPU+SSD`，GPU闭合后为`I: GPU+CPU`；不改变GPU/CPU
+LRU，不绕过CPU，不新增I/O、pool、codec或热路径查询。
+
+这与Stage M/P方向相反：M/P删除或绕过CPU热副本，导致重复SSD读取；本候选保留CPU，只把promotion后
+的SSD三重副本变为CPU权威副本。它也不是Stage O的SSD-backed CPU scan-ahead，不提前逐出任何CPU项。
+风险是CPU未来受压时可能把已消费内容urgent写回SSD，形成短暂借槽而非净容量收益，因此candidate必须
+直接汇总consume后的rewrite，不能只报告释放槽。
+
+实现将catalog消费和物理容量分开计量：`consumed_blocks`表示完整组退出SSD catalog，
+`released_slots`只表示已经进入free queue并能被后续backing实际占用的槽，仍有active ref的槽单独记为
+`retired_slots`。因此Fast不得用catalog删除量代理容量收益。
+
+唯一Fast继承`98b8ece`的FP8 LRU，不重跑baseline；同Qwen3-4B、60请求、3 RPS、trace、1,216,512-byte
+页、字节预算与160/372/434 geometry。动作必须至少一个完整组；主指标为score连续prefix严格高于
+18,672。token/request throughput不得低于4,403.554/2.596435，SSD load不得超过3 jobs/167 blocks，
+fallback=0，60/60及0025真实SSD source和同boundary输出必须保持。rewrite若抵消释放槽，或任一收益/
+正确性条件失败，严格No-Go；不扫延迟、水位、rate、seed、capacity或dtype。
+
 ## 工作流与所有权
 
 - 主Agent负责文档、跨模块集成、Git、SSH、云端进程和最终A/B。

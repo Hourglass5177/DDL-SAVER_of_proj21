@@ -567,6 +567,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         backing_max_active_requests: int,
         backing_max_inflight_jobs: int,
         coordinator: SAVERPolicyCoordinator,
+        consume_promoted_ssd_copy: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -577,6 +578,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
+        self._consume_promoted_ssd_copy = bool(consume_promoted_ssd_copy)
         self._promotion_stall_timeout_ns = max(
             1, int(float(promotion_stall_timeout_s) * 1_000_000_000)
         )
@@ -1465,7 +1467,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             req_context.req_id, None
         )
         if key_list:
-            self._record_external_gpu_load(
+            physical_complete = self._record_external_gpu_load(
                 "external_gpu_load_completed",
                 req_context.req_id,
                 key_list,
@@ -1473,6 +1475,45 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 None if attribution is None else attribution.logical_position_by_key,
                 "prepare_key_order" if attribution is None else attribution.position_basis,
             )
+            if (
+                physical_complete
+                and self._consume_promoted_ssd_copy
+                and attribution is not None
+                and self.secondary_tiers
+            ):
+                _positions, groups, _expected, _evidence = (
+                    self._external_gpu_load_groups(
+                        key_list,
+                        attribution.logical_position_by_key,
+                    )
+                )
+                eligible = tuple(
+                    tuple(group)
+                    for group in groups.values()
+                    if all(
+                        attribution.source_by_key[key]["source"]
+                        == "ssd_promotion"
+                        for key in group
+                    )
+                )
+                consumed, released_slots, retired_slots = (
+                    self.secondary_tiers[0].consume_promoted_groups(eligible)
+                )
+                self._saver_metrics.record(
+                    "promotion_ssd_copy_consumed",
+                    success=True,
+                    request_id=req_context.req_id,
+                    eligible_groups=len(eligible),
+                    eligible_blocks=sum(len(group) for group in eligible),
+                    consumed_groups=(
+                        len(consumed) // self._coordinator.expected_kv_groups
+                    ),
+                    consumed_blocks=len(consumed),
+                    released_slots=released_slots,
+                    retired_slots=retired_slots,
+                    blocks=len(consumed),
+                    key_ids=[_key_id(key) for key in consumed],
+                )
 
     def complete_store(
         self,

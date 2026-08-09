@@ -90,7 +90,25 @@ source。历史提交和失败工件保留。
 
 ## 本轮书面 Go
 
-暂无。Stage Q已经按停止条件终止；下一结构候选完成动作密度预证前不运行模型。
+运行唯一的`promotion-consumes-ssd-copy.v1`固定点。候选不改GPU/CPU victim、admission、DMA路径或
+codec；完整SSD promotion真实完成GPU load后保留CPU resident副本，并原子退休同内容的完整SSD组，
+让空槽由现有deferred backing保存新的唯一内容。它不进入allocator热路径，也不绕过CPU staging。
+
+- baseline只读继承`/root/autodl-tmp/fp8-dma-fix-fast-98b8ece/lru`；候选使用相同FP8、页、Qwen3-4B、
+  60请求、3 RPS、trace、字节预算和160/372/434 geometry。
+- 现有baseline已证明3 jobs/167 blocks真实SSD promotion，Stage Q也证明100-block大批量路径会真实完成；
+  本轮动作在GPU completion之后，与victim hook窗口无关。主动作门槛为至少消费一个完整组。
+- 主指标为recall+rerecall连续物理prefix严格高于18,672；token/request throughput不得低于
+  4,403.554 tok/s和2.596435 RPS。60/60、target 0025真实SSD来源、完整GPU load、同1,600-token
+  boundary输出和fallback=0保持。
+- 必须汇总eligible/applied完整组、实际释放槽和已消费内容的后续SSD rewrite；SSD load不得超过
+  baseline 3 jobs/167 blocks。若动作0、prefix无严格提升、吞吐回退、fallback非零、SSD load增加或
+  rewrite抵消释放槽，立即退役；不追加延迟、水位、rate、seed、capacity或dtype。
+
+Stage R实现已闭合到真实GPU completion：SSD仅原子消费完整KV组，分别报告立即进入free queue的
+`released_slots`与仍受active ref保护的`retired_slots`；后续deferred store已在同容量聚焦测试中实际
+占用释放槽。独立审计的唯一P1因此关闭，active-ref路径仍保持到最后引用释放才归还槽。相关78个聚焦
+测试通过，语法、diff hygiene及`docs/contest/`零改动检查通过。
 
 Stage Q唯一shadow诊断在commit `78624cd`完成，工件为
 `/root/autodl-tmp/gpu-rotation-shadow-fast-78624cd/lru`。60/60、物理prefix、target 0025的真实SSD来源、
@@ -106,8 +124,8 @@ allocator热路径做同类resident状态查询。
 
 ## 下一步
 
-退役Stage Q专用shadow adapter、CLI与summary测试，保留默认关闭且已验证可逆的通用vLLM victim hook；
-并行审计现有结果和真实三级状态机，只选择一个预证动作非零、避开Python allocator热路径的新结构候选。
+提交并同步Stage R；云端复跑聚焦测试后只运行上述唯一Fast，直接按物理prefix、吞吐、fallback、
+SSD load、立即释放槽和rewrite作Go/No-Go。
 
 ## 停止条件
 

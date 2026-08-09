@@ -269,6 +269,83 @@ def test_active_load_slot_cannot_be_reused_by_store(tmp_path, monkeypatch):
         tier.shutdown()
 
 
+def test_consume_promoted_group_releases_slots_and_marks_absent(tmp_path):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    keys = [_key(80, 0), _key(80, 1)]
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        expected_kv_groups=2,
+    )
+    tier = _tier(tmp_path, rows, coordinator=coordinator)
+    try:
+        tier.submit_store(_job(1, keys, [0, 1]))
+        assert _finished(tier, 1).success
+        free_before = len(tier._free_slots)
+
+        consumed, released, retired = tier.consume_promoted_groups([keys])
+
+        assert consumed == tuple(keys)
+        assert (released, retired) == (2, 0)
+        assert tier.stats()["blocks"] == 0
+        assert len(tier._free_slots) == free_before + 2
+        assert all(coordinator.snapshot(key).ssd_resident is False for key in keys)
+
+        replacements = [_key(83, 0), _key(83, 1)]
+        tier.submit_store(_job(2, replacements, [2, 3]))
+        assert _finished(tier, 2).success
+        assert tier.stats()["blocks"] == 2
+    finally:
+        tier.shutdown()
+
+
+def test_consume_promoted_group_missing_key_consumes_nothing(tmp_path):
+    rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
+    present, missing = _key(81, 0), _key(81, 1)
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        expected_kv_groups=2,
+    )
+    tier = _tier(tmp_path, rows, coordinator=coordinator)
+    try:
+        tier.submit_store(_job(1, [present], [0]))
+        assert _finished(tier, 1).success
+        free_before = len(tier._free_slots)
+
+        assert tier.consume_promoted_groups([[present, missing]]) == ((), 0, 0)
+
+        assert tier.stats()["blocks"] == 1
+        assert len(tier._free_slots) == free_before
+        assert coordinator.snapshot(present).ssd_resident is True
+    finally:
+        tier.shutdown()
+
+
+def test_consume_promoted_group_defers_active_slot_release(tmp_path):
+    rows = np.arange(2 * 96, dtype=np.uint8).reshape(2, 96)
+    key = _key(82)
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(tmp_path, rows, capacity_bytes=slot_size)
+    key_id = ssd_module._key_text(key)
+    try:
+        tier.submit_store(_job(1, [key], [0]))
+        assert _finished(tier, 1).success
+        with tier._lock:
+            tier._hold_keys_locked([key_id])
+
+        assert tier.consume_promoted_groups([[key]]) == ((key,), 0, 1)
+        assert len(tier._free_slots) == 0
+        assert key_id in tier._retired_slots
+
+        with tier._lock:
+            tier._release_keys_locked([key_id])
+        assert len(tier._free_slots) == 1
+        assert key_id not in tier._retired_slots
+    finally:
+        tier.shutdown()
+
+
 def test_summary_completion_records_only_real_load(tmp_path):
     rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
     key = _key(10)

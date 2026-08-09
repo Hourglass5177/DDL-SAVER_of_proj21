@@ -170,7 +170,23 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
         == "src.integration.vllm.offloading.connector"
     )
     assert config["kv_connector_extra_config"]["policy_mode"] == "chain"
+    assert config["kv_connector_extra_config"]["consume_promoted_ssd_copy"] is False
     assert "metrics_mode" not in config["kv_connector_extra_config"]
+
+
+def test_native_runner_enables_promoted_ssd_copy_consumption(tmp_path):
+    parsed = parse_args(
+        [
+            "--model-path", "model", "--trace", "requests.jsonl",
+            "--output-dir", str(tmp_path), "--policy", "lru",
+            "--consume-promoted-ssd-copy",
+        ]
+    )
+    parsed.ssd_root = tmp_path / "ssd"
+    command = build_server_command(parsed, metrics_dir=tmp_path / "events", run_id="run")
+    config = json.loads(command[command.index("--kv-transfer-config") + 1])
+
+    assert config["kv_connector_extra_config"]["consume_promoted_ssd_copy"] is True
 
 
 def test_native_runner_can_focus_output_probe_without_changing_trace(tmp_path):

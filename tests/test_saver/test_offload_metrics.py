@@ -138,6 +138,37 @@ def test_geometry_and_cpu_to_ssd_store_path_are_reduced(tmp_path):
     }
 
 
+def test_consumed_ssd_copy_rewrite_is_counted(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "consume", "scheduler")
+    metrics.record(
+        "promotion_ssd_copy_consumed",
+        success=True,
+        consumed_groups=2,
+        consumed_blocks=2,
+        released_slots=2,
+        retired_slots=0,
+        blocks=2,
+        key_ids=["first", "second"],
+    )
+    metrics.record(
+        "ssd_store_complete",
+        success=True,
+        completed_blocks=2,
+        completed_key_ids=["second", "third"],
+    )
+
+    summary = aggregate_metrics(tmp_path, "consume")
+
+    assert summary["promotion_ssd_copy"] == {
+        "consumed_groups": 2,
+        "consumed_blocks": 2,
+        "released_slots": 2,
+        "retired_slots": 0,
+        "rewritten_blocks": 1,
+        "remaining_consumed_blocks": 1,
+    }
+
+
 def test_completed_external_load_survives_immediate_sigterm(tmp_path):
     script = """
 import os
