@@ -138,6 +138,81 @@ def test_geometry_and_cpu_to_ssd_store_path_are_reduced(tmp_path):
     }
 
 
+def test_promotion_ssd_lease_tracks_rewrite_ownership(tmp_path):
+    metrics = OffloadMetrics(str(tmp_path), "lease", "scheduler")
+    metrics.record(
+        "promotion_ssd_lease_marked",
+        success=True,
+        marked_blocks=3,
+    )
+    metrics.record(
+        "promotion_ssd_lease_selected",
+        success=True,
+        job_id=7,
+        leased_blocks=3,
+        lower_tier_union_gain_blocks=3,
+        key_ids=["premature", "demoted", "open"],
+    )
+    metrics.record(
+        "ssd_store_complete",
+        success=True,
+        job_id=7,
+        completed_blocks=3,
+        completed_key_ids=["new-a", "new-b", "new-c"],
+    )
+    metrics.record(
+        "promotion_ssd_lease_selected",
+        success=True,
+        job_id=9,
+        leased_blocks=1,
+        lower_tier_union_gain_blocks=1,
+        key_ids=["failed"],
+    )
+    metrics.record(
+        "ssd_store_complete",
+        success=True,
+        job_id=9,
+        completed_blocks=0,
+        completed_key_ids=[],
+        resource_skipped_key_ids=["new-failed"],
+    )
+    metrics.record(
+        "promotion_ssd_lease_demotion_requested",
+        success=True,
+        blocks=1,
+        key_ids=["demoted"],
+    )
+    metrics.record(
+        "ssd_store_complete",
+        success=True,
+        job_id=8,
+        completed_blocks=2,
+        completed_key_ids=["premature", "demoted"],
+    )
+    metrics.record(
+        "promotion_ssd_lease_demotion_applied",
+        success=True,
+        blocks=1,
+        key_ids=["demoted"],
+    )
+
+    summary = aggregate_metrics(tmp_path, "lease")
+
+    assert summary["promotion_ssd_lease"] == {
+        "marked_blocks": 3,
+        "selected_blocks": 4,
+        "consumed_different_blocks": 3,
+        "lower_tier_union_gain_blocks": 3,
+        "premature_rewrite_blocks": 1,
+        "demote_requested_blocks": 1,
+        "demote_backed_blocks": 1,
+        "demote_applied_blocks": 1,
+        "open_cpu_authoritative_blocks": 2,
+        "open_demotion_blocks": 0,
+        "backed_not_applied_blocks": 0,
+    }
+
+
 def test_completed_external_load_survives_immediate_sigterm(tmp_path):
     script = """
 import os

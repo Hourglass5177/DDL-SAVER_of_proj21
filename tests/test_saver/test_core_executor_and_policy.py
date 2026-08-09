@@ -334,3 +334,49 @@ def test_successful_backing_can_be_evicted_and_staged_again() -> None:
     coordinator.request_urgent_backing((key,))
     assert coordinator.should_schedule_backing(key) is True
     assert coordinator.can_evict_without_backing(key) is False
+
+
+def test_leased_ssd_victim_waits_for_real_cpu_eviction() -> None:
+    events = []
+
+    class Metrics:
+        def record(self, name, **fields):
+            events.append((name, fields))
+
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        metrics=Metrics(),
+        ssd_enabled=True,
+        backing_mode="deferred",
+    )
+    key = _key(44)
+    coordinator.mark_cpu_resident(key, True)
+    coordinator.mark_ssd_result(key, success=True)
+    key_id = coordinator._key_text(key)
+
+    assert coordinator.cpu_is_ready_by_id(key_id) is True
+    coordinator.mark_ssd_lease_consumed_by_id(key_id)
+    coordinator.upgrade_backing_for_reuse((key,), "reuse")
+
+    assert coordinator.should_schedule_backing(key) is False
+    assert coordinator.urgent_backing_keys() == ()
+    assert coordinator.can_evict_without_backing(key) is False
+
+    coordinator.request_urgent_backing((key,))
+
+    assert coordinator.urgent_backing_keys() == (key,)
+    assert coordinator.should_schedule_backing(key) is True
+
+    coordinator.mark_ssd_pending(key)
+    coordinator.mark_ssd_result(key, success=True)
+    coordinator.record_eviction(key)
+
+    assert events[-1] == (
+        "promotion_ssd_lease_demotion_applied",
+        {
+            "success": True,
+            "blocks": 1,
+            "key_ids": [key_id],
+        },
+    )

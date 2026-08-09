@@ -46,6 +46,9 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
         self.policy_mode = str(
             self.extra_config.get("policy_mode", "chain")
         ).lower()
+        self.promotion_ssd_lease_enabled = bool(
+            self.extra_config.get("promotion_ssd_lease_enabled", False)
+        )
         if self.policy_mode not in {"chain", "lru"}:
             raise ValueError("policy_mode must be chain or lru")
         self.promotion_max_owners = int(
@@ -296,6 +299,7 @@ class SAVEROffloadingSpec(CPUOffloadingSpec):
             backing_max_active_requests=self.ssd_backing_max_active_requests,
             backing_max_inflight_jobs=self.ssd_backing_max_inflight_jobs,
             coordinator=coordinator,
+            promotion_ssd_lease_enabled=self.promotion_ssd_lease_enabled,
         )
         logger.info(
             "SAVER offloading manager: cpu_blocks=%d, ssd_bytes=%d, "

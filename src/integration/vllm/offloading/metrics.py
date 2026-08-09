@@ -326,6 +326,18 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
     cache_geometry: dict[str, Any] | None = None
     cpu_completed_keys: set[str] = set()
     ssd_completed_keys: set[str] = set()
+    leased_ssd_keys: set[str] = set()
+    lease_demotion_keys: set[str] = set()
+    lease_demotion_backed_keys: set[str] = set()
+    lease_selections: dict[int, tuple[int, int]] = {}
+    lease_marked_blocks = 0
+    lease_selected_blocks = 0
+    lease_consumed_blocks = 0
+    lease_lower_tier_union_gain_blocks = 0
+    lease_premature_rewrite_blocks = 0
+    lease_demote_requested_blocks = 0
+    lease_demote_backed_blocks = 0
+    lease_demote_applied_blocks = 0
 
     for event in events:
         name = str(event.get("event") or "unknown")
@@ -379,10 +391,62 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             cpu_completed_keys.update(
                 str(key_id) for key_id in event.get("completed_key_ids", ())
             )
-        if name == "ssd_store_complete" and event.get("success") is True:
-            ssd_completed_keys.update(
-                str(key_id) for key_id in event.get("completed_key_ids", ())
+        if name == "ssd_store_complete":
+            selection = lease_selections.pop(int(event.get("job_id", -1)), None)
+            completed_blocks = int(event.get("completed_blocks", 0) or 0)
+            skipped = event.get("resource_skipped_key_ids", ())
+            if (
+                selection is not None
+                and event.get("success") is True
+                and completed_blocks >= selection[0]
+                and not skipped
+            ):
+                lease_consumed_blocks += selection[0]
+                lease_lower_tier_union_gain_blocks += selection[1]
+            if event.get("success") is True:
+                completed = {
+                    str(key_id) for key_id in event.get("completed_key_ids", ())
+                }
+                ssd_completed_keys.update(completed)
+                settled = completed | {
+                    str(key_id)
+                    for key_id in event.get("skipped_existing_key_ids", ())
+                }
+                rewritten = leased_ssd_keys & settled
+                demoted = rewritten & lease_demotion_keys
+                lease_demote_backed_blocks += len(demoted)
+                lease_demotion_backed_keys.update(demoted)
+                lease_premature_rewrite_blocks += len(rewritten - demoted)
+                leased_ssd_keys.difference_update(rewritten)
+        if name == "promotion_ssd_lease_marked" and event.get("success") is True:
+            lease_marked_blocks += int(event.get("marked_blocks", 0) or 0)
+        if name == "promotion_ssd_lease_selected" and event.get("success") is True:
+            consumed = {str(key_id) for key_id in event.get("key_ids", ())}
+            leased_ssd_keys.update(consumed)
+            leased_blocks = int(event.get("leased_blocks", 0) or 0)
+            lower_tier_gain = int(
+                event.get("lower_tier_union_gain_blocks", 0) or 0
             )
+            lease_selected_blocks += leased_blocks
+            lease_selections[int(event.get("job_id", -1))] = (
+                leased_blocks,
+                lower_tier_gain,
+            )
+        if (
+            name == "promotion_ssd_lease_demotion_requested"
+            and event.get("success") is True
+        ):
+            demoted = {str(key_id) for key_id in event.get("key_ids", ())}
+            lease_demotion_keys.update(demoted)
+            lease_demote_requested_blocks += len(demoted)
+        if (
+            name == "promotion_ssd_lease_demotion_applied"
+            and event.get("success") is True
+        ):
+            applied = {str(key_id) for key_id in event.get("key_ids", ())}
+            lease_demote_applied_blocks += len(applied)
+            lease_demotion_keys.difference_update(applied)
+            lease_demotion_backed_keys.difference_update(applied)
 
     external = _completed_external_loads(events)
     latency_us = {name: _distribution(samples) for name, samples in latency_samples.items()}
@@ -412,6 +476,19 @@ def aggregate_metrics(root: str | Path, expected_run_id: str) -> dict[str, Any]:
             for name in _GPU_APC_FUNNEL_FIELDS
         },
         "external_gpu_loads": external,
+        "promotion_ssd_lease": {
+            "marked_blocks": lease_marked_blocks,
+            "selected_blocks": lease_selected_blocks,
+            "consumed_different_blocks": lease_consumed_blocks,
+            "lower_tier_union_gain_blocks": lease_lower_tier_union_gain_blocks,
+            "premature_rewrite_blocks": lease_premature_rewrite_blocks,
+            "demote_requested_blocks": lease_demote_requested_blocks,
+            "demote_backed_blocks": lease_demote_backed_blocks,
+            "demote_applied_blocks": lease_demote_applied_blocks,
+            "open_cpu_authoritative_blocks": len(leased_ssd_keys),
+            "open_demotion_blocks": len(lease_demotion_keys),
+            "backed_not_applied_blocks": len(lease_demotion_backed_keys),
+        },
         "cache_geometry": {
             "available": cache_geometry is not None,
             "valid": cache_geometry is not None,

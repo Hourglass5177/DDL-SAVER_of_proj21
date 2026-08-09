@@ -1119,6 +1119,31 @@ token/request throughput为4,373.419 tok/s和2.578667 RPS，均下降0.684%；TT
 回写，并扰动后续CPU可分配性；它不是净容量扩展。实现、CLI、summary与专用测试已从活跃树退役；
 不增加延迟、水位、容量、rate或seed继续尝试。
 
+### 阶段S：promotion lease驱动SSD victim
+
+`promotion-leased-ssd-victim.v1`把Stage R的立即消费改为延迟、需求驱动的backing placement轮换。
+SSD promotion真实完成GPU load后，只把完整CPU+SSD duplicate组登记为lease，catalog和SSD resident状态
+不变；同key deferred store因此保持existing no-op。只有后续不同key store真的缺SSD槽，reservation才
+优先完整覆盖lease，而不是逐出原生SSD LRU中的SSD-only内容。
+
+覆盖后旧内容仍有CPU owner，转为CPU-authoritative；普通reuse和压力backing不把它立即写回。只有它
+真正成为CPU eviction blocker时，现有urgent backing才重新取得SSD副本，然后允许CPU eviction。这个
+状态机把keep/demote/drop放到真实槽需求与真实CPU eviction边界，不在GPU allocator热路径扫描，也不
+绕过CPU staging、shared flight、SSD完整payload或CRC32。
+
+既有raw已预证动作密度：0025的100-block promotion闭合后，到0030首次再次读取同key前，baseline有
+7次不同key SSD reservation/complete，共229块；首批37块在promotion后约0.142s提交、0.184s完成。
+因此不需要observe-only模型run；候选Fast区分SSD reservation的`selected_blocks`和不同key payload
+成功发布后的`consumed_different_blocks`，并记录相对原生CPU-absent SSD victim的CPU∪SSD
+`lower_tier_union_gain_blocks`。consumed或gain为0即No-Go。该局部字段不推断GPU驻留，全三级收益仍只
+看端到端物理prefix。
+
+唯一Fast继续继承FP8 LRU的18,672 score prefix、4,403.554 tok/s、2.596435 RPS、3/167 SSD load、
+82/2,203 SSD store和fallback=0。候选必须prefix严格提高，吞吐不降，SSD load/store不增，60/60、
+0025物理SSD source及同1,600-token boundary输出保持；CPU eviction前同内容reback必须为0。任一失败
+立即退役；合法demotion分别报告SSD backed和CPU eviction applied，不用store完成冒充迁移闭合。不扫
+lease年龄、水位、容量、rate、seed或dtype。
+
 ## 工作流与所有权
 
 - 主Agent负责文档、跨模块集成、Git、SSH、云端进程和最终A/B。

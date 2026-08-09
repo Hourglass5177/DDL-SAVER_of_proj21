@@ -90,6 +90,7 @@ def build_server_command(
         "ssd_backing_mode": "deferred",
         "store_admission_mode": "adaptive",
         "policy_mode": args.policy,
+        "promotion_ssd_lease_enabled": args.promotion_ssd_lease,
         "metrics_dir": str(metrics_dir),
         "metrics_run_id": run_id,
         "block_size": args.block_size,
@@ -826,6 +827,7 @@ def build_run_contract(
         "served_model_name": str(args.served_model_name),
         "model_route": list(getattr(args, "model_route", ())),
         "server_arg": list(args.server_arg),
+        "promotion_ssd_lease": bool(args.promotion_ssd_lease),
     }
 
 
@@ -1286,6 +1288,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--cpu-gb", type=float, default=1.0)
     parser.add_argument("--ssd-gb", type=float, default=2.0)
     parser.add_argument("--ssd-root", type=Path)
+    parser.add_argument("--promotion-ssd-lease", action="store_true")
     parser.add_argument("--max-model-len", type=int, default=4096)
     parser.add_argument("--max-concurrency", type=int, default=64)
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.9)

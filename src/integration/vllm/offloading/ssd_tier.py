@@ -58,6 +58,14 @@ class _CatalogEntry:
 
 
 @dataclass(frozen=True)
+class _SlotReservation:
+    slots: list[int]
+    evicted_key_ids: tuple[str, ...]
+    leased_key_ids: tuple[str, ...] = ()
+    avoided_native_key_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class _Outcome:
     success: bool
     attempted_blocks: int
@@ -169,6 +177,10 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         self._lock = threading.RLock()
         self._catalog: OrderedDict[str, _CatalogEntry] = OrderedDict()
         self._free_slots: deque[int] = deque(range(self._slot_count))
+        self._promotion_ssd_leases: OrderedDict[bytes, tuple[str, ...]] = (
+            OrderedDict()
+        )
+        self._promotion_ssd_lease_by_key: dict[str, bytes] = {}
         self._retired_slots: dict[str, int] = {}
         self._active_key_refs: dict[str, int] = {}
         self._jobs: dict[int, _PendingJob] = {}
@@ -225,6 +237,47 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 if key_id in self._catalog:
                     self._catalog.move_to_end(key_id)
 
+    def mark_promoted_groups_reclaimable(
+        self,
+        groups: Iterable[Iterable[OffloadKey]],
+    ) -> tuple[OffloadKey, ...]:
+        if self._coordinator is None:
+            return ()
+        marked: list[OffloadKey] = []
+        expected_groups = self._coordinator.expected_kv_groups
+        with self._lock:
+            for group in groups:
+                keys = tuple(group)
+                key_ids = tuple(_key_text(key) for key in keys)
+                key_parts = tuple(_key_parts(key) for key in keys)
+                content_key = key_parts[0][0] if key_parts else b""
+                if (
+                    len(keys) != expected_groups
+                    or {part[1] for part in key_parts}
+                    != set(range(expected_groups))
+                    or any(part[0] != content_key for part in key_parts)
+                    or content_key in self._promotion_ssd_leases
+                    or any(key_id not in self._catalog for key_id in key_ids)
+                    or any(
+                        not self._coordinator.cpu_is_ready_by_id(key_id)
+                        for key_id in key_ids
+                    )
+                ):
+                    continue
+                self._promotion_ssd_leases[content_key] = key_ids
+                for key_id in key_ids:
+                    self._promotion_ssd_lease_by_key[key_id] = content_key
+                marked.extend(keys)
+        return tuple(marked)
+
+    def _discard_promotion_ssd_lease_locked(self, key_id: str) -> None:
+        content_key = self._promotion_ssd_lease_by_key.pop(key_id, None)
+        if content_key is None:
+            return
+        lease = self._promotion_ssd_leases.pop(content_key)
+        for lease_key_id in lease:
+            self._promotion_ssd_lease_by_key.pop(lease_key_id, None)
+
     def _hold_keys_locked(self, keys: Iterable[str]) -> None:
         for key in keys:
             self._active_key_refs[key] = self._active_key_refs.get(key, 0) + 1
@@ -244,23 +297,104 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         self,
         count: int,
         protected: set[str],
-    ) -> tuple[list[int], tuple[str, ...]] | None:
+    ) -> _SlotReservation | None:
         needed = count - len(self._free_slots)
-        victims: list[tuple[str, int]] = []
+        native_victims: list[tuple[str, int]] = []
         if needed > 0:
             for key_id, entry in self._catalog.items():
                 if key_id in protected or key_id in self._active_key_refs:
                     continue
-                victims.append((key_id, entry.slot))
-                if len(victims) == needed:
+                native_victims.append((key_id, entry.slot))
+                if len(native_victims) == needed:
                     break
-            if len(victims) != needed:
+            if len(native_victims) != needed:
                 return None
+
+            leased_key_ids: list[str] = []
+            alternate_leased_key_ids: list[str] = []
+            avoided_native: list[tuple[str, int]] = []
+            if self._coordinator is not None and self._promotion_ssd_leases:
+                native_key_ids = {key_id for key_id, _slot in native_victims}
+                intersecting_leases: list[tuple[bytes, tuple[str, ...]]] = []
+                for content_key, lease in self._promotion_ssd_leases.items():
+                    overlap = sum(key_id in native_key_ids for key_id in lease)
+                    if not overlap:
+                        continue
+                    if overlap != len(lease):
+                        return None
+                    intersecting_leases.append((content_key, lease))
+                    if all(
+                        self._coordinator.cpu_is_ready_by_id(key_id)
+                        for key_id in lease
+                    ):
+                        leased_key_ids.extend(lease)
+                for content_key, lease in intersecting_leases:
+                    self._promotion_ssd_leases.pop(content_key)
+                    for key_id in lease:
+                        self._promotion_ssd_lease_by_key.pop(key_id, None)
+
+                ssd_only_native = [
+                    victim
+                    for victim in native_victims
+                    if not self._coordinator.cpu_is_ready_by_id(victim[0])
+                ]
+                selected_content_keys: list[bytes] = []
+                for content_key, lease in self._promotion_ssd_leases.items():
+                    if len(avoided_native) == len(ssd_only_native):
+                        break
+                    if (
+                        len(lease) > len(ssd_only_native) - len(avoided_native)
+                        or any(key_id in protected for key_id in lease)
+                        or any(key_id in self._active_key_refs for key_id in lease)
+                        or any(key_id in native_key_ids for key_id in lease)
+                        or any(
+                            not self._coordinator.cpu_is_ready_by_id(key_id)
+                            for key_id in lease
+                        )
+                    ):
+                        continue
+                    begin = len(avoided_native)
+                    avoided_native.extend(
+                        ssd_only_native[begin : begin + len(lease)]
+                    )
+                    selected_content_keys.append(content_key)
+                    alternate_leased_key_ids.extend(lease)
+                for content_key in selected_content_keys:
+                    lease = self._promotion_ssd_leases.pop(content_key)
+                    for key_id in lease:
+                        self._promotion_ssd_lease_by_key.pop(key_id, None)
+                leased_key_ids.extend(alternate_leased_key_ids)
+            else:
+                avoided_native = []
+                leased_key_ids = []
+                alternate_leased_key_ids = []
+
+            avoided_ids = {key_id for key_id, _slot in avoided_native}
+            victims = [
+                victim
+                for victim in native_victims
+                if victim[0] not in avoided_ids
+            ]
+            victims.extend(
+                (key_id, self._catalog[key_id].slot)
+                for key_id in alternate_leased_key_ids
+            )
             for key_id, slot in victims:
+                self._discard_promotion_ssd_lease_locked(key_id)
                 del self._catalog[key_id]
                 self._free_slots.append(slot)
+        else:
+            victims = []
+            leased_key_ids = []
+            alternate_leased_key_ids = []
+            avoided_native = []
         slots = [self._free_slots.popleft() for _ in range(count)]
-        return slots, tuple(key_id for key_id, _slot in victims)
+        return _SlotReservation(
+            slots,
+            tuple(key_id for key_id, _slot in victims),
+            tuple(leased_key_ids),
+            tuple(key_id for key_id, _slot in avoided_native),
+        )
 
     @staticmethod
     def _advance_iov(views: list[memoryview], count: int) -> None:
@@ -535,7 +669,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 active = frozenset()
                 required_bytes = 0
             else:
-                slots, evicted = reservation
+                slots = reservation.slots
                 assignments = tuple(
                     (key, int(job_metadata.block_ids[index]), slot)
                     for (index, key), slot in zip(new, slots)
@@ -546,8 +680,26 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 if self._coordinator is not None:
                     for _index, key in new:
                         self._coordinator.mark_ssd_pending(key)
-                    for key_id in evicted:
-                        self._coordinator.mark_ssd_absent_by_id(key_id)
+                    leased = set(reservation.leased_key_ids)
+                    for key_id in reservation.evicted_key_ids:
+                        if key_id in leased:
+                            self._coordinator.mark_ssd_lease_consumed_by_id(key_id)
+                        else:
+                            self._coordinator.mark_ssd_absent_by_id(key_id)
+                if reservation.leased_key_ids:
+                    self._metrics.record(
+                        "promotion_ssd_lease_selected",
+                        success=True,
+                        job_id=job_metadata.job_id,
+                        leased_blocks=len(reservation.leased_key_ids),
+                        key_ids=list(reservation.leased_key_ids),
+                        avoided_native_key_ids=list(
+                            reservation.avoided_native_key_ids
+                        ),
+                        lower_tier_union_gain_blocks=len(
+                            reservation.avoided_native_key_ids
+                        ),
+                    )
                 try:
                     stripe_futures = self._executor.submit_batch(
                         "store",
@@ -595,6 +747,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             entry = self._catalog.pop(key_id, None)
             if entry is None:
                 return
+            self._discard_promotion_ssd_lease_locked(key_id)
             if key_id in self._active_key_refs:
                 self._retired_slots[key_id] = entry.slot
             else:

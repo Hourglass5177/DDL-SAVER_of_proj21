@@ -90,7 +90,32 @@ source。历史提交和失败工件保留。
 
 ## 本轮书面 Go
 
-暂无。Stage R已按停止条件完成唯一Fast并退役；下一结构候选完成动作密度和净容量预证前不运行模型。
+实现并运行唯一的`promotion-leased-ssd-victim.v1`固定点。它在真实SSD promotion完成后只登记完整
+CPU+SSD duplicate组，不删除catalog；后续不同key的SSD store真实缺槽时，才用该lease完整组替代
+原生SSD LRU victim。被覆盖内容转为CPU-authoritative，普通reuse/deferred backing不得把它立即原样
+写回；只有真实CPU eviction blocker才恢复urgent backing。该动作不进入GPU allocator路径、不改vLLM、
+GPU/CPU victim、DMA、codec或dtype。
+
+- baseline继续只读继承`/root/autodl-tmp/fp8-dma-fix-fast-98b8ece/lru`；候选使用相同FP8、页、模型、
+  60请求、3 RPS、trace、字节预算和160/372/434 geometry。
+- 现有raw已完成动作密度预证：0025的100-block promotion闭合后，到0030首次再次读取这些key之前，
+  baseline有7次不同key SSD reservation/complete、共229块；首批37块在+0.142s提交、+0.184s完成。
+  因此逻辑可执行动作非零；Fast必须用`consumed_different_blocks>0`闭合真实物理覆盖。
+- 主指标为score连续物理prefix严格高于18,672；token/request throughput不得低于
+  4,403.554 tok/s和2.596435 RPS。60/60、target 0025真实SSD来源、完整GPU load、同1,600-token
+  boundary输出、promotion fallback=0保持。
+- SSD load不得超过3 jobs/167 blocks，SSD store不得超过82 jobs/2,203 blocks；必须区分reservation
+  selected与不同key payload成功发布后的consumed，并汇总相对原生CPU-absent SSD victim的lower-tier
+  union gain、CPU-authoritative reback。
+  consumed或lower-tier gain为0、CPU eviction前发生原样回写、prefix/吞吐回退或任一正确性条件失败，
+  立即退役；合法demotion必须分别闭合SSD backed与CPU eviction applied。不扫参数或重跑。全三级收益
+  只由端到端物理prefix证明，不从CPU状态反推GPU驻留。
+
+Stage S实现已完成。SSD selection只有同job完成足量不同key payload且无resource-skipped才晋级consumed；
+多KV-group lease与native LRU部分相交时不允许partial消费，完整自然交集按lease语义但lower-tier gain为0。
+CPU-authoritative、demotion backed和真实CPU eviction applied分别闭合。94个聚焦测试、compileall、diff
+hygiene及`docs/contest/`零改动检查通过；独立审计的两个P1已修复，当前无未解决P0/P1/P2，可以进入
+上述唯一Fast。
 
 Stage R `promotion-consumes-ssd-copy.v1`在commit `46eb6a4`完成，工件为
 `/root/autodl-tmp/promotion-consumes-ssd-copy-fast-46eb6a4/lru`。它真实消费并立即释放100个完整SSD槽，
@@ -124,8 +149,7 @@ allocator热路径做同类resident状态查询。
 
 ## 下一步
 
-从现有三级状态机和失败工件中选择一个能预证净容量而非只搬动重复副本的结构候选；优先把
-keep/demote/drop与promotion未来生命周期联合决策，但不得在GPU allocator热路径同步扫描跨层状态。
+提交并同步Stage S，云端复跑聚焦测试后只运行上述唯一Fast；LRU继续只读继承，不运行第二次或参数扫。
 
 ## 停止条件
 

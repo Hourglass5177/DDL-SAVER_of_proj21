@@ -62,6 +62,200 @@ def _finished(tier: SAVERSSDSecondaryTier, job_id: int):
     raise AssertionError(f"job {job_id} did not finish")
 
 
+def _lease_coordinator(keys, *, expected_kv_groups: int = 1):
+    coordinator = SAVERPolicyCoordinator(
+        block_tokens=16,
+        policy_mode="lru",
+        expected_kv_groups=expected_kv_groups,
+    )
+    for key in keys:
+        coordinator.mark_cpu_resident(key, True)
+    return coordinator
+
+
+def test_mark_promoted_group_keeps_catalog_and_slots(tmp_path):
+    rows = np.arange(4 * 96, dtype=np.uint8).reshape(4, 96)
+    keys = [_key(71, 0), _key(71, 1)]
+    coordinator = _lease_coordinator(keys, expected_kv_groups=2)
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, keys, [0, 1]))
+        assert _finished(tier, 1).success
+        catalog_before = dict(tier._catalog)
+        free_before = tuple(tier._free_slots)
+
+        marked = tier.mark_promoted_groups_reclaimable([keys])
+
+        assert marked == tuple(keys)
+        assert dict(tier._catalog) == catalog_before
+        assert tuple(tier._free_slots) == free_before
+        assert tier.stats()["blocks"] == 2
+    finally:
+        tier.shutdown()
+
+
+def test_full_store_consumes_lease_and_preserves_ssd_only_lru_victims(tmp_path):
+    rows = np.arange(8 * 96, dtype=np.uint8).reshape(8, 96)
+    native = [_key(73), _key(74)]
+    leased = [_key(75, 0), _key(75, 1)]
+    incoming = [_key(77), _key(78)]
+    leased_ids = {ssd_module._key_text(key) for key in leased}
+    native_ids = [ssd_module._key_text(key) for key in native]
+    coordinator = _lease_coordinator(leased, expected_kv_groups=2)
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=4 * slot_size,
+        coordinator=coordinator,
+    )
+    metrics_path = tier._metrics.path
+    try:
+        tier.submit_store(_job(1, native, [0, 1]))
+        assert _finished(tier, 1).success
+        tier.submit_store(_job(2, leased, [2, 3]))
+        assert _finished(tier, 2).success
+        assert tier.mark_promoted_groups_reclaimable([leased]) == tuple(leased)
+
+        tier.submit_store(_job(3, incoming, [4, 5]))
+        assert _finished(tier, 3).success
+
+        assert all(key_id in tier._catalog for key_id in native_ids)
+        assert all(key_id not in tier._catalog for key_id in leased_ids)
+        assert all(ssd_module._key_text(key) in tier._catalog for key in incoming)
+        assert all(coordinator.snapshot(key).cpu_resident for key in leased)
+        assert all(not coordinator.snapshot(key).ssd_resident for key in leased)
+    finally:
+        tier.shutdown()
+
+    events = [
+        json.loads(line)
+        for line in metrics_path.read_text(encoding="utf-8").splitlines()
+    ]
+    consumed = next(
+        event
+        for event in events
+        if event.get("event") == "promotion_ssd_lease_selected"
+    )
+    assert consumed["job_id"] == 3
+    assert consumed["leased_blocks"] == 2
+    assert consumed["success"] is True
+    assert consumed["key_ids"] == [
+        ssd_module._key_text(key) for key in leased
+    ]
+    assert consumed["avoided_native_key_ids"] == native_ids
+    assert consumed["lower_tier_union_gain_blocks"] == 2
+
+
+def test_protected_lease_uses_native_lru_victim(tmp_path):
+    rows = np.arange(5 * 96, dtype=np.uint8).reshape(5, 96)
+    native, leased, incoming = _key(79), _key(80), _key(81)
+    leased_id = ssd_module._key_text(leased)
+    coordinator = _lease_coordinator([leased])
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path,
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, [native, leased], [0, 1]))
+        assert _finished(tier, 1).success
+        assert tier.mark_promoted_groups_reclaimable([[leased]]) == (leased,)
+
+        tier.submit_store(_job(2, [leased, incoming], [1, 2]))
+        assert _finished(tier, 2).success
+
+        assert ssd_module._key_text(native) not in tier._catalog
+        assert leased_id in tier._catalog
+        assert ssd_module._key_text(incoming) in tier._catalog
+    finally:
+        tier.shutdown()
+
+
+def test_lease_group_requires_full_consumption_and_union_gain(tmp_path):
+    rows = np.arange(7 * 96, dtype=np.uint8).reshape(7, 96)
+    native = _key(85)
+    leased = [_key(86, 0), _key(86, 1)]
+    incoming = _key(88)
+    coordinator = _lease_coordinator(leased, expected_kv_groups=2)
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path / "complete-group",
+        rows,
+        capacity_bytes=3 * slot_size,
+        coordinator=coordinator,
+    )
+    metrics_path = tier._metrics.path
+    try:
+        tier.submit_store(_job(1, [*leased, native], [0, 1, 2]))
+        assert _finished(tier, 1).success
+        assert tier.mark_promoted_groups_reclaimable([[leased[0]]]) == ()
+        assert tier.mark_promoted_groups_reclaimable([leased]) == tuple(leased)
+
+        tier.submit_store(_job(2, [incoming], [3]))
+        assert _finished(tier, 2).success
+
+        assert ssd_module._key_text(incoming) not in tier._catalog
+        assert ssd_module._key_text(native) in tier._catalog
+        assert all(ssd_module._key_text(key) in tier._catalog for key in leased)
+        assert ssd_module._key_parts(leased[0])[0] in tier._promotion_ssd_leases
+
+        incoming_group = [_key(92), _key(93)]
+        tier.submit_store(_job(3, incoming_group, [4, 5]))
+        assert _finished(tier, 3).success
+        assert all(
+            ssd_module._key_text(key) not in tier._catalog for key in leased
+        )
+        assert all(coordinator.snapshot(key).cpu_resident for key in leased)
+    finally:
+        tier.shutdown()
+
+    events = [
+        json.loads(line)
+        for line in metrics_path.read_text(encoding="utf-8").splitlines()
+    ]
+    selected = next(
+        event
+        for event in events
+        if event.get("event") == "promotion_ssd_lease_selected"
+    )
+    assert selected["avoided_native_key_ids"] == []
+    assert selected["lower_tier_union_gain_blocks"] == 0
+
+    rows = np.arange(5 * 96, dtype=np.uint8).reshape(5, 96)
+    native, leased, incoming = _key(89), _key(90), _key(91)
+    native_id = ssd_module._key_text(native)
+    leased_id = ssd_module._key_text(leased)
+    coordinator = _lease_coordinator([native, leased])
+    slot_size = ssd_module._SLOT_HEADER.size + rows.shape[1]
+    tier = _tier(
+        tmp_path / "union-gain",
+        rows,
+        capacity_bytes=2 * slot_size,
+        coordinator=coordinator,
+    )
+    try:
+        tier.submit_store(_job(1, [native, leased], [0, 1]))
+        assert _finished(tier, 1).success
+        assert tier.mark_promoted_groups_reclaimable([[leased]]) == (leased,)
+
+        tier.submit_store(_job(2, [incoming], [2]))
+        assert _finished(tier, 2).success
+
+        assert native_id not in tier._catalog
+        assert leased_id in tier._catalog
+    finally:
+        tier.shutdown()
+
+
 def test_complete_batch_round_trip_and_run_cleanup(tmp_path):
     rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
     expected = rows[:2].copy()
