@@ -87,6 +87,32 @@ def test_complete_batch_round_trip_and_run_cleanup(tmp_path):
         fresh.shutdown()
 
 
+def test_read_path_preserves_recency_until_explicit_touch(tmp_path):
+    rows = np.arange(6 * 96, dtype=np.uint8).reshape(6, 96)
+    keys = [_key(seed) for seed in (61, 62, 63)]
+    tier = _tier(tmp_path, rows)
+    context = ReqContext("recency")
+    try:
+        tier.submit_store(_job(1, keys, [0, 1, 2]))
+        assert _finished(tier, 1).success
+        expected = [ssd_module._key_text(key) for key in keys]
+        assert list(tier._catalog) == expected
+
+        assert tier.lookup(keys[0], context)
+        assert tier.lookup_for_plan(keys[1], context)
+        assert list(tier._catalog) == expected
+
+        tier.submit_load(_job(2, [keys[0]], [4], load=True))
+        assert list(tier._catalog) == expected
+        assert _finished(tier, 2).success
+        assert list(tier._catalog) == expected
+
+        tier.touch([keys[0]], context)
+        assert list(tier._catalog) == [expected[1], expected[2], expected[0]]
+    finally:
+        tier.shutdown()
+
+
 def test_same_size_decode_result_is_committed(tmp_path):
     rows = np.arange(3 * 96, dtype=np.uint8).reshape(3, 96)
     key = _key(70)

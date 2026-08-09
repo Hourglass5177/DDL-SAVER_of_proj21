@@ -16,6 +16,7 @@ import src.integration.vllm.offloading.manager as offloading_manager
 from src.integration.vllm.offloading.connector import SAVEROffloadingConnector
 from src.integration.vllm.offloading.manager import (
     SAVERTieringOffloadingManager,
+    _ExternalGpuLoadAttribution,
     _PromotionScan,
 )
 from src.integration.vllm.offloading.metrics import _completed_external_loads
@@ -59,6 +60,7 @@ class _Primary:
         self.state = {}
         self.pins = defaultdict(int)
         self.prepare_write_calls = []
+        self.touch_calls = []
 
     def lookup(self, key, _context):
         return self.state.get(key, False)
@@ -99,6 +101,9 @@ class _Primary:
             assert self.pins[key] > 0
             self.pins[key] -= 1
 
+    def touch(self, keys, context):
+        self.touch_calls.append((list(keys), context.req_id))
+
     def shutdown(self):
         return None
 
@@ -111,6 +116,7 @@ class _Secondary:
         self.jobs = []
         self.finished = []
         self.canceled = []
+        self.touch_calls = []
 
     def lookup(self, key, _context):
         return key in self.resident
@@ -130,6 +136,9 @@ class _Secondary:
 
     def cancel_load(self, job_id):
         self.canceled.append(job_id)
+
+    def touch(self, keys, context):
+        self.touch_calls.append((list(keys), context.req_id))
 
     def stats(self):
         return {
@@ -201,6 +210,17 @@ def test_cache_geometry_and_cpu_store_completion_are_exact():
     assert geometry["logical_block_bytes"] == 20
     assert completion["completed_blocks"] == 2
     assert completion["expected_kv_groups"] == 2
+
+
+def test_preliminary_touch_updates_primary_only():
+    keys = [_key(1, 0), _key(1, 1)]
+    primary, tier = _Primary(2), _Secondary(keys)
+    manager = _manager(primary, tier)
+
+    manager.touch(keys, ReqContext("preliminary"))
+
+    assert primary.touch_calls == [(keys, "preliminary")]
+    assert tier.touch_calls == []
 
 
 def _scan(request_id, keys, base=0):
@@ -518,6 +538,117 @@ def test_completed_gpu_load_records_cpu_and_ssd_physical_sources(monkeypatch):
         "cpu_primary",
         "cpu_primary",
     ]
+
+
+def test_completed_gpu_load_commits_only_full_ssd_groups_deep_to_shallow(
+    monkeypatch,
+):
+    shallow = [_key(50, group) for group in (0, 1)]
+    deep = [_key(51, group) for group in (0, 1)]
+    cpu = [_key(52, group) for group in (0, 1)]
+    incomplete = [_key(53, 0)]
+    keys = [
+        deep[1],
+        cpu[0],
+        shallow[1],
+        incomplete[0],
+        deep[0],
+        cpu[1],
+        shallow[0],
+    ]
+    primary, tier = _Primary(len(keys)), _Secondary([*shallow, *deep, *incomplete])
+    manager = _manager(primary, tier)
+    context = ReqContext("recency-owner")
+    positions = {
+        **{key: 2 for key in shallow},
+        **{key: 9 for key in deep},
+        **{key: 7 for key in cpu},
+        incomplete[0]: 5,
+    }
+    sources = {
+        **{
+            key: {
+                "source": "ssd_promotion",
+                "job_id": 10,
+                "flight_generation": 1,
+            }
+            for key in shallow
+        },
+        **{
+            key: {
+                "source": "ssd_promotion",
+                "job_id": 11,
+                "flight_generation": 2,
+            }
+            for key in deep
+        },
+        **{key: {"source": "cpu_primary"} for key in cpu},
+        incomplete[0]: {
+            "source": "ssd_promotion",
+            "job_id": 12,
+            "flight_generation": 3,
+        },
+    }
+    manager._external_gpu_load_attributions[context.req_id] = (
+        _ExternalGpuLoadAttribution(sources, positions, "promotion_plan_prefix")
+    )
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        lambda *_args: None,
+    )
+
+    manager.complete_load(keys, context)
+
+    assert tier.touch_calls == [
+        ([deep[0], deep[1], shallow[0], shallow[1]], context.req_id)
+    ]
+    event = next(
+        fields
+        for name, fields in manager._saver_metrics.events
+        if name == "ssd_recency_committed"
+    )
+    assert event == {
+        "success": True,
+        "request_id": context.req_id,
+        "blocks": 4,
+        "logical_blocks": 2,
+    }
+
+
+def test_failed_gpu_load_does_not_commit_ssd_recency(monkeypatch):
+    keys = [_key(54, group) for group in (0, 1)]
+    primary, tier = _Primary(2), _Secondary(keys)
+    manager = _manager(primary, tier)
+    context = ReqContext("failed-recency")
+    manager._external_gpu_load_attributions[context.req_id] = (
+        _ExternalGpuLoadAttribution(
+            {
+                key: {
+                    "source": "ssd_promotion",
+                    "job_id": 13,
+                    "flight_generation": 4,
+                }
+                for key in keys
+            },
+            {key: 3 for key in keys},
+            "promotion_plan_prefix",
+        )
+    )
+
+    def fail_complete(*_args):
+        raise RuntimeError("GPU load failed")
+
+    monkeypatch.setattr(
+        offloading_manager.TieringOffloadingManager,
+        "complete_load",
+        fail_complete,
+    )
+
+    with pytest.raises(RuntimeError, match="GPU load failed"):
+        manager.complete_load(keys, context)
+
+    assert tier.touch_calls == []
 
 
 def test_promotion_subset_keeps_scan_absolute_position(monkeypatch):

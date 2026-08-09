@@ -201,8 +201,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         key_id = _key_text(key)
         with self._lock:
             resident = key_id in self._catalog
-            if resident:
-                self._catalog.move_to_end(key_id)
         if self._coordinator is not None:
             if resident:
                 self._coordinator.observe_ssd_resident(key)
@@ -789,8 +787,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         zip(keys, job_metadata.block_ids)
                     )
                 )
-                for key_id in key_ids:
-                    self._catalog.move_to_end(key_id)
                 active = key_ids
                 self._hold_keys_locked(active)
                 self._pending_read_bytes += read_bytes

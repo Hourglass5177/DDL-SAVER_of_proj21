@@ -104,14 +104,16 @@ baseline有1次完整SSD promotion、3块，8个请求共109块真实external GP
 B06 promotion在SSD load及GPU load完成后，后续仍连续发生SSD store，因此promotion后的真实replacement
 动作空间非零。候选实现Go已满足：现在只修正SSD read-recency提交时机，不改变其它变量。
 
+候选本地实现已完成：tiering preliminary touch只更新CPU；SSD lookup/plan/submit不再提前改LRU；
+`complete_load`只把exact、完整、真实`ssd_promotion`组按深到浅提交，并记录最小动作计数。未改GPU/CPU
+allocator、ref count、容量、payload或I/O。manager/SSD两个聚焦测试文件共37项通过。
+
 ## 下一步
 
-1. 实现completion-committed SSD recency：preliminary touch只更新CPU，SSD probe/submit不改recency，
-   只有完整`ssd_promotion`组真实完成GPU load后按logical position深到浅提交。
-2. 跑manager/SSD聚焦测试并确认raw中recency commit非零。
-3. 运行唯一candidate Fast；要求两次score phase连续prefix总和严格高于baseline、每个score phase不低于
+1. 提交、推送并同步候选到云端。
+2. 运行唯一candidate Fast并确认raw中recency commit非零；要求两次score phase连续prefix总和严格高于baseline、每个score phase不低于
    baseline 0.25 pp、request/token throughput均不低于baseline 95%、fallback不增，输出和物理来源有效。
-4. Fast转正后才讨论长于8K的正式有效上下文边界；当前1,600-token点和tier-growing都不能冒充8K证据。
+3. Fast转正后才讨论长于8K的正式有效上下文边界；当前1,600-token点和tier-growing都不能冒充8K证据。
 
 ## 停止条件
 

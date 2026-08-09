@@ -630,6 +630,9 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             commit_allowed=commit_allowed,
         )
 
+    def touch(self, keys: Collection[OffloadKey], req_context: ReqContext) -> None:
+        self.primary_tier.touch(keys, req_context)
+
     def record_cache_geometry(self, gpu_blocks: int) -> None:
         expected_groups = int(self._coordinator.expected_kv_groups)
         cpu_physical_blocks = int(self.primary_tier.capacity_blocks)
@@ -1456,6 +1459,70 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._release_promotion_plan(req_context.req_id, "gpu_load_prepared")
         return spec
 
+    def _commit_completed_ssd_recency(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        attribution: _ExternalGpuLoadAttribution,
+    ) -> None:
+        groups: dict[int, list[tuple[OffloadKey, dict[str, Any]]]] = {}
+        for key in keys:
+            if (
+                key not in attribution.logical_position_by_key
+                or key not in attribution.source_by_key
+            ):
+                continue
+            position = attribution.logical_position_by_key[key]
+            groups.setdefault(position, []).append(
+                (key, attribution.source_by_key[key])
+            )
+
+        expected_groups = int(self._coordinator.expected_kv_groups)
+        expected_indices = set(range(expected_groups))
+        committed: list[OffloadKey] = []
+        for position in sorted(groups, reverse=True):
+            group = groups[position]
+            if (
+                len(group) != expected_groups
+                or {int(get_offload_group_idx(key)) for key, _source in group}
+                != expected_indices
+            ):
+                continue
+            source_identities = {
+                (
+                    source.get("source"),
+                    source.get("job_id"),
+                    source.get("flight_generation"),
+                )
+                for _key, source in group
+            }
+            if len(source_identities) != 1:
+                continue
+            source, job_id, flight_generation = next(iter(source_identities))
+            if (
+                source != "ssd_promotion"
+                or job_id is None
+                or flight_generation is None
+            ):
+                continue
+            committed.extend(
+                key
+                for key, _source in sorted(
+                    group,
+                    key=lambda item: int(get_offload_group_idx(item[0])),
+                )
+            )
+
+        if committed:
+            self.secondary_tiers[0].touch(committed, req_context)
+            self._saver_metrics.record(
+                "ssd_recency_committed",
+                success=True,
+                request_id=req_context.req_id,
+                blocks=len(committed),
+                logical_blocks=len(committed) // expected_groups,
+            )
+
     def complete_load(
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:
@@ -1464,6 +1531,12 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         attribution = self._external_gpu_load_attributions.pop(
             req_context.req_id, None
         )
+        if attribution is not None:
+            self._commit_completed_ssd_recency(
+                key_list,
+                req_context,
+                attribution,
+            )
         if key_list:
             self._record_external_gpu_load(
                 "external_gpu_load_completed",
