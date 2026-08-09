@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from itertools import islice
-from typing import Any
+from typing import Any, Iterable
 
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -84,20 +83,6 @@ class _SignalState:
 class _RecomputeProfile:
     total_cost_us: float
     token_count: int
-
-
-@dataclass
-class _RotationShadowProbe:
-    request_id: str
-    promotion_blocks: int
-    native_cached_handles: tuple[int, ...]
-    window_cached_blocks: int
-    gpu_only_native_groups: int
-    cpu_duplicate_candidate_groups: int
-    pairable_groups: int
-    selected_matches_native: bool = False
-    applied_matches_selected: bool = False
-    applied_blocks: int = 0
 
 
 class SAVERPolicyCoordinator:
@@ -620,13 +605,6 @@ class SAVERPolicyCoordinator:
         state = self._states.get(key)
         return state is not None and state.ssd_resident
 
-    def ssd_is_absent(self, key: OffloadKey) -> bool:
-        state = self._states.get(key)
-        return bool(
-            (state is None or not state.ssd_resident)
-            and key not in self._inflight_backing
-        )
-
     def mark_ssd_pending(self, key: OffloadKey) -> None:
         state = self._state(key)
         state.ssd_backing_state = "pending"
@@ -804,195 +782,6 @@ class SAVERPolicyCoordinator:
         return
 
 
-class SAVERGPURotationShadowHook:
-    """Observe promotion-coupled tier rotations without changing victims."""
-
-    admission_enabled = False
-    victim_selection_enabled = True
-    access_tracking_enabled = False
-
-    def __init__(
-        self,
-        coordinator: SAVERPolicyCoordinator,
-        promotion_blocks: Callable[[str], int],
-    ) -> None:
-        self.coordinator = coordinator
-        self._promotion_blocks = promotion_blocks
-        self._pending: dict[str, list[_RotationShadowProbe]] = {}
-
-    @staticmethod
-    def _key(value: bytes) -> OffloadKey:
-        return OffloadKey(bytes(value))
-
-    def admit(
-        self,
-        request_id: str,
-        candidates: Sequence[tuple[int, bytes]],
-    ) -> tuple[bool, ...]:
-        del request_id
-        return tuple(True for _candidate in candidates)
-
-    def close_admission(
-        self,
-        request_id: str,
-        admitted: Sequence[bytes],
-        bypassed: Sequence[bytes],
-    ) -> None:
-        del request_id, admitted, bypassed
-
-    def stage_hits(
-        self,
-        request_id: str,
-        candidates: Sequence[tuple[int, bytes]],
-    ) -> None:
-        del request_id, candidates
-
-    def stage_new_blocks(
-        self,
-        request_id: str,
-        candidates: Sequence[tuple[int, bytes]],
-    ) -> None:
-        del request_id, candidates
-
-    def complete_access(self, request_id: str, completed_blocks: int) -> None:
-        del request_id, completed_blocks
-
-    def prepare_native_victims(
-        self,
-        request_id: str,
-        candidates: Sequence[tuple[int, int, bytes | None]],
-        native_handles: Sequence[int],
-    ) -> tuple[_RotationShadowProbe | None, None]:
-        promotion_blocks = self._promotion_blocks(request_id)
-        if promotion_blocks <= 0:
-            return None, None
-        native = {int(handle) for handle in native_handles}
-        cached = tuple(
-            (int(handle), self._key(key))
-            for handle, _block_id, key in candidates
-            if key is not None
-        )
-        grouped: OrderedDict[bytes, list[tuple[int, OffloadKey]]] = OrderedDict()
-        for handle, key in cached:
-            grouped.setdefault(self.coordinator.content_id(key), []).append(
-                (handle, key)
-            )
-        expected = self.coordinator.expected_kv_groups
-        complete_groups = tuple(
-            tuple(sorted(rows, key=lambda row: int(get_offload_group_idx(row[1]))))
-            for rows in grouped.values()
-            if len(rows) == expected
-            and {int(get_offload_group_idx(key)) for _handle, key in rows}
-            == set(range(expected))
-        )
-        gpu_only_native = tuple(
-            group
-            for group in complete_groups
-            if all(handle in native for handle, _key in group)
-            and all(
-                not self.coordinator.snapshot(key).cpu_resident
-                and self.coordinator.ssd_is_absent(key)
-                for _handle, key in group
-            )
-        )
-        cpu_duplicates = tuple(
-            group
-            for group in complete_groups
-            if all(handle not in native for handle, _key in group)
-            and all(
-                self.coordinator.cpu_is_ready(key)
-                and self.coordinator.ssd_is_absent(key)
-                and self.coordinator.snapshot(key).reuse_count == 0
-                for _handle, key in group
-            )
-        )
-        probe = _RotationShadowProbe(
-            request_id=request_id,
-            promotion_blocks=promotion_blocks,
-            native_cached_handles=tuple(
-                handle for handle, _key in cached if handle in native
-            ),
-            window_cached_blocks=len(cached),
-            gpu_only_native_groups=len(gpu_only_native),
-            cpu_duplicate_candidate_groups=len(cpu_duplicates),
-            pairable_groups=min(len(gpu_only_native), len(cpu_duplicates)),
-        )
-        self._pending.setdefault(request_id, []).append(probe)
-        return probe, None
-
-    def close_native_victims(
-        self,
-        request_id: str,
-        token: _RotationShadowProbe | None,
-        selected: Sequence[tuple[int, int, bytes]],
-        applied: Sequence[tuple[int, int, bytes]],
-    ) -> None:
-        del request_id
-        if token is None:
-            return
-        token.selected_matches_native = (
-            tuple(int(row[0]) for row in selected) == token.native_cached_handles
-        )
-        token.applied_matches_selected = tuple(applied) == tuple(selected)
-        token.applied_blocks = len(applied)
-
-    def complete_external_load(
-        self,
-        request_id: str,
-        keys: Sequence[OffloadKey],
-        source_by_key: dict[OffloadKey, dict[str, Any]],
-    ) -> None:
-        probes = self._pending.pop(request_id, ())
-        if not keys or any(
-            source_by_key.get(key, {}).get("source") != "ssd_promotion"
-            for key in keys
-        ):
-            return
-        if self.coordinator.metrics is not None:
-            self.coordinator.metrics.record(
-                "gpu_apc_rotation_shadow",
-                success=all(
-                    probe.selected_matches_native
-                    and probe.applied_matches_selected
-                    for probe in probes
-                ),
-                selected_matches_native=all(
-                    probe.selected_matches_native for probe in probes
-                ),
-                applied_matches_selected=all(
-                    probe.applied_matches_selected for probe in probes
-                ),
-                request_id=request_id,
-                promotion_blocks=(
-                    max(probe.promotion_blocks for probe in probes)
-                    if probes
-                    else len(keys)
-                ),
-                victim_calls=len(probes),
-                window_cached_blocks=sum(
-                    probe.window_cached_blocks for probe in probes
-                ),
-                native_cached_blocks=sum(
-                    len(probe.native_cached_handles) for probe in probes
-                ),
-                gpu_only_native_groups=sum(
-                    probe.gpu_only_native_groups for probe in probes
-                ),
-                cpu_duplicate_candidate_groups=sum(
-                    probe.cpu_duplicate_candidate_groups for probe in probes
-                ),
-                pairable_groups=sum(probe.pairable_groups for probe in probes),
-                pairable_blocks=sum(
-                    probe.pairable_groups * self.coordinator.expected_kv_groups
-                    for probe in probes
-                ),
-                applied_blocks=sum(probe.applied_blocks for probe in probes),
-            )
-
-    def finish_request(self, request_id: str) -> None:
-        self._pending.pop(request_id, None)
-
-
 class SAVERAdvisoryCachePolicy(CachePolicy):
     """vLLM-owned block map with an oldest-64 advisory victim window."""
 
@@ -1140,6 +929,5 @@ __all__ = [
     "PolicySnapshot",
     "SAVERAdvisoryCachePolicy",
     "SAVERDecision",
-    "SAVERGPURotationShadowHook",
     "SAVERPolicyCoordinator",
 ]

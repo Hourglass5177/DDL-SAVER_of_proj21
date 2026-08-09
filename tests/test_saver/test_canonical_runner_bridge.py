@@ -30,7 +30,6 @@ from src.runtime.native_runner import (
     build_output_qualification,
     build_server_command,
     compare_outputs,
-    evaluate_gpu_rotation_shadow,
     evaluate_tier_pressure_qualification,
     native_result_succeeded,
     parse_args,
@@ -171,59 +170,7 @@ def test_native_cli_only_exposes_lru_and_chain(tmp_path):
         == "src.integration.vllm.offloading.connector"
     )
     assert config["kv_connector_extra_config"]["policy_mode"] == "chain"
-    assert config["kv_connector_extra_config"]["gpu_apc_rotation_shadow"] is False
     assert "metrics_mode" not in config["kv_connector_extra_config"]
-
-
-def test_native_runner_enables_rotation_shadow_explicitly(tmp_path):
-    parsed = parse_args(
-        [
-            "--model-path", "model", "--trace", "requests.jsonl",
-            "--output-dir", str(tmp_path), "--policy", "lru",
-            "--gpu-apc-rotation-shadow",
-        ]
-    )
-    parsed.ssd_root = tmp_path / "ssd"
-    command = build_server_command(parsed, metrics_dir=tmp_path / "events", run_id="run")
-    config = json.loads(command[command.index("--kv-transfer-config") + 1])
-
-    assert config["kv_connector_extra_config"]["gpu_apc_rotation_shadow"] is True
-
-
-def test_rotation_shadow_summary_is_filtered_to_score_phases():
-    requests = [
-        {"request_id": "learn-a", "phase": "learn"},
-        {"request_id": "recall-a", "phase": "recall"},
-    ]
-    row = {
-        "selected_matches_native": True,
-        "applied_matches_selected": True,
-        "promotion_blocks": 4,
-        "victim_calls": 1,
-        "window_cached_blocks": 8,
-        "native_cached_blocks": 2,
-        "gpu_only_native_groups": 1,
-        "cpu_duplicate_candidate_groups": 1,
-        "pairable_groups": 1,
-        "pairable_blocks": 1,
-        "applied_blocks": 2,
-    }
-    saver = {
-        "gpu_apc_rotation_shadow": {
-            "requests": [
-                {"request_id": "cmpl-learn-a-0-x", **row},
-                {"request_id": "cmpl-recall-a-0-x", **row},
-            ]
-        }
-    }
-
-    summary = evaluate_gpu_rotation_shadow(
-        {"score_phases": ["recall"]}, requests, saver
-    )
-
-    assert summary is not None and summary["valid"] is True
-    assert summary["totals"]["pairable_groups"] == 2
-    assert summary["score_phase_totals"]["pairable_groups"] == 1
 
 
 def test_native_runner_can_focus_output_probe_without_changing_trace(tmp_path):
@@ -808,19 +755,6 @@ def test_native_exit_requires_physical_output_and_tier_qualification():
         failed = {key: dict(value) for key, value in result.items()}
         failed[section]["valid"] = False
         assert native_result_succeeded(failed) is False
-
-
-def test_native_exit_requires_enabled_rotation_shadow_summary():
-    result = {
-        "requests": {"failed": 0},
-        "physical_prefix_reuse": {"valid": True},
-        "output_qualification": {"required": False, "valid": True},
-        "run_contract": {"gpu_apc_rotation_shadow": True},
-    }
-
-    assert native_result_succeeded(result) is False
-    result["gpu_apc_rotation_shadow"] = {"valid": True}
-    assert native_result_succeeded(result) is True
 
 
 def test_reference_contract_must_match_trace_rate_model_and_resources(tmp_path):

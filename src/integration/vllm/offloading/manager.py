@@ -34,12 +34,11 @@ from src.saver.engine.tier_exchange import (
     plan_tier_exchange_store,
 )
 
-from .metrics import OffloadMetrics
 from .policy import (
     SAVERAdvisoryCachePolicy,
-    SAVERGPURotationShadowHook,
     SAVERPolicyCoordinator,
 )
+from .metrics import OffloadMetrics
 
 
 _TIER_EXCHANGE_CANDIDATE_WINDOW_BLOCKS = 64
@@ -568,7 +567,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         backing_max_active_requests: int,
         backing_max_inflight_jobs: int,
         coordinator: SAVERPolicyCoordinator,
-        gpu_apc_rotation_shadow: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -579,14 +577,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         self._saver_hash_block_size = int(hash_block_size)
         self._coordinator = coordinator
-        self._gpu_apc_hook = (
-            SAVERGPURotationShadowHook(
-                coordinator,
-                self._ready_pure_ssd_promotion_blocks,
-            )
-            if gpu_apc_rotation_shadow
-            else None
-        )
         self._promotion_stall_timeout_ns = max(
             1, int(float(promotion_stall_timeout_s) * 1_000_000_000)
         )
@@ -635,28 +625,10 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         *,
         commit_allowed: bool,
     ) -> None:
-        if self._gpu_apc_hook is not None:
-            self._gpu_apc_hook.finish_request(req_id)
         self.primary_tier.finish_request_policy(
             req_id,
             commit_allowed=commit_allowed,
         )
-
-    def get_gpu_apc_hook(self) -> SAVERGPURotationShadowHook | None:
-        return self._gpu_apc_hook
-
-    def _ready_pure_ssd_promotion_blocks(self, req_id: str) -> int:
-        plan = self._promotion_plans.get(req_id)
-        if (
-            plan is None
-            or plan.job_ids
-            or plan.pending_keys
-            or not plan.prefix_keys
-            or plan.secondary_keys != plan.prefix_keys
-            or set(plan.ready_source_jobs) != plan.prefix_keys
-        ):
-            return 0
-        return len(plan.prefix_keys)
 
     def record_cache_geometry(self, gpu_blocks: int) -> None:
         expected_groups = int(self._coordinator.expected_kv_groups)
@@ -1493,7 +1465,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
             req_context.req_id, None
         )
         if key_list:
-            physical_complete = self._record_external_gpu_load(
+            self._record_external_gpu_load(
                 "external_gpu_load_completed",
                 req_context.req_id,
                 key_list,
@@ -1501,12 +1473,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 None if attribution is None else attribution.logical_position_by_key,
                 "prepare_key_order" if attribution is None else attribution.position_basis,
             )
-            if physical_complete and self._gpu_apc_hook is not None:
-                self._gpu_apc_hook.complete_external_load(
-                    req_context.req_id,
-                    key_list,
-                    {} if attribution is None else attribution.source_by_key,
-                )
 
     def complete_store(
         self,
@@ -1730,8 +1696,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         req_id = req_context.req_id
-        if self._gpu_apc_hook is not None:
-            self._gpu_apc_hook.finish_request(req_id)
         self._release_promotion_plan(req_id, "request_finished")
         super().on_request_finished(req_context)
         self._promotion_bypass.discard(req_id)

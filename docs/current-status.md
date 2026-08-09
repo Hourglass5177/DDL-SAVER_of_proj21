@@ -46,9 +46,10 @@ CPU resident slot。旧截断FP8工件只作P0诊断，不再作为baseline。
 ## 当前唯一任务
 
 回到三级迁移策略主线。共同baseline固定为上述修复后FP8 LRU；候选必须使用相同FP8、1,216,512-byte
-页、模型/trace/arrival、GPU/CPU/SSD字节预算和160/372/434 geometry。阶段O/P已经分别证伪CPU
-scan-ahead和nonresident direct staging，当前只设计一个可让SAVER返回替代victim、但仍由vLLM拥有
-allocator/ref count/free queue的最小GPU APC hook。新书面Go前不运行模型。
+页、模型/trace/arrival、GPU/CPU/SSD字节预算和160/372/434 geometry。阶段O/P/Q已经分别证伪CPU
+scan-ahead、nonresident direct staging和promotion-coupled三对象轮换。保留已经闭合的最小GPU APC
+alternate-victim API，但退役Stage Q专用shadow adapter；下一步只选择一个不重复旧失败机制、且能从现有
+工件预证非零动作的三级放置或加载结构。新书面Go前不运行模型。
 
 阶段O的`ssd-backed-victim-scan-ahead.v1`已由唯一原生Fast严格No-Go并从活跃代码退役。它确实触发
 28次、选择2,032个SSD-backed CPU块，把measurement SSD backing从2,203降至1,786块（-18.93%），
@@ -89,27 +90,24 @@ source。历史提交和失败工件保留。
 
 ## 本轮书面 Go
 
-先运行唯一的native-return shadow诊断，为`promotion-coupled-tier-rotation.v1`证明动作密度。候选只在
-真实纯SSD promotion期间寻找三对象轮换：原生GPU victim N为GPU-only；替代victim V为完整KV group、
-GPU+CPU ready、SSD absent且尚未复用；promotion I真实完成SSD→CPU→GPU后保留CPU副本，并计划用V的
-完整CPU payload接替I的SSD槽。shadow只观察并始终返回native，不改变GPU选择、CPU/SSD placement或I/O。
+暂无。Stage Q已经按停止条件终止；下一结构候选完成动作密度预证前不运行模型。
 
-- baseline继续只读继承`/root/autodl-tmp/fp8-dma-fix-fast-98b8ece/lru`；诊断使用完全相同FP8、页、
-  Qwen3-4B、60请求、3 RPS、trace、字节预算和160/372/434 geometry。
-- 唯一实现变量是可返回alternate victim的最小vLLM hook API与summary funnel；allocator/ref count/free
-  queue仍由vLLM执行，shadow返回native handles。
-- 主指标是score phase至少出现一个完整可配对group；同时报告3次/167块promotion源机会中实际窗口、
-  N/V资格和失败原因计数。
-- 60/60、输出/source、完整payload GPU load、fallback=0必须保持；shadow的实际selected必须逐项等于
-  native。吞吐只作同义实现回归，不宣传收益。
-- 若完整配对为0，立即终止该候选，不运行真实轮换或性能Fast；若非零，另写真实迁移Go，再实现SSD槽
-  handoff与CPU owner release。不扫阈值、rate、seed、capacity或dtype。
+Stage Q唯一shadow诊断在commit `78624cd`完成，工件为
+`/root/autodl-tmp/gpu-rotation-shadow-fast-78624cd/lru`。60/60、物理prefix、target 0025的真实SSD来源、
+同1,600-token boundary输出、selected=native及selected=applied均有效，但score可配对完整组为0：0025
+的100-block promotion走原生大批量路径，没有victim call；0027的34-block call观察到1个CPU duplicate
+候选组，却没有GPU-only原生victim组。不得实现真实槽handoff或通过放大窗口、放宽N/V资格来挽救该候选。
+
+shadow热路径还把SSD promotion从baseline的3 jobs/167 blocks变为2/134，并产生3次
+`promotion_fallback`；score连续prefix从18,672降至16,544（-2,128），全phase从40,368降至38,240。
+token throughput虽从4,403.554微升至4,417.201 tok/s（+0.31%），但这只是无策略动作的单次时序扰动，
+不能作为收益。该结果说明Python victim窗口扫描本身足以改变promotion readiness；后续候选不得在
+allocator热路径做同类resident状态查询。
 
 ## 下一步
 
-最小alternate-victim hook和native-return shadow adapter已完成本地实现；95项聚焦测试通过，独立复审
-确认>64/blank窗口、非法handle零变更和selected→applied闭合没有残留P0/P1。下一步提交同步后只跑一次
-上述动作密度诊断；配对非零才继续真实三对象迁移。
+退役Stage Q专用shadow adapter、CLI与summary测试，保留默认关闭且已验证可逆的通用vLLM victim hook；
+并行审计现有结果和真实三级状态机，只选择一个预证动作非零、避开Python allocator热路径的新结构候选。
 
 ## 停止条件
 
@@ -117,6 +115,7 @@ GPU+CPU ready、SSD absent且尚未复用；promotion I真实完成SSD→CPU→G
 - 不再运行BF16↔FP8或其它dtype/codec压缩实验。
 - 不恢复direct staging、scan-ahead或此前失败的custom takeover、union-preserving、pre-forward demote、
   selective admission。
+- 不实现Stage Q槽handoff，不放大victim窗口或放宽GPU-only/CPU-duplicate资格来制造配对。
 - 新候选若没有真实alternate victim动作，或不能完成完整payload GPU load及同boundary输出，立即停止。
 - 原生Fast若prefix或吞吐低于共同FP8 baseline，按实No-Go；只允许同义实现错误修一次，不追加矩阵。
 - 后续策略A/B必须同dtype、同页大小和同geometry；不复制scheduler/allocator，不直接改GPU ref count。

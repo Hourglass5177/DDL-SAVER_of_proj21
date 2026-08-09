@@ -1066,6 +1066,22 @@ GPU load、fallback=0和实际selected逐项等于native为正确性底线。吞
 不计策略收益。配对为0立即终止，不实现槽handoff、不跑性能候选；非零后另写真实轮换Go。不得扫描
 阈值、rate、seed、capacity或dtype。
 
+唯一shadow诊断在commit `78624cd`完成，工件为
+`/root/autodl-tmp/gpu-rotation-shadow-fast-78624cd/lru`。结果60/60，物理prefix reducer有效，target 0025
+真实完成100-block SSD→GPU load并与同server GPU reference在1,600-token boundary输出一致；所有实际
+selected逐项等于native，applied也逐项闭合。动作密度仍为零：0025一次分配100块，超过最小hook的64块
+边界而保持原生路径；0027分配34块，窗口63个cached blocks中有1个CPU duplicate完整组，但原生34个
+victim没有GPU-only完整组。因此score `pairable_groups=0`、`pairable_blocks=0`，满足预写停止条件，
+`promotion-coupled-tier-rotation.v1`严格No-Go，不实现SSD槽handoff，不扩窗或放宽资格继续试。
+
+该observe-only run还揭示热路径成本：尽管没有alternate victim，SSD promotion从baseline的3 jobs/167
+blocks降为2/134，出现3次`promotion_fallback`；score连续prefix由18,672降至16,544（-2,128，-11.40%），
+全phase由40,368降至38,240。token/request throughput为4,417.201 tok/s和2.604481 RPS，较baseline均
+约+0.31%，但这是无策略动作、prefix明显回退时的单次时序差，不能作为收益。最可信解释是Python hook
+在allocator路径同步分组并查询CPU/SSD状态，改变了promotion ready与调度相位；后续结构不能把同类
+跨层状态扫描放在GPU allocator热路径。Stage Q专用adapter、CLI和summary reducer退役，通用且默认关闭
+的alternate-victim API保留给未来低开销、预计算决策。
+
 ## 工作流与所有权
 
 - 主Agent负责文档、跨模块集成、Git、SSH、云端进程和最终A/B。

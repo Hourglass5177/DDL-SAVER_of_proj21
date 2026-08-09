@@ -148,7 +148,6 @@ def _manager(primary, secondary):
     manager.primary_tier = primary
     manager.secondary_tiers = [secondary]
     manager._coordinator = _Coordinator()
-    manager._gpu_apc_hook = None
     manager._saver_metrics = _Metrics()
     manager._saver_hash_block_size = 16
     manager._promotion_max_owners = 2
@@ -281,15 +280,14 @@ def test_connector_passes_terminal_disposition_to_cpu_policy():
     ]
 
 
-def test_connector_records_geometry_and_keeps_default_gpu_hook_disabled():
+def test_connector_records_geometry_and_disables_production_gpu_hook():
     calls = []
     connector = object.__new__(SAVEROffloadingConnector)
     connector.connector_scheduler = SimpleNamespace(
         manager=SimpleNamespace(
             record_cache_geometry=lambda blocks: calls.append(
                 ("geometry", blocks)
-            ),
-            get_gpu_apc_hook=lambda: None,
+            )
         )
     )
     pool = SimpleNamespace(
@@ -300,43 +298,6 @@ def test_connector_records_geometry_and_keeps_default_gpu_hook_disabled():
     connector.bind_gpu_block_pool(pool)
 
     assert calls == [("geometry", 727), ("hook", None)]
-
-
-def test_connector_binds_explicit_gpu_rotation_shadow_hook():
-    hook = object()
-    calls = []
-    connector = object.__new__(SAVEROffloadingConnector)
-    connector.connector_scheduler = SimpleNamespace(
-        manager=SimpleNamespace(
-            record_cache_geometry=lambda _blocks: None,
-            get_gpu_apc_hook=lambda: hook,
-        )
-    )
-    pool = SimpleNamespace(
-        num_gpu_blocks=160,
-        set_gpu_apc_hook=lambda value: calls.append(value),
-    )
-
-    connector.bind_gpu_block_pool(pool)
-
-    assert calls == [hook]
-
-
-def test_rotation_shadow_only_observes_ready_pure_ssd_promotion():
-    keys = {_key(80), _key(81)}
-    plan = SimpleNamespace(
-        prefix_keys=keys,
-        secondary_keys=set(keys),
-        ready_source_jobs={key: (1, 1) for key in keys},
-        job_ids=set(),
-        pending_keys=set(),
-    )
-    manager = object.__new__(SAVERTieringOffloadingManager)
-    manager._promotion_plans = {"recall-owner": plan}
-
-    assert manager._ready_pure_ssd_promotion_blocks("recall-owner") == 2
-    plan.pending_keys.add(next(iter(keys)))
-    assert manager._ready_pure_ssd_promotion_blocks("recall-owner") == 0
 
 
 @pytest.mark.parametrize(
