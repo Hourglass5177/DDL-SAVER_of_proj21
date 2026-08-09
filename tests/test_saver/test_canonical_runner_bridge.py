@@ -258,8 +258,15 @@ def test_capacity_family_value_is_total_blocks_with_fixed_prefix_geometry():
     ]
     assert len(point.requests) == 60
 
+    minimum = build_capacity_point(12)
+    intermediate = build_capacity_point(720)
+    assert {node.block_count for node in minimum.nodes} == {1}
+    assert {node.block_count for node in intermediate.nodes} == {60}
+
+    with pytest.raises(ValueError, match="at least 12"):
+        build_capacity_point(0)
     with pytest.raises(ValueError, match="divide evenly"):
-        build_capacity_point(720)
+        build_capacity_point(13)
 
 
 class _Stream:

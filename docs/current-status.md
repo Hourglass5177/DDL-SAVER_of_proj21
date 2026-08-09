@@ -508,10 +508,27 @@ SSD store 515，所有promotion/source-slot均exact完成，无shortfall或fallb
 `git diff --check`通过；manager、policy和manager lifecycle测试与扩展前`863184d`一致，
 engine相对扩展前只保留request-begin快照。
 
-当前唯一任务是从已有raw静态预证明下一个未被既有No-Go覆盖的三级动作。两个独立
-审计已确认现有raw中没有具备非零动作密度和明确关键路径的新方向；因此当前没有原生模型
-run Go，不恢复旧候选、不调参、不重跑。只有新证据先证明一个可闭合的非零动作时，才写下一个
-固定点Go。
+后续独立审计发现一个未被既有No-Go覆盖、且已有非零动作密度的加载关键路径：普通promotion完成后，
+vLLM OffloadingConnector仍让请求进入`WAITING_FOR_REMOTE_KVS`，CPU→GPU按完整cross-layer页搬完并跨
+scheduler step恢复，已有`wait_for_layer_load`逐层同步边界完全未使用。现有`tier-growing-recall`有
+8个请求共109块真实external GPU load，包含5/27/58-block形状，不需要新造workload证明动作。
+
+`layerwise-overlapped-primary-to-gpu-load.v1`已在运行模型前严格No-Go并精确撤销。首轮把layer当连续
+slice的微基准无效；修正后的Triton HND必须按8个KV head拆fragment。真实5/27/58-block copy-only开销
+相对整页为+65.08%/+35.70%/+16.60%，首层就绪0.062/0.174/0.347 ms。独立copy/compute stream加
+36段GPU kernel的9个critical-path组合全部落后，范围为-3.23%到-16.86%。问题来自HND小fragment提交与
+数据搬运没有形成可兑现重叠，不是再改预取层数可修的小错误；因此未写vLLM patch、未运行云端模型，
+本地site-packages和仓库草稿均已恢复。
+
+当前唯一书面Go为`reusable-working-set-lower-bound-480.v1`。容量family的任意`<960`限制没有IR或runner
+依据，builder合法域已恢复为大于等于12且为12倍数，960点语义完全不变。先只物化并运行一次当前FP8
+LRU的480-block点；Qwen3-4B、3 RPS、GPU/CPU/SSD 160/192/224、CPU/SSD字节预算、arrival、suffix和
+五phase顺序与960 family一致。通过要求60/60、output与physical有效、fallback 0、评分phase连续复用率
+至少60%且request/token goodput资格通过。失败则该family仍无可用下界，停止容量搜索并重审其pass定义；
+通过才另写当前commit的上界点Go，不能直接把旧960失败与新480拼成正式倍数。
+
+该family测量的是可复用工作集扩展倍数，不是单请求最大上下文长度；当前LRU没有同一commit链上的确认
+通过下界和失败上界，所以该倍数仍为N/A。真正8K+单请求能力仍需独立长parent-chain场景。
 
 ## 停止条件
 
@@ -532,3 +549,5 @@ run Go，不恢复旧候选、不调参、不重跑。只有新证据先证明�
   priority或重复run挽救。
 - 新方向必须保留同dtype、模型、trace、arrival和GPU/CPU/SSD字节预算，只能把真实三级放置、驱逐或
   加载动作作为收益来源；无预证明动作密度或单点无正收益即停止。
+- layerwise HND fragment路线已由正确布局的copy/compute微基准证伪；不得改成预取层数、切换NHD或
+  直接上模型挽救，后者会改变attention baseline而不再是单变量加载优化。

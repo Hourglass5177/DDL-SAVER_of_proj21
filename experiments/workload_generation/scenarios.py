@@ -609,8 +609,10 @@ def build_agent_model_switch_point() -> WorkloadPointSpec:
 def build_capacity_point(total_blocks: int) -> WorkloadPointSpec:
     """Build a fixed-shape member of the single-variable capacity family."""
     root_count = 12
-    if total_blocks < 960 or total_blocks % root_count:
-        raise ValueError("capacity total blocks must divide evenly across 12 roots")
+    if total_blocks < root_count or total_blocks % root_count:
+        raise ValueError(
+            "capacity total blocks must be at least 12 and divide evenly across 12 roots"
+        )
     blocks_per_root = total_blocks // root_count
     point_id = f"canonical-capacity-{total_blocks}-blocks"
     learn = tuple(f"capacity-learn-{index}" for index in range(6))

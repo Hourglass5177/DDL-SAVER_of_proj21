@@ -209,11 +209,11 @@ def test_independent_roots_do_not_share_one_complete_token_block():
 
 
 def test_capacity_family_changes_only_blocks_per_root():
-    smaller = build_capacity_point(960)
-    larger = build_capacity_point(1200)
+    smaller = build_capacity_point(480)
+    larger = build_capacity_point(960)
     assert len(smaller.nodes) == len(larger.nodes) == 12
-    assert {node.block_count for node in smaller.nodes} == {80}
-    assert {node.block_count for node in larger.nodes} == {100}
+    assert {node.block_count for node in smaller.nodes} == {40}
+    assert {node.block_count for node in larger.nodes} == {80}
     assert len(smaller.requests) == len(larger.requests) == 60
     assert [
         (request.request_id, request.phase, request.leaf_id)
@@ -239,8 +239,13 @@ def test_capacity_family_changes_only_blocks_per_root():
     assert manifest["capacity_experiment"] == {
         "schema_version": "saver.capacity-single-variable.v1",
         "variable": "reusable_working_set_blocks",
-        "value": 960,
+        "value": 480,
         "invariant_id": "fixed-12-roots-5-phases-v1",
+    }
+    assert len(rows) == 60
+    assert {row["prompt_tokens"] for row in rows} == {
+        (40 + request.suffix_blocks) * smaller.block_tokens
+        for request in smaller.requests
     }
     assert manifest["output_probe"]["target_request_id"] == (
         "canonical-capacity-0059"
