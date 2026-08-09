@@ -11,7 +11,6 @@ from experiments.run_competition_metrics import (
     _run_ab,
     _run_capacity,
     build_native_command,
-    parse_args as parse_competition_args,
     run_native,
     validate_capacity_contract,
 )
@@ -334,8 +333,6 @@ def test_capacity_runner_passes_manifest_score_phases(tmp_path, monkeypatch) -> 
             capacity_resolution=240,
             confirmations=1,
             minimum_reuse_rate=0.60,
-            candidate_policy="chain",
-            chain_ssd_codec="identity",
         )
     )
 
@@ -379,8 +376,6 @@ def test_native_command_preserves_single_runner_and_same_resources() -> None:
         ssd_gb=2.0,
         port=8000,
         native_arg=[],
-        chain_ssd_codec="kv-int4-v1",
-        candidate_policy="lru",
     )
     command = build_native_command(
         args,
@@ -391,41 +386,9 @@ def test_native_command_preserves_single_runner_and_same_resources() -> None:
         reference_result=Path("out/lru"),
     )
     assert command[1:3] == ["-m", "src.runtime.native_runner"]
-    assert command[command.index("--policy") + 1] == "lru"
-    assert command[command.index("--ssd-codec") + 1] == "kv-int4-v1"
+    assert command[command.index("--policy") + 1] == "chain"
     assert command[command.index("--gpu-blocks") + 1] == "727"
     assert command[command.index("--reference-result") + 1] == "out/lru"
-
-    lru_command = build_native_command(
-        args,
-        policy="lru",
-        trace=Path("trace/requests.jsonl"),
-        output_dir=Path("out/lru"),
-        request_rate=3.0,
-        reference_result=None,
-    )
-    assert lru_command[lru_command.index("--ssd-codec") + 1] == "identity"
-
-
-def test_capacity_cli_defaults_chain_ssd_codec_to_identity(tmp_path) -> None:
-    args = parse_competition_args(
-        [
-            "capacity",
-            "--model-path",
-            "model",
-            "--trace",
-            "requests-{value}.jsonl",
-            "--output-dir",
-            str(tmp_path),
-            "--start-capacity",
-            "960",
-            "--max-capacity",
-            "960",
-        ]
-    )
-
-    assert args.chain_ssd_codec == "identity"
-    assert args.candidate_policy == "chain"
 
 
 def test_ab_can_inherit_closed_lru_directory(tmp_path, monkeypatch) -> None:

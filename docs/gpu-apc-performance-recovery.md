@@ -704,6 +704,47 @@ bytes nibbles加FP16 min/scale 4 bytes，固定payload为737,280 bytes，密度�
 实测约21.6/13.4 ms每块，已在接线前淘汰。该profile只支持进入Fast，不是输出正确性结论；
 正式资格仍要求SSD encoded payload完整decode、真实GPU load后与同边界GPU reference输出一致。
 
+### 阶段K.2：固定率INT4原生Fast结论
+
+唯一1200-block codec-only Fast已在commit `6f4f196`完成。identity与candidate都使用vLLM原生LRU，
+Qwen3-4B、60请求、3 RPS、`max_model_len=2048`及GPU/CPU/SSD字节预算完全相同；唯一变量是SSD
+payload表示。identity工件只运行一次并只读继承，candidate没有启用chain placement或GPU hook。
+
+| 指标 | identity | INT4 candidate | 差值/比值 |
+|---|---:|---:|---:|
+| SSD logical slots | 224 | 716 | 3.196倍 |
+| recall+rerecall连续prefix | 4,896 / 38,384 | 16,848 / 38,384 | +11,952 tokens |
+| score-phase连续复用率 | 12.7553% | 43.8933% | +31.1380 pp |
+| 全phase连续prefix | 15,792 | 36,368 | +20,576 tokens |
+| request throughput | 2.56005 RPS | 2.42732 RPS | 94.8156% |
+| total-token throughput | 4,341.84 tok/s | 4,116.74 tok/s | 94.8156% |
+| 运行时长 | 23.4371 s | 24.7186 s | +1.2815 s |
+| 进程CPU时间 | 51.50 s | 58.63 s | +7.13 s |
+| RSS峰值 | 4.662 GB | 5.689 GB | +1.027 GB |
+
+物理路径是真实的：candidate的43次SSD store全部写入`kv-int4-v1`完整payload，共700 blocks；15次
+SSD load全部成功，共1,084 block-occurrences。测量摘要中20个external GPU load有效，600个唯一
+SSD-load key与`ssd_promotion` GPU-load key逐一相交，CRC、事件解析和数据面fallback均无错误。该结果
+证明容量与prefix增长不是catalog或文件数假命中。
+
+候选仍同时失败四项正式条件。recall+rerecall只有43.8933%，低于60%；原始request throughput只有
+offered 3 RPS的80.91%；token吞吐只有identity的94.8156%，低于正式95%线；末target没有任何复用，
+无法建立同server external-vs-GPU输出边界。跨run诊断中54/60文本一致，6个差异请求都使用完整1,600
+external tokens，其中既有轻微后缀分歧，也有退化为重复零的明显差异。这强烈指向有损KV误差风险，
+但跨server比较按现有合同只作诊断，不能替代缺失的同server因果资格。
+
+吞吐根因由worker时间闭合，而不是GPU victim策略。identity累计SSD worker时间约5.793 s；candidate
+约6.898 s，多1.105 s，解释了1.282 s运行时长差额的86.2%。按block折算，store worker从约1.668 ms
+升到6.613 ms，load从0.538 ms升到2.093 ms。压缩虽把正式写入从198 jobs/3,413 blocks和约1.060 GB
+降到43 jobs/700 blocks和约0.519 GB，但新增encode/decode成本和更多SSD recall仍落在请求关键路径；
+CPU时间与RSS同步增加。此前单prompt top-5 profile因此被正式workload反证，不能外推成输出安全或
+吞吐可接受。
+
+本方向严格No-Go：不补跑960，不扫bit width、group、rate、seed或capacity，不重复candidate，也不
+进入正式boundary/heldout。`kv-int4-v1`从production与公开CLI退役；仅保留identity数据面、修正后的
+capacity phase/throughput口径，以及identity codec decode返回值真实提交这一独立正确性修复。下一
+候选必须是不同的数据路径结构，并在书面Go前先证明不会把逐block CPU codec重新放入critical path。
+
 ### 阶段L：Candidate与比赛目标
 
 Fast通过后才：

@@ -27,12 +27,12 @@ rate 在新的单变量合同和原生 A/B 完成前均无正式结论资格；�
 
 ## 当前任务
 
-比赛目标已按原始评分顺序重新校准：有效上下文扩展优先于吞吐、命中、延迟和资源。此前结论只终止
-同一160/192/224固定点上的placement控制面，不再外推为数据表示层No-Go。当前唯一结构任务是SSD
-完整逻辑块固定率压缩：保持GPU/CPU原生KV与allocator不变，以显式opt-in codec缩小SSD fixed slot，
-先修正capacity的评分phase与延迟口径，再用真实Qwen3-4B验证完整decode→GPU load和1200-block
-working-set；这里1200是12个root各100 blocks的可复用工作集，实际物理geometry仍为160/192/224。
-历史completion-aging、triple和handoff均不恢复、不与首轮codec混测。
+比赛目标已按原始评分顺序重新校准：有效上下文扩展优先于吞吐、命中、延迟和资源。SSD固定率INT4
+表示的唯一原生Fast已经完成并严格No-Go；它没有恢复输出资格，score phases复用仍未达到60%，
+request与token throughput均只有identity的94.8156%。当前唯一任务是退役失败的INT4公开路径，保留
+已验证的capacity评分修复和identity decode提交修复，并依据原生事件漏斗选择下一项结构候选。不得
+补跑960，不扫bit width、group、rate、seed或capacity，也不恢复历史completion-aging、triple、
+handoff或任何已失败placement动作。
 
 GPU APC victim、CPU tier-exchange与SSD position-first victim方向均已被原生Fast证伪并从production
 退役；`chain`恢复hook-off、vLLM原生GPU LRU与已闭合的CPU/SSD基线。SSD候选在measurement内真实
@@ -68,6 +68,11 @@ SSD promotion均为0；prefix比LRU少32。候选已退役，当前唯一任务�
 - 静态实现若固定槽有效密度低于3倍，或真实decode不能恢复完整KV块，立即停止，不运行原生；原生
   1200点失败则不补跑960、不扫bit width、group、rate、seed或capacity。单点通过只允许另立正式
   boundary Go，不能直接发布有效上下文倍数。
+- 上述codec Fast已在commit `6f4f196`完成并触发停止条件：candidate虽把SSD logical slots从224提高
+  到716，并完成43次压缩store、15次压缩load及600个SSD-load→GPU-load key交集，但recall/rerecall
+  合计连续复用仅`16,848/38,384=43.8933%`；末target没有形成复用边界，同server输出资格无效。
+  跨run文本仅54/60一致，只作有损表示风险诊断，不替代同server资格。候选吞吐`4,116.74 tok/s`，
+  identity为`4,341.84 tok/s`；candidate不重复，正式boundary与heldout均不运行。
 
 - SSD position-first的唯一Fast已完成并No-Go，不重复、不改排序、不扫描任何参数。它的正确性、物理
   来源、tier压力和真实SSD promotion均有效，因此该方向的负结果可以直接采信。

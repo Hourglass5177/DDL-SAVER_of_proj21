@@ -79,11 +79,6 @@ def build_native_command(
     request_rate: float | None,
     reference_result: Path | None,
 ) -> list[str]:
-    native_policy = (
-        getattr(args, "candidate_policy", "chain")
-        if policy == "chain"
-        else "lru"
-    )
     command = [
         sys.executable,
         "-m",
@@ -95,13 +90,7 @@ def build_native_command(
         "--output-dir",
         str(output_dir),
         "--policy",
-        native_policy,
-        "--ssd-codec",
-        (
-            getattr(args, "chain_ssd_codec", "identity")
-            if policy == "chain"
-            else "identity"
-        ),
+        policy,
         "--cpu-gb",
         str(args.cpu_gb),
         "--ssd-gb",
@@ -361,8 +350,6 @@ def _run_capacity(args: argparse.Namespace) -> dict[str, Any]:
         "qualified": True,
         "schema_version": "saver.capacity-single-variable.v1",
         "invariant_id": capacity_invariant_id,
-        "candidate_policy": args.candidate_policy,
-        "candidate_ssd_codec": args.chain_ssd_codec,
     }
     report["evidence"] = evidence
     _write_json(args.output_dir / "capacity.json", report)
@@ -459,16 +446,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     _common(capacity)
     capacity.add_argument("--request-rate", type=float)
-    capacity.add_argument(
-        "--chain-ssd-codec",
-        choices=("identity", "kv-int4-v1"),
-        default="identity",
-    )
-    capacity.add_argument(
-        "--candidate-policy",
-        choices=("lru", "chain"),
-        default="chain",
-    )
     capacity.add_argument("--start-capacity", type=int, required=True)
     capacity.add_argument("--max-capacity", type=int, required=True)
     capacity.add_argument("--capacity-resolution", type=int, default=240)

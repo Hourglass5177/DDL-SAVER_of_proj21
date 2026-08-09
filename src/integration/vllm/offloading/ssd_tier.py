@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
-import torch
 from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
@@ -27,7 +26,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
 )
 
-from .codec import IdentityCodec, KVInt4Codec
+from .codec import IdentityCodec
 from .io_executor import CancelDisposition, DualPriorityBlockExecutor
 from .metrics import OffloadMetrics
 
@@ -38,6 +37,7 @@ if TYPE_CHECKING:
 
 
 _SLOT_MAGIC = b"SVRSLAB1"
+_SLOT_VERSION = 1
 _MAX_KEY_BYTES = 32
 _SLOT_HEADER = struct.Struct("<8sI32sIiII")
 _IOV_MAX = int(os.sysconf("SC_IOV_MAX"))
@@ -97,7 +97,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         *,
         root_dir: str,
         capacity_bytes: int,
-        codec_name: str = "identity",
         n_read_threads: int = 0,
         n_write_threads: int = 0,
         max_pending_jobs: int | None = None,
@@ -107,21 +106,9 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         coordinator: "SAVERPolicyCoordinator | None" = None,
     ) -> None:
         super().__init__(offloading_spec, primary_kv_view, tier_type)
-        # SSD executor threads provide outer parallelism. Keep both identity
-        # and compressed runs on the same small intra-op pool.
-        torch.set_num_threads(min(2, torch.get_num_threads()))
         self._primary_bytes = primary_kv_view.cast("B")
         self._block_size = int(primary_kv_view.shape[1])
-        self._codec = (
-            KVInt4Codec() if codec_name == "kv-int4-v1" else IdentityCodec()
-        )
-        self._encoded_block_size = self._codec.encoded_size(self._block_size)
-        self._slot_size = _SLOT_HEADER.size + self._encoded_block_size
-        self._read_staging_bytes_per_block = self._block_size + (
-            0
-            if self._encoded_block_size == self._block_size
-            else self._encoded_block_size
-        )
+        self._slot_size = _SLOT_HEADER.size + self._block_size
         self._capacity_bytes = int(capacity_bytes)
         self._slot_count = self._capacity_bytes // self._slot_size
         if self._slot_count < 1:
@@ -141,15 +128,11 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             int(max_pending_write_jobs or shared_limit or 2 * write_threads),
         )
         self._max_pending_read_bytes = max(
-            self._read_staging_bytes_per_block,
+            self._block_size,
             int(
                 extra.get(
                     "ssd_max_pending_read_bytes",
-                    max(
-                        self._read_staging_bytes_per_block,
-                        self._read_staging_bytes_per_block
-                        * len(primary_kv_view),
-                    ),
+                    max(self._block_size, len(self._primary_bytes)),
                 )
             ),
         )
@@ -166,6 +149,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             int(extra.get("ssd_io_stripe_bytes", 8 * 1024 * 1024)),
         )
         self._coordinator = coordinator
+        self._codec = IdentityCodec()
         self._metrics = OffloadMetrics(
             str(extra.get("metrics_dir", Path(root_dir) / "metrics")),
             str(extra.get("metrics_run_id", "unscoped")),
@@ -350,15 +334,13 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             runs.append(tuple(ordered[start:]))
         return runs
 
-    def _header(
-        self, key: OffloadKey, payload: bytes | bytearray | memoryview
-    ) -> bytes:
+    def _header(self, key: OffloadKey, payload: bytes | memoryview) -> bytes:
         content_key, group = _key_parts(key)
         if len(content_key) > _MAX_KEY_BYTES:
             raise ValueError("vLLM content key exceeds SSD slot header")
         return _SLOT_HEADER.pack(
             _SLOT_MAGIC,
-            self._codec.slot_version,
+            _SLOT_VERSION,
             content_key.ljust(_MAX_KEY_BYTES, b"\0"),
             len(content_key),
             group,
@@ -635,33 +617,12 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             try:
                 for run in self._slot_runs(items, slot_index=3):
                     headers = [bytearray(_SLOT_HEADER.size) for _item in run]
-                    logical_views = [
+                    payload_views = [
                         staging_view[
                             index * self._block_size : (index + 1) * self._block_size
                         ]
                         for index, _key, _block_id, _slot in run
                     ]
-                    encoded_staging = (
-                        None
-                        if self._encoded_block_size == self._block_size
-                        else bytearray(len(run) * self._encoded_block_size)
-                    )
-                    encoded_view = (
-                        None
-                        if encoded_staging is None
-                        else memoryview(encoded_staging)
-                    )
-                    payload_views = (
-                        logical_views
-                        if encoded_view is None
-                        else [
-                            encoded_view[
-                                index * self._encoded_block_size :
-                                (index + 1) * self._encoded_block_size
-                            ]
-                            for index in range(len(run))
-                        ]
-                    )
                     buffers: list[bytearray | memoryview] = []
                     for header, payload in zip(headers, payload_views):
                         buffers.extend((header, payload))
@@ -676,9 +637,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                             key,
                             _block_id,
                             _slot,
-                        ), header, payload, logical in zip(
-                            run, headers, payload_views, logical_views
-                        ):
+                        ), header, payload in zip(run, headers, payload_views):
                             failed_key = _key_text(key)
                             (
                                 magic,
@@ -692,34 +651,22 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                             content_key, expected_group = _key_parts(key)
                             if (
                                 magic != _SLOT_MAGIC
-                                or version != self._codec.slot_version
+                                or version != _SLOT_VERSION
                                 or stored_key[:key_len] != content_key
                                 or group != expected_group
-                                or size != self._encoded_block_size
+                                or size != self._block_size
                                 or zlib.crc32(payload) & 0xFFFFFFFF != checksum
                             ):
                                 raise ValueError("SSD slot validation failed")
-                            if payload is logical:
-                                decoded = self._codec.decode(
-                                    payload,
-                                    logical_size=self._block_size,
-                                )
-                                if decoded is not payload:
-                                    logical[:] = decoded
-                            else:
-                                self._codec.decode_into(
-                                    payload,
-                                    logical,
-                                    logical_size=self._block_size,
-                                )
+                            decoded = self._codec.decode(
+                                payload,
+                                logical_size=self._block_size,
+                            )
+                            if decoded is not payload:
+                                payload[:] = decoded
                     finally:
-                        if payload_views is not logical_views:
-                            for payload in payload_views:
-                                payload.release()
-                        for payload in logical_views:
+                        for payload in payload_views:
                             payload.release()
-                        if encoded_view is not None:
-                            encoded_view.release()
             finally:
                 staging_view.release()
         except CancelledError:
@@ -806,8 +753,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
         keys = list(job_metadata.keys)
         key_map = {_key_text(key): key for key in keys}
         key_ids = frozenset(key_map)
-        logical_staging_bytes = len(keys) * self._block_size
-        read_bytes = len(keys) * self._read_staging_bytes_per_block
+        read_bytes = len(keys) * self._block_size
         now_ns = time.monotonic_ns()
         with self._lock:
             missing = tuple(key_id for key_id in key_ids if key_id not in self._catalog)
@@ -849,7 +795,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 self._hold_keys_locked(active)
                 self._pending_read_bytes += read_bytes
                 cancel_event = threading.Event()
-                staging = bytearray(logical_staging_bytes)
+                staging = bytearray(read_bytes)
                 try:
                     stripe_futures = self._executor.submit_batch(
                         "load",
@@ -945,8 +891,7 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                         blocks=outcome.completed_blocks,
                     )
                 self._coordinator.update_ssd_stats(self.stats())
-            logical_bytes = outcome.completed_blocks * self._block_size
-            encoded_bytes = outcome.completed_blocks * self._encoded_block_size
+            completed_bytes = outcome.completed_blocks * self._block_size
             self._metrics.record(
                 f"ssd_{pending.direction}_complete",
                 job_id=job_id,
@@ -954,13 +899,8 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
                 attempted_blocks=outcome.attempted_blocks,
                 completed_blocks=outcome.completed_blocks,
                 blocks=outcome.completed_blocks,
-                bytes=encoded_bytes,
-                completed_bytes=encoded_bytes,
-                encoded_bytes=encoded_bytes,
-                completed_encoded_bytes=encoded_bytes,
-                logical_bytes=logical_bytes,
-                completed_logical_bytes=logical_bytes,
-                codec=self._codec.name,
+                bytes=completed_bytes,
+                completed_bytes=completed_bytes,
                 key_ids=sorted(pending.keys),
                 attempted_key_ids=sorted(pending.keys),
                 completed_key_ids=list(outcome.completed_keys),
@@ -987,12 +927,6 @@ class SAVERSSDSecondaryTier(SecondaryTierManager):
             return {
                 "blocks": len(self._catalog),
                 "used_bytes": len(self._catalog) * self._slot_size,
-                "encoded_bytes": len(self._catalog) * self._encoded_block_size,
-                "logical_bytes": len(self._catalog) * self._block_size,
-                "encoded_block_bytes": self._encoded_block_size,
-                "logical_block_bytes": self._block_size,
-                "codec": self._codec.name,
-                "torch_intraop_threads": torch.get_num_threads(),
                 "capacity_bytes": self._capacity_bytes,
                 "capacity_blocks": self._slot_count,
                 "pending_jobs": len(self._jobs),
