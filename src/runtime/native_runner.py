@@ -1060,81 +1060,6 @@ def build_output_qualification(
     }
 
 
-def _cross_run_mismatch_probe_manifest(
-    manifest: dict[str, Any], target_request_id: str
-) -> dict[str, Any]:
-    probe_manifest = dict(manifest)
-    probe_manifest["output_probe"] = {
-        "required": True,
-        "target_request_id": target_request_id,
-        "expected_source": "any_reused",
-    }
-    return probe_manifest
-
-
-async def run_cross_run_mismatch_probes(
-    args: argparse.Namespace,
-    requests: list[dict[str, Any]],
-    measured_results: list[dict[str, Any]],
-    manifest: dict[str, Any],
-) -> list[dict[str, Any]]:
-    """Probe only cross-run text mismatches against same-server boundaries."""
-    probe_runs = []
-    for result in measured_results:
-        if result.get("cross_run_text_match") is not False:
-            continue
-        target_id = str(result["request_id"])
-        probe_run = await run_output_probe(
-            args,
-            requests,
-            measured_results,
-            _cross_run_mismatch_probe_manifest(manifest, target_id),
-            {"target_request_id": target_id},
-        )
-        if probe_run is not None:
-            probe_runs.append(probe_run)
-    return probe_runs
-
-
-def merge_cross_run_mismatch_qualification(
-    output_qualification: dict[str, Any],
-    manifest: dict[str, Any],
-    probe_runs: list[dict[str, Any]],
-    saver_metrics: dict[str, Any],
-) -> dict[str, Any]:
-    """Merge serial mismatch probes into the primary output qualification."""
-    if not probe_runs:
-        return output_qualification
-    targets = []
-    for probe_run in probe_runs:
-        target_id = str(probe_run.get("target_request_id") or "")
-        qualification = build_output_qualification(
-            _cross_run_mismatch_probe_manifest(manifest, target_id),
-            probe_run,
-            saver_metrics,
-        )
-        targets.append(
-            {
-                "target_request_id": target_id,
-                "valid": qualification["valid"],
-                "invalid_reasons": qualification["invalid_reasons"],
-            }
-        )
-    valid = all(target["valid"] for target in targets)
-    merged = dict(output_qualification)
-    merged["cross_run_mismatch_probes"] = {
-        "request_ids": [target["target_request_id"] for target in targets],
-        "targets": targets,
-        "valid": valid,
-    }
-    if not valid:
-        merged["valid"] = False
-        reasons = list(merged.get("invalid_reasons", []))
-        reasons.append("cross_run_mismatch_probe_failed")
-        merged["invalid_reasons"] = reasons
-    return merged
-
-
 def _write_json(path: Path, payload: Any) -> None:
     path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -1179,7 +1104,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     resources: dict[str, Any] = {}
     resource_sampler: SystemMetricsSampler | None = None
     output_probe_run: dict[str, Any] | None = None
-    output_mismatch_probe_runs: list[dict[str, Any]] = []
     output_isolation_run: dict[str, Any] | None = None
     measured_saver_metrics: dict[str, Any] = {}
     from src.integration.vllm.offloading.metrics import aggregate_metrics
@@ -1206,11 +1130,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             resource_sampler = None
             time.sleep(0.15)
             measured_saver_metrics = aggregate_metrics(metrics_dir, run_id)
-            output_comparison = compare_outputs(
-                results,
-                args.reference_result,
-                run_contract if args.reference_result else None,
-            )
             probe_target = select_output_probe_target(
                 manifest,
                 requests,
@@ -1233,19 +1152,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             output_isolation_run = asyncio.run(
                 run_output_isolation(args, requests, output_probe_run)
             )
-            output_mismatch_probe_runs = asyncio.run(
-                run_cross_run_mismatch_probes(
-                    args,
-                    requests,
-                    results,
-                    manifest,
-                )
-            )
         finally:
             if resource_sampler is not None:
                 resources = resource_sampler.stop()
             _stop_server(proc)
 
+    output_comparison = compare_outputs(
+        results, args.reference_result, run_contract if args.reference_result else None
+    )
     probe_saver_metrics = aggregate_metrics(metrics_dir, run_id)
     output_isolation_run = qualify_output_isolation(
         output_isolation_run, probe_saver_metrics
@@ -1255,19 +1169,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         _write_json(output_dir / "output-probe.json", output_probe_run)
     if output_isolation_run is not None:
         _write_json(output_dir / "output-isolation.json", output_isolation_run)
-    if output_mismatch_probe_runs:
-        _write_json(
-            output_dir / "output-mismatch-probes.json",
-            output_mismatch_probe_runs,
-        )
     output_qualification = build_output_qualification(
         manifest, output_probe_run, probe_saver_metrics
-    )
-    output_qualification = merge_cross_run_mismatch_qualification(
-        output_qualification,
-        manifest,
-        output_mismatch_probe_runs,
-        probe_saver_metrics,
     )
     tier_pressure = evaluate_tier_pressure_qualification(
         manifest,
@@ -1353,10 +1256,6 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "resources": resources,
         "saver": measured_saver_metrics,
     }
-    if output_mismatch_probe_runs:
-        summary["artifacts"]["output_mismatch_probes"] = str(
-            (output_dir / "output-mismatch-probes.json").resolve()
-        )
     summary["request_performance"] = summarize_request_performance(summary, results)
     summary["gpu_apc_hooks"] = summarize_gpu_apc_hooks(summary)
     if tier_pressure is not None:

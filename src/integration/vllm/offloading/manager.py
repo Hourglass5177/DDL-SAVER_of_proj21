@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Collection
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import Any
@@ -120,15 +120,6 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
         self._backing_burst_ewma = 0.0
         self._backing_group_defer_signature: tuple[str, int, int] | None = None
         self._promotion_source_slot_offer: PromotionSourceSlotOffer | None = None
-        self._ssd_demotion_recency_callback: (
-            Callable[[Collection[OffloadKey], ReqContext], int] | None
-        ) = None
-
-    def bind_ssd_demotion_recency_callback(
-        self,
-        callback: Callable[[Collection[OffloadKey], ReqContext], int] | None,
-    ) -> None:
-        self._ssd_demotion_recency_callback = callback
 
     def _prepare_cpu_store(
         self,
@@ -144,30 +135,9 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
             promotion=promotion,
         )
         try:
-            result = super().prepare_store(keys, req_context)
+            return super().prepare_store(keys, req_context)
         finally:
             self._policy.discard_staged_eviction()
-        if result is None or not result.evicted_keys:
-            return result
-        exchange_keys = set(plan.exchange_keys) if plan is not None else set()
-        backed = [
-            key
-            for key in result.evicted_keys
-            if key not in exchange_keys and self._coordinator.ssd_is_ready(key)
-        ]
-        if backed and self._ssd_demotion_recency_callback is not None:
-            applied = self._ssd_demotion_recency_callback(backed, req_context)
-            if applied:
-                self._metrics.record(
-                    "ssd_demotion_recency_committed",
-                    success=True,
-                    request_id=req_context.req_id,
-                    blocks=applied,
-                    candidate_identity=(
-                        "actual-cpu-demotion-committed-ssd-recency.v1"
-                    ),
-                )
-        return result
 
     def prepare_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext
@@ -510,11 +480,6 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
-        if isinstance(self.primary_tier, SAVERPrimaryTierOffloadingManager):
-            callback = (
-                self.secondary_tiers[0].touch if self.secondary_tiers else None
-            )
-            self.primary_tier.bind_ssd_demotion_recency_callback(callback)
         self._saver_metrics = OffloadMetrics(
             metrics_dir,
             metrics_run_id,

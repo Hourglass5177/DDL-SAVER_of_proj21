@@ -306,44 +306,28 @@ source-slot staging/catalog/rollback/exact reserve与`n>64`通用数据面保留
 `recall_requires_completed_external_load`语义；聚焦测试75项、受影响compileall和`git diff --check`
 通过。本次No-Go不重跑模型。
 
-下一候选为`actual-cpu-demotion-committed-ssd-recency.v1`。当前一个真实SSD-backed CPU victim被vLLM
-实际逐出后，coordinator只撤销CPU resident，SSD catalog仍保留旧backing/store年龄；后续SSD replacement
-会把刚成为SSD-only的块误当成最老victim。修复只在`_prepare_cpu_store`成功返回的`evicted_keys`终点，
-同步touch仍真实SSD-resident且没有由source-slot rewrite重新发布的key；失败、未逐出和exchange rewrite
-都不提交。它不改allocator、ref count、I/O、payload、容量、策略公式或SSD victim算法。
+`actual-cpu-demotion-committed-ssd-recency.v1`的两次原生运行稳定复现同一物理收益：41次/525块真实
+demotion commit，`cpu-recall/recall`从528/6,192增至1,280/7,264，总score从6,720增至8,544，增加
+1,824/+27.14%；request/token throughput仅比LRU低约0.13%--0.21%，48/48、fallback 0且既有B09
+CPU-primary same-boundary probe通过。最新工件为
+`/root/autodl-tmp/demotion-recency-tier-growing-correctness-2051395/lru`。
 
-动作密度已预证明：`016cc0e`的`tier-growing-recall` LRU有两次backing-aware actual demotion，共5+58=63
-块，之后仍有36次/282块和19次/141块SSD store replacement窗口；旧promotion read-recency不能代替此次
-demotion。`86fe7c1`容量工件的source-slot exact victims中另有93块已SSD-backed而未touch，但不用于本轮
-调参或矩阵。
+该候选仍按预写正确性停止条件No-Go。A06/B06在baseline LRU、独立chain和fresh GPU reference三方分别
+稳定为`0555.../1555...`，而候选两次稳定为`0000.../59985...`；候选新增的384/896-token纯SSD恢复因此
+不能按现有exact-output规则合格。B07/A08的串行GPU reference自身又相对baseline漂移，证明把所有
+cross-run mismatch自动升级为串行hard gate是过度测量：正式workload的分段producer、batch和chunk与
+一次性prefix prime并不等价，尤其不能据此定位FP8 raw页错误。
 
-本轮书面Go只运行一次`tier-growing-recall` FP8 LRU candidate，继承只读baseline
-`/root/autodl-tmp/tier-growing-fp8-backed-victim-repeat-016cc0e/lru`，固定同Qwen3-4B、trace、3 RPS、
-160/192/224 geometry与`max-model-len=2048`。唯一主指标为`cpu-recall+recall`物理连续prefix，必须严格
-高于6,720；两个评分phase遵守既有non-regression，48/48、正式输出全部一致、同boundary probe、physical/
-tier有效、fallback=0，request/token throughput各不低于LRU的95%。实际demotion-recency commit必须非零；
-单次无正收益、任一phase回退或guardrail失败即停止，不追加seed、rate、capacity或参数。
+静态和事件审计未发现新的数据面损坏：demotion候选只对SSD catalog执行`move_to_end`，不读写payload、
+slot、allocator、ref count或DMA；A06/B06都是单consumer、无coalescing、无source-slot exchange的完整
+promotion，SSD和GPU load均成功，每块精确搬运1,216,512 bytes。现有证据不能证明FP8完整页截断复发，
+也不能用SSD CRC证明producer页与串行prime逐字节相同。
 
-`1dc0d74`原生Fast工件为
-`/root/autodl-tmp/demotion-recency-tier-growing-fast-1dc0d74/lru`。48/48、physical/tier和既有B09
-same-boundary probe有效，fallback及event failure为0；41次actual demotion-recency commit共525块。
-`cpu-recall`从528增至1,280，`recall`从6,192增至7,264，总score从6,720增至8,544，增加1,824/
-+27.14%；全phase也增加1,824。request/token throughput为2.946022 RPS/3,105.107 tok/s，较LRU均只
-下降0.2115%，主性能与吞吐guardrail通过。SSD load从3次/90块增至5次/179块，store从86次/719块增至
-91次/857块；收益来自修正SSD victim顺序后保住并恢复更多增长prefix，不是额外容量或dtype变化。
-
-输出正确性尚未闭合，因此当前不能判Fast通过。跨独立server exact text为44/48；差异是A06、B06、
-B07和A08。A06/B06的candidate cached boundary分别从80/448增至384/896，B07虽同为1,088但CPU/SSD
-来源构成改变，A08同为1,216且即时external都是3块CPU。`compare_outputs`和competition合同本来就把
-cross-run text标为`diagnostic_only`；历史FP8 DMA错误也已证明cross-run相同不能替代same-boundary
-reference。因此不能把44/48直接当缓存错误，也不能据既有B09单点probe宣布四条都正确。
-
-本轮只允许一次测量同义修复：对cross-run mismatch动态复用现有measured-target vs serial same-server
-GPU reference，按candidate实际`cached_tokens`分别prime相同boundary；44个已一致请求不追加probe。
-每个probe仍核对请求成功、prompt/output token、cached boundary、正式物理source和最终text，不放宽
-“正式输出正确”底线。修复后只重跑完全相同的candidate一次，LRU不重跑；四项任一same-boundary失败
-则正确性No-Go并停止，全部通过才把cross-run差异保留为FP8/batching数值诊断并继续评估Fast。不得借此
-改变策略、trace、arrival、资源、模型、dtype或性能门槛。
+候选callback、事件和专用测试现已精确退役；source-slot、backing-aware LRU、completion-recency、FP8
+完整页和既有代表性output probe保持不变。候选专属的动态mismatch probe及其硬门禁也已删除，跨run
+文本继续只作diagnostic。当前不重跑模型；唯一任务是完成聚焦测试和提交，然后从现有raw中预证明下一个
+三级驱逐/加载方向的动作密度，再另写单变量Go。若未来必须区分FP8传输与producer语义，只允许一次临时
+完整raw页逐字节对账，不新增持久摘要、版本或门禁。
 
 ## 停止条件
 
@@ -355,5 +339,6 @@ GPU reference，按candidate实际`cached_tokens`分别prime相同boundary；44�
 - 不实现generic duplicate-first、promotion source consume/lease或reciprocal victim；它们分别重复
   Stage R/S/T且不能先解决所有首访为0的语义选择缺口。
 - evidence-ranked/second-touch placement已由heldout No-Go，禁止恢复、微调或据其容量Fast推进边界搜索。
+- demotion-recency已由A06/B06 exact-output No-Go，禁止恢复、调参或追加模型run。
 - 新方向必须保留同dtype、模型、trace、arrival和GPU/CPU/SSD字节预算，只能把真实三级放置、驱逐或
   加载动作作为收益来源；无预证明动作密度或单点无正收益即停止。

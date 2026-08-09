@@ -31,14 +31,12 @@ from src.runtime.native_runner import (
     build_server_command,
     compare_outputs,
     evaluate_tier_pressure_qualification,
-    merge_cross_run_mismatch_qualification,
     native_result_succeeded,
     parse_args,
     qualify_output_isolation,
     override_output_probe,
     replay,
     run_output_isolation,
-    run_cross_run_mismatch_probes,
     run_output_probe,
     select_output_probe_target,
     validate_native_geometry,
@@ -364,121 +362,6 @@ def test_reference_output_is_compared_per_request(tmp_path):
     assert results[0]["success"] is True
     assert results[0]["error"] == ""
     assert results[0]["cross_run_text_match"] is False
-
-
-def test_cross_run_mismatch_probe_skips_matching_requests(monkeypatch) -> None:
-    calls = []
-
-    async def fake_probe(
-        _args, _requests, _results, manifest, target_selection
-    ):
-        calls.append(target_selection["target_request_id"])
-        assert manifest["output_probe"]["expected_source"] == "any_reused"
-        return {"target_request_id": target_selection["target_request_id"]}
-
-    monkeypatch.setattr(
-        "src.runtime.native_runner.run_output_probe",
-        fake_probe,
-    )
-    probe_runs = asyncio.run(
-        run_cross_run_mismatch_probes(
-            Namespace(),
-            [],
-            [
-                {"request_id": "match", "cross_run_text_match": True},
-                {"request_id": "mismatch-a", "cross_run_text_match": False},
-                {"request_id": "uncompared"},
-                {"request_id": "mismatch-b", "cross_run_text_match": False},
-            ],
-            {"point_id": "point"},
-        )
-    )
-
-    assert calls == ["mismatch-a", "mismatch-b"]
-    assert [row["target_request_id"] for row in probe_runs] == calls
-
-
-def _mismatch_probe_run(target_id: str, *, reference_text: str = "same") -> dict:
-    return {
-        "target_request_id": target_id,
-        "reference_boundary_tokens": 16,
-        "measured_target": {
-            "request_id": target_id,
-            "success": True,
-            "text": "same",
-            "prompt_tokens": 32,
-            "output_tokens": 2,
-            "cached_tokens": 16,
-        },
-        "reference_rows": [
-            {
-                "request_id": f"probe-prime-{target_id}",
-                "success": True,
-                "text": "prime",
-                "prompt_tokens": 16,
-                "output_tokens": 1,
-                "cached_tokens": 0,
-            },
-            {
-                "request_id": f"probe-reference-{target_id}",
-                "success": True,
-                "text": reference_text,
-                "prompt_tokens": 32,
-                "output_tokens": 2,
-                "cached_tokens": 16,
-            },
-        ],
-    }
-
-
-def test_cross_run_mismatch_qualification_accepts_two_same_boundary_probes() -> None:
-    merged = merge_cross_run_mismatch_qualification(
-        {"required": True, "valid": True, "invalid_reasons": []},
-        {"point_id": "point"},
-        [_mismatch_probe_run("one"), _mismatch_probe_run("two")],
-        {
-            "external_gpu_loads": {
-                "valid": True,
-                "completed_request_signatures": [],
-            }
-        },
-    )
-
-    assert merged["valid"] is True
-    assert merged["cross_run_mismatch_probes"] == {
-        "request_ids": ["one", "two"],
-        "targets": [
-            {"target_request_id": "one", "valid": True, "invalid_reasons": []},
-            {"target_request_id": "two", "valid": True, "invalid_reasons": []},
-        ],
-        "valid": True,
-    }
-
-
-def test_cross_run_mismatch_qualification_invalidates_on_probe_failure() -> None:
-    merged = merge_cross_run_mismatch_qualification(
-        {"required": True, "valid": True, "invalid_reasons": []},
-        {"point_id": "point"},
-        [
-            _mismatch_probe_run("one"),
-            _mismatch_probe_run("two", reference_text="different"),
-        ],
-        {
-            "external_gpu_loads": {
-                "valid": True,
-                "completed_request_signatures": [],
-            }
-        },
-    )
-
-    assert merged["valid"] is False
-    assert merged["cross_run_mismatch_probes"]["valid"] is False
-    assert merged["cross_run_mismatch_probes"]["targets"][1]["invalid_reasons"] == [
-        "target_output_mismatch"
-    ]
-    assert merged["invalid_reasons"] == [
-        "cross_run_mismatch_probe_failed"
-    ]
 
 
 def test_same_server_output_probe_is_invalid_until_executed() -> None:
