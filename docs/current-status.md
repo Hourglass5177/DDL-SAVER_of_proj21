@@ -467,6 +467,25 @@ E2E为486 ms，当前direct-load为409 ms。B06已经在A06结束前执行`on_ne
 通过后只允许重跑上述原失败命令一次：B06不得再因中途gate翻转丢49块，且仍须满足原Fast全部条件；
 否则立即No-Go并退役精简placement实现。
 
+`910e3f0`唯一复跑工件为
+`/root/autodl-tmp/evidence-ranked-request-snapshot-heldout-910e3f0/chain`，并精确闭合了上述根因。B06不再
+进入中途翻转的placement gate而恢复接纳49块，B07从304恢复到1,088连续tokens；正式rank漏斗回到
+20个带request id的事件、30次comparison、14次rejection和A07/B07的9+7=16个actual ranked victim。
+48/48、output、physical、tier有效且fallback为0；`cpu-recall/recall=384/6,992`，总score 7,376，
+较LRU增加656 tokens；全phase prefix 36,864，同样增加656。request/token throughput为
+2.966958 RPS/3,127.174 tok/s，较LRU均增加0.1492%。修正后的离线评估`passed=true`；早期
+`cpu-recall -144`继续作为diagnostic报告，后期`recall +800`形成净正收益。该同语义修复和精简placement
+实现保留，不再重复tier-growing模型点。
+
+下一唯一书面Go为`request-snapshot-evidence-ranked-capacity-960.v1`。只在现有正式
+`canonical-capacity-960-blocks`上运行一次当前chain，继承且不重跑
+`/root/autodl-tmp/source-slot-capacity-960-c4b6ef0/lru`；Qwen3-4B、3 RPS、FP8/Triton、160/192/224
+geometry、CPU/SSD字节预算、trace、arrival和output target全部相同。该点用于确认request snapshot与
+direct-to-reserved数据面组合后仍能兑现历史两次稳定的65%评分phase复用，不把单点冒充最终有效上下文
+倍数。继续条件为60/60、output/physical/tier有效、fallback 0，`recall+rerecall`严格高于LRU 15,200且
+至少18,432 tokens/60%，request/token throughput均至少保留LRU的95%。失败即No-Go，不修第二次、
+不调阈值、priority、rate、capacity、seed或geometry；通过后才另写正式LRU/chain容量边界搜索Go。
+
 ## 停止条件
 
 - 不得重跑阶段M/O/P/Q/R/S/T或恢复其实现，也不把它们改成比例、水位、等待或partial微调。
