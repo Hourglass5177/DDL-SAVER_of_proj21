@@ -94,14 +94,24 @@ load submit尚未形成物理命中时反复更新LRU，最后一次还遍历无
 实际SSD promotion及其后reservation密度；若动作密度为零，不实现候选。CPU/SSD字节预算固定为
 233,570,304/272,512,128 bytes，GPU 160 blocks，Qwen3-4B、3 RPS、FP8/Triton和其余配置同候选。
 
+该唯一baseline已在`e0d161a`完成，工件为
+`/root/autodl-tmp/tier-growing-fp8-baseline-e0d161a/lru`。48/48、无失败，真实geometry为160/192/224，
+tier qualification与physical prefix均有效；output probe由`cpu_primary`真实恢复并与同边界GPU reference
+一致。`cpu-recall/recall`连续prefix为176/5,104 tokens，总score 5,280；request/token throughput为
+2.956023 RPS/3,115.649 tok/s，fallback为3，TTFT/E2E P95为153.757/448.501 ms。
+
+baseline有1次完整SSD promotion、3块，8个请求共109块真实external GPU load；SSD store为79次/714块。
+B06 promotion在SSD load及GPU load完成后，后续仍连续发生SSD store，因此promotion后的真实replacement
+动作空间非零。候选实现Go已满足：现在只修正SSD read-recency提交时机，不改变其它变量。
+
 ## 下一步
 
-1. 提交并同步上述一次同义benchmark修复，云端重新物化canonical tier-growing bundle。
-2. 运行唯一FP8 LRU baseline；必须48/48、真实160/192/224 geometry、output/physical/tier资格有效。
-3. baseline若有真实SSD promotion且之后存在SSD replacement，才实现completion-committed recency及聚焦测试。
-4. 唯一candidate Fast要求两次score phase连续prefix总和严格高于baseline、每个score phase不低于
+1. 实现completion-committed SSD recency：preliminary touch只更新CPU，SSD probe/submit不改recency，
+   只有完整`ssd_promotion`组真实完成GPU load后按logical position深到浅提交。
+2. 跑manager/SSD聚焦测试并确认raw中recency commit非零。
+3. 运行唯一candidate Fast；要求两次score phase连续prefix总和严格高于baseline、每个score phase不低于
    baseline 0.25 pp、request/token throughput均不低于baseline 95%、fallback不增，输出和物理来源有效。
-5. Fast转正后才讨论长于8K的正式有效上下文边界；当前1,600-token点和tier-growing都不能冒充8K证据。
+4. Fast转正后才讨论长于8K的正式有效上下文边界；当前1,600-token点和tier-growing都不能冒充8K证据。
 
 ## 停止条件
 
