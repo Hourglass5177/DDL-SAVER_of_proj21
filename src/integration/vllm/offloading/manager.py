@@ -433,6 +433,9 @@ class SAVERPrimaryTierOffloadingManager(CPUPrimaryTierOffloadingManager):
     def cpu_pressure(self) -> float:
         return 1.0 - self._get_num_free_blocks() / max(1, self._num_blocks)
 
+    def free_blocks(self) -> int:
+        return self._get_num_free_blocks()
+
     def backing_reserve_target(self, ratio: float) -> int:
         proportional = max(1, math.ceil(self._num_blocks * ratio))
         burst = float(
@@ -618,6 +621,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._backing_pressure_best_deficit = 0
         self._backing_context = ReqContext("__saver_deferred_backing__")
         self._backing_defer_reason: str | None = None
+        self._move_backing_jobs: dict[int, tuple[OffloadKey, ...]] = {}
 
     def finish_request_policy(
         self,
@@ -751,7 +755,55 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 if metadata is None:
                     continue
                 if not metadata.is_promotion:
+                    move_keys = self._move_backing_jobs.pop(job_id, ())
                     self.primary_tier.complete_read(metadata.keys, metadata.req_context)
+                    if move_keys:
+                        expected_groups = int(self._coordinator.expected_kv_groups)
+                        move_groups: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
+                        for key in move_keys:
+                            move_groups.setdefault(
+                                self._coordinator.content_id(key), []
+                            ).append(key)
+                        published_blocks = 0
+                        published_groups = 0
+                        released_blocks = 0
+                        released_groups = 0
+                        released_keys: list[OffloadKey] = []
+                        free_before = self.primary_tier.free_blocks()
+                        for group in move_groups.values():
+                            published = bool(
+                                completed_job.success
+                                and len(group) == expected_groups
+                                and all(
+                                    self._coordinator.ssd_is_ready(key)
+                                    for key in group
+                                )
+                            )
+                            if not published:
+                                continue
+                            published_blocks += len(group)
+                            published_groups += 1
+                            released = self.primary_tier.release_ready_blocks(group)
+                            released_blocks += released
+                            if released == len(group):
+                                released_groups += 1
+                                released_keys.extend(group)
+                        free_after = self.primary_tier.free_blocks()
+                        intent_groups = len(move_groups)
+                        self._saver_metrics.record(
+                            "ssd_exclusive_handoff",
+                            success=released_groups == intent_groups,
+                            intent_blocks=len(move_keys),
+                            intent_groups=intent_groups,
+                            published_blocks=published_blocks,
+                            published_groups=published_groups,
+                            released_blocks=released_blocks,
+                            released_groups=released_groups,
+                            skipped_blocks=len(move_keys) - released_blocks,
+                            skipped_groups=intent_groups - released_groups,
+                            allocator_free_blocks_delta=free_after - free_before,
+                            released_key_ids=[_key_id(key) for key in released_keys],
+                        )
                     continue
                 token = self._promotion_job_tokens.pop(job_id, None)
                 if token is None:
@@ -1641,6 +1693,23 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         )
         if not keys:
             return
+        move_groups: OrderedDict[bytes, list[OffloadKey]] = OrderedDict()
+        for key in self._coordinator.tier_exchange_move_keys():
+            move_groups.setdefault(self._coordinator.content_id(key), []).append(key)
+        selected_keys = set(keys)
+        expected_groups = int(self._coordinator.expected_kv_groups)
+        move_keys = tuple(
+            key
+            for group in move_groups.values()
+            if len(group) == expected_groups
+            and any(key in selected_keys for key in group)
+            and all(
+                self._coordinator.ssd_is_ready(key) or key in selected_keys
+                for key in group
+            )
+            for key in group
+        )
+        claimed_move_keys = move_keys
         submitted: list[OffloadKey] = []
         for tier in self.secondary_tiers:
             primary_spec = self.primary_tier.prepare_read(
@@ -1656,9 +1725,14 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 req_context=self._backing_context,
             )
             self._transfer_jobs[job_id] = metadata
+            if move_keys:
+                self._move_backing_jobs[job_id] = move_keys
+                move_keys = ()
             tier.submit_store(metadata)
             submitted.extend(keys)
-        self._coordinator.consume_urgent_backing(submitted)
+        self._coordinator.consume_urgent_backing(
+            chain(submitted, claimed_move_keys)
+        )
         if not urgent:
             self._backing_pressure_credit_blocks = max(
                 0,
@@ -1720,6 +1794,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
                 )
             else:
                 self.primary_tier.complete_read(metadata.keys, metadata.req_context)
+                self._move_backing_jobs.pop(job_id, None)
             self._transfer_jobs.pop(job_id, None)
         self._promotion_plans.clear()
         self._promotion_scans.clear()
@@ -1729,6 +1804,7 @@ class SAVERTieringOffloadingManager(TieringOffloadingManager):
         self._promotion_reserved_refs.clear()
         self._promotion_job_tokens.clear()
         self._promotion_key_jobs.clear()
+        self._move_backing_jobs.clear()
         self._external_gpu_load_attributions.clear()
         self._flush_external_lookup_summary()
         self._coordinator.emit_feature_summary()

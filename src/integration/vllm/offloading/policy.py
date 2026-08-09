@@ -155,6 +155,7 @@ class SAVERPolicyCoordinator:
         self._chain_generations: dict[str, int] = {}
         self._chain_generation_seq = 0
         self._urgent_backing: OrderedDict[OffloadKey, None] = OrderedDict()
+        self._tier_exchange_moves: OrderedDict[OffloadKey, None] = OrderedDict()
         self._inflight_backing: set[OffloadKey] = set()
         self._recompute_profiles: dict[str, _RecomputeProfile] = {}
         self._step = 0
@@ -561,17 +562,25 @@ class SAVERPolicyCoordinator:
         del req_id
         for key in keys:
             if self._state(key).cpu_resident:
-                self._urgent_backing[key] = None
+                self._tier_exchange_moves[key] = None
+                if not self.backing_is_satisfied(key):
+                    self._urgent_backing[key] = None
 
     def request_urgent_backing(self, keys: Iterable[OffloadKey]) -> None:
-        self.request_tier_exchange_backing(keys)
+        for key in keys:
+            if self._state(key).cpu_resident:
+                self._urgent_backing[key] = None
 
     def urgent_backing_keys(self) -> tuple[OffloadKey, ...]:
         return tuple(self._urgent_backing)
 
+    def tier_exchange_move_keys(self) -> tuple[OffloadKey, ...]:
+        return tuple(self._tier_exchange_moves)
+
     def consume_urgent_backing(self, keys: Iterable[OffloadKey]) -> None:
         for key in keys:
             self._urgent_backing.pop(key, None)
+            self._tier_exchange_moves.pop(key, None)
 
     def backing_reserve_counts(self) -> tuple[int, int]:
         resident = sum(
@@ -593,6 +602,7 @@ class SAVERPolicyCoordinator:
         if not resident:
             self._cpu_blocks.pop(key, None)
             self._urgent_backing.pop(key, None)
+            self._tier_exchange_moves.pop(key, None)
 
     def cpu_is_ready(self, key: OffloadKey) -> bool:
         state = self._states.get(key)
@@ -773,6 +783,7 @@ class SAVERPolicyCoordinator:
         self._request_reused.clear()
         self._chain_generations.clear()
         self._urgent_backing.clear()
+        self._tier_exchange_moves.clear()
         self._inflight_backing.clear()
         self._recompute_profiles.clear()
         if self.eviction_engine is not None:

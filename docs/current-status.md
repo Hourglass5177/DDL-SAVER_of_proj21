@@ -38,8 +38,10 @@ load，把goodput/token throughput拉低约0.53%，TTFT P95升至119.7 ms；候�
 completion时的GPU residency不是未来CPU承接价值信号，该动作已退役；当前唯一任务转为依据该结论
 实现的parent-edge prefix-closed SSD frontier也已被唯一Fast证伪：它只写入120个无重复块，118个
 nonroot parent-closed append真实生效，却因1,684次缺parent暂缓而未填满224-block SSD，leaf victim和
-SSD promotion均为0；prefix比LRU少32。候选已退役，当前唯一任务转为依据exclusive tier ownership
-重新设计CPU→SSD迁移，而不是调整frontier、batch或leaf顺序。完整历史审计见
+SSD promotion均为0；prefix比LRU少32。候选已退役。两份独立审计已把下一唯一动作收敛为：只对
+`TierExchangePlan.demote_pending_keys`指定的精确完整组，在SSD真实发布后通过vLLM allocator自有的
+原子release接口把CPU+SSD变成SSD-only；reuse upgrade、通用urgent候选和普通completion仍保持copy。
+完整历史审计见
 [GPU APC性能回退审计与修复计划](gpu-apc-performance-recovery.md)。
 
 ## 本轮书面 Go
@@ -55,8 +57,18 @@ SSD promotion均为0；prefix比LRU少32。候选已退役，当前唯一任务�
 - parent-edge frontier唯一Fast已完成并No-Go，不重复、不调整frontier、batch、leaf exposure、rate、
   seed或capacity。虽然goodput/token与TTFT守住基线，但leaf victim为0、SSD promotion未出现、tier资格
   无效，prefix为37,712且低于LRU；动作密度与主指标停止条件同时失败。
-- 下一候选必须改变exclusive ownership或CPU→SSD迁移动作，不能把已失败frontier、completion aging、
-  position victim或CPU tier-exchange换名组合。形成单变量、固定点和停止条件前不运行模型。
+- 本轮Go只实现精确demote-intent handoff：锁定vLLM增加`release_ready_blocks(keys)`，由CPU manager
+  原子预检完整ready/ref0组并负责policy removal、free-list回收和既有removal event；SAVER只在SSD
+  完整发布、backing pin释放且全组真实resident后调用。不得泛化到全部urgent、reuse backing或普通
+  completion，不加重试、阈值、ranking、GPU membership或新I/O。
+- 唯一Fast仍继承LRU 37,744 tokens、2.98213 RPS、3,196.85 tok/s、TTFT P95 95.621 ms及同一48请求、
+  3 RPS、160/192/224 geometry。必须48/48且output/physical/tier有效；intent/published/released groups
+  均大于0；released blocks等于allocator free-block增量；迁移源recall为0；SSD promotion恰好1 job且
+  不超过5 blocks，store不超过56 jobs/619 blocks；prefix严格高于LRU，goodput/token不低于LRU且
+  TTFT P95不高于LRU。任一失败立即退役并终止CPU/SSD placement方向，不扫参数、不重复LRU。
+- 实现、测试和独立终审已完成：只给精确demote组登记move，deferred job绑定原始完整组；普通urgent/
+  reuse仍copy；SSD真实发布并解pin后由vLLM原子释放CPU槽。53项聚焦测试、compileall、补丁反向检查和
+  diff-check通过，独立审计未发现P0/P1阻断。下一步直接提交、推送并运行上述唯一Fast。
 
 ## 下一步
 

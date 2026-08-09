@@ -621,7 +621,44 @@ parent-closed admission在现有second-touch/deferred credit下把SSD剪枝成�
 rate、seed或capacity。下一结构若继续，必须直接改变CPU→SSD exclusive migration/ownership，且不能
 复活无差别completion aging造成的7–8次SSD promotion税。
 
-### 阶段J：Candidate与比赛目标
+### 阶段J：精确demote intent的CPU→SSD独占handoff
+
+parent-edge frontier失败后，剩余结构空间不是继续改变SSD admission/victim顺序，而是减少CPU与SSD的
+无收益重复副本。这里必须区分三类完成写：reuse upgrade只是为已有CPU副本补backing；通用CPU eviction
+窗口会把多个尚未最终选中的候选标为urgent；只有`TierExchangePlan.demote_pending_keys`是同一次真实
+placement冲突中，planner已经选定但因缺少SSD backing而暂时无法执行的完整resident victim。因此新动作
+只接受这一种精确intent，其他deferred backing保持copy语义。
+
+两份独立所有权审计确认，现有`complete_read`只释放SSD写pin，直接从SAVER调用CPU policy removal会遗失
+vLLM free-list中的物理槽，不能实施。锁定vLLM需要增加唯一窄接口`release_ready_blocks(keys)`：先一次性
+确认完整组全部存在、ready且`ref_cnt == 0`，随后由`CPUPrimaryTierOffloadingManager`自身执行policy
+remove、free-list回收和既有removal event。SAVER不读取或修改block ID、free-list和ref count。完成顺序
+固定为SSD完整发布、`complete_read`解pin、确认全组真实`ssd_resident`、最后请求vLLM释放源CPU组；任一
+条件未满足则本次handoff不发生且不重试。`JobResult.success`不能替代SSD resident事实，因为
+resource-skipped store也可能正常完成job生命周期。
+
+该迁移在CPU-only、CPU+SSD迁移中、SSD-only三个状态间不增加union；只有随后真实接纳原本会被drop的
+新CPU内容，三层unique working set才可能增加。因此released blocks只是动作密度，不是性能收益，主指标
+仍是完整物理连续prefix。迁移组后续若从SSD promotion回来，说明释放了仍有承接价值的CPU副本并支付了
+访问税；Fast必须把这种情况直接判为No-Go。
+
+唯一Fast继续继承同一Qwen3-4B、48请求、3 RPS、GPU/CPU/SSD=`160/192/224`和只读LRU。实现前固定
+继续条件为：48/48且output、physical、tier有效；migration intent、SSD published和source released
+groups均严格大于0；released blocks与vLLM allocator free-block增量相等；迁移源后续recall blocks为0；
+SSD promotion保持基线级的1 job且不超过5 blocks，SSD store不超过无aging参考的56 jobs/619 blocks；
+物理连续prefix严格高于37,744；request goodput与token throughput不低于2.98213 RPS和3,196.85 tok/s；
+TTFT P95不高于95.621 ms。任一失败即精确退役该handoff，不扩展到全部urgent/completion、不加重试、
+阈值、GPU membership或第二轮参数点；若失败，当前CPU/SSD placement方向终止。
+
+实现已闭合：coordinator用独立move集合保存planner原始完整组，仅把尚未满足backing的siblings加入
+普通urgent队列；deferred selector仍按完整组和既有step bytes预算提交，job绑定原始move组。锁定vLLM
+CPU manager的窄release接口完成全组ready/ref0预检、policy removal、free-list回收和原生removal event。
+summary只增加intent/published/released/skipped、allocator free delta及既有opaque key ID，供后续与SSD
+load事件离线对账。53项受影响聚焦测试、compileall、完整补丁反向应用检查和diff-check通过；独立只读
+终审未发现intent隔离、完整组、resource-skipped、pin/ref、allocator所有权、shutdown或热路径P0/P1阻断。
+当前production只构造一个secondary SSD，因此实现不扩展多secondary语义。
+
+### 阶段K：Candidate与比赛目标
 
 Fast通过后才：
 

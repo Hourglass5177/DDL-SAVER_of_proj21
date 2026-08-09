@@ -10,6 +10,9 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_offload.cpu.policies.base import BlockStatus
+from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
+from vllm.v1.kv_offload.tiering.manager import CPUPrimaryTierOffloadingManager
 
 
 def _key(content: int, group: int = 0) -> bytes:
@@ -237,3 +240,38 @@ def test_access_completion_runs_after_confirmed_model_output() -> None:
     assert external_source.rindex(
         "self.kv_cache_manager.cache_blocks"
     ) < external_source.rindex("complete_gpu_apc_access")
+
+
+def _release_manager(keys, refs):
+    manager = object.__new__(CPUPrimaryTierOffloadingManager)
+    manager._policy = LRUCachePolicy(len(keys))
+    manager._free_list = []
+    manager.events = []
+    manager.medium = None
+    for block_id, (key, ref_cnt) in enumerate(zip(keys, refs)):
+        block = BlockStatus(block_id)
+        block.ref_cnt = ref_cnt
+        manager._policy.insert(key, block)
+    return manager
+
+
+def test_vllm_release_ready_blocks_is_atomic_and_returns_slots():
+    keys = (_key(60), _key(61))
+    manager = _release_manager(keys, (0, 0))
+
+    released = manager.release_ready_blocks(keys)
+
+    assert released == 2
+    assert [manager._policy.get(key) for key in keys] == [None, None]
+    assert manager._free_list == [0, 1]
+
+
+def test_vllm_release_ready_blocks_keeps_group_when_one_source_is_active():
+    keys = (_key(62), _key(63))
+    manager = _release_manager(keys, (0, 1))
+
+    released = manager.release_ready_blocks(keys)
+
+    assert released == 0
+    assert [manager._policy.get(key).block_id for key in keys] == [0, 1]
+    assert manager._free_list == []
