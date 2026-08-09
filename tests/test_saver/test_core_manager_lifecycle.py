@@ -111,7 +111,6 @@ class _Secondary:
         self.jobs = []
         self.finished = []
         self.canceled = []
-        self.leased_groups = []
 
     def lookup(self, key, _context):
         return key in self.resident
@@ -132,11 +131,6 @@ class _Secondary:
     def cancel_load(self, job_id):
         self.canceled.append(job_id)
 
-    def mark_promoted_groups_reclaimable(self, groups):
-        groups = tuple(tuple(group) for group in groups)
-        self.leased_groups.extend(groups)
-        return tuple(key for group in groups for key in group)
-
     def stats(self):
         return {
             "pending_read_jobs": 0,
@@ -154,7 +148,6 @@ def _manager(primary, secondary):
     manager.primary_tier = primary
     manager.secondary_tiers = [secondary]
     manager._coordinator = _Coordinator()
-    manager._promotion_ssd_lease_enabled = False
     manager._saver_metrics = _Metrics()
     manager._saver_hash_block_size = 16
     manager._promotion_max_owners = 2
@@ -565,41 +558,6 @@ def test_promotion_subset_keeps_scan_absolute_position(monkeypatch):
     assert {row["source"] for row in event["key_source_classes"]} == {
         "ssd_promotion"
     }
-
-
-def test_completed_gpu_load_marks_promoted_ssd_group_as_lease(monkeypatch):
-    ssd_keys = [_key(39, group) for group in (0, 1)]
-    primary, tier = _Primary(2), _Secondary(ssd_keys)
-    manager = _manager(primary, tier)
-    manager._promotion_ssd_lease_enabled = True
-    context = ReqContext("lease-promotion")
-
-    manager._reserve_scan(_scan(context.req_id, ssd_keys))
-    tier.finish(True)
-    manager._process_finished_jobs()
-    monkeypatch.setattr(
-        offloading_manager.TieringOffloadingManager,
-        "prepare_load",
-        lambda *_args: SimpleNamespace(),
-    )
-    monkeypatch.setattr(
-        offloading_manager.TieringOffloadingManager,
-        "complete_load",
-        lambda *_args: None,
-    )
-
-    manager.prepare_load(ssd_keys, context)
-    manager.complete_load(ssd_keys, context)
-
-    assert tier.leased_groups == [tuple(ssd_keys)]
-    event = next(
-        fields
-        for name, fields in manager._saver_metrics.events
-        if name == "promotion_ssd_lease_marked"
-    )
-    assert event["eligible_groups"] == 1
-    assert event["marked_groups"] == 1
-    assert event["marked_blocks"] == 2
 
 
 def test_prepare_before_schedule_end_uses_active_scan_positions(monkeypatch):

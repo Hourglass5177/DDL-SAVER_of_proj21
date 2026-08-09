@@ -156,8 +156,6 @@ class SAVERPolicyCoordinator:
         self._chain_generation_seq = 0
         self._urgent_backing: OrderedDict[OffloadKey, None] = OrderedDict()
         self._inflight_backing: set[OffloadKey] = set()
-        self._cpu_authoritative: set[OffloadKey] = set()
-        self._lease_demote_pending: set[OffloadKey] = set()
         self._recompute_profiles: dict[str, _RecomputeProfile] = {}
         self._step = 0
         self._cpu_pressure: float | None = None
@@ -210,8 +208,6 @@ class SAVERPolicyCoordinator:
                 return
             self._states.pop(victim)
             self._cpu_blocks.pop(victim, None)
-            self._cpu_authoritative.discard(victim)
-            self._lease_demote_pending.discard(victim)
             self._keys_by_text.pop(self._key_text(victim), None)
             content = self.content_id(victim)
             keys = self._keys_by_content.get(content)
@@ -510,11 +506,7 @@ class SAVERPolicyCoordinator:
         if not self.ssd_enabled or self.backing_mode != "deferred":
             return
         for key in keys:
-            if (
-                key not in self._cpu_authoritative
-                and self.should_persist(key)
-                and not self.backing_is_satisfied(key)
-            ):
+            if self.should_persist(key) and not self.backing_is_satisfied(key):
                 self._urgent_backing[key] = None
 
     def complete_content_keys(
@@ -548,7 +540,6 @@ class SAVERPolicyCoordinator:
             and state.cpu_resident
             and not state.ssd_resident
             and key not in self._inflight_backing
-            and key not in self._cpu_authoritative
             and state.ssd_backing_attempts < self.backing_retry_limit
         )
 
@@ -559,33 +550,18 @@ class SAVERPolicyCoordinator:
     def can_evict_without_backing(self, key: OffloadKey) -> bool:
         state = self._state(key)
         return bool(
-            key not in self._cpu_authoritative
-            and (
-                not self.should_persist(key)
-                or state.ssd_resident
-                or state.ssd_backing_attempts >= self.backing_retry_limit
-            )
+            not self.should_persist(key)
+            or state.ssd_resident
+            or state.ssd_backing_attempts >= self.backing_retry_limit
         )
 
     def request_tier_exchange_backing(
         self, keys: Iterable[OffloadKey], *, req_id: str | None = None
     ) -> None:
         del req_id
-        demoted: list[OffloadKey] = []
         for key in keys:
             if self._state(key).cpu_resident:
-                if key in self._cpu_authoritative:
-                    demoted.append(key)
-                    self._lease_demote_pending.add(key)
-                self._cpu_authoritative.discard(key)
                 self._urgent_backing[key] = None
-        if demoted and self.metrics is not None:
-            self.metrics.record(
-                "promotion_ssd_lease_demotion_requested",
-                success=True,
-                blocks=len(demoted),
-                key_ids=[self._key_text(key) for key in demoted],
-            )
 
     def request_urgent_backing(self, keys: Iterable[OffloadKey]) -> None:
         self.request_tier_exchange_backing(keys)
@@ -617,8 +593,6 @@ class SAVERPolicyCoordinator:
         if not resident:
             self._cpu_blocks.pop(key, None)
             self._urgent_backing.pop(key, None)
-            self._cpu_authoritative.discard(key)
-            self._lease_demote_pending.discard(key)
 
     def cpu_is_ready(self, key: OffloadKey) -> bool:
         state = self._states.get(key)
@@ -626,10 +600,6 @@ class SAVERPolicyCoordinator:
             return False
         block = self._cpu_blocks.get(key)
         return block is None or block.is_ready
-
-    def cpu_is_ready_by_id(self, key_id: str) -> bool:
-        key = self._keys_by_text.get(key_id)
-        return key is not None and self.cpu_is_ready(key)
 
     def ssd_is_ready(self, key: OffloadKey) -> bool:
         state = self._states.get(key)
@@ -648,7 +618,6 @@ class SAVERPolicyCoordinator:
         if success:
             state.ssd_backing_attempts = 0
             self._urgent_backing.pop(key, None)
-            self._cpu_authoritative.discard(key)
         else:
             state.ssd_backing_attempts += 1
 
@@ -678,15 +647,6 @@ class SAVERPolicyCoordinator:
         key = self._keys_by_text.get(key_id)
         if key is not None:
             self.mark_ssd_absent(key)
-
-    def mark_ssd_lease_consumed_by_id(self, key_id: str) -> None:
-        key = self._keys_by_text.get(key_id)
-        if key is None:
-            return
-        self.mark_ssd_absent(key)
-        if self._state(key).cpu_resident:
-            self._lease_demote_pending.discard(key)
-            self._cpu_authoritative.add(key)
 
     def mark_load_result(
         self, keys: Iterable[OffloadKey], *, success: bool
@@ -797,16 +757,6 @@ class SAVERPolicyCoordinator:
         return committed
 
     def record_eviction(self, key: OffloadKey) -> None:
-        if key in self._lease_demote_pending:
-            state = self._state(key)
-            if self.metrics is not None:
-                self.metrics.record(
-                    "promotion_ssd_lease_demotion_applied",
-                    success=state.ssd_resident,
-                    blocks=1,
-                    key_ids=[self._key_text(key)],
-                )
-            self._lease_demote_pending.discard(key)
         self.mark_cpu_resident(key, False)
 
     def reset(self) -> None:
@@ -824,8 +774,6 @@ class SAVERPolicyCoordinator:
         self._chain_generations.clear()
         self._urgent_backing.clear()
         self._inflight_backing.clear()
-        self._cpu_authoritative.clear()
-        self._lease_demote_pending.clear()
         self._recompute_profiles.clear()
         if self.eviction_engine is not None:
             self.eviction_engine.reset()

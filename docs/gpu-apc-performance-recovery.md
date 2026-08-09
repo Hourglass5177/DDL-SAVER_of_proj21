@@ -1144,6 +1144,35 @@ SSD promotion真实完成GPU load后，只把完整CPU+SSD duplicate组登记为
 立即退役；合法demotion分别报告SSD backed和CPU eviction applied，不用store完成冒充迁移闭合。不扫
 lease年龄、水位、容量、rate、seed或dtype。
 
+commit `4a131aa`的唯一原生Fast严格No-Go，工件为
+`/root/autodl-tmp/promotion-leased-ssd-victim-fast-4a131aa/lru`。候选60/60，0025真实SSD source、完整
+GPU load和同1,600-token boundary输出有效；lease也不是空跑：100 blocks完成marked、selected、不同key
+payload consumed和lower-tier union gain，`premature_rewrite_blocks=0`。但同一批100 blocks随后全部进入
+CPU eviction blocker，demote requested/backed/applied均为100，局部union收益被完整回迁抵消。
+
+| 指标 | FP8 LRU baseline | Stage S | 差值 |
+|---|---:|---:|---:|
+| score连续prefix | 18,672 | 17,600 | -1,072 / -5.74% |
+| 全phase连续prefix | 40,368 | 39,296 | -1,072 |
+| token throughput | 4,403.554 tok/s | 4,401.861 tok/s | -0.0385% |
+| request throughput | 2.596435 RPS | 2.595437 RPS | -0.0385% |
+| SSD load | 3 jobs / 167 blocks | 1 / 100 | -2 / -67 |
+| SSD store | 82 jobs / 2,203 blocks | 76 / 2,236 | -6 / +33 |
+| promotion fallback | 0 | 3 | +3 |
+
+prefix回退只发生在0027的-544和0051的-528 tokens；三个fallback均为
+`cpu_allocation_unavailable`。这证明根因不是SSD load或lease动作没有触发，而是CPU eviction动作空间只有
+“把当前I写回SSD再逐出I”，不知道刚刚占用I槽的不同key B已经同时拥有CPU+SSD副本。于是I→B的槽覆盖
+关系丢失，系统做完一次有效placement后又用反向I/O把它撤销。Stage S实现、CLI、summary和专用测试已
+从活跃代码退役，不重跑或调整lease参数。
+
+下一结构候选只补这个缺失动作，不增加第二套ranker。SSD用B成功覆盖promotion lease I时保留I↔B的
+短生命周期配对；I后来成为CPU eviction blocker时，若对应完整B组已经SSD-ready、CPU-ready、ref0且
+不受保护，CPU policy直接逐出B的CPU副本：I留CPU、B留SSD，并释放同量CPU槽，不写I、不读B、不改变
+三级union。B不可用时严格继承现有demote fallback。真实raw中三批I blocker为29/38/33 blocks；同job B
+在demote前完整发布的批次为29/36/33。坚持整批原子且不等待时，第1和第3批预证62-block reciprocal动作，
+第二批因2块晚72 ms而整批fallback；不需要observe-only模型run。
+
 ## 工作流与所有权
 
 - 主Agent负责文档、跨模块集成、Git、SSH、云端进程和最终A/B。

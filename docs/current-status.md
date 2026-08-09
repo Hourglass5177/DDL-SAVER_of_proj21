@@ -48,8 +48,9 @@ CPU resident slot。旧截断FP8工件只作P0诊断，不再作为baseline。
 回到三级迁移策略主线。共同baseline固定为上述修复后FP8 LRU；候选必须使用相同FP8、1,216,512-byte
 页、模型/trace/arrival、GPU/CPU/SSD字节预算和160/372/434 geometry。阶段O/P/Q已经分别证伪CPU
 scan-ahead、nonresident direct staging和promotion-coupled三对象轮换。保留已经闭合的最小GPU APC
-alternate-victim API，但退役Stage Q专用shadow adapter；下一步只选择一个不重复旧失败机制、且能从现有
-工件预证非零动作的三级放置或加载结构。新书面Go前不运行模型。
+alternate-victim API，但退役Stage Q专用shadow adapter。Stage R/S进一步证明释放或按需覆盖promotion
+后的SSD副本会被CPU eviction原样写回。当前只实现上述reciprocal CPU victim，补齐“逐出已有SSD副本的
+B而不是回写I”的缺失动作；不恢复此前失败机制。
 
 阶段O的`ssd-backed-victim-scan-ahead.v1`已由唯一原生Fast严格No-Go并从活跃代码退役。它确实触发
 28次、选择2,032个SSD-backed CPU块，把measurement SSD backing从2,203降至1,786块（-18.93%），
@@ -90,32 +91,41 @@ source。历史提交和失败工件保留。
 
 ## 本轮书面 Go
 
-实现并运行唯一的`promotion-leased-ssd-victim.v1`固定点。它在真实SSD promotion完成后只登记完整
-CPU+SSD duplicate组，不删除catalog；后续不同key的SSD store真实缺槽时，才用该lease完整组替代
-原生SSD LRU victim。被覆盖内容转为CPU-authoritative，普通reuse/deferred backing不得把它立即原样
-写回；只有真实CPU eviction blocker才恢复urgent backing。该动作不进入GPU allocator路径、不改vLLM、
-GPU/CPU victim、DMA、codec或dtype。
+Stage S `promotion-leased-ssd-victim.v1`在commit `4a131aa`完成唯一原生Fast，工件为
+`/root/autodl-tmp/promotion-leased-ssd-victim-fast-4a131aa/lru`。60/60、0025真实SSD source、完整GPU
+load和同1,600-token boundary输出有效；100 blocks真实完成不同key payload覆盖和lower-tier union gain，
+提前原样回写为0。但这100 blocks随后全部demote backed并真实CPU eviction applied，净placement收益
+归零。
 
-- baseline继续只读继承`/root/autodl-tmp/fp8-dma-fix-fast-98b8ece/lru`；候选使用相同FP8、页、模型、
-  60请求、3 RPS、trace、字节预算和160/372/434 geometry。
-- 现有raw已完成动作密度预证：0025的100-block promotion闭合后，到0030首次再次读取这些key之前，
-  baseline有7次不同key SSD reservation/complete、共229块；首批37块在+0.142s提交、+0.184s完成。
-  因此逻辑可执行动作非零；Fast必须用`consumed_different_blocks>0`闭合真实物理覆盖。
-- 主指标为score连续物理prefix严格高于18,672；token/request throughput不得低于
-  4,403.554 tok/s和2.596435 RPS。60/60、target 0025真实SSD来源、完整GPU load、同1,600-token
-  boundary输出、promotion fallback=0保持。
-- SSD load不得超过3 jobs/167 blocks，SSD store不得超过82 jobs/2,203 blocks；必须区分reservation
-  selected与不同key payload成功发布后的consumed，并汇总相对原生CPU-absent SSD victim的lower-tier
-  union gain、CPU-authoritative reback。
-  consumed或lower-tier gain为0、CPU eviction前发生原样回写、prefix/吞吐回退或任一正确性条件失败，
-  立即退役；合法demotion必须分别闭合SSD backed与CPU eviction applied。不扫参数或重跑。全三级收益
-  只由端到端物理prefix证明，不从CPU状态反推GPU驻留。
+| 指标 | FP8 LRU baseline | Stage S | 差值 |
+|---|---:|---:|---:|
+| score连续prefix | 18,672 | 17,600 | -1,072 / -5.74% |
+| 全phase连续prefix | 40,368 | 39,296 | -1,072 |
+| token throughput | 4,403.554 tok/s | 4,401.861 tok/s | -0.0385% |
+| request throughput | 2.596435 RPS | 2.595437 RPS | -0.0385% |
+| SSD load | 3 jobs / 167 blocks | 1 / 100 | -2 / -67 |
+| SSD store | 82 jobs / 2,203 blocks | 76 / 2,236 | -6 / +33 |
+| promotion fallback | 0 | 3 | +3 |
 
-Stage S实现已完成。SSD selection只有同job完成足量不同key payload且无resource-skipped才晋级consumed；
-多KV-group lease与native LRU部分相交时不允许partial消费，完整自然交集按lease语义但lower-tier gain为0。
-CPU-authoritative、demotion backed和真实CPU eviction applied分别闭合。94个聚焦测试、compileall、diff
-hygiene及`docs/contest/`零改动检查通过；独立审计的两个P1已修复，当前无未解决P0/P1/P2，可以进入
-上述唯一Fast。
+prefix只在0027/0051分别回退544/528 tokens，三个fallback均为`cpu_allocation_unavailable`。根因是
+CPU policy只会把当前I写回SSD再逐出I，丢失了“不同key B刚刚占用I的SSD槽、且B仍有CPU+SSD副本”的
+因果关系。Stage S实现、CLI、summary和专用测试已退役；不重跑或调lease参数。
+
+下一唯一候选为`reciprocal-cpu-victim.v1`。SSD用B成功覆盖promotion lease I时保存短生命周期I↔B
+配对；I成为CPU eviction blocker时，若对应完整B组已经SSD-ready、CPU-ready、ref0且不受保护，CPU
+policy直接逐出B的CPU副本。最终I留CPU、B留SSD，释放同量CPU槽，不写I、不读B、不改变三级union；
+B不可用时严格走原demote fallback。只对当前blocker做pair的O(1)查询，不扫描resident、不增加ranker、
+等待、retry、DMA或vLLM修改。
+
+- baseline继续只读继承FP8 LRU；候选使用相同codec、页、模型、60请求、3 RPS、trace、字节预算和
+  160/372/434 geometry。
+- Stage S raw中三批I blocker为29/38/33 blocks；同job B在demote前完整发布为29/36/33。坚持整批原子、
+  不等待pending，第1/3批预证62-block reciprocal动作，第2批因2块晚72 ms而整批fallback。
+- Fast必须`reciprocal_applied_blocks>0`，score prefix严格高于18,672，token/request throughput不低于
+  4,403.554 tok/s和2.596435 RPS，fallback=0，SSD load/store不超过3/167和82/2,203；60/60、0025
+  真实SSD source、完整GPU load和同boundary输出保持。
+- 任一主条件失败即退役，不把selected、pair-ready或避免回写计为端到端收益，不追加等待、partial、
+  参数、rate、seed或capacity。
 
 Stage R `promotion-consumes-ssd-copy.v1`在commit `46eb6a4`完成，工件为
 `/root/autodl-tmp/promotion-consumes-ssd-copy-fast-46eb6a4/lru`。它真实消费并立即释放100个完整SSD槽，
@@ -149,7 +159,8 @@ allocator热路径做同类resident状态查询。
 
 ## 下一步
 
-提交并同步Stage S，云端复跑聚焦测试后只运行上述唯一Fast；LRU继续只读继承，不运行第二次或参数扫。
+提交Stage S No-Go与退役检查点；实现、审计并同步reciprocal CPU victim，云端聚焦测试通过后只运行
+上述唯一Fast。LRU继续只读继承，不运行第二次或参数扫。
 
 ## 停止条件
 
@@ -157,6 +168,7 @@ allocator热路径做同类resident状态查询。
 - 不再运行BF16↔FP8或其它dtype/codec压缩实验。
 - 不恢复direct staging、scan-ahead或此前失败的custom takeover、union-preserving、pre-forward demote、
   selective admission。
+- 不恢复Stage R/S的无条件SSD副本消费；reciprocal B不满足完整ready/ref0条件时只允许继承原demote。
 - 不实现Stage Q槽handoff，不放大victim窗口或放宽GPU-only/CPU-duplicate资格来制造配对。
 - 新候选若没有真实alternate victim动作，或不能完成完整payload GPU load及同boundary输出，立即停止。
 - 原生Fast若prefix或吞吐低于共同FP8 baseline，按实No-Go；只允许同义实现错误修一次，不追加矩阵。
