@@ -921,10 +921,12 @@ Qwen3-4B、36层、16 token、8 KV heads、head size 128的单逻辑块字节如
 manager、SSD、allocator、ref count、copy kernel或scheduler。聚焦测试直接捕获注册后的
 `CanonicalKVCacheRef`：FP8 per-token/head必须为33,792而非32,768 bytes；非量化路径保持原值。
 
-本轮允许一次根因修复后的原生LRU固定点，不是重跑阶段M，也不恢复exclusive staging。复用阶段L的
+FP8在本项目中属于独立的KV表示压缩线路，不是GPU APC或三级迁移策略。下面只允许一次根因修复后的
+原生LRU固定点，不是重跑阶段M，也不恢复exclusive staging。复用阶段L的
 Qwen3-4B、1200-block canonical trace、60请求、3 RPS、`max_model_len=2048`、GPU/CPU/SSD
 `160/372/434`、原生LRU、FP8 per-token/head与Triton配置。只读比较对象为正确的BF16 identity工件
-以及错误DMA的阶段L FP8工件；唯一变量是完整FP8页DMA。
+以及错误DMA的阶段L FP8工件；它只验证压缩的正确性与综合收益，不能证明策略改善。资格通过后FP8
+LRU可以取代BF16成为后续策略的共同数据面baseline；资格失败才回到BF16。
 
 继续条件固定为：60/60成功；request 0025实际来自`ssd_promotion`，完整GPU load后与同boundary
 GPU-resident reference输出一致；物理连续prefix严格高于BF16 identity的4,896/38,384；request与
@@ -932,10 +934,10 @@ total-token throughput均不低于BF16的95%；完整页geometry仍为1,216,512 
 停止，性能结果按实报告，不扫dtype、backend、rate、seed或capacity。只有命令/补丁未生效这类同义
 错误允许修一次原命令。
 
-若LRU固定点全部通过，同一冲刺只再运行一次chain并继承该LRU工件，不重跑baseline。chain的唯一主
-指标是recall+rerecall连续prefix严格高于修复后LRU；60/60、SSD target输出、physical reducer、
-geometry和SLO必须同样有效，request与token throughput不得低于LRU，fallback不得增加。任一失败
-直接No-Go，不追加第二个target、seed、rate或capacity。
+该LRU固定点只收口压缩资格，不在压缩线路运行chain，也不把BF16→FP8的容量、命中或吞吐差值记为
+三级策略收益。若通过，压缩实现继续保留，后续LRU与策略候选共同使用相同FP8、物理页、模型、trace、
+arrival、GPU/CPU/SSD字节预算和160/372/434 geometry；若失败则共同使用BF16。策略的有效上下文增量
+只能来自更好的admission/victim、keep/demote/drop、staging生命周期、promotion和重复驻留消除。
 
 ## 工作流与所有权
 

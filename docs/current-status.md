@@ -48,10 +48,16 @@ release造成的stale payload。
 
 ## 当前唯一任务
 
-修复共享的FP8 GPU↔CPU完整页DMA，并先闭合真实SSD promotion输出正确性。最小补丁只在
+独立收口一次FP8 KV压缩实验：修复共享的GPU↔CPU完整页DMA，并先闭合真实SSD promotion输出正确性。
+最小补丁只在
 `OffloadingConnectorWorker`为per-token/head量化使用完整`page_size_bytes`；其它dtype和SAVER
-manager/SSD/allocator/scheduler不变。真正的SSD→GPU direct需要跨scheduler/worker的新spec、pinned
-transient buffer和lease/composite job，不是当前窄hook，正确性闭合前不实施。
+manager/SSD/allocator/scheduler不变。该实验只回答“压缩是否明显有益”，不得计为策略收益。
+
+压缩资格闭合前，策略authority仍是BF16 identity：
+`/root/autodl-tmp/ssd-int4-capacity-fast-3e6b7b5/comparison/capacity/lru/1200/attempt-1`。若FP8正确且
+综合收益明显，修复后的FP8 LRU将成为后续策略共同baseline，压缩更改继续保留；LRU与候选必须使用
+相同FP8、物理页、模型/trace/arrival、GPU/CPU/SSD字节预算和160/372/434 geometry。若FP8失败才回到
+BF16。两种情况下都不得把表示压缩带来的额外槽位计作GPU APC或keep/demote/drop策略收益。
 
 ## 本轮书面 Go
 
@@ -65,18 +71,19 @@ block canonical trace、60请求、3 RPS、`max_model_len=2048`、GPU/CPU/SSD=`1
   request与token throughput均不低于BF16的95%。
 - 停止：任一正确性失败立即停止；性能按实报告，不扫dtype、backend、rate、seed或capacity。
 
-LRU全部通过后，同一冲刺允许一次chain运行并只读继承该LRU。chain必须严格增加score prefix，输出、
-geometry和SLO有效，request/token throughput不低于LRU且fallback不增加；否则立即No-Go，不扩矩阵。
+压缩线路到该LRU固定点即结束，不在该线路运行chain。通过后立即把FP8固化为三级迁移的共同数据面，
+再用同FP8 LRU与候选比较策略增量；失败则退回BF16共同数据面。
 
 ## 下一步
 
 1. 完成本地补丁、元数据测试和受影响测试。
 2. 提交并同步云端clean工作树，应用锁定vLLM worker hunk后运行上述唯一固定点。
-3. 按正确性、physical prefix、吞吐顺序更新本文件；GitLab恢复后推送`gzy`。
+3. 按正确性、physical prefix、吞吐顺序收口压缩线路，并以通过后的FP8或失败后的BF16登记三级迁移
+   单变量冲刺。
 
 ## 停止条件
 
 - 不得重跑阶段M、恢复exclusive release/write-around或改成比例/水位微调。
-- 修复后的FP8若不能真实完成完整payload GPU load或同boundary输出不一致，立即停止后续性能工作。
+- 修复后的FP8若不能真实完成完整payload GPU load或同boundary输出不一致，立即停止压缩线路。
 - 原生Fast若prefix或吞吐guardrail失败，按实No-Go；只允许明确同义实现错误修一次，不追加矩阵。
-- 正确性修复闭合前不实现SSD→GPU direct，不复制scheduler/allocator，不改GPU ref count。
+- 后续策略A/B必须同dtype、同页大小和同geometry；不复制scheduler/allocator，不直接改GPU ref count。
