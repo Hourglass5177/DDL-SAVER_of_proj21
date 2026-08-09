@@ -592,10 +592,30 @@ target 0059由`cpu_primary`真实恢复624 tokens并通过同边界输出比较�
 全部event failure均为0。`recall+rerecall`再次得到10,224/15,344=66.6319%，request/token throughput
 为2.986982 RPS/2,198.418 tok/s；与首次480的prefix逐项相同，吞吐差异仅+0.0716%。
 
-当前LRU容量搜索由此正式闭合为confirmed max-passing 480、first-failing 720；它描述固定family的可复用
-工作集边界，不冒充单请求最大上下文长度。下一唯一任务是只读对齐480/720逐请求first-gap与真实
-GPU/CPU/SSD事件，预证明一个能在720挽回至少4,096 scored tokens且不恢复既有No-Go结构的三级placement
-候选。未闭合动作密度、状态所有权和目标请求前，不实现候选、不再运行容量点。
+逐请求独立反证推翻了上述正式容量解释：旧score把同一phase内重新装入后的即时重复也计入。若只计
+每个score phase中每个root跨barrier后的首次访问，480为2,560/7,680=33.33%，720为
+704/11,520=6.11%，两点都未达到60%。因此480-pass/720-fail只保留为旧grain的frequency-aware
+survival证据，不能发布为有效上下文边界或720/480倍数；正式capacity搜索恢复为N/A。正式grain须由
+capacity manifest明确列出每个score phase的first-root request，并从逐请求physical counter汇总。
+
+720仍是有效的placement Fast：60/60、数据面闭合，全部请求ordinary与continuous一致；16次promotion、
+2次source-slot exchange、fallback和event failure均无异常。旧score距60%恰差4,096 tokens；两个family
+各有频次4/3/2的3个hot root，共360 blocks，而CPU+SSD有416 slots。其余6个单次root与60个一次性
+suffix共600个低频blocks，已有充分victim动作密度。瓶颈是CPU/SSD按近因LRU放置，却看不到GPU-local及
+recompute请求的clean distinct-request frequency，不是promotion或I/O失败。
+
+下一唯一书面Go为`clean-request-frequency-tier-placement.v1`。先修正式capacity score grain；候选沿用
+`chain`模式，从现有connector请求路径stage完整full-block序列，只有clean finish才提交每content的请求
+频率，abort丢弃。CPU和SSD只在既有victim扫描内按低频先逐、LRU解平局并保持完整KV group；LRU模式、
+GPU原生LRU、store frontier、promotion、source-slot、allocator、ref count、payload、I/O、dtype与geometry
+全部不变，不注册GPU APC custom hook。
+
+本地聚焦测试通过后只运行一次同720 FP8/Qwen3-4B/3 RPS/160-192-224 Fast，继承现有LRU。继续条件为
+60/60、output/physical/tier有效、fallback和event failure为0；旧grain至少13,824/23,040，新
+barrier-first grain至少4,800/11,520（两者均净增至少4,096 tokens）；request throughput至少2.85 RPS，
+request/token throughput均至少保留LRU的95%。任一失败即退役，不调频率权重、窗口、rate、capacity、
+seed或geometry。即使通过也只证明placement Fast，必须用修复后的grain重新寻找LRU与候选正式边界后
+才能发布有效上下文倍数。
 
 容量与吞吐搜索器另有一个已修测量错误：搜索到maximum仍全通过但没有`first_failing`时，现在保留
 `max_passing`作为删失下界但令`confirmed=false`，scorecard不再发布伪精确倍率；当前reference tuple
